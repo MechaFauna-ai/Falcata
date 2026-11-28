@@ -2673,7 +2673,9 @@ __device__ __forceinline__ void WarpFindBest(
 #pragma unroll
     for (int i = 0; i < PPL; ++i) {
       const uint32_t t = position(i);
-      const bool candidate = REVERSE ? (t >= na && t <= task->num_bin - 2) : (t + 2 <= fnb + shift);
+      // (t != skip_t: zero_as_missing's default-bin position is no threshold, as in the fp64 mask below)
+      const bool candidate = (t != skip_t) &&
+        (REVERSE ? (t >= na && t <= task->num_bin - 2) : (t + 2 <= fnb + shift));
       if (candidate) vmask |= (1u << i);
     }
     if constexpr (!STRIDED) {
