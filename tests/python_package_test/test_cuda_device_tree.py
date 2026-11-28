@@ -398,7 +398,10 @@ def test_device_tree_live_grid_cuda(case, extra, live_grid, expect, graph):
     [
         # selective trees: the device levels up to the first binding level, then the host's selective loop
         ("binding", "auto", "selective hand-off"),
-        ("unbounded", "auto", "selective hand-off"),
+        ("unbounded", "auto,selective_r3_device:off", "selective hand-off"),
+        # ... or, by default from 128 leaves (cuda_plan key selective_r3_device, #652), the device's own selective
+        # loop: no hand-off to the host
+        ("unbounded", "auto", "selective_r3_device"),
         # per-node masks drawn on the host: the host flow
         ("bynode", "auto,device_bynode_masks:off", "(plan_off) route=host_two_sync prefix=bynode_host_masks"),
         # L1 / path smoothing and stumps keep their routes where the level flows would change the model (P6):
@@ -409,12 +412,22 @@ def test_device_tree_live_grid_cuda(case, extra, live_grid, expect, graph):
     ],
 )
 def test_device_tree_unsupported_cuda(case, plan, line):
-    _, diag = _run(case, base_plan=plan)
+    data, diag = _run(case, base_plan=plan)
     # outside the depth bound the selective device levels grow the tree up to its first binding level (one hand-off
     # line per tree); unsupported configurations use the host flow; the reason line names why and which controller
     # grew the trees, once (no route changes here; the comparison arms' plan_off lines aside)
+    hand_offs = re.findall(r"device_tree: selective hand-off at level \d+ \((binding|complete)\)", diag)
+    r3_trees = re.findall(r"selective_r3_device: complete r1_levels=\d+ r3_levels=\d+ bodies=\d+ splits=(\d+) ", diag)
     if line == "selective hand-off":
-        assert re.search(r"device_tree: selective hand-off at level \d+ \((binding|complete)\)", diag), diag[-3000:]
+        assert len(hand_offs) == data["rounds"], diag[-3000:]
+        assert not r3_trees, diag[-3000:]
+        assert not re.search(r"device_tree: fallback \((?!plan_off\))", diag), diag[-3000:]
+        assert "device_tree: complete" not in diag
+        return
+    if line == "selective_r3_device":
+        # every tree is grown to its leaf budget on the device: its own line with the tree's splits, no hand-off
+        assert [int(splits) + 1 for splits in r3_trees] == data["counts"], diag[-3000:]
+        assert not hand_offs, diag[-3000:]
         assert not re.search(r"device_tree: fallback \((?!plan_off\))", diag), diag[-3000:]
         assert "device_tree: complete" not in diag
         return
