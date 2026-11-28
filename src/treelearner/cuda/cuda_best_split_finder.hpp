@@ -163,9 +163,12 @@ class CUDABestSplitFinder {
   struct PrecomputedBeforeTrain {
     std::vector<int> used_task_indices;
     std::vector<int> warp_find_order;
+    std::vector<int> block_only_task_indices;
     int num_used_tasks = 0;
     int warp_find_num_narrow_used = 0;
+    int warp_find_num_wide_used = 0;
     int warp_find_order_pad = 0;
+    int num_block_only_used = 0;
     bool warp_find_order_used = false;
     bool update_all_tasks_cache = false;
     bool warp_find_order_all_tasks = false;
