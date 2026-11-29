@@ -716,6 +716,12 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
   CUDAVector<size_t> cuda_slot_p_byte_;
   CUDAVector<int> cuda_slot_p_stride_;
   CUDAVector<int> cuda_slot_col_in_p_;
+  // Host copies stashed on the packed-split-read fast path so H2D uploads are
+  // deferred until EnsureClassicColumnView() actually needs the gather.
+  std::vector<size_t> compact_slot_p_byte_h_;
+  std::vector<int> compact_slot_p_stride_h_;
+  std::vector<int> compact_slot_col_in_p_h_;
+  bool compact_slot_meta_uploaded_ = false;
   uint64_t compact_col_signature_ = 0;
   // Published-view generation when compact_col_signature_'s view was installed;
   // a mismatch means someone replaced the table and we must reinstall.
