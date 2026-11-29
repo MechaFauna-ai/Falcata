@@ -507,12 +507,12 @@ if(USE_CUDA)
     # nvcc compresses only PTX in the fatbin by default and stores every cubin
     # raw. Compressing the cubins too (decompressed by the driver when a module
     # loads) makes a multi-architecture library several times smaller; release
-    # wheels use "size".
+    # wheels use "size". Empty, the default, keeps nvcc's behaviour.
     set(
       FALCATA_CUDA_FATBIN_COMPRESSION
       ""
       CACHE STRING
-      "Compress all device code in the fatbin with this nvcc --compress-mode (size, balance, speed, default; CUDA 12.8+); empty keeps nvcc's default"
+      "Compress all fatbin device code with this nvcc --compress-mode (size, balance, speed, default; CUDA 12.8+)"
     )
     if(NOT "${FALCATA_CUDA_FATBIN_COMPRESSION}" STREQUAL "")
       if(NOT FALCATA_CUDA_FATBIN_COMPRESSION MATCHES "^(size|balance|speed|default)$")
