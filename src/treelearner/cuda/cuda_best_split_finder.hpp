@@ -121,6 +121,17 @@ class CUDABestSplitFinder {
 #endif
   }
 
+  /*! \brief cuda_plan key final_level_sub_in_find: whether the learner may skip the final searched level's histogram
+   *  subtract. Every task this tree searches must then run in the warp kernel, the only finder that computes
+   *  parent - smaller on the fly: a warp launch (WarpFindDiscretizedActive with at least one warp task) and no
+   *  block-only task (cuda_plan key warp_find_mixed: categorical and other warp-ineligible tasks go to the block
+   *  kernel, which reads the larger child's histogram as stored). Per tree: valid after BeforeTrain built this
+   *  tree's warp order and block-only list. */
+  bool FinalLevelSubInFindActive() const {
+    return FalcataPlan::Get().final_level_sub_in_find && WarpFindDiscretizedActive() &&
+           num_block_only_used_ == 0 && (warp_find_num_narrow_used_ > 0 || warp_find_num_wide_used_ > 0);
+  }
+
   /*! \brief large-bin fallback stays fp64: the tree learner disables the fp32
    *  histogram mode when this is set */
   bool use_global_memory() const { return use_global_memory_; }
@@ -524,8 +535,7 @@ class CUDABestSplitFinder {
     key->push_back(static_cast<const void*>(device_node_tasks_));
     key->push_back(reinterpret_cast<const void*>(static_cast<intptr_t>(device_node_max_tasks_)));
     // cuda_plan key final_level_sub_in_find: whether the final searched level runs SUBTRACT_ON_FLY in WarpFindBest
-    key->push_back(reinterpret_cast<const void*>(static_cast<intptr_t>(
-      WarpFindDiscretizedActive() && FalcataPlan::Get().final_level_sub_in_find ? 1 : 0)));
+    key->push_back(reinterpret_cast<const void*>(static_cast<intptr_t>(FinalLevelSubInFindActive() ? 1 : 0)));
   }
 #endif  // FALCATA_HYBRID_GRAPH_SUPPORTED
 

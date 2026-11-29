@@ -3761,9 +3761,9 @@ void CUDASingleGPUTreeLearner::EnqueueDeviceLevels(CUDATree* tree, const CUDADev
     // descendant level reads the larger children's histograms), skip SubtractHistogram and CopyChangedNumBitHistogram
     // (only running FixHistogram on the smaller child when need-fix features exist) and compute parent - smaller on
     // the fly inside WarpFindBest
-    const bool sub_in_find = FalcataPlan::Get().final_level_sub_in_find &&
-      cfg.whole_tree != 0 && level == num_levels - 2 && config_->use_quantized_grad &&
-      cuda_best_split_finder_->WarpFindDiscretizedActive();
+    // (FinalLevelSubInFindActive: only where no task of this tree runs in the block finder)
+    const bool sub_in_find = cfg.whole_tree != 0 && level == num_levels - 2 && config_->use_quantized_grad &&
+      cuda_best_split_finder_->FinalLevelSubInFindActive();
     const int chunks = cfg.num_chunks > 1 ? DeviceTreeChunks(max_splits) : 1;
     if (chunks > 1) {
       // pair chunking: the level's construct over all its pairs (no per-pair scratch), then per chunk of

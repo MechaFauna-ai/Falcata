@@ -3252,13 +3252,15 @@ void CUDABestSplitFinder::LaunchFindBestSplitsDiscretizedForLevelKernel(
     return;  // no usable feature this tree; the sync masks every lane not-found
   }
   const bool use_warp = WarpFindDiscretizedActive();
-  CHECK(!subtract_on_fly || use_warp);
   // the warp launch's order (BeforeTrain): the narrow tasks first, eight per warp, then the wide ones, one per warp
   // (find_group_direction: the order's narrow part may carry padding slots, which are not tasks)
   const int num_narrow = use_warp ? warp_find_num_narrow_used_ : 0;
   const int num_wide = use_warp ? warp_find_num_wide_used_ : 0;
   const bool run_warp = use_warp && (num_narrow > 0 || num_wide > 0);
   const bool run_block_mixed = use_warp && num_block_only_used_ > 0;
+  // cuda_plan key final_level_sub_in_find: the larger children's histograms were not subtracted, so every task must
+  // run in the warp kernel (FinalLevelSubInFindActive); the block kernel reads them as stored
+  CHECK(!subtract_on_fly || (run_warp && !run_block_mixed));
   if (FalcataDebug().diag && num_pairs == 1) {
     // single-pair levels: each tree logs at least its root, and the warp kernel's tiers this tree
     const char* kind = !run_warp ? "block" : run_block_mixed ? "warp+block" : "warp";

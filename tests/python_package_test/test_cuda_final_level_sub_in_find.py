@@ -77,6 +77,25 @@ def _make_mfb0_data(rows, cols=29, nan_cols=4, seed=0):
     return X, y
 
 
+def _make_mixed_cat_data(rows, seed=0):
+    """Numerical columns (narrow and wide warp tiers) plus categorical ones, which the block finder searches."""
+    rng = np.random.default_rng(seed)
+    narrow = rng.integers(1, 6, size=(rows, 6)).astype(np.float32)
+    wide = rng.standard_normal((rows, 14)).astype(np.float32)
+    wide[:, :5] *= rng.random((rows, 5)) < 0.45  # most_freq_bin != 0: need-fix columns
+    cats = np.column_stack([rng.integers(0, c, size=rows) for c in (5, 12, 40)]).astype(np.float32)
+    X = np.column_stack([narrow, wide, cats])
+    y = (
+        narrow[:, :3] @ rng.standard_normal(3)
+        + wide[:, :6] @ rng.standard_normal(6)
+        + (cats[:, 0] == 2) * 1.5
+        + (cats[:, 1] % 4) * 0.7
+        + (cats[:, 2] % 7) * 0.4
+        + rng.standard_normal(rows)
+    ).astype(np.float32)
+    return X, y, [20, 21, 22]
+
+
 def _train(X, y, params, rounds=10, assert_odd_bins=False):
     p = {**BASE, **params}
     ds = flc.Dataset(X, label=y, params=p)
@@ -203,6 +222,23 @@ def _diag_probe(kind):
             rounds=3,
         )
         assert on == off
+    elif kind in {"mixed_cat", "mixed_cat_sampled_out"}:
+        # warp_find_mixed (#662): the categorical tasks run in the block finder, which reads the larger child's
+        # histogram as stored, so the final level keeps its subtract while any of them is in the tree's search.
+        X, y, cat_cols = _make_mixed_cat_data(24_001, seed=18)
+        params = {"quant_mode": "fixedpoint", "max_depth": 6, "num_leaves": 63, "max_bin": 63}
+        if kind == "mixed_cat":
+            params["categorical_feature"] = cat_cols
+        else:
+            # one categorical column among 23: most trees sample it out and take the fused final level
+            X = X[:, :21]
+            params.update(categorical_feature=[20], feature_fraction=0.5)
+        # device_level_graph:off in the sampled case: every tree's levels enqueue and print their route lines
+        plan = "auto," if kind == "mixed_cat" else "auto,device_level_graph:off,"
+        on = _train(X, y, {**params, "cuda_plan": plan + "final_level_sub_in_find:on"}, rounds=12)
+        off = _train(X, y, {**params, "cuda_plan": plan + "final_level_sub_in_find:off"}, rounds=12)
+        assert on == off
+        assert "decision_type=1" in on or "decision_type=9" in on or "cat_threshold" in on  # categorical splits
     elif kind == "pair_chunked":
         # Run with FALCATA_DEBUG=diag,vramfree=4 to force chunks > 1 on max_depth=9 device_tree.
         X, y = _make_data(35_003, cols=45, sparse_zero_cols=16, nan_cols=4, seed=16)
@@ -443,6 +479,35 @@ def test_hist_subtract_vec4_live_grid_routes_cuda():
     assert re.search(r"device_tree_live_grid:.*fix_subtract=live-subtract.*copy=live.*vec4=1", diag_sub), diag_sub
     assert re.search(r"device_tree_live_grid:.*fix_subtract=live-subtract.*copy=live.*vec4=0", diag_sub), diag_sub
     assert re.search(r"final_level_sub_in_find: pairs=64 fix=none", diag_sub), diag_sub
+
+
+def _per_tree(diag):
+    """The diag text split per tree, each part ending at the tree's `device_tree: complete` line."""
+    return re.split(r"(?<=\n)(?=.*device_tree: complete )", diag)[:-1]
+
+
+@_REQUIRES_CUDA
+def test_final_level_sub_in_find_mixed_categorical_cuda():
+    # every tree searches categorical tasks in the block finder: models match with the key off (asserted in the
+    # probe), every tree is a complete device tree, and none skips its final level's subtract
+    diag = _run_diag_probe("mixed_cat")
+    assert len(re.findall(r"device_tree: complete depth=6 ", diag)) == 24, diag  # 12 rounds, key on then off
+    assert "final_level_sub_in_find: pairs=" not in diag, diag
+    assert re.search(r"device_tree_live_grid: pairs=16 ", diag), diag  # the final searched level's subtract
+
+
+@_REQUIRES_CUDA
+def test_final_level_sub_in_find_categorical_sampled_out_cuda():
+    # per tree: the final level is fused only where the tree's feature sample holds no block-finder task
+    diag = _run_diag_probe("mixed_cat_sampled_out")
+    trees = _per_tree(diag)
+    assert len(trees) == 24, diag  # 12 rounds, key on then off
+    fused = ["final_level_sub_in_find: pairs=16 " in t for t in trees]
+    subtracted = [bool(re.search(r"device_tree_live_grid: pairs=16 ", t)) for t in trees]
+    assert all(f != s for f, s in zip(fused, subtracted, strict=True)), (fused, subtracted)
+    assert any(fused[:12]), fused
+    assert not all(fused[:12]), fused
+    assert not any(fused[12:]), fused
 
 
 @_REQUIRES_CUDA
