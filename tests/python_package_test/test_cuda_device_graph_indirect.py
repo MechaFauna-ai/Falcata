@@ -258,12 +258,17 @@ def test_device_graph_indirect_eliminates_churn_diag_cuda():
 
 
 @_REQUIRES_CUDA
-def test_device_graph_indirect_categorical_cuda():
+@pytest.mark.parametrize("num_cat", [12, 2])
+def test_device_graph_indirect_categorical_cuda(num_cat):
     # Exercises DeviceLevelCatBitsetsIndirectKernel + captured graph replay on mixed categorical + numerical wide data.
+    # The categorical tasks run in the block finder beside the warp launch (cuda_plan key warp_find_mixed), a different
+    # number of them in every sampled tree: the graph key holds that count's bucket and the captured launch reads the
+    # tree's own count. 12 categorical columns: nearly every tree has some, so the trees replay one graph. 2 columns:
+    # about half of the trees have none (no block launch at all, another graph) and the rest have one or two.
     rng = np.random.default_rng(31)
     n, m = 5000, 300
     X = np.floor(rng.random((n, m)) * rng.integers(3, 7, size=m)).astype(np.float32)
-    cat_cols = list(range(12))
+    cat_cols = list(range(num_cat))
     for c in cat_cols:
         X[:, c] = rng.integers(0, 4 + (c % 8), size=n).astype(np.float32)
     X[:, 12:180] = np.where(rng.random((n, 168)) < 0.05, np.nan, X[:, 12:180])
@@ -304,7 +309,7 @@ def test_device_graph_indirect_categorical_cuda():
         "rng = np.random.default_rng(31)\n"
         "n, m = 5000, 300\n"
         "X = np.floor(rng.random((n, m)) * rng.integers(3, 7, size=m)).astype(np.float32)\n"
-        "cat_cols = list(range(12))\n"
+        "cat_cols = list(range(int(sys.argv[2])))\n"
         "for c in cat_cols:\n"
         "    X[:, c] = rng.integers(0, 4 + (c % 8), size=n).astype(np.float32)\n"
         "X[:, 12:180] = np.where(rng.random((n, 168)) < 0.05, np.nan, X[:, 12:180])\n"
@@ -315,7 +320,7 @@ def test_device_graph_indirect_categorical_cuda():
         "flc.train(p, ds, num_boost_round=25)\n"
     )
     out = subprocess.run(
-        [sys.executable, "-c", code, json.dumps(params)],
+        [sys.executable, "-c", code, json.dumps(params), str(num_cat)],
         env=dict(os.environ, FALCATA_DEBUG="diag"),
         capture_output=True,
         text=True,
