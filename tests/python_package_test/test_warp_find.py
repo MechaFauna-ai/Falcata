@@ -232,7 +232,8 @@ def _finder_kernels(kind, categorical, params, rounds=2):
             "block",
             id="fp32-gain-warp-off",
         ),
-        pytest.param("dense", True, {}, "block", id="categorical"),
+        pytest.param("dense", True, {}, "warp+block (tier: wide)", id="categorical"),
+        pytest.param("dense", True, {"cuda_plan": "auto,warp_find_mixed_cat:off"}, "block", id="categorical-mixed-off"),
     ],
 )
 def test_datasets_reach_the_intended_finder_cuda(kind, categorical, params, kernel):
