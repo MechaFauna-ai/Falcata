@@ -1319,11 +1319,17 @@ struct __StringToTokenHelper {
 
 template<typename T>
 struct __StringToTokenHelper<T, true> {
-  T operator()(const char* start, const char* end, char /*delimiter*/) const {
-    double tmp = 0.0;
-    const char* parsed = fast_double_parser::parse_number(start, &tmp);
-    if (parsed != nullptr && parsed == end) {
-      return static_cast<T>(tmp);
+  T operator()(const char* start, const char* end, char delimiter) const {
+    const bool safe_delim = (*end == '\0') ||
+        (delimiter != '-' && delimiter != '+' && delimiter != '.' &&
+         delimiter != 'e' && delimiter != 'E' &&
+         (delimiter < '0' || delimiter > '9'));
+    if (safe_delim) {
+      double tmp = 0.0;
+      const char* parsed = fast_double_parser::parse_number(start, &tmp);
+      if (parsed != nullptr && parsed == end) {
+        return static_cast<T>(tmp);
+      }
     }
     std::string tok(start, static_cast<size_t>(end - start));
     return __StringToTHelper<T, true>()(tok);

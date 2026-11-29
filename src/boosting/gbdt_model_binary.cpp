@@ -867,15 +867,55 @@ bool GBDT::LoadModelFromBinary(const char* buffer, size_t len) {
   const bool has_stats = (flags & kFlagHasStats) != 0;
   const bool has_diag = (flags & kFlagHasDiagnostics) != 0;
 
-  // Decompress and unshuffle all present zlib sections in parallel before
+  // Decode the compact tree index first so cheap metadata/leaf_dim/num_leaves
+  // checks run before allocating bulk section buffers and so categorical
+  // sections are only prefetched when at least one tree actually uses them.
+  ByteReader idx_r = section_reader(kSecTreeIndex);
+  const auto recs =
+      idx_r.View<TreeIndexRecord>(0, num_trees, "tree index");
+
+  uint32_t leaf_value_dim = 1;
+  bool any_cat_tree = false;
+  uint64_t total_nodes = 0, total_leaves = 0;
+  if (num_trees > 0) {
+    leaf_value_dim = recs[0].leaf_dim;
+    if (leaf_value_dim == 0) {
+      Log::Fatal("FALB: corrupt model -- tree 0 has leaf_dim=0");
+    }
+    if (leaf_value_dim > static_cast<uint32_t>(std::numeric_limits<int>::max())) {
+      Log::Fatal(
+          "FALB: corrupt model -- leaf_dim=%u exceeds this build's maximum %d",
+          leaf_value_dim, std::numeric_limits<int>::max());
+    }
+    for (uint64_t i = 0; i < num_trees; ++i) {
+      if (i > 0 && recs[i].leaf_dim != leaf_value_dim) {
+        Log::Fatal(
+            "FALB: corrupt model -- mixed leaf dimensions: tree 0 has %u but "
+            "tree %llu has %u",
+            leaf_value_dim, static_cast<unsigned long long>(i),  // NOLINT(runtime/int): %llu format
+            recs[i].leaf_dim);
+      }
+      if (recs[i].num_leaves == 0) {
+        Log::Fatal("FALB: corrupt model -- tree %llu has 0 leaves",
+                   static_cast<unsigned long long>(i));  // NOLINT(runtime/int): %llu format
+      }
+      if (has_cat && recs[i].num_cat > 0) {
+        any_cat_tree = true;
+      }
+      total_nodes += recs[i].num_leaves - 1;
+      total_leaves += recs[i].num_leaves;
+    }
+  }
+
+  // Decompress and unshuffle all present bulk zlib sections in parallel before
   // materializing trees. Missing sections are skipped here so need(id) still
   // reports them in deterministic order below.
   {
     std::vector<uint32_t> section_ids = {
-        kSecThresholdDictOffsets, kSecThresholdDictValues, kSecTreeIndex,
+        kSecThresholdDictOffsets, kSecThresholdDictValues,
         kSecSplitFeature, kSecThresholdIdx, kSecDecisionType,
         kSecLeftChild, kSecRightChild, kSecLeafValue};
-    if (has_cat) {
+    if (any_cat_tree) {
       section_ids.push_back(kSecCatBoundaries);
       section_ids.push_back(kSecCatThreshold);
     }
@@ -923,32 +963,6 @@ bool GBDT::LoadModelFromBinary(const char* buffer, size_t len) {
   const auto dict_off = doff_r.View<uint32_t>(0, dict_n_off, "dict offsets");
   const auto dict_val = dval_r.View<double>(0, dict_n_val, "dict values");
 
-  ByteReader idx_r = section_reader(kSecTreeIndex);
-  const auto recs =
-      idx_r.View<TreeIndexRecord>(0, num_trees, "tree index");
-
-  uint32_t leaf_value_dim = 1;
-  if (num_trees > 0) {
-    leaf_value_dim = recs[0].leaf_dim;
-    if (leaf_value_dim == 0) {
-      Log::Fatal("FALB: corrupt model -- tree 0 has leaf_dim=0");
-    }
-    if (leaf_value_dim > static_cast<uint32_t>(std::numeric_limits<int>::max())) {
-      Log::Fatal(
-          "FALB: corrupt model -- leaf_dim=%u exceeds this build's maximum %d",
-          leaf_value_dim, std::numeric_limits<int>::max());
-    }
-    for (uint64_t i = 1; i < num_trees; ++i) {
-      if (recs[i].leaf_dim != leaf_value_dim) {
-        Log::Fatal(
-            "FALB: corrupt model -- mixed leaf dimensions: tree 0 has %u but "
-            "tree %llu has %u",
-            leaf_value_dim, static_cast<unsigned long long>(i),  // NOLINT(runtime/int): %llu format
-            recs[i].leaf_dim);
-      }
-    }
-  }
-
   ByteReader sf_r = section_reader(kSecSplitFeature);
   ByteReader ti_r = section_reader(kSecThresholdIdx);
   ByteReader dt_r = section_reader(kSecDecisionType);
@@ -960,15 +974,6 @@ bool GBDT::LoadModelFromBinary(const char* buffer, size_t len) {
   const SectionEntry& lc = need(kSecLeftChild);
   const SectionEntry& rc = need(kSecRightChild);
   const SectionEntry& lv = need(kSecLeafValue);
-
-  // total counts, for the stats/diagnostics sub-array offsets
-  uint64_t total_nodes = 0, total_leaves = 0;
-  for (uint64_t i = 0; i < num_trees; ++i) {
-    if (recs[i].num_leaves == 0) Log::Fatal("FALB: corrupt model -- tree %llu has 0 leaves",
-                                            static_cast<unsigned long long>(i));  // NOLINT(runtime/int): %llu format
-    total_nodes += recs[i].num_leaves - 1;
-    total_leaves += recs[i].num_leaves;
-  }
 
   // The stats and diagnostics sections carry no per-array offsets: their whole
   // layout follows from the leaf counts above, so their length is known here.
@@ -1014,15 +1019,6 @@ bool GBDT::LoadModelFromBinary(const char* buffer, size_t len) {
     }
   };
 
-  bool any_cat_tree = false;
-  if (has_cat) {
-    for (uint64_t i = 0; i < num_trees; ++i) {
-      if (recs[i].num_cat > 0) {
-        any_cat_tree = true;
-        break;
-      }
-    }
-  }
   uint32_t cb_dtype = kDTypeU32;
   ByteReader cb_r(nullptr, 0);
   ByteReader ct_r(nullptr, 0);
