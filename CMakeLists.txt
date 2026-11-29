@@ -78,11 +78,19 @@ if(USE_CCACHE AND NOT MSVC)
       message(STATUS "Not using ccache ${FLC_CCACHE_VERSION} (${CCACHE_PROGRAM}): 4.8 or newer is required")
     else()
       # nvcc folds the working directory into internal symbol names, which ccache does not
-      # hash without -g; a per-build-directory namespace keeps cached objects byte-identical.
+      # hash without -g; a per-build-directory namespace keeps cached CUDA objects
+      # byte-identical. C and C++ objects do not embed the build directory (and ccache
+      # hashes cwd automatically under -g), so passing base_dir lets them share cache
+      # entries across build directories even when referencing generated build headers
+      # (e.g. nanoarrow_config.h).
       foreach(lang C CXX CUDA)
         # CUDA is enabled after this point, so CMake has not yet applied its environment launcher.
         if(NOT DEFINED CMAKE_${lang}_COMPILER_LAUNCHER AND NOT DEFINED ENV{CMAKE_${lang}_COMPILER_LAUNCHER})
-          set(CMAKE_${lang}_COMPILER_LAUNCHER "${CCACHE_PROGRAM};namespace=${CMAKE_BINARY_DIR}")
+          if(lang STREQUAL "CUDA")
+            set(CMAKE_${lang}_COMPILER_LAUNCHER "${CCACHE_PROGRAM};namespace=${CMAKE_BINARY_DIR}")
+          else()
+            set(CMAKE_${lang}_COMPILER_LAUNCHER "${CCACHE_PROGRAM};base_dir=${CMAKE_BINARY_DIR}")
+          endif()
         endif()
       endforeach()
       message(STATUS "Using ccache ${FLC_CCACHE_VERSION}: ${CCACHE_PROGRAM}")
@@ -496,6 +504,24 @@ if(USE_CUDA)
     else()
       set(CMAKE_CUDA_FLAGS "${CMAKE_CUDA_FLAGS} -O3")
     endif()
+    # Parallelize per-architecture cicc/ptxas invocations inside nvcc (CUDA 11.2+).
+    # Ignored by nvcc on single-architecture builds; bounded to 4 by default to
+    # avoid memory oversubscription when paired with parallel Ninja/Make builds.
+    set(
+      FALCATA_NVCC_THREADS
+      "4"
+      CACHE STRING
+      "Max nvcc --threads for multi-architecture CUDA builds (0 = all CPUs, 1 = disabled)"
+    )
+    if(
+      CMAKE_CUDA_COMPILER_ID STREQUAL "NVIDIA"
+      AND CUDAToolkit_VERSION VERSION_GREATER_EQUAL "11.2"
+      AND FALCATA_NVCC_THREADS MATCHES "^[0-9]+$"
+      AND NOT "${FALCATA_NVCC_THREADS}" STREQUAL "1"
+      AND NOT CMAKE_CUDA_FLAGS MATCHES "(^| )(--threads|-t)(=| |$)"
+    )
+      set(CMAKE_CUDA_FLAGS "${CMAKE_CUDA_FLAGS} --threads=${FALCATA_NVCC_THREADS}")
+    endif()
     message(STATUS "CMAKE_CUDA_FLAGS: ${CMAKE_CUDA_FLAGS}")
 
     add_definitions(-DUSE_CUDA)
@@ -730,6 +756,7 @@ set(
       src/treelearner/feature_parallel_tree_learner.cpp
       src/treelearner/gpu_tree_learner.cpp
       src/treelearner/gradient_discretizer.cpp
+      src/treelearner/linear_leaf_solver.cpp
       src/treelearner/linear_tree_learner.cpp
       src/treelearner/serial_tree_learner.cpp
       src/treelearner/tree_learner.cpp
@@ -743,9 +770,13 @@ set(
       src/boosting/cuda/cuda_score_updater.cu
       src/boosting/cuda/cuda_predictor.cpp
       src/boosting/cuda/cuda_predictor.cu
+      src/boosting/cuda/cuda_predictor_pairwise_float.cu
+      src/boosting/cuda/cuda_predictor_pairwise_double.cu
       src/metric/cuda/cuda_binary_metric.cpp
+      src/metric/cuda/cuda_multiclass_metric.cpp
       src/metric/cuda/cuda_pointwise_metric.cpp
       src/metric/cuda/cuda_regression_metric.cpp
+      src/metric/cuda/cuda_multiclass_metric.cu
       src/metric/cuda/cuda_pointwise_metric.cu
       src/objective/cuda/cuda_binary_objective.cpp
       src/objective/cuda/cuda_multiclass_objective.cpp

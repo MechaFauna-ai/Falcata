@@ -372,6 +372,12 @@ struct FalcataPlan {
   // whole warps (slots of -1 the kernel skips), so every warp holds one direction (a level of few leaves lasts as
   // long as its slowest warp). Every item still writes at its own task index: bit-identical.
   bool find_group_direction = true;  // key: find_group_direction
+  // mixed categorical+numerical warp+block dispatch, zero_as_missing (skip_default_bin) support in WarpFindBest, and
+  // fast categorical prefix scans (SequentialPrefixSumPair bounded to num_cat_thresholds + 64-bit accepted_mask).
+  // Breaks all-or-nothing warp_find disqualification: numerical tasks still run on the warp kernel while only the
+  // categorical/block-only tasks run in a compact block launch, writing disjoint slots in cuda_best_split_info_.
+  // Bit-identical to warp_find_mixed_cat:off.
+  bool warp_find_mixed_cat = true;   // key: warp_find_mixed_cat
   // 4-bit compact quantized construct with one thread per packed byte: the two
   // nibbles of a byte index one cell of a joint (lo, hi) shared histogram, so a
   // row costs one shared atomic per byte instead of one per column; each
@@ -539,6 +545,11 @@ struct FalcataPlan {
   // the allocation). Same cells, same per-cell wrapping sum, same visitation order: bit-identical. Off by default:
   // with pair_code5_slots / pair_code5_tall's tall blocks the flat flush made a Numerai round 0.5% slower (RTX 5090).
   bool pair_code5_epilogue = false;  // key: pair_code5_epilogue
+  // pair_code5_flat_table: precomputed flat marginal flush table (PairJointMarginalDesc, 8 bytes/marginal, uploaded via
+  // TreeStartMetaBatch) so all threads of the block flush marginals with coalesced loads and global atomics, zero
+  // partition walks, and shorter register live ranges across the hot row loop. Composed with pair_code5_flat.
+  // Same cells, same integer sums: bit-identical.
+  bool pair_code5_flat_table = true;  // key: pair_code5_flat_table
   // pair_hist on levels with several leaf pairs: every leaf takes the largest
   // leaf's rows per thread, so small leaves fill a few whole blocks instead of
   // spreading a few rows over every block row (each block zeroes and flushes
@@ -661,11 +672,22 @@ struct FalcataPlan {
   // global scratch the kernel staged them in (num_class doubles per thread, six passes). The same max,
   // the same exponentials summed in class order, one division per class: bit-identical.
   bool softmax_registers = true;  // key: softmax_registers
-  // binary logloss gradients (with or without sample and label weights): the response and hessian evaluated with ~16 FP64 operations per row (the
-  // exponential's tail in fp32, an fp32 reciprocal refined by one double Newton step) instead of ~50 (libdevice exp, a
-  // correctly rounded division), to a proven relative error bound; a row's floats are stored from it only when every
-  // double within the bound rounds to the same float (its distance to the nearest float rounding midpoint), otherwise
-  // the original double expression runs. The same stored floats: bit-identical.
+  // multiclass softmax gradients (CUDAMulticlassSoftmax, num_class <= 32, with softmax_registers and float score_t):
+  // cancellation-free reduced-FP64 evaluation -- exp(s[k] - wmax) for k != kmax with a 512-entry 2^(j/512) table and
+  // fp32 quadratic-tail Horner, one fp32 reciprocal + one double Newton step for 1 / (1 + S_other), and
+  // 1 - p[kmax] = S_other * inv_wsum (eliminating catastrophic cancellation in 1 - p as p -> 1; for S_other < 2^-55,
+  // original wsum == 1.0 exactly; for S_other in [2^-55, ~1e-5] where kmax's margin fails, Dekker FastTwoSum certifies
+  // exact class-order wsum_ord == wsum_orig so only one FP64 division runs). Each output float is settled via integer
+  // rounding only when every double within the proven error bound (including the original double's N * 2^-53 / qmax
+  // cancellation bound on kmax) rounds to the same float; otherwise the row runs the original exact double expression.
+  // Bit-identical.
+  bool softmax_fp64_lean = true;  // key: softmax_fp64_lean
+  // binary logloss and Poisson regression gradients (with or without sample and label weights): the response and
+  // hessian evaluated with reduced FP64 operations per row (the exponential's tail in fp32, and for binary an fp32
+  // reciprocal refined by one double Newton step) instead of libdevice exp (and division), to a proven relative error
+  // bound; a row's floats are stored from it only when every double within the bound rounds to the same float (its
+  // distance to the nearest float rounding midpoint), otherwise the original double expression runs. The same stored
+  // floats: bit-identical.
   bool gradient_fp64_lean = true;  // key: gradient_fp64_lean
   // random forest (boosting=rf) on the CUDA device with the CUDA objective (ObjectiveFunction::CreateObjectiveFunction
   // excluded rf from it), so the forest boosts on the device like gbdt: the constant gradients and hessians are
@@ -956,6 +978,12 @@ struct FalcataPlan {
   // Otherwise the standard table and partitions. The histogram's layout, bins and integer sums are the same:
   // bit-identical.
   bool dense_wide_hist = true;      // key: dense_wide_hist
+  // dense_wide_hist opt-in dynamic shared memory up to 4x (96 KB, 24576 bins) on GPUs with >= 96 KB opt-in SMEM
+  // per block (and 8x = 192 KB, 49152 bins where opt-in >= 196 KB), with 2 * 504 threads/block so 1 block/SM keeps
+  // full warp occupancy while reducing partition count on wide multi-partition data (>= 4 resulting partitions,
+  // avoiding SM-parallelism and L1 regressions on narrow few-partition shapes like Year). Off restores the 48 KB
+  // static cap. Bit-identical.
+  bool dense_wide_hist_96k = true;  // key: dense_wide_hist_96k
   // quantized two-sync level prefix: K = min(floor(log2(num_leaves)), max_depth - 1, 10), with no depth cap when
   // max_depth is unlimited. Only eligible depth-limited host flows use this prefix (where device_tree's depth bound
   // holds, the complete device tree replaces it). Where the leaf budget cannot bind, run device-driven: the host enqueues
@@ -996,6 +1024,12 @@ struct FalcataPlan {
   // which no search, simulation or renumbering reads: bit-identical. device_tree:off: the host's selective loop for
   // the whole tree (the removed selective_device_prefix key's static first levels are gone).
   bool device_tree = true;          // key: device_tree
+  // selective trees (device_tree + device_levels, quantized, single GPU, scalar numerical leaves, num_leaves >= 128):
+  // after the dynamic R1 device levels stop at the first binding level, keep the binding levels on the device using
+  // parallel R3 (cuda_selective_r3) in a captured two-level device loop instead of reading back and running the
+  // host's two-sync selective loop per level. Same greedy order, tie-break and collapse: bit-identical. Off: the host
+  // selective loop takes over at the first binding level.
+  bool selective_r3_device = true;  // key: selective_r3_device
   // the complete device tree's lean tree end (no split-batch readback or host leaf bookkeeping, the final level's
   // inline leaf map (the map-only pass when every row is in the tree) and the one-kernel slab readback) for every
   // objective boosted on the device (binary, multiclass, ranking, L1 / quantile / MAPE renewed on the device, ...),
@@ -1114,6 +1148,7 @@ struct FalcataPlan {
     if (key == "find_prune_sure") return &find_prune_sure;
     if (key == "find_split_small") return &find_split_small;
     if (key == "find_group_direction") return &find_group_direction;
+    if (key == "warp_find_mixed_cat") return &warp_find_mixed_cat;
     if (key == "pair_hist") return &pair_hist;
     if (key == "per_pair_rows") return &per_pair_rows;
     if (key == "compact_row_interleave") return &compact_row_interleave;
@@ -1135,6 +1170,7 @@ struct FalcataPlan {
     if (key == "pair_code5_slots") return &pair_code5_slots;
     if (key == "pair_code5_tall") return &pair_code5_tall;
     if (key == "pair_code5_epilogue") return &pair_code5_epilogue;
+    if (key == "pair_code5_flat_table") return &pair_code5_flat_table;
     if (key == "level_row_blocks") return &level_row_blocks;
     if (key == "dense_level_row_blocks") return &dense_level_row_blocks;
     if (key == "dense_block_map") return &dense_block_map;
@@ -1151,6 +1187,7 @@ struct FalcataPlan {
     if (key == "bagged_code_view") return &bagged_code_view;
     if (key == "bagging_fused_scan") return &bagging_fused_scan;
     if (key == "softmax_registers") return &softmax_registers;
+    if (key == "softmax_fp64_lean") return &softmax_fp64_lean;
     if (key == "gradient_fp64_lean") return &gradient_fp64_lean;
     if (key == "rf_device_objective") return &rf_device_objective;
     if (key == "rf_lazy_train_score") return &rf_lazy_train_score;
@@ -1189,8 +1226,10 @@ struct FalcataPlan {
     if (key == "shape_memo") return &shape_memo;
     if (key == "wide_partitions") return &wide_partitions;
     if (key == "dense_wide_hist") return &dense_wide_hist;
+    if (key == "dense_wide_hist_96k") return &dense_wide_hist_96k;
     if (key == "device_levels") return &device_levels;
     if (key == "device_tree") return &device_tree;
+    if (key == "selective_r3_device") return &selective_r3_device;
     if (key == "device_tree_lean_end") return &device_tree_lean_end;
     if (key == "device_bynode_masks") return &device_bynode_masks;
     if (key == "device_level_graph") return &device_level_graph;
@@ -1475,9 +1514,10 @@ inline bool FalcataVerifyEnabled() {
  *  - ``r3rebuild``  test hook for the parallel shadow: rebuilds its kept order
  *    from the records on every level
  *  - ``predict_kernel=row|tile`` the CUDA predictor's deterministic mode uses this kernel for raw scores instead of
- *    the one its plan picks, and ``predict_ilp=N`` (walks in flight per thread), ``predict_tile_rows=N`` (rows per
- *    block) and ``predict_tile_trees=N`` (trees per tile) set its shape: for benchmarks; both kernels are exact, so
- *    none changes any result
+ *    the one its plan picks, and ``predict_ilp=N`` (walks in flight per thread; non-default debug ILP instantiations
+ *    are guarded behind ``FALCATA_PREDICT_DEBUG_KERNELS`` and fall back cleanly to the default ILP otherwise),
+ *    ``predict_tile_rows=N`` (rows per block) and ``predict_tile_trees=N`` (trees per tile) set its shape: for
+ *    benchmarks; both kernels are exact, so none changes any result
  *  - ``predict_wave_groups=N``, ``predict_spans=N``, ``predict_target_blocks=N``, ``predict_stage=0|1`` and
  *    ``predict_compact=0|1``, ``predict_threads=N``, ``predict_group_lanes=1|2|4|8``, ``predict_task_groups=1|2|4|8``
  *    and ``predict_out_chunk=N`` set the shape of the default (pairwise) mode's kernel: groups
