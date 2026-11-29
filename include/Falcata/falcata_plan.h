@@ -101,6 +101,12 @@ struct FalcataPlan {
   // happens to repeat is not promised to (only nonquant_deterministic is). Off = the float-atomic kernels for every
   // training without the key. Scalar trees on a device that holds the fixed-point table only.
   bool nonquant_hist_cost = true;  // key: nonquant_hist_cost
+  // non-quantized levels the host launches (the one-sync and selective flows of trees the complete device tree does
+  // not take: a binding leaf budget, max_depth > 11, num_leaves > 2047, device_tree:off) construct in fixed point
+  // wherever the training's histograms are the fixed-point ones (nonquant_deterministic, or nonquant_hist_cost's
+  // choice), like the device levels. Off = those levels take the deterministic double-slot construct (one private
+  // global-memory histogram row per thread lane and a merge), which is deterministic too and many times slower
+  bool nonquant_host_fixed = true;  // key: nonquant_host_fixed
   // per-tree compact column view for quantized construct at any
   // 0 < feature_fraction < 1 (win scales with the excluded fraction:
   // ~3.4x at ff=0.1, ~1.1x at ff=0.6)
@@ -1085,6 +1091,7 @@ struct FalcataPlan {
     if (key == "hybrid") return &hybrid;
     if (key == "nonquant_deterministic") return &nonquant_deterministic;
     if (key == "nonquant_hist_cost") return &nonquant_hist_cost;
+    if (key == "nonquant_host_fixed") return &nonquant_host_fixed;
     if (key == "compact_quant") return &compact_quant;
     if (key == "row_batch") return &row_batch;
     if (key == "fused_root_hist") return &fused_root_hist;

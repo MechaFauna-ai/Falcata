@@ -187,6 +187,46 @@ def test_nonquant_device_tree_fallback_cuda(extra, line):
 @pytest.mark.parametrize(
     "extra",
     [
+        # a binding leaf budget (selective one-sync), depth-limited and unbounded
+        {"num_leaves": 40, "max_depth": 6},
+        {"num_leaves": 40, "max_depth": -1},
+        # one level past the device tree's bound (one-sync)
+        {"num_leaves": 4095, "max_depth": 12, "min_data_in_leaf": 1},
+        # the complete device tree switched off (one-sync)
+        {"cuda_plan": "auto,device_tree:off"},
+    ],
+)
+def test_nonquant_host_levels_construct_in_fixed_point_cuda(extra):
+    """cuda_plan key nonquant_host_fixed (default on): the non-quantized levels the host launches construct in fixed
+    point where the training's histograms are the fixed-point ones (here the key nonquant_deterministic), and train
+    the model of the double-slot construct they took before (the key's off arm)."""
+    X, y = _data("regression", 20000, 30)
+    base = {**_params("reg-63-6"), **extra}
+    plan = f"{base['cuda_plan']},{_DET}"
+    diag_on, pred_on = _train_diag({**base, "cuda_plan": plan}, 3, X, y)
+    diag_off, pred_off = _train_diag({**base, "cuda_plan": plan + ",nonquant_host_fixed:off"}, 3, X, y)
+    assert "nonquant host level construct: fixed_point\n" in diag_on, diag_on[-3000:]
+    assert "nonquant host level construct: double_slot\n" in diag_off, diag_off[-3000:]
+    assert "device_tree: complete" not in diag_on
+    np.testing.assert_array_equal(pred_on, pred_off)
+
+
+@_REQUIRES_CUDA
+def test_nonquant_host_fixed_leaves_float_atomic_trainings_alone_cuda():
+    # without nonquant_deterministic, and nonquant_hist_cost off: the float-atomic histograms, whose host levels keep
+    # the double-slot construct with the key on or off
+    X, y = _data("regression", 20000, 30)
+    base = {**_params("reg-63-6", "auto,nonquant_hist_cost:off"), "num_leaves": 40, "max_depth": 6}
+    diag, pred = _train_diag(base, 3, X, y)
+    assert "nonquant host level construct: double_slot\n" in diag, diag[-3000:]
+    _, pred_off = _train_diag({**base, "cuda_plan": base["cuda_plan"] + ",nonquant_host_fixed:off"}, 3, X, y)
+    np.testing.assert_array_equal(pred, pred_off)
+
+
+@_REQUIRES_CUDA
+@pytest.mark.parametrize(
+    "extra",
+    [
         {"data_sample_strategy": "goss"},
         # sequential random-forest trees (forest_batched:off; slot groups keep their own loop, forest_slots)
         {"boosting": "rf", "bagging_fraction": 0.632, "bagging_freq": 1, "cuda_plan": "auto,forest_batched:off"},

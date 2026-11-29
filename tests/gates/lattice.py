@@ -1463,6 +1463,20 @@ def build_cells():
     ]:
         cell(f"route/{cid}", profile, params, rounds=rounds, **extra)
 
+    # nonquant_host_fixed: the host-launched non-quantized levels (selective, one-sync past the device tree's bound)
+    # construct in fixed point; off, the double-slot deterministic construct, which must train the same model
+    for cid, params in [
+        ("r05-nq-selective", {"quant_mode": "none", "num_leaves": 31, "max_depth": -1}),
+        ("r04b-nq-onesync", {"quant_mode": "none", "num_leaves": 4095, "max_depth": 12, "min_data_in_leaf": 1}),
+    ]:
+        cell(
+            f"dense/flip-nonquant_host_fixed-{cid}",
+            "dense",
+            {**params, "cuda_plan": "auto,nonquant_host_fixed:off"},
+            rounds=25 if cid == "r05-nq-selective" else 5,
+            equal_to=f"route/{cid}",
+        )
+
     # split_packed_read8: 8-bit row data under feature sampling (continuous columns with NaN, max_bin 63 -- the
     # shape no 4-bit profile covers) reads each split column straight from the row matrix instead of a per-tree
     # column-major gather. Flipping it off must train the same model: depth-limited and leaf-wise (selective)

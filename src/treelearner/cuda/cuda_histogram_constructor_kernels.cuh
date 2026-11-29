@@ -5465,7 +5465,16 @@ void CUDAHistogramConstructor::LaunchConstructHistogramBatchedKernelInner0(
   // (a device level takes neither: the complete non-quantized device tree constructs in fixed point, as the
   // non-quantized graph loop it replaced did)
   const bool count_batched = dense_dls == nullptr && CountBatchedEligible();
-  const bool det_batched = dense_dls == nullptr && !count_batched && DetDenseBatchedEligible(num_pairs);
+  // cuda_plan key nonquant_host_fixed: a fixed-point launch keeps its level (the shared-memory integer construct of
+  // the device levels) instead of handing it to the double-slot one
+  const bool host_fixed = nq_fixed_launch_ && FalcataPlan::Get().nonquant_host_fixed;
+  const bool det_batched = dense_dls == nullptr && !count_batched && !host_fixed && DetDenseBatchedEligible(num_pairs);
+  if (dense_dls == nullptr && !use_quantized_grad_ && !count_batched && !nq_host_construct_reported_ &&
+      FalcataDebug().diag) {
+    nq_host_construct_reported_ = true;
+    fprintf(stderr, "[hybrid-diag] nonquant host level construct: %s\n",
+            det_batched ? "double_slot" : (nq_fixed_launch_ ? "fixed_point" : "float_atomic"));
+  }
   // nonquant_deterministic: every non-quantized arm below the count and deterministic ones launches the batched
   // kernel with this launch's accumulator, so under a fixed-point launch they all leave int64 words for the convert
   // (set once for the whole region, so no arm can miss it)
