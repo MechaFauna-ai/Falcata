@@ -2790,22 +2790,23 @@ bool TryEnsureQuantDenseDynSharedMemoryForBin(const size_t smem_bytes) {
   return true;
 }
 
+// The gradient source of a batch is ONE pointer with a selected offset: gh_base is the gradient buffer, read at the
+// row indices, or (cuda_plan key partition_pack_gh, packed_gh) the leaf's gradients in partition order, read at
+// gh_pos + j * gh_step. Two pointers with a branch around two unrolled sets of loads keep both sets live in every
+// batch size and cost the pair-joint kernels up to 36 registers (CUDA 13.2, sm_120: the device-level kernels
+// 72 -> 108), which lowers PairJointMaxThreadsPerBlock and takes the whole-row and code-word constructs away from
+// every shape whose row block needs more threads.
 template <int N, bool PREFETCH, bool CODE5 = false>
 __device__ __forceinline__ void ConstructPairRowBatch(
-    const data_size_t (&idx)[N], const int32_t* cuda_gradients_and_hessians,
-    const int32_t* leaf_gh_cur, const data_size_t gh_step,
+    const data_size_t (&idx)[N], const int32_t* gh_base,
+    const bool packed_gh, const data_size_t gh_pos, const data_size_t gh_step,
     const uint8_t* data_ptr, const int row_stride, const int byte_idx, const uint32_t hi_span, const uint32_t hi_mask,
     int32_t* joint,
     const data_size_t* next_src = nullptr, const data_size_t next_step = 0, data_size_t* next_idx = nullptr) {
   int32_t g[N];
   uint32_t cells[N];
-  if (leaf_gh_cur != nullptr) {
 #pragma unroll
-    for (int j = 0; j < N; ++j) g[j] = __ldg(leaf_gh_cur + j * gh_step);
-  } else {
-#pragma unroll
-    for (int j = 0; j < N; ++j) g[j] = __ldg(cuda_gradients_and_hessians + idx[j]);
-  }
+  for (int j = 0; j < N; ++j) g[j] = __ldg(gh_base + (packed_gh ? gh_pos + j * gh_step : idx[j]));
   if (PREFETCH) {
 #pragma unroll
     for (int j = 0; j < N; ++j) next_idx[j] = __ldg(next_src + j * next_step);
@@ -2884,8 +2885,10 @@ __device__ __forceinline__ void ConstructDiscretizedHistogramPairJointInner(
   }
   __syncthreads();
   const data_size_t* data_indices_ref_this_block = data_indices_ref + block_start;
-  const int32_t* leaf_gh_this_block = (!DIRECT && smaller_leaf_splits->leaf_gh_in_leaf != nullptr) ?
-    smaller_leaf_splits->leaf_gh_in_leaf + block_start : nullptr;
+  // cuda_plan key partition_pack_gh: the leaf's gradients in partition order (see ConstructPairRowBatch)
+  const bool packed_gh = !DIRECT && smaller_leaf_splits->leaf_gh_in_leaf != nullptr;
+  const int32_t* const gh_base = packed_gh ? smaller_leaf_splits->leaf_gh_in_leaf + block_start :
+                                             cuda_gradients_and_hessians;
   const data_size_t block_num_data = max(0, min(num_data_in_smaller_leaf - block_start, num_data_per_thread * static_cast<data_size_t>(blockDim.y)));
   const data_size_t num_iteration_total = (block_num_data + blockDim.y - 1) / blockDim.y;
   const data_size_t remainder = block_num_data % blockDim.y;
@@ -2919,7 +2922,7 @@ __device__ __forceinline__ void ConstructDiscretizedHistogramPairJointInner(
         data_size_t idx[kB];
 #pragma unroll
         for (int j = 0; j < kB; ++j) idx[j] = block_start + inner_data_index + j * by;
-        ConstructPairRowBatch<kB, false, CODE5>(idx, cuda_gradients_and_hessians, nullptr, by, data_ptr, row_stride,
+        ConstructPairRowBatch<kB, false, CODE5>(idx, gh_base, false, 0, by, data_ptr, row_stride,
                                                 row_byte, row_hi, hi_mask, joint);
         inner_data_index += kB * by;
       }
@@ -2931,9 +2934,8 @@ __device__ __forceinline__ void ConstructDiscretizedHistogramPairJointInner(
         // without a next batch, re-read the current (valid) positions; the values go unused
         const bool has_next = i + 2 * kB <= num_iteration_this;
         const data_size_t* next_src = data_indices_ref_this_block + inner_data_index + (has_next ? kB * by : 0);
-        const int32_t* leaf_gh_cur = leaf_gh_this_block != nullptr ? leaf_gh_this_block + inner_data_index : nullptr;
         data_size_t next_idx[kB];
-        ConstructPairRowBatch<kB, true, CODE5>(idx, cuda_gradients_and_hessians, leaf_gh_cur, by, data_ptr, row_stride,
+        ConstructPairRowBatch<kB, true, CODE5>(idx, gh_base, packed_gh, inner_data_index, by, data_ptr, row_stride,
                                                row_byte, row_hi, hi_mask, joint, next_src, has_next ? by : 0, next_idx);
 #pragma unroll
         for (int j = 0; j < kB; ++j) idx[j] = next_idx[j];
@@ -2947,8 +2949,7 @@ __device__ __forceinline__ void ConstructDiscretizedHistogramPairJointInner(
         idx[j] = DIRECT ? block_start + inner_data_index + j * by :
                           __ldg(data_indices_ref_this_block + inner_data_index + j * by);
       }
-      const int32_t* leaf_gh_cur = leaf_gh_this_block != nullptr ? leaf_gh_this_block + inner_data_index : nullptr;
-      ConstructPairRowBatch<16, false, CODE5>(idx, cuda_gradients_and_hessians, leaf_gh_cur, by, data_ptr, row_stride,
+      ConstructPairRowBatch<16, false, CODE5>(idx, gh_base, packed_gh, inner_data_index, by, data_ptr, row_stride,
                                               row_byte, row_hi, hi_mask, joint);
       inner_data_index += 16 * by;
       i += 16;
@@ -2960,8 +2961,7 @@ __device__ __forceinline__ void ConstructDiscretizedHistogramPairJointInner(
         idx[j] = DIRECT ? block_start + inner_data_index + j * by :
                           __ldg(data_indices_ref_this_block + inner_data_index + j * by);
       }
-      const int32_t* leaf_gh_cur = leaf_gh_this_block != nullptr ? leaf_gh_this_block + inner_data_index : nullptr;
-      ConstructPairRowBatch<8, false, CODE5>(idx, cuda_gradients_and_hessians, leaf_gh_cur, by, data_ptr, row_stride,
+      ConstructPairRowBatch<8, false, CODE5>(idx, gh_base, packed_gh, inner_data_index, by, data_ptr, row_stride,
                                              row_byte, row_hi, hi_mask, joint);
       inner_data_index += 8 * by;
       i += 8;
@@ -2973,8 +2973,7 @@ __device__ __forceinline__ void ConstructDiscretizedHistogramPairJointInner(
         idx[j] = DIRECT ? block_start + inner_data_index + j * by :
                           __ldg(data_indices_ref_this_block + inner_data_index + j * by);
       }
-      const int32_t* leaf_gh_cur = leaf_gh_this_block != nullptr ? leaf_gh_this_block + inner_data_index : nullptr;
-      ConstructPairRowBatch<4, false, CODE5>(idx, cuda_gradients_and_hessians, leaf_gh_cur, by, data_ptr, row_stride,
+      ConstructPairRowBatch<4, false, CODE5>(idx, gh_base, packed_gh, inner_data_index, by, data_ptr, row_stride,
                                              row_byte, row_hi, hi_mask, joint);
       inner_data_index += 4 * by;
       i += 4;
@@ -2982,8 +2981,7 @@ __device__ __forceinline__ void ConstructDiscretizedHistogramPairJointInner(
     for (; i < num_iteration_this; ++i) {
       const data_size_t idx[1] = {DIRECT ? block_start + inner_data_index :
                                            data_indices_ref_this_block[inner_data_index]};
-      const int32_t* leaf_gh_cur = leaf_gh_this_block != nullptr ? leaf_gh_this_block + inner_data_index : nullptr;
-      ConstructPairRowBatch<1, false, CODE5>(idx, cuda_gradients_and_hessians, leaf_gh_cur, by, data_ptr, row_stride,
+      ConstructPairRowBatch<1, false, CODE5>(idx, gh_base, packed_gh, inner_data_index, by, data_ptr, row_stride,
                                              row_byte, row_hi, hi_mask, joint);
       inner_data_index += by;
     }
