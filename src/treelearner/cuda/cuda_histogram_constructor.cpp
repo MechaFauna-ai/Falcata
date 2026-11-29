@@ -857,7 +857,11 @@ bool CUDAHistogramConstructor::BuildCompactView(const std::vector<int8_t>& is_fe
         }
         if (fits && !marginals_h.empty()) {
           if (compact_pair_marginal_descs_.Size() < marginals_h.size()) {
-            compact_pair_marginal_descs_.Resize(marginals_h.size());
+            // one descriptor per (sampled column, bin): at most the dataset's bins. Sized for all of them at once, so
+            // the buffer the device-level graph key holds by pointer (cuda_plan key device_graph_indirect) does not
+            // move every time a tree samples more bins than any tree before it
+            compact_pair_marginal_descs_.Resize(
+                std::max(marginals_h.size(), static_cast<size_t>(std::max(num_total_bin_, 0))));
           }
           tree_start_uploads_.Upload(compact_pair_marginal_descs_.RawData(), marginals_h.data(), marginals_h.size());
           compact_pair_num_marginals_ = static_cast<int>(marginals_h.size());
