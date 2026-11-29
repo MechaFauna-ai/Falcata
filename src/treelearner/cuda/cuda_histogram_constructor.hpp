@@ -765,6 +765,10 @@ class CUDAHistogramConstructor {
         key->push_back(reinterpret_cast<const void*>(static_cast<intptr_t>(v)));
       }
       key->push_back(static_cast<const void*>(cuda_used_feature_info_.RawDataReadOnly()));
+      // cuda_plan key pair_code5_flat_table: the marginal table the code-word epilogue takes by pointer (it grows to
+      // the largest tree's entry count); the count itself is read from the graph params
+      key->push_back(use_compact_view_ ?
+        static_cast<const void*>(compact_pair_marginal_descs_.RawDataReadOnly()) : nullptr);
       if (FalcataDebug().diag) {
         fprintf(stderr, "[hybrid-diag] device_tree: layout partcols=%d partjoint=%d construct=%d\n",
                 max_num_compact_cols_per_partition_, compact_pair_joint_max_, shape->kernel_kind);

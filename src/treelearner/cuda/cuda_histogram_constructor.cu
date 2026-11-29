@@ -2237,6 +2237,8 @@ void CUDAHistogramConstructor::FillDeviceTreeGraphParams(
   params->per_pair_min_rows = shape.per_pair_min_rows;
   params->whole_row_partitions = shape.whole_row_partitions;
   params->num_grad_quant_bins = use_quantized_grad_ ? num_grad_quant_bins_ : 0;
+  // cuda_plan key pair_code5_flat_table: one descriptor per (sampled column, bin), a different count every sampled tree
+  params->num_pair_marginals = compact_pair_num_marginals_;
 }
 
 void CUDAHistogramConstructor::DeviceLevelConstructShape(CUDADeviceLevelConstructShape* shape) {
@@ -2416,7 +2418,7 @@ void CUDAHistogramConstructor::LaunchDeviceLevelPairJoint(const CUDAHybridPairDe
     static_cast<data_size_t>(0),
     PairJointBlockPrefix{},
     compact_pair_marginal_descs_.RawDataReadOnly(),
-    compact_pair_num_marginals_,
+    indirect ? 0 : compact_pair_num_marginals_,
     device_level_state_,
     gp);
   CUDASUCCESS_OR_FATAL(cudaPeekAtLastError());  // a new launch shape: its launch errors surface

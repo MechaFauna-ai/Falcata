@@ -3445,6 +3445,8 @@ __device__ __forceinline__ void PairJointBatchedBody(FALCATA_PAIR_JOINT_BATCHED_
     const int eff_num_grad_quant_bins = graph_params != nullptr ? graph_params->num_grad_quant_bins : num_grad_quant_bins;
     const int eff_whole_row_partitions = graph_params != nullptr ? graph_params->whole_row_partitions : whole_row_partitions;
     const uint32_t eff_whole_row_joint = graph_params != nullptr ? graph_params->whole_row_joint : whole_row_joint;
+    // (cuda_plan key pair_code5_flat_table: the marginal table is rewritten in place every tree, its length with it)
+    const int eff_num_marginals = graph_params != nullptr ? graph_params->num_pair_marginals : num_marginals;
     const data_size_t level_min_rows = dls->construct_min_rows;
     const bool direct = total <= static_cast<int>(gridDim.y);
     __shared__ int s_block_row;
@@ -3471,7 +3473,7 @@ __device__ __forceinline__ void PairJointBatchedBody(FALCATA_PAIR_JOINT_BATCHED_
         feature_partition_column_index_offsets, packed_partition_byte_offsets, num_data, min_data_in_leaf,
         min_sum_hessian_in_leaf, eff_per_pair_min_grid, eff_per_pair_min_rows, saturation_floor_total,
         eff_num_grad_quant_bins, eff_whole_row_partitions, eff_whole_row_joint, level_min_rows, block_prefix,
-        marginal_descs, num_marginals, dls, graph_params, shared_joint,
+        marginal_descs, eff_num_marginals, dls, graph_params, shared_joint,
         static_cast<unsigned int>(pair), vb - dls->construct_block_start[pair], dls->construct_grid_y,
         dls->live_pairs);
       if (direct) {
@@ -5968,8 +5970,25 @@ void CUDAHistogramConstructor::LaunchConstructHistogramBatchedKernelInner0(
         : &CUDAConstructDiscretizedHistogramDenseBatchedDynKernel<BIN_TYPE, PackRaw8, false>;
       const size_t dyn_smem = QuantDenseDynSmem(reinterpret_cast<const void*>(kernel));
       if (use_compact_view_) {
+        // cuda_plan key device_graph_indirect: as the static-table compact launches in launch_dense_quant, a device
+        // level takes the bucketed block shape DeviceLevelConstructShape mapped (the pairs kernel's block map and the
+        // graph key hold that shape, not this tree's exact column count)
+        dim3 launch_block_dim = block_dim;
+        if (dense_dls != nullptr) {
+          if (device_tree_graph_params_ != nullptr) {
+            int bx = 0;
+            int by = 0;
+            BucketDenseCompactBlockDim(num_grad_quant_bins_, &bx, &by);
+            launch_block_dim = dim3(bx, by);
+          }
+          CUDADeviceLevelConstructShape shape;
+          DeviceLevelConstructShape(&shape);
+          CHECK_EQ(shape.pair_mode, 0);
+          CHECK_EQ(shape.block_x, static_cast<int>(launch_block_dim.x));
+          CHECK_EQ(shape.block_y, static_cast<int>(launch_block_dim.y));
+        }
         for (const DenseLaunchChunk& dense_chunk : dense_chunks) {
-          kernel<<<dense_chunk.grid, block_dim, dyn_smem, cuda_stream_>>>(
+          kernel<<<dense_chunk.grid, launch_block_dim, dyn_smem, cuda_stream_>>>(
             pair_descs + dense_chunk.pair_base,
             reinterpret_cast<const int32_t*>(cuda_gradients_),
             reinterpret_cast<const BIN_TYPE*>(NibbleViewData()),

@@ -269,7 +269,11 @@ struct alignas(16) CUDADeviceTreeGraphParams {
   int num_used_tasks;
   int warp_num_narrow;
   int warp_num_wide;
-  int pad0_[2];
+  // histogram construct (cuda_plan key pair_code5_flat_table): entries of the pair-joint marginal table this tree
+  int num_pair_marginals;
+  // split finder (cuda_plan key warp_find_mixed): this tree's block-only tasks, the live blocks of the block finder's
+  // bucketed launch over them beside the warp launch (0: no such launch)
+  int num_block_only_tasks;
   uint64_t warp_split_max_blocks;
   double hessian_ridge_quanta;
 };
