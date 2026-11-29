@@ -51,6 +51,7 @@ ALL_KEYS = {
     "construct_h2d_overlap": True,
     "construct_tile_bin": True,
     "construct_tile_bin_f32": True,
+    "construct_tile_bin_f32_host": False,
     "efb_precheck": True,
     "batch_reghist": True,
     "gh_interleave": True,

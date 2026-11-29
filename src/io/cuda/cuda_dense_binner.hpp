@@ -163,6 +163,7 @@ class CUDADenseBinnerCtx {
   // one-column groups on tiled dtypes (int8/uint8, int16/uint16/fp16, float32):
   // BinChunk uses the tile kernel for row-major inputs
   bool tiled_ = false;
+  bool tile_bin_f32_ = false;  // the construct_tile_bin_f32 kernels serve this session
   // the tile kernel's rows per block and threads (cuda_plan keys construct_tile_rows, construct_tile_threads)
   int tile_rows_ = 64;
   int tile_threads_ = 256;

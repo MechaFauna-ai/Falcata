@@ -2777,7 +2777,7 @@ class DeviceDatasetBuilder {
                  total_nrow_);
     }
     if (dataset_ == nullptr) {
-      InitDataset();
+      InitDataset(is_device);
     }
     if (is_device) {
       // the producer of the chunk may still have work in flight
@@ -2806,7 +2806,7 @@ class DeviceDatasetBuilder {
   }
 
  private:
-  void InitDataset() {
+  void InitDataset(bool first_chunk_is_device) {
     if (reference_ == nullptr) {
       if (sample_cursor_ != total_nrow_) {
         Log::Fatal("the sampling phase covered %d of the declared %d rows; "
@@ -2837,7 +2837,8 @@ class DeviceDatasetBuilder {
     }
     binner_.reset(dataset_->GPUDenseBinnerBegin(
         DenseBinnerDTypeFromCApi(data_type_), ncol_,
-        /*host_input_possible=*/true, missing_sentinel_));
+        /*host_input_possible=*/true,
+        /*input_is_device=*/first_chunk_is_device, missing_sentinel_));
   }
 
   // bitwise copies of the given chunk-local rows of a host chunk into the

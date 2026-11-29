@@ -31,6 +31,10 @@ _REQUIRES_CUDA = pytest.mark.skipif(
     reason="requires CUDA-enabled Falcata build (set TASK=cuda)",
 )
 
+# host-resident input keeps the double-bounds kernel by default; this plan routes it through the tiled kernels too
+HOST_ON = "auto,construct_tile_bin_f32_host:on"
+_TILE_F32_LINE = "float32 / 16-bit tile binning (construct_tile_bin_f32)"
+
 BASE_PARAMS = {
     "objective": "regression",
     "device_type": "cuda",
@@ -242,7 +246,7 @@ def test_construct_tile_bin_f32_key_parses():
             "device_type": "cpu",
             "quant_mode": "none",
             "verbosity": -1,
-            "cuda_plan": f"auto,construct_tile_bin_f32:{good}",
+            "cuda_plan": f"auto,construct_tile_bin_f32:{good},construct_tile_bin_f32_host:{good}",
         }
         flc.Dataset(X, label=y, params=p).construct()
     bad_p = {
@@ -257,6 +261,43 @@ def test_construct_tile_bin_f32_key_parses():
 
 
 @_REQUIRES_CUDA
+@pytest.mark.parametrize("dtype", [np.float32, np.int16])
+def test_tile_bin_f32_serves_device_input_and_host_only_on_request_cuda(dtype, tmp_path, captured_log):
+    """The tiled float32 / 16-bit kernels run for device-resident input by default, for host-resident input only
+    under construct_tile_bin_f32_host, and never under construct_tile_bin_f32:off; the Dataset is the same."""
+    rng = np.random.default_rng(11)
+    if dtype == np.float32:
+        X = rng.standard_normal((999, 40)).astype(np.float32)
+    else:
+        X = np.ascontiguousarray(rng.integers(-5000, 5000, size=(999, 40), dtype=np.int16))
+    y = rng.standard_normal(999).astype(np.float32)
+    dev = [_CudaDeviceArray(X)]
+    cases = [
+        ("host", X, "auto", False),
+        ("host_on", X, HOST_ON, True),
+        ("host_off", X, HOST_ON + ",construct_tile_bin_f32:off", False),
+        ("dev", dev, "auto", True),
+        ("dev_off", dev, "auto,construct_tile_bin_f32:off", False),
+    ]
+    blobs = {}
+    try:
+        for name, src, plan, tiled in cases:
+            _, blobs[name] = _build_binary(
+                src,
+                y,
+                {**BASE_PARAMS, "cuda_plan": plan},
+                tmp_path / f"{name}.bin",
+                captured_log=captured_log,
+                expect_gpu_binner=True,
+            )
+            ran = any(_TILE_F32_LINE in line for line in captured_log.lines)
+            assert ran is tiled, f"{name}: tile binning ran={ran}, expected {tiled}"
+    finally:
+        dev[0].free()
+    assert len(set(blobs.values())) == 1
+
+
+@_REQUIRES_CUDA
 @pytest.mark.parametrize("max_bin", [5, 15, 31, 63, 255, 511])
 @pytest.mark.parametrize("zero_as_missing", [False, True])
 def test_f32_tile_edges_and_tiers_bit_identical_cuda(max_bin, zero_as_missing, tmp_path, captured_log):
@@ -268,7 +309,7 @@ def test_f32_tile_edges_and_tiers_bit_identical_cuda(max_bin, zero_as_missing, t
     ds_on, blob_on = _build_binary(
         X,
         y,
-        {**base, "cuda_plan": "auto"},
+        {**base, "cuda_plan": HOST_ON},
         tmp_path / "on.bin",
         captured_log=captured_log,
         expect_gpu_binner=True,
@@ -292,7 +333,7 @@ def test_f32_tile_edges_and_tiers_bit_identical_cuda(max_bin, zero_as_missing, t
     assert blob_on == blob_off, f"max_bin={max_bin}, zam={zero_as_missing}: tile_f32 != f32_off"
     assert blob_on == blob_host, f"max_bin={max_bin}, zam={zero_as_missing}: tile_f32 != host"
     if max_bin <= 255:
-        m_on = _train_trees({**base, "cuda_plan": "auto"}, ds_on)
+        m_on = _train_trees({**base, "cuda_plan": HOST_ON}, ds_on)
         m_off = _train_trees({**base, "cuda_plan": "auto,construct_tile_bin_f32:off"}, ds_off)
         m_host = _train_trees({**base, "cuda_plan": "auto,gpu_construct:off"}, ds_host)
         assert m_on == m_off == m_host
@@ -326,7 +367,7 @@ def test_f32_exact_tier_boundaries_bit_identical_cuda(tmp_path, captured_log):
     ds_on, b_on = _build_binary(
         X,
         y,
-        {**params, "cuda_plan": "auto"},
+        {**params, "cuda_plan": HOST_ON},
         tmp_path / "tier_on.bin",
         captured_log=captured_log,
         expect_gpu_binner=True,
@@ -429,7 +470,7 @@ def test_f32_forced_double_boundaries_bit_identical_cuda(tmp_path, captured_log)
     _, blob_on = _build_binary(
         X,
         y,
-        {**params, "cuda_plan": "auto"},
+        {**params, "cuda_plan": HOST_ON},
         tmp_path / "on.bin",
         captured_log=captured_log,
         expect_gpu_binner=True,
@@ -466,7 +507,7 @@ def test_f32_shapes_and_orders_bit_identical_cuda(rows, ncol, order, tmp_path, c
     _, blob_on = _build_binary(
         X,
         y,
-        {**params, "cuda_plan": "auto"},
+        {**params, "cuda_plan": HOST_ON},
         tmp_path / "on.bin",
         captured_log=captured_log,
         expect_gpu_binner=(rows >= 3),
@@ -517,7 +558,7 @@ def test_f32_categorical_and_efb_multi_col_group_bit_identical_cuda(tmp_path, ca
     _, b_on = _build_binary(
         X,
         y,
-        {**params, "cuda_plan": "auto"},
+        {**params, "cuda_plan": HOST_ON},
         tmp_path / "cat_on.bin",
         captured_log=captured_log,
         expect_gpu_binner=True,
@@ -557,7 +598,7 @@ def test_f32_categorical_and_efb_multi_col_group_bit_identical_cuda(tmp_path, ca
     _, e_on = _build_binary(
         X_efb,
         y,
-        {**params_efb, "cuda_plan": "auto"},
+        {**params_efb, "cuda_plan": HOST_ON},
         tmp_path / "efb_on.bin",
         captured_log=captured_log,
         expect_gpu_binner=True,
@@ -605,7 +646,7 @@ def test_device_chunked_odd_parity_bit_identical_cuda(dtype, max_bin, tmp_path, 
         _, b_single = _build_binary(
             X,
             y,
-            {**params, "cuda_plan": "auto"},
+            {**params, "cuda_plan": HOST_ON},
             tmp_path / "single.bin",
             captured_log=captured_log,
             expect_gpu_binner=True,
@@ -668,7 +709,7 @@ def test_16bit_tile_bit_identical_cuda(dtype, max_bin, tmp_path, captured_log):
     ds_on, b_on = _build_binary(
         X,
         y,
-        {**params, "cuda_plan": "auto"},
+        {**params, "cuda_plan": HOST_ON},
         tmp_path / "on.bin",
         captured_log=captured_log,
         expect_gpu_binner=True,
@@ -690,9 +731,9 @@ def test_16bit_tile_bit_identical_cuda(dtype, max_bin, tmp_path, captured_log):
         expect_gpu_binner=False,
     )
     assert b_on == b_off == b_host
-    assert _train_trees({**params, "cuda_plan": "auto"}, ds_on) == _train_trees(
+    assert _train_trees({**params, "cuda_plan": HOST_ON}, ds_on) == _train_trees(
         {**params, "cuda_plan": "auto,construct_tile_bin_f32:off"}, ds_off
     )
-    assert _train_trees({**params, "cuda_plan": "auto"}, ds_on) == _train_trees(
+    assert _train_trees({**params, "cuda_plan": HOST_ON}, ds_on) == _train_trees(
         {**params, "cuda_plan": "auto,gpu_construct:off"}, ds_host
     )
