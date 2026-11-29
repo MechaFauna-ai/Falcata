@@ -818,6 +818,7 @@ bool GBDT::LoadModelFromString(const char* buffer, size_t len) {
       OMP_LOOP_EX_END();
     }
     OMP_THROW_EX();
+    p += tree_boundaries[num_trees];
   }
   ValidateLeafValueDimensions();
   num_iteration_for_pred_ = static_cast<int>(models_.size()) / num_tree_per_iteration_;

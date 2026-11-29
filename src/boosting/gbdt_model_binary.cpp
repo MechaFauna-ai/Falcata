@@ -16,6 +16,7 @@
  */
 #include <Falcata/utils/common.h>
 #include <Falcata/utils/log.h>
+#include <Falcata/utils/openmp_wrapper.h>
 
 #include <zlib.h>
 
@@ -65,11 +66,13 @@ struct TreeIO {
   static const std::vector<int>& LeafCount(const Tree& t) { return t.leaf_count_; }
 
   /*! \brief build an empty tree shell sized for `num_leaves`; the loader then
-   *  fills the arrays. Mirrors what Tree(const char*) does before parsing. */
+   *  fills the arrays. Uses DeferredHostStorageTag(0) to avoid allocating and
+   *  zero-filling 17 vectors that SetStructure/SetStats/SetDiagnostics replace. */
   static std::unique_ptr<Tree> MakeShell(int num_leaves, int num_cat,
                                          bool is_linear, int leaf_value_dim) {
     auto tree = std::unique_ptr<Tree>(
-        new Tree(std::max(num_leaves, 2), false, is_linear, leaf_value_dim));
+        new Tree(std::max(num_leaves, 2), false, is_linear, leaf_value_dim,
+                 Tree::DeferredHostStorageTag{}, 0));
     tree->num_leaves_ = num_leaves;
     tree->num_cat_ = num_cat;
     return tree;
@@ -770,6 +773,43 @@ bool GBDT::LoadModelFromBinary(const char* buffer, size_t len) {
   // reader whose offsets are SECTION-relative, so no arithmetic on file
   // offsets can escape a section.
   std::map<uint32_t, std::vector<char>> owned;
+  auto decode_zlib_section = [](const SectionEntry& e, const char* stored) -> std::vector<char> {
+    // raw_len comes from the file, so bound it before allocating: a hostile
+    // header must not be able to ask for an arbitrary allocation. Deflate
+    // expands at most 1032:1, so a larger claim is corrupt; the 1 TiB cap
+    // alone still let a 4 KiB file allocate (and zero) terabytes.
+    constexpr uint64_t kMaxDeflateRatio = 1032;
+    const uint64_t max_raw_len =
+        e.stored_len > ((1ULL << 40) - 1024) / kMaxDeflateRatio
+            ? (1ULL << 40)
+            : e.stored_len * kMaxDeflateRatio + 1024;
+    if (e.raw_len > max_raw_len) {
+      Log::Fatal("FALB: corrupt model -- section %u declares an implausible "
+                 "decompressed size of %llu bytes from %llu stored bytes", e.id,
+                 static_cast<unsigned long long>(e.raw_len),       // NOLINT(runtime/int): %llu format
+                 static_cast<unsigned long long>(e.stored_len));  // NOLINT(runtime/int): %llu format
+    }
+    std::vector<char> out(static_cast<size_t>(e.raw_len));
+    uLongf out_len = static_cast<uLongf>(e.raw_len);
+    const int rc = uncompress(reinterpret_cast<Bytef*>(out.data()), &out_len,
+                              reinterpret_cast<const Bytef*>(stored),
+                              static_cast<uLong>(e.stored_len));
+    if (rc != Z_OK || out_len != e.raw_len) {
+      Log::Fatal("FALB: corrupt model -- section %u failed to decompress (%d)",
+                 e.id, rc);
+    }
+    if (e.shuffle > 1) {
+      if (out.size() % e.shuffle != 0) {
+        Log::Fatal("FALB: corrupt model -- section %u length %llu is not a "
+                   "multiple of its shuffle width %u", e.id,
+                   static_cast<unsigned long long>(out.size()), e.shuffle);  // NOLINT(runtime/int): %llu format
+      }
+      std::vector<char> flat(out.size());
+      UnshuffleBytes(out.data(), out.size() / e.shuffle, e.shuffle, flat.data());
+      out.swap(flat);
+    }
+    return out;
+  };
   auto section_reader = [&](uint32_t id) -> ByteReader {
     const SectionEntry& e = need(id);
     if (e.codec == kCodecRaw) {
@@ -782,42 +822,8 @@ bool GBDT::LoadModelFromBinary(const char* buffer, size_t len) {
     }
     auto it = owned.find(id);
     if (it == owned.end()) {
-      // raw_len comes from the file, so bound it before allocating: a hostile
-      // header must not be able to ask for an arbitrary allocation. Deflate
-      // expands at most 1032:1, so a larger claim is corrupt; the 1 TiB cap
-      // alone still let a 4 KiB file allocate (and zero) terabytes.
       const char* stored = r.Bytes(e.offset, e.stored_len, "section");
-      constexpr uint64_t kMaxDeflateRatio = 1032;
-      const uint64_t max_raw_len =
-          e.stored_len > ((1ULL << 40) - 1024) / kMaxDeflateRatio
-              ? (1ULL << 40)
-              : e.stored_len * kMaxDeflateRatio + 1024;
-      if (e.raw_len > max_raw_len) {
-        Log::Fatal("FALB: corrupt model -- section %u declares an implausible "
-                   "decompressed size of %llu bytes from %llu stored bytes", e.id,
-                   static_cast<unsigned long long>(e.raw_len),       // NOLINT(runtime/int): %llu format
-                   static_cast<unsigned long long>(e.stored_len));  // NOLINT(runtime/int): %llu format
-      }
-      std::vector<char> out(static_cast<size_t>(e.raw_len));
-      uLongf out_len = static_cast<uLongf>(e.raw_len);
-      const int rc = uncompress(reinterpret_cast<Bytef*>(out.data()), &out_len,
-                                reinterpret_cast<const Bytef*>(stored),
-                                static_cast<uLong>(e.stored_len));
-      if (rc != Z_OK || out_len != e.raw_len) {
-        Log::Fatal("FALB: corrupt model -- section %u failed to decompress (%d)",
-                   e.id, rc);
-      }
-      if (e.shuffle > 1) {
-        if (out.size() % e.shuffle != 0) {
-          Log::Fatal("FALB: corrupt model -- section %u length %llu is not a "
-                     "multiple of its shuffle width %u", e.id,
-                     static_cast<unsigned long long>(out.size()), e.shuffle);  // NOLINT(runtime/int): %llu format
-        }
-        std::vector<char> flat(out.size());
-        UnshuffleBytes(out.data(), out.size() / e.shuffle, e.shuffle, flat.data());
-        out.swap(flat);
-      }
-      it = owned.emplace(id, std::move(out)).first;
+      it = owned.emplace(id, decode_zlib_section(e, stored)).first;
     }
     return ByteReader(it->second.data(), it->second.size());
   };
@@ -853,6 +859,58 @@ bool GBDT::LoadModelFromBinary(const char* buffer, size_t len) {
           loaded_parameter_.pop_back();
         }
         loaded_parameter_ += "\n";
+      }
+    }
+  }
+
+  const bool has_cat = (flags & kFlagHasCategorical) != 0;
+  const bool has_stats = (flags & kFlagHasStats) != 0;
+  const bool has_diag = (flags & kFlagHasDiagnostics) != 0;
+
+  // Decompress and unshuffle all present zlib sections in parallel before
+  // materializing trees. Missing sections are skipped here so need(id) still
+  // reports them in deterministic order below.
+  {
+    std::vector<uint32_t> section_ids = {
+        kSecThresholdDictOffsets, kSecThresholdDictValues, kSecTreeIndex,
+        kSecSplitFeature, kSecThresholdIdx, kSecDecisionType,
+        kSecLeftChild, kSecRightChild, kSecLeafValue};
+    if (has_cat) {
+      section_ids.push_back(kSecCatBoundaries);
+      section_ids.push_back(kSecCatThreshold);
+    }
+    if (has_stats) {
+      section_ids.push_back(kSecStats);
+    }
+    if (has_diag) {
+      section_ids.push_back(kSecDiagnostics);
+    }
+    struct ZlibJob {
+      SectionEntry entry;
+      const char* stored;
+    };
+    std::vector<ZlibJob> jobs;
+    for (uint32_t id : section_ids) {
+      auto it = sec.find(id);
+      if (it == sec.end() || it->second.codec != kCodecZlib || owned.count(id)) {
+        continue;
+      }
+      const SectionEntry& e = it->second;
+      const char* stored = r.Bytes(e.offset, e.stored_len, "section");
+      jobs.push_back(ZlibJob{e, stored});
+    }
+    if (jobs.size() > 1 && OMP_NUM_THREADS() > 1) {
+      std::vector<std::vector<char>> decoded(jobs.size());
+      OMP_INIT_EX();
+      #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(dynamic, 1)
+      for (int j = 0; j < static_cast<int>(jobs.size()); ++j) {
+        OMP_LOOP_EX_BEGIN();
+        decoded[j] = decode_zlib_section(jobs[j].entry, jobs[j].stored);
+        OMP_LOOP_EX_END();
+      }
+      OMP_THROW_EX();
+      for (size_t j = 0; j < jobs.size(); ++j) {
+        owned.emplace(jobs[j].entry.id, std::move(decoded[j]));
       }
     }
   }
@@ -902,10 +960,6 @@ bool GBDT::LoadModelFromBinary(const char* buffer, size_t len) {
   const SectionEntry& lc = need(kSecLeftChild);
   const SectionEntry& rc = need(kSecRightChild);
   const SectionEntry& lv = need(kSecLeafValue);
-
-  const bool has_cat = (flags & kFlagHasCategorical) != 0;
-  const bool has_stats = (flags & kFlagHasStats) != 0;
-  const bool has_diag = (flags & kFlagHasDiagnostics) != 0;
 
   // total counts, for the stats/diagnostics sub-array offsets
   uint64_t total_nodes = 0, total_leaves = 0;
@@ -960,8 +1014,32 @@ bool GBDT::LoadModelFromBinary(const char* buffer, size_t len) {
     }
   };
 
-  models_.reserve(static_cast<size_t>(num_trees));
-  for (uint64_t i = 0; i < num_trees; ++i) {
+  bool any_cat_tree = false;
+  if (has_cat) {
+    for (uint64_t i = 0; i < num_trees; ++i) {
+      if (recs[i].num_cat > 0) {
+        any_cat_tree = true;
+        break;
+      }
+    }
+  }
+  uint32_t cb_dtype = kDTypeU32;
+  ByteReader cb_r(nullptr, 0);
+  ByteReader ct_r(nullptr, 0);
+  if (any_cat_tree) {
+    cb_dtype = need(kSecCatBoundaries).dtype;
+    cb_r = section_reader(kSecCatBoundaries);
+    ct_r = section_reader(kSecCatThreshold);
+  }
+  ByteReader st_r = has_stats ? section_reader(kSecStats) : ByteReader(nullptr, 0);
+  ByteReader dg_r = has_diag ? section_reader(kSecDiagnostics) : ByteReader(nullptr, 0);
+
+  models_.resize(static_cast<size_t>(num_trees));
+  OMP_INIT_EX();
+  #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static)
+  for (int64_t i_signed = 0; i_signed < static_cast<int64_t>(num_trees); ++i_signed) {
+    OMP_LOOP_EX_BEGIN();
+    const uint64_t i = static_cast<uint64_t>(i_signed);
     const TreeIndexRecord& rec = recs[i];
     const size_t n_node = rec.num_leaves - 1;
     const size_t n_leaf = rec.num_leaves;
@@ -1064,9 +1142,6 @@ bool GBDT::LoadModelFromBinary(const char* buffer, size_t len) {
                          static_cast<int>(rec.leaf_dim), rec.shrinkage, -1);
 
     if (has_cat && rec.num_cat > 0) {
-      const SectionEntry& cb = need(kSecCatBoundaries);
-      ByteReader cb_r = section_reader(kSecCatBoundaries);
-      ByteReader ct_r = section_reader(kSecCatThreshold);
       const size_t n_bound = static_cast<size_t>(rec.num_cat) + 1;
       if (rec.cat_boundary_offset > std::numeric_limits<uint64_t>::max() / sizeof(uint32_t) ||
           rec.cat_threshold_offset > std::numeric_limits<uint64_t>::max() / sizeof(uint32_t)) {
@@ -1074,7 +1149,7 @@ bool GBDT::LoadModelFromBinary(const char* buffer, size_t len) {
       }
       std::vector<int> cat_boundaries;
       ReadWidened(cb_r, rec.cat_boundary_offset * sizeof(uint32_t), n_bound,
-                  cb.dtype, "cat_boundaries", &cat_boundaries);
+                  cb_dtype, "cat_boundaries", &cat_boundaries);
       if (cat_boundaries.front() != 0) {
         Log::Fatal("FALB: corrupt model -- cat_boundaries must start at zero");
       }
@@ -1095,7 +1170,6 @@ bool GBDT::LoadModelFromBinary(const char* buffer, size_t len) {
     }
 
     if (has_stats) {
-      ByteReader st_r = section_reader(kSecStats);
       const uint64_t lw_base = 0;
       const uint64_t lcnt_base = lw_base + total_leaves * sizeof(double);
       const uint64_t iw_base = lcnt_base + total_leaves * sizeof(int32_t);
@@ -1119,7 +1193,6 @@ bool GBDT::LoadModelFromBinary(const char* buffer, size_t len) {
     }
 
     if (has_diag) {
-      ByteReader dg_r = section_reader(kSecDiagnostics);
       const uint64_t iv_base = total_nodes * sizeof(float);
       std::vector<float> split_gain(n_node);
       std::vector<double> internal_value(n_node);
@@ -1133,8 +1206,10 @@ bool GBDT::LoadModelFromBinary(const char* buffer, size_t len) {
     }
 
     TreeIO::ZeroFillMissing(tree.get());
-    models_.push_back(std::move(tree));
+    models_[i] = std::move(tree);
+    OMP_LOOP_EX_END();
   }
+  OMP_THROW_EX();
 
   ValidateLeafValueDimensions();
   num_iteration_for_pred_ = static_cast<int>(models_.size()) / num_tree_per_iteration_;
