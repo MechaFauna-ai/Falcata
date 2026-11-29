@@ -300,3 +300,43 @@ def test_tree_boundary_fuse_multiclass_skipped_class_cuda(boundary_data):
     ref = _model_md5({**params, "cuda_plan": f"auto,{ALL_OFF_SUFFIX}"}, X, y, rounds=10)
     got = _model_md5({**params, "cuda_plan": "auto"}, X, y, rounds=10)
     assert got == ref
+
+
+@_REQUIRES_CUDA
+@pytest.mark.parametrize("num_class", [7, 12, 20])
+@pytest.mark.parametrize("weighted", [False, True])
+@pytest.mark.parametrize("quant_mode", ["fixedpoint", "stochastic"])
+def test_grad_minmax_fuse_with_lean_softmax_cuda(boundary_data, num_class, weighted, quant_mode):
+    """grad_minmax_fuse against both softmax kernels, at class capacities 8, 16 and 32.
+
+    The lean softmax kernel (softmax_fp64_lean, the default) emits no block min/max, so the discretizer runs its own
+    reduction. With softmax_fp64_lean off the registers kernel emits the fused block min/max in 1024-row blocks.
+    Both must give the model the four keys off give.
+    """
+    X = boundary_data["X"]
+    rng = np.random.default_rng(700 + num_class)
+    y = np.ascontiguousarray(rng.integers(0, num_class, size=len(X)), dtype=np.float32)
+    weight = boundary_data["weight"] if weighted else None
+    params = {
+        "device_type": "cuda",
+        "objective": "multiclass",
+        "num_class": num_class,
+        "quant_mode": quant_mode,
+        "verbose": -1,
+        "metric": "None",
+        "seed": 42,
+        "learning_rate": 0.1,
+        "num_leaves": 15,
+        "max_depth": 4,
+    }
+    md5s = {
+        plan: _model_md5({**params, "cuda_plan": plan}, X, y, rounds=8, weight=weight)
+        for plan in (
+            "auto",
+            f"auto,{ALL_OFF_SUFFIX}",
+            "auto,softmax_fp64_lean:off",
+            f"auto,softmax_fp64_lean:off,{ALL_OFF_SUFFIX}",
+            "auto,softmax_fp64_lean:off,discretize_root_sums:off,robust_scale_async:off,const_hess_no_write:off",
+        )
+    }
+    assert len(set(md5s.values())) == 1, md5s
