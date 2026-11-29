@@ -7616,6 +7616,9 @@ void CUDASingleGPUTreeLearner::ResolveQuantBins(bool is_constant_hessian) {
 void CUDASingleGPUTreeLearner::ResetTrainingData(
   const Dataset* train_data,
   bool is_constant_hessian) {
+  // cuda_plan key compact_prefill_dt: the last tree's prefill may still be running on its own stream and reading
+  // the old data's buffers; it finishes before anything below resizes or frees them
+  InvalidatePrefillMeta();
   SerialTreeLearner::ResetTrainingData(train_data, is_constant_hessian);
   CHECK_EQ(num_features_, train_data_->num_features());
   if (count_hist_cache_ != nullptr) {
@@ -7695,6 +7698,8 @@ void CUDASingleGPUTreeLearner::ResetIsConstantHessian(bool is_constant_hessian) 
 }
 
 void CUDASingleGPUTreeLearner::ResetConfig(const Config* config) {
+  // cuda_plan key compact_prefill_dt: the last tree's prefill finishes before any buffer below is resized
+  InvalidatePrefillMeta();
   // Consume saved apply scratch before any config-dependent histogram/partition resize. No-op normally.
   cuda_data_partition_->EnsureLevelPartitioned();
   const int old_num_leaves = config_->num_leaves;

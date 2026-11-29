@@ -1486,6 +1486,10 @@ class CUDAHistogramConstructor {
     bool nibble_pending = false;
     int nibble_pending_slots = 0;
     const uint8_t* nibble_pending_src = nullptr;
+    // the 4-bit fill the prefill launched, for the diagnostic line of the tree that takes it
+    bool fill_tiled = false;
+    int fill_byte_slots = 0;
+    int fill_partitions = 0;
   };
   bool ScanCompactLayout(const std::vector<int8_t>& is_feature_used_bytree,
                          CompactLayout* layout) const;

@@ -996,6 +996,12 @@ bool CUDAHistogramConstructor::BuildCompactView(const std::vector<int8_t>& is_fe
       Log::Info("compact fill: prefill hit (%s, %d cols, code5=%d bits=%d)",
                 compact_is_4bit_ ? "4-bit" : "8-bit", num_compact_columns_,
                 code5_valid_ ? 1 : 0, code5_bits_);
+      if (compact_is_4bit_) {
+        // the same line LaunchCompactFill prints for a tree it fills, so each tree's fill kernel stays observable
+        Log::Info("compact fill: %s 4-bit kernel, %d byte slots in %d partitions",
+                  prefill_host_.fill_tiled ? "tiled" : "per-cell", prefill_host_.fill_byte_slots,
+                  prefill_host_.fill_partitions);
+      }
       if (fused_root_requested_ && compact_is_4bit_) {
         Log::Info("compact fill: pair_code5 %s (%d byte slots, %d words per row, prefill)",
                   code5_valid_ ? "on" : "off", compact_row_bytes_, code5_row_words_);
@@ -1950,6 +1956,9 @@ void CUDAHistogramConstructor::PrefillNextCompactView(
     CHECK_EQ(byte_slot, total_byte_slots);
     tiled = CompactFill4BitTiledEligible(bs_src_nib0_h, bs_src_nib1_h, bs_src_stride_nib_h,
                                          bs_dst_byte_h, bs_dst_stride_h);
+    next_host.fill_tiled = tiled;
+    next_host.fill_byte_slots = total_byte_slots;
+    next_host.fill_partitions = num_partitions;
     fill_src_4bit = colmajor_pad_ > 0 ? colmajor_bin_.RawDataReadOnly() : RowMajorBin<uint8_t>();
 
     // Check pair_code5 / pair_code_wide / pair_code_radix eligibility for prefilled code view
@@ -3150,6 +3159,8 @@ void CUDAHistogramConstructor::CalcConstructHistogramBatchedKernelDim(
 }
 
 void CUDAHistogramConstructor::ResetTrainingData(const Dataset* train_data, TrainingShareStates* share_states) {
+  // an in-flight prefill reads the old row data and column-major store: it finishes before anything here changes
+  InvalidateCompactPrefill();
   num_data_ = train_data->num_data();
   num_features_ = train_data->num_features();
   InitFeatureMetaInfo(train_data, share_states->feature_hist_offsets());
@@ -3162,9 +3173,7 @@ void CUDAHistogramConstructor::ResetTrainingData(const Dataset* train_data, Trai
   cuda_feature_most_freq_bins_.InitFromHostVector(feature_most_freq_bins_);
 
   // the column-major copy (and colmajor_direct's views) belong to the old row data; the tree learner decides on a
-  // new copy (colmajor_fill) or chooses a regime for the new views (colmajor_direct). An in-flight prefill may still
-  // read the old store.
-  InvalidateCompactPrefill();
+  // new copy (colmajor_fill) or chooses a regime for the new views (colmajor_direct).
   prev_tree_done_recorded_ = false;
   compact_partition_hist_offsets_uploaded_ = false;
   colmajor_bin_.Clear();
