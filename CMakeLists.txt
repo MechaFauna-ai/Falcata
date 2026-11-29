@@ -504,6 +504,36 @@ if(USE_CUDA)
     else()
       set(CMAKE_CUDA_FLAGS "${CMAKE_CUDA_FLAGS} -O3")
     endif()
+    # nvcc compresses only PTX in the fatbin by default and stores every cubin
+    # raw. Compressing the cubins too (decompressed by the driver when a module
+    # loads) makes a multi-architecture library several times smaller; release
+    # wheels use "size". Empty, the default, keeps nvcc's behaviour.
+    set(
+      FALCATA_CUDA_FATBIN_COMPRESSION
+      ""
+      CACHE STRING
+      "Compress all fatbin device code with this nvcc --compress-mode (size, balance, speed, default; CUDA 12.8+)"
+    )
+    if(NOT "${FALCATA_CUDA_FATBIN_COMPRESSION}" STREQUAL "")
+      if(NOT FALCATA_CUDA_FATBIN_COMPRESSION MATCHES "^(size|balance|speed|default)$")
+        message(
+          FATAL_ERROR
+          "FALCATA_CUDA_FATBIN_COMPRESSION must be size, balance, speed or default, "
+          "got '${FALCATA_CUDA_FATBIN_COMPRESSION}'"
+        )
+      endif()
+      if(NOT CMAKE_CUDA_COMPILER_ID STREQUAL "NVIDIA" OR CUDAToolkit_VERSION VERSION_LESS "12.8")
+        message(
+          FATAL_ERROR
+          "FALCATA_CUDA_FATBIN_COMPRESSION needs nvcc --compress-mode (CUDA 12.8+); "
+          "this compiler is ${CMAKE_CUDA_COMPILER_ID} ${CUDAToolkit_VERSION}"
+        )
+      endif()
+      set(
+        CMAKE_CUDA_FLAGS
+        "${CMAKE_CUDA_FLAGS} -Xfatbin=-compress-all --compress-mode=${FALCATA_CUDA_FATBIN_COMPRESSION}"
+      )
+    endif()
     # Parallelize per-architecture cicc/ptxas invocations inside nvcc (CUDA 11.2+).
     # Ignored by nvcc on single-architecture builds; bounded to 4 by default to
     # avoid memory oversubscription when paired with parallel Ninja/Make builds.
