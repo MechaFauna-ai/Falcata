@@ -146,6 +146,8 @@ class CUDADataPartition: public NCCLInfo {
    *  learner's private view, CUDAColumnData::InitViewOf); call before Init */
   void SetColumnData(const CUDAColumnData* column_data) { cuda_column_data_ = column_data; }
 
+  const CUDAColumnData* cuda_column_data() const { return cuda_column_data_; }
+
   /*! \brief cuda_plan key forest_batched: size the batched level apply's block-offset and packed-bit buffers for
    *  the worst case of any level (as the device levels do), so they never grow during training: a growth is a device
    *  synchronize, which stalls every forest slot */
@@ -374,6 +376,14 @@ class CUDADataPartition: public NCCLInfo {
   const data_size_t* cuda_leaf_num_data() const { return cuda_leaf_num_data_.RawData(); }
 
   const data_size_t* cuda_leaf_data_start() const { return cuda_leaf_data_start_.RawData(); }
+
+  data_size_t* cuda_leaf_num_data_mut() { return cuda_leaf_num_data_.RawData(); }
+
+  data_size_t* cuda_leaf_data_start_mut() { return cuda_leaf_data_start_.RawData(); }
+
+  data_size_t* cuda_leaf_data_end_mut() { return cuda_leaf_data_end_.RawData(); }
+
+  const int* cuda_split_info_buffer() const { return cuda_split_info_buffer_.RawDataReadOnly(); }
 
   const int* cuda_data_index_to_leaf_index() const { return cuda_data_index_to_leaf_index_.RawData(); }
 
