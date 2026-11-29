@@ -5970,7 +5970,9 @@ void CUDASingleGPUTreeLearner::EnqueueSelectiveR3Body(const CUDADeviceLevelConfi
     cudaStream_t hist;
     ~RestoreStreams() {
       histogram->SetDeviceLevelState(nullptr);
+      histogram->SetDeviceTreeGraphParams(nullptr);
       finder->SetDeviceLevelState(nullptr);
+      finder->SetDeviceTreeGraphParams(nullptr);
       finder->SetDeviceLevelSelect(nullptr);
       partition->ExchangeApplyStream(apply);
       histogram->ExchangeHistStream(hist);
@@ -5979,6 +5981,15 @@ void CUDASingleGPUTreeLearner::EnqueueSelectiveR3Body(const CUDADeviceLevelConfi
             apply_stream_saved, hist_stream_saved};
   CUDADeviceLevelState* dls = dl_cfg.state;
   const CUDADeviceLevelConfig* cfg_device = cuda_device_level_config_.RawDataReadOnly();
+  // cuda_plan key device_graph_indirect: as EnqueueDeviceLevels. The body's construct / fix-subtract / find launches
+  // read this tree's counts from the device config's tree_params (TrainDeviceLevels filled and uploaded them before
+  // the tree's first device level) and take the bucketed shapes: DeviceLevelConstructShape, which the apply's pairs
+  // block maps the construct with, buckets whenever the histogram side is indirect, whether or not these are set
+  const bool hist_indirect = cuda_histogram_constructor_->UseDeviceGraphIndirect();
+  const bool finder_indirect = cuda_best_split_finder_->UseDeviceGraphIndirect(hist_indirect);
+  const CUDADeviceTreeGraphParams* graph_params = &cfg_device->tree_params;
+  cuda_histogram_constructor_->SetDeviceTreeGraphParams(hist_indirect ? graph_params : nullptr);
+  cuda_best_split_finder_->SetDeviceTreeGraphParams(finder_indirect ? graph_params : nullptr);
   const CUDAHybridPairDescriptor* descs = cuda_hybrid_pair_descs_.RawDataReadOnly();
   const score_t* grad_scale = cuda_gradient_discretizer_->grad_scale_ptr();
   const score_t* hess_scale = cuda_gradient_discretizer_->hess_scale_ptr();
@@ -6032,8 +6043,16 @@ bool CUDASingleGPUTreeLearner::LaunchSelectiveR3BodyGraph(const CUDADeviceLevelC
   key.push_back(static_cast<const void*>(cuda_hybrid_pair_descs_.RawDataReadOnly()));
   key.push_back(static_cast<const void*>(hybrid_pair_slots_.RawDataReadOnly()));
   key.push_back(reinterpret_cast<const void*>(static_cast<uintptr_t>(cuda_histogram_constructor_->compact_codec())));
-  cuda_histogram_constructor_->DeviceLevelGraphKey(&key, nullptr);
-  cuda_best_split_finder_->DeviceLevelGraphKey(&key);
+  // cuda_plan key device_graph_indirect: the same indirect decisions EnqueueSelectiveR3Body takes, so each side's key
+  // has the layout (bucketed with graph params, or exact) of the launches the capture bakes in; the params pointer
+  // those launches take is the device config's
+  const bool hist_indirect = cuda_histogram_constructor_->UseDeviceGraphIndirect();
+  const bool finder_indirect = cuda_best_split_finder_->UseDeviceGraphIndirect(hist_indirect);
+  key.push_back(reinterpret_cast<const void*>(static_cast<uintptr_t>((hist_indirect ? 1 : 0) |
+                                                                     (finder_indirect ? 2 : 0))));
+  key.push_back(static_cast<const void*>(cuda_device_level_config_.RawDataReadOnly()));
+  cuda_histogram_constructor_->DeviceLevelGraphKey(&key, hist_indirect ? &dl_cfg.shape : nullptr);
+  cuda_best_split_finder_->DeviceLevelGraphKey(&key, hist_indirect);
   cuda_data_partition_->DeviceLevelGraphKey(&key);
   key.push_back(static_cast<const void*>(dl_cfg.construct_block_start));
   key.push_back(reinterpret_cast<const void*>(static_cast<uintptr_t>(dl_cfg.num_chunks)));
