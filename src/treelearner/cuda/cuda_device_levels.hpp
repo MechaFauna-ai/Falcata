@@ -359,6 +359,9 @@ struct CUDADeviceLevelConfig {
 /*! \brief most threads of the standalone register-batched select (DeviceLevelSelectBlockFast: 2 * kDeviceLevelMaxPairs
  *  leaves at 4 per thread), the block size of the copy fused into the level sync */
 constexpr int kDeviceLevelFastSelectThreads = 256;
+/*! \brief block threads of the indirect select over global scratch (DeviceLevelSelectIndirectKernel<.., true>), whose
+ *  register count does not allow the 1024 threads DeviceLevelThreads asks for on a level that wide */
+constexpr int kDeviceLevelIndirectWideSelectThreads = 512;
 /*! \brief block threads of the select / pairs kernels at a level of at most max_splits splits */
 inline int DeviceLevelThreads(const int max_splits) {
   int t = 64;

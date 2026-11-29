@@ -314,8 +314,13 @@ void LaunchDeviceLevelSelect(const CUDADeviceLevelConfig& config, const int leve
   // cuda_plan key pdl_level_chain: a programmatic dependent of the level sync launched just before on this stream
   if (cfg_device != nullptr) {
     if (leaves > 2 * kDeviceTreeSharedSplits) {
+      // The indirect global select compiles to 72 registers (the by-value one to 64), which caps its block at 896
+      // threads: a 1024-thread launch fails with "too many resources requested for launch". Its loops stride by
+      // blockDim.x and its scan takes any whole number of warps, so a smaller block gives the same result, entry for
+      // entry.
       LaunchLevelChainKernel(PdlLevelChainEnabled(), DeviceLevelSelectIndirectKernel<kDeviceTreeSharedSplits, true>,
-                             dim3(1), dim3(DeviceLevelThreads(max_splits)), 0, stream, cfg_device, level);
+                             dim3(1), dim3(std::min(DeviceLevelThreads(max_splits), kDeviceLevelIndirectWideSelectThreads)),
+                             0, stream, cfg_device, level);
     } else if (config.whole_tree || leaves > 2 * kDeviceLevelMaxPairs || max_splits > kDeviceLevelMaxPairs) {
       LaunchLevelChainKernel(PdlLevelChainEnabled(), DeviceLevelSelectIndirectKernel<kDeviceTreeSharedSplits>,
                              dim3(1), dim3(DeviceLevelThreads(max_splits)), 0, stream, cfg_device, level);
