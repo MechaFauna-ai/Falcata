@@ -62,7 +62,7 @@ __device__ __forceinline__ data_size_t DecodeLambdarankPairRow64(const data_size
   return static_cast<data_size_t>(m - s64);
 }
 
-template <bool MAX_ITEM_GREATER_THAN_1024, data_size_t NUM_RANK_LABEL>
+template <bool MAX_ITEM_GREATER_THAN_1024>
 __global__ void GetGradientsKernel_LambdarankNDCG(const double* cuda_scores, const label_t* cuda_labels, const data_size_t num_data,
   const data_size_t num_queries, const data_size_t* cuda_query_boundaries, const double* cuda_inverse_max_dcgs,
   const bool norm, const double sigmoid, const int truncation_level, const double* cuda_label_gain, const data_size_t num_rank_label,
@@ -72,10 +72,10 @@ __global__ void GetGradientsKernel_LambdarankNDCG(const double* cuda_scores, con
   __shared__ uint16_t shared_indices[MAX_ITEM_GREATER_THAN_1024 ? 2048 : 1024];
   __shared__ score_t shared_lambdas[MAX_ITEM_GREATER_THAN_1024 ? 2048 : 1024];
   __shared__ score_t shared_hessians[MAX_ITEM_GREATER_THAN_1024 ? 2048 : 1024];
-  __shared__ double shared_label_gain[NUM_RANK_LABEL > 1024 ? 1 : NUM_RANK_LABEL];
+  extern __shared__ double shared_label_gain[];
   const double* label_gain_ptr = nullptr;
-  if (NUM_RANK_LABEL <= 1024) {
-    for (uint32_t i = threadIdx.x; i < num_rank_label; i += blockDim.x) {
+  if (num_rank_label > 0 && num_rank_label <= 1024) {
+    for (uint32_t i = threadIdx.x; i < static_cast<uint32_t>(num_rank_label); i += blockDim.x) {
       shared_label_gain[i] = cuda_label_gain[i];
     }
     __syncthreads();
@@ -238,16 +238,15 @@ __global__ void GetGradientsKernel_LambdarankNDCG(const double* cuda_scores, con
   }
 }
 
-template <data_size_t NUM_RANK_LABEL>
 __global__ void GetGradientsKernel_LambdarankNDCG_Sorted(
   const double* cuda_scores, const int* cuda_item_indices_buffer, const label_t* cuda_labels, const data_size_t num_data,
   const data_size_t num_queries, const data_size_t* cuda_query_boundaries, const double* cuda_inverse_max_dcgs,
   const bool norm, const double sigmoid, const int truncation_level, const double* cuda_label_gain, const data_size_t num_rank_label,
   const LambdarankLambdaTables tables,
   score_t* cuda_out_gradients, score_t* cuda_out_hessians) {
-  __shared__ double shared_label_gain[NUM_RANK_LABEL > 1024 ? 1 : NUM_RANK_LABEL];
+  extern __shared__ double shared_label_gain[];
   const double* label_gain_ptr = nullptr;
-  if (NUM_RANK_LABEL <= 1024) {
+  if (num_rank_label > 0 && num_rank_label <= 1024) {
     for (uint32_t i = threadIdx.x; i < static_cast<uint32_t>(num_rank_label); i += blockDim.x) {
       shared_label_gain[i] = cuda_label_gain[i];
     }
@@ -379,7 +378,7 @@ __global__ void GetGradientsKernel_LambdarankNDCG_Sorted(
 //      CPU's flat (i, j) iteration order for slot s's contributions.
 //      Accumulation uses a score_t (float) variable, matching CPU's per-slot
 //      precision. No atomics; the accumulation order is fixed by the loop.
-template <bool MAX_ITEM_GREATER_THAN_1024, data_size_t NUM_RANK_LABEL>
+template <bool MAX_ITEM_GREATER_THAN_1024>
 __global__ void GetGradientsKernel_LambdarankNDCG_Deterministic(
     const double* cuda_scores, const label_t* cuda_labels, const data_size_t /*num_data*/,
     const data_size_t num_queries, const data_size_t* cuda_query_boundaries, const double* cuda_inverse_max_dcgs,
@@ -393,12 +392,12 @@ __global__ void GetGradientsKernel_LambdarankNDCG_Deterministic(
   // Lets each thread look up its slot's rank in O(1) so Phase B can
   // restrict its work to the pairs that actually touch the slot.
   __shared__ uint16_t shared_inverse_indices[MAX_ITEM_GREATER_THAN_1024 ? 2048 : 1024];
-  __shared__ double shared_label_gain[NUM_RANK_LABEL > 1024 ? 1 : NUM_RANK_LABEL];
+  extern __shared__ double shared_label_gain[];
   __shared__ double shared_sum_lambdas;
 
   const double* label_gain_ptr = nullptr;
-  if (NUM_RANK_LABEL <= 1024) {
-    for (uint32_t i = threadIdx.x; i < num_rank_label; i += blockDim.x) {
+  if (num_rank_label > 0 && num_rank_label <= 1024) {
+    for (uint32_t i = threadIdx.x; i < static_cast<uint32_t>(num_rank_label); i += blockDim.x) {
       shared_label_gain[i] = cuda_label_gain[i];
     }
     __syncthreads();
@@ -621,7 +620,6 @@ __global__ void GetGradientsKernel_LambdarankNDCG_Deterministic(
 
 // Deterministic counterpart of GetGradientsKernel_LambdarankNDCG_Sorted (for
 // queries whose item count exceeds the in-shared-memory sort capacity).
-template <data_size_t NUM_RANK_LABEL>
 __global__ void GetGradientsKernel_LambdarankNDCG_Sorted_Deterministic(
     const double* cuda_scores, const int* cuda_item_indices_buffer, const label_t* cuda_labels, const data_size_t /*num_data*/,
     const data_size_t num_queries, const data_size_t* cuda_query_boundaries, const double* cuda_inverse_max_dcgs,
@@ -629,11 +627,11 @@ __global__ void GetGradientsKernel_LambdarankNDCG_Sorted_Deterministic(
     const LambdarankLambdaTables tables,
     score_t* cuda_out_gradients, score_t* cuda_out_hessians) {
   __shared__ double shared_pair_terms[DET_LAMBDARANK_BLOCK_DIM];
-  __shared__ double shared_label_gain[NUM_RANK_LABEL > 1024 ? 1 : NUM_RANK_LABEL];
+  extern __shared__ double shared_label_gain[];
   __shared__ double shared_sum_lambdas;
 
   const double* label_gain_ptr = nullptr;
-  if (NUM_RANK_LABEL <= 1024) {
+  if (num_rank_label > 0 && num_rank_label <= 1024) {
     for (uint32_t i = threadIdx.x; i < static_cast<uint32_t>(num_rank_label); i += blockDim.x) {
       shared_label_gain[i] = cuda_label_gain[i];
     }
@@ -823,106 +821,38 @@ void CUDALambdarankNDCG::LaunchGetGradientsKernel(const double* score, score_t* 
     lambda_tables_, \
     gradients, hessians
 
+  // Cache label_gain in dynamic shared memory when it fits (<= 1024 entries = 8 KB);
+  // larger label-gain tables are read directly from global memory.
+  const size_t shared_label_gain_bytes =
+      (num_rank_label > 0 && num_rank_label <= 1024) ? static_cast<size_t>(num_rank_label) * sizeof(double) : 0;
+
   // The deterministic kernels always launch with DET_LAMBDARANK_BLOCK_DIM
   // (1024) threads, regardless of max_items_in_query_aligned_, so that
   // Phase B can spread the per-slot work over up to 1024 threads.
   if (max_items_in_query_aligned_ <= 1024) {
     if (deterministic_) {
-      const int det_blocks = num_blocks;
-      if (num_rank_label <= 32 && device_warp_size_ == 32) {
-        GetGradientsKernel_LambdarankNDCG_Deterministic<false, 32><<<det_blocks, DET_LAMBDARANK_BLOCK_DIM>>>(GetGradientsKernel_LambdarankNDCG_ARGS);
-      } else if (num_rank_label <= 64) {
-        GetGradientsKernel_LambdarankNDCG_Deterministic<false, 64><<<det_blocks, DET_LAMBDARANK_BLOCK_DIM>>>(GetGradientsKernel_LambdarankNDCG_ARGS);
-      } else if (num_rank_label <= 128) {
-        GetGradientsKernel_LambdarankNDCG_Deterministic<false, 128><<<det_blocks, DET_LAMBDARANK_BLOCK_DIM>>>(GetGradientsKernel_LambdarankNDCG_ARGS);
-      } else if (num_rank_label <= 256) {
-        GetGradientsKernel_LambdarankNDCG_Deterministic<false, 256><<<det_blocks, DET_LAMBDARANK_BLOCK_DIM>>>(GetGradientsKernel_LambdarankNDCG_ARGS);
-      } else if (num_rank_label <= 512) {
-        GetGradientsKernel_LambdarankNDCG_Deterministic<false, 512><<<det_blocks, DET_LAMBDARANK_BLOCK_DIM>>>(GetGradientsKernel_LambdarankNDCG_ARGS);
-      } else if (num_rank_label <= 1024) {
-        GetGradientsKernel_LambdarankNDCG_Deterministic<false, 1024><<<det_blocks, DET_LAMBDARANK_BLOCK_DIM>>>(GetGradientsKernel_LambdarankNDCG_ARGS);
-      } else {
-        GetGradientsKernel_LambdarankNDCG_Deterministic<false, 2048><<<det_blocks, DET_LAMBDARANK_BLOCK_DIM>>>(GetGradientsKernel_LambdarankNDCG_ARGS);
-      }
-    } else if (num_rank_label <= 32 && device_warp_size_ == 32) {
-      GetGradientsKernel_LambdarankNDCG<false, 32><<<num_blocks, max_items_in_query_aligned_>>>(GetGradientsKernel_LambdarankNDCG_ARGS);
-    } else if (num_rank_label <= 64) {
-      GetGradientsKernel_LambdarankNDCG<false, 64><<<num_blocks, max_items_in_query_aligned_>>>(GetGradientsKernel_LambdarankNDCG_ARGS);
-    } else if (num_rank_label <= 128) {
-      GetGradientsKernel_LambdarankNDCG<false, 128><<<num_blocks, max_items_in_query_aligned_>>>(GetGradientsKernel_LambdarankNDCG_ARGS);
-    } else if (num_rank_label <= 256) {
-      GetGradientsKernel_LambdarankNDCG<false, 256><<<num_blocks, max_items_in_query_aligned_>>>(GetGradientsKernel_LambdarankNDCG_ARGS);
-    } else if (num_rank_label <= 512) {
-      GetGradientsKernel_LambdarankNDCG<false, 512><<<num_blocks, max_items_in_query_aligned_>>>(GetGradientsKernel_LambdarankNDCG_ARGS);
-    } else if (num_rank_label <= 1024) {
-      GetGradientsKernel_LambdarankNDCG<false, 1024><<<num_blocks, max_items_in_query_aligned_>>>(GetGradientsKernel_LambdarankNDCG_ARGS);
+      GetGradientsKernel_LambdarankNDCG_Deterministic<false>
+          <<<num_blocks, DET_LAMBDARANK_BLOCK_DIM, shared_label_gain_bytes>>>(GetGradientsKernel_LambdarankNDCG_ARGS);
     } else {
-      GetGradientsKernel_LambdarankNDCG<false, 2048><<<num_blocks, max_items_in_query_aligned_>>>(GetGradientsKernel_LambdarankNDCG_ARGS);
+      GetGradientsKernel_LambdarankNDCG<false>
+          <<<num_blocks, max_items_in_query_aligned_, shared_label_gain_bytes>>>(GetGradientsKernel_LambdarankNDCG_ARGS);
     }
   } else if (max_items_in_query_aligned_ <= 2048) {
     if (deterministic_) {
-      if (num_rank_label <= 32 && device_warp_size_ == 32) {
-        GetGradientsKernel_LambdarankNDCG_Deterministic<true, 32><<<num_blocks, DET_LAMBDARANK_BLOCK_DIM>>>(GetGradientsKernel_LambdarankNDCG_ARGS);
-      } else if (num_rank_label <= 64) {
-        GetGradientsKernel_LambdarankNDCG_Deterministic<true, 64><<<num_blocks, DET_LAMBDARANK_BLOCK_DIM>>>(GetGradientsKernel_LambdarankNDCG_ARGS);
-      } else if (num_rank_label <= 128) {
-        GetGradientsKernel_LambdarankNDCG_Deterministic<true, 128><<<num_blocks, DET_LAMBDARANK_BLOCK_DIM>>>(GetGradientsKernel_LambdarankNDCG_ARGS);
-      } else if (num_rank_label <= 256) {
-        GetGradientsKernel_LambdarankNDCG_Deterministic<true, 256><<<num_blocks, DET_LAMBDARANK_BLOCK_DIM>>>(GetGradientsKernel_LambdarankNDCG_ARGS);
-      } else if (num_rank_label <= 512) {
-        GetGradientsKernel_LambdarankNDCG_Deterministic<true, 512><<<num_blocks, DET_LAMBDARANK_BLOCK_DIM>>>(GetGradientsKernel_LambdarankNDCG_ARGS);
-      } else if (num_rank_label <= 1024) {
-        GetGradientsKernel_LambdarankNDCG_Deterministic<true, 1024><<<num_blocks, DET_LAMBDARANK_BLOCK_DIM>>>(GetGradientsKernel_LambdarankNDCG_ARGS);
-      } else {
-        GetGradientsKernel_LambdarankNDCG_Deterministic<true, 2048><<<num_blocks, DET_LAMBDARANK_BLOCK_DIM>>>(GetGradientsKernel_LambdarankNDCG_ARGS);
-      }
-    } else if (num_rank_label <= 32 && device_warp_size_ == 32) {
-      GetGradientsKernel_LambdarankNDCG<true, 32><<<num_blocks, 1024>>>(GetGradientsKernel_LambdarankNDCG_ARGS);
-    } else if (num_rank_label <= 64) {
-      GetGradientsKernel_LambdarankNDCG<true, 64><<<num_blocks, 1024>>>(GetGradientsKernel_LambdarankNDCG_ARGS);
-    } else if (num_rank_label <= 128) {
-      GetGradientsKernel_LambdarankNDCG<true, 128><<<num_blocks, 1024>>>(GetGradientsKernel_LambdarankNDCG_ARGS);
-    } else if (num_rank_label <= 256) {
-      GetGradientsKernel_LambdarankNDCG<true, 256><<<num_blocks, 1024>>>(GetGradientsKernel_LambdarankNDCG_ARGS);
-    } else if (num_rank_label <= 512) {
-      GetGradientsKernel_LambdarankNDCG<true, 512><<<num_blocks, 1024>>>(GetGradientsKernel_LambdarankNDCG_ARGS);
-    } else if (num_rank_label <= 1024) {
-      GetGradientsKernel_LambdarankNDCG<true, 1024><<<num_blocks, 1024>>>(GetGradientsKernel_LambdarankNDCG_ARGS);
+      GetGradientsKernel_LambdarankNDCG_Deterministic<true>
+          <<<num_blocks, DET_LAMBDARANK_BLOCK_DIM, shared_label_gain_bytes>>>(GetGradientsKernel_LambdarankNDCG_ARGS);
     } else {
-      GetGradientsKernel_LambdarankNDCG<true, 2048><<<num_blocks, 1024>>>(GetGradientsKernel_LambdarankNDCG_ARGS);
+      GetGradientsKernel_LambdarankNDCG<true>
+          <<<num_blocks, 1024, shared_label_gain_bytes>>>(GetGradientsKernel_LambdarankNDCG_ARGS);
     }
   } else {
     BitonicArgSortItemsGlobal(score, num_queries_, cuda_query_boundaries_, cuda_item_indices_buffer_.RawData());
     if (deterministic_) {
-      if (num_rank_label <= 32 && device_warp_size_ == 32) {
-        GetGradientsKernel_LambdarankNDCG_Sorted_Deterministic<32><<<num_blocks, DET_LAMBDARANK_BLOCK_DIM>>>(GetGradientsKernel_LambdarankNDCG_Sorted_ARGS);
-      } else if (num_rank_label <= 64) {
-        GetGradientsKernel_LambdarankNDCG_Sorted_Deterministic<64><<<num_blocks, DET_LAMBDARANK_BLOCK_DIM>>>(GetGradientsKernel_LambdarankNDCG_Sorted_ARGS);
-      } else if (num_rank_label <= 128) {
-        GetGradientsKernel_LambdarankNDCG_Sorted_Deterministic<128><<<num_blocks, DET_LAMBDARANK_BLOCK_DIM>>>(GetGradientsKernel_LambdarankNDCG_Sorted_ARGS);
-      } else if (num_rank_label <= 256) {
-        GetGradientsKernel_LambdarankNDCG_Sorted_Deterministic<256><<<num_blocks, DET_LAMBDARANK_BLOCK_DIM>>>(GetGradientsKernel_LambdarankNDCG_Sorted_ARGS);
-      } else if (num_rank_label <= 512) {
-        GetGradientsKernel_LambdarankNDCG_Sorted_Deterministic<512><<<num_blocks, DET_LAMBDARANK_BLOCK_DIM>>>(GetGradientsKernel_LambdarankNDCG_Sorted_ARGS);
-      } else if (num_rank_label <= 1024) {
-        GetGradientsKernel_LambdarankNDCG_Sorted_Deterministic<1024><<<num_blocks, DET_LAMBDARANK_BLOCK_DIM>>>(GetGradientsKernel_LambdarankNDCG_Sorted_ARGS);
-      } else {
-        GetGradientsKernel_LambdarankNDCG_Sorted_Deterministic<2048><<<num_blocks, DET_LAMBDARANK_BLOCK_DIM>>>(GetGradientsKernel_LambdarankNDCG_Sorted_ARGS);
-      }
-    } else if (num_rank_label <= 32 && device_warp_size_ == 32) {
-      GetGradientsKernel_LambdarankNDCG_Sorted<32><<<num_blocks, 1024>>>(GetGradientsKernel_LambdarankNDCG_Sorted_ARGS);
-    } else if (num_rank_label <= 64) {
-      GetGradientsKernel_LambdarankNDCG_Sorted<64><<<num_blocks, 1024>>>(GetGradientsKernel_LambdarankNDCG_Sorted_ARGS);
-    } else if (num_rank_label <= 128) {
-      GetGradientsKernel_LambdarankNDCG_Sorted<128><<<num_blocks, 1024>>>(GetGradientsKernel_LambdarankNDCG_Sorted_ARGS);
-    } else if (num_rank_label <= 256) {
-      GetGradientsKernel_LambdarankNDCG_Sorted<256><<<num_blocks, 1024>>>(GetGradientsKernel_LambdarankNDCG_Sorted_ARGS);
-    } else if (num_rank_label <= 512) {
-      GetGradientsKernel_LambdarankNDCG_Sorted<512><<<num_blocks, 1024>>>(GetGradientsKernel_LambdarankNDCG_Sorted_ARGS);
-    } else if (num_rank_label <= 1024) {
-      GetGradientsKernel_LambdarankNDCG_Sorted<1024><<<num_blocks, 1024>>>(GetGradientsKernel_LambdarankNDCG_Sorted_ARGS);
+      GetGradientsKernel_LambdarankNDCG_Sorted_Deterministic
+          <<<num_blocks, DET_LAMBDARANK_BLOCK_DIM, shared_label_gain_bytes>>>(GetGradientsKernel_LambdarankNDCG_Sorted_ARGS);
     } else {
-      GetGradientsKernel_LambdarankNDCG_Sorted<2048><<<num_blocks, 1024>>>(GetGradientsKernel_LambdarankNDCG_Sorted_ARGS);
+      GetGradientsKernel_LambdarankNDCG_Sorted
+          <<<num_blocks, 1024, shared_label_gain_bytes>>>(GetGradientsKernel_LambdarankNDCG_Sorted_ARGS);
     }
   }
   if (cuda_weights_ != nullptr) {
