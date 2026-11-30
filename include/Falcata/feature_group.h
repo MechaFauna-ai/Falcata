@@ -77,7 +77,7 @@ class FeatureGroup {
     CreateBinData(num_data, is_multi_val_, true, false);
   }
 
-  FeatureGroup(const FeatureGroup& other, int num_data) {
+  FeatureGroup(const FeatureGroup& other, int num_data, bool zero_init = true) {
     num_feature_ = other.num_feature_;
     is_multi_val_ = other.is_multi_val_;
     is_dense_multi_val_ = other.is_dense_multi_val_;
@@ -89,7 +89,7 @@ class FeatureGroup {
     for (auto& bin_mapper : other.bin_mappers_) {
       bin_mappers_.emplace_back(new BinMapper(*bin_mapper));
     }
-    CreateBinData(num_data, is_multi_val_, !is_sparse_, is_sparse_);
+    CreateBinData(num_data, is_multi_val_, !is_sparse_, is_sparse_, zero_init);
   }
 
   FeatureGroup(std::vector<std::unique_ptr<BinMapper>>* bin_mappers,
@@ -128,12 +128,12 @@ class FeatureGroup {
     const char* memory_ptr = LoadDefinitionFromMemory(memory, memory_size, group_id);
     const size_t data_size = memory_size - static_cast<size_t>(memory_ptr - reinterpret_cast<const char*>(memory));
 
-    // Allocate memory for the data
+    // Allocate memory for the data (LoadFromMemory immediately overwrites every entry)
     data_size_t num_data = num_all_data;
     if (!local_used_indices.empty()) {
       num_data = static_cast<data_size_t>(local_used_indices.size());
     }
-    AllocateBins(num_data);
+    AllocateBins(num_data, /*zero_init=*/false);
 
     // Now load the actual data. The bins were sized from num_all_data, so
     // the group must hold at least that much bin data for the copy below.
@@ -265,21 +265,21 @@ class FeatureGroup {
    * \brief Allocate the bins
    * \param num_data Number of data
    */
-  inline void AllocateBins(data_size_t num_data) {
+  inline void AllocateBins(data_size_t num_data, bool zero_init = true) {
     if (is_multi_val_) {
       for (int i = 0; i < num_feature_; ++i) {
         int addi = bin_mappers_[i]->GetMostFreqBin() == 0 ? 0 : 1;
         if (bin_mappers_[i]->sparse_rate() >= kSparseThreshold) {
           multi_bin_data_.emplace_back(Bin::CreateSparseBin(num_data, bin_mappers_[i]->num_bin() + addi));
         } else {
-          multi_bin_data_.emplace_back(Bin::CreateDenseBin(num_data, bin_mappers_[i]->num_bin() + addi));
+          multi_bin_data_.emplace_back(Bin::CreateDenseBin(num_data, bin_mappers_[i]->num_bin() + addi, zero_init));
         }
       }
     } else {
       if (is_sparse_) {
         bin_data_.reset(Bin::CreateSparseBin(num_data, num_total_bin_));
       } else {
-        bin_data_.reset(Bin::CreateDenseBin(num_data, num_total_bin_));
+        bin_data_.reset(Bin::CreateDenseBin(num_data, num_total_bin_, zero_init));
       }
     }
   }
@@ -675,7 +675,8 @@ class FeatureGroup {
   }
 
  private:
-  void CreateBinData(int num_data, bool is_multi_val, bool force_dense, bool force_sparse) {
+  void CreateBinData(int num_data, bool is_multi_val, bool force_dense, bool force_sparse,
+                     bool zero_init = true) {
     if (is_multi_val) {
       multi_bin_data_.clear();
       for (int i = 0; i < num_feature_; ++i) {
@@ -685,7 +686,7 @@ class FeatureGroup {
               num_data, bin_mappers_[i]->num_bin() + addi));
         } else {
           multi_bin_data_.emplace_back(
-              Bin::CreateDenseBin(num_data, bin_mappers_[i]->num_bin() + addi));
+              Bin::CreateDenseBin(num_data, bin_mappers_[i]->num_bin() + addi, zero_init));
         }
       }
       is_multi_val_ = true;
@@ -697,7 +698,7 @@ class FeatureGroup {
         bin_data_.reset(Bin::CreateSparseBin(num_data, num_total_bin_));
       } else {
         is_sparse_ = false;
-        bin_data_.reset(Bin::CreateDenseBin(num_data, num_total_bin_));
+        bin_data_.reset(Bin::CreateDenseBin(num_data, num_total_bin_, zero_init));
       }
       is_multi_val_ = false;
     }

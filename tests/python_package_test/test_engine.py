@@ -1,5 +1,6 @@
 # coding: utf-8
 import copy
+import ctypes
 import itertools
 import json
 import math
@@ -7,6 +8,7 @@ import pickle
 import platform
 import random
 import re
+from concurrent.futures import ThreadPoolExecutor
 from os import getenv
 from pathlib import Path
 from shutil import copyfile
@@ -14,6 +16,7 @@ from shutil import copyfile
 import numpy as np
 import psutil
 import pytest
+from scipy import sparse
 from scipy.sparse import csc_matrix, csr_matrix, isspmatrix_csc, isspmatrix_csr
 from sklearn.datasets import load_svmlight_file, make_blobs, make_classification, make_multilabel_classification
 from sklearn.metrics import (
@@ -6010,11 +6013,6 @@ def test_set_field_on_validation_set_after_add_valid(rng):
 
 
 def test_direct_dense_predict_parity():
-    import ctypes
-    from concurrent.futures import ThreadPoolExecutor
-
-    from scipy import sparse
-
     rng = np.random.default_rng(42)
     X_train = rng.normal(size=(256, 12)).astype(np.float64)
     y_train = (X_train[:, 0] - 0.5 * X_train[:, 1] + rng.normal(scale=0.3, size=256) > 0).astype(np.int32)
