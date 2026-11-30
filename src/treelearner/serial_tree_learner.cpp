@@ -568,8 +568,14 @@ void SerialTreeLearner::FindBestSplitsFromHistograms(
     const std::vector<int8_t>& is_feature_used, bool use_subtract, const Tree* tree) {
   Common::FunctionTimer fun_timer(
       "SerialTreeLearner::FindBestSplitsFromHistograms", global_timer);
-  std::vector<SplitInfo> smaller_best(share_state_->num_threads);
-  std::vector<SplitInfo> larger_best(share_state_->num_threads);
+  struct alignas(64) AlignedSplitInfo {
+    SplitInfo info;
+    bool operator>(const AlignedSplitInfo& other) const {
+      return info > other.info;
+    }
+  };
+  std::vector<AlignedSplitInfo> smaller_best(share_state_->num_threads);
+  std::vector<AlignedSplitInfo> larger_best(share_state_->num_threads);
   std::vector<int8_t> smaller_node_used_features = col_sampler_.GetByNode(tree, smaller_leaf_splits_->leaf_index());
   std::vector<int8_t> larger_node_used_features;
   double smaller_leaf_parent_output = GetParentOutput(tree, smaller_leaf_splits_.get());
@@ -600,7 +606,7 @@ void SerialTreeLearner::FindBestSplitsFromHistograms(
                                real_fidx,
                                smaller_node_used_features[feature_index],
                                smaller_leaf_splits_->num_data_in_leaf(),
-                               smaller_leaf_splits_.get(), &smaller_best[tid],
+                               smaller_leaf_splits_.get(), &smaller_best[tid].info,
                                smaller_leaf_parent_output);
 
     // only has root leaf
@@ -623,21 +629,21 @@ void SerialTreeLearner::FindBestSplitsFromHistograms(
                                real_fidx,
                                larger_node_used_features[feature_index],
                                larger_leaf_splits_->num_data_in_leaf(),
-                               larger_leaf_splits_.get(), &larger_best[tid],
+                               larger_leaf_splits_.get(), &larger_best[tid].info,
                                larger_leaf_parent_output);
 
     OMP_LOOP_EX_END();
   }
   OMP_THROW_EX();
-  auto smaller_best_idx = ArrayArgs<SplitInfo>::ArgMax(smaller_best);
+  auto smaller_best_idx = ArrayArgs<AlignedSplitInfo>::ArgMax(smaller_best);
   int leaf = smaller_leaf_splits_->leaf_index();
-  best_split_per_leaf_[leaf] = smaller_best[smaller_best_idx];
+  best_split_per_leaf_[leaf] = smaller_best[smaller_best_idx].info;
 
   if (larger_leaf_splits_ != nullptr &&
       larger_leaf_splits_->leaf_index() >= 0) {
     leaf = larger_leaf_splits_->leaf_index();
-    auto larger_best_idx = ArrayArgs<SplitInfo>::ArgMax(larger_best);
-    best_split_per_leaf_[leaf] = larger_best[larger_best_idx];
+    auto larger_best_idx = ArrayArgs<AlignedSplitInfo>::ArgMax(larger_best);
+    best_split_per_leaf_[leaf] = larger_best[larger_best_idx].info;
   }
 }
 
