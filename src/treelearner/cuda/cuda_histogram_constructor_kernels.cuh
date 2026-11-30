@@ -4773,6 +4773,8 @@ void CUDAHistogramConstructor::LaunchConstructHistogramBatchedQuantInner0(
   int block_dim_y = 0;
   CalcConstructHistogramBatchedKernelDim(&grid_dim_x, &grid_dim_y, &block_dim_x, &block_dim_y, max_num_data_in_smaller_leaf, num_pairs);
   if (use_compact_view_) {
+    // Re-apply the quantized rows-per-block cap (65534 / bins) for the wider
+    // compact block_dim_y to prevent int16 shared-histogram partial overflow.
     {
       const int cc = std::max(1, max_num_compact_cols_per_partition_);
       block_dim_x = cc > NUM_THREADS_PER_BLOCK ? (cc + 1) / 2 : cc;
@@ -4786,12 +4788,14 @@ void CUDAHistogramConstructor::LaunchConstructHistogramBatchedQuantInner0(
   }
   dim3 grid_dim(grid_dim_x, grid_dim_y, num_pairs);
   dim3 block_dim(block_dim_x, block_dim_y);
+  // cuda_plan key device_levels: stride a fixed launch over the device block map.
   const CUDADeviceLevelState* dense_dls = device_level_state_;
   if (dense_dls != nullptr) {
     const int target_blocks = 4 * DeviceLevelConstructTargetBlocks();
     grid_dim = dim3(grid_dim_x, static_cast<unsigned int>(std::max(1, std::min(65535,
       (target_blocks + std::max(1, grid_dim_x) - 1) / std::max(1, grid_dim_x)))), 1);
   }
+  // cuda_plan keys dense_level_row_blocks / dense_block_map: host block map over active pair rows.
   const int64_t dense_dim_y = static_cast<int64_t>(grid_dim_y) * block_dim_y;
   const data_size_t dense_min_rows_per_thread =
     FalcataPlan::Get().dense_level_row_blocks && num_pairs > 1 && level_smaller_num_data == nullptr && dense_dim_y > 0 &&
@@ -5307,23 +5311,27 @@ void CUDAHistogramConstructor::LaunchConstructHistogramBatchedQuantInner0(
         : &CUDAConstructDiscretizedHistogramDenseBatchedDynKernel<BIN_TYPE, PackRaw8, false>;
       const size_t dyn_smem = QuantDenseDynSmem(reinterpret_cast<const void*>(kernel));
       if (use_compact_view_) {
-        for (const DenseLaunchChunk& dense_chunk : dense_chunks) {
-          kernel<<<dense_chunk.grid, block_dim, dyn_smem, cuda_stream_>>>(
-            pair_descs + dense_chunk.pair_base,
-            reinterpret_cast<const int32_t*>(cuda_gradients_),
-            reinterpret_cast<const BIN_TYPE*>(NibbleViewData()),
-            compact_column_hist_offsets_.RawData(),
-            cuda_row_data_->cuda_partition_hist_offsets(),
-            compact_feature_partition_column_index_offsets_.RawData(),
-            nullptr,
-            num_data_,
-            nullptr,
-            nullptr,
-            static_cast<data_size_t>(min_data_in_leaf_),
-            min_sum_hessian_in_leaf_,
-            FalcataPlan::Get().row_batch,
-            dense_min_rows_per_thread, dense_chunk.prefix, dense_dls);
-          CUDASUCCESS_OR_FATAL(cudaPeekAtLastError());
+        if constexpr (std::is_same_v<BIN_TYPE, uint8_t>) {
+          for (const DenseLaunchChunk& dense_chunk : dense_chunks) {
+            kernel<<<dense_chunk.grid, block_dim, dyn_smem, cuda_stream_>>>(
+              pair_descs + dense_chunk.pair_base,
+              reinterpret_cast<const int32_t*>(cuda_gradients_),
+              reinterpret_cast<const BIN_TYPE*>(NibbleViewData()),
+              compact_column_hist_offsets_.RawData(),
+              cuda_row_data_->cuda_partition_hist_offsets(),
+              compact_feature_partition_column_index_offsets_.RawData(),
+              nullptr,
+              num_data_,
+              nullptr,
+              nullptr,
+              static_cast<data_size_t>(min_data_in_leaf_),
+              min_sum_hessian_in_leaf_,
+              FalcataPlan::Get().row_batch,
+              dense_min_rows_per_thread, dense_chunk.prefix, dense_dls);
+            CUDASUCCESS_OR_FATAL(cudaPeekAtLastError());
+          }
+        } else {
+          Log::Fatal("Compact view requires 8-bit bin type");
         }
       } else {
         for (const DenseLaunchChunk& dense_chunk : dense_chunks) {

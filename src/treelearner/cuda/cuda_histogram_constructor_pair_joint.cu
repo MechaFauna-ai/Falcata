@@ -1012,7 +1012,7 @@ data_size_t PairJointSlotRowsPerThread(const std::vector<data_size_t>& counts, c
   return lo;
 }
 
-int PairJointOccupancyWarps(PairJointKernelFn gather, PairJointKernelFn direct, const int threads,
+static int PairJointOccupancyWarps(PairJointKernelFn gather, PairJointKernelFn direct, const int threads,
                                    const size_t smem_bytes) {
   int blocks_gather = 0;
   int blocks_direct = 0;
