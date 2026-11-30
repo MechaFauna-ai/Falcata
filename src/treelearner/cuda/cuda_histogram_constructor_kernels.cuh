@@ -1045,8 +1045,7 @@ __device__ __forceinline__ void ConstructHistogramDenseInner(
   const bool hist_fp32,
   const uint8_t* bin_used = nullptr,
   const int* fixed_scale = nullptr,
-  const int block_y = -1,
-  const bool grad_only = false) {
+  const int block_y = -1) {
   const data_size_t num_data_in_smaller_leaf = smaller_leaf_splits->num_data_in_leaf;
   const data_size_t num_data_per_thread = (num_data_in_smaller_leaf + dim_y - 1) / dim_y;
   // block_y: a device level's mapped block row (cuda_plan key device_tree); the launch's own row otherwise
@@ -1073,17 +1072,9 @@ __device__ __forceinline__ void ConstructHistogramDenseInner(
   // and global merge of histogram entries belonging to features outside this
   // tree's sample: only used columns accumulate into shared memory, and unused
   // global entries are dead storage this tree, so both loops may skip them.
-  if (grad_only) {
-    for (unsigned int b = thread_idx; b < num_bins_in_partition; b += num_threads_per_block) {
-      if (bin_used == nullptr || bin_used[partition_hist_start + b]) {
-        shared_hist[b << 1] = 0.0f;
-      }
-    }
-  } else {
-    for (unsigned int i = thread_idx; i < num_items_in_partition; i += num_threads_per_block) {
-      if (bin_used == nullptr || bin_used[partition_hist_start + (i >> 1)]) {
-        shared_hist[i] = 0.0f;
-      }
+  for (unsigned int i = thread_idx; i < num_items_in_partition; i += num_threads_per_block) {
+    if (bin_used == nullptr || bin_used[partition_hist_start + (i >> 1)]) {
+      shared_hist[i] = 0.0f;
     }
   }
   __syncthreads();
@@ -1145,15 +1136,6 @@ __device__ __forceinline__ void ConstructHistogramDenseInner(
           HistSharedAdd<HIST_TYPE>(shared_hist_ptr + (b << 1) + 1, reg_hess[b]);
         }
       }
-    } else if (grad_only) {
-      for (data_size_t inner_data_index = static_cast<data_size_t>(threadIdx.y);
-           inner_data_index < block_num_data; inner_data_index += blockDim.y) {
-        const data_size_t data_index = data_indices_ref_this_block[inner_data_index];
-        const score_t grad = USE_GH2 ? cuda_gh[data_index].x : cuda_gradients[data_index];
-        const BIN_TYPE* row_ptr = data_ptr + static_cast<size_t>(data_index) * row_stride;
-        const uint32_t bin = ReadDenseBin<IS_4BIT>(row_ptr, threadIdx.x);
-        HistSharedAdd<HIST_TYPE>(shared_hist_ptr + (bin << 1), HistAddend<HIST_TYPE>(grad, scale_g));
-      }
     } else {
       for (data_size_t inner_data_index = static_cast<data_size_t>(threadIdx.y); inner_data_index < block_num_data; inner_data_index += blockDim.y) {
         const data_size_t data_index = data_indices_ref_this_block[inner_data_index];
@@ -1177,38 +1159,16 @@ __device__ __forceinline__ void ConstructHistogramDenseInner(
   __syncthreads();
   if (hist_fp32) {
     float* feature_histogram_ptr = reinterpret_cast<float*>(smaller_leaf_splits->hist_in_leaf) + (partition_hist_start << 1);
-    if (grad_only) {
-      for (unsigned int b = thread_idx; b < num_bins_in_partition; b += num_threads_per_block) {
-        if (bin_used == nullptr || bin_used[partition_hist_start + b]) {
-          const float v = static_cast<float>(shared_hist[b << 1]);
-          if (v != 0.0f) {
-            atomicAdd(feature_histogram_ptr + (b << 1), v);
-          }
-        }
-      }
-    } else {
-      for (unsigned int i = thread_idx; i < num_items_in_partition; i += num_threads_per_block) {
-        if (bin_used == nullptr || bin_used[partition_hist_start + (i >> 1)]) {
-          atomicAdd_system(feature_histogram_ptr + i, static_cast<float>(shared_hist[i]));
-        }
+    for (unsigned int i = thread_idx; i < num_items_in_partition; i += num_threads_per_block) {
+      if (bin_used == nullptr || bin_used[partition_hist_start + (i >> 1)]) {
+        atomicAdd_system(feature_histogram_ptr + i, static_cast<float>(shared_hist[i]));
       }
     }
   } else {
     hist_t* feature_histogram_ptr = smaller_leaf_splits->hist_in_leaf + (partition_hist_start << 1);
-    if (grad_only) {
-      for (unsigned int b = thread_idx; b < num_bins_in_partition; b += num_threads_per_block) {
-        if (bin_used == nullptr || bin_used[partition_hist_start + b]) {
-          const HIST_TYPE v = shared_hist[b << 1];
-          if (v != static_cast<HIST_TYPE>(0)) {
-            HistFlushAdd<HIST_TYPE>(feature_histogram_ptr + (b << 1), v);
-          }
-        }
-      }
-    } else {
-      for (unsigned int i = thread_idx; i < num_items_in_partition; i += num_threads_per_block) {
-        if (bin_used == nullptr || bin_used[partition_hist_start + (i >> 1)]) {
-          HistFlushAdd<HIST_TYPE>(feature_histogram_ptr + i, shared_hist[i]);
-        }
+    for (unsigned int i = thread_idx; i < num_items_in_partition; i += num_threads_per_block) {
+      if (bin_used == nullptr || bin_used[partition_hist_start + (i >> 1)]) {
+        HistFlushAdd<HIST_TYPE>(feature_histogram_ptr + i, shared_hist[i]);
       }
     }
   }
@@ -1226,15 +1186,13 @@ __global__ void CUDAConstructHistogramDenseKernel(
   const int* packed_partition_byte_offsets,
   const int8_t* is_feature_used_bytree,
   const data_size_t num_data,
-  const bool hist_fp32,
-  const bool grad_only = false) {
+  const bool hist_fp32) {
   __shared__ HIST_TYPE shared_hist[SHARED_HIST_SIZE];
   ConstructHistogramDenseInner<BIN_TYPE, HIST_TYPE, false, IS_4BIT>(
     smaller_leaf_splits, shared_hist, cuda_gradients, cuda_hessians, nullptr, data,
     column_hist_offsets, column_hist_offsets_full, feature_partition_column_index_offsets,
     packed_partition_byte_offsets,
-    is_feature_used_bytree, num_data, static_cast<int>(gridDim.y * blockDim.y), hist_fp32,
-    nullptr, nullptr, -1, grad_only);
+    is_feature_used_bytree, num_data, static_cast<int>(gridDim.y * blockDim.y), hist_fp32);
 }
 
 __global__ void ComputeBatchedConstructDimYKernel(
@@ -4556,8 +4514,7 @@ void CUDAHistogramConstructor::LaunchConstructHistogramKernelInner2(
               compact_packed_partition_byte_offsets_.RawData(),
               nullptr,
               num_data_,
-              hist_fp32_,
-              grad_only_plane_);
+              hist_fp32_);
           } else {
             CUDAConstructHistogramDenseKernel<BIN_TYPE, HIST_TYPE, SHARED_HIST_SIZE><<<compact_grid_dim, compact_block_dim, 0, current_stream()>>>(
               cuda_smaller_leaf_splits,
@@ -4569,8 +4526,7 @@ void CUDAHistogramConstructor::LaunchConstructHistogramKernelInner2(
               nullptr,
               nullptr,
               num_data_,
-              hist_fp32_,
-              grad_only_plane_);
+              hist_fp32_);
           }
         } else if (det_dense_dy_ > 0 && !hist_fp32_) {
           // Deterministic float construct: double slot rows cannot fit the
@@ -4600,8 +4556,7 @@ void CUDAHistogramConstructor::LaunchConstructHistogramKernelInner2(
             cuda_row_data_->cuda_packed_partition_byte_offsets(),
             column_used_bytree_device(),
             num_data_,
-            hist_fp32_,
-            grad_only_plane_);
+            hist_fp32_);
         } else {
           CUDAConstructHistogramDenseKernel<BIN_TYPE, HIST_TYPE, SHARED_HIST_SIZE><<<grid_dim, block_dim, 0, current_stream()>>>(
             cuda_smaller_leaf_splits,
@@ -4613,8 +4568,7 @@ void CUDAHistogramConstructor::LaunchConstructHistogramKernelInner2(
             nullptr,
             column_used_bytree_device(),
             num_data_,
-            hist_fp32_,
-            grad_only_plane_);
+            hist_fp32_);
         }
       }
     } else {

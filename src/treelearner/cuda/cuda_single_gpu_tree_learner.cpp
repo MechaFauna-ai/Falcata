@@ -1560,7 +1560,7 @@ void CUDASingleGPUTreeLearner::EnqueuePairBestSplitSearchVector(const CUDATree* 
       cuda_histogram_constructor_->SetActivePipeline(t % CUDAHistogramConstructor::kNumHistPipelines);
     }
     // planes 1..T-1 accumulate gradients only: the hessian is target-independent
-    // and the finder reads it from plane 0, so their hessian cells stay zero.
+    // and the finder reads it from plane 0, so their hessian cells are unused.
     // (Quantized planes pack gradient and hessian into one word per row, so
     // there the flag is inert -- plane t already carries plane 0's hessians.)
     if (config_->use_quantized_grad) {
@@ -1622,6 +1622,9 @@ void CUDASingleGPUTreeLearner::VectorLevelPlaneFanOut(
   if (num_pairs <= 0) {
     return;
   }
+  // Ensure hist_stream() waits for any in-flight partition apply kernels before reading
+  // primary split structs written on partition streams (e.g. if split_counts_early is enabled).
+  WaitForInFlightApply();
   host_vec_fanout_infos_.resize(static_cast<size_t>(num_pairs));
   host_vec_fanout_left_leaves_.resize(static_cast<size_t>(num_pairs));
   for (int k = 0; k < num_pairs; ++k) {
@@ -1690,13 +1693,10 @@ void CUDASingleGPUTreeLearner::EnqueueLevelHistogramsAndFindVector(
       cuda_histogram_constructor_->SetLevelHostPairDescs(nullptr, 0);
     }
   } else {
-    // Non-quantized vector-leaf: keep all T planes of each pair back-to-back for row/L2 locality
-    // while pipelining across kNumHistPipelines concurrent streams so small leaves and multi-target
-    // constructs saturate the GPU, then join all streams back into subtract_done_events_[0].
-    const bool use_pipelines = cuda_histogram_constructor_->CanPipelineVectorConstruct();
-    if (use_pipelines) {
-      cuda_histogram_constructor_->FanOutPipelinesFromPrimary();
-    }
+    // Non-quantized vector-leaf: keep all T planes of each pair back-to-back on the primary stream
+    // so deterministic dense constructs reuse the single L2-resident det_slots slab (4 concurrent
+    // streams would thrash L2) while planes t > 0 use compact half-stride grad-only slots and
+    // grad-only histogram subtraction.
     int launched = 0;
     for (int i = 0; i < num_pairs; ++i) {
       const CUDAHybridPairDescriptor& desc = host_hybrid_pair_descs_[i];
@@ -1712,12 +1712,9 @@ void CUDASingleGPUTreeLearner::EnqueueLevelHistogramsAndFindVector(
       CUDALeafSplitsStruct* larger_planes =
         plane_slab + (static_cast<size_t>(2 * i) + 1) * num_targets;
       for (int t = 0; t < num_targets; ++t) {
-        if (use_pipelines) {
-          cuda_histogram_constructor_->SetActivePipeline(launched % CUDAHistogramConstructor::kNumHistPipelines);
-        }
         ++launched;
         // planes 1..T-1 accumulate gradients only: the hessian is target-independent
-        // and the finder reads it from plane 0, so their hessian cells stay zero.
+        // and the finder reads it from plane 0, so their hessian cells are unused.
         cuda_histogram_constructor_->SelectGradientPlane(
           gradients_ + static_cast<size_t>(t) * num_data_,
           hessians_ + static_cast<size_t>(t) * num_data_,
@@ -1733,7 +1730,10 @@ void CUDASingleGPUTreeLearner::EnqueueLevelHistogramsAndFindVector(
           desc.parent_num_bits, desc.smaller_num_bits, desc.larger_num_bits);
       }
     }
-    cuda_histogram_constructor_->JoinPipelinesToPrimary(use_pipelines ? launched : 0);
+    if (launched == 0) {
+      // Ensure subtract_done_events_[0] is recorded after any descriptor/fan-out work on hist_stream().
+      cuda_histogram_constructor_->JoinPipelinesToPrimary(0);
+    }
   }
   CUDABestSplitFinder::VectorQuantArgs quant;
   if (config_->use_quantized_grad) {
