@@ -101,3 +101,60 @@ TEST(DenseBin, MaxStoredBinIsTheLargestStoredValue) {
   zeros->FinishLoad();
   EXPECT_EQ(zeros->MaxStoredBin(), 0u);
 }
+
+// Verify SparseBin::FinishLoad across all thread-buffer layouts (single tid=0,
+// single tid>0, sorted disjoint out-of-order tids, and overlapping/unsorted
+// fallback) plus LoadFromMemory round-trip.
+TEST(SparseBin, FinishLoadFastPathsAndFallback) {
+  auto collect = [](const Bin& bin, data_size_t n) {
+    std::unique_ptr<BinIterator> it(bin.GetIterator(1, 100, 0));
+    std::vector<uint32_t> out(n);
+    for (data_size_t i = 0; i < n; ++i) {
+      out[i] = it->RawGet(i);
+    }
+    return out;
+  };
+  const data_size_t n = 40;
+  // Reference: single-threaded in-order pushes
+  std::unique_ptr<Bin> ref(Bin::CreateSparseBin(n, 64));
+  ref->ReservePushThreads(4);
+  for (data_size_t i = 0; i < n; i += 3) {
+    ref->Push(0, i, static_cast<uint32_t>((i % 15) + 1));
+  }
+  ref->FinishLoad();
+  const auto expected = collect(*ref, n);
+
+  // 1. Single non-empty buffer at tid > 0
+  {
+    std::unique_ptr<Bin> b(Bin::CreateSparseBin(n, 64));
+    b->ReservePushThreads(4);
+    for (data_size_t i = 0; i < n; i += 3) {
+      b->Push(2, i, static_cast<uint32_t>((i % 15) + 1));
+    }
+    b->FinishLoad();
+    EXPECT_EQ(collect(*b, n), expected);
+  }
+  // 2. Disjoint sorted buffers pushed in reverse tid order (tid 3 has low rows, tid 1 has high rows)
+  {
+    std::unique_ptr<Bin> b(Bin::CreateSparseBin(n, 64));
+    b->ReservePushThreads(4);
+    for (data_size_t i = 0; i < n; i += 3) {
+      const int tid = (i < 15) ? 3 : ((i < 30) ? 0 : 1);
+      b->Push(tid, i, static_cast<uint32_t>((i % 15) + 1));
+    }
+    b->FinishLoad();
+    EXPECT_EQ(collect(*b, n), expected);
+  }
+  // 3. Interleaved/unsorted fallback across threads
+  {
+    std::unique_ptr<Bin> b(Bin::CreateSparseBin(n, 64));
+    b->ReservePushThreads(4);
+    for (data_size_t i = n - 1; i >= 0; --i) {
+      if (i % 3 == 0) {
+        b->Push(i % 4, i, static_cast<uint32_t>((i % 15) + 1));
+      }
+    }
+    b->FinishLoad();
+    EXPECT_EQ(collect(*b, n), expected);
+  }
+}

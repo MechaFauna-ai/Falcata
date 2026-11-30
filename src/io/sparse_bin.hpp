@@ -608,27 +608,88 @@ class SparseBin : public Bin {
   void* get_data() override { return nullptr; }
 
   void FinishLoad() override {
-    // get total non zero size
+    if (push_buffers_.empty()) {
+      LoadFromPair({});
+      return;
+    }
+    // Check whether each thread's push buffer is already strictly sorted and
+    // covers a disjoint row range (the common case for static/chunked parallel
+    // pushes). When true, concatenating in range order avoids O(N log N) sort.
     size_t pair_cnt = 0;
+    std::vector<size_t> non_empty;
+    non_empty.reserve(push_buffers_.size());
+    bool all_strictly_sorted = true;
     for (size_t i = 0; i < push_buffers_.size(); ++i) {
-      pair_cnt += push_buffers_[i].size();
+      const auto& buf = push_buffers_[i];
+      pair_cnt += buf.size();
+      if (!buf.empty()) {
+        non_empty.push_back(i);
+        if (all_strictly_sorted) {
+          for (size_t k = 1; k < buf.size(); ++k) {
+            if (!(buf[k - 1].first < buf[k].first)) {
+              all_strictly_sorted = false;
+              break;
+            }
+          }
+        }
+      }
     }
-    std::vector<std::pair<data_size_t, VAL_T>>& idx_val_pairs =
-        push_buffers_[0];
-    idx_val_pairs.reserve(pair_cnt);
+    if (all_strictly_sorted && non_empty.size() > 1) {
+      std::sort(non_empty.begin(), non_empty.end(),
+                [this](size_t a, size_t b) {
+                  return push_buffers_[a].front().first < push_buffers_[b].front().first;
+                });
+      for (size_t j = 1; j < non_empty.size(); ++j) {
+        if (!(push_buffers_[non_empty[j - 1]].back().first <
+              push_buffers_[non_empty[j]].front().first)) {
+          all_strictly_sorted = false;
+          break;
+        }
+      }
+    }
 
-    for (size_t i = 1; i < push_buffers_.size(); ++i) {
-      idx_val_pairs.insert(idx_val_pairs.end(), push_buffers_[i].begin(),
-                           push_buffers_[i].end());
-      push_buffers_[i].clear();
-      push_buffers_[i].shrink_to_fit();
+    std::vector<std::pair<data_size_t, VAL_T>>& idx_val_pairs = push_buffers_[0];
+    if (all_strictly_sorted && non_empty.size() == 1) {
+      if (non_empty[0] != 0) {
+        idx_val_pairs.swap(push_buffers_[non_empty[0]]);
+        push_buffers_[non_empty[0]].clear();
+        push_buffers_[non_empty[0]].shrink_to_fit();
+      }
+    } else if (all_strictly_sorted && !non_empty.empty() && non_empty[0] == 0) {
+      idx_val_pairs.reserve(pair_cnt);
+      for (size_t j = 1; j < non_empty.size(); ++j) {
+        const size_t bi = non_empty[j];
+        idx_val_pairs.insert(idx_val_pairs.end(), push_buffers_[bi].begin(),
+                             push_buffers_[bi].end());
+        push_buffers_[bi].clear();
+        push_buffers_[bi].shrink_to_fit();
+      }
+    } else if (all_strictly_sorted && !non_empty.empty()) {
+      std::vector<std::pair<data_size_t, VAL_T>> merged;
+      merged.reserve(pair_cnt);
+      for (const size_t bi : non_empty) {
+        merged.insert(merged.end(), push_buffers_[bi].begin(),
+                      push_buffers_[bi].end());
+        push_buffers_[bi].clear();
+        push_buffers_[bi].shrink_to_fit();
+      }
+      idx_val_pairs.swap(merged);
+    } else {
+      idx_val_pairs.reserve(pair_cnt);
+      for (size_t i = 1; i < push_buffers_.size(); ++i) {
+        idx_val_pairs.insert(idx_val_pairs.end(), push_buffers_[i].begin(),
+                             push_buffers_[i].end());
+        push_buffers_[i].clear();
+        push_buffers_[i].shrink_to_fit();
+      }
+      if (!all_strictly_sorted) {
+        std::sort(idx_val_pairs.begin(), idx_val_pairs.end(),
+                  [](const std::pair<data_size_t, VAL_T>& a,
+                     const std::pair<data_size_t, VAL_T>& b) {
+                    return a.first < b.first;
+                  });
+      }
     }
-    // sort by data index
-    std::sort(idx_val_pairs.begin(), idx_val_pairs.end(),
-              [](const std::pair<data_size_t, VAL_T>& a,
-                 const std::pair<data_size_t, VAL_T>& b) {
-                return a.first < b.first;
-              });
     // load delta array
     LoadFromPair(idx_val_pairs);
   }
@@ -749,14 +810,14 @@ class SparseBin : public Bin {
     mem_ptr += VirtualFileWriter::AlignedSize(sizeof(uint8_t) * (tmp_num_vals + 1));
     const VAL_T* tmp_vals = reinterpret_cast<const VAL_T*>(mem_ptr);
 
-    deltas_.clear();
-    vals_.clear();
     num_vals_ = tmp_num_vals;
-    for (data_size_t i = 0; i < num_vals_; ++i) {
-      deltas_.push_back(tmp_delta[i]);
-      vals_.push_back(tmp_vals[i]);
+    deltas_.resize(static_cast<size_t>(num_vals_) + 1);
+    vals_.resize(static_cast<size_t>(num_vals_));
+    if (num_vals_ > 0) {
+      std::memcpy(deltas_.data(), tmp_delta, static_cast<size_t>(num_vals_));
+      std::memcpy(vals_.data(), tmp_vals, sizeof(VAL_T) * static_cast<size_t>(num_vals_));
     }
-    deltas_.push_back(0);
+    deltas_[num_vals_] = 0;
     // reduce memory cost
     deltas_.shrink_to_fit();
     vals_.shrink_to_fit();

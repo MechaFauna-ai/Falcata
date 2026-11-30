@@ -1159,9 +1159,23 @@ void Dataset::FinishLoad() {
     return;
   }
   if (num_groups_ > 0) {
+    // Multi-val groups parallelize across their sub-features internally; run them
+    // outside the parallel region so OpenMP does not serialize their inner loop.
     for (int i = 0; i < num_groups_; ++i) {
-      feature_groups_[i]->FinishLoad();
+      if (feature_groups_[i]->is_multi_val_) {
+        feature_groups_[i]->FinishLoad();
+      }
     }
+    OMP_INIT_EX();
+    #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(dynamic)
+    for (int i = 0; i < num_groups_; ++i) {
+      OMP_LOOP_EX_BEGIN();
+      if (!feature_groups_[i]->is_multi_val_) {
+        feature_groups_[i]->FinishLoad();
+      }
+      OMP_LOOP_EX_END();
+    }
+    OMP_THROW_EX();
   }
   metadata_.FinishLoad();
 
@@ -1641,10 +1655,32 @@ void Dataset::CopyFeatureMapperFrom(const Dataset* dataset) {
   // numeric_feature_map_ is not copied here: CopySubrow/CopySubrowToDevice,
   // which every caller runs next, copy it with the rows.
   // copy feature bin mapper data
-  for (int i = 0; i < num_groups_; ++i) {
-    feature_groups_.emplace_back(
-        new FeatureGroup(*dataset->feature_groups_[i], num_data_));
+  feature_groups_.resize(num_groups_);
+  bool use_parallel_alloc = true;
+#ifdef USE_CUDA
+  const bool saved_pin_host_allocs = FLC_config_::pin_host_allocs;
+  const int pin_bins = FalcataPlan::Get().pin_bins;
+  FLC_config_::pin_host_allocs =
+      pin_bins == FalcataPlan::kPinBinsAlways ||
+      (pin_bins == FalcataPlan::kPinBinsAuto &&
+       static_cast<size_t>(num_groups_) * static_cast<size_t>(num_data_) <= kCUDAPerColumnMaxBytes);
+  // cudaHostAlloc serializes inside the CUDA driver; avoid thread contention when pinning.
+  if (FLC_config_::current_device == lgbm_device_cuda && FLC_config_::pin_host_allocs) {
+    use_parallel_alloc = false;
   }
+#endif  // USE_CUDA
+  OMP_INIT_EX();
+  #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(dynamic) if(use_parallel_alloc)
+  for (int i = 0; i < num_groups_; ++i) {
+    OMP_LOOP_EX_BEGIN();
+    feature_groups_[i].reset(
+        new FeatureGroup(*dataset->feature_groups_[i], num_data_));
+    OMP_LOOP_EX_END();
+  }
+#ifdef USE_CUDA
+  FLC_config_::pin_host_allocs = saved_pin_host_allocs;
+#endif  // USE_CUDA
+  OMP_THROW_EX();
   feature_groups_.shrink_to_fit();
   used_feature_map_ = dataset->used_feature_map_;
   num_total_features_ = dataset->num_total_features_;
@@ -1686,14 +1722,41 @@ void Dataset::CreateValid(const Dataset* dataset) {
   group_bin_boundaries_.push_back(num_total_bin);
   group_feature_start_.resize(num_groups_);
   group_feature_cnt_.resize(num_groups_);
+  feature_groups_.resize(num_features_);
+  bool use_parallel_alloc = true;
+#ifdef USE_CUDA
+  const bool saved_pin_host_allocs = FLC_config_::pin_host_allocs;
+  const int pin_bins = FalcataPlan::Get().pin_bins;
+  FLC_config_::pin_host_allocs =
+      pin_bins == FalcataPlan::kPinBinsAlways ||
+      (pin_bins == FalcataPlan::kPinBinsAuto &&
+       static_cast<size_t>(num_features_) * static_cast<size_t>(num_data_) <= kCUDAPerColumnMaxBytes);
+  // cudaHostAlloc serializes inside the CUDA driver; avoid thread contention when pinning.
+  if (FLC_config_::current_device == lgbm_device_cuda && FLC_config_::pin_host_allocs) {
+    use_parallel_alloc = false;
+  }
+#endif  // USE_CUDA
+  OMP_INIT_EX();
+  #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(dynamic) if(use_parallel_alloc)
   for (int i = 0; i < num_features_; ++i) {
+    OMP_LOOP_EX_BEGIN();
     std::vector<std::unique_ptr<BinMapper>> bin_mappers;
     bin_mappers.emplace_back(new BinMapper(*(dataset->FeatureBinMapper(i))));
-    if (bin_mappers.back()->GetDefaultBin() !=
-        bin_mappers.back()->GetMostFreqBin()) {
+    feature_groups_[i].reset(new FeatureGroup(&bin_mappers, num_data_));
+    OMP_LOOP_EX_END();
+  }
+#ifdef USE_CUDA
+  FLC_config_::pin_host_allocs = saved_pin_host_allocs;
+#endif  // USE_CUDA
+  OMP_THROW_EX();
+  feature2group_.reserve(num_features_);
+  feature2subfeature_.reserve(num_features_);
+  group_bin_boundaries_.reserve(num_features_ + 1);
+  for (int i = 0; i < num_features_; ++i) {
+    const BinMapper* mapper = feature_groups_[i]->bin_mappers_[0].get();
+    if (mapper->GetDefaultBin() != mapper->GetMostFreqBin()) {
       feature_need_push_zeros_.push_back(i);
     }
-    feature_groups_.emplace_back(new FeatureGroup(&bin_mappers, num_data_));
     feature2group_.push_back(i);
     feature2subfeature_.push_back(0);
     num_total_bin += feature_groups_[i]->num_total_bin_;
