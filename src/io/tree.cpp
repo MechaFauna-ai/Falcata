@@ -1114,37 +1114,78 @@ Tree::Tree(const char* str, size_t* used_len) {
   }
 }
 
-void Tree::ExtendPath(PathElement *unique_path, int unique_depth,
-                      double zero_fraction, double one_fraction, int feature_index) {
+namespace {
+
+// Exact IEEE-754 lookup table for (k / static_cast<double>(d + 1)), matching the
+// denominator fractions evaluated inside Tree::UnwoundPathSum bit-for-bit.
+constexpr int kMaxShapFracDepth = 64;
+struct TreeShapFracTable {
+  double val[kMaxShapFracDepth + 1][kMaxShapFracDepth + 1];
+  TreeShapFracTable() {
+    for (int d = 0; d <= kMaxShapFracDepth; ++d) {
+      for (int k = 0; k <= kMaxShapFracDepth; ++k) {
+        val[d][k] = 0.0;
+      }
+    }
+    for (int d = 1; d <= kMaxShapFracDepth; ++d) {
+      const double denom = static_cast<double>(d + 1);
+      for (int k = 1; k <= d; ++k) {
+        val[d][k] = static_cast<double>(k) / denom;
+      }
+    }
+  }
+};
+static const TreeShapFracTable kShapFracTable;
+
+}  // namespace
+
+void Tree::ExtendPathFast(PathElement* unique_path, int unique_depth,
+                          double zero_fraction, double one_fraction, int feature_index,
+                          bool no_zero_cover) {
   unique_path[unique_depth].feature_index = feature_index;
   unique_path[unique_depth].zero_fraction = zero_fraction;
   unique_path[unique_depth].one_fraction = one_fraction;
-  unique_path[unique_depth].pweight = (unique_depth == 0 ? 1 : 0);
-  for (int i = unique_depth - 1; i >= 0; i--) {
-    unique_path[i + 1].pweight += one_fraction*unique_path[i].pweight*(i + 1)
-      / static_cast<double>(unique_depth + 1);
-    unique_path[i].pweight = zero_fraction*unique_path[i].pweight*(unique_depth - i)
-      / static_cast<double>(unique_depth + 1);
+  unique_path[unique_depth].pweight = (unique_depth == 0 ? 1.0 : 0.0);
+  const double d_plus_1 = static_cast<double>(unique_depth + 1);
+  if (no_zero_cover && one_fraction == 0.0) {
+    // On cold branches (one_fraction == 0) of positive-cover trees, all pweights are finite
+    // and non-negative, so adding 0.0 * pweight * (i + 1) / (d + 1) is bit-identical to no-op.
+    for (int i = unique_depth - 1; i >= 0; --i) {
+      unique_path[i].pweight = zero_fraction * unique_path[i].pweight * (unique_depth - i) / d_plus_1;
+    }
+  } else {
+    for (int i = unique_depth - 1; i >= 0; --i) {
+      unique_path[i + 1].pweight += one_fraction * unique_path[i].pweight * (i + 1) / d_plus_1;
+      unique_path[i].pweight = zero_fraction * unique_path[i].pweight * (unique_depth - i) / d_plus_1;
+    }
   }
+}
+
+void Tree::ExtendPath(PathElement *unique_path, int unique_depth,
+                      double zero_fraction, double one_fraction, int feature_index) {
+  ExtendPathFast(unique_path, unique_depth, zero_fraction, one_fraction, feature_index, false);
 }
 
 void Tree::UnwindPath(PathElement *unique_path, int unique_depth, int path_index) {
   const double one_fraction = unique_path[path_index].one_fraction;
   const double zero_fraction = unique_path[path_index].zero_fraction;
+  const double d_plus_1 = static_cast<double>(unique_depth + 1);
   double next_one_portion = unique_path[unique_depth].pweight;
 
-  for (int i = unique_depth - 1; i >= 0; --i) {
-    if (one_fraction != 0) {
+  if (one_fraction != 0) {
+    for (int i = unique_depth - 1; i >= 0; --i) {
       const double tmp = unique_path[i].pweight;
-      unique_path[i].pweight = next_one_portion*(unique_depth + 1)
-        / static_cast<double>((i + 1)*one_fraction);
-      next_one_portion = tmp - unique_path[i].pweight*zero_fraction*(unique_depth - i)
-        / static_cast<double>(unique_depth + 1);
-    } else {
-      // zero_fraction is 0 for a zero-cover child; the resulting NaN matches the
-      // reference TreeSHAP (LightGBM), so it is not guarded here or in UnwoundPathSum
-      unique_path[i].pweight = (unique_path[i].pweight*(unique_depth + 1))
-        / static_cast<double>(zero_fraction*(unique_depth - i));
+      unique_path[i].pweight = next_one_portion * d_plus_1
+        / static_cast<double>((i + 1) * one_fraction);
+      next_one_portion = tmp - unique_path[i].pweight * zero_fraction * (unique_depth - i)
+        / d_plus_1;
+    }
+  } else {
+    // zero_fraction is 0 for a zero-cover child; the resulting NaN matches the
+    // reference TreeSHAP (LightGBM), so it is not guarded here or in UnwoundPathSum
+    for (int i = unique_depth - 1; i >= 0; --i) {
+      unique_path[i].pweight = (unique_path[i].pweight * d_plus_1)
+        / static_cast<double>(zero_fraction * (unique_depth - i));
     }
   }
 
@@ -1158,51 +1199,82 @@ void Tree::UnwindPath(PathElement *unique_path, int unique_depth, int path_index
 double Tree::UnwoundPathSum(const PathElement *unique_path, int unique_depth, int path_index) {
   const double one_fraction = unique_path[path_index].one_fraction;
   const double zero_fraction = unique_path[path_index].zero_fraction;
+  const double d_plus_1 = static_cast<double>(unique_depth + 1);
   double next_one_portion = unique_path[unique_depth].pweight;
-  double total = 0;
-  for (int i = unique_depth - 1; i >= 0; --i) {
-    if (one_fraction != 0) {
-      const double tmp = next_one_portion*(unique_depth + 1)
-        / static_cast<double>((i + 1)*one_fraction);
-      total += tmp;
-      next_one_portion = unique_path[i].pweight - tmp*zero_fraction*((unique_depth - i)
-                                                                     / static_cast<double>(unique_depth + 1));
+  double total = 0.0;
+  if (one_fraction != 0) {
+    if (unique_depth <= kMaxShapFracDepth) {
+      const double* fracs = kShapFracTable.val[unique_depth];
+      for (int i = unique_depth - 1; i >= 0; --i) {
+        const double tmp = next_one_portion * d_plus_1
+          / static_cast<double>((i + 1) * one_fraction);
+        total += tmp;
+        next_one_portion = unique_path[i].pweight - tmp * zero_fraction * fracs[unique_depth - i];
+      }
     } else {
-      total += (unique_path[i].pweight / zero_fraction) / ((unique_depth - i)
-                                                           / static_cast<double>(unique_depth + 1));
+      for (int i = unique_depth - 1; i >= 0; --i) {
+        const double tmp = next_one_portion * d_plus_1
+          / static_cast<double>((i + 1) * one_fraction);
+        total += tmp;
+        next_one_portion = unique_path[i].pweight - tmp * zero_fraction * ((unique_depth - i) / d_plus_1);
+      }
+    }
+  } else {
+    if (unique_depth <= kMaxShapFracDepth) {
+      const double* fracs = kShapFracTable.val[unique_depth];
+      for (int i = unique_depth - 1; i >= 0; --i) {
+        total += (unique_path[i].pweight / zero_fraction) / fracs[unique_depth - i];
+      }
+    } else {
+      for (int i = unique_depth - 1; i >= 0; --i) {
+        total += (unique_path[i].pweight / zero_fraction) / ((unique_depth - i) / d_plus_1);
+      }
     }
   }
   return total;
 }
 
-// recursive computation of SHAP values for a decision tree
-void Tree::TreeSHAP(const double *feature_values, double *phi,
-                    int node, int unique_depth,
-                    PathElement *parent_unique_path, double parent_zero_fraction,
-                    double parent_one_fraction, int parent_feature_index) const {
+template <bool HasCat>
+void Tree::TreeSHAPImpl(const double *feature_values, double *phi,
+                        int node, int unique_depth,
+                        PathElement *parent_unique_path, double parent_zero_fraction,
+                        double parent_one_fraction, int parent_feature_index) const {
   // extend the unique path
   PathElement* unique_path = parent_unique_path + unique_depth;
   if (unique_depth > 0) {
     std::copy(parent_unique_path, parent_unique_path + unique_depth, unique_path);
   }
-  ExtendPath(unique_path, unique_depth, parent_zero_fraction,
-             parent_one_fraction, parent_feature_index);
+  ExtendPathFast(unique_path, unique_depth, parent_zero_fraction,
+                 parent_one_fraction, parent_feature_index, !has_zero_cover_);
 
   // leaf node
   if (node < 0) {
+    const double leaf_val = leaf_value_[~node];
     for (int i = 1; i <= unique_depth; ++i) {
       const double w = UnwoundPathSum(unique_path, unique_depth, i);
       const PathElement &el = unique_path[i];
-      phi[el.feature_index] += w*(el.one_fraction - el.zero_fraction)*leaf_value_[~node];
+      phi[el.feature_index] += w * (el.one_fraction - el.zero_fraction) * leaf_val;
     }
 
-    // internal node
+  // internal node
   } else {
-    const int hot_index = Decision(feature_values[split_feature_[node]], node);
-    const int cold_index = (hot_index == left_child_[node] ? right_child_[node] : left_child_[node]);
-    const double w = data_count(node);
-    const double hot_zero_fraction = data_count(hot_index) / w;
-    const double cold_zero_fraction = data_count(cold_index) / w;
+    const int split_feat = split_feature_[node];
+    const int left = left_child_[node];
+    const int right = right_child_[node];
+    const int hot_index = HasCat ? Decision(feature_values[split_feat], node)
+                                 : NumericalDecision(feature_values[split_feat], node);
+    const bool hot_is_left = (hot_index == left);
+    const int cold_index = hot_is_left ? right : left;
+    double hot_zero_fraction;
+    double cold_zero_fraction;
+    if (shap_cache_valid_) {
+      hot_zero_fraction = hot_is_left ? left_zero_fraction_[node] : right_zero_fraction_[node];
+      cold_zero_fraction = hot_is_left ? right_zero_fraction_[node] : left_zero_fraction_[node];
+    } else {
+      const double w = data_count(node);
+      hot_zero_fraction = data_count(hot_index) / w;
+      cold_zero_fraction = data_count(cold_index) / w;
+    }
     double incoming_zero_fraction = 1;
     double incoming_one_fraction = 1;
 
@@ -1210,7 +1282,7 @@ void Tree::TreeSHAP(const double *feature_values, double *phi,
     // if so we undo that split so we can redo it for this node
     int path_index = 0;
     for (; path_index <= unique_depth; ++path_index) {
-      if (unique_path[path_index].feature_index == split_feature_[node]) break;
+      if (unique_path[path_index].feature_index == split_feat) break;
     }
     if (path_index != unique_depth + 1) {
       incoming_zero_fraction = unique_path[path_index].zero_fraction;
@@ -1219,11 +1291,92 @@ void Tree::TreeSHAP(const double *feature_values, double *phi,
       unique_depth -= 1;
     }
 
-    TreeSHAP(feature_values, phi, hot_index, unique_depth + 1, unique_path,
-             hot_zero_fraction*incoming_zero_fraction, incoming_one_fraction, split_feature_[node]);
+    TreeSHAPImpl<HasCat>(feature_values, phi, hot_index, unique_depth + 1, unique_path,
+                         hot_zero_fraction * incoming_zero_fraction, incoming_one_fraction, split_feat);
 
-    TreeSHAP(feature_values, phi, cold_index, unique_depth + 1, unique_path,
-             cold_zero_fraction*incoming_zero_fraction, 0, split_feature_[node]);
+    TreeSHAPImpl<HasCat>(feature_values, phi, cold_index, unique_depth + 1, unique_path,
+                         cold_zero_fraction * incoming_zero_fraction, 0, split_feat);
+  }
+}
+
+// recursive computation of SHAP values for a decision tree
+void Tree::TreeSHAP(const double *feature_values, double *phi,
+                    int node, int unique_depth,
+                    PathElement *parent_unique_path, double parent_zero_fraction,
+                    double parent_one_fraction, int parent_feature_index) const {
+  if (num_cat_ > 0) {
+    TreeSHAPImpl<true>(feature_values, phi, node, unique_depth, parent_unique_path,
+                       parent_zero_fraction, parent_one_fraction, parent_feature_index);
+  } else {
+    TreeSHAPImpl<false>(feature_values, phi, node, unique_depth, parent_unique_path,
+                        parent_zero_fraction, parent_one_fraction, parent_feature_index);
+  }
+}
+
+template <bool HasCat>
+void Tree::TreeSHAPByMapImpl(const std::unordered_map<int, double>& feature_values,
+                             std::unordered_map<int, double>* phi,
+                             int node, int unique_depth,
+                             PathElement *parent_unique_path, double parent_zero_fraction,
+                             double parent_one_fraction, int parent_feature_index) const {
+  // extend the unique path
+  PathElement* unique_path = parent_unique_path + unique_depth;
+  if (unique_depth > 0) {
+    std::copy(parent_unique_path, parent_unique_path + unique_depth, unique_path);
+  }
+  ExtendPathFast(unique_path, unique_depth, parent_zero_fraction,
+                 parent_one_fraction, parent_feature_index, !has_zero_cover_);
+
+  // leaf node
+  if (node < 0) {
+    const double leaf_val = leaf_value_[~node];
+    for (int i = 1; i <= unique_depth; ++i) {
+      const double w = UnwoundPathSum(unique_path, unique_depth, i);
+      const PathElement &el = unique_path[i];
+      (*phi)[el.feature_index] += w * (el.one_fraction - el.zero_fraction) * leaf_val;
+    }
+
+  // internal node
+  } else {
+    const int split_feat = split_feature_[node];
+    const auto val_it = feature_values.find(split_feat);
+    const double fval = (val_it != feature_values.end()) ? val_it->second : 0.0;
+    const int left = left_child_[node];
+    const int right = right_child_[node];
+    const int hot_index = HasCat ? Decision(fval, node) : NumericalDecision(fval, node);
+    const bool hot_is_left = (hot_index == left);
+    const int cold_index = hot_is_left ? right : left;
+    double hot_zero_fraction;
+    double cold_zero_fraction;
+    if (shap_cache_valid_) {
+      hot_zero_fraction = hot_is_left ? left_zero_fraction_[node] : right_zero_fraction_[node];
+      cold_zero_fraction = hot_is_left ? right_zero_fraction_[node] : left_zero_fraction_[node];
+    } else {
+      const double w = data_count(node);
+      hot_zero_fraction = data_count(hot_index) / w;
+      cold_zero_fraction = data_count(cold_index) / w;
+    }
+    double incoming_zero_fraction = 1;
+    double incoming_one_fraction = 1;
+
+    // see if we have already split on this feature,
+    // if so we undo that split so we can redo it for this node
+    int path_index = 0;
+    for (; path_index <= unique_depth; ++path_index) {
+      if (unique_path[path_index].feature_index == split_feat) break;
+    }
+    if (path_index != unique_depth + 1) {
+      incoming_zero_fraction = unique_path[path_index].zero_fraction;
+      incoming_one_fraction = unique_path[path_index].one_fraction;
+      UnwindPath(unique_path, unique_depth, path_index);
+      unique_depth -= 1;
+    }
+
+    TreeSHAPByMapImpl<HasCat>(feature_values, phi, hot_index, unique_depth + 1, unique_path,
+                              hot_zero_fraction * incoming_zero_fraction, incoming_one_fraction, split_feat);
+
+    TreeSHAPByMapImpl<HasCat>(feature_values, phi, cold_index, unique_depth + 1, unique_path,
+                              cold_zero_fraction * incoming_zero_fraction, 0, split_feat);
   }
 }
 
@@ -1232,54 +1385,19 @@ void Tree::TreeSHAPByMap(const std::unordered_map<int, double>& feature_values, 
                          int node, int unique_depth,
                          PathElement *parent_unique_path, double parent_zero_fraction,
                          double parent_one_fraction, int parent_feature_index) const {
-  // extend the unique path
-  PathElement* unique_path = parent_unique_path + unique_depth;
-  if (unique_depth > 0) {
-    std::copy(parent_unique_path, parent_unique_path + unique_depth, unique_path);
-  }
-  ExtendPath(unique_path, unique_depth, parent_zero_fraction,
-             parent_one_fraction, parent_feature_index);
-
-  // leaf node
-  if (node < 0) {
-    for (int i = 1; i <= unique_depth; ++i) {
-      const double w = UnwoundPathSum(unique_path, unique_depth, i);
-      const PathElement &el = unique_path[i];
-      (*phi)[el.feature_index] += w*(el.one_fraction - el.zero_fraction)*leaf_value_[~node];
-    }
-
-  // internal node
+  if (num_cat_ > 0) {
+    TreeSHAPByMapImpl<true>(feature_values, phi, node, unique_depth, parent_unique_path,
+                            parent_zero_fraction, parent_one_fraction, parent_feature_index);
   } else {
-    const int hot_index = Decision(feature_values.count(split_feature_[node]) > 0 ? feature_values.at(split_feature_[node]) : 0.0f, node);
-    const int cold_index = (hot_index == left_child_[node] ? right_child_[node] : left_child_[node]);
-    const double w = data_count(node);
-    const double hot_zero_fraction = data_count(hot_index) / w;
-    const double cold_zero_fraction = data_count(cold_index) / w;
-    double incoming_zero_fraction = 1;
-    double incoming_one_fraction = 1;
-
-    // see if we have already split on this feature,
-    // if so we undo that split so we can redo it for this node
-    int path_index = 0;
-    for (; path_index <= unique_depth; ++path_index) {
-      if (unique_path[path_index].feature_index == split_feature_[node]) break;
-    }
-    if (path_index != unique_depth + 1) {
-      incoming_zero_fraction = unique_path[path_index].zero_fraction;
-      incoming_one_fraction = unique_path[path_index].one_fraction;
-      UnwindPath(unique_path, unique_depth, path_index);
-      unique_depth -= 1;
-    }
-
-    TreeSHAPByMap(feature_values, phi, hot_index, unique_depth + 1, unique_path,
-                  hot_zero_fraction*incoming_zero_fraction, incoming_one_fraction, split_feature_[node]);
-
-    TreeSHAPByMap(feature_values, phi, cold_index, unique_depth + 1, unique_path,
-                  cold_zero_fraction*incoming_zero_fraction, 0, split_feature_[node]);
+    TreeSHAPByMapImpl<false>(feature_values, phi, node, unique_depth, parent_unique_path,
+                             parent_zero_fraction, parent_one_fraction, parent_feature_index);
   }
 }
 
 double Tree::ExpectedValue() const {
+  if (shap_cache_valid_) {
+    return expected_value_;
+  }
   if (num_leaves_ == 1) return LeafOutput(0);
   const double total_count = internal_count_[0];
   double exp_value = 0.0;
@@ -1418,8 +1536,14 @@ void Tree::CheckLoadedStructure(int num_features) const {
 }
 
 void Tree::RecomputeMaxDepth() {
+  InvalidateShapCache();
   if (num_leaves_ == 1) {
     max_depth_ = 0;
+    if (!leaf_value_.empty()) {
+      expected_value_ = leaf_value_[0];
+      has_zero_cover_ = false;
+      shap_cache_valid_ = true;
+    }
   } else {
     if (leaf_depth_.size() == 0) {
       RecomputeLeafDepths(0, 0);
@@ -1427,6 +1551,33 @@ void Tree::RecomputeMaxDepth() {
     max_depth_ = leaf_depth_[0];
     for (int i = 1; i < num_leaves(); ++i) {
       if (max_depth_ < leaf_depth_[i]) max_depth_ = leaf_depth_[i];
+    }
+    const int num_nodes = num_leaves_ - 1;
+    if (static_cast<int>(internal_count_.size()) >= num_nodes &&
+        static_cast<int>(leaf_count_.size()) >= num_leaves_ &&
+        static_cast<int>(leaf_value_.size()) >= num_leaves_) {
+      const double total_count = internal_count_[0];
+      double exp_value = 0.0;
+      for (int i = 0; i < num_leaves_; ++i) {
+        exp_value += (leaf_count_[i] / total_count) * leaf_value_[i];
+      }
+      expected_value_ = exp_value;
+      left_zero_fraction_.resize(static_cast<size_t>(num_nodes));
+      right_zero_fraction_.resize(static_cast<size_t>(num_nodes));
+      bool zero_cover = false;
+      for (int node = 0; node < num_nodes; ++node) {
+        const int ic = internal_count_[node];
+        const int lc = data_count(left_child_[node]);
+        const int rc = data_count(right_child_[node]);
+        const double w = static_cast<double>(ic);
+        left_zero_fraction_[node] = lc / w;
+        right_zero_fraction_[node] = rc / w;
+        if (ic <= 0 || lc <= 0 || rc <= 0) {
+          zero_cover = true;
+        }
+      }
+      has_zero_cover_ = zero_cover;
+      shap_cache_valid_ = true;
     }
   }
 }

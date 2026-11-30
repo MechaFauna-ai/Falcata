@@ -6007,3 +6007,80 @@ def test_set_field_on_validation_set_after_add_valid(rng):
     bst.update()
     reference = lgb.Dataset(X, y, group=[10] * 12, reference=train)
     assert bst.eval_valid()[0][2] == pytest.approx(bst.eval(reference, "reference")[0][2])
+
+
+def test_treeshap_cache_invalidation_and_deep_tree():
+    import ctypes
+    from scipy import sparse
+
+    rng = np.random.default_rng(77)
+    X_train = rng.normal(size=(256, 10)).astype(np.float64)
+    y_train = (X_train[:, 0] - 0.5 * X_train[:, 1] + rng.normal(scale=0.3, size=256) > 0).astype(np.int32)
+    X_test = rng.normal(size=(32, 10)).astype(np.float64)
+    X_test[0, 0] = np.nan
+
+    # 1. Deep tree (depth > 30 -> exercises TLS fallback path) + categorical + CSR
+    X_deep = np.arange(80, dtype=np.float64).reshape(80, 1)
+    y_deep = np.sin(X_deep[:, 0] * 0.25)
+    bst_deep = lgb.train(
+        {
+            "objective": "regression",
+            "num_leaves": 64,
+            "min_data_in_leaf": 1,
+            "min_data_in_bin": 1,
+            "verbose": -1,
+            "num_threads": 2,
+            "seed": 1,
+        },
+        lgb.Dataset(X_deep, y_deep),
+        num_boost_round=3,
+    )
+    shap_deep = bst_deep.predict(X_deep[:20], pred_contrib=True)
+    np.testing.assert_allclose(shap_deep.sum(axis=1), bst_deep.predict(X_deep[:20], raw_score=True), rtol=1e-10)
+    shap_deep_csr = bst_deep.predict(sparse.csr_matrix(X_deep[:20]), pred_contrib=True).toarray()
+    np.testing.assert_array_equal(shap_deep, shap_deep_csr)
+
+    # 2. Categorical tree SHAP parity (dense vs CSR vs raw_score sum)
+    X_cat = X_train.copy()
+    X_cat[:, 0] = rng.integers(0, 6, size=256)
+    X_cat_test = X_test.copy()
+    X_cat_test[:, 0] = rng.integers(0, 6, size=32)
+    bst_cat = lgb.train(
+        {"objective": "binary", "num_leaves": 15, "verbose": -1, "num_threads": 2, "seed": 2},
+        lgb.Dataset(X_cat, y_train, categorical_feature=[0]),
+        num_boost_round=6,
+    )
+    shap_cat = bst_cat.predict(X_cat_test, pred_contrib=True)
+    np.testing.assert_allclose(shap_cat.sum(axis=1), bst_cat.predict(X_cat_test, raw_score=True), rtol=1e-12)
+    np.testing.assert_array_equal(shap_cat, bst_cat.predict(sparse.csr_matrix(X_cat_test), pred_contrib=True).toarray())
+
+    # 3. Cache invalidation across update(), rollback_one_iter(), and SetLeafValue
+    ds = lgb.Dataset(X_train, y_train, free_raw_data=False).construct()
+    bst_mut = lgb.Booster({"objective": "binary", "num_leaves": 15, "verbose": -1, "num_threads": 2, "seed": 3}, ds)
+    for _ in range(4):
+        bst_mut.update()
+    c4 = bst_mut.predict(X_test, pred_contrib=True)
+    np.testing.assert_array_equal(
+        c4, lgb.Booster(model_str=bst_mut.model_to_string()).predict(X_test, pred_contrib=True)
+    )
+
+    bst_mut.update()
+    c5 = bst_mut.predict(X_test, pred_contrib=True)
+    assert not np.array_equal(c4, c5)
+    np.testing.assert_array_equal(
+        c5, lgb.Booster(model_str=bst_mut.model_to_string()).predict(X_test, pred_contrib=True)
+    )
+
+    bst_mut.rollback_one_iter()
+    np.testing.assert_array_equal(bst_mut.predict(X_test, pred_contrib=True), c4)
+
+    ret = lgb.basic._LIB.FLC_BoosterSetLeafValue(
+        bst_mut._handle, ctypes.c_int(0), ctypes.c_int(0), ctypes.c_double(5.5)
+    )
+    assert ret == 0
+    c_set = bst_mut.predict(X_test, pred_contrib=True)
+    assert not np.array_equal(c_set, c4)
+    np.testing.assert_array_equal(
+        c_set, lgb.Booster(model_str=bst_mut.model_to_string()).predict(X_test, pred_contrib=True)
+    )
+    np.testing.assert_allclose(c_set.sum(axis=1), bst_mut.predict(X_test, raw_score=True), rtol=1e-12)
