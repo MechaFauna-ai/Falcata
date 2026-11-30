@@ -1121,12 +1121,7 @@ namespace {
 constexpr int kMaxShapFracDepth = 64;
 struct TreeShapFracTable {
   double val[kMaxShapFracDepth + 1][kMaxShapFracDepth + 1];
-  TreeShapFracTable() {
-    for (int d = 0; d <= kMaxShapFracDepth; ++d) {
-      for (int k = 0; k <= kMaxShapFracDepth; ++k) {
-        val[d][k] = 0.0;
-      }
-    }
+  constexpr TreeShapFracTable() : val{} {
     for (int d = 1; d <= kMaxShapFracDepth; ++d) {
       const double denom = static_cast<double>(d + 1);
       for (int k = 1; k <= d; ++k) {
@@ -1135,7 +1130,7 @@ struct TreeShapFracTable {
     }
   }
 };
-static const TreeShapFracTable kShapFracTable;
+constexpr TreeShapFracTable kShapFracTable{};
 
 }  // namespace
 
@@ -1149,7 +1144,7 @@ void Tree::ExtendPathFast(PathElement* unique_path, int unique_depth,
   const double d_plus_1 = static_cast<double>(unique_depth + 1);
   if (no_zero_cover && one_fraction == 0.0) {
     // On cold branches (one_fraction == 0) of positive-cover trees, all pweights are finite
-    // and non-negative, so adding 0.0 * pweight * (i + 1) / (d + 1) is bit-identical to no-op.
+    // (never NaN/Inf/-0.0), so adding 0.0 * pweight * (i + 1) / (d + 1) is bit-identical to no-op.
     for (int i = unique_depth - 1; i >= 0; --i) {
       unique_path[i].pweight = zero_fraction * unique_path[i].pweight * (unique_depth - i) / d_plus_1;
     }

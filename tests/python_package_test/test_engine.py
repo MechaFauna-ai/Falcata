@@ -6011,7 +6011,6 @@ def test_set_field_on_validation_set_after_add_valid(rng):
 
 def test_treeshap_cache_invalidation_and_deep_tree():
     import ctypes
-    from scipy import sparse
 
     rng = np.random.default_rng(77)
     X_train = rng.normal(size=(256, 10)).astype(np.float64)
@@ -6019,25 +6018,38 @@ def test_treeshap_cache_invalidation_and_deep_tree():
     X_test = rng.normal(size=(32, 10)).astype(np.float64)
     X_test[0, 0] = np.nan
 
-    # 1. Deep tree (depth > 30 -> exercises TLS fallback path) + categorical + CSR
-    X_deep = np.arange(80, dtype=np.float64).reshape(80, 1)
-    y_deep = np.sin(X_deep[:, 0] * 0.25)
-    bst_deep = lgb.train(
-        {
-            "objective": "regression",
-            "num_leaves": 64,
-            "min_data_in_leaf": 1,
-            "min_data_in_bin": 1,
-            "verbose": -1,
-            "num_threads": 2,
-            "seed": 1,
-        },
-        lgb.Dataset(X_deep, y_deep),
-        num_boost_round=3,
+    # 1. Exact depth-35 chain tree (needed = 36*37/2 = 666 > 512 -> guaranteed TLS fallback path)
+    depth = 35
+    num_leaves = depth + 1
+    left_child = " ".join([str(i + 1) for i in range(depth - 1)] + ["-1"])
+    right_child = " ".join([str(-(i + 2)) for i in range(depth)])
+    split_feat = " ".join([str(i % 5) for i in range(depth)])
+    threshold = " ".join([str(float(i) + 0.5) for i in range(depth)])
+    decision_type = " ".join(["2"] * depth)
+    leaf_val = " ".join([f"{0.1 * (i + 1):.6f}" for i in range(num_leaves)])
+    leaf_cnt = " ".join(["1"] * num_leaves)
+    internal_cnt = " ".join([str(num_leaves - i) for i in range(depth)])
+    deep_model_str = (
+        "tree\nversion=v4\nnum_class=1\nnum_tree_per_iteration=1\nlabel_index=0\nmax_feature_idx=4\n"
+        "objective=regression\nfeature_names=f0 f1 f2 f3 f4\nfeature_infos=none none none none none\n\n"
+        f"Tree=0\nnum_leaves={num_leaves}\nnum_cat=0\n"
+        f"split_feature={split_feat}\nthreshold={threshold}\ndecision_type={decision_type}\n"
+        f"left_child={left_child}\nright_child={right_child}\n"
+        f"leaf_value={leaf_val}\nleaf_count={leaf_cnt}\ninternal_count={internal_cnt}\n"
+        "shrinkage=1\n\nend of trees\n"
     )
-    shap_deep = bst_deep.predict(X_deep[:20], pred_contrib=True)
-    np.testing.assert_allclose(shap_deep.sum(axis=1), bst_deep.predict(X_deep[:20], raw_score=True), rtol=1e-10)
-    shap_deep_csr = bst_deep.predict(sparse.csr_matrix(X_deep[:20]), pred_contrib=True).toarray()
+    bst_deep = lgb.Booster(model_str=deep_model_str)
+
+    def _tree_depth(node):
+        if "leaf_value" in node:
+            return 0
+        return 1 + max(_tree_depth(node["left_child"]), _tree_depth(node["right_child"]))
+
+    assert _tree_depth(bst_deep.dump_model()["tree_info"][0]["tree_structure"]) == depth
+    X_deep = rng.uniform(0.0, 40.0, size=(20, 5))
+    shap_deep = bst_deep.predict(X_deep, pred_contrib=True)
+    np.testing.assert_allclose(shap_deep.sum(axis=1), bst_deep.predict(X_deep, raw_score=True), rtol=1e-10)
+    shap_deep_csr = bst_deep.predict(csr_matrix(X_deep), pred_contrib=True).toarray()
     np.testing.assert_array_equal(shap_deep, shap_deep_csr)
 
     # 2. Categorical tree SHAP parity (dense vs CSR vs raw_score sum)
@@ -6052,9 +6064,17 @@ def test_treeshap_cache_invalidation_and_deep_tree():
     )
     shap_cat = bst_cat.predict(X_cat_test, pred_contrib=True)
     np.testing.assert_allclose(shap_cat.sum(axis=1), bst_cat.predict(X_cat_test, raw_score=True), rtol=1e-12)
-    np.testing.assert_array_equal(shap_cat, bst_cat.predict(sparse.csr_matrix(X_cat_test), pred_contrib=True).toarray())
+    np.testing.assert_array_equal(shap_cat, bst_cat.predict(csr_matrix(X_cat_test), pred_contrib=True).toarray())
 
-    # 3. Cache invalidation across update(), rollback_one_iter(), and SetLeafValue
+    # 3. DART shrinkage + cache invalidation across update(), rollback_one_iter(), and SetLeafValue
+    bst_dart = lgb.train(
+        {"boosting_type": "dart", "objective": "binary", "num_leaves": 15, "verbose": -1, "num_threads": 2, "seed": 4},
+        lgb.Dataset(X_train, y_train),
+        num_boost_round=8,
+    )
+    shap_dart = bst_dart.predict(X_test, pred_contrib=True)
+    np.testing.assert_allclose(shap_dart.sum(axis=1), bst_dart.predict(X_test, raw_score=True), rtol=1e-12)
+
     ds = lgb.Dataset(X_train, y_train, free_raw_data=False).construct()
     bst_mut = lgb.Booster({"objective": "binary", "num_leaves": 15, "verbose": -1, "num_threads": 2, "seed": 3}, ds)
     for _ in range(4):
@@ -6074,10 +6094,11 @@ def test_treeshap_cache_invalidation_and_deep_tree():
     bst_mut.rollback_one_iter()
     np.testing.assert_array_equal(bst_mut.predict(X_test, pred_contrib=True), c4)
 
-    ret = lgb.basic._LIB.FLC_BoosterSetLeafValue(
-        bst_mut._handle, ctypes.c_int(0), ctypes.c_int(0), ctypes.c_double(5.5)
+    lgb.basic._safe_call(
+        lgb.basic._LIB.FLC_BoosterSetLeafValue(
+            bst_mut._handle, ctypes.c_int(0), ctypes.c_int(0), ctypes.c_double(5.5)
+        )
     )
-    assert ret == 0
     c_set = bst_mut.predict(X_test, pred_contrib=True)
     assert not np.array_equal(c_set, c4)
     np.testing.assert_array_equal(

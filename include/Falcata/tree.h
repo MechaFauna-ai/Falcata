@@ -661,11 +661,35 @@ class Tree {
   /*! \brief Features on leaf's branch, original index */
   std::vector<std::vector<int>> branch_features_;
   void InvalidateShapCache() {
+    if (!shap_cache_valid_) {
+      return;
+    }
     shap_cache_valid_ = false;
     has_zero_cover_ = true;
     expected_value_ = 0.0;
     left_zero_fraction_.clear();
     right_zero_fraction_.clear();
+  }
+
+  template <typename Fn>
+  static inline void WithShapPathScratch(int max_depth, const Fn& fn) {
+    const size_t max_path_len = static_cast<size_t>(max_depth) + 1;
+    const size_t needed = max_path_len * (max_path_len + 1) / 2;
+    constexpr size_t kStackPathCapacity = 512;
+    constexpr size_t kMaxRetainedTlsCapacity = 65536;  // <= 2 MiB per thread
+    if (needed <= kStackPathCapacity) {
+      PathElement stack_path[kStackPathCapacity];
+      fn(stack_path);
+    } else if (needed <= kMaxRetainedTlsCapacity) {
+      static thread_local std::vector<PathElement> tl_unique_path_data;
+      if (tl_unique_path_data.size() < needed) {
+        tl_unique_path_data.resize(needed);
+      }
+      fn(tl_unique_path_data.data());
+    } else {
+      std::vector<PathElement> unique_path_data(needed);
+      fn(unique_path_data.data());
+    }
   }
 
   template <bool HasCat>
@@ -849,44 +873,24 @@ inline int Tree::PredictLeafIndexByMap(const std::unordered_map<int, double>& fe
 
 inline void Tree::PredictContrib(const double* feature_values, int num_features, double* output) {
   output[num_features] += ExpectedValue();
-  // Run the recursion with stack scratch for typical depths (<=30) or reusable TLS scratch for deep trees
+  // Run the recursion with stack scratch for typical depths (<=30) or bounded TLS scratch for deep trees
   if (num_leaves_ > 1) {
     CHECK_GE(max_depth_, 0);
-    const size_t max_path_len = static_cast<size_t>(max_depth_) + 1;
-    const size_t needed = max_path_len * (max_path_len + 1) / 2;
-    constexpr size_t kStackPathCapacity = 512;
-    if (needed <= kStackPathCapacity) {
-      PathElement stack_path[kStackPathCapacity];
-      TreeSHAP(feature_values, output, 0, 0, stack_path, 1, 1, -1);
-    } else {
-      static thread_local std::vector<PathElement> tl_unique_path_data;
-      if (tl_unique_path_data.size() < needed) {
-        tl_unique_path_data.resize(needed);
-      }
-      TreeSHAP(feature_values, output, 0, 0, tl_unique_path_data.data(), 1, 1, -1);
-    }
+    WithShapPathScratch(max_depth_, [&](PathElement* scratch) {
+      TreeSHAP(feature_values, output, 0, 0, scratch, 1, 1, -1);
+    });
   }
 }
 
 inline void Tree::PredictContribByMap(const std::unordered_map<int, double>& feature_values,
                                       int num_features, std::unordered_map<int, double>* output) {
   (*output)[num_features] += ExpectedValue();
-  // Run the recursion with stack scratch for typical depths (<=30) or reusable TLS scratch for deep trees
+  // Run the recursion with stack scratch for typical depths (<=30) or bounded TLS scratch for deep trees
   if (num_leaves_ > 1) {
     CHECK_GE(max_depth_, 0);
-    const size_t max_path_len = static_cast<size_t>(max_depth_) + 1;
-    const size_t needed = max_path_len * (max_path_len + 1) / 2;
-    constexpr size_t kStackPathCapacity = 512;
-    if (needed <= kStackPathCapacity) {
-      PathElement stack_path[kStackPathCapacity];
-      TreeSHAPByMap(feature_values, output, 0, 0, stack_path, 1, 1, -1);
-    } else {
-      static thread_local std::vector<PathElement> tl_unique_path_data;
-      if (tl_unique_path_data.size() < needed) {
-        tl_unique_path_data.resize(needed);
-      }
-      TreeSHAPByMap(feature_values, output, 0, 0, tl_unique_path_data.data(), 1, 1, -1);
-    }
+    WithShapPathScratch(max_depth_, [&](PathElement* scratch) {
+      TreeSHAPByMap(feature_values, output, 0, 0, scratch, 1, 1, -1);
+    });
   }
 }
 
