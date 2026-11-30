@@ -88,7 +88,6 @@ DEFINE_LEAF_SPLIT_DISPATCH(LaunchFindBestSplitsForLeafKernel,
 
 #undef LaunchFindBestSplitsForLeafKernel_PARAMS
 #undef FindBestSplitsForLeafKernel_ARGS
-#undef FindBestSplitsForLeafKernel_CONSTRAINT_ARGS
 #undef GlobalMemory_Buffer_ARGS
 
 // ---- vector-leaf (multi-target) per-pair find -------------------------------
