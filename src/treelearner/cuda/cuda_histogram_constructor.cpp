@@ -101,6 +101,9 @@ CUDAHistogramConstructor::~CUDAHistogramConstructor() {
       gpuAssert(cudaStreamDestroy(pipeline_streams_[p]), __FILE__, __LINE__);
     }
   }
+  if (pipeline_fanout_event_ != nullptr) {
+    gpuAssert(cudaEventDestroy(pipeline_fanout_event_), __FILE__, __LINE__);
+  }
   if (prefetch_stream_ != nullptr) {
     gpuAssert(cudaStreamDestroy(prefetch_stream_), __FILE__, __LINE__);
   }
@@ -278,6 +281,23 @@ void CUDAHistogramConstructor::SelectGradientPlane(const score_t* gradients, con
   cuda_gradients_ = gradients;
   cuda_hessians_ = hessians;
   grad_only_plane_ = grad_only;
+}
+
+void CUDAHistogramConstructor::FanOutPipelinesFromPrimary() {
+  CUDASUCCESS_OR_FATAL(cudaEventRecord(pipeline_fanout_event_, pipeline_streams_[0]));
+  for (int p = 1; p < kNumHistPipelines; ++p) {
+    CUDASUCCESS_OR_FATAL(cudaStreamWaitEvent(pipeline_streams_[p], pipeline_fanout_event_, 0));
+  }
+}
+
+void CUDAHistogramConstructor::JoinPipelinesToPrimary(const int used_pipelines) {
+  const int n = std::min(used_pipelines, kNumHistPipelines);
+  for (int p = 1; p < n; ++p) {
+    CUDASUCCESS_OR_FATAL(cudaStreamWaitEvent(pipeline_streams_[0], subtract_done_events_[p], 0));
+  }
+  active_pipeline_ = 0;
+  CUDASUCCESS_OR_FATAL(cudaEventRecord(construct_done_events_[0], pipeline_streams_[0]));
+  CUDASUCCESS_OR_FATAL(cudaEventRecord(subtract_done_events_[0], pipeline_streams_[0]));
 }
 
 void CUDAHistogramConstructor::ZeroHistForLeaf(int /*leaf_index*/) {
@@ -1624,6 +1644,7 @@ void CUDAHistogramConstructor::Init(const Dataset* train_data, TrainingShareStat
     CUDASUCCESS_OR_FATAL(cudaEventCreateWithFlags(&construct_done_events_[p], cudaEventDisableTiming));
     CUDASUCCESS_OR_FATAL(cudaEventCreateWithFlags(&subtract_done_events_[p], cudaEventDisableTiming));
   }
+  CUDASUCCESS_OR_FATAL(cudaEventCreateWithFlags(&pipeline_fanout_event_, cudaEventDisableTiming));
 
   cuda_need_fix_histogram_features_.InitFromHostVector(need_fix_histogram_features_);
   cuda_need_fix_histogram_features_num_bin_aligned_.InitFromHostVector(need_fix_histogram_features_num_bin_aligend_);

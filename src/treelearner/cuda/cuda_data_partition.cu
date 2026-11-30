@@ -2801,7 +2801,9 @@ void CUDADataPartition::LaunchAddPredictionToScoreVectorKernel(
       cuda_data_indices_.RawData(), leaf_values_vec, leaf_value_dim, cuda_scores,
       cuda_data_index_to_leaf_index_.RawData(), num_data_in_root, num_data_);
   }
-  SynchronizeCUDADevice(__FILE__, __LINE__);
+  if (!AsyncTreeStart()) {
+    SynchronizeCUDADevice(__FILE__, __LINE__);
+  }
   global_timer.Stop("CUDADataPartition::AddPredictionToScoreKernel");
 }
 

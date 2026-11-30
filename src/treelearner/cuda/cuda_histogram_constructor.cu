@@ -836,10 +836,25 @@ __global__ void MergeDeterministicDenseHistogramKernel(
   const hist_t* slots,
   const uint32_t* column_hist_offsets_full,
   const uint32_t slot_stride,
-  const int num_rows) {
+  const int num_rows,
+  const bool grad_only) {
   const uint32_t start = column_hist_offsets_full[blockIdx.y];
-  const uint32_t items = (column_hist_offsets_full[blockIdx.y + 1] - start) << 1;
+  const uint32_t num_bins = column_hist_offsets_full[blockIdx.y + 1] - start;
   const unsigned int j = threadIdx.x + static_cast<unsigned int>(blockIdx.x) * blockDim.x;
+  if (grad_only) {
+    if (j >= num_bins) {
+      return;
+    }
+    const uint32_t half_stride = slot_stride >> 1;
+    const uint32_t src = start + j;
+    double acc = 0.0;
+    for (int r = 0; r < num_rows; ++r) {
+      acc += slots[static_cast<size_t>(r) * half_stride + src];
+    }
+    smaller_leaf_splits->hist_in_leaf[src << 1] = acc;
+    return;
+  }
+  const uint32_t items = num_bins << 1;
   if (j >= items) {
     return;
   }
@@ -993,8 +1008,9 @@ __global__ void SubtractHistogramKernel(
   const int num_total_bin,
   const CUDALeafSplitsStruct* cuda_smaller_leaf_splits,
   const CUDALeafSplitsStruct* cuda_larger_leaf_splits,
-  const bool hist_fp32) {
-  SubtractHistogramInner(num_total_bin, cuda_smaller_leaf_splits, cuda_larger_leaf_splits, hist_fp32);
+  const bool hist_fp32,
+  const bool grad_only) {
+  SubtractHistogramInner(num_total_bin, cuda_smaller_leaf_splits, cuda_larger_leaf_splits, hist_fp32, grad_only);
 }
 
 __global__ void SubtractHistogramBatchedKernel(
@@ -1494,7 +1510,8 @@ void CUDAHistogramConstructor::LaunchSubtractHistogramKernel(
   const uint8_t smaller_num_bits_in_histogram_bins,
   const uint8_t larger_num_bits_in_histogram_bins) {
     if (!use_discretized_grad) {
-      const int num_subtract_threads = 2 * num_total_bin_;
+      const bool grad_only_sub = grad_only_plane_ && !hist_fp32_;
+      const int num_subtract_threads = grad_only_sub ? num_total_bin_ : 2 * num_total_bin_;
       const int num_subtract_blocks = (num_subtract_threads + SUBTRACT_BLOCK_SIZE - 1) / SUBTRACT_BLOCK_SIZE;
       global_timer.Start("CUDAHistogramConstructor::FixHistogramKernel");
       if (need_fix_histogram_features_.size() > 0) {
@@ -1513,7 +1530,8 @@ void CUDAHistogramConstructor::LaunchSubtractHistogramKernel(
         num_total_bin_,
         cuda_smaller_leaf_splits,
         cuda_larger_leaf_splits,
-        hist_fp32_);
+        hist_fp32_,
+        grad_only_sub);
       global_timer.Stop("CUDAHistogramConstructor::SubtractHistogramKernel");
     } else {
       const int num_subtract_threads = num_total_bin_;
@@ -1665,13 +1683,15 @@ void CUDAHistogramConstructor::LaunchConstructHistogramDenseDeterministic(
       det_slots,
       det_dy);
   const int merge_threads = 256;
-  dim3 merge_grid((det_dense_slot_stride_ + merge_threads - 1) / merge_threads, grid_dim_x);
+  const uint32_t merge_items = grad_only_plane_ ? (det_dense_slot_stride_ >> 1) : det_dense_slot_stride_;
+  dim3 merge_grid((merge_items + merge_threads - 1) / merge_threads, grid_dim_x);
   MergeDeterministicDenseHistogramKernel<<<merge_grid, merge_threads, 0, current_stream()>>>(
     cuda_smaller_leaf_splits,
     det_slots,
     cuda_row_data_->cuda_partition_hist_offsets(),
     det_dense_slot_stride_,
-    std::max(det_grid_y, 1) * det_dy);
+    std::max(det_grid_y, 1) * det_dy,
+    grad_only_plane_);
   CUDASUCCESS_OR_FATAL(cudaGetLastError());
 }
 
