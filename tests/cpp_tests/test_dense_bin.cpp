@@ -101,3 +101,50 @@ TEST(DenseBin, MaxStoredBinIsTheLargestStoredValue) {
   zeros->FinishLoad();
   EXPECT_EQ(zeros->MaxStoredBin(), 0u);
 }
+
+// zero_init=false skips the upfront memset and 4-bit odd-nibble staging buffer
+// for callers that immediately overwrite every entry (LoadFromMemory / CopySubrow).
+TEST(DenseBin, UninitializedOverwritePathsMatchZeroInit) {
+  for (const int num_bin : {16, 255, 60000, 70000}) {
+    const data_size_t n = 1001;
+    std::unique_ptr<Bin> src(Bin::CreateDenseBin(n, num_bin));
+    for (data_size_t i = 0; i < n; ++i) {
+      src->Push(0, i, static_cast<uint32_t>(i % num_bin));
+    }
+    src->FinishLoad();
+
+    // 1. LoadFromMemory (contiguous copy) into zero_init=false bin
+    std::unique_ptr<Bin> loaded(Bin::CreateDenseBin(n, num_bin, /*zero_init=*/false));
+    loaded->LoadFromMemory(src->get_data(), {});
+    std::unique_ptr<BinIterator> sit(src->GetIterator(0, static_cast<uint32_t>(num_bin - 1), 0));
+    std::unique_ptr<BinIterator> lit(loaded->GetIterator(0, static_cast<uint32_t>(num_bin - 1), 0));
+    for (data_size_t i = 0; i < n; ++i) {
+      EXPECT_EQ(lit->RawGet(i), sit->RawGet(i)) << "num_bin=" << num_bin << " i=" << i;
+    }
+
+    // 2. CopySubrow (both full and partial num_used_indices < num_data) into zero_init=false bin
+    std::vector<data_size_t> used;
+    for (data_size_t i = 1; i < n; i += 2) {
+      used.push_back(i);
+    }
+    const data_size_t sub_n = static_cast<data_size_t>(used.size());
+    std::unique_ptr<Bin> sub(Bin::CreateDenseBin(sub_n + 5, num_bin, /*zero_init=*/false));
+    sub->CopySubrow(src.get(), used.data(), sub_n);
+    std::unique_ptr<BinIterator> subit(sub->GetIterator(0, static_cast<uint32_t>(num_bin - 1), 0));
+    for (data_size_t i = 0; i < sub_n; ++i) {
+      EXPECT_EQ(subit->RawGet(i), sit->RawGet(used[i])) << "num_bin=" << num_bin << " sub i=" << i;
+    }
+    for (data_size_t i = sub_n; i < sub_n + 5; ++i) {
+      EXPECT_EQ(subit->RawGet(i), 0u) << "tail not zeroed at " << i;
+    }
+
+    // 3. Clone and ReSize on a zero_init=false loaded bin
+    std::unique_ptr<Bin> clone(loaded->Clone());
+    clone->ReSize(n + 17);
+    std::unique_ptr<BinIterator> cit(clone->GetIterator(0, static_cast<uint32_t>(num_bin - 1), 0));
+    EXPECT_EQ(cit->RawGet(n - 1), sit->RawGet(n - 1));
+    for (data_size_t i = n; i < n + 17; ++i) {
+      EXPECT_EQ(cit->RawGet(i), 0u);
+    }
+  }
+}

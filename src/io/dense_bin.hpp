@@ -14,8 +14,10 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <new>
+#include <utility>
 #include <vector>
 
 namespace Falcata {
@@ -58,22 +60,26 @@ template <typename VAL_T, bool IS_4BIT>
 class DenseBin : public Bin {
  public:
   friend DenseBinIterator<VAL_T, IS_4BIT>;
-  explicit DenseBin(data_size_t num_data)
+  explicit DenseBin(data_size_t num_data, bool zero_init = true)
       : num_data_(num_data) {
-    // data_ must start zeroed: rows in the most-frequent bin are never pushed.
+    // data_ must start zeroed for incremental Push (rows in the most-frequent bin
+    // are never pushed). Callers that immediately overwrite every entry (LoadFromMemory,
+    // CopySubrow) pass zero_init=false to avoid a wasted memset and unused 4-bit buf_.
     if (IS_4BIT) {
       CHECK_EQ(sizeof(VAL_T), 1);
-      data_.resize((num_data_ + 1) / 2, static_cast<uint8_t>(0));
-      // buf_ (the odd-nibble buffer) is zeroed by calloc: the kernel supplies the zero pages on first touch,
-      // and a construct that never writes the odd nibbles (the GPU binner
-      // writes the packed bins itself) never touches them
-      const size_t buf_bytes = (static_cast<size_t>(num_data_) + 1) / 2;
-      buf_.reset(static_cast<uint8_t*>(std::calloc(buf_bytes, 1)));
-      if (buf_ == nullptr && buf_bytes > 0) {
-        throw std::bad_alloc();
+      const size_t packed_bytes = (static_cast<size_t>(num_data_) + 1) / 2;
+      data_.Allocate(packed_bytes, zero_init);
+      if (zero_init) {
+        // buf_ (the odd-nibble buffer) is zeroed by calloc: the kernel supplies the zero pages on first touch,
+        // and a construct that never writes the odd nibbles (the GPU binner
+        // writes the packed bins itself) never touches them
+        buf_.reset(static_cast<uint8_t*>(std::calloc(packed_bytes, 1)));
+        if (buf_ == nullptr && packed_bytes > 0) {
+          throw std::bad_alloc();
+        }
       }
     } else {
-      data_.resize(num_data_, static_cast<VAL_T>(0));
+      data_.Allocate(static_cast<size_t>(num_data_), zero_init);
     }
   }
 
@@ -562,6 +568,10 @@ class DenseBin : public Bin {
   void LoadFromMemory(
       const void* memory,
       const std::vector<data_size_t>& local_used_indices) override {
+    if (IS_4BIT) {
+      // LoadFromMemory writes both nibbles directly into data_; release any staging buffer.
+      buf_.reset();
+    }
     const VAL_T* mem_data = reinterpret_cast<const VAL_T*>(memory);
     if (!local_used_indices.empty()) {
       if (IS_4BIT) {
@@ -588,10 +598,8 @@ class DenseBin : public Bin {
           data_[i] = mem_data[local_used_indices[i]];
         }
       }
-    } else {
-      for (size_t i = 0; i < data_.size(); ++i) {
-        data_[i] = mem_data[i];
-      }
+    } else if (data_.size() > 0) {
+      std::memcpy(data_.data(), mem_data, sizeof(VAL_T) * data_.size());
     }
   }
 
@@ -607,6 +615,7 @@ class DenseBin : public Bin {
                   data_size_t num_used_indices) override {
     auto other_bin = dynamic_cast<const DenseBin<VAL_T, IS_4BIT>*>(full_bin);
     if (IS_4BIT) {
+      buf_.reset();
       const data_size_t rest = num_used_indices & 1;
       for (int i = 0; i < num_used_indices - rest; i += 2) {
         data_size_t idx = used_indices[i];
@@ -623,9 +632,18 @@ class DenseBin : public Bin {
         data_[num_used_indices >> 1] =
             (other_bin->data_[idx >> 1] >> ((idx & 1) << 2)) & 0xf;
       }
+      const size_t used_bytes = (static_cast<size_t>(num_used_indices) + 1) / 2;
+      if (used_bytes < data_.size()) {
+        std::memset(data_.data() + used_bytes, 0, data_.size() - used_bytes);
+      }
     } else {
       for (int i = 0; i < num_used_indices; ++i) {
         data_[i] = other_bin->data_[used_indices[i]];
+      }
+      const size_t used_elems = static_cast<size_t>(num_used_indices);
+      if (used_elems < data_.size()) {
+        std::memset(data_.data() + used_elems, 0,
+                    (data_.size() - used_elems) * sizeof(VAL_T));
       }
     }
   }
@@ -674,12 +692,122 @@ class DenseBin : public Bin {
   const void* GetColWiseData(uint8_t* bit_type, bool* is_sparse, BinIterator** bin_iterator) const override;
 
  private:
-  data_size_t num_data_;
 #ifdef USE_CUDA
-  std::vector<VAL_T, CHAllocator<VAL_T>> data_;
+  using DataAllocator = CHAllocator<VAL_T>;
 #else
-  std::vector<VAL_T, Common::AlignmentAllocator<VAL_T, kAlignedSize>> data_;
+  using DataAllocator = Common::AlignmentAllocator<VAL_T, kAlignedSize>;
 #endif
+
+  // Minimal RAII buffer over DataAllocator that supports skipping zero-fill on
+  // overwrite-immediately paths (LoadFromMemory, CopySubrow) without changing
+  // allocator semantics (pinning, huge-page hints, alignment).
+  class DataBuffer {
+   public:
+    DataBuffer() = default;
+
+    DataBuffer(const DataBuffer& other) {
+      if (other.size_ > 0) {
+        Allocate(other.size_, false);
+        std::memcpy(ptr_, other.ptr_, other.size_ * sizeof(VAL_T));
+      }
+    }
+
+    DataBuffer& operator=(const DataBuffer& other) {
+      if (this != &other) {
+        DataBuffer tmp(other);
+        Swap(tmp);
+      }
+      return *this;
+    }
+
+    DataBuffer(DataBuffer&& other) noexcept
+        : ptr_(other.ptr_), size_(other.size_) {
+      other.ptr_ = nullptr;
+      other.size_ = 0;
+    }
+
+    DataBuffer& operator=(DataBuffer&& other) noexcept {
+      if (this != &other) {
+        Release();
+        ptr_ = other.ptr_;
+        size_ = other.size_;
+        other.ptr_ = nullptr;
+        other.size_ = 0;
+      }
+      return *this;
+    }
+
+    ~DataBuffer() { Release(); }
+
+    void Allocate(size_t count, bool zero_init) {
+      Release();
+      if (count == 0) {
+        return;
+      }
+      if (count > std::numeric_limits<size_t>::max() / sizeof(VAL_T)) {
+        throw std::bad_alloc();
+      }
+      DataAllocator alloc;
+      VAL_T* p = alloc.allocate(count);
+      if (p == nullptr) {
+        throw std::bad_alloc();
+      }
+      if (zero_init) {
+        std::memset(p, 0, count * sizeof(VAL_T));
+      }
+      ptr_ = p;
+      size_ = count;
+    }
+
+    void resize(size_t new_size, VAL_T fill_value = static_cast<VAL_T>(0)) {
+      if (new_size == size_) {
+        return;
+      }
+      DataBuffer next;
+      if (new_size > 0) {
+        next.Allocate(new_size, false);
+        const size_t copy_count = std::min(size_, new_size);
+        if (copy_count > 0) {
+          std::memcpy(next.ptr_, ptr_, copy_count * sizeof(VAL_T));
+        }
+        if (new_size > copy_count) {
+          if (fill_value == static_cast<VAL_T>(0)) {
+            std::memset(next.ptr_ + copy_count, 0, (new_size - copy_count) * sizeof(VAL_T));
+          } else {
+            std::fill(next.ptr_ + copy_count, next.ptr_ + new_size, fill_value);
+          }
+        }
+      }
+      Swap(next);
+    }
+
+    VAL_T* data() noexcept { return ptr_; }
+    const VAL_T* data() const noexcept { return ptr_; }
+    size_t size() const noexcept { return size_; }
+    VAL_T& operator[](size_t idx) noexcept { return ptr_[idx]; }
+    const VAL_T& operator[](size_t idx) const noexcept { return ptr_[idx]; }
+
+   private:
+    void Release() noexcept {
+      if (ptr_ != nullptr) {
+        DataAllocator alloc;
+        alloc.deallocate(ptr_, size_);
+        ptr_ = nullptr;
+        size_ = 0;
+      }
+    }
+
+    void Swap(DataBuffer& other) noexcept {
+      std::swap(ptr_, other.ptr_);
+      std::swap(size_, other.size_);
+    }
+
+    VAL_T* ptr_ = nullptr;
+    size_t size_ = 0;
+  };
+
+  data_size_t num_data_;
+  DataBuffer data_;
   // odd-nibble accumulation (4-bit only), calloc'd: see the constructor
   std::unique_ptr<uint8_t, void (*)(void*)> buf_{nullptr, std::free};
 
