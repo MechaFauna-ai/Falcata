@@ -865,11 +865,13 @@ inline int Tree::GetLeafByMap(const std::unordered_map<int, double>& feature_val
   int node = 0;
   if (num_cat_ > 0) {
     while (node >= 0) {
-      node = Decision(feature_values.count(split_feature_[node]) > 0 ? feature_values.at(split_feature_[node]) : 0.0f, node);
+      const auto it = feature_values.find(split_feature_[node]);
+      node = Decision(it != feature_values.end() ? it->second : 0.0, node);
     }
   } else {
     while (node >= 0) {
-      node = NumericalDecision(feature_values.count(split_feature_[node]) > 0 ? feature_values.at(split_feature_[node]) : 0.0f, node);
+      const auto it = feature_values.find(split_feature_[node]);
+      node = NumericalDecision(it != feature_values.end() ? it->second : 0.0, node);
     }
   }
   return ~node;

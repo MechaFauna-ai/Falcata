@@ -1250,7 +1250,8 @@ void Tree::TreeSHAPByMap(const std::unordered_map<int, double>& feature_values, 
 
   // internal node
   } else {
-    const int hot_index = Decision(feature_values.count(split_feature_[node]) > 0 ? feature_values.at(split_feature_[node]) : 0.0f, node);
+    const auto val_it = feature_values.find(split_feature_[node]);
+    const int hot_index = Decision(val_it != feature_values.end() ? val_it->second : 0.0, node);
     const int cold_index = (hot_index == left_child_[node] ? right_child_[node] : left_child_[node]);
     const double w = data_count(node);
     const double hot_zero_fraction = data_count(hot_index) / w;
