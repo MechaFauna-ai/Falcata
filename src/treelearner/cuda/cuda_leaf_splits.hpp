@@ -29,10 +29,12 @@
 namespace Falcata {
 
 // cuda_plan key async_tree_start: the tree start's KB-scale host -> device metadata uploads go on the legacy default
-// stream the synchronous cudaMemcpy used, without the host wait for the device; GPU order is unchanged. Not with
-// compact_prefill: its fill on a non-blocking stream shares the fill metadata and relies on the host order.
+// stream the synchronous cudaMemcpy used, without the host wait for the device; GPU order is unchanged.
+// Legacy compact_prefill (without compact_prefill_dt) shared the fill metadata and relied on host order;
+// modernized compact_prefill_dt uses dedicated alt metadata and coexists cleanly with AsyncTreeStart().
 inline bool AsyncTreeStart() {
-  return FalcataPlan::Get().async_tree_start && !FalcataPlan::Get().compact_prefill;
+  const FalcataPlan& plan = FalcataPlan::Get();
+  return plan.async_tree_start && (!plan.compact_prefill || plan.compact_prefill_dt);
 }
 // For a pageable source the CUDA documentation promises staging before return only for the synchronous cudaMemcpy;
 // cudaMemcpyAsync "might be synchronous". So the source of an async upload must stay unmodified until a host
@@ -152,9 +154,15 @@ class CUDALeafSplits: public NCCLInfo {
     const data_size_t* cuda_bagging_data_indices,
     const data_size_t* cuda_data_indices_in_leaf, const data_size_t num_used_indices,
     hist_t* cuda_hist_in_leaf, double* root_sum_gradients, double* root_sum_hessians,
-    const score_t* grad_scale, const score_t* hess_scale, const bool defer_root_sum_readback = false);
+    const score_t* grad_scale, const score_t* hess_scale, const bool defer_root_sum_readback = false,
+    const bool precomputed_chunk_sums = false);
 
   void InitValues();
+
+  double* cuda_sum_of_gradients_buffer() { return cuda_sum_of_gradients_buffer_.RawData(); }
+  double* cuda_sum_of_hessians_buffer() { return cuda_sum_of_hessians_buffer_.RawData(); }
+  int64_t* cuda_sum_of_gradients_hessians_buffer() { return cuda_sum_of_gradients_hessians_buffer_.RawData(); }
+  int num_blocks_init_from_gradients() const { return num_blocks_init_from_gradients_; }
 
   const CUDALeafSplitsStruct* GetCUDAStruct() const { return cuda_struct_.RawDataReadOnly(); }
 
@@ -314,7 +322,8 @@ class CUDALeafSplits: public NCCLInfo {
     const data_size_t num_used_indices,
     hist_t* cuda_hist_in_leaf,
     const score_t* grad_scale,
-    const score_t* hess_scale);
+    const score_t* hess_scale,
+    const bool precomputed_chunk_sums);
 
   // Host memory
   data_size_t num_data_;

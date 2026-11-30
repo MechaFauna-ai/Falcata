@@ -1785,10 +1785,10 @@ void Dataset::CopyFeatureMapperFrom(const Dataset* dataset) {
   has_raw_ = dataset->has_raw();
   // numeric_feature_map_ is not copied here: CopySubrow/CopySubrowToDevice,
   // which every caller runs next, copy it with the rows.
-  // copy feature bin mapper data
+  // copy feature bin mapper data (CopySubrow/CopySubrowToDevice overwrites all dense bins next)
   for (int i = 0; i < num_groups_; ++i) {
     feature_groups_.emplace_back(
-        new FeatureGroup(*dataset->feature_groups_[i], num_data_));
+        new FeatureGroup(*dataset->feature_groups_[i], num_data_, /*zero_init=*/false));
   }
   feature_groups_.shrink_to_fit();
   used_feature_map_ = dataset->used_feature_map_;
