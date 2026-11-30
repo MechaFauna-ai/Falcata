@@ -67,6 +67,12 @@ extern template void CUDAHistogramConstructor::LaunchConstructHistogramBatchedKe
 extern template void CUDAHistogramConstructor::LaunchConstructHistogramBatchedKernelInner0<nq_fixed_t, DP_SHARED_HIST_SIZE, uint32_t, false>(const CUDAHybridPairDescriptor*, const int, const data_size_t, const data_size_t*);
 extern template void CUDAHistogramConstructor::LaunchConstructHistogramBatchedKernelInner0<nq_fixed_t, SP_SHARED_HIST_SIZE, uint32_t, true>(const CUDAHybridPairDescriptor*, const int, const data_size_t, const data_size_t*);
 extern template void CUDAHistogramConstructor::LaunchConstructHistogramBatchedKernelInner0<nq_fixed_t, SP_SHARED_HIST_SIZE, uint32_t, false>(const CUDAHybridPairDescriptor*, const int, const data_size_t, const data_size_t*);
+extern template void CUDAHistogramConstructor::LaunchConstructHistogramBatchedQuantInner0<DP_SHARED_HIST_SIZE, uint8_t>(const CUDAHybridPairDescriptor*, const int, const data_size_t, const data_size_t*);
+extern template void CUDAHistogramConstructor::LaunchConstructHistogramBatchedQuantInner0<SP_SHARED_HIST_SIZE, uint8_t>(const CUDAHybridPairDescriptor*, const int, const data_size_t, const data_size_t*);
+extern template void CUDAHistogramConstructor::LaunchConstructHistogramBatchedQuantInner0<DP_SHARED_HIST_SIZE, uint16_t>(const CUDAHybridPairDescriptor*, const int, const data_size_t, const data_size_t*);
+extern template void CUDAHistogramConstructor::LaunchConstructHistogramBatchedQuantInner0<SP_SHARED_HIST_SIZE, uint16_t>(const CUDAHybridPairDescriptor*, const int, const data_size_t, const data_size_t*);
+extern template void CUDAHistogramConstructor::LaunchConstructHistogramBatchedQuantInner0<DP_SHARED_HIST_SIZE, uint32_t>(const CUDAHybridPairDescriptor*, const int, const data_size_t, const data_size_t*);
+extern template void CUDAHistogramConstructor::LaunchConstructHistogramBatchedQuantInner0<SP_SHARED_HIST_SIZE, uint32_t>(const CUDAHybridPairDescriptor*, const int, const data_size_t, const data_size_t*);
 
 __global__ void MetaBatchScatterKernel(const uint8_t* __restrict__ staged, const MetaBatchSegments segments) {
   const int s = static_cast<int>(blockIdx.y);
@@ -2838,7 +2844,7 @@ void CUDAHistogramConstructor::DeviceLevelConstructShape(CUDADeviceLevelConstruc
     shape->block_x = whole_rows ? compact_row_bytes_ : (cc + 1) / 2;
     shape->smem_bytes = static_cast<int>(pair_smem_bytes);
     const PairJointKernelFn code5_kernel = capped_y > 0 ? PairJointCapped().gather_code5 :
-      CUDAConstructDiscretizedHistogramPairJointBatchedKernel<false, true>;
+      PairJointBatchedKernel(false, true);
     const bool code5 = whole_rows && code5_valid_ && plan.pair_code5 && code5_bits_ == 5 &&
       Code5RowWords(compact_row_bytes_) == code5_row_words_ &&
       shape->block_x * pair_y <= PairJointCode5MaxThreads(code5_kernel);
@@ -2872,9 +2878,9 @@ void CUDAHistogramConstructor::LaunchDeviceLevelPairJoint(const CUDAHybridPairDe
   const PairJointKernelFn kernel =
     sh.kernel_kind == 4 ? PairJointCode5WordKernelDL(sh.code5_flat != 0, sh.code5_epilogue_mode, code5_bits_) :
     sh.kernel_kind == 3 ? PairJointCappedDL().gather_code5 :
-    sh.kernel_kind == 2 ? CUDAConstructDiscretizedHistogramPairJointBatchedKernel<false, true, true> :
+    sh.kernel_kind == 2 ? PairJointBatchedKernel(false, true, true) :
     sh.kernel_kind == 1 ? PairJointCappedDL().gather :
-    CUDAConstructDiscretizedHistogramPairJointBatchedKernel<false, false, true>;
+    PairJointBatchedKernel(false, false, true);
   DiagConstructKernel(
       sh.kernel_kind == 4
           ? (sh.code5_epilogue_mode == 2 ? "pair_code5_words (device levels) [flat_table]"
@@ -2889,7 +2895,7 @@ void CUDAHistogramConstructor::LaunchDeviceLevelPairJoint(const CUDAHybridPairDe
     // The slotted whole-tree code-word path needs no more physical workers than its known resident capacity.
     grid_y = std::min(grid_y, sh.slot_device_slots);
   }
-  kernel<<<dim3(grid_x, grid_y, 1), dim3(sh.block_x, sh.block_y), static_cast<size_t>(sh.smem_bytes), cuda_stream_>>>(
+  const PairJointLaunchArgs launch_args{
     pair_descs,
     reinterpret_cast<const int32_t*>(cuda_gradients_),
     data,
@@ -2911,7 +2917,10 @@ void CUDAHistogramConstructor::LaunchDeviceLevelPairJoint(const CUDAHybridPairDe
     PairJointBlockPrefix{},
     compact_pair_marginal_descs_.RawDataReadOnly(),
     compact_pair_num_marginals_,
-    device_level_state_);
+    device_level_state_,
+  };
+  LaunchPairJointKernel(kernel, dim3(grid_x, grid_y, 1), dim3(sh.block_x, sh.block_y),
+                        static_cast<size_t>(sh.smem_bytes), cuda_stream_, launch_args);
   CUDASUCCESS_OR_FATAL(cudaPeekAtLastError());  // a new launch shape: its launch errors surface
 }
 
