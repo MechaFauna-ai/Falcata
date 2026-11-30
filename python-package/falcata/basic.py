@@ -827,9 +827,10 @@ def _check_for_bad_pandas_dtypes(pandas_dtypes_series: pd_Series) -> None:
 def _pandas_to_numpy(
     data: pd_DataFrame,
     target_dtype: "np.typing.DTypeLike",
-    dtypes_series: Optional[pd_Series] = None,
+    check_dtypes: bool = True,
 ) -> np.ndarray:
-    _check_for_bad_pandas_dtypes(data.dtypes if dtypes_series is None else dtypes_series)
+    if check_dtypes:
+        _check_for_bad_pandas_dtypes(data.dtypes)
     try:
         # most common case (no nullable dtypes)
         return data.to_numpy(dtype=target_dtype, copy=False)
@@ -870,30 +871,36 @@ def _single_numeric_block_dtype(data: pd_DataFrame) -> Optional[np.dtype]:
     return None
 
 
-def _pandas_cuda_itemsize(data: pd_DataFrame) -> Optional[int]:
+def _pandas_cuda_itemsize(
+    data: pd_DataFrame, pandas_categorical: Optional[List[List]] = None
+) -> Optional[int]:
     """Return the input element byte width (4 or 8) _cuda_predict will use for a DataFrame, or None if ineligible."""
     if len(data.shape) != 2 or data.shape[0] < 1 or data.shape[1] < 1:
         return None
     single_dt = _single_numeric_block_dtype(data)
     if single_dt is not None:
+        if pandas_categorical is not None and len(pandas_categorical) != 0:
+            return None
         return 4 if single_dt.type in _SMALL_OR_F32_DTYPES else 8
     dtypes = list(data.dtypes)
-    has_cat = False
+    cat_count = 0
     np_dtypes: List[Any] = []
     for dtype in dtypes:
         if isinstance(dtype, pd_CategoricalDtype):
-            has_cat = True
+            cat_count += 1
         elif isinstance(dtype, np.dtype):
-            if dtype.kind not in ("f", "i", "u", "b"):
+            if not _is_allowed_numpy_dtype(dtype.type):
                 return None
             np_dtypes.append(dtype.type)
         else:
             # Nullable pandas numeric/boolean extension dtypes promote to float in _data_from_pandas.
             type_cls = getattr(dtype, "type", None)
-            if type_cls is None or not issubclass(type_cls, (np.floating, np.integer, np.bool_)):
+            if type_cls is None or not _is_allowed_numpy_dtype(type_cls):
                 return None
             np_dtypes.append(np.float64)
-    if has_cat or not np_dtypes:
+    if pandas_categorical is not None and cat_count != len(pandas_categorical):
+        return None
+    if cat_count > 0 or not np_dtypes:
         return 8
     try:
         res = np.result_type(*np_dtypes)
@@ -964,6 +971,9 @@ def _data_from_pandas(
     if categorical_feature == "auto":
         categorical_feature = cat_cols_not_ordered
 
+    # Validate column dtypes before np.result_type() so mixed datetime/timedelta/string columns
+    # raise Falcata's ValueError instead of NumPy's DTypePromotionError.
+    _check_for_bad_pandas_dtypes(dtypes_series)
     df_dtypes = [dtype.type for dtype in dtypes_series]
     # frames of plain numpy-backed small ints skip the float conversion: the C
     # ingestion bins int8/int16/uint8/uint16 natively (such columns have no NA);
@@ -983,7 +993,7 @@ def _data_from_pandas(
         target_dtype = np.result_type(*df_dtypes)
 
     return (
-        _pandas_to_numpy(data, target_dtype=target_dtype, dtypes_series=dtypes_series),
+        _pandas_to_numpy(data, target_dtype=target_dtype, check_dtypes=False),
         feature_name,
         categorical_feature,
         pandas_categorical,
@@ -5695,7 +5705,7 @@ class Booster:
                 in_itemsize: Optional[int] = 8 if data.dtype == np.float64 else 4
                 nrow, ncol = data.shape
             elif isinstance(data, pd_DataFrame):
-                in_itemsize = _pandas_cuda_itemsize(data)
+                in_itemsize = _pandas_cuda_itemsize(data, self.pandas_categorical)
                 nrow, ncol = data.shape if in_itemsize is not None else (0, 0)
             else:
                 in_itemsize = None
@@ -5760,7 +5770,17 @@ class Booster:
         predict_type: int,
         kwargs: Dict[str, Any],
     ) -> bool:
-        """Apply the cost rule of ``predict(device=None)`` from ``(nrow, ncol, in_itemsize)``."""
+        """Apply the cost rule of ``predict(device=None)`` from ``(nrow, ncol, in_itemsize)``.
+
+        Constants live in ``_AUTO_CUDA_COST``. Estimates both predictors' time for this call and the CUDA predictor's
+        device buffers, and picks the GPU only
+        when it is faster by the margin and its buffers fit. CUDA is touched last: a request over the fixed buffer cap,
+        or one the CPU wins even against a warm GPU with the model packed, is decided from the model and the array alone,
+        without any CUDA call (not even the device probe of ``_cuda_predictor_usable``); only then are the build and
+        device probed and the free memory read. A device whose free memory cannot be read (an invalid
+        ``gpu_device_id``, an exclusive-mode device in use) means the CPU. The estimate is kept in
+        ``self._last_auto_predict``.
+        """
         out_itemsize = 4 if predict_type == _C_API_PREDICT_LEAF_INDEX else 8
         out_bytes_per_row = self._predict_output_width(predict_type, start_iteration, num_iteration) * out_itemsize
         common: Dict[str, Any] = {
@@ -5807,7 +5827,7 @@ class Booster:
         else:
             if not isinstance(data, np.ndarray):
                 raise TypeError(
-                    "The CUDA predictor takes a 2-D numpy array or a device array "
+                    "The CUDA predictor takes a 2-D numpy array, pandas DataFrame, or a device array "
                     f"(__cuda_array_interface__), got {type(data).__name__}"
                 )
             if data.ndim != 2:
@@ -5953,11 +5973,11 @@ class Booster:
 
             - a device array (CuPy, PyTorch, or any ``__cuda_array_interface__`` producer) is predicted on
               its GPU, and the result is a device array of the same library (CuPy for other producers);
-            - a 2-D numpy array of a model configured with ``device_type="cuda"``, without ``pred_early_stop`` or
-              ``pred_contrib``, on a build and machine that can run the CUDA predictor, is predicted on the GPU
-              only when a cost estimate expects the GPU to finish first by a clear margin and the call's device
-              buffers fit (its rows and result, at most 256 MiB and at most a tenth of the free device memory;
-              a device whose free memory cannot be read means the CPU). The estimate
+            - a 2-D numpy array or eligible pandas DataFrame of a model configured with ``device_type="cuda"``,
+              without ``pred_early_stop`` or ``pred_contrib``, on a build and machine that can run the CUDA predictor,
+              is predicted on the GPU only when a cost estimate expects the GPU to finish first by a clear margin and
+              the call's device buffers fit (its rows and result, at most 256 MiB and at most a tenth of the free
+              device memory; a device whose free memory cannot be read means the CPU). The estimate
               weighs the rows, the split nodes a row passes in the predicted trees, the columns, the copies to and
               from the device, the CPU predictor's threads, and whether this process has loaded the CUDA
               predictor yet and this model is already on the device. Its constants were measured on one machine

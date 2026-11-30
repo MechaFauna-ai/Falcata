@@ -65,21 +65,30 @@ __all__ = [
     "FalcataRegressor",
 ]
 
-_PREDICT_SKIP_ALIASES = frozenset(
-    _ConfigAliases.get_by_alias(
-        "data",
-        "X",
-        "raw_score",
-        "start_iteration",
-        "num_iteration",
-        "pred_leaf",
-        "pred_contrib",
-    )
-)
-_DISABLE_SHAPE_CHECK_ALIASES = frozenset(_ConfigAliases.get("predict_disable_shape_check"))
 _CACHEABLE_SCALAR_TYPES = (bool, int, float, str)
 # Keyed by estimator instance without mutating estimator.__dict__ (required by sklearn check_dict_unchanged).
 _PREDICT_PARAMS_CACHE: "weakref.WeakKeyDictionary[Any, Tuple[Any, Dict[str, Any]]]" = weakref.WeakKeyDictionary()
+
+
+# Computed lazily so importing falcata without lib_falcata.so (e.g. FALCATA_BUILD_DOC=True) still works.
+@functools.lru_cache(maxsize=1)
+def _predict_skip_aliases() -> "frozenset[str]":
+    return frozenset(
+        _ConfigAliases.get_by_alias(
+            "data",
+            "X",
+            "raw_score",
+            "start_iteration",
+            "num_iteration",
+            "pred_leaf",
+            "pred_contrib",
+        )
+    )
+
+
+@functools.lru_cache(maxsize=1)
+def _disable_shape_check_aliases() -> "frozenset[str]":
+    return frozenset(_ConfigAliases.get("predict_disable_shape_check"))
 
 
 @functools.lru_cache(maxsize=32)
@@ -87,14 +96,17 @@ def _cached_class_param_names(cls: type) -> Tuple[str, ...]:
     names: List[str] = []
     seen = set()
     for base in cls.__mro__:
-        if base is object:
+        if base is object or "__init__" not in base.__dict__:
             continue
-        get_names = base.__dict__.get("_get_param_names")
-        if callable(get_names):
-            for n in base._get_param_names():
-                if n not in seen:
-                    seen.add(n)
-                    names.append(n)
+        init_sig = signature(base.__init__)
+        for param in init_sig.parameters.values():
+            if (
+                param.name != "self"
+                and param.kind not in (param.VAR_POSITIONAL, param.VAR_KEYWORD)
+                and param.name not in seen
+            ):
+                seen.add(param.name)
+                names.append(param.name)
     return tuple(names)
 
 _FALCATA_ScikitMatrixLike = Union[
@@ -1227,16 +1239,25 @@ class FalcataModel(_FalcataModelBase):
                 cacheable = all(v is None or isinstance(v, _CACHEABLE_SCALAR_TYPES) for v in extra)
             if cacheable:
                 state_key = (tuple(values), other_items, extra)
-                cached = _PREDICT_PARAMS_CACHE.get(self)
-                if cached is not None and cached[0] == state_key:
+                try:
+                    cached = _PREDICT_PARAMS_CACHE.get(self)
+                except TypeError:
+                    # Unhashable or non-weakrefable custom estimator subclass: bypass cache.
+                    cached = None
+                    cacheable = False
+                if cacheable and cached is not None and cached[0] == state_key:
                     return cached[1].copy()
                 base_params = self._process_params(stage="predict")
-                for alias in _PREDICT_SKIP_ALIASES:
+                for alias in _predict_skip_aliases():
                     base_params.pop(alias, None)
-                _PREDICT_PARAMS_CACHE[self] = (state_key, base_params)
+                if cacheable:
+                    try:
+                        _PREDICT_PARAMS_CACHE[self] = (state_key, base_params)
+                    except TypeError:
+                        pass
                 return base_params.copy()
         base_params = self._process_params(stage="predict")
-        for alias in _PREDICT_SKIP_ALIASES:
+        for alias in _predict_skip_aliases():
             base_params.pop(alias, None)
         return base_params
 
@@ -1272,7 +1293,7 @@ class FalcataModel(_FalcataModelBase):
                 raise ValueError(
                     f"Found array with {shape[0]} sample(s) (shape={shape}) while a minimum of 1 is required."
                 )
-            disable_shape_check = any(bool(predict_params.get(a)) for a in _DISABLE_SHAPE_CHECK_ALIASES)
+            disable_shape_check = any(bool(predict_params.get(a)) for a in _disable_shape_check_aliases())
             expected_features = getattr(self, "n_features_in_", self._n_features)
             if not disable_shape_check and shape[1] != expected_features:
                 raise ValueError(
