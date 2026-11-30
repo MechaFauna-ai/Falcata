@@ -447,7 +447,12 @@ if(USE_CUDA)
     else()
         message(STATUS "No GPU detected at build time; building for every architecture the toolkit supports")
         if(CUDAToolkit_VERSION VERSION_LESS "13.0")
-            set(CUDA_ARCHS "60" "61" "62" "70" "75")
+            set(CUDA_ARCHS "60" "61")
+            if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)$")
+                # sm_62 is Tegra X2 (ARM64-only); skip on x86_64 builds.
+                list(APPEND CUDA_ARCHS "62")
+            endif()
+            list(APPEND CUDA_ARCHS "70" "75")
         else()
             set(CUDA_ARCHS "75")
         endif()
@@ -457,7 +462,11 @@ if(USE_CUDA)
         if(CUDAToolkit_VERSION VERSION_GREATER_EQUAL "11.1")
             list(APPEND CUDA_ARCHS "86")
         endif()
-        if(CUDAToolkit_VERSION VERSION_GREATER_EQUAL "11.5")
+        if(
+            CUDAToolkit_VERSION VERSION_GREATER_EQUAL "11.5"
+            AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)$"
+        )
+            # sm_87 is Jetson Orin (ARM64-only); skip on x86_64 builds.
             list(APPEND CUDA_ARCHS "87")
         endif()
         if(CUDAToolkit_VERSION VERSION_GREATER_EQUAL "11.8")
@@ -551,6 +560,30 @@ if(USE_CUDA)
       AND NOT CMAKE_CUDA_FLAGS MATCHES "(^| )(--threads|-t)(=| |$)"
     )
       set(CMAKE_CUDA_FLAGS "${CMAKE_CUDA_FLAGS} --threads=${FALCATA_NVCC_THREADS}")
+    endif()
+    # Optional cicc multi-threaded optimization within each CUDA TU (CUDA 12.8+).
+    # Off by default (1) because CUDA 13.2 cicc can emit malformed PTX under
+    # --split-compile on translation units with very high kernel counts (observed
+    # on cuda_data_partition.cu); pass -DFALCATA_NVCC_SPLIT_COMPILE=4 to opt in.
+    # Note: thread count multiplies with FALCATA_NVCC_THREADS and parallel Ninja/Make jobs.
+    set(
+      FALCATA_NVCC_SPLIT_COMPILE
+      "1"
+      CACHE STRING
+      "Max nvcc --split-compile threads per CUDA TU (CUDA 12.8+; 1 = disabled, 0 = all CPUs; multiplies with -j)"
+    )
+    if(NOT FALCATA_NVCC_SPLIT_COMPILE MATCHES "^[0-9]+$")
+      message(
+        WARNING
+        "Ignoring invalid FALCATA_NVCC_SPLIT_COMPILE='${FALCATA_NVCC_SPLIT_COMPILE}' (expected non-negative integer)"
+      )
+    elseif(
+      CMAKE_CUDA_COMPILER_ID STREQUAL "NVIDIA"
+      AND CUDAToolkit_VERSION VERSION_GREATER_EQUAL "12.8"
+      AND NOT "${FALCATA_NVCC_SPLIT_COMPILE}" STREQUAL "1"
+      AND NOT CMAKE_CUDA_FLAGS MATCHES "(^| )--split-compile(=| |$)"
+    )
+      set(CMAKE_CUDA_FLAGS "${CMAKE_CUDA_FLAGS} --split-compile=${FALCATA_NVCC_SPLIT_COMPILE}")
     endif()
     message(STATUS "CMAKE_CUDA_FLAGS: ${CMAKE_CUDA_FLAGS}")
 
@@ -647,6 +680,60 @@ if(UNIX OR MINGW OR CYGWIN)
       set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -g -O0")
   else()
       set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -O3")
+  endif()
+  if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    # Default ON for local/CI developer builds; OFF for packaged release builds
+    # (Python wheels, R packages, SWIG jars) so release artifacts do not vary by host linker.
+    if(__BUILD_FOR_PYTHON OR __BUILD_FOR_R OR USE_SWIG)
+      set(FLC_USE_FAST_LINKER_DEFAULT OFF)
+    else()
+      set(FLC_USE_FAST_LINKER_DEFAULT ON)
+    endif()
+    option(
+      FALCATA_USE_FAST_LINKER
+      "Use the mold or lld linker when available on Linux"
+      ${FLC_USE_FAST_LINKER_DEFAULT}
+    )
+    if(
+      FALCATA_USE_FAST_LINKER
+      AND NOT CMAKE_LINKER_TYPE
+      AND NOT CMAKE_CXX_FLAGS MATCHES "-fuse-ld="
+      AND NOT CMAKE_EXE_LINKER_FLAGS MATCHES "-fuse-ld="
+      AND NOT CMAKE_SHARED_LINKER_FLAGS MATCHES "-fuse-ld="
+      AND NOT CMAKE_MODULE_LINKER_FLAGS MATCHES "-fuse-ld="
+    )
+      include(CheckLinkerFlag)
+      # gold is not a candidate: binutils deprecated it in 2.44 and no longer maintains it.
+      # lld cannot link GCC's LTO IR objects; skip it when GCC LTO is active.
+      set(_flc_ld_candidates mold lld)
+      if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+        if(CMAKE_INTERPROCEDURAL_OPTIMIZATION OR CMAKE_CXX_FLAGS MATCHES "(^| )-flto(=| |$)")
+          set(_flc_ld_candidates mold)
+        endif()
+      endif()
+      foreach(_flc_ld IN LISTS _flc_ld_candidates)
+        string(TOUPPER "${_flc_ld}" _flc_ld_upper)
+        check_linker_flag(CXX "-fuse-ld=${_flc_ld}" FALCATA_HAS_LD_${_flc_ld_upper})
+        if(FALCATA_HAS_LD_${_flc_ld_upper})
+          set(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} -fuse-ld=${_flc_ld}")
+          set(CMAKE_SHARED_LINKER_FLAGS "${CMAKE_SHARED_LINKER_FLAGS} -fuse-ld=${_flc_ld}")
+          set(CMAKE_MODULE_LINKER_FLAGS "${CMAKE_MODULE_LINKER_FLAGS} -fuse-ld=${_flc_ld}")
+          message(STATUS "Using fast linker: ${_flc_ld}")
+          break()
+        endif()
+      endforeach()
+    endif()
+    if(USE_DEBUG)
+      # Opt-in because .dwo files remain in the build directory (not installed alongside binaries).
+      option(FALCATA_SPLIT_DWARF "Use -gsplit-dwarf for faster Debug links on Linux (dev builds)" OFF)
+      if(FALCATA_SPLIT_DWARF)
+        include(CheckCXXCompilerFlag)
+        check_cxx_compiler_flag("-gsplit-dwarf" FALCATA_HAS_SPLIT_DWARF)
+        if(FALCATA_HAS_SPLIT_DWARF)
+          set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -gsplit-dwarf")
+        endif()
+      endif()
+    endif()
   endif()
   if(USE_SWIG)
       set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -fno-strict-aliasing")
