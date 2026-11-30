@@ -872,7 +872,18 @@ def _data_from_pandas(
             if list(data[col].cat.categories) != list(category):
                 data[col] = data[col].cat.set_categories(category)
     if cat_cols:  # cat_cols is list
-        data[cat_cols] = data[cat_cols].apply(lambda x: x.cat.codes).replace({-1: np.nan})
+        # Convert categorical codes directly via NumPy, keeping float32 when all
+        # category indices fit exactly in IEEE-754 float32 (<= 2^24) so a single
+        # categorical column does not upcast an otherwise float32 DataFrame to
+        # float64 via replace({-1: np.nan}).
+        for col in cat_cols:
+            cat_accessor = data[col].cat
+            codes = cat_accessor.codes.to_numpy()
+            out_dtype = np.float32 if len(cat_accessor.categories) <= (1 << 24) else np.float64
+            arr = codes.astype(out_dtype, copy=True)
+            if len(codes) > 0 and codes.min() < 0:
+                arr[codes < 0] = np.nan
+            data[col] = arr
 
     # use cat cols from DataFrame
     if categorical_feature == "auto":

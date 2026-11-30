@@ -3368,20 +3368,63 @@ void DatasetCreateFromArrowChunkedArray(ArrowChunkedArray& chunked_array,
       sample_values[j].reserve(sample_indices.size());
       sample_idx[j].reserve(sample_indices.size());
 
-      // The chunks are iterated over in the inner loop as columns can be treated independently.
+      // Walk Arrow chunks directly to avoid per-sample iterator/chunk-lookup overhead.
       chunked_array_view.field(j).visit<double>([&](auto&& visitor) {
-        int last_idx = 0;
-        int i = 0;
-        auto it = visitor.begin();
-        for (auto idx : sample_indices) {
-          std::advance(it, idx - last_idx);
-          auto v = *it;
-          if (std::fabs(v) > kZeroThreshold || std::isnan(v)) {
-            sample_values[j].emplace_back(v);
-            sample_idx[j].emplace_back(i);
+        using VisitorT = typename std::decay<decltype(visitor)>::type;
+        using ArrowT = typename VisitorT::arrow_type;
+        const auto& chunks = visitor.chunks();
+        const auto& offsets = visitor.chunk_offsets();
+        const size_t n_samples = sample_indices.size();
+        const double kNaN = std::numeric_limits<double>::quiet_NaN();
+        size_t s_pos = 0;
+        for (size_t c = 0; c < chunks.size() && s_pos < n_samples; ++c) {
+          const int64_t c_start = offsets[c];
+          const int64_t c_end = offsets[c + 1];
+          if (sample_indices[s_pos] >= c_end) {
+            continue;
           }
-          last_idx = idx;
-          i++;
+          const struct ArrowArray* arr = chunks[c];
+          const uint8_t* validity = static_cast<const uint8_t*>(arr->buffers[0]);
+          const bool has_nulls = (validity != nullptr && arr->null_count != 0);
+          const int64_t bit_off = arr->offset;
+          if constexpr (std::is_same_v<ArrowT, bool>) {
+            const uint8_t* bits = static_cast<const uint8_t*>(arr->buffers[1]);
+            while (s_pos < n_samples && sample_indices[s_pos] < c_end) {
+              const int64_t local = sample_indices[s_pos] - c_start;
+              const double v = (!has_nulls || ArrowBitGet(validity, bit_off + local))
+                                   ? static_cast<double>(ArrowBitGet(bits, bit_off + local))
+                                   : kNaN;
+              if (std::fabs(v) > kZeroThreshold || std::isnan(v)) {
+                sample_values[j].emplace_back(v);
+                sample_idx[j].emplace_back(static_cast<int>(s_pos));
+              }
+              ++s_pos;
+            }
+          } else {
+            const ArrowT* ptr = static_cast<const ArrowT*>(arr->buffers[1]) + bit_off;
+            if (!has_nulls) {
+              while (s_pos < n_samples && sample_indices[s_pos] < c_end) {
+                const double v = static_cast<double>(ptr[sample_indices[s_pos] - c_start]);
+                if (std::fabs(v) > kZeroThreshold || std::isnan(v)) {
+                  sample_values[j].emplace_back(v);
+                  sample_idx[j].emplace_back(static_cast<int>(s_pos));
+                }
+                ++s_pos;
+              }
+            } else {
+              while (s_pos < n_samples && sample_indices[s_pos] < c_end) {
+                const int64_t local = sample_indices[s_pos] - c_start;
+                const double v = ArrowBitGet(validity, bit_off + local)
+                                     ? static_cast<double>(ptr[local])
+                                     : kNaN;
+                if (std::fabs(v) > kZeroThreshold || std::isnan(v)) {
+                  sample_values[j].emplace_back(v);
+                  sample_idx[j].emplace_back(static_cast<int>(s_pos));
+                }
+                ++s_pos;
+              }
+            }
+          }
         }
       });
       OMP_LOOP_EX_END();
@@ -3412,22 +3455,225 @@ void DatasetCreateFromArrowChunkedArray(ArrowChunkedArray& chunked_array,
     }
   }
 
-  // After sampling and properly initializing all bins, we can add our data to the dataset. Here,
-  // we parallelize across rows.
-  OMP_INIT_EX();
-  #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static)
-  for (int64_t j = 0; j < chunked_array.get_num_fields(); ++j) {
-    OMP_LOOP_EX_BEGIN();
-    const int tid = omp_get_thread_num();
-    data_size_t idx = 0;
-    chunked_array_view.field(j).visit<double>([&](auto&& visitor) {
-      for (auto it = visitor.begin(), end = visitor.end(); it != end; ++it) {
-        ret->PushOneValue(tid, idx++, j, *it);
-      }
-    });
-    OMP_LOOP_EX_END();
+  // After sampling and properly initializing all bins, push chunk data directly
+  // using raw typed chunk pointers and Bin::PushBlock (with 256-entry LUTs for
+  // 8-bit/bool columns). Parallelize across disjoint row tiles (or feature
+  // groups for very short wide tables) so EFB single-value bundles remain
+  // deterministic and race-free while saturating all threads even on narrow tables.
+  const int64_t num_fields = chunked_array.get_num_fields();
+  std::vector<ArrowChunkedArray::View> field_views;
+  field_views.reserve(num_fields);
+  std::vector<Dataset::ColumnPushHandle> col_handles(num_fields);
+  std::vector<std::vector<uint32_t>> col_lut(num_fields);
+  std::vector<uint32_t> col_nan_bin(num_fields, Falcata::Bin::kSkipBin);
+  std::vector<int> active_cols;
+  active_cols.reserve(num_fields);
+  const double kNaN = std::numeric_limits<double>::quiet_NaN();
+  for (int64_t j = 0; j < num_fields; ++j) {
+    field_views.push_back(chunked_array_view.field(j));
+    col_handles[j] = ret->GetColumnPushHandle(static_cast<int>(j));
+    if (col_handles[j].target != nullptr) {
+      active_cols.push_back(static_cast<int>(j));
+      col_nan_bin[j] = col_handles[j].EncodeValue(kNaN);
+    }
   }
-  OMP_THROW_EX();
+  if (!active_cols.empty() && num_rows > 0) {
+    // Precompute tiny 256-entry value->bin LUTs for 8-bit / bool columns.
+    if (num_rows >= 512) {
+      const int num_active = static_cast<int>(active_cols.size());
+      OMP_INIT_EX();
+      #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static) if (num_active >= 4)
+      for (int idx = 0; idx < num_active; ++idx) {
+        OMP_LOOP_EX_BEGIN();
+        const int j = active_cols[idx];
+        const auto& handle = col_handles[j];
+        field_views[j].visit<double>([&](auto&& visitor) {
+          using VisitorT = typename std::decay<decltype(visitor)>::type;
+          using ArrowT = typename VisitorT::arrow_type;
+          if constexpr (std::is_same_v<ArrowT, int8_t>) {
+            auto& lut = col_lut[j];
+            lut.resize(256);
+            for (int v = 0; v < 256; ++v) {
+              lut[v] = handle.EncodeValue(static_cast<double>(static_cast<int8_t>(v - 128)));
+            }
+          } else if constexpr (std::is_same_v<ArrowT, uint8_t>) {
+            auto& lut = col_lut[j];
+            lut.resize(256);
+            for (int v = 0; v < 256; ++v) {
+              lut[v] = handle.EncodeValue(static_cast<double>(v));
+            }
+          } else if constexpr (std::is_same_v<ArrowT, bool>) {
+            auto& lut = col_lut[j];
+            lut.resize(2);
+            lut[0] = handle.EncodeValue(0.0);
+            lut[1] = handle.EncodeValue(1.0);
+          }
+        });
+        OMP_LOOP_EX_END();
+      }
+      OMP_THROW_EX();
+    }
+
+    auto push_col_range = [&](int tid, int j, data_size_t r0, data_size_t r1) {
+      const auto& handle = col_handles[j];
+      const uint32_t* lut = col_lut[j].empty() ? nullptr : col_lut[j].data();
+      const uint32_t nan_bin = col_nan_bin[j];
+      constexpr data_size_t kBlock = 512;
+      uint32_t bins[kBlock];
+      field_views[j].visit<double>([&](auto&& visitor) {
+        using VisitorT = typename std::decay<decltype(visitor)>::type;
+        using ArrowT = typename VisitorT::arrow_type;
+        const auto& chunks = visitor.chunks();
+        const auto& offsets = visitor.chunk_offsets();
+        size_t c = 0;
+        if (chunks.size() > 1 && r0 > 0) {
+          auto it = std::upper_bound(offsets.begin(), offsets.end(), static_cast<int64_t>(r0));
+          c = static_cast<size_t>(std::distance(offsets.begin(), it) - 1);
+        }
+        data_size_t cur = r0;
+        while (cur < r1 && c < chunks.size()) {
+          const int64_t c_start = offsets[c];
+          const int64_t c_end = offsets[c + 1];
+          const data_size_t seg_end = std::min<data_size_t>(r1, static_cast<data_size_t>(c_end));
+          const struct ArrowArray* arr = chunks[c];
+          const uint8_t* validity = static_cast<const uint8_t*>(arr->buffers[0]);
+          const bool has_nulls = (validity != nullptr && arr->null_count != 0);
+          const int64_t bit_off = arr->offset;
+          while (cur < seg_end) {
+            const data_size_t cnt = std::min<data_size_t>(kBlock, seg_end - cur);
+            const int64_t local0 = static_cast<int64_t>(cur) - c_start;
+            if constexpr (std::is_same_v<ArrowT, bool>) {
+              const uint8_t* bits = static_cast<const uint8_t*>(arr->buffers[1]);
+              if (lut != nullptr && !has_nulls) {
+                for (data_size_t k = 0; k < cnt; ++k) {
+                  bins[k] = lut[ArrowBitGet(bits, bit_off + local0 + k) ? 1 : 0];
+                }
+              } else if (lut != nullptr) {
+                for (data_size_t k = 0; k < cnt; ++k) {
+                  bins[k] = ArrowBitGet(validity, bit_off + local0 + k)
+                                ? lut[ArrowBitGet(bits, bit_off + local0 + k) ? 1 : 0]
+                                : nan_bin;
+                }
+              } else {
+                for (data_size_t k = 0; k < cnt; ++k) {
+                  const double v = (!has_nulls || ArrowBitGet(validity, bit_off + local0 + k))
+                                       ? static_cast<double>(ArrowBitGet(bits, bit_off + local0 + k))
+                                       : kNaN;
+                  bins[k] = handle.EncodeValue(v);
+                }
+              }
+              if (handle.raw_data != nullptr) {
+                float* raw = handle.raw_data + cur;
+                for (data_size_t k = 0; k < cnt; ++k) {
+                  raw[k] = (!has_nulls || ArrowBitGet(validity, bit_off + local0 + k))
+                               ? static_cast<float>(ArrowBitGet(bits, bit_off + local0 + k))
+                               : static_cast<float>(kNaN);
+                }
+              }
+            } else {
+              const ArrowT* ptr = static_cast<const ArrowT*>(arr->buffers[1]) + bit_off + local0;
+              if constexpr (std::is_same_v<ArrowT, int8_t> || std::is_same_v<ArrowT, uint8_t>) {
+                constexpr int kLutOff = std::is_same_v<ArrowT, int8_t> ? 128 : 0;
+                if (lut != nullptr && !has_nulls) {
+                  for (data_size_t k = 0; k < cnt; ++k) {
+                    bins[k] = lut[static_cast<int>(ptr[k]) + kLutOff];
+                  }
+                } else if (lut != nullptr) {
+                  for (data_size_t k = 0; k < cnt; ++k) {
+                    bins[k] = ArrowBitGet(validity, bit_off + local0 + k)
+                                  ? lut[static_cast<int>(ptr[k]) + kLutOff]
+                                  : nan_bin;
+                  }
+                } else if (!has_nulls) {
+                  for (data_size_t k = 0; k < cnt; ++k) {
+                    bins[k] = handle.EncodeValue(static_cast<double>(ptr[k]));
+                  }
+                } else {
+                  for (data_size_t k = 0; k < cnt; ++k) {
+                    bins[k] = ArrowBitGet(validity, bit_off + local0 + k)
+                                  ? handle.EncodeValue(static_cast<double>(ptr[k]))
+                                  : nan_bin;
+                  }
+                }
+              } else {
+                if (!has_nulls) {
+                  for (data_size_t k = 0; k < cnt; ++k) {
+                    bins[k] = handle.EncodeValue(static_cast<double>(ptr[k]));
+                  }
+                } else {
+                  for (data_size_t k = 0; k < cnt; ++k) {
+                    bins[k] = ArrowBitGet(validity, bit_off + local0 + k)
+                                  ? handle.EncodeValue(static_cast<double>(ptr[k]))
+                                  : nan_bin;
+                  }
+                }
+              }
+              if (handle.raw_data != nullptr) {
+                float* raw = handle.raw_data + cur;
+                if (!has_nulls) {
+                  for (data_size_t k = 0; k < cnt; ++k) {
+                    raw[k] = static_cast<float>(ptr[k]);
+                  }
+                } else {
+                  for (data_size_t k = 0; k < cnt; ++k) {
+                    raw[k] = ArrowBitGet(validity, bit_off + local0 + k)
+                                 ? static_cast<float>(ptr[k])
+                                 : static_cast<float>(kNaN);
+                  }
+                }
+              }
+            }
+            handle.target->PushBlock(tid, cur, cnt, bins);
+            cur += cnt;
+          }
+          ++c;
+        }
+      });
+    };
+
+    const int num_threads = OMP_NUM_THREADS();
+    const int num_groups = ret->num_feature_groups();
+    if (num_rows < static_cast<data_size_t>(num_threads) * 64 && num_groups >= num_threads) {
+      // Very short, wide table: parallelize across FeatureGroups (pushing
+      // columns within each group in ascending column order).
+      std::vector<std::vector<int>> group_cols(num_groups);
+      for (int j : active_cols) {
+        group_cols[col_handles[j].group_id].push_back(j);
+      }
+      OMP_INIT_EX();
+      #pragma omp parallel for num_threads(num_threads) schedule(dynamic)
+      for (int gid = 0; gid < num_groups; ++gid) {
+        OMP_LOOP_EX_BEGIN();
+        const int tid = omp_get_thread_num();
+        for (int j : group_cols[gid]) {
+          push_col_range(tid, j, 0, num_rows);
+        }
+        OMP_LOOP_EX_END();
+      }
+      OMP_THROW_EX();
+    } else {
+      constexpr int64_t kMaxTileRows = 4096;
+      const int64_t denom = static_cast<int64_t>(num_threads) * 4;
+      const int64_t tile_rows = std::min<int64_t>(
+          kMaxTileRows,
+          std::max<int64_t>(64, (static_cast<int64_t>(num_rows) + denom - 1) / denom));
+      const int64_t num_tiles = (static_cast<int64_t>(num_rows) + tile_rows - 1) / tile_rows;
+      OMP_INIT_EX();
+      #pragma omp parallel for num_threads(num_threads) schedule(static)
+      for (int64_t tile = 0; tile < num_tiles; ++tile) {
+        OMP_LOOP_EX_BEGIN();
+        const int tid = omp_get_thread_num();
+        const data_size_t r0 = static_cast<data_size_t>(tile * tile_rows);
+        const data_size_t r1 = static_cast<data_size_t>(
+            std::min<int64_t>(num_rows, (tile + 1) * tile_rows));
+        for (int j : active_cols) {
+          push_col_range(tid, j, r0, r1);
+        }
+        OMP_LOOP_EX_END();
+      }
+      OMP_THROW_EX();
+    }
+  }
 
   ret->FinishLoad();
   *out = ret.release();

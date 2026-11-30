@@ -966,6 +966,22 @@ def test_categorical_code_conversion_doesnt_modify_original_data(feature_name, c
     np.testing.assert_equal(codes, data[:, 0])
 
 
+def test_pandas_categorical_preserves_float32_dtype():
+    pd = pytest.importorskip("pandas")
+    df = pd.DataFrame(
+        {
+            "num": np.array([1.5, 2.5, 3.5, 4.5], dtype=np.float32),
+            "cat": pd.Categorical(["a", "b", None, "a"]),
+        }
+    )
+    arr, _, _, _ = lgb.basic._data_from_pandas(
+        data=df, feature_name="auto", categorical_feature="auto", pandas_categorical=None
+    )
+    assert arr.dtype == np.float32
+    np.testing.assert_array_equal(arr[:, 0], df["num"].to_numpy())
+    np.testing.assert_array_equal(arr[:, 1], np.array([0.0, 1.0, np.nan, 0.0], dtype=np.float32))
+
+
 @pytest.mark.parametrize("min_data_in_bin", [2, 10])
 def test_feature_num_bin(min_data_in_bin, rng):
     X = np.vstack(

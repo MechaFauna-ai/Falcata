@@ -528,3 +528,40 @@ def test_dataset_with_reference_rejects_extra_arrow_columns(rng):
     assert valid.num_feature() == 3
     expected = lgb.Dataset(X[:50], label=np.zeros(50), reference=reference).construct()
     assert valid.feature_num_bin(0) == expected.feature_num_bin(0)
+
+
+@pytest.mark.parametrize("linear_tree", [False, True])
+def test_arrow_direct_multichunk_sliced_nulls_and_lut_parity(tmp_path, linear_tree):
+    rng = np.random.default_rng(2026)
+    n = 1200  # > 512 so 8-bit/bool LUT path engages
+    m = n + 31
+    mask = rng.random(m) < 0.08
+    f32 = rng.standard_normal(m).astype(np.float32)
+    f64 = rng.standard_normal(m).astype(np.float64)
+    i8 = rng.integers(-60, 60, size=m, dtype=np.int8)
+    u8 = rng.integers(0, 200, size=m, dtype=np.uint8)
+    b = rng.integers(0, 2, size=m).astype(bool)
+    const_col = np.full(m, 7.0, dtype=np.float32)
+    tbl = pa.table(
+        {
+            "f32_null": pa.array(f32, mask=mask),
+            "f64_null": pa.array(f64, mask=mask),
+            "i8_null": pa.array(i8, mask=mask),
+            "u8_null": pa.array(u8, mask=mask),
+            "b_null": pa.array(b, mask=mask),
+            "i8_clean": pa.array(i8),
+            "b_clean": pa.array(b),
+            "const": pa.array(const_col),
+        }
+    )
+    sliced = pa.concat_tables([tbl.slice(13, 401), tbl.slice(13 + 401, n - 401)])
+    X_np = np.column_stack([col.to_numpy(zero_copy_only=False).astype(np.float64) for col in sliced.columns])
+    y = rng.standard_normal(n).astype(np.float32)
+    params = {"verbosity": -1, "num_threads": 4, "linear_tree": linear_tree}
+    ds_arrow = lgb.Dataset(sliced, label=y, params=params).construct()
+    ds_np = lgb.Dataset(X_np, label=y, feature_name=sliced.column_names, params=params).construct()
+    p_a = tmp_path / "arrow.bin"
+    p_n = tmp_path / "np.bin"
+    ds_arrow.save_binary(p_a)
+    ds_np.save_binary(p_n)
+    assert p_a.read_bytes() == p_n.read_bytes()
