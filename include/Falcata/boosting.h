@@ -350,6 +350,31 @@ class FALCATA_EXPORT Boosting {
                                           const PredictRange& range) const = 0;
 
   /*!
+  * \brief Predict a batch of dense rows (each pointer has at least MaxFeatureIdx() + 1 doubles)
+  *        over an explicit iteration range. Default implementation falls back to row-by-row calls.
+  */
+  virtual void PredictDenseBatchInRange(const double* const* rows, int num_rows, double* output,
+                                        bool is_raw_score, const PredictionEarlyStopInstance* early_stop,
+                                        const PredictRange& range) const {
+    const int num_out = NumPredictOneRow(range.start_iteration, range.num_iteration, false, false);
+    for (int r = 0; r < num_rows; ++r) {
+      double* out_row = output + static_cast<size_t>(r) * static_cast<size_t>(num_out);
+      if (is_raw_score) {
+        PredictRawInRange(rows[r], out_row, early_stop, range);
+      } else {
+        PredictInRange(rows[r], out_row, early_stop, range);
+      }
+    }
+  }
+
+  /*!
+  * \brief Whether dense float64 rows need kZeroThreshold sanitization (0 < |v| <= kZeroThreshold -> 0.0)
+  *        to guarantee bit-identical output. True conservatively by default; false when every split in the
+  *        forest is a numerical threshold with |threshold| > kZeroThreshold.
+  */
+  virtual bool NeedsZeroThresholdSanitize() const { return true; }
+
+  /*!
   * \brief What a predictor that evaluates the trees itself (the CUDA predictor) needs: the trees of an iteration
   *        range in the order PredictRawInRange adds them, and how they map to outputs
   */

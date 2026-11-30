@@ -593,6 +593,7 @@ void GBDT::RefitTree(const int* tree_leaf_prediction, const size_t nrow, const s
       models_[model_index].reset(new_tree);
     }
   }
+  InvalidateFlatForest();
 }
 
 /* If the custom "average" is implemented it will be used in place of the label average (if enabled)
@@ -764,6 +765,7 @@ bool GBDT::TrainOneIter(const score_t* gradients, const score_t* hessians) {
     CheckLeafOutputsAreFinite(new_tree.get(), iter_, cur_tree_id);
     models_.push_back(std::move(new_tree));
   }
+  InvalidateFlatForest();
 
   if (!should_continue) {
     Log::Warning("Stopped training because there are no more leaves that meet the split requirements");
@@ -825,6 +827,7 @@ bool GBDT::VectorTrainOneIter() {
   }
   CheckLeafOutputsAreFinite(new_tree.get(), iter_, 0);
   models_.push_back(std::move(new_tree));
+  InvalidateFlatForest();
 
   if (!should_continue) {
     Log::Warning("Stopped training because there are no more leaves that meet the split requirements");
@@ -856,6 +859,7 @@ void GBDT::RollbackOneIter() {
   for (int cur_tree_id = 0; cur_tree_id < num_tree_per_iteration_; ++cur_tree_id) {
     models_.pop_back();
   }
+  InvalidateFlatForest();
   --iter_;
 }
 
@@ -874,6 +878,7 @@ bool GBDT::EvalAndCheckEarlyStopping() {
     for (int i = 0; i < early_stopping_round_ * num_tree_per_iteration_; ++i) {
       models_.pop_back();
     }
+    InvalidateFlatForest();
   }
   return is_met_early_stopping;
 }

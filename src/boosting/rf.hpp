@@ -285,6 +285,7 @@ class RF : public GBDT {
       // add model
       models_.push_back(std::move(new_tree));
     }
+    InvalidateFlatForest();
     ++iter_;
     return false;
   }
@@ -312,6 +313,7 @@ class RF : public GBDT {
     for (int cur_tree_id = 0; cur_tree_id < num_tree_per_iteration_; ++cur_tree_id) {
       models_.pop_back();
     }
+    InvalidateFlatForest();
     --iter_;
   }
 
@@ -625,6 +627,7 @@ class RF : public GBDT {
       }
       models_.push_back(std::move(new_tree));
     }
+    InvalidateFlatForest();
     ++iter_;
     if (iter_ >= config_->num_iterations && forest_rounds_.empty()) {
       ReleaseForestSlots();  // the planned rounds are trained

@@ -63,6 +63,7 @@ class Predictor {
     // prediction on the booster, so a later or concurrent prediction with another range would change this one
     range_ = boosting->ResolvePredictRange(start_iteration, num_iteration, predict_contrib);
     boosting_ = boosting;
+    is_raw_score_ = is_raw_score;
     num_pred_one_row_ = boosting_->NumPredictOneRow(start_iteration,
         num_iteration, predict_leaf_index, predict_contrib);
     num_feature_ = boosting_->MaxFeatureIdx() + 1;
@@ -141,6 +142,19 @@ class Predictor {
 
   inline const PredictSparseFunction& GetPredictSparseFunction() const {
     return predict_sparse_fun_;
+  }
+
+  /*!
+  * \brief Thread-safe cache-blocked batch prediction for normal/raw_score dense rows.
+  */
+  inline void PredictDenseBatch(const double* const* rows, int num_rows, double* output) const {
+    boosting_->PredictDenseBatchInRange(rows, num_rows, output, is_raw_score_, &early_stop_, range_);
+  }
+
+  inline int num_feature() const { return num_feature_; }
+  inline int num_pred_one_row() const { return num_pred_one_row_; }
+  inline bool needs_zero_threshold_sanitize() const {
+    return boosting_->NeedsZeroThresholdSanitize();
   }
 
   /*!
@@ -369,6 +383,7 @@ class Predictor {
   PredictFunction predict_fun_;
   PredictSparseFunction predict_sparse_fun_;
   PredictionEarlyStopInstance early_stop_;
+  bool is_raw_score_ = false;
   int num_feature_;
   int num_pred_one_row_;
   std::vector<std::vector<double, Common::AlignmentAllocator<double, kAlignedSize>>> predict_buf_;
