@@ -198,6 +198,8 @@ class CUDAColumnData {
 
   int gpu_device_id() const { return gpu_device_id_; }
 
+  data_size_t num_data() const { return num_data_; }
+
   int num_columns() const { return num_columns_; }
 
   /*! \brief Whether the published pointer table can serve reads of this column.

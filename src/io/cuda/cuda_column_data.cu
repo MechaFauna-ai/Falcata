@@ -95,18 +95,17 @@ void CUDAColumnData::LaunchCopySubrowKernel(uint8_t* const* in_cuda_data_by_colu
 namespace {
 
 template <typename BIN_TYPE>
-__global__ void TransposePartitionKernel(
+__device__ __forceinline__ void LoadColumnTileToShared(
     uint8_t* const* __restrict__ d_col_ptrs,
     const uint8_t* __restrict__ d_col_bit_types,
     const data_size_t num_data,
     const int col_start,
     const int width,
-    BIN_TYPE* __restrict__ out_partition) {
-  __shared__ BIN_TYPE smem[32][33];
-  const data_size_t tile_r = static_cast<data_size_t>(blockIdx.x) * 32;
-  const int tile_c = static_cast<int>(blockIdx.y) * 32;
-  const int tx = static_cast<int>(threadIdx.x);
-  const int ty = static_cast<int>(threadIdx.y);
+    const data_size_t tile_r,
+    const int tile_c,
+    const int tx,
+    const int ty,
+    BIN_TYPE (&smem)[32][33]) {
   const data_size_t r_read = tile_r + tx;
   if (r_read < num_data) {
     #pragma unroll
@@ -131,6 +130,24 @@ __global__ void TransposePartitionKernel(
       }
     }
   }
+}
+
+template <typename BIN_TYPE>
+__global__ void TransposePartitionKernel(
+    uint8_t* const* __restrict__ d_col_ptrs,
+    const uint8_t* __restrict__ d_col_bit_types,
+    const data_size_t num_data,
+    const int col_start,
+    const int width,
+    BIN_TYPE* __restrict__ out_partition) {
+  // 33-element stride avoids 32-way shared-memory bank conflicts for uint32_t (harmless for uint8_t/uint16_t).
+  __shared__ BIN_TYPE smem[32][33];
+  const data_size_t tile_r = static_cast<data_size_t>(blockIdx.x) * 32;
+  const int tile_c = static_cast<int>(blockIdx.y) * 32;
+  const int tx = static_cast<int>(threadIdx.x);
+  const int ty = static_cast<int>(threadIdx.y);
+  LoadColumnTileToShared<BIN_TYPE>(
+      d_col_ptrs, d_col_bit_types, num_data, col_start, width, tile_r, tile_c, tx, ty, smem);
   __syncthreads();
   const int c_write = tile_c + tx;
   if (c_write < width) {
@@ -154,35 +171,14 @@ __global__ void TransposePartitionPacked4BitKernel(
     const int width,
     const int packed_width,
     uint8_t* __restrict__ out_partition) {
+  // 33-element stride matches TransposePartitionKernel (harmless for uint8_t).
   __shared__ uint8_t smem[32][33];
   const data_size_t tile_r = static_cast<data_size_t>(blockIdx.x) * 32;
   const int tile_c = static_cast<int>(blockIdx.y) * 32;
   const int tx = static_cast<int>(threadIdx.x);
   const int ty = static_cast<int>(threadIdx.y);
-  const data_size_t r_read = tile_r + tx;
-  if (r_read < num_data) {
-    #pragma unroll
-    for (int k = 0; k < 4; ++k) {
-      const int lc = ty + k * 8;
-      const int c = tile_c + lc;
-      if (c < width) {
-        const int gcol = col_start + c;
-        const uint8_t* ptr = d_col_ptrs[gcol];
-        const uint8_t bt = d_col_bit_types[gcol];
-        uint8_t val = 0;
-        if (bt == kNibbleColumnBitType) {
-          val = static_cast<uint8_t>((ptr[r_read >> 1] >> ((r_read & 1) << 2)) & 0xf);
-        } else if (bt == 8) {
-          val = ptr[r_read];
-        } else if (bt == 16) {
-          val = static_cast<uint8_t>(reinterpret_cast<const uint16_t*>(ptr)[r_read]);
-        } else {
-          val = static_cast<uint8_t>(reinterpret_cast<const uint32_t*>(ptr)[r_read]);
-        }
-        smem[lc][tx] = val;
-      }
-    }
-  }
+  LoadColumnTileToShared<uint8_t>(
+      d_col_ptrs, d_col_bit_types, num_data, col_start, width, tile_r, tile_c, tx, ty, smem);
   __syncthreads();
   if (tx < 16) {
     const int c_even = tile_c + (tx << 1);

@@ -180,6 +180,7 @@ bool CUDAColumnData::TryInitDenseColumnBatches(const std::vector<const void*>& c
   } res;
 
   if (cudaStreamCreateWithFlags(&res.stream, cudaStreamNonBlocking) != cudaSuccess) {
+    (void)cudaGetLastError();
     res.stream = nullptr;
     return false;
   }
@@ -187,6 +188,7 @@ bool CUDAColumnData::TryInitDenseColumnBatches(const std::vector<const void*>& c
   if (res.num_bufs > 0) {
     for (int b = 0; b < res.num_bufs; ++b) {
       if (cudaEventCreateWithFlags(&res.events[b], cudaEventDisableTiming) != cudaSuccess) {
+        (void)cudaGetLastError();
         res.events[b] = nullptr;
         return false;
       }
@@ -237,7 +239,6 @@ bool CUDAColumnData::TryInitDenseColumnBatches(const std::vector<const void*>& c
         for (int c = start; c < finish; ++c) {
           uint8_t* dst = stage_buf + (offsets[c] - base);
           std::memcpy(dst, column_data[c], column_bytes[c]);
-          std::memset(dst + column_bytes[c], 0, offsets[c + 1] - offsets[c] - column_bytes[c]);
         }
       });
       CUDASUCCESS_OR_FATAL(cudaMemcpyAsync(
