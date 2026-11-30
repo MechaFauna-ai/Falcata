@@ -287,9 +287,9 @@ class ArrowChunkedArray {
         }
         StructChunk::Column col;
         col.data = child->buffers[1];
-        col.validity = (child->null_count == 0 || child->buffers[0] == nullptr)
-                           ? nullptr
-                           : static_cast<const uint8_t*>(child->buffers[0]);
+        // Match Visitor::is_valid(): treat a column as non-null iff its validity bitmap is absent,
+        // avoiding divergence from Dataset-from-Arrow on producers with stale null_count == 0.
+        col.validity = static_cast<const uint8_t*>(child->buffers[0]);
         col.offset = child->offset + chunk->offset;
         sc.columns[static_cast<size_t>(j)] = col;
       }

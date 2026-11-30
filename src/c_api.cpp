@@ -180,6 +180,42 @@ static inline void FillArrowColumnTile(enum ArrowType col_type,
       Log::Fatal("Unsupported Arrow type: %s", ArrowTypeString(col_type));
   }
 }
+
+static inline double ReadArrowCell(enum ArrowType col_type,
+                                   const ArrowChunkedArray::StructChunk::Column& col,
+                                   int64_t local_row) {
+  const int64_t idx = col.offset + local_row;
+  if (col.validity != nullptr && !ArrowBitGet(col.validity, idx)) {
+    return std::numeric_limits<double>::quiet_NaN();
+  }
+  switch (col_type) {
+    case NANOARROW_TYPE_DOUBLE:
+      return static_cast<const double*>(col.data)[idx];
+    case NANOARROW_TYPE_FLOAT:
+      return static_cast<double>(static_cast<const float*>(col.data)[idx]);
+    case NANOARROW_TYPE_INT8:
+      return static_cast<double>(static_cast<const int8_t*>(col.data)[idx]);
+    case NANOARROW_TYPE_INT16:
+      return static_cast<double>(static_cast<const int16_t*>(col.data)[idx]);
+    case NANOARROW_TYPE_INT32:
+      return static_cast<double>(static_cast<const int32_t*>(col.data)[idx]);
+    case NANOARROW_TYPE_INT64:
+      return static_cast<double>(static_cast<const int64_t*>(col.data)[idx]);
+    case NANOARROW_TYPE_UINT8:
+      return static_cast<double>(static_cast<const uint8_t*>(col.data)[idx]);
+    case NANOARROW_TYPE_UINT16:
+      return static_cast<double>(static_cast<const uint16_t*>(col.data)[idx]);
+    case NANOARROW_TYPE_UINT32:
+      return static_cast<double>(static_cast<const uint32_t*>(col.data)[idx]);
+    case NANOARROW_TYPE_UINT64:
+      return static_cast<double>(static_cast<const uint64_t*>(col.data)[idx]);
+    case NANOARROW_TYPE_BOOL:
+      return ArrowBitGet(static_cast<const uint8_t*>(col.data), idx) ? 1.0 : 0.0;
+    default:
+      Log::Fatal("Unsupported Arrow type: %s", ArrowTypeString(col_type));
+      return 0.0;
+  }
+}
 #endif  // LGB_R_BUILD
 
 // Single row predictor to abstract away caching logic
@@ -882,57 +918,108 @@ class Booster {
     }
     const int num_feature = predictor->num_feature();
     const int copy_cols = std::min<int>(ncol, num_feature);
-    const size_t row_bytes = std::max<size_t>(1, static_cast<size_t>(num_feature)) * sizeof(double);
-    const int32_t tile_rows = std::max<int32_t>(
-        1, std::min<int32_t>(64, static_cast<int32_t>((256u * 1024u) / row_bytes)));
+    const int n_threads = OMP_NUM_THREADS();
 
-    struct TileTask {
-      int chunk_idx;
-      int64_t local_start;
-      int32_t count;
-      int64_t global_row;
-    };
-    std::vector<TileTask> tasks;
-    tasks.reserve(static_cast<size_t>(total_rows / tile_rows + static_cast<int32_t>(chunks.size()) + 1));
-    for (int ci = 0; ci < static_cast<int>(chunks.size()); ++ci) {
-      const auto& sc = chunks[static_cast<size_t>(ci)];
-      for (int64_t lo = 0; lo < sc.length; lo += tile_rows) {
-        const int32_t cnt = static_cast<int32_t>(std::min<int64_t>(tile_rows, sc.length - lo));
-        tasks.push_back(TileTask{ci, lo, cnt, sc.row_offset + lo});
+    // Preserve Predictor's sparse-map memory bound when shape checks are disabled and a very wide
+    // (>100K-feature) model receives a narrow Arrow table (<1% of features).
+    if (num_feature > 100000 && static_cast<size_t>(ncol) < static_cast<size_t>(0.01 * num_feature) &&
+        predict_type != C_API_PREDICT_CONTRIB) {
+      auto pred_fun = predictor->GetPredictFunction();
+      for (const auto& sc : chunks) {
+        const int64_t chunk_len = sc.length;
+        const int chunk_threads = static_cast<int>(std::min<int64_t>(n_threads, chunk_len));
+        if (chunk_len <= 1 || chunk_threads <= 1) {
+          std::vector<std::pair<int, double>> one_row;
+          one_row.reserve(static_cast<size_t>(copy_cols));
+          for (int64_t r = 0; r < chunk_len; ++r) {
+            one_row.clear();
+            for (int j = 0; j < copy_cols; ++j) {
+              one_row.emplace_back(j, ReadArrowCell(col_types[static_cast<size_t>(j)],
+                                                    sc.columns[static_cast<size_t>(j)], r));
+            }
+            pred_fun(one_row,
+                     out_result + static_cast<size_t>(sc.row_offset + r) * static_cast<size_t>(num_pred_in_one_row));
+          }
+        } else {
+          OMP_INIT_EX();
+          #pragma omp parallel num_threads(chunk_threads)
+          {
+            std::vector<std::pair<int, double>> one_row;
+            #pragma omp for schedule(static)
+            for (int64_t r = 0; r < chunk_len; ++r) {
+              OMP_LOOP_EX_BEGIN();
+              one_row.clear();
+              one_row.reserve(static_cast<size_t>(copy_cols));
+              for (int j = 0; j < copy_cols; ++j) {
+                one_row.emplace_back(j, ReadArrowCell(col_types[static_cast<size_t>(j)],
+                                                      sc.columns[static_cast<size_t>(j)], r));
+              }
+              pred_fun(one_row,
+                       out_result + static_cast<size_t>(sc.row_offset + r) * static_cast<size_t>(num_pred_in_one_row));
+              OMP_LOOP_EX_END();
+            }
+          }
+          OMP_THROW_EX();
+        }
       }
+      *out_len = num_pred_in_one_row * static_cast<int64_t>(total_rows);
+      return;
     }
 
-    auto run_tile = [&](const TileTask& task, std::vector<double>* tile_buf) {
-      const auto& sc = chunks[static_cast<size_t>(task.chunk_idx)];
+    const size_t row_bytes = std::max<size_t>(1, static_cast<size_t>(num_feature)) * sizeof(double);
+    int32_t tile_rows = std::max<int32_t>(
+        1, std::min<int32_t>(64, static_cast<int32_t>((256u * 1024u) / row_bytes)));
+    if (n_threads > 1 && static_cast<int64_t>(total_rows) < static_cast<int64_t>(tile_rows) * n_threads) {
+      tile_rows = std::max<int32_t>(
+          1, static_cast<int32_t>((static_cast<int64_t>(total_rows) + n_threads - 1) / n_threads));
+    }
+
+    // O(num_chunks) prefix sum of tile counts (avoids materializing O(nrow) task descriptors).
+    std::vector<int64_t> chunk_tile_offsets(chunks.size() + 1, 0);
+    for (size_t ci = 0; ci < chunks.size(); ++ci) {
+      const int64_t n_tiles = (chunks[ci].length + tile_rows - 1) / tile_rows;
+      chunk_tile_offsets[ci + 1] = chunk_tile_offsets[ci] + n_tiles;
+    }
+    const int64_t num_tasks = chunk_tile_offsets.back();
+    const size_t tile_buf_elems = static_cast<size_t>(tile_rows) * static_cast<size_t>(num_feature);
+
+    auto run_task = [&](int64_t ti, std::vector<double>* tile_buf) {
+      if (tile_buf->empty()) {
+        tile_buf->assign(tile_buf_elems, 0.0);
+      }
+      auto it = std::upper_bound(chunk_tile_offsets.begin(), chunk_tile_offsets.end(), ti);
+      const size_t ci = static_cast<size_t>(std::distance(chunk_tile_offsets.begin(), it) - 1);
+      const auto& sc = chunks[ci];
+      const int64_t local_start = (ti - chunk_tile_offsets[ci]) * tile_rows;
+      const int32_t count = static_cast<int32_t>(std::min<int64_t>(tile_rows, sc.length - local_start));
+      const int64_t global_row = sc.row_offset + local_start;
       double* buf = tile_buf->data();
       for (int j = 0; j < copy_cols; ++j) {
         FillArrowColumnTile(col_types[static_cast<size_t>(j)], sc.columns[static_cast<size_t>(j)],
-                            task.local_start, task.count, num_feature, j, buf);
+                            local_start, count, num_feature, j, buf);
       }
-      for (int32_t r = 0; r < task.count; ++r) {
+      for (int32_t r = 0; r < count; ++r) {
         predictor->PredictDenseRow(
             buf + static_cast<size_t>(r) * static_cast<size_t>(num_feature),
-            out_result + static_cast<size_t>(task.global_row + r) * static_cast<size_t>(num_pred_in_one_row));
+            out_result + static_cast<size_t>(global_row + r) * static_cast<size_t>(num_pred_in_one_row));
       }
     };
 
-    const int n_threads = OMP_NUM_THREADS();
-    const int64_t num_tasks = static_cast<int64_t>(tasks.size());
-    const size_t tile_buf_elems = static_cast<size_t>(tile_rows) * static_cast<size_t>(num_feature);
-    if (num_tasks <= 1 || n_threads <= 1) {
-      std::vector<double> tile_buf(tile_buf_elems, 0.0);
+    const int active_threads = static_cast<int>(std::min<int64_t>(n_threads, num_tasks));
+    if (num_tasks <= 1 || active_threads <= 1) {
+      std::vector<double> tile_buf;
       for (int64_t ti = 0; ti < num_tasks; ++ti) {
-        run_tile(tasks[static_cast<size_t>(ti)], &tile_buf);
+        run_task(ti, &tile_buf);
       }
     } else {
       OMP_INIT_EX();
-      #pragma omp parallel num_threads(n_threads)
+      #pragma omp parallel num_threads(active_threads)
       {
-        std::vector<double> tile_buf(tile_buf_elems, 0.0);
+        std::vector<double> tile_buf;
         #pragma omp for schedule(static)
         for (int64_t ti = 0; ti < num_tasks; ++ti) {
           OMP_LOOP_EX_BEGIN();
-          run_tile(tasks[static_cast<size_t>(ti)], &tile_buf);
+          run_task(ti, &tile_buf);
           OMP_LOOP_EX_END();
         }
       }

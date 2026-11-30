@@ -530,8 +530,7 @@ def test_dataset_with_reference_rejects_extra_arrow_columns(rng):
     assert valid.feature_num_bin(0) == expected.feature_num_bin(0)
 
 
-def test_predict_arrow_direct_columnar_edge_cases():
-    rng = np.random.default_rng(99)
+def test_predict_arrow_direct_columnar_edge_cases(rng):
     n_train = 256
     X_train = rng.normal(size=(n_train, 11))
     y_train = (X_train[:, 0] - 0.3 * X_train[:, 1] + rng.normal(scale=0.2, size=n_train) > 0).astype(np.int32)
@@ -540,25 +539,38 @@ def test_predict_arrow_direct_columnar_edge_cases():
         lgb.Dataset(X_train, y_train),
         num_boost_round=10,
     )
+    y_mc = rng.integers(0, 3, size=n_train).astype(np.int32)
+    bst_mc = lgb.train(
+        {"objective": "multiclass", "num_class": 3, "num_leaves": 15, "verbose": -1, "num_threads": 2, "seed": 12},
+        lgb.Dataset(X_train, y_mc),
+        num_boost_round=6,
+    )
 
-    # Multi-chunk table with empty chunks, nulls, mixed numeric+bool types (all 11 supported Arrow types),
-    # and non-zero slice offsets.
     n = 150
     all_types = [
-        pa.int8(), pa.int16(), pa.int32(), pa.int64(),
-        pa.uint8(), pa.uint16(), pa.uint32(), pa.uint64(),
-        pa.float32(), pa.float64(), pa.bool_(),
+        pa.int8(),
+        pa.int16(),
+        pa.int32(),
+        pa.int64(),
+        pa.uint8(),
+        pa.uint16(),
+        pa.uint32(),
+        pa.uint64(),
+        pa.float32(),
+        pa.float64(),
+        pa.bool_(),
     ]
+
     def _make_chunk(nrows, seed):
         r = np.random.default_rng(seed)
         cols = []
-        for j, tp in enumerate(all_types):
+        for tp in all_types:
             if nrows == 0:
                 cols.append(pa.array([], type=tp))
                 continue
             mask = r.random(nrows) < 0.1
             if tp == pa.bool_():
-                vals = (r.integers(0, 2, size=nrows) == 1)
+                vals = r.integers(0, 2, size=nrows) == 1
             elif pa.types.is_floating(tp):
                 vals = r.normal(size=nrows)
             else:
@@ -567,7 +579,9 @@ def test_predict_arrow_direct_columnar_edge_cases():
         return pa.table(cols, names=[f"c{j}" for j in range(11)])
 
     def _table_to_f64(t):
-        return np.column_stack([t.column(j).cast(pa.float64()).to_numpy(zero_copy_only=False) for j in range(t.num_columns)])
+        return np.column_stack(
+            [t.column(j).cast(pa.float64()).to_numpy(zero_copy_only=False) for j in range(t.num_columns)]
+        )
 
     tbl = pa.concat_tables([_make_chunk(0, 1), _make_chunk(53, 2), _make_chunk(0, 3), _make_chunk(97, 4)])
     assert len(tbl) == n
@@ -581,9 +595,14 @@ def test_predict_arrow_direct_columnar_edge_cases():
             {"pred_early_stop": True, "pred_early_stop_freq": 3, "pred_early_stop_margin": 0.5},
         ]:
             np_assert_array_equal(bst.predict(t, **kwargs), bst.predict(arr_ref, **kwargs), strict=True)
+        np_assert_array_equal(
+            bst_mc.predict(t, pred_contrib=True), bst_mc.predict(arr_ref, pred_contrib=True), strict=True
+        )
 
     # Fewer and extra columns with predict_disable_shape_check=True
     short_tbl = tbl.select([f"c{j}" for j in range(6)])
+    with pytest.raises(lgb.basic.FalcataError, match="number of features in data"):
+        bst.predict(short_tbl)
     np_assert_array_equal(
         bst.predict(short_tbl, predict_disable_shape_check=True),
         bst.predict(_table_to_f64(short_tbl), predict_disable_shape_check=True),
@@ -595,6 +614,11 @@ def test_predict_arrow_direct_columnar_edge_cases():
         bst.predict(_table_to_f64(wide_tbl), predict_disable_shape_check=True),
         strict=True,
     )
+
+    # Unsupported Arrow column type must fail cleanly
+    bad_tbl = tbl.set_column(0, "c0", pa.array([f"s{i}" for i in range(n)], type=pa.string()))
+    with pytest.raises(lgb.basic.FalcataError, match="Unsupported Arrow type"):
+        bst.predict(bad_tbl)
 
     # 0-row Arrow table
     empty_tbl = _make_chunk(0, 5)
