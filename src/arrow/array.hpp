@@ -234,6 +234,8 @@ class ArrowChunkedArray {
         : type_(type), schema_(schema), chunks_(std::move(chunks)), slices_(std::move(slices)) {}
 
    public:
+    enum ArrowType type() const { return type_; }
+    const std::vector<const struct ArrowArray*>& chunks() const { return chunks_; }
     explicit View(std::vector<View> views) {
       if (views.empty()) {
         Log::Fatal("Cannot concatenate an empty list of Arrow views");

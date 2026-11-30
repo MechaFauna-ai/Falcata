@@ -565,3 +565,48 @@ def test_arrow_direct_multichunk_sliced_nulls_and_lut_parity(tmp_path, linear_tr
     ds_arrow.save_binary(p_a)
     ds_np.save_binary(p_n)
     assert p_a.read_bytes() == p_n.read_bytes()
+
+
+def test_arrow_short_wide_group_parallel_efb_and_reference(tmp_path):
+    rng = np.random.default_rng(77)
+    # 120 rows < 4 * 64, 32 columns >= 4 -> exercises group-parallel branch + LUT-disabled path
+    # plus mutually exclusive sparse one-hot columns (EFB bundling + SparseBin) and 16/32/64-bit ints.
+    n = 120
+    cols = {}
+    mask = rng.random(n) < 0.1
+    # 12 mutually exclusive sparse one-hot features -> EFB bundles
+    for k in range(12):
+        arr = np.where((np.arange(n) % 12) == k, np.float32(1 + (k % 3)), np.float32(0.0))
+        cols[f"oh{k}"] = pa.array(arr)
+    # Sparse conflicting pair + multi-type columns with nulls
+    cols["i8"] = pa.array(rng.integers(-50, 50, size=n, dtype=np.int8), mask=mask)
+    cols["u8"] = pa.array(rng.integers(0, 100, size=n, dtype=np.uint8), mask=mask)
+    cols["b0"] = pa.array(rng.integers(0, 2, size=n).astype(bool), mask=mask)
+    cols["i16"] = pa.array(rng.integers(-1000, 1000, size=n, dtype=np.int16), mask=mask)
+    cols["i32"] = pa.array(rng.integers(-100000, 100000, size=n, dtype=np.int32), mask=mask)
+    cols["i64"] = pa.array(rng.integers(-1000000, 1000000, size=n, dtype=np.int64), mask=mask)
+    cols["u16"] = pa.array(rng.integers(0, 1000, size=n, dtype=np.uint16), mask=mask)
+    cols["u32"] = pa.array(rng.integers(0, 100000, size=n, dtype=np.uint32), mask=mask)
+    cols["u64"] = pa.array(rng.integers(0, 1000000, size=n, dtype=np.uint64), mask=mask)
+    for k in range(11):
+        cols[f"d{k}"] = pa.array(rng.standard_normal(n).astype(np.float32))
+    tbl = pa.table(cols)
+    X_np = np.column_stack([col.to_numpy(zero_copy_only=False).astype(np.float64) for col in tbl.columns])
+    y = rng.standard_normal(n).astype(np.float32)
+    params = {"verbosity": -1, "num_threads": 4, "min_data_in_bin": 1}
+    ds_a = lgb.Dataset(tbl, label=y, params=params).construct()
+    ds_n = lgb.Dataset(X_np, label=y, feature_name=tbl.column_names, params=params).construct()
+    pa_bin = tmp_path / "sw_a.bin"
+    pn_bin = tmp_path / "sw_n.bin"
+    ds_a.save_binary(pa_bin)
+    ds_n.save_binary(pn_bin)
+    assert pa_bin.read_bytes() == pn_bin.read_bytes()
+
+    # Reference (validation) dataset path
+    va = lgb.Dataset(tbl, label=y, reference=ds_a, params=params).construct()
+    vn = lgb.Dataset(X_np, label=y, reference=ds_n, params=params).construct()
+    va_bin = tmp_path / "val_a.bin"
+    vn_bin = tmp_path / "val_n.bin"
+    va.save_binary(va_bin)
+    vn.save_binary(vn_bin)
+    assert va_bin.read_bytes() == vn_bin.read_bytes()

@@ -876,14 +876,18 @@ def _data_from_pandas(
         # category indices fit exactly in IEEE-754 float32 (<= 2^24) so a single
         # categorical column does not upcast an otherwise float32 DataFrame to
         # float64 via replace({-1: np.nan}).
+        cat_arrays = {}
         for col in cat_cols:
             cat_accessor = data[col].cat
             codes = cat_accessor.codes.to_numpy()
             out_dtype = np.float32 if len(cat_accessor.categories) <= (1 << 24) else np.float64
             arr = codes.astype(out_dtype, copy=True)
-            if len(codes) > 0 and codes.min() < 0:
-                arr[codes < 0] = np.nan
-            data[col] = arr
+            if len(codes) > 0:
+                neg_mask = codes < 0
+                if neg_mask.any():
+                    arr[neg_mask] = np.nan
+            cat_arrays[col] = arr
+        data[cat_cols] = pd_DataFrame(cat_arrays, index=data.index)
 
     # use cat cols from DataFrame
     if categorical_feature == "auto":

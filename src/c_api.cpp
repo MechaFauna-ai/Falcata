@@ -3385,6 +3385,8 @@ void DatasetCreateFromArrowChunkedArray(ArrowChunkedArray& chunked_array,
           }
           const struct ArrowArray* arr = chunks[c];
           const uint8_t* validity = static_cast<const uint8_t*>(arr->buffers[0]);
+          // Per the Arrow C Data Interface spec, null_count == 0 guarantees no nulls
+          // (unknown null counts are encoded as -1, which conservatively checks validity).
           const bool has_nulls = (validity != nullptr && arr->null_count != 0);
           const int64_t bit_off = arr->offset;
           if constexpr (std::is_same_v<ArrowT, bool>) {
@@ -3466,6 +3468,7 @@ void DatasetCreateFromArrowChunkedArray(ArrowChunkedArray& chunked_array,
   std::vector<Dataset::ColumnPushHandle> col_handles(num_fields);
   std::vector<std::vector<uint32_t>> col_lut(num_fields);
   std::vector<uint32_t> col_nan_bin(num_fields, Falcata::Bin::kSkipBin);
+  std::vector<std::vector<int64_t>> col_chunk_offsets(num_fields);
   std::vector<int> active_cols;
   active_cols.reserve(num_fields);
   const double kNaN = std::numeric_limits<double>::quiet_NaN();
@@ -3475,6 +3478,13 @@ void DatasetCreateFromArrowChunkedArray(ArrowChunkedArray& chunked_array,
     if (col_handles[j].target != nullptr) {
       active_cols.push_back(static_cast<int>(j));
       col_nan_bin[j] = col_handles[j].EncodeValue(kNaN);
+      const auto& chunks = field_views[j].chunks();
+      auto& offs = col_chunk_offsets[j];
+      offs.reserve(chunks.size() + 1);
+      offs.push_back(0);
+      for (const auto* arr : chunks) {
+        offs.push_back(offs.back() + arr->length);
+      }
     }
   }
   if (!active_cols.empty() && num_rows > 0) {
@@ -3518,13 +3528,12 @@ void DatasetCreateFromArrowChunkedArray(ArrowChunkedArray& chunked_array,
       const auto& handle = col_handles[j];
       const uint32_t* lut = col_lut[j].empty() ? nullptr : col_lut[j].data();
       const uint32_t nan_bin = col_nan_bin[j];
+      const auto& chunks = field_views[j].chunks();
+      const auto& offsets = col_chunk_offsets[j];
       constexpr data_size_t kBlock = 512;
       uint32_t bins[kBlock];
-      field_views[j].visit<double>([&](auto&& visitor) {
-        using VisitorT = typename std::decay<decltype(visitor)>::type;
-        using ArrowT = typename VisitorT::arrow_type;
-        const auto& chunks = visitor.chunks();
-        const auto& offsets = visitor.chunk_offsets();
+      auto run_typed = [&](auto tag) {
+        using ArrowT = decltype(tag);
         size_t c = 0;
         if (chunks.size() > 1 && r0 > 0) {
           auto it = std::upper_bound(offsets.begin(), offsets.end(), static_cast<int64_t>(r0));
@@ -3537,6 +3546,8 @@ void DatasetCreateFromArrowChunkedArray(ArrowChunkedArray& chunked_array,
           const data_size_t seg_end = std::min<data_size_t>(r1, static_cast<data_size_t>(c_end));
           const struct ArrowArray* arr = chunks[c];
           const uint8_t* validity = static_cast<const uint8_t*>(arr->buffers[0]);
+          // Per the Arrow C Data Interface spec, null_count == 0 guarantees no nulls
+          // (unknown null counts are encoded as -1, which conservatively checks validity).
           const bool has_nulls = (validity != nullptr && arr->null_count != 0);
           const int64_t bit_off = arr->offset;
           while (cur < seg_end) {
@@ -3610,14 +3621,15 @@ void DatasetCreateFromArrowChunkedArray(ArrowChunkedArray& chunked_array,
               }
               if (handle.raw_data != nullptr) {
                 float* raw = handle.raw_data + cur;
+                // Cast via double to match PushOneValue's ArrowT->double->float rounding for 64-bit ints.
                 if (!has_nulls) {
                   for (data_size_t k = 0; k < cnt; ++k) {
-                    raw[k] = static_cast<float>(ptr[k]);
+                    raw[k] = static_cast<float>(static_cast<double>(ptr[k]));
                   }
                 } else {
                   for (data_size_t k = 0; k < cnt; ++k) {
                     raw[k] = ArrowBitGet(validity, bit_off + local0 + k)
-                                 ? static_cast<float>(ptr[k])
+                                 ? static_cast<float>(static_cast<double>(ptr[k]))
                                  : static_cast<float>(kNaN);
                   }
                 }
@@ -3628,7 +3640,22 @@ void DatasetCreateFromArrowChunkedArray(ArrowChunkedArray& chunked_array,
           }
           ++c;
         }
-      });
+      };
+      switch (field_views[j].type()) {
+        case NANOARROW_TYPE_INT8:    run_typed(int8_t{}); break;
+        case NANOARROW_TYPE_INT16:   run_typed(int16_t{}); break;
+        case NANOARROW_TYPE_INT32:   run_typed(int32_t{}); break;
+        case NANOARROW_TYPE_INT64:   run_typed(int64_t{}); break;
+        case NANOARROW_TYPE_UINT8:   run_typed(uint8_t{}); break;
+        case NANOARROW_TYPE_UINT16:  run_typed(uint16_t{}); break;
+        case NANOARROW_TYPE_UINT32:  run_typed(uint32_t{}); break;
+        case NANOARROW_TYPE_UINT64:  run_typed(uint64_t{}); break;
+        case NANOARROW_TYPE_FLOAT:   run_typed(float{}); break;
+        case NANOARROW_TYPE_DOUBLE:  run_typed(double{}); break;
+        case NANOARROW_TYPE_BOOL:    run_typed(bool{}); break;
+        default:
+          Log::Fatal("Unsupported Arrow type: %s", ArrowTypeString(field_views[j].type()));
+      }
     };
 
     const int num_threads = OMP_NUM_THREADS();

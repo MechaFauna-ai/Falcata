@@ -757,6 +757,12 @@ class Dataset {
                                           double missing_sentinel);
   #endif  // USE_CUDA
 
+  /*!
+   * \brief Precomputed per-column target and bin-encoding metadata for block-wise
+   *        pushes (e.g. direct Arrow ingestion). Must stay in sync with
+   *        FeatureGroup::EncodeBinForPush / PushData. Obtain before FinishLoad()
+   *        and after ResizeRaw(); raw_data is invalidated by any subsequent resize.
+   */
   struct ColumnPushHandle {
     Bin* target = nullptr;
     const BinMapper* mapper = nullptr;
@@ -771,6 +777,11 @@ class Dataset {
     }
   };
 
+  /*!
+   * \brief Return the ColumnPushHandle for raw input column \p col, or an empty
+   *        handle (target == nullptr) if loading is finished or the column is
+   *        out of range / ignored.
+   */
   inline ColumnPushHandle GetColumnPushHandle(int col) {
     ColumnPushHandle h;
     if (is_finish_load_ || col < 0 || col >= num_total_features_) {
