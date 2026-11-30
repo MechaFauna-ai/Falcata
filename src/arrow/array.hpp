@@ -214,6 +214,90 @@ class ArrowChunkedArray {
     return View(type_, schema_.get(), std::move(chunk_ptrs));
   }
 
+  /**
+   * @brief Direct column-buffer descriptors for a non-empty struct chunk.
+   *
+   * Lets columnar consumers (such as batch prediction) iterate contiguous Arrow buffers per
+   * chunk without per-cell std::function indirection or chunk binary search.
+   */
+  struct StructChunk {
+    struct Column {
+      const void* data = nullptr;
+      const uint8_t* validity = nullptr;
+      int64_t offset = 0;
+    };
+    int64_t length = 0;
+    int64_t row_offset = 0;
+    std::vector<Column> columns;
+  };
+
+  /**
+   * @brief Validate a struct chunked array and extract direct per-chunk column descriptors.
+   *        Enforces the same schema, child-count, slice-bound, and supported-type checks as
+   *        View::field() + View::visit().
+   */
+  void ExtractStructChunks(std::vector<enum ArrowType>* out_types,
+                           std::vector<StructChunk>* out_chunks) const {
+    if (!is_struct()) {
+      Log::Fatal("Expected struct type for array, got %s", ArrowTypeString(type_));
+    }
+    const int64_t n_fields = schema_.get()->n_children;
+    out_types->resize(static_cast<size_t>(n_fields));
+    for (int64_t j = 0; j < n_fields; ++j) {
+      const enum ArrowType col_type = MakeSchemaView(schema_.get()->children[j]).type;
+      switch (col_type) {
+        case NANOARROW_TYPE_INT8:
+        case NANOARROW_TYPE_INT16:
+        case NANOARROW_TYPE_INT32:
+        case NANOARROW_TYPE_INT64:
+        case NANOARROW_TYPE_UINT8:
+        case NANOARROW_TYPE_UINT16:
+        case NANOARROW_TYPE_UINT32:
+        case NANOARROW_TYPE_UINT64:
+        case NANOARROW_TYPE_FLOAT:
+        case NANOARROW_TYPE_DOUBLE:
+        case NANOARROW_TYPE_BOOL:
+          (*out_types)[static_cast<size_t>(j)] = col_type;
+          break;
+        default:
+          Log::Fatal("Unsupported Arrow type: %s", ArrowTypeString(col_type));
+      }
+    }
+
+    out_chunks->clear();
+    out_chunks->reserve(chunks_.size());
+    int64_t running_row = 0;
+    for (const auto& chunk_uptr : chunks_) {
+      const struct ArrowArray* chunk = chunk_uptr.get();
+      if (chunk->length == 0) continue;
+      if (chunk->n_children < n_fields) {
+        Log::Fatal("Arrow chunk has %s children, fewer than its schema's %s",
+                   std::to_string(chunk->n_children).c_str(), std::to_string(n_fields).c_str());
+      }
+      StructChunk sc;
+      sc.length = chunk->length;
+      sc.row_offset = running_row;
+      sc.columns.resize(static_cast<size_t>(n_fields));
+      for (int64_t j = 0; j < n_fields; ++j) {
+        const struct ArrowArray* child = chunk->children[j];
+        if (chunk->offset < 0 || chunk->length < 0 || child->length < chunk->offset + chunk->length) {
+          Log::Fatal("Arrow struct child %s has length %s, shorter than its parent's offset %s plus length %s",
+                     std::to_string(j).c_str(), std::to_string(child->length).c_str(),
+                     std::to_string(chunk->offset).c_str(), std::to_string(chunk->length).c_str());
+        }
+        StructChunk::Column col;
+        col.data = child->buffers[1];
+        col.validity = (child->null_count == 0 || child->buffers[0] == nullptr)
+                           ? nullptr
+                           : static_cast<const uint8_t*>(child->buffers[0]);
+        col.offset = child->offset + chunk->offset;
+        sc.columns[static_cast<size_t>(j)] = col;
+      }
+      running_row += chunk->length;
+      out_chunks->push_back(std::move(sc));
+    }
+  }
+
   /* ------------------------------------------------------------------------------------------- */
   /*                                             VIEW                                            */
   /* ------------------------------------------------------------------------------------------- */
