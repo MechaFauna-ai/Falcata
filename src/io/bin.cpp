@@ -29,17 +29,129 @@ namespace {
 
 // below this many values std::stable_sort is as fast as the radix passes
 constexpr int kRadixSortMinValues = 512;
+// max elements retained per thread_local scratch buffer across FindBin calls
+// (worst-case ~32 MB/thread if a thread touches sorted + 32-bit + 64-bit buffers)
+constexpr size_t kMaxRetainedScratch = size_t{1} << 20;
 
-// Sorts n NaN-free doubles ascending with an LSD radix sort over their
-// order-preserving 64-bit keys (positives with the sign bit set, negatives
-// with every bit flipped), one byte per pass, skipping the bytes all keys
-// share. Distinct bit patterns of NaN-free values never compare equal except
-// +0.0 and -0.0, so without zeros the ascending order is unique and this
-// writes exactly what std::stable_sort would. Returns false, leaving the
-// values untouched, when a zero of either sign is present.
+// Unified integer counting range covering int8, uint8, int16, and uint16 values.
+constexpr int kIntCountMin = -32768;
+constexpr int kIntCountMax = 65535;
+constexpr size_t kIntCountRange = static_cast<size_t>(kIntCountMax - kIntCountMin + 1);
+
+// Releases oversized thread_local scratch vectors on every exit path (normal return,
+// early fallback, or exception) so one-off huge samples do not stay pinned per thread.
+template <typename T>
+struct ScratchCapGuard {
+  std::vector<T>* vec;
+  ~ScratchCapGuard() {
+    if (vec->capacity() > kMaxRetainedScratch) {
+      std::vector<T>().swap(*vec);
+    }
+  }
+};
+
+// Returns true iff NaN-free double `v` is losslessly representable as IEEE-754 float32
+// without triggering UB from finite-double-to-float overflow.
+inline bool TryExactFloat32(double v, float* out) {
+  static constexpr double kFltMax = static_cast<double>(std::numeric_limits<float>::max());
+  if (std::isfinite(v) && std::fabs(v) > kFltMax) {
+    return false;
+  }
+  const float f = static_cast<float>(v);
+  if (static_cast<double>(f) != v) {
+    return false;
+  }
+  *out = f;
+  return true;
+}
+
+// Sorts n NaN-free doubles ascending with an LSD radix sort over order-preserving
+// integer keys, skipping bytes all keys share. Uses 32-bit float keys (half the
+// bandwidth, at most 4 passes) whenever every value round-trips losslessly through
+// IEEE-754 float32 (all float32/float16/int8/uint8/int16/uint16 inputs), falling
+// back to 64-bit double keys otherwise. Reuses thread_local scratch buffers across
+// features. Returns false, leaving values untouched, if any +-0.0 is present.
 bool RadixSortNonZero(double* values, int n) {
-  std::vector<uint64_t> keys(n);
-  std::vector<uint64_t> buffer(n);
+  const size_t un = static_cast<size_t>(n);
+
+  // Fast path: 32-bit float keys when all values are exactly float32-representable.
+  // Quick probe on values[0] avoids touching 32-bit scratch on true float64 columns.
+  float probe_f = 0.0f;
+  bool all_f32 = TryExactFloat32(values[0], &probe_f);
+  if (all_f32) {
+    thread_local std::vector<uint32_t> tl_keys32;
+    thread_local std::vector<uint32_t> tl_buf32;
+    ScratchCapGuard<uint32_t> keys32_guard{&tl_keys32};
+    ScratchCapGuard<uint32_t> buf32_guard{&tl_buf32};
+    if (tl_keys32.size() < un) {
+      tl_keys32.resize(un);
+    }
+    size_t count32[4][256];
+    std::memset(count32, 0, sizeof(count32));
+    for (int i = 0; i < n; ++i) {
+      uint64_t bits;
+      std::memcpy(&bits, values + i, sizeof(bits));
+      if ((bits << 1) == 0) {
+        return false;
+      }
+      float f = 0.0f;
+      if (!TryExactFloat32(values[i], &f)) {
+        all_f32 = false;
+        break;
+      }
+      uint32_t fb;
+      std::memcpy(&fb, &f, sizeof(fb));
+      const uint32_t key = (fb >> 31) ? ~fb : (fb | uint32_t{0x80000000u});
+      tl_keys32[i] = key;
+      ++count32[0][key & 255u];
+      ++count32[1][(key >> 8) & 255u];
+      ++count32[2][(key >> 16) & 255u];
+      ++count32[3][(key >> 24) & 255u];
+    }
+    if (all_f32) {
+      if (tl_buf32.size() < un) {
+        tl_buf32.resize(un);
+      }
+      uint32_t* src = tl_keys32.data();
+      uint32_t* dst = tl_buf32.data();
+      for (int pass = 0; pass < 4; ++pass) {
+        const int shift = 8 * pass;
+        if (count32[pass][(src[0] >> shift) & 255u] == un) {
+          continue;
+        }
+        size_t offset[256];
+        size_t sum = 0;
+        for (int b = 0; b < 256; ++b) {
+          offset[b] = sum;
+          sum += count32[pass][b];
+        }
+        for (int i = 0; i < n; ++i) {
+          dst[offset[(src[i] >> shift) & 255u]++] = src[i];
+        }
+        std::swap(src, dst);
+      }
+      for (int i = 0; i < n; ++i) {
+        const uint32_t key = src[i];
+        const uint32_t fb = (key >> 31) ? (key & ~uint32_t{0x80000000u}) : ~key;
+        float f;
+        std::memcpy(&f, &fb, sizeof(f));
+        values[i] = static_cast<double>(f);
+      }
+      return true;
+    }
+  }
+
+  // General 64-bit IEEE-754 double radix sort.
+  thread_local std::vector<uint64_t> tl_keys64;
+  thread_local std::vector<uint64_t> tl_buf64;
+  ScratchCapGuard<uint64_t> keys64_guard{&tl_keys64};
+  ScratchCapGuard<uint64_t> buf64_guard{&tl_buf64};
+  if (tl_keys64.size() < un) {
+    tl_keys64.resize(un);
+  }
+  if (tl_buf64.size() < un) {
+    tl_buf64.resize(un);
+  }
   size_t count[8][256];
   std::memset(count, 0, sizeof(count));
   for (int i = 0; i < n; ++i) {
@@ -49,16 +161,16 @@ bool RadixSortNonZero(double* values, int n) {
       return false;
     }
     const uint64_t key = (bits >> 63) ? ~bits : (bits | (uint64_t{1} << 63));
-    keys[i] = key;
+    tl_keys64[i] = key;
     for (int pass = 0; pass < 8; ++pass) {
       ++count[pass][(key >> (8 * pass)) & 255];
     }
   }
-  uint64_t* src = keys.data();
-  uint64_t* dst = buffer.data();
+  uint64_t* src = tl_keys64.data();
+  uint64_t* dst = tl_buf64.data();
   for (int pass = 0; pass < 8; ++pass) {
     const int shift = 8 * pass;
-    if (count[pass][(src[0] >> shift) & 255] == static_cast<size_t>(n)) {
+    if (count[pass][(src[0] >> shift) & 255] == un) {
       continue;
     }
     size_t offset[256];
@@ -77,6 +189,133 @@ bool RadixSortNonZero(double* values, int n) {
     const uint64_t bits = (key >> 63) ? (key & ~(uint64_t{1} << 63)) : ~key;
     std::memcpy(values + i, &bits, sizeof(bits));
   }
+  return true;
+}
+
+// Single-pass counting path for non-zero integer samples in [-32768, 65535]
+// (covers int8, uint8, int16, uint16, and discrete integer float columns).
+// Produces the exact same distinct_values and counts as sorting + deduplicating,
+// including inserting a (possibly zero-count) 0.0 between negative and positive
+// values. Returns false immediately on the first non-integer, zero, or out-of-range
+// value, always resetting any touched buckets via RAII.
+bool TryCountSmallIntDistinct(const double* sample_values, int num_sample_values,
+                              size_t total_sample_cnt, bool use_missing, bool zero_as_missing,
+                              MissingType* missing_type_out, int* na_cnt_out,
+                              std::vector<double>* distinct_values, std::vector<int>* counts) {
+  if (num_sample_values < kRadixSortMinValues) {
+    return false;
+  }
+  // Quick probe on first non-NaN value before allocating thread-local histogram.
+  for (int i = 0; i < num_sample_values; ++i) {
+    const double v = sample_values[i];
+    if (std::isnan(v)) {
+      continue;
+    }
+    if (!(v >= static_cast<double>(kIntCountMin) && v <= static_cast<double>(kIntCountMax))) {
+      return false;
+    }
+    const int iv = static_cast<int>(v);
+    if (iv == 0 || static_cast<double>(iv) != v) {
+      return false;
+    }
+    break;
+  }
+  thread_local std::vector<int> tl_int_counts;
+  if (tl_int_counts.empty()) {
+    tl_int_counts.assign(kIntCountRange, 0);
+  }
+  int* hist = tl_int_counts.data();
+  int min_iv = kIntCountMax + 1;
+  int max_iv = kIntCountMin - 1;
+  struct ClearGuard {
+    int* hist;
+    int* min_iv;
+    int* max_iv;
+    ~ClearGuard() {
+      if (*min_iv <= *max_iv) {
+        std::memset(hist + (*min_iv - kIntCountMin), 0,
+                    static_cast<size_t>(*max_iv - *min_iv + 1) * sizeof(int));
+      }
+    }
+  } guard{hist, &min_iv, &max_iv};
+
+  int non_na_cnt = 0;
+  for (int i = 0; i < num_sample_values; ++i) {
+    const double v = sample_values[i];
+    if (std::isnan(v)) {
+      continue;
+    }
+    if (v >= static_cast<double>(kIntCountMin) && v <= static_cast<double>(kIntCountMax)) {
+      const int iv = static_cast<int>(v);
+      if (iv != 0 && static_cast<double>(iv) == v) {
+        ++hist[iv - kIntCountMin];
+        if (iv < min_iv) min_iv = iv;
+        if (iv > max_iv) max_iv = iv;
+        ++non_na_cnt;
+        continue;
+      }
+    }
+    return false;
+  }
+
+  int na_cnt = 0;
+  if (!use_missing) {
+    *missing_type_out = MissingType::None;
+  } else if (zero_as_missing) {
+    *missing_type_out = MissingType::Zero;
+  } else if (non_na_cnt == num_sample_values) {
+    *missing_type_out = MissingType::None;
+  } else {
+    *missing_type_out = MissingType::NaN;
+    na_cnt = num_sample_values - non_na_cnt;
+  }
+  *na_cnt_out = na_cnt;
+
+  const int zero_cnt = static_cast<int>(total_sample_cnt - non_na_cnt - na_cnt);
+  distinct_values->clear();
+  counts->clear();
+  if (non_na_cnt == 0) {
+    distinct_values->push_back(0.0f);
+    counts->push_back(zero_cnt);
+    return true;
+  }
+  if (min_iv > 0 && zero_cnt > 0) {
+    distinct_values->push_back(0.0f);
+    counts->push_back(zero_cnt);
+  }
+  if (min_iv < 0) {
+    const int neg_hi = std::min(max_iv, -1);
+    for (int iv = min_iv; iv <= neg_hi; ++iv) {
+      const int c = hist[iv - kIntCountMin];
+      if (c > 0) {
+        distinct_values->push_back(static_cast<double>(iv));
+        counts->push_back(c);
+        hist[iv - kIntCountMin] = 0;
+      }
+    }
+  }
+  if (min_iv < 0 && max_iv > 0) {
+    distinct_values->push_back(0.0f);
+    counts->push_back(zero_cnt);
+  }
+  if (max_iv > 0) {
+    const int pos_lo = std::max(min_iv, 1);
+    for (int iv = pos_lo; iv <= max_iv; ++iv) {
+      const int c = hist[iv - kIntCountMin];
+      if (c > 0) {
+        distinct_values->push_back(static_cast<double>(iv));
+        counts->push_back(c);
+        hist[iv - kIntCountMin] = 0;
+      }
+    }
+  }
+  if (max_iv < 0 && zero_cnt > 0) {
+    distinct_values->push_back(0.0f);
+    counts->push_back(zero_cnt);
+  }
+  // All touched buckets were cleared in-loop above.
+  min_iv = kIntCountMax + 1;
+  max_iv = kIntCountMin - 1;
   return true;
 }
 
@@ -418,80 +657,90 @@ void BinMapper::FindBin(const double* sample_values, int num_sample_values, size
     total_sample_cnt = static_cast<size_t>(num_sample_values);
   }
   int na_cnt = 0;
-  int non_na_cnt = 0;
-  // The caller's values stay as they are: feature bundling later pairs
-  // values[j] with the sample row id of entry j (the most-frequent-bin masks),
-  // so compacting and sorting them in place, as FindBin once did, handed it
-  // the bins of other rows (rows of bundled columns then landed in the wrong
-  // bin wherever the zero bin is not the most frequent one).
-  std::vector<double> sorted_values;
-  sorted_values.reserve(static_cast<size_t>(std::max(num_sample_values, 0)));
-  for (int i = 0; i < num_sample_values; ++i) {
-    if (!std::isnan(sample_values[i])) {
-      sorted_values.push_back(sample_values[i]);
-      ++non_na_cnt;
-    }
-  }
-  if (!use_missing) {
-    missing_type_ = MissingType::None;
-  } else if (zero_as_missing) {
-    missing_type_ = MissingType::Zero;
-  } else {
-    if (non_na_cnt == num_sample_values) {
-      missing_type_ = MissingType::None;
-    } else {
-      missing_type_ = MissingType::NaN;
-      na_cnt = num_sample_values - non_na_cnt;
-    }
-  }
-  num_sample_values = non_na_cnt;
-  double* values = sorted_values.data();
-
   bin_type_ = bin_type;
   default_bin_ = 0;
   most_freq_bin_ = 0;  // a trivial feature keeps it, and is still serialized
-  int zero_cnt = static_cast<int>(total_sample_cnt - num_sample_values - na_cnt);
   // find distinct_values first
   std::vector<double> distinct_values;
   std::vector<int> counts;  // count of data points for each distinct feature value.
 
-  // the samplers count zeros instead of collecting them, so the radix sort
-  // nearly always applies; either sort leaves the same array
-  if (num_sample_values < kRadixSortMinValues ||
-      !RadixSortNonZero(values, num_sample_values)) {
-    std::stable_sort(values, values + num_sample_values);
-  }
-
-  // push zero in the front
-  if (num_sample_values == 0 || (values[0] > 0.0f && zero_cnt > 0)) {
-    distinct_values.push_back(0.0f);
-    counts.push_back(zero_cnt);
-  }
-
-  if (num_sample_values > 0) {
-    distinct_values.push_back(values[0]);
-    counts.push_back(1);
-  }
-
-  for (int i = 1; i < num_sample_values; ++i) {
-    if (!Common::CheckDoubleEqualOrdered(values[i - 1], values[i])) {
-      if (values[i - 1] < 0.0f && values[i] > 0.0f) {
-        distinct_values.push_back(0.0f);
-        counts.push_back(zero_cnt);
-      }
-      distinct_values.push_back(values[i]);
-      counts.push_back(1);
-    } else {
-      // use the large value
-      distinct_values.back() = values[i];
-      ++counts.back();
+  if (!TryCountSmallIntDistinct(sample_values, num_sample_values, total_sample_cnt,
+                                use_missing, zero_as_missing, &missing_type_, &na_cnt,
+                                &distinct_values, &counts)) {
+    int non_na_cnt = 0;
+    // The caller's values stay as they are: feature bundling later pairs
+    // values[j] with the sample row id of entry j (the most-frequent-bin masks),
+    // so compacting and sorting them in place, as FindBin once did, handed it
+    // the bins of other rows (rows of bundled columns then landed in the wrong
+    // bin wherever the zero bin is not the most frequent one).
+    thread_local std::vector<double> tl_sorted_values;
+    ScratchCapGuard<double> sorted_guard{&tl_sorted_values};
+    tl_sorted_values.clear();
+    const size_t reserve_n = static_cast<size_t>(std::max(num_sample_values, 0));
+    if (tl_sorted_values.capacity() < reserve_n) {
+      tl_sorted_values.reserve(reserve_n);
     }
-  }
+    for (int i = 0; i < num_sample_values; ++i) {
+      if (!std::isnan(sample_values[i])) {
+        tl_sorted_values.push_back(sample_values[i]);
+        ++non_na_cnt;
+      }
+    }
+    if (!use_missing) {
+      missing_type_ = MissingType::None;
+    } else if (zero_as_missing) {
+      missing_type_ = MissingType::Zero;
+    } else {
+      if (non_na_cnt == num_sample_values) {
+        missing_type_ = MissingType::None;
+      } else {
+        missing_type_ = MissingType::NaN;
+        na_cnt = num_sample_values - non_na_cnt;
+      }
+    }
+    num_sample_values = non_na_cnt;
+    double* values = tl_sorted_values.data();
 
-  // push zero in the back
-  if (num_sample_values > 0 && values[num_sample_values - 1] < 0.0f && zero_cnt > 0) {
-    distinct_values.push_back(0.0f);
-    counts.push_back(zero_cnt);
+    int zero_cnt = static_cast<int>(total_sample_cnt - num_sample_values - na_cnt);
+
+    // the samplers count zeros instead of collecting them, so the radix sort
+    // nearly always applies; either sort leaves the same array
+    if (num_sample_values < kRadixSortMinValues ||
+        !RadixSortNonZero(values, num_sample_values)) {
+      std::stable_sort(values, values + num_sample_values);
+    }
+
+    // push zero in the front
+    if (num_sample_values == 0 || (values[0] > 0.0f && zero_cnt > 0)) {
+      distinct_values.push_back(0.0f);
+      counts.push_back(zero_cnt);
+    }
+
+    if (num_sample_values > 0) {
+      distinct_values.push_back(values[0]);
+      counts.push_back(1);
+    }
+
+    for (int i = 1; i < num_sample_values; ++i) {
+      if (!Common::CheckDoubleEqualOrdered(values[i - 1], values[i])) {
+        if (values[i - 1] < 0.0f && values[i] > 0.0f) {
+          distinct_values.push_back(0.0f);
+          counts.push_back(zero_cnt);
+        }
+        distinct_values.push_back(values[i]);
+        counts.push_back(1);
+      } else {
+        // use the large value
+        distinct_values.back() = values[i];
+        ++counts.back();
+      }
+    }
+
+    // push zero in the back
+    if (num_sample_values > 0 && values[num_sample_values - 1] < 0.0f && zero_cnt > 0) {
+      distinct_values.push_back(0.0f);
+      counts.push_back(zero_cnt);
+    }
   }
   min_val_ = distinct_values.front();
   max_val_ = distinct_values.back();
