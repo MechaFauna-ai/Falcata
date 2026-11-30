@@ -124,7 +124,7 @@ void CUDASingleGPUTreeLearner::LaunchVectorLevelPlaneFanOutKernel(const int num_
   const int num_slots = num_pairs * 2 * vec_num_targets_;
   const int num_threads_per_block = 128;
   const int num_blocks = (num_slots + num_threads_per_block - 1) / num_threads_per_block;
-  VectorLevelPlaneFanOutKernel<<<num_blocks, num_threads_per_block>>>(
+  VectorLevelPlaneFanOutKernel<<<num_blocks, num_threads_per_block, 0, cuda_histogram_constructor_->hist_stream()>>>(
     hybrid_pair_slots_.RawDataReadOnly(),
     cuda_vec_fanout_infos_.RawDataReadOnly(),
     cuda_vec_fanout_left_leaves_.RawDataReadOnly(),
