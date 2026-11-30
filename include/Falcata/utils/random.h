@@ -143,7 +143,7 @@ class Random {
       for (int r = N - K; r < N; ++r) {
         int v = NextInt(0, r + 1);
         size_t pos = static_cast<size_t>(
-            (static_cast<uint32_t>(v) * 2654435761u) >> shift) & mask;
+            (static_cast<uint32_t>(v) * 2654435761u) >> shift);
         bool found = false;
         while (true) {
           const int cur = table[pos];
@@ -160,7 +160,7 @@ class Random {
         }
         if (found) {
           size_t rpos = static_cast<size_t>(
-              (static_cast<uint32_t>(r) * 2654435761u) >> shift) & mask;
+              (static_cast<uint32_t>(r) * 2654435761u) >> shift);
           while (table[rpos] != -1) {
             rpos = (rpos + 1) & mask;
           }

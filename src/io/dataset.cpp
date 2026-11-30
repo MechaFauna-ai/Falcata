@@ -584,6 +584,124 @@ bool BuildEffectiveRowSets(
   return true;
 }
 
+// Count-only Gate-1 certificate that no two used features can merge, allowing
+// FastFeatureBundling to skip BuildEffectiveRowSets and the pairwise bitmap
+// scan completely. Holds iff every pair (i, j) satisfies
+//   cnt[i] + cnt[j] > total_sample_cnt + kEFBMaxConflictCnt
+// (equivalently min1 + min2 > total_sample_cnt + kEFBMaxConflictCnt), and when
+// is_sparse, every feature has dense_rate >= 0.4. Runs in O(F) when every
+// feature has default_bin == most_freq_bin; non-default features evaluate
+// MostFreqMask in parallel with early cancellation.
+bool EFBNoBundlingPossibleByCounts(
+    const std::vector<std::unique_ptr<BinMapper>>& bin_mappers,
+    const EFBSampleView& sample, data_size_t total_sample_cnt,
+    const std::vector<int>& used_features, bool is_sparse) {
+  const int num_features = static_cast<int>(used_features.size());
+  if (num_features <= 1) {
+    return true;
+  }
+  if (total_sample_cnt <= 0) {
+    return false;
+  }
+  const int num_sample_col = sample.num_sample_col();
+  const int* num_per_col = sample.num_per_col();
+  const int64_t gate1_limit =
+      static_cast<int64_t>(total_sample_cnt) + kEFBMaxConflictCnt;
+  constexpr data_size_t kMaxCnt = std::numeric_limits<data_size_t>::max();
+  auto update_mins = [is_sparse, total_sample_cnt, gate1_limit](
+                         data_size_t c, data_size_t* m1, data_size_t* m2) -> bool {
+    if (is_sparse &&
+        static_cast<double>(c) / total_sample_cnt < 0.4) {
+      return false;
+    }
+    if (c < *m1) {
+      *m2 = *m1;
+      *m1 = c;
+    } else if (c < *m2) {
+      *m2 = c;
+    }
+    return *m2 == kMaxCnt || static_cast<int64_t>(*m1) + *m2 > gate1_limit;
+  };
+  data_size_t min1 = kMaxCnt;
+  data_size_t min2 = kMaxCnt;
+  std::vector<int> non_default_features;
+  for (int i = 0; i < num_features; ++i) {
+    const int fidx = used_features[i];
+    if (fidx >= num_sample_col) {
+      return false;
+    }
+    const BinMapper* mapper = bin_mappers[fidx].get();
+    if (mapper->GetDefaultBin() == mapper->GetMostFreqBin()) {
+      if (!update_mins(num_per_col[fidx], &min1, &min2)) {
+        return false;
+      }
+    } else {
+      non_default_features.push_back(fidx);
+    }
+  }
+  if (!non_default_features.empty()) {
+    const int num_nd = static_cast<int>(non_default_features.size());
+    const int num_threads = OMP_NUM_THREADS();
+    std::vector<data_size_t> t_min1(num_threads, kMaxCnt);
+    std::vector<data_size_t> t_min2(num_threads, kMaxCnt);
+    std::atomic<bool> failed(false);
+    const data_size_t base_min1 = min1;
+    OMP_INIT_EX();
+    #pragma omp parallel num_threads(num_threads) if (num_nd >= 2)
+    {
+      const int tid = omp_get_thread_num();
+      std::vector<uint64_t> mask_buf;
+      data_size_t lm1 = kMaxCnt;
+      data_size_t lm2 = kMaxCnt;
+      #pragma omp for schedule(dynamic)
+      for (int idx = 0; idx < num_nd; ++idx) {
+        OMP_LOOP_EX_BEGIN();
+        if (failed.load(std::memory_order_relaxed)) {
+          continue;
+        }
+        const int fidx = non_default_features[idx];
+        const int n = num_per_col[fidx];
+        const BinMapper* mapper = bin_mappers[fidx].get();
+        const uint64_t* most_freq = sample.MostFreqMask(fidx, *mapper, &mask_buf);
+        const size_t full_words = static_cast<size_t>(n) >> 6;
+        data_size_t mf_cnt = 0;
+        for (size_t w = 0; w < full_words; ++w) {
+          mf_cnt += PopCount64(most_freq[w]);
+        }
+        const int rem = n & 63;
+        if (rem != 0) {
+          mf_cnt += PopCount64(most_freq[full_words] & ((1ULL << rem) - 1));
+        }
+        data_size_t c = total_sample_cnt - mf_cnt;
+        if (c == 0) {
+          c = n;
+        }
+        if ((base_min1 != kMaxCnt &&
+             static_cast<int64_t>(base_min1) + c <= gate1_limit) ||
+            !update_mins(c, &lm1, &lm2)) {
+          failed.store(true, std::memory_order_relaxed);
+        }
+        OMP_LOOP_EX_END();
+      }
+      t_min1[tid] = lm1;
+      t_min2[tid] = lm2;
+    }
+    OMP_THROW_EX();
+    if (failed.load(std::memory_order_relaxed)) {
+      return false;
+    }
+    for (int t = 0; t < num_threads; ++t) {
+      if (t_min1[t] != kMaxCnt && !update_mins(t_min1[t], &min1, &min2)) {
+        return false;
+      }
+      if (t_min2[t] != kMaxCnt && !update_mins(t_min2[t], &min1, &min2)) {
+        return false;
+      }
+    }
+  }
+  return static_cast<int64_t>(min1) + min2 > gate1_limit;
+}
+
 // Cheap certificate (from the already-collected sample) that FindGroups would
 // put every used feature into its own group, i.e. EFB cannot bundle anything.
 // When it holds, the expensive conflict-count group search can be skipped
@@ -600,94 +718,6 @@ bool BuildEffectiveRowSets(
 // The max-bin-per-group gate on GPU only further restricts merges, so it can
 // be ignored conservatively. For the is_sparse second round we additionally
 // require every singleton's dense rate >= 0.4 so the round is a no-op.
-// Fast O(F) count-only certificate that Gate 1 alone blocks every pair of used
-// features (so BuildEffectiveRowSets and the pairwise bitmap check can be
-// skipped completely). Holds iff every pair (i, j) satisfies
-//   cnt[i] + cnt[j] > total_sample_cnt + kEFBMaxConflictCnt
-// (equivalently min1 + min2 > total_sample_cnt + kEFBMaxConflictCnt), and when
-// is_sparse, every feature has dense_rate >= 0.4.
-bool EFBNoBundlingPossibleByCounts(
-    const std::vector<std::unique_ptr<BinMapper>>& bin_mappers,
-    const EFBSampleView& sample, data_size_t total_sample_cnt,
-    const std::vector<int>& used_features, bool is_sparse) {
-  const int num_features = static_cast<int>(used_features.size());
-  if (num_features <= 1) {
-    return true;
-  }
-  if (total_sample_cnt <= 0) {
-    return false;
-  }
-  const int num_sample_col = sample.num_sample_col();
-  const int* num_per_col = sample.num_per_col();
-  const int64_t gate1_limit =
-      static_cast<int64_t>(total_sample_cnt) + kEFBMaxConflictCnt;
-  data_size_t min1 = std::numeric_limits<data_size_t>::max();
-  data_size_t min2 = std::numeric_limits<data_size_t>::max();
-  std::vector<int> non_default_features;
-  for (int i = 0; i < num_features; ++i) {
-    const int fidx = used_features[i];
-    if (fidx >= num_sample_col) {
-      return false;
-    }
-    const BinMapper* mapper = bin_mappers[fidx].get();
-    if (mapper->GetDefaultBin() == mapper->GetMostFreqBin()) {
-      const data_size_t c = num_per_col[fidx];
-      if (is_sparse &&
-          static_cast<double>(c) / total_sample_cnt < 0.4) {
-        return false;
-      }
-      if (c < min1) {
-        min2 = min1;
-        min1 = c;
-      } else if (c < min2) {
-        min2 = c;
-      }
-      if (min2 != std::numeric_limits<data_size_t>::max() &&
-          static_cast<int64_t>(min1) + min2 <= gate1_limit) {
-        return false;
-      }
-    } else {
-      non_default_features.push_back(fidx);
-    }
-  }
-  if (!non_default_features.empty()) {
-    std::vector<uint64_t> mask_buf;
-    for (int fidx : non_default_features) {
-      const int n = num_per_col[fidx];
-      const BinMapper* mapper = bin_mappers[fidx].get();
-      const uint64_t* most_freq = sample.MostFreqMask(fidx, *mapper, &mask_buf);
-      const size_t full_words = static_cast<size_t>(n) >> 6;
-      data_size_t mf_cnt = 0;
-      for (size_t w = 0; w < full_words; ++w) {
-        mf_cnt += PopCount64(most_freq[w]);
-      }
-      const int rem = n & 63;
-      if (rem != 0) {
-        mf_cnt += PopCount64(most_freq[full_words] & ((1ULL << rem) - 1));
-      }
-      data_size_t c = total_sample_cnt - mf_cnt;
-      if (c == 0) {
-        c = n;
-      }
-      if (is_sparse &&
-          static_cast<double>(c) / total_sample_cnt < 0.4) {
-        return false;
-      }
-      if (c < min1) {
-        min2 = min1;
-        min1 = c;
-      } else if (c < min2) {
-        min2 = c;
-      }
-      if (min2 != std::numeric_limits<data_size_t>::max() &&
-          static_cast<int64_t>(min1) + min2 <= gate1_limit) {
-        return false;
-      }
-    }
-  }
-  return static_cast<int64_t>(min1) + min2 > gate1_limit;
-}
-
 bool EFBNoBundlingPossible(const std::vector<uint64_t>& bitmaps,
                            const std::vector<data_size_t>& cnt,
                            data_size_t total_sample_cnt, bool is_sparse) {
