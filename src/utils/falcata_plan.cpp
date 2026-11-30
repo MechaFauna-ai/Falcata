@@ -45,6 +45,7 @@ bool* FalcataPlan::KeySlot(const std::string& key) {
   if (key == "split_packed_read") return &split_packed_read;
   if (key == "split_packed_read8") return &split_packed_read8;
   if (key == "split_packed_read8_cost") return &split_packed_read8_cost;
+  if (key == "orig_split_view") return &orig_split_view;
   if (key == "compact_dense_wide_skip") return &compact_dense_wide_skip;
   if (key == "one_sync") return &one_sync;
   if (key == "batch_reghist") return &batch_reghist;
