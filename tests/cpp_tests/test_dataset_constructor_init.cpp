@@ -98,16 +98,13 @@ TEST(Dataset, PushDenseFloatRowsAndMultiMatParity) {
     return out;
   };
 
-  // Independent reference built through PushOneRow. Uses CopyFeatureMapperFrom
-  // (preserving EFB bundles and bin_offsets_) when !has_raw(), and CreateValid
-  // (which initializes numeric_feature_map_) when has_raw().
+  // Independent reference built through PushOneRow. Uses CreateValid (which
+  // zero-initializes bins for PushOneRow and initializes numeric_feature_map_).
   auto build_push_one_row_ref = [&](const Falcata::Dataset* tmpl, const auto& src) {
     std::unique_ptr<Falcata::Dataset> ref(new Falcata::Dataset(nrow));
+    ref->CreateValid(tmpl);
     if (tmpl->has_raw()) {
-      ref->CreateValid(tmpl);
       ref->ResizeRaw(nrow);
-    } else {
-      ref->CopyFeatureMapperFrom(tmpl);
     }
     std::vector<double> row(ncol);
     for (int32_t r = 0; r < nrow; ++r) {
@@ -175,7 +172,7 @@ TEST(Dataset, PushDenseFloatRowsAndMultiMatParity) {
               0);
     const auto* ds_single = reinterpret_cast<const Falcata::Dataset*>(h_single.h);
     auto ref32 = build_push_one_row_ref(ds_single, f32_c);
-    check_equal(ds_single, ref32.get(), !ds_single->has_raw());
+    check_equal(ds_single, ref32.get(), false);
 
     auto f32_f = make_f_order(f32_c, 0, nrow);
     ASSERT_EQ(FLC_DatasetCreateFromMat(f32_f.data(), C_API_DTYPE_FLOAT32, nrow,
@@ -214,7 +211,7 @@ TEST(Dataset, PushDenseFloatRowsAndMultiMatParity) {
               0);
     const auto* ds64_c = reinterpret_cast<const Falcata::Dataset*>(h64_c.h);
     auto ref64 = build_push_one_row_ref(ds64_c, f64_c);
-    check_equal(ds64_c, ref64.get(), !ds64_c->has_raw());
+    check_equal(ds64_c, ref64.get(), false);
 
     ASSERT_EQ(FLC_DatasetCreateFromMat(f64_f.data(), C_API_DTYPE_FLOAT64, nrow,
                                        ncol, 0, params.c_str(), nullptr, &h64_f.h),

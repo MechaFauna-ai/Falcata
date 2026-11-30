@@ -2175,7 +2175,8 @@ int FLC_DatasetCreateFromMats(int32_t nmat,
       // Match GPUBinDenseRows: avoid running ~CUDADenseBinnerCtx (which calls
       // CUDASUCCESS_OR_FATAL) during stack unwinding on a sticky CUDA error.
       Falcata::CUDADenseBinnerCtx* binner = ret->GPUDenseBinnerBegin(
-          binner_dtype, ncol, /*host_input_possible=*/true, missing_sentinel);
+          binner_dtype, ncol, /*host_input_possible=*/true,
+          /*input_is_device=*/false, missing_sentinel);
       if (binner != nullptr) {
         data_size_t chunk_start = 0;
         for (int j = 0; j < nmat; ++j) {
