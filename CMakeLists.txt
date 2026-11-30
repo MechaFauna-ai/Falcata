@@ -48,6 +48,12 @@ else()
   set(FLC_USE_CCACHE_DEFAULT ON)
 endif()
 option(USE_CCACHE "Compile through ccache (4.8 or newer) when it is found" ${FLC_USE_CCACHE_DEFAULT})
+if(__BUILD_FOR_R)
+  set(FLC_USE_PCH_DEFAULT OFF)
+else()
+  set(FLC_USE_PCH_DEFAULT ON)
+endif()
+option(USE_PCH "Use precompiled headers for C++ test targets" ${FLC_USE_PCH_DEFAULT})
 
 # If using Visual Studio generators, always target v10.x of the Windows SDK.
 # Doing this avoids lookups that could fall back to very old versions, e.g. by finding
@@ -1269,7 +1275,50 @@ if(BUILD_CPP_TEST)
   # the CLI Application (src/main.cpp only adds main()), for tests of CLI tasks
   add_executable(testfalcata ${CPP_TEST_SOURCES} src/application/application.cpp)
   target_link_libraries(testfalcata PRIVATE falcata_objs falcata_capi_objs nanoarrow_static GTest::GTest)
+  if(USE_PCH AND NOT __BUILD_FOR_R)
+    # Detect whether ccache (and not sccache) is the effective CXX launcher,
+    # whether configured by CMake above or passed via CMAKE_CXX_COMPILER_LAUNCHER.
+    set(_flc_test_cxx_launcher "${CMAKE_CXX_COMPILER_LAUNCHER}")
+    if(NOT _flc_test_cxx_launcher AND DEFINED ENV{CMAKE_CXX_COMPILER_LAUNCHER})
+      set(_flc_test_cxx_launcher "$ENV{CMAKE_CXX_COMPILER_LAUNCHER}")
+    endif()
+    set(_flc_test_launcher_exe "")
+    if(_flc_test_cxx_launcher)
+      list(GET _flc_test_cxx_launcher 0 _flc_test_launcher_exe)
+    endif()
+    if(_flc_test_launcher_exe MATCHES "(^|[/\\\\])ccache(\\.exe)?$")
+      if(NOT "${_flc_test_cxx_launcher}" MATCHES "sloppiness=")
+        list(APPEND _flc_test_cxx_launcher "sloppiness=pch_defines,time_macros")
+      endif()
+      set_target_properties(testfalcata PROPERTIES CXX_COMPILER_LAUNCHER "${_flc_test_cxx_launcher}")
+      if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+        target_compile_options(testfalcata PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-fpch-preprocess>)
+      elseif(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+        target_compile_options(testfalcata PRIVATE "$<$<COMPILE_LANGUAGE:CXX>:SHELL:-Xclang -fno-pch-timestamp>")
+      endif()
+    endif()
+    target_precompile_headers(
+      testfalcata
+      PRIVATE
+        <algorithm>
+        <cmath>
+        <cstdint>
+        <cstring>
+        <limits>
+        <memory>
+        <string>
+        <unordered_map>
+        <utility>
+        <vector>
+        <Falcata/meta.h>
+        <Falcata/utils/log.h>
+        <Falcata/utils/common.h>
+        <gtest/gtest.h>
+    )
+  endif()
   if(USE_CUDA)
+    # Only tests that define/launch device code directly or include device-only headers remain .cu;
+    # CUDA unit tests that only call library entry points compile as plain .cpp to avoid nvcc/fatbin overhead.
     target_sources(
       testfalcata
       PRIVATE
@@ -1277,29 +1326,29 @@ if(BUILD_CPP_TEST)
         tests/cpp_tests/test_cuda_algorithms.cu
         tests/cpp_tests/test_cuda_prefix_sum_bounds.cu
         tests/cpp_tests/test_cuda_metadata.cu
-        tests/cpp_tests/test_cuda_copy_subrow.cu
-        tests/cpp_tests/test_cuda_device_level_budget.cu
-        tests/cpp_tests/test_cuda_gradient_discretizer.cu
-        tests/cpp_tests/test_cuda_selective_r3.cu
-        tests/cpp_tests/test_cuda_lambdarank_cpu_parity.cu
-        tests/cpp_tests/test_cuda_multiclass_convert.cu
+        tests/cpp_tests/test_cuda_copy_subrow.cpp
+        tests/cpp_tests/test_cuda_device_level_budget.cpp
+        tests/cpp_tests/test_cuda_gradient_discretizer.cpp
+        tests/cpp_tests/test_cuda_selective_r3.cpp
+        tests/cpp_tests/test_cuda_lambdarank_cpu_parity.cpp
+        tests/cpp_tests/test_cuda_multiclass_convert.cpp
         tests/cpp_tests/test_cuda_nonquant_fixed.cu
-        tests/cpp_tests/test_cuda_block_count.cu
+        tests/cpp_tests/test_cuda_block_count.cpp
         tests/cpp_tests/test_cuda_round_int.cu
-        tests/cpp_tests/test_cuda_tree_from_host.cu
-        tests/cpp_tests/test_cuda_vector_capacity.cu
-        tests/cpp_tests/test_cuda_hist_slab_size.cu
-        tests/cpp_tests/test_cuda_learner_destructors.cu
-        tests/cpp_tests/test_cuda_multi_target_index.cu
+        tests/cpp_tests/test_cuda_tree_from_host.cpp
+        tests/cpp_tests/test_cuda_vector_capacity.cpp
+        tests/cpp_tests/test_cuda_hist_slab_size.cpp
+        tests/cpp_tests/test_cuda_learner_destructors.cpp
+        tests/cpp_tests/test_cuda_multi_target_index.cpp
         tests/cpp_tests/test_cuda_prefix_sum_exclusive.cu
-        tests/cpp_tests/test_cuda_random_advance.cu
-        tests/cpp_tests/test_cuda_rank_xendcg_query_bounds.cu
+        tests/cpp_tests/test_cuda_random_advance.cpp
+        tests/cpp_tests/test_cuda_rank_xendcg_query_bounds.cpp
         tests/cpp_tests/test_cuda_shuffle_reduce.cu
         tests/cpp_tests/test_cuda_reduce_min_global.cu
-        tests/cpp_tests/test_cuda_binary_init_score.cu
-        tests/cpp_tests/test_cuda_row_data_partitions.cu
-        tests/cpp_tests/test_cuda_interleave_grad_hess.cu
-        tests/cpp_tests/test_cuda_split_packed_read8_cost.cu
+        tests/cpp_tests/test_cuda_binary_init_score.cpp
+        tests/cpp_tests/test_cuda_row_data_partitions.cpp
+        tests/cpp_tests/test_cuda_interleave_grad_hess.cpp
+        tests/cpp_tests/test_cuda_split_packed_read8_cost.cpp
     )
     set_target_properties(
       testfalcata
