@@ -648,12 +648,17 @@ __device__ __noinline__ void MulticlassSoftmaxWideExactFallback(
   }
 }
 
-// Zero-scratch reduced-FP64 multiclass softmax for num_class > 32 when score_t is float.
-// Uses the same SoftmaxLeanExpNeg (3 FP64 ops/exp) + reciprocal Newton step + settled-float
-// certification as GetGradientsKernel_MulticlassSoftmaxRegistersLean, recomputing exp in pass 3
-// to eliminate the O(num_data * num_class) double scratch buffer and its global R/W traffic.
-// Every output float is certified against the scaled N-class error bound; any uncertified row
-// falls back to MulticlassSoftmaxWideExactFallback, keeping outputs bit-identical.
+// Zero-scratch reduced-FP64 multiclass softmax for num_class <= kMaxSoftmaxWideLeanClasses when
+// score_t is float (serving 33..256 when softmax_registers is on, or <= 256 when off). Uses the
+// same SoftmaxLeanExpNeg (3 FP64 ops/exp) + reciprocal Newton step + Dekker FastTwoSum case (3) +
+// settled-float certification as GetGradientsKernel_MulticlassSoftmaxRegistersLean, recomputing
+// exp in pass 3 to eliminate the O(num_data * num_class) double scratch buffer and its global R/W
+// traffic. Error bound for N classes: exp error <= 1024 ulps, sum/reciprocal error <= (1024 + 2N)
+// ulps -> p/g error <= ~2048 + 2N ulps (margin 4096 + 4N) and h error <= ~3822 + 4N ulps (margin
+// 6144 + 4N). Capped at 256 classes so O(N^2) per-row fallback probability stays small; any
+// uncertified row falls back to MulticlassSoftmaxWideExactFallback, keeping outputs bit-identical.
+constexpr int kMaxSoftmaxWideLeanClasses = 256;
+
 template <bool USE_WEIGHT>
 __global__ void __launch_bounds__(kSoftmaxLeanBlockSize) GetGradientsKernel_MulticlassSoftmaxWideLean(
   const double* cuda_scores, const label_t* cuda_labels, const label_t* cuda_weights,
@@ -725,6 +730,7 @@ __global__ void __launch_bounds__(kSoftmaxLeanBlockSize) GetGradientsKernel_Mult
 
     float g_kmax_out = 0.0f;
     float h_kmax_out = 0.0f;
+    bool kmax_ok = true;
     if (s_other < 0x1.0p-55) {
       g_kmax_out = (label == kmax) ? 0.0f : (USE_WEIGHT ? static_cast<float>(weight) : 1.0f);
       h_kmax_out = 0.0f;
@@ -732,7 +738,7 @@ __global__ void __launch_bounds__(kSoftmaxLeanBlockSize) GetGradientsKernel_Mult
       const double qmax = s_other * inv_wsum;
       const float qmax_f = SoftmaxLeanApproxFloatRN(qmax);
       if (!(qmax_f > 0.0f)) {
-        ok = false;
+        kmax_ok = false;
       } else {
         const float qmax_cancel_margin = 1.25f * static_cast<float>(num_class) / qmax_f;
         const double g_val = (label == kmax) ? -qmax : inv_wsum;
@@ -743,9 +749,60 @@ __global__ void __launch_bounds__(kSoftmaxLeanBlockSize) GetGradientsKernel_Mult
         const float h_margin = base_h_margin + qmax_cancel_margin;
         if (!SoftmaxLeanSettledFloat(gw, g_margin, &g_kmax_out) ||
             !SoftmaxLeanSettledNonNegFloat(hw, h_margin, &h_kmax_out)) {
-          ok = false;
+          kmax_ok = false;
         }
       }
+    }
+    // Dekker FastTwoSum case (3): for confident rows (S_other in [2^-55, ~1e-5]) where kmax's
+    // cancellation margin fails, certify exact class-order wsum_ord == wsum_orig so only ONE
+    // FP64 division runs (zero libm exp() calls).
+    if (!kmax_ok && s_other < 0.25) {
+      const double min_d = USE_WEIGHT ? -650.0 : -700.0;
+      bool wsum_exact = true;
+      double acc = 0.0;
+      bool seen_kmax = false;
+      for (int k = 0; k < num_class; ++k) {
+        if (k == kmax) {
+          const double s = __dadd_rn(1.0, acc);
+          const double rem = __dsub_rn(acc, __dsub_rn(s, 1.0));
+          const double err = acc * 0x1.0p-41 + 0x1.0p-90;
+          if (!(fabs(rem) + err < 0x1.0p-53)) {
+            wsum_exact = false;
+            break;
+          }
+          acc = s;
+          seen_kmax = true;
+        } else {
+          const double d = cuda_scores[stride * k + data_index] - wmax;
+          const double ek = (d >= min_d) ? SoftmaxLeanExpNeg(d) : 0.0;
+          if (!seen_kmax) {
+            acc = __dadd_rn(acc, ek);
+          } else {
+            const double s = __dadd_rn(acc, ek);
+            const double rem = __dsub_rn(ek, __dsub_rn(s, acc));
+            const double err = ek * 0x1.0p-42 + 0x1.0p-90;
+            if (!(fabs(rem) + err < 0x1.0p-53)) {
+              wsum_exact = false;
+              break;
+            }
+            acc = s;
+          }
+        }
+      }
+      if (wsum_exact) {
+        const double pk = 1.0 / acc;
+        if (!USE_WEIGHT) {
+          g_kmax_out = static_cast<float>(label == kmax ? pk - 1.0f : pk);
+          h_kmax_out = static_cast<float>(factor * pk * (1.0f - pk));
+        } else {
+          g_kmax_out = static_cast<float>(label == kmax ? (pk - 1.0f) * weight : pk * weight);
+          h_kmax_out = static_cast<float>((factor * pk * (1.0f - pk)) * weight);
+        }
+        kmax_ok = true;
+      }
+    }
+    if (!kmax_ok) {
+      ok = false;
     }
 
     float g_label_out = 0.0f;
@@ -827,7 +884,8 @@ void CUDAMulticlassSoftmax::LaunchGetGradientsKernel(const double* scores, score
   const FalcataPlan& plan = FalcataPlan::Get();
   if (plan.softmax_registers) {
     // class capacities 8 / 16 (1024 threads) and 32 (256 threads, zero spills); the lean kernel runs 256-thread blocks
-    // at every capacity; wider class counts take the 2-pass scratch kernel
+    // at every capacity; wider counts up to kMaxSoftmaxWideLeanClasses use the zero-scratch wide lean kernel when
+    // softmax_fp64_lean is on, and larger counts take the 2-pass scratch kernel
     const bool lean = plan.softmax_fp64_lean;
     const bool launched = cuda_weights_ == nullptr ?
       (LaunchMulticlassSoftmaxRegisters<false, 8>(scores, cuda_labels_, cuda_weights_, factor_, num_class_,
@@ -847,7 +905,7 @@ void CUDAMulticlassSoftmax::LaunchGetGradientsKernel(const double* scores, score
     }
   }
   if constexpr (kSoftmaxLeanScoreIsFloat) {
-    if (plan.softmax_fp64_lean) {
+    if (plan.softmax_fp64_lean && num_class_ <= kMaxSoftmaxWideLeanClasses) {
       const int lean_blocks = CUDABlockCount(num_data_, kSoftmaxLeanBlockSize);
       if (cuda_weights_ == nullptr) {
         GetGradientsKernel_MulticlassSoftmaxWideLean<false><<<lean_blocks, kSoftmaxLeanBlockSize>>>(

@@ -2443,8 +2443,8 @@ __device__ __forceinline__ void EvalNumericalCandidateF64(
     const data_size_t acc_cnt, float* best_lo, bool* best_found,
     double* best_gain, uint32_t* best_threshold,
     double* best_local_grad, double* best_local_hess, data_size_t* best_local_cnt) {
-  if (sl_h < min_sum_hessian_in_leaf || lc < min_data_in_leaf ||
-      sr_h < min_sum_hessian_in_leaf || rc < min_data_in_leaf) {
+  if (!(sl_h >= min_sum_hessian_in_leaf && lc >= min_data_in_leaf &&
+        sr_h >= min_sum_hessian_in_leaf && rc >= min_data_in_leaf)) {
     return;
   }
   if (can_prune) {
@@ -2745,8 +2745,8 @@ void CUDABestSplitFinder::LaunchFindBestSplitsForLevelKernel(
   }
   // non-quantized L1 / path smoothing keep the per-pair search (BatchedLevelRefusal): only the plain variant exists
   CHECK(lambda_l1_ <= 0.0f && !use_smoothing_);
-  if (!has_categorical_feature_ && !FalcataFP32GainEnabled()) {
-    constexpr int kThreadFindBlockSize = 32;
+  if (FalcataPlan::Get().find_nonquant_thread && !has_categorical_feature_ && !FalcataFP32GainEnabled()) {
+    constexpr int kThreadFindBlockSize = WARPSIZE;
     if (nonquant_thread_min_blocks_ < 0) {
       int device = 0;
       CUDASUCCESS_OR_FATAL(cudaGetDevice(&device));
