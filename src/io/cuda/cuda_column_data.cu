@@ -9,6 +9,8 @@
 
 #include <Falcata/cuda/cuda_column_data.hpp>
 
+#include <vector>
+
 #define COPY_SUBROW_BLOCK_SIZE_COLUMN_DATA (1024)
 
 namespace Falcata {

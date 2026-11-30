@@ -7,6 +7,7 @@
 #include <Falcata/dataset.h>
 #include <Falcata/train_share_states.h>
 
+#include <algorithm>
 #include <cstring>
 #include <memory>
 #include <vector>
