@@ -73,6 +73,11 @@ __global__ void GetGradientsKernel_LambdarankNDCG(const double* cuda_scores, con
   __shared__ score_t shared_lambdas[MAX_ITEM_GREATER_THAN_1024 ? 2048 : 1024];
   __shared__ score_t shared_hessians[MAX_ITEM_GREATER_THAN_1024 ? 2048 : 1024];
   extern __shared__ double shared_label_gain[];
+  static_assert(
+      sizeof(score_t) > 4 ||
+      sizeof(shared_scores) + sizeof(shared_indices) + sizeof(shared_lambdas) +
+          sizeof(shared_hessians) + sizeof(double) + 1024 * sizeof(double) <= 49152,
+      "LambdaRank kernel static + max dynamic shared_label_gain must fit 48 KB");
   const double* label_gain_ptr = nullptr;
   if (num_rank_label > 0 && num_rank_label <= 1024) {
     for (uint32_t i = threadIdx.x; i < static_cast<uint32_t>(num_rank_label); i += blockDim.x) {
@@ -821,7 +826,7 @@ void CUDALambdarankNDCG::LaunchGetGradientsKernel(const double* score, score_t* 
     lambda_tables_, \
     gradients, hessians
 
-  // Cache label_gain in dynamic shared memory when it fits (<= 1024 entries = 8 KB);
+  // Cache label_gain in dynamic shared memory when it fits (<= 1024 entries, up to 8 KB);
   // larger label-gain tables are read directly from global memory.
   const size_t shared_label_gain_bytes =
       (num_rank_label > 0 && num_rank_label <= 1024) ? static_cast<size_t>(num_rank_label) * sizeof(double) : 0;
