@@ -793,6 +793,10 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
   std::vector<int> host_vec_fanout_left_leaves_;
   CUDAVector<const CUDASplitInfo*> cuda_vec_fanout_infos_;
   CUDAVector<int> cuda_vec_fanout_left_leaves_;
+  // Quantized vector-leaf batched level descriptors: T contiguous blocks of num_pairs descriptors,
+  // where plane t points smaller_struct/larger_struct at plane t of each pair's slab.
+  std::vector<CUDAHybridPairDescriptor> host_vec_plane_pair_descs_;
+  CUDAVector<CUDAHybridPairDescriptor> cuda_vec_plane_pair_descs_;
   // Per-target root sums (host copies of the per-plane InitValues readbacks).
   std::vector<double> vec_root_sum_gradients_;
   std::vector<double> vec_root_sum_hessians_;
@@ -821,6 +825,7 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
   // EnqueueLevelBestSplitSearch); plane_slab holds this level's plane structs.
   void EnqueueLevelHistogramsAndFindVector(const int num_pairs,
     const data_size_t max_num_data_in_smaller_leaf,
+    const bool any_bit_change_copy,
     CUDALeafSplitsStruct* plane_slab);
 
   // cuda_plan key forest_batched (EnableForestSlot, SetTreeCount, SetNextTreeSample)

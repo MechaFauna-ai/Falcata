@@ -388,6 +388,17 @@ class CUDAHistogramConstructor {
   cudaStream_t current_stream() const { return pipeline_streams_[active_pipeline_]; }
   const cudaEvent_t* construct_done_events() const { return construct_done_events_; }
   const cudaEvent_t* subtract_done_events() const { return subtract_done_events_; }
+  /*! \brief True when per-leaf histogram constructs can run concurrently across pipeline_streams_[0..3]
+   *  (requires no shared global-memory histogram scratch buffer and no large global det_slots slab that
+   *  would thrash L2 when 4 streams execute concurrently). */
+  bool CanPipelineVectorConstruct() const {
+    return cuda_row_data_->NumLargeBinPartition() == 0 && det_dense_dy_ <= 0;
+  }
+  /*! \brief Order pipeline_streams_[1..kNumHistPipelines-1] after work enqueued on pipeline_streams_[0]. */
+  void FanOutPipelinesFromPrimary();
+  /*! \brief Order pipeline_streams_[0] after pipeline_streams_[1..used_pipelines-1], reset active_pipeline_ to 0,
+   *  and record construct_done_events_[0] and subtract_done_events_[0] on pipeline_streams_[0]. */
+  void JoinPipelinesToPrimary(int used_pipelines);
   void ZeroHistForLeaf(int leaf_index);
 
   /*! \brief Selective grow-then-prune: zero the histogram slots freed by
@@ -1315,6 +1326,7 @@ class CUDAHistogramConstructor {
   cudaStream_t pipeline_streams_[kNumHistPipelines] = {};
   cudaEvent_t construct_done_events_[kNumHistPipelines] = {};
   cudaEvent_t subtract_done_events_[kNumHistPipelines] = {};
+  cudaEvent_t pipeline_fanout_event_ = nullptr;
   int active_pipeline_ = 0;
   /*! \brief indices of feature whose histograms need to be fixed */
   std::vector<int> need_fix_histogram_features_;

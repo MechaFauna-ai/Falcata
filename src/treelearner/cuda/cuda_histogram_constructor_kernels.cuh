@@ -1211,7 +1211,8 @@ __device__ __forceinline__ void ConstructHistogramDenseInner(
     static_cast<size_t>(partition_column_start) * num_data);
   const uint32_t partition_hist_start = column_hist_offsets_full[blockIdx.x];
   const uint32_t partition_hist_end = column_hist_offsets_full[blockIdx.x + 1];
-  const uint32_t num_items_in_partition = (partition_hist_end - partition_hist_start) << 1;
+  const uint32_t num_bins_in_partition = partition_hist_end - partition_hist_start;
+  const uint32_t num_items_in_partition = num_bins_in_partition << 1;
   const unsigned int thread_idx = threadIdx.x + threadIdx.y * blockDim.x;
   // bin_used (per-tree feature_fraction bin mask, may be null) skips the zeroing
   // and global merge of histogram entries belonging to features outside this
@@ -1934,16 +1935,19 @@ __device__ __forceinline__ void ConstructHistogramDenseGMDeterministicInner(
     static_cast<size_t>(partition_column_start) * num_data);
   const uint32_t partition_hist_start = column_hist_offsets_full[blockIdx.x];
   const uint32_t partition_hist_end = column_hist_offsets_full[blockIdx.x + 1];
-  const uint32_t num_items_in_partition = (partition_hist_end - partition_hist_start) << 1;
+  const uint32_t num_bins_in_partition = partition_hist_end - partition_hist_start;
+  const uint32_t num_items_in_partition = GRAD_ONLY ? num_bins_in_partition : (num_bins_in_partition << 1);
+  const uint32_t eff_stride = GRAD_ONLY ? (slot_stride >> 1) : slot_stride;
   const unsigned int thread_idx = threadIdx.x + threadIdx.y * blockDim.x;
   // Slot positions are GLOBAL (offset by this partition's histogram start):
   // with partition-relative positions, different partitions' blocks would
   // zero overlapping low ranges of the SAME row -- one partition's late
   // zeroing wipes another's accumulated sums, and its merge reads the
   // contamination. Global positions make every partition own a disjoint
-  // range of every row.
-  hist_t* block_slot_rows = slots + static_cast<size_t>(blockIdx.y) * dy * slot_stride;
-  const uint32_t zero_base = partition_hist_start << 1;
+  // range of every row. For GRAD_ONLY planes (vector-leaf targets t > 0),
+  // pack 1 double per bin (eff_stride = slot_stride / 2) to halve L2/DRAM traffic.
+  hist_t* block_slot_rows = slots + static_cast<size_t>(blockIdx.y) * dy * eff_stride;
+  const uint32_t zero_base = GRAD_ONLY ? partition_hist_start : (partition_hist_start << 1);
   // Cooperative zero of ALL dy slot rows this block owns, not just
   // threadIdx.y's: the scratch persists across launches and the accumulate
   // below ADDS into the slots, so every position of every row must be zeroed
@@ -1952,10 +1956,10 @@ __device__ __forceinline__ void ConstructHistogramDenseGMDeterministicInner(
   for (uint32_t i = thread_idx; i < num_zero_items; i += num_threads_per_block) {
     const uint32_t y = i / num_items_in_partition;
     const uint32_t j = i % num_items_in_partition;
-    block_slot_rows[static_cast<size_t>(y) * slot_stride + zero_base + j] = 0.0;
+    block_slot_rows[static_cast<size_t>(y) * eff_stride + zero_base + j] = 0.0;
   }
   __syncthreads();
-  hist_t* my_slot_row = block_slot_rows + static_cast<size_t>(threadIdx.y) * slot_stride;
+  hist_t* my_slot_row = block_slot_rows + static_cast<size_t>(threadIdx.y) * eff_stride;
   const data_size_t block_start = (static_cast<size_t>(blockIdx.y) * dy) * num_data_per_thread;
   const data_size_t* data_indices_ref_this_block = data_indices_ref + block_start;
   data_size_t block_num_data = max(0, min(num_data_in_smaller_leaf - block_start, num_data_per_thread * static_cast<data_size_t>(dy)));
@@ -1970,9 +1974,12 @@ __device__ __forceinline__ void ConstructHistogramDenseGMDeterministicInner(
         continue;
       }
       const uint32_t bin = ReadDenseBin<IS_4BIT>(row, static_cast<unsigned int>(c));
-      const uint32_t pos = ((partition_hist_start + column_hist_offsets[column_index]) << 1) + (bin << 1);
-      my_slot_row[pos] += static_cast<double>(grad);
-      if (!GRAD_ONLY) {
+      if (GRAD_ONLY) {
+        const uint32_t pos = partition_hist_start + column_hist_offsets[column_index] + bin;
+        my_slot_row[pos] += static_cast<double>(grad);
+      } else {
+        const uint32_t pos = ((partition_hist_start + column_hist_offsets[column_index]) << 1) + (bin << 1);
+        my_slot_row[pos] += static_cast<double>(grad);
         my_slot_row[pos + 1] += static_cast<double>(hess);
       }
     }
@@ -2075,7 +2082,8 @@ __global__ void MergeDeterministicDenseHistogramKernel(
   const hist_t* slots,
   const uint32_t* column_hist_offsets_full,
   const uint32_t slot_stride,
-  const int num_rows);
+  const int num_rows,
+  const bool grad_only);
 
 __global__ void MergeDeterministicDenseHistogramBatchedKernel(
   const CUDAHybridPairDescriptor* pair_descs,
@@ -3845,11 +3853,18 @@ __device__ __forceinline__ void SubtractHistogramInner(
   const int num_total_bin,
   const CUDALeafSplitsStruct* cuda_smaller_leaf_splits,
   const CUDALeafSplitsStruct* cuda_larger_leaf_splits,
-  const bool hist_fp32) {
+  const bool hist_fp32,
+  const bool grad_only = false) {
   const unsigned int global_thread_index = threadIdx.x + blockIdx.x * blockDim.x;
   const int cuda_larger_leaf_index = cuda_larger_leaf_splits->leaf_index;
   if (cuda_larger_leaf_index >= 0) {
-    if (global_thread_index < 2 * num_total_bin) {
+    if (grad_only && !hist_fp32) {
+      if (global_thread_index < static_cast<unsigned int>(num_total_bin)) {
+        const hist_t* smaller_leaf_hist = cuda_smaller_leaf_splits->hist_in_leaf;
+        hist_t* larger_leaf_hist = cuda_larger_leaf_splits->hist_in_leaf;
+        larger_leaf_hist[global_thread_index << 1] -= smaller_leaf_hist[global_thread_index << 1];
+      }
+    } else if (global_thread_index < static_cast<unsigned int>(2 * num_total_bin)) {
       if (hist_fp32) {
         const float* smaller_leaf_hist = reinterpret_cast<const float*>(cuda_smaller_leaf_splits->hist_in_leaf);
         float* larger_leaf_hist = reinterpret_cast<float*>(cuda_larger_leaf_splits->hist_in_leaf);
@@ -3922,7 +3937,8 @@ __global__ void SubtractHistogramKernel(
   const int num_total_bin,
   const CUDALeafSplitsStruct* cuda_smaller_leaf_splits,
   const CUDALeafSplitsStruct* cuda_larger_leaf_splits,
-  const bool hist_fp32);
+  const bool hist_fp32,
+  const bool grad_only);
 
 template <bool VEC4 = false>
 __global__ void SubtractHistogramBatchedKernel(
