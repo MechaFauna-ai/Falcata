@@ -9,8 +9,16 @@
 #include <cstdlib>
 
 #define FMT_HEADER_ONLY
+#if __has_include("fast_double_parser.h")
 #include "fast_double_parser.h"
+#else
+#include <Falcata/utils/fast_double_parser.h>
+#endif
+#if __has_include("fmt/format.h")
 #include "fmt/format.h"
+#else
+#include <Falcata/utils/fmt/format.h>
+#endif
 
 namespace Falcata {
 
