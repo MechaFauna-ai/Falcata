@@ -2644,11 +2644,14 @@ __device__ __forceinline__ void WarpFindBest(
 
   // Pruning (both uncapped g^2/(h+eps+l2) and max_delta_step-capped
   // 2*M*|g| - M^2*(h+eps+l2) when |g| > M*(h+eps+l2)): an fp32 estimate widened
-  // by 2e-4 relative plus 1e-30 absolute bounds each candidate. A candidate is
-  // skipped only when its upper bound is below another valid candidate's lower
-  // bound or below the min-gain cutoff, so it can neither win nor tie.
-  // Candidates whose intermediates risk fp32 underflow/overflow are never pruned
-  // and set no lower bound.
+  // by 2e-4 relative plus 1e-30 absolute bounds each candidate. The piecewise
+  // gain is C^1-continuous at |g| = M*d and satisfies 2*M*|g| - M^2*d >= M*|g|
+  // whenever |g| > M*d, so cancellation in the subtraction is bounded by 2x
+  // and rounding error stays well under 1e-6 relative (<< kRel = 2e-4).
+  // A candidate is skipped only when its upper bound is below another valid
+  // candidate's lower bound or below the min-gain cutoff, so it can neither
+  // win nor tie. Candidates whose intermediates risk fp32 underflow/overflow
+  // are never pruned and set no lower bound.
   const bool has_cap = max_delta_step > 0.0;
   const float m_f = has_cap ? __double2float_rn(max_delta_step) : 0.0f;
   const bool prune = lambda_l2 >= 0.0 && (!has_cap || (m_f >= 0x1p-40f && m_f <= 0x1p40f));
