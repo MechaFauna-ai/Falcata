@@ -2642,12 +2642,36 @@ __device__ __forceinline__ void WarpFindBest(
            o.sr_h >= min_sum_hessian_in_leaf && o.rc >= min_data_in_leaf;
   };
 
-  // Pruning (only without max_delta_step, where each candidate's gain is the closed form
-  // g_l^2/(h_l+eps+l2) + g_r^2/(h_r+eps+l2)): an fp32 estimate widened by 2e-4 relative plus 1e-30 absolute
-  // bounds each candidate. A candidate is skipped only when its upper bound is below another valid candidate's
-  // lower bound or below the min-gain cutoff, so it can neither win nor tie. Candidates whose squared gradient
-  // sums underflow fp32 are never pruned and set no lower bound.
-  const bool prune = max_delta_step <= 0.0 && lambda_l2 >= 0.0;
+  // Pruning (both uncapped g^2/(h+eps+l2) and max_delta_step-capped
+  // 2*M*|g| - M^2*(h+eps+l2) when |g| > M*(h+eps+l2)): an fp32 estimate widened
+  // by 2e-4 relative plus 1e-30 absolute bounds each candidate. A candidate is
+  // skipped only when its upper bound is below another valid candidate's lower
+  // bound or below the min-gain cutoff, so it can neither win nor tie.
+  // Candidates whose intermediates risk fp32 underflow/overflow are never pruned
+  // and set no lower bound.
+  const bool has_cap = max_delta_step > 0.0;
+  const float m_f = has_cap ? __double2float_rn(max_delta_step) : 0.0f;
+  const bool prune = lambda_l2 >= 0.0 && (!has_cap || (m_f >= 0x1p-40f && m_f <= 0x1p40f));
+  auto warp_leaf_gain_f32 = [has_cap, m_f](const float g, const float d, bool* ok) -> float {
+    if (has_cap) {
+      const float ag = fabsf(g);
+      if (ag < 0x1p-40f || ag > 0x1p40f || d < 0x1p-40f || d > 0x1p40f) {
+        *ok = false;
+        return 0.0f;
+      }
+      const float md = __fmul_rn(m_f, d);
+      if (ag > md) {
+        return __fsub_rn(__fmul_rn(2.0f, __fmul_rn(m_f, ag)), __fmul_rn(m_f, md));
+      }
+      return __fdiv_rn(__fmul_rn(g, g), d);
+    }
+    const float g2 = g * g;
+    if (g2 < FLT_MIN) {
+      *ok = false;
+      return 0.0f;
+    }
+    return g2 / d;
+  };
   constexpr float kRel = 2.0e-4f;
   constexpr float kAbs = 1.0e-30f;
   float up[PPL];
@@ -2744,10 +2768,11 @@ __device__ __forceinline__ void WarpFindBest(
             vmask &= ~(1u << i);
             continue;
           }
-          const float gl2 = gl * gl;
-          const float gr2 = gr * gr;
-          if (gl2 < FLT_MIN || gr2 < FLT_MIN) continue;  // underflow: keep, set no lower bound
-          const float a = gl2 / (hl + l2e) + gr2 / (hr + l2e);
+          bool ok_l = true, ok_r = true;
+          const float al = warp_leaf_gain_f32(gl, hl + l2e, &ok_l);
+          const float ar = warp_leaf_gain_f32(gr, hr + l2e, &ok_r);
+          if (!ok_l || !ok_r) continue;  // underflow/range guard: keep, set no lower bound
+          const float a = al + ar;
           up[i] = a * (1.0f + kRel) + kAbs;
           const float lo = a * (1.0f - kRel) - kAbs;
           if (sure) {
@@ -2779,10 +2804,11 @@ __device__ __forceinline__ void WarpFindBest(
         }
         const float gl = static_cast<float>(o.sl_g);
         const float gr = static_cast<float>(o.sr_g);
-        const float gl2 = gl * gl;
-        const float gr2 = gr * gr;
-        if (gl2 < FLT_MIN || gr2 < FLT_MIN) continue;  // underflow: keep, set no lower bound
-        const float a = gl2 / (static_cast<float>(o.sl_h) + l2e) + gr2 / (static_cast<float>(o.sr_h) + l2e);
+        bool ok_l = true, ok_r = true;
+        const float al = warp_leaf_gain_f32(gl, static_cast<float>(o.sl_h) + l2e, &ok_l);
+        const float ar = warp_leaf_gain_f32(gr, static_cast<float>(o.sr_h) + l2e, &ok_r);
+        if (!ok_l || !ok_r) continue;  // underflow/range guard: keep, set no lower bound
+        const float a = al + ar;
         up[i] = a * (1.0f + kRel) + kAbs;
         const float lo = a * (1.0f - kRel) - kAbs;
         if (lo < 1.0e30f) threshold = fmaxf(threshold, lo);
