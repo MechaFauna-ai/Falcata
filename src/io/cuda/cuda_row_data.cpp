@@ -175,6 +175,7 @@ gpu_use_dp_(gpu_use_dp) {
 CUDARowData::~CUDARowData() {}
 
 void CUDARowData::Init(const Dataset* train_data, TrainingShareStates* train_share_state) {
+  used_device_transpose_ = false;
   if (num_feature_ == 0) {
     return;
   }
@@ -398,34 +399,93 @@ void CUDARowData::DivideCUDAFeatureGroups(const Dataset* train_data, TrainingSha
   if (FalcataPlan::Get().dense_wide_hist && FalcataPlan::Get().quant_training && !is_sparse_ &&
       max_bin_per_col > 16 && num_partitions > 1) {
     const int standard_max_columns = max_num_column_per_partition_;
-    const int wide_num_partitions = DivideCUDAFeatureGroupsWithCap(
-      train_data, column_hist_offsets, max_num_bin_per_partition * 2, std::min(column_cap, 504));
     // the 504-thread construct block runs 504 / columns row lanes of one column per thread (the widest partition's
-    // columns, see CalcConstructHistogramBatchedKernelDim). The wide division is kept only if its block has at least
-    // two row lanes and at least as many threads as the standard one: with fewer threads per row sweep the removed
-    // partition's per-row chain does not pay for the lost lanes (same binary off vs on: 300 columns at 31 bins, 198 x 2
-    // -> 300 x 1 threads, 0.89x; 150 columns at 63 bins bagged, 97 x 5 -> 150 x 3, 0.977x; higgs' 28 columns,
-    // 24 x 21 -> 28 x 18 = 504 threads, 1.044x)
+    // columns, see CalcConstructHistogramBatchedKernelDim). The 2x static division is kept only if its block has at
+    // least two row lanes and at least as many threads as the standard one: with fewer threads per row sweep the
+    // removed partition's per-row chain does not pay for the lost lanes (same binary off vs on: 300 columns at 31
+    // bins, 198 x 2 -> 300 x 1 threads, 0.89x; 150 columns at 63 bins bagged, 97 x 5 -> 150 x 3, 0.977x; higgs' 28
+    // columns, 24 x 21 -> 28 x 18 = 504 threads, 1.044x)
     const auto block_threads = [](const int columns) {
       const int c = std::max(1, columns);
       return c * std::max(1, 504 / c);
     };
-    const int wide_max_columns = max_num_column_per_partition_;
-    // cuda_plan key dense_vec_narrow: a single-partition narrow 8-bit dataset (<= 32 columns, <= 12288 bins) runs the
-    // sub-warp TX x {32,64} vectorized kernel (aligned uint32 loads) rather than the 504-thread 2D block, so merging
-    // into 1 partition always wins even when wide_max_columns does not evenly divide 504 (e.g. 25..32 columns except 28).
-    const bool narrow_single_part = FalcataPlan::Get().dense_vec_narrow && feature_fraction_ >= 1.0 &&
-      bit_type_ == 8 && large_bin_partitions_.empty() && wide_num_partitions == 1 && wide_max_columns <= 32 &&
-      DenseVecNarrowSpillsL2(gpu_device_id_, num_data_, wide_max_columns) &&
-      DenseVecNarrowFitsVRAM(num_data_, wide_max_columns);
-    if (wide_num_partitions < num_partitions &&
-        (narrow_single_part ||
-         (504 / std::max(1, wide_max_columns) >= 2 &&
-          block_threads(wide_max_columns) >= block_threads(standard_max_columns)))) {
-      quant_hist_slots_ = shared_hist_size_ * 2;
-      num_partitions = wide_num_partitions;
-    } else {
+    int best_mult = 1;
+    int best_num_partitions = num_partitions;
+    {
+      const int wide_num_partitions = DivideCUDAFeatureGroupsWithCap(
+        train_data, column_hist_offsets, max_num_bin_per_partition * 2, std::min(column_cap, 504));
+      const int wide_max_columns = max_num_column_per_partition_;
+      // cuda_plan key dense_vec_narrow: a single-partition narrow 8-bit dataset (<= 32 columns, <= 12288 bins) runs
+      // the sub-warp TX x {32,64} vectorized kernel (aligned uint32 loads) rather than the 504-thread 2D block, so
+      // merging into 1 partition always wins even when wide_max_columns does not evenly divide 504 (e.g. 25..32
+      // columns except 28).
+      const bool narrow_single_part = FalcataPlan::Get().dense_vec_narrow && feature_fraction_ >= 1.0 &&
+        bit_type_ == 8 && large_bin_partitions_.empty() && wide_num_partitions == 1 && wide_max_columns <= 32 &&
+        DenseVecNarrowSpillsL2(gpu_device_id_, num_data_, wide_max_columns) &&
+        DenseVecNarrowFitsVRAM(num_data_, wide_max_columns);
+      if (wide_num_partitions < best_num_partitions &&
+          (narrow_single_part ||
+           (504 / std::max(1, wide_max_columns) >= 2 &&
+            block_threads(wide_max_columns) >= block_threads(standard_max_columns)))) {
+        best_mult = 2;
+        best_num_partitions = wide_num_partitions;
+      }
+    }
+    // cuda_plan key dense_wide_hist_96k: opt-in dynamic shared memory up to 4x (96 KB, 24576 bins under SP) when the
+    // active device gives >= 96 KB opt-in SMEM per block, and 8x (192 KB, 49152 bins under SP) when opt-in >= 196 KB.
+    // The batched dynamic kernel launches 2 * 504 threads/block so 1 block/SM keeps ~30-32 warps/SM while reducing
+    // partition count; keeping cand_partitions >= 4 preserves partition-axis SM parallelism on narrow few-partition
+    // shapes (on Year 4->1 partitions regressed +12.8% steady due to 1 block/SM + smaller L1, whereas on Epsilon
+    // 84->21 partitions won -4.1% steady), and 504 / max_columns >= 2 ensures >= 2 row lanes on 504-thread launches
+    // and >= 4 on 1008-thread launches.
+    if (FalcataPlan::Get().dense_wide_hist_96k && best_num_partitions > 4) {
+      int device = gpu_device_id_;
+      if (device < 0) {
+        if (cudaGetDevice(&device) != cudaSuccess) {
+          cudaGetLastError();
+          device = 0;
+        }
+      }
+      int opt_in_bytes = 0;
+      if (cudaDeviceGetAttribute(&opt_in_bytes, cudaDevAttrMaxSharedMemoryPerBlockOptin, device) != cudaSuccess) {
+        cudaGetLastError();
+        opt_in_bytes = 0;
+      }
+      const int dyn_mults[] = {4, 8};
+      for (const int mult : dyn_mults) {
+        const size_t table_bytes =
+            static_cast<size_t>(max_num_bin_per_partition) * static_cast<size_t>(mult) * sizeof(int32_t);
+        const size_t min_opt_in = mult >= 8 ? table_bytes + 4 * 1024 : table_bytes;
+        if (static_cast<size_t>(opt_in_bytes) < min_opt_in) {
+          continue;
+        }
+        const int cand_partitions = DivideCUDAFeatureGroupsWithCap(
+          train_data, column_hist_offsets, max_num_bin_per_partition * static_cast<uint32_t>(mult),
+          std::min(column_cap, 504));
+        const int cand_max_columns = max_num_column_per_partition_;
+        if (cand_partitions < best_num_partitions && cand_partitions >= 4 &&
+            504 / std::max(1, cand_max_columns) >= 2) {
+          uint32_t cand_max_bins = 1;
+          for (size_t p = 1; p < partition_hist_offsets_.size(); ++p) {
+            cand_max_bins = std::max(cand_max_bins, partition_hist_offsets_[p] - partition_hist_offsets_[p - 1]);
+          }
+          const size_t cand_smem_bytes =
+              ((static_cast<size_t>(cand_max_bins) * sizeof(int32_t)) + 15) & ~static_cast<size_t>(15);
+          if (TryEnsureQuantDenseDynSharedMemory(bit_type_, cand_smem_bytes)) {
+            best_mult = mult;
+            best_num_partitions = cand_partitions;
+          }
+        }
+      }
+    }
+    if (best_mult == 1) {
       num_partitions = DivideCUDAFeatureGroupsWithCap(train_data, column_hist_offsets, max_num_bin_per_partition, column_cap);
+      quant_hist_slots_ = shared_hist_size_;
+    } else {
+      num_partitions = DivideCUDAFeatureGroupsWithCap(
+        train_data, column_hist_offsets, max_num_bin_per_partition * static_cast<uint32_t>(best_mult),
+        std::min(column_cap, 504));
+      quant_hist_slots_ = shared_hist_size_ * best_mult;
     }
   }
   CHECK_EQ(num_partitions, num_feature_partitions_);
@@ -710,16 +770,98 @@ void CUDARowData::BuildDensePartitionedFromColumns(
     });
 }
 
+const CUDAColumnData* CUDARowData::TryGetColumnDataForDeviceTranspose(
+    const Dataset* train_data,
+    const std::vector<uint8_t>& column_bit_types,
+    const int num_total_columns) const {
+  if (num_data_ <= 0 || num_total_columns <= 0 || train_data->device_type() != "cuda") {
+    return nullptr;
+  }
+  const int effective_gpu = gpu_device_id_ >= 0 ? gpu_device_id_ : 0;
+  const int ds_gpu = train_data->gpu_device_id() >= 0 ? train_data->gpu_device_id() : 0;
+  if (ds_gpu != effective_gpu) {
+    return nullptr;
+  }
+  if (!train_data->has_cuda_column_data()) {
+    size_t expected_total_bytes = 0;
+    for (int c = 0; c < num_total_columns && c < static_cast<int>(column_bit_types.size()); ++c) {
+      const uint8_t bt = column_bit_types[c];
+      const size_t bytes_per = (bt == 4 || bt == 8) ? 1 : (bt == 16 ? 2 : 4);
+      expected_total_bytes += static_cast<size_t>(num_data_) * bytes_per;
+    }
+    if (expected_total_bytes > kCUDAPerColumnMaxBytes) {
+      return nullptr;
+    }
+  }
+  const CUDAColumnData* col_data = train_data->cuda_column_data();
+  SetCUDADevice(effective_gpu, __FILE__, __LINE__);
+  if (col_data == nullptr ||
+      col_data->gpu_device_id() != effective_gpu ||
+      col_data->num_data() < num_data_ ||
+      !col_data->has_original_column_view() ||
+      !col_data->original_column_view_active() ||
+      col_data->num_columns() != num_total_columns) {
+    return nullptr;
+  }
+  for (int c = 0; c < num_total_columns; ++c) {
+    if (col_data->column_is_sparse(c) || col_data->OriginalColumnPointer(c) == nullptr) {
+      return nullptr;
+    }
+  }
+  return col_data;
+}
+
 template <typename BIN_TYPE>
 void CUDARowData::InitDenseData(const Dataset* train_data, const BIN_TYPE* host_data, CUDAVector<BIN_TYPE>* cuda_data) {
   const bool fast_enabled = FastRowDataEnabled();
   std::vector<const void*> column_data;
   std::vector<uint8_t> column_bit_types;
   const bool use_fast_build = fast_enabled && CollectDenseColumnData(train_data, &column_data, &column_bit_types);
+  const int num_total_columns = feature_partition_column_index_offsets_.back();
+  // dense_vec_narrow pads each row of the (single) partition to dense_row_stride_ elements
   const size_t total_size = dense_row_stride_ > 0
     ? static_cast<size_t>(dense_row_stride_) * static_cast<size_t>(num_data_)
-    : static_cast<size_t>(feature_partition_column_index_offsets_.back()) * static_cast<size_t>(num_data_);
+    : static_cast<size_t>(num_total_columns) * static_cast<size_t>(num_data_);
   if (use_fast_build) {
+    // Prefer on-device GPU transpose from already-uploaded CUDAColumnData when
+    // all dense columns are resident on this GPU (zero host staging buffer,
+    // zero CPU transpose, zero duplicate PCIe transfer).
+    const CUDAColumnData* col_data =
+        total_size > 0 ? TryGetColumnDataForDeviceTranspose(train_data, column_bit_types, num_total_columns) : nullptr;
+    if (col_data != nullptr) {
+      Log::Debug("CUDARowData: on-device GPU transpose from CUDAColumnData (%d cols x %d rows)",
+                 num_total_columns, num_data_);
+      cuda_data->Resize(total_size);
+      LaunchTransposeColumnsToRowPartitioned<BIN_TYPE>(
+          col_data->cuda_data_by_column(),
+          col_data->cuda_column_bit_type(),
+          num_data_,
+          feature_partition_column_index_offsets_,
+          cuda_data->RawData(),
+          dense_row_stride_);
+      used_device_transpose_ = true;
+      if (FastRowDataVerifyEnabled()) {
+        std::unique_ptr<BIN_TYPE[]> expected(new BIN_TYPE[total_size]);
+        BuildDensePartitionedFromColumns<BIN_TYPE>(column_data, column_bit_types, expected.get());
+        std::unique_ptr<BIN_TYPE[]> actual(new BIN_TYPE[total_size]);
+        CopyFromCUDADeviceToHost<BIN_TYPE>(actual.get(), cuda_data->RawData(), total_size, __FILE__, __LINE__);
+        if (std::memcmp(expected.get(), actual.get(), total_size * sizeof(BIN_TYPE)) != 0) {
+          Log::Fatal("FALCATA_FAST_ROWDATA_VERIFY: GPU-transposed dense row data differs from host transpose.");
+        }
+        if (host_data == nullptr) {
+          Log::Fatal("FALCATA_FAST_ROWDATA_VERIFY=1 requires the host multi-val bin, but its build was skipped.");
+        }
+        std::vector<BIN_TYPE> reference;
+        GetDenseDataPartitioned<BIN_TYPE>(host_data, &reference);
+        CHECK_EQ(reference.size(), total_size);
+        if (std::memcmp(reference.data(), actual.get(), total_size * sizeof(BIN_TYPE)) != 0) {
+          Log::Fatal("FALCATA_FAST_ROWDATA_VERIFY: GPU-transposed dense row data differs from multi-val bin.");
+        }
+        Log::Info("FALCATA_FAST_ROWDATA_VERIFY: GPU-transposed dense row data matches reference (%d cols, %d rows).",
+                  num_total_columns, num_data_);
+      }
+      return;
+    }
     Log::Debug("CUDARowData: fast dense row data build from column bins (disable with FALCATA_FAST_ROWDATA=0)");
     // new[] leaves the staging buffer uninitialized on purpose; the transpose writes every element
     std::unique_ptr<BIN_TYPE[]> buffer(new BIN_TYPE[total_size]);
@@ -960,11 +1102,43 @@ void CUDARowData::InitDense4BitData(const Dataset* train_data, const uint8_t* ho
     const int num_columns = feature_partition_column_index_offsets_[i + 1] - feature_partition_column_index_offsets_[i];
     packed_partition_byte_offsets_.emplace_back(packed_partition_byte_offsets_.back() + ((num_columns + 1) >> 1));
   }
+  const int num_total_columns = feature_partition_column_index_offsets_.back();
   const size_t packed_total = static_cast<size_t>(packed_partition_byte_offsets_.back()) * static_cast<size_t>(num_data_);
-  const size_t unpacked_total = static_cast<size_t>(feature_partition_column_index_offsets_.back()) * static_cast<size_t>(num_data_);
+  const size_t unpacked_total = static_cast<size_t>(num_total_columns) * static_cast<size_t>(num_data_);
   std::vector<const void*> column_data;
   std::vector<uint8_t> column_bit_types;
   const bool use_fast_build = FastRowDataEnabled() && CollectDenseColumnData(train_data, &column_data, &column_bit_types);
+  if (use_fast_build) {
+    const CUDAColumnData* col_data =
+        packed_total > 0 ? TryGetColumnDataForDeviceTranspose(train_data, column_bit_types, num_total_columns)
+                         : nullptr;
+    if (col_data != nullptr) {
+      Log::Debug("CUDARowData: on-device GPU 4-bit packed transpose from CUDAColumnData (%d cols x %d rows)",
+                 num_total_columns, num_data_);
+      cuda_data_uint8_t_.Resize(packed_total);
+      LaunchTransposeColumnsToRowPacked4Bit(
+          col_data->cuda_data_by_column(),
+          col_data->cuda_column_bit_type(),
+          num_data_,
+          feature_partition_column_index_offsets_,
+          packed_partition_byte_offsets_,
+          cuda_data_uint8_t_.RawData());
+      cuda_packed_partition_byte_offsets_.InitFromHostVector(packed_partition_byte_offsets_);
+      used_device_transpose_ = true;
+      if (RowData4BitVerifyEnabled()) {
+        std::unique_ptr<uint8_t[]> expected(new uint8_t[packed_total]);
+        BuildDensePacked4BitFromColumns(column_data, column_bit_types, expected.get());
+        std::unique_ptr<uint8_t[]> actual(new uint8_t[packed_total]);
+        CopyFromCUDADeviceToHost<uint8_t>(actual.get(), cuda_data_uint8_t_.RawData(), packed_total, __FILE__, __LINE__);
+        if (std::memcmp(expected.get(), actual.get(), packed_total) != 0) {
+          Log::Fatal("FALCATA_ROWDATA_4BIT_VERIFY: GPU-transposed 4-bit row data differs from host pack.");
+        }
+        Log::Info("FALCATA_ROWDATA_4BIT_VERIFY: GPU-transposed 4-bit row data matches host pack (%d cols, %d rows).",
+                  num_total_columns, num_data_);
+      }
+      return;
+    }
+  }
   std::unique_ptr<uint8_t[]> packed(new uint8_t[packed_total]);
   if (use_fast_build) {
     BuildDensePacked4BitFromColumns(column_data, column_bit_types, packed.get());

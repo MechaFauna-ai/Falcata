@@ -11,6 +11,11 @@ for the next level from their readback, and later levels run as a relaunched two
 host flow (device_levels:off) across objectives, leaf budgets, gain and data gates, bagging, graph capture and pair
 chunks; FALCATA_DEBUG=diag reports one `device_tree: selective hand-off at level k (binding|complete)` line per tree,
 so the tests also check where the device handed the tree over.
+
+From 128 leaves (cuda_plan key selective_r3_device, on by default) the device's own selective loop takes a tree at its
+first binding level and grows it to its leaf budget: no hand-off to the host, one `selective_r3_device: complete` line
+instead. A tree the levels finish (no valid leaf left) keeps its hand-off line. Those shapes are also trained with
+selective_r3_device:off, where the hand-off is checked as below 128 leaves and the model must be the same.
 """
 
 import collections
@@ -30,6 +35,8 @@ _REQUIRES_CUDA = pytest.mark.skipif(
 )
 
 _OFF = ",device_tree:off"
+_R3_OFF = ",selective_r3_device:off"
+_R3_LEAVES = 128  # the device's selective loop engages from this many leaves
 
 
 def _data(objective, rows=8000, cols=12, seed=7):
@@ -78,7 +85,7 @@ _TRAIN = (
 
 
 def _train_diag(params, X, y, rounds, debug="diag"):
-    # one training in a fresh process under FALCATA_DEBUG=diag: the model md5, the tree count and the hand-off lines
+    # one training in a fresh process under FALCATA_DEBUG=diag: the model md5, the tree count and the trees' lines
     with tempfile.TemporaryDirectory() as tmp:
         data = os.path.join(tmp, "data.npz")
         np.savez(data, X=X, y=y)
@@ -86,7 +93,7 @@ def _train_diag(params, X, y, rounds, debug="diag"):
         args = [sys.executable, "-c", _TRAIN, data, json.dumps(params), str(rounds)]
         out = subprocess.run(args, env=env, capture_output=True, text=True, check=True)
     res = json.loads(out.stdout.strip().splitlines()[-1])
-    return res["md5"], res["trees"], [_handoff(m) for m in _LINE.finditer(out.stderr)]
+    return res["md5"], res["trees"], _tree_lines(out.stderr)
 
 
 def _same(
@@ -100,16 +107,25 @@ def _same(
     debug="diag",
 ):
     # the same model under every plan; the first plan (the default) ran the device levels on every trained tree iff
-    # engaged (trained: trees grown when the model keeps fewer, e.g. stumps), the others never did. Returns its lines.
+    # engaged (trained: trees grown when the model keeps fewer, e.g. stumps), the others never did. Returns its
+    # hand-off lines. From _R3_LEAVES leaves those are the lines of the first plan with selective_r3_device:off, one
+    # more plan of the comparison: the first plan itself hands no tree over at a binding level, the device's selective
+    # loop takes it there (r1_levels: the levels applied before it).
+    device = (plans[0], plans[0] + _R3_OFF) if engaged and params["num_leaves"] >= _R3_LEAVES else plans[:1]
     md5 = {}
-    first = []
-    for i, plan in enumerate(plans):
-        md5[plan], trees, lines = _train_diag({**params, "cuda_plan": plan}, X, y, rounds, debug)
-        expected = (trained if trained is not None else trees) if engaged and i == 0 else 0
-        assert len(lines) == expected, (plan, trees, len(lines))
-        first = first or lines
+    lines = {}
+    for plan in (*device, *plans[1:]):
+        md5[plan], trees, lines[plan] = _train_diag({**params, "cuda_plan": plan}, X, y, rounds, debug)
+        expected = (trained if trained is not None else trees) if engaged and plan in device else 0
+        assert len(lines[plan]) == expected, (plan, trees, len(lines[plan]))
     assert len(set(md5.values())) == 1, md5
-    return first
+    handoffs = lines[device[-1]]
+    assert all(isinstance(h, Handoff) for h in handoffs), handoffs
+    if len(device) == 2:
+        on_device = [h.level if h.kind == "binding" else h for h in handoffs]
+        default = [h.r1_levels if isinstance(h, DeviceR3) else h for h in lines[plans[0]]]
+        assert default == on_device, (lines[plans[0]], handoffs)
+    return handoffs
 
 
 _SHAPES = [
@@ -185,6 +201,24 @@ def _handoff(match):
     return Handoff(int(level), kind, *(int(v) for v in rest))
 
 
+_R3_LINE = re.compile(r"selective_r3_device: complete r1_levels=(\d+) r3_levels=(\d+) bodies=(\d+) splits=(\d+) ")
+DeviceR3 = collections.namedtuple("DeviceR3", "r1_levels r3_levels bodies splits")
+
+
+def _tree_lines(diag):
+    # the line of each selective tree the device levels ran on, in training order: its hand-off to the host's
+    # selective loop, or the device's selective loop growing it to its leaf budget
+    lines = []
+    for text in diag.splitlines():
+        handoff = _LINE.search(text)
+        device_r3 = _R3_LINE.search(text)
+        if handoff:
+            lines.append(_handoff(handoff))
+        elif device_r3:
+            lines.append(DeviceR3(*(int(v) for v in device_r3.groups())))
+    return lines
+
+
 def _floor_log2(n):
     return n.bit_length() - 1
 
@@ -204,14 +238,17 @@ def _floor_log2(n):
 def test_selective_device_prefix_engages_cuda(leaves, depth, static_k):
     # static_k: the removed static prefix's levels, min(floor(log2(num_leaves)), max_depth - 1, 10). The unrolled levels
     # are floor(log2(num_leaves)), on which R1 always holds: the dynamic hand-off is never earlier on this data, where
-    # every one of those levels splits leaves
+    # every one of those levels splits leaves. From _R3_LEAVES leaves the hand-off is selective_r3_device:off's
     params = {"objective": "regression", "num_leaves": leaves, "max_depth": depth, "min_data_in_leaf": 5}
     rounds = 4
-    on, tree_leaves = _diag({**params, "cuda_plan": "auto"}, rounds)
+    r3 = leaves >= _R3_LEAVES
+    on, tree_leaves = _diag({**params, "cuda_plan": "auto" + (_R3_OFF if r3 else "")}, rounds)
     unrolled = _floor_log2(leaves)
-    assert f"selective device levels to the first binding level (dynamic R1): {unrolled} unrolled" in on
-    lines = [_handoff(m) for m in _LINE.finditer(on)]
+    launched = f"selective device levels to the first binding level (dynamic R1): {unrolled} unrolled"
+    assert launched in on
+    lines = _tree_lines(on)
     assert len(lines) == rounds, on
+    assert all(isinstance(h, Handoff) for h in lines), on
     for h, final_leaves in zip(lines, tree_leaves, strict=True):
         assert h.level >= static_k
         assert h.unrolled == unrolled
@@ -224,8 +261,20 @@ def test_selective_device_prefix_engages_cuda(leaves, depth, static_k):
         assert final_leaves == leaves
     assert "device_levels: host fallback" not in on
     assert "device_tree: fallback (" not in on
+    if r3:
+        # the default plan: the device's selective loop takes each tree at that binding level and grows it to its
+        # leaf budget, with no hand-off
+        default, default_leaves = _diag({**params, "cuda_plan": "auto"}, rounds)
+        assert launched in default
+        grown = _tree_lines(default)
+        assert all(isinstance(g, DeviceR3) for g in grown), default
+        assert [g.r1_levels for g in grown] == [h.level for h in lines], default
+        assert [g.splits + 1 for g in grown] == tree_leaves, default
+        assert default_leaves == tree_leaves
+        assert "device_levels: host fallback" not in default
+        assert "device_tree: fallback (" not in default
     off, off_leaves = _diag({**params, "cuda_plan": "auto" + _OFF}, rounds)
-    assert "selective hand-off" not in off
+    assert not _tree_lines(off), off
     assert "device_levels: host fallback (plan_off)" in off
     assert off_leaves == tree_leaves
 

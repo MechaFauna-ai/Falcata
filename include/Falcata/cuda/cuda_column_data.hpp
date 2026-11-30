@@ -13,6 +13,7 @@
 #include <Falcata/config.h>
 #include <Falcata/utils/openmp_wrapper.h>
 
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <vector>
@@ -195,6 +196,12 @@ class CUDAColumnData {
    *  the per-tree compact views ever exist. */
   bool has_original_column_view() const { return !init_skipped_per_column_alloc_; }
 
+  int gpu_device_id() const { return gpu_device_id_; }
+
+  data_size_t num_data() const { return num_data_; }
+
+  int num_columns() const { return num_columns_; }
+
   /*! \brief Whether the published pointer table can serve reads of this column.
    *  False for a column the current tree did not sample, and for every column
    *  while a nibble-packed view is published (the plain readers cannot decode
@@ -354,6 +361,12 @@ class CUDAColumnData {
   // True while cuda_data_by_column_ holds the original per-column allocations.
   bool original_column_view_active_ = false;
   uint64_t column_view_generation_ = 0;
+
+  // Process-wide monotonic generation prevents pointer-reuse ABA if a CUDAColumnData is destroyed and reconstructed at the same address.
+  static uint64_t NextColumnViewGeneration() {
+    static std::atomic<uint64_t> counter{0};
+    return counter.fetch_add(1, std::memory_order_relaxed) + 1;
+  }
   std::vector<const uint8_t*> packed_column_ptr_;
   std::vector<int> packed_column_stride_;
   std::vector<uint8_t> packed_column_shift_;
@@ -389,6 +402,23 @@ class CUDAColumnData {
   data_size_t num_used_indices_;
   data_size_t cur_subset_buffer_size_;
 };
+
+template <typename BIN_TYPE>
+void LaunchTransposeColumnsToRowPartitioned(
+    uint8_t* const* d_col_ptrs,
+    const uint8_t* d_col_bit_types,
+    data_size_t num_data,
+    const std::vector<int>& partition_col_offsets,
+    BIN_TYPE* d_out,
+    int row_stride = 0);  // > 0: dense_vec_narrow's padded row stride (single partition, zero-filled padding)
+
+void LaunchTransposeColumnsToRowPacked4Bit(
+    uint8_t* const* d_col_ptrs,
+    const uint8_t* d_col_bit_types,
+    data_size_t num_data,
+    const std::vector<int>& partition_col_offsets,
+    const std::vector<int>& packed_byte_offsets,
+    uint8_t* d_out);
 
 }  // namespace Falcata
 

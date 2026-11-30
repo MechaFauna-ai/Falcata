@@ -13,6 +13,8 @@ rejects columns of more than 256 bins, so a large-bin partition never exists und
 
 import hashlib
 import os
+import subprocess
+import sys
 
 import numpy as np
 import pytest
@@ -84,4 +86,117 @@ def test_dense_wide_hist_is_bit_identical_cuda(
         params["bagging_freq"] = 1
     on = _model_md5({**params, "cuda_plan": "auto"}, X, y, 10)
     off = _model_md5({**params, "cuda_plan": "auto,dense_wide_hist:off"}, X, y, 10)
+    assert on == off
+
+
+def _probe_dense_wide_hist_96k_diag(plan):
+    rows, cols = 40009, 420
+    rng = np.random.default_rng(7)
+    X = rng.standard_normal((rows, cols)).astype(np.float32)
+    z = X[:, 0] + 0.5 * X[:, 1] * X[:, 2] + 0.3 * rng.normal(size=rows)
+    y = (z > 0).astype(np.float32)
+    params = {
+        "device_type": "cuda",
+        "objective": "binary",
+        "num_leaves": 63,
+        "max_depth": 6,
+        "min_data_in_leaf": 10,
+        "learning_rate": 0.1,
+        "max_bin": 255,
+        "feature_fraction": 0.5,
+        "quant_mode": "fixedpoint",
+        "verbosity": 1,
+        "seed": 11,
+        "cuda_plan": plan,
+    }
+    ds = flc.Dataset(X, label=y, params=params)
+    flc.train(params, ds, num_boost_round=3)
+
+
+@_REQUIRES_CUDA
+@pytest.mark.parametrize(
+    ("feature_fraction", "bagging"),
+    [
+        (1.0, 1.0),
+        (0.5, 1.0),
+        (0.5, 0.7),
+    ],
+)
+def test_dense_wide_hist_96k_is_bit_identical_cuda(feature_fraction, bagging):
+    """Wide 8-bit data (>= 4 partitions at 96 KB dynamic SMEM) must match 48 KB static bit-for-bit."""
+    rows, cols = 40009, 420
+    rng = np.random.default_rng(7)
+    X = rng.standard_normal((rows, cols)).astype(np.float32)
+    z = X[:, 0] + 0.5 * X[:, 1] * X[:, 2] + 0.3 * rng.normal(size=rows)
+    y = (z > 0).astype(np.float32)
+    params = {
+        "device_type": "cuda",
+        "objective": "binary",
+        "num_leaves": 63,
+        "max_depth": 6,
+        "min_data_in_leaf": 10,
+        "learning_rate": 0.1,
+        "max_bin": 255,
+        "feature_fraction": feature_fraction,
+        "quant_mode": "fixedpoint",
+        "verbose": -1,
+        "seed": 11,
+    }
+    if bagging < 1.0:
+        params["bagging_fraction"] = bagging
+        params["bagging_freq"] = 1
+    on = _model_md5({**params, "cuda_plan": "auto,dense_wide_hist_96k:on"}, X, y, 8)
+    off = _model_md5({**params, "cuda_plan": "auto,dense_wide_hist_96k:off"}, X, y, 8)
+    assert on == off
+
+
+@_REQUIRES_CUDA
+def test_dense_wide_hist_96k_engages_diag_cuda():
+    """FALCATA_DEBUG=diag must confirm dense_wide_hist_96k engages on wide 8-bit data when on and not when off."""
+    child = "import runpy,sys; runpy.run_path(sys.argv[1])['_probe_dense_wide_hist_96k_diag'](sys.argv[2])"
+    for plan, expected in [("auto,dense_wide_hist_96k:on", True), ("auto,dense_wide_hist_96k:off", False)]:
+        res = subprocess.run(
+            [sys.executable, "-c", child, __file__, plan],
+            env=dict(os.environ, FALCATA_DEBUG="diag"),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        out = res.stdout + "\n" + res.stderr
+        assert res.returncode == 0, out
+        assert ("dense_wide_hist_96k" in out) is expected, out
+
+
+@_REQUIRES_CUDA
+@pytest.mark.parametrize(
+    ("cols", "n_vals", "max_bin", "extra_plan"),
+    [
+        (300, 14, 15, ""),  # PackNibble4 wide partition (> blockDim.x cols)
+        (300, 5, 15, ",pack_radix5:on"),  # PackRadix32<5, 13>
+        (300, 6, 15, ",pack_radix6:on"),  # PackRadix32<6, 12>
+        (300, 7, 15, ",pack_radix7:on"),  # PackRadix32<7, 11>
+        (300, 7, 15, ",pack_bit3:on"),  # PackBit3x32
+        (300, 31, 31, ""),  # PackRaw8 wide partition
+    ],
+)
+def test_wide_partition_row_batch_is_bit_identical_cuda(cols, n_vals, max_bin, extra_plan):
+    """Wide-partition ConstructRowBatch2 must match row_batch:off bit-for-bit across all pack codecs."""
+    rows = 30007
+    rng = np.random.default_rng(19)
+    X = rng.integers(0, n_vals, size=(rows, cols)).astype(np.float32)
+    y = (X[:, 0] - 0.5 * X[:, 1] + 0.3 * rng.normal(size=rows)).astype(np.float32)
+    params = {
+        "device_type": "cuda",
+        "objective": "regression",
+        "num_leaves": 63,
+        "max_depth": 6,
+        "min_data_in_leaf": 10,
+        "learning_rate": 0.1,
+        "max_bin": max_bin,
+        "quant_mode": "fixedpoint",
+        "verbose": -1,
+        "seed": 13,
+    }
+    on = _model_md5({**params, "cuda_plan": f"auto{extra_plan}"}, X, y, 8)
+    off = _model_md5({**params, "cuda_plan": f"auto{extra_plan},row_batch:off"}, X, y, 8)
     assert on == off

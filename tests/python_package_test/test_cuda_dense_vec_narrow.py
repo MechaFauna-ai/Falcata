@@ -178,3 +178,41 @@ def test_dense_vec_narrow_diag_activation_cuda():
     )
     assert "quantized construct:" in out_vram, out_vram
     assert "dense_vec_narrow_" not in out_vram, out_vram
+
+
+@_REQUIRES_CUDA
+@pytest.mark.parametrize("cols", [13, 28])
+@pytest.mark.parametrize("extra_plan", ["", ",device_tree:off", ",split_packed_read8:off"])
+def test_dense_vec_narrow_reset_feature_fraction_is_bit_identical_cuda(monkeypatch, cols, extra_plan):
+    """Verify a padded matrix stays bit-identical when a later feature_fraction change samples the trees.
+
+    Padding is decided at Init with feature_fraction 1.0; dropping it to 0.7 through reset_parameter sends the
+    sampled trees through the split views (BuildCompactColumnView / EnsureClassicColumnView) and the compact fill,
+    which read the padded rows at dense_partition_row_stride.
+    """
+    monkeypatch.setenv("FALCATA_TEST_FORCE_DENSE_VEC_NARROW", "1")
+    X, y = _make_dataset(20011, cols, "binary")
+    params = {
+        "device_type": "cuda",
+        "objective": "binary",
+        "num_leaves": 63,
+        "max_depth": 6,
+        "min_data_in_leaf": 10,
+        "learning_rate": 0.1,
+        "max_bin": 255,
+        "feature_fraction": 1.0,
+        "quant_mode": "stochastic",
+        "verbose": -1,
+        "seed": 11,
+    }
+    rounds = 10
+    schedule = [1.0] * 3 + [0.7] * (rounds - 3)
+
+    def md5(plan):
+        p = {**params, "cuda_plan": plan}
+        ds = flc.Dataset(X, label=y, params=p)
+        booster = flc.train(p, ds, num_boost_round=rounds, callbacks=[flc.reset_parameter(feature_fraction=schedule)])
+        lines = [line for line in booster.model_to_string().splitlines() if "cuda_plan" not in line]
+        return hashlib.md5("\n".join(lines).encode()).hexdigest()
+
+    assert md5(f"auto{extra_plan},dense_vec_narrow:on") == md5(f"auto{extra_plan},dense_vec_narrow:off")

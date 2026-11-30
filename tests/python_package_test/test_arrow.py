@@ -528,3 +528,178 @@ def test_dataset_with_reference_rejects_extra_arrow_columns(rng):
     assert valid.num_feature() == 3
     expected = lgb.Dataset(X[:50], label=np.zeros(50), reference=reference).construct()
     assert valid.feature_num_bin(0) == expected.feature_num_bin(0)
+
+
+@pytest.mark.parametrize("linear_tree", [False, True])
+def test_arrow_direct_multichunk_sliced_nulls_and_lut_parity(tmp_path, linear_tree):
+    rng = np.random.default_rng(2026)
+    n = 1200  # > 512 so 8-bit/bool LUT path engages
+    m = n + 31
+    mask = rng.random(m) < 0.08
+    f32 = rng.standard_normal(m).astype(np.float32)
+    f64 = rng.standard_normal(m).astype(np.float64)
+    i8 = rng.integers(-60, 60, size=m, dtype=np.int8)
+    u8 = rng.integers(0, 200, size=m, dtype=np.uint8)
+    b = rng.integers(0, 2, size=m).astype(bool)
+    const_col = np.full(m, 7.0, dtype=np.float32)
+    tbl = pa.table(
+        {
+            "f32_null": pa.array(f32, mask=mask),
+            "f64_null": pa.array(f64, mask=mask),
+            "i8_null": pa.array(i8, mask=mask),
+            "u8_null": pa.array(u8, mask=mask),
+            "b_null": pa.array(b, mask=mask),
+            "i8_clean": pa.array(i8),
+            "b_clean": pa.array(b),
+            "const": pa.array(const_col),
+        }
+    )
+    sliced = pa.concat_tables([tbl.slice(13, 401), tbl.slice(13 + 401, n - 401)])
+    X_np = np.column_stack([col.to_numpy(zero_copy_only=False).astype(np.float64) for col in sliced.columns])
+    y = rng.standard_normal(n).astype(np.float32)
+    params = {"verbosity": -1, "num_threads": 4, "linear_tree": linear_tree}
+    ds_arrow = lgb.Dataset(sliced, label=y, params=params).construct()
+    ds_np = lgb.Dataset(X_np, label=y, feature_name=sliced.column_names, params=params).construct()
+    p_a = tmp_path / "arrow.bin"
+    p_n = tmp_path / "np.bin"
+    ds_arrow.save_binary(p_a)
+    ds_np.save_binary(p_n)
+    assert p_a.read_bytes() == p_n.read_bytes()
+
+
+def test_arrow_short_wide_group_parallel_efb_and_reference(tmp_path):
+    rng = np.random.default_rng(77)
+    # 120 rows < 4 * 64, 32 columns >= 4 -> exercises group-parallel branch + LUT-disabled path
+    # plus mutually exclusive sparse one-hot columns (EFB bundling + SparseBin) and 16/32/64-bit ints.
+    n = 120
+    cols = {}
+    mask = rng.random(n) < 0.1
+    # 12 mutually exclusive sparse one-hot features -> EFB bundles
+    for k in range(12):
+        arr = np.where((np.arange(n) % 12) == k, np.float32(1 + (k % 3)), np.float32(0.0))
+        cols[f"oh{k}"] = pa.array(arr)
+    # Sparse conflicting pair + multi-type columns with nulls
+    cols["i8"] = pa.array(rng.integers(-50, 50, size=n, dtype=np.int8), mask=mask)
+    cols["u8"] = pa.array(rng.integers(0, 100, size=n, dtype=np.uint8), mask=mask)
+    cols["b0"] = pa.array(rng.integers(0, 2, size=n).astype(bool), mask=mask)
+    cols["i16"] = pa.array(rng.integers(-1000, 1000, size=n, dtype=np.int16), mask=mask)
+    cols["i32"] = pa.array(rng.integers(-100000, 100000, size=n, dtype=np.int32), mask=mask)
+    cols["i64"] = pa.array(rng.integers(-1000000, 1000000, size=n, dtype=np.int64), mask=mask)
+    cols["u16"] = pa.array(rng.integers(0, 1000, size=n, dtype=np.uint16), mask=mask)
+    cols["u32"] = pa.array(rng.integers(0, 100000, size=n, dtype=np.uint32), mask=mask)
+    cols["u64"] = pa.array(rng.integers(0, 1000000, size=n, dtype=np.uint64), mask=mask)
+    for k in range(11):
+        cols[f"d{k}"] = pa.array(rng.standard_normal(n).astype(np.float32))
+    tbl = pa.table(cols)
+    X_np = np.column_stack([col.to_numpy(zero_copy_only=False).astype(np.float64) for col in tbl.columns])
+    y = rng.standard_normal(n).astype(np.float32)
+    params = {"verbosity": -1, "num_threads": 4, "min_data_in_bin": 1}
+    ds_a = lgb.Dataset(tbl, label=y, params=params).construct()
+    ds_n = lgb.Dataset(X_np, label=y, feature_name=tbl.column_names, params=params).construct()
+    pa_bin = tmp_path / "sw_a.bin"
+    np_bin = tmp_path / "sw_n.bin"
+    ds_a.save_binary(pa_bin)
+    ds_n.save_binary(np_bin)
+    assert pa_bin.read_bytes() == np_bin.read_bytes()
+
+    # Reference (validation) dataset path
+    va = lgb.Dataset(tbl, label=y, reference=ds_a, params=params).construct()
+    vn = lgb.Dataset(X_np, label=y, reference=ds_n, params=params).construct()
+    va_bin = tmp_path / "val_a.bin"
+    vn_bin = tmp_path / "val_n.bin"
+    va.save_binary(va_bin)
+    vn.save_binary(vn_bin)
+    assert va_bin.read_bytes() == vn_bin.read_bytes()
+def test_predict_arrow_direct_columnar_edge_cases(rng):
+    n_train = 256
+    X_train = rng.normal(size=(n_train, 11))
+    y_train = (X_train[:, 0] - 0.3 * X_train[:, 1] + rng.normal(scale=0.2, size=n_train) > 0).astype(np.int32)
+    bst = lgb.train(
+        {"objective": "binary", "num_leaves": 15, "verbose": -1, "num_threads": 2, "seed": 11},
+        lgb.Dataset(X_train, y_train),
+        num_boost_round=10,
+    )
+    y_mc = rng.integers(0, 3, size=n_train).astype(np.int32)
+    bst_mc = lgb.train(
+        {"objective": "multiclass", "num_class": 3, "num_leaves": 15, "verbose": -1, "num_threads": 2, "seed": 12},
+        lgb.Dataset(X_train, y_mc),
+        num_boost_round=6,
+    )
+
+    n = 150
+    all_types = [
+        pa.int8(),
+        pa.int16(),
+        pa.int32(),
+        pa.int64(),
+        pa.uint8(),
+        pa.uint16(),
+        pa.uint32(),
+        pa.uint64(),
+        pa.float32(),
+        pa.float64(),
+        pa.bool_(),
+    ]
+
+    def _make_chunk(nrows, seed):
+        r = np.random.default_rng(seed)
+        cols = []
+        for tp in all_types:
+            if nrows == 0:
+                cols.append(pa.array([], type=tp))
+                continue
+            mask = r.random(nrows) < 0.1
+            if tp == pa.bool_():
+                vals = r.integers(0, 2, size=nrows) == 1
+            elif pa.types.is_floating(tp):
+                vals = r.normal(size=nrows)
+            else:
+                vals = r.integers(0, 50, size=nrows)
+            cols.append(pa.array(vals, type=tp, mask=mask))
+        return pa.table(cols, names=[f"c{j}" for j in range(11)])
+
+    def _table_to_f64(t):
+        return np.column_stack(
+            [t.column(j).cast(pa.float64()).to_numpy(zero_copy_only=False) for j in range(t.num_columns)]
+        )
+
+    tbl = pa.concat_tables([_make_chunk(0, 1), _make_chunk(53, 2), _make_chunk(0, 3), _make_chunk(97, 4)])
+    assert len(tbl) == n
+    for t in [tbl, tbl.slice(19, 100)]:
+        arr_ref = _table_to_f64(t)
+        for kwargs in [
+            {},
+            {"raw_score": True},
+            {"pred_leaf": True},
+            {"pred_contrib": True},
+            {"pred_early_stop": True, "pred_early_stop_freq": 3, "pred_early_stop_margin": 0.5},
+        ]:
+            np_assert_array_equal(bst.predict(t, **kwargs), bst.predict(arr_ref, **kwargs), strict=True)
+        np_assert_array_equal(
+            bst_mc.predict(t, pred_contrib=True), bst_mc.predict(arr_ref, pred_contrib=True), strict=True
+        )
+
+    # Fewer and extra columns with predict_disable_shape_check=True
+    short_tbl = tbl.select([f"c{j}" for j in range(6)])
+    with pytest.raises(lgb.basic.FalcataError, match="number of features in data"):
+        bst.predict(short_tbl)
+    np_assert_array_equal(
+        bst.predict(short_tbl, predict_disable_shape_check=True),
+        bst.predict(_table_to_f64(short_tbl), predict_disable_shape_check=True),
+        strict=True,
+    )
+    wide_tbl = tbl.append_column("extra", pa.array(np.ones(n, dtype=np.float64)))
+    np_assert_array_equal(
+        bst.predict(wide_tbl, predict_disable_shape_check=True),
+        bst.predict(_table_to_f64(wide_tbl), predict_disable_shape_check=True),
+        strict=True,
+    )
+
+    # Unsupported Arrow column type must fail cleanly
+    bad_tbl = tbl.set_column(0, "c0", pa.array([f"s{i}" for i in range(n)], type=pa.string()))
+    with pytest.raises(lgb.basic.FalcataError, match="Unsupported Arrow type"):
+        bst.predict(bad_tbl)
+
+    # 0-row Arrow table
+    empty_tbl = _make_chunk(0, 5)
+    assert len(bst.predict(empty_tbl)) == 0
