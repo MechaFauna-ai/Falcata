@@ -1336,6 +1336,10 @@ FALCATA_EXPORT void FormatDoubleToBuf(char* buffer, size_t buf_len, const char* 
 
 template <typename T>
 inline static void format_to_buf(char* buffer, const size_t buf_len, const char* format, const T value) {
+  static_assert(
+      std::is_arithmetic_v<T> && !std::is_same_v<T, bool> && !std::is_same_v<T, char> &&
+          !std::is_same_v<T, long double> && sizeof(T) <= sizeof(uint64_t),
+      "format_to_buf supports fixed-width numeric types (int/uint up to 64-bit, float, double)");
   if constexpr (std::is_same_v<T, float>) {
     FormatFloatToBuf(buffer, buf_len, format, value);
   } else if constexpr (std::is_floating_point_v<T>) {
