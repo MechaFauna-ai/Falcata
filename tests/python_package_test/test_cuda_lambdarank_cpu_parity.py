@@ -4,7 +4,7 @@
 The CUDA objective computes each pair's lambda exactly as LambdarankNDCG does: the discount 1 / log2(2 + rank)
 from DCGCalculator's table, p_lambda from the CPU's precomputed sigmoid table (GetSigmoid), item weights, and the
 item order of the CPU's stable sort of the double scores. With deterministic=True it also adds every sum in the CPU's
-order, so the gradients are the CPU's bit for bit (see tests/cpp_tests/test_cuda_lambdarank_cpu_parity.cu), and
+order, so the gradients are the CPU's bit for bit (see tests/cpp_tests/test_cuda_lambdarank_cpu_parity.cpp), and
 with the same gradients the two tree learners grow the same trees.
 
 quant_mode is pinned to none: on device_type=cuda, deterministic=True resolves quant_mode=auto to fixedpoint

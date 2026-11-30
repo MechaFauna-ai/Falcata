@@ -31,6 +31,7 @@ struct TreeIO;
 // for the same reason as FALB::TreeIO: read-only access to the raw arrays
 // without widening the public interface.
 struct TreeDevicePacker;
+struct TreeFlatPacker;
 
 #define kCategoricalMask (1)
 #define kDefaultLeftMask (2)
@@ -450,6 +451,7 @@ class Tree {
 
   friend struct FALB::TreeIO;
   friend struct TreeDevicePacker;
+  friend struct TreeFlatPacker;
 
  protected:
   std::string NumericalDecisionIfElse(int node) const;
