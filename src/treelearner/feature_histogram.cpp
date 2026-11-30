@@ -288,24 +288,32 @@ void FeatureHistogram::FindBestThresholdCategoricalInner(double sum_gradient,
       best_dir = 1;
     }
   } else {
+    struct CatSortItem {
+      double ctr;
+      int idx;
+    };
+    thread_local std::vector<CatSortItem> cat_sort_buf;
+    cat_sort_buf.clear();
+    const double cat_smooth = meta_->config->cat_smooth;
     for (int i = bin_start; i < bin_end; ++i) {
-      if (Common::RoundInt(GET_HESS(data_, i) * cnt_factor) >=
-          meta_->config->cat_smooth) {
-        sorted_idx.push_back(i);
+      const double hess = GET_HESS(data_, i);
+      if (Common::RoundInt(hess * cnt_factor) >= cat_smooth) {
+        cat_sort_buf.push_back({GET_GRAD(data_, i) / (hess + cat_smooth), i});
       }
     }
-    used_bin = static_cast<int>(sorted_idx.size());
+    used_bin = static_cast<int>(cat_sort_buf.size());
 
     l2 += meta_->config->cat_l2;
 
-    auto ctr_fun = [this](double sum_grad, double sum_hess) {
-      return (sum_grad) / (sum_hess + meta_->config->cat_smooth);
-    };
     std::stable_sort(
-        sorted_idx.begin(), sorted_idx.end(), [this, &ctr_fun](int i, int j) {
-          return ctr_fun(GET_GRAD(data_, i), GET_HESS(data_, i)) <
-                  ctr_fun(GET_GRAD(data_, j), GET_HESS(data_, j));
+        cat_sort_buf.begin(), cat_sort_buf.end(),
+        [](const CatSortItem& a, const CatSortItem& b) {
+          return a.ctr < b.ctr;
         });
+    sorted_idx.resize(cat_sort_buf.size());
+    for (size_t i = 0; i < cat_sort_buf.size(); ++i) {
+      sorted_idx[i] = cat_sort_buf[i].idx;
+    }
 
     std::vector<int> find_direction(1, 1);
     std::vector<int> start_position(1, 0);
