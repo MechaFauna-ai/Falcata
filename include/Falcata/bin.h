@@ -518,9 +518,12 @@ class Bin {
   * \brief Create object for bin data of one feature, used for dense feature
   * \param num_data Total number of data
   * \param num_bin Number of bin
+  * \param zero_init If false, skips zero-initializing the bin buffer and the 4-bit
+  *        odd-nibble staging buffer; caller must overwrite all entries before reading
+  *        (e.g. LoadFromMemory or CopySubrow).
   * \return The bin data object
   */
-  static Bin* CreateDenseBin(data_size_t num_data, int num_bin);
+  static Bin* CreateDenseBin(data_size_t num_data, int num_bin, bool zero_init = true);
 
   /*!
   * \brief Create object for bin data of one feature, used for sparse feature
@@ -718,8 +721,9 @@ inline uint32_t BinMapper::ValueToBin(double value) const {
       return 0;
     }
     int int_value = static_cast<int>(value);
-    if (categorical_2_bin_.count(int_value)) {
-      return categorical_2_bin_.at(int_value);
+    const auto it = categorical_2_bin_.find(int_value);
+    if (it != categorical_2_bin_.end()) {
+      return it->second;
     } else {
       return 0;
     }

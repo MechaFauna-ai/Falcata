@@ -133,13 +133,16 @@ class FeatureHistogram {
       for (; i < n; ++i) {
         dst[i] -= src[i];
       }
-    } else
-#endif
-    {
+    } else {
       for (int i = 0; i < n; ++i) {
         dst[i] -= src[i];
       }
     }
+#else
+    for (int i = 0; i < n; ++i) {
+      dst[i] -= src[i];
+    }
+#endif
   }
 
   void FindBestThreshold(double sum_gradient, double sum_hessian,

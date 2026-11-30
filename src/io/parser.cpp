@@ -5,6 +5,12 @@
  */
 #include "parser.hpp"
 
+#if __has_include("fast_double_parser.h")
+#include "fast_double_parser.h"
+#else
+#include <Falcata/utils/fast_double_parser.h>
+#endif
+
 #include <algorithm>
 #include <cerrno>
 #include <cstdlib>
