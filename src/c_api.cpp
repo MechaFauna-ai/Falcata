@@ -28,6 +28,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <functional>
 #include <limits>
 #include <memory>
@@ -94,7 +95,7 @@ static void CheckPredictType(int predict_type) {
 
 // Fast-path prediction config lookup: reuse a single default Config when parameter is empty/null
 // instead of constructing and parsing a full Config struct on every low-latency predict call.
-inline const Config& GetPredictionConfig(const char* parameter, std::unique_ptr<Config>* owned) {
+static inline const Config& GetPredictionConfig(const char* parameter, std::unique_ptr<Config>* owned) {
   static const Config default_config = Config::ForPrediction(nullptr);
   if (parameter != nullptr && parameter[0] != '\0') {
     owned->reset(new Config());
@@ -104,87 +105,135 @@ inline const Config& GetPredictionConfig(const char* parameter, std::unique_ptr<
   return default_config;
 }
 
+static inline void CheckDensePredictInput(int data_type, int32_t ncol) {
+  if (ncol < 0) {
+    Log::Fatal("Number of columns (%d) must be non-negative in dense matrix prediction", ncol);
+  }
+  switch (data_type) {
+    case C_API_DTYPE_FLOAT32:
+    case C_API_DTYPE_FLOAT64:
+    case C_API_DTYPE_INT8:
+    case C_API_DTYPE_INT16:
+    case C_API_DTYPE_UINT8:
+    case C_API_DTYPE_UINT16:
+    case C_API_DTYPE_FLOAT16:
+      return;
+    default:
+      Log::Fatal("Unknown data type in dense matrix prediction");
+  }
+}
+
+template <typename T>
+static inline void CopyDenseFloatRow(const T* src, int32_t nrow, int32_t ncol, int is_row_major,
+                                     int32_t row_idx, int copy_cols, double* dst) {
+  if (is_row_major) {
+    const T* row_ptr = src + static_cast<size_t>(row_idx) * static_cast<size_t>(ncol);
+    for (int j = 0; j < copy_cols; ++j) {
+      const double v = static_cast<double>(row_ptr[j]);
+      dst[j] = (std::fabs(v) > kZeroThreshold || std::isnan(v)) ? v : 0.0;
+    }
+  } else {
+    const size_t stride = static_cast<size_t>(nrow);
+    for (int j = 0; j < copy_cols; ++j) {
+      const double v = static_cast<double>(
+          src[static_cast<size_t>(j) * stride + static_cast<size_t>(row_idx)]);
+      dst[j] = (std::fabs(v) > kZeroThreshold || std::isnan(v)) ? v : 0.0;
+    }
+  }
+}
+
+template <typename T>
+static inline void CopyDenseIntRow(const T* src, int32_t nrow, int32_t ncol, int is_row_major,
+                                   int32_t row_idx, int copy_cols, double* dst) {
+  // All non-zero integers have |v| >= 1 > kZeroThreshold and are finite, so no sanitization needed.
+  if (is_row_major) {
+    const T* row_ptr = src + static_cast<size_t>(row_idx) * static_cast<size_t>(ncol);
+    for (int j = 0; j < copy_cols; ++j) {
+      dst[j] = static_cast<double>(row_ptr[j]);
+    }
+  } else {
+    const size_t stride = static_cast<size_t>(nrow);
+    for (int j = 0; j < copy_cols; ++j) {
+      dst[j] = static_cast<double>(
+          src[static_cast<size_t>(j) * stride + static_cast<size_t>(row_idx)]);
+    }
+  }
+}
+
 // Prepare a dense double[num_feature] row pointer for direct prediction, matching
-// RowPairFunctionFromDenseMatrix's exact kZeroThreshold sanitization (values with
+// RowFunctionFromDenseMatrix's exact dtype handling and kZeroThreshold sanitization (values with
 // 0 < |v| <= kZeroThreshold become 0.0; NaNs are preserved; missing tail columns < num_feature
 // are zero). For row-major float64 with ncol >= num_feature and no tiny non-zero entries,
 // returns the input pointer directly with zero copies and zero writes.
-inline const double* PrepareDenseRow(const void* data, int data_type, int32_t nrow, int32_t ncol,
-                                     int is_row_major, int32_t row_idx, int num_feature,
-                                     std::vector<double>* scratch) {
+static inline const double* PrepareDenseRow(const void* data, int data_type, int32_t nrow, int32_t ncol,
+                                            int is_row_major, int32_t row_idx, int num_feature,
+                                            std::vector<double>* scratch) {
+  CheckDensePredictInput(data_type, ncol);
   const int copy_cols = std::min<int>(ncol, num_feature);
-  if (data_type == C_API_DTYPE_FLOAT64) {
-    const double* src = reinterpret_cast<const double*>(data);
-    if (is_row_major) {
-      const double* row_ptr = src + static_cast<size_t>(row_idx) * static_cast<size_t>(ncol);
-      if (ncol >= num_feature) {
-        bool clean = true;
-        for (int j = 0; j < num_feature; ++j) {
-          const double v = row_ptr[j];
-          if (v != 0.0 && std::fabs(v) <= kZeroThreshold) {
-            clean = false;
-            break;
-          }
-        }
-        if (clean) {
-          return row_ptr;
-        }
-      }
-      if (static_cast<int>(scratch->size()) != num_feature) {
-        scratch->assign(static_cast<size_t>(num_feature), 0.0);
-      }
-      double* dst = scratch->data();
-      for (int j = 0; j < copy_cols; ++j) {
-        const double v = row_ptr[j];
-        dst[j] = (std::fabs(v) > kZeroThreshold || std::isnan(v)) ? v : 0.0;
-      }
-      if (copy_cols < num_feature) {
-        std::memset(dst + copy_cols, 0, sizeof(double) * static_cast<size_t>(num_feature - copy_cols));
-      }
-      return dst;
-    } else {
-      if (static_cast<int>(scratch->size()) != num_feature) {
-        scratch->assign(static_cast<size_t>(num_feature), 0.0);
-      }
-      double* dst = scratch->data();
-      const size_t stride = static_cast<size_t>(nrow);
-      for (int j = 0; j < copy_cols; ++j) {
-        const double v = src[static_cast<size_t>(j) * stride + static_cast<size_t>(row_idx)];
-        dst[j] = (std::fabs(v) > kZeroThreshold || std::isnan(v)) ? v : 0.0;
-      }
-      if (copy_cols < num_feature) {
-        std::memset(dst + copy_cols, 0, sizeof(double) * static_cast<size_t>(num_feature - copy_cols));
-      }
-      return dst;
-    }
-  } else if (data_type == C_API_DTYPE_FLOAT32) {
-    if (static_cast<int>(scratch->size()) != num_feature) {
-      scratch->assign(static_cast<size_t>(num_feature), 0.0);
-    }
-    double* dst = scratch->data();
-    const float* src = reinterpret_cast<const float*>(data);
-    if (is_row_major) {
-      const float* row_ptr = src + static_cast<size_t>(row_idx) * static_cast<size_t>(ncol);
-      for (int j = 0; j < copy_cols; ++j) {
-        const double v = static_cast<double>(row_ptr[j]);
-        dst[j] = (std::fabs(v) > kZeroThreshold || std::isnan(v)) ? v : 0.0;
-      }
-    } else {
-      const size_t stride = static_cast<size_t>(nrow);
-      for (int j = 0; j < copy_cols; ++j) {
-        const double v = static_cast<double>(
-            src[static_cast<size_t>(j) * stride + static_cast<size_t>(row_idx)]);
-        dst[j] = (std::fabs(v) > kZeroThreshold || std::isnan(v)) ? v : 0.0;
+  if (data_type == C_API_DTYPE_FLOAT64 && is_row_major && ncol >= num_feature) {
+    const double* row_ptr = reinterpret_cast<const double*>(data) +
+                            static_cast<size_t>(row_idx) * static_cast<size_t>(ncol);
+    bool clean = true;
+    for (int j = 0; j < num_feature; ++j) {
+      const double v = row_ptr[j];
+      if (v != 0.0 && std::fabs(v) <= kZeroThreshold) {
+        clean = false;
+        break;
       }
     }
-    if (copy_cols < num_feature) {
-      std::memset(dst + copy_cols, 0, sizeof(double) * static_cast<size_t>(num_feature - copy_cols));
+    if (clean) {
+      return row_ptr;
     }
-    return dst;
-  } else {
-    Log::Fatal("Unknown data type in dense matrix prediction");
-    return nullptr;
   }
+  if (static_cast<int>(scratch->size()) != num_feature) {
+    scratch->assign(static_cast<size_t>(num_feature), 0.0);
+  }
+  double* dst = scratch->data();
+  switch (data_type) {
+    case C_API_DTYPE_FLOAT64:
+      CopyDenseFloatRow(reinterpret_cast<const double*>(data), nrow, ncol, is_row_major, row_idx, copy_cols, dst);
+      break;
+    case C_API_DTYPE_FLOAT32:
+      CopyDenseFloatRow(reinterpret_cast<const float*>(data), nrow, ncol, is_row_major, row_idx, copy_cols, dst);
+      break;
+    case C_API_DTYPE_INT8:
+      CopyDenseIntRow(reinterpret_cast<const int8_t*>(data), nrow, ncol, is_row_major, row_idx, copy_cols, dst);
+      break;
+    case C_API_DTYPE_INT16:
+      CopyDenseIntRow(reinterpret_cast<const int16_t*>(data), nrow, ncol, is_row_major, row_idx, copy_cols, dst);
+      break;
+    case C_API_DTYPE_UINT8:
+      CopyDenseIntRow(reinterpret_cast<const uint8_t*>(data), nrow, ncol, is_row_major, row_idx, copy_cols, dst);
+      break;
+    case C_API_DTYPE_UINT16:
+      CopyDenseIntRow(reinterpret_cast<const uint16_t*>(data), nrow, ncol, is_row_major, row_idx, copy_cols, dst);
+      break;
+    case C_API_DTYPE_FLOAT16: {
+      const uint16_t* src = reinterpret_cast<const uint16_t*>(data);
+      if (is_row_major) {
+        const uint16_t* row_ptr = src + static_cast<size_t>(row_idx) * static_cast<size_t>(ncol);
+        for (int j = 0; j < copy_cols; ++j) {
+          const double v = static_cast<double>(Falcata::Common::HalfBitsToFloat(row_ptr[j]));
+          dst[j] = (std::fabs(v) > kZeroThreshold || std::isnan(v)) ? v : 0.0;
+        }
+      } else {
+        const size_t stride = static_cast<size_t>(nrow);
+        for (int j = 0; j < copy_cols; ++j) {
+          const double v = static_cast<double>(Falcata::Common::HalfBitsToFloat(
+              src[static_cast<size_t>(j) * stride + static_cast<size_t>(row_idx)]));
+          dst[j] = (std::fabs(v) > kZeroThreshold || std::isnan(v)) ? v : 0.0;
+        }
+      }
+      break;
+    }
+    default:
+      Log::Fatal("Unknown data type in dense matrix prediction");
+      return nullptr;
+  }
+  if (copy_cols < num_feature) {
+    std::memset(dst + copy_cols, 0, sizeof(double) * static_cast<size_t>(num_feature - copy_cols));
+  }
+  return dst;
 }
 
 // Single row predictor to abstract away caching logic
@@ -267,11 +316,7 @@ struct SingleRowPredictor {
     }
   }
 
-  void Predict(std::function<std::vector<std::pair<int, double>>(int row_idx)> get_row_fun,
-               double* out_result, int64_t* out_len) const {
-    UNIQUE_LOCK(single_row_predictor_mutex)
-    yamc::shared_lock<yamc::alternate::shared_mutex> booster_shared_lock(booster_mutex);
-
+  void RefreshInnerLocked() const {
     // The predictor resolved its iterations when this FastConfig was made. If the booster has since gained or
     // lost trees (training, rollback, merge), resolve them again: a rollback would otherwise leave it reading
     // freed trees. The output size the caller sized its buffer for must not change, though.
@@ -285,6 +330,13 @@ struct SingleRowPredictor {
       }
       single_row_predictor_inner = std::move(fresh);
     }
+  }
+
+  void Predict(std::function<std::vector<std::pair<int, double>>(int row_idx)> get_row_fun,
+               double* out_result, int64_t* out_len) const {
+    UNIQUE_LOCK(single_row_predictor_mutex)
+    yamc::shared_lock<yamc::alternate::shared_mutex> booster_shared_lock(booster_mutex);
+    RefreshInnerLocked();
 
     auto one_row = get_row_fun(0);
     single_row_predictor_inner->predict_function(one_row, out_result);
@@ -295,17 +347,7 @@ struct SingleRowPredictor {
   void PredictDense(const void* data, double* out_result, int64_t* out_len) const {
     UNIQUE_LOCK(single_row_predictor_mutex)
     yamc::shared_lock<yamc::alternate::shared_mutex> booster_shared_lock(booster_mutex);
-
-    if (!single_row_predictor_inner->IsPredictorEqual(config, start_iter_, num_iter_, boosting_)) {
-      std::unique_ptr<SingleRowPredictorInner> fresh(
-          new SingleRowPredictorInner(predict_type_, boosting_, config, start_iter_, num_iter_));
-      if (fresh->num_pred_in_one_row != single_row_predictor_inner->num_pred_in_one_row) {
-        Log::Fatal("The booster changed since this FastConfig was created, so a prediction now has %" PRId64
-                   " outputs instead of %" PRId64 ". Create a new FastConfig.",
-                   fresh->num_pred_in_one_row, single_row_predictor_inner->num_pred_in_one_row);
-      }
-      single_row_predictor_inner = std::move(fresh);
-    }
+    RefreshInnerLocked();
 
     const Predictor* pred = single_row_predictor_inner->predictor();
     const double* row_ptr = PrepareDenseRow(
@@ -879,10 +921,7 @@ class Booster {
                              const void* data, int data_type, int32_t ncol, int is_row_major,
                              const Config& config, double* out_result, int64_t* out_len) {
     CheckPredictType(predict_type);
-    // Validate data_type early so bad inputs fail even on cached predictors.
-    if (data_type != C_API_DTYPE_FLOAT32 && data_type != C_API_DTYPE_FLOAT64) {
-      Log::Fatal("Unknown data type in dense matrix prediction");
-    }
+    CheckDensePredictInput(data_type, ncol);
     static thread_local std::vector<double> tl_row_buf;
     {
       SHARED_LOCK(mutex_);
@@ -924,9 +963,7 @@ class Booster {
   void PredictDense(int start_iteration, int num_iteration, int predict_type,
                     const void* data, int data_type, int32_t nrow, int32_t ncol, int is_row_major,
                     const Config& config, double* out_result, int64_t* out_len) const {
-    if (data_type != C_API_DTYPE_FLOAT32 && data_type != C_API_DTYPE_FLOAT64) {
-      Log::Fatal("Unknown data type in dense matrix prediction");
-    }
+    CheckDensePredictInput(data_type, ncol);
     SHARED_LOCK(mutex_);
     auto predictor = CreatePredictor(start_iteration, num_iteration, predict_type, ncol, config);
     const int64_t num_pred_in_one_row = predictor->num_pred_one_row();
@@ -966,9 +1003,7 @@ class Booster {
   void PredictDenseRows(int start_iteration, int num_iteration, int predict_type,
                         const void** data, int data_type, int32_t nrow, int32_t ncol,
                         const Config& config, double* out_result, int64_t* out_len) const {
-    if (data_type != C_API_DTYPE_FLOAT32 && data_type != C_API_DTYPE_FLOAT64) {
-      Log::Fatal("Unknown data type in dense matrix prediction");
-    }
+    CheckDensePredictInput(data_type, ncol);
     SHARED_LOCK(mutex_);
     auto predictor = CreatePredictor(start_iteration, num_iteration, predict_type, ncol, config);
     const int64_t num_pred_in_one_row = predictor->num_pred_one_row();
@@ -1665,9 +1700,6 @@ using Falcata::gpuAssert;
 std::function<std::vector<double>(int row_idx)>
 RowFunctionFromDenseMatrix(const void* data, int num_row, int num_col, int data_type, int is_row_major);
 
-std::function<std::vector<std::pair<int, double>>(int row_idx)>
-RowPairFunctionFromDenseMatrix(const void* data, int num_row, int num_col, int data_type, int is_row_major);
-
 template <typename T, bool IS_FLOAT16 = false>
 void SampleDenseSmallInt(const void** data, const std::vector<int32_t>& sample_indices,
                          const int32_t* nrow, int32_t ncol, const int* is_row_major,
@@ -1679,9 +1711,6 @@ void SampleDenseFloat(const void** data, const std::vector<int32_t>& sample_indi
                       const int32_t* nrow, int32_t ncol, const int* is_row_major,
                       std::vector<std::vector<double>>* sample_values,
                       std::vector<std::vector<int>>* sample_idx);
-
-std::function<std::vector<std::pair<int, double>>(int row_idx)>
-RowPairFunctionFromDenseRows(const void** data, int num_col, int data_type);
 
 template<typename T>
 std::function<std::vector<std::pair<int, double>>(T idx)>
@@ -4835,6 +4864,7 @@ int FLC_BoosterPredictForMatSingleRowFastInit(BoosterHandle handle,
                                                const char* parameter,
                                                FastConfigHandle *out_fastConfig) {
   API_BEGIN();
+  Falcata::CheckDensePredictInput(data_type, ncol);
   Booster* ref_booster = reinterpret_cast<Booster*>(handle);
 
   std::unique_ptr<SingleRowPredictor> single_row_predictor =
@@ -5411,42 +5441,6 @@ void SampleDenseFloat(const void** data, const std::vector<int32_t>& sample_indi
       }
     }
   }
-}
-
-std::function<std::vector<std::pair<int, double>>(int row_idx)>
-RowPairFunctionFromDenseMatrix(const void* data, int num_row, int num_col, int data_type, int is_row_major) {
-  auto inner_function = RowFunctionFromDenseMatrix(data, num_row, num_col, data_type, is_row_major);
-  if (inner_function != nullptr) {
-    return [inner_function] (int row_idx) {
-      auto raw_values = inner_function(row_idx);
-      std::vector<std::pair<int, double>> ret;
-      ret.reserve(raw_values.size());
-      for (int i = 0; i < static_cast<int>(raw_values.size()); ++i) {
-        if (std::fabs(raw_values[i]) > kZeroThreshold || std::isnan(raw_values[i])) {
-          ret.emplace_back(i, raw_values[i]);
-        }
-      }
-      return ret;
-    };
-  }
-  return nullptr;
-}
-
-// data is array of pointers to individual rows
-std::function<std::vector<std::pair<int, double>>(int row_idx)>
-RowPairFunctionFromDenseRows(const void** data, int num_col, int data_type) {
-  return [=](int row_idx) {
-    auto inner_function = RowFunctionFromDenseMatrix(data[row_idx], 1, num_col, data_type, /* is_row_major */ true);
-    auto raw_values = inner_function(0);
-    std::vector<std::pair<int, double>> ret;
-    ret.reserve(raw_values.size());
-    for (int i = 0; i < static_cast<int>(raw_values.size()); ++i) {
-      if (std::fabs(raw_values[i]) > kZeroThreshold || std::isnan(raw_values[i])) {
-        ret.emplace_back(i, raw_values[i]);
-      }
-    }
-    return ret;
-  };
 }
 
 template<typename T, typename T1, typename T2>
