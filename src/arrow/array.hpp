@@ -234,6 +234,8 @@ class ArrowChunkedArray {
         : type_(type), schema_(schema), chunks_(std::move(chunks)), slices_(std::move(slices)) {}
 
    public:
+    enum ArrowType type() const { return type_; }
+    const std::vector<const struct ArrowArray*>& chunks() const { return chunks_; }
     explicit View(std::vector<View> views) {
       if (views.empty()) {
         Log::Fatal("Cannot concatenate an empty list of Arrow views");
@@ -385,6 +387,9 @@ class ArrowChunkedArray {
     }
 
    public:
+    using arrow_type = ArrowT;
+    const std::vector<const struct ArrowArray*>& chunks() const { return chunks_; }
+    const std::vector<int64_t>& chunk_offsets() const { return chunk_offsets_; }
     Iterator<ArrowT, OutputT> begin() const { return Iterator<ArrowT, OutputT>(*this, 0, 0); }
     Iterator<ArrowT, OutputT> end() const {
       return Iterator<ArrowT, OutputT>(*this, chunks_.size(), 0);
