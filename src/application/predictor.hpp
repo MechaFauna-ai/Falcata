@@ -63,6 +63,9 @@ class Predictor {
     // prediction on the booster, so a later or concurrent prediction with another range would change this one
     range_ = boosting->ResolvePredictRange(start_iteration, num_iteration, predict_contrib);
     boosting_ = boosting;
+    is_raw_score_ = is_raw_score;
+    predict_leaf_index_ = predict_leaf_index;
+    predict_contrib_ = predict_contrib;
     num_pred_one_row_ = boosting_->NumPredictOneRow(start_iteration,
         num_iteration, predict_leaf_index, predict_contrib);
     num_feature_ = boosting_->MaxFeatureIdx() + 1;
@@ -142,6 +145,24 @@ class Predictor {
   inline const PredictSparseFunction& GetPredictSparseFunction() const {
     return predict_sparse_fun_;
   }
+
+  /*!
+  * \brief Thread-safe direct prediction from a dense num_feature_-length row buffer.
+  */
+  inline void PredictDenseRow(const double* features, double* output) const {
+    if (predict_leaf_index_) {
+      boosting_->PredictLeafIndexInRange(features, output, range_);
+    } else if (predict_contrib_) {
+      boosting_->PredictContribInRange(features, output, range_);
+    } else if (is_raw_score_) {
+      boosting_->PredictRawInRange(features, output, &early_stop_, range_);
+    } else {
+      boosting_->PredictInRange(features, output, &early_stop_, range_);
+    }
+  }
+
+  inline int num_feature() const { return num_feature_; }
+  inline int num_pred_one_row() const { return num_pred_one_row_; }
 
   /*!
   * \brief predicting on data, then saving result to disk
@@ -369,6 +390,9 @@ class Predictor {
   PredictFunction predict_fun_;
   PredictSparseFunction predict_sparse_fun_;
   PredictionEarlyStopInstance early_stop_;
+  bool is_raw_score_ = false;
+  bool predict_leaf_index_ = false;
+  bool predict_contrib_ = false;
   int num_feature_;
   int num_pred_one_row_;
   std::vector<std::vector<double, Common::AlignmentAllocator<double, kAlignedSize>>> predict_buf_;
