@@ -749,11 +749,15 @@ class Dataset {
    * \param ncol Number of columns
    * \param host_input_possible true when host-resident chunks may be pushed
    *        (reserves device budget for the input staging ring)
+   * \param input_is_device true when the session's first chunk is
+   *        device-resident (selects the float32 / 16-bit tile binning of
+   *        cuda_plan key construct_tile_bin_f32 for the whole session)
    * \param missing_sentinel Raw value binned as if it were NaN (LUT dtypes
    *        only; NaN disables the rewrite)
    */
   CUDADenseBinnerCtx* GPUDenseBinnerBegin(DenseBinnerDType dtype, int ncol,
                                           bool host_input_possible,
+                                          bool input_is_device,
                                           double missing_sentinel);
   #endif  // USE_CUDA
 
