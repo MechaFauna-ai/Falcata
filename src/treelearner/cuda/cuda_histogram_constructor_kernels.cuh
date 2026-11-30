@@ -2482,6 +2482,8 @@ __device__ __forceinline__ void ConstructDiscretizedHistogramDenseInner(
     if (row_batch && use1 && use2 && is_feature_used_bytree == nullptr) {
       // Wide partitions with both columns active: batch 4 rows at a time and prefetch
       // the next 4 row indices to hide idx -> grad + bin load latency. Same integer atomics: bit-identical.
+      // Gating on is_feature_used_bytree == nullptr avoids intra-warp divergence when feature_fraction < 1
+      // mixes use1&&use2 and single-column threads inside the same warp.
       const data_size_t by = static_cast<data_size_t>(blockDim.y);
       data_size_t i = 0;
       if (i + 4 <= num_iteration_this) {
@@ -2531,7 +2533,7 @@ __device__ __forceinline__ void ConstructDiscretizedHistogramDenseInner(
         continue;
       }
       const int32_t packed_grad_hess = shared_hist_packed[i];
-      if (packed_grad_hess == 0) continue;
+      if (packed_grad_hess == 0) continue;  // adding zero is a no-op
       atomicAdd(feature_histogram_ptr + i, packed_grad_hess);
     }
   } else {
@@ -2541,7 +2543,7 @@ __device__ __forceinline__ void ConstructDiscretizedHistogramDenseInner(
         continue;
       }
       const int32_t packed_grad_hess = shared_hist_packed[i];
-      if (packed_grad_hess == 0) continue;
+      if (packed_grad_hess == 0) continue;  // adding zero is a no-op
       const int64_t packed_grad_hess_int64 = (static_cast<int64_t>(static_cast<int16_t>(packed_grad_hess >> 16)) << 32) | (static_cast<int64_t>(packed_grad_hess & 0x0000ffff));
       atomicAdd(feature_histogram_ptr + i, (atomic_add_long_t)(packed_grad_hess_int64));
     }
