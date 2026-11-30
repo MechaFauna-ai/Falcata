@@ -884,6 +884,8 @@ set(
       src/treelearner/serial_tree_learner.cpp
       src/treelearner/tree_learner.cpp
       src/treelearner/voting_parallel_tree_learner.cpp
+      src/utils/common.cpp
+      src/utils/falcata_plan.cpp
       src/utils/openmp_wrapper.cpp
 )
 set(
