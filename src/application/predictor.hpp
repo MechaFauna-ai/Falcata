@@ -147,7 +147,8 @@ class Predictor {
   }
 
   /*!
-  * \brief Thread-safe direct prediction from a dense num_feature_-length row buffer.
+  * \brief Thread-safe direct prediction from a dense num_feature_-length row buffer
+  *        (already zero-padded and zero-threshold sanitized), bypassing vector<pair> staging.
   */
   inline void PredictDenseRow(const double* features, double* output) const {
     if (predict_leaf_index_) {
@@ -163,6 +164,9 @@ class Predictor {
 
   inline int num_feature() const { return num_feature_; }
   inline int num_pred_one_row() const { return num_pred_one_row_; }
+  inline int num_trees_in_range() const {
+    return range_.num_iteration * boosting_->NumModelPerIteration();
+  }
 
   /*!
   * \brief predicting on data, then saving result to disk

@@ -1,5 +1,6 @@
 # coding: utf-8
 import copy
+import ctypes
 import itertools
 import json
 import math
@@ -7,6 +8,7 @@ import pickle
 import platform
 import random
 import re
+from concurrent.futures import ThreadPoolExecutor
 from os import getenv
 from pathlib import Path
 from shutil import copyfile
@@ -14,6 +16,7 @@ from shutil import copyfile
 import numpy as np
 import psutil
 import pytest
+from scipy import sparse
 from scipy.sparse import csc_matrix, csr_matrix, isspmatrix_csc, isspmatrix_csr
 from sklearn.datasets import load_svmlight_file, make_blobs, make_classification, make_multilabel_classification
 from sklearn.metrics import (
@@ -6007,3 +6010,98 @@ def test_set_field_on_validation_set_after_add_valid(rng):
     bst.update()
     reference = lgb.Dataset(X, y, group=[10] * 12, reference=train)
     assert bst.eval_valid()[0][2] == pytest.approx(bst.eval(reference, "reference")[0][2])
+
+
+def test_direct_dense_predict_parity():
+    rng = np.random.default_rng(42)
+    X_train = rng.normal(size=(256, 12)).astype(np.float64)
+    y_train = (X_train[:, 0] - 0.5 * X_train[:, 1] + rng.normal(scale=0.3, size=256) > 0).astype(np.int32)
+    bst = lgb.train(
+        {"objective": "binary", "num_leaves": 15, "verbose": -1, "num_threads": 2, "seed": 7},
+        lgb.Dataset(X_train, y_train),
+        num_boost_round=12,
+    )
+
+    # Edge values: NaN, -0.0, +/-1e-35 (kZeroThreshold), +/-1e-36, +/-1e-34
+    X_edge = rng.normal(size=(32, 12)).astype(np.float64)
+    X_edge[0, 0] = np.nan
+    X_edge[1, 1] = -0.0
+    X_edge[2, 2] = 1e-36
+    X_edge[3, 3] = -1e-36
+    X_edge[4, 4] = 1e-35
+    X_edge[5, 5] = -1e-35
+    X_edge[6, 6] = 1e-34
+    X_edge_csr = sparse.csr_matrix(X_edge)
+
+    # Reference via CSR (unchanged sparse path) across all predict modes + early stopping
+    for kwargs in [
+        {},
+        {"raw_score": True},
+        {"pred_leaf": True},
+        {"pred_contrib": True},
+        {"pred_early_stop": True, "pred_early_stop_freq": 3, "pred_early_stop_margin": 0.5},
+    ]:
+        ref = bst.predict(X_edge_csr, **kwargs)
+        if sparse.issparse(ref):
+            ref = ref.toarray()
+        np.testing.assert_array_equal(bst.predict(X_edge, **kwargs), ref)
+        np.testing.assert_array_equal(bst.predict(np.asfortranarray(X_edge), **kwargs), ref)
+        # Single-row path
+        for r in range(8):
+            np.testing.assert_array_equal(bst.predict(X_edge[r : r + 1], **kwargs), ref[r : r + 1])
+
+    # All supported dense dtypes (both C-order and F-order) vs float64 CSR reference
+    X_small = rng.integers(0, 50, size=(24, 12))
+    for dtype in [np.float64, np.float32, np.float16, np.int8, np.int16, np.uint8, np.uint16]:
+        arr = X_small.astype(dtype)
+        ref = bst.predict(sparse.csr_matrix(arr.astype(np.float64)))
+        np.testing.assert_array_equal(bst.predict(arr), ref)
+        np.testing.assert_array_equal(bst.predict(np.asfortranarray(arr)), ref)
+        np.testing.assert_array_equal(bst.predict(arr[:1]), ref[:1])
+
+    # ncol < num_feature and ncol > num_feature with predict_disable_shape_check=True
+    X_short = X_edge[:, :7].copy()
+    X_short_padded = np.zeros_like(X_edge)
+    X_short_padded[:, :7] = X_short
+    ref_short = bst.predict(X_short_padded)
+    np.testing.assert_array_equal(bst.predict(X_short, predict_disable_shape_check=True), ref_short)
+    np.testing.assert_array_equal(
+        bst.predict(np.asfortranarray(X_short), predict_disable_shape_check=True), ref_short
+    )
+    np.testing.assert_array_equal(
+        bst.predict(X_short[:1], predict_disable_shape_check=True), ref_short[:1]
+    )
+
+    X_wide = np.hstack([X_edge, rng.normal(size=(32, 5))])
+    ref_full = bst.predict(X_edge)
+    np.testing.assert_array_equal(bst.predict(X_wide, predict_disable_shape_check=True), ref_full)
+    np.testing.assert_array_equal(
+        bst.predict(np.asfortranarray(X_wide), predict_disable_shape_check=True), ref_full
+    )
+
+    # Negative ncol must fail cleanly even with predict_disable_shape_check=true
+    out_len = ctypes.c_int64(0)
+    out_buf = (ctypes.c_double * 1)()
+    ret = lgb.basic._LIB.FLC_BoosterPredictForMat(
+        bst._handle,
+        X_edge.ctypes.data_as(ctypes.c_void_p),
+        ctypes.c_int(lgb.basic._C_API_DTYPE_FLOAT64),
+        ctypes.c_int32(1),
+        ctypes.c_int32(-1),
+        ctypes.c_int(1),
+        ctypes.c_int(lgb.basic._C_API_PREDICT_NORMAL),
+        ctypes.c_int(0),
+        ctypes.c_int(-1),
+        ctypes.c_char_p(b"predict_disable_shape_check=true"),
+        ctypes.byref(out_len),
+        out_buf,
+    )
+    assert ret != 0
+
+    # Concurrent single-row calls on the same Booster
+    def _pred_row(idx):
+        return bst.predict(X_edge[idx : idx + 1])
+
+    with ThreadPoolExecutor(max_workers=4) as ex:
+        results = list(ex.map(_pred_row, range(len(X_edge))))
+    np.testing.assert_array_equal(np.concatenate(results), ref_full)
