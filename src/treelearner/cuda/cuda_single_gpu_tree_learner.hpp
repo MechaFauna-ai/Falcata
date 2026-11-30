@@ -683,6 +683,8 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
                                  const data_size_t num_data);
 
   void EnsureClassicColumnView();
+  void UploadCompactSlotMeta(const size_t* p_byte, const int* p_stride,
+                             const int* col_in_p, int num_compact_cols);
 
   // ---- colmajor_fill: when to make the column-major copy and how much to leave free after it ----
   /*! \brief device bytes training can still allocate once the first tree is done (see the definition) */

@@ -727,6 +727,12 @@ bool CUDASingleGPUTreeLearner::PackedSplitReadUsable() const {
 // see ColMajorFillReserveBytes for when one runs). Forced splits switch the hybrid flow off but reach this learner after
 // its Init (GBDT::SetForcedSplit), where HybridGrowthUsable cannot see them yet, so they count directly.
 bool CUDASingleGPUTreeLearner::BuildsOneByteSplitView() const {
+  if (FalcataPlan::Get().orig_split_view) {
+    const CUDAColumnData* col_data = ColumnView();
+    if (col_data != nullptr && col_data->has_original_column_view()) {
+      return false;
+    }
+  }
   return !PackedSplitReadUsable() || !config_->forcedsplits_filename.empty();
 }
 
@@ -764,6 +770,20 @@ void CUDASingleGPUTreeLearner::BuildCompactColumnView() {
   const auto* row_data = cuda_histogram_constructor_->cuda_row_data_internal();
   if (row_data == nullptr || train_data_->num_features() == 0) return;  // no row data was built
   if (row_data->bit_type() != 8 || row_data->is_sparse()) return;  // only dense uint8 path supported
+  // When original per-column GPU buffers were materialized (datasets <= 8 GB),
+  // every column already lives contiguously in VRAM at its native bit width.
+  // Reusing them directly avoids duplicating VRAM, transposing rows into
+  // compact_column_buffer_, blocking on cudaDeviceSynchronize(), and striding
+  // 8-bit rows under split_packed_read8.
+  CUDAColumnData* col_data = ColumnView();
+  if (FalcataPlan::Get().orig_split_view && col_data->has_original_column_view()) {
+    col_data->RestoreOriginalColumnView();
+    compact_packed_view_active_ = false;
+    column_view_reads_full_view_ = false;
+    compact_col_signature_ = 0;
+    col_view_generation_seen_ = col_data->column_view_generation();
+    return;
+  }
   // The whole matrix in the row-major layout is read below only when the compact matrix cannot serve this tree's
   // columns: the row data's matrix, or under colmajor_direct the full view (EnsureFullView there, not here).
 
@@ -795,21 +815,6 @@ void CUDASingleGPUTreeLearner::BuildCompactColumnView() {
   // -- tree traversal restores the original per-column view (see
   // CUDATree::LaunchAddPredictionToScoreKernel) -- and then an unchanged layout
   // no longer means our view is the one in force.
-  CUDAColumnData* col_data = ColumnView();
-  // When original per-column GPU buffers were materialized (datasets <= 8 GB),
-  // every column already lives contiguously in VRAM at its native bit width.
-  // Reusing them directly avoids duplicating VRAM, transposing rows into
-  // compact_column_buffer_, blocking on cudaDeviceSynchronize(), and striding
-  // 8-bit rows under split_packed_read8.
-  if (col_data->has_original_column_view()) {
-    col_data->RestoreOriginalColumnView();
-    compact_packed_view_active_ = false;
-    compact_slot_meta_uploaded_ = false;
-    column_view_reads_full_view_ = false;
-    compact_col_signature_ = 0;
-    col_view_generation_seen_ = col_data->column_view_generation();
-    return;
-  }
   if (sig == compact_col_signature_ && !compact_column_to_orig_.empty() &&
       col_view_generation_seen_ == col_data->column_view_generation()) {
     // Cache hit: layout, source pointers AND published view unchanged.
@@ -960,15 +965,7 @@ void CUDASingleGPUTreeLearner::BuildCompactColumnView() {
     return;
   }
 
-  if (cuda_slot_p_byte_.Size() < static_cast<size_t>(num_compact_cols)) {
-    cuda_slot_p_byte_.Resize(num_compact_cols);
-    cuda_slot_p_stride_.Resize(num_compact_cols);
-    cuda_slot_col_in_p_.Resize(num_compact_cols);
-  }
-  tree_start_uploads_.Upload<size_t>(cuda_slot_p_byte_.RawData(), slot_p_byte_h.data(), num_compact_cols);
-  tree_start_uploads_.Upload<int>(cuda_slot_p_stride_.RawData(), slot_p_stride_h.data(), num_compact_cols);
-  tree_start_uploads_.Upload<int>(cuda_slot_col_in_p_.RawData(), slot_col_in_p_h.data(), num_compact_cols);
-  compact_slot_meta_uploaded_ = true;
+  UploadCompactSlotMeta(slot_p_byte_h.data(), slot_p_stride_h.data(), slot_col_in_p_h.data(), num_compact_cols);
 
   // The gather is the buffer's only consumer on this path, so this is where it
   // gets allocated (moved down from the top of the function).
@@ -1027,6 +1024,19 @@ void CUDASingleGPUTreeLearner::EnsureCompactColumnBuffer(
   compact_column_buffer_.Resize(needed_bytes);
 }
 
+void CUDASingleGPUTreeLearner::UploadCompactSlotMeta(
+    const size_t* p_byte, const int* p_stride, const int* col_in_p, const int num_compact_cols) {
+  if (cuda_slot_p_byte_.Size() < static_cast<size_t>(num_compact_cols)) {
+    cuda_slot_p_byte_.Resize(num_compact_cols);
+    cuda_slot_p_stride_.Resize(num_compact_cols);
+    cuda_slot_col_in_p_.Resize(num_compact_cols);
+  }
+  tree_start_uploads_.Upload<size_t>(cuda_slot_p_byte_.RawData(), p_byte, num_compact_cols);
+  tree_start_uploads_.Upload<int>(cuda_slot_p_stride_.RawData(), p_stride, num_compact_cols);
+  tree_start_uploads_.Upload<int>(cuda_slot_col_in_p_.RawData(), col_in_p, num_compact_cols);
+  compact_slot_meta_uploaded_ = true;
+}
+
 void CUDASingleGPUTreeLearner::EnsureClassicColumnView() {
   if (!compact_packed_view_active_) {
     return;
@@ -1038,15 +1048,8 @@ void CUDASingleGPUTreeLearner::EnsureClassicColumnView() {
   const size_t needed_bytes = static_cast<size_t>(num_compact_cols) * static_cast<size_t>(num_data);
   EnsureCompactColumnBuffer(needed_bytes, num_compact_cols, num_data);
   if (!compact_slot_meta_uploaded_) {
-    if (cuda_slot_p_byte_.Size() < static_cast<size_t>(num_compact_cols)) {
-      cuda_slot_p_byte_.Resize(num_compact_cols);
-      cuda_slot_p_stride_.Resize(num_compact_cols);
-      cuda_slot_col_in_p_.Resize(num_compact_cols);
-    }
-    tree_start_uploads_.Upload<size_t>(cuda_slot_p_byte_.RawData(), compact_slot_p_byte_h_.data(), num_compact_cols);
-    tree_start_uploads_.Upload<int>(cuda_slot_p_stride_.RawData(), compact_slot_p_stride_h_.data(), num_compact_cols);
-    tree_start_uploads_.Upload<int>(cuda_slot_col_in_p_.RawData(), compact_slot_col_in_p_h_.data(), num_compact_cols);
-    compact_slot_meta_uploaded_ = true;
+    UploadCompactSlotMeta(compact_slot_p_byte_h_.data(), compact_slot_p_stride_h_.data(),
+                          compact_slot_col_in_p_h_.data(), num_compact_cols);
   }
   if (compact_gather_src_ == cuda_histogram_constructor_->compact_data_device()) {
     // cuda_plan key pair_code5: the compact view's nibbles may not be written yet
