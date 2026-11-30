@@ -4,10 +4,13 @@ import ctypes
 import itertools
 import json
 import math
+import os
 import pickle
 import platform
 import random
 import re
+import subprocess
+import sys
 from concurrent.futures import ThreadPoolExecutor
 from os import getenv
 from pathlib import Path
@@ -30,6 +33,15 @@ from sklearn.metrics import (
 from sklearn.model_selection import GroupKFold, TimeSeriesSplit, train_test_split
 
 import falcata as lgb
+from falcata.basic import (
+    _C_API_DTYPE_FLOAT64,
+    _C_API_DTYPE_INT32,
+    _C_API_DTYPE_INT64,
+    _C_API_PREDICT_CONTRIB,
+    _C_API_PREDICT_NORMAL,
+    _LIB,
+    _safe_call,
+)
 
 from .utils import (
     SERIALIZERS,
@@ -6337,3 +6349,225 @@ def test_treeshap_cache_invalidation_and_deep_tree():
         c_set, lgb.Booster(model_str=bst_mut.model_to_string()).predict(X_test, pred_contrib=True)
     )
     np.testing.assert_allclose(c_set.sum(axis=1), bst_mut.predict(X_test, raw_score=True), rtol=1e-12)
+
+
+def test_sparse_csr_csc_direct_predict_parity():
+    rng = np.random.default_rng(123)
+    # 1. Parallel CSC transpose (>=64 cols, >=128 rows, >=32768 nnz) + CSR f32/f64, int32/int64 indptr
+    n_train, n_feat = 256, 80
+    X_tr = rng.normal(size=(n_train, n_feat))
+    y_tr = (X_tr[:, 0] - 0.5 * X_tr[:, 3] + 0.3 * X_tr[:, 7] > 0).astype(np.int32)
+    bst = lgb.train(
+        {"objective": "binary", "num_leaves": 15, "verbose": -1, "num_threads": 2, "seed": 7},
+        lgb.Dataset(X_tr, y_tr),
+        num_boost_round=12,
+    )
+
+    X_te = rng.normal(size=(600, n_feat))
+    X_te[rng.random(X_te.shape) < 0.25] = 0.0
+    X_te[0, 0] = np.nan
+    X_te[1, 1] = 1e-36
+    X_te[2, 2] = -1e-36
+    X_te[3, 3] = 1e-34
+
+    ref_normal = bst.predict(X_te, num_threads=4)
+    ref_raw = bst.predict(X_te, raw_score=True, num_threads=4)
+    ref_leaf = bst.predict(X_te, pred_leaf=True, num_threads=4)
+    ref_es = bst.predict(X_te, pred_early_stop=True, pred_early_stop_freq=2, num_threads=4)
+    # For CSC, entries with |v| <= 1e-35 are treated as 0 (matching FLC_BoosterPredictForCSC)
+    X_te_csc_ref = X_te.copy()
+    X_te_csc_ref[np.abs(X_te_csc_ref) <= 1e-35] = 0.0
+    ref_csc_normal = bst.predict(X_te_csc_ref, num_threads=4)
+
+    for dtype in (np.float64, np.float32):
+        csr = sparse.csr_matrix(X_te.astype(dtype))
+        csc = sparse.csc_matrix(X_te.astype(dtype))
+        ref_d = bst.predict(X_te.astype(dtype), num_threads=4)
+        ref_d_csc = bst.predict(X_te_csc_ref.astype(dtype), num_threads=4)
+        np.testing.assert_array_equal(bst.predict(csr, num_threads=4), ref_d)
+        np.testing.assert_array_equal(bst.predict(csc, num_threads=4), ref_d_csc)
+        np.testing.assert_array_equal(bst.predict(csc, num_threads=1), ref_d_csc)
+
+    csr64 = sparse.csr_matrix(X_te)
+    np.testing.assert_array_equal(bst.predict(csr64, raw_score=True, num_threads=4), ref_raw)
+    np.testing.assert_array_equal(bst.predict(csr64, pred_leaf=True, num_threads=4), ref_leaf)
+    np.testing.assert_array_equal(
+        bst.predict(csr64, pred_early_stop=True, pred_early_stop_freq=2, num_threads=4), ref_es
+    )
+    np.testing.assert_array_equal(
+        bst.predict(csr64[:16], pred_contrib=True, num_threads=4).toarray(),
+        bst.predict(X_te[:16], pred_contrib=True, num_threads=4),
+    )
+
+    # int64 indptr on CSR & CSC
+    csr_i64 = sparse.csr_matrix(X_te)
+    csr_i64.indptr = csr_i64.indptr.astype(np.int64)
+    np.testing.assert_array_equal(bst.predict(csr_i64, num_threads=4), ref_normal)
+    csc_i64 = sparse.csc_matrix(X_te)
+    csc_i64.indptr = csc_i64.indptr.astype(np.int64)
+    np.testing.assert_array_equal(bst.predict(csc_i64, num_threads=4), ref_csc_normal)
+
+    # 2. Fewer & extra columns with predict_disable_shape_check=True
+    X_short = X_te[:32, :40]
+    X_short_pad = np.zeros((32, n_feat), dtype=np.float64)
+    X_short_pad[:, :40] = X_short
+    np.testing.assert_array_equal(
+        bst.predict(sparse.csr_matrix(X_short), predict_disable_shape_check=True, num_threads=2),
+        bst.predict(X_short_pad, num_threads=2),
+    )
+    np.testing.assert_array_equal(
+        bst.predict(sparse.csc_matrix(X_short), predict_disable_shape_check=True, num_threads=2),
+        bst.predict(np.where(np.abs(X_short_pad) <= 1e-35, 0.0, X_short_pad), num_threads=2),
+    )
+    X_extra = np.hstack([X_te[:32], np.ones((32, 10))])
+    np.testing.assert_array_equal(
+        bst.predict(sparse.csr_matrix(X_extra), predict_disable_shape_check=True, num_threads=2),
+        ref_normal[:32],
+    )
+    np.testing.assert_array_equal(
+        bst.predict(sparse.csc_matrix(X_extra), predict_disable_shape_check=True, num_threads=2),
+        ref_csc_normal[:32],
+    )
+
+    # 3. Single-row CSR (default empty parameter, explicit parameter, concurrent threads, and FastConfig)
+    row0 = csr64[:1]
+    assert bst.predict(row0)[0] == ref_normal[0]
+    assert bst.predict(row0, num_threads=1)[0] == ref_normal[0]
+    rows_single = [csr64[i : i + 1] for i in range(16)]
+    with ThreadPoolExecutor(max_workers=4) as ex:
+        futs = [ex.submit(bst.predict, r) for r in rows_single]
+        got_conc = np.array([f.result()[0] for f in futs])
+    np.testing.assert_array_equal(got_conc, ref_normal[:16])
+
+    fc = ctypes.c_void_p()
+    _safe_call(
+        _LIB.FLC_BoosterPredictForCSRSingleRowFastInit(
+            bst._handle,
+            ctypes.c_int(_C_API_PREDICT_NORMAL),
+            ctypes.c_int(0),
+            ctypes.c_int(-1),
+            ctypes.c_int(_C_API_DTYPE_FLOAT64),
+            ctypes.c_int64(n_feat),
+            ctypes.c_char_p(b""),
+            ctypes.byref(fc),
+        )
+    )
+    try:
+        for indptr_dtype, c_indptr_type in ((np.int32, _C_API_DTYPE_INT32), (np.int64, _C_API_DTYPE_INT64)):
+            indptr = np.ascontiguousarray(row0.indptr, dtype=indptr_dtype)
+            indices = np.ascontiguousarray(row0.indices, dtype=np.int32)
+            data = np.ascontiguousarray(row0.data, dtype=np.float64)
+            out_len = ctypes.c_int64(0)
+            out_val = (ctypes.c_double * 1)()
+            _safe_call(
+                _LIB.FLC_BoosterPredictForCSRSingleRowFast(
+                    fc,
+                    indptr.ctypes.data_as(ctypes.c_void_p),
+                    ctypes.c_int(c_indptr_type),
+                    indices.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                    data.ctypes.data_as(ctypes.c_void_p),
+                    ctypes.c_int64(len(indptr)),
+                    ctypes.c_int64(len(data)),
+                    ctypes.byref(out_len),
+                    out_val,
+                )
+            )
+            assert out_len.value == 1
+            assert out_val[0] == ref_normal[0]
+    finally:
+        _safe_call(_LIB.FLC_FastConfigFree(fc))
+
+    # 4. Ultra-wide (>100,000 features) CSR & CSC map-lookup path (PredictMapRow / GetLeafByMap)
+    n_wide = 100500
+    w_rows = np.repeat(np.arange(150, dtype=np.int32), 15)
+    w_cols = rng.integers(0, n_wide, size=150 * 15, dtype=np.int32)
+    w_vals = rng.normal(size=150 * 15).astype(np.float64)
+    X_w_csr = sparse.csr_matrix((w_vals, (w_rows, w_cols)), shape=(150, n_wide))
+    X_w_csc = X_w_csr.tocsc()
+    y_w = rng.integers(0, 2, size=150).astype(np.int32)
+    bst_w = lgb.train(
+        {"objective": "binary", "num_leaves": 7, "min_data_in_leaf": 5, "verbose": -1, "num_threads": 2, "seed": 9},
+        lgb.Dataset(X_w_csr, y_w),
+        num_boost_round=8,
+    )
+    p_w_csr = bst_w.predict(X_w_csr, num_threads=4)
+    p_w_csc = bst_w.predict(X_w_csc, num_threads=4)
+    np.testing.assert_array_equal(p_w_csr, p_w_csc)
+    assert bst_w.predict(X_w_csr[:1])[0] == p_w_csr[0]
+    np.testing.assert_array_equal(
+        bst_w.predict(X_w_csr, pred_leaf=True, num_threads=4),
+        bst_w.predict(X_w_csc, pred_leaf=True, num_threads=4),
+    )
+
+    # 5. Direct C API FLC_BoosterPredictForCSR with C_API_PREDICT_CONTRIB + negative/out-of-range/duplicate indices
+    out_contrib = np.empty((4, n_feat + 1), dtype=np.float64)
+    out_len = ctypes.c_int64(0)
+    csr4 = sparse.csr_matrix(X_te[:4])
+    _safe_call(
+        _LIB.FLC_BoosterPredictForCSR(
+            bst._handle,
+            np.ascontiguousarray(csr4.indptr, dtype=np.int32).ctypes.data_as(ctypes.c_void_p),
+            ctypes.c_int(_C_API_DTYPE_INT32),
+            np.ascontiguousarray(csr4.indices, dtype=np.int32).ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+            np.ascontiguousarray(csr4.data, dtype=np.float64).ctypes.data_as(ctypes.c_void_p),
+            ctypes.c_int(_C_API_DTYPE_FLOAT64),
+            ctypes.c_int64(len(csr4.indptr)),
+            ctypes.c_int64(len(csr4.data)),
+            ctypes.c_int64(n_feat),
+            ctypes.c_int(_C_API_PREDICT_CONTRIB),
+            ctypes.c_int(0),
+            ctypes.c_int(-1),
+            ctypes.c_char_p(b""),
+            ctypes.byref(out_len),
+            out_contrib.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+        )
+    )
+    assert out_len.value == 4 * (n_feat + 1)
+    np.testing.assert_array_equal(out_contrib, bst.predict(X_te[:4], pred_contrib=True, num_threads=4))
+
+    # Duplicate, negative, and out-of-range CSR indices (last valid entry wins; invalid indices ignored)
+    raw_indptr = np.array([0, 5], dtype=np.int32)
+    raw_indices = np.array([-1, 0, 0, 3, n_feat + 5], dtype=np.int32)
+    raw_data = np.array([99.0, 1.5, -2.5, 4.0, 88.0], dtype=np.float64)
+    out_dup = np.empty(1, dtype=np.float64)
+    _safe_call(
+        _LIB.FLC_BoosterPredictForCSR(
+            bst._handle,
+            raw_indptr.ctypes.data_as(ctypes.c_void_p),
+            ctypes.c_int(_C_API_DTYPE_INT32),
+            raw_indices.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+            raw_data.ctypes.data_as(ctypes.c_void_p),
+            ctypes.c_int(_C_API_DTYPE_FLOAT64),
+            ctypes.c_int64(2),
+            ctypes.c_int64(5),
+            ctypes.c_int64(n_feat),
+            ctypes.c_int(_C_API_PREDICT_NORMAL),
+            ctypes.c_int(0),
+            ctypes.c_int(-1),
+            ctypes.c_char_p(b""),
+            ctypes.byref(out_len),
+            out_dup.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+        )
+    )
+    expected_row = np.zeros((1, n_feat), dtype=np.float64)
+    expected_row[0, 0] = -2.5
+    expected_row[0, 3] = 4.0
+    assert out_dup[0] == bst.predict(expected_row, num_threads=1)[0]
+
+    # 6. Parallel CSC transpose under reduced OpenMP team (OMP_THREAD_LIMIT=1 with num_threads=4)
+    sub_code = (
+        "import numpy as np, falcata as lgb; from scipy import sparse; "
+        "rng = np.random.default_rng(123); "
+        "X_tr = rng.normal(size=(256, 80)); "
+        "y_tr = (X_tr[:, 0] - 0.5 * X_tr[:, 3] + 0.3 * X_tr[:, 7] > 0).astype(np.int32); "
+        "bst = lgb.train({'objective': 'binary', 'num_leaves': 15, 'verbose': -1, 'num_threads': 1, 'seed': 7}, "
+        "lgb.Dataset(X_tr, y_tr), num_boost_round=12); "
+        "X_te = rng.normal(size=(600, 80)); "
+        "p_csc = bst.predict(sparse.csc_matrix(X_te), num_threads=4); "
+        "p_ref = bst.predict(X_te, num_threads=1); "
+        "np.testing.assert_array_equal(p_csc, p_ref)"
+    )
+    env = os.environ.copy()
+    env["OMP_THREAD_LIMIT"] = "1"
+    proc = subprocess.run([sys.executable, "-c", sub_code], env=env, capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, f"OMP_THREAD_LIMIT=1 CSC check failed:\n{proc.stderr}"

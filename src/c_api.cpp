@@ -436,6 +436,296 @@ static inline const double* PrepareDenseBatchRow(const void* data, int data_type
   return dst_slot;
 }
 
+static inline void CheckCSRDataTypes(int indptr_type, int data_type, const char* err_msg) {
+  if ((data_type != C_API_DTYPE_FLOAT32 && data_type != C_API_DTYPE_FLOAT64) ||
+      (indptr_type != C_API_DTYPE_INT32 && indptr_type != C_API_DTYPE_INT64)) {
+    Log::Fatal("%s", err_msg);
+  }
+}
+
+static inline void ReadCSRRowBounds(const void* indptr, int indptr_type, int64_t row_idx,
+                                    int64_t* out_start, int64_t* out_end) {
+  if (indptr_type == C_API_DTYPE_INT32) {
+    const int32_t* ptr = reinterpret_cast<const int32_t*>(indptr);
+    *out_start = ptr[row_idx];
+    *out_end = ptr[row_idx + 1];
+  } else {
+    const int64_t* ptr = reinterpret_cast<const int64_t*>(indptr);
+    *out_start = ptr[row_idx];
+    *out_end = ptr[row_idx + 1];
+  }
+}
+
+// RAII guard ensuring scattered entries in a reusable dense buffer are always cleared to 0.0,
+// even if prediction throws.
+struct ScopedSparseBufClear {
+  double* buf;
+  int num_feature;
+  const int32_t* indices;
+  int64_t start;
+  int64_t end;
+  ~ScopedSparseBufClear() {
+    if (buf == nullptr) return;
+    const size_t nnz = static_cast<size_t>(std::max<int64_t>(0, end - start));
+    if (nnz > static_cast<size_t>(num_feature / 2)) {
+      std::memset(buf, 0, sizeof(double) * static_cast<size_t>(num_feature));
+    } else {
+      for (int64_t k = start; k < end; ++k) {
+        const int idx = indices[k];
+        if (idx >= 0 && idx < num_feature) {
+          buf[idx] = 0.0;
+        }
+      }
+    }
+  }
+};
+
+template <typename DataT>
+static inline void PredictCSRRowTyped(const Predictor* predictor, const int32_t* indices, const DataT* data_ptr,
+                                      int64_t start, int64_t end, std::vector<double>* dense_buf,
+                                      std::unordered_map<int, double>* map_buf, double* out_row) {
+  const int num_feature = predictor->num_feature();
+  const size_t row_nnz = static_cast<size_t>(std::max<int64_t>(0, end - start));
+  if (!predictor->is_predict_contrib() && num_feature > Predictor::kSparseFeatureThreshold &&
+      row_nnz < static_cast<size_t>(0.01 * num_feature)) {
+    map_buf->clear();
+    for (int64_t k = start; k < end; ++k) {
+      const int idx = indices[k];
+      if (idx >= 0 && idx < num_feature) {
+        (*map_buf)[idx] = static_cast<double>(data_ptr[k]);
+      }
+    }
+    predictor->PredictMapRow(*map_buf, out_row);
+    return;
+  }
+  if (dense_buf->size() != static_cast<size_t>(num_feature)) {
+    dense_buf->assign(static_cast<size_t>(num_feature), 0.0);
+  }
+  double* buf = dense_buf->data();
+  for (int64_t k = start; k < end; ++k) {
+    const int idx = indices[k];
+    if (idx >= 0 && idx < num_feature) {
+      buf[idx] = static_cast<double>(data_ptr[k]);
+    }
+  }
+  ScopedSparseBufClear clearer{buf, num_feature, indices, start, end};
+  predictor->PredictDenseRow(buf, out_row);
+}
+
+static inline void PredictCSRRowDirect(const Predictor* predictor, const void* indptr, int indptr_type,
+                                       const int32_t* indices, const void* data, int data_type,
+                                       int64_t row_idx, std::vector<double>* dense_buf,
+                                       std::unordered_map<int, double>* map_buf, double* out_row) {
+  int64_t start = 0;
+  int64_t end = 0;
+  ReadCSRRowBounds(indptr, indptr_type, row_idx, &start, &end);
+  if (data_type == C_API_DTYPE_FLOAT32) {
+    PredictCSRRowTyped(predictor, indices, reinterpret_cast<const float*>(data), start, end,
+                       dense_buf, map_buf, out_row);
+  } else {
+    PredictCSRRowTyped(predictor, indices, reinterpret_cast<const double*>(data), start, end,
+                       dense_buf, map_buf, out_row);
+  }
+}
+
+// O(nnz + nrow) CSC-to-CSR transpose matching CSC_RowIterator::Get semantics bit-for-bit:
+//   - columns processed in order 0 .. copy_cols - 1
+//   - within each sorted column, negative row index stops the column, duplicate row index keeps first entry
+//   - filters by (fabs(val) > kZeroThreshold || isnan(val)), matching FLC_BoosterPredictForCSC
+template <typename PtrT, typename DataT>
+static void TransposeCSCToCSRTyped(const PtrT* col_ptr, const int32_t* row_indices, const DataT* data,
+                                   int32_t nrow, int copy_cols, int n_threads,
+                                   std::vector<int64_t>* csr_indptr,
+                                   std::vector<int32_t>* csr_indices,
+                                   std::vector<double>* csr_values) {
+  csr_indptr->assign(static_cast<size_t>(nrow) + 1, 0);
+  if (copy_cols <= 0 || nrow <= 0) {
+    csr_indices->clear();
+    csr_values->clear();
+    return;
+  }
+  const int64_t est_nnz = static_cast<int64_t>(col_ptr[copy_cols]) - static_cast<int64_t>(col_ptr[0]);
+  constexpr size_t kMaxParallelScratchCells = (1u << 20);  // <= 12 MiB total for counts + offsets
+  const int max_threads_by_mem = static_cast<int>(
+      std::min<size_t>(static_cast<size_t>(n_threads), kMaxParallelScratchCells / static_cast<size_t>(nrow)));
+  const int par_threads = std::min<int>(copy_cols, max_threads_by_mem);
+  const bool use_parallel = par_threads > 1 && copy_cols >= 64 && nrow >= 128 && est_nnz >= 32768;
+
+  if (use_parallel) {
+    // Partition [0, copy_cols) into par_threads contiguous slices balanced by column nnz so
+    // per-row output stays in strictly ascending column order (bit-identical to serial).
+    std::vector<int> col_bounds(static_cast<size_t>(par_threads) + 1, 0);
+    col_bounds[0] = 0;
+    col_bounds[static_cast<size_t>(par_threads)] = copy_cols;
+    const int64_t base_ptr = static_cast<int64_t>(col_ptr[0]);
+    for (int t = 1; t < par_threads; ++t) {
+      const PtrT target = static_cast<PtrT>(base_ptr + (est_nnz * t) / par_threads);
+      const PtrT* it = std::lower_bound(col_ptr, col_ptr + copy_cols, target);
+      int c = static_cast<int>(it - col_ptr);
+      if (c < col_bounds[static_cast<size_t>(t) - 1]) {
+        c = col_bounds[static_cast<size_t>(t) - 1];
+      }
+      col_bounds[static_cast<size_t>(t)] = c;
+    }
+
+    const size_t nrow_sz = static_cast<size_t>(nrow);
+    std::vector<int32_t> local_counts(static_cast<size_t>(par_threads) * nrow_sz, 0);
+    // Iterate over slices rather than omp_get_thread_num() so every slice is processed even if
+    // the OpenMP runtime supplies a smaller team (e.g. OMP_THREAD_LIMIT, OMP_DYNAMIC, nested team).
+    #pragma omp parallel for num_threads(par_threads) schedule(static, 1)
+    for (int t = 0; t < par_threads; ++t) {
+      const int c0 = col_bounds[static_cast<size_t>(t)];
+      const int c1 = col_bounds[static_cast<size_t>(t) + 1];
+      int32_t* cnt = local_counts.data() + static_cast<size_t>(t) * nrow_sz;
+      for (int j = c0; j < c1; ++j) {
+        const int64_t start = static_cast<int64_t>(col_ptr[j]);
+        const int64_t end = static_cast<int64_t>(col_ptr[j + 1]);
+        int32_t prev_row = -1;
+        for (int64_t k = start; k < end; ++k) {
+          const int32_t r = row_indices[k];
+          if (r < 0) break;
+          if (r == prev_row) continue;
+          prev_row = r;
+          if (r >= nrow) break;
+          const double v = static_cast<double>(data[k]);
+          if (std::fabs(v) > kZeroThreshold || std::isnan(v)) {
+            ++cnt[static_cast<size_t>(r)];
+          }
+        }
+      }
+    }
+
+    std::vector<int64_t> local_offsets(static_cast<size_t>(par_threads) * nrow_sz, 0);
+    int64_t running = 0;
+    for (size_t r = 0; r < nrow_sz; ++r) {
+      (*csr_indptr)[r] = running;
+      int64_t row_off = running;
+      for (int t = 0; t < par_threads; ++t) {
+        const size_t idx = static_cast<size_t>(t) * nrow_sz + r;
+        local_offsets[idx] = row_off;
+        row_off += local_counts[idx];
+      }
+      running = row_off;
+    }
+    (*csr_indptr)[nrow_sz] = running;
+
+    const size_t total_nnz = static_cast<size_t>(running);
+    csr_indices->resize(total_nnz);
+    csr_values->resize(total_nnz);
+    if (total_nnz == 0) {
+      return;
+    }
+    int32_t* out_idx = csr_indices->data();
+    double* out_val = csr_values->data();
+    #pragma omp parallel for num_threads(par_threads) schedule(static, 1)
+    for (int t = 0; t < par_threads; ++t) {
+      const int c0 = col_bounds[static_cast<size_t>(t)];
+      const int c1 = col_bounds[static_cast<size_t>(t) + 1];
+      int64_t* cur = local_offsets.data() + static_cast<size_t>(t) * nrow_sz;
+      for (int j = c0; j < c1; ++j) {
+        const int64_t start = static_cast<int64_t>(col_ptr[j]);
+        const int64_t end = static_cast<int64_t>(col_ptr[j + 1]);
+        int32_t prev_row = -1;
+        for (int64_t k = start; k < end; ++k) {
+          const int32_t r = row_indices[k];
+          if (r < 0) break;
+          if (r == prev_row) continue;
+          prev_row = r;
+          if (r >= nrow) break;
+          const double v = static_cast<double>(data[k]);
+          if (std::fabs(v) > kZeroThreshold || std::isnan(v)) {
+            const int64_t pos = cur[static_cast<size_t>(r)]++;
+            out_idx[pos] = j;
+            out_val[pos] = v;
+          }
+        }
+      }
+    }
+    return;
+  }
+
+  int64_t* counts = csr_indptr->data() + 1;
+  for (int j = 0; j < copy_cols; ++j) {
+    const int64_t start = static_cast<int64_t>(col_ptr[j]);
+    const int64_t end = static_cast<int64_t>(col_ptr[j + 1]);
+    int32_t prev_row = -1;
+    for (int64_t k = start; k < end; ++k) {
+      const int32_t r = row_indices[k];
+      if (r < 0) break;
+      if (r == prev_row) continue;
+      prev_row = r;
+      if (r >= nrow) break;
+      const double v = static_cast<double>(data[k]);
+      if (std::fabs(v) > kZeroThreshold || std::isnan(v)) {
+        ++counts[r];
+      }
+    }
+  }
+  for (int32_t r = 0; r < nrow; ++r) {
+    (*csr_indptr)[static_cast<size_t>(r) + 1] += (*csr_indptr)[static_cast<size_t>(r)];
+  }
+  const size_t total_nnz = static_cast<size_t>(csr_indptr->back());
+  csr_indices->resize(total_nnz);
+  csr_values->resize(total_nnz);
+  if (total_nnz == 0) {
+    return;
+  }
+  std::vector<int64_t> cursor(csr_indptr->begin(), csr_indptr->begin() + nrow);
+  int32_t* out_idx = csr_indices->data();
+  double* out_val = csr_values->data();
+  for (int j = 0; j < copy_cols; ++j) {
+    const int64_t start = static_cast<int64_t>(col_ptr[j]);
+    const int64_t end = static_cast<int64_t>(col_ptr[j + 1]);
+    int32_t prev_row = -1;
+    for (int64_t k = start; k < end; ++k) {
+      const int32_t r = row_indices[k];
+      if (r < 0) break;
+      if (r == prev_row) continue;
+      prev_row = r;
+      if (r >= nrow) break;
+      const double v = static_cast<double>(data[k]);
+      if (std::fabs(v) > kZeroThreshold || std::isnan(v)) {
+        const int64_t pos = cursor[static_cast<size_t>(r)]++;
+        out_idx[pos] = j;
+        out_val[pos] = v;
+      }
+    }
+  }
+}
+
+static void TransposeCSCToCSR(const void* col_ptr, int col_ptr_type, const int32_t* row_indices,
+                              const void* data, int data_type, int32_t nrow, int copy_cols,
+                              int n_threads, std::vector<int64_t>* csr_indptr,
+                              std::vector<int32_t>* csr_indices,
+                              std::vector<double>* csr_values) {
+  if (data_type == C_API_DTYPE_FLOAT32) {
+    if (col_ptr_type == C_API_DTYPE_INT32) {
+      TransposeCSCToCSRTyped(reinterpret_cast<const int32_t*>(col_ptr), row_indices,
+                             reinterpret_cast<const float*>(data), nrow, copy_cols, n_threads,
+                             csr_indptr, csr_indices, csr_values);
+      return;
+    } else if (col_ptr_type == C_API_DTYPE_INT64) {
+      TransposeCSCToCSRTyped(reinterpret_cast<const int64_t*>(col_ptr), row_indices,
+                             reinterpret_cast<const float*>(data), nrow, copy_cols, n_threads,
+                             csr_indptr, csr_indices, csr_values);
+      return;
+    }
+  } else if (data_type == C_API_DTYPE_FLOAT64) {
+    if (col_ptr_type == C_API_DTYPE_INT32) {
+      TransposeCSCToCSRTyped(reinterpret_cast<const int32_t*>(col_ptr), row_indices,
+                             reinterpret_cast<const double*>(data), nrow, copy_cols, n_threads,
+                             csr_indptr, csr_indices, csr_values);
+      return;
+    } else if (col_ptr_type == C_API_DTYPE_INT64) {
+      TransposeCSCToCSRTyped(reinterpret_cast<const int64_t*>(col_ptr), row_indices,
+                             reinterpret_cast<const double*>(data), nrow, copy_cols, n_threads,
+                             csr_indptr, csr_indices, csr_values);
+      return;
+    }
+  }
+  Log::Fatal("Unknown data type in CSC matrix");
+}
+
 // Single row predictor to abstract away caching logic
 class SingleRowPredictorInner {
  public:
@@ -556,6 +846,18 @@ struct SingleRowPredictor {
     *out_len = single_row_predictor_inner->num_pred_in_one_row;
   }
 
+  void PredictCSR(const void* indptr, int indptr_type, const int32_t* indices, const void* data,
+                  double* out_result, int64_t* out_len) const {
+    CheckCSRDataTypes(indptr_type, data_type, "Unknown data type in RowFunctionFromCSR");
+    UNIQUE_LOCK(single_row_predictor_mutex)
+    yamc::shared_lock<yamc::alternate::shared_mutex> booster_shared_lock(booster_mutex);
+    RefreshInnerLocked();
+
+    PredictCSRRowDirect(single_row_predictor_inner->predictor(), indptr, indptr_type, indices,
+                        data, data_type, 0, &csr_dense_buf_, &csr_map_buf_, out_result);
+    *out_len = single_row_predictor_inner->num_pred_in_one_row;
+  }
+
  public:
   Config config;
   const int data_type;
@@ -566,6 +868,9 @@ struct SingleRowPredictor {
   mutable std::unique_ptr<SingleRowPredictorInner> single_row_predictor_inner;
   // reusable dense row staging buffer (protected by single_row_predictor_mutex)
   mutable std::vector<double> dense_row_buf_;
+  // reusable scratch buffers for direct CSR fast single-row prediction
+  mutable std::vector<double> csr_dense_buf_;
+  mutable std::unordered_map<int, double> csr_map_buf_;
 
   // Prevent the booster from being modified while we have a predictor relying on it during prediction
   yamc::alternate::shared_mutex *booster_mutex;
@@ -1504,6 +1809,152 @@ class Booster {
       OMP_THROW_EX();
     }
     *out_len = num_pred_in_one_row * nrow;
+  }
+
+  void PredictCSRSingleRow(int start_iteration, int num_iteration, int predict_type,
+                           const void* indptr, int indptr_type, const int32_t* indices,
+                           const void* data, int data_type, int32_t ncol,
+                           const Config& config, double* out_result, int64_t* out_len) {
+    CheckPredictType(predict_type);
+    CheckCSRDataTypes(indptr_type, data_type, "Unknown data type in RowFunctionFromCSR");
+    static thread_local std::vector<double> tl_csr_buf;
+    static thread_local std::unordered_map<int, double> tl_csr_map;
+    // Covers the entire dense CSR threshold (<= 100,000 features = <= 800 KiB/thread) without reallocating.
+    constexpr size_t kMaxRetainedTlsFeatures = 131072;
+    struct TlsRetentionGuard {
+      std::vector<double>* buf;
+      std::unordered_map<int, double>* map;
+      ~TlsRetentionGuard() {
+        if (buf->capacity() > kMaxRetainedTlsFeatures) {
+          std::vector<double>().swap(*buf);
+        }
+        if (map->bucket_count() > kMaxRetainedTlsFeatures) {
+          std::unordered_map<int, double>().swap(*map);
+        }
+      }
+    } tls_guard{&tl_csr_buf, &tl_csr_map};
+    {
+      SHARED_LOCK(mutex_);
+      if (!config.predict_disable_shape_check && ncol != boosting_->MaxFeatureIdx() + 1) {
+        Log::Fatal("The number of features in data (%d) is not the same as it was in training data (%d).\n"
+                   "You can set ``predict_disable_shape_check=true`` to discard this error, "
+                   "but please be aware what you are doing.",
+                   ncol, boosting_->MaxFeatureIdx() + 1);
+      }
+      const auto& cached = single_row_predictor_[predict_type];
+      if (cached != nullptr && cached->IsPredictorEqual(config, start_iteration, num_iteration, boosting_.get())) {
+        PredictCSRRowDirect(cached->predictor(), indptr, indptr_type, indices, data, data_type, 0,
+                            &tl_csr_buf, &tl_csr_map, out_result);
+        *out_len = cached->num_pred_in_one_row;
+        return;
+      }
+    }
+    UNIQUE_LOCK(mutex_);
+    if (!config.predict_disable_shape_check && ncol != boosting_->MaxFeatureIdx() + 1) {
+      Log::Fatal("The number of features in data (%d) is not the same as it was in training data (%d).\n"
+                 "You can set ``predict_disable_shape_check=true`` to discard this error, "
+                 "but please be aware what you are doing.",
+                 ncol, boosting_->MaxFeatureIdx() + 1);
+    }
+    auto& slot = single_row_predictor_[predict_type];
+    if (slot == nullptr || !slot->IsPredictorEqual(config, start_iteration, num_iteration, boosting_.get())) {
+      slot.reset(new SingleRowPredictorInner(predict_type, boosting_.get(), config, start_iteration, num_iteration));
+    }
+    PredictCSRRowDirect(slot->predictor(), indptr, indptr_type, indices, data, data_type, 0,
+                        &tl_csr_buf, &tl_csr_map, out_result);
+    *out_len = slot->num_pred_in_one_row;
+  }
+
+  void PredictCSR(int start_iteration, int num_iteration, int predict_type,
+                  int32_t nrow, int32_t ncol, const void* indptr, int indptr_type,
+                  const int32_t* indices, const void* data, int data_type,
+                  const Config& config, double* out_result, int64_t* out_len) const {
+    CheckCSRDataTypes(indptr_type, data_type, "Unknown data type in RowFunctionFromCSR");
+    SHARED_LOCK(mutex_);
+    auto predictor = CreatePredictor(start_iteration, num_iteration, predict_type, ncol, config);
+    const int64_t num_pred_in_one_row = predictor->num_pred_one_row();
+    if (nrow <= 0) {
+      *out_len = 0;
+      return;
+    }
+    const int n_threads = static_cast<int>(std::min<int64_t>(OMP_NUM_THREADS(), nrow));
+    if (nrow <= 1 || n_threads <= 1) {
+      std::vector<double> dense_buf;
+      std::unordered_map<int, double> map_buf;
+      for (int32_t i = 0; i < nrow; ++i) {
+        PredictCSRRowDirect(predictor.get(), indptr, indptr_type, indices, data, data_type, i,
+                            &dense_buf, &map_buf,
+                            out_result + static_cast<size_t>(num_pred_in_one_row) * i);
+      }
+    } else {
+      OMP_INIT_EX();
+      #pragma omp parallel num_threads(n_threads)
+      {
+        std::vector<double> dense_buf;
+        std::unordered_map<int, double> map_buf;
+        #pragma omp for schedule(static)
+        for (int32_t i = 0; i < nrow; ++i) {
+          OMP_LOOP_EX_BEGIN();
+          PredictCSRRowDirect(predictor.get(), indptr, indptr_type, indices, data, data_type, i,
+                              &dense_buf, &map_buf,
+                              out_result + static_cast<size_t>(num_pred_in_one_row) * i);
+          OMP_LOOP_EX_END();
+        }
+      }
+      OMP_THROW_EX();
+    }
+    *out_len = num_pred_in_one_row * static_cast<int64_t>(nrow);
+  }
+
+  void PredictCSC(int start_iteration, int num_iteration, int predict_type,
+                  int32_t nrow, int32_t ncol, const void* col_ptr, int col_ptr_type,
+                  const int32_t* row_indices, const void* data, int data_type,
+                  const Config& config, double* out_result, int64_t* out_len) const {
+    CheckCSRDataTypes(col_ptr_type, data_type, "Unknown data type in CSC matrix");
+    SHARED_LOCK(mutex_);
+    auto predictor = CreatePredictor(start_iteration, num_iteration, predict_type, ncol, config);
+    const int64_t num_pred_in_one_row = predictor->num_pred_one_row();
+    if (nrow <= 0) {
+      *out_len = 0;
+      return;
+    }
+    const int num_feature = predictor->num_feature();
+    const int copy_cols = std::max<int>(0, std::min<int>(ncol, num_feature));
+    const int n_threads = static_cast<int>(std::min<int64_t>(OMP_NUM_THREADS(), nrow));
+    std::vector<int64_t> csr_indptr;
+    std::vector<int32_t> csr_indices;
+    std::vector<double> csr_values;
+    TransposeCSCToCSR(col_ptr, col_ptr_type, row_indices, data, data_type, nrow, copy_cols,
+                      OMP_NUM_THREADS(), &csr_indptr, &csr_indices, &csr_values);
+
+    if (nrow <= 1 || n_threads <= 1) {
+      std::vector<double> dense_buf;
+      std::unordered_map<int, double> map_buf;
+      for (int32_t i = 0; i < nrow; ++i) {
+        PredictCSRRowTyped(predictor.get(), csr_indices.data(), csr_values.data(),
+                           csr_indptr[static_cast<size_t>(i)], csr_indptr[static_cast<size_t>(i) + 1],
+                           &dense_buf, &map_buf,
+                           out_result + static_cast<size_t>(num_pred_in_one_row) * i);
+      }
+    } else {
+      OMP_INIT_EX();
+      #pragma omp parallel num_threads(n_threads)
+      {
+        std::vector<double> dense_buf;
+        std::unordered_map<int, double> map_buf;
+        #pragma omp for schedule(static)
+        for (int32_t i = 0; i < nrow; ++i) {
+          OMP_LOOP_EX_BEGIN();
+          PredictCSRRowTyped(predictor.get(), csr_indices.data(), csr_values.data(),
+                             csr_indptr[static_cast<size_t>(i)], csr_indptr[static_cast<size_t>(i) + 1],
+                             &dense_buf, &map_buf,
+                             out_result + static_cast<size_t>(num_pred_in_one_row) * i);
+          OMP_LOOP_EX_END();
+        }
+      }
+      OMP_THROW_EX();
+    }
+    *out_len = num_pred_in_one_row * static_cast<int64_t>(nrow);
   }
 
   void Predict(int start_iteration, int num_iteration, int predict_type, int nrow, int ncol,
@@ -5099,20 +5550,19 @@ int FLC_BoosterPredictForCSR(BoosterHandle handle,
                               int64_t* out_len,
                               double* out_result) {
   API_BEGIN();
+  (void)nelem;
   if (num_col <= 0) {
     Log::Fatal("The number of columns should be greater than zero.");
   } else if (num_col >= INT32_MAX) {
     Log::Fatal("The number of columns should be smaller than INT32_MAX.");
   }
-  auto param = Config::Str2Map(parameter);
-  Config config;
-  config.SetForPrediction(param);
+  std::unique_ptr<Config> owned_config;
+  const Config& config = Falcata::GetPredictionConfig(parameter, &owned_config);
   OMP_SET_NUM_THREADS(config.num_threads);
   Booster* ref_booster = reinterpret_cast<Booster*>(handle);
-  auto get_row_fun = RowFunctionFromCSR<int>(indptr, indptr_type, indices, data, data_type, nindptr, nelem);
   int nrow = CheckedRowCount(nindptr - 1, "FLC_BoosterPredictForCSR");
-  ref_booster->Predict(start_iteration, num_iteration, predict_type, nrow, static_cast<int>(num_col), get_row_fun,
-                       config, out_result, out_len);
+  ref_booster->PredictCSR(start_iteration, num_iteration, predict_type, nrow, static_cast<int32_t>(num_col),
+                          indptr, indptr_type, indices, data, data_type, config, out_result, out_len);
   API_END();
 }
 
@@ -5217,19 +5667,19 @@ int FLC_BoosterPredictForCSRSingleRow(BoosterHandle handle,
                                        int64_t* out_len,
                                        double* out_result) {
   API_BEGIN();
+  (void)nindptr;
+  (void)nelem;
   if (num_col <= 0) {
     Log::Fatal("The number of columns should be greater than zero.");
   } else if (num_col >= INT32_MAX) {
     Log::Fatal("The number of columns should be smaller than INT32_MAX.");
   }
-  auto param = Config::Str2Map(parameter);
-  Config config;
-  config.SetForPrediction(param);
+  std::unique_ptr<Config> owned_config;
+  const Config& config = Falcata::GetPredictionConfig(parameter, &owned_config);
   OMP_SET_NUM_THREADS(config.num_threads);
   Booster* ref_booster = reinterpret_cast<Booster*>(handle);
-  auto get_row_fun = RowFunctionFromCSR<int>(indptr, indptr_type, indices, data, data_type, nindptr, nelem);
-  ref_booster->SetSingleRowPredictorInner(start_iteration, num_iteration, predict_type, config);
-  ref_booster->PredictSingleRow(predict_type, static_cast<int32_t>(num_col), get_row_fun, config, out_result, out_len);
+  ref_booster->PredictCSRSingleRow(start_iteration, num_iteration, predict_type, indptr, indptr_type, indices,
+                                   data, data_type, static_cast<int32_t>(num_col), config, out_result, out_len);
   API_END();
 }
 
@@ -5269,9 +5719,10 @@ int FLC_BoosterPredictForCSRSingleRowFast(FastConfigHandle fastConfig_handle,
                                            int64_t* out_len,
                                            double* out_result) {
   API_BEGIN();
+  (void)nindptr;
+  (void)nelem;
   SingleRowPredictor *single_row_predictor = reinterpret_cast<SingleRowPredictor*>(fastConfig_handle);
-  auto get_row_fun = RowFunctionFromCSR<int>(indptr, indptr_type, indices, data, single_row_predictor->data_type, nindptr, nelem);
-  single_row_predictor->Predict(get_row_fun, out_result, out_len);
+  single_row_predictor->PredictCSR(indptr, indptr_type, indices, data, out_result, out_len);
   API_END();
 }
 
@@ -5293,34 +5744,14 @@ int FLC_BoosterPredictForCSC(BoosterHandle handle,
                               double* out_result) {
   API_BEGIN();
   Booster* ref_booster = reinterpret_cast<Booster*>(handle);
-  auto param = Config::Str2Map(parameter);
-  Config config;
-  config.SetForPrediction(param);
+  std::unique_ptr<Config> owned_config;
+  const Config& config = Falcata::GetPredictionConfig(parameter, &owned_config);
   OMP_SET_NUM_THREADS(config.num_threads);
-  int num_threads = OMP_NUM_THREADS();
   int ncol = static_cast<int>(ncol_ptr - 1);
   CheckCSCRowIndicesSorted(col_ptr, col_ptr_type, indices, ncol_ptr, nelem, "FLC_BoosterPredictForCSC");
-  // one iterator per column for each thread, built by the thread on its first row (in parallel, and only for
-  // the threads that get rows)
-  std::vector<std::vector<CSC_RowIterator>> iterators(num_threads, std::vector<CSC_RowIterator>());
-  std::function<std::vector<std::pair<int, double>>(int row_idx)> get_row_fun =
-      [&iterators, ncol, col_ptr, col_ptr_type, indices, data, data_type, ncol_ptr, nelem](int i) {
-        std::vector<std::pair<int, double>> one_row;
-        one_row.reserve(ncol);
-        const int tid = omp_get_thread_num();
-        if (iterators[tid].empty()) {
-          BuildCSCColumnIterators(&iterators[tid], col_ptr, col_ptr_type, indices, data, data_type, ncol_ptr, nelem);
-        }
-        for (int j = 0; j < ncol; ++j) {
-          auto val = iterators[tid][j].Get(i);
-          if (std::fabs(val) > kZeroThreshold || std::isnan(val)) {
-            one_row.emplace_back(j, val);
-          }
-        }
-        return one_row;
-      };
-  ref_booster->Predict(start_iteration, num_iteration, predict_type, CheckedRowCount(num_row, "FLC_BoosterPredictForCSC"), ncol, get_row_fun, config,
-                       out_result, out_len);
+  ref_booster->PredictCSC(start_iteration, num_iteration, predict_type,
+                          CheckedRowCount(num_row, "FLC_BoosterPredictForCSC"), ncol,
+                          col_ptr, col_ptr_type, indices, data, data_type, config, out_result, out_len);
   API_END();
 }
 
