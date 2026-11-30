@@ -6105,3 +6105,139 @@ def test_direct_dense_predict_parity():
     with ThreadPoolExecutor(max_workers=4) as ex:
         results = list(ex.map(_pred_row, range(len(X_edge))))
     np.testing.assert_array_equal(np.concatenate(results), ref_full)
+
+
+def test_flat_forest_predict_parity_and_invalidation():
+    rng = np.random.default_rng(123)
+    X_train = rng.normal(size=(300, 12)).astype(np.float64)
+    y_bin = (X_train[:, 0] - 0.5 * X_train[:, 1] + rng.normal(scale=0.3, size=300) > 0).astype(np.int32)
+    y_mc3 = rng.integers(0, 3, size=300).astype(np.int32)
+    y_mc5 = rng.integers(0, 5, size=300).astype(np.int32)
+
+    X_test = rng.normal(size=(96, 12)).astype(np.float64)
+    X_test[0, 0] = np.nan
+    X_test[1, 1] = -0.0
+    X_test[2, 2] = 1e-36
+    X_test[3, 3] = -1e-36
+    X_test[4, 4] = 1e-35
+    X_test[5, 5] = -1e-35
+    X_test[6, 6] = 0.0
+    X_test_csr = sparse.csr_matrix(X_test)
+
+    # 1. Binary, zero_as_missing, multiclass (K=3 and K=5), and linear trees vs CSR + TreeSHAP (independent of FlatForest)
+    for params, y in [
+        ({"objective": "binary", "num_leaves": 15, "verbose": -1, "num_threads": 2, "seed": 1}, y_bin),
+        (
+            {
+                "objective": "binary",
+                "num_leaves": 15,
+                "zero_as_missing": True,
+                "verbose": -1,
+                "num_threads": 2,
+                "seed": 2,
+            },
+            y_bin,
+        ),
+        (
+            {"objective": "multiclass", "num_class": 3, "num_leaves": 15, "verbose": -1, "num_threads": 2, "seed": 3},
+            y_mc3,
+        ),
+        (
+            {"objective": "multiclass", "num_class": 5, "num_leaves": 15, "verbose": -1, "num_threads": 2, "seed": 4},
+            y_mc5,
+        ),
+        (
+            {"objective": "regression", "linear_tree": True, "num_leaves": 7, "verbose": -1, "num_threads": 2, "seed": 5},
+            X_train[:, 0],
+        ),
+    ]:
+        bst = lgb.train(params, lgb.Dataset(X_train, y), num_boost_round=13)
+        for kwargs in [
+            {},
+            {"raw_score": True},
+            {"pred_leaf": True},
+            {"start_iteration": 2, "num_iteration": 7},
+            {"pred_early_stop": True, "pred_early_stop_freq": 3, "pred_early_stop_margin": 0.5},
+        ]:
+            ref = bst.predict(X_test_csr, **kwargs)
+            np.testing.assert_array_equal(bst.predict(X_test, **kwargs), ref)
+            np.testing.assert_array_equal(bst.predict(np.asfortranarray(X_test), **kwargs), ref)
+            np.testing.assert_array_equal(bst.predict(X_test[:1], **kwargs), ref[:1])
+        # Independent check against TreeSHAP sum (which traverses original Tree arrays, bypassing FlatForest)
+        if not params.get("linear_tree", False) and params["objective"] == "binary":
+            raw = bst.predict(X_test, raw_score=True)
+            contrib_sum = bst.predict(X_test, pred_contrib=True).sum(axis=1)
+            np.testing.assert_allclose(raw, contrib_sum, rtol=1e-12, atol=1e-12)
+
+    # 2. Categorical feature mixed with numerical
+    X_cat = X_train.copy()
+    X_cat[:, 0] = rng.integers(0, 6, size=300)
+    X_cat_test = X_test.copy()
+    X_cat_test[:, 0] = rng.integers(0, 6, size=96)
+    bst_cat = lgb.train(
+        {"objective": "binary", "num_leaves": 15, "verbose": -1, "num_threads": 2, "seed": 6},
+        lgb.Dataset(X_cat, y_bin, categorical_feature=[0]),
+        num_boost_round=10,
+    )
+    np.testing.assert_array_equal(
+        bst_cat.predict(X_cat_test),
+        bst_cat.predict(sparse.csr_matrix(X_cat_test)),
+    )
+
+    # 3. All 7 dense dtypes (C/F order) + ncol < num_feature & ncol > num_feature
+    bst_bin = lgb.train(
+        {"objective": "binary", "num_leaves": 15, "verbose": -1, "num_threads": 2, "seed": 7},
+        lgb.Dataset(X_train, y_bin),
+        num_boost_round=10,
+    )
+    X_small = rng.integers(0, 40, size=(32, 12))
+    for dtype in [np.float64, np.float32, np.float16, np.int8, np.int16, np.uint8, np.uint16]:
+        arr = X_small.astype(dtype)
+        ref = bst_bin.predict(sparse.csr_matrix(arr.astype(np.float64)))
+        np.testing.assert_array_equal(bst_bin.predict(arr), ref)
+        np.testing.assert_array_equal(bst_bin.predict(np.asfortranarray(arr)), ref)
+
+    X_short = X_test[:, :7].copy()
+    X_short_pad = np.zeros_like(X_test)
+    X_short_pad[:, :7] = X_short
+    np.testing.assert_array_equal(
+        bst_bin.predict(X_short, predict_disable_shape_check=True),
+        bst_bin.predict(X_short_pad),
+    )
+
+    # 4. Cache invalidation across update(), rollback_one_iter(), SetLeafValue, and refit()
+    #    verified against freshly deserialized Boosters and TreeSHAP sums (bypassing FlatForest).
+    ds = lgb.Dataset(X_train, y_bin, free_raw_data=False).construct()
+    bst_mut = lgb.Booster({"objective": "binary", "num_leaves": 15, "verbose": -1, "num_threads": 2, "seed": 8}, ds)
+    for _ in range(5):
+        bst_mut.update()
+    p5 = bst_mut.predict(X_test)
+    np.testing.assert_array_equal(p5, lgb.Booster(model_str=bst_mut.model_to_string()).predict(X_test))
+
+    bst_mut.update()
+    p6 = bst_mut.predict(X_test)
+    assert not np.array_equal(p5, p6)
+    np.testing.assert_array_equal(p6, lgb.Booster(model_str=bst_mut.model_to_string()).predict(X_test))
+
+    bst_mut.rollback_one_iter()
+    p5_after_rb = bst_mut.predict(X_test)
+    np.testing.assert_array_equal(p5_after_rb, p5)
+
+    ret = lgb.basic._LIB.FLC_BoosterSetLeafValue(
+        bst_mut._handle, ctypes.c_int(0), ctypes.c_int(0), ctypes.c_double(9.5)
+    )
+    assert ret == 0
+    p_after_set = bst_mut.predict(X_test)
+    assert not np.array_equal(p_after_set, p5)
+    np.testing.assert_array_equal(p_after_set, lgb.Booster(model_str=bst_mut.model_to_string()).predict(X_test))
+    np.testing.assert_allclose(
+        bst_mut.predict(X_test, raw_score=True),
+        bst_mut.predict(X_test, pred_contrib=True).sum(axis=1),
+        rtol=1e-12,
+        atol=1e-12,
+    )
+
+    bst_refit = bst_mut.refit(X_train, y_bin)
+    np.testing.assert_array_equal(
+        bst_refit.predict(X_test), lgb.Booster(model_str=bst_refit.model_to_string()).predict(X_test)
+    )

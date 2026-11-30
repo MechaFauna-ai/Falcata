@@ -162,10 +162,20 @@ class Predictor {
     }
   }
 
+  /*!
+  * \brief Thread-safe cache-blocked batch prediction for normal/raw_score dense rows.
+  */
+  inline void PredictDenseBatch(const double* const* rows, int num_rows, double* output) const {
+    boosting_->PredictDenseBatchInRange(rows, num_rows, output, is_raw_score_, &early_stop_, range_);
+  }
+
   inline int num_feature() const { return num_feature_; }
   inline int num_pred_one_row() const { return num_pred_one_row_; }
   inline int num_trees_in_range() const {
     return range_.num_iteration * boosting_->NumModelPerIteration();
+  }
+  inline bool needs_zero_threshold_sanitize() const {
+    return boosting_->NeedsZeroThresholdSanitize();
   }
 
   /*!
