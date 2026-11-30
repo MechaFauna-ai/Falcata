@@ -2,7 +2,9 @@
 """Scikit-learn wrapper interface for Falcata."""
 
 import copy
+import functools
 import warnings
+import weakref
 from inspect import signature
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple, Union
@@ -62,6 +64,38 @@ __all__ = [
     "FalcataRanker",
     "FalcataRegressor",
 ]
+
+_PREDICT_SKIP_ALIASES = frozenset(
+    _ConfigAliases.get_by_alias(
+        "data",
+        "X",
+        "raw_score",
+        "start_iteration",
+        "num_iteration",
+        "pred_leaf",
+        "pred_contrib",
+    )
+)
+_DISABLE_SHAPE_CHECK_ALIASES = frozenset(_ConfigAliases.get("predict_disable_shape_check"))
+_CACHEABLE_SCALAR_TYPES = (bool, int, float, str)
+# Keyed by estimator instance without mutating estimator.__dict__ (required by sklearn check_dict_unchanged).
+_PREDICT_PARAMS_CACHE: "weakref.WeakKeyDictionary[Any, Tuple[Any, Dict[str, Any]]]" = weakref.WeakKeyDictionary()
+
+
+@functools.lru_cache(maxsize=32)
+def _cached_class_param_names(cls: type) -> Tuple[str, ...]:
+    names: List[str] = []
+    seen = set()
+    for base in cls.__mro__:
+        if base is object:
+            continue
+        get_names = base.__dict__.get("_get_param_names")
+        if callable(get_names):
+            for n in base._get_param_names():
+                if n not in seen:
+                    seen.add(n)
+                    names.append(n)
+    return tuple(names)
 
 _FALCATA_ScikitMatrixLike = Union[
     List[Union[List[float], List[int]]],
@@ -1176,6 +1210,36 @@ class FalcataModel(_FalcataModelBase):
         + _lgbmmodel_doc_custom_eval_note
     )
 
+    def _get_base_predict_params(self) -> Dict[str, Any]:
+        """Return processed estimator params for ``predict()``, cached when all estimator params are immutable."""
+        if (
+            type(self).get_params is FalcataModel.get_params
+            and not isinstance(self.random_state, (np.random.RandomState, np.random.Generator))
+        ):
+            param_names = _cached_class_param_names(type(self))
+            values: List[Any] = [getattr(self, name, None) for name in param_names]
+            other_items = tuple(self._other_params.items()) if self._other_params else ()
+            extra = (self._objective, self._n_classes, getattr(self, "_eval_at", None))
+            cacheable = all(v is None or isinstance(v, _CACHEABLE_SCALAR_TYPES) for v in values)
+            if cacheable and other_items:
+                cacheable = all(v is None or isinstance(v, _CACHEABLE_SCALAR_TYPES) for _, v in other_items)
+            if cacheable:
+                cacheable = all(v is None or isinstance(v, _CACHEABLE_SCALAR_TYPES) for v in extra)
+            if cacheable:
+                state_key = (tuple(values), other_items, extra)
+                cached = _PREDICT_PARAMS_CACHE.get(self)
+                if cached is not None and cached[0] == state_key:
+                    return cached[1].copy()
+                base_params = self._process_params(stage="predict")
+                for alias in _PREDICT_SKIP_ALIASES:
+                    base_params.pop(alias, None)
+                _PREDICT_PARAMS_CACHE[self] = (state_key, base_params)
+                return base_params.copy()
+        base_params = self._process_params(stage="predict")
+        for alias in _PREDICT_SKIP_ALIASES:
+            base_params.pop(alias, None)
+        return base_params
+
     def predict(
         self,
         X: _FALCATA_ScikitMatrixLike,
@@ -1190,7 +1254,41 @@ class FalcataModel(_FalcataModelBase):
         """Docstring is set after definition, using a template."""
         if not self.__sklearn_is_fitted__():
             raise FalcataNotFittedError("Estimator not fitted, call fit before exploiting the model.")
-        if not isinstance(X, pd_DataFrame) and not nwd.is_into_dataframe(X):
+        # retrieve original params that possibly can be used in both training and prediction
+        # and then overwrite them (considering aliases) with params that were passed directly in prediction
+        predict_params = self._get_base_predict_params()
+        if kwargs:
+            for alias in _ConfigAliases.get_by_alias(*kwargs.keys()):
+                predict_params.pop(alias, None)
+            predict_params.update(kwargs)
+
+        cai = getattr(X, "__cuda_array_interface__", None)
+        if cai is not None:
+            shape = cai.get("shape")
+            if not isinstance(shape, tuple) or len(shape) != 2:
+                ndim = len(shape) if isinstance(shape, tuple) else "invalid"
+                raise ValueError(f"Expected 2D array, got {ndim}D array instead.")
+            if shape[0] < 1:
+                raise ValueError(
+                    f"Found array with {shape[0]} sample(s) (shape={shape}) while a minimum of 1 is required."
+                )
+            disable_shape_check = any(bool(predict_params.get(a)) for a in _DISABLE_SHAPE_CHECK_ALIASES)
+            expected_features = getattr(self, "n_features_in_", self._n_features)
+            if not disable_shape_check and shape[1] != expected_features:
+                raise ValueError(
+                    f"X has {shape[1]} features, but {type(self).__name__} is expecting "
+                    f"{expected_features} features as input."
+                )
+        elif (
+            type(X) is np.ndarray
+            and X.ndim == 2
+            and X.shape[0] >= 1
+            and X.dtype.kind in ("f", "i", "u", "b")
+            and X.shape[1] == getattr(self, "n_features_in_", self._n_features)
+            and not hasattr(self, "feature_names_in_")
+        ):
+            pass
+        elif not isinstance(X, pd_DataFrame) and not nwd.is_into_dataframe(X):
             X = _FalcataValidateData(
                 self,
                 X,
@@ -1206,21 +1304,6 @@ class FalcataModel(_FalcataModelBase):
                 # raise an error on 0-row inputs
                 ensure_min_samples=1,
             )
-        # retrieve original params that possibly can be used in both training and prediction
-        # and then overwrite them (considering aliases) with params that were passed directly in prediction
-        predict_params = self._process_params(stage="predict")
-        for alias in _ConfigAliases.get_by_alias(
-            "data",
-            "X",
-            "raw_score",
-            "start_iteration",
-            "num_iteration",
-            "pred_leaf",
-            "pred_contrib",
-            *kwargs.keys(),
-        ):
-            predict_params.pop(alias, None)
-        predict_params.update(kwargs)
 
         # number of threads can have values with special meaning which is only applied
         # in the scikit-learn interface, these should not reach the c++ side as-is
@@ -1721,7 +1804,13 @@ class FalcataClassifier(_FalcataClassifierBase, FalcataModel):
         if callable(self._objective) or raw_score or pred_leaf or pred_contrib:
             return result
         else:
-            class_index = np.argmax(result, axis=1)
+            if hasattr(result, "__cuda_array_interface__"):
+                if type(result).__module__.startswith("torch"):
+                    class_index = result.argmax(dim=1).cpu().numpy()
+                else:
+                    class_index = result.argmax(axis=1).get()
+            else:
+                class_index = np.argmax(result, axis=1)
             return self._le.inverse_transform(class_index)
 
     predict.__doc__ = FalcataModel.predict.__doc__
@@ -1757,6 +1846,17 @@ class FalcataClassifier(_FalcataClassifierBase, FalcataModel):
             return result
         elif self.__is_multiclass or raw_score or pred_leaf or pred_contrib:  # type: ignore [operator]
             return result
+        elif hasattr(result, "__cuda_array_interface__"):
+            mod = type(result).__module__
+            if mod.startswith("torch"):
+                import torch  # noqa: PLC0415
+
+                return torch.stack((1.0 - result, result), dim=1)
+            if mod.startswith("cupy"):
+                import cupy  # noqa: PLC0415
+
+                return cupy.stack((1.0 - result, result), axis=1)
+            raise TypeError(f"Unsupported device array type for binary predict_proba: {type(result).__name__}")
         else:
             error_msg = (
                 "predict() should return np.ndarray when pred_contrib=False. "

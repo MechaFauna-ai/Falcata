@@ -2416,3 +2416,92 @@ def test_eval_X_eval_y_eval_set_equivalence():
     assert gbm2.evals_result_["valid_0"]["l2"] != gbm2.evals_result_["valid_1"]["l2"], (
         "Evaluation results for the 2 validation sets are not different. This might mean they weren't both used."
     )
+
+
+def test_sklearn_cuda_array_interface_passthrough_and_validation(monkeypatch):
+    rng = np.random.default_rng(19)
+    X = rng.normal(size=(64, 5)).astype(np.float32)
+    y_reg = X[:, 0] - X[:, 2]
+    y_bin = (y_reg > 0).astype(np.int32)
+
+    reg = lgb.FalcataRegressor(n_estimators=6, verbose=-1, random_state=1).fit(X, y_reg)
+    clf = lgb.FalcataClassifier(n_estimators=6, verbose=-1, random_state=1).fit(X, y_bin)
+
+    class _DummyCAI:
+        def __init__(self, shape):
+            self.__cuda_array_interface__ = {"shape": shape, "typestr": "<f4", "data": (1, False), "version": 3}
+
+        def __array__(self, *args, **kwargs):
+            raise AssertionError("device array must not be copied to host NumPy")
+
+    # 1. Validation errors on malformed/wrong-shape CAI inputs
+    with pytest.raises(ValueError, match="Expected 2D array"):
+        reg.predict(_DummyCAI((5,)))
+    with pytest.raises(ValueError, match="minimum of 1 is required"):
+        reg.predict(_DummyCAI((0, 5)))
+    with pytest.raises(ValueError, match="expecting 5 features"):
+        reg.predict(_DummyCAI((4, 3)))
+
+    # 2. Zero-copy passthrough (exact object identity forwarded to Booster.predict)
+    seen = {}
+    ref_reg = reg.predict(X[:4])
+
+    def fake_reg_predict(data, **kwargs):
+        seen["data"] = data
+        seen["kwargs"] = kwargs
+        return ref_reg
+
+    monkeypatch.setattr(reg._Booster, "predict", fake_reg_predict)
+    cai_ok = _DummyCAI((4, 5))
+    out = reg.predict(cai_ok)
+    assert seen["data"] is cai_ok
+    np.testing.assert_array_equal(out, ref_reg)
+
+    # predict_disable_shape_check=True allows different column count
+    cai_wide = _DummyCAI((4, 7))
+    reg.predict(cai_wide, predict_disable_shape_check=True)
+    assert seen["data"] is cai_wide
+
+    # 3. Param cache invalidation without mutating estimator.__dict__
+    reg2 = lgb.FalcataRegressor(n_estimators=6, verbose=-1, n_jobs=1, random_state=1).fit(X, y_reg)
+    dict_before = reg2.__dict__.copy()
+    p1 = reg2.predict(X[:8])
+    assert reg2.__dict__ == dict_before
+    reg2.n_jobs = 2
+    p2 = reg2.predict(X[:8])
+    np.testing.assert_array_equal(p1, p2)
+    # Per-call kwargs override cached estimator params
+    p_es = reg2.predict(X[:8], pred_early_stop=True, pred_early_stop_freq=1, pred_early_stop_margin=0.0)
+    assert p_es.shape == (8,)
+
+    # 4. Binary classifier predict_proba / predict with device-array output (CuPy-style interface)
+    class _FakeCupyOut:
+        __module__ = "cupy._core.core"
+
+        def __init__(self, arr):
+            self._arr = arr
+            self.__cuda_array_interface__ = {"shape": arr.shape, "typestr": "<f8", "data": (1, False), "version": 3}
+
+        def argmax(self, axis=1):
+            return _FakeCupyOut(self._arr.argmax(axis=axis))
+
+        def get(self):
+            return self._arr
+
+    import sys
+    import types
+
+    fake_cupy = types.SimpleNamespace(
+        stack=lambda pair, axis=1: _FakeCupyOut(np.stack((pair[0], pair[1]._arr), axis=axis))
+    )
+    # Allow (1.0 - _FakeCupyOut) -> numpy array in this lightweight unit mock
+    _FakeCupyOut.__rsub__ = lambda self, lhs: lhs - self._arr
+
+    ref_prob = clf.booster_.predict(X[:4], device="cpu")
+    monkeypatch.setattr(clf._Booster, "predict", lambda data, **kw: _FakeCupyOut(ref_prob))
+    monkeypatch.setitem(sys.modules, "cupy", fake_cupy)
+    proba_dev = clf.predict_proba(cai_ok)
+    assert isinstance(proba_dev, _FakeCupyOut)
+    np.testing.assert_array_equal(proba_dev.get(), np.vstack((1.0 - ref_prob, ref_prob)).transpose())
+    preds = clf.predict(cai_ok)
+    np.testing.assert_array_equal(preds, clf._le.inverse_transform((ref_prob >= 0.5).astype(int)))

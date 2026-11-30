@@ -1185,3 +1185,83 @@ def test_every_kernel_is_exact(debug, tmp_path):
     )
     assert result.returncode == 0, result.stdout + result.stderr
     assert "OK" in result.stdout, result.stdout + result.stderr
+
+
+@requires_cuda
+def test_dataframe_cuda_and_auto_routing(monkeypatch):
+    """Pandas DataFrames route to CUDA under device='cuda' and device=None (auto-CUDA), matching CPU bit-for-bit."""
+    pd = pytest.importorskip("pandas")
+    rng = np.random.default_rng(31)
+    X = rng.normal(size=(1500, 6)).astype(np.float32)
+    y = X[:, 0] - 0.5 * X[:, 2] + 0.2 * X[:, 4]
+    cols = [f"f{i}" for i in range(6)]
+    df_f32 = pd.DataFrame(X, columns=cols)
+    df_f64 = pd.DataFrame(X.astype(np.float64), columns=cols)
+    df_i16 = pd.DataFrame((X * 100).astype(np.int16), columns=cols)
+    df_mixed = pd.DataFrame(
+        {
+            "f0": X[:, 0].astype(np.float32),
+            "f1": X[:, 1].astype(np.float64),
+            "f2": (X[:, 2] * 10).astype(np.int32),
+            "f3": pd.array(X[:, 3], dtype="Float32"),
+            "f4": X[:, 4].astype(np.float32),
+            "f5": X[:, 5].astype(np.float32),
+        }
+    )
+
+    booster = lgb.train(_base("cuda", objective="regression"), lgb.Dataset(df_f32, y), num_boost_round=12)
+
+    # 1. Explicit device='cuda' (deterministic=True) matches device='cpu' bit-for-bit across DataFrame dtypes
+    for df in (df_f32, df_f64, df_i16, df_mixed):
+        cpu = booster.predict(df, device="cpu")
+        booster.cuda_predict_stats = None
+        gpu = booster.predict(df, device="cuda", deterministic=True)
+        assert booster.cuda_predict_stats is not None
+        np.testing.assert_array_equal(gpu, cpu)
+
+    # 2. validate_features=True on CUDA DataFrame path
+    np.testing.assert_array_equal(
+        booster.predict(df_f32, device="cuda", deterministic=True, validate_features=True),
+        booster.predict(df_f32, device="cpu", validate_features=True),
+    )
+    df_bad_names = df_f32.rename(columns={"f0": "wrong_name"})
+    with pytest.raises(lgb.basic.FalcataError):
+        booster.predict(df_bad_names, device="cuda", validate_features=True)
+
+    # 3. Auto-CUDA routing (device=None) respects cost rule and stays bit-identical to CPU
+    cpu_ref = booster.predict(df_f32, device="cpu")
+    monkeypatch.setitem(basic._AUTO_CUDA_COST, "margin", float("inf"))
+    booster.cuda_predict_stats = None
+    np.testing.assert_array_equal(booster.predict(df_f32), cpu_ref)
+    assert booster.cuda_predict_stats is None
+    assert booster._last_auto_predict["device"] == "cpu"
+
+    monkeypatch.setitem(basic._AUTO_CUDA_COST, "margin", 0.0)
+    booster.cuda_predict_stats = None
+    np.testing.assert_array_equal(booster.predict(df_f32), cpu_ref)
+    assert booster.cuda_predict_stats is not None
+    assert booster._last_auto_predict["device"] == "cuda"
+
+    # 4. Categorical DataFrame parity on CUDA
+    df_cat = df_f32.copy()
+    df_cat["f0"] = pd.Categorical(rng.integers(0, 4, size=len(df_cat)))
+    bst_cat = lgb.train(_base("cuda", objective="regression"), lgb.Dataset(df_cat, y), num_boost_round=10)
+    np.testing.assert_array_equal(
+        bst_cat.predict(df_cat, device="cuda", deterministic=True),
+        bst_cat.predict(df_cat, device="cpu"),
+    )
+    bst_cat.cuda_predict_stats = None
+    np.testing.assert_array_equal(bst_cat.predict(df_cat), bst_cat.predict(df_cat, device="cpu"))
+    assert bst_cat.cuda_predict_stats is not None
+
+    # 5. Sklearn estimator trained on CUDA predicting on DataFrame
+    reg = lgb.FalcataRegressor(n_estimators=10, device_type="cuda", verbose=-1, random_state=3).fit(df_f32, y)
+    np.testing.assert_array_equal(reg.predict(df_f32), reg.predict(df_f32, device="cpu"))
+
+    # 6. Non-numeric object DataFrame raises ValueError cleanly (never routes silently to CUDA)
+    df_obj = df_f32.copy()
+    df_obj["f0"] = "bad"
+    with pytest.raises(ValueError, match="pandas dtypes must be"):
+        booster.predict(df_obj)
+    with pytest.raises(ValueError, match="pandas dtypes must be"):
+        booster.predict(df_obj, device="cuda")

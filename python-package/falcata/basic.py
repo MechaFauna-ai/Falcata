@@ -827,8 +827,9 @@ def _check_for_bad_pandas_dtypes(pandas_dtypes_series: pd_Series) -> None:
 def _pandas_to_numpy(
     data: pd_DataFrame,
     target_dtype: "np.typing.DTypeLike",
+    dtypes_series: Optional[pd_Series] = None,
 ) -> np.ndarray:
-    _check_for_bad_pandas_dtypes(data.dtypes)
+    _check_for_bad_pandas_dtypes(data.dtypes if dtypes_series is None else dtypes_series)
     try:
         # most common case (no nullable dtypes)
         return data.to_numpy(dtype=target_dtype, copy=False)
@@ -841,6 +842,68 @@ def _pandas_to_numpy(
         return data.to_numpy(dtype=target_dtype, na_value=np.nan)
 
 
+def _validate_dataframe_feature_names(handle: _BoosterHandle, data: pd_DataFrame) -> None:
+    data_names = [str(x) for x in data.columns]
+    ptr_names = (ctypes.c_char_p * len(data_names))()
+    ptr_names[:] = [x.encode("utf-8") for x in data_names]
+    _safe_call(
+        _LIB.FLC_BoosterValidateFeatureNames(
+            handle,
+            ptr_names,
+            ctypes.c_int(len(data_names)),
+        )
+    )
+
+
+_SMALL_OR_F32_DTYPES = (np.int8, np.int16, np.uint8, np.uint16, np.float32, np.float16, np.bool_)
+_SMALL_INT_DTYPES = (np.int8, np.int16, np.uint8, np.uint16)
+
+
+def _single_numeric_block_dtype(data: pd_DataFrame) -> Optional[np.dtype]:
+    """Return the numpy dtype if a pandas DataFrame is backed by a single plain-numpy numeric block, else None."""
+    mgr = getattr(data, "_mgr", None)
+    blocks = getattr(mgr, "blocks", None)
+    if blocks is not None and len(blocks) == 1:
+        dt = getattr(blocks[0], "dtype", None)
+        if isinstance(dt, np.dtype) and _is_allowed_numpy_dtype(dt.type):
+            return dt
+    return None
+
+
+def _pandas_cuda_itemsize(data: pd_DataFrame) -> Optional[int]:
+    """Return the input element byte width (4 or 8) _cuda_predict will use for a DataFrame, or None if ineligible."""
+    if len(data.shape) != 2 or data.shape[0] < 1 or data.shape[1] < 1:
+        return None
+    single_dt = _single_numeric_block_dtype(data)
+    if single_dt is not None:
+        return 4 if single_dt.type in _SMALL_OR_F32_DTYPES else 8
+    dtypes = list(data.dtypes)
+    has_cat = False
+    np_dtypes: List[Any] = []
+    for dtype in dtypes:
+        if isinstance(dtype, pd_CategoricalDtype):
+            has_cat = True
+        elif isinstance(dtype, np.dtype):
+            if dtype.kind not in ("f", "i", "u", "b"):
+                return None
+            np_dtypes.append(dtype.type)
+        else:
+            # Nullable pandas numeric/boolean extension dtypes promote to float in _data_from_pandas.
+            type_cls = getattr(dtype, "type", None)
+            if type_cls is None or not issubclass(type_cls, (np.floating, np.integer, np.bool_)):
+                return None
+            np_dtypes.append(np.float64)
+    if has_cat or not np_dtypes:
+        return 8
+    try:
+        res = np.result_type(*np_dtypes)
+    except TypeError:
+        return None
+    if res in _SMALL_OR_F32_DTYPES:
+        return 4
+    return 8
+
+
 def _data_from_pandas(
     data: pd_DataFrame,
     feature_name: _FALCATA_FeatureNameConfiguration,
@@ -850,19 +913,41 @@ def _data_from_pandas(
     if len(data.shape) != 2 or data.shape[0] < 1:
         raise ValueError("Input data must be 2 dimensional and non empty.")
 
-    # take shallow copy in case we modify categorical columns
-    # whole column modifications don't change the original df
-    data = data.copy(deep=False)
+    single_dt = _single_numeric_block_dtype(data)
+    if single_dt is not None:
+        if pandas_categorical is None:
+            pandas_categorical = []
+        elif len(pandas_categorical) != 0:
+            raise ValueError("train and valid dataset categorical_feature do not match.")
+        if feature_name == "auto":
+            feature_name = [str(col) for col in data.columns]
+        if categorical_feature == "auto":
+            categorical_feature = []
+        if single_dt.type in _SMALL_INT_DTYPES:
+            target_dtype: Any = single_dt
+        else:
+            target_dtype = np.result_type(single_dt, np.float32)
+        return (
+            data.to_numpy(dtype=target_dtype, copy=False),
+            feature_name,
+            categorical_feature,
+            pandas_categorical,
+        )
 
     # determine feature names
     if feature_name == "auto":
         feature_name = [str(col) for col in data.columns]
 
+    dtypes_series = data.dtypes
     # determine categorical features
     cat_cols = [
-        col for col, dtype in zip(data.columns, data.dtypes, strict=True) if isinstance(dtype, pd_CategoricalDtype)
+        col for col, dtype in zip(data.columns, dtypes_series, strict=True) if isinstance(dtype, pd_CategoricalDtype)
     ]
     cat_cols_not_ordered: List[str] = [col for col in cat_cols if not data[col].cat.ordered]
+    if cat_cols:
+        # take shallow copy only when modifying categorical columns
+        # whole column modifications don't change the original df
+        data = data.copy(deep=False)
     if pandas_categorical is None:  # train dataset
         pandas_categorical = [list(data[col].cat.categories) for col in cat_cols]
     else:
@@ -873,30 +958,32 @@ def _data_from_pandas(
                 data[col] = data[col].cat.set_categories(category)
     if cat_cols:  # cat_cols is list
         data[cat_cols] = data[cat_cols].apply(lambda x: x.cat.codes).replace({-1: np.nan})
+        dtypes_series = data.dtypes
 
     # use cat cols from DataFrame
     if categorical_feature == "auto":
         categorical_feature = cat_cols_not_ordered
 
-    df_dtypes = [dtype.type for dtype in data.dtypes]
+    df_dtypes = [dtype.type for dtype in dtypes_series]
     # frames of plain numpy-backed small ints skip the float conversion: the C
     # ingestion bins int8/int16/uint8/uint16 natively (such columns have no NA);
     # nullable/categorical/object columns must keep going through floats
+    base_result_dtype = np.result_type(*df_dtypes) if df_dtypes else None
     small_int_frame = (
         not cat_cols
-        and bool(df_dtypes)
-        and all(isinstance(dtype, np.dtype) for dtype in data.dtypes)
-        and np.result_type(*df_dtypes) in (np.int8, np.int16, np.uint8, np.uint16)
+        and base_result_dtype is not None
+        and all(isinstance(dtype, np.dtype) for dtype in dtypes_series)
+        and base_result_dtype in _SMALL_INT_DTYPES
     )
     if small_int_frame:
-        target_dtype = np.result_type(*df_dtypes)
+        target_dtype = base_result_dtype
     else:
         # so that the target dtype considers floats
         df_dtypes.append(np.float32)
         target_dtype = np.result_type(*df_dtypes)
 
     return (
-        _pandas_to_numpy(data, target_dtype=target_dtype),
+        _pandas_to_numpy(data, target_dtype=target_dtype, dtypes_series=dtypes_series),
         feature_name,
         categorical_feature,
         pandas_categorical,
@@ -1249,22 +1336,13 @@ class _InnerPredictor:
         if isinstance(data, Dataset):
             raise TypeError("Cannot use Dataset instance for prediction, please use raw data instead")
         if isinstance(data, pd_DataFrame) and validate_features:
-            data_names = [str(x) for x in data.columns]
-            ptr_names = (ctypes.c_char_p * len(data_names))()
-            ptr_names[:] = [x.encode("utf-8") for x in data_names]
-            _safe_call(
-                _LIB.FLC_BoosterValidateFeatureNames(
-                    self._handle,
-                    ptr_names,
-                    ctypes.c_int(len(data_names)),
-                )
-            )
+            _validate_dataframe_feature_names(self._handle, data)
 
         if isinstance(data, pd_DataFrame):
             data = _data_from_pandas(
                 data=data,
-                feature_name="auto",
-                categorical_feature="auto",
+                feature_name=[],
+                categorical_feature=[],
                 pandas_categorical=self.pandas_categorical,
             )[0]
 
@@ -5606,22 +5684,26 @@ class Booster:
             return "cpu"
         if on_device or device in ("cuda", "gpu"):
             return "cuda"
-        # device=None, a host input: a dense 2-D numpy request of a CUDA-configured model goes to the GPU when the cost
-        # model expects the GPU to finish first with buffers that fit AND this machine can run it (see predict). Every
-        # check that can say "CPU" runs on the host first: only a request headed for the GPU touches CUDA
-        # (_auto_predict_on_cuda), so a process that predicts on the CPU never initializes it
+        # device=None, a host input: a dense 2-D numpy array or eligible pandas DataFrame of a CUDA-configured model
+        # goes to the GPU when the cost model expects the GPU to finish first with buffers that fit AND this machine
+        # can run it (see predict). Every check that can say "CPU" runs on the host first: only a request headed for
+        # the GPU touches CUDA (_auto_predict_on_cuda), so a process that predicts on the CPU never initializes it
         self._last_auto_predict: Optional[Dict[str, Any]] = None
         early_stop = any(alias in kwargs and kwargs[alias] for alias in ("pred_early_stop",))
-        if (
-            isinstance(data, np.ndarray)
-            and data.ndim == 2
-            and data.shape[0] > 0
-            and not early_stop
-            and predict_type != _C_API_PREDICT_CONTRIB
-            and self._trained_on_cuda()
-            and self._auto_predict_on_cuda(data, start_iteration, num_iteration, predict_type, kwargs)
-        ):
-            return "cuda"
+        if not early_stop and predict_type != _C_API_PREDICT_CONTRIB and self._trained_on_cuda():
+            if isinstance(data, np.ndarray) and data.ndim == 2 and data.shape[0] > 0:
+                in_itemsize: Optional[int] = 8 if data.dtype == np.float64 else 4
+                nrow, ncol = data.shape
+            elif isinstance(data, pd_DataFrame):
+                in_itemsize = _pandas_cuda_itemsize(data)
+                nrow, ncol = data.shape if in_itemsize is not None else (0, 0)
+            else:
+                in_itemsize = None
+                nrow, ncol = 0, 0
+            if in_itemsize is not None and self._auto_predict_on_cuda_shape(
+                nrow, ncol, in_itemsize, start_iteration, num_iteration, predict_type, kwargs
+            ):
+                return "cuda"
         return "cpu"
 
     def _predict_output_width(self, predict_type: int, start_iteration: int, num_iteration: int) -> int:
@@ -5661,20 +5743,26 @@ class Booster:
     def _auto_predict_on_cuda(
         self, data: np.ndarray, start_iteration: int, num_iteration: int, predict_type: int, kwargs: Dict[str, Any]
     ) -> bool:
-        """Apply the cost rule of ``predict(device=None)`` to a host array (constants: ``_AUTO_CUDA_COST``).
-
-        Estimates both predictors' time for this call and the CUDA predictor's device buffers, and picks the GPU only
-        when it is faster by the margin and its buffers fit. CUDA is touched last: a request over the fixed buffer cap,
-        or one the CPU wins even against a warm GPU with the model packed, is decided from the model and the array alone,
-        without any CUDA call (not even the device probe of ``_cuda_predictor_usable``); only then are the build and
-        device probed and the free memory read. A device whose free memory cannot be read (an invalid
-        ``gpu_device_id``, an exclusive-mode device in use) means the CPU. The estimate is kept in
-        ``self._last_auto_predict``.
-        """
+        """Apply the cost rule of ``predict(device=None)`` to a host array (constants: ``_AUTO_CUDA_COST``)."""
         nrow, ncol = data.shape
+        in_itemsize = 8 if data.dtype == np.float64 else 4
+        return self._auto_predict_on_cuda_shape(
+            nrow, ncol, in_itemsize, start_iteration, num_iteration, predict_type, kwargs
+        )
+
+    def _auto_predict_on_cuda_shape(
+        self,
+        nrow: int,
+        ncol: int,
+        in_itemsize: int,
+        start_iteration: int,
+        num_iteration: int,
+        predict_type: int,
+        kwargs: Dict[str, Any],
+    ) -> bool:
+        """Apply the cost rule of ``predict(device=None)`` from ``(nrow, ncol, in_itemsize)``."""
         out_itemsize = 4 if predict_type == _C_API_PREDICT_LEAF_INDEX else 8
         out_bytes_per_row = self._predict_output_width(predict_type, start_iteration, num_iteration) * out_itemsize
-        in_itemsize = 8 if data.dtype == np.float64 else 4
         common: Dict[str, Any] = {
             "nrow": nrow,
             "ncol": ncol,
@@ -5938,9 +6026,18 @@ class Booster:
             data, device, kwargs, cai is not None, start_iteration, num_iteration, predict_type
         )
         if chosen == "cuda":
+            if cai is None and isinstance(data, pd_DataFrame):
+                if validate_features:
+                    _validate_dataframe_feature_names(self._handle, data)
+                data = _data_from_pandas(
+                    data=data,
+                    feature_name=[],
+                    categorical_feature=[],
+                    pandas_categorical=self.pandas_categorical,
+                )[0]
             if deterministic is None:
-                # device=None chose the GPU for a host array: the in-order sum, so that the result is the CPU
-                # predictor's bit for bit whichever predictor the cost rule picked
+                # device=None chose the GPU for a host array/DataFrame: the in-order sum, so that the result is the
+                # CPU predictor's bit for bit whichever predictor the cost rule picked
                 deterministic = device is None and cai is None
             return self._cuda_predict(
                 data=data,
@@ -5953,7 +6050,7 @@ class Booster:
             )
         predictor = _InnerPredictor.from_booster(
             booster=self,
-            pred_parameter=deepcopy(kwargs),
+            pred_parameter=kwargs,
         )
         return predictor.predict(
             data=data,
