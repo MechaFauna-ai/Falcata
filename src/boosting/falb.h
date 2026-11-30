@@ -23,6 +23,7 @@
 
 #include <Falcata/utils/log.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <cstring>
 #include <string>
@@ -276,9 +277,65 @@ inline std::vector<char> ShuffleBytes(const char* src, size_t count, size_t item
 
 /*! \brief inverse of ShuffleBytes. */
 inline void UnshuffleBytes(const char* src, size_t count, size_t item_size, char* dst) {
-  for (size_t b = 0; b < item_size; ++b) {
-    const char* plane = src + b * count;
-    for (size_t i = 0; i < count; ++i) dst[i * item_size + b] = plane[i];
+  if (count == 0) return;
+  if (item_size == 1) {
+    std::memcpy(dst, src, count);
+    return;
+  }
+  if (item_size == 2) {
+    const char* p0 = src;
+    const char* p1 = src + count;
+    for (size_t i = 0; i < count; ++i) {
+      dst[i * 2 + 0] = p0[i];
+      dst[i * 2 + 1] = p1[i];
+    }
+    return;
+  }
+  if (item_size == 4) {
+    const char* p0 = src;
+    const char* p1 = src + count;
+    const char* p2 = src + 2 * count;
+    const char* p3 = src + 3 * count;
+    for (size_t i = 0; i < count; ++i) {
+      char* out = dst + i * 4;
+      out[0] = p0[i];
+      out[1] = p1[i];
+      out[2] = p2[i];
+      out[3] = p3[i];
+    }
+    return;
+  }
+  if (item_size == 8) {
+    const char* p0 = src;
+    const char* p1 = src + count;
+    const char* p2 = src + 2 * count;
+    const char* p3 = src + 3 * count;
+    const char* p4 = src + 4 * count;
+    const char* p5 = src + 5 * count;
+    const char* p6 = src + 6 * count;
+    const char* p7 = src + 7 * count;
+    for (size_t i = 0; i < count; ++i) {
+      char* out = dst + i * 8;
+      out[0] = p0[i];
+      out[1] = p1[i];
+      out[2] = p2[i];
+      out[3] = p3[i];
+      out[4] = p4[i];
+      out[5] = p5[i];
+      out[6] = p6[i];
+      out[7] = p7[i];
+    }
+    return;
+  }
+  constexpr size_t kTile = 256;
+  for (size_t base = 0; base < count; base += kTile) {
+    const size_t end = std::min(base + kTile, count);
+    for (size_t i = base; i < end; ++i) {
+      char* out = dst + i * item_size;
+      for (size_t b = 0; b < item_size; ++b) {
+        out[b] = src[b * count + i];
+      }
+    }
   }
 }
 

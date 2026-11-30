@@ -474,6 +474,8 @@ class Bin {
   virtual void ConstructHistogramInt32(data_size_t start, data_size_t end,
                                        const score_t* ordered_gradients, hist_t* out) const = 0;
 
+  // Precondition: lte_indices and gt_indices must be disjoint buffers each holding at least cnt elements
+  // (branchless dense split may speculatively store at the current tail of both buffers, always < cnt).
   virtual data_size_t Split(uint32_t min_bin, uint32_t max_bin,
                             uint32_t default_bin, uint32_t most_freq_bin,
                             MissingType missing_type, bool default_left,
@@ -516,9 +518,12 @@ class Bin {
   * \brief Create object for bin data of one feature, used for dense feature
   * \param num_data Total number of data
   * \param num_bin Number of bin
+  * \param zero_init If false, skips zero-initializing the bin buffer and the 4-bit
+  *        odd-nibble staging buffer; caller must overwrite all entries before reading
+  *        (e.g. LoadFromMemory or CopySubrow).
   * \return The bin data object
   */
-  static Bin* CreateDenseBin(data_size_t num_data, int num_bin);
+  static Bin* CreateDenseBin(data_size_t num_data, int num_bin, bool zero_init = true);
 
   /*!
   * \brief Create object for bin data of one feature, used for sparse feature
@@ -716,8 +721,9 @@ inline uint32_t BinMapper::ValueToBin(double value) const {
       return 0;
     }
     int int_value = static_cast<int>(value);
-    if (categorical_2_bin_.count(int_value)) {
-      return categorical_2_bin_.at(int_value);
+    const auto it = categorical_2_bin_.find(int_value);
+    if (it != categorical_2_bin_.end()) {
+      return it->second;
     } else {
       return 0;
     }

@@ -124,7 +124,7 @@ void CUDASingleGPUTreeLearner::LaunchVectorLevelPlaneFanOutKernel(const int num_
   const int num_slots = num_pairs * 2 * vec_num_targets_;
   const int num_threads_per_block = 128;
   const int num_blocks = (num_slots + num_threads_per_block - 1) / num_threads_per_block;
-  VectorLevelPlaneFanOutKernel<<<num_blocks, num_threads_per_block>>>(
+  VectorLevelPlaneFanOutKernel<<<num_blocks, num_threads_per_block, 0, cuda_histogram_constructor_->hist_stream()>>>(
     hybrid_pair_slots_.RawDataReadOnly(),
     cuda_vec_fanout_infos_.RawDataReadOnly(),
     cuda_vec_fanout_left_leaves_.RawDataReadOnly(),
@@ -159,8 +159,8 @@ __global__ void ReduceLeafStatKernel_SharedMemory(
   }
   __syncthreads();
   for (int leaf_index = static_cast<int>(threadIdx.x); leaf_index < num_leaves; leaf_index += static_cast<int>(blockDim.x)) {
-    atomicAdd_system(leaf_grad_stat_buffer + leaf_index, shared_grad_sum[leaf_index]);
-    atomicAdd_system(leaf_hess_stat_buffer + leaf_index, shared_hess_sum[leaf_index]);
+    atomicAdd(leaf_grad_stat_buffer + leaf_index, shared_grad_sum[leaf_index]);
+    atomicAdd(leaf_hess_stat_buffer + leaf_index, shared_hess_sum[leaf_index]);
   }
 }
 
@@ -188,8 +188,8 @@ __global__ void ReduceLeafStatKernel_GlobalMemory(
   }
   __syncthreads();
   for (int leaf_index = static_cast<int>(threadIdx.x); leaf_index < num_leaves; leaf_index += static_cast<int>(blockDim.x)) {
-    atomicAdd_system(leaf_grad_stat_buffer + leaf_index, grad_sum[leaf_index]);
-    atomicAdd_system(leaf_hess_stat_buffer + leaf_index, hess_sum[leaf_index]);
+    atomicAdd(leaf_grad_stat_buffer + leaf_index, grad_sum[leaf_index]);
+    atomicAdd(leaf_hess_stat_buffer + leaf_index, hess_sum[leaf_index]);
   }
 }
 
@@ -305,7 +305,7 @@ __global__ void CUDAConstructBitsetKernel(const CUDASplitInfo* best_split_info, 
   if (i < best_split_info->num_cat_threshold) {
     const T val = vals[i];
     // can use add instead of or here, because each bit will only be added once
-    atomicAdd_system(out + (val / WARPSIZE), (0x1 << (val % WARPSIZE)));
+    atomicAdd(out + (val / WARPSIZE), (0x1 << (val % WARPSIZE)));
   }
 }
 
@@ -411,7 +411,7 @@ __global__ void BatchConstructCatBitsetsKernel(
 // apply descriptor gets its default directions from the inner bitset, exactly as HybridBuildCatBitsetArenaKernel
 // patches SplitLevelBatched's descriptors: the most frequent bin's membership (bin 0 never), read over the
 // descriptor's bin-range cap (the arena region's length there; the slab's words past it are not read)
-__global__ void DeviceLevelCatBitsetsKernel(const CUDADeviceLevelConfig cfg) {
+__device__ __forceinline__ void DeviceLevelCatBitsetsBody(const CUDADeviceLevelConfig& cfg) {
   const int c = static_cast<int>(blockIdx.x);
   if (c >= cfg.state->live_cat_splits) {
     return;
@@ -435,8 +435,21 @@ __global__ void DeviceLevelCatBitsetsKernel(const CUDADeviceLevelConfig cfg) {
   }
 }
 
-void LaunchDeviceLevelCatBitsets(const CUDADeviceLevelConfig& config, const int max_splits, cudaStream_t stream) {
-  DeviceLevelCatBitsetsKernel<<<max_splits, 128, 0, stream>>>(config);
+__global__ void DeviceLevelCatBitsetsKernel(const CUDADeviceLevelConfig cfg) {
+  DeviceLevelCatBitsetsBody(cfg);
+}
+
+__global__ void DeviceLevelCatBitsetsIndirectKernel(const CUDADeviceLevelConfig* cfg_ptr) {
+  DeviceLevelCatBitsetsBody(*cfg_ptr);
+}
+
+void LaunchDeviceLevelCatBitsets(const CUDADeviceLevelConfig& config, const int max_splits, cudaStream_t stream,
+                                 const CUDADeviceLevelConfig* cfg_device) {
+  if (cfg_device != nullptr) {
+    DeviceLevelCatBitsetsIndirectKernel<<<max_splits, 128, 0, stream>>>(cfg_device);
+  } else {
+    DeviceLevelCatBitsetsKernel<<<max_splits, 128, 0, stream>>>(config);
+  }
 }
 
 void CUDASingleGPUTreeLearner::LaunchBatchConstructCatBitsetsKernel(const int num_cat_splits) {

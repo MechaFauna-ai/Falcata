@@ -67,14 +67,35 @@ extern template void CUDAHistogramConstructor::LaunchConstructHistogramBatchedKe
 extern template void CUDAHistogramConstructor::LaunchConstructHistogramBatchedKernelInner0<nq_fixed_t, DP_SHARED_HIST_SIZE, uint32_t, false>(const CUDAHybridPairDescriptor*, const int, const data_size_t, const data_size_t*);
 extern template void CUDAHistogramConstructor::LaunchConstructHistogramBatchedKernelInner0<nq_fixed_t, SP_SHARED_HIST_SIZE, uint32_t, true>(const CUDAHybridPairDescriptor*, const int, const data_size_t, const data_size_t*);
 extern template void CUDAHistogramConstructor::LaunchConstructHistogramBatchedKernelInner0<nq_fixed_t, SP_SHARED_HIST_SIZE, uint32_t, false>(const CUDAHybridPairDescriptor*, const int, const data_size_t, const data_size_t*);
+extern template void CUDAHistogramConstructor::LaunchConstructHistogramBatchedQuantInner0<DP_SHARED_HIST_SIZE, uint8_t>(const CUDAHybridPairDescriptor*, const int, const data_size_t, const data_size_t*);
+extern template void CUDAHistogramConstructor::LaunchConstructHistogramBatchedQuantInner0<SP_SHARED_HIST_SIZE, uint8_t>(const CUDAHybridPairDescriptor*, const int, const data_size_t, const data_size_t*);
+extern template void CUDAHistogramConstructor::LaunchConstructHistogramBatchedQuantInner0<DP_SHARED_HIST_SIZE, uint16_t>(const CUDAHybridPairDescriptor*, const int, const data_size_t, const data_size_t*);
+extern template void CUDAHistogramConstructor::LaunchConstructHistogramBatchedQuantInner0<SP_SHARED_HIST_SIZE, uint16_t>(const CUDAHybridPairDescriptor*, const int, const data_size_t, const data_size_t*);
+extern template void CUDAHistogramConstructor::LaunchConstructHistogramBatchedQuantInner0<DP_SHARED_HIST_SIZE, uint32_t>(const CUDAHybridPairDescriptor*, const int, const data_size_t, const data_size_t*);
+extern template void CUDAHistogramConstructor::LaunchConstructHistogramBatchedQuantInner0<SP_SHARED_HIST_SIZE, uint32_t>(const CUDAHybridPairDescriptor*, const int, const data_size_t, const data_size_t*);
 
 __global__ void MetaBatchScatterKernel(const uint8_t* __restrict__ staged, const MetaBatchSegments segments) {
   const int s = static_cast<int>(blockIdx.y);
   uint8_t* dst = segments.dst[s];
   const uint8_t* src = staged + segments.src_offset[s];
   const uint32_t bytes = segments.bytes[s];
-  for (uint32_t i = blockIdx.x * blockDim.x + threadIdx.x; i < bytes; i += gridDim.x * blockDim.x) {
-    dst[i] = src[i];
+  const uint32_t tid = blockIdx.x * blockDim.x + threadIdx.x;
+  const uint32_t stride = gridDim.x * blockDim.x;
+  if (((reinterpret_cast<uintptr_t>(dst) | reinterpret_cast<uintptr_t>(src)) & 15u) == 0u) {
+    const uint32_t vecs = bytes >> 4;
+    uint4* dst4 = reinterpret_cast<uint4*>(dst);
+    const uint4* src4 = reinterpret_cast<const uint4*>(src);
+    for (uint32_t i = tid; i < vecs; i += stride) {
+      dst4[i] = src4[i];
+    }
+    const uint32_t tail_base = vecs << 4;
+    for (uint32_t i = tail_base + tid; i < bytes; i += stride) {
+      dst[i] = src[i];
+    }
+  } else {
+    for (uint32_t i = tid; i < bytes; i += stride) {
+      dst[i] = src[i];
+    }
   }
 }
 
@@ -87,7 +108,7 @@ void LaunchMetaBatchScatter(const uint8_t* staged, const MetaBatchSegments& segm
     max_bytes = std::max(max_bytes, segments.bytes[s]);
   }
   constexpr uint32_t kThreads = 256;
-  const uint32_t blocks_x = std::min<uint32_t>(256, (max_bytes + kThreads * 4 - 1) / (kThreads * 4));
+  const uint32_t blocks_x = std::min<uint32_t>(256, (max_bytes + kThreads * 16 - 1) / (kThreads * 16));
   MetaBatchScatterKernel<<<dim3(std::max<uint32_t>(1, blocks_x), static_cast<unsigned int>(segments.count)), kThreads>>>(
     staged, segments);
   CUDASUCCESS_OR_FATAL(cudaGetLastError());
@@ -575,6 +596,96 @@ bool LaunchFillCompactData4BitTiledRootHistKernel(
 #endif
 }
 
+bool LaunchFillCompactData4BitTiledCodeKernel(
+  cudaStream_t stream,
+  const uint8_t* src_data,
+  uint8_t* compact_data,
+  const size_t* bs_src_nib0,
+  const size_t* bs_src_nib1,
+  const size_t* bs_dst_byte,
+  const int* bs_dst_stride,
+  int total_byte_slots,
+  data_size_t num_data,
+  bool strided_tiles,
+  bool run_copy,
+  bool word_prefetch,
+  bool l2_lead,
+  uint32_t* code_view,
+  const uint8_t* code_table,
+  int code_row_words,
+  int code_bits) {
+#if !defined(__HIP_PLATFORM_AMD__)
+  if (code_view == nullptr || (code_bits != 5 && code_bits != 6 && code_bits != kCodeRadix)) {
+    return false;
+  }
+  const size_t max_shared_bytes = CurrentDeviceLaunchLimits().shared_bytes_per_block;
+  const size_t base_shared_bytes = Fill4BitTiledSharedBytes(total_byte_slots) + kFusedRootRunSlack;
+  if (base_shared_bytes > max_shared_bytes) {
+    return false;
+  }
+  const bool code5_ok = (code_bits == 6 || code_bits == kCodeRadix ||
+                         (code_bits == 5 && base_shared_bytes + 16 <= max_shared_bytes));
+  if (!code5_ok) {
+    return false;
+  }
+  const bool code_wide_regs = (code_bits == 6 || code_bits == kCodeRadix) &&
+                              FalcataPlan::Get().pair_code_wide_regs && base_shared_bytes + 16 <= max_shared_bytes;
+  const size_t shared_bytes = base_shared_bytes + ((code_bits == 5) || code_wide_regs ? 16 : 0);
+  using CodeFillKernel = void (*)(const uint8_t*, uint8_t*, const size_t*, const size_t*, const size_t*, const int*,
+                                  int, data_size_t, const int*, const uint32_t*, int, int, int, bool, bool, bool, bool,
+                                  const int32_t*, bool, hist_t*, uint32_t*, const uint8_t*, int, bool, bool, bool);
+  const CodeFillKernel kernel =
+    code_bits == kCodeRadix ? CUDAFillCompactData4BitTiledRootHistKernel<false, kCodeRadix, false> :
+    code_bits == 6 ? CUDAFillCompactData4BitTiledRootHistKernel<false, 6, false> :
+                     CUDAFillCompactData4BitTiledRootHistKernel<false, 5, false>;
+  const data_size_t num_tiles = (num_data + kFill4BitTiledRows - 1) / kFill4BitTiledRows;
+  // Short blocks (2..4 tiles per block): keeps word_prefetch/l2_lead active inside each block
+  // while letting higher-priority device_tree CTAs preempt quickly between blocks on the low-priority stream.
+  constexpr int kPrefillMaxTilesPerBlock = 4;
+  int tiles_per_block = kPrefillMaxTilesPerBlock;
+  const double block_rounds = FalcataPlan::Get().root_hist_block_rounds;
+  if (FalcataPlan::Get().root_hist_short_blocks && block_rounds >= 1.0) {
+    struct ResidentQuery {
+      int device = -1;
+      CodeFillKernel kernel = nullptr;
+      size_t shared_bytes = 0;
+      int resident_blocks = 0;
+    };
+    static thread_local ResidentQuery cached;
+    int device = 0;
+    CUDASUCCESS_OR_FATAL(cudaGetDevice(&device));
+    if (cached.device != device || cached.kernel != kernel || cached.shared_bytes != shared_bytes) {
+      int blocks_per_sm = 0;
+      const int num_sms = FalcataDeviceSMCount(device, kSMSiteFusedRootFill);
+      CUDASUCCESS_OR_FATAL(cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+        &blocks_per_sm, kernel, kFusedRootThreads, shared_bytes));
+      cached.device = device;
+      cached.kernel = kernel;
+      cached.shared_bytes = shared_bytes;
+      cached.resident_blocks = std::max(1, num_sms * blocks_per_sm);
+    }
+    const double target_blocks = static_cast<double>(cached.resident_blocks) * block_rounds;
+    const int64_t wanted = static_cast<int64_t>(std::ceil(static_cast<double>(num_tiles) / target_blocks));
+    tiles_per_block = static_cast<int>(std::min<int64_t>(
+      kPrefillMaxTilesPerBlock, std::max<int64_t>(2, wanted)));
+  }
+  const int grid = static_cast<int>((num_tiles + tiles_per_block - 1) / tiles_per_block);
+  kernel<<<grid, kFusedRootThreads, shared_bytes, stream>>>(
+    src_data, compact_data, bs_src_nib0, bs_src_nib1, bs_dst_byte, bs_dst_stride, total_byte_slots, num_data,
+    nullptr, nullptr, 0, 0, tiles_per_block,
+    strided_tiles, run_copy, word_prefetch, l2_lead, nullptr, false, nullptr,
+    code_view, code_table, code_row_words, FalcataPlan::Get().pair_code5_pack2,
+    !FalcataPlan::Get().pair_code5_l2_store, code_wide_regs);
+  CUDASUCCESS_OR_FATAL(cudaPeekAtLastError());
+  return true;
+#else
+  (void)stream; (void)src_data; (void)compact_data; (void)bs_src_nib0; (void)bs_src_nib1; (void)bs_dst_byte;
+  (void)bs_dst_stride; (void)total_byte_slots; (void)num_data; (void)strided_tiles; (void)run_copy;
+  (void)word_prefetch; (void)l2_lead; (void)code_view; (void)code_table; (void)code_row_words; (void)code_bits;
+  return false;
+#endif
+}
+
 void LaunchFillCompactData4BitKernel(
   cudaStream_t stream,
   const uint8_t* src_data,
@@ -836,10 +947,25 @@ __global__ void MergeDeterministicDenseHistogramKernel(
   const hist_t* slots,
   const uint32_t* column_hist_offsets_full,
   const uint32_t slot_stride,
-  const int num_rows) {
+  const int num_rows,
+  const bool grad_only) {
   const uint32_t start = column_hist_offsets_full[blockIdx.y];
-  const uint32_t items = (column_hist_offsets_full[blockIdx.y + 1] - start) << 1;
+  const uint32_t num_bins = column_hist_offsets_full[blockIdx.y + 1] - start;
   const unsigned int j = threadIdx.x + static_cast<unsigned int>(blockIdx.x) * blockDim.x;
+  if (grad_only) {
+    if (j >= num_bins) {
+      return;
+    }
+    const uint32_t half_stride = slot_stride >> 1;
+    const uint32_t src = start + j;
+    double acc = 0.0;
+    for (int r = 0; r < num_rows; ++r) {
+      acc += slots[static_cast<size_t>(r) * half_stride + src];
+    }
+    smaller_leaf_splits->hist_in_leaf[src << 1] = acc;
+    return;
+  }
+  const uint32_t items = num_bins << 1;
   if (j >= items) {
     return;
   }
@@ -989,14 +1115,21 @@ void CUDAHistogramConstructor::LaunchConstructHistogramKernel(
   }
 }
 
+template <bool VEC4>
 __global__ void SubtractHistogramKernel(
   const int num_total_bin,
   const CUDALeafSplitsStruct* cuda_smaller_leaf_splits,
   const CUDALeafSplitsStruct* cuda_larger_leaf_splits,
-  const bool hist_fp32) {
-  SubtractHistogramInner(num_total_bin, cuda_smaller_leaf_splits, cuda_larger_leaf_splits, hist_fp32);
+  const bool hist_fp32,
+  const bool grad_only) {
+  if (VEC4 && !grad_only) {
+    SubtractHistogramInnerVec4(num_total_bin, cuda_smaller_leaf_splits, cuda_larger_leaf_splits, nullptr, hist_fp32);
+  } else {
+    SubtractHistogramInner(num_total_bin, cuda_smaller_leaf_splits, cuda_larger_leaf_splits, hist_fp32, grad_only);
+  }
 }
 
+template <bool VEC4>
 __global__ void SubtractHistogramBatchedKernel(
   const int num_total_bin,
   const CUDAHybridPairDescriptor* pair_descs,
@@ -1008,13 +1141,17 @@ __global__ void SubtractHistogramBatchedKernel(
   if (DeviceLevelBeyondLivePairs(dls, blockIdx.y)) {
     return;
   }
+  const CUDAHybridPairDescriptor* desc = pair_descs + blockIdx.y;
+  if (VEC4) {
+    SubtractHistogramInnerVec4(num_total_bin, desc->smaller_struct, desc->larger_struct, bin_used, hist_fp32);
+    return;
+  }
   const unsigned int global_thread_index = threadIdx.x + blockIdx.x * blockDim.x;
   if (bin_used != nullptr &&
       global_thread_index < static_cast<unsigned int>(2 * num_total_bin) &&
       !bin_used[global_thread_index >> 1]) {
     return;
   }
-  const CUDAHybridPairDescriptor* desc = pair_descs + blockIdx.y;
   SubtractHistogramInner(num_total_bin, desc->smaller_struct, desc->larger_struct, hist_fp32);
 }
 
@@ -1059,6 +1196,7 @@ __global__ void FixHistogramBatchedKernel(
     shared_mem_buffer, hist_fp32);
 }
 
+template <bool VEC4>
 __global__ void FixSubtractHistogramSmallLeafBatchedKernel(
   const int num_total_bin,
   const int num_subtract_blocks,
@@ -1081,15 +1219,64 @@ __global__ void FixSubtractHistogramSmallLeafBatchedKernel(
   if (static_cast<int>(blockIdx.x) < num_subtract_blocks) {
     const CUDALeafSplitsStruct* larger_leaf = desc->larger_struct;
     if (larger_leaf->leaf_index >= 0) {
-      const unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
-      // bins of features outside this tree's sample are dead storage: skip
-      if (i < static_cast<unsigned int>(2 * num_total_bin) && !fix_mfb_mask[i] &&
-          (bin_used == nullptr || bin_used[i >> 1])) {
+      if (VEC4) {
+        const uint32_t tid = blockIdx.x * blockDim.x + threadIdx.x;
+        const uint32_t nbins = static_cast<uint32_t>(num_total_bin);
         if (hist_fp32) {
-          reinterpret_cast<float*>(larger_leaf->hist_in_leaf)[i] -=
-            reinterpret_cast<const float*>(desc->smaller_struct->hist_in_leaf)[i];
+          const uint32_t b0 = tid * 2u;
+          if (b0 >= nbins) {
+            return;
+          }
+          const float* smaller_hist = reinterpret_cast<const float*>(desc->smaller_struct->hist_in_leaf);
+          float* larger_hist = reinterpret_cast<float*>(larger_leaf->hist_in_leaf);
+          if (b0 + 2u <= nbins && !fix_mfb_mask[2 * static_cast<size_t>(b0)] &&
+              !fix_mfb_mask[2 * static_cast<size_t>(b0 + 1u)] &&
+              (bin_used == nullptr || (bin_used[b0] && bin_used[b0 + 1u]))) {
+            const float4 s = reinterpret_cast<const float4*>(smaller_hist)[tid];
+            float4 l = reinterpret_cast<const float4*>(larger_hist)[tid];
+            l.x -= s.x;
+            l.y -= s.y;
+            l.z -= s.z;
+            l.w -= s.w;
+            reinterpret_cast<float4*>(larger_hist)[tid] = l;
+          } else {
+            if (!fix_mfb_mask[2 * static_cast<size_t>(b0)] && (bin_used == nullptr || bin_used[b0])) {
+              const float2 s = reinterpret_cast<const float2*>(smaller_hist)[b0];
+              float2 l = reinterpret_cast<const float2*>(larger_hist)[b0];
+              l.x -= s.x;
+              l.y -= s.y;
+              reinterpret_cast<float2*>(larger_hist)[b0] = l;
+            }
+            if (b0 + 1u < nbins && !fix_mfb_mask[2 * static_cast<size_t>(b0 + 1u)] &&
+                (bin_used == nullptr || bin_used[b0 + 1u])) {
+              const float2 s = reinterpret_cast<const float2*>(smaller_hist)[b0 + 1u];
+              float2 l = reinterpret_cast<const float2*>(larger_hist)[b0 + 1u];
+              l.x -= s.x;
+              l.y -= s.y;
+              reinterpret_cast<float2*>(larger_hist)[b0 + 1u] = l;
+            }
+          }
         } else {
-          larger_leaf->hist_in_leaf[i] -= desc->smaller_struct->hist_in_leaf[i];
+          if (tid < nbins && !fix_mfb_mask[2 * static_cast<size_t>(tid)] &&
+              (bin_used == nullptr || bin_used[tid])) {
+            const double2 s = reinterpret_cast<const double2*>(desc->smaller_struct->hist_in_leaf)[tid];
+            double2 l = reinterpret_cast<const double2*>(larger_leaf->hist_in_leaf)[tid];
+            l.x -= s.x;
+            l.y -= s.y;
+            reinterpret_cast<double2*>(larger_leaf->hist_in_leaf)[tid] = l;
+          }
+        }
+      } else {
+        const unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
+        // bins of features outside this tree's sample are dead storage: skip
+        if (i < static_cast<unsigned int>(2 * num_total_bin) && !fix_mfb_mask[i] &&
+            (bin_used == nullptr || bin_used[i >> 1])) {
+          if (hist_fp32) {
+            reinterpret_cast<float*>(larger_leaf->hist_in_leaf)[i] -=
+              reinterpret_cast<const float*>(desc->smaller_struct->hist_in_leaf)[i];
+          } else {
+            larger_leaf->hist_in_leaf[i] -= desc->smaller_struct->hist_in_leaf[i];
+          }
         }
       }
     }
@@ -1103,6 +1290,7 @@ __global__ void FixSubtractHistogramSmallLeafBatchedKernel(
   }
 }
 
+template <bool VEC4>
 __global__ void SubtractHistogramDiscretizedBatchedKernel(
   const int num_total_bin,
   const CUDAHybridPairDescriptor* pair_descs,
@@ -1113,6 +1301,28 @@ __global__ void SubtractHistogramDiscretizedBatchedKernel(
   if (DeviceLevelBeyondLivePairs(dls, blockIdx.y)) {
     return;
   }
+  const CUDAHybridPairDescriptor* desc = pair_descs + blockIdx.y;
+  int32_t* buffer = reinterpret_cast<int32_t*>(num_bit_change_buffer) +
+    static_cast<size_t>(blockIdx.y) * BitChangePairStride(num_total_bin);
+  uint8_t parent_num_bits = desc->parent_num_bits;
+  uint8_t smaller_num_bits = desc->smaller_num_bits;
+  uint8_t larger_num_bits = desc->larger_num_bits;
+  if (VEC4) {
+    if (parent_num_bits <= 16) {
+      SubtractHistogramDiscretizedInnerVec4<true, true, true>(
+        num_total_bin, desc->smaller_struct, desc->larger_struct, buffer, bin_used);
+    } else if (larger_num_bits <= 16) {
+      SubtractHistogramDiscretizedInnerVec4<true, true, false>(
+        num_total_bin, desc->smaller_struct, desc->larger_struct, buffer, bin_used);
+    } else if (smaller_num_bits <= 16) {
+      SubtractHistogramDiscretizedInnerVec4<true, false, false>(
+        num_total_bin, desc->smaller_struct, desc->larger_struct, buffer, bin_used);
+    } else {
+      SubtractHistogramDiscretizedInnerVec4<false, false, false>(
+        num_total_bin, desc->smaller_struct, desc->larger_struct, buffer, bin_used);
+    }
+    return;
+  }
   // bins of features outside this tree's sample are dead storage: skip (the
   // change-buffer copy kernel skips the same bins, so no stale data is read)
   const unsigned int global_thread_index_gate = threadIdx.x + blockIdx.x * blockDim.x;
@@ -1121,12 +1331,6 @@ __global__ void SubtractHistogramDiscretizedBatchedKernel(
       !bin_used[global_thread_index_gate]) {
     return;
   }
-  const CUDAHybridPairDescriptor* desc = pair_descs + blockIdx.y;
-  int32_t* buffer = reinterpret_cast<int32_t*>(num_bit_change_buffer) +
-    static_cast<size_t>(blockIdx.y) * static_cast<size_t>(num_total_bin);
-  uint8_t parent_num_bits = desc->parent_num_bits;
-  uint8_t smaller_num_bits = desc->smaller_num_bits;
-  uint8_t larger_num_bits = desc->larger_num_bits;
   if (parent_num_bits <= 16) {
     SubtractHistogramDiscretizedInner<true, true, true>(
       num_total_bin, desc->smaller_struct, desc->larger_struct, buffer);
@@ -1142,18 +1346,33 @@ __global__ void SubtractHistogramDiscretizedBatchedKernel(
   }
 }
 
+template <bool VEC4>
 __global__ void CopyChangedNumBitHistogram(
   const int num_total_bin,
   const CUDALeafSplitsStruct* cuda_larger_leaf_splits,
   hist_t* num_bit_change_buffer) {
   int32_t* hist_dst = reinterpret_cast<int32_t*>(cuda_larger_leaf_splits->hist_in_leaf);
   const int32_t* hist_src = reinterpret_cast<const int32_t*>(num_bit_change_buffer);
+  if (VEC4) {
+    const uint32_t q = threadIdx.x + blockIdx.x * blockDim.x;
+    const uint32_t b0 = q * 4u;
+    const uint32_t nbins = static_cast<uint32_t>(num_total_bin);
+    if (b0 + 4u <= nbins) {
+      reinterpret_cast<int4*>(hist_dst)[q] = reinterpret_cast<const int4*>(hist_src)[q];
+    } else {
+      for (uint32_t b = b0; b < nbins; ++b) {
+        hist_dst[b] = hist_src[b];
+      }
+    }
+    return;
+  }
   const unsigned int global_thread_index = threadIdx.x + blockIdx.x * blockDim.x;
   if (global_thread_index < static_cast<unsigned int>(num_total_bin)) {
     hist_dst[global_thread_index] = hist_src[global_thread_index];
   }
 }
 
+template <bool VEC4>
 __global__ void CopyChangedNumBitHistogramBatchedKernel(
   const int num_total_bin,
   const CUDAHybridPairDescriptor* pair_descs,
@@ -1175,7 +1394,41 @@ __global__ void CopyChangedNumBitHistogramBatchedKernel(
   }
   int32_t* hist_dst = reinterpret_cast<int32_t*>(desc->larger_struct->hist_in_leaf);
   const int32_t* hist_src = reinterpret_cast<const int32_t*>(num_bit_change_buffer) +
-    static_cast<size_t>(blockIdx.y) * static_cast<size_t>(num_total_bin);
+    static_cast<size_t>(blockIdx.y) * BitChangePairStride(num_total_bin);
+  if (VEC4) {
+    const uint32_t q = threadIdx.x + blockIdx.x * blockDim.x;
+    const uint32_t b0 = q * 4u;
+    const uint32_t nbins = static_cast<uint32_t>(num_total_bin);
+    if (b0 >= nbins) {
+      return;
+    }
+    if (b0 + 4u <= nbins) {
+      bool all_used = true;
+      uchar4 u = make_uchar4(1, 1, 1, 1);
+      if (bin_used != nullptr) {
+        u = reinterpret_cast<const uchar4*>(bin_used)[q];
+        if ((u.x | u.y | u.z | u.w) == 0) {
+          return;
+        }
+        all_used = u.x && u.y && u.z && u.w;
+      }
+      if (all_used) {
+        reinterpret_cast<int4*>(hist_dst)[q] = reinterpret_cast<const int4*>(hist_src)[q];
+      } else {
+        if (u.x) hist_dst[b0] = hist_src[b0];
+        if (u.y) hist_dst[b0 + 1u] = hist_src[b0 + 1u];
+        if (u.z) hist_dst[b0 + 2u] = hist_src[b0 + 2u];
+        if (u.w) hist_dst[b0 + 3u] = hist_src[b0 + 3u];
+      }
+    } else {
+      for (uint32_t b = b0; b < nbins; ++b) {
+        if (bin_used == nullptr || bin_used[b]) {
+          hist_dst[b] = hist_src[b];
+        }
+      }
+    }
+    return;
+  }
   const unsigned int global_thread_index = threadIdx.x + blockIdx.x * blockDim.x;
   if (global_thread_index < static_cast<unsigned int>(num_total_bin) &&
       (bin_used == nullptr || bin_used[global_thread_index])) {
@@ -1192,6 +1445,8 @@ __global__ void FixHistogramDiscretizedBatchedKernel(
   const CUDAHybridPairDescriptor* pair_descs,
   const int8_t* feature_used,
   const CUDADeviceLevelState* dls) {
+  PdlWaitForProducer();  // cuda_plan key pdl_level_chain: the construct's histograms are complete and visible
+  PdlLaunchDependents();  // cuda_plan key pdl_level_chain: the next level-chain kernel may get resident
   // cuda_plan key device_levels: a worst-case launch's pair past the level's live pairs
   if (DeviceLevelBeyondLivePairs(dls, blockIdx.y)) {
     return;
@@ -1216,6 +1471,41 @@ __global__ void FixHistogramDiscretizedBatchedKernel(
   }
 }
 
+__global__ void FixHistogramDiscretizedLiveKernel(
+  const uint32_t* cuda_feature_num_bins,
+  const uint32_t* cuda_feature_hist_offsets,
+  const uint32_t* cuda_feature_most_freq_bins,
+  const int* cuda_need_fix_histogram_features,
+  const uint32_t* cuda_need_fix_histogram_features_num_bin_aligned,
+  const CUDAHybridPairDescriptor* pair_descs,
+  const int8_t* feature_used,
+  const CUDADeviceLevelState* dls) {
+  PdlWaitForProducer();  // cuda_plan key pdl_level_chain: the construct's histograms are complete and visible
+  PdlLaunchDependents();  // cuda_plan key pdl_level_chain: the next level-chain kernel may get resident
+  if (feature_used != nullptr &&
+      !feature_used[cuda_need_fix_histogram_features[blockIdx.x]]) {
+    return;  // most-frequent bin of an unused feature: dead storage this tree
+  }
+  __shared__ int64_t shared_mem_buffer[WARPSIZE];
+  const unsigned int live_pairs = static_cast<unsigned int>(dls->live_pairs);
+  for (unsigned int p = blockIdx.y; p < live_pairs; p += gridDim.y) {
+    const CUDAHybridPairDescriptor* desc = pair_descs + p;
+    if (desc->smaller_num_bits <= 16) {
+      FixHistogramDiscretizedInner<true>(
+        cuda_feature_num_bins, cuda_feature_hist_offsets, cuda_feature_most_freq_bins,
+        cuda_need_fix_histogram_features, cuda_need_fix_histogram_features_num_bin_aligned,
+        desc->smaller_struct, shared_mem_buffer, blockIdx.x);
+    } else {
+      FixHistogramDiscretizedInner<false>(
+        cuda_feature_num_bins, cuda_feature_hist_offsets, cuda_feature_most_freq_bins,
+        cuda_need_fix_histogram_features, cuda_need_fix_histogram_features_num_bin_aligned,
+        desc->smaller_struct, shared_mem_buffer, blockIdx.x);
+    }
+    __syncthreads();  // shared reduction scratch is reused by the next pair
+  }
+}
+
+template <bool VEC4>
 __global__ void FixSubtractDiscretizedMaskedBatchedKernel(
   const int num_total_bin,
   const int num_subtract_blocks,
@@ -1241,11 +1531,12 @@ __global__ void FixSubtractDiscretizedMaskedBatchedKernel(
   uint8_t parent_num_bits = desc->parent_num_bits;
   uint8_t smaller_num_bits = desc->smaller_num_bits;
   uint8_t larger_num_bits = desc->larger_num_bits;
-  FixSubtractDiscretizedMaskedPair(
+  FixSubtractDiscretizedMaskedPair<VEC4>(
     num_total_bin, num_subtract_blocks, cuda_feature_num_bins, cuda_feature_hist_offsets, cuda_feature_most_freq_bins,
     cuda_need_fix_histogram_features, cuda_need_fix_histogram_features_num_bin_aligned, fix_mfb_mask,
     desc->smaller_struct, desc->larger_struct, larger_exists, parent_num_bits, smaller_num_bits, larger_num_bits,
-    reinterpret_cast<int32_t*>(num_bit_change_buffer) + static_cast<size_t>(blockIdx.y) * static_cast<size_t>(num_total_bin),
+    reinterpret_cast<int32_t*>(num_bit_change_buffer) +
+      static_cast<size_t>(blockIdx.y) * BitChangePairStride(num_total_bin),
     bin_used, feature_used);
 }
 
@@ -1256,6 +1547,7 @@ __global__ void FixSubtractDiscretizedMaskedBatchedKernel(
 // from device memory at kernel start); the copy applies the batched kernel's per-pair bit-width gate. Each
 // (pair, bin) element is computed by the same code as in the batched kernels (blockIdx.x keeps its role), so the
 // results are bit-identical; only which block row handles a pair changes.
+template <bool VEC4>
 __global__ void FixSubtractDiscretizedMaskedLiveKernel(
   const int num_total_bin,
   const int num_subtract_blocks,
@@ -1273,25 +1565,81 @@ __global__ void FixSubtractDiscretizedMaskedLiveKernel(
   PdlWaitForProducer();  // cuda_plan key pdl_level_chain: the construct's histograms are complete and visible
   PdlLaunchDependents();  // cuda_plan key pdl_level_chain: the next level-chain kernel may get resident
   const unsigned int live_pairs = static_cast<unsigned int>(dls->live_pairs);
+  const size_t pair_stride = BitChangePairStride(num_total_bin);
   for (unsigned int p = blockIdx.y; p < live_pairs; p += gridDim.y) {
     const CUDAHybridPairDescriptor* desc = pair_descs + p;
-    FixSubtractDiscretizedMaskedPair(
+    FixSubtractDiscretizedMaskedPair<VEC4>(
       num_total_bin, num_subtract_blocks, cuda_feature_num_bins, cuda_feature_hist_offsets,
       cuda_feature_most_freq_bins, cuda_need_fix_histogram_features, cuda_need_fix_histogram_features_num_bin_aligned,
       fix_mfb_mask, desc->smaller_struct, desc->larger_struct, desc->larger_struct->leaf_index >= 0,
       desc->parent_num_bits, desc->smaller_num_bits, desc->larger_num_bits,
-      reinterpret_cast<int32_t*>(num_bit_change_buffer) + static_cast<size_t>(p) * static_cast<size_t>(num_total_bin),
+      reinterpret_cast<int32_t*>(num_bit_change_buffer) + static_cast<size_t>(p) * pair_stride,
       bin_used, feature_used);
     __syncthreads();  // a fix block's shared reduction scratch is reused by its next pair
   }
 }
 
+template <bool VEC4>
 __global__ void SubtractHistogramDiscretizedLiveKernel(
   const int num_total_bin,
   const CUDAHybridPairDescriptor* pair_descs,
   hist_t* num_bit_change_buffer,
   const uint8_t* bin_used,
   const CUDADeviceLevelState* dls) {
+  const size_t pair_stride = BitChangePairStride(num_total_bin);
+  if (VEC4) {
+    const uint32_t q = threadIdx.x + blockIdx.x * blockDim.x;
+    const uint32_t b0 = q * 4u;
+    const uint32_t nbins = static_cast<uint32_t>(num_total_bin);
+    if (b0 >= nbins) {
+      return;
+    }
+    const bool full_quad = b0 + 4u <= nbins;
+    bool all_used = true;
+    uchar4 u = make_uchar4(1, 1, 1, 1);
+    if (full_quad && bin_used != nullptr) {
+      u = reinterpret_cast<const uchar4*>(bin_used)[q];
+      if ((u.x | u.y | u.z | u.w) == 0) {
+        return;  // dead for every pair
+      }
+      all_used = u.x && u.y && u.z && u.w;
+    }
+    const unsigned int live_pairs = static_cast<unsigned int>(dls->live_pairs);
+    for (unsigned int p = blockIdx.y; p < live_pairs; p += gridDim.y) {
+      const CUDAHybridPairDescriptor* desc = pair_descs + p;
+      if (desc->larger_struct->leaf_index < 0) {
+        continue;
+      }
+      int32_t* buffer = reinterpret_cast<int32_t*>(num_bit_change_buffer) + static_cast<size_t>(p) * pair_stride;
+      const int sub_case = desc->parent_num_bits <= 16 ? 0 :
+        (desc->larger_num_bits <= 16 ? 1 : (desc->smaller_num_bits <= 16 ? 2 : 3));
+      const hist_t* smaller_hist = desc->smaller_struct->hist_in_leaf;
+      hist_t* larger_hist = desc->larger_struct->hist_in_leaf;
+      if (full_quad && all_used) {
+        SubtractDiscretizedQuadByCase(sub_case, q, smaller_hist, larger_hist, buffer);
+      } else if (full_quad) {
+        const uint8_t used_arr[4] = {u.x, u.y, u.z, u.w};
+        #pragma unroll
+        for (uint32_t k = 0; k < 4u; ++k) {
+          if (used_arr[k]) {
+            const uint32_t i = b0 + k;
+            const int32_t s32 = sub_case == 3 ? 0 : reinterpret_cast<const int32_t*>(smaller_hist)[i];
+            const int64_t s64 = sub_case == 3 ? reinterpret_cast<const int64_t*>(smaller_hist)[i] : 0;
+            SubtractDiscretizedBin(sub_case, i, s32, s64, larger_hist, buffer);
+          }
+        }
+      } else {
+        for (uint32_t i = b0; i < nbins; ++i) {
+          if (bin_used == nullptr || bin_used[i]) {
+            const int32_t s32 = sub_case == 3 ? 0 : reinterpret_cast<const int32_t*>(smaller_hist)[i];
+            const int64_t s64 = sub_case == 3 ? reinterpret_cast<const int64_t*>(smaller_hist)[i] : 0;
+            SubtractDiscretizedBin(sub_case, i, s32, s64, larger_hist, buffer);
+          }
+        }
+      }
+    }
+    return;
+  }
   const unsigned int global_thread_index_gate = threadIdx.x + blockIdx.x * blockDim.x;
   if (bin_used != nullptr && global_thread_index_gate < static_cast<unsigned int>(num_total_bin) &&
       !bin_used[global_thread_index_gate]) {
@@ -1301,7 +1649,7 @@ __global__ void SubtractHistogramDiscretizedLiveKernel(
   for (unsigned int p = blockIdx.y; p < live_pairs; p += gridDim.y) {
     const CUDAHybridPairDescriptor* desc = pair_descs + p;
     int32_t* buffer = reinterpret_cast<int32_t*>(num_bit_change_buffer) +
-      static_cast<size_t>(p) * static_cast<size_t>(num_total_bin);
+      static_cast<size_t>(p) * pair_stride;
     if (desc->parent_num_bits <= 16) {
       SubtractHistogramDiscretizedInner<true, true, true>(
         num_total_bin, desc->smaller_struct, desc->larger_struct, buffer);
@@ -1318,6 +1666,7 @@ __global__ void SubtractHistogramDiscretizedLiveKernel(
   }
 }
 
+template <bool VEC4>
 __global__ void CopyChangedNumBitHistogramLiveKernel(
   const int num_total_bin,
   const CUDAHybridPairDescriptor* pair_descs,
@@ -1325,6 +1674,50 @@ __global__ void CopyChangedNumBitHistogramLiveKernel(
   const uint8_t* bin_used,
   const CUDADeviceLevelState* dls) {
   PdlWaitForProducer();  // cuda_plan key pdl_level_chain: the subtract's change buffer is complete and visible
+  const size_t pair_stride = BitChangePairStride(num_total_bin);
+  if (VEC4) {
+    const uint32_t q = threadIdx.x + blockIdx.x * blockDim.x;
+    const uint32_t b0 = q * 4u;
+    const uint32_t nbins = static_cast<uint32_t>(num_total_bin);
+    if (b0 >= nbins) {
+      return;
+    }
+    const bool full_quad = b0 + 4u <= nbins;
+    bool all_used = true;
+    uchar4 u = make_uchar4(1, 1, 1, 1);
+    if (full_quad && bin_used != nullptr) {
+      u = reinterpret_cast<const uchar4*>(bin_used)[q];
+      if ((u.x | u.y | u.z | u.w) == 0) {
+        return;
+      }
+      all_used = u.x && u.y && u.z && u.w;
+    }
+    const unsigned int live_pairs = static_cast<unsigned int>(dls->live_pairs);
+    for (unsigned int p = blockIdx.y; p < live_pairs; p += gridDim.y) {
+      const CUDAHybridPairDescriptor* desc = pair_descs + p;
+      if (desc->larger_leaf_index < 0 || !(desc->parent_num_bits > 16 && desc->larger_num_bits <= 16)) {
+        continue;
+      }
+      int32_t* hist_dst = reinterpret_cast<int32_t*>(desc->larger_struct->hist_in_leaf);
+      const int32_t* hist_src = reinterpret_cast<const int32_t*>(num_bit_change_buffer) +
+        static_cast<size_t>(p) * pair_stride;
+      if (full_quad && all_used) {
+        reinterpret_cast<int4*>(hist_dst)[q] = reinterpret_cast<const int4*>(hist_src)[q];
+      } else if (full_quad) {
+        if (u.x) hist_dst[b0] = hist_src[b0];
+        if (u.y) hist_dst[b0 + 1u] = hist_src[b0 + 1u];
+        if (u.z) hist_dst[b0 + 2u] = hist_src[b0 + 2u];
+        if (u.w) hist_dst[b0 + 3u] = hist_src[b0 + 3u];
+      } else {
+        for (uint32_t b = b0; b < nbins; ++b) {
+          if (bin_used == nullptr || bin_used[b]) {
+            hist_dst[b] = hist_src[b];
+          }
+        }
+      }
+    }
+    return;
+  }
   const unsigned int global_thread_index = threadIdx.x + blockIdx.x * blockDim.x;
   if (global_thread_index >= static_cast<unsigned int>(num_total_bin) ||
       (bin_used != nullptr && !bin_used[global_thread_index])) {
@@ -1340,11 +1733,12 @@ __global__ void CopyChangedNumBitHistogramLiveKernel(
     }
     int32_t* hist_dst = reinterpret_cast<int32_t*>(desc->larger_struct->hist_in_leaf);
     const int32_t* hist_src = reinterpret_cast<const int32_t*>(num_bit_change_buffer) +
-      static_cast<size_t>(p) * static_cast<size_t>(num_total_bin);
+      static_cast<size_t>(p) * pair_stride;
     hist_dst[global_thread_index] = hist_src[global_thread_index];
   }
 }
 
+template <bool VEC4>
 __global__ void FixSubtractDiscretizedMaskedKernel(
   const int num_total_bin,
   const int num_subtract_blocks,
@@ -1360,7 +1754,7 @@ __global__ void FixSubtractDiscretizedMaskedKernel(
   const uint8_t smaller_num_bits,
   const uint8_t larger_num_bits,
   hist_t* num_bit_change_buffer) {
-  FixSubtractDiscretizedMaskedPair(
+  FixSubtractDiscretizedMaskedPair<VEC4>(
     num_total_bin, num_subtract_blocks, cuda_feature_num_bins, cuda_feature_hist_offsets, cuda_feature_most_freq_bins,
     cuda_need_fix_histogram_features, cuda_need_fix_histogram_features_num_bin_aligned, fix_mfb_mask,
     smaller_struct, larger_struct, larger_struct->leaf_index >= 0, parent_num_bits, smaller_num_bits, larger_num_bits,
@@ -1373,7 +1767,8 @@ __global__ void __launch_bounds__(512) FixSubtractUsedFeaturesBatchedKernel(
   const int num_total_bin,
   const CUDAHybridPairDescriptor* pair_descs,
   hist_t* num_bit_change_buffer,
-  const CUDADeviceLevelState* dls) {
+  const CUDADeviceLevelState* dls,
+  const CUDADeviceTreeGraphParams* graph_params) {
   PdlWaitForProducer();  // cuda_plan key pdl_level_chain: the construct's histograms are complete and visible
   if (DeviceLevelBeyondLivePairs(dls, blockIdx.x)) {
     return;  // cuda_plan key device_levels: a worst-case launch's pair past the level's live pairs
@@ -1389,9 +1784,10 @@ __global__ void __launch_bounds__(512) FixSubtractUsedFeaturesBatchedKernel(
   const bool larger_exists = larger->leaf_index >= 0;
   const bool copy_changed = desc->larger_leaf_index >= 0 && parent_num_bits > 16 && larger_num_bits <= 16;
   const int u = static_cast<int>(threadIdx.x);
-  const uint2 item = u < num_used_features ? reinterpret_cast<const uint2*>(used_feature_info)[u] : make_uint2(0u, 0u);
+  const int active_used_features = graph_params != nullptr ? graph_params->num_used_feature_info : num_used_features;
+  const uint2 item = u < active_used_features ? reinterpret_cast<const uint2*>(used_feature_info)[u] : make_uint2(0u, 0u);
   int32_t* buffer = reinterpret_cast<int32_t*>(num_bit_change_buffer) +
-    static_cast<size_t>(blockIdx.x) * static_cast<size_t>(num_total_bin);
+    static_cast<size_t>(blockIdx.x) * BitChangePairStride(num_total_bin);
   const uint32_t span = item.y & 0xffu;  // 0 for threads past the sampled features
   bool copied = false;  // block-uniform
   if ((smaller_num_bits <= 16) == (sub_case != 3)) {
@@ -1486,6 +1882,59 @@ __global__ void __launch_bounds__(512) FixSubtractUsedFeaturesBatchedKernel(
   }
 }
 
+__global__ void __launch_bounds__(512) FixOnlyUsedFeaturesBatchedKernel(
+  const uint32_t* used_feature_info,
+  const int num_used_features,
+  const CUDAHybridPairDescriptor* pair_descs,
+  const CUDADeviceLevelState* dls,
+  const CUDADeviceTreeGraphParams* graph_params) {
+  PdlWaitForProducer();  // cuda_plan key pdl_level_chain: the construct's histograms are complete and visible
+  PdlLaunchDependents();
+  if (DeviceLevelBeyondLivePairs(dls, blockIdx.x)) {
+    return;  // cuda_plan key device_levels: a worst-case launch's pair past the level's live pairs
+  }
+  const int u = static_cast<int>(threadIdx.x);
+  // cuda_plan key device_graph_indirect: this tree's count from the graph params (the launch's block is a bucket)
+  const int active_used_features = graph_params != nullptr ? graph_params->num_used_feature_info : num_used_features;
+  if (u >= active_used_features) {
+    return;
+  }
+  const uint2 item = reinterpret_cast<const uint2*>(used_feature_info)[u];
+  if ((item.y >> 24) == 0) {
+    return;  // feature does not need MFB fix
+  }
+  const CUDAHybridPairDescriptor* desc = pair_descs + blockIdx.x;
+  const CUDALeafSplitsStruct* smaller = desc->smaller_struct;
+  const uint32_t num_bin = (item.y >> 8) & 0xffu;
+  const uint32_t most_freq_bin = (item.y >> 16) & 0xffu;
+  if (desc->smaller_num_bits <= 16) {
+    const int64_t leaf_sum_gradients_hessians_int64 = smaller->sum_of_gradients_hessians;
+    const int32_t leaf_sum_gradients_hessians =
+      (static_cast<int32_t>(leaf_sum_gradients_hessians_int64 >> 32) << 16) |
+      static_cast<int32_t>(leaf_sum_gradients_hessians_int64 & 0x000000000000ffff);
+    int32_t* feature_hist = reinterpret_cast<int32_t*>(smaller->hist_in_leaf) + item.x;
+    uint32_t sum_gradient_hessian = 0;  // wrapping int32 sum matching FixHistogramDiscretizedInner
+    for (uint32_t bin = 0; bin < num_bin; ++bin) {
+      if (bin != most_freq_bin) {
+        sum_gradient_hessian += static_cast<uint32_t>(feature_hist[bin]);
+      }
+    }
+    feature_hist[most_freq_bin] = static_cast<int32_t>(
+      static_cast<uint32_t>(leaf_sum_gradients_hessians) - sum_gradient_hessian);
+  } else {
+    const int64_t leaf_sum_gradients_hessians = smaller->sum_of_gradients_hessians;
+    int64_t* feature_hist = reinterpret_cast<int64_t*>(smaller->hist_in_leaf) + item.x;
+    uint64_t sum_gradient_hessian = 0;  // wrapping int64 sum matching FixHistogramDiscretizedInner
+    for (uint32_t bin = 0; bin < num_bin; ++bin) {
+      if (bin != most_freq_bin) {
+        sum_gradient_hessian += static_cast<uint64_t>(feature_hist[bin]);
+      }
+    }
+    feature_hist[most_freq_bin] = static_cast<int64_t>(
+      static_cast<uint64_t>(leaf_sum_gradients_hessians) - sum_gradient_hessian);
+  }
+}
+
 void CUDAHistogramConstructor::LaunchSubtractHistogramKernel(
   const CUDALeafSplitsStruct* cuda_smaller_leaf_splits,
   const CUDALeafSplitsStruct* cuda_larger_leaf_splits,
@@ -1493,8 +1942,12 @@ void CUDAHistogramConstructor::LaunchSubtractHistogramKernel(
   const uint8_t parent_num_bits_in_histogram_bins,
   const uint8_t smaller_num_bits_in_histogram_bins,
   const uint8_t larger_num_bits_in_histogram_bins) {
+    const bool vec4 = FalcataPlan::Get().hist_subtract_vec4;
     if (!use_discretized_grad) {
-      const int num_subtract_threads = 2 * num_total_bin_;
+      const bool grad_only_sub = grad_only_plane_ && !hist_fp32_;
+      const int num_subtract_threads = grad_only_sub
+        ? num_total_bin_
+        : (vec4 ? (hist_fp32_ ? (num_total_bin_ + 1) / 2 : num_total_bin_) : 2 * num_total_bin_);
       const int num_subtract_blocks = (num_subtract_threads + SUBTRACT_BLOCK_SIZE - 1) / SUBTRACT_BLOCK_SIZE;
       global_timer.Start("CUDAHistogramConstructor::FixHistogramKernel");
       if (need_fix_histogram_features_.size() > 0) {
@@ -1509,47 +1962,82 @@ void CUDAHistogramConstructor::LaunchSubtractHistogramKernel(
       }
       global_timer.Stop("CUDAHistogramConstructor::FixHistogramKernel");
       global_timer.Start("CUDAHistogramConstructor::SubtractHistogramKernel");
-      SubtractHistogramKernel<<<num_subtract_blocks, SUBTRACT_BLOCK_SIZE, 0, current_stream()>>>(
-        num_total_bin_,
-        cuda_smaller_leaf_splits,
-        cuda_larger_leaf_splits,
-        hist_fp32_);
+      if (vec4 && !grad_only_sub) {
+        SubtractHistogramKernel<true><<<num_subtract_blocks, SUBTRACT_BLOCK_SIZE, 0, current_stream()>>>(
+          num_total_bin_,
+          cuda_smaller_leaf_splits,
+          cuda_larger_leaf_splits,
+          hist_fp32_,
+          false);
+      } else {
+        SubtractHistogramKernel<false><<<num_subtract_blocks, SUBTRACT_BLOCK_SIZE, 0, current_stream()>>>(
+          num_total_bin_,
+          cuda_smaller_leaf_splits,
+          cuda_larger_leaf_splits,
+          hist_fp32_,
+          grad_only_sub);
+      }
       global_timer.Stop("CUDAHistogramConstructor::SubtractHistogramKernel");
     } else {
-      const int num_subtract_threads = num_total_bin_;
+      const int num_subtract_threads = vec4 ? (num_total_bin_ + 3) / 4 : num_total_bin_;
       const int num_subtract_blocks = (num_subtract_threads + SUBTRACT_BLOCK_SIZE - 1) / SUBTRACT_BLOCK_SIZE;
       if (FixSubtractMaskedEnabled()) {
         // cuda_plan key fix_subtract_masked: fix + subtract in one launch (this pipeline's bit-change region, as below)
         hist_t* change_buffer = reinterpret_cast<hist_t*>(
           reinterpret_cast<int32_t*>(hist_buffer_for_num_bit_change_.RawData()) +
-          static_cast<size_t>(active_pipeline_) * static_cast<size_t>(num_total_bin_));
+          static_cast<size_t>(active_pipeline_) * BitChangePairStride(num_total_bin_));
         if (parent_num_bits_in_histogram_bins <= 16) {
           CHECK_LE(smaller_num_bits_in_histogram_bins, 16);
           CHECK_LE(larger_num_bits_in_histogram_bins, 16);
         } else if (larger_num_bits_in_histogram_bins <= 16) {
           CHECK_LE(smaller_num_bits_in_histogram_bins, 16);
         }
-        FixSubtractDiscretizedMaskedKernel<<<FixSubtractMaskedGridX(), fix_subtract_masked_block_, 0, current_stream()>>>(
-          num_total_bin_,
-          FixSubtractMaskedSubtractBlocks(),
-          cuda_feature_num_bins_.RawData(),
-          cuda_feature_hist_offsets_.RawData(),
-          cuda_feature_most_freq_bins_.RawData(),
-          cuda_need_fix_histogram_features_.RawData(),
-          cuda_need_fix_histogram_features_num_bin_aligned_.RawData(),
-          cuda_fix_mfb_mask_.RawDataReadOnly(),
-          cuda_smaller_leaf_splits,
-          cuda_larger_leaf_splits,
-          parent_num_bits_in_histogram_bins,
-          smaller_num_bits_in_histogram_bins,
-          larger_num_bits_in_histogram_bins,
-          change_buffer);
+        if (vec4) {
+          FixSubtractDiscretizedMaskedKernel<true><<<FixSubtractMaskedGridX(), fix_subtract_masked_block_, 0, current_stream()>>>(
+            num_total_bin_,
+            FixSubtractMaskedSubtractBlocks(),
+            cuda_feature_num_bins_.RawData(),
+            cuda_feature_hist_offsets_.RawData(),
+            cuda_feature_most_freq_bins_.RawData(),
+            cuda_need_fix_histogram_features_.RawData(),
+            cuda_need_fix_histogram_features_num_bin_aligned_.RawData(),
+            cuda_fix_mfb_mask_.RawDataReadOnly(),
+            cuda_smaller_leaf_splits,
+            cuda_larger_leaf_splits,
+            parent_num_bits_in_histogram_bins,
+            smaller_num_bits_in_histogram_bins,
+            larger_num_bits_in_histogram_bins,
+            change_buffer);
+        } else {
+          FixSubtractDiscretizedMaskedKernel<false><<<FixSubtractMaskedGridX(), fix_subtract_masked_block_, 0, current_stream()>>>(
+            num_total_bin_,
+            FixSubtractMaskedSubtractBlocks(),
+            cuda_feature_num_bins_.RawData(),
+            cuda_feature_hist_offsets_.RawData(),
+            cuda_feature_most_freq_bins_.RawData(),
+            cuda_need_fix_histogram_features_.RawData(),
+            cuda_need_fix_histogram_features_num_bin_aligned_.RawData(),
+            cuda_fix_mfb_mask_.RawDataReadOnly(),
+            cuda_smaller_leaf_splits,
+            cuda_larger_leaf_splits,
+            parent_num_bits_in_histogram_bins,
+            smaller_num_bits_in_histogram_bins,
+            larger_num_bits_in_histogram_bins,
+            change_buffer);
+        }
         CUDASUCCESS_OR_FATAL(cudaPeekAtLastError());  // a new launch shape: its launch errors surface
         if (parent_num_bits_in_histogram_bins > 16 && larger_num_bits_in_histogram_bins <= 16) {
-          CopyChangedNumBitHistogram<<<num_subtract_blocks, SUBTRACT_BLOCK_SIZE, 0, current_stream()>>>(
-            num_total_bin_,
-            cuda_larger_leaf_splits,
-            change_buffer);
+          if (vec4) {
+            CopyChangedNumBitHistogram<true><<<num_subtract_blocks, SUBTRACT_BLOCK_SIZE, 0, current_stream()>>>(
+              num_total_bin_,
+              cuda_larger_leaf_splits,
+              change_buffer);
+          } else {
+            CopyChangedNumBitHistogram<false><<<num_subtract_blocks, SUBTRACT_BLOCK_SIZE, 0, current_stream()>>>(
+              num_total_bin_,
+              cuda_larger_leaf_splits,
+              change_buffer);
+          }
         }
         return;
       }
@@ -1579,42 +2067,78 @@ void CUDAHistogramConstructor::LaunchSubtractHistogramKernel(
       // on different pipeline streams concurrently, so the 64->32-bit compaction of
       // two pairs must not share scratch space (the shared buffer was a data race
       // whenever two concurrent pairs both had a >16-bit parent with a <=16-bit
-      // larger child). Regions are num_total_bin_ int32 entries per pipeline; the
-      // buffer is only ever accessed as int32, so the 4-byte alignment is fine.
+      // larger child). Regions are BitChangePairStride(num_total_bin_) int32 entries
+      // per pipeline (16-byte aligned for int4 vectorization).
       hist_t* change_buffer = reinterpret_cast<hist_t*>(
         reinterpret_cast<int32_t*>(hist_buffer_for_num_bit_change_.RawData()) +
-        static_cast<size_t>(active_pipeline_) * static_cast<size_t>(num_total_bin_));
+        static_cast<size_t>(active_pipeline_) * BitChangePairStride(num_total_bin_));
       if (parent_num_bits_in_histogram_bins <= 16) {
         CHECK_LE(smaller_num_bits_in_histogram_bins, 16);
         CHECK_LE(larger_num_bits_in_histogram_bins, 16);
-        SubtractHistogramDiscretizedKernel<true, true, true><<<num_subtract_blocks, SUBTRACT_BLOCK_SIZE, 0, current_stream()>>>(
-          num_total_bin_,
-          cuda_smaller_leaf_splits,
-          cuda_larger_leaf_splits,
-          change_buffer);
+        if (vec4) {
+          SubtractHistogramDiscretizedKernel<true, true, true, true><<<num_subtract_blocks, SUBTRACT_BLOCK_SIZE, 0, current_stream()>>>(
+            num_total_bin_,
+            cuda_smaller_leaf_splits,
+            cuda_larger_leaf_splits,
+            change_buffer);
+        } else {
+          SubtractHistogramDiscretizedKernel<true, true, true, false><<<num_subtract_blocks, SUBTRACT_BLOCK_SIZE, 0, current_stream()>>>(
+            num_total_bin_,
+            cuda_smaller_leaf_splits,
+            cuda_larger_leaf_splits,
+            change_buffer);
+        }
       } else if (larger_num_bits_in_histogram_bins <= 16) {
         CHECK_LE(smaller_num_bits_in_histogram_bins, 16);
-        SubtractHistogramDiscretizedKernel<true, true, false><<<num_subtract_blocks, SUBTRACT_BLOCK_SIZE, 0, current_stream()>>>(
-          num_total_bin_,
-          cuda_smaller_leaf_splits,
-          cuda_larger_leaf_splits,
-          change_buffer);
-        CopyChangedNumBitHistogram<<<num_subtract_blocks, SUBTRACT_BLOCK_SIZE, 0, current_stream()>>>(
-          num_total_bin_,
-          cuda_larger_leaf_splits,
-          change_buffer);
+        if (vec4) {
+          SubtractHistogramDiscretizedKernel<true, true, false, true><<<num_subtract_blocks, SUBTRACT_BLOCK_SIZE, 0, current_stream()>>>(
+            num_total_bin_,
+            cuda_smaller_leaf_splits,
+            cuda_larger_leaf_splits,
+            change_buffer);
+          CopyChangedNumBitHistogram<true><<<num_subtract_blocks, SUBTRACT_BLOCK_SIZE, 0, current_stream()>>>(
+            num_total_bin_,
+            cuda_larger_leaf_splits,
+            change_buffer);
+        } else {
+          SubtractHistogramDiscretizedKernel<true, true, false, false><<<num_subtract_blocks, SUBTRACT_BLOCK_SIZE, 0, current_stream()>>>(
+            num_total_bin_,
+            cuda_smaller_leaf_splits,
+            cuda_larger_leaf_splits,
+            change_buffer);
+          CopyChangedNumBitHistogram<false><<<num_subtract_blocks, SUBTRACT_BLOCK_SIZE, 0, current_stream()>>>(
+            num_total_bin_,
+            cuda_larger_leaf_splits,
+            change_buffer);
+        }
       } else if (smaller_num_bits_in_histogram_bins <= 16) {
-        SubtractHistogramDiscretizedKernel<true, false, false><<<num_subtract_blocks, SUBTRACT_BLOCK_SIZE, 0, current_stream()>>>(
-          num_total_bin_,
-          cuda_smaller_leaf_splits,
-          cuda_larger_leaf_splits,
-          change_buffer);
+        if (vec4) {
+          SubtractHistogramDiscretizedKernel<true, false, false, true><<<num_subtract_blocks, SUBTRACT_BLOCK_SIZE, 0, current_stream()>>>(
+            num_total_bin_,
+            cuda_smaller_leaf_splits,
+            cuda_larger_leaf_splits,
+            change_buffer);
+        } else {
+          SubtractHistogramDiscretizedKernel<true, false, false, false><<<num_subtract_blocks, SUBTRACT_BLOCK_SIZE, 0, current_stream()>>>(
+            num_total_bin_,
+            cuda_smaller_leaf_splits,
+            cuda_larger_leaf_splits,
+            change_buffer);
+        }
       } else {
-        SubtractHistogramDiscretizedKernel<false, false, false><<<num_subtract_blocks, SUBTRACT_BLOCK_SIZE, 0, current_stream()>>>(
-          num_total_bin_,
-          cuda_smaller_leaf_splits,
-          cuda_larger_leaf_splits,
-          change_buffer);
+        if (vec4) {
+          SubtractHistogramDiscretizedKernel<false, false, false, true><<<num_subtract_blocks, SUBTRACT_BLOCK_SIZE, 0, current_stream()>>>(
+            num_total_bin_,
+            cuda_smaller_leaf_splits,
+            cuda_larger_leaf_splits,
+            change_buffer);
+        } else {
+          SubtractHistogramDiscretizedKernel<false, false, false, false><<<num_subtract_blocks, SUBTRACT_BLOCK_SIZE, 0, current_stream()>>>(
+            num_total_bin_,
+            cuda_smaller_leaf_splits,
+            cuda_larger_leaf_splits,
+            change_buffer);
+        }
       }
       global_timer.Stop("CUDAHistogramConstructor::SubtractHistogramDiscretizedKernel");
     }
@@ -1665,13 +2189,15 @@ void CUDAHistogramConstructor::LaunchConstructHistogramDenseDeterministic(
       det_slots,
       det_dy);
   const int merge_threads = 256;
-  dim3 merge_grid((det_dense_slot_stride_ + merge_threads - 1) / merge_threads, grid_dim_x);
+  const uint32_t merge_items = grad_only_plane_ ? (det_dense_slot_stride_ >> 1) : det_dense_slot_stride_;
+  dim3 merge_grid((merge_items + merge_threads - 1) / merge_threads, grid_dim_x);
   MergeDeterministicDenseHistogramKernel<<<merge_grid, merge_threads, 0, current_stream()>>>(
     cuda_smaller_leaf_splits,
     det_slots,
     cuda_row_data_->cuda_partition_hist_offsets(),
     det_dense_slot_stride_,
-    std::max(det_grid_y, 1) * det_dy);
+    std::max(det_grid_y, 1) * det_dy,
+    grad_only_plane_);
   CUDASUCCESS_OR_FATAL(cudaGetLastError());
 }
 
@@ -2035,8 +2561,12 @@ void CUDAHistogramConstructor::InitNonquantFixed() {
   // of assuming the compiler/architecture keeps their size constant (the histogram itself is dynamic shared memory).
   cudaFuncAttributes attrs;
   CUDASUCCESS_OR_FATAL(cudaFuncGetAttributes(&attrs,
-    CUDAConstructHistogramDenseBatchedKernel<uint8_t, nq_fixed_t, SP_SHARED_HIST_SIZE, false, false, true>));
-  const size_t need = static_cast<size_t>(max_bins) * 2 * sizeof(nq_fixed_t) + attrs.sharedSizeBytes;
+    CUDAConstructHistogramDenseBatchedKernel<uint8_t, nq_fixed_t, SP_SHARED_HIST_SIZE, false, false, true, false>));
+  cudaFuncAttributes attrs_prescale;
+  CUDASUCCESS_OR_FATAL(cudaFuncGetAttributes(&attrs_prescale,
+    CUDAConstructHistogramDenseBatchedKernel<uint8_t, nq_fixed_t, SP_SHARED_HIST_SIZE, false, false, false, true>));
+  const size_t static_shared = std::max(attrs.sharedSizeBytes, attrs_prescale.sharedSizeBytes);
+  const size_t need = static_cast<size_t>(max_bins) * 2 * sizeof(nq_fixed_t) + static_shared;
   int shared_limit = 0;
   const int device = gpu_device_id_ < 0 ? 0 : gpu_device_id_;
   if (cudaDeviceGetAttribute(&shared_limit, cudaDevAttrMaxSharedMemoryPerBlockOptin, device) != cudaSuccess) {
@@ -2135,6 +2665,37 @@ void LaunchNonquantFixedScale(const score_t* gradients, const score_t* hessians,
   CUDASUCCESS_OR_FATAL(cudaGetLastError());
 }
 
+__global__ void PrescaleNonquantFixedGHKernel(
+  const score_t* __restrict__ gradients,
+  const score_t* __restrict__ hessians,
+  const int* __restrict__ fixed_scale,
+  const data_size_t n,
+  longlong2* __restrict__ fixed_gh) {
+  using ll_t = decltype(longlong2::x);
+  static_assert(sizeof(ll_t) == sizeof(int64_t) && sizeof(nq_fixed_t) == 8 && alignof(longlong2) == 16,
+                "longlong2 must pack two 64-bit fixed-point addends with 16-byte alignment");
+  const int scale_g = fixed_scale[0];
+  const int scale_h = fixed_scale[1];
+  const int64_t n64 = static_cast<int64_t>(n);
+  const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+  for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < n64; i += stride) {
+    const int64_t g = NonquantFixedAddend(static_cast<float>(gradients[i]), scale_g);
+    const int64_t h = NonquantFixedAddend(static_cast<float>(hessians[i]), scale_h);
+    fixed_gh[i] = make_longlong2(static_cast<ll_t>(g), static_cast<ll_t>(h));
+  }
+}
+
+void LaunchPrescaleNonquantFixedGH(const score_t* gradients, const score_t* hessians, const int* fixed_scale,
+                                   const data_size_t n, longlong2* fixed_gh) {
+  if (n <= 0) {
+    return;
+  }
+  constexpr int kThreads = 256;
+  const int blocks = static_cast<int>(std::min<int64_t>(65535, (static_cast<int64_t>(n) + kThreads - 1) / kThreads));
+  PrescaleNonquantFixedGHKernel<<<std::max(blocks, 1), kThreads, 0, 0>>>(gradients, hessians, fixed_scale, n, fixed_gh);
+  CUDASUCCESS_OR_FATAL(cudaGetLastError());
+}
+
 __global__ void ApplyFusedRootHistogramKernel(
   const CUDAHybridPairDescriptor* pair_descs,
   const hist_t* root_hist_scratch,
@@ -2225,6 +2786,20 @@ bool CUDAHistogramConstructor::DeviceLevelConstructSupported() {
   return SupportsBatchedLevel();
 }
 
+void CUDAHistogramConstructor::FillDeviceTreeGraphParams(
+    CUDADeviceTreeGraphParams* params,
+    const CUDADeviceLevelConstructShape& shape) const {
+  params->num_compact_columns = num_compact_columns_;
+  params->whole_row_joint = shape.whole_row_joint;
+  params->num_used_feature_info = num_used_feature_info_;
+  params->per_pair_min_grid = shape.per_pair_min_grid;
+  params->per_pair_min_rows = shape.per_pair_min_rows;
+  params->whole_row_partitions = shape.whole_row_partitions;
+  params->num_grad_quant_bins = use_quantized_grad_ ? num_grad_quant_bins_ : 0;
+  // cuda_plan key pair_code5_flat_table: one descriptor per (sampled column, bin), a different count every sampled tree
+  params->num_pair_marginals = compact_pair_num_marginals_;
+}
+
 void CUDAHistogramConstructor::DeviceLevelConstructShape(CUDADeviceLevelConstructShape* shape) {
   std::memset(shape, 0, sizeof(*shape));
   // LaunchConstructHistogramBatchedKernelInner0's tree-constant decisions for a multi-pair level that holds fewer
@@ -2245,9 +2820,13 @@ void CUDAHistogramConstructor::DeviceLevelConstructShape(CUDADeviceLevelConstruc
   shape->block_x = block_dim_x;
   const int bins = use_quantized_grad_ ? num_grad_quant_bins_ : 0;
   const FalcataPlan& plan = FalcataPlan::Get();
+  const bool indirect = UseDeviceGraphIndirect();
   if (!use_quantized_grad_ || !(use_compact_view_ && compact_is_4bit_ && compact_codec_ == PackCodecId::kNibble4 && plan.pair_hist &&
         compact_pair_joint_max_ > 0 && compact_pair_joint_max_ * sizeof(int32_t) <= 48 * 1024 &&
         (cc + 1) / 2 * block_dim_y <= PairJointMaxThreadsPerBlock())) {
+    if (indirect && use_compact_view_) {
+      BucketDenseCompactBlockDim(bins, &shape->block_x, &shape->block_y);
+    }
     return;  // the dense batched kernel
   }
   shape->pair_mode = 1;
@@ -2268,18 +2847,26 @@ void CUDAHistogramConstructor::DeviceLevelConstructShape(CUDADeviceLevelConstruc
     }
     pair_y = y;
   }
+  const size_t max_smem = CurrentDeviceLaunchLimits().shared_bytes_per_block;
+  // Leave a 2 KB margin below the 48 KB default dynamic SMEM limit for static shared memory (e.g. s_block_row)
+  // and driver reserve; exact sizes already above 46 KB are returned unrounded (never shrunk).
+  const size_t smem_bucket_cap = std::min<size_t>(46 * 1024, max_smem);
   const size_t pair_smem_bytes =
     static_cast<size_t>(whole_rows ? compact_pair_joint_total_ : compact_pair_joint_max_) * sizeof(int32_t);
+  const size_t launch_pair_smem_bytes = indirect ?
+    BucketDeviceLevelSmemBytes(pair_smem_bytes, smem_bucket_cap) : pair_smem_bytes;
   // (the host keeps the default shape where the capped grid passes CUDA's y limit; a device level strides its
   // block rows over a fixed launch, so it has no such limit)
   const int capped_y = whole_rows && plan.pair_capped_rows ?
-    PairJointCappedRows(compact_row_bytes_, pair_smem_bytes, pair_y, bins) : 0;
+    PairJointCappedRows(compact_row_bytes_, launch_pair_smem_bytes, pair_y, bins) : 0;
   if (capped_y > 0) {
     pair_y = capped_y;
   }
   const size_t code5_flat_smem_bytes = pair_smem_bytes + Code5DummyCells(code5_bits_) * sizeof(int32_t);
-  const bool code5_flat = plan.pair_code5_flat && code5_flat_smem_bytes <= CurrentDeviceLaunchLimits().shared_bytes_per_block;
+  const bool code5_flat = plan.pair_code5_flat && code5_flat_smem_bytes <= max_smem;
   const size_t code5_word_smem_bytes = code5_flat ? code5_flat_smem_bytes : pair_smem_bytes;
+  const size_t launch_code5_word_smem_bytes = indirect ?
+    BucketDeviceLevelSmemBytes(code5_word_smem_bytes, smem_bucket_cap) : code5_word_smem_bytes;
   const bool code5_tall = plan.pair_code5_slots && plan.pair_code5_tall;
   const int code5_epilogue_mode =
       (code5_flat && plan.pair_code5_flat_table && compact_pair_num_marginals_ > 0) ? 2 :
@@ -2288,13 +2875,13 @@ void CUDAHistogramConstructor::DeviceLevelConstructShape(CUDADeviceLevelConstruc
   if (whole_rows && code5_valid_ && plan.pair_code5 && plan.pair_code5_words &&
       Code5RowWords(compact_row_bytes_, code5_bits_) == code5_row_words_) {
     const PairJointCode5WordShape word_shape = PairJointCode5WordShapeFor(
-      code5_row_words_, code5_word_smem_bytes, bins, code5_flat, code5_tall, code5_epilogue_mode, code5_bits_);
+      code5_row_words_, launch_code5_word_smem_bytes, bins, code5_flat, code5_tall, code5_epilogue_mode, code5_bits_);
     code5_word_rows = word_shape.rows;
     if (code5_word_rows > 0) {
       pair_y = code5_word_rows;
       shape->kernel_kind = 4;
       shape->block_x = code5_row_words_;
-      shape->smem_bytes = static_cast<int>(code5_word_smem_bytes);
+      shape->smem_bytes = static_cast<int>(launch_code5_word_smem_bytes);
       shape->code5_flat = code5_flat ? 1 : 0;
       shape->code5_epilogue_mode = code5_epilogue_mode;
       if (plan.pair_code5_slots && word_shape.device_slots > 0) {
@@ -2307,13 +2894,20 @@ void CUDAHistogramConstructor::DeviceLevelConstructShape(CUDADeviceLevelConstruc
   }
   if (code5_word_rows == 0) {
     shape->block_x = whole_rows ? compact_row_bytes_ : (cc + 1) / 2;
-    shape->smem_bytes = static_cast<int>(pair_smem_bytes);
+    shape->smem_bytes = static_cast<int>(launch_pair_smem_bytes);
     const PairJointKernelFn code5_kernel = capped_y > 0 ? PairJointCapped().gather_code5 :
-      CUDAConstructDiscretizedHistogramPairJointBatchedKernel<false, true>;
+      PairJointBatchedKernel(false, true);
     const bool code5 = whole_rows && code5_valid_ && plan.pair_code5 && code5_bits_ == 5 &&
       Code5RowWords(compact_row_bytes_) == code5_row_words_ &&
       shape->block_x * pair_y <= PairJointCode5MaxThreads(code5_kernel);
     shape->kernel_kind = code5 ? (capped_y > 0 ? 3 : 2) : (capped_y > 0 ? 1 : 0);
+    if (indirect && whole_rows) {
+      const int bucket_x = ((shape->block_x + 7) / 8) * 8;
+      const int max_t = code5 ? PairJointCode5MaxThreads(code5_kernel) : std::min(1024, PairJointMaxThreadsPerBlock());
+      if (bucket_x * pair_y <= max_t) {
+        shape->block_x = bucket_x;
+      }
+    }
   }
   shape->block_y = pair_y;
   shape->grid_x = whole_rows ? 1 : grid_dim_x;
@@ -2343,9 +2937,9 @@ void CUDAHistogramConstructor::LaunchDeviceLevelPairJoint(const CUDAHybridPairDe
   const PairJointKernelFn kernel =
     sh.kernel_kind == 4 ? PairJointCode5WordKernelDL(sh.code5_flat != 0, sh.code5_epilogue_mode, code5_bits_) :
     sh.kernel_kind == 3 ? PairJointCappedDL().gather_code5 :
-    sh.kernel_kind == 2 ? CUDAConstructDiscretizedHistogramPairJointBatchedKernel<false, true, true> :
+    sh.kernel_kind == 2 ? PairJointBatchedKernel(false, true, true) :
     sh.kernel_kind == 1 ? PairJointCappedDL().gather :
-    CUDAConstructDiscretizedHistogramPairJointBatchedKernel<false, false, true>;
+    PairJointBatchedKernel(false, false, true);
   DiagConstructKernel(
       sh.kernel_kind == 4
           ? (sh.code5_epilogue_mode == 2 ? "pair_code5_words (device levels) [flat_table]"
@@ -2360,29 +2954,35 @@ void CUDAHistogramConstructor::LaunchDeviceLevelPairJoint(const CUDAHybridPairDe
     // The slotted whole-tree code-word path needs no more physical workers than its known resident capacity.
     grid_y = std::min(grid_y, sh.slot_device_slots);
   }
-  kernel<<<dim3(grid_x, grid_y, 1), dim3(sh.block_x, sh.block_y), static_cast<size_t>(sh.smem_bytes), cuda_stream_>>>(
+  const CUDADeviceTreeGraphParams* gp = device_tree_graph_params_;
+  const bool indirect = gp != nullptr;
+  const PairJointLaunchArgs launch_args{
     pair_descs,
     reinterpret_cast<const int32_t*>(cuda_gradients_),
     data,
     compact_column_hist_offsets_.RawData(),
-    num_compact_columns_,
+    indirect ? 0 : num_compact_columns_,
     cuda_row_data_->cuda_partition_hist_offsets(),
     compact_feature_partition_column_index_offsets_.RawData(),
     compact_packed_partition_byte_offsets_.RawData(),
     num_data_,
     static_cast<data_size_t>(min_data_in_leaf_),
     min_sum_hessian_in_leaf_,
-    sh.per_pair_min_grid,
-    sh.per_pair_min_rows,
+    indirect ? 0 : sh.per_pair_min_grid,
+    indirect ? 0 : sh.per_pair_min_rows,
     BatchConstructSaturationFloor(),
-    use_quantized_grad_ ? num_grad_quant_bins_ : 0,
-    sh.whole_row_partitions,
-    sh.whole_row_joint,
+    indirect ? 0 : (use_quantized_grad_ ? num_grad_quant_bins_ : 0),
+    indirect ? 0 : sh.whole_row_partitions,
+    indirect ? 0u : sh.whole_row_joint,
     static_cast<data_size_t>(0),
     PairJointBlockPrefix{},
     compact_pair_marginal_descs_.RawDataReadOnly(),
-    compact_pair_num_marginals_,
-    device_level_state_);
+    indirect ? 0 : compact_pair_num_marginals_,
+    device_level_state_,
+    gp,
+  };
+  LaunchPairJointKernel(kernel, dim3(grid_x, grid_y, 1), dim3(sh.block_x, sh.block_y),
+                        static_cast<size_t>(sh.smem_bytes), cuda_stream_, launch_args);
   CUDASUCCESS_OR_FATAL(cudaPeekAtLastError());  // a new launch shape: its launch errors surface
 }
 
@@ -2401,7 +3001,10 @@ void CUDAHistogramConstructor::LaunchFixSubtractDiscretizedMaskedKernel(
   const int num_pairs) {
   dim3 grid_dim(FixSubtractMaskedGridX(), num_pairs);
   // cuda_plan key pdl_level_chain: a programmatic dependent of the construct launched just before on this stream
-  LaunchLevelChainKernel(PdlLevelChainEnabled(), FixSubtractDiscretizedMaskedBatchedKernel,
+  LaunchLevelChainKernel(PdlLevelChainEnabled(),
+    FalcataPlan::Get().hist_subtract_vec4 ?
+      FixSubtractDiscretizedMaskedBatchedKernel<true> :
+      FixSubtractDiscretizedMaskedBatchedKernel<false>,
     grid_dim, dim3(fix_subtract_masked_block_), 0, cuda_stream_,
     num_total_bin_,
     FixSubtractMaskedSubtractBlocks(),
@@ -2419,6 +3022,64 @@ void CUDAHistogramConstructor::LaunchFixSubtractDiscretizedMaskedKernel(
   CUDASUCCESS_OR_FATAL(cudaPeekAtLastError());  // a new launch shape: its launch errors surface
 }
 
+void CUDAHistogramConstructor::LaunchFixOnlyHistogramBatchedKernel(
+  const CUDAHybridPairDescriptor* pair_descs,
+  const int num_pairs) {
+  const int num_need_fix = static_cast<int>(need_fix_histogram_features_.size());
+  if (num_need_fix <= 0 || num_pairs <= 0) {
+    return;
+  }
+  CHECK(use_quantized_grad_);
+  const char* fix_route = "batched";
+  if (any_feature_unused_bytree_ && used_feature_info_ok_ && FalcataPlan::Get().fix_subtract_fused) {
+    fix_route = "used_features";
+    // cuda_plan key fix_subtract_fused: fix only the sampled features of the smaller leaf, one block per pair
+    // (cuda_plan key device_graph_indirect: as FixSubtractUsedFeaturesBatchedKernel's launch, the block is the key's
+    // bucket and the kernel reads this tree's feature count from the graph params)
+    const bool indirect = device_level_state_ != nullptr && device_tree_graph_params_ != nullptr;
+    const int threads = FixSubtractUsedFeaturesThreads(indirect);  // <= 512 (host gate)
+    LaunchLevelChainKernel(PdlLevelChainEnabled(), FixOnlyUsedFeaturesBatchedKernel, dim3(num_pairs),
+      dim3(threads), 0, cuda_stream_,
+      cuda_used_feature_info_.RawDataReadOnly(),
+      indirect ? 0 : num_used_feature_info_,
+      pair_descs,
+      device_level_state_,
+      indirect ? device_tree_graph_params_ : nullptr);
+  } else {
+    const int block = fix_subtract_masked_block_ > 0 ? fix_subtract_masked_block_ : FIX_HISTOGRAM_BLOCK_SIZE;
+    if (device_level_whole_tree_ && LiveGridPays(num_need_fix, num_pairs)) {
+      fix_route = "live";
+      const dim3 grid(static_cast<unsigned int>(num_need_fix), LiveGridRows(num_need_fix, num_pairs));
+      LaunchLevelChainKernel(PdlLevelChainEnabled(), FixHistogramDiscretizedLiveKernel,
+        grid, dim3(block), 0, cuda_stream_,
+        cuda_feature_num_bins_.RawData(),
+        cuda_feature_hist_offsets_.RawData(),
+        cuda_feature_most_freq_bins_.RawData(),
+        cuda_need_fix_histogram_features_.RawData(),
+        cuda_need_fix_histogram_features_num_bin_aligned_.RawData(),
+        pair_descs,
+        any_feature_unused_bytree_ ? cuda_is_feature_used_bytree_.RawDataReadOnly() : nullptr,
+        device_level_state_);
+    } else {
+      const dim3 fix_grid(static_cast<unsigned int>(num_need_fix), num_pairs);
+      LaunchLevelChainKernel(PdlLevelChainEnabled(), FixHistogramDiscretizedBatchedKernel,
+        fix_grid, dim3(block), 0, cuda_stream_,
+        cuda_feature_num_bins_.RawData(),
+        cuda_feature_hist_offsets_.RawData(),
+        cuda_feature_most_freq_bins_.RawData(),
+        cuda_need_fix_histogram_features_.RawData(),
+        cuda_need_fix_histogram_features_num_bin_aligned_.RawData(),
+        pair_descs,
+        any_feature_unused_bytree_ ? cuda_is_feature_used_bytree_.RawDataReadOnly() : nullptr,
+        device_level_state_);
+    }
+  }
+  CUDASUCCESS_OR_FATAL(cudaPeekAtLastError());
+  if (FalcataDebug().diag) {
+    fprintf(stderr, "[hybrid-diag] final_level_sub_in_find: pairs=%d fix=%s\n", num_pairs, fix_route);
+  }
+}
+
 void CUDAHistogramConstructor::LaunchFixSubtractHistogramSmallLeafBatchedKernel(
   const CUDAHybridPairDescriptor* pair_descs,
   const int num_pairs) {
@@ -2426,30 +3087,55 @@ void CUDAHistogramConstructor::LaunchFixSubtractHistogramSmallLeafBatchedKernel(
   // stages one bin entry per thread (FixHistogramGroupInner)
   static_assert(2 * kFixGroupChunk * kFixGroupFeatures == FIX_HISTOGRAM_BLOCK_SIZE,
                 "FixHistogramGroupInner stages one element per thread of the block");
+  const bool vec4 = FalcataPlan::Get().hist_subtract_vec4;
   const int num_subtract_blocks = FixSubtractSmallLeafSubtractBlocks();
   dim3 grid_dim(FixSubtractSmallLeafGridX(), num_pairs);
-  FixSubtractHistogramSmallLeafBatchedKernel<<<grid_dim, FIX_HISTOGRAM_BLOCK_SIZE, 0, cuda_stream_>>>(
-    num_total_bin_,
-    num_subtract_blocks,
-    cuda_feature_num_bins_.RawData(),
-    cuda_feature_hist_offsets_.RawData(),
-    cuda_feature_most_freq_bins_.RawData(),
-    cuda_need_fix_histogram_features_.RawData(),
-    static_cast<int>(need_fix_histogram_features_.size()),
-    cuda_fix_mfb_mask_.RawDataReadOnly(),
-    pair_descs,
-    any_feature_unused_bytree_ ? cuda_bin_used_bytree_.RawDataReadOnly() : nullptr,
-    any_feature_unused_bytree_ ? cuda_is_feature_used_bytree_.RawDataReadOnly() : nullptr,
-    hist_fp32_,
-    device_level_state_);
+  if (vec4) {
+    FixSubtractHistogramSmallLeafBatchedKernel<true><<<grid_dim, FIX_HISTOGRAM_BLOCK_SIZE, 0, cuda_stream_>>>(
+      num_total_bin_,
+      num_subtract_blocks,
+      cuda_feature_num_bins_.RawData(),
+      cuda_feature_hist_offsets_.RawData(),
+      cuda_feature_most_freq_bins_.RawData(),
+      cuda_need_fix_histogram_features_.RawData(),
+      static_cast<int>(need_fix_histogram_features_.size()),
+      cuda_fix_mfb_mask_.RawDataReadOnly(),
+      pair_descs,
+      any_feature_unused_bytree_ ? cuda_bin_used_bytree_.RawDataReadOnly() : nullptr,
+      any_feature_unused_bytree_ ? cuda_is_feature_used_bytree_.RawDataReadOnly() : nullptr,
+      hist_fp32_,
+      device_level_state_);
+  } else {
+    FixSubtractHistogramSmallLeafBatchedKernel<false><<<grid_dim, FIX_HISTOGRAM_BLOCK_SIZE, 0, cuda_stream_>>>(
+      num_total_bin_,
+      num_subtract_blocks,
+      cuda_feature_num_bins_.RawData(),
+      cuda_feature_hist_offsets_.RawData(),
+      cuda_feature_most_freq_bins_.RawData(),
+      cuda_need_fix_histogram_features_.RawData(),
+      static_cast<int>(need_fix_histogram_features_.size()),
+      cuda_fix_mfb_mask_.RawDataReadOnly(),
+      pair_descs,
+      any_feature_unused_bytree_ ? cuda_bin_used_bytree_.RawDataReadOnly() : nullptr,
+      any_feature_unused_bytree_ ? cuda_is_feature_used_bytree_.RawDataReadOnly() : nullptr,
+      hist_fp32_,
+      device_level_state_);
+  }
+  if (device_level_whole_tree_ && FalcataDebug().diag) {
+    fprintf(stderr, "[hybrid-diag] nonquant_subtract: pairs=%d hist_fp32=%d vec4=%d\n",
+            num_pairs, hist_fp32_ ? 1 : 0, vec4 ? 1 : 0);
+  }
 }
 
 void CUDAHistogramConstructor::LaunchSubtractHistogramBatchedKernel(
   const CUDAHybridPairDescriptor* pair_descs,
   const int num_pairs,
   const bool any_pair_needs_bit_change_copy) {
+  const bool vec4 = FalcataPlan::Get().hist_subtract_vec4;
   if (!use_quantized_grad_) {
-    const int num_subtract_threads = 2 * num_total_bin_;
+    const int num_subtract_threads = vec4
+      ? (hist_fp32_ ? (num_total_bin_ + 1) / 2 : num_total_bin_)
+      : 2 * num_total_bin_;
     const int num_subtract_blocks = (num_subtract_threads + SUBTRACT_BLOCK_SIZE - 1) / SUBTRACT_BLOCK_SIZE;
     if (need_fix_histogram_features_.size() > 0) {
       dim3 fix_grid(static_cast<unsigned int>(need_fix_histogram_features_.size()), num_pairs);
@@ -2465,18 +3151,31 @@ void CUDAHistogramConstructor::LaunchSubtractHistogramBatchedKernel(
         device_level_state_);
     }
     dim3 subtract_grid(num_subtract_blocks, num_pairs);
-    SubtractHistogramBatchedKernel<<<subtract_grid, SUBTRACT_BLOCK_SIZE, 0, cuda_stream_>>>(
-      num_total_bin_,
-      pair_descs,
-      any_feature_unused_bytree_ ? cuda_bin_used_bytree_.RawDataReadOnly() : nullptr,
-      hist_fp32_,
-      device_level_state_);
+    if (vec4) {
+      SubtractHistogramBatchedKernel<true><<<subtract_grid, SUBTRACT_BLOCK_SIZE, 0, cuda_stream_>>>(
+        num_total_bin_,
+        pair_descs,
+        any_feature_unused_bytree_ ? cuda_bin_used_bytree_.RawDataReadOnly() : nullptr,
+        hist_fp32_,
+        device_level_state_);
+    } else {
+      SubtractHistogramBatchedKernel<false><<<subtract_grid, SUBTRACT_BLOCK_SIZE, 0, cuda_stream_>>>(
+        num_total_bin_,
+        pair_descs,
+        any_feature_unused_bytree_ ? cuda_bin_used_bytree_.RawDataReadOnly() : nullptr,
+        hist_fp32_,
+        device_level_state_);
+    }
+    if (device_level_whole_tree_ && FalcataDebug().diag) {
+      fprintf(stderr, "[hybrid-diag] nonquant_subtract: pairs=%d hist_fp32=%d vec4=%d\n",
+              num_pairs, hist_fp32_ ? 1 : 0, vec4 ? 1 : 0);
+    }
   } else {
     // cuda_plan key device_levels: a device-driven level's pairs are guarded by the device's live count, and its
     // bit-change copies are gated per pair inside the copy kernel (the host does not know whether any applies)
     const CUDADeviceLevelState* dls = device_level_state_;
     const bool bit_change_copy = any_pair_needs_bit_change_copy || dls != nullptr;
-    const int num_subtract_threads = num_total_bin_;
+    const int num_subtract_threads = vec4 ? (num_total_bin_ + 3) / 4 : num_total_bin_;
     const int num_subtract_blocks = (num_subtract_threads + SUBTRACT_BLOCK_SIZE - 1) / SUBTRACT_BLOCK_SIZE;
     dim3 subtract_grid(num_subtract_blocks, num_pairs);
     bool fused_fix_subtract = false;
@@ -2489,23 +3188,26 @@ void CUDAHistogramConstructor::LaunchSubtractHistogramBatchedKernel(
     if (any_feature_unused_bytree_ && used_feature_info_ok_ &&
         FalcataPlan::Get().fix_subtract_fused) {
       // cuda_plan key fix_subtract_fused: fix + subtract of the sampled features, one block per pair
-      const int threads = std::max(32, (num_used_feature_info_ + 31) / 32 * 32);  // <= 512 (host gate)
+      const bool indirect = dls != nullptr && device_tree_graph_params_ != nullptr;
+      const int threads = FixSubtractUsedFeaturesThreads(indirect);  // <= 512 (host gate)
       // cuda_plan key pdl_level_chain: a programmatic dependent of the construct launched just before
       LaunchLevelChainKernel(PdlLevelChainEnabled(), FixSubtractUsedFeaturesBatchedKernel, dim3(num_pairs),
         dim3(threads), 0, cuda_stream_,
         cuda_used_feature_info_.RawDataReadOnly(),
-        num_used_feature_info_,
+        indirect ? 0 : num_used_feature_info_,
         num_total_bin_,
         pair_descs,
         hist_buffer_for_num_bit_change_.RawData(),
-        dls);
+        dls,
+        indirect ? device_tree_graph_params_ : nullptr);
       fused_fix_subtract = true;  // the kernel also did CopyChangedNumBitHistogramBatchedKernel's copies
       fix_route = "fused";
       fix_grid_x = 1;
     } else if (FixSubtractMaskedEnabled() && live_tree && LiveGridPays(FixSubtractMaskedGridX(), num_pairs)) {
       fix_route = "live-masked";
       const dim3 grid(FixSubtractMaskedGridX(), LiveGridRows(FixSubtractMaskedGridX(), num_pairs));
-      LaunchLevelChainKernel(PdlLevelChainEnabled(), FixSubtractDiscretizedMaskedLiveKernel,
+      LaunchLevelChainKernel(PdlLevelChainEnabled(),
+        vec4 ? FixSubtractDiscretizedMaskedLiveKernel<true> : FixSubtractDiscretizedMaskedLiveKernel<false>,
         grid, dim3(fix_subtract_masked_block_), 0, cuda_stream_,
         num_total_bin_,
         FixSubtractMaskedSubtractBlocks(),
@@ -2540,19 +3242,37 @@ void CUDAHistogramConstructor::LaunchSubtractHistogramBatchedKernel(
       if (live_tree && LiveGridPays(num_subtract_blocks, num_pairs)) {
         fix_route = "live-subtract";
         const dim3 grid(num_subtract_blocks, LiveGridRows(num_subtract_blocks, num_pairs));
-        SubtractHistogramDiscretizedLiveKernel<<<grid, SUBTRACT_BLOCK_SIZE, 0, cuda_stream_>>>(
-          num_total_bin_,
-          pair_descs,
-          hist_buffer_for_num_bit_change_.RawData(),
-          any_feature_unused_bytree_ ? cuda_bin_used_bytree_.RawDataReadOnly() : nullptr,
-          dls);
+        if (vec4) {
+          SubtractHistogramDiscretizedLiveKernel<true><<<grid, SUBTRACT_BLOCK_SIZE, 0, cuda_stream_>>>(
+            num_total_bin_,
+            pair_descs,
+            hist_buffer_for_num_bit_change_.RawData(),
+            any_feature_unused_bytree_ ? cuda_bin_used_bytree_.RawDataReadOnly() : nullptr,
+            dls);
+        } else {
+          SubtractHistogramDiscretizedLiveKernel<false><<<grid, SUBTRACT_BLOCK_SIZE, 0, cuda_stream_>>>(
+            num_total_bin_,
+            pair_descs,
+            hist_buffer_for_num_bit_change_.RawData(),
+            any_feature_unused_bytree_ ? cuda_bin_used_bytree_.RawDataReadOnly() : nullptr,
+            dls);
+        }
       } else {
-        SubtractHistogramDiscretizedBatchedKernel<<<subtract_grid, SUBTRACT_BLOCK_SIZE, 0, cuda_stream_>>>(
-          num_total_bin_,
-          pair_descs,
-          hist_buffer_for_num_bit_change_.RawData(),
-          any_feature_unused_bytree_ ? cuda_bin_used_bytree_.RawDataReadOnly() : nullptr,
-          dls);
+        if (vec4) {
+          SubtractHistogramDiscretizedBatchedKernel<true><<<subtract_grid, SUBTRACT_BLOCK_SIZE, 0, cuda_stream_>>>(
+            num_total_bin_,
+            pair_descs,
+            hist_buffer_for_num_bit_change_.RawData(),
+            any_feature_unused_bytree_ ? cuda_bin_used_bytree_.RawDataReadOnly() : nullptr,
+            dls);
+        } else {
+          SubtractHistogramDiscretizedBatchedKernel<false><<<subtract_grid, SUBTRACT_BLOCK_SIZE, 0, cuda_stream_>>>(
+            num_total_bin_,
+            pair_descs,
+            hist_buffer_for_num_bit_change_.RawData(),
+            any_feature_unused_bytree_ ? cuda_bin_used_bytree_.RawDataReadOnly() : nullptr,
+            dls);
+        }
       }
     }
     const char* copy_route = fused_fix_subtract ? "fused" : "batched";
@@ -2560,7 +3280,8 @@ void CUDAHistogramConstructor::LaunchSubtractHistogramBatchedKernel(
       copy_route = "live";
       // the bit-change copies over the live pairs (a level without any: one bounded launch reading descriptors)
       const dim3 grid(num_subtract_blocks, LiveGridRows(num_subtract_blocks, num_pairs));
-      LaunchLevelChainKernel(PdlLevelChainEnabled(), CopyChangedNumBitHistogramLiveKernel,
+      LaunchLevelChainKernel(PdlLevelChainEnabled(),
+        vec4 ? CopyChangedNumBitHistogramLiveKernel<true> : CopyChangedNumBitHistogramLiveKernel<false>,
         grid, dim3(SUBTRACT_BLOCK_SIZE), 0, cuda_stream_,
         num_total_bin_,
         pair_descs,
@@ -2570,7 +3291,8 @@ void CUDAHistogramConstructor::LaunchSubtractHistogramBatchedKernel(
     } else if (bit_change_copy && !fused_fix_subtract) {
       // only on bit-change levels (a device level's: always, its per-pair bit widths gate it inside)
       // cuda_plan key pdl_level_chain: a programmatic dependent of the subtract launched just before (host launches)
-      LaunchLevelChainKernel(PdlLevelChainEnabled(), CopyChangedNumBitHistogramBatchedKernel,
+      LaunchLevelChainKernel(PdlLevelChainEnabled(),
+        vec4 ? CopyChangedNumBitHistogramBatchedKernel<true> : CopyChangedNumBitHistogramBatchedKernel<false>,
         subtract_grid, dim3(SUBTRACT_BLOCK_SIZE), 0, cuda_stream_,
         num_total_bin_,
         pair_descs,
@@ -2582,8 +3304,8 @@ void CUDAHistogramConstructor::LaunchSubtractHistogramBatchedKernel(
       // once per enqueued level (direct enqueues and captures; a graph replay enqueues nothing): the routes taken and
       // the inputs of the live-grid decision (live iff grid_x * pairs > budget)
       fprintf(stderr, "[hybrid-diag] device_tree_live_grid: pairs=%d budget=%" PRId64 " fix_subtract=%s grid_x=%d "
-              "copy=%s copy_grid_x=%d\n", num_pairs, LiveGridBudget(), fix_route, fix_grid_x, copy_route,
-              num_subtract_blocks);
+              "copy=%s copy_grid_x=%d vec4=%d\n", num_pairs, LiveGridBudget(), fix_route, fix_grid_x, copy_route,
+              num_subtract_blocks, vec4 ? 1 : 0);
     }
   }
 }

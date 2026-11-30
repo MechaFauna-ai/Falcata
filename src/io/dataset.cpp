@@ -584,6 +584,124 @@ bool BuildEffectiveRowSets(
   return true;
 }
 
+// Count-only Gate-1 certificate that no two used features can merge, allowing
+// FastFeatureBundling to skip BuildEffectiveRowSets and the pairwise bitmap
+// scan completely. Holds iff every pair (i, j) satisfies
+//   cnt[i] + cnt[j] > total_sample_cnt + kEFBMaxConflictCnt
+// (equivalently min1 + min2 > total_sample_cnt + kEFBMaxConflictCnt), and when
+// is_sparse, every feature has dense_rate >= 0.4. Runs in O(F) when every
+// feature has default_bin == most_freq_bin; non-default features evaluate
+// MostFreqMask in parallel with early cancellation.
+bool EFBNoBundlingPossibleByCounts(
+    const std::vector<std::unique_ptr<BinMapper>>& bin_mappers,
+    const EFBSampleView& sample, data_size_t total_sample_cnt,
+    const std::vector<int>& used_features, bool is_sparse) {
+  const int num_features = static_cast<int>(used_features.size());
+  if (num_features <= 1) {
+    return true;
+  }
+  if (total_sample_cnt <= 0) {
+    return false;
+  }
+  const int num_sample_col = sample.num_sample_col();
+  const int* num_per_col = sample.num_per_col();
+  const int64_t gate1_limit =
+      static_cast<int64_t>(total_sample_cnt) + kEFBMaxConflictCnt;
+  static constexpr data_size_t kMaxCnt = std::numeric_limits<data_size_t>::max();
+  auto update_mins = [is_sparse, total_sample_cnt, gate1_limit](
+                         data_size_t c, data_size_t* m1, data_size_t* m2) -> bool {
+    if (is_sparse &&
+        static_cast<double>(c) / total_sample_cnt < 0.4) {
+      return false;
+    }
+    if (c < *m1) {
+      *m2 = *m1;
+      *m1 = c;
+    } else if (c < *m2) {
+      *m2 = c;
+    }
+    return *m2 == kMaxCnt || static_cast<int64_t>(*m1) + *m2 > gate1_limit;
+  };
+  data_size_t min1 = kMaxCnt;
+  data_size_t min2 = kMaxCnt;
+  std::vector<int> non_default_features;
+  for (int i = 0; i < num_features; ++i) {
+    const int fidx = used_features[i];
+    if (fidx >= num_sample_col) {
+      return false;
+    }
+    const BinMapper* mapper = bin_mappers[fidx].get();
+    if (mapper->GetDefaultBin() == mapper->GetMostFreqBin()) {
+      if (!update_mins(num_per_col[fidx], &min1, &min2)) {
+        return false;
+      }
+    } else {
+      non_default_features.push_back(fidx);
+    }
+  }
+  if (!non_default_features.empty()) {
+    const int num_non_default = static_cast<int>(non_default_features.size());
+    const int num_threads = OMP_NUM_THREADS();
+    std::vector<data_size_t> t_min1(num_threads, kMaxCnt);
+    std::vector<data_size_t> t_min2(num_threads, kMaxCnt);
+    std::atomic<bool> failed(false);
+    const data_size_t base_min1 = min1;
+    OMP_INIT_EX();
+    #pragma omp parallel num_threads(num_threads) if (num_non_default >= 2)
+    {
+      const int tid = omp_get_thread_num();
+      std::vector<uint64_t> mask_buf;
+      data_size_t lm1 = kMaxCnt;
+      data_size_t lm2 = kMaxCnt;
+      #pragma omp for schedule(dynamic)
+      for (int idx = 0; idx < num_non_default; ++idx) {
+        OMP_LOOP_EX_BEGIN();
+        if (failed.load(std::memory_order_relaxed)) {
+          continue;
+        }
+        const int fidx = non_default_features[idx];
+        const int n = num_per_col[fidx];
+        const BinMapper* mapper = bin_mappers[fidx].get();
+        const uint64_t* most_freq = sample.MostFreqMask(fidx, *mapper, &mask_buf);
+        const size_t full_words = static_cast<size_t>(n) >> 6;
+        data_size_t mf_cnt = 0;
+        for (size_t w = 0; w < full_words; ++w) {
+          mf_cnt += PopCount64(most_freq[w]);
+        }
+        const int rem = n & 63;
+        if (rem != 0) {
+          mf_cnt += PopCount64(most_freq[full_words] & ((1ULL << rem) - 1));
+        }
+        data_size_t c = total_sample_cnt - mf_cnt;
+        if (c == 0) {
+          c = n;
+        }
+        if ((base_min1 != kMaxCnt &&
+             static_cast<int64_t>(base_min1) + c <= gate1_limit) ||
+            !update_mins(c, &lm1, &lm2)) {
+          failed.store(true, std::memory_order_relaxed);
+        }
+        OMP_LOOP_EX_END();
+      }
+      t_min1[tid] = lm1;
+      t_min2[tid] = lm2;
+    }
+    OMP_THROW_EX();
+    if (failed.load(std::memory_order_relaxed)) {
+      return false;
+    }
+    for (int t = 0; t < num_threads; ++t) {
+      if (t_min1[t] != kMaxCnt && !update_mins(t_min1[t], &min1, &min2)) {
+        return false;
+      }
+      if (t_min2[t] != kMaxCnt && !update_mins(t_min2[t], &min1, &min2)) {
+        return false;
+      }
+    }
+  }
+  return static_cast<int64_t>(min1) + min2 > gate1_limit;
+}
+
 // Cheap certificate (from the already-collected sample) that FindGroups would
 // put every used feature into its own group, i.e. EFB cannot bundle anything.
 // When it holds, the expensive conflict-count group search can be skipped
@@ -604,6 +722,12 @@ bool EFBNoBundlingPossible(const std::vector<uint64_t>& bitmaps,
                            const std::vector<data_size_t>& cnt,
                            data_size_t total_sample_cnt, bool is_sparse) {
   const int num_features = static_cast<int>(cnt.size());
+  if (num_features <= 1) {
+    return true;
+  }
+  if (total_sample_cnt <= 0) {
+    return false;
+  }
   const size_t words_per_feature = (static_cast<size_t>(total_sample_cnt) + 63) / 64;
   const data_size_t max_conflict = kEFBMaxConflictCnt;
   if (is_sparse) {
@@ -617,25 +741,57 @@ bool EFBNoBundlingPossible(const std::vector<uint64_t>& bitmaps,
       }
     }
   }
+  // Sort features by ascending count so Gate 1 (cnt[i] + cnt[j] > gate1_limit)
+  // terminates both inner and outer loops as soon as pairs exceed the limit.
+  const int64_t gate1_limit =
+      static_cast<int64_t>(total_sample_cnt) + max_conflict;
+  std::vector<int> order(num_features);
+  for (int i = 0; i < num_features; ++i) {
+    order[i] = i;
+  }
+  std::sort(order.begin(), order.end(),
+            [&cnt](int a, int b) { return cnt[a] < cnt[b]; });
+  int max_a = 0;
+  while (max_a + 1 < num_features &&
+         static_cast<int64_t>(cnt[order[max_a]]) + cnt[order[max_a + 1]] <= gate1_limit) {
+    ++max_a;
+  }
+  if (max_a == 0) {
+    return true;
+  }
   std::atomic<bool> no_merge_possible(true);
   #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(dynamic)
-  for (int i = 0; i < num_features; ++i) {
+  for (int a = 0; a < max_a; ++a) {
     if (!no_merge_possible.load(std::memory_order_relaxed)) {
       continue;
     }
+    const int i = order[a];
+    const data_size_t cnt_i = cnt[i];
     const uint64_t* bm_i = bitmaps.data() + static_cast<size_t>(i) * words_per_feature;
-    for (int j = i + 1; j < num_features; ++j) {
-      if (static_cast<int64_t>(cnt[i]) + cnt[j] >
-          static_cast<int64_t>(total_sample_cnt) + max_conflict) {
-        continue;  // gate1 blocks this pair in both orders
+    for (int b = a + 1; b < num_features; ++b) {
+      const int j = order[b];
+      const data_size_t cnt_j = cnt[j];
+      if (static_cast<int64_t>(cnt_i) + cnt_j > gate1_limit) {
+        break;  // all subsequent b' > b also fail Gate 1
+      }
+      if ((b & 15) == 0 && !no_merge_possible.load(std::memory_order_relaxed)) {
+        break;
       }
       const uint64_t* bm_j = bitmaps.data() + static_cast<size_t>(j) * words_per_feature;
+      const int64_t pair_max_conflict =
+          std::min<int64_t>(max_conflict, std::max(cnt_i, cnt_j) / 2);
       int64_t conflict = 0;
       for (size_t w = 0; w < words_per_feature; ++w) {
-        conflict += PopCount64(bm_i[w] & bm_j[w]);
+        const uint64_t overlap = bm_i[w] & bm_j[w];
+        if (overlap != 0) {
+          conflict += PopCount64(overlap);
+          if (conflict > pair_max_conflict) {
+            break;
+          }
+        }
       }
       // accepted in at least one processing order?
-      if (conflict <= max_conflict && conflict <= std::max(cnt[i], cnt[j]) / 2) {
+      if (conflict <= pair_max_conflict) {
         no_merge_possible.store(false, std::memory_order_relaxed);
         break;
       }
@@ -673,6 +829,19 @@ std::vector<std::vector<int>> FastFeatureBundling(
   const int* num_per_col = sample.num_per_col();
   const bool precheck_enabled = FalcataPlan::Get().efb_precheck;
   const bool precheck_verify = FalcataVerifyEnabled();
+  // O(F) count-only fast path: if Gate 1 alone blocks every pair of features,
+  // skip BuildEffectiveRowSets and the pairwise bitmap scan completely.
+  const bool count_precheck_fired =
+      precheck_enabled &&
+      (used_features.size() <= 1 ||
+       EFBNoBundlingPossibleByCounts(bin_mappers, sample, total_sample_cnt,
+                                     used_features, is_sparse));
+  if (count_precheck_fired && !precheck_verify) {
+    Log::Debug("EFB precheck: no bundling possible (count gate), skipping group search "
+               "(disable with FALCATA_EFB_PRECHECK=0)");
+    return SingleFeatureGroupsShuffled(used_features, num_data,
+                                       multi_val_group);
+  }
   // The effective row-id sets of all used features as bitmaps: the precheck's
   // input and, if it does not fire, the group search's (counted against and
   // marked into the groups' conflict bitmaps a word at a time), so bundling
@@ -685,10 +854,10 @@ std::vector<std::vector<int>> FastFeatureBundling(
       BuildEffectiveRowSets(bin_mappers, sample, total_sample_cnt,
                             used_features, &set_bitmaps, &set_counts);
   const bool precheck_fired =
-      precheck_enabled &&
-      (used_features.size() <= 1 ||
-       (have_set_bitmaps && EFBNoBundlingPossible(set_bitmaps, set_counts,
-                                                  total_sample_cnt, is_sparse)));
+      count_precheck_fired ||
+      (precheck_enabled && have_set_bitmaps &&
+       EFBNoBundlingPossible(set_bitmaps, set_counts,
+                             total_sample_cnt, is_sparse));
   if (precheck_fired && !precheck_verify) {
     Log::Debug("EFB precheck: no bundling possible, skipping group search "
                "(disable with FALCATA_EFB_PRECHECK=0)");
@@ -837,6 +1006,20 @@ std::vector<std::vector<int>> FastFeatureBundling(
   return features_in_group;
 }
 
+#ifdef USE_CUDA
+namespace {
+// Page-locked bins speed up synchronous host-to-device copies at or below
+// kCUDAPerColumnMaxBytes; above that bound page-locking thousands of group
+// buffers costs seconds of construct time. Controlled by FalcataPlan::pin_bins.
+inline bool ShouldPinHostBins(size_t num_groups, data_size_t num_data) {
+  const int pin_bins = FalcataPlan::Get().pin_bins;
+  return pin_bins == FalcataPlan::kPinBinsAlways ||
+         (pin_bins == FalcataPlan::kPinBinsAuto &&
+          num_groups * static_cast<size_t>(num_data) <= kCUDAPerColumnMaxBytes);
+}
+}  // namespace
+#endif  // USE_CUDA
+
 void Dataset::Construct(std::vector<std::unique_ptr<BinMapper>>* bin_mappers,
                         int num_total_features,
                         const std::vector<std::vector<double>>& forced_bins,
@@ -967,34 +1150,26 @@ void Dataset::Construct(std::vector<std::unique_ptr<BinMapper>>* bin_mappers,
   // creating the groups zero-fills (and on CUDA page-locks) the full bin
   // storage; do it in parallel, the groups are independent
   feature_groups_ = std::vector<std::unique_ptr<FeatureGroup>>(num_groups_);
+  const int outer_num_threads = OMP_NUM_THREADS();
 #ifdef USE_CUDA
-  // Page-locked bins speed up the synchronous device copies that read them:
-  // CUDAColumnData's per-column copies, made only at or below
-  // kCUDAPerColumnMaxBytes, and the column-major store uploaded at the first
-  // train(). Every group becomes at least one column of at least one byte per
-  // row there, so when num_groups x num_data exceeds the bound only the store
-  // upload reads them (~0.3 s slower from pageable memory on the Numerai
-  // split), while page-locking thousands of group buffers costs seconds of
-  // construct time. The GPU binner fills the bins with memcpy either way.
-  // cuda_plan key pin_bins (auto|always|never).
-  const int pin_bins = FalcataPlan::Get().pin_bins;
-  FLC_config_::pin_host_allocs =
-      pin_bins == FalcataPlan::kPinBinsAlways ||
-      (pin_bins == FalcataPlan::kPinBinsAuto &&
-       static_cast<size_t>(num_groups_) * static_cast<size_t>(num_data_) <= kCUDAPerColumnMaxBytes);
+  const bool should_pin = ShouldPinHostBins(static_cast<size_t>(num_groups_), num_data_);
 #endif  // USE_CUDA
   OMP_INIT_EX();
-  #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(dynamic)
-  for (int i = 0; i < num_groups_; ++i) {
-    OMP_LOOP_EX_BEGIN();
-    feature_groups_[i].reset(new FeatureGroup(
-        static_cast<int>(group_bin_mappers[i].size()), group_is_multi_val[i],
-        &group_bin_mappers[i], num_data_, i));
-    OMP_LOOP_EX_END();
-  }
+  #pragma omp parallel num_threads(outer_num_threads)
+  {
 #ifdef USE_CUDA
-  FLC_config_::pin_host_allocs = true;
+    FLC_config_::ScopedPinHostAllocs pin_guard(should_pin);
 #endif  // USE_CUDA
+    #pragma omp for schedule(dynamic)
+    for (int i = 0; i < num_groups_; ++i) {
+      OMP_LOOP_EX_BEGIN();
+      feature_groups_[i].reset(new FeatureGroup(
+          static_cast<int>(group_bin_mappers[i].size()), group_is_multi_val[i],
+          &group_bin_mappers[i], num_data_, i));
+      feature_groups_[i]->ReservePushThreads(outer_num_threads);
+      OMP_LOOP_EX_END();
+    }
+  }
   OMP_THROW_EX();
   for (int i = 0; i < num_groups_; ++i) {
     num_total_bin += feature_groups_[i]->num_total_bin_;
@@ -1154,14 +1329,173 @@ template void Dataset::PushDenseSmallIntRows<uint16_t, true>(const uint16_t* dat
                                                              int is_row_major, data_size_t start_row,
                                                              double missing_sentinel);
 
+template <typename T>
+void Dataset::PushDenseFloatRows(const T* data, int32_t nrow, int32_t ncol,
+                                 int is_row_major, data_size_t start_row) {
+  if (is_finish_load_ || nrow <= 0 || ncol <= 0) {
+    return;
+  }
+  const int num_cols = std::min(ncol, num_total_features_);
+  struct ColPushInfo {
+    Bin* target = nullptr;
+    const BinMapper* mapper = nullptr;
+    uint32_t most_freq_bin = 0;
+    uint32_t bin_add_offset = 0;
+    int raw_feat_idx = -1;
+  };
+  std::vector<ColPushInfo> col_info(num_cols);
+  for (int col = 0; col < num_cols; ++col) {
+    const int feature_idx = used_feature_map_[col];
+    if (feature_idx < 0) {
+      continue;
+    }
+    const int sub = feature2subfeature_[feature_idx];
+    FeatureGroup* grp = feature_groups_[feature2group_[feature_idx]].get();
+    const BinMapper* mapper = FeatureBinMapper(feature_idx);
+    const uint32_t mfb = mapper->GetMostFreqBin();
+    const uint32_t base_off = grp->is_multi_val_ ? 1u : grp->bin_offsets_[sub];
+    col_info[col].target = grp->PushTargetBin(sub);
+    col_info[col].mapper = mapper;
+    col_info[col].most_freq_bin = mfb;
+    col_info[col].bin_add_offset = (mfb == 0u) ? (base_off - 1u) : base_off;
+    if (has_raw_) {
+      col_info[col].raw_feat_idx = numeric_feature_map_[feature_idx];
+    }
+  }
+
+  const int num_threads = OMP_NUM_THREADS();
+  const int64_t nrow64 = static_cast<int64_t>(nrow);
+  const int64_t target_tiles = static_cast<int64_t>(num_threads) * 4;
+  if (is_row_major) {
+    // 2D L1-resident row x col tile: keeps both the row-major source tile
+    // (32 KB) and each column's BinMapper upper-bound table (<= 2 KB for
+    // max_bin <= 255) hot in L1 cache while issuing contiguous PushBlock writes.
+    constexpr int32_t kMaxRowTile = (sizeof(T) <= 4) ? 128 : 64;
+    constexpr int kColTile = 64;
+    const int64_t tile_rows64 = std::min<int64_t>(
+        kMaxRowTile,
+        std::max<int64_t>(16, (nrow64 + target_tiles - 1) / target_tiles));
+    const int64_t num_tiles = (nrow64 + tile_rows64 - 1) / tile_rows64;
+    OMP_INIT_EX();
+    #pragma omp parallel for num_threads(num_threads) schedule(static)
+    for (int64_t tile = 0; tile < num_tiles; ++tile) {
+      OMP_LOOP_EX_BEGIN();
+      const int tid = omp_get_thread_num();
+      const int32_t r0 = static_cast<int32_t>(tile * tile_rows64);
+      const int32_t rb = static_cast<int32_t>(std::min<int64_t>(nrow64 - r0, tile_rows64));
+      T tile_buf[kColTile][kMaxRowTile];
+      uint32_t bins[kMaxRowTile];
+      for (int c0 = 0; c0 < num_cols; c0 += kColTile) {
+        const int cb = std::min(kColTile, num_cols - c0);
+        bool any_active = false;
+        for (int c = 0; c < cb; ++c) {
+          if (col_info[c0 + c].target != nullptr) {
+            any_active = true;
+            break;
+          }
+        }
+        if (!any_active) {
+          continue;
+        }
+        for (int32_t r = 0; r < rb; ++r) {
+          const T* row_ptr = data + static_cast<size_t>(r0 + r) * ncol + c0;
+          for (int c = 0; c < cb; ++c) {
+            tile_buf[c][r] = row_ptr[c];
+          }
+        }
+        for (int c = 0; c < cb; ++c) {
+          const ColPushInfo& info = col_info[c0 + c];
+          if (info.target == nullptr) {
+            continue;
+          }
+          const BinMapper* mapper = info.mapper;
+          const uint32_t mfb = info.most_freq_bin;
+          const uint32_t add_off = info.bin_add_offset;
+          const T* vals = tile_buf[c];
+          for (int32_t r = 0; r < rb; ++r) {
+            const uint32_t b = mapper->ValueToBin(static_cast<double>(vals[r]));
+            bins[r] = (b == mfb) ? Bin::kSkipBin : (b + add_off);
+          }
+          info.target->PushBlock(tid, start_row + r0, rb, bins);
+          if (has_raw_ && info.raw_feat_idx >= 0) {
+            float* raw = raw_data_[info.raw_feat_idx].data() + start_row + r0;
+            for (int32_t r = 0; r < rb; ++r) {
+              raw[r] = static_cast<float>(vals[r]);
+            }
+          }
+        }
+      }
+      OMP_LOOP_EX_END();
+    }
+    OMP_THROW_EX();
+  } else {
+    constexpr int32_t kMaxRowTile = 512;
+    const int64_t tile_rows64 = std::min<int64_t>(
+        kMaxRowTile,
+        std::max<int64_t>(32, (nrow64 + target_tiles - 1) / target_tiles));
+    const int64_t num_tiles = (nrow64 + tile_rows64 - 1) / tile_rows64;
+    OMP_INIT_EX();
+    #pragma omp parallel for num_threads(num_threads) schedule(static)
+    for (int64_t tile = 0; tile < num_tiles; ++tile) {
+      OMP_LOOP_EX_BEGIN();
+      const int tid = omp_get_thread_num();
+      const int32_t r0 = static_cast<int32_t>(tile * tile_rows64);
+      const int32_t rb = static_cast<int32_t>(std::min<int64_t>(nrow64 - r0, tile_rows64));
+      uint32_t bins[kMaxRowTile];
+      for (int col = 0; col < num_cols; ++col) {
+        const ColPushInfo& info = col_info[col];
+        if (info.target == nullptr) {
+          continue;
+        }
+        const BinMapper* mapper = info.mapper;
+        const uint32_t mfb = info.most_freq_bin;
+        const uint32_t add_off = info.bin_add_offset;
+        const T* vals = data + static_cast<size_t>(nrow) * col + r0;
+        for (int32_t r = 0; r < rb; ++r) {
+          const uint32_t b = mapper->ValueToBin(static_cast<double>(vals[r]));
+          bins[r] = (b == mfb) ? Bin::kSkipBin : (b + add_off);
+        }
+        info.target->PushBlock(tid, start_row + r0, rb, bins);
+        if (has_raw_ && info.raw_feat_idx >= 0) {
+          float* raw = raw_data_[info.raw_feat_idx].data() + start_row + r0;
+          for (int32_t r = 0; r < rb; ++r) {
+            raw[r] = static_cast<float>(vals[r]);
+          }
+        }
+      }
+      OMP_LOOP_EX_END();
+    }
+    OMP_THROW_EX();
+  }
+}
+
+template void Dataset::PushDenseFloatRows<float>(const float* data, int32_t nrow, int32_t ncol,
+                                                 int is_row_major, data_size_t start_row);
+template void Dataset::PushDenseFloatRows<double>(const double* data, int32_t nrow, int32_t ncol,
+                                                  int is_row_major, data_size_t start_row);
+
 void Dataset::FinishLoad() {
   if (is_finish_load_) {
     return;
   }
   if (num_groups_ > 0) {
+    // Multi-val groups parallelize across their sub-features internally; run them
+    // outside the parallel region so OpenMP does not serialize their inner loop.
     for (int i = 0; i < num_groups_; ++i) {
-      feature_groups_[i]->FinishLoad();
+      if (feature_groups_[i]->is_multi_val_) {
+        feature_groups_[i]->FinishLoad();
+      }
     }
+    OMP_INIT_EX();
+    #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(dynamic)
+    for (int i = 0; i < num_groups_; ++i) {
+      OMP_LOOP_EX_BEGIN();
+      if (!feature_groups_[i]->is_multi_val_) {
+        feature_groups_[i]->FinishLoad();
+      }
+      OMP_LOOP_EX_END();
+    }
+    OMP_THROW_EX();
   }
   metadata_.FinishLoad();
 
@@ -1640,11 +1974,33 @@ void Dataset::CopyFeatureMapperFrom(const Dataset* dataset) {
   has_raw_ = dataset->has_raw();
   // numeric_feature_map_ is not copied here: CopySubrow/CopySubrowToDevice,
   // which every caller runs next, copy it with the rows.
-  // copy feature bin mapper data
-  for (int i = 0; i < num_groups_; ++i) {
-    feature_groups_.emplace_back(
-        new FeatureGroup(*dataset->feature_groups_[i], num_data_));
+  // copy feature bin mapper data (CopySubrow/CopySubrowToDevice overwrites all dense bins next)
+  feature_groups_.resize(num_groups_);
+  const int outer_num_threads = OMP_NUM_THREADS();
+  bool use_parallel_alloc = true;
+#ifdef USE_CUDA
+  const bool should_pin = ShouldPinHostBins(static_cast<size_t>(num_groups_), num_data_);
+  // cudaHostAlloc serializes inside the CUDA driver; avoid thread contention when pinning.
+  if (FLC_config_::current_device == lgbm_device_cuda && should_pin) {
+    use_parallel_alloc = false;
   }
+#endif  // USE_CUDA
+  OMP_INIT_EX();
+  #pragma omp parallel num_threads(outer_num_threads) if (use_parallel_alloc)
+  {
+#ifdef USE_CUDA
+    FLC_config_::ScopedPinHostAllocs pin_guard(should_pin);
+#endif  // USE_CUDA
+    #pragma omp for schedule(dynamic)
+    for (int i = 0; i < num_groups_; ++i) {
+      OMP_LOOP_EX_BEGIN();
+      feature_groups_[i].reset(
+          new FeatureGroup(*dataset->feature_groups_[i], num_data_, /*zero_init=*/false));
+      feature_groups_[i]->ReservePushThreads(outer_num_threads);
+      OMP_LOOP_EX_END();
+    }
+  }
+  OMP_THROW_EX();
   feature_groups_.shrink_to_fit();
   used_feature_map_ = dataset->used_feature_map_;
   num_total_features_ = dataset->num_total_features_;
@@ -1686,14 +2042,41 @@ void Dataset::CreateValid(const Dataset* dataset) {
   group_bin_boundaries_.push_back(num_total_bin);
   group_feature_start_.resize(num_groups_);
   group_feature_cnt_.resize(num_groups_);
+  feature_groups_.resize(num_features_);
+  const int outer_num_threads = OMP_NUM_THREADS();
+  bool use_parallel_alloc = true;
+#ifdef USE_CUDA
+  const bool should_pin = ShouldPinHostBins(static_cast<size_t>(num_features_), num_data_);
+  // cudaHostAlloc serializes inside the CUDA driver; avoid thread contention when pinning.
+  if (FLC_config_::current_device == lgbm_device_cuda && should_pin) {
+    use_parallel_alloc = false;
+  }
+#endif  // USE_CUDA
+  OMP_INIT_EX();
+  #pragma omp parallel num_threads(outer_num_threads) if (use_parallel_alloc)
+  {
+#ifdef USE_CUDA
+    FLC_config_::ScopedPinHostAllocs pin_guard(should_pin);
+#endif  // USE_CUDA
+    #pragma omp for schedule(dynamic)
+    for (int i = 0; i < num_features_; ++i) {
+      OMP_LOOP_EX_BEGIN();
+      std::vector<std::unique_ptr<BinMapper>> bin_mappers;
+      bin_mappers.emplace_back(new BinMapper(*(dataset->FeatureBinMapper(i))));
+      feature_groups_[i].reset(new FeatureGroup(&bin_mappers, num_data_));
+      feature_groups_[i]->ReservePushThreads(outer_num_threads);
+      OMP_LOOP_EX_END();
+    }
+  }
+  OMP_THROW_EX();
+  feature2group_.reserve(num_features_);
+  feature2subfeature_.reserve(num_features_);
+  group_bin_boundaries_.reserve(num_features_ + 1);
   for (int i = 0; i < num_features_; ++i) {
-    std::vector<std::unique_ptr<BinMapper>> bin_mappers;
-    bin_mappers.emplace_back(new BinMapper(*(dataset->FeatureBinMapper(i))));
-    if (bin_mappers.back()->GetDefaultBin() !=
-        bin_mappers.back()->GetMostFreqBin()) {
+    const BinMapper* mapper = feature_groups_[i]->bin_mappers_[0].get();
+    if (mapper->GetDefaultBin() != mapper->GetMostFreqBin()) {
       feature_need_push_zeros_.push_back(i);
     }
-    feature_groups_.emplace_back(new FeatureGroup(&bin_mappers, num_data_));
     feature2group_.push_back(i);
     feature2subfeature_.push_back(0);
     num_total_bin += feature_groups_[i]->num_total_bin_;

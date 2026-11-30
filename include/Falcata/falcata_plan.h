@@ -5,20 +5,16 @@
 #ifndef FALCATA_PLAN_H_
 #define FALCATA_PLAN_H_
 
-#include <Falcata/config.h>
-#include <Falcata/utils/common.h>
-#include <Falcata/utils/log.h>
+#include <Falcata/export.h>
 
 #include <algorithm>
-#include <cctype>
-#include <cerrno>
 #include <cstdint>
-#include <cstdlib>
 #include <limits>
 #include <string>
-#include <vector>
 
 namespace Falcata {
+
+struct Config;
 
 /*!
  * \brief CUDA execution plan: every shape-conditional kernel/pipeline choice,
@@ -101,6 +97,13 @@ struct FalcataPlan {
   // happens to repeat is not promised to (only nonquant_deterministic is). Off = the float-atomic kernels for every
   // training without the key. Scalar trees on a device that holds the fixed-point table only.
   bool nonquant_hist_cost = true;  // key: nonquant_hist_cost
+  // non-quantized fixed-point histogram construct (nonquant_deterministic / nonquant_hist_cost): pre-scale each row's
+  // (grad, hess) to 64-bit fixed-point integers once per tree instead of repeating scalbnf + __float2ll_rn per column
+  // per row, use branchless split lo/hi 32-bit ATOMS.ADD with PTX add.cc.u32/addc.u32 carry propagation (avoiding
+  // sm_120's ATOMS.CAST.SPIN.64 CAS spin-loop while overlapping lo atomic latencies across each batch), and batch rows
+  // in flight with index prefetching + zero-bin flush skip. Same integer addends and wrapping sums mod 2^64:
+  // bit-identical. Off restores the baseline per-row scalbnf + branched carry-atomic path.
+  bool nonquant_fixed_prescale = true;  // key: nonquant_fixed_prescale
   // per-tree compact column view for quantized construct at any
   // 0 < feature_fraction < 1 (win scales with the excluded fraction:
   // ~3.4x at ff=0.1, ~1.1x at ff=0.6)
@@ -193,6 +196,15 @@ struct FalcataPlan {
   // GPU binning of row-major int8/uint8 input whose groups are one column each:
   // coalesced shared-memory tile kernel (off: the per-thread gather kernel)
   bool construct_tile_bin = true;   // key: construct_tile_bin
+  // GPU binning of float32 (exact float32 bounds binary search, zero FP64, plus
+  // bank-conflict-free 32x128 shared-memory tile kernel for row-major
+  // single-column groups) and row-major int16/uint16/fp16 (64x64 tile kernel):
+  // off restores the double-bounds non-tiled chunk kernel for those dtypes. It runs for device-resident input
+  // (__cuda_array_interface__), where binning is a visible share of the construct; host-resident input is bound by
+  // the host copy and upload, measured no faster with it, and keeps the double-bounds kernel unless
+  // construct_tile_bin_f32_host is on
+  bool construct_tile_bin_f32 = true;  // key: construct_tile_bin_f32
+  bool construct_tile_bin_f32_host = false;  // key: construct_tile_bin_f32_host
   // key construct_tile_rows: the tile kernel's input rows per block, an even number in [2, 384] (the tile is
   // kConstructTileCols (128) x rows bytes of shared memory, plus up to 6 bytes of bank-conflict padding per column
   // below 382 rows (see TileStride in cuda_dense_binner.cu), within kConstructTileSmemBytes (48 KB), the shared
@@ -218,6 +230,9 @@ struct FalcataPlan {
   // split_packed_read8 only where it moves fewer bytes than the per-tree gather (SplitPackedRead8Pays in the CUDA
   // tree learner): off restores the strided read on every feature-sampled tree (#613/#626); bit-identical either way
   bool split_packed_read8_cost = true;  // key: split_packed_read8_cost
+  // reuse CUDAColumnData's original contiguous per-column buffers for split apply when materialized (<= 8 GB datasets)
+  // instead of building a per-tree compact/packed split view; bit-identical
+  bool orig_split_view = true;      // key: orig_split_view
   // 8-bit rows: no per-tree compact view when a tree samples more than 40 % of the columns (the fill costs more
   // than the construct saves there); bit-identical
   bool compact_dense_wide_skip = true;  // key: compact_dense_wide_skip
@@ -313,6 +328,14 @@ struct FalcataPlan {
   // groups, wider tasks one per warp (see WarpFindBest); a dataset mixing
   // both runs them in one launch, the narrow tasks first.
   bool warp_find = true;            // key: warp_find
+  // warp_find under cuda_precision=fp32: route eligible quantized levels to an all-fp32 instantiation of the warp
+  // split finder (direct fp32 gains with no fp64 survivor rounds or shared-memory compaction, 32-bit reduction, and
+  // fp32 child outputs/gains to avoid 1/64-rate fp64 divisions on consumer GPUs, while keeping per-leaf double
+  // parameters/ridge/min-gain setup) instead of falling back to the block-per-task fp32 kernel. FP64-only warp-finder
+  // keys (find_prune_fp32, find_select_int, find_compact_survivors, find_prune_sure) are ignored under
+  // warp_find_fp32. Off restores the block-per-task fp32 kernel. Covered by unit tests for internal tier determinism
+  // and held-out metric parity against fp64 and warp_find_fp32:off.
+  bool warp_find_fp32 = true;       // key: warp_find_fp32
   // warp_find's wide tier (tasks of more than 8 scan positions, one warp each): WarpFindBest's per-task runtime
   // PPL choice is 2 slots per lane up to 64 positions, 4 up to 128, else 8, instead of PPL=8 (<= 256) for every
   // width, so a 40-bin task runs the 2-slot unrolled prefix/prune/gain loop instead of the 8-slot one. Powers of
@@ -378,6 +401,11 @@ struct FalcataPlan {
   // categorical/block-only tasks run in a compact block launch, writing disjoint slots in cuda_best_split_info_.
   // Bit-identical to warp_find_mixed_cat:off.
   bool warp_find_mixed_cat = true;   // key: warp_find_mixed_cat
+  // non-quantized fp64 level split finder (LaunchFindBestSplitsForLevelKernel): on pure-numerical datasets without
+  // fp32 gain mode whose thread-level launch saturates the device SMs (total_blocks >= sm_count), run one thread per
+  // (task, leaf) with direction-grouped task order and running SplitGainBoundsF32 pruning instead of the 256-thread
+  // block kernel. Same scan order, tie-break and output expressions: bit-identical.
+  bool find_nonquant_thread = true;  // key: find_nonquant_thread
   // 4-bit compact quantized construct with one thread per packed byte: the two
   // nibbles of a byte index one cell of a joint (lo, hi) shared histogram, so a
   // row costs one shared atomic per byte instead of one per column; each
@@ -672,15 +700,16 @@ struct FalcataPlan {
   // global scratch the kernel staged them in (num_class doubles per thread, six passes). The same max,
   // the same exponentials summed in class order, one division per class: bit-identical.
   bool softmax_registers = true;  // key: softmax_registers
-  // multiclass softmax gradients (CUDAMulticlassSoftmax, num_class <= 32, with softmax_registers and float score_t):
-  // cancellation-free reduced-FP64 evaluation -- exp(s[k] - wmax) for k != kmax with a 512-entry 2^(j/512) table and
-  // fp32 quadratic-tail Horner, one fp32 reciprocal + one double Newton step for 1 / (1 + S_other), and
-  // 1 - p[kmax] = S_other * inv_wsum (eliminating catastrophic cancellation in 1 - p as p -> 1; for S_other < 2^-55,
-  // original wsum == 1.0 exactly; for S_other in [2^-55, ~1e-5] where kmax's margin fails, Dekker FastTwoSum certifies
-  // exact class-order wsum_ord == wsum_orig so only one FP64 division runs). Each output float is settled via integer
-  // rounding only when every double within the proven error bound (including the original double's N * 2^-53 / qmax
-  // cancellation bound on kmax) rounds to the same float; otherwise the row runs the original exact double expression.
-  // Bit-identical.
+  // multiclass softmax gradients (CUDAMulticlassSoftmax, num_class <= 256, float score_t): cancellation-free
+  // reduced-FP64 evaluation (register path for num_class <= 32 when softmax_registers is on, zero-scratch wide path
+  // for 33..256 or when softmax_registers is off; class counts > 256 take the scratch kernel) -- exp(s[k] - wmax)
+  // for k != kmax with a 512-entry 2^(j/512) table and fp32 quadratic-tail Horner, one fp32 reciprocal + one double
+  // Newton step for 1 / (1 + S_other), and 1 - p[kmax] = S_other * inv_wsum (eliminating catastrophic cancellation in
+  // 1 - p as p -> 1; for S_other < 2^-55, original wsum == 1.0 exactly; for S_other in [2^-55, ~1e-5] where kmax's
+  // margin fails, Dekker FastTwoSum certifies exact class-order wsum_ord == wsum_orig so only one FP64 division runs).
+  // Each output float is settled via integer rounding only when every double within the proven error bound (including
+  // the original double's N * 2^-53 / qmax cancellation bound on kmax) rounds to the same float; otherwise the row
+  // runs the original exact double expression. Bit-identical.
   bool softmax_fp64_lean = true;  // key: softmax_fp64_lean
   // binary logloss and Poisson regression gradients (with or without sample and label weights): the response and
   // hessian evaluated with reduced FP64 operations per row (the exponential's tail in fp32, and for binary an fp32
@@ -909,6 +938,23 @@ struct FalcataPlan {
   // min/max (minmax_warp) and the discretize kernel take row 0's hessian for every row instead of reading the whole
   // hessian array (5.5 M floats, twice per tree on numerai). Same value in the same expressions: bit-identical.
   bool const_hess_reads = true;     // key: const_hess_reads
+  // unweighted constant-hessian CUDA regression objectives (L2, MultiL2, L1, Huber, Quantile): after the first
+  // GetGradients call fills the hessian buffer with 1.0f, subsequent calls on the same buffer skip rewriting
+  // cuda_out_hessians[i] = 1.0f for every row (nothing mutates the device hessian buffer). Same values: bit-identical.
+  bool const_hess_no_write = true;  // key: const_hess_no_write
+  // fixed-point outlier-robust gradient scale (robust_scale): run the magnitude histogram and bucket scan
+  // asynchronously on the default stream with PDL chaining and in-kernel histogram reset (no synchronous cudaMemset
+  // or intermediate device syncs), using a grid-stride shared-memory histogram kernel. Same integer counts and scale:
+  // bit-identical.
+  bool robust_scale_async = true;   // key: robust_scale_async
+  // unbagged scalar single-GPU quantized trees: fuse the root-leaf per-chunk int64 gradient/hessian sums (and plane
+  // scale snapshot) into DiscretizeGradientsKernel (same 1024-row chunks and exact int64 * score_t expressions),
+  // skipping CUDAInitValuesChunkWarpKernel and PDL-chaining straight into CUDAInitValuesKernel4. Bit-identical.
+  bool discretize_root_sums = true;  // key: discretize_root_sums
+  // quantized CUDA objectives (L2, L1, Huber, Quantile, BinaryLogloss, MulticlassSoftmax, MulticlassOVA): compute the
+  // 1024-row block min/max partials inside GetGradientsKernel (same warp/cross-warp reduction tree as
+  // ReduceMinMaxKernel) and hand them to CUDAGradientDiscretizer, skipping ReduceMinMaxChunkWarpKernel. Bit-identical.
+  bool grad_minmax_fuse = true;     // key: grad_minmax_fuse
   // histogram pool zeroing at the tree start: after a tree whose level prefix ended on a final level that completed
   // it (skip_empty_tail ran no tail), only the slots of the leaves that existed before that level can hold sums --
   // the slots the final level hands its new children are never written (no histogram is built after it) -- so the
@@ -1034,6 +1080,12 @@ struct FalcataPlan {
   // set every tree): the new capture updates the least recently used cached exec in place (cudaGraphExecUpdate)
   // instead of a new instantiation; a refused update (topology change) instantiates as before. Bit-identical.
   bool device_level_graph_update = true;  // key: device_level_graph_update
+  // device_level_graph: move per-tree-varying runtime scalars (active task/narrow/wide/compact counts, joint table
+  // sizes, quantization ridge) into a device-side params block uploaded once per tree with CUDADeviceLevelConfig,
+  // pass CUDADeviceLevelConfig by device pointer to the select/reset/pairs/cat-bitset kernels, and bucket dynamic
+  // shared memory and grid/block sizes to coarse upper bounds so feature-sampled trees hit one cached graph instead
+  // of churning captures/updates every tree. Bit-identical.
+  bool device_graph_indirect = true;  // key: device_graph_indirect
   // each tree starts with the index buffers in one canonical role (the lower address is the main array): a tree of odd
   // depth swaps the two buffers an odd number of times, so the next tree's graph key (which holds both pointers) would
   // alternate and every graph layout would be captured twice. Unbagged trees swap before the identity fill rewrites
@@ -1052,13 +1104,17 @@ struct FalcataPlan {
   bool partition_pack_gh = true;    // key: partition_pack_gh
   bool partition_pack_gh_forced = false;
   // prefill the next tree's compact column view on a side stream during the
-  // current tree's training (bit-identical). Default OFF: measured no wall
-  // win -- steady-state training is 97% device-busy and the ~41 synchronous
-  // D2H readbacks per tree impose legacy-stream barriers that serialize the
-  // fill anyway -- while the alt buffer costs VRAM (620MB on numerai). Becomes
-  // worthwhile only if the barrier structure is reduced; kept keyed and
-  // gate-covered so the machinery stays correct.
+  // current tree's training (bit-identical). Legacy toggle (default OFF);
+  // modernized path is gated by compact_prefill_dt below.
   bool compact_prefill = false;     // key: compact_prefill
+  // Modernized compact-view prefill compatible with device_tree, AsyncTreeStart(),
+  // pair_code5/pair_code_wide/pair_code_radix, readback_fused, and gradients_no_sync.
+  // Pre-samples the next tree's features via non-mutating RNG peek, prepares its compact
+  // layout and metadata on the host while the current tree runs on the GPU, and fills the
+  // next tree's compact (or pair-code) view on a low-priority non-blocking stream into
+  // double-buffered alt storage + dedicated alt metadata. The next tree consumes it via
+  // O(1) buffer/metadata swap + cudaStreamWaitEvent with zero host sync. Bit-identical.
+  bool compact_prefill_dt = true;   // key: compact_prefill_dt
 
   // --- baked tuning constants (no keys) ------------------------------------
   int batch_construct_min_rows_per_thread = 64;
@@ -1079,6 +1135,15 @@ struct FalcataPlan {
   // exceeds that budget switch; narrower ones keep the batched kernels. 0 = the worst-case launch everywhere. Each
   // (pair, bin) element is computed as before: bit-identical.
   int device_tree_live_grid = 32;  // key: device_tree_live_grid
+  // complete depth-limited quantized device_tree: on the final searched level (level == num_levels - 2, whose children
+  // have no descendant level that reads their histograms), skip SubtractHistogram and CopyChangedNumBitHistogram (only
+  // running FixHistogram on the smaller child when need-fix features exist) and compute parent - smaller on the fly in
+  // WarpFindBest for the larger child. Bit-identical across all bit-width transitions (16/16, 32/16->16, 32/16->32,
+  // 32/32).
+  bool final_level_sub_in_find = true;  // key: final_level_sub_in_find
+  // 128-bit vectorized (int4 / longlong2 / double2 / float4) loads and stores in the histogram subtract and bit-change
+  // copy kernels (quantized and non-quantized). Bit-identical elementwise arithmetic.
+  bool hist_subtract_vec4 = true;  // key: hist_subtract_vec4
 
   // --- resolved facts from Config (no keys; inputs to auto decisions) -------
   // Quantized training active. Shape auto-decisions that only win under the
@@ -1092,142 +1157,7 @@ struct FalcataPlan {
    * key is unknown. Every ablatable decision is reachable here, so the
    * benchmark suite can leave-one-out each feature without new plumbing.
    */
-  bool* KeySlot(const std::string& key) {
-    if (key == "hybrid") return &hybrid;
-    if (key == "nonquant_deterministic") return &nonquant_deterministic;
-    if (key == "nonquant_hist_cost") return &nonquant_hist_cost;
-    if (key == "compact_quant") return &compact_quant;
-    if (key == "row_batch") return &row_batch;
-    if (key == "fused_root_hist") return &fused_root_hist;
-    if (key == "root_hist_slot_major") return &root_hist_slot_major;
-    if (key == "root_hist_tile_stride") return &root_hist_tile_stride;
-    if (key == "root_hist_run_copy") return &root_hist_run_copy;
-    if (key == "root_hist_prefetch") return &root_hist_prefetch;
-    if (key == "root_hist_l2_prefetch") return &root_hist_l2_prefetch;
-    if (key == "colmajor_align") return &colmajor_align;
-    if (key == "root_hist_short_blocks") return &root_hist_short_blocks;
-    if (key == "fast_rowdata") return &fast_rowdata;
-    if (key == "dense_rowdata") return &dense_rowdata;
-    if (key == "rowdata_4bit") return &rowdata_4bit;
-    if (key == "gpu_construct") return &gpu_construct;
-    if (key == "construct_staging_pool") return &construct_staging_pool;
-    if (key == "construct_h2d_overlap") return &construct_h2d_overlap;
-    if (key == "construct_tile_bin") return &construct_tile_bin;
-    if (key == "efb_precheck") return &efb_precheck;
-    if (key == "split_packed_read") return &split_packed_read;
-    if (key == "split_packed_read8") return &split_packed_read8;
-    if (key == "split_packed_read8_cost") return &split_packed_read8_cost;
-    if (key == "compact_dense_wide_skip") return &compact_dense_wide_skip;
-    if (key == "one_sync") return &one_sync;
-    if (key == "batch_reghist") return &batch_reghist;
-    if (key == "gh_interleave") return &gh_interleave;
-    if (key == "small_leaf_construct") return &small_leaf_construct;
-    if (key == "robust_scale") return &robust_scale;
-    if (key == "quant_ef") return &quant_ef;
-    if (key == "compact_prefill") return &compact_prefill;
-    if (key == "pack_bit3") return &pack_bit3;
-    if (key == "pack_radix5") return &pack_radix5;
-    if (key == "pack_radix6") return &pack_radix6;
-    if (key == "pack_radix7") return &pack_radix7;
-    if (key == "l2_policy") return &l2_policy;
-    if (key == "colmajor_fill") return &colmajor_fill;
-    if (key == "colmajor_direct") return &colmajor_direct;
-    if (key == "view_pair_rule") return &view_pair_rule;
-    if (key == "tiled_fill") return &tiled_fill;
-    if (key == "warp_find") return &warp_find;
-    if (key == "warp_find_mid_ppl") return &warp_find_mid_ppl;
-    if (key == "find_prune_fp32") return &find_prune_fp32;
-    if (key == "find_select_int") return &find_select_int;
-    if (key == "find_compact_survivors") return &find_compact_survivors;
-    if (key == "find_prune_sure") return &find_prune_sure;
-    if (key == "find_split_small") return &find_split_small;
-    if (key == "find_group_direction") return &find_group_direction;
-    if (key == "warp_find_mixed_cat") return &warp_find_mixed_cat;
-    if (key == "pair_hist") return &pair_hist;
-    if (key == "per_pair_rows") return &per_pair_rows;
-    if (key == "compact_row_interleave") return &compact_row_interleave;
-    if (key == "pair_hist_rows") return &pair_hist_rows;
-    if (key == "pair_block_rows") return &pair_block_rows;
-    if (key == "pair_capped_rows") return &pair_capped_rows;
-    if (key == "pair_block_map") return &pair_block_map;
-    if (key == "async_tree_start") return &async_tree_start;
-    if (key == "tree_meta_batch") return &tree_meta_batch;
-    if (key == "pair_pad") return &pair_pad;
-    if (key == "pair_code5") return &pair_code5;
-    if (key == "pair_code5_words") return &pair_code5_words;
-    if (key == "pair_code5_pack2") return &pair_code5_pack2;
-    if (key == "pair_code5_l2_store") return &pair_code5_l2_store;
-    if (key == "pair_code_wide") return &pair_code_wide;
-    if (key == "pair_code_radix") return &pair_code_radix;
-    if (key == "pair_code_wide_regs") return &pair_code_wide_regs;
-    if (key == "pair_code5_flat") return &pair_code5_flat;
-    if (key == "pair_code5_slots") return &pair_code5_slots;
-    if (key == "pair_code5_tall") return &pair_code5_tall;
-    if (key == "pair_code5_epilogue") return &pair_code5_epilogue;
-    if (key == "pair_code5_flat_table") return &pair_code5_flat_table;
-    if (key == "level_row_blocks") return &level_row_blocks;
-    if (key == "dense_level_row_blocks") return &dense_level_row_blocks;
-    if (key == "dense_block_map") return &dense_block_map;
-    if (key == "all_rows_direct") return &all_rows_direct;
-    if (key == "apply_row_batch") return &apply_row_batch;
-    if (key == "sync_used_tasks") return &sync_used_tasks;
-    if (key == "sync_copy_batched") return &sync_copy_batched;
-    if (key == "fix_subtract_fused") return &fix_subtract_fused;
-    if (key == "fix_subtract_masked") return &fix_subtract_masked;
-    if (key == "apply_inner_rows") return &apply_inner_rows;
-    if (key == "apply_genbit_rows") return &apply_genbit_rows;
-    if (key == "aggregate_load_first") return &aggregate_load_first;
-    if (key == "oob_node_table") return &oob_node_table;
-    if (key == "bagged_code_view") return &bagged_code_view;
-    if (key == "bagging_fused_scan") return &bagging_fused_scan;
-    if (key == "softmax_registers") return &softmax_registers;
-    if (key == "softmax_fp64_lean") return &softmax_fp64_lean;
-    if (key == "gradient_fp64_lean") return &gradient_fp64_lean;
-    if (key == "rf_device_objective") return &rf_device_objective;
-    if (key == "rf_lazy_train_score") return &rf_lazy_train_score;
-    if (key == "level_bynode_masks") return &level_bynode_masks;
-    if (key == "forest_batched") return &forest_batched;
-    if (key == "forest_single_job_device") return &forest_single_job_device;
-    if (key == "forest_count_hist") return &forest_count_hist;
-    if (key == "zero_slots_kernel") return &zero_slots_kernel;
-    if (key == "root_sums_warp") return &root_sums_warp;
-    if (key == "minmax_warp") return &minmax_warp;
-    if (key == "colmajor_split") return &colmajor_split;
-    if (key == "skip_unsplittable") return &skip_unsplittable;
-    if (key == "skip_empty_tail") return &skip_empty_tail;
-    if (key == "gap_copy_once") return &gap_copy_once;
-    if (key == "pdl_level_chain") return &pdl_level_chain;
-    if (key == "leaf_map_no_zero") return &leaf_map_no_zero;
-    if (key == "leaf_map_small_blocks") return &leaf_map_small_blocks;
-    if (key == "early_leaf_map") return &early_leaf_map;
-    if (key == "readback_kernel") return &readback_kernel;
-    if (key == "readback_fused") return &readback_fused;
-    if (key == "sync_used_narrow") return &sync_used_narrow;
-    if (key == "split_counts_early") return &split_counts_early;
-    if (key == "invalidate_async") return &invalidate_async;
-    if (key == "level_apply_first") return &level_apply_first;
-    if (key == "gradients_no_sync") return &gradients_no_sync;
-    if (key == "tree_end_prealloc") return &tree_end_prealloc;
-    if (key == "const_hess_reads") return &const_hess_reads;
-    if (key == "dirty_final_slots") return &dirty_final_slots;
-    if (key == "hist_zero_quant_half") return &hist_zero_quant_half;
-    if (key == "final_map_only") return &final_map_only;
-    if (key == "final_readback_first") return &final_readback_first;
-    if (key == "shape_memo") return &shape_memo;
-    if (key == "wide_partitions") return &wide_partitions;
-    if (key == "dense_wide_hist") return &dense_wide_hist;
-    if (key == "dense_wide_hist_96k") return &dense_wide_hist_96k;
-    if (key == "device_levels") return &device_levels;
-    if (key == "device_tree") return &device_tree;
-    if (key == "selective_r3_device") return &selective_r3_device;
-    if (key == "device_tree_lean_end") return &device_tree_lean_end;
-    if (key == "device_bynode_masks") return &device_bynode_masks;
-    if (key == "device_level_graph") return &device_level_graph;
-    if (key == "device_level_graph_update") return &device_level_graph_update;
-    if (key == "index_parity_canonical") return &index_parity_canonical;
-    if (key == "partition_pack_gh") return &partition_pack_gh;
-    return nullptr;
-  }
+  FALCATA_EXPORT bool* KeySlot(const std::string& key);
 
   /*!
    * \brief cuda_plan key nonquant_hist_cost: whether the fixed-point (ordered) non-quantized histogram construct is
@@ -1273,10 +1203,7 @@ struct FalcataPlan {
   }
 
   /*! \brief The process-global plan (mutable form, for the resolve points). */
-  static FalcataPlan& Mutable() {
-    static FalcataPlan plan;
-    return plan;
-  }
+  FALCATA_EXPORT static FalcataPlan& Mutable();
   /*! \brief The process-global plan, as consumers read it. */
   static const FalcataPlan& Get() { return Mutable(); }
 
@@ -1285,177 +1212,14 @@ struct FalcataPlan {
    * DatasetLoader (ingestion) and the CUDA tree learner Init (training);
    * both parse the same string so the plan is consistent across phases.
    */
-  static void ResolveFromConfig(const Config& config) {
-    bool overridden = false;
-    const FalcataPlan plan = FromConfig(config, &overridden);
-    Mutable() = plan;
-    if (overridden) {
-      Log::Info("cuda_plan: hybrid=%d one_sync=%d device_tree=%d "
-                "compact_quant=%d row_batch=%d fast_rowdata=%d rowdata_4bit=%d "
-                "gpu_construct=%d efb_precheck=%d "
-                "batch_reghist=%d gh_interleave=%d split_packed_read=%d "
-                "small_leaf_construct=%d",
-                plan.hybrid, plan.one_sync, plan.device_tree,
-                plan.compact_quant, plan.row_batch, plan.fast_rowdata, plan.rowdata_4bit,
-                plan.gpu_construct, plan.efb_precheck,
-                plan.batch_reghist, plan.gh_interleave, plan.split_packed_read,
-                plan.small_leaf_construct);
-    }
-  }
+  FALCATA_EXPORT static void ResolveFromConfig(const Config& config);
 
   /*!
    * \brief The plan a Config's ``cuda_plan`` resolves to, without installing it as the global plan: for the
    * decisions taken before the learner's Init resolves it (the objective and metric factories, rf_device_objective).
    * \param overridden_out set to whether any key was given (may be nullptr)
    */
-  static FalcataPlan FromConfig(const Config& config, bool* overridden_out = nullptr) {
-    FalcataPlan plan;  // defaults = the auto plan
-    plan.quant_training = config.ResolvedQuantMode() != QuantMode::kNone;
-    // deterministic=true asks for run-to-run identity: on the non-quantized path (quant_mode=none set explicitly, or
-    // a request the quantized mode cannot serve, see Config::CheckParamConflict) that is the deterministic histogram
-    // construct. Set before the tokens, so an explicit nonquant_deterministic key still wins.
-    plan.nonquant_deterministic = config.deterministic;
-    std::string spec = Common::Trim(config.cuda_plan);
-    std::transform(spec.begin(), spec.end(), spec.begin(),
-                   [](unsigned char c) { return std::tolower(c); });
-    bool overridden = false;
-    for (const std::string& raw : Common::Split(spec.c_str(), ',')) {
-      const std::string token = Common::Trim(raw);
-      if (token.empty() || token == std::string("auto")) continue;
-      const std::vector<std::string> kv = Common::Split(token.c_str(), ':');
-      if (kv.size() != 2) {
-        Log::Fatal("cuda_plan: bad token \"%s\" (expected key:on|off)", token.c_str());
-      }
-      // removed keys: accepted with any value and ignored, so old plan strings keep working
-      if (kv[0] == std::string("construct_jit") || kv[0] == std::string("tuner") ||
-          kv[0] == std::string("view_probe_lo") || kv[0] == std::string("view_probe_hi")) {
-        Log::Warning("cuda_plan key %s was removed (2026-10-15): ignored", kv[0].c_str());
-        continue;
-      }
-      // removed in 1.2 (FULL_DEVICE_PLAN P1) with the flows only their non-default value reached: an old plan string
-      // naming them now trains the default model (the keys were documented as bit-identical, batch_kernels:off up to
-      // the order of exact-gain ties)
-      if (kv[0] == std::string("batch_kernels") || kv[0] == std::string("batch_apply") ||
-          kv[0] == std::string("selective") || kv[0] == std::string("batch_wide") ||
-          kv[0] == std::string("cat_hybrid") || kv[0] == std::string("apply_struct_fused") ||
-          kv[0] == std::string("gap_copy_fused") || kv[0] == std::string("graph_quant") ||
-          // (FULL_DEVICE_PLAN P3) the non-quantized graph loop's keys: the complete device tree trains graph_loop:on's
-          // model; graph_loop:off's (the one-sync flow, now device_tree:off) and graph_det:on's (double-slot nodes)
-          // equal it only empirically
-          kv[0] == std::string("graph_loop") || kv[0] == std::string("graph_det") ||
-          // (FULL_DEVICE_PLAN P5) the per-split categorical record of the host level loop: cat_level_record:off's
-          // model is the level record's (bit-identical, #174)
-          kv[0] == std::string("cat_level_record") ||
-          // (FULL_DEVICE_PLAN P7) selective trees run on the device levels up to their first binding level whenever
-          // device_tree and device_levels are on (dynamic R1, the same model); device_tree:off is their host reference
-          kv[0] == std::string("selective_device_prefix")) {
-        Log::Warning("cuda_plan key %s was removed in 1.2: ignored", kv[0].c_str());
-        continue;
-      }
-      // the non-boolean keys: view_mode, pin_bins and the view_* numbers
-      if (kv[0] == std::string("pin_bins")) {
-        if (kv[1] == std::string("auto")) {
-          plan.pin_bins = kPinBinsAuto;
-        } else if (kv[1] == std::string("always")) {
-          plan.pin_bins = kPinBinsAlways;
-        } else if (kv[1] == std::string("never")) {
-          plan.pin_bins = kPinBinsNever;
-        } else {
-          Log::Fatal("cuda_plan: bad value \"%s\" for key \"pin_bins\" (expected auto|always|never)", kv[1].c_str());
-        }
-        overridden = true;
-        continue;
-      }
-      if (kv[0] == std::string("view_mode")) {
-        if (kv[1] == std::string("auto")) {
-          plan.view_mode = kViewModeAuto;
-        } else if (kv[1] == std::string("compact")) {
-          plan.view_mode = kViewModeCompact;
-        } else if (kv[1] == std::string("mask")) {
-          plan.view_mode = kViewModeMask;
-        } else {
-          Log::Fatal("cuda_plan: bad value \"%s\" for key \"view_mode\" (expected auto|compact|mask)", kv[1].c_str());
-        }
-        overridden = true;
-        continue;
-      }
-      // the integer keys: construct_tile_rows (even, [2, 384]) and construct_tile_threads (power of two, [32, 1024])
-      const bool tile_rows_key = kv[0] == std::string("construct_tile_rows");
-      if (tile_rows_key || kv[0] == std::string("construct_tile_threads")) {
-        char* end = nullptr;
-        const long value = std::strtol(kv[1].c_str(), &end, 10);  // NOLINT(runtime/int)
-        const bool valid = end != kv[1].c_str() && *end == '\0' &&
-          (tile_rows_key ? (value >= 2 && value <= kConstructTileMaxRows && value % 2 == 0)
-                         : (value >= 32 && value <= 1024 && (value & (value - 1)) == 0));
-        if (!valid) {
-          Log::Fatal("cuda_plan: bad value \"%s\" for key \"%s\" (expected %s)", kv[1].c_str(), kv[0].c_str(),
-                     tile_rows_key ? "an even number in [2, 384]" : "a power of two in [32, 1024]");
-        }
-        (tile_rows_key ? plan.construct_tile_rows : plan.construct_tile_threads) = static_cast<int>(value);
-        overridden = true;
-        continue;
-      }
-      if (kv[0] == std::string("device_tree_live_grid")) {
-        char* end = nullptr;
-        const long value = std::strtol(kv[1].c_str(), &end, 10);  // NOLINT(runtime/int)
-        if (end == kv[1].c_str() || *end != '\0' || value < 0 || value > 4096) {
-          Log::Fatal("cuda_plan: bad value \"%s\" for key \"device_tree_live_grid\" (expected an integer in "
-                     "[0, 4096])", kv[1].c_str());
-        }
-        plan.device_tree_live_grid = static_cast<int>(value);
-        overridden = true;
-        continue;
-      }
-      if (kv[0] == std::string("forest_group")) {
-        char* end = nullptr;
-        const long value = std::strtol(kv[1].c_str(), &end, 10);  // NOLINT(runtime/int)
-        if (end == kv[1].c_str() || *end != '\0' || value < 0 || value > 1024) {
-          Log::Fatal("cuda_plan: bad value \"%s\" for key \"forest_group\" (expected an integer in [0, 1024])",
-                     kv[1].c_str());
-        }
-        plan.forest_group = static_cast<int>(value);
-        overridden = true;
-        continue;
-      }
-      double* number = kv[0] == std::string("view_mask_ff") ? &plan.view_mask_ff :
-                       kv[0] == std::string("root_hist_block_rounds") ? &plan.root_hist_block_rounds :
-                       kv[0] == std::string("find_split_waves") ? &plan.find_split_waves : nullptr;
-      if (number != nullptr) {
-        char* end = nullptr;
-        const double value = std::strtod(kv[1].c_str(), &end);
-        if (end == kv[1].c_str() || *end != '\0' || !(value >= 0.0)) {
-          Log::Fatal("cuda_plan: bad value \"%s\" for key \"%s\" (expected a number >= 0)", kv[1].c_str(),
-                     kv[0].c_str());
-        }
-        *number = value;
-        overridden = true;
-        continue;
-      }
-      bool value;
-      if (kv[1] == std::string("on") || kv[1] == std::string("1") || kv[1] == std::string("true")) {
-        value = true;
-      } else if (kv[1] == std::string("off") || kv[1] == std::string("0") || kv[1] == std::string("false")) {
-        value = false;
-      } else {
-        Log::Fatal("cuda_plan: bad value \"%s\" for key \"%s\" (expected on|off)",
-                   kv[1].c_str(), kv[0].c_str());
-        return plan;
-      }
-      bool* slot = plan.KeySlot(kv[0]);
-      if (slot == nullptr) {
-        Log::Fatal("cuda_plan: unknown key \"%s\"", kv[0].c_str());
-      }
-      *slot = value;
-      if (kv[0] == std::string("partition_pack_gh")) {
-        plan.partition_pack_gh_forced = value;
-      }
-      overridden = true;
-    }
-    if (overridden_out != nullptr) {
-      *overridden_out = overridden;
-    }
-    return plan;
-  }
+  FALCATA_EXPORT static FalcataPlan FromConfig(const Config& config, bool* overridden_out = nullptr);
 };
 
 /*!
@@ -1463,13 +1227,7 @@ struct FalcataPlan {
  * reference implementation (byte/bit comparison) during the run. Developer
  * gate for the check-then-drop workflow; never affects results, only speed.
  */
-inline bool FalcataVerifyEnabled() {
-  static const bool enabled = []() {
-    const char* env = std::getenv("FALCATA_VERIFY");
-    return env != nullptr && std::string(env) == std::string("1");
-  }();
-  return enabled;
-}
+FALCATA_EXPORT bool FalcataVerifyEnabled();
 
 /*!
  * \brief FALCATA_DEBUG: comma-separated developer diagnostics, e.g.
@@ -1555,96 +1313,7 @@ struct FalcataDebugOptions {
   int predict_out_chunk = 0;        // 0 = the plan's: outputs per block
 };
 
-inline const FalcataDebugOptions& FalcataDebug() {
-  static const FalcataDebugOptions opts = []() {
-    FalcataDebugOptions o;
-    const char* env = std::getenv("FALCATA_DEBUG");
-    if (env == nullptr) return o;
-    for (const std::string& raw : Common::Split(env, ',')) {
-      const std::string token = Common::Trim(raw);
-      if (token == std::string("diag")) {
-        o.diag = true;
-      } else if (token == std::string("debug")) {
-        o.debug = true;
-      } else if (token == std::string("dump")) {
-        o.dump = true;
-      } else if (token == std::string("bynode")) {
-        o.bynode = true;
-      } else if (token == std::string("r3shadow") || token == std::string("r3shadow=both")) {
-        o.r3shadow = o.r3seq = true;
-        o.r3par = token != std::string("r3shadow");
-      } else if (token == std::string("r3shadow=par")) {
-        o.r3shadow = o.r3par = true;
-      } else if (token == std::string("r3fault")) {
-        o.r3fault = true;
-      } else if (token == std::string("r3rebuild")) {
-        o.r3rebuild = true;
-      } else if (token.rfind("vramfree=", 0) == 0) {
-        o.vramfree_mib = std::min<int64_t>(std::max<int64_t>(0, std::atoll(token.c_str() + 9)), int64_t{1} << 40);
-      } else if (token.rfind("smcount=", 0) == 0) {
-        // an integer, clamped to [1, 65536] (with a warning); anything else is refused loudly and leaves the hook off
-        const char* v = token.c_str() + 8;
-        char* end = nullptr;
-        errno = 0;
-        const long n = std::strtol(v, &end, 10);  // NOLINT(runtime/int)
-        if (end == v || *end != '\0' || errno == ERANGE) {
-          Log::Warning("FALCATA_DEBUG: smcount=\"%s\" is not an integer; the token is ignored", v);
-        } else {
-          o.smcount = static_cast<int>(std::min<long>(std::max<long>(1, n), 65536));  // NOLINT(runtime/int)
-          if (o.smcount != n) {
-            Log::Warning("FALCATA_DEBUG: smcount=%ld clamped to %d", n, o.smcount);
-          }
-        }
-      } else if (token.rfind("smsites=", 0) == 0) {
-        // a bit mask of FalcataSMSite (decimal, 0x hex or 0 octal); garbage is refused loudly, 0 is warned about
-        const char* v = token.c_str() + 8;
-        char* end = nullptr;
-        errno = 0;
-        const unsigned long m = std::strtoul(v, &end, 0);  // NOLINT(runtime/int)
-        if (end == v || *end != '\0' || errno == ERANGE || *v == '-') {
-          Log::Warning("FALCATA_DEBUG: smsites=\"%s\" is not a bit mask; the token is ignored", v);
-        } else {
-          o.smsites = static_cast<unsigned>(m);
-          if (o.smsites == 0u) {
-            Log::Warning("FALCATA_DEBUG: smsites=0 applies smcount to no site");
-          }
-        }
-      } else if (token.rfind("predict_kernel=", 0) == 0) {
-        o.predict_kernel = token.substr(15);
-      } else if (token.rfind("predict_ilp=", 0) == 0) {
-        o.predict_ilp = std::atoi(token.c_str() + 12);
-      } else if (token.rfind("predict_tile_trees=", 0) == 0) {
-        o.predict_tile_trees = std::atoi(token.c_str() + 19);
-      } else if (token.rfind("predict_tile_rows=", 0) == 0) {
-        o.predict_tile_rows = std::atoi(token.c_str() + 18);
-      } else if (token.rfind("predict_wave_groups=", 0) == 0) {
-        o.predict_wave_groups = std::atoi(token.c_str() + 20);
-      } else if (token.rfind("predict_spans=", 0) == 0) {
-        o.predict_spans = std::atoi(token.c_str() + 14);
-      } else if (token.rfind("predict_target_blocks=", 0) == 0) {
-        o.predict_target_blocks = std::atoi(token.c_str() + 22);
-      } else if (token.rfind("predict_stage=", 0) == 0) {
-        o.predict_stage = std::atoi(token.c_str() + 14) != 0 ? 1 : 0;
-      } else if (token.rfind("predict_task_groups=", 0) == 0) {
-        o.predict_task_groups = std::atoi(token.c_str() + 20);
-      } else if (token.rfind("predict_out_chunk=", 0) == 0) {
-        o.predict_out_chunk = std::atoi(token.c_str() + 18);
-      } else if (token.rfind("predict_group_lanes=", 0) == 0) {
-        o.predict_group_lanes = std::atoi(token.c_str() + 20);
-      } else if (token.rfind("predict_threads=", 0) == 0) {
-        o.predict_threads = std::atoi(token.c_str() + 16);
-      } else if (token.rfind("predict_compact=", 0) == 0) {
-        o.predict_compact = std::atoi(token.c_str() + 16) != 0 ? 1 : 0;
-      } else if (token.rfind("predict_chunk_rows=", 0) == 0) {
-        o.predict_chunk_rows = std::max<int64_t>(0, std::atoll(token.c_str() + 19));
-      } else if (!token.empty()) {
-        Log::Warning("FALCATA_DEBUG: unknown token \"%s\" ignored", token.c_str());
-      }
-    }
-    return o;
-  }();
-  return opts;
-}
+FALCATA_EXPORT const FalcataDebugOptions& FalcataDebug();
 
 }  // namespace Falcata
 

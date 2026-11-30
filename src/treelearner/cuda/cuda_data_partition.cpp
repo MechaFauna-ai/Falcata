@@ -788,6 +788,10 @@ void CUDADataPartition::UpdateTrainScore(const Tree* tree, double* scores) {
   if (cuda_tree->leaf_value_dim() > 1) {
     LaunchAddPredictionToScoreVectorKernel(cuda_tree->cuda_leaf_values_vec(),
                                            cuda_tree->leaf_value_dim(), scores);
+    if (cuda_tree_ptr != nullptr && AsyncTreeStart()) {
+      // the temporary device tree is freed on return: let the kernel finish reading its leaf values first
+      SynchronizeCUDADevice(__FILE__, __LINE__);
+    }
   } else {
     LaunchAddPredictionToScoreKernel(cuda_tree->cuda_leaf_value(), scores);
     if (cuda_tree_ptr != nullptr && AsyncTreeStart()) {

@@ -285,6 +285,7 @@ class RF : public GBDT {
       // add model
       models_.push_back(std::move(new_tree));
     }
+    InvalidateFlatForest();
     ++iter_;
     return false;
   }
@@ -312,6 +313,7 @@ class RF : public GBDT {
     for (int cur_tree_id = 0; cur_tree_id < num_tree_per_iteration_; ++cur_tree_id) {
       models_.pop_back();
     }
+    InvalidateFlatForest();
     --iter_;
   }
 
@@ -538,7 +540,7 @@ class RF : public GBDT {
     return plan.forest_batched && config_->device_type == std::string("cuda") && config_->num_gpu <= 1 && oob_view &&
            boosting_on_gpu_ && config_->data_sample_strategy == std::string("bagging") && !config_->linear_tree &&
            config_->forcedsplits_filename.empty() && config_->tree_mode != std::string("vector_leaf") && !cegb &&
-           !shared_stream_bynode && keyed_bags && !plan.compact_prefill &&
+           !shared_stream_bynode && keyed_bags && !(plan.compact_prefill && !plan.compact_prefill_dt) &&
            CUDAForestTrainer::Supports(tree_learner_.get());
   }
 
@@ -625,6 +627,7 @@ class RF : public GBDT {
       }
       models_.push_back(std::move(new_tree));
     }
+    InvalidateFlatForest();
     ++iter_;
     if (iter_ >= config_->num_iterations && forest_rounds_.empty()) {
       ReleaseForestSlots();  // the planned rounds are trained

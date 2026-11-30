@@ -390,12 +390,17 @@ def test_compact_regime_full_view_cache_rule_cuda():
 
 @_REQUIRES_CUDA
 def test_compact_regime_pack_codec_split_view_cuda():
-    """Codec trees: the fill reads the store; the split view builder takes the full view once and keeps it."""
-    plan = "auto,pack_bit3:on"
+    """Codec trees: when the original per-column view is absent (simulated via orig_split_view:off),
+    the fill reads the store and the split view builder takes the full view once and keeps it; with
+    orig_split_view:on the original columns serve splits directly with zero full-view fills."""
+    plan = "auto,pack_bit3:on,orig_split_view:off"
     out, md5 = _child("sampled", plan=plan, steps=(None, None), verify=True)
     assert out.count(FULL_VIEW + "column-major store for a split view the compact matrix cannot serve") == 1
     assert RELEASED not in out, out[-3000:]
     assert md5 == _child("sampled", plan=plan + ",colmajor_direct:off", steps=(None, None))[1]
+    out_orig, md5_orig = _child("sampled", plan="auto,pack_bit3:on,orig_split_view:on", steps=(None, None), verify=True)
+    assert out_orig.count(FULL_VIEW + "column-major store for a split view the compact matrix cannot serve") == 0
+    assert md5_orig == md5
 
 
 def test_view_mode_plan_keys_parse():
@@ -441,10 +446,11 @@ BYNODE_OR_CEGB = pytest.mark.parametrize(
 
 @_REQUIRES_CUDA
 def test_memory_check_counts_the_one_byte_split_view_cuda():
-    """Where the split kernels cannot read the packed compact matrix in place (here split_packed_read:off) they get the
-    one-byte view of the sampled columns, which the compact regime's memory check counts (the tree learner's own
-    predicate): with free memory capped between the need without it and the need with it, mask; uncapped, compact."""
-    plan = "auto,split_packed_read:off"
+    """Where the split kernels cannot read the packed compact matrix in place (orig_split_view:off,
+    split_packed_read:off) they get the one-byte view of the sampled columns, which the compact regime's
+    memory check counts (the tree learner's own predicate): with free memory capped between the need without
+    it and the need with it, mask; uncapped, compact. With orig_split_view:on, split_view is 0."""
+    plan = "auto,orig_split_view:off,split_packed_read:off"
     out, md5 = _child("probe", plan=plan, feature_fraction=0.2)
     store, view, split_view, reserve, _ = (int(x) for x in NEED_LINE.search(out).groups())
     assert split_view > 100, out[-3000:]  # 80 sampled columns x 2M rows
@@ -452,21 +458,33 @@ def test_memory_check_counts_the_one_byte_split_view_cuda():
     cap = store + view + reserve + split_view // 2
     capped, md5_capped = _child("probe", plan=plan, debug=f"diag,vramfree={cap}", feature_fraction=0.2)
     assert "colmajor_direct: mask regime (the compact regime does not fit;" in capped, capped[-3000:]
-    assert md5 == md5_capped == _child("probe", plan=OFF + ",split_packed_read:off", feature_fraction=0.2)[1]
+    assert (
+        md5
+        == md5_capped
+        == _child("probe", plan=OFF + ",orig_split_view:off,split_packed_read:off", feature_fraction=0.2)[1]
+    )
+    out_orig, md5_orig = _child("probe", plan="auto,orig_split_view:on,split_packed_read:off", feature_fraction=0.2)
+    _, _, split_view_orig, _, _ = (int(x) for x in NEED_LINE.search(out_orig).groups())
+    assert split_view_orig == 0, out_orig[-3000:]
+    assert md5_orig == md5
 
 
 @_REQUIRES_CUDA
 @BYNODE_OR_CEGB
 def test_nonquantized_keeps_the_compact_regime_cuda(config):
-    """Non-quantized training without the hybrid flow (per-node sampling, CEGB) counts the one-byte view too,
-    but never trades the compact regime for mask on memory: the mask kernels would sum the floats in another order.
-    The compact regime needs no more than colmajor_direct:off held."""
+    """Non-quantized training without the hybrid flow (per-node sampling, CEGB) counts the one-byte view when
+    orig_split_view is off (and 0 MiB with orig_split_view:on), and never trades the compact regime for mask on
+    memory: the mask kernels would sum the floats in another order. The compact regime needs no more than
+    colmajor_direct:off held."""
     params = {"feature_fraction": 0.2, "quant": "none", **config}
     out, md5 = _child("probe", debug="diag,vramfree=1", **params)
-    assert int(NEED_LINE.search(out).group(3)) > 100, out[-3000:]
+    assert int(NEED_LINE.search(out).group(3)) == 0, out[-3000:]
     assert out.count(STORE) == 1, out[-3000:]
     assert MASK not in out, out[-3000:]
-    assert md5 == _md5_off("probe", (None,), **params)
+    out_off, md5_off_view = _child("probe", plan="auto,orig_split_view:off", debug="diag,vramfree=1", **params)
+    assert int(NEED_LINE.search(out_off).group(3)) > 100, out_off[-3000:]
+    assert MASK not in out_off, out_off[-3000:]
+    assert md5 == md5_off_view == _md5_off("probe", (None,), **params)
 
 
 @_REQUIRES_CUDA

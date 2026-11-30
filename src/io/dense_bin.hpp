@@ -14,9 +14,28 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <new>
+#include <type_traits>
+#include <utility>
 #include <vector>
+
+#if (defined(__SSE2__) || (defined(_M_X64) && !defined(_M_ARM64EC)) || \
+     (defined(_M_IX86_FP) && _M_IX86_FP >= 2)) && !defined(SCORE_T_USE_DOUBLE)
+#include <emmintrin.h>
+#define FALCATA_DB_USE_SSE2 1
+#else
+#define FALCATA_DB_USE_SSE2 0
+#endif
+
+#if defined(_MSC_VER)
+#define FALCATA_DB_RESTRICT __restrict
+#elif defined(__GNUC__) || defined(__clang__)
+#define FALCATA_DB_RESTRICT __restrict__
+#else
+#define FALCATA_DB_RESTRICT
+#endif
 
 namespace Falcata {
 
@@ -58,22 +77,27 @@ template <typename VAL_T, bool IS_4BIT>
 class DenseBin : public Bin {
  public:
   friend DenseBinIterator<VAL_T, IS_4BIT>;
-  explicit DenseBin(data_size_t num_data)
+  explicit DenseBin(data_size_t num_data, bool zero_init = true)
       : num_data_(num_data) {
-    // data_ must start zeroed: rows in the most-frequent bin are never pushed.
+    CHECK_GE(num_data_, 0);
+    // data_ must start zeroed for incremental Push (rows in the most-frequent bin
+    // are never pushed). Callers that immediately overwrite every entry (LoadFromMemory,
+    // CopySubrow) pass zero_init=false to avoid a wasted memset and unused 4-bit buf_.
     if (IS_4BIT) {
       CHECK_EQ(sizeof(VAL_T), 1);
-      data_.resize((num_data_ + 1) / 2, static_cast<uint8_t>(0));
-      // buf_ (the odd-nibble buffer) is zeroed by calloc: the kernel supplies the zero pages on first touch,
-      // and a construct that never writes the odd nibbles (the GPU binner
-      // writes the packed bins itself) never touches them
-      const size_t buf_bytes = (static_cast<size_t>(num_data_) + 1) / 2;
-      buf_.reset(static_cast<uint8_t*>(std::calloc(buf_bytes, 1)));
-      if (buf_ == nullptr && buf_bytes > 0) {
-        throw std::bad_alloc();
+      const size_t packed_bytes = (static_cast<size_t>(num_data_) + 1) / 2;
+      data_.Allocate(packed_bytes, zero_init);
+      if (zero_init) {
+        // buf_ (the odd-nibble buffer) is zeroed by calloc: the kernel supplies the zero pages on first touch,
+        // and a construct that never writes the odd nibbles (the GPU binner
+        // writes the packed bins itself) never touches them
+        buf_.reset(static_cast<uint8_t*>(std::calloc(packed_bytes, 1)));
+        if (buf_ == nullptr && packed_bytes > 0) {
+          throw std::bad_alloc();
+        }
       }
     } else {
-      data_.resize(num_data_, static_cast<VAL_T>(0));
+      data_.Allocate(static_cast<size_t>(num_data_), zero_init);
     }
   }
 
@@ -113,6 +137,9 @@ class DenseBin : public Bin {
       num_data_ = num_data;
       if (IS_4BIT) {
         data_.resize((num_data_ + 1) / 2, static_cast<VAL_T>(0));
+        if ((num_data_ & 1) != 0) {
+          data_[num_data_ >> 1] &= static_cast<VAL_T>(0x0f);
+        }
         if (buf_ != nullptr) {
           // still loading: the odd-nibble buffer follows the new size
           buf_ = CopyOddNibbles(buf_.get(), old_bytes, (static_cast<size_t>(num_data_) + 1) / 2);
@@ -134,6 +161,14 @@ class DenseBin : public Bin {
   BinIterator* GetIterator(uint32_t min_bin, uint32_t max_bin,
                            uint32_t most_freq_bin) const override;
 
+  static inline VAL_T ReadBinPtr(const VAL_T* data_ptr, data_size_t idx) {
+    if (IS_4BIT) {
+      return (data_ptr[idx >> 1] >> ((idx & 1) << 2)) & 0xf;
+    } else {
+      return data_ptr[idx];
+    }
+  }
+
   template <bool USE_INDICES, bool USE_PREFETCH, bool USE_HESSIAN>
   void ConstructHistogramInner(const data_size_t* data_indices,
                                data_size_t start, data_size_t end,
@@ -141,40 +176,112 @@ class DenseBin : public Bin {
                                const score_t* ordered_hessians,
                                hist_t* out) const {
     data_size_t i = start;
-    hist_t* grad = out;
-    hist_t* hess = out + 1;
-    hist_cnt_t* cnt = reinterpret_cast<hist_cnt_t*>(hess);
-    if (USE_PREFETCH) {
-      const data_size_t pf_offset = 64 / sizeof(VAL_T);
-      const data_size_t pf_end = end - pf_offset;
-      for (; i < pf_end; ++i) {
-        const auto idx = USE_INDICES ? data_indices[i] : i;
-        const auto pf_idx =
-            USE_INDICES ? data_indices[i + pf_offset] : i + pf_offset;
-        if (IS_4BIT) {
-          PREFETCH_T0(data_.data() + (pf_idx >> 1));
-        } else {
-          PREFETCH_T0(data_.data() + pf_idx);
-        }
-        const auto ti = static_cast<uint32_t>(data(idx)) << 1;
-        if (USE_HESSIAN) {
-          grad[ti] += ordered_gradients[i];
-          hess[ti] += ordered_hessians[i];
-        } else {
-          grad[ti] += ordered_gradients[i];
-          ++cnt[ti];
+    const VAL_T* FALCATA_DB_RESTRICT data_ptr = data_.data();
+    hist_t* out_ptr = out;
+    hist_cnt_t* cnt = reinterpret_cast<hist_cnt_t*>(out + 1);
+
+#if FALCATA_DB_USE_SSE2
+    if constexpr (USE_HESSIAN && std::is_same<hist_t, double>::value) {
+      auto acc4 = [&](const data_size_t base_i,
+                      const uint32_t ti0, const uint32_t ti1,
+                      const uint32_t ti2, const uint32_t ti3) {
+        const __m128 g4 = _mm_loadu_ps(ordered_gradients + base_i);
+        const __m128 h4 = _mm_loadu_ps(ordered_hessians + base_i);
+        const __m128 gh_lo = _mm_unpacklo_ps(g4, h4);
+        const __m128 gh_hi = _mm_unpackhi_ps(g4, h4);
+        const __m128d gh0 = _mm_cvtps_pd(gh_lo);
+        const __m128d gh1 = _mm_cvtps_pd(_mm_movehl_ps(gh_lo, gh_lo));
+        const __m128d gh2 = _mm_cvtps_pd(gh_hi);
+        const __m128d gh3 = _mm_cvtps_pd(_mm_movehl_ps(gh_hi, gh_hi));
+        _mm_storeu_pd(out_ptr + ti0, _mm_add_pd(_mm_loadu_pd(out_ptr + ti0), gh0));
+        _mm_storeu_pd(out_ptr + ti1, _mm_add_pd(_mm_loadu_pd(out_ptr + ti1), gh1));
+        _mm_storeu_pd(out_ptr + ti2, _mm_add_pd(_mm_loadu_pd(out_ptr + ti2), gh2));
+        _mm_storeu_pd(out_ptr + ti3, _mm_add_pd(_mm_loadu_pd(out_ptr + ti3), gh3));
+      };
+      if (USE_PREFETCH) {
+        const data_size_t pf_offset = 64 / sizeof(VAL_T);
+        const data_size_t pf_end = end - pf_offset;
+        for (; i < pf_end - 3; i += 4) {
+          const auto pf0 = USE_INDICES ? data_indices[i + pf_offset] : (i + pf_offset);
+          const auto pf1 = USE_INDICES ? data_indices[i + pf_offset + 1] : (i + pf_offset + 1);
+          const auto pf2 = USE_INDICES ? data_indices[i + pf_offset + 2] : (i + pf_offset + 2);
+          const auto pf3 = USE_INDICES ? data_indices[i + pf_offset + 3] : (i + pf_offset + 3);
+          if (IS_4BIT) {
+            PREFETCH_T0(data_ptr + (pf0 >> 1));
+            PREFETCH_T0(data_ptr + (pf1 >> 1));
+            PREFETCH_T0(data_ptr + (pf2 >> 1));
+            PREFETCH_T0(data_ptr + (pf3 >> 1));
+          } else {
+            PREFETCH_T0(data_ptr + pf0);
+            PREFETCH_T0(data_ptr + pf1);
+            PREFETCH_T0(data_ptr + pf2);
+            PREFETCH_T0(data_ptr + pf3);
+          }
+          const auto idx0 = USE_INDICES ? data_indices[i] : i;
+          const auto idx1 = USE_INDICES ? data_indices[i + 1] : (i + 1);
+          const auto idx2 = USE_INDICES ? data_indices[i + 2] : (i + 2);
+          const auto idx3 = USE_INDICES ? data_indices[i + 3] : (i + 3);
+          acc4(i,
+               static_cast<uint32_t>(ReadBinPtr(data_ptr, idx0)) << 1,
+               static_cast<uint32_t>(ReadBinPtr(data_ptr, idx1)) << 1,
+               static_cast<uint32_t>(ReadBinPtr(data_ptr, idx2)) << 1,
+               static_cast<uint32_t>(ReadBinPtr(data_ptr, idx3)) << 1);
         }
       }
+      for (; i < end - 3; i += 4) {
+        const auto idx0 = USE_INDICES ? data_indices[i] : i;
+        const auto idx1 = USE_INDICES ? data_indices[i + 1] : (i + 1);
+        const auto idx2 = USE_INDICES ? data_indices[i + 2] : (i + 2);
+        const auto idx3 = USE_INDICES ? data_indices[i + 3] : (i + 3);
+        acc4(i,
+             static_cast<uint32_t>(ReadBinPtr(data_ptr, idx0)) << 1,
+             static_cast<uint32_t>(ReadBinPtr(data_ptr, idx1)) << 1,
+             static_cast<uint32_t>(ReadBinPtr(data_ptr, idx2)) << 1,
+             static_cast<uint32_t>(ReadBinPtr(data_ptr, idx3)) << 1);
+      }
+      for (; i < end; ++i) {
+        const auto idx = USE_INDICES ? data_indices[i] : i;
+        const auto ti = static_cast<uint32_t>(ReadBinPtr(data_ptr, idx)) << 1;
+        const __m128d gh = _mm_set_pd(static_cast<double>(ordered_hessians[i]),
+                                      static_cast<double>(ordered_gradients[i]));
+        _mm_storeu_pd(out_ptr + ti, _mm_add_pd(_mm_loadu_pd(out_ptr + ti), gh));
+      }
+      return;
     }
-    for (; i < end; ++i) {
-      const auto idx = USE_INDICES ? data_indices[i] : i;
-      const auto ti = static_cast<uint32_t>(data(idx)) << 1;
-      if (USE_HESSIAN) {
-        grad[ti] += ordered_gradients[i];
-        hess[ti] += ordered_hessians[i];
-      } else {
-        grad[ti] += ordered_gradients[i];
-        ++cnt[ti];
+#endif
+    {
+      if (USE_PREFETCH) {
+        const data_size_t pf_offset = 64 / sizeof(VAL_T);
+        const data_size_t pf_end = end - pf_offset;
+        for (; i < pf_end; ++i) {
+          const auto idx = USE_INDICES ? data_indices[i] : i;
+          const auto pf_idx =
+              USE_INDICES ? data_indices[i + pf_offset] : i + pf_offset;
+          if (IS_4BIT) {
+            PREFETCH_T0(data_ptr + (pf_idx >> 1));
+          } else {
+            PREFETCH_T0(data_ptr + pf_idx);
+          }
+          const auto ti = static_cast<uint32_t>(ReadBinPtr(data_ptr, idx)) << 1;
+          if (USE_HESSIAN) {
+            out_ptr[ti] += ordered_gradients[i];
+            out_ptr[ti + 1] += ordered_hessians[i];
+          } else {
+            out_ptr[ti] += ordered_gradients[i];
+            ++cnt[ti];
+          }
+        }
+      }
+      for (; i < end; ++i) {
+        const auto idx = USE_INDICES ? data_indices[i] : i;
+        const auto ti = static_cast<uint32_t>(ReadBinPtr(data_ptr, idx)) << 1;
+        if (USE_HESSIAN) {
+          out_ptr[ti] += ordered_gradients[i];
+          out_ptr[ti + 1] += ordered_hessians[i];
+        } else {
+          out_ptr[ti] += ordered_gradients[i];
+          ++cnt[ti];
+        }
       }
     }
   }
@@ -366,67 +473,52 @@ class DenseBin : public Bin {
     }
     const auto minb = static_cast<VAL_T>(min_bin);
     const auto maxb = static_cast<VAL_T>(max_bin);
+    const VAL_T* FALCATA_DB_RESTRICT data_ptr = data_.data();
+    data_size_t* FALCATA_DB_RESTRICT lte_out = lte_indices;
+    data_size_t* FALCATA_DB_RESTRICT gt_out = gt_indices;
     data_size_t lte_count = 0;
     data_size_t gt_count = 0;
-    data_size_t* default_indices = gt_indices;
-    data_size_t* default_count = &gt_count;
-    data_size_t* missing_default_indices = gt_indices;
-    data_size_t* missing_default_count = &gt_count;
-    if (most_freq_bin <= threshold) {
-      default_indices = lte_indices;
-      default_count = &lte_count;
-    }
-    if (MISS_IS_ZERO || MISS_IS_NA) {
-      if (default_left) {
-        missing_default_indices = lte_indices;
-        missing_default_count = &lte_count;
-      }
-    }
+    const bool mfb_goes_left = (most_freq_bin <= threshold);
+    const bool missing_goes_left = (MISS_IS_ZERO || MISS_IS_NA) && default_left;
+    const bool mfb_branch_left =
+        ((MISS_IS_NA && MFB_IS_NA) || (MISS_IS_ZERO && MFB_IS_ZERO)) ? missing_goes_left : mfb_goes_left;
     if (min_bin < max_bin) {
       for (data_size_t i = 0; i < cnt; ++i) {
         const data_size_t idx = data_indices[i];
-        const auto bin = data(idx);
+        const auto bin = ReadBinPtr(data_ptr, idx);
+        bool go_left;
         if ((MISS_IS_ZERO && !MFB_IS_ZERO && bin == t_zero_bin) ||
             (MISS_IS_NA && !MFB_IS_NA && bin == maxb)) {
-          missing_default_indices[(*missing_default_count)++] = idx;
+          go_left = missing_goes_left;
         } else if ((USE_MIN_BIN && (bin < minb || bin > maxb)) ||
                    (!USE_MIN_BIN && bin == 0)) {
-          if ((MISS_IS_NA && MFB_IS_NA) || (MISS_IS_ZERO && MFB_IS_ZERO)) {
-            missing_default_indices[(*missing_default_count)++] = idx;
-          } else {
-            default_indices[(*default_count)++] = idx;
-          }
-        } else if (bin > th) {
-          gt_indices[gt_count++] = idx;
+          go_left = mfb_branch_left;
         } else {
-          lte_indices[lte_count++] = idx;
+          go_left = (bin <= th);
         }
+        lte_out[lte_count] = idx;
+        gt_out[gt_count] = idx;
+        lte_count += static_cast<data_size_t>(go_left);
+        gt_count += static_cast<data_size_t>(!go_left);
       }
     } else {
-      data_size_t* max_bin_indices = gt_indices;
-      data_size_t* max_bin_count = &gt_count;
-      if (maxb <= th) {
-        max_bin_indices = lte_indices;
-        max_bin_count = &lte_count;
-      }
+      const bool max_bin_goes_left = (maxb <= th);
+      const bool maxb_branch_left = (MISS_IS_NA && !MFB_IS_NA) ? missing_goes_left : max_bin_goes_left;
       for (data_size_t i = 0; i < cnt; ++i) {
         const data_size_t idx = data_indices[i];
-        const auto bin = data(idx);
+        const auto bin = ReadBinPtr(data_ptr, idx);
+        bool go_left;
         if (MISS_IS_ZERO && !MFB_IS_ZERO && bin == t_zero_bin) {
-          missing_default_indices[(*missing_default_count)++] = idx;
+          go_left = missing_goes_left;
         } else if (bin != maxb) {
-          if ((MISS_IS_NA && MFB_IS_NA) || (MISS_IS_ZERO && MFB_IS_ZERO)) {
-            missing_default_indices[(*missing_default_count)++] = idx;
-          } else {
-            default_indices[(*default_count)++] = idx;
-          }
+          go_left = mfb_branch_left;
         } else {
-          if (MISS_IS_NA && !MFB_IS_NA) {
-            missing_default_indices[(*missing_default_count)++] = idx;
-          } else {
-            max_bin_indices[(*max_bin_count)++] = idx;
-          }
+          go_left = maxb_branch_left;
         }
+        lte_out[lte_count] = idx;
+        gt_out[gt_count] = idx;
+        lte_count += static_cast<data_size_t>(go_left);
+        gt_count += static_cast<data_size_t>(!go_left);
       }
     }
     return lte_count;
@@ -562,6 +654,10 @@ class DenseBin : public Bin {
   void LoadFromMemory(
       const void* memory,
       const std::vector<data_size_t>& local_used_indices) override {
+    if (IS_4BIT) {
+      // LoadFromMemory writes both nibbles directly into data_; release any staging buffer.
+      buf_.reset();
+    }
     const VAL_T* mem_data = reinterpret_cast<const VAL_T*>(memory);
     if (!local_used_indices.empty()) {
       if (IS_4BIT) {
@@ -588,10 +684,8 @@ class DenseBin : public Bin {
           data_[i] = mem_data[local_used_indices[i]];
         }
       }
-    } else {
-      for (size_t i = 0; i < data_.size(); ++i) {
-        data_[i] = mem_data[i];
-      }
+    } else if (data_.size() > 0) {
+      std::memcpy(data_.data(), mem_data, sizeof(VAL_T) * data_.size());
     }
   }
 
@@ -607,6 +701,7 @@ class DenseBin : public Bin {
                   data_size_t num_used_indices) override {
     auto other_bin = dynamic_cast<const DenseBin<VAL_T, IS_4BIT>*>(full_bin);
     if (IS_4BIT) {
+      buf_.reset();
       const data_size_t rest = num_used_indices & 1;
       for (int i = 0; i < num_used_indices - rest; i += 2) {
         data_size_t idx = used_indices[i];
@@ -623,9 +718,18 @@ class DenseBin : public Bin {
         data_[num_used_indices >> 1] =
             (other_bin->data_[idx >> 1] >> ((idx & 1) << 2)) & 0xf;
       }
+      const size_t used_bytes = (static_cast<size_t>(num_used_indices) + 1) / 2;
+      if (used_bytes < data_.size()) {
+        std::memset(data_.data() + used_bytes, 0, data_.size() - used_bytes);
+      }
     } else {
       for (int i = 0; i < num_used_indices; ++i) {
         data_[i] = other_bin->data_[used_indices[i]];
+      }
+      const size_t used_elems = static_cast<size_t>(num_used_indices);
+      if (used_elems < data_.size()) {
+        std::memset(data_.data() + used_elems, 0,
+                    (data_.size() - used_elems) * sizeof(VAL_T));
       }
     }
   }
@@ -674,12 +778,138 @@ class DenseBin : public Bin {
   const void* GetColWiseData(uint8_t* bit_type, bool* is_sparse, BinIterator** bin_iterator) const override;
 
  private:
-  data_size_t num_data_;
 #ifdef USE_CUDA
-  std::vector<VAL_T, CHAllocator<VAL_T>> data_;
+  using DataAllocator = CHAllocator<VAL_T>;
 #else
-  std::vector<VAL_T, Common::AlignmentAllocator<VAL_T, kAlignedSize>> data_;
+  using DataAllocator = Common::AlignmentAllocator<VAL_T, kAlignedSize>;
 #endif
+
+  // Minimal RAII buffer over DataAllocator that supports skipping zero-fill on
+  // overwrite-immediately paths (LoadFromMemory, CopySubrow) without changing
+  // allocator semantics (pinning, huge-page hints, alignment).
+  class DataBuffer {
+   public:
+    DataBuffer() = default;
+
+    DataBuffer(const DataBuffer& other) {
+      if (other.size_ > 0) {
+        Allocate(other.size_, false);
+        std::memcpy(ptr_, other.ptr_, other.size_ * sizeof(VAL_T));
+      }
+    }
+
+    DataBuffer& operator=(const DataBuffer& other) {
+      if (this != &other) {
+        DataBuffer tmp(other);
+        Swap(tmp);
+      }
+      return *this;
+    }
+
+    DataBuffer(DataBuffer&& other) noexcept
+        : ptr_(other.ptr_), size_(other.size_), capacity_(other.capacity_) {
+      other.ptr_ = nullptr;
+      other.size_ = 0;
+      other.capacity_ = 0;
+    }
+
+    DataBuffer& operator=(DataBuffer&& other) noexcept {
+      if (this != &other) {
+        Release();
+        ptr_ = other.ptr_;
+        size_ = other.size_;
+        capacity_ = other.capacity_;
+        other.ptr_ = nullptr;
+        other.size_ = 0;
+        other.capacity_ = 0;
+      }
+      return *this;
+    }
+
+    ~DataBuffer() { Release(); }
+
+    void Allocate(size_t count, bool zero_init) {
+      Release();
+      if (count == 0) {
+        return;
+      }
+      if (count > std::numeric_limits<size_t>::max() - kAlignedSize ||
+          SIZE_ALIGNED(count) > std::numeric_limits<size_t>::max() / sizeof(VAL_T)) {
+        throw std::bad_alloc();
+      }
+      DataAllocator alloc;
+      VAL_T* p = alloc.allocate(count);
+      if (p == nullptr) {
+        throw std::bad_alloc();
+      }
+      if (zero_init) {
+        std::memset(p, 0, count * sizeof(VAL_T));
+      }
+      ptr_ = p;
+      size_ = count;
+      capacity_ = count;
+    }
+
+    void resize(size_t new_size, VAL_T fill_value = static_cast<VAL_T>(0)) {
+      if (new_size == size_) {
+        return;
+      }
+      if (new_size <= capacity_) {
+        if (new_size > size_) {
+          if (fill_value == static_cast<VAL_T>(0)) {
+            std::memset(ptr_ + size_, 0, (new_size - size_) * sizeof(VAL_T));
+          } else {
+            std::fill(ptr_ + size_, ptr_ + new_size, fill_value);
+          }
+        }
+        size_ = new_size;
+        return;
+      }
+      DataBuffer next;
+      next.Allocate(new_size, false);
+      if (size_ > 0) {
+        std::memcpy(next.ptr_, ptr_, size_ * sizeof(VAL_T));
+      }
+      if (fill_value == static_cast<VAL_T>(0)) {
+        std::memset(next.ptr_ + size_, 0, (new_size - size_) * sizeof(VAL_T));
+      } else {
+        std::fill(next.ptr_ + size_, next.ptr_ + new_size, fill_value);
+      }
+      Swap(next);
+    }
+
+    VAL_T* data() noexcept { return ptr_; }
+    const VAL_T* data() const noexcept { return ptr_; }
+    size_t size() const noexcept { return size_; }
+    VAL_T& operator[](size_t idx) noexcept { return ptr_[idx]; }
+    const VAL_T& operator[](size_t idx) const noexcept { return ptr_[idx]; }
+
+   private:
+    void Release() {
+      if (ptr_ != nullptr) {
+        VAL_T* p = ptr_;
+        const size_t cap = capacity_;
+        ptr_ = nullptr;
+        size_ = 0;
+        capacity_ = 0;
+        DataAllocator alloc;
+        alloc.deallocate(p, cap);
+      }
+    }
+
+    void Swap(DataBuffer& other) noexcept {
+      std::swap(ptr_, other.ptr_);
+      std::swap(size_, other.size_);
+      std::swap(capacity_, other.capacity_);
+    }
+
+    VAL_T* ptr_ = nullptr;
+    size_t size_ = 0;
+    size_t capacity_ = 0;
+  };
+
+  data_size_t num_data_;
+  DataBuffer data_;
   // odd-nibble accumulation (4-bit only), calloc'd: see the constructor
   std::unique_ptr<uint8_t, void (*)(void*)> buf_{nullptr, std::free};
 

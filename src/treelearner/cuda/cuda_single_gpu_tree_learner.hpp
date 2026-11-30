@@ -76,6 +76,18 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
     int gpu_device_id,
     data_size_t global_num_data) override;
 
+  void SetPrecomputedGradMinMax(
+    const score_t* grad_min_blocks, const score_t* grad_max_blocks,
+    const score_t* hess_min_blocks, const score_t* hess_max_blocks,
+    const score_t* for_gradients, const score_t* for_hessians,
+    data_size_t num_data, int num_blocks) override {
+    if (cuda_gradient_discretizer_ != nullptr) {
+      cuda_gradient_discretizer_->SetPrecomputedBlockMinMax(
+        grad_min_blocks, grad_max_blocks, hess_min_blocks, hess_max_blocks,
+        for_gradients, for_hessians, num_data, num_blocks);
+    }
+  }
+
   /*! \brief enable feature-parallel multi-GPU: this learner constructs and
    *  searches only inner features with index %% num_ranks == rank; per-level
    *  winners are merged host-side through the shared state. Mutually
@@ -713,9 +725,28 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
   std::vector<int> compact_column_to_orig_;        // [slot] -> original column index
   std::vector<int> orig_column_to_compact_slot_;   // [col] -> slot, or -1
   // Per-slot precomputed metadata for the new (slot, row)-launched transpose:
+  std::vector<size_t> slot_p_byte_host_;
+  std::vector<int> slot_p_stride_host_;
+  std::vector<int> slot_col_in_p_host_;
+  bool slot_p_device_uploaded_ = false;
   CUDAVector<size_t> cuda_slot_p_byte_;
   CUDAVector<int> cuda_slot_p_stride_;
   CUDAVector<int> cuda_slot_col_in_p_;
+  void UploadCompactSlotMetadataIfNeeded();
+  void InvalidatePrefillMeta();
+  void MaybePrefillNextCompactView();
+  bool prefill_launched_this_tree_ = false;
+  std::vector<int8_t> prefill_next_mask_;
+  // Cross-tree overlapped metadata pre-staging (cuda_plan key compact_prefill_dt)
+  PrefillMetaBatch prefill_meta_batch_;
+  bool prefill_meta_ready_ = false;
+  std::vector<int8_t> prefill_meta_bitmap_;
+  CUDABestSplitFinder::PrecomputedBeforeTrain prefill_finder_state_;
+  CUDAHistogramConstructor::PrecomputedFeatureState prefill_hist_feature_state_;
+  // Static all-columns packed view + cached DeviceLevelFeatureSource generation
+  bool static_packed_view_active_ = false;
+  uint64_t static_packed_view_sig_ = 0;
+  int static_packed_view_k_ = -1;
   uint64_t compact_col_signature_ = 0;
   // Published-view generation when compact_col_signature_'s view was installed;
   // a mismatch means someone replaced the table and we must reinstall.
@@ -762,6 +793,10 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
   std::vector<int> host_vec_fanout_left_leaves_;
   CUDAVector<const CUDASplitInfo*> cuda_vec_fanout_infos_;
   CUDAVector<int> cuda_vec_fanout_left_leaves_;
+  // Quantized vector-leaf batched level descriptors: T contiguous blocks of num_pairs descriptors,
+  // where plane t points smaller_struct/larger_struct at plane t of each pair's slab.
+  std::vector<CUDAHybridPairDescriptor> host_vec_plane_pair_descs_;
+  CUDAVector<CUDAHybridPairDescriptor> cuda_vec_plane_pair_descs_;
   // Per-target root sums (host copies of the per-plane InitValues readbacks).
   std::vector<double> vec_root_sum_gradients_;
   std::vector<double> vec_root_sum_hessians_;
@@ -790,6 +825,7 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
   // EnqueueLevelBestSplitSearch); plane_slab holds this level's plane structs.
   void EnqueueLevelHistogramsAndFindVector(const int num_pairs,
     const data_size_t max_num_data_in_smaller_leaf,
+    const bool any_bit_change_copy,
     CUDALeafSplitsStruct* plane_slab);
 
   // cuda_plan key forest_batched (EnableForestSlot, SetTreeCount, SetNextTreeSample)
@@ -823,9 +859,6 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
   // Outlier-robust gradient scale within fixed-point mode (default ON when
   // fixedpoint_quant_ is on; disabled by cuda_plan=auto,robust_scale:off).
   bool fixedpoint_robust_scale_ = false;
-  // Compact-view prefill: the previous Train() already drew this tree's
-  // column sample (BeforeTrain must not draw again; cuda_plan compact_prefill)
-  bool next_tree_col_sample_ready_ = false;
 
   /*! \brief quantized training: the batched construct's saturation floor for this device (160 x SM count / 170,
    *  clamped to [10, 5120]; 0 = the plan's value), see Init */

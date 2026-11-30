@@ -126,11 +126,10 @@ ROUTES_EXPECTED = {
     # r22 pins complete device trees (the device tree has no root tail since P6, see the lattice comment); split-less
     # device roots are compared with the host flows in test_cuda_device_tree_root_tail.py
     "route/r22-roottail": [_COMPLETE],
-    # the selective device levels turn their graphs off after 9 misses; the host's selective loop grows the rest
-    "route/r24-churn": [
-        _BINDING,
-        ("selective_unbounded", "selective_two_sync", "prefix_graph_churn"),
-    ],
+    # every tree samples another layout; the captured device-level kernels read it from the per-tree graph params
+    # (cuda_plan key device_graph_indirect), so the graphs stay on and every tree keeps its device levels
+    # (test_route_pin_r24_exact_graph_key_churns_cuda pins the route with the key off)
+    "route/r24-churn": [_BINDING],
     "route/r27a-goss": [_COMPLETE],
     "route/r27b-renew": [_COMPLETE],
 }
@@ -197,6 +196,21 @@ def _reported(cell, tmp_path):
         if pair not in seen:
             seen.append(pair)
     return seen, records[0]["md5"], proc.stderr
+
+
+@_REQUIRES_CUDA
+def test_route_pin_r24_exact_graph_key_churns_cuda(tmp_path):
+    # cuda_plan key device_graph_indirect off: the graph key holds every tree's exact layout, so the selective device
+    # levels turn their graphs off after 9 misses and the host's selective loop grows the rest. The same model.
+    cell = CELLS["route/r24-churn"]
+    assert "cuda_plan" not in cell["params"]
+    _, md5, _ = _reported(cell, tmp_path)
+    exact = {**cell, "params": {**cell["params"], "cuda_plan": "auto,device_graph_indirect:off"}}
+    seen, md5_exact, diag = _reported(exact, tmp_path)
+    assert seen == [_BINDING, ("selective_unbounded", "selective_two_sync", "prefix_graph_churn")], diag[-3000:]
+    assert "graphs off" in diag
+    assert "unclassified" not in diag
+    assert md5_exact == md5
 
 
 @_REQUIRES_CUDA

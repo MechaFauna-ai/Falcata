@@ -400,6 +400,7 @@ data_size_t CUDATree::RebuildInternalCounts(const int node) {
 }
 
 void CUDATree::SyncNodeCountsFromPartition(const data_size_t* leaf_num_data, const int num_leaves) {
+  InvalidateShapCache();
   if (leaf_num_data == nullptr || num_leaves < num_leaves_ ||
       static_cast<int>(leaf_count_.size()) < num_leaves_) {
     return;
@@ -491,6 +492,7 @@ bool CUDATree::LaunchSlabReadback(void* readback_staging_device, size_t readback
 void CUDATree::ToHost(void* readback_staging_host, void* readback_staging_device,
                       size_t readback_staging_bytes, const std::function<void()>& after_device_copy,
                       bool slab_in_staging) {
+  InvalidateShapCache();
   EnsureRootInitializedOnDevice();
   const size_t num_leaves_size = static_cast<size_t>(std::max(num_leaves_, 0));
   const size_t n_internal = num_leaves_size > 1 ? num_leaves_size - 1 : 0;
@@ -824,6 +826,7 @@ void CUDATree::ReturnCategoricalArena() {
 }
 
 void CUDATree::RebuildFromHostSplits(const std::vector<CUDATreeHostSplit>& splits) {
+  InvalidateShapCache();
   // Host replay of SplitKernel, one split at a time in classic (greedy) order.
   // Size all 16 host vectors once directly to the exact final split/leaf counts.
   const size_t n_internal = splits.size();
@@ -960,6 +963,7 @@ void CUDATree::SyncLeafOutputFromHostToCUDA() {
 }
 
 void CUDATree::SyncLeafOutputFromCUDAToHost() {
+  InvalidateShapCache();
   CopyFromCUDADeviceToHost<double>(leaf_value_.data(), cuda_leaf_value_.RawData(), leaf_value_.size(), __FILE__, __LINE__);
   if (leaf_value_dim_ > 1) {
     const size_t count = std::min(leaf_values_vec_.size(), cuda_leaf_values_vec_.Size());

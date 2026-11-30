@@ -195,7 +195,7 @@ def test_vector_leaf_parallel_loader_propagates_malformed_tree_error():
     malformed = vector.model_to_string().replace("leaf_value_dim=2\n", "", 1)
     malformed = _repair_tree_sizes(malformed)
 
-    with pytest.raises(lgb.basic.FalcataError, match=r"strs\.size"):
+    with pytest.raises(lgb.basic.FalcataError, match=r"(strs|ret)\.size"):
         lgb.Booster(model_str=malformed)
 
 

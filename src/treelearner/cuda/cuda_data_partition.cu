@@ -187,21 +187,43 @@ __device__ bool CUDAFindInBitset(const uint32_t* bits, int n, T pos) {
   default_leaf_index, \
   missing_default_leaf_index
 
-template <bool MIN_IS_MAX, bool MISSING_IS_ZERO, bool MISSING_IS_NA, bool MFB_IS_ZERO, bool MFB_IS_NA, bool MAX_TO_LEFT, bool USE_MIN_BIN, typename BIN_TYPE>
+namespace {
+// Uniform per-launch bitflags replacing the 7-boolean template matrix (128x
+// reduction: 1,024 numerical kernels -> 8 kernels across 4 BIN_TYPEs x 2
+// kernels). The flag tests are launch-uniform and add no warp divergence,
+// matching HybridGenBitVectorDecision below.
+constexpr uint8_t kLegacySplitMinIsMax      = 1u << 0;
+constexpr uint8_t kLegacySplitMissingIsZero = 1u << 1;
+constexpr uint8_t kLegacySplitMissingIsNa   = 1u << 2;
+constexpr uint8_t kLegacySplitMfbIsZero     = 1u << 3;
+constexpr uint8_t kLegacySplitMfbIsNa       = 1u << 4;
+constexpr uint8_t kLegacySplitMaxToLeft     = 1u << 5;
+constexpr uint8_t kLegacySplitUseMinBin     = 1u << 6;
+}  // namespace
+
+template <typename BIN_TYPE>
 __global__ void UpdateDataIndexToLeafIndexKernel(
   UpdateDataIndexToLeafIndexKernel_PARAMS,
+  const uint8_t split_flags,
   int* cuda_data_index_to_leaf_index) {
   const unsigned int local_data_index = blockIdx.x * blockDim.x + threadIdx.x;
   if (local_data_index < num_data_in_leaf) {
     const unsigned int global_data_index = data_indices_in_leaf[local_data_index];
     const uint32_t bin = static_cast<uint32_t>(column_data[global_data_index]);
-    if (!MIN_IS_MAX) {
-      if ((MISSING_IS_ZERO && !MFB_IS_ZERO && bin == t_zero_bin) ||
-        (MISSING_IS_NA && !MFB_IS_NA && bin == max_bin)) {
+    const bool min_is_max      = (split_flags & kLegacySplitMinIsMax) != 0;
+    const bool missing_is_zero = (split_flags & kLegacySplitMissingIsZero) != 0;
+    const bool missing_is_na   = (split_flags & kLegacySplitMissingIsNa) != 0;
+    const bool mfb_is_zero     = (split_flags & kLegacySplitMfbIsZero) != 0;
+    const bool mfb_is_na       = (split_flags & kLegacySplitMfbIsNa) != 0;
+    const bool max_to_left     = (split_flags & kLegacySplitMaxToLeft) != 0;
+    const bool use_min_bin     = (split_flags & kLegacySplitUseMinBin) != 0;
+    if (!min_is_max) {
+      if ((missing_is_zero && !mfb_is_zero && bin == t_zero_bin) ||
+          (missing_is_na && !mfb_is_na && bin == max_bin)) {
         cuda_data_index_to_leaf_index[global_data_index] = missing_default_leaf_index;
-      } else if ((USE_MIN_BIN && (bin < min_bin || bin > max_bin)) ||
-                 (!USE_MIN_BIN && bin == 0)) {
-        if ((MISSING_IS_NA && MFB_IS_NA) || (MISSING_IS_ZERO && MFB_IS_ZERO)) {
+      } else if ((use_min_bin && (bin < min_bin || bin > max_bin)) ||
+                 (!use_min_bin && bin == 0)) {
+        if ((missing_is_na && mfb_is_na) || (missing_is_zero && mfb_is_zero)) {
           cuda_data_index_to_leaf_index[global_data_index] = missing_default_leaf_index;
         } else {
           cuda_data_index_to_leaf_index[global_data_index] = default_leaf_index;
@@ -212,19 +234,19 @@ __global__ void UpdateDataIndexToLeafIndexKernel(
         cuda_data_index_to_leaf_index[global_data_index] = left_leaf_index;
       }
     } else {
-      if (MISSING_IS_ZERO && !MFB_IS_ZERO && bin == t_zero_bin) {
+      if (missing_is_zero && !mfb_is_zero && bin == t_zero_bin) {
         cuda_data_index_to_leaf_index[global_data_index] = missing_default_leaf_index;
       } else if (bin != max_bin) {
-        if ((MISSING_IS_NA && MFB_IS_NA) || (MISSING_IS_ZERO && MFB_IS_ZERO)) {
+        if ((missing_is_na && mfb_is_na) || (missing_is_zero && mfb_is_zero)) {
           cuda_data_index_to_leaf_index[global_data_index] = missing_default_leaf_index;
         } else {
           cuda_data_index_to_leaf_index[global_data_index] = default_leaf_index;
         }
       } else {
-        if (MISSING_IS_NA && !MFB_IS_NA) {
+        if (missing_is_na && !mfb_is_na) {
           cuda_data_index_to_leaf_index[global_data_index] = missing_default_leaf_index;
         } else {
-          if (!MAX_TO_LEFT) {
+          if (!max_to_left) {
             cuda_data_index_to_leaf_index[global_data_index] = right_leaf_index;
           } else {
             cuda_data_index_to_leaf_index[global_data_index] = left_leaf_index;
@@ -238,108 +260,12 @@ __global__ void UpdateDataIndexToLeafIndexKernel(
 template <typename BIN_TYPE>
 void CUDADataPartition::LaunchUpdateDataIndexToLeafIndexKernel(
   UpdateDataIndexToLeafIndexKernel_PARAMS,
-  const bool missing_is_zero,
-  const bool missing_is_na,
-  const bool mfb_is_zero,
-  const bool mfb_is_na,
-  const bool max_to_left,
-  const bool is_single_feature_in_column) {
-  if (min_bin < max_bin) {
-    if (!missing_is_zero) {
-      LaunchUpdateDataIndexToLeafIndexKernel_Inner0<false, false, BIN_TYPE>
-        (UpdateDataIndexToLeafIndex_ARGS, missing_is_na, mfb_is_zero, mfb_is_na, max_to_left, is_single_feature_in_column);
-    } else {
-      LaunchUpdateDataIndexToLeafIndexKernel_Inner0<false, true, BIN_TYPE>
-        (UpdateDataIndexToLeafIndex_ARGS, missing_is_na, mfb_is_zero, mfb_is_na, max_to_left, is_single_feature_in_column);
-    }
-  } else {
-    if (!missing_is_zero) {
-      LaunchUpdateDataIndexToLeafIndexKernel_Inner0<true, false, BIN_TYPE>
-        (UpdateDataIndexToLeafIndex_ARGS, missing_is_na, mfb_is_zero, mfb_is_na, max_to_left, is_single_feature_in_column);
-    } else {
-      LaunchUpdateDataIndexToLeafIndexKernel_Inner0<true, true, BIN_TYPE>
-        (UpdateDataIndexToLeafIndex_ARGS, missing_is_na, mfb_is_zero, mfb_is_na, max_to_left, is_single_feature_in_column);
-    }
-  }
-}
-
-template <bool MIN_IS_MAX, bool MISSING_IS_ZERO, typename BIN_TYPE>
-void CUDADataPartition::LaunchUpdateDataIndexToLeafIndexKernel_Inner0(
-  UpdateDataIndexToLeafIndexKernel_PARAMS,
-  const bool missing_is_na,
-  const bool mfb_is_zero,
-  const bool mfb_is_na,
-  const bool max_to_left,
-  const bool is_single_feature_in_column) {
-  if (!missing_is_na) {
-    LaunchUpdateDataIndexToLeafIndexKernel_Inner1<MIN_IS_MAX, MISSING_IS_ZERO, false, BIN_TYPE>
-      (UpdateDataIndexToLeafIndex_ARGS, mfb_is_zero, mfb_is_na, max_to_left, is_single_feature_in_column);
-  } else {
-    LaunchUpdateDataIndexToLeafIndexKernel_Inner1<MIN_IS_MAX, MISSING_IS_ZERO, true, BIN_TYPE>
-      (UpdateDataIndexToLeafIndex_ARGS, mfb_is_zero, mfb_is_na, max_to_left, is_single_feature_in_column);
-  }
-}
-
-template <bool MIN_IS_MAX, bool MISSING_IS_ZERO, bool MISSING_IS_NA, typename BIN_TYPE>
-void CUDADataPartition::LaunchUpdateDataIndexToLeafIndexKernel_Inner1(
-  UpdateDataIndexToLeafIndexKernel_PARAMS,
-  const bool mfb_is_zero,
-  const bool mfb_is_na,
-  const bool max_to_left,
-  const bool is_single_feature_in_column) {
-  if (!mfb_is_zero) {
-    LaunchUpdateDataIndexToLeafIndexKernel_Inner2<MIN_IS_MAX, MISSING_IS_ZERO, MISSING_IS_NA, false, BIN_TYPE>
-      (UpdateDataIndexToLeafIndex_ARGS, mfb_is_na, max_to_left, is_single_feature_in_column);
-  } else {
-    LaunchUpdateDataIndexToLeafIndexKernel_Inner2<MIN_IS_MAX, MISSING_IS_ZERO, MISSING_IS_NA, true, BIN_TYPE>
-      (UpdateDataIndexToLeafIndex_ARGS, mfb_is_na, max_to_left, is_single_feature_in_column);
-  }
-}
-
-template <bool MIN_IS_MAX, bool MISSING_IS_ZERO, bool MISSING_IS_NA, bool MFB_IS_ZERO, typename BIN_TYPE>
-void CUDADataPartition::LaunchUpdateDataIndexToLeafIndexKernel_Inner2(
-  UpdateDataIndexToLeafIndexKernel_PARAMS,
-  const bool mfb_is_na,
-  const bool max_to_left,
-  const bool is_single_feature_in_column) {
-  if (!mfb_is_na) {
-    LaunchUpdateDataIndexToLeafIndexKernel_Inner3<MIN_IS_MAX, MISSING_IS_ZERO, MISSING_IS_NA, MFB_IS_ZERO, false, BIN_TYPE>
-      (UpdateDataIndexToLeafIndex_ARGS, max_to_left, is_single_feature_in_column);
-  } else {
-    LaunchUpdateDataIndexToLeafIndexKernel_Inner3<MIN_IS_MAX, MISSING_IS_ZERO, MISSING_IS_NA, MFB_IS_ZERO, true, BIN_TYPE>
-      (UpdateDataIndexToLeafIndex_ARGS, max_to_left, is_single_feature_in_column);
-  }
-}
-
-template <bool MIN_IS_MAX, bool MISSING_IS_ZERO, bool MISSING_IS_NA, bool MFB_IS_ZERO, bool MFB_IS_NA, typename BIN_TYPE>
-void CUDADataPartition::LaunchUpdateDataIndexToLeafIndexKernel_Inner3(
-  UpdateDataIndexToLeafIndexKernel_PARAMS,
-  const bool max_to_left,
-  const bool is_single_feature_in_column) {
-  if (!max_to_left) {
-    LaunchUpdateDataIndexToLeafIndexKernel_Inner4<MIN_IS_MAX, MISSING_IS_ZERO, MISSING_IS_NA, MFB_IS_ZERO, MFB_IS_NA, false, BIN_TYPE>
-      (UpdateDataIndexToLeafIndex_ARGS, is_single_feature_in_column);
-  } else {
-    LaunchUpdateDataIndexToLeafIndexKernel_Inner4<MIN_IS_MAX, MISSING_IS_ZERO, MISSING_IS_NA, MFB_IS_ZERO, MFB_IS_NA, true, BIN_TYPE>
-      (UpdateDataIndexToLeafIndex_ARGS, is_single_feature_in_column);
-  }
-}
-
-template <bool MIN_IS_MAX, bool MISSING_IS_ZERO, bool MISSING_IS_NA, bool MFB_IS_ZERO, bool MFB_IS_NA, bool MAX_TO_LEFT, typename BIN_TYPE>
-void CUDADataPartition::LaunchUpdateDataIndexToLeafIndexKernel_Inner4(
-  UpdateDataIndexToLeafIndexKernel_PARAMS,
-  const bool is_single_feature_in_column) {
-  if (!is_single_feature_in_column) {
-    UpdateDataIndexToLeafIndexKernel<MIN_IS_MAX, MISSING_IS_ZERO, MISSING_IS_NA, MFB_IS_ZERO, MFB_IS_NA, MAX_TO_LEFT, true, BIN_TYPE>
-      <<<grid_dim_, block_dim_, 0, cuda_streams_[3]>>>(
-        UpdateDataIndexToLeafIndex_ARGS,
-        cuda_data_index_to_leaf_index_.RawData());
-  } else {
-    UpdateDataIndexToLeafIndexKernel<MIN_IS_MAX, MISSING_IS_ZERO, MISSING_IS_NA, MFB_IS_ZERO, MFB_IS_NA, MAX_TO_LEFT, false, BIN_TYPE>
-      <<<grid_dim_, block_dim_, 0, cuda_streams_[3]>>>(
-        UpdateDataIndexToLeafIndex_ARGS,
-        cuda_data_index_to_leaf_index_.RawData());
-  }
+  const uint8_t split_flags) {
+  UpdateDataIndexToLeafIndexKernel<BIN_TYPE>
+    <<<grid_dim_, block_dim_, 0, cuda_streams_[3]>>>(
+      UpdateDataIndexToLeafIndex_ARGS,
+      split_flags,
+      cuda_data_index_to_leaf_index_.RawData());
 }
 
 #define GenDataToLeftBitVectorKernel_PARAMS \
@@ -364,9 +290,10 @@ void CUDADataPartition::LaunchUpdateDataIndexToLeafIndexKernel_Inner4(
   split_default_to_left,  \
   split_missing_default_to_left
 
-template <bool MIN_IS_MAX, bool MISSING_IS_ZERO, bool MISSING_IS_NA, bool MFB_IS_ZERO, bool MFB_IS_NA, bool MAX_TO_LEFT, bool USE_MIN_BIN, typename BIN_TYPE>
+template <typename BIN_TYPE>
 __global__ void GenDataToLeftBitVectorKernel(
   GenDataToLeftBitVectorKernel_PARAMS,
+  const uint8_t split_flags,
   uint16_t* block_to_left_offset,
   data_size_t* block_to_left_offset_buffer,
   data_size_t* block_to_right_offset_buffer) {
@@ -376,13 +303,20 @@ __global__ void GenDataToLeftBitVectorKernel(
   if (local_data_index < num_data_in_leaf) {
     const unsigned int global_data_index = data_indices_in_leaf[local_data_index];
     const uint32_t bin = static_cast<uint32_t>(column_data[global_data_index]);
-    if (!MIN_IS_MAX) {
-      if ((MISSING_IS_ZERO && !MFB_IS_ZERO && bin == t_zero_bin) ||
-        (MISSING_IS_NA && !MFB_IS_NA && bin == max_bin)) {
+    const bool min_is_max      = (split_flags & kLegacySplitMinIsMax) != 0;
+    const bool missing_is_zero = (split_flags & kLegacySplitMissingIsZero) != 0;
+    const bool missing_is_na   = (split_flags & kLegacySplitMissingIsNa) != 0;
+    const bool mfb_is_zero     = (split_flags & kLegacySplitMfbIsZero) != 0;
+    const bool mfb_is_na       = (split_flags & kLegacySplitMfbIsNa) != 0;
+    const bool max_to_left     = (split_flags & kLegacySplitMaxToLeft) != 0;
+    const bool use_min_bin     = (split_flags & kLegacySplitUseMinBin) != 0;
+    if (!min_is_max) {
+      if ((missing_is_zero && !mfb_is_zero && bin == t_zero_bin) ||
+          (missing_is_na && !mfb_is_na && bin == max_bin)) {
         thread_to_left_offset_cnt = split_missing_default_to_left;
-      } else if ((USE_MIN_BIN && (bin < min_bin || bin > max_bin)) ||
-                 (!USE_MIN_BIN && bin == 0)) {
-        if ((MISSING_IS_NA && MFB_IS_NA) || (MISSING_IS_ZERO && MFB_IS_ZERO)) {
+      } else if ((use_min_bin && (bin < min_bin || bin > max_bin)) ||
+                 (!use_min_bin && bin == 0)) {
+        if ((missing_is_na && mfb_is_na) || (missing_is_zero && mfb_is_zero)) {
           thread_to_left_offset_cnt = split_missing_default_to_left;
         } else {
           thread_to_left_offset_cnt = split_default_to_left;
@@ -391,18 +325,18 @@ __global__ void GenDataToLeftBitVectorKernel(
         thread_to_left_offset_cnt = 1;
       }
     } else {
-      if (MISSING_IS_ZERO && !MFB_IS_ZERO && bin == t_zero_bin) {
+      if (missing_is_zero && !mfb_is_zero && bin == t_zero_bin) {
         thread_to_left_offset_cnt = split_missing_default_to_left;
       } else if (bin != max_bin) {
-        if ((MISSING_IS_NA && MFB_IS_NA) || (MISSING_IS_ZERO && MFB_IS_ZERO)) {
+        if ((missing_is_na && mfb_is_na) || (missing_is_zero && mfb_is_zero)) {
           thread_to_left_offset_cnt = split_missing_default_to_left;
         } else {
           thread_to_left_offset_cnt = split_default_to_left;
         }
       } else {
-        if (MISSING_IS_NA && !MFB_IS_NA) {
+        if (missing_is_na && !mfb_is_na) {
           thread_to_left_offset_cnt = split_missing_default_to_left;
-        } else if (MAX_TO_LEFT) {
+        } else if (max_to_left) {
           thread_to_left_offset_cnt = 1;
         }
       }
@@ -416,112 +350,14 @@ __global__ void GenDataToLeftBitVectorKernel(
 template <typename BIN_TYPE>
 void CUDADataPartition::LaunchGenDataToLeftBitVectorKernelInner(
   GenDataToLeftBitVectorKernel_PARAMS,
-  const bool missing_is_zero,
-  const bool missing_is_na,
-  const bool mfb_is_zero,
-  const bool mfb_is_na,
-  const bool max_bin_to_left,
-  const bool is_single_feature_in_column) {
-  if (min_bin < max_bin) {
-    if (!missing_is_zero) {
-      LaunchGenDataToLeftBitVectorKernelInner0<false, false, BIN_TYPE>
-        (GenBitVector_ARGS, missing_is_na, mfb_is_zero, mfb_is_na, max_bin_to_left, is_single_feature_in_column);
-    } else {
-      LaunchGenDataToLeftBitVectorKernelInner0<false, true, BIN_TYPE>
-        (GenBitVector_ARGS, missing_is_na, mfb_is_zero, mfb_is_na, max_bin_to_left, is_single_feature_in_column);
-    }
-  } else {
-    if (!missing_is_zero) {
-      LaunchGenDataToLeftBitVectorKernelInner0<true, false, BIN_TYPE>
-        (GenBitVector_ARGS, missing_is_na, mfb_is_zero, mfb_is_na, max_bin_to_left, is_single_feature_in_column);
-    } else {
-      LaunchGenDataToLeftBitVectorKernelInner0<true, true, BIN_TYPE>
-        (GenBitVector_ARGS, missing_is_na, mfb_is_zero, mfb_is_na, max_bin_to_left, is_single_feature_in_column);
-    }
-  }
-}
-
-template <bool MIN_IS_MAX, bool MISSING_IS_ZERO, typename BIN_TYPE>
-void CUDADataPartition::LaunchGenDataToLeftBitVectorKernelInner0(
-  GenDataToLeftBitVectorKernel_PARAMS,
-  const bool missing_is_na,
-  const bool mfb_is_zero,
-  const bool mfb_is_na,
-  const bool max_bin_to_left,
-  const bool is_single_feature_in_column) {
-  if (!missing_is_na) {
-    LaunchGenDataToLeftBitVectorKernelInner1<MIN_IS_MAX, MISSING_IS_ZERO, false, BIN_TYPE>
-      (GenBitVector_ARGS, mfb_is_zero, mfb_is_na, max_bin_to_left, is_single_feature_in_column);
-  } else {
-    LaunchGenDataToLeftBitVectorKernelInner1<MIN_IS_MAX, MISSING_IS_ZERO, true, BIN_TYPE>
-      (GenBitVector_ARGS, mfb_is_zero, mfb_is_na, max_bin_to_left, is_single_feature_in_column);
-  }
-}
-
-template <bool MIN_IS_MAX, bool MISSING_IS_ZERO, bool MISSING_IS_NA, typename BIN_TYPE>
-void CUDADataPartition::LaunchGenDataToLeftBitVectorKernelInner1(
-  GenDataToLeftBitVectorKernel_PARAMS,
-  const bool mfb_is_zero,
-  const bool mfb_is_na,
-  const bool max_bin_to_left,
-  const bool is_single_feature_in_column) {
-  if (!mfb_is_zero) {
-    LaunchGenDataToLeftBitVectorKernelInner2<MIN_IS_MAX, MISSING_IS_ZERO, MISSING_IS_NA, false, BIN_TYPE>
-      (GenBitVector_ARGS, mfb_is_na, max_bin_to_left, is_single_feature_in_column);
-  } else {
-    LaunchGenDataToLeftBitVectorKernelInner2<MIN_IS_MAX, MISSING_IS_ZERO, MISSING_IS_NA, true, BIN_TYPE>
-      (GenBitVector_ARGS, mfb_is_na, max_bin_to_left, is_single_feature_in_column);
-  }
-}
-
-template <bool MIN_IS_MAX, bool MISSING_IS_ZERO, bool MISSING_IS_NA, bool MFB_IS_ZERO, typename BIN_TYPE>
-void CUDADataPartition::LaunchGenDataToLeftBitVectorKernelInner2(
-  GenDataToLeftBitVectorKernel_PARAMS,
-  const bool mfb_is_na,
-  const bool max_bin_to_left,
-  const bool is_single_feature_in_column) {
-  if (!mfb_is_na) {
-    LaunchGenDataToLeftBitVectorKernelInner3
-      <MIN_IS_MAX, MISSING_IS_ZERO, MISSING_IS_NA, MFB_IS_ZERO, false, BIN_TYPE>
-      (GenBitVector_ARGS, max_bin_to_left, is_single_feature_in_column);
-  } else {
-    LaunchGenDataToLeftBitVectorKernelInner3
-      <MIN_IS_MAX, MISSING_IS_ZERO, MISSING_IS_NA, MFB_IS_ZERO, true, BIN_TYPE>
-      (GenBitVector_ARGS, max_bin_to_left, is_single_feature_in_column);
-  }
-}
-
-template <bool MIN_IS_MAX, bool MISSING_IS_ZERO, bool MISSING_IS_NA, bool MFB_IS_ZERO, bool MFB_IS_NA, typename BIN_TYPE>
-void CUDADataPartition::LaunchGenDataToLeftBitVectorKernelInner3(
-  GenDataToLeftBitVectorKernel_PARAMS,
-  const bool max_bin_to_left,
-  const bool is_single_feature_in_column) {
-  if (!max_bin_to_left) {
-    LaunchGenDataToLeftBitVectorKernelInner4
-      <MIN_IS_MAX, MISSING_IS_ZERO, MISSING_IS_NA, MFB_IS_ZERO, MFB_IS_NA, false, BIN_TYPE>
-      (GenBitVector_ARGS, is_single_feature_in_column);
-  } else {
-    LaunchGenDataToLeftBitVectorKernelInner4
-      <MIN_IS_MAX, MISSING_IS_ZERO, MISSING_IS_NA, MFB_IS_ZERO, MFB_IS_NA, true, BIN_TYPE>
-      (GenBitVector_ARGS, is_single_feature_in_column);
-  }
-}
-
-template <bool MIN_IS_MAX, bool MISSING_IS_ZERO, bool MISSING_IS_NA, bool MFB_IS_ZERO, bool MFB_IS_NA, bool MAX_TO_LEFT, typename BIN_TYPE>
-void CUDADataPartition::LaunchGenDataToLeftBitVectorKernelInner4(
-  GenDataToLeftBitVectorKernel_PARAMS,
-  const bool is_single_feature_in_column) {
-  if (!is_single_feature_in_column) {
-    GenDataToLeftBitVectorKernel
-      <MIN_IS_MAX, MISSING_IS_ZERO, MISSING_IS_NA, MFB_IS_ZERO, MFB_IS_NA, MAX_TO_LEFT, true, BIN_TYPE>
-      <<<grid_dim_, block_dim_, 0, cuda_streams_[0]>>>(GenBitVector_ARGS,
-        cuda_block_to_left_offset_.RawData(), cuda_block_data_to_left_offset_.RawData(), cuda_block_data_to_right_offset_.RawData());
-  } else {
-    GenDataToLeftBitVectorKernel
-      <MIN_IS_MAX, MISSING_IS_ZERO, MISSING_IS_NA, MFB_IS_ZERO, MFB_IS_NA, MAX_TO_LEFT, false, BIN_TYPE>
-      <<<grid_dim_, block_dim_, 0, cuda_streams_[0]>>>(GenBitVector_ARGS,
-        cuda_block_to_left_offset_.RawData(), cuda_block_data_to_left_offset_.RawData(), cuda_block_data_to_right_offset_.RawData());
-  }
+  const uint8_t split_flags) {
+  GenDataToLeftBitVectorKernel<BIN_TYPE>
+    <<<grid_dim_, block_dim_, 0, cuda_streams_[0]>>>(
+      GenBitVector_ARGS,
+      split_flags,
+      cuda_block_to_left_offset_.RawData(),
+      cuda_block_data_to_left_offset_.RawData(),
+      cuda_block_data_to_right_offset_.RawData());
 }
 
 void CUDADataPartition::LaunchGenDataToLeftBitVectorKernel(
@@ -565,6 +401,15 @@ void CUDADataPartition::LaunchGenDataToLeftBitVectorKernel(
   const uint8_t bit_type = cuda_column_data_->column_bit_type(column_index);
 
   const bool max_bin_to_left = (max_bin <= th);
+  const uint8_t split_flags =
+      static_cast<uint8_t>(
+          (min_bin >= max_bin ? kLegacySplitMinIsMax : 0u) |
+          (missing_is_zero ? kLegacySplitMissingIsZero : 0u) |
+          (missing_is_na ? kLegacySplitMissingIsNa : 0u) |
+          (mfb_is_zero ? kLegacySplitMfbIsZero : 0u) |
+          (mfb_is_na ? kLegacySplitMfbIsNa : 0u) |
+          (max_bin_to_left ? kLegacySplitMaxToLeft : 0u) |
+          (!is_single_feature_in_column ? kLegacySplitUseMinBin : 0u));
 
   const data_size_t* data_indices_in_leaf = cuda_data_indices_.RawData() + leaf_data_start;
   const void* column_data_pointer = cuda_column_data_->GetColumnData(column_index);
@@ -572,76 +417,20 @@ void CUDADataPartition::LaunchGenDataToLeftBitVectorKernel(
   if (bit_type == kNibbleColumnBitType) {
     // two rows per byte: hand the kernels a reader instead of a pointer
     const NibbleColumnReader column_data{reinterpret_cast<const uint8_t*>(column_data_pointer)};
-    LaunchGenDataToLeftBitVectorKernelInner<NibbleColumnReader>(
-      GenBitVector_ARGS,
-      missing_is_zero,
-      missing_is_na,
-      mfb_is_zero,
-      mfb_is_na,
-      max_bin_to_left,
-      is_single_feature_in_column);
-    LaunchUpdateDataIndexToLeafIndexKernel<NibbleColumnReader>(
-      UpdateDataIndexToLeafIndex_ARGS,
-      missing_is_zero,
-      missing_is_na,
-      mfb_is_zero,
-      mfb_is_na,
-      max_bin_to_left,
-      is_single_feature_in_column);
+    LaunchGenDataToLeftBitVectorKernelInner<NibbleColumnReader>(GenBitVector_ARGS, split_flags);
+    LaunchUpdateDataIndexToLeafIndexKernel<NibbleColumnReader>(UpdateDataIndexToLeafIndex_ARGS, split_flags);
   } else if (bit_type == 8) {
     const uint8_t* column_data = reinterpret_cast<const uint8_t*>(column_data_pointer);
-    LaunchGenDataToLeftBitVectorKernelInner<const uint8_t*>(
-      GenBitVector_ARGS,
-      missing_is_zero,
-      missing_is_na,
-      mfb_is_zero,
-      mfb_is_na,
-      max_bin_to_left,
-      is_single_feature_in_column);
-    LaunchUpdateDataIndexToLeafIndexKernel<const uint8_t*>(
-      UpdateDataIndexToLeafIndex_ARGS,
-      missing_is_zero,
-      missing_is_na,
-      mfb_is_zero,
-      mfb_is_na,
-      max_bin_to_left,
-      is_single_feature_in_column);
+    LaunchGenDataToLeftBitVectorKernelInner<const uint8_t*>(GenBitVector_ARGS, split_flags);
+    LaunchUpdateDataIndexToLeafIndexKernel<const uint8_t*>(UpdateDataIndexToLeafIndex_ARGS, split_flags);
   } else if (bit_type == 16) {
     const uint16_t* column_data = reinterpret_cast<const uint16_t*>(column_data_pointer);
-    LaunchGenDataToLeftBitVectorKernelInner<const uint16_t*>(
-      GenBitVector_ARGS,
-      missing_is_zero,
-      missing_is_na,
-      mfb_is_zero,
-      mfb_is_na,
-      max_bin_to_left,
-      is_single_feature_in_column);
-    LaunchUpdateDataIndexToLeafIndexKernel<const uint16_t*>(
-      UpdateDataIndexToLeafIndex_ARGS,
-      missing_is_zero,
-      missing_is_na,
-      mfb_is_zero,
-      mfb_is_na,
-      max_bin_to_left,
-      is_single_feature_in_column);
+    LaunchGenDataToLeftBitVectorKernelInner<const uint16_t*>(GenBitVector_ARGS, split_flags);
+    LaunchUpdateDataIndexToLeafIndexKernel<const uint16_t*>(UpdateDataIndexToLeafIndex_ARGS, split_flags);
   } else if (bit_type == 32) {
     const uint32_t* column_data = reinterpret_cast<const uint32_t*>(column_data_pointer);
-    LaunchGenDataToLeftBitVectorKernelInner<const uint32_t*>(
-      GenBitVector_ARGS,
-      missing_is_zero,
-      missing_is_na,
-      mfb_is_zero,
-      mfb_is_na,
-      max_bin_to_left,
-      is_single_feature_in_column);
-    LaunchUpdateDataIndexToLeafIndexKernel<const uint32_t*>(
-      UpdateDataIndexToLeafIndex_ARGS,
-      missing_is_zero,
-      missing_is_na,
-      mfb_is_zero,
-      mfb_is_na,
-      max_bin_to_left,
-      is_single_feature_in_column);
+    LaunchGenDataToLeftBitVectorKernelInner<const uint32_t*>(GenBitVector_ARGS, split_flags);
+    LaunchUpdateDataIndexToLeafIndexKernel<const uint32_t*>(UpdateDataIndexToLeafIndex_ARGS, split_flags);
   }
 }
 
@@ -2916,7 +2705,9 @@ void CUDADataPartition::LaunchAddPredictionToScoreVectorKernel(
       cuda_data_indices_.RawData(), leaf_values_vec, leaf_value_dim, cuda_scores,
       cuda_data_index_to_leaf_index_.RawData(), num_data_in_root, num_data_);
   }
-  SynchronizeCUDADevice(__FILE__, __LINE__);
+  if (!AsyncTreeStart()) {
+    SynchronizeCUDADevice(__FILE__, __LINE__);
+  }
   global_timer.Stop("CUDADataPartition::AddPredictionToScoreKernel");
 }
 
