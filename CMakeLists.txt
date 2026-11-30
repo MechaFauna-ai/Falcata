@@ -94,11 +94,6 @@ if(USE_CCACHE AND NOT MSVC)
         if(NOT DEFINED CMAKE_${lang}_COMPILER_LAUNCHER AND NOT DEFINED ENV{CMAKE_${lang}_COMPILER_LAUNCHER})
           if(lang STREQUAL "CUDA")
             set(CMAKE_${lang}_COMPILER_LAUNCHER "${CCACHE_PROGRAM};namespace=${CMAKE_BINARY_DIR}")
-          elseif(lang STREQUAL "CXX" AND USE_PCH AND BUILD_CPP_TEST)
-            set(
-              CMAKE_${lang}_COMPILER_LAUNCHER
-              "${CCACHE_PROGRAM};base_dir=${CMAKE_BINARY_DIR};sloppiness=pch_defines,time_macros"
-            )
           else()
             set(CMAKE_${lang}_COMPILER_LAUNCHER "${CCACHE_PROGRAM};base_dir=${CMAKE_BINARY_DIR}")
           endif()
@@ -1194,31 +1189,49 @@ if(BUILD_CPP_TEST)
   add_executable(testfalcata ${CPP_TEST_SOURCES} src/application/application.cpp)
   target_link_libraries(testfalcata PRIVATE falcata_objs falcata_capi_objs nanoarrow_static GTest::GTest)
   if(USE_PCH AND NOT __BUILD_FOR_R)
-    if(USE_CCACHE AND CCACHE_PROGRAM AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
-      target_compile_options(testfalcata PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-fpch-preprocess>)
+    # Detect whether ccache (and not sccache) is the effective CXX launcher,
+    # whether configured by CMake above or passed via CMAKE_CXX_COMPILER_LAUNCHER.
+    set(_flc_test_cxx_launcher "${CMAKE_CXX_COMPILER_LAUNCHER}")
+    if(NOT _flc_test_cxx_launcher AND DEFINED ENV{CMAKE_CXX_COMPILER_LAUNCHER})
+      set(_flc_test_cxx_launcher "$ENV{CMAKE_CXX_COMPILER_LAUNCHER}")
+    endif()
+    set(_flc_test_launcher_exe "")
+    if(_flc_test_cxx_launcher)
+      list(GET _flc_test_cxx_launcher 0 _flc_test_launcher_exe)
+    endif()
+    if(_flc_test_launcher_exe MATCHES "(^|[/\\\\])ccache(\\.exe)?$")
+      if(NOT "${_flc_test_cxx_launcher}" MATCHES "sloppiness=")
+        list(APPEND _flc_test_cxx_launcher "sloppiness=pch_defines,time_macros")
+      endif()
+      set_target_properties(testfalcata PROPERTIES CXX_COMPILER_LAUNCHER "${_flc_test_cxx_launcher}")
+      if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+        target_compile_options(testfalcata PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-fpch-preprocess>)
+      elseif(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+        target_compile_options(testfalcata PRIVATE "$<$<COMPILE_LANGUAGE:CXX>:SHELL:-Xclang -fno-pch-timestamp>")
+      endif()
     endif()
     target_precompile_headers(
       testfalcata
       PRIVATE
-        $<$<COMPILE_LANGUAGE:CXX>:<algorithm>>
-        $<$<COMPILE_LANGUAGE:CXX>:<cmath>>
-        $<$<COMPILE_LANGUAGE:CXX>:<cstdint>>
-        $<$<COMPILE_LANGUAGE:CXX>:<cstring>>
-        $<$<COMPILE_LANGUAGE:CXX>:<limits>>
-        $<$<COMPILE_LANGUAGE:CXX>:<memory>>
-        $<$<COMPILE_LANGUAGE:CXX>:<string>>
-        $<$<COMPILE_LANGUAGE:CXX>:<unordered_map>>
-        $<$<COMPILE_LANGUAGE:CXX>:<utility>>
-        $<$<COMPILE_LANGUAGE:CXX>:<vector>>
-        $<$<COMPILE_LANGUAGE:CXX>:<Falcata/meta.h>>
-        $<$<COMPILE_LANGUAGE:CXX>:<Falcata/utils/log.h>>
-        $<$<COMPILE_LANGUAGE:CXX>:<Falcata/utils/common.h>>
-        $<$<COMPILE_LANGUAGE:CXX>:<gtest/gtest.h>>
+        <algorithm>
+        <cmath>
+        <cstdint>
+        <cstring>
+        <limits>
+        <memory>
+        <string>
+        <unordered_map>
+        <utility>
+        <vector>
+        <Falcata/meta.h>
+        <Falcata/utils/log.h>
+        <Falcata/utils/common.h>
+        <gtest/gtest.h>
     )
   endif()
   if(USE_CUDA)
-    # Only tests that launch device kernels or include device-only headers remain .cu;
-    # host-only CUDA unit tests compile as plain .cpp to avoid nvcc/fatbin overhead.
+    # Only tests that define/launch device code directly or include device-only headers remain .cu;
+    # CUDA unit tests that only call library entry points compile as plain .cpp to avoid nvcc/fatbin overhead.
     target_sources(
       testfalcata
       PRIVATE
