@@ -144,5 +144,34 @@ TEST(BinMapperSerialize, FastFindBinPathsEdgeCases) {
                 BinType::NumericalBin, true, false, {});
     ExpectRoundTrip(m32);
     ExpectRoundTrip(m64);
+
+    // Special values: +-0.0, +-inf, finite double > FLT_MAX, subnormals, all-NaN, neg-only w/ zeros
+    std::vector<double> specials(600, 1.0);
+    specials[0] = -std::numeric_limits<double>::infinity();
+    specials[1] = std::numeric_limits<double>::infinity();
+    specials[2] = 1e300;  // exceeds FLT_MAX: must fall back without UB
+    specials[3] = -0.0;
+    specials[4] = +0.0;
+    specials[5] = static_cast<double>(std::numeric_limits<float>::denorm_min());
+    specials[6] = -32769.0;
+    specials[7] = 65536.0;
+    BinMapper mspec;
+    mspec.FindBin(specials.data(), static_cast<int>(specials.size()), 700, 64, 1, 1, false,
+                  BinType::NumericalBin, true, false, {});
+    ExpectRoundTrip(mspec);
+
+    std::vector<double> all_nan(600, qnan);
+    BinMapper mnan;
+    mnan.FindBin(all_nan.data(), static_cast<int>(all_nan.size()), 600, 64, 1, 1, false,
+                 BinType::NumericalBin, true, false, {});
+    ExpectRoundTrip(mnan);
+
+    std::vector<double> neg_only(600);
+    for (int i = 0; i < 600; ++i) neg_only[i] = static_cast<double>(-(i % 50) - 1);
+    BinMapper mneg;
+    mneg.FindBin(neg_only.data(), static_cast<int>(neg_only.size()), 700, 64, 1, 1, false,
+                 BinType::NumericalBin, true, false, {});
+    ExpectRoundTrip(mneg);
+    EXPECT_EQ(mneg.ValueToBin(0.0), static_cast<uint32_t>(mneg.num_bin() - 1));
   }
 }

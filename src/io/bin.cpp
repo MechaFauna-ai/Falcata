@@ -29,13 +29,41 @@ namespace {
 
 // below this many values std::stable_sort is as fast as the radix passes
 constexpr int kRadixSortMinValues = 512;
-// max thread_local scratch elements retained across FindBin calls (~8 MB/thread)
+// max elements retained per thread_local scratch buffer across FindBin calls
+// (worst-case ~32 MB/thread if a thread touches sorted + 32-bit + 64-bit buffers)
 constexpr size_t kMaxRetainedScratch = size_t{1} << 20;
 
 // Unified integer counting range covering int8, uint8, int16, and uint16 values.
 constexpr int kIntCountMin = -32768;
 constexpr int kIntCountMax = 65535;
 constexpr size_t kIntCountRange = static_cast<size_t>(kIntCountMax - kIntCountMin + 1);
+
+// Releases oversized thread_local scratch vectors on every exit path (normal return,
+// early fallback, or exception) so one-off huge samples do not stay pinned per thread.
+template <typename T>
+struct ScratchCapGuard {
+  std::vector<T>* vec;
+  ~ScratchCapGuard() {
+    if (vec->capacity() > kMaxRetainedScratch) {
+      std::vector<T>().swap(*vec);
+    }
+  }
+};
+
+// Returns true iff NaN-free double `v` is losslessly representable as IEEE-754 float32
+// without triggering UB from finite-double-to-float overflow.
+inline bool TryExactFloat32(double v, float* out) {
+  static constexpr double kFltMax = static_cast<double>(std::numeric_limits<float>::max());
+  if (std::isfinite(v) && std::fabs(v) > kFltMax) {
+    return false;
+  }
+  const float f = static_cast<float>(v);
+  if (static_cast<double>(f) != v) {
+    return false;
+  }
+  *out = f;
+  return true;
+}
 
 // Sorts n NaN-free doubles ascending with an LSD radix sort over order-preserving
 // integer keys, skipping bytes all keys share. Uses 32-bit float keys (half the
@@ -48,10 +76,13 @@ bool RadixSortNonZero(double* values, int n) {
 
   // Fast path: 32-bit float keys when all values are exactly float32-representable.
   // Quick probe on values[0] avoids touching 32-bit scratch on true float64 columns.
-  bool all_f32 = (static_cast<double>(static_cast<float>(values[0])) == values[0]);
+  float probe_f = 0.0f;
+  bool all_f32 = TryExactFloat32(values[0], &probe_f);
   if (all_f32) {
     thread_local std::vector<uint32_t> tl_keys32;
     thread_local std::vector<uint32_t> tl_buf32;
+    ScratchCapGuard<uint32_t> keys32_guard{&tl_keys32};
+    ScratchCapGuard<uint32_t> buf32_guard{&tl_buf32};
     if (tl_keys32.size() < un) {
       tl_keys32.resize(un);
     }
@@ -63,8 +94,8 @@ bool RadixSortNonZero(double* values, int n) {
       if ((bits << 1) == 0) {
         return false;
       }
-      const float f = static_cast<float>(values[i]);
-      if (static_cast<double>(f) != values[i]) {
+      float f = 0.0f;
+      if (!TryExactFloat32(values[i], &f)) {
         all_f32 = false;
         break;
       }
@@ -106,10 +137,6 @@ bool RadixSortNonZero(double* values, int n) {
         std::memcpy(&f, &fb, sizeof(f));
         values[i] = static_cast<double>(f);
       }
-      if (tl_keys32.capacity() > kMaxRetainedScratch) {
-        std::vector<uint32_t>().swap(tl_keys32);
-        std::vector<uint32_t>().swap(tl_buf32);
-      }
       return true;
     }
   }
@@ -117,6 +144,8 @@ bool RadixSortNonZero(double* values, int n) {
   // General 64-bit IEEE-754 double radix sort.
   thread_local std::vector<uint64_t> tl_keys64;
   thread_local std::vector<uint64_t> tl_buf64;
+  ScratchCapGuard<uint64_t> keys64_guard{&tl_keys64};
+  ScratchCapGuard<uint64_t> buf64_guard{&tl_buf64};
   if (tl_keys64.size() < un) {
     tl_keys64.resize(un);
   }
@@ -159,10 +188,6 @@ bool RadixSortNonZero(double* values, int n) {
     const uint64_t key = src[i];
     const uint64_t bits = (key >> 63) ? (key & ~(uint64_t{1} << 63)) : ~key;
     std::memcpy(values + i, &bits, sizeof(bits));
-  }
-  if (tl_keys64.capacity() > kMaxRetainedScratch) {
-    std::vector<uint64_t>().swap(tl_keys64);
-    std::vector<uint64_t>().swap(tl_buf64);
   }
   return true;
 }
@@ -649,6 +674,7 @@ void BinMapper::FindBin(const double* sample_values, int num_sample_values, size
     // the bins of other rows (rows of bundled columns then landed in the wrong
     // bin wherever the zero bin is not the most frequent one).
     thread_local std::vector<double> tl_sorted_values;
+    ScratchCapGuard<double> sorted_guard{&tl_sorted_values};
     tl_sorted_values.clear();
     const size_t reserve_n = static_cast<size_t>(std::max(num_sample_values, 0));
     if (tl_sorted_values.capacity() < reserve_n) {
@@ -714,9 +740,6 @@ void BinMapper::FindBin(const double* sample_values, int num_sample_values, size
     if (num_sample_values > 0 && values[num_sample_values - 1] < 0.0f && zero_cnt > 0) {
       distinct_values.push_back(0.0f);
       counts.push_back(zero_cnt);
-    }
-    if (tl_sorted_values.capacity() > kMaxRetainedScratch) {
-      std::vector<double>().swap(tl_sorted_values);
     }
   }
   min_val_ = distinct_values.front();

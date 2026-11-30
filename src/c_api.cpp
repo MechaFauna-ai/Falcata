@@ -4994,6 +4994,9 @@ void SampleDenseSmallInt(const void** data, const std::vector<int32_t>& sample_i
   std::vector<int32_t> row_of(n);
   int offset = 0;
   int j = 0;
+  bool contiguous_single_row_major = true;
+  bool all_row_major = true;
+  bool all_col_major = true;
   for (size_t i = 0; i < n; ++i) {
     auto idx = sample_indices[i];
     while ((idx - offset) >= nrow[j]) {
@@ -5002,22 +5005,16 @@ void SampleDenseSmallInt(const void** data, const std::vector<int32_t>& sample_i
     }
     mat_of[i] = j;
     row_of[i] = idx - offset;
-  }
-  bool all_row_major = true;
-  bool all_col_major = true;
-  for (size_t i = 0; i < n; ++i) {
-    if (is_row_major[mat_of[i]]) {
+    if (is_row_major[j]) {
       all_col_major = false;
     } else {
       all_row_major = false;
     }
+    if (j != mat_of[0] || row_of[i] != static_cast<int32_t>(i)) {
+      contiguous_single_row_major = false;
+    }
   }
-  // When all sampled rows come contiguously from a single row-major matrix
-  // (e.g. nrow <= subsample_for_bin or device-gathered sample_block), read it
-  // directly without an extra full-matrix gather copy.
-  const bool contiguous_single_row_major =
-      all_row_major && mat_of[0] == mat_of[n - 1] &&
-      row_of[0] == 0 && static_cast<size_t>(row_of[n - 1]) == n - 1;
+  contiguous_single_row_major = contiguous_single_row_major && all_row_major;
   std::unique_ptr<T[]> gathered;
   const T* row_major_src = nullptr;
   if (all_row_major) {
@@ -5170,6 +5167,9 @@ void SampleDenseFloat(const void** data, const std::vector<int32_t>& sample_indi
   std::vector<int32_t> row_of(n);
   int offset = 0;
   int j = 0;
+  bool contiguous_single_row_major = true;
+  bool all_row_major = true;
+  bool all_col_major = true;
   for (size_t i = 0; i < n; ++i) {
     auto idx = sample_indices[i];
     while ((idx - offset) >= nrow[j]) {
@@ -5178,19 +5178,16 @@ void SampleDenseFloat(const void** data, const std::vector<int32_t>& sample_indi
     }
     mat_of[i] = j;
     row_of[i] = idx - offset;
-  }
-  bool all_row_major = true;
-  bool all_col_major = true;
-  for (size_t i = 0; i < n; ++i) {
-    if (is_row_major[mat_of[i]]) {
+    if (is_row_major[j]) {
       all_col_major = false;
     } else {
       all_row_major = false;
     }
+    if (j != mat_of[0] || row_of[i] != static_cast<int32_t>(i)) {
+      contiguous_single_row_major = false;
+    }
   }
-  const bool contiguous_single_row_major =
-      all_row_major && mat_of[0] == mat_of[n - 1] &&
-      row_of[0] == 0 && static_cast<size_t>(row_of[n - 1]) == n - 1;
+  contiguous_single_row_major = contiguous_single_row_major && all_row_major;
   std::unique_ptr<T[]> gathered;
   const T* row_major_src = nullptr;
   if (all_row_major) {
