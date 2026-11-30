@@ -691,7 +691,7 @@ if(UNIX OR MINGW OR CYGWIN)
     endif()
     option(
       FALCATA_USE_FAST_LINKER
-      "Use mold, lld, or gold linker when available on Linux"
+      "Use the mold or lld linker when available on Linux"
       ${FLC_USE_FAST_LINKER_DEFAULT}
     )
     if(
@@ -703,14 +703,13 @@ if(UNIX OR MINGW OR CYGWIN)
       AND NOT CMAKE_MODULE_LINKER_FLAGS MATCHES "-fuse-ld="
     )
       include(CheckLinkerFlag)
+      # gold is not a candidate: binutils deprecated it in 2.44 and no longer maintains it.
       # lld cannot link GCC's LTO IR objects; skip it when GCC LTO is active.
-      if(
-        CMAKE_CXX_COMPILER_ID STREQUAL "GNU"
-        AND (CMAKE_INTERPROCEDURAL_OPTIMIZATION OR CMAKE_CXX_FLAGS MATCHES "(^| )-flto(=| |$)")
-      )
-        set(_flc_ld_candidates mold gold)
-      else()
-        set(_flc_ld_candidates mold lld gold)
+      set(_flc_ld_candidates mold lld)
+      if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+        if(CMAKE_INTERPROCEDURAL_OPTIMIZATION OR CMAKE_CXX_FLAGS MATCHES "(^| )-flto(=| |$)")
+          set(_flc_ld_candidates mold)
+        endif()
       endif()
       foreach(_flc_ld IN LISTS _flc_ld_candidates)
         string(TOUPPER "${_flc_ld}" _flc_ld_upper)
