@@ -48,6 +48,16 @@ inline void DrawSubset(uint64_t* state, int size, std::vector<int>* pool) {
   }
 }
 
+struct CatSortItem {
+  double ctr;
+  int idx;
+};
+
+inline std::vector<CatSortItem>& CatSortBuffer() {
+  static thread_local std::vector<CatSortItem> buf;
+  return buf;
+}
+
 }  // namespace
 
 void FeatureHistogram::FuncForCategorical() {
@@ -288,11 +298,7 @@ void FeatureHistogram::FindBestThresholdCategoricalInner(double sum_gradient,
       best_dir = 1;
     }
   } else {
-    struct CatSortItem {
-      double ctr;
-      int idx;
-    };
-    thread_local std::vector<CatSortItem> cat_sort_buf;
+    auto& cat_sort_buf = CatSortBuffer();
     cat_sort_buf.clear();
     const double cat_smooth = meta_->config->cat_smooth;
     for (int i = bin_start; i < bin_end; ++i) {

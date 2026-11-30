@@ -22,7 +22,8 @@
 #include <utility>
 #include <vector>
 
-#if defined(__SSE2__) || defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
+#if defined(__SSE2__) || (defined(_M_X64) && !defined(_M_ARM64EC)) || \
+    (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
 #include <emmintrin.h>
 #define FALCATA_FH_USE_SSE2 1
 #else
@@ -111,31 +112,34 @@ class FeatureHistogram {
    */
   void Subtract(const FeatureHistogram& other) {
     const int n = (meta_->num_bin - meta_->offset) * 2;
+    if (data_ == other.data_) {
+      for (int i = 0; i < n; ++i) {
+        data_[i] -= other.data_[i];
+      }
+      return;
+    }
     hist_t* FALCATA_FH_RESTRICT dst = data_;
     const hist_t* FALCATA_FH_RESTRICT src = other.data_;
 #if FALCATA_FH_USE_SSE2
     if constexpr (std::is_same<hist_t, double>::value) {
       int i = 0;
-      for (; i + 3 < n; i += 4) {
+      for (; i < n - 3; i += 4) {
         _mm_storeu_pd(dst + i, _mm_sub_pd(_mm_loadu_pd(dst + i), _mm_loadu_pd(src + i)));
         _mm_storeu_pd(dst + i + 2, _mm_sub_pd(_mm_loadu_pd(dst + i + 2), _mm_loadu_pd(src + i + 2)));
       }
-      for (; i + 1 < n; i += 2) {
+      for (; i < n - 1; i += 2) {
         _mm_storeu_pd(dst + i, _mm_sub_pd(_mm_loadu_pd(dst + i), _mm_loadu_pd(src + i)));
       }
       for (; i < n; ++i) {
         dst[i] -= src[i];
       }
-    } else {
+    } else
+#endif
+    {
       for (int i = 0; i < n; ++i) {
         dst[i] -= src[i];
       }
     }
-#else
-    for (int i = 0; i < n; ++i) {
-      dst[i] -= src[i];
-    }
-#endif
   }
 
   void FindBestThreshold(double sum_gradient, double sum_hessian,

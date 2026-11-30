@@ -474,6 +474,8 @@ class Bin {
   virtual void ConstructHistogramInt32(data_size_t start, data_size_t end,
                                        const score_t* ordered_gradients, hist_t* out) const = 0;
 
+  // Precondition: lte_indices and gt_indices must be disjoint buffers each holding at least cnt elements
+  // (branchless dense split may speculatively store at the current tail of both buffers, always < cnt).
   virtual data_size_t Split(uint32_t min_bin, uint32_t max_bin,
                             uint32_t default_bin, uint32_t most_freq_bin,
                             MissingType missing_type, bool default_left,

@@ -19,7 +19,8 @@
 #include <type_traits>
 #include <vector>
 
-#if defined(__SSE2__) || defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
+#if (defined(__SSE2__) || (defined(_M_X64) && !defined(_M_ARM64EC)) || \
+     (defined(_M_IX86_FP) && _M_IX86_FP >= 2)) && !defined(SCORE_T_USE_DOUBLE)
 #include <emmintrin.h>
 #define FALCATA_DB_USE_SSE2 1
 #else
@@ -166,11 +167,11 @@ class DenseBin : public Bin {
                                hist_t* out) const {
     data_size_t i = start;
     const VAL_T* FALCATA_DB_RESTRICT data_ptr = data_.data();
-    hist_t* FALCATA_DB_RESTRICT out_ptr = out;
-    hist_cnt_t* FALCATA_DB_RESTRICT cnt = reinterpret_cast<hist_cnt_t*>(out + 1);
+    hist_t* out_ptr = out;
+    hist_cnt_t* cnt = reinterpret_cast<hist_cnt_t*>(out + 1);
 
 #if FALCATA_DB_USE_SSE2
-    if constexpr (USE_HESSIAN && std::is_same<hist_t, double>::value && std::is_same<score_t, float>::value) {
+    if constexpr (USE_HESSIAN && std::is_same<hist_t, double>::value) {
       auto acc4 = [&](const data_size_t base_i,
                       const uint32_t ti0, const uint32_t ti1,
                       const uint32_t ti2, const uint32_t ti3) {
@@ -190,7 +191,7 @@ class DenseBin : public Bin {
       if (USE_PREFETCH) {
         const data_size_t pf_offset = 64 / sizeof(VAL_T);
         const data_size_t pf_end = end - pf_offset;
-        for (; i + 3 < pf_end; i += 4) {
+        for (; i < pf_end - 3; i += 4) {
           const auto pf0 = USE_INDICES ? data_indices[i + pf_offset] : (i + pf_offset);
           const auto pf1 = USE_INDICES ? data_indices[i + pf_offset + 1] : (i + pf_offset + 1);
           const auto pf2 = USE_INDICES ? data_indices[i + pf_offset + 2] : (i + pf_offset + 2);
@@ -217,7 +218,7 @@ class DenseBin : public Bin {
                static_cast<uint32_t>(ReadBinPtr(data_ptr, idx3)) << 1);
         }
       }
-      for (; i + 3 < end; i += 4) {
+      for (; i < end - 3; i += 4) {
         const auto idx0 = USE_INDICES ? data_indices[i] : i;
         const auto idx1 = USE_INDICES ? data_indices[i + 1] : (i + 1);
         const auto idx2 = USE_INDICES ? data_indices[i + 2] : (i + 2);
@@ -235,7 +236,9 @@ class DenseBin : public Bin {
                                       static_cast<double>(ordered_gradients[i]));
         _mm_storeu_pd(out_ptr + ti, _mm_add_pd(_mm_loadu_pd(out_ptr + ti), gh));
       }
-    } else {
+    } else
+#endif
+    {
       if (USE_PREFETCH) {
         const data_size_t pf_offset = 64 / sizeof(VAL_T);
         const data_size_t pf_end = end - pf_offset;
@@ -270,41 +273,6 @@ class DenseBin : public Bin {
         }
       }
     }
-#else
-    if (USE_PREFETCH) {
-      const data_size_t pf_offset = 64 / sizeof(VAL_T);
-      const data_size_t pf_end = end - pf_offset;
-      for (; i < pf_end; ++i) {
-        const auto idx = USE_INDICES ? data_indices[i] : i;
-        const auto pf_idx =
-            USE_INDICES ? data_indices[i + pf_offset] : i + pf_offset;
-        if (IS_4BIT) {
-          PREFETCH_T0(data_ptr + (pf_idx >> 1));
-        } else {
-          PREFETCH_T0(data_ptr + pf_idx);
-        }
-        const auto ti = static_cast<uint32_t>(ReadBinPtr(data_ptr, idx)) << 1;
-        if (USE_HESSIAN) {
-          out_ptr[ti] += ordered_gradients[i];
-          out_ptr[ti + 1] += ordered_hessians[i];
-        } else {
-          out_ptr[ti] += ordered_gradients[i];
-          ++cnt[ti];
-        }
-      }
-    }
-    for (; i < end; ++i) {
-      const auto idx = USE_INDICES ? data_indices[i] : i;
-      const auto ti = static_cast<uint32_t>(ReadBinPtr(data_ptr, idx)) << 1;
-      if (USE_HESSIAN) {
-        out_ptr[ti] += ordered_gradients[i];
-        out_ptr[ti + 1] += ordered_hessians[i];
-      } else {
-        out_ptr[ti] += ordered_gradients[i];
-        ++cnt[ti];
-      }
-    }
-#endif
   }
 
   void ConstructHistogram(const data_size_t* data_indices, data_size_t start,

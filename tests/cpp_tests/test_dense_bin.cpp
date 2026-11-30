@@ -7,6 +7,7 @@
 
 #include <Falcata/bin.h>
 
+#include <cstring>
 #include <memory>
 #include <vector>
 
@@ -100,4 +101,149 @@ TEST(DenseBin, MaxStoredBinIsTheLargestStoredValue) {
   std::unique_ptr<Bin> zeros(Bin::CreateDenseBin(7, 16));
   zeros->FinishLoad();
   EXPECT_EQ(zeros->MaxStoredBin(), 0u);
+}
+
+TEST(DenseBin, ConstructHistogramMatchesScalarReferenceBitIdentically) {
+  for (const int num_bin : {16, 255, 1000, 70000}) {
+    for (const data_size_t n : {0, 1, 2, 3, 4, 5, 17, 63, 64, 65, 70}) {
+      const data_size_t alloc_n = n > 0 ? n : 1;
+      std::unique_ptr<Bin> bin(Bin::CreateDenseBin(alloc_n, num_bin));
+      std::vector<uint32_t> vals(alloc_n);
+      for (data_size_t i = 0; i < alloc_n; ++i) {
+        vals[i] = static_cast<uint32_t>((i * 7 + 3) % num_bin);
+        bin->Push(0, i, vals[i]);
+      }
+      bin->FinishLoad();
+
+      std::vector<Falcata::score_t> grads(alloc_n);
+      std::vector<Falcata::score_t> hess(alloc_n);
+      std::vector<data_size_t> indices(alloc_n);
+      for (data_size_t i = 0; i < alloc_n; ++i) {
+        grads[i] = static_cast<Falcata::score_t>((i % 13) * 0.125f - 0.75f);
+        hess[i] = static_cast<Falcata::score_t>((i % 7 + 1) * 0.0625f);
+        indices[i] = alloc_n - 1 - i;
+      }
+
+      // Direct (no indices)
+      std::vector<Falcata::hist_t> got(static_cast<size_t>(num_bin) * 2, 0.0);
+      std::vector<Falcata::hist_t> ref(static_cast<size_t>(num_bin) * 2, 0.0);
+      bin->ConstructHistogram(0, n, grads.data(), hess.data(), got.data());
+      for (data_size_t i = 0; i < n; ++i) {
+        ref[static_cast<size_t>(vals[i]) * 2] += grads[i];
+        ref[static_cast<size_t>(vals[i]) * 2 + 1] += hess[i];
+      }
+      ASSERT_EQ(std::memcmp(got.data(), ref.data(), got.size() * sizeof(Falcata::hist_t)), 0)
+          << "direct num_bin=" << num_bin << " n=" << n;
+
+      // Indexed (with reversed indices)
+      std::fill(got.begin(), got.end(), 0.0);
+      std::fill(ref.begin(), ref.end(), 0.0);
+      bin->ConstructHistogram(indices.data(), 0, n, grads.data(), hess.data(), got.data());
+      for (data_size_t i = 0; i < n; ++i) {
+        const uint32_t b = vals[indices[i]];
+        ref[static_cast<size_t>(b) * 2] += grads[i];
+        ref[static_cast<size_t>(b) * 2 + 1] += hess[i];
+      }
+      ASSERT_EQ(std::memcmp(got.data(), ref.data(), got.size() * sizeof(Falcata::hist_t)), 0)
+          << "indexed num_bin=" << num_bin << " n=" << n;
+    }
+  }
+}
+
+TEST(DenseBin, SplitMatchesReferenceAcrossMissingAndBoundaryModes) {
+  using Falcata::MissingType;
+  const data_size_t n = 40;
+  for (const int num_bin : {16, 255}) {
+    std::unique_ptr<Bin> bin(Bin::CreateDenseBin(n, num_bin));
+    std::vector<uint32_t> vals(n);
+    for (data_size_t i = 0; i < n; ++i) {
+      vals[i] = static_cast<uint32_t>(i % 8);
+      bin->Push(0, i, vals[i]);
+    }
+    bin->FinishLoad();
+    std::vector<data_size_t> indices(n);
+    for (data_size_t i = 0; i < n; ++i) indices[i] = i;
+
+    for (const MissingType mt : {MissingType::None, MissingType::Zero, MissingType::NaN}) {
+      for (const uint32_t mfb : {0u, 2u, 6u}) {
+        for (const bool def_left : {false, true}) {
+          for (const uint32_t min_bin : {1u, 3u}) {
+            const uint32_t max_bin = (min_bin == 3u) ? 3u : 7u;
+            for (const uint32_t thr : {0u, 3u, 7u}) {
+              for (const data_size_t cnt : {0, n}) {
+                std::vector<data_size_t> lte(cnt > 0 ? cnt : 1, -1);
+                std::vector<data_size_t> gt(cnt > 0 ? cnt : 1, -1);
+                const data_size_t got_lte = bin->Split(
+                    min_bin, max_bin, 2u, mfb, mt, def_left, thr,
+                    indices.data(), cnt, lte.data(), gt.data());
+                const uint32_t th = thr + min_bin - (mfb == 0u ? 1u : 0u);
+                const uint32_t t_zero = min_bin + 2u - (mfb == 0u ? 1u : 0u);
+                std::vector<data_size_t> ref_lte, ref_gt;
+                const bool mfb_is_zero = (mfb == 2u);
+                const bool mfb_is_na = (max_bin == mfb + min_bin && mfb > 0u);
+                for (data_size_t i = 0; i < cnt; ++i) {
+                  const data_size_t idx = indices[i];
+                  const uint32_t b = vals[idx];
+                  bool go_left = false;
+                  if (min_bin < max_bin) {
+                    if ((mt == MissingType::Zero && !mfb_is_zero && b == t_zero) ||
+                        (mt == MissingType::NaN && !mfb_is_na && b == max_bin)) {
+                      go_left = def_left;
+                    } else if (b < min_bin || b > max_bin) {
+                      go_left = ((mt == MissingType::NaN && mfb_is_na) ||
+                                 (mt == MissingType::Zero && mfb_is_zero)) ? def_left : (mfb <= thr);
+                    } else {
+                      go_left = (b <= th);
+                    }
+                  } else {
+                    if (mt == MissingType::Zero && !mfb_is_zero && b == t_zero) {
+                      go_left = def_left;
+                    } else if (b != max_bin) {
+                      go_left = ((mt == MissingType::NaN && mfb_is_na) ||
+                                 (mt == MissingType::Zero && mfb_is_zero)) ? def_left : (mfb <= thr);
+                    } else {
+                      go_left = (mt == MissingType::NaN && !mfb_is_na) ? def_left : (max_bin <= th);
+                    }
+                  }
+                  if (go_left) ref_lte.push_back(idx); else ref_gt.push_back(idx);
+                }
+                ASSERT_EQ(got_lte, static_cast<data_size_t>(ref_lte.size()));
+                for (data_size_t i = 0; i < got_lte; ++i) EXPECT_EQ(lte[i], ref_lte[i]);
+                for (size_t i = 0; i < ref_gt.size(); ++i) EXPECT_EQ(gt[i], ref_gt[i]);
+              }
+            }
+          }
+          // Also exercise the single-feature (USE_MIN_BIN=false) overload
+          for (const uint32_t thr : {0u, 3u, 7u}) {
+            std::vector<data_size_t> lte(n, -1), gt(n, -1);
+            const data_size_t got_lte = bin->Split(
+                7u, 2u, mfb, mt, def_left, thr, indices.data(), n, lte.data(), gt.data());
+            const uint32_t th = thr + 1u - (mfb == 0u ? 1u : 0u);
+            const uint32_t t_zero = 1u + 2u - (mfb == 0u ? 1u : 0u);
+            const bool mfb_is_zero = (mfb == 2u);
+            const bool mfb_is_na = (7u == mfb + 1u && mfb > 0u);
+            std::vector<data_size_t> ref_lte, ref_gt;
+            for (data_size_t i = 0; i < n; ++i) {
+              const data_size_t idx = indices[i];
+              const uint32_t b = vals[idx];
+              bool go_left = false;
+              if ((mt == MissingType::Zero && !mfb_is_zero && b == t_zero) ||
+                  (mt == MissingType::NaN && !mfb_is_na && b == 7u)) {
+                go_left = def_left;
+              } else if (b == 0u) {
+                go_left = ((mt == MissingType::NaN && mfb_is_na) ||
+                           (mt == MissingType::Zero && mfb_is_zero)) ? def_left : (mfb <= thr);
+              } else {
+                go_left = (b <= th);
+              }
+              if (go_left) ref_lte.push_back(idx); else ref_gt.push_back(idx);
+            }
+            ASSERT_EQ(got_lte, static_cast<data_size_t>(ref_lte.size()));
+            for (data_size_t i = 0; i < got_lte; ++i) EXPECT_EQ(lte[i], ref_lte[i]);
+            for (size_t i = 0; i < ref_gt.size(); ++i) EXPECT_EQ(gt[i], ref_gt[i]);
+          }
+        }
+      }
+    }
+  }
 }
