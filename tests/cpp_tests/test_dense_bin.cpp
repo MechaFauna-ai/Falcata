@@ -7,6 +7,7 @@
 
 #include <Falcata/bin.h>
 
+#include <cstring>
 #include <memory>
 #include <vector>
 
@@ -113,7 +114,7 @@ TEST(DenseBin, UninitializedOverwritePathsMatchZeroInit) {
     }
     src->FinishLoad();
 
-    // 1. LoadFromMemory (contiguous copy) into zero_init=false bin
+    // 1. LoadFromMemory (contiguous and indexed odd-row copy) into zero_init=false bin
     std::unique_ptr<Bin> loaded(Bin::CreateDenseBin(n, num_bin, /*zero_init=*/false));
     loaded->LoadFromMemory(src->get_data(), {});
     std::unique_ptr<BinIterator> sit(src->GetIterator(0, static_cast<uint32_t>(num_bin - 1), 0));
@@ -122,13 +123,31 @@ TEST(DenseBin, UninitializedOverwritePathsMatchZeroInit) {
       EXPECT_EQ(lit->RawGet(i), sit->RawGet(i)) << "num_bin=" << num_bin << " i=" << i;
     }
 
-    // 2. CopySubrow (both full and partial num_used_indices < num_data) into zero_init=false bin
+    // Indexed LoadFromMemory with an odd row count
+    std::vector<data_size_t> odd_idx;
+    for (data_size_t i = 0; i < n; i += 2) {
+      odd_idx.push_back(i);  // 501 entries (odd)
+    }
+    std::unique_ptr<Bin> idx_loaded(
+        Bin::CreateDenseBin(static_cast<data_size_t>(odd_idx.size()), num_bin, /*zero_init=*/false));
+    idx_loaded->LoadFromMemory(src->get_data(), odd_idx);
+    std::unique_ptr<BinIterator> ilit(idx_loaded->GetIterator(0, static_cast<uint32_t>(num_bin - 1), 0));
+    for (size_t i = 0; i < odd_idx.size(); ++i) {
+      EXPECT_EQ(ilit->RawGet(static_cast<data_size_t>(i)), sit->RawGet(odd_idx[i]));
+    }
+
+    // 2. CopySubrow (pre-poisoned buffer so partial-copy tail zeroing is actually exercised)
     std::vector<data_size_t> used;
     for (data_size_t i = 1; i < n; i += 2) {
       used.push_back(i);
     }
     const data_size_t sub_n = static_cast<data_size_t>(used.size());
     std::unique_ptr<Bin> sub(Bin::CreateDenseBin(sub_n + 5, num_bin, /*zero_init=*/false));
+    const size_t raw_bytes = (num_bin <= 16) ? static_cast<size_t>((sub_n + 5 + 1) / 2)
+                             : (num_bin <= 256) ? static_cast<size_t>(sub_n + 5)
+                             : (num_bin <= 65536) ? static_cast<size_t>(sub_n + 5) * 2
+                             : static_cast<size_t>(sub_n + 5) * 4;
+    std::memset(sub->get_data(), 0x55, raw_bytes);
     sub->CopySubrow(src.get(), used.data(), sub_n);
     std::unique_ptr<BinIterator> subit(sub->GetIterator(0, static_cast<uint32_t>(num_bin - 1), 0));
     for (data_size_t i = 0; i < sub_n; ++i) {
@@ -138,13 +157,23 @@ TEST(DenseBin, UninitializedOverwritePathsMatchZeroInit) {
       EXPECT_EQ(subit->RawGet(i), 0u) << "tail not zeroed at " << i;
     }
 
-    // 3. Clone and ReSize on a zero_init=false loaded bin
+    // 3. ReSize retains capacity on shrink and in-place re-grow (no reallocation, zeros exposed tail)
     std::unique_ptr<Bin> clone(loaded->Clone());
-    clone->ReSize(n + 17);
+    void* orig_ptr = clone->get_data();
+    clone->ReSize(n - 20);
+    EXPECT_EQ(clone->get_data(), orig_ptr);
+    clone->ReSize(n);
+    EXPECT_EQ(clone->get_data(), orig_ptr);
     std::unique_ptr<BinIterator> cit(clone->GetIterator(0, static_cast<uint32_t>(num_bin - 1), 0));
-    EXPECT_EQ(cit->RawGet(n - 1), sit->RawGet(n - 1));
+    EXPECT_EQ(cit->RawGet(n - 21), sit->RawGet(n - 21));
+    for (data_size_t i = n - 20; i < n; ++i) {
+      EXPECT_EQ(cit->RawGet(i), 0u) << "in-place regrow tail not zeroed at " << i;
+    }
+    clone->ReSize(n + 17);
+    std::unique_ptr<BinIterator> git(clone->GetIterator(0, static_cast<uint32_t>(num_bin - 1), 0));
+    EXPECT_EQ(git->RawGet(n - 21), sit->RawGet(n - 21));
     for (data_size_t i = n; i < n + 17; ++i) {
-      EXPECT_EQ(cit->RawGet(i), 0u);
+      EXPECT_EQ(git->RawGet(i), 0u);
     }
   }
 }

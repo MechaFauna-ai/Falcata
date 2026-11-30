@@ -62,6 +62,7 @@ class DenseBin : public Bin {
   friend DenseBinIterator<VAL_T, IS_4BIT>;
   explicit DenseBin(data_size_t num_data, bool zero_init = true)
       : num_data_(num_data) {
+    CHECK_GE(num_data_, 0);
     // data_ must start zeroed for incremental Push (rows in the most-frequent bin
     // are never pushed). Callers that immediately overwrite every entry (LoadFromMemory,
     // CopySubrow) pass zero_init=false to avoid a wasted memset and unused 4-bit buf_.
@@ -119,6 +120,9 @@ class DenseBin : public Bin {
       num_data_ = num_data;
       if (IS_4BIT) {
         data_.resize((num_data_ + 1) / 2, static_cast<VAL_T>(0));
+        if ((num_data_ & 1) != 0) {
+          data_[num_data_ >> 1] &= static_cast<VAL_T>(0x0f);
+        }
         if (buf_ != nullptr) {
           // still loading: the odd-nibble buffer follows the new size
           buf_ = CopyOddNibbles(buf_.get(), old_bytes, (static_cast<size_t>(num_data_) + 1) / 2);
@@ -721,9 +725,10 @@ class DenseBin : public Bin {
     }
 
     DataBuffer(DataBuffer&& other) noexcept
-        : ptr_(other.ptr_), size_(other.size_) {
+        : ptr_(other.ptr_), size_(other.size_), capacity_(other.capacity_) {
       other.ptr_ = nullptr;
       other.size_ = 0;
+      other.capacity_ = 0;
     }
 
     DataBuffer& operator=(DataBuffer&& other) noexcept {
@@ -731,8 +736,10 @@ class DenseBin : public Bin {
         Release();
         ptr_ = other.ptr_;
         size_ = other.size_;
+        capacity_ = other.capacity_;
         other.ptr_ = nullptr;
         other.size_ = 0;
+        other.capacity_ = 0;
       }
       return *this;
     }
@@ -744,7 +751,8 @@ class DenseBin : public Bin {
       if (count == 0) {
         return;
       }
-      if (count > std::numeric_limits<size_t>::max() / sizeof(VAL_T)) {
+      if (count > std::numeric_limits<size_t>::max() - kAlignedSize ||
+          SIZE_ALIGNED(count) > std::numeric_limits<size_t>::max() / sizeof(VAL_T)) {
         throw std::bad_alloc();
       }
       DataAllocator alloc;
@@ -757,26 +765,33 @@ class DenseBin : public Bin {
       }
       ptr_ = p;
       size_ = count;
+      capacity_ = count;
     }
 
     void resize(size_t new_size, VAL_T fill_value = static_cast<VAL_T>(0)) {
       if (new_size == size_) {
         return;
       }
-      DataBuffer next;
-      if (new_size > 0) {
-        next.Allocate(new_size, false);
-        const size_t copy_count = std::min(size_, new_size);
-        if (copy_count > 0) {
-          std::memcpy(next.ptr_, ptr_, copy_count * sizeof(VAL_T));
-        }
-        if (new_size > copy_count) {
+      if (new_size <= capacity_) {
+        if (new_size > size_) {
           if (fill_value == static_cast<VAL_T>(0)) {
-            std::memset(next.ptr_ + copy_count, 0, (new_size - copy_count) * sizeof(VAL_T));
+            std::memset(ptr_ + size_, 0, (new_size - size_) * sizeof(VAL_T));
           } else {
-            std::fill(next.ptr_ + copy_count, next.ptr_ + new_size, fill_value);
+            std::fill(ptr_ + size_, ptr_ + new_size, fill_value);
           }
         }
+        size_ = new_size;
+        return;
+      }
+      DataBuffer next;
+      next.Allocate(new_size, false);
+      if (size_ > 0) {
+        std::memcpy(next.ptr_, ptr_, size_ * sizeof(VAL_T));
+      }
+      if (fill_value == static_cast<VAL_T>(0)) {
+        std::memset(next.ptr_ + size_, 0, (new_size - size_) * sizeof(VAL_T));
+      } else {
+        std::fill(next.ptr_ + size_, next.ptr_ + new_size, fill_value);
       }
       Swap(next);
     }
@@ -788,22 +803,27 @@ class DenseBin : public Bin {
     const VAL_T& operator[](size_t idx) const noexcept { return ptr_[idx]; }
 
    private:
-    void Release() noexcept {
+    void Release() {
       if (ptr_ != nullptr) {
-        DataAllocator alloc;
-        alloc.deallocate(ptr_, size_);
+        VAL_T* p = ptr_;
+        const size_t cap = capacity_;
         ptr_ = nullptr;
         size_ = 0;
+        capacity_ = 0;
+        DataAllocator alloc;
+        alloc.deallocate(p, cap);
       }
     }
 
     void Swap(DataBuffer& other) noexcept {
       std::swap(ptr_, other.ptr_);
       std::swap(size_, other.size_);
+      std::swap(capacity_, other.capacity_);
     }
 
     VAL_T* ptr_ = nullptr;
     size_t size_ = 0;
+    size_t capacity_ = 0;
   };
 
   data_size_t num_data_;
