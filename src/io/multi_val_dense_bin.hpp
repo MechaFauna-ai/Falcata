@@ -13,7 +13,24 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
+#include <type_traits>
 #include <vector>
+
+#if defined(__SSE2__) || (defined(_M_X64) && !defined(_M_ARM64EC)) || \
+    (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
+#include <emmintrin.h>
+#define FALCATA_MVDB_USE_SSE2 1
+#else
+#define FALCATA_MVDB_USE_SSE2 0
+#endif
+
+#if defined(_MSC_VER)
+#define FALCATA_MVDB_RESTRICT __restrict
+#elif defined(__GNUC__) || defined(__clang__)
+#define FALCATA_MVDB_RESTRICT __restrict__
+#else
+#define FALCATA_MVDB_RESTRICT
+#endif
 
 namespace Falcata {
 
@@ -60,8 +77,51 @@ class MultiValDenseBin : public MultiValBin {
   void ConstructHistogramInner(const data_size_t* data_indices, data_size_t start, data_size_t end,
     const score_t* gradients, const score_t* hessians, hist_t* out) const {
     data_size_t i = start;
-    hist_t* grad = out;
-    hist_t* hess = out + 1;
+    const VAL_T* FALCATA_MVDB_RESTRICT base_data = data_.data();
+    const uint32_t* FALCATA_MVDB_RESTRICT offsets_ptr = offsets_.data();
+    hist_t* FALCATA_MVDB_RESTRICT out_ptr = out;
+    const int n_feat = num_feature_;
+    const int n_feat_unroll = n_feat & ~3;
+
+    auto acc_row = [&](const VAL_T* FALCATA_MVDB_RESTRICT data_ptr,
+                       const score_t gradient, const score_t hessian) {
+#if FALCATA_MVDB_USE_SSE2
+      if constexpr (std::is_same<hist_t, double>::value) {
+        const __m128d gh = _mm_set_pd(static_cast<double>(hessian), static_cast<double>(gradient));
+        int j = 0;
+        for (; j < n_feat_unroll; j += 4) {
+          const size_t ti0 = static_cast<size_t>(static_cast<uint32_t>(data_ptr[j]) + offsets_ptr[j]) << 1;
+          const size_t ti1 = static_cast<size_t>(static_cast<uint32_t>(data_ptr[j + 1]) + offsets_ptr[j + 1]) << 1;
+          const size_t ti2 = static_cast<size_t>(static_cast<uint32_t>(data_ptr[j + 2]) + offsets_ptr[j + 2]) << 1;
+          const size_t ti3 = static_cast<size_t>(static_cast<uint32_t>(data_ptr[j + 3]) + offsets_ptr[j + 3]) << 1;
+          _mm_storeu_pd(out_ptr + ti0, _mm_add_pd(_mm_loadu_pd(out_ptr + ti0), gh));
+          _mm_storeu_pd(out_ptr + ti1, _mm_add_pd(_mm_loadu_pd(out_ptr + ti1), gh));
+          _mm_storeu_pd(out_ptr + ti2, _mm_add_pd(_mm_loadu_pd(out_ptr + ti2), gh));
+          _mm_storeu_pd(out_ptr + ti3, _mm_add_pd(_mm_loadu_pd(out_ptr + ti3), gh));
+        }
+        for (; j < n_feat; ++j) {
+          const size_t ti = static_cast<size_t>(static_cast<uint32_t>(data_ptr[j]) + offsets_ptr[j]) << 1;
+          _mm_storeu_pd(out_ptr + ti, _mm_add_pd(_mm_loadu_pd(out_ptr + ti), gh));
+        }
+      } else {
+        const hist_t g_val = static_cast<hist_t>(gradient);
+        const hist_t h_val = static_cast<hist_t>(hessian);
+        for (int j = 0; j < n_feat; ++j) {
+          const size_t ti = static_cast<size_t>(static_cast<uint32_t>(data_ptr[j]) + offsets_ptr[j]) << 1;
+          out_ptr[ti] += g_val;
+          out_ptr[ti + 1] += h_val;
+        }
+      }
+#else
+      const hist_t g_val = static_cast<hist_t>(gradient);
+      const hist_t h_val = static_cast<hist_t>(hessian);
+      for (int j = 0; j < n_feat; ++j) {
+        const size_t ti = static_cast<size_t>(static_cast<uint32_t>(data_ptr[j]) + offsets_ptr[j]) << 1;
+        out_ptr[ti] += g_val;
+        out_ptr[ti + 1] += h_val;
+      }
+#endif
+    };
 
     if (USE_PREFETCH) {
       const data_size_t pf_offset = 32 / sizeof(VAL_T);
@@ -74,31 +134,19 @@ class MultiValDenseBin : public MultiValBin {
           PREFETCH_T0(gradients + pf_idx);
           PREFETCH_T0(hessians + pf_idx);
         }
-        PREFETCH_T0(data_.data() + RowPtr(pf_idx));
-        const auto j_start = RowPtr(idx);
-        const VAL_T* data_ptr = data_.data() + j_start;
+        PREFETCH_T0(base_data + RowPtr(pf_idx));
+        const VAL_T* data_ptr = base_data + RowPtr(idx);
         const score_t gradient = ORDERED ? gradients[i] : gradients[idx];
         const score_t hessian = ORDERED ? hessians[i] : hessians[idx];
-        for (int j = 0; j < num_feature_; ++j) {
-          const uint32_t bin = static_cast<uint32_t>(data_ptr[j]);
-          const auto ti = (bin + offsets_[j]) << 1;
-          grad[ti] += gradient;
-          hess[ti] += hessian;
-        }
+        acc_row(data_ptr, gradient, hessian);
       }
     }
     for (; i < end; ++i) {
       const auto idx = USE_INDICES ? data_indices[i] : i;
-      const auto j_start = RowPtr(idx);
-      const VAL_T* data_ptr = data_.data() + j_start;
+      const VAL_T* data_ptr = base_data + RowPtr(idx);
       const score_t gradient = ORDERED ? gradients[i] : gradients[idx];
       const score_t hessian = ORDERED ? hessians[i] : hessians[idx];
-      for (int j = 0; j < num_feature_; ++j) {
-        const uint32_t bin = static_cast<uint32_t>(data_ptr[j]);
-        const auto ti = (bin + offsets_[j]) << 1;
-        grad[ti] += gradient;
-        hess[ti] += hessian;
-      }
+      acc_row(data_ptr, gradient, hessian);
     }
   }
 
