@@ -230,6 +230,9 @@ struct FalcataPlan {
   // split_packed_read8 only where it moves fewer bytes than the per-tree gather (SplitPackedRead8Pays in the CUDA
   // tree learner): off restores the strided read on every feature-sampled tree (#613/#626); bit-identical either way
   bool split_packed_read8_cost = true;  // key: split_packed_read8_cost
+  // reuse CUDAColumnData's original contiguous per-column buffers for split apply when materialized (<= 8 GB datasets)
+  // instead of building a per-tree compact/packed split view; bit-identical
+  bool orig_split_view = true;      // key: orig_split_view
   // 8-bit rows: no per-tree compact view when a tree samples more than 40 % of the columns (the fill costs more
   // than the construct saves there); bit-identical
   bool compact_dense_wide_skip = true;  // key: compact_dense_wide_skip

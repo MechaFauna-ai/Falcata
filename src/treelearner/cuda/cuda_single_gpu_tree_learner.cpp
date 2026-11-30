@@ -860,6 +860,12 @@ bool CUDASingleGPUTreeLearner::PackedSplitReadUsable() const {
 // see ColMajorFillReserveBytes for when one runs). Forced splits switch the hybrid flow off but reach this learner after
 // its Init (GBDT::SetForcedSplit), where HybridGrowthUsable cannot see them yet, so they count directly.
 bool CUDASingleGPUTreeLearner::BuildsOneByteSplitView() const {
+  if (FalcataPlan::Get().orig_split_view) {
+    const CUDAColumnData* col_data = ColumnView();
+    if (col_data != nullptr && col_data->has_original_column_view()) {
+      return false;
+    }
+  }
   return !PackedSplitReadUsable() || !config_->forcedsplits_filename.empty();
 }
 
@@ -897,6 +903,21 @@ void CUDASingleGPUTreeLearner::BuildCompactColumnView() {
   const auto* row_data = cuda_histogram_constructor_->cuda_row_data_internal();
   if (row_data == nullptr || train_data_->num_features() == 0) return;  // no row data was built
   if (row_data->bit_type() != 8 || row_data->is_sparse()) return;  // only dense uint8 path supported
+  // When original per-column GPU buffers were materialized (datasets <= 8 GB),
+  // every column already lives contiguously in VRAM at its native bit width.
+  // Reusing them directly avoids duplicating VRAM, transposing rows into
+  // compact_column_buffer_, blocking on cudaDeviceSynchronize(), and striding
+  // 8-bit rows under split_packed_read8.
+  CUDAColumnData* col_data = ColumnView();
+  if (FalcataPlan::Get().orig_split_view && col_data->has_original_column_view()) {
+    col_data->RestoreOriginalColumnView();
+    compact_packed_view_active_ = false;
+    static_packed_view_active_ = false;
+    column_view_reads_full_view_ = false;
+    compact_col_signature_ = 0;
+    col_view_generation_seen_ = col_data->column_view_generation();
+    return;
+  }
   // The whole matrix in the row-major layout is read below only when the compact matrix cannot serve this tree's
   // columns: the row data's matrix, or under colmajor_direct the full view (EnsureFullView there, not here).
 
@@ -906,7 +927,6 @@ void CUDASingleGPUTreeLearner::BuildCompactColumnView() {
   // full_view / row_data for 8-bit non-compact split_packed_read8), every column's split source pointer is
   // independent of this tree's feature sample. Install all columns once and hit O(1) across trees, which
   // also keeps column_view_generation_ stable so TrainDeviceLevels skips its per-tree 48 KB H2D upload!
-  CUDAColumnData* col_data = ColumnView();
   if (FalcataPlan::Get().compact_prefill_dt && PackedSplitReadUsable()) {
     const bool is_4bit = row_data->is_4bit_packed();
     const bool can_static_colmajor = is_4bit && FalcataPlan::Get().colmajor_split &&
@@ -1129,7 +1149,6 @@ void CUDASingleGPUTreeLearner::BuildCompactColumnView() {
       slot_col_in_p_host_[s] = orig_col - p_start;
     }
   }
-
   compact_packed_view_active_ = false;
   // cuda_plan key split_packed_read8 (#613) serves feature-sampled trees: there the per-tree gather of every sampled
   // column costs more than reading each split column strided from the 8-bit rows. A tree that holds every column
