@@ -390,6 +390,11 @@ struct FalcataPlan {
   // categorical/block-only tasks run in a compact block launch, writing disjoint slots in cuda_best_split_info_.
   // Bit-identical to warp_find_mixed_cat:off.
   bool warp_find_mixed_cat = true;   // key: warp_find_mixed_cat
+  // non-quantized fp64 level split finder (LaunchFindBestSplitsForLevelKernel): on pure-numerical datasets without
+  // fp32 gain mode whose thread-level launch saturates the device SMs (total_blocks >= sm_count), run one thread per
+  // (task, leaf) with direction-grouped task order and running SplitGainBoundsF32 pruning instead of the 256-thread
+  // block kernel. Same scan order, tie-break and output expressions: bit-identical.
+  bool find_nonquant_thread = true;  // key: find_nonquant_thread
   // 4-bit compact quantized construct with one thread per packed byte: the two
   // nibbles of a byte index one cell of a joint (lo, hi) shared histogram, so a
   // row costs one shared atomic per byte instead of one per column; each
@@ -684,15 +689,16 @@ struct FalcataPlan {
   // global scratch the kernel staged them in (num_class doubles per thread, six passes). The same max,
   // the same exponentials summed in class order, one division per class: bit-identical.
   bool softmax_registers = true;  // key: softmax_registers
-  // multiclass softmax gradients (CUDAMulticlassSoftmax, num_class <= 32, with softmax_registers and float score_t):
-  // cancellation-free reduced-FP64 evaluation -- exp(s[k] - wmax) for k != kmax with a 512-entry 2^(j/512) table and
-  // fp32 quadratic-tail Horner, one fp32 reciprocal + one double Newton step for 1 / (1 + S_other), and
-  // 1 - p[kmax] = S_other * inv_wsum (eliminating catastrophic cancellation in 1 - p as p -> 1; for S_other < 2^-55,
-  // original wsum == 1.0 exactly; for S_other in [2^-55, ~1e-5] where kmax's margin fails, Dekker FastTwoSum certifies
-  // exact class-order wsum_ord == wsum_orig so only one FP64 division runs). Each output float is settled via integer
-  // rounding only when every double within the proven error bound (including the original double's N * 2^-53 / qmax
-  // cancellation bound on kmax) rounds to the same float; otherwise the row runs the original exact double expression.
-  // Bit-identical.
+  // multiclass softmax gradients (CUDAMulticlassSoftmax, num_class <= 256, float score_t): cancellation-free
+  // reduced-FP64 evaluation (register path for num_class <= 32 when softmax_registers is on, zero-scratch wide path
+  // for 33..256 or when softmax_registers is off; class counts > 256 take the scratch kernel) -- exp(s[k] - wmax)
+  // for k != kmax with a 512-entry 2^(j/512) table and fp32 quadratic-tail Horner, one fp32 reciprocal + one double
+  // Newton step for 1 / (1 + S_other), and 1 - p[kmax] = S_other * inv_wsum (eliminating catastrophic cancellation in
+  // 1 - p as p -> 1; for S_other < 2^-55, original wsum == 1.0 exactly; for S_other in [2^-55, ~1e-5] where kmax's
+  // margin fails, Dekker FastTwoSum certifies exact class-order wsum_ord == wsum_orig so only one FP64 division runs).
+  // Each output float is settled via integer rounding only when every double within the proven error bound (including
+  // the original double's N * 2^-53 / qmax cancellation bound on kmax) rounds to the same float; otherwise the row
+  // runs the original exact double expression. Bit-identical.
   bool softmax_fp64_lean = true;  // key: softmax_fp64_lean
   // binary logloss and Poisson regression gradients (with or without sample and label weights): the response and
   // hessian evaluated with reduced FP64 operations per row (the exponential's tail in fp32, and for binary an fp32

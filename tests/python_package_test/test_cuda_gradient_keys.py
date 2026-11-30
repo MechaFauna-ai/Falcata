@@ -50,6 +50,8 @@ def _model_md5(params, X, y, rounds, *, weight=None, init_score=None):
         ("multiclass", {"num_class": 12}, True, False),
         ("multiclass", {"num_class": 20}, True, False),
         ("multiclass", {"num_class": 40}, True, False),
+        ("multiclass", {"num_class": 40}, False, True),
+        ("multiclass", {"num_class": 64}, True, True),
     ],
 )
 def test_gradient_keys_are_bit_identical_cuda(objective, extra, quantized, weighted):
@@ -128,7 +130,7 @@ def test_wide_weight_binary_training_is_deterministic_cuda(extra):
 
 
 @_REQUIRES_CUDA
-@pytest.mark.parametrize("num_class", [2, 3, 7, 12, 24, 32])
+@pytest.mark.parametrize("num_class", [2, 3, 7, 12, 24, 32, 48])
 @pytest.mark.parametrize("weighted", [False, True])
 def test_softmax_fp64_lean_extreme_confidence_and_ties_cuda(num_class, weighted):
     """Stress softmax_fp64_lean across ties, extreme confidence (1 - p_max << 1e-5 down to < 2^-55),
@@ -164,7 +166,7 @@ def test_softmax_fp64_lean_extreme_confidence_and_ties_cuda(num_class, weighted)
 
 
 @_REQUIRES_CUDA
-@pytest.mark.parametrize("num_class", [2, 8, 9, 16, 17, 32])
+@pytest.mark.parametrize("num_class", [2, 8, 9, 16, 17, 32, 48])
 @pytest.mark.parametrize("weighted", [False, True])
 def test_softmax_fp64_lean_init_score_edge_cases_cuda(num_class, weighted):
     """Exercise every branch of softmax_fp64_lean via explicit init_score matrices on 1-round
@@ -262,3 +264,44 @@ def test_softmax_fp64_lean_init_score_edge_cases_cuda(num_class, weighted):
             {**params, "cuda_plan": f"{base},softmax_fp64_lean:on"}, X, y, rounds=1, weight=w_huge, init_score=init
         )
         assert lean2 == ref2, f"weighted huge num_class={num_class}"
+
+
+@_REQUIRES_CUDA
+@pytest.mark.parametrize(
+    ("mode", "extra"),
+    [
+        ("dense_rev", {}),
+        ("nan_head", {"zero_as_missing": False}),
+        ("zero_missing", {"zero_as_missing": True}),
+        ("bynode_ff", {"feature_fraction": 0.6, "feature_fraction_bynode": 0.6}),
+    ],
+)
+def test_find_nonquant_thread_is_bit_identical_cuda(mode, extra):
+    """Non-quantized fp64 thread-per-task level split finder must be bit-identical to the block kernel
+    across reverse, NaN-as-missing head, zero-as-missing, and feature-fraction / bynode regimes."""
+    # Wide feature count + deep levels ensures total_blocks >= sm_count so FindBestSplitsForLevelThreadKernel fires.
+    rows, cols = 4096, 1024
+    rng = np.random.default_rng(42)
+    X = rng.standard_normal((rows, cols)).astype(np.float32)
+    if mode == "nan_head":
+        X[rng.random(X.shape) < 0.15] = np.nan
+    elif mode == "zero_missing":
+        X[rng.random(X.shape) < 0.35] = 0.0
+    signal = np.nan_to_num(X[:, 0]) + 0.7 * np.nan_to_num(X[:, 1]) - 0.5 * np.nan_to_num(X[:, 2])
+    y = (signal + 0.2 * rng.standard_normal(rows)).astype(np.float32)
+    params = {
+        "device_type": "cuda",
+        "objective": "regression",
+        "quant_mode": "none",
+        "num_leaves": 63,
+        "max_depth": 6,
+        "min_data_in_leaf": 10,
+        "learning_rate": 0.2,
+        "verbosity": -1,
+        "seed": 7,
+        **extra,
+    }
+    base = "auto,nonquant_deterministic:on"
+    ref = _model_md5({**params, "cuda_plan": f"{base},find_nonquant_thread:off"}, X, y, rounds=8)
+    opt = _model_md5({**params, "cuda_plan": f"{base},find_nonquant_thread:on"}, X, y, rounds=8)
+    assert opt == ref, mode
