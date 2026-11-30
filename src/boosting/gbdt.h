@@ -570,7 +570,7 @@ class GBDT : public GBDTBase {
       const bool all_trees = !models_initialized_;
       #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static)
       for (int i = 0; i < static_cast<int>(models_.size()); ++i) {
-        if (all_trees || !models_[i]->HasMaxDepth()) {
+        if (all_trees || !models_[i]->HasShapCache()) {
           models_[i]->RecomputeMaxDepth();
         }
       }
