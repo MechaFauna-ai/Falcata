@@ -72,6 +72,7 @@ bool* FalcataPlan::KeySlot(const std::string& key) {
   if (key == "find_split_small") return &find_split_small;
   if (key == "find_group_direction") return &find_group_direction;
   if (key == "warp_find_mixed_cat") return &warp_find_mixed_cat;
+  if (key == "find_nonquant_thread") return &find_nonquant_thread;
   if (key == "pair_hist") return &pair_hist;
   if (key == "per_pair_rows") return &per_pair_rows;
   if (key == "compact_row_interleave") return &compact_row_interleave;

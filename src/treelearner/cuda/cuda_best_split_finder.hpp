@@ -855,6 +855,15 @@ class CUDABestSplitFinder {
   // the occupancy API's blocks per SM), computed at the first wide launch; a launch whose blocks times four fit
   // runs each wide task on the four warps of one block
   int warp_find_split_block_cap_ = -1;
+  // Minimum thread-kernel blocks (cached SM count) before LaunchFindBestSplitsForLevelKernel selects the
+  // 1-thread-per-(task, leaf) non-quantized kernel over the 256-thread block kernel, plus direction-grouped
+  // task order so warps do not diverge between reverse and na_missing_head/forward scans.
+  int nonquant_thread_min_blocks_ = -1;
+  bool nonquant_has_mixed_direction_ = false;
+  bool nonquant_task_order_all_tasks_ = false;
+  bool nonquant_task_order_used_ = false;
+  std::vector<int> host_nonquant_task_order_;
+  CUDAVector<int> cuda_nonquant_task_order_;
   // the all-tasks launch order (and block-only list in mixed mode) is on the device (a sampled tree overwrites it)
   bool warp_find_order_all_tasks_ = false;
   // cuda_plan key find_group_direction: the narrow tasks have both scan directions (a column with missing values)
