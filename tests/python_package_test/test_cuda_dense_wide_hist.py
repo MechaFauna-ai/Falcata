@@ -165,3 +165,38 @@ def test_dense_wide_hist_96k_engages_diag_cuda():
         out = res.stdout + "\n" + res.stderr
         assert res.returncode == 0, out
         assert ("dense_wide_hist_96k" in out) is expected, out
+
+
+@_REQUIRES_CUDA
+@pytest.mark.parametrize(
+    ("cols", "n_vals", "max_bin", "extra_plan"),
+    [
+        (300, 14, 15, ""),  # PackNibble4 wide partition (> blockDim.x cols)
+        (300, 5, 15, ",pack_radix5:on"),  # PackRadix32<5, 13>
+        (300, 6, 15, ",pack_radix6:on"),  # PackRadix32<6, 12>
+        (300, 7, 15, ",pack_radix7:on"),  # PackRadix32<7, 11>
+        (300, 7, 15, ",pack_bit3:on"),  # PackBit3x32
+        (300, 31, 31, ""),  # PackRaw8 wide partition
+    ],
+)
+def test_wide_partition_row_batch_is_bit_identical_cuda(cols, n_vals, max_bin, extra_plan):
+    """Wide-partition ConstructRowBatch2 must match row_batch:off bit-for-bit across all pack codecs."""
+    rows = 30007
+    rng = np.random.default_rng(19)
+    X = rng.integers(0, n_vals, size=(rows, cols)).astype(np.float32)
+    y = (X[:, 0] - 0.5 * X[:, 1] + 0.3 * rng.normal(size=rows)).astype(np.float32)
+    params = {
+        "device_type": "cuda",
+        "objective": "regression",
+        "num_leaves": 63,
+        "max_depth": 6,
+        "min_data_in_leaf": 10,
+        "learning_rate": 0.1,
+        "max_bin": max_bin,
+        "quant_mode": "fixedpoint",
+        "verbose": -1,
+        "seed": 13,
+    }
+    on = _model_md5({**params, "cuda_plan": f"auto{extra_plan}"}, X, y, 8)
+    off = _model_md5({**params, "cuda_plan": f"auto{extra_plan},row_batch:off"}, X, y, 8)
+    assert on == off

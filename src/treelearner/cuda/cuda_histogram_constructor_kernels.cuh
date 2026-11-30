@@ -1089,7 +1089,7 @@ __device__ __forceinline__ void HistSharedAdd<nq_fixed_t>(nq_fixed_t* dst, const
 
 template <typename HIST_TYPE>
 __device__ __forceinline__ void HistFlushAdd(hist_t* dst, const HIST_TYPE v) {
-  atomicAdd_system(dst, v);
+  atomicAdd(dst, v);
 }
 
 template <>
@@ -1377,18 +1377,20 @@ __device__ __forceinline__ void ConstructHistogramDenseInner(
     float* feature_histogram_ptr = reinterpret_cast<float*>(smaller_leaf_splits->hist_in_leaf) + (partition_hist_start << 1);
     for (unsigned int i = thread_idx; i < num_items_in_partition; i += num_threads_per_block) {
       if (bin_used == nullptr || bin_used[partition_hist_start + (i >> 1)]) {
-        atomicAdd_system(feature_histogram_ptr + i, static_cast<float>(shared_hist[i]));
+        const float v = static_cast<float>(shared_hist[i]);
+        if (v != 0.0f) {
+          atomicAdd(feature_histogram_ptr + i, v);
+        }
       }
     }
   } else {
     hist_t* feature_histogram_ptr = smaller_leaf_splits->hist_in_leaf + (partition_hist_start << 1);
     for (unsigned int i = thread_idx; i < num_items_in_partition; i += num_threads_per_block) {
       if (bin_used == nullptr || bin_used[partition_hist_start + (i >> 1)]) {
-        const HIST_TYPE val = shared_hist[i];
-        if constexpr (kFixedPrescale) {
-          if (val == 0) continue;  // adding zero is a no-op
+        const HIST_TYPE v = shared_hist[i];
+        if (v != static_cast<HIST_TYPE>(0)) {
+          HistFlushAdd<HIST_TYPE>(feature_histogram_ptr + i, v);
         }
-        HistFlushAdd<HIST_TYPE>(feature_histogram_ptr + i, val);
       }
     }
   }
@@ -1744,7 +1746,7 @@ __global__ void CUDAConstructHistogramSparseKernel(
   __syncthreads();
   hist_t* feature_histogram_ptr = smaller_leaf_splits->hist_in_leaf + (partition_hist_start << 1);
   for (unsigned int i = thread_idx; i < num_items_in_partition; i += num_threads_per_block) {
-    atomicAdd_system(feature_histogram_ptr + i, shared_hist[i]);
+    atomicAdd(feature_histogram_ptr + i, shared_hist[i]);
   }
 }
 
@@ -2388,7 +2390,7 @@ __global__ void CUDAConstructHistogramDenseKernel_GlobalMemory(
   __syncthreads();
   hist_t* feature_histogram_ptr = smaller_leaf_splits->hist_in_leaf + (partition_hist_start << 1);
   for (unsigned int i = thread_idx; i < num_items_in_partition; i += num_threads_per_block) {
-    atomicAdd_system(feature_histogram_ptr + i, shared_hist[i]);
+    atomicAdd(feature_histogram_ptr + i, shared_hist[i]);
   }
 }
 
@@ -2452,7 +2454,7 @@ __global__ void CUDAConstructHistogramSparseKernel_GlobalMemory(
   __syncthreads();
   hist_t* feature_histogram_ptr = smaller_leaf_splits->hist_in_leaf + (partition_hist_start << 1);
   for (unsigned int i = thread_idx; i < num_items_in_partition; i += num_threads_per_block) {
-    atomicAdd_system(feature_histogram_ptr + i, shared_hist[i]);
+    atomicAdd(feature_histogram_ptr + i, shared_hist[i]);
   }
 }
 
@@ -2515,17 +2517,17 @@ __device__ __forceinline__ void ConstructDiscretizedHistogramDenseDirectInner(
     if (use1) {
       const uint32_t bin = PACK::ExtractAt(row_base, pack_cursor);
       if (USE_16BIT_HIST) {
-        atomicAdd_system(hist16 + hist_base1 + bin, grad_and_hess);
+        atomicAdd(hist16 + hist_base1 + bin, grad_and_hess);
       } else {
-        atomicAdd_system(hist64 + hist_base1 + bin, (atomic_add_long_t)gh64);
+        atomicAdd(hist64 + hist_base1 + bin, (atomic_add_long_t)gh64);
       }
     }
     if (use2) {
       const uint32_t bin = PACK::ExtractAt(row_base, pack_cursor2);
       if (USE_16BIT_HIST) {
-        atomicAdd_system(hist16 + hist_base2 + bin, grad_and_hess);
+        atomicAdd(hist16 + hist_base2 + bin, grad_and_hess);
       } else {
-        atomicAdd_system(hist64 + hist_base2 + bin, (atomic_add_long_t)gh64);
+        atomicAdd(hist64 + hist_base2 + bin, (atomic_add_long_t)gh64);
       }
     }
     inner_data_index += blockDim.y;
@@ -2549,6 +2551,33 @@ __device__ __forceinline__ void ConstructRowBatch(
   for (int j = 0; j < N; ++j) bins[j] = PACK::ExtractAt(data_ptr + static_cast<size_t>(idx[j]) * row_stride, pack_cursor);
 #pragma unroll
   for (int j = 0; j < N; ++j) atomicAdd_block(shared_hist_ptr + bins[j], g[j]);
+}
+
+template <int N, bool PREFETCH, class PACK, typename BIN_TYPE>
+__device__ __forceinline__ void ConstructRowBatch2(
+    const data_size_t (&idx)[N], const int32_t* cuda_gradients_and_hessians, const BIN_TYPE* data_ptr,
+    const int row_stride, const typename PACK::Cursor& pack_cursor, const typename PACK::Cursor& pack_cursor2,
+    int32_t* shared_hist_ptr, int32_t* shared_hist_ptr2,
+    const data_size_t* next_src = nullptr, const data_size_t next_step = 0, data_size_t* next_idx = nullptr) {
+  int32_t g[N];
+  uint32_t b1[N], b2[N];
+#pragma unroll
+  for (int j = 0; j < N; ++j) g[j] = __ldg(cuda_gradients_and_hessians + idx[j]);
+  if (PREFETCH) {
+#pragma unroll
+    for (int j = 0; j < N; ++j) next_idx[j] = __ldg(next_src + j * next_step);
+  }
+#pragma unroll
+  for (int j = 0; j < N; ++j) {
+    const BIN_TYPE* row_base = data_ptr + static_cast<size_t>(idx[j]) * row_stride;
+    b1[j] = PACK::ExtractAt(row_base, pack_cursor);
+    b2[j] = PACK::ExtractAt(row_base, pack_cursor2);
+  }
+#pragma unroll
+  for (int j = 0; j < N; ++j) {
+    atomicAdd_block(shared_hist_ptr + b1[j], g[j]);
+    atomicAdd_block(shared_hist_ptr2 + b2[j], g[j]);
+  }
 }
 
 template <typename BIN_TYPE, bool USE_16BIT_HIST, class PACK = PackRaw8>
@@ -2670,19 +2699,50 @@ __device__ __forceinline__ void ConstructDiscretizedHistogramDenseInner(
       (column_hist_offsets[use1 ? column_index : column_index2]);
     int32_t* shared_hist_ptr2 = shared_hist_packed +
       (column_hist_offsets[use2 ? column_index2 : column_index]);
-    for (data_size_t i = 0; i < num_iteration_this; ++i) {
-      const data_size_t data_index = data_indices_ref_this_block[inner_data_index];
-      const int32_t grad_and_hess = cuda_gradients_and_hessians[data_index];
-      const BIN_TYPE* row_base = data_ptr + static_cast<size_t>(data_index) * row_stride;
-      if (use1) {
-        const uint32_t bin = PACK::ExtractAt(row_base, pack_cursor);
-        atomicAdd_block(shared_hist_ptr + bin, grad_and_hess);
+    if (row_batch && use1 && use2 && is_feature_used_bytree == nullptr) {
+      // Wide partitions with both columns active: batch 4 rows at a time and prefetch
+      // the next 4 row indices to hide idx -> grad + bin load latency. Same integer atomics: bit-identical.
+      // Gating on is_feature_used_bytree == nullptr avoids intra-warp divergence when feature_fraction < 1
+      // mixes use1&&use2 and single-column threads inside the same warp.
+      const data_size_t by = static_cast<data_size_t>(blockDim.y);
+      data_size_t i = 0;
+      if (i + 4 <= num_iteration_this) {
+        data_size_t idx[4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) idx[j] = __ldg(data_indices_ref_this_block + inner_data_index + j * by);
+        for (; i + 4 <= num_iteration_this; i += 4) {
+          const bool has_next = i + 8 <= num_iteration_this;
+          const data_size_t* next_src = data_indices_ref_this_block + inner_data_index + (has_next ? 4 * by : 0);
+          data_size_t next_idx[4];
+          ConstructRowBatch2<4, true, PACK>(idx, cuda_gradients_and_hessians, data_ptr, row_stride, pack_cursor,
+                                            pack_cursor2, shared_hist_ptr, shared_hist_ptr2,
+                                            next_src, has_next ? by : 0, next_idx);
+#pragma unroll
+          for (int j = 0; j < 4; ++j) idx[j] = next_idx[j];
+          inner_data_index += 4 * by;
+        }
       }
-      if (use2) {
-        const uint32_t bin = PACK::ExtractAt(row_base, pack_cursor2);
-        atomicAdd_block(shared_hist_ptr2 + bin, grad_and_hess);
+      for (; i < num_iteration_this; ++i) {
+        const data_size_t idx[1] = {__ldg(data_indices_ref_this_block + inner_data_index)};
+        ConstructRowBatch2<1, false, PACK>(idx, cuda_gradients_and_hessians, data_ptr, row_stride, pack_cursor,
+                                           pack_cursor2, shared_hist_ptr, shared_hist_ptr2);
+        inner_data_index += by;
       }
-      inner_data_index += blockDim.y;
+    } else {
+      for (data_size_t i = 0; i < num_iteration_this; ++i) {
+        const data_size_t data_index = data_indices_ref_this_block[inner_data_index];
+        const int32_t grad_and_hess = cuda_gradients_and_hessians[data_index];
+        const BIN_TYPE* row_base = data_ptr + static_cast<size_t>(data_index) * row_stride;
+        if (use1) {
+          const uint32_t bin = PACK::ExtractAt(row_base, pack_cursor);
+          atomicAdd_block(shared_hist_ptr + bin, grad_and_hess);
+        }
+        if (use2) {
+          const uint32_t bin = PACK::ExtractAt(row_base, pack_cursor2);
+          atomicAdd_block(shared_hist_ptr2 + bin, grad_and_hess);
+        }
+        inner_data_index += blockDim.y;
+      }
     }
   }
   __syncthreads();
@@ -2693,8 +2753,8 @@ __device__ __forceinline__ void ConstructDiscretizedHistogramDenseInner(
         continue;
       }
       const int32_t packed_grad_hess = shared_hist_packed[i];
-      if (row_batch && packed_grad_hess == 0) continue;  // adding zero is a no-op
-      atomicAdd_system(feature_histogram_ptr + i, packed_grad_hess);
+      if (packed_grad_hess == 0) continue;  // adding zero is a no-op
+      atomicAdd(feature_histogram_ptr + i, packed_grad_hess);
     }
   } else {
     atomic_add_long_t* feature_histogram_ptr = reinterpret_cast<atomic_add_long_t*>(smaller_leaf_splits->hist_in_leaf) + partition_hist_start;
@@ -2703,9 +2763,9 @@ __device__ __forceinline__ void ConstructDiscretizedHistogramDenseInner(
         continue;
       }
       const int32_t packed_grad_hess = shared_hist_packed[i];
-      if (row_batch && packed_grad_hess == 0) continue;  // adding zero is a no-op
+      if (packed_grad_hess == 0) continue;  // adding zero is a no-op
       const int64_t packed_grad_hess_int64 = (static_cast<int64_t>(static_cast<int16_t>(packed_grad_hess >> 16)) << 32) | (static_cast<int64_t>(packed_grad_hess & 0x0000ffff));
-      atomicAdd_system(feature_histogram_ptr + i, (atomic_add_long_t)(packed_grad_hess_int64));
+      atomicAdd(feature_histogram_ptr + i, (atomic_add_long_t)(packed_grad_hess_int64));
     }
   }
 }
@@ -3073,14 +3133,18 @@ __global__ void CUDAConstructDiscretizedHistogramSparseKernel(
     int32_t* feature_histogram_ptr = reinterpret_cast<int32_t*>(smaller_leaf_splits->hist_in_leaf) + partition_hist_start;
     for (unsigned int i = thread_idx; i < num_items_in_partition; i += num_threads_per_block) {
       const int32_t packed_grad_hess = shared_hist_packed[i];
-      atomicAdd_system(feature_histogram_ptr + i, packed_grad_hess);
+      if (packed_grad_hess != 0) {
+        atomicAdd(feature_histogram_ptr + i, packed_grad_hess);
+      }
     }
   } else {
     atomic_add_long_t* feature_histogram_ptr = reinterpret_cast<atomic_add_long_t*>(smaller_leaf_splits->hist_in_leaf) + partition_hist_start;
     for (unsigned int i = thread_idx; i < num_items_in_partition; i += num_threads_per_block) {
       const int32_t packed_grad_hess = shared_hist_packed[i];
-      const int64_t packed_grad_hess_int64 = (static_cast<int64_t>(static_cast<int16_t>(packed_grad_hess >> 16)) << 32) | (static_cast<int64_t>(packed_grad_hess & 0x0000ffff));
-      atomicAdd_system(feature_histogram_ptr + i, (atomic_add_long_t)(packed_grad_hess_int64));
+      if (packed_grad_hess != 0) {
+        const int64_t packed_grad_hess_int64 = (static_cast<int64_t>(static_cast<int16_t>(packed_grad_hess >> 16)) << 32) | (static_cast<int64_t>(packed_grad_hess & 0x0000ffff));
+        atomicAdd(feature_histogram_ptr + i, (atomic_add_long_t)(packed_grad_hess_int64));
+      }
     }
   }
 }
@@ -3140,14 +3204,18 @@ __global__ void CUDAConstructDiscretizedHistogramDenseKernel_GlobalMemory(
     int32_t* feature_histogram_ptr = reinterpret_cast<int32_t*>(smaller_leaf_splits->hist_in_leaf) + partition_hist_start;
     for (unsigned int i = thread_idx; i < num_items_in_partition; i += num_threads_per_block) {
       const int32_t packed_grad_hess = shared_hist_packed[i];
-      atomicAdd_system(feature_histogram_ptr + i, packed_grad_hess);
+      if (packed_grad_hess != 0) {
+        atomicAdd(feature_histogram_ptr + i, packed_grad_hess);
+      }
     }
   } else {
     atomic_add_long_t* feature_histogram_ptr = reinterpret_cast<atomic_add_long_t*>(smaller_leaf_splits->hist_in_leaf) + partition_hist_start;
     for (unsigned int i = thread_idx; i < num_items_in_partition; i += num_threads_per_block) {
       const int32_t packed_grad_hess = shared_hist_packed[i];
-      const int64_t packed_grad_hess_int64 = (static_cast<int64_t>(static_cast<int16_t>(packed_grad_hess >> 16)) << 32) | (static_cast<int64_t>(packed_grad_hess & 0x0000ffff));
-      atomicAdd_system(feature_histogram_ptr + i, (atomic_add_long_t)(packed_grad_hess_int64));
+      if (packed_grad_hess != 0) {
+        const int64_t packed_grad_hess_int64 = (static_cast<int64_t>(static_cast<int16_t>(packed_grad_hess >> 16)) << 32) | (static_cast<int64_t>(packed_grad_hess & 0x0000ffff));
+        atomicAdd(feature_histogram_ptr + i, (atomic_add_long_t)(packed_grad_hess_int64));
+      }
     }
   }
 }
@@ -3211,14 +3279,18 @@ __global__ void CUDAConstructDiscretizedHistogramSparseKernel_GlobalMemory(
     int32_t* feature_histogram_ptr = reinterpret_cast<int32_t*>(smaller_leaf_splits->hist_in_leaf) + partition_hist_start;
     for (unsigned int i = thread_idx; i < num_items_in_partition; i += num_threads_per_block) {
       const int32_t packed_grad_hess = shared_hist_packed[i];
-      atomicAdd_system(feature_histogram_ptr + i, packed_grad_hess);
+      if (packed_grad_hess != 0) {
+        atomicAdd(feature_histogram_ptr + i, packed_grad_hess);
+      }
     }
   } else {
     atomic_add_long_t* feature_histogram_ptr = reinterpret_cast<atomic_add_long_t*>(smaller_leaf_splits->hist_in_leaf) + partition_hist_start;
     for (unsigned int i = thread_idx; i < num_items_in_partition; i += num_threads_per_block) {
       const int32_t packed_grad_hess = shared_hist_packed[i];
-      const int64_t packed_grad_hess_int64 = (static_cast<int64_t>(static_cast<int16_t>(packed_grad_hess >> 16)) << 32) | (static_cast<int64_t>(packed_grad_hess & 0x0000ffff));
-      atomicAdd_system(feature_histogram_ptr + i, (atomic_add_long_t)(packed_grad_hess_int64));
+      if (packed_grad_hess != 0) {
+        const int64_t packed_grad_hess_int64 = (static_cast<int64_t>(static_cast<int16_t>(packed_grad_hess >> 16)) << 32) | (static_cast<int64_t>(packed_grad_hess & 0x0000ffff));
+        atomicAdd(feature_histogram_ptr + i, (atomic_add_long_t)(packed_grad_hess_int64));
+      }
     }
   }
 }
