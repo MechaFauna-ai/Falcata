@@ -7,7 +7,9 @@
 
 #include <Falcata/bin.h>
 
+#include <cmath>
 #include <cstring>
+#include <limits>
 #include <new>
 #include <vector>
 
@@ -69,4 +71,78 @@ TEST(BinMapperSerialize, DefaultConstructedRoundTrips) {
   // the distributed loader also serializes a default BinMapper for a feature past the sampled columns
   DirtyBinMapper dirty;
   ExpectRoundTrip(*dirty.mapper);
+}
+
+// Verify TryCountSmallIntDistinct and 32-bit float RadixSortNonZero fast paths
+// produce exact bit-identical BinMappers across edge cases (neg+pos with zero_cnt==0,
+// boundaries -32768/65535, NaNs with use_missing/zero_as_missing, and fallback).
+TEST(BinMapperSerialize, FastFindBinPathsEdgeCases) {
+  auto serialized = [](const BinMapper& m) {
+    std::vector<char> buf(m.SizesInByte());
+    m.CopyTo(buf.data());
+    return buf;
+  };
+  const double qnan = std::numeric_limits<double>::quiet_NaN();
+  // 1. Small-int counting path: neg+pos with zero_cnt == 0 and boundaries -32768 / 65535
+  {
+    std::vector<double> vals;
+    vals.reserve(1024);
+    for (int i = 0; i < 512; ++i) {
+      vals.push_back(static_cast<double>(-32768 + (i % 100)));
+      vals.push_back(static_cast<double>(65535 - (i % 100)));
+    }
+    BinMapper fast;
+    fast.FindBin(vals.data(), static_cast<int>(vals.size()), vals.size(), 64, 3, 1, false,
+                 BinType::NumericalBin, true, false, {});
+    EXPECT_FALSE(fast.is_trivial());
+    EXPECT_EQ(fast.ValueToBin(-32768.0), 0u);
+    EXPECT_EQ(fast.ValueToBin(65535.0), static_cast<uint32_t>(fast.num_bin() - 1));
+    ExpectRoundTrip(fast);
+
+    // Trigger abort mid-scan (fallback to radix sort) and verify subsequent small-int call
+    // sees a cleanly reset thread-local histogram.
+    std::vector<double> mixed = vals;
+    mixed.back() = 70000.5;
+    BinMapper fallback;
+    fallback.FindBin(mixed.data(), static_cast<int>(mixed.size()), mixed.size(), 64, 3, 1, false,
+                     BinType::NumericalBin, true, false, {});
+    EXPECT_EQ(fallback.ValueToBin(70000.5), static_cast<uint32_t>(fallback.num_bin() - 1));
+
+    BinMapper fast_again;
+    fast_again.FindBin(vals.data(), static_cast<int>(vals.size()), vals.size(), 64, 3, 1, false,
+                       BinType::NumericalBin, true, false, {});
+    EXPECT_EQ(serialized(fast), serialized(fast_again));
+  }
+  // 2. Small-int counting path with NaNs across missing modes
+  {
+    std::vector<double> vals(1000);
+    for (int i = 0; i < 1000; ++i) {
+      vals[i] = (i % 17 == 0) ? qnan : static_cast<double>((i % 9) + 1);
+    }
+    for (const bool use_missing : {true, false}) {
+      for (const bool zero_as_missing : {false, true}) {
+        BinMapper m;
+        m.FindBin(vals.data(), static_cast<int>(vals.size()), 1200, 32, 3, 1, false,
+                  BinType::NumericalBin, use_missing, zero_as_missing, {});
+        ExpectRoundTrip(m);
+      }
+    }
+  }
+  // 3. Float32 radix path vs float64 radix path (values exceeding float32 precision)
+  {
+    std::vector<double> f32_vals(1000);
+    std::vector<double> f64_vals(1000);
+    for (int i = 0; i < 1000; ++i) {
+      const float f = static_cast<float>((i - 500) * 0.25f + (i >= 500 ? 0.125f : -0.125f));
+      f32_vals[i] = static_cast<double>(f);
+      f64_vals[i] = static_cast<double>(f) + 1e-12 * static_cast<double>(i % 7);
+    }
+    BinMapper m32, m64;
+    m32.FindBin(f32_vals.data(), static_cast<int>(f32_vals.size()), 1100, 64, 3, 1, false,
+                BinType::NumericalBin, true, false, {});
+    m64.FindBin(f64_vals.data(), static_cast<int>(f64_vals.size()), 1100, 64, 3, 1, false,
+                BinType::NumericalBin, true, false, {});
+    ExpectRoundTrip(m32);
+    ExpectRoundTrip(m64);
+  }
 }
