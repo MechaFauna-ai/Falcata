@@ -4775,13 +4775,15 @@ __global__ void __launch_bounds__(512) FixSubtractUsedFeaturesBatchedKernel(
   const int num_total_bin,
   const CUDAHybridPairDescriptor* pair_descs,
   hist_t* num_bit_change_buffer,
-  const CUDADeviceLevelState* dls);
+  const CUDADeviceLevelState* dls,
+  const CUDADeviceTreeGraphParams* graph_params = nullptr);
 
 __global__ void __launch_bounds__(512) FixOnlyUsedFeaturesBatchedKernel(
   const uint32_t* used_feature_info,
   const int num_used_features,
   const CUDAHybridPairDescriptor* pair_descs,
-  const CUDADeviceLevelState* dls);
+  const CUDADeviceLevelState* dls,
+  const CUDADeviceTreeGraphParams* graph_params = nullptr);
 
 __global__ void ConvertFixedHistBatchedKernel(
   const CUDAHybridPairDescriptor* pair_descs,
@@ -5212,6 +5214,9 @@ void CUDAHistogramConstructor::LaunchConstructHistogramBatchedQuantInner0(
             launch_grid_dim = dim3(pair_grid_dim.x, static_cast<unsigned int>(total), 1);
           }
         }
+        // a whole-row block does the work of grid_dim.x partition blocks and zeroes / flushes all their joint
+        // tables, so its per_pair_rows rows-per-thread floor scales by the partitions it covers to keep the same
+        // share of fixed per-block cost (a larger floor only lowers the formula, so the launched grid still bounds it)
         auto make_pj_args = [&](const uint8_t* data_ptr) -> PairJointLaunchArgs {
           return PairJointLaunchArgs{
             pair_descs,
@@ -5236,6 +5241,7 @@ void CUDAHistogramConstructor::LaunchConstructHistogramBatchedQuantInner0(
             compact_pair_marginal_descs_.RawDataReadOnly(),
             compact_pair_num_marginals_,
             static_cast<const CUDADeviceLevelState*>(nullptr),
+            static_cast<const CUDADeviceTreeGraphParams*>(nullptr),
           };
         };
         // cuda_plan key pair_code5: gathering whole-row blocks read this tree's code view (written by the fused fill
@@ -5278,65 +5284,82 @@ void CUDAHistogramConstructor::LaunchConstructHistogramBatchedQuantInner0(
               PairJointBatchedKernel(all_rows), launch_grid_dim, pair_block_dim, pair_smem_bytes, cuda_stream_,
               make_pj_args(NibbleViewData()));
         }
-      } else if (compact_is_4bit_) {
-        DiagConstructKernel(FalcataPlan::Get().row_batch ? "row_batch" : "unbatched");
-#define FALCATA_LAUNCH_BATCHED_COMPACT_QUANT(PACKT) \
-        for (const DenseLaunchChunk& dense_chunk : dense_chunks) \
-        (dense_dls != nullptr ? CUDAConstructDiscretizedHistogramDenseBatchedKernel<BIN_TYPE, QHIST, PACKT, true> : \
-                                CUDAConstructDiscretizedHistogramDenseBatchedKernel<BIN_TYPE, QHIST, PACKT, false>) \
-          <<<dense_chunk.grid, block_dim, 0, cuda_stream_>>>( \
-          pair_descs + dense_chunk.pair_base, \
-          reinterpret_cast<const int32_t*>(cuda_gradients_), \
-          reinterpret_cast<const BIN_TYPE*>(NibbleViewData()), \
-          compact_column_hist_offsets_.RawData(), \
-          cuda_row_data_->cuda_partition_hist_offsets(), \
-          compact_feature_partition_column_index_offsets_.RawData(), \
-          compact_packed_partition_byte_offsets_.RawData(), \
-          num_data_, \
-          nullptr, \
-          nullptr, \
-          static_cast<data_size_t>(min_data_in_leaf_), \
-          min_sum_hessian_in_leaf_, \
-          FalcataPlan::Get().row_batch, \
-          dense_min_rows_per_thread, dense_chunk.prefix, dense_dls)
-        switch (compact_codec_) {
-          case PackCodecId::kBit3x32:
-            FALCATA_LAUNCH_BATCHED_COMPACT_QUANT(PackBit3x32);
-            break;
-          case PackCodecId::kRadix5x32:
-            FALCATA_LAUNCH_BATCHED_COMPACT_QUANT(PackRadix5x32);
-            break;
-          case PackCodecId::kRadix6x32:
-            FALCATA_LAUNCH_BATCHED_COMPACT_QUANT(PackRadix6x32);
-            break;
-          case PackCodecId::kRadix7x32:
-            FALCATA_LAUNCH_BATCHED_COMPACT_QUANT(PackRadix7x32);
-            break;
-          default:
-            FALCATA_LAUNCH_BATCHED_COMPACT_QUANT(PackNibble4);
-            break;
-        }
-#undef FALCATA_LAUNCH_BATCHED_COMPACT_QUANT
       } else {
-        DiagConstructKernel(FalcataPlan::Get().row_batch ? "row_batch" : "unbatched");
-        for (const DenseLaunchChunk& dense_chunk : dense_chunks) {
-        (dense_dls != nullptr ? CUDAConstructDiscretizedHistogramDenseBatchedKernel<BIN_TYPE, QHIST, PackRaw8, true> :
-                                 CUDAConstructDiscretizedHistogramDenseBatchedKernel<BIN_TYPE, QHIST, PackRaw8, false>)
-          <<<dense_chunk.grid, block_dim, 0, cuda_stream_>>>(
-          pair_descs + dense_chunk.pair_base,
-          reinterpret_cast<const int32_t*>(cuda_gradients_),
-          reinterpret_cast<const BIN_TYPE*>(NibbleViewData()),
-          compact_column_hist_offsets_.RawData(),
-          cuda_row_data_->cuda_partition_hist_offsets(),
-          compact_feature_partition_column_index_offsets_.RawData(),
-          nullptr,
-          num_data_,
-          nullptr,
-          nullptr,
-          static_cast<data_size_t>(min_data_in_leaf_),
-          min_sum_hessian_in_leaf_,
-          FalcataPlan::Get().row_batch,
-          dense_min_rows_per_thread, dense_chunk.prefix, dense_dls);
+        dim3 launch_block_dim = block_dim;
+        if (dense_dls != nullptr) {
+          if (device_tree_graph_params_ != nullptr) {
+            int bx = 0;
+            int by = 0;
+            BucketDenseCompactBlockDim(num_grad_quant_bins_, &bx, &by);
+            launch_block_dim = dim3(bx, by);
+          }
+          // Match the block shape DeviceLevelPairsKernel mapped via DeviceLevelConstructShape.
+          CUDADeviceLevelConstructShape shape;
+          DeviceLevelConstructShape(&shape);
+          CHECK_EQ(shape.pair_mode, 0);
+          CHECK_EQ(shape.block_x, static_cast<int>(launch_block_dim.x));
+          CHECK_EQ(shape.block_y, static_cast<int>(launch_block_dim.y));
+        }
+        if (compact_is_4bit_) {
+          DiagConstructKernel(FalcataPlan::Get().row_batch ? "row_batch" : "unbatched");
+#define FALCATA_LAUNCH_BATCHED_COMPACT_QUANT(PACKT) \
+          for (const DenseLaunchChunk& dense_chunk : dense_chunks) \
+          (dense_dls != nullptr ? CUDAConstructDiscretizedHistogramDenseBatchedKernel<BIN_TYPE, QHIST, PACKT, true> : \
+                                  CUDAConstructDiscretizedHistogramDenseBatchedKernel<BIN_TYPE, QHIST, PACKT, false>) \
+            <<<dense_chunk.grid, launch_block_dim, 0, cuda_stream_>>>( \
+            pair_descs + dense_chunk.pair_base, \
+            reinterpret_cast<const int32_t*>(cuda_gradients_), \
+            reinterpret_cast<const BIN_TYPE*>(NibbleViewData()), \
+            compact_column_hist_offsets_.RawData(), \
+            cuda_row_data_->cuda_partition_hist_offsets(), \
+            compact_feature_partition_column_index_offsets_.RawData(), \
+            compact_packed_partition_byte_offsets_.RawData(), \
+            num_data_, \
+            nullptr, \
+            nullptr, \
+            static_cast<data_size_t>(min_data_in_leaf_), \
+            min_sum_hessian_in_leaf_, \
+            FalcataPlan::Get().row_batch, \
+            dense_min_rows_per_thread, dense_chunk.prefix, dense_dls)
+          switch (compact_codec_) {
+            case PackCodecId::kBit3x32:
+              FALCATA_LAUNCH_BATCHED_COMPACT_QUANT(PackBit3x32);
+              break;
+            case PackCodecId::kRadix5x32:
+              FALCATA_LAUNCH_BATCHED_COMPACT_QUANT(PackRadix5x32);
+              break;
+            case PackCodecId::kRadix6x32:
+              FALCATA_LAUNCH_BATCHED_COMPACT_QUANT(PackRadix6x32);
+              break;
+            case PackCodecId::kRadix7x32:
+              FALCATA_LAUNCH_BATCHED_COMPACT_QUANT(PackRadix7x32);
+              break;
+            default:
+              FALCATA_LAUNCH_BATCHED_COMPACT_QUANT(PackNibble4);
+              break;
+          }
+#undef FALCATA_LAUNCH_BATCHED_COMPACT_QUANT
+        } else {
+          DiagConstructKernel(FalcataPlan::Get().row_batch ? "row_batch" : "unbatched");
+          for (const DenseLaunchChunk& dense_chunk : dense_chunks) {
+          (dense_dls != nullptr ? CUDAConstructDiscretizedHistogramDenseBatchedKernel<BIN_TYPE, QHIST, PackRaw8, true> :
+                                   CUDAConstructDiscretizedHistogramDenseBatchedKernel<BIN_TYPE, QHIST, PackRaw8, false>)
+            <<<dense_chunk.grid, launch_block_dim, 0, cuda_stream_>>>(
+            pair_descs + dense_chunk.pair_base,
+            reinterpret_cast<const int32_t*>(cuda_gradients_),
+            reinterpret_cast<const BIN_TYPE*>(NibbleViewData()),
+            compact_column_hist_offsets_.RawData(),
+            cuda_row_data_->cuda_partition_hist_offsets(),
+            compact_feature_partition_column_index_offsets_.RawData(),
+            nullptr,
+            num_data_,
+            nullptr,
+            nullptr,
+            static_cast<data_size_t>(min_data_in_leaf_),
+            min_sum_hessian_in_leaf_,
+            FalcataPlan::Get().row_batch,
+            dense_min_rows_per_thread, dense_chunk.prefix, dense_dls);
+          }
         }
       }
       } else {
@@ -5400,8 +5423,25 @@ void CUDAHistogramConstructor::LaunchConstructHistogramBatchedQuantInner0(
       const size_t dyn_smem = QuantDenseDynSmem(reinterpret_cast<const void*>(kernel));
       if (use_compact_view_) {
         if constexpr (std::is_same_v<BIN_TYPE, uint8_t>) {
+          // cuda_plan key device_graph_indirect: as the static-table compact launches in launch_dense_quant, a device
+          // level takes the bucketed block shape DeviceLevelConstructShape mapped (the pairs kernel's block map and the
+          // graph key hold that shape, not this tree's exact column count)
+          dim3 launch_block_dim = block_dim;
+          if (dense_dls != nullptr) {
+            if (device_tree_graph_params_ != nullptr) {
+              int bx = 0;
+              int by = 0;
+              BucketDenseCompactBlockDim(num_grad_quant_bins_, &bx, &by);
+              launch_block_dim = dim3(bx, by);
+            }
+            CUDADeviceLevelConstructShape shape;
+            DeviceLevelConstructShape(&shape);
+            CHECK_EQ(shape.pair_mode, 0);
+            CHECK_EQ(shape.block_x, static_cast<int>(launch_block_dim.x));
+            CHECK_EQ(shape.block_y, static_cast<int>(launch_block_dim.y));
+          }
           for (const DenseLaunchChunk& dense_chunk : dense_chunks) {
-            kernel<<<dense_chunk.grid, block_dim, dyn_smem, cuda_stream_>>>(
+            kernel<<<dense_chunk.grid, launch_block_dim, dyn_smem, cuda_stream_>>>(
               pair_descs + dense_chunk.pair_base,
               reinterpret_cast<const int32_t*>(cuda_gradients_),
               reinterpret_cast<const BIN_TYPE*>(NibbleViewData()),
@@ -5476,6 +5516,10 @@ void CUDAHistogramConstructor::LaunchConstructHistogramBatchedKernelInner0(
   dim3 block_dim(block_dim_x, block_dim_y);
   const CUDADeviceLevelState* nq_dls = device_level_state_;
   if (nq_dls != nullptr) {
+    if (use_compact_view_ && device_tree_graph_params_ != nullptr) {
+      BucketDenseCompactBlockDim(0, &block_dim_x, &block_dim_y);
+      block_dim = dim3(block_dim_x, block_dim_y);
+    }
     CUDADeviceLevelConstructShape shape;
     DeviceLevelConstructShape(&shape);
     CHECK_EQ(shape.pair_mode, 0);

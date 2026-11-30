@@ -517,12 +517,86 @@ class CUDABestSplitFinder {
   /*! \brief cuda_plan key device_levels: the device level state the level find and sync launches read while the
    *  learner enqueues a device-driven level's search (nullptr otherwise) */
   void SetDeviceLevelState(const CUDADeviceLevelState* dls) { device_level_state_ = dls; }
+  /*! \brief cuda_plan key device_graph_indirect: per-tree runtime params in device memory (nullptr: direct args) */
+  void SetDeviceTreeGraphParams(const CUDADeviceTreeGraphParams* params) { device_tree_graph_params_ = params; }
+  /*! \brief cuda_plan key device_graph_indirect: true when split-finder task counts or ridge can churn per tree */
+  bool UseDeviceGraphIndirect(const bool compact_indirect = false) const {
+    if (!FalcataPlan::Get().device_graph_indirect) {
+      return false;
+    }
+    if (hessian_ridge_quanta_ > 0.0) {
+      return true;
+    }
+    const bool compact_tasks = num_used_tasks_ > 0 && num_used_tasks_ < num_tasks_;
+    if (!compact_tasks || !(warp_find_order_used_ || num_tasks_ != num_features_)) {
+      return false;
+    }
+    // Narrow non-compact datasets (e.g. 54-feature covtype) saturate a small number of cached graphs after
+    // warmup; only indirect when the compact view is indirected or the feature/task space is wide enough to churn.
+    return compact_indirect || num_features_ >= 128 || num_tasks_ >= 128;
+  }
+  /*! \brief cuda_plan key device_graph_indirect: populate finder-side per-tree runtime params before upload */
+  void FillDeviceTreeGraphParams(CUDADeviceTreeGraphParams* params);
+  /*! \brief whether LaunchFindBestSplitsDiscretizedForLevelKernel launches the warp kernel family this tree */
+  bool WarpLevelFindLaunches() const {
+    return use_quantized_grad_ && WarpFindDiscretizedActive() && num_used_tasks_ > 0;
+  }
+  /*! \brief narrow / wide task counts of this tree's warp level finder launch (BeforeTrain's warp order): 0 / 0
+   *  where no warp kernel launches. The wide count is the order's own (cuda_plan key warp_find_mixed: block-only
+   *  tasks are not warp tasks and must not be derived as "used minus narrow") */
+  void ComputeWarpFindCounts(int* num_narrow, int* num_wide) const {
+    const bool use_warp = WarpLevelFindLaunches();
+    *num_narrow = use_warp ? warp_find_num_narrow_used_ : 0;
+    *num_wide = use_warp ? warp_find_num_wide_used_ : 0;
+  }
+  /*! \brief cuda_plan key warp_find_mixed: this tree's block-only tasks where
+   *  LaunchFindBestSplitsDiscretizedForLevelKernel launches the block kernel over them beside the warp launch
+   *  (run_block_mixed), else 0: without a warp launch the block kernel takes every used task in one launch */
+  int MixedBlockOnlyTasks() const {
+    return WarpLevelFindLaunches() ? num_block_only_used_ : 0;
+  }
+  /*! \brief cuda_plan key device_graph_indirect: coarse bucket for warp-finder per-side units */
+  static void BucketWarpUnits(const int units, const int max_units, int* bucket, int* min_in_bucket) {
+    if (units <= 0) {
+      *bucket = 0;
+      *min_in_bucket = 0;
+      return;
+    }
+    int lo = 1;
+    int step = 16;
+    if (units <= 64) {
+      step = 16;
+      lo = ((units - 1) / step) * step + 1;
+    } else if (units <= 256) {
+      step = 32;
+      lo = 64 + ((units - 65) / step) * step + 1;
+    } else if (units <= 1024) {
+      step = 64;
+      lo = 256 + ((units - 257) / step) * step + 1;
+    } else {
+      step = 128;
+      lo = 1024 + ((units - 1025) / step) * step + 1;
+    }
+    int hi = lo + step - 1;
+    if (max_units > 0 && hi > max_units) {
+      hi = max_units;
+    }
+    *bucket = hi;
+    *min_in_bucket = lo;
+  }
+  /*! \brief cuda_plan key device_graph_indirect: coarse bucket for block-finder grid_x */
+  static int BucketBlockTasks(const int used_tasks, const int max_tasks) {
+    if (used_tasks <= 0) return 0;
+    const int step = used_tasks <= 128 ? 32 : (used_tasks <= 512 ? 64 : (used_tasks <= 2048 ? 128 : 256));
+    const int rounded = ((used_tasks + step - 1) / step) * step;
+    return std::min(max_tasks, rounded);
+  }
   /*! \brief cuda_plan key device_levels: the next level's select runs in the last block of the level sync launched
    *  while this is set (the used-task sync only; LastSyncRanSelect tells whether it did) */
   void SetDeviceLevelSelect(const CUDADeviceLevelConfig* cfg) { device_level_select_cfg_ = cfg; }
   bool LastSyncRanSelect() const { return last_sync_ran_select_; }
   /*! \brief cuda_plan key device_level_graph: the pointers and per-tree task layout a captured level search bakes in */
-  void DeviceLevelGraphKey(std::vector<const void*>* key) const {
+  void DeviceLevelGraphKey(std::vector<const void*>* key, const bool compact_indirect = false) const {
     const bool compact_tasks = num_used_tasks_ > 0 && num_used_tasks_ < num_tasks_;
     key->push_back(compact_tasks ?
       static_cast<const void*>(cuda_used_task_indices_.RawDataReadOnly()) : nullptr);
@@ -531,6 +605,63 @@ class CUDABestSplitFinder {
     key->push_back(static_cast<const void*>(cuda_best_split_info_.RawDataReadOnly()));
     key->push_back(static_cast<const void*>(cuda_cat_threshold_feature_.RawDataReadOnly()));
     key->push_back(static_cast<const void*>(cuda_cat_threshold_real_feature_.RawDataReadOnly()));
+    if (UseDeviceGraphIndirect(compact_indirect)) {
+      // cuda_plan key device_graph_indirect: exact num_used_tasks_, warp_find_num_narrow_used_,
+      // warp_find_num_wide_used_ and hessian_ridge_quanta_ are read from CUDADeviceTreeGraphParams;
+      // only the mode flags, buffer pointers, and coarse grid buckets remain in the graph key.
+      key->push_back(reinterpret_cast<const void*>(static_cast<uintptr_t>(1)));  // the indirect layout of this key
+      const int task_mode = num_used_tasks_ == 0 ? 0 : (compact_tasks ? 1 : 2);
+      key->push_back(reinterpret_cast<const void*>(static_cast<uintptr_t>(task_mode)));
+      key->push_back(reinterpret_cast<const void*>(static_cast<uintptr_t>(warp_find_order_used_ ? 1 : 0)));
+      key->push_back(static_cast<const void*>(warp_find_order_used_ ?
+        cuda_warp_find_order_.RawDataReadOnly() : nullptr));
+      key->push_back(reinterpret_cast<const void*>(static_cast<intptr_t>(
+        FalcataFP32GainEnabled() ? warp_find_split_block_cap_fp32_ : warp_find_split_block_cap_)));
+      key->push_back(reinterpret_cast<const void*>(static_cast<intptr_t>(warp_find_narrow_mixed_direction_ ? 1 : 0)));
+      const bool use_warp = use_quantized_grad_ && WarpFindDiscretizedActive();
+      int wide_flag = 0;
+      int bucket_narrow_units = 0;
+      int bucket_wide = 0;
+      int bucket_block_tasks = 0;
+      if (num_used_tasks_ > 0) {
+        if (use_warp) {
+          int num_narrow = 0;
+          int num_wide = 0;
+          ComputeWarpFindCounts(&num_narrow, &num_wide);
+          wide_flag = num_wide > 0 ? 1 : 0;
+          int min_nu = 0;
+          int min_w = 0;
+          BucketWarpUnits((num_narrow + 7) / 8, (num_tasks_ + 15) / 8, &bucket_narrow_units, &min_nu);
+          BucketWarpUnits(num_wide, num_tasks_, &bucket_wide, &min_w);
+        } else if (compact_tasks && LevelNodeTaskLists() == nullptr) {
+          bucket_block_tasks = BucketBlockTasks(num_used_tasks_, num_tasks_);
+        }
+      }
+      key->push_back(reinterpret_cast<const void*>(static_cast<intptr_t>(wide_flag)));
+      key->push_back(reinterpret_cast<const void*>(static_cast<intptr_t>(bucket_narrow_units)));
+      key->push_back(reinterpret_cast<const void*>(static_cast<intptr_t>(bucket_wide)));
+      key->push_back(reinterpret_cast<const void*>(static_cast<intptr_t>(bucket_block_tasks)));
+      // cuda_plan key warp_find_mixed: the block kernel's launch over this tree's block-only tasks beside the warp
+      // launch. Their count follows the feature sample, so (like the task counts above) the key holds its bucket, the
+      // launch's grid, and the kernel reads the exact count from the graph params; 0 (no such launch) is its own
+      // bucket, so a tree with the launch never shares a graph with a tree without it. The list is taken by pointer
+      // (its contents are rewritten per tree).
+      key->push_back(reinterpret_cast<const void*>(static_cast<uintptr_t>(
+        (warp_find_eligible_ ? 1u : 0u) | (warp_find_has_block_tasks_ ? 2u : 0u) | (use_warp ? 4u : 0u) |
+        (FalcataFP32GainEnabled() ? 8u : 0u))));
+      key->push_back(reinterpret_cast<const void*>(static_cast<uintptr_t>(
+        BucketBlockTasks(MixedBlockOnlyTasks(), warp_find_num_block_tasks_))));
+      key->push_back(static_cast<const void*>(cuda_block_only_task_indices_.RawDataReadOnly()));
+      key->push_back(reinterpret_cast<const void*>(static_cast<intptr_t>(level_node_max_tasks_)));
+      // cuda_plan key device_bynode_masks: the device-drawn table, lists and grid the level finders capture
+      key->push_back(static_cast<const void*>(device_node_table_));
+      key->push_back(static_cast<const void*>(device_node_tasks_));
+      key->push_back(reinterpret_cast<const void*>(static_cast<intptr_t>(device_node_max_tasks_)));
+      // cuda_plan key final_level_sub_in_find: whether the final searched level runs SUBTRACT_ON_FLY in WarpFindBest
+      key->push_back(reinterpret_cast<const void*>(static_cast<intptr_t>(FinalLevelSubInFindActive() ? 1 : 0)));
+      return;
+    }
+    key->push_back(nullptr);  // the exact layout of this key
     // GOSS changes the ridge after its unbagged warmup; kernel arguments are captured by value.
     uint64_t ridge_bits = 0;
     std::memcpy(&ridge_bits, &hessian_ridge_quanta_, sizeof(ridge_bits));
@@ -700,7 +831,8 @@ class CUDABestSplitFinder {
   void LaunchFindBestSplitsDiscretizedForLevelKernelInner(dim3 grid_dim, const int* task_indices,
                                                           const int* node_tasks,
                                                           const CUDAHybridPairDescriptor* pair_descs,
-                                                          const score_t* grad_scale, const score_t* hess_scale);
+                                                          const score_t* grad_scale, const score_t* hess_scale,
+                                                          bool block_only_list);
 
   template <bool USE_RAND, bool USE_L1, bool USE_SMOOTHING, typename GAIN_T>
   void LaunchFindBestSplitsDiscretizedForLeafKernelInner3(LaunchFindBestSplitsDiscretizedForLeafKernel_PARAMS);
@@ -776,6 +908,8 @@ class CUDABestSplitFinder {
   bool leaf_mirror_requested_ = false;
   /*! \brief cuda_plan key device_levels: see SetDeviceLevelState */
   const CUDADeviceLevelState* device_level_state_ = nullptr;
+  /*! \brief cuda_plan key device_graph_indirect: see SetDeviceTreeGraphParams */
+  const CUDADeviceTreeGraphParams* device_tree_graph_params_ = nullptr;
   /*! \brief cuda_plan key device_levels: see SetDeviceLevelSelect */
   const CUDADeviceLevelConfig* device_level_select_cfg_ = nullptr;
   bool last_sync_ran_select_ = false;

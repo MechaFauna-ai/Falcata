@@ -626,14 +626,15 @@ __device__ __forceinline__ void ConstructDiscretizedHistogramPairJointCode5WordI
   const PairJointBlockPrefix block_prefix, \
   const PairJointMarginalDesc* marginal_descs, \
   const int num_marginals, \
-  const CUDADeviceLevelState* dls
+  const CUDADeviceLevelState* dls, \
+  const CUDADeviceTreeGraphParams* graph_params
 
 #define FALCATA_PAIR_JOINT_BATCHED_ARGS \
   pair_descs, cuda_gradients_and_hessians, data, column_meta, num_compact_columns, column_hist_offsets_full, \
   feature_partition_column_index_offsets, packed_partition_byte_offsets, num_data, min_data_in_leaf, \
   min_sum_hessian_in_leaf, per_pair_min_grid_dim_y, min_rows_per_thread, saturation_floor_total, \
   num_grad_quant_bins, whole_row_partitions, whole_row_joint, level_min_rows_per_thread, block_prefix, \
-  marginal_descs, num_marginals, dls
+  marginal_descs, num_marginals, dls, graph_params
 
 template <bool ALL_ROWS, int BATCH, bool CODE5 = false, bool WORDS = false, bool FLAT = false, int EPILOGUE_MODE = 0,
           int CODE_BITS = 5>  // NOLINT(whitespace/indent_namespace)
@@ -714,6 +715,14 @@ __device__ __forceinline__ void PairJointBatchedBody(FALCATA_PAIR_JOINT_BATCHED_
     if (total == 0) {
       return;
     }
+    const int eff_num_compact_columns = graph_params != nullptr ? graph_params->num_compact_columns : num_compact_columns;
+    const int eff_per_pair_min_grid = graph_params != nullptr ? graph_params->per_pair_min_grid : per_pair_min_grid_dim_y;
+    const int eff_per_pair_min_rows = graph_params != nullptr ? graph_params->per_pair_min_rows : min_rows_per_thread;
+    const int eff_num_grad_quant_bins = graph_params != nullptr ? graph_params->num_grad_quant_bins : num_grad_quant_bins;
+    const int eff_whole_row_partitions = graph_params != nullptr ? graph_params->whole_row_partitions : whole_row_partitions;
+    const uint32_t eff_whole_row_joint = graph_params != nullptr ? graph_params->whole_row_joint : whole_row_joint;
+    // (cuda_plan key pair_code5_flat_table: the marginal table is rewritten in place every tree, its length with it)
+    const int eff_num_marginals = graph_params != nullptr ? graph_params->num_pair_marginals : num_marginals;
     const data_size_t level_min_rows = dls->construct_min_rows;
     const bool direct = total <= static_cast<int>(gridDim.y);
     __shared__ int s_block_row;
@@ -736,11 +745,11 @@ __device__ __forceinline__ void PairJointBatchedBody(FALCATA_PAIR_JOINT_BATCHED_
       }
       const int pair = DeviceLevelBlockPair(dls, vb);
       PairJointBatchedBlock<ALL_ROWS, BATCH, CODE5, WORDS, FLAT, EPILOGUE_MODE, CODE_BITS>(
-        pair_descs, cuda_gradients_and_hessians, data, column_meta, num_compact_columns, column_hist_offsets_full,
+        pair_descs, cuda_gradients_and_hessians, data, column_meta, eff_num_compact_columns, column_hist_offsets_full,
         feature_partition_column_index_offsets, packed_partition_byte_offsets, num_data, min_data_in_leaf,
-        min_sum_hessian_in_leaf, per_pair_min_grid_dim_y, min_rows_per_thread, saturation_floor_total,
-        num_grad_quant_bins, whole_row_partitions, whole_row_joint, level_min_rows, block_prefix,
-        marginal_descs, num_marginals, dls, shared_joint,
+        min_sum_hessian_in_leaf, eff_per_pair_min_grid, eff_per_pair_min_rows, saturation_floor_total,
+        eff_num_grad_quant_bins, eff_whole_row_partitions, eff_whole_row_joint, level_min_rows, block_prefix,
+        marginal_descs, eff_num_marginals, dls, graph_params, shared_joint,
         static_cast<unsigned int>(pair), vb - dls->construct_block_start[pair], dls->construct_grid_y,
         dls->live_pairs);
       if (direct) {
@@ -1147,7 +1156,7 @@ void LaunchPairJointKernel(const PairJointKernelFn kernel, const dim3 grid, cons
       a.column_hist_offsets_full, a.feature_partition_column_index_offsets, a.packed_partition_byte_offsets,
       a.num_data, a.min_data_in_leaf, a.min_sum_hessian_in_leaf, a.per_pair_min_grid_dim_y, a.min_rows_per_thread,
       a.saturation_floor_total, a.num_grad_quant_bins, a.whole_row_partitions, a.whole_row_joint,
-      a.level_min_rows_per_thread, a.block_prefix, a.marginal_descs, a.num_marginals, a.dls);
+      a.level_min_rows_per_thread, a.block_prefix, a.marginal_descs, a.num_marginals, a.dls, a.graph_params);
 }
 
 }  // namespace Falcata
