@@ -188,9 +188,9 @@ __device__ bool CUDAFindInBitset(const uint32_t* bits, int n, T pos) {
 
 namespace {
 // Uniform per-launch bitflags replacing the 7-boolean template matrix (128x
-// reduction: 1,024 kernels -> 8 kernels across 4 BIN_TYPEs x 2 kernels). All
-// branches on these flags are warp-uniform (zero divergence), matching
-// HybridGenBitVectorDecision below.
+// reduction: 1,024 numerical kernels -> 8 kernels across 4 BIN_TYPEs x 2
+// kernels). The flag tests are launch-uniform and add no warp divergence,
+// matching HybridGenBitVectorDecision below.
 constexpr uint8_t kLegacySplitMinIsMax      = 1u << 0;
 constexpr uint8_t kLegacySplitMissingIsZero = 1u << 1;
 constexpr uint8_t kLegacySplitMissingIsNa   = 1u << 2;
