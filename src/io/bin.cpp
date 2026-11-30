@@ -779,15 +779,15 @@ template class MultiValDenseBin<uint8_t>;
 template class MultiValDenseBin<uint16_t>;
 template class MultiValDenseBin<uint32_t>;
 
-Bin* Bin::CreateDenseBin(data_size_t num_data, int num_bin) {
+Bin* Bin::CreateDenseBin(data_size_t num_data, int num_bin, bool zero_init) {
   if (num_bin <= 16) {
-    return new DenseBin<uint8_t, true>(num_data);
+    return new DenseBin<uint8_t, true>(num_data, zero_init);
   } else if (num_bin <= 256) {
-    return new DenseBin<uint8_t, false>(num_data);
+    return new DenseBin<uint8_t, false>(num_data, zero_init);
   } else if (num_bin <= 65536) {
-    return new DenseBin<uint16_t, false>(num_data);
+    return new DenseBin<uint16_t, false>(num_data, zero_init);
   } else {
-    return new DenseBin<uint32_t, false>(num_data);
+    return new DenseBin<uint32_t, false>(num_data, zero_init);
   }
 }
 
