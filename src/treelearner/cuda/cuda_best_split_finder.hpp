@@ -117,7 +117,7 @@ class CUDABestSplitFinder {
 #if defined(__HIP_PLATFORM_AMD__)
     return false;
 #else
-    return warp_find_eligible_ && !FalcataFP32GainEnabled();
+    return warp_find_eligible_ && (!FalcataFP32GainEnabled() || FalcataPlan::Get().warp_find_fp32);
 #endif
   }
 
@@ -540,7 +540,8 @@ class CUDABestSplitFinder {
     key->push_back(reinterpret_cast<const void*>(static_cast<uintptr_t>(warp_find_num_narrow_used_)));
     key->push_back(reinterpret_cast<const void*>(static_cast<uintptr_t>(warp_find_num_wide_used_)));
     key->push_back(static_cast<const void*>(cuda_warp_find_order_.RawDataReadOnly()));
-    key->push_back(reinterpret_cast<const void*>(static_cast<intptr_t>(warp_find_split_block_cap_)));
+    key->push_back(reinterpret_cast<const void*>(static_cast<intptr_t>(
+      FalcataFP32GainEnabled() ? warp_find_split_block_cap_fp32_ : warp_find_split_block_cap_)));
     key->push_back(reinterpret_cast<const void*>(static_cast<intptr_t>(warp_find_order_pad_)));
     key->push_back(reinterpret_cast<const void*>(static_cast<intptr_t>(warp_find_narrow_mixed_direction_ ? 1 : 0)));
     key->push_back(reinterpret_cast<const void*>(static_cast<uintptr_t>(
@@ -855,6 +856,7 @@ class CUDABestSplitFinder {
   // the occupancy API's blocks per SM), computed at the first wide launch; a launch whose blocks times four fit
   // runs each wide task on the four warps of one block
   int warp_find_split_block_cap_ = -1;
+  int warp_find_split_block_cap_fp32_ = -1;
   // Minimum thread-kernel blocks (cached SM count) before LaunchFindBestSplitsForLevelKernel selects the
   // 1-thread-per-(task, leaf) non-quantized kernel over the 256-thread block kernel, plus direction-grouped
   // task order so warps do not diverge between reverse and na_missing_head/forward scans.
