@@ -1189,23 +1189,25 @@ void Dataset::PushDenseFloatRows(const T* data, int32_t nrow, int32_t ncol,
   }
 
   const int num_threads = OMP_NUM_THREADS();
+  const int64_t nrow64 = static_cast<int64_t>(nrow);
+  const int64_t target_tiles = static_cast<int64_t>(num_threads) * 4;
   if (is_row_major) {
     // 2D L1-resident row x col tile: keeps both the row-major source tile
-    // (32 KB) and each column's BinMapper upper-bound table (<= 2 KB) hot in
-    // L1 cache while issuing contiguous PushBlock writes.
+    // (32 KB) and each column's BinMapper upper-bound table (<= 2 KB for
+    // max_bin <= 255) hot in L1 cache while issuing contiguous PushBlock writes.
     constexpr int32_t kMaxRowTile = (sizeof(T) <= 4) ? 128 : 64;
     constexpr int kColTile = 64;
-    const int32_t tile_rows = std::min<int32_t>(
+    const int64_t tile_rows64 = std::min<int64_t>(
         kMaxRowTile,
-        std::max<int32_t>(16, (nrow + num_threads * 4 - 1) / (num_threads * 4)));
-    const int32_t num_tiles = (nrow + tile_rows - 1) / tile_rows;
+        std::max<int64_t>(16, (nrow64 + target_tiles - 1) / target_tiles));
+    const int64_t num_tiles = (nrow64 + tile_rows64 - 1) / tile_rows64;
     OMP_INIT_EX();
     #pragma omp parallel for num_threads(num_threads) schedule(static)
-    for (int32_t tile = 0; tile < num_tiles; ++tile) {
+    for (int64_t tile = 0; tile < num_tiles; ++tile) {
       OMP_LOOP_EX_BEGIN();
       const int tid = omp_get_thread_num();
-      const int32_t r0 = tile * tile_rows;
-      const int32_t rb = std::min(nrow - r0, tile_rows);
+      const int32_t r0 = static_cast<int32_t>(tile * tile_rows64);
+      const int32_t rb = static_cast<int32_t>(std::min<int64_t>(nrow64 - r0, tile_rows64));
       T tile_buf[kColTile][kMaxRowTile];
       uint32_t bins[kMaxRowTile];
       for (int c0 = 0; c0 < num_cols; c0 += kColTile) {
@@ -1253,17 +1255,17 @@ void Dataset::PushDenseFloatRows(const T* data, int32_t nrow, int32_t ncol,
     OMP_THROW_EX();
   } else {
     constexpr int32_t kMaxRowTile = 512;
-    const int32_t tile_rows = std::min<int32_t>(
+    const int64_t tile_rows64 = std::min<int64_t>(
         kMaxRowTile,
-        std::max<int32_t>(32, (nrow + num_threads * 4 - 1) / (num_threads * 4)));
-    const int32_t num_tiles = (nrow + tile_rows - 1) / tile_rows;
+        std::max<int64_t>(32, (nrow64 + target_tiles - 1) / target_tiles));
+    const int64_t num_tiles = (nrow64 + tile_rows64 - 1) / tile_rows64;
     OMP_INIT_EX();
     #pragma omp parallel for num_threads(num_threads) schedule(static)
-    for (int32_t tile = 0; tile < num_tiles; ++tile) {
+    for (int64_t tile = 0; tile < num_tiles; ++tile) {
       OMP_LOOP_EX_BEGIN();
       const int tid = omp_get_thread_num();
-      const int32_t r0 = tile * tile_rows;
-      const int32_t rb = std::min(nrow - r0, tile_rows);
+      const int32_t r0 = static_cast<int32_t>(tile * tile_rows64);
+      const int32_t rb = static_cast<int32_t>(std::min<int64_t>(nrow64 - r0, tile_rows64));
       uint32_t bins[kMaxRowTile];
       for (int col = 0; col < num_cols; ++col) {
         const ColPushInfo& info = col_info[col];

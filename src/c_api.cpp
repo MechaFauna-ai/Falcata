@@ -2172,8 +2172,10 @@ int FLC_DatasetCreateFromMats(int32_t nmat,
       binner_dtype = Dataset::DenseBinnerDType::kFloat32;
     }
     if (dtype_supported) {
-      std::unique_ptr<Falcata::CUDADenseBinnerCtx> binner(ret->GPUDenseBinnerBegin(
-          binner_dtype, ncol, /*host_input_possible=*/true, missing_sentinel));
+      // Match GPUBinDenseRows: avoid running ~CUDADenseBinnerCtx (which calls
+      // CUDASUCCESS_OR_FATAL) during stack unwinding on a sticky CUDA error.
+      Falcata::CUDADenseBinnerCtx* binner = ret->GPUDenseBinnerBegin(
+          binner_dtype, ncol, /*host_input_possible=*/true, missing_sentinel);
       if (binner != nullptr) {
         data_size_t chunk_start = 0;
         for (int j = 0; j < nmat; ++j) {
@@ -2185,6 +2187,7 @@ int FLC_DatasetCreateFromMats(int32_t nmat,
         }
         binner->Finalize();
         gpu_binned = !binner->verify();
+        delete binner;
       }
     }
   }
