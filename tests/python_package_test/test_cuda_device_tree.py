@@ -296,9 +296,26 @@ def test_device_tree_complete_cuda(case, graph):
         assert data["counts"] == [2] * data["rounds"]
         assert all(e[:3] == ("1", "1", "1") for e in events)
     elif case == "layouts" and graph == "on":
-        # Exceed the ordinary prefix's nine-miss cutoff and still require every complete tree above.
-        assert int(events[-1][5]) >= 9
+        # Every tree samples another layout (column count, joint sizes, task counts). By default (cuda_plan key
+        # device_graph_indirect, #667) the captured kernels read those values from the per-tree graph params and the
+        # graph key holds their buckets only, so the trees replay a few graphs instead of capturing one each.
+        hits, misses = int(events[-1][4]), int(events[-1][5])
+        assert misses < 9, events[-1]
+        assert hits > misses, events[-1]
         assert "graphs off" not in diag
+        # device_graph_indirect:off keys the exact layout: exceed the ordinary prefix's nine-miss cutoff and still
+        # require every complete tree.
+        data_exact, diag_exact = _run(case, graph, base_plan="auto,device_graph_indirect:off")
+        events_exact = re.findall(
+            r"device_tree: complete depth=(\d+) applied_levels=(\d+) splits=(\d+) "
+            r"growth_readbacks=1 host_tail=0 graph=(\d+) hits=(\d+) misses=(\d+)",
+            diag_exact,
+        )
+        assert len(events_exact) == data_exact["rounds"], diag_exact
+        assert not re.search(r"device_tree: fallback \((?!plan_off\))", diag_exact)
+        assert data_exact["counts"] == data["counts"]
+        assert int(events_exact[-1][5]) >= 9, events_exact[-1]
+        assert "graphs off" not in diag_exact
     elif case == "reuse" and graph == "on":
         # Five-bin sampled columns spread over several original partitions. The final whole-row code-word launch
         # stays invariant while the preliminary per-partition maxima change with each sample.

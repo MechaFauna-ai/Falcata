@@ -59,7 +59,8 @@ struct PairJointLimits {
 using PairJointKernelFn = void (*)(const CUDAHybridPairDescriptor*, const int32_t*, const uint8_t*, const uint32_t*,
                                    int, const uint32_t*, const int*, const int*, data_size_t, data_size_t, double, int,
                                    int, int, int, int, uint32_t, data_size_t, PairJointBlockPrefix,
-                                   const PairJointMarginalDesc*, int, const CUDADeviceLevelState*);
+                                   const PairJointMarginalDesc*, int, const CUDADeviceLevelState*,
+                                   const CUDADeviceTreeGraphParams*);
 
 struct PairJointCappedBuild {
   PairJointKernelFn gather;
@@ -95,6 +96,7 @@ struct PairJointLaunchArgs {
   const PairJointMarginalDesc* marginal_descs;
   int num_marginals;
   const CUDADeviceLevelState* dls;
+  const CUDADeviceTreeGraphParams* graph_params = nullptr;
 };
 
 const PairJointLimits& PairJointDeviceLimits();
