@@ -805,6 +805,7 @@ class SparseBin : public Bin {
       const std::vector<data_size_t>& local_used_indices) override {
     const char* mem_ptr = reinterpret_cast<const char*>(memory);
     data_size_t tmp_num_vals = *(reinterpret_cast<const data_size_t*>(mem_ptr));
+    CHECK_GE(tmp_num_vals, 0);
     mem_ptr += VirtualFileWriter::AlignedSize(sizeof(tmp_num_vals));
     const uint8_t* tmp_delta = reinterpret_cast<const uint8_t*>(mem_ptr);
     mem_ptr += VirtualFileWriter::AlignedSize(sizeof(uint8_t) * (tmp_num_vals + 1));
