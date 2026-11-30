@@ -6168,3 +6168,82 @@ def test_sparse_csr_csc_direct_predict_parity():
         bst_w.predict(X_w_csr, pred_leaf=True, num_threads=4),
         bst_w.predict(X_w_csc, pred_leaf=True, num_threads=4),
     )
+
+    # 5. Direct C API FLC_BoosterPredictForCSR with C_API_PREDICT_CONTRIB + negative/out-of-range/duplicate indices
+    from falcata.basic import _C_API_PREDICT_CONTRIB
+
+    out_contrib = np.empty((4, n_feat + 1), dtype=np.float64)
+    out_len = ctypes.c_int64(0)
+    csr4 = sparse.csr_matrix(X_te[:4])
+    _safe_call(
+        _LIB.FLC_BoosterPredictForCSR(
+            bst._handle,
+            np.ascontiguousarray(csr4.indptr, dtype=np.int32).ctypes.data_as(ctypes.c_void_p),
+            ctypes.c_int(_C_API_DTYPE_INT32),
+            np.ascontiguousarray(csr4.indices, dtype=np.int32).ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+            np.ascontiguousarray(csr4.data, dtype=np.float64).ctypes.data_as(ctypes.c_void_p),
+            ctypes.c_int(_C_API_DTYPE_FLOAT64),
+            ctypes.c_int64(len(csr4.indptr)),
+            ctypes.c_int64(len(csr4.data)),
+            ctypes.c_int64(n_feat),
+            ctypes.c_int(_C_API_PREDICT_CONTRIB),
+            ctypes.c_int(0),
+            ctypes.c_int(-1),
+            ctypes.c_char_p(b""),
+            ctypes.byref(out_len),
+            out_contrib.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+        )
+    )
+    assert out_len.value == 4 * (n_feat + 1)
+    np.testing.assert_array_equal(out_contrib, bst.predict(X_te[:4], pred_contrib=True, num_threads=4))
+
+    # Duplicate, negative, and out-of-range CSR indices (last valid entry wins; invalid indices ignored)
+    raw_indptr = np.array([0, 5], dtype=np.int32)
+    raw_indices = np.array([-1, 0, 0, 3, n_feat + 5], dtype=np.int32)
+    raw_data = np.array([99.0, 1.5, -2.5, 4.0, 88.0], dtype=np.float64)
+    out_dup = np.empty(1, dtype=np.float64)
+    _safe_call(
+        _LIB.FLC_BoosterPredictForCSR(
+            bst._handle,
+            raw_indptr.ctypes.data_as(ctypes.c_void_p),
+            ctypes.c_int(_C_API_DTYPE_INT32),
+            raw_indices.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+            raw_data.ctypes.data_as(ctypes.c_void_p),
+            ctypes.c_int(_C_API_DTYPE_FLOAT64),
+            ctypes.c_int64(2),
+            ctypes.c_int64(5),
+            ctypes.c_int64(n_feat),
+            ctypes.c_int(_C_API_PREDICT_NORMAL),
+            ctypes.c_int(0),
+            ctypes.c_int(-1),
+            ctypes.c_char_p(b""),
+            ctypes.byref(out_len),
+            out_dup.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+        )
+    )
+    expected_row = np.zeros((1, n_feat), dtype=np.float64)
+    expected_row[0, 0] = -2.5
+    expected_row[0, 3] = 4.0
+    assert out_dup[0] == bst.predict(expected_row, num_threads=1)[0]
+
+    # 6. Parallel CSC transpose under reduced OpenMP team (OMP_THREAD_LIMIT=1 with num_threads=4)
+    import os
+    import subprocess
+    import sys
+
+    sub_code = (
+        "import numpy as np, falcata as lgb; from scipy import sparse; "
+        "rng = np.random.default_rng(123); "
+        "X_tr = rng.normal(size=(256, 80)); "
+        "y_tr = (X_tr[:, 0] - 0.5 * X_tr[:, 3] + 0.3 * X_tr[:, 7] > 0).astype(np.int32); "
+        "bst = lgb.train({'objective': 'binary', 'num_leaves': 15, 'verbose': -1, 'num_threads': 1, 'seed': 7}, "
+        "lgb.Dataset(X_tr, y_tr), num_boost_round=12); "
+        "X_te = rng.normal(size=(600, 80)); "
+        "p_csc = bst.predict(sparse.csc_matrix(X_te), num_threads=4); "
+        "p_ref = bst.predict(X_te, num_threads=1); "
+        "np.testing.assert_array_equal(p_csc, p_ref)"
+    )
+    env = os.environ.copy()
+    env["OMP_THREAD_LIMIT"] = "1"
+    proc = subprocess.run([sys.executable, "-c", sub_code], env=env, capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, f"OMP_THREAD_LIMIT=1 CSC check failed:\n{proc.stderr}"

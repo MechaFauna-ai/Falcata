@@ -161,6 +161,7 @@ class Predictor {
   }
 
   inline void PredictMapRow(const std::unordered_map<int, double>& features, double* output) const {
+    CHECK(!predict_contrib_);
     if (predict_leaf_index_) {
       boosting_->PredictLeafIndexByMapInRange(features, output, range_);
     } else if (is_raw_score_) {

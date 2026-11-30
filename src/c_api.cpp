@@ -212,11 +212,11 @@ static void TransposeCSCToCSRTyped(const PtrT* col_ptr, const int32_t* row_indic
     return;
   }
   const int64_t est_nnz = static_cast<int64_t>(col_ptr[copy_cols]) - static_cast<int64_t>(col_ptr[0]);
-  const int par_threads = std::min<int>(n_threads, copy_cols);
   constexpr size_t kMaxParallelScratchCells = (1u << 20);  // <= 12 MiB total for counts + offsets
-  const bool use_parallel =
-      par_threads > 1 && copy_cols >= 64 && nrow >= 128 && est_nnz >= 32768 &&
-      static_cast<size_t>(par_threads) * static_cast<size_t>(nrow) <= kMaxParallelScratchCells;
+  const int max_threads_by_mem = static_cast<int>(
+      std::min<size_t>(static_cast<size_t>(n_threads), kMaxParallelScratchCells / static_cast<size_t>(nrow)));
+  const int par_threads = std::min<int>(copy_cols, max_threads_by_mem);
+  const bool use_parallel = par_threads > 1 && copy_cols >= 64 && nrow >= 128 && est_nnz >= 32768;
 
   if (use_parallel) {
     // Partition [0, copy_cols) into par_threads contiguous slices balanced by column nnz so
@@ -237,9 +237,10 @@ static void TransposeCSCToCSRTyped(const PtrT* col_ptr, const int32_t* row_indic
 
     const size_t nrow_sz = static_cast<size_t>(nrow);
     std::vector<int32_t> local_counts(static_cast<size_t>(par_threads) * nrow_sz, 0);
-    #pragma omp parallel num_threads(par_threads)
-    {
-      const int t = omp_get_thread_num();
+    // Iterate over slices rather than omp_get_thread_num() so every slice is processed even if
+    // the OpenMP runtime supplies a smaller team (e.g. OMP_THREAD_LIMIT, OMP_DYNAMIC, nested team).
+    #pragma omp parallel for num_threads(par_threads) schedule(static, 1)
+    for (int t = 0; t < par_threads; ++t) {
       const int c0 = col_bounds[static_cast<size_t>(t)];
       const int c1 = col_bounds[static_cast<size_t>(t) + 1];
       int32_t* cnt = local_counts.data() + static_cast<size_t>(t) * nrow_sz;
@@ -283,9 +284,8 @@ static void TransposeCSCToCSRTyped(const PtrT* col_ptr, const int32_t* row_indic
     }
     int32_t* out_idx = csr_indices->data();
     double* out_val = csr_values->data();
-    #pragma omp parallel num_threads(par_threads)
-    {
-      const int t = omp_get_thread_num();
+    #pragma omp parallel for num_threads(par_threads) schedule(static, 1)
+    for (int t = 0; t < par_threads; ++t) {
       const int c0 = col_bounds[static_cast<size_t>(t)];
       const int c1 = col_bounds[static_cast<size_t>(t) + 1];
       int64_t* cur = local_offsets.data() + static_cast<size_t>(t) * nrow_sz;
@@ -1106,7 +1106,8 @@ class Booster {
     CheckCSRDataTypes(indptr_type, data_type, "Unknown data type in RowFunctionFromCSR");
     static thread_local std::vector<double> tl_csr_buf;
     static thread_local std::unordered_map<int, double> tl_csr_map;
-    constexpr size_t kMaxRetainedTlsFeatures = 65536;
+    // Covers the entire dense CSR threshold (<= 100,000 features = <= 800 KiB/thread) without reallocating.
+    constexpr size_t kMaxRetainedTlsFeatures = 131072;
     struct TlsRetentionGuard {
       std::vector<double>* buf;
       std::unordered_map<int, double>* map;
