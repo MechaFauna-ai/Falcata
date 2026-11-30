@@ -182,6 +182,26 @@ def test_sparse_batched_level_wide_rows_bit_identical(quant):
 
 
 @_REQUIRES_CUDA
+@pytest.mark.parametrize("quant", ["stochastic", "fixedpoint"])
+def test_sparse_batched_level_host_levels_min_data_gate_bit_identical(quant):
+    """Host batched sparse levels (device_tree:off, the DL=false kernel) gate construction on the descriptor's
+    construct_valid, not on the leaf structs' row counts (rank-local under NCCL). Large min_data_in_leaf and
+    min_sum_hessian_in_leaf make that gate prune many sibling pairs; the model must not change."""
+    X, y = _make_sparse_data(40_001, 60, 0.95, "binary", signed=True)
+    params = {
+        "objective": "binary",
+        "quant_mode": quant,
+        "min_data_in_leaf": 300,
+        "min_sum_hessian_in_leaf": 20.0,
+    }
+    host = _train_model_str(X, y, params, "auto,dense_rowdata:off,sparse_batched_level:on,device_tree:off")
+    device = _train_model_str(X, y, params, "auto,dense_rowdata:off,sparse_batched_level:on")
+    off = _train_model_str(X, y, params, "auto,dense_rowdata:off,sparse_batched_level:off")
+    assert host == off
+    assert device == off
+
+
+@_REQUIRES_CUDA
 def test_sparse_batched_level_matches_dense_rowdata():
     X, y = _make_sparse_data(40_001, 60, 0.95, "binary", signed=True)
     params = {

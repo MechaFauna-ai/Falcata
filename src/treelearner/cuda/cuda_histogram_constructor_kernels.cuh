@@ -4081,15 +4081,17 @@ __global__ void CUDAConstructDiscretizedHistogramSparseBatchedKernel(
   if (!desc->construct_valid) {
     return;
   }
+  // The min_data_in_leaf gate is desc->construct_valid alone: quantized training never takes the speculative
+  // one-sync flow, so the host wrote it from exact counts, GLOBAL under NCCL. The struct's num_data_in_leaf is the
+  // rank-LOCAL count there; gating on it would let one rank skip its partial histogram, and NCCLReduceLevelHistograms
+  // plus the MFB subtraction would then fold that rank's mass into most_freq_bin. The struct hessian sums are global
+  // either way, so the hessian gate (which the root's descriptor defers to the device) stays.
   const CUDALeafSplitsStruct* smaller_struct = desc->smaller_struct;
-  const data_size_t num_data_smaller = smaller_struct->num_data_in_leaf;
   const double sum_hessians_smaller = smaller_struct->sum_of_hessians;
   const CUDALeafSplitsStruct* larger_struct = desc->larger_struct;
   const bool has_larger = larger_struct->leaf_index >= 0;
-  const data_size_t num_data_larger = has_larger ? larger_struct->num_data_in_leaf : 0;
   const double sum_hessians_larger = has_larger ? larger_struct->sum_of_hessians : 0.0;
-  if ((num_data_smaller <= min_data_in_leaf || sum_hessians_smaller <= min_sum_hessian_in_leaf) &&
-      (num_data_larger <= min_data_in_leaf || sum_hessians_larger <= min_sum_hessian_in_leaf)) {
+  if (sum_hessians_smaller <= min_sum_hessian_in_leaf && sum_hessians_larger <= min_sum_hessian_in_leaf) {
     return;
   }
   const int dim_y = level_grid_y * static_cast<int>(blockDim.y);
