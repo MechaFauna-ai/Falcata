@@ -1078,6 +1078,14 @@ class CUDAHistogramConstructor {
     const data_size_t max_num_data_in_smaller_leaf,
     const data_size_t* level_smaller_num_data);
 
+  /*! \brief Quantized batched level construct (independent of HIST_TYPE and USE_GH2). */
+  template <size_t SHARED_HIST_SIZE, typename BIN_TYPE>
+  void LaunchConstructHistogramBatchedQuantInner0(
+    const CUDAHybridPairDescriptor* pair_descs,
+    const int num_pairs,
+    const data_size_t max_num_data_in_smaller_leaf,
+    const data_size_t* level_smaller_num_data);
+
   /*! \brief USE_GH2: feed the construct kernel the interleaved float2
    *  gradient/hessian copy (see GHInterleaveEnabled); compile-time so the
    *  non-interleaved instantiation stays identical to the historical kernel */
