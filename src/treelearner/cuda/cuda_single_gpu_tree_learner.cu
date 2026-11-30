@@ -159,8 +159,8 @@ __global__ void ReduceLeafStatKernel_SharedMemory(
   }
   __syncthreads();
   for (int leaf_index = static_cast<int>(threadIdx.x); leaf_index < num_leaves; leaf_index += static_cast<int>(blockDim.x)) {
-    atomicAdd_system(leaf_grad_stat_buffer + leaf_index, shared_grad_sum[leaf_index]);
-    atomicAdd_system(leaf_hess_stat_buffer + leaf_index, shared_hess_sum[leaf_index]);
+    atomicAdd(leaf_grad_stat_buffer + leaf_index, shared_grad_sum[leaf_index]);
+    atomicAdd(leaf_hess_stat_buffer + leaf_index, shared_hess_sum[leaf_index]);
   }
 }
 
@@ -188,8 +188,8 @@ __global__ void ReduceLeafStatKernel_GlobalMemory(
   }
   __syncthreads();
   for (int leaf_index = static_cast<int>(threadIdx.x); leaf_index < num_leaves; leaf_index += static_cast<int>(blockDim.x)) {
-    atomicAdd_system(leaf_grad_stat_buffer + leaf_index, grad_sum[leaf_index]);
-    atomicAdd_system(leaf_hess_stat_buffer + leaf_index, hess_sum[leaf_index]);
+    atomicAdd(leaf_grad_stat_buffer + leaf_index, grad_sum[leaf_index]);
+    atomicAdd(leaf_hess_stat_buffer + leaf_index, hess_sum[leaf_index]);
   }
 }
 
@@ -305,7 +305,7 @@ __global__ void CUDAConstructBitsetKernel(const CUDASplitInfo* best_split_info, 
   if (i < best_split_info->num_cat_threshold) {
     const T val = vals[i];
     // can use add instead of or here, because each bit will only be added once
-    atomicAdd_system(out + (val / WARPSIZE), (0x1 << (val % WARPSIZE)));
+    atomicAdd(out + (val / WARPSIZE), (0x1 << (val % WARPSIZE)));
   }
 }
 
