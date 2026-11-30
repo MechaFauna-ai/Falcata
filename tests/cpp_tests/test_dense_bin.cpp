@@ -177,3 +177,92 @@ TEST(DenseBin, UninitializedOverwritePathsMatchZeroInit) {
     }
   }
 }
+
+// Verify SparseBin::FinishLoad across all thread-buffer layouts (single tid=0,
+// single tid>0, sorted disjoint in-order with tid=0 lowest, sorted disjoint
+// out-of-order tids, and overlapping/unsorted fallback) plus LoadFromMemory
+// round-trip against an independent expected vector.
+TEST(SparseBin, FinishLoadFastPathsAndFallback) {
+  auto collect = [](const Bin& bin, data_size_t n) {
+    std::unique_ptr<BinIterator> it(bin.GetIterator(1, 100, 0));
+    std::vector<uint32_t> out(n);
+    for (data_size_t i = 0; i < n; ++i) {
+      out[i] = it->RawGet(i);
+    }
+    return out;
+  };
+  const data_size_t n = 40;
+  // Independent expected output (no dependency on FinishLoad implementation)
+  std::vector<uint32_t> expected(n, 0);
+  for (data_size_t i = 0; i < n; i += 3) {
+    expected[i] = static_cast<uint32_t>((i % 15) + 1);
+  }
+
+  // 1. Single non-empty buffer at tid == 0 + LoadFromMemory round-trip
+  {
+    std::unique_ptr<Bin> b(Bin::CreateSparseBin(n, 64));
+    b->ReservePushThreads(4);
+    for (data_size_t i = 0; i < n; i += 3) {
+      b->Push(0, i, expected[i]);
+    }
+    b->FinishLoad();
+    EXPECT_EQ(collect(*b, n), expected);
+
+    struct VectorWriter : public Falcata::BinaryWriter {
+      std::vector<char> data;
+      size_t Write(const void* ptr, size_t bytes) override {
+        const char* c = reinterpret_cast<const char*>(ptr);
+        data.insert(data.end(), c, c + bytes);
+        return bytes;
+      }
+    } writer;
+    b->SaveBinaryToFile(&writer);
+    std::unique_ptr<Bin> loaded(Bin::CreateSparseBin(n, 64));
+    loaded->LoadFromMemory(writer.data.data(), {});
+    EXPECT_EQ(collect(*loaded, n), expected);
+  }
+  // 2. Single non-empty buffer at tid > 0
+  {
+    std::unique_ptr<Bin> b(Bin::CreateSparseBin(n, 64));
+    b->ReservePushThreads(4);
+    for (data_size_t i = 0; i < n; i += 3) {
+      b->Push(2, i, expected[i]);
+    }
+    b->FinishLoad();
+    EXPECT_EQ(collect(*b, n), expected);
+  }
+  // 3. Disjoint sorted buffers in tid order (non_empty[0] == 0 fast path)
+  {
+    std::unique_ptr<Bin> b(Bin::CreateSparseBin(n, 64));
+    b->ReservePushThreads(4);
+    for (data_size_t i = 0; i < n; i += 3) {
+      const int tid = (i < 15) ? 0 : ((i < 30) ? 1 : 2);
+      b->Push(tid, i, expected[i]);
+    }
+    b->FinishLoad();
+    EXPECT_EQ(collect(*b, n), expected);
+  }
+  // 4. Disjoint sorted buffers in non-zero-first tid order (merged path)
+  {
+    std::unique_ptr<Bin> b(Bin::CreateSparseBin(n, 64));
+    b->ReservePushThreads(4);
+    for (data_size_t i = 0; i < n; i += 3) {
+      const int tid = (i < 15) ? 3 : ((i < 30) ? 0 : 1);
+      b->Push(tid, i, expected[i]);
+    }
+    b->FinishLoad();
+    EXPECT_EQ(collect(*b, n), expected);
+  }
+  // 5. Interleaved/unsorted fallback across threads
+  {
+    std::unique_ptr<Bin> b(Bin::CreateSparseBin(n, 64));
+    b->ReservePushThreads(4);
+    for (data_size_t i = n - 1; i >= 0; --i) {
+      if (i % 3 == 0) {
+        b->Push(i % 4, i, expected[i]);
+      }
+    }
+    b->FinishLoad();
+    EXPECT_EQ(collect(*b, n), expected);
+  }
+}

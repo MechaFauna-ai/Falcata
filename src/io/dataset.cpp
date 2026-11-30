@@ -837,6 +837,20 @@ std::vector<std::vector<int>> FastFeatureBundling(
   return features_in_group;
 }
 
+#ifdef USE_CUDA
+namespace {
+// Page-locked bins speed up synchronous host-to-device copies at or below
+// kCUDAPerColumnMaxBytes; above that bound page-locking thousands of group
+// buffers costs seconds of construct time. Controlled by FalcataPlan::pin_bins.
+inline bool ShouldPinHostBins(size_t num_groups, data_size_t num_data) {
+  const int pin_bins = FalcataPlan::Get().pin_bins;
+  return pin_bins == FalcataPlan::kPinBinsAlways ||
+         (pin_bins == FalcataPlan::kPinBinsAuto &&
+          num_groups * static_cast<size_t>(num_data) <= kCUDAPerColumnMaxBytes);
+}
+}  // namespace
+#endif  // USE_CUDA
+
 void Dataset::Construct(std::vector<std::unique_ptr<BinMapper>>* bin_mappers,
                         int num_total_features,
                         const std::vector<std::vector<double>>& forced_bins,
@@ -967,34 +981,26 @@ void Dataset::Construct(std::vector<std::unique_ptr<BinMapper>>* bin_mappers,
   // creating the groups zero-fills (and on CUDA page-locks) the full bin
   // storage; do it in parallel, the groups are independent
   feature_groups_ = std::vector<std::unique_ptr<FeatureGroup>>(num_groups_);
+  const int outer_num_threads = OMP_NUM_THREADS();
 #ifdef USE_CUDA
-  // Page-locked bins speed up the synchronous device copies that read them:
-  // CUDAColumnData's per-column copies, made only at or below
-  // kCUDAPerColumnMaxBytes, and the column-major store uploaded at the first
-  // train(). Every group becomes at least one column of at least one byte per
-  // row there, so when num_groups x num_data exceeds the bound only the store
-  // upload reads them (~0.3 s slower from pageable memory on the Numerai
-  // split), while page-locking thousands of group buffers costs seconds of
-  // construct time. The GPU binner fills the bins with memcpy either way.
-  // cuda_plan key pin_bins (auto|always|never).
-  const int pin_bins = FalcataPlan::Get().pin_bins;
-  FLC_config_::pin_host_allocs =
-      pin_bins == FalcataPlan::kPinBinsAlways ||
-      (pin_bins == FalcataPlan::kPinBinsAuto &&
-       static_cast<size_t>(num_groups_) * static_cast<size_t>(num_data_) <= kCUDAPerColumnMaxBytes);
+  const bool should_pin = ShouldPinHostBins(static_cast<size_t>(num_groups_), num_data_);
 #endif  // USE_CUDA
   OMP_INIT_EX();
-  #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(dynamic)
-  for (int i = 0; i < num_groups_; ++i) {
-    OMP_LOOP_EX_BEGIN();
-    feature_groups_[i].reset(new FeatureGroup(
-        static_cast<int>(group_bin_mappers[i].size()), group_is_multi_val[i],
-        &group_bin_mappers[i], num_data_, i));
-    OMP_LOOP_EX_END();
-  }
+  #pragma omp parallel num_threads(outer_num_threads)
+  {
 #ifdef USE_CUDA
-  FLC_config_::pin_host_allocs = true;
+    FLC_config_::ScopedPinHostAllocs pin_guard(should_pin);
 #endif  // USE_CUDA
+    #pragma omp for schedule(dynamic)
+    for (int i = 0; i < num_groups_; ++i) {
+      OMP_LOOP_EX_BEGIN();
+      feature_groups_[i].reset(new FeatureGroup(
+          static_cast<int>(group_bin_mappers[i].size()), group_is_multi_val[i],
+          &group_bin_mappers[i], num_data_, i));
+      feature_groups_[i]->ReservePushThreads(outer_num_threads);
+      OMP_LOOP_EX_END();
+    }
+  }
   OMP_THROW_EX();
   for (int i = 0; i < num_groups_; ++i) {
     num_total_bin += feature_groups_[i]->num_total_bin_;
@@ -1304,9 +1310,23 @@ void Dataset::FinishLoad() {
     return;
   }
   if (num_groups_ > 0) {
+    // Multi-val groups parallelize across their sub-features internally; run them
+    // outside the parallel region so OpenMP does not serialize their inner loop.
     for (int i = 0; i < num_groups_; ++i) {
-      feature_groups_[i]->FinishLoad();
+      if (feature_groups_[i]->is_multi_val_) {
+        feature_groups_[i]->FinishLoad();
+      }
     }
+    OMP_INIT_EX();
+    #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(dynamic)
+    for (int i = 0; i < num_groups_; ++i) {
+      OMP_LOOP_EX_BEGIN();
+      if (!feature_groups_[i]->is_multi_val_) {
+        feature_groups_[i]->FinishLoad();
+      }
+      OMP_LOOP_EX_END();
+    }
+    OMP_THROW_EX();
   }
   metadata_.FinishLoad();
 
@@ -1786,10 +1806,32 @@ void Dataset::CopyFeatureMapperFrom(const Dataset* dataset) {
   // numeric_feature_map_ is not copied here: CopySubrow/CopySubrowToDevice,
   // which every caller runs next, copy it with the rows.
   // copy feature bin mapper data (CopySubrow/CopySubrowToDevice overwrites all dense bins next)
-  for (int i = 0; i < num_groups_; ++i) {
-    feature_groups_.emplace_back(
-        new FeatureGroup(*dataset->feature_groups_[i], num_data_, /*zero_init=*/false));
+  feature_groups_.resize(num_groups_);
+  const int outer_num_threads = OMP_NUM_THREADS();
+  bool use_parallel_alloc = true;
+#ifdef USE_CUDA
+  const bool should_pin = ShouldPinHostBins(static_cast<size_t>(num_groups_), num_data_);
+  // cudaHostAlloc serializes inside the CUDA driver; avoid thread contention when pinning.
+  if (FLC_config_::current_device == lgbm_device_cuda && should_pin) {
+    use_parallel_alloc = false;
   }
+#endif  // USE_CUDA
+  OMP_INIT_EX();
+  #pragma omp parallel num_threads(outer_num_threads) if (use_parallel_alloc)
+  {
+#ifdef USE_CUDA
+    FLC_config_::ScopedPinHostAllocs pin_guard(should_pin);
+#endif  // USE_CUDA
+    #pragma omp for schedule(dynamic)
+    for (int i = 0; i < num_groups_; ++i) {
+      OMP_LOOP_EX_BEGIN();
+      feature_groups_[i].reset(
+          new FeatureGroup(*dataset->feature_groups_[i], num_data_, /*zero_init=*/false));
+      feature_groups_[i]->ReservePushThreads(outer_num_threads);
+      OMP_LOOP_EX_END();
+    }
+  }
+  OMP_THROW_EX();
   feature_groups_.shrink_to_fit();
   used_feature_map_ = dataset->used_feature_map_;
   num_total_features_ = dataset->num_total_features_;
@@ -1831,14 +1873,41 @@ void Dataset::CreateValid(const Dataset* dataset) {
   group_bin_boundaries_.push_back(num_total_bin);
   group_feature_start_.resize(num_groups_);
   group_feature_cnt_.resize(num_groups_);
+  feature_groups_.resize(num_features_);
+  const int outer_num_threads = OMP_NUM_THREADS();
+  bool use_parallel_alloc = true;
+#ifdef USE_CUDA
+  const bool should_pin = ShouldPinHostBins(static_cast<size_t>(num_features_), num_data_);
+  // cudaHostAlloc serializes inside the CUDA driver; avoid thread contention when pinning.
+  if (FLC_config_::current_device == lgbm_device_cuda && should_pin) {
+    use_parallel_alloc = false;
+  }
+#endif  // USE_CUDA
+  OMP_INIT_EX();
+  #pragma omp parallel num_threads(outer_num_threads) if (use_parallel_alloc)
+  {
+#ifdef USE_CUDA
+    FLC_config_::ScopedPinHostAllocs pin_guard(should_pin);
+#endif  // USE_CUDA
+    #pragma omp for schedule(dynamic)
+    for (int i = 0; i < num_features_; ++i) {
+      OMP_LOOP_EX_BEGIN();
+      std::vector<std::unique_ptr<BinMapper>> bin_mappers;
+      bin_mappers.emplace_back(new BinMapper(*(dataset->FeatureBinMapper(i))));
+      feature_groups_[i].reset(new FeatureGroup(&bin_mappers, num_data_));
+      feature_groups_[i]->ReservePushThreads(outer_num_threads);
+      OMP_LOOP_EX_END();
+    }
+  }
+  OMP_THROW_EX();
+  feature2group_.reserve(num_features_);
+  feature2subfeature_.reserve(num_features_);
+  group_bin_boundaries_.reserve(num_features_ + 1);
   for (int i = 0; i < num_features_; ++i) {
-    std::vector<std::unique_ptr<BinMapper>> bin_mappers;
-    bin_mappers.emplace_back(new BinMapper(*(dataset->FeatureBinMapper(i))));
-    if (bin_mappers.back()->GetDefaultBin() !=
-        bin_mappers.back()->GetMostFreqBin()) {
+    const BinMapper* mapper = feature_groups_[i]->bin_mappers_[0].get();
+    if (mapper->GetDefaultBin() != mapper->GetMostFreqBin()) {
       feature_need_push_zeros_.push_back(i);
     }
-    feature_groups_.emplace_back(new FeatureGroup(&bin_mappers, num_data_));
     feature2group_.push_back(i);
     feature2subfeature_.push_back(0);
     num_total_bin += feature_groups_[i]->num_total_bin_;
