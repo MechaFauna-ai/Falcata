@@ -45,6 +45,36 @@ class FLC_config_ {
   // false while host bin storage is created without page-locking (CHAllocator
   // then allocates pageable memory); read by allocate, set by the dataset build
   static bool pin_host_allocs;
+
+  // Effective pin policy for the calling thread: prefers a thread-local
+  // ScopedPinHostAllocs override when active, avoiding data races on the
+  // process-wide pin_host_allocs during concurrent dataset/multi-GPU init.
+  static inline bool EffectivePinHostAllocs() {
+    const int8_t ov = pin_host_allocs_override();
+    return ov >= 0 ? (ov != 0) : pin_host_allocs;
+  }
+
+  class ScopedPinHostAllocs {
+   public:
+    explicit ScopedPinHostAllocs(bool pin)
+        : prev_(pin_host_allocs_override()) {
+      pin_host_allocs_override() = pin ? 1 : 0;
+    }
+    ~ScopedPinHostAllocs() {
+      pin_host_allocs_override() = prev_;
+    }
+    ScopedPinHostAllocs(const ScopedPinHostAllocs&) = delete;
+    ScopedPinHostAllocs& operator=(const ScopedPinHostAllocs&) = delete;
+
+   private:
+    int8_t prev_;
+  };
+
+ private:
+  static inline int8_t& pin_host_allocs_override() {
+    static thread_local int8_t override_val = -1;
+    return override_val;
+  }
 };
 
 
@@ -81,7 +111,7 @@ struct CHAllocator {
     if (n == 0) return NULL;
     n = SIZE_ALIGNED(n);
     #ifdef USE_CUDA
-      if (FLC_config_::current_device == lgbm_device_cuda && FLC_config_::pin_host_allocs) {
+      if (FLC_config_::current_device == lgbm_device_cuda && FLC_config_::EffectivePinHostAllocs()) {
         cudaError_t ret = cudaHostAlloc(reinterpret_cast<void**>(&ptr), n*sizeof(T), cudaHostAllocPortable);
         if (ret != cudaSuccess) {
           Log::Warning("Defaulting to malloc in CHAllocator!!!");
