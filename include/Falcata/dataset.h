@@ -1222,6 +1222,10 @@ class Dataset {
   /*! \brief Get Number of data */
   inline data_size_t num_data() const { return num_data_; }
 
+  inline const std::string& device_type() const { return device_type_; }
+
+  inline int gpu_device_id() const { return gpu_device_id_; }
+
   /*! \brief Whether FinishLoad has run: the bins are only complete (and readable) after it. */
   inline bool is_finish_load() const { return is_finish_load_; }
 

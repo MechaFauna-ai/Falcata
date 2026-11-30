@@ -77,6 +77,9 @@ class CUDARowData {
    *  InitDense4BitData for the layout invariant); bit_type() stays 8 */
   bool is_4bit_packed() const { return is_4bit_packed_; }
 
+  /*! \brief whether Init() populated dense row data via on-device GPU transpose from CUDAColumnData */
+  bool used_device_transpose() const { return used_device_transpose_; }
+
   /*! \brief prefix over partitions of the packed per-row byte widths
    *  (ceil(num_columns_in_partition / 2)); only valid when is_4bit_packed() */
   const int* cuda_packed_partition_byte_offsets() const { return cuda_packed_partition_byte_offsets_.RawData(); }
@@ -157,6 +160,12 @@ class CUDARowData {
    *  values per byte; every column has <= 16 bins). See the implementation for
    *  the per-partition alignment invariant. */
   void InitDense4BitData(const Dataset* train_data, const uint8_t* host_data);
+
+  /*! \brief Return train_data's CUDAColumnData if all dense columns can be transposed on this GPU, else nullptr. */
+  const CUDAColumnData* TryGetColumnDataForDeviceTranspose(
+      const Dataset* train_data,
+      const std::vector<uint8_t>& column_bit_types,
+      int num_total_columns) const;
 
   /*! \brief Packed variant of BuildDensePartitionedFromColumns: writes nibbles. */
   void BuildDensePacked4BitFromColumns(const std::vector<const void*>& column_data,
@@ -250,6 +259,8 @@ class CUDARowData {
   bool request_columns_only_ = false;
   /*! \brief the 4-bit row-major matrix is not on the device (see dense_4bit_columns_only()) */
   bool dense_4bit_columns_only_ = false;
+  /*! \brief whether Init() used on-device GPU transpose from CUDAColumnData */
+  bool used_device_transpose_ = false;
   /*! \brief the Dataset's column buffers (host) the views are built from */
   std::vector<const void*> dense_column_data_;
   std::vector<uint8_t> dense_column_bit_types_;
