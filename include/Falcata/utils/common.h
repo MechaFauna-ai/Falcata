@@ -1283,6 +1283,43 @@ inline static std::vector<T> StringToArrayFast(const std::string& str, int n) {
   return ret;
 }
 
+FALCATA_EXPORT const char* ParseDoubleToken(const char* start, double* out);
+FALCATA_EXPORT std::vector<double> StringToDoubleArray(const std::string& str, int n);
+FALCATA_EXPORT std::vector<double> StringToDoubleArray(const std::string& str, char delimiter);
+
+template<typename T, bool is_float>
+struct __StringToTokenHelper {
+  T operator()(const char* start, const char* end, char delimiter) const {
+    if (*end == '\0' || (delimiter != '-' && delimiter != '+' &&
+                         (delimiter < '0' || delimiter > '9'))) {
+      T ret = 0;
+      Falcata::Common::Atoi(start, &ret);
+      return ret;
+    }
+    std::string tmp(start, static_cast<size_t>(end - start));
+    return __StringToTHelper<T, false>()(tmp);
+  }
+};
+
+template<typename T>
+struct __StringToTokenHelper<T, true> {
+  T operator()(const char* start, const char* end, char delimiter) const {
+    const bool safe_delim = (*end == '\0') ||
+        (delimiter != '-' && delimiter != '+' && delimiter != '.' &&
+         delimiter != 'e' && delimiter != 'E' &&
+         (delimiter < '0' || delimiter > '9'));
+    if (safe_delim) {
+      double tmp = 0.0;
+      const char* parsed = ParseDoubleToken(start, &tmp);
+      if (parsed != nullptr && parsed == end) {
+        return static_cast<T>(tmp);
+      }
+    }
+    std::string tok(start, static_cast<size_t>(end - start));
+    return __StringToTHelper<T, true>()(tok);
+  }
+};
+
 /*!
 * \warning Do not replace calls to this method by ``StringToArrayFast``.
 *          This method is more precise for floating point numbers.
@@ -1290,18 +1327,34 @@ inline static std::vector<T> StringToArrayFast(const std::string& str, int n) {
 */
 template<typename T>
 inline static std::vector<T> StringToArray(const std::string& str, int n) {
-  if (n == 0) {
-    return std::vector<T>();
+  if constexpr (std::is_same_v<T, double>) {
+    return StringToDoubleArray(str, n);
+  } else {
+    if (n == 0) {
+      return std::vector<T>();
+    }
+    std::vector<T> ret;
+    if (n > 0) {
+      ret.reserve(std::min(static_cast<size_t>(n), (str.size() + 1) / 2));
+    }
+    __StringToTokenHelper<T, std::is_floating_point<T>::value> helper;
+    const char* p = str.c_str();
+    while (*p != '\0') {
+      while (*p == ' ') {
+        ++p;
+      }
+      if (*p == '\0') {
+        break;
+      }
+      const char* tok_start = p;
+      while (*p != '\0' && *p != ' ') {
+        ++p;
+      }
+      ret.push_back(helper(tok_start, p, ' '));
+    }
+    CHECK_EQ(ret.size(), static_cast<size_t>(n));
+    return ret;
   }
-  std::vector<std::string> strs = Falcata::Common::Split(str.c_str(), ' ');
-  CHECK_EQ(strs.size(), static_cast<size_t>(n));
-  std::vector<T> ret;
-  ret.reserve(strs.size());
-  __StringToTHelper<T, std::is_floating_point<T>::value> helper;
-  for (const auto& s : strs) {
-    ret.push_back(helper(s));
-  }
-  return ret;
 }
 
 /*!
@@ -1311,14 +1364,27 @@ inline static std::vector<T> StringToArray(const std::string& str, int n) {
 */
 template<typename T>
 inline static std::vector<T> StringToArray(const std::string& str, char delimiter) {
-  std::vector<std::string> strs = Falcata::Common::Split(str.c_str(), delimiter);
-  std::vector<T> ret;
-  ret.reserve(strs.size());
-  __StringToTHelper<T, std::is_floating_point<T>::value> helper;
-  for (const auto& s : strs) {
-    ret.push_back(helper(s));
+  if constexpr (std::is_same_v<T, double>) {
+    return StringToDoubleArray(str, delimiter);
+  } else {
+    std::vector<T> ret;
+    __StringToTokenHelper<T, std::is_floating_point<T>::value> helper;
+    const char* p = str.c_str();
+    while (*p != '\0') {
+      while (*p == delimiter) {
+        ++p;
+      }
+      if (*p == '\0') {
+        break;
+      }
+      const char* tok_start = p;
+      while (*p != '\0' && *p != delimiter) {
+        ++p;
+      }
+      ret.push_back(helper(tok_start, p, delimiter));
+    }
+    return ret;
   }
-  return ret;
 }
 
 /*!

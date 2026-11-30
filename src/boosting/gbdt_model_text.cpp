@@ -801,6 +801,7 @@ bool GBDT::LoadModelFromString(const char* buffer, size_t len) {
             num_trees);
       }
     }
+    size_t last_tree_end = tree_boundaries[num_trees];
     OMP_INIT_EX();
     #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static)
     for (int i = 0; i < num_trees; ++i) {
@@ -813,12 +814,16 @@ bool GBDT::LoadModelFromString(const char* buffer, size_t len) {
         cur_p = Common::SkipNewLine(cur_p);
         size_t used_len = 0;
         models_[i].reset(new Tree(cur_p, &used_len));
+        if (i == num_trees - 1) {
+          last_tree_end = static_cast<size_t>((cur_p - p) + used_len);
+        }
       } else {
         Log::Fatal("Model format error, expect a tree here. met %s", cur_line.c_str());
       }
       OMP_LOOP_EX_END();
     }
     OMP_THROW_EX();
+    p += std::min(tree_boundaries[num_trees], last_tree_end);
   }
   ValidateLeafValueDimensions();
   InvalidateFlatForest();
