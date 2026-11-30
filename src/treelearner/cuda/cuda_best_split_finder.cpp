@@ -170,6 +170,19 @@ void CUDABestSplitFinder::UpdateWarpFindEligibility() {
   // a launch order cached for the all-tasks tree describes the task list being (re)built here; the next all-tasks
   // tree rebuilds and uploads it
   warp_find_order_all_tasks_ = false;
+  nonquant_task_order_all_tasks_ = false;
+  int n_rev = 0;
+  int n_fwd = 0;
+  for (const SplitFindTask& t : split_find_tasks_) {
+    if (!t.is_categorical) {
+      if (t.reverse) {
+        ++n_rev;
+      } else {
+        ++n_fwd;
+      }
+    }
+  }
+  nonquant_has_mixed_direction_ = (n_rev > 0 && n_fwd > 0);
 #if defined(__HIP_PLATFORM_AMD__)
   warp_find_eligible_ = false;
   warp_find_has_block_tasks_ = false;
@@ -615,6 +628,32 @@ void CUDABestSplitFinder::BeforeTrain(const std::vector<int8_t>& is_feature_used
     }
     UploadTreeStartMeta<int>(cuda_used_task_indices_.RawData(), host_used_task_indices_.data(),
                              host_used_task_indices_.size());
+  }
+  // Direction-grouped launch order for the non-quantized 1-thread-per-task level finder so warps stay uniform
+  // across reverse, na_missing_head, and plain forward scans.
+  nonquant_task_order_used_ = false;
+  if (!use_quantized_grad_ && !has_categorical_feature_ && nonquant_has_mixed_direction_ && num_used_tasks_ > 0) {
+    const bool all_tasks = (num_used_tasks_ == num_tasks_);
+    if (!all_tasks || !nonquant_task_order_all_tasks_) {
+      host_nonquant_task_order_.clear();
+      host_nonquant_task_order_.reserve(static_cast<size_t>(num_used_tasks_));
+      for (int bucket = 0; bucket < 3; ++bucket) {
+        for (const int task_index : host_used_task_indices_) {
+          const SplitFindTask& t = split_find_tasks_[task_index];
+          const int b = t.reverse ? 0 : ((t.na_as_missing && t.mfb_offset == 1) ? 1 : 2);
+          if (b == bucket) {
+            host_nonquant_task_order_.push_back(task_index);
+          }
+        }
+      }
+      if (cuda_nonquant_task_order_.Size() < static_cast<size_t>(num_tasks_)) {
+        cuda_nonquant_task_order_.Resize(static_cast<size_t>(num_tasks_));
+      }
+      UploadTreeStartMeta<int>(cuda_nonquant_task_order_.RawData(), host_nonquant_task_order_.data(),
+                               host_nonquant_task_order_.size());
+      nonquant_task_order_all_tasks_ = all_tasks;
+    }
+    nonquant_task_order_used_ = true;
   }
   // the level warp finder's launch order on a dataset that mixes narrow (<= 8 scan positions) and wide tasks (or
   // warp-eligible numerical tasks and block-only categorical tasks): the used narrow tasks first (eight per warp as

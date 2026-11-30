@@ -813,7 +813,9 @@ __device__ void FindBestSplitsForLeafKernelInner(
         GAIN_T acc = threadIdx_x == 0 ?
           static_cast<GAIN_T>(sum_gradients) :
           static_cast<GAIN_T>(sum_hessians) - static_cast<GAIN_T>(kEpsilon);
-        for (unsigned int i = 1; i < blockDim.x; ++i) {
+        const unsigned int len = static_cast<unsigned int>(task->num_bin);
+        const unsigned int bound = len < blockDim.x ? len : blockDim.x;
+        for (unsigned int i = 1; i < bound; ++i) {
           acc -= seq_prefix_buffer[2 * i + threadIdx_x];
         }
         const GAIN_T acc_h = __shfl_down_sync(0x3u, acc, 1);
