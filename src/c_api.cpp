@@ -2146,11 +2146,11 @@ int FLC_DatasetCreateFromMats(int32_t nmat,
   int32_t start_row = 0;
   bool gpu_binned = false;
 #ifdef USE_CUDA
-  if (nmat == 1) {
-    // bin the whole dense matrix on the CUDA device when possible; the packed
-    // bins are copied back into the host storage, so this is byte-identical
-    // to the host push loops below (FALCATA_GPU_CONSTRUCT=0 disables,
-    // FALCATA_GPU_CONSTRUCT_VERIFY=1 runs both paths and compares)
+  if (nmat >= 1 && total_nrow > 0) {
+    // bin the dense matrix (or list of matrices) on the CUDA device when
+    // possible; the packed bins are copied back into the host storage, so this
+    // is byte-identical to the host push loops below (FALCATA_GPU_CONSTRUCT=0
+    // disables, FALCATA_GPU_CONSTRUCT_VERIFY=1 runs both paths and compares)
     Dataset::DenseBinnerDType binner_dtype;
     bool dtype_supported = true;
     if (data_type == C_API_DTYPE_FLOAT32) {
@@ -2172,15 +2172,29 @@ int FLC_DatasetCreateFromMats(int32_t nmat,
       binner_dtype = Dataset::DenseBinnerDType::kFloat32;
     }
     if (dtype_supported) {
-      gpu_binned = ret->GPUBinDenseRows(data[0], binner_dtype, nrow[0], ncol,
-                                        is_row_major[0] != 0,
-                                        /*data_is_device=*/false,
-                                        missing_sentinel);
+      std::unique_ptr<Falcata::CUDADenseBinnerCtx> binner(ret->GPUDenseBinnerBegin(
+          binner_dtype, ncol, /*host_input_possible=*/true, missing_sentinel));
+      if (binner != nullptr) {
+        data_size_t chunk_start = 0;
+        for (int j = 0; j < nmat; ++j) {
+          if (nrow[j] > 0) {
+            binner->BinChunk(data[j], nrow[j], is_row_major[j] != 0,
+                             /*data_is_device=*/false, chunk_start);
+            chunk_start += nrow[j];
+          }
+        }
+        binner->Finalize();
+        gpu_binned = !binner->verify();
+      }
     }
   }
 #endif  // USE_CUDA
   for (int j = 0; j < nmat && !gpu_binned; ++j) {
-    if (data_type == C_API_DTYPE_INT8) {
+    if (data_type == C_API_DTYPE_FLOAT32) {
+      ret->PushDenseFloatRows(reinterpret_cast<const float*>(data[j]), nrow[j], ncol, is_row_major[j], start_row);
+    } else if (data_type == C_API_DTYPE_FLOAT64) {
+      ret->PushDenseFloatRows(reinterpret_cast<const double*>(data[j]), nrow[j], ncol, is_row_major[j], start_row);
+    } else if (data_type == C_API_DTYPE_INT8) {
       ret->PushDenseSmallIntRows(reinterpret_cast<const int8_t*>(data[j]), nrow[j], ncol, is_row_major[j], start_row, missing_sentinel);
     } else if (data_type == C_API_DTYPE_INT16) {
       ret->PushDenseSmallIntRows(reinterpret_cast<const int16_t*>(data[j]), nrow[j], ncol, is_row_major[j], start_row, missing_sentinel);
@@ -2235,7 +2249,11 @@ int64_t DenseMatDTypeSize(int data_type) {
 // leading dimension of rows) through the normal host push loops
 void PushHostChunk(Dataset* ret, const void* chunk, int data_type, int32_t rows, int32_t ncol,
                    int is_row_major, data_size_t dst_row, double missing_sentinel) {
-  if (data_type == C_API_DTYPE_INT8) {
+  if (data_type == C_API_DTYPE_FLOAT32) {
+    ret->PushDenseFloatRows(reinterpret_cast<const float*>(chunk), rows, ncol, is_row_major, dst_row);
+  } else if (data_type == C_API_DTYPE_FLOAT64) {
+    ret->PushDenseFloatRows(reinterpret_cast<const double*>(chunk), rows, ncol, is_row_major, dst_row);
+  } else if (data_type == C_API_DTYPE_INT8) {
     ret->PushDenseSmallIntRows(reinterpret_cast<const int8_t*>(chunk), rows, ncol, is_row_major, dst_row, missing_sentinel);
   } else if (data_type == C_API_DTYPE_INT16) {
     ret->PushDenseSmallIntRows(reinterpret_cast<const int16_t*>(chunk), rows, ncol, is_row_major, dst_row, missing_sentinel);
@@ -2898,7 +2916,11 @@ class DeviceDatasetBuilder {
       return;
     }
     const int layout = is_row_major ? 1 : 0;
-    if (data_type_ == C_API_DTYPE_INT8) {
+    if (data_type_ == C_API_DTYPE_FLOAT32) {
+      dataset_->PushDenseFloatRows(reinterpret_cast<const float*>(data), nrow, ncol_, layout, base_row);
+    } else if (data_type_ == C_API_DTYPE_FLOAT64) {
+      dataset_->PushDenseFloatRows(reinterpret_cast<const double*>(data), nrow, ncol_, layout, base_row);
+    } else if (data_type_ == C_API_DTYPE_INT8) {
       dataset_->PushDenseSmallIntRows(reinterpret_cast<const int8_t*>(data), nrow, ncol_, layout, base_row, missing_sentinel_);
     } else if (data_type_ == C_API_DTYPE_INT16) {
       dataset_->PushDenseSmallIntRows(reinterpret_cast<const int16_t*>(data), nrow, ncol_, layout, base_row, missing_sentinel_);

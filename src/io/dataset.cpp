@@ -1154,6 +1154,149 @@ template void Dataset::PushDenseSmallIntRows<uint16_t, true>(const uint16_t* dat
                                                              int is_row_major, data_size_t start_row,
                                                              double missing_sentinel);
 
+template <typename T>
+void Dataset::PushDenseFloatRows(const T* data, int32_t nrow, int32_t ncol,
+                                 int is_row_major, data_size_t start_row) {
+  if (is_finish_load_ || nrow <= 0 || ncol <= 0) {
+    return;
+  }
+  const int num_cols = std::min(ncol, num_total_features_);
+  struct ColPushInfo {
+    Bin* target = nullptr;
+    const BinMapper* mapper = nullptr;
+    uint32_t most_freq_bin = 0;
+    uint32_t bin_add_offset = 0;
+    int raw_feat_idx = -1;
+  };
+  std::vector<ColPushInfo> col_info(num_cols);
+  for (int col = 0; col < num_cols; ++col) {
+    const int feature_idx = used_feature_map_[col];
+    if (feature_idx < 0) {
+      continue;
+    }
+    const int sub = feature2subfeature_[feature_idx];
+    FeatureGroup* grp = feature_groups_[feature2group_[feature_idx]].get();
+    const BinMapper* mapper = FeatureBinMapper(feature_idx);
+    const uint32_t mfb = mapper->GetMostFreqBin();
+    const uint32_t base_off = grp->is_multi_val_ ? 1u : grp->bin_offsets_[sub];
+    col_info[col].target = grp->PushTargetBin(sub);
+    col_info[col].mapper = mapper;
+    col_info[col].most_freq_bin = mfb;
+    col_info[col].bin_add_offset = (mfb == 0u) ? (base_off - 1u) : base_off;
+    if (has_raw_) {
+      col_info[col].raw_feat_idx = numeric_feature_map_[feature_idx];
+    }
+  }
+
+  const int num_threads = OMP_NUM_THREADS();
+  if (is_row_major) {
+    // 2D L1-resident row x col tile: keeps both the row-major source tile
+    // (32 KB) and each column's BinMapper upper-bound table (<= 2 KB) hot in
+    // L1 cache while issuing contiguous PushBlock writes.
+    constexpr int32_t kMaxRowTile = (sizeof(T) <= 4) ? 128 : 64;
+    constexpr int kColTile = 64;
+    const int32_t tile_rows = std::min<int32_t>(
+        kMaxRowTile,
+        std::max<int32_t>(16, (nrow + num_threads * 4 - 1) / (num_threads * 4)));
+    const int32_t num_tiles = (nrow + tile_rows - 1) / tile_rows;
+    OMP_INIT_EX();
+    #pragma omp parallel for num_threads(num_threads) schedule(static)
+    for (int32_t tile = 0; tile < num_tiles; ++tile) {
+      OMP_LOOP_EX_BEGIN();
+      const int tid = omp_get_thread_num();
+      const int32_t r0 = tile * tile_rows;
+      const int32_t rb = std::min(nrow - r0, tile_rows);
+      T tile_buf[kColTile][kMaxRowTile];
+      uint32_t bins[kMaxRowTile];
+      for (int c0 = 0; c0 < num_cols; c0 += kColTile) {
+        const int cb = std::min(kColTile, num_cols - c0);
+        bool any_active = false;
+        for (int c = 0; c < cb; ++c) {
+          if (col_info[c0 + c].target != nullptr) {
+            any_active = true;
+            break;
+          }
+        }
+        if (!any_active) {
+          continue;
+        }
+        for (int32_t r = 0; r < rb; ++r) {
+          const T* row_ptr = data + static_cast<size_t>(r0 + r) * ncol + c0;
+          for (int c = 0; c < cb; ++c) {
+            tile_buf[c][r] = row_ptr[c];
+          }
+        }
+        for (int c = 0; c < cb; ++c) {
+          const ColPushInfo& info = col_info[c0 + c];
+          if (info.target == nullptr) {
+            continue;
+          }
+          const BinMapper* mapper = info.mapper;
+          const uint32_t mfb = info.most_freq_bin;
+          const uint32_t add_off = info.bin_add_offset;
+          const T* vals = tile_buf[c];
+          for (int32_t r = 0; r < rb; ++r) {
+            const uint32_t b = mapper->ValueToBin(static_cast<double>(vals[r]));
+            bins[r] = (b == mfb) ? Bin::kSkipBin : (b + add_off);
+          }
+          info.target->PushBlock(tid, start_row + r0, rb, bins);
+          if (has_raw_ && info.raw_feat_idx >= 0) {
+            float* raw = raw_data_[info.raw_feat_idx].data() + start_row + r0;
+            for (int32_t r = 0; r < rb; ++r) {
+              raw[r] = static_cast<float>(vals[r]);
+            }
+          }
+        }
+      }
+      OMP_LOOP_EX_END();
+    }
+    OMP_THROW_EX();
+  } else {
+    constexpr int32_t kMaxRowTile = 512;
+    const int32_t tile_rows = std::min<int32_t>(
+        kMaxRowTile,
+        std::max<int32_t>(32, (nrow + num_threads * 4 - 1) / (num_threads * 4)));
+    const int32_t num_tiles = (nrow + tile_rows - 1) / tile_rows;
+    OMP_INIT_EX();
+    #pragma omp parallel for num_threads(num_threads) schedule(static)
+    for (int32_t tile = 0; tile < num_tiles; ++tile) {
+      OMP_LOOP_EX_BEGIN();
+      const int tid = omp_get_thread_num();
+      const int32_t r0 = tile * tile_rows;
+      const int32_t rb = std::min(nrow - r0, tile_rows);
+      uint32_t bins[kMaxRowTile];
+      for (int col = 0; col < num_cols; ++col) {
+        const ColPushInfo& info = col_info[col];
+        if (info.target == nullptr) {
+          continue;
+        }
+        const BinMapper* mapper = info.mapper;
+        const uint32_t mfb = info.most_freq_bin;
+        const uint32_t add_off = info.bin_add_offset;
+        const T* vals = data + static_cast<size_t>(nrow) * col + r0;
+        for (int32_t r = 0; r < rb; ++r) {
+          const uint32_t b = mapper->ValueToBin(static_cast<double>(vals[r]));
+          bins[r] = (b == mfb) ? Bin::kSkipBin : (b + add_off);
+        }
+        info.target->PushBlock(tid, start_row + r0, rb, bins);
+        if (has_raw_ && info.raw_feat_idx >= 0) {
+          float* raw = raw_data_[info.raw_feat_idx].data() + start_row + r0;
+          for (int32_t r = 0; r < rb; ++r) {
+            raw[r] = static_cast<float>(vals[r]);
+          }
+        }
+      }
+      OMP_LOOP_EX_END();
+    }
+    OMP_THROW_EX();
+  }
+}
+
+template void Dataset::PushDenseFloatRows<float>(const float* data, int32_t nrow, int32_t ncol,
+                                                 int is_row_major, data_size_t start_row);
+template void Dataset::PushDenseFloatRows<double>(const double* data, int32_t nrow, int32_t ncol,
+                                                  int is_row_major, data_size_t start_row);
+
 void Dataset::FinishLoad() {
   if (is_finish_load_) {
     return;

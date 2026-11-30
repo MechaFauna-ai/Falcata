@@ -699,6 +699,21 @@ class Dataset {
                              double missing_sentinel =
                                  std::numeric_limits<double>::quiet_NaN());
 
+  /*!
+   * \brief Push a dense block of float32 or float64 rows directly without
+   *        per-row heap allocations, using L1-cache-resident 2D tiling for
+   *        row-major inputs and contiguous PushBlock writes. Bit-identical
+   *        to pushing every row through PushOneRow.
+   * \param data Pointer to the block's values
+   * \param nrow Number of rows in the block
+   * \param ncol Number of columns
+   * \param is_row_major 1 for row-major data, 0 for column-major
+   * \param start_row Dataset row index of the block's first row
+   */
+  template <typename T>
+  void PushDenseFloatRows(const T* data, int32_t nrow, int32_t ncol,
+                          int is_row_major, data_size_t start_row);
+
   #ifdef USE_CUDA
   /*! \brief Element type of a dense matrix handed to GPUBinDenseRows */
   enum class DenseBinnerDType : int {
