@@ -600,10 +600,104 @@ bool BuildEffectiveRowSets(
 // The max-bin-per-group gate on GPU only further restricts merges, so it can
 // be ignored conservatively. For the is_sparse second round we additionally
 // require every singleton's dense rate >= 0.4 so the round is a no-op.
+// Fast O(F) count-only certificate that Gate 1 alone blocks every pair of used
+// features (so BuildEffectiveRowSets and the pairwise bitmap check can be
+// skipped completely). Holds iff every pair (i, j) satisfies
+//   cnt[i] + cnt[j] > total_sample_cnt + kEFBMaxConflictCnt
+// (equivalently min1 + min2 > total_sample_cnt + kEFBMaxConflictCnt), and when
+// is_sparse, every feature has dense_rate >= 0.4.
+bool EFBNoBundlingPossibleByCounts(
+    const std::vector<std::unique_ptr<BinMapper>>& bin_mappers,
+    const EFBSampleView& sample, data_size_t total_sample_cnt,
+    const std::vector<int>& used_features, bool is_sparse) {
+  const int num_features = static_cast<int>(used_features.size());
+  if (num_features <= 1) {
+    return true;
+  }
+  if (total_sample_cnt <= 0) {
+    return false;
+  }
+  const int num_sample_col = sample.num_sample_col();
+  const int* num_per_col = sample.num_per_col();
+  const int64_t gate1_limit =
+      static_cast<int64_t>(total_sample_cnt) + kEFBMaxConflictCnt;
+  data_size_t min1 = std::numeric_limits<data_size_t>::max();
+  data_size_t min2 = std::numeric_limits<data_size_t>::max();
+  std::vector<int> non_default_features;
+  for (int i = 0; i < num_features; ++i) {
+    const int fidx = used_features[i];
+    if (fidx >= num_sample_col) {
+      return false;
+    }
+    const BinMapper* mapper = bin_mappers[fidx].get();
+    if (mapper->GetDefaultBin() == mapper->GetMostFreqBin()) {
+      const data_size_t c = num_per_col[fidx];
+      if (is_sparse &&
+          static_cast<double>(c) / total_sample_cnt < 0.4) {
+        return false;
+      }
+      if (c < min1) {
+        min2 = min1;
+        min1 = c;
+      } else if (c < min2) {
+        min2 = c;
+      }
+      if (min2 != std::numeric_limits<data_size_t>::max() &&
+          static_cast<int64_t>(min1) + min2 <= gate1_limit) {
+        return false;
+      }
+    } else {
+      non_default_features.push_back(fidx);
+    }
+  }
+  if (!non_default_features.empty()) {
+    std::vector<uint64_t> mask_buf;
+    for (int fidx : non_default_features) {
+      const int n = num_per_col[fidx];
+      const BinMapper* mapper = bin_mappers[fidx].get();
+      const uint64_t* most_freq = sample.MostFreqMask(fidx, *mapper, &mask_buf);
+      const size_t full_words = static_cast<size_t>(n) >> 6;
+      data_size_t mf_cnt = 0;
+      for (size_t w = 0; w < full_words; ++w) {
+        mf_cnt += PopCount64(most_freq[w]);
+      }
+      const int rem = n & 63;
+      if (rem != 0) {
+        mf_cnt += PopCount64(most_freq[full_words] & ((1ULL << rem) - 1));
+      }
+      data_size_t c = total_sample_cnt - mf_cnt;
+      if (c == 0) {
+        c = n;
+      }
+      if (is_sparse &&
+          static_cast<double>(c) / total_sample_cnt < 0.4) {
+        return false;
+      }
+      if (c < min1) {
+        min2 = min1;
+        min1 = c;
+      } else if (c < min2) {
+        min2 = c;
+      }
+      if (min2 != std::numeric_limits<data_size_t>::max() &&
+          static_cast<int64_t>(min1) + min2 <= gate1_limit) {
+        return false;
+      }
+    }
+  }
+  return static_cast<int64_t>(min1) + min2 > gate1_limit;
+}
+
 bool EFBNoBundlingPossible(const std::vector<uint64_t>& bitmaps,
                            const std::vector<data_size_t>& cnt,
                            data_size_t total_sample_cnt, bool is_sparse) {
   const int num_features = static_cast<int>(cnt.size());
+  if (num_features <= 1) {
+    return true;
+  }
+  if (total_sample_cnt <= 0) {
+    return false;
+  }
   const size_t words_per_feature = (static_cast<size_t>(total_sample_cnt) + 63) / 64;
   const data_size_t max_conflict = kEFBMaxConflictCnt;
   if (is_sparse) {
@@ -617,25 +711,57 @@ bool EFBNoBundlingPossible(const std::vector<uint64_t>& bitmaps,
       }
     }
   }
+  // Sort features by ascending count so Gate 1 (cnt[i] + cnt[j] > gate1_limit)
+  // terminates both inner and outer loops as soon as pairs exceed the limit.
+  const int64_t gate1_limit =
+      static_cast<int64_t>(total_sample_cnt) + max_conflict;
+  std::vector<int> order(num_features);
+  for (int i = 0; i < num_features; ++i) {
+    order[i] = i;
+  }
+  std::sort(order.begin(), order.end(),
+            [&cnt](int a, int b) { return cnt[a] < cnt[b]; });
+  int max_a = 0;
+  while (max_a + 1 < num_features &&
+         static_cast<int64_t>(cnt[order[max_a]]) + cnt[order[max_a + 1]] <= gate1_limit) {
+    ++max_a;
+  }
+  if (max_a == 0) {
+    return true;
+  }
   std::atomic<bool> no_merge_possible(true);
   #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(dynamic)
-  for (int i = 0; i < num_features; ++i) {
+  for (int a = 0; a < max_a; ++a) {
     if (!no_merge_possible.load(std::memory_order_relaxed)) {
       continue;
     }
+    const int i = order[a];
+    const data_size_t cnt_i = cnt[i];
     const uint64_t* bm_i = bitmaps.data() + static_cast<size_t>(i) * words_per_feature;
-    for (int j = i + 1; j < num_features; ++j) {
-      if (static_cast<int64_t>(cnt[i]) + cnt[j] >
-          static_cast<int64_t>(total_sample_cnt) + max_conflict) {
-        continue;  // gate1 blocks this pair in both orders
+    for (int b = a + 1; b < num_features; ++b) {
+      const int j = order[b];
+      const data_size_t cnt_j = cnt[j];
+      if (static_cast<int64_t>(cnt_i) + cnt_j > gate1_limit) {
+        break;  // all subsequent b' > b also fail Gate 1
+      }
+      if ((b & 15) == 0 && !no_merge_possible.load(std::memory_order_relaxed)) {
+        break;
       }
       const uint64_t* bm_j = bitmaps.data() + static_cast<size_t>(j) * words_per_feature;
+      const int64_t pair_max_conflict =
+          std::min<int64_t>(max_conflict, std::max(cnt_i, cnt_j) / 2);
       int64_t conflict = 0;
       for (size_t w = 0; w < words_per_feature; ++w) {
-        conflict += PopCount64(bm_i[w] & bm_j[w]);
+        const uint64_t overlap = bm_i[w] & bm_j[w];
+        if (overlap != 0) {
+          conflict += PopCount64(overlap);
+          if (conflict > pair_max_conflict) {
+            break;
+          }
+        }
       }
       // accepted in at least one processing order?
-      if (conflict <= max_conflict && conflict <= std::max(cnt[i], cnt[j]) / 2) {
+      if (conflict <= pair_max_conflict) {
         no_merge_possible.store(false, std::memory_order_relaxed);
         break;
       }
@@ -673,6 +799,19 @@ std::vector<std::vector<int>> FastFeatureBundling(
   const int* num_per_col = sample.num_per_col();
   const bool precheck_enabled = FalcataPlan::Get().efb_precheck;
   const bool precheck_verify = FalcataVerifyEnabled();
+  // O(F) count-only fast path: if Gate 1 alone blocks every pair of features,
+  // skip BuildEffectiveRowSets and the pairwise bitmap scan completely.
+  const bool count_precheck_fired =
+      precheck_enabled &&
+      (used_features.size() <= 1 ||
+       EFBNoBundlingPossibleByCounts(bin_mappers, sample, total_sample_cnt,
+                                     used_features, is_sparse));
+  if (count_precheck_fired && !precheck_verify) {
+    Log::Debug("EFB precheck: no bundling possible (count gate), skipping group search "
+               "(disable with FALCATA_EFB_PRECHECK=0)");
+    return SingleFeatureGroupsShuffled(used_features, num_data,
+                                       multi_val_group);
+  }
   // The effective row-id sets of all used features as bitmaps: the precheck's
   // input and, if it does not fire, the group search's (counted against and
   // marked into the groups' conflict bitmaps a word at a time), so bundling
@@ -685,10 +824,10 @@ std::vector<std::vector<int>> FastFeatureBundling(
       BuildEffectiveRowSets(bin_mappers, sample, total_sample_cnt,
                             used_features, &set_bitmaps, &set_counts);
   const bool precheck_fired =
-      precheck_enabled &&
-      (used_features.size() <= 1 ||
-       (have_set_bitmaps && EFBNoBundlingPossible(set_bitmaps, set_counts,
-                                                  total_sample_cnt, is_sparse)));
+      count_precheck_fired ||
+      (precheck_enabled && have_set_bitmaps &&
+       EFBNoBundlingPossible(set_bitmaps, set_counts,
+                             total_sample_cnt, is_sparse));
   if (precheck_fired && !precheck_verify) {
     Log::Debug("EFB precheck: no bundling possible, skipping group search "
                "(disable with FALCATA_EFB_PRECHECK=0)");

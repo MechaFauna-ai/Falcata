@@ -29,6 +29,9 @@ std::vector<std::vector<int>> FindGroupsOnRowSetBitmaps(const std::vector<std::u
                                                         data_size_t total_sample_cnt, data_size_t num_data,
                                                         bool is_use_gpu, bool is_sparse,
                                                         std::vector<int8_t>* multi_val_group, size_t min_bitmap_count);
+bool EFBNoBundlingPossible(const std::vector<uint64_t>& bitmaps,
+                           const std::vector<data_size_t>& cnt,
+                           data_size_t total_sample_cnt, bool is_sparse);
 }  // namespace Falcata
 
 using Falcata::BinMapper;
@@ -245,5 +248,49 @@ TEST(FindBin, LeavesTheSampledValuesInPlace) {
     } else {
       EXPECT_EQ(values[i], before[i]) << i;
     }
+  }
+}
+
+TEST(EFBNoBundlingPossible, SortedGate1AndEarlyExit) {
+  const data_size_t S = 256;
+  const size_t W = (static_cast<size_t>(S) + 63) / 64;
+  auto make_bm = [&](const std::vector<std::vector<int>>& cols,
+                     std::vector<data_size_t>* cnt_out) {
+    std::vector<uint64_t> bm(cols.size() * W, 0);
+    cnt_out->resize(cols.size());
+    for (size_t f = 0; f < cols.size(); ++f) {
+      (*cnt_out)[f] = static_cast<data_size_t>(cols[f].size());
+      for (int r : cols[f]) {
+        bm[f * W + (r >> 6)] |= 1ULL << (r & 63);
+      }
+    }
+    return bm;
+  };
+  auto range_vec = [](int lo, int hi) {
+    std::vector<int> v;
+    for (int i = lo; i < hi; ++i) v.push_back(i);
+    return v;
+  };
+
+  // 1. All features > 50% dense -> Gate 1 blocks every pair
+  {
+    std::vector<data_size_t> cnt;
+    auto bm = make_bm({range_vec(0, 200), range_vec(50, 250), range_vec(0, 150)}, &cnt);
+    EXPECT_TRUE(Falcata::EFBNoBundlingPossible(bm, cnt, S, false));
+    EXPECT_TRUE(Falcata::EFBNoBundlingPossible(bm, cnt, S, true));
+  }
+  // 2. Sparse pair passes Gate 1 but collides at row 0 -> early exit returns true
+  {
+    std::vector<data_size_t> cnt;
+    auto bm = make_bm({range_vec(0, 200), {0, 10, 20, 30}, {0, 40, 50, 60}}, &cnt);
+    EXPECT_TRUE(Falcata::EFBNoBundlingPossible(bm, cnt, S, false));
+    // Under is_sparse, dense_rate < 0.4 rejects certificate
+    EXPECT_FALSE(Falcata::EFBNoBundlingPossible(bm, cnt, S, true));
+  }
+  // 3. Disjoint sparse pair (no conflict) -> certificate must be false
+  {
+    std::vector<data_size_t> cnt;
+    auto bm = make_bm({range_vec(0, 200), {0, 10, 20, 30}, {1, 40, 50, 60}}, &cnt);
+    EXPECT_FALSE(Falcata::EFBNoBundlingPossible(bm, cnt, S, false));
   }
 }

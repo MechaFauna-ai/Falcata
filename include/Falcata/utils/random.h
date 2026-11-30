@@ -8,10 +8,10 @@
 
 #include <Falcata/utils/log.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <random>
-#include <set>
 #include <vector>
 
 namespace Falcata {
@@ -75,10 +75,11 @@ class Random {
   */
   inline std::vector<int> Sample(int N, int K) {
     std::vector<int> ret;
-    ret.reserve(K);
     if (K > N || K <= 0) {
       return ret;
-    } else if (K == N) {
+    }
+    ret.reserve(K);
+    if (K == N) {
       for (int i = 0; i < N; ++i) {
         ret.push_back(i);
       }
@@ -89,22 +90,102 @@ class Random {
           ret.push_back(i);
         }
       }
-    } else {
-      std::set<int> sample_set;
+    } else if (K == 1) {
+      ret.push_back(NextInt(0, N));
+    } else if (K <= 16) {
       for (int r = N - K; r < N; ++r) {
         int v = NextInt(0, r + 1);
-        if (!sample_set.insert(v).second) {
-          sample_set.insert(r);
+        bool found = false;
+        for (int existing : ret) {
+          if (existing == v) {
+            found = true;
+            break;
+          }
+        }
+        ret.push_back(found ? r : v);
+      }
+      std::sort(ret.begin(), ret.end());
+    } else if (static_cast<uint64_t>(N) <= static_cast<uint64_t>(K) * 256ULL &&
+               N <= (64 << 20)) {
+      const size_t num_words = (static_cast<size_t>(N) + 63) / 64;
+      std::vector<uint64_t> bits(num_words, 0);
+      for (int r = N - K; r < N; ++r) {
+        int v = NextInt(0, r + 1);
+        uint64_t& w = bits[static_cast<size_t>(v) >> 6];
+        const uint64_t mask = 1ULL << (v & 63);
+        if ((w & mask) == 0) {
+          w |= mask;
+        } else {
+          bits[static_cast<size_t>(r) >> 6] |= 1ULL << (r & 63);
         }
       }
-      for (auto iter = sample_set.begin(); iter != sample_set.end(); ++iter) {
-        ret.push_back(*iter);
+      for (size_t wi = 0; wi < num_words; ++wi) {
+        uint64_t w = bits[wi];
+        const int base = static_cast<int>(wi << 6);
+        while (w != 0) {
+          ret.push_back(base + CountTrailingZeros64(w));
+          w &= (w - 1);
+        }
       }
+    } else {
+      // Flat open-addressed power-of-2 hash table (load factor <= 0.5)
+      // replacing std::set<int> to eliminate per-element RB-tree allocations.
+      size_t cap = 64;
+      unsigned int bits = 6;
+      const size_t min_cap = static_cast<size_t>(K) * 2;
+      while (cap < min_cap) {
+        cap <<= 1;
+        ++bits;
+      }
+      const size_t mask = cap - 1;
+      const unsigned int shift = 32 - bits;
+      std::vector<int> table(cap, -1);
+      for (int r = N - K; r < N; ++r) {
+        int v = NextInt(0, r + 1);
+        size_t pos = static_cast<size_t>(
+            (static_cast<uint32_t>(v) * 2654435761u) >> shift) & mask;
+        bool found = false;
+        while (true) {
+          const int cur = table[pos];
+          if (cur == -1) {
+            table[pos] = v;
+            ret.push_back(v);
+            break;
+          }
+          if (cur == v) {
+            found = true;
+            break;
+          }
+          pos = (pos + 1) & mask;
+        }
+        if (found) {
+          size_t rpos = static_cast<size_t>(
+              (static_cast<uint32_t>(r) * 2654435761u) >> shift) & mask;
+          while (table[rpos] != -1) {
+            rpos = (rpos + 1) & mask;
+          }
+          table[rpos] = r;
+          ret.push_back(r);
+        }
+      }
+      std::sort(ret.begin(), ret.end());
     }
     return ret;
   }
 
  private:
+  static inline int CountTrailingZeros64(uint64_t v) {
+#if defined(__GNUC__) || defined(__clang__)
+    return __builtin_ctzll(v);
+#else
+    static constexpr uint8_t kDeBruijn64[64] = {
+        0, 1, 48, 2, 57, 49, 28, 3, 61, 58, 50, 42, 38, 29, 17, 4,
+        62, 55, 59, 36, 53, 51, 43, 22, 45, 39, 33, 30, 24, 18, 12, 5,
+        63, 47, 56, 27, 60, 41, 37, 16, 54, 35, 52, 21, 44, 32, 23, 11,
+        46, 26, 40, 15, 34, 20, 31, 10, 25, 14, 19, 9, 13, 8, 7, 6};
+    return kDeBruijn64[((v & (0ULL - v)) * 0x03f79d71b4cb0a89ULL) >> 58];
+#endif
+  }
   // upper_bound - lower_bound, which must be in [1, INT_MAX]
   static inline int Range(int lower_bound, int upper_bound) {
     const int64_t range = static_cast<int64_t>(upper_bound) - lower_bound;

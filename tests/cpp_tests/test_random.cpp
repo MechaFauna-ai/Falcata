@@ -8,6 +8,7 @@
 #include <Falcata/utils/random.h>
 
 #include <limits>
+#include <set>
 #include <stdexcept>
 #include <vector>
 
@@ -43,4 +44,54 @@ TEST(Random, SeededSequenceIsUnchanged) {
   EXPECT_EQ(ints, std::vector<int>({557, 348, 367, 998, 289, 904}));
   EXPECT_EQ(shorts, std::vector<int>({16, 14, 19, 19, 19, 10}));
   EXPECT_EQ(r.Sample(100, 5), std::vector<int>({24, 37, 52, 65, 69}));
+}
+
+// Verify Random::Sample produces the exact same sorted indices and leaves the
+// generator in the exact same state as the classic std::set Floyd algorithm
+// across every size regime (K<=0, K>N, K==1, small linear, bitset, hash table).
+TEST(Random, SampleMatchesReferenceAcrossRegimes) {
+  auto ref_floyd = [](Falcata::Random* rng, int N, int K) {
+    std::set<int> s;
+    for (int r = N - K; r < N; ++r) {
+      int v = rng->NextInt(0, r + 1);
+      if (!s.insert(v).second) {
+        s.insert(r);
+      }
+    }
+    return std::vector<int>(s.begin(), s.end());
+  };
+
+  // Edge cases: K <= 0, K > N, K == N
+  {
+    Falcata::Random r(7);
+    EXPECT_TRUE(r.Sample(10, 0).empty());
+    EXPECT_TRUE(r.Sample(10, -5).empty());
+    EXPECT_TRUE(r.Sample(10, 11).empty());
+    EXPECT_EQ(r.Sample(5, 5), std::vector<int>({0, 1, 2, 3, 4}));
+  }
+
+  // All Floyd regimes: K == 1, linear (K <= 16), bitset (N <= 256*K), hash table (N > 256*K)
+  const std::vector<std::pair<int, int>> cases = {
+      {1000, 1},
+      {100, 2},
+      {500, 16},
+      {5000, 17},
+      {100000, 1000},     // bitset regime (N / K = 100 <= 256)
+      {500000, 1000},     // hash-table regime (N / K = 500 > 256)
+      {1000000, 3000},    // hash-table regime
+      {2000000, 50000},   // bitset regime (N / K = 40 <= 256)
+  };
+  for (size_t c = 0; c < cases.size(); ++c) {
+    const int N = cases[c].first;
+    const int K = cases[c].second;
+    const int seed = 101 + static_cast<int>(c) * 17;
+    Falcata::Random r_fast(seed);
+    Falcata::Random r_ref(seed);
+    const auto got = r_fast.Sample(N, K);
+    const auto exp = ref_floyd(&r_ref, N, K);
+    EXPECT_EQ(got, exp) << "N=" << N << " K=" << K;
+    // PRNG state must match identically after Sample()
+    EXPECT_EQ(r_fast.NextInt(0, 1000000), r_ref.NextInt(0, 1000000))
+        << "PRNG state mismatch for N=" << N << " K=" << K;
+  }
 }
