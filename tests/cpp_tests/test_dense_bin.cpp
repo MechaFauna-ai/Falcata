@@ -7,6 +7,7 @@
 
 #include <Falcata/bin.h>
 
+#include <cstring>
 #include <memory>
 #include <vector>
 
@@ -100,4 +101,168 @@ TEST(DenseBin, MaxStoredBinIsTheLargestStoredValue) {
   std::unique_ptr<Bin> zeros(Bin::CreateDenseBin(7, 16));
   zeros->FinishLoad();
   EXPECT_EQ(zeros->MaxStoredBin(), 0u);
+}
+
+// zero_init=false skips the upfront memset and 4-bit odd-nibble staging buffer
+// for callers that immediately overwrite every entry (LoadFromMemory / CopySubrow).
+TEST(DenseBin, UninitializedOverwritePathsMatchZeroInit) {
+  for (const int num_bin : {16, 255, 60000, 70000}) {
+    const data_size_t n = 1001;
+    std::unique_ptr<Bin> src(Bin::CreateDenseBin(n, num_bin));
+    for (data_size_t i = 0; i < n; ++i) {
+      src->Push(0, i, static_cast<uint32_t>(i % num_bin));
+    }
+    src->FinishLoad();
+
+    // 1. LoadFromMemory (contiguous and indexed odd-row copy) into zero_init=false bin
+    std::unique_ptr<Bin> loaded(Bin::CreateDenseBin(n, num_bin, /*zero_init=*/false));
+    loaded->LoadFromMemory(src->get_data(), {});
+    std::unique_ptr<BinIterator> sit(src->GetIterator(0, static_cast<uint32_t>(num_bin - 1), 0));
+    std::unique_ptr<BinIterator> lit(loaded->GetIterator(0, static_cast<uint32_t>(num_bin - 1), 0));
+    for (data_size_t i = 0; i < n; ++i) {
+      EXPECT_EQ(lit->RawGet(i), sit->RawGet(i)) << "num_bin=" << num_bin << " i=" << i;
+    }
+
+    // Indexed LoadFromMemory with an odd row count
+    std::vector<data_size_t> odd_idx;
+    for (data_size_t i = 0; i < n; i += 2) {
+      odd_idx.push_back(i);  // 501 entries (odd)
+    }
+    std::unique_ptr<Bin> idx_loaded(
+        Bin::CreateDenseBin(static_cast<data_size_t>(odd_idx.size()), num_bin, /*zero_init=*/false));
+    idx_loaded->LoadFromMemory(src->get_data(), odd_idx);
+    std::unique_ptr<BinIterator> ilit(idx_loaded->GetIterator(0, static_cast<uint32_t>(num_bin - 1), 0));
+    for (size_t i = 0; i < odd_idx.size(); ++i) {
+      EXPECT_EQ(ilit->RawGet(static_cast<data_size_t>(i)), sit->RawGet(odd_idx[i]));
+    }
+
+    // 2. CopySubrow (pre-poisoned buffer so partial-copy tail zeroing is actually exercised)
+    std::vector<data_size_t> used;
+    for (data_size_t i = 1; i < n; i += 2) {
+      used.push_back(i);
+    }
+    const data_size_t sub_n = static_cast<data_size_t>(used.size());
+    std::unique_ptr<Bin> sub(Bin::CreateDenseBin(sub_n + 5, num_bin, /*zero_init=*/false));
+    const size_t raw_bytes = (num_bin <= 16) ? static_cast<size_t>((sub_n + 5 + 1) / 2)
+                             : (num_bin <= 256) ? static_cast<size_t>(sub_n + 5)
+                             : (num_bin <= 65536) ? static_cast<size_t>(sub_n + 5) * 2
+                             : static_cast<size_t>(sub_n + 5) * 4;
+    std::memset(sub->get_data(), 0x55, raw_bytes);
+    sub->CopySubrow(src.get(), used.data(), sub_n);
+    std::unique_ptr<BinIterator> subit(sub->GetIterator(0, static_cast<uint32_t>(num_bin - 1), 0));
+    for (data_size_t i = 0; i < sub_n; ++i) {
+      EXPECT_EQ(subit->RawGet(i), sit->RawGet(used[i])) << "num_bin=" << num_bin << " sub i=" << i;
+    }
+    for (data_size_t i = sub_n; i < sub_n + 5; ++i) {
+      EXPECT_EQ(subit->RawGet(i), 0u) << "tail not zeroed at " << i;
+    }
+
+    // 3. ReSize retains capacity on shrink and in-place re-grow (no reallocation, zeros exposed tail)
+    std::unique_ptr<Bin> clone(loaded->Clone());
+    void* orig_ptr = clone->get_data();
+    clone->ReSize(n - 20);
+    EXPECT_EQ(clone->get_data(), orig_ptr);
+    clone->ReSize(n);
+    EXPECT_EQ(clone->get_data(), orig_ptr);
+    std::unique_ptr<BinIterator> cit(clone->GetIterator(0, static_cast<uint32_t>(num_bin - 1), 0));
+    EXPECT_EQ(cit->RawGet(n - 21), sit->RawGet(n - 21));
+    for (data_size_t i = n - 20; i < n; ++i) {
+      EXPECT_EQ(cit->RawGet(i), 0u) << "in-place regrow tail not zeroed at " << i;
+    }
+    clone->ReSize(n + 17);
+    std::unique_ptr<BinIterator> git(clone->GetIterator(0, static_cast<uint32_t>(num_bin - 1), 0));
+    EXPECT_EQ(git->RawGet(n - 21), sit->RawGet(n - 21));
+    for (data_size_t i = n; i < n + 17; ++i) {
+      EXPECT_EQ(git->RawGet(i), 0u);
+    }
+  }
+}
+
+// Verify SparseBin::FinishLoad across all thread-buffer layouts (single tid=0,
+// single tid>0, sorted disjoint in-order with tid=0 lowest, sorted disjoint
+// out-of-order tids, and overlapping/unsorted fallback) plus LoadFromMemory
+// round-trip against an independent expected vector.
+TEST(SparseBin, FinishLoadFastPathsAndFallback) {
+  auto collect = [](const Bin& bin, data_size_t n) {
+    std::unique_ptr<BinIterator> it(bin.GetIterator(1, 100, 0));
+    std::vector<uint32_t> out(n);
+    for (data_size_t i = 0; i < n; ++i) {
+      out[i] = it->RawGet(i);
+    }
+    return out;
+  };
+  const data_size_t n = 40;
+  // Independent expected output (no dependency on FinishLoad implementation)
+  std::vector<uint32_t> expected(n, 0);
+  for (data_size_t i = 0; i < n; i += 3) {
+    expected[i] = static_cast<uint32_t>((i % 15) + 1);
+  }
+
+  // 1. Single non-empty buffer at tid == 0 + LoadFromMemory round-trip
+  {
+    std::unique_ptr<Bin> b(Bin::CreateSparseBin(n, 64));
+    b->ReservePushThreads(4);
+    for (data_size_t i = 0; i < n; i += 3) {
+      b->Push(0, i, expected[i]);
+    }
+    b->FinishLoad();
+    EXPECT_EQ(collect(*b, n), expected);
+
+    struct VectorWriter : public Falcata::BinaryWriter {
+      std::vector<char> data;
+      size_t Write(const void* ptr, size_t bytes) override {
+        const char* c = reinterpret_cast<const char*>(ptr);
+        data.insert(data.end(), c, c + bytes);
+        return bytes;
+      }
+    } writer;
+    b->SaveBinaryToFile(&writer);
+    std::unique_ptr<Bin> loaded(Bin::CreateSparseBin(n, 64));
+    loaded->LoadFromMemory(writer.data.data(), {});
+    EXPECT_EQ(collect(*loaded, n), expected);
+  }
+  // 2. Single non-empty buffer at tid > 0
+  {
+    std::unique_ptr<Bin> b(Bin::CreateSparseBin(n, 64));
+    b->ReservePushThreads(4);
+    for (data_size_t i = 0; i < n; i += 3) {
+      b->Push(2, i, expected[i]);
+    }
+    b->FinishLoad();
+    EXPECT_EQ(collect(*b, n), expected);
+  }
+  // 3. Disjoint sorted buffers in tid order (non_empty[0] == 0 fast path)
+  {
+    std::unique_ptr<Bin> b(Bin::CreateSparseBin(n, 64));
+    b->ReservePushThreads(4);
+    for (data_size_t i = 0; i < n; i += 3) {
+      const int tid = (i < 15) ? 0 : ((i < 30) ? 1 : 2);
+      b->Push(tid, i, expected[i]);
+    }
+    b->FinishLoad();
+    EXPECT_EQ(collect(*b, n), expected);
+  }
+  // 4. Disjoint sorted buffers in non-zero-first tid order (merged path)
+  {
+    std::unique_ptr<Bin> b(Bin::CreateSparseBin(n, 64));
+    b->ReservePushThreads(4);
+    for (data_size_t i = 0; i < n; i += 3) {
+      const int tid = (i < 15) ? 3 : ((i < 30) ? 0 : 1);
+      b->Push(tid, i, expected[i]);
+    }
+    b->FinishLoad();
+    EXPECT_EQ(collect(*b, n), expected);
+  }
+  // 5. Interleaved/unsorted fallback across threads
+  {
+    std::unique_ptr<Bin> b(Bin::CreateSparseBin(n, 64));
+    b->ReservePushThreads(4);
+    for (data_size_t i = n - 1; i >= 0; --i) {
+      if (i % 3 == 0) {
+        b->Push(i % 4, i, expected[i]);
+      }
+    }
+    b->FinishLoad();
+    EXPECT_EQ(collect(*b, n), expected);
+  }
 }

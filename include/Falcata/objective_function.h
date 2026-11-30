@@ -158,6 +158,27 @@ class ObjectiveFunction {
 
   #ifdef USE_CUDA
   /*!
+  * \brief Per-1024-row block min/max partials produced by a CUDA objective's
+  * GetGradients kernel (cuda_plan key grad_minmax_fuse) so CUDAGradientDiscretizer
+  * can skip its full-dataset ReduceMinMax pass.
+  */
+  struct CUDAPrecomputedGradMinMax {
+    static constexpr int kBlockSize = 1024;
+    const score_t* grad_min_blocks = nullptr;
+    const score_t* grad_max_blocks = nullptr;
+    const score_t* hess_min_blocks = nullptr;
+    const score_t* hess_max_blocks = nullptr;
+    const score_t* for_gradients = nullptr;
+    const score_t* for_hessians = nullptr;
+    data_size_t num_data = 0;
+    int num_blocks = 0;
+  };
+
+  virtual bool GetPrecomputedGradMinMax(int /*class_id*/, CUDAPrecomputedGradMinMax* /*out*/) const {
+    return false;
+  }
+
+  /*!
   * \brief Closed-form output transform of a CUDA objective so CUDA metrics can fuse it into their eval kernels
   */
   enum class CUDAOutputTransform {

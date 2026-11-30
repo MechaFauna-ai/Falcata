@@ -699,6 +699,21 @@ class Dataset {
                              double missing_sentinel =
                                  std::numeric_limits<double>::quiet_NaN());
 
+  /*!
+   * \brief Push a dense block of float32 or float64 rows directly without
+   *        per-row heap allocations, using L1-cache-resident 2D tiling for
+   *        row-major inputs and contiguous PushBlock writes. Bit-identical
+   *        to pushing every row through PushOneRow.
+   * \param data Pointer to the block's values
+   * \param nrow Number of rows in the block
+   * \param ncol Number of columns
+   * \param is_row_major 1 for row-major data, 0 for column-major
+   * \param start_row Dataset row index of the block's first row
+   */
+  template <typename T>
+  void PushDenseFloatRows(const T* data, int32_t nrow, int32_t ncol,
+                          int is_row_major, data_size_t start_row);
+
   #ifdef USE_CUDA
   /*! \brief Element type of a dense matrix handed to GPUBinDenseRows */
   enum class DenseBinnerDType : int {
@@ -749,13 +764,71 @@ class Dataset {
    * \param ncol Number of columns
    * \param host_input_possible true when host-resident chunks may be pushed
    *        (reserves device budget for the input staging ring)
+   * \param input_is_device true when the session's first chunk is
+   *        device-resident (selects the float32 / 16-bit tile binning of
+   *        cuda_plan key construct_tile_bin_f32 for the whole session)
    * \param missing_sentinel Raw value binned as if it were NaN (LUT dtypes
    *        only; NaN disables the rewrite)
    */
   CUDADenseBinnerCtx* GPUDenseBinnerBegin(DenseBinnerDType dtype, int ncol,
                                           bool host_input_possible,
+                                          bool input_is_device,
                                           double missing_sentinel);
   #endif  // USE_CUDA
+
+  /*!
+   * \brief Precomputed per-column target and bin-encoding metadata for block-wise
+   *        pushes (e.g. direct Arrow ingestion). Must stay in sync with
+   *        FeatureGroup::EncodeBinForPush / PushData. Obtain before FinishLoad()
+   *        and after ResizeRaw(); raw_data is invalidated by any subsequent resize.
+   */
+  struct ColumnPushHandle {
+    Bin* target = nullptr;
+    const BinMapper* mapper = nullptr;
+    uint32_t most_freq_bin = 0;
+    uint32_t bin_add_offset = 0;
+    float* raw_data = nullptr;
+    int group_id = -1;
+
+    inline uint32_t EncodeValue(double value) const {
+      const uint32_t b = mapper->ValueToBin(value);
+      return (b == most_freq_bin) ? Bin::kSkipBin : (b + bin_add_offset);
+    }
+  };
+
+  /*!
+   * \brief Return the ColumnPushHandle for raw input column \p col, or an empty
+   *        handle (target == nullptr) if loading is finished or the column is
+   *        out of range / ignored.
+   */
+  inline ColumnPushHandle GetColumnPushHandle(int col) {
+    ColumnPushHandle h;
+    if (is_finish_load_ || col < 0 || col >= num_total_features_) {
+      return h;
+    }
+    const int feature_idx = used_feature_map_[col];
+    if (feature_idx < 0) {
+      return h;
+    }
+    const int group = feature2group_[feature_idx];
+    const int sub = feature2subfeature_[feature_idx];
+    FeatureGroup* grp = feature_groups_[group].get();
+    const BinMapper* mapper = grp->bin_mappers_[sub].get();
+    const uint32_t mfb = mapper->GetMostFreqBin();
+    const uint32_t base_off = grp->is_multi_val_ ? 1u : grp->bin_offsets_[sub];
+    h.target = grp->PushTargetBin(sub);
+    h.mapper = mapper;
+    h.most_freq_bin = mfb;
+    h.bin_add_offset = (mfb == 0u) ? (base_off - 1u) : base_off;
+    h.group_id = group;
+    if (has_raw_) {
+      const int feat_ind = numeric_feature_map_[feature_idx];
+      if (feat_ind >= 0) {
+        h.raw_data = raw_data_[feat_ind].data();
+      }
+    }
+    return h;
+  }
 
   inline void PushOneRow(int tid, data_size_t row_idx, const std::vector<double>& feature_values) {
     for (size_t i = 0; i < feature_values.size() && i < static_cast<size_t>(num_total_features_); ++i) {
