@@ -699,6 +699,21 @@ class Dataset {
                              double missing_sentinel =
                                  std::numeric_limits<double>::quiet_NaN());
 
+  /*!
+   * \brief Push a dense block of float32 or float64 rows directly without
+   *        per-row heap allocations, using L1-cache-resident 2D tiling for
+   *        row-major inputs and contiguous PushBlock writes. Bit-identical
+   *        to pushing every row through PushOneRow.
+   * \param data Pointer to the block's values
+   * \param nrow Number of rows in the block
+   * \param ncol Number of columns
+   * \param is_row_major 1 for row-major data, 0 for column-major
+   * \param start_row Dataset row index of the block's first row
+   */
+  template <typename T>
+  void PushDenseFloatRows(const T* data, int32_t nrow, int32_t ncol,
+                          int is_row_major, data_size_t start_row);
+
   #ifdef USE_CUDA
   /*! \brief Element type of a dense matrix handed to GPUBinDenseRows */
   enum class DenseBinnerDType : int {
@@ -749,11 +764,15 @@ class Dataset {
    * \param ncol Number of columns
    * \param host_input_possible true when host-resident chunks may be pushed
    *        (reserves device budget for the input staging ring)
+   * \param input_is_device true when the session's first chunk is
+   *        device-resident (selects the float32 / 16-bit tile binning of
+   *        cuda_plan key construct_tile_bin_f32 for the whole session)
    * \param missing_sentinel Raw value binned as if it were NaN (LUT dtypes
    *        only; NaN disables the rewrite)
    */
   CUDADenseBinnerCtx* GPUDenseBinnerBegin(DenseBinnerDType dtype, int ncol,
                                           bool host_input_possible,
+                                          bool input_is_device,
                                           double missing_sentinel);
   #endif  // USE_CUDA
 
