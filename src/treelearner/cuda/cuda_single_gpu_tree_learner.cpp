@@ -611,6 +611,7 @@ void CUDASingleGPUTreeLearner::BeforeTrain() {
         /*precomputed_chunk_sums=*/true);
       cuda_larger_leaf_splits_->InitValues();
       larger_leaf_initialized = true;
+      set_partition_pack_gh();
       cuda_histogram_constructor_->BeforeTrain(
         reinterpret_cast<const score_t*>(cuda_gradient_discretizer_->discretized_gradients_and_hessians()), nullptr);
     } else {
