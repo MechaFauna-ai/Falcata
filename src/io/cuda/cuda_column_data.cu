@@ -92,6 +92,182 @@ void CUDAColumnData::LaunchCopySubrowKernel(uint8_t* const* in_cuda_data_by_colu
   CUDASUCCESS_OR_FATAL(cudaGetLastError());
 }
 
+namespace {
+
+template <typename BIN_TYPE>
+__global__ void TransposePartitionKernel(
+    uint8_t* const* __restrict__ d_col_ptrs,
+    const uint8_t* __restrict__ d_col_bit_types,
+    const data_size_t num_data,
+    const int col_start,
+    const int width,
+    BIN_TYPE* __restrict__ out_partition) {
+  __shared__ BIN_TYPE smem[32][33];
+  const data_size_t tile_r = static_cast<data_size_t>(blockIdx.x) * 32;
+  const int tile_c = static_cast<int>(blockIdx.y) * 32;
+  const int tx = static_cast<int>(threadIdx.x);
+  const int ty = static_cast<int>(threadIdx.y);
+  const data_size_t r_read = tile_r + tx;
+  if (r_read < num_data) {
+    #pragma unroll
+    for (int k = 0; k < 4; ++k) {
+      const int lc = ty + k * 8;
+      const int c = tile_c + lc;
+      if (c < width) {
+        const int gcol = col_start + c;
+        const uint8_t* ptr = d_col_ptrs[gcol];
+        const uint8_t bt = d_col_bit_types[gcol];
+        BIN_TYPE val = 0;
+        if (bt == kNibbleColumnBitType) {
+          val = static_cast<BIN_TYPE>((ptr[r_read >> 1] >> ((r_read & 1) << 2)) & 0xf);
+        } else if (bt == 8) {
+          val = static_cast<BIN_TYPE>(ptr[r_read]);
+        } else if (bt == 16) {
+          val = static_cast<BIN_TYPE>(reinterpret_cast<const uint16_t*>(ptr)[r_read]);
+        } else {
+          val = static_cast<BIN_TYPE>(reinterpret_cast<const uint32_t*>(ptr)[r_read]);
+        }
+        smem[lc][tx] = val;
+      }
+    }
+  }
+  __syncthreads();
+  const int c_write = tile_c + tx;
+  if (c_write < width) {
+    #pragma unroll
+    for (int k = 0; k < 4; ++k) {
+      const int lr = ty + k * 8;
+      const data_size_t r_write = tile_r + lr;
+      if (r_write < num_data) {
+        out_partition[static_cast<size_t>(r_write) * static_cast<size_t>(width) + c_write] =
+            smem[tx][lr];
+      }
+    }
+  }
+}
+
+__global__ void TransposePartitionPacked4BitKernel(
+    uint8_t* const* __restrict__ d_col_ptrs,
+    const uint8_t* __restrict__ d_col_bit_types,
+    const data_size_t num_data,
+    const int col_start,
+    const int width,
+    const int packed_width,
+    uint8_t* __restrict__ out_partition) {
+  __shared__ uint8_t smem[32][33];
+  const data_size_t tile_r = static_cast<data_size_t>(blockIdx.x) * 32;
+  const int tile_c = static_cast<int>(blockIdx.y) * 32;
+  const int tx = static_cast<int>(threadIdx.x);
+  const int ty = static_cast<int>(threadIdx.y);
+  const data_size_t r_read = tile_r + tx;
+  if (r_read < num_data) {
+    #pragma unroll
+    for (int k = 0; k < 4; ++k) {
+      const int lc = ty + k * 8;
+      const int c = tile_c + lc;
+      if (c < width) {
+        const int gcol = col_start + c;
+        const uint8_t* ptr = d_col_ptrs[gcol];
+        const uint8_t bt = d_col_bit_types[gcol];
+        uint8_t val = 0;
+        if (bt == kNibbleColumnBitType) {
+          val = static_cast<uint8_t>((ptr[r_read >> 1] >> ((r_read & 1) << 2)) & 0xf);
+        } else if (bt == 8) {
+          val = ptr[r_read];
+        } else if (bt == 16) {
+          val = static_cast<uint8_t>(reinterpret_cast<const uint16_t*>(ptr)[r_read]);
+        } else {
+          val = static_cast<uint8_t>(reinterpret_cast<const uint32_t*>(ptr)[r_read]);
+        }
+        smem[lc][tx] = val;
+      }
+    }
+  }
+  __syncthreads();
+  if (tx < 16) {
+    const int c_even = tile_c + (tx << 1);
+    if (c_even < width) {
+      const bool has_odd = (c_even + 1 < width);
+      const int out_byte_col = (tile_c >> 1) + tx;
+      #pragma unroll
+      for (int k = 0; k < 4; ++k) {
+        const int lr = ty + k * 8;
+        const data_size_t r_write = tile_r + lr;
+        if (r_write < num_data) {
+          const uint8_t lo = smem[tx << 1][lr];
+          const uint8_t hi = has_odd ? smem[(tx << 1) + 1][lr] : 0;
+          out_partition[static_cast<size_t>(r_write) * static_cast<size_t>(packed_width) + out_byte_col] =
+              static_cast<uint8_t>(lo | (hi << 4));
+        }
+      }
+    }
+  }
+}
+
+}  // namespace
+
+template <typename BIN_TYPE>
+void LaunchTransposeColumnsToRowPartitioned(
+    uint8_t* const* d_col_ptrs,
+    const uint8_t* d_col_bit_types,
+    data_size_t num_data,
+    const std::vector<int>& partition_col_offsets,
+    BIN_TYPE* d_out) {
+  if (num_data <= 0 || partition_col_offsets.size() < 2) {
+    return;
+  }
+  const dim3 block(32, 8);
+  const unsigned int grid_x = static_cast<unsigned int>((static_cast<int64_t>(num_data) + 31) / 32);
+  for (size_t p = 0; p + 1 < partition_col_offsets.size(); ++p) {
+    const int col_start = partition_col_offsets[p];
+    const int width = partition_col_offsets[p + 1] - col_start;
+    if (width <= 0) {
+      continue;
+    }
+    const dim3 grid(grid_x, static_cast<unsigned int>((width + 31) / 32));
+    BIN_TYPE* out_partition = d_out + static_cast<size_t>(num_data) * static_cast<size_t>(col_start);
+    TransposePartitionKernel<BIN_TYPE><<<grid, block>>>(
+        d_col_ptrs, d_col_bit_types, num_data, col_start, width, out_partition);
+    CUDASUCCESS_OR_FATAL(cudaGetLastError());
+  }
+  SynchronizeCUDADevice(__FILE__, __LINE__);
+}
+
+void LaunchTransposeColumnsToRowPacked4Bit(
+    uint8_t* const* d_col_ptrs,
+    const uint8_t* d_col_bit_types,
+    data_size_t num_data,
+    const std::vector<int>& partition_col_offsets,
+    const std::vector<int>& packed_byte_offsets,
+    uint8_t* d_out) {
+  if (num_data <= 0 || partition_col_offsets.size() < 2) {
+    return;
+  }
+  const dim3 block(32, 8);
+  const unsigned int grid_x = static_cast<unsigned int>((static_cast<int64_t>(num_data) + 31) / 32);
+  for (size_t p = 0; p + 1 < partition_col_offsets.size(); ++p) {
+    const int col_start = partition_col_offsets[p];
+    const int width = partition_col_offsets[p + 1] - col_start;
+    const int packed_width = packed_byte_offsets[p + 1] - packed_byte_offsets[p];
+    if (width <= 0) {
+      continue;
+    }
+    const dim3 grid(grid_x, static_cast<unsigned int>((width + 31) / 32));
+    uint8_t* out_partition = d_out + static_cast<size_t>(num_data) * static_cast<size_t>(packed_byte_offsets[p]);
+    TransposePartitionPacked4BitKernel<<<grid, block>>>(
+        d_col_ptrs, d_col_bit_types, num_data, col_start, width, packed_width, out_partition);
+    CUDASUCCESS_OR_FATAL(cudaGetLastError());
+  }
+  SynchronizeCUDADevice(__FILE__, __LINE__);
+}
+
+template void LaunchTransposeColumnsToRowPartitioned<uint8_t>(
+    uint8_t* const*, const uint8_t*, data_size_t, const std::vector<int>&, uint8_t*);
+template void LaunchTransposeColumnsToRowPartitioned<uint16_t>(
+    uint8_t* const*, const uint8_t*, data_size_t, const std::vector<int>&, uint16_t*);
+template void LaunchTransposeColumnsToRowPartitioned<uint32_t>(
+    uint8_t* const*, const uint8_t*, data_size_t, const std::vector<int>&, uint32_t*);
+
 }  // namespace Falcata
 
 #endif  // USE_CUDA

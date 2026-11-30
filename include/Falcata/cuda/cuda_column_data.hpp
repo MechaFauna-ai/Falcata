@@ -196,6 +196,10 @@ class CUDAColumnData {
    *  the per-tree compact views ever exist. */
   bool has_original_column_view() const { return !init_skipped_per_column_alloc_; }
 
+  int gpu_device_id() const { return gpu_device_id_; }
+
+  int num_columns() const { return num_columns_; }
+
   /*! \brief Whether the published pointer table can serve reads of this column.
    *  False for a column the current tree did not sample, and for every column
    *  while a nibble-packed view is published (the plain readers cannot decode
@@ -396,6 +400,22 @@ class CUDAColumnData {
   data_size_t num_used_indices_;
   data_size_t cur_subset_buffer_size_;
 };
+
+template <typename BIN_TYPE>
+void LaunchTransposeColumnsToRowPartitioned(
+    uint8_t* const* d_col_ptrs,
+    const uint8_t* d_col_bit_types,
+    data_size_t num_data,
+    const std::vector<int>& partition_col_offsets,
+    BIN_TYPE* d_out);
+
+void LaunchTransposeColumnsToRowPacked4Bit(
+    uint8_t* const* d_col_ptrs,
+    const uint8_t* d_col_bit_types,
+    data_size_t num_data,
+    const std::vector<int>& partition_col_offsets,
+    const std::vector<int>& packed_byte_offsets,
+    uint8_t* d_out);
 
 }  // namespace Falcata
 

@@ -714,8 +714,59 @@ void CUDARowData::InitDenseData(const Dataset* train_data, const BIN_TYPE* host_
   std::vector<const void*> column_data;
   std::vector<uint8_t> column_bit_types;
   const bool use_fast_build = fast_enabled && CollectDenseColumnData(train_data, &column_data, &column_bit_types);
-  const size_t total_size = static_cast<size_t>(feature_partition_column_index_offsets_.back()) * static_cast<size_t>(num_data_);
+  const int num_total_columns = feature_partition_column_index_offsets_.back();
+  const size_t total_size = static_cast<size_t>(num_total_columns) * static_cast<size_t>(num_data_);
   if (use_fast_build) {
+    // Prefer on-device GPU transpose from already-uploaded CUDAColumnData when
+    // all dense columns are resident on this GPU (zero host staging buffer,
+    // zero CPU transpose, zero duplicate PCIe transfer).
+    const int effective_gpu = gpu_device_id_ >= 0 ? gpu_device_id_ : 0;
+    const CUDAColumnData* col_data = train_data->cuda_column_data();
+    bool can_gpu_transpose = (total_size > 0 && col_data != nullptr &&
+                              col_data->gpu_device_id() == effective_gpu &&
+                              col_data->has_original_column_view() &&
+                              col_data->original_column_view_active() &&
+                              col_data->num_columns() == num_total_columns);
+    if (can_gpu_transpose) {
+      for (int c = 0; c < num_total_columns; ++c) {
+        if (col_data->column_is_sparse(c) || col_data->OriginalColumnPointer(c) == nullptr) {
+          can_gpu_transpose = false;
+          break;
+        }
+      }
+    }
+    if (can_gpu_transpose) {
+      Log::Debug("CUDARowData: on-device GPU transpose from CUDAColumnData (%d cols x %d rows)",
+                 num_total_columns, num_data_);
+      SetCUDADevice(effective_gpu, __FILE__, __LINE__);
+      cuda_data->Resize(total_size);
+      LaunchTransposeColumnsToRowPartitioned<BIN_TYPE>(
+          col_data->cuda_data_by_column(),
+          col_data->cuda_column_bit_type(),
+          num_data_,
+          feature_partition_column_index_offsets_,
+          cuda_data->RawData());
+      if (FastRowDataVerifyEnabled()) {
+        std::unique_ptr<BIN_TYPE[]> expected(new BIN_TYPE[total_size]);
+        BuildDensePartitionedFromColumns<BIN_TYPE>(column_data, column_bit_types, expected.get());
+        std::unique_ptr<BIN_TYPE[]> actual(new BIN_TYPE[total_size]);
+        CopyFromCUDADeviceToHost<BIN_TYPE>(actual.get(), cuda_data->RawData(), total_size, __FILE__, __LINE__);
+        if (std::memcmp(expected.get(), actual.get(), total_size * sizeof(BIN_TYPE)) != 0) {
+          Log::Fatal("FALCATA_FAST_ROWDATA_VERIFY: GPU-transposed dense row data differs from host transpose.");
+        }
+        if (host_data != nullptr) {
+          std::vector<BIN_TYPE> reference;
+          GetDenseDataPartitioned<BIN_TYPE>(host_data, &reference);
+          CHECK_EQ(reference.size(), total_size);
+          if (std::memcmp(reference.data(), actual.get(), total_size * sizeof(BIN_TYPE)) != 0) {
+            Log::Fatal("FALCATA_FAST_ROWDATA_VERIFY: GPU-transposed dense row data differs from multi-val bin.");
+          }
+        }
+        Log::Info("FALCATA_FAST_ROWDATA_VERIFY: GPU-transposed dense row data matches reference (%d columns, %d rows).",
+                  num_total_columns, num_data_);
+      }
+      return;
+    }
     Log::Debug("CUDARowData: fast dense row data build from column bins (disable with FALCATA_FAST_ROWDATA=0)");
     // new[] leaves the staging buffer uninitialized on purpose; the transpose writes every element
     std::unique_ptr<BIN_TYPE[]> buffer(new BIN_TYPE[total_size]);
@@ -956,11 +1007,55 @@ void CUDARowData::InitDense4BitData(const Dataset* train_data, const uint8_t* ho
     const int num_columns = feature_partition_column_index_offsets_[i + 1] - feature_partition_column_index_offsets_[i];
     packed_partition_byte_offsets_.emplace_back(packed_partition_byte_offsets_.back() + ((num_columns + 1) >> 1));
   }
+  const int num_total_columns = feature_partition_column_index_offsets_.back();
   const size_t packed_total = static_cast<size_t>(packed_partition_byte_offsets_.back()) * static_cast<size_t>(num_data_);
-  const size_t unpacked_total = static_cast<size_t>(feature_partition_column_index_offsets_.back()) * static_cast<size_t>(num_data_);
+  const size_t unpacked_total = static_cast<size_t>(num_total_columns) * static_cast<size_t>(num_data_);
   std::vector<const void*> column_data;
   std::vector<uint8_t> column_bit_types;
   const bool use_fast_build = FastRowDataEnabled() && CollectDenseColumnData(train_data, &column_data, &column_bit_types);
+  if (use_fast_build) {
+    const int effective_gpu = gpu_device_id_ >= 0 ? gpu_device_id_ : 0;
+    const CUDAColumnData* col_data = train_data->cuda_column_data();
+    bool can_gpu_transpose = (packed_total > 0 && col_data != nullptr &&
+                              col_data->gpu_device_id() == effective_gpu &&
+                              col_data->has_original_column_view() &&
+                              col_data->original_column_view_active() &&
+                              col_data->num_columns() == num_total_columns);
+    if (can_gpu_transpose) {
+      for (int c = 0; c < num_total_columns; ++c) {
+        if (col_data->column_is_sparse(c) || col_data->OriginalColumnPointer(c) == nullptr) {
+          can_gpu_transpose = false;
+          break;
+        }
+      }
+    }
+    if (can_gpu_transpose) {
+      Log::Debug("CUDARowData: on-device GPU 4-bit packed transpose from CUDAColumnData (%d cols x %d rows)",
+                 num_total_columns, num_data_);
+      SetCUDADevice(effective_gpu, __FILE__, __LINE__);
+      cuda_data_uint8_t_.Resize(packed_total);
+      LaunchTransposeColumnsToRowPacked4Bit(
+          col_data->cuda_data_by_column(),
+          col_data->cuda_column_bit_type(),
+          num_data_,
+          feature_partition_column_index_offsets_,
+          packed_partition_byte_offsets_,
+          cuda_data_uint8_t_.RawData());
+      cuda_packed_partition_byte_offsets_.InitFromHostVector(packed_partition_byte_offsets_);
+      if (RowData4BitVerifyEnabled()) {
+        std::unique_ptr<uint8_t[]> expected(new uint8_t[packed_total]);
+        BuildDensePacked4BitFromColumns(column_data, column_bit_types, expected.get());
+        std::unique_ptr<uint8_t[]> actual(new uint8_t[packed_total]);
+        CopyFromCUDADeviceToHost<uint8_t>(actual.get(), cuda_data_uint8_t_.RawData(), packed_total, __FILE__, __LINE__);
+        if (std::memcmp(expected.get(), actual.get(), packed_total) != 0) {
+          Log::Fatal("FALCATA_ROWDATA_4BIT_VERIFY: GPU-transposed 4-bit row data differs from host pack.");
+        }
+        Log::Info("FALCATA_ROWDATA_4BIT_VERIFY: GPU-transposed 4-bit row data matches host pack (%d columns, %d rows).",
+                  num_total_columns, num_data_);
+      }
+      return;
+    }
+  }
   std::unique_ptr<uint8_t[]> packed(new uint8_t[packed_total]);
   if (use_fast_build) {
     BuildDensePacked4BitFromColumns(column_data, column_bit_types, packed.get());
