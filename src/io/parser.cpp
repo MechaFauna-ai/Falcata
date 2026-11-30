@@ -5,6 +5,8 @@
  */
 #include "parser.hpp"
 
+#include "fast_double_parser.h"
+
 #include <algorithm>
 #include <cerrno>
 #include <cstdlib>

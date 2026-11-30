@@ -6,6 +6,7 @@
 #ifndef FALCATA_INCLUDE_FALCATA_UTILS_COMMON_H_
 #define FALCATA_INCLUDE_FALCATA_UTILS_COMMON_H_
 
+#include <Falcata/export.h>
 #include <Falcata/utils/json11.h>
 #include <Falcata/utils/log.h>
 #include <Falcata/utils/openmp_wrapper.h>
@@ -31,10 +32,6 @@
 #include <unordered_map>
 #include <utility>
 #include <vector>
-
-#define FMT_HEADER_ONLY
-#include "fast_double_parser.h"
-#include "fmt/format.h"
 
 #ifdef _MSC_VER
 #include <intrin.h>
@@ -373,26 +370,9 @@ inline static const char* Atof(const char* p, double* out) {
   return p;
 }
 
-// Use fast_double_parse and strtod (if parse failed) to parse double.
-inline static const char* AtofPrecise(const char* p, double* out) {
-  const char* end = fast_double_parser::parse_number(p, out);
-
-  if (end != nullptr) {
-    return end;
-  }
-
-  // Rare path: Not in RFC 7159 format. Possible "inf", "nan", etc. Fallback to standard library:
-  char* end2;
-  errno = 0;  // This is Required before calling strtod.
-  *out = std::strtod(p, &end2);  // strtod is locale aware.
-  if (end2 == p) {
-    Log::Fatal("no conversion to double for: %s", p);
-  }
-  if (errno == ERANGE) {
-    Log::Warning("convert to double got underflow or overflow: %s", p);
-  }
-  return end2;
-}
+// Use fast_double_parser and strtod (if parse failed) to parse double.
+// Defined out-of-line in src/utils/common.cpp so callers do not pull in fast_double_parser.h.
+FALCATA_EXPORT const char* AtofPrecise(const char* p, double* out);
 
 inline static bool AtoiAndCheck(const char* p, int* out) {
   // range first: Atoi accumulates in int, so a value beyond it (e.g. num_class=1e30
@@ -1349,13 +1329,22 @@ inline static std::vector<T> StringToArray(const std::string& str, char delimite
 *       Correct usage will never incur in this problem:
 *         - The received buffer size shall be sufficient at all times for the input format string and value.
 */
+FALCATA_EXPORT void FormatSignedToBuf(char* buffer, size_t buf_len, const char* format, int64_t value);
+FALCATA_EXPORT void FormatUnsignedToBuf(char* buffer, size_t buf_len, const char* format, uint64_t value);
+FALCATA_EXPORT void FormatFloatToBuf(char* buffer, size_t buf_len, const char* format, float value);
+FALCATA_EXPORT void FormatDoubleToBuf(char* buffer, size_t buf_len, const char* format, double value);
+
 template <typename T>
 inline static void format_to_buf(char* buffer, const size_t buf_len, const char* format, const T value) {
-    auto result = fmt::format_to_n(buffer, buf_len, format, value);
-    if (result.size >= buf_len) {
-      Log::Fatal("Numerical conversion failed. Buffer is too small.");
-    }
-    buffer[result.size] = '\0';
+  if constexpr (std::is_same_v<T, float>) {
+    FormatFloatToBuf(buffer, buf_len, format, value);
+  } else if constexpr (std::is_floating_point_v<T>) {
+    FormatDoubleToBuf(buffer, buf_len, format, static_cast<double>(value));
+  } else if constexpr (std::is_signed_v<T>) {
+    FormatSignedToBuf(buffer, buf_len, format, static_cast<int64_t>(value));
+  } else {
+    FormatUnsignedToBuf(buffer, buf_len, format, static_cast<uint64_t>(value));
+  }
 }
 
 template<typename T, bool is_float, bool high_precision>
