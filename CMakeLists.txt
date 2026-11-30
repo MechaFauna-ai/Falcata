@@ -447,7 +447,10 @@ if(USE_CUDA)
     else()
         message(STATUS "No GPU detected at build time; building for every architecture the toolkit supports")
         if(CUDAToolkit_VERSION VERSION_LESS "13.0")
-            set(CUDA_ARCHS "60" "61" "62" "70" "75")
+            set(CUDA_ARCHS "60" "61" "70" "75")
+            if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)$")
+                list(APPEND CUDA_ARCHS "62")
+            endif()
         else()
             set(CUDA_ARCHS "75")
         endif()
@@ -457,7 +460,11 @@ if(USE_CUDA)
         if(CUDAToolkit_VERSION VERSION_GREATER_EQUAL "11.1")
             list(APPEND CUDA_ARCHS "86")
         endif()
-        if(CUDAToolkit_VERSION VERSION_GREATER_EQUAL "11.5")
+        if(
+            CUDAToolkit_VERSION VERSION_GREATER_EQUAL "11.5"
+            AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)$"
+        )
+            # sm_87 is Jetson Orin (ARM64-only); skip on x86_64 builds.
             list(APPEND CUDA_ARCHS "87")
         endif()
         if(CUDAToolkit_VERSION VERSION_GREATER_EQUAL "11.8")
@@ -551,6 +558,25 @@ if(USE_CUDA)
       AND NOT CMAKE_CUDA_FLAGS MATCHES "(^| )(--threads|-t)(=| |$)"
     )
       set(CMAKE_CUDA_FLAGS "${CMAKE_CUDA_FLAGS} --threads=${FALCATA_NVCC_THREADS}")
+    endif()
+    # Optional cicc multi-threaded optimization within each CUDA TU (CUDA 12.8+).
+    # Off by default (1) because CUDA 13.2 cicc can emit malformed PTX under
+    # --split-compile on translation units with very high kernel counts (observed
+    # on cuda_data_partition.cu); pass -DFALCATA_NVCC_SPLIT_COMPILE=4 to opt in.
+    set(
+      FALCATA_NVCC_SPLIT_COMPILE
+      "1"
+      CACHE STRING
+      "Max nvcc --split-compile threads per CUDA TU (CUDA 12.8+; 1 = disabled, 0 = all CPUs)"
+    )
+    if(
+      CMAKE_CUDA_COMPILER_ID STREQUAL "NVIDIA"
+      AND CUDAToolkit_VERSION VERSION_GREATER_EQUAL "12.8"
+      AND FALCATA_NVCC_SPLIT_COMPILE MATCHES "^[0-9]+$"
+      AND NOT "${FALCATA_NVCC_SPLIT_COMPILE}" STREQUAL "1"
+      AND NOT CMAKE_CUDA_FLAGS MATCHES "(^| )--split-compile(=| |$)"
+    )
+      set(CMAKE_CUDA_FLAGS "${CMAKE_CUDA_FLAGS} --split-compile=${FALCATA_NVCC_SPLIT_COMPILE}")
     endif()
     message(STATUS "CMAKE_CUDA_FLAGS: ${CMAKE_CUDA_FLAGS}")
 
@@ -647,6 +673,41 @@ if(UNIX OR MINGW OR CYGWIN)
       set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -g -O0")
   else()
       set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -O3")
+  endif()
+  if(UNIX AND NOT APPLE AND NOT __BUILD_FOR_R)
+    option(FALCATA_USE_FAST_LINKER "Use mold, lld, or gold linker when available on Linux" ON)
+    if(
+      FALCATA_USE_FAST_LINKER
+      AND NOT CMAKE_EXE_LINKER_FLAGS MATCHES "-fuse-ld="
+      AND NOT CMAKE_SHARED_LINKER_FLAGS MATCHES "-fuse-ld="
+    )
+      include(CheckCXXCompilerFlag)
+      foreach(_flc_ld IN ITEMS mold lld gold)
+        string(TOUPPER "${_flc_ld}" _flc_ld_upper)
+        set(_flc_saved_req_link_opts "${CMAKE_REQUIRED_LINK_OPTIONS}")
+        set(CMAKE_REQUIRED_LINK_OPTIONS "-fuse-ld=${_flc_ld}")
+        check_cxx_compiler_flag("-fuse-ld=${_flc_ld}" FALCATA_HAS_LD_${_flc_ld_upper})
+        set(CMAKE_REQUIRED_LINK_OPTIONS "${_flc_saved_req_link_opts}")
+        if(FALCATA_HAS_LD_${_flc_ld_upper})
+          set(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} -fuse-ld=${_flc_ld}")
+          set(CMAKE_SHARED_LINKER_FLAGS "${CMAKE_SHARED_LINKER_FLAGS} -fuse-ld=${_flc_ld}")
+          set(CMAKE_MODULE_LINKER_FLAGS "${CMAKE_MODULE_LINKER_FLAGS} -fuse-ld=${_flc_ld}")
+          message(STATUS "Using fast linker: ${_flc_ld}")
+          break()
+        endif()
+      endforeach()
+    endif()
+    if(USE_DEBUG)
+      option(FALCATA_SPLIT_DWARF "Use -gsplit-dwarf for faster Debug links on Linux" ON)
+      if(FALCATA_SPLIT_DWARF)
+        include(CheckCXXCompilerFlag)
+        check_cxx_compiler_flag("-gsplit-dwarf" FALCATA_HAS_SPLIT_DWARF)
+        if(FALCATA_HAS_SPLIT_DWARF)
+          set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -gsplit-dwarf")
+          set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -gsplit-dwarf")
+        endif()
+      endif()
+    endif()
   endif()
   if(USE_SWIG)
       set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -fno-strict-aliasing")
