@@ -164,8 +164,8 @@ struct TreeFlatPacker {
 
         if (feat < 0 || feat > kMaxFlatFeature || std::isnan(thr) ||
             Tree::GetDecisionType(dt, kCategoricalMask) ||
-            lc < -kMaxFlatLeaves - 1 || lc >= num_nodes ||
-            rc < -kMaxFlatLeaves - 1 || rc >= num_nodes) {
+            lc < -num_leaves || lc >= num_nodes ||
+            rc < -num_leaves || rc >= num_nodes) {
           eligible = false;
           break;
         }

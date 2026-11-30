@@ -830,6 +830,7 @@ bool GBDT::LoadModelFromBinary(const char* buffer, size_t len) {
     Log::Fatal("FALB: model metadata block failed to parse");
   }
   models_.clear();
+  InvalidateFlatForest();
 
   // The metadata is a ZERO-tree text model, and the text loader drops the
   // parameter blob on those: it writes "tree_sizes=" with an empty value,

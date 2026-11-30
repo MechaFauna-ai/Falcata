@@ -906,6 +906,22 @@ class Booster {
                         config.pred_early_stop, config.pred_early_stop_freq, config.pred_early_stop_margin);
   }
 
+  bool ShouldUseDenseBatch(int predict_type, int data_type, int32_t nrow, int32_t ncol, int is_row_major) const {
+    if ((predict_type != C_API_PREDICT_NORMAL && predict_type != C_API_PREDICT_RAW_SCORE) ||
+        nrow < 4 || ncol < 0) {
+      return false;
+    }
+    SHARED_LOCK(mutex_);
+    const int num_feature = boosting_->MaxFeatureIdx() + 1;
+    // Preserve Predictor's sparse-map memory bound for very wide (>100K-feature) inputs unless
+    // the input is row-major float64 with ncol >= num_feature (which can read directly in place).
+    const bool direct_f64 = (data_type == C_API_DTYPE_FLOAT64 && is_row_major && ncol >= num_feature);
+    if (num_feature > 100000 && !direct_f64) {
+      return false;
+    }
+    return true;
+  }
+
   void PredictDenseBatch(int start_iteration, int num_iteration, int predict_type,
                          const void* data, int data_type, int32_t nrow, int32_t ncol, int is_row_major,
                          const Config& config, double* out_result, int64_t* out_len) const {
@@ -918,16 +934,27 @@ class Booster {
       return;
     }
     const int num_feature = predictor->num_feature();
-    constexpr int32_t kRowBlock = 64;
-    const int32_t num_blocks = (nrow + kRowBlock - 1) / kRowBlock;
     const int n_threads = OMP_NUM_THREADS();
     const bool direct_f64 = (data_type == C_API_DTYPE_FLOAT64 && is_row_major && ncol >= num_feature);
     const bool need_sanitize = predictor->needs_zero_threshold_sanitize();
 
-    auto run_block = [&](int32_t blk, std::vector<double>* stage_buf) {
-      const int32_t row_start = blk * kRowBlock;
-      const int32_t block_rows = std::min<int32_t>(kRowBlock, nrow - row_start);
-      const double* row_ptrs[kRowBlock];
+    constexpr int32_t kMaxRowBlock = 64;
+    int32_t max_block = kMaxRowBlock;
+    if (!direct_f64 || need_sanitize) {
+      const size_t row_bytes = std::max<size_t>(1, static_cast<size_t>(num_feature)) * sizeof(double);
+      max_block = std::max<int32_t>(
+          1, std::min<int32_t>(kMaxRowBlock, static_cast<int32_t>((1024u * 1024u) / row_bytes)));
+    }
+    int32_t row_block = max_block;
+    if (n_threads > 1 && static_cast<int64_t>(nrow) < static_cast<int64_t>(max_block) * n_threads) {
+      row_block = std::max<int32_t>(1, static_cast<int32_t>((static_cast<int64_t>(nrow) + n_threads - 1) / n_threads));
+    }
+    const int64_t num_blocks = (static_cast<int64_t>(nrow) + row_block - 1) / row_block;
+
+    auto run_block = [&](int64_t blk, std::vector<double>* stage_buf) {
+      const int32_t row_start = static_cast<int32_t>(blk * row_block);
+      const int32_t block_rows = std::min<int32_t>(row_block, nrow - row_start);
+      const double* row_ptrs[kMaxRowBlock];
       if (direct_f64 && !need_sanitize) {
         const double* base = reinterpret_cast<const double*>(data) +
                              static_cast<size_t>(row_start) * static_cast<size_t>(ncol);
@@ -935,14 +962,15 @@ class Booster {
           row_ptrs[r] = base + static_cast<size_t>(r) * static_cast<size_t>(ncol);
         }
       } else {
-        if (!direct_f64 &&
-            stage_buf->size() < static_cast<size_t>(kRowBlock) * static_cast<size_t>(num_feature)) {
-          stage_buf->assign(static_cast<size_t>(kRowBlock) * static_cast<size_t>(num_feature), 0.0);
+        const size_t needed = static_cast<size_t>(block_rows) * static_cast<size_t>(num_feature);
+        if (!direct_f64 && stage_buf->size() < needed) {
+          stage_buf->assign(needed, 0.0);
         }
         for (int32_t r = 0; r < block_rows; ++r) {
-          double* slot = nullptr;
           if (!direct_f64) {
-            slot = stage_buf->data() + static_cast<size_t>(r) * static_cast<size_t>(num_feature);
+            double* slot = stage_buf->data() + static_cast<size_t>(r) * static_cast<size_t>(num_feature);
+            row_ptrs[r] = PrepareDenseBatchRow(data, data_type, nrow, ncol, is_row_major,
+                                               row_start + r, num_feature, slot);
           } else {
             const double* row_ptr = reinterpret_cast<const double*>(data) +
                                     static_cast<size_t>(row_start + r) * static_cast<size_t>(ncol);
@@ -956,15 +984,16 @@ class Booster {
             }
             if (clean) {
               row_ptrs[r] = row_ptr;
-              continue;
+            } else {
+              if (stage_buf->size() < needed) {
+                stage_buf->assign(needed, 0.0);
+              }
+              double* slot = stage_buf->data() + static_cast<size_t>(r) * static_cast<size_t>(num_feature);
+              CopyDenseBatchFloatRow(reinterpret_cast<const double*>(data), nrow, ncol, /*is_row_major=*/1,
+                                     row_start + r, num_feature, slot);
+              row_ptrs[r] = slot;
             }
-            if (stage_buf->size() < static_cast<size_t>(kRowBlock) * static_cast<size_t>(num_feature)) {
-              stage_buf->assign(static_cast<size_t>(kRowBlock) * static_cast<size_t>(num_feature), 0.0);
-            }
-            slot = stage_buf->data() + static_cast<size_t>(r) * static_cast<size_t>(num_feature);
           }
-          row_ptrs[r] = PrepareDenseBatchRow(data, data_type, nrow, ncol, is_row_major,
-                                             row_start + r, num_feature, slot);
         }
       }
       predictor->PredictDenseBatch(
@@ -974,7 +1003,7 @@ class Booster {
 
     if (num_blocks <= 1 || n_threads <= 1) {
       std::vector<double> stage_buf;
-      for (int32_t blk = 0; blk < num_blocks; ++blk) {
+      for (int64_t blk = 0; blk < num_blocks; ++blk) {
         run_block(blk, &stage_buf);
       }
     } else {
@@ -983,7 +1012,7 @@ class Booster {
       {
         std::vector<double> stage_buf;
         #pragma omp for schedule(static)
-        for (int32_t blk = 0; blk < num_blocks; ++blk) {
+        for (int64_t blk = 0; blk < num_blocks; ++blk) {
           OMP_LOOP_EX_BEGIN();
           run_block(blk, &stage_buf);
           OMP_LOOP_EX_END();
@@ -4555,8 +4584,7 @@ int FLC_BoosterPredictForMat(BoosterHandle handle,
   config.SetForPrediction(param);
   OMP_SET_NUM_THREADS(config.num_threads);
   Booster* ref_booster = reinterpret_cast<Booster*>(handle);
-  if ((predict_type == C_API_PREDICT_NORMAL || predict_type == C_API_PREDICT_RAW_SCORE) &&
-      nrow >= 4 && ncol >= 0) {
+  if (ref_booster->ShouldUseDenseBatch(predict_type, data_type, nrow, ncol, is_row_major)) {
     ref_booster->PredictDenseBatch(start_iteration, num_iteration, predict_type, data, data_type,
                                    nrow, ncol, is_row_major, config, out_result, out_len);
   } else {
