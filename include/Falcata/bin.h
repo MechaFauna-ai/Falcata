@@ -719,8 +719,9 @@ inline uint32_t BinMapper::ValueToBin(double value) const {
       return 0;
     }
     int int_value = static_cast<int>(value);
-    if (categorical_2_bin_.count(int_value)) {
-      return categorical_2_bin_.at(int_value);
+    const auto it = categorical_2_bin_.find(int_value);
+    if (it != categorical_2_bin_.end()) {
+      return it->second;
     } else {
       return 0;
     }
