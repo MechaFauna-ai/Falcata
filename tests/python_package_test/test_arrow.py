@@ -597,10 +597,10 @@ def test_arrow_short_wide_group_parallel_efb_and_reference(tmp_path):
     ds_a = lgb.Dataset(tbl, label=y, params=params).construct()
     ds_n = lgb.Dataset(X_np, label=y, feature_name=tbl.column_names, params=params).construct()
     pa_bin = tmp_path / "sw_a.bin"
-    pn_bin = tmp_path / "sw_n.bin"
+    np_bin = tmp_path / "sw_n.bin"
     ds_a.save_binary(pa_bin)
-    ds_n.save_binary(pn_bin)
-    assert pa_bin.read_bytes() == pn_bin.read_bytes()
+    ds_n.save_binary(np_bin)
+    assert pa_bin.read_bytes() == np_bin.read_bytes()
 
     # Reference (validation) dataset path
     va = lgb.Dataset(tbl, label=y, reference=ds_a, params=params).construct()
