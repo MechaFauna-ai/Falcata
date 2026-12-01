@@ -176,8 +176,8 @@ class DeviceGuard {
 /*!
  * \brief every tree of a model, packed for one device, one threshold precision and one layout: the node layout
  *        (PackedNode, with what leaf indices, feature contributions and linear leaves need) or the compact one
- *        (CompactSlot, raw scores of the default mode); immutable once built. A model the compact layout cannot hold
- *        gives an empty compact forest (fits() is false).
+ *        (CompactSlot, raw scores of both default and deterministic modes); immutable once built. A model the compact
+ *        layout cannot hold gives an empty compact forest (fits() is false).
  */
 class CUDAPackedForest {
  public:
@@ -584,17 +584,35 @@ class CUDAPredictor::Scratch {
     if (stream == nullptr) {
       CUDASUCCESS_OR_FATAL(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
     }
+    bool seen = false;
+    for (int i = 0; i < num_used_streams_; ++i) {
+      if (used_streams_[i] == stream) {
+        seen = true;
+        break;
+      }
+    }
+    if (!seen) {
+      if (num_used_streams_ < kMaxTrackedStreams) {
+        used_streams_[num_used_streams_++] = stream;
+      } else {
+        overflowed_ = true;
+      }
+    }
+    streams_synced_ = false;
     return stream;
   }
 
+  /*! \brief wait for every owned stream handed out by this Scratch; marks them synchronized on success */
+  void SynchronizeStreams() {
+    SyncUsedStreams(true);
+    streams_synced_ = true;
+  }
+
   ~Scratch() {
-    // the call's work on the kept streams is done before the next call may take them
-    if (lock_.owns_lock()) {
-      for (const auto& kv : owner_->streams_) {
-        if (kv.first.first == device_) {
-          cudaStreamSynchronize(kv.second);
-        }
-      }
+    // On abnormal exit before SynchronizeStreams(), drain every owned stream this call touched before releasing
+    // scratch_mutex_ so the next call cannot race on shared buffers or streams.
+    if (lock_.owns_lock() && !streams_synced_) {
+      SyncUsedStreams(false);
     }
   }
 
@@ -605,9 +623,35 @@ class CUDAPredictor::Scratch {
     }
   }
 
+  void SyncUsedStreams(bool fatal) {
+    auto sync_one = [fatal](cudaStream_t st) {
+      if (fatal) {
+        CUDASUCCESS_OR_FATAL(cudaStreamSynchronize(st));
+      } else {
+        cudaStreamSynchronize(st);
+      }
+    };
+    if (!overflowed_) {
+      for (int i = 0; i < num_used_streams_; ++i) {
+        sync_one(used_streams_[i]);
+      }
+    } else {
+      for (const auto& kv : owner_->streams_) {
+        if (kv.first.first == device_) {
+          sync_one(kv.second);
+        }
+      }
+    }
+  }
+
+  static constexpr int kMaxTrackedStreams = 2;
   CUDAPredictor* owner_;
   int device_;
   std::unique_lock<std::mutex> lock_;
+  cudaStream_t used_streams_[kMaxTrackedStreams] = {};
+  int num_used_streams_ = 0;
+  bool overflowed_ = false;
+  bool streams_synced_ = false;
 };
 
 CUDAPredictor::CUDAPredictor() {}
@@ -928,12 +972,13 @@ PairwisePlan ChoosePairwisePlan(int device, int64_t num_row, int num_col, int nu
 
 // the deterministic mode's kernel for a launch: row-parallel when the rows alone fill the device, else tree-parallel
 // tiles; FALCATA_DEBUG predict_* tokens override (benchmarks; every kernel gives the same result)
-PredictPlan ChoosePlan(int64_t num_row, int num_col, int num_tree_per_iteration, size_t elem, int num_tree) {
+PredictPlan ChoosePlan(int device, int64_t num_row, int num_col, int num_feature, int num_tree_per_iteration,
+                       size_t elem, int num_tree) {
   const int K = num_tree_per_iteration;
   PredictPlan plan;
-  int device = 0;
-  CUDASUCCESS_OR_FATAL(cudaGetDevice(&device));
-  const int sms = LimitsOf(device).sms;
+  plan.stage_cols = num_feature;
+  const DeviceLimits& limits = LimitsOf(device);
+  const int sms = limits.sms;
   const FalcataDebugOptions& debug = FalcataDebug();
   const std::string& forced = debug.predict_kernel;
   if (forced == "row") {
@@ -943,13 +988,17 @@ PredictPlan ChoosePlan(int64_t num_row, int num_col, int num_tree_per_iteration,
   } else {
     Log::Fatal("FALCATA_DEBUG predict_kernel=%s: expected row or tile", forced.c_str());
   }
-  // tiles of 8 rows; 4 when 8 would leave fewer than two blocks per multiprocessor (small batches)
+  // tiles of 8 rows; 4 when 8 would leave fewer than two blocks per multiprocessor (small batches).
+  // Align tile_trees to one full worker pass at default ILP=2 (workers = block_threads - 32 = 224 -> 448 pairs/pass)
+  // to avoid a sparse second pass (8 * 56 = 448; 4 * 112 = 448 when enough trees exist to overlap warp 0).
   plan.tile_rows = (num_row + 7) / 8 < 2 * sms ? 4 : 8;
+  plan.tile_trees = (plan.tile_rows == 4 && num_tree >= 224) ? 112 : 56;
   // wide rows: staging copies every column of a row once, and pays when the walks read more features than that
   // (about eight per tree); then as many rows (8, 4, 2 or 1) as fit in 48 KiB, two blocks per multiprocessor
   // (5000 columns: 2.4x the 8-row tile read from global memory; a 559-tree model on 6287 columns gains nothing)
+  const int staged_cols = std::max(num_col, num_feature);
   if (TileWsSharedBytes(plan, num_col, elem, K) > (size_t(48) << 10) &&
-      static_cast<int64_t>(num_tree) * 8 >= num_col) {
+      static_cast<int64_t>(num_tree) * 8 >= staged_cols) {
     while (plan.tile_rows > 1 && TileWsSharedBytes(plan, num_col, elem, K) > (size_t(48) << 10)) {
       plan.tile_rows /= 2;
     }
@@ -963,9 +1012,12 @@ PredictPlan ChoosePlan(int64_t num_row, int num_col, int num_tree_per_iteration,
   if (debug.predict_tile_trees > 0) {
     plan.tile_trees = std::min(debug.predict_tile_trees, 4096);
   }
-  const size_t budget = std::min<size_t>(LimitsOf(device).max_shared, size_t(96) << 10);
+  const size_t budget = std::min<size_t>(limits.max_shared, size_t(96) << 10);
   plan.stage_rows = true;
   plan.stage_rows = TileWsSharedBytes(plan, num_col, elem, K) <= budget;
+  if (debug.predict_stage >= 0) {
+    plan.stage_rows = debug.predict_stage == 1 && TileWsSharedBytes(plan, num_col, elem, K) <= budget;
+  }
   while (TileWsSharedBytes(plan, num_col, elem, K) > budget && plan.tile_trees > 16) {
     plan.tile_trees /= 2;
   }
@@ -1111,8 +1163,10 @@ void RunRows(const CUDAPackedForest& forest, const Boosting::TreeRangeView& view
     LaunchPredictVectorKernel<T, T>(fv, rows, tree_begin, num_iteration, view.num_output, limits.sms,
                                     limits.max_shared, reinterpret_cast<double*>(out), stream);
   } else if (ctx.deterministic) {
-    const PredictPlan plan = ChoosePlan(rows.num_row, rows.num_col, view.num_tree_per_iteration, sizeof(T),
-                                        num_iteration * view.num_tree_per_iteration);
+    PredictPlan plan = ChoosePlan(ctx.device, rows.num_row, rows.num_col, view.num_feature,
+                                  view.num_tree_per_iteration, sizeof(T),
+                                  num_iteration * view.num_tree_per_iteration);
+    plan.compact = forest.compact();
     LaunchPredictRawKernel<T, T>(fv, rows, tree_begin, num_iteration, view.num_tree_per_iteration, view.num_output,
                                  plan, reinterpret_cast<double*>(out), stream);
   } else {
@@ -1195,8 +1249,9 @@ void CUDAPredictor::Predict(const Boosting* boosting, const Boosting::PredictRan
   const bool device_convert = need_convert && CanConvertOnDevice(conv, req.deterministic);
   const bool host_convert = need_convert && !device_convert;
 
-  // the default mode's raw scores walk the compact layout where the model fits it; everything else the node layout
-  const bool want_compact = !req.deterministic && !view.vector_leaf && FalcataDebug().predict_compact != 0 &&
+  // raw scores (both default and deterministic) walk the compact layout where the model fits it; everything else
+  // (vector leaves, linear leaves, leaf indices, feature contributions) uses the node layout
+  const bool want_compact = !view.vector_leaf && FalcataDebug().predict_compact != 0 &&
                             (req.predict_type == C_API_PREDICT_NORMAL || req.predict_type == C_API_PREDICT_RAW_SCORE);
   std::shared_ptr<const CUDAPackedForest> forest;
   if (want_compact) {
@@ -1289,8 +1344,9 @@ void CUDAPredictor::Predict(const Boosting* boosting, const Boosting::PredictRan
   const int64_t num_chunks = (req.num_row + chunk_rows - 1) / chunk_rows;
   const int lanes = num_chunks > 1 ? 2 : 1;
   // the chunk buffers and streams are the predictor's, kept across calls (no allocation per call)
-  std::vector<char*> in_buf(lanes), out_buf(lanes);
-  std::vector<cudaStream_t> streams(lanes);
+  char* in_buf[2] = {};
+  char* out_buf[2] = {};
+  cudaStream_t streams[2] = {};
   for (int l = 0; l < lanes; ++l) {
     streams[l] = scratch.Stream(l);
     const size_t in_bytes = static_cast<size_t>(chunk_rows) * req.num_col * elem + 1;
@@ -1359,9 +1415,7 @@ void CUDAPredictor::Predict(const Boosting* boosting, const Boosting::PredictRan
     }
   }
   copy_out(num_chunks - 1);
-  for (cudaStream_t st : streams) {
-    CUDASUCCESS_OR_FATAL(cudaStreamSynchronize(st));
-  }
+  scratch.SynchronizeStreams();
   if (host_convert) {
     ConvertOnHost(boosting, range, reinterpret_cast<double*>(req.out), req.num_row, num_output);
   }

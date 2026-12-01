@@ -1405,11 +1405,14 @@ Each of these rules was measured on the matrix shapes below against the alternat
 Measured and dropped: tasks over the real groups only (padding groups without a task), and refilling a finished walk's
 slot with the next tree of its task (both slower on the matrix).
 
-**The deterministic mode's kernel** (`kTileWs`). It stages 8 rows (4 for small batches) in shared memory; warp 0 keeps
-their running sums, lane r adding row r's leaf values in tree order, while seven warps walk the next tile of 64 trees
-for every (row, tree) pair, two walks in flight per thread; the tiles' leaf values are double-buffered, so the chains
-run beside the walks. Wide rows (2,000+ columns) stage as many rows as fit in 48 KiB when the walks read more features
-than the staging copies (1.4-2.4x on those rows over 8 rows read from global memory).
+**The deterministic mode's kernel** (`kTileWs`). It walks the same breadth-first `CompactSlot` layout and
+`fast_nan_missing` compare as the pairwise mode (falling back to `PackedNode` when linear leaves or layout limits
+require it) and stages 8 rows (4 for small batches) in shared memory over `max(num_col, num_feature)` columns so reads
+need no bounds check; warp 0 keeps their running sums, lane r adding row r's leaf values in tree order, while seven
+warps walk the next tile of 56 trees (112 for 4-row tiles with at least 224 trees, matching one full 224×2 worker pass
+without a sparse tail) for every (row, tree) pair, two walks in flight per thread; the tiles' leaf values are
+double-buffered, so the chains run beside the walks. Wide rows (2,000+ columns) stage as many rows as fit in 48 KiB
+when the walks read more features than the staging copies (1.4-2.4x on those rows over 8 rows read from global memory).
 
 **The deterministic kernel's speed rounds** (RTX 5090 on a rented box: driver 595.91.07, AMD Ryzen 9 9950X, 16 threads
 for the CPU predictor; device input, rows per second; every variant exact against the CPU predictor):
