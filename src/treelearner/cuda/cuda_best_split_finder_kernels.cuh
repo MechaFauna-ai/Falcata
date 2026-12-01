@@ -1891,7 +1891,7 @@ __device__ void FindBestSplitsForLeafKernelCategoricalInner(
         DoubleBitsToOrderedUint64(raw_bits), static_cast<int16_t>(threadIdx_x),
         shared_value_buf.u64, shared_index_buffer, static_cast<int16_t>(sortable_bin_end));
     } else {
-      shared_value_buf.f64[threadIdx_x] = __longlong_as_double(static_cast<long long>(raw_bits));
+      shared_value_buf.f64[threadIdx_x] = __longlong_as_double(static_cast<long long>(raw_bits));  // NOLINT(runtime/int)
       shared_index_buffer[threadIdx_x] = static_cast<int16_t>(threadIdx_x);
       __syncthreads();
       BitonicArgSort_1024<double, int16_t, true>(
