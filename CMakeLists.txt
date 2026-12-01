@@ -1239,12 +1239,15 @@ if(BUILD_CPP_TEST)
       tests/cpp_tests/test_extreme_int_params.cpp
       tests/cpp_tests/test_falb_unaligned_view.cpp
       tests/cpp_tests/test_falb_writer_alignment.cpp
+      tests/cpp_tests/test_fast_model_serialization.cpp
       tests/cpp_tests/test_find_groups.cpp
+      tests/cpp_tests/test_flat_forest.cpp
       tests/cpp_tests/test_histogram_pool_move.cpp
       tests/cpp_tests/test_host_quantization.cpp
       tests/cpp_tests/test_if_else_linear_tree.cpp
       tests/cpp_tests/test_init_score_layout.cpp
       tests/cpp_tests/test_int_histogram.cpp
+      tests/cpp_tests/test_lambdarank_ndcg_bit_parity.cpp
       tests/cpp_tests/test_leaf_splits.cpp
       tests/cpp_tests/test_linear_prediction_extra_coefficients.cpp
       tests/cpp_tests/test_linkers.cpp
@@ -1252,6 +1255,7 @@ if(BUILD_CPP_TEST)
       tests/cpp_tests/test_loaded_binary_objective.cpp
       tests/cpp_tests/test_loaded_tree_copy.cpp
       tests/cpp_tests/test_loaded_tree_dataset_score.cpp
+      tests/cpp_tests/test_tree_add_prediction_score.cpp
       tests/cpp_tests/test_log.cpp
       tests/cpp_tests/test_main.cpp
       tests/cpp_tests/test_metric_score_transfer_scope.cpp
@@ -1263,12 +1267,14 @@ if(BUILD_CPP_TEST)
       tests/cpp_tests/test_nonquant_hist_cost.cpp
       tests/cpp_tests/test_opencl_host_buffers.cpp
       tests/cpp_tests/test_partition_leaf_predictions.cpp
+      tests/cpp_tests/test_predict_batch_leaf_index.cpp
       tests/cpp_tests/test_predictor_threads.cpp
       tests/cpp_tests/test_quantized_index.cpp
       tests/cpp_tests/test_random.cpp
       tests/cpp_tests/test_save_binary_no_features.cpp
       tests/cpp_tests/test_serialize.cpp
       tests/cpp_tests/test_single_row.cpp
+      tests/cpp_tests/test_sparse_text_construct.cpp
       tests/cpp_tests/test_split_info.cpp
       tests/cpp_tests/test_stream.cpp
       tests/cpp_tests/test_swig_string_array.cpp
@@ -1331,10 +1337,9 @@ if(BUILD_CPP_TEST)
     target_sources(
       testfalcata
       PRIVATE
-        tests/cpp_tests/test_cuda_shuffle_reduce_min.cu
         tests/cpp_tests/test_cuda_algorithms.cu
-        tests/cpp_tests/test_cuda_prefix_sum_bounds.cu
-        tests/cpp_tests/test_cuda_metadata.cu
+        tests/cpp_tests/test_cuda_metadata.cpp
+        tests/cpp_tests/test_cuda_metadata_kernel.cu
         tests/cpp_tests/test_cuda_copy_subrow.cpp
         tests/cpp_tests/test_cuda_device_level_budget.cpp
         tests/cpp_tests/test_cuda_gradient_discretizer.cpp
@@ -1349,11 +1354,8 @@ if(BUILD_CPP_TEST)
         tests/cpp_tests/test_cuda_hist_slab_size.cpp
         tests/cpp_tests/test_cuda_learner_destructors.cpp
         tests/cpp_tests/test_cuda_multi_target_index.cpp
-        tests/cpp_tests/test_cuda_prefix_sum_exclusive.cu
         tests/cpp_tests/test_cuda_random_advance.cpp
         tests/cpp_tests/test_cuda_rank_xendcg_query_bounds.cpp
-        tests/cpp_tests/test_cuda_shuffle_reduce.cu
-        tests/cpp_tests/test_cuda_reduce_min_global.cu
         tests/cpp_tests/test_cuda_binary_init_score.cpp
         tests/cpp_tests/test_cuda_row_data_partitions.cpp
         tests/cpp_tests/test_cuda_interleave_grad_hess.cpp
