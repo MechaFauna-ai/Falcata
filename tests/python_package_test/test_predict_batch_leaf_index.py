@@ -96,12 +96,8 @@ def test_pred_leaf_batch_objectives_dtypes_and_edge_values(objective, dtype, nro
 
     # Verify start_iteration / num_iteration slices
     for start_it, num_it in [(0, 1), (0, 5), (3, 5), (4, -1)]:
-        exp_slice = _reference_row_by_row(
-            booster, X_test, start_iteration=start_it, num_iteration=num_it
-        )
-        got_slice = booster.predict(
-            X_test, pred_leaf=True, start_iteration=start_it, num_iteration=num_it
-        )
+        exp_slice = _reference_row_by_row(booster, X_test, start_iteration=start_it, num_iteration=num_it)
+        got_slice = booster.predict(X_test, pred_leaf=True, start_iteration=start_it, num_iteration=num_it)
         _assert_exact_parity(got_slice, exp_slice)
 
 
@@ -135,12 +131,8 @@ def test_pred_leaf_batch_large_nrow_and_500_trees():
 
     # Also verify 1-tree and 5-tree slices on 5000 rows
     for n_trees in (1, 5):
-        got_sub = booster.predict(
-            X_test, pred_leaf=True, start_iteration=10, num_iteration=n_trees
-        )
-        ref_sub = _reference_row_by_row(
-            booster, X_test[check_idx], start_iteration=10, num_iteration=n_trees
-        )
+        got_sub = booster.predict(X_test, pred_leaf=True, start_iteration=10, num_iteration=n_trees)
+        ref_sub = _reference_row_by_row(booster, X_test[check_idx], start_iteration=10, num_iteration=n_trees)
         _assert_exact_parity(got_sub[check_idx], ref_sub)
 
 
@@ -178,11 +170,7 @@ def test_pred_leaf_batch_categorical_linear_zero_missing_and_const_trees():
     X_train = rng.standard_normal((n_train, ncol))
     X_train[:, 0] = rng.integers(0, 6, size=n_train)
     X_train[:, 1] = rng.integers(0, 5, size=n_train)
-    y = (
-        (X_train[:, 0] >= 3).astype(np.float64)
-        + X_train[:, 2] * 0.5
-        + 0.1 * rng.standard_normal(n_train)
-    )
+    y = (X_train[:, 0] >= 3).astype(np.float64) + X_train[:, 2] * 0.5 + 0.1 * rng.standard_normal(n_train)
 
     X_test = _inject_edge_values(rng.standard_normal((75, ncol)))
     X_test[:, 0] = rng.integers(0, 7, size=75)
@@ -208,9 +196,7 @@ def test_pred_leaf_batch_categorical_linear_zero_missing_and_const_trees():
         ds_cat,
         num_boost_round=20,
     )
-    _assert_exact_parity(
-        bst_cat.predict(X_test, pred_leaf=True), _reference_row_by_row(bst_cat, X_test)
-    )
+    _assert_exact_parity(bst_cat.predict(X_test, pred_leaf=True), _reference_row_by_row(bst_cat, X_test))
 
     # Linear trees (exercises kFlatFallback for every tree)
     bst_lin = flc.train(
@@ -226,9 +212,7 @@ def test_pred_leaf_batch_categorical_linear_zero_missing_and_const_trees():
         flc.Dataset(X_train, label=y, params={"verbose": -1, "linear_tree": True}),
         num_boost_round=10,
     )
-    _assert_exact_parity(
-        bst_lin.predict(X_test, pred_leaf=True), _reference_row_by_row(bst_lin, X_test)
-    )
+    _assert_exact_parity(bst_lin.predict(X_test, pred_leaf=True), _reference_row_by_row(bst_lin, X_test))
 
     # Single-leaf / constant trees (exercises kFlatConst -> leaf index 0)
     ds_const = flc.Dataset(X_train, label=y, params={"verbose": -1})
@@ -300,9 +284,7 @@ def _walk_dumped_tree(node: dict, row: np.ndarray) -> int:
         missing_type = node["missing_type"]
         if np.isnan(fval) and missing_type != "NaN":
             fval = 0.0
-        is_missing = (missing_type == "NaN" and np.isnan(fval)) or (
-            missing_type == "Zero" and fval == 0.0
-        )
+        is_missing = (missing_type == "NaN" and np.isnan(fval)) or (missing_type == "Zero" and fval == 0.0)
         if is_missing:
             go_left = bool(node["default_left"])
         else:
@@ -332,10 +314,7 @@ def test_pred_leaf_batch_matches_independent_dumped_tree_walk():
     got = booster.predict(X_test, pred_leaf=True)
     dumped = booster.dump_model()["tree_info"]
     expected = np.array(
-        [
-            [_walk_dumped_tree(t["tree_structure"], X_test[r]) for t in dumped]
-            for r in range(70)
-        ],
+        [[_walk_dumped_tree(t["tree_structure"], X_test[r]) for t in dumped] for r in range(70)],
         dtype=np.int32,
     )
     _assert_exact_parity(got, expected)
