@@ -131,6 +131,15 @@ class DenseBin : public Bin {
     }
   }
 
+  void PushIndexedBlock(int tid, data_size_t count,
+                        const data_size_t* indices, const uint32_t* bins) override {
+    for (data_size_t i = 0; i < count; ++i) {
+      if (bins[i] != kSkipBin) {
+        DenseBin<VAL_T, IS_4BIT>::Push(tid, indices[i], bins[i]);
+      }
+    }
+  }
+
   void ReSize(data_size_t num_data) override {
     if (num_data_ != num_data) {
       const size_t old_bytes = (static_cast<size_t>(num_data_) + 1) / 2;
@@ -776,6 +785,15 @@ class DenseBin : public Bin {
   const void* GetColWiseData(uint8_t* bit_type, bool* is_sparse, std::vector<BinIterator*>* bin_iterator, const int num_threads) const override;
 
   const void* GetColWiseData(uint8_t* bit_type, bool* is_sparse, BinIterator** bin_iterator) const override;
+
+  const void* DenseData(uint8_t* bit_type) const override {
+    if (IS_4BIT) {
+      *bit_type = 4;
+    } else {
+      *bit_type = static_cast<uint8_t>(sizeof(VAL_T) * 8);
+    }
+    return data_.data();
+  }
 
  private:
 #ifdef USE_CUDA

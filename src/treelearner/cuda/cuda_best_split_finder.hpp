@@ -11,6 +11,7 @@
 #ifdef USE_CUDA
 
 #include <Falcata/bin.h>
+#include <Falcata/cuda/cuda_rocm_interop.h>
 #include <Falcata/dataset.h>
 #include <Falcata/falcata_plan.h>
 
@@ -185,14 +186,22 @@ class CUDABestSplitFinder {
     std::vector<int> used_task_indices;
     std::vector<int> warp_find_order;
     std::vector<int> block_only_task_indices;
+    std::vector<int> nonquant_task_order;
+    std::vector<int> nonquant_cat_task_indices;
     int num_used_tasks = 0;
     int warp_find_num_narrow_used = 0;
     int warp_find_num_wide_used = 0;
     int warp_find_order_pad = 0;
     int num_block_only_used = 0;
+    int nonquant_num_numerical_used = 0;
+    int nonquant_num_cat_used = 0;
+    int nonquant_task_order_len = 0;
     bool warp_find_order_used = false;
     bool update_all_tasks_cache = false;
     bool warp_find_order_all_tasks = false;
+    bool nonquant_task_order_used = false;
+    bool update_nonquant_all_tasks_cache = false;
+    bool nonquant_task_order_all_tasks = false;
   };
   bool PrecomputeBeforeTrain(const std::vector<int8_t>& is_feature_used_bytree,
                              PrefillMetaBatch* batch,
@@ -528,7 +537,10 @@ class CUDABestSplitFinder {
       return true;
     }
     const bool compact_tasks = num_used_tasks_ > 0 && num_used_tasks_ < num_tasks_;
-    if (!compact_tasks || !(warp_find_order_used_ || num_tasks_ != num_features_)) {
+    const bool nonquant_mixed_churn = !use_quantized_grad_ &&
+      FalcataPlan::Get().find_nonquant_thread && !FalcataFP32GainEnabled() &&
+      (has_categorical_feature_ || nonquant_has_mixed_direction_) && nonquant_task_order_used_;
+    if (!compact_tasks || !(warp_find_order_used_ || nonquant_mixed_churn || num_tasks_ != num_features_)) {
       return false;
     }
     // Narrow non-compact datasets (e.g. 54-feature covtype) saturate a small number of cached graphs after
@@ -659,6 +671,25 @@ class CUDABestSplitFinder {
       key->push_back(reinterpret_cast<const void*>(static_cast<intptr_t>(device_node_max_tasks_)));
       // cuda_plan key final_level_sub_in_find: whether the final searched level runs SUBTRACT_ON_FLY in WarpFindBest
       key->push_back(reinterpret_cast<const void*>(static_cast<intptr_t>(FinalLevelSubInFindActive() ? 1 : 0)));
+      // cuda_plan key find_nonquant_thread: non-quantized 1-thread-per-task route, direction-grouped order,
+      // and mixed numerical + categorical buckets so captured graphs never mismatch across trees.
+      const bool nq_thread = !use_quantized_grad_ && FalcataPlan::Get().find_nonquant_thread &&
+        !FalcataFP32GainEnabled();
+      key->push_back(reinterpret_cast<const void*>(static_cast<uintptr_t>(
+        (nq_thread ? 1u : 0u) | (nonquant_task_order_used_ ? 2u : 0u))));
+      key->push_back(static_cast<const void*>(nonquant_task_order_used_ ?
+        cuda_nonquant_task_order_.RawDataReadOnly() : nullptr));
+      const int nq_num_max = nonquant_num_numerical_tasks_ +
+        (nonquant_has_mixed_direction_ ? 2 * WARPSIZE : 0);
+      const int nq_num_slots = nonquant_task_order_used_ ? nonquant_task_order_len_ : nonquant_num_numerical_used_;
+      const int nq_num_bucket = (nq_thread && (has_categorical_feature_ || nonquant_task_order_used_)) ?
+        BucketBlockTasks(nq_num_slots, nq_num_max) : 0;
+      const int nq_cat_bucket = (nq_thread && has_categorical_feature_) ?
+        BucketBlockTasks(nonquant_num_cat_used_, nonquant_num_cat_tasks_) : 0;
+      key->push_back(reinterpret_cast<const void*>(static_cast<uintptr_t>(nq_num_bucket)));
+      key->push_back(reinterpret_cast<const void*>(static_cast<uintptr_t>(nq_cat_bucket)));
+      key->push_back(static_cast<const void*>((nq_thread && has_categorical_feature_) ?
+        cuda_nonquant_cat_task_indices_.RawDataReadOnly() : nullptr));
       return;
     }
     key->push_back(nullptr);  // the exact layout of this key
@@ -686,6 +717,18 @@ class CUDABestSplitFinder {
     key->push_back(reinterpret_cast<const void*>(static_cast<intptr_t>(device_node_max_tasks_)));
     // cuda_plan key final_level_sub_in_find: whether the final searched level runs SUBTRACT_ON_FLY in WarpFindBest
     key->push_back(reinterpret_cast<const void*>(static_cast<intptr_t>(FinalLevelSubInFindActive() ? 1 : 0)));
+    const bool nq_thread = !use_quantized_grad_ && FalcataPlan::Get().find_nonquant_thread &&
+      !FalcataFP32GainEnabled();
+    key->push_back(reinterpret_cast<const void*>(static_cast<uintptr_t>(
+      (nq_thread ? 1u : 0u) | (nonquant_task_order_used_ ? 2u : 0u))));
+    key->push_back(static_cast<const void*>(nonquant_task_order_used_ ?
+      cuda_nonquant_task_order_.RawDataReadOnly() : nullptr));
+    key->push_back(reinterpret_cast<const void*>(static_cast<uintptr_t>(
+      nq_thread ? (nonquant_task_order_used_ ? nonquant_task_order_len_ : nonquant_num_numerical_used_) : 0)));
+    key->push_back(reinterpret_cast<const void*>(static_cast<uintptr_t>(
+      nq_thread ? nonquant_num_cat_used_ : 0)));
+    key->push_back(static_cast<const void*>((nq_thread && has_categorical_feature_) ?
+      cuda_nonquant_cat_task_indices_.RawDataReadOnly() : nullptr));
   }
 #endif  // FALCATA_HYBRID_GRAPH_SUPPORTED
 
@@ -855,6 +898,17 @@ class CUDABestSplitFinder {
     const int num_pairs,
     const bool use_desc_counts = false);
 
+  // Lazy SM-count floor for FindBestSplitsForLevelThreadKernel / FindBestSplitsForLeafThreadKernel.
+  int NonquantThreadMinBlocks();
+
+  // Build warp-padded direction-grouped numerical task order and compact categorical task list
+  // from source_tasks (shared by UpdateWarpFindEligibility, BeforeTrain, PrecomputeBeforeTrain).
+  void BuildNonquantTaskLists(
+    const std::vector<int>& source_tasks,
+    std::vector<int>* num_order,
+    std::vector<int>* cat_indices,
+    int* num_numerical) const;
+
   void LaunchFindBestSplitsDiscretizedForLevelKernel(
     const CUDAHybridPairDescriptor* pair_descs,
     const int num_pairs,
@@ -991,15 +1045,30 @@ class CUDABestSplitFinder {
   // runs each wide task on the four warps of one block
   int warp_find_split_block_cap_ = -1;
   int warp_find_split_block_cap_fp32_ = -1;
-  // Minimum thread-kernel blocks (cached SM count) before LaunchFindBestSplitsForLevelKernel selects the
-  // 1-thread-per-(task, leaf) non-quantized kernel over the 256-thread block kernel, plus direction-grouped
-  // task order so warps do not diverge between reverse and na_missing_head/forward scans.
+  // Cached device SM count used to choose the 1-thread-per-(task, leaf) non-quantized kernel over the
+  // 256-thread block kernel, plus direction-grouped numerical task order and compact categorical task lists
+  // for mixed numerical + categorical dispatch (both per-level and per-leaf).
   int nonquant_thread_min_blocks_ = -1;
   bool nonquant_has_mixed_direction_ = false;
   bool nonquant_task_order_all_tasks_ = false;
   bool nonquant_task_order_used_ = false;
+  int nonquant_num_numerical_tasks_ = 0;
+  int nonquant_num_cat_tasks_ = 0;
+  int nonquant_num_numerical_used_ = 0;
+  int nonquant_num_cat_used_ = 0;
+  int nonquant_task_order_len_ = 0;
+  int nonquant_all_num_numerical_ = 0;
+  int nonquant_all_num_cat_ = 0;
+  int nonquant_all_order_len_ = 0;
+  int nonquant_all_num_order_len_ = 0;
   std::vector<int> host_nonquant_task_order_;
   CUDAVector<int> cuda_nonquant_task_order_;
+  std::vector<int> host_nonquant_cat_task_indices_;
+  CUDAVector<int> cuda_nonquant_cat_task_indices_;
+  // Static all-tasks split for per-leaf FindBestSplitsForLeafThreadKernel (SyncBestSplitForLeafKernel reads
+  // every slot 0..num_tasks-1, so per-leaf launches cover all numerical and categorical tasks).
+  CUDAVector<int> cuda_nonquant_all_num_task_indices_;
+  CUDAVector<int> cuda_nonquant_all_cat_task_indices_;
   // the all-tasks launch order (and block-only list in mixed mode) is on the device (a sampled tree overwrites it)
   bool warp_find_order_all_tasks_ = false;
   // cuda_plan key find_group_direction: the narrow tasks have both scan directions (a column with missing values)

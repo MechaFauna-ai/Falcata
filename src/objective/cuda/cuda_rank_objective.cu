@@ -17,10 +17,8 @@
 
 namespace Falcata {
 
-// Block dimension used by the deterministic LambdaRank gradient kernels.
-// Always 1024 so that the per-slot work in Phase B scales with query size,
-// and so Phase A's chunks of pair terms have a fixed compile-time size.
-constexpr int DET_LAMBDARANK_BLOCK_DIM = 1024;
+// Block dimension used by the sorted (> 2048 items) deterministic LambdaRank kernel.
+constexpr int DET_LAMBDARANK_SORTED_BLOCK_DIM = 1024;
 
 // The CPU objective's p_lambda for a pair: LambdarankNDCG::GetSigmoid, a lookup in the table ConstructSigmoidTable
 // builds (copied to the device once per Init), with the same bounds, the same index computation and the same
@@ -374,204 +372,328 @@ __global__ void GetGradientsKernel_LambdarankNDCG_Sorted(
 // therefore the boosted tree) are not bit-identical run to run.
 //
 // This variant produces bit-identical output by:
-//   1. Computing sum_lambdas in the CPU's sequential pair order (Phase A), so
-//      the norm factor is the CPU's to the bit.
-//   2. Parallelizing over output slots: each thread is responsible for one
-//      slot's gradient/hessian. For slot s with rank r in the descending sort,
-//      the only pairs touching s are (i, r) for i < r and (r, j) for j > r;
-//      the thread iterates these in (i, r)-then-(r, j) order, which mirrors
-//      CPU's flat (i, j) iteration order for slot s's contributions.
-//      Accumulation uses a score_t (float) variable, matching CPU's per-slot
-//      precision. No atomics; the accumulation order is fixed by the loop.
-template <bool MAX_ITEM_GREATER_THAN_1024>
+//   1. When NORM is true, computing sum_lambdas in the CPU's sequential pair
+//      order (Phase A) with double-buffered shared pair terms so thread 0's
+//      ascending-j summation overlaps with the next chunk and uses half the
+//      barriers, matching CPU's sequential sum to the bit. When NORM is false,
+//      Phase A is eliminated at compile time.
+//   2. Parallelizing Phase B over sorted ranks r: rank r's slot takes part in
+//      pairs (i, r) for i < min(r, num_items_i) and, when r < num_items_i,
+//      (r, j) for j > r; iterating (i, r) then (r, j) matches CPU's flat
+//      (i, j) order for that slot's contributions to the bit.
+//   3. Staging rank-ordered scores, labels, and discounts in shared memory and
+//      sizing BLOCK_DIM/MAX_ITEMS to the query tier (64..1024, or 2048) with
+//      1 query per block for high SM occupancy and minimal warp divergence.
+template <int BLOCK_DIM, int MAX_ITEMS, bool NORM>
 __global__ void GetGradientsKernel_LambdarankNDCG_Deterministic(
     const double* cuda_scores, const label_t* cuda_labels, const data_size_t /*num_data*/,
     const data_size_t num_queries, const data_size_t* cuda_query_boundaries, const double* cuda_inverse_max_dcgs,
-    const bool norm, const double sigmoid, const int truncation_level, const double* cuda_label_gain, const data_size_t num_rank_label,
+    const double sigmoid, const int truncation_level, const double* cuda_label_gain, const data_size_t num_rank_label,
     const LambdarankLambdaTables tables,
     score_t* cuda_out_gradients, score_t* cuda_out_hessians) {
-  __shared__ double shared_pair_terms[DET_LAMBDARANK_BLOCK_DIM];
-  __shared__ double shared_scores[MAX_ITEM_GREATER_THAN_1024 ? 2048 : 1024];
-  __shared__ uint16_t shared_indices[MAX_ITEM_GREATER_THAN_1024 ? 2048 : 1024];
-  // Inverse permutation: shared_inverse_indices[shared_indices[r]] == r.
-  // Lets each thread look up its slot's rank in O(1) so Phase B can
-  // restrict its work to the pairs that actually touch the slot.
-  __shared__ uint16_t shared_inverse_indices[MAX_ITEM_GREATER_THAN_1024 ? 2048 : 1024];
-  extern __shared__ double shared_label_gain[];
-  __shared__ double shared_sum_lambdas;
+  static_assert(MAX_ITEMS == BLOCK_DIM || (BLOCK_DIM == 1024 && MAX_ITEMS == 2048),
+                "MAX_ITEMS must equal BLOCK_DIM, or 2048 with BLOCK_DIM == 1024");
+  constexpr bool kMaxItemGT1024 = (MAX_ITEMS > 1024);
+  constexpr bool kStageLabels = (MAX_ITEMS <= 1024) || (sizeof(label_t) <= 4);
+  constexpr bool kStageDiscounts = (MAX_ITEMS <= 1024) && (sizeof(label_t) <= 4 || MAX_ITEMS <= 512);
+  constexpr bool kDoubleBufferPhaseA = NORM && (MAX_ITEMS <= 1024);
+  constexpr int kPairTermBufs = NORM ? (kDoubleBufferPhaseA ? 2 : 1) : 1;
+  constexpr int kPairTermCols = NORM ? BLOCK_DIM : 1;
 
-  const double* label_gain_ptr = nullptr;
-  if (num_rank_label > 0 && num_rank_label <= 1024) {
-    for (uint32_t i = threadIdx.x; i < static_cast<uint32_t>(num_rank_label); i += blockDim.x) {
-      shared_label_gain[i] = cuda_label_gain[i];
-    }
-    __syncthreads();
-    label_gain_ptr = shared_label_gain;
-  } else {
-    label_gain_ptr = cuda_label_gain;
+  __shared__ double shared_scores[MAX_ITEMS];
+  __shared__ uint16_t shared_indices[MAX_ITEMS];
+  [[maybe_unused]] __shared__ label_t shared_labels[kStageLabels ? MAX_ITEMS : 1];
+  [[maybe_unused]] __shared__ double shared_discounts[kStageDiscounts ? MAX_ITEMS : 1];
+  extern __shared__ double shared_label_gain[];
+
+  constexpr size_t kPhaseASmemBytes =
+      NORM ? (static_cast<size_t>(kPairTermBufs) * static_cast<size_t>(kPairTermCols) * sizeof(double) + sizeof(double))
+           : 0;
+  // Leave 1024 bytes of headroom under the 48 KB default per-block SMEM limit.
+  static_assert(
+      sizeof(shared_scores) + sizeof(shared_indices) + sizeof(shared_labels) +
+          sizeof(shared_discounts) + kPhaseASmemBytes + 1024 * sizeof(double) + 1024 <= 49152,
+      "Deterministic LambdaRank kernel static + max dynamic shared_label_gain must fit 48 KB");
+
+  const data_size_t query_index = static_cast<data_size_t>(blockIdx.x);
+  if (query_index >= num_queries) {
+    return;
+  }
+  const data_size_t query_start = cuda_query_boundaries[query_index];
+  const data_size_t query_end = cuda_query_boundaries[query_index + 1];
+  const data_size_t query_item_count = query_end - query_start;
+  // an empty query (a 0 in group= or in a .query file) has no documents: the code below reads its best and its
+  // worst document (index -1); the CPU objective returns early the same way (50241dbc). Uniform across the block.
+  if (query_item_count <= 0) {
+    return;
   }
 
-  const data_size_t query_index_start = static_cast<data_size_t>(blockIdx.x) * NUM_QUERY_PER_BLOCK;
-  const data_size_t query_index_end = min(query_index_start + NUM_QUERY_PER_BLOCK, num_queries);
-  for (data_size_t query_index = query_index_start; query_index < query_index_end; ++query_index) {
-    const double inverse_max_dcg = cuda_inverse_max_dcgs[query_index];
-    const data_size_t query_start = cuda_query_boundaries[query_index];
-    const data_size_t query_end = cuda_query_boundaries[query_index + 1];
-    const data_size_t query_item_count = query_end - query_start;
-    // an empty query (a 0 in group= or in a .query file) has no documents: the code below reads its best and its
-    // worst document (index -1); the CPU objective returns early the same way (50241dbc). Uniform across the block.
-    if (query_item_count <= 0) {
-      continue;
+  const double* label_gain_ptr = cuda_label_gain;
+  if (num_rank_label > 0 && num_rank_label <= 1024) {
+    for (uint32_t i = threadIdx.x; i < static_cast<uint32_t>(num_rank_label); i += BLOCK_DIM) {
+      shared_label_gain[i] = cuda_label_gain[i];
     }
-    const double* cuda_scores_pointer = cuda_scores + query_start;
-    score_t* cuda_out_gradients_pointer = cuda_out_gradients + query_start;
-    score_t* cuda_out_hessians_pointer = cuda_out_hessians + query_start;
-    const label_t* cuda_label_pointer = cuda_labels + query_start;
+    label_gain_ptr = shared_label_gain;
+  }
 
-    // Load scores into shared memory and pad with kMinScore.
-    if (threadIdx.x < query_item_count) {
-      shared_scores[threadIdx.x] = cuda_scores_pointer[threadIdx.x];
-    } else if (threadIdx.x < (MAX_ITEM_GREATER_THAN_1024 ? 2048u : 1024u)) {
-      shared_scores[threadIdx.x] = kMinScore;
-    }
-    if (threadIdx.x < (MAX_ITEM_GREATER_THAN_1024 ? 2048u : 1024u)) {
-      shared_indices[threadIdx.x] = static_cast<uint16_t>(threadIdx.x);
-    }
-    if (MAX_ITEM_GREATER_THAN_1024) {
-      const unsigned int t1024 = threadIdx.x + 1024;
-      if (t1024 < query_item_count) {
-        shared_scores[t1024] = cuda_scores_pointer[t1024];
-      } else if (t1024 < 2048u) {
-        shared_scores[t1024] = kMinScore;
-      }
-      if (t1024 < 2048u) {
-        shared_indices[t1024] = static_cast<uint16_t>(t1024);
-      }
-    }
-    __syncthreads();
+  const double inverse_max_dcg = cuda_inverse_max_dcgs[query_index];
+  const double* cuda_scores_pointer = cuda_scores + query_start;
+  score_t* cuda_out_gradients_pointer = cuda_out_gradients + query_start;
+  score_t* cuda_out_hessians_pointer = cuda_out_hessians + query_start;
+  const label_t* cuda_label_pointer = cuda_labels + query_start;
 
-    if (MAX_ITEM_GREATER_THAN_1024) {
-      if (query_item_count > 1024) {
-        BitonicArgSort_2048<double, uint16_t, false, true>(shared_scores, shared_indices);
-      } else {
-        BitonicArgSort_1024<double, uint16_t, false, true>(shared_scores, shared_indices, static_cast<uint16_t>(query_item_count));
-      }
+  // Load scores (padded with kMinScore), indices, and (when staged) discounts into shared memory.
+  if (threadIdx.x < static_cast<unsigned int>(query_item_count)) {
+    shared_scores[threadIdx.x] = cuda_scores_pointer[threadIdx.x];
+    if constexpr (kStageDiscounts) {
+      shared_discounts[threadIdx.x] = tables.discount[threadIdx.x];
+    }
+  } else {
+    shared_scores[threadIdx.x] = kMinScore;
+  }
+  shared_indices[threadIdx.x] = static_cast<uint16_t>(threadIdx.x);
+
+  if constexpr (kMaxItemGT1024) {
+    const unsigned int t1024 = threadIdx.x + 1024u;
+    if (t1024 < static_cast<unsigned int>(query_item_count)) {
+      shared_scores[t1024] = cuda_scores_pointer[t1024];
     } else {
-      BitonicArgSort_1024<double, uint16_t, false, true>(shared_scores, shared_indices, static_cast<uint16_t>(query_item_count));
+      shared_scores[t1024] = kMinScore;
     }
-    __syncthreads();
+    shared_indices[t1024] = static_cast<uint16_t>(t1024);
+  }
+  __syncthreads();
 
-    // Build inverse permutation so each slot can look up its rank in O(1).
-    if (threadIdx.x < query_item_count) {
-      shared_inverse_indices[shared_indices[threadIdx.x]] = static_cast<uint16_t>(threadIdx.x);
+  if constexpr (kMaxItemGT1024) {
+    if (query_item_count > 1024) {
+      BitonicArgSort_2048<double, uint16_t, false, true>(shared_scores, shared_indices);
+    } else {
+      BitonicArgSort_1024<double, uint16_t, false, true>(
+          shared_scores, shared_indices, static_cast<uint16_t>(query_item_count));
     }
-    if (MAX_ITEM_GREATER_THAN_1024) {
-      const unsigned int t1024 = threadIdx.x + 1024;
-      if (t1024 < query_item_count) {
-        shared_inverse_indices[shared_indices[t1024]] = static_cast<uint16_t>(t1024);
+  } else {
+    BitonicArgSort_1024<double, uint16_t, false, true>(
+        shared_scores, shared_indices, static_cast<uint16_t>(query_item_count));
+  }
+  __syncthreads();
+
+  // Reorder scores into rank order and stage rank-ordered labels in shared memory so
+  // inner loops index directly by rank without indirection or global label reads.
+  // Guard orig < query_item_count so NaN scores (which break strict weak ordering in
+  // bitonic sort and can move padding indices into real ranks) never read out of bounds.
+  double my_sorted_score_0 = 0.0;
+  label_t my_sorted_label_0 = static_cast<label_t>(0);
+  if (threadIdx.x < static_cast<unsigned int>(query_item_count)) {
+    const uint16_t orig0 = shared_indices[threadIdx.x];
+    my_sorted_score_0 = shared_scores[orig0];
+    if constexpr (kStageLabels) {
+      if (orig0 < static_cast<unsigned int>(query_item_count)) {
+        my_sorted_label_0 = cuda_label_pointer[orig0];
       }
     }
-    __syncthreads();
-
-    const double best_score = shared_scores[shared_indices[0]];
-    data_size_t worst_idx = query_item_count - 1;
-    if (worst_idx > 0 && shared_scores[shared_indices[worst_idx]] == kMinScore) {
-      worst_idx -= 1;
+  }
+  double my_sorted_score_1 = 0.0;
+  label_t my_sorted_label_1 = static_cast<label_t>(0);
+  if constexpr (kMaxItemGT1024) {
+    const unsigned int t1024 = threadIdx.x + 1024u;
+    if (t1024 < static_cast<unsigned int>(query_item_count)) {
+      const uint16_t orig1 = shared_indices[t1024];
+      my_sorted_score_1 = shared_scores[orig1];
+      if constexpr (kStageLabels) {
+        if (orig1 < static_cast<unsigned int>(query_item_count)) {
+          my_sorted_label_1 = cuda_label_pointer[orig1];
+        }
+      }
     }
-    const double worst_score = shared_scores[shared_indices[worst_idx]];
+  }
+  __syncthreads();
 
-    const data_size_t num_items_i = min(query_item_count - 1, truncation_level);
+  if (threadIdx.x < static_cast<unsigned int>(query_item_count)) {
+    shared_scores[threadIdx.x] = my_sorted_score_0;
+    if constexpr (kStageLabels) {
+      shared_labels[threadIdx.x] = my_sorted_label_0;
+    }
+  }
+  if constexpr (kMaxItemGT1024) {
+    const unsigned int t1024 = threadIdx.x + 1024u;
+    if (t1024 < static_cast<unsigned int>(query_item_count)) {
+      shared_scores[t1024] = my_sorted_score_1;
+      if constexpr (kStageLabels) {
+        shared_labels[t1024] = my_sorted_label_1;
+      }
+    }
+  }
+  __syncthreads();
 
-    // Phase A: sum_lambdas, the norm factor's denominator, added in the CPU's order -- pairs (i, j) with i ascending,
-    // then j ascending, skipped pairs contributing nothing. Each 1024-wide chunk of a row's pairs is computed in parallel
-    // into shared memory and thread 0 adds it in order, so the sum is the CPU's sequential sum to the bit (a tree
-    // reduction differs from it by an ulp now and then, which is enough to flip a split a few rounds later).
+  auto get_label = [&](const data_size_t rank) -> label_t {
+    if constexpr (kStageLabels) {
+      return shared_labels[rank];
+    } else {
+      const uint16_t orig = shared_indices[rank];
+      return (orig < static_cast<unsigned int>(query_item_count)) ? cuda_label_pointer[orig] : static_cast<label_t>(0);
+    }
+  };
+  auto get_discount = [&](const data_size_t rank) -> double {
+    if constexpr (kStageDiscounts) {
+      return shared_discounts[rank];
+    } else {
+      return tables.discount[rank];
+    }
+  };
+
+  const double best_score = shared_scores[0];
+  data_size_t worst_idx = query_item_count - 1;
+  if (worst_idx > 0 && shared_scores[worst_idx] == kMinScore) {
+    worst_idx -= 1;
+  }
+  const double worst_score = shared_scores[worst_idx];
+  const bool scale_by_delta_score = NORM && (best_score != worst_score);
+  const double neg_sigmoid = -sigmoid;
+  const double sigmoid_sq = sigmoid * sigmoid;
+
+  const data_size_t num_items_i = min(query_item_count - 1, truncation_level);
+
+  // Phase A (only when NORM is true): sum_lambdas, the norm factor's denominator, added in the CPU's order --
+  // pairs (i, j) with i ascending, then j ascending, skipped pairs contributing nothing. Each BLOCK_DIM-wide
+  // chunk of a row's pairs is computed in parallel into shared memory and thread 0 adds it in ascending order,
+  // matching the CPU's sequential sum to the bit. When kDoubleBufferPhaseA is true, two alternating buffers let
+  // thread 0 reduce chunk c-1 while all threads compute chunk c with only one __syncthreads() per chunk.
+  double norm_factor = 1.0;
+  if constexpr (NORM) {
+    __shared__ double shared_pair_terms[kPairTermBufs][kPairTermCols];
+    __shared__ double shared_sum_lambdas;
     double sequential_sum_lambdas = 0.0;  // thread 0's running sum
+    int cur_buf = 0;
+    data_size_t prev_chunk = 0;
     for (data_size_t i = 0; i < num_items_i; ++i) {
-      if (shared_scores[shared_indices[i]] == kMinScore) {
-        continue;  // the same for every thread
+      const double i_score = shared_scores[i];
+      if (i_score == kMinScore) {
+        continue;  // uniform across the block
       }
-      for (data_size_t base = i + 1; base < query_item_count; base += DET_LAMBDARANK_BLOCK_DIM) {
+      const label_t i_label = get_label(i);
+      const double i_label_gain = label_gain_ptr[static_cast<int>(i_label)];
+      const double i_discount = get_discount(i);
+      for (data_size_t base = i + 1; base < query_item_count; base += BLOCK_DIM) {
         const data_size_t j = base + static_cast<data_size_t>(threadIdx.x);
         double term = 0.0;
-        if (j < query_item_count && shared_scores[shared_indices[j]] != kMinScore &&
-            cuda_label_pointer[shared_indices[i]] != cuda_label_pointer[shared_indices[j]]) {
-          const bool i_is_high = cuda_label_pointer[shared_indices[i]] > cuda_label_pointer[shared_indices[j]];
-          const data_size_t high_rank = i_is_high ? i : j;
-          const data_size_t low_rank = i_is_high ? j : i;
-          const data_size_t high = shared_indices[high_rank];
-          const data_size_t low = shared_indices[low_rank];
-          const double delta_score = static_cast<double>(shared_scores[high]) - static_cast<double>(shared_scores[low]);
-          const double dcg_gap = label_gain_ptr[static_cast<int>(cuda_label_pointer[high])] -
-                                 label_gain_ptr[static_cast<int>(cuda_label_pointer[low])];
-          const double paired_discount = fabs(tables.discount[high_rank] - tables.discount[low_rank]);
-          double delta_pair_NDCG = dcg_gap * paired_discount * inverse_max_dcg;
-          if (norm && best_score != worst_score) {
-            delta_pair_NDCG /= (0.01f + fabs(delta_score));
+        if (j < query_item_count) {
+          const double j_score = shared_scores[j];
+          if (j_score != kMinScore) {
+            const label_t j_label = get_label(j);
+            if (i_label != j_label) {
+              const bool i_is_high = (i_label > j_label);
+              const double j_label_gain = label_gain_ptr[static_cast<int>(j_label)];
+              const double j_discount = get_discount(j);
+              const double high_score = i_is_high ? i_score : j_score;
+              const double low_score = i_is_high ? j_score : i_score;
+              const double high_label_gain = i_is_high ? i_label_gain : j_label_gain;
+              const double low_label_gain = i_is_high ? j_label_gain : i_label_gain;
+              const double high_discount = i_is_high ? i_discount : j_discount;
+              const double low_discount = i_is_high ? j_discount : i_discount;
+              const double delta_score = high_score - low_score;
+              const double dcg_gap = high_label_gain - low_label_gain;
+              const double paired_discount = fabs(high_discount - low_discount);
+              double delta_pair_NDCG = dcg_gap * paired_discount * inverse_max_dcg;
+              if (scale_by_delta_score) {
+                delta_pair_NDCG /= (0.01f + fabs(delta_score));
+              }
+              double p_lambda = LambdarankSigmoid(tables, delta_score);
+              p_lambda *= neg_sigmoid * delta_pair_NDCG;
+              term = 2 * p_lambda;
+            }
           }
-          double p_lambda = LambdarankSigmoid(tables, delta_score);
-          p_lambda *= -sigmoid * delta_pair_NDCG;
-          term = 2 * p_lambda;
         }
-        shared_pair_terms[threadIdx.x] = term;
-        __syncthreads();
-        if (threadIdx.x == 0) {
-          const data_size_t chunk = min(static_cast<data_size_t>(DET_LAMBDARANK_BLOCK_DIM), query_item_count - base);
-          for (data_size_t k = 0; k < chunk; ++k) {
-            sequential_sum_lambdas -= shared_pair_terms[k];
+        if constexpr (kDoubleBufferPhaseA) {
+          shared_pair_terms[cur_buf][threadIdx.x] = term;
+          if (threadIdx.x == 0 && prev_chunk > 0) {
+            const int prev_buf = cur_buf ^ 1;
+            for (data_size_t k = 0; k < prev_chunk; ++k) {
+              sequential_sum_lambdas -= shared_pair_terms[prev_buf][k];
+            }
           }
+          prev_chunk = min(static_cast<data_size_t>(BLOCK_DIM), query_item_count - base);
+          cur_buf ^= 1;
+          __syncthreads();
+        } else {
+          shared_pair_terms[0][threadIdx.x] = term;
+          __syncthreads();
+          if (threadIdx.x == 0) {
+            const data_size_t chunk = min(static_cast<data_size_t>(BLOCK_DIM), query_item_count - base);
+            for (data_size_t k = 0; k < chunk; ++k) {
+              sequential_sum_lambdas -= shared_pair_terms[0][k];
+            }
+          }
+          __syncthreads();
         }
-        __syncthreads();
       }
     }
     if (threadIdx.x == 0) {
+      if constexpr (kDoubleBufferPhaseA) {
+        if (prev_chunk > 0) {
+          const int prev_buf = cur_buf ^ 1;
+          for (data_size_t k = 0; k < prev_chunk; ++k) {
+            sequential_sum_lambdas -= shared_pair_terms[prev_buf][k];
+          }
+        }
+      }
       shared_sum_lambdas = sequential_sum_lambdas;
     }
     __syncthreads();
     const double sum_lambdas = shared_sum_lambdas;
-    const double norm_factor = (norm && sum_lambdas > 0) ? (log2(1.0 + sum_lambdas) / sum_lambdas) : 1.0;
+    if (sum_lambdas > 0) {
+      norm_factor = log2(1.0 + sum_lambdas) / sum_lambdas;
+    }
+  }
 
-    // Phase B: parallelize over output slots. For slot s with rank r in the
-    // sorted order, the only pairs that touch s are (i, r) for i in [0, r)
-    // and (r, j) for j in (r, cnt). Iterating these in (i, r) then (r, j)
-    // order matches CPU's flat (i, j) iteration order for slot s's
-    // contributions, so the score_t (float) accumulator hits the same
-    // sequence of additions as CPU.
-    for (data_size_t slot = static_cast<data_size_t>(threadIdx.x);
-         slot < query_item_count; slot += static_cast<data_size_t>(blockDim.x)) {
-      const data_size_t r = static_cast<data_size_t>(shared_inverse_indices[slot]);
-      const double slot_score_t = shared_scores[slot];
-      const label_t slot_label = cuda_label_pointer[slot];
-      score_t sum_lambda = 0.0f;
-      score_t sum_hessian = 0.0f;
-      // (i, r) for i < min(r, num_items_i): slot is the "j" of CPU's loop.
-      const data_size_t i_end_for_r_as_j = (r < num_items_i ? r : num_items_i);
+  // Phase B: parallelize over sorted ranks r. For rank r with original index
+  // slot = shared_indices[r], the only pairs touching it are (i, r) for
+  // i in [0, min(r, num_items_i)) and (when r < num_items_i) (r, j) for
+  // j in (r, query_item_count). Iterating (i, r) then (r, j) matches CPU's
+  // flat (i, j) iteration order for slot's contributions to the bit.
+  for (data_size_t r = static_cast<data_size_t>(threadIdx.x);
+       r < query_item_count; r += BLOCK_DIM) {
+    const data_size_t slot = static_cast<data_size_t>(shared_indices[r]);
+    // Guard against padding indices displaced into [0, query_item_count) if input contains NaN scores.
+    if (slot >= query_item_count) {
+      continue;
+    }
+    const double r_score = shared_scores[r];
+    score_t sum_lambda = 0.0f;
+    score_t sum_hessian = 0.0f;
+    if (r_score != kMinScore) {
+      const label_t r_label = get_label(r);
+      const double r_label_gain = label_gain_ptr[static_cast<int>(r_label)];
+      const double r_discount = get_discount(r);
+
+      // (i, r) for i < min(r, num_items_i): rank r is the "j" of CPU's loop.
+      const data_size_t i_end_for_r_as_j = min(r, num_items_i);
       for (data_size_t i = 0; i < i_end_for_r_as_j; ++i) {
-        const data_size_t i_orig = shared_indices[i];
-        if (shared_scores[i_orig] == kMinScore) continue;
-        if (slot_score_t == kMinScore) continue;
-        const label_t i_label = cuda_label_pointer[i_orig];
-        if (i_label == slot_label) continue;
-        const bool slot_is_high = (slot_label > i_label);
-        const data_size_t high_rank = slot_is_high ? r : i;
-        const data_size_t low_rank  = slot_is_high ? i : r;
-        const double high_label_gain = label_gain_ptr[static_cast<int>(slot_is_high ? slot_label : i_label)];
-        const double low_label_gain  = label_gain_ptr[static_cast<int>(slot_is_high ? i_label : slot_label)];
-        const double high_score = slot_is_high ? static_cast<double>(slot_score_t) : static_cast<double>(shared_scores[i_orig]);
-        const double low_score  = slot_is_high ? static_cast<double>(shared_scores[i_orig]) : static_cast<double>(slot_score_t);
-        const double high_discount = tables.discount[high_rank];
-        const double low_discount  = tables.discount[low_rank];
+        const double i_score = shared_scores[i];
+        if (i_score == kMinScore) continue;
+        const label_t i_label = get_label(i);
+        if (i_label == r_label) continue;
+        const bool slot_is_high = (r_label > i_label);
+        const double i_label_gain = label_gain_ptr[static_cast<int>(i_label)];
+        const double i_discount = get_discount(i);
+        const double high_label_gain = slot_is_high ? r_label_gain : i_label_gain;
+        const double low_label_gain = slot_is_high ? i_label_gain : r_label_gain;
+        const double high_score = slot_is_high ? r_score : i_score;
+        const double low_score = slot_is_high ? i_score : r_score;
+        const double high_discount = slot_is_high ? r_discount : i_discount;
+        const double low_discount = slot_is_high ? i_discount : r_discount;
         const double delta_score = high_score - low_score;
         const double dcg_gap = high_label_gain - low_label_gain;
         const double paired_discount = fabs(high_discount - low_discount);
         double delta_pair_NDCG = dcg_gap * paired_discount * inverse_max_dcg;
-        if (norm && best_score != worst_score) {
-          delta_pair_NDCG /= (0.01f + fabs(delta_score));
+        if constexpr (NORM) {
+          if (scale_by_delta_score) {
+            delta_pair_NDCG /= (0.01f + fabs(delta_score));
+          }
         }
         double p_lambda = LambdarankSigmoid(tables, delta_score);
         double p_hessian = p_lambda * (1.0f - p_lambda);
-        p_lambda *= -sigmoid * delta_pair_NDCG;
-        p_hessian *= sigmoid * sigmoid * delta_pair_NDCG;
+        p_lambda *= neg_sigmoid * delta_pair_NDCG;
+        p_hessian *= sigmoid_sq * delta_pair_NDCG;
         if (slot_is_high) {
           sum_lambda += static_cast<score_t>(p_lambda);
         } else {
@@ -579,34 +701,36 @@ __global__ void GetGradientsKernel_LambdarankNDCG_Deterministic(
         }
         sum_hessian += static_cast<score_t>(p_hessian);
       }
-      // (r, j) for j > r: slot is the "i" of CPU's loop. Only when r is
-      // a valid outer index (r < num_items_i) AND its score is not kMinScore.
-      if (r < num_items_i && slot_score_t != kMinScore) {
+
+      // (r, j) for j > r: rank r is the "i" of CPU's loop.
+      if (r < num_items_i) {
         for (data_size_t j = r + 1; j < query_item_count; ++j) {
-          const data_size_t j_orig = shared_indices[j];
-          if (shared_scores[j_orig] == kMinScore) continue;
-          const label_t j_label = cuda_label_pointer[j_orig];
-          if (slot_label == j_label) continue;
-          const bool slot_is_high = (slot_label > j_label);
-          const data_size_t high_rank = slot_is_high ? r : j;
-          const data_size_t low_rank  = slot_is_high ? j : r;
-          const double high_label_gain = label_gain_ptr[static_cast<int>(slot_is_high ? slot_label : j_label)];
-          const double low_label_gain  = label_gain_ptr[static_cast<int>(slot_is_high ? j_label : slot_label)];
-          const double high_score = slot_is_high ? static_cast<double>(slot_score_t) : static_cast<double>(shared_scores[j_orig]);
-          const double low_score  = slot_is_high ? static_cast<double>(shared_scores[j_orig]) : static_cast<double>(slot_score_t);
-          const double high_discount = tables.discount[high_rank];
-          const double low_discount  = tables.discount[low_rank];
+          const double j_score = shared_scores[j];
+          if (j_score == kMinScore) continue;
+          const label_t j_label = get_label(j);
+          if (r_label == j_label) continue;
+          const bool slot_is_high = (r_label > j_label);
+          const double j_label_gain = label_gain_ptr[static_cast<int>(j_label)];
+          const double j_discount = get_discount(j);
+          const double high_label_gain = slot_is_high ? r_label_gain : j_label_gain;
+          const double low_label_gain = slot_is_high ? j_label_gain : r_label_gain;
+          const double high_score = slot_is_high ? r_score : j_score;
+          const double low_score = slot_is_high ? j_score : r_score;
+          const double high_discount = slot_is_high ? r_discount : j_discount;
+          const double low_discount = slot_is_high ? j_discount : r_discount;
           const double delta_score = high_score - low_score;
           const double dcg_gap = high_label_gain - low_label_gain;
           const double paired_discount = fabs(high_discount - low_discount);
           double delta_pair_NDCG = dcg_gap * paired_discount * inverse_max_dcg;
-          if (norm && best_score != worst_score) {
-            delta_pair_NDCG /= (0.01f + fabs(delta_score));
+          if constexpr (NORM) {
+            if (scale_by_delta_score) {
+              delta_pair_NDCG /= (0.01f + fabs(delta_score));
+            }
           }
           double p_lambda = LambdarankSigmoid(tables, delta_score);
           double p_hessian = p_lambda * (1.0f - p_lambda);
-          p_lambda *= -sigmoid * delta_pair_NDCG;
-          p_hessian *= sigmoid * sigmoid * delta_pair_NDCG;
+          p_lambda *= neg_sigmoid * delta_pair_NDCG;
+          p_hessian *= sigmoid_sq * delta_pair_NDCG;
           if (slot_is_high) {
             sum_lambda += static_cast<score_t>(p_lambda);
           } else {
@@ -615,186 +739,255 @@ __global__ void GetGradientsKernel_LambdarankNDCG_Deterministic(
           sum_hessian += static_cast<score_t>(p_hessian);
         }
       }
+    }
+    if constexpr (NORM) {
       cuda_out_gradients_pointer[slot] = static_cast<score_t>(static_cast<double>(sum_lambda) * norm_factor);
       cuda_out_hessians_pointer[slot] = static_cast<score_t>(static_cast<double>(sum_hessian) * norm_factor);
+    } else {
+      cuda_out_gradients_pointer[slot] = sum_lambda;
+      cuda_out_hessians_pointer[slot] = sum_hessian;
     }
-    __syncthreads();
   }
 }
 
 
 // Deterministic counterpart of GetGradientsKernel_LambdarankNDCG_Sorted (for
 // queries whose item count exceeds the in-shared-memory sort capacity).
+template <bool NORM>
 __global__ void GetGradientsKernel_LambdarankNDCG_Sorted_Deterministic(
     const double* cuda_scores, const int* cuda_item_indices_buffer, const label_t* cuda_labels, const data_size_t /*num_data*/,
     const data_size_t num_queries, const data_size_t* cuda_query_boundaries, const double* cuda_inverse_max_dcgs,
-    const bool norm, const double sigmoid, const int truncation_level, const double* cuda_label_gain, const data_size_t num_rank_label,
+    const double sigmoid, const int truncation_level, const double* cuda_label_gain, const data_size_t num_rank_label,
     const LambdarankLambdaTables tables,
     score_t* cuda_out_gradients, score_t* cuda_out_hessians) {
-  __shared__ double shared_pair_terms[DET_LAMBDARANK_BLOCK_DIM];
   extern __shared__ double shared_label_gain[];
-  __shared__ double shared_sum_lambdas;
+  constexpr size_t kPhaseASmemBytes =
+      NORM ? (2 * static_cast<size_t>(DET_LAMBDARANK_SORTED_BLOCK_DIM) * sizeof(double) + sizeof(double)) : 0;
+  // Leave 1024 bytes of headroom under the 48 KB default per-block SMEM limit.
+  static_assert(
+      kPhaseASmemBytes + 1024 * sizeof(double) + 1024 <= 49152,
+      "Sorted deterministic LambdaRank kernel static + max dynamic shared_label_gain must fit 48 KB");
 
-  const double* label_gain_ptr = nullptr;
+  const data_size_t query_index = static_cast<data_size_t>(blockIdx.x);
+  if (query_index >= num_queries) {
+    return;
+  }
+  const data_size_t query_start = cuda_query_boundaries[query_index];
+  const data_size_t query_end = cuda_query_boundaries[query_index + 1];
+  const data_size_t query_item_count = query_end - query_start;
+  // an empty query (a 0 in group= or in a .query file) has no documents: the code below reads its best and its
+  // worst document (index -1); the CPU objective returns early the same way (50241dbc). Uniform across the block.
+  if (query_item_count <= 0) {
+    return;
+  }
+
+  const double* label_gain_ptr = cuda_label_gain;
   if (num_rank_label > 0 && num_rank_label <= 1024) {
-    for (uint32_t i = threadIdx.x; i < static_cast<uint32_t>(num_rank_label); i += blockDim.x) {
+    for (uint32_t i = threadIdx.x; i < static_cast<uint32_t>(num_rank_label); i += DET_LAMBDARANK_SORTED_BLOCK_DIM) {
       shared_label_gain[i] = cuda_label_gain[i];
     }
     __syncthreads();
     label_gain_ptr = shared_label_gain;
-  } else {
-    label_gain_ptr = cuda_label_gain;
   }
-  const data_size_t query_index_start = static_cast<data_size_t>(blockIdx.x) * NUM_QUERY_PER_BLOCK;
-  const data_size_t query_index_end = min(query_index_start + NUM_QUERY_PER_BLOCK, num_queries);
-  for (data_size_t query_index = query_index_start; query_index < query_index_end; ++query_index) {
-    const double inverse_max_dcg = cuda_inverse_max_dcgs[query_index];
-    const data_size_t query_start = cuda_query_boundaries[query_index];
-    const data_size_t query_end = cuda_query_boundaries[query_index + 1];
-    const data_size_t query_item_count = query_end - query_start;
-    // an empty query (a 0 in group= or in a .query file) has no documents: the code below reads its best and its
-    // worst document (index -1); the CPU objective returns early the same way (50241dbc). Uniform across the block.
-    if (query_item_count <= 0) {
-      continue;
-    }
-    const double* cuda_scores_pointer = cuda_scores + query_start;
-    const int* cuda_item_indices_buffer_pointer = cuda_item_indices_buffer + query_start;
-    score_t* cuda_out_gradients_pointer = cuda_out_gradients + query_start;
-    score_t* cuda_out_hessians_pointer = cuda_out_hessians + query_start;
-    const label_t* cuda_label_pointer = cuda_labels + query_start;
 
-    const double best_score = cuda_scores_pointer[cuda_item_indices_buffer_pointer[0]];
-    data_size_t worst_idx = query_item_count - 1;
-    if (worst_idx > 0 && cuda_scores_pointer[cuda_item_indices_buffer_pointer[worst_idx]] == kMinScore) {
-      worst_idx -= 1;
-    }
-    const double worst_score = cuda_scores_pointer[cuda_item_indices_buffer_pointer[worst_idx]];
+  const double inverse_max_dcg = cuda_inverse_max_dcgs[query_index];
+  const double* cuda_scores_pointer = cuda_scores + query_start;
+  const int* cuda_item_indices_buffer_pointer = cuda_item_indices_buffer + query_start;
+  score_t* cuda_out_gradients_pointer = cuda_out_gradients + query_start;
+  score_t* cuda_out_hessians_pointer = cuda_out_hessians + query_start;
+  const label_t* cuda_label_pointer = cuda_labels + query_start;
 
-    const data_size_t num_items_i = min(query_item_count - 1, truncation_level);
+  const double best_score = cuda_scores_pointer[cuda_item_indices_buffer_pointer[0]];
+  data_size_t worst_idx = query_item_count - 1;
+  if (worst_idx > 0 && cuda_scores_pointer[cuda_item_indices_buffer_pointer[worst_idx]] == kMinScore) {
+    worst_idx -= 1;
+  }
+  const double worst_score = cuda_scores_pointer[cuda_item_indices_buffer_pointer[worst_idx]];
+  const bool scale_by_delta_score = NORM && (best_score != worst_score);
+  const double neg_sigmoid = -sigmoid;
+  const double sigmoid_sq = sigmoid * sigmoid;
 
-    // Phase A: sum_lambdas, the norm factor's denominator, added in the CPU's order -- pairs (i, j) with i ascending,
-    // then j ascending, skipped pairs contributing nothing. Each 1024-wide chunk of a row's pairs is computed in parallel
-    // into shared memory and thread 0 adds it in order, so the sum is the CPU's sequential sum to the bit (a tree
-    // reduction differs from it by an ulp now and then, which is enough to flip a split a few rounds later).
+  const data_size_t num_items_i = min(query_item_count - 1, truncation_level);
+
+  // Phase A (only when NORM is true): double-buffered sequential sum matching CPU order to the bit.
+  double norm_factor = 1.0;
+  if constexpr (NORM) {
+    __shared__ double shared_pair_terms[2][DET_LAMBDARANK_SORTED_BLOCK_DIM];
+    __shared__ double shared_sum_lambdas;
     double sequential_sum_lambdas = 0.0;  // thread 0's running sum
+    int cur_buf = 0;
+    data_size_t prev_chunk = 0;
     for (data_size_t i = 0; i < num_items_i; ++i) {
-      if (cuda_scores_pointer[cuda_item_indices_buffer_pointer[i]] == kMinScore) {
-        continue;  // the same for every thread
+      const data_size_t i_orig = cuda_item_indices_buffer_pointer[i];
+      const double i_score = cuda_scores_pointer[i_orig];
+      if (i_score == kMinScore) {
+        continue;  // uniform across the block
       }
-      for (data_size_t base = i + 1; base < query_item_count; base += DET_LAMBDARANK_BLOCK_DIM) {
+      const label_t i_label = cuda_label_pointer[i_orig];
+      const double i_label_gain = label_gain_ptr[static_cast<int>(i_label)];
+      const double i_discount = tables.discount[i];
+      for (data_size_t base = i + 1; base < query_item_count; base += DET_LAMBDARANK_SORTED_BLOCK_DIM) {
         const data_size_t j = base + static_cast<data_size_t>(threadIdx.x);
         double term = 0.0;
-        if (j < query_item_count && cuda_scores_pointer[cuda_item_indices_buffer_pointer[j]] != kMinScore &&
-            cuda_label_pointer[cuda_item_indices_buffer_pointer[i]] != cuda_label_pointer[cuda_item_indices_buffer_pointer[j]]) {
-          const bool i_is_high = cuda_label_pointer[cuda_item_indices_buffer_pointer[i]] > cuda_label_pointer[cuda_item_indices_buffer_pointer[j]];
-          const data_size_t high_rank = i_is_high ? i : j;
-          const data_size_t low_rank = i_is_high ? j : i;
-          const data_size_t high = cuda_item_indices_buffer_pointer[high_rank];
-          const data_size_t low = cuda_item_indices_buffer_pointer[low_rank];
-          const double delta_score = static_cast<double>(cuda_scores_pointer[high]) - static_cast<double>(cuda_scores_pointer[low]);
-          const double dcg_gap = label_gain_ptr[static_cast<int>(cuda_label_pointer[high])] -
-                                 label_gain_ptr[static_cast<int>(cuda_label_pointer[low])];
-          const double paired_discount = fabs(tables.discount[high_rank] - tables.discount[low_rank]);
-          double delta_pair_NDCG = dcg_gap * paired_discount * inverse_max_dcg;
-          if (norm && best_score != worst_score) {
-            delta_pair_NDCG /= (0.01f + fabs(delta_score));
+        if (j < query_item_count) {
+          const data_size_t j_orig = cuda_item_indices_buffer_pointer[j];
+          const double j_score = cuda_scores_pointer[j_orig];
+          if (j_score != kMinScore) {
+            const label_t j_label = cuda_label_pointer[j_orig];
+            if (i_label != j_label) {
+              const bool i_is_high = (i_label > j_label);
+              const double j_label_gain = label_gain_ptr[static_cast<int>(j_label)];
+              const double j_discount = tables.discount[j];
+              const double high_score = i_is_high ? i_score : j_score;
+              const double low_score = i_is_high ? j_score : i_score;
+              const double high_label_gain = i_is_high ? i_label_gain : j_label_gain;
+              const double low_label_gain = i_is_high ? j_label_gain : i_label_gain;
+              const double high_discount = i_is_high ? i_discount : j_discount;
+              const double low_discount = i_is_high ? j_discount : i_discount;
+              const double delta_score = high_score - low_score;
+              const double dcg_gap = high_label_gain - low_label_gain;
+              const double paired_discount = fabs(high_discount - low_discount);
+              double delta_pair_NDCG = dcg_gap * paired_discount * inverse_max_dcg;
+              if (scale_by_delta_score) {
+                delta_pair_NDCG /= (0.01f + fabs(delta_score));
+              }
+              double p_lambda = LambdarankSigmoid(tables, delta_score);
+              p_lambda *= neg_sigmoid * delta_pair_NDCG;
+              term = 2 * p_lambda;
+            }
           }
-          double p_lambda = LambdarankSigmoid(tables, delta_score);
-          p_lambda *= -sigmoid * delta_pair_NDCG;
-          term = 2 * p_lambda;
         }
-        shared_pair_terms[threadIdx.x] = term;
-        __syncthreads();
-        if (threadIdx.x == 0) {
-          const data_size_t chunk = min(static_cast<data_size_t>(DET_LAMBDARANK_BLOCK_DIM), query_item_count - base);
-          for (data_size_t k = 0; k < chunk; ++k) {
-            sequential_sum_lambdas -= shared_pair_terms[k];
+        shared_pair_terms[cur_buf][threadIdx.x] = term;
+        if (threadIdx.x == 0 && prev_chunk > 0) {
+          const int prev_buf = cur_buf ^ 1;
+          for (data_size_t k = 0; k < prev_chunk; ++k) {
+            sequential_sum_lambdas -= shared_pair_terms[prev_buf][k];
           }
         }
+        prev_chunk = min(static_cast<data_size_t>(DET_LAMBDARANK_SORTED_BLOCK_DIM), query_item_count - base);
+        cur_buf ^= 1;
         __syncthreads();
       }
     }
     if (threadIdx.x == 0) {
+      if (prev_chunk > 0) {
+        const int prev_buf = cur_buf ^ 1;
+        for (data_size_t k = 0; k < prev_chunk; ++k) {
+          sequential_sum_lambdas -= shared_pair_terms[prev_buf][k];
+        }
+      }
       shared_sum_lambdas = sequential_sum_lambdas;
     }
     __syncthreads();
     const double sum_lambdas = shared_sum_lambdas;
-    const double norm_factor = (norm && sum_lambdas > 0) ? (log2(1.0 + sum_lambdas) / sum_lambdas) : 1.0;
+    if (sum_lambdas > 0) {
+      norm_factor = log2(1.0 + sum_lambdas) / sum_lambdas;
+    }
+  }
 
-    // Phase B: one output slot per thread, the slot's pairs accumulated in CPU order. The slot at sorted rank r
-    // takes part in the pairs (i, r) for i < min(r, num_items_i) and, when r < num_items_i, (r, j) for j > r; the CPU
-    // loop (i ascending, then j ascending) reaches them in exactly that order, so visiting only those O(T + n) pairs
-    // gives the same sums as scanning all O(T * n) pairs of the query for each slot.
-    const auto pair_contribution = [&](const data_size_t i, const data_size_t j, const data_size_t slot,
-                                       score_t* sum_lambda, score_t* sum_hessian) {
-      if (cuda_label_pointer[cuda_item_indices_buffer_pointer[i]] == cuda_label_pointer[cuda_item_indices_buffer_pointer[j]]) {
-        return;
-      }
-      data_size_t high_rank, low_rank;
-      if (cuda_label_pointer[cuda_item_indices_buffer_pointer[i]] > cuda_label_pointer[cuda_item_indices_buffer_pointer[j]]) {
-        high_rank = i;
-        low_rank = j;
-      } else {
-        high_rank = j;
-        low_rank = i;
-      }
-      const data_size_t high = cuda_item_indices_buffer_pointer[high_rank];
-      const data_size_t low = cuda_item_indices_buffer_pointer[low_rank];
-      const double high_score = cuda_scores_pointer[high];
-      const double high_label_gain = label_gain_ptr[static_cast<int>(cuda_label_pointer[high])];
-      const double high_discount = tables.discount[high_rank];
-      const double low_score = cuda_scores_pointer[low];
-      const double low_label_gain = label_gain_ptr[static_cast<int>(cuda_label_pointer[low])];
-      const double low_discount = tables.discount[low_rank];
-      const double delta_score = high_score - low_score;
-      const double dcg_gap = high_label_gain - low_label_gain;
-      const double paired_discount = fabs(high_discount - low_discount);
-      double delta_pair_NDCG = dcg_gap * paired_discount * inverse_max_dcg;
-      if (norm && best_score != worst_score) {
-        delta_pair_NDCG /= (0.01f + fabs(delta_score));
-      }
-      double p_lambda = LambdarankSigmoid(tables, delta_score);
-      double p_hessian = p_lambda * (1.0f - p_lambda);
-      p_lambda *= -sigmoid * delta_pair_NDCG;
-      p_hessian *= sigmoid * sigmoid * delta_pair_NDCG;
-      if (slot == low) {
-        *sum_lambda -= static_cast<score_t>(p_lambda);
-        *sum_hessian += static_cast<score_t>(p_hessian);
-      } else {
-        *sum_lambda += static_cast<score_t>(p_lambda);
-        *sum_hessian += static_cast<score_t>(p_hessian);
-      }
-    };
-    for (data_size_t r = static_cast<data_size_t>(threadIdx.x);
-         r < query_item_count; r += static_cast<data_size_t>(blockDim.x)) {
-      const data_size_t slot = cuda_item_indices_buffer_pointer[r];
-      score_t sum_lambda = 0.0f;
-      score_t sum_hessian = 0.0f;
-      if (cuda_scores_pointer[slot] != kMinScore) {
-        // (i, r): the slot as the pair's second item
-        const data_size_t i_end = min(r, num_items_i);
-        for (data_size_t i = 0; i < i_end; ++i) {
-          if (cuda_scores_pointer[cuda_item_indices_buffer_pointer[i]] == kMinScore) {
-            continue;
-          }
-          pair_contribution(i, r, slot, &sum_lambda, &sum_hessian);
+  // Phase B: one output slot per thread, the slot's pairs accumulated in CPU order.
+  for (data_size_t r = static_cast<data_size_t>(threadIdx.x);
+       r < query_item_count; r += DET_LAMBDARANK_SORTED_BLOCK_DIM) {
+    const data_size_t slot = cuda_item_indices_buffer_pointer[r];
+    const double r_score = cuda_scores_pointer[slot];
+    score_t sum_lambda = 0.0f;
+    score_t sum_hessian = 0.0f;
+    if (r_score != kMinScore) {
+      const label_t r_label = cuda_label_pointer[slot];
+      const double r_label_gain = label_gain_ptr[static_cast<int>(r_label)];
+      const double r_discount = tables.discount[r];
+
+      auto accumulate_other = [&](const data_size_t other_rank) {
+        const data_size_t other_orig = cuda_item_indices_buffer_pointer[other_rank];
+        const double other_score = cuda_scores_pointer[other_orig];
+        if (other_score == kMinScore) {
+          return;
         }
-        // (r, j): the slot as the pair's first item
-        if (r < num_items_i) {
-          for (data_size_t j = r + 1; j < query_item_count; ++j) {
-            if (cuda_scores_pointer[cuda_item_indices_buffer_pointer[j]] == kMinScore) {
-              continue;
-            }
-            pair_contribution(r, j, slot, &sum_lambda, &sum_hessian);
+        const label_t other_label = cuda_label_pointer[other_orig];
+        if (other_label == r_label) {
+          return;
+        }
+        const bool slot_is_high = (r_label > other_label);
+        const double other_label_gain = label_gain_ptr[static_cast<int>(other_label)];
+        const double other_discount = tables.discount[other_rank];
+        const double high_score = slot_is_high ? r_score : other_score;
+        const double low_score = slot_is_high ? other_score : r_score;
+        const double high_label_gain = slot_is_high ? r_label_gain : other_label_gain;
+        const double low_label_gain = slot_is_high ? other_label_gain : r_label_gain;
+        const double high_discount = slot_is_high ? r_discount : other_discount;
+        const double low_discount = slot_is_high ? other_discount : r_discount;
+        const double delta_score = high_score - low_score;
+        const double dcg_gap = high_label_gain - low_label_gain;
+        const double paired_discount = fabs(high_discount - low_discount);
+        double delta_pair_NDCG = dcg_gap * paired_discount * inverse_max_dcg;
+        if constexpr (NORM) {
+          if (scale_by_delta_score) {
+            delta_pair_NDCG /= (0.01f + fabs(delta_score));
           }
         }
+        double p_lambda = LambdarankSigmoid(tables, delta_score);
+        double p_hessian = p_lambda * (1.0f - p_lambda);
+        p_lambda *= neg_sigmoid * delta_pair_NDCG;
+        p_hessian *= sigmoid_sq * delta_pair_NDCG;
+        if (slot_is_high) {
+          sum_lambda += static_cast<score_t>(p_lambda);
+        } else {
+          sum_lambda -= static_cast<score_t>(p_lambda);
+        }
+        sum_hessian += static_cast<score_t>(p_hessian);
+      };
+
+      // (i, r): the slot as the pair's second item
+      const data_size_t i_end = min(r, num_items_i);
+      for (data_size_t i = 0; i < i_end; ++i) {
+        accumulate_other(i);
       }
+      // (r, j): the slot as the pair's first item
+      if (r < num_items_i) {
+        for (data_size_t j = r + 1; j < query_item_count; ++j) {
+          accumulate_other(j);
+        }
+      }
+    }
+    if constexpr (NORM) {
       cuda_out_gradients_pointer[slot] = static_cast<score_t>(static_cast<double>(sum_lambda) * norm_factor);
       cuda_out_hessians_pointer[slot] = static_cast<score_t>(static_cast<double>(sum_hessian) * norm_factor);
+    } else {
+      cuda_out_gradients_pointer[slot] = sum_lambda;
+      cuda_out_hessians_pointer[slot] = sum_hessian;
     }
-    __syncthreads();
   }
 }
+
+
+namespace {
+
+template <int BLOCK_DIM, int MAX_ITEMS>
+void LaunchDeterministicLambdarankKernel(
+    const bool norm, const size_t shared_label_gain_bytes,
+    const double* score, const label_t* cuda_labels, const data_size_t num_data,
+    const data_size_t num_queries, const data_size_t* cuda_query_boundaries, const double* cuda_inverse_max_dcgs,
+    const double sigmoid, const int truncation_level, const double* cuda_label_gain, const data_size_t num_rank_label,
+    const LambdarankLambdaTables& tables,
+    score_t* gradients, score_t* hessians) {
+  if (norm) {
+    GetGradientsKernel_LambdarankNDCG_Deterministic<BLOCK_DIM, MAX_ITEMS, true>
+        <<<num_queries, BLOCK_DIM, shared_label_gain_bytes>>>(
+            score, cuda_labels, num_data,
+            num_queries, cuda_query_boundaries, cuda_inverse_max_dcgs,
+            sigmoid, truncation_level, cuda_label_gain, num_rank_label,
+            tables, gradients, hessians);
+  } else {
+    GetGradientsKernel_LambdarankNDCG_Deterministic<BLOCK_DIM, MAX_ITEMS, false>
+        <<<num_queries, BLOCK_DIM, shared_label_gain_bytes>>>(
+            score, cuda_labels, num_data,
+            num_queries, cuda_query_boundaries, cuda_inverse_max_dcgs,
+            sigmoid, truncation_level, cuda_label_gain, num_rank_label,
+            tables, gradients, hessians);
+  }
+}
+
+}  // namespace
 
 
 // RankingObjective::GetGradientsWithSampledQueries: the lambdas and hessians scaled by the item weights
@@ -809,6 +1002,9 @@ __global__ void LambdarankApplyWeightsKernel(const label_t* weights, const data_
 
 void CUDALambdarankNDCG::LaunchGetGradientsKernel(const double* score, score_t* gradients, score_t* hessians) const {
   // no position bias here: Metadata::SetPosition refuses positions in a CUDA build
+  if (num_queries_ <= 0) {
+    return;
+  }
   const int num_blocks = (num_queries_ + NUM_QUERY_PER_BLOCK - 1) / NUM_QUERY_PER_BLOCK;
   const data_size_t num_rank_label = static_cast<int>(label_gain_.size());
 
@@ -831,31 +1027,76 @@ void CUDALambdarankNDCG::LaunchGetGradientsKernel(const double* score, score_t* 
   const size_t shared_label_gain_bytes =
       (num_rank_label > 0 && num_rank_label <= 1024) ? static_cast<size_t>(num_rank_label) * sizeof(double) : 0;
 
-  // The deterministic kernels always launch with DET_LAMBDARANK_BLOCK_DIM
-  // (1024) threads, regardless of max_items_in_query_aligned_, so that
-  // Phase B can spread the per-slot work over up to 1024 threads.
-  if (max_items_in_query_aligned_ <= 1024) {
-    if (deterministic_) {
-      GetGradientsKernel_LambdarankNDCG_Deterministic<false>
-          <<<num_blocks, DET_LAMBDARANK_BLOCK_DIM, shared_label_gain_bytes>>>(GetGradientsKernel_LambdarankNDCG_ARGS);
+  if (deterministic_) {
+    if (max_items_in_query_aligned_ <= 64) {
+      LaunchDeterministicLambdarankKernel<64, 64>(
+          norm_, shared_label_gain_bytes,
+          score, cuda_labels_, num_data_,
+          num_queries_, cuda_query_boundaries_, cuda_inverse_max_dcgs_.RawData(),
+          sigmoid_, truncation_level_, cuda_label_gain_.RawData(), num_rank_label,
+          lambda_tables_, gradients, hessians);
+    } else if (max_items_in_query_aligned_ <= 128) {
+      LaunchDeterministicLambdarankKernel<128, 128>(
+          norm_, shared_label_gain_bytes,
+          score, cuda_labels_, num_data_,
+          num_queries_, cuda_query_boundaries_, cuda_inverse_max_dcgs_.RawData(),
+          sigmoid_, truncation_level_, cuda_label_gain_.RawData(), num_rank_label,
+          lambda_tables_, gradients, hessians);
+    } else if (max_items_in_query_aligned_ <= 256) {
+      LaunchDeterministicLambdarankKernel<256, 256>(
+          norm_, shared_label_gain_bytes,
+          score, cuda_labels_, num_data_,
+          num_queries_, cuda_query_boundaries_, cuda_inverse_max_dcgs_.RawData(),
+          sigmoid_, truncation_level_, cuda_label_gain_.RawData(), num_rank_label,
+          lambda_tables_, gradients, hessians);
+    } else if (max_items_in_query_aligned_ <= 512) {
+      LaunchDeterministicLambdarankKernel<512, 512>(
+          norm_, shared_label_gain_bytes,
+          score, cuda_labels_, num_data_,
+          num_queries_, cuda_query_boundaries_, cuda_inverse_max_dcgs_.RawData(),
+          sigmoid_, truncation_level_, cuda_label_gain_.RawData(), num_rank_label,
+          lambda_tables_, gradients, hessians);
+    } else if (max_items_in_query_aligned_ <= 1024) {
+      LaunchDeterministicLambdarankKernel<1024, 1024>(
+          norm_, shared_label_gain_bytes,
+          score, cuda_labels_, num_data_,
+          num_queries_, cuda_query_boundaries_, cuda_inverse_max_dcgs_.RawData(),
+          sigmoid_, truncation_level_, cuda_label_gain_.RawData(), num_rank_label,
+          lambda_tables_, gradients, hessians);
+    } else if (max_items_in_query_aligned_ <= 2048) {
+      LaunchDeterministicLambdarankKernel<1024, 2048>(
+          norm_, shared_label_gain_bytes,
+          score, cuda_labels_, num_data_,
+          num_queries_, cuda_query_boundaries_, cuda_inverse_max_dcgs_.RawData(),
+          sigmoid_, truncation_level_, cuda_label_gain_.RawData(), num_rank_label,
+          lambda_tables_, gradients, hessians);
     } else {
-      GetGradientsKernel_LambdarankNDCG<false>
-          <<<num_blocks, max_items_in_query_aligned_, shared_label_gain_bytes>>>(GetGradientsKernel_LambdarankNDCG_ARGS);
-    }
-  } else if (max_items_in_query_aligned_ <= 2048) {
-    if (deterministic_) {
-      GetGradientsKernel_LambdarankNDCG_Deterministic<true>
-          <<<num_blocks, DET_LAMBDARANK_BLOCK_DIM, shared_label_gain_bytes>>>(GetGradientsKernel_LambdarankNDCG_ARGS);
-    } else {
-      GetGradientsKernel_LambdarankNDCG<true>
-          <<<num_blocks, 1024, shared_label_gain_bytes>>>(GetGradientsKernel_LambdarankNDCG_ARGS);
+      BitonicArgSortItemsGlobal(score, num_queries_, cuda_query_boundaries_, cuda_item_indices_buffer_.RawData());
+      if (norm_) {
+        GetGradientsKernel_LambdarankNDCG_Sorted_Deterministic<true>
+            <<<num_queries_, DET_LAMBDARANK_SORTED_BLOCK_DIM, shared_label_gain_bytes>>>(
+                score, cuda_item_indices_buffer_.RawData(), cuda_labels_, num_data_,
+                num_queries_, cuda_query_boundaries_, cuda_inverse_max_dcgs_.RawData(),
+                sigmoid_, truncation_level_, cuda_label_gain_.RawData(), num_rank_label,
+                lambda_tables_, gradients, hessians);
+      } else {
+        GetGradientsKernel_LambdarankNDCG_Sorted_Deterministic<false>
+            <<<num_queries_, DET_LAMBDARANK_SORTED_BLOCK_DIM, shared_label_gain_bytes>>>(
+                score, cuda_item_indices_buffer_.RawData(), cuda_labels_, num_data_,
+                num_queries_, cuda_query_boundaries_, cuda_inverse_max_dcgs_.RawData(),
+                sigmoid_, truncation_level_, cuda_label_gain_.RawData(), num_rank_label,
+                lambda_tables_, gradients, hessians);
+      }
     }
   } else {
-    BitonicArgSortItemsGlobal(score, num_queries_, cuda_query_boundaries_, cuda_item_indices_buffer_.RawData());
-    if (deterministic_) {
-      GetGradientsKernel_LambdarankNDCG_Sorted_Deterministic
-          <<<num_blocks, DET_LAMBDARANK_BLOCK_DIM, shared_label_gain_bytes>>>(GetGradientsKernel_LambdarankNDCG_Sorted_ARGS);
+    if (max_items_in_query_aligned_ <= 1024) {
+      GetGradientsKernel_LambdarankNDCG<false>
+          <<<num_blocks, max_items_in_query_aligned_, shared_label_gain_bytes>>>(GetGradientsKernel_LambdarankNDCG_ARGS);
+    } else if (max_items_in_query_aligned_ <= 2048) {
+      GetGradientsKernel_LambdarankNDCG<true>
+          <<<num_blocks, 1024, shared_label_gain_bytes>>>(GetGradientsKernel_LambdarankNDCG_ARGS);
     } else {
+      BitonicArgSortItemsGlobal(score, num_queries_, cuda_query_boundaries_, cuda_item_indices_buffer_.RawData());
       GetGradientsKernel_LambdarankNDCG_Sorted
           <<<num_blocks, 1024, shared_label_gain_bytes>>>(GetGradientsKernel_LambdarankNDCG_Sorted_ARGS);
     }
