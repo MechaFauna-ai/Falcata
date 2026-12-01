@@ -1265,6 +1265,7 @@ if(BUILD_CPP_TEST)
       tests/cpp_tests/test_save_binary_no_features.cpp
       tests/cpp_tests/test_serialize.cpp
       tests/cpp_tests/test_single_row.cpp
+      tests/cpp_tests/test_sparse_text_construct.cpp
       tests/cpp_tests/test_split_info.cpp
       tests/cpp_tests/test_stream.cpp
       tests/cpp_tests/test_swig_string_array.cpp

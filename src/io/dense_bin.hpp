@@ -131,6 +131,15 @@ class DenseBin : public Bin {
     }
   }
 
+  void PushIndexedBlock(int tid, data_size_t count,
+                        const data_size_t* indices, const uint32_t* bins) override {
+    for (data_size_t i = 0; i < count; ++i) {
+      if (bins[i] != kSkipBin) {
+        DenseBin<VAL_T, IS_4BIT>::Push(tid, indices[i], bins[i]);
+      }
+    }
+  }
+
   void ReSize(data_size_t num_data) override {
     if (num_data_ != num_data) {
       const size_t old_bytes = (static_cast<size_t>(num_data_) + 1) / 2;
