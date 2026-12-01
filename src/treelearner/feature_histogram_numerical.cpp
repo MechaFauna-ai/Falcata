@@ -50,7 +50,7 @@ void FeatureHistogram::FuncForNumricalL2() {
 }
 
 template <bool USE_RAND, bool USE_MC, bool USE_L1, bool USE_MAX_OUTPUT,
-          bool USE_SMOOTHING, int MISSING_MODE>
+          bool USE_SMOOTHING, int MISSING_MODE>  // NOLINT(whitespace/indent_namespace)
 void FeatureHistogram::FindBestThresholdNumericalDispatch(
     FeatureHistogram* self, double sum_gradient, double sum_hessian,
     data_size_t num_data, const FeatureConstraint* constraints,

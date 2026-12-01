@@ -68,7 +68,7 @@ inline CatScratchBuffers& CatScratch() {
 }  // namespace
 
 template <bool USE_RAND, bool USE_MC, bool USE_L1, bool USE_MAX_OUTPUT,
-          bool USE_SMOOTHING>
+          bool USE_SMOOTHING>  // NOLINT(whitespace/indent_namespace)
 void FeatureHistogram::FindBestThresholdCategoricalDispatch(
     FeatureHistogram* self, double sum_gradient, double sum_hessian,
     data_size_t num_data, const FeatureConstraint* constraints,
