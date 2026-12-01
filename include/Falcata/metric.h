@@ -68,6 +68,11 @@ class Metric {
 */
 class DCGCalculator {
  public:
+  struct ScoreIndex {
+    double score;
+    data_size_t idx;
+  };
+
   static void DefaultEvalAt(std::vector<int>* eval_at);
   static void DefaultLabelGain(std::vector<double>* label_gain);
   /*!
@@ -87,6 +92,20 @@ class DCGCalculator {
   static void CalDCG(const std::vector<data_size_t>& ks,
     const label_t* label, const double* score,
     data_size_t num_data, std::vector<double>* out);
+
+  /*!
+  * \brief Calculate the DCG score at multi position using a caller-owned reusable buffer
+  * \param ks The positions to evaluate
+  * \param label Pointer of label
+  * \param score Pointer of score
+  * \param num_data Number of data
+  * \param out Output result
+  * \param workspace Reusable sort buffer (grown as needed, never shrinks)
+  */
+  static void CalDCG(const std::vector<data_size_t>& ks,
+    const label_t* label, const double* score,
+    data_size_t num_data, double* out,
+    std::vector<ScoreIndex>* workspace);
 
   /*!
   * \brief Calculate the Max DCG score at position k
@@ -129,6 +148,11 @@ class DCGCalculator {
   * \return The discount of this position
   */
   inline static double GetDiscount(data_size_t k) { return discount_[k]; }
+
+  /*!
+  * \brief Get raw pointer to precomputed discount table
+  */
+  inline static const double* GetDiscountPtr() { return discount_.data(); }
 
  private:
   /*! \brief store gains for different label */
