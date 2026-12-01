@@ -621,3 +621,84 @@ TEST(CommonAtoxAndCheck, RejectsTokensWithoutDigits) {
   EXPECT_EQ(d, -0.25);
   EXPECT_FALSE(Falcata::Common::AtofAndCheck("e5", &d));
 }
+
+namespace {
+
+template <typename T>
+std::string FormatToString(const char* format, T value) {
+  char buffer[64];
+  Falcata::CommonC::format_to_buf(buffer, sizeof(buffer), format, value);
+  return buffer;
+}
+
+}  // namespace
+
+// The model text format is written with these three formats; its bytes must not depend on the standard library.
+TEST(CommonFormatToBuf, WritesIntegersAndPrintfStyleFloats) {
+  EXPECT_EQ(FormatToString("{}", 0), "0");
+  EXPECT_EQ(FormatToString("{}", -42), "-42");
+  EXPECT_EQ(FormatToString("{}", std::numeric_limits<int64_t>::min()), "-9223372036854775808");
+  EXPECT_EQ(FormatToString("{}", std::numeric_limits<uint64_t>::max()), "18446744073709551615");
+  EXPECT_EQ(FormatToString("{}", static_cast<int8_t>(-128)), "-128");
+
+  EXPECT_EQ(FormatToString("{:g}", 0.0), "0");
+  EXPECT_EQ(FormatToString("{:g}", -0.0), "-0");
+  EXPECT_EQ(FormatToString("{:g}", 0.1), "0.1");
+  EXPECT_EQ(FormatToString("{:g}", 0.1f), "0.1");
+  EXPECT_EQ(FormatToString("{:g}", 123456.0), "123456");
+  EXPECT_EQ(FormatToString("{:g}", 1234567.0), "1.23457e+06");
+  EXPECT_EQ(FormatToString("{:g}", 0.0001), "0.0001");
+  EXPECT_EQ(FormatToString("{:g}", 0.00001), "1e-05");
+  EXPECT_EQ(FormatToString("{:g}", 1e100), "1e+100");
+  EXPECT_EQ(FormatToString("{:g}", 2.5f), "2.5");
+
+  EXPECT_EQ(FormatToString("{:.17g}", 0.1), "0.10000000000000001");
+  EXPECT_EQ(FormatToString("{:.17g}", 0.1f), "0.10000000149011612");
+  EXPECT_EQ(FormatToString("{:.17g}", 1.0), "1");
+  EXPECT_EQ(FormatToString("{:.17g}", -1.5e-300), "-1.5000000000000001e-300");
+  EXPECT_EQ(FormatToString("{:.17g}", std::numeric_limits<double>::max()), "1.7976931348623157e+308");
+  EXPECT_EQ(FormatToString("{:.17g}", 4.9406564584124654e-324), "4.9406564584124654e-324");
+
+  for (const char* format : {"{:g}", "{:.17g}"}) {
+    EXPECT_EQ(FormatToString(format, std::numeric_limits<double>::infinity()), "inf");
+    EXPECT_EQ(FormatToString(format, -std::numeric_limits<double>::infinity()), "-inf");
+    EXPECT_EQ(FormatToString(format, std::numeric_limits<double>::quiet_NaN()), "nan");
+    EXPECT_EQ(FormatToString(format, -std::numeric_limits<float>::quiet_NaN()), "-nan");
+  }
+}
+
+TEST(CommonFormatToBuf, RefusesABufferThatIsTooSmall) {
+  char buffer[4];
+  Falcata::CommonC::format_to_buf(buffer, sizeof(buffer), "{}", 123);
+  EXPECT_STREQ(buffer, "123");
+  EXPECT_THROW(Falcata::CommonC::format_to_buf(buffer, sizeof(buffer), "{}", 1234), std::exception);
+  EXPECT_THROW(Falcata::CommonC::format_to_buf(buffer, sizeof(buffer), "{:g}", 0.125), std::exception);
+  EXPECT_THROW(Falcata::CommonC::format_to_buf(buffer, sizeof(buffer), "{:g}", -INFINITY), std::exception);
+}
+
+// ParseDoubleToken reads strict decimal numbers only; everything else is left to the callers' fallbacks.
+TEST(CommonParseDoubleToken, TakesStrictDecimalNumbersOnly) {
+  double value = 7.0;
+  for (const char* rejected : {"", "-", "+1", " 1", "01", "-01", ".5", "1.", "1.e5", "1e", "1e+", "inf", "nan", "x",
+                               "1e400", "-1e400"}) {
+    EXPECT_EQ(Falcata::CommonC::ParseDoubleToken(rejected, &value), nullptr) << rejected;
+  }
+  struct Case {
+    const char* text;
+    double expected;
+    size_t length;
+  };
+  const Case cases[] = {
+      {"0", 0.0, 1},        {"-0", -0.0, 2},      {"12", 12.0, 2},   {"0.5", 0.5, 3},     {"1e3", 1000.0, 3},
+      {"1E+3", 1000.0, 4},  {"25e-2", 0.25, 5},   {"1.5,2", 1.5, 3}, {"3 4", 3.0, 1},     {"2.5abc", 2.5, 3},
+      {"1e-400", 0.0, 6},   {"-1e-400", -0.0, 7}, {"0.0e0", 0.0, 5}, {"0e999999", 0.0, 8}, {"0.1", 0.1, 3},
+      {"9007199254740993", 9007199254740992.0, 16},
+  };
+  for (const Case& c : cases) {
+    const char* end = Falcata::CommonC::ParseDoubleToken(c.text, &value);
+    ASSERT_NE(end, nullptr) << c.text;
+    EXPECT_EQ(static_cast<size_t>(end - c.text), c.length) << c.text;
+    EXPECT_EQ(value, c.expected) << c.text;
+    EXPECT_EQ(std::signbit(value), std::signbit(c.expected)) << c.text;
+  }
+}

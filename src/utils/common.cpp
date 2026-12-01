@@ -6,38 +6,161 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <charconv>
+#include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <string>
+#include <system_error>
 #include <vector>
 
-#define FMT_HEADER_ONLY
-#if __has_include("fast_double_parser.h")
-#include "fast_double_parser.h"
+// Floating-point std::from_chars / std::to_chars arrived late in the standard libraries (libstdc++ 11, MSVC 19.24,
+// libc++ 20), and each library defines __cpp_lib_to_chars only once it has them. Without them the conversions below go
+// through strtod / snprintf, which is slower but gives the same results.
+#if defined(__cpp_lib_to_chars) && __cpp_lib_to_chars >= 201611L && !defined(FALCATA_NO_FP_CHARCONV)
+#define FALCATA_HAS_FP_CHARCONV 1
 #else
-#include <Falcata/utils/fast_double_parser.h>
-#endif
-#if __has_include("fmt/format.h")
-#include "fmt/format.h"
-#else
-#include <Falcata/utils/fmt/format.h>
-#endif
-#if __has_include("fmt/compile.h")
-#include "fmt/compile.h"
-#define FALCATA_FMT_SPEC(s) FMT_COMPILE(s)
-#elif __has_include(<Falcata/utils/fmt/compile.h>)
-#include <Falcata/utils/fmt/compile.h>
-#define FALCATA_FMT_SPEC(s) FMT_COMPILE(s)
-#else
-#define FALCATA_FMT_SPEC(s) FMT_STRING(s)
+#define FALCATA_HAS_FP_CHARCONV 0
+#include <clocale>
 #endif
 
 namespace Falcata {
 
+namespace {
+
+inline bool IsDigit(char c) { return c >= '0' && c <= '9'; }
+
+#if !FALCATA_HAS_FP_CHARCONV
+/*! \brief The decimal point strtod and printf use in the current locale ('.' unless LC_NUMERIC was changed). */
+inline char LocaleDecimalPoint() {
+  const std::lconv* lc = std::localeconv();
+  return (lc != nullptr && lc->decimal_point != nullptr && lc->decimal_point[0] != '\0') ? lc->decimal_point[0] : '.';
+}
+
+/*! \brief strtod over [first, last), a number in the grammar of ParseNumber, whatever the locale's decimal point. */
+inline bool StrtodToken(const char* first, const char* last, double* out) {
+  const char point = LocaleDecimalPoint();
+  if (point == '.') {
+    // read the token in place; strtod can read further than the grammar ("0x1p3" is 0 here, 8 to strtod), and then
+    // only the copy below gives the right value
+    char* end = nullptr;
+    *out = std::strtod(first, &end);
+    if (end == last) {
+      return true;
+    }
+  }
+  std::string tok(first, last);
+  std::replace(tok.begin(), tok.end(), '.', point);
+  char* tok_end = nullptr;
+  *out = std::strtod(tok.c_str(), &tok_end);
+  return tok_end == tok.c_str() + tok.size();
+}
+#endif  // !FALCATA_HAS_FP_CHARCONV
+
+/*!
+ * \brief Reads the number at the start of a null-terminated string, whatever the locale.
+ *
+ * Takes "-"? ("0" | [1-9][0-9]*) ("." [0-9]+)? ([eE] [+-]? [0-9]+)? and nothing else: no leading spaces, "+", extra
+ * leading zeros, "inf" or "nan", and no "1." or ".5". The value is the nearest double (ties to even).
+ *
+ * \return The first character after the number, or nullptr if there is no such number at p or it is too large for a
+ *         double. A number too small for a double reads as (signed) zero.
+ */
+const char* ParseNumber(const char* p, double* out) {
+  const char* const start = p;
+  const bool negative = (*p == '-');
+  if (negative) {
+    ++p;
+  }
+  if (!IsDigit(*p)) {
+    return nullptr;
+  }
+  // the power of ten of the first non-zero digit, before the exponent is applied: tells overflow from underflow
+  int64_t magnitude = 0;
+  bool seen_nonzero = false;
+  if (*p == '0') {
+    ++p;
+    if (IsDigit(*p)) {
+      return nullptr;
+    }
+  } else {
+    const char* const int_start = p;
+    while (IsDigit(*p)) {
+      ++p;
+    }
+    magnitude = (p - int_start) - 1;
+    seen_nonzero = true;
+  }
+  if (*p == '.') {
+    ++p;
+    if (!IsDigit(*p)) {
+      return nullptr;
+    }
+    const char* const frac_start = p;
+    while (IsDigit(*p)) {
+      if (!seen_nonzero && *p != '0') {
+        magnitude = -((p - frac_start) + 1);
+        seen_nonzero = true;
+      }
+      ++p;
+    }
+  }
+  int64_t exponent = 0;
+  if (*p == 'e' || *p == 'E') {
+    ++p;
+    const bool negative_exponent = (*p == '-');
+    if (*p == '-' || *p == '+') {
+      ++p;
+    }
+    if (!IsDigit(*p)) {
+      return nullptr;
+    }
+    while (IsDigit(*p)) {
+      if (exponent < 100000000) {  // far outside the range of double already: the rest cannot change the outcome
+        exponent = exponent * 10 + (*p - '0');
+      }
+      ++p;
+    }
+    if (negative_exponent) {
+      exponent = -exponent;
+    }
+  }
+#if FALCATA_HAS_FP_CHARCONV
+  double value = 0.0;
+  const std::from_chars_result result = std::from_chars(start, p, value);
+  if (result.ec == std::errc() && result.ptr == p) {
+    *out = value;
+    return p;
+  }
+  if (result.ec != std::errc::result_out_of_range) {
+    return nullptr;
+  }
+  // out of range leaves the value unspecified across standard libraries: decide it here
+  if (!seen_nonzero || magnitude + exponent < 0) {
+    *out = negative ? -0.0 : 0.0;
+    return p;
+  }
+  return nullptr;
+#else
+  static_cast<void>(magnitude);
+  static_cast<void>(exponent);
+  double value = 0.0;
+  if (!StrtodToken(start, p, &value) || !std::isfinite(value)) {
+    return nullptr;
+  }
+  *out = value;
+  return p;
+#endif
+}
+
+}  // namespace
+
 namespace Common {
 
 const char* AtofPrecise(const char* p, double* out) {
-  const char* end = fast_double_parser::parse_number(p, out);
+  const char* end = ParseNumber(p, out);
 
   if (end != nullptr) {
     return end;
@@ -62,19 +185,79 @@ namespace CommonC {
 
 namespace {
 
+[[noreturn]] void BufferTooSmall() {
+  Log::Fatal("Numerical conversion failed. Buffer is too small.");
+  std::abort();  // not reached: Log::Fatal throws
+}
+
+/*! \brief Writes an integer in decimal, for the format "{}". */
 template <typename T>
-inline void FormatToBufImpl(char* buffer, const size_t buf_len, const char* format, const T value) {
-  auto result = fmt::format_to_n(buffer, buf_len, format, value);
-  if (result.size >= buf_len) {
-    Log::Fatal("Numerical conversion failed. Buffer is too small.");
+inline void FormatIntegerToBuf(char* buffer, const size_t buf_len, const char* format, const T value) {
+  if (std::strcmp(format, "{}") != 0) {
+    Log::Fatal("Unsupported integer format '%s'", format);
   }
-  buffer[result.size] = '\0';
+  if (buf_len == 0) {
+    BufferTooSmall();
+  }
+  const std::to_chars_result result = std::to_chars(buffer, buffer + buf_len - 1, value);
+  if (result.ec != std::errc()) {
+    BufferTooSmall();
+  }
+  *result.ptr = '\0';
+}
+
+/*!
+ * \brief Writes a float or double as printf's %g ("{:g}") or %.17g ("{:.17g}") does in the C locale, whatever the
+ *        current locale. Infinities and NaNs are spelled inf, -inf, nan and -nan on every platform.
+ */
+template <typename T>
+inline void FormatFloatingToBuf(char* buffer, const size_t buf_len, const char* format, const T value) {
+  int precision = 0;
+  if (std::strcmp(format, "{:g}") == 0) {
+    precision = 6;
+  } else if (std::strcmp(format, "{:.17g}") == 0) {
+    precision = 17;
+  } else {
+    Log::Fatal("Unsupported floating-point format '%s'", format);
+  }
+  if (!std::isfinite(value)) {
+    const char* text = std::isnan(value) ? (std::signbit(value) ? "-nan" : "nan") : (value < 0 ? "-inf" : "inf");
+    const size_t len = std::strlen(text);
+    if (len >= buf_len) {
+      BufferTooSmall();
+    }
+    std::memcpy(buffer, text, len + 1);
+    return;
+  }
+#if FALCATA_HAS_FP_CHARCONV
+  if (buf_len == 0) {
+    BufferTooSmall();
+  }
+  const std::to_chars_result result =
+      std::to_chars(buffer, buffer + buf_len - 1, value, std::chars_format::general, precision);
+  if (result.ec != std::errc()) {
+    BufferTooSmall();
+  }
+  *result.ptr = '\0';
+#else
+  const int len = std::snprintf(buffer, buf_len, "%.*g", precision, static_cast<double>(value));
+  if (len < 0 || static_cast<size_t>(len) >= buf_len) {
+    BufferTooSmall();
+  }
+  const char point = LocaleDecimalPoint();
+  if (point != '.') {
+    char* pos = std::strchr(buffer, point);
+    if (pos != nullptr) {
+      *pos = '.';
+    }
+  }
+#endif
 }
 
 }  // namespace
 
 const char* ParseDoubleToken(const char* start, double* out) {
-  return fast_double_parser::parse_number(start, out);
+  return ParseNumber(start, out);
 }
 
 namespace {
@@ -86,7 +269,7 @@ inline double ParseDoubleTokenFastOrFallback(const char* start, const char* end,
        (delimiter < '0' || delimiter > '9'));
   if (safe_delim) {
     double tmp = 0.0;
-    const char* parsed = fast_double_parser::parse_number(start, &tmp);
+    const char* parsed = ParseNumber(start, &tmp);
     if (parsed != nullptr && parsed == end) {
       return tmp;
     }
@@ -143,19 +326,19 @@ std::vector<double> StringToDoubleArray(const std::string& str, char delimiter) 
 }
 
 void FormatSignedToBuf(char* buffer, const size_t buf_len, const char* format, const int64_t value) {
-  FormatToBufImpl(buffer, buf_len, format, value);
+  FormatIntegerToBuf(buffer, buf_len, format, value);
 }
 
 void FormatUnsignedToBuf(char* buffer, const size_t buf_len, const char* format, const uint64_t value) {
-  FormatToBufImpl(buffer, buf_len, format, value);
+  FormatIntegerToBuf(buffer, buf_len, format, value);
 }
 
 void FormatFloatToBuf(char* buffer, const size_t buf_len, const char* format, const float value) {
-  FormatToBufImpl(buffer, buf_len, format, value);
+  FormatFloatingToBuf(buffer, buf_len, format, value);
 }
 
 void FormatDoubleToBuf(char* buffer, const size_t buf_len, const char* format, const double value) {
-  FormatToBufImpl(buffer, buf_len, format, value);
+  FormatFloatingToBuf(buffer, buf_len, format, value);
 }
 
 namespace {
@@ -169,21 +352,15 @@ inline void AppendFloatingArrayImpl(const T* data, size_t count, std::string* ou
   char chunk[4096];
   char* cur = chunk;
   // Max formatted length of "{:.17g}" double is 24 chars and "{:g}" is 13 chars;
-  // leave 64 bytes of headroom so direct fmt::format_to never overruns chunk.
+  // leave 64 bytes of headroom so formatting in place never overruns chunk.
   char* const chunk_limit = chunk + sizeof(chunk) - 64;
   for (size_t i = 0; i < count; ++i) {
     if (i > 0) {
       *cur++ = ' ';
     }
-    char* const elem_start = cur;
-    if constexpr (HighPrecision) {
-      cur = fmt::format_to(cur, FALCATA_FMT_SPEC("{:.17g}"), data[i]);
-    } else {
-      cur = fmt::format_to(cur, FALCATA_FMT_SPEC("{:g}"), data[i]);
-    }
-    if (static_cast<size_t>(cur - elem_start) >= kElemBufLen) {
-      Log::Fatal("Numerical conversion failed. Buffer is too small.");
-    }
+    // writes at most kElemBufLen - 1 characters and a '\0', or fails as the legacy ArrayToString did
+    FormatFloatingToBuf(cur, kElemBufLen, HighPrecision ? "{:.17g}" : "{:g}", data[i]);
+    cur += std::strlen(cur);
     if (cur >= chunk_limit) {
       out->append(chunk, static_cast<size_t>(cur - chunk));
       cur = chunk;

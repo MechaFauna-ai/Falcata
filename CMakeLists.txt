@@ -173,13 +173,6 @@ if(USE_SWIG)
   file(MAKE_DIRECTORY "${FLC_SWIG_DESTINATION_DIR}")
 endif()
 
-set(FAST_DOUBLE_PARSER_INCLUDE_DIR "${PROJECT_SOURCE_DIR}/external_libs/fast_double_parser/include")
-# SYSTEM: vendored headers must not produce warnings we then promote to errors.
-include_directories(SYSTEM ${FAST_DOUBLE_PARSER_INCLUDE_DIR})
-
-set(FMT_INCLUDE_DIR "${PROJECT_SOURCE_DIR}/external_libs/fmt/include")
-include_directories(SYSTEM ${FMT_INCLUDE_DIR})
-
 if(BUILD_CPP_TEST AND MSVC)
   # Use /MT flag to statically link the C runtime. Must be set before
   # add_subdirectory(nanoarrow) so the bundled library uses the same runtime
@@ -339,10 +332,10 @@ if(USE_CUDA)
     # Warnings-as-errors gate our own sources on GCC/Clang. It is skipped under
     # MSVC -- matching the CPU build, which never adds /WX -- both for the host
     # -Xcompiler=-Werror and for nvcc's own device-side "-Werror all-warnings":
-    # on Windows, nvcc surfaces device-side diagnostics from vendored headers
-    # (fmt, fast_double_parser) that Linux's toolchain does not, and those are
-    # not our code. Device code is identical across platforms and is already
-    # gated by the Linux CUDA CI.
+    # on Windows, nvcc has surfaced device-side diagnostics from third-party
+    # headers that Linux's toolchain does not, and those are not our code.
+    # Device code is identical across platforms and is already gated by the
+    # Linux CUDA CI.
     if(USE_WERROR AND NOT __BUILD_FOR_R AND NOT MSVC)
         set(CMAKE_CUDA_FLAGS "${CMAKE_CUDA_FLAGS} -Xcompiler=-Werror")
         # nvcc's own device-side diagnostics (e.g. cross-execution-space-call) are
@@ -765,17 +758,9 @@ if(WIN32)
 endif()
 
 if(MSVC)
-    # compiling 'fmt' on MSVC: "Unicode support requires compiling with /utf-8"
     set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} /W4 /MP /utf-8")
     if(USE_CUDA)
-        # -Xcompiler=/utf-8 reaches cl.exe for nvcc's host-side compilation,
-        # but fmt's use_utf8 check (fmt/base.h) detects /utf-8 by checking how
-        # the compiler itself encodes a "§" literal, and nvcc's own
-        # front-end parse of .cu files (separate from the host cl.exe it
-        # shells out to) doesn't pick up that flag. Disabling FMT_UNICODE
-        # skips that compile-time assertion; it only guards an unused
-        # Windows-console UTF-8 print codepath, not core formatting.
-        set(CMAKE_CUDA_FLAGS "${CMAKE_CUDA_FLAGS} -Xcompiler=/utf-8 -DFMT_UNICODE=0")
+        set(CMAKE_CUDA_FLAGS "${CMAKE_CUDA_FLAGS} -Xcompiler=/utf-8")
     endif()
     if(__BUILD_FOR_R)
         # MSVC does not like this commit:
@@ -1508,14 +1493,5 @@ if(INSTALL_HEADERS)
     install(
       DIRECTORY ${Falcata_HEADER_DIR}/Falcata
       DESTINATION ${CMAKE_INSTALL_PREFIX}/include
-    )
-    install(
-      FILES ${FAST_DOUBLE_PARSER_INCLUDE_DIR}/fast_double_parser.h
-      DESTINATION ${CMAKE_INSTALL_PREFIX}/include/Falcata/utils
-    )
-    install(
-      DIRECTORY ${FMT_INCLUDE_DIR}/
-      DESTINATION ${CMAKE_INSTALL_PREFIX}/include/Falcata/utils
-      FILES_MATCHING PATTERN "*.h"
     )
 endif()
