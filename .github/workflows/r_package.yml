@@ -83,7 +83,7 @@ jobs:
             build_type: cmake
             container: 'ubuntu:22.04'
             os-display-name: 'ubuntu22.04'
-          - os: macos-15-intel
+          - os: macos-26-intel
             task: r-package
             compiler: clang
             r_version: 4.3
@@ -123,14 +123,14 @@ jobs:
             os-display-name: 'ubuntu22.04'
             produces-artifacts: 'true'
             artifact-name: r-cran-package
-          - os: macos-15-intel
+          - os: macos-26-intel
             task: r-package
             compiler: clang
             r_version: 4.3
             build_type: cran
             container: null
-          # macos-14 = arm64
-          - os: macos-14
+          # macos-26 = arm64
+          - os: macos-26
             task: r-package
             compiler: clang
             r_version: 4.3
