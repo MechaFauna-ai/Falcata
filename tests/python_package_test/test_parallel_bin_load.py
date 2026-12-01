@@ -2,13 +2,15 @@
 
 Verifies 100% bit-for-bit identical re-saved .bin bytes and trained models
 between serial (num_threads=1) and parallel (num_threads=8) loading across
-4-bit, 8-bit, 16-bit, sparse, multi-val EFB, categorical, weighted/query/init_score,
-linear_tree (raw data), multi-chunk (>16 MB) binary files, and serialized references,
-as well as clean error propagation on corrupt/truncated inputs.
+4-bit, 8-bit, 16-bit, sparse, multi-val EFB (inner FeatureGroup parallelism),
+categorical, weighted/query/init_score, linear_tree (raw data), large (>16 MB)
+binary files, and serialized references, as well as clean error propagation on
+corrupt/truncated inputs.
 """
 
 import ctypes
 import hashlib
+import struct
 import subprocess
 import sys
 import textwrap
@@ -74,19 +76,19 @@ def test_parallel_bin_load_dense_4bit(tmp_path):
     )
 
 
-def test_parallel_bin_load_dense_8bit_multichunk(tmp_path):
+def test_parallel_bin_load_dense_8bit_large(tmp_path):
     rng = np.random.default_rng(102)
-    # 70,000 x 300 = ~21 MB (> 16 MB chunk target) -> exercises multi-chunk double-buffered pipeline!
+    # 70,000 x 300 = ~21 MB (> 16 MB chunk threshold on fallback, > 256 KB on pread path)
     rows, cols = 70_000, 300
     x = rng.integers(0, 255, size=(rows, cols), dtype=np.uint8).astype(np.float32)
     y = rng.standard_normal(rows).astype(np.float32)
-    bin_path = tmp_path / "dense8_multichunk.bin"
+    bin_path = tmp_path / "dense8_large.bin"
     flc.Dataset(
         x, label=y, params={"device_type": "cpu", "verbose": -1, "max_bin": 255, "enable_bundle": False}
     ).save_binary(str(bin_path))
     assert bin_path.stat().st_size > 16 * 1024 * 1024
     _assert_serial_parallel_parity(
-        bin_path, tmp_path, "dense8_multichunk", {"max_bin": 255}, {"objective": "regression", "max_bin": 255}
+        bin_path, tmp_path, "dense8_large", {"max_bin": 255}, {"objective": "regression", "max_bin": 255}
     )
 
 
@@ -121,9 +123,39 @@ def test_parallel_bin_load_sparse_and_multival_efb(tmp_path):
     flc.Dataset(
         csc, label=y, params={"device_type": "cpu", "verbose": -1, "max_bin": 255, "enable_bundle": True}
     ).save_binary(str(bin_path))
+    # Verify this layout actually packs all sparse features into 1 multi-value group
+    # (so it explicitly exercises FeatureGroup's inner sub-feature parallel loader).
+    blob = bin_path.read_bytes()
+    header_off = 48  # 40-byte aligned token + 8-byte header size
+    num_total_features = struct.unpack_from("<i", blob, header_off + 16)[0]
+    per_feat = ((4 * num_total_features + 7) // 8) * 8
+    num_groups = struct.unpack_from("<i", blob, header_off + 80 + per_feat)[0]
+    assert num_groups == 1, f"expected 1 multi-value sparse group, got {num_groups}"
+    assert bin_path.stat().st_size > 256 * 1024
     _assert_serial_parallel_parity(
         bin_path, tmp_path, "sparse95", {"max_bin": 255}, {"objective": "regression", "max_bin": 255}
     )
+
+    # Also verify corrupt bin data inside the single multi-value sparse group fails cleanly under num_threads=8.
+    corrupt_sparse = bytearray(blob)
+    corrupt_sparse[-64:] = b"\xff" * 64
+    bad_path = tmp_path / "sparse95_corrupt.bin"
+    bad_path.write_bytes(bytes(corrupt_sparse))
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            _CORRUPT_CHILD.replace('"max_bin": 63', '"max_bin": 255'),
+            str(bad_path),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    bad_path.unlink()
+    assert proc.returncode == 0, f"corrupt sparse child died with {proc.returncode}: {proc.stderr[-1500:]}"
+    assert "REFUSED" in proc.stdout, f"corrupt sparse expected REFUSED, got {proc.stdout}"
 
 
 def test_parallel_bin_load_categorical_weights_queries_init_score(tmp_path):
@@ -245,9 +277,9 @@ _CORRUPT_CHILD = textwrap.dedent(
 )
 
 
-def test_parallel_bin_load_corrupt_and_truncated_multichunk(tmp_path):
+def test_parallel_bin_load_corrupt_and_truncated_large(tmp_path):
     rng = np.random.default_rng(108)
-    # 70,000 x 300 (~21 MB) so corruption/truncation exercises the multi-chunk parallel pipeline!
+    # 70,000 x 300 (~21 MB) so corruption/truncation exercises the parallel loader on wide multi-MB inputs
     rows, cols = 70_000, 300
     x = rng.integers(0, 60, size=(rows, cols), dtype=np.uint8).astype(np.float32)
     y = rng.standard_normal(rows).astype(np.float32)

@@ -86,21 +86,42 @@ size_t PreadExact(int fd, void* dst, size_t bytes, size_t offset) {
 }
 #endif  // !defined(_WIN32)
 
-// Uninitialized growable byte buffer for staging sequential binary reads without
-// zero-filling bytes that VirtualFileReader::Read immediately overwrites.
+// Uninitialized growable byte buffer for staging binary reads without
+// zero-filling bytes that pread / VirtualFileReader::Read immediately overwrites.
 struct StagingByteBuffer {
   std::unique_ptr<char[]> data;
   size_t capacity = 0;
 
+  StagingByteBuffer() = default;
+  StagingByteBuffer(const StagingByteBuffer&) = delete;
+  StagingByteBuffer& operator=(const StagingByteBuffer&) = delete;
+  StagingByteBuffer(StagingByteBuffer&& other) noexcept
+      : data(std::move(other.data)), capacity(other.capacity) {
+    other.capacity = 0;
+  }
+  StagingByteBuffer& operator=(StagingByteBuffer&& other) noexcept {
+    if (this != &other) {
+      data = std::move(other.data);
+      capacity = other.capacity;
+      other.capacity = 0;
+    }
+    return *this;
+  }
+
   char* EnsureCapacity(size_t need, size_t preserve_bytes = 0) {
     if (need > capacity) {
-      size_t new_cap = capacity == 0 ? need : capacity;
-      while (new_cap < need) {
-        if (new_cap > std::numeric_limits<size_t>::max() / 2) {
-          new_cap = need;
-          break;
+      size_t new_cap = need;
+      // Only use geometric growth when appending (preserving existing bytes)
+      // so single-item staging buffers never over-allocate by up to 2x.
+      if (preserve_bytes > 0 && capacity > 0) {
+        new_cap = capacity;
+        while (new_cap < need) {
+          if (new_cap > std::numeric_limits<size_t>::max() / 2) {
+            new_cap = need;
+            break;
+          }
+          new_cap *= 2;
         }
-        new_cap *= 2;
       }
       std::unique_ptr<char[]> next(new char[new_cap]);
       if (preserve_bytes > 0) {
@@ -133,8 +154,10 @@ inline size_t AlignUp64(size_t n) {
   return (n + (kAlign - 1)) & ~(kAlign - 1);
 }
 
-// Race-free exception capture for OpenMP group-deserialization loops that
-// deterministically preserves the exception from the lowest group index.
+// Race-free exception capture for OpenMP group-deserialization loops.
+// Unlike ThreadExceptionHelper (OMP_INIT_EX), this uses std::atomic for the
+// fast skip check, avoids per-thread Log::Warning spam, and deterministically
+// preserves the exception from the lowest group index (matching serial order).
 class ParallelErrorState {
  public:
   bool ShouldSkip(int idx) const {
@@ -760,7 +783,12 @@ Dataset* DatasetLoader::LoadFromBinFile(const char* data_filename, const char* b
   size_t cur_off = 0;
   ScopedFd local_fd;
   {
-    const int fd = ::open(bin_filename, O_RDONLY);
+#if defined(O_CLOEXEC)
+    const int open_flags = O_RDONLY | O_CLOEXEC;
+#else
+    const int open_flags = O_RDONLY;
+#endif
+    const int fd = ::open(bin_filename, open_flags);
     if (fd >= 0) {
       struct stat st;
       if (::fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size >= 0) {
@@ -777,6 +805,7 @@ Dataset* DatasetLoader::LoadFromBinFile(const char* data_filename, const char* b
     if (!reader->Init()) {
       Log::Fatal("Could not read binary data from %s", bin_filename);
     }
+#if defined(_WIN32)
     // Section sizes come from the file: never allocate more than the file can
     // hold, so a corrupt size fails cleanly instead of exhausting memory. The
     // size is only known for local files; other readers keep the short-read
@@ -785,6 +814,7 @@ Dataset* DatasetLoader::LoadFromBinFile(const char* data_filename, const char* b
     if (probe) {
       file_bytes_left = static_cast<size_t>(probe.tellg());
     }
+#endif  // defined(_WIN32)
 #if !defined(_WIN32)
   }
 #endif  // !defined(_WIN32)
@@ -959,6 +989,7 @@ Dataset* DatasetLoader::LoadFromBinFile(const char* data_filename, const char* b
       std::vector<size_t> group_offsets(static_cast<size_t>(num_groups));
       std::vector<size_t> group_sizes(static_cast<size_t>(num_groups));
       size_t total_group_bytes = 0;
+      size_t max_group_size = 0;
       for (int g = 0; g < num_groups; ++g) {
         size_t size_of_feature = 0;
         const size_t sz_read = PreadExact(local_fd.fd, &size_of_feature, sizeof(size_t), cur_off);
@@ -975,11 +1006,24 @@ Dataset* DatasetLoader::LoadFromBinFile(const char* data_filename, const char* b
         }
         cur_off += size_of_feature;
         total_group_bytes += size_of_feature;
+        if (size_of_feature > max_group_size) {
+          max_group_size = size_of_feature;
+        }
       }
 
-      if (allow_parallel && total_group_bytes >= kMinParallelBytes) {
+      // Bound aggregate per-thread staging RSS to ~128 MiB so very tall
+      // datasets (e.g., 200M rows = ~200 MiB/group) do not multiply transient
+      // staging memory by the thread count.
+      constexpr size_t kMaxParallelStagingBytes = 128 * 1024 * 1024;
+      int io_threads = num_threads;
+      if (max_group_size > 0) {
+        const size_t budget_threads = std::max<size_t>(1, kMaxParallelStagingBytes / max_group_size);
+        io_threads = static_cast<int>(std::min<size_t>(static_cast<size_t>(num_threads), budget_threads));
+      }
+
+      if (allow_parallel && io_threads > 1 && total_group_bytes >= kMinParallelBytes) {
         ParallelErrorState err_state;
-        #pragma omp parallel num_threads(num_threads)
+        #pragma omp parallel num_threads(io_threads)
         {
 #ifdef USE_CUDA
           FLC_config_::ScopedPinHostAllocs pin_guard(pin_host_bins);
