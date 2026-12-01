@@ -5,6 +5,9 @@
  */
 #include <Falcata/dataset_loader.h>
 #include <Falcata/falcata_plan.h>
+#ifdef USE_CUDA
+#include <Falcata/cuda/vector_cudahost.h>
+#endif  // USE_CUDA
 
 #include <Falcata/network.h>
 #include <Falcata/utils/array_args.h>
@@ -14,17 +17,27 @@
 #include <Falcata/utils/openmp_wrapper.h>
 
 #include <algorithm>
+#include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <exception>
 #include <fstream>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
+
+#if !defined(_WIN32)
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 #include "init_score_layout.hpp"
 #include "parser.hpp"
@@ -32,6 +45,125 @@
 namespace Falcata {
 
 namespace {
+
+#if !defined(_WIN32)
+struct ScopedFd {
+  int fd = -1;
+  ScopedFd() = default;
+  explicit ScopedFd(int f) : fd(f) {}
+  ~ScopedFd() {
+    if (fd >= 0) {
+      ::close(fd);
+    }
+  }
+  ScopedFd(const ScopedFd&) = delete;
+  ScopedFd& operator=(const ScopedFd&) = delete;
+  bool valid() const { return fd >= 0; }
+};
+
+size_t PreadExact(int fd, void* dst, size_t bytes, size_t offset) {
+  char* out = static_cast<char*>(dst);
+  size_t total = 0;
+  while (total < bytes) {
+    if (offset > static_cast<size_t>(std::numeric_limits<off_t>::max()) ||
+        total > static_cast<size_t>(std::numeric_limits<off_t>::max()) - offset) {
+      break;
+    }
+    // Cap each pread to 1 GiB (Linux read/pread caps a single call at 0x7ffff000).
+    const size_t chunk = std::min<size_t>(bytes - total, size_t{1} << 30);
+    const ssize_t n = ::pread(fd, out + total, chunk, static_cast<off_t>(offset + total));
+    if (n > 0) {
+      total += static_cast<size_t>(n);
+    } else if (n == 0) {
+      break;
+    } else if (errno == EINTR) {
+      continue;
+    } else {
+      break;
+    }
+  }
+  return total;
+}
+#endif  // !defined(_WIN32)
+
+// Uninitialized growable byte buffer for staging sequential binary reads without
+// zero-filling bytes that VirtualFileReader::Read immediately overwrites.
+struct StagingByteBuffer {
+  std::unique_ptr<char[]> data;
+  size_t capacity = 0;
+
+  char* EnsureCapacity(size_t need, size_t preserve_bytes = 0) {
+    if (need > capacity) {
+      size_t new_cap = capacity == 0 ? need : capacity;
+      while (new_cap < need) {
+        if (new_cap > std::numeric_limits<size_t>::max() / 2) {
+          new_cap = need;
+          break;
+        }
+        new_cap *= 2;
+      }
+      std::unique_ptr<char[]> next(new char[new_cap]);
+      if (preserve_bytes > 0) {
+        std::memcpy(next.get(), data.get(), preserve_bytes);
+      }
+      data = std::move(next);
+      capacity = new_cap;
+    }
+    return data.get();
+  }
+};
+
+struct FeatureGroupSlice {
+  int group_idx;
+  size_t offset;
+  size_t size;
+};
+
+struct FeatureGroupChunk {
+  StagingByteBuffer buf;
+  std::vector<FeatureGroupSlice> slices;
+  size_t total_bytes = 0;
+};
+
+inline size_t AlignUp64(size_t n) {
+  constexpr size_t kAlign = 64;
+  if (n > std::numeric_limits<size_t>::max() - (kAlign - 1)) {
+    Log::Fatal("Binary dataset feature group staging offset overflow");
+  }
+  return (n + (kAlign - 1)) & ~(kAlign - 1);
+}
+
+// Race-free exception capture for OpenMP group-deserialization loops that
+// deterministically preserves the exception from the lowest group index.
+class ParallelErrorState {
+ public:
+  bool ShouldSkip(int idx) const {
+    return idx >= first_idx_.load(std::memory_order_relaxed);
+  }
+
+  void Capture(int idx, std::exception_ptr err) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (idx < first_idx_.load(std::memory_order_relaxed)) {
+      first_idx_.store(idx, std::memory_order_relaxed);
+      first_err_ = std::move(err);
+    }
+  }
+
+  // Must only be called on the main thread after the parallel region exits.
+  void RethrowIfAny() {
+    if (first_err_ != nullptr) {
+      std::exception_ptr err = std::move(first_err_);
+      first_err_ = nullptr;
+      std::rethrow_exception(err);
+    }
+  }
+
+ private:
+  std::atomic<int> first_idx_{std::numeric_limits<int>::max()};
+  std::mutex mutex_;
+  std::exception_ptr first_err_;
+};
+
 // max_bin_by_feature used to be checked with CHECK_*, whose message ("Check failed: (static_cast<size_t>(num_col)) ==
 // (config_.max_bin_by_feature.size()) at <file>") named neither the parameter's length nor the feature count
 void CheckMaxBinByFeature(const std::vector<int32_t>& max_bin_by_feature, int num_features) {
@@ -516,19 +648,77 @@ Dataset* DatasetLoader::LoadFromSerializedReference(const char* binary_data, siz
   dataset->num_data_ = num_data;  // update to the given num_data
   mem_ptr += size_of_header;
 
-  // read feature group definitions
-  for (int i = 0; i < dataset->num_groups_; ++i) {
-    // read feature size
+  // Pre-scan feature group byte spans sequentially so every section bounds
+  // check runs identically before allocating or deserializing groups in parallel.
+  const int num_groups = dataset->num_groups_;
+  std::vector<const char*> group_ptrs(static_cast<size_t>(num_groups));
+  std::vector<size_t> group_sizes(static_cast<size_t>(num_groups));
+  for (int i = 0; i < num_groups; ++i) {
     require(sizeof(size_t), "feature group size");
     size_t size_of_feature;
     std::memcpy(&size_of_feature, mem_ptr, sizeof(size_of_feature));
     mem_ptr += sizeof(size_t);
     require(size_of_feature, "feature group");
-    dataset->feature_groups_.emplace_back(
-        std::unique_ptr<FeatureGroup>(new FeatureGroup(mem_ptr, size_of_feature, num_data, i)));
-    dataset->feature_groups_.back()->CheckAgainstHeader(
-        i, dataset->group_feature_cnt_[i], dataset->group_bin_boundaries_[i + 1] - dataset->group_bin_boundaries_[i]);
+    group_ptrs[static_cast<size_t>(i)] = mem_ptr;
+    group_sizes[static_cast<size_t>(i)] = size_of_feature;
     mem_ptr += size_of_feature;
+  }
+
+  dataset->feature_groups_.resize(static_cast<size_t>(num_groups));
+  if (num_groups > 0) {
+    const int num_threads = OMP_NUM_THREADS();
+#ifdef USE_CUDA
+    const bool pin_host_bins =
+        (config_.device_type == std::string("cuda")) &&
+        (FLC_config_::current_device == lgbm_device_cuda) &&
+        FLC_config_::EffectivePinHostAllocs();
+#else
+    constexpr bool pin_host_bins = false;
+#endif  // USE_CUDA
+    constexpr uint64_t kMinParallelCells = 65536;
+    const uint64_t total_cells =
+        static_cast<uint64_t>(num_groups) * static_cast<uint64_t>(std::max<data_size_t>(num_data, 0));
+    const bool use_parallel =
+        (num_threads > 1) && (num_groups > 1) && !pin_host_bins && (total_cells >= kMinParallelCells);
+
+    auto build_group = [&](int i) {
+      std::unique_ptr<FeatureGroup> fg(new FeatureGroup(
+          group_ptrs[static_cast<size_t>(i)], group_sizes[static_cast<size_t>(i)], num_data, i));
+      fg->CheckAgainstHeader(
+          i, dataset->group_feature_cnt_[i],
+          dataset->group_bin_boundaries_[i + 1] - dataset->group_bin_boundaries_[i]);
+      fg->ReservePushThreads(num_threads);
+      dataset->feature_groups_[static_cast<size_t>(i)] = std::move(fg);
+    };
+
+    if (use_parallel) {
+      ParallelErrorState err_state;
+      #pragma omp parallel num_threads(num_threads)
+      {
+#ifdef USE_CUDA
+        FLC_config_::ScopedPinHostAllocs pin_guard(pin_host_bins);
+#endif  // USE_CUDA
+        #pragma omp for schedule(dynamic, 1)
+        for (int i = 0; i < num_groups; ++i) {
+          if (err_state.ShouldSkip(i)) {
+            continue;
+          }
+          try {
+            build_group(i);
+          } catch (...) {
+            err_state.Capture(i, std::current_exception());
+          }
+        }
+      }
+      err_state.RethrowIfAny();
+    } else {
+#ifdef USE_CUDA
+      FLC_config_::ScopedPinHostAllocs pin_guard(pin_host_bins);
+#endif  // USE_CUDA
+      for (int i = 0; i < num_groups; ++i) {
+        build_group(i);
+      }
+    }
   }
   dataset->feature_groups_.shrink_to_fit();
 
@@ -557,22 +747,59 @@ Dataset* DatasetLoader::LoadFromBinFile(const char* data_filename, const char* b
                                         int rank, int num_machines, int* num_global_data,
                                         std::vector<data_size_t>* used_data_indices) {
   auto dataset = std::unique_ptr<Dataset>(new Dataset());
-  auto reader = VirtualFileReader::Make(bin_filename);
   dataset->data_filename_ = data_filename;
-  if (!reader->Init()) {
-    Log::Fatal("Could not read binary data from %s", bin_filename);
-  }
-  // Section sizes come from the file: never allocate more than the file can
-  // hold, so a corrupt size fails cleanly instead of exhausting memory. The
-  // size is only known for local files; other readers keep the short-read
-  // checks below.
+
+  // On POSIX regular local files, use a single read-only fd + pread() so all
+  // OpenMP threads can read, deserialize, and validate feature groups directly
+  // into L2-hot per-thread buffers in parallel without a shared sequential
+  // reader bottleneck or cross-core staging traffic. Fall back to
+  // VirtualFileReader on non-regular files or Windows.
   size_t file_bytes_left = std::numeric_limits<size_t>::max();
+  std::unique_ptr<VirtualFileReader> reader;
+#if !defined(_WIN32)
+  size_t cur_off = 0;
+  ScopedFd local_fd;
   {
+    const int fd = ::open(bin_filename, O_RDONLY);
+    if (fd >= 0) {
+      struct stat st;
+      if (::fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size >= 0) {
+        local_fd.fd = fd;
+        file_bytes_left = static_cast<size_t>(st.st_size);
+      } else {
+        ::close(fd);
+      }
+    }
+  }
+  if (!local_fd.valid()) {
+#endif  // !defined(_WIN32)
+    reader = VirtualFileReader::Make(bin_filename);
+    if (!reader->Init()) {
+      Log::Fatal("Could not read binary data from %s", bin_filename);
+    }
+    // Section sizes come from the file: never allocate more than the file can
+    // hold, so a corrupt size fails cleanly instead of exhausting memory. The
+    // size is only known for local files; other readers keep the short-read
+    // checks below.
     std::ifstream probe(bin_filename, std::ios::binary | std::ios::ate);
     if (probe) {
       file_bytes_left = static_cast<size_t>(probe.tellg());
     }
+#if !defined(_WIN32)
   }
+#endif  // !defined(_WIN32)
+
+  auto read_seq = [&](void* dst, size_t bytes) -> size_t {
+#if !defined(_WIN32)
+    if (local_fd.valid()) {
+      const size_t n = PreadExact(local_fd.fd, dst, bytes, cur_off);
+      cur_off += n;
+      return n;
+    }
+#endif  // !defined(_WIN32)
+    return reader->Read(dst, bytes);
+  };
+
   auto consume = [&file_bytes_left, bin_filename](size_t bytes, const char* what) {
     if (bytes > file_bytes_left) {
       Log::Fatal("Binary file %s is truncated or corrupt: %s claims %zu bytes, %zu left",
@@ -583,73 +810,64 @@ Dataset* DatasetLoader::LoadFromBinFile(const char* data_filename, const char* b
     }
   };
 
-  // buffer to read binary file
-  size_t buffer_size = 16 * 1024 * 1024;
-  auto buffer = std::vector<char>(buffer_size);
+  // Staging buffer for binary file reads (grows on demand so small files avoid
+  // allocating/touching a multi-megabyte buffer).
+  StagingByteBuffer staging_buf;
 
   // check token
   size_t size_of_token = std::strlen(Dataset::binary_file_token);
-  size_t read_cnt = reader->Read(
-      buffer.data(),
-      VirtualFileWriter::AlignedSize(sizeof(char) * size_of_token));
+  const size_t aligned_token_size = VirtualFileWriter::AlignedSize(sizeof(char) * size_of_token);
+  char* buf_ptr = staging_buf.EnsureCapacity(std::max<size_t>(aligned_token_size, sizeof(size_t)));
+  size_t read_cnt = read_seq(buf_ptr, aligned_token_size);
   if (read_cnt < sizeof(char) * size_of_token) {
     Log::Fatal("Binary file error: token has the wrong size");
   }
-  if (std::string(buffer.data(), size_of_token) != std::string(Dataset::binary_file_token)) {
+  if (std::string(buf_ptr, size_of_token) != std::string(Dataset::binary_file_token)) {
     Log::Fatal("Input file is not Falcata binary file");
   }
   consume(read_cnt, "the token");
 
   // read size of header
-  read_cnt = reader->Read(buffer.data(), sizeof(size_t));
+  size_t size_of_head = 0;
+  read_cnt = read_seq(&size_of_head, sizeof(size_t));
 
   if (read_cnt != sizeof(size_t)) {
     Log::Fatal("Binary file error: header has the wrong size");
   }
   consume(sizeof(size_t), "the header size");
-
-  size_t size_of_head = *(reinterpret_cast<size_t*>(buffer.data()));
   consume(size_of_head, "the header");
 
-  // re-allocate space if not enough
-  if (size_of_head > buffer_size) {
-    buffer_size = size_of_head;
-    buffer.resize(buffer_size);
-  }
+  buf_ptr = staging_buf.EnsureCapacity(std::max<size_t>(1, size_of_head));
   // read header
-  read_cnt = reader->Read(buffer.data(), size_of_head);
-
-  if (read_cnt != size_of_head) {
-    Log::Fatal("Binary file error: header is incorrect");
+  if (size_of_head > 0) {
+    read_cnt = read_seq(buf_ptr, size_of_head);
+    if (read_cnt != size_of_head) {
+      Log::Fatal("Binary file error: header is incorrect");
+    }
   }
   // get header
-  const char* mem_ptr = buffer.data();
-  LoadHeaderFromMemory(dataset.get(), mem_ptr, size_of_head);
+  LoadHeaderFromMemory(dataset.get(), buf_ptr, size_of_head);
 
   // read size of meta data
-  read_cnt = reader->Read(buffer.data(), sizeof(size_t));
+  size_t size_of_metadata = 0;
+  read_cnt = read_seq(&size_of_metadata, sizeof(size_t));
 
   if (read_cnt != sizeof(size_t)) {
     Log::Fatal("Binary file error: meta data has the wrong size");
   }
   consume(sizeof(size_t), "the metadata size");
-
-  size_t size_of_metadata = *(reinterpret_cast<size_t*>(buffer.data()));
   consume(size_of_metadata, "the metadata");
 
-  // re-allocate space if not enough
-  if (size_of_metadata > buffer_size) {
-    buffer_size = size_of_metadata;
-    buffer.resize(buffer_size);
-  }
-  //  read meta data
-  read_cnt = reader->Read(buffer.data(), size_of_metadata);
-
-  if (read_cnt != size_of_metadata) {
-    Log::Fatal("Binary file error: meta data is incorrect");
+  buf_ptr = staging_buf.EnsureCapacity(std::max<size_t>(1, size_of_metadata));
+  // read meta data
+  if (size_of_metadata > 0) {
+    read_cnt = read_seq(buf_ptr, size_of_metadata);
+    if (read_cnt != size_of_metadata) {
+      Log::Fatal("Binary file error: meta data is incorrect");
+    }
   }
   // load meta data
-  dataset->metadata_.LoadFromMemory(buffer.data(), size_of_metadata);
+  dataset->metadata_.LoadFromMemory(buf_ptr, size_of_metadata);
   if (dataset->metadata_.label_size() != static_cast<size_t>(dataset->num_data_)) {
     Log::Fatal("Binary file %s is corrupt: the header has %d rows, the metadata %zu",
                bin_filename, dataset->num_data_, dataset->metadata_.label_size());
@@ -693,33 +911,215 @@ Dataset* DatasetLoader::LoadFromBinFile(const char* data_filename, const char* b
     dataset->num_data_ = static_cast<data_size_t>((*used_data_indices).size());
   }
   dataset->metadata_.PartitionLabel(*used_data_indices);
-  // read feature data
-  for (int i = 0; i < dataset->num_groups_; ++i) {
-    // read feature size
-    read_cnt = reader->Read(buffer.data(), sizeof(size_t));
-    if (read_cnt != sizeof(size_t)) {
-      Log::Fatal("Binary file error: feature %d has the wrong size", i);
-    }
-    consume(sizeof(size_t), "a feature group size");
-    size_t size_of_feature = *(reinterpret_cast<size_t*>(buffer.data()));
-    consume(size_of_feature, "a feature group");
-    // re-allocate space if not enough
-    if (size_of_feature > buffer_size) {
-      buffer_size = size_of_feature;
-      buffer.resize(buffer_size);
-    }
 
-    read_cnt = reader->Read(buffer.data(), size_of_feature);
-
-    if (read_cnt != size_of_feature) {
-      Log::Fatal("Binary file error: feature %d is incorrect, read count: %zu", i, read_cnt);
+  // Read, deserialize, validate (CheckLoadedBins / MaxStoredBin), and build
+  // sparse fast indices for feature groups in parallel across OpenMP threads.
+  const int num_groups = dataset->num_groups_;
+  dataset->feature_groups_.resize(static_cast<size_t>(num_groups));
+  if (num_groups > 0) {
+    const int num_threads = OMP_NUM_THREADS();
+#ifdef USE_CUDA
+    const bool pin_host_bins =
+        (config_.device_type == std::string("cuda")) &&
+        (FLC_config_::current_device == lgbm_device_cuda) &&
+        FLC_config_::EffectivePinHostAllocs();
+#else
+    constexpr bool pin_host_bins = false;
+#endif  // USE_CUDA
+    int max_group_features = 0;
+    for (int g = 0; g < num_groups; ++g) {
+      if (dataset->group_feature_cnt_[g] > max_group_features) {
+        max_group_features = dataset->group_feature_cnt_[g];
+      }
     }
-    dataset->feature_groups_.emplace_back(std::unique_ptr<FeatureGroup>(
-      new FeatureGroup(buffer.data(), size_of_feature,
-                       *num_global_data,
-                       *used_data_indices, i)));
-    dataset->feature_groups_.back()->CheckAgainstHeader(
-        i, dataset->group_feature_cnt_[i], dataset->group_bin_boundaries_[i + 1] - dataset->group_bin_boundaries_[i]);
+    // When there are fewer groups than threads and a multi-value group has more
+    // sub-features than there are groups (e.g., sparse EFB bundles), let
+    // FeatureGroup parallelize across sub-features with all threads instead of
+    // leaving most threads idle at the outer group level.
+    const bool prefer_inner_parallel = (num_groups < num_threads) && (max_group_features > num_groups);
+    const bool allow_parallel =
+        (num_threads > 1) && (num_groups > 1) && !pin_host_bins && !prefer_inner_parallel;
+    constexpr size_t kMinParallelBytes = 256 * 1024;  // avoid OpenMP overhead on tiny files
+
+    auto deserialize_group = [&](const char* data_ptr, size_t size_of_feature, int g) {
+      std::unique_ptr<FeatureGroup> fg(new FeatureGroup(
+          data_ptr, size_of_feature, *num_global_data, *used_data_indices, g));
+      fg->CheckAgainstHeader(
+          g,
+          dataset->group_feature_cnt_[g],
+          dataset->group_bin_boundaries_[g + 1] - dataset->group_bin_boundaries_[g]);
+      fg->ReservePushThreads(num_threads);
+      dataset->feature_groups_[static_cast<size_t>(g)] = std::move(fg);
+    };
+
+#if !defined(_WIN32)
+    if (local_fd.valid()) {
+      // Pre-scan group (offset, size) pairs sequentially via 8-byte preads so
+      // every size check runs identically before any parallel allocation/I/O.
+      std::vector<size_t> group_offsets(static_cast<size_t>(num_groups));
+      std::vector<size_t> group_sizes(static_cast<size_t>(num_groups));
+      size_t total_group_bytes = 0;
+      for (int g = 0; g < num_groups; ++g) {
+        size_t size_of_feature = 0;
+        const size_t sz_read = PreadExact(local_fd.fd, &size_of_feature, sizeof(size_t), cur_off);
+        if (sz_read != sizeof(size_t)) {
+          Log::Fatal("Binary file error: feature %d has the wrong size", g);
+        }
+        consume(sizeof(size_t), "a feature group size");
+        consume(size_of_feature, "a feature group");
+        cur_off += sizeof(size_t);
+        group_offsets[static_cast<size_t>(g)] = cur_off;
+        group_sizes[static_cast<size_t>(g)] = size_of_feature;
+        if (size_of_feature > std::numeric_limits<size_t>::max() - cur_off) {
+          Log::Fatal("Binary file error: feature %d offset overflow", g);
+        }
+        cur_off += size_of_feature;
+        total_group_bytes += size_of_feature;
+      }
+
+      if (allow_parallel && total_group_bytes >= kMinParallelBytes) {
+        ParallelErrorState err_state;
+        #pragma omp parallel num_threads(num_threads)
+        {
+#ifdef USE_CUDA
+          FLC_config_::ScopedPinHostAllocs pin_guard(pin_host_bins);
+#endif  // USE_CUDA
+          StagingByteBuffer thread_buf;
+          #pragma omp for schedule(static, 1)
+          for (int g = 0; g < num_groups; ++g) {
+            if (err_state.ShouldSkip(g)) {
+              continue;
+            }
+            try {
+              const size_t sz = group_sizes[static_cast<size_t>(g)];
+              char* dst = thread_buf.EnsureCapacity(std::max<size_t>(1, sz));
+              if (sz > 0) {
+                const size_t n = PreadExact(local_fd.fd, dst, sz, group_offsets[static_cast<size_t>(g)]);
+                if (n != sz) {
+                  Log::Fatal("Binary file error: feature %d is incorrect, read count: %zu", g, n);
+                }
+              }
+              deserialize_group(dst, sz, g);
+            } catch (...) {
+              err_state.Capture(g, std::current_exception());
+            }
+          }
+        }
+        err_state.RethrowIfAny();
+      } else {
+#ifdef USE_CUDA
+        FLC_config_::ScopedPinHostAllocs pin_guard(pin_host_bins);
+#endif  // USE_CUDA
+        constexpr size_t kStripeBytes = 2 * 1024 * 1024;
+        for (int g = 0; g < num_groups; ++g) {
+          const size_t sz = group_sizes[static_cast<size_t>(g)];
+          const size_t off = group_offsets[static_cast<size_t>(g)];
+          char* dst = staging_buf.EnsureCapacity(std::max<size_t>(1, sz));
+          if (sz > 0) {
+            if (!pin_host_bins && num_threads > 1 && sz >= 2 * kStripeBytes) {
+              const int num_stripes = static_cast<int>((sz + kStripeBytes - 1) / kStripeBytes);
+              const int io_threads = std::min(num_threads, num_stripes);
+              std::atomic<size_t> total_read(0);
+              #pragma omp parallel for num_threads(io_threads) schedule(static)
+              for (int s = 0; s < num_stripes; ++s) {
+                const size_t rel = static_cast<size_t>(s) * kStripeBytes;
+                const size_t len = std::min(kStripeBytes, sz - rel);
+                const size_t n = PreadExact(local_fd.fd, dst + rel, len, off + rel);
+                total_read.fetch_add(n, std::memory_order_relaxed);
+              }
+              const size_t n = total_read.load(std::memory_order_relaxed);
+              if (n != sz) {
+                Log::Fatal("Binary file error: feature %d is incorrect, read count: %zu", g, n);
+              }
+            } else {
+              const size_t n = PreadExact(local_fd.fd, dst, sz, off);
+              if (n != sz) {
+                Log::Fatal("Binary file error: feature %d is incorrect, read count: %zu", g, n);
+              }
+            }
+          }
+          deserialize_group(dst, sz, g);
+        }
+      }
+    } else
+#endif  // !defined(_WIN32)
+    {
+      // Fallback for non-regular files / Windows: chunked sequential reads from
+      // VirtualFileReader followed by parallel OpenMP deserialization per chunk.
+      constexpr size_t kChunkTargetBytes = 16 * 1024 * 1024;
+      constexpr size_t kChunkMaxGroups = 256;
+      FeatureGroupChunk chunk;
+      chunk.buf = std::move(staging_buf);
+      int next_group = 0;
+      while (next_group < num_groups) {
+        chunk.slices.clear();
+        chunk.total_bytes = 0;
+        size_t used = 0;
+        while (next_group < num_groups) {
+          if (!chunk.slices.empty() &&
+              (used >= kChunkTargetBytes || chunk.slices.size() >= kChunkMaxGroups)) {
+            break;
+          }
+          const int g = next_group;
+          size_t size_of_feature = 0;
+          const size_t sz_read = reader->Read(&size_of_feature, sizeof(size_t));
+          if (sz_read != sizeof(size_t)) {
+            Log::Fatal("Binary file error: feature %d has the wrong size", g);
+          }
+          consume(sizeof(size_t), "a feature group size");
+          consume(size_of_feature, "a feature group");
+
+          const size_t offset = AlignUp64(used);
+          if (size_of_feature > std::numeric_limits<size_t>::max() - offset) {
+            Log::Fatal("Binary file error: feature %d size overflow", g);
+          }
+          const size_t end = offset + size_of_feature;
+          char* dst = chunk.buf.EnsureCapacity(std::max<size_t>(1, end), used);
+          if (size_of_feature > 0) {
+            const size_t data_read = reader->Read(dst + offset, size_of_feature);
+            if (data_read != size_of_feature) {
+              Log::Fatal("Binary file error: feature %d is incorrect, read count: %zu", g, data_read);
+            }
+          }
+          chunk.slices.push_back(FeatureGroupSlice{g, offset, size_of_feature});
+          chunk.total_bytes += size_of_feature;
+          used = end;
+          ++next_group;
+        }
+
+        const int count = static_cast<int>(chunk.slices.size());
+        if (allow_parallel && count > 1 && chunk.total_bytes >= kMinParallelBytes) {
+          ParallelErrorState err_state;
+          #pragma omp parallel num_threads(num_threads)
+          {
+#ifdef USE_CUDA
+            FLC_config_::ScopedPinHostAllocs pin_guard(pin_host_bins);
+#endif  // USE_CUDA
+            #pragma omp for schedule(dynamic, 1)
+            for (int bi = 0; bi < count; ++bi) {
+              const FeatureGroupSlice& s = chunk.slices[static_cast<size_t>(bi)];
+              if (err_state.ShouldSkip(s.group_idx)) {
+                continue;
+              }
+              try {
+                deserialize_group(chunk.buf.data.get() + s.offset, s.size, s.group_idx);
+              } catch (...) {
+                err_state.Capture(s.group_idx, std::current_exception());
+              }
+            }
+          }
+          err_state.RethrowIfAny();
+        } else {
+#ifdef USE_CUDA
+          FLC_config_::ScopedPinHostAllocs pin_guard(pin_host_bins);
+#endif  // USE_CUDA
+          for (int bi = 0; bi < count; ++bi) {
+            const FeatureGroupSlice& s = chunk.slices[static_cast<size_t>(bi)];
+            deserialize_group(chunk.buf.data.get() + s.offset, s.size, s.group_idx);
+          }
+        }
+      }
+    }
   }
   dataset->feature_groups_.shrink_to_fit();
 
@@ -745,7 +1145,7 @@ Dataset* DatasetLoader::LoadFromBinFile(const char* data_filename, const char* b
     for (int block_start = 0; block_start < num_data; block_start += rows_per_block) {
       const int block_rows = std::min(rows_per_block, num_data - block_start);
       const size_t block_bytes = static_cast<size_t>(block_rows) * row_size;
-      read_cnt = reader->Read(block.data(), block_bytes);
+      read_cnt = read_seq(block.data(), block_bytes);
       if (read_cnt != block_bytes) {
         Log::Fatal("Binary file error: rows %d to %d of raw data are incorrect, read count: %zu",
                    block_start, block_start + block_rows - 1, read_cnt);
