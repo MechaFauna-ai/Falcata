@@ -8,14 +8,443 @@
 #include <Falcata/utils/openmp_wrapper.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <memory>
 #include <unordered_map>
 #include <utility>
+#include <vector>
 
 #include "gbdt.h"
 
 namespace Falcata {
+
+namespace {
+
+inline bool IsRowFloatFinite(const double* row, int count) {
+  for (int j = 0; j < count; ++j) {
+    if (!std::isfinite(static_cast<float>(row[j]))) {
+      return false;
+    }
+  }
+  return true;
+}
+
+inline bool AreAllRowsFloatFinite(const double* const* rows, int num_rows, int count) {
+  for (int r = 0; r < num_rows; ++r) {
+    if (!IsRowFloatFinite(rows[r], count)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+inline void Eval4ScalarTrees(const FlatForest& ff,
+                             const std::vector<std::unique_ptr<Tree>>& models,
+                             int t0, int t1, int t2, int t3,
+                             const double* features,
+                             double* v0, double* v1, double* v2, double* v3,
+                             bool row_float_finite = false) {
+  const FlatNode* nodes = ff.nodes.data();
+  const double* leaves = ff.leaf_values.data();
+  const FlatTreeMeta* metas = ff.trees.data();
+  const FlatTreeMeta& m0 = metas[t0];
+  const FlatTreeMeta& m1 = metas[t1];
+  const FlatTreeMeta& m2 = metas[t2];
+  const FlatTreeMeta& m3 = metas[t3];
+  if (m0.kind == kFlatSimple && m1.kind == kFlatSimple &&
+      m2.kind == kFlatSimple && m3.kind == kFlatSimple) {
+    int l0, l1, l2, l3;
+    FlatForestEval::TraverseSimple4Trees(
+        nodes + m0.node_offset, nodes + m1.node_offset,
+        nodes + m2.node_offset, nodes + m3.node_offset,
+        features, &l0, &l1, &l2, &l3);
+    *v0 = leaves[m0.leaf_offset + l0];
+    *v1 = leaves[m1.leaf_offset + l1];
+    *v2 = leaves[m2.leaf_offset + l2];
+    *v3 = leaves[m3.leaf_offset + l3];
+  } else if (FlatForestEval::IsCatInlineCompatible(m0.kind) &&
+             FlatForestEval::IsCatInlineCompatible(m1.kind) &&
+             FlatForestEval::IsCatInlineCompatible(m2.kind) &&
+             FlatForestEval::IsCatInlineCompatible(m3.kind)) {
+    int l0, l1, l2, l3;
+    FlatForestEval::TraverseCatInline4Trees(
+        nodes + m0.node_offset, nodes + m1.node_offset,
+        nodes + m2.node_offset, nodes + m3.node_offset,
+        features, &l0, &l1, &l2, &l3);
+    *v0 = leaves[m0.leaf_offset + l0];
+    *v1 = leaves[m1.leaf_offset + l1];
+    *v2 = leaves[m2.leaf_offset + l2];
+    *v3 = leaves[m3.leaf_offset + l3];
+  } else if (FlatForestEval::IsCatMultiCompatible(m0.kind) &&
+             FlatForestEval::IsCatMultiCompatible(m1.kind) &&
+             FlatForestEval::IsCatMultiCompatible(m2.kind) &&
+             FlatForestEval::IsCatMultiCompatible(m3.kind)) {
+    int l0, l1, l2, l3;
+    FlatForestEval::TraverseCatMulti4Trees(
+        nodes + m0.node_offset, nodes + m1.node_offset,
+        nodes + m2.node_offset, nodes + m3.node_offset,
+        ff.cat_words.data(), features, &l0, &l1, &l2, &l3);
+    *v0 = leaves[m0.leaf_offset + l0];
+    *v1 = leaves[m1.leaf_offset + l1];
+    *v2 = leaves[m2.leaf_offset + l2];
+    *v3 = leaves[m3.leaf_offset + l3];
+  } else if (FlatForestEval::IsCatGeneralCompatible(m0.kind) &&
+             FlatForestEval::IsCatGeneralCompatible(m1.kind) &&
+             FlatForestEval::IsCatGeneralCompatible(m2.kind) &&
+             FlatForestEval::IsCatGeneralCompatible(m3.kind)) {
+    int l0, l1, l2, l3;
+    FlatForestEval::TraverseCatGeneral4Trees(
+        nodes + m0.node_offset, nodes + m1.node_offset,
+        nodes + m2.node_offset, nodes + m3.node_offset,
+        ff.cat_words.data(), features, &l0, &l1, &l2, &l3);
+    *v0 = leaves[m0.leaf_offset + l0];
+    *v1 = leaves[m1.leaf_offset + l1];
+    *v2 = leaves[m2.leaf_offset + l2];
+    *v3 = leaves[m3.leaf_offset + l3];
+  } else if (m0.kind == kFlatLinearSimple && m1.kind == kFlatLinearSimple &&
+             m2.kind == kFlatLinearSimple && m3.kind == kFlatLinearSimple) {
+    int l0, l1, l2, l3;
+    FlatForestEval::TraverseSimple4Trees(
+        nodes + m0.node_offset, nodes + m1.node_offset,
+        nodes + m2.node_offset, nodes + m3.node_offset,
+        features, &l0, &l1, &l2, &l3);
+    const FlatLinearLeaf* lin = ff.linear_leaves.data();
+    const uint32_t* lf = ff.linear_feature.data();
+    const double* lc = ff.linear_coeff.data();
+    if (row_float_finite) {
+      *v0 = FlatForestEval::EvalLinearLeafFinite(lin[m0.linear_offset + l0], lf, lc, features);
+      *v1 = FlatForestEval::EvalLinearLeafFinite(lin[m1.linear_offset + l1], lf, lc, features);
+      *v2 = FlatForestEval::EvalLinearLeafFinite(lin[m2.linear_offset + l2], lf, lc, features);
+      *v3 = FlatForestEval::EvalLinearLeafFinite(lin[m3.linear_offset + l3], lf, lc, features);
+    } else {
+      *v0 = FlatForestEval::EvalLinearLeaf(lin[m0.linear_offset + l0], lf, lc, leaves[m0.leaf_offset + l0], features);
+      *v1 = FlatForestEval::EvalLinearLeaf(lin[m1.linear_offset + l1], lf, lc, leaves[m1.leaf_offset + l1], features);
+      *v2 = FlatForestEval::EvalLinearLeaf(lin[m2.linear_offset + l2], lf, lc, leaves[m2.leaf_offset + l2], features);
+      *v3 = FlatForestEval::EvalLinearLeaf(lin[m3.linear_offset + l3], lf, lc, leaves[m3.leaf_offset + l3], features);
+    }
+  } else if ((m0.kind == kFlatLinearSimple || m0.kind == kFlatLinearGeneral) &&
+             (m1.kind == kFlatLinearSimple || m1.kind == kFlatLinearGeneral) &&
+             (m2.kind == kFlatLinearSimple || m2.kind == kFlatLinearGeneral) &&
+             (m3.kind == kFlatLinearSimple || m3.kind == kFlatLinearGeneral)) {
+    int l0, l1, l2, l3;
+    FlatForestEval::TraverseCatGeneral4Trees(
+        nodes + m0.node_offset, nodes + m1.node_offset,
+        nodes + m2.node_offset, nodes + m3.node_offset,
+        ff.cat_words.data(), features, &l0, &l1, &l2, &l3);
+    const FlatLinearLeaf* lin = ff.linear_leaves.data();
+    const uint32_t* lf = ff.linear_feature.data();
+    const double* lc = ff.linear_coeff.data();
+    if (row_float_finite) {
+      *v0 = FlatForestEval::EvalLinearLeafFinite(lin[m0.linear_offset + l0], lf, lc, features);
+      *v1 = FlatForestEval::EvalLinearLeafFinite(lin[m1.linear_offset + l1], lf, lc, features);
+      *v2 = FlatForestEval::EvalLinearLeafFinite(lin[m2.linear_offset + l2], lf, lc, features);
+      *v3 = FlatForestEval::EvalLinearLeafFinite(lin[m3.linear_offset + l3], lf, lc, features);
+    } else {
+      *v0 = FlatForestEval::EvalLinearLeaf(lin[m0.linear_offset + l0], lf, lc, leaves[m0.leaf_offset + l0], features);
+      *v1 = FlatForestEval::EvalLinearLeaf(lin[m1.linear_offset + l1], lf, lc, leaves[m1.leaf_offset + l1], features);
+      *v2 = FlatForestEval::EvalLinearLeaf(lin[m2.linear_offset + l2], lf, lc, leaves[m2.leaf_offset + l2], features);
+      *v3 = FlatForestEval::EvalLinearLeaf(lin[m3.linear_offset + l3], lf, lc, leaves[m3.leaf_offset + l3], features);
+    }
+  } else {
+    *v0 = FlatForestEval::EvalScalarTree(ff, models, t0, features);
+    *v1 = FlatForestEval::EvalScalarTree(ff, models, t1, features);
+    *v2 = FlatForestEval::EvalScalarTree(ff, models, t2, features);
+    *v3 = FlatForestEval::EvalScalarTree(ff, models, t3, features);
+  }
+}
+
+#if defined(__GNUC__) || defined(__clang__)
+#define FALCATA_NOINLINE __attribute__((noinline))
+#elif defined(_MSC_VER)
+#define FALCATA_NOINLINE __declspec(noinline)
+#else
+#define FALCATA_NOINLINE
+#endif
+
+template <bool UnitStride>
+FALCATA_NOINLINE void AccumulateSimple4Rows(const FlatNode* tnodes, const double* tleaves,
+                                            const double* const* rows, int num_rows,
+                                            double* out_col, size_t stride) {
+  auto out_at = [&](int r) -> double& {
+    return UnitStride ? out_col[r] : out_col[static_cast<size_t>(r) * stride];
+  };
+  int r = 0;
+  for (; r + 4 <= num_rows; r += 4) {
+    int l0, l1, l2, l3;
+    FlatForestEval::TraverseSimple4Rows(
+        tnodes, rows[r], rows[r + 1], rows[r + 2], rows[r + 3], &l0, &l1, &l2, &l3);
+    out_at(r) += tleaves[l0];
+    out_at(r + 1) += tleaves[l1];
+    out_at(r + 2) += tleaves[l2];
+    out_at(r + 3) += tleaves[l3];
+  }
+  for (; r < num_rows; ++r) {
+    out_at(r) += tleaves[FlatForestEval::TraverseSimple(tnodes, rows[r])];
+  }
+}
+
+template <bool UnitStride>
+FALCATA_NOINLINE void AccumulateCatInline4Rows(const FlatNode* tnodes, const double* tleaves,
+                                               const double* const* rows, int num_rows,
+                                               double* out_col, size_t stride) {
+  auto out_at = [&](int r) -> double& {
+    return UnitStride ? out_col[r] : out_col[static_cast<size_t>(r) * stride];
+  };
+  int r = 0;
+  for (; r + 4 <= num_rows; r += 4) {
+    int l0, l1, l2, l3;
+    FlatForestEval::TraverseCatInline4Rows(
+        tnodes, rows[r], rows[r + 1], rows[r + 2], rows[r + 3], &l0, &l1, &l2, &l3);
+    out_at(r) += tleaves[l0];
+    out_at(r + 1) += tleaves[l1];
+    out_at(r + 2) += tleaves[l2];
+    out_at(r + 3) += tleaves[l3];
+  }
+  for (; r < num_rows; ++r) {
+    out_at(r) += tleaves[FlatForestEval::TraverseCatInline(tnodes, rows[r])];
+  }
+}
+
+template <bool UnitStride>
+FALCATA_NOINLINE void AccumulateCatMulti4Rows(const FlatNode* tnodes, const uint32_t* cat_words, const double* tleaves,
+                                              const double* const* rows, int num_rows,
+                                              double* out_col, size_t stride) {
+  auto out_at = [&](int r) -> double& {
+    return UnitStride ? out_col[r] : out_col[static_cast<size_t>(r) * stride];
+  };
+  int r = 0;
+  for (; r + 4 <= num_rows; r += 4) {
+    int l0, l1, l2, l3;
+    FlatForestEval::TraverseCatMulti4Rows(
+        tnodes, cat_words, rows[r], rows[r + 1], rows[r + 2], rows[r + 3], &l0, &l1, &l2, &l3);
+    out_at(r) += tleaves[l0];
+    out_at(r + 1) += tleaves[l1];
+    out_at(r + 2) += tleaves[l2];
+    out_at(r + 3) += tleaves[l3];
+  }
+  for (; r < num_rows; ++r) {
+    out_at(r) += tleaves[FlatForestEval::TraverseCatMulti(tnodes, cat_words, rows[r])];
+  }
+}
+
+template <bool UnitStride>
+FALCATA_NOINLINE void AccumulateCatGeneral4Rows(const FlatNode* tnodes, const uint32_t* cat_words, const double* tleaves,
+                                                const double* const* rows, int num_rows,
+                                                double* out_col, size_t stride) {
+  auto out_at = [&](int r) -> double& {
+    return UnitStride ? out_col[r] : out_col[static_cast<size_t>(r) * stride];
+  };
+  int r = 0;
+  for (; r + 4 <= num_rows; r += 4) {
+    int l0, l1, l2, l3;
+    FlatForestEval::TraverseCatGeneral4Rows(
+        tnodes, cat_words, rows[r], rows[r + 1], rows[r + 2], rows[r + 3], &l0, &l1, &l2, &l3);
+    out_at(r) += tleaves[l0];
+    out_at(r + 1) += tleaves[l1];
+    out_at(r + 2) += tleaves[l2];
+    out_at(r + 3) += tleaves[l3];
+  }
+  for (; r < num_rows; ++r) {
+    out_at(r) += tleaves[FlatForestEval::TraverseCatGeneral(tnodes, cat_words, rows[r])];
+  }
+}
+
+template <bool UnitStride, bool BlockFinite>
+FALCATA_NOINLINE void AccumulateLinearSimple4Rows(const FlatNode* tnodes, const double* tleaves,
+                                                  const FlatLinearLeaf* tlin, const uint32_t* lin_feat,
+                                                  const double* lin_coeff,
+                                                  const double* const* rows, int num_rows,
+                                                  double* out_col, size_t stride) {
+  auto out_at = [&](int r) -> double& {
+    return UnitStride ? out_col[r] : out_col[static_cast<size_t>(r) * stride];
+  };
+  int r = 0;
+  for (; r + 4 <= num_rows; r += 4) {
+    int l0, l1, l2, l3;
+    FlatForestEval::TraverseSimple4Rows(
+        tnodes, rows[r], rows[r + 1], rows[r + 2], rows[r + 3], &l0, &l1, &l2, &l3);
+    if constexpr (BlockFinite) {
+      out_at(r) += FlatForestEval::EvalLinearLeafFinite(tlin[l0], lin_feat, lin_coeff, rows[r]);
+      out_at(r + 1) += FlatForestEval::EvalLinearLeafFinite(tlin[l1], lin_feat, lin_coeff, rows[r + 1]);
+      out_at(r + 2) += FlatForestEval::EvalLinearLeafFinite(tlin[l2], lin_feat, lin_coeff, rows[r + 2]);
+      out_at(r + 3) += FlatForestEval::EvalLinearLeafFinite(tlin[l3], lin_feat, lin_coeff, rows[r + 3]);
+    } else {
+      out_at(r) += FlatForestEval::EvalLinearLeaf(tlin[l0], lin_feat, lin_coeff, tleaves[l0], rows[r]);
+      out_at(r + 1) += FlatForestEval::EvalLinearLeaf(tlin[l1], lin_feat, lin_coeff, tleaves[l1], rows[r + 1]);
+      out_at(r + 2) += FlatForestEval::EvalLinearLeaf(tlin[l2], lin_feat, lin_coeff, tleaves[l2], rows[r + 2]);
+      out_at(r + 3) += FlatForestEval::EvalLinearLeaf(tlin[l3], lin_feat, lin_coeff, tleaves[l3], rows[r + 3]);
+    }
+  }
+  for (; r < num_rows; ++r) {
+    const int l = FlatForestEval::TraverseSimple(tnodes, rows[r]);
+    if constexpr (BlockFinite) {
+      out_at(r) += FlatForestEval::EvalLinearLeafFinite(tlin[l], lin_feat, lin_coeff, rows[r]);
+    } else {
+      out_at(r) += FlatForestEval::EvalLinearLeaf(tlin[l], lin_feat, lin_coeff, tleaves[l], rows[r]);
+    }
+  }
+}
+
+template <bool UnitStride, bool BlockFinite>
+FALCATA_NOINLINE void AccumulateLinearGeneral4Rows(const FlatNode* tnodes, const uint32_t* cat_words,
+                                                   const double* tleaves,
+                                                   const FlatLinearLeaf* tlin, const uint32_t* lin_feat,
+                                                   const double* lin_coeff,
+                                                   const double* const* rows, int num_rows,
+                                                   double* out_col, size_t stride) {
+  auto out_at = [&](int r) -> double& {
+    return UnitStride ? out_col[r] : out_col[static_cast<size_t>(r) * stride];
+  };
+  int r = 0;
+  for (; r + 4 <= num_rows; r += 4) {
+    int l0, l1, l2, l3;
+    FlatForestEval::TraverseCatGeneral4Rows(
+        tnodes, cat_words, rows[r], rows[r + 1], rows[r + 2], rows[r + 3], &l0, &l1, &l2, &l3);
+    if constexpr (BlockFinite) {
+      out_at(r) += FlatForestEval::EvalLinearLeafFinite(tlin[l0], lin_feat, lin_coeff, rows[r]);
+      out_at(r + 1) += FlatForestEval::EvalLinearLeafFinite(tlin[l1], lin_feat, lin_coeff, rows[r + 1]);
+      out_at(r + 2) += FlatForestEval::EvalLinearLeafFinite(tlin[l2], lin_feat, lin_coeff, rows[r + 2]);
+      out_at(r + 3) += FlatForestEval::EvalLinearLeafFinite(tlin[l3], lin_feat, lin_coeff, rows[r + 3]);
+    } else {
+      out_at(r) += FlatForestEval::EvalLinearLeaf(tlin[l0], lin_feat, lin_coeff, tleaves[l0], rows[r]);
+      out_at(r + 1) += FlatForestEval::EvalLinearLeaf(tlin[l1], lin_feat, lin_coeff, tleaves[l1], rows[r + 1]);
+      out_at(r + 2) += FlatForestEval::EvalLinearLeaf(tlin[l2], lin_feat, lin_coeff, tleaves[l2], rows[r + 2]);
+      out_at(r + 3) += FlatForestEval::EvalLinearLeaf(tlin[l3], lin_feat, lin_coeff, tleaves[l3], rows[r + 3]);
+    }
+  }
+  for (; r < num_rows; ++r) {
+    const int l = FlatForestEval::TraverseCatGeneral(tnodes, cat_words, rows[r]);
+    if constexpr (BlockFinite) {
+      out_at(r) += FlatForestEval::EvalLinearLeafFinite(tlin[l], lin_feat, lin_coeff, rows[r]);
+    } else {
+      out_at(r) += FlatForestEval::EvalLinearLeaf(tlin[l], lin_feat, lin_coeff, tleaves[l], rows[r]);
+    }
+  }
+}
+
+template <bool UnitStride>
+inline void AccumulateScalarTree4Rows(const FlatForest& ff,
+                                      const std::vector<std::unique_ptr<Tree>>& models,
+                                      int t, const double* const* rows, int num_rows,
+                                      double* out_col, size_t stride, bool block_float_finite) {
+  const FlatTreeMeta& meta = ff.trees[t];
+  const FlatNode* nodes = ff.nodes.data();
+  const double* leaves = ff.leaf_values.data();
+
+  switch (meta.kind) {
+    case kFlatSimple:
+      AccumulateSimple4Rows<UnitStride>(nodes + meta.node_offset, leaves + meta.leaf_offset,
+                                        rows, num_rows, out_col, stride);
+      return;
+    case kFlatCatInline:
+      AccumulateCatInline4Rows<UnitStride>(nodes + meta.node_offset, leaves + meta.leaf_offset,
+                                           rows, num_rows, out_col, stride);
+      return;
+    case kFlatCatMulti:
+      AccumulateCatMulti4Rows<UnitStride>(nodes + meta.node_offset, ff.cat_words.data(),
+                                          leaves + meta.leaf_offset, rows, num_rows, out_col, stride);
+      return;
+    case kFlatCatGeneral:
+      AccumulateCatGeneral4Rows<UnitStride>(nodes + meta.node_offset, ff.cat_words.data(),
+                                            leaves + meta.leaf_offset, rows, num_rows, out_col, stride);
+      return;
+    case kFlatLinearSimple:
+      if (block_float_finite) {
+        AccumulateLinearSimple4Rows<UnitStride, true>(
+            nodes + meta.node_offset, leaves + meta.leaf_offset,
+            ff.linear_leaves.data() + meta.linear_offset, ff.linear_feature.data(), ff.linear_coeff.data(),
+            rows, num_rows, out_col, stride);
+      } else {
+        AccumulateLinearSimple4Rows<UnitStride, false>(
+            nodes + meta.node_offset, leaves + meta.leaf_offset,
+            ff.linear_leaves.data() + meta.linear_offset, ff.linear_feature.data(), ff.linear_coeff.data(),
+            rows, num_rows, out_col, stride);
+      }
+      return;
+    case kFlatLinearGeneral:
+      if (block_float_finite) {
+        AccumulateLinearGeneral4Rows<UnitStride, true>(
+            nodes + meta.node_offset, ff.cat_words.data(), leaves + meta.leaf_offset,
+            ff.linear_leaves.data() + meta.linear_offset, ff.linear_feature.data(), ff.linear_coeff.data(),
+            rows, num_rows, out_col, stride);
+      } else {
+        AccumulateLinearGeneral4Rows<UnitStride, false>(
+            nodes + meta.node_offset, ff.cat_words.data(), leaves + meta.leaf_offset,
+            ff.linear_leaves.data() + meta.linear_offset, ff.linear_feature.data(), ff.linear_coeff.data(),
+            rows, num_rows, out_col, stride);
+      }
+      return;
+    case kFlatGeneral: {
+      const FlatNode* tnodes = nodes + meta.node_offset;
+      const double* tleaves = leaves + meta.leaf_offset;
+      auto out_at = [&](int r) -> double& {
+        return UnitStride ? out_col[r] : out_col[static_cast<size_t>(r) * stride];
+      };
+      int r = 0;
+      for (; r + 4 <= num_rows; r += 4) {
+        int l0, l1, l2, l3;
+        FlatForestEval::TraverseGeneral4Rows(
+            tnodes, rows[r], rows[r + 1], rows[r + 2], rows[r + 3], &l0, &l1, &l2, &l3);
+        out_at(r) += tleaves[l0];
+        out_at(r + 1) += tleaves[l1];
+        out_at(r + 2) += tleaves[l2];
+        out_at(r + 3) += tleaves[l3];
+      }
+      for (; r < num_rows; ++r) {
+        out_at(r) += tleaves[FlatForestEval::TraverseGeneral(tnodes, rows[r])];
+      }
+      return;
+    }
+    case kFlatConst: {
+      const double c = leaves[meta.leaf_offset];
+      if constexpr (UnitStride) {
+        for (int r = 0; r < num_rows; ++r) {
+          out_col[r] += c;
+        }
+      } else {
+        for (int r = 0; r < num_rows; ++r) {
+          out_col[static_cast<size_t>(r) * stride] += c;
+        }
+      }
+      return;
+    }
+    default: {
+      const Tree* tree = models[t].get();
+      if constexpr (UnitStride) {
+        for (int r = 0; r < num_rows; ++r) {
+          out_col[r] += tree->Predict(rows[r]);
+        }
+      } else {
+        for (int r = 0; r < num_rows; ++r) {
+          out_col[static_cast<size_t>(r) * stride] += tree->Predict(rows[r]);
+        }
+      }
+      return;
+    }
+  }
+}
+
+inline void AccumulateVectorLeaf4(const double* tleaves, int num_output,
+                                  int l0, int l1, int l2, int l3,
+                                  double* output, int r) {
+  const double* v0 = tleaves + static_cast<size_t>(l0) * num_output;
+  const double* v1 = tleaves + static_cast<size_t>(l1) * num_output;
+  const double* v2 = tleaves + static_cast<size_t>(l2) * num_output;
+  const double* v3 = tleaves + static_cast<size_t>(l3) * num_output;
+  double* o0 = output + static_cast<size_t>(r) * num_output;
+  double* o1 = o0 + num_output;
+  double* o2 = o1 + num_output;
+  double* o3 = o2 + num_output;
+  for (int target = 0; target < num_output; ++target) {
+    o0[target] += v0[target];
+    o1[target] += v1[target];
+    o2[target] += v2[target];
+    o3[target] += v3[target];
+  }
+}
+
+}  // namespace
 
 const FlatForest* GBDT::EnsureFlatForest() const {
   if (flat_forest_gen_.load(std::memory_order_acquire) == models_gen_) {
@@ -56,13 +485,44 @@ void GBDT::PredictRawInRange(const double* features, double* output, const Predi
         const FlatTreeMeta& m1 = metas[i + 1];
         const FlatTreeMeta& m2 = metas[i + 2];
         const FlatTreeMeta& m3 = metas[i + 3];
+        int l0, l1, l2, l3;
+        bool batched = false;
         if (m0.kind == kFlatSimple && m1.kind == kFlatSimple &&
             m2.kind == kFlatSimple && m3.kind == kFlatSimple) {
-          int l0, l1, l2, l3;
           FlatForestEval::TraverseSimple4Trees(
               nodes + m0.node_offset, nodes + m1.node_offset,
               nodes + m2.node_offset, nodes + m3.node_offset,
               features, &l0, &l1, &l2, &l3);
+          batched = true;
+        } else if (FlatForestEval::IsCatInlineCompatible(m0.kind) &&
+                   FlatForestEval::IsCatInlineCompatible(m1.kind) &&
+                   FlatForestEval::IsCatInlineCompatible(m2.kind) &&
+                   FlatForestEval::IsCatInlineCompatible(m3.kind)) {
+          FlatForestEval::TraverseCatInline4Trees(
+              nodes + m0.node_offset, nodes + m1.node_offset,
+              nodes + m2.node_offset, nodes + m3.node_offset,
+              features, &l0, &l1, &l2, &l3);
+          batched = true;
+        } else if (FlatForestEval::IsCatMultiCompatible(m0.kind) &&
+                   FlatForestEval::IsCatMultiCompatible(m1.kind) &&
+                   FlatForestEval::IsCatMultiCompatible(m2.kind) &&
+                   FlatForestEval::IsCatMultiCompatible(m3.kind)) {
+          FlatForestEval::TraverseCatMulti4Trees(
+              nodes + m0.node_offset, nodes + m1.node_offset,
+              nodes + m2.node_offset, nodes + m3.node_offset,
+              ff->cat_words.data(), features, &l0, &l1, &l2, &l3);
+          batched = true;
+        } else if (FlatForestEval::IsCatGeneralCompatible(m0.kind) &&
+                   FlatForestEval::IsCatGeneralCompatible(m1.kind) &&
+                   FlatForestEval::IsCatGeneralCompatible(m2.kind) &&
+                   FlatForestEval::IsCatGeneralCompatible(m3.kind)) {
+          FlatForestEval::TraverseCatGeneral4Trees(
+              nodes + m0.node_offset, nodes + m1.node_offset,
+              nodes + m2.node_offset, nodes + m3.node_offset,
+              ff->cat_words.data(), features, &l0, &l1, &l2, &l3);
+          batched = true;
+        }
+        if (batched) {
           const double* v0 = leaves + m0.leaf_offset + static_cast<size_t>(l0) * num_output;
           const double* v1 = leaves + m1.leaf_offset + static_cast<size_t>(l1) * num_output;
           const double* v2 = leaves + m2.leaf_offset + static_cast<size_t>(l2) * num_output;
@@ -94,31 +554,24 @@ void GBDT::PredictRawInRange(const double* features, double* output, const Predi
       return;
     }
 
+    const int num_feature = max_feature_idx_ + 1;
+    // Only pre-scan when the linear feature span is compact (<= 256 cols) so very wide
+    // sparse-linear models do not scan O(num_feature) unused columns per row.
+    const bool row_float_finite =
+        (ff->max_linear_feature >= 0 && ff->max_linear_feature < num_feature &&
+         ff->max_linear_feature < 256 && range.num_iteration >= 4) &&
+        IsRowFloatFinite(features, ff->max_linear_feature + 1);
+
     if (num_tree_per_iteration_ == 1) {
       double acc = 0.0;
       int t = range.start_iteration;
       for (; t + 4 <= end_iteration_for_pred; t += 4) {
-        const FlatTreeMeta& m0 = metas[t];
-        const FlatTreeMeta& m1 = metas[t + 1];
-        const FlatTreeMeta& m2 = metas[t + 2];
-        const FlatTreeMeta& m3 = metas[t + 3];
-        if (m0.kind == kFlatSimple && m1.kind == kFlatSimple &&
-            m2.kind == kFlatSimple && m3.kind == kFlatSimple) {
-          int l0, l1, l2, l3;
-          FlatForestEval::TraverseSimple4Trees(
-              nodes + m0.node_offset, nodes + m1.node_offset,
-              nodes + m2.node_offset, nodes + m3.node_offset,
-              features, &l0, &l1, &l2, &l3);
-          acc += leaves[m0.leaf_offset + l0];
-          acc += leaves[m1.leaf_offset + l1];
-          acc += leaves[m2.leaf_offset + l2];
-          acc += leaves[m3.leaf_offset + l3];
-        } else {
-          acc += FlatForestEval::EvalScalarTree(*ff, models_, t, features);
-          acc += FlatForestEval::EvalScalarTree(*ff, models_, t + 1, features);
-          acc += FlatForestEval::EvalScalarTree(*ff, models_, t + 2, features);
-          acc += FlatForestEval::EvalScalarTree(*ff, models_, t + 3, features);
-        }
+        double v0, v1, v2, v3;
+        Eval4ScalarTrees(*ff, models_, t, t + 1, t + 2, t + 3, features, &v0, &v1, &v2, &v3, row_float_finite);
+        acc += v0;
+        acc += v1;
+        acc += v2;
+        acc += v3;
       }
       for (; t < end_iteration_for_pred; ++t) {
         acc += FlatForestEval::EvalScalarTree(*ff, models_, t, features);
@@ -134,27 +587,13 @@ void GBDT::PredictRawInRange(const double* features, double* output, const Predi
         const int base = i * K;
         int k = 0;
         for (; k + 4 <= K; k += 4) {
-          const FlatTreeMeta& m0 = metas[base + k];
-          const FlatTreeMeta& m1 = metas[base + k + 1];
-          const FlatTreeMeta& m2 = metas[base + k + 2];
-          const FlatTreeMeta& m3 = metas[base + k + 3];
-          if (m0.kind == kFlatSimple && m1.kind == kFlatSimple &&
-              m2.kind == kFlatSimple && m3.kind == kFlatSimple) {
-            int l0, l1, l2, l3;
-            FlatForestEval::TraverseSimple4Trees(
-                nodes + m0.node_offset, nodes + m1.node_offset,
-                nodes + m2.node_offset, nodes + m3.node_offset,
-                features, &l0, &l1, &l2, &l3);
-            output[k] += leaves[m0.leaf_offset + l0];
-            output[k + 1] += leaves[m1.leaf_offset + l1];
-            output[k + 2] += leaves[m2.leaf_offset + l2];
-            output[k + 3] += leaves[m3.leaf_offset + l3];
-          } else {
-            output[k] += FlatForestEval::EvalScalarTree(*ff, models_, base + k, features);
-            output[k + 1] += FlatForestEval::EvalScalarTree(*ff, models_, base + k + 1, features);
-            output[k + 2] += FlatForestEval::EvalScalarTree(*ff, models_, base + k + 2, features);
-            output[k + 3] += FlatForestEval::EvalScalarTree(*ff, models_, base + k + 3, features);
-          }
+          double v0, v1, v2, v3;
+          Eval4ScalarTrees(*ff, models_, base + k, base + k + 1, base + k + 2, base + k + 3,
+                           features, &v0, &v1, &v2, &v3, row_float_finite);
+          output[k] += v0;
+          output[k + 1] += v1;
+          output[k + 2] += v2;
+          output[k + 3] += v3;
         }
         for (; k < K; ++k) {
           output[k] += FlatForestEval::EvalScalarTree(*ff, models_, base + k, features);
@@ -164,32 +603,14 @@ void GBDT::PredictRawInRange(const double* features, double* output, const Predi
       int i = range.start_iteration;
       for (; i + 4 <= end_iteration_for_pred; i += 4) {
         for (int k = 0; k < K; ++k) {
-          const int t0 = i * K + k;
-          const int t1 = (i + 1) * K + k;
-          const int t2 = (i + 2) * K + k;
-          const int t3 = (i + 3) * K + k;
-          const FlatTreeMeta& m0 = metas[t0];
-          const FlatTreeMeta& m1 = metas[t1];
-          const FlatTreeMeta& m2 = metas[t2];
-          const FlatTreeMeta& m3 = metas[t3];
+          double v0, v1, v2, v3;
+          Eval4ScalarTrees(*ff, models_, i * K + k, (i + 1) * K + k, (i + 2) * K + k, (i + 3) * K + k,
+                           features, &v0, &v1, &v2, &v3, row_float_finite);
           double acc = output[k];
-          if (m0.kind == kFlatSimple && m1.kind == kFlatSimple &&
-              m2.kind == kFlatSimple && m3.kind == kFlatSimple) {
-            int l0, l1, l2, l3;
-            FlatForestEval::TraverseSimple4Trees(
-                nodes + m0.node_offset, nodes + m1.node_offset,
-                nodes + m2.node_offset, nodes + m3.node_offset,
-                features, &l0, &l1, &l2, &l3);
-            acc += leaves[m0.leaf_offset + l0];
-            acc += leaves[m1.leaf_offset + l1];
-            acc += leaves[m2.leaf_offset + l2];
-            acc += leaves[m3.leaf_offset + l3];
-          } else {
-            acc += FlatForestEval::EvalScalarTree(*ff, models_, t0, features);
-            acc += FlatForestEval::EvalScalarTree(*ff, models_, t1, features);
-            acc += FlatForestEval::EvalScalarTree(*ff, models_, t2, features);
-            acc += FlatForestEval::EvalScalarTree(*ff, models_, t3, features);
-          }
+          acc += v0;
+          acc += v1;
+          acc += v2;
+          acc += v3;
           output[k] = acc;
         }
       }
@@ -260,39 +681,17 @@ void GBDT::PredictDenseBatchInRange(const double* const* rows, int num_rows, dou
   // For wide rows (>128 features, >1 KB/row), loop tree tiles outer and rows inner with 4-tree
   // lockstep so both the active tree tile (<=32 KB) and the active row stay L1d-resident.
   const bool tree_outer_4row = (num_feature <= 128);
+  const bool block_float_finite =
+      (!vector_leaf_mode_ && ff->max_linear_feature >= 0 &&
+       ff->max_linear_feature < num_feature && ff->max_linear_feature < 256) &&
+      AreAllRowsFloatFinite(rows, num_rows, ff->max_linear_feature + 1);
 
   if (!vector_leaf_mode_ && num_tree_per_iteration_ == 1) {
     const int start_tree = range.start_iteration;
     const int end_tree = end_iteration;
     if (tree_outer_4row) {
       for (int t = start_tree; t < end_tree; ++t) {
-        const FlatTreeMeta& meta = metas[t];
-        if (meta.kind == kFlatSimple) {
-          const FlatNode* tnodes = nodes + meta.node_offset;
-          const double* tleaves = leaves + meta.leaf_offset;
-          int r = 0;
-          for (; r + 4 <= num_rows; r += 4) {
-            int l0, l1, l2, l3;
-            FlatForestEval::TraverseSimple4Rows(
-                tnodes, rows[r], rows[r + 1], rows[r + 2], rows[r + 3], &l0, &l1, &l2, &l3);
-            output[r] += tleaves[l0];
-            output[r + 1] += tleaves[l1];
-            output[r + 2] += tleaves[l2];
-            output[r + 3] += tleaves[l3];
-          }
-          for (; r < num_rows; ++r) {
-            output[r] += tleaves[FlatForestEval::TraverseSimple(tnodes, rows[r])];
-          }
-        } else if (meta.kind == kFlatConst) {
-          const double c = leaves[meta.leaf_offset];
-          for (int r = 0; r < num_rows; ++r) {
-            output[r] += c;
-          }
-        } else {
-          for (int r = 0; r < num_rows; ++r) {
-            output[r] += FlatForestEval::EvalScalarTree(*ff, models_, t, rows[r]);
-          }
-        }
+        AccumulateScalarTree4Rows<true>(*ff, models_, t, rows, num_rows, output, 1, block_float_finite);
       }
     } else {
       const int tree_blk = ff->tree_block_size;
@@ -303,27 +702,12 @@ void GBDT::PredictDenseBatchInRange(const double* const* rows, int num_rows, dou
           double acc = output[r];
           int t = t_start;
           for (; t + 4 <= t_end; t += 4) {
-            const FlatTreeMeta& m0 = metas[t];
-            const FlatTreeMeta& m1 = metas[t + 1];
-            const FlatTreeMeta& m2 = metas[t + 2];
-            const FlatTreeMeta& m3 = metas[t + 3];
-            if (m0.kind == kFlatSimple && m1.kind == kFlatSimple &&
-                m2.kind == kFlatSimple && m3.kind == kFlatSimple) {
-              int l0, l1, l2, l3;
-              FlatForestEval::TraverseSimple4Trees(
-                  nodes + m0.node_offset, nodes + m1.node_offset,
-                  nodes + m2.node_offset, nodes + m3.node_offset,
-                  feat, &l0, &l1, &l2, &l3);
-              acc += leaves[m0.leaf_offset + l0];
-              acc += leaves[m1.leaf_offset + l1];
-              acc += leaves[m2.leaf_offset + l2];
-              acc += leaves[m3.leaf_offset + l3];
-            } else {
-              acc += FlatForestEval::EvalScalarTree(*ff, models_, t, feat);
-              acc += FlatForestEval::EvalScalarTree(*ff, models_, t + 1, feat);
-              acc += FlatForestEval::EvalScalarTree(*ff, models_, t + 2, feat);
-              acc += FlatForestEval::EvalScalarTree(*ff, models_, t + 3, feat);
-            }
+            double v0, v1, v2, v3;
+            Eval4ScalarTrees(*ff, models_, t, t + 1, t + 2, t + 3, feat, &v0, &v1, &v2, &v3, block_float_finite);
+            acc += v0;
+            acc += v1;
+            acc += v2;
+            acc += v3;
           }
           for (; t < t_end; ++t) {
             acc += FlatForestEval::EvalScalarTree(*ff, models_, t, feat);
@@ -339,34 +723,8 @@ void GBDT::PredictDenseBatchInRange(const double* const* rows, int num_rows, dou
       for (int i = range.start_iteration; i < end_iteration; ++i) {
         const int base = i * K;
         for (int k = 0; k < K; ++k) {
-          const int t = base + k;
-          const FlatTreeMeta& meta = metas[t];
-          if (meta.kind == kFlatSimple) {
-            const FlatNode* tnodes = nodes + meta.node_offset;
-            const double* tleaves = leaves + meta.leaf_offset;
-            int r = 0;
-            for (; r + 4 <= num_rows; r += 4) {
-              int l0, l1, l2, l3;
-              FlatForestEval::TraverseSimple4Rows(
-                  tnodes, rows[r], rows[r + 1], rows[r + 2], rows[r + 3], &l0, &l1, &l2, &l3);
-              output[static_cast<size_t>(r) * K + k] += tleaves[l0];
-              output[static_cast<size_t>(r + 1) * K + k] += tleaves[l1];
-              output[static_cast<size_t>(r + 2) * K + k] += tleaves[l2];
-              output[static_cast<size_t>(r + 3) * K + k] += tleaves[l3];
-            }
-            for (; r < num_rows; ++r) {
-              output[static_cast<size_t>(r) * K + k] += tleaves[FlatForestEval::TraverseSimple(tnodes, rows[r])];
-            }
-          } else if (meta.kind == kFlatConst) {
-            const double c = leaves[meta.leaf_offset];
-            for (int r = 0; r < num_rows; ++r) {
-              output[static_cast<size_t>(r) * K + k] += c;
-            }
-          } else {
-            for (int r = 0; r < num_rows; ++r) {
-              output[static_cast<size_t>(r) * K + k] += FlatForestEval::EvalScalarTree(*ff, models_, t, rows[r]);
-            }
-          }
+          AccumulateScalarTree4Rows<false>(*ff, models_, base + k, rows, num_rows, output + k,
+                                           static_cast<size_t>(K), block_float_finite);
         }
       }
     } else {
@@ -380,27 +738,13 @@ void GBDT::PredictDenseBatchInRange(const double* const* rows, int num_rows, dou
             const int base = i * K;
             int k = 0;
             for (; k + 4 <= K; k += 4) {
-              const FlatTreeMeta& m0 = metas[base + k];
-              const FlatTreeMeta& m1 = metas[base + k + 1];
-              const FlatTreeMeta& m2 = metas[base + k + 2];
-              const FlatTreeMeta& m3 = metas[base + k + 3];
-              if (m0.kind == kFlatSimple && m1.kind == kFlatSimple &&
-                  m2.kind == kFlatSimple && m3.kind == kFlatSimple) {
-                int l0, l1, l2, l3;
-                FlatForestEval::TraverseSimple4Trees(
-                    nodes + m0.node_offset, nodes + m1.node_offset,
-                    nodes + m2.node_offset, nodes + m3.node_offset,
-                    feat, &l0, &l1, &l2, &l3);
-                out_row[k] += leaves[m0.leaf_offset + l0];
-                out_row[k + 1] += leaves[m1.leaf_offset + l1];
-                out_row[k + 2] += leaves[m2.leaf_offset + l2];
-                out_row[k + 3] += leaves[m3.leaf_offset + l3];
-              } else {
-                out_row[k] += FlatForestEval::EvalScalarTree(*ff, models_, base + k, feat);
-                out_row[k + 1] += FlatForestEval::EvalScalarTree(*ff, models_, base + k + 1, feat);
-                out_row[k + 2] += FlatForestEval::EvalScalarTree(*ff, models_, base + k + 2, feat);
-                out_row[k + 3] += FlatForestEval::EvalScalarTree(*ff, models_, base + k + 3, feat);
-              }
+              double v0, v1, v2, v3;
+              Eval4ScalarTrees(*ff, models_, base + k, base + k + 1, base + k + 2, base + k + 3,
+                               feat, &v0, &v1, &v2, &v3, block_float_finite);
+              out_row[k] += v0;
+              out_row[k + 1] += v1;
+              out_row[k + 2] += v2;
+              out_row[k + 3] += v3;
             }
             for (; k < K; ++k) {
               out_row[k] += FlatForestEval::EvalScalarTree(*ff, models_, base + k, feat);
@@ -412,6 +756,7 @@ void GBDT::PredictDenseBatchInRange(const double* const* rows, int num_rows, dou
   } else {
     // Vector-leaf batch
     if (tree_outer_4row) {
+      const uint32_t* cat_words = ff->cat_words.data();
       for (int i = range.start_iteration; i < end_iteration; ++i) {
         const FlatTreeMeta& meta = metas[i];
         if (meta.kind == kFlatSimple) {
@@ -422,23 +767,82 @@ void GBDT::PredictDenseBatchInRange(const double* const* rows, int num_rows, dou
             int l0, l1, l2, l3;
             FlatForestEval::TraverseSimple4Rows(
                 tnodes, rows[r], rows[r + 1], rows[r + 2], rows[r + 3], &l0, &l1, &l2, &l3);
-            const double* v0 = tleaves + static_cast<size_t>(l0) * num_output;
-            const double* v1 = tleaves + static_cast<size_t>(l1) * num_output;
-            const double* v2 = tleaves + static_cast<size_t>(l2) * num_output;
-            const double* v3 = tleaves + static_cast<size_t>(l3) * num_output;
-            double* o0 = output + static_cast<size_t>(r) * num_output;
-            double* o1 = o0 + num_output;
-            double* o2 = o1 + num_output;
-            double* o3 = o2 + num_output;
-            for (int target = 0; target < num_output; ++target) {
-              o0[target] += v0[target];
-              o1[target] += v1[target];
-              o2[target] += v2[target];
-              o3[target] += v3[target];
-            }
+            AccumulateVectorLeaf4(tleaves, num_output, l0, l1, l2, l3, output, r);
           }
           for (; r < num_rows; ++r) {
             const int leaf = FlatForestEval::TraverseSimple(tnodes, rows[r]);
+            const double* v = tleaves + static_cast<size_t>(leaf) * num_output;
+            double* out_row = output + static_cast<size_t>(r) * num_output;
+            for (int target = 0; target < num_output; ++target) {
+              out_row[target] += v[target];
+            }
+          }
+        } else if (meta.kind == kFlatCatInline) {
+          const FlatNode* tnodes = nodes + meta.node_offset;
+          const double* tleaves = leaves + meta.leaf_offset;
+          int r = 0;
+          for (; r + 4 <= num_rows; r += 4) {
+            int l0, l1, l2, l3;
+            FlatForestEval::TraverseCatInline4Rows(
+                tnodes, rows[r], rows[r + 1], rows[r + 2], rows[r + 3], &l0, &l1, &l2, &l3);
+            AccumulateVectorLeaf4(tleaves, num_output, l0, l1, l2, l3, output, r);
+          }
+          for (; r < num_rows; ++r) {
+            const int leaf = FlatForestEval::TraverseCatInline(tnodes, rows[r]);
+            const double* v = tleaves + static_cast<size_t>(leaf) * num_output;
+            double* out_row = output + static_cast<size_t>(r) * num_output;
+            for (int target = 0; target < num_output; ++target) {
+              out_row[target] += v[target];
+            }
+          }
+        } else if (meta.kind == kFlatCatMulti) {
+          const FlatNode* tnodes = nodes + meta.node_offset;
+          const double* tleaves = leaves + meta.leaf_offset;
+          int r = 0;
+          for (; r + 4 <= num_rows; r += 4) {
+            int l0, l1, l2, l3;
+            FlatForestEval::TraverseCatMulti4Rows(
+                tnodes, cat_words, rows[r], rows[r + 1], rows[r + 2], rows[r + 3], &l0, &l1, &l2, &l3);
+            AccumulateVectorLeaf4(tleaves, num_output, l0, l1, l2, l3, output, r);
+          }
+          for (; r < num_rows; ++r) {
+            const int leaf = FlatForestEval::TraverseCatMulti(tnodes, cat_words, rows[r]);
+            const double* v = tleaves + static_cast<size_t>(leaf) * num_output;
+            double* out_row = output + static_cast<size_t>(r) * num_output;
+            for (int target = 0; target < num_output; ++target) {
+              out_row[target] += v[target];
+            }
+          }
+        } else if (meta.kind == kFlatCatGeneral) {
+          const FlatNode* tnodes = nodes + meta.node_offset;
+          const double* tleaves = leaves + meta.leaf_offset;
+          int r = 0;
+          for (; r + 4 <= num_rows; r += 4) {
+            int l0, l1, l2, l3;
+            FlatForestEval::TraverseCatGeneral4Rows(
+                tnodes, cat_words, rows[r], rows[r + 1], rows[r + 2], rows[r + 3], &l0, &l1, &l2, &l3);
+            AccumulateVectorLeaf4(tleaves, num_output, l0, l1, l2, l3, output, r);
+          }
+          for (; r < num_rows; ++r) {
+            const int leaf = FlatForestEval::TraverseCatGeneral(tnodes, cat_words, rows[r]);
+            const double* v = tleaves + static_cast<size_t>(leaf) * num_output;
+            double* out_row = output + static_cast<size_t>(r) * num_output;
+            for (int target = 0; target < num_output; ++target) {
+              out_row[target] += v[target];
+            }
+          }
+        } else if (meta.kind == kFlatGeneral) {
+          const FlatNode* tnodes = nodes + meta.node_offset;
+          const double* tleaves = leaves + meta.leaf_offset;
+          int r = 0;
+          for (; r + 4 <= num_rows; r += 4) {
+            int l0, l1, l2, l3;
+            FlatForestEval::TraverseGeneral4Rows(
+                tnodes, rows[r], rows[r + 1], rows[r + 2], rows[r + 3], &l0, &l1, &l2, &l3);
+            AccumulateVectorLeaf4(tleaves, num_output, l0, l1, l2, l3, output, r);
+          }
+          for (; r < num_rows; ++r) {
+            const int leaf = FlatForestEval::TraverseGeneral(tnodes, rows[r]);
             const double* v = tleaves + static_cast<size_t>(leaf) * num_output;
             double* out_row = output + static_cast<size_t>(r) * num_output;
             for (int target = 0; target < num_output; ++target) {
@@ -608,13 +1012,54 @@ void GBDT::PredictLeafIndexInRange(const double* features, double* output, const
     const FlatTreeMeta& m1 = metas[t + 1];
     const FlatTreeMeta& m2 = metas[t + 2];
     const FlatTreeMeta& m3 = metas[t + 3];
-    if (m0.kind == kFlatSimple && m1.kind == kFlatSimple &&
-        m2.kind == kFlatSimple && m3.kind == kFlatSimple) {
+    if (FlatForestEval::IsSimpleTraverseKind(m0.kind) &&
+        FlatForestEval::IsSimpleTraverseKind(m1.kind) &&
+        FlatForestEval::IsSimpleTraverseKind(m2.kind) &&
+        FlatForestEval::IsSimpleTraverseKind(m3.kind)) {
       int l0, l1, l2, l3;
       FlatForestEval::TraverseSimple4Trees(
           nodes + m0.node_offset, nodes + m1.node_offset,
           nodes + m2.node_offset, nodes + m3.node_offset,
           features, &l0, &l1, &l2, &l3);
+      output[i] = l0;
+      output[i + 1] = l1;
+      output[i + 2] = l2;
+      output[i + 3] = l3;
+    } else if (FlatForestEval::IsCatInlineTraverseKind(m0.kind) &&
+               FlatForestEval::IsCatInlineTraverseKind(m1.kind) &&
+               FlatForestEval::IsCatInlineTraverseKind(m2.kind) &&
+               FlatForestEval::IsCatInlineTraverseKind(m3.kind)) {
+      int l0, l1, l2, l3;
+      FlatForestEval::TraverseCatInline4Trees(
+          nodes + m0.node_offset, nodes + m1.node_offset,
+          nodes + m2.node_offset, nodes + m3.node_offset,
+          features, &l0, &l1, &l2, &l3);
+      output[i] = l0;
+      output[i + 1] = l1;
+      output[i + 2] = l2;
+      output[i + 3] = l3;
+    } else if (FlatForestEval::IsCatMultiTraverseKind(m0.kind) &&
+               FlatForestEval::IsCatMultiTraverseKind(m1.kind) &&
+               FlatForestEval::IsCatMultiTraverseKind(m2.kind) &&
+               FlatForestEval::IsCatMultiTraverseKind(m3.kind)) {
+      int l0, l1, l2, l3;
+      FlatForestEval::TraverseCatMulti4Trees(
+          nodes + m0.node_offset, nodes + m1.node_offset,
+          nodes + m2.node_offset, nodes + m3.node_offset,
+          ff->cat_words.data(), features, &l0, &l1, &l2, &l3);
+      output[i] = l0;
+      output[i + 1] = l1;
+      output[i + 2] = l2;
+      output[i + 3] = l3;
+    } else if (FlatForestEval::IsCatGeneralTraverseKind(m0.kind) &&
+               FlatForestEval::IsCatGeneralTraverseKind(m1.kind) &&
+               FlatForestEval::IsCatGeneralTraverseKind(m2.kind) &&
+               FlatForestEval::IsCatGeneralTraverseKind(m3.kind)) {
+      int l0, l1, l2, l3;
+      FlatForestEval::TraverseCatGeneral4Trees(
+          nodes + m0.node_offset, nodes + m1.node_offset,
+          nodes + m2.node_offset, nodes + m3.node_offset,
+          ff->cat_words.data(), features, &l0, &l1, &l2, &l3);
       output[i] = l0;
       output[i + 1] = l1;
       output[i + 2] = l2;
