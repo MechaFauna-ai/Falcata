@@ -7,6 +7,7 @@
 
 #include <Falcata/bin.h>
 
+#include <algorithm>
 #include <cstring>
 #include <memory>
 #include <vector>
@@ -413,6 +414,133 @@ TEST(DenseBin, SplitMatchesReferenceAcrossMissingAndBoundaryModes) {
             ASSERT_EQ(got_lte, static_cast<data_size_t>(ref_lte.size()));
             for (data_size_t i = 0; i < got_lte; ++i) EXPECT_EQ(lte[i], ref_lte[i]);
             for (size_t i = 0; i < ref_gt.size(); ++i) EXPECT_EQ(gt[i], ref_gt[i]);
+          }
+        }
+      }
+    }
+  }
+}
+
+TEST(DenseBin, SplitPrefetchAndInPlaceMatchesReferenceAcrossWidths) {
+  using Falcata::MissingType;
+  const data_size_t n = 300;
+  for (const int num_bin : {16, 255, 1000, 70000}) {
+    std::unique_ptr<Bin> bin(Bin::CreateDenseBin(n, num_bin));
+    std::vector<uint32_t> vals(n);
+    for (data_size_t i = 0; i < n; ++i) {
+      vals[i] = static_cast<uint32_t>((i * 13 + 5) % num_bin);
+      bin->Push(0, i, vals[i]);
+    }
+    bin->FinishLoad();
+    for (const data_size_t cnt : {0, 1, 15, 16, 31, 32, 33, 64, 65, n}) {
+      std::vector<data_size_t> orig_indices(cnt);
+      for (data_size_t i = 0; i < cnt; ++i) {
+        orig_indices[i] = (i * 17) % n;
+      }
+      const uint32_t max_b = static_cast<uint32_t>(num_bin - 1);
+      const uint32_t thr = max_b / 2;
+      for (const bool in_place : {false, true}) {
+        std::vector<data_size_t> buf = orig_indices;
+        std::vector<data_size_t> lte_buf(cnt > 0 ? cnt : 1, -1);
+        std::vector<data_size_t> gt_buf(cnt > 0 ? cnt : 1, -1);
+        data_size_t* lte_ptr = in_place ? buf.data() : lte_buf.data();
+        const data_size_t got_lte = bin->Split(
+            max_b, 0u, 0u, MissingType::None, true, thr,
+            buf.data(), cnt, lte_ptr, gt_buf.data());
+        std::vector<data_size_t> ref_lte, ref_gt;
+        for (data_size_t i = 0; i < cnt; ++i) {
+          const data_size_t idx = orig_indices[i];
+          const uint32_t b = vals[idx];
+          const bool go_left = (b == 0u) || (b <= thr);
+          if (go_left) {
+            ref_lte.push_back(idx);
+          } else {
+            ref_gt.push_back(idx);
+          }
+        }
+        ASSERT_EQ(got_lte, static_cast<data_size_t>(ref_lte.size()))
+            << "num_bin=" << num_bin << " cnt=" << cnt << " in_place=" << in_place;
+        for (data_size_t i = 0; i < got_lte; ++i) {
+          EXPECT_EQ(lte_ptr[i], ref_lte[i]);
+        }
+        for (size_t i = 0; i < ref_gt.size(); ++i) {
+          EXPECT_EQ(gt_buf[i], ref_gt[i]);
+        }
+      }
+    }
+  }
+}
+
+TEST(DenseBin, SplitCategoricalMatchesReferenceAcrossWidthsBitsetsAndInPlace) {
+  const data_size_t n = 300;
+  for (const int num_bin : {16, 255, 1000, 70000}) {
+    std::unique_ptr<Bin> bin(Bin::CreateDenseBin(n, num_bin));
+    std::vector<uint32_t> vals(n);
+    for (data_size_t i = 0; i < n; ++i) {
+      vals[i] = static_cast<uint32_t>((i * 29 + 1) % num_bin);
+      bin->Push(0, i, vals[i]);
+    }
+    bin->FinishLoad();
+
+    // Exercise n_threshold = 0, 1, 2 (<=2 fastpath), 4 & 8 (<=8 fastpath), 12 (>8 fallback)
+    const std::vector<int> n_thrs = {0, 1, 2, 4, 8, 12};
+    for (const int num_thr : n_thrs) {
+      std::vector<uint32_t> bits(num_thr, 0u);
+      for (int w = 0; w < num_thr; ++w) {
+        bits[w] = 0x55AA33CCu ^ (static_cast<uint32_t>(w) * 0x11111111u);
+      }
+      for (const bool use_min_bin : {false, true}) {
+        const uint32_t min_bin = use_min_bin ? 2u : 1u;
+        const uint32_t max_bin = std::min<uint32_t>(static_cast<uint32_t>(num_bin - 1), min_bin + 400u);
+        for (const uint32_t mfb : {0u, 3u, 35u}) {
+          for (const data_size_t cnt : {0, 1, 17, 32, 65, n}) {
+            std::vector<data_size_t> orig_indices(cnt);
+            for (data_size_t i = 0; i < cnt; ++i) {
+              orig_indices[i] = (i * 7) % n;
+            }
+            for (const bool in_place : {false, true}) {
+              std::vector<data_size_t> buf = orig_indices;
+              std::vector<data_size_t> lte_buf(cnt > 0 ? cnt : 1, -1);
+              std::vector<data_size_t> gt_buf(cnt > 0 ? cnt : 1, -1);
+              data_size_t* lte_ptr = in_place ? buf.data() : lte_buf.data();
+              const data_size_t got_lte = use_min_bin
+                  ? bin->SplitCategorical(min_bin, max_bin, mfb, bits.data(), num_thr,
+                                          buf.data(), cnt, lte_ptr, gt_buf.data())
+                  : bin->SplitCategorical(max_bin, mfb, bits.data(), num_thr,
+                                          buf.data(), cnt, lte_ptr, gt_buf.data());
+              const uint32_t offset = (mfb == 0u) ? 1u : 0u;
+              const bool def_left =
+                  (mfb > 0u) && Falcata::Common::FindInBitset(bits.data(), static_cast<size_t>(num_thr), mfb);
+              std::vector<data_size_t> ref_lte, ref_gt;
+              for (data_size_t i = 0; i < cnt; ++i) {
+                const data_size_t idx = orig_indices[i];
+                const uint32_t b = vals[idx];
+                bool go_left = false;
+                if (use_min_bin && (b < min_bin || b > max_bin)) {
+                  go_left = def_left;
+                } else if (!use_min_bin && b == 0u) {
+                  go_left = def_left;
+                } else {
+                  go_left = Falcata::Common::FindInBitset(
+                      bits.data(), static_cast<size_t>(num_thr), b - min_bin + offset);
+                }
+                if (go_left) {
+                  ref_lte.push_back(idx);
+                } else {
+                  ref_gt.push_back(idx);
+                }
+              }
+              ASSERT_EQ(got_lte, static_cast<data_size_t>(ref_lte.size()))
+                  << "num_bin=" << num_bin << " num_thr=" << num_thr
+                  << " use_min_bin=" << use_min_bin << " mfb=" << mfb
+                  << " cnt=" << cnt << " in_place=" << in_place;
+              for (data_size_t i = 0; i < got_lte; ++i) {
+                EXPECT_EQ(lte_ptr[i], ref_lte[i]);
+              }
+              for (size_t i = 0; i < ref_gt.size(); ++i) {
+                EXPECT_EQ(gt_buf[i], ref_gt[i]);
+              }
+            }
           }
         }
       }
