@@ -154,5 +154,12 @@ def test_binary_ranking_metrics_large_scale_and_wide_weights(metric):
         weights=w_wide,
         num_threads=4,
     )
+    ref_wide = (
+        roc_auc_score(labels_large[:20000], scores_large[:20000], sample_weight=w_wide)
+        if metric == "auc"
+        else average_precision_score(
+            labels_large[:20000], scores_large[:20000], sample_weight=w_wide
+        )
+    )
     assert np.isfinite(v_wide)
-    assert 0.0 <= v_wide <= 1.0
+    assert v_wide == pytest.approx(ref_wide, rel=1e-7, abs=1e-7)

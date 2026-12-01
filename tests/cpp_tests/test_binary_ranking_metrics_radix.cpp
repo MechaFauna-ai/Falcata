@@ -411,9 +411,12 @@ TEST(BinaryRankingMetricsRadix, LargeScale500KSingleAndMultiThread) {
     VerifyBothMetricsBitIdentical(scores, labels, nullptr);
     VerifyBothMetricsBitIdentical(scores, labels, &weights);
   }
-  // Verify bit-identity under multi-thread (radix parallel path)
-  VerifyBothMetricsBitIdentical(scores, labels, nullptr);
-  VerifyBothMetricsBitIdentical(scores, labels, &weights);
+  // Verify bit-identity under multi-thread (force >= 4 threads so parallel path runs even on 1-vCPU CI)
+  {
+    ScopedOmpThreads guard(4);
+    VerifyBothMetricsBitIdentical(scores, labels, nullptr);
+    VerifyBothMetricsBitIdentical(scores, labels, &weights);
+  }
 }
 
 TEST(BinaryRankingMetricsRadix, ConcurrentEvalOnConstMetricIsThreadSafe) {

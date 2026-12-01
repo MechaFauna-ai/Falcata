@@ -53,7 +53,7 @@ inline uint32_t EncodeBinaryLabelFlags(label_t label) {
 
 inline int CountTrailingZeros32(uint32_t x) {
 #if defined(_MSC_VER) && !defined(__clang__)
-  unsigned long idx = 0;
+  unsigned long idx = 0;  // NOLINT(runtime/int)
   _BitScanForward(&idx, x);
   return static_cast<int>(idx);
 #elif defined(__GNUC__) || defined(__clang__)
