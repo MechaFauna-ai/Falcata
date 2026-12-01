@@ -1221,10 +1221,25 @@ function(falcata_enable_cxx_pch target)
     list(GET _flc_pch_cxx_launcher 0 _flc_pch_launcher_exe)
   endif()
   if(_flc_pch_launcher_exe MATCHES "(^|[/\\\\])ccache(\\.exe)?$")
-    if(NOT "${_flc_pch_cxx_launcher}" MATCHES "sloppiness=")
-      list(APPEND _flc_pch_cxx_launcher "sloppiness=pch_defines,time_macros")
+    # KEY=VALUE launcher arguments require ccache 4.8+. Check the version of
+    # the effective ccache executable (which may come from a user-supplied
+    # CMAKE_CXX_COMPILER_LAUNCHER rather than the auto-detect block above).
+    if(CCACHE_PROGRAM AND "${_flc_pch_launcher_exe}" STREQUAL "${CCACHE_PROGRAM}")
+      set(_flc_pch_ccache_version "${FLC_CCACHE_VERSION}")
+    else()
+      execute_process(
+        COMMAND "${_flc_pch_launcher_exe}" --version
+        OUTPUT_VARIABLE _flc_pch_ccache_out
+        ERROR_QUIET
+      )
+      string(REGEX MATCH "[0-9]+\\.[0-9]+(\\.[0-9]+)?" _flc_pch_ccache_version "${_flc_pch_ccache_out}")
     endif()
-    set_target_properties(${target} PROPERTIES CXX_COMPILER_LAUNCHER "${_flc_pch_cxx_launcher}")
+    if(_flc_pch_ccache_version AND NOT _flc_pch_ccache_version VERSION_LESS 4.8)
+      if(NOT "${_flc_pch_cxx_launcher}" MATCHES "sloppiness=")
+        list(APPEND _flc_pch_cxx_launcher "sloppiness=pch_defines,time_macros")
+      endif()
+      set_target_properties(${target} PROPERTIES CXX_COMPILER_LAUNCHER "${_flc_pch_cxx_launcher}")
+    endif()
     if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
       target_compile_options(${target} PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-fpch-preprocess>)
     elseif(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
