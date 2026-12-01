@@ -20,32 +20,36 @@ void SolveAndStore(Tree* tree, int leaf, int num_feat,
                    const Dataset* train_data, double lambda,
                    bool is_refit, double decay_rate, double shrinkage,
                    const std::vector<int>& old_coeff_idx) {
-  Eigen::MatrixXd XTHX_mat(num_feat + 1, num_feat + 1);
-  Eigen::MatrixXd XTg_mat(num_feat + 1, 1);
+  const int dim = num_feat + 1;
+  Eigen::MatrixXd XTHX_mat(dim, dim);
+  Eigen::MatrixXd XTg_mat(dim, 1);
   int j = 0;
-  for (int feat1 = 0; feat1 < num_feat + 1; ++feat1) {
-    for (int feat2 = feat1; feat2 < num_feat + 1; ++feat2) {
-      XTHX_mat(feat1, feat2) = xthx[j];
-      XTHX_mat(feat2, feat1) = XTHX_mat(feat1, feat2);
-      if ((feat1 == feat2) && (feat1 < num_feat)) {
-        XTHX_mat(feat1, feat2) += lambda;
-      }
-      ++j;
+  for (int feat1 = 0; feat1 < dim; ++feat1) {
+    XTHX_mat(feat1, feat1) = (feat1 < num_feat) ? (xthx[j] + lambda) : xthx[j];
+    ++j;
+    for (int feat2 = feat1 + 1; feat2 < dim; ++feat2) {
+      const double v = xthx[j++];
+      XTHX_mat(feat1, feat2) = v;
+      XTHX_mat(feat2, feat1) = v;
     }
     XTg_mat(feat1) = xtg[feat1];
   }
   Eigen::MatrixXd coeffs = -XTHX_mat.fullPivLu().inverse() * XTg_mat;
   std::vector<double> coeffs_vec;
   std::vector<int> features_new;
-  const std::vector<double> old_coeffs = tree->LeafCoeffs(leaf);
-  for (int i = 0; i < num_feat; ++i) {
-    if (is_refit) {
+  coeffs_vec.reserve(num_feat);
+  features_new.reserve(num_feat);
+  if (is_refit) {
+    const std::vector<double> old_coeffs = tree->LeafCoeffs(leaf);
+    for (int i = 0; i < num_feat; ++i) {
       features_new.push_back(features_inner[i]);
       // old_coeff_idx maps position i back to the original coefficient, since
       // some features may have been skipped (absent from the refit dataset).
       const int old_i = old_coeff_idx[i];
       coeffs_vec.push_back(decay_rate * old_coeffs[old_i] + (1.0 - decay_rate) * coeffs(i) * shrinkage);
-    } else {
+    }
+  } else {
+    for (int i = 0; i < num_feat; ++i) {
       if (coeffs(i) < -kZeroThreshold || coeffs(i) > kZeroThreshold) {
         coeffs_vec.push_back(coeffs(i));
         features_new.push_back(features_inner[i]);
