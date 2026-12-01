@@ -31,6 +31,20 @@ const FlatForest* GBDT::EnsureFlatForest() const {
   return flat_forest_.get();
 }
 
+const FlatForestF32* GBDT::EnsureFlatForestF32() const {
+  if (flat_forest_f32_gen_.load(std::memory_order_acquire) == models_gen_) {
+    return flat_forest_f32_.get();
+  }
+  std::lock_guard<std::mutex> lock(instance_mutex_);
+  if (flat_forest_f32_gen_.load(std::memory_order_relaxed) != models_gen_) {
+    std::unique_ptr<FlatForestF32> built(new FlatForestF32());
+    TreeFlatPacker::BuildF32(models_, leaf_value_dim_, built.get());
+    flat_forest_f32_ = std::move(built);
+    flat_forest_f32_gen_.store(models_gen_, std::memory_order_release);
+  }
+  return flat_forest_f32_.get();
+}
+
 void GBDT::PredictRawInRange(const double* features, double* output, const PredictionEarlyStopInstance* early_stop,
                              const PredictRange& range) const {
   const int num_output = NumOutputPerIteration();
@@ -464,6 +478,569 @@ void GBDT::PredictDenseBatchInRange(const double* const* rows, int num_rows, dou
           double* out_row = output + static_cast<size_t>(r) * num_output;
           for (int i = i_start; i < i_end; ++i) {
             const double* v = FlatForestEval::EvalVectorTree(*ff, models_, i, feat);
+            for (int target = 0; target < num_output; ++target) {
+              out_row[target] += v[target];
+            }
+          }
+        }
+      }
+    }
+  }
+
+  if (!is_raw_score) {
+    for (int r = 0; r < num_rows; ++r) {
+      ConvertRawToPrediction(output + static_cast<size_t>(r) * num_output, range);
+    }
+  }
+}
+
+void GBDT::PredictRawFloatInRange(const float* features, double* output, const PredictRange& range) const {
+  const int num_output = NumOutputPerIteration();
+  std::memset(output, 0, sizeof(double) * num_output);
+  if (range.num_iteration <= 0) {
+    return;
+  }
+  const FlatForestF32* ff = EnsureFlatForestF32();
+  CHECK(ff->all_trees_flat);
+  const FlatNodeF32Compact* cnodes = ff->compact_nodes.data();
+  const FlatNodeF32* nodes = ff->nodes.data();
+  const double* leaves = ff->leaf_values.data();
+  const FlatTreeMeta* metas = ff->trees.data();
+
+  const int end_iteration_for_pred = range.start_iteration + range.num_iteration;
+
+  if (vector_leaf_mode_) {
+    int i = range.start_iteration;
+    for (; i + 4 <= end_iteration_for_pred; i += 4) {
+      const FlatTreeMeta& m0 = metas[i];
+      const FlatTreeMeta& m1 = metas[i + 1];
+      const FlatTreeMeta& m2 = metas[i + 2];
+      const FlatTreeMeta& m3 = metas[i + 3];
+      if (m0.kind == kFlatF32Compact && m1.kind == kFlatF32Compact &&
+          m2.kind == kFlatF32Compact && m3.kind == kFlatF32Compact) {
+        int l0, l1, l2, l3;
+        FlatForestEval::TraverseSimpleF32_4Trees(
+            cnodes + m0.node_offset, cnodes + m1.node_offset,
+            cnodes + m2.node_offset, cnodes + m3.node_offset,
+            features, &l0, &l1, &l2, &l3);
+        const double* v0 = leaves + m0.leaf_offset + static_cast<size_t>(l0) * num_output;
+        const double* v1 = leaves + m1.leaf_offset + static_cast<size_t>(l1) * num_output;
+        const double* v2 = leaves + m2.leaf_offset + static_cast<size_t>(l2) * num_output;
+        const double* v3 = leaves + m3.leaf_offset + static_cast<size_t>(l3) * num_output;
+        for (int target = 0; target < num_output; ++target) {
+          double acc = output[target];
+          acc += v0[target];
+          acc += v1[target];
+          acc += v2[target];
+          acc += v3[target];
+          output[target] = acc;
+        }
+      } else if (m0.kind == kFlatF32Simple && m1.kind == kFlatF32Simple &&
+                 m2.kind == kFlatF32Simple && m3.kind == kFlatF32Simple) {
+        int l0, l1, l2, l3;
+        FlatForestEval::TraverseSimpleF32_4Trees(
+            nodes + m0.node_offset, nodes + m1.node_offset,
+            nodes + m2.node_offset, nodes + m3.node_offset,
+            features, &l0, &l1, &l2, &l3);
+        const double* v0 = leaves + m0.leaf_offset + static_cast<size_t>(l0) * num_output;
+        const double* v1 = leaves + m1.leaf_offset + static_cast<size_t>(l1) * num_output;
+        const double* v2 = leaves + m2.leaf_offset + static_cast<size_t>(l2) * num_output;
+        const double* v3 = leaves + m3.leaf_offset + static_cast<size_t>(l3) * num_output;
+        for (int target = 0; target < num_output; ++target) {
+          double acc = output[target];
+          acc += v0[target];
+          acc += v1[target];
+          acc += v2[target];
+          acc += v3[target];
+          output[target] = acc;
+        }
+      } else {
+        for (int j = 0; j < 4; ++j) {
+          const double* tree_output = FlatForestEval::EvalVectorTreeF32(*ff, i + j, features);
+          for (int target = 0; target < num_output; ++target) {
+            output[target] += tree_output[target];
+          }
+        }
+      }
+    }
+    for (; i < end_iteration_for_pred; ++i) {
+      const double* tree_output = FlatForestEval::EvalVectorTreeF32(*ff, i, features);
+      for (int target = 0; target < num_output; ++target) {
+        output[target] += tree_output[target];
+      }
+    }
+    return;
+  }
+
+  if (num_tree_per_iteration_ == 1) {
+    double acc = 0.0;
+    int t = range.start_iteration;
+    for (; t + 4 <= end_iteration_for_pred; t += 4) {
+      const FlatTreeMeta& m0 = metas[t];
+      const FlatTreeMeta& m1 = metas[t + 1];
+      const FlatTreeMeta& m2 = metas[t + 2];
+      const FlatTreeMeta& m3 = metas[t + 3];
+      if (m0.kind == kFlatF32Compact && m1.kind == kFlatF32Compact &&
+          m2.kind == kFlatF32Compact && m3.kind == kFlatF32Compact) {
+        int l0, l1, l2, l3;
+        FlatForestEval::TraverseSimpleF32_4Trees(
+            cnodes + m0.node_offset, cnodes + m1.node_offset,
+            cnodes + m2.node_offset, cnodes + m3.node_offset,
+            features, &l0, &l1, &l2, &l3);
+        acc += leaves[m0.leaf_offset + l0];
+        acc += leaves[m1.leaf_offset + l1];
+        acc += leaves[m2.leaf_offset + l2];
+        acc += leaves[m3.leaf_offset + l3];
+      } else if (m0.kind == kFlatF32Simple && m1.kind == kFlatF32Simple &&
+                 m2.kind == kFlatF32Simple && m3.kind == kFlatF32Simple) {
+        int l0, l1, l2, l3;
+        FlatForestEval::TraverseSimpleF32_4Trees(
+            nodes + m0.node_offset, nodes + m1.node_offset,
+            nodes + m2.node_offset, nodes + m3.node_offset,
+            features, &l0, &l1, &l2, &l3);
+        acc += leaves[m0.leaf_offset + l0];
+        acc += leaves[m1.leaf_offset + l1];
+        acc += leaves[m2.leaf_offset + l2];
+        acc += leaves[m3.leaf_offset + l3];
+      } else {
+        acc += FlatForestEval::EvalScalarTreeF32(*ff, t, features);
+        acc += FlatForestEval::EvalScalarTreeF32(*ff, t + 1, features);
+        acc += FlatForestEval::EvalScalarTreeF32(*ff, t + 2, features);
+        acc += FlatForestEval::EvalScalarTreeF32(*ff, t + 3, features);
+      }
+    }
+    for (; t < end_iteration_for_pred; ++t) {
+      acc += FlatForestEval::EvalScalarTreeF32(*ff, t, features);
+    }
+    output[0] = acc;
+    return;
+  }
+
+  // Multiclass: 4-tree lockstep ILP preserving exact per-class ascending addition order.
+  const int K = num_tree_per_iteration_;
+  if (K >= 4) {
+    for (int i = range.start_iteration; i < end_iteration_for_pred; ++i) {
+      const int base = i * K;
+      int k = 0;
+      for (; k + 4 <= K; k += 4) {
+        const FlatTreeMeta& m0 = metas[base + k];
+        const FlatTreeMeta& m1 = metas[base + k + 1];
+        const FlatTreeMeta& m2 = metas[base + k + 2];
+        const FlatTreeMeta& m3 = metas[base + k + 3];
+        if (m0.kind == kFlatF32Compact && m1.kind == kFlatF32Compact &&
+            m2.kind == kFlatF32Compact && m3.kind == kFlatF32Compact) {
+          int l0, l1, l2, l3;
+          FlatForestEval::TraverseSimpleF32_4Trees(
+              cnodes + m0.node_offset, cnodes + m1.node_offset,
+              cnodes + m2.node_offset, cnodes + m3.node_offset,
+              features, &l0, &l1, &l2, &l3);
+          output[k] += leaves[m0.leaf_offset + l0];
+          output[k + 1] += leaves[m1.leaf_offset + l1];
+          output[k + 2] += leaves[m2.leaf_offset + l2];
+          output[k + 3] += leaves[m3.leaf_offset + l3];
+        } else if (m0.kind == kFlatF32Simple && m1.kind == kFlatF32Simple &&
+                   m2.kind == kFlatF32Simple && m3.kind == kFlatF32Simple) {
+          int l0, l1, l2, l3;
+          FlatForestEval::TraverseSimpleF32_4Trees(
+              nodes + m0.node_offset, nodes + m1.node_offset,
+              nodes + m2.node_offset, nodes + m3.node_offset,
+              features, &l0, &l1, &l2, &l3);
+          output[k] += leaves[m0.leaf_offset + l0];
+          output[k + 1] += leaves[m1.leaf_offset + l1];
+          output[k + 2] += leaves[m2.leaf_offset + l2];
+          output[k + 3] += leaves[m3.leaf_offset + l3];
+        } else {
+          output[k] += FlatForestEval::EvalScalarTreeF32(*ff, base + k, features);
+          output[k + 1] += FlatForestEval::EvalScalarTreeF32(*ff, base + k + 1, features);
+          output[k + 2] += FlatForestEval::EvalScalarTreeF32(*ff, base + k + 2, features);
+          output[k + 3] += FlatForestEval::EvalScalarTreeF32(*ff, base + k + 3, features);
+        }
+      }
+      for (; k < K; ++k) {
+        output[k] += FlatForestEval::EvalScalarTreeF32(*ff, base + k, features);
+      }
+    }
+  } else {
+    int i = range.start_iteration;
+    for (; i + 4 <= end_iteration_for_pred; i += 4) {
+      for (int k = 0; k < K; ++k) {
+        const int t0 = i * K + k;
+        const int t1 = (i + 1) * K + k;
+        const int t2 = (i + 2) * K + k;
+        const int t3 = (i + 3) * K + k;
+        const FlatTreeMeta& m0 = metas[t0];
+        const FlatTreeMeta& m1 = metas[t1];
+        const FlatTreeMeta& m2 = metas[t2];
+        const FlatTreeMeta& m3 = metas[t3];
+        double acc = output[k];
+        if (m0.kind == kFlatF32Compact && m1.kind == kFlatF32Compact &&
+            m2.kind == kFlatF32Compact && m3.kind == kFlatF32Compact) {
+          int l0, l1, l2, l3;
+          FlatForestEval::TraverseSimpleF32_4Trees(
+              cnodes + m0.node_offset, cnodes + m1.node_offset,
+              cnodes + m2.node_offset, cnodes + m3.node_offset,
+              features, &l0, &l1, &l2, &l3);
+          acc += leaves[m0.leaf_offset + l0];
+          acc += leaves[m1.leaf_offset + l1];
+          acc += leaves[m2.leaf_offset + l2];
+          acc += leaves[m3.leaf_offset + l3];
+        } else if (m0.kind == kFlatF32Simple && m1.kind == kFlatF32Simple &&
+                   m2.kind == kFlatF32Simple && m3.kind == kFlatF32Simple) {
+          int l0, l1, l2, l3;
+          FlatForestEval::TraverseSimpleF32_4Trees(
+              nodes + m0.node_offset, nodes + m1.node_offset,
+              nodes + m2.node_offset, nodes + m3.node_offset,
+              features, &l0, &l1, &l2, &l3);
+          acc += leaves[m0.leaf_offset + l0];
+          acc += leaves[m1.leaf_offset + l1];
+          acc += leaves[m2.leaf_offset + l2];
+          acc += leaves[m3.leaf_offset + l3];
+        } else {
+          acc += FlatForestEval::EvalScalarTreeF32(*ff, t0, features);
+          acc += FlatForestEval::EvalScalarTreeF32(*ff, t1, features);
+          acc += FlatForestEval::EvalScalarTreeF32(*ff, t2, features);
+          acc += FlatForestEval::EvalScalarTreeF32(*ff, t3, features);
+        }
+        output[k] = acc;
+      }
+    }
+    for (; i < end_iteration_for_pred; ++i) {
+      const int base = i * K;
+      for (int k = 0; k < K; ++k) {
+        output[k] += FlatForestEval::EvalScalarTreeF32(*ff, base + k, features);
+      }
+    }
+  }
+}
+
+void GBDT::PredictFloatInRange(const float* features, double* output, const PredictRange& range) const {
+  PredictRawFloatInRange(features, output, range);
+  ConvertRawToPrediction(output, range);
+}
+
+void GBDT::PredictDenseBatchFloatInRange(const float* const* rows, int num_rows, double* output,
+                                         bool is_raw_score, const PredictRange& range) const {
+  if (num_rows <= 0) {
+    return;
+  }
+  const int num_output = NumOutputPerIteration();
+  if (num_rows < 4 || range.num_iteration <= 0) {
+    for (int r = 0; r < num_rows; ++r) {
+      double* out_row = output + static_cast<size_t>(r) * static_cast<size_t>(num_output);
+      if (is_raw_score) {
+        PredictRawFloatInRange(rows[r], out_row, range);
+      } else {
+        PredictFloatInRange(rows[r], out_row, range);
+      }
+    }
+    return;
+  }
+
+  std::memset(output, 0, sizeof(double) * static_cast<size_t>(num_rows) * static_cast<size_t>(num_output));
+  const FlatForestF32* ff = EnsureFlatForestF32();
+  CHECK(ff->all_trees_flat);
+  const FlatNodeF32Compact* cnodes = ff->compact_nodes.data();
+  const FlatNodeF32* nodes = ff->nodes.data();
+  const double* leaves = ff->leaf_values.data();
+  const FlatTreeMeta* metas = ff->trees.data();
+
+  const int end_iteration = range.start_iteration + range.num_iteration;
+  const int num_feature = max_feature_idx_ + 1;
+  // Float32 rows are half the byte width of float64: <=256 features = <=1 KB/row matches
+  // the 128-feature (1 KB/row) threshold used in PredictDenseBatchInRange.
+  const bool tree_outer_4row = (num_feature <= 256);
+
+  if (!vector_leaf_mode_ && num_tree_per_iteration_ == 1) {
+    const int start_tree = range.start_iteration;
+    const int end_tree = end_iteration;
+    if (tree_outer_4row) {
+      for (int t = start_tree; t < end_tree; ++t) {
+        const FlatTreeMeta& meta = metas[t];
+        if (meta.kind == kFlatF32Compact) {
+          const FlatNodeF32Compact* tnodes = cnodes + meta.node_offset;
+          const double* tleaves = leaves + meta.leaf_offset;
+          int r = 0;
+          for (; r + 4 <= num_rows; r += 4) {
+            int l0, l1, l2, l3;
+            FlatForestEval::TraverseSimpleF32_4Rows(
+                tnodes, rows[r], rows[r + 1], rows[r + 2], rows[r + 3], &l0, &l1, &l2, &l3);
+            output[r] += tleaves[l0];
+            output[r + 1] += tleaves[l1];
+            output[r + 2] += tleaves[l2];
+            output[r + 3] += tleaves[l3];
+          }
+          for (; r < num_rows; ++r) {
+            output[r] += tleaves[FlatForestEval::TraverseSimpleF32(tnodes, rows[r])];
+          }
+        } else if (meta.kind == kFlatF32Simple) {
+          const FlatNodeF32* tnodes = nodes + meta.node_offset;
+          const double* tleaves = leaves + meta.leaf_offset;
+          int r = 0;
+          for (; r + 4 <= num_rows; r += 4) {
+            int l0, l1, l2, l3;
+            FlatForestEval::TraverseSimpleF32_4Rows(
+                tnodes, rows[r], rows[r + 1], rows[r + 2], rows[r + 3], &l0, &l1, &l2, &l3);
+            output[r] += tleaves[l0];
+            output[r + 1] += tleaves[l1];
+            output[r + 2] += tleaves[l2];
+            output[r + 3] += tleaves[l3];
+          }
+          for (; r < num_rows; ++r) {
+            output[r] += tleaves[FlatForestEval::TraverseSimpleF32(tnodes, rows[r])];
+          }
+        } else if (meta.kind == kFlatF32Const) {
+          const double c = leaves[meta.leaf_offset];
+          for (int r = 0; r < num_rows; ++r) {
+            output[r] += c;
+          }
+        } else {
+          const FlatNodeF32* tnodes = nodes + meta.node_offset;
+          const double* tleaves = leaves + meta.leaf_offset;
+          for (int r = 0; r < num_rows; ++r) {
+            output[r] += tleaves[FlatForestEval::TraverseGeneralF32(tnodes, rows[r])];
+          }
+        }
+      }
+    } else {
+      const int tree_blk = ff->tree_block_size;
+      for (int t_start = start_tree; t_start < end_tree; t_start += tree_blk) {
+        const int t_end = std::min(t_start + tree_blk, end_tree);
+        for (int r = 0; r < num_rows; ++r) {
+          const float* feat = rows[r];
+          double acc = output[r];
+          int t = t_start;
+          for (; t + 4 <= t_end; t += 4) {
+            const FlatTreeMeta& m0 = metas[t];
+            const FlatTreeMeta& m1 = metas[t + 1];
+            const FlatTreeMeta& m2 = metas[t + 2];
+            const FlatTreeMeta& m3 = metas[t + 3];
+            if (m0.kind == kFlatF32Compact && m1.kind == kFlatF32Compact &&
+                m2.kind == kFlatF32Compact && m3.kind == kFlatF32Compact) {
+              int l0, l1, l2, l3;
+              FlatForestEval::TraverseSimpleF32_4Trees(
+                  cnodes + m0.node_offset, cnodes + m1.node_offset,
+                  cnodes + m2.node_offset, cnodes + m3.node_offset,
+                  feat, &l0, &l1, &l2, &l3);
+              acc += leaves[m0.leaf_offset + l0];
+              acc += leaves[m1.leaf_offset + l1];
+              acc += leaves[m2.leaf_offset + l2];
+              acc += leaves[m3.leaf_offset + l3];
+            } else if (m0.kind == kFlatF32Simple && m1.kind == kFlatF32Simple &&
+                       m2.kind == kFlatF32Simple && m3.kind == kFlatF32Simple) {
+              int l0, l1, l2, l3;
+              FlatForestEval::TraverseSimpleF32_4Trees(
+                  nodes + m0.node_offset, nodes + m1.node_offset,
+                  nodes + m2.node_offset, nodes + m3.node_offset,
+                  feat, &l0, &l1, &l2, &l3);
+              acc += leaves[m0.leaf_offset + l0];
+              acc += leaves[m1.leaf_offset + l1];
+              acc += leaves[m2.leaf_offset + l2];
+              acc += leaves[m3.leaf_offset + l3];
+            } else {
+              acc += FlatForestEval::EvalScalarTreeF32(*ff, t, feat);
+              acc += FlatForestEval::EvalScalarTreeF32(*ff, t + 1, feat);
+              acc += FlatForestEval::EvalScalarTreeF32(*ff, t + 2, feat);
+              acc += FlatForestEval::EvalScalarTreeF32(*ff, t + 3, feat);
+            }
+          }
+          for (; t < t_end; ++t) {
+            acc += FlatForestEval::EvalScalarTreeF32(*ff, t, feat);
+          }
+          output[r] = acc;
+        }
+      }
+    }
+  } else if (!vector_leaf_mode_) {
+    const int K = num_tree_per_iteration_;
+    if (tree_outer_4row) {
+      for (int i = range.start_iteration; i < end_iteration; ++i) {
+        const int base = i * K;
+        for (int k = 0; k < K; ++k) {
+          const int t = base + k;
+          const FlatTreeMeta& meta = metas[t];
+          if (meta.kind == kFlatF32Compact) {
+            const FlatNodeF32Compact* tnodes = cnodes + meta.node_offset;
+            const double* tleaves = leaves + meta.leaf_offset;
+            int r = 0;
+            for (; r + 4 <= num_rows; r += 4) {
+              int l0, l1, l2, l3;
+              FlatForestEval::TraverseSimpleF32_4Rows(
+                  tnodes, rows[r], rows[r + 1], rows[r + 2], rows[r + 3], &l0, &l1, &l2, &l3);
+              output[static_cast<size_t>(r) * K + k] += tleaves[l0];
+              output[static_cast<size_t>(r + 1) * K + k] += tleaves[l1];
+              output[static_cast<size_t>(r + 2) * K + k] += tleaves[l2];
+              output[static_cast<size_t>(r + 3) * K + k] += tleaves[l3];
+            }
+            for (; r < num_rows; ++r) {
+              output[static_cast<size_t>(r) * K + k] += tleaves[FlatForestEval::TraverseSimpleF32(tnodes, rows[r])];
+            }
+          } else if (meta.kind == kFlatF32Simple) {
+            const FlatNodeF32* tnodes = nodes + meta.node_offset;
+            const double* tleaves = leaves + meta.leaf_offset;
+            int r = 0;
+            for (; r + 4 <= num_rows; r += 4) {
+              int l0, l1, l2, l3;
+              FlatForestEval::TraverseSimpleF32_4Rows(
+                  tnodes, rows[r], rows[r + 1], rows[r + 2], rows[r + 3], &l0, &l1, &l2, &l3);
+              output[static_cast<size_t>(r) * K + k] += tleaves[l0];
+              output[static_cast<size_t>(r + 1) * K + k] += tleaves[l1];
+              output[static_cast<size_t>(r + 2) * K + k] += tleaves[l2];
+              output[static_cast<size_t>(r + 3) * K + k] += tleaves[l3];
+            }
+            for (; r < num_rows; ++r) {
+              output[static_cast<size_t>(r) * K + k] += tleaves[FlatForestEval::TraverseSimpleF32(tnodes, rows[r])];
+            }
+          } else if (meta.kind == kFlatF32Const) {
+            const double c = leaves[meta.leaf_offset];
+            for (int r = 0; r < num_rows; ++r) {
+              output[static_cast<size_t>(r) * K + k] += c;
+            }
+          } else {
+            const FlatNodeF32* tnodes = nodes + meta.node_offset;
+            const double* tleaves = leaves + meta.leaf_offset;
+            for (int r = 0; r < num_rows; ++r) {
+              output[static_cast<size_t>(r) * K + k] += tleaves[FlatForestEval::TraverseGeneralF32(tnodes, rows[r])];
+            }
+          }
+        }
+      }
+    } else {
+      const int iter_blk = std::max(1, ff->tree_block_size / K);
+      for (int i_start = range.start_iteration; i_start < end_iteration; i_start += iter_blk) {
+        const int i_end = std::min(i_start + iter_blk, end_iteration);
+        for (int r = 0; r < num_rows; ++r) {
+          const float* feat = rows[r];
+          double* out_row = output + static_cast<size_t>(r) * K;
+          for (int i = i_start; i < i_end; ++i) {
+            const int base = i * K;
+            int k = 0;
+            for (; k + 4 <= K; k += 4) {
+              const FlatTreeMeta& m0 = metas[base + k];
+              const FlatTreeMeta& m1 = metas[base + k + 1];
+              const FlatTreeMeta& m2 = metas[base + k + 2];
+              const FlatTreeMeta& m3 = metas[base + k + 3];
+              if (m0.kind == kFlatF32Compact && m1.kind == kFlatF32Compact &&
+                  m2.kind == kFlatF32Compact && m3.kind == kFlatF32Compact) {
+                int l0, l1, l2, l3;
+                FlatForestEval::TraverseSimpleF32_4Trees(
+                    cnodes + m0.node_offset, cnodes + m1.node_offset,
+                    cnodes + m2.node_offset, cnodes + m3.node_offset,
+                    feat, &l0, &l1, &l2, &l3);
+                out_row[k] += leaves[m0.leaf_offset + l0];
+                out_row[k + 1] += leaves[m1.leaf_offset + l1];
+                out_row[k + 2] += leaves[m2.leaf_offset + l2];
+                out_row[k + 3] += leaves[m3.leaf_offset + l3];
+              } else if (m0.kind == kFlatF32Simple && m1.kind == kFlatF32Simple &&
+                         m2.kind == kFlatF32Simple && m3.kind == kFlatF32Simple) {
+                int l0, l1, l2, l3;
+                FlatForestEval::TraverseSimpleF32_4Trees(
+                    nodes + m0.node_offset, nodes + m1.node_offset,
+                    nodes + m2.node_offset, nodes + m3.node_offset,
+                    feat, &l0, &l1, &l2, &l3);
+                out_row[k] += leaves[m0.leaf_offset + l0];
+                out_row[k + 1] += leaves[m1.leaf_offset + l1];
+                out_row[k + 2] += leaves[m2.leaf_offset + l2];
+                out_row[k + 3] += leaves[m3.leaf_offset + l3];
+              } else {
+                out_row[k] += FlatForestEval::EvalScalarTreeF32(*ff, base + k, feat);
+                out_row[k + 1] += FlatForestEval::EvalScalarTreeF32(*ff, base + k + 1, feat);
+                out_row[k + 2] += FlatForestEval::EvalScalarTreeF32(*ff, base + k + 2, feat);
+                out_row[k + 3] += FlatForestEval::EvalScalarTreeF32(*ff, base + k + 3, feat);
+              }
+            }
+            for (; k < K; ++k) {
+              out_row[k] += FlatForestEval::EvalScalarTreeF32(*ff, base + k, feat);
+            }
+          }
+        }
+      }
+    }
+  } else {
+    // Vector-leaf batch
+    if (tree_outer_4row) {
+      for (int i = range.start_iteration; i < end_iteration; ++i) {
+        const FlatTreeMeta& meta = metas[i];
+        if (meta.kind == kFlatF32Compact) {
+          const FlatNodeF32Compact* tnodes = cnodes + meta.node_offset;
+          const double* tleaves = leaves + meta.leaf_offset;
+          int r = 0;
+          for (; r + 4 <= num_rows; r += 4) {
+            int l0, l1, l2, l3;
+            FlatForestEval::TraverseSimpleF32_4Rows(
+                tnodes, rows[r], rows[r + 1], rows[r + 2], rows[r + 3], &l0, &l1, &l2, &l3);
+            const double* v0 = tleaves + static_cast<size_t>(l0) * num_output;
+            const double* v1 = tleaves + static_cast<size_t>(l1) * num_output;
+            const double* v2 = tleaves + static_cast<size_t>(l2) * num_output;
+            const double* v3 = tleaves + static_cast<size_t>(l3) * num_output;
+            double* o0 = output + static_cast<size_t>(r) * num_output;
+            double* o1 = o0 + num_output;
+            double* o2 = o1 + num_output;
+            double* o3 = o2 + num_output;
+            for (int target = 0; target < num_output; ++target) {
+              o0[target] += v0[target];
+              o1[target] += v1[target];
+              o2[target] += v2[target];
+              o3[target] += v3[target];
+            }
+          }
+          for (; r < num_rows; ++r) {
+            const int leaf = FlatForestEval::TraverseSimpleF32(tnodes, rows[r]);
+            const double* v = tleaves + static_cast<size_t>(leaf) * num_output;
+            double* out_row = output + static_cast<size_t>(r) * num_output;
+            for (int target = 0; target < num_output; ++target) {
+              out_row[target] += v[target];
+            }
+          }
+        } else if (meta.kind == kFlatF32Simple) {
+          const FlatNodeF32* tnodes = nodes + meta.node_offset;
+          const double* tleaves = leaves + meta.leaf_offset;
+          int r = 0;
+          for (; r + 4 <= num_rows; r += 4) {
+            int l0, l1, l2, l3;
+            FlatForestEval::TraverseSimpleF32_4Rows(
+                tnodes, rows[r], rows[r + 1], rows[r + 2], rows[r + 3], &l0, &l1, &l2, &l3);
+            const double* v0 = tleaves + static_cast<size_t>(l0) * num_output;
+            const double* v1 = tleaves + static_cast<size_t>(l1) * num_output;
+            const double* v2 = tleaves + static_cast<size_t>(l2) * num_output;
+            const double* v3 = tleaves + static_cast<size_t>(l3) * num_output;
+            double* o0 = output + static_cast<size_t>(r) * num_output;
+            double* o1 = o0 + num_output;
+            double* o2 = o1 + num_output;
+            double* o3 = o2 + num_output;
+            for (int target = 0; target < num_output; ++target) {
+              o0[target] += v0[target];
+              o1[target] += v1[target];
+              o2[target] += v2[target];
+              o3[target] += v3[target];
+            }
+          }
+          for (; r < num_rows; ++r) {
+            const int leaf = FlatForestEval::TraverseSimpleF32(tnodes, rows[r]);
+            const double* v = tleaves + static_cast<size_t>(leaf) * num_output;
+            double* out_row = output + static_cast<size_t>(r) * num_output;
+            for (int target = 0; target < num_output; ++target) {
+              out_row[target] += v[target];
+            }
+          }
+        } else {
+          for (int r = 0; r < num_rows; ++r) {
+            const double* v = FlatForestEval::EvalVectorTreeF32(*ff, i, rows[r]);
+            double* out_row = output + static_cast<size_t>(r) * num_output;
+            for (int target = 0; target < num_output; ++target) {
+              out_row[target] += v[target];
+            }
+          }
+        }
+      }
+    } else {
+      const int tree_blk = ff->tree_block_size;
+      for (int i_start = range.start_iteration; i_start < end_iteration; i_start += tree_blk) {
+        const int i_end = std::min(i_start + tree_blk, end_iteration);
+        for (int r = 0; r < num_rows; ++r) {
+          const float* feat = rows[r];
+          double* out_row = output + static_cast<size_t>(r) * num_output;
+          for (int i = i_start; i < i_end; ++i) {
+            const double* v = FlatForestEval::EvalVectorTreeF32(*ff, i, feat);
             for (int target = 0; target < num_output; ++target) {
               out_row[target] += v[target];
             }

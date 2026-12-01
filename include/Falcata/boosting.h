@@ -375,6 +375,39 @@ class FALCATA_EXPORT Boosting {
   virtual bool NeedsZeroThresholdSanitize() const { return true; }
 
   /*!
+  * \brief Whether this boosting model supports zero-copy native float32 dense prediction
+  *        (all trees are flat numerical/constant trees representable in FlatForestF32).
+  */
+  virtual bool SupportsDenseFloatPredict() const { return false; }
+
+  /*!
+  * \brief Predict raw scores for one dense float32 row (length >= MaxFeatureIdx() + 1)
+  *        over an explicit iteration range. Valid only when SupportsDenseFloatPredict() is true.
+  */
+  virtual void PredictRawFloatInRange(const float* /*features*/, double* /*output*/,
+                                      const PredictRange& /*range*/) const {
+    Log::Fatal("Native float32 prediction is not supported for this boosting type");
+  }
+
+  /*!
+  * \brief Predict transformed scores for one dense float32 row (length >= MaxFeatureIdx() + 1)
+  *        over an explicit iteration range. Valid only when SupportsDenseFloatPredict() is true.
+  */
+  virtual void PredictFloatInRange(const float* /*features*/, double* /*output*/,
+                                   const PredictRange& /*range*/) const {
+    Log::Fatal("Native float32 prediction is not supported for this boosting type");
+  }
+
+  /*!
+  * \brief Predict a batch of dense float32 rows (each pointer has at least MaxFeatureIdx() + 1 floats)
+  *        over an explicit iteration range. Valid only when SupportsDenseFloatPredict() is true.
+  */
+  virtual void PredictDenseBatchFloatInRange(const float* const* /*rows*/, int /*num_rows*/, double* /*output*/,
+                                             bool /*is_raw_score*/, const PredictRange& /*range*/) const {
+    Log::Fatal("Native float32 batch prediction is not supported for this boosting type");
+  }
+
+  /*!
   * \brief What a predictor that evaluates the trees itself (the CUDA predictor) needs: the trees of an iteration
   *        range in the order PredictRawInRange adds them, and how they map to outputs
   */
