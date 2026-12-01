@@ -447,8 +447,10 @@ class CUDATree : public Tree {
 
   /*! \brief part of ShrinkHostVectorsAndReleaseDevice(): keep exact-size owned copies of the inner bitsets and
    *  boundaries (AddPredictionToScore reads them for the tree's lifetime) and give the growth buffers back to the
-   *  learner's arena; no device memory is freed */
-  void ReturnCategoricalArena();
+   *  learner's arena; no device memory is freed. With a non-null \p stream (multiclass_concurrent) the copies are
+   *  ordered on \p stream and the tree stream waits for them, since the slot's non-blocking streams do not order
+   *  against the legacy default stream and the next tree on the slot reuses the arena */
+  void ReturnCategoricalArena(cudaStream_t stream = nullptr);
 
   /*! \brief categorical level record: make Size() of both bitsets exact again after SplitLevel appended on the
    *  device (reads the two word counts back from the boundary arrays); no-op when nothing is pending */

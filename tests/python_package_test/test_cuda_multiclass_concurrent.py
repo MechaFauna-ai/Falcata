@@ -238,6 +238,35 @@ def test_categorical_multiclass_bit_identical():
     assert md5_on == md5_off
 
 
+def _categorical_multiclass_data(num_class, seed=777):
+    rng = np.random.default_rng(seed)
+    X, y7, y12 = _make_multiclass_data()
+    X_cat = X.copy()
+    X_cat[:, 0] = rng.integers(0, 12, size=X.shape[0]).astype(np.float32)
+    X_cat[:, 1] = rng.integers(0, 8, size=X.shape[0]).astype(np.float32)
+    return X_cat, (y7 if num_class == 7 else y12)
+
+
+@pytest.mark.parametrize("quant_mode", ["fixedpoint", "stochastic"])
+def test_multiwave_categorical_12class_valid_bit_identical(quant_mode):
+    """num_class=12 > 8 streams: a slot's next wave reuses its categorical arena while the previous tree's
+    retained inner bitsets are copied out; validation scoring reads those copies (AddPredictionToScore)."""
+    X, y = _categorical_multiclass_data(12)
+    params = {**BASE7, "num_class": 12, "quant_mode": quant_mode, "metric": "multi_logloss"}
+    arms = {}
+    for on in (False, True):
+        arms[on] = _train_arm(
+            X[:18000], y[:18000], params, _plan(on), valid=(X[18000:], y[18000:]), cat_features=[0, 1]
+        )
+    (md5_off, ev_off), (md5_on, ev_on) = arms[False], arms[True]
+    assert md5_on == md5_off
+    assert ev_on.keys() == ev_off.keys()
+    for ds_k in ev_off:
+        for m_k in ev_off[ds_k]:
+            # 1-ulp metric reduction noise is tolerated (as above); a wrong retained bitset misroutes rows
+            np.testing.assert_allclose(ev_on[ds_k][m_k], ev_off[ds_k][m_k], rtol=1e-12, atol=1e-12)
+
+
 _DIAG_CHILD = r"""
 import hashlib, json, sys
 import numpy as np

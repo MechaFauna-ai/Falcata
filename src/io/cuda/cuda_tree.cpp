@@ -579,6 +579,10 @@ void CUDATree::ToHost(void* readback_staging_host, void* readback_staging_device
     // the first num_cat_ + 1 boundaries are the record (the buffers hold max_leaves or more)
     const size_t num_boundaries = static_cast<size_t>(num_cat_) + 1;
     if (!ReadCategoricalRecordOneCopy()) {
+      // legacy-stream copies below: wait for a non-blocking external tree stream first (as the one-copy path does)
+      if (!owns_stream_ && cuda_stream_ != nullptr) {
+        CUDASUCCESS_OR_FATAL(cudaStreamSynchronize(cuda_stream_));
+      }
       SettleCategoricalRecordSizes();
       cat_boundaries_.resize(num_boundaries);
       cat_boundaries_inner_.resize(num_boundaries);
@@ -750,7 +754,7 @@ void CUDATree::ShrinkHostVectorsAndReleaseDevice(cudaStream_t stream) {
   cuda_internal_count_.Clear();
   cuda_split_gain_.Clear();
   cuda_batch_splits_.Clear();
-  ReturnCategoricalArena();
+  ReturnCategoricalArena(stream);
 
   // Destroy the per-tree CUDA stream — only used during construction.
   if (cuda_stream_ != nullptr) {
@@ -761,17 +765,19 @@ void CUDATree::ShrinkHostVectorsAndReleaseDevice(cudaStream_t stream) {
   }
 }
 
-void CUDATree::ReturnCategoricalArena() {
+void CUDATree::ReturnCategoricalArena(cudaStream_t stream) {
   if (cat_arena_ == nullptr) {
     return;
   }
   // a record SplitLevel left pending (no ToHost in between) gets its exact sizes first
   SettleCategoricalRecordSizes();
   // AddPredictionToScore traverses this tree's categorical nodes through the inner bitsets for the tree's whole
-  // lifetime: copy the record into exact-size owned buffers (two allocations, no free). The copies are ordered on
-  // the default stream before the next tree's writes to the arena (tree streams are blocking streams). A tree
-  // whose device record is empty (the selective flow builds categorical splits on the host) keeps none, as before:
-  // prediction uploads them from the host vectors.
+  // lifetime: copy the record into exact-size owned buffers (two allocations, no free). Without a stream the copies
+  // are ordered on the default stream before the next tree's writes to the arena (tree streams are blocking
+  // streams). With one (multiclass_concurrent: the slot's exec stream) the slot's streams are non-blocking, so
+  // the copies go on that stream and the tree stream waits for them: the next tree on the slot (a later wave)
+  // writes the arena on those two streams. A tree whose device record is empty (the selective flow builds
+  // categorical splits on the host) keeps none, as before: prediction uploads them from the host vectors.
   CUDAVector<uint32_t> kept_bitset_inner;
   CUDAVector<int> kept_boundaries_inner;
   if (num_cat_ > 0 && cuda_bitset_inner_.Size() > 0) {
@@ -779,12 +785,26 @@ void CUDATree::ReturnCategoricalArena() {
     const size_t num_boundaries = static_cast<size_t>(num_cat_) + 1;
     uint32_t* words = nullptr;
     AllocateCUDAMemory<uint32_t>(&words, num_words, __FILE__, __LINE__);
-    CopyFromCUDADeviceToCUDADevice<uint32_t>(words, cuda_bitset_inner_.RawData(), num_words, __FILE__, __LINE__);
-    kept_bitset_inner.Adopt(words, num_words);
     int* boundaries = nullptr;
     AllocateCUDAMemory<int>(&boundaries, num_boundaries, __FILE__, __LINE__);
-    CopyFromCUDADeviceToCUDADevice<int>(boundaries, cuda_cat_boundaries_inner_.RawData(), num_boundaries,
-                                        __FILE__, __LINE__);
+    if (stream != nullptr) {
+      CopyFromCUDADeviceToCUDADeviceAsync<uint32_t>(words, cuda_bitset_inner_.RawData(), num_words, stream,
+                                                    __FILE__, __LINE__);
+      CopyFromCUDADeviceToCUDADeviceAsync<int>(boundaries, cuda_cat_boundaries_inner_.RawData(), num_boundaries,
+                                               stream, __FILE__, __LINE__);
+      if (cuda_stream_ != nullptr && cuda_stream_ != stream) {
+        cudaEvent_t copied = nullptr;
+        CUDASUCCESS_OR_FATAL(cudaEventCreateWithFlags(&copied, cudaEventDisableTiming));
+        CUDASUCCESS_OR_FATAL(cudaEventRecord(copied, stream));
+        CUDASUCCESS_OR_FATAL(cudaStreamWaitEvent(cuda_stream_, copied, 0));
+        CUDASUCCESS_OR_FATAL(cudaEventDestroy(copied));
+      }
+    } else {
+      CopyFromCUDADeviceToCUDADevice<uint32_t>(words, cuda_bitset_inner_.RawData(), num_words, __FILE__, __LINE__);
+      CopyFromCUDADeviceToCUDADevice<int>(boundaries, cuda_cat_boundaries_inner_.RawData(), num_boundaries,
+                                          __FILE__, __LINE__);
+    }
+    kept_bitset_inner.Adopt(words, num_words);
     kept_boundaries_inner.Adopt(boundaries, num_boundaries);
   }
   cuda_bitset_.Swap(&cat_arena_->bitset);
