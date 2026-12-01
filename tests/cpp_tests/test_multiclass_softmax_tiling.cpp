@@ -9,9 +9,11 @@
 #include <Falcata/utils/common.h>
 #include <Falcata/utils/openmp_wrapper.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <random>
 #include <vector>
 

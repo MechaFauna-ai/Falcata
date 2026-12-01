@@ -152,7 +152,7 @@ class MulticlassMetric: public Metric {
       std::vector<double> tile_raw(static_cast<size_t>(max_b) * num_cols);
       std::vector<double> rec(rec_size);
       double thread_loss = 0.0;
-      for (data_size_t i0 = start; i0 < end; i0 += tile_rows) {
+      for (data_size_t i0 = start; i0 < end; ) {
         const data_size_t b = std::min(tile_rows, end - i0);
         for (int k = 0; k < num_tree_per_iteration; ++k) {
           const double* score_k = score + static_cast<size_t>(k) * stride + static_cast<size_t>(i0);
@@ -176,6 +176,7 @@ class MulticlassMetric: public Metric {
             thread_loss += pt_loss;
           }
         }
+        i0 += b;
       }
       thread_sums[static_cast<size_t>(tid)] = thread_loss;
     }
@@ -262,7 +263,8 @@ class MultiErrorMetric: public MulticlassMetric<MultiErrorMetric> {
         continue;
       }
       double s_true[kMaxMetricTileRows];
-      double s_thresh[kMaxMetricTileRows];
+      double s_lo[kMaxMetricTileRows];
+      double s_hi[kMaxMetricTileRows];
       double max_val[kMaxMetricTileRows];
       int num_larger[kMaxMetricTileRows];
       int near_tie[kMaxMetricTileRows];
@@ -270,14 +272,15 @@ class MultiErrorMetric: public MulticlassMetric<MultiErrorMetric> {
       std::vector<double> exact_rec;
       double thread_loss = 0.0;
 
-      for (data_size_t i0 = start; i0 < end; i0 += tile_rows) {
+      for (data_size_t i0 = start; i0 < end; ) {
         const data_size_t b = std::min(tile_rows, end - i0);
         for (data_size_t j = 0; j < b; ++j) {
           const size_t lbl = static_cast<size_t>(label_[i0 + j]);
           const double st = score[lbl * stride + static_cast<size_t>(i0 + j)];
           const double margin = std::max(1e-11, std::fabs(st) * 1e-11);
           s_true[j] = st;
-          s_thresh[j] = st - margin;
+          s_lo[j] = st - margin;
+          s_hi[j] = st + margin;
           num_larger[j] = 0;
           near_tie[j] = 0;
           has_nan[j] = (st == st) ? 0 : 1;
@@ -289,7 +292,7 @@ class MultiErrorMetric: public MulticlassMetric<MultiErrorMetric> {
             const double st = s_true[j];
             max_val[j] = s;
             num_larger[j] += static_cast<int>(s >= st);
-            near_tie[j] |= static_cast<int>(s < st) & static_cast<int>(s >= s_thresh[j]);
+            near_tie[j] |= static_cast<int>(s != st) & static_cast<int>(s >= s_lo[j]) & static_cast<int>(s <= s_hi[j]);
             has_nan[j] |= static_cast<int>(!(s == s));
           }
         }
@@ -300,15 +303,16 @@ class MultiErrorMetric: public MulticlassMetric<MultiErrorMetric> {
             const double st = s_true[j];
             max_val[j] = std::max(s, max_val[j]);
             num_larger[j] += static_cast<int>(s >= st);
-            near_tie[j] |= static_cast<int>(s < st) & static_cast<int>(s >= s_thresh[j]);
+            near_tie[j] |= static_cast<int>(s != st) & static_cast<int>(s >= s_lo[j]) & static_cast<int>(s <= s_hi[j]);
             has_nan[j] |= static_cast<int>(!(s == s));
           }
         }
 
-        // Certified fast path: if finite, no NaNs, no near-ties within 1e-11 * max(1, |s_true|), and
-        // s_true - max_val >= -650 (so exp(s_true - max_val) / wsum is strictly normal and strictly >
-        // exp(s - max_val) / wsum for every s < s_thresh), raw score comparison is 100% bit-identical to
-        // Common::Softmax + LossOnPoint. Any uncertified row runs exact Common::Softmax + LossOnPoint.
+        // Certified fast path: if finite, no NaNs, no near-ties within +/- 1e-11 * max(1, |s_true|), and
+        // s_true - max_val >= -650 (so exp(s_true - max_val) / wsum is strictly normal and strictly ordered
+        // vs exp(s - max_val) / wsum for every s outside [s_lo, s_hi] even with ~1-ulp libm exp error),
+        // raw score comparison is 100% bit-identical to Common::Softmax + LossOnPoint.
+        // Any uncertified row runs exact Common::Softmax + LossOnPoint.
         for (data_size_t j = 0; j < b; ++j) {
           double pt_loss = 0.0;
           const bool certified = (near_tie[j] == 0) && (has_nan[j] == 0) &&
@@ -332,6 +336,7 @@ class MultiErrorMetric: public MulticlassMetric<MultiErrorMetric> {
             thread_loss += pt_loss;
           }
         }
+        i0 += b;
       }
       thread_sums[static_cast<size_t>(tid)] = thread_loss;
     }
@@ -443,7 +448,7 @@ class MultiSoftmaxLoglossMetric: public MulticlassMetric<MultiSoftmaxLoglossMetr
         const data_size_t max_b = std::min(tile_rows, end - start);
         std::vector<double> exp_buf(static_cast<size_t>(max_b) * static_cast<size_t>(num_class_));
         double* exp_base = exp_buf.data();
-        for (data_size_t i0 = start; i0 < end; i0 += tile_rows) {
+        for (data_size_t i0 = start; i0 < end; ) {
           const data_size_t b = std::min(tile_rows, end - i0);
           const size_t b_sz = static_cast<size_t>(b);
 
@@ -472,6 +477,9 @@ class MultiSoftmaxLoglossMetric: public MulticlassMetric<MultiSoftmaxLoglossMetr
           }
           for (int k = 0; k < num_class_; ++k) {
             double* exp_k = exp_base + static_cast<size_t>(k) * b_sz;
+            #if defined(_MSC_VER)
+            #pragma loop(no_vector)
+            #endif
             for (data_size_t j = 0; j < b; ++j) {
               const double e = std::exp(exp_k[j] - max_val[j]);
               exp_k[j] = e;
@@ -490,9 +498,10 @@ class MultiSoftmaxLoglossMetric: public MulticlassMetric<MultiSoftmaxLoglossMetr
               thread_loss += pt_loss;
             }
           }
+          i0 += b;
         }
       } else {
-        for (data_size_t i0 = start; i0 < end; i0 += tile_rows) {
+        for (data_size_t i0 = start; i0 < end; ) {
           const data_size_t b = std::min(tile_rows, end - i0);
 
           // Pass 1: row-wise max over contiguous class slices in exact k = 0..K-1 order.
@@ -515,6 +524,9 @@ class MultiSoftmaxLoglossMetric: public MulticlassMetric<MultiSoftmaxLoglossMetr
           }
           for (int k = 0; k < num_class_; ++k) {
             const double* score_k = score + static_cast<size_t>(k) * stride + static_cast<size_t>(i0);
+            #if defined(_MSC_VER)
+            #pragma loop(no_vector)
+            #endif
             for (data_size_t j = 0; j < b; ++j) {
               wsum[j] += std::exp(score_k[j] - max_val[j]);
             }
@@ -532,6 +544,7 @@ class MultiSoftmaxLoglossMetric: public MulticlassMetric<MultiSoftmaxLoglossMetr
               thread_loss += pt_loss;
             }
           }
+          i0 += b;
         }
       }
       thread_sums[static_cast<size_t>(tid)] = thread_loss;

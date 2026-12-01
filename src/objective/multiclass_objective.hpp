@@ -239,6 +239,9 @@ class MulticlassSoftmax: public ObjectiveFunction {
         }
         for (int k = 0; k < num_class_; ++k) {
           double* exp_k = exp_base + static_cast<size_t>(k) * b_sz;
+          #if defined(_MSC_VER)
+          #pragma loop(no_vector)
+          #endif
           for (data_size_t j = 0; j < b; ++j) {
             const double e = std::exp(exp_k[j] - max_val[j]);
             exp_k[j] = e;
