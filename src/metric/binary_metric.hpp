@@ -18,6 +18,7 @@
 #include <cstring>
 #include <limits>
 #include <memory>
+#include <new>
 #include <numeric>
 #include <sstream>
 #include <string>
@@ -130,64 +131,39 @@ inline bool ComputeSumWeightsAndCheckOrderIndependence(
 }
 
 template <typename Entry>
-struct BinaryRankScratch {
+struct BinaryRankBuffers {
   static_assert(std::is_trivially_copyable<Entry>::value, "Entry must be trivially copyable");
   std::unique_ptr<Entry[]> buf_a;
   std::unique_ptr<Entry[]> buf_b;
-  size_t capacity = 0;
-  std::vector<data_size_t> histograms;
-  std::vector<uint64_t> thread_first_key;
-  std::vector<uint64_t> thread_or_diff;
 
-  void EnsureCapacity(size_t n) {
-    if (capacity < n) {
+  bool Allocate(size_t n) {
+    buf_a.reset(new (std::nothrow) Entry[n]);
+    if (!buf_a) {
+      return false;
+    }
+    buf_b.reset(new (std::nothrow) Entry[n]);
+    if (!buf_b) {
       buf_a.reset();
-      buf_b.reset();
-      capacity = 0;
-      std::unique_ptr<Entry[]> new_a(new Entry[n]);
-      std::unique_ptr<Entry[]> new_b(new Entry[n]);
-      buf_a = std::move(new_a);
-      buf_b = std::move(new_b);
-      capacity = n;
+      return false;
     }
+    return true;
   }
-};
-
-template <typename Entry>
-class ScopedScratch {
- public:
-  ScopedScratch(std::atomic<bool>* in_use, BinaryRankScratch<Entry>* shared)
-      : in_use_(in_use), owns_shared_(!in_use->exchange(true, std::memory_order_acquire)) {
-    active_ = owns_shared_ ? shared : &local_;
-  }
-  ~ScopedScratch() {
-    if (owns_shared_) {
-      in_use_->store(false, std::memory_order_release);
-    }
-  }
-  ScopedScratch(const ScopedScratch&) = delete;
-  ScopedScratch& operator=(const ScopedScratch&) = delete;
-
-  BinaryRankScratch<Entry>& get() { return *active_; }
-
- private:
-  std::atomic<bool>* in_use_;
-  bool owns_shared_;
-  BinaryRankScratch<Entry> local_;
-  BinaryRankScratch<Entry>* active_;
 };
 
 // Parallel 8-bit LSD radix sort over descending IEEE-754 double keys.
-// Returns pointer to sorted Entry array inside `scratch`, or nullptr if any score is NaN.
+// Returns pointer to sorted Entry array inside `buffers`, or nullptr if any score is NaN
+// or temporary buffer allocation fails.
 template <typename Entry, typename BuildEntryFn>
 inline const Entry* ParallelRadixSortEntries(
     const double* score,
     data_size_t num_data,
-    BinaryRankScratch<Entry>* scratch,
+    BinaryRankBuffers<Entry>* buffers,
     BuildEntryFn build_entry) {
-  scratch->EnsureCapacity(static_cast<size_t>(num_data));
-  Entry* buf_a = scratch->buf_a.get();
-  Entry* buf_b = scratch->buf_b.get();
+  if (!buffers->Allocate(static_cast<size_t>(num_data))) {
+    return nullptr;
+  }
+  Entry* buf_a = buffers->buf_a.get();
+  Entry* buf_b = buffers->buf_b.get();
 
   int max_threads = OMP_NUM_THREADS();
   if (max_threads < 1) {
@@ -245,17 +221,12 @@ inline const Entry* ParallelRadixSortEntries(
     return src;
   }
 
-  const size_t hist_size = static_cast<size_t>(desired_threads) * 256;
-  if (scratch->histograms.size() < hist_size) {
-    scratch->histograms.resize(hist_size);
-  }
-  if (scratch->thread_first_key.size() < static_cast<size_t>(desired_threads)) {
-    scratch->thread_first_key.resize(static_cast<size_t>(desired_threads));
-    scratch->thread_or_diff.resize(static_cast<size_t>(desired_threads));
-  }
-  data_size_t* histograms = scratch->histograms.data();
-  uint64_t* thread_first_key = scratch->thread_first_key.data();
-  uint64_t* thread_or_diff = scratch->thread_or_diff.data();
+  std::vector<data_size_t> histograms_vec(static_cast<size_t>(desired_threads) * 256);
+  std::vector<uint64_t> thread_first_key_vec(static_cast<size_t>(desired_threads), 0);
+  std::vector<uint64_t> thread_or_diff_vec(static_cast<size_t>(desired_threads), 0);
+  data_size_t* histograms = histograms_vec.data();
+  uint64_t* thread_first_key = thread_first_key_vec.data();
+  uint64_t* thread_or_diff = thread_or_diff_vec.data();
 
   std::atomic<bool> any_nan(false);
   uint64_t global_diff_mask = 0;
@@ -365,6 +336,160 @@ inline const Entry* ParallelRadixSortEntries(
     return nullptr;
   }
   return (num_executed_passes & 1) ? buf_b : buf_a;
+}
+
+struct AUCAccumulator {
+  double sum_pos = 0.0f;
+  double accum = 0.0f;
+
+  inline void AddGroup(double cur_pos, double cur_neg) {
+    accum += cur_neg * (cur_pos * 0.5f + sum_pos);
+    sum_pos += cur_pos;
+  }
+
+  inline double Finalize(double sum_weights) const {
+    double auc = 1.0f;
+    if (sum_pos > 0.0f && sum_pos != sum_weights) {
+      auc = accum / (sum_pos * (sum_weights - sum_pos));
+    }
+    return auc;
+  }
+};
+
+struct APAccumulator {
+  double sum_actual_pos = 0.0f;
+  double sum_pred_pos = 0.0f;
+  double accum = 0.0f;
+
+  inline void AddGroup(double cur_actual_pos, double cur_neg) {
+    sum_actual_pos += cur_actual_pos;
+    sum_pred_pos += cur_actual_pos + cur_neg;
+    const double accum_prec = sum_pred_pos > 0.0 ? sum_actual_pos / sum_pred_pos : 0.0;
+    accum += cur_actual_pos * accum_prec;
+  }
+
+  inline double Finalize(double sum_weights) const {
+    double ap = 1.0f;
+    if (sum_actual_pos > 0.0f && sum_actual_pos != sum_weights) {
+      ap = accum / sum_actual_pos;
+    }
+    return ap;
+  }
+};
+
+template <typename Accumulator>
+inline double EvalBinaryRankingMetricFallback(
+    const double* score,
+    const label_t* label,
+    const label_t* weights,
+    data_size_t num_data,
+    double sum_weights) {
+  std::vector<data_size_t> sorted_idx(num_data);
+  std::iota(sorted_idx.begin(), sorted_idx.end(), 0);
+  Common::ParallelSort(sorted_idx.begin(), sorted_idx.end(),
+                       [score](data_size_t a, data_size_t b) { return score[a] > score[b]; });
+  Accumulator acc;
+  double cur_pos = 0.0f;
+  double cur_neg = 0.0f;
+  double threshold = score[sorted_idx[0]];
+  if (weights == nullptr) {
+    for (data_size_t i = 0; i < num_data; ++i) {
+      const label_t cur_label = label[sorted_idx[i]];
+      const double cur_score = score[sorted_idx[i]];
+      if (cur_score != threshold) {
+        threshold = cur_score;
+        acc.AddGroup(cur_pos, cur_neg);
+        cur_neg = cur_pos = 0.0f;
+      }
+      cur_neg += (cur_label <= 0);
+      cur_pos += (cur_label > 0);
+    }
+  } else {
+    for (data_size_t i = 0; i < num_data; ++i) {
+      const label_t cur_label = label[sorted_idx[i]];
+      const double cur_score = score[sorted_idx[i]];
+      const label_t cur_weight = weights[sorted_idx[i]];
+      if (cur_score != threshold) {
+        threshold = cur_score;
+        acc.AddGroup(cur_pos, cur_neg);
+        cur_neg = cur_pos = 0.0f;
+      }
+      cur_neg += (cur_label <= 0) * cur_weight;
+      cur_pos += (cur_label > 0) * cur_weight;
+    }
+  }
+  acc.AddGroup(cur_pos, cur_neg);
+  return acc.Finalize(sum_weights);
+}
+
+template <typename Accumulator>
+inline double EvalBinaryRankingMetric(
+    const double* score,
+    const label_t* label,
+    const label_t* weights,
+    data_size_t num_data,
+    double sum_weights,
+    bool weights_order_independent) {
+  if (std::numeric_limits<double>::is_iec559 &&
+      sizeof(double) == sizeof(uint64_t) &&
+      num_data >= kRadixSortThreshold) {
+    if (weights == nullptr) {
+      BinaryRankBuffers<UnweightedRankEntry> buffers;
+      const auto* sorted = ParallelRadixSortEntries(
+          score, num_data, &buffers,
+          [label](uint64_t key, data_size_t i) {
+            return UnweightedRankEntry{key, EncodeBinaryLabelFlags(label[i])};
+          });
+      if (sorted != nullptr) {
+        Accumulator acc;
+        int64_t cur_pos_cnt = 0;
+        int64_t cur_neg_cnt = 0;
+        uint64_t threshold = sorted[0].key;
+        for (data_size_t i = 0; i < num_data; ++i) {
+          const uint64_t cur_key = sorted[i].key;
+          if (cur_key != threshold) {
+            threshold = cur_key;
+            acc.AddGroup(static_cast<double>(cur_pos_cnt), static_cast<double>(cur_neg_cnt));
+            cur_neg_cnt = cur_pos_cnt = 0;
+          }
+          const uint32_t flags = sorted[i].flags;
+          cur_neg_cnt += (flags >> 1);
+          cur_pos_cnt += (flags & 1u);
+        }
+        acc.AddGroup(static_cast<double>(cur_pos_cnt), static_cast<double>(cur_neg_cnt));
+        return acc.Finalize(sum_weights);
+      }
+    } else if (weights_order_independent) {
+      BinaryRankBuffers<WeightedRankEntry> buffers;
+      const auto* sorted = ParallelRadixSortEntries(
+          score, num_data, &buffers,
+          [label, weights](uint64_t key, data_size_t i) {
+            return WeightedRankEntry{key, weights[i], EncodeBinaryLabelFlags(label[i])};
+          });
+      if (sorted != nullptr) {
+        Accumulator acc;
+        double cur_pos = 0.0f;
+        double cur_neg = 0.0f;
+        uint64_t threshold = sorted[0].key;
+        for (data_size_t i = 0; i < num_data; ++i) {
+          const uint64_t cur_key = sorted[i].key;
+          if (cur_key != threshold) {
+            threshold = cur_key;
+            acc.AddGroup(cur_pos, cur_neg);
+            cur_neg = cur_pos = 0.0f;
+          }
+          const uint32_t flags = sorted[i].flags;
+          const label_t cur_weight = sorted[i].weight;
+          cur_neg += static_cast<label_t>(flags >> 1) * cur_weight;
+          cur_pos += static_cast<label_t>(flags & 1u) * cur_weight;
+        }
+        acc.AddGroup(cur_pos, cur_neg);
+        return acc.Finalize(sum_weights);
+      }
+    }
+  }
+  return EvalBinaryRankingMetricFallback<Accumulator>(
+      score, label, weights, num_data, sum_weights);
 }
 
 }  // namespace binary_metric_detail
@@ -546,150 +671,13 @@ class AUCMetric: public Metric {
   }
 
   std::vector<double> Eval(const double* score, const ObjectiveFunction*) const override {
-    if (std::numeric_limits<double>::is_iec559 &&
-        sizeof(double) == sizeof(uint64_t) &&
-        num_data_ >= binary_metric_detail::kRadixSortThreshold) {
-      if (weights_ == nullptr) {
-        binary_metric_detail::ScopedScratch<binary_metric_detail::UnweightedRankEntry>
-            scratch_guard(&unweighted_scratch_in_use_, &unweighted_scratch_);
-        const label_t* label = label_;
-        const auto* sorted = binary_metric_detail::ParallelRadixSortEntries(
-            score, num_data_, &scratch_guard.get(),
-            [label](uint64_t key, data_size_t i) {
-              return binary_metric_detail::UnweightedRankEntry{
-                  key, binary_metric_detail::EncodeBinaryLabelFlags(label[i])};
-            });
-        if (sorted != nullptr) {
-          int64_t cur_pos_cnt = 0;
-          int64_t cur_neg_cnt = 0;
-          double sum_pos = 0.0f;
-          double accum = 0.0f;
-          uint64_t threshold = sorted[0].key;
-          for (data_size_t i = 0; i < num_data_; ++i) {
-            const uint64_t cur_key = sorted[i].key;
-            if (cur_key != threshold) {
-              threshold = cur_key;
-              const double cur_neg = static_cast<double>(cur_neg_cnt);
-              const double cur_pos = static_cast<double>(cur_pos_cnt);
-              accum += cur_neg * (cur_pos * 0.5f + sum_pos);
-              sum_pos += cur_pos;
-              cur_neg_cnt = cur_pos_cnt = 0;
-            }
-            const uint32_t flags = sorted[i].flags;
-            cur_neg_cnt += (flags >> 1);
-            cur_pos_cnt += (flags & 1u);
-          }
-          const double cur_neg = static_cast<double>(cur_neg_cnt);
-          const double cur_pos = static_cast<double>(cur_pos_cnt);
-          accum += cur_neg * (cur_pos * 0.5f + sum_pos);
-          sum_pos += cur_pos;
-          double auc = 1.0f;
-          if (sum_pos > 0.0f && sum_pos != sum_weights_) {
-            auc = accum / (sum_pos * (sum_weights_ - sum_pos));
-          }
-          return std::vector<double>(1, auc);
-        }
-      } else if (weights_order_independent_) {
-        binary_metric_detail::ScopedScratch<binary_metric_detail::WeightedRankEntry>
-            scratch_guard(&weighted_scratch_in_use_, &weighted_scratch_);
-        const label_t* label = label_;
-        const label_t* weights = weights_;
-        const auto* sorted = binary_metric_detail::ParallelRadixSortEntries(
-            score, num_data_, &scratch_guard.get(),
-            [label, weights](uint64_t key, data_size_t i) {
-              return binary_metric_detail::WeightedRankEntry{
-                  key, weights[i], binary_metric_detail::EncodeBinaryLabelFlags(label[i])};
-            });
-        if (sorted != nullptr) {
-          double cur_pos = 0.0f;
-          double sum_pos = 0.0f;
-          double accum = 0.0f;
-          double cur_neg = 0.0f;
-          uint64_t threshold = sorted[0].key;
-          for (data_size_t i = 0; i < num_data_; ++i) {
-            const uint64_t cur_key = sorted[i].key;
-            if (cur_key != threshold) {
-              threshold = cur_key;
-              accum += cur_neg * (cur_pos * 0.5f + sum_pos);
-              sum_pos += cur_pos;
-              cur_neg = cur_pos = 0.0f;
-            }
-            const uint32_t flags = sorted[i].flags;
-            const label_t cur_weight = sorted[i].weight;
-            cur_neg += static_cast<label_t>(flags >> 1) * cur_weight;
-            cur_pos += static_cast<label_t>(flags & 1u) * cur_weight;
-          }
-          accum += cur_neg * (cur_pos * 0.5f + sum_pos);
-          sum_pos += cur_pos;
-          double auc = 1.0f;
-          if (sum_pos > 0.0f && sum_pos != sum_weights_) {
-            auc = accum / (sum_pos * (sum_weights_ - sum_pos));
-          }
-          return std::vector<double>(1, auc);
-        }
-      }
-    }
-    return EvalFallback(score);
-  }
-
- private:
-  std::vector<double> EvalFallback(const double* score) const {
-    // get indices sorted by score, descent order
-    std::vector<data_size_t> sorted_idx(num_data_);
-    std::iota(sorted_idx.begin(), sorted_idx.end(), 0);
-    Common::ParallelSort(sorted_idx.begin(), sorted_idx.end(), [score](data_size_t a, data_size_t b) {return score[a] > score[b]; });
-    // temp sum of positive label
-    double cur_pos = 0.0f;
-    // total sum of positive label
-    double sum_pos = 0.0f;
-    // accumulate of AUC
-    double accum = 0.0f;
-    // temp sum of negative label
-    double cur_neg = 0.0f;
-    double threshold = score[sorted_idx[0]];
-    if (weights_ == nullptr) {  // no weights
-      for (data_size_t i = 0; i < num_data_; ++i) {
-        const label_t cur_label = label_[sorted_idx[i]];
-        const double cur_score = score[sorted_idx[i]];
-        // new threshold
-        if (cur_score != threshold) {
-          threshold = cur_score;
-          // accumulate
-          accum += cur_neg*(cur_pos * 0.5f + sum_pos);
-          sum_pos += cur_pos;
-          // reset
-          cur_neg = cur_pos = 0.0f;
-        }
-        cur_neg += (cur_label <= 0);
-        cur_pos += (cur_label > 0);
-      }
-    } else {  // has weights
-      for (data_size_t i = 0; i < num_data_; ++i) {
-        const label_t cur_label = label_[sorted_idx[i]];
-        const double cur_score = score[sorted_idx[i]];
-        const label_t cur_weight = weights_[sorted_idx[i]];
-        // new threshold
-        if (cur_score != threshold) {
-          threshold = cur_score;
-          // accumulate
-          accum += cur_neg*(cur_pos * 0.5f + sum_pos);
-          sum_pos += cur_pos;
-          // reset
-          cur_neg = cur_pos = 0.0f;
-        }
-        cur_neg += (cur_label <= 0)*cur_weight;
-        cur_pos += (cur_label > 0)*cur_weight;
-      }
-    }
-    accum += cur_neg*(cur_pos * 0.5f + sum_pos);
-    sum_pos += cur_pos;
-    double auc = 1.0f;
-    if (sum_pos > 0.0f && sum_pos != sum_weights_) {
-      auc = accum / (sum_pos *(sum_weights_ - sum_pos));
-    }
+    const double auc = binary_metric_detail::EvalBinaryRankingMetric<
+        binary_metric_detail::AUCAccumulator>(
+        score, label_, weights_, num_data_, sum_weights_, weights_order_independent_);
     return std::vector<double>(1, auc);
   }
 
+ private:
   /*! \brief Number of data */
   data_size_t num_data_;
   /*! \brief Pointer of label */
@@ -702,11 +690,6 @@ class AUCMetric: public Metric {
   bool weights_order_independent_ = false;
   /*! \brief Name of test set */
   std::vector<std::string> name_;
-  /*! \brief Reusable thread-safe radix sort scratch buffers */
-  mutable std::atomic<bool> unweighted_scratch_in_use_{false};
-  mutable binary_metric_detail::BinaryRankScratch<binary_metric_detail::UnweightedRankEntry> unweighted_scratch_;
-  mutable std::atomic<bool> weighted_scratch_in_use_{false};
-  mutable binary_metric_detail::BinaryRankScratch<binary_metric_detail::WeightedRankEntry> weighted_scratch_;
 };
 
 
@@ -750,172 +733,13 @@ class AveragePrecisionMetric: public Metric {
   }
 
   std::vector<double> Eval(const double* score, const ObjectiveFunction*) const override {
-    if (std::numeric_limits<double>::is_iec559 &&
-        sizeof(double) == sizeof(uint64_t) &&
-        num_data_ >= binary_metric_detail::kRadixSortThreshold) {
-      if (weights_ == nullptr) {
-        binary_metric_detail::ScopedScratch<binary_metric_detail::UnweightedRankEntry>
-            scratch_guard(&unweighted_scratch_in_use_, &unweighted_scratch_);
-        const label_t* label = label_;
-        const auto* sorted = binary_metric_detail::ParallelRadixSortEntries(
-            score, num_data_, &scratch_guard.get(),
-            [label](uint64_t key, data_size_t i) {
-              return binary_metric_detail::UnweightedRankEntry{
-                  key, binary_metric_detail::EncodeBinaryLabelFlags(label[i])};
-            });
-        if (sorted != nullptr) {
-          int64_t cur_actual_pos_cnt = 0;
-          int64_t cur_neg_cnt = 0;
-          double sum_actual_pos = 0.0f;
-          double sum_pred_pos = 0.0f;
-          double accum_prec = 1.0f;
-          double accum = 0.0f;
-          uint64_t threshold = sorted[0].key;
-          for (data_size_t i = 0; i < num_data_; ++i) {
-            const uint64_t cur_key = sorted[i].key;
-            if (cur_key != threshold) {
-              threshold = cur_key;
-              const double cur_actual_pos = static_cast<double>(cur_actual_pos_cnt);
-              const double cur_neg = static_cast<double>(cur_neg_cnt);
-              sum_actual_pos += cur_actual_pos;
-              sum_pred_pos += cur_actual_pos + cur_neg;
-              accum_prec = sum_pred_pos > 0.0 ? sum_actual_pos / sum_pred_pos : 0.0;
-              accum += cur_actual_pos * accum_prec;
-              cur_neg_cnt = cur_actual_pos_cnt = 0;
-            }
-            const uint32_t flags = sorted[i].flags;
-            cur_neg_cnt += (flags >> 1);
-            cur_actual_pos_cnt += (flags & 1u);
-          }
-          const double cur_actual_pos = static_cast<double>(cur_actual_pos_cnt);
-          const double cur_neg = static_cast<double>(cur_neg_cnt);
-          sum_actual_pos += cur_actual_pos;
-          sum_pred_pos += cur_actual_pos + cur_neg;
-          accum_prec = sum_pred_pos > 0.0 ? sum_actual_pos / sum_pred_pos : 0.0;
-          accum += cur_actual_pos * accum_prec;
-          double ap = 1.0f;
-          if (sum_actual_pos > 0.0f && sum_actual_pos != sum_weights_) {
-            ap = accum / sum_actual_pos;
-          }
-          return std::vector<double>(1, ap);
-        }
-      } else if (weights_order_independent_) {
-        binary_metric_detail::ScopedScratch<binary_metric_detail::WeightedRankEntry>
-            scratch_guard(&weighted_scratch_in_use_, &weighted_scratch_);
-        const label_t* label = label_;
-        const label_t* weights = weights_;
-        const auto* sorted = binary_metric_detail::ParallelRadixSortEntries(
-            score, num_data_, &scratch_guard.get(),
-            [label, weights](uint64_t key, data_size_t i) {
-              return binary_metric_detail::WeightedRankEntry{
-                  key, weights[i], binary_metric_detail::EncodeBinaryLabelFlags(label[i])};
-            });
-        if (sorted != nullptr) {
-          double cur_actual_pos = 0.0f;
-          double sum_actual_pos = 0.0f;
-          double sum_pred_pos = 0.0f;
-          double accum_prec = 1.0f;
-          double accum = 0.0f;
-          double cur_neg = 0.0f;
-          uint64_t threshold = sorted[0].key;
-          for (data_size_t i = 0; i < num_data_; ++i) {
-            const uint64_t cur_key = sorted[i].key;
-            if (cur_key != threshold) {
-              threshold = cur_key;
-              sum_actual_pos += cur_actual_pos;
-              sum_pred_pos += cur_actual_pos + cur_neg;
-              accum_prec = sum_pred_pos > 0.0 ? sum_actual_pos / sum_pred_pos : 0.0;
-              accum += cur_actual_pos * accum_prec;
-              cur_neg = cur_actual_pos = 0.0f;
-            }
-            const uint32_t flags = sorted[i].flags;
-            const label_t cur_weight = sorted[i].weight;
-            cur_neg += static_cast<label_t>(flags >> 1) * cur_weight;
-            cur_actual_pos += static_cast<label_t>(flags & 1u) * cur_weight;
-          }
-          sum_actual_pos += cur_actual_pos;
-          sum_pred_pos += cur_actual_pos + cur_neg;
-          accum_prec = sum_pred_pos > 0.0 ? sum_actual_pos / sum_pred_pos : 0.0;
-          accum += cur_actual_pos * accum_prec;
-          double ap = 1.0f;
-          if (sum_actual_pos > 0.0f && sum_actual_pos != sum_weights_) {
-            ap = accum / sum_actual_pos;
-          }
-          return std::vector<double>(1, ap);
-        }
-      }
-    }
-    return EvalFallback(score);
-  }
-
- private:
-  std::vector<double> EvalFallback(const double* score) const {
-    // get indices sorted by score, descending order
-    std::vector<data_size_t> sorted_idx(num_data_);
-    std::iota(sorted_idx.begin(), sorted_idx.end(), 0);
-    Common::ParallelSort(sorted_idx.begin(), sorted_idx.end(), [score](data_size_t a, data_size_t b) {return score[a] > score[b]; });
-    // temp sum of positive label
-    double cur_actual_pos = 0.0f;
-    // total sum of positive label
-    double sum_actual_pos = 0.0f;
-    // total sum of predicted positive
-    double sum_pred_pos = 0.0f;
-    // accumulated precision
-    double accum_prec = 1.0f;
-    // accumulated pr-auc
-    double accum = 0.0f;
-    // temp sum of negative label
-    double cur_neg = 0.0f;
-    double threshold = score[sorted_idx[0]];
-    if (weights_ == nullptr) {  // no weights
-      for (data_size_t i = 0; i < num_data_; ++i) {
-        const label_t cur_label = label_[sorted_idx[i]];
-        const double cur_score = score[sorted_idx[i]];
-        // new threshold
-        if (cur_score != threshold) {
-          threshold = cur_score;
-          // accumulate
-          sum_actual_pos += cur_actual_pos;
-          sum_pred_pos += cur_actual_pos + cur_neg;
-          accum_prec = sum_pred_pos > 0.0 ? sum_actual_pos / sum_pred_pos : 0.0;
-          accum += cur_actual_pos * accum_prec;
-          // reset
-          cur_neg = cur_actual_pos = 0.0f;
-        }
-        cur_neg += (cur_label <= 0);
-        cur_actual_pos += (cur_label > 0);
-      }
-    } else {  // has weights
-      for (data_size_t i = 0; i < num_data_; ++i) {
-        const label_t cur_label = label_[sorted_idx[i]];
-        const double cur_score = score[sorted_idx[i]];
-        const label_t cur_weight = weights_[sorted_idx[i]];
-        // new threshold
-        if (cur_score != threshold) {
-          threshold = cur_score;
-          // accumulate
-          sum_actual_pos += cur_actual_pos;
-          sum_pred_pos += cur_actual_pos + cur_neg;
-          accum_prec = sum_pred_pos > 0.0 ? sum_actual_pos / sum_pred_pos : 0.0;
-          accum += cur_actual_pos * accum_prec;
-          // reset
-          cur_neg = cur_actual_pos = 0.0f;
-        }
-        cur_neg += (cur_label <= 0) * cur_weight;
-        cur_actual_pos += (cur_label > 0) * cur_weight;
-      }
-    }
-    sum_actual_pos += cur_actual_pos;
-    sum_pred_pos += cur_actual_pos + cur_neg;
-    accum_prec = sum_pred_pos > 0.0 ? sum_actual_pos / sum_pred_pos : 0.0;
-    accum += cur_actual_pos * accum_prec;
-    double ap = 1.0f;
-    if (sum_actual_pos > 0.0f && sum_actual_pos != sum_weights_) {
-      ap = accum / sum_actual_pos;
-    }
+    const double ap = binary_metric_detail::EvalBinaryRankingMetric<
+        binary_metric_detail::APAccumulator>(
+        score, label_, weights_, num_data_, sum_weights_, weights_order_independent_);
     return std::vector<double>(1, ap);
   }
 
+ private:
   /*! \brief Number of data */
   data_size_t num_data_;
   /*! \brief Pointer of label */
@@ -928,11 +752,6 @@ class AveragePrecisionMetric: public Metric {
   bool weights_order_independent_ = false;
   /*! \brief Name of test set */
   std::vector<std::string> name_;
-  /*! \brief Reusable thread-safe radix sort scratch buffers */
-  mutable std::atomic<bool> unweighted_scratch_in_use_{false};
-  mutable binary_metric_detail::BinaryRankScratch<binary_metric_detail::UnweightedRankEntry> unweighted_scratch_;
-  mutable std::atomic<bool> weighted_scratch_in_use_{false};
-  mutable binary_metric_detail::BinaryRankScratch<binary_metric_detail::WeightedRankEntry> weighted_scratch_;
 };
 
 }  // namespace Falcata

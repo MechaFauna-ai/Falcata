@@ -48,13 +48,15 @@ def test_binary_ranking_metrics_boundary_and_thread_bit_identity(metric, n, weig
 
 @pytest.mark.parametrize("metric", ["auc", "average_precision"])
 @pytest.mark.parametrize("weighted", [False, True])
-def test_binary_ranking_metrics_special_ieee754_values(metric, weighted):
+def test_binary_ranking_metrics_extreme_and_subnormal_scores(metric, weighted):
+    # Note: Dataset init_score sanitizes +/-inf and NaN via Common::AvoidInf;
+    # raw +/-inf and NaN scores are exercised directly in C++ gtests.
     n = 8192
     rng = np.random.default_rng(2026)
     pool = np.array(
         [
-            -np.inf,
-            -np.finfo(np.float64).max,
+            -1e300,
+            -1e100,
             -1.5,
             -np.finfo(np.float64).tiny,
             -np.nextafter(0.0, 1.0),
@@ -63,8 +65,8 @@ def test_binary_ranking_metrics_special_ieee754_values(metric, weighted):
             np.nextafter(0.0, 1.0),
             np.finfo(np.float64).tiny,
             1.5,
-            np.finfo(np.float64).max,
-            np.inf,
+            1e100,
+            1e300,
         ],
         dtype=np.float64,
     )
@@ -123,15 +125,8 @@ def test_binary_ranking_metrics_ties_and_degenerate_labels(metric):
 
 
 @pytest.mark.parametrize("metric", ["auc", "average_precision"])
-def test_binary_ranking_metrics_nan_fallback_and_large_scale(metric):
-    # NaN score fallback matches single-threaded behavior
-    n_nan = 8192
+def test_binary_ranking_metrics_large_scale_and_wide_weights(metric):
     rng = np.random.default_rng(4040)
-    scores_nan = rng.standard_normal(n_nan).astype(np.float64)
-    scores_nan[1234] = np.nan
-    labels_nan = rng.integers(0, 2, size=n_nan).astype(np.float32)
-    val_nan = _eval_metric_from_scores(scores_nan, labels_nan, metric, num_threads=4)
-    assert np.isfinite(val_nan)
 
     # Large N = 500,000 unweighted & weighted bit-identity between 1 and 4 threads
     n_large = 500000
@@ -149,3 +144,15 @@ def test_binary_ranking_metrics_nan_fallback_and_large_scale(metric):
             scores_large, labels_large, metric, weights=w, num_threads=4
         )
         assert float(v1).hex() == float(v4).hex()
+
+    # Wide-range weights trigger exact ParallelSort fallback
+    w_wide = np.where(np.arange(20000) % 3 == 0, 1e-10, 1.0).astype(np.float32)
+    v_wide = _eval_metric_from_scores(
+        scores_large[:20000],
+        labels_large[:20000],
+        metric,
+        weights=w_wide,
+        num_threads=4,
+    )
+    assert np.isfinite(v_wide)
+    assert 0.0 <= v_wide <= 1.0

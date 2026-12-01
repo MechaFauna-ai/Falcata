@@ -188,13 +188,13 @@ void VerifyBothMetricsBitIdentical(
 }
 
 struct ScopedOmpThreads {
-  explicit ScopedOmpThreads(int n) : prev_(OMP_NUM_THREADS()) {
+  explicit ScopedOmpThreads(int n) : prev_default_(FLC_DEFAULT_NUM_THREADS) {
     OMP_SET_NUM_THREADS(n);
   }
   ~ScopedOmpThreads() {
-    OMP_SET_NUM_THREADS(prev_);
+    OMP_SET_NUM_THREADS(prev_default_);
   }
-  int prev_;
+  int prev_default_;
 };
 
 }  // namespace
@@ -338,6 +338,19 @@ TEST(BinaryRankingMetricsRadix, AllPositiveAllNegativeFractionalAndNaNLabels) {
   VerifyBothMetricsBitIdentical(scores, all_neg, nullptr);
   VerifyBothMetricsBitIdentical(scores, fractional, nullptr);
   VerifyBothMetricsBitIdentical(scores, with_nan_label, nullptr);
+
+  // Directly exercise raw NaN labels (bypassing Metadata::SetLabel's AvoidInf sanitization)
+  EXPECT_EQ(Falcata::binary_metric_detail::EncodeBinaryLabelFlags(
+                std::numeric_limits<label_t>::quiet_NaN()),
+            0u);
+  const double raw_nan_auc = Falcata::binary_metric_detail::EvalBinaryRankingMetric<
+      Falcata::binary_metric_detail::AUCAccumulator>(
+      scores.data(), with_nan_label.data(), nullptr, n, static_cast<double>(n), false);
+  const double raw_nan_ap = Falcata::binary_metric_detail::EvalBinaryRankingMetric<
+      Falcata::binary_metric_detail::APAccumulator>(
+      scores.data(), with_nan_label.data(), nullptr, n, static_cast<double>(n), false);
+  ExpectBitIdentical(raw_nan_auc, ReferenceAUC(scores.data(), with_nan_label.data(), nullptr, n));
+  ExpectBitIdentical(raw_nan_ap, ReferenceAP(scores.data(), with_nan_label.data(), nullptr, n));
 }
 
 TEST(BinaryRankingMetricsRadix, WeightedOrderIndependenceAndWideRangeFallback) {
