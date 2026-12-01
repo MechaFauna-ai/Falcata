@@ -14,9 +14,7 @@ def _as_two_target_vector_model(model: str) -> str:
         elif line.startswith("objective="):
             output.append("objective=multi_regression num_class:2")
         elif line.startswith("leaf_value="):
-            values = [
-                float(value) for value in line.removeprefix("leaf_value=").split()
-            ]
+            values = [float(value) for value in line.removeprefix("leaf_value=").split()]
             widened = [item for value in values for item in (value, -1.5 * value)]
             output.append("leaf_value_dim=2")
             output.append("leaf_value=" + " ".join(map(repr, widened)))
@@ -28,7 +26,7 @@ def _as_two_target_vector_model(model: str) -> str:
     payload = rebuilt[tree_start:tree_end]
     starts = [m.start() for m in re.finditer(r"(?m)^Tree=\d+\n", payload)]
     boundaries = starts[1:] + [len(payload)]
-    sizes = [end - start for start, end in zip(starts, boundaries)]
+    sizes = [end - start for start, end in zip(starts, boundaries, strict=True)]
     return re.sub(
         r"(?m)^tree_sizes=.*$",
         "tree_sizes=" + " ".join(map(str, sizes)),
@@ -85,9 +83,7 @@ def _assert_bit_exact(bst, X_full, check_early_stop=True):
     for kwargs in kwargs_list:
         ref = bst.predict(X_csr, **kwargs)
         np.testing.assert_array_equal(bst.predict(X_full, **kwargs), ref)
-        np.testing.assert_array_equal(
-            bst.predict(np.asfortranarray(X_full), **kwargs), ref
-        )
+        np.testing.assert_array_equal(bst.predict(np.asfortranarray(X_full), **kwargs), ref)
         for n in (1, 7):
             np.testing.assert_array_equal(bst.predict(X_full[:n], **kwargs), ref[:n])
 
@@ -103,7 +99,7 @@ def test_flat_forest_categorical_and_linear_parity():
     X_tr = rng.standard_normal((n_train, n_feat)).astype(np.float64)
     X_te = rng.standard_normal((n_test, n_feat)).astype(np.float64)
     signal = 0.5 * X_tr[:, 4] - 0.3 * X_tr[:, 5]
-    for col, card in zip(cat_cols, cards):
+    for col, card in zip(cat_cols, cards, strict=True):
         X_tr[:, col] = rng.integers(0, card, size=n_train)
         X_te[:, col] = rng.integers(0, card, size=n_test)
         w = rng.standard_normal(card)
@@ -269,12 +265,8 @@ def test_flat_forest_categorical_and_linear_parity():
             flc.Dataset(X_tr, signal, categorical_feature=cat_cols),
             num_boost_round=12,
         )
-        bst_cat_vec = flc.Booster(
-            model_str=_as_two_target_vector_model(bst_cat_scalar.model_to_string())
-        )
+        bst_cat_vec = flc.Booster(model_str=_as_two_target_vector_model(bst_cat_scalar.model_to_string()))
         _assert_bit_exact(bst_cat_vec, X_te[:128], check_early_stop=False)
 
-    bst_wide_cat_vec = flc.Booster(
-        model_str=_as_two_target_vector_model(bst_wide_cat.model_to_string())
-    )
+    bst_wide_cat_vec = flc.Booster(model_str=_as_two_target_vector_model(bst_wide_cat.model_to_string()))
     _assert_bit_exact(bst_wide_cat_vec, X_wide_te, check_early_stop=False)
