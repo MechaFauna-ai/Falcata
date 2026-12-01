@@ -420,82 +420,124 @@ double Tree::GetLowerBoundValue() const {
   return lower_bound;
 }
 
-std::string Tree::ToString() const {
-  std::stringstream str_buf;
-  Common::C_stringstream(str_buf);
-
-  using CommonC::ArrayToString;
-
-  str_buf << "num_leaves=" << num_leaves_ << '\n';
-  str_buf << "num_cat=" << num_cat_ << '\n';
-  str_buf << "split_feature="
-    << ArrayToString(split_feature_, num_leaves_ - 1) << '\n';
-  str_buf << "split_gain="
-    << ArrayToString(split_gain_, num_leaves_ - 1) << '\n';
-  str_buf << "threshold="
-    << ArrayToString<true>(threshold_, num_leaves_ - 1) << '\n';
-  str_buf << "decision_type="
-    << ArrayToString(Common::ArrayCast<int8_t, int>(decision_type_), num_leaves_ - 1) << '\n';
-  str_buf << "left_child="
-    << ArrayToString(left_child_, num_leaves_ - 1) << '\n';
-  str_buf << "right_child="
-    << ArrayToString(right_child_, num_leaves_ - 1) << '\n';
-  if (leaf_value_dim_ > 1) {
-    str_buf << "leaf_value_dim=" << leaf_value_dim_ << '\n';
-  }
-  str_buf << "leaf_value="
-    << (leaf_value_dim_ == 1
-            ? ArrayToString<true>(leaf_value_, num_leaves_)
-            : ArrayToString<true>(leaf_values_vec_, num_leaves_ * leaf_value_dim_))
-    << '\n';
-  str_buf << "leaf_weight="
-    << ArrayToString<true>(leaf_weight_, num_leaves_) << '\n';
-  str_buf << "leaf_count="
-    << ArrayToString(leaf_count_, num_leaves_) << '\n';
-  str_buf << "internal_value="
-    << ArrayToString(internal_value_, num_leaves_ - 1) << '\n';
-  str_buf << "internal_weight="
-    << ArrayToString(internal_weight_, num_leaves_ - 1) << '\n';
-  str_buf << "internal_count="
-    << ArrayToString(internal_count_, num_leaves_ - 1) << '\n';
+size_t Tree::EstimateTextSize() const {
+  const size_t n_leaves = num_leaves_ > 0 ? static_cast<size_t>(num_leaves_) : 0;
+  const size_t n_internal = num_leaves_ > 1 ? static_cast<size_t>(num_leaves_ - 1) : 0;
+  const size_t dim = leaf_value_dim_ > 1 ? static_cast<size_t>(leaf_value_dim_) : 1;
+  size_t est = 256;
+  est += n_internal * 68;
+  est += n_leaves * 24;
+  est += n_leaves * dim * 22;
   if (num_cat_ > 0) {
-    str_buf << "cat_boundaries="
-      << ArrayToString(cat_boundaries_, num_cat_ + 1) << '\n';
-    str_buf << "cat_threshold="
-      << ArrayToString(cat_threshold_, cat_threshold_.size()) << '\n';
+    est += static_cast<size_t>(num_cat_ + 1) * 5 + cat_threshold_.size() * 2 + 32;
   }
-  str_buf << "is_linear=" << is_linear_ << '\n';
+  if (is_linear_) {
+    est += n_leaves * 28 + 64;
+    for (size_t i = 0; i < n_leaves && i < leaf_coeff_.size(); ++i) {
+      est += leaf_coeff_[i].size() * 26;
+    }
+  }
+  return est;
+}
+
+void Tree::AppendToString(std::string* out, const std::string* preformatted_shrinkage) const {
+  using CommonC::AppendArrayToString;
+  using CommonC::AppendIntToString;
+
+  const size_t n_leaves = num_leaves_ > 0 ? static_cast<size_t>(num_leaves_) : 0;
+  const size_t n_internal = num_leaves_ > 1 ? static_cast<size_t>(num_leaves_ - 1) : 0;
+
+  out->append("num_leaves=");
+  AppendIntToString(num_leaves_, out);
+  out->append("\nnum_cat=");
+  AppendIntToString(num_cat_, out);
+  out->append("\nsplit_feature=");
+  AppendArrayToString(split_feature_, n_internal, out);
+  out->append("\nsplit_gain=");
+  AppendArrayToString(split_gain_, n_internal, out);
+  out->append("\nthreshold=");
+  AppendArrayToString<true>(threshold_, n_internal, out);
+  out->append("\ndecision_type=");
+  AppendArrayToString(decision_type_, n_internal, out);
+  out->append("\nleft_child=");
+  AppendArrayToString(left_child_, n_internal, out);
+  out->append("\nright_child=");
+  AppendArrayToString(right_child_, n_internal, out);
+  if (leaf_value_dim_ > 1) {
+    out->append("\nleaf_value_dim=");
+    AppendIntToString(leaf_value_dim_, out);
+  }
+  out->append("\nleaf_value=");
+  if (leaf_value_dim_ == 1) {
+    AppendArrayToString<true>(leaf_value_, n_leaves, out);
+  } else {
+    AppendArrayToString<true>(leaf_values_vec_, n_leaves * static_cast<size_t>(leaf_value_dim_), out);
+  }
+  out->append("\nleaf_weight=");
+  AppendArrayToString<true>(leaf_weight_, n_leaves, out);
+  out->append("\nleaf_count=");
+  AppendArrayToString(leaf_count_, n_leaves, out);
+  out->append("\ninternal_value=");
+  AppendArrayToString(internal_value_, n_internal, out);
+  out->append("\ninternal_weight=");
+  AppendArrayToString(internal_weight_, n_internal, out);
+  out->append("\ninternal_count=");
+  AppendArrayToString(internal_count_, n_internal, out);
+  if (num_cat_ > 0) {
+    out->append("\ncat_boundaries=");
+    AppendArrayToString(cat_boundaries_, static_cast<size_t>(num_cat_) + 1, out);
+    out->append("\ncat_threshold=");
+    AppendArrayToString(cat_threshold_, cat_threshold_.size(), out);
+  }
+  out->append(is_linear_ ? "\nis_linear=1\n" : "\nis_linear=0\n");
 
   if (is_linear_) {
-    str_buf << "leaf_const="
-      << ArrayToString<true>(leaf_const_, num_leaves_) << '\n';
-    std::vector<int> num_feat(num_leaves_);
-    for (int i = 0; i < num_leaves_; ++i) {
+    out->append("leaf_const=");
+    AppendArrayToString<true>(leaf_const_, n_leaves, out);
+    out->push_back('\n');
+    std::vector<int> num_feat(n_leaves);
+    for (size_t i = 0; i < n_leaves; ++i) {
       num_feat[i] = static_cast<int>(leaf_coeff_[i].size());
     }
-    str_buf << "num_features="
-      << ArrayToString(num_feat, num_leaves_) << '\n';
-    str_buf << "leaf_features=";
-    for (int i = 0; i < num_leaves_; ++i) {
+    out->append("num_features=");
+    AppendArrayToString(num_feat, n_leaves, out);
+    out->append("\nleaf_features=");
+    for (size_t i = 0; i < n_leaves; ++i) {
       if (num_feat[i] > 0) {
-        str_buf << ArrayToString(leaf_features_[i], leaf_features_[i].size()) << ' ';
+        AppendArrayToString(leaf_features_[i], leaf_features_[i].size(), out);
+        out->push_back(' ');
       }
-      str_buf << ' ';
+      out->push_back(' ');
     }
-    str_buf << '\n';
-    str_buf << "leaf_coeff=";
-    for (int i = 0; i < num_leaves_; ++i) {
+    out->append("\nleaf_coeff=");
+    for (size_t i = 0; i < n_leaves; ++i) {
       if (num_feat[i] > 0) {
-        str_buf << ArrayToString<true>(leaf_coeff_[i], leaf_coeff_[i].size()) << ' ';
+        AppendArrayToString<true>(leaf_coeff_[i], leaf_coeff_[i].size(), out);
+        out->push_back(' ');
       }
-      str_buf << ' ';
+      out->push_back(' ');
     }
-    str_buf << '\n';
+    out->push_back('\n');
   }
-  str_buf << "shrinkage=" << shrinkage_ << '\n';
-  str_buf << '\n';
+  out->append("shrinkage=");
+  if (preformatted_shrinkage != nullptr) {
+    out->append(*preformatted_shrinkage);
+  } else if (shrinkage_ == 1.0) {
+    out->push_back('1');
+  } else {
+    std::stringstream shrink_buf;
+    Common::C_stringstream(shrink_buf);
+    shrink_buf << shrinkage_;
+    out->append(shrink_buf.str());
+  }
+  out->append("\n\n");
+}
 
-  return str_buf.str();
+std::string Tree::ToString() const {
+  std::string out;
+  out.reserve(EstimateTextSize());
+  AppendToString(&out);
+  return out;
 }
 
 std::string Tree::ToJSON() const {
