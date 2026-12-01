@@ -113,7 +113,7 @@ def _assert_parity(
         early_stopping_rounds=early_stopping_rounds,
     )
     assert md5_on == md5_off
-    for s_on, s_off in zip(inner_on, inner_off):
+    for s_on, s_off in zip(inner_on, inner_off, strict=True):
         np.testing.assert_array_equal(s_on, s_off)
     if exact_metrics:
         assert metrics_on == metrics_off

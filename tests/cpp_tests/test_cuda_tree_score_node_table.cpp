@@ -3,19 +3,21 @@
  * Licensed under the MIT License. See LICENSE file in the project root for license information.
  */
 #include <gtest/gtest.h>
-
 #include <Falcata/c_api.h>
-#include <Falcata/cuda/cuda_column_data.hpp>
-#include <Falcata/cuda/cuda_tree.hpp>
 #include <Falcata/dataset.h>
 #include <Falcata/falcata_plan.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
+
+#include <Falcata/cuda/cuda_column_data.hpp>
+#include <Falcata/cuda/cuda_tree.hpp>
 
 namespace {
 
