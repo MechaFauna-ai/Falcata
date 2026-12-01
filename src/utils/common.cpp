@@ -54,18 +54,21 @@ namespace {
 inline bool IsDigit(char c) { return c >= '0' && c <= '9'; }
 
 #if !FALCATA_HAS_FP_TO_CHARS || !FALCATA_HAS_FP_FROM_CHARS
-/*! \brief The decimal point strtod and printf use in the current locale ('.' unless LC_NUMERIC was changed). */
-inline char LocaleDecimalPoint() {
+/*!
+ * \brief The decimal point strtod and printf use in the current locale ("." unless LC_NUMERIC was changed). It can be
+ *        more than one byte, e.g. U+066B in ps_AF.UTF-8.
+ */
+inline std::string LocaleDecimalPoint() {
   const std::lconv* lc = std::localeconv();
-  return (lc != nullptr && lc->decimal_point != nullptr && lc->decimal_point[0] != '\0') ? lc->decimal_point[0] : '.';
+  return (lc != nullptr && lc->decimal_point != nullptr && lc->decimal_point[0] != '\0') ? lc->decimal_point : ".";
 }
 #endif
 
 #if !FALCATA_HAS_FP_FROM_CHARS
 /*! \brief strtod over [first, last), a number in the grammar of ParseNumber, whatever the locale's decimal point. */
 inline bool StrtodToken(const char* first, const char* last, double* out) {
-  const char point = LocaleDecimalPoint();
-  if (point == '.') {
+  const std::string point = LocaleDecimalPoint();
+  if (point == ".") {
     // read the token in place; strtod can read further than the grammar ("0x1p3" is 0 here, 8 to strtod), and then
     // only the copy below gives the right value
     char* end = nullptr;
@@ -75,7 +78,10 @@ inline bool StrtodToken(const char* first, const char* last, double* out) {
     }
   }
   std::string tok(first, last);
-  std::replace(tok.begin(), tok.end(), '.', point);
+  const size_t dot = tok.find('.');  // the grammar allows at most one
+  if (dot != std::string::npos) {
+    tok.replace(dot, 1, point);
+  }
   char* tok_end = nullptr;
   *out = std::strtod(tok.c_str(), &tok_end);
   return tok_end == tok.c_str() + tok.size();
@@ -263,17 +269,24 @@ inline void FormatFloatingToBuf(char* buffer, const size_t buf_len, const char* 
   }
   *result.ptr = '\0';
 #else
-  const int len = std::snprintf(buffer, buf_len, "%.*g", precision, static_cast<double>(value));
-  if (len < 0 || static_cast<size_t>(len) >= buf_len) {
+  // format into a scratch buffer, since a multibyte locale decimal point makes printf's output longer than the result
+  char tmp[64];
+  const int len = std::snprintf(tmp, sizeof(tmp), "%.*g", precision, static_cast<double>(value));
+  if (len < 0 || static_cast<size_t>(len) >= sizeof(tmp)) {
     BufferTooSmall();
   }
-  const char point = LocaleDecimalPoint();
-  if (point != '.') {
-    char* pos = std::strchr(buffer, point);
-    if (pos != nullptr) {
-      *pos = '.';
+  std::string text(tmp, static_cast<size_t>(len));
+  const std::string point = LocaleDecimalPoint();
+  if (point != ".") {
+    const size_t pos = text.find(point);
+    if (pos != std::string::npos) {
+      text.replace(pos, point.size(), ".");
     }
   }
+  if (text.size() >= buf_len) {
+    BufferTooSmall();
+  }
+  std::memcpy(buffer, text.c_str(), text.size() + 1);
 #endif
 }
 
