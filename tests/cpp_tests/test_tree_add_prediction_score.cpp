@@ -38,23 +38,11 @@ class RefTreeEvaluator : public Tree {
 
   void RefAddScore(const Dataset* data, const data_size_t* used_indices,
                    data_size_t num_data, double* score) const {
-    const size_t stride = static_cast<size_t>(data->num_data());
     if (num_leaves_ <= 1) {
-      if (leaf_value_dim_ == 1) {
-        if (leaf_value_[0] != 0.0) {
-          for (data_size_t i = 0; i < num_data; ++i) {
-            const data_size_t row = used_indices ? used_indices[i] : i;
-            score[row] += leaf_value_[0];
-          }
-        }
-      } else {
-        for (int t = 0; t < leaf_value_dim_; ++t) {
-          const double v = leaf_values_vec_[t];
-          if (v == 0.0) continue;
-          for (data_size_t i = 0; i < num_data; ++i) {
-            const data_size_t row = used_indices ? used_indices[i] : i;
-            score[static_cast<size_t>(t) * stride + static_cast<size_t>(row)] += v;
-          }
+      if (leaf_value_[0] != 0.0) {
+        for (data_size_t i = 0; i < num_data; ++i) {
+          const data_size_t row = used_indices ? used_indices[i] : i;
+          score[row] += leaf_value_[0];
         }
       }
       return;
@@ -79,52 +67,8 @@ class RefTreeEvaluator : public Tree {
       while (node >= 0) {
         node = DecisionInner(iters[node]->Get(row), node, default_bins[node], max_bins[node]);
       }
-      const int leaf = ~node;
-      if (leaf_value_dim_ == 1) {
-        score[row] += leaf_value_[leaf];
-      } else {
-        for (int t = 0; t < leaf_value_dim_; ++t) {
-          score[static_cast<size_t>(t) * stride + static_cast<size_t>(row)] +=
-              leaf_values_vec_[static_cast<size_t>(leaf) * static_cast<size_t>(leaf_value_dim_) + t];
-        }
-      }
+      score[row] += leaf_value_[~node];
     }
-  }
-
-  void MakeVectorLeafSplit(int feature, uint32_t thr_bin, MissingType mt, bool default_left,
-                           const std::vector<double>& left_vec,
-                           const std::vector<double>& right_vec) {
-    ASSERT_EQ(static_cast<int>(left_vec.size()), leaf_value_dim_);
-    ASSERT_EQ(static_cast<int>(right_vec.size()), leaf_value_dim_);
-    const int node = num_leaves_ - 1;
-    if (node > 0) {
-      // Split leaf 0 repeatedly to build a deeper vector-leaf tree.
-      const int parent = leaf_parent_[0];
-      if (left_child_[parent] == ~0) {
-        left_child_[parent] = node;
-      } else {
-        right_child_[parent] = node;
-      }
-    }
-    split_feature_inner_[node] = feature;
-    split_feature_[node] = feature;
-    threshold_in_bin_[node] = thr_bin;
-    threshold_[node] = static_cast<double>(thr_bin);
-    decision_type_[node] = 0;
-    SetDecisionType(&decision_type_[node], false, kCategoricalMask);
-    SetDecisionType(&decision_type_[node], default_left, kDefaultLeftMask);
-    SetMissingType(&decision_type_[node], static_cast<int8_t>(mt));
-    left_child_[node] = ~0;
-    right_child_[node] = ~num_leaves_;
-    leaf_parent_[0] = node;
-    leaf_parent_[num_leaves_] = node;
-    for (int t = 0; t < leaf_value_dim_; ++t) {
-      leaf_values_vec_[static_cast<size_t>(0) * leaf_value_dim_ + t] = left_vec[t];
-      leaf_values_vec_[static_cast<size_t>(num_leaves_) * leaf_value_dim_ + t] = right_vec[t];
-    }
-    leaf_value_[0] = left_vec[0];
-    leaf_value_[num_leaves_] = right_vec[0];
-    ++num_leaves_;
   }
 };
 
@@ -358,47 +302,6 @@ TEST(TreeDatasetScore, CategoricalSingleAndMultiWordAndSparseFallbackBitIdentica
                                 -1.0, 1.0, 1, 1, 1.0, 1.0, 1.0f, MissingType::None);
     mixed_tree.Split(1, f2, 2, 2, 0.0, 2.5, -3.5, 1, 1, 1.0, 1.0, 1.0f, MissingType::None, true);
     VerifyTreeAgainstRef(mixed_tree, data, subset);
-  }
-
-  ASSERT_EQ(FLC_DatasetFree(handle), 0);
-}
-
-TEST(TreeDatasetScore, VectorLeafStumpAndSplitBitIdentical) {
-  const data_size_t nrow = 2300;
-  const int ncol = 2;
-  std::vector<double> mat(static_cast<size_t>(nrow) * ncol);
-  for (data_size_t r = 0; r < nrow; ++r) {
-    mat[static_cast<size_t>(r) * ncol + 0] = static_cast<double>(r % 15);
-    mat[static_cast<size_t>(r) * ncol + 1] = static_cast<double>((r * 5) % 100);
-  }
-  std::vector<data_size_t> subset;
-  for (data_size_t r = 0; r < nrow; r += 3) {
-    subset.push_back(r);
-  }
-
-  DatasetHandle handle = CreateMatDataset(
-      mat, nrow, ncol,
-      "max_bin_by_feature=15,255 min_data_in_bin=1 min_data_in_leaf=1 "
-      "feature_pre_filter=false verbosity=-1");
-  const auto* data = static_cast<const Dataset*>(handle);
-
-  // Stump vector-leaf (num_leaves == 1, dim == 3, with one zero target)
-  {
-    RefTreeEvaluator stump(4, false, false, 3);
-    stump.SetLeafOutput(0, 0, 1.25);
-    stump.SetLeafOutput(0, 1, 0.0);
-    stump.SetLeafOutput(0, 2, -2.5);
-    VerifyTreeAgainstRef(stump, data, subset);
-  }
-
-  // Multi-leaf vector-leaf (dim == 3)
-  {
-    RefTreeEvaluator vec_tree(8, false, false, 3);
-    vec_tree.MakeVectorLeafSplit(0, 5, MissingType::None, true,
-                                 {-1.0, 0.25, 3.5}, {2.0, -0.5, 1.25});
-    vec_tree.MakeVectorLeafSplit(1, 40, MissingType::None, false,
-                                 {0.75, 1.5, -2.0}, {-3.25, 0.125, 4.0});
-    VerifyTreeAgainstRef(vec_tree, data, subset);
   }
 
   ASSERT_EQ(FLC_DatasetFree(handle), 0);

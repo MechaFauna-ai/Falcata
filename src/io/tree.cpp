@@ -270,23 +270,12 @@ inline int StepDenseNode(const DenseScoreNode& n, data_size_t row,
 template <DenseBitMode BIT_MODE, DenseNodeKind NODE_KIND, bool USE_INDICES>
 void ScoreDenseRange(const DenseScoreNode* nodes,
                      const double* leaf_value,
-                     const double* leaf_values_vec,
-                     int leaf_value_dim,
-                     size_t score_plane_stride,
                      const uint32_t* cat_thr,
                      const int* cat_bnd,
                      const data_size_t* used_data_indices,
                      data_size_t start,
                      data_size_t end,
                      double* score) {
-  auto add_vec = [score, leaf_values_vec, leaf_value_dim, score_plane_stride](
-                     data_size_t row, int leaf) {
-    const double* vals =
-        leaf_values_vec + static_cast<size_t>(leaf) * static_cast<size_t>(leaf_value_dim);
-    for (int t = 0; t < leaf_value_dim; ++t) {
-      score[static_cast<size_t>(t) * score_plane_stride + static_cast<size_t>(row)] += vals[t];
-    }
-  };
   const DenseScoreNode root = nodes[0];
   data_size_t i = start;
   const data_size_t end4 = (end - start >= 4) ? (end - 3) : start;
@@ -311,17 +300,10 @@ void ScoreDenseRange(const DenseScoreNode* nodes,
       if (n2 >= 0) n2 = StepDenseNode<BIT_MODE, NODE_KIND>(nodes[n2], r2, cat_thr, cat_bnd);
       if (n3 >= 0) n3 = StepDenseNode<BIT_MODE, NODE_KIND>(nodes[n3], r3, cat_thr, cat_bnd);
     }
-    if (leaf_value_dim == 1) {
-      score[r0] += leaf_value[~n0];
-      score[r1] += leaf_value[~n1];
-      score[r2] += leaf_value[~n2];
-      score[r3] += leaf_value[~n3];
-    } else {
-      add_vec(r0, ~n0);
-      add_vec(r1, ~n1);
-      add_vec(r2, ~n2);
-      add_vec(r3, ~n3);
-    }
+    score[r0] += leaf_value[~n0];
+    score[r1] += leaf_value[~n1];
+    score[r2] += leaf_value[~n2];
+    score[r3] += leaf_value[~n3];
   }
   for (; i < end; ++i) {
     const data_size_t r0 = USE_INDICES ? used_data_indices[i] : i;
@@ -329,20 +311,13 @@ void ScoreDenseRange(const DenseScoreNode* nodes,
     while (n0 >= 0) {
       n0 = StepDenseNode<BIT_MODE, NODE_KIND>(nodes[n0], r0, cat_thr, cat_bnd);
     }
-    if (leaf_value_dim == 1) {
-      score[r0] += leaf_value[~n0];
-    } else {
-      add_vec(r0, ~n0);
-    }
+    score[r0] += leaf_value[~n0];
   }
 }
 
 template <DenseBitMode BIT_MODE, DenseNodeKind NODE_KIND, bool USE_INDICES>
 void ScoreDenseParallel(const DenseScoreNode* nodes,
                         const double* leaf_value,
-                        const double* leaf_values_vec,
-                        int leaf_value_dim,
-                        size_t score_plane_stride,
                         const uint32_t* cat_thr,
                         const int* cat_bnd,
                         const data_size_t* used_data_indices,
@@ -352,8 +327,7 @@ void ScoreDenseParallel(const DenseScoreNode* nodes,
   constexpr data_size_t kMinRowsPerThread = 1024;
   if (num_threads <= 1 || num_data < kMinRowsPerThread * 2) {
     ScoreDenseRange<BIT_MODE, NODE_KIND, USE_INDICES>(
-        nodes, leaf_value, leaf_values_vec, leaf_value_dim, score_plane_stride,
-        cat_thr, cat_bnd, used_data_indices, 0, num_data, score);
+        nodes, leaf_value, cat_thr, cat_bnd, used_data_indices, 0, num_data, score);
     return;
   }
   const int64_t num_data_64 = static_cast<int64_t>(num_data);
@@ -369,8 +343,7 @@ void ScoreDenseParallel(const DenseScoreNode* nodes,
       const data_size_t end =
           static_cast<data_size_t>(std::min<int64_t>(num_data_64, start_64 + block_size));
       ScoreDenseRange<BIT_MODE, NODE_KIND, USE_INDICES>(
-          nodes, leaf_value, leaf_values_vec, leaf_value_dim, score_plane_stride,
-          cat_thr, cat_bnd, used_data_indices, start, end, score);
+          nodes, leaf_value, cat_thr, cat_bnd, used_data_indices, start, end, score);
     }
   }
 }
@@ -379,9 +352,6 @@ template <DenseNodeKind NODE_KIND, bool USE_INDICES>
 void DispatchDenseBitMode(DenseBitMode bit_mode,
                           const DenseScoreNode* nodes,
                           const double* leaf_value,
-                          const double* leaf_values_vec,
-                          int leaf_value_dim,
-                          size_t score_plane_stride,
                           const uint32_t* cat_thr,
                           const int* cat_bnd,
                           const data_size_t* used_data_indices,
@@ -390,23 +360,19 @@ void DispatchDenseBitMode(DenseBitMode bit_mode,
   switch (bit_mode) {
     case DenseBitMode::k8Bit:
       ScoreDenseParallel<DenseBitMode::k8Bit, NODE_KIND, USE_INDICES>(
-          nodes, leaf_value, leaf_values_vec, leaf_value_dim, score_plane_stride,
-          cat_thr, cat_bnd, used_data_indices, num_data, score);
+          nodes, leaf_value, cat_thr, cat_bnd, used_data_indices, num_data, score);
       break;
     case DenseBitMode::k4Bit:
       ScoreDenseParallel<DenseBitMode::k4Bit, NODE_KIND, USE_INDICES>(
-          nodes, leaf_value, leaf_values_vec, leaf_value_dim, score_plane_stride,
-          cat_thr, cat_bnd, used_data_indices, num_data, score);
+          nodes, leaf_value, cat_thr, cat_bnd, used_data_indices, num_data, score);
       break;
     case DenseBitMode::k16Bit:
       ScoreDenseParallel<DenseBitMode::k16Bit, NODE_KIND, USE_INDICES>(
-          nodes, leaf_value, leaf_values_vec, leaf_value_dim, score_plane_stride,
-          cat_thr, cat_bnd, used_data_indices, num_data, score);
+          nodes, leaf_value, cat_thr, cat_bnd, used_data_indices, num_data, score);
       break;
     case DenseBitMode::kMixed:
       ScoreDenseParallel<DenseBitMode::kMixed, NODE_KIND, USE_INDICES>(
-          nodes, leaf_value, leaf_values_vec, leaf_value_dim, score_plane_stride,
-          cat_thr, cat_bnd, used_data_indices, num_data, score);
+          nodes, leaf_value, cat_thr, cat_bnd, used_data_indices, num_data, score);
       break;
   }
 }
@@ -416,14 +382,12 @@ bool TryScoreDense(const Dataset* data,
                    data_size_t num_data,
                    double* score,
                    int num_leaves,
-                   int leaf_value_dim,
                    const std::vector<int>& split_feature_inner,
                    const std::vector<uint32_t>& threshold_in_bin,
                    const std::vector<int8_t>& decision_type,
                    const std::vector<int>& left_child,
                    const std::vector<int>& right_child,
                    const std::vector<double>& leaf_value,
-                   const std::vector<double>& leaf_values_vec,
                    const std::vector<uint32_t>& cat_threshold_inner,
                    const std::vector<int>& cat_boundaries_inner) {
   const int num_nodes = num_leaves - 1;
@@ -547,38 +511,30 @@ bool TryScoreDense(const Dataset* data,
   }
 
   const double* leaf_val_ptr = leaf_value.data();
-  const double* leaf_vec_ptr = leaf_value_dim > 1 ? leaf_values_vec.data() : nullptr;
-  const size_t score_plane_stride = static_cast<size_t>(data->num_data());
   const uint32_t* cat_thr = cat_threshold_inner.data();
   const int* cat_bnd = cat_boundaries_inner.data();
 
   if (used_data_indices == nullptr) {
     if (has_cat) {
       ScoreDenseParallel<DenseBitMode::kMixed, DenseNodeKind::kWithCat, false>(
-          nodes, leaf_val_ptr, leaf_vec_ptr, leaf_value_dim, score_plane_stride,
-          cat_thr, cat_bnd, nullptr, num_data, score);
+          nodes, leaf_val_ptr, cat_thr, cat_bnd, nullptr, num_data, score);
     } else if (has_missing) {
       DispatchDenseBitMode<DenseNodeKind::kNumericalWithMissing, false>(
-          bit_mode, nodes, leaf_val_ptr, leaf_vec_ptr, leaf_value_dim, score_plane_stride,
-          cat_thr, cat_bnd, nullptr, num_data, score);
+          bit_mode, nodes, leaf_val_ptr, cat_thr, cat_bnd, nullptr, num_data, score);
     } else {
       DispatchDenseBitMode<DenseNodeKind::kPureNumerical, false>(
-          bit_mode, nodes, leaf_val_ptr, leaf_vec_ptr, leaf_value_dim, score_plane_stride,
-          cat_thr, cat_bnd, nullptr, num_data, score);
+          bit_mode, nodes, leaf_val_ptr, cat_thr, cat_bnd, nullptr, num_data, score);
     }
   } else {
     if (has_cat) {
       ScoreDenseParallel<DenseBitMode::kMixed, DenseNodeKind::kWithCat, true>(
-          nodes, leaf_val_ptr, leaf_vec_ptr, leaf_value_dim, score_plane_stride,
-          cat_thr, cat_bnd, used_data_indices, num_data, score);
+          nodes, leaf_val_ptr, cat_thr, cat_bnd, used_data_indices, num_data, score);
     } else if (has_missing) {
       DispatchDenseBitMode<DenseNodeKind::kNumericalWithMissing, true>(
-          bit_mode, nodes, leaf_val_ptr, leaf_vec_ptr, leaf_value_dim, score_plane_stride,
-          cat_thr, cat_bnd, used_data_indices, num_data, score);
+          bit_mode, nodes, leaf_val_ptr, cat_thr, cat_bnd, used_data_indices, num_data, score);
     } else {
       DispatchDenseBitMode<DenseNodeKind::kPureNumerical, true>(
-          bit_mode, nodes, leaf_val_ptr, leaf_vec_ptr, leaf_value_dim, score_plane_stride,
-          cat_thr, cat_bnd, used_data_indices, num_data, score);
+          bit_mode, nodes, leaf_val_ptr, cat_thr, cat_bnd, used_data_indices, num_data, score);
     }
   }
   return true;
@@ -593,23 +549,13 @@ bool TryScoreDense(const Dataset* data,
     iter[i].reset(data->FeatureIterator((fidx_in_iter)));                     \
     iter[i]->Reset((start_pos));                                              \
   }                                                                           \
-  const size_t score_plane_stride = static_cast<size_t>(data->num_data());    \
   for (data_size_t i = start; i < end; ++i) {                                 \
     int node = 0;                                                             \
     while (node >= 0) {                                                       \
       node = decision_fun(iter[(iter_idx)]->Get((data_idx)), node,            \
                           default_bins[node], max_bins[node]);                \
     }                                                                         \
-    if (leaf_value_dim_ == 1) {                                               \
-      score[(data_idx)] += static_cast<double>(leaf_value_[~node]);           \
-    } else {                                                                  \
-      const double* leaf_vec = leaf_values_vec_.data() +                      \
-          static_cast<size_t>(~node) * static_cast<size_t>(leaf_value_dim_);  \
-      for (int t = 0; t < leaf_value_dim_; ++t) {                             \
-        score[static_cast<size_t>(t) * score_plane_stride +                   \
-              static_cast<size_t>((data_idx))] += leaf_vec[t];                \
-      }                                                                       \
-    }                                                                         \
+    score[(data_idx)] += static_cast<double>(leaf_value_[~node]);             \
   }\
 
 
@@ -654,26 +600,11 @@ void Tree::AddPredictionToScore(const Dataset* data, data_size_t num_data, doubl
     if (num_data <= 0) {
       return;
     }
-    if (leaf_value_dim_ == 1) {
-      if (leaf_value_[0] != 0.0f) {
-        const double val = leaf_value_[0];
+    if (leaf_value_[0] != 0.0f) {
+      const double val = leaf_value_[0];
 #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static, 512) if (num_data >= 1024)
-        for (data_size_t i = 0; i < num_data; ++i) {
-          score[i] += val;
-        }
-      }
-    } else {
-      const size_t stride = static_cast<size_t>(data->num_data());
-      for (int target = 0; target < leaf_value_dim_; ++target) {
-        const double val = leaf_values_vec_[target];
-        if (val == 0.0) {
-          continue;
-        }
-        double* plane = score + static_cast<size_t>(target) * stride;
-#pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static, 512) if (num_data >= 1024)
-        for (data_size_t i = 0; i < num_data; ++i) {
-          plane[i] += val;
-        }
+      for (data_size_t i = 0; i < num_data; ++i) {
+        score[i] += val;
       }
     }
     return;
@@ -686,9 +617,9 @@ void Tree::AddPredictionToScore(const Dataset* data, data_size_t num_data, doubl
     return;
   }
   if (!is_linear_ &&
-      TryScoreDense(data, nullptr, num_data, score, num_leaves_, leaf_value_dim_,
+      TryScoreDense(data, nullptr, num_data, score, num_leaves_,
                     split_feature_inner_, threshold_in_bin_, decision_type_,
-                    left_child_, right_child_, leaf_value_, leaf_values_vec_,
+                    left_child_, right_child_, leaf_value_,
                     cat_threshold_inner_, cat_boundaries_inner_)) {
     return;
   }
@@ -768,26 +699,11 @@ void Tree::AddPredictionToScore(const Dataset* data,
     if (num_data <= 0) {
       return;
     }
-    if (leaf_value_dim_ == 1) {
-      if (leaf_value_[0] != 0.0f) {
-        const double val = leaf_value_[0];
+    if (leaf_value_[0] != 0.0f) {
+      const double val = leaf_value_[0];
 #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static, 512) if (num_data >= 1024)
-        for (data_size_t i = 0; i < num_data; ++i) {
-          score[used_data_indices[i]] += val;
-        }
-      }
-    } else {
-      const size_t stride = static_cast<size_t>(data->num_data());
-      for (int target = 0; target < leaf_value_dim_; ++target) {
-        const double val = leaf_values_vec_[target];
-        if (val == 0.0) {
-          continue;
-        }
-        double* plane = score + static_cast<size_t>(target) * stride;
-#pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static, 512) if (num_data >= 1024)
-        for (data_size_t i = 0; i < num_data; ++i) {
-          plane[used_data_indices[i]] += val;
-        }
+      for (data_size_t i = 0; i < num_data; ++i) {
+        score[used_data_indices[i]] += val;
       }
     }
     return;
@@ -800,9 +716,9 @@ void Tree::AddPredictionToScore(const Dataset* data,
     return;
   }
   if (!is_linear_ &&
-      TryScoreDense(data, used_data_indices, num_data, score, num_leaves_, leaf_value_dim_,
+      TryScoreDense(data, used_data_indices, num_data, score, num_leaves_,
                     split_feature_inner_, threshold_in_bin_, decision_type_,
-                    left_child_, right_child_, leaf_value_, leaf_values_vec_,
+                    left_child_, right_child_, leaf_value_,
                     cat_threshold_inner_, cat_boundaries_inner_)) {
     return;
   }
