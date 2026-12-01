@@ -3,8 +3,7 @@
  * See LICENSE file in the project root for license information.
  */
 #include "cuda_predictor.hpp"
-#include "cuda_predictor_pairwise.cuh"
-#include "cuda_predictor_raw.cuh"
+#include "cuda_predictor_common.cuh"
 
 #ifdef USE_CUDA
 
@@ -452,18 +451,35 @@ void LaunchPredictContribKernel(const DeviceForestView<TThr>& forest, const Devi
   CUDASUCCESS_OR_FATAL(cudaGetLastError());
 }
 
+template <typename TIn, typename TThr>
+void LaunchPredictPairwiseKernel(const DeviceForestView<TThr>& forest, const DeviceRows<TIn>& rows, int tree_begin,
+                                 int num_iteration, int num_tree_per_iteration, const PairwisePlan& plan, double* out,
+                                 double* partials, cudaStream_t stream) {
+  if (rows.num_row == 0) {
+    return;
+  }
+  if (num_iteration == 0) {
+    CUDASUCCESS_OR_FATAL(cudaMemsetAsync(out, 0, sizeof(double) * rows.num_row * num_tree_per_iteration, stream));
+  } else if (forest.has_categorical) {
+    cuda_predictor_detail::LaunchPredictPairwiseByCat<TIn, TThr, true>(
+        forest, rows, tree_begin, num_iteration, num_tree_per_iteration, plan, out, partials, stream);
+  } else {
+    cuda_predictor_detail::LaunchPredictPairwiseByCat<TIn, TThr, false>(
+        forest, rows, tree_begin, num_iteration, num_tree_per_iteration, plan, out, partials, stream);
+  }
+  CUDASUCCESS_OR_FATAL(cudaGetLastError());
+}
+
+template void LaunchPredictPairwiseKernel<float, float>(const DeviceForestView<float>&, const DeviceRows<float>&, int,
+                                                        int, int, const PairwisePlan&, double*, double*,
+                                                        cudaStream_t);
+template void LaunchPredictPairwiseKernel<double, double>(const DeviceForestView<double>&, const DeviceRows<double>&,
+                                                          int, int, int, const PairwisePlan&, double*, double*,
+                                                          cudaStream_t);
 template void LaunchPredictContribKernel<float, float>(const DeviceForestView<float>&, const DeviceRows<float>&, int,
                                                        int, int, int, double*, void*, cudaStream_t);
 template void LaunchPredictContribKernel<double, double>(const DeviceForestView<double>&, const DeviceRows<double>&,
                                                          int, int, int, int, double*, void*, cudaStream_t);
-template void LaunchPredictRawKernel<float, float>(const DeviceForestView<float>&, const DeviceRows<float>&, int, int,
-                                                   int, int, bool, const PredictPlan&, double*, cudaStream_t);
-template void LaunchPredictRawKernel<double, double>(const DeviceForestView<double>&, const DeviceRows<double>&, int,
-                                                     int, int, int, bool, const PredictPlan&, double*, cudaStream_t);
-template void LaunchPredictPairwiseJobs<float>(const PairwiseJob<float>*, int, const PairwiseJob<float>*, bool, bool,
-                                               bool, size_t, cudaStream_t);
-template void LaunchPredictPairwiseJobs<double>(const PairwiseJob<double>*, int, const PairwiseJob<double>*, bool, bool,
-                                                bool, size_t, cudaStream_t);
 template void LaunchPredictLeafKernel<float, float>(const DeviceForestView<float>&, const DeviceRows<float>&, int, int,
                                                     int32_t*, cudaStream_t);
 template void LaunchPredictLeafKernel<double, double>(const DeviceForestView<double>&, const DeviceRows<double>&, int,
