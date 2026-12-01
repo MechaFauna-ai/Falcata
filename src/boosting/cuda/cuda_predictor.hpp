@@ -52,7 +52,7 @@ constexpr uint32_t kNodeFeatureMask = (1u << 28) - 1;
  *        (a global leaf index). A categorical node keeps its index into the bitset ranges in the bits of threshold.
  */
 template <typename T>
-struct PackedNode {
+struct alignas(sizeof(T) == 4 ? 16 : 8) PackedNode {
   T threshold;
   uint32_t feature_flags;
   int32_t left;
@@ -60,7 +60,7 @@ struct PackedNode {
 };
 
 /*!
- * \brief The compact layout the default mode walks (when the model fits it): each tree is a run of slots in
+ * \brief The compact layout raw-score modes walk (when the model fits it): each tree is a run of slots in
  *        breadth-first order (its top levels share the first cache lines), a node's two children in adjacent slots
  *        `offset` slots on (left, then right); a leaf's slot holds its value (a double), so a walk ends with the load
  *        that reaches the leaf. A slot is 8 bytes for float thresholds
@@ -113,6 +113,7 @@ struct DeviceForestView {
   uint32_t feature_mask = 0;                  // (1u << feature_bits) - 1u
   int leaf_dim = 1;
   int max_depth = 0;                          // edges on the longest root-to-leaf path
+  int num_split_features = 0;                 // 1 + max split feature index in packed nodes (0 if all single-leaf)
   bool has_categorical = false;
   bool has_linear = false;
   bool fast_nan_missing = false;              // every numerical split uses MissingType::NaN with non-NaN threshold
@@ -151,8 +152,10 @@ struct PredictPlan {
   enum Kernel { kRow, kTileWs } kernel = kTileWs;
   int ilp = 2;
   int tile_rows = 8;
-  int tile_trees = 64;
+  int tile_trees = 56;
   bool stage_rows = true;   // rows in shared memory (else read from global memory)
+  bool compact = false;     // walk the compact layout when the model has it
+  int stage_cols = 0;       // a staged row covers max(input columns, stage_cols): the model's features
   int block_threads = 256;  // warp 0 sums, the others walk trees
 };
 
@@ -220,12 +223,17 @@ struct ScalarOutputConversion {
 void LaunchConvertOutputKernel(double* out, int64_t num_row, int num_output,
                                const Boosting::OutputConversion& conv, cudaStream_t stream);
 
-/*! \brief launchers (cuda_predictor.cu); out is row-major [num_row][num_output] doubles */
+/*! \brief launchers (cuda_predictor*.cu); out is row-major [num_row][num_output] doubles */
 template <typename TIn, typename TThr>
 void LaunchPredictRawKernel(const DeviceForestView<TThr>& forest, const DeviceRows<TIn>& rows, int tree_begin,
-                            int num_iteration, int num_tree_per_iteration, int num_output, bool vector_leaf,
+                            int num_iteration, int num_tree_per_iteration, int num_output,
                             const PredictPlan& plan, const ScalarOutputConversion& conv, double* out,
                             cudaStream_t stream);
+
+template <typename TIn, typename TThr>
+void LaunchPredictVectorKernel(const DeviceForestView<TThr>& forest, const DeviceRows<TIn>& rows, int tree_begin,
+                               int num_tree, int num_output, int sms, size_t max_shared, double* out,
+                               cudaStream_t stream);
 
 /*!
  * \brief One model's prediction in a batched launch (LaunchPredictPairwiseJobs): the default mode on rows of its own,
@@ -269,10 +277,29 @@ void LaunchPredictPairwiseKernel(const DeviceForestView<TThr>& forest, const Dev
                                  cudaStream_t stream);
 size_t PairwiseSharedBytes(const PairwisePlan& plan, int num_col, size_t input_elem);
 
+/*!
+ * \brief 2D (row_tile, tree_tile) tiling plan for LaunchPredictLeafKernel.
+ *        Each block owns `tile_rows` rows and a contiguous span of `span_trees` trees, processing
+ *        them in chunks of `tile_trees` through a padded shared-memory transpose buffer so global
+ *        int32 stores are coalesced across consecutive trees within each row.
+ */
+struct LeafPlan {
+  int tile_rows = 32;        // power of 2 in {1, 2, 4, 8, 16, 32}
+  int tile_trees = 64;       // multiple of 32 (32 or 64)
+  int span_trees = 64;       // trees handled by one block (multiple of tile_trees)
+  int num_tree_spans = 1;    // gridDim.y
+  int block_threads = 256;   // multiple of 32, >= tile_rows
+  int stage_cols = 0;        // features to stage into shared memory (all split features are < stage_cols)
+  bool stage_rows = true;    // stage rows into shared memory vs read via GlobalRow
+  uint8_t tile_rows_shift = 5;
+  FastDiv32 stage_cols_div;
+};
+
 /*! \brief out is row-major [num_row][num_tree] int32 leaf indices of the trees [tree_begin, tree_begin + num_tree) */
 template <typename TIn, typename TThr>
 void LaunchPredictLeafKernel(const DeviceForestView<TThr>& forest, const DeviceRows<TIn>& rows, int tree_begin,
-                             int num_tree, int32_t* out, cudaStream_t stream);
+                             int num_tree, const LeafPlan& plan, int32_t* out, cudaStream_t stream);
+size_t LeafSharedBytes(const LeafPlan& plan, size_t input_elem);
 
 /*!
  * \brief Feature contributions (TreeSHAP, Tree::PredictContrib) of rows [0, rows.num_row): out is row-major

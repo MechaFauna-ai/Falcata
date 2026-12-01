@@ -345,6 +345,46 @@ def test_device_convert_rf_average_output(objective, extra):
 
 
 @requires_cuda
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+def test_device_convert_rf_vector_leaf_average_output(dtype):
+    """average_output on a vector-leaf model: the CUDA vector kernels have no fused conversion, so the averaging
+    must still run (separate kernel) and match the CPU predictor exactly."""
+    rng = np.random.default_rng(7)
+    X = rng.normal(size=(600, 10))
+    X[rng.random(X.shape) < 0.05] = np.nan
+    Xn = np.nan_to_num(X)
+    Y = np.column_stack([Xn[:, 0] - Xn[:, 1], np.sin(Xn[:, 2]), Xn[:, 3] * Xn[:, 4]])
+    params = {
+        "objective": "multi_regression",
+        "num_class": Y.shape[1],
+        "tree_mode": "vector_leaf",
+        "device_type": "cuda",
+        "num_leaves": 15,
+        "min_data_in_leaf": 5,
+        "learning_rate": 0.3,
+        "seed": 3,
+        "verbose": -1,
+    }
+    summed = lgb.train(params, lgb.Dataset(X, label=Y), num_boost_round=12)
+    text = summed.model_to_string()
+    objective_line = next(line for line in text.splitlines() if line.startswith("objective="))
+    averaged = lgb.Booster(model_str=text.replace(objective_line, objective_line + "\naverage_output", 1))
+    test = np.ascontiguousarray(X[:257].astype(dtype))
+
+    for start, num in ((0, -1), (2, 5), (0, 1)):
+        cpu = averaged.predict(test, device="cpu", start_iteration=start, num_iteration=num)
+        gpu = averaged.predict(test, device="cuda", start_iteration=start, num_iteration=num)
+        gpu_det = averaged.predict(test, device="cuda", deterministic=True, start_iteration=start, num_iteration=num)
+        np.testing.assert_array_equal(gpu, cpu)
+        np.testing.assert_array_equal(gpu_det, cpu)
+        dev_out = _predict_on_device_capi(averaged, test, start_iteration=start, num_iteration=num)
+        np.testing.assert_array_equal(dev_out, gpu)
+        n_iter = (12 - start) if num < 0 else num
+        total = summed.predict(test, device="cuda", start_iteration=start, num_iteration=num)
+        np.testing.assert_allclose(gpu, total / n_iter, rtol=1e-12, atol=1e-12)
+
+
+@requires_cuda
 def test_pairwise_combine_multispans_bit_identical():
     """Multi-span PairwiseCombineKernel and PairwiseJobsCombineKernel (shared-memory stack) are bit-identical."""
     rng = np.random.default_rng(777)

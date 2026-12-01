@@ -54,88 +54,6 @@ __device__ __forceinline__ double GroupSum(const DeviceForestView<TThr>& forest,
   return sum;
 }
 
-// ---- the compact layout (CompactSlot): the walk reads one slot per level, and the slot that reaches a leaf is its value
-
-__device__ __forceinline__ float SlotThreshold(const CompactSlot<float>& s) { return __uint_as_float(s.lo); }
-__device__ __forceinline__ double SlotThreshold(const CompactSlot<double>& s) { return s.value; }
-__device__ __forceinline__ uint32_t SlotRange(const CompactSlot<float>& s) { return s.lo; }
-__device__ __forceinline__ uint32_t SlotRange(const CompactSlot<double>& s) {
-  return static_cast<uint32_t>(__double2loint(s.value));
-}
-__device__ __forceinline__ double SlotValue(const CompactSlot<float>& s) {
-  return __hiloint2double(static_cast<int>(s.meta), static_cast<int>(s.lo));
-}
-__device__ __forceinline__ double SlotValue(const CompactSlot<double>& s) { return s.value; }
-
-__device__ __forceinline__ CompactSlot<float> LoadSlot(const CompactSlot<float>* slots, uint32_t pos) {
-  const uint2 u = __ldg(reinterpret_cast<const uint2*>(slots + pos));
-  CompactSlot<float> s;
-  s.lo = u.x;
-  s.meta = u.y;
-  return s;
-}
-__device__ __forceinline__ CompactSlot<double> LoadSlot(const CompactSlot<double>* slots, uint32_t pos) {
-  const uint4 u = __ldg(reinterpret_cast<const uint4*>(slots + pos));
-  CompactSlot<double> s;
-  s.value = __hiloint2double(static_cast<int>(u.y), static_cast<int>(u.x));
-  s.meta = u.z;
-  s.pad = u.w;
-  return s;
-}
-
-// Tree::NumericalDecision as a direction (x is zero-snapped)
-template <typename TIn, typename TThr>
-__device__ __forceinline__ bool GoesLeft(TIn x, TThr threshold, uint32_t meta, bool fast_nan) {
-  if (fast_nan) {
-    // MissingType::NaN with non-NaN threshold: IEEE unordered/ordered compare handles NaN in one instruction
-    return (meta & kSlotDefaultLeft) ? !(x > threshold) : (x <= threshold);
-  }
-  const int missing = static_cast<int>((meta >> kSlotMissingShift) & 3u);
-  if (isnan(x)) {
-    if (missing == kMissingNaN || missing == kMissingZero) {
-      return (meta & kSlotDefaultLeft) != 0;
-    }
-    x = TIn(0);
-  } else if (missing == kMissingZero && x == TIn(0)) {
-    return (meta & kSlotDefaultLeft) != 0;
-  }
-  return x <= threshold;
-}
-
-// Tree::CategoricalDecision as a direction
-template <typename TThr>
-__device__ __forceinline__ bool CategoryGoesLeft(uint32_t range, double v, const DeviceForestView<TThr>& forest) {
-  if (!(v >= -2147483648.0 && v <= 2147483647.0)) {
-    return false;
-  }
-  const int iv = static_cast<int>(v);
-  if (iv < 0) {
-    return false;
-  }
-  const int64_t word_begin = forest.cat_range[2 * static_cast<int64_t>(range)];
-  const int64_t word_count = forest.cat_range[2 * static_cast<int64_t>(range) + 1];
-  const int64_t word = iv / 32;
-  return word < word_count && ((forest.cat_words[word_begin + word] >> (iv % 32)) & 1u);
-}
-
-// one level from slot `pos` (an internal node): returns the child's slot; *leaf tells whether that child is a leaf
-template <typename TIn, typename TThr, bool HAS_CAT, typename Row>
-__device__ __forceinline__ uint32_t SlotStep(const DeviceForestView<TThr>& forest, const Row& row, uint32_t pos,
-                                             bool* leaf) {
-  const CompactSlot<TThr> s = LoadSlot(forest.slots, pos);
-  const uint32_t meta = s.meta;
-  const uint32_t low = meta & kSlotLowMask;
-  const TIn x = row(low & forest.feature_mask);
-  bool left;
-  if (HAS_CAT && (meta & kSlotCategorical)) {
-    left = CategoryGoesLeft(SlotRange(s), static_cast<double>(x), forest);
-  } else {
-    left = GoesLeft<TIn, TThr>(x, SlotThreshold(s), meta, forest.fast_nan_missing);
-  }
-  *leaf = (meta & (left ? kSlotLeftLeaf : kSlotRightLeaf)) != 0;
-  return pos + (low >> forest.feature_bits) + (left ? 0u : 1u);
-}
-
 // GroupSum on the compact layout: a walk in flight is one slot index (the slot is read at each step)
 template <typename TIn, typename TThr, bool HAS_CAT, int ILP, typename Row>
 __device__ __forceinline__ double SlotGroupSum(const DeviceForestView<TThr>& forest, const Row& row, int tree0,
@@ -179,7 +97,7 @@ __device__ __forceinline__ double SlotGroupSum(const DeviceForestView<TThr>& for
 template <typename TIn, typename TThr, bool HAS_CAT, bool HAS_LINEAR, bool COMPACT, typename Row>
 __device__ __forceinline__ void WalkValues4(const DeviceForestView<TThr>& forest, const Row& row, int tree0,
                                             int stride, int count, double (&v)[4]) {
-  if (COMPACT) {
+  if constexpr (COMPACT) {
     uint32_t pos[4];
     unsigned walking = 0;
     #pragma unroll
@@ -234,10 +152,11 @@ __device__ __forceinline__ void WalkValues4(const DeviceForestView<TThr>& forest
 template <typename TIn, typename TThr, bool HAS_CAT, bool HAS_LINEAR, bool COMPACT, int ILP, typename Row>
 __device__ __forceinline__ double AnyGroupSum(const DeviceForestView<TThr>& forest, const Row& row, int tree0,
                                               int stride, int count) {
-  if (COMPACT) {
+  if constexpr (COMPACT) {
     return SlotGroupSum<TIn, TThr, HAS_CAT, ILP>(forest, row, tree0, stride, count);
+  } else {
+    return GroupSum<TIn, TThr, HAS_CAT, HAS_LINEAR, ILP>(forest, row, tree0, stride, count);
   }
-  return GroupSum<TIn, TThr, HAS_CAT, HAS_LINEAR, ILP>(forest, row, tree0, stride, count);
 }
 
 // one block of the default mode: row tile `tile`, span `span`, output chunk `chunk` of one model's prediction;
@@ -275,7 +194,7 @@ __device__ __forceinline__ void PairwiseBlock(const DeviceForestView<TThr>& fore
   const int x_stride = stage_cols | 1;
   const int64_t row0 = tile * tile_rows;
   const int valid_rows = static_cast<int>(min(static_cast<int64_t>(tile_rows), rows.num_row - row0));
-  if (STAGE) {
+  if constexpr (STAGE) {
     if (rows.col_stride == 1 && num_col >= blockDim.x) {
       for (int rr = 0; rr < tile_rows; ++rr) {
         const int64_t r = row0 + rr;
@@ -341,55 +260,60 @@ __device__ __forceinline__ void PairwiseBlock(const DeviceForestView<TThr>& fore
   for (int w = 0; w < waves; ++w) {
     const int gw0 = g_span + w * WG * TG;
     // 1. one task per (row, output, group); rows vary fastest, so a warp's lanes share trees
-    if (TG == 1 && plan.group_lanes > 1) {
-      // small batches: a group's trees are shared by group_lanes adjacent lanes, each walking its consecutive part;
-      // the in-order sum is chained through the lanes by shuffles, so it is the same sum
-      const int GL = plan.group_lanes;
-      const int gl_shift = plan.gl_shift;
-      const int gl_mask = GL - 1;
-      const int per_lane = kPairwiseGroupIterations >> gl_shift;
-      const int lane_tasks = tasks << gl_shift;
-      const int rounded_lanes = (lane_tasks + 31) & ~31;
-      for (int base = threadIdx.x - lane; base < rounded_lanes; base += blockDim.x) {
-        const int t = base + lane;
-        const int j = t & gl_mask;
-        const int task = t >> gl_shift;
-        const int r = task & tile_rows_mask;
-        const int rest = task >> tile_rows_shift;
-        const int gw = kb == 1 ? rest : FastDiv(rest, kb_div);
-        const int kk = kb == 1 ? 0 : rest - gw * kb;
-        const int g = gw0 + gw;
-        double v[4];
-        int count = 0;
-        if (t < lane_tasks && r < valid_rows && g < num_groups) {
-          const int it0 = g * kPairwiseGroupIterations + j * per_lane;
-          count = max(0, min(per_lane, num_iteration - it0));
-          const int tree0 = tree_begin + it0 * K + k0 + kk;
-          if (STAGE) {
-            const StagedRow<TIn> row{xs + static_cast<int64_t>(r) * x_stride};
-            WalkValues4<TIn, TThr, HAS_CAT, HAS_LINEAR, COMPACT>(forest, row, tree0, K, count, v);
-          } else {
-            const GlobalRow<TIn> row{rows.data + (row0 + r) * rows.row_stride, num_col, rows.col_stride};
-            WalkValues4<TIn, TThr, HAS_CAT, HAS_LINEAR, COMPACT>(forest, row, tree0, K, count, v);
-          }
-        }
-        double acc = 0.0;
-        for (int l = 0; l < GL; ++l) {
-          if (j == l) {
-            #pragma unroll
-            for (int u = 0; u < 4; ++u) {
-              if (u < count) {
-                acc = __dadd_rn(acc, v[u]);
-              }
+    bool handled = false;
+    if constexpr (TG == 1) {
+      if (plan.group_lanes > 1) {
+        handled = true;
+        // small batches: a group's trees are shared by group_lanes adjacent lanes, each walking its consecutive part;
+        // the in-order sum is chained through the lanes by shuffles, so it is the same sum
+        const int GL = plan.group_lanes;
+        const int gl_shift = plan.gl_shift;
+        const int gl_mask = GL - 1;
+        const int per_lane = kPairwiseGroupIterations >> gl_shift;
+        const int lane_tasks = tasks << gl_shift;
+        const int rounded_lanes = (lane_tasks + 31) & ~31;
+        for (int base = threadIdx.x - lane; base < rounded_lanes; base += blockDim.x) {
+          const int t = base + lane;
+          const int j = t & gl_mask;
+          const int task = t >> gl_shift;
+          const int r = task & tile_rows_mask;
+          const int rest = task >> tile_rows_shift;
+          const int gw = kb == 1 ? rest : FastDiv(rest, kb_div);
+          const int kk = kb == 1 ? 0 : rest - gw * kb;
+          const int g = gw0 + gw;
+          double v[4];
+          int count = 0;
+          if (t < lane_tasks && r < valid_rows && g < num_groups) {
+            const int it0 = g * kPairwiseGroupIterations + j * per_lane;
+            count = max(0, min(per_lane, num_iteration - it0));
+            const int tree0 = tree_begin + it0 * K + k0 + kk;
+            if constexpr (STAGE) {
+              const StagedRow<TIn> row{xs + static_cast<int64_t>(r) * x_stride};
+              WalkValues4<TIn, TThr, HAS_CAT, HAS_LINEAR, COMPACT>(forest, row, tree0, K, count, v);
+            } else {
+              const GlobalRow<TIn> row{rows.data + (row0 + r) * rows.row_stride, num_col, rows.col_stride};
+              WalkValues4<TIn, TThr, HAS_CAT, HAS_LINEAR, COMPACT>(forest, row, tree0, K, count, v);
             }
           }
-          acc = __shfl_sync(0xffffffffu, acc, (lane & ~gl_mask) + l);
-        }
-        if (t < lane_tasks && j == 0) {
-          part[gw * part_stride + r + (kk << tile_rows_shift)] = acc;
+          double acc = 0.0;
+          for (int l = 0; l < GL; ++l) {
+            if (j == l) {
+              #pragma unroll
+              for (int u = 0; u < 4; ++u) {
+                if (u < count) {
+                  acc = __dadd_rn(acc, v[u]);
+                }
+              }
+            }
+            acc = __shfl_sync(0xffffffffu, acc, (lane & ~gl_mask) + l);
+          }
+          if (t < lane_tasks && j == 0) {
+            part[gw * part_stride + r + (kk << tile_rows_shift)] = acc;
+          }
         }
       }
-    } else {
+    }
+    if (!handled) {
       for (int t = threadIdx.x; t < tasks; t += blockDim.x) {
         const int r = t & tile_rows_mask;
         const int rest = t >> tile_rows_shift;
@@ -406,7 +330,7 @@ __device__ __forceinline__ void PairwiseBlock(const DeviceForestView<TThr>& fore
             const int it0 = g * kPairwiseGroupIterations;
             const int count = min(kPairwiseGroupIterations, num_iteration - it0);
             const int tree0 = tree_begin + it0 * K + k0 + kk;
-            if (STAGE) {
+            if constexpr (STAGE) {
               const StagedRow<TIn> row{xs + static_cast<int64_t>(r) * x_stride};
               p = AnyGroupSum<TIn, TThr, HAS_CAT, HAS_LINEAR, COMPACT, ILP>(forest, row, tree0, K, count);
             } else {
@@ -415,20 +339,22 @@ __device__ __forceinline__ void PairwiseBlock(const DeviceForestView<TThr>& fore
             }
           }
           x = p;
-          if (q & 1) {
-            x = __dadd_rn(l0, x);
-            if (q & 2) {
-              x = __dadd_rn(l1, x);
-              if (q & 4) {
-                x = __dadd_rn(l2, x);
+          if constexpr (TG > 1) {
+            if (q & 1) {
+              x = __dadd_rn(l0, x);
+              if (q & 2) {
+                x = __dadd_rn(l1, x);
+                if (q & 4) {
+                  x = __dadd_rn(l2, x);
+                } else {
+                  l2 = x;
+                }
               } else {
-                l2 = x;
+                l1 = x;
               }
             } else {
-              l1 = x;
+              l0 = x;
             }
-          } else {
-            l0 = x;
           }
         }
         part[gw * part_stride + r + (kk << tile_rows_shift)] = x;
@@ -608,12 +534,12 @@ static void LaunchPairwiseStage(const DeviceForestView<TThr>& forest, const Devi
                          const ScalarOutputConversion& conv, double* out, double* partials, cudaStream_t stream) {
   if (plan.stage_rows) {
     LaunchPairwiseIlp<TIn, TThr, HAS_CAT, HAS_LINEAR, COMPACT, true>(forest, rows, tree_begin, num_iteration,
-                                                                     num_tree_per_iteration, plan, conv, out, partials,
-                                                                     stream);
+                                                                     num_tree_per_iteration, plan, conv, out,
+                                                                     partials, stream);
   } else {
     LaunchPairwiseIlp<TIn, TThr, HAS_CAT, HAS_LINEAR, COMPACT, false>(forest, rows, tree_begin, num_iteration,
-                                                                      num_tree_per_iteration, plan, conv, out, partials,
-                                                                      stream);
+                                                                      num_tree_per_iteration, plan, conv, out,
+                                                                      partials, stream);
   }
 }
 
@@ -622,50 +548,34 @@ template <typename TIn, typename TThr, bool HAS_CAT, bool HAS_LINEAR>
 static void LaunchPairwise(const DeviceForestView<TThr>& forest, const DeviceRows<TIn>& rows, int tree_begin,
                     int num_iteration, int num_tree_per_iteration, const PairwisePlan& plan,
                     const ScalarOutputConversion& conv, double* out, double* partials, cudaStream_t stream) {
-  if (!HAS_LINEAR && plan.compact && forest.slots != nullptr) {
-    LaunchPairwiseStage<TIn, TThr, HAS_CAT, false, true>(forest, rows, tree_begin, num_iteration,
-                                                         num_tree_per_iteration, plan, conv, out, partials, stream);
+  if constexpr (!HAS_LINEAR) {
+    if (plan.compact && forest.slots != nullptr) {
+      LaunchPairwiseStage<TIn, TThr, HAS_CAT, false, true>(forest, rows, tree_begin, num_iteration,
+                                                           num_tree_per_iteration, plan, conv, out, partials,
+                                                           stream);
+      return;
+    }
+  }
+  LaunchPairwiseStage<TIn, TThr, HAS_CAT, HAS_LINEAR, false>(forest, rows, tree_begin, num_iteration,
+                                                             num_tree_per_iteration, plan, conv, out, partials,
+                                                             stream);
+}
+
+template <typename TIn, typename TThr, bool HAS_CAT>
+void LaunchPredictPairwiseByCat(const DeviceForestView<TThr>& forest, const DeviceRows<TIn>& rows, int tree_begin,
+                                int num_iteration, int num_tree_per_iteration, const PairwisePlan& plan,
+                                const ScalarOutputConversion& conv, double* out, double* partials,
+                                cudaStream_t stream) {
+  if (forest.has_linear) {
+    LaunchPairwise<TIn, TThr, HAS_CAT, true>(forest, rows, tree_begin, num_iteration, num_tree_per_iteration, plan,
+                                             conv, out, partials, stream);
   } else {
-    LaunchPairwiseStage<TIn, TThr, HAS_CAT, HAS_LINEAR, false>(forest, rows, tree_begin, num_iteration,
-                                                               num_tree_per_iteration, plan, conv, out, partials,
-                                                               stream);
+    LaunchPairwise<TIn, TThr, HAS_CAT, false>(forest, rows, tree_begin, num_iteration, num_tree_per_iteration, plan,
+                                              conv, out, partials, stream);
   }
 }
 
 }  // namespace cuda_predictor_detail
-
-template <typename TIn, typename TThr>
-void LaunchPredictPairwiseKernel(const DeviceForestView<TThr>& forest, const DeviceRows<TIn>& rows, int tree_begin,
-                                 int num_iteration, int num_tree_per_iteration, const PairwisePlan& plan,
-                                 const ScalarOutputConversion& conv, double* out, double* partials,
-                                 cudaStream_t stream) {
-  using cuda_predictor_detail::LaunchPairwise;
-  if (rows.num_row == 0) {
-    return;
-  }
-  if (num_iteration == 0) {
-    const int64_t n = rows.num_row * num_tree_per_iteration;
-    CUDASUCCESS_OR_FATAL(cudaMemsetAsync(out, 0, sizeof(double) * n, stream));
-    LaunchScalarConvertKernel(out, n, conv, stream);
-  } else if (forest.has_categorical) {
-    if (forest.has_linear) {
-      LaunchPairwise<TIn, TThr, true, true>(forest, rows, tree_begin, num_iteration, num_tree_per_iteration, plan, conv,
-                                            out, partials, stream);
-    } else {
-      LaunchPairwise<TIn, TThr, true, false>(forest, rows, tree_begin, num_iteration, num_tree_per_iteration, plan,
-                                             conv, out, partials, stream);
-    }
-  } else {
-    if (forest.has_linear) {
-      LaunchPairwise<TIn, TThr, false, true>(forest, rows, tree_begin, num_iteration, num_tree_per_iteration, plan,
-                                             conv, out, partials, stream);
-    } else {
-      LaunchPairwise<TIn, TThr, false, false>(forest, rows, tree_begin, num_iteration, num_tree_per_iteration, plan,
-                                              conv, out, partials, stream);
-    }
-  }
-  CUDASUCCESS_OR_FATAL(cudaGetLastError());
-}
 
 template <typename T>
 void LaunchPredictPairwiseJobs(const PairwiseJob<T>* jobs, int num_jobs, const PairwiseJob<T>* device_jobs,
