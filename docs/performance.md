@@ -2485,13 +2485,14 @@ launch, 10 per round).
 
 **`dense_wide_hist`** (default on): under quantized training, on dense row data whose widest column has more than 16
 bins (not 4-bit packable), when the standard division gives more than one partition, the columns are divided again
-against a 2x table (12288 bins; 48 KB static shared, the portable static limit) with at most 504 columns per partition
-(see below for the row-lane rule) (one column per construct thread); if that gives fewer partitions it is kept and
-`CUDARowData::quant_hist_slots()` reports 2 x `shared_hist_size()`; otherwise the standard division and table. Every
-quantized dense launch (the per-leaf and the batched kernels, row data and compact view, raw 8-bit and the 4-bit codecs,
-the small-leaf kernels are table-free) is instantiated for `quant_hist_slots()` through one generic lambda per launch
-site (one body, two instantiations: 56 registers, no spills, 49 KB vs 25 KB static shared; 504-thread blocks stay at 2
-per SM on a 128 KB SM). The non-quantized branches CHECK the table is not wide (the gate requires quantized training).
+against a 2x table (12288 bins; 48 KB dynamic shared, the portable default limit requiring no opt-in attribute) with at
+most 504 columns per partition (see below for the row-lane rule) (one column per construct thread); if that gives fewer
+partitions it is kept and `CUDARowData::quant_hist_slots()` reports 2 x `shared_hist_size()`; otherwise the standard
+division and table. Every quantized dense launch (the per-leaf and the batched kernels, row data and compact view, raw
+8-bit and the 4-bit codecs; the small-leaf kernels are table-free) passes `(quant_hist_slots() / 2) * sizeof(int32_t)`
+dynamic shared memory bytes at launch (one instantiation per codec/bin-type: 56 registers, no spills; 504-thread blocks
+stay at 2 per SM on a 128 KB SM). The non-quantized branches CHECK the table is not wide (the gate requires quantized
+training).
 (The search build also made the since-removed construct JIT decline a wide table; that code went with #110.) The
 histogram's global layout (`column_hist_offsets_full`), the bins and the wrapping integer sums are unchanged:
 bit-identical.

@@ -16,8 +16,16 @@ template void CUDAHistogramConstructor::LaunchConstructHistogramBatchedKernelInn
 template void CUDAHistogramConstructor::LaunchConstructHistogramBatchedKernelInner0<float, SP_SHARED_HIST_SIZE, uint8_t, false>(const CUDAHybridPairDescriptor*, const int, const data_size_t, const data_size_t*);
 template void CUDAHistogramConstructor::LaunchConstructHistogramBatchedKernelInner0<nq_fixed_t, DP_SHARED_HIST_SIZE, uint8_t, true>(const CUDAHybridPairDescriptor*, const int, const data_size_t, const data_size_t*);
 template void CUDAHistogramConstructor::LaunchConstructHistogramBatchedKernelInner0<nq_fixed_t, DP_SHARED_HIST_SIZE, uint8_t, false>(const CUDAHybridPairDescriptor*, const int, const data_size_t, const data_size_t*);
-template void CUDAHistogramConstructor::LaunchConstructHistogramBatchedKernelInner0<nq_fixed_t, SP_SHARED_HIST_SIZE, uint8_t, true>(const CUDAHybridPairDescriptor*, const int, const data_size_t, const data_size_t*);
-template void CUDAHistogramConstructor::LaunchConstructHistogramBatchedKernelInner0<nq_fixed_t, SP_SHARED_HIST_SIZE, uint8_t, false>(const CUDAHybridPairDescriptor*, const int, const data_size_t, const data_size_t*);
+
+size_t NonquantFixedStaticSharedBytes() {
+  cudaFuncAttributes attrs;
+  CUDASUCCESS_OR_FATAL(cudaFuncGetAttributes(&attrs,
+    CUDAConstructHistogramDenseBatchedKernel<uint8_t, nq_fixed_t, DP_SHARED_HIST_SIZE, false, false, true, false>));
+  cudaFuncAttributes attrs_prescale;
+  CUDASUCCESS_OR_FATAL(cudaFuncGetAttributes(&attrs_prescale,
+    CUDAConstructHistogramDenseBatchedKernel<uint8_t, nq_fixed_t, DP_SHARED_HIST_SIZE, false, false, false, true>));
+  return std::max(attrs.sharedSizeBytes, attrs_prescale.sharedSizeBytes);
+}
 
 }  // namespace Falcata
 

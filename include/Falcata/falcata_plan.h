@@ -1000,10 +1000,10 @@ struct FalcataPlan {
   // the quantized dense construct kernels' packed int32 shared histogram holds shared_hist_size/2 bins (6144 =
   // 24 KB), so 8-bit data whose bins exceed it is split into partitions, every partition gathering every row's
   // index, gradient and bytes again and the trailing partition's blocks running a few lanes. With this key the
-  // partitions are divided against a 2x table (12288 bins, 48 KB static: the portable static limit) when, under
-  // quantized training on dense row data whose widest column has > 16 bins (not 4-bit packable), that gives fewer
-  // partitions whose construct block keeps >= 2 row lanes and no fewer threads than the standard division's; the
-  // quantized dense kernels are then instantiated with the 2x table.
+  // partitions are divided against a 2x table (12288 bins, 48 KB: the portable default dynamic shared-memory limit)
+  // when, under quantized training on dense row data whose widest column has > 16 bins (not 4-bit packable), that gives
+  // fewer partitions whose construct block keeps >= 2 row lanes and no fewer threads than the standard division's; the
+  // quantized dense kernels size their dynamic shared table to quant_hist_slots() at launch.
   // Otherwise the standard table and partitions. The histogram's layout, bins and integer sums are the same:
   // bit-identical.
   bool dense_wide_hist = true;      // key: dense_wide_hist
@@ -1011,7 +1011,7 @@ struct FalcataPlan {
   // per block (and 8x = 192 KB, 49152 bins where opt-in >= 196 KB), with 2 * 504 threads/block so 1 block/SM keeps
   // full warp occupancy while reducing partition count on wide multi-partition data (>= 4 resulting partitions,
   // avoiding SM-parallelism and L1 regressions on narrow few-partition shapes like Year). Off restores the 48 KB
-  // static cap. Bit-identical.
+  // default cap. Bit-identical.
   bool dense_wide_hist_96k = true;  // key: dense_wide_hist_96k
   // quantized two-sync level prefix: K = min(floor(log2(num_leaves)), max_depth - 1, 10), with no depth cap when
   // max_depth is unlimited. Only eligible depth-limited host flows use this prefix (where device_tree's depth bound
