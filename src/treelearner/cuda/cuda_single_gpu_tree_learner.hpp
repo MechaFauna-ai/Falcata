@@ -80,11 +80,11 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
     const score_t* grad_min_blocks, const score_t* grad_max_blocks,
     const score_t* hess_min_blocks, const score_t* hess_max_blocks,
     const score_t* for_gradients, const score_t* for_hessians,
-    data_size_t num_data, int num_blocks) override {
+    data_size_t num_data, int num_blocks, int plane) override {
     if (cuda_gradient_discretizer_ != nullptr) {
       cuda_gradient_discretizer_->SetPrecomputedBlockMinMax(
         grad_min_blocks, grad_max_blocks, hess_min_blocks, hess_max_blocks,
-        for_gradients, for_hessians, num_data, num_blocks);
+        for_gradients, for_hessians, num_data, num_blocks, plane);
     }
   }
 
