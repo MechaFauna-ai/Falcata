@@ -22,32 +22,28 @@
 
 namespace {
 
+using Falcata::CUDAVector;
 using Falcata::data_size_t;
 using Falcata::label_t;
 using Falcata::score_t;
 
-__global__ void CompareFastPhiAgainstPowKernel(const label_t* labels, const double* rands,
-                                               int n, uint64_t* ref_bits, uint64_t* fast_bits) {
-  const int i = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
-  if (i >= n) {
+// Exhaustively compares Falcata::CUDAPhi(l, g) against device pow(2.0, double(l)) - g
+// across all 32,768 possible 15-bit uniform outputs of CUDARandom::FloatFromState for each label.
+__global__ void VerifyCUDAPhiExhaustiveKernel(const label_t* labels, int num_labels,
+                                              int* mismatch_count) {
+  constexpr int kNumUniforms = 32768;
+  const int label_idx = static_cast<int>(blockIdx.y);
+  const int g_idx = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+  if (label_idx >= num_labels || g_idx >= kNumUniforms) {
     return;
   }
-  const label_t l = labels[i];
-  const double g = rands[i];
+  const label_t l = labels[label_idx];
+  const double g = static_cast<double>(static_cast<float>(g_idx) / 32768.0f);
   const double ref = pow(2.0, static_cast<double>(l)) - g;
-  double fast = 0.0;
-  if (l >= static_cast<label_t>(0) && l <= static_cast<label_t>(10)) {
-    const unsigned int k = static_cast<unsigned int>(l);
-    if (static_cast<label_t>(k) == l) {
-      fast = static_cast<double>(1u << k) - g;
-    } else {
-      fast = pow(2.0, static_cast<double>(l)) - g;
-    }
-  } else {
-    fast = pow(2.0, static_cast<double>(l)) - g;
+  const double fast = Falcata::CUDAPhi(l, g);
+  if (__double_as_longlong(ref) != __double_as_longlong(fast)) {
+    atomicAdd(mismatch_count, 1);
   }
-  ref_bits[i] = static_cast<uint64_t>(__double_as_longlong(ref));
-  fast_bits[i] = static_cast<uint64_t>(__double_as_longlong(fast));
 }
 
 uint32_t FloatBits(const float v) {
@@ -78,34 +74,27 @@ void RunCUDARankXENDCGRounds(const std::vector<data_size_t>& query_sizes,
   Falcata::CUDARankXENDCG objective(config);
   objective.Init(metadata, n);
 
-  double* d_scores = nullptr;
-  score_t* d_g = nullptr;
-  score_t* d_h = nullptr;
-  ASSERT_EQ(cudaMalloc(&d_scores, static_cast<size_t>(n) * sizeof(double)), cudaSuccess);
-  ASSERT_EQ(cudaMalloc(&d_g, static_cast<size_t>(n) * sizeof(score_t)), cudaSuccess);
-  ASSERT_EQ(cudaMalloc(&d_h, static_cast<size_t>(n) * sizeof(score_t)), cudaSuccess);
+  CUDAVector<double> d_scores(static_cast<size_t>(n));
+  CUDAVector<score_t> d_g(static_cast<size_t>(n));
+  CUDAVector<score_t> d_h(static_cast<size_t>(n));
 
   out_grads->resize(round_scores.size());
   out_hess->resize(round_scores.size());
   for (size_t r = 0; r < round_scores.size(); ++r) {
-    ASSERT_EQ(cudaMemcpy(d_scores, round_scores[r].data(),
+    ASSERT_EQ(cudaMemcpy(d_scores.RawData(), round_scores[r].data(),
                          static_cast<size_t>(n) * sizeof(double), cudaMemcpyHostToDevice),
               cudaSuccess);
-    objective.GetGradients(d_scores, d_g, d_h);
+    objective.GetGradients(d_scores.RawData(), d_g.RawData(), d_h.RawData());
     ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
     (*out_grads)[r].resize(n);
     (*out_hess)[r].resize(n);
-    ASSERT_EQ(cudaMemcpy((*out_grads)[r].data(), d_g,
+    ASSERT_EQ(cudaMemcpy((*out_grads)[r].data(), d_g.RawData(),
                          static_cast<size_t>(n) * sizeof(score_t), cudaMemcpyDeviceToHost),
               cudaSuccess);
-    ASSERT_EQ(cudaMemcpy((*out_hess)[r].data(), d_h,
+    ASSERT_EQ(cudaMemcpy((*out_hess)[r].data(), d_h.RawData(),
                          static_cast<size_t>(n) * sizeof(score_t), cudaMemcpyDeviceToHost),
               cudaSuccess);
   }
-
-  cudaFree(d_scores);
-  cudaFree(d_g);
-  cudaFree(d_h);
 }
 
 void RunCPURankXENDCGRounds(const std::vector<data_size_t>& query_sizes,
@@ -156,9 +145,9 @@ void VerifyMultiRoundParity(const std::vector<data_size_t>& query_sizes, uint32_
   }
 
   std::vector<std::vector<score_t>> cuda_g1, cuda_h1, cuda_g2, cuda_h2, cpu_g, cpu_h;
-  RunCUDARankXENDCGRounds(query_sizes, labels, round_scores, &cuda_g1, &cuda_h1);
-  RunCUDARankXENDCGRounds(query_sizes, labels, round_scores, &cuda_g2, &cuda_h2);
-  RunCPURankXENDCGRounds(query_sizes, labels, round_scores, &cpu_g, &cpu_h);
+  ASSERT_NO_FATAL_FAILURE(RunCUDARankXENDCGRounds(query_sizes, labels, round_scores, &cuda_g1, &cuda_h1));
+  ASSERT_NO_FATAL_FAILURE(RunCUDARankXENDCGRounds(query_sizes, labels, round_scores, &cuda_g2, &cuda_h2));
+  ASSERT_NO_FATAL_FAILURE(RunCPURankXENDCGRounds(query_sizes, labels, round_scores, &cpu_g, &cpu_h));
 
   for (int r = 0; r < rounds; ++r) {
     for (data_size_t i = 0; i < n; ++i) {
@@ -177,64 +166,44 @@ void VerifyMultiRoundParity(const std::vector<data_size_t>& query_sizes, uint32_
 
 }  // namespace
 
-TEST(CUDARankXENDCGParity, FastPhiBitIdenticalToDevicePow) {
+TEST(CUDARankXENDCGParity, FastPhiExhaustiveBitIdenticalToDevicePow) {
   std::vector<label_t> labels;
-  // Every integer 0..30 plus -0.0, negative, fractional, and >30 fallback values
+  // Every integer 0..30 (covering fast path 0..10 and fallback 11..30 including 11, 21, 29)
   for (int k = 0; k <= 30; ++k) {
     labels.push_back(static_cast<label_t>(k));
   }
-  const label_t extras[] = {-0.0f, -1.0f, -2.5f, 0.25f, 0.5f, 1.75f, 15.5f, 29.999f, 31.0f, 35.0f, 50.5f};
+  const label_t extras[] = {-0.0f, -1.0f, -2.5f, 0.25f, 0.5f, 1.75f, 9.5f, 10.5f, 31.0f, 35.0f, 50.5f};
   for (label_t v : extras) {
     labels.push_back(v);
   }
-  const int n = static_cast<int>(labels.size());
-  std::vector<double> rands(n);
-  uint32_t state = 42u;
-  for (int i = 0; i < n; ++i) {
-    state = Falcata::CUDARandom::AdvanceState(state, 1u);
-    rands[i] = static_cast<double>(Falcata::CUDARandom::FloatFromState(state));
-  }
+  const int num_labels = static_cast<int>(labels.size());
+  CUDAVector<label_t> d_labels;
+  d_labels.InitFromHostVector(labels);
+  CUDAVector<int> d_mismatches(1);
+  d_mismatches.SetValue(0);
 
-  label_t* d_labels = nullptr;
-  double* d_rands = nullptr;
-  uint64_t* d_ref = nullptr;
-  uint64_t* d_fast = nullptr;
-  ASSERT_EQ(cudaMalloc(&d_labels, n * sizeof(label_t)), cudaSuccess);
-  ASSERT_EQ(cudaMalloc(&d_rands, n * sizeof(double)), cudaSuccess);
-  ASSERT_EQ(cudaMalloc(&d_ref, n * sizeof(uint64_t)), cudaSuccess);
-  ASSERT_EQ(cudaMalloc(&d_fast, n * sizeof(uint64_t)), cudaSuccess);
-  ASSERT_EQ(cudaMemcpy(d_labels, labels.data(), n * sizeof(label_t), cudaMemcpyHostToDevice), cudaSuccess);
-  ASSERT_EQ(cudaMemcpy(d_rands, rands.data(), n * sizeof(double), cudaMemcpyHostToDevice), cudaSuccess);
-
-  CompareFastPhiAgainstPowKernel<<<1, 128>>>(d_labels, d_rands, n, d_ref, d_fast);
+  const dim3 grid(32768 / 256, static_cast<unsigned int>(num_labels));
+  VerifyCUDAPhiExhaustiveKernel<<<grid, 256>>>(d_labels.RawData(), num_labels, d_mismatches.RawData());
   ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
 
-  std::vector<uint64_t> ref_bits(n), fast_bits(n);
-  ASSERT_EQ(cudaMemcpy(ref_bits.data(), d_ref, n * sizeof(uint64_t), cudaMemcpyDeviceToHost), cudaSuccess);
-  ASSERT_EQ(cudaMemcpy(fast_bits.data(), d_fast, n * sizeof(uint64_t), cudaMemcpyDeviceToHost), cudaSuccess);
-  cudaFree(d_labels);
-  cudaFree(d_rands);
-  cudaFree(d_ref);
-  cudaFree(d_fast);
-
-  for (int i = 0; i < n; ++i) {
-    ASSERT_EQ(fast_bits[i], ref_bits[i]) << "CUDAPhi bit mismatch for label=" << labels[i] << " g=" << rands[i];
-  }
+  int mismatches = -1;
+  ASSERT_EQ(cudaMemcpy(&mismatches, d_mismatches.RawData(), sizeof(int), cudaMemcpyDeviceToHost), cudaSuccess);
+  ASSERT_EQ(mismatches, 0) << "Falcata::CUDAPhi differed from device pow(2.0, l) - g";
 }
 
 TEST(CUDARankXENDCGParity, MultiRoundGradientsMatchCPUAcrossAllTiers) {
-  VerifyMultiRoundParity({1, 10, 0, 7, 10}, 101u, 20);
-  VerifyMultiRoundParity({50, 1, 33, 50}, 102u, 20);
-  VerifyMultiRoundParity({100, 65, 1, 100}, 103u, 20);
-  VerifyMultiRoundParity({200, 130, 200}, 104u, 20);
-  VerifyMultiRoundParity({500, 260, 500}, 105u, 20);
-  VerifyMultiRoundParity({1024, 513, 1, 1024}, 106u, 15);
-  VerifyMultiRoundParity({1200, 1500, 1, 50}, 107u, 15);
-  VerifyMultiRoundParity({2500, 2100, 1, 30}, 108u, 10);
+  ASSERT_NO_FATAL_FAILURE(VerifyMultiRoundParity({1, 10, 0, 7, 10}, 101u, 20));
+  ASSERT_NO_FATAL_FAILURE(VerifyMultiRoundParity({50, 1, 33, 50}, 102u, 20));
+  ASSERT_NO_FATAL_FAILURE(VerifyMultiRoundParity({100, 65, 1, 100}, 103u, 20));
+  ASSERT_NO_FATAL_FAILURE(VerifyMultiRoundParity({200, 130, 200}, 104u, 20));
+  ASSERT_NO_FATAL_FAILURE(VerifyMultiRoundParity({500, 260, 500}, 105u, 20));
+  ASSERT_NO_FATAL_FAILURE(VerifyMultiRoundParity({1024, 513, 1, 1024}, 106u, 15));
+  ASSERT_NO_FATAL_FAILURE(VerifyMultiRoundParity({1200, 1500, 1, 50}, 107u, 15));
+  ASSERT_NO_FATAL_FAILURE(VerifyMultiRoundParity({2500, 2100, 1, 30}, 108u, 10));
 }
 
 TEST(CUDARankXENDCGParity, EdgeLabelsBitIdenticalAcrossAllTiers) {
-  const label_t palette[] = {-2.0f, -0.5f, -0.0f, 0.0f, 0.5f, 1.25f, 2.0f, 10.0f, 30.0f, 31.0f, 35.5f};
+  const label_t palette[] = {-2.0f, -0.5f, -0.0f, 0.0f, 0.5f, 1.25f, 2.0f, 10.0f, 11.0f, 21.0f, 29.0f, 30.0f, 35.5f};
   const size_t palette_len = sizeof(palette) / sizeof(palette[0]);
   for (const data_size_t max_q : {50, 1200, 2500}) {
     const std::vector<data_size_t> query_sizes = {1, max_q, max_q};
@@ -253,8 +222,8 @@ TEST(CUDARankXENDCGParity, EdgeLabelsBitIdenticalAcrossAllTiers) {
       }
     }
     std::vector<std::vector<score_t>> g1, h1, g2, h2;
-    RunCUDARankXENDCGRounds(query_sizes, labels, round_scores, &g1, &h1);
-    RunCUDARankXENDCGRounds(query_sizes, labels, round_scores, &g2, &h2);
+    ASSERT_NO_FATAL_FAILURE(RunCUDARankXENDCGRounds(query_sizes, labels, round_scores, &g1, &h1));
+    ASSERT_NO_FATAL_FAILURE(RunCUDARankXENDCGRounds(query_sizes, labels, round_scores, &g2, &h2));
     for (int r = 0; r < rounds; ++r) {
       for (data_size_t i = 0; i < n; ++i) {
         ASSERT_EQ(FloatBits(g1[r][i]), FloatBits(g2[r][i]));

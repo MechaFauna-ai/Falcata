@@ -28,7 +28,9 @@ def _train_model_and_preds(params, X, y, group, rounds, *, weight=None):
     ds = flc.Dataset(X, label=y, group=group, weight=weight, params=params)
     booster = flc.train(params, ds, num_boost_round=rounds)
     model_str = booster.model_to_string()
-    md5 = hashlib.md5(model_str.encode()).hexdigest()
+    # Exclude the trailing parameters: block so MD5 compares trees/splits only
+    tree_section = model_str.split("\nparameters:\n", 1)[0]
+    md5 = hashlib.md5(tree_section.encode()).hexdigest()
     preds = booster.predict(X)
     return md5, preds
 
@@ -63,10 +65,11 @@ def test_cuda_rank_xendcg_all_tiers_deterministic_multi_round(max_q):
     assert np.array_equal(preds_1, preds_2)
     assert np.all(np.isfinite(preds_1))
 
-    # Changing objective_seed must perturb the fused per-query RNG stream and produce a different model
+    # Changing objective_seed must perturb the fused per-query RNG stream and produce different trees & predictions
     params_other_seed = {**params, "objective_seed": 99}
-    md5_other, _ = _train_model_and_preds(params_other_seed, X, y, group, rounds=25)
+    md5_other, preds_other = _train_model_and_preds(params_other_seed, X, y, group, rounds=25)
     assert md5_other != md5_1
+    assert not np.array_equal(preds_other, preds_1)
 
 
 @_REQUIRES_CUDA

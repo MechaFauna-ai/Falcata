@@ -23,6 +23,22 @@
 
 namespace Falcata {
 
+#if defined(__CUDACC__)
+// Exact integer fast path for 2^l - g: CUDA libdevice pow(2.0, double(k)) is bit-exact for
+// integer k in [0, 10] (covering standard LTR relevance grades 0..5) while k in {11, 21, 29}
+// can differ by 1 ULP from exact 2^k on CUDA libdevice; capping the fast path at 10 preserves
+// 100% bit-identity with pow() for every possible label value.
+__device__ __forceinline__ double CUDAPhi(const label_t l, double g) {
+  if (l >= static_cast<label_t>(0) && l <= static_cast<label_t>(10)) {
+    const unsigned int k = static_cast<unsigned int>(l);
+    if (static_cast<label_t>(k) == l) {
+      return static_cast<double>(1u << k) - g;
+    }
+  }
+  return pow(2.0, static_cast<double>(l)) - g;
+}
+#endif
+
 /*! \brief Device copies of the CPU lambdarank objective's lookup tables, passed to every gradient kernel by value:
  *  the sigmoid table LambdarankNDCG::GetSigmoid reads (with its bounds and index factor) and the pair discounts
  *  1 / log2(2 + rank) of DCGCalculator::GetDiscount, so a pair's lambda is the CPU's to the bit */

@@ -896,27 +896,14 @@ __host__ __device__ constexpr RankXENDCGLcgAffine ComputeRankXENDCGLcgStep(uint3
 constexpr uint32_t kRankXENDCGLcgMulStep = ComputeRankXENDCGLcgStep(static_cast<uint32_t>(kRankXENDCGMaxBlockDim)).mul;
 constexpr uint32_t kRankXENDCGLcgAddStep = ComputeRankXENDCGLcgStep(static_cast<uint32_t>(kRankXENDCGMaxBlockDim)).add;
 
-// Exact integer fast path for 2^l - g: CUDA libdevice pow(2.0, double(k)) is bit-exact for
-// integer k in [0, 10] (covering standard LTR relevance grades 0..5) and can be off by 1 ULP
-// at k in {11, 21, 29}; capping the fast path at 10 preserves 100% bit-identity with pow()
-// for every possible label value.
-__device__ __forceinline__ double CUDAPhi(const label_t l, double g) {
-  if (l >= static_cast<label_t>(0) && l <= static_cast<label_t>(10)) {
-    const unsigned int k = static_cast<unsigned int>(l);
-    if (static_cast<label_t>(k) == l) {
-      return static_cast<double>(1u << k) - g;
-    }
-  }
-  return pow(2.0, static_cast<double>(l)) - g;
-}
-
 // Register-resident RankXENDCG gradient kernel (one block per query) for queries up to
 // ITEMS_PER_THREAD * kRankXENDCGMaxBlockDim items (1 -> <= 1024, 2 -> <= 2048).
 // Each thread owns ITEMS_PER_THREAD disjoint item indices with zero cross-thread array accesses,
 // keeping rho, param, and lambda in registers and reducing per-block shared memory to 264 bytes
 // (only the warp-shuffle reduction scratch), while fusing per-item LCG uniform generation.
 template <int ITEMS_PER_THREAD>
-__global__ void GetGradientsKernel_RankXENDCG_Register(
+__global__ __launch_bounds__(kRankXENDCGMaxBlockDim)
+void GetGradientsKernel_RankXENDCG_Register(
   const double* cuda_scores,
   const label_t* cuda_labels,
   uint32_t* cuda_query_rand_states,
@@ -1000,7 +987,7 @@ __global__ void GetGradientsKernel_RankXENDCG_Register(
     #pragma unroll
     for (int u = 0; u < ITEMS_PER_THREAD; ++u) {
       const data_size_t i = static_cast<data_size_t>(threadIdx.x) + u * kRankXENDCGMaxBlockDim;
-      if (u == 0 || i < query_item_count) {
+      if (i < query_item_count) {
         if (u > 0) {
           rand_x = kRankXENDCGLcgMulStep * rand_x + kRankXENDCGLcgAddStep;
         }
@@ -1072,7 +1059,8 @@ __global__ void GetGradientsKernel_RankXENDCG_Register(
   }
 }
 
-__global__ void GetGradientsKernel_RankXENDCG_GlobalMemory(
+__global__ __launch_bounds__(kRankXENDCGMaxBlockDim)
+void GetGradientsKernel_RankXENDCG_GlobalMemory(
   const double* cuda_scores,
   const label_t* cuda_labels,
   uint32_t* cuda_query_rand_states,
