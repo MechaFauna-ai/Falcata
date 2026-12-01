@@ -236,9 +236,50 @@ inline void FormatIntegerToBuf(char* buffer, const size_t buf_len, const char* f
 }
 
 /*!
- * \brief Writes a float or double as printf's %g ("{:g}") or %.17g ("{:.17g}") does in the C locale, whatever the
- *        current locale. Infinities and NaNs are spelled inf, -inf, nan and -nan on every platform.
+ * \brief Writes a float or double into [first, last) as printf's "%.<precision>g" does in the C locale, whatever the
+ *        current locale, without a terminating '\0'. Infinities and NaNs are spelled inf, -inf, nan and -nan on every
+ *        platform.
+ * \return The end of the text, or nullptr if it does not fit.
  */
+template <typename T>
+inline char* FormatFloating(char* first, char* last, const int precision, const T value) {
+  const size_t room = static_cast<size_t>(last - first);
+  if (!std::isfinite(value)) {
+    const char* text = std::isnan(value) ? (std::signbit(value) ? "-nan" : "nan") : (value < 0 ? "-inf" : "inf");
+    const size_t len = std::strlen(text);
+    if (len > room) {
+      return nullptr;
+    }
+    std::memcpy(first, text, len);
+    return first + len;
+  }
+#if FALCATA_HAS_FP_TO_CHARS
+  const std::to_chars_result result = std::to_chars(first, last, value, std::chars_format::general, precision);
+  return result.ec == std::errc() ? result.ptr : nullptr;
+#else
+  // format into a scratch buffer, since a multibyte locale decimal point makes printf's output longer than the result
+  char tmp[64];
+  const int len = std::snprintf(tmp, sizeof(tmp), "%.*g", precision, static_cast<double>(value));
+  if (len < 0 || static_cast<size_t>(len) >= sizeof(tmp)) {
+    return nullptr;
+  }
+  std::string text(tmp, static_cast<size_t>(len));
+  const std::string point = LocaleDecimalPoint();
+  if (point != ".") {
+    const size_t pos = text.find(point);
+    if (pos != std::string::npos) {
+      text.replace(pos, point.size(), ".");
+    }
+  }
+  if (text.size() > room) {
+    return nullptr;
+  }
+  std::memcpy(first, text.data(), text.size());
+  return first + text.size();
+#endif
+}
+
+/*! \brief Writes a float or double with the format "{:g}" (%g) or "{:.17g}" (%.17g), and a terminating '\0'. */
 template <typename T>
 inline void FormatFloatingToBuf(char* buffer, const size_t buf_len, const char* format, const T value) {
   int precision = 0;
@@ -249,45 +290,14 @@ inline void FormatFloatingToBuf(char* buffer, const size_t buf_len, const char* 
   } else {
     Log::Fatal("Unsupported floating-point format '%s'", format);
   }
-  if (!std::isfinite(value)) {
-    const char* text = std::isnan(value) ? (std::signbit(value) ? "-nan" : "nan") : (value < 0 ? "-inf" : "inf");
-    const size_t len = std::strlen(text);
-    if (len >= buf_len) {
-      BufferTooSmall();
-    }
-    std::memcpy(buffer, text, len + 1);
-    return;
-  }
-#if FALCATA_HAS_FP_TO_CHARS
   if (buf_len == 0) {
     BufferTooSmall();
   }
-  const std::to_chars_result result =
-      std::to_chars(buffer, buffer + buf_len - 1, value, std::chars_format::general, precision);
-  if (result.ec != std::errc()) {
+  char* const end = FormatFloating(buffer, buffer + buf_len - 1, precision, value);
+  if (end == nullptr) {
     BufferTooSmall();
   }
-  *result.ptr = '\0';
-#else
-  // format into a scratch buffer, since a multibyte locale decimal point makes printf's output longer than the result
-  char tmp[64];
-  const int len = std::snprintf(tmp, sizeof(tmp), "%.*g", precision, static_cast<double>(value));
-  if (len < 0 || static_cast<size_t>(len) >= sizeof(tmp)) {
-    BufferTooSmall();
-  }
-  std::string text(tmp, static_cast<size_t>(len));
-  const std::string point = LocaleDecimalPoint();
-  if (point != ".") {
-    const size_t pos = text.find(point);
-    if (pos != std::string::npos) {
-      text.replace(pos, point.size(), ".");
-    }
-  }
-  if (text.size() >= buf_len) {
-    BufferTooSmall();
-  }
-  std::memcpy(buffer, text.c_str(), text.size() + 1);
-#endif
+  *end = '\0';
 }
 
 }  // namespace
@@ -394,9 +404,11 @@ inline void AppendFloatingArrayImpl(const T* data, size_t count, std::string* ou
     if (i > 0) {
       *cur++ = ' ';
     }
-    // writes at most kElemBufLen - 1 characters and a '\0', or fails as the legacy ArrayToString did
-    FormatFloatingToBuf(cur, kElemBufLen, HighPrecision ? "{:.17g}" : "{:g}", data[i]);
-    cur += std::strlen(cur);
+    // at most kElemBufLen - 1 characters, or fail as the legacy ArrayToString did
+    cur = FormatFloating(cur, cur + (kElemBufLen - 1), HighPrecision ? 17 : 6, data[i]);
+    if (cur == nullptr) {
+      BufferTooSmall();
+    }
     if (cur >= chunk_limit) {
       out->append(chunk, static_cast<size_t>(cur - chunk));
       cur = chunk;
