@@ -152,8 +152,6 @@ class LinearTreeLearner: public TREE_LEARNER_TYPE {
   std::vector<int8_t> contains_nan_;
   /*! whether any numerical feature contains a nan value */
   bool any_nan_ = false;
-  /*! \brief tracked max leaf capacity for ResetConfig growth detection */
-  int max_leaves_ = 0;
   /*! \brief map dataset to leaves */
   mutable std::vector<int> leaf_map_;
   /*! \brief flat per-thread workspaces packing [XTg | XTHX] contiguously across all leaves */

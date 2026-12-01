@@ -116,3 +116,57 @@ def test_linear_tree_deterministic_matches_across_threads(with_nan):
         b1.predict(X, raw_score=True, num_threads=1),
         b8.predict(X, raw_score=True, num_threads=8),
     )
+
+
+def _collect_leaves(node, out):
+    if "leaf_index" in node:
+        out[node["leaf_index"]] = node
+    else:
+        _collect_leaves(node["left_child"], out)
+        _collect_leaves(node["right_child"], out)
+
+
+def test_linear_tree_matches_numpy_normal_equations():
+    """Verify multi-threaded (>1024 rows) normal equations match direct NumPy ridge regression per leaf."""
+    rng = np.random.default_rng(123)
+    X = rng.standard_normal((3000, 4)).astype(np.float32)
+    y = (2.5 * X[:, 0] - 1.5 * X[:, 1] + 0.8 * X[:, 2] * X[:, 3] - 0.5).astype(np.float32)
+    lam = 0.05
+    lr = 0.1
+    params = {
+        "device_type": "cpu",
+        "objective": "regression",
+        "linear_tree": True,
+        "num_leaves": 15,
+        "linear_lambda": lam,
+        "learning_rate": lr,
+        "min_data_in_leaf": 20,
+        "num_threads": 4,
+        "verbosity": -1,
+    }
+    bst = flc.train(params, flc.Dataset(X, label=y, params=params), num_boost_round=2)
+    # Gradients entering tree 1 for L2 regression are (pred_tree0 - y), hessians are 1.0.
+    pred0 = bst.predict(X, start_iteration=0, num_iteration=1, num_threads=4)
+    grad = (pred0 - y).astype(np.float32).astype(np.float64)
+    leaf_ids = bst.predict(X, start_iteration=1, num_iteration=1, pred_leaf=True, num_threads=4).ravel()
+
+    leaves = {}
+    _collect_leaves(bst.dump_model()["tree_info"][1]["tree_structure"], leaves)
+    assert len(leaves) > 1
+    checked_linear = 0
+    for leaf_idx, node in leaves.items():
+        feats = node["leaf_features"]
+        if not feats:
+            continue
+        rows = leaf_ids == leaf_idx
+        Xl = np.column_stack([X[rows, f].astype(np.float64) for f in feats] + [np.ones(int(rows.sum()))])
+        gl = grad[rows]
+        xthx = Xl.T @ Xl
+        for k in range(len(feats)):
+            xthx[k, k] += lam
+        xtg = Xl.T @ gl
+        expected = -np.linalg.solve(xthx, xtg) * lr
+        actual = np.array(list(node["leaf_coeff"]) + [node["leaf_const"]], dtype=np.float64)
+        np.testing.assert_allclose(actual, expected, rtol=1e-10, atol=1e-10)
+        checked_linear += 1
+    assert checked_linear >= 4

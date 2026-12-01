@@ -181,6 +181,21 @@ std::unique_ptr<Falcata::Tree> MakeChainTree(int num_splits) {
   return tree;
 }
 
+struct ThreadCountGuard {
+  int saved;
+  ThreadCountGuard() : saved(OMP_NUM_THREADS()) {}
+  ~ThreadCountGuard() { OMP_SET_NUM_THREADS(saved); }
+};
+
+struct DatasetHandleGuard {
+  DatasetHandle handle = nullptr;
+  ~DatasetHandleGuard() {
+    if (handle != nullptr) {
+      FLC_DatasetFree(handle);
+    }
+  }
+};
+
 }  // namespace
 
 TEST(LinearTreeNormalEq, ParallelReductionAndStackOverflowScratchBitIdentical) {
@@ -203,14 +218,14 @@ TEST(LinearTreeNormalEq, ParallelReductionAndStackOverflowScratchBitIdentical) {
                                         : std::numeric_limits<double>::infinity();
   }
 
-  DatasetHandle handle = nullptr;
+  DatasetHandleGuard ds_guard;
   ASSERT_EQ(FLC_DatasetCreateFromMat(
       data.data(), C_API_DTYPE_FLOAT64, kRows, kCols, 1,
       "linear_tree=true min_data_in_bin=1 min_data_in_leaf=1 feature_pre_filter=false verbosity=-1",
-      nullptr, &handle), 0);
-  auto* dataset = static_cast<const Falcata::Dataset*>(handle);
+      nullptr, &ds_guard.handle), 0);
+  auto* dataset = static_cast<const Falcata::Dataset*>(ds_guard.handle);
 
-  const int saved_threads = OMP_NUM_THREADS();
+  ThreadCountGuard thread_guard;
   for (int num_threads : {1, 4}) {
     OMP_SET_NUM_THREADS(num_threads);
     for (bool deterministic : {false, true}) {
@@ -265,8 +280,6 @@ TEST(LinearTreeNormalEq, ParallelReductionAndStackOverflowScratchBitIdentical) {
       }
     }
   }
-  OMP_SET_NUM_THREADS(saved_threads);
-  ASSERT_EQ(FLC_DatasetFree(handle), 0);
 }
 
 TEST(LinearTreeNormalEq, NoNanMultiThreadMatchesReference) {
@@ -283,14 +296,14 @@ TEST(LinearTreeNormalEq, NoNanMultiThreadMatchesReference) {
     hess[i] = static_cast<Falcata::score_t>(1.0 + 0.1 * (i % 5));
   }
 
-  DatasetHandle handle = nullptr;
+  DatasetHandleGuard ds_guard;
   ASSERT_EQ(FLC_DatasetCreateFromMat(
       data.data(), C_API_DTYPE_FLOAT64, kRows, kCols, 1,
       "linear_tree=true min_data_in_bin=1 min_data_in_leaf=1 feature_pre_filter=false verbosity=-1",
-      nullptr, &handle), 0);
-  auto* dataset = static_cast<const Falcata::Dataset*>(handle);
+      nullptr, &ds_guard.handle), 0);
+  auto* dataset = static_cast<const Falcata::Dataset*>(ds_guard.handle);
 
-  const int saved_threads = OMP_NUM_THREADS();
+  ThreadCountGuard thread_guard;
   OMP_SET_NUM_THREADS(4);
 
   Falcata::Config config;
@@ -320,7 +333,4 @@ TEST(LinearTreeNormalEq, NoNanMultiThreadMatchesReference) {
       ref_tree.get(), dataset, leaf_map, leaf_counts, grads.data(), hess.data(),
       config.linear_lambda, false, config.refit_decay_rate, false, 4);
   AssertTreesBitIdentical(*actual_tree, *ref_tree);
-
-  OMP_SET_NUM_THREADS(saved_threads);
-  ASSERT_EQ(FLC_DatasetFree(handle), 0);
 }

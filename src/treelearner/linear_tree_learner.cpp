@@ -12,10 +12,6 @@
 
 #include "linear_leaf_solver.h"
 
-namespace Falcata {
-
-namespace {
-
 #if defined(_MSC_VER)
 #define FALCATA_LINEAR_RESTRICT __restrict
 #elif defined(__GNUC__) || defined(__clang__)
@@ -23,6 +19,10 @@ namespace {
 #else
 #define FALCATA_LINEAR_RESTRICT
 #endif
+
+namespace Falcata {
+
+namespace {
 
 template <int NUM_FEAT, bool HAS_NAN>
 inline void AccumulateRowFixed(int i,
@@ -88,6 +88,8 @@ inline void AddDoubleArrays(double* FALCATA_LINEAR_RESTRICT dst,
 
 }  // namespace
 
+#undef FALCATA_LINEAR_RESTRICT
+
 template <typename TREE_LEARNER_TYPE>
 void LinearTreeLearner<TREE_LEARNER_TYPE>::Init(const Dataset* train_data, bool is_constant_hessian) {
   TREE_LEARNER_TYPE::Init(train_data, is_constant_hessian);
@@ -96,24 +98,21 @@ void LinearTreeLearner<TREE_LEARNER_TYPE>::Init(const Dataset* train_data, bool 
 
 template <typename TREE_LEARNER_TYPE>
 void LinearTreeLearner<TREE_LEARNER_TYPE>::ResetConfig(const Config* config) {
+  // Normal-equation workspaces grow lazily per tree/thread in CalculateLinear,
+  // so parameter resets (including num_leaves / num_threads changes) do not
+  // need to rescan raw data for non-finite values.
   TREE_LEARNER_TYPE::ResetConfig(config);
-  // The base reset resizes its leaf storage, but not the linear-fit workspaces.
-  // Keep existing capacity on shrink and leave parameter-only resets untouched.
-  if (config->num_leaves > max_leaves_ ||
-      OMP_NUM_THREADS() > static_cast<int>(normal_eq_by_thread_.size())) {
-    InitLinear(this->train_data_, std::max(config->num_leaves, max_leaves_));
-  }
 }
 
 template <typename TREE_LEARNER_TYPE>
 void LinearTreeLearner<TREE_LEARNER_TYPE>::ResetTrainingData(const Dataset* train_data, bool is_constant_hessian) {
   TREE_LEARNER_TYPE::ResetTrainingData(train_data, is_constant_hessian);
   // Row counts and missing-value flags belong to the current raw dataset.
-  InitLinear(train_data, std::max(this->config_->num_leaves, max_leaves_));
+  InitLinear(train_data, this->config_->num_leaves);
 }
 
 template <typename TREE_LEARNER_TYPE>
-void LinearTreeLearner<TREE_LEARNER_TYPE>::InitLinear(const Dataset* train_data, const int max_leaves) {
+void LinearTreeLearner<TREE_LEARNER_TYPE>::InitLinear(const Dataset* train_data, const int /*max_leaves*/) {
   // the linear models are fit on the raw feature values, which a Dataset keeps only when it was constructed with
   // linear_tree=true; without them raw_index() below read an empty buffer (the Python package checks this through
   // FLC_DatasetUpdateParamChecking, the raw C API and the CLI did not)
@@ -145,18 +144,6 @@ void LinearTreeLearner<TREE_LEARNER_TYPE>::InitLinear(const Dataset* train_data,
       any_nan_ = true;
       break;
     }
-  }
-  // Allocate flat per-thread matrix storage lazily from each tree's actual leaf
-  // feature counts while retaining previously allocated capacity across trees/resets.
-  max_leaves_ = max_leaves;
-  // Prediction can temporarily lower the process-wide thread count. Retain
-  // every previously allocated thread when refreshing data or leaf capacity.
-  const int max_threads = std::max(OMP_NUM_THREADS(), static_cast<int>(normal_eq_by_thread_.size()));
-  if (static_cast<int>(normal_eq_by_thread_.size()) < max_threads) {
-    normal_eq_by_thread_.resize(max_threads);
-  }
-  if (static_cast<int>(num_nonzero_by_thread_.size()) < max_threads) {
-    num_nonzero_by_thread_.resize(max_threads);
   }
 }
 
@@ -278,9 +265,8 @@ void LinearTreeLearner<TREE_LEARNER_TYPE>::GetLeafMap(Tree* tree) const {
   const int num_leaves = tree->num_leaves();
   const data_size_t* const ind = this->data_partition_->indices();
   int* const leaf_map_ptr = leaf_map_.data();
-  const int num_threads = OMP_NUM_THREADS();
   if (this->num_data_ >= 65536) {
-#pragma omp parallel num_threads(num_threads)
+#pragma omp parallel num_threads(OMP_NUM_THREADS())
     {
 #pragma omp for schedule(static)
       for (data_size_t i = 0; i < this->num_data_; ++i) {
@@ -300,7 +286,7 @@ void LinearTreeLearner<TREE_LEARNER_TYPE>::GetLeafMap(Tree* tree) const {
   } else {
     std::fill_n(leaf_map_ptr, this->num_data_, -1);
     // map data to leaf number
-#pragma omp parallel for num_threads(num_threads) schedule(dynamic) if (num_leaves > 1 && num_threads > 1)
+#pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(dynamic) if (num_leaves > 1 && OMP_NUM_THREADS() > 1)
     for (int i = 0; i < num_leaves; ++i) {
       const data_size_t idx = this->data_partition_->leaf_begin(i);
       const data_size_t cnt = this->data_partition_->leaf_count(i);
@@ -551,7 +537,11 @@ void LinearTreeLearner<TREE_LEARNER_TYPE>::CalculateLinear(Tree* tree, bool is_r
     {
       const int tid = omp_get_thread_num();
       if (tid == 0) {
+#ifdef _OPENMP
         actual_threads = omp_get_num_threads();
+#else
+        actual_threads = 1;
+#endif
       }
       double* const my_buf = thread_bufs[tid];
       std::fill_n(my_buf, total_leaf_doubles, 0.0);
