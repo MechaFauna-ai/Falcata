@@ -8655,7 +8655,7 @@ void CUDASingleGPUTreeLearner::CalculateLinearCUDA(
   LaunchCalcLinearGramKernel(host_num_feat, feat_offset, feat_col_flat, gradients, hessians,
                              &h_gram, &gram_offset, &h_nonzero);
 
-  // ---- per-leaf solve (host Eigen, matching CPU exactly) + store into tree ----
+  // ---- per-leaf solve (shared host LinearLeafSolver, matching CPU exactly) + store into tree ----
   // a leaf model is fitted on the leaf's complete rows; with a NaN in a split feature, a leaf without linear
   // features (only categorical ones on its path) counts none and keeps the constant (CPU CalculateLinear<true>)
   const bool has_nan = LinearSplitsContainNan(tree);
