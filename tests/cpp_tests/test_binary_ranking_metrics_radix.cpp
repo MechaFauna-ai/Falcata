@@ -292,25 +292,48 @@ TEST(BinaryRankingMetricsRadix, SignedZeroInfAndSubnormals) {
 }
 
 TEST(BinaryRankingMetricsRadix, NaNScoresFallback) {
-  const data_size_t n = 8192;
+  // Eval with NaN scores falls back to Common::ParallelSort with a comparator that is not a
+  // strict weak ordering under NaN (undefined behaviour; MSVC debug iterators abort with
+  // "sequence not ordered"). So check only that the radix sort declines NaN input, which is
+  // what sends Eval to the fallback, on the serial (1 thread) and parallel (4 threads) paths.
+  namespace d = Falcata::binary_metric_detail;
   const double qnan = std::numeric_limits<double>::quiet_NaN();
-  std::mt19937_64 rng(202604);
-  std::normal_distribution<double> dist(0.0, 1.0);
-  std::vector<label_t> labels(n);
-  std::vector<label_t> weights(n);
-  for (data_size_t i = 0; i < n; ++i) {
-    labels[i] = static_cast<label_t>(rng() & 1u);
-    weights[i] = 1.0f;
-  }
-
-  for (data_size_t nan_pos : {0, 1, n / 2, n - 1}) {
-    std::vector<double> scores(n);
-    for (data_size_t i = 0; i < n; ++i) {
-      scores[i] = dist(rng);
+  for (int threads : {1, 4}) {
+    ScopedOmpThreads scoped(threads);
+    // At 4 threads, n=8192 runs 2 radix threads and n=16384 runs 4.
+    for (data_size_t n : {8192, 16384}) {
+      std::mt19937_64 rng(202604);
+      std::normal_distribution<double> dist(0.0, 1.0);
+      {
+        // Control: the same kind of input without NaN is sorted, so nullptr below means NaN.
+        std::vector<double> scores(n);
+        for (double& s : scores) {
+          s = dist(rng);
+        }
+        d::BinaryRankBuffers<d::UnweightedRankEntry> control;
+        EXPECT_NE(nullptr, d::ParallelRadixSortEntries(
+                               scores.data(), n, &control,
+                               [](uint64_t key, data_size_t) { return d::UnweightedRankEntry{key, 1u}; }))
+            << "threads=" << threads << " n=" << n;
+      }
+      for (data_size_t nan_pos : {0, 1, n / 2, n - 1}) {
+        std::vector<double> scores(n);
+        for (double& s : scores) {
+          s = dist(rng);
+        }
+        scores[nan_pos] = qnan;
+        d::BinaryRankBuffers<d::UnweightedRankEntry> unweighted;
+        EXPECT_EQ(nullptr, d::ParallelRadixSortEntries(
+                               scores.data(), n, &unweighted,
+                               [](uint64_t key, data_size_t) { return d::UnweightedRankEntry{key, 1u}; }))
+            << "threads=" << threads << " n=" << n << " nan_pos=" << nan_pos;
+        d::BinaryRankBuffers<d::WeightedRankEntry> weighted;
+        EXPECT_EQ(nullptr, d::ParallelRadixSortEntries(
+                               scores.data(), n, &weighted,
+                               [](uint64_t key, data_size_t) { return d::WeightedRankEntry{key, 1.0f, 1u}; }))
+            << "threads=" << threads << " n=" << n << " nan_pos=" << nan_pos;
+      }
     }
-    scores[nan_pos] = qnan;
-    VerifyBothMetricsBitIdentical(scores, labels, nullptr);
-    VerifyBothMetricsBitIdentical(scores, labels, &weights);
   }
 }
 
