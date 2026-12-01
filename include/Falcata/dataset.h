@@ -1434,6 +1434,17 @@ class Dataset {
     return feature_groups_[feature_group_index]->feature_min_bin(sub_feature_index);
   }
 
+  inline const void* GetDenseFeatureData(const int inner_feature_index,
+                                         uint8_t* bit_type,
+                                         uint32_t* min_bin,
+                                         uint32_t* max_bin,
+                                         uint32_t* most_freq_bin) const {
+    const int feature_group_index = Feature2Group(inner_feature_index);
+    const int sub_feature_index = feature2subfeature_[inner_feature_index];
+    return feature_groups_[feature_group_index]->GetDenseSubFeatureData(
+        sub_feature_index, bit_type, min_bin, max_bin, most_freq_bin);
+  }
+
   #ifdef USE_CUDA
 
   /*! \brief Device columns for this dataset, uploaded on first use.
