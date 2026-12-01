@@ -1085,9 +1085,10 @@ Dataset* DatasetLoader::LoadFromBinFile(const char* data_filename, const char* b
           deserialize_group(dst, sz, g);
         }
       }
-    } else
-#endif  // !defined(_WIN32)
+    } else {
+#else  // defined(_WIN32)
     {
+#endif  // !defined(_WIN32)
       // Fallback for non-regular files / Windows: chunked sequential reads from
       // VirtualFileReader followed by parallel OpenMP deserialization per chunk.
       constexpr size_t kChunkTargetBytes = 16 * 1024 * 1024;
