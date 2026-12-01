@@ -356,17 +356,18 @@ void ScoreDenseParallel(const DenseScoreNode* nodes,
         cat_thr, cat_bnd, used_data_indices, 0, num_data, score);
     return;
   }
+  const int64_t num_data_64 = static_cast<int64_t>(num_data);
   const int n_blocks = static_cast<int>(
-      std::min<data_size_t>(num_threads, (num_data + kMinRowsPerThread - 1) / kMinRowsPerThread));
-  const data_size_t raw_block = (num_data + n_blocks - 1) / n_blocks;
-  const data_size_t block_size = ((raw_block + 63) / 64) * 64;
+      std::min<int64_t>(num_threads, (num_data_64 + kMinRowsPerThread - 1) / kMinRowsPerThread));
+  const int64_t raw_block = (num_data_64 + n_blocks - 1) / n_blocks;
+  const int64_t block_size = ((raw_block + 63) / 64) * 64;
 #pragma omp parallel for num_threads(n_blocks) schedule(static, 1)
   for (int b = 0; b < n_blocks; ++b) {
-    const int64_t start_64 = static_cast<int64_t>(b) * static_cast<int64_t>(block_size);
-    if (start_64 < static_cast<int64_t>(num_data)) {
+    const int64_t start_64 = static_cast<int64_t>(b) * block_size;
+    if (start_64 < num_data_64) {
       const data_size_t start = static_cast<data_size_t>(start_64);
       const data_size_t end =
-          static_cast<data_size_t>(std::min<int64_t>(num_data, start_64 + block_size));
+          static_cast<data_size_t>(std::min<int64_t>(num_data_64, start_64 + block_size));
       ScoreDenseRange<BIT_MODE, NODE_KIND, USE_INDICES>(
           nodes, leaf_value, leaf_values_vec, leaf_value_dim, score_plane_stride,
           cat_thr, cat_bnd, used_data_indices, start, end, score);
@@ -451,6 +452,9 @@ bool TryScoreDense(const Dataset* data,
     }
     seen_bits |= bit_type;
 
+    // Narrow min_bin, max_bin, and most_freq_bin to the backing DenseBin's VAL_T
+    // (uint8_t for 4/8-bit, uint16_t for 16-bit) before computing offset, matching
+    // DenseBinIterator<VAL_T, IS_4BIT>'s constructor verbatim for bit-identity.
     uint16_t min_b = 0;
     uint16_t max_b = 0;
     uint16_t mfb = 0;

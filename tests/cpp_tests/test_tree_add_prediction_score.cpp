@@ -201,14 +201,36 @@ TEST(TreeDatasetScore, Dense4Bit8Bit16BitAndMixedBitWidthsBitIdentical) {
       subset.push_back(r);
     }
 
-    for (const std::string& params : {
-             std::string("max_bin=15 min_data_in_bin=1 min_data_in_leaf=1 feature_pre_filter=false verbosity=-1"),
-             std::string("max_bin=255 min_data_in_bin=1 min_data_in_leaf=1 feature_pre_filter=false verbosity=-1"),
-             std::string("max_bin=511 min_data_in_bin=1 min_data_in_leaf=1 feature_pre_filter=false verbosity=-1"),
-             std::string("max_bin_by_feature=15,255,511,15 min_data_in_bin=1 min_data_in_leaf=1 feature_pre_filter=false verbosity=-1"),
-         }) {
-      DatasetHandle handle = CreateMatDataset(mat, nrow, ncol, params);
+    struct WidthCase {
+      std::string params;
+      std::vector<uint8_t> expected_bits_by_col;
+    };
+    const std::vector<WidthCase> cases = {
+        {"device_type=cpu max_bin=15 min_data_in_bin=1 min_data_in_leaf=1 feature_pre_filter=false verbosity=-1",
+         {4, 4, 4, 4}},
+        {"device_type=cpu max_bin=255 min_data_in_bin=1 min_data_in_leaf=1 feature_pre_filter=false verbosity=-1",
+         {4, 8, 8, 8}},
+        {"device_type=cpu max_bin=511 min_data_in_bin=1 min_data_in_leaf=1 feature_pre_filter=false verbosity=-1",
+         {4, 8, 16, 16}},
+        {"device_type=cpu max_bin_by_feature=15,255,511,15 min_data_in_bin=1 min_data_in_leaf=1 feature_pre_filter=false verbosity=-1",
+         {4, 8, 16, 4}},
+    };
+    for (const auto& tc : cases) {
+      DatasetHandle handle = CreateMatDataset(mat, nrow, ncol, tc.params);
       const auto* data = static_cast<const Dataset*>(handle);
+      // Confirm the dense fastpath sees the expected 4/8/16-bit DenseBin layouts
+      for (int col = 0; col < ncol; ++col) {
+        const int f = data->InnerFeatureIndex(col);
+        ASSERT_GE(f, 0);
+        uint8_t bit_type = 0;
+        uint32_t min_b = 0, max_b = 0, mfb = 0;
+        const void* ptr = data->GetDenseFeatureData(f, &bit_type, &min_b, &max_b, &mfb);
+        ASSERT_NE(ptr, nullptr) << "col " << col << " unexpectedly non-dense for " << tc.params;
+        if (nrow >= 500) {
+          EXPECT_EQ(bit_type, tc.expected_bits_by_col[col])
+              << "col " << col << " (inner " << f << ") for " << tc.params;
+        }
+      }
 
       RefTreeEvaluator tree(8, false, false);
       auto mid_bin = [data](int f) {
@@ -279,16 +301,18 @@ TEST(TreeDatasetScore, MissingNaNZeroAsMissingAndEFBBundleBitIdentical) {
 
 TEST(TreeDatasetScore, CategoricalSingleAndMultiWordAndSparseFallbackBitIdentical) {
   const data_size_t nrow = 2400;
-  const int ncol = 3;
+  const int ncol = 4;
   std::vector<double> mat(static_cast<size_t>(nrow) * ncol, 0.0);
   for (data_size_t r = 0; r < nrow; ++r) {
     // Col 0: categorical with 80 categories (multi-word bitset > 32)
     mat[static_cast<size_t>(r) * ncol + 0] = static_cast<double>(r % 80);
     // Col 1: categorical with 10 categories (single-word bitset)
     mat[static_cast<size_t>(r) * ncol + 1] = static_cast<double>(r % 10);
-    // Col 2: very sparse (~95% zero -> SparseBin, forces BinIterator fallback when split on)
-    if (r % 20 == 0) {
+    // Col 2 & 3: 80% zero (>= kSparseThreshold=0.7) and overlapping on the same
+    // rows so EFB places them in a multi-val group backed by SparseBin.
+    if (r % 5 == 0) {
       mat[static_cast<size_t>(r) * ncol + 2] = static_cast<double>((r % 7) + 1);
+      mat[static_cast<size_t>(r) * ncol + 3] = static_cast<double>((r % 9) + 1);
     }
   }
   std::vector<data_size_t> subset;
@@ -298,18 +322,29 @@ TEST(TreeDatasetScore, CategoricalSingleAndMultiWordAndSparseFallbackBitIdentica
 
   DatasetHandle handle = CreateMatDataset(
       mat, nrow, ncol,
-      "max_bin=255 categorical_feature=0,1 min_data_in_bin=1 min_data_in_leaf=1 "
-      "feature_pre_filter=false enable_bundle=false verbosity=-1");
+      "device_type=cpu max_bin=255 categorical_feature=0,1 min_data_in_bin=1 min_data_in_leaf=1 "
+      "feature_pre_filter=false max_conflict_rate=0 verbosity=-1");
   const auto* data = static_cast<const Dataset*>(handle);
+  const int f0 = data->InnerFeatureIndex(0);
+  const int f1 = data->InnerFeatureIndex(1);
+  const int f2 = data->InnerFeatureIndex(2);
+  ASSERT_GE(f0, 0);
+  ASSERT_GE(f1, 0);
+  ASSERT_GE(f2, 0);
 
   // Tree using only dense categorical columns (hits dense categorical fastpath)
   {
+    uint8_t bit_type = 0;
+    uint32_t min_b = 0, max_b = 0, mfb = 0;
+    ASSERT_NE(data->GetDenseFeatureData(f0, &bit_type, &min_b, &max_b, &mfb), nullptr);
+    ASSERT_NE(data->GetDenseFeatureData(f1, &bit_type, &min_b, &max_b, &mfb), nullptr);
+    ASSERT_EQ(data->GetDenseFeatureData(f2, &bit_type, &min_b, &max_b, &mfb), nullptr);
     RefTreeEvaluator cat_tree(6, false, false);
     const uint32_t multi_bits[3] = {0x000000A5u, 0x0000F00Fu, 0x00000015u};
     const uint32_t single_bits[1] = {0x00000055u};
-    cat_tree.SplitCategorical(0, 0, 0, multi_bits, 3, multi_bits, 3,
+    cat_tree.SplitCategorical(0, f0, 0, multi_bits, 3, multi_bits, 3,
                               -1.25, 1.75, 1, 1, 1.0, 1.0, 1.0f, MissingType::None);
-    cat_tree.SplitCategorical(0, 1, 1, single_bits, 1, single_bits, 1,
+    cat_tree.SplitCategorical(0, f1, 1, single_bits, 1, single_bits, 1,
                               0.5, -0.25, 1, 1, 1.0, 1.0, 1.0f, MissingType::None);
     VerifyTreeAgainstRef(cat_tree, data, subset);
   }
@@ -318,9 +353,9 @@ TEST(TreeDatasetScore, CategoricalSingleAndMultiWordAndSparseFallbackBitIdentica
   {
     RefTreeEvaluator mixed_tree(6, false, false);
     const uint32_t single_bits[1] = {0x00000033u};
-    mixed_tree.SplitCategorical(0, 1, 1, single_bits, 1, single_bits, 1,
+    mixed_tree.SplitCategorical(0, f1, 1, single_bits, 1, single_bits, 1,
                                 -1.0, 1.0, 1, 1, 1.0, 1.0, 1.0f, MissingType::None);
-    mixed_tree.Split(1, 2, 2, 2, 0.0, 2.5, -3.5, 1, 1, 1.0, 1.0, 1.0f, MissingType::None, true);
+    mixed_tree.Split(1, f2, 2, 2, 0.0, 2.5, -3.5, 1, 1, 1.0, 1.0, 1.0f, MissingType::None, true);
     VerifyTreeAgainstRef(mixed_tree, data, subset);
   }
 
@@ -369,6 +404,12 @@ TEST(TreeDatasetScore, VectorLeafStumpAndSplitBitIdentical) {
 }
 
 TEST(SerialTreeLearnerScore, LoadBalancedAndSmallPartitionsBitIdentical) {
+  struct ScopedOmpThreads {
+    int prev;
+    explicit ScopedOmpThreads(int n) : prev(OMP_NUM_THREADS()) { OMP_SET_NUM_THREADS(n); }
+    ~ScopedOmpThreads() { OMP_SET_NUM_THREADS(prev); }
+  } omp_guard(4);
+
   Config config;
   PartitionTestLearner learner(&config);
 
