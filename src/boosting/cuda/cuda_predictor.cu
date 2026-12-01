@@ -457,9 +457,13 @@ template void LaunchPredictContribKernel<float, float>(const DeviceForestView<fl
 template void LaunchPredictContribKernel<double, double>(const DeviceForestView<double>&, const DeviceRows<double>&,
                                                          int, int, int, int, double*, void*, cudaStream_t);
 template void LaunchPredictRawKernel<float, float>(const DeviceForestView<float>&, const DeviceRows<float>&, int, int,
-                                                   int, int, bool, const PredictPlan&, double*, cudaStream_t);
+                                                   int, int, const PredictPlan&, double*, cudaStream_t);
 template void LaunchPredictRawKernel<double, double>(const DeviceForestView<double>&, const DeviceRows<double>&, int,
-                                                     int, int, int, bool, const PredictPlan&, double*, cudaStream_t);
+                                                     int, int, int, const PredictPlan&, double*, cudaStream_t);
+template void LaunchPredictVectorKernel<float, float>(const DeviceForestView<float>&, const DeviceRows<float>&, int,
+                                                      int, int, int, size_t, double*, cudaStream_t);
+template void LaunchPredictVectorKernel<double, double>(const DeviceForestView<double>&, const DeviceRows<double>&, int,
+                                                        int, int, int, size_t, double*, cudaStream_t);
 template void LaunchPredictPairwiseJobs<float>(const PairwiseJob<float>*, int, const PairwiseJob<float>*, bool, bool,
                                                bool, size_t, cudaStream_t);
 template void LaunchPredictPairwiseJobs<double>(const PairwiseJob<double>*, int, const PairwiseJob<double>*, bool, bool,

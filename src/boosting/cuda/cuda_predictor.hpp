@@ -52,7 +52,7 @@ constexpr uint32_t kNodeFeatureMask = (1u << 28) - 1;
  *        (a global leaf index). A categorical node keeps its index into the bitset ranges in the bits of threshold.
  */
 template <typename T>
-struct PackedNode {
+struct alignas(sizeof(T) == 4 ? 16 : 8) PackedNode {
   T threshold;
   uint32_t feature_flags;
   int32_t left;
@@ -113,6 +113,7 @@ struct DeviceForestView {
   uint32_t feature_mask = 0;                  // (1u << feature_bits) - 1u
   int leaf_dim = 1;
   int max_depth = 0;                          // edges on the longest root-to-leaf path
+  int num_split_features = 0;                 // 1 + max split feature index in packed nodes (0 if all single-leaf)
   bool has_categorical = false;
   bool has_linear = false;
   bool fast_nan_missing = false;              // every numerical split uses MissingType::NaN with non-NaN threshold
@@ -213,8 +214,13 @@ void LaunchConvertOutputKernel(double* out, int64_t num_row, int num_output,
 /*! \brief launchers (cuda_predictor.cu); out is row-major [num_row][num_output] doubles */
 template <typename TIn, typename TThr>
 void LaunchPredictRawKernel(const DeviceForestView<TThr>& forest, const DeviceRows<TIn>& rows, int tree_begin,
-                            int num_iteration, int num_tree_per_iteration, int num_output, bool vector_leaf,
+                            int num_iteration, int num_tree_per_iteration, int num_output,
                             const PredictPlan& plan, double* out, cudaStream_t stream);
+
+template <typename TIn, typename TThr>
+void LaunchPredictVectorKernel(const DeviceForestView<TThr>& forest, const DeviceRows<TIn>& rows, int tree_begin,
+                               int num_tree, int num_output, int sms, size_t max_shared, double* out,
+                               cudaStream_t stream);
 
 /*!
  * \brief One model's prediction in a batched launch (LaunchPredictPairwiseJobs): the default mode on rows of its own,

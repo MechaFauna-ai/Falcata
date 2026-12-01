@@ -9,6 +9,7 @@
 
 #ifdef USE_CUDA
 
+#include <cstddef>
 #include <cstdint>
 
 namespace Falcata {
@@ -99,10 +100,41 @@ __device__ __forceinline__ int CategoricalNext(const PackedNode<TThr>& node, dou
   return node.right;
 }
 
+__device__ __forceinline__ PackedNode<float> LoadNode(const PackedNode<float>* nodes, int idx) {
+  static_assert(sizeof(PackedNode<float>) == 16, "PackedNode<float> must be 16 bytes");
+  static_assert(alignof(PackedNode<float>) == 16, "PackedNode<float> must be 16-byte aligned");
+  static_assert(offsetof(PackedNode<float>, threshold) == 0, "threshold offset");
+  static_assert(offsetof(PackedNode<float>, feature_flags) == 4, "feature_flags offset");
+  static_assert(offsetof(PackedNode<float>, left) == 8, "left offset");
+  static_assert(offsetof(PackedNode<float>, right) == 12, "right offset");
+  const uint4 u = __ldg(reinterpret_cast<const uint4*>(nodes + idx));
+  PackedNode<float> n;
+  n.threshold = __uint_as_float(u.x);
+  n.feature_flags = u.y;
+  n.left = static_cast<int32_t>(u.z);
+  n.right = static_cast<int32_t>(u.w);
+  return n;
+}
+
+__device__ __forceinline__ PackedNode<double> LoadNode(const PackedNode<double>* nodes, int idx) {
+  const PackedNode<double>* p = nodes + idx;
+  PackedNode<double> n;
+  n.threshold = __ldg(&p->threshold);
+  n.feature_flags = __ldg(&p->feature_flags);
+  n.left = __ldg(&p->left);
+  n.right = __ldg(&p->right);
+  return n;
+}
+
 // Tree::NumericalDecision; x is already zero-snapped, so IsZero(x) is x == 0
 template <typename TIn, typename TThr>
-__device__ __forceinline__ int NumericalNext(const PackedNode<TThr>& node, TIn x) {
+__device__ __forceinline__ int NumericalNext(const PackedNode<TThr>& node, TIn x, bool fast_nan = false) {
   const uint32_t ff = node.feature_flags;
+  if (fast_nan) {
+    // MissingType::NaN with non-NaN threshold: IEEE unordered/ordered compare handles NaN in one instruction
+    const bool left = (ff & kNodeDefaultLeft) ? !(x > node.threshold) : (x <= node.threshold);
+    return left ? node.left : node.right;
+  }
   const int missing = static_cast<int>((ff >> kNodeMissingShift) & 3u);
   if (isnan(x)) {
     if (missing == kMissingNaN || missing == kMissingZero) {
@@ -117,18 +149,18 @@ __device__ __forceinline__ int NumericalNext(const PackedNode<TThr>& node, TIn x
 
 template <typename TIn, typename TThr, bool HAS_CAT, typename Row>
 __device__ __forceinline__ int Step(const DeviceForestView<TThr>& forest, const Row& row, int node) {
-  const PackedNode<TThr> n = forest.nodes[node];
+  const PackedNode<TThr> n = LoadNode(forest.nodes, node);
   const TIn x = row(n.feature_flags & kNodeFeatureMask);
   if (HAS_CAT && (n.feature_flags & kNodeCategorical)) {
     return CategoricalNext(n, static_cast<double>(x), forest);
   }
-  return NumericalNext<TIn, TThr>(n, x);
+  return NumericalNext<TIn, TThr>(n, x, forest.fast_nan_missing);
 }
 
 /*! \brief the global leaf the row reaches in a tree */
 template <typename TIn, typename TThr, bool HAS_CAT, typename Row>
 __device__ __forceinline__ int FindLeaf(const DeviceForestView<TThr>& forest, const Row& row, int tree) {
-  int node = forest.tree_root[tree];
+  int node = __ldg(forest.tree_root + tree);
   while (node >= 0) {
     node = Step<TIn, TThr, HAS_CAT>(forest, row, node);
   }

@@ -234,6 +234,8 @@ class CUDAPackedForest {
     std::vector<int64_t> linear_begin(1, 0);
     std::vector<double> linear_const, linear_coeff;
     std::vector<int32_t> linear_feature;
+    bool fast_nan_missing = true;
+    int max_split_feature = -1;
     for (const Tree* tree : view.trees) {
       const Tree& t = *tree;
       const int num_leaves = P::NumLeaves(t);
@@ -264,6 +266,7 @@ class CUDAPackedForest {
           if (feature[i] < 0 || static_cast<uint32_t>(feature[i]) > kNodeFeatureMask) {
             Log::Fatal("CUDA predictor: split feature %d is outside [0, %u]", feature[i], kNodeFeatureMask);
           }
+          max_split_feature = std::max(max_split_feature, feature[i]);
           n.feature_flags = static_cast<uint32_t>(feature[i]);
           n.left = global(left[i]);
           n.right = global(right[i]);
@@ -284,6 +287,9 @@ class CUDAPackedForest {
           } else {
             n.threshold = ThresholdFor<T>(threshold[i]);
             const uint32_t missing = static_cast<uint32_t>((decision[i] >> 2) & 3);
+            if (missing != MissingType::NaN || std::isnan(n.threshold)) {
+              fast_nan_missing = false;
+            }
             n.feature_flags |= missing << kNodeMissingShift;
             if (decision[i] & kDefaultLeftMask) {
               n.feature_flags |= kNodeDefaultLeft;
@@ -325,6 +331,8 @@ class CUDAPackedForest {
       has_linear_ = has_linear_ || linear;
     }
     has_categorical_ = !cat_range.empty();
+    fast_nan_missing_ = fast_nan_missing;
+    num_split_features_ = max_split_feature + 1;
     if (cat_range.size() / 2 > std::numeric_limits<uint32_t>::max()) {
       Log::Fatal("CUDA predictor: more than 2^32 categorical splits");
     }
@@ -503,6 +511,7 @@ class CUDAPackedForest {
     v.linear_coeff = linear_coeff_.RawData();
     v.linear_feature = linear_feature_.RawData();
     v.leaf_dim = leaf_dim_;
+    v.num_split_features = num_split_features_;
     v.has_categorical = has_categorical_;
     v.has_linear = has_linear_;
     v.fast_nan_missing = fast_nan_missing_;
@@ -515,6 +524,7 @@ class CUDAPackedForest {
   int num_trees_ = 0;
   int leaf_dim_ = 1;
   int max_depth_ = 0;
+  int num_split_features_ = 0;
   bool has_categorical_ = false;
   bool has_linear_ = false;
   bool fast_nan_missing_ = false;
@@ -997,12 +1007,16 @@ void RunRows(const CUDAPackedForest& forest, const Boosting::TreeRangeView& view
                                        ctx.num_feature, reinterpret_cast<double*>(out) + r0 * width,
                                        ctx.contrib_scratch, stream);
     }
-  } else if (ctx.deterministic || view.vector_leaf) {
-    // vector leaves always add in tree order (one thread per row)
+  } else if (view.vector_leaf) {
+    // vector leaves always add in exact ascending tree order
+    const DeviceLimits& limits = LimitsOf(ctx.device);
+    LaunchPredictVectorKernel<T, T>(fv, rows, tree_begin, num_iteration, view.num_output, limits.sms,
+                                    limits.max_shared, reinterpret_cast<double*>(out), stream);
+  } else if (ctx.deterministic) {
     const PredictPlan plan = ChoosePlan(rows.num_row, rows.num_col, view.num_tree_per_iteration, sizeof(T),
                                         num_iteration * view.num_tree_per_iteration);
     LaunchPredictRawKernel<T, T>(fv, rows, tree_begin, num_iteration, view.num_tree_per_iteration, view.num_output,
-                                 view.vector_leaf, plan, reinterpret_cast<double*>(out), stream);
+                                 plan, reinterpret_cast<double*>(out), stream);
   } else {
     PairwisePlan plan = ChoosePairwisePlan(ctx.device, rows.num_row, rows.num_col, view.num_feature,
                                            view.num_tree_per_iteration, num_iteration, sizeof(T), ctx.max_depth);
