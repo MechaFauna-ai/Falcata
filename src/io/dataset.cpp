@@ -1474,6 +1474,146 @@ template void Dataset::PushDenseFloatRows<float>(const float* data, int32_t nrow
 template void Dataset::PushDenseFloatRows<double>(const double* data, int32_t nrow, int32_t ncol,
                                                   int is_row_major, data_size_t start_row);
 
+template <typename IndPtrT, typename DataT>
+void Dataset::PushCSRRows(const IndPtrT* indptr, const int32_t* indices, const DataT* data,
+                          int32_t nrow, data_size_t start_row, int push_threads, int tid_offset) {
+  if (is_finish_load_ || nrow <= 0 || num_total_features_ <= 0) {
+    return;
+  }
+  struct CSRColInfo {
+    Bin* target = nullptr;
+    const BinMapper* mapper = nullptr;
+    uint32_t most_freq_bin = 0;
+    uint32_t bin_add_offset = 0;
+  };
+  struct ZeroPushEntry {
+    int feature_idx;
+    Bin* target;
+    uint32_t zero_bin;
+  };
+
+  std::vector<CSRColInfo> col_info(static_cast<size_t>(num_total_features_));
+  std::vector<float*> col_raw_ptrs;
+  if (has_raw_) {
+    col_raw_ptrs.assign(static_cast<size_t>(num_total_features_), nullptr);
+  }
+  for (int col = 0; col < num_total_features_; ++col) {
+    const ColumnPushHandle h = GetColumnPushHandle(col);
+    if (h.target == nullptr) {
+      continue;
+    }
+    col_info[static_cast<size_t>(col)] = {h.target, h.mapper, h.most_freq_bin, h.bin_add_offset};
+    if (has_raw_) {
+      col_raw_ptrs[static_cast<size_t>(col)] = h.raw_data;
+    }
+  }
+
+  std::vector<ZeroPushEntry> zero_push_entries;
+  if (!feature_need_push_zeros_.empty()) {
+    zero_push_entries.reserve(feature_need_push_zeros_.size());
+    for (int fidx : feature_need_push_zeros_) {
+      const int real_col = real_feature_idx_[static_cast<size_t>(fidx)];
+      const ColumnPushHandle h = GetColumnPushHandle(real_col);
+      if (h.target != nullptr) {
+        const uint32_t zb = h.EncodeValue(0.0);
+        if (zb != Bin::kSkipBin) {
+          zero_push_entries.push_back({fidx, h.target, zb});
+        }
+      }
+    }
+  }
+
+  const int n_threads = std::max(1, push_threads);
+  const uint32_t num_total_u32 = static_cast<uint32_t>(num_total_features_);
+  const CSRColInfo* col_info_ptr = col_info.data();
+  const int* used_map_ptr = used_feature_map_.data();
+  float* const* raw_ptrs = col_raw_ptrs.empty() ? nullptr : col_raw_ptrs.data();
+  const int num_feat = num_features_;
+  const bool need_zeros = !zero_push_entries.empty();
+
+  auto dispatch = [&](auto need_zeros_tag, auto has_raw_tag) {
+    constexpr bool kNeedZeros = decltype(need_zeros_tag)::value;
+    constexpr bool kHasRaw = decltype(has_raw_tag)::value;
+    OMP_INIT_EX();
+    #pragma omp parallel num_threads(n_threads)
+    {
+      RowPushScratch scratch;
+      (void)scratch;
+      const int internal_tid = omp_get_thread_num() + tid_offset;
+      #pragma omp for schedule(static)
+      for (int32_t i = 0; i < nrow; ++i) {
+        OMP_LOOP_EX_BEGIN();
+        const data_size_t row_idx = start_row + i;
+        if constexpr (kNeedZeros) {
+          scratch.Prepare(num_feat);
+        }
+        const int64_t start = static_cast<int64_t>(indptr[i]);
+        const int64_t end = static_cast<int64_t>(indptr[i + 1]);
+        for (int64_t k = start; k < end; ++k) {
+          const int32_t col = indices[k];
+          if (static_cast<uint32_t>(col) >= num_total_u32) {
+            continue;
+          }
+          const CSRColInfo& info = col_info_ptr[col];
+          if (info.target == nullptr) {
+            continue;
+          }
+          if constexpr (kNeedZeros) {
+            scratch.Mark(used_map_ptr[col]);
+          }
+          const double val = static_cast<double>(data[k]);
+          const uint32_t b = info.mapper->ValueToBin(val);
+          if (b != info.most_freq_bin) {
+            info.target->Push(internal_tid, row_idx, b + info.bin_add_offset);
+          }
+          if constexpr (kHasRaw) {
+            float* raw = raw_ptrs[col];
+            if (raw != nullptr) {
+              raw[row_idx] = static_cast<float>(val);
+            }
+          }
+        }
+        if constexpr (kNeedZeros) {
+          for (const auto& zp : zero_push_entries) {
+            if (!scratch.IsMarked(zp.feature_idx)) {
+              zp.target->Push(internal_tid, row_idx, zp.zero_bin);
+            }
+          }
+        }
+        OMP_LOOP_EX_END();
+      }
+    }
+    OMP_THROW_EX();
+  };
+
+  if (!need_zeros && !has_raw_) {
+    dispatch(std::false_type{}, std::false_type{});
+  } else if (need_zeros && !has_raw_) {
+    dispatch(std::true_type{}, std::false_type{});
+  } else if (!need_zeros && has_raw_) {
+    dispatch(std::false_type{}, std::true_type{});
+  } else {
+    dispatch(std::true_type{}, std::true_type{});
+  }
+}
+
+template void Dataset::PushCSRRows<int32_t, float>(const int32_t* indptr, const int32_t* indices,
+                                                   const float* data, int32_t nrow,
+                                                   data_size_t start_row, int push_threads,
+                                                   int tid_offset);
+template void Dataset::PushCSRRows<int64_t, float>(const int64_t* indptr, const int32_t* indices,
+                                                   const float* data, int32_t nrow,
+                                                   data_size_t start_row, int push_threads,
+                                                   int tid_offset);
+template void Dataset::PushCSRRows<int32_t, double>(const int32_t* indptr, const int32_t* indices,
+                                                    const double* data, int32_t nrow,
+                                                    data_size_t start_row, int push_threads,
+                                                    int tid_offset);
+template void Dataset::PushCSRRows<int64_t, double>(const int64_t* indptr, const int32_t* indices,
+                                                    const double* data, int32_t nrow,
+                                                    data_size_t start_row, int push_threads,
+                                                    int tid_offset);
+
 void Dataset::FinishLoad() {
   if (is_finish_load_) {
     return;

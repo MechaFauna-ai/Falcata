@@ -340,6 +340,23 @@ class Bin {
     }
   }
 
+  /*!
+  * \brief Push a block of pre-encoded bins at explicit record indices, skipping ``kSkipBin`` entries.
+  *        Values must already be encoded exactly as FeatureGroup::PushData would push them.
+  * \param tid Thread id
+  * \param count Number of records
+  * \param indices Record indices
+  * \param bins Encoded bin values of the records
+  */
+  virtual void PushIndexedBlock(int tid, data_size_t count,
+                                const data_size_t* indices, const uint32_t* bins) {
+    for (data_size_t i = 0; i < count; ++i) {
+      if (bins[i] != kSkipBin) {
+        Push(tid, indices[i], bins[i]);
+      }
+    }
+  }
+
   virtual void CopySubrow(const Bin* full_bin, const data_size_t* used_indices, data_size_t num_used_indices) = 0;
   /*!
   * \brief Get bin iterator of this bin for specific feature
