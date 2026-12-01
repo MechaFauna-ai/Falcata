@@ -10,6 +10,8 @@
 #include "cuda_histogram_constructor_pair_joint.hpp"
 #include "cuda_pdl_launch.hpp"
 
+#include <algorithm>
+
 namespace Falcata {
 
 template <int N, bool PREFETCH, bool CODE5 = false>

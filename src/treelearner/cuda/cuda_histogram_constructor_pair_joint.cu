@@ -4,6 +4,7 @@
  */
 #ifdef USE_CUDA
 
+#include "cuda_histogram_constructor_pair_joint.hpp"
 #include "cuda_histogram_constructor_pair_joint_common.cuh"
 
 #include <Falcata/cuda/cuda_device_sm.hpp>
