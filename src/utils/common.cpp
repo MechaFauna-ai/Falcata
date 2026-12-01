@@ -16,13 +16,34 @@
 #include <system_error>
 #include <vector>
 
-// Floating-point std::from_chars / std::to_chars arrived late in the standard libraries (libstdc++ 11, MSVC 19.24,
-// libc++ 20), and each library defines __cpp_lib_to_chars only once it has them. Without them the conversions below go
-// through strtod / snprintf, which is slower but gives the same results.
-#if defined(__cpp_lib_to_chars) && __cpp_lib_to_chars >= 201611L && !defined(FALCATA_NO_FP_CHARCONV)
-#define FALCATA_HAS_FP_CHARCONV 1
+// Floating-point std::to_chars / std::from_chars arrived late in the standard libraries. libstdc++ (11+) and MSVC
+// (19.24+) announce both with __cpp_lib_to_chars. libc++ never defines that macro (its long double overloads are
+// missing), so ask it per function: to_chars since LLVM 14, from_chars since LLVM 20, and on Apple platforms only for
+// deployment targets whose system libc++ has them (to_chars: macOS 13.3, from_chars: macOS 26). Without them the
+// conversions below go through snprintf / strtod, which is slower but gives the same results.
+#if defined(FALCATA_NO_FP_CHARCONV)
+#define FALCATA_HAS_FP_TO_CHARS 0
+#define FALCATA_HAS_FP_FROM_CHARS 0
+#elif defined(_LIBCPP_VERSION)
+#if defined(_LIBCPP_AVAILABILITY_HAS_TO_CHARS_FLOATING_POINT) && _LIBCPP_AVAILABILITY_HAS_TO_CHARS_FLOATING_POINT
+#define FALCATA_HAS_FP_TO_CHARS 1
 #else
-#define FALCATA_HAS_FP_CHARCONV 0
+#define FALCATA_HAS_FP_TO_CHARS 0
+#endif
+#if defined(_LIBCPP_AVAILABILITY_HAS_FROM_CHARS_FLOATING_POINT) && _LIBCPP_AVAILABILITY_HAS_FROM_CHARS_FLOATING_POINT
+#define FALCATA_HAS_FP_FROM_CHARS 1
+#else
+#define FALCATA_HAS_FP_FROM_CHARS 0
+#endif
+#elif defined(__cpp_lib_to_chars) && __cpp_lib_to_chars >= 201611L
+#define FALCATA_HAS_FP_TO_CHARS 1
+#define FALCATA_HAS_FP_FROM_CHARS 1
+#else
+#define FALCATA_HAS_FP_TO_CHARS 0
+#define FALCATA_HAS_FP_FROM_CHARS 0
+#endif
+
+#if !FALCATA_HAS_FP_TO_CHARS || !FALCATA_HAS_FP_FROM_CHARS
 #include <clocale>
 #endif
 
@@ -32,13 +53,15 @@ namespace {
 
 inline bool IsDigit(char c) { return c >= '0' && c <= '9'; }
 
-#if !FALCATA_HAS_FP_CHARCONV
+#if !FALCATA_HAS_FP_TO_CHARS || !FALCATA_HAS_FP_FROM_CHARS
 /*! \brief The decimal point strtod and printf use in the current locale ('.' unless LC_NUMERIC was changed). */
 inline char LocaleDecimalPoint() {
   const std::lconv* lc = std::localeconv();
   return (lc != nullptr && lc->decimal_point != nullptr && lc->decimal_point[0] != '\0') ? lc->decimal_point[0] : '.';
 }
+#endif
 
+#if !FALCATA_HAS_FP_FROM_CHARS
 /*! \brief strtod over [first, last), a number in the grammar of ParseNumber, whatever the locale's decimal point. */
 inline bool StrtodToken(const char* first, const char* last, double* out) {
   const char point = LocaleDecimalPoint();
@@ -57,7 +80,7 @@ inline bool StrtodToken(const char* first, const char* last, double* out) {
   *out = std::strtod(tok.c_str(), &tok_end);
   return tok_end == tok.c_str() + tok.size();
 }
-#endif  // !FALCATA_HAS_FP_CHARCONV
+#endif  // !FALCATA_HAS_FP_FROM_CHARS
 
 /*!
  * \brief Reads the number at the start of a null-terminated string, whatever the locale.
@@ -127,7 +150,7 @@ const char* ParseNumber(const char* p, double* out) {
       exponent = -exponent;
     }
   }
-#if FALCATA_HAS_FP_CHARCONV
+#if FALCATA_HAS_FP_FROM_CHARS
   double value = 0.0;
   const std::from_chars_result result = std::from_chars(start, p, value);
   if (result.ec == std::errc() && result.ptr == p) {
@@ -229,7 +252,7 @@ inline void FormatFloatingToBuf(char* buffer, const size_t buf_len, const char* 
     std::memcpy(buffer, text, len + 1);
     return;
   }
-#if FALCATA_HAS_FP_CHARCONV
+#if FALCATA_HAS_FP_TO_CHARS
   if (buf_len == 0) {
     BufferTooSmall();
   }
