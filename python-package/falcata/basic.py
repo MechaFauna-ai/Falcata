@@ -6210,7 +6210,7 @@ class Booster:
                 deterministic=deterministic,
             )
         if (
-            is_ndarray
+            type(data) is np.ndarray
             and _FLC_PREDICT_MAT is not None
             and (predict_type == _C_API_PREDICT_NORMAL or predict_type == _C_API_PREDICT_RAW_SCORE)
             and data.ndim == 2

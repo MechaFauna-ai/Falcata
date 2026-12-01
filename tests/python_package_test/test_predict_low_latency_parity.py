@@ -24,9 +24,7 @@ def _make_dataset(seed: int, n: int, p: int, task: str):
             "verbose": -1,
         }
     elif task == "binary":
-        y = (X[:, 0] - 0.5 * X[:, 1] + rng.standard_normal(n) * 0.3 > 0).astype(
-            np.float64
-        )
+        y = (X[:, 0] - 0.5 * X[:, 1] + rng.standard_normal(n) * 0.3 > 0).astype(np.float64)
         params = {
             "objective": "binary",
             "device_type": "cpu",
@@ -103,9 +101,7 @@ def test_leaf_contrib_and_iteration_windows_bit_identical(task):
         # start_iteration / num_iteration windows
         for start_iter, num_iter in ((0, 10), (5, 10), (5, -1), (0, -1)):
             np.testing.assert_array_equal(
-                bst.predict(
-                    Xn, start_iteration=start_iter, num_iteration=num_iter, device="cpu"
-                ),
+                bst.predict(Xn, start_iteration=start_iter, num_iteration=num_iter, device="cpu"),
                 inner.predict(Xn, start_iteration=start_iter, num_iteration=num_iter),
             )
             np.testing.assert_array_equal(
@@ -169,9 +165,7 @@ def test_mutations_invalidate_cached_state():
     p1_before_reset = bst.predict(X1, device="cpu")
     bst.reset_parameter({"sigmoid": 2.0})
     p1_after_reset = bst.predict(X1, device="cpu")
-    np.testing.assert_array_equal(
-        p1_after_reset, _InnerPredictor.from_booster(bst, pred_parameter={}).predict(X1)
-    )
+    np.testing.assert_array_equal(p1_after_reset, _InnerPredictor.from_booster(bst, pred_parameter={}).predict(X1))
     assert not np.array_equal(p1_before_reset, p1_after_reset)
 
     # refit() produces a valid independent booster
@@ -232,9 +226,7 @@ def test_edge_cases_early_stop_zero_threshold_and_fallback_dtypes():
     ref = inner.predict(X_tiny)
     np.testing.assert_array_equal(bst.predict(X_tiny, device="cpu"), ref)
     for i in range(len(X_tiny)):
-        np.testing.assert_array_equal(
-            bst.predict(X_tiny[i : i + 1], device="cpu"), ref[i : i + 1]
-        )
+        np.testing.assert_array_equal(bst.predict(X_tiny[i : i + 1], device="cpu"), ref[i : i + 1])
 
     # pred_early_stop=True on single row and small batch
     inner_es = _InnerPredictor.from_booster(
@@ -262,9 +254,7 @@ def test_edge_cases_early_stop_zero_threshold_and_fallback_dtypes():
     X_be = X_tiny.astype(">f8")
     np.testing.assert_array_equal(bst.predict(X_be, device="cpu"), ref)
     X_i32 = np.ones((4, 6), dtype=np.int32)
-    np.testing.assert_array_equal(
-        bst.predict(X_i32, device="cpu"), inner.predict(X_i32)
-    )
+    np.testing.assert_array_equal(bst.predict(X_i32, device="cpu"), inner.predict(X_i32))
 
 
 def test_no_zero_threshold_sanitize_shortcut_bit_identical():
@@ -304,9 +294,7 @@ def test_no_zero_threshold_sanitize_shortcut_bit_identical():
         ref_zero = bst.predict(X_zero, raw_score=raw_score, device="cpu")
         for n in (1, 2, 8):
             np.testing.assert_array_equal(
-                bst.predict(
-                    np.ascontiguousarray(X_sub[:n]), raw_score=raw_score, device="cpu"
-                ),
+                bst.predict(np.ascontiguousarray(X_sub[:n]), raw_score=raw_score, device="cpu"),
                 ref_zero[:n],
             )
 
@@ -317,10 +305,7 @@ def test_concurrent_single_row_and_small_batch_predict():
     X_test = np.ascontiguousarray(X_train[:32])
     ref_full = _InnerPredictor.from_booster(bst, pred_parameter={}).predict(X_test)
     ref_by_iter = {
-        k: _InnerPredictor.from_booster(bst, pred_parameter={}).predict(
-            X_test, num_iteration=k
-        )
-        for k in (5, 10, 20)
+        k: _InnerPredictor.from_booster(bst, pred_parameter={}).predict(X_test, num_iteration=k) for k in (5, 10, 20)
     }
 
     def _worker(idx: int):
