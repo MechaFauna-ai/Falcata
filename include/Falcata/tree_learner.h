@@ -66,7 +66,7 @@ class TreeLearner {
     const score_t* /*grad_min_blocks*/, const score_t* /*grad_max_blocks*/,
     const score_t* /*hess_min_blocks*/, const score_t* /*hess_max_blocks*/,
     const score_t* /*for_gradients*/, const score_t* /*for_hessians*/,
-    data_size_t /*num_data*/, int /*num_blocks*/) {}
+    data_size_t /*num_data*/, int /*num_blocks*/, int /*plane*/) {}
   #endif  // USE_CUDA
 
   virtual void SetForcedSplit(const Json* forced_split_json) = 0;

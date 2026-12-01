@@ -1351,6 +1351,7 @@ if(BUILD_CPP_TEST)
         tests/cpp_tests/test_cuda_hist_slab_size.cpp
         tests/cpp_tests/test_cuda_learner_destructors.cpp
         tests/cpp_tests/test_cuda_multi_target_index.cpp
+        tests/cpp_tests/test_cuda_regression_objectives_chunk256.cpp
         tests/cpp_tests/test_cuda_random_advance.cpp
         tests/cpp_tests/test_cuda_rank_xendcg_query_bounds.cpp
         tests/cpp_tests/test_cuda_binary_init_score.cpp
