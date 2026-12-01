@@ -196,7 +196,7 @@ class MultiValDenseBin : public MultiValBin {
         const VAL_T* data_ptr = data_ptr_base + j_start;
         const int16_t gradient_16 = ORDERED ? gradients_and_hessians_ptr[i] : gradients_and_hessians_ptr[idx];
         const PACKED_HIST_T gradient_packed = (HIST_BITS == 8) ? gradient_16 :
-          ((static_cast<PACKED_HIST_T>(static_cast<int8_t>(gradient_16 >> 8)) << HIST_BITS) |
+          ((static_cast<PACKED_HIST_T>(static_cast<int8_t>(gradient_16 >> 8)) * (PACKED_HIST_T{1} << HIST_BITS)) |
           static_cast<PACKED_HIST_T>(gradient_16 & 0xff));
         for (int j = 0; j < num_feature_; ++j) {
           const uint32_t bin = static_cast<uint32_t>(data_ptr[j]);
@@ -211,7 +211,7 @@ class MultiValDenseBin : public MultiValBin {
       const VAL_T* data_ptr = data_ptr_base + j_start;
       const int16_t gradient_16 = ORDERED ? gradients_and_hessians_ptr[i] : gradients_and_hessians_ptr[idx];
       const PACKED_HIST_T gradient_packed = (HIST_BITS == 8) ? gradient_16 :
-          ((static_cast<PACKED_HIST_T>(static_cast<int8_t>(gradient_16 >> 8)) << HIST_BITS) |
+          ((static_cast<PACKED_HIST_T>(static_cast<int8_t>(gradient_16 >> 8)) * (PACKED_HIST_T{1} << HIST_BITS)) |
           static_cast<PACKED_HIST_T>(gradient_16 & 0xff));
       for (int j = 0; j < num_feature_; ++j) {
         const uint32_t bin = static_cast<uint32_t>(data_ptr[j]);
@@ -316,30 +316,52 @@ class MultiValDenseBin : public MultiValBin {
     if (SUBROW) {
       CHECK_EQ(num_data_, num_used_indices);
     }
+    if (num_data_ <= 0 || num_feature_ <= 0) {
+      return;
+    }
     int n_block = 1;
     data_size_t block_size = num_data_;
     Threading::BlockInfo<data_size_t>(num_data_, 1024, &n_block,
                                       &block_size);
-#pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static, 1)
-    for (int tid = 0; tid < n_block; ++tid) {
-      data_size_t start = tid * block_size;
-      data_size_t end = std::min(num_data_, start + block_size);
-      for (data_size_t i = start; i < end; ++i) {
-        const auto j_start = RowPtr(i);
-        const auto other_j_start =
-            SUBROW ? other_bin->RowPtr(used_indices[i]) : other_bin->RowPtr(i);
-        for (int j = 0; j < num_feature_; ++j) {
-          if (SUBCOL) {
-            if (other_bin->data_[other_j_start + used_feature_index[j]] > 0) {
-              data_[j_start + j] = static_cast<VAL_T>(
-                  other_bin->data_[other_j_start + used_feature_index[j]]);
+    VAL_T* dst_base = data_.data();
+    const VAL_T* src_base = other_bin->data_.data();
+    const size_t row_bytes = static_cast<size_t>(num_feature_) * sizeof(VAL_T);
+    const int* used_fidx = SUBCOL ? used_feature_index.data() : nullptr;
+
+    auto copy_range = [&](data_size_t start, data_size_t end) {
+      if constexpr (!SUBCOL) {
+        for (data_size_t i = start; i < end; ++i) {
+          const auto j_start = RowPtr(i);
+          const auto other_j_start =
+              SUBROW ? other_bin->RowPtr(used_indices[i]) : other_bin->RowPtr(i);
+          std::memcpy(dst_base + j_start, src_base + other_j_start, row_bytes);
+        }
+      } else {
+        for (data_size_t i = start; i < end; ++i) {
+          VAL_T* FALCATA_MVDB_RESTRICT dst_row = dst_base + RowPtr(i);
+          const VAL_T* FALCATA_MVDB_RESTRICT src_row =
+              src_base + (SUBROW ? other_bin->RowPtr(used_indices[i]) : other_bin->RowPtr(i));
+          for (int j = 0; j < num_feature_; ++j) {
+            const VAL_T val = src_row[used_fidx[j]];
+            if constexpr (std::is_unsigned<VAL_T>::value) {
+              dst_row[j] = val;
             } else {
-              data_[j_start + j] = 0;
+              dst_row[j] = val > 0 ? val : static_cast<VAL_T>(0);
             }
-          } else {
-            data_[j_start + j] =
-                static_cast<VAL_T>(other_bin->data_[other_j_start + j]);
           }
+        }
+      }
+    };
+
+    if (n_block <= 1) {
+      copy_range(0, num_data_);
+    } else {
+#pragma omp parallel for num_threads(n_block) schedule(static, 1)
+      for (int tid = 0; tid < n_block; ++tid) {
+        data_size_t start = tid * block_size;
+        data_size_t end = std::min(num_data_, start + block_size);
+        if (start < end) {
+          copy_range(start, end);
         }
       }
     }
