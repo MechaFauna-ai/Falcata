@@ -8007,8 +8007,8 @@ void CUDASingleGPUTreeLearner::RenewTreeOutput(Tree* tree, const ObjectiveFuncti
           cuda_tree->SetLeafOutput(i, outputs[i] / n_nozeroworker_perleaf[i]);
         }
       }
+      cuda_tree->SyncLeafOutputFromHostToCUDA();
     }
-    cuda_tree->SyncLeafOutputFromHostToCUDA();
   }
 }
 
