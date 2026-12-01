@@ -57,21 +57,26 @@ class NDCGMetric:public Metric {
         sum_query_weights_ += query_weights_[i];
       }
     }
-    inverse_max_dcgs_.resize(num_queries_);
+    const size_t num_eval = eval_at_.size();
+    inverse_max_dcgs_.assign(static_cast<size_t>(num_queries_) * num_eval, 0.0);
     // cache the inverse max DCG for all queries, used to calculate NDCG
-    #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static)
-    for (data_size_t i = 0; i < num_queries_; ++i) {
-      inverse_max_dcgs_[i].resize(eval_at_.size(), 0.0f);
-      DCGCalculator::CalMaxDCG(eval_at_, label_ + query_boundaries_[i],
-                               query_boundaries_[i + 1] - query_boundaries_[i],
-                               &inverse_max_dcgs_[i]);
-      for (size_t j = 0; j < inverse_max_dcgs_[i].size(); ++j) {
-        if (inverse_max_dcgs_[i][j] > 0.0f) {
-          inverse_max_dcgs_[i][j] = 1.0f / inverse_max_dcgs_[i][j];
-        } else {
-          // marking negative for all negative queries.
-          // if one meet this query, it's ndcg will be set as -1.
-          inverse_max_dcgs_[i][j] = -1.0f;
+    #pragma omp parallel num_threads(OMP_NUM_THREADS())
+    {
+      std::vector<double> tmp_max_dcg(num_eval, 0.0);
+      #pragma omp for schedule(static) nowait
+      for (data_size_t i = 0; i < num_queries_; ++i) {
+        DCGCalculator::CalMaxDCG(eval_at_, label_ + query_boundaries_[i],
+                                 query_boundaries_[i + 1] - query_boundaries_[i],
+                                 &tmp_max_dcg);
+        double* const dst = inverse_max_dcgs_.data() + static_cast<size_t>(i) * num_eval;
+        for (size_t j = 0; j < num_eval; ++j) {
+          if (tmp_max_dcg[j] > 0.0f) {
+            dst[j] = 1.0f / tmp_max_dcg[j];
+          } else {
+            // marking negative for all negative queries.
+            // if one meet this query, it's ndcg will be set as -1.
+            dst[j] = -1.0f;
+          }
         }
       }
     }
@@ -86,59 +91,109 @@ class NDCGMetric:public Metric {
   }
 
   std::vector<double> Eval(const double* score, const ObjectiveFunction*) const override {
-    int num_threads = OMP_NUM_THREADS();
-    // some buffers for multi-threading sum up
-    std::vector<std::vector<double>> result_buffer_;
-    for (int i = 0; i < num_threads; ++i) {
-      result_buffer_.emplace_back(eval_at_.size(), 0.0f);
-    }
-    std::vector<double> tmp_dcg(eval_at_.size(), 0.0f);
+    const int num_threads = OMP_NUM_THREADS();
+    const size_t num_eval = eval_at_.size();
+    // Cache-line pad per-thread accumulators (8 doubles = 64 bytes) to eliminate false sharing.
+    const size_t stride = ((num_eval + 7) / 8) * 8;
+    std::vector<double> result_buffer(static_cast<size_t>(num_threads) * stride, 0.0);
+    const double* const inv_max_dcgs = inverse_max_dcgs_.data();
     if (query_weights_ == nullptr) {
-      #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static) firstprivate(tmp_dcg)
-      for (data_size_t i = 0; i < num_queries_; ++i) {
+      #pragma omp parallel num_threads(num_threads)
+      {
         const int tid = omp_get_thread_num();
-        // if all doc in this query are all negative, let its NDCG=1
-        if (inverse_max_dcgs_[i][0] <= 0.0f) {
-          for (size_t j = 0; j < eval_at_.size(); ++j) {
-            result_buffer_[tid][j] += 1.0f;
+        double local_res_stack[16];
+        double tmp_dcg_stack[16];
+        std::vector<double> local_res_heap;
+        std::vector<double> tmp_dcg_heap;
+        double* local_res = local_res_stack;
+        double* tmp_dcg = tmp_dcg_stack;
+        if (num_eval <= 16) {
+          for (size_t j = 0; j < num_eval; ++j) {
+            local_res_stack[j] = 0.0;
           }
         } else {
-          // calculate DCG
-          DCGCalculator::CalDCG(eval_at_, label_ + query_boundaries_[i],
-                                score + query_boundaries_[i],
-                                query_boundaries_[i + 1] - query_boundaries_[i], &tmp_dcg);
-          // calculate NDCG
-          for (size_t j = 0; j < eval_at_.size(); ++j) {
-            result_buffer_[tid][j] += tmp_dcg[j] * inverse_max_dcgs_[i][j];
+          local_res_heap.assign(num_eval, 0.0);
+          tmp_dcg_heap.resize(num_eval, 0.0);
+          local_res = local_res_heap.data();
+          tmp_dcg = tmp_dcg_heap.data();
+        }
+        std::vector<DCGCalculator::ScoreIndex> dcg_ws;
+        #pragma omp for schedule(static) nowait
+        for (data_size_t i = 0; i < num_queries_; ++i) {
+          const double* const query_inv = inv_max_dcgs + static_cast<size_t>(i) * num_eval;
+          // if all doc in this query are all negative, let its NDCG=1
+          if (query_inv[0] <= 0.0f) {
+            for (size_t j = 0; j < num_eval; ++j) {
+              local_res[j] += 1.0f;
+            }
+          } else {
+            // calculate DCG
+            const data_size_t start = query_boundaries_[i];
+            const data_size_t cnt = query_boundaries_[i + 1] - start;
+            DCGCalculator::CalDCG(eval_at_, label_ + start, score + start, cnt, tmp_dcg, &dcg_ws);
+            // calculate NDCG
+            for (size_t j = 0; j < num_eval; ++j) {
+              local_res[j] += tmp_dcg[j] * query_inv[j];
+            }
           }
+        }
+        double* const out_row = result_buffer.data() + static_cast<size_t>(tid) * stride;
+        for (size_t j = 0; j < num_eval; ++j) {
+          out_row[j] = local_res[j];
         }
       }
     } else {
-      #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static) firstprivate(tmp_dcg)
-      for (data_size_t i = 0; i < num_queries_; ++i) {
+      #pragma omp parallel num_threads(num_threads)
+      {
         const int tid = omp_get_thread_num();
-        // if all doc in this query are all negative, let its NDCG=1 (weighted like any other query)
-        if (inverse_max_dcgs_[i][0] <= 0.0f) {
-          for (size_t j = 0; j < eval_at_.size(); ++j) {
-            result_buffer_[tid][j] += query_weights_[i];
+        double local_res_stack[16];
+        double tmp_dcg_stack[16];
+        std::vector<double> local_res_heap;
+        std::vector<double> tmp_dcg_heap;
+        double* local_res = local_res_stack;
+        double* tmp_dcg = tmp_dcg_stack;
+        if (num_eval <= 16) {
+          for (size_t j = 0; j < num_eval; ++j) {
+            local_res_stack[j] = 0.0;
           }
         } else {
-          // calculate DCG
-          DCGCalculator::CalDCG(eval_at_, label_ + query_boundaries_[i],
-                                score + query_boundaries_[i],
-                                query_boundaries_[i + 1] - query_boundaries_[i], &tmp_dcg);
-          // calculate NDCG
-          for (size_t j = 0; j < eval_at_.size(); ++j) {
-            result_buffer_[tid][j] += tmp_dcg[j] * inverse_max_dcgs_[i][j] * query_weights_[i];
+          local_res_heap.assign(num_eval, 0.0);
+          tmp_dcg_heap.resize(num_eval, 0.0);
+          local_res = local_res_heap.data();
+          tmp_dcg = tmp_dcg_heap.data();
+        }
+        std::vector<DCGCalculator::ScoreIndex> dcg_ws;
+        #pragma omp for schedule(static) nowait
+        for (data_size_t i = 0; i < num_queries_; ++i) {
+          const double* const query_inv = inv_max_dcgs + static_cast<size_t>(i) * num_eval;
+          const label_t q_weight = query_weights_[i];
+          // if all doc in this query are all negative, let its NDCG=1 (weighted like any other query)
+          if (query_inv[0] <= 0.0f) {
+            for (size_t j = 0; j < num_eval; ++j) {
+              local_res[j] += q_weight;
+            }
+          } else {
+            // calculate DCG
+            const data_size_t start = query_boundaries_[i];
+            const data_size_t cnt = query_boundaries_[i + 1] - start;
+            DCGCalculator::CalDCG(eval_at_, label_ + start, score + start, cnt, tmp_dcg, &dcg_ws);
+            // calculate NDCG
+            for (size_t j = 0; j < num_eval; ++j) {
+              local_res[j] += tmp_dcg[j] * query_inv[j] * q_weight;
+            }
           }
+        }
+        double* const out_row = result_buffer.data() + static_cast<size_t>(tid) * stride;
+        for (size_t j = 0; j < num_eval; ++j) {
+          out_row[j] = local_res[j];
         }
       }
     }
-    // Get final average NDCG
-    std::vector<double> result(eval_at_.size(), 0.0f);
-    for (size_t j = 0; j < result.size(); ++j) {
+    // Get final average NDCG (exact ascending tid reduction order)
+    std::vector<double> result(num_eval, 0.0);
+    for (size_t j = 0; j < num_eval; ++j) {
       for (int i = 0; i < num_threads; ++i) {
-        result[j] += result_buffer_[i][j];
+        result[j] += result_buffer[static_cast<size_t>(i) * stride + j];
       }
       result[j] /= sum_query_weights_;
     }
@@ -162,8 +217,8 @@ class NDCGMetric:public Metric {
   double sum_query_weights_;
   /*! \brief Evaluate position of NDCG */
   std::vector<data_size_t> eval_at_;
-  /*! \brief Cache the inverse max dcg for all queries */
-  std::vector<std::vector<double>> inverse_max_dcgs_;
+  /*! \brief Cache the inverse max dcg for all queries (flattened [num_queries_ * eval_at_.size()]) */
+  std::vector<double> inverse_max_dcgs_;
 };
 
 }  // namespace Falcata

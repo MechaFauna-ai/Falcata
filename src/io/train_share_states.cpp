@@ -8,10 +8,385 @@
 #include <Falcata/train_share_states.h>
 
 #include <algorithm>
+#include <cstring>
 #include <memory>
+#include <type_traits>
 #include <vector>
 
+#if defined(__AVX2__)
+#include <immintrin.h>
+#define FALCATA_TSS_USE_AVX2_STATIC 1
+#define FALCATA_TSS_USE_AVX2_RUNTIME 0
+#define FALCATA_TSS_USE_SSE2 1
+#elif (defined(__GNUC__) || defined(__clang__)) && defined(__x86_64__) && !defined(_WIN32)
+#include <immintrin.h>
+#define FALCATA_TSS_USE_AVX2_STATIC 0
+#define FALCATA_TSS_USE_AVX2_RUNTIME 1
+#define FALCATA_TSS_USE_SSE2 1
+#elif defined(__SSE2__) || (defined(_M_X64) && !defined(_M_ARM64EC)) || \
+    (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
+#include <emmintrin.h>
+#define FALCATA_TSS_USE_AVX2_STATIC 0
+#define FALCATA_TSS_USE_AVX2_RUNTIME 0
+#define FALCATA_TSS_USE_SSE2 1
+#else
+#define FALCATA_TSS_USE_AVX2_STATIC 0
+#define FALCATA_TSS_USE_AVX2_RUNTIME 0
+#define FALCATA_TSS_USE_SSE2 0
+#endif
+
+#if defined(_MSC_VER)
+#define FALCATA_TSS_RESTRICT __restrict
+#elif defined(__GNUC__) || defined(__clang__)
+#define FALCATA_TSS_RESTRICT __restrict__
+#else
+#define FALCATA_TSS_RESTRICT
+#endif
+
 namespace Falcata {
+
+namespace {
+
+// 512 doubles = 4 KiB (256 bins) per tile keeps dst hot in L1d while streaming
+// up to 4 source blocks sequentially in exact ascending tid order.
+constexpr int kHistMergeTileDoubles = 512;
+constexpr int kHistMergeTileIntBins = 512;
+
+#if FALCATA_TSS_USE_AVX2_STATIC || FALCATA_TSS_USE_AVX2_RUNTIME
+#if FALCATA_TSS_USE_AVX2_RUNTIME
+__attribute__((target("avx2")))
+#endif
+void HistMergeDoubleRangeAVX2(double* FALCATA_TSS_RESTRICT dst,
+                              const double* FALCATA_TSS_RESTRICT base_src,
+                              size_t stride,
+                              int n_src,
+                              int start_elem,
+                              int end_elem) {
+  for (int tile_start = start_elem; tile_start < end_elem; tile_start += kHistMergeTileDoubles) {
+    const int tile_end = std::min(tile_start + kHistMergeTileDoubles, end_elem);
+    int s = 0;
+    for (; s + 3 < n_src; s += 4) {
+      const double* FALCATA_TSS_RESTRICT src0 = base_src + stride * static_cast<size_t>(s);
+      const double* FALCATA_TSS_RESTRICT src1 = base_src + stride * static_cast<size_t>(s + 1);
+      const double* FALCATA_TSS_RESTRICT src2 = base_src + stride * static_cast<size_t>(s + 2);
+      const double* FALCATA_TSS_RESTRICT src3 = base_src + stride * static_cast<size_t>(s + 3);
+      int i = tile_start;
+      for (; i + 16 <= tile_end; i += 16) {
+        __m256d v0 = _mm256_loadu_pd(dst + i);
+        __m256d v1 = _mm256_loadu_pd(dst + i + 4);
+        __m256d v2 = _mm256_loadu_pd(dst + i + 8);
+        __m256d v3 = _mm256_loadu_pd(dst + i + 12);
+
+        v0 = _mm256_add_pd(v0, _mm256_loadu_pd(src0 + i));
+        v1 = _mm256_add_pd(v1, _mm256_loadu_pd(src0 + i + 4));
+        v2 = _mm256_add_pd(v2, _mm256_loadu_pd(src0 + i + 8));
+        v3 = _mm256_add_pd(v3, _mm256_loadu_pd(src0 + i + 12));
+
+        v0 = _mm256_add_pd(v0, _mm256_loadu_pd(src1 + i));
+        v1 = _mm256_add_pd(v1, _mm256_loadu_pd(src1 + i + 4));
+        v2 = _mm256_add_pd(v2, _mm256_loadu_pd(src1 + i + 8));
+        v3 = _mm256_add_pd(v3, _mm256_loadu_pd(src1 + i + 12));
+
+        v0 = _mm256_add_pd(v0, _mm256_loadu_pd(src2 + i));
+        v1 = _mm256_add_pd(v1, _mm256_loadu_pd(src2 + i + 4));
+        v2 = _mm256_add_pd(v2, _mm256_loadu_pd(src2 + i + 8));
+        v3 = _mm256_add_pd(v3, _mm256_loadu_pd(src2 + i + 12));
+
+        v0 = _mm256_add_pd(v0, _mm256_loadu_pd(src3 + i));
+        v1 = _mm256_add_pd(v1, _mm256_loadu_pd(src3 + i + 4));
+        v2 = _mm256_add_pd(v2, _mm256_loadu_pd(src3 + i + 8));
+        v3 = _mm256_add_pd(v3, _mm256_loadu_pd(src3 + i + 12));
+
+        _mm256_storeu_pd(dst + i, v0);
+        _mm256_storeu_pd(dst + i + 4, v1);
+        _mm256_storeu_pd(dst + i + 8, v2);
+        _mm256_storeu_pd(dst + i + 12, v3);
+      }
+      for (; i + 4 <= tile_end; i += 4) {
+        __m256d v0 = _mm256_loadu_pd(dst + i);
+        v0 = _mm256_add_pd(v0, _mm256_loadu_pd(src0 + i));
+        v0 = _mm256_add_pd(v0, _mm256_loadu_pd(src1 + i));
+        v0 = _mm256_add_pd(v0, _mm256_loadu_pd(src2 + i));
+        v0 = _mm256_add_pd(v0, _mm256_loadu_pd(src3 + i));
+        _mm256_storeu_pd(dst + i, v0);
+      }
+      for (; i < tile_end; ++i) {
+        double acc = dst[i];
+        acc += src0[i];
+        acc += src1[i];
+        acc += src2[i];
+        acc += src3[i];
+        dst[i] = acc;
+      }
+    }
+    if (s + 1 < n_src) {
+      const double* FALCATA_TSS_RESTRICT src0 = base_src + stride * static_cast<size_t>(s);
+      const double* FALCATA_TSS_RESTRICT src1 = base_src + stride * static_cast<size_t>(s + 1);
+      int i = tile_start;
+      for (; i + 16 <= tile_end; i += 16) {
+        __m256d v0 = _mm256_loadu_pd(dst + i);
+        __m256d v1 = _mm256_loadu_pd(dst + i + 4);
+        __m256d v2 = _mm256_loadu_pd(dst + i + 8);
+        __m256d v3 = _mm256_loadu_pd(dst + i + 12);
+
+        v0 = _mm256_add_pd(v0, _mm256_loadu_pd(src0 + i));
+        v1 = _mm256_add_pd(v1, _mm256_loadu_pd(src0 + i + 4));
+        v2 = _mm256_add_pd(v2, _mm256_loadu_pd(src0 + i + 8));
+        v3 = _mm256_add_pd(v3, _mm256_loadu_pd(src0 + i + 12));
+
+        v0 = _mm256_add_pd(v0, _mm256_loadu_pd(src1 + i));
+        v1 = _mm256_add_pd(v1, _mm256_loadu_pd(src1 + i + 4));
+        v2 = _mm256_add_pd(v2, _mm256_loadu_pd(src1 + i + 8));
+        v3 = _mm256_add_pd(v3, _mm256_loadu_pd(src1 + i + 12));
+
+        _mm256_storeu_pd(dst + i, v0);
+        _mm256_storeu_pd(dst + i + 4, v1);
+        _mm256_storeu_pd(dst + i + 8, v2);
+        _mm256_storeu_pd(dst + i + 12, v3);
+      }
+      for (; i + 4 <= tile_end; i += 4) {
+        __m256d v0 = _mm256_loadu_pd(dst + i);
+        v0 = _mm256_add_pd(v0, _mm256_loadu_pd(src0 + i));
+        v0 = _mm256_add_pd(v0, _mm256_loadu_pd(src1 + i));
+        _mm256_storeu_pd(dst + i, v0);
+      }
+      for (; i < tile_end; ++i) {
+        double acc = dst[i];
+        acc += src0[i];
+        acc += src1[i];
+        dst[i] = acc;
+      }
+      s += 2;
+    }
+    if (s < n_src) {
+      const double* FALCATA_TSS_RESTRICT src = base_src + stride * static_cast<size_t>(s);
+      int i = tile_start;
+      for (; i + 16 <= tile_end; i += 16) {
+        _mm256_storeu_pd(dst + i, _mm256_add_pd(_mm256_loadu_pd(dst + i), _mm256_loadu_pd(src + i)));
+        _mm256_storeu_pd(dst + i + 4, _mm256_add_pd(_mm256_loadu_pd(dst + i + 4), _mm256_loadu_pd(src + i + 4)));
+        _mm256_storeu_pd(dst + i + 8, _mm256_add_pd(_mm256_loadu_pd(dst + i + 8), _mm256_loadu_pd(src + i + 8)));
+        _mm256_storeu_pd(dst + i + 12, _mm256_add_pd(_mm256_loadu_pd(dst + i + 12), _mm256_loadu_pd(src + i + 12)));
+      }
+      for (; i + 4 <= tile_end; i += 4) {
+        _mm256_storeu_pd(dst + i, _mm256_add_pd(_mm256_loadu_pd(dst + i), _mm256_loadu_pd(src + i)));
+      }
+      for (; i < tile_end; ++i) {
+        dst[i] += src[i];
+      }
+    }
+  }
+}
+#endif
+
+#if FALCATA_TSS_USE_SSE2 && !FALCATA_TSS_USE_AVX2_STATIC
+void HistMergeDoubleRangeSSE2(double* FALCATA_TSS_RESTRICT dst,
+                              const double* FALCATA_TSS_RESTRICT base_src,
+                              size_t stride,
+                              int n_src,
+                              int start_elem,
+                              int end_elem) {
+  for (int tile_start = start_elem; tile_start < end_elem; tile_start += kHistMergeTileDoubles) {
+    const int tile_end = std::min(tile_start + kHistMergeTileDoubles, end_elem);
+    int s = 0;
+    for (; s + 3 < n_src; s += 4) {
+      const double* FALCATA_TSS_RESTRICT src0 = base_src + stride * static_cast<size_t>(s);
+      const double* FALCATA_TSS_RESTRICT src1 = base_src + stride * static_cast<size_t>(s + 1);
+      const double* FALCATA_TSS_RESTRICT src2 = base_src + stride * static_cast<size_t>(s + 2);
+      const double* FALCATA_TSS_RESTRICT src3 = base_src + stride * static_cast<size_t>(s + 3);
+      int i = tile_start;
+      for (; i + 8 <= tile_end; i += 8) {
+        __m128d v0 = _mm_loadu_pd(dst + i);
+        __m128d v1 = _mm_loadu_pd(dst + i + 2);
+        __m128d v2 = _mm_loadu_pd(dst + i + 4);
+        __m128d v3 = _mm_loadu_pd(dst + i + 6);
+
+        v0 = _mm_add_pd(v0, _mm_loadu_pd(src0 + i));
+        v1 = _mm_add_pd(v1, _mm_loadu_pd(src0 + i + 2));
+        v2 = _mm_add_pd(v2, _mm_loadu_pd(src0 + i + 4));
+        v3 = _mm_add_pd(v3, _mm_loadu_pd(src0 + i + 6));
+
+        v0 = _mm_add_pd(v0, _mm_loadu_pd(src1 + i));
+        v1 = _mm_add_pd(v1, _mm_loadu_pd(src1 + i + 2));
+        v2 = _mm_add_pd(v2, _mm_loadu_pd(src1 + i + 4));
+        v3 = _mm_add_pd(v3, _mm_loadu_pd(src1 + i + 6));
+
+        v0 = _mm_add_pd(v0, _mm_loadu_pd(src2 + i));
+        v1 = _mm_add_pd(v1, _mm_loadu_pd(src2 + i + 2));
+        v2 = _mm_add_pd(v2, _mm_loadu_pd(src2 + i + 4));
+        v3 = _mm_add_pd(v3, _mm_loadu_pd(src2 + i + 6));
+
+        v0 = _mm_add_pd(v0, _mm_loadu_pd(src3 + i));
+        v1 = _mm_add_pd(v1, _mm_loadu_pd(src3 + i + 2));
+        v2 = _mm_add_pd(v2, _mm_loadu_pd(src3 + i + 4));
+        v3 = _mm_add_pd(v3, _mm_loadu_pd(src3 + i + 6));
+
+        _mm_storeu_pd(dst + i, v0);
+        _mm_storeu_pd(dst + i + 2, v1);
+        _mm_storeu_pd(dst + i + 4, v2);
+        _mm_storeu_pd(dst + i + 6, v3);
+      }
+      for (; i + 2 <= tile_end; i += 2) {
+        __m128d v0 = _mm_loadu_pd(dst + i);
+        v0 = _mm_add_pd(v0, _mm_loadu_pd(src0 + i));
+        v0 = _mm_add_pd(v0, _mm_loadu_pd(src1 + i));
+        v0 = _mm_add_pd(v0, _mm_loadu_pd(src2 + i));
+        v0 = _mm_add_pd(v0, _mm_loadu_pd(src3 + i));
+        _mm_storeu_pd(dst + i, v0);
+      }
+      for (; i < tile_end; ++i) {
+        double acc = dst[i];
+        acc += src0[i];
+        acc += src1[i];
+        acc += src2[i];
+        acc += src3[i];
+        dst[i] = acc;
+      }
+    }
+    if (s + 1 < n_src) {
+      const double* FALCATA_TSS_RESTRICT src0 = base_src + stride * static_cast<size_t>(s);
+      const double* FALCATA_TSS_RESTRICT src1 = base_src + stride * static_cast<size_t>(s + 1);
+      int i = tile_start;
+      for (; i + 8 <= tile_end; i += 8) {
+        __m128d v0 = _mm_loadu_pd(dst + i);
+        __m128d v1 = _mm_loadu_pd(dst + i + 2);
+        __m128d v2 = _mm_loadu_pd(dst + i + 4);
+        __m128d v3 = _mm_loadu_pd(dst + i + 6);
+
+        v0 = _mm_add_pd(v0, _mm_loadu_pd(src0 + i));
+        v1 = _mm_add_pd(v1, _mm_loadu_pd(src0 + i + 2));
+        v2 = _mm_add_pd(v2, _mm_loadu_pd(src0 + i + 4));
+        v3 = _mm_add_pd(v3, _mm_loadu_pd(src0 + i + 6));
+
+        v0 = _mm_add_pd(v0, _mm_loadu_pd(src1 + i));
+        v1 = _mm_add_pd(v1, _mm_loadu_pd(src1 + i + 2));
+        v2 = _mm_add_pd(v2, _mm_loadu_pd(src1 + i + 4));
+        v3 = _mm_add_pd(v3, _mm_loadu_pd(src1 + i + 6));
+
+        _mm_storeu_pd(dst + i, v0);
+        _mm_storeu_pd(dst + i + 2, v1);
+        _mm_storeu_pd(dst + i + 4, v2);
+        _mm_storeu_pd(dst + i + 6, v3);
+      }
+      for (; i + 2 <= tile_end; i += 2) {
+        __m128d v0 = _mm_loadu_pd(dst + i);
+        v0 = _mm_add_pd(v0, _mm_loadu_pd(src0 + i));
+        v0 = _mm_add_pd(v0, _mm_loadu_pd(src1 + i));
+        _mm_storeu_pd(dst + i, v0);
+      }
+      for (; i < tile_end; ++i) {
+        double acc = dst[i];
+        acc += src0[i];
+        acc += src1[i];
+        dst[i] = acc;
+      }
+      s += 2;
+    }
+    if (s < n_src) {
+      const double* FALCATA_TSS_RESTRICT src = base_src + stride * static_cast<size_t>(s);
+      int i = tile_start;
+      for (; i + 8 <= tile_end; i += 8) {
+        _mm_storeu_pd(dst + i, _mm_add_pd(_mm_loadu_pd(dst + i), _mm_loadu_pd(src + i)));
+        _mm_storeu_pd(dst + i + 2, _mm_add_pd(_mm_loadu_pd(dst + i + 2), _mm_loadu_pd(src + i + 2)));
+        _mm_storeu_pd(dst + i + 4, _mm_add_pd(_mm_loadu_pd(dst + i + 4), _mm_loadu_pd(src + i + 4)));
+        _mm_storeu_pd(dst + i + 6, _mm_add_pd(_mm_loadu_pd(dst + i + 6), _mm_loadu_pd(src + i + 6)));
+      }
+      for (; i + 2 <= tile_end; i += 2) {
+        _mm_storeu_pd(dst + i, _mm_add_pd(_mm_loadu_pd(dst + i), _mm_loadu_pd(src + i)));
+      }
+      for (; i < tile_end; ++i) {
+        dst[i] += src[i];
+      }
+    }
+  }
+}
+#endif
+
+#if !FALCATA_TSS_USE_SSE2
+void HistMergeDoubleRangeScalar(double* FALCATA_TSS_RESTRICT dst,
+                                const double* FALCATA_TSS_RESTRICT base_src,
+                                size_t stride,
+                                int n_src,
+                                int start_elem,
+                                int end_elem) {
+  for (int tile_start = start_elem; tile_start < end_elem; tile_start += kHistMergeTileDoubles) {
+    const int tile_end = std::min(tile_start + kHistMergeTileDoubles, end_elem);
+    int s = 0;
+    for (; s + 3 < n_src; s += 4) {
+      const double* FALCATA_TSS_RESTRICT src0 = base_src + stride * static_cast<size_t>(s);
+      const double* FALCATA_TSS_RESTRICT src1 = base_src + stride * static_cast<size_t>(s + 1);
+      const double* FALCATA_TSS_RESTRICT src2 = base_src + stride * static_cast<size_t>(s + 2);
+      const double* FALCATA_TSS_RESTRICT src3 = base_src + stride * static_cast<size_t>(s + 3);
+      for (int i = tile_start; i < tile_end; ++i) {
+        double acc = dst[i];
+        acc += src0[i];
+        acc += src1[i];
+        acc += src2[i];
+        acc += src3[i];
+        dst[i] = acc;
+      }
+    }
+    for (; s < n_src; ++s) {
+      const double* FALCATA_TSS_RESTRICT src = base_src + stride * static_cast<size_t>(s);
+      for (int i = tile_start; i < tile_end; ++i) {
+        dst[i] += src[i];
+      }
+    }
+  }
+}
+#endif
+
+#if FALCATA_TSS_USE_AVX2_RUNTIME
+bool CpuSupportsAVX2() {
+  static const bool supported = []() {
+#if defined(__GNUC__) && !defined(__clang__)
+    __builtin_cpu_init();
+#endif
+    return __builtin_cpu_supports("avx2") != 0;
+  }();
+  return supported;
+}
+#endif
+
+inline void HistMergeDoubleRange(double* dst,
+                                 const double* base_src,
+                                 size_t stride,
+                                 int n_src,
+                                 int start_elem,
+                                 int end_elem) {
+#if FALCATA_TSS_USE_AVX2_STATIC
+  HistMergeDoubleRangeAVX2(dst, base_src, stride, n_src, start_elem, end_elem);
+#elif FALCATA_TSS_USE_AVX2_RUNTIME
+  if (CpuSupportsAVX2()) {
+    HistMergeDoubleRangeAVX2(dst, base_src, stride, n_src, start_elem, end_elem);
+  } else {
+    HistMergeDoubleRangeSSE2(dst, base_src, stride, n_src, start_elem, end_elem);
+  }
+#elif FALCATA_TSS_USE_SSE2
+  HistMergeDoubleRangeSSE2(dst, base_src, stride, n_src, start_elem, end_elem);
+#else
+  HistMergeDoubleRangeScalar(dst, base_src, stride, n_src, start_elem, end_elem);
+#endif
+}
+
+template <typename INT_T>
+void HistMergeIntRange(INT_T* FALCATA_TSS_RESTRICT dst,
+                       const INT_T* FALCATA_TSS_RESTRICT base_src,
+                       size_t stride,
+                       int n_src,
+                       int start,
+                       int end) {
+  for (int tile_start = start; tile_start < end; tile_start += kHistMergeTileIntBins) {
+    const int tile_end = std::min(tile_start + kHistMergeTileIntBins, end);
+    for (int s = 0; s < n_src; ++s) {
+      const INT_T* FALCATA_TSS_RESTRICT src = base_src + stride * static_cast<size_t>(s);
+      for (int i = tile_start; i < tile_end; ++i) {
+        dst[i] += src[i];
+      }
+    }
+  }
+}
+
+}  // namespace
 
 MultiValBinWrapper::MultiValBinWrapper(MultiValBin* bin, data_size_t num_data,
   const std::vector<int>& feature_groups_contained, const int num_grad_quant_bins):
@@ -52,47 +427,63 @@ void MultiValBinWrapper::InitTrain(const std::vector<int>& group_feature_start,
 }
 
 template <bool USE_QUANT_GRAD, int HIST_BITS, int INNER_HIST_BITS>
+void MultiValBinWrapper::HistMoveSerial(const std::vector<hist_t,
+  Common::AlignmentAllocator<hist_t, kAlignedSize>>& hist_buf) {
+  if (!is_use_subcol_ && INNER_HIST_BITS != 8) {
+    return;
+  }
+  if (USE_QUANT_GRAD && HIST_BITS == 16 && !is_use_subcol_) {
+    CHECK_EQ(INNER_HIST_BITS, 8);
+    const int32_t* src = reinterpret_cast<const int32_t*>(hist_buf.data()) + hist_buf.size() / 2;
+    if (num_bin_ > 0) {
+      std::memcpy(origin_hist_data_, src, static_cast<size_t>(num_bin_) * sizeof(int32_t));
+    }
+    return;
+  }
+  const int move_cnt = static_cast<int>(hist_move_src_.size());
+  for (int i = 0; i < move_cnt; ++i) {
+    HistMoveSubcolItem<USE_QUANT_GRAD, HIST_BITS>(hist_buf, i);
+  }
+}
+
+template void MultiValBinWrapper::HistMoveSerial<false, 0, 0>(const std::vector<hist_t,
+  Common::AlignmentAllocator<hist_t, kAlignedSize>>& hist_buf);
+
+template void MultiValBinWrapper::HistMoveSerial<false, 0, 8>(const std::vector<hist_t,
+  Common::AlignmentAllocator<hist_t, kAlignedSize>>& hist_buf);
+
+template void MultiValBinWrapper::HistMoveSerial<true, 16, 8>(const std::vector<hist_t,
+  Common::AlignmentAllocator<hist_t, kAlignedSize>>& hist_buf);
+
+template void MultiValBinWrapper::HistMoveSerial<true, 16, 16>(const std::vector<hist_t,
+  Common::AlignmentAllocator<hist_t, kAlignedSize>>& hist_buf);
+
+template void MultiValBinWrapper::HistMoveSerial<true, 32, 8>(const std::vector<hist_t,
+  Common::AlignmentAllocator<hist_t, kAlignedSize>>& hist_buf);
+
+template void MultiValBinWrapper::HistMoveSerial<true, 32, 32>(const std::vector<hist_t,
+  Common::AlignmentAllocator<hist_t, kAlignedSize>>& hist_buf);
+
+template <bool USE_QUANT_GRAD, int HIST_BITS, int INNER_HIST_BITS>
 void MultiValBinWrapper::HistMove(const std::vector<hist_t,
   Common::AlignmentAllocator<hist_t, kAlignedSize>>& hist_buf) {
   if (!is_use_subcol_ && INNER_HIST_BITS != 8) {
     return;
   }
-  if (USE_QUANT_GRAD) {
-    if (HIST_BITS == 32) {
-      const int64_t* src = reinterpret_cast<const int64_t*>(hist_buf.data()) + hist_buf.size() / 2 -
-        static_cast<size_t>(num_bin_aligned_);
-      #pragma omp parallel for schedule(static) num_threads(num_threads_)
-      for (int i = 0; i < static_cast<int>(hist_move_src_.size()); ++i) {
-        std::copy_n(src + hist_move_src_[i] / 2, hist_move_size_[i] / 2,
-                    reinterpret_cast<int64_t*>(origin_hist_data_) + hist_move_dest_[i] / 2);
-      }
-    } else if (HIST_BITS == 16) {
-      if (is_use_subcol_) {
-        const int32_t* src = reinterpret_cast<const int32_t*>(hist_buf.data()) + hist_buf.size() / 2 -
-          static_cast<size_t>(num_bin_aligned_);
-        #pragma omp parallel for schedule(static) num_threads(num_threads_)
-        for (int i = 0; i < static_cast<int>(hist_move_src_.size()); ++i) {
-          std::copy_n(src + hist_move_src_[i] / 2, hist_move_size_[i] / 2,
-                      reinterpret_cast<int32_t*>(origin_hist_data_) + hist_move_dest_[i] / 2);
-        }
-      } else {
-        CHECK_EQ(INNER_HIST_BITS, 8);
-        const int32_t* src = reinterpret_cast<const int32_t*>(hist_buf.data()) + hist_buf.size() / 2;
-        int32_t* orig_ptr = reinterpret_cast<int32_t*>(origin_hist_data_);
-        #pragma omp parallel for schedule(static) num_threads(num_threads_)
-        for (int i = 0; i < num_bin_; ++i) {
-          orig_ptr[i] = src[i];
-        }
-      }
-    }
-  } else {
-    const hist_t* src = hist_buf.data() + hist_buf.size() -
-      2 * static_cast<size_t>(num_bin_aligned_);
+  if (USE_QUANT_GRAD && HIST_BITS == 16 && !is_use_subcol_) {
+    CHECK_EQ(INNER_HIST_BITS, 8);
+    const int32_t* src = reinterpret_cast<const int32_t*>(hist_buf.data()) + hist_buf.size() / 2;
+    int32_t* orig_ptr = reinterpret_cast<int32_t*>(origin_hist_data_);
     #pragma omp parallel for schedule(static) num_threads(num_threads_)
-    for (int i = 0; i < static_cast<int>(hist_move_src_.size()); ++i) {
-      std::copy_n(src + hist_move_src_[i], hist_move_size_[i],
-                  origin_hist_data_ + hist_move_dest_[i]);
+    for (int i = 0; i < num_bin_; ++i) {
+      orig_ptr[i] = src[i];
     }
+    return;
+  }
+  const int move_cnt = static_cast<int>(hist_move_src_.size());
+  #pragma omp parallel for schedule(static) num_threads(num_threads_)
+  for (int i = 0; i < move_cnt; ++i) {
+    HistMoveSubcolItem<USE_QUANT_GRAD, HIST_BITS>(hist_buf, i);
   }
 }
 
@@ -115,77 +506,128 @@ template void MultiValBinWrapper::HistMove<true, 32, 32>(const std::vector<hist_
   Common::AlignmentAllocator<hist_t, kAlignedSize>>& hist_buf);
 
 template <bool USE_QUANT_GRAD, int HIST_BITS, int INNER_HIST_BITS>
-void MultiValBinWrapper::HistMerge(std::vector<hist_t,
-  Common::AlignmentAllocator<hist_t, kAlignedSize>>* hist_buf) {
-  int n_bin_block = 1;
-  int bin_block_size = num_bin_;
-  Threading::BlockInfo<data_size_t>(num_threads_, num_bin_, 512, &n_bin_block,
-                                  &bin_block_size);
+void MultiValBinWrapper::HistMergeRange(std::vector<hist_t,
+  Common::AlignmentAllocator<hist_t, kAlignedSize>>* hist_buf,
+  int start, int end) {
+  if (start >= end) {
+    return;
+  }
   if (USE_QUANT_GRAD) {
     if (HIST_BITS == 32) {
+      const int n_src = n_data_block_ - 1;
+      if (n_src <= 0) {
+        return;
+      }
       int64_t* dst = reinterpret_cast<int64_t*>(origin_hist_data_);
       if (is_use_subcol_) {
         dst = reinterpret_cast<int64_t*>(hist_buf->data()) + hist_buf->size() / 2 - static_cast<size_t>(num_bin_aligned_);
       }
-      #pragma omp parallel for schedule(static, 1) num_threads(num_threads_)
-      for (int t = 0; t < n_bin_block; ++t) {
-        const int start = t * bin_block_size;
-        const int end = std::min(start + bin_block_size, num_bin_);
-        for (int tid = 1; tid < n_data_block_; ++tid) {
-          auto src_ptr = reinterpret_cast<const int64_t*>(hist_buf->data()) + static_cast<size_t>(num_bin_aligned_) * (tid - 1);
-          for (int i = start; i < end; ++i) {
-            dst[i] += src_ptr[i];
-          }
-        }
-      }
+      const int64_t* base_src = reinterpret_cast<const int64_t*>(hist_buf->data());
+      HistMergeIntRange<int64_t>(dst, base_src, static_cast<size_t>(num_bin_aligned_), n_src, start, end);
     } else if (HIST_BITS == 16 && INNER_HIST_BITS == 16) {
+      const int n_src = n_data_block_ - 1;
+      if (n_src <= 0) {
+        return;
+      }
       int32_t* dst = reinterpret_cast<int32_t*>(origin_hist_data_);
       if (is_use_subcol_) {
         dst = reinterpret_cast<int32_t*>(hist_buf->data()) + hist_buf->size() / 2 - static_cast<size_t>(num_bin_aligned_);
       }
-      #pragma omp parallel for schedule(static, 1) num_threads(num_threads_)
-      for (int t = 0; t < n_bin_block; ++t) {
-        const int start = t * bin_block_size;
-        const int end = std::min(start + bin_block_size, num_bin_);
-        for (int tid = 1; tid < n_data_block_; ++tid) {
-          auto src_ptr = reinterpret_cast<const int32_t*>(hist_buf->data()) + static_cast<size_t>(num_bin_aligned_) * (tid - 1);
-          for (int i = start; i < end; ++i) {
-            dst[i] += src_ptr[i];
-          }
-        }
-      }
+      const int32_t* base_src = reinterpret_cast<const int32_t*>(hist_buf->data());
+      HistMergeIntRange<int32_t>(dst, base_src, static_cast<size_t>(num_bin_aligned_), n_src, start, end);
     } else if (HIST_BITS == 16 && INNER_HIST_BITS == 8) {
       int32_t* dst = reinterpret_cast<int32_t*>(hist_buf->data()) + hist_buf->size() / 2;
-      std::memset(reinterpret_cast<void*>(dst), 0, num_bin_ * kInt16HistBufferEntrySize);
-      #pragma omp parallel for schedule(static, 1) num_threads(num_threads_)
-      for (int t = 0; t < n_bin_block; ++t) {
-        const int start = t * bin_block_size;
-        const int end = std::min(start + bin_block_size, num_bin_);
+      std::memset(reinterpret_cast<void*>(dst + start), 0,
+                  static_cast<size_t>(end - start) * kInt16HistBufferEntrySize);
+      const int16_t* base_src = reinterpret_cast<const int16_t*>(hist_buf->data());
+      const size_t stride = static_cast<size_t>(num_bin_aligned_);
+      for (int tile_start = start; tile_start < end; tile_start += kHistMergeTileIntBins) {
+        const int tile_end = std::min(tile_start + kHistMergeTileIntBins, end);
         for (int tid = 0; tid < n_data_block_; ++tid) {
-          auto src_ptr = reinterpret_cast<const int16_t*>(hist_buf->data()) + static_cast<size_t>(num_bin_aligned_) * tid;
-          for (int i = start; i < end; ++i) {
+          const int16_t* src_ptr = base_src + stride * static_cast<size_t>(tid);
+          for (int i = tile_start; i < tile_end; ++i) {
             const int16_t packed_hist = src_ptr[i];
-            const int32_t packed_hist_int32 = (static_cast<int32_t>(static_cast<int8_t>(packed_hist >> 8)) << 16) | static_cast<int32_t>(packed_hist & 0x00ff);
+            // Multiply, not <<: left-shifting a negative value is undefined in C++17.
+            const int32_t packed_hist_int32 =
+                (static_cast<int32_t>(static_cast<int8_t>(packed_hist >> 8)) * (int32_t{1} << 16)) |
+                static_cast<int32_t>(packed_hist & 0x00ff);
             dst[i] += packed_hist_int32;
           }
         }
       }
     }
   } else {
+    const int n_src = n_data_block_ - 1;
+    if (n_src <= 0) {
+      return;
+    }
     hist_t* dst = origin_hist_data_;
     if (is_use_subcol_) {
       dst = hist_buf->data() + hist_buf->size() - 2 * static_cast<size_t>(num_bin_aligned_);
     }
-    #pragma omp parallel for schedule(static, 1) num_threads(num_threads_)
-    for (int t = 0; t < n_bin_block; ++t) {
-      const int start = t * bin_block_size;
-      const int end = std::min(start + bin_block_size, num_bin_);
-      for (int tid = 1; tid < n_data_block_; ++tid) {
-        auto src_ptr = hist_buf->data() + static_cast<size_t>(num_bin_aligned_) * 2 * (tid - 1);
-        for (int i = start * 2; i < end * 2; ++i) {
-          dst[i] += src_ptr[i];
+    const hist_t* base_src = hist_buf->data();
+    const size_t stride = static_cast<size_t>(num_bin_aligned_) * 2;
+    if constexpr (std::is_same<hist_t, double>::value) {
+      HistMergeDoubleRange(dst, base_src, stride, n_src, start * 2, end * 2);
+    } else {
+      for (int tile_start = start * 2; tile_start < end * 2; tile_start += kHistMergeTileDoubles) {
+        const int tile_end = std::min(tile_start + kHistMergeTileDoubles, end * 2);
+        for (int s = 0; s < n_src; ++s) {
+          const hist_t* src_ptr = base_src + stride * static_cast<size_t>(s);
+          for (int i = tile_start; i < tile_end; ++i) {
+            dst[i] += src_ptr[i];
+          }
         }
       }
+    }
+  }
+}
+
+template void MultiValBinWrapper::HistMergeRange<false, 0, 0>(std::vector<hist_t,
+  Common::AlignmentAllocator<hist_t, kAlignedSize>>* hist_buf, int start, int end);
+
+template void MultiValBinWrapper::HistMergeRange<false, 0, 8>(std::vector<hist_t,
+  Common::AlignmentAllocator<hist_t, kAlignedSize>>* hist_buf, int start, int end);
+
+template void MultiValBinWrapper::HistMergeRange<true, 16, 8>(std::vector<hist_t,
+  Common::AlignmentAllocator<hist_t, kAlignedSize>>* hist_buf, int start, int end);
+
+template void MultiValBinWrapper::HistMergeRange<true, 16, 16>(std::vector<hist_t,
+  Common::AlignmentAllocator<hist_t, kAlignedSize>>* hist_buf, int start, int end);
+
+template void MultiValBinWrapper::HistMergeRange<true, 32, 8>(std::vector<hist_t,
+  Common::AlignmentAllocator<hist_t, kAlignedSize>>* hist_buf, int start, int end);
+
+template void MultiValBinWrapper::HistMergeRange<true, 32, 32>(std::vector<hist_t,
+  Common::AlignmentAllocator<hist_t, kAlignedSize>>* hist_buf, int start, int end);
+
+template <bool USE_QUANT_GRAD, int HIST_BITS, int INNER_HIST_BITS>
+void MultiValBinWrapper::HistMerge(std::vector<hist_t,
+  Common::AlignmentAllocator<hist_t, kAlignedSize>>* hist_buf) {
+  if (n_data_block_ <= 1 && !(USE_QUANT_GRAD && HIST_BITS == 16 && INNER_HIST_BITS == 8)) {
+    return;
+  }
+  int n_bin_block = 1;
+  int bin_block_size = num_bin_;
+  Threading::BlockInfo<data_size_t>(num_threads_, num_bin_, 256, &n_bin_block,
+                                  &bin_block_size);
+  if (n_bin_block > 1 && bin_block_size > 0) {
+    const int64_t needed_bin_blocks =
+        (static_cast<int64_t>(num_bin_) + bin_block_size - 1) / bin_block_size;
+    if (needed_bin_blocks < n_bin_block) {
+      n_bin_block = static_cast<int>(needed_bin_blocks);
+    }
+  }
+  if (n_bin_block <= 1) {
+    HistMergeRange<USE_QUANT_GRAD, HIST_BITS, INNER_HIST_BITS>(hist_buf, 0, num_bin_);
+    return;
+  }
+  #pragma omp parallel for schedule(static, 1) num_threads(n_bin_block)
+  for (int t = 0; t < n_bin_block; ++t) {
+    const int start = t * bin_block_size;
+    const int end = std::min(start + bin_block_size, num_bin_);
+    if (start < end) {
+      HistMergeRange<USE_QUANT_GRAD, HIST_BITS, INNER_HIST_BITS>(hist_buf, start, end);
     }
   }
 }

@@ -12,6 +12,7 @@ Every comparison below is exact unless it says otherwise.
 
 import itertools
 import json
+import os
 import subprocess
 import sys
 
@@ -1356,3 +1357,286 @@ print("DF_CUDA_STATE " + json.dumps({"probed": probed, "nvidia_fds": nvidia_fds}
     st = json.loads(lines[-1].removeprefix("DF_CUDA_STATE "))
     assert not st["probed"], "CPU-routed DataFrame auto-predict probed CUDA"
     assert not st["nvidia_fds"], f"CPU-routed DataFrame auto-predict opened NVIDIA fds: {st['nvidia_fds']}"
+
+
+@requires_cuda
+def test_deterministic_compact_vs_non_compact_exact(tmp_path):
+    """Deterministic CUDA predict with CompactSlot + fast_nan_missing matches non-compact and CPU bit-for-bit."""
+    rng = np.random.default_rng(20261201)
+    n_train, d = 1500, 12
+    X_train = _features(rng, n_train, d, nan_frac=0.1, zero_frac=0.1)
+    y_train = np.nansum(X_train[:, :4], axis=1) + 0.1 * rng.normal(size=n_train)
+    y_mc = np.digitize(y_train, np.quantile(y_train, [0.25, 0.5, 0.75])).astype(float)
+    Xc_train = _features(rng, n_train, d, categorical=(1, 4))
+    yc_train = (Xc_train[:, 1] % 3) + np.nan_to_num(Xc_train[:, 0])
+
+    model_specs = {
+        "reg_fast_nan": (_base(objective="regression", num_leaves=31), X_train, y_train, {}, 18),
+        "reg_240t": (_base(objective="regression", num_leaves=15), X_train, y_train, {}, 240),
+        "reg_zero_missing": (_base(objective="regression", zero_as_missing=True), X_train, y_train, {}, 18),
+        "reg_no_missing": (_base(objective="regression", use_missing=False), X_train, y_train, {}, 18),
+        "multiclass": (_base(objective="multiclass", num_class=4), X_train, y_mc, {}, 18),
+        "categorical": (
+            _base(objective="regression", max_cat_to_onehot=1),
+            Xc_train,
+            yc_train,
+            {"categorical_feature": [1, 4]},
+            18,
+        ),
+        "single_leaf": (_base(objective="regression", min_data_in_leaf=n_train + 1), X_train, y_train, {}, 18),
+    }
+
+    model_paths = {}
+    boosters = {}
+    for name, (params, data, label, ds_kwargs, num_rounds) in model_specs.items():
+        bst = lgb.train(params, lgb.Dataset(data, label, **ds_kwargs), num_boost_round=num_rounds)
+        p = tmp_path / f"{name}.txt"
+        bst.save_model(str(p))
+        model_paths[name] = str(p)
+        boosters[name] = bst
+
+    # Build probe rows covering NaN, -0.0, +0.0, kZeroThreshold (1e-36, 1e-35, 2e-35), +/-inf, extremes, thresholds
+    specials = np.array(
+        [
+            0.0,
+            -0.0,
+            1e-36,
+            -1e-36,
+            1e-35,
+            -1e-35,
+            2e-35,
+            -2e-35,
+            np.inf,
+            -np.inf,
+            np.nan,
+            1e300,
+            -1e300,
+        ],
+        dtype=np.float64,
+    )
+    probe_f64 = _probe_rows(boosters["reg_fast_nan"], X_train, rng)
+    special_rows = np.tile(specials[:, None], (1, d))
+    # Mix special values column-wise inside rows as well
+    mixed_rows = rng.normal(size=(64, d))
+    for i, val in enumerate(specials):
+        mixed_rows[i % 64, i % d] = val
+    large_base = _features(rng, 4096, d, nan_frac=0.1, zero_frac=0.1)
+    large_base[: len(special_rows)] = special_rows
+    large_base[len(special_rows) : len(special_rows) + len(mixed_rows)] = mixed_rows
+    large_base[len(special_rows) + len(mixed_rows) : len(special_rows) + len(mixed_rows) + min(128, len(probe_f64))] = (
+        probe_f64[:128]
+    )
+
+    batches = {
+        "single_nan": special_rows[10:11],  # single row all NaN
+        "single_neg_zero": special_rows[1:2],  # single row -0.0
+        "single_sub_zero": special_rows[2:3],  # single row 1e-36 (kZeroThreshold)
+        "small_64": mixed_rows,  # 64 rows
+        "large_4096": large_base,  # 4096 rows
+    }
+    np.savez(tmp_path / "batches.npz", **batches)
+
+    # Save exact CPU raw-score bytes for every (model, batch, dtype, order) + truncated-column check
+    cpu_refs = {}
+    for name, bst in boosters.items():
+        for bname, arr in batches.items():
+            for dt_name, dt in (("f32", np.float32), ("f64", np.float64)):
+                data = np.asarray(arr, dtype=dt, order="C")
+                cpu = bst.predict(data, device="cpu", raw_score=True)
+                cpu_refs[f"{name}|{bname}|{dt_name}"] = cpu
+        # Truncated columns (predict_disable_shape_check=True) exercises StagedRow zero-padding past num_col
+        trunc = np.ascontiguousarray(mixed_rows[:, : d - 3], dtype=np.float32)
+        cpu_refs[f"{name}|trunc_f32"] = bst.predict(
+            trunc, device="cpu", raw_score=True, predict_disable_shape_check=True
+        )
+    np.savez(tmp_path / "cpu_refs.npz", **cpu_refs)
+
+    sub_script = tmp_path / "check_det_compact.py"
+    sub_script.write_text(
+        r"""
+import json, sys
+import numpy as np
+import falcata as lgb
+
+model_paths = json.loads(sys.argv[1])
+batches = np.load(sys.argv[2])
+cpu_refs = np.load(sys.argv[3])
+forest_bytes = {}
+
+for name, path in model_paths.items():
+    bst = lgb.Booster(model_file=path)
+    for bname in batches.files:
+        arr = batches[bname]
+        for dt_name, dt in (("f32", np.float32), ("f64", np.float64)):
+            ref = cpu_refs[f"{name}|{bname}|{dt_name}"]
+            for order in ("C", "F"):
+                data = np.asarray(arr, dtype=dt, order=order)
+                gpu = bst.predict(data, device="cuda", raw_score=True, deterministic=True)
+                assert np.array_equal(gpu, ref), f"value mismatch {name} {bname} {dt_name} {order}"
+                assert gpu.tobytes() == ref.tobytes(), f"bit mismatch {name} {bname} {dt_name} {order}"
+            if bname == "small_64" and dt_name == "f32":
+                forest_bytes[name] = int(bst.cuda_predict_stats["model_device_bytes"])
+    trunc = np.ascontiguousarray(batches["small_64"][:, :-3], dtype=np.float32)
+    ref_trunc = cpu_refs[f"{name}|trunc_f32"]
+    gpu_trunc = bst.predict(trunc, device="cuda", raw_score=True, deterministic=True, predict_disable_shape_check=True)
+    assert gpu_trunc.tobytes() == ref_trunc.tobytes(), f"trunc bit mismatch {name}"
+
+print("COMPACT_CHECK_OK " + json.dumps(forest_bytes))
+"""
+    )
+
+    mode_forest_bytes = {}
+    for debug_flag in (
+        "predict_compact=1",
+        "predict_compact=0",
+        "predict_compact=1,predict_stage=0",
+        "predict_compact=1,predict_chunk_rows=512",
+        "predict_compact=1,predict_kernel=row",
+        "predict_compact=0,predict_kernel=row",
+    ):
+        env = dict(os.environ, FALCATA_DEBUG=debug_flag)
+        proc = subprocess.run(
+            [
+                sys.executable,
+                str(sub_script),
+                json.dumps(model_paths),
+                str(tmp_path / "batches.npz"),
+                str(tmp_path / "cpu_refs.npz"),
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=180,
+            check=False,
+        )
+        assert proc.returncode == 0, f"{debug_flag} failed:\n{proc.stdout}\n{proc.stderr}"
+        lines = [ln for ln in proc.stdout.splitlines() if ln.startswith("COMPACT_CHECK_OK ")]
+        assert lines, proc.stdout + proc.stderr
+        mode_forest_bytes[debug_flag] = json.loads(lines[-1].removeprefix("COMPACT_CHECK_OK "))
+
+    # Confirm CompactSlot was actually built and used for deterministic mode (smaller device footprint than PackedNode)
+    assert (
+        mode_forest_bytes["predict_compact=1"]["reg_fast_nan"] < mode_forest_bytes["predict_compact=0"]["reg_fast_nan"]
+    )
+    assert mode_forest_bytes["predict_compact=1"]["categorical"] < mode_forest_bytes["predict_compact=0"]["categorical"]
+
+
+def test_pred_leaf_tiled_edge_cases():
+    """Tiled PredictLeafKernel exact bit-for-bit equality vs CPU across edge row/tree counts, dtypes, layouts,
+    NaN/-0.0/+-inf, zero_as_missing/use_missing, categorical splits, multiclass, wide unstaged (> 2048 cols),
+    single-leaf trees, and start_iteration/num_iteration slicing."""
+    rng = np.random.default_rng(20261201)
+
+    # 1. 500-tree regression model covering edge row counts {0, 1, 17, 33, 4097} and tree counts {1, 3, 127, 129, 500}
+    X_tr = _features(rng, 600, 16)
+    y_tr = np.nansum(X_tr[:, :4], axis=1) + 0.1 * rng.normal(size=len(X_tr))
+    bst_500 = lgb.train(_base(objective="regression", num_leaves=15), lgb.Dataset(X_tr, y_tr), num_boost_round=500)
+
+    X_test = _features(rng, 4097, 16)
+    # Inject special IEEE-754 edge values into the first rows so every small slice sees them
+    special_vals = (np.nan, -0.0, 0.0, 1e-36, -1e-36, np.inf, -np.inf, 1e38, -1e38)
+    for idx, val in enumerate(special_vals):
+        X_test[idx, :] = val
+    # Also include exact split threshold probes at the front (_probe_rows puts 64 random rows first)
+    probes = _probe_rows(bst_500, X_tr, rng)[64:160]
+    X_test[len(special_vals) : len(special_vals) + len(probes)] = probes
+
+    for dtype, order in itertools.product((np.float32, np.float64), ("C", "F")):
+        arr = np.asarray(X_test, dtype=dtype, order=order)
+        for nrow in (0, 1, 17, 33, 4097):
+            sub = np.asarray(arr[:nrow], order=order)
+            for start, num in ((0, 1), (0, 3), (0, 127), (0, 129), (0, 500), (7, 129), (370, 130), (500, 5)):
+                _assert_same(bst_500, sub, pred_leaf=True, start_iteration=start, num_iteration=num)
+        # Staged path with fewer and extra columns (exercises SMEM zero-fill past num_col)
+        _assert_same(bst_500, np.asarray(arr[:35, :-3], order=order), pred_leaf=True, predict_disable_shape_check=True)
+        extra_narrow = np.asarray(np.hstack([arr[:35], arr[:35, :4]]), order=order)
+        _assert_same(bst_500, extra_narrow, pred_leaf=True, predict_disable_shape_check=True)
+
+    # 2. Non-fast_nan_missing models (zero_as_missing=True and use_missing=False)
+    for extra in ({"zero_as_missing": True}, {"use_missing": False}):
+        bst_m = lgb.train(
+            _base(objective="regression", num_leaves=15, **extra), lgb.Dataset(X_tr, y_tr), num_boost_round=135
+        )
+        for dtype in (np.float32, np.float64):
+            sub = X_test[:137].astype(dtype)
+            _assert_same(bst_m, sub, pred_leaf=True)
+            _assert_same(bst_m, sub, pred_leaf=True, start_iteration=5, num_iteration=129)
+
+    # 3. Categorical trees across edge row/tree counts and float32/float64
+    Xc = _features(rng, 1000, 12, categorical=(1, 4, 7))
+    yc = (Xc[:, 1] % 5) + np.nan_to_num(Xc[:, 0])
+    bst_cat = lgb.train(
+        _base(objective="regression", max_cat_to_onehot=1, num_leaves=15),
+        lgb.Dataset(Xc, yc, categorical_feature=[1, 4, 7]),
+        num_boost_round=135,
+    )
+    Xc_test = _features(rng, 513, 12, categorical=(1, 4, 7))
+    Xc_test[0, :] = np.nan
+    Xc_test[1, :] = -0.0
+    Xc_test[2, :] = np.inf
+    Xc_test[3, :] = -np.inf
+    for dtype, order in itertools.product((np.float32, np.float64), ("C", "F")):
+        arr_c = np.asarray(Xc_test, dtype=dtype, order=order)
+        for nrow in (1, 17, 33, 513):
+            sub = np.asarray(arr_c[:nrow], order=order)
+            for start, num in ((0, 1), (0, 127), (0, 129), (4, 130)):
+                _assert_same(bst_cat, sub, pred_leaf=True, start_iteration=start, num_iteration=num)
+
+    # 4. Multiclass (num_tree = num_iteration * num_class) with iteration slicing
+    yk = np.digitize(y_tr, np.quantile(y_tr, [0.25, 0.5, 0.75])).astype(float)
+    bst_mc = lgb.train(
+        _base(objective="multiclass", num_class=4, num_leaves=15), lgb.Dataset(X_tr, yk), num_boost_round=40
+    )
+    for dtype, order in itertools.product((np.float32, np.float64), ("C", "F")):
+        arr_mc = np.asarray(X_test[:137], dtype=dtype, order=order)
+        for nrow in (1, 17, 33, 137):
+            sub = np.asarray(arr_mc[:nrow], order=order)
+            for start, num in ((0, 1), (0, 32), (3, 33), (0, 40)):
+                _assert_same(bst_mc, sub, pred_leaf=True, start_iteration=start, num_iteration=num)
+
+    # 5. Wide features (> 2048 cols -> unstaged GlobalRow path) + predict_disable_shape_check
+    n_wide = 2100
+    Xw = rng.normal(size=(250, n_wide)).astype(np.float32)
+    Xw[rng.random(Xw.shape) < 0.05] = np.nan
+    yw = np.nansum(Xw[:, :4], axis=1) + np.nansum(Xw[:, -4:], axis=1)
+    bst_wide = lgb.train(
+        _base(objective="regression", num_leaves=15, feature_fraction=0.5),
+        lgb.Dataset(Xw, yw),
+        num_boost_round=135,
+    )
+    # Confirm the wide model actually splits on a feature >= 2048 so ChooseLeafPlan takes STAGE=false
+    max_wide_feat = -1
+
+    def _find_max_feat(node):
+        nonlocal max_wide_feat
+        if "split_index" in node:
+            max_wide_feat = max(max_wide_feat, int(node["split_feature"]))
+            _find_max_feat(node["left_child"])
+            _find_max_feat(node["right_child"])
+
+    for tree_info in bst_wide.dump_model()["tree_info"]:
+        _find_max_feat(tree_info["tree_structure"])
+    assert max_wide_feat >= 2048, f"expected wide model to split on feature >= 2048, got {max_wide_feat}"
+    Xw_test = rng.normal(size=(129, n_wide))
+    Xw_test[0, :] = np.nan
+    Xw_test[1, :] = -0.0
+    Xw_test[2, :] = np.inf
+    Xw_test[3, :] = -np.inf
+    for dtype in (np.float32, np.float64):
+        arr_w = np.ascontiguousarray(Xw_test, dtype=dtype)
+        for nrow in (1, 17, 33, 129):
+            _assert_same(bst_wide, arr_w[:nrow], pred_leaf=True)
+            _assert_same(bst_wide, arr_w[:nrow], pred_leaf=True, start_iteration=5, num_iteration=129)
+        # Fewer and extra columns with predict_disable_shape_check=True
+        _assert_same(
+            bst_wide, np.ascontiguousarray(arr_w[:35, :-100]), pred_leaf=True, predict_disable_shape_check=True
+        )
+        extra_cols = np.ascontiguousarray(np.hstack([arr_w[:35], arr_w[:35, :32]]))
+        _assert_same(bst_wide, extra_cols, pred_leaf=True, predict_disable_shape_check=True)
+
+    # 6. Single-leaf trees (num_used_features == 0)
+    bst_flat = lgb.train(
+        _base(objective="regression", min_data_in_leaf=10_000), lgb.Dataset(X_tr, y_tr), num_boost_round=5
+    )
+    for dtype in (np.float32, np.float64):
+        _assert_same(bst_flat, X_test[:35].astype(dtype), pred_leaf=True)
