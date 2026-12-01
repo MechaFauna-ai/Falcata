@@ -1708,13 +1708,15 @@ class Booster {
       return;
     }
     const int num_feature = predictor.num_feature();
+    // Batches below kSerialBatchWork row x tree evaluations (tens of microseconds) run serially:
+    // waking the team costs more than it saves. Anything larger runs on the full team, never a
+    // smaller one: when a region asks libgomp for fewer threads than the previous one, the
+    // surplus pool threads exit and the next full-size region (e.g. a large batch) has to
+    // re-create them, so a per-call thread cap turns mixed batch sizes into thread churn.
+    constexpr int64_t kSerialBatchWork = 1024;
     const int max_threads = OMP_NUM_THREADS();
     const int64_t work = static_cast<int64_t>(nrow) * std::max<int>(1, predictor.num_trees_in_range());
-    int active_threads = 1;
-    if (max_threads > 1 && work >= 4096) {
-      active_threads = static_cast<int>(
-          std::min<int64_t>(max_threads, std::max<int64_t>(1, work / 2048)));
-    }
+    const int active_threads = (max_threads > 1 && work >= kSerialBatchWork) ? max_threads : 1;
     const bool direct_f64 = (data_type == C_API_DTYPE_FLOAT64 && is_row_major && ncol >= num_feature);
     const bool need_sanitize = predictor.needs_zero_threshold_sanitize();
 
@@ -1731,7 +1733,6 @@ class Booster {
           1, static_cast<int32_t>((static_cast<int64_t>(nrow) + active_threads - 1) / active_threads));
     }
     const int64_t num_blocks = (static_cast<int64_t>(nrow) + row_block - 1) / row_block;
-    active_threads = static_cast<int>(std::min<int64_t>(active_threads, num_blocks));
 
     constexpr size_t kStackStageDoubles = 2048;
 
