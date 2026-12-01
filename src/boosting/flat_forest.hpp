@@ -87,8 +87,8 @@ struct FlatForest {
   int max_tree_nodes = 0;
   int max_linear_feature = -1;
   int tree_block_size = 32;
-  // True if any tree uses fallback, has a linear leaf with active terms, has any split with
-  // MissingType::Zero, or has a numerical split with |threshold| <= kZeroThreshold.
+  // True if any tree uses fallback, has a linear leaf with active terms, or has a numerical
+  // split with |threshold| <= kZeroThreshold.
   bool needs_zero_threshold_sanitize = false;
 };
 
@@ -304,10 +304,6 @@ struct TreeFlatPacker {
         }
 
         const uint8_t missing_type = static_cast<uint8_t>(Tree::GetMissingType(dt));
-        if (missing_type == MissingType::Zero) {
-          tree_needs_sanitize = true;
-        }
-
         const bool is_cat = Tree::GetDecisionType(dt, kCategoricalMask);
         if (is_cat) {
           if (tree->num_cat_ <= 0 || std::isnan(thr) ||
@@ -1142,7 +1138,7 @@ inline void TraverseCatGeneral4Rows(const FlatNode* nodes, const uint32_t* cat_w
 }
 
 // Exact match to Tree::Predict linear leaf evaluation (ascending stored term order,
-// separate mul/add under -ffp-contract=off, float-finiteness guard falling back to LeafOutput).
+// matching multiply-add expression shape, and float-finiteness guard falling back to LeafOutput).
 inline double EvalLinearLeaf(const FlatLinearLeaf& lf,
                              const uint32_t* linear_feature,
                              const double* linear_coeff,

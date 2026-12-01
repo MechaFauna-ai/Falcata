@@ -1,7 +1,40 @@
+import re
+
 import numpy as np
 from scipy import sparse
 
 import falcata as flc
+
+
+def _as_two_target_vector_model(model: str) -> str:
+    output = []
+    for line in model.splitlines():
+        if line.startswith("num_class="):
+            output.append("num_class=2")
+        elif line.startswith("objective="):
+            output.append("objective=multi_regression num_class:2")
+        elif line.startswith("leaf_value="):
+            values = [
+                float(value) for value in line.removeprefix("leaf_value=").split()
+            ]
+            widened = [item for value in values for item in (value, -1.5 * value)]
+            output.append("leaf_value_dim=2")
+            output.append("leaf_value=" + " ".join(map(repr, widened)))
+        else:
+            output.append(line)
+    rebuilt = "\n".join(output) + "\n"
+    tree_start = rebuilt.index("Tree=0\n")
+    tree_end = rebuilt.index("end of trees\n", tree_start)
+    payload = rebuilt[tree_start:tree_end]
+    starts = [m.start() for m in re.finditer(r"(?m)^Tree=\d+\n", payload)]
+    boundaries = starts[1:] + [len(payload)]
+    sizes = [end - start for start, end in zip(starts, boundaries)]
+    return re.sub(
+        r"(?m)^tree_sizes=.*$",
+        "tree_sizes=" + " ".join(map(str, sizes)),
+        rebuilt,
+        count=1,
+    )
 
 
 def _inject_edge_values(X, cat_cols):
@@ -218,3 +251,30 @@ def test_flat_forest_categorical_and_linear_parity():
         num_boost_round=12,
     )
     _assert_bit_exact(bst_wide_lin, X_wide_te, check_early_stop=False)
+
+    # 4. Vector-leaf (multi-target) categorical & zero_as_missing models (both narrow 4-row and wide 4-tree paths)
+    for zero_as_missing in (False, True):
+        bst_cat_scalar = flc.train(
+            {
+                "objective": "regression",
+                "num_leaves": 23,
+                "zero_as_missing": zero_as_missing,
+                "max_bin_by_feature": [512] * 4 + [255] * (n_feat - 4),
+                "min_data_per_group": 5,
+                "device_type": "cpu",
+                "num_threads": 2,
+                "seed": 19 if not zero_as_missing else 20,
+                "verbose": -1,
+            },
+            flc.Dataset(X_tr, signal, categorical_feature=cat_cols),
+            num_boost_round=12,
+        )
+        bst_cat_vec = flc.Booster(
+            model_str=_as_two_target_vector_model(bst_cat_scalar.model_to_string())
+        )
+        _assert_bit_exact(bst_cat_vec, X_te[:128], check_early_stop=False)
+
+    bst_wide_cat_vec = flc.Booster(
+        model_str=_as_two_target_vector_model(bst_wide_cat.model_to_string())
+    )
+    _assert_bit_exact(bst_wide_cat_vec, X_wide_te, check_early_stop=False)

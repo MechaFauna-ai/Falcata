@@ -554,9 +554,11 @@ void GBDT::PredictRawInRange(const double* features, double* output, const Predi
     }
 
     const int num_feature = max_feature_idx_ + 1;
+    // Only pre-scan when the linear feature span is compact (<= 256 cols) so very wide
+    // sparse-linear models do not scan O(num_feature) unused columns per row.
     const bool row_float_finite =
         (ff->max_linear_feature >= 0 && ff->max_linear_feature < num_feature &&
-         range.num_iteration >= 4) &&
+         ff->max_linear_feature < 256 && range.num_iteration >= 4) &&
         IsRowFloatFinite(features, ff->max_linear_feature + 1);
 
     if (num_tree_per_iteration_ == 1) {
@@ -679,7 +681,8 @@ void GBDT::PredictDenseBatchInRange(const double* const* rows, int num_rows, dou
   // lockstep so both the active tree tile (<=32 KB) and the active row stay L1d-resident.
   const bool tree_outer_4row = (num_feature <= 128);
   const bool block_float_finite =
-      (!vector_leaf_mode_ && ff->max_linear_feature >= 0 && ff->max_linear_feature < num_feature) &&
+      (!vector_leaf_mode_ && ff->max_linear_feature >= 0 &&
+       ff->max_linear_feature < num_feature && ff->max_linear_feature < 256) &&
       AreAllRowsFloatFinite(rows, num_rows, ff->max_linear_feature + 1);
 
   if (!vector_leaf_mode_ && num_tree_per_iteration_ == 1) {

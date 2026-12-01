@@ -5,11 +5,13 @@
 #include <gtest/gtest.h>
 #include <Falcata/tree.h>
 
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <limits>
 #include <memory>
+#include <utility>
 #include <vector>
 
 #include "../../src/boosting/flat_forest.hpp"
@@ -111,7 +113,7 @@ TEST(FlatForestPredict, CategoricalInlineMultiWordAndGeneralExactParity) {
   EXPECT_EQ(ff_clean.trees[1].kind, Falcata::kFlatCatMulti);
   EXPECT_FALSE(ff_clean.needs_zero_threshold_sanitize);
 
-  // Tree 2: categorical + MissingType::Zero numerical override -> kFlatCatGeneral & sanitize=true
+  // Tree 2: categorical + MissingType::Zero numerical override -> kFlatCatGeneral
   auto t_gen = std::make_unique<Falcata::Tree>(8, false, false);
   const uint32_t gen_bits[3] = {1u, 0u, 1u};  // categories 0 and 64
   t_gen->SplitCategorical(0, 0, 0, gen_bits, 3, gen_bits, 3,
@@ -123,7 +125,7 @@ TEST(FlatForestPredict, CategoricalInlineMultiWordAndGeneralExactParity) {
   all_models.push_back(std::move(clean_models[0]));
   all_models.push_back(std::move(clean_models[1]));
   all_models.push_back(std::move(t_gen));
-  // Duplicate first tree so we have 4 trees to test 4-tree lockstep traversals too.
+  // Add a kFlatSimple tree so we have 4 trees to test 4-tree lockstep traversals too.
   auto t_simple = std::make_unique<Falcata::Tree>(4, false, false);
   t_simple->Split(0, 2, 2, 0, 0.25, -1.0, 1.0, 5, 5, 1.0, 1.0, 1.0f, Falcata::MissingType::NaN, true);
   all_models.push_back(std::move(t_simple));
@@ -135,7 +137,17 @@ TEST(FlatForestPredict, CategoricalInlineMultiWordAndGeneralExactParity) {
   EXPECT_EQ(ff.trees[1].kind, Falcata::kFlatCatMulti);
   EXPECT_EQ(ff.trees[2].kind, Falcata::kFlatCatGeneral);
   EXPECT_EQ(ff.trees[3].kind, Falcata::kFlatSimple);
-  EXPECT_TRUE(ff.needs_zero_threshold_sanitize);
+  // Every numerical threshold has |thr| > kZeroThreshold and mode 2/3 handles |v| <= kZeroThreshold directly.
+  EXPECT_FALSE(ff.needs_zero_threshold_sanitize);
+
+  // Adding a numerical split with |thr| <= kZeroThreshold must flip needs_zero_threshold_sanitize to true.
+  auto t_tiny_thr = std::make_unique<Falcata::Tree>(4, false, false);
+  t_tiny_thr->Split(0, 2, 2, 0, 0.0, -1.0, 1.0, 5, 5, 1.0, 1.0, 1.0f, Falcata::MissingType::NaN, true);
+  std::vector<std::unique_ptr<Falcata::Tree>> tiny_models;
+  tiny_models.push_back(std::move(t_tiny_thr));
+  Falcata::FlatForest ff_tiny;
+  Falcata::TreeFlatPacker::Build(tiny_models, 1, &ff_tiny);
+  EXPECT_TRUE(ff_tiny.needs_zero_threshold_sanitize);
 
   const auto vals = EdgeFeatureValues();
   std::vector<std::array<double, 3>> rows;
