@@ -17,9 +17,7 @@ import pytest
 import falcata as flc
 
 
-def _serialize_hashes_in_subprocess(
-    model_path: str, num_threads: int, supports_falb: bool
-) -> dict:
+def _serialize_hashes_in_subprocess(model_path: str, num_threads: int, supports_falb: bool) -> dict:
     env = dict(os.environ, OMP_NUM_THREADS=str(num_threads))
     code = (
         "import hashlib, json, sys, falcata as flc\n"
@@ -44,9 +42,7 @@ def _serialize_hashes_in_subprocess(
 
 def _train_regression(rng):
     x = rng.standard_normal((1000, 12)).astype(np.float32)
-    y = (x[:, 0] * 2.0 - x[:, 1] ** 2 + rng.normal(0, 0.2, size=len(x))).astype(
-        np.float32
-    )
+    y = (x[:, 0] * 2.0 - x[:, 1] ** 2 + rng.normal(0, 0.2, size=len(x))).astype(np.float32)
     booster = flc.train(
         {
             "objective": "regression",
@@ -126,9 +122,7 @@ def _train_vector_leaf(rng):
 
 def _train_linear_tree(rng):
     x = rng.standard_normal((800, 6)).astype(np.float32)
-    y = (3.0 * x[:, 0] - 1.5 * x[:, 1] + rng.normal(0, 0.1, size=len(x))).astype(
-        np.float32
-    )
+    y = (3.0 * x[:, 0] - 1.5 * x[:, 1] + rng.normal(0, 0.1, size=len(x))).astype(np.float32)
     booster = flc.train(
         {
             "objective": "regression",
@@ -146,7 +140,7 @@ def _train_linear_tree(rng):
 
 
 @pytest.mark.parametrize(
-    "kind,supports_falb",
+    ("kind", "supports_falb"),
     [
         ("regression", True),
         ("categorical", True),
@@ -197,9 +191,7 @@ def test_serialization_roundtrip_and_thread_invariance(kind, supports_falb, tmp_
 
             restored_bin = flc.Booster(model_bin=blob)
             np.testing.assert_array_equal(restored_bin.predict(x), ref_pred)
-            np.testing.assert_array_equal(
-                restored_bin.predict(x, raw_score=True), ref_raw
-            )
+            np.testing.assert_array_equal(restored_bin.predict(x, raw_score=True), ref_raw)
 
 
 def test_parallel_falb_thresholds_and_packing_thread_invariance(tmp_path):
@@ -230,9 +222,7 @@ def test_parallel_falb_thresholds_and_packing_thread_invariance(tmp_path):
     h4 = _serialize_hashes_in_subprocess(model_path, 4, True)
     assert h1 == h4
 
-    restored = flc.Booster(
-        model_bin=booster.model_to_binary(with_stats=True, with_diagnostics=True)
-    )
+    restored = flc.Booster(model_bin=booster.model_to_binary(with_stats=True, with_diagnostics=True))
     np.testing.assert_array_equal(restored.predict(x, raw_score=True), ref_raw)
 
 
@@ -289,9 +279,7 @@ def test_edge_floats_text_and_falb_roundtrip(tmp_path):
     # FALB round-trip (compressed, raw, and with stats+diagnostics) + thread-invariance
     edge_path = os.fspath(tmp_path / "edge.txt")
     edited.save_model(edge_path)
-    assert _serialize_hashes_in_subprocess(
-        edge_path, 1, True
-    ) == _serialize_hashes_in_subprocess(edge_path, 4, True)
+    assert _serialize_hashes_in_subprocess(edge_path, 1, True) == _serialize_hashes_in_subprocess(edge_path, 4, True)
     for kw in [
         {},
         {"compress_level": 0},

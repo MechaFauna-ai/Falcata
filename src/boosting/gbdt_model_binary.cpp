@@ -296,7 +296,7 @@ class ThresholdDictionary {
     const double* begin = values_.data() + offsets_[f];
     const double* end = values_.data() + offsets_[f + 1];
     const double* it = std::lower_bound(begin, end, value, ThresholdLess{});
-    if (it == end || ThresholdLess{}(value, *it)) {
+    if (it == end || ThresholdLess()(value, *it)) {
       Log::Fatal("FALB: threshold %.17g of feature %d missing from dictionary",
                  value, feature);
     }
