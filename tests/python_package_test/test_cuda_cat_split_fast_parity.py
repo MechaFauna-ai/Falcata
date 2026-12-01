@@ -1,7 +1,7 @@
 """Parity tests for CUDA categorical split finder optimizations:
-- Order-preserving uint64_t bit-key warp/SMEM bitonic sort (and NaN fallback)
-- Certified FP32 gain-bound pruning (SplitGainBoundsF32) in one-hot & many-vs-many scans
-- Shared-memory chunked prefix scan in high-cardinality GlobalMemory categorical finder
+- Order-preserving uint64_t bit-key warp/SMEM bitonic sort (and NaN / non-finite fallbacks)
+- Warp-0 simultaneous 2-direction scan + certified FP32 gain-bound pruning (SplitGainBoundsF32)
+- Shared-memory valid-bin compaction/sort and chunked prefix scan in high-cardinality GlobalMemory
 - On-device most_freq_bin bitset check in classic categorical data partitioning
 """
 
@@ -109,33 +109,43 @@ def _make_cat_dataset(kind: str, rows: int = 8000, seed: int = 123):
 
 @_REQUIRES_CUDA
 @pytest.mark.parametrize("kind", ["low_card_onehot", "med_card", "ties_and_nan", "bundled_sparse_cat"])
-def test_cat_split_hybrid_matches_classic_nonquant(kind):
-    """Hybrid level-wise and classic leaf-wise (on-device partition bitset check) must match bit-identically."""
+def test_cat_split_hybrid_classic_and_warp_fast_parity_nonquant(kind):
+    """Cross-check hybrid vs classic, warp-0 fast path vs legacy block path, and exact CPU parity."""
     X, y, extra = _make_cat_dataset(kind)
     common = {**extra, "deterministic": True, "quant_mode": "none"}
     m_hybrid, p_hybrid = _train_cuda(X, y, common, rounds=8)
     m_classic, p_classic = _train_cuda(X, y, {**common, "cuda_plan": "hybrid:off"}, rounds=8)
+    m_no_fast, p_no_fast = _train_cuda(X, y, {**common, "cuda_plan": "warp_find_mixed_cat:off"}, rounds=8)
     assert m_hybrid == m_classic
+    assert m_hybrid == m_no_fast
     np.testing.assert_array_equal(p_hybrid, p_classic)
+    np.testing.assert_array_equal(p_hybrid, p_no_fast)
+    if kind in ("low_card_onehot", "med_card"):
+        # Independent CPU reference: proves exact bit-for-bit parity (not self-comparison).
+        _, p_cpu = _train_cpu(X, y, common, rounds=8)
+        np.testing.assert_array_equal(p_hybrid, p_cpu)
 
 
 @_REQUIRES_CUDA
 @pytest.mark.parametrize("kind", ["low_card_onehot", "med_card", "ties_and_nan"])
 @pytest.mark.parametrize("quant", ["stochastic", "fixedpoint"])
 def test_cat_split_hybrid_matches_classic_quant(kind, quant):
-    """Quantized categorical training matches between hybrid and classic leaf-wise modes."""
+    """Quantized categorical training matches between hybrid, classic, and warp_find_mixed_cat:off."""
     X, y, extra = _make_cat_dataset(kind)
     common = {**extra, "quant_mode": quant}
     m_hybrid, p_hybrid = _train_cuda(X, y, common, rounds=8)
     m_classic, p_classic = _train_cuda(X, y, {**common, "cuda_plan": "hybrid:off"}, rounds=8)
+    m_no_fast, p_no_fast = _train_cuda(X, y, {**common, "cuda_plan": "warp_find_mixed_cat:off"}, rounds=8)
     assert m_hybrid == m_classic
+    assert m_hybrid == m_no_fast
     np.testing.assert_array_equal(p_hybrid, p_classic)
+    np.testing.assert_array_equal(p_hybrid, p_no_fast)
 
 
 @_REQUIRES_CUDA
 @pytest.mark.parametrize("max_cat_threshold", [32, 128, 300])
-def test_cat_split_highcard_global_memory_deterministic(max_cat_threshold):
-    """High-cardinality (>256 bins) GlobalMemory path: SMEM <=64, SMEM 65..256, and >256 fallback."""
+def test_cat_split_highcard_global_memory_cpu_bit_exact(max_cat_threshold):
+    """High-cardinality (>256 bins) GlobalMemory path: exact bit-for-bit match against independent CPU."""
     X, y, extra = _make_cat_dataset("high_card_global", rows=12000)
     params = {
         **extra,
@@ -147,12 +157,47 @@ def test_cat_split_highcard_global_memory_deterministic(max_cat_threshold):
     m_cuda_2, p_cuda_2 = _train_cuda(X, y, params, rounds=6)
     assert m_cuda_1 == m_cuda_2
     np.testing.assert_array_equal(p_cuda_1, p_cuda_2)
-    # Cross-check against CPU on the exact same dataset/params (preds close and finite, real splits made).
     _, p_cpu = _train_cpu(X, y, params, rounds=6)
-    assert np.all(np.isfinite(p_cuda_1))
-    rmse_cuda = float(np.sqrt(np.mean((p_cuda_1 - y) ** 2)))
-    rmse_cpu = float(np.sqrt(np.mean((p_cpu - y) ** 2)))
-    assert abs(rmse_cuda - rmse_cpu) < 0.05
+    np.testing.assert_array_equal(p_cuda_1, p_cpu)
+
+
+@_REQUIRES_CUDA
+@pytest.mark.parametrize("card", [48, 320])
+@pytest.mark.parametrize("bad_kind", ["nan", "inf"])
+def test_cat_split_nonfinite_sort_key_fallbacks(card, bad_kind):
+    """Exercise NaN (BitonicArgSort<double>) and +inf (any_valid_nonfinite) fallbacks via custom objective."""
+    rng = np.random.default_rng(99)
+    rows = 4000
+    c = rng.integers(0, card, size=rows).astype(np.float32)
+    X = np.column_stack([c, rng.standard_normal((rows, 2)).astype(np.float32)])
+    y = ((c % 7) * 0.5 + rng.standard_normal(rows) * 0.2).astype(np.float32)
+
+    def fobj(preds, _train_data):
+        grad = (preds - y).astype(np.float32)
+        hess = np.ones_like(grad, dtype=np.float32)
+        grad[c == 1] = np.float32(np.nan) if bad_kind == "nan" else np.float32(np.inf)
+        return grad, hess
+
+    params = {
+        "objective": fobj,
+        "device_type": "cuda",
+        "num_leaves": 15,
+        "max_depth": 4,
+        "min_data_in_leaf": 10,
+        "learning_rate": 0.1,
+        "verbosity": -1,
+        "seed": 11,
+        "cat_smooth": 1.0,
+        "min_data_per_group": 5,
+        "max_bin": 2048 if card > 256 else 255,
+        "quant_mode": "none",
+        "deterministic": True,
+        "categorical_feature": [0],
+    }
+    m1, p1 = _train_cuda(X, y, params, rounds=4)
+    m2, p2 = _train_cuda(X, y, {**params, "cuda_plan": "warp_find_mixed_cat:off"}, rounds=4)
+    assert m1 == m2
+    np.testing.assert_array_equal(p1, p2)
 
 
 @_REQUIRES_CUDA
@@ -170,23 +215,29 @@ def test_cat_split_highcard_global_memory_deterministic(max_cat_threshold):
     ],
 )
 def test_cat_split_regularization_and_fallback_paths(reg_params):
-    """Verify exact hybrid-vs-classic parity (or deterministic CUDA for extra_trees) across all regularization & guard params."""
+    """Verify exact parity across all regularization & guard params (and CPU parity for monotone)."""
     X, y, extra = _make_cat_dataset("med_card", rows=6000)
     params = {**extra, **reg_params, "deterministic": True, "quant_mode": "none"}
     m1, p1 = _train_cuda(X, y, params, rounds=6)
     if reg_params.get("extra_trees"):
         # extra_trees draws from per-task CUDARandom in leaf evaluation order, which differs between
-        # hybrid and classic growth; verify exact run-to-run determinism in both modes.
+        # hybrid and classic growth; verify exact run-to-run determinism and warp_find_mixed_cat parity.
         m1_rep, p1_rep = _train_cuda(X, y, params, rounds=6)
-        assert m1 == m1_rep
+        m_no_fast, p_no_fast = _train_cuda(X, y, {**params, "cuda_plan": "warp_find_mixed_cat:off"}, rounds=6)
+        assert m1 == m1_rep == m_no_fast
         np.testing.assert_array_equal(p1, p1_rep)
-        classic = {**params, "cuda_plan": "hybrid:off"}
-        m2, p2 = _train_cuda(X, y, classic, rounds=6)
-        m2_rep, p2_rep = _train_cuda(X, y, classic, rounds=6)
-        assert m2 == m2_rep
-        np.testing.assert_array_equal(p2, p2_rep)
+        np.testing.assert_array_equal(p1, p_no_fast)
+    elif "monotone_constraints" in reg_params:
+        # Hybrid is disabled under monotone constraints; cross-check against independent CPU reference.
+        _, p_cpu = _train_cpu(X, y, params, rounds=6)
+        m_no_fast, p_no_fast = _train_cuda(X, y, {**params, "cuda_plan": "warp_find_mixed_cat:off"}, rounds=6)
+        assert m1 == m_no_fast
+        np.testing.assert_array_equal(p1, p_no_fast)
+        np.testing.assert_array_equal(p1, p_cpu)
     else:
         m2, p2 = _train_cuda(X, y, {**params, "cuda_plan": "hybrid:off"}, rounds=6)
-        assert m1 == m2
+        m_no_fast, p_no_fast = _train_cuda(X, y, {**params, "cuda_plan": "warp_find_mixed_cat:off"}, rounds=6)
+        assert m1 == m2 == m_no_fast
         np.testing.assert_array_equal(p1, p2)
+        np.testing.assert_array_equal(p1, p_no_fast)
     assert np.all(np.isfinite(p1))

@@ -158,46 +158,9 @@ __device__ __forceinline__ uint64_t ComputeCategoricalGroupAcceptedMask(
   const double sum_hessians,
   const data_size_t min_data_in_leaf,
   const double min_sum_hessian_in_leaf,
-  const int min_data_per_group) {
-  uint64_t mask = 0ull;
-  data_size_t last_accepted_left_count = 0;
-  for (int j = 0; j < num_thresholds; ++j) {
-    const double sum_left_hessian = sum_left_hessian_prefix[j];
-    const data_size_t left_count = left_count_prefix[j];
-    if (left_count < min_data_in_leaf || sum_left_hessian < min_sum_hessian_in_leaf) {
-      continue;
-    }
-    const data_size_t right_count = num_data - left_count;
-    if (right_count < min_data_in_leaf || right_count < min_data_per_group) {
-      break;
-    }
-    const double sum_right_hessian = sum_hessians - sum_left_hessian;
-    if (sum_right_hessian < min_sum_hessian_in_leaf) {
-      break;
-    }
-    if (left_count - last_accepted_left_count < min_data_per_group) {
-      continue;
-    }
-    last_accepted_left_count = left_count;
-    mask |= (1ull << j);
-  }
-  return mask;
-}
-
-// Strided variant of ComputeCategoricalGroupAcceptedMask so lane 0 (left-to-right)
-// and lane 1 (right-to-left) compute both directions' group-acceptance bitmasks in
-// lockstep inside warp 0 at the FP64 issue cost of one direction.
-__device__ __forceinline__ uint64_t ComputeCategoricalGroupAcceptedMaskStrided(
-  const double* sum_left_hessian_prefix,
-  const int hess_stride,
-  const data_size_t* left_count_prefix,
-  const int cnt_stride,
-  const int num_thresholds,
-  const data_size_t num_data,
-  const double sum_hessians,
-  const data_size_t min_data_in_leaf,
-  const double min_sum_hessian_in_leaf,
-  const int min_data_per_group) {
+  const int min_data_per_group,
+  const int hess_stride = 1,
+  const int cnt_stride = 1) {
   uint64_t mask = 0ull;
   data_size_t last_accepted_left_count = 0;
   for (int j = 0; j < num_thresholds; ++j) {
@@ -2009,11 +1972,11 @@ __device__ void FindBestSplitsForLeafKernelCategoricalInner(
         __syncwarp(mask);
         uint64_t lane_mask = 0ull;
         if (lane < 2u) {
-          lane_mask = ComputeCategoricalGroupAcceptedMaskStrided(
-              shared_value_buf.f64 + (lane == 0u ? 1 : 3), 4,
-              shared_count_buffer + lane, 2,
+          lane_mask = ComputeCategoricalGroupAcceptedMask(
+              shared_value_buf.f64 + (lane == 0u ? 1 : 3),
+              shared_count_buffer + lane,
               num_cat_thresholds, num_data, sum_hessians,
-              min_data_in_leaf, min_sum_hessian_in_leaf, min_data_per_group);
+              min_data_in_leaf, min_sum_hessian_in_leaf, min_data_per_group, 4, 2);
         }
         const uint64_t mask1 = __shfl_sync(mask, lane_mask, 0);
         const uint64_t mask2 = __shfl_sync(mask, lane_mask, 1);
