@@ -1632,9 +1632,10 @@ class Booster {
       return;
     }
 
+    constexpr int32_t kMaxArrowTileRows = 64;
     const size_t row_bytes = std::max<size_t>(1, static_cast<size_t>(num_feature)) * sizeof(double);
     int32_t tile_rows = std::max<int32_t>(
-        1, std::min<int32_t>(64, static_cast<int32_t>((256u * 1024u) / row_bytes)));
+        1, std::min<int32_t>(kMaxArrowTileRows, static_cast<int32_t>((256u * 1024u) / row_bytes)));
     if (n_threads > 1 && static_cast<int64_t>(total_rows) < static_cast<int64_t>(tile_rows) * n_threads) {
       tile_rows = std::max<int32_t>(
           1, static_cast<int32_t>((static_cast<int64_t>(total_rows) + n_threads - 1) / n_threads));
@@ -1664,10 +1665,20 @@ class Booster {
         FillArrowColumnTile(col_types[static_cast<size_t>(j)], sc.columns[static_cast<size_t>(j)],
                             local_start, count, num_feature, j, buf);
       }
-      for (int32_t r = 0; r < count; ++r) {
-        predictor->PredictDenseRow(
-            buf + static_cast<size_t>(r) * static_cast<size_t>(num_feature),
-            out_result + static_cast<size_t>(global_row + r) * static_cast<size_t>(num_pred_in_one_row));
+      if (predict_type == C_API_PREDICT_LEAF_INDEX && count >= 4) {
+        const double* row_ptrs[kMaxArrowTileRows];
+        for (int32_t r = 0; r < count; ++r) {
+          row_ptrs[r] = buf + static_cast<size_t>(r) * static_cast<size_t>(num_feature);
+        }
+        predictor->PredictDenseBatch(
+            row_ptrs, count,
+            out_result + static_cast<size_t>(global_row) * static_cast<size_t>(num_pred_in_one_row));
+      } else {
+        for (int32_t r = 0; r < count; ++r) {
+          predictor->PredictDenseRow(
+              buf + static_cast<size_t>(r) * static_cast<size_t>(num_feature),
+              out_result + static_cast<size_t>(global_row + r) * static_cast<size_t>(num_pred_in_one_row));
+        }
       }
     };
 
@@ -1696,7 +1707,8 @@ class Booster {
 #endif  // LGB_R_BUILD
 
   bool ShouldUseDenseBatch(int predict_type, int data_type, int32_t nrow, int32_t ncol, int is_row_major) const {
-    if ((predict_type != C_API_PREDICT_NORMAL && predict_type != C_API_PREDICT_RAW_SCORE) ||
+    if ((predict_type != C_API_PREDICT_NORMAL && predict_type != C_API_PREDICT_RAW_SCORE &&
+         predict_type != C_API_PREDICT_LEAF_INDEX) ||
         nrow < 4 || ncol < 0) {
       return false;
     }
