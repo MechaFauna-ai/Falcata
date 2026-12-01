@@ -610,6 +610,8 @@ def test_arrow_short_wide_group_parallel_efb_and_reference(tmp_path):
     va.save_binary(va_bin)
     vn.save_binary(vn_bin)
     assert va_bin.read_bytes() == vn_bin.read_bytes()
+
+
 def test_predict_arrow_direct_columnar_edge_cases(rng):
     n_train = 256
     X_train = rng.normal(size=(n_train, 11))

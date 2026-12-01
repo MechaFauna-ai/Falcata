@@ -992,6 +992,9 @@ void CUDARegressionL1loss::LaunchRenewTreeOutputCUDAKernel(
   const data_size_t* data_start_in_leaf,
   const int num_leaves,
   double* leaf_value) const {
+  if (num_leaves <= 0) {
+    return;
+  }
   if (cuda_weights_ == nullptr) {
     RenewTreeOutputCUDAKernel_RegressionL1<false><<<num_leaves, GET_GRADIENTS_BLOCK_SIZE_REGRESSION / 2>>>(
       score,
@@ -1019,7 +1022,6 @@ void CUDARegressionL1loss::LaunchRenewTreeOutputCUDAKernel(
       cuda_data_indices_buffer_.RawData(),
       leaf_value);
   }
-  SynchronizeCUDADevice(__FILE__, __LINE__);
 }
 
 
@@ -1765,6 +1767,9 @@ __global__ void RenewTreeOutputCUDAKernel_RegressionQuantile(
 void CUDARegressionQuantileloss::LaunchRenewTreeOutputCUDAKernel(
   const double* score, const data_size_t* data_indices_in_leaf, const data_size_t* num_data_in_leaf,
   const data_size_t* data_start_in_leaf, const int num_leaves, double* leaf_value) const {
+  if (num_leaves <= 0) {
+    return;
+  }
   if (cuda_weights_ == nullptr) {
     RenewTreeOutputCUDAKernel_RegressionQuantile<false><<<num_leaves, GET_GRADIENTS_BLOCK_SIZE_REGRESSION / 2>>>(
       score,
@@ -1794,7 +1799,6 @@ void CUDARegressionQuantileloss::LaunchRenewTreeOutputCUDAKernel(
       leaf_value,
       alpha_);
   }
-  SynchronizeCUDADevice(__FILE__, __LINE__);
 }
 
 template <bool USE_WEIGHT, bool WRITE_HESS = true, bool FUSE_MINMAX = false>
