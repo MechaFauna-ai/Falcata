@@ -547,8 +547,9 @@ void MultiValBinWrapper::HistMergeRange(std::vector<hist_t,
           const int16_t* src_ptr = base_src + stride * static_cast<size_t>(tid);
           for (int i = tile_start; i < tile_end; ++i) {
             const int16_t packed_hist = src_ptr[i];
+            // Multiply, not <<: left-shifting a negative value is undefined in C++17.
             const int32_t packed_hist_int32 =
-                (static_cast<int32_t>(static_cast<int8_t>(packed_hist >> 8)) << 16) |
+                (static_cast<int32_t>(static_cast<int8_t>(packed_hist >> 8)) * (int32_t{1} << 16)) |
                 static_cast<int32_t>(packed_hist & 0x00ff);
             dst[i] += packed_hist_int32;
           }

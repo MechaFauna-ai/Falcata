@@ -196,7 +196,7 @@ class MultiValDenseBin : public MultiValBin {
         const VAL_T* data_ptr = data_ptr_base + j_start;
         const int16_t gradient_16 = ORDERED ? gradients_and_hessians_ptr[i] : gradients_and_hessians_ptr[idx];
         const PACKED_HIST_T gradient_packed = (HIST_BITS == 8) ? gradient_16 :
-          ((static_cast<PACKED_HIST_T>(static_cast<int8_t>(gradient_16 >> 8)) << HIST_BITS) |
+          ((static_cast<PACKED_HIST_T>(static_cast<int8_t>(gradient_16 >> 8)) * (PACKED_HIST_T{1} << HIST_BITS)) |
           static_cast<PACKED_HIST_T>(gradient_16 & 0xff));
         for (int j = 0; j < num_feature_; ++j) {
           const uint32_t bin = static_cast<uint32_t>(data_ptr[j]);
@@ -211,7 +211,7 @@ class MultiValDenseBin : public MultiValBin {
       const VAL_T* data_ptr = data_ptr_base + j_start;
       const int16_t gradient_16 = ORDERED ? gradients_and_hessians_ptr[i] : gradients_and_hessians_ptr[idx];
       const PACKED_HIST_T gradient_packed = (HIST_BITS == 8) ? gradient_16 :
-          ((static_cast<PACKED_HIST_T>(static_cast<int8_t>(gradient_16 >> 8)) << HIST_BITS) |
+          ((static_cast<PACKED_HIST_T>(static_cast<int8_t>(gradient_16 >> 8)) * (PACKED_HIST_T{1} << HIST_BITS)) |
           static_cast<PACKED_HIST_T>(gradient_16 & 0xff));
       for (int j = 0; j < num_feature_; ++j) {
         const uint32_t bin = static_cast<uint32_t>(data_ptr[j]);

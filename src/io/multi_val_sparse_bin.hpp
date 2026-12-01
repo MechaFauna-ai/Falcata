@@ -296,7 +296,7 @@ class MultiValSparseBin : public MultiValBin {
         const auto j_end = RowPtr(idx + 1);
         const int16_t gradient_16 = ORDERED ? gradients_and_hessians_ptr[i] : gradients_and_hessians_ptr[idx];
         const PACKED_HIST_T gradient_packed = (HIST_BITS == 8) ? gradient_16 :
-          ((static_cast<PACKED_HIST_T>(static_cast<int8_t>(gradient_16 >> 8)) << HIST_BITS) |
+          ((static_cast<PACKED_HIST_T>(static_cast<int8_t>(gradient_16 >> 8)) * (PACKED_HIST_T{1} << HIST_BITS)) |
           static_cast<PACKED_HIST_T>(gradient_16 & 0xff));
         for (auto j = j_start; j < j_end; ++j) {
           const auto ti = static_cast<uint32_t>(data_ptr[j]);
@@ -310,7 +310,7 @@ class MultiValSparseBin : public MultiValBin {
       const auto j_end = RowPtr(idx + 1);
       const int16_t gradient_16 = ORDERED ? gradients_and_hessians_ptr[i] : gradients_and_hessians_ptr[idx];
       const PACKED_HIST_T gradient_packed = (HIST_BITS == 8) ? gradient_16 :
-          ((static_cast<PACKED_HIST_T>(static_cast<int8_t>(gradient_16 >> 8)) << HIST_BITS) |
+          ((static_cast<PACKED_HIST_T>(static_cast<int8_t>(gradient_16 >> 8)) * (PACKED_HIST_T{1} << HIST_BITS)) |
           static_cast<PACKED_HIST_T>(gradient_16 & 0xff));
       for (auto j = j_start; j < j_end; ++j) {
         const auto ti = static_cast<uint32_t>(data_ptr[j]);

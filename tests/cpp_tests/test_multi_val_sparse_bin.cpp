@@ -370,10 +370,10 @@ TEST(MultiValBinWrapperHist, QuantizedSingleAndMultiBlockMatchesScalarReference)
       std::vector<int64_t> ref32(num_bin, 0);
       for (data_size_t i = 0; i < n; ++i) {
         const int32_t p16 =
-            (static_cast<int32_t>(static_cast<int8_t>(packed[i] >> 8)) << 16) |
+            (static_cast<int32_t>(static_cast<int8_t>(packed[i] >> 8)) * (int32_t{1} << 16)) |
             static_cast<int32_t>(packed[i] & 0xff);
         const int64_t p32 =
-            (static_cast<int64_t>(static_cast<int8_t>(packed[i] >> 8)) << 32) |
+            (static_cast<int64_t>(static_cast<int8_t>(packed[i] >> 8)) * (int64_t{1} << 32)) |
             static_cast<int64_t>(packed[i] & 0xff);
         for (uint32_t b : rows[i]) {
           ref16[b] += p16;
