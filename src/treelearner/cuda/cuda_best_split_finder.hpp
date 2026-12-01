@@ -1054,9 +1054,12 @@ class CUDABestSplitFinder {
    *  (GlobalMemory variant); mirrors the grad buffer's two-direction sizing. */
   CUDAVector<data_size_t> cuda_feature_hist_cnt_buffer_;
   CUDAVector<uint32_t> cuda_cat_threshold_leaf_;
-  /*! \brief vector-leaf mode: number of targets (0 = scalar mode) and the
-   *  payload slabs backing the task-slot / leaf-slot CUDASplitInfo payloads */
+  /*! \brief vector-leaf mode: number of targets (0 = scalar mode), longest
+   *  numerical scan length across split-find tasks (for selecting the
+   *  1-warp-per-task PPL tier), and the payload slabs backing the task-slot /
+   *  leaf-slot CUDASplitInfo payloads */
   int vec_num_targets_ = 0;
+  int vec_max_scan_len_ = 0;
   CUDAVector<double> cuda_vec_payload_task_;
   CUDAVector<double> cuda_vec_payload_leaf_;
   CUDAVector<int> cuda_invalidate_leaves_;
