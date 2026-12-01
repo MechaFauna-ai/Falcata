@@ -107,7 +107,7 @@ def _predict_fastconfig_f32(
 
 
 @pytest.mark.parametrize(
-    "objective,num_class",
+    ("objective", "num_class"),
     [("regression", 1), ("binary", 1), ("multiclass", 3), ("multiclass", 5)],
 )
 @pytest.mark.parametrize("zero_as_missing", [False, True])
@@ -130,9 +130,7 @@ def test_flat_f32_bit_exact_objectives_and_edges(objective, num_class, zero_as_m
     if objective == "regression":
         y = np.nan_to_num(X_train[:, 0]) * 2.0 - np.nan_to_num(X_train[:, 1])
     elif objective == "binary":
-        y = (np.nan_to_num(X_train[:, 0]) + np.nan_to_num(X_train[:, 2]) > 0).astype(
-            np.int32
-        )
+        y = (np.nan_to_num(X_train[:, 0]) + np.nan_to_num(X_train[:, 2]) > 0).astype(np.int32)
     else:
         params["num_class"] = num_class
         y = rng.integers(0, num_class, size=len(X_train))
@@ -184,9 +182,7 @@ def test_flat_f32_bit_exact_objectives_and_edges(objective, num_class, zero_as_m
                     device="cpu",
                     num_threads=4,
                 )
-                assert np.array_equal(got_f32, ref), (
-                    f"f32 mismatch ({objective}, z={zero_as_missing}, n={nrow})"
-                )
+                assert np.array_equal(got_f32, ref), f"f32 mismatch ({objective}, z={zero_as_missing}, n={nrow})"
                 assert _sha256(got_f32) == _sha256(ref)
                 assert np.array_equal(got_col, ref)
                 if nrow <= 7:
@@ -222,9 +218,7 @@ def test_flat_f32_wide_large_batch_and_wide_leaves():
         num_boost_round=12,
     )
     X_test = _make_edge_matrix_f32(10000, 500, seed=99)
-    ref = bst_wide_leaves.predict(
-        X_test.astype(np.float64), device="cpu", num_threads=4
-    )
+    ref = bst_wide_leaves.predict(X_test.astype(np.float64), device="cpu", num_threads=4)
     got = bst_wide_leaves.predict(X_test, device="cpu", num_threads=4)
     assert np.array_equal(got, ref)
     assert _sha256(got) == _sha256(ref)
@@ -288,18 +282,12 @@ def test_flat_f32_fallbacks_categorical_linear_padding_and_early_stop():
     X_narrow = np.ascontiguousarray(X_test[:, :5])
     assert np.array_equal(
         bst_bin.predict(X_narrow, predict_disable_shape_check=True, device="cpu"),
-        bst_bin.predict(
-            X_narrow.astype(np.float64), predict_disable_shape_check=True, device="cpu"
-        ),
+        bst_bin.predict(X_narrow.astype(np.float64), predict_disable_shape_check=True, device="cpu"),
     )
-    X_extra = np.ascontiguousarray(
-        np.hstack([X_test, np.ones((64, 4), dtype=np.float32)])
-    )
+    X_extra = np.ascontiguousarray(np.hstack([X_test, np.ones((64, 4), dtype=np.float32)]))
     assert np.array_equal(
         bst_bin.predict(X_extra, predict_disable_shape_check=True, device="cpu"),
-        bst_bin.predict(
-            X_extra.astype(np.float64), predict_disable_shape_check=True, device="cpu"
-        ),
+        bst_bin.predict(X_extra.astype(np.float64), predict_disable_shape_check=True, device="cpu"),
     )
     assert np.array_equal(
         bst_bin.predict(X_test, pred_leaf=True, device="cpu"),
@@ -353,9 +341,7 @@ def test_flat_f32_wide_multiclass_and_vector_leaf():
             device="cpu",
             num_threads=4,
         )
-        got = bst_mc.predict(
-            X_wide_test, raw_score=raw_score, device="cpu", num_threads=4
-        )
+        got = bst_mc.predict(X_wide_test, raw_score=raw_score, device="cpu", num_threads=4)
         assert np.array_equal(got, ref)
         assert _sha256(got) == _sha256(ref)
 
@@ -409,9 +395,7 @@ def test_flat_f32_wide_multiclass_and_vector_leaf():
             f"max_feature_idx={ncol - 1}\n"
             "objective=multi_regression num_class:3\n"
             f"feature_names={feat_names}\n"
-            f"feature_infos={feat_infos}\n\n"
-            + "\n".join(trees_txt)
-            + "\nend of trees\n"
+            f"feature_infos={feat_infos}\n\n" + "\n".join(trees_txt) + "\nend of trees\n"
         )
         bst_vl = flc.Booster(model_str=model_str)
         X_vl_test = _make_edge_matrix_f32(64, ncol, seed=29 + ncol)

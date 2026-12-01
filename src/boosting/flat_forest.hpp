@@ -92,7 +92,7 @@ enum FlatTreeKindF32 : uint8_t {
   kFlatF32Compact = 1,  // pure numerical mode in {0,1}, <=128 leaves, feat <=32767 (indexed in compact_nodes)
   kFlatF32Simple = 2,   // pure numerical mode in {0,1} (indexed in nodes)
   kFlatF32General = 3,  // pure numerical with at least one mode in {2,3} (indexed in nodes)
-  kFlatF32Fallback = 4, // unsupported tree
+  kFlatF32Fallback = 4,  // unsupported tree
 };
 
 // Native float32 flat forest: thresholds are exact float32 via FloatThresholdBelow while

@@ -57,10 +57,10 @@ std::string MakeSingleSplitModelString(double threshold, int decision_type, doub
 void ExpectBitEqual(const std::vector<double>& a, const std::vector<double>& b, const char* label) {
   ASSERT_EQ(a.size(), b.size()) << label;
   for (size_t i = 0; i < a.size(); ++i) {
-    uint64_t ba = 0, bb = 0;
-    std::memcpy(&ba, &a[i], sizeof(double));
-    std::memcpy(&bb, &b[i], sizeof(double));
-    EXPECT_EQ(ba, bb) << label << " mismatch at index " << i << " (" << a[i] << " vs " << b[i] << ")";
+    uint64_t bits_a = 0, bits_b = 0;
+    std::memcpy(&bits_a, &a[i], sizeof(double));
+    std::memcpy(&bits_b, &b[i], sizeof(double));
+    EXPECT_EQ(bits_a, bits_b) << label << " mismatch at index " << i << " (" << a[i] << " vs " << b[i] << ")";
   }
 }
 
