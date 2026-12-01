@@ -10,6 +10,7 @@
 #include <Falcata/cuda/cuda_algorithms.hpp>
 #include <Falcata/cuda/cuda_rocm_interop.h>
 
+#include <algorithm>
 #include <cfloat>
 #include <type_traits>
 
