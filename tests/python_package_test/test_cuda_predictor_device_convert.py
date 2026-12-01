@@ -536,3 +536,274 @@ def test_device_convert_lambdarank():
     np.testing.assert_array_equal(gpu_dev, gpu_host)
     np.testing.assert_array_equal(many_dev[0], gpu_host)
     np.testing.assert_array_equal(many_dev[1], booster.predict(test[:19], device="cuda"))
+
+
+_FUSED_SPANS_SCRIPT = r"""
+import os
+import sys
+import numpy as np
+import falcata as lgb
+
+sys.path.insert(0, {test_dir!r})
+from test_cuda_predictor_device_convert import _predict_many_on_device_capi, _predict_on_device_capi
+
+model_dir = {model_dir!r}
+out_path = {out_path!r}
+names = {names!r}
+boosters = [lgb.Booster(model_file=os.path.join(model_dir, f"{{n}}.txt")) for n in names]
+X_f32 = np.load(os.path.join(model_dir, "X_f32.npy"))
+X_f64 = np.load(os.path.join(model_dir, "X_f64.npy"))
+
+results = {{}}
+for tag, X in (("f32", X_f32), ("f64", X_f64)):
+    singles = []
+    for n, b in zip(names, boosters, strict=True):
+        h = b.predict(X, device="cuda")
+        d = _predict_on_device_capi(b, X)
+        np.testing.assert_array_equal(d, h)
+        results[f"{{tag}}_{{n}}"] = h
+        singles.append(h)
+    many_h = lgb.predict_many(boosters, [X] * len(boosters))
+    many_d = _predict_many_on_device_capi(boosters, [X] * len(boosters))
+    for n, s, mh, md in zip(names, singles, many_h, many_d, strict=True):
+        np.testing.assert_array_equal(mh, s)
+        np.testing.assert_array_equal(md, s)
+
+np.savez(out_path, **results)
+print("OK")
+"""
+
+
+@requires_cuda
+def test_fused_output_spans_1_vs_multispan_bit_identical(tmp_path):
+    """Fused PairwiseBlock (num_spans==1) and PairwiseCombineKernel/PairwiseJobsCombineKernel (num_spans>1)
+    produce bit-identical outputs across all scalar conversions and keep multiclass softmax intact."""
+    import subprocess  # noqa: PLC0415
+    import sys  # noqa: PLC0415
+
+    rng = np.random.default_rng(4242)
+    X = rng.normal(size=(500, 10))
+    sig = X[:, 0] - 0.6 * X[:, 1] + 0.4 * X[:, 2]
+    y_bin = (sig > 0).astype(float)
+    y_pos = np.abs(sig) + 0.5
+    y_mc = (np.arange(len(X)) % 6).astype(float)
+
+    specs = [
+        ("binary", _base(objective="binary"), y_bin, 40),
+        ("binary_sig", _base(objective="binary", sigmoid=2.5), y_bin, 40),
+        ("poisson", _base(objective="poisson"), y_pos, 40),
+        ("gamma", _base(objective="gamma"), y_pos, 40),
+        ("tweedie", _base(objective="tweedie", tweedie_variance_power=1.5), y_pos, 40),
+        ("reg_sqrt", _base(objective="regression", reg_sqrt=True), sig, 40),
+        ("softplus", _base(objective="cross_entropy_lambda"), y_bin, 40),
+        (
+            "rf_reg",
+            _base(
+                objective="regression",
+                boosting="rf",
+                bagging_fraction=0.7,
+                bagging_freq=1,
+            ),
+            sig,
+            40,
+        ),
+        (
+            "rf_bin",
+            _base(objective="binary", boosting="rf", bagging_fraction=0.7, bagging_freq=1),
+            y_bin,
+            40,
+        ),
+        ("multiclass_guard", _base(objective="multiclass", num_class=6), y_mc, 32),
+    ]
+    names = []
+    for name, params, y, rounds in specs:
+        b = lgb.train(params, lgb.Dataset(X, y), num_boost_round=rounds)
+        b.save_model(str(tmp_path / f"{name}.txt"))
+        names.append(name)
+
+    X_test = rng.normal(size=(73, 10))
+    np.save(tmp_path / "X_f32.npy", np.ascontiguousarray(X_test, dtype=np.float32))
+    np.save(tmp_path / "X_f64.npy", np.ascontiguousarray(X_test, dtype=np.float64))
+
+    outputs = {}
+    configs = [
+        ("spans_1", "predict_spans=1"),
+        # predict_wave_groups=2 with 32..40 rounds (4..5 groups) forces span_groups=2 -> num_spans>=2 on every GPU
+        ("spans_multi", "predict_spans=4,predict_wave_groups=2"),
+        # 1024-thread non-compact unstaged launch verifies __launch_bounds__(1024) stays <= 64 regs/thread
+        ("threads_1024", "predict_wave_groups=64,predict_threads=1024,predict_compact=0,predict_stage=0"),
+    ]
+    for tag, debug_cfg in configs:
+        out_path = tmp_path / f"out_{tag}.npz"
+        script = tmp_path / f"run_{tag}.py"
+        script.write_text(
+            _FUSED_SPANS_SCRIPT.format(
+                test_dir=os.path.dirname(os.path.abspath(__file__)),
+                model_dir=str(tmp_path),
+                out_path=str(out_path),
+                names=names,
+            )
+        )
+        env = dict(os.environ, FALCATA_DEBUG=debug_cfg)
+        res = subprocess.run(
+            [sys.executable, str(script)],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=180,
+            check=False,
+        )
+        assert res.returncode == 0, res.stdout + res.stderr
+        assert "OK" in res.stdout, res.stdout + res.stderr
+        outputs[tag] = np.load(out_path)
+
+    for key in outputs["spans_1"].files:
+        np.testing.assert_array_equal(outputs["spans_1"][key], outputs["spans_multi"][key])
+        np.testing.assert_array_equal(outputs["spans_1"][key], outputs["threads_1024"][key])
+
+
+_FUSED_DET_SCRIPT = r"""
+import os
+import sys
+import numpy as np
+import falcata as lgb
+
+sys.path.insert(0, {test_dir!r})
+from test_cuda_predictor_device_convert import _predict_on_device_capi
+
+model_dir = {model_dir!r}
+names = {names!r}
+X_f32 = np.load(os.path.join(model_dir, "X_f32.npy"))
+X_f64 = np.load(os.path.join(model_dir, "X_f64.npy"))
+
+for n in names:
+    b = lgb.Booster(model_file=os.path.join(model_dir, f"{{n}}.txt"))
+    for X in (X_f32, X_f64):
+        cpu = b.predict(X, device="cpu")
+        gpu_h = b.predict(X, device="cuda", deterministic=True)
+        gpu_d = _predict_on_device_capi(b, X, deterministic=True)
+        np.testing.assert_array_equal(gpu_h, cpu)
+        np.testing.assert_array_equal(gpu_d, cpu)
+print("OK")
+"""
+
+
+@requires_cuda
+@pytest.mark.parametrize("kernel", ["tile", "row"])
+def test_fused_output_deterministic_tile_and_row_bit_identical(kernel, tmp_path):
+    """Fused deterministic epilogues in PredictTileWsKernel and PredictRowKernel match CPU bit-for-bit."""
+    import subprocess  # noqa: PLC0415
+    import sys  # noqa: PLC0415
+
+    rng = np.random.default_rng(7070)
+    X = rng.normal(size=(400, 8))
+    sig = X[:, 0] - 0.5 * X[:, 1] + 0.3 * X[:, 2]
+    y_bin = (sig > 0).astype(float)
+    y_pos = np.abs(sig) + 0.5
+    y_mc = (np.arange(len(X)) % 5).astype(float)
+
+    specs = [
+        ("reg_sqrt", _base(objective="regression", reg_sqrt=True), sig, 16),
+        (
+            "rf_reg",
+            _base(
+                objective="regression",
+                boosting="rf",
+                bagging_fraction=0.7,
+                bagging_freq=1,
+            ),
+            sig,
+            16,
+        ),
+        (
+            "rf_reg_sqrt",
+            _base(
+                objective="regression",
+                reg_sqrt=True,
+                boosting="rf",
+                bagging_fraction=0.7,
+                bagging_freq=1,
+            ),
+            sig,
+            16,
+        ),
+        ("binary", _base(objective="binary"), y_bin, 16),
+        ("poisson", _base(objective="poisson"), y_pos, 16),
+        ("gamma", _base(objective="gamma"), y_pos, 16),
+        ("tweedie", _base(objective="tweedie", tweedie_variance_power=1.4), y_pos, 16),
+        ("multiclass", _base(objective="multiclass", num_class=5), y_mc, 12),
+    ]
+    names = []
+    for name, params, y, rounds in specs:
+        b = lgb.train(params, lgb.Dataset(X, y), num_boost_round=rounds)
+        b.save_model(str(tmp_path / f"{name}.txt"))
+        names.append(name)
+
+    X_test = rng.normal(size=(67, 8))
+    np.save(tmp_path / "X_f32.npy", np.ascontiguousarray(X_test, dtype=np.float32))
+    np.save(tmp_path / "X_f64.npy", np.ascontiguousarray(X_test, dtype=np.float64))
+
+    script = tmp_path / f"run_det_{kernel}.py"
+    script.write_text(
+        _FUSED_DET_SCRIPT.format(
+            test_dir=os.path.dirname(os.path.abspath(__file__)),
+            model_dir=str(tmp_path),
+            names=names,
+        )
+    )
+    env = dict(os.environ, FALCATA_DEBUG=f"predict_kernel={kernel}")
+    res = subprocess.run(
+        [sys.executable, str(script)],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=180,
+        check=False,
+    )
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert "OK" in res.stdout, res.stdout + res.stderr
+
+
+@requires_cuda
+def test_fused_predict_many_mixed_spans_and_softmax():
+    """predict_many mixing num_spans==1, num_spans>1, scalar conversions, identity, and multiclass softmax
+    matches individual predict(device='cuda') bit-for-bit on host and device pointers."""
+    rng = np.random.default_rng(9191)
+    X = rng.normal(size=(600, 10)).astype(np.float32)
+    sig = X[:, 0] - 0.7 * X[:, 1] + 0.4 * X[:, 2]
+    y_bin = (sig > 0).astype(float)
+    y_pos = np.abs(sig) + 0.5
+    y_mc = (np.arange(len(X)) % 5).astype(float)
+
+    b_bin_long = lgb.train(_base(objective="binary"), lgb.Dataset(X, y_bin), num_boost_round=200)
+    b_pois_short = lgb.train(_base(objective="poisson"), lgb.Dataset(X, y_pos), num_boost_round=16)
+    b_rf_long = lgb.train(
+        _base(objective="regression", boosting="rf", bagging_fraction=0.7, bagging_freq=1),
+        lgb.Dataset(X, sig),
+        num_boost_round=160,
+    )
+    b_sqrt_short = lgb.train(
+        _base(objective="regression", reg_sqrt=True),
+        lgb.Dataset(X, sig),
+        num_boost_round=16,
+    )
+    b_mc = lgb.train(
+        _base(objective="multiclass", num_class=5),
+        lgb.Dataset(X, y_mc),
+        num_boost_round=12,
+    )
+    b_reg = lgb.train(_base(objective="regression"), lgb.Dataset(X, sig), num_boost_round=16)
+
+    boosters = [b_bin_long, b_pois_short, b_rf_long, b_sqrt_short, b_mc, b_reg]
+    # Small rows on deep models trigger num_spans > 1; large rows on short models trigger num_spans == 1
+    X_small = np.ascontiguousarray(rng.normal(size=(13, 10)), dtype=np.float32)
+    X_large = np.ascontiguousarray(rng.normal(size=(2048, 10)), dtype=np.float32)
+    inputs = [X_small, X_large, X_small, X_large, X_small, X_large]
+
+    for det in (False, True):
+        expected = [b.predict(x, device="cuda", deterministic=det) for b, x in zip(boosters, inputs, strict=True)]
+        many_h = lgb.predict_many(boosters, inputs, deterministic=det)
+        many_d = _predict_many_on_device_capi(boosters, inputs, deterministic=det)
+        for exp, got_h, got_d in zip(expected, many_h, many_d, strict=True):
+            np.testing.assert_array_equal(got_h, exp)
+            np.testing.assert_array_equal(got_d, exp)

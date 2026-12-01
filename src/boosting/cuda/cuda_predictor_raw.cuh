@@ -19,7 +19,8 @@ namespace cuda_predictor_detail {
 
 template <typename TIn, typename TThr, bool HAS_CAT, bool HAS_LINEAR, int ILP>
 __global__ void PredictRowKernel(const DeviceForestView<TThr> forest, const DeviceRows<TIn> rows, int tree_begin,
-                                 int num_iteration, int num_tree_per_iteration, double* out) {
+                                 int num_iteration, int num_tree_per_iteration, const ScalarOutputConversion conv,
+                                 double* out) {
   const int64_t r = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (r >= rows.num_row) {
     return;
@@ -58,6 +59,9 @@ __global__ void PredictRowKernel(const DeviceForestView<TThr> forest, const Devi
     acc = __dadd_rn(acc, LeafValue<TIn, TThr, HAS_LINEAR>(forest, row, tree,
                                                           FindLeaf<TIn, TThr, HAS_CAT>(forest, row, tree)));
   }
+  if (HasScalarConversion(conv)) {
+    acc = ApplyScalarOutputConversion(acc, conv);
+  }
   out[r * stride + k] = acc;
 }
 
@@ -69,7 +73,7 @@ __global__ void PredictRowKernel(const DeviceForestView<TThr> forest, const Devi
 template <typename TIn, typename TThr, bool HAS_CAT, bool HAS_LINEAR, bool STAGE, int ILP>
 __global__ void PredictTileWsKernel(const DeviceForestView<TThr> forest, const DeviceRows<TIn> rows, int tree_begin,
                                     int num_iteration, int num_tree_per_iteration, int tile_rows, int tile_trees,
-                                    double* out) {
+                                    const ScalarOutputConversion conv, double* out) {
   extern __shared__ __align__(16) unsigned char smem[];
   const int K = num_tree_per_iteration;
   const int vals_stride = tile_trees + 1;
@@ -181,10 +185,19 @@ __global__ void PredictTileWsKernel(const DeviceForestView<TThr> forest, const D
     }
     __syncthreads();
   }
-  if (warp == 0) {
+  const int num_warps = blockDim.x >> 5;
+  const int epilogue_warp = ((num_warps & (num_warps - 1)) == 0)
+                                ? static_cast<int>(blockIdx.x & static_cast<unsigned>(num_warps - 1))
+                                : static_cast<int>(blockIdx.x % static_cast<unsigned>(num_warps));
+  if (warp == epilogue_warp) {
+    const bool convert = HasScalarConversion(conv);
     for (int r = lane; r < valid_rows; r += 32) {
       for (int k = 0; k < K; ++k) {
-        out[(row0 + r) * K + k] = accs[r * K + k];
+        double v = accs[r * K + k];
+        if (convert) {
+          v = ApplyScalarOutputConversion(v, conv);
+        }
+        out[(row0 + r) * K + k] = v;
       }
     }
   }
@@ -193,7 +206,8 @@ __global__ void PredictTileWsKernel(const DeviceForestView<TThr> forest, const D
 // vector leaves: each tree adds leaf_dim values; the row's outputs are summed in place, tree by tree
 template <typename TIn, typename TThr, bool HAS_CAT>
 __global__ void PredictRawVectorKernel(const DeviceForestView<TThr> forest, const DeviceRows<TIn> rows,
-                                       int tree_begin, int num_tree, int num_output, double* out) {
+                                       int tree_begin, int num_tree, int num_output,
+                                       const ScalarOutputConversion conv, double* out) {
   const int64_t r = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (r >= rows.num_row) {
     return;
@@ -210,15 +224,21 @@ __global__ void PredictRawVectorKernel(const DeviceForestView<TThr> forest, cons
       row_out[k] = __dadd_rn(row_out[k], values[k]);
     }
   }
+  if (HasScalarConversion(conv)) {
+    for (int k = 0; k < num_output; ++k) {
+      row_out[k] = ApplyScalarOutputConversion(row_out[k], conv);
+    }
+  }
 }
 
 template <typename TIn, typename TThr, bool HAS_CAT, bool HAS_LINEAR>
 static void LaunchRow(const DeviceForestView<TThr>& forest, const DeviceRows<TIn>& rows, int tree_begin, int num_iteration,
-               int num_tree_per_iteration, int ilp, double* out, cudaStream_t stream) {
+               int num_tree_per_iteration, int ilp, const ScalarOutputConversion& conv, double* out,
+               cudaStream_t stream) {
   const dim3 grid(Blocks(rows.num_row, kRowBlockSize), num_tree_per_iteration);
 #define FLC_ROW_KERNEL(U)                                                                                      \
   PredictRowKernel<TIn, TThr, HAS_CAT, HAS_LINEAR, U><<<grid, kRowBlockSize, 0, stream>>>(                     \
-      forest, rows, tree_begin, num_iteration, num_tree_per_iteration, out)
+      forest, rows, tree_begin, num_iteration, num_tree_per_iteration, conv, out)
 #ifdef FALCATA_PREDICT_DEBUG_KERNELS
   if (ilp >= 8) {
     FLC_ROW_KERNEL(8);
@@ -238,8 +258,8 @@ static void LaunchRow(const DeviceForestView<TThr>& forest, const DeviceRows<TIn
 
 template <typename TIn, typename TThr, bool HAS_CAT, bool HAS_LINEAR, bool STAGE>
 static void LaunchTileWsIlp(const DeviceForestView<TThr>& forest, const DeviceRows<TIn>& rows, int tree_begin,
-                     int num_iteration, int num_tree_per_iteration, const PredictPlan& plan, double* out,
-                     cudaStream_t stream) {
+                     int num_iteration, int num_tree_per_iteration, const PredictPlan& plan,
+                     const ScalarOutputConversion& conv, double* out, cudaStream_t stream) {
   const dim3 grid(Blocks(rows.num_row, plan.tile_rows));
   const size_t shared = TileWsSharedBytes(plan, rows.num_col, sizeof(TIn), num_tree_per_iteration);
 #define FLC_TWS_KERNEL(U)                                                                                      \
@@ -249,7 +269,7 @@ static void LaunchTileWsIlp(const DeviceForestView<TThr>& forest, const DeviceRo
                                               static_cast<int>(shared)));                                      \
     kernel<<<grid, plan.block_threads, shared, stream>>>(forest, rows, tree_begin, num_iteration,              \
                                                          num_tree_per_iteration, plan.tile_rows,               \
-                                                         plan.tile_trees, out);                                \
+                                                         plan.tile_trees, conv, out);                          \
   }
 #ifdef FALCATA_PREDICT_DEBUG_KERNELS
   if (plan.ilp >= 4) {
@@ -267,19 +287,19 @@ static void LaunchTileWsIlp(const DeviceForestView<TThr>& forest, const DeviceRo
 
 template <typename TIn, typename TThr, bool HAS_CAT, bool HAS_LINEAR>
 static void LaunchScalar(const DeviceForestView<TThr>& forest, const DeviceRows<TIn>& rows, int tree_begin,
-                  int num_iteration, int num_tree_per_iteration, const PredictPlan& plan, double* out,
-                  cudaStream_t stream) {
+                  int num_iteration, int num_tree_per_iteration, const PredictPlan& plan,
+                  const ScalarOutputConversion& conv, double* out, cudaStream_t stream) {
   if (plan.kernel == PredictPlan::kTileWs) {
     if (plan.stage_rows) {
       LaunchTileWsIlp<TIn, TThr, HAS_CAT, HAS_LINEAR, true>(forest, rows, tree_begin, num_iteration,
-                                                            num_tree_per_iteration, plan, out, stream);
+                                                            num_tree_per_iteration, plan, conv, out, stream);
     } else {
       LaunchTileWsIlp<TIn, TThr, HAS_CAT, HAS_LINEAR, false>(forest, rows, tree_begin, num_iteration,
-                                                             num_tree_per_iteration, plan, out, stream);
+                                                             num_tree_per_iteration, plan, conv, out, stream);
     }
   } else {
     LaunchRow<TIn, TThr, HAS_CAT, HAS_LINEAR>(forest, rows, tree_begin, num_iteration, num_tree_per_iteration,
-                                              plan.ilp, out, stream);
+                                              plan.ilp, conv, out, stream);
   }
 }
 
@@ -288,7 +308,8 @@ static void LaunchScalar(const DeviceForestView<TThr>& forest, const DeviceRows<
 template <typename TIn, typename TThr>
 void LaunchPredictRawKernel(const DeviceForestView<TThr>& forest, const DeviceRows<TIn>& rows, int tree_begin,
                             int num_iteration, int num_tree_per_iteration, int num_output, bool vector_leaf,
-                            const PredictPlan& plan, double* out, cudaStream_t stream) {
+                            const PredictPlan& plan, const ScalarOutputConversion& conv, double* out,
+                            cudaStream_t stream) {
   using cuda_predictor_detail::Blocks;
   using cuda_predictor_detail::kRowBlockSize;
   using cuda_predictor_detail::LaunchScalar;
@@ -300,28 +321,30 @@ void LaunchPredictRawKernel(const DeviceForestView<TThr>& forest, const DeviceRo
     const dim3 grid(Blocks(rows.num_row, kRowBlockSize));
     if (forest.has_categorical) {
       PredictRawVectorKernel<TIn, TThr, true><<<grid, kRowBlockSize, 0, stream>>>(
-          forest, rows, tree_begin, num_iteration, num_output, out);
+          forest, rows, tree_begin, num_iteration, num_output, conv, out);
     } else {
       PredictRawVectorKernel<TIn, TThr, false><<<grid, kRowBlockSize, 0, stream>>>(
-          forest, rows, tree_begin, num_iteration, num_output, out);
+          forest, rows, tree_begin, num_iteration, num_output, conv, out);
     }
   } else if (num_iteration == 0) {
-    CUDASUCCESS_OR_FATAL(cudaMemsetAsync(out, 0, sizeof(double) * rows.num_row * num_output, stream));
+    const int64_t n = rows.num_row * num_output;
+    CUDASUCCESS_OR_FATAL(cudaMemsetAsync(out, 0, sizeof(double) * n, stream));
+    LaunchScalarConvertKernel(out, n, conv, stream);
   } else if (forest.has_categorical) {
     if (forest.has_linear) {
-      LaunchScalar<TIn, TThr, true, true>(forest, rows, tree_begin, num_iteration, num_tree_per_iteration, plan, out,
-                                          stream);
+      LaunchScalar<TIn, TThr, true, true>(forest, rows, tree_begin, num_iteration, num_tree_per_iteration, plan, conv,
+                                          out, stream);
     } else {
       LaunchScalar<TIn, TThr, true, false>(forest, rows, tree_begin, num_iteration, num_tree_per_iteration, plan,
-                                           out, stream);
+                                           conv, out, stream);
     }
   } else {
     if (forest.has_linear) {
       LaunchScalar<TIn, TThr, false, true>(forest, rows, tree_begin, num_iteration, num_tree_per_iteration, plan,
-                                           out, stream);
+                                           conv, out, stream);
     } else {
       LaunchScalar<TIn, TThr, false, false>(forest, rows, tree_begin, num_iteration, num_tree_per_iteration, plan,
-                                            out, stream);
+                                            conv, out, stream);
     }
   }
   CUDASUCCESS_OR_FATAL(cudaGetLastError());

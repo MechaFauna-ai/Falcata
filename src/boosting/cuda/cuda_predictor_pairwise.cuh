@@ -245,8 +245,9 @@ __device__ __forceinline__ double AnyGroupSum(const DeviceForestView<TThr>& fore
 template <typename TIn, typename TThr, bool HAS_CAT, bool HAS_LINEAR, bool COMPACT, bool STAGE, int ILP, int TG>
 __device__ __forceinline__ void PairwiseBlock(const DeviceForestView<TThr>& forest, const DeviceRows<TIn>& rows,
                                               int tree_begin, int num_iteration, int num_tree_per_iteration,
-                                              const PairwisePlan& plan, double* out, double* partials,
-                                              int64_t tile, int span, int chunk, unsigned char* smem) {
+                                              const PairwisePlan& plan, const ScalarOutputConversion& conv,
+                                              double* out, double* partials, int64_t tile, int span, int chunk,
+                                              unsigned char* smem) {
   const int K = num_tree_per_iteration;
   const int tile_rows = plan.tile_rows;
   const int tile_rows_shift = plan.tile_rows_shift;
@@ -458,12 +459,26 @@ __device__ __forceinline__ void PairwiseBlock(const DeviceForestView<TThr>& fore
     }
   }
   __syncthreads();
-  for (int pair = threadIdx.x; pair < pairs; pair += blockDim.x) {
+  // Rotate which warp executes the epilogue across tiles so multi-block SMs distribute FP64
+  // conversions evenly across all 4 warp-scheduler sub-cores instead of saturating sub-core 0.
+  const int num_warps = blockDim.x >> 5;
+  const int warp_shift = ((num_warps & (num_warps - 1)) == 0)
+                             ? (static_cast<int>(tile) & (num_warps - 1))
+                             : static_cast<int>(static_cast<uint32_t>(tile) % static_cast<uint32_t>(num_warps));
+  int epilogue_warp = (threadIdx.x >> 5) - warp_shift;
+  if (epilogue_warp < 0) {
+    epilogue_warp += num_warps;
+  }
+  const int epilogue_tid = (epilogue_warp << 5) | lane;
+  for (int pair = epilogue_tid; pair < pairs; pair += blockDim.x) {
     const int r = pair & tile_rows_mask;
     const int k = k0 + (pair >> tile_rows_shift);
     if (r < valid_rows) {
-      const double v = PairwiseFinish(stack + pair, pairs, static_cast<unsigned>(waves * segs));
+      double v = PairwiseFinish(stack + pair, pairs, static_cast<unsigned>(waves * segs));
       if (plan.num_spans == 1) {
+        if (HasScalarConversion(conv)) {
+          v = ApplyScalarOutputConversion(v, conv);
+        }
         out[(row0 + r) * K + k] = v;
       } else {
         partials[(static_cast<int64_t>(span) * rows.num_row + row0 + r) * K + k] = v;
@@ -475,16 +490,16 @@ __device__ __forceinline__ void PairwiseBlock(const DeviceForestView<TThr>& fore
 template <typename TIn, typename TThr, bool HAS_CAT, bool HAS_LINEAR, bool COMPACT, bool STAGE, int ILP, int TG>
 __global__ void PredictPairwiseKernel(const DeviceForestView<TThr> forest, const DeviceRows<TIn> rows, int tree_begin,
                                       int num_iteration, int num_tree_per_iteration, const PairwisePlan plan,
-                                      double* out, double* partials) {
+                                      const ScalarOutputConversion conv, double* out, double* partials) {
   extern __shared__ __align__(16) unsigned char smem[];
   PairwiseBlock<TIn, TThr, HAS_CAT, HAS_LINEAR, COMPACT, STAGE, ILP, TG>(
-      forest, rows, tree_begin, num_iteration, num_tree_per_iteration, plan, out, partials, blockIdx.x, blockIdx.y,
-      blockIdx.z, smem);
+      forest, rows, tree_begin, num_iteration, num_tree_per_iteration, plan, conv, out, partials, blockIdx.x,
+      blockIdx.y, blockIdx.z, smem);
 }
 
 // several models' predictions in one launch: the flattened grid is cut into each job's blocks (PairwiseJob)
 template <typename TIn, bool HAS_CAT, bool COMPACT, bool STAGE, int ILP, int TG>
-__global__ void PredictPairwiseJobsKernel(const PairwiseJob<TIn>* jobs, int num_jobs) {
+__global__ __launch_bounds__(1024) void PredictPairwiseJobsKernel(const PairwiseJob<TIn>* jobs, int num_jobs) {
   extern __shared__ __align__(16) unsigned char smem[];
   const int64_t block = blockIdx.x;
   int lo = 0, hi = num_jobs - 1;
@@ -501,8 +516,8 @@ __global__ void PredictPairwiseJobsKernel(const PairwiseJob<TIn>* jobs, int num_
   const int64_t row_tiles = (job.rows.num_row + job.plan.tile_rows - 1) >> job.plan.tile_rows_shift;
   const int64_t rest = local / row_tiles;
   PairwiseBlock<TIn, TIn, HAS_CAT, false, COMPACT, STAGE, ILP, TG>(
-      job.forest, job.rows, job.tree_begin, job.num_iteration, job.num_tree_per_iteration, job.plan, job.out,
-      job.partials, local % row_tiles, static_cast<int>(rest % job.plan.num_spans),
+      job.forest, job.rows, job.tree_begin, job.num_iteration, job.num_tree_per_iteration, job.plan, job.conv,
+      job.out, job.partials, local % row_tiles, static_cast<int>(rest % job.plan.num_spans),
       static_cast<int>(rest / job.plan.num_spans), smem);
 }
 
@@ -535,13 +550,17 @@ __global__ void PairwiseJobsCombineKernel(const PairwiseJob<TIn>* jobs, int num_
     PairwisePush(my_stack, kCombineBlockSize, static_cast<unsigned>(s),
                  __ldg(job.partials + static_cast<int64_t>(s) * cells + c));
   }
-  job.out[c] = PairwiseFinish(my_stack, kCombineBlockSize, static_cast<unsigned>(job.plan.num_spans));
+  double v = PairwiseFinish(my_stack, kCombineBlockSize, static_cast<unsigned>(job.plan.num_spans));
+  if (HasScalarConversion(job.conv)) {
+    v = ApplyScalarOutputConversion(v, job.conv);
+  }
+  job.out[c] = v;
 }
 
 template <typename TIn, typename TThr, bool HAS_CAT, bool HAS_LINEAR, bool COMPACT, bool STAGE>
 static void LaunchPairwiseIlp(const DeviceForestView<TThr>& forest, const DeviceRows<TIn>& rows, int tree_begin,
-                       int num_iteration, int num_tree_per_iteration, const PairwisePlan& plan, double* out,
-                       double* partials, cudaStream_t stream) {
+                       int num_iteration, int num_tree_per_iteration, const PairwisePlan& plan,
+                       const ScalarOutputConversion& conv, double* out, double* partials, cudaStream_t stream) {
   const dim3 grid(Blocks(rows.num_row, plan.tile_rows), plan.num_spans,
                   (num_tree_per_iteration + plan.out_chunk - 1) / plan.out_chunk);
   const size_t shared = PairwiseSharedBytes(plan, rows.num_col, sizeof(TIn));
@@ -553,7 +572,7 @@ static void LaunchPairwiseIlp(const DeviceForestView<TThr>& forest, const Device
                                                 static_cast<int>(shared)));                                    \
     }                                                                                                          \
     kernel<<<grid, plan.block_threads, shared, stream>>>(forest, rows, tree_begin, num_iteration,              \
-                                                         num_tree_per_iteration, plan, out, partials);         \
+                                                         num_tree_per_iteration, plan, conv, out, partials);   \
   }
 #ifdef FALCATA_PREDICT_DEBUG_KERNELS
   if (plan.task_groups > 1) {
@@ -579,21 +598,21 @@ static void LaunchPairwiseIlp(const DeviceForestView<TThr>& forest, const Device
 #undef FLC_PW_KERNEL
   if (plan.num_spans > 1) {
     const int64_t cells = rows.num_row * num_tree_per_iteration;
-    LaunchPairwiseCombineKernel(partials, cells, plan.num_spans, out, stream);
+    LaunchPairwiseCombineKernel(partials, cells, plan.num_spans, conv, out, stream);
   }
 }
 
 template <typename TIn, typename TThr, bool HAS_CAT, bool HAS_LINEAR, bool COMPACT>
 static void LaunchPairwiseStage(const DeviceForestView<TThr>& forest, const DeviceRows<TIn>& rows, int tree_begin,
-                         int num_iteration, int num_tree_per_iteration, const PairwisePlan& plan, double* out,
-                         double* partials, cudaStream_t stream) {
+                         int num_iteration, int num_tree_per_iteration, const PairwisePlan& plan,
+                         const ScalarOutputConversion& conv, double* out, double* partials, cudaStream_t stream) {
   if (plan.stage_rows) {
     LaunchPairwiseIlp<TIn, TThr, HAS_CAT, HAS_LINEAR, COMPACT, true>(forest, rows, tree_begin, num_iteration,
-                                                                     num_tree_per_iteration, plan, out, partials,
+                                                                     num_tree_per_iteration, plan, conv, out, partials,
                                                                      stream);
   } else {
     LaunchPairwiseIlp<TIn, TThr, HAS_CAT, HAS_LINEAR, COMPACT, false>(forest, rows, tree_begin, num_iteration,
-                                                                      num_tree_per_iteration, plan, out, partials,
+                                                                      num_tree_per_iteration, plan, conv, out, partials,
                                                                       stream);
   }
 }
@@ -601,14 +620,15 @@ static void LaunchPairwiseStage(const DeviceForestView<TThr>& forest, const Devi
 // the compact layout when the model has one (never with linear leaves), else the node layout
 template <typename TIn, typename TThr, bool HAS_CAT, bool HAS_LINEAR>
 static void LaunchPairwise(const DeviceForestView<TThr>& forest, const DeviceRows<TIn>& rows, int tree_begin,
-                    int num_iteration, int num_tree_per_iteration, const PairwisePlan& plan, double* out,
-                    double* partials, cudaStream_t stream) {
+                    int num_iteration, int num_tree_per_iteration, const PairwisePlan& plan,
+                    const ScalarOutputConversion& conv, double* out, double* partials, cudaStream_t stream) {
   if (!HAS_LINEAR && plan.compact && forest.slots != nullptr) {
     LaunchPairwiseStage<TIn, TThr, HAS_CAT, false, true>(forest, rows, tree_begin, num_iteration,
-                                                         num_tree_per_iteration, plan, out, partials, stream);
+                                                         num_tree_per_iteration, plan, conv, out, partials, stream);
   } else {
     LaunchPairwiseStage<TIn, TThr, HAS_CAT, HAS_LINEAR, false>(forest, rows, tree_begin, num_iteration,
-                                                               num_tree_per_iteration, plan, out, partials, stream);
+                                                               num_tree_per_iteration, plan, conv, out, partials,
+                                                               stream);
   }
 }
 
@@ -616,29 +636,32 @@ static void LaunchPairwise(const DeviceForestView<TThr>& forest, const DeviceRow
 
 template <typename TIn, typename TThr>
 void LaunchPredictPairwiseKernel(const DeviceForestView<TThr>& forest, const DeviceRows<TIn>& rows, int tree_begin,
-                                 int num_iteration, int num_tree_per_iteration, const PairwisePlan& plan, double* out,
-                                 double* partials, cudaStream_t stream) {
+                                 int num_iteration, int num_tree_per_iteration, const PairwisePlan& plan,
+                                 const ScalarOutputConversion& conv, double* out, double* partials,
+                                 cudaStream_t stream) {
   using cuda_predictor_detail::LaunchPairwise;
   if (rows.num_row == 0) {
     return;
   }
   if (num_iteration == 0) {
-    CUDASUCCESS_OR_FATAL(cudaMemsetAsync(out, 0, sizeof(double) * rows.num_row * num_tree_per_iteration, stream));
+    const int64_t n = rows.num_row * num_tree_per_iteration;
+    CUDASUCCESS_OR_FATAL(cudaMemsetAsync(out, 0, sizeof(double) * n, stream));
+    LaunchScalarConvertKernel(out, n, conv, stream);
   } else if (forest.has_categorical) {
     if (forest.has_linear) {
-      LaunchPairwise<TIn, TThr, true, true>(forest, rows, tree_begin, num_iteration, num_tree_per_iteration, plan, out,
-                                            partials, stream);
+      LaunchPairwise<TIn, TThr, true, true>(forest, rows, tree_begin, num_iteration, num_tree_per_iteration, plan, conv,
+                                            out, partials, stream);
     } else {
       LaunchPairwise<TIn, TThr, true, false>(forest, rows, tree_begin, num_iteration, num_tree_per_iteration, plan,
-                                             out, partials, stream);
+                                             conv, out, partials, stream);
     }
   } else {
     if (forest.has_linear) {
       LaunchPairwise<TIn, TThr, false, true>(forest, rows, tree_begin, num_iteration, num_tree_per_iteration, plan,
-                                             out, partials, stream);
+                                             conv, out, partials, stream);
     } else {
       LaunchPairwise<TIn, TThr, false, false>(forest, rows, tree_begin, num_iteration, num_tree_per_iteration, plan,
-                                              out, partials, stream);
+                                              conv, out, partials, stream);
     }
   }
   CUDASUCCESS_OR_FATAL(cudaGetLastError());

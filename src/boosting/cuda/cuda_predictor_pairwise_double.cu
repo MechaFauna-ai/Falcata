@@ -9,7 +9,8 @@
 namespace Falcata {
 
 template void LaunchPredictPairwiseKernel<double, double>(const DeviceForestView<double>&, const DeviceRows<double>&,
-                                                          int, int, int, const PairwisePlan&, double*, double*,
+                                                          int, int, int, const PairwisePlan&,
+                                                          const ScalarOutputConversion&, double*, double*,
                                                           cudaStream_t);
 
 }  // namespace Falcata

@@ -14,10 +14,12 @@ namespace Falcata {
 
 namespace {
 
+using cuda_predictor_detail::ApplyScalarOutputConversion;
 using cuda_predictor_detail::Blocks;
 using cuda_predictor_detail::CombineSharedBytes;
 using cuda_predictor_detail::FindLeaf;
 using cuda_predictor_detail::GlobalRow;
+using cuda_predictor_detail::HasScalarConversion;
 using cuda_predictor_detail::kCombineBlockSize;
 using cuda_predictor_detail::kRowBlockSize;
 using cuda_predictor_detail::PairwiseFinish;
@@ -25,7 +27,8 @@ using cuda_predictor_detail::PairwisePush;
 using cuda_predictor_detail::Step;
 
 // the spans' subtree sums of one (row, output), added by the same aligned tree
-__global__ void PairwiseCombineKernel(const double* partials, int64_t cells, int num_spans, double* out) {
+__global__ void PairwiseCombineKernel(const double* partials, int64_t cells, int num_spans,
+                                      ScalarOutputConversion conv, double* out) {
   extern __shared__ __align__(8) double s_stack[];
   const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (i >= cells) {
@@ -36,7 +39,11 @@ __global__ void PairwiseCombineKernel(const double* partials, int64_t cells, int
     PairwisePush(my_stack, kCombineBlockSize, static_cast<unsigned>(s),
                  __ldg(partials + static_cast<int64_t>(s) * cells + i));
   }
-  out[i] = PairwiseFinish(my_stack, kCombineBlockSize, static_cast<unsigned>(num_spans));
+  double v = PairwiseFinish(my_stack, kCombineBlockSize, static_cast<unsigned>(num_spans));
+  if (HasScalarConversion(conv)) {
+    v = ApplyScalarOutputConversion(v, conv);
+  }
+  out[i] = v;
 }
 
 template <typename TIn, typename TThr, bool HAS_CAT>
@@ -221,36 +228,12 @@ __global__ void PredictContribKernel(const DeviceForestView<TThr> forest, const 
 
 // ------------------------------------------------------------------ device-side ConvertOutput kernels
 
-__global__ void ConvertElementwiseKernel(double* out, int64_t n, int kind, double param, double avg_div) {
+__global__ void ConvertElementwiseKernel(double* out, int64_t n, ScalarOutputConversion conv) {
   const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (i >= n) {
     return;
   }
-  double x = out[i];
-  if (avg_div > 1.0) {
-    x = __ddiv_rn(x, avg_div);
-  }
-  switch (kind) {
-    case Boosting::OutputConversion::kNone:
-      break;
-    case Boosting::OutputConversion::kSigmoid:
-      x = 1.0 / (1.0 + exp(-param * x));
-      break;
-    case Boosting::OutputConversion::kExp:
-      x = exp(x);
-      break;
-    case Boosting::OutputConversion::kRegSqrt: {
-      const double sign = static_cast<double>((x > 0.0) - (x < 0.0));
-      x = __dmul_rn(__dmul_rn(sign, x), x);
-      break;
-    }
-    case Boosting::OutputConversion::kSoftplus:
-      x = (x < 0.0 ? 0.0 : x) + log1p(exp(-fabs(x)));
-      break;
-    default:
-      break;
-  }
-  out[i] = x;
+  out[i] = ApplyScalarOutputConversion(out[i], conv);
 }
 
 // single-pass register-resident row-major softmax for num_output <= 32 (W lanes per row, W in {4, 8, 16, 32})
@@ -337,11 +320,19 @@ __global__ void ConvertSoftmaxLargeKernel(double* out, int64_t num_row, int num_
 
 }  // namespace
 
-void LaunchPairwiseCombineKernel(const double* partials, int64_t cells, int num_spans, double* out,
-                                 cudaStream_t stream) {
+void LaunchPairwiseCombineKernel(const double* partials, int64_t cells, int num_spans,
+                                 const ScalarOutputConversion& conv, double* out, cudaStream_t stream) {
   const size_t combine_smem = CombineSharedBytes(num_spans);
   PairwiseCombineKernel<<<Blocks(cells, kCombineBlockSize), kCombineBlockSize, combine_smem, stream>>>(
-      partials, cells, num_spans, out);
+      partials, cells, num_spans, conv, out);
+}
+
+void LaunchScalarConvertKernel(double* out, int64_t n, const ScalarOutputConversion& conv, cudaStream_t stream) {
+  if (n <= 0 || !HasScalarConversion(conv)) {
+    return;
+  }
+  ConvertElementwiseKernel<<<Blocks(n, kRowBlockSize), kRowBlockSize, 0, stream>>>(out, n, conv);
+  CUDASUCCESS_OR_FATAL(cudaGetLastError());
 }
 
 void LaunchConvertOutputKernel(double* out, int64_t num_row, int num_output,
@@ -372,12 +363,14 @@ void LaunchConvertOutputKernel(double* out, int64_t num_row, int num_output,
       ConvertSoftmaxLargeKernel<<<Blocks(num_row, kWarpsPerBlock), kRowBlockSize, 0, stream>>>(
           out, num_row, num_output, avg_div);
     }
+    CUDASUCCESS_OR_FATAL(cudaGetLastError());
   } else {
-    const int64_t n = num_row * num_output;
-    ConvertElementwiseKernel<<<Blocks(n, kRowBlockSize), kRowBlockSize, 0, stream>>>(
-        out, n, static_cast<int>(conv.kind), conv.param, avg_div);
+    ScalarOutputConversion scalar;
+    scalar.kind = static_cast<int>(conv.kind);
+    scalar.param = conv.param;
+    scalar.avg_div = avg_div;
+    LaunchScalarConvertKernel(out, num_row * num_output, scalar, stream);
   }
-  CUDASUCCESS_OR_FATAL(cudaGetLastError());
 }
 
 size_t TileWsSharedBytes(const PredictPlan& plan, int num_col, size_t input_elem, int num_tree_per_iteration) {
@@ -457,9 +450,11 @@ template void LaunchPredictContribKernel<float, float>(const DeviceForestView<fl
 template void LaunchPredictContribKernel<double, double>(const DeviceForestView<double>&, const DeviceRows<double>&,
                                                          int, int, int, int, double*, void*, cudaStream_t);
 template void LaunchPredictRawKernel<float, float>(const DeviceForestView<float>&, const DeviceRows<float>&, int, int,
-                                                   int, int, bool, const PredictPlan&, double*, cudaStream_t);
+                                                   int, int, bool, const PredictPlan&, const ScalarOutputConversion&,
+                                                   double*, cudaStream_t);
 template void LaunchPredictRawKernel<double, double>(const DeviceForestView<double>&, const DeviceRows<double>&, int,
-                                                     int, int, int, bool, const PredictPlan&, double*, cudaStream_t);
+                                                     int, int, int, bool, const PredictPlan&,
+                                                     const ScalarOutputConversion&, double*, cudaStream_t);
 template void LaunchPredictPairwiseJobs<float>(const PairwiseJob<float>*, int, const PairwiseJob<float>*, bool, bool,
                                                bool, size_t, cudaStream_t);
 template void LaunchPredictPairwiseJobs<double>(const PairwiseJob<double>*, int, const PairwiseJob<double>*, bool, bool,
