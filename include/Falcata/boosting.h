@@ -368,6 +368,18 @@ class FALCATA_EXPORT Boosting {
   }
 
   /*!
+  * \brief Predict leaf indices for a batch of dense rows (each pointer has at least MaxFeatureIdx() + 1 doubles)
+  *        over an explicit iteration range. Default implementation falls back to row-by-row calls.
+  */
+  virtual void PredictLeafIndexBatchInRange(const double* const* rows, int num_rows, double* output,
+                                            const PredictRange& range) const {
+    const int num_out = NumPredictOneRow(range.start_iteration, range.num_iteration, true, false);
+    for (int r = 0; r < num_rows; ++r) {
+      PredictLeafIndexInRange(rows[r], output + static_cast<size_t>(r) * static_cast<size_t>(num_out), range);
+    }
+  }
+
+  /*!
   * \brief Whether dense float64 rows need kZeroThreshold sanitization (0 < |v| <= kZeroThreshold -> 0.0)
   *        to guarantee bit-identical output. True conservatively by default; false when every split in the
   *        forest is a numerical threshold with |threshold| > kZeroThreshold.
