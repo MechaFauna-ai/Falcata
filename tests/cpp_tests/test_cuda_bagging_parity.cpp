@@ -4,7 +4,6 @@
  */
 #include <gtest/gtest.h>
 
-#include <Falcata/cuda/cuda_bagging.hpp>
 #include <Falcata/cuda/cuda_utils.hu>
 #include <Falcata/falcata_plan.h>
 
@@ -12,6 +11,8 @@
 #include <limits>
 #include <utility>
 #include <vector>
+
+#include <Falcata/cuda/cuda_bagging.hpp>
 
 namespace {
 
