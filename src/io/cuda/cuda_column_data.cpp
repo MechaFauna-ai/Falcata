@@ -31,7 +31,145 @@ CUDAColumnData::CUDAColumnData(const data_size_t num_data, const int gpu_device_
   data_by_column_.clear();
 }
 
-CUDAColumnData::~CUDAColumnData() {}
+CUDAColumnData::~CUDAColumnData() {
+  score_node_staging_.Release();
+}
+
+uint8_t* CUDAColumnData::ScoreNodeStaging::AcquireHostSlot(
+    const size_t bytes, const int gpu_device_id, int* out_slot, bool* out_pinned) {
+  CHECK_GT(bytes, static_cast<size_t>(0));
+  device_id = gpu_device_id;
+  const int s = next_slot;
+  next_slot = (next_slot + 1) % kNumSlots;
+  if (event_pending[s] && events[s] != nullptr) {
+    const cudaError_t q = cudaEventQuery(events[s]);
+    if (q == cudaErrorNotReady) {
+      CUDASUCCESS_OR_FATAL(cudaEventSynchronize(events[s]));
+    } else {
+      CUDASUCCESS_OR_FATAL(q);
+    }
+    event_pending[s] = false;
+  }
+  if (host_caps[s] < bytes) {
+    const size_t new_cap = bytes > (size_t{1} << 20)
+        ? bytes
+        : std::max<size_t>(bytes, std::max<size_t>(4096, host_caps[s] * 2));
+    if (host_slots[s] != nullptr) {
+      if (host_pinned[s]) {
+        CUDASUCCESS_OR_FATAL(cudaFreeHost(host_slots[s]));
+      } else {
+        ::operator delete[](host_slots[s], std::align_val_t{16});
+      }
+      host_slots[s] = nullptr;
+      host_caps[s] = 0;
+      host_pinned[s] = false;
+    }
+    bool can_async = (events[s] != nullptr);
+    if (!can_async) {
+      if (cudaEventCreateWithFlags(&events[s], cudaEventDisableTiming) == cudaSuccess) {
+        can_async = true;
+        any_allocated = true;
+      } else {
+        (void)cudaGetLastError();
+        events[s] = nullptr;
+      }
+    }
+    void* ptr = nullptr;
+    if (can_async && cudaHostAlloc(&ptr, new_cap, cudaHostAllocDefault) == cudaSuccess) {
+      host_slots[s] = static_cast<uint8_t*>(ptr);
+      host_caps[s] = new_cap;
+      host_pinned[s] = true;
+      any_allocated = true;
+    } else {
+      if (can_async) {
+        (void)cudaGetLastError();
+      }
+      host_slots[s] = static_cast<uint8_t*>(::operator new[](new_cap, std::align_val_t{16}));
+      host_caps[s] = new_cap;
+      host_pinned[s] = false;
+      any_allocated = true;
+    }
+  }
+  *out_slot = s;
+  *out_pinned = host_pinned[s];
+  return host_slots[s];
+}
+
+uint8_t* CUDAColumnData::ScoreNodeStaging::UploadSlotToDevice(
+    const int slot_idx, const size_t bytes, const bool pinned) {
+  CHECK_GT(bytes, static_cast<size_t>(0));
+  if (device_scratch.Size() < bytes) {
+    const size_t new_cap = bytes > (size_t{1} << 20)
+        ? bytes
+        : std::max<size_t>(bytes, std::max<size_t>(4096, device_scratch.Size() * 2));
+    if (new_cap > bytes) {
+      if (!device_scratch.TryResizeDiscard(new_cap)) {
+        device_scratch.ResizeDiscard(bytes);
+      }
+    } else {
+      device_scratch.ResizeDiscard(bytes);
+    }
+    any_allocated = true;
+  }
+  if (pinned && events[slot_idx] != nullptr) {
+    CopyFromHostToCUDADeviceAsync<uint8_t>(
+        device_scratch.RawData(), host_slots[slot_idx], bytes, nullptr, __FILE__, __LINE__);
+    CUDASUCCESS_OR_FATAL(cudaEventRecord(events[slot_idx], nullptr));
+    event_pending[slot_idx] = true;
+  } else {
+    CopyFromHostToCUDADevice<uint8_t>(
+        device_scratch.RawData(), host_slots[slot_idx], bytes, __FILE__, __LINE__);
+  }
+  return device_scratch.RawData();
+}
+
+void CUDAColumnData::ScoreNodeStaging::Release() {
+  if (!any_allocated && device_scratch.Size() == 0) {
+    return;
+  }
+  int prev_device = -1;
+  bool switched_device = false;
+  if (device_id >= 0) {
+    if (cudaGetDevice(&prev_device) == cudaSuccess && prev_device != device_id) {
+      if (cudaSetDevice(device_id) == cudaSuccess) {
+        switched_device = true;
+      }
+    }
+  }
+  bool had_pending = false;
+  for (int i = 0; i < kNumSlots; ++i) {
+    if (event_pending[i]) {
+      had_pending = true;
+      break;
+    }
+  }
+  if (had_pending || device_scratch.Size() > 0) {
+    (void)cudaStreamSynchronize(nullptr);
+  }
+  for (int i = 0; i < kNumSlots; ++i) {
+    event_pending[i] = false;
+    if (events[i] != nullptr) {
+      (void)cudaEventDestroy(events[i]);
+      events[i] = nullptr;
+    }
+    if (host_slots[i] != nullptr) {
+      if (host_pinned[i]) {
+        (void)cudaFreeHost(host_slots[i]);
+      } else {
+        ::operator delete[](host_slots[i], std::align_val_t{16});
+      }
+      host_slots[i] = nullptr;
+      host_caps[i] = 0;
+      host_pinned[i] = false;
+    }
+  }
+  device_scratch.Clear();
+  any_allocated = false;
+  next_slot = 0;
+  if (switched_device) {
+    (void)cudaSetDevice(prev_device);
+  }
+}
 
 template <bool IS_SPARSE, bool IS_4BIT, typename BIN_TYPE>
 void CUDAColumnData::InitOneColumnData(const void* in_column_data, BinIterator* bin_iterator, CUDAVector<uint8_t>* out_column_data_pointer) {

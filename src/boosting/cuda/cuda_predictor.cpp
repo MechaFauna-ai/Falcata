@@ -176,8 +176,8 @@ class DeviceGuard {
 /*!
  * \brief every tree of a model, packed for one device, one threshold precision and one layout: the node layout
  *        (PackedNode, with what leaf indices, feature contributions and linear leaves need) or the compact one
- *        (CompactSlot, raw scores of the default mode); immutable once built. A model the compact layout cannot hold
- *        gives an empty compact forest (fits() is false).
+ *        (CompactSlot, raw scores of both default and deterministic modes); immutable once built. A model the compact
+ *        layout cannot hold gives an empty compact forest (fits() is false).
  */
 class CUDAPackedForest {
  public:
@@ -217,6 +217,7 @@ class CUDAPackedForest {
 
   int num_trees() const { return num_trees_; }
   int max_depth() const { return max_depth_; }
+  int num_used_features() const { return num_used_features_; }
 
  private:
   template <typename T>
@@ -234,6 +235,8 @@ class CUDAPackedForest {
     std::vector<int64_t> linear_begin(1, 0);
     std::vector<double> linear_const, linear_coeff;
     std::vector<int32_t> linear_feature;
+    int max_feature = -1;
+    bool fast_nan_missing = true;
     for (const Tree* tree : view.trees) {
       const Tree& t = *tree;
       const int num_leaves = P::NumLeaves(t);
@@ -264,6 +267,7 @@ class CUDAPackedForest {
           if (feature[i] < 0 || static_cast<uint32_t>(feature[i]) > kNodeFeatureMask) {
             Log::Fatal("CUDA predictor: split feature %d is outside [0, %u]", feature[i], kNodeFeatureMask);
           }
+          max_feature = std::max(max_feature, feature[i]);
           n.feature_flags = static_cast<uint32_t>(feature[i]);
           n.left = global(left[i]);
           n.right = global(right[i]);
@@ -282,8 +286,12 @@ class CUDAPackedForest {
             SetThresholdBits<T>(&n.threshold, range);
             n.feature_flags |= kNodeCategorical;
           } else {
-            n.threshold = ThresholdFor<T>(threshold[i]);
+            const T thr = ThresholdFor<T>(threshold[i]);
+            n.threshold = thr;
             const uint32_t missing = static_cast<uint32_t>((decision[i] >> 2) & 3);
+            if (missing != MissingType::NaN || std::isnan(thr)) {
+              fast_nan_missing = false;
+            }
             n.feature_flags |= missing << kNodeMissingShift;
             if (decision[i] & kDefaultLeftMask) {
               n.feature_flags |= kNodeDefaultLeft;
@@ -325,6 +333,8 @@ class CUDAPackedForest {
       has_linear_ = has_linear_ || linear;
     }
     has_categorical_ = !cat_range.empty();
+    num_used_features_ = max_feature + 1;
+    fast_nan_missing_ = fast_nan_missing;
     if (cat_range.size() / 2 > std::numeric_limits<uint32_t>::max()) {
       Log::Fatal("CUDA predictor: more than 2^32 categorical splits");
     }
@@ -503,6 +513,7 @@ class CUDAPackedForest {
     v.linear_coeff = linear_coeff_.RawData();
     v.linear_feature = linear_feature_.RawData();
     v.leaf_dim = leaf_dim_;
+    v.num_split_features = num_used_features_;
     v.has_categorical = has_categorical_;
     v.has_linear = has_linear_;
     v.fast_nan_missing = fast_nan_missing_;
@@ -515,6 +526,7 @@ class CUDAPackedForest {
   int num_trees_ = 0;
   int leaf_dim_ = 1;
   int max_depth_ = 0;
+  int num_used_features_ = 0;
   bool has_categorical_ = false;
   bool has_linear_ = false;
   bool fast_nan_missing_ = false;
@@ -572,17 +584,35 @@ class CUDAPredictor::Scratch {
     if (stream == nullptr) {
       CUDASUCCESS_OR_FATAL(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
     }
+    bool seen = false;
+    for (int i = 0; i < num_used_streams_; ++i) {
+      if (used_streams_[i] == stream) {
+        seen = true;
+        break;
+      }
+    }
+    if (!seen) {
+      if (num_used_streams_ < kMaxTrackedStreams) {
+        used_streams_[num_used_streams_++] = stream;
+      } else {
+        overflowed_ = true;
+      }
+    }
+    streams_synced_ = false;
     return stream;
   }
 
+  /*! \brief wait for every owned stream handed out by this Scratch; marks them synchronized on success */
+  void SynchronizeStreams() {
+    SyncUsedStreams(true);
+    streams_synced_ = true;
+  }
+
   ~Scratch() {
-    // the call's work on the kept streams is done before the next call may take them
-    if (lock_.owns_lock()) {
-      for (const auto& kv : owner_->streams_) {
-        if (kv.first.first == device_) {
-          cudaStreamSynchronize(kv.second);
-        }
-      }
+    // On abnormal exit before SynchronizeStreams(), drain every owned stream this call touched before releasing
+    // scratch_mutex_ so the next call cannot race on shared buffers or streams.
+    if (lock_.owns_lock() && !streams_synced_) {
+      SyncUsedStreams(false);
     }
   }
 
@@ -593,9 +623,35 @@ class CUDAPredictor::Scratch {
     }
   }
 
+  void SyncUsedStreams(bool fatal) {
+    auto sync_one = [fatal](cudaStream_t st) {
+      if (fatal) {
+        CUDASUCCESS_OR_FATAL(cudaStreamSynchronize(st));
+      } else {
+        cudaStreamSynchronize(st);
+      }
+    };
+    if (!overflowed_) {
+      for (int i = 0; i < num_used_streams_; ++i) {
+        sync_one(used_streams_[i]);
+      }
+    } else {
+      for (const auto& kv : owner_->streams_) {
+        if (kv.first.first == device_) {
+          sync_one(kv.second);
+        }
+      }
+    }
+  }
+
+  static constexpr int kMaxTrackedStreams = 2;
   CUDAPredictor* owner_;
   int device_;
   std::unique_lock<std::mutex> lock_;
+  cudaStream_t used_streams_[kMaxTrackedStreams] = {};
+  int num_used_streams_ = 0;
+  bool overflowed_ = false;
+  bool streams_synced_ = false;
 };
 
 CUDAPredictor::CUDAPredictor() {}
@@ -916,12 +972,13 @@ PairwisePlan ChoosePairwisePlan(int device, int64_t num_row, int num_col, int nu
 
 // the deterministic mode's kernel for a launch: row-parallel when the rows alone fill the device, else tree-parallel
 // tiles; FALCATA_DEBUG predict_* tokens override (benchmarks; every kernel gives the same result)
-PredictPlan ChoosePlan(int64_t num_row, int num_col, int num_tree_per_iteration, size_t elem, int num_tree) {
+PredictPlan ChoosePlan(int device, int64_t num_row, int num_col, int num_feature, int num_tree_per_iteration,
+                       size_t elem, int num_tree) {
   const int K = num_tree_per_iteration;
   PredictPlan plan;
-  int device = 0;
-  CUDASUCCESS_OR_FATAL(cudaGetDevice(&device));
-  const int sms = LimitsOf(device).sms;
+  plan.stage_cols = num_feature;
+  const DeviceLimits& limits = LimitsOf(device);
+  const int sms = limits.sms;
   const FalcataDebugOptions& debug = FalcataDebug();
   const std::string& forced = debug.predict_kernel;
   if (forced == "row") {
@@ -931,13 +988,17 @@ PredictPlan ChoosePlan(int64_t num_row, int num_col, int num_tree_per_iteration,
   } else {
     Log::Fatal("FALCATA_DEBUG predict_kernel=%s: expected row or tile", forced.c_str());
   }
-  // tiles of 8 rows; 4 when 8 would leave fewer than two blocks per multiprocessor (small batches)
+  // tiles of 8 rows; 4 when 8 would leave fewer than two blocks per multiprocessor (small batches).
+  // Align tile_trees to one full worker pass at default ILP=2 (workers = block_threads - 32 = 224 -> 448 pairs/pass)
+  // to avoid a sparse second pass (8 * 56 = 448; 4 * 112 = 448 when enough trees exist to overlap warp 0).
   plan.tile_rows = (num_row + 7) / 8 < 2 * sms ? 4 : 8;
+  plan.tile_trees = (plan.tile_rows == 4 && num_tree >= 224) ? 112 : 56;
   // wide rows: staging copies every column of a row once, and pays when the walks read more features than that
   // (about eight per tree); then as many rows (8, 4, 2 or 1) as fit in 48 KiB, two blocks per multiprocessor
   // (5000 columns: 2.4x the 8-row tile read from global memory; a 559-tree model on 6287 columns gains nothing)
+  const int staged_cols = std::max(num_col, num_feature);
   if (TileWsSharedBytes(plan, num_col, elem, K) > (size_t(48) << 10) &&
-      static_cast<int64_t>(num_tree) * 8 >= num_col) {
+      static_cast<int64_t>(num_tree) * 8 >= staged_cols) {
     while (plan.tile_rows > 1 && TileWsSharedBytes(plan, num_col, elem, K) > (size_t(48) << 10)) {
       plan.tile_rows /= 2;
     }
@@ -951,9 +1012,12 @@ PredictPlan ChoosePlan(int64_t num_row, int num_col, int num_tree_per_iteration,
   if (debug.predict_tile_trees > 0) {
     plan.tile_trees = std::min(debug.predict_tile_trees, 4096);
   }
-  const size_t budget = std::min<size_t>(LimitsOf(device).max_shared, size_t(96) << 10);
+  const size_t budget = std::min<size_t>(limits.max_shared, size_t(96) << 10);
   plan.stage_rows = true;
   plan.stage_rows = TileWsSharedBytes(plan, num_col, elem, K) <= budget;
+  if (debug.predict_stage >= 0) {
+    plan.stage_rows = debug.predict_stage == 1 && TileWsSharedBytes(plan, num_col, elem, K) <= budget;
+  }
   while (TileWsSharedBytes(plan, num_col, elem, K) > budget && plan.tile_trees > 16) {
     plan.tile_trees /= 2;
   }
@@ -964,6 +1028,100 @@ PredictPlan ChoosePlan(int64_t num_row, int num_col, int num_tree_per_iteration,
     }
     plan.kernel = PredictPlan::kRow;
   }
+  return plan;
+}
+
+LeafPlan ChooseLeafPlan(int device, int64_t num_row, int num_used_features, int num_tree, size_t elem, int max_depth) {
+  const DeviceLimits& limits = LimitsOf(device);
+  const FalcataDebugOptions& debug = FalcataDebug();
+  const int64_t target_blocks = static_cast<int64_t>(4) * limits.sms;
+  // Cap staging SMEM at 36 KiB (when available) so >= 2-3 blocks/SM stay resident on modern GPUs.
+  const size_t stage_budget = std::min<size_t>(limits.max_shared, size_t(36) << 10);
+
+  LeafPlan plan;
+  plan.stage_cols = std::max(0, num_used_features);
+  plan.tile_rows = std::max(1, std::min(32, CeilPow2(std::max<int64_t>(num_row, 1))));
+  plan.tile_trees = num_tree <= 32 ? 32 : 64;
+
+  // If row tiles alone do not fill the GPU, shrink tile_trees (down to 32 = 128B coalesced line)
+  // and tile_rows so 2D (row, tree) blocks saturate all SMs.
+  auto max_blocks = [&](int tr, int tt) -> int64_t {
+    const int64_t r_tiles = (std::max<int64_t>(num_row, 1) + tr - 1) / tr;
+    const int64_t t_tiles = (std::max(num_tree, 1) + tt - 1) / tt;
+    return r_tiles * t_tiles;
+  };
+  while (plan.tile_trees > 32 && max_blocks(plan.tile_rows, plan.tile_trees) < target_blocks) {
+    plan.tile_trees /= 2;
+  }
+  while (plan.tile_rows > 8 && max_blocks(plan.tile_rows, plan.tile_trees) < target_blocks) {
+    plan.tile_rows /= 2;
+  }
+  if (plan.tile_rows > 4 && max_blocks(plan.tile_rows, plan.tile_trees) < target_blocks / 2) {
+    plan.tile_rows /= 2;
+  }
+
+  auto compute_spans = [&](LeafPlan* p) {
+    const int64_t r_tiles = (std::max<int64_t>(num_row, 1) + p->tile_rows - 1) / p->tile_rows;
+    const int max_t_tiles = (std::max(num_tree, 1) + p->tile_trees - 1) / p->tile_trees;
+    if (r_tiles >= target_blocks || max_t_tiles <= 1) {
+      p->num_tree_spans = 1;
+      p->span_trees = std::max(num_tree, p->tile_trees);
+    } else {
+      const int64_t want_spans = (target_blocks + r_tiles - 1) / r_tiles;
+      int spans = static_cast<int>(std::min<int64_t>(max_t_tiles, std::min<int64_t>(want_spans, 65535)));
+      spans = std::max(1, spans);
+      const int chunks_per_span = (max_t_tiles + spans - 1) / spans;
+      p->span_trees = chunks_per_span * p->tile_trees;
+      p->num_tree_spans = std::max(1, (num_tree + p->span_trees - 1) / p->span_trees);
+    }
+  };
+  compute_spans(&plan);
+
+  // Stage rows in SMEM when features <= 2048, fits in budget (shrinking tile_rows if wide),
+  // and the block's tree walks reuse staged features enough to amortize the copy.
+  const int effective_depth = std::max(1, std::min(max_depth, 12));
+  const int64_t block_trees = std::min<int64_t>(plan.span_trees, std::max(num_tree, 1));
+  const size_t row_bytes = static_cast<size_t>(plan.stage_cols | 1) * elem;
+  bool want_stage = plan.stage_cols > 0 && plan.stage_cols <= 2048 &&
+                    ((block_trees * effective_depth >= 2 * static_cast<int64_t>(plan.stage_cols)) ||
+                     (row_bytes <= 1024 && block_trees >= 16));
+  if (debug.predict_stage == 0) {
+    want_stage = false;
+  } else if (debug.predict_stage == 1) {
+    want_stage = plan.stage_cols > 0;
+  }
+
+  if (want_stage) {
+    const int saved_tile_rows = plan.tile_rows;
+    const int saved_tile_trees = plan.tile_trees;
+    plan.stage_rows = true;
+    const int min_stage_rows = debug.predict_stage == 1 ? 1 : std::min(saved_tile_rows, 4);
+    const size_t active_budget = debug.predict_stage == 1 ? limits.max_shared : stage_budget;
+    while (plan.tile_rows > min_stage_rows && LeafSharedBytes(plan, elem) > active_budget) {
+      plan.tile_rows /= 2;
+    }
+    if (LeafSharedBytes(plan, elem) > active_budget) {
+      plan.stage_rows = false;
+      plan.tile_rows = saved_tile_rows;
+      plan.tile_trees = saved_tile_trees;
+    }
+    compute_spans(&plan);
+  } else {
+    plan.stage_rows = false;
+  }
+
+  while (plan.tile_trees > 32 && LeafSharedBytes(plan, elem) > limits.max_shared) {
+    plan.tile_trees /= 2;
+  }
+  while (plan.tile_rows > 1 && LeafSharedBytes(plan, elem) > limits.max_shared) {
+    plan.tile_rows /= 2;
+  }
+  compute_spans(&plan);
+
+  const int max_useful = std::max(32, (plan.tile_rows * plan.tile_trees) / 4);
+  plan.block_threads = std::min(256, (max_useful + 31) / 32 * 32);
+  plan.tile_rows_shift = static_cast<uint8_t>(FloorLog2(plan.tile_rows));
+  plan.stage_cols_div = MakeFastDiv32(std::max(1, plan.stage_cols));
   return plan;
 }
 
@@ -985,8 +1143,10 @@ void RunRows(const CUDAPackedForest& forest, const Boosting::TreeRangeView& view
              const RunContext& ctx) {
   const DeviceForestView<T> fv = forest.View<T>();
   if (predict_type == C_API_PREDICT_LEAF_INDEX) {
-    LaunchPredictLeafKernel<T, T>(fv, rows, tree_begin, num_iteration * view.num_tree_per_iteration,
-                                  reinterpret_cast<int32_t*>(out), stream);
+    const int num_tree = num_iteration * view.num_tree_per_iteration;
+    const LeafPlan plan = ChooseLeafPlan(ctx.device, rows.num_row, forest.num_used_features(), num_tree, sizeof(T),
+                                         ctx.max_depth);
+    LaunchPredictLeafKernel<T, T>(fv, rows, tree_begin, num_tree, plan, reinterpret_cast<int32_t*>(out), stream);
   } else if (predict_type == C_API_PREDICT_CONTRIB) {
     const int64_t width = static_cast<int64_t>(view.num_tree_per_iteration) * (ctx.num_feature + 1);
     for (int64_t r0 = 0; r0 < rows.num_row; r0 += ctx.contrib_rows) {
@@ -997,12 +1157,18 @@ void RunRows(const CUDAPackedForest& forest, const Boosting::TreeRangeView& view
                                        ctx.num_feature, reinterpret_cast<double*>(out) + r0 * width,
                                        ctx.contrib_scratch, stream);
     }
-  } else if (ctx.deterministic || view.vector_leaf) {
-    // vector leaves always add in tree order (one thread per row)
-    const PredictPlan plan = ChoosePlan(rows.num_row, rows.num_col, view.num_tree_per_iteration, sizeof(T),
-                                        num_iteration * view.num_tree_per_iteration);
+  } else if (view.vector_leaf) {
+    // vector leaves always add in exact ascending tree order
+    const DeviceLimits& limits = LimitsOf(ctx.device);
+    LaunchPredictVectorKernel<T, T>(fv, rows, tree_begin, num_iteration, view.num_output, limits.sms,
+                                    limits.max_shared, reinterpret_cast<double*>(out), stream);
+  } else if (ctx.deterministic) {
+    PredictPlan plan = ChoosePlan(ctx.device, rows.num_row, rows.num_col, view.num_feature,
+                                  view.num_tree_per_iteration, sizeof(T),
+                                  num_iteration * view.num_tree_per_iteration);
+    plan.compact = forest.compact();
     LaunchPredictRawKernel<T, T>(fv, rows, tree_begin, num_iteration, view.num_tree_per_iteration, view.num_output,
-                                 view.vector_leaf, plan, reinterpret_cast<double*>(out), stream);
+                                 plan, reinterpret_cast<double*>(out), stream);
   } else {
     PairwisePlan plan = ChoosePairwisePlan(ctx.device, rows.num_row, rows.num_col, view.num_feature,
                                            view.num_tree_per_iteration, num_iteration, sizeof(T), ctx.max_depth);
@@ -1083,8 +1249,9 @@ void CUDAPredictor::Predict(const Boosting* boosting, const Boosting::PredictRan
   const bool device_convert = need_convert && CanConvertOnDevice(conv, req.deterministic);
   const bool host_convert = need_convert && !device_convert;
 
-  // the default mode's raw scores walk the compact layout where the model fits it; everything else the node layout
-  const bool want_compact = !req.deterministic && !view.vector_leaf && FalcataDebug().predict_compact != 0 &&
+  // raw scores (both default and deterministic) walk the compact layout where the model fits it; everything else
+  // (vector leaves, linear leaves, leaf indices, feature contributions) uses the node layout
+  const bool want_compact = !view.vector_leaf && FalcataDebug().predict_compact != 0 &&
                             (req.predict_type == C_API_PREDICT_NORMAL || req.predict_type == C_API_PREDICT_RAW_SCORE);
   std::shared_ptr<const CUDAPackedForest> forest;
   if (want_compact) {
@@ -1177,8 +1344,9 @@ void CUDAPredictor::Predict(const Boosting* boosting, const Boosting::PredictRan
   const int64_t num_chunks = (req.num_row + chunk_rows - 1) / chunk_rows;
   const int lanes = num_chunks > 1 ? 2 : 1;
   // the chunk buffers and streams are the predictor's, kept across calls (no allocation per call)
-  std::vector<char*> in_buf(lanes), out_buf(lanes);
-  std::vector<cudaStream_t> streams(lanes);
+  char* in_buf[2] = {};
+  char* out_buf[2] = {};
+  cudaStream_t streams[2] = {};
   for (int l = 0; l < lanes; ++l) {
     streams[l] = scratch.Stream(l);
     const size_t in_bytes = static_cast<size_t>(chunk_rows) * req.num_col * elem + 1;
@@ -1247,9 +1415,7 @@ void CUDAPredictor::Predict(const Boosting* boosting, const Boosting::PredictRan
     }
   }
   copy_out(num_chunks - 1);
-  for (cudaStream_t st : streams) {
-    CUDASUCCESS_OR_FATAL(cudaStreamSynchronize(st));
-  }
+  scratch.SynchronizeStreams();
   if (host_convert) {
     ConvertOnHost(boosting, range, reinterpret_cast<double*>(req.out), req.num_row, num_output);
   }

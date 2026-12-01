@@ -115,31 +115,223 @@ void DCGCalculator::CalMaxDCG(const std::vector<data_size_t>& ks,
   }
 }
 
-void DCGCalculator::CalDCG(const std::vector<data_size_t>& ks, const label_t* label,
-                           const double * score, data_size_t num_data, std::vector<double>* out) {
-  // get sorted indices by score
-  std::vector<data_size_t> sorted_idx(num_data);
-  for (data_size_t i = 0; i < num_data; ++i) {
-    sorted_idx[i] = i;
-  }
-  std::stable_sort(sorted_idx.begin(), sorted_idx.end(),
-                   [score](data_size_t a, data_size_t b) {return score[a] > score[b]; });
+namespace {
 
-  double cur_result = 0.0f;
+template <typename IndexAtFn>
+inline void AccumulateMultiDCG(const std::vector<data_size_t>& ks,
+                               const data_size_t num_data,
+                               const label_t* label,
+                               const double* label_gain,
+                               const double* discount,
+                               IndexAtFn&& index_at,
+                               double* out) {
+  double cur_result = 0.0;
   data_size_t cur_left = 0;
-  // calculate multi dcg by one pass
   for (size_t i = 0; i < ks.size(); ++i) {
     data_size_t cur_k = ks[i];
     if (cur_k > num_data) {
       cur_k = num_data;
     }
     for (data_size_t j = cur_left; j < cur_k; ++j) {
-      data_size_t idx = sorted_idx[j];
-      cur_result += label_gain_[static_cast<int>(label[idx])] * discount_[j];
+      const data_size_t idx = index_at(j);
+      cur_result += label_gain[static_cast<int>(label[idx])] * discount[j];
     }
-    (*out)[i] = cur_result;
+    out[i] = cur_result;
     cur_left = cur_k;
   }
+}
+
+void CalDCGStableFallback(const std::vector<data_size_t>& ks,
+                          const label_t* label, const double* score,
+                          data_size_t num_data,
+                          const std::vector<double>& label_gain,
+                          const std::vector<double>& discount,
+                          double* out) {
+  std::vector<data_size_t> sorted_idx(num_data);
+  for (data_size_t i = 0; i < num_data; ++i) {
+    sorted_idx[i] = i;
+  }
+  std::stable_sort(sorted_idx.begin(), sorted_idx.end(),
+                   [score](data_size_t a, data_size_t b) { return score[a] > score[b]; });
+
+  AccumulateMultiDCG(ks, num_data, label, label_gain.data(), discount.data(),
+                     [&sorted_idx](data_size_t j) { return sorted_idx[j]; }, out);
+}
+
+}  // namespace
+
+void DCGCalculator::CalDCG(const std::vector<data_size_t>& ks, const label_t* label,
+                           const double* score, data_size_t num_data, std::vector<double>* out) {
+  std::vector<ScoreIndex> workspace;
+  CalDCG(ks, label, score, num_data, out->data(), &workspace);
+}
+
+void DCGCalculator::CalDCG(const std::vector<data_size_t>& ks, const label_t* label,
+                           const double* score, data_size_t num_data, double* out,
+                           std::vector<ScoreIndex>* workspace) {
+  if (ks.empty()) {
+    return;
+  }
+  data_size_t max_k = 0;
+  for (size_t i = 0; i < ks.size(); ++i) {
+    if (ks[i] > max_k) {
+      max_k = ks[i];
+    }
+  }
+  const data_size_t top_k = std::min(max_k, num_data);
+  if (top_k <= 0) {
+    for (size_t i = 0; i < ks.size(); ++i) {
+      out[i] = 0.0;
+    }
+    return;
+  }
+
+  const double* const label_gain = label_gain_.data();
+  const double* const discount = discount_.data();
+
+  if (top_k == 1) {
+    double best_score = score[0];
+    data_size_t best_idx = 0;
+    int any_nan = static_cast<int>(std::isnan(best_score));
+    for (data_size_t i = 1; i < num_data; ++i) {
+      const double s = score[i];
+      any_nan |= static_cast<int>(std::isnan(s));
+      if (s > best_score) {
+        best_score = s;
+        best_idx = i;
+      }
+    }
+    if (any_nan) {
+      CalDCGStableFallback(ks, label, score, num_data, label_gain_, discount_, out);
+      return;
+    }
+    AccumulateMultiDCG(ks, num_data, label, label_gain, discount,
+                       [best_idx](data_size_t /*j*/) { return best_idx; }, out);
+    return;
+  }
+
+  if (num_data <= 16) {
+    data_size_t small_idx[16];
+    double prev_score = score[0];
+    int any_nan = static_cast<int>(std::isnan(prev_score));
+    int unsorted = 0;
+    small_idx[0] = 0;
+    for (data_size_t i = 1; i < num_data; ++i) {
+      const double s = score[i];
+      any_nan |= static_cast<int>(std::isnan(s));
+      unsorted |= static_cast<int>(prev_score < s);
+      prev_score = s;
+      small_idx[i] = i;
+    }
+    if (any_nan) {
+      CalDCGStableFallback(ks, label, score, num_data, label_gain_, discount_, out);
+      return;
+    }
+    if (unsorted) {
+      // Stable insertion sort on 4-byte indices: preserves ascending idx on score ties (including -0.0 / +0.0).
+      for (data_size_t i = 1; i < num_data; ++i) {
+        const double key_score = score[i];
+        data_size_t k = i;
+        while (k > 0 && key_score > score[small_idx[k - 1]]) {
+          small_idx[k] = small_idx[k - 1];
+          --k;
+        }
+        small_idx[k] = i;
+      }
+    }
+    AccumulateMultiDCG(ks, num_data, label, label_gain, discount,
+                       [&small_idx](data_size_t j) { return small_idx[j]; }, out);
+    return;
+  }
+
+  const auto cmp = [](const ScoreIndex& a, const ScoreIndex& b) {
+    return a.score != b.score ? a.score > b.score : a.idx < b.idx;
+  };
+
+  // Single-pass stack-resident top-K heap for small K (e.g. eval_at <= 32) on larger queries:
+  // rejects non-top-K documents with a single `!(s <= root_score)` check (also catching NaNs)
+  // without writing the full query to workspace memory.
+  if (top_k <= 32 && top_k < num_data / 2) {
+    ScoreIndex heap[32];
+    int any_nan = 0;
+    for (data_size_t i = 0; i < top_k; ++i) {
+      const double s = score[i];
+      any_nan |= static_cast<int>(std::isnan(s));
+      heap[i] = {s, i};
+    }
+    if (any_nan) {
+      CalDCGStableFallback(ks, label, score, num_data, label_gain_, discount_, out);
+      return;
+    }
+    std::make_heap(heap, heap + top_k, cmp);
+    double root_score = heap[0].score;
+    const data_size_t half = top_k >> 1;
+    for (data_size_t i = top_k; i < num_data; ++i) {
+      const double s = score[i];
+      // For non-NaN doubles, every element in heap has idx < i, so {s, i} beats heap[0] iff s > root_score.
+      // Using !(s <= root_score) catches both s > root_score and NaN in a single comparison.
+      if (!(s <= root_score)) {
+        if (std::isnan(s)) {
+          CalDCGStableFallback(ks, label, score, num_data, label_gain_, discount_, out);
+          return;
+        }
+        const ScoreIndex item{s, i};
+        data_size_t pos = 0;
+        while (pos < half) {
+          data_size_t child = (pos << 1) + 1;
+          if (child + 1 < top_k && cmp(heap[child], heap[child + 1])) {
+            ++child;
+          }
+          if (!cmp(item, heap[child])) {
+            break;
+          }
+          heap[pos] = heap[child];
+          pos = child;
+        }
+        heap[pos] = item;
+        root_score = heap[0].score;
+      }
+    }
+    std::sort_heap(heap, heap + top_k, cmp);
+    AccumulateMultiDCG(ks, num_data, label, label_gain, discount,
+                       [&heap](data_size_t j) { return heap[j].idx; }, out);
+    return;
+  }
+
+  std::vector<ScoreIndex> local_ws;
+  if (workspace == nullptr) {
+    workspace = &local_ws;
+  }
+  workspace->resize(static_cast<size_t>(num_data));
+  ScoreIndex* const buf = workspace->data();
+
+  double prev_score = score[0];
+  int any_nan = static_cast<int>(std::isnan(prev_score));
+  int unsorted = 0;
+  buf[0] = {prev_score, 0};
+  for (data_size_t i = 1; i < num_data; ++i) {
+    const double s = score[i];
+    any_nan |= static_cast<int>(std::isnan(s));
+    unsorted |= static_cast<int>(prev_score < s);
+    prev_score = s;
+    buf[i] = {s, i};
+  }
+
+  if (any_nan) {
+    CalDCGStableFallback(ks, label, score, num_data, label_gain_, discount_, out);
+    return;
+  }
+
+  if (unsorted) {
+    if (top_k < num_data / 2) {
+      std::partial_sort(buf, buf + top_k, buf + num_data, cmp);
+    } else {
+      std::sort(buf, buf + num_data, cmp);
+    }
+  }
+
+  AccumulateMultiDCG(ks, num_data, label, label_gain, discount,
+                     [buf](data_size_t j) { return buf[j].idx; }, out);
 }
 
 void DCGCalculator::CheckMetadata(const Metadata& metadata, data_size_t num_queries) {
