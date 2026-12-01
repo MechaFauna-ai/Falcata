@@ -173,15 +173,8 @@ if(USE_SWIG)
   file(MAKE_DIRECTORY "${FLC_SWIG_DESTINATION_DIR}")
 endif()
 
-set(EIGEN_DIR "${PROJECT_SOURCE_DIR}/external_libs/eigen")
-# SYSTEM: vendored headers must not produce warnings we then promote to errors.
-include_directories(SYSTEM ${EIGEN_DIR})
-
-# See https://gitlab.com/libeigen/eigen/-/blob/master/COPYING.README
-add_definitions(-DEIGEN_MPL2_ONLY)
-add_definitions(-DEIGEN_DONT_PARALLELIZE)
-
 set(FAST_DOUBLE_PARSER_INCLUDE_DIR "${PROJECT_SOURCE_DIR}/external_libs/fast_double_parser/include")
+# SYSTEM: vendored headers must not produce warnings we then promote to errors.
 include_directories(SYSTEM ${FAST_DOUBLE_PARSER_INCLUDE_DIR})
 
 set(FMT_INCLUDE_DIR "${PROJECT_SOURCE_DIR}/external_libs/fmt/include")
@@ -1241,6 +1234,7 @@ if(BUILD_CPP_TEST)
       tests/cpp_tests/test_init_score_layout.cpp
       tests/cpp_tests/test_int_histogram.cpp
       tests/cpp_tests/test_leaf_splits.cpp
+      tests/cpp_tests/test_linear_leaf_solver.cpp
       tests/cpp_tests/test_linear_prediction_extra_coefficients.cpp
       tests/cpp_tests/test_linkers.cpp
       tests/cpp_tests/test_linkers_sendrecv.cpp
