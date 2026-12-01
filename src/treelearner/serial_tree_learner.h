@@ -141,6 +141,11 @@ class SerialTreeLearner: public TreeLearner {
                                   const LeafSplits* leaf_splits,
                                   SplitInfo* best_split, double parent_output);
 
+  void ComputeBestSplitForFeatureWithScratch(
+      FeatureHistogram* histogram_array_, int feature_index, int real_fidx,
+      int8_t is_feature_used, int num_data, const LeafSplits* leaf_splits,
+      SplitInfo* best_split, double parent_output, SplitInfo* scratch_split);
+
   void GetShareStates(const Dataset* dataset, bool is_constant_hessian, bool is_first_time);
 
   /*! \brief Whether this learner constructs histograms on the CUDA device
@@ -281,6 +286,20 @@ class SerialTreeLearner: public TreeLearner {
   const Json* forced_split_json_ = nullptr;
   /*! \brief forced-split features already reported as unused by the dataset */
   std::set<int> warned_unused_forced_split_features_;
+  struct alignas(64) AlignedSplitInfo {
+    SplitInfo info;
+    bool operator>(const AlignedSplitInfo& other) const {
+      return info > other.info;
+    }
+  };
+
+  /*! \brief reusable per-split scratch buffers to avoid heap allocations in hot loops */
+  std::vector<int8_t> is_feature_used_scratch_;
+  std::vector<int8_t> smaller_node_used_features_scratch_;
+  std::vector<int8_t> larger_node_used_features_scratch_;
+  std::vector<AlignedSplitInfo> smaller_best_splits_;
+  std::vector<AlignedSplitInfo> larger_best_splits_;
+  std::vector<AlignedSplitInfo> thread_split_scratch_;
   std::unique_ptr<TrainingShareStates> share_state_;
   std::unique_ptr<CostEfficientGradientBoosting> cegb_;
   std::unique_ptr<GradientDiscretizer> gradient_discretizer_;

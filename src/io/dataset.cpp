@@ -2634,9 +2634,12 @@ void Dataset::ConstructHistogramsInner(
     return ConstructHistogramsMultiVal<USE_INDICES, false, USE_QUANT_GRAD, HIST_BITS>(
         data_indices, num_data, gradients, hessians, share_state, hist_data);
   }
-  std::vector<int> used_dense_group;
+  auto& used_dense_group = share_state->used_dense_group_scratch();
+  used_dense_group.clear();
   int multi_val_groud_id = -1;
-  used_dense_group.reserve(num_groups_);
+  if (static_cast<int>(used_dense_group.capacity()) < num_groups_) {
+    used_dense_group.reserve(num_groups_);
+  }
   for (int group = 0; group < num_groups_; ++group) {
     const int f_start = group_feature_start_[group];
     const int f_cnt = group_feature_cnt_[group];
@@ -2661,13 +2664,37 @@ void Dataset::ConstructHistogramsInner(
   auto ptr_ordered_grad = gradients;
   auto ptr_ordered_hess = hessians;
   if (num_used_dense_group > 0) {
+    constexpr data_size_t kGatherPrefetchOffset = 16;
     if (USE_QUANT_GRAD) {
       int16_t* ordered_gradients_and_hessians = reinterpret_cast<int16_t*>(ordered_gradients);
       const int16_t* gradients_and_hessians = reinterpret_cast<const int16_t*>(gradients);
       if (USE_INDICES) {
-  #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static, 512) if (num_data >= 1024)
-        for (data_size_t i = 0; i < num_data; ++i) {
-          ordered_gradients_and_hessians[i] = gradients_and_hessians[data_indices[i]];
+        if (num_data > 0) {
+          int n_block = 1;
+          data_size_t block_size = num_data;
+          if (num_data >= 1024) {
+            Threading::BlockInfo<data_size_t>(OMP_NUM_THREADS(), num_data, 512,
+                                              &n_block, &block_size);
+          }
+  #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static, 1) if (n_block > 1)
+          for (int b = 0; b < n_block; ++b) {
+            const int64_t start64 = static_cast<int64_t>(b) * block_size;
+            if (start64 >= num_data) {
+              continue;
+            }
+            const data_size_t start = static_cast<data_size_t>(start64);
+            const data_size_t end = static_cast<data_size_t>(
+                std::min<int64_t>(start64 + block_size, num_data));
+            data_size_t i = start;
+            const data_size_t pf_end = end - kGatherPrefetchOffset;
+            for (; i < pf_end; ++i) {
+              PREFETCH_T0(gradients_and_hessians + data_indices[i + kGatherPrefetchOffset]);
+              ordered_gradients_and_hessians[i] = gradients_and_hessians[data_indices[i]];
+            }
+            for (; i < end; ++i) {
+              ordered_gradients_and_hessians[i] = gradients_and_hessians[data_indices[i]];
+            }
+          }
         }
         ptr_ordered_grad = reinterpret_cast<const score_t*>(ordered_gradients);
         ptr_ordered_hess = nullptr;
@@ -2675,17 +2702,68 @@ void Dataset::ConstructHistogramsInner(
     } else {
       if (USE_INDICES) {
         if (USE_HESSIAN) {
-  #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static, 512) if (num_data >= 1024)
-          for (data_size_t i = 0; i < num_data; ++i) {
-            ordered_gradients[i] = gradients[data_indices[i]];
-            ordered_hessians[i] = hessians[data_indices[i]];
+          if (num_data > 0) {
+            int n_block = 1;
+            data_size_t block_size = num_data;
+            if (num_data >= 1024) {
+              Threading::BlockInfo<data_size_t>(OMP_NUM_THREADS(), num_data, 512,
+                                                &n_block, &block_size);
+            }
+  #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static, 1) if (n_block > 1)
+            for (int b = 0; b < n_block; ++b) {
+              const int64_t start64 = static_cast<int64_t>(b) * block_size;
+              if (start64 >= num_data) {
+                continue;
+              }
+              const data_size_t start = static_cast<data_size_t>(start64);
+              const data_size_t end = static_cast<data_size_t>(
+                  std::min<int64_t>(start64 + block_size, num_data));
+              data_size_t i = start;
+              const data_size_t pf_end = end - kGatherPrefetchOffset;
+              for (; i < pf_end; ++i) {
+                const data_size_t pf_idx = data_indices[i + kGatherPrefetchOffset];
+                PREFETCH_T0(gradients + pf_idx);
+                PREFETCH_T0(hessians + pf_idx);
+                const data_size_t idx = data_indices[i];
+                ordered_gradients[i] = gradients[idx];
+                ordered_hessians[i] = hessians[idx];
+              }
+              for (; i < end; ++i) {
+                const data_size_t idx = data_indices[i];
+                ordered_gradients[i] = gradients[idx];
+                ordered_hessians[i] = hessians[idx];
+              }
+            }
           }
           ptr_ordered_grad = ordered_gradients;
           ptr_ordered_hess = ordered_hessians;
         } else {
-  #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static, 512) if (num_data >= 1024)
-          for (data_size_t i = 0; i < num_data; ++i) {
-            ordered_gradients[i] = gradients[data_indices[i]];
+          if (num_data > 0) {
+            int n_block = 1;
+            data_size_t block_size = num_data;
+            if (num_data >= 1024) {
+              Threading::BlockInfo<data_size_t>(OMP_NUM_THREADS(), num_data, 512,
+                                                &n_block, &block_size);
+            }
+  #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static, 1) if (n_block > 1)
+            for (int b = 0; b < n_block; ++b) {
+              const int64_t start64 = static_cast<int64_t>(b) * block_size;
+              if (start64 >= num_data) {
+                continue;
+              }
+              const data_size_t start = static_cast<data_size_t>(start64);
+              const data_size_t end = static_cast<data_size_t>(
+                  std::min<int64_t>(start64 + block_size, num_data));
+              data_size_t i = start;
+              const data_size_t pf_end = end - kGatherPrefetchOffset;
+              for (; i < pf_end; ++i) {
+                PREFETCH_T0(gradients + data_indices[i + kGatherPrefetchOffset]);
+                ordered_gradients[i] = gradients[data_indices[i]];
+              }
+              for (; i < end; ++i) {
+                ordered_gradients[i] = gradients[data_indices[i]];
+              }
+            }
           }
           ptr_ordered_grad = ordered_gradients;
         }
@@ -2759,16 +2837,34 @@ void Dataset::ConstructHistogramsInner(
                 0, num_data, ptr_ordered_grad, ptr_ordered_hess, data_ptr);
           }
         } else {
+          bool used_double_count = false;
           if (USE_INDICES) {
-            feature_groups_[group]->bin_data_->ConstructHistogram(
-                data_indices, 0, num_data, ptr_ordered_grad, data_ptr);
+            used_double_count =
+                feature_groups_[group]->bin_data_->ConstructHistogramDoubleCount(
+                    data_indices, 0, num_data, ptr_ordered_grad, data_ptr);
+            if (!used_double_count) {
+              feature_groups_[group]->bin_data_->ConstructHistogram(
+                  data_indices, 0, num_data, ptr_ordered_grad, data_ptr);
+            }
           } else {
-            feature_groups_[group]->bin_data_->ConstructHistogram(
-                0, num_data, ptr_ordered_grad, data_ptr);
+            used_double_count =
+                feature_groups_[group]->bin_data_->ConstructHistogramDoubleCount(
+                    0, num_data, ptr_ordered_grad, data_ptr);
+            if (!used_double_count) {
+              feature_groups_[group]->bin_data_->ConstructHistogram(
+                  0, num_data, ptr_ordered_grad, data_ptr);
+            }
           }
-          auto cnt_dst = reinterpret_cast<hist_cnt_t*>(data_ptr + 1);
-          for (int i = 0; i < num_bin * 2; i += 2) {
-            data_ptr[i + 1] = static_cast<double>(cnt_dst[i]) * hessians[0];
+          if (used_double_count) {
+            const double const_hess = static_cast<double>(hessians[0]);
+            for (int i = 0; i < num_bin * 2; i += 2) {
+              data_ptr[i + 1] *= const_hess;
+            }
+          } else {
+            auto cnt_dst = reinterpret_cast<hist_cnt_t*>(data_ptr + 1);
+            for (int i = 0; i < num_bin * 2; i += 2) {
+              data_ptr[i + 1] = static_cast<double>(cnt_dst[i]) * hessians[0];
+            }
           }
         }
       }

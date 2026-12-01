@@ -163,13 +163,15 @@ class DenseBin : public Bin {
 
   static inline VAL_T ReadBinPtr(const VAL_T* data_ptr, data_size_t idx) {
     if (IS_4BIT) {
-      return (data_ptr[idx >> 1] >> ((idx & 1) << 2)) & 0xf;
+      const uint8_t byte = static_cast<uint8_t>(data_ptr[idx >> 1]);
+      return static_cast<VAL_T>((idx & 1) ? (byte >> 4) : (byte & 0xf));
     } else {
       return data_ptr[idx];
     }
   }
 
-  template <bool USE_INDICES, bool USE_PREFETCH, bool USE_HESSIAN>
+  template <bool USE_INDICES, bool USE_PREFETCH, bool USE_HESSIAN,
+            bool DOUBLE_COUNT = false>
   void ConstructHistogramInner(const data_size_t* data_indices,
                                data_size_t start, data_size_t end,
                                const score_t* ordered_gradients,
@@ -177,50 +179,105 @@ class DenseBin : public Bin {
                                hist_t* out) const {
     data_size_t i = start;
     const VAL_T* FALCATA_DB_RESTRICT data_ptr = data_.data();
+    const data_size_t* FALCATA_DB_RESTRICT idx_ptr = data_indices;
+    const score_t* FALCATA_DB_RESTRICT grad_ptr = ordered_gradients;
+    const score_t* FALCATA_DB_RESTRICT hess_ptr = ordered_hessians;
     hist_t* out_ptr = out;
     hist_cnt_t* cnt = reinterpret_cast<hist_cnt_t*>(out + 1);
 
 #if FALCATA_DB_USE_SSE2
-    if constexpr (USE_HESSIAN && std::is_same<hist_t, double>::value) {
+    if constexpr ((USE_HESSIAN || DOUBLE_COUNT) &&
+                  std::is_same<hist_t, double>::value) {
+      hist_t* FALCATA_DB_RESTRICT hist_out = out;
+      const __m128d one = _mm_set1_pd(1.0);
       auto acc4 = [&](const data_size_t base_i,
                       const uint32_t ti0, const uint32_t ti1,
                       const uint32_t ti2, const uint32_t ti3) {
-        const __m128 g4 = _mm_loadu_ps(ordered_gradients + base_i);
-        const __m128 h4 = _mm_loadu_ps(ordered_hessians + base_i);
-        const __m128 gh_lo = _mm_unpacklo_ps(g4, h4);
-        const __m128 gh_hi = _mm_unpackhi_ps(g4, h4);
-        const __m128d gh0 = _mm_cvtps_pd(gh_lo);
-        const __m128d gh1 = _mm_cvtps_pd(_mm_movehl_ps(gh_lo, gh_lo));
-        const __m128d gh2 = _mm_cvtps_pd(gh_hi);
-        const __m128d gh3 = _mm_cvtps_pd(_mm_movehl_ps(gh_hi, gh_hi));
-        _mm_storeu_pd(out_ptr + ti0, _mm_add_pd(_mm_loadu_pd(out_ptr + ti0), gh0));
-        _mm_storeu_pd(out_ptr + ti1, _mm_add_pd(_mm_loadu_pd(out_ptr + ti1), gh1));
-        _mm_storeu_pd(out_ptr + ti2, _mm_add_pd(_mm_loadu_pd(out_ptr + ti2), gh2));
-        _mm_storeu_pd(out_ptr + ti3, _mm_add_pd(_mm_loadu_pd(out_ptr + ti3), gh3));
+        if constexpr (USE_HESSIAN) {
+          const __m128 g4 = _mm_loadu_ps(grad_ptr + base_i);
+          const __m128 h4 = _mm_loadu_ps(hess_ptr + base_i);
+          const __m128 gh_lo = _mm_unpacklo_ps(g4, h4);
+          const __m128 gh_hi = _mm_unpackhi_ps(g4, h4);
+          const __m128d gh0 = _mm_cvtps_pd(gh_lo);
+          const __m128d gh1 = _mm_cvtps_pd(_mm_movehl_ps(gh_lo, gh_lo));
+          const __m128d gh2 = _mm_cvtps_pd(gh_hi);
+          const __m128d gh3 = _mm_cvtps_pd(_mm_movehl_ps(gh_hi, gh_hi));
+          _mm_storeu_pd(hist_out + ti0, _mm_add_pd(_mm_loadu_pd(hist_out + ti0), gh0));
+          _mm_storeu_pd(hist_out + ti1, _mm_add_pd(_mm_loadu_pd(hist_out + ti1), gh1));
+          _mm_storeu_pd(hist_out + ti2, _mm_add_pd(_mm_loadu_pd(hist_out + ti2), gh2));
+          _mm_storeu_pd(hist_out + ti3, _mm_add_pd(_mm_loadu_pd(hist_out + ti3), gh3));
+        } else {
+          const __m128 g4 = _mm_loadu_ps(grad_ptr + base_i);
+          const __m128d g01 = _mm_cvtps_pd(g4);
+          const __m128d g23 = _mm_cvtps_pd(_mm_movehl_ps(g4, g4));
+          const __m128d gc0 = _mm_unpacklo_pd(g01, one);
+          const __m128d gc1 = _mm_unpackhi_pd(g01, one);
+          const __m128d gc2 = _mm_unpacklo_pd(g23, one);
+          const __m128d gc3 = _mm_unpackhi_pd(g23, one);
+          _mm_storeu_pd(hist_out + ti0, _mm_add_pd(_mm_loadu_pd(hist_out + ti0), gc0));
+          _mm_storeu_pd(hist_out + ti1, _mm_add_pd(_mm_loadu_pd(hist_out + ti1), gc1));
+          _mm_storeu_pd(hist_out + ti2, _mm_add_pd(_mm_loadu_pd(hist_out + ti2), gc2));
+          _mm_storeu_pd(hist_out + ti3, _mm_add_pd(_mm_loadu_pd(hist_out + ti3), gc3));
+        }
       };
-      if (USE_PREFETCH) {
-        const data_size_t pf_offset = 64 / sizeof(VAL_T);
-        const data_size_t pf_end = end - pf_offset;
-        for (; i < pf_end - 3; i += 4) {
-          const auto pf0 = USE_INDICES ? data_indices[i + pf_offset] : (i + pf_offset);
-          const auto pf1 = USE_INDICES ? data_indices[i + pf_offset + 1] : (i + pf_offset + 1);
-          const auto pf2 = USE_INDICES ? data_indices[i + pf_offset + 2] : (i + pf_offset + 2);
-          const auto pf3 = USE_INDICES ? data_indices[i + pf_offset + 3] : (i + pf_offset + 3);
-          if (IS_4BIT) {
-            PREFETCH_T0(data_ptr + (pf0 >> 1));
-            PREFETCH_T0(data_ptr + (pf1 >> 1));
-            PREFETCH_T0(data_ptr + (pf2 >> 1));
-            PREFETCH_T0(data_ptr + (pf3 >> 1));
-          } else {
-            PREFETCH_T0(data_ptr + pf0);
-            PREFETCH_T0(data_ptr + pf1);
-            PREFETCH_T0(data_ptr + pf2);
-            PREFETCH_T0(data_ptr + pf3);
+      auto acc1 = [&](const data_size_t cur_i, const uint32_t ti) {
+        const __m128d pair =
+            USE_HESSIAN
+                ? _mm_set_pd(static_cast<double>(hess_ptr[cur_i]),
+                             static_cast<double>(grad_ptr[cur_i]))
+                : _mm_set_pd(1.0, static_cast<double>(grad_ptr[cur_i]));
+        _mm_storeu_pd(hist_out + ti, _mm_add_pd(_mm_loadu_pd(hist_out + ti), pair));
+      };
+      if constexpr (IS_4BIT && !USE_INDICES) {
+        if ((i & 1) != 0 && i < end) {
+          acc1(i, static_cast<uint32_t>(ReadBinPtr(data_ptr, i)) << 1);
+          ++i;
+        }
+        for (; i < end - 3; i += 4) {
+          const uint8_t b0 = static_cast<uint8_t>(data_ptr[i >> 1]);
+          const uint8_t b1 = static_cast<uint8_t>(data_ptr[(i >> 1) + 1]);
+          acc4(i,
+               static_cast<uint32_t>(b0 & 0xf) << 1,
+               static_cast<uint32_t>(b0 >> 4) << 1,
+               static_cast<uint32_t>(b1 & 0xf) << 1,
+               static_cast<uint32_t>(b1 >> 4) << 1);
+        }
+      } else {
+        if (USE_PREFETCH) {
+          const data_size_t pf_offset = 64 / sizeof(VAL_T);
+          const data_size_t pf_end = end - pf_offset;
+          for (; i < pf_end - 3; i += 4) {
+            const auto pf0 = USE_INDICES ? idx_ptr[i + pf_offset] : (i + pf_offset);
+            const auto pf1 = USE_INDICES ? idx_ptr[i + pf_offset + 1] : (i + pf_offset + 1);
+            const auto pf2 = USE_INDICES ? idx_ptr[i + pf_offset + 2] : (i + pf_offset + 2);
+            const auto pf3 = USE_INDICES ? idx_ptr[i + pf_offset + 3] : (i + pf_offset + 3);
+            if (IS_4BIT) {
+              PREFETCH_T0(data_ptr + (pf0 >> 1));
+              PREFETCH_T0(data_ptr + (pf1 >> 1));
+              PREFETCH_T0(data_ptr + (pf2 >> 1));
+              PREFETCH_T0(data_ptr + (pf3 >> 1));
+            } else {
+              PREFETCH_T0(data_ptr + pf0);
+              PREFETCH_T0(data_ptr + pf1);
+              PREFETCH_T0(data_ptr + pf2);
+              PREFETCH_T0(data_ptr + pf3);
+            }
+            const auto idx0 = USE_INDICES ? idx_ptr[i] : i;
+            const auto idx1 = USE_INDICES ? idx_ptr[i + 1] : (i + 1);
+            const auto idx2 = USE_INDICES ? idx_ptr[i + 2] : (i + 2);
+            const auto idx3 = USE_INDICES ? idx_ptr[i + 3] : (i + 3);
+            acc4(i,
+                 static_cast<uint32_t>(ReadBinPtr(data_ptr, idx0)) << 1,
+                 static_cast<uint32_t>(ReadBinPtr(data_ptr, idx1)) << 1,
+                 static_cast<uint32_t>(ReadBinPtr(data_ptr, idx2)) << 1,
+                 static_cast<uint32_t>(ReadBinPtr(data_ptr, idx3)) << 1);
           }
-          const auto idx0 = USE_INDICES ? data_indices[i] : i;
-          const auto idx1 = USE_INDICES ? data_indices[i + 1] : (i + 1);
-          const auto idx2 = USE_INDICES ? data_indices[i + 2] : (i + 2);
-          const auto idx3 = USE_INDICES ? data_indices[i + 3] : (i + 3);
+        }
+        for (; i < end - 3; i += 4) {
+          const auto idx0 = USE_INDICES ? idx_ptr[i] : i;
+          const auto idx1 = USE_INDICES ? idx_ptr[i + 1] : (i + 1);
+          const auto idx2 = USE_INDICES ? idx_ptr[i + 2] : (i + 2);
+          const auto idx3 = USE_INDICES ? idx_ptr[i + 3] : (i + 3);
           acc4(i,
                static_cast<uint32_t>(ReadBinPtr(data_ptr, idx0)) << 1,
                static_cast<uint32_t>(ReadBinPtr(data_ptr, idx1)) << 1,
@@ -228,23 +285,92 @@ class DenseBin : public Bin {
                static_cast<uint32_t>(ReadBinPtr(data_ptr, idx3)) << 1);
         }
       }
-      for (; i < end - 3; i += 4) {
-        const auto idx0 = USE_INDICES ? data_indices[i] : i;
-        const auto idx1 = USE_INDICES ? data_indices[i + 1] : (i + 1);
-        const auto idx2 = USE_INDICES ? data_indices[i + 2] : (i + 2);
-        const auto idx3 = USE_INDICES ? data_indices[i + 3] : (i + 3);
-        acc4(i,
-             static_cast<uint32_t>(ReadBinPtr(data_ptr, idx0)) << 1,
-             static_cast<uint32_t>(ReadBinPtr(data_ptr, idx1)) << 1,
-             static_cast<uint32_t>(ReadBinPtr(data_ptr, idx2)) << 1,
-             static_cast<uint32_t>(ReadBinPtr(data_ptr, idx3)) << 1);
+      for (; i < end; ++i) {
+        const auto idx = USE_INDICES ? idx_ptr[i] : i;
+        acc1(i, static_cast<uint32_t>(ReadBinPtr(data_ptr, idx)) << 1);
+      }
+      return;
+    } else if constexpr (!USE_HESSIAN && !DOUBLE_COUNT &&
+                         std::is_same<hist_t, double>::value) {
+      auto acc4 = [&](const data_size_t base_i,
+                      const uint32_t ti0, const uint32_t ti1,
+                      const uint32_t ti2, const uint32_t ti3) {
+        const __m128 g4 = _mm_loadu_ps(grad_ptr + base_i);
+        const __m128d g01 = _mm_cvtps_pd(g4);
+        const __m128d g23 = _mm_cvtps_pd(_mm_movehl_ps(g4, g4));
+        out_ptr[ti0] += _mm_cvtsd_f64(g01);
+        ++cnt[ti0];
+        out_ptr[ti1] += _mm_cvtsd_f64(_mm_unpackhi_pd(g01, g01));
+        ++cnt[ti1];
+        out_ptr[ti2] += _mm_cvtsd_f64(g23);
+        ++cnt[ti2];
+        out_ptr[ti3] += _mm_cvtsd_f64(_mm_unpackhi_pd(g23, g23));
+        ++cnt[ti3];
+      };
+      if constexpr (IS_4BIT && !USE_INDICES) {
+        if ((i & 1) != 0 && i < end) {
+          const auto ti = static_cast<uint32_t>(ReadBinPtr(data_ptr, i)) << 1;
+          out_ptr[ti] += grad_ptr[i];
+          ++cnt[ti];
+          ++i;
+        }
+        for (; i < end - 3; i += 4) {
+          const uint8_t b0 = static_cast<uint8_t>(data_ptr[i >> 1]);
+          const uint8_t b1 = static_cast<uint8_t>(data_ptr[(i >> 1) + 1]);
+          acc4(i,
+               static_cast<uint32_t>(b0 & 0xf) << 1,
+               static_cast<uint32_t>(b0 >> 4) << 1,
+               static_cast<uint32_t>(b1 & 0xf) << 1,
+               static_cast<uint32_t>(b1 >> 4) << 1);
+        }
+      } else {
+        if (USE_PREFETCH) {
+          const data_size_t pf_offset = 64 / sizeof(VAL_T);
+          const data_size_t pf_end = end - pf_offset;
+          for (; i < pf_end - 3; i += 4) {
+            const auto pf0 = USE_INDICES ? idx_ptr[i + pf_offset] : (i + pf_offset);
+            const auto pf1 = USE_INDICES ? idx_ptr[i + pf_offset + 1] : (i + pf_offset + 1);
+            const auto pf2 = USE_INDICES ? idx_ptr[i + pf_offset + 2] : (i + pf_offset + 2);
+            const auto pf3 = USE_INDICES ? idx_ptr[i + pf_offset + 3] : (i + pf_offset + 3);
+            if (IS_4BIT) {
+              PREFETCH_T0(data_ptr + (pf0 >> 1));
+              PREFETCH_T0(data_ptr + (pf1 >> 1));
+              PREFETCH_T0(data_ptr + (pf2 >> 1));
+              PREFETCH_T0(data_ptr + (pf3 >> 1));
+            } else {
+              PREFETCH_T0(data_ptr + pf0);
+              PREFETCH_T0(data_ptr + pf1);
+              PREFETCH_T0(data_ptr + pf2);
+              PREFETCH_T0(data_ptr + pf3);
+            }
+            const auto idx0 = USE_INDICES ? idx_ptr[i] : i;
+            const auto idx1 = USE_INDICES ? idx_ptr[i + 1] : (i + 1);
+            const auto idx2 = USE_INDICES ? idx_ptr[i + 2] : (i + 2);
+            const auto idx3 = USE_INDICES ? idx_ptr[i + 3] : (i + 3);
+            acc4(i,
+                 static_cast<uint32_t>(ReadBinPtr(data_ptr, idx0)) << 1,
+                 static_cast<uint32_t>(ReadBinPtr(data_ptr, idx1)) << 1,
+                 static_cast<uint32_t>(ReadBinPtr(data_ptr, idx2)) << 1,
+                 static_cast<uint32_t>(ReadBinPtr(data_ptr, idx3)) << 1);
+          }
+        }
+        for (; i < end - 3; i += 4) {
+          const auto idx0 = USE_INDICES ? idx_ptr[i] : i;
+          const auto idx1 = USE_INDICES ? idx_ptr[i + 1] : (i + 1);
+          const auto idx2 = USE_INDICES ? idx_ptr[i + 2] : (i + 2);
+          const auto idx3 = USE_INDICES ? idx_ptr[i + 3] : (i + 3);
+          acc4(i,
+               static_cast<uint32_t>(ReadBinPtr(data_ptr, idx0)) << 1,
+               static_cast<uint32_t>(ReadBinPtr(data_ptr, idx1)) << 1,
+               static_cast<uint32_t>(ReadBinPtr(data_ptr, idx2)) << 1,
+               static_cast<uint32_t>(ReadBinPtr(data_ptr, idx3)) << 1);
+        }
       }
       for (; i < end; ++i) {
-        const auto idx = USE_INDICES ? data_indices[i] : i;
+        const auto idx = USE_INDICES ? idx_ptr[i] : i;
         const auto ti = static_cast<uint32_t>(ReadBinPtr(data_ptr, idx)) << 1;
-        const __m128d gh = _mm_set_pd(static_cast<double>(ordered_hessians[i]),
-                                      static_cast<double>(ordered_gradients[i]));
-        _mm_storeu_pd(out_ptr + ti, _mm_add_pd(_mm_loadu_pd(out_ptr + ti), gh));
+        out_ptr[ti] += grad_ptr[i];
+        ++cnt[ti];
       }
       return;
     }
@@ -254,9 +380,9 @@ class DenseBin : public Bin {
         const data_size_t pf_offset = 64 / sizeof(VAL_T);
         const data_size_t pf_end = end - pf_offset;
         for (; i < pf_end; ++i) {
-          const auto idx = USE_INDICES ? data_indices[i] : i;
+          const auto idx = USE_INDICES ? idx_ptr[i] : i;
           const auto pf_idx =
-              USE_INDICES ? data_indices[i + pf_offset] : i + pf_offset;
+              USE_INDICES ? idx_ptr[i + pf_offset] : i + pf_offset;
           if (IS_4BIT) {
             PREFETCH_T0(data_ptr + (pf_idx >> 1));
           } else {
@@ -264,22 +390,28 @@ class DenseBin : public Bin {
           }
           const auto ti = static_cast<uint32_t>(ReadBinPtr(data_ptr, idx)) << 1;
           if (USE_HESSIAN) {
-            out_ptr[ti] += ordered_gradients[i];
-            out_ptr[ti + 1] += ordered_hessians[i];
+            out_ptr[ti] += grad_ptr[i];
+            out_ptr[ti + 1] += hess_ptr[i];
+          } else if constexpr (DOUBLE_COUNT) {
+            out_ptr[ti] += grad_ptr[i];
+            out_ptr[ti + 1] += 1.0;
           } else {
-            out_ptr[ti] += ordered_gradients[i];
+            out_ptr[ti] += grad_ptr[i];
             ++cnt[ti];
           }
         }
       }
       for (; i < end; ++i) {
-        const auto idx = USE_INDICES ? data_indices[i] : i;
+        const auto idx = USE_INDICES ? idx_ptr[i] : i;
         const auto ti = static_cast<uint32_t>(ReadBinPtr(data_ptr, idx)) << 1;
         if (USE_HESSIAN) {
-          out_ptr[ti] += ordered_gradients[i];
-          out_ptr[ti + 1] += ordered_hessians[i];
+          out_ptr[ti] += grad_ptr[i];
+          out_ptr[ti + 1] += hess_ptr[i];
+        } else if constexpr (DOUBLE_COUNT) {
+          out_ptr[ti] += grad_ptr[i];
+          out_ptr[ti + 1] += 1.0;
         } else {
-          out_ptr[ti] += ordered_gradients[i];
+          out_ptr[ti] += grad_ptr[i];
           ++cnt[ti];
         }
       }
@@ -314,6 +446,42 @@ class DenseBin : public Bin {
                           hist_t* out) const override {
     ConstructHistogramInner<false, false, false>(
         nullptr, start, end, ordered_gradients, nullptr, out);
+  }
+
+  bool ConstructHistogramDoubleCount(const data_size_t* data_indices,
+                                     data_size_t start, data_size_t end,
+                                     const score_t* ordered_gradients,
+                                     hist_t* out) const override {
+#if FALCATA_DB_USE_SSE2
+    if constexpr (std::is_same<hist_t, double>::value) {
+      ConstructHistogramInner<true, true, false, true>(
+          data_indices, start, end, ordered_gradients, nullptr, out);
+      return true;
+    }
+#endif
+    (void)data_indices;
+    (void)start;
+    (void)end;
+    (void)ordered_gradients;
+    (void)out;
+    return false;
+  }
+
+  bool ConstructHistogramDoubleCount(data_size_t start, data_size_t end,
+                                     const score_t* ordered_gradients,
+                                     hist_t* out) const override {
+#if FALCATA_DB_USE_SSE2
+    if constexpr (std::is_same<hist_t, double>::value) {
+      ConstructHistogramInner<false, false, false, true>(
+          nullptr, start, end, ordered_gradients, nullptr, out);
+      return true;
+    }
+#endif
+    (void)start;
+    (void)end;
+    (void)ordered_gradients;
+    (void)out;
+    return false;
   }
 
 

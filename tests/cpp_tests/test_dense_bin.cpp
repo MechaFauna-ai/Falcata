@@ -314,6 +314,98 @@ TEST(DenseBin, ConstructHistogramMatchesScalarReferenceBitIdentically) {
   }
 }
 
+TEST(DenseBin, ConstructHistogramConstHessianMatchesScalarReferenceBitIdentically) {
+  for (const int num_bin : {16, 255, 1000, 70000}) {
+    for (const data_size_t n : {0, 1, 2, 3, 4, 5, 7, 17, 63, 64, 65, 70, 131}) {
+      const data_size_t alloc_n = n > 0 ? n : 1;
+      std::unique_ptr<Bin> bin(Bin::CreateDenseBin(alloc_n, num_bin));
+      std::vector<uint32_t> vals(alloc_n);
+      for (data_size_t i = 0; i < alloc_n; ++i) {
+        vals[i] = static_cast<uint32_t>((i * 7 + 3) % num_bin);
+        bin->Push(0, i, vals[i]);
+      }
+      bin->FinishLoad();
+
+      std::vector<Falcata::score_t> grads(alloc_n);
+      std::vector<Falcata::score_t> hess(alloc_n);
+      std::vector<data_size_t> indices(alloc_n);
+      for (data_size_t i = 0; i < alloc_n; ++i) {
+        grads[i] = static_cast<Falcata::score_t>((i % 13) * 0.125f - 0.75f);
+        hess[i] = static_cast<Falcata::score_t>((i % 7 + 1) * 0.0625f);
+        indices[i] = alloc_n - 1 - i;
+      }
+
+      for (const data_size_t start : {0, 1, 2}) {
+        if (start > n) {
+          continue;
+        }
+        // Direct constant-hessian (USE_HESSIAN=false, USE_INDICES=false)
+        std::vector<Falcata::hist_t> got(static_cast<size_t>(num_bin) * 2, 0.0);
+        std::vector<Falcata::hist_t> ref(static_cast<size_t>(num_bin) * 2, 0.0);
+        auto* ref_cnt = reinterpret_cast<Falcata::hist_cnt_t*>(ref.data() + 1);
+        bin->ConstructHistogram(start, n, grads.data(), got.data());
+        for (data_size_t i = start; i < n; ++i) {
+          const size_t ti = static_cast<size_t>(vals[i]) * 2;
+          ref[ti] += grads[i];
+          ++ref_cnt[ti];
+        }
+        ASSERT_EQ(std::memcmp(got.data(), ref.data(), got.size() * sizeof(Falcata::hist_t)), 0)
+            << "const-hess direct num_bin=" << num_bin << " start=" << start << " n=" << n;
+
+        // Indexed constant-hessian (USE_HESSIAN=false, USE_INDICES=true)
+        std::fill(got.begin(), got.end(), 0.0);
+        std::fill(ref.begin(), ref.end(), 0.0);
+        bin->ConstructHistogram(indices.data(), start, n, grads.data(), got.data());
+        for (data_size_t i = start; i < n; ++i) {
+          const size_t ti = static_cast<size_t>(vals[indices[i]]) * 2;
+          ref[ti] += grads[i];
+          ++ref_cnt[ti];
+        }
+        ASSERT_EQ(std::memcmp(got.data(), ref.data(), got.size() * sizeof(Falcata::hist_t)), 0)
+            << "const-hess indexed num_bin=" << num_bin << " start=" << start << " n=" << n;
+
+        // Direct non-const hessian with odd/even start (exercises 4-bit alignment peel)
+        std::fill(got.begin(), got.end(), 0.0);
+        std::fill(ref.begin(), ref.end(), 0.0);
+        bin->ConstructHistogram(start, n, grads.data(), hess.data(), got.data());
+        for (data_size_t i = start; i < n; ++i) {
+          const size_t ti = static_cast<size_t>(vals[i]) * 2;
+          ref[ti] += grads[i];
+          ref[ti + 1] += hess[i];
+        }
+        ASSERT_EQ(std::memcmp(got.data(), ref.data(), got.size() * sizeof(Falcata::hist_t)), 0)
+            << "var-hess direct num_bin=" << num_bin << " start=" << start << " n=" << n;
+
+        // Direct double-count constant-hessian fast path
+        std::fill(got.begin(), got.end(), 0.0);
+        std::fill(ref.begin(), ref.end(), 0.0);
+        if (bin->ConstructHistogramDoubleCount(start, n, grads.data(), got.data())) {
+          for (data_size_t i = start; i < n; ++i) {
+            const size_t ti = static_cast<size_t>(vals[i]) * 2;
+            ref[ti] += grads[i];
+            ref[ti + 1] += 1.0;
+          }
+          ASSERT_EQ(std::memcmp(got.data(), ref.data(), got.size() * sizeof(Falcata::hist_t)), 0)
+              << "dblcnt direct num_bin=" << num_bin << " start=" << start << " n=" << n;
+        }
+
+        // Indexed double-count constant-hessian fast path
+        std::fill(got.begin(), got.end(), 0.0);
+        std::fill(ref.begin(), ref.end(), 0.0);
+        if (bin->ConstructHistogramDoubleCount(indices.data(), start, n, grads.data(), got.data())) {
+          for (data_size_t i = start; i < n; ++i) {
+            const size_t ti = static_cast<size_t>(vals[indices[i]]) * 2;
+            ref[ti] += grads[i];
+            ref[ti + 1] += 1.0;
+          }
+          ASSERT_EQ(std::memcmp(got.data(), ref.data(), got.size() * sizeof(Falcata::hist_t)), 0)
+              << "dblcnt indexed num_bin=" << num_bin << " start=" << start << " n=" << n;
+        }
+      }
+    }
+  }
+}
+
 TEST(DenseBin, SplitMatchesReferenceAcrossMissingAndBoundaryModes) {
   using Falcata::MissingType;
   const data_size_t n = 40;

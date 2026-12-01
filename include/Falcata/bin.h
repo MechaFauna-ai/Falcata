@@ -456,6 +456,25 @@ class Bin {
   virtual void ConstructHistogram(data_size_t start, data_size_t end,
                                   const score_t* ordered_gradients, hist_t* out) const = 0;
 
+  /*!
+   * \brief Optional fast path for constant-hessian histograms that accumulates
+   *        counts as exact IEEE-754 doubles (exact for all int32 counts <= 2^53)
+   *        alongside gradient sums using packed SIMD. Requires \p out to be
+   *        zero-initialized. Returns true if handled.
+   */
+  virtual bool ConstructHistogramDoubleCount(
+      const data_size_t* /*data_indices*/, data_size_t /*start*/,
+      data_size_t /*end*/, const score_t* /*ordered_gradients*/,
+      hist_t* /*out*/) const {
+    return false;
+  }
+
+  virtual bool ConstructHistogramDoubleCount(
+      data_size_t /*start*/, data_size_t /*end*/,
+      const score_t* /*ordered_gradients*/, hist_t* /*out*/) const {
+    return false;
+  }
+
   virtual void ConstructHistogramInt8(const data_size_t* data_indices, data_size_t start, data_size_t end,
                                        const score_t* ordered_gradients, hist_t* out) const = 0;
 

@@ -351,6 +351,8 @@ struct TrainingShareStates {
   }
   #endif  // USE_CUDA
 
+  std::vector<int>& used_dense_group_scratch() { return used_dense_group_scratch_; }
+
  private:
   std::vector<uint32_t> feature_hist_offsets_;
   #ifdef USE_CUDA
@@ -359,6 +361,7 @@ struct TrainingShareStates {
   int num_hist_total_bin_ = 0;
   std::unique_ptr<MultiValBinWrapper> multi_val_bin_wrapper_;
   std::vector<hist_t, Common::AlignmentAllocator<hist_t, kAlignedSize>> hist_buf_;
+  std::vector<int> used_dense_group_scratch_;
   int num_total_bin_ = 0;
 };
 
