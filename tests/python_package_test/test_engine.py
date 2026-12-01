@@ -6077,19 +6077,13 @@ def test_direct_dense_predict_parity():
     X_short_padded[:, :7] = X_short
     ref_short = bst.predict(X_short_padded)
     np.testing.assert_array_equal(bst.predict(X_short, predict_disable_shape_check=True), ref_short)
-    np.testing.assert_array_equal(
-        bst.predict(np.asfortranarray(X_short), predict_disable_shape_check=True), ref_short
-    )
-    np.testing.assert_array_equal(
-        bst.predict(X_short[:1], predict_disable_shape_check=True), ref_short[:1]
-    )
+    np.testing.assert_array_equal(bst.predict(np.asfortranarray(X_short), predict_disable_shape_check=True), ref_short)
+    np.testing.assert_array_equal(bst.predict(X_short[:1], predict_disable_shape_check=True), ref_short[:1])
 
     X_wide = np.hstack([X_edge, rng.normal(size=(32, 5))])
     ref_full = bst.predict(X_edge)
     np.testing.assert_array_equal(bst.predict(X_wide, predict_disable_shape_check=True), ref_full)
-    np.testing.assert_array_equal(
-        bst.predict(np.asfortranarray(X_wide), predict_disable_shape_check=True), ref_full
-    )
+    np.testing.assert_array_equal(bst.predict(np.asfortranarray(X_wide), predict_disable_shape_check=True), ref_full)
 
     # Negative ncol must fail cleanly even with predict_disable_shape_check=true
     out_len = ctypes.c_int64(0)
@@ -6159,7 +6153,14 @@ def test_flat_forest_predict_parity_and_invalidation():
             y_mc5,
         ),
         (
-            {"objective": "regression", "linear_tree": True, "num_leaves": 7, "verbose": -1, "num_threads": 2, "seed": 5},
+            {
+                "objective": "regression",
+                "linear_tree": True,
+                "num_leaves": 7,
+                "verbose": -1,
+                "num_threads": 2,
+                "seed": 5,
+            },
             X_train[:, 0],
         ),
     ]:
@@ -6339,9 +6340,7 @@ def test_treeshap_cache_invalidation_and_deep_tree():
     np.testing.assert_array_equal(bst_mut.predict(X_test, pred_contrib=True), c4)
 
     lgb.basic._safe_call(
-        lgb.basic._LIB.FLC_BoosterSetLeafValue(
-            bst_mut._handle, ctypes.c_int(0), ctypes.c_int(0), ctypes.c_double(5.5)
-        )
+        lgb.basic._LIB.FLC_BoosterSetLeafValue(bst_mut._handle, ctypes.c_int(0), ctypes.c_int(0), ctypes.c_double(5.5))
     )
     c_set = bst_mut.predict(X_test, pred_contrib=True)
     assert not np.array_equal(c_set, c4)
