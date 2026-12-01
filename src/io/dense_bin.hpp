@@ -777,6 +777,15 @@ class DenseBin : public Bin {
 
   const void* GetColWiseData(uint8_t* bit_type, bool* is_sparse, BinIterator** bin_iterator) const override;
 
+  const void* DenseData(uint8_t* bit_type) const override {
+    if (IS_4BIT) {
+      *bit_type = 4;
+    } else {
+      *bit_type = static_cast<uint8_t>(sizeof(VAL_T) * 8);
+    }
+    return data_.data();
+  }
+
  private:
 #ifdef USE_CUDA
   using DataAllocator = CHAllocator<VAL_T>;

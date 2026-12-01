@@ -541,6 +541,12 @@ class Bin {
   virtual const void* GetColWiseData(uint8_t* bit_type, bool* is_sparse, std::vector<BinIterator*>* bin_iterator, const int num_threads) const = 0;
 
   virtual const void* GetColWiseData(uint8_t* bit_type, bool* is_sparse, BinIterator** bin_iterator) const = 0;
+
+  /*!
+  * \brief Read-only access to raw contiguous storage for DenseBin (bit_type = 4, 8, 16, or 32).
+  *        Returns nullptr for non-dense (e.g. SparseBin) implementations.
+  */
+  virtual const void* DenseData(uint8_t* /*bit_type*/) const { return nullptr; }
 };
 
 
