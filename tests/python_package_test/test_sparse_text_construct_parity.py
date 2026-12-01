@@ -62,21 +62,59 @@ def _make_tricky_matrix(nrow: int = 1200, ncol: int = 24, dtype=np.float32, seed
 
 def _to_sparse_with_explicit_zeros(X: np.ndarray, fmt, indptr_dtype):
     mat = fmt(X)
-    # Inject explicit stored zeros in a few positions to verify zero-filtering parity.
+    mat.sort_indices()
+    # Explicitly retain stored zero entries (scipy sparse addition drops them)
+    # so zero-filtering parity reaches the C API directly.
+    indptr = list(mat.indptr.astype(np.int64))
+    indices = list(mat.indices.astype(np.int32))
+    data = list(mat.data)
     if fmt is sp.csr_matrix:
-        rows = np.array([0, 5, 19, 100], dtype=np.int32)
-        cols = np.array([1, 3, 2, 13], dtype=np.int32)
-        extra = sp.csr_matrix((np.zeros(len(rows), dtype=X.dtype), (rows, cols)), shape=X.shape)
-        mat = mat + extra
-        mat.sort_indices()
+        # Insert explicit 0.0 into a couple of rows that do not already store col 0.
+        new_indptr = [0]
+        new_indices = []
+        new_data = []
+        for r in range(X.shape[0]):
+            s, e = indptr[r], indptr[r + 1]
+            if r in (0, 5, 19, 100):
+                new_indices.append(0)
+                new_data.append(X.dtype.type(0.0))
+            new_indices.extend(indices[s:e])
+            new_data.extend(data[s:e])
+            new_indptr.append(len(new_indices))
+        out = sp.csr_matrix(
+            (
+                np.asarray(new_data, dtype=X.dtype),
+                np.asarray(new_indices, dtype=np.int32),
+                np.asarray(new_indptr, dtype=indptr_dtype),
+            ),
+            shape=X.shape,
+        )
     else:
-        rows = np.array([0, 5, 19, 100], dtype=np.int32)
-        cols = np.array([1, 3, 2, 13], dtype=np.int32)
-        extra = sp.csc_matrix((np.zeros(len(rows), dtype=X.dtype), (rows, cols)), shape=X.shape)
-        mat = mat + extra
-        mat.sort_indices()
-    mat.indptr = mat.indptr.astype(indptr_dtype)
-    return mat
+        # Insert explicit 0.0 into col 0 (which is empty in _make_tricky_matrix) at sorted rows.
+        new_indptr = [0]
+        new_indices = []
+        new_data = []
+        for c in range(X.shape[1]):
+            s, e = indptr[c], indptr[c + 1]
+            if c == 0:
+                for r in (0, 5, 19, 100):
+                    new_indices.append(r)
+                    new_data.append(X.dtype.type(0.0))
+            new_indices.extend(indices[s:e])
+            new_data.extend(data[s:e])
+            new_indptr.append(len(new_indices))
+        out = sp.csc_matrix(
+            (
+                np.asarray(new_data, dtype=X.dtype),
+                np.asarray(new_indices, dtype=np.int32),
+                np.asarray(new_indptr, dtype=indptr_dtype),
+            ),
+            shape=X.shape,
+        )
+    out.has_sorted_indices = True
+    out.has_canonical_format = True
+    assert (out.data == 0.0).sum() >= 4
+    return out
 
 
 @pytest.mark.parametrize("dtype", [np.float32, np.float64])

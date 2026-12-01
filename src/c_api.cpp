@@ -2909,17 +2909,18 @@ static void SampleCSRDirect(const void* indptr, const int32_t* indices, const vo
 
   // Two-pass parallel count + exact allocation + lock-free scatter across disjoint
   // contiguous sample-index chunks preserves the exact single-threaded sample order.
+  // Iterate over chunk indices (not omp_get_thread_num()) so every chunk is processed
+  // even when OpenMP supplies a smaller team (OMP_THREAD_LIMIT, OMP_DYNAMIC, nested team).
   const int32_t chunk = (sample_cnt + sample_threads - 1) / sample_threads;
   std::vector<size_t> counts(static_cast<size_t>(sample_threads) * static_cast<size_t>(num_cols), 0);
 
   OMP_INIT_EX();
-  #pragma omp parallel num_threads(sample_threads)
-  {
+  #pragma omp parallel for num_threads(sample_threads) schedule(static, 1)
+  for (int t = 0; t < sample_threads; ++t) {
     OMP_LOOP_EX_BEGIN();
-    const int tid = omp_get_thread_num();
-    const int32_t r_start = std::min<int32_t>(sample_cnt, tid * chunk);
+    const int32_t r_start = std::min<int32_t>(sample_cnt, t * chunk);
     const int32_t r_end = std::min<int32_t>(sample_cnt, r_start + chunk);
-    size_t* my_counts = counts.data() + static_cast<size_t>(tid) * static_cast<size_t>(num_cols);
+    size_t* my_counts = counts.data() + static_cast<size_t>(t) * static_cast<size_t>(num_cols);
     for (int32_t i = r_start; i < r_end; ++i) {
       const int32_t row = sample_indices[static_cast<size_t>(i)];
       const int64_t start = static_cast<int64_t>(indptr_ptr[row]);
@@ -2952,12 +2953,11 @@ static void SampleCSRDirect(const void* indptr, const int32_t* indices, const vo
     (*sample_idx)[static_cast<size_t>(col)].resize(sum);
   }
 
-  #pragma omp parallel num_threads(sample_threads)
-  {
-    const int tid = omp_get_thread_num();
-    const int32_t r_start = std::min<int32_t>(sample_cnt, tid * chunk);
+  #pragma omp parallel for num_threads(sample_threads) schedule(static, 1)
+  for (int t = 0; t < sample_threads; ++t) {
+    const int32_t r_start = std::min<int32_t>(sample_cnt, t * chunk);
     const int32_t r_end = std::min<int32_t>(sample_cnt, r_start + chunk);
-    size_t* my_offsets = counts.data() + static_cast<size_t>(tid) * static_cast<size_t>(num_cols);
+    size_t* my_offsets = counts.data() + static_cast<size_t>(t) * static_cast<size_t>(num_cols);
     for (int32_t i = r_start; i < r_end; ++i) {
       const int32_t row = sample_indices[static_cast<size_t>(i)];
       const int64_t start = static_cast<int64_t>(indptr_ptr[row]);
@@ -3063,7 +3063,9 @@ static void SampleCSCDirect(const void* col_ptr, const int32_t* indices, const v
     OMP_LOOP_EX_BEGIN();
     const int64_t start = static_cast<int64_t>(col_ptr_typed[i]);
     const int64_t end = static_cast<int64_t>(col_ptr_typed[i + 1]);
-    if (start >= end) {
+    // Match CSC_RowIterator::Get/NextNonZero: a negative stored row index terminates
+    // the column scan (since indices are strictly increasing, start holds the minimum).
+    if (start >= end || indices[start] < 0) {
       continue;
     }
     auto& vals = (*sample_values)[static_cast<size_t>(i)];
@@ -3225,10 +3227,8 @@ static void PushCSCDirect(Dataset* dataset, const void* col_ptr, const int32_t* 
     } else {
       const uint32_t zero_bin = handle.EncodeValue(0.0);
       uint32_t bins[kBlock];
-      int64_t k = start;
-      while (k < end && indices[k] < 0) {
-        ++k;
-      }
+      // Match CSC_RowIterator::Get: a negative stored row index terminates the column scan.
+      int64_t k = (start < end && indices[start] < 0) ? end : start;
       for (data_size_t r0 = 0; r0 < nrow; r0 += kBlock) {
         const data_size_t cnt = std::min<data_size_t>(kBlock, nrow - r0);
         const data_size_t r1 = r0 + cnt;

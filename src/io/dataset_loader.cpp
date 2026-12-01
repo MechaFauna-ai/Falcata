@@ -1427,8 +1427,10 @@ void DatasetLoader::ConstructBinMappersFromTextData(int rank, int num_machines,
       }
     }
   } else {
-    // Parse contiguous sample chunks in parallel into flat per-thread entry buffers,
-    // then scatter in thread order to preserve the exact deterministic sample ordering.
+    // Parse contiguous sample chunks in parallel into flat per-chunk entry buffers,
+    // then scatter in chunk order to preserve the exact deterministic sample ordering.
+    // Iterate over chunk indices (not omp_get_thread_num()) so every chunk is processed
+    // even when OpenMP supplies a smaller team (OMP_THREAD_LIMIT, OMP_DYNAMIC, nested team).
     struct SampleEntry {
       int32_t col;
       int32_t row;
@@ -1439,13 +1441,12 @@ void DatasetLoader::ConstructBinMappersFromTextData(int rank, int num_machines,
     std::vector<int> thread_max_cols(static_cast<size_t>(parse_threads), 0);
 
     OMP_INIT_EX();
-    #pragma omp parallel num_threads(parse_threads)
-    {
+    #pragma omp parallel for num_threads(parse_threads) schedule(static, 1)
+    for (int t = 0; t < parse_threads; ++t) {
       OMP_LOOP_EX_BEGIN();
-      const int tid = omp_get_thread_num();
-      const int start = std::min(sample_size, tid * chunk);
+      const int start = std::min(sample_size, t * chunk);
       const int end = std::min(sample_size, start + chunk);
-      auto& entries = thread_entries[static_cast<size_t>(tid)];
+      auto& entries = thread_entries[static_cast<size_t>(t)];
       int local_max_cols = 0;
       std::vector<std::pair<int, double>> oneline_features;
       double label = 0.0;
@@ -1464,7 +1465,7 @@ void DatasetLoader::ConstructBinMappersFromTextData(int rank, int num_machines,
           }
         }
       }
-      thread_max_cols[static_cast<size_t>(tid)] = local_max_cols;
+      thread_max_cols[static_cast<size_t>(t)] = local_max_cols;
       OMP_LOOP_EX_END();
     }
     OMP_THROW_EX();
@@ -1479,11 +1480,10 @@ void DatasetLoader::ConstructBinMappersFromTextData(int rank, int num_machines,
       const int64_t count_table_elems = static_cast<int64_t>(parse_threads) * static_cast<int64_t>(total_cols);
       if (count_table_elems <= 4LL * 1024 * 1024) {
         std::vector<size_t> counts(static_cast<size_t>(count_table_elems), 0);
-        #pragma omp parallel num_threads(parse_threads)
-        {
-          const int tid = omp_get_thread_num();
-          size_t* my_counts = counts.data() + static_cast<size_t>(tid) * static_cast<size_t>(total_cols);
-          for (const auto& e : thread_entries[static_cast<size_t>(tid)]) {
+        #pragma omp parallel for num_threads(parse_threads) schedule(static, 1)
+        for (int t = 0; t < parse_threads; ++t) {
+          size_t* my_counts = counts.data() + static_cast<size_t>(t) * static_cast<size_t>(total_cols);
+          for (const auto& e : thread_entries[static_cast<size_t>(t)]) {
             ++my_counts[e.col];
           }
         }
@@ -1499,11 +1499,10 @@ void DatasetLoader::ConstructBinMappersFromTextData(int rank, int num_machines,
           sample_values[static_cast<size_t>(col)].resize(sum);
           sample_indices[static_cast<size_t>(col)].resize(sum);
         }
-        #pragma omp parallel num_threads(parse_threads)
-        {
-          const int tid = omp_get_thread_num();
-          size_t* my_offsets = counts.data() + static_cast<size_t>(tid) * static_cast<size_t>(total_cols);
-          for (const auto& e : thread_entries[static_cast<size_t>(tid)]) {
+        #pragma omp parallel for num_threads(parse_threads) schedule(static, 1)
+        for (int t = 0; t < parse_threads; ++t) {
+          size_t* my_offsets = counts.data() + static_cast<size_t>(t) * static_cast<size_t>(total_cols);
+          for (const auto& e : thread_entries[static_cast<size_t>(t)]) {
             const size_t pos = my_offsets[e.col]++;
             sample_values[static_cast<size_t>(e.col)][pos] = e.val;
             sample_indices[static_cast<size_t>(e.col)][pos] = e.row;

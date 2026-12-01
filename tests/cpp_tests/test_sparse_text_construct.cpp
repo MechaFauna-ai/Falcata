@@ -452,4 +452,119 @@ TEST(SparseTextConstruct, TextLibSVMAndCSVDeterministicMultiThreadParity) {
     EXPECT_EQ(SaveBinaryBytes(csv_t1.h, std::string("csv_t1_") + two_round),
               SaveBinaryBytes(csv_t4.h, std::string("csv_t4_") + two_round));
   }
+
+  // Exercise text sampling under a reduced OpenMP team (nested parallel region)
+  // to verify every sample chunk is still processed deterministically.
+  {
+    const std::string p = "verbosity=-1 categorical_feature=1 max_bin=31 min_data_in_bin=1 "
+                          "bin_construct_sample_cnt=700 num_threads=4";
+    ScopedDatasetHandle top_level, nested;
+    ASSERT_EQ(FLC_DatasetCreateFromFile(libsvm_file.path.c_str(), p.c_str(), nullptr, &top_level.h), 0);
+    int nested_rc = -1;
+    #pragma omp parallel num_threads(1)
+    {
+      nested_rc = FLC_DatasetCreateFromFile(libsvm_file.path.c_str(), p.c_str(), nullptr, &nested.h);
+    }
+    ASSERT_EQ(nested_rc, 0);
+    EXPECT_EQ(SaveBinaryBytes(top_level.h, "svm_top_level"),
+              SaveBinaryBytes(nested.h, "svm_nested"));
+  }
+}
+
+TEST(SparseTextConstruct, PushOneRowRawPointerOverloadAndNestedCSRSampling) {
+  const auto m = BuildMixedSparseMatrix(1200, 32);
+  const std::string p = "verbosity=-1 categorical_feature=2 max_bin=63 min_data_in_bin=1 "
+                        "bin_construct_sample_cnt=600 zero_as_missing=true num_threads=4";
+  ScopedDatasetHandle top_level, nested;
+  ASSERT_EQ(FLC_DatasetCreateFromCSR(m.csr_indptr32.data(), C_API_DTYPE_INT32, m.csr_indices.data(),
+                                     m.csr_data32.data(), C_API_DTYPE_FLOAT32,
+                                     static_cast<int64_t>(m.csr_indptr32.size()),
+                                     static_cast<int64_t>(m.csr_data32.size()), m.ncol,
+                                     p.c_str(), nullptr, &top_level.h), 0);
+  int nested_rc = -1;
+  #pragma omp parallel num_threads(1)
+  {
+    nested_rc = FLC_DatasetCreateFromCSR(m.csr_indptr32.data(), C_API_DTYPE_INT32, m.csr_indices.data(),
+                                         m.csr_data32.data(), C_API_DTYPE_FLOAT32,
+                                         static_cast<int64_t>(m.csr_indptr32.size()),
+                                         static_cast<int64_t>(m.csr_data32.size()), m.ncol,
+                                         p.c_str(), nullptr, &nested.h);
+  }
+  ASSERT_EQ(nested_rc, 0);
+  EXPECT_EQ(SaveBinaryBytes(top_level.h, "csr_top_level"),
+            SaveBinaryBytes(nested.h, "csr_nested"));
+
+  // Verify raw-pointer PushOneRow(tid, row_idx, indices, values, len, &scratch) matches CreateValid+PushCSRRows.
+  const auto* ref = reinterpret_cast<const Falcata::Dataset*>(top_level.h);
+  std::unique_ptr<Falcata::Dataset> manual(new Falcata::Dataset(m.nrow));
+  manual->CreateValid(ref);
+  Falcata::Dataset::RowPushScratch scratch;
+  for (int32_t r = 0; r < m.nrow; ++r) {
+    const int32_t start = m.csr_indptr32[static_cast<size_t>(r)];
+    const int32_t end = m.csr_indptr32[static_cast<size_t>(r) + 1];
+    manual->PushOneRow(0, r, m.csr_indices.data() + start, m.csr_data32.data() + start,
+                       static_cast<int64_t>(end - start), &scratch);
+  }
+  manual->FinishLoad();
+  ExpectDatasetsEqual(ref, manual.get(), /*same_groups=*/false);
+}
+
+TEST(SparseTextConstruct, LargeRowCSCSamplingMergeAndLowerBoundParity) {
+  // nrow > kMaxRowLut (2 << 20) forces SampleCSCDirect into its lower_bound (very sparse col)
+  // and linear two-pointer merge (denser col) paths.
+  const int32_t nrow = (2 << 20) + 128;
+  const int32_t ncol = 3;
+  std::vector<int32_t> csc_col_ptr = {0};
+  std::vector<int32_t> csc_indices;
+  std::vector<float> csc_data;
+
+  // Col 0: 300 nonzeros (300 * 16 < 10000 -> lower_bound path)
+  for (int32_t k = 0; k < 300; ++k) {
+    csc_indices.push_back(k * 7000 + 13);
+    csc_data.push_back(static_cast<float>((k % 19) - 9) + 0.5f);
+  }
+  csc_col_ptr.push_back(static_cast<int32_t>(csc_indices.size()));
+
+  // Col 1: 4000 nonzeros (4000 * 16 >= 10000 -> two-pointer merge path)
+  for (int32_t k = 0; k < 4000; ++k) {
+    csc_indices.push_back(k * 520 + 7);
+    csc_data.push_back(static_cast<float>((k % 31) - 15) + 0.25f);
+  }
+  csc_col_ptr.push_back(static_cast<int32_t>(csc_indices.size()));
+
+  // Col 2: empty
+  csc_col_ptr.push_back(static_cast<int32_t>(csc_indices.size()));
+
+  // Build identical CSR representation for exact cross-format parity.
+  std::vector<int32_t> csr_indptr(static_cast<size_t>(nrow) + 1, 0);
+  for (int32_t r : csc_indices) {
+    ++csr_indptr[static_cast<size_t>(r) + 1];
+  }
+  for (int32_t r = 0; r < nrow; ++r) {
+    csr_indptr[static_cast<size_t>(r) + 1] += csr_indptr[static_cast<size_t>(r)];
+  }
+  std::vector<int32_t> csr_indices(csc_indices.size());
+  std::vector<float> csr_data(csc_data.size());
+  std::vector<int32_t> write_pos = csr_indptr;
+  for (int32_t c = 0; c < ncol; ++c) {
+    for (int32_t k = csc_col_ptr[static_cast<size_t>(c)]; k < csc_col_ptr[static_cast<size_t>(c) + 1]; ++k) {
+      const int32_t pos = write_pos[static_cast<size_t>(csc_indices[static_cast<size_t>(k)])]++;
+      csr_indices[static_cast<size_t>(pos)] = c;
+      csr_data[static_cast<size_t>(pos)] = csc_data[static_cast<size_t>(k)];
+    }
+  }
+
+  const char* params = "verbosity=-1 max_bin=31 min_data_in_bin=1 bin_construct_sample_cnt=10000 num_threads=4";
+  ScopedDatasetHandle h_csc, h_csr;
+  ASSERT_EQ(FLC_DatasetCreateFromCSC(csc_col_ptr.data(), C_API_DTYPE_INT32, csc_indices.data(),
+                                     csc_data.data(), C_API_DTYPE_FLOAT32,
+                                     static_cast<int64_t>(csc_col_ptr.size()),
+                                     static_cast<int64_t>(csc_data.size()), nrow,
+                                     params, nullptr, &h_csc.h), 0);
+  ASSERT_EQ(FLC_DatasetCreateFromCSR(csr_indptr.data(), C_API_DTYPE_INT32, csr_indices.data(),
+                                     csr_data.data(), C_API_DTYPE_FLOAT32,
+                                     static_cast<int64_t>(csr_indptr.size()),
+                                     static_cast<int64_t>(csr_data.size()), ncol,
+                                     params, nullptr, &h_csr.h), 0);
+  EXPECT_EQ(SaveBinaryBytes(h_csc.h, "large_csc"), SaveBinaryBytes(h_csr.h, "large_csr"));
 }
