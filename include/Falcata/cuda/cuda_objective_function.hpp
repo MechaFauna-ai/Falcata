@@ -103,7 +103,7 @@ class CUDAObjectiveInterface: public HOST_OBJECTIVE, public NCCLInfo {
     const data_size_t* data_start_in_leaf, const int num_leaves, double* leaf_value) const override {
     global_timer.Start("CUDAObjectiveInterface::LaunchRenewTreeOutputCUDAKernel");
     LaunchRenewTreeOutputCUDAKernel(score, data_indices_in_leaf, num_data_in_leaf, data_start_in_leaf, num_leaves, leaf_value);
-    SynchronizeCUDADevice(__FILE__, __LINE__);
+    CUDASUCCESS_OR_FATAL(cudaGetLastError());
     global_timer.Stop("CUDAObjectiveInterface::LaunchRenewTreeOutputCUDAKernel");
   }
 

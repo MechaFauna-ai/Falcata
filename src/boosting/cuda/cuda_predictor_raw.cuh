@@ -79,7 +79,7 @@ __global__ void PredictTileWsKernel(const DeviceForestView<TThr> forest, const D
   const int num_col = rows.num_col;
   const int x_stride = num_col | 1;
   const int64_t row0 = static_cast<int64_t>(blockIdx.x) * tile_rows;
-  if (STAGE) {
+  if constexpr (STAGE) {
     const int64_t total = static_cast<int64_t>(tile_rows) * num_col;
     const bool column_major = rows.row_stride == 1 && rows.col_stride != 1;
     for (int64_t i = threadIdx.x; i < total; i += blockDim.x) {
@@ -151,7 +151,7 @@ __global__ void PredictTileWsKernel(const DeviceForestView<TThr> forest, const D
           #pragma unroll
           for (int u = 0; u < ILP; ++u) {
             if (node[u] >= 0) {
-              if (STAGE) {
+              if constexpr (STAGE) {
                 const SharedRow<TIn> row{xs + static_cast<int64_t>(rr[u]) * x_stride, num_col};
                 node[u] = Step<TIn, TThr, HAS_CAT>(forest, row, node[u]);
               } else {
@@ -167,7 +167,7 @@ __global__ void PredictTileWsKernel(const DeviceForestView<TThr> forest, const D
           if (rr[u] >= 0) {
             const int tree = tree_begin + t0 + cc[u];
             double v;
-            if (STAGE) {
+            if constexpr (STAGE) {
               const SharedRow<TIn> row{xs + static_cast<int64_t>(rr[u]) * x_stride, num_col};
               v = LeafValue<TIn, TThr, HAS_LINEAR>(forest, row, tree, ~node[u]);
             } else {
@@ -246,7 +246,7 @@ __device__ __forceinline__ void StageVectorTileRows(const DeviceRows<TIn>& rows,
   }
 }
 
-template <typename TIn, typename TThr, bool HAS_CAT, int ILP, int STRIDE_TREES, bool FULL_WAVE, typename Row>
+template <typename TIn, typename TThr, bool HAS_CAT, bool FAST_NAN, int ILP, int STRIDE_TREES, bool FULL_WAVE, typename Row>
 __device__ __forceinline__ void WalkTileWave(const DeviceForestView<TThr>& forest, const Row& row, int tree_begin,
                                              int num_tree, int t0, int c0, bool row_valid, int32_t* row_leaves) {
   int node[ILP];
@@ -266,7 +266,7 @@ __device__ __forceinline__ void WalkTileWave(const DeviceForestView<TThr>& fores
     #pragma unroll
     for (int u = 0; u < ILP; ++u) {
       if (node[u] >= 0) {
-        node[u] = Step<TIn, TThr, HAS_CAT>(forest, row, node[u]);
+        node[u] = Step<TIn, TThr, HAS_CAT, FAST_NAN>(forest, row, node[u]);
         active |= (node[u] >= 0);
       }
     }
@@ -304,7 +304,7 @@ __device__ __forceinline__ double AccumulateLeaves1(const double* leaf_values, i
   return acc;
 }
 
-template <typename TIn, typename TThr, bool HAS_CAT, int ILP, typename Row>
+template <typename TIn, typename TThr, bool HAS_CAT, bool FAST_NAN, int ILP, typename Row>
 __device__ __forceinline__ void WalkSmallBatchWave(const DeviceForestView<TThr>& forest, const Row& row,
                                                    int tree_begin, int num_tree, int t0, int bdim, int tid,
                                                    int32_t* s_leaves) {
@@ -325,7 +325,7 @@ __device__ __forceinline__ void WalkSmallBatchWave(const DeviceForestView<TThr>&
     #pragma unroll
     for (int u = 0; u < ILP; ++u) {
       if (node[u] >= 0) {
-        node[u] = Step<TIn, TThr, HAS_CAT>(forest, row, node[u]);
+        node[u] = Step<TIn, TThr, HAS_CAT, FAST_NAN>(forest, row, node[u]);
         active |= (node[u] >= 0);
       }
     }
@@ -339,7 +339,7 @@ __device__ __forceinline__ void WalkSmallBatchWave(const DeviceForestView<TThr>&
   }
 }
 
-template <typename TIn, typename TThr, bool HAS_CAT, bool STAGE>
+template <typename TIn, typename TThr, bool HAS_CAT, bool FAST_NAN, bool STAGE>
 __global__ void PredictVectorTile16Kernel(const DeviceForestView<TThr> forest, const DeviceRows<TIn> rows,
                                           int tree_begin, int num_tree, int num_output, int stage_cols, double* out) {
   constexpr int kTileRows = 16;
@@ -385,10 +385,10 @@ __global__ void PredictVectorTile16Kernel(const DeviceForestView<TThr> forest, c
 
   for (int t0 = 0; t0 < num_tree; t0 += kTileTrees) {
     if (t0 + kTileTrees <= num_tree) {
-      WalkTileWave<TIn, TThr, HAS_CAT, kIlp, 16, true>(forest, row, tree_begin, num_tree, t0, walk_c0, walk_valid,
+      WalkTileWave<TIn, TThr, HAS_CAT, FAST_NAN, kIlp, 16, true>(forest, row, tree_begin, num_tree, t0, walk_c0, walk_valid,
                                                        walk_leaves);
     } else {
-      WalkTileWave<TIn, TThr, HAS_CAT, kIlp, 16, false>(forest, row, tree_begin, num_tree, t0, walk_c0, walk_valid,
+      WalkTileWave<TIn, TThr, HAS_CAT, FAST_NAN, kIlp, 16, false>(forest, row, tree_begin, num_tree, t0, walk_c0, walk_valid,
                                                         walk_leaves);
     }
     __syncthreads();
@@ -405,7 +405,7 @@ __global__ void PredictVectorTile16Kernel(const DeviceForestView<TThr> forest, c
   }
 }
 
-template <typename TIn, typename TThr, bool HAS_CAT, bool STAGE, int PER_LANE>
+template <typename TIn, typename TThr, bool HAS_CAT, bool FAST_NAN, bool STAGE, int PER_LANE>
 __global__ void PredictVectorTile8Kernel(const DeviceForestView<TThr> forest, const DeviceRows<TIn> rows,
                                          int tree_begin, int num_tree, int num_output, int stage_cols, double* out) {
   static_assert(PER_LANE >= 0, "PER_LANE must be non-negative");
@@ -451,10 +451,10 @@ __global__ void PredictVectorTile8Kernel(const DeviceForestView<TThr> forest, co
   if constexpr (PER_LANE == 0) {
     for (int t0 = 0; t0 < num_tree; t0 += kTileTrees) {
       if (t0 + kTileTrees <= num_tree) {
-        WalkTileWave<TIn, TThr, HAS_CAT, kIlp, 32, true>(forest, row, tree_begin, num_tree, t0, walk_c0, walk_valid,
+        WalkTileWave<TIn, TThr, HAS_CAT, FAST_NAN, kIlp, 32, true>(forest, row, tree_begin, num_tree, t0, walk_c0, walk_valid,
                                                          walk_leaves);
       } else {
-        WalkTileWave<TIn, TThr, HAS_CAT, kIlp, 32, false>(forest, row, tree_begin, num_tree, t0, walk_c0, walk_valid,
+        WalkTileWave<TIn, TThr, HAS_CAT, FAST_NAN, kIlp, 32, false>(forest, row, tree_begin, num_tree, t0, walk_c0, walk_valid,
                                                           walk_leaves);
       }
       __syncthreads();
@@ -478,10 +478,10 @@ __global__ void PredictVectorTile8Kernel(const DeviceForestView<TThr> forest, co
     }
     for (int t0 = 0; t0 < num_tree; t0 += kTileTrees) {
       if (t0 + kTileTrees <= num_tree) {
-        WalkTileWave<TIn, TThr, HAS_CAT, kIlp, 32, true>(forest, row, tree_begin, num_tree, t0, walk_c0, walk_valid,
+        WalkTileWave<TIn, TThr, HAS_CAT, FAST_NAN, kIlp, 32, true>(forest, row, tree_begin, num_tree, t0, walk_c0, walk_valid,
                                                          walk_leaves);
       } else {
-        WalkTileWave<TIn, TThr, HAS_CAT, kIlp, 32, false>(forest, row, tree_begin, num_tree, t0, walk_c0, walk_valid,
+        WalkTileWave<TIn, TThr, HAS_CAT, FAST_NAN, kIlp, 32, false>(forest, row, tree_begin, num_tree, t0, walk_c0, walk_valid,
                                                           walk_leaves);
       }
       __syncthreads();
@@ -550,7 +550,7 @@ __global__ void PredictVectorTile8Kernel(const DeviceForestView<TThr> forest, co
   }
 }
 
-template <typename TIn, typename TThr, bool HAS_CAT, bool STAGE>
+template <typename TIn, typename TThr, bool HAS_CAT, bool FAST_NAN, bool STAGE>
 __global__ void PredictVectorSmallBatchKernel(const DeviceForestView<TThr> forest, const DeviceRows<TIn> rows,
                                               int tree_begin, int num_tree, int num_output, int stage_cols,
                                               double* out) {
@@ -593,7 +593,7 @@ __global__ void PredictVectorSmallBatchKernel(const DeviceForestView<TThr> fores
   if (num_output <= bdim) {
     double acc = 0.0;
     for (int t0 = 0; t0 < num_tree; t0 += wave_trees) {
-      WalkSmallBatchWave<TIn, TThr, HAS_CAT, kSmallIlp>(forest, row, tree_begin, num_tree, t0, bdim, tid, s_leaves);
+      WalkSmallBatchWave<TIn, TThr, HAS_CAT, FAST_NAN, kSmallIlp>(forest, row, tree_begin, num_tree, t0, bdim, tid, s_leaves);
       __syncthreads();
       if (tid < num_output) {
         const int count = min(wave_trees, num_tree - t0);
@@ -608,7 +608,7 @@ __global__ void PredictVectorSmallBatchKernel(const DeviceForestView<TThr> fores
     }
   } else {
     for (int t0 = 0; t0 < num_tree; t0 += wave_trees) {
-      WalkSmallBatchWave<TIn, TThr, HAS_CAT, kSmallIlp>(forest, row, tree_begin, num_tree, t0, bdim, tid, s_leaves);
+      WalkSmallBatchWave<TIn, TThr, HAS_CAT, FAST_NAN, kSmallIlp>(forest, row, tree_begin, num_tree, t0, bdim, tid, s_leaves);
       __syncthreads();
       const int count = min(wave_trees, num_tree - t0);
       for (int k = tid; k < num_output; k += bdim) {
@@ -622,7 +622,7 @@ __global__ void PredictVectorSmallBatchKernel(const DeviceForestView<TThr> fores
   }
 }
 
-template <typename TIn, typename TThr, bool HAS_CAT, int PER_LANE>
+template <typename TIn, typename TThr, bool HAS_CAT, bool FAST_NAN, int PER_LANE>
 static void LaunchVectorTile8(const DeviceForestView<TThr>& forest, const DeviceRows<TIn>& rows, int tree_begin,
                               int num_tree, int num_output, int stage_cols, size_t max_shared, double* out,
                               cudaStream_t stream) {
@@ -635,15 +635,15 @@ static void LaunchVectorTile8(const DeviceForestView<TThr>& forest, const Device
   const size_t smem_bytes = kLeavesBytes + (stage ? row_smem : 0);
   const dim3 grid(Blocks(rows.num_row, kTileRows));
   if (stage) {
-    PredictVectorTile8Kernel<TIn, TThr, HAS_CAT, true, PER_LANE><<<grid, 256, smem_bytes, stream>>>(
+    PredictVectorTile8Kernel<TIn, TThr, HAS_CAT, FAST_NAN, true, PER_LANE><<<grid, 256, smem_bytes, stream>>>(
         forest, rows, tree_begin, num_tree, num_output, stage_cols, out);
   } else {
-    PredictVectorTile8Kernel<TIn, TThr, HAS_CAT, false, PER_LANE><<<grid, 256, smem_bytes, stream>>>(
+    PredictVectorTile8Kernel<TIn, TThr, HAS_CAT, FAST_NAN, false, PER_LANE><<<grid, 256, smem_bytes, stream>>>(
         forest, rows, tree_begin, num_tree, num_output, stage_cols, out);
   }
 }
 
-template <typename TIn, typename TThr, bool HAS_CAT>
+template <typename TIn, typename TThr, bool HAS_CAT, bool FAST_NAN>
 static void LaunchPredictVector(const DeviceForestView<TThr>& forest, const DeviceRows<TIn>& rows, int tree_begin,
                                 int num_tree, int num_output, int sms, size_t max_shared, double* out,
                                 cudaStream_t stream) {
@@ -664,10 +664,10 @@ static void LaunchPredictVector(const DeviceForestView<TThr>& forest, const Devi
     const size_t smem_bytes = leaves_bytes + (stage ? static_cast<size_t>(stage_cols) * sizeof(TIn) : 0);
     const dim3 grid(static_cast<unsigned int>(rows.num_row));
     if (stage) {
-      PredictVectorSmallBatchKernel<TIn, TThr, HAS_CAT, true><<<grid, block_threads, smem_bytes, stream>>>(
+      PredictVectorSmallBatchKernel<TIn, TThr, HAS_CAT, FAST_NAN, true><<<grid, block_threads, smem_bytes, stream>>>(
           forest, rows, tree_begin, num_tree, num_output, stage_cols, out);
     } else {
-      PredictVectorSmallBatchKernel<TIn, TThr, HAS_CAT, false><<<grid, block_threads, smem_bytes, stream>>>(
+      PredictVectorSmallBatchKernel<TIn, TThr, HAS_CAT, FAST_NAN, false><<<grid, block_threads, smem_bytes, stream>>>(
           forest, rows, tree_begin, num_tree, num_output, stage_cols, out);
     }
     return;
@@ -682,28 +682,28 @@ static void LaunchPredictVector(const DeviceForestView<TThr>& forest, const Devi
     const size_t smem_bytes = kLeavesBytes + (stage ? row_smem : 0);
     const dim3 grid(Blocks(rows.num_row, kTileRows));
     if (stage) {
-      PredictVectorTile16Kernel<TIn, TThr, HAS_CAT, true><<<grid, 256, smem_bytes, stream>>>(
+      PredictVectorTile16Kernel<TIn, TThr, HAS_CAT, FAST_NAN, true><<<grid, 256, smem_bytes, stream>>>(
           forest, rows, tree_begin, num_tree, num_output, stage_cols, out);
     } else {
-      PredictVectorTile16Kernel<TIn, TThr, HAS_CAT, false><<<grid, 256, smem_bytes, stream>>>(
+      PredictVectorTile16Kernel<TIn, TThr, HAS_CAT, FAST_NAN, false><<<grid, 256, smem_bytes, stream>>>(
           forest, rows, tree_begin, num_tree, num_output, stage_cols, out);
     }
     return;
   }
   if (num_output <= 32) {
-    LaunchVectorTile8<TIn, TThr, HAS_CAT, 1>(forest, rows, tree_begin, num_tree, num_output, stage_cols, dev_shared,
+    LaunchVectorTile8<TIn, TThr, HAS_CAT, FAST_NAN, 1>(forest, rows, tree_begin, num_tree, num_output, stage_cols, dev_shared,
                                              out, stream);
   } else if (num_output <= 64) {
-    LaunchVectorTile8<TIn, TThr, HAS_CAT, 2>(forest, rows, tree_begin, num_tree, num_output, stage_cols, dev_shared,
+    LaunchVectorTile8<TIn, TThr, HAS_CAT, FAST_NAN, 2>(forest, rows, tree_begin, num_tree, num_output, stage_cols, dev_shared,
                                              out, stream);
   } else if (num_output <= 128) {
-    LaunchVectorTile8<TIn, TThr, HAS_CAT, 4>(forest, rows, tree_begin, num_tree, num_output, stage_cols, dev_shared,
+    LaunchVectorTile8<TIn, TThr, HAS_CAT, FAST_NAN, 4>(forest, rows, tree_begin, num_tree, num_output, stage_cols, dev_shared,
                                              out, stream);
   } else if (num_output <= 256) {
-    LaunchVectorTile8<TIn, TThr, HAS_CAT, 8>(forest, rows, tree_begin, num_tree, num_output, stage_cols, dev_shared,
+    LaunchVectorTile8<TIn, TThr, HAS_CAT, FAST_NAN, 8>(forest, rows, tree_begin, num_tree, num_output, stage_cols, dev_shared,
                                              out, stream);
   } else {
-    LaunchVectorTile8<TIn, TThr, HAS_CAT, 0>(forest, rows, tree_begin, num_tree, num_output, stage_cols, dev_shared,
+    LaunchVectorTile8<TIn, TThr, HAS_CAT, FAST_NAN, 0>(forest, rows, tree_begin, num_tree, num_output, stage_cols, dev_shared,
                                              out, stream);
   }
 }
@@ -790,10 +790,21 @@ void LaunchPredictVectorKernel(const DeviceForestView<TThr>& forest, const Devic
     return;
   }
   if (forest.has_categorical) {
-    LaunchPredictVector<TIn, TThr, true>(forest, rows, tree_begin, num_tree, num_output, sms, max_shared, out, stream);
+    if (forest.fast_nan_missing) {
+      LaunchPredictVector<TIn, TThr, true, true>(forest, rows, tree_begin, num_tree, num_output, sms, max_shared, out,
+                                                 stream);
+    } else {
+      LaunchPredictVector<TIn, TThr, true, false>(forest, rows, tree_begin, num_tree, num_output, sms, max_shared, out,
+                                                  stream);
+    }
   } else {
-    LaunchPredictVector<TIn, TThr, false>(forest, rows, tree_begin, num_tree, num_output, sms, max_shared, out,
-                                          stream);
+    if (forest.fast_nan_missing) {
+      LaunchPredictVector<TIn, TThr, false, true>(forest, rows, tree_begin, num_tree, num_output, sms, max_shared,
+                                                  out, stream);
+    } else {
+      LaunchPredictVector<TIn, TThr, false, false>(forest, rows, tree_begin, num_tree, num_output, sms, max_shared,
+                                                   out, stream);
+    }
   }
   CUDASUCCESS_OR_FATAL(cudaGetLastError());
 }

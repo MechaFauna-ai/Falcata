@@ -19,6 +19,11 @@ void LaunchPairwiseCombineKernel(const double* partials, int64_t cells, int num_
 
 namespace cuda_predictor_detail {
 
+template <typename TIn, typename TThr, bool HAS_CAT>
+void LaunchPredictPairwiseByCat(const DeviceForestView<TThr>& forest, const DeviceRows<TIn>& rows, int tree_begin,
+                                int num_iteration, int num_tree_per_iteration, const PairwisePlan& plan, double* out,
+                                double* partials, cudaStream_t stream);
+
 constexpr int kRowBlockSize = 256;
 constexpr int kCombineBlockSize = 128;
 constexpr int kMissingZero = 1;   // MissingType::Zero
@@ -43,7 +48,11 @@ __device__ __forceinline__ uint32_t ThresholdBits(double t) { return static_cast
 // sees every other value as 0
 __device__ __forceinline__ float SnapZero(float x) { return fabsf(x) <= 1e-35f ? 0.0f : x; }
 __device__ __forceinline__ double SnapZero(double x) {
-  return fabs(x) <= static_cast<double>(1e-35f) ? 0.0 : x;
+  // Exact IEEE-754 integer check avoids 1/64-rate FP64 DSETP on consumer GPUs:
+  // NaN has |bits| > 0x7ff0000000000000ULL so it never snaps to 0.0.
+  const uint64_t zero_bits = static_cast<uint64_t>(__double_as_longlong(static_cast<double>(1e-35f)));
+  const uint64_t ax = static_cast<uint64_t>(__double_as_longlong(x)) & 0x7fffffffffffffffULL;
+  return ax <= zero_bits ? 0.0 : x;
 }
 
 /*! \brief reads features of one row from global memory */
@@ -79,6 +88,38 @@ struct SharedRow {
   }
 };
 
+static_assert(sizeof(PackedNode<float>) == 16 && alignof(PackedNode<float>) == 16,
+              "PackedNode<float> must be 16 bytes and 16-byte aligned");
+static_assert(offsetof(PackedNode<float>, threshold) == 0 && offsetof(PackedNode<float>, feature_flags) == 4 &&
+                  offsetof(PackedNode<float>, left) == 8 && offsetof(PackedNode<float>, right) == 12,
+              "PackedNode<float> layout mismatch");
+static_assert(sizeof(PackedNode<double>) == 24 && alignof(PackedNode<double>) == 8,
+              "PackedNode<double> must be 24 bytes and 8-byte aligned");
+static_assert(offsetof(PackedNode<double>, threshold) == 0 && offsetof(PackedNode<double>, feature_flags) == 8 &&
+                  offsetof(PackedNode<double>, left) == 12 && offsetof(PackedNode<double>, right) == 16,
+              "PackedNode<double> layout mismatch");
+
+__device__ __forceinline__ PackedNode<float> LoadPackedNode(const PackedNode<float>* nodes, int idx) {
+  const uint4 u = __ldg(reinterpret_cast<const uint4*>(nodes + idx));
+  PackedNode<float> n;
+  n.threshold = __uint_as_float(u.x);
+  n.feature_flags = u.y;
+  n.left = static_cast<int32_t>(u.z);
+  n.right = static_cast<int32_t>(u.w);
+  return n;
+}
+
+__device__ __forceinline__ PackedNode<double> LoadPackedNode(const PackedNode<double>* nodes, int idx) {
+  const PackedNode<double>* p = nodes + idx;
+  PackedNode<double> n;
+  n.threshold = __ldg(&p->threshold);
+  const uint2 fl = __ldg(reinterpret_cast<const uint2*>(&p->feature_flags));
+  n.feature_flags = fl.x;
+  n.left = static_cast<int32_t>(fl.y);
+  n.right = __ldg(&p->right);
+  return n;
+}
+
 // Tree::CategoricalDecision on the double value
 template <typename TThr>
 __device__ __forceinline__ int CategoricalNext(const PackedNode<TThr>& node, double v,
@@ -91,70 +132,85 @@ __device__ __forceinline__ int CategoricalNext(const PackedNode<TThr>& node, dou
     return node.right;
   }
   const uint32_t range = ThresholdBits(node.threshold);
-  const int64_t word_begin = forest.cat_range[2 * static_cast<int64_t>(range)];
-  const int64_t word_count = forest.cat_range[2 * static_cast<int64_t>(range) + 1];
-  const int64_t word = iv / 32;
-  if (word < word_count && ((forest.cat_words[word_begin + word] >> (iv % 32)) & 1u)) {
+  const int64_t word_begin = __ldg(forest.cat_range + 2 * static_cast<int64_t>(range));
+  const int64_t word_count = __ldg(forest.cat_range + 2 * static_cast<int64_t>(range) + 1);
+  const uint32_t uiv = static_cast<uint32_t>(iv);
+  const int64_t word = static_cast<int64_t>(uiv >> 5);
+  if (word < word_count && ((__ldg(forest.cat_words + word_begin + word) >> (uiv & 31u)) & 1u)) {
     return node.left;
   }
   return node.right;
 }
 
-__device__ __forceinline__ PackedNode<float> LoadNode(const PackedNode<float>* nodes, int idx) {
-  static_assert(sizeof(PackedNode<float>) == 16, "PackedNode<float> must be 16 bytes");
-  static_assert(alignof(PackedNode<float>) == 16, "PackedNode<float> must be 16-byte aligned");
-  static_assert(offsetof(PackedNode<float>, threshold) == 0, "threshold offset");
-  static_assert(offsetof(PackedNode<float>, feature_flags) == 4, "feature_flags offset");
-  static_assert(offsetof(PackedNode<float>, left) == 8, "left offset");
-  static_assert(offsetof(PackedNode<float>, right) == 12, "right offset");
-  const uint4 u = __ldg(reinterpret_cast<const uint4*>(nodes + idx));
-  PackedNode<float> n;
-  n.threshold = __uint_as_float(u.x);
-  n.feature_flags = u.y;
-  n.left = static_cast<int32_t>(u.z);
-  n.right = static_cast<int32_t>(u.w);
-  return n;
-}
-
-__device__ __forceinline__ PackedNode<double> LoadNode(const PackedNode<double>* nodes, int idx) {
-  const PackedNode<double>* p = nodes + idx;
-  PackedNode<double> n;
-  n.threshold = __ldg(&p->threshold);
-  n.feature_flags = __ldg(&p->feature_flags);
-  n.left = __ldg(&p->left);
-  n.right = __ldg(&p->right);
-  return n;
+// Maps any non-NaN IEEE-754 double bit pattern u (with a = u & 0x7fffffffffffffffULL) to an order-preserving
+// int64_t where both +0.0 and -0.0 map to 0. Avoids 1/64-rate FP64 DSETP instructions on consumer GPUs.
+__device__ __forceinline__ int64_t DoubleBitsToOrderedInt64(uint64_t u, uint64_t a) {
+  const uint64_t sign_mask = 0ULL - (u >> 63);
+  return static_cast<int64_t>((a ^ sign_mask) - sign_mask);
 }
 
 // Tree::NumericalDecision; x is already zero-snapped, so IsZero(x) is x == 0
-template <typename TIn, typename TThr>
-__device__ __forceinline__ int NumericalNext(const PackedNode<TThr>& node, TIn x, bool fast_nan = false) {
+template <typename TIn, typename TThr, bool FAST_NAN = false>
+__device__ __forceinline__ int NumericalNext(const PackedNode<TThr>& node, TIn x) {
   const uint32_t ff = node.feature_flags;
-  if (fast_nan) {
-    // MissingType::NaN with non-NaN threshold: IEEE unordered/ordered compare handles NaN in one instruction
-    const bool left = (ff & kNodeDefaultLeft) ? !(x > node.threshold) : (x <= node.threshold);
-    return left ? node.left : node.right;
-  }
-  const int missing = static_cast<int>((ff >> kNodeMissingShift) & 3u);
-  if (isnan(x)) {
-    if (missing == kMissingNaN || missing == kMissingZero) {
+  if constexpr (sizeof(TIn) == 8 && sizeof(TThr) == 8) {
+    constexpr uint64_t kAbsMask = 0x7fffffffffffffffULL;
+    constexpr uint64_t kInfBits = 0x7ff0000000000000ULL;
+    uint64_t ux = static_cast<uint64_t>(__double_as_longlong(x));
+    uint64_t ax = ux & kAbsMask;
+    if (FAST_NAN) {
+      if (ax > kInfBits) {
+        return (ff & kNodeDefaultLeft) ? node.left : node.right;
+      }
+      const uint64_t ut = static_cast<uint64_t>(__double_as_longlong(node.threshold));
+      const uint64_t at = ut & kAbsMask;
+      return DoubleBitsToOrderedInt64(ux, ax) <= DoubleBitsToOrderedInt64(ut, at) ? node.left : node.right;
+    }
+    const int missing = static_cast<int>((ff >> kNodeMissingShift) & 3u);
+    if (ax > kInfBits) {
+      if (missing == kMissingNaN || missing == kMissingZero) {
+        return (ff & kNodeDefaultLeft) ? node.left : node.right;
+      }
+      ux = 0ULL;
+      ax = 0ULL;
+    } else if (missing == kMissingZero && ax == 0ULL) {
       return (ff & kNodeDefaultLeft) ? node.left : node.right;
     }
-    x = TIn(0);
-  } else if (missing == kMissingZero && x == TIn(0)) {
-    return (ff & kNodeDefaultLeft) ? node.left : node.right;
+    const uint64_t ut = static_cast<uint64_t>(__double_as_longlong(node.threshold));
+    const uint64_t at = ut & kAbsMask;
+    if (at > kInfBits) {
+      return node.right;
+    }
+    return DoubleBitsToOrderedInt64(ux, ax) <= DoubleBitsToOrderedInt64(ut, at) ? node.left : node.right;
+  } else {
+    if (FAST_NAN) {
+      // MissingType::NaN with non-NaN threshold: IEEE ordered/unordered compare handles NaN in one instruction
+      const bool go_left = (ff & kNodeDefaultLeft) ? !(x > node.threshold) : (x <= node.threshold);
+      return go_left ? node.left : node.right;
+    }
+    const int missing = static_cast<int>((ff >> kNodeMissingShift) & 3u);
+    if (isnan(x)) {
+      if (missing == kMissingNaN || missing == kMissingZero) {
+        return (ff & kNodeDefaultLeft) ? node.left : node.right;
+      }
+      x = TIn(0);
+    } else if (missing == kMissingZero && x == TIn(0)) {
+      return (ff & kNodeDefaultLeft) ? node.left : node.right;
+    }
+    return x <= node.threshold ? node.left : node.right;
   }
-  return x <= node.threshold ? node.left : node.right;
 }
 
-template <typename TIn, typename TThr, bool HAS_CAT, typename Row>
+template <typename TIn, typename TThr, bool HAS_CAT, bool FAST_NAN = false, typename Row>
 __device__ __forceinline__ int Step(const DeviceForestView<TThr>& forest, const Row& row, int node) {
-  const PackedNode<TThr> n = LoadNode(forest.nodes, node);
+  const PackedNode<TThr> n = LoadPackedNode(forest.nodes, node);
   const TIn x = row(n.feature_flags & kNodeFeatureMask);
-  if (HAS_CAT && (n.feature_flags & kNodeCategorical)) {
-    return CategoricalNext(n, static_cast<double>(x), forest);
+  if constexpr (HAS_CAT) {
+    if (n.feature_flags & kNodeCategorical) {
+      return CategoricalNext(n, static_cast<double>(x), forest);
+    }
   }
-  return NumericalNext<TIn, TThr>(n, x, forest.fast_nan_missing);
+  return NumericalNext<TIn, TThr, FAST_NAN>(n, x);
 }
 
 /*! \brief the global leaf the row reaches in a tree */
@@ -184,8 +240,10 @@ __device__ __forceinline__ double LinearLeafValue(const DeviceForestView<TThr>& 
 
 template <typename TIn, typename TThr, bool HAS_LINEAR, typename Row>
 __device__ __forceinline__ double LeafValue(const DeviceForestView<TThr>& forest, const Row& row, int tree, int leaf) {
-  if (HAS_LINEAR && forest.tree_is_linear[tree]) {
-    return LinearLeafValue<TIn, TThr>(forest, row, leaf);
+  if constexpr (HAS_LINEAR) {
+    if (forest.tree_is_linear[tree]) {
+      return LinearLeafValue<TIn, TThr>(forest, row, leaf);
+    }
   }
   return forest.leaf_values[leaf];
 }
