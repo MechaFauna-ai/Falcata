@@ -1346,6 +1346,7 @@ if(BUILD_CPP_TEST)
         tests/cpp_tests/test_cuda_block_count.cpp
         tests/cpp_tests/test_cuda_round_int.cu
         tests/cpp_tests/test_cuda_tree_from_host.cpp
+        tests/cpp_tests/test_cuda_tree_score_node_table.cpp
         tests/cpp_tests/test_cuda_vector_capacity.cpp
         tests/cpp_tests/test_cuda_hist_slab_size.cpp
         tests/cpp_tests/test_cuda_learner_destructors.cpp

@@ -675,13 +675,15 @@ struct FalcataPlan {
   // the compiler batch the loads past the stores). Splits of more than 6143 chunks keep the original kernel. The same
   // integer prefix sums and child leaf metadata: bit-identical.
   bool aggregate_load_first = true;  // key: aggregate_load_first
-  // out-of-bag score pass of a tree whose device structure was freed by ToHost (bagging; DART re-scoring): every
-  // internal node's routing values (column, bin range and offset, most-frequent bin, missing bin, threshold, children,
-  // default direction) packed on the host into one record per node and uploaded with one copy into a buffer the
-  // dataset keeps, instead of five per-array allocations, copies and frees per pass; the traversal reads one record
-  // per level instead of chasing split feature -> column -> per-feature tables. Scalar-leaf trees without
-  // categorical splits, on the per-column view or the tree's packed view. The same bins, the same branch rule, the same leaf value added:
-  // bit-identical.
+  // validation and out-of-bag score pass of a tree whose device structure was freed by ToHost (validation sets,
+  // bagging OOB, DART re-scoring, linear-tree leaf routing): every internal node's pre-resolved device column pointer,
+  // bit width/stride/shift, bin range and offset, most-frequent bin, missing bin or categorical bitset (inlined for
+  // <=64 inner bins, packed externally right after the node table for >64 inner bins), threshold, and children are
+  // packed on the host into one 48-byte record per node and uploaded with a single async copy from a persistent 4-slot
+  // pinned staging ring into reusable device scratch on CUDAColumnData, instead of 5-7 per-array allocations,
+  // synchronous copies, and frees per pass. Supports numerical, categorical, scalar-leaf, and vector-leaf trees on both
+  // the per-column view and the tree's packed OOB view. The same bins, the same branch rule, and the same leaf value(s)
+  // added: bit-identical.
   bool oob_node_table = true;  // key: oob_node_table
   // bagged training on the 4-bit compact view: the tiled fill runs its fused variant although the root (the bag) is
   // not every row, only for the pair-joint code view it writes (pair_code5, pair_code_wide), and only for trees whose
