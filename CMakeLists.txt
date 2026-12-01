@@ -1242,6 +1242,7 @@ if(BUILD_CPP_TEST)
       tests/cpp_tests/test_if_else_linear_tree.cpp
       tests/cpp_tests/test_init_score_layout.cpp
       tests/cpp_tests/test_int_histogram.cpp
+      tests/cpp_tests/test_lambdarank_ndcg_bit_parity.cpp
       tests/cpp_tests/test_leaf_splits.cpp
       tests/cpp_tests/test_linear_prediction_extra_coefficients.cpp
       tests/cpp_tests/test_linkers.cpp
