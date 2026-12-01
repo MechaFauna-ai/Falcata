@@ -384,7 +384,7 @@ size_t TileWsSharedBytes(const PredictPlan& plan, int num_col, size_t input_elem
   size_t bytes = static_cast<size_t>(plan.tile_rows) * (2 * (plan.tile_trees + 1) + num_tree_per_iteration) *
                  sizeof(double);
   if (plan.stage_rows) {
-    bytes += static_cast<size_t>(plan.tile_rows) * (num_col | 1) * input_elem;
+    bytes += static_cast<size_t>(plan.tile_rows) * (std::max(num_col, plan.stage_cols) | 1) * input_elem;
   }
   return bytes;
 }

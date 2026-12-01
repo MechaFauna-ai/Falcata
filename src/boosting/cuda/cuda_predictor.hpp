@@ -60,7 +60,7 @@ struct PackedNode {
 };
 
 /*!
- * \brief The compact layout the default mode walks (when the model fits it): each tree is a run of slots in
+ * \brief The compact layout raw-score modes walk (when the model fits it): each tree is a run of slots in
  *        breadth-first order (its top levels share the first cache lines), a node's two children in adjacent slots
  *        `offset` slots on (left, then right); a leaf's slot holds its value (a double), so a walk ends with the load
  *        that reaches the leaf. A slot is 8 bytes for float thresholds
@@ -151,8 +151,10 @@ struct PredictPlan {
   enum Kernel { kRow, kTileWs } kernel = kTileWs;
   int ilp = 2;
   int tile_rows = 8;
-  int tile_trees = 64;
+  int tile_trees = 56;
   bool stage_rows = true;   // rows in shared memory (else read from global memory)
+  bool compact = false;     // walk the compact layout when the model has it
+  int stage_cols = 0;       // a staged row covers max(input columns, stage_cols): the model's features
   int block_threads = 256;  // warp 0 sums, the others walk trees
 };
 

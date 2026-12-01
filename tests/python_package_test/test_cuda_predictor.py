@@ -12,6 +12,7 @@ Every comparison below is exact unless it says otherwise.
 
 import itertools
 import json
+import os
 import subprocess
 import sys
 
@@ -1356,3 +1357,165 @@ print("DF_CUDA_STATE " + json.dumps({"probed": probed, "nvidia_fds": nvidia_fds}
     st = json.loads(lines[-1].removeprefix("DF_CUDA_STATE "))
     assert not st["probed"], "CPU-routed DataFrame auto-predict probed CUDA"
     assert not st["nvidia_fds"], f"CPU-routed DataFrame auto-predict opened NVIDIA fds: {st['nvidia_fds']}"
+
+
+@requires_cuda
+def test_deterministic_compact_vs_non_compact_exact(tmp_path):
+    """Deterministic CUDA predict with CompactSlot + fast_nan_missing matches non-compact and CPU bit-for-bit."""
+    rng = np.random.default_rng(20261201)
+    n_train, d = 1500, 12
+    X_train = _features(rng, n_train, d, nan_frac=0.1, zero_frac=0.1)
+    y_train = np.nansum(X_train[:, :4], axis=1) + 0.1 * rng.normal(size=n_train)
+    y_mc = np.digitize(y_train, np.quantile(y_train, [0.25, 0.5, 0.75])).astype(float)
+    Xc_train = _features(rng, n_train, d, categorical=(1, 4))
+    yc_train = (Xc_train[:, 1] % 3) + np.nan_to_num(Xc_train[:, 0])
+
+    model_specs = {
+        "reg_fast_nan": (_base(objective="regression", num_leaves=31), X_train, y_train, {}, 18),
+        "reg_240t": (_base(objective="regression", num_leaves=15), X_train, y_train, {}, 240),
+        "reg_zero_missing": (_base(objective="regression", zero_as_missing=True), X_train, y_train, {}, 18),
+        "reg_no_missing": (_base(objective="regression", use_missing=False), X_train, y_train, {}, 18),
+        "multiclass": (_base(objective="multiclass", num_class=4), X_train, y_mc, {}, 18),
+        "categorical": (
+            _base(objective="regression", max_cat_to_onehot=1),
+            Xc_train,
+            yc_train,
+            {"categorical_feature": [1, 4]},
+            18,
+        ),
+        "single_leaf": (_base(objective="regression", min_data_in_leaf=n_train + 1), X_train, y_train, {}, 18),
+    }
+
+    model_paths = {}
+    boosters = {}
+    for name, (params, data, label, ds_kwargs, num_rounds) in model_specs.items():
+        bst = lgb.train(params, lgb.Dataset(data, label, **ds_kwargs), num_boost_round=num_rounds)
+        p = tmp_path / f"{name}.txt"
+        bst.save_model(str(p))
+        model_paths[name] = str(p)
+        boosters[name] = bst
+
+    # Build probe rows covering NaN, -0.0, +0.0, kZeroThreshold (1e-36, 1e-35, 2e-35), +/-inf, extremes, thresholds
+    specials = np.array(
+        [
+            0.0,
+            -0.0,
+            1e-36,
+            -1e-36,
+            1e-35,
+            -1e-35,
+            2e-35,
+            -2e-35,
+            np.inf,
+            -np.inf,
+            np.nan,
+            1e300,
+            -1e300,
+        ],
+        dtype=np.float64,
+    )
+    probe_f64 = _probe_rows(boosters["reg_fast_nan"], X_train, rng)
+    special_rows = np.tile(specials[:, None], (1, d))
+    # Mix special values column-wise inside rows as well
+    mixed_rows = rng.normal(size=(64, d))
+    for i, val in enumerate(specials):
+        mixed_rows[i % 64, i % d] = val
+    large_base = _features(rng, 4096, d, nan_frac=0.1, zero_frac=0.1)
+    large_base[: len(special_rows)] = special_rows
+    large_base[len(special_rows) : len(special_rows) + len(mixed_rows)] = mixed_rows
+    large_base[len(special_rows) + len(mixed_rows) : len(special_rows) + len(mixed_rows) + min(128, len(probe_f64))] = (
+        probe_f64[:128]
+    )
+
+    batches = {
+        "single_nan": special_rows[10:11],  # single row all NaN
+        "single_neg_zero": special_rows[1:2],  # single row -0.0
+        "single_sub_zero": special_rows[2:3],  # single row 1e-36 (kZeroThreshold)
+        "small_64": mixed_rows,  # 64 rows
+        "large_4096": large_base,  # 4096 rows
+    }
+    np.savez(tmp_path / "batches.npz", **batches)
+
+    # Save exact CPU raw-score bytes for every (model, batch, dtype, order) + truncated-column check
+    cpu_refs = {}
+    for name, bst in boosters.items():
+        for bname, arr in batches.items():
+            for dt_name, dt in (("f32", np.float32), ("f64", np.float64)):
+                data = np.asarray(arr, dtype=dt, order="C")
+                cpu = bst.predict(data, device="cpu", raw_score=True)
+                cpu_refs[f"{name}|{bname}|{dt_name}"] = cpu
+        # Truncated columns (predict_disable_shape_check=True) exercises StagedRow zero-padding past num_col
+        trunc = np.ascontiguousarray(mixed_rows[:, : d - 3], dtype=np.float32)
+        cpu_refs[f"{name}|trunc_f32"] = bst.predict(
+            trunc, device="cpu", raw_score=True, predict_disable_shape_check=True
+        )
+    np.savez(tmp_path / "cpu_refs.npz", **cpu_refs)
+
+    sub_script = tmp_path / "check_det_compact.py"
+    sub_script.write_text(
+        r"""
+import json, sys
+import numpy as np
+import falcata as lgb
+
+model_paths = json.loads(sys.argv[1])
+batches = np.load(sys.argv[2])
+cpu_refs = np.load(sys.argv[3])
+forest_bytes = {}
+
+for name, path in model_paths.items():
+    bst = lgb.Booster(model_file=path)
+    for bname in batches.files:
+        arr = batches[bname]
+        for dt_name, dt in (("f32", np.float32), ("f64", np.float64)):
+            ref = cpu_refs[f"{name}|{bname}|{dt_name}"]
+            for order in ("C", "F"):
+                data = np.asarray(arr, dtype=dt, order=order)
+                gpu = bst.predict(data, device="cuda", raw_score=True, deterministic=True)
+                assert np.array_equal(gpu, ref), f"value mismatch {name} {bname} {dt_name} {order}"
+                assert gpu.tobytes() == ref.tobytes(), f"bit mismatch {name} {bname} {dt_name} {order}"
+            if bname == "small_64" and dt_name == "f32":
+                forest_bytes[name] = int(bst.cuda_predict_stats["model_device_bytes"])
+    trunc = np.ascontiguousarray(batches["small_64"][:, :-3], dtype=np.float32)
+    ref_trunc = cpu_refs[f"{name}|trunc_f32"]
+    gpu_trunc = bst.predict(trunc, device="cuda", raw_score=True, deterministic=True, predict_disable_shape_check=True)
+    assert gpu_trunc.tobytes() == ref_trunc.tobytes(), f"trunc bit mismatch {name}"
+
+print("COMPACT_CHECK_OK " + json.dumps(forest_bytes))
+"""
+    )
+
+    mode_forest_bytes = {}
+    for debug_flag in (
+        "predict_compact=1",
+        "predict_compact=0",
+        "predict_compact=1,predict_stage=0",
+        "predict_compact=1,predict_chunk_rows=512",
+        "predict_compact=1,predict_kernel=row",
+        "predict_compact=0,predict_kernel=row",
+    ):
+        env = dict(os.environ, FALCATA_DEBUG=debug_flag)
+        proc = subprocess.run(
+            [
+                sys.executable,
+                str(sub_script),
+                json.dumps(model_paths),
+                str(tmp_path / "batches.npz"),
+                str(tmp_path / "cpu_refs.npz"),
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=180,
+            check=False,
+        )
+        assert proc.returncode == 0, f"{debug_flag} failed:\n{proc.stdout}\n{proc.stderr}"
+        lines = [ln for ln in proc.stdout.splitlines() if ln.startswith("COMPACT_CHECK_OK ")]
+        assert lines, proc.stdout + proc.stderr
+        mode_forest_bytes[debug_flag] = json.loads(lines[-1].removeprefix("COMPACT_CHECK_OK "))
+
+    # Confirm CompactSlot was actually built and used for deterministic mode (smaller device footprint than PackedNode)
+    assert (
+        mode_forest_bytes["predict_compact=1"]["reg_fast_nan"] < mode_forest_bytes["predict_compact=0"]["reg_fast_nan"]
+    )
+    assert mode_forest_bytes["predict_compact=1"]["categorical"] < mode_forest_bytes["predict_compact=0"]["categorical"]

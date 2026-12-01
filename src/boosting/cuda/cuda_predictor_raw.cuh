@@ -17,7 +17,7 @@ namespace cuda_predictor_detail {
 
 // ------------------------------------------------------------------ kRow: a thread per row, ILP trees in flight
 
-template <typename TIn, typename TThr, bool HAS_CAT, bool HAS_LINEAR, int ILP>
+template <typename TIn, typename TThr, bool HAS_CAT, bool HAS_LINEAR, bool COMPACT, int ILP>
 __global__ void PredictRowKernel(const DeviceForestView<TThr> forest, const DeviceRows<TIn> rows, int tree_begin,
                                  int num_iteration, int num_tree_per_iteration, double* out) {
   const int64_t r = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -29,34 +29,73 @@ __global__ void PredictRowKernel(const DeviceForestView<TThr> forest, const Devi
   const int stride = num_tree_per_iteration;
   double acc = 0.0;
   int it = 0;
-  for (; it + ILP <= num_iteration; it += ILP) {
-    int node[ILP];
-    #pragma unroll
-    for (int u = 0; u < ILP; ++u) {
-      node[u] = forest.tree_root[tree_begin + (it + u) * stride + k];
-    }
-    // the walks are independent: their loads are in flight together
-    bool active = true;
-    while (active) {
-      active = false;
+  if constexpr (COMPACT) {
+    for (; it + ILP <= num_iteration; it += ILP) {
+      uint32_t pos[ILP];
+      unsigned walking = 0;
       #pragma unroll
       for (int u = 0; u < ILP; ++u) {
-        if (node[u] >= 0) {
-          node[u] = Step<TIn, TThr, HAS_CAT>(forest, row, node[u]);
-          active |= node[u] >= 0;
+        const int32_t start = __ldg(forest.slot_start + tree_begin + (it + u) * stride + k);
+        pos[u] = static_cast<uint32_t>(start >= 0 ? start : ~start);
+        walking |= (start >= 0 ? 1u : 0u) << u;
+      }
+      // the walks are independent: their loads are in flight together
+      while (walking != 0u) {
+        #pragma unroll
+        for (int u = 0; u < ILP; ++u) {
+          if (walking & (1u << u)) {
+            bool leaf;
+            pos[u] = SlotStep<TIn, TThr, HAS_CAT>(forest, row, pos[u], &leaf);
+            if (leaf) {
+              walking &= ~(1u << u);
+            }
+          }
         }
       }
+      #pragma unroll
+      for (int u = 0; u < ILP; ++u) {
+        acc = __dadd_rn(acc, SlotValue(LoadSlot(forest.slots, pos[u])));
+      }
     }
-    #pragma unroll
-    for (int u = 0; u < ILP; ++u) {
-      acc = __dadd_rn(acc, LeafValue<TIn, TThr, HAS_LINEAR>(forest, row, tree_begin + (it + u) * stride + k,
-                                                            ~node[u]));
+    for (; it < num_iteration; ++it) {
+      const int32_t start = __ldg(forest.slot_start + tree_begin + it * stride + k);
+      uint32_t pos = static_cast<uint32_t>(start >= 0 ? start : ~start);
+      bool leaf = start < 0;
+      while (!leaf) {
+        pos = SlotStep<TIn, TThr, HAS_CAT>(forest, row, pos, &leaf);
+      }
+      acc = __dadd_rn(acc, SlotValue(LoadSlot(forest.slots, pos)));
     }
-  }
-  for (; it < num_iteration; ++it) {
-    const int tree = tree_begin + it * stride + k;
-    acc = __dadd_rn(acc, LeafValue<TIn, TThr, HAS_LINEAR>(forest, row, tree,
-                                                          FindLeaf<TIn, TThr, HAS_CAT>(forest, row, tree)));
+  } else {
+    for (; it + ILP <= num_iteration; it += ILP) {
+      int node[ILP];
+      #pragma unroll
+      for (int u = 0; u < ILP; ++u) {
+        node[u] = forest.tree_root[tree_begin + (it + u) * stride + k];
+      }
+      // the walks are independent: their loads are in flight together
+      bool active = true;
+      while (active) {
+        active = false;
+        #pragma unroll
+        for (int u = 0; u < ILP; ++u) {
+          if (node[u] >= 0) {
+            node[u] = Step<TIn, TThr, HAS_CAT>(forest, row, node[u]);
+            active |= node[u] >= 0;
+          }
+        }
+      }
+      #pragma unroll
+      for (int u = 0; u < ILP; ++u) {
+        acc = __dadd_rn(acc, LeafValue<TIn, TThr, HAS_LINEAR>(forest, row, tree_begin + (it + u) * stride + k,
+                                                              ~node[u]));
+      }
+    }
+    for (; it < num_iteration; ++it) {
+      const int tree = tree_begin + it * stride + k;
+      acc = __dadd_rn(acc, LeafValue<TIn, TThr, HAS_LINEAR>(forest, row, tree,
+                                                            FindLeaf<TIn, TThr, HAS_CAT>(forest, row, tree)));
+    }
   }
   out[r * stride + k] = acc;
 }
@@ -66,10 +105,10 @@ __global__ void PredictRowKernel(const DeviceForestView<TThr> forest, const Devi
 // warps walk the next tile of trees: the tile's leaf values are double-buffered, one __syncthreads per tile. Rows sit in
 // shared memory with an odd stride (lanes reading one feature of different rows hit different banks).
 
-template <typename TIn, typename TThr, bool HAS_CAT, bool HAS_LINEAR, bool STAGE, int ILP>
+template <typename TIn, typename TThr, bool HAS_CAT, bool HAS_LINEAR, bool COMPACT, bool STAGE, int ILP>
 __global__ void PredictTileWsKernel(const DeviceForestView<TThr> forest, const DeviceRows<TIn> rows, int tree_begin,
                                     int num_iteration, int num_tree_per_iteration, int tile_rows, int tile_trees,
-                                    double* out) {
+                                    int stage_cols, double* out) {
   extern __shared__ __align__(16) unsigned char smem[];
   const int K = num_tree_per_iteration;
   const int vals_stride = tile_trees + 1;
@@ -77,17 +116,18 @@ __global__ void PredictTileWsKernel(const DeviceForestView<TThr> forest, const D
   double* accs = vals + 2 * static_cast<size_t>(tile_rows) * vals_stride;  // [tile_rows][K]
   TIn* xs = reinterpret_cast<TIn*>(accs + static_cast<size_t>(tile_rows) * K);
   const int num_col = rows.num_col;
-  const int x_stride = num_col | 1;
+  const int staged_cols = max(num_col, stage_cols);
+  const int x_stride = staged_cols | 1;
   const int64_t row0 = static_cast<int64_t>(blockIdx.x) * tile_rows;
-  if (STAGE) {
-    const int64_t total = static_cast<int64_t>(tile_rows) * num_col;
+  if constexpr (STAGE) {
+    const int total = tile_rows * staged_cols;
     const bool column_major = rows.row_stride == 1 && rows.col_stride != 1;
-    for (int64_t i = threadIdx.x; i < total; i += blockDim.x) {
-      const int64_t rr = column_major ? i % tile_rows : i / num_col;
-      const int f = static_cast<int>(column_major ? i / tile_rows : i - rr * num_col);
+    for (int i = threadIdx.x; i < total; i += blockDim.x) {
+      const int rr = column_major ? i % tile_rows : i / staged_cols;
+      const int f = column_major ? i / tile_rows : i - rr * staged_cols;
       const int64_t r = row0 + rr;
-      xs[rr * x_stride + f] = r < rows.num_row
-          ? SnapZero(rows.data[r * rows.row_stride + static_cast<int64_t>(f) * rows.col_stride]) : TIn(0);
+      xs[static_cast<size_t>(rr) * x_stride + f] = r < rows.num_row && f < num_col
+          ? SnapZero(__ldg(rows.data + r * rows.row_stride + static_cast<int64_t>(f) * rows.col_stride)) : TIn(0);
     }
   }
   for (int i = threadIdx.x; i < tile_rows * K; i += blockDim.x) {
@@ -100,6 +140,10 @@ __global__ void PredictTileWsKernel(const DeviceForestView<TThr> forest, const D
   const int steps = (num_tree + tile_trees - 1) / tile_trees;
   const int workers = blockDim.x - 32;
   const int64_t valid_rows = min(static_cast<int64_t>(tile_rows), rows.num_row - row0);
+  const int vr = static_cast<int>(valid_rows);
+  const bool vr_pow2 = (vr & (vr - 1)) == 0;
+  const int vr_shift = __ffs(vr) - 1;
+  const int vr_mask = vr - 1;
   for (int step = 0; step <= steps; ++step) {
     if (warp == 0) {
       if (step > 0) {
@@ -131,50 +175,95 @@ __global__ void PredictTileWsKernel(const DeviceForestView<TThr> forest, const D
       const int pairs = static_cast<int>(valid_rows) * count;
       // pair p: row p % valid_rows of tree p / valid_rows (a warp's lanes share trees: node reads broadcast)
       for (int p0 = threadIdx.x - 32; p0 < pairs; p0 += workers * ILP) {
-        int node[ILP], rr[ILP], cc[ILP];
-        #pragma unroll
-        for (int u = 0; u < ILP; ++u) {
-          const int p = p0 + u * workers;
-          if (p < pairs) {
-            rr[u] = p % static_cast<int>(valid_rows);
-            cc[u] = p / static_cast<int>(valid_rows);
-            node[u] = forest.tree_root[tree_begin + t0 + cc[u]];
-          } else {
-            rr[u] = -1;
-            cc[u] = 0;
-            node[u] = -1;
-          }
-        }
-        bool active = true;
-        while (active) {
-          active = false;
+        int rr[ILP], cc[ILP];
+        if constexpr (COMPACT) {
+          uint32_t pos[ILP];
+          unsigned walking = 0;
           #pragma unroll
           for (int u = 0; u < ILP; ++u) {
-            if (node[u] >= 0) {
-              if (STAGE) {
-                const SharedRow<TIn> row{xs + static_cast<int64_t>(rr[u]) * x_stride, num_col};
-                node[u] = Step<TIn, TThr, HAS_CAT>(forest, row, node[u]);
-              } else {
-                const GlobalRow<TIn> row{rows.data + (row0 + rr[u]) * rows.row_stride, num_col, rows.col_stride};
-                node[u] = Step<TIn, TThr, HAS_CAT>(forest, row, node[u]);
-              }
-              active |= node[u] >= 0;
+            const int p = p0 + u * workers;
+            if (p < pairs) {
+              rr[u] = vr_pow2 ? (p & vr_mask) : (p % vr);
+              cc[u] = vr_pow2 ? (p >> vr_shift) : (p / vr);
+              const int32_t start = __ldg(forest.slot_start + tree_begin + t0 + cc[u]);
+              pos[u] = static_cast<uint32_t>(start >= 0 ? start : ~start);
+              walking |= (start >= 0 ? 1u : 0u) << u;
+            } else {
+              rr[u] = -1;
+              cc[u] = 0;
+              pos[u] = 0;
             }
           }
-        }
-        #pragma unroll
-        for (int u = 0; u < ILP; ++u) {
-          if (rr[u] >= 0) {
-            const int tree = tree_begin + t0 + cc[u];
-            double v;
-            if (STAGE) {
-              const SharedRow<TIn> row{xs + static_cast<int64_t>(rr[u]) * x_stride, num_col};
-              v = LeafValue<TIn, TThr, HAS_LINEAR>(forest, row, tree, ~node[u]);
-            } else {
-              const GlobalRow<TIn> row{rows.data + (row0 + rr[u]) * rows.row_stride, num_col, rows.col_stride};
-              v = LeafValue<TIn, TThr, HAS_LINEAR>(forest, row, tree, ~node[u]);
+          while (walking != 0u) {
+            #pragma unroll
+            for (int u = 0; u < ILP; ++u) {
+              if (walking & (1u << u)) {
+                bool leaf;
+                if constexpr (STAGE) {
+                  const StagedRow<TIn> row{xs + static_cast<int64_t>(rr[u]) * x_stride};
+                  pos[u] = SlotStep<TIn, TThr, HAS_CAT>(forest, row, pos[u], &leaf);
+                } else {
+                  const GlobalRow<TIn> row{rows.data + (row0 + rr[u]) * rows.row_stride, num_col, rows.col_stride};
+                  pos[u] = SlotStep<TIn, TThr, HAS_CAT>(forest, row, pos[u], &leaf);
+                }
+                if (leaf) {
+                  walking &= ~(1u << u);
+                }
+              }
             }
-            buf[rr[u] * vals_stride + cc[u]] = v;
+          }
+          #pragma unroll
+          for (int u = 0; u < ILP; ++u) {
+            if (rr[u] >= 0) {
+              buf[rr[u] * vals_stride + cc[u]] = SlotValue(LoadSlot(forest.slots, pos[u]));
+            }
+          }
+        } else {
+          int node[ILP];
+          #pragma unroll
+          for (int u = 0; u < ILP; ++u) {
+            const int p = p0 + u * workers;
+            if (p < pairs) {
+              rr[u] = vr_pow2 ? (p & vr_mask) : (p % vr);
+              cc[u] = vr_pow2 ? (p >> vr_shift) : (p / vr);
+              node[u] = forest.tree_root[tree_begin + t0 + cc[u]];
+            } else {
+              rr[u] = -1;
+              cc[u] = 0;
+              node[u] = -1;
+            }
+          }
+          bool active = true;
+          while (active) {
+            active = false;
+            #pragma unroll
+            for (int u = 0; u < ILP; ++u) {
+              if (node[u] >= 0) {
+                if constexpr (STAGE) {
+                  const StagedRow<TIn> row{xs + static_cast<int64_t>(rr[u]) * x_stride};
+                  node[u] = Step<TIn, TThr, HAS_CAT>(forest, row, node[u]);
+                } else {
+                  const GlobalRow<TIn> row{rows.data + (row0 + rr[u]) * rows.row_stride, num_col, rows.col_stride};
+                  node[u] = Step<TIn, TThr, HAS_CAT>(forest, row, node[u]);
+                }
+                active |= node[u] >= 0;
+              }
+            }
+          }
+          #pragma unroll
+          for (int u = 0; u < ILP; ++u) {
+            if (rr[u] >= 0) {
+              const int tree = tree_begin + t0 + cc[u];
+              double v;
+              if constexpr (STAGE) {
+                const StagedRow<TIn> row{xs + static_cast<int64_t>(rr[u]) * x_stride};
+                v = LeafValue<TIn, TThr, HAS_LINEAR>(forest, row, tree, ~node[u]);
+              } else {
+                const GlobalRow<TIn> row{rows.data + (row0 + rr[u]) * rows.row_stride, num_col, rows.col_stride};
+                v = LeafValue<TIn, TThr, HAS_LINEAR>(forest, row, tree, ~node[u]);
+              }
+              buf[rr[u] * vals_stride + cc[u]] = v;
+            }
           }
         }
       }
@@ -212,12 +301,12 @@ __global__ void PredictRawVectorKernel(const DeviceForestView<TThr> forest, cons
   }
 }
 
-template <typename TIn, typename TThr, bool HAS_CAT, bool HAS_LINEAR>
+template <typename TIn, typename TThr, bool HAS_CAT, bool HAS_LINEAR, bool COMPACT>
 static void LaunchRow(const DeviceForestView<TThr>& forest, const DeviceRows<TIn>& rows, int tree_begin, int num_iteration,
                int num_tree_per_iteration, int ilp, double* out, cudaStream_t stream) {
   const dim3 grid(Blocks(rows.num_row, kRowBlockSize), num_tree_per_iteration);
 #define FLC_ROW_KERNEL(U)                                                                                      \
-  PredictRowKernel<TIn, TThr, HAS_CAT, HAS_LINEAR, U><<<grid, kRowBlockSize, 0, stream>>>(                     \
+  PredictRowKernel<TIn, TThr, HAS_CAT, HAS_LINEAR, COMPACT, U><<<grid, kRowBlockSize, 0, stream>>>(            \
       forest, rows, tree_begin, num_iteration, num_tree_per_iteration, out)
 #ifdef FALCATA_PREDICT_DEBUG_KERNELS
   if (ilp >= 8) {
@@ -236,7 +325,7 @@ static void LaunchRow(const DeviceForestView<TThr>& forest, const DeviceRows<TIn
 #undef FLC_ROW_KERNEL
 }
 
-template <typename TIn, typename TThr, bool HAS_CAT, bool HAS_LINEAR, bool STAGE>
+template <typename TIn, typename TThr, bool HAS_CAT, bool HAS_LINEAR, bool COMPACT, bool STAGE>
 static void LaunchTileWsIlp(const DeviceForestView<TThr>& forest, const DeviceRows<TIn>& rows, int tree_begin,
                      int num_iteration, int num_tree_per_iteration, const PredictPlan& plan, double* out,
                      cudaStream_t stream) {
@@ -244,12 +333,14 @@ static void LaunchTileWsIlp(const DeviceForestView<TThr>& forest, const DeviceRo
   const size_t shared = TileWsSharedBytes(plan, rows.num_col, sizeof(TIn), num_tree_per_iteration);
 #define FLC_TWS_KERNEL(U)                                                                                      \
   {                                                                                                            \
-    auto kernel = PredictTileWsKernel<TIn, TThr, HAS_CAT, HAS_LINEAR, STAGE, U>;                               \
-    CUDASUCCESS_OR_FATAL(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,             \
-                                              static_cast<int>(shared)));                                      \
+    auto kernel = PredictTileWsKernel<TIn, TThr, HAS_CAT, HAS_LINEAR, COMPACT, STAGE, U>;                      \
+    if (shared > (size_t(48) << 10)) {                                                                         \
+      CUDASUCCESS_OR_FATAL(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,           \
+                                                static_cast<int>(shared)));                                    \
+    }                                                                                                          \
     kernel<<<grid, plan.block_threads, shared, stream>>>(forest, rows, tree_begin, num_iteration,              \
                                                          num_tree_per_iteration, plan.tile_rows,               \
-                                                         plan.tile_trees, out);                                \
+                                                         plan.tile_trees, plan.stage_cols, out);               \
   }
 #ifdef FALCATA_PREDICT_DEBUG_KERNELS
   if (plan.ilp >= 4) {
@@ -265,22 +356,37 @@ static void LaunchTileWsIlp(const DeviceForestView<TThr>& forest, const DeviceRo
 #undef FLC_TWS_KERNEL
 }
 
-template <typename TIn, typename TThr, bool HAS_CAT, bool HAS_LINEAR>
-static void LaunchScalar(const DeviceForestView<TThr>& forest, const DeviceRows<TIn>& rows, int tree_begin,
+template <typename TIn, typename TThr, bool HAS_CAT, bool HAS_LINEAR, bool COMPACT>
+static void LaunchScalarLayout(const DeviceForestView<TThr>& forest, const DeviceRows<TIn>& rows, int tree_begin,
                   int num_iteration, int num_tree_per_iteration, const PredictPlan& plan, double* out,
                   cudaStream_t stream) {
   if (plan.kernel == PredictPlan::kTileWs) {
     if (plan.stage_rows) {
-      LaunchTileWsIlp<TIn, TThr, HAS_CAT, HAS_LINEAR, true>(forest, rows, tree_begin, num_iteration,
-                                                            num_tree_per_iteration, plan, out, stream);
+      LaunchTileWsIlp<TIn, TThr, HAS_CAT, HAS_LINEAR, COMPACT, true>(forest, rows, tree_begin, num_iteration,
+                                                                     num_tree_per_iteration, plan, out, stream);
     } else {
-      LaunchTileWsIlp<TIn, TThr, HAS_CAT, HAS_LINEAR, false>(forest, rows, tree_begin, num_iteration,
-                                                             num_tree_per_iteration, plan, out, stream);
+      LaunchTileWsIlp<TIn, TThr, HAS_CAT, HAS_LINEAR, COMPACT, false>(forest, rows, tree_begin, num_iteration,
+                                                                      num_tree_per_iteration, plan, out, stream);
     }
   } else {
-    LaunchRow<TIn, TThr, HAS_CAT, HAS_LINEAR>(forest, rows, tree_begin, num_iteration, num_tree_per_iteration,
-                                              plan.ilp, out, stream);
+    LaunchRow<TIn, TThr, HAS_CAT, HAS_LINEAR, COMPACT>(forest, rows, tree_begin, num_iteration, num_tree_per_iteration,
+                                                       plan.ilp, out, stream);
   }
+}
+
+template <typename TIn, typename TThr, bool HAS_CAT, bool HAS_LINEAR>
+static void LaunchScalar(const DeviceForestView<TThr>& forest, const DeviceRows<TIn>& rows, int tree_begin,
+                  int num_iteration, int num_tree_per_iteration, const PredictPlan& plan, double* out,
+                  cudaStream_t stream) {
+  if constexpr (!HAS_LINEAR) {
+    if (plan.compact && forest.slots != nullptr) {
+      LaunchScalarLayout<TIn, TThr, HAS_CAT, false, true>(forest, rows, tree_begin, num_iteration,
+                                                          num_tree_per_iteration, plan, out, stream);
+      return;
+    }
+  }
+  LaunchScalarLayout<TIn, TThr, HAS_CAT, HAS_LINEAR, false>(forest, rows, tree_begin, num_iteration,
+                                                            num_tree_per_iteration, plan, out, stream);
 }
 
 }  // namespace cuda_predictor_detail
