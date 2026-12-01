@@ -34,9 +34,7 @@ def _train_and_check_determinism(
                 "force_col_wise": True,
             }
         )
-        dtrain = flc.Dataset(
-            X_tr, label=y_tr, params=ds_params, categorical_feature=categorical_feature
-        ).construct()
+        dtrain = flc.Dataset(X_tr, label=y_tr, params=ds_params, categorical_feature=categorical_feature).construct()
         valid_sets = [dtrain]
         if X_va is not None:
             dvalid = flc.Dataset(
@@ -57,16 +55,12 @@ def _train_and_check_determinism(
             keep_training_booster=True,
         )
         train_scores = bst._Booster__inner_predict(data_idx=0).copy()
-        valid_scores = (
-            bst._Booster__inner_predict(data_idx=1).copy() if X_va is not None else None
-        )
+        valid_scores = bst._Booster__inner_predict(data_idx=1).copy() if X_va is not None else None
         preds = bst.predict(X_va if X_va is not None else X_tr, raw_score=True)
         trees_only = bst.model_to_string().split("\nparameters:\n")[0]
         results[nt] = (trees_only, evals, preds, train_scores, valid_scores)
 
-    assert results[1][0] == results[4][0], (
-        "Tree structure/leaf outputs differ between 1 and 4 threads"
-    )
+    assert results[1][0] == results[4][0], "Tree structure/leaf outputs differ between 1 and 4 threads"
     np.testing.assert_array_equal(results[1][2], results[4][2])
     np.testing.assert_array_equal(results[1][3], results[4][3])
     if X_va is not None:
@@ -82,13 +76,9 @@ def _train_and_check_determinism(
 def test_dense_bin_widths_validation_and_predict_parity(max_bin):
     rng = np.random.default_rng(100 + max_bin)
     X_tr = rng.standard_normal((2500, 12)).astype(np.float32)
-    y_tr = (X_tr[:, 0] * 1.3 - X_tr[:, 1] * 0.7 + rng.normal(0, 0.2, 2500)).astype(
-        np.float32
-    )
+    y_tr = (X_tr[:, 0] * 1.3 - X_tr[:, 1] * 0.7 + rng.normal(0, 0.2, 2500)).astype(np.float32)
     X_va = rng.standard_normal((3000, 12)).astype(np.float32)
-    y_va = (X_va[:, 0] * 1.3 - X_va[:, 1] * 0.7 + rng.normal(0, 0.2, 3000)).astype(
-        np.float32
-    )
+    y_va = (X_va[:, 0] * 1.3 - X_va[:, 1] * 0.7 + rng.normal(0, 0.2, 3000)).astype(np.float32)
 
     _, evals, preds = _train_and_check_determinism(
         X_tr,
@@ -105,9 +95,7 @@ def test_dense_bin_widths_validation_and_predict_parity(max_bin):
         num_round=10,
     )
     expected_rmse = float(np.sqrt(np.mean((preds - y_va) ** 2)))
-    np.testing.assert_allclose(
-        evals["valid_1"]["rmse"][-1], expected_rmse, rtol=1e-12, atol=1e-12
-    )
+    np.testing.assert_allclose(evals["valid_1"]["rmse"][-1], expected_rmse, rtol=1e-12, atol=1e-12)
 
 
 def test_mixed_sparse_and_dense_fallback():
@@ -136,9 +124,7 @@ def test_mixed_sparse_and_dense_fallback():
         num_round=8,
     )
     expected_rmse = float(np.sqrt(np.mean((preds - y_va) ** 2)))
-    np.testing.assert_allclose(
-        evals["valid_1"]["rmse"][-1], expected_rmse, rtol=1e-12, atol=1e-12
-    )
+    np.testing.assert_allclose(evals["valid_1"]["rmse"][-1], expected_rmse, rtol=1e-12, atol=1e-12)
 
 
 def test_categorical_missing_and_zero_as_missing():
@@ -158,12 +144,8 @@ def test_categorical_missing_and_zero_as_missing():
     X_va_num[rng.random((n_va, 4)) < 0.15] = np.nan
     X_tr_num[rng.random((n_tr, 4)) < 0.15] = 0.0
     X_va_num[rng.random((n_va, 4)) < 0.15] = 0.0
-    y_tr = (
-        np.nan_to_num(X_tr[:, 2]) + (X_tr[:, 0] % 3) - (X_tr[:, 1] % 5) * 0.2
-    ).astype(np.float32)
-    y_va = (
-        np.nan_to_num(X_va[:, 2]) + (X_va[:, 0] % 3) - (X_va[:, 1] % 5) * 0.2
-    ).astype(np.float32)
+    y_tr = (np.nan_to_num(X_tr[:, 2]) + (X_tr[:, 0] % 3) - (X_tr[:, 1] % 5) * 0.2).astype(np.float32)
+    y_va = (np.nan_to_num(X_va[:, 2]) + (X_va[:, 0] % 3) - (X_va[:, 1] % 5) * 0.2).astype(np.float32)
 
     for zero_as_missing in (False, True):
         _, evals, preds = _train_and_check_determinism(
@@ -184,9 +166,7 @@ def test_categorical_missing_and_zero_as_missing():
             categorical_feature=[0, 1],
         )
         expected_rmse = float(np.sqrt(np.mean((preds - y_va) ** 2)))
-        np.testing.assert_allclose(
-            evals["valid_1"]["rmse"][-1], expected_rmse, rtol=1e-12, atol=1e-12
-        )
+        np.testing.assert_allclose(evals["valid_1"]["rmse"][-1], expected_rmse, rtol=1e-12, atol=1e-12)
 
 
 def test_bagging_oob_multiclass_skewed_and_linear_fallback():
@@ -196,12 +176,8 @@ def test_bagging_oob_multiclass_skewed_and_linear_fallback():
     X_va = rng.standard_normal((n_va, 10)).astype(np.float32)
 
     # 1. Bagging OOB (exercises Tree::AddPredictionToScore with used_data_indices)
-    y_reg = (X_tr[:, 0] - 0.5 * X_tr[:, 1] + rng.normal(0, 0.3, n_tr)).astype(
-        np.float32
-    )
-    y_reg_va = (X_va[:, 0] - 0.5 * X_va[:, 1] + rng.normal(0, 0.3, n_va)).astype(
-        np.float32
-    )
+    y_reg = (X_tr[:, 0] - 0.5 * X_tr[:, 1] + rng.normal(0, 0.3, n_tr)).astype(np.float32)
+    y_reg_va = (X_va[:, 0] - 0.5 * X_va[:, 1] + rng.normal(0, 0.3, n_va)).astype(np.float32)
     _, evals, preds = _train_and_check_determinism(
         X_tr,
         y_reg,

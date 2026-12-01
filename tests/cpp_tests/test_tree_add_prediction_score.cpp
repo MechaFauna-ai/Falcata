@@ -7,6 +7,7 @@
 #include <Falcata/dataset.h>
 #include <Falcata/tree.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstring>

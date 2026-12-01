@@ -14,6 +14,7 @@
 #include <Falcata/utils/json11.h>
 #include <Falcata/utils/random.h>
 
+#include <algorithm>
 #include <string>
 #include <cmath>
 #include <cstdio>
