@@ -470,9 +470,9 @@ __global__ void PredictContribKernel(const DeviceForestView<TThr> forest, const 
         const int64_t t_idx = static_cast<int64_t>(--top) * 32;
         const int fr_node = f_node[t_idx];
         const double fr_zero = f_zero[t_idx];
-        const uint32_t fr_fo = f_feat_one[t_idx];
-        const int fr_feat = UnpackFeat(fr_fo);
-        const bool fr_one = UnpackOne(fr_fo);
+        const uint32_t fr_packed = f_feat_one[t_idx];
+        const int fr_feat = UnpackFeat(fr_packed);
+        const bool fr_one = UnpackOne(fr_packed);
         int64_t fr_parent = 0;
         int d = 0;
         if (USE_SMEM_PATH) {
@@ -499,9 +499,9 @@ __global__ void PredictContribKernel(const DeviceForestView<TThr> forest, const 
           for (int i = 1; i <= d; ++i) {
             const double w = ShapUnwoundPathSum<32>(p_zero, p_pweight, p_feat_one, own, d, i, no_zero_cover);
             const int64_t pi = (own + i) * 32;
-            const uint32_t fo = p_feat_one[pi];
-            const int feat = UnpackFeat(fo);
-            const double one_frac = UnpackOne(fo) ? 1.0 : 0.0;
+            const uint32_t packed = p_feat_one[pi];
+            const int feat = UnpackFeat(packed);
+            const double one_frac = UnpackOne(packed) ? 1.0 : 0.0;
             const double z_frac = p_zero[pi];
             const double delta = __dmul_rn(__dmul_rn(w, __dsub_rn(one_frac, z_frac)), leaf_value);
             if (STAGE_PHI) {
@@ -673,8 +673,8 @@ __global__ void PredictContribWarpKernel(const DeviceForestView<TThr> forest, co
         const int t_idx = --top;
         const int fr_node = f_node[t_idx];
         const double fr_zero = f_zero[t_idx];
-        const uint32_t fr_fo = f_feat_one[t_idx];
-        const bool fr_one = UnpackOne(fr_fo);
+        const uint32_t fr_packed = f_feat_one[t_idx];
+        const bool fr_one = UnpackOne(fr_packed);
         const uint32_t pd = f_parent_depth[t_idx];
         const int fr_parent = static_cast<int>(pd >> 16);
         int d = static_cast<int>(pd & 0xffffu);
@@ -683,7 +683,7 @@ __global__ void PredictContribWarpKernel(const DeviceForestView<TThr> forest, co
         // Load parent path[0..d-1] + new element d into warp registers and extend in O(1) parallel step.
         double my_zf = (lane < d) ? p_zero[fr_parent + lane] : (lane == d ? fr_zero : 0.0);
         double my_pw = (lane < d) ? p_pweight[fr_parent + lane] : (lane == d ? (d == 0 ? 1.0 : 0.0) : 0.0);
-        uint32_t my_fo = (lane < d) ? p_feat_one[fr_parent + lane] : (lane == d ? fr_fo : 0u);
+        uint32_t my_packed = (lane < d) ? p_feat_one[fr_parent + lane] : (lane == d ? fr_packed : 0u);
 
         if (d > 0) {
           const double prev_pw = __shfl_up_sync(0xffffffffu, my_pw, 1);
@@ -726,8 +726,8 @@ __global__ void PredictContribWarpKernel(const DeviceForestView<TThr> forest, co
           const int nz = no_zero_cover ? (nz_mask == 0u ? -1 : (31 - __clz(nz_mask))) : d;
 
           const bool in_leaf = (lane >= 1 && lane <= d);
-          const bool is_hot = in_leaf && UnpackOne(my_fo);
-          const bool is_cold = in_leaf && !UnpackOne(my_fo);
+          const bool is_hot = in_leaf && UnpackOne(my_packed);
+          const bool is_cold = in_leaf && !UnpackOne(my_packed);
 
           // 1. Hot features (one_fraction == 1.0): parallel across all hot lanes using register shuffles.
           const unsigned hot_mask = __ballot_sync(0xffffffffu, is_hot);
@@ -796,7 +796,7 @@ __global__ void PredictContribWarpKernel(const DeviceForestView<TThr> forest, co
           // All features up[1..d] in unique_path are strictly distinct, so all d updates are race-free & exact.
           if (in_leaf) {
             const double w = is_hot ? w_hot : w_cold;
-            const int feat = UnpackFeat(my_fo);
+            const int feat = UnpackFeat(my_packed);
             const double one_frac = is_hot ? 1.0 : 0.0;
             const double delta = __dmul_rn(__dmul_rn(w, __dsub_rn(one_frac, my_zf)), leaf_value);
             if (STAGE_PHI) {
@@ -825,13 +825,13 @@ __global__ void PredictContribWarpKernel(const DeviceForestView<TThr> forest, co
         const double cold_zero_fraction = hot_is_left ? zf.y : zf.x;
 
         // O(1) parallel search for duplicate split_feature in unique_path[0..d].
-        const unsigned match = __ballot_sync(0xffffffffu, lane <= d && UnpackFeat(my_fo) == split_feature);
+        const unsigned match = __ballot_sync(0xffffffffu, lane <= d && UnpackFeat(my_packed) == split_feature);
         double incoming_zero_fraction = 1.0;
         bool incoming_one_is_one = true;
         if (match != 0u) {
           const int path_index = __ffs(match) - 1;
           incoming_zero_fraction = __shfl_sync(0xffffffffu, my_zf, path_index);
-          incoming_one_is_one = UnpackOne(__shfl_sync(0xffffffffu, my_fo, path_index));
+          incoming_one_is_one = UnpackOne(__shfl_sync(0xffffffffu, my_packed, path_index));
           const int d1 = d + 1;
           const double d_plus_1 = IntD(d1);
           if (incoming_one_is_one) {
@@ -870,10 +870,10 @@ __global__ void PredictContribWarpKernel(const DeviceForestView<TThr> forest, co
             }
           }
           const double next_zf = __shfl_down_sync(0xffffffffu, my_zf, 1);
-          const uint32_t next_fo = __shfl_down_sync(0xffffffffu, my_fo, 1);
+          const uint32_t next_packed = __shfl_down_sync(0xffffffffu, my_packed, 1);
           if (lane >= path_index && lane < d) {
             my_zf = next_zf;
-            my_fo = next_fo;
+            my_packed = next_packed;
           }
           d -= 1;
         }
@@ -882,7 +882,7 @@ __global__ void PredictContribWarpKernel(const DeviceForestView<TThr> forest, co
         if (lane <= d) {
           p_zero[own + lane] = my_zf;
           p_pweight[own + lane] = my_pw;
-          p_feat_one[own + lane] = my_fo;
+          p_feat_one[own + lane] = my_packed;
         }
         const int next_d = d + 1;
         if (lane == 0) {
