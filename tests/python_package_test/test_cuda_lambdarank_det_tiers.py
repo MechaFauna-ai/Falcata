@@ -17,9 +17,7 @@ import pytest
 
 import falcata as flc
 
-_REQUIRES_CUDA = pytest.mark.skipif(
-    os.environ.get("TASK", "") != "cuda", reason="requires CUDA-enabled Falcata"
-)
+_REQUIRES_CUDA = pytest.mark.skipif(os.environ.get("TASK", "") != "cuda", reason="requires CUDA-enabled Falcata")
 
 
 def _make_ranking_data(group, seed=0, ties=False, all_equal_label=None, weighted=False):
@@ -91,9 +89,7 @@ def test_cuda_lambdarank_det_tiers_cpu_parity(tier_name, norm, trunc):
 
 
 @_REQUIRES_CUDA
-@pytest.mark.parametrize(
-    "tier_name", ["q50", "q100", "q200", "q400", "q800", "q1500", "q2200"]
-)
+@pytest.mark.parametrize("tier_name", ["q50", "q100", "q200", "q400", "q800", "q1500", "q2200"])
 @pytest.mark.parametrize("norm", [True, False])
 def test_cuda_lambdarank_det_fixedpoint_reproducible(tier_name, norm):
     group = _TIER_GROUPS[tier_name]
