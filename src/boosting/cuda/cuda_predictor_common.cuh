@@ -216,7 +216,7 @@ __device__ __forceinline__ int Step(const DeviceForestView<TThr>& forest, const 
 /*! \brief the global leaf the row reaches in a tree */
 template <typename TIn, typename TThr, bool HAS_CAT, typename Row>
 __device__ __forceinline__ int FindLeaf(const DeviceForestView<TThr>& forest, const Row& row, int tree) {
-  int node = forest.tree_root[tree];
+  int node = __ldg(forest.tree_root + tree);
   while (node >= 0) {
     node = Step<TIn, TThr, HAS_CAT>(forest, row, node);
   }

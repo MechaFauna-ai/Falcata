@@ -513,6 +513,7 @@ class CUDAPackedForest {
     v.linear_coeff = linear_coeff_.RawData();
     v.linear_feature = linear_feature_.RawData();
     v.leaf_dim = leaf_dim_;
+    v.num_split_features = num_used_features_;
     v.has_categorical = has_categorical_;
     v.has_linear = has_linear_;
     v.fast_nan_missing = fast_nan_missing_;
@@ -1104,12 +1105,16 @@ void RunRows(const CUDAPackedForest& forest, const Boosting::TreeRangeView& view
                                        ctx.num_feature, reinterpret_cast<double*>(out) + r0 * width,
                                        ctx.contrib_scratch, stream);
     }
-  } else if (ctx.deterministic || view.vector_leaf) {
-    // vector leaves always add in tree order (one thread per row)
+  } else if (view.vector_leaf) {
+    // vector leaves always add in exact ascending tree order
+    const DeviceLimits& limits = LimitsOf(ctx.device);
+    LaunchPredictVectorKernel<T, T>(fv, rows, tree_begin, num_iteration, view.num_output, limits.sms,
+                                    limits.max_shared, reinterpret_cast<double*>(out), stream);
+  } else if (ctx.deterministic) {
     const PredictPlan plan = ChoosePlan(rows.num_row, rows.num_col, view.num_tree_per_iteration, sizeof(T),
                                         num_iteration * view.num_tree_per_iteration);
     LaunchPredictRawKernel<T, T>(fv, rows, tree_begin, num_iteration, view.num_tree_per_iteration, view.num_output,
-                                 view.vector_leaf, plan, reinterpret_cast<double*>(out), stream);
+                                 plan, reinterpret_cast<double*>(out), stream);
   } else {
     PairwisePlan plan = ChoosePairwisePlan(ctx.device, rows.num_row, rows.num_col, view.num_feature,
                                            view.num_tree_per_iteration, num_iteration, sizeof(T), ctx.max_depth);
