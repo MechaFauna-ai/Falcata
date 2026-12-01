@@ -68,6 +68,11 @@ struct PairJointCappedBuild {
   PairJointKernelFn gather_code5;
 };
 
+struct PairJointCappedDLBuild {
+  PairJointKernelFn gather;
+  PairJointKernelFn gather_code5;
+};
+
 struct PairJointCode5WordShape {
   int rows;
   int device_slots;
@@ -102,9 +107,10 @@ struct PairJointLaunchArgs {
 const PairJointLimits& PairJointDeviceLimits();
 int PairJointMaxThreadsPerBlock();
 int PairJointResidentWarps(int threads);
+// Valid combinations: dl requires !all_rows, and all_rows requires !code5.
 PairJointKernelFn PairJointBatchedKernel(bool all_rows, bool code5 = false, bool dl = false);
 PairJointCappedBuild PairJointCapped();
-PairJointCappedBuild PairJointCappedDL();
+PairJointCappedDLBuild PairJointCappedDL();
 int PairJointCode5MaxThreads(PairJointKernelFn kernel);
 PairJointKernelFn PairJointCode5WordKernel(bool flat, int epilogue_mode, int code_bits);
 PairJointKernelFn PairJointCode5WordKernelDL(bool flat, int epilogue_mode, int code_bits);

@@ -931,6 +931,8 @@ set(
       src/treelearner/cuda/cuda_gradient_discretizer.cu
       src/treelearner/cuda/cuda_histogram_constructor.cu
       src/treelearner/cuda/cuda_histogram_constructor_pair_joint.cu
+      src/treelearner/cuda/cuda_histogram_constructor_pair_joint_code5.cu
+      src/treelearner/cuda/cuda_histogram_constructor_pair_joint_code5_dl.cu
       src/treelearner/cuda/cuda_histogram_constructor_bin8.cu
       src/treelearner/cuda/cuda_histogram_constructor_bin8_quant.cu
       src/treelearner/cuda/cuda_histogram_constructor_bin16.cu
