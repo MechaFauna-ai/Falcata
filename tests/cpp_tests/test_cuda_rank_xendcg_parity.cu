@@ -6,7 +6,6 @@
 #include <cuda_runtime.h>
 #include <gtest/gtest.h>
 #include <Falcata/config.h>
-#include <Falcata/cuda/cuda_random.hpp>
 #include <Falcata/dataset.h>
 
 #include <cmath>
@@ -17,6 +16,8 @@
 #include <string>
 #include <unordered_map>
 #include <vector>
+
+#include <Falcata/cuda/cuda_random.hpp>
 
 #include "../../src/objective/cuda/cuda_rank_objective.hpp"
 
