@@ -405,13 +405,14 @@ TEST(LinearLeafSolver, SolveAndStorePrunesRefitsAndFallsBackOnNonFinite) {
   EXPECT_TRUE(tree.LeafCoeffs(0).empty());
   EXPECT_DOUBLE_EQ(tree.LeafConst(0), 7.25);
 
-  // Non-finite input on refit blends LeafOutput(0) = 7.25 and zeroes coeffs.
+  // Non-finite input on refit blends LeafOutput(0) = 7.25 and decays old coeffs.
+  tree.SetLeafCoeffs(0, {10.0, 20.0});
   tree.SetLeafConst(0, 5.0);
   Falcata::LinearLeafSolver::SolveAndStore(
       &tree, /*leaf=*/0, /*num_feat=*/1, nan_xthx, refit_xtg, {1}, dataset,
       /*lambda=*/0.0, /*is_refit=*/true, /*decay_rate=*/0.6, /*shrinkage=*/0.5,
-      /*old_coeff_idx=*/{0});
+      /*old_coeff_idx=*/{1});
   ASSERT_EQ(tree.LeafCoeffs(0).size(), 1u);
-  EXPECT_DOUBLE_EQ(tree.LeafCoeffs(0)[0], 0.0);
+  EXPECT_NEAR(tree.LeafCoeffs(0)[0], 0.6 * 20.0, 1e-14);
   EXPECT_NEAR(tree.LeafConst(0), 0.6 * 5.0 + 0.4 * 7.25 * 0.5, 1e-14);
 }

@@ -214,18 +214,21 @@ void SolveAndStore(Tree* tree, int leaf, int num_feat,
   }
   if (!SolveNormalEquations(n, xthx, xtg, lambda, coeffs)) {
     // Non-finite normal equations or overflow: fall back to the constant leaf
-    // output (matching the degenerate-leaf branch in LinearTreeLearner).
+    // output (for refit, decay existing feature coefficients toward zero).
     if (is_refit) {
       const double old_const = tree->LeafConst(leaf);
+      const std::vector<double> old_coeffs = tree->LeafCoeffs(leaf);
       tree->SetLeafConst(
           leaf, decay_rate * old_const + (1.0 - decay_rate) * tree->LeafOutput(leaf) * shrinkage);
       tree->SetLeafFeaturesInner(leaf, features_inner);
       std::vector<int> features_raw(features_inner.size());
+      std::vector<double> decayed_coeffs(features_inner.size(), 0.0);
       for (size_t i = 0; i < features_inner.size(); ++i) {
         features_raw[i] = train_data->RealFeatureIndex(features_inner[i]);
+        decayed_coeffs[i] = decay_rate * old_coeffs[old_coeff_idx[i]];
       }
       tree->SetLeafFeatures(leaf, features_raw);
-      tree->SetLeafCoeffs(leaf, std::vector<double>(features_inner.size(), 0.0));
+      tree->SetLeafCoeffs(leaf, decayed_coeffs);
     } else {
       tree->SetLeafFeaturesInner(leaf, {});
       tree->SetLeafFeatures(leaf, {});
