@@ -1,3 +1,4 @@
+# coding: utf-8
 """Bit-exact parity tests for native zero-copy float32 CPU FlatForest traversal."""
 
 import ctypes
@@ -105,10 +106,13 @@ def _predict_fastconfig_f32(
         _safe_call(_LIB.FLC_FastConfigFree(fc))
 
 
-@pytest.mark.parametrize("objective", ["regression", "binary", "multiclass"])
+@pytest.mark.parametrize(
+    "objective,num_class",
+    [("regression", 1), ("binary", 1), ("multiclass", 3), ("multiclass", 5)],
+)
 @pytest.mark.parametrize("zero_as_missing", [False, True])
-def test_flat_f32_bit_exact_objectives_and_edges(objective, zero_as_missing):
-    rng = np.random.default_rng(100 + int(zero_as_missing))
+def test_flat_f32_bit_exact_objectives_and_edges(objective, num_class, zero_as_missing):
+    rng = np.random.default_rng(100 + int(zero_as_missing) + num_class)
     X_train = rng.standard_normal((500, 24), dtype=np.float32)
     X_train[rng.random(X_train.shape) < 0.15] = 0.0
     X_train[rng.random(X_train.shape) < 0.05] = np.nan
@@ -130,8 +134,8 @@ def test_flat_f32_bit_exact_objectives_and_edges(objective, zero_as_missing):
             np.int32
         )
     else:
-        params["num_class"] = 5
-        y = rng.integers(0, 5, size=len(X_train))
+        params["num_class"] = num_class
+        y = rng.integers(0, num_class, size=len(X_train))
 
     bst = flc.train(params, flc.Dataset(X_train, label=y), num_boost_round=16)
 
@@ -321,3 +325,99 @@ def test_flat_f32_fallbacks_categorical_linear_padding_and_early_stop():
             device="cpu",
         ),
     )
+
+
+def test_flat_f32_wide_multiclass_and_vector_leaf():
+    rng = np.random.default_rng(314)
+    # 300 features > 256 exercises tiled multiclass and tiled vector-leaf paths.
+    X_wide = rng.standard_normal((400, 300), dtype=np.float32)
+    y_mc = rng.integers(0, 5, size=len(X_wide))
+    bst_mc = flc.train(
+        {
+            "objective": "multiclass",
+            "num_class": 5,
+            "num_leaves": 31,
+            "device_type": "cpu",
+            "verbose": -1,
+            "seed": 5,
+            "num_threads": 4,
+        },
+        flc.Dataset(X_wide, label=y_mc),
+        num_boost_round=8,
+    )
+    X_wide_test = _make_edge_matrix_f32(64, 300, seed=19)
+    for raw_score in (False, True):
+        ref = bst_mc.predict(
+            X_wide_test.astype(np.float64),
+            raw_score=raw_score,
+            device="cpu",
+            num_threads=4,
+        )
+        got = bst_mc.predict(
+            X_wide_test, raw_score=raw_score, device="cpu", num_threads=4
+        )
+        assert np.array_equal(got, ref)
+        assert _sha256(got) == _sha256(ref)
+
+    # Vector-leaf (multi_regression, leaf_value_dim=3) loaded from model string so it runs on CPU-only builds too
+    for ncol in (24, 300):
+        feat_names = " ".join(f"f{i}" for i in range(ncol))
+        feat_infos = " ".join("none" for _ in range(ncol))
+        trees_txt = []
+        for t in range(5):
+            if t == 4:
+                trees_txt.append(
+                    f"Tree={t}\n"
+                    "num_leaves=1\n"
+                    "num_cat=0\n"
+                    "leaf_value_dim=3\n"
+                    "leaf_value=0.125 -0.25 0.5\n"
+                    "leaf_weight=1\n"
+                    "leaf_count=1\n"
+                    "is_linear=0\n"
+                    "shrinkage=1\n"
+                )
+            else:
+                f0 = (t * 7) % ncol
+                f1 = (t * 13 + 1) % ncol
+                trees_txt.append(
+                    f"Tree={t}\n"
+                    "num_leaves=3\n"
+                    "num_cat=0\n"
+                    f"split_feature={f0} {f1}\n"
+                    "split_gain=1 1\n"
+                    f"threshold={0.1 * (t + 1):.17g} {-0.05 * t:.17g}\n"
+                    "decision_type=8 10\n"
+                    "left_child=1 -2\n"
+                    "right_child=-1 -3\n"
+                    "leaf_value_dim=3\n"
+                    f"leaf_value={0.3 + t} {-0.7 - t} {1.1 + t} {-0.2 + t} {0.4} {-0.9} {0.6} {0.8} {-0.1}\n"
+                    "leaf_weight=1 1 1\n"
+                    "leaf_count=1 1 1\n"
+                    "internal_value=0 0\n"
+                    "internal_weight=3 2\n"
+                    "internal_count=3 2\n"
+                    "is_linear=0\n"
+                    "shrinkage=1\n"
+                )
+        model_str = (
+            "tree\n"
+            "version=v4\n"
+            "num_class=3\n"
+            "num_tree_per_iteration=1\n"
+            "label_index=0\n"
+            f"max_feature_idx={ncol - 1}\n"
+            "objective=multi_regression num_class:3\n"
+            f"feature_names={feat_names}\n"
+            f"feature_infos={feat_infos}\n\n"
+            + "\n".join(trees_txt)
+            + "\nend of trees\n"
+        )
+        bst_vl = flc.Booster(model_str=model_str)
+        X_vl_test = _make_edge_matrix_f32(64, ncol, seed=29 + ncol)
+        for nrow in (1, 7, 64):
+            sub = np.ascontiguousarray(X_vl_test[:nrow])
+            ref = bst_vl.predict(sub.astype(np.float64), device="cpu", num_threads=4)
+            got = bst_vl.predict(sub, device="cpu", num_threads=4)
+            assert np.array_equal(got, ref)
+            assert _sha256(got) == _sha256(ref)

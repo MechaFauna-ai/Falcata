@@ -64,27 +64,6 @@ constexpr float kZeroThresholdF32 = static_cast<float>(kZeroThreshold);
 static_assert(static_cast<double>(kZeroThresholdF32) == kZeroThreshold,
               "kZeroThreshold must be exactly representable in float32");
 
-// Exact largest IEEE-754 float <= t for any non-NaN double t:
-// for every float x (finite, subnormal, +-0.0f, +-inf), static_cast<double>(x) <= t iff x <= FloatThresholdBelow(t).
-// Explicit range guards avoid C++ UB on out-of-range double -> float conversions.
-inline float FloatThresholdBelow(double t) {
-  constexpr double kMaxF32 = static_cast<double>(std::numeric_limits<float>::max());
-  if (t == std::numeric_limits<double>::infinity()) {
-    return std::numeric_limits<float>::infinity();
-  }
-  if (t >= kMaxF32) {
-    return std::numeric_limits<float>::max();
-  }
-  if (t < -kMaxF32) {
-    return -std::numeric_limits<float>::infinity();
-  }
-  float f = static_cast<float>(t);
-  if (static_cast<double>(f) > t) {
-    f = std::nextafter(f, -std::numeric_limits<float>::infinity());
-  }
-  return f;
-}
-
 // Ultra-compact 8-byte AoS internal split node for native float32 CPU inference.
 // Eight nodes fit cleanly in one 64-byte cache line with zero split-line loads.
 // Eligible for kFlatSimple trees with num_leaves <= 128 and split_feature <= 32767.
@@ -140,6 +119,28 @@ struct TreeFlatPacker {
   static constexpr int kMaxFlatFeature = (1 << 30) - 1;
   static constexpr int kMaxCompactLeaves = 128;
   static constexpr int kMaxCompactFeature = (1 << 15) - 1;
+
+  // Exact largest IEEE-754 float <= t for any non-NaN double t:
+  // for every float x (finite, subnormal, +-0.0f, +-inf),
+  // static_cast<double>(x) <= t iff x <= FloatThresholdBelow(t).
+  // Explicit range guards avoid C++ UB on out-of-range double -> float conversions.
+  static inline float FloatThresholdBelow(double t) {
+    constexpr double kMaxF32 = static_cast<double>(std::numeric_limits<float>::max());
+    if (t == std::numeric_limits<double>::infinity()) {
+      return std::numeric_limits<float>::infinity();
+    }
+    if (t >= kMaxF32) {
+      return std::numeric_limits<float>::max();
+    }
+    if (t < -kMaxF32) {
+      return -std::numeric_limits<float>::infinity();
+    }
+    float f = static_cast<float>(t);
+    if (static_cast<double>(f) > t) {
+      f = std::nextafter(f, -std::numeric_limits<float>::infinity());
+    }
+    return f;
+  }
 
   static void Build(const std::vector<std::unique_ptr<Tree>>& models, int leaf_value_dim, FlatForest* out) {
     out->nodes.clear();
@@ -542,12 +543,14 @@ struct TreeFlatPacker {
   }
 };
 
+#ifndef FALCATA_FLAT_ALWAYS_INLINE
 #if defined(__GNUC__) || defined(__clang__)
 #define FALCATA_FLAT_ALWAYS_INLINE __attribute__((always_inline)) inline
 #elif defined(_MSC_VER)
 #define FALCATA_FLAT_ALWAYS_INLINE __forceinline
 #else
 #define FALCATA_FLAT_ALWAYS_INLINE inline
+#endif
 #endif
 
 namespace FlatForestEval {
@@ -876,6 +879,8 @@ inline const double* EvalVectorTreeF32(const FlatForestF32& ff, int t, const flo
 }
 
 }  // namespace FlatForestEval
+
+#undef FALCATA_FLAT_ALWAYS_INLINE
 
 }  // namespace Falcata
 

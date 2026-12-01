@@ -1757,7 +1757,8 @@ class Booster {
   }
 #endif  // LGB_R_BUILD
 
-  bool ShouldUseDenseBatch(int predict_type, int data_type, int32_t nrow, int32_t ncol, int is_row_major) const {
+  bool ShouldUseDenseBatch(int predict_type, int data_type, int32_t nrow, int32_t ncol,
+                           int is_row_major, bool pred_early_stop) const {
     if ((predict_type != C_API_PREDICT_NORMAL && predict_type != C_API_PREDICT_RAW_SCORE) ||
         nrow < 4 || ncol < 0) {
       return false;
@@ -1765,13 +1766,15 @@ class Booster {
     SHARED_LOCK(mutex_);
     const int num_feature = boosting_->MaxFeatureIdx() + 1;
     // Preserve Predictor's sparse-map memory bound for very wide (>100K-feature) inputs unless
-    // the input is row-major float64 or flat-eligible row-major float32 with ncol >= num_feature
-    // (both read directly in place with zero staging buffer).
-    const bool direct_f64 = (data_type == C_API_DTYPE_FLOAT64 && is_row_major && ncol >= num_feature);
-    const bool direct_f32 = (data_type == C_API_DTYPE_FLOAT32 && is_row_major && ncol >= num_feature &&
-                             boosting_->SupportsDenseFloatPredict());
-    if (num_feature > 100000 && !direct_f64 && !direct_f32) {
-      return false;
+    // the input is row-major float64 or flat-eligible row-major float32 (without early stopping)
+    // with ncol >= num_feature, which read directly in place with zero staging buffer.
+    if (num_feature > 100000) {
+      const bool direct_f64 = (data_type == C_API_DTYPE_FLOAT64 && is_row_major && ncol >= num_feature);
+      const bool direct_f32 = (data_type == C_API_DTYPE_FLOAT32 && is_row_major && ncol >= num_feature &&
+                               !pred_early_stop && boosting_->SupportsDenseFloatPredict());
+      if (!direct_f64 && !direct_f32) {
+        return false;
+      }
     }
     return true;
   }
@@ -5906,7 +5909,7 @@ int FLC_BoosterPredictForMat(BoosterHandle handle,
   const Config& config = GetPredictionConfig(parameter, &owned_config);
   OMP_SET_NUM_THREADS(config.num_threads);
   Booster* ref_booster = reinterpret_cast<Booster*>(handle);
-  if (ref_booster->ShouldUseDenseBatch(predict_type, data_type, nrow, ncol, is_row_major)) {
+  if (ref_booster->ShouldUseDenseBatch(predict_type, data_type, nrow, ncol, is_row_major, config.pred_early_stop)) {
     ref_booster->PredictDenseBatch(start_iteration, num_iteration, predict_type, data, data_type,
                                    nrow, ncol, is_row_major, config, out_result, out_len);
   } else {

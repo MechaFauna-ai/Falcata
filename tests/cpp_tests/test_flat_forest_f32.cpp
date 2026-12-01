@@ -119,7 +119,7 @@ TEST(FlatForestF32, FloatThresholdBelowExact) {
   };
 
   for (double t : thresholds) {
-    const float thr = Falcata::FloatThresholdBelow(t);
+    const float thr = Falcata::TreeFlatPacker::FloatThresholdBelow(t);
     std::vector<float> xs = {
         -f_inf,
         -f_max,
@@ -347,6 +347,81 @@ TEST(FlatForestF32, ConcurrentLazyInitAndLeafMutationInvalidation) {
       booster, X_f32.data(), C_API_DTYPE_FLOAT32, nrow, ncol, 1,
       C_API_PREDICT_NORMAL, 0, -1, "num_threads=1", &ref_len, f32_after.data()));
   ExpectBitEqual(ref_after, f32_after, "after_leaf_mutation");
+
+  ASSERT_EQ(0, FLC_BoosterFree(booster));
+}
+
+TEST(FlatForestF32, WideFeatureIndexAboveCompactLimit) {
+  // Feature index 34000 > kMaxCompactFeature (32767) forces 12-byte FlatNodeF32 instead of 8-byte Compact.
+  constexpr int kMaxFeatIdx = 35000;
+  constexpr int kSplitFeat = 34000;
+  std::ostringstream oss;
+  oss << std::setprecision(17);
+  oss << "tree\n"
+      << "version=v4\n"
+      << "num_class=1\n"
+      << "num_tree_per_iteration=1\n"
+      << "label_index=0\n"
+      << "max_feature_idx=" << kMaxFeatIdx << "\n"
+      << "objective=regression\n"
+      << "feature_names=";
+  for (int f = 0; f <= kMaxFeatIdx; ++f) {
+    if (f > 0) oss << ' ';
+    oss << 'f' << f;
+  }
+  oss << "\nfeature_infos=";
+  for (int f = 0; f <= kMaxFeatIdx; ++f) {
+    if (f > 0) oss << ' ';
+    oss << "none";
+  }
+  oss << "\n\n";
+  for (int t = 0; t < 5; ++t) {
+    oss << "Tree=" << t << "\n"
+        << "num_leaves=2\n"
+        << "num_cat=0\n"
+        << "split_feature=" << kSplitFeat << "\n"
+        << "split_gain=1\n"
+        << "threshold=" << (0.1 * (t + 1)) << "\n"
+        << "decision_type=8\n"
+        << "left_child=-1\n"
+        << "right_child=-2\n"
+        << "leaf_value=" << (-1.5 - t) << " " << (2.25 + t) << "\n"
+        << "leaf_weight=1 1\n"
+        << "leaf_count=1 1\n"
+        << "internal_value=0\n"
+        << "internal_weight=2\n"
+        << "internal_count=2\n"
+        << "is_linear=0\n"
+        << "shrinkage=1\n\n";
+  }
+  oss << "end of trees\n";
+  const std::string model_str = oss.str();
+
+  BoosterHandle booster = nullptr;
+  int num_iter = 0;
+  ASSERT_EQ(0, FLC_BoosterLoadModelFromString(model_str.c_str(), &num_iter, &booster));
+
+  const int32_t nrow = 8;
+  const int32_t ncol = kMaxFeatIdx + 1;
+  std::vector<float> X_f32(static_cast<size_t>(nrow) * ncol, 0.0f);
+  std::vector<double> X_f64(static_cast<size_t>(nrow) * ncol, 0.0);
+  const float vals[8] = {
+      std::numeric_limits<float>::quiet_NaN(), 0.0f, 0.1f, 0.25f, 0.35f, 0.45f, 0.55f, 1.0f};
+  for (int32_t r = 0; r < nrow; ++r) {
+    X_f32[static_cast<size_t>(r) * ncol + kSplitFeat] = vals[r];
+    X_f64[static_cast<size_t>(r) * ncol + kSplitFeat] = static_cast<double>(vals[r]);
+  }
+
+  std::vector<double> out_f64(nrow, 0.0);
+  std::vector<double> out_f32(nrow, 0.0);
+  int64_t out_len = 0;
+  ASSERT_EQ(0, FLC_BoosterPredictForMat(
+      booster, X_f64.data(), C_API_DTYPE_FLOAT64, nrow, ncol, 1,
+      C_API_PREDICT_NORMAL, 0, -1, "num_threads=1", &out_len, out_f64.data()));
+  ASSERT_EQ(0, FLC_BoosterPredictForMat(
+      booster, X_f32.data(), C_API_DTYPE_FLOAT32, nrow, ncol, 1,
+      C_API_PREDICT_NORMAL, 0, -1, "num_threads=1", &out_len, out_f32.data()));
+  ExpectBitEqual(out_f64, out_f32, "wide_feat_above_32767");
 
   ASSERT_EQ(0, FLC_BoosterFree(booster));
 }
