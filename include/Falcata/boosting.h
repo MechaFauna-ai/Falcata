@@ -370,7 +370,8 @@ class FALCATA_EXPORT Boosting {
   /*!
   * \brief Whether dense float64 rows need kZeroThreshold sanitization (0 < |v| <= kZeroThreshold -> 0.0)
   *        to guarantee bit-identical output. True conservatively by default; false when every split in the
-  *        forest is a numerical threshold with |threshold| > kZeroThreshold.
+  *        forest is a non-zero-missing numerical threshold with |threshold| > kZeroThreshold or a
+  *        non-zero-missing categorical split, and no linear leaf has active feature terms.
   */
   virtual bool NeedsZeroThresholdSanitize() const { return true; }
 
