@@ -6,6 +6,8 @@
 
 #include "cuda_histogram_constructor_kernels.cuh"
 
+#include <algorithm>
+
 namespace Falcata {
 
 template void CUDAHistogramConstructor::LaunchConstructHistogramKernelInner0<double, DP_SHARED_HIST_SIZE, uint8_t>(const CUDALeafSplitsStruct*, const data_size_t, const uint8_t);
