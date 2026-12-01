@@ -9,7 +9,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
-#include <filesystem>
+#include <filesystem>  // NOLINT(build/c++17) -- test uses std::filesystem::temp_directory_path.
 #include <fstream>
 #include <functional>
 #include <limits>
