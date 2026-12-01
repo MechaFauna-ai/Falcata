@@ -167,6 +167,11 @@ struct TreeIO {
 
 namespace {
 
+/*! \brief number of internal nodes a tree of `num_leaves` leaves has. */
+inline size_t NodeCount(int num_leaves) {
+  return static_cast<size_t>(std::max(0, num_leaves - 1));
+}
+
 /*! \brief per-feature dictionary of the distinct thresholds occurring in the
  *  trees. See docs/design/binary-model-format-plan.md §3.1: bin bounds are NOT
  *  in the model (feature_infos is only [min:max]), so the format carries its
@@ -175,15 +180,11 @@ namespace {
  *  whole-model raw-f64 fallback for refit or text-edited models. */
 // Orders NaN after every number, all NaNs alike. std::less<double> is not a
 // strict weak ordering once a NaN threshold is present (every comparison with
-// it is false), and the set/map below then merge it with an unrelated value:
-// a model with a NaN threshold -- it loads from text, where the split simply
-// sends every value right -- predicted differently after a FALB round trip.
-// Finite values keep their order, so the bytes of ordinary models are unchanged.
-/*! \brief number of internal nodes a tree of `num_leaves` leaves has. */
-inline size_t NodeCount(int num_leaves) {
-  return static_cast<size_t>(std::max(0, num_leaves - 1));
-}
-
+// it is false), which would break the sort/unique/lower_bound below and merge
+// NaN with an unrelated value: a model with a NaN threshold -- it loads from
+// text, where the split simply sends every value right -- would predict
+// differently after a FALB round trip. Finite values keep their order, so the
+// bytes of ordinary models are unchanged.
 struct ThresholdLess {
   bool operator()(double a, double b) const {
     if (std::isnan(a)) return false;
@@ -683,16 +684,9 @@ std::string GBDT::SaveModelToBinary(int start_iteration, int num_iteration,
                    "leaf_value", i);
     }
 
-    auto width = [](uint32_t d) -> size_t {
-      switch (d) {
-        case kDTypeU8: case kDTypeI8: return 1;
-        case kDTypeU16: case kDTypeI16: return 2;
-        case kDTypeU32: case kDTypeI32: case kDTypeF32: return 4;
-        default: return 8;
-      }
-    };
     const size_t feat_width = NarrowedDTypeWidth(feat_dtype);
     const size_t thr_width = (thr_idx_dtype == kDTypeU8) ? 1 : ((thr_idx_dtype == kDTypeU16) ? 2 : 4);
+    const size_t thr_shuffle_width = (thr_idx_dtype == kDTypeU64) ? 8 : thr_width;
     const size_t child_width = NarrowedDTypeWidth(child_dtype);
     const size_t lv_width = f32_leaves ? sizeof(float) : sizeof(double);
 
@@ -773,13 +767,12 @@ std::string GBDT::SaveModelToBinary(int start_iteration, int num_iteration,
     }
     OMP_THROW_EX();
 
-    add_raw_section(kSecSplitFeature, feat_dtype, std::move(feat_buf), width(feat_dtype));
-    add_raw_section(kSecThresholdIdx, thr_idx_dtype, std::move(thr_buf), width(thr_idx_dtype));
+    add_raw_section(kSecSplitFeature, feat_dtype, std::move(feat_buf), feat_width);
+    add_raw_section(kSecThresholdIdx, thr_idx_dtype, std::move(thr_buf), thr_shuffle_width);
     add_raw_section(kSecDecisionType, kDTypeI8, std::move(dt_buf), 1);
-    add_raw_section(kSecLeftChild, child_dtype, std::move(lc_buf), width(child_dtype));
-    add_raw_section(kSecRightChild, child_dtype, std::move(rc_buf), width(child_dtype));
-    add_raw_section(kSecLeafValue, f32_leaves ? kDTypeF32 : kDTypeF64, std::move(lv_buf),
-                    f32_leaves ? 4 : 8);
+    add_raw_section(kSecLeftChild, child_dtype, std::move(lc_buf), child_width);
+    add_raw_section(kSecRightChild, child_dtype, std::move(rc_buf), child_width);
+    add_raw_section(kSecLeafValue, f32_leaves ? kDTypeF32 : kDTypeF64, std::move(lv_buf), lv_width);
   }
   {
     ByteWriter off_w, val_w;

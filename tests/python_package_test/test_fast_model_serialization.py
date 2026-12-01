@@ -6,7 +6,7 @@ bit-for-bit prediction round-trips across numerical, categorical, multiclass, ve
 and linear-tree models.
 """
 
-import hashlib
+import json
 import os
 import subprocess
 import sys
@@ -15,10 +15,6 @@ import numpy as np
 import pytest
 
 import falcata as flc
-
-
-def _sha256_bytes(data: bytes) -> str:
-    return hashlib.sha256(data).hexdigest()
 
 
 def _serialize_hashes_in_subprocess(
@@ -43,8 +39,6 @@ def _serialize_hashes_in_subprocess(
         text=True,
         check=True,
     )
-    import json
-
     return json.loads(proc.stdout.strip().splitlines()[-1])
 
 
@@ -199,13 +193,47 @@ def test_serialization_roundtrip_and_thread_invariance(kind, supports_falb, tmp_
             {"with_stats": True, "with_diagnostics": True},
         ]:
             blob = booster.model_to_binary(**kw)
-            assert _sha256_bytes(blob) == _sha256_bytes(booster.model_to_binary(**kw))
+            assert blob == booster.model_to_binary(**kw)
 
             restored_bin = flc.Booster(model_bin=blob)
             np.testing.assert_array_equal(restored_bin.predict(x), ref_pred)
             np.testing.assert_array_equal(
                 restored_bin.predict(x, raw_score=True), ref_raw
             )
+
+
+def test_parallel_falb_thresholds_and_packing_thread_invariance(tmp_path):
+    """Exercise parallel ThresholdDictionary::Build and tree packing (>= 16384 nodes)."""
+    rng = np.random.default_rng(2026)
+    x = rng.standard_normal((2500, 16)).astype(np.float32)
+    y = (x[:, 0] * 1.3 - x[:, 1] ** 2 + x[:, 2] * x[:, 3]).astype(np.float32)
+    # 300 trees x 63 leaves -> ~18,600 internal nodes (> 16384 threshold)
+    booster = flc.train(
+        {
+            "objective": "regression",
+            "num_leaves": 63,
+            "min_data_in_leaf": 5,
+            "learning_rate": 0.05,
+            "verbose": -1,
+            "device_type": "cpu",
+            "num_threads": 4,
+            "seed": 2026,
+        },
+        flc.Dataset(x, label=y),
+        num_boost_round=300,
+    )
+    ref_raw = booster.predict(x, raw_score=True)
+    model_path = os.fspath(tmp_path / "large_parallel.txt")
+    booster.save_model(model_path)
+
+    h1 = _serialize_hashes_in_subprocess(model_path, 1, True)
+    h4 = _serialize_hashes_in_subprocess(model_path, 4, True)
+    assert h1 == h4
+
+    restored = flc.Booster(
+        model_bin=booster.model_to_binary(with_stats=True, with_diagnostics=True)
+    )
+    np.testing.assert_array_equal(restored.predict(x, raw_score=True), ref_raw)
 
 
 def test_edge_floats_text_and_falb_roundtrip(tmp_path):
