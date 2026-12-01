@@ -834,6 +834,28 @@ class CUDABestSplitFinder {
                                                           const score_t* grad_scale, const score_t* hess_scale,
                                                           bool block_only_list);
 
+#if !defined(__HIP_PLATFORM_AMD__)
+  // Warp-level quantized split finder helpers (cuda_best_split_finder_warp.cuh; double instantiated in
+  // cuda_best_split_finder_warp_fp64.cu, float instantiated in cuda_best_split_finder_warp_fp32.cu).
+  template <typename GAIN_T>
+  int WarpFindWideBlocksPerSM() const;
+
+  template <typename GAIN_T>
+  void LaunchFindBestSplitsDiscretizedForLevelWarpKernelInner(
+    unsigned int blocks,
+    bool wide,
+    int num_narrow,
+    int num_wide,
+    int split,
+    const int* task_order,
+    const CUDAHybridPairDescriptor* pair_descs,
+    int num_pairs,
+    const score_t* grad_scale,
+    const score_t* hess_scale,
+    bool subtract_on_fly,
+    bool indirect);
+#endif  // !defined(__HIP_PLATFORM_AMD__)
+
   template <bool USE_RAND, bool USE_L1, bool USE_SMOOTHING, typename GAIN_T>
   void LaunchFindBestSplitsDiscretizedForLeafKernelInner3(LaunchFindBestSplitsDiscretizedForLeafKernel_PARAMS);
 
