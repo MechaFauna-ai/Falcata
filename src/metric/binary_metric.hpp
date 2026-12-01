@@ -170,9 +170,13 @@ inline const Entry* ParallelRadixSortEntries(
     max_threads = 1;
   }
   constexpr data_size_t kMinChunkPerThread = 4096;
-  const int desired_threads = std::min(
-      max_threads,
-      std::max(1, static_cast<int>(num_data / kMinChunkPerThread)));
+  // The parallel path runs only when every thread of the team gets at least
+  // kMinChunkPerThread rows. A smaller num_threads() would make libgomp retire
+  // the surplus pool threads on every evaluation and re-create them in the next
+  // full-size region, and a full team with idle threads pays the wake-up cost of
+  // all of them at each of the sort's barriers; a serial sort is cheaper than both.
+  const int desired_threads =
+      num_data / kMinChunkPerThread >= max_threads ? max_threads : 1;
 
   if (desired_threads <= 1) {
     data_size_t hist[256] = {0};
