@@ -1076,6 +1076,133 @@ void GBDT::PredictLeafIndexInRange(const double* features, double* output, const
   }
 }
 
+void GBDT::PredictLeafIndexBatchInRange(const double* const* rows, int num_rows, double* output,
+                                        const PredictRange& range) const {
+  if (num_rows <= 0 || range.num_iteration <= 0) {
+    return;
+  }
+  const int start_tree = range.start_iteration * num_tree_per_iteration_;
+  const int num_trees = range.num_iteration * num_tree_per_iteration_;
+  if (num_trees <= 0) {
+    return;
+  }
+  if (num_rows < 4) {
+    for (int r = 0; r < num_rows; ++r) {
+      PredictLeafIndexInRange(rows[r], output + static_cast<size_t>(r) * static_cast<size_t>(num_trees), range);
+    }
+    return;
+  }
+
+  const FlatForest* ff = EnsureFlatForest();
+  const FlatNode* nodes = ff->nodes.data();
+  const FlatTreeMeta* metas = ff->trees.data();
+
+  const int num_feature = max_feature_idx_ + 1;
+  // For <= 512 features (<= 256 KB for a 64-row block, comfortably L2-resident), loop trees outer
+  // with 4-row lockstep inner so each ~1 KB tree stays 100% L1d-resident across the row block.
+  // For very wide rows (> 512 features), loop tree tiles outer and rows inner with 4-tree lockstep
+  // so both the active tree tile (<= 32 KB) and the active row stay L1d-resident.
+  const bool tree_outer_4row = (num_feature <= 512);
+
+  if (tree_outer_4row) {
+    constexpr int kMaxTileRows = 64;
+    constexpr int kTreeTile = 32;
+    // Stack-allocated L1-resident tile buffer (64 * 32 * 4 = 8 KB) with 64-byte cache-line aligned
+    // rows. Filled tree-outer with 4-row lockstep traversal, then flushed sequentially per row
+    // so writes into output[r * num_trees + t] are contiguous cache-line bursts.
+    alignas(64) int tile[kMaxTileRows][kTreeTile];
+    for (int r_start = 0; r_start < num_rows; r_start += kMaxTileRows) {
+      const int block_rows = std::min(kMaxTileRows, num_rows - r_start);
+      const double* const* block_row_ptrs = rows + r_start;
+      for (int t_start = 0; t_start < num_trees; t_start += kTreeTile) {
+        const int tile_len = std::min(kTreeTile, num_trees - t_start);
+        for (int lt = 0; lt < tile_len; ++lt) {
+          const int t = start_tree + t_start + lt;
+          const FlatTreeMeta& meta = metas[t];
+          if (meta.kind == kFlatSimple) {
+            const FlatNode* tnodes = nodes + meta.node_offset;
+            int r = 0;
+            for (; r + 4 <= block_rows; r += 4) {
+              int l0, l1, l2, l3;
+              FlatForestEval::TraverseSimple4Rows(
+                  tnodes,
+                  block_row_ptrs[r], block_row_ptrs[r + 1],
+                  block_row_ptrs[r + 2], block_row_ptrs[r + 3],
+                  &l0, &l1, &l2, &l3);
+              tile[r][lt] = l0;
+              tile[r + 1][lt] = l1;
+              tile[r + 2][lt] = l2;
+              tile[r + 3][lt] = l3;
+            }
+            for (; r < block_rows; ++r) {
+              tile[r][lt] = FlatForestEval::TraverseSimple(tnodes, block_row_ptrs[r]);
+            }
+          } else if (meta.kind == kFlatConst) {
+            for (int r = 0; r < block_rows; ++r) {
+              tile[r][lt] = 0;
+            }
+          } else if (meta.kind == kFlatGeneral) {
+            const FlatNode* tnodes = nodes + meta.node_offset;
+            for (int r = 0; r < block_rows; ++r) {
+              tile[r][lt] = FlatForestEval::TraverseGeneral(tnodes, block_row_ptrs[r]);
+            }
+          } else {
+            const Tree* tree = models_[t].get();
+            for (int r = 0; r < block_rows; ++r) {
+              tile[r][lt] = tree->PredictLeafIndex(block_row_ptrs[r]);
+            }
+          }
+        }
+        for (int r = 0; r < block_rows; ++r) {
+          const int* src = tile[r];
+          double* dst = output + static_cast<size_t>(r_start + r) * static_cast<size_t>(num_trees) +
+                        static_cast<size_t>(t_start);
+          for (int lt = 0; lt < tile_len; ++lt) {
+            dst[lt] = static_cast<double>(src[lt]);
+          }
+        }
+      }
+    }
+  } else {
+    const int tree_blk = ff->tree_block_size;
+    for (int t_start = 0; t_start < num_trees; t_start += tree_blk) {
+      const int t_end = std::min(t_start + tree_blk, num_trees);
+      for (int r = 0; r < num_rows; ++r) {
+        const double* feat = rows[r];
+        double* out_row = output + static_cast<size_t>(r) * static_cast<size_t>(num_trees);
+        int i = t_start;
+        for (; i + 4 <= t_end; i += 4) {
+          const int t = start_tree + i;
+          const FlatTreeMeta& m0 = metas[t];
+          const FlatTreeMeta& m1 = metas[t + 1];
+          const FlatTreeMeta& m2 = metas[t + 2];
+          const FlatTreeMeta& m3 = metas[t + 3];
+          if (m0.kind == kFlatSimple && m1.kind == kFlatSimple &&
+              m2.kind == kFlatSimple && m3.kind == kFlatSimple) {
+            int l0, l1, l2, l3;
+            FlatForestEval::TraverseSimple4Trees(
+                nodes + m0.node_offset, nodes + m1.node_offset,
+                nodes + m2.node_offset, nodes + m3.node_offset,
+                feat, &l0, &l1, &l2, &l3);
+            out_row[i] = l0;
+            out_row[i + 1] = l1;
+            out_row[i + 2] = l2;
+            out_row[i + 3] = l3;
+          } else {
+            out_row[i] = FlatForestEval::EvalLeafIndex(*ff, models_, t, feat);
+            out_row[i + 1] = FlatForestEval::EvalLeafIndex(*ff, models_, t + 1, feat);
+            out_row[i + 2] = FlatForestEval::EvalLeafIndex(*ff, models_, t + 2, feat);
+            out_row[i + 3] = FlatForestEval::EvalLeafIndex(*ff, models_, t + 3, feat);
+          }
+        }
+        for (; i < t_end; ++i) {
+          out_row[i] = FlatForestEval::EvalLeafIndex(*ff, models_, start_tree + i, feat);
+        }
+      }
+    }
+  }
+}
+
 void GBDT::PredictLeafIndexByMapInRange(const std::unordered_map<int, double>& features, double* output,
                                         const PredictRange& range) const {
   int start_tree = range.start_iteration * num_tree_per_iteration_;
