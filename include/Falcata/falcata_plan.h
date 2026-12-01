@@ -691,9 +691,10 @@ struct FalcataPlan {
   // same rows and integer sums per histogram: bit-identical.
   bool bagged_code_view = true;  // key: bagged_code_view
   // the device bagging sample (cuda_bagging.cu) in three kernels instead of a flag pass, a three-kernel global prefix
-  // sum and a scatter: per-block kept counts (__syncthreads_count), one block's scan of the counts (and the bag count),
-  // and a scatter that recomputes each row's Philox draw and ranks it in its block by warp ballots. The same draws
-  // and the same [in-bag ascending | out-of-bag from the tail] index layout: bit-identical.
+  // sum and a scatter: per-tile Philox4x32-10 draws packed into an L2-resident 1-bit/row ballot bitmask plus per-tile
+  // kept counts, one block's vectorized scan of the tile counts (also writing the total bag count to mapped pinned host
+  // memory when available), and a scatter that reads the bitmask from L2 and ranks rows via warp-0 __shfl_up_sync. The
+  // same draws and the same [in-bag ascending | out-of-bag from the tail] index layout: bit-identical.
   bool bagging_fused_scan = true;  // key: bagging_fused_scan
   // multiclass softmax gradients (CUDAMulticlassSoftmax, num_class <= 32): the row's class scores stay in registers
   // (a class capacity of 8, 16 or 32, the runtime class count guarding every unrolled step) instead of the class-major

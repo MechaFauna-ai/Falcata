@@ -2204,12 +2204,14 @@ of the 1024-thread blocks). Scalar-leaf trees without categorical splits, on the
 
 **The bagging sample (`bagging_fused_scan`).** The device bag (`cuda_bagging.cu`) was a flag pass, a three-kernel
 global prefix sum over the flags and a scatter (~60 us per round at 4M rows, five launches and ~32 bytes of traffic
-per row). With the key it is three kernels and no flag array: per-block kept counts (`__syncthreads_count`), one
-block's scan of the block counts (which also holds the bag count the host reads), and a scatter that recomputes each
-row's Philox draw (a pure function of seed, iteration and row) and ranks it in its block by warp ballots: ~38 us at
-4M rows. The same draws and the same [in-bag ascending | out-of-bag from the tail] layout. CUDA builds only (32-lane
-ballots); ROCm keeps the global scan. higgs, bagging 0.5, 63 leaves depth 6 (3 pairs): 1.148 -> 1.125 ms per round
-(1.020, spread 0.002); at 1023 leaves (2 pairs): 2.061 -> 2.045 (1.008).
+per row). With the key it is three kernels and no 4-byte/row flag array: each 512-thread block (2 rows/thread =
+1024-row tile) draws Philox4x32-10 once, packs its 32 warp ballots into an L2-resident 1-bit/row `uint32_t` bitmask
+(125 KB/M rows) and writes its tile kept count; one block scans the tile counts in 4096-block vectorized `int4` passes
+(also writing the total bag count directly to mapped pinned host memory when available); and each block reads its 32
+masks from L2 in one coalesced 128-byte load, scans warp counts in warp 0 via `__shfl_up_sync`, and scatters every row
+without a second Philox pass. The same draws and the same [in-bag ascending | out-of-bag from the tail] layout. CUDA
+builds only (32-lane ballots); ROCm keeps the global scan. higgs, bagging 0.5, 63 leaves depth 6 (3 pairs): 1.148 ->
+1.125 ms per round (1.020, spread 0.002); at 1023 leaves (2 pairs): 2.061 -> 2.045 (1.008).
 
 Same-binary A/B, key off vs on (steady ms per round, median of rounds 150..300 (400 for higgs), tuner on, one
 `$HOME` per run, 2 interleaved pairs; md5-identical in every pair):
