@@ -1519,3 +1519,124 @@ print("COMPACT_CHECK_OK " + json.dumps(forest_bytes))
         mode_forest_bytes["predict_compact=1"]["reg_fast_nan"] < mode_forest_bytes["predict_compact=0"]["reg_fast_nan"]
     )
     assert mode_forest_bytes["predict_compact=1"]["categorical"] < mode_forest_bytes["predict_compact=0"]["categorical"]
+
+
+def test_pred_leaf_tiled_edge_cases():
+    """Tiled PredictLeafKernel exact bit-for-bit equality vs CPU across edge row/tree counts, dtypes, layouts,
+    NaN/-0.0/+-inf, zero_as_missing/use_missing, categorical splits, multiclass, wide unstaged (> 2048 cols),
+    single-leaf trees, and start_iteration/num_iteration slicing."""
+    rng = np.random.default_rng(20261201)
+
+    # 1. 500-tree regression model covering edge row counts {0, 1, 17, 33, 4097} and tree counts {1, 3, 127, 129, 500}
+    X_tr = _features(rng, 600, 16)
+    y_tr = np.nansum(X_tr[:, :4], axis=1) + 0.1 * rng.normal(size=len(X_tr))
+    bst_500 = lgb.train(_base(objective="regression", num_leaves=15), lgb.Dataset(X_tr, y_tr), num_boost_round=500)
+
+    X_test = _features(rng, 4097, 16)
+    # Inject special IEEE-754 edge values into the first rows so every small slice sees them
+    special_vals = (np.nan, -0.0, 0.0, 1e-36, -1e-36, np.inf, -np.inf, 1e38, -1e38)
+    for idx, val in enumerate(special_vals):
+        X_test[idx, :] = val
+    # Also include exact split threshold probes at the front (_probe_rows puts 64 random rows first)
+    probes = _probe_rows(bst_500, X_tr, rng)[64:160]
+    X_test[len(special_vals) : len(special_vals) + len(probes)] = probes
+
+    for dtype, order in itertools.product((np.float32, np.float64), ("C", "F")):
+        arr = np.asarray(X_test, dtype=dtype, order=order)
+        for nrow in (0, 1, 17, 33, 4097):
+            sub = np.asarray(arr[:nrow], order=order)
+            for start, num in ((0, 1), (0, 3), (0, 127), (0, 129), (0, 500), (7, 129), (370, 130), (500, 5)):
+                _assert_same(bst_500, sub, pred_leaf=True, start_iteration=start, num_iteration=num)
+        # Staged path with fewer and extra columns (exercises SMEM zero-fill past num_col)
+        _assert_same(bst_500, np.asarray(arr[:35, :-3], order=order), pred_leaf=True, predict_disable_shape_check=True)
+        extra_narrow = np.asarray(np.hstack([arr[:35], arr[:35, :4]]), order=order)
+        _assert_same(bst_500, extra_narrow, pred_leaf=True, predict_disable_shape_check=True)
+
+    # 2. Non-fast_nan_missing models (zero_as_missing=True and use_missing=False)
+    for extra in ({"zero_as_missing": True}, {"use_missing": False}):
+        bst_m = lgb.train(
+            _base(objective="regression", num_leaves=15, **extra), lgb.Dataset(X_tr, y_tr), num_boost_round=135
+        )
+        for dtype in (np.float32, np.float64):
+            sub = X_test[:137].astype(dtype)
+            _assert_same(bst_m, sub, pred_leaf=True)
+            _assert_same(bst_m, sub, pred_leaf=True, start_iteration=5, num_iteration=129)
+
+    # 3. Categorical trees across edge row/tree counts and float32/float64
+    Xc = _features(rng, 1000, 12, categorical=(1, 4, 7))
+    yc = (Xc[:, 1] % 5) + np.nan_to_num(Xc[:, 0])
+    bst_cat = lgb.train(
+        _base(objective="regression", max_cat_to_onehot=1, num_leaves=15),
+        lgb.Dataset(Xc, yc, categorical_feature=[1, 4, 7]),
+        num_boost_round=135,
+    )
+    Xc_test = _features(rng, 513, 12, categorical=(1, 4, 7))
+    Xc_test[0, :] = np.nan
+    Xc_test[1, :] = -0.0
+    Xc_test[2, :] = np.inf
+    Xc_test[3, :] = -np.inf
+    for dtype, order in itertools.product((np.float32, np.float64), ("C", "F")):
+        arr_c = np.asarray(Xc_test, dtype=dtype, order=order)
+        for nrow in (1, 17, 33, 513):
+            sub = np.asarray(arr_c[:nrow], order=order)
+            for start, num in ((0, 1), (0, 127), (0, 129), (4, 130)):
+                _assert_same(bst_cat, sub, pred_leaf=True, start_iteration=start, num_iteration=num)
+
+    # 4. Multiclass (num_tree = num_iteration * num_class) with iteration slicing
+    yk = np.digitize(y_tr, np.quantile(y_tr, [0.25, 0.5, 0.75])).astype(float)
+    bst_mc = lgb.train(
+        _base(objective="multiclass", num_class=4, num_leaves=15), lgb.Dataset(X_tr, yk), num_boost_round=40
+    )
+    for dtype, order in itertools.product((np.float32, np.float64), ("C", "F")):
+        arr_mc = np.asarray(X_test[:137], dtype=dtype, order=order)
+        for nrow in (1, 17, 33, 137):
+            sub = np.asarray(arr_mc[:nrow], order=order)
+            for start, num in ((0, 1), (0, 32), (3, 33), (0, 40)):
+                _assert_same(bst_mc, sub, pred_leaf=True, start_iteration=start, num_iteration=num)
+
+    # 5. Wide features (> 2048 cols -> unstaged GlobalRow path) + predict_disable_shape_check
+    n_wide = 2100
+    Xw = rng.normal(size=(250, n_wide)).astype(np.float32)
+    Xw[rng.random(Xw.shape) < 0.05] = np.nan
+    yw = np.nansum(Xw[:, :4], axis=1) + np.nansum(Xw[:, -4:], axis=1)
+    bst_wide = lgb.train(
+        _base(objective="regression", num_leaves=15, feature_fraction=0.5),
+        lgb.Dataset(Xw, yw),
+        num_boost_round=135,
+    )
+    # Confirm the wide model actually splits on a feature >= 2048 so ChooseLeafPlan takes STAGE=false
+    max_wide_feat = -1
+
+    def _find_max_feat(node):
+        nonlocal max_wide_feat
+        if "split_index" in node:
+            max_wide_feat = max(max_wide_feat, int(node["split_feature"]))
+            _find_max_feat(node["left_child"])
+            _find_max_feat(node["right_child"])
+
+    for tree_info in bst_wide.dump_model()["tree_info"]:
+        _find_max_feat(tree_info["tree_structure"])
+    assert max_wide_feat >= 2048, f"expected wide model to split on feature >= 2048, got {max_wide_feat}"
+    Xw_test = rng.normal(size=(129, n_wide))
+    Xw_test[0, :] = np.nan
+    Xw_test[1, :] = -0.0
+    Xw_test[2, :] = np.inf
+    Xw_test[3, :] = -np.inf
+    for dtype in (np.float32, np.float64):
+        arr_w = np.ascontiguousarray(Xw_test, dtype=dtype)
+        for nrow in (1, 17, 33, 129):
+            _assert_same(bst_wide, arr_w[:nrow], pred_leaf=True)
+            _assert_same(bst_wide, arr_w[:nrow], pred_leaf=True, start_iteration=5, num_iteration=129)
+        # Fewer and extra columns with predict_disable_shape_check=True
+        _assert_same(
+            bst_wide, np.ascontiguousarray(arr_w[:35, :-100]), pred_leaf=True, predict_disable_shape_check=True
+        )
+        extra_cols = np.ascontiguousarray(np.hstack([arr_w[:35], arr_w[:35, :32]]))
+        _assert_same(bst_wide, extra_cols, pred_leaf=True, predict_disable_shape_check=True)
+
+    # 6. Single-leaf trees (num_used_features == 0)
+    bst_flat = lgb.train(
+        _base(objective="regression", min_data_in_leaf=10_000), lgb.Dataset(X_tr, y_tr), num_boost_round=5
+    )
+    for dtype in (np.float32, np.float64):
+        _assert_same(bst_flat, X_test[:35].astype(dtype), pred_leaf=True)

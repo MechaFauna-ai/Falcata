@@ -324,6 +324,13 @@ std::string GBDT::ModelToIfElse(int num_iteration) const {
   str_buf << "\t" << "}" << '\n';
   str_buf << "}" << '\n';
 
+  str_buf << "void GBDT::PredictLeafIndexBatchInRange(const double* const* rows, int num_rows, double* output, const PredictRange& range) const {" << '\n';
+  str_buf << "\t" << "int total_tree = range.num_iteration * num_tree_per_iteration_;" << '\n';
+  str_buf << "\t" << "for (int r = 0; r < num_rows; ++r) {" << '\n';
+  str_buf << "\t\t" << "PredictLeafIndexInRange(rows[r], output + static_cast<size_t>(r) * static_cast<size_t>(total_tree), range);" << '\n';
+  str_buf << "\t" << "}" << '\n';
+  str_buf << "}" << '\n';
+
   // PredictLeafIndexByMap
   str_buf << "double (*PredictTreeLeafByMapPtr[])(const std::unordered_map<int, double>&) = { ";
   for (int i = 0; i < num_used_model; ++i) {
@@ -395,36 +402,58 @@ bool GBDT::SaveModelToIfElse(int num_iteration, const char* filename) const {
 }
 
 std::string GBDT::SaveModelToString(int start_iteration, int num_iteration, int feature_importance_type) const {
-  std::stringstream ss;
-  Common::C_stringstream(ss);
+  auto append_joined_strings = [](const std::vector<std::string>& strs, std::string* out) {
+    for (size_t i = 0; i < strs.size(); ++i) {
+      if (i > 0) {
+        out->push_back(' ');
+      }
+      out->append(strs[i]);
+    }
+  };
+
+  std::string header;
+  header.reserve(256 + feature_names_.size() * 16 + feature_infos_.size() * 24);
 
   // output model type
-  ss << SubModelName() << '\n';
-  ss << "version=" << kModelVersion << '\n';
+  header.append(SubModelName());
+  header.append("\nversion=");
+  header.append(kModelVersion);
   // output number of class
-  ss << "num_class=" << num_class_ << '\n';
-  ss << "num_tree_per_iteration=" << num_tree_per_iteration_ << '\n';
+  header.append("\nnum_class=");
+  CommonC::AppendIntToString(num_class_, &header);
+  header.append("\nnum_tree_per_iteration=");
+  CommonC::AppendIntToString(num_tree_per_iteration_, &header);
   // output label index
-  ss << "label_index=" << label_idx_ << '\n';
+  header.append("\nlabel_index=");
+  CommonC::AppendIntToString(label_idx_, &header);
   // output max_feature_idx
-  ss << "max_feature_idx=" << max_feature_idx_ << '\n';
+  header.append("\nmax_feature_idx=");
+  CommonC::AppendIntToString(max_feature_idx_, &header);
+  header.push_back('\n');
   // output objective
   if (objective_function_ != nullptr) {
-    ss << "objective=" << objective_function_->ToString() << '\n';
+    header.append("objective=");
+    header.append(objective_function_->ToString());
+    header.push_back('\n');
   }
 
   if (average_output_) {
-    ss << "average_output" << '\n';
+    header.append("average_output\n");
   }
 
-  ss << "feature_names=" << CommonC::Join(feature_names_, " ") << '\n';
+  header.append("feature_names=");
+  append_joined_strings(feature_names_, &header);
+  header.push_back('\n');
 
-  if (monotone_constraints_.size() != 0) {
-    ss << "monotone_constraints=" << CommonC::Join(monotone_constraints_, " ")
-       << '\n';
+  if (!monotone_constraints_.empty()) {
+    header.append("monotone_constraints=");
+    CommonC::AppendArrayToString(monotone_constraints_, monotone_constraints_.size(), &header);
+    header.push_back('\n');
   }
 
-  ss << "feature_infos=" << CommonC::Join(feature_infos_, " ") << '\n';
+  header.append("feature_infos=");
+  append_joined_strings(feature_infos_, &header);
+  header.push_back('\n');
 
   int num_used_model = static_cast<int>(models_.size());
   int total_iteration = num_used_model / num_tree_per_iteration_;
@@ -436,9 +465,23 @@ std::string GBDT::SaveModelToString(int start_iteration, int num_iteration, int 
   }
 
   int start_model = start_iteration * num_tree_per_iteration_;
+  const int num_trees = std::max(0, num_used_model - start_model);
 
-  std::vector<std::string> tree_strs(num_used_model - start_model);
-  std::vector<size_t> tree_sizes(num_used_model - start_model);
+  // Pre-format the common shrinkage once on the main thread so worker threads
+  // avoid per-tree std::stringstream + std::locale::classic() contention while
+  // staying 100% byte-identical for every double bit pattern.
+  double common_shrinkage = 1.0;
+  std::string common_shrinkage_str;
+  if (num_trees > 0) {
+    common_shrinkage = models_[num_trees > 1 ? start_model + 1 : start_model]->shrinkage();
+    std::stringstream shrink_buf;
+    Common::C_stringstream(shrink_buf);
+    shrink_buf << common_shrinkage;
+    common_shrinkage_str = shrink_buf.str();
+  }
+
+  std::vector<std::string> tree_strs(num_trees);
+  std::vector<size_t> tree_sizes(num_trees);
   // output tree models
   // An exception escaping an OpenMP region calls std::terminate, and a tree
   // string can be huge (a categorical bitset over large category ids), so a
@@ -448,21 +491,28 @@ std::string GBDT::SaveModelToString(int start_iteration, int num_iteration, int 
   for (int i = start_model; i < num_used_model; ++i) {
     OMP_LOOP_EX_BEGIN();
     const int idx = i - start_model;
-    tree_strs[idx] = "Tree=" + std::to_string(idx) + '\n';
-    tree_strs[idx] += models_[i]->ToString() + '\n';
-    tree_sizes[idx] = tree_strs[idx].size();
+    std::string& tree_str = tree_strs[idx];
+    tree_str.reserve(models_[i]->EstimateTextSize() + 24);
+    tree_str.append("Tree=");
+    CommonC::AppendIntToString(idx, &tree_str);
+    tree_str.push_back('\n');
+    const double s = models_[i]->shrinkage();
+    const std::string* preformatted =
+        (std::memcmp(&s, &common_shrinkage, sizeof(double)) == 0) ? &common_shrinkage_str : nullptr;
+    models_[i]->AppendToString(&tree_str, preformatted);
+    tree_str.push_back('\n');
+    tree_sizes[idx] = tree_str.size();
     OMP_LOOP_EX_END();
   }
   OMP_THROW_EX();
 
-  ss << "tree_sizes=" << CommonC::Join(tree_sizes, " ") << '\n';
-  ss << '\n';
+  header.append("tree_sizes=");
+  CommonC::AppendArrayToString(tree_sizes, tree_sizes.size(), &header);
+  header.append("\n\n");
 
-  for (int i = 0; i < num_used_model - start_model; ++i) {
-    ss << tree_strs[i];
-    tree_strs[i].clear();
-  }
-  ss << "end of trees" << "\n";
+  std::string footer;
+  footer.reserve(512);
+  footer.append("end of trees\n");
   std::vector<double> feature_importances = FeatureImportance(
       num_iteration, feature_importance_type);
   // store the importance first
@@ -479,12 +529,15 @@ std::string GBDT::SaveModelToString(int start_iteration, int num_iteration, int 
                       const std::pair<size_t, std::string>& rhs) {
     return lhs.first > rhs.first;
   });
-  ss << '\n' << "feature_importances:" << '\n';
+  footer.append("\nfeature_importances:\n");
   for (size_t i = 0; i < pairs.size(); ++i) {
-    ss << pairs[i].second << "=" << std::to_string(pairs[i].first) << '\n';
+    footer.append(pairs[i].second);
+    footer.push_back('=');
+    CommonC::AppendIntToString(pairs[i].first, &footer);
+    footer.push_back('\n');
   }
   if (config_ != nullptr) {
-    ss << "\nparameters:" << '\n';
+    footer.append("\nparameters:\n");
     std::string param_dump = config_->ToString();
     if (config_->device_type_from_auto) {
       // the device was chosen by the unset-means-auto probe on THIS machine;
@@ -495,19 +548,33 @@ std::string GBDT::SaveModelToString(int start_iteration, int num_iteration, int 
         param_dump.replace(pos, from.size(), "[device_type: cpu]");
       }
     }
-    ss << param_dump << "\n";
-    ss << "end of parameters" << '\n';
+    footer.append(param_dump);
+    footer.append("\nend of parameters\n");
   } else if (!loaded_parameter_.empty()) {
-    ss << "\nparameters:" << '\n';
-    ss << loaded_parameter_ << "\n";
-    ss << "end of parameters" << '\n';
+    footer.append("\nparameters:\n");
+    footer.append(loaded_parameter_);
+    footer.append("\nend of parameters\n");
   }
   if (!parser_config_str_.empty()) {
-    ss << "\nparser:" << '\n';
-    ss << parser_config_str_ << "\n";
-    ss << "end of parser" << '\n';
+    footer.append("\nparser:\n");
+    footer.append(parser_config_str_);
+    footer.append("\nend of parser\n");
   }
-  return ss.str();
+
+  size_t total_size = header.size() + footer.size();
+  for (size_t sz : tree_sizes) {
+    total_size += sz;
+  }
+
+  std::string result;
+  result.reserve(total_size);
+  result.append(header);
+  for (int i = 0; i < num_trees; ++i) {
+    result.append(tree_strs[i]);
+    std::string().swap(tree_strs[i]);
+  }
+  result.append(footer);
+  return result;
 }
 
 bool GBDT::SaveModelToFile(int start_iteration, int num_iteration, int feature_importance_type, const char* filename) const {

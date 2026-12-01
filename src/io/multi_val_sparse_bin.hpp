@@ -15,7 +15,24 @@
 #include <cstring>
 #include <limits>
 #include <string>
+#include <type_traits>
 #include <vector>
+
+#if defined(__SSE2__) || (defined(_M_X64) && !defined(_M_ARM64EC)) || \
+    (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
+#include <emmintrin.h>
+#define FALCATA_MVSB_USE_SSE2 1
+#else
+#define FALCATA_MVSB_USE_SSE2 0
+#endif
+
+#if defined(_MSC_VER)
+#define FALCATA_MVSB_RESTRICT __restrict
+#elif defined(__GNUC__) || defined(__clang__)
+#define FALCATA_MVSB_RESTRICT __restrict__
+#else
+#define FALCATA_MVSB_RESTRICT
+#endif
 
 namespace Falcata {
 
@@ -151,9 +168,54 @@ class MultiValSparseBin : public MultiValBin {
                                const score_t* gradients,
                                const score_t* hessians, hist_t* out) const {
     data_size_t i = start;
-    hist_t* grad = out;
-    hist_t* hess = out + 1;
-    const VAL_T* data_ptr = data_.data();
+    hist_t* FALCATA_MVSB_RESTRICT out_ptr = out;
+    const VAL_T* FALCATA_MVSB_RESTRICT data_ptr = data_.data();
+    const INDEX_T* FALCATA_MVSB_RESTRICT row_ptr_base = row_ptr_.data();
+
+    auto acc_row = [&](const INDEX_T j_start, const INDEX_T j_end,
+                       const score_t gradient, const score_t hessian) {
+      const VAL_T* FALCATA_MVSB_RESTRICT row_data = data_ptr + j_start;
+      const size_t row_len = static_cast<size_t>(j_end - j_start);
+      const size_t row_len_unroll = row_len & ~static_cast<size_t>(3);
+#if FALCATA_MVSB_USE_SSE2
+      if constexpr (std::is_same<hist_t, double>::value) {
+        const __m128d gh = _mm_set_pd(static_cast<double>(hessian),
+                                      static_cast<double>(gradient));
+        size_t j = 0;
+        for (; j < row_len_unroll; j += 4) {
+          const size_t ti0 = static_cast<size_t>(static_cast<uint32_t>(row_data[j])) << 1;
+          const size_t ti1 = static_cast<size_t>(static_cast<uint32_t>(row_data[j + 1])) << 1;
+          const size_t ti2 = static_cast<size_t>(static_cast<uint32_t>(row_data[j + 2])) << 1;
+          const size_t ti3 = static_cast<size_t>(static_cast<uint32_t>(row_data[j + 3])) << 1;
+          _mm_storeu_pd(out_ptr + ti0, _mm_add_pd(_mm_loadu_pd(out_ptr + ti0), gh));
+          _mm_storeu_pd(out_ptr + ti1, _mm_add_pd(_mm_loadu_pd(out_ptr + ti1), gh));
+          _mm_storeu_pd(out_ptr + ti2, _mm_add_pd(_mm_loadu_pd(out_ptr + ti2), gh));
+          _mm_storeu_pd(out_ptr + ti3, _mm_add_pd(_mm_loadu_pd(out_ptr + ti3), gh));
+        }
+        for (; j < row_len; ++j) {
+          const size_t ti = static_cast<size_t>(static_cast<uint32_t>(row_data[j])) << 1;
+          _mm_storeu_pd(out_ptr + ti, _mm_add_pd(_mm_loadu_pd(out_ptr + ti), gh));
+        }
+      } else {
+        const hist_t g_val = static_cast<hist_t>(gradient);
+        const hist_t h_val = static_cast<hist_t>(hessian);
+        for (size_t j = 0; j < row_len; ++j) {
+          const size_t ti = static_cast<size_t>(static_cast<uint32_t>(row_data[j])) << 1;
+          out_ptr[ti] += g_val;
+          out_ptr[ti + 1] += h_val;
+        }
+      }
+#else
+      const hist_t g_val = static_cast<hist_t>(gradient);
+      const hist_t h_val = static_cast<hist_t>(hessian);
+      for (size_t j = 0; j < row_len; ++j) {
+        const size_t ti = static_cast<size_t>(static_cast<uint32_t>(row_data[j])) << 1;
+        out_ptr[ti] += g_val;
+        out_ptr[ti + 1] += h_val;
+      }
+#endif
+    };
+
     if (USE_PREFETCH) {
       const data_size_t pf_offset = 32 / sizeof(VAL_T);
       const data_size_t pf_end = end - pf_offset;
@@ -166,30 +228,22 @@ class MultiValSparseBin : public MultiValBin {
           PREFETCH_T0(gradients + pf_idx);
           PREFETCH_T0(hessians + pf_idx);
         }
-        PREFETCH_T0(row_ptr_.data() + pf_idx);
-        PREFETCH_T0(data_ptr + row_ptr_[pf_idx]);
-        const auto j_start = RowPtr(idx);
-        const auto j_end = RowPtr(idx + 1);
+        PREFETCH_T0(row_ptr_base + pf_idx);
+        PREFETCH_T0(data_ptr + row_ptr_base[pf_idx]);
+        const auto j_start = row_ptr_base[idx];
+        const auto j_end = row_ptr_base[idx + 1];
         const score_t gradient = ORDERED ? gradients[i] : gradients[idx];
         const score_t hessian = ORDERED ? hessians[i] : hessians[idx];
-        for (auto j = j_start; j < j_end; ++j) {
-          const auto ti = static_cast<uint32_t>(data_ptr[j]) << 1;
-          grad[ti] += gradient;
-          hess[ti] += hessian;
-        }
+        acc_row(j_start, j_end, gradient, hessian);
       }
     }
     for (; i < end; ++i) {
       const auto idx = USE_INDICES ? data_indices[i] : i;
-      const auto j_start = RowPtr(idx);
-      const auto j_end = RowPtr(idx + 1);
+      const auto j_start = row_ptr_base[idx];
+      const auto j_end = row_ptr_base[idx + 1];
       const score_t gradient = ORDERED ? gradients[i] : gradients[idx];
       const score_t hessian = ORDERED ? hessians[i] : hessians[idx];
-      for (auto j = j_start; j < j_end; ++j) {
-        const auto ti = static_cast<uint32_t>(data_ptr[j]) << 1;
-        grad[ti] += gradient;
-        hess[ti] += hessian;
-      }
+      acc_row(j_start, j_end, gradient, hessian);
     }
   }
 
@@ -242,7 +296,7 @@ class MultiValSparseBin : public MultiValBin {
         const auto j_end = RowPtr(idx + 1);
         const int16_t gradient_16 = ORDERED ? gradients_and_hessians_ptr[i] : gradients_and_hessians_ptr[idx];
         const PACKED_HIST_T gradient_packed = (HIST_BITS == 8) ? gradient_16 :
-          ((static_cast<PACKED_HIST_T>(static_cast<int8_t>(gradient_16 >> 8)) << HIST_BITS) |
+          ((static_cast<PACKED_HIST_T>(static_cast<int8_t>(gradient_16 >> 8)) * (PACKED_HIST_T{1} << HIST_BITS)) |
           static_cast<PACKED_HIST_T>(gradient_16 & 0xff));
         for (auto j = j_start; j < j_end; ++j) {
           const auto ti = static_cast<uint32_t>(data_ptr[j]);
@@ -256,7 +310,7 @@ class MultiValSparseBin : public MultiValBin {
       const auto j_end = RowPtr(idx + 1);
       const int16_t gradient_16 = ORDERED ? gradients_and_hessians_ptr[i] : gradients_and_hessians_ptr[idx];
       const PACKED_HIST_T gradient_packed = (HIST_BITS == 8) ? gradient_16 :
-          ((static_cast<PACKED_HIST_T>(static_cast<int8_t>(gradient_16 >> 8)) << HIST_BITS) |
+          ((static_cast<PACKED_HIST_T>(static_cast<int8_t>(gradient_16 >> 8)) * (PACKED_HIST_T{1} << HIST_BITS)) |
           static_cast<PACKED_HIST_T>(gradient_16 & 0xff));
       for (auto j = j_start; j < j_end; ++j) {
         const auto ti = static_cast<uint32_t>(data_ptr[j]);
@@ -414,22 +468,28 @@ class MultiValSparseBin : public MultiValBin {
         if (size + (j_end - j_start) > static_cast<INDEX_T>(buf.size())) {
           buf.resize(size + (j_end - j_start) * pre_alloc_size);
         }
-        int k = 0;
-        const auto pre_size = size;
-        for (auto j = j_start; j < j_end; ++j) {
-          const auto val = other->data_[j];
-          if (SUBCOL) {
+        if constexpr (!SUBCOL) {
+          const auto len = j_end - j_start;
+          if (len > 0) {
+            std::memcpy(buf.data() + size, other->data_.data() + j_start,
+                        static_cast<size_t>(len) * sizeof(VAL_T));
+            size += len;
+          }
+          row_ptr_[i + 1] = len;
+        } else {
+          int k = 0;
+          const auto pre_size = size;
+          for (auto j = j_start; j < j_end; ++j) {
+            const auto val = other->data_[j];
             while (val >= upper_r[k]) {
               ++k;
             }
             if (val >= lower_r[k]) {
               buf[size++] = static_cast<VAL_T>(val - delta[k]);
             }
-          } else {
-            buf[size++] = val;
           }
+          row_ptr_[i + 1] = size - pre_size;
         }
-        row_ptr_[i + 1] = size - pre_size;
       }
       sizes[tid] = size;
     }
