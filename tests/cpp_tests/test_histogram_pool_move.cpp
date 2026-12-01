@@ -148,7 +148,8 @@ TEST(FeatureHistogram, CategoricalSortTiesAndNaNMatchStableSort) {
   }
 
   // Case 2: Zero grad and zero hess with cat_smooth == 0 produces 0/0 = NaN CTR.
-  // Verify NaN-guarded fallback does not crash/UB and finds a valid split.
+  // Verify the NaN-guarded fallback preserves the legacy std::stable_sort path
+  // and finds a valid split.
   {
     std::vector<Falcata::hist_t> data(static_cast<size_t>(meta.num_bin) * 2, 0.0);
     double sum_g = 0.0;

@@ -2665,106 +2665,81 @@ void Dataset::ConstructHistogramsInner(
   auto ptr_ordered_hess = hessians;
   if (num_used_dense_group > 0) {
     constexpr data_size_t kGatherPrefetchOffset = 16;
+    auto parallel_gather_blocks = [&](auto&& block_fn) {
+      if (num_data <= 0) {
+        return;
+      }
+      int n_block = 1;
+      int64_t block_size = static_cast<int64_t>(num_data);
+      if (num_data >= 1024) {
+        Threading::BlockInfo<int64_t>(
+            OMP_NUM_THREADS(), static_cast<int64_t>(num_data), 512,
+            &n_block, &block_size);
+      }
+  #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static, 1) if (n_block > 1)
+      for (int b = 0; b < n_block; ++b) {
+        const int64_t start64 = static_cast<int64_t>(b) * block_size;
+        if (start64 >= num_data) {
+          continue;
+        }
+        const data_size_t start = static_cast<data_size_t>(start64);
+        const data_size_t end = static_cast<data_size_t>(
+            std::min<int64_t>(start64 + block_size, num_data));
+        block_fn(start, end);
+      }
+    };
     if (USE_QUANT_GRAD) {
       int16_t* ordered_gradients_and_hessians = reinterpret_cast<int16_t*>(ordered_gradients);
       const int16_t* gradients_and_hessians = reinterpret_cast<const int16_t*>(gradients);
       if (USE_INDICES) {
-        if (num_data > 0) {
-          int n_block = 1;
-          data_size_t block_size = num_data;
-          if (num_data >= 1024) {
-            Threading::BlockInfo<data_size_t>(OMP_NUM_THREADS(), num_data, 512,
-                                              &n_block, &block_size);
+        parallel_gather_blocks([&](data_size_t start, data_size_t end) {
+          data_size_t i = start;
+          const data_size_t pf_end = end - kGatherPrefetchOffset;
+          for (; i < pf_end; ++i) {
+            PREFETCH_T0(gradients_and_hessians + data_indices[i + kGatherPrefetchOffset]);
+            ordered_gradients_and_hessians[i] = gradients_and_hessians[data_indices[i]];
           }
-  #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static, 1) if (n_block > 1)
-          for (int b = 0; b < n_block; ++b) {
-            const int64_t start64 = static_cast<int64_t>(b) * block_size;
-            if (start64 >= num_data) {
-              continue;
-            }
-            const data_size_t start = static_cast<data_size_t>(start64);
-            const data_size_t end = static_cast<data_size_t>(
-                std::min<int64_t>(start64 + block_size, num_data));
-            data_size_t i = start;
-            const data_size_t pf_end = end - kGatherPrefetchOffset;
-            for (; i < pf_end; ++i) {
-              PREFETCH_T0(gradients_and_hessians + data_indices[i + kGatherPrefetchOffset]);
-              ordered_gradients_and_hessians[i] = gradients_and_hessians[data_indices[i]];
-            }
-            for (; i < end; ++i) {
-              ordered_gradients_and_hessians[i] = gradients_and_hessians[data_indices[i]];
-            }
+          for (; i < end; ++i) {
+            ordered_gradients_and_hessians[i] = gradients_and_hessians[data_indices[i]];
           }
-        }
+        });
         ptr_ordered_grad = reinterpret_cast<const score_t*>(ordered_gradients);
         ptr_ordered_hess = nullptr;
       }
     } else {
       if (USE_INDICES) {
         if (USE_HESSIAN) {
-          if (num_data > 0) {
-            int n_block = 1;
-            data_size_t block_size = num_data;
-            if (num_data >= 1024) {
-              Threading::BlockInfo<data_size_t>(OMP_NUM_THREADS(), num_data, 512,
-                                                &n_block, &block_size);
+          parallel_gather_blocks([&](data_size_t start, data_size_t end) {
+            data_size_t i = start;
+            const data_size_t pf_end = end - kGatherPrefetchOffset;
+            for (; i < pf_end; ++i) {
+              const data_size_t pf_idx = data_indices[i + kGatherPrefetchOffset];
+              PREFETCH_T0(gradients + pf_idx);
+              PREFETCH_T0(hessians + pf_idx);
+              const data_size_t idx = data_indices[i];
+              ordered_gradients[i] = gradients[idx];
+              ordered_hessians[i] = hessians[idx];
             }
-  #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static, 1) if (n_block > 1)
-            for (int b = 0; b < n_block; ++b) {
-              const int64_t start64 = static_cast<int64_t>(b) * block_size;
-              if (start64 >= num_data) {
-                continue;
-              }
-              const data_size_t start = static_cast<data_size_t>(start64);
-              const data_size_t end = static_cast<data_size_t>(
-                  std::min<int64_t>(start64 + block_size, num_data));
-              data_size_t i = start;
-              const data_size_t pf_end = end - kGatherPrefetchOffset;
-              for (; i < pf_end; ++i) {
-                const data_size_t pf_idx = data_indices[i + kGatherPrefetchOffset];
-                PREFETCH_T0(gradients + pf_idx);
-                PREFETCH_T0(hessians + pf_idx);
-                const data_size_t idx = data_indices[i];
-                ordered_gradients[i] = gradients[idx];
-                ordered_hessians[i] = hessians[idx];
-              }
-              for (; i < end; ++i) {
-                const data_size_t idx = data_indices[i];
-                ordered_gradients[i] = gradients[idx];
-                ordered_hessians[i] = hessians[idx];
-              }
+            for (; i < end; ++i) {
+              const data_size_t idx = data_indices[i];
+              ordered_gradients[i] = gradients[idx];
+              ordered_hessians[i] = hessians[idx];
             }
-          }
+          });
           ptr_ordered_grad = ordered_gradients;
           ptr_ordered_hess = ordered_hessians;
         } else {
-          if (num_data > 0) {
-            int n_block = 1;
-            data_size_t block_size = num_data;
-            if (num_data >= 1024) {
-              Threading::BlockInfo<data_size_t>(OMP_NUM_THREADS(), num_data, 512,
-                                                &n_block, &block_size);
+          parallel_gather_blocks([&](data_size_t start, data_size_t end) {
+            data_size_t i = start;
+            const data_size_t pf_end = end - kGatherPrefetchOffset;
+            for (; i < pf_end; ++i) {
+              PREFETCH_T0(gradients + data_indices[i + kGatherPrefetchOffset]);
+              ordered_gradients[i] = gradients[data_indices[i]];
             }
-  #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static, 1) if (n_block > 1)
-            for (int b = 0; b < n_block; ++b) {
-              const int64_t start64 = static_cast<int64_t>(b) * block_size;
-              if (start64 >= num_data) {
-                continue;
-              }
-              const data_size_t start = static_cast<data_size_t>(start64);
-              const data_size_t end = static_cast<data_size_t>(
-                  std::min<int64_t>(start64 + block_size, num_data));
-              data_size_t i = start;
-              const data_size_t pf_end = end - kGatherPrefetchOffset;
-              for (; i < pf_end; ++i) {
-                PREFETCH_T0(gradients + data_indices[i + kGatherPrefetchOffset]);
-                ordered_gradients[i] = gradients[data_indices[i]];
-              }
-              for (; i < end; ++i) {
-                ordered_gradients[i] = gradients[data_indices[i]];
-              }
+            for (; i < end; ++i) {
+              ordered_gradients[i] = gradients[data_indices[i]];
             }
-          }
+          });
           ptr_ordered_grad = ordered_gradients;
         }
       }

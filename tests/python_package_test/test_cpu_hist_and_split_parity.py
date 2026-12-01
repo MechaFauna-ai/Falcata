@@ -163,3 +163,39 @@ def test_cpu_missing_monotone_regularization_and_constraints(extra_params):
     m2 = flc.train(params, ds, num_boost_round=12)
     assert m1.model_to_string() == m2.model_to_string()
     assert np.all(np.isfinite(m1.predict(X)))
+
+
+@pytest.mark.parametrize("max_bin,max_distinct", [(15, 12), (255, None)])
+def test_cpu_l2_colwise_matches_rowwise_const_hessian(max_bin, max_distinct):
+    """Verify DenseBin double-count col-wise histograms match row-wise MultiValBin."""
+    X, y = _make_regression_data(n=3000, p=20, max_distinct=max_distinct, seed=2026)
+    base_params = {
+        "objective": "regression",
+        "device_type": "cpu",
+        "num_leaves": 31,
+        "max_bin": max_bin,
+        "learning_rate": 0.1,
+        "verbosity": -1,
+        "seed": 42,
+        "deterministic": True,
+        "num_threads": 1,
+    }
+    ds_col = flc.Dataset(
+        X,
+        label=y,
+        params={"device_type": "cpu", "force_col_wise": True, "max_bin": max_bin},
+    ).construct()
+    ds_row = flc.Dataset(
+        X,
+        label=y,
+        params={"device_type": "cpu", "force_row_wise": True, "max_bin": max_bin},
+    ).construct()
+    m_col = flc.train(
+        {**base_params, "force_col_wise": True}, ds_col, num_boost_round=12
+    )
+    m_row = flc.train(
+        {**base_params, "force_row_wise": True}, ds_row, num_boost_round=12
+    )
+    np.testing.assert_allclose(
+        m_col.predict(X), m_row.predict(X), rtol=1e-12, atol=1e-12
+    )

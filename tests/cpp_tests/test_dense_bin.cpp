@@ -379,7 +379,12 @@ TEST(DenseBin, ConstructHistogramConstHessianMatchesScalarReferenceBitIdenticall
         // Direct double-count constant-hessian fast path
         std::fill(got.begin(), got.end(), 0.0);
         std::fill(ref.begin(), ref.end(), 0.0);
-        if (bin->ConstructHistogramDoubleCount(start, n, grads.data(), got.data())) {
+        const bool direct_dbl = bin->ConstructHistogramDoubleCount(start, n, grads.data(), got.data());
+#if (defined(__SSE2__) || (defined(_M_X64) && !defined(_M_ARM64EC)) || \
+     (defined(_M_IX86_FP) && _M_IX86_FP >= 2)) && !defined(SCORE_T_USE_DOUBLE)
+        ASSERT_TRUE(direct_dbl);
+#endif
+        if (direct_dbl) {
           for (data_size_t i = start; i < n; ++i) {
             const size_t ti = static_cast<size_t>(vals[i]) * 2;
             ref[ti] += grads[i];
@@ -392,7 +397,13 @@ TEST(DenseBin, ConstructHistogramConstHessianMatchesScalarReferenceBitIdenticall
         // Indexed double-count constant-hessian fast path
         std::fill(got.begin(), got.end(), 0.0);
         std::fill(ref.begin(), ref.end(), 0.0);
-        if (bin->ConstructHistogramDoubleCount(indices.data(), start, n, grads.data(), got.data())) {
+        const bool idx_dbl =
+            bin->ConstructHistogramDoubleCount(indices.data(), start, n, grads.data(), got.data());
+#if (defined(__SSE2__) || (defined(_M_X64) && !defined(_M_ARM64EC)) || \
+     (defined(_M_IX86_FP) && _M_IX86_FP >= 2)) && !defined(SCORE_T_USE_DOUBLE)
+        ASSERT_TRUE(idx_dbl);
+#endif
+        if (idx_dbl) {
           for (data_size_t i = start; i < n; ++i) {
             const size_t ti = static_cast<size_t>(vals[indices[i]]) * 2;
             ref[ti] += grads[i];
