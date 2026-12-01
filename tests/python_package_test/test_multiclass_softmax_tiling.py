@@ -14,9 +14,7 @@ def _ref_softmax_metrics(raw_scores, labels, weights=None, top_k=1):
     eps = np.float32(1e-15)
     eps64 = float(eps)
     neg_log_eps = float(-np.log(eps))
-    ll_pts = np.where(
-        p_true > eps64, -np.log(np.where(p_true > eps64, p_true, eps64)), neg_log_eps
-    )
+    ll_pts = np.where(p_true > eps64, -np.log(np.where(p_true > eps64, p_true, eps64)), neg_log_eps)
     err_pts = (np.sum(probs >= p_true[:, None], axis=1) > top_k).astype(np.float64)
     if weights is None:
         return float(np.mean(ll_pts)), float(np.mean(err_pts))
@@ -68,24 +66,14 @@ def test_multiclass_tiling_training_and_metrics(num_class, weighted):
         callbacks=[lgb.record_evaluation(eval_4t)],
     )
 
-    assert _model_trees_section(m1.model_to_string()) == _model_trees_section(
-        m4.model_to_string()
-    )
+    assert _model_trees_section(m1.model_to_string()) == _model_trees_section(m4.model_to_string())
 
     raw = m1.predict(x, raw_score=True, num_threads=1)
     ref_ll, ref_err = _ref_softmax_metrics(raw, y, weights=w)
-    assert eval_1t["training"]["multi_logloss"][-1] == pytest.approx(
-        ref_ll, rel=1e-12, abs=1e-14
-    )
-    assert eval_4t["training"]["multi_logloss"][-1] == pytest.approx(
-        ref_ll, rel=1e-12, abs=1e-14
-    )
-    assert eval_1t["training"]["multi_error"][-1] == pytest.approx(
-        ref_err, rel=1e-12, abs=1e-14
-    )
-    assert eval_4t["training"]["multi_error"][-1] == pytest.approx(
-        ref_err, rel=1e-12, abs=1e-14
-    )
+    assert eval_1t["training"]["multi_logloss"][-1] == pytest.approx(ref_ll, rel=1e-12, abs=1e-14)
+    assert eval_4t["training"]["multi_logloss"][-1] == pytest.approx(ref_ll, rel=1e-12, abs=1e-14)
+    assert eval_1t["training"]["multi_error"][-1] == pytest.approx(ref_err, rel=1e-12, abs=1e-14)
+    assert eval_4t["training"]["multi_error"][-1] == pytest.approx(ref_err, rel=1e-12, abs=1e-14)
 
 
 @pytest.mark.parametrize("num_data", [1, 7, 63, 64, 65, 10000])
@@ -98,9 +86,7 @@ def test_multiclass_tiling_non_multiple_rows_and_extreme_logits(num_data, weight
     w = rng.uniform(0.2, 2.5, size=num_data).astype(np.float32) if weighted else None
     init_score = rng.uniform(-500.0, 500.0, size=(num_data, num_class))
 
-    dtrain = lgb.Dataset(
-        x, label=y, weight=w, init_score=init_score, free_raw_data=False
-    )
+    dtrain = lgb.Dataset(x, label=y, weight=w, init_score=init_score, free_raw_data=False)
     eval_res = {}
     model = lgb.train(
         {
@@ -126,9 +112,5 @@ def test_multiclass_tiling_non_multiple_rows_and_extreme_logits(num_data, weight
     raw = init_score + model.predict(x, raw_score=True, num_threads=4)
     assert np.all(np.isfinite(raw))
     ref_ll, ref_err = _ref_softmax_metrics(raw, y, weights=w)
-    assert eval_res["training"]["multi_logloss"][-1] == pytest.approx(
-        ref_ll, rel=1e-12, abs=1e-14
-    )
-    assert eval_res["training"]["multi_error"][-1] == pytest.approx(
-        ref_err, rel=1e-12, abs=1e-14
-    )
+    assert eval_res["training"]["multi_logloss"][-1] == pytest.approx(ref_ll, rel=1e-12, abs=1e-14)
+    assert eval_res["training"]["multi_error"][-1] == pytest.approx(ref_err, rel=1e-12, abs=1e-14)
