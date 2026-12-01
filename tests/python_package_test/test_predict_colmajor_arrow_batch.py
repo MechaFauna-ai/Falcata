@@ -10,14 +10,10 @@ pa = pytest.importorskip("pyarrow")
 def _assert_bit_identical(a: np.ndarray, b: np.ndarray) -> None:
     assert a.shape == b.shape
     assert a.dtype == b.dtype
-    np.testing.assert_array_equal(
-        np.ascontiguousarray(a).view(np.uint64), np.ascontiguousarray(b).view(np.uint64)
-    )
+    np.testing.assert_array_equal(np.ascontiguousarray(a).view(np.uint64), np.ascontiguousarray(b).view(np.uint64))
 
 
-def _train_model(
-    objective: str, n_features: int, linear_tree: bool = False
-) -> lgb.Booster:
+def _train_model(objective: str, n_features: int, linear_tree: bool = False) -> lgb.Booster:
     rng = np.random.default_rng(100 + n_features + (1 if linear_tree else 0))
     n_train = 400
     X = rng.standard_normal((n_train, n_features)).astype(np.float64)
@@ -63,16 +59,13 @@ def test_colmajor_fortran_bit_identical(objective, dtype, n_features):
             X_c[4, 4] = dtype(-1e-36)
             X_c[4, 5] = dtype(1e-35)
         X_f = np.asfortranarray(X_c)
-        assert X_f.flags["F_CONTIGUOUS"] and not X_f.flags["C_CONTIGUOUS"]
+        assert X_f.flags["F_CONTIGUOUS"]
+        assert not X_f.flags["C_CONTIGUOUS"]
 
         for raw_score in [False, True]:
             for n_threads in [1, 4]:
-                p_c = bst.predict(
-                    X_c, device="cpu", raw_score=raw_score, num_threads=n_threads
-                )
-                p_f = bst.predict(
-                    X_f, device="cpu", raw_score=raw_score, num_threads=n_threads
-                )
+                p_c = bst.predict(X_c, device="cpu", raw_score=raw_score, num_threads=n_threads)
+                p_f = bst.predict(X_f, device="cpu", raw_score=raw_score, num_threads=n_threads)
                 _assert_bit_identical(p_f, p_c)
 
 
@@ -95,23 +88,18 @@ def test_colmajor_fortran_sanitize_and_shape_edge_cases(dtype):
             extra = rng.standard_normal((nrow, test_cols - 13)).astype(dtype)
             X_c = np.ascontiguousarray(np.hstack([X_full, extra]))
         X_f = np.asfortranarray(X_c)
-        assert X_f.flags["F_CONTIGUOUS"] and not X_f.flags["C_CONTIGUOUS"]
+        assert X_f.flags["F_CONTIGUOUS"]
+        assert not X_f.flags["C_CONTIGUOUS"]
 
-        p_c = bst.predict(
-            X_c, device="cpu", predict_disable_shape_check=True, num_threads=4
-        )
-        p_f = bst.predict(
-            X_f, device="cpu", predict_disable_shape_check=True, num_threads=4
-        )
+        p_c = bst.predict(X_c, device="cpu", predict_disable_shape_check=True, num_threads=4)
+        p_f = bst.predict(X_f, device="cpu", predict_disable_shape_check=True, num_threads=4)
         _assert_bit_identical(p_f, p_c)
 
 
 @pytest.mark.parametrize("objective", ["regression", "binary", "multiclass"])
 @pytest.mark.parametrize("raw_score", [False, True])
 @pytest.mark.parametrize("nrow", [1, 3, 4, 63, 64, 65, 5000])
-def test_arrow_table_and_recordbatch_batch_predict_bit_identical(
-    objective, raw_score, nrow
-):
+def test_arrow_table_and_recordbatch_batch_predict_bit_identical(objective, raw_score, nrow):
     n_features = 12
     bst = _train_model(objective, n_features)
 
@@ -157,35 +145,21 @@ def test_arrow_table_and_recordbatch_batch_predict_bit_identical(
     assert len(tbl) == nrow
 
     X_dense = np.column_stack(
-        [
-            tbl.column(j).cast(pa.float64()).to_numpy(zero_copy_only=False)
-            for j in range(n_features)
-        ]
+        [tbl.column(j).cast(pa.float64()).to_numpy(zero_copy_only=False) for j in range(n_features)]
     )
 
     for n_threads in [1, 4]:
-        p_dense = bst.predict(
-            X_dense, device="cpu", raw_score=raw_score, num_threads=n_threads
-        )
-        p_tbl = bst.predict(
-            tbl, device="cpu", raw_score=raw_score, num_threads=n_threads
-        )
+        p_dense = bst.predict(X_dense, device="cpu", raw_score=raw_score, num_threads=n_threads)
+        p_tbl = bst.predict(tbl, device="cpu", raw_score=raw_score, num_threads=n_threads)
         _assert_bit_identical(p_tbl, p_dense)
 
     # Also verify single-chunk RecordBatch (exported via Arrow C Data Interface / Table.from_batches)
     batch = pa.RecordBatch.from_arrays(_build_arrays(nrow, 21), names=names)
     X_batch = np.column_stack(
-        [
-            batch.column(j).cast(pa.float64()).to_numpy(zero_copy_only=False)
-            for j in range(n_features)
-        ]
+        [batch.column(j).cast(pa.float64()).to_numpy(zero_copy_only=False) for j in range(n_features)]
     )
-    p_batch_dense = bst.predict(
-        X_batch, device="cpu", raw_score=raw_score, num_threads=4
-    )
-    p_batch = bst.predict(
-        pa.Table.from_batches([batch]), device="cpu", raw_score=raw_score, num_threads=4
-    )
+    p_batch_dense = bst.predict(X_batch, device="cpu", raw_score=raw_score, num_threads=4)
+    p_batch = bst.predict(pa.Table.from_batches([batch]), device="cpu", raw_score=raw_score, num_threads=4)
     _assert_bit_identical(p_batch, p_batch_dense)
 
 
@@ -201,12 +175,7 @@ def test_arrow_padded_stride_64_features_and_short_cols():
         for j in range(64)
     ]
     tbl = pa.table(cols, names=[f"f{j}" for j in range(64)])
-    X_dense = np.column_stack(
-        [
-            tbl.column(j).cast(pa.float64()).to_numpy(zero_copy_only=False)
-            for j in range(64)
-        ]
-    )
+    X_dense = np.column_stack([tbl.column(j).cast(pa.float64()).to_numpy(zero_copy_only=False) for j in range(64)])
     _assert_bit_identical(
         bst.predict(tbl, device="cpu", num_threads=4),
         bst.predict(X_dense, device="cpu", num_threads=4),
@@ -214,9 +183,7 @@ def test_arrow_padded_stride_64_features_and_short_cols():
     # Fewer columns than num_feature with padded row_stride must keep tail columns zeroed
     short_tbl = tbl.select([f"f{j}" for j in range(40)])
     _assert_bit_identical(
-        bst.predict(
-            short_tbl, device="cpu", predict_disable_shape_check=True, num_threads=4
-        ),
+        bst.predict(short_tbl, device="cpu", predict_disable_shape_check=True, num_threads=4),
         bst.predict(
             X_dense[:, :40],
             device="cpu",
