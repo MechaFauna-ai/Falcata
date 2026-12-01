@@ -11,6 +11,7 @@
 #ifdef USE_CUDA
 
 #include <Falcata/bin.h>
+#include <Falcata/cuda/cuda_rocm_interop.h>
 #include <Falcata/dataset.h>
 #include <Falcata/falcata_plan.h>
 
@@ -22,7 +23,6 @@
 
 #include <Falcata/cuda/cuda_device_tree_reason.hpp>
 #include <Falcata/cuda/cuda_random.hpp>
-#include <Falcata/cuda/cuda_rocm_interop.h>
 #include <Falcata/cuda/cuda_split_info.hpp>
 
 #include "cuda_leaf_splits.hpp"

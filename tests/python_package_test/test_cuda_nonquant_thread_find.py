@@ -325,7 +325,8 @@ def test_nonquant_thread_per_leaf_smcount1_vs_cpu_bit_identical_cuda(reg_params,
         )
         m_model = re.search(r"^MD5 (\w+)$", r.stdout, re.M)
         m_pred = re.search(r"^PRED_MD5 (\w+)$", r.stdout, re.M)
-        assert m_model is not None and m_pred is not None, r.stdout + r.stderr
+        assert m_model is not None, r.stdout + r.stderr
+        assert m_pred is not None, r.stdout + r.stderr
         return m_model.group(1), m_pred.group(1)
 
     md5_thread_sm1, pred_thread_sm1 = _run_child(
