@@ -401,10 +401,11 @@ struct FalcataPlan {
   // categorical/block-only tasks run in a compact block launch, writing disjoint slots in cuda_best_split_info_.
   // Bit-identical to warp_find_mixed_cat:off.
   bool warp_find_mixed_cat = true;   // key: warp_find_mixed_cat
-  // non-quantized fp64 level split finder (LaunchFindBestSplitsForLevelKernel): on pure-numerical datasets without
-  // fp32 gain mode whose thread-level launch saturates the device SMs (total_blocks >= sm_count), run one thread per
-  // (task, leaf) with direction-grouped task order and running SplitGainBoundsF32 pruning instead of the 256-thread
-  // block kernel. Same scan order, tie-break and output expressions: bit-identical.
+  // non-quantized fp64 split finder (level and per-leaf): run one thread per numerical (task, leaf) when the
+  // launch saturates the device SMs (total_blocks >= sm_count), with warp-padded direction-grouped task order
+  // and certified fp32 SplitGainBoundsF32 pruning (indirect device graphs, mixed numerical + categorical where
+  // only categorical tasks run in the block kernel, max_delta_step, and L1/path_smooth on the per-leaf path).
+  // Same scan order, tie-break and outputs: bit-identical.
   bool find_nonquant_thread = true;  // key: find_nonquant_thread
   // 4-bit compact quantized construct with one thread per packed byte: the two
   // nibbles of a byte index one cell of a joint (lo, hi) shared histogram, so a
