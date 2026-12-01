@@ -1234,6 +1234,7 @@ if(BUILD_CPP_TEST)
       tests/cpp_tests/test_extreme_int_params.cpp
       tests/cpp_tests/test_falb_unaligned_view.cpp
       tests/cpp_tests/test_falb_writer_alignment.cpp
+      tests/cpp_tests/test_fast_model_serialization.cpp
       tests/cpp_tests/test_find_groups.cpp
       tests/cpp_tests/test_histogram_pool_move.cpp
       tests/cpp_tests/test_host_quantization.cpp
