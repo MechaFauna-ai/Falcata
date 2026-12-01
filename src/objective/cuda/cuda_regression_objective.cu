@@ -601,7 +601,7 @@ __global__ void GetGradientsChunk256Kernel_MultiRegressionL2(
   const int chunk = static_cast<int>(blockIdx.x);
   const int64_t chunk_start64 = static_cast<int64_t>(chunk) * GET_GRADIENTS_BLOCK_SIZE_REGRESSION;
   const bool full_chunk = (static_cast<int64_t>(num_data) - chunk_start64) >= GET_GRADIENTS_BLOCK_SIZE_REGRESSION;
-  score_t row_weights[USE_WEIGHT ? kChunk256RowsPerThread : 1];
+  score_t row_weights[USE_WEIGHT ? kChunk256RowsPerThread : 1];  // NOLINT(runtime/arrays): a compile-time size
   score_t h_min = kMaxScore;
   score_t h_max = kMinScore;
   if (USE_WEIGHT) {
