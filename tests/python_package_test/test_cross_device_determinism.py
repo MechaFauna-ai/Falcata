@@ -4,12 +4,12 @@
 The launch-shape decisions of the CUDA tree learner that read the device's multiprocessor (SM) count read it through
 include/Falcata/cuda/cuda_device_sm.hpp (FalcataSMSite): the batched construct's saturation floor, the fused root
 fill's tiles per block, the device-level construct's target blocks, the count histogram's tiling, the split finder's
-warps per wide task, the pair-joint construct's device slots and the live-grid budget. FALCATA_DEBUG=smcount=N makes
-them see N multiprocessors, so one card runs the launch schedule that a card of the same architecture with N SMs
-would run (an RTX 5090 has 170, an RTX PRO 6000 188). It emulates the SM count only, not the per-SM limits of
-another architecture. The first override at each site is logged at Info level, and test_each_case_reaches_its_sites
-checks from those lines which sites a case's training reaches, so a case that stops reaching a site is noticed. One
-site, the pair-joint code view's shape, is reached by no case here (NOT_REACHED).
+warps per wide task and non-quantized kernel choice, the pair-joint construct's device slots and the live-grid budget.
+FALCATA_DEBUG=smcount=N makes them see N multiprocessors, so one card runs the launch schedule that a card of the
+same architecture with N SMs would run (an RTX 5090 has 170, an RTX PRO 6000 188). It emulates the SM count only,
+not the per-SM limits of another architecture. The first override at each site is logged at Info level, and
+test_each_case_reaches_its_sites checks which sites a case's training reaches from those lines. No case reaches the
+pair-joint code view's shape (NOT_REACHED).
 The token is read once per process, so every run here is a subprocess.
 
 Measured 2026-11-17 for the PR that added the token: the same models on an RTX 5090 (170 SMs) and an RTX PRO 6000
@@ -126,7 +126,7 @@ CASES = {
             "max_bin": 63,
             "cuda_plan": "auto,nonquant_deterministic:on",
         },
-        "sites": {"count_tiles"},
+        "sites": {"count_tiles", "find_split_cap"},
     },
     # a random forest without quantization: the count histograms (cuda_plan key forest_count_hist)
     "random_forest_fp64": {
@@ -146,7 +146,7 @@ CASES = {
             "feature_fraction": 0.5,
             "cuda_plan": "auto,nonquant_deterministic:on",
         },
-        "sites": {"count_tiles"},
+        "sites": {"count_tiles", "find_split_cap"},
     },
     # 4-bit packed bins (max_bin 15) with quantized gradients and column sampling: the per-tree compact view, filled
     # by the fused root histogram fill, and the pair-joint construct on its 5-bit code view
