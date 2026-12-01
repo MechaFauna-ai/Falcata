@@ -206,10 +206,16 @@ static_assert(kSoftmaxLeanBlockSize * kSoftmaxLeanRowsPerThread == GET_GRADIENTS
               "grad_minmax_fuse lean softmax requires 256 threads * 4 rows/thread = 1024-row chunks");
 static_assert(kSoftmaxLeanNumWarps == 8, "grad_minmax_fuse lean softmax expects 8 warps per block");
 
-// Per-1024-row chunk min/max reduction over L1/L2-hot gradients/hessians just written by this block.
-// After a single block-wide __syncthreads() makes all 256 threads' global writes visible within the
-// block, each warp reduces whole classes k = warp_id, warp_id + 8, ... (32 coalesced rows/lane ->
-// 1 warp shuffle per class, ZERO shared memory, 33x fewer warp shuffles than per-row reduction).
+// Per-1024-row chunk min/max reduction over cached gradients/hessians just written by this block
+// (L1/L2 for narrow K, L2 for wide K). After a single block-wide __syncthreads() makes all 256 threads'
+// global writes visible within the block, each warp reduces whole classes k = warp_id, warp_id + 8, ...
+// (32 coalesced rows/lane -> 1 warp shuffle per class, ZERO shared memory).
+//
+// NaN parity with ReduceMinMaxKernel / ReduceMinMaxChunkWarpKernel:
+//   - Min uses SelectMin (keeps left operand on NaN), so seeding lane 0 from row chunk_start (s == 0)
+//     propagates NaN iff row chunk_start is NaN, matching the reference warp-tree's lane 0.
+//   - Max uses CUDA max() (IEEE maxNum / fmaxf), which ignores NaN whenever any other row (or partial-chunk
+//     kMinScore pad) is non-NaN and returns NaN iff all 1024 entries are NaN, matching ShuffleReduceMaxWarp.
 __device__ __forceinline__ void ReduceChunkGradHessMinMaxFromOutputs(
     const score_t* gradients, const score_t* hessians,
     const int num_class, const size_t stride,
@@ -232,10 +238,17 @@ __device__ __forceinline__ void ReduceChunkGradHessMinMaxFromOutputs(
         const size_t off = cls_base + static_cast<size_t>(s * WARPSIZE + lane);
         const score_t g = gradients[off];
         const score_t h = hessians[off];
-        g_min = SelectMin(g_min, g);
-        g_max = SelectMax(g_max, g);
-        h_min = SelectMin(h_min, h);
-        h_max = SelectMax(h_max, h);
+        if (s == 0 && lane == 0) {
+          g_min = g;
+          g_max = g;
+          h_min = h;
+          h_max = h;
+        } else {
+          g_min = SelectMin(g_min, g);
+          g_max = max(g_max, g);
+          h_min = SelectMin(h_min, h);
+          h_max = max(h_max, h);
+        }
       }
     } else {
 #pragma unroll 4
@@ -245,18 +258,25 @@ __device__ __forceinline__ void ReduceChunkGradHessMinMaxFromOutputs(
           const size_t off = cls_base + static_cast<size_t>(local_row);
           const score_t g = gradients[off];
           const score_t h = hessians[off];
-          g_min = SelectMin(g_min, g);
-          g_max = SelectMax(g_max, g);
-          h_min = SelectMin(h_min, h);
-          h_max = SelectMax(h_max, h);
+          if (s == 0 && lane == 0) {
+            g_min = g;
+            g_max = g;
+            h_min = h;
+            h_max = h;
+          } else {
+            g_min = SelectMin(g_min, g);
+            g_max = max(g_max, g);
+            h_min = SelectMin(h_min, h);
+            h_max = max(h_max, h);
+          }
         }
       }
     }
     for (int offset = WARPSIZE / 2; offset > 0; offset >>= 1) {
       g_min = SelectMin(g_min, __shfl_down_sync(0xffffffff, g_min, offset));
-      g_max = SelectMax(g_max, __shfl_down_sync(0xffffffff, g_max, offset));
+      g_max = max(g_max, __shfl_down_sync(0xffffffff, g_max, offset));
       h_min = SelectMin(h_min, __shfl_down_sync(0xffffffff, h_min, offset));
-      h_max = SelectMax(h_max, __shfl_down_sync(0xffffffff, h_max, offset));
+      h_max = max(h_max, __shfl_down_sync(0xffffffff, h_max, offset));
     }
     if (lane == 0) {
       score_t* base = out_block_minmax + static_cast<size_t>(k) * 4 * mm_stride;
@@ -1103,6 +1123,9 @@ static bool LaunchMulticlassSoftmaxRegisters(const double* scores, const label_t
             scores, labels, weights, factor, num_class, num_data, gradients, hessians,
             out_block_minmax, minmax_blocks);
         return true;
+#else
+        // HIP caller disables fuse_minmax when lean is true; never silently fall through to non-lean.
+        return false;
 #endif
       } else {
         const int lean_blocks = CUDABlockCount(num_data, kSoftmaxLeanBlockSize);

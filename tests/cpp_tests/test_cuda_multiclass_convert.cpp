@@ -7,6 +7,7 @@
 #include <Falcata/dataset.h>
 #include <Falcata/falcata_plan.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -416,5 +417,118 @@ TEST(CUDAMulticlassSoftmax, LeanFusedMinMaxBitIdentical) {
         ASSERT_EQ(cudaFree(d_hess_fused), cudaSuccess);
       }
     }
+  }
+}
+
+// Verify NaN parity at chunk_start (1024 * c) and interior rows between fused lean min/max and the
+// discretizer's own ReduceMinMaxChunkWarpKernel across RegistersLean (K <= 32) and WideLean (K = 50).
+TEST(CUDAMulticlassSoftmax, LeanFusedMinMaxNaNAtChunkStartParity) {
+  ScopedPlanGuard plan_guard;
+  const int num_data = 2050;  // 3 chunks: [0..1023], [1024..2047], [2048..2049]
+  for (const int num_class : {7, 32, 50}) {
+    Falcata::Config config;
+    std::unordered_map<std::string, std::string> params = {
+        {"objective", "multiclass"},
+        {"num_class", std::to_string(num_class)},
+        {"quant_mode", "stochastic"},
+        {"num_grad_quant_bins", "16"}};
+    config.Set(params);
+
+    Falcata::Metadata metadata;
+    metadata.Init(num_data, 1, -1);
+    std::vector<Falcata::label_t> labels(num_data);
+    std::vector<Falcata::label_t> weights(num_data, 1.0f);
+    for (int i = 0; i < num_data; ++i) {
+      labels[i] = static_cast<Falcata::label_t>(i % num_class);
+    }
+    // Give row 1025 (inside chunk 1, whose chunk_start=1024 will be NaN) a large weight so chunk 1
+    // holds a larger finite |grad| than chunk 0/2; both fused and unfused must treat chunk 1 identically.
+    weights[1025] = 50.0f;
+    metadata.SetLabel(labels.data(), num_data);
+    metadata.SetWeights(weights.data(), num_data);
+    metadata.CreateCUDAMetadata(0);
+
+    Falcata::CUDAMulticlassSoftmax objective(config);
+    objective.Init(metadata, num_data);
+
+    const size_t total = static_cast<size_t>(num_class) * static_cast<size_t>(num_data);
+    std::vector<double> scores(total, 0.0);
+    for (int r = 0; r < num_data; ++r) {
+      for (int k = 0; k < num_class; ++k) {
+        scores[static_cast<size_t>(k) * static_cast<size_t>(num_data) + static_cast<size_t>(r)] =
+            0.1 * ((r + k) % 7) - 0.3;
+      }
+    }
+    // Inject +inf at chunk 1 start (row 1024 -> NaN gradients via inf - inf in ExactFallback)
+    // and NaN at interior row 17 (chunk 0, non-chunk-start).
+    scores[static_cast<size_t>(0) * static_cast<size_t>(num_data) + 1024] = std::numeric_limits<double>::infinity();
+    scores[static_cast<size_t>(0) * static_cast<size_t>(num_data) + 17] = std::numeric_limits<double>::quiet_NaN();
+
+    double* d_scores = nullptr;
+    Falcata::score_t* d_grad_ref = nullptr;
+    Falcata::score_t* d_hess_ref = nullptr;
+    Falcata::score_t* d_grad_fused = nullptr;
+    Falcata::score_t* d_hess_fused = nullptr;
+    ASSERT_EQ(cudaMalloc(&d_scores, total * sizeof(double)), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&d_grad_ref, total * sizeof(Falcata::score_t)), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&d_hess_ref, total * sizeof(Falcata::score_t)), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&d_grad_fused, total * sizeof(Falcata::score_t)), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&d_hess_fused, total * sizeof(Falcata::score_t)), cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(d_scores, scores.data(), total * sizeof(double), cudaMemcpyHostToDevice), cudaSuccess);
+
+    Falcata::FalcataPlan::ResolveFromConfig(config);
+    Falcata::FalcataPlan::Mutable().softmax_fp64_lean = false;
+    Falcata::FalcataPlan::Mutable().grad_minmax_fuse = false;
+    Falcata::FalcataPlan::Mutable().quant_training = true;
+    objective.GetGradients(d_scores, d_grad_ref, d_hess_ref);
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+    Falcata::FalcataPlan::Mutable().softmax_fp64_lean = true;
+    Falcata::FalcataPlan::Mutable().grad_minmax_fuse = true;
+    Falcata::FalcataPlan::Mutable().quant_training = true;
+    objective.GetGradients(d_scores, d_grad_fused, d_hess_fused);
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+    for (const int k : {0, 1, num_class - 1}) {
+      Falcata::ObjectiveFunction::CUDAPrecomputedGradMinMax mm;
+      ASSERT_TRUE(objective.GetPrecomputedGradMinMax(k, &mm));
+      const size_t cls_off = static_cast<size_t>(k) * static_cast<size_t>(num_data);
+
+      Falcata::CUDAGradientDiscretizer disc_ref(16, 1, 7, false, false);
+      Falcata::CUDAGradientDiscretizer disc_fused(16, 1, 7, false, false);
+      disc_ref.Init(num_data, 16, 0, nullptr);
+      disc_fused.Init(num_data, 16, 0, nullptr);
+
+      disc_ref.DiscretizeGradients(num_data, d_grad_ref + cls_off, d_hess_ref + cls_off);
+      disc_fused.SetPrecomputedBlockMinMax(
+          mm.grad_min_blocks, mm.grad_max_blocks, mm.hess_min_blocks, mm.hess_max_blocks,
+          mm.for_gradients, mm.for_hessians, mm.num_data, mm.num_blocks);
+      disc_fused.DiscretizeGradients(num_data, d_grad_fused + cls_off, d_hess_fused + cls_off);
+      ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+      float gs_ref = 0.0f, hs_ref = 0.0f, gs_fused = 0.0f, hs_fused = 0.0f;
+      ASSERT_EQ(cudaMemcpy(&gs_ref, disc_ref.grad_scale_ptr(), sizeof(float), cudaMemcpyDeviceToHost), cudaSuccess);
+      ASSERT_EQ(cudaMemcpy(&hs_ref, disc_ref.hess_scale_ptr(), sizeof(float), cudaMemcpyDeviceToHost), cudaSuccess);
+      ASSERT_EQ(cudaMemcpy(&gs_fused, disc_fused.grad_scale_ptr(), sizeof(float), cudaMemcpyDeviceToHost), cudaSuccess);
+      ASSERT_EQ(cudaMemcpy(&hs_fused, disc_fused.hess_scale_ptr(), sizeof(float), cudaMemcpyDeviceToHost), cudaSuccess);
+      ASSERT_EQ(FloatBits(gs_fused), FloatBits(gs_ref)) << "grad scale NaN parity mismatch K=" << num_class << " k=" << k;
+      ASSERT_EQ(FloatBits(hs_fused), FloatBits(hs_ref)) << "hess scale NaN parity mismatch K=" << num_class << " k=" << k;
+
+      std::vector<int8_t> q_ref(static_cast<size_t>(num_data) * 2);
+      std::vector<int8_t> q_fused(static_cast<size_t>(num_data) * 2);
+      ASSERT_EQ(cudaMemcpy(q_ref.data(), disc_ref.discretized_gradients_and_hessians(),
+                           q_ref.size() * sizeof(int8_t), cudaMemcpyDeviceToHost),
+                cudaSuccess);
+      ASSERT_EQ(cudaMemcpy(q_fused.data(), disc_fused.discretized_gradients_and_hessians(),
+                           q_fused.size() * sizeof(int8_t), cudaMemcpyDeviceToHost),
+                cudaSuccess);
+      ASSERT_EQ(q_fused, q_ref) << "discretized output NaN parity mismatch K=" << num_class << " k=" << k;
+    }
+
+    ASSERT_EQ(cudaFree(d_scores), cudaSuccess);
+    ASSERT_EQ(cudaFree(d_grad_ref), cudaSuccess);
+    ASSERT_EQ(cudaFree(d_hess_ref), cudaSuccess);
+    ASSERT_EQ(cudaFree(d_grad_fused), cudaSuccess);
+    ASSERT_EQ(cudaFree(d_hess_fused), cudaSuccess);
   }
 }
