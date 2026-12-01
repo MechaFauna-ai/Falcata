@@ -22,6 +22,15 @@
 #else
 #include <Falcata/utils/fmt/format.h>
 #endif
+#if __has_include("fmt/compile.h")
+#include "fmt/compile.h"
+#define FALCATA_FMT_SPEC(s) FMT_COMPILE(s)
+#elif __has_include(<Falcata/utils/fmt/compile.h>)
+#include <Falcata/utils/fmt/compile.h>
+#define FALCATA_FMT_SPEC(s) FMT_COMPILE(s)
+#else
+#define FALCATA_FMT_SPEC(s) FMT_STRING(s)
+#endif
 
 namespace Falcata {
 
@@ -147,6 +156,60 @@ void FormatFloatToBuf(char* buffer, const size_t buf_len, const char* format, co
 
 void FormatDoubleToBuf(char* buffer, const size_t buf_len, const char* format, const double value) {
   FormatToBufImpl(buffer, buf_len, format, value);
+}
+
+namespace {
+
+template <typename T, bool HighPrecision>
+inline void AppendFloatingArrayImpl(const T* data, size_t count, std::string* out) {
+  if (count == 0) {
+    return;
+  }
+  constexpr size_t kElemBufLen = HighPrecision ? 32 : 16;
+  char chunk[4096];
+  char* cur = chunk;
+  // Max formatted length of "{:.17g}" double is 24 chars and "{:g}" is 13 chars;
+  // leave 64 bytes of headroom so direct fmt::format_to never overruns chunk.
+  char* const chunk_limit = chunk + sizeof(chunk) - 64;
+  for (size_t i = 0; i < count; ++i) {
+    if (i > 0) {
+      *cur++ = ' ';
+    }
+    char* const elem_start = cur;
+    if constexpr (HighPrecision) {
+      cur = fmt::format_to(cur, FALCATA_FMT_SPEC("{:.17g}"), data[i]);
+    } else {
+      cur = fmt::format_to(cur, FALCATA_FMT_SPEC("{:g}"), data[i]);
+    }
+    if (static_cast<size_t>(cur - elem_start) >= kElemBufLen) {
+      Log::Fatal("Numerical conversion failed. Buffer is too small.");
+    }
+    if (cur >= chunk_limit) {
+      out->append(chunk, static_cast<size_t>(cur - chunk));
+      cur = chunk;
+    }
+  }
+  if (cur != chunk) {
+    out->append(chunk, static_cast<size_t>(cur - chunk));
+  }
+}
+
+}  // namespace
+
+void AppendFloatArrayToString(const float* data, const size_t count, const bool high_precision, std::string* out) {
+  if (high_precision) {
+    AppendFloatingArrayImpl<float, true>(data, count, out);
+  } else {
+    AppendFloatingArrayImpl<float, false>(data, count, out);
+  }
+}
+
+void AppendDoubleArrayToString(const double* data, const size_t count, const bool high_precision, std::string* out) {
+  if (high_precision) {
+    AppendFloatingArrayImpl<double, true>(data, count, out);
+  } else {
+    AppendFloatingArrayImpl<double, false>(data, count, out);
+  }
 }
 
 }  // namespace CommonC
