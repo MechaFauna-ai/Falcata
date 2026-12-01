@@ -19,6 +19,11 @@ void LaunchPairwiseCombineKernel(const double* partials, int64_t cells, int num_
 
 namespace cuda_predictor_detail {
 
+template <typename TIn, typename TThr, bool HAS_CAT>
+void LaunchPredictPairwiseByCat(const DeviceForestView<TThr>& forest, const DeviceRows<TIn>& rows, int tree_begin,
+                                int num_iteration, int num_tree_per_iteration, const PairwisePlan& plan, double* out,
+                                double* partials, cudaStream_t stream);
+
 constexpr int kRowBlockSize = 256;
 constexpr int kCombineBlockSize = 128;
 constexpr int kMissingZero = 1;   // MissingType::Zero
@@ -200,8 +205,10 @@ template <typename TIn, typename TThr, bool HAS_CAT, bool FAST_NAN = false, type
 __device__ __forceinline__ int Step(const DeviceForestView<TThr>& forest, const Row& row, int node) {
   const PackedNode<TThr> n = LoadPackedNode(forest.nodes, node);
   const TIn x = row(n.feature_flags & kNodeFeatureMask);
-  if (HAS_CAT && (n.feature_flags & kNodeCategorical)) {
-    return CategoricalNext(n, static_cast<double>(x), forest);
+  if constexpr (HAS_CAT) {
+    if (n.feature_flags & kNodeCategorical) {
+      return CategoricalNext(n, static_cast<double>(x), forest);
+    }
   }
   return NumericalNext<TIn, TThr, FAST_NAN>(n, x);
 }
@@ -233,8 +240,10 @@ __device__ __forceinline__ double LinearLeafValue(const DeviceForestView<TThr>& 
 
 template <typename TIn, typename TThr, bool HAS_LINEAR, typename Row>
 __device__ __forceinline__ double LeafValue(const DeviceForestView<TThr>& forest, const Row& row, int tree, int leaf) {
-  if (HAS_LINEAR && forest.tree_is_linear[tree]) {
-    return LinearLeafValue<TIn, TThr>(forest, row, leaf);
+  if constexpr (HAS_LINEAR) {
+    if (forest.tree_is_linear[tree]) {
+      return LinearLeafValue<TIn, TThr>(forest, row, leaf);
+    }
   }
   return forest.leaf_values[leaf];
 }

@@ -79,7 +79,7 @@ __global__ void PredictTileWsKernel(const DeviceForestView<TThr> forest, const D
   const int num_col = rows.num_col;
   const int x_stride = num_col | 1;
   const int64_t row0 = static_cast<int64_t>(blockIdx.x) * tile_rows;
-  if (STAGE) {
+  if constexpr (STAGE) {
     const int64_t total = static_cast<int64_t>(tile_rows) * num_col;
     const bool column_major = rows.row_stride == 1 && rows.col_stride != 1;
     for (int64_t i = threadIdx.x; i < total; i += blockDim.x) {
@@ -151,7 +151,7 @@ __global__ void PredictTileWsKernel(const DeviceForestView<TThr> forest, const D
           #pragma unroll
           for (int u = 0; u < ILP; ++u) {
             if (node[u] >= 0) {
-              if (STAGE) {
+              if constexpr (STAGE) {
                 const SharedRow<TIn> row{xs + static_cast<int64_t>(rr[u]) * x_stride, num_col};
                 node[u] = Step<TIn, TThr, HAS_CAT>(forest, row, node[u]);
               } else {
@@ -167,7 +167,7 @@ __global__ void PredictTileWsKernel(const DeviceForestView<TThr> forest, const D
           if (rr[u] >= 0) {
             const int tree = tree_begin + t0 + cc[u];
             double v;
-            if (STAGE) {
+            if constexpr (STAGE) {
               const SharedRow<TIn> row{xs + static_cast<int64_t>(rr[u]) * x_stride, num_col};
               v = LeafValue<TIn, TThr, HAS_LINEAR>(forest, row, tree, ~node[u]);
             } else {

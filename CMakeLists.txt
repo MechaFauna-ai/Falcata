@@ -895,8 +895,13 @@ set(
       src/boosting/cuda/cuda_score_updater.cu
       src/boosting/cuda/cuda_predictor.cpp
       src/boosting/cuda/cuda_predictor.cu
+      src/boosting/cuda/cuda_predictor_raw.cu
       src/boosting/cuda/cuda_predictor_pairwise_float.cu
+      src/boosting/cuda/cuda_predictor_pairwise_float_cat.cu
       src/boosting/cuda/cuda_predictor_pairwise_double.cu
+      src/boosting/cuda/cuda_predictor_pairwise_double_cat.cu
+      src/boosting/cuda/cuda_predictor_pairwise_jobs_float.cu
+      src/boosting/cuda/cuda_predictor_pairwise_jobs_double.cu
       src/metric/cuda/cuda_binary_metric.cpp
       src/metric/cuda/cuda_multiclass_metric.cpp
       src/metric/cuda/cuda_pointwise_metric.cpp
