@@ -324,6 +324,13 @@ std::string GBDT::ModelToIfElse(int num_iteration) const {
   str_buf << "\t" << "}" << '\n';
   str_buf << "}" << '\n';
 
+  str_buf << "void GBDT::PredictLeafIndexBatchInRange(const double* const* rows, int num_rows, double* output, const PredictRange& range) const {" << '\n';
+  str_buf << "\t" << "int total_tree = range.num_iteration * num_tree_per_iteration_;" << '\n';
+  str_buf << "\t" << "for (int r = 0; r < num_rows; ++r) {" << '\n';
+  str_buf << "\t\t" << "PredictLeafIndexInRange(rows[r], output + static_cast<size_t>(r) * static_cast<size_t>(total_tree), range);" << '\n';
+  str_buf << "\t" << "}" << '\n';
+  str_buf << "}" << '\n';
+
   // PredictLeafIndexByMap
   str_buf << "double (*PredictTreeLeafByMapPtr[])(const std::unordered_map<int, double>&) = { ";
   for (int i = 0; i < num_used_model; ++i) {
