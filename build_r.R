@@ -226,72 +226,6 @@ result <- file.copy(
 )
 .handle_result(result)
 
-EIGEN_R_DIR <- file.path(TEMP_SOURCE_DIR, "include", "Eigen")
-dir.create(EIGEN_R_DIR)
-
-eigen_modules <- c(
-  "Cholesky"
-  , "Core"
-  , "Dense"
-  , "Eigenvalues"
-  , "Geometry"
-  , "Householder"
-  , "Jacobi"
-  , "LU"
-  , "QR"
-  , "SVD"
-)
-for (eigen_module in eigen_modules) {
-  result <- file.copy(
-    from = file.path("external_libs", "eigen", "Eigen", eigen_module)
-    , to = EIGEN_R_DIR
-    , recursive = FALSE
-    , overwrite = TRUE
-  )
-  .handle_result(result)
-}
-
-dir.create(file.path(EIGEN_R_DIR, "src"))
-
-for (eigen_module in c(eigen_modules, "misc", "plugins")) {
-  if (eigen_module == "Dense") {
-    next
-  }
-  module_dir <- file.path(EIGEN_R_DIR, "src", eigen_module)
-  dir.create(module_dir, recursive = TRUE)
-  result <- file.copy(
-    from = sprintf("%s/", file.path("external_libs", "eigen", "Eigen", "src", eigen_module))
-    , to = sprintf("%s/", file.path(EIGEN_R_DIR, "src"))
-    , recursive = TRUE
-    , overwrite = TRUE
-  )
-  .handle_result(result)
-}
-
-.replace_pragmas <- function(filepath) {
-  pragma_patterns <- c(
-    "^.*#pragma clang diagnostic.*$"
-    , "^.*#pragma diag_suppress.*$"
-    , "^.*#pragma GCC diagnostic.*$"
-    , "^.*#pragma region.*$"
-    , "^.*#pragma endregion.*$"
-    , "^.*#pragma warning.*$"
-  )
-  content <- readLines(filepath)
-  for (pragma_pattern in pragma_patterns) {
-    content <- content[!grepl(pragma_pattern, content)]
-  }
-  writeLines(content, filepath)
-}
-
-# remove pragmas that suppress warnings, to appease R CMD check
-.replace_pragmas(
-  file.path(EIGEN_R_DIR, "src", "Core", "arch", "SSE", "Complex.h")
-)
-.replace_pragmas(
-  file.path(EIGEN_R_DIR, "src", "Core", "util", "DisableStupidWarnings.h")
-)
-
 result <- file.copy(
   from = "CMakeLists.txt"
   , to = file.path(TEMP_R_DIR, "inst", "bin/")
@@ -315,21 +249,14 @@ result <- file.remove(
 #------------#
 EXTERNAL_LIBS_R_DIR <- file.path(TEMP_SOURCE_DIR, "external_libs")
 dir.create(EXTERNAL_LIBS_R_DIR)
-for (submodule in list.dirs(
-  path = "external_libs"
-  , full.names = FALSE
-  , recursive = FALSE
-)) {
-  # compute/ is a submodule with boost, only needed if
-  # building the R-package with GPU support;
-  # eigen/ has a special treatment due to licensing aspects;
-  # nanoarrow/ is only needed by the Arrow-based C API entry points, which
-  # are excluded from the R build (the R API never calls into them).
-  if ((submodule == "compute" && !USING_GPU)
-      || submodule == "eigen"
-      || submodule == "nanoarrow") {
-    next
-  }
+# Explicitly list only the submodules the R build consumes so unused
+# directories under external_libs/ (nanoarrow, nccl, or a leftover eigen
+# checkout from before its removal) are never packaged into the R build.
+r_submodules <- c("fast_double_parser", "fmt")
+if (USING_GPU) {
+  r_submodules <- c(r_submodules, "compute")
+}
+for (submodule in r_submodules) {
   result <- file.copy(
     from = sprintf("%s/", file.path("external_libs", submodule))
     , to = sprintf("%s/", EXTERNAL_LIBS_R_DIR)
