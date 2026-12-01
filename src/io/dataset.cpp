@@ -1534,8 +1534,11 @@ void Dataset::PushCSRRows(const IndPtrT* indptr, const int32_t* indices, const D
   auto dispatch = [&](auto need_zeros_tag, auto has_raw_tag) {
     constexpr bool kNeedZeros = decltype(need_zeros_tag)::value;
     constexpr bool kHasRaw = decltype(has_raw_tag)::value;
+    // MSVC does not capture a name that a generic lambda uses only in an OpenMP clause
+    // (C2065), so read it in the body first.
+    const int team_threads = n_threads;
     OMP_INIT_EX();
-    #pragma omp parallel num_threads(n_threads)
+    #pragma omp parallel num_threads(team_threads)
     {
       RowPushScratch scratch;
       (void)scratch;
