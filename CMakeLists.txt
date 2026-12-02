@@ -1354,6 +1354,7 @@ if(BUILD_CPP_TEST)
         tests/cpp_tests/test_cuda_regression_objectives_chunk256.cpp
         tests/cpp_tests/test_cuda_random_advance.cpp
         tests/cpp_tests/test_cuda_rank_xendcg_query_bounds.cpp
+        tests/cpp_tests/test_cuda_rank_xendcg_parity.cu
         tests/cpp_tests/test_cuda_binary_init_score.cpp
         tests/cpp_tests/test_cuda_row_data_partitions.cpp
         tests/cpp_tests/test_cuda_interleave_grad_hess.cpp

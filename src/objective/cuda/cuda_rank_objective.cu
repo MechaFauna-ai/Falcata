@@ -1110,301 +1110,351 @@ void CUDALambdarankNDCG::LaunchGetGradientsKernel(const double* score, score_t* 
 }
 
 
-__device__ __forceinline__ double CUDAPhi(const label_t l, double g) {
-  return pow(2.0f, static_cast<double>(l)) - g;
+constexpr int kRankXENDCGMaxBlockDim = 1024;
+
+struct RankXENDCGLcgAffine {
+  uint32_t mul;
+  uint32_t add;
+};
+
+__host__ __device__ constexpr RankXENDCGLcgAffine ComputeRankXENDCGLcgStep(uint32_t k) {
+  uint32_t mul = 214013u;
+  uint32_t add = 2531011u;
+  uint32_t cur_mul = 1u;
+  uint32_t cur_add = 0u;
+  while (k != 0u) {
+    if (k & 1u) {
+      cur_mul = mul * cur_mul;
+      cur_add = mul * cur_add + add;
+    }
+    add = mul * add + add;
+    mul *= mul;
+    k >>= 1;
+  }
+  return RankXENDCGLcgAffine{cur_mul, cur_add};
 }
 
-template <size_t SHARED_MEMORY_SIZE>
-__global__ void GetGradientsKernel_RankXENDCG_SharedMemory(
+constexpr uint32_t kRankXENDCGLcgMulStep = ComputeRankXENDCGLcgStep(static_cast<uint32_t>(kRankXENDCGMaxBlockDim)).mul;
+constexpr uint32_t kRankXENDCGLcgAddStep = ComputeRankXENDCGLcgStep(static_cast<uint32_t>(kRankXENDCGMaxBlockDim)).add;
+
+// Register-resident RankXENDCG gradient kernel (one block per query) for queries up to
+// ITEMS_PER_THREAD * kRankXENDCGMaxBlockDim items (1 -> <= 1024, 2 -> <= 2048).
+// Each thread owns ITEMS_PER_THREAD disjoint item indices with zero cross-thread array accesses,
+// keeping rho, param, and lambda in registers and reducing per-block shared memory to 264 bytes
+// (only the warp-shuffle reduction scratch), while fusing per-item LCG uniform generation.
+template <int ITEMS_PER_THREAD>
+__global__ __launch_bounds__(kRankXENDCGMaxBlockDim)
+void GetGradientsKernel_RankXENDCG_Register(
   const double* cuda_scores,
   const label_t* cuda_labels,
-  const double* cuda_item_rands,
-  const data_size_t num_data,
+  uint32_t* cuda_query_rand_states,
   const data_size_t num_queries,
   const data_size_t* cuda_query_boundaries,
   score_t* cuda_out_gradients,
   score_t* cuda_out_hessians) {
-  const data_size_t query_index_start = static_cast<data_size_t>(blockIdx.x) * NUM_QUERY_PER_BLOCK;
-  const data_size_t query_index_end = min(query_index_start + NUM_QUERY_PER_BLOCK, num_queries);
-  for (data_size_t query_index = query_index_start; query_index < query_index_end; ++query_index) {
-    const data_size_t item_index_start = cuda_query_boundaries[query_index];
-    const data_size_t item_index_end = cuda_query_boundaries[query_index + 1];
-    const data_size_t query_item_count = item_index_end - item_index_start;
-    score_t* cuda_out_gradients_pointer = cuda_out_gradients + item_index_start;
-    score_t* cuda_out_hessians_pointer = cuda_out_hessians + item_index_start;
-    const label_t* cuda_labels_pointer = cuda_labels + item_index_start;
-    const double* cuda_scores_pointer = cuda_scores + item_index_start;
-    const double* cuda_item_rands_pointer = cuda_item_rands + item_index_start;
-    const data_size_t block_reduce_size = query_item_count >= 1024 ? 1024 : query_item_count;
-    __shared__ double shared_rho[SHARED_MEMORY_SIZE];
-    // assert that warpSize == 32
-    __shared__ double shared_buffer[1024 / WARPSIZE];
-    __shared__ double shared_params[SHARED_MEMORY_SIZE];
-    __shared__ score_t shared_lambdas[SHARED_MEMORY_SIZE];
-    __shared__ double reduce_result;
-    if (query_item_count <= 1) {
-      for (data_size_t i = 0; i < query_item_count; ++i) {
-        cuda_out_gradients_pointer[i] = 0.0f;
-        cuda_out_hessians_pointer[i] = 0.0f;
-      }
-      __syncthreads();
-    } else {
-      // compute softmax
-      double thread_reduce_result = kMinScore;
-      for (data_size_t i = static_cast<data_size_t>(threadIdx.x); i < query_item_count; i += static_cast<data_size_t>(blockDim.x)) {
-        const double rho = cuda_scores_pointer[i];
-        shared_rho[i] = rho;
-        if (rho > thread_reduce_result) {
-          thread_reduce_result = rho;
-        }
-      }
-      __syncthreads();
-      thread_reduce_result = ShuffleReduceMax<double>(thread_reduce_result, shared_buffer, block_reduce_size);
-      if (threadIdx.x == 0) {
-        reduce_result = thread_reduce_result;
-      }
-      __syncthreads();
-      thread_reduce_result = 0.0f;
-      for (data_size_t i = static_cast<data_size_t>(threadIdx.x); i < query_item_count; i += static_cast<data_size_t>(blockDim.x)) {
-        const double exp_value = exp(shared_rho[i] - reduce_result);
-        shared_rho[i] = exp_value;
-        thread_reduce_result += exp_value;
-      }
-      thread_reduce_result = ShuffleReduceSum<double>(thread_reduce_result, shared_buffer, block_reduce_size);
-      if (threadIdx.x == 0) {
-        reduce_result = thread_reduce_result;
-      }
-      __syncthreads();
-      for (data_size_t i = static_cast<data_size_t>(threadIdx.x); i < query_item_count; i += static_cast<data_size_t>(blockDim.x)) {
-        shared_rho[i] /= reduce_result;
-      }
-      __syncthreads();
+  const data_size_t query_index = static_cast<data_size_t>(blockIdx.x);
+  if (query_index >= num_queries) {
+    return;
+  }
+  const data_size_t item_index_start = cuda_query_boundaries[query_index];
+  const data_size_t item_index_end = cuda_query_boundaries[query_index + 1];
+  const data_size_t query_item_count = item_index_end - item_index_start;
+  score_t* cuda_out_gradients_pointer = cuda_out_gradients + item_index_start;
+  score_t* cuda_out_hessians_pointer = cuda_out_hessians + item_index_start;
+  if (query_item_count <= 1) {
+    if (threadIdx.x == 0 && query_item_count == 1) {
+      cuda_out_gradients_pointer[0] = 0.0f;
+      cuda_out_hessians_pointer[0] = 0.0f;
+      cuda_query_rand_states[query_index] =
+          CUDARandom::AdvanceState(cuda_query_rand_states[query_index], 1u);
+    }
+    return;
+  }
 
-      // compute params
-      thread_reduce_result = 0.0f;
-      for (data_size_t i = static_cast<data_size_t>(threadIdx.x); i < query_item_count; i += static_cast<data_size_t>(blockDim.x)) {
-        const double param_value = CUDAPhi(cuda_labels_pointer[i], cuda_item_rands_pointer[i]);
-        shared_params[i] = param_value;
+  const label_t* cuda_labels_pointer = cuda_labels + item_index_start;
+  const double* cuda_scores_pointer = cuda_scores + item_index_start;
+  const uint32_t rand_state = cuda_query_rand_states[query_index];
+  const data_size_t block_reduce_size = query_item_count >= kRankXENDCGMaxBlockDim ? kRankXENDCGMaxBlockDim : query_item_count;
+  // assert that warpSize == 32 (or WARPSIZE on ROCm)
+  __shared__ double shared_buffer[kRankXENDCGMaxBlockDim / WARPSIZE];
+  __shared__ double reduce_result;
+
+  double rho[ITEMS_PER_THREAD];
+  double param[ITEMS_PER_THREAD];
+  score_t lambda[ITEMS_PER_THREAD];
+
+  // compute softmax: max score
+  double thread_reduce_result = kMinScore;
+  #pragma unroll
+  for (int u = 0; u < ITEMS_PER_THREAD; ++u) {
+    const data_size_t i = static_cast<data_size_t>(threadIdx.x) + u * kRankXENDCGMaxBlockDim;
+    if (i < query_item_count) {
+      const double r = cuda_scores_pointer[i];
+      rho[u] = r;
+      if (r > thread_reduce_result) {
+        thread_reduce_result = r;
+      }
+    }
+  }
+  thread_reduce_result = ShuffleReduceMax<double>(thread_reduce_result, shared_buffer, block_reduce_size);
+  if (threadIdx.x == 0) {
+    reduce_result = thread_reduce_result;
+  }
+  __syncthreads();
+  const double max_score = reduce_result;
+
+  // compute softmax: exp and sum
+  thread_reduce_result = 0.0f;
+  #pragma unroll
+  for (int u = 0; u < ITEMS_PER_THREAD; ++u) {
+    const data_size_t i = static_cast<data_size_t>(threadIdx.x) + u * kRankXENDCGMaxBlockDim;
+    if (i < query_item_count) {
+      const double exp_value = exp(rho[u] - max_score);
+      rho[u] = exp_value;
+      thread_reduce_result += exp_value;
+    }
+  }
+  thread_reduce_result = ShuffleReduceSum<double>(thread_reduce_result, shared_buffer, block_reduce_size);
+  if (threadIdx.x == 0) {
+    reduce_result = thread_reduce_result;
+  }
+  __syncthreads();
+  const double sum_exp = reduce_result;
+
+  // normalize probabilities and compute fused RNG + Phi params
+  thread_reduce_result = 0.0f;
+  if (static_cast<data_size_t>(threadIdx.x) < query_item_count) {
+    uint32_t rand_x = CUDARandom::AdvanceState(rand_state, static_cast<uint32_t>(threadIdx.x) + 1u);
+    #pragma unroll
+    for (int u = 0; u < ITEMS_PER_THREAD; ++u) {
+      const data_size_t i = static_cast<data_size_t>(threadIdx.x) + u * kRankXENDCGMaxBlockDim;
+      if (i < query_item_count) {
+        if (u > 0) {
+          rand_x = kRankXENDCGLcgMulStep * rand_x + kRankXENDCGLcgAddStep;
+        }
+        rho[u] /= sum_exp;
+        const double item_rand = static_cast<double>(CUDARandom::FloatFromState(rand_x));
+        const double param_value = CUDAPhi(cuda_labels_pointer[i], item_rand);
+        param[u] = param_value;
         thread_reduce_result += param_value;
       }
-      thread_reduce_result = ShuffleReduceSum<double>(thread_reduce_result, shared_buffer, block_reduce_size);
-      if (threadIdx.x == 0) {
-        reduce_result = thread_reduce_result;
-        reduce_result = 1.0f / max(kEpsilon, reduce_result);
-      }
-      __syncthreads();
-      const double inv_denominator = reduce_result;
-      thread_reduce_result = 0.0f;
-      for (data_size_t i = static_cast<data_size_t>(threadIdx.x); i < query_item_count; i += static_cast<data_size_t>(blockDim.x)) {
-        const double term = -shared_params[i] * inv_denominator + shared_rho[i];
-        shared_lambdas[i] = static_cast<score_t>(term);
-        shared_params[i] = term / (1.0f - shared_rho[i]);
-        thread_reduce_result += shared_params[i];
-      }
-      thread_reduce_result = ShuffleReduceSum<double>(thread_reduce_result, shared_buffer, block_reduce_size);
-      if (threadIdx.x == 0) {
-        reduce_result = thread_reduce_result;
-      }
-      __syncthreads();
-      const double sum_l1 = reduce_result;
-      thread_reduce_result = 0.0f;
-      for (data_size_t i = static_cast<data_size_t>(threadIdx.x); i < query_item_count; i += static_cast<data_size_t>(blockDim.x)) {
-        const double term = shared_rho[i] * (sum_l1 - shared_params[i]);
-        shared_lambdas[i] += static_cast<score_t>(term);
-        shared_params[i] = term / (1.0f - shared_rho[i]);
-        thread_reduce_result += shared_params[i];
-      }
-      thread_reduce_result = ShuffleReduceSum<double>(thread_reduce_result, shared_buffer, block_reduce_size);
-      if (threadIdx.x == 0) {
-        reduce_result = thread_reduce_result;
-      }
-      __syncthreads();
-      const double sum_l2 = reduce_result;
-      for (data_size_t i = static_cast<data_size_t>(threadIdx.x); i < query_item_count; i += static_cast<data_size_t>(blockDim.x)) {
-        shared_lambdas[i] += static_cast<score_t>(shared_rho[i] * (sum_l2 - shared_params[i]));
-        cuda_out_hessians_pointer[i] = static_cast<score_t>(shared_rho[i] * (1.0f - shared_rho[i]));
-      }
-      for (data_size_t i = static_cast<data_size_t>(threadIdx.x); i < query_item_count; i += static_cast<data_size_t>(blockDim.x)) {
-        cuda_out_gradients_pointer[i] = shared_lambdas[i];
-      }
-      __syncthreads();
+    }
+  }
+  thread_reduce_result = ShuffleReduceSum<double>(thread_reduce_result, shared_buffer, block_reduce_size);
+  if (threadIdx.x == 0) {
+    reduce_result = 1.0f / max(kEpsilon, thread_reduce_result);
+    // All threads loaded rand_state before multiple __syncthreads() barriers above, so advancing in place is race-free.
+    cuda_query_rand_states[query_index] =
+        CUDARandom::AdvanceState(rand_state, static_cast<uint32_t>(query_item_count));
+  }
+  __syncthreads();
+  const double inv_denominator = reduce_result;
+
+  // first-order terms
+  thread_reduce_result = 0.0f;
+  #pragma unroll
+  for (int u = 0; u < ITEMS_PER_THREAD; ++u) {
+    const data_size_t i = static_cast<data_size_t>(threadIdx.x) + u * kRankXENDCGMaxBlockDim;
+    if (i < query_item_count) {
+      const double term = -param[u] * inv_denominator + rho[u];
+      lambda[u] = static_cast<score_t>(term);
+      param[u] = term / (1.0f - rho[u]);
+      thread_reduce_result += param[u];
+    }
+  }
+  thread_reduce_result = ShuffleReduceSum<double>(thread_reduce_result, shared_buffer, block_reduce_size);
+  if (threadIdx.x == 0) {
+    reduce_result = thread_reduce_result;
+  }
+  __syncthreads();
+  const double sum_l1 = reduce_result;
+
+  // second-order terms
+  thread_reduce_result = 0.0f;
+  #pragma unroll
+  for (int u = 0; u < ITEMS_PER_THREAD; ++u) {
+    const data_size_t i = static_cast<data_size_t>(threadIdx.x) + u * kRankXENDCGMaxBlockDim;
+    if (i < query_item_count) {
+      const double term = rho[u] * (sum_l1 - param[u]);
+      lambda[u] += static_cast<score_t>(term);
+      param[u] = term / (1.0f - rho[u]);
+      thread_reduce_result += param[u];
+    }
+  }
+  thread_reduce_result = ShuffleReduceSum<double>(thread_reduce_result, shared_buffer, block_reduce_size);
+  if (threadIdx.x == 0) {
+    reduce_result = thread_reduce_result;
+  }
+  __syncthreads();
+  const double sum_l2 = reduce_result;
+
+  // third-order terms and output writes
+  #pragma unroll
+  for (int u = 0; u < ITEMS_PER_THREAD; ++u) {
+    const data_size_t i = static_cast<data_size_t>(threadIdx.x) + u * kRankXENDCGMaxBlockDim;
+    if (i < query_item_count) {
+      lambda[u] += static_cast<score_t>(rho[u] * (sum_l2 - param[u]));
+      cuda_out_gradients_pointer[i] = lambda[u];
+      cuda_out_hessians_pointer[i] = static_cast<score_t>(rho[u] * (1.0f - rho[u]));
     }
   }
 }
 
-__global__ void GetGradientsKernel_RankXENDCG_GlobalMemory(
+__global__ __launch_bounds__(kRankXENDCGMaxBlockDim)
+void GetGradientsKernel_RankXENDCG_GlobalMemory(
   const double* cuda_scores,
   const label_t* cuda_labels,
-  const double* cuda_item_rands,
-  const data_size_t num_data,
+  uint32_t* cuda_query_rand_states,
   const data_size_t num_queries,
   const data_size_t* cuda_query_boundaries,
   double* cuda_params_buffer,
   score_t* cuda_out_gradients,
   score_t* cuda_out_hessians) {
-  const data_size_t query_index_start = static_cast<data_size_t>(blockIdx.x) * NUM_QUERY_PER_BLOCK;
-  const data_size_t query_index_end = min(query_index_start + NUM_QUERY_PER_BLOCK, num_queries);
-  for (data_size_t query_index = query_index_start; query_index < query_index_end; ++query_index) {
-    const data_size_t item_index_start = cuda_query_boundaries[query_index];
-    const data_size_t item_index_end = cuda_query_boundaries[query_index + 1];
-    const data_size_t query_item_count = item_index_end - item_index_start;
-    score_t* cuda_out_gradients_pointer = cuda_out_gradients + item_index_start;
-    score_t* cuda_out_hessians_pointer = cuda_out_hessians + item_index_start;
-    const label_t* cuda_labels_pointer = cuda_labels + item_index_start;
-    const double* cuda_scores_pointer = cuda_scores + item_index_start;
-    const double* cuda_item_rands_pointer = cuda_item_rands + item_index_start;
-    double* cuda_params_buffer_pointer = cuda_params_buffer + item_index_start;
-    const data_size_t block_reduce_size = query_item_count > 1024 ? 1024 : query_item_count;
-    // assert that warpSize == 32, so we use buffer size 1024 / 32 = 32
-    __shared__ double shared_buffer[1024 / WARPSIZE];
-    __shared__ double reduce_result;
-    if (query_item_count <= 1) {
-      for (data_size_t i = 0; i < query_item_count; ++i) {
-        cuda_out_gradients_pointer[i] = 0.0f;
-        cuda_out_hessians_pointer[i] = 0.0f;
-      }
-      __syncthreads();
-    } else {
-      // compute softmax
-      double thread_reduce_result = kMinScore;
-      for (data_size_t i = static_cast<data_size_t>(threadIdx.x); i < query_item_count; i += static_cast<data_size_t>(blockDim.x)) {
-        const double rho = cuda_scores_pointer[i];
-        if (rho > thread_reduce_result) {
-          thread_reduce_result = rho;
-        }
-      }
-      __syncthreads();
-      thread_reduce_result = ShuffleReduceMax<double>(thread_reduce_result, shared_buffer, block_reduce_size);
-      if (threadIdx.x == 0) {
-        reduce_result = thread_reduce_result;
-      }
-      __syncthreads();
-      thread_reduce_result = 0.0f;
-      for (data_size_t i = static_cast<data_size_t>(threadIdx.x); i < query_item_count; i += static_cast<data_size_t>(blockDim.x)) {
-        const double exp_value = exp(cuda_scores_pointer[i] - reduce_result);
-        cuda_out_hessians_pointer[i] = exp_value;
-        thread_reduce_result += exp_value;
-      }
-      thread_reduce_result = ShuffleReduceSum<double>(thread_reduce_result, shared_buffer, block_reduce_size);
-      if (threadIdx.x == 0) {
-        reduce_result = thread_reduce_result;
-      }
-      __syncthreads();
-      // store probability into hessians
-      for (data_size_t i = static_cast<data_size_t>(threadIdx.x); i < query_item_count; i += static_cast<data_size_t>(blockDim.x)) {
-        cuda_out_hessians_pointer[i] /= reduce_result;
-      }
-      __syncthreads();
-
-      // compute params
-      thread_reduce_result = 0.0f;
-      for (data_size_t i = static_cast<data_size_t>(threadIdx.x); i < query_item_count; i += static_cast<data_size_t>(blockDim.x)) {
-        const double param_value = CUDAPhi(cuda_labels_pointer[i], cuda_item_rands_pointer[i]);
-        cuda_params_buffer_pointer[i] = param_value;
-        thread_reduce_result += param_value;
-      }
-      thread_reduce_result = ShuffleReduceSum<double>(thread_reduce_result, shared_buffer, block_reduce_size);
-      if (threadIdx.x == 0) {
-        reduce_result = thread_reduce_result;
-        reduce_result = 1.0f / max(kEpsilon, reduce_result);
-      }
-      __syncthreads();
-      const double inv_denominator = reduce_result;
-      thread_reduce_result = 0.0f;
-      for (data_size_t i = static_cast<data_size_t>(threadIdx.x); i < query_item_count; i += static_cast<data_size_t>(blockDim.x)) {
-        const double term = -cuda_params_buffer_pointer[i] * inv_denominator + cuda_out_hessians_pointer[i];
-        cuda_out_gradients_pointer[i] = static_cast<score_t>(term);
-        const double param = term / (1.0f - cuda_out_hessians_pointer[i]);
-        cuda_params_buffer_pointer[i] = param;
-        thread_reduce_result += param;
-      }
-      thread_reduce_result = ShuffleReduceSum<double>(thread_reduce_result, shared_buffer, block_reduce_size);
-      if (threadIdx.x == 0) {
-        reduce_result = thread_reduce_result;
-      }
-      __syncthreads();
-      const double sum_l1 = reduce_result;
-      thread_reduce_result = 0.0f;
-      for (data_size_t i = static_cast<data_size_t>(threadIdx.x); i < query_item_count; i += static_cast<data_size_t>(blockDim.x)) {
-        const double term = cuda_out_hessians_pointer[i] * (sum_l1 - cuda_params_buffer_pointer[i]);
-        cuda_out_gradients_pointer[i] += static_cast<score_t>(term);
-        const double param = term / (1.0f - cuda_out_hessians_pointer[i]);
-        cuda_params_buffer_pointer[i] = param;
-        thread_reduce_result += param;
-      }
-      thread_reduce_result = ShuffleReduceSum<double>(thread_reduce_result, shared_buffer, block_reduce_size);
-      if (threadIdx.x == 0) {
-        reduce_result = thread_reduce_result;
-      }
-      __syncthreads();
-      const double sum_l2 = reduce_result;
-      for (data_size_t i = static_cast<data_size_t>(threadIdx.x); i < query_item_count; i += static_cast<data_size_t>(blockDim.x)) {
-        const double prob = cuda_out_hessians_pointer[i];
-        cuda_out_gradients_pointer[i] += static_cast<score_t>(prob * (sum_l2 - cuda_params_buffer_pointer[i]));
-        cuda_out_hessians_pointer[i] = static_cast<score_t>(prob * (1.0f - prob));
-      }
-      __syncthreads();
-    }
-  }
-}
-
-// one block per query: item t gets Random::NextFloat's value after t + 1 steps of the query's generator (RandInt16
-// takes bits 16-30 of the new state); thread 0 then moves the state past the query's items, as the CPU loop does
-__global__ void GenerateItemRandsKernel_RankXENDCG(const data_size_t* cuda_query_boundaries, uint32_t* query_rand_states,
-                                                   double* item_rands) {
   const data_size_t query_index = static_cast<data_size_t>(blockIdx.x);
-  const data_size_t item_start = cuda_query_boundaries[query_index];
-  const data_size_t item_count = cuda_query_boundaries[query_index + 1] - item_start;
-  const uint32_t state = query_rand_states[query_index];
-  // every thread holds the state before thread 0 advances it below
-  __syncthreads();
-  for (data_size_t t = static_cast<data_size_t>(threadIdx.x); t < item_count; t += static_cast<data_size_t>(blockDim.x)) {
-    const uint32_t x = CUDARandom::AdvanceState(state, static_cast<uint32_t>(t) + 1u);
-    item_rands[item_start + t] = static_cast<double>(CUDARandom::FloatFromState(x));
-  }
-  if (threadIdx.x == 0) {
-    query_rand_states[query_index] = CUDARandom::AdvanceState(state, static_cast<uint32_t>(item_count));
-  }
-}
-
-void CUDARankXENDCG::LaunchGenerateItemRandsKernel() const {
-  if (num_queries_ <= 0) {
+  if (query_index >= num_queries) {
     return;
   }
-  GenerateItemRandsKernel_RankXENDCG<<<num_queries_, 256>>>(cuda_query_boundaries_, cuda_query_rand_states_.RawData(),
-                                                            cuda_item_rands_.RawData());
+  const data_size_t item_index_start = cuda_query_boundaries[query_index];
+  const data_size_t item_index_end = cuda_query_boundaries[query_index + 1];
+  const data_size_t query_item_count = item_index_end - item_index_start;
+  score_t* cuda_out_gradients_pointer = cuda_out_gradients + item_index_start;
+  score_t* cuda_out_hessians_pointer = cuda_out_hessians + item_index_start;
+  if (query_item_count <= 1) {
+    if (threadIdx.x == 0 && query_item_count == 1) {
+      cuda_out_gradients_pointer[0] = 0.0f;
+      cuda_out_hessians_pointer[0] = 0.0f;
+      cuda_query_rand_states[query_index] =
+          CUDARandom::AdvanceState(cuda_query_rand_states[query_index], 1u);
+    }
+    return;
+  }
+
+  const label_t* cuda_labels_pointer = cuda_labels + item_index_start;
+  const double* cuda_scores_pointer = cuda_scores + item_index_start;
+  const uint32_t rand_state = cuda_query_rand_states[query_index];
+  double* cuda_params_buffer_pointer = cuda_params_buffer + item_index_start;
+  const data_size_t block_reduce_size = query_item_count > kRankXENDCGMaxBlockDim ? kRankXENDCGMaxBlockDim : query_item_count;
+  // assert that warpSize == 32 (or WARPSIZE on ROCm), so buffer size is 1024 / WARPSIZE
+  __shared__ double shared_buffer[kRankXENDCGMaxBlockDim / WARPSIZE];
+  __shared__ double reduce_result;
+
+  // compute softmax
+  double thread_reduce_result = kMinScore;
+  for (data_size_t i = static_cast<data_size_t>(threadIdx.x); i < query_item_count; i += kRankXENDCGMaxBlockDim) {
+    const double rho = cuda_scores_pointer[i];
+    if (rho > thread_reduce_result) {
+      thread_reduce_result = rho;
+    }
+  }
+  thread_reduce_result = ShuffleReduceMax<double>(thread_reduce_result, shared_buffer, block_reduce_size);
+  if (threadIdx.x == 0) {
+    reduce_result = thread_reduce_result;
+  }
+  __syncthreads();
+  const double max_score = reduce_result;
+
+  thread_reduce_result = 0.0f;
+  for (data_size_t i = static_cast<data_size_t>(threadIdx.x); i < query_item_count; i += kRankXENDCGMaxBlockDim) {
+    const double exp_value = exp(cuda_scores_pointer[i] - max_score);
+    cuda_out_hessians_pointer[i] = exp_value;
+    thread_reduce_result += exp_value;
+  }
+  thread_reduce_result = ShuffleReduceSum<double>(thread_reduce_result, shared_buffer, block_reduce_size);
+  if (threadIdx.x == 0) {
+    reduce_result = thread_reduce_result;
+  }
+  __syncthreads();
+  const double sum_exp = reduce_result;
+
+  // store probability into hessians and compute fused RNG + Phi params
+  thread_reduce_result = 0.0f;
+  if (static_cast<data_size_t>(threadIdx.x) < query_item_count) {
+    uint32_t rand_x = CUDARandom::AdvanceState(rand_state, static_cast<uint32_t>(threadIdx.x) + 1u);
+    for (data_size_t i = static_cast<data_size_t>(threadIdx.x); i < query_item_count; i += kRankXENDCGMaxBlockDim) {
+      cuda_out_hessians_pointer[i] /= sum_exp;
+      const double item_rand = static_cast<double>(CUDARandom::FloatFromState(rand_x));
+      const double param_value = CUDAPhi(cuda_labels_pointer[i], item_rand);
+      cuda_params_buffer_pointer[i] = param_value;
+      thread_reduce_result += param_value;
+      rand_x = kRankXENDCGLcgMulStep * rand_x + kRankXENDCGLcgAddStep;
+    }
+  }
+  thread_reduce_result = ShuffleReduceSum<double>(thread_reduce_result, shared_buffer, block_reduce_size);
+  if (threadIdx.x == 0) {
+    reduce_result = 1.0f / max(kEpsilon, thread_reduce_result);
+    cuda_query_rand_states[query_index] =
+        CUDARandom::AdvanceState(rand_state, static_cast<uint32_t>(query_item_count));
+  }
+  __syncthreads();
+  const double inv_denominator = reduce_result;
+
+  thread_reduce_result = 0.0f;
+  for (data_size_t i = static_cast<data_size_t>(threadIdx.x); i < query_item_count; i += kRankXENDCGMaxBlockDim) {
+    const score_t prob = cuda_out_hessians_pointer[i];
+    const double term = -cuda_params_buffer_pointer[i] * inv_denominator + prob;
+    cuda_out_gradients_pointer[i] = static_cast<score_t>(term);
+    const double param = term / (1.0f - prob);
+    cuda_params_buffer_pointer[i] = param;
+    thread_reduce_result += param;
+  }
+  thread_reduce_result = ShuffleReduceSum<double>(thread_reduce_result, shared_buffer, block_reduce_size);
+  if (threadIdx.x == 0) {
+    reduce_result = thread_reduce_result;
+  }
+  __syncthreads();
+  const double sum_l1 = reduce_result;
+
+  thread_reduce_result = 0.0f;
+  for (data_size_t i = static_cast<data_size_t>(threadIdx.x); i < query_item_count; i += kRankXENDCGMaxBlockDim) {
+    const score_t prob = cuda_out_hessians_pointer[i];
+    const double term = prob * (sum_l1 - cuda_params_buffer_pointer[i]);
+    cuda_out_gradients_pointer[i] += static_cast<score_t>(term);
+    const double param = term / (1.0f - prob);
+    cuda_params_buffer_pointer[i] = param;
+    thread_reduce_result += param;
+  }
+  thread_reduce_result = ShuffleReduceSum<double>(thread_reduce_result, shared_buffer, block_reduce_size);
+  if (threadIdx.x == 0) {
+    reduce_result = thread_reduce_result;
+  }
+  __syncthreads();
+  const double sum_l2 = reduce_result;
+
+  for (data_size_t i = static_cast<data_size_t>(threadIdx.x); i < query_item_count; i += kRankXENDCGMaxBlockDim) {
+    const double prob = cuda_out_hessians_pointer[i];
+    cuda_out_gradients_pointer[i] += static_cast<score_t>(prob * (sum_l2 - cuda_params_buffer_pointer[i]));
+    cuda_out_hessians_pointer[i] = static_cast<score_t>(prob * (1.0f - prob));
+  }
 }
 
 void CUDARankXENDCG::LaunchGetGradientsKernel(const double* score, score_t* gradients, score_t* hessians) const {
-  LaunchGenerateItemRandsKernel();
-
-  const int num_blocks = (num_queries_ + NUM_QUERY_PER_BLOCK - 1) / NUM_QUERY_PER_BLOCK;
-  if (max_items_in_query_aligned_ <= 1024) {
-    GetGradientsKernel_RankXENDCG_SharedMemory<1024><<<num_blocks, max_items_in_query_aligned_>>>(
+  if (num_queries_ <= 0) {
+    return;
+  }
+  if (max_items_in_query_aligned_ <= kRankXENDCGMaxBlockDim) {
+    const int block_dim = std::max(static_cast<int>(WARPSIZE), max_items_in_query_aligned_);
+    GetGradientsKernel_RankXENDCG_Register<1><<<num_queries_, block_dim>>>(
       score,
       cuda_labels_,
-      cuda_item_rands_.RawData(),
-      num_data_,
+      cuda_query_rand_states_.RawData(),
       num_queries_,
       cuda_query_boundaries_,
       gradients,
       hessians);
-  } else if (max_items_in_query_aligned_ <= 2 * 1024) {
-    GetGradientsKernel_RankXENDCG_SharedMemory<2 * 1024><<<num_blocks, 1024>>>(
+  } else if (max_items_in_query_aligned_ <= 2 * kRankXENDCGMaxBlockDim) {
+    GetGradientsKernel_RankXENDCG_Register<2><<<num_queries_, kRankXENDCGMaxBlockDim>>>(
       score,
       cuda_labels_,
-      cuda_item_rands_.RawData(),
-      num_data_,
+      cuda_query_rand_states_.RawData(),
       num_queries_,
       cuda_query_boundaries_,
       gradients,
       hessians);
   } else {
-    GetGradientsKernel_RankXENDCG_GlobalMemory<<<num_blocks, 1024>>>(
+    GetGradientsKernel_RankXENDCG_GlobalMemory<<<num_queries_, kRankXENDCGMaxBlockDim>>>(
       score,
       cuda_labels_,
-      cuda_item_rands_.RawData(),
-      num_data_,
+      cuda_query_rand_states_.RawData(),
       num_queries_,
       cuda_query_boundaries_,
       cuda_params_buffer_.RawData(),
