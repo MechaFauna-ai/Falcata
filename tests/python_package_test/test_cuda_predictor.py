@@ -1770,6 +1770,7 @@ print("COMPACT_CHECK_OK " + json.dumps(forest_bytes))
     assert mode_forest_bytes["predict_compact=1"]["categorical"] < mode_forest_bytes["predict_compact=0"]["categorical"]
 
 
+@requires_cuda
 def test_pred_leaf_tiled_edge_cases():
     """Tiled PredictLeafKernel exact bit-for-bit equality vs CPU across edge row/tree counts, dtypes, layouts,
     NaN/-0.0/+-inf, zero_as_missing/use_missing, categorical splits, multiclass, wide unstaged (> 2048 cols),
