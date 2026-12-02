@@ -1,0 +1,94 @@
+# Compile-only CUDA build (no GPU needed). The regular build and test jobs use
+# USE_CUDA=OFF and the GPU workflow (cuda.yml) only runs on demand, so without
+# this nothing compiles the CUDA sources automatically.
+#
+# To keep cost flat when many PRs merge in a burst, this runs after merge
+# (push to master) rather than on every PR:
+#   - concurrency below allows one running and one pending run per branch;
+#     newer pushes replace the pending one, so a burst of N merges costs
+#     about 2-3 runs, and a failure covers the range since the last green run.
+#   - a PR can opt in before merge with the 'ci:cuda' label.
+name: CUDA Build
+
+on:
+  push:
+    branches:
+      - master
+    paths:
+      - '.github/workflows/cuda_build.yml'
+      - 'CMakeLists.txt'
+      - 'cmake/**'
+      - 'external_libs/**'
+      - 'include/**'
+      - 'src/**'
+  pull_request:
+    branches:
+      - master
+    types: [labeled, opened, reopened, synchronize]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  # PRs: only the latest commit matters. master: let the running build finish so
+  # every run reports on a real master commit; pending runs still coalesce.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+# default to 0 permissions
+# (job-level overrides add the minimal permissions needed)
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: cuda-build ${{ matrix.cuda_version }} sm_${{ matrix.arch }}
+    if: >-
+      github.event_name != 'pull_request' ||
+      contains(github.event.pull_request.labels.*.name, 'ci:cuda')
+    runs-on: ubuntu-latest
+    container:
+      image: nvcr.io/nvidia/cuda:${{ matrix.cuda_version }}-devel-${{ matrix.linux_version }}
+      env:
+        DEBIAN_FRONTEND: noninteractive
+        PIP_BREAK_SYSTEM_PACKAGES: 1
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Oldest toolkit/arch pair we care about: exercises the
+          # __CUDA_ARCH__ < 900 code paths.
+          - cuda_version: "12.8.0"
+            linux_version: "ubuntu22.04"
+            arch: "75"
+          # Newest toolkit, consumer Blackwell: the >= 900 paths.
+          - cuda_version: "13.5.0"
+            linux_version: "ubuntu24.04"
+            arch: "120"
+    steps:
+      - name: Install build tools
+        run: |
+          apt-get update
+          apt-get install --no-install-recommends -y \
+              ca-certificates \
+              g++ \
+              git \
+              make \
+              python3-pip
+          # distro CMake is too old for cmake_minimum_required(3.28)
+          python3 -m pip install 'cmake>=3.28'
+      - name: Checkout repository
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+          submodules: true
+      - name: Configure
+        env:
+          CUDA_ARCH: ${{ matrix.arch }}
+        run: |
+          cmake -S . -B build \
+              -DUSE_CUDA=ON \
+              -DCMAKE_BUILD_TYPE=Release \
+              -DCMAKE_CUDA_ARCHITECTURES="${CUDA_ARCH}-real"
+      - name: Build
+        run: cmake --build build --parallel 4

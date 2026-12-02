@@ -124,11 +124,22 @@ struct TreeIndexRecord {
 /*! \brief append-only little-endian writer. */
 class ByteWriter {
  public:
+  void Reserve(size_t bytes) { buf_.reserve(bytes); }
+
+  char* Allocate(size_t bytes) {
+    const size_t old_size = buf_.size();
+    buf_.resize(old_size + bytes);
+    return buf_.data() + old_size;
+  }
+
   void Align(size_t alignment) {
     if (alignment == 0) {
       Log::Fatal("FALB: alignment must be positive");
     }
-    while (buf_.size() % alignment != 0) buf_.push_back(0);
+    const size_t rem = buf_.size() % alignment;
+    if (rem != 0) {
+      buf_.resize(buf_.size() + (alignment - rem), 0);
+    }
   }
   size_t size() const { return buf_.size(); }
   const std::vector<char>& buffer() const { return buf_; }
@@ -136,21 +147,22 @@ class ByteWriter {
 
   template <typename T>
   void Write(const T& v) {
-    const char* p = reinterpret_cast<const char*>(&v);
-    buf_.insert(buf_.end(), p, p + sizeof(T));
+    char* dst = Allocate(sizeof(T));
+    std::memcpy(dst, &v, sizeof(T));
   }
 
   template <typename T>
   void WriteArray(const T* data, size_t count) {
     if (count == 0) return;
-    const char* p = reinterpret_cast<const char*>(data);
-    buf_.insert(buf_.end(), p, p + sizeof(T) * count);
+    const size_t bytes = sizeof(T) * count;
+    char* dst = Allocate(bytes);
+    std::memcpy(dst, data, bytes);
   }
 
   void WriteBytes(const void* data, size_t len) {
     if (len == 0) return;
-    const char* p = static_cast<const char*>(data);
-    buf_.insert(buf_.end(), p, p + len);
+    char* dst = Allocate(len);
+    std::memcpy(dst, data, len);
   }
 
   /*! \brief patch a previously written fixed-width field (section table). */
@@ -268,9 +280,65 @@ inline uint32_t NarrowestUnsigned(uint64_t max_value) {
 /*! \brief split `count` items of `item_size` bytes into byte planes. */
 inline std::vector<char> ShuffleBytes(const char* src, size_t count, size_t item_size) {
   std::vector<char> out(count * item_size);
-  for (size_t b = 0; b < item_size; ++b) {
-    char* dst = out.data() + b * count;
-    for (size_t i = 0; i < count; ++i) dst[i] = src[i * item_size + b];
+  if (count == 0 || item_size == 0) return out;
+  if (item_size == 1) {
+    std::memcpy(out.data(), src, count);
+    return out;
+  }
+  if (item_size == 2) {
+    char* p0 = out.data();
+    char* p1 = out.data() + count;
+    for (size_t i = 0; i < count; ++i) {
+      p0[i] = src[i * 2 + 0];
+      p1[i] = src[i * 2 + 1];
+    }
+    return out;
+  }
+  if (item_size == 4) {
+    char* p0 = out.data();
+    char* p1 = out.data() + count;
+    char* p2 = out.data() + 2 * count;
+    char* p3 = out.data() + 3 * count;
+    for (size_t i = 0; i < count; ++i) {
+      const char* in = src + i * 4;
+      p0[i] = in[0];
+      p1[i] = in[1];
+      p2[i] = in[2];
+      p3[i] = in[3];
+    }
+    return out;
+  }
+  if (item_size == 8) {
+    char* p0 = out.data();
+    char* p1 = out.data() + count;
+    char* p2 = out.data() + 2 * count;
+    char* p3 = out.data() + 3 * count;
+    char* p4 = out.data() + 4 * count;
+    char* p5 = out.data() + 5 * count;
+    char* p6 = out.data() + 6 * count;
+    char* p7 = out.data() + 7 * count;
+    for (size_t i = 0; i < count; ++i) {
+      const char* in = src + i * 8;
+      p0[i] = in[0];
+      p1[i] = in[1];
+      p2[i] = in[2];
+      p3[i] = in[3];
+      p4[i] = in[4];
+      p5[i] = in[5];
+      p6[i] = in[6];
+      p7[i] = in[7];
+    }
+    return out;
+  }
+  constexpr size_t kTile = 256;
+  for (size_t base = 0; base < count; base += kTile) {
+    const size_t end = std::min(base + kTile, count);
+    for (size_t i = base; i < end; ++i) {
+      const char* in = src + i * item_size;
+      for (size_t b = 0; b < item_size; ++b) {
+        out[b * count + i] = in[b];
+      }
+    }
   }
   return out;
 }
