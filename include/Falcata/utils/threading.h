@@ -84,7 +84,7 @@ class Threading {
       return n_block;
     }
     OMP_INIT_EX();
-#pragma omp parallel for num_threads(n_block) schedule(static, 1)
+#pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static, 1)
     for (int i = 0; i < n_block; ++i) {
       OMP_LOOP_EX_BEGIN();
       INDEX_T inner_start = start + num_inner * i;
@@ -166,7 +166,7 @@ class ParallelPartitionRunner {
     INDEX_T left_cnt = 0;
     std::atomic<bool> failed(false);
     OMP_INIT_EX();
-#pragma omp parallel num_threads(nblock)
+#pragma omp parallel num_threads(num_threads_)
     {
 #pragma omp for schedule(static, 1)
       for (int i = 0; i < nblock; ++i) {
