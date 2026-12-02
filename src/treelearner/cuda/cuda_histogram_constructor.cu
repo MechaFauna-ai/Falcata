@@ -45,8 +45,6 @@ extern template void CUDAHistogramConstructor::LaunchConstructHistogramBatchedKe
 extern template void CUDAHistogramConstructor::LaunchConstructHistogramBatchedKernelInner0<float, SP_SHARED_HIST_SIZE, uint8_t, false>(const CUDAHybridPairDescriptor*, const int, const data_size_t, const data_size_t*);
 extern template void CUDAHistogramConstructor::LaunchConstructHistogramBatchedKernelInner0<nq_fixed_t, DP_SHARED_HIST_SIZE, uint8_t, true>(const CUDAHybridPairDescriptor*, const int, const data_size_t, const data_size_t*);
 extern template void CUDAHistogramConstructor::LaunchConstructHistogramBatchedKernelInner0<nq_fixed_t, DP_SHARED_HIST_SIZE, uint8_t, false>(const CUDAHybridPairDescriptor*, const int, const data_size_t, const data_size_t*);
-extern template void CUDAHistogramConstructor::LaunchConstructHistogramBatchedKernelInner0<nq_fixed_t, SP_SHARED_HIST_SIZE, uint8_t, true>(const CUDAHybridPairDescriptor*, const int, const data_size_t, const data_size_t*);
-extern template void CUDAHistogramConstructor::LaunchConstructHistogramBatchedKernelInner0<nq_fixed_t, SP_SHARED_HIST_SIZE, uint8_t, false>(const CUDAHybridPairDescriptor*, const int, const data_size_t, const data_size_t*);
 extern template void CUDAHistogramConstructor::LaunchConstructHistogramKernelInner0<double, DP_SHARED_HIST_SIZE, uint16_t>(const CUDALeafSplitsStruct*, const data_size_t, const uint8_t);
 extern template void CUDAHistogramConstructor::LaunchConstructHistogramKernelInner0<float, SP_SHARED_HIST_SIZE, uint16_t>(const CUDALeafSplitsStruct*, const data_size_t, const uint8_t);
 extern template void CUDAHistogramConstructor::LaunchConstructHistogramBatchedKernelInner0<double, DP_SHARED_HIST_SIZE, uint16_t, true>(const CUDAHybridPairDescriptor*, const int, const data_size_t, const data_size_t*);
@@ -55,8 +53,6 @@ extern template void CUDAHistogramConstructor::LaunchConstructHistogramBatchedKe
 extern template void CUDAHistogramConstructor::LaunchConstructHistogramBatchedKernelInner0<float, SP_SHARED_HIST_SIZE, uint16_t, false>(const CUDAHybridPairDescriptor*, const int, const data_size_t, const data_size_t*);
 extern template void CUDAHistogramConstructor::LaunchConstructHistogramBatchedKernelInner0<nq_fixed_t, DP_SHARED_HIST_SIZE, uint16_t, true>(const CUDAHybridPairDescriptor*, const int, const data_size_t, const data_size_t*);
 extern template void CUDAHistogramConstructor::LaunchConstructHistogramBatchedKernelInner0<nq_fixed_t, DP_SHARED_HIST_SIZE, uint16_t, false>(const CUDAHybridPairDescriptor*, const int, const data_size_t, const data_size_t*);
-extern template void CUDAHistogramConstructor::LaunchConstructHistogramBatchedKernelInner0<nq_fixed_t, SP_SHARED_HIST_SIZE, uint16_t, true>(const CUDAHybridPairDescriptor*, const int, const data_size_t, const data_size_t*);
-extern template void CUDAHistogramConstructor::LaunchConstructHistogramBatchedKernelInner0<nq_fixed_t, SP_SHARED_HIST_SIZE, uint16_t, false>(const CUDAHybridPairDescriptor*, const int, const data_size_t, const data_size_t*);
 extern template void CUDAHistogramConstructor::LaunchConstructHistogramKernelInner0<double, DP_SHARED_HIST_SIZE, uint32_t>(const CUDALeafSplitsStruct*, const data_size_t, const uint8_t);
 extern template void CUDAHistogramConstructor::LaunchConstructHistogramKernelInner0<float, SP_SHARED_HIST_SIZE, uint32_t>(const CUDALeafSplitsStruct*, const data_size_t, const uint8_t);
 extern template void CUDAHistogramConstructor::LaunchConstructHistogramBatchedKernelInner0<double, DP_SHARED_HIST_SIZE, uint32_t, true>(const CUDAHybridPairDescriptor*, const int, const data_size_t, const data_size_t*);
@@ -65,14 +61,12 @@ extern template void CUDAHistogramConstructor::LaunchConstructHistogramBatchedKe
 extern template void CUDAHistogramConstructor::LaunchConstructHistogramBatchedKernelInner0<float, SP_SHARED_HIST_SIZE, uint32_t, false>(const CUDAHybridPairDescriptor*, const int, const data_size_t, const data_size_t*);
 extern template void CUDAHistogramConstructor::LaunchConstructHistogramBatchedKernelInner0<nq_fixed_t, DP_SHARED_HIST_SIZE, uint32_t, true>(const CUDAHybridPairDescriptor*, const int, const data_size_t, const data_size_t*);
 extern template void CUDAHistogramConstructor::LaunchConstructHistogramBatchedKernelInner0<nq_fixed_t, DP_SHARED_HIST_SIZE, uint32_t, false>(const CUDAHybridPairDescriptor*, const int, const data_size_t, const data_size_t*);
-extern template void CUDAHistogramConstructor::LaunchConstructHistogramBatchedKernelInner0<nq_fixed_t, SP_SHARED_HIST_SIZE, uint32_t, true>(const CUDAHybridPairDescriptor*, const int, const data_size_t, const data_size_t*);
-extern template void CUDAHistogramConstructor::LaunchConstructHistogramBatchedKernelInner0<nq_fixed_t, SP_SHARED_HIST_SIZE, uint32_t, false>(const CUDAHybridPairDescriptor*, const int, const data_size_t, const data_size_t*);
-extern template void CUDAHistogramConstructor::LaunchConstructHistogramBatchedQuantInner0<DP_SHARED_HIST_SIZE, uint8_t>(const CUDAHybridPairDescriptor*, const int, const data_size_t, const data_size_t*);
-extern template void CUDAHistogramConstructor::LaunchConstructHistogramBatchedQuantInner0<SP_SHARED_HIST_SIZE, uint8_t>(const CUDAHybridPairDescriptor*, const int, const data_size_t, const data_size_t*);
-extern template void CUDAHistogramConstructor::LaunchConstructHistogramBatchedQuantInner0<DP_SHARED_HIST_SIZE, uint16_t>(const CUDAHybridPairDescriptor*, const int, const data_size_t, const data_size_t*);
-extern template void CUDAHistogramConstructor::LaunchConstructHistogramBatchedQuantInner0<SP_SHARED_HIST_SIZE, uint16_t>(const CUDAHybridPairDescriptor*, const int, const data_size_t, const data_size_t*);
-extern template void CUDAHistogramConstructor::LaunchConstructHistogramBatchedQuantInner0<DP_SHARED_HIST_SIZE, uint32_t>(const CUDAHybridPairDescriptor*, const int, const data_size_t, const data_size_t*);
-extern template void CUDAHistogramConstructor::LaunchConstructHistogramBatchedQuantInner0<SP_SHARED_HIST_SIZE, uint32_t>(const CUDAHybridPairDescriptor*, const int, const data_size_t, const data_size_t*);
+extern template void CUDAHistogramConstructor::LaunchConstructHistogramBatchedQuantInner0<uint8_t>(const CUDAHybridPairDescriptor*, const int, const data_size_t, const data_size_t*);
+extern template void CUDAHistogramConstructor::LaunchConstructHistogramBatchedQuantInner0<uint16_t>(const CUDAHybridPairDescriptor*, const int, const data_size_t, const data_size_t*);
+extern template void CUDAHistogramConstructor::LaunchConstructHistogramBatchedQuantInner0<uint32_t>(const CUDAHybridPairDescriptor*, const int, const data_size_t, const data_size_t*);
+extern template bool TryEnsureQuantDenseDynSharedMemoryForBin<uint8_t>(size_t);
+extern template bool TryEnsureQuantDenseDynSharedMemoryForBin<uint16_t>(size_t);
+extern template bool TryEnsureQuantDenseDynSharedMemoryForBin<uint32_t>(size_t);
 
 __global__ void MetaBatchScatterKernel(const uint8_t* __restrict__ staged, const MetaBatchSegments segments) {
   const int s = static_cast<int>(blockIdx.y);
@@ -2557,15 +2551,9 @@ void CUDAHistogramConstructor::InitNonquantFixed() {
   for (size_t p = 1; p < offsets.size(); ++p) {
     max_bins = std::max(max_bins, offsets[p] - offsets[p - 1]);
   }
-  // All fixed specializations share the same static allocations. Query a compiled fixed instantiation instead
-  // of assuming the compiler/architecture keeps their size constant (the histogram itself is dynamic shared memory).
-  cudaFuncAttributes attrs;
-  CUDASUCCESS_OR_FATAL(cudaFuncGetAttributes(&attrs,
-    CUDAConstructHistogramDenseBatchedKernel<uint8_t, nq_fixed_t, SP_SHARED_HIST_SIZE, false, false, true, false>));
-  cudaFuncAttributes attrs_prescale;
-  CUDASUCCESS_OR_FATAL(cudaFuncGetAttributes(&attrs_prescale,
-    CUDAConstructHistogramDenseBatchedKernel<uint8_t, nq_fixed_t, SP_SHARED_HIST_SIZE, false, false, false, true>));
-  const size_t static_shared = std::max(attrs.sharedSizeBytes, attrs_prescale.sharedSizeBytes);
+  // All fixed specializations share the same static allocations. Query compiled fixed instantiations
+  // (defined in cuda_histogram_constructor_bin8.cu) instead of assuming a constant static size.
+  const size_t static_shared = NonquantFixedStaticSharedBytes();
   const size_t need = static_cast<size_t>(max_bins) * 2 * sizeof(nq_fixed_t) + static_shared;
   int shared_limit = 0;
   const int device = gpu_device_id_ < 0 ? 0 : gpu_device_id_;
@@ -2755,13 +2743,27 @@ void CUDAHistogramConstructor::LaunchConstructHistogramBatchedKernel(
   // (nq_fixed_kernel_launched_): only then are the words converted in place (a device level's convert is guarded
   // by the level's live pairs)
   nq_fixed_kernel_launched_ = false;
-  if (!use_quantized_grad_ && NonquantFixedActive()) {
+  if (use_quantized_grad_) {
+    if (!((cuda_row_data_->shared_hist_size() == DP_SHARED_HIST_SIZE && gpu_use_dp_) ||
+          (cuda_row_data_->shared_hist_size() == SP_SHARED_HIST_SIZE && !gpu_use_dp_))) {
+      Log::Fatal("Unknown shared histogram size %d", cuda_row_data_->shared_hist_size());
+    }
+    if (cuda_row_data_->bit_type() == 8) {
+      LaunchConstructHistogramBatchedQuantInner0<uint8_t>(pair_descs, num_pairs, max_num_data_in_smaller_leaf, level_smaller_num_data);
+    } else if (cuda_row_data_->bit_type() == 16) {
+      LaunchConstructHistogramBatchedQuantInner0<uint16_t>(pair_descs, num_pairs, max_num_data_in_smaller_leaf, level_smaller_num_data);
+    } else if (cuda_row_data_->bit_type() == 32) {
+      LaunchConstructHistogramBatchedQuantInner0<uint32_t>(pair_descs, num_pairs, max_num_data_in_smaller_leaf, level_smaller_num_data);
+    } else {
+      Log::Fatal("Unknown bit_type = %d", cuda_row_data_->bit_type());
+    }
+    return;
+  }
+  if (NonquantFixedActive()) {
     nq_fixed_launch_ = true;
-    if (cuda_row_data_->shared_hist_size() == DP_SHARED_HIST_SIZE) {
+    if (cuda_row_data_->shared_hist_size() == DP_SHARED_HIST_SIZE ||
+        cuda_row_data_->shared_hist_size() == SP_SHARED_HIST_SIZE) {
       LaunchConstructHistogramBatchedKernelInner<nq_fixed_t, DP_SHARED_HIST_SIZE>(
-        pair_descs, num_pairs, max_num_data_in_smaller_leaf, level_smaller_num_data);
-    } else if (cuda_row_data_->shared_hist_size() == SP_SHARED_HIST_SIZE) {
-      LaunchConstructHistogramBatchedKernelInner<nq_fixed_t, SP_SHARED_HIST_SIZE>(
         pair_descs, num_pairs, max_num_data_in_smaller_leaf, level_smaller_num_data);
     } else {
       Log::Fatal("Unknown shared histogram size %d", cuda_row_data_->shared_hist_size());

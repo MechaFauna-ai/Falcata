@@ -52,7 +52,7 @@ exclude_path = [
     # they are actually read.
     "(^|/)R-package/docs/",
     "(^|/)docs/_build/html/R/",
-    # vendored third-party docs (fmt, eigen, nanoarrow ...): not ours to fix,
+    # vendored third-party docs (nanoarrow ...): not ours to fix,
     # and only reachable since the docs build began checking out submodules
     "(^|/)external_libs/",
 ]

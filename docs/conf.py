@@ -280,9 +280,7 @@ def r_docs_fingerprint() -> str:
     root = CURR_PATH.parent
     generated = [root / "R-package" / "docs", root / "R-package" / "man"]
     files = [root / "build-cran-package.sh", root / ".ci" / "build-docs.R", root / "VERSION.txt"]
-    # build-cran-package.sh also vendors these external headers into the package
-    vendored = ("external_libs/fast_double_parser/include", "external_libs/fmt/include", "external_libs/eigen/Eigen")
-    for top in ("R-package", "src", "include", *vendored):
+    for top in ("R-package", "src", "include"):
         files.extend(path for path in (root / top).rglob("*") if path.is_file())
     digest = hashlib.sha256()
     for path in sorted(files):
