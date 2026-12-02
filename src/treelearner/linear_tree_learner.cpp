@@ -391,7 +391,7 @@ void LinearTreeLearner<TREE_LEARNER_TYPE>::CalculateLinear(Tree* tree, bool is_r
   }
   double shrinkage = tree->shrinkage();
   double decay_rate = this->config_->refit_decay_rate;
-  // copy into eigen matrices and solve
+  // solve normal equations for each leaf
 #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static)
   for (int leaf_num = 0; leaf_num < num_leaves; ++leaf_num) {
     if (total_nonzero[leaf_num] < static_cast<int>(leaf_features[leaf_num].size()) + 1) {

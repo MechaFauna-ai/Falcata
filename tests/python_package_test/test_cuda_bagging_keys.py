@@ -9,7 +9,7 @@ per byte slot, feature_fraction (the per-tree views), the regression, binary and
 large bags, and a row count that is not a multiple of the scan block. These small datasets do not take the code view
 (it engages with the column-major 4-bit store of wide data), so bagged_code_view is a no-op in that sweep;
 test_bagged_code_view_engages_cuda runs wide few-value data where the diag log shows it engage, and
-test_bagging_fused_scan_multi_pass_carry_cuda a bag of more than 1024 scan blocks.
+test_bagging_fused_scan_multi_pass_carry_cuda a bag of more than 4096 scan tiles.
 """
 
 import hashlib
@@ -96,12 +96,12 @@ def test_bagging_keys_are_bit_identical_cuda(kind, cols, objective, frac, featur
 @_REQUIRES_CUDA
 @pytest.mark.parametrize("frac", [0.3, 0.9])
 def test_bagging_fused_scan_multi_pass_carry_cuda(frac):
-    """bagging_fused_scan's block-base kernel scans the per-block kept counts in passes of 1024 blocks, carrying the
-    running total from pass to pass. 3 * 2^20 + 517 rows are 3073 blocks of 1024 rows: four passes, the last one
-    partial, so every carry and the partial tail are exercised (the sweep above has 20 blocks, one pass). A wrong
-    carry or tail puts rows in the wrong half of the [in-bag | out-of-bag] index array, which changes the bag and so
-    the model; the reference is the flag pass + global prefix sum (key off)."""
-    rows = 3 * 1024 * 1024 + 517
+    """bagging_fused_scan's block-base kernel scans the per-tile kept counts in vectorized passes of 4096 tiles,
+    carrying the running total from pass to pass. 9 * 2^20 + 517 rows are 9217 tiles of 1024 rows: three passes, the
+    last one partial (with a partial int4 tail), so every carry and the partial tail are exercised (the sweep above has
+    20 tiles, one pass). A wrong carry or tail puts rows in the wrong half of the [in-bag | out-of-bag] index array,
+    which changes the bag and so the model; the reference is the flag pass + global prefix sum (key off)."""
+    rows = 9 * 1024 * 1024 + 517
     rng = np.random.default_rng(9)
     X = rng.standard_normal((rows, 4)).astype(np.float32)
     y = X @ np.array([1.0, -2.0, 0.5, 0.25]) + rng.normal(size=rows)

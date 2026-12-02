@@ -21,6 +21,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
+#include <limits>
 #include <numeric>
 #include <random>
 #include <string>
@@ -158,9 +160,12 @@ void ExpectCPUGradients(const Case& c, const std::unordered_map<std::string, std
   int mismatches = 0;
   for (data_size_t i = 0; i < n && mismatches < 10; ++i) {
     double tol_g, tol_h;
+    bool bad = false;
     if (deterministic) {
       tol_g = 0.0;
       tol_h = 0.0;
+      bad = (std::memcmp(&cuda_g[i], &cpu_g[i], sizeof(score_t)) != 0) ||
+            (std::memcmp(&cuda_h[i], &cpu_h[i], sizeof(score_t)) != 0);
     } else {
       // two float summation orders of the same terms, scaled by the weight and by the norm factor
       // log2(1 + x) / x, which is below 1 / ln 2 < 1.45
@@ -168,9 +173,9 @@ void ExpectCPUGradients(const Case& c, const std::unordered_map<std::string, std
       const double u = std::ldexp(1.0, -24);
       tol_g = 2.0 * std::max(num_terms[i] - 1, 0) * u * abs_lambda[i] * w + std::fabs(cpu_g[i]) * 2.0 * u;
       tol_h = 2.0 * std::max(num_terms[i] - 1, 0) * u * abs_hessian[i] * w + std::fabs(cpu_h[i]) * 2.0 * u;
+      bad = std::fabs(static_cast<double>(cuda_g[i]) - cpu_g[i]) > tol_g ||
+            std::fabs(static_cast<double>(cuda_h[i]) - cpu_h[i]) > tol_h;
     }
-    const bool bad = std::fabs(static_cast<double>(cuda_g[i]) - cpu_g[i]) > tol_g ||
-                     std::fabs(static_cast<double>(cuda_h[i]) - cpu_h[i]) > tol_h;
     if (bad) {
       ++mismatches;
       ADD_FAILURE() << "item " << i << ": gradient cuda " << cuda_g[i] << " cpu " << cpu_g[i] << " (tol " << tol_g
@@ -228,5 +233,132 @@ TEST(CUDALambdarankCPUParity, FirstRoundAllScoresTied) {
       std::fill(c.scores.begin(), c.scores.end(), 0.0);
       ExpectCPUGradients(c, {}, deterministic);
     }
+  }
+}
+
+// Cover every deterministic BLOCK_DIM tier (64, 128, 256, 512, 1024, 2048, and >2048 sorted) across
+// lambdarank_norm={true, false}, lambdarank_truncation_level={10, 30, 100}, distinct/tied/weighted cases.
+TEST(CUDALambdarankCPUParity, AllBlockDimTiersDeterministicBitExact) {
+  const std::vector<std::vector<data_size_t>> tiers = {
+      {1, 5, 10, 10, 7},                // max_q = 10   -> BLOCK_DIM = 64
+      {1, 25, 50, 50, 48},              // max_q = 50   -> BLOCK_DIM = 64
+      {64, 63, 1, 64},                  // boundary 64  -> BLOCK_DIM = 64
+      {65, 100, 99, 12},                // max_q = 100  -> BLOCK_DIM = 128
+      {128, 127, 65},                   // boundary 128 -> BLOCK_DIM = 128
+      {129, 200, 150, 1},               // max_q = 200  -> BLOCK_DIM = 256
+      {256, 255, 129},                  // boundary 256 -> BLOCK_DIM = 256
+      {257, 400, 350, 50},              // max_q = 400  -> BLOCK_DIM = 512
+      {512, 511, 257},                  // boundary 512 -> BLOCK_DIM = 512
+      {513, 800, 100},                  // max_q = 800  -> BLOCK_DIM = 1024, MAX_ITEMS = 1024
+      {1024, 1023, 50},                 // boundary 1024
+      {1025, 1500, 200},                // max_q = 1500 -> BLOCK_DIM = 1024, MAX_ITEMS = 2048
+      {2048, 50},                       // boundary 2048
+      {2049, 2400, 100},                // > 2048       -> Sorted_Deterministic
+  };
+  uint32_t seed = 100;
+  for (const auto& sizes : tiers) {
+    const data_size_t max_q = *std::max_element(sizes.begin(), sizes.end());
+    for (const bool norm : {true, false}) {
+      for (const int trunc : {10, 30, 100}) {
+        const std::unordered_map<std::string, std::string> extra = {
+            {"lambdarank_norm", norm ? "true" : "false"},
+            {"lambdarank_truncation_level", std::to_string(trunc)},
+        };
+        SCOPED_TRACE("max_q=" + std::to_string(max_q) + " norm=" + (norm ? "true" : "false") +
+                     " trunc=" + std::to_string(trunc));
+        ExpectCPUGradients(MakeCase(sizes, seed++, false, false), extra, true);
+        ExpectCPUGradients(MakeCase(sizes, seed++, true, false), extra, true);
+        ExpectCPUGradients(MakeCase(sizes, seed++, false, true), extra, true);
+      }
+    }
+  }
+}
+
+// Edge cases: all-equal labels, single-item & empty queries, kMinScore entries, and >1024 label_gain fallback.
+TEST(CUDALambdarankCPUParity, EdgeCasesDeterministicBitExact) {
+  for (const bool norm : {true, false}) {
+    const std::unordered_map<std::string, std::string> extra = {{"lambdarank_norm", norm ? "true" : "false"}};
+    // All-equal labels across tiers
+    for (const auto& sizes : std::vector<std::vector<data_size_t>>{{10, 50}, {100, 80}, {1500}, {2200}}) {
+      for (const label_t lbl : {static_cast<label_t>(0), static_cast<label_t>(3)}) {
+        Case c = MakeCase(sizes, 777, false, false);
+        std::fill(c.labels.begin(), c.labels.end(), lbl);
+        ExpectCPUGradients(c, extra, true);
+      }
+    }
+    // Single-item queries and empty queries mixed with normal queries
+    {
+      Case c = MakeCase({0, 1, 0, 1, 50, 0, 100, 1, 0}, 888, true, true);
+      ExpectCPUGradients(c, extra, true);
+    }
+    // Queries containing kMinScore values
+    {
+      Case c = MakeCase({10, 64, 150, 1200, 2200}, 999, false, false);
+      c.scores[0] = Falcata::kMinScore;
+      c.scores[15] = Falcata::kMinScore;
+      c.scores[100] = Falcata::kMinScore;
+      c.scores[300] = Falcata::kMinScore;
+      c.scores[1500] = Falcata::kMinScore;
+      ExpectCPUGradients(c, extra, true);
+    }
+    // Maximum in-SMEM label_gain (1024 entries = 8 KB dynamic SMEM) on the tightest 1024-item tier
+    {
+      std::string gains;
+      gains.reserve(6000);
+      for (int i = 0; i < 1024; ++i) {
+        if (i > 0) gains.push_back(',');
+        gains += std::to_string(i);
+      }
+      auto extra_lg = extra;
+      extra_lg["label_gain"] = gains;
+      ExpectCPUGradients(MakeCase({800, 1024}, 1233, false, false), extra_lg, true);
+      ExpectCPUGradients(MakeCase({1500, 2048}, 1235, false, false), extra_lg, true);
+    }
+    // Large label_gain (> 1024 entries) forcing global-memory label_gain_ptr path
+    {
+      std::string gains;
+      gains.reserve(6000);
+      for (int i = 0; i < 1030; ++i) {
+        if (i > 0) gains.push_back(',');
+        gains += std::to_string(i);
+      }
+      auto extra_lg = extra;
+      extra_lg["label_gain"] = gains;
+      Case c = MakeCase({50, 100, 200, 1200, 2100}, 1234, false, false);
+      ExpectCPUGradients(c, extra_lg, true);
+    }
+  }
+}
+
+// Memory safety regression test: NaN scores break bitonic sort's total order and can move padding
+// indices >= query_item_count into real ranks; the kernel must stay strictly in bounds.
+TEST(CUDALambdarankCPUParity, NaNScoreMemorySafetyDeterministic) {
+  for (const bool norm : {true, false}) {
+    const std::vector<data_size_t> sizes = {6, 6};
+    Case c = MakeCase(sizes, 2026, false, false);
+    c.scores[5] = std::numeric_limits<double>::quiet_NaN();
+    c.scores[11] = std::numeric_limits<double>::quiet_NaN();
+    const data_size_t n = static_cast<data_size_t>(c.labels.size());
+    const Falcata::Config config = MakeConfig({{"lambdarank_norm", norm ? "true" : "false"}}, true);
+    Falcata::Metadata metadata;
+    metadata.Init(n, -1, -1);
+    metadata.SetLabel(c.labels.data(), n);
+    metadata.SetQuery(c.query_sizes.data(), static_cast<data_size_t>(c.query_sizes.size()));
+    metadata.CreateCUDAMetadata(0);
+
+    Falcata::CUDALambdarankNDCG cuda(config);
+    cuda.Init(metadata, n);
+    double* d_scores = nullptr;
+    score_t* d_g = nullptr;
+    score_t* d_h = nullptr;
+    ASSERT_EQ(cudaMalloc(&d_scores, n * sizeof(double)), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&d_g, n * sizeof(score_t)), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&d_h, n * sizeof(score_t)), cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(d_scores, c.scores.data(), n * sizeof(double), cudaMemcpyHostToDevice), cudaSuccess);
+    cuda.GetGradients(d_scores, d_g, d_h);
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    cudaFree(d_scores);
+    cudaFree(d_g);
+    cudaFree(d_h);
   }
 }

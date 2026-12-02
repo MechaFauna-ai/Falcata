@@ -507,42 +507,42 @@
    "metric_name": "rmse"
   },
   "route/r20-linear-sel": {
-   "md5": "d67c0b9f7388a2a854b2cdfba8cded10",
+   "md5": "785f23ac0159f581e43a3589bbb42c15",
    "metric": 1.627,
    "metric_name": "rmse"
   },
   "route/r20b-linear-dt": {
-   "md5": "4ad1a3d6474198d2734ba68604690cab",
+   "md5": "564139c67b9e5579f7ad9cbf1d7a4088",
    "metric": 1.554141,
    "metric_name": "rmse"
   },
   "route/r20c-linear-cat": {
-   "md5": "72ed2b932c74c207af983c7ea65da46b",
+   "md5": "0297fd60ee768063c497077ab7b85cb2",
    "metric": 2.904387,
    "metric_name": "rmse"
   },
   "route/r20d-linear-bag": {
-   "md5": "6f8f59ca2b33b6c0b1b0ad9cac1aaa0c",
+   "md5": "fba307dc17abb2eff2521750f95a3d44",
    "metric": 1.557823,
    "metric_name": "rmse"
   },
   "route/r20e-linear-l1": {
-   "md5": "3e8dc26d59b3c9a6089bfbd36b824744",
+   "md5": "b04b403deef70fd41e71b26e0b898836",
    "metric": 1.538137,
    "metric_name": "rmse"
   },
   "route/r20f-linear-smooth": {
-   "md5": "e372186d3596841899f5eeeb15898809",
+   "md5": "e544bf96ebe547957358f050a56fd311",
    "metric": 1.557252,
    "metric_name": "rmse"
   },
   "route/r20g-linear-stump": {
-   "md5": "26a9f6cffd40130a7d3f07456c0f5a5c",
+   "md5": "b8759c68a42ff59614ec2edf70b65ce6",
    "metric": 2.916746,
    "metric_name": "rmse"
   },
   "route/r20h-linear-goss": {
-   "md5": "1f4386eb7843d2b37fc9c0370a1d149c",
+   "md5": "89d33a98c6a4e0dc5a1a2db90358fde4",
    "metric": 1.73334,
    "metric_name": "rmse"
   },

@@ -401,10 +401,11 @@ struct FalcataPlan {
   // categorical/block-only tasks run in a compact block launch, writing disjoint slots in cuda_best_split_info_.
   // Bit-identical to warp_find_mixed_cat:off.
   bool warp_find_mixed_cat = true;   // key: warp_find_mixed_cat
-  // non-quantized fp64 level split finder (LaunchFindBestSplitsForLevelKernel): on pure-numerical datasets without
-  // fp32 gain mode whose thread-level launch saturates the device SMs (total_blocks >= sm_count), run one thread per
-  // (task, leaf) with direction-grouped task order and running SplitGainBoundsF32 pruning instead of the 256-thread
-  // block kernel. Same scan order, tie-break and output expressions: bit-identical.
+  // non-quantized fp64 split finder (level and per-leaf): run one thread per numerical (task, leaf) when the
+  // launch saturates the device SMs (total_blocks >= sm_count), with warp-padded direction-grouped task order
+  // and certified fp32 SplitGainBoundsF32 pruning (indirect device graphs, mixed numerical + categorical where
+  // only categorical tasks run in the block kernel, max_delta_step, and L1/path_smooth on the per-leaf path).
+  // Same scan order, tie-break and outputs: bit-identical.
   bool find_nonquant_thread = true;  // key: find_nonquant_thread
   // 4-bit compact quantized construct with one thread per packed byte: the two
   // nibbles of a byte index one cell of a joint (lo, hi) shared histogram, so a
@@ -675,13 +676,15 @@ struct FalcataPlan {
   // the compiler batch the loads past the stores). Splits of more than 6143 chunks keep the original kernel. The same
   // integer prefix sums and child leaf metadata: bit-identical.
   bool aggregate_load_first = true;  // key: aggregate_load_first
-  // out-of-bag score pass of a tree whose device structure was freed by ToHost (bagging; DART re-scoring): every
-  // internal node's routing values (column, bin range and offset, most-frequent bin, missing bin, threshold, children,
-  // default direction) packed on the host into one record per node and uploaded with one copy into a buffer the
-  // dataset keeps, instead of five per-array allocations, copies and frees per pass; the traversal reads one record
-  // per level instead of chasing split feature -> column -> per-feature tables. Scalar-leaf trees without
-  // categorical splits, on the per-column view or the tree's packed view. The same bins, the same branch rule, the same leaf value added:
-  // bit-identical.
+  // validation and out-of-bag score pass of a tree whose device structure was freed by ToHost (validation sets,
+  // bagging OOB, DART re-scoring, linear-tree leaf routing): every internal node's pre-resolved device column pointer,
+  // bit width/stride/shift, bin range and offset, most-frequent bin, missing bin or categorical bitset (inlined for
+  // <=64 inner bins, packed externally right after the node table for >64 inner bins), threshold, and children are
+  // packed on the host into one 48-byte record per node and uploaded with a single async copy from a persistent 4-slot
+  // pinned staging ring into reusable device scratch on CUDAColumnData, instead of 5-7 per-array allocations,
+  // synchronous copies, and frees per pass. Supports numerical, categorical, scalar-leaf, and vector-leaf trees on both
+  // the per-column view and the tree's packed OOB view. The same bins, the same branch rule, and the same leaf value(s)
+  // added: bit-identical.
   bool oob_node_table = true;  // key: oob_node_table
   // bagged training on the 4-bit compact view: the tiled fill runs its fused variant although the root (the bag) is
   // not every row, only for the pair-joint code view it writes (pair_code5, pair_code_wide), and only for trees whose
@@ -691,9 +694,10 @@ struct FalcataPlan {
   // same rows and integer sums per histogram: bit-identical.
   bool bagged_code_view = true;  // key: bagged_code_view
   // the device bagging sample (cuda_bagging.cu) in three kernels instead of a flag pass, a three-kernel global prefix
-  // sum and a scatter: per-block kept counts (__syncthreads_count), one block's scan of the counts (and the bag count),
-  // and a scatter that recomputes each row's Philox draw and ranks it in its block by warp ballots. The same draws
-  // and the same [in-bag ascending | out-of-bag from the tail] index layout: bit-identical.
+  // sum and a scatter: per-tile Philox4x32-10 draws packed into an L2-resident 1-bit/row ballot bitmask plus per-tile
+  // kept counts, one block's vectorized scan of the tile counts (also writing the total bag count to mapped pinned host
+  // memory when available), and a scatter that reads the bitmask from L2 and ranks rows via warp-0 __shfl_up_sync. The
+  // same draws and the same [in-bag ascending | out-of-bag from the tail] index layout: bit-identical.
   bool bagging_fused_scan = true;  // key: bagging_fused_scan
   // multiclass softmax gradients (CUDAMulticlassSoftmax, num_class <= 32): the row's class scores stay in registers
   // (a class capacity of 8, 16 or 32, the runtime class count guarding every unrolled step) instead of the class-major
@@ -1000,10 +1004,10 @@ struct FalcataPlan {
   // the quantized dense construct kernels' packed int32 shared histogram holds shared_hist_size/2 bins (6144 =
   // 24 KB), so 8-bit data whose bins exceed it is split into partitions, every partition gathering every row's
   // index, gradient and bytes again and the trailing partition's blocks running a few lanes. With this key the
-  // partitions are divided against a 2x table (12288 bins, 48 KB static: the portable static limit) when, under
-  // quantized training on dense row data whose widest column has > 16 bins (not 4-bit packable), that gives fewer
-  // partitions whose construct block keeps >= 2 row lanes and no fewer threads than the standard division's; the
-  // quantized dense kernels are then instantiated with the 2x table.
+  // partitions are divided against a 2x table (12288 bins, 48 KB: the portable default dynamic shared-memory limit)
+  // when, under quantized training on dense row data whose widest column has > 16 bins (not 4-bit packable), that gives
+  // fewer partitions whose construct block keeps >= 2 row lanes and no fewer threads than the standard division's; the
+  // quantized dense kernels size their dynamic shared table to quant_hist_slots() at launch.
   // Otherwise the standard table and partitions. The histogram's layout, bins and integer sums are the same:
   // bit-identical.
   bool dense_wide_hist = true;      // key: dense_wide_hist
@@ -1011,7 +1015,7 @@ struct FalcataPlan {
   // per block (and 8x = 192 KB, 49152 bins where opt-in >= 196 KB), with 2 * 504 threads/block so 1 block/SM keeps
   // full warp occupancy while reducing partition count on wide multi-partition data (>= 4 resulting partitions,
   // avoiding SM-parallelism and L1 regressions on narrow few-partition shapes like Year). Off restores the 48 KB
-  // static cap. Bit-identical.
+  // default cap. Bit-identical.
   bool dense_wide_hist_96k = true;  // key: dense_wide_hist_96k
   // quantized two-sync level prefix: K = min(floor(log2(num_leaves)), max_depth - 1, 10), with no depth cap when
   // max_depth is unlimited. Only eligible depth-limited host flows use this prefix (where device_tree's depth bound
