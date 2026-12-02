@@ -22,6 +22,23 @@ namespace Falcata {
 
 namespace LinearLeafSolver {
 
+// Solve coeffs = -(XtHX + lambda*I_features)^-1 * Xtg via full-pivoting LU
+// (PAQ = LU) with column-major pivot tie-breaking and Higham's rank threshold
+// max_pivot * eps * n. Rank counting stops at the first diagonal <= threshold
+// so back-substitution never divides by a sub-threshold pivot.
+//   n:          matrix dimension (num_feat + 1 >= 1)
+//   xthx:       upper-triangle (row-major) of the n x n symmetric gram,
+//               length n * (n + 1) / 2
+//   xtg:        length n right-hand side (last entry is the constant term)
+//   lambda:     ridge penalty added to diagonal entries 0 .. n-2
+//   out_coeffs: length n output buffer (may alias xtg)
+// Returns true on success (including finite rank-0 systems, which yield zeros).
+// Returns false if n <= 0, any input is non-finite, or intermediate/output
+// arithmetic overflows to non-finite; when n > 0, out_coeffs is zeroed on
+// failure.
+bool SolveNormalEquations(int n, const double* xthx, const double* xtg,
+                          double lambda, double* out_coeffs);
+
 // Solve coeffs = -(XtHX + lambda*I_features)^-1 * Xtg for one leaf, prune
 // near-zero coefficients (non-refit) or blend with the old model (refit), and
 // store the resulting linear model onto the tree.

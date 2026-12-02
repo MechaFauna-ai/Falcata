@@ -309,9 +309,9 @@ def test_tree_boundary_fuse_multiclass_skipped_class_cuda(boundary_data):
 def test_grad_minmax_fuse_with_lean_softmax_cuda(boundary_data, num_class, weighted, quant_mode):
     """grad_minmax_fuse against both softmax kernels, at class capacities 8, 16 and 32.
 
-    The lean softmax kernel (softmax_fp64_lean, the default) emits no block min/max, so the discretizer runs its own
-    reduction. With softmax_fp64_lean off the registers kernel emits the fused block min/max in 1024-row blocks.
-    Both must give the model the four keys off give.
+    Both the lean softmax kernel (softmax_fp64_lean, the default, using 256 threads * 4 rows/thread = 1024-row chunks)
+    and the non-lean registers kernel (softmax_fp64_lean:off, 1024-thread blocks) emit fused block min/max partials.
+    Both must give the exact same model as having the four boundary-fuse keys off.
     """
     X = boundary_data["X"]
     rng = np.random.default_rng(700 + num_class)

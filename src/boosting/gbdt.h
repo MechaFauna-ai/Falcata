@@ -389,6 +389,8 @@ class GBDT : public GBDTBase {
   void PredictDenseBatchInRange(const double* const* rows, int num_rows, double* output,
                                 bool is_raw_score, const PredictionEarlyStopInstance* early_stop,
                                 const PredictRange& range) const override;
+  void PredictLeafIndexBatchInRange(const double* const* rows, int num_rows, double* output,
+                                    const PredictRange& range) const override;
   bool NeedsZeroThresholdSanitize() const override {
     return EnsureFlatForest()->needs_zero_threshold_sanitize;
   }

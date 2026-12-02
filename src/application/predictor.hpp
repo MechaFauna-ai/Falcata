@@ -178,10 +178,15 @@ class Predictor {
   }
 
   /*!
-  * \brief Thread-safe cache-blocked batch prediction for normal/raw_score dense rows.
+  * \brief Thread-safe cache-blocked batch prediction for normal/raw_score/leaf_index dense rows.
   */
   inline void PredictDenseBatch(const double* const* rows, int num_rows, double* output) const {
-    boosting_->PredictDenseBatchInRange(rows, num_rows, output, is_raw_score_, &early_stop_, range_);
+    CHECK(!predict_contrib_);
+    if (predict_leaf_index_) {
+      boosting_->PredictLeafIndexBatchInRange(rows, num_rows, output, range_);
+    } else {
+      boosting_->PredictDenseBatchInRange(rows, num_rows, output, is_raw_score_, &early_stop_, range_);
+    }
   }
 
   /*!
