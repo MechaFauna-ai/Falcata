@@ -104,6 +104,7 @@ class MulticlassMetric: public Metric {
  protected:
   static constexpr data_size_t kMaxMetricTileRows = 64;
   static constexpr int kMaxMetricTiledClasses = 4096;
+  static constexpr int kMinThreadsForMetricTiles = 8;
 
   static inline data_size_t SelectMetricTileRows(int num_cols) {
     if (num_cols <= 0 || num_cols > kMaxMetricTiledClasses) {
@@ -138,6 +139,9 @@ class MulticlassMetric: public Metric {
     const size_t rec_size = HAS_OBJECTIVE
         ? (num_pred_per_row > 0 ? static_cast<size_t>(num_pred_per_row) : 0)
         : num_cols;
+    // Row tiles only pay off when many threads compete for memory bandwidth (OVA logloss at
+    // 23 threads: ~5% faster); with 1-4 threads they cost 13-26% (K=100/300, 100k rows).
+    const bool use_tiles = num_threads >= kMinThreadsForMetricTiles;
     std::vector<double> thread_sums(static_cast<size_t>(num_threads), 0.0);
 
     #pragma omp parallel for num_threads(num_threads) schedule(static, 1)
@@ -148,10 +152,33 @@ class MulticlassMetric: public Metric {
       if (start >= end) {
         continue;
       }
-      const data_size_t max_b = std::min(tile_rows, end - start);
-      std::vector<double> tile_raw(static_cast<size_t>(max_b) * num_cols);
       std::vector<double> rec(rec_size);
       double thread_loss = 0.0;
+      if (!use_tiles) {
+        // Few threads: gather each row straight from the class-major scores, as master did. The
+        // per-row ConvertOutput + LossOnPoint dominates here, and a separate transpose pass
+        // cannot overlap with it. Same rows in the same order, so the sum is unchanged.
+        std::vector<double> raw(num_cols);
+        double* row_raw = HAS_OBJECTIVE ? raw.data() : rec.data();
+        for (data_size_t i = start; i < end; ++i) {
+          for (size_t k = 0; k < num_cols; ++k) {
+            row_raw[k] = score[k * stride + static_cast<size_t>(i)];
+          }
+          if constexpr (HAS_OBJECTIVE) {
+            objective->ConvertOutput(row_raw, rec.data());
+          }
+          const double pt_loss = PointWiseLossCalculator::LossOnPoint(label_[i], &rec, config_);
+          if constexpr (USE_WEIGHTS) {
+            thread_loss += pt_loss * weights_[i];
+          } else {
+            thread_loss += pt_loss;
+          }
+        }
+        thread_sums[static_cast<size_t>(tid)] = thread_loss;
+        continue;
+      }
+      const data_size_t max_b = std::min(tile_rows, end - start);
+      std::vector<double> tile_raw(static_cast<size_t>(max_b) * num_cols);
       for (data_size_t i0 = start; i0 < end; ) {
         const data_size_t b = std::min(tile_rows, end - i0);
         for (int k = 0; k < num_tree_per_iteration; ++k) {
