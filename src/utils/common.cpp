@@ -126,7 +126,7 @@ bool IsOutOfRangeUnderflow(const char* p, const char* end) {
       ++p;
     }
     while (p < end && IsDigit(*p)) {
-      if (exponent < 100000000) {  // far outside the range of double already: the rest cannot change the outcome
+      if (exponent < 100000000000000000LL) {  // > 2^56: larger than any in-memory significand length, never overflows int64
         exponent = exponent * 10 + (*p - '0');
       }
       ++p;
@@ -367,12 +367,15 @@ inline void ParseDoubleArrayImpl(const std::string& str, char delimiter, std::ve
     if (p >= str_end || *p == '\0') {
       break;
     }
-    // Single-pass parse via std::from_chars for normal decimal tokens; inf/nan, leading '+' or '.', hex floats,
-    // out-of-range values, and malformed tokens fall through to __StringToTHelper (which delegates to strtod).
-    if (safe_delim && (IsDigit(*p) || (*p == '-' && p + 1 < str_end && IsDigit(p[1])))) {
+    // Single-pass parse via std::from_chars for normal decimal tokens; leading zeros ("01"), trailing dot ("1."),
+    // inf/nan, leading '+' or '.', hex floats, out-of-range values, and malformed tokens fall through to
+    // __StringToTHelper (matching master's fast_double_parser -> strtod fallback boundary).
+    const char* const num_start = (*p == '-') ? (p + 1) : p;
+    if (safe_delim && num_start < str_end && IsDigit(*num_start) &&
+        !(*num_start == '0' && num_start + 1 < str_end && IsDigit(num_start[1]))) {
       double tmp = 0.0;
       const std::from_chars_result res = std::from_chars(p, str_end, tmp);
-      if (res.ec == std::errc() &&
+      if (res.ec == std::errc() && res.ptr > p && res.ptr[-1] != '.' &&
           (res.ptr == str_end || *res.ptr == delimiter || *res.ptr == '\0')) {
         ret->push_back(tmp);
         p = res.ptr;
