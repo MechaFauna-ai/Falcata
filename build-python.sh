@@ -278,40 +278,6 @@ create_isolated_source_dir() {
         external_libs/fmt/include/fmt/*.h \
         ./falcata-python/external_libs/fmt/include/fmt/
 
-    #########
-    # Eigen #
-    #########
-    mkdir -p ./falcata-python/external_libs/eigen/Eigen
-    cp \
-        external_libs/eigen/CMakeLists.txt \
-        ./falcata-python/external_libs/eigen/CMakeLists.txt
-
-    modules="Cholesky Core Dense Eigenvalues Geometry Householder Jacobi LU QR SVD"
-    for eigen_module in ${modules}; do
-        cp \
-            "external_libs/eigen/Eigen/${eigen_module}" \
-            "./falcata-python/external_libs/eigen/Eigen/${eigen_module}"
-        if [ "${eigen_module}" != "Dense" ]; then
-            mkdir -p "./falcata-python/external_libs/eigen/Eigen/src/${eigen_module}/"
-            cp \
-                -R \
-                "external_libs/eigen/Eigen/src/${eigen_module}"/* \
-                "./falcata-python/external_libs/eigen/Eigen/src/${eigen_module}/"
-        fi
-    done
-
-    mkdir -p ./falcata-python/external_libs/eigen/Eigen/misc
-    cp \
-        -R \
-        external_libs/eigen/Eigen/src/misc \
-        ./falcata-python/external_libs/eigen/Eigen/src/misc/
-
-    mkdir -p ./falcata-python/external_libs/eigen/Eigen/plugins
-    cp \
-        -R \
-        external_libs/eigen/Eigen/src/plugins \
-        ./falcata-python/external_libs/eigen/Eigen/src/plugins/
-
     ###################
     # compute (Boost) #
     ###################
