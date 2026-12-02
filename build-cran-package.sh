@@ -74,14 +74,6 @@ if ${BUILD_VIGNETTES} ; then
     cp docs/logo/falcata-mark.svg "${TEMP_R_DIR}/vignettes/"
 fi
 
-cp \
-    external_libs/fast_double_parser/include/fast_double_parser.h \
-    "${TEMP_R_DIR}/src/include/Falcata/utils"
-
-mkdir -p "${TEMP_R_DIR}/src/include/Falcata/utils/fmt"
-cp \
-    external_libs/fmt/include/fmt/*.h \
-    "${TEMP_R_DIR}/src/include/Falcata/utils/fmt"
 
 cd "${TEMP_R_DIR}"
 

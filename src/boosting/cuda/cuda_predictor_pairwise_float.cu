@@ -10,9 +10,9 @@ namespace Falcata {
 
 namespace cuda_predictor_detail {
 
-template void LaunchPredictPairwiseByCat<float, float, false>(const DeviceForestView<float>&, const DeviceRows<float>&,
-                                                              int, int, int, const PairwisePlan&, double*, double*,
-                                                              cudaStream_t);
+template void LaunchPredictPairwiseByCat<float, float, false>(
+    const DeviceForestView<float>&, const DeviceRows<float>&, int, int, int, const PairwisePlan&,
+    const ScalarOutputConversion&, double*, double*, cudaStream_t);
 
 }  // namespace cuda_predictor_detail
 

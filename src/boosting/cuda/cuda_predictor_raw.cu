@@ -9,9 +9,11 @@
 namespace Falcata {
 
 template void LaunchPredictRawKernel<float, float>(const DeviceForestView<float>&, const DeviceRows<float>&, int, int,
-                                                   int, int, const PredictPlan&, double*, cudaStream_t);
+                                                   int, int, const PredictPlan&, const ScalarOutputConversion&,
+                                                   double*, cudaStream_t);
 template void LaunchPredictRawKernel<double, double>(const DeviceForestView<double>&, const DeviceRows<double>&, int,
-                                                     int, int, int, const PredictPlan&, double*, cudaStream_t);
+                                                     int, int, int, const PredictPlan&,
+                                                     const ScalarOutputConversion&, double*, cudaStream_t);
 template void LaunchPredictVectorKernel<float, float>(const DeviceForestView<float>&, const DeviceRows<float>&, int,
                                                       int, int, int, size_t, double*, cudaStream_t);
 template void LaunchPredictVectorKernel<double, double>(const DeviceForestView<double>&, const DeviceRows<double>&, int,

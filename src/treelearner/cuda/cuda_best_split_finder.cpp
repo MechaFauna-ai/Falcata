@@ -247,6 +247,7 @@ void CUDABestSplitFinder::UpdateWarpFindEligibility() {
   int n_rev = 0;
   int n_fwd = 0;
   int n_cat = 0;
+  vec_max_scan_len_ = 0;
   for (const SplitFindTask& t : split_find_tasks_) {
     if (!t.is_categorical) {
       if (t.reverse) {
@@ -254,6 +255,10 @@ void CUDABestSplitFinder::UpdateWarpFindEligibility() {
       } else {
         ++n_fwd;
       }
+      const bool na_missing_head = (!t.reverse && t.na_as_missing && t.mfb_offset == 1);
+      const int scan_len = na_missing_head ? static_cast<int>(t.num_bin)
+                                           : static_cast<int>(t.num_bin) - static_cast<int>(t.mfb_offset);
+      vec_max_scan_len_ = std::max(vec_max_scan_len_, scan_len);
     } else {
       ++n_cat;
     }
