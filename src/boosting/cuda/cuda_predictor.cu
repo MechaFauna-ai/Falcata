@@ -86,7 +86,10 @@ struct HostShapFracTable {
 constexpr HostShapFracTable kHostShapFracTable{};
 __constant__ double kShapFracTable[kShapFracTableSize];
 
-void EnsureShapFracTableOnDevice() {
+// Uploads the table once per device. The copy goes on the caller's launch stream and is waited for before the
+// device is marked ready: a plain cudaMemcpyToSymbol runs on the legacy default stream, which the predictor's
+// non-blocking streams do not synchronize with, so a first contrib launch could read the table before it landed.
+void EnsureShapFracTableOnDevice(cudaStream_t stream) {
   int device = 0;
   CUDASUCCESS_OR_FATAL(cudaGetDevice(&device));
   static std::atomic<uint64_t> ready_mask{0};
@@ -100,7 +103,9 @@ void EnsureShapFracTableOnDevice() {
   if (ready_devices.count(device) != 0) {
     return;
   }
-  CUDASUCCESS_OR_FATAL(cudaMemcpyToSymbol(kShapFracTable, kHostShapFracTable.val, sizeof(kHostShapFracTable.val)));
+  CUDASUCCESS_OR_FATAL(cudaMemcpyToSymbolAsync(kShapFracTable, kHostShapFracTable.val,
+                                               sizeof(kHostShapFracTable.val), 0, cudaMemcpyHostToDevice, stream));
+  CUDASUCCESS_OR_FATAL(cudaStreamSynchronize(stream));
   ready_devices.insert(device);
   if (device >= 0 && device < 64) {
     ready_mask.fetch_or(uint64_t(1) << device, std::memory_order_release);
@@ -1217,7 +1222,7 @@ void LaunchPredictContribKernel(const DeviceForestView<TThr>& forest, const Devi
   if (rows.num_row == 0) {
     return;
   }
-  EnsureShapFracTableOnDevice();
+  EnsureShapFracTableOnDevice(stream);
   const int64_t path_len = static_cast<int64_t>(forest.max_depth + 1) * (forest.max_depth + 2) / 2;
   const int stack_len = forest.max_depth + 1;
   if (plan.warp_coop) {
