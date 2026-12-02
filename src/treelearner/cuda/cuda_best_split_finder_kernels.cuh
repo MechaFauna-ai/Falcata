@@ -810,6 +810,20 @@ __device__ __forceinline__ void SplitGainBoundsF32(
   }
 }
 
+// Categorical split finders' FP32 gain bounds on SplitGainBoundsF32: their can_prune already excludes L1, smoothing,
+// max_delta_step, RAND and MC, so those arguments are constants. l2 is the lambda_l2 of the path in use (the sorted
+// path adds cat_l2) and l2_32 its fp32 rounding; outside l2 >= 0 and l2_32 <= 2^40 the bounds stay -inf / +inf, so
+// nothing is pruned.
+__device__ __forceinline__ void CatSplitGainBoundsF32(
+    const double sl_g, const double sl_h, const double sr_g, const double sr_h,
+    const double l2, const float l2_32, float* lo, float* hi) {
+  if (!(l2 >= 0.0) || !(l2_32 <= 0x1p40f)) {
+    return;
+  }
+  SplitGainBoundsF32<false, false>(sl_g, sl_h, sr_g, sr_h, /*l1=*/0.0, l2_32, /*ps32=*/0.0f, /*has_cap=*/false,
+                                   /*m32=*/0.0f, /*lc=*/0, /*rc=*/0, /*p32=*/0.0f, lo, hi);
+}
+
 // One-thread-per-(task, leaf) non-quantized fp64 numerical task scan shared by
 // FindBestSplitsForLevelThreadKernel and FindBestSplitsForLeafThreadKernel.
 // Keeps all 32 lanes of every warp executing independent CPU-order fp64 scans in
@@ -2274,6 +2288,7 @@ __device__ void FindBestSplitsForLeafKernelCategoricalInner(
   __shared__ int rand_threshold;
 
   if (task->is_one_hot) {
+    const float l2_32 = __double2float_rn(l2);
     if (USE_RAND && threadIdx.x == 0) {
       rand_threshold = 0;
       if (bin_end > bin_start) {
@@ -2307,9 +2322,9 @@ __device__ void FindBestSplitsForLeafKernelCategoricalInner(
       float bound_lo = -INFINITY;
       float bound_hi = INFINITY;
       if (candidate) {
-        SplitGainBoundsF32(sum_gradients - cand_grad, sum_hessians - cand_hess - kEpsilon,
+        CatSplitGainBoundsF32(sum_gradients - cand_grad, sum_hessians - cand_hess - kEpsilon,
                            cand_grad, cand_hess + kEpsilon,
-                           l2, &bound_lo, &bound_hi);
+                           l2, l2_32, &bound_lo, &bound_hi);
       }
       const float best_lo = CategoricalMaxBoundF32(
           candidate ? bound_lo : -INFINITY, bin_end, shared_reduce_scratch.prune);
@@ -2383,6 +2398,7 @@ __device__ void FindBestSplitsForLeafKernelCategoricalInner(
     __shared__ uint64_t shared_accepted_mask;
     __shared__ int used_bin;
     l2 += cat_l2;
+    const float l2_32 = __double2float_rn(l2);
     uint16_t is_valid_bin = 0;
     int best_dir = 0;
     double best_sum_left_gradient = 0.0f;
@@ -2560,14 +2576,14 @@ __device__ void FindBestSplitsForLeafKernelCategoricalInner(
           if (cand1) {
             const double slg = shared_value_buf.f64[4u * lane + 0u];
             const double slh = shared_value_buf.f64[4u * lane + 1u];
-            SplitGainBoundsF32(slg, slh, sum_gradients - slg, sum_hessians - slh,
-                               l2, &lo1, &hi1);
+            CatSplitGainBoundsF32(slg, slh, sum_gradients - slg, sum_hessians - slh,
+                               l2, l2_32, &lo1, &hi1);
           }
           if (cand2) {
             const double slg = shared_value_buf.f64[4u * lane + 2u];
             const double slh = shared_value_buf.f64[4u * lane + 3u];
-            SplitGainBoundsF32(slg, slh, sum_gradients - slg, sum_hessians - slh,
-                               l2, &lo2, &hi2);
+            CatSplitGainBoundsF32(slg, slh, sum_gradients - slg, sum_hessians - slh,
+                               l2, l2_32, &lo2, &hi2);
           }
           float best_lo = fmaxf(lo1, lo2);
           for (uint32_t offset = static_cast<uint32_t>(warpSize) / 2u; offset > 0u; offset >>= 1) {
@@ -2689,9 +2705,9 @@ __device__ void FindBestSplitsForLeafKernelCategoricalInner(
           float bound_lo = -INFINITY;
           float bound_hi = INFINITY;
           if (candidate) {
-            SplitGainBoundsF32(sum_left_gradient, sum_left_hessian,
+            CatSplitGainBoundsF32(sum_left_gradient, sum_left_hessian,
                                sum_gradients - sum_left_gradient, sum_hessians - sum_left_hessian,
-                               l2, &bound_lo, &bound_hi);
+                               l2, l2_32, &bound_lo, &bound_hi);
           }
           pass1_best_lo = CategoricalMaxBoundF32(
               candidate ? bound_lo : -INFINITY, num_cat_thresholds, shared_reduce_scratch.prune);
@@ -2773,9 +2789,9 @@ __device__ void FindBestSplitsForLeafKernelCategoricalInner(
           float bound_lo = -INFINITY;
           float bound_hi = INFINITY;
           if (candidate) {
-            SplitGainBoundsF32(sum_left_gradient, sum_left_hessian,
+            CatSplitGainBoundsF32(sum_left_gradient, sum_left_hessian,
                                sum_gradients - sum_left_gradient, sum_hessians - sum_left_hessian,
-                               l2, &bound_lo, &bound_hi);
+                               l2, l2_32, &bound_lo, &bound_hi);
           }
           const float pass2_best_lo = CategoricalMaxBoundF32(
               candidate ? bound_lo : -INFINITY, num_cat_thresholds, shared_reduce_scratch.prune);
@@ -3772,6 +3788,7 @@ __device__ void FindBestSplitsForLeafKernelCategoricalInner_GlobalMemory(
   int best_threshold = -1;
   const int threadIdx_x = static_cast<int>(threadIdx.x);
   if (task->is_one_hot) {
+    const float l2_32 = __double2float_rn(l2);
     if (USE_RAND && threadIdx.x == 0) {
       rand_threshold = 0;
       if (bin_end > bin_start) {
@@ -3795,8 +3812,8 @@ __device__ void FindBestSplitsForLeafKernelCategoricalInner_GlobalMemory(
             if (can_prune) {
               float bound_lo = -INFINITY;
               float bound_hi = INFINITY;
-              SplitGainBoundsF32(sum_other_gradient, sum_other_hessian, grad,
-                                 hess + kEpsilon, l2, &bound_lo, &bound_hi);
+              CatSplitGainBoundsF32(sum_other_gradient, sum_other_hessian, grad,
+                                 hess + kEpsilon, l2, l2_32, &bound_lo, &bound_hi);
               const bool pruned = PrunedByGainBoundsF32(bound_hi, thread_best_lo, min_shift_lo);
               if (bound_lo > thread_best_lo) {
                 thread_best_lo = bound_lo;
@@ -3871,6 +3888,7 @@ __device__ void FindBestSplitsForLeafKernelCategoricalInner_GlobalMemory(
     __shared__ GlobalCatSharedBuf gcat_shared;
     __shared__ int s_warp_counts[WARPSIZE + 1];
     l2 += cat_l2;
+    const float l2_32 = __double2float_rn(l2);
     int best_dir = 0;
     double best_sum_left_gradient = 0.0f;
     double best_sum_left_hessian = 0.0f;
@@ -4086,8 +4104,8 @@ __device__ void FindBestSplitsForLeafKernelCategoricalInner_GlobalMemory(
             if (candidate) {
               const double slg = s_grad[threadIdx_x];
               const double slh = s_hess[threadIdx_x];
-              SplitGainBoundsF32(slg, slh, sum_gradients - slg, sum_hessians - slh,
-                                 l2, &bound_lo, &bound_hi);
+              CatSplitGainBoundsF32(slg, slh, sum_gradients - slg, sum_hessians - slh,
+                                 l2, l2_32, &bound_lo, &bound_hi);
             }
             pass1_best_lo = CategoricalMaxBoundF32(
                 candidate ? bound_lo : -INFINITY, num_cat_thresholds, shared_reduce_scratch.prune);
@@ -4158,8 +4176,8 @@ __device__ void FindBestSplitsForLeafKernelCategoricalInner_GlobalMemory(
             if (candidate) {
               const double slg = s_grad[threadIdx_x];
               const double slh = s_hess[threadIdx_x];
-              SplitGainBoundsF32(slg, slh, sum_gradients - slg, sum_hessians - slh,
-                                 l2, &bound_lo, &bound_hi);
+              CatSplitGainBoundsF32(slg, slh, sum_gradients - slg, sum_hessians - slh,
+                                 l2, l2_32, &bound_lo, &bound_hi);
             }
             const float pass2_best_lo = CategoricalMaxBoundF32(
                 candidate ? bound_lo : -INFINITY, num_cat_thresholds, shared_reduce_scratch.prune);
@@ -4223,9 +4241,9 @@ __device__ void FindBestSplitsForLeafKernelCategoricalInner_GlobalMemory(
           if (can_prune) {
             float bound_lo = -INFINITY;
             float bound_hi = INFINITY;
-            SplitGainBoundsF32(sum_left_gradient, sum_left_hessian,
+            CatSplitGainBoundsF32(sum_left_gradient, sum_left_hessian,
                                sum_right_gradient, sum_right_hessian,
-                               l2, &bound_lo, &bound_hi);
+                               l2, l2_32, &bound_lo, &bound_hi);
             const bool pruned = PrunedByGainBoundsF32(bound_hi, thread_best_lo, min_shift_lo);
             if (bound_lo > thread_best_lo) {
               thread_best_lo = bound_lo;
@@ -4287,9 +4305,9 @@ __device__ void FindBestSplitsForLeafKernelCategoricalInner_GlobalMemory(
           if (can_prune) {
             float bound_lo = -INFINITY;
             float bound_hi = INFINITY;
-            SplitGainBoundsF32(sum_left_gradient, sum_left_hessian,
+            CatSplitGainBoundsF32(sum_left_gradient, sum_left_hessian,
                                sum_right_gradient, sum_right_hessian,
-                               l2, &bound_lo, &bound_hi);
+                               l2, l2_32, &bound_lo, &bound_hi);
             const bool pruned = PrunedByGainBoundsF32(bound_hi, thread_best_lo, min_shift_lo);
             if (bound_lo > thread_best_lo) {
               thread_best_lo = bound_lo;
