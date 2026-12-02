@@ -209,6 +209,16 @@ struct PairwisePlan {
   FastDiv32 stage_cols_div;
 };
 
+/*!
+ * \brief Scalar elementwise output conversion fused into prediction kernel epilogues
+ *        (every device-supported Boosting::OutputConversion except row-wise kSoftmax).
+ */
+struct ScalarOutputConversion {
+  double param = 1.0;
+  double avg_div = 1.0;
+  int kind = Boosting::OutputConversion::kNone;
+};
+
 /*! \brief in-place device-side output conversion for built-in objectives (cuda_predictor.cu) */
 void LaunchConvertOutputKernel(double* out, int64_t num_row, int num_output,
                                const Boosting::OutputConversion& conv, cudaStream_t stream);
@@ -217,7 +227,8 @@ void LaunchConvertOutputKernel(double* out, int64_t num_row, int num_output,
 template <typename TIn, typename TThr>
 void LaunchPredictRawKernel(const DeviceForestView<TThr>& forest, const DeviceRows<TIn>& rows, int tree_begin,
                             int num_iteration, int num_tree_per_iteration, int num_output,
-                            const PredictPlan& plan, double* out, cudaStream_t stream);
+                            const PredictPlan& plan, const ScalarOutputConversion& conv, double* out,
+                            cudaStream_t stream);
 
 template <typename TIn, typename TThr>
 void LaunchPredictVectorKernel(const DeviceForestView<TThr>& forest, const DeviceRows<TIn>& rows, int tree_begin,
@@ -237,6 +248,7 @@ struct PairwiseJob {
   int num_iteration = 0;
   int num_tree_per_iteration = 1;
   PairwisePlan plan;
+  ScalarOutputConversion conv;
   double* out = nullptr;
   double* partials = nullptr;
   int64_t block_begin = 0;
@@ -260,8 +272,9 @@ void LaunchPredictPairwiseJobs(const PairwiseJob<T>* jobs, int num_jobs, const P
  */
 template <typename TIn, typename TThr>
 void LaunchPredictPairwiseKernel(const DeviceForestView<TThr>& forest, const DeviceRows<TIn>& rows, int tree_begin,
-                                 int num_iteration, int num_tree_per_iteration, const PairwisePlan& plan, double* out,
-                                 double* partials, cudaStream_t stream);
+                                 int num_iteration, int num_tree_per_iteration, const PairwisePlan& plan,
+                                 const ScalarOutputConversion& conv, double* out, double* partials,
+                                 cudaStream_t stream);
 size_t PairwiseSharedBytes(const PairwisePlan& plan, int num_col, size_t input_elem);
 
 /*!

@@ -14,15 +14,49 @@
 
 namespace Falcata {
 
-void LaunchPairwiseCombineKernel(const double* partials, int64_t cells, int num_spans, double* out,
-                                 cudaStream_t stream);
+void LaunchPairwiseCombineKernel(const double* partials, int64_t cells, int num_spans,
+                                 const ScalarOutputConversion& conv, double* out, cudaStream_t stream);
+
+void LaunchScalarConvertKernel(double* out, int64_t n, const ScalarOutputConversion& conv, cudaStream_t stream);
 
 namespace cuda_predictor_detail {
 
 template <typename TIn, typename TThr, bool HAS_CAT>
 void LaunchPredictPairwiseByCat(const DeviceForestView<TThr>& forest, const DeviceRows<TIn>& rows, int tree_begin,
-                                int num_iteration, int num_tree_per_iteration, const PairwisePlan& plan, double* out,
-                                double* partials, cudaStream_t stream);
+                                int num_iteration, int num_tree_per_iteration, const PairwisePlan& plan,
+                                const ScalarOutputConversion& conv, double* out, double* partials,
+                                cudaStream_t stream);
+
+__host__ __device__ __forceinline__ bool HasScalarConversion(const ScalarOutputConversion& conv) {
+  return conv.kind != Boosting::OutputConversion::kNone || conv.avg_div > 1.0;
+}
+
+__device__ __forceinline__ double ApplyScalarOutputConversion(double x, const ScalarOutputConversion& conv) {
+  if (conv.avg_div > 1.0) {
+    x = __ddiv_rn(x, conv.avg_div);
+  }
+  switch (conv.kind) {
+    case Boosting::OutputConversion::kNone:
+      break;
+    case Boosting::OutputConversion::kSigmoid:
+      x = 1.0 / (1.0 + exp(-conv.param * x));
+      break;
+    case Boosting::OutputConversion::kExp:
+      x = exp(x);
+      break;
+    case Boosting::OutputConversion::kRegSqrt: {
+      const double sign = static_cast<double>((x > 0.0) - (x < 0.0));
+      x = __dmul_rn(__dmul_rn(sign, x), x);
+      break;
+    }
+    case Boosting::OutputConversion::kSoftplus:
+      x = (x < 0.0 ? 0.0 : x) + log1p(exp(-fabs(x)));
+      break;
+    default:
+      break;
+  }
+  return x;
+}
 
 constexpr int kRowBlockSize = 256;
 constexpr int kCombineBlockSize = 128;

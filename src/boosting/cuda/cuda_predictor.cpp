@@ -1131,6 +1131,7 @@ struct RunContext {
   int device = 0;
   int max_depth = 0;
   bool deterministic = false;
+  ScalarOutputConversion scalar_conv;   // fused into the raw-score kernels' epilogues (kind kNone: none)
   void* contrib_scratch = nullptr;
   int64_t contrib_rows = 0;   // rows the scratch holds path buffers for
   CUDAPredictor::Scratch* scratch = nullptr;   // the default mode's span sums
@@ -1168,7 +1169,7 @@ void RunRows(const CUDAPackedForest& forest, const Boosting::TreeRangeView& view
                                   num_iteration * view.num_tree_per_iteration);
     plan.compact = forest.compact();
     LaunchPredictRawKernel<T, T>(fv, rows, tree_begin, num_iteration, view.num_tree_per_iteration, view.num_output,
-                                 plan, reinterpret_cast<double*>(out), stream);
+                                 plan, ctx.scalar_conv, reinterpret_cast<double*>(out), stream);
   } else {
     PairwisePlan plan = ChoosePairwisePlan(ctx.device, rows.num_row, rows.num_col, view.num_feature,
                                            view.num_tree_per_iteration, num_iteration, sizeof(T), ctx.max_depth);
@@ -1180,7 +1181,7 @@ void RunRows(const CUDAPackedForest& forest, const Boosting::TreeRangeView& view
                                                             ctx.lane, stream));
     }
     LaunchPredictPairwiseKernel<T, T>(fv, rows, tree_begin, num_iteration, view.num_tree_per_iteration, plan,
-                                      reinterpret_cast<double*>(out), partials, stream);
+                                      ctx.scalar_conv, reinterpret_cast<double*>(out), partials, stream);
   }
 }
 
@@ -1203,6 +1204,14 @@ bool CanConvertOnDevice(const Boosting::OutputConversion& conv, bool determinist
     return false;
   }
   return true;
+}
+
+ScalarOutputConversion MakeScalarOutputConversion(const Boosting::OutputConversion& conv) {
+  ScalarOutputConversion s;
+  s.kind = static_cast<int>(conv.kind);
+  s.param = conv.param;
+  s.avg_div = conv.average_divisor > 1 ? static_cast<double>(conv.average_divisor) : 1.0;
+  return s;
 }
 
 }  // namespace
@@ -1247,6 +1256,11 @@ void CUDAPredictor::Predict(const Boosting* boosting, const Boosting::PredictRan
   }
   const bool need_convert = req.predict_type == C_API_PREDICT_NORMAL && !conv.is_noop();
   const bool device_convert = need_convert && CanConvertOnDevice(conv, req.deterministic);
+  // elementwise conversions are fused into the raw-score kernels' epilogues; row-wise softmax, and vector leaves
+  // (LaunchPredictVectorKernel has no conversion epilogue: RF averaging of vector leaves), keep the separate kernel
+  const bool fuse_convert =
+      device_convert && conv.kind != Boosting::OutputConversion::kSoftmax && !view.vector_leaf;
+  const bool post_device_convert = device_convert && !fuse_convert;
   const bool host_convert = need_convert && !device_convert;
 
   // raw scores (both default and deterministic) walk the compact layout where the model fits it; everything else
@@ -1277,6 +1291,9 @@ void CUDAPredictor::Predict(const Boosting* boosting, const Boosting::PredictRan
   ctx.device = device_id;
   ctx.max_depth = forest->max_depth();
   ctx.deterministic = req.deterministic;
+  if (fuse_convert) {
+    ctx.scalar_conv = MakeScalarOutputConversion(conv);
+  }
   // released (with the scratch's lock) when the call returns, after its streams are synchronized
   Scratch scratch(this, device_id);
   ctx.scratch = &scratch;
@@ -1304,7 +1321,7 @@ void CUDAPredictor::Predict(const Boosting* boosting, const Boosting::PredictRan
                              req.col_stride};
       RunRows(*forest, view, tree_begin, range.num_iteration, req.predict_type, rows, req.out, stream, ctx);
     }
-    if (device_convert) {
+    if (post_device_convert) {
       LaunchConvertOutputKernel(reinterpret_cast<double*>(req.out), req.num_row, num_output, conv, stream);
     } else if (host_convert) {
       // deterministic transcendentals or custom objectives: run the host's ConvertRawToPrediction
@@ -1406,7 +1423,7 @@ void CUDAPredictor::Predict(const Boosting* boosting, const Boosting::PredictRan
       RunRows(*forest, view, tree_begin, range.num_iteration, req.predict_type, rows, out_buf[l], stream,
               lane_ctx[l]);
     }
-    if (device_convert) {
+    if (post_device_convert) {
       LaunchConvertOutputKernel(reinterpret_cast<double*>(out_buf[l]), nr, num_output, conv, stream);
     }
     // the previous chunk's result is read back only now, so its kernel overlapped this chunk's copy
@@ -1432,11 +1449,14 @@ struct PreparedJob {
   int num_output = 1;
   int num_feature = 0;
   PairwisePlan plan;
+  Boosting::OutputConversion conv;
+  ScalarOutputConversion scalar_conv;
   size_t shared = 0;
   bool categorical = false;
   int64_t in_offset = -1;     // host inputs: element offset of its rows in the device input buffer
   int64_t out_offset = 0;     // host inputs: double offset of its output in the device output buffer
   int64_t part_offset = 0;    // double offset of its span sums in the partials buffer
+  bool post_device_convert = false;  // row-wise softmax on device after scoring
   bool host_convert = false;  // fallback to host ConvertRawToPrediction (custom/unsupported objective)
 };
 
@@ -1555,6 +1575,7 @@ void LaunchJobs(const std::vector<PreparedJob>& prepared, const std::vector<CUDA
       job.num_iteration = jobs[p.index].range.num_iteration;
       job.num_tree_per_iteration = p.num_tree_per_iteration;
       job.plan = p.plan;
+      job.conv = p.scalar_conv;
       job.out = out_of[i];
       job.partials = p.plan.num_spans > 1 ? partials + p.part_offset : nullptr;
       job.block_begin = blocks;
@@ -1656,6 +1677,21 @@ void CUDAPredictor::PredictMany(const std::vector<CUDAPredictJob>& jobs, const C
                  p.tree_begin + job.range.num_iteration * view.num_tree_per_iteration);
     }
     p.categorical = forest->has_categorical();
+    if (common.predict_type == C_API_PREDICT_NORMAL) {
+      p.conv = job.boosting->DescribeOutputConversion(job.range);
+      if (!p.conv.is_noop()) {
+        // deterministic=false is safe here because deterministic jobs route through Predict individually above.
+        if (CanConvertOnDevice(p.conv, false)) {
+          if (p.conv.kind != Boosting::OutputConversion::kSoftmax) {
+            p.scalar_conv = MakeScalarOutputConversion(p.conv);
+          } else {
+            p.post_device_convert = true;
+          }
+        } else {
+          p.host_convert = true;
+        }
+      }
+    }
     stats->forest_bytes += forest->Bytes();
     prepared.push_back(p);
   }
@@ -1769,18 +1805,12 @@ void CUDAPredictor::PredictMany(const std::vector<CUDAPredictJob>& jobs, const C
     }
     if (common.predict_type == C_API_PREDICT_NORMAL) {
       for (size_t i = 0; i < prepared.size(); ++i) {
-        PreparedJob& p = prepared[i];
-        const CUDAPredictJob& job = jobs[p.index];
-        const Boosting::OutputConversion conv = job.boosting->DescribeOutputConversion(job.range);
-        if (conv.is_noop()) {
+        const PreparedJob& p = prepared[i];
+        if (!p.post_device_convert) {
           continue;
         }
-        // deterministic=false is safe here because deterministic jobs route through Predict individually above.
-        if (CanConvertOnDevice(conv, false)) {
-          LaunchConvertOutputKernel(out_of[i], job.num_row, p.num_output, conv, stream);
-        } else {
-          p.host_convert = true;
-        }
+        const CUDAPredictJob& job = jobs[p.index];
+        LaunchConvertOutputKernel(out_of[i], job.num_row, p.num_output, p.conv, stream);
       }
     }
   }
