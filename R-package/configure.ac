@@ -31,12 +31,6 @@ AC_LANG(C++)
 # Falcata-specific flags
 LGB_CPPFLAGS=""
 
-#########
-# Eigen #
-#########
-
-LGB_CPPFLAGS="${LGB_CPPFLAGS} -DEIGEN_MPL2_ONLY -DEIGEN_DONT_PARALLELIZE"
-
 ###############
 # MM_PREFETCH #
 ###############
