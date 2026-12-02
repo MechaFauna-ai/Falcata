@@ -21,6 +21,7 @@
 #include <Falcata/cuda/cuda_algorithms.hpp>
 
 #include "cuda_pdl_launch.hpp"
+#include "cuda_round_int.cuh"
 
 namespace Falcata {
 
@@ -400,15 +401,28 @@ static __device__ int ReduceBestGainForLeaves(double gain, int leaf_index, doubl
   return leaf_index;
 }
 
-// fp32 bounds of the fp64 split gain sl_g^2 / (sl_h + l2) + sr_g^2 / (sr_h + l2)
-// (GetSplitGains without L1, smoothing or max_delta_step): lo <= the fp64 gain
-// <= hi. Every input is rounded to fp32 once and the gain is evaluated in fp32
-// with IEEE operations; within the guarded range (each gradient sum zero or of
-// magnitude in [2^-40, 2^40], each hessian sum and l2 + hessian sum in
-// [2^-40, 2^40]) every intermediate is a normal fp32 value, so the fp32 gain is
-// within ~9 ulp (relative 2^-20.8) of the exact one and the fp64 gain within
-// 2^-50 of it; the bounds take a 2^-16 relative margin. Outside the range the
-// bounds stay (-inf, inf): no prune.
+// Certified fp32 bounds of the fp64 split gain GetSplitGains<USE_L1, USE_SMOOTHING, double>:
+// guarantees lo <= exact fp64 gain <= hi (or leaves *lo = -INFINITY, *hi = INFINITY outside
+// the guarded normal range, so out-of-range candidates are never pruned and never raise best_lo).
+//
+// 1. !USE_SMOOTHING (plain, USE_L1, and/or max_delta_step > 0):
+//    g_eff = USE_L1 ? ThresholdL1(g, l1) : g (exact fp64 -- zero L1 cancellation before rounding
+//    to fp32), d = h + l2 > 0, M = max_delta_step.
+//    - Uncapped (M <= 0 or |g_eff| <= M * d): leaf gain = g_eff^2 / d >= 0.
+//    - Capped (M > 0 and |g_eff| > M * d): leaf gain = 2 * M * |g_eff| - M^2 * d >= M * |g_eff|
+//      (C^1 continuous at |g_eff| = M * d; subtraction cancellation bounded by 2x).
+//    Within [2^-40, 2^40] (or exact 0 for g_eff), every intermediate is strictly normal fp32 and
+//    both leaf gains are non-negative, so fp32 relative error is < 2^-19 and fp64 error < 2^-50;
+//    kRelMargin = 2^-16 certifies [lo, hi].
+//
+// 2. USE_SMOOTHING (path_smooth > 0, with optional USE_L1 and/or max_delta_step > 0):
+//    w = alpha * w_raw + (1 - alpha) * parent_output, alpha = r / (r + 1), r = count / path_smooth,
+//    w_raw = clamp(-g_eff / d, -M, M), leaf gain L = -(2 * g_eff * w + d * w^2).
+//    Because w and L can cancel arbitrarily (and L can be negative), error is bounded relative to
+//    the triangle-inequality envelope M_leaf = 2 * |g_eff| * W_abs + d * W_abs^2 where
+//    W_abs = |alpha * w_raw| + |(1 - alpha) * parent_output|. Within the guarded ranges every
+//    intermediate is strictly normal fp32, so |L_32 - L_64| < 2^-18 * M_leaf;
+//    margin = 2^-14 * (M_left + M_right) + 2^-30 certifies [lo, hi] across all signs.
 __device__ __forceinline__ bool GainBoundOperandF32(const double g, float* g32) {
   const uint64_t magnitude = static_cast<uint64_t>(__double_as_longlong(g)) & 0x7fffffffffffffffULL;
   *g32 = __double2float_rn(g);
@@ -422,28 +436,596 @@ __device__ __forceinline__ bool GainBoundDenominatorF32(const double h, const fl
   return h32 >= 0x1p-40f && h32 <= 0x1p40f && *d32 <= 0x1p40f;
 }
 
-__device__ __forceinline__ void SplitGainBoundsF32(
-    const double sl_g, const double sl_h, const double sr_g, const double sr_h, const double l2,
-    float* lo, float* hi) {
-  constexpr float kRelMargin = 0x1p-16f;
-  const float l2_32 = __double2float_rn(l2);
-  float gl, gr, dl, dr;
-  if (!(l2 >= 0.0) || l2_32 > 0x1p40f ||
-      !GainBoundOperandF32(sl_g, &gl) || !GainBoundOperandF32(sr_g, &gr) ||
-      !GainBoundDenominatorF32(sl_h, l2_32, &dl) || !GainBoundDenominatorF32(sr_h, l2_32, &dr)) {
-    return;
+__device__ __forceinline__ float LeafGainF32NoSmooth(
+    const float g, const float d, const bool has_cap, const float m32) {
+  if (has_cap) {
+    const float ag = fabsf(g);
+    const float md = __fmul_rn(m32, d);
+    if (ag > md) {
+      return __fsub_rn(__fmul_rn(2.0f, __fmul_rn(m32, ag)), __fmul_rn(m32, md));
+    }
   }
-  const float gain = __fadd_rn(__fdiv_rn(__fmul_rn(gl, gl), dl), __fdiv_rn(__fmul_rn(gr, gr), dr));
-  const float margin = __fmul_rn(gain, kRelMargin);
-  *lo = __fsub_rn(gain, margin);
-  *hi = __fadd_rn(gain, margin);
+  return __fdiv_rn(__fmul_rn(g, g), d);
+}
+
+template <bool USE_L1>
+__device__ __forceinline__ bool LeafGainF32Smooth(
+    const double g_in, const double h_in, const double l1, const float l2_32,
+    const float ps32, const bool has_cap, const float m32,
+    const data_size_t count, const float p32,
+    float* gain_out, float* mag_out) {
+  if (count <= 0 || count > (1 << 30)) {
+    return false;
+  }
+  const double g_eff = USE_L1 ? SplitGainMath::ThresholdL1(g_in, l1) : g_in;
+  const uint64_t g_mag = static_cast<uint64_t>(__double_as_longlong(g_eff)) & 0x7fffffffffffffffULL;
+  const float g32 = __double2float_rn(g_eff);
+  const float ag = fabsf(g32);
+  if (g_mag != 0 && !(ag >= 0x1p-30f && ag <= 0x1p30f)) {
+    return false;
+  }
+  const float h32 = __double2float_rn(h_in);
+  const float d32 = __fadd_rn(h32, l2_32);
+  if (!(h32 >= 0x1p-30f && h32 <= 0x1p30f && d32 <= 0x1p30f)) {
+    return false;
+  }
+  float w_raw = __fdiv_rn(-g32, d32);
+  if (has_cap && fabsf(w_raw) > m32) {
+    w_raw = w_raw >= 0.0f ? m32 : -m32;
+  }
+  const float r = __fdiv_rn(static_cast<float>(count), ps32);
+  const float rp1 = __fadd_rn(r, 1.0f);
+  const float term1 = __fdiv_rn(__fmul_rn(w_raw, r), rp1);
+  const float term2 = __fdiv_rn(p32, rp1);
+  const float w = __fadd_rn(term1, term2);
+  const float w_abs = __fadd_rn(fabsf(term1), fabsf(term2));
+  if (w_abs != 0.0f && !(w_abs >= 0x1p-35f && w_abs <= 0x1p35f)) {
+    return false;
+  }
+  const float t_lin = __fmul_rn(__fmul_rn(2.0f, g32), w);
+  const float t_quad = __fmul_rn(__fmul_rn(d32, w), w);
+  const float leaf_gain = -__fadd_rn(t_lin, t_quad);
+  const float leaf_mag = __fadd_rn(__fmul_rn(__fmul_rn(2.0f, ag), w_abs),
+                                   __fmul_rn(__fmul_rn(d32, w_abs), w_abs));
+  if (!isfinite(leaf_gain) || !isfinite(leaf_mag)) {
+    return false;
+  }
+  *gain_out = leaf_gain;
+  *mag_out = leaf_mag;
+  return true;
+}
+
+template <bool USE_SMOOTHING>
+__device__ __forceinline__ bool CanPruneSplitGainF32(
+    const double lambda_l2, const double max_delta_step, const double path_smooth,
+    const double parent_output, const double min_gain_shift, float* mg_out) {
+  if (!(lambda_l2 >= 0.0)) {
+    return false;
+  }
+  const bool has_cap = max_delta_step > 0.0;
+  const float m32 = has_cap ? __double2float_rn(max_delta_step) : 0.0f;
+  if constexpr (!USE_SMOOTHING) {
+    if (!(min_gain_shift >= 0.0)) {
+      return false;
+    }
+    if (has_cap && !(m32 >= 0x1p-40f && m32 <= 0x1p40f)) {
+      return false;
+    }
+    const float l2_32 = __double2float_rn(lambda_l2);
+    if (!(l2_32 <= 0x1p40f)) {
+      return false;
+    }
+    *mg_out = (min_gain_shift >= 0x1p-40 && min_gain_shift <= 0x1p100) ?
+      __double2float_rn(min_gain_shift) : 0.0f;
+    return true;
+  } else {
+    if (!(min_gain_shift >= -0x1p60 && min_gain_shift <= 0x1p60)) {
+      return false;
+    }
+    const float l2_32 = __double2float_rn(lambda_l2);
+    if (!(l2_32 <= 0x1p30f)) {
+      return false;
+    }
+    const float ps32 = __double2float_rn(path_smooth);
+    if (!(ps32 >= 0x1p-20f && ps32 <= 0x1p20f)) {
+      return false;
+    }
+    if (has_cap && !(m32 >= 0x1p-30f && m32 <= 0x1p30f)) {
+      return false;
+    }
+    const uint64_t p_mag = static_cast<uint64_t>(__double_as_longlong(parent_output)) & 0x7fffffffffffffffULL;
+    const float p32 = __double2float_rn(parent_output);
+    const float ap = fabsf(p32);
+    if (p_mag != 0 && !(ap >= 0x1p-30f && ap <= 0x1p30f)) {
+      return false;
+    }
+    *mg_out = __double2float_rn(min_gain_shift);
+    return true;
+  }
 }
 
 // Relative cut below the best lower bound: a pruned threshold's fp64 gain is
-// below (1 - 2^-21) times the maximum's, which keeps the two distinct after
+// below (1 - 2^-20) times the maximum's, which keeps the two distinct after
 // both subtract min_gain_shift (each subtraction rounds by at most 2^-53 of
 // the maximum).
 constexpr float kSplitGainCutMargin = 0x1p-20f;
+
+template <bool USE_SMOOTHING>
+__device__ __forceinline__ float InitBestLoF32(
+    const bool can_prune, const double min_gain_shift, const float mg_f) {
+  if (!can_prune) {
+    return -INFINITY;
+  }
+  if constexpr (!USE_SMOOTHING) {
+    return (min_gain_shift >= 0x1p-40 && min_gain_shift <= 0x1p100) ? mg_f : -INFINITY;
+  } else {
+    return __fsub_rn(__fsub_rn(mg_f, __fmul_rn(fabsf(mg_f), 0x1p-18f)), 0x1p-30f);
+  }
+}
+
+template <bool USE_SMOOTHING>
+__device__ __forceinline__ bool IsGainBoundPruned(
+    const float bound_hi, const float best_lo, const float mg_f) {
+  if constexpr (!USE_SMOOTHING) {
+    return best_lo > 0.0f && bound_hi < __fsub_rn(best_lo, __fmul_rn(best_lo, kSplitGainCutMargin));
+  } else {
+    if (!(best_lo > -INFINITY)) {
+      return false;
+    }
+    const float cut = __fsub_rn(
+        __fsub_rn(best_lo, __fmul_rn(__fadd_rn(fabsf(best_lo), fabsf(mg_f)), kSplitGainCutMargin)),
+        0x1p-28f);
+    return bound_hi < cut;
+  }
+}
+
+template <bool USE_L1 = false, bool USE_SMOOTHING = false>
+__device__ __forceinline__ void SplitGainBoundsF32(
+    const double sl_g, const double sl_h, const double sr_g, const double sr_h,
+    const double l1, const float l2_32, const float ps32, const bool has_cap, const float m32,
+    const data_size_t lc, const data_size_t rc, const float p32,
+    float* lo, float* hi) {
+  if constexpr (!USE_SMOOTHING) {
+    constexpr float kRelMargin = 0x1p-16f;
+    const double gl_eff = USE_L1 ? SplitGainMath::ThresholdL1(sl_g, l1) : sl_g;
+    const double gr_eff = USE_L1 ? SplitGainMath::ThresholdL1(sr_g, l1) : sr_g;
+    float gl, gr, dl, dr;
+    if (!GainBoundOperandF32(gl_eff, &gl) || !GainBoundOperandF32(gr_eff, &gr) ||
+        !GainBoundDenominatorF32(sl_h, l2_32, &dl) || !GainBoundDenominatorF32(sr_h, l2_32, &dr)) {
+      return;
+    }
+    const float gain = __fadd_rn(LeafGainF32NoSmooth(gl, dl, has_cap, m32),
+                                 LeafGainF32NoSmooth(gr, dr, has_cap, m32));
+    const float margin = __fmul_rn(gain, kRelMargin);
+    *lo = __fsub_rn(gain, margin);
+    *hi = __fadd_rn(gain, margin);
+  } else {
+    constexpr float kSmoothRelMargin = 0x1p-14f;
+    constexpr float kSmoothAbsMargin = 0x1p-30f;
+    float gl_gain = 0.0f, gl_mag = 0.0f;
+    float gr_gain = 0.0f, gr_mag = 0.0f;
+    if (!LeafGainF32Smooth<USE_L1>(sl_g, sl_h, l1, l2_32, ps32, has_cap, m32, lc, p32, &gl_gain, &gl_mag) ||
+        !LeafGainF32Smooth<USE_L1>(sr_g, sr_h, l1, l2_32, ps32, has_cap, m32, rc, p32, &gr_gain, &gr_mag)) {
+      return;
+    }
+    const float gain = __fadd_rn(gl_gain, gr_gain);
+    const float margin = __fadd_rn(__fmul_rn(__fadd_rn(gl_mag, gr_mag), kSmoothRelMargin), kSmoothAbsMargin);
+    if (isfinite(gain) && isfinite(margin)) {
+      *lo = __fsub_rn(gain, margin);
+      *hi = __fadd_rn(gain, margin);
+    }
+  }
+}
+
+// One-thread-per-(task, leaf) non-quantized fp64 numerical task scan shared by
+// FindBestSplitsForLevelThreadKernel and FindBestSplitsForLeafThreadKernel.
+// Keeps all 32 lanes of every warp executing independent CPU-order fp64 scans in
+// lockstep (16x higher fp64 lane utilization than SequentialPrefixSumPair, zero
+// per-bin shared memory, zero cross-warp barriers), while using certified fp32
+// SplitGainBoundsF32 bounds to skip fp64 divisions on provably non-winning thresholds.
+// Every arithmetic expression, scan order, tie-break (strict '>' in ascending
+// position order), and child write-out matches FindBestSplitsForLeafKernelInner bit-for-bit.
+__device__ __forceinline__ void ReadHistPairF64(
+    const hist_t* ptr, const unsigned int bin_index, const bool fp32_hist,
+    double* grad, double* hess) {
+  if (fp32_hist) {
+    const float2 gh = reinterpret_cast<const float2*>(ptr)[bin_index];
+    *grad = static_cast<double>(gh.x);
+    *hess = static_cast<double>(gh.y);
+  } else {
+    const double2 gh = reinterpret_cast<const double2*>(ptr)[bin_index];
+    *grad = gh.x;
+    *hess = gh.y;
+  }
+}
+
+struct PendingCandidateF64 {
+  bool active;
+  float bound_hi;
+  uint32_t threshold;
+  double acc_grad;
+  double acc_hess;
+  data_size_t acc_cnt;
+};
+
+template <bool USE_L1, bool USE_SMOOTHING>
+__device__ __forceinline__ void FlushPendingCandidateF64(
+    const bool reverse,
+    const double sum_gradients, const double sum_hessians, const data_size_t num_data,
+    const double lambda_l1, const double lambda_l2, const double path_smooth,
+    const double max_delta_step, const double parent_output,
+    const double min_gain_shift, const bool can_prune, const float mg_f,
+    const float best_lo, PendingCandidateF64* pend,
+    bool* best_found, double* best_gain, uint32_t* best_threshold,
+    double* best_local_grad, double* best_local_hess, data_size_t* best_local_cnt) {
+  if (!pend->active) {
+    return;
+  }
+  pend->active = false;
+  if (can_prune && IsGainBoundPruned<USE_SMOOTHING>(pend->bound_hi, best_lo, mg_f)) {
+    return;
+  }
+  const double sl_g = reverse ? (sum_gradients - pend->acc_grad) : pend->acc_grad;
+  const double sl_h = reverse ? (sum_hessians - pend->acc_hess) : pend->acc_hess;
+  const data_size_t lc = reverse ? (num_data - pend->acc_cnt) : pend->acc_cnt;
+  const double sr_g = reverse ? pend->acc_grad : (sum_gradients - pend->acc_grad);
+  const double sr_h = reverse ? pend->acc_hess : (sum_hessians - pend->acc_hess);
+  const data_size_t rc = reverse ? pend->acc_cnt : (num_data - pend->acc_cnt);
+  const double current_gain = CUDALeafSplits::GetSplitGains<USE_L1, USE_SMOOTHING, double>(
+      sl_g, sl_h, sr_g, sr_h, lambda_l1, lambda_l2, path_smooth, max_delta_step,
+      lc, rc, parent_output);
+  if (current_gain > min_gain_shift) {
+    const double gain = current_gain - min_gain_shift;
+    if (!(*best_found) || gain > *best_gain) {
+      *best_found = true;
+      *best_gain = gain;
+      *best_threshold = pend->threshold;
+      *best_local_grad = pend->acc_grad;
+      *best_local_hess = pend->acc_hess;
+      *best_local_cnt = pend->acc_cnt;
+    }
+  }
+}
+
+template <bool USE_L1, bool USE_SMOOTHING>
+__device__ __forceinline__ void StepCandidateBufferedF64(
+    const bool valid_cand, const bool reverse,
+    const double sl_g, const double sl_h, const double sr_g, const double sr_h,
+    const data_size_t lc, const data_size_t rc,
+    const data_size_t min_data_in_leaf, const double min_sum_hessian_in_leaf,
+    const double sum_gradients, const double sum_hessians, const data_size_t num_data,
+    const double lambda_l1, const double lambda_l2, const double path_smooth,
+    const double max_delta_step, const double parent_output,
+    const double min_gain_shift, const bool can_prune, const float mg_f,
+    const float l2_32, const float ps32, const bool has_cap, const float m32, const float p32,
+    const uint32_t threshold, const double acc_grad, const double acc_hess,
+    const data_size_t acc_cnt, float* best_lo, PendingCandidateF64* pend,
+    bool* best_found, double* best_gain, uint32_t* best_threshold,
+    double* best_local_grad, double* best_local_hess, data_size_t* best_local_cnt) {
+  bool cand_survives = false;
+  float bound_hi = INFINITY;
+  if (valid_cand &&
+      sl_h >= min_sum_hessian_in_leaf && lc >= min_data_in_leaf &&
+      sr_h >= min_sum_hessian_in_leaf && rc >= min_data_in_leaf) {
+    if (can_prune) {
+      float bound_lo = -INFINITY;
+      SplitGainBoundsF32<USE_L1, USE_SMOOTHING>(
+          sl_g, sl_h, sr_g, sr_h, lambda_l1, l2_32, ps32, has_cap, m32,
+          lc, rc, p32, &bound_lo, &bound_hi);
+      const bool pruned = IsGainBoundPruned<USE_SMOOTHING>(bound_hi, *best_lo, mg_f);
+      if (bound_lo > *best_lo) {
+        *best_lo = bound_lo;
+      }
+      cand_survives = !pruned;
+    } else {
+      cand_survives = true;
+    }
+  }
+  // Retroactive discard: if a newer bin raised best_lo above the buffered candidate's certified
+  // upper bound, the buffered candidate can neither win nor tie, so drop it without ever issuing
+  // an fp64 division. Along rising gain slopes this collapses the entire ramp to zero fp64 calls.
+  if (can_prune && pend->active && IsGainBoundPruned<USE_SMOOTHING>(pend->bound_hi, *best_lo, mg_f)) {
+    pend->active = false;
+  }
+  // Warp-coalesced flush: when any active lane's 1-slot buffer is full and receives a second
+  // surviving candidate, all lanes holding a buffered survivor evaluate fp64 GetSplitGains
+  // together in lockstep (turning 1-lane-active fp64 warp instructions into full-warp work)
+  // while strictly preserving each lane's ascending scan order.
+  const bool need_flush = pend->active && cand_survives;
+#if !defined(__HIP_PLATFORM_AMD__)
+  const bool do_flush = can_prune ? __any_sync(__activemask(), need_flush) : need_flush;
+#else
+  const bool do_flush = need_flush;
+#endif
+  if (do_flush) {
+    FlushPendingCandidateF64<USE_L1, USE_SMOOTHING>(
+        reverse, sum_gradients, sum_hessians, num_data,
+        lambda_l1, lambda_l2, path_smooth, max_delta_step, parent_output,
+        min_gain_shift, can_prune, mg_f, *best_lo, pend,
+        best_found, best_gain, best_threshold,
+        best_local_grad, best_local_hess, best_local_cnt);
+  }
+  if (cand_survives) {
+    pend->active = true;
+    pend->bound_hi = bound_hi;
+    pend->threshold = threshold;
+    pend->acc_grad = acc_grad;
+    pend->acc_hess = acc_hess;
+    pend->acc_cnt = acc_cnt;
+  }
+}
+
+template <bool USE_L1, bool USE_SMOOTHING>
+__device__ __forceinline__ void ScanNumericalTaskF64(
+    const hist_t* feature_hist_ptr,
+    const bool fp32_hist,
+    const SplitFindTask* task,
+    const data_size_t min_data_in_leaf,
+    const double min_sum_hessian_in_leaf,
+    const double lambda_l1,
+    const double lambda_l2,
+    const double path_smooth,
+    const double max_delta_step,
+    const double sum_gradients,
+    const double sum_hessians,
+    const data_size_t num_data,
+    const double parent_output,
+    const double min_gain_shift,
+    const double cnt_factor,
+    CUDASplitInfo* out) {
+  const bool reverse = task->reverse;
+  const bool skip_default = task->skip_default_bin;
+  const int default_bin = static_cast<int>(task->default_bin);
+  const uint32_t num_bin = task->num_bin;
+  const uint32_t mfb_offset = static_cast<uint32_t>(task->mfb_offset);
+  const uint32_t fnb = num_bin - mfb_offset;
+  const bool na_as_missing = task->na_as_missing;
+  const bool na_missing_head = (!reverse && na_as_missing && mfb_offset == 1u);
+  float mg_f = 0.0f;
+  const bool has_cap = max_delta_step > 0.0;
+  // When max_delta_step caps the parent leaf itself, same-sign capped children form a flat
+  // plateau at parent_gain where fp32 bounds prune ~0% of bins, while CalculateLeafOutput's
+  // capped fast-path already computes exact gain with zero fp64 divisions.
+  const double parent_g_eff = USE_L1 ? SplitGainMath::ThresholdL1(sum_gradients, lambda_l1) : sum_gradients;
+  const bool parent_capped = !USE_SMOOTHING && has_cap &&
+      fabs(parent_g_eff) > (sum_hessians + lambda_l2) * max_delta_step;
+  const bool can_prune = !parent_capped && CanPruneSplitGainF32<USE_SMOOTHING>(
+      lambda_l2, max_delta_step, path_smooth, parent_output, min_gain_shift, &mg_f);
+  const float l2_32 = __double2float_rn(lambda_l2);
+  const float m32 = has_cap ? __double2float_rn(max_delta_step) : 0.0f;
+  const float ps32 = USE_SMOOTHING ? __double2float_rn(path_smooth) : 0.0f;
+  const float p32 = USE_SMOOTHING ? __double2float_rn(parent_output) : 0.0f;
+  float best_lo = InitBestLoF32<USE_SMOOTHING>(can_prune, min_gain_shift, mg_f);
+
+  bool best_found = false;
+  double best_gain = kMinScore;
+  uint32_t best_threshold = 0;
+  double best_local_grad = 0.0;
+  double best_local_hess = 0.0;
+  data_size_t best_local_cnt = 0;
+  PendingCandidateF64 pend{};
+  pend.active = false;
+  pend.bound_hi = INFINITY;
+
+  if (reverse) {
+    if (num_bin >= 2u) {
+      double acc_grad = 0.0;
+      double acc_hess = kEpsilon;
+      data_size_t acc_cnt = 0;
+      bool prev_evaluated = false;
+      const uint32_t start_pos = na_as_missing ? 1u : 0u;
+      const uint32_t end_pos = num_bin - 2u;
+      for (uint32_t pos = start_pos; pos <= end_pos; ++pos) {
+        const bool skip = skip_default && (static_cast<int>(num_bin - 1u - pos) == default_bin);
+        bool zero_bin = false;
+        if (!skip && pos < fnb) {
+          double g, h;
+          ReadHistPairF64(feature_hist_ptr, fnb - 1u - pos, fp32_hist, &g, &h);
+          zero_bin = (g == 0.0 && h == 0.0);
+          if (pos == 0u) {
+            acc_grad = g;
+            acc_hess = h + kEpsilon;
+            acc_cnt = zero_bin ? 0 : static_cast<data_size_t>(CUDARoundInt(h * cnt_factor));
+          } else if (!zero_bin) {
+            acc_grad += g;
+            acc_hess += h;
+            acc_cnt += static_cast<data_size_t>(CUDARoundInt(h * cnt_factor));
+          } else {
+            acc_grad += g;
+          }
+        } else if (!skip) {
+          zero_bin = true;
+        }
+        const bool eval_pos = !skip && !(zero_bin && prev_evaluated);
+        if (eval_pos) {
+          prev_evaluated = true;
+        }
+        const double sr_g = acc_grad;
+        const double sr_h = acc_hess;
+        const data_size_t rc = acc_cnt;
+        const double sl_g = sum_gradients - sr_g;
+        const double sl_h = sum_hessians - sr_h;
+        const data_size_t lc = num_data - rc;
+        StepCandidateBufferedF64<USE_L1, USE_SMOOTHING>(
+            eval_pos, true, sl_g, sl_h, sr_g, sr_h, lc, rc,
+            min_data_in_leaf, min_sum_hessian_in_leaf,
+            sum_gradients, sum_hessians, num_data,
+            lambda_l1, lambda_l2, path_smooth, max_delta_step, parent_output,
+            min_gain_shift, can_prune, mg_f, l2_32, ps32, has_cap, m32, p32,
+            num_bin - 2u - pos, acc_grad, acc_hess, acc_cnt, &best_lo, &pend,
+            &best_found, &best_gain, &best_threshold,
+            &best_local_grad, &best_local_hess, &best_local_cnt);
+      }
+    }
+  } else if (na_missing_head) {
+    if (num_bin >= 2u) {
+      double acc_grad = sum_gradients;
+      double acc_hess = sum_hessians - kEpsilon;
+      data_size_t cnt_non_default = 0;
+      uint32_t i = 1u;
+      // Prefetch 4 bins at a time for higher memory-level parallelism at low occupancy while
+      // strictly preserving exact sequential i = 1..num_bin-1 subtraction order for bit-identity.
+      for (; i + 3u < num_bin; i += 4u) {
+        double g0, h0, g1, h1, g2, h2, g3, h3;
+        ReadHistPairF64(feature_hist_ptr, i - 1u, fp32_hist, &g0, &h0);
+        ReadHistPairF64(feature_hist_ptr, i,      fp32_hist, &g1, &h1);
+        ReadHistPairF64(feature_hist_ptr, i + 1u, fp32_hist, &g2, &h2);
+        ReadHistPairF64(feature_hist_ptr, i + 2u, fp32_hist, &g3, &h3);
+        acc_grad -= g0;
+        acc_hess -= h0;
+        if (h0 != 0.0) cnt_non_default += static_cast<data_size_t>(CUDARoundInt(h0 * cnt_factor));
+        acc_grad -= g1;
+        acc_hess -= h1;
+        if (h1 != 0.0) cnt_non_default += static_cast<data_size_t>(CUDARoundInt(h1 * cnt_factor));
+        acc_grad -= g2;
+        acc_hess -= h2;
+        if (h2 != 0.0) cnt_non_default += static_cast<data_size_t>(CUDARoundInt(h2 * cnt_factor));
+        acc_grad -= g3;
+        acc_hess -= h3;
+        if (h3 != 0.0) cnt_non_default += static_cast<data_size_t>(CUDARoundInt(h3 * cnt_factor));
+      }
+      for (; i < num_bin; ++i) {
+        double g, h;
+        ReadHistPairF64(feature_hist_ptr, i - 1u, fp32_hist, &g, &h);
+        acc_grad -= g;
+        acc_hess -= h;
+        if (h != 0.0) {
+          cnt_non_default += static_cast<data_size_t>(CUDARoundInt(h * cnt_factor));
+        }
+      }
+      data_size_t acc_cnt = num_data - cnt_non_default;
+      bool prev_evaluated = false;
+      const uint32_t end_pos = num_bin - 2u;
+      for (uint32_t pos = 0u; pos <= end_pos; ++pos) {
+        bool zero_bin = false;
+        if (pos > 0u) {
+          double g, h;
+          ReadHistPairF64(feature_hist_ptr, pos - 1u, fp32_hist, &g, &h);
+          zero_bin = (g == 0.0 && h == 0.0);
+          if (!zero_bin) {
+            acc_grad += g;
+            acc_hess += h;
+            acc_cnt += static_cast<data_size_t>(CUDARoundInt(h * cnt_factor));
+          } else {
+            acc_grad += g;
+          }
+        }
+        const bool skip = skip_default && (static_cast<int>(pos + mfb_offset) == default_bin);
+        const bool eval_pos = !skip && !(zero_bin && prev_evaluated);
+        if (skip) {
+          prev_evaluated = false;
+        } else if (eval_pos) {
+          prev_evaluated = true;
+        }
+        const double sl_g = acc_grad;
+        const double sl_h = acc_hess;
+        const data_size_t lc = acc_cnt;
+        const double sr_g = sum_gradients - sl_g;
+        const double sr_h = sum_hessians - sl_h;
+        const data_size_t rc = num_data - lc;
+        StepCandidateBufferedF64<USE_L1, USE_SMOOTHING>(
+            eval_pos, false, sl_g, sl_h, sr_g, sr_h, lc, rc,
+            min_data_in_leaf, min_sum_hessian_in_leaf,
+            sum_gradients, sum_hessians, num_data,
+            lambda_l1, lambda_l2, path_smooth, max_delta_step, parent_output,
+            min_gain_shift, can_prune, mg_f, l2_32, ps32, has_cap, m32, p32,
+            pos, acc_grad, acc_hess, acc_cnt, &best_lo, &pend,
+            &best_found, &best_gain, &best_threshold,
+            &best_local_grad, &best_local_hess, &best_local_cnt);
+      }
+    }
+  } else {
+    if (fnb >= 2u) {
+      double acc_grad = 0.0;
+      double acc_hess = kEpsilon;
+      data_size_t acc_cnt = 0;
+      bool prev_evaluated = false;
+      const uint32_t end_pos = fnb - 2u;
+      for (uint32_t pos = 0u; pos <= end_pos; ++pos) {
+        const bool skip = skip_default && (static_cast<int>(pos + mfb_offset) == default_bin);
+        bool zero_bin = false;
+        if (!skip) {
+          double g, h;
+          ReadHistPairF64(feature_hist_ptr, pos, fp32_hist, &g, &h);
+          zero_bin = (g == 0.0 && h == 0.0);
+          if (pos == 0u) {
+            acc_grad = g;
+            acc_hess = h + kEpsilon;
+            acc_cnt = zero_bin ? 0 : static_cast<data_size_t>(CUDARoundInt(h * cnt_factor));
+          } else if (!zero_bin) {
+            acc_grad += g;
+            acc_hess += h;
+            acc_cnt += static_cast<data_size_t>(CUDARoundInt(h * cnt_factor));
+          } else {
+            acc_grad += g;
+          }
+        }
+        const bool eval_pos = !skip && !(zero_bin && prev_evaluated);
+        if (eval_pos) {
+          prev_evaluated = true;
+        }
+        const double sl_g = acc_grad;
+        const double sl_h = acc_hess;
+        const data_size_t lc = acc_cnt;
+        const double sr_g = sum_gradients - sl_g;
+        const double sr_h = sum_hessians - sl_h;
+        const data_size_t rc = num_data - lc;
+        StepCandidateBufferedF64<USE_L1, USE_SMOOTHING>(
+            eval_pos, false, sl_g, sl_h, sr_g, sr_h, lc, rc,
+            min_data_in_leaf, min_sum_hessian_in_leaf,
+            sum_gradients, sum_hessians, num_data,
+            lambda_l1, lambda_l2, path_smooth, max_delta_step, parent_output,
+            min_gain_shift, can_prune, mg_f, l2_32, ps32, has_cap, m32, p32,
+            pos + mfb_offset, acc_grad, acc_hess, acc_cnt, &best_lo, &pend,
+            &best_found, &best_gain, &best_threshold,
+            &best_local_grad, &best_local_hess, &best_local_cnt);
+      }
+    }
+  }
+
+  FlushPendingCandidateF64<USE_L1, USE_SMOOTHING>(
+      reverse, sum_gradients, sum_hessians, num_data,
+      lambda_l1, lambda_l2, path_smooth, max_delta_step, parent_output,
+      min_gain_shift, can_prune, mg_f, best_lo, &pend,
+      &best_found, &best_gain, &best_threshold,
+      &best_local_grad, &best_local_hess, &best_local_cnt);
+
+  if (!best_found) {
+    out->is_valid = false;
+    return;
+  }
+
+  out->is_valid = true;
+  out->threshold = best_threshold;
+  out->gain = best_gain * task->penalty;
+  out->default_left = task->assume_out_default_left;
+  const double best_sum_left_gradient = reverse ? (sum_gradients - best_local_grad) : best_local_grad;
+  const double best_sum_left_hessian = reverse ? (sum_hessians - best_local_hess) : best_local_hess;
+  const data_size_t left_count = reverse ? (num_data - best_local_cnt) : best_local_cnt;
+  const double sum_left_gradient = best_sum_left_gradient;
+  const double sum_left_hessian = best_sum_left_hessian;
+  const double sum_right_gradient = sum_gradients - best_sum_left_gradient;
+  const double sum_right_hessian = sum_hessians - best_sum_left_hessian;
+  const data_size_t right_count = num_data - left_count;
+  const double left_output = CUDALeafSplits::CalculateSplittedLeafOutput<USE_L1, USE_SMOOTHING>(
+      sum_left_gradient, sum_left_hessian, lambda_l1, lambda_l2, path_smooth,
+      max_delta_step, left_count, parent_output);
+  const double right_output = CUDALeafSplits::CalculateSplittedLeafOutput<USE_L1, USE_SMOOTHING>(
+      sum_right_gradient, sum_right_hessian, lambda_l1, lambda_l2, path_smooth,
+      max_delta_step, right_count, parent_output);
+  out->left_sum_gradients = sum_left_gradient;
+  out->left_sum_hessians = sum_left_hessian - kEpsilon;
+  out->left_count = left_count;
+  out->right_sum_gradients = sum_right_gradient;
+  out->right_sum_hessians = sum_hessians - sum_left_hessian - kEpsilon;
+  out->right_count = right_count;
+  out->left_value = left_output;
+  out->left_gain = CUDALeafSplits::GetLeafGainGivenOutput<USE_L1>(
+      sum_left_gradient, sum_left_hessian, lambda_l1, lambda_l2, left_output);
+  out->right_value = right_output;
+  out->right_gain = CUDALeafSplits::GetLeafGainGivenOutput<USE_L1>(
+      sum_right_gradient, sum_right_hessian, lambda_l1, lambda_l2, right_output);
+}
 
 // Block-wide fp32 maximum, broadcast to every thread; block-uniform call.
 __device__ __forceinline__ float BlockMaxF32(float value, float* shared_buffer) {
@@ -673,26 +1255,38 @@ __device__ void FindBestSplitsForLeafKernelInner(
         static_cast<uint32_t>(threadIdx_x + task->mfb_offset);
     }
   }
-  if (sizeof(GAIN_T) == sizeof(double) && !USE_RAND && !USE_MC && !USE_L1 && !USE_SMOOTHING &&
-      !(max_delta_step > 0.0) && min_gain_shift >= static_cast<GAIN_T>(0)) {
-    // The fp64 gain below costs dozens of fp64 instructions per threshold
-    // (two divisions), issued by every warp that holds a candidate. fp32
-    // bounds rule out the thresholds that cannot be the block's winner, so the
-    // exact gain runs only for the rest (see SplitGainBoundsF32): a threshold
-    // whose upper bound lies below the best lower bound by more than the cut's
-    // margin has an exact gain strictly below the maximum's, also after both
-    // subtract min_gain_shift, so it is neither the winner nor tied with it.
-    // Same survivors' expressions, same winner: bit-identical.
-    float bound_lo = -INFINITY;
-    float bound_hi = INFINITY;
-    if (candidate) {
-      SplitGainBoundsF32(static_cast<double>(cand_sum_left_gradient), static_cast<double>(cand_sum_left_hessian),
-                         static_cast<double>(cand_sum_right_gradient), static_cast<double>(cand_sum_right_hessian),
-                         lambda_l2, &bound_lo, &bound_hi);
-    }
-    const float best_lo = BlockMaxF32(candidate ? bound_lo : -INFINITY, shared_prune_buffer);
-    if (best_lo > 0.0f && bound_hi < best_lo - best_lo * kSplitGainCutMargin) {
-      candidate = false;
+  if constexpr (sizeof(GAIN_T) == sizeof(double) && !USE_RAND && !USE_MC) {
+    float mg_f = 0.0f;
+    const double parent_g_eff = USE_L1 ? SplitGainMath::ThresholdL1(sum_gradients, lambda_l1) : sum_gradients;
+    const bool parent_capped = !USE_SMOOTHING && max_delta_step > 0.0 &&
+        fabs(parent_g_eff) > (sum_hessians + lambda_l2) * max_delta_step;
+    if (!parent_capped && CanPruneSplitGainF32<USE_SMOOTHING>(
+            lambda_l2, max_delta_step, path_smooth, parent_output,
+            static_cast<double>(min_gain_shift), &mg_f)) {
+      // The fp64 gain below costs dozens of fp64 instructions per threshold
+      // (two or more divisions), issued by every warp that holds a candidate.
+      // Certified fp32 bounds rule out thresholds that cannot be the block's
+      // winner (or beat min_gain_shift), so exact fp64 gain runs only for the
+      // rest. Same survivors' expressions, same winner: bit-identical.
+      float bound_lo = -INFINITY;
+      float bound_hi = INFINITY;
+      if (candidate) {
+        const float l2_32 = __double2float_rn(lambda_l2);
+        const bool has_cap = max_delta_step > 0.0;
+        const float m32 = has_cap ? __double2float_rn(max_delta_step) : 0.0f;
+        const float ps32 = USE_SMOOTHING ? __double2float_rn(path_smooth) : 0.0f;
+        const float p32 = USE_SMOOTHING ? __double2float_rn(parent_output) : 0.0f;
+        SplitGainBoundsF32<USE_L1, USE_SMOOTHING>(
+            static_cast<double>(cand_sum_left_gradient), static_cast<double>(cand_sum_left_hessian),
+            static_cast<double>(cand_sum_right_gradient), static_cast<double>(cand_sum_right_hessian),
+            lambda_l1, l2_32, ps32, has_cap, m32,
+            cand_left_count, cand_right_count, p32, &bound_lo, &bound_hi);
+      }
+      const float init_lo = InitBestLoF32<USE_SMOOTHING>(true, static_cast<double>(min_gain_shift), mg_f);
+      const float best_lo = fmaxf(init_lo, BlockMaxF32(candidate ? bound_lo : -INFINITY, shared_prune_buffer));
+      if (IsGainBoundPruned<USE_SMOOTHING>(bound_hi, best_lo, mg_f)) {
+        candidate = false;
+      }
     }
   }
   if (candidate) {
@@ -1810,8 +2404,10 @@ __global__ void FindBestSplitsForLeafKernel(
   // monotone leaf constraints
   const double leaf_constraint_min,
   const double leaf_constraint_max,
-  const bool cat_prefix_fast) {
-  const unsigned int task_index = blockIdx.x;
+  const bool cat_prefix_fast,
+  const int* task_indices = nullptr) {
+  const unsigned int task_index = task_indices == nullptr ?
+    blockIdx.x : static_cast<unsigned int>(task_indices[blockIdx.x]);
   const SplitFindTask* task = tasks + task_index;
   const int inner_feature_index = task->inner_feature_index;
   const double sum_gradients = leaf_splits->sum_of_gradients;
@@ -1942,6 +2538,75 @@ __global__ void FindBestSplitsForLeafKernel(
     }
   } else {
     out->is_valid = false;
+  }
+}
+
+template <bool USE_L1, bool USE_SMOOTHING>
+__global__ void __launch_bounds__(64) FindBestSplitsForLeafThreadKernel(
+  const int8_t* is_feature_used_bytree,
+  const bool fp32_hist,
+  const int num_active_slots,
+  const SplitFindTask* tasks,
+  const int* task_indices,
+  const CUDALeafSplitsStruct* leaf_splits,
+  const data_size_t min_data_in_leaf,
+  const double min_sum_hessian_in_leaf,
+  const double min_gain_to_split,
+  const double lambda_l1,
+  const double lambda_l2,
+  const double path_smooth,
+  const double max_delta_step,
+  CUDASplitInfo* cuda_best_split_info,
+  const data_size_t global_num_data_in_leaf,
+  const double* cuda_task_cegb_penalty,
+  const double cegb_tradeoff_times_penalty_split) {
+  const double sum_gradients = leaf_splits->sum_of_gradients;
+  const double sum_hessians = leaf_splits->sum_of_hessians + 2 * kEpsilon;
+  const data_size_t num_data = global_num_data_in_leaf;
+  const double parent_output = leaf_splits->leaf_value;
+
+  __shared__ double s_min_gain_shift;
+  __shared__ double s_cnt_factor;
+  if (threadIdx.x == 0) {
+    const double parent_gain = CUDALeafSplits::GetLeafGain<USE_L1, USE_SMOOTHING>(
+        sum_gradients, sum_hessians, lambda_l1, lambda_l2, path_smooth,
+        max_delta_step, num_data, parent_output);
+    s_min_gain_shift = parent_gain + min_gain_to_split;
+    s_cnt_factor = num_data / sum_hessians;
+  }
+  __syncthreads();
+
+  const unsigned int slot_index = blockIdx.x * blockDim.x + threadIdx.x;
+  if (static_cast<int>(slot_index) >= num_active_slots) {
+    return;
+  }
+  const int raw_task = task_indices == nullptr ?
+    static_cast<int>(slot_index) : task_indices[slot_index];
+  if (raw_task < 0) {
+    return;  // warp-padding sentinel between direction buckets
+  }
+  const unsigned int task_index = static_cast<unsigned int>(raw_task);
+  const SplitFindTask* task = tasks + task_index;
+  CUDASplitInfo* out = cuda_best_split_info + task_index;
+  if (!is_feature_used_bytree[task->inner_feature_index]) {
+    out->is_valid = false;
+    return;
+  }
+
+  const hist_t* feature_hist_ptr = FeatureHistPtr(leaf_splits->hist_in_leaf, task->hist_offset, fp32_hist);
+  ScanNumericalTaskF64<USE_L1, USE_SMOOTHING>(
+      feature_hist_ptr, fp32_hist, task,
+      min_data_in_leaf, min_sum_hessian_in_leaf,
+      lambda_l1, lambda_l2, path_smooth, max_delta_step,
+      sum_gradients, sum_hessians, num_data, parent_output,
+      s_min_gain_shift, s_cnt_factor, out);
+
+  if (out->is_valid && (cegb_tradeoff_times_penalty_split != 0.0 || cuda_task_cegb_penalty != nullptr)) {
+    double delta = cegb_tradeoff_times_penalty_split * static_cast<double>(num_data);
+    if (cuda_task_cegb_penalty != nullptr) {
+      delta += cuda_task_cegb_penalty[task_index];
+    }
+    out->gain -= delta;
   }
 }
 
@@ -3223,6 +3888,66 @@ void CUDABestSplitFinder::LaunchFindBestSplitsForLeafKernelInner3(LaunchFindBest
   CUDASplitInfo* larger_out = cuda_best_split_info_.RawData() + num_tasks_;
   if (!use_global_memory_) {
     const bool cat_prefix_fast = FalcataPlan::Get().warp_find_mixed_cat;
+    if constexpr (!USE_RAND && std::is_same<GAIN_T, double>::value) {
+      const bool use_split_order = has_categorical_feature_ || nonquant_has_mixed_direction_;
+      const int num_slots = use_split_order ? nonquant_all_num_order_len_ : nonquant_num_numerical_tasks_;
+      const bool has_split_lists = !use_split_order ||
+        (cuda_nonquant_all_num_task_indices_.Size() == static_cast<size_t>(nonquant_all_num_order_len_) &&
+         (!has_categorical_feature_ ||
+          cuda_nonquant_all_cat_task_indices_.Size() == static_cast<size_t>(nonquant_num_cat_tasks_)));
+      constexpr int kThreadFindBlockSize = WARPSIZE;
+      const int x_blocks = (num_slots + kThreadFindBlockSize - 1) / kThreadFindBlockSize;
+      const int64_t active_leaves = static_cast<int64_t>(is_smaller_leaf_valid) +
+                                    static_cast<int64_t>(is_larger_leaf_valid);
+      const int64_t total_blocks = static_cast<int64_t>(x_blocks) * active_leaves;
+      if (!use_monotone_constraints_ && FalcataPlan::Get().find_nonquant_thread &&
+          num_slots > 0 && has_split_lists &&
+          total_blocks >= static_cast<int64_t>(NonquantThreadMinBlocks())) {
+        const int* num_task_indices = use_split_order ?
+          cuda_nonquant_all_num_task_indices_.RawDataReadOnly() : nullptr;
+        const int* cat_task_indices = has_categorical_feature_ ?
+          cuda_nonquant_all_cat_task_indices_.RawDataReadOnly() : nullptr;
+        if (is_smaller_leaf_valid) {
+          FindBestSplitsForLeafThreadKernel<USE_L1, USE_SMOOTHING>
+            <<<x_blocks, kThreadFindBlockSize, 0, cuda_streams_[0]>>>(
+              is_feature_used_by_smaller_node, hist_fp32_, num_slots,
+              cuda_split_find_tasks_.RawData(), num_task_indices, smaller_leaf_splits,
+              min_data_in_leaf_, min_sum_hessian_in_leaf_, min_gain_to_split_,
+              lambda_l1_, lambda_l2_, path_smooth_, max_delta_step_,
+              smaller_out, global_num_data_in_smaller_leaf,
+              cegb_use_ ? cuda_task_cegb_penalty_.RawData() : nullptr,
+              cegb_tradeoff_times_penalty_split_);
+          if (nonquant_num_cat_tasks_ > 0) {
+            FindBestSplitsForLeafKernel<false, USE_L1, USE_SMOOTHING, double, false>
+              <<<nonquant_num_cat_tasks_, NUM_THREADS_PER_BLOCK_BEST_SPLIT_FINDER, 0, cuda_streams_[0]>>>(
+                is_feature_used_by_smaller_node, hist_fp32_,
+                FindBestSplitsForLeafKernel_ARGS(smaller_leaf_splits, smaller_out, global_num_data_in_smaller_leaf, 0,
+                                                 smaller_leaf_constraint_min, smaller_leaf_constraint_max),
+                cat_prefix_fast, cat_task_indices);
+          }
+        }
+        if (is_larger_leaf_valid) {
+          FindBestSplitsForLeafThreadKernel<USE_L1, USE_SMOOTHING>
+            <<<x_blocks, kThreadFindBlockSize, 0, cuda_streams_[1]>>>(
+              is_feature_used_by_larger_node, hist_fp32_, num_slots,
+              cuda_split_find_tasks_.RawData(), num_task_indices, larger_leaf_splits,
+              min_data_in_leaf_, min_sum_hessian_in_leaf_, min_gain_to_split_,
+              lambda_l1_, lambda_l2_, path_smooth_, max_delta_step_,
+              larger_out, global_num_data_in_larger_leaf,
+              cegb_use_ ? cuda_task_cegb_penalty_.RawData() : nullptr,
+              cegb_tradeoff_times_penalty_split_);
+          if (nonquant_num_cat_tasks_ > 0) {
+            FindBestSplitsForLeafKernel<false, USE_L1, USE_SMOOTHING, double, false>
+              <<<nonquant_num_cat_tasks_, NUM_THREADS_PER_BLOCK_BEST_SPLIT_FINDER, 0, cuda_streams_[1]>>>(
+                is_feature_used_by_larger_node, hist_fp32_,
+                FindBestSplitsForLeafKernel_ARGS(larger_leaf_splits, larger_out, global_num_data_in_larger_leaf, 1,
+                                                 larger_leaf_constraint_min, larger_leaf_constraint_max),
+                cat_prefix_fast, cat_task_indices);
+          }
+        }
+        return;
+      }
+    }
     if (is_smaller_leaf_valid) {
       if (use_monotone_constraints_) {
         FindBestSplitsForLeafKernel<USE_RAND, USE_L1, USE_SMOOTHING, GAIN_T, true>

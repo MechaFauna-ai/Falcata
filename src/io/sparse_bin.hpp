@@ -107,6 +107,31 @@ class SparseBin : public Bin {
     }
   }
 
+  void PushBlock(int tid, data_size_t start_idx, data_size_t count, const uint32_t* bins) override {
+    auto& buf = push_buffers_[tid];
+    for (data_size_t i = 0; i < count; ++i) {
+      if (bins[i] != kSkipBin) {
+        const auto cur_bin = static_cast<VAL_T>(bins[i]);
+        if (cur_bin != 0) {
+          buf.emplace_back(start_idx + i, cur_bin);
+        }
+      }
+    }
+  }
+
+  void PushIndexedBlock(int tid, data_size_t count,
+                        const data_size_t* indices, const uint32_t* bins) override {
+    auto& buf = push_buffers_[tid];
+    for (data_size_t i = 0; i < count; ++i) {
+      if (bins[i] != kSkipBin) {
+        const auto cur_bin = static_cast<VAL_T>(bins[i]);
+        if (cur_bin != 0) {
+          buf.emplace_back(indices[i], cur_bin);
+        }
+      }
+    }
+  }
+
   BinIterator* GetIterator(uint32_t min_bin, uint32_t max_bin,
                            uint32_t most_freq_bin) const override;
 
@@ -648,50 +673,57 @@ class SparseBin : public Bin {
       }
     }
 
-    std::vector<std::pair<data_size_t, VAL_T>>& idx_val_pairs = push_buffers_[0];
-    if (all_strictly_sorted && non_empty.size() == 1) {
-      if (non_empty[0] != 0) {
-        idx_val_pairs.swap(push_buffers_[non_empty[0]]);
-        push_buffers_[non_empty[0]].clear();
-        push_buffers_[non_empty[0]].shrink_to_fit();
-      }
-    } else if (all_strictly_sorted && !non_empty.empty() && non_empty[0] == 0) {
-      idx_val_pairs.reserve(pair_cnt);
-      for (size_t j = 1; j < non_empty.size(); ++j) {
-        const size_t bi = non_empty[j];
-        idx_val_pairs.insert(idx_val_pairs.end(), push_buffers_[bi].begin(),
-                             push_buffers_[bi].end());
-        push_buffers_[bi].clear();
-        push_buffers_[bi].shrink_to_fit();
-      }
-    } else if (all_strictly_sorted && !non_empty.empty()) {
-      std::vector<std::pair<data_size_t, VAL_T>> merged;
-      merged.reserve(pair_cnt);
+    if (all_strictly_sorted) {
+      // Stream directly from the strictly sorted disjoint thread push buffers
+      // into deltas_/vals_ without copying into an intermediate merged vector.
+      deltas_.clear();
+      vals_.clear();
+      deltas_.reserve(pair_cnt + 1);
+      vals_.reserve(pair_cnt);
+      data_size_t last_idx = 0;
       for (const size_t bi : non_empty) {
-        merged.insert(merged.end(), push_buffers_[bi].begin(),
-                      push_buffers_[bi].end());
-        push_buffers_[bi].clear();
-        push_buffers_[bi].shrink_to_fit();
+        auto& buf = push_buffers_[bi];
+        for (const auto& kv : buf) {
+          const data_size_t cur_idx = kv.first;
+          const VAL_T bin = kv.second;
+          data_size_t cur_delta = cur_idx - last_idx;
+          while (cur_delta >= 256) {
+            deltas_.push_back(255);
+            vals_.push_back(0);
+            cur_delta -= 255;
+          }
+          deltas_.push_back(static_cast<uint8_t>(cur_delta));
+          vals_.push_back(bin);
+          last_idx = cur_idx;
+        }
+        buf.clear();
+        buf.shrink_to_fit();
       }
-      idx_val_pairs.swap(merged);
-    } else {
-      idx_val_pairs.reserve(pair_cnt);
-      for (size_t i = 1; i < push_buffers_.size(); ++i) {
-        idx_val_pairs.insert(idx_val_pairs.end(), push_buffers_[i].begin(),
-                             push_buffers_[i].end());
-        push_buffers_[i].clear();
-        push_buffers_[i].shrink_to_fit();
-      }
-      if (!all_strictly_sorted) {
-        std::sort(idx_val_pairs.begin(), idx_val_pairs.end(),
-                  [](const std::pair<data_size_t, VAL_T>& a,
-                     const std::pair<data_size_t, VAL_T>& b) {
-                    return a.first < b.first;
-                  });
-      }
+      deltas_.push_back(0);
+      num_vals_ = static_cast<data_size_t>(vals_.size());
+      deltas_.shrink_to_fit();
+      vals_.shrink_to_fit();
+      GetFastIndex();
+      return;
     }
+
+    std::vector<std::pair<data_size_t, VAL_T>>& idx_val_pairs = push_buffers_[0];
+    idx_val_pairs.reserve(pair_cnt);
+    for (size_t i = 1; i < push_buffers_.size(); ++i) {
+      idx_val_pairs.insert(idx_val_pairs.end(), push_buffers_[i].begin(),
+                           push_buffers_[i].end());
+      push_buffers_[i].clear();
+      push_buffers_[i].shrink_to_fit();
+    }
+    std::sort(idx_val_pairs.begin(), idx_val_pairs.end(),
+              [](const std::pair<data_size_t, VAL_T>& a,
+                 const std::pair<data_size_t, VAL_T>& b) {
+                return a.first < b.first;
+              });
     // load delta array
     LoadFromPair(idx_val_pairs);
+    idx_val_pairs.clear();
+    idx_val_pairs.shrink_to_fit();
   }
 
   void LoadFromPair(

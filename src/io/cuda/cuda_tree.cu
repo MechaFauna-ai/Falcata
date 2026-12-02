@@ -12,6 +12,10 @@
 #include <Falcata/falcata_plan.h>
 
 #include <algorithm>
+#include <cstddef>
+#include <cstring>
+#include <limits>
+#include <mutex>
 #include <vector>
 
 #include "../../treelearner/cuda/cuda_pdl_launch.hpp"
@@ -997,107 +1001,227 @@ __global__ void AddPredictionToScoreKernel(
   }
 }
 
-// cuda_plan key oob_node_table: one internal node's routing values, packed on the host from the tree's host arrays
-// and the dataset's per-feature tables (the values AddPredictionToScoreKernel reads through split feature -> column ->
-// per-feature arrays). Three 16-byte words, read with three vector loads per level.
+// cuda_plan key oob_node_table: one internal node's pre-resolved column access and routing values, packed on the host
+// from the tree's host arrays and the dataset's CUDAColumnData (normal or packed per-tree view). Pre-resolving the
+// device column pointer, stride, shift, and bit type eliminates 2-4 dependent per-level pointer-chase loads and removes
+// EnsurePackedViewOnDevice()'s 4 synchronous H2D uploads per bagged tree. Supports numerical, categorical (inline
+// <=64-bin bitsets with zero external reads, external packed bitsets for >64 bins), and vector-leaf trees in one
+// unified 48-byte (3 x 16-byte vector load) node format.
 struct alignas(16) CUDAScoreNode {
-  int column;              // index into the per-column data pointers and bit types
-  uint32_t min_bin;        // the feature's bin range in the (possibly bundled) column
+  // Word 0 (16 bytes): pre-resolved device column base pointer + stride + packed metadata
+  uint64_t col_ptr_addr;     // reinterpret_cast<uintptr_t>(col_ptr)
+  uint64_t stride_and_meta;  // low 32: col_stride; high 32: [0..7]=bit_type, [8..15]=shift, [16..23]=flags
+  // Word 1 (16 bytes): feature-local bin conversion
+  uint32_t min_bin;
   uint32_t max_bin;
-  uint32_t delta;          // offset - min_bin: bin - min_bin + offset == bin + delta (uint32 wrap)
-  uint32_t most_freq_bin;  // the feature-local bin of a row outside the range
-  uint32_t missing_bin;    // default_bin (missing type zero) or the feature-local max bin (missing type NaN)
-  uint32_t threshold;
-  uint32_t flags;          // kScoreNodeHasMissing | kScoreNodeDefaultLeft
-  int left_child;
-  int right_child;
-  int pad0;
-  int pad1;
+  uint32_t delta;            // offset - min_bin: bin - min_bin + offset == bin + delta (uint32 wrap)
+  uint32_t most_freq_bin;
+  // Word 2 (16 bytes): decision parameters + children
+  // Numerical:    param0 = missing_bin,   param1 = threshold
+  // Cat inline:   param0 = bitset word 0, param1 = bitset word 1 (0 if len <= 1)
+  // Cat external: param0 = bitset_offset, param1 = bitset_len (in uint32 words)
+  uint32_t param0;
+  uint32_t param1;
+  int32_t left_child;
+  int32_t right_child;
 };
 static_assert(sizeof(CUDAScoreNode) == 48, "CUDAScoreNode is read as three 16-byte words");
+static_assert(sizeof(const uint8_t*) <= sizeof(uint64_t), "Device column pointer must fit in uint64_t");
+static_assert(offsetof(CUDAScoreNode, col_ptr_addr) == 0 &&
+              offsetof(CUDAScoreNode, stride_and_meta) == 8 &&
+              offsetof(CUDAScoreNode, min_bin) == 16 &&
+              offsetof(CUDAScoreNode, max_bin) == 20 &&
+              offsetof(CUDAScoreNode, delta) == 24 &&
+              offsetof(CUDAScoreNode, most_freq_bin) == 28 &&
+              offsetof(CUDAScoreNode, param0) == 32 &&
+              offsetof(CUDAScoreNode, param1) == 36 &&
+              offsetof(CUDAScoreNode, left_child) == 40 &&
+              offsetof(CUDAScoreNode, right_child) == 44,
+              "CUDAScoreNode layout must match vectorized __ldg loads");
 constexpr uint32_t kScoreNodeHasMissing = 1u;
 constexpr uint32_t kScoreNodeDefaultLeft = 2u;
+constexpr uint32_t kScoreNodeIsCat = 4u;
+constexpr uint32_t kScoreNodeCatExternal = 8u;
 
-// AddPredictionToScoreKernel's scalar numerical traversal, reading one CUDAScoreNode per
-// level: the same bin, the same feature-local conversion, the same branch rule and the same leaf value.
-// USE_PACKED: the per-tree packed view (row-matrix nibbles, column-major nibbles or a sparse column's own buffer),
-// read exactly as AddPredictionToScoreKernel's packed variant reads it.
-template <bool USE_INDICES, bool USE_PACKED>
+// Unified node-table traversal for numerical, categorical, scalar, and vector-leaf trees on both
+// standard per-column views and packed per-tree OOB views. Produces 100% bit-identical routing and
+// score updates to AddPredictionToScoreKernel.
+template <bool USE_INDICES, bool HAS_CAT, bool IS_VEC_LEAF>
 __global__ void AddPredictionToScoreNodeTableKernel(
   const data_size_t num_data,
-  uint8_t* const* cuda_data_by_column,
-  const uint8_t* cuda_column_bit_type,
-  const uint8_t* const* cuda_packed_column_ptr,
-  const int* cuda_packed_column_stride,
-  const uint8_t* cuda_packed_column_shift,
-  const uint8_t* cuda_packed_column_bit_type,
-  const data_size_t* cuda_used_indices,
+  const data_size_t* __restrict__ cuda_used_indices,
   const CUDAScoreNode* nodes,
-  const double* cuda_leaf_value,
-  double* score,
-  int* leaf_index_out) {
-  const data_size_t inner_data_index = static_cast<data_size_t>(threadIdx.x + blockIdx.x * blockDim.x);
-  if (inner_data_index >= num_data) {
+  const uint32_t* cat_bitsets,
+  const double* __restrict__ cuda_leaf_value,
+  const double* __restrict__ cuda_leaf_values_vec,
+  const int leaf_value_dim,
+  const data_size_t score_plane_stride,
+  double* __restrict__ score,
+  int* __restrict__ leaf_index_out) {
+  const size_t inner_idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (inner_idx >= static_cast<size_t>(num_data)) {
     return;
   }
-  const data_size_t data_index = USE_INDICES ? cuda_used_indices[inner_data_index] : inner_data_index;
-  const int4* words = reinterpret_cast<const int4*>(nodes);
+  const data_size_t data_index =
+      USE_INDICES ? __ldg(cuda_used_indices + inner_idx) : static_cast<data_size_t>(inner_idx);
   int node = 0;
   while (node >= 0) {
-    const int4 w0 = __ldg(words + 3 * node);
-    const int4 w1 = __ldg(words + 3 * node + 1);
-    const int4 w2 = __ldg(words + 3 * node + 2);
-    const int column = w0.x;
+    const uint8_t* node_bytes = reinterpret_cast<const uint8_t*>(nodes + node);
+    const ulonglong2 w0 = __ldg(reinterpret_cast<const ulonglong2*>(node_bytes));
+    const uint8_t* col_ptr = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(w0.x));
+    const uint32_t col_stride = static_cast<uint32_t>(w0.y);
+    const uint32_t col_meta = static_cast<uint32_t>(w0.y >> 32);
+    const uint32_t bit_type = col_meta & 0xffu;
+    // Issue the column data load before w1/w2 so DRAM latency overlaps with node metadata loads.
     uint32_t bin = 0;
-    if (USE_PACKED) {
-      const uint8_t* base = cuda_packed_column_ptr[column];
-      const uint8_t packed_bit_type = cuda_packed_column_bit_type[column];
-      if (packed_bit_type == 4) {
-        const size_t byte_index = static_cast<size_t>(data_index) * static_cast<size_t>(cuda_packed_column_stride[column]);
-        bin = static_cast<uint32_t>((base[byte_index] >> cuda_packed_column_shift[column]) & 0xf);
-      } else if (packed_bit_type == kStrided8ColumnBitType) {
-        bin = static_cast<uint32_t>(base[static_cast<size_t>(data_index) *
-                                         static_cast<size_t>(cuda_packed_column_stride[column])]);
-      } else if (packed_bit_type == kNibbleColumnBitType) {
-        bin = static_cast<uint32_t>((base[data_index >> 1] >> ((data_index & 1) << 2)) & 0xf);
-      } else if (packed_bit_type == 8) {
-        bin = static_cast<uint32_t>(base[data_index]);
-      } else if (packed_bit_type == 16) {
-        bin = static_cast<uint32_t>((reinterpret_cast<const uint16_t*>(base))[data_index]);
-      } else {
-        bin = static_cast<uint32_t>((reinterpret_cast<const uint32_t*>(base))[data_index]);
-      }
+    if (bit_type == 8u) {
+      bin = static_cast<uint32_t>(__ldg(col_ptr + data_index));
+    } else if (bit_type == kNibbleColumnBitType) {
+      const uint8_t packed = __ldg(col_ptr + (data_index >> 1));
+      bin = static_cast<uint32_t>((packed >> ((data_index & 1) << 2)) & 0xfu);
+    } else if (USE_INDICES && bit_type == 4u) {
+      const uint32_t col_shift = (col_meta >> 8) & 0xffu;
+      const size_t byte_index = static_cast<size_t>(data_index) * static_cast<size_t>(col_stride);
+      bin = static_cast<uint32_t>((__ldg(col_ptr + byte_index) >> col_shift) & 0xfu);
+    } else if (USE_INDICES && bit_type == kStrided8ColumnBitType) {
+      const size_t byte_index = static_cast<size_t>(data_index) * static_cast<size_t>(col_stride);
+      bin = static_cast<uint32_t>(__ldg(col_ptr + byte_index));
+    } else if (bit_type == 16u) {
+      bin = static_cast<uint32_t>(__ldg(reinterpret_cast<const uint16_t*>(col_ptr) + data_index));
     } else {
-      const uint8_t column_bit_type = cuda_column_bit_type[column];
-      const uint8_t* column_data = cuda_data_by_column[column];
-      if (column_bit_type == 8) {
-        bin = static_cast<uint32_t>(column_data[data_index]);
-      } else if (column_bit_type == kNibbleColumnBitType) {
-        bin = static_cast<uint32_t>((column_data[data_index >> 1] >> ((data_index & 1) << 2)) & 0xf);
-      } else if (column_bit_type == 16) {
-        bin = static_cast<uint32_t>((reinterpret_cast<const uint16_t*>(column_data))[data_index]);
-      } else if (column_bit_type == 32) {
-        bin = static_cast<uint32_t>((reinterpret_cast<const uint32_t*>(column_data))[data_index]);
-      }
+      bin = __ldg(reinterpret_cast<const uint32_t*>(col_ptr) + data_index);
     }
-    const uint32_t min_bin = static_cast<uint32_t>(w0.y);
-    const uint32_t max_bin = static_cast<uint32_t>(w0.z);
-    bin = (bin >= min_bin && bin <= max_bin) ? bin + static_cast<uint32_t>(w0.w) : static_cast<uint32_t>(w1.x);
-    const uint32_t flags = static_cast<uint32_t>(w1.w);
+    const uint4 w1 = __ldg(reinterpret_cast<const uint4*>(node_bytes + 16));
+    const uint4 w2 = __ldg(reinterpret_cast<const uint4*>(node_bytes + 32));
+    const uint32_t min_bin = w1.x;
+    const uint32_t max_bin = w1.y;
+    bin = (bin >= min_bin && bin <= max_bin) ? (bin + w1.z) : w1.w;
+    const uint32_t flags = (col_meta >> 16) & 0xffu;
     bool go_left;
-    if ((flags & kScoreNodeHasMissing) != 0 && bin == static_cast<uint32_t>(w1.y)) {
-      go_left = (flags & kScoreNodeDefaultLeft) != 0;
+    if constexpr (HAS_CAT) {
+      if ((flags & kScoreNodeIsCat) != 0u) {
+        if ((flags & kScoreNodeCatExternal) == 0u) {
+          if (bin < 64u) {
+            const uint32_t word = (bin < 32u) ? w2.x : w2.y;
+            go_left = ((word >> (bin & 31u)) & 1u) != 0u;
+          } else {
+            go_left = false;
+          }
+        } else {
+          const uint32_t word_idx = bin >> 5;
+          go_left = (word_idx < w2.y) &&
+                    (((__ldg(cat_bitsets + w2.x + word_idx) >> (bin & 31u)) & 1u) != 0u);
+        }
+      } else {
+        if ((flags & kScoreNodeHasMissing) != 0u && bin == w2.x) {
+          go_left = (flags & kScoreNodeDefaultLeft) != 0u;
+        } else {
+          go_left = bin <= w2.y;
+        }
+      }
     } else {
-      go_left = bin <= static_cast<uint32_t>(w1.z);
+      if ((flags & kScoreNodeHasMissing) != 0u && bin == w2.x) {
+        go_left = (flags & kScoreNodeDefaultLeft) != 0u;
+      } else {
+        go_left = bin <= w2.y;
+      }
     }
-    node = go_left ? w2.x : w2.y;
+    node = go_left ? static_cast<int>(w2.z) : static_cast<int>(w2.w);
   }
+  const int leaf = ~node;
   if (leaf_index_out != nullptr) {
-    leaf_index_out[data_index] = ~node;
+    leaf_index_out[data_index] = leaf;
     return;
   }
-  score[data_index] += cuda_leaf_value[~node];
+  if constexpr (!IS_VEC_LEAF) {
+    score[data_index] += __ldg(cuda_leaf_value + leaf);
+  } else {
+    const double* leaf_vec = cuda_leaf_values_vec + static_cast<size_t>(leaf) * leaf_value_dim;
+    for (int target = 0; target < leaf_value_dim; ++target) {
+      score[static_cast<size_t>(target) * score_plane_stride + data_index] += __ldg(leaf_vec + target);
+    }
+  }
 }
+
+void LaunchScoreNodeTableDispatch(
+    const bool use_indices,
+    const bool has_cat_node,
+    const bool is_vec_leaf,
+    const int num_blocks,
+    const int block_size,
+    const data_size_t num_data,
+    const data_size_t* used_data_indices,
+    const CUDAScoreNode* nodes,
+    const uint32_t* cat_bitsets,
+    const double* cuda_leaf_value,
+    const double* cuda_leaf_values_vec,
+    const int leaf_value_dim,
+    const data_size_t score_plane_stride,
+    double* score,
+    int* leaf_index_out) {
+  const int key = (use_indices ? 4 : 0) | (has_cat_node ? 2 : 0) | (is_vec_leaf ? 1 : 0);
+  switch (key) {
+    case 0:
+      AddPredictionToScoreNodeTableKernel<false, false, false><<<num_blocks, block_size>>>(
+          num_data, nullptr, nodes, cat_bitsets, cuda_leaf_value, cuda_leaf_values_vec,
+          leaf_value_dim, score_plane_stride, score, leaf_index_out);
+      break;
+    case 1:
+      AddPredictionToScoreNodeTableKernel<false, false, true><<<num_blocks, block_size>>>(
+          num_data, nullptr, nodes, cat_bitsets, cuda_leaf_value, cuda_leaf_values_vec,
+          leaf_value_dim, score_plane_stride, score, leaf_index_out);
+      break;
+    case 2:
+      AddPredictionToScoreNodeTableKernel<false, true, false><<<num_blocks, block_size>>>(
+          num_data, nullptr, nodes, cat_bitsets, cuda_leaf_value, cuda_leaf_values_vec,
+          leaf_value_dim, score_plane_stride, score, leaf_index_out);
+      break;
+    case 3:
+      AddPredictionToScoreNodeTableKernel<false, true, true><<<num_blocks, block_size>>>(
+          num_data, nullptr, nodes, cat_bitsets, cuda_leaf_value, cuda_leaf_values_vec,
+          leaf_value_dim, score_plane_stride, score, leaf_index_out);
+      break;
+    case 4:
+      AddPredictionToScoreNodeTableKernel<true, false, false><<<num_blocks, block_size>>>(
+          num_data, used_data_indices, nodes, cat_bitsets, cuda_leaf_value, cuda_leaf_values_vec,
+          leaf_value_dim, score_plane_stride, score, leaf_index_out);
+      break;
+    case 5:
+      AddPredictionToScoreNodeTableKernel<true, false, true><<<num_blocks, block_size>>>(
+          num_data, used_data_indices, nodes, cat_bitsets, cuda_leaf_value, cuda_leaf_values_vec,
+          leaf_value_dim, score_plane_stride, score, leaf_index_out);
+      break;
+    case 6:
+      AddPredictionToScoreNodeTableKernel<true, true, false><<<num_blocks, block_size>>>(
+          num_data, used_data_indices, nodes, cat_bitsets, cuda_leaf_value, cuda_leaf_values_vec,
+          leaf_value_dim, score_plane_stride, score, leaf_index_out);
+      break;
+    default:
+      AddPredictionToScoreNodeTableKernel<true, true, true><<<num_blocks, block_size>>>(
+          num_data, used_data_indices, nodes, cat_bitsets, cuda_leaf_value, cuda_leaf_values_vec,
+          leaf_value_dim, score_plane_stride, score, leaf_index_out);
+      break;
+  }
+}
+
+struct ScopedCUDADeviceGuard {
+  int prev_device = -1;
+  bool switched = false;
+  explicit ScopedCUDADeviceGuard(const int target_device) {
+    if (target_device >= 0) {
+      CUDASUCCESS_OR_FATAL(cudaGetDevice(&prev_device));
+      if (prev_device != target_device) {
+        SetCUDADevice(target_device, __FILE__, __LINE__);
+        switched = true;
+      }
+    }
+  }
+  ~ScopedCUDADeviceGuard() {
+    if (switched) {
+      (void)cudaSetDevice(prev_device);
+    }
+  }
+};
 
 template <bool USE_INDICES>
 __global__ void AddConstantLeafToScoreKernel(const data_size_t num_data, const data_size_t* cuda_used_indices,
@@ -1114,14 +1238,16 @@ void CUDATree::LaunchAddPredictionToScoreKernel(
   data_size_t num_data,
   double* score,
   int* leaf_index_out) const {
+  if (num_data <= 0) {
+    return;
+  }
   if (num_leaves_ <= 1 && !is_linear_ && leaf_index_out == nullptr) {
     // A stump has no internal node: the traversal below would read split_feature_inner[0] of an empty tree (a null
     // device pointer). Every row gets the leaf value, as Tree::AddPredictionToScore does on the host. GBDT scores
     // stumps this way when it rebuilds a score from the model (ResetTrainingData, a new validation set).
-    const int num_blocks = (num_data + num_threads_per_block_add_prediction_to_score_ - 1) /
-                           num_threads_per_block_add_prediction_to_score_;
+    const int num_blocks = CUDABlockCount(num_data, num_threads_per_block_add_prediction_to_score_);
     const int dim = std::max(leaf_value_dim_, 1);
-    for (int target = 0; target < dim && num_data > 0; ++target) {
+    for (int target = 0; target < dim; ++target) {
       const double value = leaf_value_dim_ > 1 ? leaf_values_vec_[target] : leaf_value_[0];
       if (value == 0.0) {
         continue;
@@ -1146,121 +1272,233 @@ void CUDATree::LaunchAddPredictionToScoreKernel(
   // gather. Every other caller scores against a plain per-column view.
   const bool packed_serves_oob =
     cuda_column_data->packed_column_view_active() && used_data_indices != nullptr;
+  if (!packed_serves_oob) {
+    // This kernel may traverse ANY tree, including one grown many iterations ago
+    // (DART re-scores dropped trees). Under feature_fraction the tree learner
+    // publishes a per-tree compact column view: columns the current tree did not
+    // sample are null, and the sampled ones point into a scratch buffer the next
+    // tree overwrites. Traversing an older tree against that view dereferences a
+    // null column ("an illegal memory access was encountered") or, when the
+    // pointer happens to be live, silently reads another tree's bins. Put the
+    // original per-column table back; the learner reinstalls its view per tree.
+    // A tree still holding live device arrays is the one being grown right now,
+    // so the view in force is the one it was grown under and serves it as-is.
+    const bool host_structure_authoritative = cuda_split_feature_inner_.Size() == 0;
+    bool view_serves_this_tree = cuda_column_data->original_column_view_active() ||
+                                 (!cuda_column_data->packed_column_view_active() &&
+                                  !host_structure_authoritative);
+    if (!view_serves_this_tree && host_structure_authoritative &&
+        !cuda_column_data->packed_column_view_active() &&
+        static_cast<int>(split_feature_inner_.size()) >= num_leaves_ - 1) {
+      view_serves_this_tree = true;
+      for (int node = 0; node < num_leaves_ - 1; ++node) {
+        if (!cuda_column_data->ColumnAvailableInCurrentView(
+                cuda_column_data->feature_to_column(split_feature_inner_[node]))) {
+          view_serves_this_tree = false;
+          break;
+        }
+      }
+    }
+    if (!view_serves_this_tree) {
+      if (!cuda_column_data->has_original_column_view()) {
+        // Reaching here means an OLDER tree — DART re-scoring a dropped tree
+        // whose sampled columns are no longer materialized (the freshly trained
+        // tree's out-of-bag pass is served by the packed branch above).
+        Log::Fatal("Scoring a previously trained tree on CUDA needs the full "
+                   "per-column data, which was skipped because it would not fit "
+                   "in GPU memory. This configuration (e.g. DART on a very wide "
+                   "dataset) needs fewer features or device_type=cpu.");
+      }
+      const_cast<CUDAColumnData*>(cuda_column_data)->RestoreOriginalColumnView();
+    }
+  }
+  const int num_blocks = CUDABlockCount(num_data, num_threads_per_block_add_prediction_to_score_);
+  // ToHost() frees the per-tree GPU tree-structure arrays to bound device memory
+  // across many boosting rounds, keeping only cuda_leaf_value_ (and cuda_leaf_values_vec_).
+  // Stumps (num_leaves_ <= 1) have no internal nodes and never enter the traversal.
+  const bool restore_tree_structure =
+    num_leaves_ > 1 && cuda_split_feature_inner_.Size() == 0;
+  // cuda_plan key oob_node_table: unified steady-state zero-alloc node-table path for numerical,
+  // categorical, scalar, and vector-leaf trees whose structure lives on host (validation sets,
+  // bagging OOB, DART re-scoring, linear-tree leaf routing). Pre-resolves device column pointers
+  // and metadata directly into a persistent 4-slot pinned staging ring + reusable device scratch
+  // with a single async H2D copy (zero per-tree allocations or stream syncs once warmed).
+  if (restore_tree_structure && FalcataPlan::Get().oob_node_table) {
+    const int num_nodes = num_leaves_ - 1;
+    const size_t num_nodes_u = static_cast<size_t>(num_nodes);
+    const bool is_vec_leaf = (leaf_index_out == nullptr && leaf_value_dim_ > 1);
+    bool can_use_node_table =
+        split_feature_inner_.size() >= num_nodes_u &&
+        left_child_.size() >= num_nodes_u &&
+        right_child_.size() >= num_nodes_u &&
+        threshold_in_bin_.size() >= num_nodes_u &&
+        decision_type_.size() >= num_nodes_u;
+    if (can_use_node_table && leaf_index_out == nullptr) {
+      if (is_vec_leaf) {
+        can_use_node_table =
+            cuda_leaf_values_vec_.Size() >= static_cast<size_t>(num_leaves_) * static_cast<size_t>(leaf_value_dim_);
+      } else {
+        can_use_node_table = cuda_leaf_value_.Size() >= static_cast<size_t>(num_leaves_);
+      }
+    }
+    size_t ext_cat_words = 0;
+    bool has_cat_node = false;
+    if (can_use_node_table && num_cat_ > 0) {
+      for (int node = 0; node < num_nodes; ++node) {
+        if ((decision_type_[node] & kCategoricalMask) > 0) {
+          has_cat_node = true;
+          const int cat_idx = static_cast<int>(threshold_in_bin_[node]);
+          if (cat_idx < 0 || cat_idx + 1 >= static_cast<int>(cat_boundaries_inner_.size())) {
+            can_use_node_table = false;
+            break;
+          }
+          const int start = cat_boundaries_inner_[cat_idx];
+          const int end = cat_boundaries_inner_[cat_idx + 1];
+          if (start < 0 || end < start || static_cast<size_t>(end) > cat_threshold_inner_.size()) {
+            can_use_node_table = false;
+            break;
+          }
+          const size_t len = static_cast<size_t>(end - start);
+          if (len > 2) {
+            if (len > std::numeric_limits<uint32_t>::max() ||
+                ext_cat_words > std::numeric_limits<uint32_t>::max() - len) {
+              can_use_node_table = false;
+              break;
+            }
+            ext_cat_words += len;
+          }
+        }
+      }
+    }
+    if (can_use_node_table) {
+      const size_t nodes_bytes = num_nodes_u * sizeof(CUDAScoreNode);
+      const size_t total_bytes = nodes_bytes + ext_cat_words * sizeof(uint32_t);
+      CUDAColumnData::ScoreNodeStaging* staging = cuda_column_data->score_node_staging();
+      std::lock_guard<std::mutex> lock(staging->mutex);
+      ScopedCUDADeviceGuard device_guard(cuda_column_data->gpu_device_id());
+      int slot_idx = 0;
+      bool slot_pinned = false;
+      uint8_t* host_buf = staging->AcquireHostSlot(total_bytes, cuda_column_data->gpu_device_id(),
+                                                   &slot_idx, &slot_pinned);
+      CUDAScoreNode* host_nodes = reinterpret_cast<CUDAScoreNode*>(host_buf);
+      uint32_t* host_cat_words =
+          ext_cat_words > 0 ? reinterpret_cast<uint32_t*>(host_buf + nodes_bytes) : nullptr;
+      size_t cat_word_cursor = 0;
+      const int num_columns = cuda_column_data->num_columns();
+      bool build_ok = true;
+      for (int node = 0; node < num_nodes; ++node) {
+        const int8_t decision_type = decision_type_[node];
+        const bool is_cat = (decision_type & kCategoricalMask) > 0;
+        if (is_cat && !has_cat_node) {
+          build_ok = false;
+          break;
+        }
+        const int feature = split_feature_inner_[node];
+        if (feature < 0) {
+          build_ok = false;
+          break;
+        }
+        const int column = cuda_column_data->feature_to_column(feature);
+        if (column < 0 || column >= num_columns) {
+          build_ok = false;
+          break;
+        }
+        const uint8_t* col_ptr = nullptr;
+        uint8_t bit_type = 0;
+        uint32_t stride = 0;
+        uint8_t shift = 0;
+        if (packed_serves_oob) {
+          col_ptr = cuda_column_data->packed_column_data(column);
+          bit_type = cuda_column_data->packed_column_bit_type(column);
+          const int raw_stride = cuda_column_data->packed_column_stride(column);
+          shift = cuda_column_data->packed_column_shift(column);
+          if (col_ptr == nullptr || raw_stride < 0 ||
+              (bit_type != 4 && bit_type != kNibbleColumnBitType && bit_type != kStrided8ColumnBitType &&
+               bit_type != 8 && bit_type != 16 && bit_type != 32) ||
+              (bit_type == 4 && shift >= 8)) {
+            build_ok = false;
+            break;
+          }
+          stride = static_cast<uint32_t>(raw_stride);
+        } else {
+          col_ptr = cuda_column_data->GetColumnData(column);
+          bit_type = cuda_column_data->column_bit_type(column);
+          if (col_ptr == nullptr ||
+              (bit_type != 8 && bit_type != kNibbleColumnBitType && bit_type != 16 && bit_type != 32)) {
+            build_ok = false;
+            break;
+          }
+        }
+        const uint32_t min_bin = cuda_column_data->feature_min_bin(feature);
+        const uint32_t max_bin = cuda_column_data->feature_max_bin(feature);
+        const uint32_t offset = cuda_column_data->feature_offset(feature);
+        uint32_t flags = 0;
+        uint32_t param0 = 0;
+        uint32_t param1 = 0;
+        if (is_cat) {
+          flags = kScoreNodeIsCat;
+          const int cat_idx = static_cast<int>(threshold_in_bin_[node]);
+          const int start = cat_boundaries_inner_[cat_idx];
+          const int end = cat_boundaries_inner_[cat_idx + 1];
+          const int len = end - start;
+          if (len == 1) {
+            param0 = cat_threshold_inner_[start];
+            param1 = 0u;
+          } else if (len == 2) {
+            param0 = cat_threshold_inner_[start];
+            param1 = cat_threshold_inner_[start + 1];
+          } else if (len > 2) {
+            flags |= kScoreNodeCatExternal;
+            param0 = static_cast<uint32_t>(cat_word_cursor);
+            param1 = static_cast<uint32_t>(len);
+            std::memcpy(host_cat_words + cat_word_cursor, cat_threshold_inner_.data() + start,
+                        static_cast<size_t>(len) * sizeof(uint32_t));
+            cat_word_cursor += static_cast<size_t>(len);
+          }
+        } else {
+          const int8_t missing_type = (decision_type >> 2) & 3;
+          param0 = missing_type == 1 ? cuda_column_data->feature_default_bin(feature)
+                                     : (missing_type == 2 ? (max_bin - min_bin + offset) : 0u);
+          param1 = threshold_in_bin_[node];
+          flags = ((missing_type == 1 || missing_type == 2) ? kScoreNodeHasMissing : 0u) |
+                  ((decision_type & kDefaultLeftMask) > 0 ? kScoreNodeDefaultLeft : 0u);
+        }
+        const uint32_t col_meta = static_cast<uint32_t>(bit_type) |
+                                  (static_cast<uint32_t>(shift) << 8) |
+                                  (flags << 16);
+        CUDAScoreNode& rec = host_nodes[node];
+        rec.col_ptr_addr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(col_ptr));
+        rec.stride_and_meta = static_cast<uint64_t>(stride) | (static_cast<uint64_t>(col_meta) << 32);
+        rec.min_bin = min_bin;
+        rec.max_bin = max_bin;
+        rec.delta = offset - min_bin;
+        rec.most_freq_bin = cuda_column_data->feature_most_freq_bin(feature);
+        rec.param0 = param0;
+        rec.param1 = param1;
+        rec.left_child = left_child_[node];
+        rec.right_child = right_child_[node];
+      }
+      if (build_ok) {
+        uint8_t* dev_buf = staging->UploadSlotToDevice(slot_idx, total_bytes, slot_pinned);
+        const CUDAScoreNode* dev_nodes = reinterpret_cast<const CUDAScoreNode*>(dev_buf);
+        const uint32_t* dev_cat_bitsets =
+            ext_cat_words > 0 ? reinterpret_cast<const uint32_t*>(dev_buf + nodes_bytes) : nullptr;
+        const double* leaf_val = leaf_index_out == nullptr && !is_vec_leaf ? cuda_leaf_value_.RawData() : nullptr;
+        const double* leaf_vec = is_vec_leaf ? cuda_leaf_values_vec_.RawData() : nullptr;
+        const data_size_t score_plane_stride = data->num_data();
+        constexpr int kNodeTableBlockSize = 256;
+        const int node_table_blocks = CUDABlockCount(num_data, kNodeTableBlockSize);
+        LaunchScoreNodeTableDispatch(
+            used_data_indices != nullptr, has_cat_node, is_vec_leaf,
+            node_table_blocks, kNodeTableBlockSize, num_data, used_data_indices, dev_nodes, dev_cat_bitsets,
+            leaf_val, leaf_vec, leaf_value_dim_, score_plane_stride, score, leaf_index_out);
+        CUDASUCCESS_OR_FATAL(cudaGetLastError());
+        return;
+      }
+    }
+  }
   if (packed_serves_oob) {
     const_cast<CUDAColumnData*>(cuda_column_data)->EnsurePackedViewOnDevice();
-  } else {
-  // This kernel may traverse ANY tree, including one grown many iterations ago
-  // (DART re-scores dropped trees). Under feature_fraction the tree learner
-  // publishes a per-tree compact column view: columns the current tree did not
-  // sample are null, and the sampled ones point into a scratch buffer the next
-  // tree overwrites. Traversing an older tree against that view dereferences a
-  // null column ("an illegal memory access was encountered") or, when the
-  // pointer happens to be live, silently reads another tree's bins. Put the
-  // original per-column table back; the learner reinstalls its view per tree.
-  // A tree still holding live device arrays is the one being grown right now,
-  // so the view in force is the one it was grown under and serves it as-is.
-  const bool host_structure_authoritative = cuda_split_feature_inner_.Size() == 0;
-  bool view_serves_this_tree = cuda_column_data->original_column_view_active() ||
-                               (!cuda_column_data->packed_column_view_active() &&
-                                !host_structure_authoritative);
-  if (!view_serves_this_tree && host_structure_authoritative &&
-      !cuda_column_data->packed_column_view_active() &&
-      static_cast<int>(split_feature_inner_.size()) >= num_leaves_ - 1) {
-    view_serves_this_tree = true;
-    for (int node = 0; node < num_leaves_ - 1; ++node) {
-      if (!cuda_column_data->ColumnAvailableInCurrentView(
-              cuda_column_data->feature_to_column(split_feature_inner_[node]))) {
-        view_serves_this_tree = false;
-        break;
-      }
-    }
-  }
-  if (!view_serves_this_tree) {
-    if (!cuda_column_data->has_original_column_view()) {
-      // Reaching here means an OLDER tree — DART re-scoring a dropped tree
-      // whose sampled columns are no longer materialized (the freshly trained
-      // tree's out-of-bag pass is served by the packed branch above).
-      Log::Fatal("Scoring a previously trained tree on CUDA needs the full "
-                 "per-column data, which was skipped because it would not fit "
-                 "in GPU memory. This configuration (e.g. DART on a very wide "
-                 "dataset) needs fewer features or device_type=cpu.");
-    }
-    const_cast<CUDAColumnData*>(cuda_column_data)->RestoreOriginalColumnView();
-  }
-  }
-  const int num_blocks = (num_data + num_threads_per_block_add_prediction_to_score_ - 1) / num_threads_per_block_add_prediction_to_score_;
-  // ToHost() frees the per-tree GPU tree-structure arrays to bound device memory
-  // across many boosting rounds, keeping only cuda_leaf_value_. This kernel,
-  // however, traverses the *whole* tree (split_feature_inner / children /
-  // thresholds / decision_type), so when it runs post-ToHost -- which happens in
-  // GBDT::UpdateScore's out-of-bag pass under bagging -- those arrays are empty
-  // and the kernel dereferences freed/null device pointers, crashing with
-  // "an illegal memory access was encountered". Re-upload the structure from the
-  // (still-populated, shrunk-to-n_internal) host arrays for the duration of this
-  // launch, then free it again so the memory optimization is preserved. Stumps
-  // (num_leaves_ <= 1) have no internal nodes and never enter the traversal.
-  bool restore_tree_structure =
-    num_leaves_ > 1 && cuda_split_feature_inner_.Size() == 0;
-  // cuda_plan key oob_node_table: a scalar numerical tree whose structure lives on the host only (the out-of-bag pass
-  // under bagging, DART re-scoring) is traversed from one packed node table instead of the five re-uploaded arrays
-  std::vector<CUDAScoreNode> host_score_nodes;
-  if (restore_tree_structure && FalcataPlan::Get().oob_node_table && num_cat_ == 0 &&
-      leaf_value_dim_ <= 1 && static_cast<int>(split_feature_inner_.size()) >= num_leaves_ - 1) {
-    const int num_nodes = num_leaves_ - 1;
-    host_score_nodes.resize(static_cast<size_t>(num_nodes));
-    for (int node = 0; node < num_nodes; ++node) {
-      const int8_t decision_type = decision_type_[node];
-      if ((decision_type & kCategoricalMask) > 0) {
-        host_score_nodes.clear();
-        break;
-      }
-      const int feature = split_feature_inner_[node];
-      const uint32_t min_bin = cuda_column_data->feature_min_bin(feature);
-      const uint32_t max_bin = cuda_column_data->feature_max_bin(feature);
-      const uint32_t offset = cuda_column_data->feature_offset(feature);
-      const int8_t missing_type = (decision_type >> 2) & 3;
-      CUDAScoreNode& rec = host_score_nodes[node];
-      rec.column = cuda_column_data->feature_to_column(feature);
-      rec.min_bin = min_bin;
-      rec.max_bin = max_bin;
-      rec.delta = offset - min_bin;
-      rec.most_freq_bin = cuda_column_data->feature_most_freq_bin(feature);
-      rec.missing_bin = missing_type == 1 ? cuda_column_data->feature_default_bin(feature) :
-                        (missing_type == 2 ? max_bin - min_bin + offset : 0u);
-      rec.threshold = threshold_in_bin_[node];
-      rec.flags = ((missing_type == 1 || missing_type == 2) ? kScoreNodeHasMissing : 0u) |
-                  ((decision_type & kDefaultLeftMask) > 0 ? kScoreNodeDefaultLeft : 0u);
-      rec.left_child = left_child_[node];
-      rec.right_child = right_child_[node];
-      rec.pad0 = 0;
-      rec.pad1 = 0;
-    }
-  }
-  if (!host_score_nodes.empty()) {
-    CUDAVector<uint8_t>* scratch = cuda_column_data->score_node_scratch();
-    const size_t table_bytes = host_score_nodes.size() * sizeof(CUDAScoreNode);
-    if (scratch->Size() < table_bytes) {
-      scratch->Resize(table_bytes);
-    }
-    CopyFromHostToCUDADevice<uint8_t>(scratch->RawData(), reinterpret_cast<const uint8_t*>(host_score_nodes.data()),
-                                      table_bytes, __FILE__, __LINE__);
-    const CUDAScoreNode* nodes = reinterpret_cast<const CUDAScoreNode*>(scratch->RawData());
-    if (packed_serves_oob) {
-      AddPredictionToScoreNodeTableKernel<true, true><<<num_blocks, num_threads_per_block_add_prediction_to_score_>>>(
-        num_data, nullptr, nullptr, cuda_column_data->cuda_packed_column_ptr(),
-        cuda_column_data->cuda_packed_column_stride(), cuda_column_data->cuda_packed_column_shift(),
-        cuda_column_data->cuda_packed_column_bit_type(), used_data_indices, nodes, cuda_leaf_value_.RawData(), score, leaf_index_out);
-    } else if (used_data_indices == nullptr) {
-      AddPredictionToScoreNodeTableKernel<false, false><<<num_blocks, num_threads_per_block_add_prediction_to_score_>>>(
-        num_data, cuda_column_data->cuda_data_by_column(), cuda_column_data->cuda_column_bit_type(), nullptr, nullptr,
-        nullptr, nullptr, nullptr, nodes, cuda_leaf_value_.RawData(), score, leaf_index_out);
-    } else {
-      AddPredictionToScoreNodeTableKernel<true, false><<<num_blocks, num_threads_per_block_add_prediction_to_score_>>>(
-        num_data, cuda_column_data->cuda_data_by_column(), cuda_column_data->cuda_column_bit_type(), nullptr, nullptr,
-        nullptr, nullptr, used_data_indices, nodes, cuda_leaf_value_.RawData(), score, leaf_index_out);
-    }
-    CUDASUCCESS_OR_FATAL(cudaGetLastError());
-    return;
   }
   // Same treatment for the categorical arrays, on their own trigger: the
   // selective flow builds trees on host and leaves the device copies empty,

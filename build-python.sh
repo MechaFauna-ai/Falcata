@@ -238,22 +238,6 @@ create_isolated_source_dir() {
     # small and avoid redistributing code with licenses incompatible with
     # LightGBM's license
 
-    ######################
-    # fast_double_parser #
-    ######################
-    mkdir -p ./falcata-python/external_libs/fast_double_parser
-    cp \
-        external_libs/fast_double_parser/CMakeLists.txt \
-        ./falcata-python/external_libs/fast_double_parser/CMakeLists.txt
-    cp \
-        external_libs/fast_double_parser/LICENSE* \
-        ./falcata-python/external_libs/fast_double_parser/
-
-    mkdir -p ./falcata-python/external_libs/fast_double_parser/include/
-    cp \
-        external_libs/fast_double_parser/include/fast_double_parser.h \
-        ./falcata-python/external_libs/fast_double_parser/include/
-
     ########
     # nccl #
     ########
@@ -261,56 +245,6 @@ create_isolated_source_dir() {
     cp \
         external_libs/nccl/* \
         ./falcata-python/external_libs/nccl/
-
-    #######
-    # fmt #
-    #######
-    mkdir -p ./falcata-python/external_libs/fmt
-    cp \
-        external_libs/fast_double_parser/CMakeLists.txt \
-        ./falcata-python/external_libs/fmt/CMakeLists.txt
-    cp \
-        external_libs/fmt/LICENSE* \
-        ./falcata-python/external_libs/fmt/
-
-    mkdir -p ./falcata-python/external_libs/fmt/include/fmt
-    cp \
-        external_libs/fmt/include/fmt/*.h \
-        ./falcata-python/external_libs/fmt/include/fmt/
-
-    #########
-    # Eigen #
-    #########
-    mkdir -p ./falcata-python/external_libs/eigen/Eigen
-    cp \
-        external_libs/eigen/CMakeLists.txt \
-        ./falcata-python/external_libs/eigen/CMakeLists.txt
-
-    modules="Cholesky Core Dense Eigenvalues Geometry Householder Jacobi LU QR SVD"
-    for eigen_module in ${modules}; do
-        cp \
-            "external_libs/eigen/Eigen/${eigen_module}" \
-            "./falcata-python/external_libs/eigen/Eigen/${eigen_module}"
-        if [ "${eigen_module}" != "Dense" ]; then
-            mkdir -p "./falcata-python/external_libs/eigen/Eigen/src/${eigen_module}/"
-            cp \
-                -R \
-                "external_libs/eigen/Eigen/src/${eigen_module}"/* \
-                "./falcata-python/external_libs/eigen/Eigen/src/${eigen_module}/"
-        fi
-    done
-
-    mkdir -p ./falcata-python/external_libs/eigen/Eigen/misc
-    cp \
-        -R \
-        external_libs/eigen/Eigen/src/misc \
-        ./falcata-python/external_libs/eigen/Eigen/src/misc/
-
-    mkdir -p ./falcata-python/external_libs/eigen/Eigen/plugins
-    cp \
-        -R \
-        external_libs/eigen/Eigen/src/plugins \
-        ./falcata-python/external_libs/eigen/Eigen/src/plugins/
 
     ###################
     # compute (Boost) #
