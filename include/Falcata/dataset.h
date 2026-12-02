@@ -646,12 +646,65 @@ class Dataset {
     return true;
   }
 
+  /*!
+   * \brief Reusable per-thread generation-counter scratch for sparse row pushes.
+   *        Eliminates per-row heap allocations and O(num_features) zero-fills by
+   *        advancing a 32-bit generation tag per row (O(1) reset, O(nnz) mark).
+   */
+  struct RowPushScratch {
+    std::vector<uint32_t> seen_gen;
+    uint32_t gen = 0u;
+
+    inline void Prepare(int num_features) {
+      if (static_cast<int>(seen_gen.size()) < num_features) {
+        seen_gen.assign(static_cast<size_t>(num_features), 0u);
+        gen = 1u;
+      } else {
+        ++gen;
+        if (gen == 0u) {
+          std::fill(seen_gen.begin(), seen_gen.end(), 0u);
+          gen = 1u;
+        }
+      }
+    }
+
+    inline void Mark(int feature_idx) {
+      seen_gen[static_cast<size_t>(feature_idx)] = gen;
+    }
+
+    inline bool IsMarked(int feature_idx) const {
+      return seen_gen[static_cast<size_t>(feature_idx)] == gen;
+    }
+  };
+
+  inline bool NeedPushZeros() const {
+    return !feature_need_push_zeros_.empty();
+  }
+
+  inline const std::vector<int>& feature_need_push_zeros() const {
+    return feature_need_push_zeros_;
+  }
+
   inline void FinishOneRow(int tid, data_size_t row_idx, const std::vector<bool>& is_feature_added) {
-    if (is_finish_load_) {
+    if (is_finish_load_ || feature_need_push_zeros_.empty()) {
       return;
     }
     for (auto fidx : feature_need_push_zeros_) {
       if (is_feature_added[fidx]) {
+        continue;
+      }
+      const int group = feature2group_[fidx];
+      const int sub_feature = feature2subfeature_[fidx];
+      feature_groups_[group]->PushData(tid, sub_feature, row_idx, 0.0f);
+    }
+  }
+
+  inline void FinishOneRow(int tid, data_size_t row_idx, const RowPushScratch& scratch) {
+    if (is_finish_load_ || feature_need_push_zeros_.empty()) {
+      return;
+    }
+    for (auto fidx : feature_need_push_zeros_) {
+      if (scratch.IsMarked(fidx)) {
         continue;
       }
       const int group = feature2group_[fidx];
@@ -840,29 +893,122 @@ class Dataset {
     if (is_finish_load_) {
       return;
     }
-    std::vector<bool> is_feature_added(num_features_, false);
-    for (auto& inner_data : feature_values) {
+    if (feature_need_push_zeros_.empty()) {
+      for (const auto& inner_data : feature_values) {
+        if (inner_data.first < 0 || inner_data.first >= num_total_features_) {
+          continue;
+        }
+        const int feature_idx = used_feature_map_[inner_data.first];
+        if (feature_idx >= 0) {
+          const int group = feature2group_[feature_idx];
+          const int sub_feature = feature2subfeature_[feature_idx];
+          feature_groups_[group]->PushData(tid, sub_feature, row_idx, inner_data.second);
+          if (has_raw_) {
+            const int feat_ind = numeric_feature_map_[feature_idx];
+            if (feat_ind >= 0) {
+              raw_data_[feat_ind][row_idx] = static_cast<float>(inner_data.second);
+            }
+          }
+        }
+      }
+      return;
+    }
+    RowPushScratch scratch;
+    PushOneRow(tid, row_idx, feature_values, &scratch);
+  }
+
+  inline void PushOneRow(int tid, data_size_t row_idx,
+                         const std::vector<std::pair<int, double>>& feature_values,
+                         RowPushScratch* scratch) {
+    if (is_finish_load_) {
+      return;
+    }
+    const bool need_zeros = !feature_need_push_zeros_.empty();
+    RowPushScratch local_scratch;
+    if (need_zeros) {
+      if (scratch == nullptr) {
+        scratch = &local_scratch;
+      }
+      scratch->Prepare(num_features_);
+    }
+    for (const auto& inner_data : feature_values) {
       // out-of-range columns are ignored (negative ones would index
       // used_feature_map_[-1])
       if (inner_data.first < 0 || inner_data.first >= num_total_features_) {
         continue;
       }
-      int feature_idx = used_feature_map_[inner_data.first];
+      const int feature_idx = used_feature_map_[inner_data.first];
       if (feature_idx >= 0) {
-        is_feature_added[feature_idx] = true;
+        if (need_zeros) {
+          scratch->Mark(feature_idx);
+        }
         const int group = feature2group_[feature_idx];
         const int sub_feature = feature2subfeature_[feature_idx];
         feature_groups_[group]->PushData(tid, sub_feature, row_idx, inner_data.second);
         if (has_raw_) {
-          int feat_ind = numeric_feature_map_[feature_idx];
+          const int feat_ind = numeric_feature_map_[feature_idx];
           if (feat_ind >= 0) {
             raw_data_[feat_ind][row_idx] = static_cast<float>(inner_data.second);
           }
         }
       }
     }
-    FinishOneRow(tid, row_idx, is_feature_added);
+    if (need_zeros) {
+      FinishOneRow(tid, row_idx, *scratch);
+    }
   }
+
+  template <typename DataT>
+  inline void PushOneRow(int tid, data_size_t row_idx,
+                         const int32_t* indices, const DataT* values, int64_t len,
+                         RowPushScratch* scratch) {
+    if (is_finish_load_) {
+      return;
+    }
+    const bool need_zeros = !feature_need_push_zeros_.empty();
+    RowPushScratch local_scratch;
+    if (need_zeros) {
+      if (scratch == nullptr) {
+        scratch = &local_scratch;
+      }
+      scratch->Prepare(num_features_);
+    }
+    for (int64_t k = 0; k < len; ++k) {
+      const int32_t col = indices[k];
+      if (col < 0 || col >= num_total_features_) {
+        continue;
+      }
+      const int feature_idx = used_feature_map_[col];
+      if (feature_idx >= 0) {
+        if (need_zeros) {
+          scratch->Mark(feature_idx);
+        }
+        const int group = feature2group_[feature_idx];
+        const int sub_feature = feature2subfeature_[feature_idx];
+        const double val = static_cast<double>(values[k]);
+        feature_groups_[group]->PushData(tid, sub_feature, row_idx, val);
+        if (has_raw_) {
+          const int feat_ind = numeric_feature_map_[feature_idx];
+          if (feat_ind >= 0) {
+            raw_data_[feat_ind][row_idx] = static_cast<float>(val);
+          }
+        }
+      }
+    }
+    if (need_zeros) {
+      FinishOneRow(tid, row_idx, *scratch);
+    }
+  }
+
+  /*!
+   * \brief Push a block of CSR rows directly from raw typed (indptr, indices, data)
+   *        pointers without per-row heap allocations, using precomputed ColumnPushHandle
+   *        tables and generation-counter zero-push tracking. Bit-identical to pushing
+   *        every row through PushOneRow.
+   */
+  template <typename IndPtrT, typename DataT>
+  void PushCSRRows(const IndPtrT* indptr, const int32_t* indices, const DataT* data,
+                   int32_t nrow, data_size_t start_row, int push_threads, int tid_offset = 0);
 
   inline void PushOneData(int tid, data_size_t row_idx, int group, int feature_idx, int sub_feature, double value) {
     feature_groups_[group]->PushData(tid, sub_feature, row_idx, value);
@@ -1286,6 +1432,17 @@ class Dataset {
     const int feature_group_index = Feature2Group(inner_feature_index);
     const int sub_feature_index = feature2subfeature_[inner_feature_index];
     return feature_groups_[feature_group_index]->feature_min_bin(sub_feature_index);
+  }
+
+  inline const void* GetDenseFeatureData(const int inner_feature_index,
+                                         uint8_t* bit_type,
+                                         uint32_t* min_bin,
+                                         uint32_t* max_bin,
+                                         uint32_t* most_freq_bin) const {
+    const int feature_group_index = Feature2Group(inner_feature_index);
+    const int sub_feature_index = feature2subfeature_[inner_feature_index];
+    return feature_groups_[feature_group_index]->GetDenseSubFeatureData(
+        sub_feature_index, bit_type, min_bin, max_bin, most_freq_bin);
   }
 
   #ifdef USE_CUDA

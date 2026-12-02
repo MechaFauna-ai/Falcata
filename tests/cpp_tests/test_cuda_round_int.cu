@@ -11,7 +11,7 @@
 #include <limits>
 #include <vector>
 
-#include "../../src/treelearner/cuda/cuda_best_split_finder_kernels.cuh"
+#include "../../src/treelearner/cuda/cuda_round_int.cuh"
 
 // The device count estimate round(hessian * cnt_factor) must agree with the CPU's Common::RoundInt (halves away from
 // zero, saturation beyond the int range, NaN to 0; https://github.com/MechaFauna-ai/Falcata/pull/322), also for

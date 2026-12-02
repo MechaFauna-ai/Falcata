@@ -31,8 +31,6 @@ def test_categorical_value_range(tmp_path):
             "-fsanitize=float-cast-overflow",
             "-fno-sanitize-recover=all",
             f"-I{root / 'include'}",
-            f"-I{root / 'external_libs/fast_double_parser/include'}",
-            f"-I{root / 'external_libs/fmt/include'}",
             str(root / "tests/train_regression/categorical_value_range.cpp"),
             str(library),
             f"-Wl,-rpath,{library.parent}",

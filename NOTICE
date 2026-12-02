@@ -35,6 +35,5 @@ Third-party components
 ----------------------
 
 This distribution bundles third-party libraries under external_libs/, each
-under its own license: Eigen (MPL2), fast_double_parser (Apache-2.0/BSL-1.0),
-fmt (MIT), and nanoarrow (Apache-2.0). Their license texts ship with their
-respective sources.
+under its own license: nanoarrow (Apache-2.0). Its license text ships with
+its sources.

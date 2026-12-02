@@ -5,6 +5,9 @@
  */
 #include <Falcata/dataset_loader.h>
 #include <Falcata/falcata_plan.h>
+#ifdef USE_CUDA
+#include <Falcata/cuda/vector_cudahost.h>
+#endif  // USE_CUDA
 
 #include <Falcata/network.h>
 #include <Falcata/utils/array_args.h>
@@ -14,17 +17,27 @@
 #include <Falcata/utils/openmp_wrapper.h>
 
 #include <algorithm>
+#include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <exception>
 #include <fstream>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
+
+#if !defined(_WIN32)
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 #include "init_score_layout.hpp"
 #include "parser.hpp"
@@ -32,6 +45,148 @@
 namespace Falcata {
 
 namespace {
+
+#if !defined(_WIN32)
+struct ScopedFd {
+  int fd = -1;
+  ScopedFd() = default;
+  explicit ScopedFd(int f) : fd(f) {}
+  ~ScopedFd() {
+    if (fd >= 0) {
+      ::close(fd);
+    }
+  }
+  ScopedFd(const ScopedFd&) = delete;
+  ScopedFd& operator=(const ScopedFd&) = delete;
+  bool valid() const { return fd >= 0; }
+};
+
+size_t PreadExact(int fd, void* dst, size_t bytes, size_t offset) {
+  char* out = static_cast<char*>(dst);
+  size_t total = 0;
+  while (total < bytes) {
+    if (offset > static_cast<size_t>(std::numeric_limits<off_t>::max()) ||
+        total > static_cast<size_t>(std::numeric_limits<off_t>::max()) - offset) {
+      break;
+    }
+    // Cap each pread to 1 GiB (Linux read/pread caps a single call at 0x7ffff000).
+    const size_t chunk = std::min<size_t>(bytes - total, size_t{1} << 30);
+    const ssize_t n = ::pread(fd, out + total, chunk, static_cast<off_t>(offset + total));
+    if (n > 0) {
+      total += static_cast<size_t>(n);
+    } else if (n == 0) {
+      break;
+    } else if (errno == EINTR) {
+      continue;
+    } else {
+      break;
+    }
+  }
+  return total;
+}
+#endif  // !defined(_WIN32)
+
+// Uninitialized growable byte buffer for staging binary reads without
+// zero-filling bytes that pread / VirtualFileReader::Read immediately overwrites.
+struct StagingByteBuffer {
+  std::unique_ptr<char[]> data;
+  size_t capacity = 0;
+
+  StagingByteBuffer() = default;
+  StagingByteBuffer(const StagingByteBuffer&) = delete;
+  StagingByteBuffer& operator=(const StagingByteBuffer&) = delete;
+  StagingByteBuffer(StagingByteBuffer&& other) noexcept
+      : data(std::move(other.data)), capacity(other.capacity) {
+    other.capacity = 0;
+  }
+  StagingByteBuffer& operator=(StagingByteBuffer&& other) noexcept {
+    if (this != &other) {
+      data = std::move(other.data);
+      capacity = other.capacity;
+      other.capacity = 0;
+    }
+    return *this;
+  }
+
+  char* EnsureCapacity(size_t need, size_t preserve_bytes = 0) {
+    if (need > capacity) {
+      size_t new_cap = need;
+      // Only use geometric growth when appending (preserving existing bytes)
+      // so single-item staging buffers never over-allocate by up to 2x.
+      if (preserve_bytes > 0 && capacity > 0) {
+        new_cap = capacity;
+        while (new_cap < need) {
+          if (new_cap > std::numeric_limits<size_t>::max() / 2) {
+            new_cap = need;
+            break;
+          }
+          new_cap *= 2;
+        }
+      }
+      std::unique_ptr<char[]> next(new char[new_cap]);
+      if (preserve_bytes > 0) {
+        std::memcpy(next.get(), data.get(), preserve_bytes);
+      }
+      data = std::move(next);
+      capacity = new_cap;
+    }
+    return data.get();
+  }
+};
+
+struct FeatureGroupSlice {
+  int group_idx;
+  size_t offset;
+  size_t size;
+};
+
+struct FeatureGroupChunk {
+  StagingByteBuffer buf;
+  std::vector<FeatureGroupSlice> slices;
+  size_t total_bytes = 0;
+};
+
+inline size_t AlignUp64(size_t n) {
+  constexpr size_t kAlign = 64;
+  if (n > std::numeric_limits<size_t>::max() - (kAlign - 1)) {
+    Log::Fatal("Binary dataset feature group staging offset overflow");
+  }
+  return (n + (kAlign - 1)) & ~(kAlign - 1);
+}
+
+// Race-free exception capture for OpenMP group-deserialization loops.
+// Unlike ThreadExceptionHelper (OMP_INIT_EX), this uses std::atomic for the
+// fast skip check, avoids per-thread Log::Warning spam, and deterministically
+// preserves the exception from the lowest group index (matching serial order).
+class ParallelErrorState {
+ public:
+  bool ShouldSkip(int idx) const {
+    return idx >= first_idx_.load(std::memory_order_relaxed);
+  }
+
+  void Capture(int idx, std::exception_ptr err) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (idx < first_idx_.load(std::memory_order_relaxed)) {
+      first_idx_.store(idx, std::memory_order_relaxed);
+      first_err_ = std::move(err);
+    }
+  }
+
+  // Must only be called on the main thread after the parallel region exits.
+  void RethrowIfAny() {
+    if (first_err_ != nullptr) {
+      std::exception_ptr err = std::move(first_err_);
+      first_err_ = nullptr;
+      std::rethrow_exception(err);
+    }
+  }
+
+ private:
+  std::atomic<int> first_idx_{std::numeric_limits<int>::max()};
+  std::mutex mutex_;
+  std::exception_ptr first_err_;
+};
+
 // max_bin_by_feature used to be checked with CHECK_*, whose message ("Check failed: (static_cast<size_t>(num_col)) ==
 // (config_.max_bin_by_feature.size()) at <file>") named neither the parameter's length nor the feature count
 void CheckMaxBinByFeature(const std::vector<int32_t>& max_bin_by_feature, int num_features) {
@@ -516,19 +671,77 @@ Dataset* DatasetLoader::LoadFromSerializedReference(const char* binary_data, siz
   dataset->num_data_ = num_data;  // update to the given num_data
   mem_ptr += size_of_header;
 
-  // read feature group definitions
-  for (int i = 0; i < dataset->num_groups_; ++i) {
-    // read feature size
+  // Pre-scan feature group byte spans sequentially so every section bounds
+  // check runs identically before allocating or deserializing groups in parallel.
+  const int num_groups = dataset->num_groups_;
+  std::vector<const char*> group_ptrs(static_cast<size_t>(num_groups));
+  std::vector<size_t> group_sizes(static_cast<size_t>(num_groups));
+  for (int i = 0; i < num_groups; ++i) {
     require(sizeof(size_t), "feature group size");
     size_t size_of_feature;
     std::memcpy(&size_of_feature, mem_ptr, sizeof(size_of_feature));
     mem_ptr += sizeof(size_t);
     require(size_of_feature, "feature group");
-    dataset->feature_groups_.emplace_back(
-        std::unique_ptr<FeatureGroup>(new FeatureGroup(mem_ptr, size_of_feature, num_data, i)));
-    dataset->feature_groups_.back()->CheckAgainstHeader(
-        i, dataset->group_feature_cnt_[i], dataset->group_bin_boundaries_[i + 1] - dataset->group_bin_boundaries_[i]);
+    group_ptrs[static_cast<size_t>(i)] = mem_ptr;
+    group_sizes[static_cast<size_t>(i)] = size_of_feature;
     mem_ptr += size_of_feature;
+  }
+
+  dataset->feature_groups_.resize(static_cast<size_t>(num_groups));
+  if (num_groups > 0) {
+    const int num_threads = OMP_NUM_THREADS();
+#ifdef USE_CUDA
+    const bool pin_host_bins =
+        (config_.device_type == std::string("cuda")) &&
+        (FLC_config_::current_device == lgbm_device_cuda) &&
+        FLC_config_::EffectivePinHostAllocs();
+#else
+    constexpr bool pin_host_bins = false;
+#endif  // USE_CUDA
+    constexpr uint64_t kMinParallelCells = 65536;
+    const uint64_t total_cells =
+        static_cast<uint64_t>(num_groups) * static_cast<uint64_t>(std::max<data_size_t>(num_data, 0));
+    const bool use_parallel =
+        (num_threads > 1) && (num_groups > 1) && !pin_host_bins && (total_cells >= kMinParallelCells);
+
+    auto build_group = [&](int i) {
+      std::unique_ptr<FeatureGroup> fg(new FeatureGroup(
+          group_ptrs[static_cast<size_t>(i)], group_sizes[static_cast<size_t>(i)], num_data, i));
+      fg->CheckAgainstHeader(
+          i, dataset->group_feature_cnt_[i],
+          dataset->group_bin_boundaries_[i + 1] - dataset->group_bin_boundaries_[i]);
+      fg->ReservePushThreads(num_threads);
+      dataset->feature_groups_[static_cast<size_t>(i)] = std::move(fg);
+    };
+
+    if (use_parallel) {
+      ParallelErrorState err_state;
+      #pragma omp parallel num_threads(num_threads)
+      {
+#ifdef USE_CUDA
+        FLC_config_::ScopedPinHostAllocs pin_guard(pin_host_bins);
+#endif  // USE_CUDA
+        #pragma omp for schedule(dynamic, 1)
+        for (int i = 0; i < num_groups; ++i) {
+          if (err_state.ShouldSkip(i)) {
+            continue;
+          }
+          try {
+            build_group(i);
+          } catch (...) {
+            err_state.Capture(i, std::current_exception());
+          }
+        }
+      }
+      err_state.RethrowIfAny();
+    } else {
+#ifdef USE_CUDA
+      FLC_config_::ScopedPinHostAllocs pin_guard(pin_host_bins);
+#endif  // USE_CUDA
+      for (int i = 0; i < num_groups; ++i) {
+        build_group(i);
+      }
+    }
   }
   dataset->feature_groups_.shrink_to_fit();
 
@@ -557,22 +770,66 @@ Dataset* DatasetLoader::LoadFromBinFile(const char* data_filename, const char* b
                                         int rank, int num_machines, int* num_global_data,
                                         std::vector<data_size_t>* used_data_indices) {
   auto dataset = std::unique_ptr<Dataset>(new Dataset());
-  auto reader = VirtualFileReader::Make(bin_filename);
   dataset->data_filename_ = data_filename;
-  if (!reader->Init()) {
-    Log::Fatal("Could not read binary data from %s", bin_filename);
-  }
-  // Section sizes come from the file: never allocate more than the file can
-  // hold, so a corrupt size fails cleanly instead of exhausting memory. The
-  // size is only known for local files; other readers keep the short-read
-  // checks below.
+
+  // On POSIX regular local files, use a single read-only fd + pread() so all
+  // OpenMP threads can read, deserialize, and validate feature groups directly
+  // into L2-hot per-thread buffers in parallel without a shared sequential
+  // reader bottleneck or cross-core staging traffic. Fall back to
+  // VirtualFileReader on non-regular files or Windows.
   size_t file_bytes_left = std::numeric_limits<size_t>::max();
+  std::unique_ptr<VirtualFileReader> reader;
+#if !defined(_WIN32)
+  size_t cur_off = 0;
+  ScopedFd local_fd;
   {
+#if defined(O_CLOEXEC)
+    const int open_flags = O_RDONLY | O_CLOEXEC;
+#else
+    const int open_flags = O_RDONLY;
+#endif
+    const int fd = ::open(bin_filename, open_flags);
+    if (fd >= 0) {
+      struct stat st;
+      if (::fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size >= 0) {
+        local_fd.fd = fd;
+        file_bytes_left = static_cast<size_t>(st.st_size);
+      } else {
+        ::close(fd);
+      }
+    }
+  }
+  if (!local_fd.valid()) {
+#endif  // !defined(_WIN32)
+    reader = VirtualFileReader::Make(bin_filename);
+    if (!reader->Init()) {
+      Log::Fatal("Could not read binary data from %s", bin_filename);
+    }
+#if defined(_WIN32)
+    // Section sizes come from the file: never allocate more than the file can
+    // hold, so a corrupt size fails cleanly instead of exhausting memory. The
+    // size is only known for local files; other readers keep the short-read
+    // checks below.
     std::ifstream probe(bin_filename, std::ios::binary | std::ios::ate);
     if (probe) {
       file_bytes_left = static_cast<size_t>(probe.tellg());
     }
+#endif  // defined(_WIN32)
+#if !defined(_WIN32)
   }
+#endif  // !defined(_WIN32)
+
+  auto read_seq = [&](void* dst, size_t bytes) -> size_t {
+#if !defined(_WIN32)
+    if (local_fd.valid()) {
+      const size_t n = PreadExact(local_fd.fd, dst, bytes, cur_off);
+      cur_off += n;
+      return n;
+    }
+#endif  // !defined(_WIN32)
+    return reader->Read(dst, bytes);
+  };
+
   auto consume = [&file_bytes_left, bin_filename](size_t bytes, const char* what) {
     if (bytes > file_bytes_left) {
       Log::Fatal("Binary file %s is truncated or corrupt: %s claims %zu bytes, %zu left",
@@ -583,73 +840,64 @@ Dataset* DatasetLoader::LoadFromBinFile(const char* data_filename, const char* b
     }
   };
 
-  // buffer to read binary file
-  size_t buffer_size = 16 * 1024 * 1024;
-  auto buffer = std::vector<char>(buffer_size);
+  // Staging buffer for binary file reads (grows on demand so small files avoid
+  // allocating/touching a multi-megabyte buffer).
+  StagingByteBuffer staging_buf;
 
   // check token
   size_t size_of_token = std::strlen(Dataset::binary_file_token);
-  size_t read_cnt = reader->Read(
-      buffer.data(),
-      VirtualFileWriter::AlignedSize(sizeof(char) * size_of_token));
+  const size_t aligned_token_size = VirtualFileWriter::AlignedSize(sizeof(char) * size_of_token);
+  char* buf_ptr = staging_buf.EnsureCapacity(std::max<size_t>(aligned_token_size, sizeof(size_t)));
+  size_t read_cnt = read_seq(buf_ptr, aligned_token_size);
   if (read_cnt < sizeof(char) * size_of_token) {
     Log::Fatal("Binary file error: token has the wrong size");
   }
-  if (std::string(buffer.data(), size_of_token) != std::string(Dataset::binary_file_token)) {
+  if (std::string(buf_ptr, size_of_token) != std::string(Dataset::binary_file_token)) {
     Log::Fatal("Input file is not Falcata binary file");
   }
   consume(read_cnt, "the token");
 
   // read size of header
-  read_cnt = reader->Read(buffer.data(), sizeof(size_t));
+  size_t size_of_head = 0;
+  read_cnt = read_seq(&size_of_head, sizeof(size_t));
 
   if (read_cnt != sizeof(size_t)) {
     Log::Fatal("Binary file error: header has the wrong size");
   }
   consume(sizeof(size_t), "the header size");
-
-  size_t size_of_head = *(reinterpret_cast<size_t*>(buffer.data()));
   consume(size_of_head, "the header");
 
-  // re-allocate space if not enough
-  if (size_of_head > buffer_size) {
-    buffer_size = size_of_head;
-    buffer.resize(buffer_size);
-  }
+  buf_ptr = staging_buf.EnsureCapacity(std::max<size_t>(1, size_of_head));
   // read header
-  read_cnt = reader->Read(buffer.data(), size_of_head);
-
-  if (read_cnt != size_of_head) {
-    Log::Fatal("Binary file error: header is incorrect");
+  if (size_of_head > 0) {
+    read_cnt = read_seq(buf_ptr, size_of_head);
+    if (read_cnt != size_of_head) {
+      Log::Fatal("Binary file error: header is incorrect");
+    }
   }
   // get header
-  const char* mem_ptr = buffer.data();
-  LoadHeaderFromMemory(dataset.get(), mem_ptr, size_of_head);
+  LoadHeaderFromMemory(dataset.get(), buf_ptr, size_of_head);
 
   // read size of meta data
-  read_cnt = reader->Read(buffer.data(), sizeof(size_t));
+  size_t size_of_metadata = 0;
+  read_cnt = read_seq(&size_of_metadata, sizeof(size_t));
 
   if (read_cnt != sizeof(size_t)) {
     Log::Fatal("Binary file error: meta data has the wrong size");
   }
   consume(sizeof(size_t), "the metadata size");
-
-  size_t size_of_metadata = *(reinterpret_cast<size_t*>(buffer.data()));
   consume(size_of_metadata, "the metadata");
 
-  // re-allocate space if not enough
-  if (size_of_metadata > buffer_size) {
-    buffer_size = size_of_metadata;
-    buffer.resize(buffer_size);
-  }
-  //  read meta data
-  read_cnt = reader->Read(buffer.data(), size_of_metadata);
-
-  if (read_cnt != size_of_metadata) {
-    Log::Fatal("Binary file error: meta data is incorrect");
+  buf_ptr = staging_buf.EnsureCapacity(std::max<size_t>(1, size_of_metadata));
+  // read meta data
+  if (size_of_metadata > 0) {
+    read_cnt = read_seq(buf_ptr, size_of_metadata);
+    if (read_cnt != size_of_metadata) {
+      Log::Fatal("Binary file error: meta data is incorrect");
+    }
   }
   // load meta data
-  dataset->metadata_.LoadFromMemory(buffer.data(), size_of_metadata);
+  dataset->metadata_.LoadFromMemory(buf_ptr, size_of_metadata);
   if (dataset->metadata_.label_size() != static_cast<size_t>(dataset->num_data_)) {
     Log::Fatal("Binary file %s is corrupt: the header has %d rows, the metadata %zu",
                bin_filename, dataset->num_data_, dataset->metadata_.label_size());
@@ -693,33 +941,230 @@ Dataset* DatasetLoader::LoadFromBinFile(const char* data_filename, const char* b
     dataset->num_data_ = static_cast<data_size_t>((*used_data_indices).size());
   }
   dataset->metadata_.PartitionLabel(*used_data_indices);
-  // read feature data
-  for (int i = 0; i < dataset->num_groups_; ++i) {
-    // read feature size
-    read_cnt = reader->Read(buffer.data(), sizeof(size_t));
-    if (read_cnt != sizeof(size_t)) {
-      Log::Fatal("Binary file error: feature %d has the wrong size", i);
-    }
-    consume(sizeof(size_t), "a feature group size");
-    size_t size_of_feature = *(reinterpret_cast<size_t*>(buffer.data()));
-    consume(size_of_feature, "a feature group");
-    // re-allocate space if not enough
-    if (size_of_feature > buffer_size) {
-      buffer_size = size_of_feature;
-      buffer.resize(buffer_size);
-    }
 
-    read_cnt = reader->Read(buffer.data(), size_of_feature);
-
-    if (read_cnt != size_of_feature) {
-      Log::Fatal("Binary file error: feature %d is incorrect, read count: %zu", i, read_cnt);
+  // Read, deserialize, validate (CheckLoadedBins / MaxStoredBin), and build
+  // sparse fast indices for feature groups in parallel across OpenMP threads.
+  const int num_groups = dataset->num_groups_;
+  dataset->feature_groups_.resize(static_cast<size_t>(num_groups));
+  if (num_groups > 0) {
+    const int num_threads = OMP_NUM_THREADS();
+#ifdef USE_CUDA
+    const bool pin_host_bins =
+        (config_.device_type == std::string("cuda")) &&
+        (FLC_config_::current_device == lgbm_device_cuda) &&
+        FLC_config_::EffectivePinHostAllocs();
+#else
+    constexpr bool pin_host_bins = false;
+#endif  // USE_CUDA
+    int max_group_features = 0;
+    for (int g = 0; g < num_groups; ++g) {
+      if (dataset->group_feature_cnt_[g] > max_group_features) {
+        max_group_features = dataset->group_feature_cnt_[g];
+      }
     }
-    dataset->feature_groups_.emplace_back(std::unique_ptr<FeatureGroup>(
-      new FeatureGroup(buffer.data(), size_of_feature,
-                       *num_global_data,
-                       *used_data_indices, i)));
-    dataset->feature_groups_.back()->CheckAgainstHeader(
-        i, dataset->group_feature_cnt_[i], dataset->group_bin_boundaries_[i + 1] - dataset->group_bin_boundaries_[i]);
+    // When there are fewer groups than threads and a multi-value group has more
+    // sub-features than there are groups (e.g., sparse EFB bundles), let
+    // FeatureGroup parallelize across sub-features with all threads instead of
+    // leaving most threads idle at the outer group level.
+    const bool prefer_inner_parallel = (num_groups < num_threads) && (max_group_features > num_groups);
+    const bool allow_parallel =
+        (num_threads > 1) && (num_groups > 1) && !pin_host_bins && !prefer_inner_parallel;
+    constexpr size_t kMinParallelBytes = 256 * 1024;  // avoid OpenMP overhead on tiny files
+
+    auto deserialize_group = [&](const char* data_ptr, size_t size_of_feature, int g) {
+      std::unique_ptr<FeatureGroup> fg(new FeatureGroup(
+          data_ptr, size_of_feature, *num_global_data, *used_data_indices, g));
+      fg->CheckAgainstHeader(
+          g,
+          dataset->group_feature_cnt_[g],
+          dataset->group_bin_boundaries_[g + 1] - dataset->group_bin_boundaries_[g]);
+      fg->ReservePushThreads(num_threads);
+      dataset->feature_groups_[static_cast<size_t>(g)] = std::move(fg);
+    };
+
+#if !defined(_WIN32)
+    if (local_fd.valid()) {
+      // Pre-scan group (offset, size) pairs sequentially via 8-byte preads so
+      // every size check runs identically before any parallel allocation/I/O.
+      std::vector<size_t> group_offsets(static_cast<size_t>(num_groups));
+      std::vector<size_t> group_sizes(static_cast<size_t>(num_groups));
+      size_t total_group_bytes = 0;
+      size_t max_group_size = 0;
+      for (int g = 0; g < num_groups; ++g) {
+        size_t size_of_feature = 0;
+        const size_t sz_read = PreadExact(local_fd.fd, &size_of_feature, sizeof(size_t), cur_off);
+        if (sz_read != sizeof(size_t)) {
+          Log::Fatal("Binary file error: feature %d has the wrong size", g);
+        }
+        consume(sizeof(size_t), "a feature group size");
+        consume(size_of_feature, "a feature group");
+        cur_off += sizeof(size_t);
+        group_offsets[static_cast<size_t>(g)] = cur_off;
+        group_sizes[static_cast<size_t>(g)] = size_of_feature;
+        if (size_of_feature > std::numeric_limits<size_t>::max() - cur_off) {
+          Log::Fatal("Binary file error: feature %d offset overflow", g);
+        }
+        cur_off += size_of_feature;
+        total_group_bytes += size_of_feature;
+        if (size_of_feature > max_group_size) {
+          max_group_size = size_of_feature;
+        }
+      }
+
+      // Bound aggregate per-thread staging RSS to ~128 MiB so very tall
+      // datasets (e.g., 200M rows = ~200 MiB/group) do not multiply transient
+      // staging memory by the thread count.
+      constexpr size_t kMaxParallelStagingBytes = 128 * 1024 * 1024;
+      int io_threads = num_threads;
+      if (max_group_size > 0) {
+        const size_t budget_threads = std::max<size_t>(1, kMaxParallelStagingBytes / max_group_size);
+        io_threads = static_cast<int>(std::min<size_t>(static_cast<size_t>(num_threads), budget_threads));
+      }
+
+      if (allow_parallel && io_threads > 1 && total_group_bytes >= kMinParallelBytes) {
+        ParallelErrorState err_state;
+        #pragma omp parallel num_threads(io_threads)
+        {
+#ifdef USE_CUDA
+          FLC_config_::ScopedPinHostAllocs pin_guard(pin_host_bins);
+#endif  // USE_CUDA
+          StagingByteBuffer thread_buf;
+          #pragma omp for schedule(static, 1)
+          for (int g = 0; g < num_groups; ++g) {
+            if (err_state.ShouldSkip(g)) {
+              continue;
+            }
+            try {
+              const size_t sz = group_sizes[static_cast<size_t>(g)];
+              char* dst = thread_buf.EnsureCapacity(std::max<size_t>(1, sz));
+              if (sz > 0) {
+                const size_t n = PreadExact(local_fd.fd, dst, sz, group_offsets[static_cast<size_t>(g)]);
+                if (n != sz) {
+                  Log::Fatal("Binary file error: feature %d is incorrect, read count: %zu", g, n);
+                }
+              }
+              deserialize_group(dst, sz, g);
+            } catch (...) {
+              err_state.Capture(g, std::current_exception());
+            }
+          }
+        }
+        err_state.RethrowIfAny();
+      } else {
+#ifdef USE_CUDA
+        FLC_config_::ScopedPinHostAllocs pin_guard(pin_host_bins);
+#endif  // USE_CUDA
+        constexpr size_t kStripeBytes = 2 * 1024 * 1024;
+        for (int g = 0; g < num_groups; ++g) {
+          const size_t sz = group_sizes[static_cast<size_t>(g)];
+          const size_t off = group_offsets[static_cast<size_t>(g)];
+          char* dst = staging_buf.EnsureCapacity(std::max<size_t>(1, sz));
+          if (sz > 0) {
+            if (!pin_host_bins && num_threads > 1 && sz >= 2 * kStripeBytes) {
+              const int num_stripes = static_cast<int>((sz + kStripeBytes - 1) / kStripeBytes);
+              const int io_threads = std::min(num_threads, num_stripes);
+              std::atomic<size_t> total_read(0);
+              #pragma omp parallel for num_threads(io_threads) schedule(static)
+              for (int s = 0; s < num_stripes; ++s) {
+                const size_t rel = static_cast<size_t>(s) * kStripeBytes;
+                const size_t len = std::min(kStripeBytes, sz - rel);
+                const size_t n = PreadExact(local_fd.fd, dst + rel, len, off + rel);
+                total_read.fetch_add(n, std::memory_order_relaxed);
+              }
+              const size_t n = total_read.load(std::memory_order_relaxed);
+              if (n != sz) {
+                Log::Fatal("Binary file error: feature %d is incorrect, read count: %zu", g, n);
+              }
+            } else {
+              const size_t n = PreadExact(local_fd.fd, dst, sz, off);
+              if (n != sz) {
+                Log::Fatal("Binary file error: feature %d is incorrect, read count: %zu", g, n);
+              }
+            }
+          }
+          deserialize_group(dst, sz, g);
+        }
+      }
+    } else {
+#else  // defined(_WIN32)
+    {
+#endif  // !defined(_WIN32)
+      // Fallback for non-regular files / Windows: chunked sequential reads from
+      // VirtualFileReader followed by parallel OpenMP deserialization per chunk.
+      constexpr size_t kChunkTargetBytes = 16 * 1024 * 1024;
+      constexpr size_t kChunkMaxGroups = 256;
+      FeatureGroupChunk chunk;
+      chunk.buf = std::move(staging_buf);
+      int next_group = 0;
+      while (next_group < num_groups) {
+        chunk.slices.clear();
+        chunk.total_bytes = 0;
+        size_t used = 0;
+        while (next_group < num_groups) {
+          if (!chunk.slices.empty() &&
+              (used >= kChunkTargetBytes || chunk.slices.size() >= kChunkMaxGroups)) {
+            break;
+          }
+          const int g = next_group;
+          size_t size_of_feature = 0;
+          const size_t sz_read = reader->Read(&size_of_feature, sizeof(size_t));
+          if (sz_read != sizeof(size_t)) {
+            Log::Fatal("Binary file error: feature %d has the wrong size", g);
+          }
+          consume(sizeof(size_t), "a feature group size");
+          consume(size_of_feature, "a feature group");
+
+          const size_t offset = AlignUp64(used);
+          if (size_of_feature > std::numeric_limits<size_t>::max() - offset) {
+            Log::Fatal("Binary file error: feature %d size overflow", g);
+          }
+          const size_t end = offset + size_of_feature;
+          char* dst = chunk.buf.EnsureCapacity(std::max<size_t>(1, end), used);
+          if (size_of_feature > 0) {
+            const size_t data_read = reader->Read(dst + offset, size_of_feature);
+            if (data_read != size_of_feature) {
+              Log::Fatal("Binary file error: feature %d is incorrect, read count: %zu", g, data_read);
+            }
+          }
+          chunk.slices.push_back(FeatureGroupSlice{g, offset, size_of_feature});
+          chunk.total_bytes += size_of_feature;
+          used = end;
+          ++next_group;
+        }
+
+        const int count = static_cast<int>(chunk.slices.size());
+        if (allow_parallel && count > 1 && chunk.total_bytes >= kMinParallelBytes) {
+          ParallelErrorState err_state;
+          #pragma omp parallel num_threads(num_threads)
+          {
+#ifdef USE_CUDA
+            FLC_config_::ScopedPinHostAllocs pin_guard(pin_host_bins);
+#endif  // USE_CUDA
+            #pragma omp for schedule(dynamic, 1)
+            for (int bi = 0; bi < count; ++bi) {
+              const FeatureGroupSlice& s = chunk.slices[static_cast<size_t>(bi)];
+              if (err_state.ShouldSkip(s.group_idx)) {
+                continue;
+              }
+              try {
+                deserialize_group(chunk.buf.data.get() + s.offset, s.size, s.group_idx);
+              } catch (...) {
+                err_state.Capture(s.group_idx, std::current_exception());
+              }
+            }
+          }
+          err_state.RethrowIfAny();
+        } else {
+#ifdef USE_CUDA
+          FLC_config_::ScopedPinHostAllocs pin_guard(pin_host_bins);
+#endif  // USE_CUDA
+          for (int bi = 0; bi < count; ++bi) {
+            const FeatureGroupSlice& s = chunk.slices[static_cast<size_t>(bi)];
+            deserialize_group(chunk.buf.data.get() + s.offset, s.size, s.group_idx);
+          }
+        }
+      }
+    }
   }
   dataset->feature_groups_.shrink_to_fit();
 
@@ -745,7 +1190,7 @@ Dataset* DatasetLoader::LoadFromBinFile(const char* data_filename, const char* b
     for (int block_start = 0; block_start < num_data; block_start += rows_per_block) {
       const int block_rows = std::min(rows_per_block, num_data - block_start);
       const size_t block_bytes = static_cast<size_t>(block_rows) * row_size;
-      read_cnt = reader->Read(block.data(), block_bytes);
+      read_cnt = read_seq(block.data(), block_bytes);
       if (read_cnt != block_bytes) {
         Log::Fatal("Binary file error: rows %d to %d of raw data are incorrect, read count: %zu",
                    block_start, block_start + block_rows - 1, read_cnt);
@@ -1401,22 +1846,130 @@ void DatasetLoader::ConstructBinMappersFromTextData(int rank, int num_machines,
                                                     const std::vector<std::string>& sample_data,
                                                     const Parser* parser, Dataset* dataset) {
   auto t1 = std::chrono::high_resolution_clock::now();
+  const int sample_size = static_cast<int>(sample_data.size());
   std::vector<std::vector<double>> sample_values;
   std::vector<std::vector<int>> sample_indices;
-  std::vector<std::pair<int, double>> oneline_features;
-  double label;
-  for (int i = 0; i < static_cast<int>(sample_data.size()); ++i) {
-    oneline_features.clear();
-    // parse features
-    parser->ParseOneLine(sample_data[i].c_str(), &oneline_features, &label);
-    for (std::pair<int, double>& inner_data : oneline_features) {
-      if (static_cast<size_t>(inner_data.first) >= sample_values.size()) {
-        sample_values.resize(inner_data.first + 1);
-        sample_indices.resize(inner_data.first + 1);
+  const int parse_threads = std::min<int>(OMP_NUM_THREADS(), std::max<int>(1, sample_size / 256));
+  if (parse_threads <= 1) {
+    std::vector<std::pair<int, double>> oneline_features;
+    double label = 0.0;
+    for (int i = 0; i < sample_size; ++i) {
+      oneline_features.clear();
+      // parse features
+      parser->ParseOneLine(sample_data[i].c_str(), &oneline_features, &label);
+      for (const std::pair<int, double>& inner_data : oneline_features) {
+        if (inner_data.first < 0) {
+          continue;
+        }
+        if (static_cast<size_t>(inner_data.first) >= sample_values.size()) {
+          sample_values.resize(static_cast<size_t>(inner_data.first) + 1);
+          sample_indices.resize(static_cast<size_t>(inner_data.first) + 1);
+        }
+        if (std::fabs(inner_data.second) > kZeroThreshold || std::isnan(inner_data.second)) {
+          sample_values[static_cast<size_t>(inner_data.first)].emplace_back(inner_data.second);
+          sample_indices[static_cast<size_t>(inner_data.first)].emplace_back(i);
+        }
       }
-      if (std::fabs(inner_data.second) > kZeroThreshold || std::isnan(inner_data.second)) {
-        sample_values[inner_data.first].emplace_back(inner_data.second);
-        sample_indices[inner_data.first].emplace_back(i);
+    }
+  } else {
+    // Parse contiguous sample chunks in parallel into flat per-chunk entry buffers,
+    // then scatter in chunk order to preserve the exact deterministic sample ordering.
+    // Iterate over chunk indices (not omp_get_thread_num()) so every chunk is processed
+    // even when OpenMP supplies a smaller team (OMP_THREAD_LIMIT, OMP_DYNAMIC, nested team).
+    struct SampleEntry {
+      int32_t col;
+      int32_t row;
+      double val;
+    };
+    const int chunk = (sample_size + parse_threads - 1) / parse_threads;
+    std::vector<std::vector<SampleEntry>> thread_entries(static_cast<size_t>(parse_threads));
+    std::vector<int> thread_max_cols(static_cast<size_t>(parse_threads), 0);
+
+    OMP_INIT_EX();
+    #pragma omp parallel for num_threads(parse_threads) schedule(static, 1)
+    for (int t = 0; t < parse_threads; ++t) {
+      OMP_LOOP_EX_BEGIN();
+      const int start = std::min(sample_size, t * chunk);
+      const int end = std::min(sample_size, start + chunk);
+      auto& entries = thread_entries[static_cast<size_t>(t)];
+      int local_max_cols = 0;
+      std::vector<std::pair<int, double>> oneline_features;
+      double label = 0.0;
+      for (int i = start; i < end; ++i) {
+        oneline_features.clear();
+        parser->ParseOneLine(sample_data[i].c_str(), &oneline_features, &label);
+        for (const std::pair<int, double>& inner_data : oneline_features) {
+          if (inner_data.first < 0) {
+            continue;
+          }
+          if (inner_data.first + 1 > local_max_cols) {
+            local_max_cols = inner_data.first + 1;
+          }
+          if (std::fabs(inner_data.second) > kZeroThreshold || std::isnan(inner_data.second)) {
+            entries.push_back({inner_data.first, i, inner_data.second});
+          }
+        }
+      }
+      thread_max_cols[static_cast<size_t>(t)] = local_max_cols;
+      OMP_LOOP_EX_END();
+    }
+    OMP_THROW_EX();
+
+    int total_cols = 0;
+    for (int t = 0; t < parse_threads; ++t) {
+      total_cols = std::max(total_cols, thread_max_cols[static_cast<size_t>(t)]);
+    }
+    sample_values.resize(static_cast<size_t>(total_cols));
+    sample_indices.resize(static_cast<size_t>(total_cols));
+    if (total_cols > 0) {
+      const int64_t count_table_elems = static_cast<int64_t>(parse_threads) * static_cast<int64_t>(total_cols);
+      if (count_table_elems <= 4LL * 1024 * 1024) {
+        std::vector<size_t> counts(static_cast<size_t>(count_table_elems), 0);
+        #pragma omp parallel for num_threads(parse_threads) schedule(static, 1)
+        for (int t = 0; t < parse_threads; ++t) {
+          size_t* my_counts = counts.data() + static_cast<size_t>(t) * static_cast<size_t>(total_cols);
+          for (const auto& e : thread_entries[static_cast<size_t>(t)]) {
+            ++my_counts[e.col];
+          }
+        }
+        #pragma omp parallel for num_threads(parse_threads) schedule(static)
+        for (int col = 0; col < total_cols; ++col) {
+          size_t sum = 0;
+          for (int t = 0; t < parse_threads; ++t) {
+            size_t& entry = counts[static_cast<size_t>(t) * static_cast<size_t>(total_cols) + static_cast<size_t>(col)];
+            const size_t c = entry;
+            entry = sum;
+            sum += c;
+          }
+          sample_values[static_cast<size_t>(col)].resize(sum);
+          sample_indices[static_cast<size_t>(col)].resize(sum);
+        }
+        #pragma omp parallel for num_threads(parse_threads) schedule(static, 1)
+        for (int t = 0; t < parse_threads; ++t) {
+          size_t* my_offsets = counts.data() + static_cast<size_t>(t) * static_cast<size_t>(total_cols);
+          for (const auto& e : thread_entries[static_cast<size_t>(t)]) {
+            const size_t pos = my_offsets[e.col]++;
+            sample_values[static_cast<size_t>(e.col)][pos] = e.val;
+            sample_indices[static_cast<size_t>(e.col)][pos] = e.row;
+          }
+        }
+      } else {
+        std::vector<size_t> col_counts(static_cast<size_t>(total_cols), 0);
+        for (int t = 0; t < parse_threads; ++t) {
+          for (const auto& e : thread_entries[static_cast<size_t>(t)]) {
+            ++col_counts[static_cast<size_t>(e.col)];
+          }
+        }
+        for (int col = 0; col < total_cols; ++col) {
+          sample_values[static_cast<size_t>(col)].reserve(col_counts[static_cast<size_t>(col)]);
+          sample_indices[static_cast<size_t>(col)].reserve(col_counts[static_cast<size_t>(col)]);
+        }
+        for (int t = 0; t < parse_threads; ++t) {
+          for (const auto& e : thread_entries[static_cast<size_t>(t)]) {
+            sample_values[static_cast<size_t>(e.col)].emplace_back(e.val);
+            sample_indices[static_cast<size_t>(e.col)].emplace_back(e.row);
+          }
+        }
       }
     }
   }
@@ -1603,46 +2156,124 @@ void DatasetLoader::ConstructBinMappersFromTextData(int rank, int num_machines,
             std::chrono::duration<double, std::milli>(t2 - t1).count() * 1e-3);
 }
 
+namespace {
+
+struct TextPushTables {
+  struct ColInfo {
+    Bin* target = nullptr;
+    const BinMapper* mapper = nullptr;
+    uint32_t most_freq_bin = 0;
+    uint32_t bin_add_offset = 0;
+    int feature_idx = -1;
+  };
+  struct ZeroPushEntry {
+    int feature_idx;
+    Bin* target;
+    uint32_t zero_bin;
+  };
+
+  int num_total_features = 0;
+  int num_features = 0;
+  bool has_raw = false;
+  std::vector<ColInfo> col_info;
+  std::vector<ZeroPushEntry> zero_push_entries;
+
+  explicit TextPushTables(Dataset* dataset)
+      : num_total_features(dataset->num_total_features()),
+        num_features(dataset->num_features()),
+        has_raw(dataset->has_raw()),
+        col_info(static_cast<size_t>(std::max(0, dataset->num_total_features()))) {
+    for (int col = 0; col < num_total_features; ++col) {
+      const Dataset::ColumnPushHandle h = dataset->GetColumnPushHandle(col);
+      if (h.target != nullptr) {
+        col_info[static_cast<size_t>(col)] = {
+            h.target, h.mapper, h.most_freq_bin, h.bin_add_offset, dataset->InnerFeatureIndex(col)};
+      }
+    }
+    const auto& need_zeros = dataset->feature_need_push_zeros();
+    if (!need_zeros.empty()) {
+      zero_push_entries.reserve(need_zeros.size());
+      for (int fidx : need_zeros) {
+        const int real_col = dataset->RealFeatureIndex(fidx);
+        const Dataset::ColumnPushHandle h = dataset->GetColumnPushHandle(real_col);
+        if (h.target != nullptr) {
+          const uint32_t zb = h.EncodeValue(0.0);
+          if (zb != Bin::kSkipBin) {
+            zero_push_entries.push_back({fidx, h.target, zb});
+          }
+        }
+      }
+    }
+  }
+};
+
+}  // namespace
+
 /*! \brief Extract local features from memory */
 void DatasetLoader::ExtractFeaturesFromMemory(std::vector<std::string>* text_data, const Parser* parser, Dataset* dataset) {
-  std::vector<std::pair<int, double>> oneline_features;
-  double tmp_label = 0.0f;
   auto& ref_text_data = *text_data;
-  std::vector<float> feature_row(dataset->num_features_);
-  if (!predict_fun_) {
-    OMP_INIT_EX();
-    // if doesn't need to prediction with initial model
-    #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static) private(oneline_features) firstprivate(tmp_label, feature_row)
+  TextPushTables tables(dataset);
+  const bool need_zeros = !tables.zero_push_entries.empty();
+  const bool has_raw = tables.has_raw;
+  const int num_total_features = tables.num_total_features;
+  const int num_features = tables.num_features;
+  const auto* col_info_ptr = tables.col_info.data();
+
+  std::vector<double> init_score;
+  if (predict_fun_) {
+    init_score.resize(InitScoreSize(dataset->num_data_, num_class_));
+  }
+
+  OMP_INIT_EX();
+  #pragma omp parallel num_threads(OMP_NUM_THREADS())
+  {
+    const int tid = omp_get_thread_num();
+    std::vector<std::pair<int, double>> oneline_features;
+    Dataset::RowPushScratch scratch;
+    std::vector<double> oneline_init_score(predict_fun_ ? static_cast<size_t>(num_class_) : 0);
+    std::vector<float> feature_row(has_raw ? static_cast<size_t>(num_features) : 0);
+    double tmp_label = 0.0;
+
+    #pragma omp for schedule(static)
     for (data_size_t i = 0; i < dataset->num_data_; ++i) {
       OMP_LOOP_EX_BEGIN();
-      const int tid = omp_get_thread_num();
       oneline_features.clear();
       // parser
       parser->ParseOneLine(ref_text_data[i].c_str(), &oneline_features, &tmp_label);
+      if (predict_fun_) {
+        predict_fun_(oneline_features, oneline_init_score.data());
+        for (int k = 0; k < num_class_; ++k) {
+          init_score[InitScoreOffset(k, dataset->num_data_, i)] = static_cast<double>(oneline_init_score[k]);
+        }
+      }
       // set label
       dataset->metadata_.SetLabelAt(i, static_cast<label_t>(tmp_label));
       // free processed line:
       ref_text_data[i].clear();
       // shrink_to_fit will be very slow in linux, and seems not free memory, disable for now
       // text_reader_->Lines()[i].shrink_to_fit();
-      std::vector<bool> is_feature_added(dataset->num_features_, false);
-      if (dataset->has_raw()) {
+      if (need_zeros) {
+        scratch.Prepare(num_features);
+      }
+      if (has_raw) {
         std::fill(feature_row.begin(), feature_row.end(), 0.0f);
       }
       // push data
-      for (auto& inner_data : oneline_features) {
-        if (inner_data.first >= dataset->num_total_features_) {
+      for (const auto& inner_data : oneline_features) {
+        if (inner_data.first < 0 || inner_data.first >= num_total_features) {
           continue;
         }
-        int feature_idx = dataset->used_feature_map_[inner_data.first];
-        if (feature_idx >= 0) {
-          is_feature_added[feature_idx] = true;
-          // if is used feature
-          int group = dataset->feature2group_[feature_idx];
-          int sub_feature = dataset->feature2subfeature_[feature_idx];
-          dataset->feature_groups_[group]->PushData(tid, sub_feature, i, inner_data.second);
-          if (dataset->has_raw()) {
-            feature_row[feature_idx] = static_cast<float>(inner_data.second);
+        const auto& ci = col_info_ptr[inner_data.first];
+        if (ci.target != nullptr) {
+          if (need_zeros) {
+            scratch.Mark(ci.feature_idx);
+          }
+          const uint32_t b = ci.mapper->ValueToBin(inner_data.second);
+          if (b != ci.most_freq_bin) {
+            ci.target->Push(tid, i, b + ci.bin_add_offset);
+          }
+          if (has_raw) {
+            feature_row[static_cast<size_t>(ci.feature_idx)] = static_cast<float>(inner_data.second);
           }
         } else {
           if (inner_data.first == weight_idx_) {
@@ -1652,7 +2283,7 @@ void DatasetLoader::ExtractFeaturesFromMemory(std::vector<std::string>* text_dat
           }
         }
       }
-      if (dataset->has_raw()) {
+      if (has_raw) {
         for (size_t j = 0; j < feature_row.size(); ++j) {
           int feat_ind = dataset->numeric_feature_map_[j];
           if (feat_ind >= 0) {
@@ -1660,72 +2291,18 @@ void DatasetLoader::ExtractFeaturesFromMemory(std::vector<std::string>* text_dat
           }
         }
       }
-      dataset->FinishOneRow(tid, i, is_feature_added);
-      OMP_LOOP_EX_END();
-    }
-    OMP_THROW_EX();
-  } else {
-    OMP_INIT_EX();
-    // if need to prediction with initial model
-    std::vector<double> init_score(InitScoreSize(dataset->num_data_, num_class_));
-    #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static) private(oneline_features) firstprivate(tmp_label, feature_row)
-    for (data_size_t i = 0; i < dataset->num_data_; ++i) {
-      OMP_LOOP_EX_BEGIN();
-      const int tid = omp_get_thread_num();
-      oneline_features.clear();
-      // parser
-      parser->ParseOneLine(ref_text_data[i].c_str(), &oneline_features, &tmp_label);
-      // set initial score
-      std::vector<double> oneline_init_score(num_class_);
-      predict_fun_(oneline_features, oneline_init_score.data());
-      for (int k = 0; k < num_class_; ++k) {
-        init_score[InitScoreOffset(k, dataset->num_data_, i)] = static_cast<double>(oneline_init_score[k]);
-      }
-      // set label
-      dataset->metadata_.SetLabelAt(i, static_cast<label_t>(tmp_label));
-      // free processed line:
-      ref_text_data[i].clear();
-      // shrink_to_fit will be very slow in Linux, and seems not free memory, disable for now
-      // text_reader_->Lines()[i].shrink_to_fit();
-      // push data
-      std::vector<bool> is_feature_added(dataset->num_features_, false);
-      if (dataset->has_raw()) {
-        std::fill(feature_row.begin(), feature_row.end(), 0.0f);
-      }
-      for (auto& inner_data : oneline_features) {
-        if (inner_data.first >= dataset->num_total_features_) {
-          continue;
-        }
-        int feature_idx = dataset->used_feature_map_[inner_data.first];
-        if (feature_idx >= 0) {
-          is_feature_added[feature_idx] = true;
-          // if is used feature
-          int group = dataset->feature2group_[feature_idx];
-          int sub_feature = dataset->feature2subfeature_[feature_idx];
-          dataset->feature_groups_[group]->PushData(tid, sub_feature, i, inner_data.second);
-          if (dataset->has_raw()) {
-            feature_row[feature_idx] = static_cast<float>(inner_data.second);
-          }
-        } else {
-          if (inner_data.first == weight_idx_) {
-            dataset->metadata_.SetWeightAt(i, static_cast<label_t>(inner_data.second));
-          } else if (inner_data.first == group_idx_) {
-            dataset->metadata_.SetQueryAt(i, static_cast<data_size_t>(inner_data.second));
-          }
-        }
-      }
-      dataset->FinishOneRow(tid, i, is_feature_added);
-      if (dataset->has_raw()) {
-        for (size_t j = 0; j < feature_row.size(); ++j) {
-          int feat_ind = dataset->numeric_feature_map_[j];
-          if (feat_ind >= 0) {
-            dataset->raw_data_[feat_ind][i] = feature_row[j];
+      if (need_zeros) {
+        for (const auto& zp : tables.zero_push_entries) {
+          if (!scratch.IsMarked(zp.feature_idx)) {
+            zp.target->Push(tid, i, zp.zero_bin);
           }
         }
       }
       OMP_LOOP_EX_END();
     }
-    OMP_THROW_EX();
+  }
+  OMP_THROW_EX();
+  if (predict_fun_) {
     // metadata_ will manage space of init_score
     dataset->metadata_.SetInitScore(init_score.data(), static_cast<data_size_t>(init_score.size()));
   }
@@ -1741,67 +2318,92 @@ void DatasetLoader::ExtractFeaturesFromFile(const char* filename, const Parser* 
   if (predict_fun_) {
     init_score = std::vector<double>(InitScoreSize(dataset->num_data_, num_class_));
   }
+  TextPushTables tables(dataset);
+  const bool need_zeros = !tables.zero_push_entries.empty();
+  const bool has_raw = tables.has_raw;
+  const int num_total_features = tables.num_total_features;
+  const int num_features = tables.num_features;
+  const auto* col_info_ptr = tables.col_info.data();
+
   std::function<void(data_size_t, const std::vector<std::string>&)> process_fun =
-    [this, &init_score, &parser, &dataset]
+    [this, &init_score, &parser, &dataset, &tables, need_zeros, has_raw,
+     num_total_features, num_features, col_info_ptr]
   (data_size_t start_idx, const std::vector<std::string>& lines) {
-    std::vector<std::pair<int, double>> oneline_features;
-    double tmp_label = 0.0f;
-    std::vector<float> feature_row(dataset->num_features_);
+    const data_size_t num_lines = static_cast<data_size_t>(lines.size());
     OMP_INIT_EX();
-    #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static) private(oneline_features) firstprivate(tmp_label, feature_row)
-    for (data_size_t i = 0; i < static_cast<data_size_t>(lines.size()); ++i) {
-      OMP_LOOP_EX_BEGIN();
+    #pragma omp parallel num_threads(OMP_NUM_THREADS())
+    {
       const int tid = omp_get_thread_num();
-      oneline_features.clear();
-      // parser
-      parser->ParseOneLine(lines[i].c_str(), &oneline_features, &tmp_label);
-      // set initial score
-      if (!init_score.empty()) {
-        std::vector<double> oneline_init_score(num_class_);
-        predict_fun_(oneline_features, oneline_init_score.data());
-        for (int k = 0; k < num_class_; ++k) {
-          init_score[InitScoreOffset(k, dataset->num_data_, start_idx + i)] = static_cast<double>(oneline_init_score[k]);
-        }
-      }
-      // set label
-      dataset->metadata_.SetLabelAt(start_idx + i, static_cast<label_t>(tmp_label));
-      std::vector<bool> is_feature_added(dataset->num_features_, false);
-      if (dataset->has_raw()) {
-        std::fill(feature_row.begin(), feature_row.end(), 0.0f);
-      }
-      // push data
-      for (auto& inner_data : oneline_features) {
-        if (inner_data.first >= dataset->num_total_features_) {
-          continue;
-        }
-        int feature_idx = dataset->used_feature_map_[inner_data.first];
-        if (feature_idx >= 0) {
-          is_feature_added[feature_idx] = true;
-          // if is used feature
-          int group = dataset->feature2group_[feature_idx];
-          int sub_feature = dataset->feature2subfeature_[feature_idx];
-          dataset->feature_groups_[group]->PushData(tid, sub_feature, start_idx + i, inner_data.second);
-          if (dataset->has_raw()) {
-            feature_row[feature_idx] = static_cast<float>(inner_data.second);
-          }
-        } else {
-          if (inner_data.first == weight_idx_) {
-            dataset->metadata_.SetWeightAt(start_idx + i, static_cast<label_t>(inner_data.second));
-          } else if (inner_data.first == group_idx_) {
-            dataset->metadata_.SetQueryAt(start_idx + i, static_cast<data_size_t>(inner_data.second));
+      std::vector<std::pair<int, double>> oneline_features;
+      Dataset::RowPushScratch scratch;
+      std::vector<double> oneline_init_score(!init_score.empty() ? static_cast<size_t>(num_class_) : 0);
+      std::vector<float> feature_row(has_raw ? static_cast<size_t>(num_features) : 0);
+      double tmp_label = 0.0;
+
+      #pragma omp for schedule(static)
+      for (data_size_t i = 0; i < num_lines; ++i) {
+        OMP_LOOP_EX_BEGIN();
+        const data_size_t row_idx = start_idx + i;
+        oneline_features.clear();
+        // parser
+        parser->ParseOneLine(lines[i].c_str(), &oneline_features, &tmp_label);
+        // set initial score
+        if (!init_score.empty()) {
+          predict_fun_(oneline_features, oneline_init_score.data());
+          for (int k = 0; k < num_class_; ++k) {
+            init_score[InitScoreOffset(k, dataset->num_data_, row_idx)] = static_cast<double>(oneline_init_score[k]);
           }
         }
-      }
-      if (dataset->has_raw()) {
-        for (size_t j = 0; j < feature_row.size(); ++j) {
-          int feat_ind = dataset->numeric_feature_map_[j];
-          if (feat_ind >= 0) {
-            dataset->raw_data_[feat_ind][start_idx + i] = feature_row[j];
+        // set label
+        dataset->metadata_.SetLabelAt(row_idx, static_cast<label_t>(tmp_label));
+        if (need_zeros) {
+          scratch.Prepare(num_features);
+        }
+        if (has_raw) {
+          std::fill(feature_row.begin(), feature_row.end(), 0.0f);
+        }
+        // push data
+        for (const auto& inner_data : oneline_features) {
+          if (inner_data.first < 0 || inner_data.first >= num_total_features) {
+            continue;
+          }
+          const auto& ci = col_info_ptr[inner_data.first];
+          if (ci.target != nullptr) {
+            if (need_zeros) {
+              scratch.Mark(ci.feature_idx);
+            }
+            const uint32_t b = ci.mapper->ValueToBin(inner_data.second);
+            if (b != ci.most_freq_bin) {
+              ci.target->Push(tid, row_idx, b + ci.bin_add_offset);
+            }
+            if (has_raw) {
+              feature_row[static_cast<size_t>(ci.feature_idx)] = static_cast<float>(inner_data.second);
+            }
+          } else {
+            if (inner_data.first == weight_idx_) {
+              dataset->metadata_.SetWeightAt(row_idx, static_cast<label_t>(inner_data.second));
+            } else if (inner_data.first == group_idx_) {
+              dataset->metadata_.SetQueryAt(row_idx, static_cast<data_size_t>(inner_data.second));
+            }
           }
         }
+        if (has_raw) {
+          for (size_t j = 0; j < feature_row.size(); ++j) {
+            int feat_ind = dataset->numeric_feature_map_[j];
+            if (feat_ind >= 0) {
+              dataset->raw_data_[feat_ind][row_idx] = feature_row[j];
+            }
+          }
+        }
+        if (need_zeros) {
+          for (const auto& zp : tables.zero_push_entries) {
+            if (!scratch.IsMarked(zp.feature_idx)) {
+              zp.target->Push(tid, row_idx, zp.zero_bin);
+            }
+          }
+        }
+        OMP_LOOP_EX_END();
       }
-      dataset->FinishOneRow(tid, start_idx + i, is_feature_added);
-      OMP_LOOP_EX_END();
     }
     OMP_THROW_EX();
   };
