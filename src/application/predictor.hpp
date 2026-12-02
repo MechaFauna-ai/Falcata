@@ -142,6 +142,34 @@ class Predictor {
     }
   }
 
+  /*!
+  * \brief Whether this predictor supports zero-copy native float32 dense prediction.
+  */
+  inline bool SupportsDenseFloat() const {
+    const bool use_early_stop =
+        (early_stop_ptr_->round_period > 0 && early_stop_ptr_->round_period <= range_.num_iteration);
+    return !predict_leaf_index_ && !predict_contrib_ && !use_early_stop &&
+           boosting_->SupportsDenseFloatPredict();
+  }
+
+  /*!
+  * \brief Thread-safe zero-copy prediction from a dense float32 row (length >= num_feature_).
+  */
+  inline void PredictDenseRowFloat(const float* features, double* output) const {
+    if (is_raw_score_) {
+      boosting_->PredictRawFloatInRange(features, output, range_);
+    } else {
+      boosting_->PredictFloatInRange(features, output, range_);
+    }
+  }
+
+  /*!
+  * \brief Thread-safe zero-copy cache-blocked batch prediction for dense float32 rows.
+  */
+  inline void PredictDenseBatchFloat(const float* const* rows, int num_rows, double* output) const {
+    boosting_->PredictDenseBatchFloatInRange(rows, num_rows, output, is_raw_score_, range_);
+  }
+
   inline int num_feature() const { return num_feature_; }
   inline int num_pred_one_row() const { return num_pred_one_row_; }
   inline int num_trees_in_range() const {

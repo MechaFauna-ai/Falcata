@@ -1225,6 +1225,7 @@ if(BUILD_CPP_TEST)
       tests/cpp_tests/test_fast_model_serialization.cpp
       tests/cpp_tests/test_find_groups.cpp
       tests/cpp_tests/test_flat_forest.cpp
+      tests/cpp_tests/test_flat_forest_f32.cpp
       tests/cpp_tests/test_histogram_pool_move.cpp
       tests/cpp_tests/test_host_quantization.cpp
       tests/cpp_tests/test_if_else_linear_tree.cpp
