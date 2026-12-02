@@ -212,10 +212,56 @@ static_assert(kSoftmaxLeanNumWarps == 8, "grad_minmax_fuse lean softmax expects 
 // (32 coalesced rows/lane -> 1 warp shuffle per class, ZERO shared memory).
 //
 // NaN parity with ReduceMinMaxKernel / ReduceMinMaxChunkWarpKernel:
-//   - Min uses SelectMin (keeps left operand on NaN), so seeding lane 0 from row chunk_start (s == 0)
-//     propagates NaN iff row chunk_start is NaN, matching the reference warp-tree's lane 0.
+//   - Without NaN, min and max are order-independent, so the per-lane strided scan equals the reference trees.
+//   - Min uses SelectMin, which keeps its left operand when either is NaN. The reference two-level tree therefore
+//     depends on where a NaN sits: a NaN at a warp tree's lane 0 (rows 32 w) becomes that warp's min, and the
+//     cross-warp tree then drops or keeps it by position. The strided scan reorders the operands and would give a
+//     different chunk min (and grad scale). So when any lane of the chunk sees a NaN gradient or hessian
+//     (__any_sync), the warp recomputes that chunk with ReduceChunkMinMaxReferenceTree, which repeats
+//     ReduceMinMaxChunkWarpKernel's operand order exactly.
 //   - Max uses CUDA max() (IEEE maxNum / fmaxf), which ignores NaN whenever any other row (or partial-chunk
 //     kMinScore pad) is non-NaN and returns NaN iff all 1024 entries are NaN, matching ShuffleReduceMaxWarp.
+// ReduceMinMaxChunkWarpKernel<false>'s reduction of one class's chunk (rows chunk_start + 32 w + l, padded with
+// kMaxScore / kMinScore past chunk_rem): warp w's shuffle trees over its 32 rows, lane w keeps their lane-0 results,
+// then the cross-warp tree. Lane 0 returns the partials, NaN and signed zero included. All 32 lanes must call it.
+__device__ __forceinline__ void ReduceChunkMinMaxReferenceTree(
+    const score_t* gradients, const score_t* hessians, const size_t cls_base,
+    const data_size_t chunk_rem, const bool full_chunk, const uint32_t lane,
+    score_t* g_min, score_t* g_max, score_t* h_min, score_t* h_max) {
+  score_t g_min_warp = 0.0f;
+  score_t g_max_warp = 0.0f;
+  score_t h_min_warp = 0.0f;
+  score_t h_max_warp = 0.0f;
+  for (int w = 0; w < WARPSIZE; ++w) {
+    const data_size_t local_row = static_cast<data_size_t>(w * WARPSIZE + static_cast<int>(lane));
+    score_t g_min_val = kMaxScore;
+    score_t g_max_val = kMinScore;
+    score_t h_min_val = kMaxScore;
+    score_t h_max_val = kMinScore;
+    if (full_chunk || local_row < chunk_rem) {
+      const size_t off = cls_base + static_cast<size_t>(local_row);
+      g_min_val = gradients[off];
+      g_max_val = g_min_val;
+      h_min_val = hessians[off];
+      h_max_val = h_min_val;
+    }
+    g_min_val = __shfl_sync(0xffffffff, ShuffleReduceMinWarp<score_t>(g_min_val, WARPSIZE), 0);
+    g_max_val = __shfl_sync(0xffffffff, ShuffleReduceMaxWarp<score_t>(g_max_val, WARPSIZE), 0);
+    h_min_val = __shfl_sync(0xffffffff, ShuffleReduceMinWarp<score_t>(h_min_val, WARPSIZE), 0);
+    h_max_val = __shfl_sync(0xffffffff, ShuffleReduceMaxWarp<score_t>(h_max_val, WARPSIZE), 0);
+    if (static_cast<int>(lane) == w) {
+      g_min_warp = g_min_val;
+      g_max_warp = g_max_val;
+      h_min_warp = h_min_val;
+      h_max_warp = h_max_val;
+    }
+  }
+  *g_min = ShuffleReduceMinWarp<score_t>(g_min_warp, WARPSIZE);
+  *g_max = ShuffleReduceMaxWarp<score_t>(g_max_warp, WARPSIZE);
+  *h_min = ShuffleReduceMinWarp<score_t>(h_min_warp, WARPSIZE);
+  *h_max = ShuffleReduceMaxWarp<score_t>(h_max_warp, WARPSIZE);
+}
+
 __device__ __forceinline__ void ReduceChunkGradHessMinMaxFromOutputs(
     const score_t* gradients, const score_t* hessians,
     const int num_class, const size_t stride,
@@ -232,12 +278,14 @@ __device__ __forceinline__ void ReduceChunkGradHessMinMaxFromOutputs(
     score_t g_max = kMinScore;
     score_t h_min = kMaxScore;
     score_t h_max = kMinScore;
+    bool saw_nan = false;
     if (full_chunk) {
 #pragma unroll 4
       for (int s = 0; s < kStepsPerWarp; ++s) {
         const size_t off = cls_base + static_cast<size_t>(s * WARPSIZE + lane);
         const score_t g = gradients[off];
         const score_t h = hessians[off];
+        saw_nan |= (g != g) || (h != h);
         if (s == 0 && lane == 0) {
           g_min = g;
           g_max = g;
@@ -258,6 +306,7 @@ __device__ __forceinline__ void ReduceChunkGradHessMinMaxFromOutputs(
           const size_t off = cls_base + static_cast<size_t>(local_row);
           const score_t g = gradients[off];
           const score_t h = hessians[off];
+          saw_nan |= (g != g) || (h != h);
           if (s == 0 && lane == 0) {
             g_min = g;
             g_max = g;
@@ -272,11 +321,17 @@ __device__ __forceinline__ void ReduceChunkGradHessMinMaxFromOutputs(
         }
       }
     }
-    for (int offset = WARPSIZE / 2; offset > 0; offset >>= 1) {
-      g_min = SelectMin(g_min, __shfl_down_sync(0xffffffff, g_min, offset));
-      g_max = max(g_max, __shfl_down_sync(0xffffffff, g_max, offset));
-      h_min = SelectMin(h_min, __shfl_down_sync(0xffffffff, h_min, offset));
-      h_max = max(h_max, __shfl_down_sync(0xffffffff, h_max, offset));
+    if (__any_sync(0xffffffff, saw_nan)) {
+      // warp-uniform: a NaN makes SelectMin order-dependent, so repeat the reference operand order
+      ReduceChunkMinMaxReferenceTree(gradients, hessians, cls_base, chunk_rem, full_chunk, lane,
+                                     &g_min, &g_max, &h_min, &h_max);
+    } else {
+      for (int offset = WARPSIZE / 2; offset > 0; offset >>= 1) {
+        g_min = SelectMin(g_min, __shfl_down_sync(0xffffffff, g_min, offset));
+        g_max = max(g_max, __shfl_down_sync(0xffffffff, g_max, offset));
+        h_min = SelectMin(h_min, __shfl_down_sync(0xffffffff, h_min, offset));
+        h_max = max(h_max, __shfl_down_sync(0xffffffff, h_max, offset));
+      }
     }
     if (lane == 0) {
       score_t* base = out_block_minmax + static_cast<size_t>(k) * 4 * mm_stride;

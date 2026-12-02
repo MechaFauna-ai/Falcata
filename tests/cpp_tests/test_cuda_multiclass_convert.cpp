@@ -532,3 +532,206 @@ TEST(CUDAMulticlassSoftmax, LeanFusedMinMaxNaNAtChunkStartParity) {
     ASSERT_EQ(cudaFree(d_hess_fused), cudaSuccess);
   }
 }
+
+namespace {
+
+// Host model of ReduceMinMaxChunkWarpKernel's lane-0 result for one 32-lane tree (min keeps its left operand on NaN,
+// max is fmaxf), so a test can state the reference partial of a chunk that holds NaN.
+float ReferenceWarpMin(std::vector<float> v) {
+  for (int offset = 16; offset > 0; offset >>= 1) {
+    std::vector<float> next = v;
+    for (int lane = 0; lane + offset < 32; ++lane) {
+      next[lane] = (v[lane + offset] < v[lane]) ? v[lane + offset] : v[lane];
+    }
+    v.swap(next);
+  }
+  return v[0];
+}
+
+float ReferenceWarpMax(std::vector<float> v) {
+  for (int offset = 16; offset > 0; offset >>= 1) {
+    std::vector<float> next = v;
+    for (int lane = 0; lane + offset < 32; ++lane) {
+      next[lane] = std::fmax(v[lane], v[lane + offset]);
+    }
+    v.swap(next);
+  }
+  return v[0];
+}
+
+// The reference partials of chunk [chunk_start, chunk_start + 1024) of \p values: 32 warp trees over rows
+// 32 w .. 32 w + 31 (kMaxScore / kMinScore past num_rows), then the cross-warp tree over their results.
+void ReferenceChunkMinMax(const std::vector<float>& values, const size_t base, const int chunk_start,
+                          const int num_rows, float* out_min, float* out_max) {
+  std::vector<float> warp_min(32);
+  std::vector<float> warp_max(32);
+  for (int w = 0; w < 32; ++w) {
+    std::vector<float> lane_min(32);
+    std::vector<float> lane_max(32);
+    for (int lane = 0; lane < 32; ++lane) {
+      const int row = chunk_start + 32 * w + lane;
+      lane_min[lane] = row < num_rows ? values[base + static_cast<size_t>(row)] : Falcata::kMaxScore;
+      lane_max[lane] = row < num_rows ? values[base + static_cast<size_t>(row)] : Falcata::kMinScore;
+    }
+    warp_min[w] = ReferenceWarpMin(lane_min);
+    warp_max[w] = ReferenceWarpMax(lane_max);
+  }
+  *out_min = ReferenceWarpMin(warp_min);
+  *out_max = ReferenceWarpMax(warp_max);
+}
+
+bool SameScore(const float a, const float b) {
+  return (std::isnan(a) && std::isnan(b)) || FloatBits(a) == FloatBits(b);
+}
+
+}  // namespace
+
+// A NaN at an interior warp start (row 32 w of a chunk) becomes that warp tree's min in the reference reduction, and
+// the cross-warp tree then keeps or drops it by position. The fused lean min/max must give each chunk the same
+// partials as ReduceMinMaxChunkWarpKernel / ReduceMinMaxKernel. Each chunk holds one NaN row (NaN score -> NaN
+// gradients and hessians in every class) next to a heavy row whose large |gradient| decides the chunk min when the
+// NaN is dropped: chunk 0 NaN@32 heavy@33, chunk 1 NaN@1 heavy@3, chunk 2 NaN@96 heavy@97, chunk 3 NaN@32 heavy@96,
+// partial chunk 4 NaN@96 heavy@33. Checks every class's partials against a host model of the reference trees,
+// and the discretizer's scales and output against its own reduction.
+TEST(CUDAMulticlassSoftmax, LeanFusedMinMaxNaNAtInteriorWarpStartParity) {
+  ScopedPlanGuard plan_guard;
+  const int num_data = 4 * 1024 + 100;
+  const int nan_rows[] = {32, 1024 + 1, 2048 + 96, 3072 + 32, 4096 + 96};
+  const int heavy_rows[] = {33, 1024 + 3, 2048 + 97, 3072 + 96, 4096 + 33};
+  for (const int num_class : {3, 7, 32, 50}) {
+    Falcata::Config config;
+    std::unordered_map<std::string, std::string> params = {
+        {"objective", "multiclass"},
+        {"num_class", std::to_string(num_class)},
+        {"quant_mode", "stochastic"},
+        {"num_grad_quant_bins", "16"}};
+    config.Set(params);
+
+    Falcata::Metadata metadata;
+    metadata.Init(num_data, 1, -1);
+    std::vector<Falcata::label_t> labels(num_data);
+    std::vector<Falcata::label_t> weights(num_data, 1.0f);
+    for (int i = 0; i < num_data; ++i) {
+      labels[i] = static_cast<Falcata::label_t>(i % num_class);
+    }
+    for (const int r : heavy_rows) {
+      weights[r] = 50.0f;
+    }
+    metadata.SetLabel(labels.data(), num_data);
+    metadata.SetWeights(weights.data(), num_data);
+    metadata.CreateCUDAMetadata(0);
+
+    Falcata::CUDAMulticlassSoftmax objective(config);
+    objective.Init(metadata, num_data);
+
+    const size_t total = static_cast<size_t>(num_class) * static_cast<size_t>(num_data);
+    std::vector<double> scores(total, 0.0);
+    for (int r = 0; r < num_data; ++r) {
+      for (int k = 0; k < num_class; ++k) {
+        scores[static_cast<size_t>(k) * static_cast<size_t>(num_data) + static_cast<size_t>(r)] =
+            0.1 * ((r + k) % 7) - 0.3;
+      }
+    }
+    for (const int r : nan_rows) {
+      scores[static_cast<size_t>(r)] = std::numeric_limits<double>::quiet_NaN();
+    }
+
+    double* d_scores = nullptr;
+    Falcata::score_t* d_grad_ref = nullptr;
+    Falcata::score_t* d_hess_ref = nullptr;
+    Falcata::score_t* d_grad_fused = nullptr;
+    Falcata::score_t* d_hess_fused = nullptr;
+    ASSERT_EQ(cudaMalloc(&d_scores, total * sizeof(double)), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&d_grad_ref, total * sizeof(Falcata::score_t)), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&d_hess_ref, total * sizeof(Falcata::score_t)), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&d_grad_fused, total * sizeof(Falcata::score_t)), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&d_hess_fused, total * sizeof(Falcata::score_t)), cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(d_scores, scores.data(), total * sizeof(double), cudaMemcpyHostToDevice), cudaSuccess);
+
+    Falcata::FalcataPlan::ResolveFromConfig(config);
+    Falcata::FalcataPlan::Mutable().softmax_fp64_lean = false;
+    Falcata::FalcataPlan::Mutable().grad_minmax_fuse = false;
+    Falcata::FalcataPlan::Mutable().quant_training = true;
+    objective.GetGradients(d_scores, d_grad_ref, d_hess_ref);
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+    Falcata::FalcataPlan::Mutable().softmax_fp64_lean = true;
+    Falcata::FalcataPlan::Mutable().grad_minmax_fuse = true;
+    Falcata::FalcataPlan::Mutable().quant_training = true;
+    objective.GetGradients(d_scores, d_grad_fused, d_hess_fused);
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+    std::vector<float> grad_fused(total);
+    std::vector<float> hess_fused(total);
+    ASSERT_EQ(cudaMemcpy(grad_fused.data(), d_grad_fused, total * sizeof(float), cudaMemcpyDeviceToHost), cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(hess_fused.data(), d_hess_fused, total * sizeof(float), cudaMemcpyDeviceToHost), cudaSuccess);
+    for (const int r : nan_rows) {
+      ASSERT_TRUE(std::isnan(grad_fused[static_cast<size_t>(r)])) << "row " << r << " must have a NaN gradient";
+    }
+
+    for (int k = 0; k < num_class; ++k) {
+      Falcata::ObjectiveFunction::CUDAPrecomputedGradMinMax mm;
+      ASSERT_TRUE(objective.GetPrecomputedGradMinMax(k, &mm)) << "K=" << num_class << " k=" << k;
+      ASSERT_EQ(mm.num_blocks, 5);
+      const size_t cls_off = static_cast<size_t>(k) * static_cast<size_t>(num_data);
+
+      std::vector<float> partial[4];
+      const Falcata::score_t* partial_ptr[4] = {mm.grad_min_blocks, mm.grad_max_blocks, mm.hess_min_blocks,
+                                                mm.hess_max_blocks};
+      for (int p = 0; p < 4; ++p) {
+        partial[p].resize(static_cast<size_t>(mm.num_blocks));
+        ASSERT_EQ(cudaMemcpy(partial[p].data(), partial_ptr[p], partial[p].size() * sizeof(float),
+                             cudaMemcpyDeviceToHost),
+                  cudaSuccess);
+      }
+      for (int c = 0; c < mm.num_blocks; ++c) {
+        float g_min = 0.0f, g_max = 0.0f, h_min = 0.0f, h_max = 0.0f;
+        ReferenceChunkMinMax(grad_fused, cls_off, 1024 * c, num_data, &g_min, &g_max);
+        ReferenceChunkMinMax(hess_fused, cls_off, 1024 * c, num_data, &h_min, &h_max);
+        EXPECT_TRUE(SameScore(partial[0][c], g_min))
+            << "grad min K=" << num_class << " k=" << k << " chunk " << c << ": " << partial[0][c] << " vs " << g_min;
+        EXPECT_TRUE(SameScore(partial[1][c], g_max))
+            << "grad max K=" << num_class << " k=" << k << " chunk " << c << ": " << partial[1][c] << " vs " << g_max;
+        EXPECT_TRUE(SameScore(partial[2][c], h_min))
+            << "hess min K=" << num_class << " k=" << k << " chunk " << c << ": " << partial[2][c] << " vs " << h_min;
+        EXPECT_TRUE(SameScore(partial[3][c], h_max))
+            << "hess max K=" << num_class << " k=" << k << " chunk " << c << ": " << partial[3][c] << " vs " << h_max;
+      }
+
+      Falcata::CUDAGradientDiscretizer disc_ref(16, 1, 7, false, false);
+      Falcata::CUDAGradientDiscretizer disc_fused(16, 1, 7, false, false);
+      disc_ref.Init(num_data, 16, 0, nullptr);
+      disc_fused.Init(num_data, 16, 0, nullptr);
+      disc_ref.DiscretizeGradients(num_data, d_grad_ref + cls_off, d_hess_ref + cls_off);
+      disc_fused.SetPrecomputedBlockMinMax(
+          mm.grad_min_blocks, mm.grad_max_blocks, mm.hess_min_blocks, mm.hess_max_blocks,
+          mm.for_gradients, mm.for_hessians, mm.num_data, mm.num_blocks);
+      disc_fused.DiscretizeGradients(num_data, d_grad_fused + cls_off, d_hess_fused + cls_off);
+      ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+      float gs_ref = 0.0f, hs_ref = 0.0f, gs_fused = 0.0f, hs_fused = 0.0f;
+      ASSERT_EQ(cudaMemcpy(&gs_ref, disc_ref.grad_scale_ptr(), sizeof(float), cudaMemcpyDeviceToHost), cudaSuccess);
+      ASSERT_EQ(cudaMemcpy(&hs_ref, disc_ref.hess_scale_ptr(), sizeof(float), cudaMemcpyDeviceToHost), cudaSuccess);
+      ASSERT_EQ(cudaMemcpy(&gs_fused, disc_fused.grad_scale_ptr(), sizeof(float), cudaMemcpyDeviceToHost), cudaSuccess);
+      ASSERT_EQ(cudaMemcpy(&hs_fused, disc_fused.hess_scale_ptr(), sizeof(float), cudaMemcpyDeviceToHost), cudaSuccess);
+      EXPECT_TRUE(SameScore(gs_fused, gs_ref)) << "grad scale K=" << num_class << " k=" << k;
+      EXPECT_TRUE(SameScore(hs_fused, hs_ref)) << "hess scale K=" << num_class << " k=" << k;
+
+      std::vector<int8_t> q_ref(static_cast<size_t>(num_data) * 2);
+      std::vector<int8_t> q_fused(static_cast<size_t>(num_data) * 2);
+      ASSERT_EQ(cudaMemcpy(q_ref.data(), disc_ref.discretized_gradients_and_hessians(),
+                           q_ref.size() * sizeof(int8_t), cudaMemcpyDeviceToHost),
+                cudaSuccess);
+      ASSERT_EQ(cudaMemcpy(q_fused.data(), disc_fused.discretized_gradients_and_hessians(),
+                           q_fused.size() * sizeof(int8_t), cudaMemcpyDeviceToHost),
+                cudaSuccess);
+      EXPECT_EQ(q_fused, q_ref) << "discretized output K=" << num_class << " k=" << k;
+    }
+
+    ASSERT_EQ(cudaFree(d_scores), cudaSuccess);
+    ASSERT_EQ(cudaFree(d_grad_ref), cudaSuccess);
+    ASSERT_EQ(cudaFree(d_hess_ref), cudaSuccess);
+    ASSERT_EQ(cudaFree(d_grad_fused), cudaSuccess);
+    ASSERT_EQ(cudaFree(d_hess_fused), cudaSuccess);
+  }
+}
