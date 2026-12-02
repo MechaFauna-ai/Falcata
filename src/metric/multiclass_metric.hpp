@@ -9,8 +9,10 @@
 #include <Falcata/metric.h>
 #include <Falcata/utils/log.h>
 
-#include <string>
+#include <algorithm>
 #include <cmath>
+#include <cstring>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -72,62 +74,27 @@ class MulticlassMetric: public Metric {
   }
 
   std::vector<double> Eval(const double* score, const ObjectiveFunction* objective) const override {
-    double sum_loss = 0.0;
+    if (num_data_ <= 0) {
+      return std::vector<double>(1, 0.0 / sum_weights_);
+    }
     int num_tree_per_iteration = num_class_;
     int num_pred_per_row = num_class_;
     if (objective != nullptr) {
       num_tree_per_iteration = objective->NumModelPerIteration();
       num_pred_per_row = objective->NumPredictOneRow();
     }
+    double sum_loss = 0.0;
     if (objective != nullptr) {
       if (weights_ == nullptr) {
-        std::vector<double> raw_score(num_tree_per_iteration), rec(num_pred_per_row);
-        #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static) reduction(+:sum_loss) firstprivate(raw_score, rec)
-        for (data_size_t i = 0; i < num_data_; ++i) {
-          for (int k = 0; k < num_tree_per_iteration; ++k) {
-            size_t idx = static_cast<size_t>(num_data_) * k + i;
-            raw_score[k] = static_cast<double>(score[idx]);
-          }
-          objective->ConvertOutput(raw_score.data(), rec.data());
-          // add loss
-          sum_loss += PointWiseLossCalculator::LossOnPoint(label_[i], &rec, config_);
-        }
+        sum_loss = EvalGenericImpl<true, false>(score, objective, num_tree_per_iteration, num_pred_per_row);
       } else {
-        std::vector<double> raw_score(num_tree_per_iteration), rec(num_pred_per_row);
-        #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static) reduction(+:sum_loss) firstprivate(raw_score, rec)
-        for (data_size_t i = 0; i < num_data_; ++i) {
-          for (int k = 0; k < num_tree_per_iteration; ++k) {
-            size_t idx = static_cast<size_t>(num_data_) * k + i;
-            raw_score[k] = static_cast<double>(score[idx]);
-          }
-          objective->ConvertOutput(raw_score.data(), rec.data());
-          // add loss
-          sum_loss += PointWiseLossCalculator::LossOnPoint(label_[i], &rec, config_) * weights_[i];
-        }
+        sum_loss = EvalGenericImpl<true, true>(score, objective, num_tree_per_iteration, num_pred_per_row);
       }
     } else {
       if (weights_ == nullptr) {
-        std::vector<double> rec(num_tree_per_iteration);
-        #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static) reduction(+:sum_loss) firstprivate(rec)
-        for (data_size_t i = 0; i < num_data_; ++i) {
-          for (int k = 0; k < num_tree_per_iteration; ++k) {
-            size_t idx = static_cast<size_t>(num_data_) * k + i;
-            rec[k] = static_cast<double>(score[idx]);
-          }
-          // add loss
-          sum_loss += PointWiseLossCalculator::LossOnPoint(label_[i], &rec, config_);
-        }
+        sum_loss = EvalGenericImpl<false, false>(score, nullptr, num_tree_per_iteration, num_pred_per_row);
       } else {
-        std::vector<double> rec(num_tree_per_iteration);
-        #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static) reduction(+:sum_loss) firstprivate(rec)
-        for (data_size_t i = 0; i < num_data_; ++i) {
-          for (int k = 0; k < num_tree_per_iteration; ++k) {
-            size_t idx = static_cast<size_t>(num_data_) * k + i;
-            rec[k] = static_cast<double>(score[idx]);
-          }
-          // add loss
-          sum_loss += PointWiseLossCalculator::LossOnPoint(label_[i], &rec, config_) * weights_[i];
-        }
+        sum_loss = EvalGenericImpl<false, true>(score, nullptr, num_tree_per_iteration, num_pred_per_row);
       }
     }
     double loss = sum_loss / sum_weights_;
@@ -135,6 +102,119 @@ class MulticlassMetric: public Metric {
   }
 
  protected:
+  static constexpr data_size_t kMaxMetricTileRows = 64;
+  static constexpr int kMaxMetricTiledClasses = 4096;
+  static constexpr int kMinThreadsForMetricTiles = 8;
+
+  static inline data_size_t SelectMetricTileRows(int num_cols) {
+    if (num_cols <= 0 || num_cols > kMaxMetricTiledClasses) {
+      return 1;
+    } else if (num_cols <= 56) {
+      return 64;
+    } else if (num_cols <= 112) {
+      return 32;
+    } else if (num_cols <= 224) {
+      return 16;
+    } else {
+      return 8;
+    }
+  }
+
+  static inline void StaticThreadRange(data_size_t num_data, int num_threads, int tid,
+                                       data_size_t* out_start, data_size_t* out_end) {
+    const data_size_t q = num_data / num_threads;
+    const data_size_t r = num_data % num_threads;
+    const data_size_t start = (tid < r) ? tid * (q + 1) : r * (q + 1) + (tid - r) * q;
+    *out_start = start;
+    *out_end = start + ((tid < r) ? (q + 1) : q);
+  }
+
+  template <bool HAS_OBJECTIVE, bool USE_WEIGHTS>
+  double EvalGenericImpl(const double* score, const ObjectiveFunction* objective,
+                         int num_tree_per_iteration, int num_pred_per_row) const {
+    const int num_threads = std::max(1, OMP_NUM_THREADS());
+    const data_size_t tile_rows = SelectMetricTileRows(num_tree_per_iteration);
+    const size_t stride = static_cast<size_t>(num_data_);
+    const size_t num_cols = num_tree_per_iteration > 0 ? static_cast<size_t>(num_tree_per_iteration) : 0;
+    const size_t rec_size = HAS_OBJECTIVE
+        ? (num_pred_per_row > 0 ? static_cast<size_t>(num_pred_per_row) : 0)
+        : num_cols;
+    // Row tiles only pay off when many threads compete for memory bandwidth (OVA logloss at
+    // 23 threads: ~5% faster); with 1-4 threads they cost 13-26% (K=100/300, 100k rows).
+    const bool use_tiles = num_threads >= kMinThreadsForMetricTiles;
+    std::vector<double> thread_sums(static_cast<size_t>(num_threads), 0.0);
+
+    #pragma omp parallel for num_threads(num_threads) schedule(static, 1)
+    for (int tid = 0; tid < num_threads; ++tid) {
+      data_size_t start = 0;
+      data_size_t end = 0;
+      StaticThreadRange(num_data_, num_threads, tid, &start, &end);
+      if (start >= end) {
+        continue;
+      }
+      std::vector<double> rec(rec_size);
+      double thread_loss = 0.0;
+      if (!use_tiles) {
+        // Few threads: gather each row straight from the class-major scores, as master did. The
+        // per-row ConvertOutput + LossOnPoint dominates here, and a separate transpose pass
+        // cannot overlap with it. Same rows in the same order, so the sum is unchanged.
+        std::vector<double> raw(num_cols);
+        double* row_raw = HAS_OBJECTIVE ? raw.data() : rec.data();
+        for (data_size_t i = start; i < end; ++i) {
+          for (size_t k = 0; k < num_cols; ++k) {
+            row_raw[k] = score[k * stride + static_cast<size_t>(i)];
+          }
+          if constexpr (HAS_OBJECTIVE) {
+            objective->ConvertOutput(row_raw, rec.data());
+          }
+          const double pt_loss = PointWiseLossCalculator::LossOnPoint(label_[i], &rec, config_);
+          if constexpr (USE_WEIGHTS) {
+            thread_loss += pt_loss * weights_[i];
+          } else {
+            thread_loss += pt_loss;
+          }
+        }
+        thread_sums[static_cast<size_t>(tid)] = thread_loss;
+        continue;
+      }
+      const data_size_t max_b = std::min(tile_rows, end - start);
+      std::vector<double> tile_raw(static_cast<size_t>(max_b) * num_cols);
+      for (data_size_t i0 = start; i0 < end; ) {
+        const data_size_t b = std::min(tile_rows, end - i0);
+        for (int k = 0; k < num_tree_per_iteration; ++k) {
+          const double* score_k = score + static_cast<size_t>(k) * stride + static_cast<size_t>(i0);
+          for (data_size_t j = 0; j < b; ++j) {
+            tile_raw[static_cast<size_t>(j) * num_cols + static_cast<size_t>(k)] = score_k[j];
+          }
+        }
+        for (data_size_t j = 0; j < b; ++j) {
+          const double* row_raw = tile_raw.data() + static_cast<size_t>(j) * num_cols;
+          if constexpr (HAS_OBJECTIVE) {
+            objective->ConvertOutput(row_raw, rec.data());
+          } else {
+            if (num_cols > 0) {
+              std::memcpy(rec.data(), row_raw, num_cols * sizeof(double));
+            }
+          }
+          const double pt_loss = PointWiseLossCalculator::LossOnPoint(label_[i0 + j], &rec, config_);
+          if constexpr (USE_WEIGHTS) {
+            thread_loss += pt_loss * weights_[i0 + j];
+          } else {
+            thread_loss += pt_loss;
+          }
+        }
+        i0 += b;
+      }
+      thread_sums[static_cast<size_t>(tid)] = thread_loss;
+    }
+
+    double sum_loss = 0.0;
+    for (int tid = 0; tid < num_threads; ++tid) {
+      sum_loss += thread_sums[static_cast<size_t>(tid)];
+    }
+    return sum_loss;
+  }
+
   /*! \brief Number of data */
   data_size_t num_data_;
   /*! \brief Pointer of label */
@@ -155,6 +235,24 @@ class MultiErrorMetric: public MulticlassMetric<MultiErrorMetric> {
  public:
   explicit MultiErrorMetric(const Config& config) :MulticlassMetric<MultiErrorMetric>(config) {}
 
+  std::vector<double> Eval(const double* score, const ObjectiveFunction* objective) const override {
+    if (num_data_ <= 0) {
+      return std::vector<double>(1, 0.0 / sum_weights_);
+    }
+    if (objective != nullptr &&
+        objective->DescribeOutputTransform().kind == ObjectiveFunction::OutputTransformKind::kSoftmax &&
+        objective->NumModelPerIteration() == num_class_ &&
+        objective->NumPredictOneRow() == num_class_ &&
+        num_class_ > 0 &&
+        num_class_ <= kMaxMetricTiledClasses) {
+      const double sum_loss = (weights_ == nullptr)
+          ? EvalSoftmaxTiled<false>(score)
+          : EvalSoftmaxTiled<true>(score);
+      return std::vector<double>(1, sum_loss / sum_weights_);
+    }
+    return MulticlassMetric<MultiErrorMetric>::Eval(score, objective);
+  }
+
   inline static double LossOnPoint(label_t label, std::vector<double>* score, const Config& config) {
     size_t k = static_cast<size_t>(label);
     auto& ref_score = *score;
@@ -173,12 +271,137 @@ class MultiErrorMetric: public MulticlassMetric<MultiErrorMetric> {
       return "multi_error@" + std::to_string(config.multi_error_top_k);
     }
   }
+
+ private:
+  template <bool USE_WEIGHTS>
+  double EvalSoftmaxTiled(const double* score) const {
+    const int num_threads = std::max(1, OMP_NUM_THREADS());
+    const data_size_t tile_rows = (num_class_ <= 512) ? 64 : ((num_class_ <= 2048) ? 32 : 16);
+    const size_t stride = static_cast<size_t>(num_data_);
+    const int top_k = config_.multi_error_top_k;
+    std::vector<double> thread_sums(static_cast<size_t>(num_threads), 0.0);
+
+    #pragma omp parallel for num_threads(num_threads) schedule(static, 1)
+    for (int tid = 0; tid < num_threads; ++tid) {
+      data_size_t start = 0;
+      data_size_t end = 0;
+      StaticThreadRange(num_data_, num_threads, tid, &start, &end);
+      if (start >= end) {
+        continue;
+      }
+      double s_true[kMaxMetricTileRows];
+      double s_lo[kMaxMetricTileRows];
+      double s_hi[kMaxMetricTileRows];
+      double max_val[kMaxMetricTileRows];
+      int num_larger[kMaxMetricTileRows];
+      int near_tie[kMaxMetricTileRows];
+      int has_nan[kMaxMetricTileRows];
+      std::vector<double> exact_rec;
+      double thread_loss = 0.0;
+
+      for (data_size_t i0 = start; i0 < end; ) {
+        const data_size_t b = std::min(tile_rows, end - i0);
+        for (data_size_t j = 0; j < b; ++j) {
+          const size_t lbl = static_cast<size_t>(label_[i0 + j]);
+          const double st = score[lbl * stride + static_cast<size_t>(i0 + j)];
+          const double margin = std::max(1e-11, std::fabs(st) * 1e-11);
+          s_true[j] = st;
+          s_lo[j] = st - margin;
+          s_hi[j] = st + margin;
+          num_larger[j] = 0;
+          near_tie[j] = 0;
+          has_nan[j] = (st == st) ? 0 : 1;
+        }
+        {
+          const double* score_0 = score + static_cast<size_t>(i0);
+          for (data_size_t j = 0; j < b; ++j) {
+            const double s = score_0[j];
+            const double st = s_true[j];
+            max_val[j] = s;
+            num_larger[j] += static_cast<int>(s >= st);
+            near_tie[j] |= static_cast<int>(s != st) & static_cast<int>(s >= s_lo[j]) & static_cast<int>(s <= s_hi[j]);
+            has_nan[j] |= static_cast<int>(!(s == s));
+          }
+        }
+        for (int k = 1; k < num_class_; ++k) {
+          const double* score_k = score + static_cast<size_t>(k) * stride + static_cast<size_t>(i0);
+          for (data_size_t j = 0; j < b; ++j) {
+            const double s = score_k[j];
+            const double st = s_true[j];
+            max_val[j] = std::max(s, max_val[j]);
+            num_larger[j] += static_cast<int>(s >= st);
+            near_tie[j] |= static_cast<int>(s != st) & static_cast<int>(s >= s_lo[j]) & static_cast<int>(s <= s_hi[j]);
+            has_nan[j] |= static_cast<int>(!(s == s));
+          }
+        }
+
+        // Certified fast path: if finite, no NaNs, no near-ties within +/- 1e-11 * max(1, |s_true|), and
+        // s_true - max_val >= -650 (so exp(s_true - max_val) / wsum is strictly normal and strictly ordered
+        // vs exp(s - max_val) / wsum for every s outside [s_lo, s_hi] even with ~1-ulp libm exp error),
+        // raw score comparison is 100% bit-identical to Common::Softmax + LossOnPoint.
+        // Any uncertified row runs exact Common::Softmax + LossOnPoint.
+        for (data_size_t j = 0; j < b; ++j) {
+          double pt_loss = 0.0;
+          const bool certified = (near_tie[j] == 0) && (has_nan[j] == 0) &&
+                                 std::isfinite(s_true[j]) && std::isfinite(max_val[j]) &&
+                                 ((s_true[j] - max_val[j]) >= -650.0);
+          if (certified) {
+            pt_loss = (num_larger[j] > top_k) ? 1.0 : 0.0;
+          } else {
+            if (exact_rec.empty()) {
+              exact_rec.resize(static_cast<size_t>(num_class_));
+            }
+            for (int k = 0; k < num_class_; ++k) {
+              exact_rec[static_cast<size_t>(k)] = score[static_cast<size_t>(k) * stride + static_cast<size_t>(i0 + j)];
+            }
+            Common::Softmax(&exact_rec);
+            pt_loss = MultiErrorMetric::LossOnPoint(label_[i0 + j], &exact_rec, config_);
+          }
+          if constexpr (USE_WEIGHTS) {
+            thread_loss += pt_loss * weights_[i0 + j];
+          } else {
+            thread_loss += pt_loss;
+          }
+        }
+        i0 += b;
+      }
+      thread_sums[static_cast<size_t>(tid)] = thread_loss;
+    }
+
+    double sum_loss = 0.0;
+    for (int tid = 0; tid < num_threads; ++tid) {
+      sum_loss += thread_sums[static_cast<size_t>(tid)];
+    }
+    return sum_loss;
+  }
 };
 
 /*! \brief Logloss for multiclass task */
 class MultiSoftmaxLoglossMetric: public MulticlassMetric<MultiSoftmaxLoglossMetric> {
  public:
   explicit MultiSoftmaxLoglossMetric(const Config& config) :MulticlassMetric<MultiSoftmaxLoglossMetric>(config) {}
+
+  std::vector<double> Eval(const double* score, const ObjectiveFunction* objective) const override {
+    if (num_data_ <= 0) {
+      return std::vector<double>(1, 0.0 / sum_weights_);
+    }
+    if (objective == nullptr) {
+      const double sum_loss = (weights_ == nullptr)
+          ? EvalDirectImpl<false>(score)
+          : EvalDirectImpl<true>(score);
+      return std::vector<double>(1, sum_loss / sum_weights_);
+    }
+    if (objective->DescribeOutputTransform().kind == ObjectiveFunction::OutputTransformKind::kSoftmax &&
+        objective->NumModelPerIteration() == num_class_ &&
+        objective->NumPredictOneRow() == num_class_ &&
+        num_class_ > 0) {
+      const double sum_loss = (weights_ == nullptr)
+          ? EvalSoftmaxTiled<false>(score)
+          : EvalSoftmaxTiled<true>(score);
+      return std::vector<double>(1, sum_loss / sum_weights_);
+    }
+    return MulticlassMetric<MultiSoftmaxLoglossMetric>::Eval(score, objective);
+  }
 
   inline static double LossOnPoint(label_t label, std::vector<double>* score, const Config&) {
     size_t k = static_cast<size_t>(label);
@@ -192,6 +415,173 @@ class MultiSoftmaxLoglossMetric: public MulticlassMetric<MultiSoftmaxLoglossMetr
 
   inline static const std::string Name(const Config&) {
     return "multi_logloss";
+  }
+
+ private:
+  template <bool USE_WEIGHTS>
+  double EvalDirectImpl(const double* score) const {
+    const int num_threads = std::max(1, OMP_NUM_THREADS());
+    const size_t stride = static_cast<size_t>(num_data_);
+    const double neg_log_eps = -std::log(kEpsilon);
+    std::vector<double> thread_sums(static_cast<size_t>(num_threads), 0.0);
+
+    #pragma omp parallel for num_threads(num_threads) schedule(static, 1)
+    for (int tid = 0; tid < num_threads; ++tid) {
+      data_size_t start = 0;
+      data_size_t end = 0;
+      StaticThreadRange(num_data_, num_threads, tid, &start, &end);
+      double thread_loss = 0.0;
+      for (data_size_t i = start; i < end; ++i) {
+        const size_t k = static_cast<size_t>(label_[i]);
+        const double prob = score[k * stride + static_cast<size_t>(i)];
+        const double pt_loss = (prob > kEpsilon) ? static_cast<double>(-std::log(prob)) : neg_log_eps;
+        if constexpr (USE_WEIGHTS) {
+          thread_loss += pt_loss * weights_[i];
+        } else {
+          thread_loss += pt_loss;
+        }
+      }
+      thread_sums[static_cast<size_t>(tid)] = thread_loss;
+    }
+
+    double sum_loss = 0.0;
+    for (int tid = 0; tid < num_threads; ++tid) {
+      sum_loss += thread_sums[static_cast<size_t>(tid)];
+    }
+    return sum_loss;
+  }
+
+  template <bool USE_WEIGHTS>
+  double EvalSoftmaxTiled(const double* score) const {
+    const int num_threads = std::max(1, OMP_NUM_THREADS());
+    const data_size_t tile_rows = (num_class_ <= 512) ? 64 : ((num_class_ <= 2048) ? 32 : 16);
+    const size_t stride = static_cast<size_t>(num_data_);
+    const double neg_log_eps = -std::log(kEpsilon);
+    std::vector<double> thread_sums(static_cast<size_t>(num_threads), 0.0);
+
+    #pragma omp parallel for num_threads(num_threads) schedule(static, 1)
+    for (int tid = 0; tid < num_threads; ++tid) {
+      data_size_t start = 0;
+      data_size_t end = 0;
+      StaticThreadRange(num_data_, num_threads, tid, &start, &end);
+      if (start >= end) {
+        continue;
+      }
+      double max_val[kMaxMetricTileRows];
+      double wsum[kMaxMetricTileRows];
+      double thread_loss = 0.0;
+
+      if (num_class_ <= 56) {
+        const data_size_t max_b = std::min(tile_rows, end - start);
+        std::vector<double> exp_buf(static_cast<size_t>(max_b) * static_cast<size_t>(num_class_));
+        double* exp_base = exp_buf.data();
+        for (data_size_t i0 = start; i0 < end; ) {
+          const data_size_t b = std::min(tile_rows, end - i0);
+          const size_t b_sz = static_cast<size_t>(b);
+
+          // Pass 1: stage score tile into L1-resident buffer and compute row-wise max in exact k = 0..K-1 order.
+          {
+            const double* score_0 = score + static_cast<size_t>(i0);
+            for (data_size_t j = 0; j < b; ++j) {
+              const double s = score_0[j];
+              exp_base[j] = s;
+              max_val[j] = s;
+            }
+          }
+          for (int k = 1; k < num_class_; ++k) {
+            const double* score_k = score + static_cast<size_t>(k) * stride + static_cast<size_t>(i0);
+            double* exp_k = exp_base + static_cast<size_t>(k) * b_sz;
+            for (data_size_t j = 0; j < b; ++j) {
+              const double s = score_k[j];
+              exp_k[j] = s;
+              max_val[j] = std::max(s, max_val[j]);
+            }
+          }
+
+          // Pass 2: branchless exp(s - max_val) in-place and accumulate wsum in exact k = 0..K-1 order.
+          for (data_size_t j = 0; j < b; ++j) {
+            wsum[j] = 0.0;
+          }
+          for (int k = 0; k < num_class_; ++k) {
+            double* exp_k = exp_base + static_cast<size_t>(k) * b_sz;
+            #if defined(_MSC_VER)
+            #pragma loop(no_vector)
+            #endif
+            for (data_size_t j = 0; j < b; ++j) {
+              const double e = std::exp(exp_k[j] - max_val[j]);
+              exp_k[j] = e;
+              wsum[j] += e;
+            }
+          }
+
+          // Pass 3: single exact division p_label = exp_buf[label] / wsum and logloss accumulation.
+          for (data_size_t j = 0; j < b; ++j) {
+            const size_t lbl = static_cast<size_t>(label_[i0 + j]);
+            const double prob = exp_base[lbl * b_sz + static_cast<size_t>(j)] / wsum[j];
+            const double pt_loss = (prob > kEpsilon) ? static_cast<double>(-std::log(prob)) : neg_log_eps;
+            if constexpr (USE_WEIGHTS) {
+              thread_loss += pt_loss * weights_[i0 + j];
+            } else {
+              thread_loss += pt_loss;
+            }
+          }
+          i0 += b;
+        }
+      } else {
+        for (data_size_t i0 = start; i0 < end; ) {
+          const data_size_t b = std::min(tile_rows, end - i0);
+
+          // Pass 1: row-wise max over contiguous class slices in exact k = 0..K-1 order.
+          {
+            const double* score_0 = score + static_cast<size_t>(i0);
+            for (data_size_t j = 0; j < b; ++j) {
+              max_val[j] = score_0[j];
+            }
+          }
+          for (int k = 1; k < num_class_; ++k) {
+            const double* score_k = score + static_cast<size_t>(k) * stride + static_cast<size_t>(i0);
+            for (data_size_t j = 0; j < b; ++j) {
+              max_val[j] = std::max(score_k[j], max_val[j]);
+            }
+          }
+
+          // Pass 2: branchless exp(s - max_val) and accumulate wsum in exact k = 0..K-1 order.
+          for (data_size_t j = 0; j < b; ++j) {
+            wsum[j] = 0.0;
+          }
+          for (int k = 0; k < num_class_; ++k) {
+            const double* score_k = score + static_cast<size_t>(k) * stride + static_cast<size_t>(i0);
+            #if defined(_MSC_VER)
+            #pragma loop(no_vector)
+            #endif
+            for (data_size_t j = 0; j < b; ++j) {
+              wsum[j] += std::exp(score_k[j] - max_val[j]);
+            }
+          }
+
+          // Pass 3: compute only exp_true / wsum (1 exp + 1 div per row) and accumulate logloss.
+          for (data_size_t j = 0; j < b; ++j) {
+            const size_t lbl = static_cast<size_t>(label_[i0 + j]);
+            const double e_true = std::exp(score[lbl * stride + static_cast<size_t>(i0 + j)] - max_val[j]);
+            const double prob = e_true / wsum[j];
+            const double pt_loss = (prob > kEpsilon) ? static_cast<double>(-std::log(prob)) : neg_log_eps;
+            if constexpr (USE_WEIGHTS) {
+              thread_loss += pt_loss * weights_[i0 + j];
+            } else {
+              thread_loss += pt_loss;
+            }
+          }
+          i0 += b;
+        }
+      }
+      thread_sums[static_cast<size_t>(tid)] = thread_loss;
+    }
+
+    double sum_loss = 0.0;
+    for (int tid = 0; tid < num_threads; ++tid) {
+      sum_loss += thread_sums[static_cast<size_t>(tid)];
+    }
+    return sum_loss;
   }
 };
 
