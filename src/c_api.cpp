@@ -97,11 +97,11 @@ static void CheckPredictType(int predict_type) {
 #ifndef LGB_R_BUILD
 template <typename ArrowT>
 static inline void FillArrowNumericTile(const ArrowChunkedArray::StructChunk::Column& col,
-                                        int64_t local_start, int32_t count, int num_feature, int col_idx,
+                                        int64_t local_start, int32_t count, int row_stride, int col_idx,
                                         double* tile_buf) {
   const ArrowT* src = static_cast<const ArrowT*>(col.data);
   const int64_t base = col.offset + local_start;
-  const size_t stride = static_cast<size_t>(num_feature);
+  const size_t stride = static_cast<size_t>(row_stride);
   double* dst = tile_buf + static_cast<size_t>(col_idx);
   if (col.validity == nullptr) {
     for (int32_t r = 0; r < count; ++r) {
@@ -119,11 +119,11 @@ static inline void FillArrowNumericTile(const ArrowChunkedArray::StructChunk::Co
 }
 
 static inline void FillArrowBoolTile(const ArrowChunkedArray::StructChunk::Column& col,
-                                     int64_t local_start, int32_t count, int num_feature, int col_idx,
+                                     int64_t local_start, int32_t count, int row_stride, int col_idx,
                                      double* tile_buf) {
   const uint8_t* bits = static_cast<const uint8_t*>(col.data);
   const int64_t base = col.offset + local_start;
-  const size_t stride = static_cast<size_t>(num_feature);
+  const size_t stride = static_cast<size_t>(row_stride);
   double* dst = tile_buf + static_cast<size_t>(col_idx);
   if (col.validity == nullptr) {
     for (int32_t r = 0; r < count; ++r) {
@@ -142,41 +142,41 @@ static inline void FillArrowBoolTile(const ArrowChunkedArray::StructChunk::Colum
 
 static inline void FillArrowColumnTile(enum ArrowType col_type,
                                        const ArrowChunkedArray::StructChunk::Column& col,
-                                       int64_t local_start, int32_t count, int num_feature, int col_idx,
+                                       int64_t local_start, int32_t count, int row_stride, int col_idx,
                                        double* tile_buf) {
   switch (col_type) {
     case NANOARROW_TYPE_DOUBLE:
-      FillArrowNumericTile<double>(col, local_start, count, num_feature, col_idx, tile_buf);
+      FillArrowNumericTile<double>(col, local_start, count, row_stride, col_idx, tile_buf);
       break;
     case NANOARROW_TYPE_FLOAT:
-      FillArrowNumericTile<float>(col, local_start, count, num_feature, col_idx, tile_buf);
+      FillArrowNumericTile<float>(col, local_start, count, row_stride, col_idx, tile_buf);
       break;
     case NANOARROW_TYPE_INT8:
-      FillArrowNumericTile<int8_t>(col, local_start, count, num_feature, col_idx, tile_buf);
+      FillArrowNumericTile<int8_t>(col, local_start, count, row_stride, col_idx, tile_buf);
       break;
     case NANOARROW_TYPE_INT16:
-      FillArrowNumericTile<int16_t>(col, local_start, count, num_feature, col_idx, tile_buf);
+      FillArrowNumericTile<int16_t>(col, local_start, count, row_stride, col_idx, tile_buf);
       break;
     case NANOARROW_TYPE_INT32:
-      FillArrowNumericTile<int32_t>(col, local_start, count, num_feature, col_idx, tile_buf);
+      FillArrowNumericTile<int32_t>(col, local_start, count, row_stride, col_idx, tile_buf);
       break;
     case NANOARROW_TYPE_INT64:
-      FillArrowNumericTile<int64_t>(col, local_start, count, num_feature, col_idx, tile_buf);
+      FillArrowNumericTile<int64_t>(col, local_start, count, row_stride, col_idx, tile_buf);
       break;
     case NANOARROW_TYPE_UINT8:
-      FillArrowNumericTile<uint8_t>(col, local_start, count, num_feature, col_idx, tile_buf);
+      FillArrowNumericTile<uint8_t>(col, local_start, count, row_stride, col_idx, tile_buf);
       break;
     case NANOARROW_TYPE_UINT16:
-      FillArrowNumericTile<uint16_t>(col, local_start, count, num_feature, col_idx, tile_buf);
+      FillArrowNumericTile<uint16_t>(col, local_start, count, row_stride, col_idx, tile_buf);
       break;
     case NANOARROW_TYPE_UINT32:
-      FillArrowNumericTile<uint32_t>(col, local_start, count, num_feature, col_idx, tile_buf);
+      FillArrowNumericTile<uint32_t>(col, local_start, count, row_stride, col_idx, tile_buf);
       break;
     case NANOARROW_TYPE_UINT64:
-      FillArrowNumericTile<uint64_t>(col, local_start, count, num_feature, col_idx, tile_buf);
+      FillArrowNumericTile<uint64_t>(col, local_start, count, row_stride, col_idx, tile_buf);
       break;
     case NANOARROW_TYPE_BOOL:
-      FillArrowBoolTile(col, local_start, count, num_feature, col_idx, tile_buf);
+      FillArrowBoolTile(col, local_start, count, row_stride, col_idx, tile_buf);
       break;
     default:
       Log::Fatal("Unsupported Arrow type: %s", ArrowTypeString(col_type));
@@ -294,12 +294,15 @@ static inline void CopyDenseIntRow(const T* src, int32_t nrow, int32_t ncol, int
 // returns the input pointer directly with zero copies and zero writes.
 static inline const double* PrepareDenseRow(const void* data, int data_type, int32_t nrow, int32_t ncol,
                                             int is_row_major, int32_t row_idx, int num_feature,
-                                            std::vector<double>* scratch) {
+                                            std::vector<double>* scratch, bool need_sanitize = true) {
   CheckDensePredictInput(data_type, ncol);
   const int copy_cols = std::min<int>(ncol, num_feature);
   if (data_type == C_API_DTYPE_FLOAT64 && is_row_major && ncol >= num_feature) {
     const double* row_ptr = reinterpret_cast<const double*>(data) +
                             static_cast<size_t>(row_idx) * static_cast<size_t>(ncol);
+    if (!need_sanitize) {
+      return row_ptr;
+    }
     bool clean = true;
     for (int j = 0; j < num_feature; ++j) {
       const double v = row_ptr[j];
@@ -435,6 +438,132 @@ static inline const double* PrepareDenseBatchRow(const void* data, int data_type
     std::memset(dst_slot + copy_cols, 0, sizeof(double) * static_cast<size_t>(num_feature - copy_cols));
   }
   return dst_slot;
+}
+
+// Pad row stride by 1 cache line (8 doubles) when num_feature is a multiple of 64 to avoid
+// L1d set-conflict aliasing and 4K-aliasing stalls during column-outer staging and 4-row evaluation.
+static inline int PaddedStageRowStride(int num_feature) {
+  return (num_feature >= 64 && num_feature <= INT32_MAX - 8 && (num_feature & 63) == 0)
+             ? (num_feature + 8)
+             : num_feature;
+}
+
+// Column-outer 8x8 micro-tiled transpose for staging a contiguous row block [row_start, row_start + block_rows)
+// from a column-major dense matrix into a row-major double[block_rows * row_stride] staging buffer.
+// Reads 8 source columns sequentially into an 8x8 local tile and writes 8-double contiguous rows into dst.
+// Caller guarantees columns [copy_cols, num_feature) of dst are already zero-initialized.
+template <typename T, typename ConvertFn>
+static void StageColMajorTile(const T* src, int32_t nrow, int32_t row_start,
+                              int32_t block_rows, int copy_cols, int row_stride,
+                              double* dst, ConvertFn&& convert) {
+  constexpr int kTileR = 8;
+  constexpr int kTileC = 8;
+  const size_t src_stride = static_cast<size_t>(nrow);
+  const size_t dst_stride = static_cast<size_t>(row_stride);
+
+  int j0 = 0;
+  for (; j0 <= copy_cols - kTileC; j0 += kTileC) {
+    int32_t r0 = 0;
+    for (; r0 <= block_rows - kTileR; r0 += kTileR) {
+      double tile[kTileC][kTileR];
+      const size_t row_off = static_cast<size_t>(row_start) + static_cast<size_t>(r0);
+      for (int c = 0; c < kTileC; ++c) {
+        const T* col = src + static_cast<size_t>(j0 + c) * src_stride + row_off;
+        for (int r = 0; r < kTileR; ++r) {
+          tile[c][r] = convert(col[r]);
+        }
+      }
+      for (int r = 0; r < kTileR; ++r) {
+        double* out = dst + static_cast<size_t>(r0 + r) * dst_stride + static_cast<size_t>(j0);
+        for (int c = 0; c < kTileC; ++c) {
+          out[c] = tile[c][r];
+        }
+      }
+    }
+    if (r0 < block_rows) {
+      const int32_t rem_r = block_rows - r0;
+      const size_t row_off = static_cast<size_t>(row_start) + static_cast<size_t>(r0);
+      for (int c = 0; c < kTileC; ++c) {
+        const T* col = src + static_cast<size_t>(j0 + c) * src_stride + row_off;
+        double* out = dst + static_cast<size_t>(r0) * dst_stride + static_cast<size_t>(j0 + c);
+        for (int32_t r = 0; r < rem_r; ++r) {
+          out[static_cast<size_t>(r) * dst_stride] = convert(col[r]);
+        }
+      }
+    }
+  }
+  for (int j = j0; j < copy_cols; ++j) {
+    const T* col = src + static_cast<size_t>(j) * src_stride + static_cast<size_t>(row_start);
+    double* out = dst + static_cast<size_t>(j);
+    for (int32_t r = 0; r < block_rows; ++r) {
+      out[static_cast<size_t>(r) * dst_stride] = convert(col[r]);
+    }
+  }
+}
+
+static void StageColMajorDenseBlock(const void* data, int data_type, int32_t nrow, int32_t ncol,
+                                    int32_t row_start, int32_t block_rows, int num_feature,
+                                    int row_stride, bool need_sanitize, double* dst) {
+  const int copy_cols = std::min<int>(ncol, num_feature);
+  auto sanitize = [](double v) -> double {
+    return (std::fabs(v) > kZeroThreshold || std::isnan(v)) ? v : 0.0;
+  };
+  switch (data_type) {
+    case C_API_DTYPE_FLOAT64: {
+      const double* src = reinterpret_cast<const double*>(data);
+      if (need_sanitize) {
+        StageColMajorTile(src, nrow, row_start, block_rows, copy_cols, row_stride, dst, sanitize);
+      } else {
+        StageColMajorTile(src, nrow, row_start, block_rows, copy_cols, row_stride, dst,
+                          [](double v) -> double { return v; });
+      }
+      break;
+    }
+    case C_API_DTYPE_FLOAT32: {
+      const float* src = reinterpret_cast<const float*>(data);
+      if (need_sanitize) {
+        StageColMajorTile(src, nrow, row_start, block_rows, copy_cols, row_stride, dst,
+                          [&](float x) -> double { return sanitize(static_cast<double>(x)); });
+      } else {
+        StageColMajorTile(src, nrow, row_start, block_rows, copy_cols, row_stride, dst,
+                          [](float x) -> double { return static_cast<double>(x); });
+      }
+      break;
+    }
+    case C_API_DTYPE_INT8:
+      StageColMajorTile(reinterpret_cast<const int8_t*>(data), nrow, row_start, block_rows,
+                        copy_cols, row_stride, dst, [](int8_t x) -> double { return static_cast<double>(x); });
+      break;
+    case C_API_DTYPE_INT16:
+      StageColMajorTile(reinterpret_cast<const int16_t*>(data), nrow, row_start, block_rows,
+                        copy_cols, row_stride, dst, [](int16_t x) -> double { return static_cast<double>(x); });
+      break;
+    case C_API_DTYPE_UINT8:
+      StageColMajorTile(reinterpret_cast<const uint8_t*>(data), nrow, row_start, block_rows,
+                        copy_cols, row_stride, dst, [](uint8_t x) -> double { return static_cast<double>(x); });
+      break;
+    case C_API_DTYPE_UINT16:
+      StageColMajorTile(reinterpret_cast<const uint16_t*>(data), nrow, row_start, block_rows,
+                        copy_cols, row_stride, dst, [](uint16_t x) -> double { return static_cast<double>(x); });
+      break;
+    case C_API_DTYPE_FLOAT16: {
+      const uint16_t* src = reinterpret_cast<const uint16_t*>(data);
+      if (need_sanitize) {
+        StageColMajorTile(src, nrow, row_start, block_rows, copy_cols, row_stride, dst,
+                          [&](uint16_t bits) -> double {
+                            return sanitize(static_cast<double>(Falcata::Common::HalfBitsToFloat(bits)));
+                          });
+      } else {
+        StageColMajorTile(src, nrow, row_start, block_rows, copy_cols, row_stride, dst,
+                          [](uint16_t bits) -> double {
+                            return static_cast<double>(Falcata::Common::HalfBitsToFloat(bits));
+                          });
+      }
+      break;
+    }
+    default:
+      Log::Fatal("Unknown data type in dense matrix prediction");
+  }
 }
 
 static inline void CheckCSRDataTypes(int indptr_type, int data_type, const char* err_msg) {
@@ -730,7 +859,6 @@ static void TransposeCSCToCSR(const void* col_ptr, int col_ptr_type, const int32
 // Single row predictor to abstract away caching logic
 class SingleRowPredictorInner {
  public:
-  PredictFunction predict_function;
   int64_t num_pred_in_one_row;
 
   SingleRowPredictorInner(int predict_type, Boosting* boosting, const Config& config, int start_iter, int num_iter) {
@@ -753,7 +881,6 @@ class SingleRowPredictorInner {
     predictor_.reset(new Predictor(boosting, start_iter, iter_, is_raw_score, is_predict_leaf, predict_contrib,
                                    early_stop_, early_stop_freq_, early_stop_margin_));
     num_pred_in_one_row = boosting->NumPredictOneRow(start_iter, iter_, is_predict_leaf, predict_contrib);
-    predict_function = predictor_->GetPredictFunction();
     num_total_model_ = boosting->NumberOfTotalModel();
   }
 
@@ -766,6 +893,10 @@ class SingleRowPredictorInner {
       start_iter_ == start_iter &&
       iter_ == iter &&
       num_total_model_ == boosting->NumberOfTotalModel();
+  }
+
+  inline const PredictFunction& GetPredictFunction() const {
+    return predictor_->GetPredictFunction();
   }
 
   const Predictor* predictor() const { return predictor_.get(); }
@@ -830,7 +961,7 @@ struct SingleRowPredictor {
     RefreshInnerLocked();
 
     auto one_row = get_row_fun(0);
-    single_row_predictor_inner->predict_function(one_row, out_result);
+    single_row_predictor_inner->GetPredictFunction()(one_row, out_result);
 
     *out_len = single_row_predictor_inner->num_pred_in_one_row;
   }
@@ -844,8 +975,11 @@ struct SingleRowPredictor {
     if (data_type == C_API_DTYPE_FLOAT32 && num_cols >= pred->num_feature() && pred->SupportsDenseFloat()) {
       pred->PredictDenseRowFloat(reinterpret_cast<const float*>(data), out_result);
     } else {
+      const bool need_sanitize =
+          (predict_type_ != C_API_PREDICT_NORMAL && predict_type_ != C_API_PREDICT_RAW_SCORE) ||
+          pred->needs_zero_threshold_sanitize();
       const double* row_ptr = PrepareDenseRow(
-          data, data_type, 1, num_cols, /*is_row_major=*/1, 0, pred->num_feature(), &dense_row_buf_);
+          data, data_type, 1, num_cols, /*is_row_major=*/1, 0, pred->num_feature(), &dense_row_buf_, need_sanitize);
       pred->PredictDenseRow(row_ptr, out_result);
     }
     *out_len = single_row_predictor_inner->num_pred_in_one_row;
@@ -1422,85 +1556,83 @@ class Booster {
     const auto& single_row_predictor = single_row_predictor_[predict_type];
     auto one_row = get_row_fun(0);
     auto pred_wrt_ptr = out_result;
-    single_row_predictor->predict_function(one_row, pred_wrt_ptr);
+    single_row_predictor->GetPredictFunction()(one_row, pred_wrt_ptr);
 
     *out_len = single_row_predictor->num_pred_in_one_row;
   }
 
   void PredictSingleRowDense(int start_iteration, int num_iteration, int predict_type,
                              const void* data, int data_type, int32_t ncol, int is_row_major,
-                             const Config& config, double* out_result, int64_t* out_len) {
-    CheckPredictType(predict_type);
+                             const Config& config, double* out_result, int64_t* out_len) const {
     CheckDensePredictInput(data_type, ncol);
     static thread_local std::vector<double> tl_row_buf;
-    {
-      SHARED_LOCK(mutex_);
-      if (!config.predict_disable_shape_check && ncol != boosting_->MaxFeatureIdx() + 1) {
-        Log::Fatal("The number of features in data (%d) is not the same as it was in training data (%d).\n"
-                   "You can set ``predict_disable_shape_check=true`` to discard this error, "
-                   "but please be aware what you are doing.",
-                   ncol, boosting_->MaxFeatureIdx() + 1);
-      }
-      const auto& cached = single_row_predictor_[predict_type];
-      if (cached != nullptr && cached->IsPredictorEqual(config, start_iteration, num_iteration, boosting_.get())) {
-        const Predictor* pred = cached->predictor();
-        // For a single row (nrow == 1), row-major and column-major have identical contiguous layout.
-        if (data_type == C_API_DTYPE_FLOAT32 && ncol >= pred->num_feature() && pred->SupportsDenseFloat()) {
-          pred->PredictDenseRowFloat(reinterpret_cast<const float*>(data), out_result);
-        } else {
-          const double* row_ptr = PrepareDenseRow(
-              data, data_type, 1, ncol, is_row_major, 0, pred->num_feature(), &tl_row_buf);
-          pred->PredictDenseRow(row_ptr, out_result);
-        }
-        *out_len = cached->num_pred_in_one_row;
-        return;
-      }
-    }
-    // Cache miss: refresh under exclusive lock, then predict directly.
-    UNIQUE_LOCK(mutex_);
-    if (!config.predict_disable_shape_check && ncol != boosting_->MaxFeatureIdx() + 1) {
-      Log::Fatal("The number of features in data (%d) is not the same as it was in training data (%d).\n"
-                 "You can set ``predict_disable_shape_check=true`` to discard this error, "
-                 "but please be aware what you are doing.",
-                 ncol, boosting_->MaxFeatureIdx() + 1);
-    }
-    auto& slot = single_row_predictor_[predict_type];
-    if (slot == nullptr || !slot->IsPredictorEqual(config, start_iteration, num_iteration, boosting_.get())) {
-      slot.reset(new SingleRowPredictorInner(predict_type, boosting_.get(), config, start_iteration, num_iteration));
-    }
-    const Predictor* pred = slot->predictor();
-    if (data_type == C_API_DTYPE_FLOAT32 && ncol >= pred->num_feature() && pred->SupportsDenseFloat()) {
-      pred->PredictDenseRowFloat(reinterpret_cast<const float*>(data), out_result);
-    } else {
-      const double* row_ptr = PrepareDenseRow(
-          data, data_type, 1, ncol, is_row_major, 0, pred->num_feature(), &tl_row_buf);
-      pred->PredictDenseRow(row_ptr, out_result);
-    }
-    *out_len = slot->num_pred_in_one_row;
-  }
-
-  void PredictDense(int start_iteration, int num_iteration, int predict_type,
-                    const void* data, int data_type, int32_t nrow, int32_t ncol, int is_row_major,
-                    const Config& config, double* out_result, int64_t* out_len) const {
-    CheckDensePredictInput(data_type, ncol);
     SHARED_LOCK(mutex_);
     auto predictor = CreatePredictor(start_iteration, num_iteration, predict_type, ncol, config);
-    const int64_t num_pred_in_one_row = predictor->num_pred_one_row();
+    // For a single row (nrow == 1), row-major and column-major have identical contiguous layout.
+    if (data_type == C_API_DTYPE_FLOAT32 && ncol >= predictor.num_feature() && predictor.SupportsDenseFloat()) {
+      predictor.PredictDenseRowFloat(reinterpret_cast<const float*>(data), out_result);
+      *out_len = predictor.num_pred_one_row();
+      return;
+    }
+    const bool need_sanitize =
+        (predict_type != C_API_PREDICT_NORMAL && predict_type != C_API_PREDICT_RAW_SCORE) ||
+        predictor.needs_zero_threshold_sanitize();
+    const double* row_ptr = PrepareDenseRow(
+        data, data_type, 1, ncol, is_row_major, 0, predictor.num_feature(), &tl_row_buf, need_sanitize);
+    predictor.PredictDenseRow(row_ptr, out_result);
+    *out_len = predictor.num_pred_one_row();
+  }
+
+  void PredictDenseMat(int start_iteration, int num_iteration, int predict_type,
+                       const void* data, int data_type, int32_t nrow, int32_t ncol, int is_row_major,
+                       const Config& config, double* out_result, int64_t* out_len) const {
+    CheckDensePredictInput(data_type, ncol);
+    SHARED_LOCK(mutex_);
+    const int num_feature = boosting_->MaxFeatureIdx() + 1;
+    // Preserve Predictor's sparse-map memory bound for very wide (>100K-feature) inputs unless the input is
+    // row-major float64, or flat-eligible row-major float32 (normal/raw, no early stopping), with
+    // ncol >= num_feature: those read the caller's rows in place with no staging buffer.
+    const bool direct_f64 = (data_type == C_API_DTYPE_FLOAT64 && is_row_major && ncol >= num_feature);
+    const bool use_batch =
+        (predict_type == C_API_PREDICT_NORMAL || predict_type == C_API_PREDICT_RAW_SCORE ||
+         predict_type == C_API_PREDICT_LEAF_INDEX) &&
+        nrow >= 4 &&
+        (num_feature <= 100000 || direct_f64 ||
+         (data_type == C_API_DTYPE_FLOAT32 && is_row_major && ncol >= num_feature &&
+          predict_type != C_API_PREDICT_LEAF_INDEX && !config.pred_early_stop &&
+          boosting_->SupportsDenseFloatPredict()));
+    if (use_batch) {
+      PredictDenseBatchLocked(start_iteration, num_iteration, predict_type, data, data_type,
+                              nrow, ncol, is_row_major, config, out_result, out_len);
+    } else {
+      PredictDenseLocked(start_iteration, num_iteration, predict_type, data, data_type,
+                         nrow, ncol, is_row_major, config, out_result, out_len);
+    }
+  }
+
+  void PredictDenseLocked(int start_iteration, int num_iteration, int predict_type,
+                          const void* data, int data_type, int32_t nrow, int32_t ncol, int is_row_major,
+                          const Config& config, double* out_result, int64_t* out_len) const {
+    auto predictor = CreatePredictor(start_iteration, num_iteration, predict_type, ncol, config);
+    const int64_t num_pred_in_one_row = predictor.num_pred_one_row();
     if (nrow <= 0) {
       *out_len = 0;
       return;
     }
-    const int num_feature = predictor->num_feature();
+    const int num_feature = predictor.num_feature();
+    const bool need_sanitize =
+        (predict_type != C_API_PREDICT_NORMAL && predict_type != C_API_PREDICT_RAW_SCORE) ||
+        predictor.needs_zero_threshold_sanitize();
     const int n_threads = OMP_NUM_THREADS();
-    const int64_t work = static_cast<int64_t>(nrow) * std::max<int>(1, predictor->num_trees_in_range());
+    const int64_t work = static_cast<int64_t>(nrow) * std::max<int>(1, predictor.num_trees_in_range());
     // For nrow == 1, column-major and row-major have identical contiguous layout (NumPy marks 1xM as F-contiguous).
     const bool direct_f32 = (data_type == C_API_DTYPE_FLOAT32 && (is_row_major || nrow == 1) &&
-                             ncol >= num_feature && predictor->SupportsDenseFloat());
+                             ncol >= num_feature && predictor.SupportsDenseFloat());
     if (direct_f32) {
       const float* base = reinterpret_cast<const float*>(data);
       if (nrow <= 1 || n_threads <= 1 || (nrow < 16 && work < 4096)) {
         for (int32_t i = 0; i < nrow; ++i) {
-          predictor->PredictDenseRowFloat(
+          predictor.PredictDenseRowFloat(
               base + static_cast<size_t>(i) * static_cast<size_t>(ncol),
               out_result + static_cast<size_t>(num_pred_in_one_row) * i);
         }
@@ -1509,7 +1641,7 @@ class Booster {
         #pragma omp parallel for num_threads(n_threads) schedule(static)
         for (int32_t i = 0; i < nrow; ++i) {
           OMP_LOOP_EX_BEGIN();
-          predictor->PredictDenseRowFloat(
+          predictor.PredictDenseRowFloat(
               base + static_cast<size_t>(i) * static_cast<size_t>(ncol),
               out_result + static_cast<size_t>(num_pred_in_one_row) * i);
           OMP_LOOP_EX_END();
@@ -1523,8 +1655,8 @@ class Booster {
       std::vector<double> row_buf;
       for (int32_t i = 0; i < nrow; ++i) {
         const double* row_ptr = PrepareDenseRow(
-            data, data_type, nrow, ncol, is_row_major, i, num_feature, &row_buf);
-        predictor->PredictDenseRow(row_ptr, out_result + static_cast<size_t>(num_pred_in_one_row) * i);
+            data, data_type, nrow, ncol, is_row_major, i, num_feature, &row_buf, need_sanitize);
+        predictor.PredictDenseRow(row_ptr, out_result + static_cast<size_t>(num_pred_in_one_row) * i);
       }
     } else {
       OMP_INIT_EX();
@@ -1535,8 +1667,8 @@ class Booster {
         for (int32_t i = 0; i < nrow; ++i) {
           OMP_LOOP_EX_BEGIN();
           const double* row_ptr = PrepareDenseRow(
-              data, data_type, nrow, ncol, is_row_major, i, num_feature, &row_buf);
-          predictor->PredictDenseRow(row_ptr, out_result + static_cast<size_t>(num_pred_in_one_row) * i);
+              data, data_type, nrow, ncol, is_row_major, i, num_feature, &row_buf, need_sanitize);
+          predictor.PredictDenseRow(row_ptr, out_result + static_cast<size_t>(num_pred_in_one_row) * i);
           OMP_LOOP_EX_END();
         }
       }
@@ -1551,20 +1683,23 @@ class Booster {
     CheckDensePredictInput(data_type, ncol);
     SHARED_LOCK(mutex_);
     auto predictor = CreatePredictor(start_iteration, num_iteration, predict_type, ncol, config);
-    const int64_t num_pred_in_one_row = predictor->num_pred_one_row();
+    const int64_t num_pred_in_one_row = predictor.num_pred_one_row();
     if (nrow <= 0) {
       *out_len = 0;
       return;
     }
-    const int num_feature = predictor->num_feature();
+    const int num_feature = predictor.num_feature();
+    const bool need_sanitize =
+        (predict_type != C_API_PREDICT_NORMAL && predict_type != C_API_PREDICT_RAW_SCORE) ||
+        predictor.needs_zero_threshold_sanitize();
     const int n_threads = OMP_NUM_THREADS();
-    const int64_t work = static_cast<int64_t>(nrow) * std::max<int>(1, predictor->num_trees_in_range());
+    const int64_t work = static_cast<int64_t>(nrow) * std::max<int>(1, predictor.num_trees_in_range());
     const bool direct_f32 = (data_type == C_API_DTYPE_FLOAT32 && ncol >= num_feature &&
-                             predictor->SupportsDenseFloat());
+                             predictor.SupportsDenseFloat());
     if (direct_f32) {
       if (nrow <= 1 || n_threads <= 1 || (nrow < 16 && work < 4096)) {
         for (int32_t i = 0; i < nrow; ++i) {
-          predictor->PredictDenseRowFloat(
+          predictor.PredictDenseRowFloat(
               reinterpret_cast<const float*>(data[i]),
               out_result + static_cast<size_t>(num_pred_in_one_row) * i);
         }
@@ -1573,7 +1708,7 @@ class Booster {
         #pragma omp parallel for num_threads(n_threads) schedule(static)
         for (int32_t i = 0; i < nrow; ++i) {
           OMP_LOOP_EX_BEGIN();
-          predictor->PredictDenseRowFloat(
+          predictor.PredictDenseRowFloat(
               reinterpret_cast<const float*>(data[i]),
               out_result + static_cast<size_t>(num_pred_in_one_row) * i);
           OMP_LOOP_EX_END();
@@ -1587,8 +1722,8 @@ class Booster {
       std::vector<double> row_buf;
       for (int32_t i = 0; i < nrow; ++i) {
         const double* row_ptr = PrepareDenseRow(
-            data[i], data_type, 1, ncol, /*is_row_major=*/1, 0, num_feature, &row_buf);
-        predictor->PredictDenseRow(row_ptr, out_result + static_cast<size_t>(num_pred_in_one_row) * i);
+            data[i], data_type, 1, ncol, /*is_row_major=*/1, 0, num_feature, &row_buf, need_sanitize);
+        predictor.PredictDenseRow(row_ptr, out_result + static_cast<size_t>(num_pred_in_one_row) * i);
       }
     } else {
       OMP_INIT_EX();
@@ -1599,8 +1734,8 @@ class Booster {
         for (int32_t i = 0; i < nrow; ++i) {
           OMP_LOOP_EX_BEGIN();
           const double* row_ptr = PrepareDenseRow(
-              data[i], data_type, 1, ncol, /*is_row_major=*/1, 0, num_feature, &row_buf);
-          predictor->PredictDenseRow(row_ptr, out_result + static_cast<size_t>(num_pred_in_one_row) * i);
+              data[i], data_type, 1, ncol, /*is_row_major=*/1, 0, num_feature, &row_buf, need_sanitize);
+          predictor.PredictDenseRow(row_ptr, out_result + static_cast<size_t>(num_pred_in_one_row) * i);
           OMP_LOOP_EX_END();
         }
       }
@@ -1609,7 +1744,7 @@ class Booster {
     *out_len = num_pred_in_one_row * nrow;
   }
 
-  std::shared_ptr<Predictor> CreatePredictor(int start_iteration, int num_iteration, int predict_type, int ncol, const Config& config) const {
+  Predictor CreatePredictor(int start_iteration, int num_iteration, int predict_type, int ncol, const Config& config) const {
     CheckPredictType(predict_type);
     if (!config.predict_disable_shape_check && ncol != boosting_->MaxFeatureIdx() + 1) {
       Log::Fatal("The number of features in data (%d) is not the same as it was in training data (%d).\n" \
@@ -1628,8 +1763,8 @@ class Booster {
       is_raw_score = false;
     }
 
-    return std::make_shared<Predictor>(boosting_.get(), start_iteration, num_iteration, is_raw_score, is_predict_leaf, predict_contrib,
-                        config.pred_early_stop, config.pred_early_stop_freq, config.pred_early_stop_margin);
+    return Predictor(boosting_.get(), start_iteration, num_iteration, is_raw_score, is_predict_leaf, predict_contrib,
+                     config.pred_early_stop, config.pred_early_stop_freq, config.pred_early_stop_margin);
   }
 
 #ifndef LGB_R_BUILD
@@ -1640,12 +1775,12 @@ class Booster {
     const int ncol = static_cast<int>(col_types.size());
     SHARED_LOCK(mutex_);
     auto predictor = CreatePredictor(start_iteration, num_iteration, predict_type, ncol, config);
-    const int64_t num_pred_in_one_row = predictor->num_pred_one_row();
+    const int64_t num_pred_in_one_row = predictor.num_pred_one_row();
     if (total_rows <= 0) {
       *out_len = 0;
       return;
     }
-    const int num_feature = predictor->num_feature();
+    const int num_feature = predictor.num_feature();
     const int copy_cols = std::min<int>(ncol, num_feature);
     const int n_threads = OMP_NUM_THREADS();
 
@@ -1653,7 +1788,7 @@ class Booster {
     // (>100K-feature) model receives a narrow Arrow table (<1% of features).
     if (num_feature > 100000 && static_cast<size_t>(ncol) < static_cast<size_t>(0.01 * num_feature) &&
         predict_type != C_API_PREDICT_CONTRIB) {
-      auto pred_fun = predictor->GetPredictFunction();
+      auto pred_fun = predictor.GetPredictFunction();
       for (const auto& sc : chunks) {
         const int64_t chunk_len = sc.length;
         const int chunk_threads = static_cast<int>(std::min<int64_t>(n_threads, chunk_len));
@@ -1696,7 +1831,8 @@ class Booster {
     }
 
     constexpr int32_t kMaxArrowTileRows = 64;
-    const size_t row_bytes = std::max<size_t>(1, static_cast<size_t>(num_feature)) * sizeof(double);
+    const int tile_stride = PaddedStageRowStride(num_feature);
+    const size_t row_bytes = std::max<size_t>(1, static_cast<size_t>(tile_stride)) * sizeof(double);
     int32_t tile_rows = std::max<int32_t>(
         1, std::min<int32_t>(kMaxArrowTileRows, static_cast<int32_t>((256u * 1024u) / row_bytes)));
     if (n_threads > 1 && static_cast<int64_t>(total_rows) < static_cast<int64_t>(tile_rows) * n_threads) {
@@ -1711,7 +1847,12 @@ class Booster {
       chunk_tile_offsets[ci + 1] = chunk_tile_offsets[ci] + n_tiles;
     }
     const int64_t num_tasks = chunk_tile_offsets.back();
-    const size_t tile_buf_elems = static_cast<size_t>(tile_rows) * static_cast<size_t>(num_feature);
+    const size_t tile_buf_elems = static_cast<size_t>(tile_rows) * static_cast<size_t>(tile_stride);
+    // Match PredictDenseBatchInRange's batch eligibility (skip row_ptrs setup when it would fall back per-row).
+    const bool use_dense_batch =
+        predict_type == C_API_PREDICT_LEAF_INDEX ||
+        ((predict_type == C_API_PREDICT_NORMAL || predict_type == C_API_PREDICT_RAW_SCORE) &&
+         !config.pred_early_stop);
 
     auto run_task = [&](int64_t ti, std::vector<double>* tile_buf) {
       if (tile_buf->empty()) {
@@ -1726,20 +1867,20 @@ class Booster {
       double* buf = tile_buf->data();
       for (int j = 0; j < copy_cols; ++j) {
         FillArrowColumnTile(col_types[static_cast<size_t>(j)], sc.columns[static_cast<size_t>(j)],
-                            local_start, count, num_feature, j, buf);
+                            local_start, count, tile_stride, j, buf);
       }
-      if (predict_type == C_API_PREDICT_LEAF_INDEX && count >= 4) {
+      if (use_dense_batch && count >= 4) {
         const double* row_ptrs[kMaxArrowTileRows];
         for (int32_t r = 0; r < count; ++r) {
-          row_ptrs[r] = buf + static_cast<size_t>(r) * static_cast<size_t>(num_feature);
+          row_ptrs[r] = buf + static_cast<size_t>(r) * static_cast<size_t>(tile_stride);
         }
-        predictor->PredictDenseBatch(
+        predictor.PredictDenseBatch(
             row_ptrs, count,
             out_result + static_cast<size_t>(global_row) * static_cast<size_t>(num_pred_in_one_row));
       } else {
         for (int32_t r = 0; r < count; ++r) {
-          predictor->PredictDenseRow(
-              buf + static_cast<size_t>(r) * static_cast<size_t>(num_feature),
+          predictor.PredictDenseRow(
+              buf + static_cast<size_t>(r) * static_cast<size_t>(tile_stride),
               out_result + static_cast<size_t>(global_row + r) * static_cast<size_t>(num_pred_in_one_row));
         }
       }
@@ -1769,74 +1910,60 @@ class Booster {
   }
 #endif  // LGB_R_BUILD
 
-  bool ShouldUseDenseBatch(int predict_type, int data_type, int32_t nrow, int32_t ncol,
-                           int is_row_major, bool pred_early_stop) const {
-    if ((predict_type != C_API_PREDICT_NORMAL && predict_type != C_API_PREDICT_RAW_SCORE &&
-         predict_type != C_API_PREDICT_LEAF_INDEX) ||
-        nrow < 4 || ncol < 0) {
-      return false;
-    }
-    SHARED_LOCK(mutex_);
-    const int num_feature = boosting_->MaxFeatureIdx() + 1;
-    // Preserve Predictor's sparse-map memory bound for very wide (>100K-feature) inputs unless
-    // the input is row-major float64 or flat-eligible row-major float32 (without early stopping)
-    // with ncol >= num_feature, which read directly in place with zero staging buffer.
-    if (num_feature > 100000) {
-      const bool direct_f64 = (data_type == C_API_DTYPE_FLOAT64 && is_row_major && ncol >= num_feature);
-      const bool direct_f32 = (data_type == C_API_DTYPE_FLOAT32 && is_row_major && ncol >= num_feature &&
-                               predict_type != C_API_PREDICT_LEAF_INDEX && !pred_early_stop &&
-                               boosting_->SupportsDenseFloatPredict());
-      if (!direct_f64 && !direct_f32) {
-        return false;
-      }
-    }
-    return true;
-  }
-
-  void PredictDenseBatch(int start_iteration, int num_iteration, int predict_type,
-                         const void* data, int data_type, int32_t nrow, int32_t ncol, int is_row_major,
-                         const Config& config, double* out_result, int64_t* out_len) const {
-    CheckDensePredictInput(data_type, ncol);
-    SHARED_LOCK(mutex_);
+  void PredictDenseBatchLocked(int start_iteration, int num_iteration, int predict_type,
+                               const void* data, int data_type, int32_t nrow, int32_t ncol, int is_row_major,
+                               const Config& config, double* out_result, int64_t* out_len) const {
     auto predictor = CreatePredictor(start_iteration, num_iteration, predict_type, ncol, config);
-    const int64_t num_pred_in_one_row = predictor->num_pred_one_row();
+    const int64_t num_pred_in_one_row = predictor.num_pred_one_row();
     if (nrow <= 0) {
       *out_len = 0;
       return;
     }
-    const int num_feature = predictor->num_feature();
-    const int n_threads = OMP_NUM_THREADS();
+    const int num_feature = predictor.num_feature();
+    // Batches below kSerialBatchWork row x tree evaluations (tens of microseconds) run serially:
+    // waking the team costs more than it saves. Anything larger runs on the full team, never a
+    // smaller one: when a region asks libgomp for fewer threads than the previous one, the
+    // surplus pool threads exit and the next full-size region (e.g. a large batch) has to
+    // re-create them, so a per-call thread cap turns mixed batch sizes into thread churn.
+    constexpr int64_t kSerialBatchWork = 1024;
+    const int max_threads = OMP_NUM_THREADS();
+    const int64_t work = static_cast<int64_t>(nrow) * std::max<int>(1, predictor.num_trees_in_range());
+    const int active_threads = (max_threads > 1 && work >= kSerialBatchWork) ? max_threads : 1;
+    const bool direct_f64 = (data_type == C_API_DTYPE_FLOAT64 && is_row_major && ncol >= num_feature);
+    const bool need_sanitize = predictor.needs_zero_threshold_sanitize();
+
     constexpr int32_t kMaxRowBlock = 64;
 
     if (data_type == C_API_DTYPE_FLOAT32 && is_row_major && ncol >= num_feature &&
-        predictor->SupportsDenseFloat()) {
-      int32_t row_block = kMaxRowBlock;
-      if (n_threads > 1 && static_cast<int64_t>(nrow) < static_cast<int64_t>(kMaxRowBlock) * n_threads) {
-        row_block = std::max<int32_t>(
-            1, static_cast<int32_t>((static_cast<int64_t>(nrow) + n_threads - 1) / n_threads));
+        predictor.SupportsDenseFloat()) {
+      // Native float32: traverse the caller's rows in place (no staging, no sanitization).
+      int32_t f32_row_block = kMaxRowBlock;
+      if (active_threads > 1 && static_cast<int64_t>(nrow) < static_cast<int64_t>(kMaxRowBlock) * active_threads) {
+        f32_row_block = std::max<int32_t>(
+            1, static_cast<int32_t>((static_cast<int64_t>(nrow) + active_threads - 1) / active_threads));
       }
-      const int64_t num_blocks = (static_cast<int64_t>(nrow) + row_block - 1) / row_block;
+      const int64_t f32_num_blocks = (static_cast<int64_t>(nrow) + f32_row_block - 1) / f32_row_block;
       const float* base_all = reinterpret_cast<const float*>(data);
       auto run_block_f32 = [&](int64_t blk) {
-        const int32_t row_start = static_cast<int32_t>(blk * row_block);
-        const int32_t block_rows = std::min<int32_t>(row_block, nrow - row_start);
+        const int32_t row_start = static_cast<int32_t>(blk * f32_row_block);
+        const int32_t block_rows = std::min<int32_t>(f32_row_block, nrow - row_start);
         const float* row_ptrs[kMaxRowBlock];
         const float* base = base_all + static_cast<size_t>(row_start) * static_cast<size_t>(ncol);
         for (int32_t r = 0; r < block_rows; ++r) {
           row_ptrs[r] = base + static_cast<size_t>(r) * static_cast<size_t>(ncol);
         }
-        predictor->PredictDenseBatchFloat(
+        predictor.PredictDenseBatchFloat(
             row_ptrs, block_rows,
             out_result + static_cast<size_t>(num_pred_in_one_row) * static_cast<size_t>(row_start));
       };
-      if (num_blocks <= 1 || n_threads <= 1) {
-        for (int64_t blk = 0; blk < num_blocks; ++blk) {
+      if (f32_num_blocks <= 1 || active_threads <= 1) {
+        for (int64_t blk = 0; blk < f32_num_blocks; ++blk) {
           run_block_f32(blk);
         }
       } else {
         OMP_INIT_EX();
-        #pragma omp parallel for num_threads(n_threads) schedule(static)
-        for (int64_t blk = 0; blk < num_blocks; ++blk) {
+        #pragma omp parallel for num_threads(active_threads) schedule(static)
+        for (int64_t blk = 0; blk < f32_num_blocks; ++blk) {
           OMP_LOOP_EX_BEGIN();
           run_block_f32(blk);
           OMP_LOOP_EX_END();
@@ -1847,22 +1974,23 @@ class Booster {
       return;
     }
 
-    const bool direct_f64 = (data_type == C_API_DTYPE_FLOAT64 && is_row_major && ncol >= num_feature);
-    const bool need_sanitize = predictor->needs_zero_threshold_sanitize();
-
+    const int col_stage_stride = !is_row_major ? PaddedStageRowStride(num_feature) : num_feature;
     int32_t max_block = kMaxRowBlock;
     if (!direct_f64 || need_sanitize) {
-      const size_t row_bytes = std::max<size_t>(1, static_cast<size_t>(num_feature)) * sizeof(double);
+      const size_t row_bytes = std::max<size_t>(1, static_cast<size_t>(col_stage_stride)) * sizeof(double);
       max_block = std::max<int32_t>(
           1, std::min<int32_t>(kMaxRowBlock, static_cast<int32_t>((1024u * 1024u) / row_bytes)));
     }
     int32_t row_block = max_block;
-    if (n_threads > 1 && static_cast<int64_t>(nrow) < static_cast<int64_t>(max_block) * n_threads) {
-      row_block = std::max<int32_t>(1, static_cast<int32_t>((static_cast<int64_t>(nrow) + n_threads - 1) / n_threads));
+    if (active_threads > 1 && static_cast<int64_t>(nrow) < static_cast<int64_t>(max_block) * active_threads) {
+      row_block = std::max<int32_t>(
+          1, static_cast<int32_t>((static_cast<int64_t>(nrow) + active_threads - 1) / active_threads));
     }
     const int64_t num_blocks = (static_cast<int64_t>(nrow) + row_block - 1) / row_block;
 
-    auto run_block = [&](int64_t blk, std::vector<double>* stage_buf) {
+    constexpr size_t kStackStageDoubles = 2048;
+
+    auto run_block = [&](int64_t blk, double* stack_stage, std::vector<double>* stage_buf) {
       const int32_t row_start = static_cast<int32_t>(blk * row_block);
       const int32_t block_rows = std::min<int32_t>(row_block, nrow - row_start);
       const double* row_ptrs[kMaxRowBlock];
@@ -1872,14 +2000,39 @@ class Booster {
         for (int32_t r = 0; r < block_rows; ++r) {
           row_ptrs[r] = base + static_cast<size_t>(r) * static_cast<size_t>(ncol);
         }
+      } else if (!is_row_major) {
+        const size_t needed = static_cast<size_t>(block_rows) * static_cast<size_t>(col_stage_stride);
+        if (stage_buf->size() < needed) {
+          stage_buf->assign(needed, 0.0);
+        }
+        double* dst = stage_buf->data();
+        StageColMajorDenseBlock(data, data_type, nrow, ncol, row_start, block_rows, num_feature,
+                                col_stage_stride, need_sanitize, dst);
+        for (int32_t r = 0; r < block_rows; ++r) {
+          row_ptrs[r] = dst + static_cast<size_t>(r) * static_cast<size_t>(col_stage_stride);
+        }
       } else {
         const size_t needed = static_cast<size_t>(block_rows) * static_cast<size_t>(num_feature);
-        if (!direct_f64 && stage_buf->size() < needed) {
-          stage_buf->assign(needed, 0.0);
+        double* stage_base = nullptr;
+        auto ensure_stage = [&]() -> double* {
+          if (stage_base == nullptr) {
+            if (needed <= kStackStageDoubles) {
+              stage_base = stack_stage;
+            } else {
+              if (stage_buf->size() < needed) {
+                stage_buf->resize(needed);
+              }
+              stage_base = stage_buf->data();
+            }
+          }
+          return stage_base;
+        };
+        if (!direct_f64) {
+          ensure_stage();
         }
         for (int32_t r = 0; r < block_rows; ++r) {
           if (!direct_f64) {
-            double* slot = stage_buf->data() + static_cast<size_t>(r) * static_cast<size_t>(num_feature);
+            double* slot = stage_base + static_cast<size_t>(r) * static_cast<size_t>(num_feature);
             row_ptrs[r] = PrepareDenseBatchRow(data, data_type, nrow, ncol, is_row_major,
                                                row_start + r, num_feature, slot);
           } else {
@@ -1896,36 +2049,35 @@ class Booster {
             if (clean) {
               row_ptrs[r] = row_ptr;
             } else {
-              if (stage_buf->size() < needed) {
-                stage_buf->assign(needed, 0.0);
-              }
-              double* slot = stage_buf->data() + static_cast<size_t>(r) * static_cast<size_t>(num_feature);
+              double* slot = ensure_stage() + static_cast<size_t>(r) * static_cast<size_t>(num_feature);
               CopyDenseFloatRow(reinterpret_cast<const double*>(data), nrow, ncol, /*is_row_major=*/1,
-                                     row_start + r, num_feature, slot);
+                                row_start + r, num_feature, slot);
               row_ptrs[r] = slot;
             }
           }
         }
       }
-      predictor->PredictDenseBatch(
+      predictor.PredictDenseBatch(
           row_ptrs, block_rows,
           out_result + static_cast<size_t>(num_pred_in_one_row) * static_cast<size_t>(row_start));
     };
 
-    if (num_blocks <= 1 || n_threads <= 1) {
+    if (num_blocks <= 1 || active_threads <= 1) {
+      double stack_stage[kStackStageDoubles];
       std::vector<double> stage_buf;
       for (int64_t blk = 0; blk < num_blocks; ++blk) {
-        run_block(blk, &stage_buf);
+        run_block(blk, stack_stage, &stage_buf);
       }
     } else {
       OMP_INIT_EX();
-      #pragma omp parallel num_threads(n_threads)
+      #pragma omp parallel num_threads(active_threads)
       {
+        double stack_stage[kStackStageDoubles];
         std::vector<double> stage_buf;
         #pragma omp for schedule(static)
         for (int64_t blk = 0; blk < num_blocks; ++blk) {
           OMP_LOOP_EX_BEGIN();
-          run_block(blk, &stage_buf);
+          run_block(blk, stack_stage, &stage_buf);
           OMP_LOOP_EX_END();
         }
       }
@@ -1995,7 +2147,7 @@ class Booster {
     CheckCSRDataTypes(indptr_type, data_type, "Unknown data type in RowFunctionFromCSR");
     SHARED_LOCK(mutex_);
     auto predictor = CreatePredictor(start_iteration, num_iteration, predict_type, ncol, config);
-    const int64_t num_pred_in_one_row = predictor->num_pred_one_row();
+    const int64_t num_pred_in_one_row = predictor.num_pred_one_row();
     if (nrow <= 0) {
       *out_len = 0;
       return;
@@ -2005,7 +2157,7 @@ class Booster {
       std::vector<double> dense_buf;
       std::unordered_map<int, double> map_buf;
       for (int32_t i = 0; i < nrow; ++i) {
-        PredictCSRRowDirect(predictor.get(), indptr, indptr_type, indices, data, data_type, i,
+        PredictCSRRowDirect(&predictor, indptr, indptr_type, indices, data, data_type, i,
                             &dense_buf, &map_buf,
                             out_result + static_cast<size_t>(num_pred_in_one_row) * i);
       }
@@ -2018,7 +2170,7 @@ class Booster {
         #pragma omp for schedule(static)
         for (int32_t i = 0; i < nrow; ++i) {
           OMP_LOOP_EX_BEGIN();
-          PredictCSRRowDirect(predictor.get(), indptr, indptr_type, indices, data, data_type, i,
+          PredictCSRRowDirect(&predictor, indptr, indptr_type, indices, data, data_type, i,
                               &dense_buf, &map_buf,
                               out_result + static_cast<size_t>(num_pred_in_one_row) * i);
           OMP_LOOP_EX_END();
@@ -2036,12 +2188,12 @@ class Booster {
     CheckCSRDataTypes(col_ptr_type, data_type, "Unknown data type in CSC matrix");
     SHARED_LOCK(mutex_);
     auto predictor = CreatePredictor(start_iteration, num_iteration, predict_type, ncol, config);
-    const int64_t num_pred_in_one_row = predictor->num_pred_one_row();
+    const int64_t num_pred_in_one_row = predictor.num_pred_one_row();
     if (nrow <= 0) {
       *out_len = 0;
       return;
     }
-    const int num_feature = predictor->num_feature();
+    const int num_feature = predictor.num_feature();
     const int copy_cols = std::max<int>(0, std::min<int>(ncol, num_feature));
     const int n_threads = static_cast<int>(std::min<int64_t>(OMP_NUM_THREADS(), nrow));
     std::vector<int64_t> csr_indptr;
@@ -2054,7 +2206,7 @@ class Booster {
       std::vector<double> dense_buf;
       std::unordered_map<int, double> map_buf;
       for (int32_t i = 0; i < nrow; ++i) {
-        PredictCSRRowTyped(predictor.get(), csr_indices.data(), csr_values.data(),
+        PredictCSRRowTyped(&predictor, csr_indices.data(), csr_values.data(),
                            csr_indptr[static_cast<size_t>(i)], csr_indptr[static_cast<size_t>(i) + 1],
                            &dense_buf, &map_buf,
                            out_result + static_cast<size_t>(num_pred_in_one_row) * i);
@@ -2068,7 +2220,7 @@ class Booster {
         #pragma omp for schedule(static)
         for (int32_t i = 0; i < nrow; ++i) {
           OMP_LOOP_EX_BEGIN();
-          PredictCSRRowTyped(predictor.get(), csr_indices.data(), csr_values.data(),
+          PredictCSRRowTyped(&predictor, csr_indices.data(), csr_values.data(),
                              csr_indptr[static_cast<size_t>(i)], csr_indptr[static_cast<size_t>(i) + 1],
                              &dense_buf, &map_buf,
                              out_result + static_cast<size_t>(num_pred_in_one_row) * i);
@@ -2094,7 +2246,7 @@ class Booster {
       predict_contrib = true;
     }
     int64_t num_pred_in_one_row = boosting_->NumPredictOneRow(start_iteration, num_iteration, is_predict_leaf, predict_contrib);
-    auto pred_fun = predictor->GetPredictFunction();
+    auto pred_fun = predictor.GetPredictFunction();
     const int n_threads = OMP_NUM_THREADS();
     if (nrow <= 1 || n_threads <= 1) {
       for (int i = 0; i < nrow; ++i) {
@@ -2124,7 +2276,7 @@ class Booster {
                      int32_t** out_indices, void** out_data, int data_type,
                      bool* is_data_float32_ptr, int num_matrices) const {
     auto predictor = CreatePredictor(start_iteration, num_iteration, predict_type, ncol, config);
-    auto pred_sparse_fun = predictor->GetPredictSparseFunction();
+    auto pred_sparse_fun = predictor.GetPredictSparseFunction();
     std::vector<std::vector<std::unordered_map<int, double>>>& agg = *agg_ptr;
     OMP_INIT_EX();
     #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static)
@@ -2262,7 +2414,7 @@ class Booster {
     // Get the number of trees per iteration (for multiclass scenario we output multiple sparse matrices)
     int num_matrices = boosting_->NumModelPerIteration();
     auto predictor = CreatePredictor(start_iteration, num_iteration, predict_type, ncol, config);
-    auto pred_sparse_fun = predictor->GetPredictSparseFunction();
+    auto pred_sparse_fun = predictor.GetPredictSparseFunction();
     bool is_col_ptr_int32 = false;
     bool is_data_float32 = false;
     // one column per input feature plus the expected value, which sits at the model's feature count: with
@@ -2643,11 +2795,14 @@ class Booster {
 #endif  // USE_CUDA
 
  private:
-  /*! \brief the model changed: device copies of it are stale */
+  /*! \brief the model changed: device copies and cached single-row predictors are stale */
   void InvalidateDevicePredictor() {
 #ifdef USE_CUDA
     cuda_predictor_.Invalidate();
 #endif  // USE_CUDA
+    for (int i = 0; i < PREDICTOR_TYPES; ++i) {
+      single_row_predictor_[i].reset();
+    }
   }
 #ifdef USE_CUDA
   /*! \brief the model packed for the CUDA predictor, kept across predictions until the model changes */
@@ -6291,13 +6446,8 @@ int FLC_BoosterPredictForMat(BoosterHandle handle,
   const Config& config = GetPredictionConfig(parameter, &owned_config);
   OMP_SET_NUM_THREADS(config.num_threads);
   Booster* ref_booster = reinterpret_cast<Booster*>(handle);
-  if (ref_booster->ShouldUseDenseBatch(predict_type, data_type, nrow, ncol, is_row_major, config.pred_early_stop)) {
-    ref_booster->PredictDenseBatch(start_iteration, num_iteration, predict_type, data, data_type,
-                                   nrow, ncol, is_row_major, config, out_result, out_len);
-  } else {
-    ref_booster->PredictDense(start_iteration, num_iteration, predict_type, data, data_type,
-                              nrow, ncol, is_row_major, config, out_result, out_len);
-  }
+  ref_booster->PredictDenseMat(start_iteration, num_iteration, predict_type, data, data_type,
+                               nrow, ncol, is_row_major, config, out_result, out_len);
   API_END();
 }
 

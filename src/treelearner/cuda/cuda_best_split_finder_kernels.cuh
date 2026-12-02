@@ -8,6 +8,7 @@
 #ifdef USE_CUDA
 
 #include "cuda_best_split_finder.hpp"
+#include "cuda_best_split_finder_common.cuh"
 
 #include <Falcata/cuda/cuda_rocm_interop.h>
 
@@ -43,81 +44,6 @@ __device__ __forceinline__ const hist_t* FeatureHistPtr(const hist_t* hist_in_le
     hist_in_leaf + (hist_offset << 1);
 }
 
-// Definition of CPU's sequential categorical-threshold acceptance rule. The
-// reference implementation is FeatureHistogram::FindBestThresholdCategoricalInner
-// in src/treelearner/feature_histogram.cpp; this replays it for a single
-// threshold index `i` and returns whether CPU would evaluate a split there.
-//
-// Rule. Categories are sorted by their gradient/hessian ratio and scanned in
-// that fixed order. Groups form *sequentially* over the scan: a running counter
-// accumulates category counts, a threshold is a candidate iff its accumulated
-// group has reached `min_data_per_group`, and the counter resets to zero at
-// every accepted candidate. Acceptance therefore depends on which earlier
-// thresholds were accepted, so it cannot be expressed as an independent
-// per-thread predicate -- hence the O(i) replay (i < max_cat_threshold, default
-// 32, so this is cheaper than materialising a mask in shared memory).
-//
-// This rule *is* the specification: min_data_per_group has no external canon
-// (the sorted-category scan is Fisher-1958-canonical, but the per-group minimum
-// is Falcata's own regularization heuristic), so the CPU routine above is the
-// reference, not merely "whatever CPU happens to do". The previous CUDA
-// approximation `left_count >= min_data_per_group && right_count >=
-// min_data_per_group` is a different rule and picked a different categorical
-// split than CPU whenever min_data_per_group landed near the per-category counts.
-//
-// Preconditions, each matching the CPU scan exactly:
-//  * `sum_left_hessian_prefix` is the inclusive prefix sum of the sorted
-//    per-category hessians with kEpsilon folded into element 0 -- CPU starts
-//    `sum_left_hessian = kEpsilon`. Both call sites satisfy this by construction:
-//    they add kEpsilon to the first entry before the prefix scan and hand this
-//    routine the very same prefix buffer the gain computation reads.
-//  * Residual count-rounding caveat: CPU accumulates left_count as the sum of
-//    per-category roundings (`left_count += RoundInt(hess * cnt_factor)`), while
-//    here -- as everywhere else in the CUDA finder -- left_count is the rounding
-//    of the summed hessian (`RoundInt(sum_left_hessian * cnt_factor)`). The two
-//    agree for unit-hessian objectives and can differ by a category otherwise.
-//    This is pre-existing CUDA behaviour, not introduced by the group check.
-template <typename PREFIX_PTR_T>
-__device__ __forceinline__ bool SequentialCategoricalGroupAccepted(
-  const PREFIX_PTR_T sum_left_hessian_prefix,
-  const data_size_t* left_count_prefix,
-  const int i,
-  const int num_thresholds,
-  const data_size_t num_data,
-  const double sum_hessians,
-  const data_size_t min_data_in_leaf,
-  const double min_sum_hessian_in_leaf,
-  const int min_data_per_group) {
-  data_size_t last_accepted_left_count = 0;
-  for (int j = 0; j < num_thresholds; ++j) {
-    const double sum_left_hessian = sum_left_hessian_prefix[j];
-    const data_size_t left_count = left_count_prefix[j];
-    // CPU: `continue` -- the group counter keeps accumulating across skipped
-    // thresholds, which the left_count difference below accounts for.
-    if (left_count < min_data_in_leaf || sum_left_hessian < min_sum_hessian_in_leaf) {
-      continue;
-    }
-    const data_size_t right_count = num_data - left_count;
-    // CPU: `break` -- every threshold from here on is rejected, including i.
-    if (right_count < min_data_in_leaf || right_count < min_data_per_group) {
-      return false;
-    }
-    const double sum_right_hessian = sum_hessians - sum_left_hessian;
-    if (sum_right_hessian < min_sum_hessian_in_leaf) {
-      return false;
-    }
-    // CPU: cnt_cur_group == left_count - (left_count at last accepted threshold).
-    if (left_count - last_accepted_left_count < min_data_per_group) {
-      continue;
-    }
-    last_accepted_left_count = left_count;
-    if (j == i) {
-      return true;
-    }
-  }
-  return false;
-}
-
 // Single-pass bitmask version of SequentialCategoricalGroupAccepted for
 // num_thresholds <= 64: run once in lane 0 so every thread reads bit `i`
 // instead of replaying the O(K) loop K times in parallel. Bit j is 1 iff
@@ -131,12 +57,14 @@ __device__ __forceinline__ uint64_t ComputeCategoricalGroupAcceptedMask(
   const double sum_hessians,
   const data_size_t min_data_in_leaf,
   const double min_sum_hessian_in_leaf,
-  const int min_data_per_group) {
+  const int min_data_per_group,
+  const int hess_stride = 1,
+  const int cnt_stride = 1) {
   uint64_t mask = 0ull;
   data_size_t last_accepted_left_count = 0;
   for (int j = 0; j < num_thresholds; ++j) {
-    const double sum_left_hessian = sum_left_hessian_prefix[j];
-    const data_size_t left_count = left_count_prefix[j];
+    const double sum_left_hessian = sum_left_hessian_prefix[j * hess_stride];
+    const data_size_t left_count = left_count_prefix[j * cnt_stride];
     if (left_count < min_data_in_leaf || sum_left_hessian < min_sum_hessian_in_leaf) {
       continue;
     }
@@ -196,53 +124,6 @@ __device__ __forceinline__ bool CatCandidateSelected(uint64_t* state,
                                                      const int remaining_needed) {
   return CatSplitMix64(state) % static_cast<uint64_t>(remaining_cand) <
          static_cast<uint64_t>(remaining_needed);
-}
-
-// Per-type machine epsilon used to size the gain-tie tolerance. Spelled out as
-// device-safe constants (rather than std::numeric_limits, which is awkward in
-// device code) so the reductions can run in either fp64 (default) or fp32
-// (FALCATA_FP32_GAIN) gain arithmetic.
-template <typename GAIN_T>
-__device__ __forceinline__ constexpr GAIN_T GainTieEpsilon();
-template <>
-__device__ __forceinline__ constexpr double GainTieEpsilon<double>() { return 2.2204460492503131e-16; }
-template <>
-__device__ __forceinline__ constexpr float GainTieEpsilon<float>() { return 1.19209290e-07f; }
-
-// Gain-tie handling in the best-split reductions: ties break to the lower
-// thread index, which corresponds to the lower bin index (for REVERSE tasks,
-// lower thread index is earlier in CPU's reverse scan) -- matching CPU's
-// "first candidate in scan order wins" on a strict-'>' scan.
-//
-// In fp64 gain arithmetic the tie test is EXACT equality: the deterministic
-// constructs make both devices' histogram sums bit-equal, so equal candidates
-// produce bit-equal gains and (gain desc, index asc) is a TOTAL ORDER -- the
-// tree reduction is pairing-independent and lands on the same candidate CPU's
-// sequential scan does. A tolerance band here would break transitivity: a
-// chain of near-ties spanning more than one band lets a higher-index
-// candidate win without ever comparing against the true (lower-index) winner
-// -- observed as the #308-class plateau divergence, where a 2^-42 noise-gain
-// tie went to feature 2 while CPU took feature 0.
-//
-// Under FALCATA_FP32_GAIN the gains themselves are float-noisy, so exact
-// equality would degenerate to "never ties" and re-expose the plateau bug;
-// the fp32 specialization keeps a ~5000-epsilon band (~6e-4 relative) --
-// non-transitive in theory, but fp32 gain mode holds no bit-parity contract.
-//
-// The same helper flows through ReduceBestGain (warp + block reductions) into
-// every path -- the classic per-leaf kernels, the batched level kernels, the
-// graph-captured level bodies, and the cross-task SyncBestSplitForLeaf/Level
-// reductions -- so one definition fixes all of them. In the cross-task reduction
-// "lower thread index" is the lower TASK index; tasks are built feature-major /
-// direction-minor (InitCUDAFeatureMetaInfo), so a cross-feature plateau
-// tie-breaks to the lower feature index, matching the order CPU scans features.
-template <typename GAIN_T>
-__device__ __forceinline__ constexpr GAIN_T GainTieRelTol();
-template <>
-__device__ __forceinline__ constexpr double GainTieRelTol<double>() { return 0.0; }
-template <>
-__device__ __forceinline__ constexpr float GainTieRelTol<float>() {
-  return 5.0e3f * GainTieEpsilon<float>();
 }
 
 // CPU-order inclusive prefix sum: one thread accumulates lanes 0..i
@@ -380,76 +261,6 @@ __device__ __forceinline__ void GlobalMemorySequentialSubtractPair(
   __syncthreads();
   *grad = seq_sub_acc_grad;
   *hess = seq_sub_acc_hess;
-}
-
-template <typename GAIN_T>
-__device__ __forceinline__ bool OtherIsBetterWithTieBreak(
-    GAIN_T other_gain, GAIN_T gain, uint32_t other_thread_index, uint32_t thread_index) {
-  const GAIN_T tol = fmax(fabs(gain), fabs(other_gain)) * GainTieRelTol<GAIN_T>();
-  if (other_gain > gain + tol) {
-    return true;
-  }
-  if (fabs(other_gain - gain) <= tol && other_thread_index < thread_index) {
-    return true;
-  }
-  return false;
-}
-
-
-template <typename GAIN_T>
-__device__ void ReduceBestGainWarp(GAIN_T gain, bool found, uint32_t thread_index, GAIN_T* out_gain, bool* out_found, uint32_t* out_thread_index) {
-  const uint32_t mask = 0xffffffff;
-  const uint32_t warpLane = threadIdx.x % warpSize;
-  for (uint32_t offset = warpSize / 2; offset > 0; offset >>= 1) {
-    const bool other_found = __shfl_down_sync(mask, found, offset);
-    const GAIN_T other_gain = __shfl_down_sync(mask, gain, offset);
-    const uint32_t other_thread_index = __shfl_down_sync(mask, thread_index, offset);
-    const bool other_better = OtherIsBetterWithTieBreak(other_gain, gain, other_thread_index, thread_index);
-    if ((other_found && found && other_better) || (!found && other_found)) {
-      found = other_found;
-      gain = other_gain;
-      thread_index = other_thread_index;
-    }
-  }
-  if (warpLane == 0) {
-    *out_gain = gain;
-    *out_found = found;
-    *out_thread_index = thread_index;
-  }
-}
-
-template <typename GAIN_T>
-__device__ uint32_t ReduceBestGainBlock(GAIN_T gain, bool found, uint32_t thread_index) {
-  const uint32_t mask = 0xffffffff;
-  for (uint32_t offset = warpSize / 2; offset > 0; offset >>= 1) {
-    const bool other_found = __shfl_down_sync(mask, found, offset);
-    const GAIN_T other_gain = __shfl_down_sync(mask, gain, offset);
-    const uint32_t other_thread_index = __shfl_down_sync(mask, thread_index, offset);
-    const bool other_better = OtherIsBetterWithTieBreak(other_gain, gain, other_thread_index, thread_index);
-    if ((other_found && found && other_better) || (!found && other_found)) {
-      found = other_found;
-      gain = other_gain;
-      thread_index = other_thread_index;
-    }
-  }
-  return thread_index;
-}
-
-template <typename GAIN_T>
-__device__ uint32_t ReduceBestGain(GAIN_T gain, bool found, uint32_t thread_index,
-    GAIN_T* shared_gain_buffer, bool* shared_found_buffer, uint32_t* shared_thread_index_buffer) {
-  const uint32_t warpID = threadIdx.x / warpSize;
-  const uint32_t warpLane = threadIdx.x % warpSize;
-  const uint32_t num_warp = blockDim.x / warpSize;
-  ReduceBestGainWarp(gain, found, thread_index, shared_gain_buffer + warpID, shared_found_buffer + warpID, shared_thread_index_buffer + warpID);
-  __syncthreads();
-  if (warpID == 0) {
-    gain = warpLane < num_warp ? shared_gain_buffer[warpLane] : static_cast<GAIN_T>(kMinScore);
-    found = warpLane < num_warp ? shared_found_buffer[warpLane] : false;
-    thread_index = warpLane < num_warp ? shared_thread_index_buffer[warpLane] : 0;
-    thread_index = ReduceBestGainBlock(gain, found, thread_index);
-  }
-  return thread_index;
 }
 
 // ReduceBestGain for the numerical threshold scan. A found gain there is
@@ -806,6 +617,20 @@ __device__ __forceinline__ void SplitGainBoundsF32(
       *hi = __fadd_rn(gain, margin);
     }
   }
+}
+
+// Categorical split finders' FP32 gain bounds on SplitGainBoundsF32: their can_prune already excludes L1, smoothing,
+// max_delta_step, RAND and MC, so those arguments are constants. l2 is the lambda_l2 of the path in use (the sorted
+// path adds cat_l2) and l2_32 its fp32 rounding; outside l2 >= 0 and l2_32 <= 2^40 the bounds stay -inf / +inf, so
+// nothing is pruned.
+__device__ __forceinline__ void CatSplitGainBoundsF32(
+    const double sl_g, const double sl_h, const double sr_g, const double sr_h,
+    const double l2, const float l2_32, float* lo, float* hi) {
+  if (!(l2 >= 0.0) || !(l2_32 <= 0x1p40f)) {
+    return;
+  }
+  SplitGainBoundsF32<false, false>(sl_g, sl_h, sr_g, sr_h, /*l1=*/0.0, l2_32, /*ps32=*/0.0f, /*has_cap=*/false,
+                                   /*m32=*/0.0f, /*lc=*/0, /*rc=*/0, /*p32=*/0.0f, lo, hi);
 }
 
 // One-thread-per-(task, leaf) non-quantized fp64 numerical task scan shared by
@@ -1237,6 +1062,89 @@ __device__ __forceinline__ float BlockMaxF32(float value, float* shared_buffer) 
     value = fmaxf(value, __shfl_xor_sync(mask, value, offset));
   }
   return value;
+}
+
+// Warp-or-block maximum for fp32 pruning bounds: when all possible candidates live in
+// warp 0 (max_active_threads <= warpSize, e.g. max_cat_threshold <= 32 or one-hot <= 32),
+// reduces within warp 0 with zero __syncthreads() and zero shared memory. Otherwise falls
+// back to BlockMaxF32 (block-uniform call).
+__device__ __forceinline__ float CategoricalMaxBoundF32(
+    const float value, const int max_active_threads, float* shared_buffer) {
+  if (max_active_threads <= warpSize) {
+    if (threadIdx.x < static_cast<unsigned int>(warpSize)) {
+      float v = value;
+      const uint32_t mask = 0xffffffffu;
+      for (uint32_t offset = warpSize / 2; offset > 0; offset >>= 1) {
+        v = fmaxf(v, __shfl_xor_sync(mask, v, offset));
+      }
+      return v;
+    }
+    return -INFINITY;
+  }
+  return BlockMaxF32(value, shared_buffer);
+}
+
+// Certified fp32 prune test: returns true iff a candidate whose exact fp64 gain is
+// bounded above by `bound_hi` cannot beat either the best candidate lower bound `best_lo`
+// (with margin preserving strict order after subtracting min_gain_shift) or `min_shift_lo`
+// (exact round-down of min_gain_shift).
+__device__ __forceinline__ bool PrunedByGainBoundsF32(
+    const float bound_hi, const float best_lo, const float min_shift_lo) {
+  return (best_lo > 0.0f && bound_hi < best_lo - best_lo * kSplitGainCutMargin) ||
+         (min_shift_lo > 0.0f && bound_hi < min_shift_lo);
+}
+
+// Disjoint-lifetime shared scratch for fp32 pruning bounds and fp64 ReduceBestGain.
+union CatReduceScratch {
+  double gain[WARPSIZE];
+  float prune[WARPSIZE];
+};
+
+// Exact shared-memory replica of GlobalMemoryPrefixSum<T>(buf, orig_len) restricted to
+// the first `len` elements (0 < len <= blockDim.x <= orig_len). Uses the identical
+// chunk size K = ceil(orig_len / blockDim.x) and ShufflePrefixSumExclusive tree so every
+// element in [0, len) has the exact bit-for-bit FP64 summation order of
+// GlobalMemoryPrefixSum over orig_len elements, with zero global memory traffic.
+template <typename T>
+__device__ __forceinline__ void SharedChunkedPrefixSumMatchGlobal(
+    T* s_array, const int len, const size_t orig_len, T* warp_scratch) {
+  const size_t k = (orig_len + blockDim.x - 1) / blockDim.x;
+  const size_t start = static_cast<size_t>(threadIdx.x) * k;
+  const size_t len_sz = static_cast<size_t>(len);
+  const size_t end = start < len_sz ? min(start + k, len_sz) : start;
+  T thread_sum = static_cast<T>(0);
+  for (size_t i = start; i < end; ++i) {
+    thread_sum += s_array[i];
+  }
+  const size_t active_threads = (len_sz + k - 1) / k;
+  T thread_base;
+  if (active_threads <= static_cast<size_t>(warpSize)) {
+    if (threadIdx.x < static_cast<unsigned int>(warpSize)) {
+      const uint32_t mask = 0xffffffffu;
+      const uint32_t lane = threadIdx.x;
+      T val = thread_sum;
+      for (uint32_t offset = 1; offset < static_cast<uint32_t>(warpSize); offset <<= 1) {
+        const T other = __shfl_up_sync(mask, val, offset);
+        if (lane >= offset) {
+          val += other;
+        }
+      }
+      // Match ShufflePrefixSumExclusive's `warp_base + value` (0 + val normalizes -0.0 -> +0.0).
+      const T incl = static_cast<T>(0) + val;
+      const T excl = __shfl_up_sync(mask, incl, 1);
+      thread_base = (lane == 0u) ? static_cast<T>(0) : excl;
+    } else {
+      thread_base = static_cast<T>(0);
+    }
+  } else {
+    thread_base = ShufflePrefixSumExclusive<T>(thread_sum, warp_scratch);
+  }
+  if (start < end) {
+    s_array[start] += thread_base;
+  }
+  for (size_t i = start + 1; i < end; ++i) {
+    s_array[i] += s_array[i - 1];
+  }
 }
 
 template <bool USE_RAND, bool USE_L1, bool USE_SMOOTHING, bool REVERSE, typename GAIN_T, bool USE_MC>
@@ -2165,13 +2073,17 @@ __device__ void FindBestSplitsForLeafKernelCategoricalInner(
   const CatMonotoneBounds bounds = CatMonotoneBounds{-DBL_MAX, DBL_MAX},
   // paired bounded prefix scan + lane-0 group-acceptance bitmask (warp_find_mixed_cat)
   const bool cat_prefix_fast = true) {
-  __shared__ double shared_gain_buffer[WARPSIZE];
+  __shared__ CatReduceScratch shared_reduce_scratch;
   __shared__ bool shared_found_buffer[WARPSIZE];
   __shared__ uint32_t shared_thread_index_buffer[WARPSIZE];
   __shared__ uint32_t best_thread_index;
   const double cnt_factor = num_data / sum_hessians;
   const double min_gain_shift = parent_gain + min_gain_to_split;
   double l2 = lambda_l2;
+  const bool can_prune = !USE_RAND && !USE_MC && !USE_L1 && !USE_SMOOTHING &&
+      !(max_delta_step > 0.0) && min_gain_shift >= 0.0;
+  const float min_shift_lo = (can_prune && isfinite(min_gain_shift)) ?
+      __double2float_rd(min_gain_shift) : -INFINITY;
 
   double local_gain = min_gain_shift;
   bool threshold_found = false;
@@ -2185,6 +2097,7 @@ __device__ void FindBestSplitsForLeafKernelCategoricalInner(
   __shared__ int rand_threshold;
 
   if (task->is_one_hot) {
+    const float l2_32 = __double2float_rn(l2);
     if (USE_RAND && threadIdx.x == 0) {
       rand_threshold = 0;
       if (bin_end > bin_start) {
@@ -2192,31 +2105,54 @@ __device__ void FindBestSplitsForLeafKernelCategoricalInner(
       }
     }
     __syncthreads();
+    bool candidate = false;
+    double cand_grad = 0.0;
+    double cand_hess = 0.0;
+    data_size_t cand_cnt = 0;
     if (threadIdx_x >= bin_start && threadIdx_x < bin_end) {
       const double grad = hist_reader.Grad(threadIdx_x);
       const double hess = hist_reader.Hess(threadIdx_x);
-      data_size_t cnt =
+      const data_size_t cnt =
             static_cast<data_size_t>(CUDARoundInt(hess * cnt_factor));
       if (cnt >= min_data_in_leaf && hess >= min_sum_hessian_in_leaf) {
         const data_size_t other_count = num_data - cnt;
         if (other_count >= min_data_in_leaf) {
           const double sum_other_hessian = sum_hessians - hess - kEpsilon;
           if (sum_other_hessian >= min_sum_hessian_in_leaf && (!USE_RAND || static_cast<int>(threadIdx_x) == rand_threshold)) {
-            const double sum_other_gradient = sum_gradients - grad;
-            double current_gain = CategoricalSplitGain<USE_L1, USE_SMOOTHING, USE_MC>(
-              sum_other_gradient, sum_other_hessian, grad,
-              hess + kEpsilon, lambda_l1,
-              l2, path_smooth, max_delta_step, other_count, cnt, parent_output, bounds);
-            if (current_gain > min_gain_shift) {
-              local_gain = current_gain;
-              threshold_found = true;
-            }
+            candidate = true;
+            cand_grad = grad;
+            cand_hess = hess;
+            cand_cnt = cnt;
           }
         }
       }
     }
+    if (can_prune) {
+      float bound_lo = -INFINITY;
+      float bound_hi = INFINITY;
+      if (candidate) {
+        CatSplitGainBoundsF32(sum_gradients - cand_grad, sum_hessians - cand_hess - kEpsilon,
+                           cand_grad, cand_hess + kEpsilon,
+                           l2, l2_32, &bound_lo, &bound_hi);
+      }
+      const float best_lo = CategoricalMaxBoundF32(
+          candidate ? bound_lo : -INFINITY, bin_end, shared_reduce_scratch.prune);
+      if (candidate && PrunedByGainBoundsF32(bound_hi, best_lo, min_shift_lo)) {
+        candidate = false;
+      }
+    }
+    if (candidate) {
+      const double current_gain = CategoricalSplitGain<USE_L1, USE_SMOOTHING, USE_MC>(
+        sum_gradients - cand_grad, sum_hessians - cand_hess - kEpsilon, cand_grad,
+        cand_hess + kEpsilon, lambda_l1,
+        l2, path_smooth, max_delta_step, num_data - cand_cnt, cand_cnt, parent_output, bounds);
+      if (current_gain > min_gain_shift) {
+        local_gain = current_gain;
+        threshold_found = true;
+      }
+    }
     __syncthreads();
-    const uint32_t result = ReduceBestGain(local_gain, threshold_found, threadIdx_x, shared_gain_buffer, shared_found_buffer, shared_thread_index_buffer);
+    const uint32_t result = ReduceBestGain(local_gain, threshold_found, threadIdx_x, shared_reduce_scratch.gain, shared_found_buffer, shared_thread_index_buffer);
     if (threadIdx_x == 0) {
       best_thread_index = result;
     }
@@ -2258,8 +2194,12 @@ __device__ void FindBestSplitsForLeafKernelCategoricalInner(
     }
   } else {
     // 2x blockDim.x so SequentialPrefixSumPair can interleave grad/hess chains
-    // while BitonicArgSort_1024 uses the first blockDim.x slots.
-    __shared__ double shared_value_buffer[2 * NUM_THREADS_PER_BLOCK_BEST_SPLIT_FINDER];
+    // while BitonicArgSortKeyVal_1024 uses the first blockDim.x uint64_t slots.
+    union CatSharedValueBuffer {
+      double f64[2 * NUM_THREADS_PER_BLOCK_BEST_SPLIT_FINDER];
+      uint64_t u64[2 * NUM_THREADS_PER_BLOCK_BEST_SPLIT_FINDER];
+    };
+    __shared__ CatSharedValueBuffer shared_value_buf;
     __shared__ int16_t shared_index_buffer[NUM_THREADS_PER_BLOCK_BEST_SPLIT_FINDER];
     __shared__ uint16_t shared_mem_buffer_uint16[WARPSIZE];
     __shared__ data_size_t shared_mem_buffer_cnt[WARPSIZE];
@@ -2267,6 +2207,7 @@ __device__ void FindBestSplitsForLeafKernelCategoricalInner(
     __shared__ uint64_t shared_accepted_mask;
     __shared__ int used_bin;
     l2 += cat_l2;
+    const float l2_32 = __double2float_rn(l2);
     uint16_t is_valid_bin = 0;
     int best_dir = 0;
     double best_sum_left_gradient = 0.0f;
@@ -2301,25 +2242,28 @@ __device__ void FindBestSplitsForLeafKernelCategoricalInner(
         sum_gradients_hessians_total, cuda_best_split_info, bounds);
       return;
     }
-    if (threadIdx_x >= bin_start && threadIdx_x < bin_end) {
-      const double hess = hist_reader.Hess(threadIdx_x);
-      if (CUDARoundInt(hess * cnt_factor) >= cat_smooth) {
-        const double grad = hist_reader.Grad(threadIdx_x);
-        shared_value_buffer[threadIdx_x] = grad / (hess + cat_smooth);
-        is_valid_bin = 1;
-      } else {
-        shared_value_buffer[threadIdx_x] = kMaxScore;
+    uint64_t raw_bits;
+    {
+      double sort_val = kMaxScore;
+      if (threadIdx_x >= bin_start && threadIdx_x < bin_end) {
+        const double hess = hist_reader.Hess(threadIdx_x);
+        if (CUDARoundInt(hess * cnt_factor) >= cat_smooth) {
+          const double grad = hist_reader.Grad(threadIdx_x);
+          sort_val = grad / (hess + cat_smooth);
+          is_valid_bin = 1;
+        }
       }
-    } else {
-      shared_value_buffer[threadIdx_x] = kMaxScore;
+      raw_bits = static_cast<uint64_t>(__double_as_longlong(sort_val));
     }
-    shared_index_buffer[threadIdx_x] = threadIdx_x;
-    __syncthreads();
+    const bool any_nan = __syncthreads_or(DoubleBitsIsNaN(raw_bits));
     const int local_used_bin = ShuffleReduceSum<uint16_t>(is_valid_bin, shared_mem_buffer_uint16, blockDim.x);
     if (threadIdx_x == 0) {
       used_bin = local_used_bin;
     }
     __syncthreads();
+    if (used_bin == 0) {
+      return;
+    }
     // The shared sort buffers hold one slot per thread; a categorical feature
     // with more bins than the block has threads (cardinality > 256 -- bin
     // counts for categoricals are NOT capped by max_bin) previously made this
@@ -2330,175 +2274,368 @@ __device__ void FindBestSplitsForLeafKernelCategoricalInner(
     // their mass routes to the right child). Exact full-cardinality support
     // is a tracked follow-up; the Init-time warning names affected features.
     const int sortable_bin_end = min(bin_end, static_cast<int>(blockDim.x));
-    BitonicArgSort_1024<double, int16_t, true>(shared_value_buffer, shared_index_buffer, static_cast<int16_t>(sortable_bin_end));
-    __syncthreads();
+    if (!any_nan) {
+      // Order-preserving uint64_t bit-key sort in warp-shuffle + coalesced SMEM:
+      // 100% identical comparison/swap order to BitonicArgSort_1024<double> on all
+      // non-NaN doubles (including -0.0 == +0.0 and +-inf) without 1/64-rate FP64 ops.
+      BitonicArgSortKeyVal_1024<uint64_t, int16_t, true>(
+        DoubleBitsToOrderedUint64(raw_bits), static_cast<int16_t>(threadIdx_x),
+        shared_value_buf.u64, shared_index_buffer, static_cast<int16_t>(sortable_bin_end));
+    } else {
+      shared_value_buf.f64[threadIdx_x] = __longlong_as_double(static_cast<long long>(raw_bits));  // NOLINT(runtime/int)
+      shared_index_buffer[threadIdx_x] = static_cast<int16_t>(threadIdx_x);
+      __syncthreads();
+      BitonicArgSort_1024<double, int16_t, true>(
+        shared_value_buf.f64, shared_index_buffer, static_cast<int16_t>(sortable_bin_end));
+      __syncthreads();
+    }
     const int max_num_cat = min(max_cat_threshold, (used_bin + 1) / 2);
     // Number of candidate thresholds CPU would walk in each direction.
     const int num_cat_thresholds = min(used_bin, max_num_cat);
-    // shared_value_buffer held the sort keys; the sort is done with it, so both
-    // passes below reuse it to publish their prefix-hessian scan.
+    // shared_value_buf held the sort keys; the sort is done with it, so both
+    // passes below reuse shared_value_buf.f64 to publish their prefix-hessian scan.
 
-    if (USE_RAND && threadIdx_x == 0) {
-      rand_threshold = 0;
-      const int max_threshold = max(min(max_num_cat, used_bin) - 1, 0);
-      if (max_threshold > 0) {
-        rand_threshold = cuda_random->NextInt(0, max_threshold);
+    uint32_t winner_thread_index = 0;
+    if (cat_prefix_fast && num_cat_thresholds <= warpSize) {
+      // Warp-0 simultaneous 2-direction fast path (covers default max_cat_threshold=32):
+      // all <= 32 candidate thresholds of both scan directions live inside warp 0.
+      // Runs all 4 FP64 prefix chains in 4 warp lanes simultaneously (2x fewer FP64
+      // warp instructions), both group-acceptance masks in 2 lanes simultaneously,
+      // joint FP32 pruning across both directions, and warp-only reduction with
+      // zero __syncthreads() barriers.
+      if (threadIdx_x < warpSize) {
+        const unsigned int lane = threadIdx.x;
+        const uint32_t mask = 0xffffffffu;
+        int rand_thr = 0;
+        if (USE_RAND) {
+          if (lane == 0u) {
+            const int max_threshold = max(num_cat_thresholds - 1, 0);
+            if (max_threshold > 0) {
+              rand_thr = cuda_random->NextInt(0, max_threshold);
+            }
+          }
+          rand_thr = __shfl_sync(mask, rand_thr, 0);
+        }
+        double g1 = 0.0;
+        double h1 = 0.0;
+        double g2 = 0.0;
+        double h2 = 0.0;
+        data_size_t c1 = 0;
+        data_size_t c2 = 0;
+        if (threadIdx_x < num_cat_thresholds) {
+          const int bin1 = shared_index_buffer[threadIdx_x];
+          g1 = hist_reader.Grad(bin1);
+          h1 = hist_reader.Hess(bin1);
+          c1 = static_cast<data_size_t>(CUDARoundInt(h1 * cnt_factor));
+          const int bin2 = shared_index_buffer[used_bin - 1 - threadIdx_x];
+          g2 = hist_reader.Grad(bin2);
+          h2 = hist_reader.Hess(bin2);
+          c2 = static_cast<data_size_t>(CUDARoundInt(h2 * cnt_factor));
+        }
+        if (lane == 0u) {
+          h1 += kEpsilon;
+          h2 += kEpsilon;
+        }
+        shared_value_buf.f64[4u * lane + 0u] = g1;
+        shared_value_buf.f64[4u * lane + 1u] = h1;
+        shared_value_buf.f64[4u * lane + 2u] = g2;
+        shared_value_buf.f64[4u * lane + 3u] = h2;
+        for (uint32_t offset = 1u; offset < static_cast<uint32_t>(warpSize); offset <<= 1) {
+          const data_size_t o1 = __shfl_up_sync(mask, c1, offset);
+          const data_size_t o2 = __shfl_up_sync(mask, c2, offset);
+          if (lane >= offset) {
+            c1 += o1;
+            c2 += o2;
+          }
+        }
+        shared_count_buffer[2u * lane + 0u] = c1;
+        shared_count_buffer[2u * lane + 1u] = c2;
+        __syncwarp(mask);
+        if (lane < 4u) {
+          double* chain = shared_value_buf.f64 + lane;
+          double acc = chain[0];
+          #pragma unroll 4
+          for (int i = 1; i < num_cat_thresholds; ++i) {
+            acc += chain[4 * i];
+            chain[4 * i] = acc;
+          }
+        }
+        __syncwarp(mask);
+        uint64_t lane_mask = 0ull;
+        if (lane < 2u) {
+          lane_mask = ComputeCategoricalGroupAcceptedMask(
+              shared_value_buf.f64 + (lane == 0u ? 1 : 3),
+              shared_count_buffer + lane,
+              num_cat_thresholds, num_data, sum_hessians,
+              min_data_in_leaf, min_sum_hessian_in_leaf, min_data_per_group, 4, 2);
+        }
+        const uint64_t mask1 = __shfl_sync(mask, lane_mask, 0);
+        const uint64_t mask2 = __shfl_sync(mask, lane_mask, 1);
+        bool cand1 = threadIdx_x < num_cat_thresholds &&
+            (((mask1 >> lane) & 1ull) != 0ull) &&
+            (!USE_RAND || threadIdx_x == rand_thr);
+        bool cand2 = threadIdx_x < num_cat_thresholds &&
+            (((mask2 >> lane) & 1ull) != 0ull) &&
+            (!USE_RAND || threadIdx_x == rand_thr);
+        if (can_prune) {
+          float lo1 = -INFINITY;
+          float hi1 = INFINITY;
+          float lo2 = -INFINITY;
+          float hi2 = INFINITY;
+          if (cand1) {
+            const double slg = shared_value_buf.f64[4u * lane + 0u];
+            const double slh = shared_value_buf.f64[4u * lane + 1u];
+            CatSplitGainBoundsF32(slg, slh, sum_gradients - slg, sum_hessians - slh,
+                               l2, l2_32, &lo1, &hi1);
+          }
+          if (cand2) {
+            const double slg = shared_value_buf.f64[4u * lane + 2u];
+            const double slh = shared_value_buf.f64[4u * lane + 3u];
+            CatSplitGainBoundsF32(slg, slh, sum_gradients - slg, sum_hessians - slh,
+                               l2, l2_32, &lo2, &hi2);
+          }
+          float best_lo = fmaxf(lo1, lo2);
+          for (uint32_t offset = static_cast<uint32_t>(warpSize) / 2u; offset > 0u; offset >>= 1) {
+            best_lo = fmaxf(best_lo, __shfl_xor_sync(mask, best_lo, offset));
+          }
+          if (cand1 && PrunedByGainBoundsF32(hi1, best_lo, min_shift_lo)) {
+            cand1 = false;
+          }
+          if (cand2 && PrunedByGainBoundsF32(hi2, best_lo, min_shift_lo)) {
+            cand2 = false;
+          }
+        }
+        if (cand1) {
+          const double slg = shared_value_buf.f64[4u * lane + 0u];
+          const double slh = shared_value_buf.f64[4u * lane + 1u];
+          const double current_gain = CategoricalSplitGain<USE_L1, USE_SMOOTHING, USE_MC>(
+              slg, slh, sum_gradients - slg, sum_hessians - slh,
+              lambda_l1, l2, path_smooth, max_delta_step, c1, num_data - c1,
+              parent_output, bounds);
+          if (current_gain > local_gain) {
+            local_gain = current_gain;
+            threshold_found = true;
+            best_dir = 1;
+            best_sum_left_gradient = slg;
+            best_sum_left_hessian = slh;
+            best_left_count = c1;
+          }
+        }
+        if (cand2) {
+          const double slg = shared_value_buf.f64[4u * lane + 2u];
+          const double slh = shared_value_buf.f64[4u * lane + 3u];
+          const double current_gain = CategoricalSplitGain<USE_L1, USE_SMOOTHING, USE_MC>(
+              slg, slh, sum_gradients - slg, sum_hessians - slh,
+              lambda_l1, l2, path_smooth, max_delta_step, c2, num_data - c2,
+              parent_output, bounds);
+          if (current_gain > local_gain) {
+            local_gain = current_gain;
+            threshold_found = true;
+            best_dir = -1;
+            best_sum_left_gradient = slg;
+            best_sum_left_hessian = slh;
+            best_left_count = c2;
+          }
+        }
+        winner_thread_index = __shfl_sync(
+            mask, ReduceBestGainBlock(local_gain, threshold_found, lane), 0);
       }
-    }
-
-    // left to right
-    double grad = 0.0f;
-    double hess = 0.0f;
-    data_size_t cat_cnt = 0;
-    if (threadIdx_x < used_bin && threadIdx_x < max_num_cat) {
-      const int sorted_bin = shared_index_buffer[threadIdx_x];
-      grad = hist_reader.Grad(sorted_bin);
-      hess = hist_reader.Hess(sorted_bin);
-      // CPU rounds each category's count separately and sums the roundings;
-      // rounding the summed hessian disagrees with that by a category
-      // whenever the two roundings differ.
-      cat_cnt = static_cast<data_size_t>(CUDARoundInt(hess * cnt_factor));
-    }
-    if (threadIdx_x == 0) {
-      hess += kEpsilon;
-    }
-    __syncthreads();
-    // CPU-order scans (see SequentialPrefixSum / SequentialPrefixSumPair);
-    // shared_value_buffer is free scratch here -- its prefix contents are
-    // (re)stored right below. The count prefix stays a shuffle scan: integer
-    // sums are order-invariant.
-    double sum_left_gradient = grad;
-    double sum_left_hessian = hess;
-    if (cat_prefix_fast) {
-      SequentialPrefixSumPair<double>(&sum_left_gradient, &sum_left_hessian,
-        shared_value_buffer, static_cast<unsigned int>(num_cat_thresholds));
     } else {
-      sum_left_gradient = SequentialPrefixSum<double>(grad, shared_value_buffer);
-      sum_left_hessian = SequentialPrefixSum<double>(hess, shared_value_buffer);
-    }
-    data_size_t left_count_prefix =
-      ShufflePrefixSum<data_size_t>(cat_cnt, shared_mem_buffer_cnt);
-    __syncthreads();
-    if (threadIdx_x < num_cat_thresholds) {
-      shared_value_buffer[threadIdx_x] = sum_left_hessian;
-      shared_count_buffer[threadIdx_x] = left_count_prefix;
-    }
-    __syncthreads();
-    const bool use_accepted_mask = cat_prefix_fast && num_cat_thresholds <= 64;
-    if (use_accepted_mask) {
-      if (threadIdx_x == 0) {
-        shared_accepted_mask = ComputeCategoricalGroupAcceptedMask(
-          shared_value_buffer, shared_count_buffer, num_cat_thresholds,
-          num_data, sum_hessians, min_data_in_leaf, min_sum_hessian_in_leaf,
-          min_data_per_group);
-      }
-      __syncthreads();
-    }
-    if (threadIdx_x < num_cat_thresholds) {
-      const data_size_t left_count = left_count_prefix;
-      const double sum_right_gradient = sum_gradients - sum_left_gradient;
-      const double sum_right_hessian = sum_hessians - sum_left_hessian;
-      const data_size_t right_count = num_data - left_count;
-      const bool group_accepted = use_accepted_mask ?
-        (((shared_accepted_mask >> threadIdx_x) & 1ull) != 0ull) :
-        SequentialCategoricalGroupAccepted(shared_value_buffer, shared_count_buffer,
-          threadIdx_x, num_cat_thresholds,
-          num_data, sum_hessians, min_data_in_leaf, min_sum_hessian_in_leaf,
-          min_data_per_group);
-      if (group_accepted &&
-        (!USE_RAND || threadIdx_x == static_cast<int>(rand_threshold))) {
-        double current_gain = CategoricalSplitGain<USE_L1, USE_SMOOTHING, USE_MC>(
-          sum_left_gradient, sum_left_hessian, sum_right_gradient,
-          sum_right_hessian, lambda_l1,
-          l2, path_smooth, max_delta_step, left_count, right_count, parent_output, bounds);
-        // gain with split is worse than without split
-        if (current_gain > local_gain) {
-          local_gain = current_gain;
-          threshold_found = true;
-          best_dir = 1;
-          best_sum_left_gradient = sum_left_gradient;
-          best_sum_left_hessian = sum_left_hessian;
-          best_left_count = left_count;
+      if (USE_RAND && threadIdx_x == 0) {
+        rand_threshold = 0;
+        const int max_threshold = max(min(max_num_cat, used_bin) - 1, 0);
+        if (max_threshold > 0) {
+          rand_threshold = cuda_random->NextInt(0, max_threshold);
         }
       }
-    }
-    __syncthreads();
 
-    // right to left
-    grad = 0.0f;
-    hess = 0.0f;
-    cat_cnt = 0;
-    if (threadIdx_x < used_bin && threadIdx_x < max_num_cat) {
-      const int sorted_bin = shared_index_buffer[used_bin - 1 - threadIdx_x];
-      grad = hist_reader.Grad(sorted_bin);
-      hess = hist_reader.Hess(sorted_bin);
-      cat_cnt = static_cast<data_size_t>(CUDARoundInt(hess * cnt_factor));
-    }
-    if (threadIdx_x == 0) {
-      hess += kEpsilon;
-    }
-    __syncthreads();
-    sum_left_gradient = grad;
-    sum_left_hessian = hess;
-    if (cat_prefix_fast) {
-      SequentialPrefixSumPair<double>(&sum_left_gradient, &sum_left_hessian,
-        shared_value_buffer, static_cast<unsigned int>(num_cat_thresholds));
-    } else {
-      sum_left_gradient = SequentialPrefixSum<double>(grad, shared_value_buffer);
-      sum_left_hessian = SequentialPrefixSum<double>(hess, shared_value_buffer);
-    }
-    left_count_prefix = ShufflePrefixSum<data_size_t>(cat_cnt, shared_mem_buffer_cnt);
-    __syncthreads();
-    if (threadIdx_x < num_cat_thresholds) {
-      shared_value_buffer[threadIdx_x] = sum_left_hessian;
-      shared_count_buffer[threadIdx_x] = left_count_prefix;
-    }
-    __syncthreads();
-    if (use_accepted_mask) {
+      // left to right
+      double grad = 0.0f;
+      double hess = 0.0f;
+      data_size_t cat_cnt = 0;
+      if (threadIdx_x < used_bin && threadIdx_x < max_num_cat) {
+        const int sorted_bin = shared_index_buffer[threadIdx_x];
+        grad = hist_reader.Grad(sorted_bin);
+        hess = hist_reader.Hess(sorted_bin);
+        // CPU rounds each category's count separately and sums the roundings;
+        // rounding the summed hessian disagrees with that by a category
+        // whenever the two roundings differ.
+        cat_cnt = static_cast<data_size_t>(CUDARoundInt(hess * cnt_factor));
+      }
       if (threadIdx_x == 0) {
-        shared_accepted_mask = ComputeCategoricalGroupAcceptedMask(
-          shared_value_buffer, shared_count_buffer, num_cat_thresholds,
-          num_data, sum_hessians, min_data_in_leaf, min_sum_hessian_in_leaf,
-          min_data_per_group);
+        hess += kEpsilon;
       }
       __syncthreads();
-    }
-    if (threadIdx_x < num_cat_thresholds) {
-      const data_size_t left_count = left_count_prefix;
-      const double sum_right_gradient = sum_gradients - sum_left_gradient;
-      const double sum_right_hessian = sum_hessians - sum_left_hessian;
-      const data_size_t right_count = num_data - left_count;
-      const bool group_accepted = use_accepted_mask ?
-        (((shared_accepted_mask >> threadIdx_x) & 1ull) != 0ull) :
-        SequentialCategoricalGroupAccepted(shared_value_buffer, shared_count_buffer,
-          threadIdx_x, num_cat_thresholds,
-          num_data, sum_hessians, min_data_in_leaf, min_sum_hessian_in_leaf,
-          min_data_per_group);
-      if (group_accepted &&
-        (!USE_RAND || threadIdx_x == static_cast<int>(rand_threshold))) {
-        double current_gain = CategoricalSplitGain<USE_L1, USE_SMOOTHING, USE_MC>(
-          sum_left_gradient, sum_left_hessian, sum_right_gradient,
-          sum_right_hessian, lambda_l1,
-          l2, path_smooth, max_delta_step, left_count, right_count, parent_output, bounds);
-        // gain with split is worse than without split
-        if (current_gain > local_gain) {
-          local_gain = current_gain;
-          threshold_found = true;
-          best_dir = -1;
-          best_sum_left_gradient = sum_left_gradient;
-          best_sum_left_hessian = sum_left_hessian;
-          best_left_count = left_count;
+      // CPU-order scans (see SequentialPrefixSum / SequentialPrefixSumPair);
+      // shared_value_buf.f64 is free scratch here -- its prefix contents are
+      // (re)stored right below. The count prefix stays a shuffle scan: integer
+      // sums are order-invariant.
+      double sum_left_gradient = grad;
+      double sum_left_hessian = hess;
+      if (cat_prefix_fast) {
+        SequentialPrefixSumPair<double>(&sum_left_gradient, &sum_left_hessian,
+          shared_value_buf.f64, static_cast<unsigned int>(num_cat_thresholds));
+      } else {
+        sum_left_gradient = SequentialPrefixSum<double>(grad, shared_value_buf.f64);
+        sum_left_hessian = SequentialPrefixSum<double>(hess, shared_value_buf.f64);
+      }
+      data_size_t left_count_prefix =
+        ShufflePrefixSum<data_size_t>(cat_cnt, shared_mem_buffer_cnt);
+      __syncthreads();
+      if (threadIdx_x < num_cat_thresholds) {
+        shared_value_buf.f64[threadIdx_x] = sum_left_hessian;
+        shared_count_buffer[threadIdx_x] = left_count_prefix;
+      }
+      __syncthreads();
+      const bool use_accepted_mask = cat_prefix_fast && num_cat_thresholds <= 64;
+      if (use_accepted_mask) {
+        if (threadIdx_x == 0) {
+          shared_accepted_mask = ComputeCategoricalGroupAcceptedMask(
+            shared_value_buf.f64, shared_count_buffer, num_cat_thresholds,
+            num_data, sum_hessians, min_data_in_leaf, min_sum_hessian_in_leaf,
+            min_data_per_group);
+        }
+        __syncthreads();
+      }
+      float pass1_best_lo = -INFINITY;
+      {
+        bool candidate = false;
+        if (threadIdx_x < num_cat_thresholds) {
+          const bool group_accepted = use_accepted_mask ?
+            (((shared_accepted_mask >> threadIdx_x) & 1ull) != 0ull) :
+            SequentialCategoricalGroupAccepted(shared_value_buf.f64, shared_count_buffer,
+              threadIdx_x, num_cat_thresholds,
+              num_data, sum_hessians, min_data_in_leaf, min_sum_hessian_in_leaf,
+              min_data_per_group);
+          candidate = group_accepted &&
+            (!USE_RAND || threadIdx_x == static_cast<int>(rand_threshold));
+        }
+        if (can_prune) {
+          float bound_lo = -INFINITY;
+          float bound_hi = INFINITY;
+          if (candidate) {
+            CatSplitGainBoundsF32(sum_left_gradient, sum_left_hessian,
+                               sum_gradients - sum_left_gradient, sum_hessians - sum_left_hessian,
+                               l2, l2_32, &bound_lo, &bound_hi);
+          }
+          pass1_best_lo = CategoricalMaxBoundF32(
+              candidate ? bound_lo : -INFINITY, num_cat_thresholds, shared_reduce_scratch.prune);
+          if (candidate && PrunedByGainBoundsF32(bound_hi, pass1_best_lo, min_shift_lo)) {
+            candidate = false;
+          }
+        }
+        if (candidate) {
+          const data_size_t left_count = left_count_prefix;
+          const double current_gain = CategoricalSplitGain<USE_L1, USE_SMOOTHING, USE_MC>(
+            sum_left_gradient, sum_left_hessian,
+            sum_gradients - sum_left_gradient, sum_hessians - sum_left_hessian, lambda_l1,
+            l2, path_smooth, max_delta_step, left_count, num_data - left_count, parent_output, bounds);
+          // gain with split is worse than without split
+          if (current_gain > local_gain) {
+            local_gain = current_gain;
+            threshold_found = true;
+            best_dir = 1;
+            best_sum_left_gradient = sum_left_gradient;
+            best_sum_left_hessian = sum_left_hessian;
+            best_left_count = left_count;
+          }
         }
       }
-    }
-    __syncthreads();
+      __syncthreads();
 
-    const uint32_t result = ReduceBestGain(local_gain, threshold_found, threadIdx_x, shared_gain_buffer, shared_found_buffer, shared_thread_index_buffer);
-    if (threadIdx_x == 0) {
-      best_thread_index = result;
+      // right to left
+      grad = 0.0f;
+      hess = 0.0f;
+      cat_cnt = 0;
+      if (threadIdx_x < used_bin && threadIdx_x < max_num_cat) {
+        const int sorted_bin = shared_index_buffer[used_bin - 1 - threadIdx_x];
+        grad = hist_reader.Grad(sorted_bin);
+        hess = hist_reader.Hess(sorted_bin);
+        cat_cnt = static_cast<data_size_t>(CUDARoundInt(hess * cnt_factor));
+      }
+      if (threadIdx_x == 0) {
+        hess += kEpsilon;
+      }
+      __syncthreads();
+      sum_left_gradient = grad;
+      sum_left_hessian = hess;
+      if (cat_prefix_fast) {
+        SequentialPrefixSumPair<double>(&sum_left_gradient, &sum_left_hessian,
+          shared_value_buf.f64, static_cast<unsigned int>(num_cat_thresholds));
+      } else {
+        sum_left_gradient = SequentialPrefixSum<double>(grad, shared_value_buf.f64);
+        sum_left_hessian = SequentialPrefixSum<double>(hess, shared_value_buf.f64);
+      }
+      left_count_prefix = ShufflePrefixSum<data_size_t>(cat_cnt, shared_mem_buffer_cnt);
+      __syncthreads();
+      if (threadIdx_x < num_cat_thresholds) {
+        shared_value_buf.f64[threadIdx_x] = sum_left_hessian;
+        shared_count_buffer[threadIdx_x] = left_count_prefix;
+      }
+      __syncthreads();
+      if (use_accepted_mask) {
+        if (threadIdx_x == 0) {
+          shared_accepted_mask = ComputeCategoricalGroupAcceptedMask(
+            shared_value_buf.f64, shared_count_buffer, num_cat_thresholds,
+            num_data, sum_hessians, min_data_in_leaf, min_sum_hessian_in_leaf,
+            min_data_per_group);
+        }
+        __syncthreads();
+      }
+      {
+        bool candidate = false;
+        if (threadIdx_x < num_cat_thresholds) {
+          const bool group_accepted = use_accepted_mask ?
+            (((shared_accepted_mask >> threadIdx_x) & 1ull) != 0ull) :
+            SequentialCategoricalGroupAccepted(shared_value_buf.f64, shared_count_buffer,
+              threadIdx_x, num_cat_thresholds,
+              num_data, sum_hessians, min_data_in_leaf, min_sum_hessian_in_leaf,
+              min_data_per_group);
+          candidate = group_accepted &&
+            (!USE_RAND || threadIdx_x == static_cast<int>(rand_threshold));
+        }
+        if (can_prune) {
+          float bound_lo = -INFINITY;
+          float bound_hi = INFINITY;
+          if (candidate) {
+            CatSplitGainBoundsF32(sum_left_gradient, sum_left_hessian,
+                               sum_gradients - sum_left_gradient, sum_hessians - sum_left_hessian,
+                               l2, l2_32, &bound_lo, &bound_hi);
+          }
+          const float pass2_best_lo = CategoricalMaxBoundF32(
+              candidate ? bound_lo : -INFINITY, num_cat_thresholds, shared_reduce_scratch.prune);
+          const float best_lo = fmaxf(pass1_best_lo, pass2_best_lo);
+          if (candidate && PrunedByGainBoundsF32(bound_hi, best_lo, min_shift_lo)) {
+            candidate = false;
+          }
+        }
+        if (candidate) {
+          const data_size_t left_count = left_count_prefix;
+          const double current_gain = CategoricalSplitGain<USE_L1, USE_SMOOTHING, USE_MC>(
+            sum_left_gradient, sum_left_hessian,
+            sum_gradients - sum_left_gradient, sum_hessians - sum_left_hessian, lambda_l1,
+            l2, path_smooth, max_delta_step, left_count, num_data - left_count, parent_output, bounds);
+          // gain with split is worse than without split
+          if (current_gain > local_gain) {
+            local_gain = current_gain;
+            threshold_found = true;
+            best_dir = -1;
+            best_sum_left_gradient = sum_left_gradient;
+            best_sum_left_hessian = sum_left_hessian;
+            best_left_count = left_count;
+          }
+        }
+      }
+      __syncthreads();
+
+      const uint32_t result = ReduceBestGain(local_gain, threshold_found, threadIdx_x, shared_reduce_scratch.gain, shared_found_buffer, shared_thread_index_buffer);
+      if (threadIdx_x == 0) {
+        best_thread_index = result;
+      }
+      __syncthreads();
+      winner_thread_index = best_thread_index;
     }
-    __syncthreads();
-    if (threshold_found && threadIdx_x == best_thread_index) {
+    if (threshold_found && threadIdx.x == winner_thread_index) {
       cuda_best_split_info->is_valid = true;
       cuda_best_split_info->num_cat_threshold = threadIdx_x + 1;
       cuda_best_split_info->gain = (local_gain - min_gain_shift) * task->penalty;
@@ -3436,13 +3573,17 @@ __device__ void FindBestSplitsForLeafKernelCategoricalInner_GlobalMemory(
   CUDASplitInfo* cuda_best_split_info,
   // the leaf's monotone bounds (USE_MC only)
   const CatMonotoneBounds bounds = CatMonotoneBounds{-DBL_MAX, DBL_MAX}) {
-  __shared__ double shared_gain_buffer[WARPSIZE];
+  __shared__ CatReduceScratch shared_reduce_scratch;
   __shared__ bool shared_found_buffer[WARPSIZE];
   __shared__ uint32_t shared_thread_index_buffer[WARPSIZE];
   __shared__ uint32_t best_thread_index;
   const double cnt_factor = num_data / sum_hessians;
   const double min_gain_shift = parent_gain + min_gain_to_split;
   double l2 = lambda_l2;
+  const bool can_prune = !USE_RAND && !USE_MC && !USE_L1 && !USE_SMOOTHING &&
+      !(max_delta_step > 0.0) && min_gain_shift >= 0.0;
+  const float min_shift_lo = (can_prune && isfinite(min_gain_shift)) ?
+      __double2float_rd(min_gain_shift) : -INFINITY;
 
   double local_gain = kMinScore;
   bool threshold_found = false;
@@ -3456,6 +3597,7 @@ __device__ void FindBestSplitsForLeafKernelCategoricalInner_GlobalMemory(
   int best_threshold = -1;
   const int threadIdx_x = static_cast<int>(threadIdx.x);
   if (task->is_one_hot) {
+    const float l2_32 = __double2float_rn(l2);
     if (USE_RAND && threadIdx.x == 0) {
       rand_threshold = 0;
       if (bin_end > bin_start) {
@@ -3463,6 +3605,7 @@ __device__ void FindBestSplitsForLeafKernelCategoricalInner_GlobalMemory(
       }
     }
     __syncthreads();
+    float thread_best_lo = -INFINITY;
     for (int bin = bin_start + threadIdx_x; bin < bin_end; bin += static_cast<int>(blockDim.x)) {
       const int bin_offset = (bin << 1);
       const hist_t grad = feature_hist_ptr[bin_offset];
@@ -3475,6 +3618,19 @@ __device__ void FindBestSplitsForLeafKernelCategoricalInner_GlobalMemory(
           const double sum_other_hessian = sum_hessians - hess - kEpsilon;
           if (sum_other_hessian >= min_sum_hessian_in_leaf && (!USE_RAND || bin == rand_threshold)) {
             const double sum_other_gradient = sum_gradients - grad;
+            if (can_prune) {
+              float bound_lo = -INFINITY;
+              float bound_hi = INFINITY;
+              CatSplitGainBoundsF32(sum_other_gradient, sum_other_hessian, grad,
+                                 hess + kEpsilon, l2, l2_32, &bound_lo, &bound_hi);
+              const bool pruned = PrunedByGainBoundsF32(bound_hi, thread_best_lo, min_shift_lo);
+              if (bound_lo > thread_best_lo) {
+                thread_best_lo = bound_lo;
+              }
+              if (pruned) {
+                continue;
+              }
+            }
             double current_gain = CategoricalSplitGain<USE_L1, USE_SMOOTHING, USE_MC>(
               sum_other_gradient, sum_other_hessian, grad,
               hess + kEpsilon, lambda_l1,
@@ -3489,7 +3645,7 @@ __device__ void FindBestSplitsForLeafKernelCategoricalInner_GlobalMemory(
       }
     }
     __syncthreads();
-    const uint32_t result = ReduceBestGain(local_gain, threshold_found, threadIdx_x, shared_gain_buffer, shared_found_buffer, shared_thread_index_buffer);
+    const uint32_t result = ReduceBestGain(local_gain, threshold_found, threadIdx_x, shared_reduce_scratch.gain, shared_found_buffer, shared_thread_index_buffer);
     if (threadIdx_x == 0) {
       best_thread_index = result;
     }
@@ -3527,10 +3683,21 @@ __device__ void FindBestSplitsForLeafKernelCategoricalInner_GlobalMemory(
         sum_right_hessian, lambda_l1, l2, right_output);
     }
   } else {
-    __shared__ uint16_t shared_mem_buffer_uint16[WARPSIZE];
-    __shared__ int used_bin;
+    union GlobalCatSharedBuf {
+      struct {
+        uint64_t keys[NUM_THREADS_PER_BLOCK_BEST_SPLIT_FINDER];
+        data_size_t idx[NUM_THREADS_PER_BLOCK_BEST_SPLIT_FINDER];
+      } sort;
+      struct {
+        double grad[NUM_THREADS_PER_BLOCK_BEST_SPLIT_FINDER];
+        double hess[NUM_THREADS_PER_BLOCK_BEST_SPLIT_FINDER];
+        data_size_t cnt[NUM_THREADS_PER_BLOCK_BEST_SPLIT_FINDER];
+      } scan;
+    };
+    __shared__ GlobalCatSharedBuf gcat_shared;
+    __shared__ int s_warp_counts[WARPSIZE + 1];
     l2 += cat_l2;
-    uint16_t is_valid_bin = 0;
+    const float l2_32 = __double2float_rn(l2);
     int best_dir = 0;
     double best_sum_left_gradient = 0.0f;
     double best_sum_left_hessian = 0.0f;
@@ -3572,61 +3739,113 @@ __device__ void FindBestSplitsForLeafKernelCategoricalInner_GlobalMemory(
         /*sum_gradients_hessians_total=*/0, cuda_best_split_info, bounds);
       return;
     }
-    // Grid-stride over every bin: thread t owns bins t, t + blockDim, ... The
-    // original loop started at bin = 0 for every thread, so it only ever touched
-    // bins that are multiples of blockDim and raced on the writes -- leaving most
-    // of hist_stat_buffer_ptr unfilled. Two further consequences of that bug:
-    //  * hist_index_buffer_ptr[bin] must record each bin's own index (it is read
-    //    back after the sort to map a sorted position to its histogram bin);
-    //    storing threadIdx_x was only correct for the first block.
-    //  * is_valid_bin must accumulate across the stride so used_bin counts every
-    //    valid category, not one-per-thread.
-    // Bins below bin_start are written with the kMaxScore sentinel so they sort to
-    // the end, matching the shared-memory categorical kernel.
-    for (int bin = static_cast<int>(threadIdx_x); bin < bin_end; bin += static_cast<int>(blockDim.x)) {
-      if (bin >= bin_start) {
-        const int bin_offset = (bin << 1);
-        const double hess = feature_hist_ptr[bin_offset + 1];
-        if (CUDARoundInt(hess * cnt_factor) >= cat_smooth) {
-          const double grad = feature_hist_ptr[bin_offset];
-          hist_stat_buffer_ptr[bin] = grad / (hess + cat_smooth);
-          hist_index_buffer_ptr[bin] = bin;
-          ++is_valid_bin;
+    // Single-pass chunked scan over all bins: writes uint64_t order-preserving keys
+    // for the global fallback while compacting up to blockDim.x (256) valid bins into
+    // shared memory in ascending bin order. When used_bin <= 256 (common in deeper leaves
+    // of high-cardinality categorical trees) we sort purely in warp-shuffles + SMEM
+    // with STABLE=true, matching the global sort's strict total order bit-identically.
+    static_assert(sizeof(hist_t) == sizeof(uint64_t), "hist_t must be 64-bit double");
+    bool thread_has_nan = false;
+    bool thread_has_valid_nonfinite = false;
+    uint64_t* stat_keys = reinterpret_cast<uint64_t*>(hist_stat_buffer_ptr);
+    int compact_count = 0;
+    const unsigned int lane = threadIdx.x % warpSize;
+    const unsigned int warp_id = threadIdx.x / warpSize;
+    const unsigned int num_warps = blockDim.x / warpSize;
+    for (int base = 0; base < bin_end; base += static_cast<int>(blockDim.x)) {
+      const int bin = base + threadIdx_x;
+      bool valid = false;
+      uint64_t key = 0ULL;
+      if (bin < bin_end) {
+        double sort_val = kMaxScore;
+        if (bin >= bin_start) {
+          const int bin_offset = (bin << 1);
+          const double hess = feature_hist_ptr[bin_offset + 1];
+          if (CUDARoundInt(hess * cnt_factor) >= cat_smooth) {
+            const double grad = feature_hist_ptr[bin_offset];
+            sort_val = grad / (hess + cat_smooth);
+            hist_index_buffer_ptr[bin] = bin;
+            valid = true;
+          } else {
+            hist_index_buffer_ptr[bin] = -1;
+          }
         } else {
-          hist_stat_buffer_ptr[bin] = kMaxScore;
           hist_index_buffer_ptr[bin] = -1;
         }
-      } else {
-        hist_stat_buffer_ptr[bin] = kMaxScore;
-        hist_index_buffer_ptr[bin] = -1;
+        const uint64_t raw_bits = static_cast<uint64_t>(__double_as_longlong(sort_val));
+        if (DoubleBitsIsNaN(raw_bits)) {
+          thread_has_nan = true;
+        }
+        if (valid && (raw_bits & 0x7ff0000000000000ULL) == 0x7ff0000000000000ULL) {
+          thread_has_valid_nonfinite = true;
+        }
+        key = DoubleBitsToOrderedUint64(raw_bits);
+        stat_keys[bin] = key;
       }
+      const uint32_t ballot = __ballot_sync(0xffffffffu, valid);
+      if (lane == 0u) {
+        s_warp_counts[warp_id] = __popc(ballot);
+      }
+      __syncthreads();
+      if (threadIdx.x == 0u) {
+        int acc = 0;
+        for (unsigned int w = 0u; w < num_warps; ++w) {
+          const int c = s_warp_counts[w];
+          s_warp_counts[w] = acc;
+          acc += c;
+        }
+        s_warp_counts[num_warps] = acc;
+      }
+      __syncthreads();
+      if (valid) {
+        const int rank = compact_count + s_warp_counts[warp_id] +
+            __popc(ballot & ((1u << lane) - 1u));
+        if (rank < static_cast<int>(blockDim.x)) {
+          gcat_shared.sort.keys[rank] = key;
+          gcat_shared.sort.idx[rank] = bin;
+        }
+      }
+      compact_count += s_warp_counts[num_warps];
+      __syncthreads();
     }
-    __syncthreads();
-    const int local_used_bin = ShuffleReduceSum<uint16_t>(is_valid_bin, shared_mem_buffer_uint16, blockDim.x);
-    if (threadIdx_x == 0) {
-      used_bin = local_used_bin;
+    const bool any_nan = __syncthreads_or(thread_has_nan);
+    const bool any_valid_nonfinite = __syncthreads_or(thread_has_valid_nonfinite);
+    const int used_bin = compact_count;
+    if (used_bin == 0) {
+      return;
     }
-    __syncthreads();
-    // BitonicArgSortDevice's MAX_DEPTH must be log2(BLOCK_DIM) + 1 (see the
-    // BITONIC_SORT_NUM_ELEMENTS/2 -> 10 and /4 -> 9 dispatch in cuda_algorithms.hpp):
-    // it selects the boundary between the in-block phase and the cross-block merge
-    // phase. NUM_THREADS_PER_BLOCK_BEST_SPLIT_FINDER is 256, so the correct depth is
-    // 9, not 11. Passing 11 (the value for a 1024-wide block) let the in-block phase
-    // run two levels too deep -- reading shared memory out of bounds and skipping the
-    // cross-block merge -- which produced a wrong order for categoricals above 256 bins
-    // (wrong split vs CPU) and read past the sort buffers (illegal memory access at
-    // larger category counts).
-    // STABLE = true: CPU sorts the categories with std::stable_sort
-    // (feature_histogram.cpp), so tied gradient/hessian ratios keep ascending
-    // category order. Without a stable device sort the tied categories get an
-    // arbitrary order, which selects a different categorical threshold set than
-    // CPU whenever ratios tie (a data-dependent divergence at > 256 categories).
-    BitonicArgSortDevice<double, data_size_t, true, NUM_THREADS_PER_BLOCK_BEST_SPLIT_FINDER, 9, /*STABLE=*/true>(
-      hist_stat_buffer_ptr, hist_index_buffer_ptr, task->num_bin - task->mfb_offset);
+    if (!any_nan && !any_valid_nonfinite && used_bin <= static_cast<int>(blockDim.x)) {
+      const uint64_t my_key = threadIdx_x < used_bin ? gcat_shared.sort.keys[threadIdx_x] : ~0ULL;
+      const data_size_t my_idx = threadIdx_x < used_bin ? gcat_shared.sort.idx[threadIdx_x] : bin_end;
+      __syncthreads();
+      BitonicArgSortKeyVal_1024<uint64_t, data_size_t, true, /*STABLE=*/true>(
+          my_key, my_idx, gcat_shared.sort.keys, gcat_shared.sort.idx, used_bin);
+      if (threadIdx_x < used_bin) {
+        hist_index_buffer_ptr[threadIdx_x] = gcat_shared.sort.idx[threadIdx_x];
+      }
+      __syncthreads();
+    } else if (!any_nan) {
+      BitonicArgSortDevice<uint64_t, data_size_t, true, NUM_THREADS_PER_BLOCK_BEST_SPLIT_FINDER, 9, /*STABLE=*/true>(
+        stat_keys, hist_index_buffer_ptr, task->num_bin - task->mfb_offset);
+    } else {
+      for (int bin = static_cast<int>(threadIdx_x); bin < bin_end; bin += static_cast<int>(blockDim.x)) {
+        double sort_val = kMaxScore;
+        if (bin >= bin_start) {
+          const int bin_offset = (bin << 1);
+          const double hess = feature_hist_ptr[bin_offset + 1];
+          if (CUDARoundInt(hess * cnt_factor) >= cat_smooth) {
+            const double grad = feature_hist_ptr[bin_offset];
+            sort_val = grad / (hess + cat_smooth);
+          }
+        }
+        hist_stat_buffer_ptr[bin] = sort_val;
+      }
+      __syncthreads();
+      BitonicArgSortDevice<double, data_size_t, true, NUM_THREADS_PER_BLOCK_BEST_SPLIT_FINDER, 9, /*STABLE=*/true>(
+        hist_stat_buffer_ptr, hist_index_buffer_ptr, task->num_bin - task->mfb_offset);
+    }
     const int max_num_cat = min(max_cat_threshold, (used_bin + 1) / 2);
-    // Number of candidate thresholds CPU would walk in each direction. The
-    // prefix-hessian scan the group check needs is already materialised in
-    // hist_hess_buffer_ptr, so each thread can replay it directly.
+    // Number of candidate thresholds CPU would walk in each direction.
     const int num_cat_thresholds = min(used_bin, max_num_cat);
     if (USE_RAND && threadIdx_x == 0) {
       rand_threshold = 0;
@@ -3637,108 +3856,299 @@ __device__ void FindBestSplitsForLeafKernelCategoricalInner_GlobalMemory(
     }
     __syncthreads();
 
-    // left to right
-    for (int bin = static_cast<int>(threadIdx_x); bin < used_bin && bin < max_num_cat; bin += static_cast<int>(blockDim.x)) {
-      const int bin_offset = (hist_index_buffer_ptr[bin] << 1);
-      hist_grad_buffer_ptr[bin] = feature_hist_ptr[bin_offset];
-      hist_hess_buffer_ptr[bin] = feature_hist_ptr[bin_offset + 1];
-      // CPU rounds each category's count separately and sums the roundings.
-      hist_cnt_buffer_ptr[bin] = static_cast<data_size_t>(
-        CUDARoundInt(feature_hist_ptr[bin_offset + 1] * cnt_factor));
-    }
-    if (threadIdx_x == 0) {
-      hist_hess_buffer_ptr[0] += kEpsilon;
-    }
-    __syncthreads();
-    GlobalMemoryPrefixSum<double>(hist_grad_buffer_ptr, static_cast<size_t>(bin_end));
-    __syncthreads();
-    GlobalMemoryPrefixSum<double>(hist_hess_buffer_ptr, static_cast<size_t>(bin_end));
-    __syncthreads();
-    GlobalMemoryPrefixSum<data_size_t>(hist_cnt_buffer_ptr, static_cast<size_t>(bin_end));
-    for (int bin = static_cast<int>(threadIdx_x); bin < used_bin && bin < max_num_cat; bin += static_cast<int>(blockDim.x)) {
-      const double sum_left_gradient = hist_grad_buffer_ptr[bin];
-      const double sum_left_hessian = hist_hess_buffer_ptr[bin];
-      const data_size_t left_count = hist_cnt_buffer_ptr[bin];
-      const double sum_right_gradient = sum_gradients - sum_left_gradient;
-      const double sum_right_hessian = sum_hessians - sum_left_hessian;
-      const data_size_t right_count = num_data - left_count;
-      if (SequentialCategoricalGroupAccepted(hist_hess_buffer_ptr, hist_cnt_buffer_ptr, bin, num_cat_thresholds,
-          num_data, sum_hessians, min_data_in_leaf, min_sum_hessian_in_leaf,
-          min_data_per_group) &&
-        (!USE_RAND || bin == rand_threshold)) {
-        double current_gain = CategoricalSplitGain<USE_L1, USE_SMOOTHING, USE_MC>(
-          sum_left_gradient, sum_left_hessian, sum_right_gradient,
-          sum_right_hessian, lambda_l1,
-          l2, path_smooth, max_delta_step, left_count, right_count, parent_output, bounds);
-        // Keep the RUNNING MAXIMUM across BOTH the left-to-right and
-        // right-to-left passes (and, above 256 bins, across the grid-stride
-        // bins a thread owns): a bare `> min_gain_shift` test would overwrite
-        // local_gain on every qualifying threshold, letting the right-to-left
-        // pass clobber a better left-to-right split.
-        if (current_gain > min_gain_shift && current_gain - min_gain_shift > local_gain) {
-          local_gain = current_gain - min_gain_shift;
-          threshold_found = true;
-          best_dir = 1;
-          best_sum_left_gradient = sum_left_gradient;
-          best_sum_left_hessian = sum_left_hessian;
-          best_threshold = bin;
-          best_left_count = left_count;
+    if (num_cat_thresholds <= static_cast<int>(blockDim.x)) {
+      if (num_cat_thresholds > 0) {
+        // Fast shared-memory prefix scan for num_cat_thresholds <= 256 (default
+        // max_cat_threshold = 32): eliminates 6 GlobalMemoryPrefixSum passes over
+        // thousands of global bins while matching GlobalMemoryPrefixSum's exact
+        // FP64 chunking/tree summation order bit-for-bit.
+        double* s_grad = gcat_shared.scan.grad;
+        double* s_hess = gcat_shared.scan.hess;
+        data_size_t* s_cnt = gcat_shared.scan.cnt;
+        __shared__ double s_warp_double[WARPSIZE];
+        __shared__ data_size_t s_warp_cnt[WARPSIZE];
+        __shared__ uint64_t s_accepted_mask;
+        const bool use_accepted_mask = num_cat_thresholds <= 64;
+        float pass1_best_lo = -INFINITY;
+
+        // left to right
+        if (threadIdx_x < num_cat_thresholds) {
+          const int bin_offset = (hist_index_buffer_ptr[threadIdx_x] << 1);
+          const double g = feature_hist_ptr[bin_offset];
+          const double h = feature_hist_ptr[bin_offset + 1];
+          s_grad[threadIdx_x] = g;
+          s_hess[threadIdx_x] = threadIdx_x == 0 ? (h + kEpsilon) : h;
+          s_cnt[threadIdx_x] = static_cast<data_size_t>(CUDARoundInt(h * cnt_factor));
+        }
+        __syncthreads();
+        SharedChunkedPrefixSumMatchGlobal<double>(
+            s_grad, num_cat_thresholds, static_cast<size_t>(bin_end), s_warp_double);
+        SharedChunkedPrefixSumMatchGlobal<double>(
+            s_hess, num_cat_thresholds, static_cast<size_t>(bin_end), s_warp_double);
+        SharedChunkedPrefixSumMatchGlobal<data_size_t>(
+            s_cnt, num_cat_thresholds, static_cast<size_t>(bin_end), s_warp_cnt);
+        __syncthreads();
+        if (use_accepted_mask) {
+          if (threadIdx_x == 0) {
+            s_accepted_mask = ComputeCategoricalGroupAcceptedMask(
+              s_hess, s_cnt, num_cat_thresholds,
+              num_data, sum_hessians, min_data_in_leaf, min_sum_hessian_in_leaf,
+              min_data_per_group);
+          }
+          __syncthreads();
+        }
+        {
+          bool candidate = false;
+          if (threadIdx_x < num_cat_thresholds) {
+            const bool group_accepted = use_accepted_mask ?
+              (((s_accepted_mask >> threadIdx_x) & 1ull) != 0ull) :
+              SequentialCategoricalGroupAccepted(s_hess, s_cnt, threadIdx_x, num_cat_thresholds,
+                num_data, sum_hessians, min_data_in_leaf, min_sum_hessian_in_leaf,
+                min_data_per_group);
+            candidate = group_accepted && (!USE_RAND || threadIdx_x == rand_threshold);
+          }
+          if (can_prune) {
+            float bound_lo = -INFINITY;
+            float bound_hi = INFINITY;
+            if (candidate) {
+              const double slg = s_grad[threadIdx_x];
+              const double slh = s_hess[threadIdx_x];
+              CatSplitGainBoundsF32(slg, slh, sum_gradients - slg, sum_hessians - slh,
+                                 l2, l2_32, &bound_lo, &bound_hi);
+            }
+            pass1_best_lo = CategoricalMaxBoundF32(
+                candidate ? bound_lo : -INFINITY, num_cat_thresholds, shared_reduce_scratch.prune);
+            if (candidate && PrunedByGainBoundsF32(bound_hi, pass1_best_lo, min_shift_lo)) {
+              candidate = false;
+            }
+          }
+          if (candidate) {
+            const double sum_left_gradient = s_grad[threadIdx_x];
+            const double sum_left_hessian = s_hess[threadIdx_x];
+            const data_size_t left_count = s_cnt[threadIdx_x];
+            const double current_gain = CategoricalSplitGain<USE_L1, USE_SMOOTHING, USE_MC>(
+              sum_left_gradient, sum_left_hessian,
+              sum_gradients - sum_left_gradient, sum_hessians - sum_left_hessian, lambda_l1,
+              l2, path_smooth, max_delta_step, left_count, num_data - left_count, parent_output, bounds);
+            if (current_gain > min_gain_shift && current_gain - min_gain_shift > local_gain) {
+              local_gain = current_gain - min_gain_shift;
+              threshold_found = true;
+              best_dir = 1;
+              best_sum_left_gradient = sum_left_gradient;
+              best_sum_left_hessian = sum_left_hessian;
+              best_threshold = threadIdx_x;
+              best_left_count = left_count;
+            }
+          }
+        }
+        __syncthreads();
+
+        // right to left
+        if (threadIdx_x < num_cat_thresholds) {
+          const int bin_offset = (hist_index_buffer_ptr[used_bin - 1 - threadIdx_x] << 1);
+          const double g = feature_hist_ptr[bin_offset];
+          const double h = feature_hist_ptr[bin_offset + 1];
+          s_grad[threadIdx_x] = g;
+          s_hess[threadIdx_x] = threadIdx_x == 0 ? (h + kEpsilon) : h;
+          s_cnt[threadIdx_x] = static_cast<data_size_t>(CUDARoundInt(h * cnt_factor));
+        }
+        __syncthreads();
+        SharedChunkedPrefixSumMatchGlobal<double>(
+            s_grad, num_cat_thresholds, static_cast<size_t>(bin_end), s_warp_double);
+        SharedChunkedPrefixSumMatchGlobal<double>(
+            s_hess, num_cat_thresholds, static_cast<size_t>(bin_end), s_warp_double);
+        SharedChunkedPrefixSumMatchGlobal<data_size_t>(
+            s_cnt, num_cat_thresholds, static_cast<size_t>(bin_end), s_warp_cnt);
+        __syncthreads();
+        if (use_accepted_mask) {
+          if (threadIdx_x == 0) {
+            s_accepted_mask = ComputeCategoricalGroupAcceptedMask(
+              s_hess, s_cnt, num_cat_thresholds,
+              num_data, sum_hessians, min_data_in_leaf, min_sum_hessian_in_leaf,
+              min_data_per_group);
+          }
+          __syncthreads();
+        }
+        {
+          bool candidate = false;
+          if (threadIdx_x < num_cat_thresholds) {
+            const bool group_accepted = use_accepted_mask ?
+              (((s_accepted_mask >> threadIdx_x) & 1ull) != 0ull) :
+              SequentialCategoricalGroupAccepted(s_hess, s_cnt, threadIdx_x, num_cat_thresholds,
+                num_data, sum_hessians, min_data_in_leaf, min_sum_hessian_in_leaf,
+                min_data_per_group);
+            candidate = group_accepted && (!USE_RAND || threadIdx_x == rand_threshold);
+          }
+          if (can_prune) {
+            float bound_lo = -INFINITY;
+            float bound_hi = INFINITY;
+            if (candidate) {
+              const double slg = s_grad[threadIdx_x];
+              const double slh = s_hess[threadIdx_x];
+              CatSplitGainBoundsF32(slg, slh, sum_gradients - slg, sum_hessians - slh,
+                                 l2, l2_32, &bound_lo, &bound_hi);
+            }
+            const float pass2_best_lo = CategoricalMaxBoundF32(
+                candidate ? bound_lo : -INFINITY, num_cat_thresholds, shared_reduce_scratch.prune);
+            const float best_lo = fmaxf(pass1_best_lo, pass2_best_lo);
+            if (candidate && PrunedByGainBoundsF32(bound_hi, best_lo, min_shift_lo)) {
+              candidate = false;
+            }
+          }
+          if (candidate) {
+            const double sum_left_gradient = s_grad[threadIdx_x];
+            const double sum_left_hessian = s_hess[threadIdx_x];
+            const data_size_t left_count = s_cnt[threadIdx_x];
+            const double current_gain = CategoricalSplitGain<USE_L1, USE_SMOOTHING, USE_MC>(
+              sum_left_gradient, sum_left_hessian,
+              sum_gradients - sum_left_gradient, sum_hessians - sum_left_hessian, lambda_l1,
+              l2, path_smooth, max_delta_step, left_count, num_data - left_count, parent_output, bounds);
+            if (current_gain > min_gain_shift && current_gain - min_gain_shift > local_gain) {
+              local_gain = current_gain - min_gain_shift;
+              threshold_found = true;
+              best_dir = -1;
+              best_sum_left_gradient = sum_left_gradient;
+              best_sum_left_hessian = sum_left_hessian;
+              best_threshold = threadIdx_x;
+              best_left_count = left_count;
+            }
+          }
+        }
+        __syncthreads();
+      }
+    } else {
+      float thread_best_lo = -INFINITY;
+      // left to right
+      for (int bin = static_cast<int>(threadIdx_x); bin < used_bin && bin < max_num_cat; bin += static_cast<int>(blockDim.x)) {
+        const int bin_offset = (hist_index_buffer_ptr[bin] << 1);
+        hist_grad_buffer_ptr[bin] = feature_hist_ptr[bin_offset];
+        hist_hess_buffer_ptr[bin] = feature_hist_ptr[bin_offset + 1];
+        // CPU rounds each category's count separately and sums the roundings.
+        hist_cnt_buffer_ptr[bin] = static_cast<data_size_t>(
+          CUDARoundInt(feature_hist_ptr[bin_offset + 1] * cnt_factor));
+      }
+      if (threadIdx_x == 0) {
+        hist_hess_buffer_ptr[0] += kEpsilon;
+      }
+      __syncthreads();
+      GlobalMemoryPrefixSum<double>(hist_grad_buffer_ptr, static_cast<size_t>(bin_end));
+      __syncthreads();
+      GlobalMemoryPrefixSum<double>(hist_hess_buffer_ptr, static_cast<size_t>(bin_end));
+      __syncthreads();
+      GlobalMemoryPrefixSum<data_size_t>(hist_cnt_buffer_ptr, static_cast<size_t>(bin_end));
+      for (int bin = static_cast<int>(threadIdx_x); bin < used_bin && bin < max_num_cat; bin += static_cast<int>(blockDim.x)) {
+        const double sum_left_gradient = hist_grad_buffer_ptr[bin];
+        const double sum_left_hessian = hist_hess_buffer_ptr[bin];
+        const data_size_t left_count = hist_cnt_buffer_ptr[bin];
+        const double sum_right_gradient = sum_gradients - sum_left_gradient;
+        const double sum_right_hessian = sum_hessians - sum_left_hessian;
+        const data_size_t right_count = num_data - left_count;
+        if (SequentialCategoricalGroupAccepted(hist_hess_buffer_ptr, hist_cnt_buffer_ptr, bin, num_cat_thresholds,
+            num_data, sum_hessians, min_data_in_leaf, min_sum_hessian_in_leaf,
+            min_data_per_group) &&
+          (!USE_RAND || bin == rand_threshold)) {
+          if (can_prune) {
+            float bound_lo = -INFINITY;
+            float bound_hi = INFINITY;
+            CatSplitGainBoundsF32(sum_left_gradient, sum_left_hessian,
+                               sum_right_gradient, sum_right_hessian,
+                               l2, l2_32, &bound_lo, &bound_hi);
+            const bool pruned = PrunedByGainBoundsF32(bound_hi, thread_best_lo, min_shift_lo);
+            if (bound_lo > thread_best_lo) {
+              thread_best_lo = bound_lo;
+            }
+            if (pruned) {
+              continue;
+            }
+          }
+          double current_gain = CategoricalSplitGain<USE_L1, USE_SMOOTHING, USE_MC>(
+            sum_left_gradient, sum_left_hessian, sum_right_gradient,
+            sum_right_hessian, lambda_l1,
+            l2, path_smooth, max_delta_step, left_count, right_count, parent_output, bounds);
+          // Keep the RUNNING MAXIMUM across BOTH the left-to-right and
+          // right-to-left passes (and, above 256 bins, across the grid-stride
+          // bins a thread owns): a bare `> min_gain_shift` test would overwrite
+          // local_gain on every qualifying threshold, letting the right-to-left
+          // pass clobber a better left-to-right split.
+          if (current_gain > min_gain_shift && current_gain - min_gain_shift > local_gain) {
+            local_gain = current_gain - min_gain_shift;
+            threshold_found = true;
+            best_dir = 1;
+            best_sum_left_gradient = sum_left_gradient;
+            best_sum_left_hessian = sum_left_hessian;
+            best_threshold = bin;
+            best_left_count = left_count;
+          }
         }
       }
-    }
-    __syncthreads();
+      __syncthreads();
 
-    // right to left
-    for (int bin = static_cast<int>(threadIdx_x); bin < used_bin && bin < max_num_cat; bin += static_cast<int>(blockDim.x)) {
-      const int bin_offset = (hist_index_buffer_ptr[used_bin - 1 - bin] << 1);
-      hist_grad_buffer_ptr[bin] = feature_hist_ptr[bin_offset];
-      hist_hess_buffer_ptr[bin] = feature_hist_ptr[bin_offset + 1];
-      hist_cnt_buffer_ptr[bin] = static_cast<data_size_t>(
-        CUDARoundInt(feature_hist_ptr[bin_offset + 1] * cnt_factor));
-    }
-    if (threadIdx_x == 0) {
-      hist_hess_buffer_ptr[0] += kEpsilon;
-    }
-    __syncthreads();
-    GlobalMemoryPrefixSum<double>(hist_grad_buffer_ptr, static_cast<size_t>(bin_end));
-    __syncthreads();
-    GlobalMemoryPrefixSum<double>(hist_hess_buffer_ptr, static_cast<size_t>(bin_end));
-    __syncthreads();
-    GlobalMemoryPrefixSum<data_size_t>(hist_cnt_buffer_ptr, static_cast<size_t>(bin_end));
-    for (int bin = static_cast<int>(threadIdx_x); bin < used_bin && bin < max_num_cat; bin += static_cast<int>(blockDim.x)) {
-      const double sum_left_gradient = hist_grad_buffer_ptr[bin];
-      const double sum_left_hessian = hist_hess_buffer_ptr[bin];
-      const data_size_t left_count = hist_cnt_buffer_ptr[bin];
-      const double sum_right_gradient = sum_gradients - sum_left_gradient;
-      const double sum_right_hessian = sum_hessians - sum_left_hessian;
-      const data_size_t right_count = num_data - left_count;
-      if (SequentialCategoricalGroupAccepted(hist_hess_buffer_ptr, hist_cnt_buffer_ptr, bin, num_cat_thresholds,
-          num_data, sum_hessians, min_data_in_leaf, min_sum_hessian_in_leaf,
-          min_data_per_group) &&
-        (!USE_RAND || bin == rand_threshold)) {
-        double current_gain = CategoricalSplitGain<USE_L1, USE_SMOOTHING, USE_MC>(
-          sum_left_gradient, sum_left_hessian, sum_right_gradient,
-          sum_right_hessian, lambda_l1,
-          l2, path_smooth, max_delta_step, left_count, right_count, parent_output, bounds);
-        // Keep the RUNNING MAXIMUM across BOTH the left-to-right and
-        // right-to-left passes (and, above 256 bins, across the grid-stride
-        // bins a thread owns): a bare `> min_gain_shift` test would overwrite
-        // local_gain on every qualifying threshold, letting the right-to-left
-        // pass clobber a better left-to-right split.
-        if (current_gain > min_gain_shift && current_gain - min_gain_shift > local_gain) {
-          local_gain = current_gain - min_gain_shift;
-          threshold_found = true;
-          best_dir = -1;
-          best_sum_left_gradient = sum_left_gradient;
-          best_sum_left_hessian = sum_left_hessian;
-          best_threshold = bin;
-          best_left_count = left_count;
+      // right to left
+      for (int bin = static_cast<int>(threadIdx_x); bin < used_bin && bin < max_num_cat; bin += static_cast<int>(blockDim.x)) {
+        const int bin_offset = (hist_index_buffer_ptr[used_bin - 1 - bin] << 1);
+        hist_grad_buffer_ptr[bin] = feature_hist_ptr[bin_offset];
+        hist_hess_buffer_ptr[bin] = feature_hist_ptr[bin_offset + 1];
+        hist_cnt_buffer_ptr[bin] = static_cast<data_size_t>(
+          CUDARoundInt(feature_hist_ptr[bin_offset + 1] * cnt_factor));
+      }
+      if (threadIdx_x == 0) {
+        hist_hess_buffer_ptr[0] += kEpsilon;
+      }
+      __syncthreads();
+      GlobalMemoryPrefixSum<double>(hist_grad_buffer_ptr, static_cast<size_t>(bin_end));
+      __syncthreads();
+      GlobalMemoryPrefixSum<double>(hist_hess_buffer_ptr, static_cast<size_t>(bin_end));
+      __syncthreads();
+      GlobalMemoryPrefixSum<data_size_t>(hist_cnt_buffer_ptr, static_cast<size_t>(bin_end));
+      for (int bin = static_cast<int>(threadIdx_x); bin < used_bin && bin < max_num_cat; bin += static_cast<int>(blockDim.x)) {
+        const double sum_left_gradient = hist_grad_buffer_ptr[bin];
+        const double sum_left_hessian = hist_hess_buffer_ptr[bin];
+        const data_size_t left_count = hist_cnt_buffer_ptr[bin];
+        const double sum_right_gradient = sum_gradients - sum_left_gradient;
+        const double sum_right_hessian = sum_hessians - sum_left_hessian;
+        const data_size_t right_count = num_data - left_count;
+        if (SequentialCategoricalGroupAccepted(hist_hess_buffer_ptr, hist_cnt_buffer_ptr, bin, num_cat_thresholds,
+            num_data, sum_hessians, min_data_in_leaf, min_sum_hessian_in_leaf,
+            min_data_per_group) &&
+          (!USE_RAND || bin == rand_threshold)) {
+          if (can_prune) {
+            float bound_lo = -INFINITY;
+            float bound_hi = INFINITY;
+            CatSplitGainBoundsF32(sum_left_gradient, sum_left_hessian,
+                               sum_right_gradient, sum_right_hessian,
+                               l2, l2_32, &bound_lo, &bound_hi);
+            const bool pruned = PrunedByGainBoundsF32(bound_hi, thread_best_lo, min_shift_lo);
+            if (bound_lo > thread_best_lo) {
+              thread_best_lo = bound_lo;
+            }
+            if (pruned) {
+              continue;
+            }
+          }
+          double current_gain = CategoricalSplitGain<USE_L1, USE_SMOOTHING, USE_MC>(
+            sum_left_gradient, sum_left_hessian, sum_right_gradient,
+            sum_right_hessian, lambda_l1,
+            l2, path_smooth, max_delta_step, left_count, right_count, parent_output, bounds);
+          // Keep the RUNNING MAXIMUM across BOTH the left-to-right and
+          // right-to-left passes (and, above 256 bins, across the grid-stride
+          // bins a thread owns): a bare `> min_gain_shift` test would overwrite
+          // local_gain on every qualifying threshold, letting the right-to-left
+          // pass clobber a better left-to-right split.
+          if (current_gain > min_gain_shift && current_gain - min_gain_shift > local_gain) {
+            local_gain = current_gain - min_gain_shift;
+            threshold_found = true;
+            best_dir = -1;
+            best_sum_left_gradient = sum_left_gradient;
+            best_sum_left_hessian = sum_left_hessian;
+            best_threshold = bin;
+            best_left_count = left_count;
+          }
         }
       }
+      __syncthreads();
     }
-    __syncthreads();
 
-    const uint32_t result = ReduceBestGain(local_gain, threshold_found, threadIdx_x, shared_gain_buffer, shared_found_buffer, shared_thread_index_buffer);
+    const uint32_t result = ReduceBestGain(local_gain, threshold_found, threadIdx_x, shared_reduce_scratch.gain, shared_found_buffer, shared_thread_index_buffer);
     if (threadIdx_x == 0) {
       best_thread_index = result;
     }

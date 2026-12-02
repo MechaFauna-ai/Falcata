@@ -900,7 +900,7 @@ set(
       src/treelearner/cuda/cuda_histogram_constructor.cpp
       src/treelearner/cuda/cuda_leaf_splits.cpp
       src/treelearner/cuda/cuda_single_gpu_tree_learner.cpp
-      src/treelearner/cuda/cuda_best_split_finder.cu
+      src/treelearner/cuda/cuda_best_split_finder_warp_fp64.cu
       src/treelearner/cuda/cuda_best_split_finder_leaf_no_rand_no_l1_no_smoothing.cu
       src/treelearner/cuda/cuda_best_split_finder_leaf_no_rand_no_l1_smoothing.cu
       src/treelearner/cuda/cuda_best_split_finder_leaf_no_rand_l1_no_smoothing.cu
@@ -920,6 +920,9 @@ set(
       src/treelearner/cuda/cuda_histogram_constructor_bin8_quant.cu
       src/treelearner/cuda/cuda_histogram_constructor_bin16.cu
       src/treelearner/cuda/cuda_histogram_constructor_bin32.cu
+      src/treelearner/cuda/cuda_best_split_finder.cu
+      src/treelearner/cuda/cuda_best_split_finder_warp_fp32.cu
+      src/treelearner/cuda/cuda_best_split_finder_vector.cu
       src/treelearner/cuda/cuda_device_levels.cu
       src/treelearner/cuda/cuda_selective_r3.cu
       src/treelearner/cuda/cuda_leaf_splits.cu
@@ -1232,6 +1235,7 @@ if(BUILD_CPP_TEST)
       tests/cpp_tests/test_leaf_splits.cpp
       tests/cpp_tests/test_linear_leaf_solver.cpp
       tests/cpp_tests/test_linear_prediction_extra_coefficients.cpp
+      tests/cpp_tests/test_linear_tree_normal_eq.cpp
       tests/cpp_tests/test_linkers.cpp
       tests/cpp_tests/test_linkers_sendrecv.cpp
       tests/cpp_tests/test_loaded_binary_objective.cpp
@@ -1244,12 +1248,14 @@ if(BUILD_CPP_TEST)
       tests/cpp_tests/test_multi_val_sparse_bin.cpp
       tests/cpp_tests/test_multi_val_sparse_bin_index.cpp
       tests/cpp_tests/test_multiclass_early_stop.cpp
+      tests/cpp_tests/test_multiclass_softmax_tiling.cpp
       tests/cpp_tests/test_nccl_row_split.cpp
       tests/cpp_tests/test_ndcg_reinitialization.cpp
       tests/cpp_tests/test_nonquant_hist_cost.cpp
       tests/cpp_tests/test_opencl_host_buffers.cpp
       tests/cpp_tests/test_partition_leaf_predictions.cpp
       tests/cpp_tests/test_predict_batch_leaf_index.cpp
+      tests/cpp_tests/test_predict_colmajor_arrow_batch.cpp
       tests/cpp_tests/test_predictor_threads.cpp
       tests/cpp_tests/test_quantized_index.cpp
       tests/cpp_tests/test_random.cpp
