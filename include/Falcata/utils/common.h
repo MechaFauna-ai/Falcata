@@ -371,8 +371,8 @@ inline static const char* Atof(const char* p, double* out) {
   return p;
 }
 
-// Use fast_double_parser and strtod (if parse failed) to parse double.
-// Defined out-of-line in src/utils/common.cpp so callers do not pull in fast_double_parser.h.
+// Parse a double with std::from_chars, and with strtod for what that does not take ("inf", "nan", ...).
+// Defined out-of-line in src/utils/common.cpp so callers do not pull in <charconv>.
 FALCATA_EXPORT const char* AtofPrecise(const char* p, double* out);
 
 inline static bool AtoiAndCheck(const char* p, int* out) {
@@ -1234,7 +1234,7 @@ struct __StringToTHelper {
 *          has **less** floating point precision than ``__StringToTHelper``.
 *          Both versions are kept to maintain bit-for-bit the "legacy" Falcata behaviour in terms of precision.
 *          Check ``StringToArrayFast`` and ``StringToArray`` for more details on this.
-* \note It is possible that ``fast_double_parser::parse_number`` is faster than ``Common::Atof``.
+* \note It is possible that ``Common::AtofPrecise`` is faster than ``Common::Atof``.
 */
 template<typename T>
 struct __StringToTHelper<T, true> {

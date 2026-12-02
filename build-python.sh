@@ -238,22 +238,6 @@ create_isolated_source_dir() {
     # small and avoid redistributing code with licenses incompatible with
     # LightGBM's license
 
-    ######################
-    # fast_double_parser #
-    ######################
-    mkdir -p ./falcata-python/external_libs/fast_double_parser
-    cp \
-        external_libs/fast_double_parser/CMakeLists.txt \
-        ./falcata-python/external_libs/fast_double_parser/CMakeLists.txt
-    cp \
-        external_libs/fast_double_parser/LICENSE* \
-        ./falcata-python/external_libs/fast_double_parser/
-
-    mkdir -p ./falcata-python/external_libs/fast_double_parser/include/
-    cp \
-        external_libs/fast_double_parser/include/fast_double_parser.h \
-        ./falcata-python/external_libs/fast_double_parser/include/
-
     ########
     # nccl #
     ########
@@ -261,22 +245,6 @@ create_isolated_source_dir() {
     cp \
         external_libs/nccl/* \
         ./falcata-python/external_libs/nccl/
-
-    #######
-    # fmt #
-    #######
-    mkdir -p ./falcata-python/external_libs/fmt
-    cp \
-        external_libs/fast_double_parser/CMakeLists.txt \
-        ./falcata-python/external_libs/fmt/CMakeLists.txt
-    cp \
-        external_libs/fmt/LICENSE* \
-        ./falcata-python/external_libs/fmt/
-
-    mkdir -p ./falcata-python/external_libs/fmt/include/fmt
-    cp \
-        external_libs/fmt/include/fmt/*.h \
-        ./falcata-python/external_libs/fmt/include/fmt/
 
     ###################
     # compute (Boost) #

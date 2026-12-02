@@ -35,8 +35,6 @@ def test_linear_missing_feature(tmp_path):
             "-D_GLIBCXX_ASSERTIONS",
             f"-I{root}",
             f"-I{root / 'include'}",
-            f"-I{root / 'external_libs/fast_double_parser/include'}",
-            f"-I{root / 'external_libs/fmt/include'}",
             str(root / "tests/train_regression/linear_missing_feature.cpp"),
             str(library),
             f"-Wl,-rpath,{library.parent}",

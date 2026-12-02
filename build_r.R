@@ -250,9 +250,10 @@ result <- file.remove(
 EXTERNAL_LIBS_R_DIR <- file.path(TEMP_SOURCE_DIR, "external_libs")
 dir.create(EXTERNAL_LIBS_R_DIR)
 # Explicitly list only the submodules the R build consumes so unused
-# directories under external_libs/ (nanoarrow, nccl, or a leftover eigen
-# checkout from before its removal) are never packaged into the R build.
-r_submodules <- c("fast_double_parser", "fmt")
+# directories under external_libs/ (nanoarrow, nccl, or leftover eigen, fmt
+# or fast_double_parser checkouts from before their removal) are never
+# packaged into the R build. The CPU build needs none.
+r_submodules <- character(0L)
 if (USING_GPU) {
   r_submodules <- c(r_submodules, "compute")
 }
