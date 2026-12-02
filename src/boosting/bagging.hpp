@@ -64,10 +64,17 @@ class BaggingSampleStrategy : public SampleStrategy {
         if (cuda_bag_data_indices_.Size() < static_cast<size_t>(num_data_)) {
           cuda_bag_data_indices_.Resize(static_cast<size_t>(num_data_));
         }
+        if (cuda_bag_pinned_cnt_ == nullptr) {
+          AllocatePinnedMappedHost(reinterpret_cast<void**>(&cuda_bag_pinned_cnt_),
+                                   sizeof(data_size_t), __FILE__, __LINE__);
+          cuda_bag_mapped_cnt_device_ = static_cast<data_size_t*>(MappedHostDevicePointer(cuda_bag_pinned_cnt_));
+        }
         bag_data_cnt_ = CUDABaggingSample(num_data_, config_->bagging_fraction, iter,
                                           config_->bagging_seed, &cuda_bag_scratch_,
                                           &cuda_bag_block_buffer_,
-                                          cuda_bag_data_indices_.RawData());
+                                          cuda_bag_data_indices_.RawData(),
+                                          cuda_bag_pinned_cnt_,
+                                          cuda_bag_mapped_cnt_device_);
         // is_use_subset_ is always false on CUDA, so nothing reads the host
         // bag_data_indices_ array; leaving it unfilled is what buys the win.
         tree_learner->SetBaggingData(nullptr, cuda_bag_data_indices_.RawData(), bag_data_cnt_);

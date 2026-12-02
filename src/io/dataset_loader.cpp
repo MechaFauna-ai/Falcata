@@ -1846,22 +1846,130 @@ void DatasetLoader::ConstructBinMappersFromTextData(int rank, int num_machines,
                                                     const std::vector<std::string>& sample_data,
                                                     const Parser* parser, Dataset* dataset) {
   auto t1 = std::chrono::high_resolution_clock::now();
+  const int sample_size = static_cast<int>(sample_data.size());
   std::vector<std::vector<double>> sample_values;
   std::vector<std::vector<int>> sample_indices;
-  std::vector<std::pair<int, double>> oneline_features;
-  double label;
-  for (int i = 0; i < static_cast<int>(sample_data.size()); ++i) {
-    oneline_features.clear();
-    // parse features
-    parser->ParseOneLine(sample_data[i].c_str(), &oneline_features, &label);
-    for (std::pair<int, double>& inner_data : oneline_features) {
-      if (static_cast<size_t>(inner_data.first) >= sample_values.size()) {
-        sample_values.resize(inner_data.first + 1);
-        sample_indices.resize(inner_data.first + 1);
+  const int parse_threads = std::min<int>(OMP_NUM_THREADS(), std::max<int>(1, sample_size / 256));
+  if (parse_threads <= 1) {
+    std::vector<std::pair<int, double>> oneline_features;
+    double label = 0.0;
+    for (int i = 0; i < sample_size; ++i) {
+      oneline_features.clear();
+      // parse features
+      parser->ParseOneLine(sample_data[i].c_str(), &oneline_features, &label);
+      for (const std::pair<int, double>& inner_data : oneline_features) {
+        if (inner_data.first < 0) {
+          continue;
+        }
+        if (static_cast<size_t>(inner_data.first) >= sample_values.size()) {
+          sample_values.resize(static_cast<size_t>(inner_data.first) + 1);
+          sample_indices.resize(static_cast<size_t>(inner_data.first) + 1);
+        }
+        if (std::fabs(inner_data.second) > kZeroThreshold || std::isnan(inner_data.second)) {
+          sample_values[static_cast<size_t>(inner_data.first)].emplace_back(inner_data.second);
+          sample_indices[static_cast<size_t>(inner_data.first)].emplace_back(i);
+        }
       }
-      if (std::fabs(inner_data.second) > kZeroThreshold || std::isnan(inner_data.second)) {
-        sample_values[inner_data.first].emplace_back(inner_data.second);
-        sample_indices[inner_data.first].emplace_back(i);
+    }
+  } else {
+    // Parse contiguous sample chunks in parallel into flat per-chunk entry buffers,
+    // then scatter in chunk order to preserve the exact deterministic sample ordering.
+    // Iterate over chunk indices (not omp_get_thread_num()) so every chunk is processed
+    // even when OpenMP supplies a smaller team (OMP_THREAD_LIMIT, OMP_DYNAMIC, nested team).
+    struct SampleEntry {
+      int32_t col;
+      int32_t row;
+      double val;
+    };
+    const int chunk = (sample_size + parse_threads - 1) / parse_threads;
+    std::vector<std::vector<SampleEntry>> thread_entries(static_cast<size_t>(parse_threads));
+    std::vector<int> thread_max_cols(static_cast<size_t>(parse_threads), 0);
+
+    OMP_INIT_EX();
+    #pragma omp parallel for num_threads(parse_threads) schedule(static, 1)
+    for (int t = 0; t < parse_threads; ++t) {
+      OMP_LOOP_EX_BEGIN();
+      const int start = std::min(sample_size, t * chunk);
+      const int end = std::min(sample_size, start + chunk);
+      auto& entries = thread_entries[static_cast<size_t>(t)];
+      int local_max_cols = 0;
+      std::vector<std::pair<int, double>> oneline_features;
+      double label = 0.0;
+      for (int i = start; i < end; ++i) {
+        oneline_features.clear();
+        parser->ParseOneLine(sample_data[i].c_str(), &oneline_features, &label);
+        for (const std::pair<int, double>& inner_data : oneline_features) {
+          if (inner_data.first < 0) {
+            continue;
+          }
+          if (inner_data.first + 1 > local_max_cols) {
+            local_max_cols = inner_data.first + 1;
+          }
+          if (std::fabs(inner_data.second) > kZeroThreshold || std::isnan(inner_data.second)) {
+            entries.push_back({inner_data.first, i, inner_data.second});
+          }
+        }
+      }
+      thread_max_cols[static_cast<size_t>(t)] = local_max_cols;
+      OMP_LOOP_EX_END();
+    }
+    OMP_THROW_EX();
+
+    int total_cols = 0;
+    for (int t = 0; t < parse_threads; ++t) {
+      total_cols = std::max(total_cols, thread_max_cols[static_cast<size_t>(t)]);
+    }
+    sample_values.resize(static_cast<size_t>(total_cols));
+    sample_indices.resize(static_cast<size_t>(total_cols));
+    if (total_cols > 0) {
+      const int64_t count_table_elems = static_cast<int64_t>(parse_threads) * static_cast<int64_t>(total_cols);
+      if (count_table_elems <= 4LL * 1024 * 1024) {
+        std::vector<size_t> counts(static_cast<size_t>(count_table_elems), 0);
+        #pragma omp parallel for num_threads(parse_threads) schedule(static, 1)
+        for (int t = 0; t < parse_threads; ++t) {
+          size_t* my_counts = counts.data() + static_cast<size_t>(t) * static_cast<size_t>(total_cols);
+          for (const auto& e : thread_entries[static_cast<size_t>(t)]) {
+            ++my_counts[e.col];
+          }
+        }
+        #pragma omp parallel for num_threads(parse_threads) schedule(static)
+        for (int col = 0; col < total_cols; ++col) {
+          size_t sum = 0;
+          for (int t = 0; t < parse_threads; ++t) {
+            size_t& entry = counts[static_cast<size_t>(t) * static_cast<size_t>(total_cols) + static_cast<size_t>(col)];
+            const size_t c = entry;
+            entry = sum;
+            sum += c;
+          }
+          sample_values[static_cast<size_t>(col)].resize(sum);
+          sample_indices[static_cast<size_t>(col)].resize(sum);
+        }
+        #pragma omp parallel for num_threads(parse_threads) schedule(static, 1)
+        for (int t = 0; t < parse_threads; ++t) {
+          size_t* my_offsets = counts.data() + static_cast<size_t>(t) * static_cast<size_t>(total_cols);
+          for (const auto& e : thread_entries[static_cast<size_t>(t)]) {
+            const size_t pos = my_offsets[e.col]++;
+            sample_values[static_cast<size_t>(e.col)][pos] = e.val;
+            sample_indices[static_cast<size_t>(e.col)][pos] = e.row;
+          }
+        }
+      } else {
+        std::vector<size_t> col_counts(static_cast<size_t>(total_cols), 0);
+        for (int t = 0; t < parse_threads; ++t) {
+          for (const auto& e : thread_entries[static_cast<size_t>(t)]) {
+            ++col_counts[static_cast<size_t>(e.col)];
+          }
+        }
+        for (int col = 0; col < total_cols; ++col) {
+          sample_values[static_cast<size_t>(col)].reserve(col_counts[static_cast<size_t>(col)]);
+          sample_indices[static_cast<size_t>(col)].reserve(col_counts[static_cast<size_t>(col)]);
+        }
+        for (int t = 0; t < parse_threads; ++t) {
+          for (const auto& e : thread_entries[static_cast<size_t>(t)]) {
+            sample_values[static_cast<size_t>(e.col)].emplace_back(e.val);
+            sample_indices[static_cast<size_t>(e.col)].emplace_back(e.row);
+          }
+        }
       }
     }
   }
@@ -2048,46 +2156,124 @@ void DatasetLoader::ConstructBinMappersFromTextData(int rank, int num_machines,
             std::chrono::duration<double, std::milli>(t2 - t1).count() * 1e-3);
 }
 
+namespace {
+
+struct TextPushTables {
+  struct ColInfo {
+    Bin* target = nullptr;
+    const BinMapper* mapper = nullptr;
+    uint32_t most_freq_bin = 0;
+    uint32_t bin_add_offset = 0;
+    int feature_idx = -1;
+  };
+  struct ZeroPushEntry {
+    int feature_idx;
+    Bin* target;
+    uint32_t zero_bin;
+  };
+
+  int num_total_features = 0;
+  int num_features = 0;
+  bool has_raw = false;
+  std::vector<ColInfo> col_info;
+  std::vector<ZeroPushEntry> zero_push_entries;
+
+  explicit TextPushTables(Dataset* dataset)
+      : num_total_features(dataset->num_total_features()),
+        num_features(dataset->num_features()),
+        has_raw(dataset->has_raw()),
+        col_info(static_cast<size_t>(std::max(0, dataset->num_total_features()))) {
+    for (int col = 0; col < num_total_features; ++col) {
+      const Dataset::ColumnPushHandle h = dataset->GetColumnPushHandle(col);
+      if (h.target != nullptr) {
+        col_info[static_cast<size_t>(col)] = {
+            h.target, h.mapper, h.most_freq_bin, h.bin_add_offset, dataset->InnerFeatureIndex(col)};
+      }
+    }
+    const auto& need_zeros = dataset->feature_need_push_zeros();
+    if (!need_zeros.empty()) {
+      zero_push_entries.reserve(need_zeros.size());
+      for (int fidx : need_zeros) {
+        const int real_col = dataset->RealFeatureIndex(fidx);
+        const Dataset::ColumnPushHandle h = dataset->GetColumnPushHandle(real_col);
+        if (h.target != nullptr) {
+          const uint32_t zb = h.EncodeValue(0.0);
+          if (zb != Bin::kSkipBin) {
+            zero_push_entries.push_back({fidx, h.target, zb});
+          }
+        }
+      }
+    }
+  }
+};
+
+}  // namespace
+
 /*! \brief Extract local features from memory */
 void DatasetLoader::ExtractFeaturesFromMemory(std::vector<std::string>* text_data, const Parser* parser, Dataset* dataset) {
-  std::vector<std::pair<int, double>> oneline_features;
-  double tmp_label = 0.0f;
   auto& ref_text_data = *text_data;
-  std::vector<float> feature_row(dataset->num_features_);
-  if (!predict_fun_) {
-    OMP_INIT_EX();
-    // if doesn't need to prediction with initial model
-    #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static) private(oneline_features) firstprivate(tmp_label, feature_row)
+  TextPushTables tables(dataset);
+  const bool need_zeros = !tables.zero_push_entries.empty();
+  const bool has_raw = tables.has_raw;
+  const int num_total_features = tables.num_total_features;
+  const int num_features = tables.num_features;
+  const auto* col_info_ptr = tables.col_info.data();
+
+  std::vector<double> init_score;
+  if (predict_fun_) {
+    init_score.resize(InitScoreSize(dataset->num_data_, num_class_));
+  }
+
+  OMP_INIT_EX();
+  #pragma omp parallel num_threads(OMP_NUM_THREADS())
+  {
+    const int tid = omp_get_thread_num();
+    std::vector<std::pair<int, double>> oneline_features;
+    Dataset::RowPushScratch scratch;
+    std::vector<double> oneline_init_score(predict_fun_ ? static_cast<size_t>(num_class_) : 0);
+    std::vector<float> feature_row(has_raw ? static_cast<size_t>(num_features) : 0);
+    double tmp_label = 0.0;
+
+    #pragma omp for schedule(static)
     for (data_size_t i = 0; i < dataset->num_data_; ++i) {
       OMP_LOOP_EX_BEGIN();
-      const int tid = omp_get_thread_num();
       oneline_features.clear();
       // parser
       parser->ParseOneLine(ref_text_data[i].c_str(), &oneline_features, &tmp_label);
+      if (predict_fun_) {
+        predict_fun_(oneline_features, oneline_init_score.data());
+        for (int k = 0; k < num_class_; ++k) {
+          init_score[InitScoreOffset(k, dataset->num_data_, i)] = static_cast<double>(oneline_init_score[k]);
+        }
+      }
       // set label
       dataset->metadata_.SetLabelAt(i, static_cast<label_t>(tmp_label));
       // free processed line:
       ref_text_data[i].clear();
       // shrink_to_fit will be very slow in linux, and seems not free memory, disable for now
       // text_reader_->Lines()[i].shrink_to_fit();
-      std::vector<bool> is_feature_added(dataset->num_features_, false);
-      if (dataset->has_raw()) {
+      if (need_zeros) {
+        scratch.Prepare(num_features);
+      }
+      if (has_raw) {
         std::fill(feature_row.begin(), feature_row.end(), 0.0f);
       }
       // push data
-      for (auto& inner_data : oneline_features) {
-        if (inner_data.first >= dataset->num_total_features_) {
+      for (const auto& inner_data : oneline_features) {
+        if (inner_data.first < 0 || inner_data.first >= num_total_features) {
           continue;
         }
-        int feature_idx = dataset->used_feature_map_[inner_data.first];
-        if (feature_idx >= 0) {
-          is_feature_added[feature_idx] = true;
-          // if is used feature
-          int group = dataset->feature2group_[feature_idx];
-          int sub_feature = dataset->feature2subfeature_[feature_idx];
-          dataset->feature_groups_[group]->PushData(tid, sub_feature, i, inner_data.second);
-          if (dataset->has_raw()) {
-            feature_row[feature_idx] = static_cast<float>(inner_data.second);
+        const auto& ci = col_info_ptr[inner_data.first];
+        if (ci.target != nullptr) {
+          if (need_zeros) {
+            scratch.Mark(ci.feature_idx);
+          }
+          const uint32_t b = ci.mapper->ValueToBin(inner_data.second);
+          if (b != ci.most_freq_bin) {
+            ci.target->Push(tid, i, b + ci.bin_add_offset);
+          }
+          if (has_raw) {
+            feature_row[static_cast<size_t>(ci.feature_idx)] = static_cast<float>(inner_data.second);
           }
         } else {
           if (inner_data.first == weight_idx_) {
@@ -2097,7 +2283,7 @@ void DatasetLoader::ExtractFeaturesFromMemory(std::vector<std::string>* text_dat
           }
         }
       }
-      if (dataset->has_raw()) {
+      if (has_raw) {
         for (size_t j = 0; j < feature_row.size(); ++j) {
           int feat_ind = dataset->numeric_feature_map_[j];
           if (feat_ind >= 0) {
@@ -2105,72 +2291,18 @@ void DatasetLoader::ExtractFeaturesFromMemory(std::vector<std::string>* text_dat
           }
         }
       }
-      dataset->FinishOneRow(tid, i, is_feature_added);
-      OMP_LOOP_EX_END();
-    }
-    OMP_THROW_EX();
-  } else {
-    OMP_INIT_EX();
-    // if need to prediction with initial model
-    std::vector<double> init_score(InitScoreSize(dataset->num_data_, num_class_));
-    #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static) private(oneline_features) firstprivate(tmp_label, feature_row)
-    for (data_size_t i = 0; i < dataset->num_data_; ++i) {
-      OMP_LOOP_EX_BEGIN();
-      const int tid = omp_get_thread_num();
-      oneline_features.clear();
-      // parser
-      parser->ParseOneLine(ref_text_data[i].c_str(), &oneline_features, &tmp_label);
-      // set initial score
-      std::vector<double> oneline_init_score(num_class_);
-      predict_fun_(oneline_features, oneline_init_score.data());
-      for (int k = 0; k < num_class_; ++k) {
-        init_score[InitScoreOffset(k, dataset->num_data_, i)] = static_cast<double>(oneline_init_score[k]);
-      }
-      // set label
-      dataset->metadata_.SetLabelAt(i, static_cast<label_t>(tmp_label));
-      // free processed line:
-      ref_text_data[i].clear();
-      // shrink_to_fit will be very slow in Linux, and seems not free memory, disable for now
-      // text_reader_->Lines()[i].shrink_to_fit();
-      // push data
-      std::vector<bool> is_feature_added(dataset->num_features_, false);
-      if (dataset->has_raw()) {
-        std::fill(feature_row.begin(), feature_row.end(), 0.0f);
-      }
-      for (auto& inner_data : oneline_features) {
-        if (inner_data.first >= dataset->num_total_features_) {
-          continue;
-        }
-        int feature_idx = dataset->used_feature_map_[inner_data.first];
-        if (feature_idx >= 0) {
-          is_feature_added[feature_idx] = true;
-          // if is used feature
-          int group = dataset->feature2group_[feature_idx];
-          int sub_feature = dataset->feature2subfeature_[feature_idx];
-          dataset->feature_groups_[group]->PushData(tid, sub_feature, i, inner_data.second);
-          if (dataset->has_raw()) {
-            feature_row[feature_idx] = static_cast<float>(inner_data.second);
-          }
-        } else {
-          if (inner_data.first == weight_idx_) {
-            dataset->metadata_.SetWeightAt(i, static_cast<label_t>(inner_data.second));
-          } else if (inner_data.first == group_idx_) {
-            dataset->metadata_.SetQueryAt(i, static_cast<data_size_t>(inner_data.second));
-          }
-        }
-      }
-      dataset->FinishOneRow(tid, i, is_feature_added);
-      if (dataset->has_raw()) {
-        for (size_t j = 0; j < feature_row.size(); ++j) {
-          int feat_ind = dataset->numeric_feature_map_[j];
-          if (feat_ind >= 0) {
-            dataset->raw_data_[feat_ind][i] = feature_row[j];
+      if (need_zeros) {
+        for (const auto& zp : tables.zero_push_entries) {
+          if (!scratch.IsMarked(zp.feature_idx)) {
+            zp.target->Push(tid, i, zp.zero_bin);
           }
         }
       }
       OMP_LOOP_EX_END();
     }
-    OMP_THROW_EX();
+  }
+  OMP_THROW_EX();
+  if (predict_fun_) {
     // metadata_ will manage space of init_score
     dataset->metadata_.SetInitScore(init_score.data(), static_cast<data_size_t>(init_score.size()));
   }
@@ -2186,67 +2318,92 @@ void DatasetLoader::ExtractFeaturesFromFile(const char* filename, const Parser* 
   if (predict_fun_) {
     init_score = std::vector<double>(InitScoreSize(dataset->num_data_, num_class_));
   }
+  TextPushTables tables(dataset);
+  const bool need_zeros = !tables.zero_push_entries.empty();
+  const bool has_raw = tables.has_raw;
+  const int num_total_features = tables.num_total_features;
+  const int num_features = tables.num_features;
+  const auto* col_info_ptr = tables.col_info.data();
+
   std::function<void(data_size_t, const std::vector<std::string>&)> process_fun =
-    [this, &init_score, &parser, &dataset]
+    [this, &init_score, &parser, &dataset, &tables, need_zeros, has_raw,
+     num_total_features, num_features, col_info_ptr]
   (data_size_t start_idx, const std::vector<std::string>& lines) {
-    std::vector<std::pair<int, double>> oneline_features;
-    double tmp_label = 0.0f;
-    std::vector<float> feature_row(dataset->num_features_);
+    const data_size_t num_lines = static_cast<data_size_t>(lines.size());
     OMP_INIT_EX();
-    #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static) private(oneline_features) firstprivate(tmp_label, feature_row)
-    for (data_size_t i = 0; i < static_cast<data_size_t>(lines.size()); ++i) {
-      OMP_LOOP_EX_BEGIN();
+    #pragma omp parallel num_threads(OMP_NUM_THREADS())
+    {
       const int tid = omp_get_thread_num();
-      oneline_features.clear();
-      // parser
-      parser->ParseOneLine(lines[i].c_str(), &oneline_features, &tmp_label);
-      // set initial score
-      if (!init_score.empty()) {
-        std::vector<double> oneline_init_score(num_class_);
-        predict_fun_(oneline_features, oneline_init_score.data());
-        for (int k = 0; k < num_class_; ++k) {
-          init_score[InitScoreOffset(k, dataset->num_data_, start_idx + i)] = static_cast<double>(oneline_init_score[k]);
-        }
-      }
-      // set label
-      dataset->metadata_.SetLabelAt(start_idx + i, static_cast<label_t>(tmp_label));
-      std::vector<bool> is_feature_added(dataset->num_features_, false);
-      if (dataset->has_raw()) {
-        std::fill(feature_row.begin(), feature_row.end(), 0.0f);
-      }
-      // push data
-      for (auto& inner_data : oneline_features) {
-        if (inner_data.first >= dataset->num_total_features_) {
-          continue;
-        }
-        int feature_idx = dataset->used_feature_map_[inner_data.first];
-        if (feature_idx >= 0) {
-          is_feature_added[feature_idx] = true;
-          // if is used feature
-          int group = dataset->feature2group_[feature_idx];
-          int sub_feature = dataset->feature2subfeature_[feature_idx];
-          dataset->feature_groups_[group]->PushData(tid, sub_feature, start_idx + i, inner_data.second);
-          if (dataset->has_raw()) {
-            feature_row[feature_idx] = static_cast<float>(inner_data.second);
-          }
-        } else {
-          if (inner_data.first == weight_idx_) {
-            dataset->metadata_.SetWeightAt(start_idx + i, static_cast<label_t>(inner_data.second));
-          } else if (inner_data.first == group_idx_) {
-            dataset->metadata_.SetQueryAt(start_idx + i, static_cast<data_size_t>(inner_data.second));
+      std::vector<std::pair<int, double>> oneline_features;
+      Dataset::RowPushScratch scratch;
+      std::vector<double> oneline_init_score(!init_score.empty() ? static_cast<size_t>(num_class_) : 0);
+      std::vector<float> feature_row(has_raw ? static_cast<size_t>(num_features) : 0);
+      double tmp_label = 0.0;
+
+      #pragma omp for schedule(static)
+      for (data_size_t i = 0; i < num_lines; ++i) {
+        OMP_LOOP_EX_BEGIN();
+        const data_size_t row_idx = start_idx + i;
+        oneline_features.clear();
+        // parser
+        parser->ParseOneLine(lines[i].c_str(), &oneline_features, &tmp_label);
+        // set initial score
+        if (!init_score.empty()) {
+          predict_fun_(oneline_features, oneline_init_score.data());
+          for (int k = 0; k < num_class_; ++k) {
+            init_score[InitScoreOffset(k, dataset->num_data_, row_idx)] = static_cast<double>(oneline_init_score[k]);
           }
         }
-      }
-      if (dataset->has_raw()) {
-        for (size_t j = 0; j < feature_row.size(); ++j) {
-          int feat_ind = dataset->numeric_feature_map_[j];
-          if (feat_ind >= 0) {
-            dataset->raw_data_[feat_ind][start_idx + i] = feature_row[j];
+        // set label
+        dataset->metadata_.SetLabelAt(row_idx, static_cast<label_t>(tmp_label));
+        if (need_zeros) {
+          scratch.Prepare(num_features);
+        }
+        if (has_raw) {
+          std::fill(feature_row.begin(), feature_row.end(), 0.0f);
+        }
+        // push data
+        for (const auto& inner_data : oneline_features) {
+          if (inner_data.first < 0 || inner_data.first >= num_total_features) {
+            continue;
+          }
+          const auto& ci = col_info_ptr[inner_data.first];
+          if (ci.target != nullptr) {
+            if (need_zeros) {
+              scratch.Mark(ci.feature_idx);
+            }
+            const uint32_t b = ci.mapper->ValueToBin(inner_data.second);
+            if (b != ci.most_freq_bin) {
+              ci.target->Push(tid, row_idx, b + ci.bin_add_offset);
+            }
+            if (has_raw) {
+              feature_row[static_cast<size_t>(ci.feature_idx)] = static_cast<float>(inner_data.second);
+            }
+          } else {
+            if (inner_data.first == weight_idx_) {
+              dataset->metadata_.SetWeightAt(row_idx, static_cast<label_t>(inner_data.second));
+            } else if (inner_data.first == group_idx_) {
+              dataset->metadata_.SetQueryAt(row_idx, static_cast<data_size_t>(inner_data.second));
+            }
           }
         }
+        if (has_raw) {
+          for (size_t j = 0; j < feature_row.size(); ++j) {
+            int feat_ind = dataset->numeric_feature_map_[j];
+            if (feat_ind >= 0) {
+              dataset->raw_data_[feat_ind][row_idx] = feature_row[j];
+            }
+          }
+        }
+        if (need_zeros) {
+          for (const auto& zp : tables.zero_push_entries) {
+            if (!scratch.IsMarked(zp.feature_idx)) {
+              zp.target->Push(tid, row_idx, zp.zero_bin);
+            }
+          }
+        }
+        OMP_LOOP_EX_END();
       }
-      dataset->FinishOneRow(tid, start_idx + i, is_feature_added);
-      OMP_LOOP_EX_END();
     }
     OMP_THROW_EX();
   };

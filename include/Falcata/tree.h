@@ -328,6 +328,12 @@ class Tree {
   /*! \brief Serialize this object to string*/
   std::string ToString() const;
 
+  /*! \brief Append serialized text representation of this tree to `out` */
+  void AppendToString(std::string* out, const std::string* preformatted_shrinkage = nullptr) const;
+
+  /*! \brief Estimate serialized text length in bytes for pre-reservation */
+  size_t EstimateTextSize() const;
+
   /*! \brief Serialize this object to json*/
   std::string ToJSON() const;
 

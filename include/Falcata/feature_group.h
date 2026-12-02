@@ -725,6 +725,29 @@ class FeatureGroup {
     }
   }
 
+  /*!
+   * \brief Read-only dense-bin storage and decoding parameters for a sub-feature,
+   *        matching SubFeatureIterator(). Returns nullptr if the backing Bin is not dense.
+   */
+  inline const void* GetDenseSubFeatureData(int sub_feature,
+                                            uint8_t* bit_type,
+                                            uint32_t* min_bin,
+                                            uint32_t* max_bin,
+                                            uint32_t* most_freq_bin) const {
+    const Bin* bin = is_multi_val_ ? multi_bin_data_[sub_feature].get() : bin_data_.get();
+    if (bin == nullptr) {
+      return nullptr;
+    }
+    const void* ptr = bin->DenseData(bit_type);
+    if (ptr == nullptr) {
+      return nullptr;
+    }
+    *most_freq_bin = bin_mappers_[sub_feature]->GetMostFreqBin();
+    *min_bin = feature_min_bin(sub_feature);
+    *max_bin = feature_max_bin(sub_feature);
+    return ptr;
+  }
+
  private:
   void CreateBinData(int num_data, bool is_multi_val, bool force_dense, bool force_sparse,
                      bool zero_init = true) {
