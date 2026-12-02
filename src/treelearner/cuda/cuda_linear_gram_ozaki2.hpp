@@ -14,36 +14,37 @@
 
 namespace Falcata {
 
-struct Ozaki2CrtParams;
-
 /*!
  * \brief Grow-only reusable GPU workspace for Ozaki II INT8 Tensor Core linear-tree Gram computation.
  *
- * All buffers are allocated lazily on first eligible leaf and reused across trees/leaves without
- * per-call cudaMalloc/cudaFree. Holds its own per-device CRT tables (no global __constant__ races).
+ * All buffers are allocated lazily via non-fatal TryResizeDiscard on the first eligible leaf and reused
+ * across trees/leaves without per-call cudaMalloc/cudaFree. Holds its own per-device CRT tables
+ * (no global __constant__ races).
  */
 struct CUDALinearGramOzaki2Workspace {
   bool crt_initialized = false;
   int crt_device_id = -1;
-  CUDAVector<uint8_t> crt_tables;     // 3 * sizeof(Ozaki2CrtParams) for s in {16, 17, 18}
+  CUDAVector<uint8_t> crt_tables;     // 3 * sizeof(DeviceOzaki2CrtParams) for s in {16, 17, 18}
   CUDAVector<uint8_t> row_valid;      // [N] complete-row mask when leaf_has_nan
   CUDAVector<int> max_exp_a;          // [m]
+  CUDAVector<int> min_exp_a;          // [m]
   CUDAVector<int> max_exp_b;          // [m]
+  CUDAVector<int> min_exp_b;          // [m]
   CUDAVector<int> shift_a;            // [m]
   CUDAVector<int> shift_b;            // [m]
   CUDAVector<double> xtg_partial;     // [row_blks * m]
-  CUDAVector<int> flags;              // [2]: [0]=has_nonfinite, [1]=hess_varies
+  CUDAVector<int> flags;              // [3]: [0]=has_nonfinite, [1]=hess_varies, [2]=span_too_wide
   CUDAVector<float> const_h0;         // [1]: reference hessian in const-hessian mode
   CUDAVector<int8_t> a_res;           // [s * m_pad * K_slab_pad]
   CUDAVector<int8_t> b_res;           // [s * m_pad * K_slab_pad] (unused in const-hessian mode)
   CUDAVector<int2> ut_tiles;          // upper-triangle 64x64 tile coords
-  CUDAVector<uint32_t> chunk_res;     // [num_k_chunks * s * m_pad * m_pad]
+  CUDAVector<uint32_t> chunk_res;     // [max_num_k_chunks * s * m_pad * m_pad]
   CUDAVector<uint32_t> running_res;   // [s * m_pad * m_pad]
 };
 
 /*!
- * \brief Returns true if the CUDA device supports sm_80+ PTX mma.sync.aligned.m16n8k32 INT8 Tensor Cores.
- *        Always returns false on ROCm or compute capability < 8.0.
+ * \brief Returns true if the CUDA device AND the loaded device-code image support sm_80+ PTX
+ *        mma.sync.aligned.m16n8k32 INT8 Tensor Cores (always false on ROCm, cc < 8.0, or sm_75-only PTX builds).
  */
 bool CUDALinearGramOzaki2Supported(int device_id);
 
@@ -63,9 +64,9 @@ bool CUDALinearGramOzaki2Eligible(int nf, data_size_t leaf_num, int mode);
  *        and complete-row count for a single linear-tree leaf via 53-bit Ozaki II INT8 Tensor Cores
  *        (arXiv:2609.37693).
  *
- * Returns true on success. Returns false (without trusting gram_out/nonzero_out) if any complete row
- * contains non-finite x, g, or h, allowing the caller to fall back to CalcLinearGramChunkKernel for
- * exact IEEE-754 Inf/NaN propagation.
+ * Returns true on success. Returns false (leaving the caller to fall back to CalcLinearGramChunkKernel)
+ * if any complete row contains non-finite x/g/h, if any column's intra-column dynamic range exceeds the
+ * lossless/high-precision Ozaki II exponent span, or if workspace allocation fails under VRAM pressure.
  */
 bool LaunchCalcLinearGramOzaki2Leaf(
     int device_id,

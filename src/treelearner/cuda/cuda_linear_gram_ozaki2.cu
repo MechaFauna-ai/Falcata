@@ -38,7 +38,16 @@ constexpr uint32_t kModuli[kMaxModuli] = {
   181, 179
 };
 
-constexpr int kExpUnset = INT_MIN;
+constexpr int kExpMaxUnset = INT_MIN;
+constexpr int kExpMinUnset = INT_MAX;
+// Intra-column dynamic range limits (arXiv:2609.37693 Section VIII-E guard):
+//   Keeping span <= 36 bits (~6.9e10 dynamic range within a single active column) preserves >= 17 bits
+//   even on the smallest nonzero tail entry (preventing silent erasure on extreme heavy-tailed columns
+//   or tiny logistic hessians), while never spuriously triggering on 1M-row normal/uniform ML columns.
+// Any column exceeding these spans cleanly falls back to native FP64 CalcLinearGramChunkKernel.
+constexpr int kMaxExpSpanA = 36;
+constexpr int kMaxExpSpanB = 36;
+
 constexpr int kPtxTileM = 64;
 constexpr int kPtxTileN = 64;
 constexpr int kPtxTileK = 64;
@@ -216,7 +225,6 @@ __device__ __forceinline__ bool FloatIsFiniteBits(const uint32_t bits) {
   return (bits & 0x7F800000u) != 0x7F800000u;
 }
 
-// Exact ilogb(|x|) for any finite nonzero float32 (handles normals and subnormals).
 __device__ __forceinline__ int FloatExactExp(const uint32_t abs_bits) {
   const uint32_t exp_raw = abs_bits >> 23;
   if (exp_raw != 0u) {
@@ -226,7 +234,6 @@ __device__ __forceinline__ int FloatExactExp(const uint32_t abs_bits) {
   return -126 - 23 + (31 - __clz(static_cast<int>(mant)));
 }
 
-// Exact ilogb(|(double)x * (double)h|) for finite nonzero float32 x, h (zero overflow/underflow).
 __device__ __forceinline__ int FloatMulExactExp(const uint32_t ax, const uint32_t ah) {
   const uint32_t ex_raw = ax >> 23;
   const uint32_t eh_raw = ah >> 23;
@@ -283,7 +290,6 @@ __device__ __forceinline__ int64_t FloatMulToScaledI64(const float x, const floa
   return (((bx ^ bh) >> 31) != 0u) ? -static_cast<int64_t>(u) : static_cast<int64_t>(u);
 }
 
-// Two 32-bit Barrett steps (arXiv:2609.37693 Section V-D); exact for |x| < 2^55 and m <= 239.
 __device__ __forceinline__ int8_t ReduceI64ModBalanced(
     const int64_t x, const uint32_t m, const uint32_t magic, const uint32_t pow24_mod) {
   const uint64_t u = (x < 0) ? static_cast<uint64_t>(-x) : static_cast<uint64_t>(x);
@@ -322,9 +328,9 @@ __global__ void ComputeLinearLeafRowValidKernel(
     const int* __restrict__ feat_cols,
     uint8_t* __restrict__ row_valid,
     int* __restrict__ nonzero_out) {
-  const data_size_t r = static_cast<data_size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const int64_t r = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   int valid = 0;
-  if (r < N) {
+  if (r < static_cast<int64_t>(N)) {
     const data_size_t idx = leaf_indices[r];
     int is_bad = 0;
     for (int f = 0; f < nf; ++f) {
@@ -354,7 +360,7 @@ __global__ void InitConstHessKernel(
 }
 
 // ============================================================================
-// Step 1: Parallel per-column exact exponents + deterministic X^T g + finiteness check
+// Step 1: Parallel per-column exact min/max exponents + deterministic X^T g + guards
 // ============================================================================
 template <bool HAS_NAN_MASK, bool CONST_HESS>
 __global__ void ParallelScaleAndXtgKernel(
@@ -369,24 +375,28 @@ __global__ void ParallelScaleAndXtgKernel(
     const uint8_t* __restrict__ row_valid,
     const float* __restrict__ const_h0,
     int* __restrict__ max_exp_a,
+    int* __restrict__ min_exp_a,
     int* __restrict__ max_exp_b,
+    int* __restrict__ min_exp_b,
     double* __restrict__ xtg_partial,
     int* __restrict__ flags) {
   const int f = static_cast<int>(blockIdx.y);
   const int m = nf + 1;
   const int col = (f < nf) ? feat_cols[f] : -1;
   const int tid = static_cast<int>(threadIdx.x);
-  const data_size_t r_begin = static_cast<data_size_t>((static_cast<int64_t>(blockIdx.x) * N) / gridDim.x);
-  const data_size_t r_end = static_cast<data_size_t>((static_cast<int64_t>(blockIdx.x + 1) * N) / gridDim.x);
+  const int64_t r_begin = (static_cast<int64_t>(blockIdx.x) * N) / gridDim.x;
+  const int64_t r_end = (static_cast<int64_t>(blockIdx.x + 1) * N) / gridDim.x;
   const float h0 = CONST_HESS ? const_h0[0] : 0.0f;
 
-  int local_exp_a = kExpUnset;
-  int local_exp_b = kExpUnset;
+  int local_max_a = kExpMaxUnset;
+  int local_min_a = kExpMinUnset;
+  int local_max_b = kExpMaxUnset;
+  int local_min_b = kExpMinUnset;
   double local_xtg = 0.0;
   int local_nonfinite = 0;
   int local_hess_varies = 0;
 
-  for (data_size_t r = r_begin + tid; r < r_end; r += blockDim.x) {
+  for (int64_t r = r_begin + tid; r < r_end; r += blockDim.x) {
     if (HAS_NAN_MASK && row_valid[r] == 0u) {
       continue;
     }
@@ -403,42 +413,59 @@ __global__ void ParallelScaleAndXtgKernel(
     }
     local_xtg = __dadd_rn(local_xtg, __dmul_rn(static_cast<double>(x), static_cast<double>(g)));
     const uint32_t ax = bx & 0x7FFFFFFFu;
-    if (ax != 0u) {
-      const int ex = FloatExactExp(ax);
-      if (ex > local_exp_a) local_exp_a = ex;
-    }
+    const uint32_t ah = bh & 0x7FFFFFFFu;
     if (CONST_HESS) {
       if (h != h0) {
         local_hess_varies = 1;
       }
-    } else {
-      const uint32_t ah = bh & 0x7FFFFFFFu;
-      if (ax != 0u && ah != 0u) {
+    }
+    // Rows with h == 0 contribute 0 to X^T diag(h) X; skip them from A/B exponent scaling so a
+    // zero-weight outlier row (e.g. x = 2^60, h = 0) never erases active rows.
+    if (ax != 0u && ah != 0u) {
+      const int ex = FloatExactExp(ax);
+      if (ex > local_max_a) local_max_a = ex;
+      if (ex < local_min_a) local_min_a = ex;
+      if (!CONST_HESS) {
         const int eb = FloatMulExactExp(ax, ah);
-        if (eb > local_exp_b) local_exp_b = eb;
+        if (eb > local_max_b) local_max_b = eb;
+        if (eb < local_min_b) local_min_b = eb;
       }
     }
   }
 
-  __shared__ int s_ea[256];
-  __shared__ int s_eb[256];
+  __shared__ int s_max_a[256];
+  __shared__ int s_min_a[256];
+  __shared__ int s_max_b[256];
+  __shared__ int s_min_b[256];
   __shared__ double s_xtg[256];
-  s_ea[tid] = local_exp_a;
-  if (!CONST_HESS) s_eb[tid] = local_exp_b;
+  s_max_a[tid] = local_max_a;
+  s_min_a[tid] = local_min_a;
+  if (!CONST_HESS) {
+    s_max_b[tid] = local_max_b;
+    s_min_b[tid] = local_min_b;
+  }
   s_xtg[tid] = local_xtg;
   __syncthreads();
 
   for (int stride = 128; stride > 0; stride >>= 1) {
     if (tid < stride) {
-      if (s_ea[tid + stride] > s_ea[tid]) s_ea[tid] = s_ea[tid + stride];
-      if (!CONST_HESS && s_eb[tid + stride] > s_eb[tid]) s_eb[tid] = s_eb[tid + stride];
+      if (s_max_a[tid + stride] > s_max_a[tid]) s_max_a[tid] = s_max_a[tid + stride];
+      if (s_min_a[tid + stride] < s_min_a[tid]) s_min_a[tid] = s_min_a[tid + stride];
+      if (!CONST_HESS) {
+        if (s_max_b[tid + stride] > s_max_b[tid]) s_max_b[tid] = s_max_b[tid + stride];
+        if (s_min_b[tid + stride] < s_min_b[tid]) s_min_b[tid] = s_min_b[tid + stride];
+      }
       s_xtg[tid] = __dadd_rn(s_xtg[tid], s_xtg[tid + stride]);
     }
     __syncthreads();
   }
   if (tid == 0) {
-    if (s_ea[0] != kExpUnset) atomicMax(&max_exp_a[f], s_ea[0]);
-    if (!CONST_HESS && s_eb[0] != kExpUnset) atomicMax(&max_exp_b[f], s_eb[0]);
+    if (s_max_a[0] != kExpMaxUnset) atomicMax(&max_exp_a[f], s_max_a[0]);
+    if (s_min_a[0] != kExpMinUnset) atomicMin(&min_exp_a[f], s_min_a[0]);
+    if (!CONST_HESS) {
+      if (s_max_b[0] != kExpMaxUnset) atomicMax(&max_exp_b[f], s_max_b[0]);
+      if (s_min_b[0] != kExpMinUnset) atomicMin(&min_exp_b[f], s_min_b[0]);
+    }
     xtg_partial[static_cast<size_t>(blockIdx.x) * m + f] = s_xtg[0];
   }
   if (__syncthreads_or(local_nonfinite) != 0 && tid == 0) {
@@ -454,27 +481,40 @@ __global__ void FinalizeShiftsAndXtgKernel(
     const int m,
     const int row_blks,
     const int* __restrict__ max_exp_a,
+    const int* __restrict__ min_exp_a,
     const int* __restrict__ max_exp_b,
+    const int* __restrict__ min_exp_b,
     const double* __restrict__ xtg_partial,
     int* __restrict__ shift_a,
     int* __restrict__ shift_b,
-    double* __restrict__ gram_out) {
+    double* __restrict__ gram_out,
+    int* __restrict__ flags) {
   const int f = static_cast<int>(blockIdx.x) * blockDim.x + static_cast<int>(threadIdx.x);
   if (f >= m) return;
-  const int ea = max_exp_a[f];
-  const int sa = (ea == kExpUnset) ? 0 : (52 - ea);
+  const int ea_max = max_exp_a[f];
+  const int ea_min = min_exp_a[f];
+  if (ea_max != kExpMaxUnset && ea_min != kExpMinUnset && (ea_max - ea_min) > kMaxExpSpanA) {
+    atomicExch(&flags[2], 1);
+  }
+  const int sa = (ea_max == kExpMaxUnset) ? 0 : (52 - ea_max);
   shift_a[f] = sa;
   if (CONST_HESS) {
     shift_b[f] = sa;
   } else {
-    const int eb = max_exp_b[f];
-    shift_b[f] = (eb == kExpUnset) ? 0 : (52 - eb);
+    const int eb_max = max_exp_b[f];
+    const int eb_min = min_exp_b[f];
+    if (eb_max != kExpMaxUnset && eb_min != kExpMinUnset && (eb_max - eb_min) > kMaxExpSpanB) {
+      atomicExch(&flags[2], 1);
+    }
+    shift_b[f] = (eb_max == kExpMaxUnset) ? 0 : (52 - eb_max);
   }
-  double xtg = 0.0;
-  for (int b = 0; b < row_blks; ++b) {
-    xtg = __dadd_rn(xtg, xtg_partial[static_cast<size_t>(b) * m + f]);
+  if (flags[0] == 0) {
+    double xtg = 0.0;
+    for (int b = 0; b < row_blks; ++b) {
+      xtg = __dadd_rn(xtg, xtg_partial[static_cast<size_t>(b) * m + f]);
+    }
+    gram_out[f] = xtg;
   }
-  gram_out[f] = xtg;
 }
 
 // ============================================================================
@@ -486,7 +526,7 @@ __global__ void ReduceToInt8PlanesKernel(
     const int m_pad,
     const data_size_t N,
     const int K_slab_pad,
-    const data_size_t row_offset,
+    const int64_t row_offset,
     const DeviceOzaki2CrtParams* __restrict__ crt,
     const data_size_t* __restrict__ leaf_indices,
     const float* __restrict__ raw_data,
@@ -505,8 +545,8 @@ __global__ void ReduceToInt8PlanesKernel(
   const int s = crt->s;
   const size_t plane_stride = static_cast<size_t>(m_pad) * K_slab_pad;
   const size_t pos = static_cast<size_t>(f) * K_slab_pad + r;
-  const data_size_t global_r = row_offset + r;
-  if (f >= m || global_r >= N || (HAS_NAN_MASK && row_valid[global_r] == 0u)) {
+  const int64_t global_r = row_offset + r;
+  if (f >= m || global_r >= static_cast<int64_t>(N) || (HAS_NAN_MASK && row_valid[global_r] == 0u)) {
     for (int k = 0; k < s; ++k) {
       A_res[static_cast<size_t>(k) * plane_stride + pos] = 0;
       if (!CONST_HESS) B_res[static_cast<size_t>(k) * plane_stride + pos] = 0;
@@ -515,11 +555,17 @@ __global__ void ReduceToInt8PlanesKernel(
   }
   const data_size_t idx = leaf_indices[global_r];
   const float x = (f < nf) ? raw_data[static_cast<size_t>(feat_cols[f]) * num_data_stride + idx] : 1.0f;
-  const int64_t xa = FloatToScaledI64(x, shift_a[f]);
+  int64_t xa = 0;
   int64_t xb = 0;
-  if (!CONST_HESS) {
+  if (CONST_HESS) {
+    xa = FloatToScaledI64(x, shift_a[f]);
+  } else {
     const float h = static_cast<float>(hessians[idx]);
-    xb = FloatMulToScaledI64(x, h, shift_b[f]);
+    // Zero-hessian rows were excluded from max_exp_a; zero both operands so they never overflow 53 bits.
+    if ((__float_as_uint(h) & 0x7FFFFFFFu) != 0u) {
+      xa = FloatToScaledI64(x, shift_a[f]);
+      xb = FloatMulToScaledI64(x, h, shift_b[f]);
+    }
   }
   for (int k = 0; k < s; ++k) {
     const uint32_t mod = crt->m[k];
@@ -546,9 +592,10 @@ __device__ __forceinline__ void MmaM16N8K32S8(
       : "+r"(*d0), "+r"(*d1), "+r"(*d2), "+r"(*d3)
       : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
 #else
-  // Host dispatch gates this kernel to sm_80+ non-ROCm devices.
+  // Host dispatch verifies both device cc >= 8.0 and loaded PTX/CUBIN arch >= 80; trap loudly if ever reached.
   (void)d0; (void)d1; (void)d2; (void)d3;
   (void)a0; (void)a1; (void)a2; (void)a3; (void)b0; (void)b1;
+  __trap();
 #endif
 }
 
@@ -587,8 +634,8 @@ __global__ void __launch_bounds__(256) PtxInt8UpperTriGemmKernel(
   const int ld_row = tid >> 2;
   const int ld_k_off = (tid & 3) * 16;
 
-  __shared__ int8_t smem_a[kPtxTileM][kPtxSmemStride];
-  __shared__ int8_t smem_b[kPtxTileN][kPtxSmemStride];
+  __shared__ __align__(16) int8_t smem_a[kPtxTileM][kPtxSmemStride];
+  __shared__ __align__(16) int8_t smem_b[kPtxTileN][kPtxSmemStride];
 
   const size_t plane8 = static_cast<size_t>(m_pad) * K_slab_pad;
   const int8_t* A_plane = A_res + static_cast<size_t>(k_mod) * plane8;
@@ -771,29 +818,40 @@ __global__ void FillIntKernel(int* __restrict__ ptr, const int n, const int val)
 }
 
 template <typename T>
-void ReserveDiscard(CUDAVector<T>* vec, const size_t n) {
+bool TryReserveDiscard(CUDAVector<T>* vec, const size_t n) {
   const size_t want = std::max<size_t>(n, 1);
-  if (vec->Size() < want) {
-    vec->ResizeDiscard(want);
+  if (vec->Size() >= want) {
+    return true;
   }
+  return vec->TryResizeDiscard(want);
 }
 
-void EnsureCrtTablesInitialized(const int device_id, CUDALinearGramOzaki2Workspace* ws) {
+void ReleaseLargeScratchOnOom(CUDALinearGramOzaki2Workspace* ws) {
+  ws->a_res.Clear();
+  ws->b_res.Clear();
+  ws->chunk_res.Clear();
+  ws->running_res.Clear();
+}
+
+bool EnsureCrtTablesInitialized(const int device_id, CUDALinearGramOzaki2Workspace* ws) {
   if (ws->crt_initialized && ws->crt_device_id == device_id) {
-    return;
+    return true;
   }
   std::vector<DeviceOzaki2CrtParams> host_tables(kNumCrtConfigs);
   for (int i = 0; i < kNumCrtConfigs; ++i) {
     host_tables[i] = BuildCrtParamsHost(kMinModuli + i);
   }
   const size_t bytes = kNumCrtConfigs * sizeof(DeviceOzaki2CrtParams);
-  ReserveDiscard(&ws->crt_tables, bytes);
+  if (!TryReserveDiscard(&ws->crt_tables, bytes)) {
+    return false;
+  }
   CopyFromHostToCUDADevice<uint8_t>(
       ws->crt_tables.RawData(),
       reinterpret_cast<const uint8_t*>(host_tables.data()),
       bytes, __FILE__, __LINE__);
   ws->crt_initialized = true;
   ws->crt_device_id = device_id;
+  return true;
 }
 
 int CachedDeviceSMCount(const int device_id) {
@@ -834,9 +892,16 @@ bool CUDALinearGramOzaki2Supported(const int device_id) {
     if (cached != 0) return cached == 2;
   }
   int major = 0;
-  const bool ok =
+  bool ok =
       (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess) &&
       (major >= 8);
+  if (ok) {
+    // Also verify the loaded device-code image actually compiled with __CUDA_ARCH__ >= 800
+    // (guards against an sm_75-only PTX build JIT-loaded onto an sm_80+ GPU).
+    cudaFuncAttributes attr{};
+    ok = (cudaFuncGetAttributes(&attr, PtxInt8UpperTriGemmKernel<false>) == cudaSuccess) &&
+         (attr.ptxVersion >= 80);
+  }
   if (dev >= 0 && dev < kMaxCachedDevices) {
     supported[dev].store(ok ? 2 : 1, std::memory_order_relaxed);
   }
@@ -889,13 +954,14 @@ bool LaunchCalcLinearGramOzaki2Leaf(
   if (leaf_num <= 0 || nf <= 0) {
     return false;
   }
-  EnsureCrtTablesInitialized(device_id, ws);
+  if (!EnsureCrtTablesInitialized(device_id, ws)) {
+    return false;
+  }
 
   const int m = nf + 1;
   const int m_pad = ((m + 15) / 16) * 16;
   const int entries = m + m * (m + 1) / 2;
 
-  // Choose minimal modulus count guaranteeing exact CRT reconstruction for 53x53-bit operands.
   int crt_idx = 0;  // s = 16 (N <= 151,647)
   if (leaf_num > 28927306) {
     crt_idx = 2;  // s = 18 (entire int32 range)
@@ -908,7 +974,9 @@ bool LaunchCalcLinearGramOzaki2Leaf(
 
   // Step 0: Complete-row mask if any feature on this leaf can contain NaN.
   if (leaf_has_nan) {
-    ReserveDiscard(&ws->row_valid, static_cast<size_t>(leaf_num));
+    if (!TryReserveDiscard(&ws->row_valid, static_cast<size_t>(leaf_num))) {
+      return false;
+    }
     CUDASUCCESS_OR_FATAL(cudaMemsetAsync(cuda_nonzero_out, 0, sizeof(int)));
     const int rgrid = static_cast<int>((static_cast<int64_t>(leaf_num) + 255) / 256);
     ComputeLinearLeafRowValidKernel<<<rgrid, 256>>>(
@@ -918,22 +986,28 @@ bool LaunchCalcLinearGramOzaki2Leaf(
     FillIntKernel<<<1, 1>>>(cuda_nonzero_out, 1, static_cast<int>(leaf_num));
   }
 
-  // Step 1: Parallel per-column exponents + deterministic X^T g + finiteness & const-hessian check.
+  // Step 1: Parallel per-column min/max exponents + deterministic X^T g + finiteness & dynamic-range guards.
   const int row_blks = std::min(64, std::max(1, static_cast<int>((static_cast<int64_t>(leaf_num) + 4095) / 4096)));
-  ReserveDiscard(&ws->max_exp_a, static_cast<size_t>(m));
-  ReserveDiscard(&ws->max_exp_b, static_cast<size_t>(m));
-  ReserveDiscard(&ws->shift_a, static_cast<size_t>(m));
-  ReserveDiscard(&ws->shift_b, static_cast<size_t>(m));
-  ReserveDiscard(&ws->xtg_partial, static_cast<size_t>(row_blks) * m);
-  ReserveDiscard(&ws->flags, 2);
-  ReserveDiscard(&ws->const_h0, 1);
+  if (!TryReserveDiscard(&ws->max_exp_a, static_cast<size_t>(m)) ||
+      !TryReserveDiscard(&ws->min_exp_a, static_cast<size_t>(m)) ||
+      !TryReserveDiscard(&ws->max_exp_b, static_cast<size_t>(m)) ||
+      !TryReserveDiscard(&ws->min_exp_b, static_cast<size_t>(m)) ||
+      !TryReserveDiscard(&ws->shift_a, static_cast<size_t>(m)) ||
+      !TryReserveDiscard(&ws->shift_b, static_cast<size_t>(m)) ||
+      !TryReserveDiscard(&ws->xtg_partial, static_cast<size_t>(row_blks) * m) ||
+      !TryReserveDiscard(&ws->flags, 3) ||
+      !TryReserveDiscard(&ws->const_h0, 1)) {
+    return false;
+  }
 
   bool use_const_hess = const_hess_hint;
-  auto run_scale = [&](const bool ch) {
-    CUDASUCCESS_OR_FATAL(cudaMemsetAsync(ws->flags.RawData(), 0, 2 * sizeof(int)));
-    FillIntKernel<<<(m + 255) / 256, 256>>>(ws->max_exp_a.RawData(), m, kExpUnset);
+  auto run_scale_and_finalize = [&](const bool ch) {
+    CUDASUCCESS_OR_FATAL(cudaMemsetAsync(ws->flags.RawData(), 0, 3 * sizeof(int)));
+    FillIntKernel<<<(m + 255) / 256, 256>>>(ws->max_exp_a.RawData(), m, kExpMaxUnset);
+    FillIntKernel<<<(m + 255) / 256, 256>>>(ws->min_exp_a.RawData(), m, kExpMinUnset);
     if (!ch) {
-      FillIntKernel<<<(m + 255) / 256, 256>>>(ws->max_exp_b.RawData(), m, kExpUnset);
+      FillIntKernel<<<(m + 255) / 256, 256>>>(ws->max_exp_b.RawData(), m, kExpMaxUnset);
+      FillIntKernel<<<(m + 255) / 256, 256>>>(ws->min_exp_b.RawData(), m, kExpMinUnset);
     } else {
       InitConstHessKernel<<<1, 1>>>(cuda_leaf_indices, cuda_hessians, ws->const_h0.RawData(), ws->flags.RawData());
     }
@@ -943,13 +1017,15 @@ bool LaunchCalcLinearGramOzaki2Leaf(
         ParallelScaleAndXtgKernel<true, true><<<sgrid, 256>>>(
             nf, leaf_num, cuda_leaf_indices, cuda_raw_data, num_data_stride,
             cuda_gradients, cuda_hessians, cuda_leaf_feat_col, ws->row_valid.RawData(),
-            ws->const_h0.RawData(), ws->max_exp_a.RawData(), ws->max_exp_b.RawData(),
+            ws->const_h0.RawData(), ws->max_exp_a.RawData(), ws->min_exp_a.RawData(),
+            ws->max_exp_b.RawData(), ws->min_exp_b.RawData(),
             ws->xtg_partial.RawData(), ws->flags.RawData());
       } else {
         ParallelScaleAndXtgKernel<true, false><<<sgrid, 256>>>(
             nf, leaf_num, cuda_leaf_indices, cuda_raw_data, num_data_stride,
             cuda_gradients, cuda_hessians, cuda_leaf_feat_col, ws->row_valid.RawData(),
-            ws->const_h0.RawData(), ws->max_exp_a.RawData(), ws->max_exp_b.RawData(),
+            ws->const_h0.RawData(), ws->max_exp_a.RawData(), ws->min_exp_a.RawData(),
+            ws->max_exp_b.RawData(), ws->min_exp_b.RawData(),
             ws->xtg_partial.RawData(), ws->flags.RawData());
       }
     } else {
@@ -957,21 +1033,36 @@ bool LaunchCalcLinearGramOzaki2Leaf(
         ParallelScaleAndXtgKernel<false, true><<<sgrid, 256>>>(
             nf, leaf_num, cuda_leaf_indices, cuda_raw_data, num_data_stride,
             cuda_gradients, cuda_hessians, cuda_leaf_feat_col, nullptr,
-            ws->const_h0.RawData(), ws->max_exp_a.RawData(), ws->max_exp_b.RawData(),
+            ws->const_h0.RawData(), ws->max_exp_a.RawData(), ws->min_exp_a.RawData(),
+            ws->max_exp_b.RawData(), ws->min_exp_b.RawData(),
             ws->xtg_partial.RawData(), ws->flags.RawData());
       } else {
         ParallelScaleAndXtgKernel<false, false><<<sgrid, 256>>>(
             nf, leaf_num, cuda_leaf_indices, cuda_raw_data, num_data_stride,
             cuda_gradients, cuda_hessians, cuda_leaf_feat_col, nullptr,
-            ws->const_h0.RawData(), ws->max_exp_a.RawData(), ws->max_exp_b.RawData(),
+            ws->const_h0.RawData(), ws->max_exp_a.RawData(), ws->min_exp_a.RawData(),
+            ws->max_exp_b.RawData(), ws->min_exp_b.RawData(),
             ws->xtg_partial.RawData(), ws->flags.RawData());
       }
     }
+    if (ch) {
+      FinalizeShiftsAndXtgKernel<true><<<(m + 255) / 256, 256>>>(
+          m, row_blks, ws->max_exp_a.RawData(), ws->min_exp_a.RawData(),
+          ws->max_exp_b.RawData(), ws->min_exp_b.RawData(),
+          ws->xtg_partial.RawData(), ws->shift_a.RawData(), ws->shift_b.RawData(),
+          cuda_gram_out, ws->flags.RawData());
+    } else {
+      FinalizeShiftsAndXtgKernel<false><<<(m + 255) / 256, 256>>>(
+          m, row_blks, ws->max_exp_a.RawData(), ws->min_exp_a.RawData(),
+          ws->max_exp_b.RawData(), ws->min_exp_b.RawData(),
+          ws->xtg_partial.RawData(), ws->shift_a.RawData(), ws->shift_b.RawData(),
+          cuda_gram_out, ws->flags.RawData());
+    }
   };
 
-  run_scale(use_const_hess);
-  int h_flags[2] = {0, 0};
-  CopyFromCUDADeviceToHost<int>(h_flags, ws->flags.RawData(), 2, __FILE__, __LINE__);
+  run_scale_and_finalize(use_const_hess);
+  int h_flags[3] = {0, 0, 0};
+  CopyFromCUDADeviceToHost<int>(h_flags, ws->flags.RawData(), 3, __FILE__, __LINE__);
   if (h_flags[0] != 0) {
     // Non-finite x, g, or h on a complete row -> fall back to FP64 CalcLinearGramChunkKernel.
     return false;
@@ -979,21 +1070,15 @@ bool LaunchCalcLinearGramOzaki2Leaf(
   if (use_const_hess && h_flags[1] != 0) {
     // Hessians were not constant on this leaf; re-run Scale in general-hessian mode.
     use_const_hess = false;
-    run_scale(false);
-    CopyFromCUDADeviceToHost<int>(h_flags, ws->flags.RawData(), 2, __FILE__, __LINE__);
+    run_scale_and_finalize(false);
+    CopyFromCUDADeviceToHost<int>(h_flags, ws->flags.RawData(), 3, __FILE__, __LINE__);
     if (h_flags[0] != 0) {
       return false;
     }
   }
-
-  if (use_const_hess) {
-    FinalizeShiftsAndXtgKernel<true><<<(m + 255) / 256, 256>>>(
-        m, row_blks, ws->max_exp_a.RawData(), ws->max_exp_b.RawData(),
-        ws->xtg_partial.RawData(), ws->shift_a.RawData(), ws->shift_b.RawData(), cuda_gram_out);
-  } else {
-    FinalizeShiftsAndXtgKernel<false><<<(m + 255) / 256, 256>>>(
-        m, row_blks, ws->max_exp_a.RawData(), ws->max_exp_b.RawData(),
-        ws->xtg_partial.RawData(), ws->shift_a.RawData(), ws->shift_b.RawData(), cuda_gram_out);
+  if (h_flags[2] != 0) {
+    // Intra-column exponent span exceeded Ozaki II precision guard -> fall back to native FP64.
+    return false;
   }
 
   if (use_const_hess) {
@@ -1006,8 +1091,6 @@ bool LaunchCalcLinearGramOzaki2Leaf(
     }
   }
 
-  // Cap slab size to bound peak workspace memory (~150-310 MB worst case at m=257) while keeping
-  // K_slab <= 65,536 (< K_acc = 151,647) so INT32 accumulators never overflow.
   const int max_slab = (m_pad > 128) ? 32768 : 65536;
   const int K_slab = std::min<int>(static_cast<int>(leaf_num), max_slab);
   const int K_slab_pad = ((K_slab + 63) / 64) * 64;
@@ -1027,28 +1110,29 @@ bool LaunchCalcLinearGramOzaki2Leaf(
   int k_chunk_len = (K_slab_pad + desired_k_chunks - 1) / desired_k_chunks;
   k_chunk_len = ((k_chunk_len + 63) / 64) * 64;
   k_chunk_len = std::max(k_chunk_len, 256);
-  const int num_k_chunks = (K_slab_pad + k_chunk_len - 1) / k_chunk_len;
+  const int max_num_k_chunks = std::max((K_slab_pad + k_chunk_len - 1) / k_chunk_len, desired_k_chunks);
 
   const size_t plane8 = static_cast<size_t>(m_pad) * K_slab_pad;
-  ReserveDiscard(&ws->a_res, static_cast<size_t>(s) * plane8);
-  if (!use_const_hess) {
-    ReserveDiscard(&ws->b_res, static_cast<size_t>(s) * plane8);
-  }
-  ReserveDiscard(&ws->ut_tiles, static_cast<size_t>(num_ut));
-  CopyFromHostToCUDADevice<int2>(ws->ut_tiles.RawData(), h_ut.data(), h_ut.size(), __FILE__, __LINE__);
   const size_t out_plane = static_cast<size_t>(m_pad) * m_pad;
-  ReserveDiscard(&ws->chunk_res, static_cast<size_t>(num_k_chunks) * s * out_plane);
-  ReserveDiscard(&ws->running_res, static_cast<size_t>(s) * out_plane);
+  if (!TryReserveDiscard(&ws->a_res, static_cast<size_t>(s) * plane8) ||
+      (!use_const_hess && !TryReserveDiscard(&ws->b_res, static_cast<size_t>(s) * plane8)) ||
+      !TryReserveDiscard(&ws->ut_tiles, static_cast<size_t>(num_ut)) ||
+      !TryReserveDiscard(&ws->chunk_res, static_cast<size_t>(max_num_k_chunks) * s * out_plane) ||
+      !TryReserveDiscard(&ws->running_res, static_cast<size_t>(s) * out_plane)) {
+    ReleaseLargeScratchOnOom(ws);
+    return false;
+  }
+  CopyFromHostToCUDADevice<int2>(ws->ut_tiles.RawData(), h_ut.data(), h_ut.size(), __FILE__, __LINE__);
 
   // Steps 2 & 3: Slabbed Reduce + Upper-Triangle PTX INT8 Tensor Core GEMM + Modular Accumulation.
   for (int sl = 0; sl < num_slabs; ++sl) {
-    const data_size_t row_off = static_cast<data_size_t>(sl) * K_slab;
+    const int64_t row_off = static_cast<int64_t>(sl) * K_slab;
     const int slab_rows = static_cast<int>(std::min<int64_t>(K_slab, static_cast<int64_t>(leaf_num) - row_off));
     const int slab_pad = ((slab_rows + 63) / 64) * 64;
     int slab_k_chunk_len = (slab_pad + desired_k_chunks - 1) / desired_k_chunks;
     slab_k_chunk_len = ((slab_k_chunk_len + 63) / 64) * 64;
     slab_k_chunk_len = std::max(slab_k_chunk_len, 256);
-    const int slab_num_k_chunks = (slab_pad + slab_k_chunk_len - 1) / slab_k_chunk_len;
+    const int slab_num_k_chunks = std::min((slab_pad + slab_k_chunk_len - 1) / slab_k_chunk_len, max_num_k_chunks);
     const dim3 rgrid(static_cast<unsigned int>((slab_pad + 255) / 256), static_cast<unsigned int>(m_pad));
     if (leaf_has_nan) {
       if (use_const_hess) {

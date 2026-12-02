@@ -185,6 +185,61 @@ TEST(CUDALinearGramOzaki2, MatchesCpuFP64AcrossShapesAndNonContiguousColumns) {
     const int m = sh.nf + 1;
     EXPECT_LT(RelativeL2Error(ref_gram, got_gram, 0, m), 1e-13);
     EXPECT_LT(RelativeL2Error(ref_gram, got_gram, m, ref_gram.size()), 1e-13);
+    // Also verify per-entry diagonal accuracy (catches per-column scaling bugs hidden by aggregate L2).
+    for (int i = 0; i < m; ++i) {
+      const int diag_idx = m + i * m - (i * (i - 1)) / 2;
+      const double denom = std::max(std::fabs(ref_gram[diag_idx]), 1e-30);
+      EXPECT_LT(std::fabs(ref_gram[diag_idx] - got_gram[diag_idx]) / denom, 1e-13);
+    }
+  }
+}
+
+TEST(CUDALinearGramOzaki2, DynamicRangeGuardAndZeroHessianOutlierIsolation) {
+  if (!CUDALinearGramOzaki2Supported(0)) {
+    GTEST_SKIP() << "Requires sm_80+ CUDA device";
+  }
+  CUDALinearGramOzaki2Workspace ws;
+  const int nf = 16;
+  const data_size_t n = 1024;
+  std::vector<data_size_t> indices(n);
+  std::iota(indices.begin(), indices.end(), 0);
+  std::vector<int> cols(nf);
+  std::iota(cols.begin(), cols.end(), 0);
+
+  // Case 1: Row 0 has x = 2^60, h = 0; Row 1 has x = 1, h = 1; rest 0.
+  // Zero-weight row must NOT inflate max_exp_a, so Ozaki II succeeds with exact diagonal == 1.0!
+  {
+    std::vector<float> raw(static_cast<size_t>(nf) * n, 0.0f);
+    std::vector<score_t> g(n, static_cast<score_t>(0.0f));
+    std::vector<score_t> h(n, static_cast<score_t>(0.0f));
+    raw[0] = std::ldexp(1.0f, 60);
+    h[0] = static_cast<score_t>(0.0f);
+    raw[1] = 1.0f;
+    h[1] = static_cast<score_t>(1.0f);
+    g[1] = static_cast<score_t>(3.0f);
+
+    std::vector<double> ref_gram, got_gram;
+    int ref_nz = -1, got_nz = -1;
+    ComputeCpuReference(nf, n, indices, raw, n, g, h, cols, &ref_gram, &ref_nz);
+    ASSERT_TRUE(RunOzaki2Case(nf, n, false, false, indices, raw, n, g, h, cols, &ws, &got_gram, &got_nz));
+    EXPECT_EQ(got_nz, ref_nz);
+    const int m = nf + 1;
+    EXPECT_DOUBLE_EQ(got_gram[m], 1.0);  // (0, 0) diagonal of X^T H X must be exact 1.0
+    EXPECT_DOUBLE_EQ(got_gram[0], 3.0);  // X^T g[0] == 3.0
+  }
+
+  // Case 2: Active intra-column span exceeds kMaxExpSpanA (x = 2^40, h = 1 alongside x = 1, h = 1 in col 0)
+  // -> must detect span > 28 and return false to trigger native FP64 fallback instead of silently truncating!
+  {
+    std::vector<float> raw(static_cast<size_t>(nf) * n, 0.0f);
+    std::vector<score_t> g(n, static_cast<score_t>(1.0f));
+    std::vector<score_t> h(n, static_cast<score_t>(1.0f));
+    raw[0] = std::ldexp(1.0f, 40);
+    raw[1] = 1.0f;
+
+    std::vector<double> got_gram;
+    int got_nz = -1;
+    EXPECT_FALSE(RunOzaki2Case(nf, n, false, false, indices, raw, n, g, h, cols, &ws, &got_gram, &got_nz));
   }
 }
 

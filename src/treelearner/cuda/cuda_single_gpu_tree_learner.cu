@@ -514,7 +514,9 @@ void CUDASingleGPUTreeLearner::LaunchCalcLeafValuesGivenGradStat(CUDATree* cuda_
 //
 // Entry e of a leaf with nf features (m = nf + 1 columns, the last the constant 1): e < m is Xtg[e], e >= m is XtHX
 // upper-triangle element e - m. Each term is rounded as the CPU rounds it: x1 * g and (x1 * h) * x2 in double (the
-// first products of two floats are exact), no FMA contraction.
+// first products of two floats are exact), no FMA contraction. On sm_80+ non-ROCm GPUs, eligible wide leaves dispatch
+// to 53-bit Ozaki II INT8 Tensor Cores (cuda_linear_gram_ozaki2.cu) with automatic fallback here on non-finite rows,
+// wide intra-column exponent spans, or workspace OOM.
 #define LINEAR_GRAM_CHUNK 2048
 #define LINEAR_GRAM_BLOCK 256
 #define LINEAR_GRAM_KMAX 8
