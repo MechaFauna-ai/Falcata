@@ -599,6 +599,19 @@ TEST(CommonStringToArray, RejectsTokensThatAreNotNumbers) {
   EXPECT_THROW(StringToArray<double>("1e999", ','), std::exception);
   EXPECT_THROW(StringToArray<double>("1,  ", ','), std::exception);
   EXPECT_EQ(StringToArray<double>("4.9406564584124654e-324 0.25", 2), (std::vector<double>{4.9406564584124654e-324, 0.25}));
+  // Fast-path + fallback edge cases for CommonC::StringToDoubleArray
+  EXPECT_EQ(Falcata::CommonC::StringToDoubleArray("0 -0 00 1. .5 +2.5 0x1p3 1e-400 -1e-400", 9),
+            (std::vector<double>{0.0, -0.0, 0.0, 1.0, 0.5, 2.5, 0.0, 0.0, -0.0}));
+  const std::vector<double> signed_zeros = Falcata::CommonC::StringToDoubleArray("-0 -1e-400", 2);
+  EXPECT_TRUE(std::signbit(signed_zeros[0]));
+  EXPECT_TRUE(std::signbit(signed_zeros[1]));
+  EXPECT_EQ(Falcata::CommonC::StringToDoubleArray(std::string("1.5 2.5\0 3.5", 12), 2),
+            (std::vector<double>{1.5, 2.5}));
+  EXPECT_EQ(Falcata::CommonC::StringToDoubleArray("1.5,2.5,-inf", ','),
+            (std::vector<double>{1.5, 2.5, -INFINITY}));
+  EXPECT_EQ(Falcata::CommonC::StringToDoubleArray("1-2-3", '-'),
+            (std::vector<double>{1.0, 2.0, 3.0}));
+  EXPECT_THROW(Falcata::CommonC::StringToDoubleArray("1.5 abc", 2), std::exception);
 }
 
 // scalar parameters: a token without digits is not a number, and is reported as such (not as a data-file token)
@@ -646,15 +659,27 @@ TEST(CommonFormatToBuf, WritesIntegersAndPrintfStyleFloats) {
   EXPECT_EQ(FormatToString("{:g}", 0.1), "0.1");
   EXPECT_EQ(FormatToString("{:g}", 0.1f), "0.1");
   EXPECT_EQ(FormatToString("{:g}", 123456.0), "123456");
+  EXPECT_EQ(FormatToString("{:g}", 999999.0), "999999");
+  EXPECT_EQ(FormatToString("{:g}", -999999.0), "-999999");
+  EXPECT_EQ(FormatToString("{:g}", 1000000.0), "1e+06");
+  EXPECT_EQ(FormatToString("{:g}", -1000000.0), "-1e+06");
   EXPECT_EQ(FormatToString("{:g}", 1234567.0), "1.23457e+06");
   EXPECT_EQ(FormatToString("{:g}", 0.0001), "0.0001");
   EXPECT_EQ(FormatToString("{:g}", 0.00001), "1e-05");
   EXPECT_EQ(FormatToString("{:g}", 1e100), "1e+100");
   EXPECT_EQ(FormatToString("{:g}", 2.5f), "2.5");
+  EXPECT_EQ(FormatToString("{:g}", 0.0f), "0");
+  EXPECT_EQ(FormatToString("{:g}", -0.0f), "-0");
 
+  EXPECT_EQ(FormatToString("{:.17g}", 0.0), "0");
+  EXPECT_EQ(FormatToString("{:.17g}", -0.0), "-0");
   EXPECT_EQ(FormatToString("{:.17g}", 0.1), "0.10000000000000001");
   EXPECT_EQ(FormatToString("{:.17g}", 0.1f), "0.10000000149011612");
   EXPECT_EQ(FormatToString("{:.17g}", 1.0), "1");
+  EXPECT_EQ(FormatToString("{:.17g}", 1e15), "1000000000000000");
+  EXPECT_EQ(FormatToString("{:.17g}", -1e15), "-1000000000000000");
+  EXPECT_EQ(FormatToString("{:.17g}", 1e15f), "999999986991104");
+  EXPECT_EQ(FormatToString("{:.17g}", 1e16), "10000000000000000");
   EXPECT_EQ(FormatToString("{:.17g}", -1.5e-300), "-1.5000000000000001e-300");
   EXPECT_EQ(FormatToString("{:.17g}", std::numeric_limits<double>::max()), "1.7976931348623157e+308");
   EXPECT_EQ(FormatToString("{:.17g}", 4.9406564584124654e-324), "4.9406564584124654e-324");
@@ -672,6 +697,7 @@ TEST(CommonFormatToBuf, RefusesABufferThatIsTooSmall) {
   Falcata::CommonC::format_to_buf(buffer, sizeof(buffer), "{}", 123);
   EXPECT_STREQ(buffer, "123");
   EXPECT_THROW(Falcata::CommonC::format_to_buf(buffer, sizeof(buffer), "{}", 1234), std::exception);
+  EXPECT_THROW(Falcata::CommonC::format_to_buf(buffer, sizeof(buffer), "{:g}", 1234.0), std::exception);
   EXPECT_THROW(Falcata::CommonC::format_to_buf(buffer, sizeof(buffer), "{:g}", 0.125), std::exception);
   EXPECT_THROW(Falcata::CommonC::format_to_buf(buffer, sizeof(buffer), "{:g}", -INFINITY), std::exception);
 }

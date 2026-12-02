@@ -88,6 +88,57 @@ inline bool StrtodToken(const char* first, const char* last, double* out) {
 }
 #endif  // !FALCATA_HAS_FP_FROM_CHARS
 
+#if FALCATA_HAS_FP_FROM_CHARS
+// Only called on std::errc::result_out_of_range, where the standard leaves the output value unspecified:
+// decide underflow (signed zero) vs overflow (nullptr) from the decimal magnitude and exponent.
+bool IsOutOfRangeUnderflow(const char* p, const char* end) {
+  if (p < end && *p == '-') {
+    ++p;
+  }
+  int64_t magnitude = 0;
+  bool seen_nonzero = false;
+  if (p < end && *p == '0') {
+    ++p;
+  } else {
+    const char* const int_start = p;
+    while (p < end && IsDigit(*p)) {
+      ++p;
+    }
+    magnitude = (p - int_start) - 1;
+    seen_nonzero = true;
+  }
+  if (p < end && *p == '.') {
+    ++p;
+    const char* const frac_start = p;
+    while (p < end && IsDigit(*p)) {
+      if (!seen_nonzero && *p != '0') {
+        magnitude = -((p - frac_start) + 1);
+        seen_nonzero = true;
+      }
+      ++p;
+    }
+  }
+  int64_t exponent = 0;
+  if (p < end && (*p == 'e' || *p == 'E')) {
+    ++p;
+    const bool negative_exponent = (p < end && *p == '-');
+    if (p < end && (*p == '-' || *p == '+')) {
+      ++p;
+    }
+    while (p < end && IsDigit(*p)) {
+      if (exponent < 100000000) {  // far outside the range of double already: the rest cannot change the outcome
+        exponent = exponent * 10 + (*p - '0');
+      }
+      ++p;
+    }
+    if (negative_exponent) {
+      exponent = -exponent;
+    }
+  }
+  return !seen_nonzero || magnitude + exponent < 0;
+}
+#endif
+
 /*!
  * \brief Reads the number at the start of a null-terminated string, whatever the locale.
  *
@@ -106,40 +157,27 @@ const char* ParseNumber(const char* p, double* out) {
   if (!IsDigit(*p)) {
     return nullptr;
   }
-  // the power of ten of the first non-zero digit, before the exponent is applied: tells overflow from underflow
-  int64_t magnitude = 0;
-  bool seen_nonzero = false;
   if (*p == '0') {
     ++p;
     if (IsDigit(*p)) {
       return nullptr;
     }
   } else {
-    const char* const int_start = p;
     while (IsDigit(*p)) {
       ++p;
     }
-    magnitude = (p - int_start) - 1;
-    seen_nonzero = true;
   }
   if (*p == '.') {
     ++p;
     if (!IsDigit(*p)) {
       return nullptr;
     }
-    const char* const frac_start = p;
     while (IsDigit(*p)) {
-      if (!seen_nonzero && *p != '0') {
-        magnitude = -((p - frac_start) + 1);
-        seen_nonzero = true;
-      }
       ++p;
     }
   }
-  int64_t exponent = 0;
   if (*p == 'e' || *p == 'E') {
     ++p;
-    const bool negative_exponent = (*p == '-');
     if (*p == '-' || *p == '+') {
       ++p;
     }
@@ -147,13 +185,7 @@ const char* ParseNumber(const char* p, double* out) {
       return nullptr;
     }
     while (IsDigit(*p)) {
-      if (exponent < 100000000) {  // far outside the range of double already: the rest cannot change the outcome
-        exponent = exponent * 10 + (*p - '0');
-      }
       ++p;
-    }
-    if (negative_exponent) {
-      exponent = -exponent;
     }
   }
 #if FALCATA_HAS_FP_FROM_CHARS
@@ -166,15 +198,13 @@ const char* ParseNumber(const char* p, double* out) {
   if (result.ec != std::errc::result_out_of_range) {
     return nullptr;
   }
-  // out of range leaves the value unspecified across standard libraries: decide it here
-  if (!seen_nonzero || magnitude + exponent < 0) {
+  if (IsOutOfRangeUnderflow(start, p)) {
     *out = negative ? -0.0 : 0.0;
     return p;
   }
   return nullptr;
 #else
-  static_cast<void>(magnitude);
-  static_cast<void>(exponent);
+  static_cast<void>(negative);
   double value = 0.0;
   if (!StrtodToken(start, p, &value) || !std::isfinite(value)) {
     return nullptr;
@@ -253,6 +283,19 @@ inline char* FormatFloating(char* first, char* last, const int precision, const 
     std::memcpy(first, text, len);
     return first + len;
   }
+  // Exact small-integer fast path: %.6g prints integers in [-999999, 999999] in fixed form, and %.17g prints exact
+  // integers in [-1e15, 1e15] (< 2^53) in fixed form. Skip -0.0 so its sign is preserved as "-0".
+  if (precision == 6 || precision == 17) {
+    const double max_int = (precision == 17) ? 1e15 : 999999.0;
+    const double d = static_cast<double>(value);
+    if (d >= -max_int && d <= max_int) {
+      const int64_t iv = static_cast<int64_t>(d);
+      if (static_cast<double>(iv) == d && (iv != 0 || !std::signbit(d))) {
+        const std::to_chars_result result = std::to_chars(first, last, iv);
+        return result.ec == std::errc() ? result.ptr : nullptr;
+      }
+    }
+  }
 #if FALCATA_HAS_FP_TO_CHARS
   const std::to_chars_result result = std::to_chars(first, last, value, std::chars_format::general, precision);
   return result.ec == std::errc() ? result.ptr : nullptr;
@@ -308,6 +351,43 @@ const char* ParseDoubleToken(const char* start, double* out) {
 
 namespace {
 
+#if FALCATA_HAS_FP_FROM_CHARS
+template <bool SpaceDelim>
+inline void ParseDoubleArrayImpl(const std::string& str, char delimiter, std::vector<double>* ret) {
+  const bool safe_delim = SpaceDelim ||
+      (delimiter != '-' && delimiter != '+' && delimiter != '.' &&
+       delimiter != 'e' && delimiter != 'E' &&
+       (delimiter < '0' || delimiter > '9'));
+  const char* p = str.c_str();
+  const char* const str_end = p + str.size();
+  while (p < str_end && *p != '\0') {
+    while (p < str_end && *p == delimiter) {
+      ++p;
+    }
+    if (p >= str_end || *p == '\0') {
+      break;
+    }
+    // Single-pass parse via std::from_chars for normal decimal tokens; inf/nan, leading '+' or '.', hex floats,
+    // out-of-range values, and malformed tokens fall through to __StringToTHelper (which delegates to strtod).
+    if (safe_delim && (IsDigit(*p) || (*p == '-' && p + 1 < str_end && IsDigit(p[1])))) {
+      double tmp = 0.0;
+      const std::from_chars_result res = std::from_chars(p, str_end, tmp);
+      if (res.ec == std::errc() &&
+          (res.ptr == str_end || *res.ptr == delimiter || *res.ptr == '\0')) {
+        ret->push_back(tmp);
+        p = res.ptr;
+        continue;
+      }
+    }
+    const char* const tok_start = p;
+    while (p < str_end && *p != '\0' && *p != delimiter) {
+      ++p;
+    }
+    std::string tok(tok_start, static_cast<size_t>(p - tok_start));
+    ret->push_back(__StringToTHelper<double, true>()(tok));
+  }
+}
+#else
 inline double ParseDoubleTokenFastOrFallback(const char* start, const char* end, char delimiter) {
   const bool safe_delim = (*end == '\0') ||
       (delimiter != '-' && delimiter != '+' && delimiter != '.' &&
@@ -323,6 +403,7 @@ inline double ParseDoubleTokenFastOrFallback(const char* start, const char* end,
   std::string tok(start, static_cast<size_t>(end - start));
   return __StringToTHelper<double, true>()(tok);
 }
+#endif
 
 }  // namespace
 
@@ -334,6 +415,9 @@ std::vector<double> StringToDoubleArray(const std::string& str, int n) {
   if (n > 0) {
     ret.reserve(std::min(static_cast<size_t>(n), (str.size() + 1) / 2));
   }
+#if FALCATA_HAS_FP_FROM_CHARS
+  ParseDoubleArrayImpl<true>(str, ' ', &ret);
+#else
   const char* p = str.c_str();
   while (*p != '\0') {
     while (*p == ' ') {
@@ -348,12 +432,16 @@ std::vector<double> StringToDoubleArray(const std::string& str, int n) {
     }
     ret.push_back(ParseDoubleTokenFastOrFallback(tok_start, p, ' '));
   }
+#endif
   CHECK_EQ(ret.size(), static_cast<size_t>(n));
   return ret;
 }
 
 std::vector<double> StringToDoubleArray(const std::string& str, char delimiter) {
   std::vector<double> ret;
+#if FALCATA_HAS_FP_FROM_CHARS
+  ParseDoubleArrayImpl<false>(str, delimiter, &ret);
+#else
   const char* p = str.c_str();
   while (*p != '\0') {
     while (*p == delimiter) {
@@ -368,6 +456,7 @@ std::vector<double> StringToDoubleArray(const std::string& str, char delimiter) 
     }
     ret.push_back(ParseDoubleTokenFastOrFallback(tok_start, p, delimiter));
   }
+#endif
   return ret;
 }
 
