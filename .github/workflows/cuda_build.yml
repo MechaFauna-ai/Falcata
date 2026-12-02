@@ -67,13 +67,20 @@ jobs:
     steps:
       - name: Install build tools
         run: |
-          apt-get update
-          apt-get install --no-install-recommends -y \
-              ca-certificates \
-              g++ \
-              git \
-              make \
-              python3-pip
+          # Ubuntu's archive occasionally times out from hosted runners;
+          # retry rather than turn master red on an infrastructure blip.
+          for attempt in 1 2 3 4; do
+            if apt-get update && apt-get install --no-install-recommends -y \
+                ca-certificates \
+                g++ \
+                git \
+                make \
+                python3-pip; then
+              break
+            fi
+            if [ "${attempt}" = 4 ]; then exit 1; fi
+            sleep $((attempt * 60))
+          done
           # distro CMake is too old for cmake_minimum_required(3.28)
           python3 -m pip install 'cmake>=3.28'
       - name: Checkout repository
