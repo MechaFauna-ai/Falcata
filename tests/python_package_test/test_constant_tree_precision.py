@@ -30,8 +30,6 @@ def test_constant_tree_precision(tmp_path):
             "-std=c++17",
             f"-I{root}",
             f"-I{root / 'include'}",
-            f"-I{root / 'external_libs/fast_double_parser/include'}",
-            f"-I{root / 'external_libs/fmt/include'}",
             str(root / "tests/train_regression/constant_tree_precision.cpp"),
             str(library),
             f"-Wl,-rpath,{library.parent}",

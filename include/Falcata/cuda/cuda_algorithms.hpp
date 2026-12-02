@@ -22,6 +22,8 @@
 #include <Falcata/utils/log.h>
 
 #include <algorithm>
+#include <cmath>
+#include <cstdint>
 
 #define GLOBAL_PREFIX_SUM_BLOCK_SIZE (1024)
 #define BITONIC_SORT_NUM_ELEMENTS (1024)
@@ -340,6 +342,130 @@ __device__ __forceinline__ void ReduceBlockGradMinMaxConstHess(
       out_hmax[block_slot] = const_h;
     }
   }
+}
+
+// Test IEEE-754 double bit pattern for NaN using integer ops only (no FP64 pipe).
+__device__ __forceinline__ bool DoubleBitsIsNaN(const uint64_t bits) {
+  return (bits & 0x7fffffffffffffffULL) > 0x7ff0000000000000ULL;
+}
+
+// Map a non-NaN IEEE-754 double bit pattern to an order-preserving uint64_t:
+// larger double -> larger key; -0.0 and +0.0 map to the same key so `>` and `==`
+// match IEEE-754 double comparisons bit-identically on all non-NaN values (including +-inf).
+__device__ __forceinline__ uint64_t DoubleBitsToOrderedUint64(uint64_t bits) {
+  bits = (bits << 1) == 0ULL ? 0ULL : bits;
+  return (bits >> 63) ? ~bits : (bits | (1ULL << 63));
+}
+
+template <typename KEY_T, typename INDEX_T, bool ASCENDING, bool STABLE = false>
+__device__ __forceinline__ bool BitonicKeyValGreater(
+    const KEY_T ka, const INDEX_T ia, const KEY_T kb, const INDEX_T ib) {
+  return ka > kb || (STABLE && ka == kb && (ASCENDING ? ia > ib : ia < ib));
+}
+
+// Warp-shuffle + coalesced-SMEM key-value bitonic arg-sort for up to 1024 items
+// (blockDim.x must be a multiple of warpSize and >= next_pow2(num_items)).
+// Performs the exact same sequence of comparisons and swaps as BitonicArgSort_1024
+// with the same ASCENDING / STABLE semantics, keeping all warp-local stages
+// (half_segment_length < warpSize) in registers via __shfl_xor_sync without
+// __syncthreads(), and swapping (key, index) directly in SMEM on cross-warp stages
+// to avoid indirect scores[indices[...]] bank conflicts.
+// On return, shared_indices[0 .. blockDim.x - 1] contains the sorted indices
+// (visible to all threads after the trailing __syncthreads()).
+template <typename KEY_T, typename INDEX_T, bool ASCENDING, bool STABLE = false>
+__device__ __forceinline__ void BitonicArgSortKeyVal_1024(
+    KEY_T my_key, INDEX_T my_idx, KEY_T* shared_keys, INDEX_T* shared_indices, const INDEX_T num_items) {
+  static_assert(sizeof(INDEX_T) <= sizeof(int), "BitonicArgSortKeyVal_1024 index must fit in 32-bit shuffle");
+  const unsigned int tid = threadIdx.x;
+  unsigned int num_items_aligned = 1u;
+  if (num_items > 1) {
+    unsigned int ref = static_cast<unsigned int>(num_items - 1);
+    while (ref > 0u) {
+      ref >>= 1;
+      num_items_aligned <<= 1;
+    }
+  }
+  const bool active = tid < num_items_aligned;
+  // Phase 1: all outer_seg <= warpSize (2, 4, 8, 16, 32) stay purely in registers.
+  const unsigned int warp_outer_limit = num_items_aligned < static_cast<unsigned int>(warpSize)
+      ? num_items_aligned : static_cast<unsigned int>(warpSize);
+  for (unsigned int outer_seg = 2u; outer_seg <= warp_outer_limit; outer_seg <<= 1) {
+    const bool ascending = ASCENDING ? ((tid & outer_seg) == 0u) : ((tid & outer_seg) != 0u);
+    for (unsigned int stride = outer_seg >> 1; stride > 0u; stride >>= 1) {
+      const KEY_T other_key = __shfl_xor_sync(0xffffffffu, my_key, static_cast<int>(stride));
+      const INDEX_T other_idx = static_cast<INDEX_T>(
+          __shfl_xor_sync(0xffffffffu, static_cast<int>(my_idx), static_cast<int>(stride)));
+      if (active) {
+        const bool is_lo = (tid & stride) == 0u;
+        const KEY_T ka = is_lo ? my_key : other_key;
+        const INDEX_T ia = is_lo ? my_idx : other_idx;
+        const KEY_T kb = is_lo ? other_key : my_key;
+        const INDEX_T ib = is_lo ? other_idx : my_idx;
+        const bool need_swap = ascending
+            ? BitonicKeyValGreater<KEY_T, INDEX_T, ASCENDING, STABLE>(ka, ia, kb, ib)
+            : BitonicKeyValGreater<KEY_T, INDEX_T, ASCENDING, STABLE>(kb, ib, ka, ia);
+        if (need_swap) {
+          my_key = other_key;
+          my_idx = other_idx;
+        }
+      }
+    }
+  }
+  // Phase 2: outer_seg > warpSize (64, 128, ..., num_items_aligned):
+  // cross-warp stages in SMEM, followed by warp-local merge stages in registers.
+  for (unsigned int outer_seg = static_cast<unsigned int>(warpSize) << 1;
+       outer_seg <= num_items_aligned; outer_seg <<= 1) {
+    const bool ascending = ASCENDING ? ((tid & outer_seg) == 0u) : ((tid & outer_seg) != 0u);
+    if (active) {
+      shared_keys[tid] = my_key;
+      shared_indices[tid] = my_idx;
+    }
+    __syncthreads();
+    for (unsigned int stride = outer_seg >> 1; stride >= static_cast<unsigned int>(warpSize); stride >>= 1) {
+      if (active && (tid & stride) == 0u) {
+        const unsigned int partner = tid + stride;
+        const KEY_T ka = shared_keys[tid];
+        const INDEX_T ia = shared_indices[tid];
+        const KEY_T kb = shared_keys[partner];
+        const INDEX_T ib = shared_indices[partner];
+        const bool need_swap = ascending
+            ? BitonicKeyValGreater<KEY_T, INDEX_T, ASCENDING, STABLE>(ka, ia, kb, ib)
+            : BitonicKeyValGreater<KEY_T, INDEX_T, ASCENDING, STABLE>(kb, ib, ka, ia);
+        if (need_swap) {
+          shared_keys[tid] = kb;
+          shared_indices[tid] = ib;
+          shared_keys[partner] = ka;
+          shared_indices[partner] = ia;
+        }
+      }
+      __syncthreads();
+    }
+    if (active) {
+      my_key = shared_keys[tid];
+      my_idx = shared_indices[tid];
+    }
+    for (unsigned int stride = static_cast<unsigned int>(warpSize) >> 1; stride > 0u; stride >>= 1) {
+      const KEY_T other_key = __shfl_xor_sync(0xffffffffu, my_key, static_cast<int>(stride));
+      const INDEX_T other_idx = static_cast<INDEX_T>(
+          __shfl_xor_sync(0xffffffffu, static_cast<int>(my_idx), static_cast<int>(stride)));
+      if (active) {
+        const bool is_lo = (tid & stride) == 0u;
+        const KEY_T ka = is_lo ? my_key : other_key;
+        const INDEX_T ia = is_lo ? my_idx : other_idx;
+        const KEY_T kb = is_lo ? other_key : my_key;
+        const INDEX_T ib = is_lo ? other_idx : my_idx;
+        const bool need_swap = ascending
+            ? BitonicKeyValGreater<KEY_T, INDEX_T, ASCENDING, STABLE>(ka, ia, kb, ib)
+            : BitonicKeyValGreater<KEY_T, INDEX_T, ASCENDING, STABLE>(kb, ib, ka, ia);
+        if (need_swap) {
+          my_key = other_key;
+          my_idx = other_idx;
+        }
+      }
+    }
+  }
+  shared_indices[tid] = my_idx;
+  __syncthreads();
 }
 
 // Whether data index a precedes data index b in the total order the bitonic arg sorts build when STABLE: by value
@@ -737,28 +863,804 @@ __global__ void PercentileGlobalKernel(const VAL_T* values,
   }
 }
 
-template <typename VAL_T, typename INDEX_T, typename WEIGHT_T, typename WEIGHT_REDUCE_T, bool ASCENDING, bool USE_WEIGHT>
-void PercentileGlobal(const VAL_T* values,
-                      const WEIGHT_T* weights,
-                      INDEX_T* indices,
-                      WEIGHT_REDUCE_T* weights_prefix_sum,
-                      WEIGHT_REDUCE_T* weights_prefix_sum_buffer,
-                      const double alpha,
-                      const INDEX_T len,
-                      VAL_T* cuda_out_value) {
-  if (len <= 1) {
-    CopyFromCUDADeviceToCUDADevice<VAL_T>(cuda_out_value, values, 1, __FILE__, __LINE__);
+namespace detail {
+
+template <typename VAL_T>
+struct RadixKeyTraits {
+  static constexpr bool kSupported = false;
+};
+
+template <>
+struct RadixKeyTraits<float> {
+  static constexpr bool kSupported = true;
+  using KeyT = uint32_t;
+  static constexpr int kNumPasses = 4;
+  static constexpr KeyT kMinKey = 0U;
+  static constexpr KeyT kMaxKey = 0xFFFFFFFFU;
+  static constexpr KeyT kNegZeroKey = 0x7FFFFFFFU;
+  static constexpr KeyT kPosZeroKey = 0x80000000U;
+
+  __device__ __forceinline__ static bool IsNaN(const float x) {
+    const uint32_t b = static_cast<uint32_t>(__float_as_int(x));
+    return (b & 0x7FFFFFFFU) > 0x7F800000U;
+  }
+
+  __device__ __forceinline__ static KeyT Encode(const float x) {
+    const uint32_t b = static_cast<uint32_t>(__float_as_int(x));
+    const uint32_t mask = (0U - (b >> 31)) | (1U << 31);
+    return b ^ mask;
+  }
+
+  __device__ __forceinline__ static float Decode(const KeyT k) {
+    const uint32_t mask = ((k >> 31) - 1U) | (1U << 31);
+    return __int_as_float(static_cast<int>(k ^ mask));
+  }
+};
+
+template <>
+struct RadixKeyTraits<double> {
+  static constexpr bool kSupported = true;
+  using KeyT = uint64_t;
+  static constexpr int kNumPasses = 8;
+  static constexpr KeyT kMinKey = 0ULL;
+  static constexpr KeyT kMaxKey = 0xFFFFFFFFFFFFFFFFULL;
+  static constexpr KeyT kNegZeroKey = 0x7FFFFFFFFFFFFFFFULL;
+  static constexpr KeyT kPosZeroKey = 0x8000000000000000ULL;
+
+  __device__ __forceinline__ static bool IsNaN(const double x) {
+    const uint64_t b = static_cast<uint64_t>(__double_as_longlong(x));
+    return (b & 0x7FFFFFFFFFFFFFFFULL) > 0x7FF0000000000000ULL;
+  }
+
+  __device__ __forceinline__ static KeyT Encode(const double x) {
+    const uint64_t b = static_cast<uint64_t>(__double_as_longlong(x));
+    const uint64_t mask = (0ULL - (b >> 63)) | (1ULL << 63);
+    return b ^ mask;
+  }
+
+  __device__ __forceinline__ static double Decode(const KeyT k) {
+    const uint64_t mask = ((k >> 63) - 1ULL) | (1ULL << 63);
+    return __longlong_as_double(static_cast<long long>(k ^ mask));  // NOLINT(runtime/int)
+  }
+};
+
+__device__ __forceinline__ void AtomicMinKey(uint32_t* addr, const uint32_t val) {
+  atomicMin(reinterpret_cast<unsigned int*>(addr), static_cast<unsigned int>(val));
+}
+
+__device__ __forceinline__ void AtomicMaxKey(uint32_t* addr, const uint32_t val) {
+  atomicMax(reinterpret_cast<unsigned int*>(addr), static_cast<unsigned int>(val));
+}
+
+__device__ __forceinline__ void AtomicMinKey(uint64_t* addr, const uint64_t val) {
+  atomicMin(reinterpret_cast<unsigned long long*>(addr), static_cast<unsigned long long>(val));  // NOLINT(runtime/int)
+}
+
+__device__ __forceinline__ void AtomicMaxKey(uint64_t* addr, const uint64_t val) {
+  atomicMax(reinterpret_cast<unsigned long long*>(addr), static_cast<unsigned long long>(val));  // NOLINT(runtime/int)
+}
+
+template <typename KeyT>
+__device__ __forceinline__ void BlockReduceMinMaxKey(
+    KeyT thread_min, KeyT thread_max,
+    const KeyT min_identity, const KeyT max_identity,
+    KeyT* s_min_buf, KeyT* s_max_buf,
+    KeyT* out_min, KeyT* out_max) {
+  const uint32_t lane = threadIdx.x % warpSize;
+  const uint32_t warp_id = threadIdx.x / warpSize;
+  const uint32_t num_warps = (blockDim.x + warpSize - 1) / warpSize;
+  const uint32_t mask = 0xffffffffU;
+  for (int offset = warpSize / 2; offset > 0; offset >>= 1) {
+    const KeyT other_min = __shfl_down_sync(mask, thread_min, offset);
+    const KeyT other_max = __shfl_down_sync(mask, thread_max, offset);
+    if (other_min < thread_min) {
+      thread_min = other_min;
+    }
+    if (other_max > thread_max) {
+      thread_max = other_max;
+    }
+  }
+  __syncthreads();
+  if (lane == 0) {
+    s_min_buf[warp_id] = thread_min;
+    s_max_buf[warp_id] = thread_max;
+  }
+  __syncthreads();
+  if (warp_id == 0) {
+    KeyT w_min = (lane < num_warps) ? s_min_buf[lane] : min_identity;
+    KeyT w_max = (lane < num_warps) ? s_max_buf[lane] : max_identity;
+    for (int offset = warpSize / 2; offset > 0; offset >>= 1) {
+      const KeyT other_min = __shfl_down_sync(mask, w_min, offset);
+      const KeyT other_max = __shfl_down_sync(mask, w_max, offset);
+      if (other_min < w_min) {
+        w_min = other_min;
+      }
+      if (other_max > w_max) {
+        w_max = other_max;
+      }
+    }
+    if (lane == 0) {
+      s_min_buf[0] = w_min;
+      s_max_buf[0] = w_max;
+    }
+  }
+  __syncthreads();
+  *out_min = s_min_buf[0];
+  *out_max = s_max_buf[0];
+}
+
+__device__ __forceinline__ void WarpScan256InPlace(uint32_t* s_cdf) {
+  if (threadIdx.x < static_cast<unsigned int>(warpSize)) {
+    const int lane = static_cast<int>(threadIdx.x);
+    const int elems_per_lane = 256 / warpSize;
+    const int base = lane * elems_per_lane;
+    uint32_t local_sum = 0U;
+    for (int j = 0; j < elems_per_lane; ++j) {
+      local_sum += s_cdf[base + j];
+      s_cdf[base + j] = local_sum;
+    }
+    uint32_t warp_incl = local_sum;
+    for (int offset = 1; offset < warpSize; offset <<= 1) {
+      const uint32_t other = __shfl_up_sync(0xffffffffU, warp_incl, offset);
+      if (lane >= offset) {
+        warp_incl += other;
+      }
+    }
+    const uint32_t warp_excl = warp_incl - local_sum;
+    for (int j = 0; j < elems_per_lane; ++j) {
+      s_cdf[base + j] += warp_excl;
+    }
+  }
+}
+
+__device__ __forceinline__ void AccumulateHistogramBin(uint32_t* hist_bank, const uint32_t bucket) {
+#if !defined(USE_ROCM) && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
+  const uint32_t active_mask = __activemask();
+  const uint32_t peers = __match_any_sync(active_mask, bucket);
+  const int leader = __ffs(static_cast<int>(peers)) - 1;
+  if ((static_cast<int>(threadIdx.x) & 31) == leader) {
+    atomicAdd(&hist_bank[bucket], static_cast<uint32_t>(__popc(peers)));
+  }
+#else
+  atomicAdd(&hist_bank[bucket], 1U);
+#endif
+}
+
+// Block-wide O(N) MSB 8-bit radix-select for 1 or 2 adjacent ascending order statistics
+// (ranks r_lo and optionally r_lo + 1) over values[0..len-1] without mutating values or indices.
+// If any NaN is encountered on the first pass, sets *out_has_nan = true and returns early so the
+// caller can fall back to BitonicArgSortDevice.
+template <typename VAL_T, typename INDEX_T>
+__device__ void RadixSelectDevice(const VAL_T* values,
+                                  const INDEX_T len,
+                                  const bool need_two,
+                                  const INDEX_T r_lo,
+                                  bool* out_has_nan,
+                                  VAL_T* out_lo,
+                                  VAL_T* out_hi) {
+  using Traits = RadixKeyTraits<VAL_T>;
+  using KeyT = typename Traits::KeyT;
+  static constexpr int kRadixBins = 256;
+  static constexpr int kHistBanks = 4;
+  static constexpr uint32_t kCompactCapacity = 512U;
+  static constexpr int kMaxWarps = 32;
+
+  __shared__ uint32_t s_hist[kHistBanks][kRadixBins];
+  __shared__ uint32_t s_cdf[kRadixBins];
+  __shared__ KeyT s_compact[kCompactCapacity];
+  __shared__ uint32_t s_compact_count;
+  __shared__ KeyT s_min_buf[kMaxWarps];
+  __shared__ KeyT s_max_buf[kMaxWarps];
+  __shared__ int s_bucket_lo;
+  __shared__ int s_bucket_hi;
+
+  const size_t n = static_cast<size_t>(len);
+  const size_t stride = static_cast<size_t>(blockDim.x);
+
+  // Fast 1-pass path for exact min or max (e.g. alpha == 0.0 or out-of-range alpha).
+  if (!need_two && (r_lo == 0 || r_lo == len - 1)) {
+    KeyT thread_min = Traits::kMaxKey;
+    KeyT thread_max = Traits::kMinKey;
+    int thread_has_nan = 0;
+    int thread_has_neg_zero = 0;
+    int thread_has_pos_zero = 0;
+    for (size_t i = static_cast<size_t>(threadIdx.x); i < n; i += stride) {
+      const VAL_T v = values[i];
+      if (Traits::IsNaN(v)) {
+        thread_has_nan = 1;
+      } else {
+        const KeyT k = Traits::Encode(v);
+        if (k == Traits::kNegZeroKey) {
+          thread_has_neg_zero = 1;
+        } else if (k == Traits::kPosZeroKey) {
+          thread_has_pos_zero = 1;
+        }
+        if (k < thread_min) {
+          thread_min = k;
+        }
+        if (k > thread_max) {
+          thread_max = k;
+        }
+      }
+    }
+    const int any_nan = __syncthreads_or(thread_has_nan);
+    const int any_neg_zero = __syncthreads_or(thread_has_neg_zero);
+    const int any_pos_zero = __syncthreads_or(thread_has_pos_zero);
+    if (any_nan || (any_neg_zero && any_pos_zero)) {
+      *out_has_nan = true;
+      return;
+    }
+    KeyT blk_min = Traits::kMaxKey;
+    KeyT blk_max = Traits::kMinKey;
+    BlockReduceMinMaxKey<KeyT>(thread_min, thread_max, Traits::kMaxKey, Traits::kMinKey,
+                               s_min_buf, s_max_buf, &blk_min, &blk_max);
+    const VAL_T ans = Traits::Decode((r_lo == 0) ? blk_min : blk_max);
+    *out_has_nan = false;
+    *out_lo = ans;
+    *out_hi = ans;
     return;
   }
-  BitonicArgSortGlobal<VAL_T, INDEX_T, ASCENDING>(values, indices, len);
-  SynchronizeCUDADevice(__FILE__, __LINE__);
-  if (USE_WEIGHT) {
-    GlobalInclusiveArgPrefixSum<WEIGHT_T, WEIGHT_REDUCE_T, INDEX_T>(indices, weights, weights_prefix_sum, weights_prefix_sum_buffer, static_cast<size_t>(len));
+
+  KeyT prefix = 0;
+  KeyT prefix_mask = 0;
+  uint32_t rem_lo = static_cast<uint32_t>(r_lo);
+  uint32_t active_count = static_cast<uint32_t>(len);
+  uint32_t compacted_len = 0U;
+  bool compacted = false;
+  const int bank = static_cast<int>((threadIdx.x / warpSize) & (kHistBanks - 1));
+
+  for (int pass = Traits::kNumPasses - 1; pass >= 0; --pass) {
+    const int shift = pass * 8;
+    const bool is_first_pass = (pass == Traits::kNumPasses - 1);
+    const bool compact_now = (!compacted && active_count <= kCompactCapacity);
+
+    for (int idx = static_cast<int>(threadIdx.x); idx < kHistBanks * kRadixBins; idx += static_cast<int>(blockDim.x)) {
+      s_hist[idx >> 8][idx & 255] = 0U;
+    }
+    if (compact_now && !is_first_pass && threadIdx.x == 0) {
+      s_compact_count = 0U;
+    }
+    __syncthreads();
+
+    KeyT thread_min = Traits::kMaxKey;
+    KeyT thread_max = Traits::kMinKey;
+    int thread_has_nan = 0;
+    int thread_has_neg_zero = 0;
+    int thread_has_pos_zero = 0;
+
+    if (is_first_pass) {
+      for (size_t i = static_cast<size_t>(threadIdx.x); i < n; i += stride) {
+        const VAL_T v = values[i];
+        if (Traits::IsNaN(v)) {
+          thread_has_nan = 1;
+        } else {
+          const KeyT k = Traits::Encode(v);
+          if (k == Traits::kNegZeroKey) {
+            thread_has_neg_zero = 1;
+          } else if (k == Traits::kPosZeroKey) {
+            thread_has_pos_zero = 1;
+          }
+          if (compact_now) {
+            s_compact[i] = k;
+          }
+          if (k < thread_min) {
+            thread_min = k;
+          }
+          if (k > thread_max) {
+            thread_max = k;
+          }
+          const uint32_t bucket = static_cast<uint32_t>((k >> shift) & 0xFFU);
+          AccumulateHistogramBin(s_hist[bank], bucket);
+        }
+      }
+      const int any_nan = __syncthreads_or(thread_has_nan);
+      const int any_neg_zero = __syncthreads_or(thread_has_neg_zero);
+      const int any_pos_zero = __syncthreads_or(thread_has_pos_zero);
+      if (any_nan || (any_neg_zero && any_pos_zero)) {
+        *out_has_nan = true;
+        return;
+      }
+      if (compact_now) {
+        compacted_len = static_cast<uint32_t>(len);
+        compacted = true;
+      }
+    } else if (compacted) {
+      for (uint32_t i = static_cast<uint32_t>(threadIdx.x); i < compacted_len; i += static_cast<uint32_t>(blockDim.x)) {
+        const KeyT k = s_compact[i];
+        if ((k & prefix_mask) == prefix) {
+          if (k < thread_min) {
+            thread_min = k;
+          }
+          if (k > thread_max) {
+            thread_max = k;
+          }
+          const uint32_t bucket = static_cast<uint32_t>((k >> shift) & 0xFFU);
+          AccumulateHistogramBin(s_hist[bank], bucket);
+        }
+      }
+      __syncthreads();
+    } else {
+      for (size_t i = static_cast<size_t>(threadIdx.x); i < n; i += stride) {
+        const KeyT k = Traits::Encode(values[i]);
+        if ((k & prefix_mask) == prefix) {
+          if (compact_now) {
+            const uint32_t slot = atomicAdd(&s_compact_count, 1U);
+            if (slot < kCompactCapacity) {
+              s_compact[slot] = k;
+            }
+          }
+          if (k < thread_min) {
+            thread_min = k;
+          }
+          if (k > thread_max) {
+            thread_max = k;
+          }
+          const uint32_t bucket = static_cast<uint32_t>((k >> shift) & 0xFFU);
+          AccumulateHistogramBin(s_hist[bank], bucket);
+        }
+      }
+      __syncthreads();
+      if (compact_now) {
+        compacted_len = s_compact_count;
+        compacted = (compacted_len <= kCompactCapacity);
+      }
+    }
+
+    KeyT blk_min = Traits::kMaxKey;
+    KeyT blk_max = Traits::kMinKey;
+    BlockReduceMinMaxKey<KeyT>(thread_min, thread_max, Traits::kMaxKey, Traits::kMinKey,
+                               s_min_buf, s_max_buf, &blk_min, &blk_max);
+    if (blk_min == blk_max) {
+      const VAL_T ans = Traits::Decode(blk_min);
+      *out_has_nan = false;
+      *out_lo = ans;
+      *out_hi = ans;
+      return;
+    }
+    if (!need_two) {
+      if (rem_lo == 0U || rem_lo == active_count - 1U) {
+        const VAL_T ans = Traits::Decode((rem_lo == 0U) ? blk_min : blk_max);
+        *out_has_nan = false;
+        *out_lo = ans;
+        *out_hi = ans;
+        return;
+      }
+    } else if (active_count == 2U) {
+      *out_has_nan = false;
+      *out_lo = Traits::Decode(blk_min);
+      *out_hi = Traits::Decode(blk_max);
+      return;
+    }
+
+    // Reduce histogram banks into s_cdf[0..255] and compute inclusive prefix sum.
+    for (int b = static_cast<int>(threadIdx.x); b < kRadixBins; b += static_cast<int>(blockDim.x)) {
+      uint32_t sum = 0U;
+      #pragma unroll
+      for (int bk = 0; bk < kHistBanks; ++bk) {
+        sum += s_hist[bk][b];
+      }
+      s_cdf[b] = sum;
+    }
+    __syncthreads();
+    WarpScan256InPlace(s_cdf);
+    __syncthreads();
+
+    for (int b = static_cast<int>(threadIdx.x); b < kRadixBins; b += static_cast<int>(blockDim.x)) {
+      const uint32_t excl = (b == 0) ? 0U : s_cdf[b - 1];
+      const uint32_t incl = s_cdf[b];
+      if (excl <= rem_lo && rem_lo < incl) {
+        s_bucket_lo = b;
+      }
+      if (need_two && excl <= rem_lo + 1U && rem_lo + 1U < incl) {
+        s_bucket_hi = b;
+      }
+    }
+    __syncthreads();
+
+    const int b_lo = s_bucket_lo;
+    const int b_hi = need_two ? s_bucket_hi : b_lo;
+    const KeyT new_mask = prefix_mask | (static_cast<KeyT>(0xFFU) << shift);
+    const KeyT prefix_lo = prefix | (static_cast<KeyT>(static_cast<uint32_t>(b_lo)) << shift);
+
+    if (b_lo != b_hi) {
+      const KeyT prefix_hi = prefix | (static_cast<KeyT>(static_cast<uint32_t>(b_hi)) << shift);
+      if (pass == 0) {
+        *out_has_nan = false;
+        *out_lo = Traits::Decode(prefix_lo);
+        *out_hi = Traits::Decode(prefix_hi);
+        return;
+      }
+      // rem_lo is the maximum element in bucket b_lo; rem_lo + 1 is the minimum element in bucket b_hi.
+      KeyT t_max_lo = Traits::kMinKey;
+      KeyT t_min_hi = Traits::kMaxKey;
+      if (compacted) {
+        for (uint32_t i = static_cast<uint32_t>(threadIdx.x); i < compacted_len; i += static_cast<uint32_t>(blockDim.x)) {
+          const KeyT k = s_compact[i];
+          const KeyT masked = k & new_mask;
+          if (masked == prefix_lo && k > t_max_lo) {
+            t_max_lo = k;
+          }
+          if (masked == prefix_hi && k < t_min_hi) {
+            t_min_hi = k;
+          }
+        }
+      } else {
+        for (size_t i = static_cast<size_t>(threadIdx.x); i < n; i += stride) {
+          const KeyT k = Traits::Encode(values[i]);
+          const KeyT masked = k & new_mask;
+          if (masked == prefix_lo && k > t_max_lo) {
+            t_max_lo = k;
+          }
+          if (masked == prefix_hi && k < t_min_hi) {
+            t_min_hi = k;
+          }
+        }
+      }
+      KeyT blk_min_hi = Traits::kMaxKey;
+      KeyT blk_max_lo = Traits::kMinKey;
+      BlockReduceMinMaxKey<KeyT>(t_min_hi, t_max_lo, Traits::kMaxKey, Traits::kMinKey,
+                                 s_min_buf, s_max_buf, &blk_min_hi, &blk_max_lo);
+      *out_has_nan = false;
+      *out_lo = Traits::Decode(blk_max_lo);
+      *out_hi = Traits::Decode(blk_min_hi);
+      return;
+    }
+
+    const uint32_t excl_lo = (b_lo == 0) ? 0U : s_cdf[b_lo - 1];
+    const uint32_t count_lo = s_cdf[b_lo] - excl_lo;
+    prefix = prefix_lo;
+    prefix_mask = new_mask;
+    rem_lo -= excl_lo;
+    active_count = count_lo;
+
+    if (pass == 0) {
+      const VAL_T ans = Traits::Decode(prefix);
+      *out_has_nan = false;
+      *out_lo = ans;
+      *out_hi = ans;
+      return;
+    }
   }
-  SynchronizeCUDADevice(__FILE__, __LINE__);
-  PercentileGlobalKernel<VAL_T, INDEX_T, WEIGHT_T, WEIGHT_REDUCE_T, ASCENDING, USE_WEIGHT><<<1, GLOBAL_PREFIX_SUM_BLOCK_SIZE>>>(values, weights, indices, weights_prefix_sum, alpha, len, cuda_out_value);
-  SynchronizeCUDADevice(__FILE__, __LINE__);
 }
+
+template <typename KeyT>
+struct alignas(8) RadixGlobalState {
+  uint32_t hist[256];
+  uint32_t has_nan;     // non-zero triggers fallback to BitonicArgSortGlobal (NaN, non-finite pos, or mixed -0/+0)
+  uint32_t done;        // 0 = active, 2 = split needing min/max pass, 3 = final keys in prefix_lo/prefix_hi
+  uint32_t rem_lo;
+  uint32_t active_count;
+  uint32_t need_two;
+  uint32_t zero_mask;   // bit 0 = -0.0 seen, bit 1 = +0.0 seen (3 => mixed signed zeros -> fallback)
+  KeyT prefix;
+  KeyT prefix_mask;
+  KeyT prefix_lo;
+  KeyT prefix_hi;
+  KeyT min_key;
+  KeyT max_key;
+};
+
+template <typename VAL_T, typename INDEX_T, bool ASCENDING>
+__global__ void RadixGlobalInitKernel(RadixGlobalState<typename RadixKeyTraits<VAL_T>::KeyT>* state,
+                                      const double alpha,
+                                      const INDEX_T len) {
+  using Traits = RadixKeyTraits<VAL_T>;
+  state->hist[threadIdx.x] = 0U;
+  if (threadIdx.x == 0) {
+    const double float_pos = (1.0 - alpha) * static_cast<double>(len - 1);
+    if (!isfinite(float_pos)) {
+      state->has_nan = 1U;
+      state->done = 3U;
+      state->zero_mask = 0U;
+      return;
+    }
+    const INDEX_T pos = static_cast<INDEX_T>(float_pos) + 1;
+    bool need_two = false;
+    INDEX_T r_lo = 0;
+    if (pos < 1) {
+      r_lo = ASCENDING ? static_cast<INDEX_T>(0) : (len - 1);
+    } else if (pos >= len) {
+      r_lo = ASCENDING ? (len - 1) : static_cast<INDEX_T>(0);
+    } else {
+      need_two = true;
+      r_lo = ASCENDING ? (pos - 1) : (len - 1 - pos);
+    }
+    state->has_nan = 0U;
+    state->done = 0U;
+    state->rem_lo = static_cast<uint32_t>(r_lo);
+    state->active_count = static_cast<uint32_t>(len);
+    state->need_two = need_two ? 1U : 0U;
+    state->zero_mask = 0U;
+    state->prefix = 0;
+    state->prefix_mask = 0;
+    state->prefix_lo = 0;
+    state->prefix_hi = 0;
+    state->min_key = Traits::kMaxKey;
+    state->max_key = Traits::kMinKey;
+  }
+}
+
+template <typename VAL_T, typename INDEX_T>
+__global__ void RadixGlobalHistPassKernel(const VAL_T* values,
+                                          const INDEX_T len,
+                                          RadixGlobalState<typename RadixKeyTraits<VAL_T>::KeyT>* state,
+                                          const int pass) {
+  using Traits = RadixKeyTraits<VAL_T>;
+  using KeyT = typename Traits::KeyT;
+  const bool is_first_pass = (pass == Traits::kNumPasses - 1);
+  // On the first pass (pass == kNumPasses - 1), other blocks in this launch may set state->has_nan
+  // concurrently via atomicOr, so never read state->has_nan on the first pass (state->done is
+  // immutable during the first pass and already non-zero if InitKernel flagged non-finite float_pos).
+  if (state->done != 0U || (!is_first_pass && state->has_nan != 0U)) {
+    return;
+  }
+  __shared__ uint32_t s_hist[256];
+  __shared__ KeyT s_min_buf[32];
+  __shared__ KeyT s_max_buf[32];
+
+  s_hist[threadIdx.x] = 0U;
+  __syncthreads();
+
+  const KeyT prefix = state->prefix;
+  const KeyT prefix_mask = state->prefix_mask;
+  const int shift = pass * 8;
+  const size_t n = static_cast<size_t>(len);
+  const size_t stride = static_cast<size_t>(gridDim.x) * static_cast<size_t>(blockDim.x);
+  const size_t start = static_cast<size_t>(blockIdx.x) * static_cast<size_t>(blockDim.x) + static_cast<size_t>(threadIdx.x);
+
+  KeyT thread_min = Traits::kMaxKey;
+  KeyT thread_max = Traits::kMinKey;
+  int thread_has_nan = 0;
+  int thread_has_neg_zero = 0;
+  int thread_has_pos_zero = 0;
+
+  if (is_first_pass) {
+    for (size_t i = start; i < n; i += stride) {
+      const VAL_T v = values[i];
+      if (Traits::IsNaN(v)) {
+        thread_has_nan = 1;
+      } else {
+        const KeyT k = Traits::Encode(v);
+        if (k == Traits::kNegZeroKey) {
+          thread_has_neg_zero = 1;
+        } else if (k == Traits::kPosZeroKey) {
+          thread_has_pos_zero = 1;
+        }
+        if (k < thread_min) {
+          thread_min = k;
+        }
+        if (k > thread_max) {
+          thread_max = k;
+        }
+        const uint32_t bucket = static_cast<uint32_t>((k >> shift) & 0xFFU);
+        AccumulateHistogramBin(s_hist, bucket);
+      }
+    }
+    const int any_nan = __syncthreads_or(thread_has_nan);
+    const int any_neg_zero = __syncthreads_or(thread_has_neg_zero);
+    const int any_pos_zero = __syncthreads_or(thread_has_pos_zero);
+    if (any_nan) {
+      if (threadIdx.x == 0) {
+        atomicOr(&state->has_nan, 1U);
+      }
+      return;
+    }
+    if (threadIdx.x == 0) {
+      const uint32_t zmask = (any_neg_zero ? 1U : 0U) | (any_pos_zero ? 2U : 0U);
+      if (zmask != 0U) {
+        atomicOr(&state->zero_mask, zmask);
+      }
+    }
+  } else {
+    for (size_t i = start; i < n; i += stride) {
+      const KeyT k = Traits::Encode(values[i]);
+      if ((k & prefix_mask) == prefix) {
+        if (k < thread_min) {
+          thread_min = k;
+        }
+        if (k > thread_max) {
+          thread_max = k;
+        }
+        const uint32_t bucket = static_cast<uint32_t>((k >> shift) & 0xFFU);
+        AccumulateHistogramBin(s_hist, bucket);
+      }
+    }
+    __syncthreads();
+  }
+
+  const uint32_t count = s_hist[threadIdx.x];
+  if (count > 0U) {
+    atomicAdd(&state->hist[threadIdx.x], count);
+  }
+  KeyT blk_min = Traits::kMaxKey;
+  KeyT blk_max = Traits::kMinKey;
+  BlockReduceMinMaxKey<KeyT>(thread_min, thread_max, Traits::kMaxKey, Traits::kMinKey,
+                             s_min_buf, s_max_buf, &blk_min, &blk_max);
+  if (threadIdx.x == 0 && blk_min <= blk_max) {
+    AtomicMinKey(&state->min_key, blk_min);
+    AtomicMaxKey(&state->max_key, blk_max);
+  }
+}
+
+template <typename VAL_T>
+__global__ void RadixGlobalSelectBucketKernel(RadixGlobalState<typename RadixKeyTraits<VAL_T>::KeyT>* state,
+                                              const int pass) {
+  using Traits = RadixKeyTraits<VAL_T>;
+  using KeyT = typename Traits::KeyT;
+  if (state->done != 0U || state->has_nan != 0U) {
+    return;
+  }
+  if (state->zero_mask == 3U) {
+    if (threadIdx.x == 0) {
+      state->has_nan = 1U;
+      state->done = 3U;
+    }
+    return;
+  }
+  const KeyT min_key = state->min_key;
+  const KeyT max_key = state->max_key;
+  const uint32_t rem_lo = state->rem_lo;
+  const uint32_t active_count = state->active_count;
+  const bool need_two = (state->need_two != 0U);
+
+  if (min_key == max_key) {
+    if (threadIdx.x == 0) {
+      state->prefix_lo = min_key;
+      state->prefix_hi = min_key;
+      state->done = 3U;
+    }
+    return;
+  }
+  if (!need_two && (rem_lo == 0U || rem_lo == active_count - 1U)) {
+    if (threadIdx.x == 0) {
+      const KeyT ans = (rem_lo == 0U) ? min_key : max_key;
+      state->prefix_lo = ans;
+      state->prefix_hi = ans;
+      state->done = 3U;
+    }
+    return;
+  }
+  if (need_two && active_count == 2U) {
+    if (threadIdx.x == 0) {
+      state->prefix_lo = min_key;
+      state->prefix_hi = max_key;
+      state->done = 3U;
+    }
+    return;
+  }
+
+  __shared__ uint32_t s_cdf[256];
+  __shared__ int s_bucket_lo;
+  __shared__ int s_bucket_hi;
+
+  s_cdf[threadIdx.x] = state->hist[threadIdx.x];
+  state->hist[threadIdx.x] = 0U;
+  __syncthreads();
+
+  WarpScan256InPlace(s_cdf);
+  __syncthreads();
+
+  const int b = static_cast<int>(threadIdx.x);
+  const uint32_t excl = (b == 0) ? 0U : s_cdf[b - 1];
+  const uint32_t incl = s_cdf[b];
+  if (excl <= rem_lo && rem_lo < incl) {
+    s_bucket_lo = b;
+  }
+  if (need_two && excl <= rem_lo + 1U && rem_lo + 1U < incl) {
+    s_bucket_hi = b;
+  }
+  __syncthreads();
+
+  if (threadIdx.x == 0) {
+    const int b_lo = s_bucket_lo;
+    const int b_hi = need_two ? s_bucket_hi : b_lo;
+    const int shift = pass * 8;
+    const KeyT new_mask = state->prefix_mask | (static_cast<KeyT>(0xFFU) << shift);
+    const KeyT prefix_lo = state->prefix | (static_cast<KeyT>(static_cast<uint32_t>(b_lo)) << shift);
+
+    if (b_lo != b_hi) {
+      const KeyT prefix_hi = state->prefix | (static_cast<KeyT>(static_cast<uint32_t>(b_hi)) << shift);
+      state->prefix_lo = prefix_lo;
+      state->prefix_hi = prefix_hi;
+      if (pass == 0) {
+        state->done = 3U;
+      } else {
+        state->prefix_mask = new_mask;
+        state->min_key = Traits::kMaxKey;
+        state->max_key = Traits::kMinKey;
+        state->done = 2U;
+      }
+    } else {
+      const uint32_t excl_lo = (b_lo == 0) ? 0U : s_cdf[b_lo - 1];
+      const uint32_t count_lo = s_cdf[b_lo] - excl_lo;
+      state->prefix = prefix_lo;
+      state->prefix_mask = new_mask;
+      state->rem_lo = rem_lo - excl_lo;
+      state->active_count = count_lo;
+      if (pass == 0) {
+        state->prefix_lo = prefix_lo;
+        state->prefix_hi = prefix_lo;
+        state->done = 3U;
+      } else {
+        state->min_key = Traits::kMaxKey;
+        state->max_key = Traits::kMinKey;
+      }
+    }
+  }
+}
+
+template <typename VAL_T, typename INDEX_T>
+__global__ void RadixGlobalSplitMinMaxKernel(const VAL_T* values,
+                                             const INDEX_T len,
+                                             RadixGlobalState<typename RadixKeyTraits<VAL_T>::KeyT>* state) {
+  using Traits = RadixKeyTraits<VAL_T>;
+  using KeyT = typename Traits::KeyT;
+  if (state->done != 2U || state->has_nan != 0U) {
+    return;
+  }
+  __shared__ KeyT s_min_buf[32];
+  __shared__ KeyT s_max_buf[32];
+
+  const KeyT prefix_lo = state->prefix_lo;
+  const KeyT prefix_hi = state->prefix_hi;
+  const KeyT new_mask = state->prefix_mask;
+  const size_t n = static_cast<size_t>(len);
+  const size_t stride = static_cast<size_t>(gridDim.x) * static_cast<size_t>(blockDim.x);
+  const size_t start = static_cast<size_t>(blockIdx.x) * static_cast<size_t>(blockDim.x) + static_cast<size_t>(threadIdx.x);
+
+  KeyT t_max_lo = Traits::kMinKey;
+  KeyT t_min_hi = Traits::kMaxKey;
+  for (size_t i = start; i < n; i += stride) {
+    const KeyT k = Traits::Encode(values[i]);
+    const KeyT masked = k & new_mask;
+    if (masked == prefix_lo && k > t_max_lo) {
+      t_max_lo = k;
+    }
+    if (masked == prefix_hi && k < t_min_hi) {
+      t_min_hi = k;
+    }
+  }
+  KeyT blk_min_hi = Traits::kMaxKey;
+  KeyT blk_max_lo = Traits::kMinKey;
+  BlockReduceMinMaxKey<KeyT>(t_min_hi, t_max_lo, Traits::kMaxKey, Traits::kMinKey,
+                             s_min_buf, s_max_buf, &blk_min_hi, &blk_max_lo);
+  if (threadIdx.x == 0) {
+    if (blk_max_lo > Traits::kMinKey) {
+      AtomicMaxKey(&state->max_key, blk_max_lo);
+    }
+    if (blk_min_hi < Traits::kMaxKey) {
+      AtomicMinKey(&state->min_key, blk_min_hi);
+    }
+  }
+}
+
+template <typename VAL_T, typename INDEX_T, bool ASCENDING>
+__global__ void RadixGlobalFinalizeKernel(const RadixGlobalState<typename RadixKeyTraits<VAL_T>::KeyT>* state,
+                                          const double alpha,
+                                          const INDEX_T len,
+                                          VAL_T* out_value) {
+  using Traits = RadixKeyTraits<VAL_T>;
+  using KeyT = typename Traits::KeyT;
+  if (state->has_nan != 0U) {
+    return;
+  }
+  const KeyT key_lo = (state->done == 2U) ? state->max_key : state->prefix_lo;
+  const KeyT key_hi = (state->done == 2U) ? state->min_key : state->prefix_hi;
+  const VAL_T val_lo = Traits::Decode(key_lo);
+  if (state->need_two == 0U) {
+    *out_value = val_lo;
+    return;
+  }
+  const VAL_T val_hi = Traits::Decode(key_hi);
+  const double float_pos = (1.0 - alpha) * static_cast<double>(len - 1);
+  const INDEX_T pos = static_cast<INDEX_T>(float_pos) + 1;
+  const double bias = float_pos - static_cast<double>(pos - 1);
+  const VAL_T v1 = ASCENDING ? val_lo : val_hi;
+  const VAL_T v2 = ASCENDING ? val_hi : val_lo;
+  *out_value = static_cast<VAL_T>(v1 - (v1 - v2) * bias);
+}
+
+}  // namespace detail
 
 template <typename VAL_T, typename INDEX_T, typename WEIGHT_T, typename REDUCE_WEIGHT_T, bool ASCENDING, bool USE_WEIGHT>
 __device__ VAL_T PercentileDevice(const VAL_T* values,
@@ -770,10 +1672,37 @@ __device__ VAL_T PercentileDevice(const VAL_T* values,
   if (len <= 1) {
     return values[0];
   }
-  if (!USE_WEIGHT) {
-    BitonicArgSortDevice<VAL_T, INDEX_T, ASCENDING, BITONIC_SORT_NUM_ELEMENTS / 2, 10>(values, indices, len);
+  if constexpr (!USE_WEIGHT) {
     const double float_pos = (1.0 - alpha) * static_cast<double>(len - 1);
     const INDEX_T pos = static_cast<INDEX_T>(float_pos) + 1;
+    if constexpr (detail::RadixKeyTraits<VAL_T>::kSupported) {
+      if (isfinite(float_pos) && static_cast<uint64_t>(len) <= 0x7FFFFFFFULL) {
+        bool need_two = false;
+        INDEX_T r_lo = 0;
+        if (pos < 1) {
+          r_lo = ASCENDING ? static_cast<INDEX_T>(0) : (len - 1);
+        } else if (pos >= len) {
+          r_lo = ASCENDING ? (len - 1) : static_cast<INDEX_T>(0);
+        } else {
+          need_two = true;
+          r_lo = ASCENDING ? (pos - 1) : (len - 1 - pos);
+        }
+        bool has_nan = false;
+        VAL_T val_lo = static_cast<VAL_T>(0);
+        VAL_T val_hi = static_cast<VAL_T>(0);
+        detail::RadixSelectDevice<VAL_T, INDEX_T>(values, len, need_two, r_lo, &has_nan, &val_lo, &val_hi);
+        if (!has_nan) {
+          if (!need_two) {
+            return val_lo;
+          }
+          const double bias = float_pos - static_cast<double>(pos - 1);
+          const VAL_T v1 = ASCENDING ? val_lo : val_hi;
+          const VAL_T v2 = ASCENDING ? val_hi : val_lo;
+          return static_cast<VAL_T>(v1 - (v1 - v2) * bias);
+        }
+      }
+    }
+    BitonicArgSortDevice<VAL_T, INDEX_T, ASCENDING, BITONIC_SORT_NUM_ELEMENTS / 2, 10>(values, indices, len);
     if (pos < 1) {
       return values[indices[0]];
     } else if (pos >= len) {
@@ -818,6 +1747,113 @@ __device__ VAL_T PercentileDevice(const VAL_T* values,
     }
     return v1;
   }
+}
+
+namespace detail {
+
+template <typename VAL_T, typename INDEX_T, bool ASCENDING>
+__global__ void PercentileSingleBlockRadixKernel(const VAL_T* values,
+                                                 const double alpha,
+                                                 const INDEX_T len,
+                                                 VAL_T* out_value,
+                                                 INDEX_T* fallback_flag) {
+  const double float_pos = (1.0 - alpha) * static_cast<double>(len - 1);
+  if (!isfinite(float_pos)) {
+    if (threadIdx.x == 0) {
+      *fallback_flag = static_cast<INDEX_T>(1);
+    }
+    return;
+  }
+  const INDEX_T pos = static_cast<INDEX_T>(float_pos) + 1;
+  bool need_two = false;
+  INDEX_T r_lo = 0;
+  if (pos < 1) {
+    r_lo = ASCENDING ? static_cast<INDEX_T>(0) : (len - 1);
+  } else if (pos >= len) {
+    r_lo = ASCENDING ? (len - 1) : static_cast<INDEX_T>(0);
+  } else {
+    need_two = true;
+    r_lo = ASCENDING ? (pos - 1) : (len - 1 - pos);
+  }
+  bool needs_fallback = false;
+  VAL_T val_lo = static_cast<VAL_T>(0);
+  VAL_T val_hi = static_cast<VAL_T>(0);
+  RadixSelectDevice<VAL_T, INDEX_T>(values, len, need_two, r_lo, &needs_fallback, &val_lo, &val_hi);
+  if (threadIdx.x == 0) {
+    *fallback_flag = needs_fallback ? static_cast<INDEX_T>(1) : static_cast<INDEX_T>(0);
+    if (!needs_fallback) {
+      if (!need_two) {
+        *out_value = val_lo;
+      } else {
+        const double bias = float_pos - static_cast<double>(pos - 1);
+        const VAL_T v1 = ASCENDING ? val_lo : val_hi;
+        const VAL_T v2 = ASCENDING ? val_hi : val_lo;
+        *out_value = static_cast<VAL_T>(v1 - (v1 - v2) * bias);
+      }
+    }
+  }
+}
+
+}  // namespace detail
+
+template <typename VAL_T, typename INDEX_T, typename WEIGHT_T, typename WEIGHT_REDUCE_T, bool ASCENDING, bool USE_WEIGHT>
+void PercentileGlobal(const VAL_T* values,
+                      const WEIGHT_T* weights,
+                      INDEX_T* indices,
+                      WEIGHT_REDUCE_T* weights_prefix_sum,
+                      WEIGHT_REDUCE_T* weights_prefix_sum_buffer,
+                      const double alpha,
+                      const INDEX_T len,
+                      VAL_T* cuda_out_value) {
+  if (len <= 1) {
+    CopyFromCUDADeviceToCUDADevice<VAL_T>(cuda_out_value, values, 1, __FILE__, __LINE__);
+    return;
+  }
+  if constexpr (!USE_WEIGHT && detail::RadixKeyTraits<VAL_T>::kSupported) {
+    using Traits = detail::RadixKeyTraits<VAL_T>;
+    using KeyT = typename Traits::KeyT;
+    using StateT = detail::RadixGlobalState<KeyT>;
+    constexpr INDEX_T kSingleBlockLimit = 4096;
+    if (len <= kSingleBlockLimit && indices != nullptr) {
+      detail::PercentileSingleBlockRadixKernel<VAL_T, INDEX_T, ASCENDING><<<1, BITONIC_SORT_NUM_ELEMENTS / 2>>>(
+        values, alpha, len, cuda_out_value, indices);
+      INDEX_T host_fallback = 0;
+      CopyFromCUDADeviceToHost<INDEX_T>(&host_fallback, indices, 1, __FILE__, __LINE__);
+      if (host_fallback == 0) {
+        return;
+      }
+      // NaN, non-finite float_pos, or mixed -0/+0: fall back to BitonicArgSortGlobal + PercentileGlobalKernel.
+    } else if (indices != nullptr &&
+               static_cast<uint64_t>(len) <= 0x7FFFFFFFULL &&
+               static_cast<size_t>(len) * sizeof(INDEX_T) >= sizeof(StateT) + alignof(StateT)) {
+      const uintptr_t raw_addr = reinterpret_cast<uintptr_t>(indices);
+      const uintptr_t aligned_addr = (raw_addr + alignof(StateT) - 1) & ~(alignof(StateT) - 1);
+      StateT* state = reinterpret_cast<StateT*>(aligned_addr);
+      constexpr int kBlockSize = 256;
+      const int num_blocks = std::min(CUDABlockCount(static_cast<int64_t>(len), kBlockSize), 512);
+      detail::RadixGlobalInitKernel<VAL_T, INDEX_T, ASCENDING><<<1, 256>>>(state, alpha, len);
+      for (int pass = Traits::kNumPasses - 1; pass >= 0; --pass) {
+        detail::RadixGlobalHistPassKernel<VAL_T, INDEX_T><<<num_blocks, kBlockSize>>>(values, len, state, pass);
+        detail::RadixGlobalSelectBucketKernel<VAL_T><<<1, 256>>>(state, pass);
+      }
+      detail::RadixGlobalSplitMinMaxKernel<VAL_T, INDEX_T><<<num_blocks, kBlockSize>>>(values, len, state);
+      detail::RadixGlobalFinalizeKernel<VAL_T, INDEX_T, ASCENDING><<<1, 1>>>(state, alpha, len, cuda_out_value);
+      uint32_t host_has_nan = 0U;
+      CopyFromCUDADeviceToHost<uint32_t>(&host_has_nan, &state->has_nan, 1, __FILE__, __LINE__);
+      if (host_has_nan == 0U) {
+        return;
+      }
+      // NaN, non-finite float_pos, or mixed -0/+0: fall back to BitonicArgSortGlobal + PercentileGlobalKernel.
+    }
+  }
+  BitonicArgSortGlobal<VAL_T, INDEX_T, ASCENDING>(values, indices, len);
+  SynchronizeCUDADevice(__FILE__, __LINE__);
+  if (USE_WEIGHT) {
+    GlobalInclusiveArgPrefixSum<WEIGHT_T, WEIGHT_REDUCE_T, INDEX_T>(indices, weights, weights_prefix_sum, weights_prefix_sum_buffer, static_cast<size_t>(len));
+  }
+  SynchronizeCUDADevice(__FILE__, __LINE__);
+  PercentileGlobalKernel<VAL_T, INDEX_T, WEIGHT_T, WEIGHT_REDUCE_T, ASCENDING, USE_WEIGHT><<<1, GLOBAL_PREFIX_SUM_BLOCK_SIZE>>>(values, weights, indices, weights_prefix_sum, alpha, len, cuda_out_value);
+  SynchronizeCUDADevice(__FILE__, __LINE__);
 }
 
 }  // namespace Falcata
