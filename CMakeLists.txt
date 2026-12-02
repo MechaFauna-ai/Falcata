@@ -900,7 +900,7 @@ set(
       src/treelearner/cuda/cuda_histogram_constructor.cpp
       src/treelearner/cuda/cuda_leaf_splits.cpp
       src/treelearner/cuda/cuda_single_gpu_tree_learner.cpp
-      src/treelearner/cuda/cuda_best_split_finder.cu
+      src/treelearner/cuda/cuda_best_split_finder_warp_fp64.cu
       src/treelearner/cuda/cuda_best_split_finder_leaf_no_rand_no_l1_no_smoothing.cu
       src/treelearner/cuda/cuda_best_split_finder_leaf_no_rand_no_l1_smoothing.cu
       src/treelearner/cuda/cuda_best_split_finder_leaf_no_rand_l1_no_smoothing.cu
@@ -920,6 +920,9 @@ set(
       src/treelearner/cuda/cuda_histogram_constructor_bin8_quant.cu
       src/treelearner/cuda/cuda_histogram_constructor_bin16.cu
       src/treelearner/cuda/cuda_histogram_constructor_bin32.cu
+      src/treelearner/cuda/cuda_best_split_finder.cu
+      src/treelearner/cuda/cuda_best_split_finder_warp_fp32.cu
+      src/treelearner/cuda/cuda_best_split_finder_vector.cu
       src/treelearner/cuda/cuda_device_levels.cu
       src/treelearner/cuda/cuda_selective_r3.cu
       src/treelearner/cuda/cuda_leaf_splits.cu
