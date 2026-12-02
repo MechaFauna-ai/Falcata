@@ -700,6 +700,9 @@ __global__ void CalcLinearGramFinalKernel(
   const int leaf = static_cast<int>(blockIdx.y);
   const int* meta = leaf_meta + LINEAR_GRAM_META * leaf;
   const int num_entries = meta[2];
+  if (num_entries <= 0) {
+    return;
+  }
   const int64_t poff = static_cast<int64_t>(meta[3]);
   const int first_chunk = meta[6];
   const int num_chunks = meta[7];
@@ -824,20 +827,86 @@ void CUDASingleGPUTreeLearner::LaunchCalcLinearGramKernel(
       CHECK_EQ(total, static_cast<int64_t>(root_rows));
     }
   }
-  // per-leaf meta + chunk table (see CalcLinearGramChunkKernel)
+  for (int leaf = 0; leaf < num_leaves; ++leaf) {
+    const int m = leaf_num_feat[leaf] + 1;
+    const int entries = m + m * (m + 1) / 2;
+    (*gram_offset)[leaf + 1] = (*gram_offset)[leaf] + entries;
+  }
+  const int total_gram = (*gram_offset)[num_leaves];
+  // grow-only device scratch, sized before any launch of the tree
+  auto reserve = [](auto* vec, size_t n) {
+    if (vec->Size() < n) {
+      vec->ResizeDiscard(n);
+    }
+  };
+  reserve(&cuda_linear_feat_col_, std::max<size_t>(leaf_feat_col.size(), 1));
+  reserve(&cuda_linear_gram_, std::max<size_t>(static_cast<size_t>(total_gram), 1));
+  reserve(&cuda_linear_nonzero_, std::max<size_t>(static_cast<size_t>(num_leaves), 1));
+  if (!leaf_feat_col.empty()) {
+    CopyFromHostToCUDADevice<int>(cuda_linear_feat_col_.RawData(), leaf_feat_col.data(), leaf_feat_col.size(),
+                                  __FILE__, __LINE__);
+  }
+
+  // Dispatch eligible wide leaves to Ozaki II 53-bit INT8 Tensor Cores (sm_80+, zero external deps).
+  // Any leaf with non-finite x/g/h falls back cleanly to CalcLinearGramChunkKernel below.
+  const int ozaki2_mode = CUDALinearGramOzaki2Mode();
+  const bool ozaki2_ok = (ozaki2_mode != 0) && CUDALinearGramOzaki2Supported(gpu_device_id_);
+  const bool const_hess_hint = (windows == nullptr) && (share_state_ != nullptr) &&
+                               share_state_->is_constant_hessian &&
+                               (train_data_->metadata().weights() == nullptr) &&
+                               (vec_num_targets_ <= 1);
+  std::vector<uint8_t> leaf_handled_by_ozaki(num_leaves, 0);
+  if (ozaki2_ok) {
+    for (int leaf = 0; leaf < num_leaves; ++leaf) {
+      const int nf = leaf_num_feat[leaf];
+      if (!CUDALinearGramOzaki2Eligible(nf, leaf_num[leaf], ozaki2_mode)) {
+        continue;
+      }
+      if (!cuda_linear_ozaki2_ws_) {
+        cuda_linear_ozaki2_ws_.reset(new CUDALinearGramOzaki2Workspace());
+      }
+      bool leaf_has_nan = false;
+      const int foff = leaf_feat_offset[leaf];
+      for (int f = 0; f < nf; ++f) {
+        const int col = leaf_feat_col[foff + f];
+        if (col < 0 || static_cast<size_t>(col) >= linear_col_contains_nan_.size() ||
+            linear_col_contains_nan_[col] != 0) {
+          leaf_has_nan = true;
+          break;
+        }
+      }
+      if (LaunchCalcLinearGramOzaki2Leaf(
+              gpu_device_id_, nf, leaf_num[leaf], leaf_has_nan, const_hess_hint,
+              cuda_indices + leaf_start[leaf], cuda_raw_data_.RawData(), num_data_,
+              gradients, hessians, cuda_linear_feat_col_.RawData() + foff,
+              cuda_linear_gram_.RawData() + (*gram_offset)[leaf],
+              cuda_linear_nonzero_.RawData() + leaf,
+              cuda_linear_ozaki2_ws_.get())) {
+        leaf_handled_by_ozaki[leaf] = 1;
+      }
+    }
+  }
+
+  // per-leaf meta + chunk table for remaining leaves (see CalcLinearGramChunkKernel)
   std::vector<int> meta(static_cast<size_t>(LINEAR_GRAM_META) * num_leaves, 0);
   std::vector<int> chunks;
   int64_t partial_size = 0;
   int max_entries = 0;
   int max_row_stride = 1;
+  int num_fp64_leaves = 0;
   for (int leaf = 0; leaf < num_leaves; ++leaf) {
+    int* lm = meta.data() + static_cast<size_t>(LINEAR_GRAM_META) * leaf;
+    if (leaf_handled_by_ozaki[leaf] != 0) {
+      lm[2] = -1;  // sentinel: CalcLinearGramFinalKernel skips this leaf
+      continue;
+    }
+    ++num_fp64_leaves;
     const int nf = leaf_num_feat[leaf];
     const int m = nf + 1;
     const int entries = m + m * (m + 1) / 2;
     // wide leaves take proportionally longer chunks: the partial buffer stays about 4 bytes per row
     const int chunk_rows = LINEAR_GRAM_CHUNK * std::max(1, (entries + LINEAR_GRAM_WIDE - 1) / LINEAR_GRAM_WIDE);
     const int num_chunks = static_cast<int>((static_cast<int64_t>(leaf_num[leaf]) + chunk_rows - 1) / chunk_rows);
-    int* lm = meta.data() + static_cast<size_t>(LINEAR_GRAM_META) * leaf;
     lm[0] = nf;
     lm[1] = leaf_feat_offset[leaf];
     lm[2] = entries;
@@ -854,43 +923,28 @@ void CUDASingleGPUTreeLearner::LaunchCalcLinearGramKernel(
     }
     partial_size += static_cast<int64_t>(num_chunks) * entries;
     CHECK_LT(partial_size, static_cast<int64_t>(INT32_MAX));
-    (*gram_offset)[leaf + 1] = (*gram_offset)[leaf] + entries;
     max_entries = std::max(max_entries, entries);
     max_row_stride = std::max(max_row_stride, m | 1);
   }
-  const int total_gram = (*gram_offset)[num_leaves];
   const int num_chunk_blocks = static_cast<int>(chunks.size() / 2);
-  // grow-only device scratch, sized before any launch of the tree
-  auto reserve = [](auto* vec, size_t n) {
-    if (vec->Size() < n) {
-      vec->ResizeDiscard(n);
+  if (num_fp64_leaves > 0) {
+    reserve(&cuda_linear_meta_, meta.size());
+    reserve(&cuda_linear_chunks_, std::max<size_t>(chunks.size(), 2));
+    reserve(&cuda_linear_partial_, std::max<size_t>(static_cast<size_t>(partial_size), 1));
+    reserve(&cuda_linear_chunk_count_, std::max<size_t>(static_cast<size_t>(num_chunk_blocks), 1));
+    CopyFromHostToCUDADevice<int>(cuda_linear_meta_.RawData(), meta.data(), meta.size(), __FILE__, __LINE__);
+    if (num_chunk_blocks > 0) {
+      CopyFromHostToCUDADevice<int>(cuda_linear_chunks_.RawData(), chunks.data(), chunks.size(), __FILE__, __LINE__);
+      // staging sized for a full batch of the widest leaf, capped so the block fits the default 48 KB
+      const int fixed_bytes = LINEAR_GRAM_BLOCK * static_cast<int>(sizeof(double)) + 32 * static_cast<int>(sizeof(int));
+      const int stage_bytes = std::min(48 * 1024 - fixed_bytes,
+        LINEAR_GRAM_BLOCK * (static_cast<int>(sizeof(float)) * max_row_stride + 4 * static_cast<int>(sizeof(int))));
+      CHECK_GE(stage_bytes, static_cast<int>(sizeof(float)) * max_row_stride + 4 * static_cast<int>(sizeof(int)));
+      CalcLinearGramChunkKernel<<<num_chunk_blocks, LINEAR_GRAM_BLOCK, fixed_bytes + stage_bytes>>>(
+        cuda_linear_meta_.RawData(), cuda_linear_chunks_.RawData(), cuda_indices,
+        cuda_raw_data_.RawData(), num_data_, gradients, hessians, cuda_linear_feat_col_.RawData(), stage_bytes,
+        cuda_linear_partial_.RawData(), cuda_linear_chunk_count_.RawData());
     }
-  };
-  reserve(&cuda_linear_meta_, meta.size());
-  reserve(&cuda_linear_feat_col_, std::max<size_t>(leaf_feat_col.size(), 1));
-  reserve(&cuda_linear_chunks_, std::max<size_t>(chunks.size(), 2));
-  reserve(&cuda_linear_partial_, std::max<size_t>(static_cast<size_t>(partial_size), 1));
-  reserve(&cuda_linear_chunk_count_, std::max<size_t>(static_cast<size_t>(num_chunk_blocks), 1));
-  reserve(&cuda_linear_gram_, std::max<size_t>(static_cast<size_t>(total_gram), 1));
-  reserve(&cuda_linear_nonzero_, std::max<size_t>(static_cast<size_t>(num_leaves), 1));
-  CopyFromHostToCUDADevice<int>(cuda_linear_meta_.RawData(), meta.data(), meta.size(), __FILE__, __LINE__);
-  if (!leaf_feat_col.empty()) {
-    CopyFromHostToCUDADevice<int>(cuda_linear_feat_col_.RawData(), leaf_feat_col.data(), leaf_feat_col.size(),
-                                  __FILE__, __LINE__);
-  }
-  if (num_chunk_blocks > 0) {
-    CopyFromHostToCUDADevice<int>(cuda_linear_chunks_.RawData(), chunks.data(), chunks.size(), __FILE__, __LINE__);
-    // staging sized for a full batch of the widest leaf, capped so the block fits the default 48 KB
-    const int fixed_bytes = LINEAR_GRAM_BLOCK * static_cast<int>(sizeof(double)) + 32 * static_cast<int>(sizeof(int));
-    const int stage_bytes = std::min(48 * 1024 - fixed_bytes,
-      LINEAR_GRAM_BLOCK * (static_cast<int>(sizeof(float)) * max_row_stride + 4 * static_cast<int>(sizeof(int))));
-    CHECK_GE(stage_bytes, static_cast<int>(sizeof(float)) * max_row_stride + 4 * static_cast<int>(sizeof(int)));
-    CalcLinearGramChunkKernel<<<num_chunk_blocks, LINEAR_GRAM_BLOCK, fixed_bytes + stage_bytes>>>(
-      cuda_linear_meta_.RawData(), cuda_linear_chunks_.RawData(), cuda_indices,
-      cuda_raw_data_.RawData(), num_data_, gradients, hessians, cuda_linear_feat_col_.RawData(), stage_bytes,
-      cuda_linear_partial_.RawData(), cuda_linear_chunk_count_.RawData());
-  }
-  if (num_leaves > 0) {
     const dim3 grid((std::max(max_entries, 1) + LINEAR_GRAM_BLOCK - 1) / LINEAR_GRAM_BLOCK, num_leaves);
     CalcLinearGramFinalKernel<<<grid, LINEAR_GRAM_BLOCK>>>(
       cuda_linear_meta_.RawData(), cuda_linear_partial_.RawData(), cuda_linear_chunk_count_.RawData(),

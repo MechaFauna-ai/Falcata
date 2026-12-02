@@ -923,6 +923,7 @@ set(
       src/treelearner/cuda/cuda_device_levels.cu
       src/treelearner/cuda/cuda_selective_r3.cu
       src/treelearner/cuda/cuda_leaf_splits.cu
+      src/treelearner/cuda/cuda_linear_gram_ozaki2.cu
       src/treelearner/cuda/cuda_single_gpu_tree_learner.cu
       src/io/cuda/cuda_column_data.cu
       src/io/cuda/cuda_dense_binner.cu
@@ -1345,6 +1346,7 @@ if(BUILD_CPP_TEST)
         tests/cpp_tests/test_cuda_interleave_grad_hess.cpp
         tests/cpp_tests/test_cuda_split_packed_read8_cost.cpp
         tests/cpp_tests/test_cuda_bagging_parity.cpp
+        tests/cpp_tests/test_cuda_linear_gram_ozaki2.cu
     )
     set_target_properties(
       testfalcata

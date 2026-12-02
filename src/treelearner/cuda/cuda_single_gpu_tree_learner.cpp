@@ -8570,13 +8570,16 @@ void CUDASingleGPUTreeLearner::InitLinearTreeCUDA(const Dataset* train_data) {
   CHECK_EQ(col, num_numeric_features_);
   // features whose raw values hold a NaN (CPU LinearTreeLearner::InitLinear's contains_nan_)
   linear_contains_nan_.assign(num_features, 0);
+  linear_col_contains_nan_.assign(num_numeric_features_, 0);
 #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static)
   for (int feat = 0; feat < num_features; ++feat) {
-    if (inner_feature_to_numeric_col_[feat] >= 0) {
+    const int num_col = inner_feature_to_numeric_col_[feat];
+    if (num_col >= 0) {
       const float* values = train_data->raw_index(feat);
       for (data_size_t i = 0; i < train_data->num_data(); ++i) {
         if (std::isnan(values[i])) {
           linear_contains_nan_[feat] = 1;
+          linear_col_contains_nan_[num_col] = 1;
           break;
         }
       }
