@@ -367,19 +367,23 @@ inline void ParseDoubleArrayImpl(const std::string& str, char delimiter, std::ve
     if (p >= str_end || *p == '\0') {
       break;
     }
-    // Single-pass parse via std::from_chars for normal decimal tokens; leading zeros ("01"), trailing dot ("1."),
-    // inf/nan, leading '+' or '.', hex floats, out-of-range values, and malformed tokens fall through to
-    // __StringToTHelper (matching master's fast_double_parser -> strtod fallback boundary).
+    // Single-pass parse via std::from_chars for RFC 7159 decimal tokens; leading zeros ("01"), dots without a
+    // following digit ("1.", "1.e2"), inf/nan, leading '+' or '.', hex floats, out-of-range values, and malformed
+    // tokens fall through to __StringToTHelper (matching master's fast_double_parser -> strtod fallback boundary).
     const char* const num_start = (*p == '-') ? (p + 1) : p;
     if (safe_delim && num_start < str_end && IsDigit(*num_start) &&
         !(*num_start == '0' && num_start + 1 < str_end && IsDigit(num_start[1]))) {
       double tmp = 0.0;
       const std::from_chars_result res = std::from_chars(p, str_end, tmp);
-      if (res.ec == std::errc() && res.ptr > p && res.ptr[-1] != '.' &&
+      if (res.ec == std::errc() && res.ptr > p &&
           (res.ptr == str_end || *res.ptr == delimiter || *res.ptr == '\0')) {
-        ret->push_back(tmp);
-        p = res.ptr;
-        continue;
+        const char* const dot = static_cast<const char*>(
+            std::memchr(num_start, '.', static_cast<size_t>(res.ptr - num_start)));
+        if (dot == nullptr || (dot + 1 < res.ptr && IsDigit(dot[1]))) {
+          ret->push_back(tmp);
+          p = res.ptr;
+          continue;
+        }
       }
     }
     const char* const tok_start = p;

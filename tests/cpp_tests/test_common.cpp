@@ -600,8 +600,8 @@ TEST(CommonStringToArray, RejectsTokensThatAreNotNumbers) {
   EXPECT_THROW(StringToArray<double>("1,  ", ','), std::exception);
   EXPECT_EQ(StringToArray<double>("4.9406564584124654e-324 0.25", 2), (std::vector<double>{4.9406564584124654e-324, 0.25}));
   // Fast-path + fallback edge cases for CommonC::StringToDoubleArray
-  EXPECT_EQ(Falcata::CommonC::StringToDoubleArray("0 -0 00 01.5 1. .5 +2.5 0x1p3 1e-400 -1e-400", 10),
-            (std::vector<double>{0.0, -0.0, 0.0, 1.5, 1.0, 0.5, 2.5, 0.0, 0.0, -0.0}));
+  EXPECT_EQ(Falcata::CommonC::StringToDoubleArray("0 -0 00 01.5 1. 1.e2 -1.E+2 .5 +2.5 0x1p3 1e-400 -1e-400", 12),
+            (std::vector<double>{0.0, -0.0, 0.0, 1.5, 1.0, 100.0, -100.0, 0.5, 2.5, 0.0, 0.0, -0.0}));
   const std::vector<double> signed_zeros = Falcata::CommonC::StringToDoubleArray("-0 -1e-400", 2);
   EXPECT_TRUE(std::signbit(signed_zeros[0]));
   EXPECT_TRUE(std::signbit(signed_zeros[1]));
