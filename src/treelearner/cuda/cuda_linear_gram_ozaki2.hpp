@@ -23,6 +23,7 @@ namespace Falcata {
  */
 struct CUDALinearGramOzaki2Workspace {
   bool crt_initialized = false;
+  bool oom_disabled = false;
   int crt_device_id = -1;
   CUDAVector<uint8_t> crt_tables;     // 3 * sizeof(DeviceOzaki2CrtParams) for s in {16, 17, 18}
   CUDAVector<uint8_t> row_valid;      // [N] complete-row mask when leaf_has_nan
@@ -65,8 +66,9 @@ bool CUDALinearGramOzaki2Eligible(int nf, data_size_t leaf_num, int mode);
  *        (arXiv:2609.37693).
  *
  * Returns true on success. Returns false (leaving the caller to fall back to CalcLinearGramChunkKernel)
- * if any complete row contains non-finite x/g/h, if any column's intra-column dynamic range exceeds the
- * lossless/high-precision Ozaki II exponent span, or if workspace allocation fails under VRAM pressure.
+ * if any complete row contains non-finite x/g/h, if any column's intra-column exponent span exceeds 29 bits
+ * (preserving 100% exact float32 precision on A and >= 24-bit precision on every active entry of B),
+ * or if workspace allocation fails under VRAM pressure.
  */
 bool LaunchCalcLinearGramOzaki2Leaf(
     int device_id,

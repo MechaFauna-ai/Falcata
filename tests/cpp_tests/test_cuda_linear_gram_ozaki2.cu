@@ -228,18 +228,36 @@ TEST(CUDALinearGramOzaki2, DynamicRangeGuardAndZeroHessianOutlierIsolation) {
     EXPECT_DOUBLE_EQ(got_gram[0], 3.0);  // X^T g[0] == 3.0
   }
 
-  // Case 2: Active intra-column span exceeds kMaxExpSpanA (x = 2^40, h = 1 alongside x = 1, h = 1 in col 0)
-  // -> must detect span > 28 and return false to trigger native FP64 fallback instead of silently truncating!
+  // Case 2: Active intra-column span exceeds kMaxExpSpanA (29) -> must return false for FP64 fallback.
   {
     std::vector<float> raw(static_cast<size_t>(nf) * n, 0.0f);
     std::vector<score_t> g(n, static_cast<score_t>(1.0f));
     std::vector<score_t> h(n, static_cast<score_t>(1.0f));
-    raw[0] = std::ldexp(1.0f, 40);
+    raw[0] = std::ldexp(1.0f, 32);
     raw[1] = 1.0f;
 
     std::vector<double> got_gram;
     int got_nz = -1;
     EXPECT_FALSE(RunOzaki2Case(nf, n, false, false, indices, raw, n, g, h, cols, &ws, &got_gram, &got_nz));
+  }
+
+  // Case 3: Accepted 29-bit hessian span preserves full float32 (2^-23) precision on feature-intercept entry.
+  {
+    std::vector<float> raw(static_cast<size_t>(nf) * n, 0.0f);
+    std::vector<score_t> g(n, static_cast<score_t>(0.0f));
+    std::vector<score_t> h(n, static_cast<score_t>(0.0f));
+    h[0] = static_cast<score_t>(1.0f);
+    raw[0] = 0.0f;
+    h[1] = static_cast<score_t>(std::ldexp(1.0f + std::ldexp(1.0f, -23), -29));
+    raw[1] = 1.0f;
+
+    std::vector<double> ref_gram, got_gram;
+    int ref_nz = -1, got_nz = -1;
+    ComputeCpuReference(nf, n, indices, raw, n, g, h, cols, &ref_gram, &ref_nz);
+    ASSERT_TRUE(RunOzaki2Case(nf, n, false, false, indices, raw, n, g, h, cols, &ws, &got_gram, &got_nz));
+    const int m = nf + 1;
+    const int off_diag = m + (m - 1);  // (0, m-1) = feature 0 x intercept
+    EXPECT_DOUBLE_EQ(got_gram[off_diag], ref_gram[off_diag]);
   }
 }
 

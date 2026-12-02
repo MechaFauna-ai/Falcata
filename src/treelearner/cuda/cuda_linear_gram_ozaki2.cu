@@ -41,12 +41,11 @@ constexpr uint32_t kModuli[kMaxModuli] = {
 constexpr int kExpMaxUnset = INT_MIN;
 constexpr int kExpMinUnset = INT_MAX;
 // Intra-column dynamic range limits (arXiv:2609.37693 Section VIII-E guard):
-//   Keeping span <= 36 bits (~6.9e10 dynamic range within a single active column) preserves >= 17 bits
-//   even on the smallest nonzero tail entry (preventing silent erasure on extreme heavy-tailed columns
-//   or tiny logistic hessians), while never spuriously triggering on 1M-row normal/uniform ML columns.
-// Any column exceeding these spans cleanly falls back to native FP64 CalcLinearGramChunkKernel.
-constexpr int kMaxExpSpanA = 36;
-constexpr int kMaxExpSpanB = 36;
+//   Keeping span <= 29 bits (~5.4e8 dynamic range within a single active column) preserves 100% of all
+//   24 float32 mantissa bits in A (53 - 24 = 29, lossless) and >= 24 bits (full float32 precision) on
+//   every active nonzero entry in B = x * h. Any column exceeding 29 bits cleanly falls back to FP64.
+constexpr int kMaxExpSpanA = 29;
+constexpr int kMaxExpSpanB = 29;
 
 constexpr int kPtxTileM = 64;
 constexpr int kPtxTileN = 64;
@@ -827,10 +826,12 @@ bool TryReserveDiscard(CUDAVector<T>* vec, const size_t n) {
 }
 
 void ReleaseLargeScratchOnOom(CUDALinearGramOzaki2Workspace* ws) {
+  ws->oom_disabled = true;
   ws->a_res.Clear();
   ws->b_res.Clear();
   ws->chunk_res.Clear();
   ws->running_res.Clear();
+  ws->row_valid.Clear();
 }
 
 bool EnsureCrtTablesInitialized(const int device_id, CUDALinearGramOzaki2Workspace* ws) {
@@ -899,8 +900,13 @@ bool CUDALinearGramOzaki2Supported(const int device_id) {
     // Also verify the loaded device-code image actually compiled with __CUDA_ARCH__ >= 800
     // (guards against an sm_75-only PTX build JIT-loaded onto an sm_80+ GPU).
     cudaFuncAttributes attr{};
-    ok = (cudaFuncGetAttributes(&attr, PtxInt8UpperTriGemmKernel<false>) == cudaSuccess) &&
-         (attr.ptxVersion >= 80);
+    const cudaError_t err = cudaFuncGetAttributes(&attr, PtxInt8UpperTriGemmKernel<false>);
+    if (err != cudaSuccess) {
+      cudaGetLastError();  // clear sticky error so subsequent CUDASUCCESS_OR_FATAL calls stay clean
+      ok = false;
+    } else {
+      ok = (attr.ptxVersion >= 80);
+    }
   }
   if (dev >= 0 && dev < kMaxCachedDevices) {
     supported[dev].store(ok ? 2 : 1, std::memory_order_relaxed);
@@ -951,10 +957,11 @@ bool LaunchCalcLinearGramOzaki2Leaf(
     double* cuda_gram_out,
     int* cuda_nonzero_out,
     CUDALinearGramOzaki2Workspace* ws) {
-  if (leaf_num <= 0 || nf <= 0) {
+  if (leaf_num <= 0 || nf <= 0 || ws->oom_disabled) {
     return false;
   }
   if (!EnsureCrtTablesInitialized(device_id, ws)) {
+    ReleaseLargeScratchOnOom(ws);
     return false;
   }
 
@@ -975,6 +982,7 @@ bool LaunchCalcLinearGramOzaki2Leaf(
   // Step 0: Complete-row mask if any feature on this leaf can contain NaN.
   if (leaf_has_nan) {
     if (!TryReserveDiscard(&ws->row_valid, static_cast<size_t>(leaf_num))) {
+      ReleaseLargeScratchOnOom(ws);
       return false;
     }
     CUDASUCCESS_OR_FATAL(cudaMemsetAsync(cuda_nonzero_out, 0, sizeof(int)));
@@ -997,6 +1005,7 @@ bool LaunchCalcLinearGramOzaki2Leaf(
       !TryReserveDiscard(&ws->xtg_partial, static_cast<size_t>(row_blks) * m) ||
       !TryReserveDiscard(&ws->flags, 3) ||
       !TryReserveDiscard(&ws->const_h0, 1)) {
+    ReleaseLargeScratchOnOom(ws);
     return false;
   }
 
@@ -1132,7 +1141,8 @@ bool LaunchCalcLinearGramOzaki2Leaf(
     int slab_k_chunk_len = (slab_pad + desired_k_chunks - 1) / desired_k_chunks;
     slab_k_chunk_len = ((slab_k_chunk_len + 63) / 64) * 64;
     slab_k_chunk_len = std::max(slab_k_chunk_len, 256);
-    const int slab_num_k_chunks = std::min((slab_pad + slab_k_chunk_len - 1) / slab_k_chunk_len, max_num_k_chunks);
+    const int slab_num_k_chunks = (slab_pad + slab_k_chunk_len - 1) / slab_k_chunk_len;
+    CHECK_LE(slab_num_k_chunks, max_num_k_chunks);
     const dim3 rgrid(static_cast<unsigned int>((slab_pad + 255) / 256), static_cast<unsigned int>(m_pad));
     if (leaf_has_nan) {
       if (use_const_hess) {
