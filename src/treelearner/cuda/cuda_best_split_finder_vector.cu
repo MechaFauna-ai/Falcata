@@ -387,9 +387,11 @@ __device__ void FindBestSplitsForLeafKernelVectorCategoricalInner(
   }
 
   // many-vs-many over the sorted categories, mirroring the scalar inner.
-  // Row 0 of vec_prefix_rows serves as shared_value_buffer (sort keys, then
-  // hessian prefix); rows 1..T hold the per-target gradient prefixes.
+  // Row 0 of vec_prefix_rows serves as shared sort key scratch (as uint64_t,
+  // then as double hessian prefix); rows 1..T hold the per-target gradient prefixes.
+  static_assert(sizeof(double) == sizeof(uint64_t), "vec_prefix_rows must hold 64-bit sort keys");
   double* shared_value_buffer = vec_prefix_rows;
+  uint64_t* shared_key_buffer = reinterpret_cast<uint64_t*>(vec_prefix_rows);
   __shared__ int16_t shared_index_buffer[NUM_THREADS_PER_BLOCK_BEST_SPLIT_FINDER];
   __shared__ uint16_t shared_mem_buffer_uint16[WARPSIZE];
   __shared__ data_size_t shared_mem_buffer_cnt[WARPSIZE];
@@ -400,6 +402,7 @@ __device__ void FindBestSplitsForLeafKernelVectorCategoricalInner(
   int best_dir = 0;
   double best_sum_left_hessian = 0.0;
   data_size_t best_left_count = 0;
+  uint64_t sort_key = kOrderedUint64Invalid;
   if (threadIdx_x >= bin_start && threadIdx_x < bin_end) {
     const unsigned int bin_elem = feat_base + (static_cast<unsigned int>(threadIdx_x) << 1);
     const double hess = shared_plane_hist[0][bin_elem + 1];
@@ -409,26 +412,26 @@ __device__ void FindBestSplitsForLeafKernelVectorCategoricalInner(
       for (int t = 0; t < num_targets; ++t) {
         grad_sum += shared_plane_hist[t][bin_elem];
       }
-      shared_value_buffer[threadIdx_x] = grad_sum / (hess + cat_smooth);
+      const double sort_val = grad_sum / (hess + cat_smooth);
+      const uint64_t raw_bits = static_cast<uint64_t>(__double_as_longlong(sort_val));
+      sort_key = DoubleBitsToOrderedUint64WithNaN(raw_bits);
       is_valid_bin = 1;
-    } else {
-      shared_value_buffer[threadIdx_x] = kMaxScore;
     }
-  } else {
-    shared_value_buffer[threadIdx_x] = kMaxScore;
   }
-  shared_index_buffer[threadIdx_x] = threadIdx_x;
-  __syncthreads();
   const int local_used_bin = ShuffleReduceSum<uint16_t>(is_valid_bin, shared_mem_buffer_uint16, blockDim.x);
   if (threadIdx_x == 0) {
     used_bin = local_used_bin;
   }
   __syncthreads();
+  if (used_bin == 0) {
+    return;
+  }
   // bins beyond the block are excluded, as in the scalar inner (rarest
   // categories; their mass routes to the right child)
   const int sortable_bin_end = min(bin_end, static_cast<int>(blockDim.x));
-  BitonicArgSort_1024<double, int16_t, true>(shared_value_buffer, shared_index_buffer, static_cast<int16_t>(sortable_bin_end));
-  __syncthreads();
+  BitonicArgSortKeyVal_1024<uint64_t, int16_t, true>(
+    sort_key, static_cast<int16_t>(threadIdx_x),
+    shared_key_buffer, shared_index_buffer, static_cast<int16_t>(sortable_bin_end));
   const int max_num_cat = min(max_cat_threshold, (used_bin + 1) / 2);
   const int num_cat_thresholds = min(used_bin, max_num_cat);
 

@@ -2242,20 +2242,17 @@ __device__ void FindBestSplitsForLeafKernelCategoricalInner(
         sum_gradients_hessians_total, cuda_best_split_info, bounds);
       return;
     }
-    uint64_t raw_bits;
-    {
-      double sort_val = kMaxScore;
-      if (threadIdx_x >= bin_start && threadIdx_x < bin_end) {
-        const double hess = hist_reader.Hess(threadIdx_x);
-        if (CUDARoundInt(hess * cnt_factor) >= cat_smooth) {
-          const double grad = hist_reader.Grad(threadIdx_x);
-          sort_val = grad / (hess + cat_smooth);
-          is_valid_bin = 1;
-        }
+    uint64_t sort_key = kOrderedUint64Invalid;
+    if (threadIdx_x >= bin_start && threadIdx_x < bin_end) {
+      const double hess = hist_reader.Hess(threadIdx_x);
+      if (CUDARoundInt(hess * cnt_factor) >= cat_smooth) {
+        const double grad = hist_reader.Grad(threadIdx_x);
+        const double sort_val = grad / (hess + cat_smooth);
+        const uint64_t raw_bits = static_cast<uint64_t>(__double_as_longlong(sort_val));
+        sort_key = DoubleBitsToOrderedUint64WithNaN(raw_bits);
+        is_valid_bin = 1;
       }
-      raw_bits = static_cast<uint64_t>(__double_as_longlong(sort_val));
     }
-    const bool any_nan = __syncthreads_or(DoubleBitsIsNaN(raw_bits));
     const int local_used_bin = ShuffleReduceSum<uint16_t>(is_valid_bin, shared_mem_buffer_uint16, blockDim.x);
     if (threadIdx_x == 0) {
       used_bin = local_used_bin;
@@ -2274,21 +2271,13 @@ __device__ void FindBestSplitsForLeafKernelCategoricalInner(
     // their mass routes to the right child). Exact full-cardinality support
     // is a tracked follow-up; the Init-time warning names affected features.
     const int sortable_bin_end = min(bin_end, static_cast<int>(blockDim.x));
-    if (!any_nan) {
-      // Order-preserving uint64_t bit-key sort in warp-shuffle + coalesced SMEM:
-      // 100% identical comparison/swap order to BitonicArgSort_1024<double> on all
-      // non-NaN doubles (including -0.0 == +0.0 and +-inf) without 1/64-rate FP64 ops.
-      BitonicArgSortKeyVal_1024<uint64_t, int16_t, true>(
-        DoubleBitsToOrderedUint64(raw_bits), static_cast<int16_t>(threadIdx_x),
-        shared_value_buf.u64, shared_index_buffer, static_cast<int16_t>(sortable_bin_end));
-    } else {
-      shared_value_buf.f64[threadIdx_x] = __longlong_as_double(static_cast<long long>(raw_bits));  // NOLINT(runtime/int)
-      shared_index_buffer[threadIdx_x] = static_cast<int16_t>(threadIdx_x);
-      __syncthreads();
-      BitonicArgSort_1024<double, int16_t, true>(
-        shared_value_buf.f64, shared_index_buffer, static_cast<int16_t>(sortable_bin_end));
-      __syncthreads();
-    }
+    // Order-preserving uint64_t bit-key sort in warp-shuffle + coalesced SMEM:
+    // strict total order across all IEEE-754 doubles (including +-0.0, +-inf, NaN)
+    // with kOrderedUint64Invalid strictly above every valid key, so bin 0,
+    // filtered bins, and power-of-2 padding can never leak into [0, used_bin).
+    BitonicArgSortKeyVal_1024<uint64_t, int16_t, true>(
+      sort_key, static_cast<int16_t>(threadIdx_x),
+      shared_value_buf.u64, shared_index_buffer, static_cast<int16_t>(sortable_bin_end));
     const int max_num_cat = min(max_cat_threshold, (used_bin + 1) / 2);
     // Number of candidate thresholds CPU would walk in each direction.
     const int num_cat_thresholds = min(used_bin, max_num_cat);
@@ -3653,10 +3642,11 @@ __device__ void FindBestSplitsForLeafKernelCategoricalInner_GlobalMemory(
     if (threshold_found && threadIdx_x == best_thread_index) {
       cuda_best_split_info->is_valid = true;
       cuda_best_split_info->num_cat_threshold = 1;
+      cuda_best_split_info->gain = local_gain * task->penalty;
       // write into the slab slot pre-assigned by AllocateCatVectorsKernel;
       // the kernel must never allocate (the slab is the only storage whose
       // lifetime the host controls)
-      *(cuda_best_split_info->cat_threshold) = static_cast<uint32_t>(best_threshold);
+      *(cuda_best_split_info->cat_threshold) = static_cast<uint32_t>(best_threshold + task->mfb_offset);
       cuda_best_split_info->default_left = false;
       const int bin_offset = (best_threshold << 1);
       const hist_t sum_left_gradient = feature_hist_ptr[bin_offset];
@@ -3745,8 +3735,6 @@ __device__ void FindBestSplitsForLeafKernelCategoricalInner_GlobalMemory(
     // of high-cardinality categorical trees) we sort purely in warp-shuffles + SMEM
     // with STABLE=true, matching the global sort's strict total order bit-identically.
     static_assert(sizeof(hist_t) == sizeof(uint64_t), "hist_t must be 64-bit double");
-    bool thread_has_nan = false;
-    bool thread_has_valid_nonfinite = false;
     uint64_t* stat_keys = reinterpret_cast<uint64_t*>(hist_stat_buffer_ptr);
     int compact_count = 0;
     const unsigned int lane = threadIdx.x % warpSize;
@@ -3755,15 +3743,16 @@ __device__ void FindBestSplitsForLeafKernelCategoricalInner_GlobalMemory(
     for (int base = 0; base < bin_end; base += static_cast<int>(blockDim.x)) {
       const int bin = base + threadIdx_x;
       bool valid = false;
-      uint64_t key = 0ULL;
+      uint64_t key = kOrderedUint64Invalid;
       if (bin < bin_end) {
-        double sort_val = kMaxScore;
         if (bin >= bin_start) {
           const int bin_offset = (bin << 1);
           const double hess = feature_hist_ptr[bin_offset + 1];
           if (CUDARoundInt(hess * cnt_factor) >= cat_smooth) {
             const double grad = feature_hist_ptr[bin_offset];
-            sort_val = grad / (hess + cat_smooth);
+            const double sort_val = grad / (hess + cat_smooth);
+            const uint64_t raw_bits = static_cast<uint64_t>(__double_as_longlong(sort_val));
+            key = DoubleBitsToOrderedUint64WithNaN(raw_bits);
             hist_index_buffer_ptr[bin] = bin;
             valid = true;
           } else {
@@ -3772,14 +3761,6 @@ __device__ void FindBestSplitsForLeafKernelCategoricalInner_GlobalMemory(
         } else {
           hist_index_buffer_ptr[bin] = -1;
         }
-        const uint64_t raw_bits = static_cast<uint64_t>(__double_as_longlong(sort_val));
-        if (DoubleBitsIsNaN(raw_bits)) {
-          thread_has_nan = true;
-        }
-        if (valid && (raw_bits & 0x7ff0000000000000ULL) == 0x7ff0000000000000ULL) {
-          thread_has_valid_nonfinite = true;
-        }
-        key = DoubleBitsToOrderedUint64(raw_bits);
         stat_keys[bin] = key;
       }
       const uint32_t ballot = __ballot_sync(0xffffffffu, valid);
@@ -3808,14 +3789,12 @@ __device__ void FindBestSplitsForLeafKernelCategoricalInner_GlobalMemory(
       compact_count += s_warp_counts[num_warps];
       __syncthreads();
     }
-    const bool any_nan = __syncthreads_or(thread_has_nan);
-    const bool any_valid_nonfinite = __syncthreads_or(thread_has_valid_nonfinite);
     const int used_bin = compact_count;
     if (used_bin == 0) {
       return;
     }
-    if (!any_nan && !any_valid_nonfinite && used_bin <= static_cast<int>(blockDim.x)) {
-      const uint64_t my_key = threadIdx_x < used_bin ? gcat_shared.sort.keys[threadIdx_x] : ~0ULL;
+    if (used_bin <= static_cast<int>(blockDim.x)) {
+      const uint64_t my_key = threadIdx_x < used_bin ? gcat_shared.sort.keys[threadIdx_x] : kOrderedUint64Invalid;
       const data_size_t my_idx = threadIdx_x < used_bin ? gcat_shared.sort.idx[threadIdx_x] : bin_end;
       __syncthreads();
       BitonicArgSortKeyVal_1024<uint64_t, data_size_t, true, /*STABLE=*/true>(
@@ -3824,25 +3803,9 @@ __device__ void FindBestSplitsForLeafKernelCategoricalInner_GlobalMemory(
         hist_index_buffer_ptr[threadIdx_x] = gcat_shared.sort.idx[threadIdx_x];
       }
       __syncthreads();
-    } else if (!any_nan) {
+    } else {
       BitonicArgSortDevice<uint64_t, data_size_t, true, NUM_THREADS_PER_BLOCK_BEST_SPLIT_FINDER, 9, /*STABLE=*/true>(
         stat_keys, hist_index_buffer_ptr, task->num_bin - task->mfb_offset);
-    } else {
-      for (int bin = static_cast<int>(threadIdx_x); bin < bin_end; bin += static_cast<int>(blockDim.x)) {
-        double sort_val = kMaxScore;
-        if (bin >= bin_start) {
-          const int bin_offset = (bin << 1);
-          const double hess = feature_hist_ptr[bin_offset + 1];
-          if (CUDARoundInt(hess * cnt_factor) >= cat_smooth) {
-            const double grad = feature_hist_ptr[bin_offset];
-            sort_val = grad / (hess + cat_smooth);
-          }
-        }
-        hist_stat_buffer_ptr[bin] = sort_val;
-      }
-      __syncthreads();
-      BitonicArgSortDevice<double, data_size_t, true, NUM_THREADS_PER_BLOCK_BEST_SPLIT_FINDER, 9, /*STABLE=*/true>(
-        hist_stat_buffer_ptr, hist_index_buffer_ptr, task->num_bin - task->mfb_offset);
     }
     const int max_num_cat = min(max_cat_threshold, (used_bin + 1) / 2);
     // Number of candidate thresholds CPU would walk in each direction.

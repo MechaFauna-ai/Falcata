@@ -357,6 +357,23 @@ __device__ __forceinline__ uint64_t DoubleBitsToOrderedUint64(uint64_t bits) {
   return (bits >> 63) ? ~bits : (bits | (1ULL << 63));
 }
 
+// Strict total-order keys for categorical bin sorting when ratios may be NaN or +-Inf
+// (e.g. cat_smooth == 0 on empty bins, or extreme custom-objective gradients/hessians):
+//   -Inf (0x000F...) < neg finite < +-0.0 (0x8000...) < pos finite < +Inf (0xFFF0...)
+//   < kOrderedUint64NaN (0xFFF8...) < kOrderedUint64Invalid (0xFFFF...).
+// On all finite non-NaN inputs, keys and comparisons match DoubleBitsToOrderedUint64
+// bit-identically, while invalid/filtered/padding bins can never tie with +Inf or fail
+// to swap past NaN inside bitonic sort.
+constexpr uint64_t kOrderedUint64NaN = 0xfff8000000000000ULL;
+constexpr uint64_t kOrderedUint64Invalid = 0xffffffffffffffffULL;
+
+__device__ __forceinline__ uint64_t DoubleBitsToOrderedUint64WithNaN(uint64_t bits) {
+  if (DoubleBitsIsNaN(bits)) {
+    return kOrderedUint64NaN;
+  }
+  return DoubleBitsToOrderedUint64(bits);
+}
+
 template <typename KEY_T, typename INDEX_T, bool ASCENDING, bool STABLE = false>
 __device__ __forceinline__ bool BitonicKeyValGreater(
     const KEY_T ka, const INDEX_T ia, const KEY_T kb, const INDEX_T ib) {
