@@ -9,6 +9,7 @@
 #include <Falcata/network.h>
 #include <Falcata/objective_function.h>
 #include <Falcata/utils/common.h>
+#include <Falcata/utils/threading.h>
 
 #include <string>
 #include <sstream>
@@ -34,7 +35,8 @@ namespace Falcata {
  */
 class MultiRegressionL2 : public ObjectiveFunction {
  public:
-  explicit MultiRegressionL2(const Config& config) {
+  explicit MultiRegressionL2(const Config& config)
+      : deterministic_(config.deterministic) {
     num_target_ = config.num_class;
     if (num_target_ <= 1) {
       Log::Fatal("multi_regression requires num_class > 1 "
@@ -42,7 +44,8 @@ class MultiRegressionL2 : public ObjectiveFunction {
     }
   }
 
-  explicit MultiRegressionL2(const std::vector<std::string>& strs) {
+  explicit MultiRegressionL2(const std::vector<std::string>& strs)
+      : deterministic_(false) {
     num_target_ = -1;
     for (auto str : strs) {
       auto tokens = Common::Split(str.c_str(), ':');
@@ -86,15 +89,15 @@ class MultiRegressionL2 : public ObjectiveFunction {
       const label_t* target_label = label_ + static_cast<size_t>(k) * num_data_;
       double sum = 0.0;
       if (weights_ == nullptr) {
-        #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static) reduction(+:sum)
-        for (data_size_t i = 0; i < num_data_; ++i) {
-          sum += target_label[i];
-        }
+        sum = Threading::ParallelSum<data_size_t>(
+            num_data_, deterministic_, [target_label](data_size_t i) {
+              return static_cast<double>(target_label[i]);
+            });
       } else {
-        #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static) reduction(+:sum)
-        for (data_size_t i = 0; i < num_data_; ++i) {
-          sum += target_label[i] * weights_[i];
-        }
+        sum = Threading::ParallelSum<data_size_t>(
+            num_data_, deterministic_, [this, target_label](data_size_t i) {
+              return static_cast<double>(target_label[i]) * weights_[i];
+            });
       }
       if (Network::num_machines() > 1) {
         sum = Network::GlobalSyncUpBySum(sum);
@@ -168,6 +171,7 @@ class MultiRegressionL2 : public ObjectiveFunction {
   const label_t* weights_;
   /*! \brief Per-target weighted label means (boost-from-average seeds) */
   std::vector<double> target_means_;
+  bool deterministic_;
 };
 
 }  // namespace Falcata

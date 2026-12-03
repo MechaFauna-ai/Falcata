@@ -445,16 +445,17 @@ __global__ void UpdateDataIndexToLeafIndexKernel_Categorical(
   const uint32_t* bitset, const int bitset_len, const BIN_TYPE column_data,
   // values from feature
   const uint32_t max_bin, const uint32_t min_bin, const int8_t mfb_offset,
-  int* cuda_data_index_to_leaf_index, const int left_leaf_index, const int right_leaf_index,
-  const int default_leaf_index) {
+  const uint32_t most_freq_bin,
+  int* cuda_data_index_to_leaf_index, const int left_leaf_index, const int right_leaf_index) {
   const unsigned int local_data_index = blockIdx.x * blockDim.x + threadIdx.x;
   if (local_data_index < num_data_in_leaf) {
     const unsigned int global_data_index = data_indices_in_leaf[local_data_index];
     const uint32_t bin = static_cast<uint32_t>(column_data[global_data_index]);
-    if (USE_MIN_BIN && (bin < min_bin || bin > max_bin)) {
-      cuda_data_index_to_leaf_index[global_data_index] = default_leaf_index;
-    } else if (!USE_MIN_BIN && bin == 0) {
-      cuda_data_index_to_leaf_index[global_data_index] = default_leaf_index;
+    if ((USE_MIN_BIN && (bin < min_bin || bin > max_bin)) || (!USE_MIN_BIN && bin == 0)) {
+      const bool default_to_left =
+          most_freq_bin > 0 && CUDAFindInBitset(bitset, bitset_len, most_freq_bin);
+      cuda_data_index_to_leaf_index[global_data_index] =
+          default_to_left ? left_leaf_index : right_leaf_index;
     } else if (CUDAFindInBitset(bitset, bitset_len, bin - min_bin + mfb_offset)) {
       cuda_data_index_to_leaf_index[global_data_index] = left_leaf_index;
     } else {
@@ -470,7 +471,7 @@ __global__ void GenDataToLeftBitVectorKernel_Categorical(
   const uint32_t* bitset, int bitset_len, const BIN_TYPE column_data,
   // values from feature
   const uint32_t max_bin, const uint32_t min_bin, const int8_t mfb_offset,
-  const uint8_t split_default_to_left,
+  const uint32_t most_freq_bin,
   uint16_t* block_to_left_offset,
   data_size_t* block_to_left_offset_buffer, data_size_t* block_to_right_offset_buffer) {
   __shared__ uint16_t shared_mem_buffer[WARPSIZE];
@@ -479,10 +480,10 @@ __global__ void GenDataToLeftBitVectorKernel_Categorical(
   if (local_data_index < num_data_in_leaf) {
     const unsigned int global_data_index = data_indices_in_leaf[local_data_index];
     const uint32_t bin = static_cast<uint32_t>(column_data[global_data_index]);
-    if (USE_MIN_BIN && (bin < min_bin || bin > max_bin)) {
-      thread_to_left_offset_cnt = split_default_to_left;
-    } else if (!USE_MIN_BIN && bin == 0) {
-      thread_to_left_offset_cnt = split_default_to_left;
+    if ((USE_MIN_BIN && (bin < min_bin || bin > max_bin)) || (!USE_MIN_BIN && bin == 0)) {
+      if (most_freq_bin > 0 && CUDAFindInBitset(bitset, bitset_len, most_freq_bin)) {
+        thread_to_left_offset_cnt = 1;
+      }
     } else if (CUDAFindInBitset(bitset, bitset_len, bin - min_bin + mfb_offset)) {
       thread_to_left_offset_cnt = 1;
     }
@@ -495,14 +496,14 @@ __global__ void GenDataToLeftBitVectorKernel_Categorical(
 #define GenBitVector_Categorical_ARGS \
   num_data_in_leaf, data_indices_in_leaf, \
   bitset, bitset_len, \
-  column_data, max_bin, min_bin, mfb_offset, split_default_to_left, \
+  column_data, max_bin, min_bin, mfb_offset, most_freq_bin, \
   cuda_block_to_left_offset_.RawData(), cuda_block_data_to_left_offset_.RawData(), cuda_block_data_to_right_offset_.RawData()
 
 #define UpdateDataIndexToLeafIndex_Categorical_ARGS \
   num_data_in_leaf, data_indices_in_leaf, \
   bitset, bitset_len, \
-  column_data, max_bin, min_bin, mfb_offset,  \
-  cuda_data_index_to_leaf_index_.RawData(), left_leaf_index, right_leaf_index, default_leaf_index
+  column_data, max_bin, min_bin, mfb_offset, most_freq_bin, \
+  cuda_data_index_to_leaf_index_.RawData(), left_leaf_index, right_leaf_index
 
 void CUDADataPartition::LaunchGenDataToLeftBitVectorCategoricalKernel(
   const data_size_t num_data_in_leaf,
@@ -522,14 +523,6 @@ void CUDADataPartition::LaunchGenDataToLeftBitVectorCategoricalKernel(
   const uint32_t most_freq_bin = cuda_column_data_->feature_most_freq_bin(split_feature_index);
   const void* column_data_pointer = cuda_column_data_->GetColumnData(column_index);
   const int8_t mfb_offset = static_cast<int8_t>(most_freq_bin == 0);
-  std::vector<uint32_t> host_bitset(bitset_len, 0);
-  CopyFromCUDADeviceToHost<uint32_t>(host_bitset.data(), bitset, bitset_len, __FILE__, __LINE__);
-  uint8_t split_default_to_left = 0;
-  int default_leaf_index = right_leaf_index;
-  if (most_freq_bin > 0 && Common::FindInBitset(host_bitset.data(), bitset_len, most_freq_bin)) {
-    split_default_to_left = 1;
-    default_leaf_index = left_leaf_index;
-  }
   if (bit_type == kNibbleColumnBitType) {
     const NibbleColumnReader column_data{reinterpret_cast<const uint8_t*>(column_data_pointer)};
     if (is_single_feature_in_column) {

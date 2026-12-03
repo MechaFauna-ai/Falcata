@@ -14,6 +14,7 @@
 #include <Falcata/utils/json11.h>
 #include <Falcata/utils/random.h>
 
+#include <algorithm>
 #include <string>
 #include <cmath>
 #include <cstdio>
@@ -107,18 +108,95 @@ class SerialTreeLearner: public TreeLearner {
 
   void AddPredictionToScore(const Tree* tree,
                             double* out_score) const override {
-    CHECK_LE(tree->num_leaves(), data_partition_->num_leaves());
-    if (tree->num_leaves() <= 1) {
+    const int num_leaves = tree->num_leaves();
+    CHECK_LE(num_leaves, data_partition_->num_leaves());
+    if (num_leaves <= 1) {
       return;
     }
-#pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static, 1)
-    for (int i = 0; i < tree->num_leaves(); ++i) {
-      double output = static_cast<double>(tree->LeafOutput(i));
-      data_size_t cnt_leaf_data = 0;
-      auto tmp_idx = data_partition_->GetIndexOnLeaf(i, &cnt_leaf_data);
-      for (data_size_t j = 0; j < cnt_leaf_data; ++j) {
-        out_score[tmp_idx[j]] += output;
+    int64_t total_rows = 0;
+    for (int i = 0; i < num_leaves; ++i) {
+      total_rows += data_partition_->leaf_count(i);
+    }
+    if (total_rows <= 0) {
+      return;
+    }
+    auto add_leaf_chunk = [out_score](const data_size_t* idx, data_size_t cnt, double output) {
+      constexpr data_size_t kPrefetchDist = 16;
+      const data_size_t pf_end = (cnt > kPrefetchDist) ? (cnt - kPrefetchDist) : 0;
+      data_size_t j = 0;
+      for (; j < pf_end; ++j) {
+        PREFETCH_T0(out_score + idx[j + kPrefetchDist]);
+        out_score[idx[j]] += output;
       }
+      for (; j < cnt; ++j) {
+        out_score[idx[j]] += output;
+      }
+    };
+    const int num_threads = OMP_NUM_THREADS();
+    constexpr int64_t kMinParallelRows = 4096;
+    if (num_threads <= 1 || total_rows < kMinParallelRows) {
+      for (int i = 0; i < num_leaves; ++i) {
+        data_size_t cnt_leaf_data = 0;
+        const data_size_t* tmp_idx = data_partition_->GetIndexOnLeaf(i, &cnt_leaf_data);
+        if (cnt_leaf_data > 0) {
+          add_leaf_chunk(tmp_idx, cnt_leaf_data, static_cast<double>(tree->LeafOutput(i)));
+        }
+      }
+      return;
+    }
+    const int64_t target_chunks = static_cast<int64_t>(num_threads) * 4;
+    const data_size_t chunk_size = static_cast<data_size_t>(
+        std::max<int64_t>(512, std::min<int64_t>(4096, (total_rows + target_chunks - 1) / target_chunks)));
+    size_t max_chunks = 0;
+    for (int i = 0; i < num_leaves; ++i) {
+      const data_size_t cnt = data_partition_->leaf_count(i);
+      if (cnt > 0) {
+        max_chunks += static_cast<size_t>((static_cast<int64_t>(cnt) + chunk_size - 1) / chunk_size);
+      }
+    }
+    struct LeafChunk {
+      const data_size_t* idx;
+      data_size_t cnt;
+      double output;
+    };
+    constexpr size_t kStackChunkCap = 512;
+    LeafChunk stack_chunks[kStackChunkCap];
+    std::vector<LeafChunk> heap_chunks;
+    LeafChunk* chunks = stack_chunks;
+    if (max_chunks > kStackChunkCap) {
+      heap_chunks.resize(max_chunks);
+      chunks = heap_chunks.data();
+    }
+    size_t pos = 0;
+    for (int i = 0; i < num_leaves; ++i) {
+      data_size_t cnt = 0;
+      const data_size_t* base = data_partition_->GetIndexOnLeaf(i, &cnt);
+      if (cnt <= 0) {
+        continue;
+      }
+      const double output = static_cast<double>(tree->LeafOutput(i));
+      if (cnt <= chunk_size) {
+        chunks[pos++] = {base, cnt, output};
+      } else {
+        const data_size_t n_sub = static_cast<data_size_t>(
+            (static_cast<int64_t>(cnt) + chunk_size - 1) / chunk_size);
+        const data_size_t sub_size = static_cast<data_size_t>(
+            (static_cast<int64_t>(cnt) + n_sub - 1) / n_sub);
+        data_size_t rem = cnt;
+        const data_size_t* ptr = base;
+        while (rem > 0) {
+          const data_size_t step = std::min(sub_size, rem);
+          chunks[pos++] = {ptr, step, output};
+          ptr += step;
+          rem -= step;
+        }
+      }
+    }
+    const int64_t num_chunks = static_cast<int64_t>(pos);
+    const int active_threads = static_cast<int>(std::min<int64_t>(num_threads, num_chunks));
+#pragma omp parallel for num_threads(active_threads) schedule(static, 1)
+    for (int64_t c = 0; c < num_chunks; ++c) {
+      add_leaf_chunk(chunks[c].idx, chunks[c].cnt, chunks[c].output);
     }
   }
 
@@ -140,6 +218,11 @@ class SerialTreeLearner: public TreeLearner {
                                   int8_t is_feature_used, int num_data,
                                   const LeafSplits* leaf_splits,
                                   SplitInfo* best_split, double parent_output);
+
+  void ComputeBestSplitForFeatureWithScratch(
+      FeatureHistogram* histogram_array_, int feature_index, int real_fidx,
+      int8_t is_feature_used, int num_data, const LeafSplits* leaf_splits,
+      SplitInfo* best_split, double parent_output, SplitInfo* scratch_split);
 
   void GetShareStates(const Dataset* dataset, bool is_constant_hessian, bool is_first_time);
 
@@ -281,6 +364,20 @@ class SerialTreeLearner: public TreeLearner {
   const Json* forced_split_json_ = nullptr;
   /*! \brief forced-split features already reported as unused by the dataset */
   std::set<int> warned_unused_forced_split_features_;
+  struct alignas(64) AlignedSplitInfo {
+    SplitInfo info;
+    bool operator>(const AlignedSplitInfo& other) const {
+      return info > other.info;
+    }
+  };
+
+  /*! \brief reusable per-split scratch buffers to avoid heap allocations in hot loops */
+  std::vector<int8_t> is_feature_used_scratch_;
+  std::vector<int8_t> smaller_node_used_features_scratch_;
+  std::vector<int8_t> larger_node_used_features_scratch_;
+  std::vector<AlignedSplitInfo> smaller_best_splits_;
+  std::vector<AlignedSplitInfo> larger_best_splits_;
+  std::vector<AlignedSplitInfo> thread_split_scratch_;
   std::unique_ptr<TrainingShareStates> share_state_;
   std::unique_ptr<CostEfficientGradientBoosting> cegb_;
   std::unique_ptr<GradientDiscretizer> gradient_discretizer_;

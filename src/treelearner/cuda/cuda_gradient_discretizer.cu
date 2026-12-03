@@ -892,31 +892,27 @@ void CUDAGradientDiscretizer::DiscretizeGradientsForPlaneImpl(
   const bool chunk_warp = false;  // the warp-per-chunk kernel is CUDA only
 #endif
   // cuda_plan key grad_minmax_fuse: reuse the per-1024-row block min/max partials already produced by
-  // the objective's GetGradients kernel (plane 0 only, consumed once so stale pointers can never survive)
+  // the objective's GetGradients kernel (consumed once per plane so stale pointers can never survive)
+  PrecomputedBlockMinMax precomputed;
+  if (plane >= 0 && static_cast<size_t>(plane) < precomputed_minmax_.size()) {
+    precomputed = precomputed_minmax_[static_cast<size_t>(plane)];
+    precomputed_minmax_[static_cast<size_t>(plane)] = PrecomputedBlockMinMax{};
+  }
   const bool use_precomputed_minmax =
-      plane == 0 &&
-      precomputed_grad_min_ != nullptr &&
-      precomputed_for_gradients_ == input_gradients &&
-      precomputed_for_hessians_ == input_hessians &&
-      precomputed_num_data_ == num_data &&
-      precomputed_num_blocks_ == num_reduce_blocks_ &&
+      precomputed.grad_min != nullptr &&
+      precomputed.for_gradients == input_gradients &&
+      precomputed.for_hessians == input_hessians &&
+      precomputed.num_data == num_data &&
+      precomputed.num_blocks == num_reduce_blocks_ &&
       FalcataPlan::Get().grad_minmax_fuse;
   const score_t* reduce_in_grad_min =
-      use_precomputed_minmax ? precomputed_grad_min_ : grad_min_block_buffer_.RawDataReadOnly();
+      use_precomputed_minmax ? precomputed.grad_min : grad_min_block_buffer_.RawDataReadOnly();
   const score_t* reduce_in_grad_max =
-      use_precomputed_minmax ? precomputed_grad_max_ : grad_max_block_buffer_.RawDataReadOnly();
+      use_precomputed_minmax ? precomputed.grad_max : grad_max_block_buffer_.RawDataReadOnly();
   const score_t* reduce_in_hess_min =
-      use_precomputed_minmax ? precomputed_hess_min_ : hess_min_block_buffer_.RawDataReadOnly();
+      use_precomputed_minmax ? precomputed.hess_min : hess_min_block_buffer_.RawDataReadOnly();
   const score_t* reduce_in_hess_max =
-      use_precomputed_minmax ? precomputed_hess_max_ : hess_max_block_buffer_.RawDataReadOnly();
-  precomputed_grad_min_ = nullptr;
-  precomputed_grad_max_ = nullptr;
-  precomputed_hess_min_ = nullptr;
-  precomputed_hess_max_ = nullptr;
-  precomputed_for_gradients_ = nullptr;
-  precomputed_for_hessians_ = nullptr;
-  precomputed_num_data_ = 0;
-  precomputed_num_blocks_ = 0;
+      use_precomputed_minmax ? precomputed.hess_max : hess_max_block_buffer_.RawDataReadOnly();
 
   // cuda_plan key async_tree_start: these kernels share the legacy default stream and the host reads none of
   // their outputs in between, so the device syncs between them only add launch gaps
@@ -1069,9 +1065,11 @@ void CUDAGradientDiscretizer::DiscretizeGradientsForPlaneImpl(
       ef_inbag_mask_.Resize(static_cast<size_t>(num_data));
     }
     SetCUDAMemory<uint8_t>(ef_inbag_mask_.RawData(), 0, static_cast<size_t>(num_data), __FILE__, __LINE__);
-    const int mask_blocks = CUDABlockCount(ef_inbag_count_, CUDA_GRADIENT_DISCRETIZER_BLOCK_SIZE);
-    BuildInbagMaskKernel<<<mask_blocks, CUDA_GRADIENT_DISCRETIZER_BLOCK_SIZE>>>(
-      ef_inbag_count_, ef_inbag_indices_, ef_inbag_mask_.RawData());
+    if (ef_inbag_count_ > 0) {
+      const int mask_blocks = CUDABlockCount(ef_inbag_count_, CUDA_GRADIENT_DISCRETIZER_BLOCK_SIZE);
+      BuildInbagMaskKernel<<<mask_blocks, CUDA_GRADIENT_DISCRETIZER_BLOCK_SIZE>>>(
+        ef_inbag_count_, ef_inbag_indices_, ef_inbag_mask_.RawData());
+    }
     ef_mask = ef_inbag_mask_.RawData();
   }
 

@@ -16,6 +16,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cerrno>
+#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -370,8 +371,8 @@ inline static const char* Atof(const char* p, double* out) {
   return p;
 }
 
-// Use fast_double_parser and strtod (if parse failed) to parse double.
-// Defined out-of-line in src/utils/common.cpp so callers do not pull in fast_double_parser.h.
+// Parse a double with std::from_chars, and with strtod for what that does not take ("inf", "nan", ...).
+// Defined out-of-line in src/utils/common.cpp so callers do not pull in <charconv>.
 FALCATA_EXPORT const char* AtofPrecise(const char* p, double* out);
 
 inline static bool AtoiAndCheck(const char* p, int* out) {
@@ -1233,7 +1234,7 @@ struct __StringToTHelper {
 *          has **less** floating point precision than ``__StringToTHelper``.
 *          Both versions are kept to maintain bit-for-bit the "legacy" Falcata behaviour in terms of precision.
 *          Check ``StringToArrayFast`` and ``StringToArray`` for more details on this.
-* \note It is possible that ``fast_double_parser::parse_number`` is faster than ``Common::Atof``.
+* \note It is possible that ``Common::AtofPrecise`` is faster than ``Common::Atof``.
 */
 template<typename T>
 struct __StringToTHelper<T, true> {
@@ -1399,6 +1400,24 @@ FALCATA_EXPORT void FormatSignedToBuf(char* buffer, size_t buf_len, const char* 
 FALCATA_EXPORT void FormatUnsignedToBuf(char* buffer, size_t buf_len, const char* format, uint64_t value);
 FALCATA_EXPORT void FormatFloatToBuf(char* buffer, size_t buf_len, const char* format, float value);
 FALCATA_EXPORT void FormatDoubleToBuf(char* buffer, size_t buf_len, const char* format, double value);
+FALCATA_EXPORT void AppendFloatArrayToString(const float* data, size_t count, bool high_precision, std::string* out);
+FALCATA_EXPORT void AppendDoubleArrayToString(const double* data, size_t count, bool high_precision, std::string* out);
+
+template <typename T>
+inline static void AppendIntToString(T value, std::string* out) {
+  static_assert(std::is_integral_v<T> && !std::is_same_v<T, bool>,
+                "AppendIntToString requires an integer type");
+  char buf[32];
+  std::to_chars_result res;
+  if constexpr (std::is_signed_v<T> && sizeof(T) < sizeof(int)) {
+    res = std::to_chars(buf, buf + sizeof(buf), static_cast<int>(value));
+  } else if constexpr (std::is_unsigned_v<T> && sizeof(T) < sizeof(unsigned int)) {
+    res = std::to_chars(buf, buf + sizeof(buf), static_cast<unsigned int>(value));
+  } else {
+    res = std::to_chars(buf, buf + sizeof(buf), value);
+  }
+  out->append(buf, static_cast<size_t>(res.ptr - buf));
+}
 
 template <typename T>
 inline static void format_to_buf(char* buffer, const size_t buf_len, const char* format, const T value) {
@@ -1439,7 +1458,67 @@ struct __TToStringHelper<T, true, true> {
 };
 
 /*!
-* Converts an array to a string with with values separated by the space character.
+* Appends `count` values from `data`, separated by spaces, to `*out`.
+* Locale-independent and byte-identical to the legacy `ArrayToString`.
+*/
+template<bool high_precision_output = false, typename T>
+inline static void AppendArrayToString(const T* data, size_t count, std::string* out) {
+  if (count == 0) {
+    return;
+  }
+  if constexpr (std::is_same_v<T, float>) {
+    AppendFloatArrayToString(data, count, high_precision_output, out);
+  } else if constexpr (std::is_same_v<T, double>) {
+    AppendDoubleArrayToString(data, count, high_precision_output, out);
+  } else if constexpr (std::is_integral_v<T> && !std::is_same_v<T, bool>) {
+    char chunk[4096];
+    char* cur = chunk;
+    char* const chunk_end = chunk + sizeof(chunk);
+    // Max decimal length of any 64-bit integer is 20 chars + 1 leading space = 21 (< 32).
+    char* const chunk_limit = chunk_end - 32;
+    for (size_t i = 0; i < count; ++i) {
+      if (i > 0) {
+        *cur++ = ' ';
+      }
+      std::to_chars_result res;
+      if constexpr (std::is_signed_v<T> && sizeof(T) < sizeof(int)) {
+        res = std::to_chars(cur, chunk_end, static_cast<int>(data[i]));
+      } else if constexpr (std::is_unsigned_v<T> && sizeof(T) < sizeof(unsigned int)) {
+        res = std::to_chars(cur, chunk_end, static_cast<unsigned int>(data[i]));
+      } else {
+        res = std::to_chars(cur, chunk_end, data[i]);
+      }
+      cur = res.ptr;
+      if (cur >= chunk_limit) {
+        out->append(chunk, static_cast<size_t>(cur - chunk));
+        cur = chunk;
+      }
+    }
+    if (cur != chunk) {
+      out->append(chunk, static_cast<size_t>(cur - chunk));
+    }
+  } else {
+    __TToStringHelper<T, std::is_floating_point<T>::value, high_precision_output> helper;
+    const size_t buf_len = high_precision_output ? 32 : 16;
+    char buffer[32];
+    for (size_t i = 0; i < count; ++i) {
+      if (i > 0) {
+        out->push_back(' ');
+      }
+      helper(data[i], buffer, buf_len);
+      out->append(buffer);
+    }
+  }
+}
+
+template<bool high_precision_output = false, typename T>
+inline static void AppendArrayToString(const std::vector<T>& arr, size_t n, std::string* out) {
+  const size_t count = std::min(n, arr.size());
+  AppendArrayToString<high_precision_output>(arr.data(), count, out);
+}
+
+/*!
+* Converts an array to a string with values separated by the space character.
 * This method replaces Common's ``ArrayToString`` and ``ArrayToStringFast`` functionality
 * and is locale-independent.
 *
@@ -1448,21 +1527,17 @@ struct __TToStringHelper<T, true, true> {
 */
 template<bool high_precision_output = false, typename T>
 inline static std::string ArrayToString(const std::vector<T>& arr, size_t n) {
-  if (arr.empty() || n == 0) {
+  const size_t count = std::min(n, arr.size());
+  if (count == 0) {
     return std::string("");
   }
-  __TToStringHelper<T, std::is_floating_point<T>::value, high_precision_output> helper;
-  const size_t buf_len = high_precision_output ? 32 : 16;
-  std::vector<char> buffer(buf_len);
-  std::stringstream str_buf;
-  Common::C_stringstream(str_buf);
-  helper(arr[0], buffer.data(), buf_len);
-  str_buf << buffer.data();
-  for (size_t i = 1; i < std::min(n, arr.size()); ++i) {
-    helper(arr[i], buffer.data(), buf_len);
-    str_buf << ' ' << buffer.data();
+  std::string out;
+  const size_t est_per_elem = std::is_floating_point_v<T> ? (high_precision_output ? 22 : 10) : 4;
+  if (count <= out.max_size() / est_per_elem) {
+    out.reserve(count * est_per_elem);
   }
-  return str_buf.str();
+  AppendArrayToString<high_precision_output>(arr.data(), count, &out);
+  return out;
 }
 
 

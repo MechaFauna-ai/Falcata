@@ -1474,6 +1474,149 @@ template void Dataset::PushDenseFloatRows<float>(const float* data, int32_t nrow
 template void Dataset::PushDenseFloatRows<double>(const double* data, int32_t nrow, int32_t ncol,
                                                   int is_row_major, data_size_t start_row);
 
+template <typename IndPtrT, typename DataT>
+void Dataset::PushCSRRows(const IndPtrT* indptr, const int32_t* indices, const DataT* data,
+                          int32_t nrow, data_size_t start_row, int push_threads, int tid_offset) {
+  if (is_finish_load_ || nrow <= 0 || num_total_features_ <= 0) {
+    return;
+  }
+  struct CSRColInfo {
+    Bin* target = nullptr;
+    const BinMapper* mapper = nullptr;
+    uint32_t most_freq_bin = 0;
+    uint32_t bin_add_offset = 0;
+  };
+  struct ZeroPushEntry {
+    int feature_idx;
+    Bin* target;
+    uint32_t zero_bin;
+  };
+
+  std::vector<CSRColInfo> col_info(static_cast<size_t>(num_total_features_));
+  std::vector<float*> col_raw_ptrs;
+  if (has_raw_) {
+    col_raw_ptrs.assign(static_cast<size_t>(num_total_features_), nullptr);
+  }
+  for (int col = 0; col < num_total_features_; ++col) {
+    const ColumnPushHandle h = GetColumnPushHandle(col);
+    if (h.target == nullptr) {
+      continue;
+    }
+    col_info[static_cast<size_t>(col)] = {h.target, h.mapper, h.most_freq_bin, h.bin_add_offset};
+    if (has_raw_) {
+      col_raw_ptrs[static_cast<size_t>(col)] = h.raw_data;
+    }
+  }
+
+  std::vector<ZeroPushEntry> zero_push_entries;
+  if (!feature_need_push_zeros_.empty()) {
+    zero_push_entries.reserve(feature_need_push_zeros_.size());
+    for (int fidx : feature_need_push_zeros_) {
+      const int real_col = real_feature_idx_[static_cast<size_t>(fidx)];
+      const ColumnPushHandle h = GetColumnPushHandle(real_col);
+      if (h.target != nullptr) {
+        const uint32_t zb = h.EncodeValue(0.0);
+        if (zb != Bin::kSkipBin) {
+          zero_push_entries.push_back({fidx, h.target, zb});
+        }
+      }
+    }
+  }
+
+  const int n_threads = std::max(1, push_threads);
+  const uint32_t num_total_u32 = static_cast<uint32_t>(num_total_features_);
+  const CSRColInfo* col_info_ptr = col_info.data();
+  const int* used_map_ptr = used_feature_map_.data();
+  float* const* raw_ptrs = col_raw_ptrs.empty() ? nullptr : col_raw_ptrs.data();
+  const int num_feat = num_features_;
+  const bool need_zeros = !zero_push_entries.empty();
+
+  auto dispatch = [&](auto need_zeros_tag, auto has_raw_tag) {
+    constexpr bool kNeedZeros = decltype(need_zeros_tag)::value;
+    constexpr bool kHasRaw = decltype(has_raw_tag)::value;
+    // MSVC does not capture a name that a generic lambda uses only in an OpenMP clause
+    // (C2065), so read it in the body first.
+    const int team_threads = n_threads;
+    OMP_INIT_EX();
+    #pragma omp parallel num_threads(team_threads)
+    {
+      RowPushScratch scratch;
+      (void)scratch;
+      const int internal_tid = omp_get_thread_num() + tid_offset;
+      #pragma omp for schedule(static)
+      for (int32_t i = 0; i < nrow; ++i) {
+        OMP_LOOP_EX_BEGIN();
+        const data_size_t row_idx = start_row + i;
+        if constexpr (kNeedZeros) {
+          scratch.Prepare(num_feat);
+        }
+        const int64_t start = static_cast<int64_t>(indptr[i]);
+        const int64_t end = static_cast<int64_t>(indptr[i + 1]);
+        for (int64_t k = start; k < end; ++k) {
+          const int32_t col = indices[k];
+          if (static_cast<uint32_t>(col) >= num_total_u32) {
+            continue;
+          }
+          const CSRColInfo& info = col_info_ptr[col];
+          if (info.target == nullptr) {
+            continue;
+          }
+          if constexpr (kNeedZeros) {
+            scratch.Mark(used_map_ptr[col]);
+          }
+          const double val = static_cast<double>(data[k]);
+          const uint32_t b = info.mapper->ValueToBin(val);
+          if (b != info.most_freq_bin) {
+            info.target->Push(internal_tid, row_idx, b + info.bin_add_offset);
+          }
+          if constexpr (kHasRaw) {
+            float* raw = raw_ptrs[col];
+            if (raw != nullptr) {
+              raw[row_idx] = static_cast<float>(val);
+            }
+          }
+        }
+        if constexpr (kNeedZeros) {
+          for (const auto& zp : zero_push_entries) {
+            if (!scratch.IsMarked(zp.feature_idx)) {
+              zp.target->Push(internal_tid, row_idx, zp.zero_bin);
+            }
+          }
+        }
+        OMP_LOOP_EX_END();
+      }
+    }
+    OMP_THROW_EX();
+  };
+
+  if (!need_zeros && !has_raw_) {
+    dispatch(std::false_type{}, std::false_type{});
+  } else if (need_zeros && !has_raw_) {
+    dispatch(std::true_type{}, std::false_type{});
+  } else if (!need_zeros && has_raw_) {
+    dispatch(std::false_type{}, std::true_type{});
+  } else {
+    dispatch(std::true_type{}, std::true_type{});
+  }
+}
+
+template void Dataset::PushCSRRows<int32_t, float>(const int32_t* indptr, const int32_t* indices,
+                                                   const float* data, int32_t nrow,
+                                                   data_size_t start_row, int push_threads,
+                                                   int tid_offset);
+template void Dataset::PushCSRRows<int64_t, float>(const int64_t* indptr, const int32_t* indices,
+                                                   const float* data, int32_t nrow,
+                                                   data_size_t start_row, int push_threads,
+                                                   int tid_offset);
+template void Dataset::PushCSRRows<int32_t, double>(const int32_t* indptr, const int32_t* indices,
+                                                    const double* data, int32_t nrow,
+                                                    data_size_t start_row, int push_threads,
+                                                    int tid_offset);
+template void Dataset::PushCSRRows<int64_t, double>(const int64_t* indptr, const int32_t* indices,
+                                                    const double* data, int32_t nrow,
+                                                    data_size_t start_row, int push_threads,
+                                                    int tid_offset);
+
 void Dataset::FinishLoad() {
   if (is_finish_load_) {
     return;
@@ -2634,9 +2777,12 @@ void Dataset::ConstructHistogramsInner(
     return ConstructHistogramsMultiVal<USE_INDICES, false, USE_QUANT_GRAD, HIST_BITS>(
         data_indices, num_data, gradients, hessians, share_state, hist_data);
   }
-  std::vector<int> used_dense_group;
+  auto& used_dense_group = share_state->used_dense_group_scratch();
+  used_dense_group.clear();
   int multi_val_groud_id = -1;
-  used_dense_group.reserve(num_groups_);
+  if (static_cast<int>(used_dense_group.capacity()) < num_groups_) {
+    used_dense_group.reserve(num_groups_);
+  }
   for (int group = 0; group < num_groups_; ++group) {
     const int f_start = group_feature_start_[group];
     const int f_cnt = group_feature_cnt_[group];
@@ -2661,32 +2807,82 @@ void Dataset::ConstructHistogramsInner(
   auto ptr_ordered_grad = gradients;
   auto ptr_ordered_hess = hessians;
   if (num_used_dense_group > 0) {
+    constexpr data_size_t kGatherPrefetchOffset = 16;
+    auto parallel_gather_blocks = [&](auto&& block_fn) {
+      if (num_data <= 0) {
+        return;
+      }
+      int n_block = 1;
+      int64_t block_size = static_cast<int64_t>(num_data);
+      if (num_data >= 1024) {
+        Threading::BlockInfo<int64_t>(
+            OMP_NUM_THREADS(), static_cast<int64_t>(num_data), 512,
+            &n_block, &block_size);
+      }
+  #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static, 1) if (n_block > 1)
+      for (int b = 0; b < n_block; ++b) {
+        const int64_t start64 = static_cast<int64_t>(b) * block_size;
+        if (start64 >= num_data) {
+          continue;
+        }
+        const data_size_t start = static_cast<data_size_t>(start64);
+        const data_size_t end = static_cast<data_size_t>(
+            std::min<int64_t>(start64 + block_size, num_data));
+        block_fn(start, end);
+      }
+    };
     if (USE_QUANT_GRAD) {
       int16_t* ordered_gradients_and_hessians = reinterpret_cast<int16_t*>(ordered_gradients);
       const int16_t* gradients_and_hessians = reinterpret_cast<const int16_t*>(gradients);
       if (USE_INDICES) {
-  #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static, 512) if (num_data >= 1024)
-        for (data_size_t i = 0; i < num_data; ++i) {
-          ordered_gradients_and_hessians[i] = gradients_and_hessians[data_indices[i]];
-        }
+        parallel_gather_blocks([&](data_size_t start, data_size_t end) {
+          data_size_t i = start;
+          const data_size_t pf_end = end - kGatherPrefetchOffset;
+          for (; i < pf_end; ++i) {
+            PREFETCH_T0(gradients_and_hessians + data_indices[i + kGatherPrefetchOffset]);
+            ordered_gradients_and_hessians[i] = gradients_and_hessians[data_indices[i]];
+          }
+          for (; i < end; ++i) {
+            ordered_gradients_and_hessians[i] = gradients_and_hessians[data_indices[i]];
+          }
+        });
         ptr_ordered_grad = reinterpret_cast<const score_t*>(ordered_gradients);
         ptr_ordered_hess = nullptr;
       }
     } else {
       if (USE_INDICES) {
         if (USE_HESSIAN) {
-  #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static, 512) if (num_data >= 1024)
-          for (data_size_t i = 0; i < num_data; ++i) {
-            ordered_gradients[i] = gradients[data_indices[i]];
-            ordered_hessians[i] = hessians[data_indices[i]];
-          }
+          parallel_gather_blocks([&](data_size_t start, data_size_t end) {
+            data_size_t i = start;
+            const data_size_t pf_end = end - kGatherPrefetchOffset;
+            for (; i < pf_end; ++i) {
+              const data_size_t pf_idx = data_indices[i + kGatherPrefetchOffset];
+              PREFETCH_T0(gradients + pf_idx);
+              PREFETCH_T0(hessians + pf_idx);
+              const data_size_t idx = data_indices[i];
+              ordered_gradients[i] = gradients[idx];
+              ordered_hessians[i] = hessians[idx];
+            }
+            for (; i < end; ++i) {
+              const data_size_t idx = data_indices[i];
+              ordered_gradients[i] = gradients[idx];
+              ordered_hessians[i] = hessians[idx];
+            }
+          });
           ptr_ordered_grad = ordered_gradients;
           ptr_ordered_hess = ordered_hessians;
         } else {
-  #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static, 512) if (num_data >= 1024)
-          for (data_size_t i = 0; i < num_data; ++i) {
-            ordered_gradients[i] = gradients[data_indices[i]];
-          }
+          parallel_gather_blocks([&](data_size_t start, data_size_t end) {
+            data_size_t i = start;
+            const data_size_t pf_end = end - kGatherPrefetchOffset;
+            for (; i < pf_end; ++i) {
+              PREFETCH_T0(gradients + data_indices[i + kGatherPrefetchOffset]);
+              ordered_gradients[i] = gradients[data_indices[i]];
+            }
+            for (; i < end; ++i) {
+              ordered_gradients[i] = gradients[data_indices[i]];
+            }
+          });
           ptr_ordered_grad = ordered_gradients;
         }
       }
@@ -2759,16 +2955,34 @@ void Dataset::ConstructHistogramsInner(
                 0, num_data, ptr_ordered_grad, ptr_ordered_hess, data_ptr);
           }
         } else {
+          bool used_double_count = false;
           if (USE_INDICES) {
-            feature_groups_[group]->bin_data_->ConstructHistogram(
-                data_indices, 0, num_data, ptr_ordered_grad, data_ptr);
+            used_double_count =
+                feature_groups_[group]->bin_data_->ConstructHistogramDoubleCount(
+                    data_indices, 0, num_data, ptr_ordered_grad, data_ptr);
+            if (!used_double_count) {
+              feature_groups_[group]->bin_data_->ConstructHistogram(
+                  data_indices, 0, num_data, ptr_ordered_grad, data_ptr);
+            }
           } else {
-            feature_groups_[group]->bin_data_->ConstructHistogram(
-                0, num_data, ptr_ordered_grad, data_ptr);
+            used_double_count =
+                feature_groups_[group]->bin_data_->ConstructHistogramDoubleCount(
+                    0, num_data, ptr_ordered_grad, data_ptr);
+            if (!used_double_count) {
+              feature_groups_[group]->bin_data_->ConstructHistogram(
+                  0, num_data, ptr_ordered_grad, data_ptr);
+            }
           }
-          auto cnt_dst = reinterpret_cast<hist_cnt_t*>(data_ptr + 1);
-          for (int i = 0; i < num_bin * 2; i += 2) {
-            data_ptr[i + 1] = static_cast<double>(cnt_dst[i]) * hessians[0];
+          if (used_double_count) {
+            const double const_hess = static_cast<double>(hessians[0]);
+            for (int i = 0; i < num_bin * 2; i += 2) {
+              data_ptr[i + 1] *= const_hess;
+            }
+          } else {
+            auto cnt_dst = reinterpret_cast<hist_cnt_t*>(data_ptr + 1);
+            for (int i = 0; i < num_bin * 2; i += 2) {
+              data_ptr[i + 1] = static_cast<double>(cnt_dst[i]) * hessians[0];
+            }
           }
         }
       }

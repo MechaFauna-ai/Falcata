@@ -80,11 +80,11 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
     const score_t* grad_min_blocks, const score_t* grad_max_blocks,
     const score_t* hess_min_blocks, const score_t* hess_max_blocks,
     const score_t* for_gradients, const score_t* for_hessians,
-    data_size_t num_data, int num_blocks) override {
+    data_size_t num_data, int num_blocks, int plane) override {
     if (cuda_gradient_discretizer_ != nullptr) {
       cuda_gradient_discretizer_->SetPrecomputedBlockMinMax(
         grad_min_blocks, grad_max_blocks, hess_min_blocks, hess_max_blocks,
-        for_gradients, for_hessians, num_data, num_blocks);
+        for_gradients, for_hessians, num_data, num_blocks, plane);
     }
   }
 
@@ -166,7 +166,7 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
   void InitLinearTreeCUDA(const Dataset* train_data);
   // Fit a linear model (const + sum coeff*rawfeat) at each leaf of the just-built
   // tree, matching the CPU LinearTreeLearner. Heavy XtHX/Xtg accumulation runs on
-  // the GPU; the small per-leaf solve runs on the host (Eigen) for CPU parity.
+  // the GPU; the small per-leaf solve runs on the host via LinearLeafSolver for CPU parity.
   void CalculateLinearCUDA(CUDATree* tree, const score_t* gradients, const score_t* hessians, bool is_first_tree);
   // Build the device per-leaf linear model arrays from the tree's CURRENT (post-shrinkage)
   // coefficients and upload them, so the score kernel matches the tree exactly (as the CPU

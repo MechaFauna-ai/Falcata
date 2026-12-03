@@ -32,8 +32,6 @@ def test_if_else_missing_split(tmp_path):
     includes = [
         f"-I{root}",
         f"-I{root / 'include'}",
-        f"-I{root / 'external_libs/fast_double_parser/include'}",
-        f"-I{root / 'external_libs/fmt/include'}",
     ]
     link = [str(library), f"-Wl,-rpath,{library.parent}"]
 
