@@ -205,6 +205,7 @@ bool NCCLGBDT<GBDT_T>::TrainOneIter(const score_t* gradients, const score_t* hes
       thread_data->clear_new_tree();
     });
   }
+  this->InvalidateFlatForest();
 
   if (!should_continue) {
     Log::Warning("Stopped training because there are no more leaves that meet the split requirements");

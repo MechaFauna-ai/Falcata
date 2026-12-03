@@ -73,6 +73,11 @@ namespace Falcata {
 inline constexpr size_t CUDAHistSlabElements(const int num_total_bin, const int num_leaves, const int num_planes) {
   return static_cast<size_t>(num_total_bin) * 2 * static_cast<size_t>(num_leaves) * static_cast<size_t>(num_planes);
 }
+/*! \brief per-pair int32 stride inside hist_buffer_for_num_bit_change_, padded to a multiple of 4 int32 elements
+ *  (16 bytes) so every pair's region is 16-byte aligned for int4 (128-bit) vectorized loads and stores */
+__host__ __device__ inline size_t BitChangePairStride(const int num_total_bin) {
+  return (static_cast<size_t>(num_total_bin) + 3u) & ~static_cast<size_t>(3u);
+}
 }  // namespace Falcata
 // Deterministic float-mode sparse construct (see
 // CUDAConstructHistogramSparseDeterministicKernel): dynamic-shared budget for
@@ -294,6 +299,7 @@ __host__ __device__ inline data_size_t DenseLevelRowsPerThreadFloor(const data_s
 
 struct CUDADeviceLevelState;
 struct CUDADeviceLevelConstructShape;
+struct CUDADeviceTreeGraphParams;
 /*!
  * \brief cuda_plan key forest_count_hist: the per-row integer codes of one constant gradient array of a random forest
  *        (docs/design/forest-count-histograms.md). Every hessian equals hessian, and row i's gradient is exactly
@@ -383,6 +389,17 @@ class CUDAHistogramConstructor {
   cudaStream_t current_stream() const { return pipeline_streams_[active_pipeline_]; }
   const cudaEvent_t* construct_done_events() const { return construct_done_events_; }
   const cudaEvent_t* subtract_done_events() const { return subtract_done_events_; }
+  /*! \brief True when per-leaf histogram constructs can run concurrently across pipeline_streams_[0..3]
+   *  (requires no shared global-memory histogram scratch buffer and no large global det_slots slab that
+   *  would thrash L2 when 4 streams execute concurrently). */
+  bool CanPipelineVectorConstruct() const {
+    return cuda_row_data_->NumLargeBinPartition() == 0 && det_dense_dy_ <= 0;
+  }
+  /*! \brief Order pipeline_streams_[1..kNumHistPipelines-1] after work enqueued on pipeline_streams_[0]. */
+  void FanOutPipelinesFromPrimary();
+  /*! \brief Order pipeline_streams_[0] after pipeline_streams_[1..used_pipelines-1], reset active_pipeline_ to 0,
+   *  and record construct_done_events_[0] and subtract_done_events_[0] on pipeline_streams_[0]. */
+  void JoinPipelinesToPrimary(int used_pipelines);
   void ZeroHistForLeaf(int leaf_index);
 
   /*! \brief Selective grow-then-prune: zero the histogram slots freed by
@@ -582,6 +599,13 @@ class CUDAHistogramConstructor {
     const int num_pairs,
     const bool any_pair_needs_bit_change_copy);
 
+  /*! \brief cuda_plan key final_level_sub_in_find: on the final searched level of a complete quantized device_tree,
+   *  skip SubtractHistogram and CopyChangedNumBitHistogram, running only FixHistogram on the smaller child when
+   *  need-fix features exist, and record subtract_done_events_[0] so the finder's stream wait completes */
+  void FixOnlyHistogramsForLevel(
+    const CUDAHybridPairDescriptor* pair_descs,
+    const int num_pairs);
+
   /*! \brief minimum rows-per-thread cap of the batched construct grid sizing
    *  (baked constant FalcataPlan::batch_construct_min_rows_per_thread;
    *  0 = per-leaf sizing). Shared by the host
@@ -669,12 +693,60 @@ class CUDAHistogramConstructor {
     device_level_state_ = dls;
     device_level_whole_tree_ = dls != nullptr && whole_tree;
   }
+  /*! \brief cuda_plan key device_graph_indirect: per-tree runtime params in device memory (nullptr: direct args) */
+  void SetDeviceTreeGraphParams(const CUDADeviceTreeGraphParams* params) {
+    device_tree_graph_params_ = params;
+  }
+  /*! \brief cuda_plan key device_graph_indirect: true when compact-view histogram construct can vary per tree */
+  bool UseDeviceGraphIndirect() const {
+    return FalcataPlan::Get().device_graph_indirect && use_compact_view_;
+  }
+  /*! \brief cuda_plan key device_graph_indirect: populate histogram-side per-tree runtime params before upload */
+  void FillDeviceTreeGraphParams(CUDADeviceTreeGraphParams* params,
+                                 const CUDADeviceLevelConstructShape& shape) const;
+  /*! \brief cuda_plan key device_graph_indirect: coarse bucket for dense compact column count per partition */
+  static int BucketDenseCompactCols(const int cc) {
+    if (cc <= 32) return std::max(1, cc);
+    if (cc <= 64) return ((cc + 3) / 4) * 4;
+    if (cc <= 128) return ((cc + 7) / 8) * 8;
+    const int rounded = ((cc + 15) / 16) * 16;
+    return cc <= NUM_THREADS_PER_BLOCK ? std::min(rounded, NUM_THREADS_PER_BLOCK) : rounded;
+  }
+  /*! \brief cuda_plan key device_graph_indirect: bucketed (block_dim_x, block_dim_y) for compact dense constructs */
+  void BucketDenseCompactBlockDim(const int quant_bins, int* block_dim_x, int* block_dim_y) const {
+    const int cc = BucketDenseCompactCols(std::max(1, max_num_compact_cols_per_partition_));
+    const int bx = cc > NUM_THREADS_PER_BLOCK ? (cc + 1) / 2 : cc;
+    int by = std::max(1, BatchedConstructThreads() / bx);
+    by = HybridQuantConstructBlockDimY(by, quant_bins);
+    *block_dim_x = bx;
+    *block_dim_y = by;
+  }
+  /*! \brief cuda_plan key device_graph_indirect: coarse bucket for dynamic shared memory (4 KB granularity).
+   *  Never shrinks below exact_bytes; caps rounded buckets at max_bytes to leave room for static shared memory. */
+  static size_t BucketDeviceLevelSmemBytes(const size_t exact_bytes, const size_t max_bytes) {
+    if (exact_bytes >= max_bytes) {
+      return exact_bytes;
+    }
+    constexpr size_t kStep = 4096;
+    const size_t rounded = ((exact_bytes + kStep - 1) / kStep) * kStep;
+    return std::min(max_bytes, std::max(exact_bytes, rounded));
+  }
+  /*! \brief block threads of FixSubtractUsedFeaturesBatchedKernel (bucketed under device_graph_indirect) */
+  int FixSubtractUsedFeaturesThreads(const bool indirect) const {
+    if (!(any_feature_unused_bytree_ && used_feature_info_ok_ && FalcataPlan::Get().fix_subtract_fused)) {
+      return 0;
+    }
+    const int threads = std::max(32, (num_used_feature_info_ + 31) / 32 * 32);
+    if (!indirect) return threads;
+    return threads <= 64 ? 64 : (threads <= 128 ? 128 : (threads <= 256 ? 256 : 512));
+  }
   /*! \brief cuda_plan key device_levels: whether this tree's multi-pair level constructs take the dense batched
    *  kernel (the one with the device block map), not the pair-joint family */
   bool DeviceLevelConstructSupported();
   /*! \brief cuda_plan key device_level_graph: the pointers and per-tree shape a captured level search bakes in */
   void DeviceLevelGraphKey(std::vector<const void*>* key,
                            const CUDADeviceLevelConstructShape* shape = nullptr) const {
+    const bool indirect = UseDeviceGraphIndirect() && shape != nullptr;
     // Whole-row code-word device constructs launch exclusively through LaunchDeviceLevelPairJoint. Their actual
     // block/grid/shared-memory/row-grouping shape replaces the preliminary per-partition maxima: neither maximum
     // is passed to that kernel, fix/subtract, or the finder. All true kernel args and buffer identities stay keyed.
@@ -695,6 +767,8 @@ class CUDAHistogramConstructor {
     key->push_back(static_cast<const void*>(cuda_gradients_));
     key->push_back(static_cast<const void*>(cuda_hessians_));
     key->push_back(static_cast<const void*>(cuda_gradients_hessians_.RawDataReadOnly()));
+    key->push_back(nq_fixed_prescale_valid_ ?
+      static_cast<const void*>(cuda_nonquant_fixed_gh_.RawDataReadOnly()) : nullptr);
     key->push_back(static_cast<const void*>(cuda_is_feature_used_bytree_.RawDataReadOnly()));
     key->push_back(static_cast<const void*>(cuda_is_column_used_bytree_.RawDataReadOnly()));
     key->push_back(any_feature_unused_bytree_ ? this : nullptr);
@@ -702,6 +776,36 @@ class CUDAHistogramConstructor {
     // EnsureDeviceLevelCapacity)
     key->push_back(use_quantized_grad_ ?
       static_cast<const void*>(hist_buffer_for_num_bit_change_.RawDataReadOnly()) : nullptr);
+    if (indirect) {
+      // cuda_plan key device_graph_indirect: per-tree counts (num_compact_columns_, whole_row_joint,
+      // num_used_feature_info_, etc.) are read from CUDADeviceTreeGraphParams; only kernel selection,
+      // buffer pointers, and bucketed launch geometry (grid/block/SMEM) remain in the graph key.
+      key->push_back(reinterpret_cast<const void*>(static_cast<uintptr_t>(code5_valid_ ? 1 : 0)));
+      key->push_back(reinterpret_cast<const void*>(static_cast<uintptr_t>(use_compact_view_ ? 1 : 0)));
+      const int active_code5_bits = (shape->pair_mode == 1 && shape->kernel_kind == 4) ? code5_bits_ : 0;
+      for (const int v : {active_code5_bits, compact_row_interleave_ ? 1 : 0,
+                          FixSubtractUsedFeaturesThreads(/*indirect=*/true),
+                          used_feature_info_ok_ ? 1 : 0, any_feature_unused_bytree_ ? 1 : 0,
+                          nibble_pending_ ? 1 : 0}) {
+        key->push_back(reinterpret_cast<const void*>(static_cast<intptr_t>(v)));
+      }
+      key->push_back(static_cast<const void*>(cuda_used_feature_info_.RawDataReadOnly()));
+      // cuda_plan key pair_code5_flat_table: the marginal table the code-word epilogue takes by pointer (it grows to
+      // the largest tree's entry count); the count itself is read from the graph params
+      key->push_back(use_compact_view_ ?
+        static_cast<const void*>(compact_pair_marginal_descs_.RawDataReadOnly()) : nullptr);
+      if (FalcataDebug().diag) {
+        fprintf(stderr, "[hybrid-diag] device_tree: layout partcols=%d partjoint=%d construct=%d\n",
+                max_num_compact_cols_per_partition_, compact_pair_joint_max_, shape->kernel_kind);
+      }
+      for (const int v : {shape->pair_mode, shape->kernel_kind, shape->block_y, shape->grid_x, shape->block_x,
+                          shape->smem_bytes, shape->slot, shape->slot_device_slots,
+                          shape->whole_row_partitions > 0 ? 1 : 0,
+                          shape->code5_flat, shape->code5_epilogue_mode}) {
+        key->push_back(reinterpret_cast<const void*>(static_cast<intptr_t>(v)));
+      }
+      return;
+    }
     // the compact view's construct block shape follows the per-tree sampled column count
     key->push_back(reinterpret_cast<const void*>(static_cast<uintptr_t>(
       whole_code_words || !use_compact_view_ ? 0 : std::max(1, max_num_compact_cols_per_partition_))));
@@ -749,7 +853,8 @@ class CUDAHistogramConstructor {
   /*! \brief cuda_plan key device_level_graph, non-quantized training: the construct instantiation a captured level
    *  bakes in (fixed point, interleaved gradient pairs, fp32 histograms) */
   int NonquantDeviceLevelKey() const {
-    return (NonquantFixedActive() ? 1 : 0) | (gh_interleave_valid_ ? 2 : 0) | (hist_fp32_ ? 4 : 0);
+    return (NonquantFixedActive() ? 1 : 0) | (gh_interleave_valid_ ? 2 : 0) | (hist_fp32_ ? 4 : 0) |
+           (nq_fixed_prescale_valid_ ? 8 : 0);
   }
   /*! \brief cuda_plan key device_levels: block rows (times the grid's x) a device level's construct launches */
   static int DeviceLevelConstructTargetBlocks();
@@ -759,7 +864,7 @@ class CUDAHistogramConstructor {
    *  pair (blockIdx of the batched kernels) or per pipeline (the per-pair host path, sized at Init), and stores the
    *  packed 16+16-bit larger-leaf histogram entry, an int32 by construction */
   size_t BitChangeScratchEntries(const int max_pairs) const {
-    return (static_cast<size_t>(std::max(max_pairs, 0)) * static_cast<size_t>(num_total_bin_) + 1) / 2;
+    return (static_cast<size_t>(std::max(max_pairs, 0)) * BitChangePairStride(num_total_bin_) + 1) / 2;
   }
   /*! \brief cuda_plan key device_levels: the bit-change scratch for a level of max_pairs pairs */
   void EnsureDeviceLevelCapacity(const int max_pairs) {
@@ -820,6 +925,24 @@ class CUDAHistogramConstructor {
   // features not selected by feature_fraction sampling.
   void SetFeatureUsedBytree(const std::vector<int8_t>& is_feature_used_bytree);
 
+  struct PrecomputedFeatureState {
+    bool any_feature_unused = false;
+    bool used_feature_info_ok = false;
+    int num_used_feature_info = 0;
+  };
+  bool PrecomputeSetFeatureUsedBytree(const std::vector<int8_t>& is_feature_used_bytree,
+                                      PrefillMetaBatch* batch,
+                                      PrecomputedFeatureState* out) const;
+  void ApplyPrecomputedSetFeatureUsedBytree(const PrecomputedFeatureState& pre);
+
+  /*! \brief Whether GPU compact data prefill into compact_data_uint8_t_alt_ avoids splitting a used fused root hist. */
+  bool ShouldPrefillCompactData(bool root_is_every_row, bool fused_root_shape) const;
+
+  /*! \brief Whether the alt compact buffer has been allocated (so a swap may hand a live buffer back to alt). */
+  bool has_alt_compact_buffer() const { return compact_data_uint8_t_alt_.Size() > 0; }
+
+  cudaStream_t prefetch_stream() const { return prefetch_stream_; }
+
   // Build a compact view of the bin matrix that contains ONLY the columns
   // selected by this tree's feature_fraction sample. Applies at ANY
   // 0 < feature_fraction < 1 (the only gates are "no columns sampled out" and
@@ -832,18 +955,25 @@ class CUDAHistogramConstructor {
   // the full-data path when sampling is disabled or the layout is unsupported.
   bool BuildCompactView(const std::vector<int8_t>& is_feature_used_bytree);
 
-  /*! \brief Prefill the NEXT tree's compact column view into the inactive
-   *  (alt) buffer on prefetch_stream_, overlapping the current tree's
-   *  training (cuda_plan key compact_prefill). The fill only reads the static
-   *  row-major bin matrix plus next-tree slot tables, so the produced bytes
-   *  are identical to what BuildCompactView would fill synchronously —
-   *  BuildCompactView detects the matching bitmap, swaps buffers and skips
-   *  its fill. Device-resident fill paths only (host-mapped sources fall back
-   *  to the synchronous path). No-op when the compact view is ineligible. */
-  void PrefillNextCompactView(const std::vector<int8_t>& is_feature_used_bytree);
+  /*! \brief Prefill the NEXT tree's compact column view (nibble, 8-bit, codec,
+   *  or pair_code5/code6/radix view) and its compact metadata into the inactive
+   *  (alt) buffers on low-priority prefetch_stream_, overlapping the current
+   *  tree's GPU execution (cuda_plan key compact_prefill_dt / compact_prefill).
+   *  The fill only reads static dataset storage and dedicated prefill metadata,
+   *  leaving the active tree's buffers and metadata untouched. */
+  void PrefillNextCompactView(const std::vector<int8_t>& is_feature_used_bytree,
+                              bool allow_code5 = false);
 
-  /*! \brief Drop any pending prefill (config/data/bagging reset). */
+  /*! \brief Drop any pending prefill (config/data/bagging reset or destructor). */
   void InvalidateCompactPrefill();
+
+  /*! \brief Record that the previous tree's stream-0 / blocking-stream work has
+   *  been queued, so the next prefill into *_alt_ buffers waits for it on the GPU. */
+  void RecordPrevTreeDone();
+
+  /*! \brief Order `stream` after the prefill event that produced this tree's
+   *  compact view (no-op if this tree's compact view was built synchronously). */
+  void WaitForCompactPrefillOnStream(cudaStream_t stream);
 
   bool compact_view_active() const { return use_compact_view_; }
 
@@ -1038,6 +1168,14 @@ class CUDAHistogramConstructor {
     const data_size_t max_num_data_in_smaller_leaf,
     const data_size_t* level_smaller_num_data);
 
+  /*! \brief Quantized batched level construct (independent of HIST_TYPE, SHARED_HIST_SIZE, and USE_GH2). */
+  template <typename BIN_TYPE>
+  void LaunchConstructHistogramBatchedQuantInner0(
+    const CUDAHybridPairDescriptor* pair_descs,
+    const int num_pairs,
+    const data_size_t max_num_data_in_smaller_leaf,
+    const data_size_t* level_smaller_num_data);
+
   /*! \brief USE_GH2: feed the construct kernel the interleaved float2
    *  gradient/hessian copy (see GHInterleaveEnabled); compile-time so the
    *  non-interleaved instantiation stays identical to the historical kernel */
@@ -1135,6 +1273,10 @@ class CUDAHistogramConstructor {
     const int num_pairs,
     const bool any_pair_needs_bit_change_copy);
 
+  void LaunchFixOnlyHistogramBatchedKernel(
+    const CUDAHybridPairDescriptor* pair_descs,
+    const int num_pairs);
+
   // ---- small-leaf level launchers (hybrid growth, non-quantized only) ----
 
   /*! \brief fused fix + subtract of the small-leaf path: one launch does both
@@ -1144,10 +1286,13 @@ class CUDAHistogramConstructor {
    *  for both leaves with the identical arithmetic, so the result is
    *  bit-identical to the sequential fix -> subtract launches. */
   /*! \brief grid.x of the fused small-leaf fix + subtract: its subtract blocks
-   *  (one element per thread) and its fix blocks (kFixGroupFeatures need-fix
-   *  features each) */
+   *  (one element per thread, or 16-byte vector per thread under hist_subtract_vec4)
+   *  and its fix blocks (kFixGroupFeatures need-fix features each) */
   int FixSubtractSmallLeafSubtractBlocks() const {
-    return (2 * num_total_bin_ + FIX_HISTOGRAM_BLOCK_SIZE - 1) / FIX_HISTOGRAM_BLOCK_SIZE;
+    const int threads = FalcataPlan::Get().hist_subtract_vec4
+      ? (hist_fp32_ ? (num_total_bin_ + 1) / 2 : num_total_bin_)
+      : 2 * num_total_bin_;
+    return (threads + FIX_HISTOGRAM_BLOCK_SIZE - 1) / FIX_HISTOGRAM_BLOCK_SIZE;
   }
   int FixSubtractSmallLeafGridX() const {
     const int num_need_fix = static_cast<int>(need_fix_histogram_features_.size());
@@ -1161,7 +1306,8 @@ class CUDAHistogramConstructor {
     return use_quantized_grad_ && !need_fix_histogram_features_.empty() && FalcataPlan::Get().fix_subtract_masked;
   }
   int FixSubtractMaskedSubtractBlocks() const {
-    return (num_total_bin_ + fix_subtract_masked_block_ - 1) / fix_subtract_masked_block_;
+    const int threads = FalcataPlan::Get().hist_subtract_vec4 ? (num_total_bin_ + 3) / 4 : num_total_bin_;
+    return (threads + fix_subtract_masked_block_ - 1) / fix_subtract_masked_block_;
   }
   int FixSubtractMaskedGridX() const {
     return FixSubtractMaskedSubtractBlocks() + static_cast<int>(need_fix_histogram_features_.size());
@@ -1259,6 +1405,7 @@ class CUDAHistogramConstructor {
   cudaStream_t pipeline_streams_[kNumHistPipelines] = {};
   cudaEvent_t construct_done_events_[kNumHistPipelines] = {};
   cudaEvent_t subtract_done_events_[kNumHistPipelines] = {};
+  cudaEvent_t pipeline_fanout_event_ = nullptr;
   int active_pipeline_ = 0;
   /*! \brief indices of feature whose histograms need to be fixed */
   std::vector<int> need_fix_histogram_features_;
@@ -1279,6 +1426,8 @@ class CUDAHistogramConstructor {
   /*! \brief cuda_plan key device_levels: see SetDeviceLevelState */
   const CUDADeviceLevelState* device_level_state_ = nullptr;
   bool device_level_whole_tree_ = false;
+  /*! \brief cuda_plan key device_graph_indirect: see SetDeviceTreeGraphParams */
+  const CUDADeviceTreeGraphParams* device_tree_graph_params_ = nullptr;
 
 
   // CUDA memory, held by this object
@@ -1296,7 +1445,7 @@ class CUDAHistogramConstructor {
   /*! \brief CUDA histograms */
   CUDAVector<hist_t> cuda_hist_;
   /*! \brief the gradient buffer and size of the L2 access-policy window the construct streams hold (BeforeTrain) */
-  const score_t* l2_window_base_ = nullptr;
+  const void* l2_window_base_ = nullptr;
   size_t l2_window_bytes_ = 0;
   /*! \brief LaunchZeroHistSlotsKernel: the slot list on the device */
   CUDAVector<int> cuda_zero_slots_;
@@ -1423,9 +1572,11 @@ class CUDAHistogramConstructor {
   CUDAVector<uint8_t> compact_data_uint8_t_;
   CUDAVector<uint8_t> compact_data_uint8_t_alt_;
   cudaEvent_t fill_done_event_alt_ = nullptr;
+  cudaEvent_t prefill_meta_done_event_ = nullptr;
+  cudaEvent_t prev_tree_done_event_ = nullptr;
   cudaStream_t prefetch_stream_ = nullptr;
 
-  // --- compact-view prefill (cuda_plan key compact_prefill) -----------------
+  // --- compact-view prefill (cuda_plan keys compact_prefill_dt / compact_prefill) ---
   /*! \brief Host layout scan shared by the sync fill and the prefill. */
   struct CompactLayout {
     std::vector<int> part_col_offsets;        // [P+1] cumulative compact cols
@@ -1442,17 +1593,82 @@ class CUDAHistogramConstructor {
     /*! \brief nibble rows stored contiguously across partitions (see PackedPartitionRows) */
     bool row_interleave = false;
   };
+  struct PrefillHostState {
+    std::vector<int> src_cols_host;
+    std::vector<size_t> slot_byte_host;
+    std::vector<int> slot_stride_host;
+    std::vector<int> slot_col_host;
+    int pair_joint_max = 0;
+    int pair_joint_total = 0;
+    bool row_interleave = false;
+    int row_bytes = 0;
+    int max_compact_per_p = 0;
+    int total_compact = 0;
+    bool is_4bit = false;
+    PackCodecId codec = PackCodecId::kNibble4;
+    bool code5_valid = false;
+    int code5_row_words = 0;
+    int code5_bits = 5;
+    bool nibble_pending = false;
+    int nibble_pending_slots = 0;
+    const uint8_t* nibble_pending_src = nullptr;
+    // the 4-bit fill the prefill launched, for the diagnostic line of the tree that takes it
+    bool fill_tiled = false;
+    int fill_byte_slots = 0;
+    int fill_partitions = 0;
+  };
   bool ScanCompactLayout(const std::vector<int8_t>& is_feature_used_bytree,
                          CompactLayout* layout) const;
+  size_t CompactBufferUpperBound(const CompactLayout& layout) const;
+  void EnsureCompactPartitionHistOffsets();
+  void BuildCompactMetaHost(const CompactLayout& layout,
+                            std::vector<int>* src_cols_host,
+                            std::vector<size_t>* slot_byte_host,
+                            std::vector<int>* slot_stride_host,
+                            std::vector<int>* slot_col_host,
+                            std::vector<uint32_t>* col_meta_h,
+                            int* pair_joint_max,
+                            int* pair_joint_total,
+                            int* max_compact_per_p) const;
   /*! \brief Build fill metadata from a layout and launch the device fill
-   *  kernel into dst on the given stream. async_meta=true stages the metadata
-   *  through pinned memory with cudaMemcpyAsync (prefill; must not touch the
-   *  synchronizing default stream while training kernels are in flight). */
+   *  kernel into dst on the given stream. */
   void LaunchCompactFill(const CompactLayout& layout, uint8_t* dst,
                          cudaStream_t stream, bool async_meta);
   /*! \brief bitmap the pending prefill was built for; empty = no prefill */
   std::vector<int8_t> prefill_bitmap_;
   bool prefill_valid_ = false;
+  bool prefill_in_flight_ = false;
+  bool prefill_meta_pending_ = false;
+  bool prev_tree_done_recorded_ = false;
+  bool compact_view_from_prefill_ = false;
+  bool compact_partition_hist_offsets_uploaded_ = false;
+  PrefillHostState prefill_host_;
+  // Double-buffered compact layout & code5 metadata (swapped in lockstep with compact_data_uint8_t_alt_)
+  CUDAVector<int> compact_packed_partition_byte_offsets_alt_;
+  CUDAVector<int> compact_feature_partition_column_index_offsets_alt_;
+  CUDAVector<uint32_t> compact_column_hist_offsets_alt_;
+  CUDAVector<uint8_t> code5_table_alt_;
+  CUDAVector<size_t> code5_bs_src_nib0_alt_;
+  CUDAVector<size_t> code5_bs_src_nib1_alt_;
+  CUDAVector<int> code5_bs_src_stride_nib_alt_;
+  CUDAVector<size_t> code5_bs_dst_byte_alt_;
+  CUDAVector<int> code5_bs_dst_stride_alt_;
+  // Dedicated prefill-only fill metadata (never touched by live LaunchCompactFill)
+  CUDAVector<size_t> prefill_bs_src_nib0_;
+  CUDAVector<size_t> prefill_bs_src_nib1_;
+  CUDAVector<int> prefill_bs_src_stride_nib_;
+  CUDAVector<size_t> prefill_bs_dst_byte_;
+  CUDAVector<int> prefill_bs_dst_stride_;
+  CUDAVector<size_t> prefill_slot_src_byte_;
+  CUDAVector<int> prefill_slot_src_stride_;
+  CUDAVector<size_t> prefill_slot_dst_byte_;
+  CUDAVector<int> prefill_slot_dst_stride_;
+  CUDAVector<size_t> prefill_col_src_nib_base_;
+  CUDAVector<int> prefill_col_src_stride_nib_;
+  CUDAVector<size_t> prefill_ws_dst_byte_;
+  CUDAVector<int> prefill_ws_dst_stride_;
+  CUDAVector<int> prefill_ws_first_col_;
+  CUDAVector<uint8_t> prefill_ws_ndig_;
   /*! \brief global column-major nibble copy of the packed bin matrix
    *  (cuda_plan key colmajor_fill; empty = unavailable, colmajor_pad_ == 0).
    *  Fill metadata for it is stride-1 with base col*colmajor_pad_. */
@@ -1617,6 +1833,12 @@ class CUDAHistogramConstructor {
   CUDAVector<int> nq_scale_;
   CUDAVector<double> nq_inv_scale_;
   CUDAVector<uint32_t> nq_absmax_bits_;
+  // cuda_plan key nonquant_fixed_prescale: per-tree pre-scaled (grad, hess) fixed-point int64 pairs (lazily resized
+  // to num_data_ only when fixed-point nonquant is active)
+  CUDAVector<longlong2> cuda_nonquant_fixed_gh_;
+  bool nq_fixed_prescale_valid_ = false;
+  bool nq_fixed_prescale_oom_warned_ = false;
+  bool nq_fixed_prescale_diag_logged_ = false;
   // set while the batched construct launches its fixed-point instantiation: the kernel applies the exponents,
   // and the launch sites pass the fixed table's dynamic shared memory
   bool nq_fixed_launch_ = false;

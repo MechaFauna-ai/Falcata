@@ -51,8 +51,6 @@ void CUDALambdarankNDCG::Init(const Metadata& metadata, data_size_t num_data) {
   }
   cuda_discount_.InitFromHostVector(discount);
   lambda_tables_.discount = cuda_discount_.RawData();
-  const int device_index = GetCUDADevice(__FILE__, __LINE__);
-  CUDASUCCESS_OR_FATAL(cudaDeviceGetAttribute(&device_warp_size_, cudaDevAttrWarpSize, device_index));
 }
 
 
@@ -74,8 +72,7 @@ void CUDARankXENDCG::Init(const Metadata& metadata, data_size_t num_data) {
     rand_states[i] = static_cast<uint32_t>(seed_) + static_cast<uint32_t>(i);
   }
   cuda_query_rand_states_.InitFromHostVector(rand_states);
-  cuda_item_rands_.Resize(static_cast<size_t>(num_data));
-  if (max_items_in_query_aligned_ >= 2048) {
+  if (max_items_in_query_aligned_ > 2048) {
     cuda_params_buffer_.Resize(static_cast<size_t>(num_data_));
   }
 }

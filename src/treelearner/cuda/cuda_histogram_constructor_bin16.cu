@@ -16,8 +16,7 @@ template void CUDAHistogramConstructor::LaunchConstructHistogramBatchedKernelInn
 template void CUDAHistogramConstructor::LaunchConstructHistogramBatchedKernelInner0<float, SP_SHARED_HIST_SIZE, uint16_t, false>(const CUDAHybridPairDescriptor*, const int, const data_size_t, const data_size_t*);
 template void CUDAHistogramConstructor::LaunchConstructHistogramBatchedKernelInner0<nq_fixed_t, DP_SHARED_HIST_SIZE, uint16_t, true>(const CUDAHybridPairDescriptor*, const int, const data_size_t, const data_size_t*);
 template void CUDAHistogramConstructor::LaunchConstructHistogramBatchedKernelInner0<nq_fixed_t, DP_SHARED_HIST_SIZE, uint16_t, false>(const CUDAHybridPairDescriptor*, const int, const data_size_t, const data_size_t*);
-template void CUDAHistogramConstructor::LaunchConstructHistogramBatchedKernelInner0<nq_fixed_t, SP_SHARED_HIST_SIZE, uint16_t, true>(const CUDAHybridPairDescriptor*, const int, const data_size_t, const data_size_t*);
-template void CUDAHistogramConstructor::LaunchConstructHistogramBatchedKernelInner0<nq_fixed_t, SP_SHARED_HIST_SIZE, uint16_t, false>(const CUDAHybridPairDescriptor*, const int, const data_size_t, const data_size_t*);
+template void CUDAHistogramConstructor::LaunchConstructHistogramBatchedQuantInner0<uint16_t>(const CUDAHybridPairDescriptor*, const int, const data_size_t, const data_size_t*);
 
 template bool TryEnsureQuantDenseDynSharedMemoryForBin<uint16_t>(size_t);
 

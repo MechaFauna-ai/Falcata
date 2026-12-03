@@ -1295,8 +1295,8 @@ def build_cells():
             rounds=rounds,
             equal_to=base,
         )
-    # bagging_fused_scan: small and large bags, a bag reused for three rounds, and bigrow's 1.6M training rows: 1563
-    # blocks of 1024, more than one block of the base kernel's scan, so its carry runs across passes
+    # bagging_fused_scan: small and large bags, a bag reused for three rounds, and bigrow's 1.6M training rows
+    # (1563 tiles of 1024, exercising partial tile and non-multiple-of-4 tile count in the int4 base scan)
     for name, bag_params in [
         ("quant-bagged", bag),
         ("quant-bag05", {"bagging_fraction": 0.05, "bagging_freq": 1}),
@@ -1494,14 +1494,20 @@ def build_cells():
         ]:
             base = f"{profile}/r8-{name}"
             cell(base, profile, params)
-            plan = params.get("cuda_plan", "auto") + ",split_packed_read8:off"
+            cell(
+                f"{profile}/flip-orig_split_view-{name}",
+                profile,
+                {**params, "cuda_plan": params.get("cuda_plan", "auto") + ",orig_split_view:off"},
+                equal_to=base,
+            )
+            plan = params.get("cuda_plan", "auto") + ",orig_split_view:off,split_packed_read8:off"
             cell(f"{profile}/flip-split_packed_read8-{name}", profile, {**params, "cuda_plan": plan}, equal_to=base)
             if name == "quant":
                 # the cost rule (split_packed_read8_cost) only chooses between the strided read and the gather
                 cell(
                     f"{profile}/flip-split_packed_read8_cost-{name}",
                     profile,
-                    {**params, "cuda_plan": "auto,split_packed_read8_cost:off"},
+                    {**params, "cuda_plan": "auto,orig_split_view:off,split_packed_read8_cost:off"},
                     equal_to=base,
                 )
                 cell(

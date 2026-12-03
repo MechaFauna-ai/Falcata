@@ -2,8 +2,11 @@
 import inspect
 import itertools
 import math
+import os
 import re
+import subprocess
 import sys
+import types
 import warnings
 from functools import partial
 from pathlib import Path
@@ -31,6 +34,7 @@ from falcata.compat import (
     pd_DataFrame,
     pd_Series,
 )
+from falcata.sklearn import _cached_class_param_names
 
 from .utils import (
     BuildInfo,
@@ -2416,3 +2420,175 @@ def test_eval_X_eval_y_eval_set_equivalence():
     assert gbm2.evals_result_["valid_0"]["l2"] != gbm2.evals_result_["valid_1"]["l2"], (
         "Evaluation results for the 2 validation sets are not different. This might mean they weren't both used."
     )
+
+
+def test_sklearn_cuda_array_interface_passthrough_and_validation(monkeypatch):
+    rng = np.random.default_rng(19)
+    X = rng.normal(size=(64, 5)).astype(np.float32)
+    y_reg = X[:, 0] - X[:, 2]
+    y_bin = (y_reg > 0).astype(np.int32)
+
+    reg = lgb.FalcataRegressor(n_estimators=6, verbose=-1, random_state=1).fit(X, y_reg)
+    clf = lgb.FalcataClassifier(n_estimators=6, verbose=-1, random_state=1).fit(X, y_bin)
+
+    class _DummyCAI:
+        def __init__(self, shape):
+            self.__cuda_array_interface__ = {"shape": shape, "typestr": "<f4", "data": (1, False), "version": 3}
+
+        def __array__(self, *args, **kwargs):
+            raise AssertionError("device array must not be copied to host NumPy")
+
+    # 1. Validation errors on malformed/wrong-shape CAI inputs
+    with pytest.raises(ValueError, match="Expected 2D array"):
+        reg.predict(_DummyCAI((5,)))
+    with pytest.raises(ValueError, match="minimum of 1 is required"):
+        reg.predict(_DummyCAI((0, 5)))
+    with pytest.raises(ValueError, match="expecting 5 features"):
+        reg.predict(_DummyCAI((4, 3)))
+
+    # 2. Zero-copy passthrough (exact object identity forwarded to Booster.predict)
+    seen = {}
+    ref_reg = reg.predict(X[:4])
+
+    def fake_reg_predict(data, **kwargs):
+        seen["data"] = data
+        seen["kwargs"] = kwargs
+        return ref_reg
+
+    monkeypatch.setattr(reg._Booster, "predict", fake_reg_predict)
+    cai_ok = _DummyCAI((4, 5))
+    out = reg.predict(cai_ok)
+    assert seen["data"] is cai_ok
+    np.testing.assert_array_equal(out, ref_reg)
+
+    # predict_disable_shape_check=True allows different column count
+    cai_wide = _DummyCAI((4, 7))
+    reg.predict(cai_wide, predict_disable_shape_check=True)
+    assert seen["data"] is cai_wide
+
+    # 3. Param cache key, direct attribute mutation, set_params, unhashable subclass, and library-free import
+    reg_names = _cached_class_param_names(lgb.FalcataRegressor)
+    assert {"n_jobs", "num_leaves", "learning_rate"}.issubset(reg_names)
+
+    reg2 = lgb.FalcataRegressor(n_estimators=6, verbose=-1, n_jobs=1, random_state=1).fit(X, y_reg)
+    dict_before = reg2.__dict__.copy()
+    p1 = reg2.predict(X[:8])
+    assert reg2.__dict__ == dict_before
+
+    captured = {}
+    orig_predict = reg2._Booster.predict
+
+    def spy_predict(data, **kw):
+        captured.clear()
+        captured.update(kw)
+        return orig_predict(data, **kw)
+
+    monkeypatch.setattr(reg2._Booster, "predict", spy_predict)
+    reg2.predict(X[:8])
+    assert captured["num_threads"] == 1
+    assert captured["verbose"] == -1
+    reg2.n_jobs = 2
+    p2 = reg2.predict(X[:8])
+    assert captured["num_threads"] == 2
+    np.testing.assert_array_equal(p1, p2)
+    reg2.set_params(n_jobs=3, verbose=0)
+    reg2.predict(X[:8])
+    assert captured["num_threads"] == 3
+    assert captured["verbose"] == 0
+    p_es = reg2.predict(X[:8], pred_early_stop=True, pred_early_stop_freq=1, pred_early_stop_margin=0.0)
+    assert p_es.shape == (8,)
+
+    # Unhashable estimator subclass (__eq__ without __hash__) must not raise TypeError in WeakKeyDictionary
+    class _UnhashableRegressor(lgb.FalcataRegressor):
+        def __eq__(self, other):
+            return self is other
+
+        __hash__ = None
+
+    unhash_reg = _UnhashableRegressor(n_estimators=4, verbose=-1, n_jobs=1, random_state=1).fit(X, y_reg)
+    assert unhash_reg.predict(X[:4]).shape == (4,)
+
+    # Invalid ndarray inputs still fall through to sklearn validate_data and raise
+    with pytest.raises(ValueError, match="features"):
+        reg2.predict(X[:4, :3])
+    with pytest.raises(ValueError, match="2D array"):
+        reg2.predict(X[0])
+    with pytest.raises(ValueError, match="minimum of 1 is required"):
+        reg2.predict(X[:0])
+    with pytest.raises(ValueError, match="could not convert string to float"):
+        reg2.predict(np.array([["a"] * 5], dtype=object))
+
+    # Library-free import (FALCATA_BUILD_DOC=True) must succeed without calling C API at import time
+    env = dict(os.environ, FALCATA_BUILD_DOC="True")
+    doc_proc = subprocess.run(
+        [sys.executable, "-c", "import falcata, falcata.sklearn"],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert doc_proc.returncode == 0, doc_proc.stderr
+
+    # 4. Binary & multiclass classifier predict_proba / predict with CuPy- and Torch-style device outputs
+    class _FakeCupyOut:
+        __module__ = "cupy._core.core"
+
+        def __init__(self, arr):
+            self._arr = arr
+            self.__cuda_array_interface__ = {"shape": arr.shape, "typestr": "<f8", "data": (1, False), "version": 3}
+
+        def __rsub__(self, lhs):
+            return lhs - self._arr
+
+        def argmax(self, axis=1):
+            return _FakeCupyOut(self._arr.argmax(axis=axis))
+
+        def get(self):
+            return self._arr
+
+    class _FakeTorchOut:
+        __module__ = "torch"
+
+        def __init__(self, arr):
+            self._arr = arr
+            self.__cuda_array_interface__ = {"shape": arr.shape, "typestr": "<f8", "data": (1, False), "version": 3}
+
+        def __rsub__(self, lhs):
+            return lhs - self._arr
+
+        def argmax(self, dim=1):
+            return _FakeTorchOut(self._arr.argmax(axis=dim))
+
+        def cpu(self):
+            return self
+
+        def numpy(self):
+            return self._arr
+
+    fake_cupy = types.SimpleNamespace(
+        stack=lambda pair, axis=1: _FakeCupyOut(np.stack((pair[0], pair[1]._arr), axis=axis))
+    )
+    fake_torch = types.SimpleNamespace(
+        stack=lambda pair, dim=1: _FakeTorchOut(np.stack((pair[0], pair[1]._arr), axis=dim))
+    )
+
+    ref_prob = clf.booster_.predict(X[:4], device="cpu")
+    monkeypatch.setitem(sys.modules, "cupy", fake_cupy)
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+    for cls_out in (_FakeCupyOut, _FakeTorchOut):
+        monkeypatch.setattr(clf._Booster, "predict", lambda data, _c=cls_out, **kw: _c(ref_prob))
+        proba_dev = clf.predict_proba(cai_ok)
+        assert isinstance(proba_dev, cls_out)
+        host_proba = proba_dev.get() if hasattr(proba_dev, "get") else proba_dev.numpy()
+        np.testing.assert_array_equal(host_proba, np.vstack((1.0 - ref_prob, ref_prob)).transpose())
+        preds = clf.predict(cai_ok)
+        np.testing.assert_array_equal(preds, clf._le.inverse_transform((ref_prob >= 0.5).astype(int)))
+
+    # Multiclass classifier with device-array output
+    y_mc = (np.arange(len(X)) % 3).astype(np.int32)
+    clf_mc = lgb.FalcataClassifier(n_estimators=6, verbose=-1, random_state=1).fit(X, y_mc)
+    ref_mc = clf_mc.booster_.predict(X[:4], device="cpu")
+    for cls_out in (_FakeCupyOut, _FakeTorchOut):
+        monkeypatch.setattr(clf_mc._Booster, "predict", lambda data, _c=cls_out, **kw: _c(ref_mc))
+        assert isinstance(clf_mc.predict_proba(cai_ok), cls_out)
+        np.testing.assert_array_equal(clf_mc.predict(cai_ok), clf_mc._le.inverse_transform(ref_mc.argmax(axis=1)))

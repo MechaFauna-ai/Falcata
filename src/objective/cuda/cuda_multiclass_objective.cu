@@ -6,6 +6,7 @@
 
 #ifdef USE_CUDA
 
+#include <Falcata/cuda/cuda_algorithms.hpp>
 #include <Falcata/falcata_plan.h>
 
 #include <algorithm>
@@ -16,6 +17,9 @@
 #include "../../treelearner/cuda/cuda_pdl_launch.hpp"
 
 namespace Falcata {
+
+static_assert(GET_GRADIENTS_BLOCK_SIZE_MULTICLASS == ObjectiveFunction::CUDAPrecomputedGradMinMax::kBlockSize,
+              "grad_minmax_fuse requires 1024-row blocks");
 
 // Softmax over a row's num_class values in 2 global scratch passes over cuda_softmax_buffer (1 write + 1 read) plus 2
 // reads of cuda_scores, down from 7 scratch accesses + 1 score read: pass 1 reads cuda_scores directly for wmax, pass
@@ -62,60 +66,97 @@ __global__ void GetGradientsKernel_MulticlassSoftmax(
 // MAX_CLASS=32 holds 32 doubles (64 32-bit registers) per thread; at __launch_bounds__(1024) the 64-register cap forced
 // 120 B of local-memory stack spills per thread. Using 256-thread blocks for MAX_CLASS >= 32 lifts the cap so the array
 // stays in registers with zero spills.
-template <int MAX_CLASS>
+// FUSE_MINMAX (cuda_plan key grad_minmax_fuse) keeps 1024-thread blocks for every capacity: the discretizer consumes one
+// min/max partial per 1024 rows (CUDAPrecomputedGradMinMax::kBlockSize), indexed by blockIdx.x.
+template <int MAX_CLASS, bool FUSE_MINMAX = false>
 constexpr int SoftmaxRegistersBlockSize() {
-  return MAX_CLASS >= 32 ? 256 : GET_GRADIENTS_BLOCK_SIZE_MULTICLASS;
+  return (MAX_CLASS >= 32 && !FUSE_MINMAX) ? 256 : GET_GRADIENTS_BLOCK_SIZE_MULTICLASS;
 }
 
 // cuda_plan key softmax_registers: GetGradientsKernel_MulticlassSoftmax with the row's class scores in registers
 // instead of the global scratch. MAX_CLASS is a capacity: classes k >= num_class are never read, and the loops
 // (unrolled over the capacity) run the softmax operations in class order: the max from class 0 up, the exponentials
 // summed from 0.0 in class order, one division per class. The same doubles: bit-identical.
-template <bool USE_WEIGHT, int MAX_CLASS>
-__global__ void __launch_bounds__(SoftmaxRegistersBlockSize<MAX_CLASS>()) GetGradientsKernel_MulticlassSoftmaxRegisters(
+// FUSE_MINMAX (cuda_plan key grad_minmax_fuse) also emits one min/max partial per block for the gradient discretizer,
+// which requires 1024-row blocks: see SoftmaxRegistersBlockSize.
+template <bool USE_WEIGHT, int MAX_CLASS, bool FUSE_MINMAX = false>
+__global__ void __launch_bounds__(SoftmaxRegistersBlockSize<MAX_CLASS, FUSE_MINMAX>())
+GetGradientsKernel_MulticlassSoftmaxRegisters(
   const double* cuda_scores, const label_t* cuda_labels, const label_t* cuda_weights,
   const double factor, const int num_class, const data_size_t num_data,
-  score_t* cuda_out_gradients, score_t* cuda_out_hessians) {
+  score_t* cuda_out_gradients, score_t* cuda_out_hessians,
+  score_t* out_block_minmax = nullptr, const int num_blocks = 0) {
   PdlLaunchDependents();  // cuda_plan key pdl_level_chain: the next kernel (index fill, bagging count) may get resident
   const data_size_t data_index = static_cast<data_size_t>(threadIdx.x + blockIdx.x * blockDim.x);
-  if (data_index >= num_data) {
+  if (!FUSE_MINMAX && data_index >= num_data) {
     return;
   }
+  const bool valid = data_index < num_data;
   double p[MAX_CLASS];
-#pragma unroll
-  for (int k = 0; k < MAX_CLASS; ++k) {
-    if (k < num_class) {
-      p[k] = cuda_scores[static_cast<size_t>(num_data) * k + data_index];
-    }
-  }
-  double wmax = p[0];
-#pragma unroll
-  for (int k = 1; k < MAX_CLASS; ++k) {
-    if (k < num_class) {
-      wmax = max(p[k], wmax);
-    }
-  }
   double wsum = 0.0f;
+  int label = 0;
+  double weight = 1.0;
+  if (valid) {
 #pragma unroll
-  for (int k = 0; k < MAX_CLASS; ++k) {
-    if (k < num_class) {
-      p[k] = exp(p[k] - wmax);
-      wsum += p[k];
+    for (int k = 0; k < MAX_CLASS; ++k) {
+      if (k < num_class) {
+        p[k] = cuda_scores[static_cast<size_t>(num_data) * k + data_index];
+      }
     }
+    double wmax = p[0];
+#pragma unroll
+    for (int k = 1; k < MAX_CLASS; ++k) {
+      if (k < num_class) {
+        wmax = max(p[k], wmax);
+      }
+    }
+#pragma unroll
+    for (int k = 0; k < MAX_CLASS; ++k) {
+      if (k < num_class) {
+        p[k] = exp(p[k] - wmax);
+        wsum += p[k];
+      }
+    }
+    label = static_cast<int>(cuda_labels[data_index]);
+    weight = USE_WEIGHT ? static_cast<double>(cuda_weights[data_index]) : 1.0;
   }
-  const int label = static_cast<int>(cuda_labels[data_index]);
-  const double weight = USE_WEIGHT ? static_cast<double>(cuda_weights[data_index]) : 1.0;
+  __shared__ score_t s_buf[FUSE_MINMAX ? 2 : 1][4][WARPSIZE];
 #pragma unroll
   for (int k = 0; k < MAX_CLASS; ++k) {
     if (k < num_class) {
-      const double pk = p[k] / static_cast<double>(wsum);
-      const size_t idx = static_cast<size_t>(num_data) * k + data_index;
-      if (!USE_WEIGHT) {
-        cuda_out_gradients[idx] = static_cast<score_t>(label == k ? pk - 1.0f : pk);
-        cuda_out_hessians[idx] = static_cast<score_t>(factor * pk * (1.0f - pk));
-      } else {
-        cuda_out_gradients[idx] = static_cast<score_t>(label == k ? (pk - 1.0f) * weight : pk * weight);
-        cuda_out_hessians[idx] = static_cast<score_t>((factor * pk * (1.0f - pk)) * weight);
+      score_t g_min = kMaxScore;
+      score_t g_max = kMinScore;
+      score_t h_min = kMaxScore;
+      score_t h_max = kMinScore;
+      if (valid) {
+        const double pk = p[k] / static_cast<double>(wsum);
+        const size_t idx = static_cast<size_t>(num_data) * k + data_index;
+        score_t gk;
+        score_t hk;
+        if (!USE_WEIGHT) {
+          gk = static_cast<score_t>(label == k ? pk - 1.0f : pk);
+          hk = static_cast<score_t>(factor * pk * (1.0f - pk));
+        } else {
+          gk = static_cast<score_t>(label == k ? (pk - 1.0f) * weight : pk * weight);
+          hk = static_cast<score_t>((factor * pk * (1.0f - pk)) * weight);
+        }
+        cuda_out_gradients[idx] = gk;
+        cuda_out_hessians[idx] = hk;
+        if (FUSE_MINMAX) {
+          g_min = gk;
+          g_max = gk;
+          h_min = hk;
+          h_max = hk;
+        }
+      }
+      if (FUSE_MINMAX) {
+        const size_t stride = static_cast<size_t>(num_blocks);
+        score_t* base = out_block_minmax + static_cast<size_t>(k) * 4 * stride;
+        const int buf_id = k & 1;
+        ReduceBlockGradHessMinMax(g_min, g_max, h_min, h_max,
+                                  s_buf[buf_id][0], s_buf[buf_id][1], s_buf[buf_id][2], s_buf[buf_id][3],
+                                  base, base + stride, base + 2 * stride, base + 3 * stride,
+                                  static_cast<int>(blockIdx.x));
       }
     }
   }
@@ -157,6 +198,151 @@ __global__ void __launch_bounds__(SoftmaxRegistersBlockSize<MAX_CLASS>()) GetGra
 //   - Any row still failing a check runs MulticlassSoftmaxExactFallback (the exact original double expression).
 constexpr bool kSoftmaxLeanScoreIsFloat = std::is_same<score_t, float>::value;
 constexpr int kSoftmaxLeanBlockSize = 256;
+
+#if !defined(__HIP_PLATFORM_AMD__)
+constexpr int kSoftmaxLeanRowsPerThread = GET_GRADIENTS_BLOCK_SIZE_MULTICLASS / kSoftmaxLeanBlockSize;  // 4
+constexpr int kSoftmaxLeanNumWarps = kSoftmaxLeanBlockSize / WARPSIZE;  // 8
+static_assert(kSoftmaxLeanBlockSize * kSoftmaxLeanRowsPerThread == GET_GRADIENTS_BLOCK_SIZE_MULTICLASS,
+              "grad_minmax_fuse lean softmax requires 256 threads * 4 rows/thread = 1024-row chunks");
+static_assert(kSoftmaxLeanNumWarps == 8, "grad_minmax_fuse lean softmax expects 8 warps per block");
+
+// Per-1024-row chunk min/max reduction over cached gradients/hessians just written by this block
+// (L1/L2 for narrow K, L2 for wide K). After a single block-wide __syncthreads() makes all 256 threads'
+// global writes visible within the block, each warp reduces whole classes k = warp_id, warp_id + 8, ...
+// (32 coalesced rows/lane -> 1 warp shuffle per class, ZERO shared memory).
+//
+// NaN parity with ReduceMinMaxKernel / ReduceMinMaxChunkWarpKernel:
+//   - Without NaN, min and max are order-independent, so the per-lane strided scan equals the reference trees.
+//   - Min uses SelectMin, which keeps its left operand when either is NaN. The reference two-level tree therefore
+//     depends on where a NaN sits: a NaN at a warp tree's lane 0 (rows 32 w) becomes that warp's min, and the
+//     cross-warp tree then drops or keeps it by position. The strided scan reorders the operands and would give a
+//     different chunk min (and grad scale). So when any lane of the chunk sees a NaN gradient or hessian
+//     (__any_sync), the warp recomputes that chunk with ReduceChunkMinMaxReferenceTree, which repeats
+//     ReduceMinMaxChunkWarpKernel's operand order exactly.
+//   - Max uses CUDA max() (IEEE maxNum / fmaxf), which ignores NaN whenever any other row (or partial-chunk
+//     kMinScore pad) is non-NaN and returns NaN iff all 1024 entries are NaN, matching ShuffleReduceMaxWarp.
+// ReduceMinMaxChunkWarpKernel<false>'s reduction of one class's chunk (rows chunk_start + 32 w + l, padded with
+// kMaxScore / kMinScore past chunk_rem): warp w's shuffle trees over its 32 rows, lane w keeps their lane-0 results,
+// then the cross-warp tree. Lane 0 returns the partials, NaN and signed zero included. All 32 lanes must call it.
+__device__ __forceinline__ void ReduceChunkMinMaxReferenceTree(
+    const score_t* gradients, const score_t* hessians, const size_t cls_base,
+    const data_size_t chunk_rem, const bool full_chunk, const uint32_t lane,
+    score_t* g_min, score_t* g_max, score_t* h_min, score_t* h_max) {
+  score_t g_min_warp = 0.0f;
+  score_t g_max_warp = 0.0f;
+  score_t h_min_warp = 0.0f;
+  score_t h_max_warp = 0.0f;
+  for (int w = 0; w < WARPSIZE; ++w) {
+    const data_size_t local_row = static_cast<data_size_t>(w * WARPSIZE + static_cast<int>(lane));
+    score_t g_min_val = kMaxScore;
+    score_t g_max_val = kMinScore;
+    score_t h_min_val = kMaxScore;
+    score_t h_max_val = kMinScore;
+    if (full_chunk || local_row < chunk_rem) {
+      const size_t off = cls_base + static_cast<size_t>(local_row);
+      g_min_val = gradients[off];
+      g_max_val = g_min_val;
+      h_min_val = hessians[off];
+      h_max_val = h_min_val;
+    }
+    g_min_val = __shfl_sync(0xffffffff, ShuffleReduceMinWarp<score_t>(g_min_val, WARPSIZE), 0);
+    g_max_val = __shfl_sync(0xffffffff, ShuffleReduceMaxWarp<score_t>(g_max_val, WARPSIZE), 0);
+    h_min_val = __shfl_sync(0xffffffff, ShuffleReduceMinWarp<score_t>(h_min_val, WARPSIZE), 0);
+    h_max_val = __shfl_sync(0xffffffff, ShuffleReduceMaxWarp<score_t>(h_max_val, WARPSIZE), 0);
+    if (static_cast<int>(lane) == w) {
+      g_min_warp = g_min_val;
+      g_max_warp = g_max_val;
+      h_min_warp = h_min_val;
+      h_max_warp = h_max_val;
+    }
+  }
+  *g_min = ShuffleReduceMinWarp<score_t>(g_min_warp, WARPSIZE);
+  *g_max = ShuffleReduceMaxWarp<score_t>(g_max_warp, WARPSIZE);
+  *h_min = ShuffleReduceMinWarp<score_t>(h_min_warp, WARPSIZE);
+  *h_max = ShuffleReduceMaxWarp<score_t>(h_max_warp, WARPSIZE);
+}
+
+__device__ __forceinline__ void ReduceChunkGradHessMinMaxFromOutputs(
+    const score_t* gradients, const score_t* hessians,
+    const int num_class, const size_t stride,
+    const data_size_t chunk_start, const data_size_t chunk_rem, const bool full_chunk,
+    const int chunk, const int num_blocks,
+    const uint32_t lane, const uint32_t warp_id,
+    score_t* out_block_minmax) {
+  __syncthreads();
+  constexpr int kStepsPerWarp = GET_GRADIENTS_BLOCK_SIZE_MULTICLASS / WARPSIZE;  // 32
+  const size_t mm_stride = static_cast<size_t>(num_blocks);
+  for (int k = static_cast<int>(warp_id); k < num_class; k += kSoftmaxLeanNumWarps) {
+    const size_t cls_base = stride * static_cast<size_t>(k) + static_cast<size_t>(chunk_start);
+    score_t g_min = kMaxScore;
+    score_t g_max = kMinScore;
+    score_t h_min = kMaxScore;
+    score_t h_max = kMinScore;
+    bool saw_nan = false;
+    if (full_chunk) {
+#pragma unroll 4
+      for (int s = 0; s < kStepsPerWarp; ++s) {
+        const size_t off = cls_base + static_cast<size_t>(s * WARPSIZE + lane);
+        const score_t g = gradients[off];
+        const score_t h = hessians[off];
+        saw_nan |= (g != g) || (h != h);
+        if (s == 0 && lane == 0) {
+          g_min = g;
+          g_max = g;
+          h_min = h;
+          h_max = h;
+        } else {
+          g_min = SelectMin(g_min, g);
+          g_max = max(g_max, g);
+          h_min = SelectMin(h_min, h);
+          h_max = max(h_max, h);
+        }
+      }
+    } else {
+#pragma unroll 4
+      for (int s = 0; s < kStepsPerWarp; ++s) {
+        const data_size_t local_row = static_cast<data_size_t>(s * WARPSIZE + lane);
+        if (local_row < chunk_rem) {
+          const size_t off = cls_base + static_cast<size_t>(local_row);
+          const score_t g = gradients[off];
+          const score_t h = hessians[off];
+          saw_nan |= (g != g) || (h != h);
+          if (s == 0 && lane == 0) {
+            g_min = g;
+            g_max = g;
+            h_min = h;
+            h_max = h;
+          } else {
+            g_min = SelectMin(g_min, g);
+            g_max = max(g_max, g);
+            h_min = SelectMin(h_min, h);
+            h_max = max(h_max, h);
+          }
+        }
+      }
+    }
+    if (__any_sync(0xffffffff, saw_nan)) {
+      // warp-uniform: a NaN makes SelectMin order-dependent, so repeat the reference operand order
+      ReduceChunkMinMaxReferenceTree(gradients, hessians, cls_base, chunk_rem, full_chunk, lane,
+                                     &g_min, &g_max, &h_min, &h_max);
+    } else {
+      for (int offset = WARPSIZE / 2; offset > 0; offset >>= 1) {
+        g_min = SelectMin(g_min, __shfl_down_sync(0xffffffff, g_min, offset));
+        g_max = max(g_max, __shfl_down_sync(0xffffffff, g_max, offset));
+        h_min = SelectMin(h_min, __shfl_down_sync(0xffffffff, h_min, offset));
+        h_max = max(h_max, __shfl_down_sync(0xffffffff, h_max, offset));
+      }
+    }
+    if (lane == 0) {
+      score_t* base = out_block_minmax + static_cast<size_t>(k) * 4 * mm_stride;
+      base[chunk] = g_min;
+      base[mm_stride + chunk] = g_max;
+      base[2 * mm_stride + chunk] = h_min;
+      base[3 * mm_stride + chunk] = h_max;
+    }
+  }
+}
+#endif  // !defined(__HIP_PLATFORM_AMD__)
 
 // Integer round-to-nearest double -> float in float's normal range (relative error <= 2^-24); avoids the 1/64-rate
 // FP64 pipe's F2F.F32.F64 instruction.
@@ -423,250 +609,677 @@ __device__ __noinline__ void MulticlassSoftmaxExactFallback(
   }
 }
 
-template <bool USE_WEIGHT, int MAX_CLASS>
-__global__ void __launch_bounds__(kSoftmaxLeanBlockSize) GetGradientsKernel_MulticlassSoftmaxRegistersLean(
+template <bool USE_WEIGHT, int MAX_CLASS, bool FUSE_MINMAX = false>
+__global__ void __launch_bounds__(kSoftmaxLeanBlockSize)
+GetGradientsKernel_MulticlassSoftmaxRegistersLean(
   const double* cuda_scores, const label_t* cuda_labels, const label_t* cuda_weights,
   const double factor, const int num_class, const data_size_t num_data,
-  score_t* cuda_out_gradients, score_t* cuda_out_hessians) {
+  score_t* cuda_out_gradients, score_t* cuda_out_hessians,
+  score_t* out_block_minmax = nullptr, const int num_blocks = 0) {
   PdlLaunchDependents();  // cuda_plan key pdl_level_chain: the next kernel (index fill, bagging count) may get resident
-  const data_size_t data_index = static_cast<data_size_t>(threadIdx.x + blockIdx.x * blockDim.x);
-  if (data_index >= num_data) {
-    return;
-  }
   const size_t stride = static_cast<size_t>(num_data);
-  const int label = static_cast<int>(cuda_labels[data_index]);
-  const double weight = USE_WEIGHT ? static_cast<double>(cuda_weights[data_index]) : 1.0;
-
-  bool ok = (num_class >= 2) && SoftmaxLeanWideNormal(factor);
-  if (USE_WEIGHT) {
-    ok = ok && SoftmaxLeanWideNormal(weight) && (weight > 0.0);
-  }
-
-  double p[MAX_CLASS];
-#pragma unroll
-  for (int k = 0; k < MAX_CLASS; ++k) {
-    if (k < num_class) {
-      p[k] = cuda_scores[stride * k + data_index];
-    }
-  }
-  double wmax = p[0];
-  int kmax = 0;
-#pragma unroll
-  for (int k = 1; k < MAX_CLASS; ++k) {
-    if (k < num_class) {
-      if (p[k] > wmax) {
-        wmax = p[k];
-        kmax = k;
-      }
-    }
-  }
-  const unsigned long long wmax_exp =  // NOLINT(runtime/int)
-    static_cast<unsigned long long>(__double_as_longlong(wmax)) & 0x7ff0000000000000ull;  // NOLINT(runtime/int)
-  if (wmax_exp == 0x7ff0000000000000ull) {
-    ok = false;
-  }
-
-  double s_other = 0.0;
-  double e_label = 0.0;
-#pragma unroll
-  for (int k = 0; k < MAX_CLASS; ++k) {
-    if (k < num_class && k != kmax) {
-      const double d = p[k] - wmax;
-      double ek = 0.0;
-      // Under USE_WEIGHT, require d >= -650.0 so e[k] >= exp(-650) > 2^-938 and pk, h stay strictly inside
-      // SoftmaxLeanWideNormal (>= 2^-959) before multiplying by weight (rows with d < -650 fall back so extreme
-      // weights like 1e300 cannot turn a clamped 0 into a wrong float). Unweighted rows safely clamp d < -700.0
-      // (e[k] < 2^-1009 << 0.5 * FLT_TRUE_MIN) to 0.0.
-      if (!(d <= 0.0)) {
-        ok = false;
-      } else if (d >= (USE_WEIGHT ? -650.0 : -700.0)) {
-        ek = SoftmaxLeanExpNeg(d);
-        s_other += ek;
-      } else if (USE_WEIGHT) {
-        ok = false;
-      }
-      p[k] = ek;
-      if (k == label) {
-        e_label = ek;
-      }
+#if !defined(__HIP_PLATFORM_AMD__)
+  constexpr int kRows = FUSE_MINMAX ? kSoftmaxLeanRowsPerThread : 1;
+#else
+  constexpr int kRows = 1;
+#endif
+  const int chunk = static_cast<int>(blockIdx.x);
+  const data_size_t chunk_start =
+    FUSE_MINMAX ? (static_cast<data_size_t>(chunk) * GET_GRADIENTS_BLOCK_SIZE_MULTICLASS)
+                : (static_cast<data_size_t>(blockIdx.x) * kSoftmaxLeanBlockSize);
+  const data_size_t chunk_rem = num_data - chunk_start;
+  const bool full_chunk = FUSE_MINMAX ? (chunk_rem >= GET_GRADIENTS_BLOCK_SIZE_MULTICLASS)
+                                      : (chunk_rem >= kSoftmaxLeanBlockSize);
+  if constexpr (!FUSE_MINMAX) {
+    if (static_cast<data_size_t>(threadIdx.x) >= chunk_rem) {
+      return;
     }
   }
 
-  if (ok) {
-    const double wsum = 1.0 + s_other;
-    const double inv0 = SoftmaxLeanFloatToDouble(__frcp_rn(SoftmaxLeanApproxFloatRN(wsum)));
-    const double inv_wsum = fma(fma(-wsum, inv0, 1.0), inv0, inv0);
-    const double f_inv = factor * inv_wsum;
+  [[maybe_unused]] uint32_t fallback_rows = 0;
 
-    // Precompute k == kmax ONCE per row (outside the unrolled class loop)
-    float g_kmax_out = 0.0f;
-    float h_kmax_out = 0.0f;
-    bool kmax_ok = true;
-    if (s_other < 0x1.0p-55) {
-      // Proven wsum_orig == 1.0 exact -> p_max_orig == 1.0 exact -> (1 - p_max_orig) == +0.0 exact
-      g_kmax_out = (label == kmax) ? 0.0f : (USE_WEIGHT ? static_cast<float>(weight) : 1.0f);
-      h_kmax_out = 0.0f;
-    } else {
-      const double qmax = s_other * inv_wsum;
-      const float qmax_f = SoftmaxLeanApproxFloatRN(qmax);
-      if (!(qmax_f > 0.0f)) {
-        kmax_ok = false;
-      } else {
-        const float qmax_cancel_margin = 1.25f * static_cast<float>(num_class) / qmax_f;
-        const double g_val = (label == kmax) ? -qmax : inv_wsum;
-        const double h_val = f_inv * qmax;
-        const double gw = USE_WEIGHT ? (g_val * weight) : g_val;
-        const double hw = USE_WEIGHT ? (h_val * weight) : h_val;
-        const float g_margin = (label == kmax) ? (4096.0f + qmax_cancel_margin) : 4096.0f;
-        const float h_margin = 6144.0f + qmax_cancel_margin;
-        if (!SoftmaxLeanSettledFloat(gw, g_margin, &g_kmax_out) ||
-            !SoftmaxLeanSettledNonNegFloat(hw, h_margin, &h_kmax_out)) {
-          kmax_ok = false;
+#pragma unroll 1
+  for (int r = 0; r < kRows; ++r) {
+    const data_size_t row_offset = static_cast<data_size_t>(r * kSoftmaxLeanBlockSize);
+    if constexpr (FUSE_MINMAX) {
+      if (r > 0 && row_offset >= chunk_rem) {
+        break;
+      }
+    }
+    const data_size_t local_row = row_offset + static_cast<data_size_t>(threadIdx.x);
+    if constexpr (FUSE_MINMAX) {
+      if (!full_chunk && local_row >= chunk_rem) {
+        continue;
+      }
+    }
+    const data_size_t data_index = chunk_start + local_row;
+    const int label = static_cast<int>(cuda_labels[data_index]);
+    const double weight = USE_WEIGHT ? static_cast<double>(cuda_weights[data_index]) : 1.0;
+
+    bool ok = (num_class >= 2) && SoftmaxLeanWideNormal(factor);
+    if (USE_WEIGHT) {
+      ok = ok && SoftmaxLeanWideNormal(weight) && (weight > 0.0);
+    }
+
+    double p[MAX_CLASS];
+#pragma unroll
+    for (int k = 0; k < MAX_CLASS; ++k) {
+      // Unconditionally define every p[k] so nvvm emits no loop-carried PHI nodes across the r-loop.
+      p[k] = (k < num_class) ? cuda_scores[stride * k + data_index] : 0.0;
+    }
+    double wmax = p[0];
+    int kmax = 0;
+#pragma unroll
+    for (int k = 1; k < MAX_CLASS; ++k) {
+      if (k < num_class) {
+        if (p[k] > wmax) {
+          wmax = p[k];
+          kmax = k;
+        }
+      }
+    }
+    const unsigned long long wmax_exp =  // NOLINT(runtime/int)
+      static_cast<unsigned long long>(__double_as_longlong(wmax)) & 0x7ff0000000000000ull;  // NOLINT(runtime/int)
+    if (wmax_exp == 0x7ff0000000000000ull) {
+      ok = false;
+    }
+
+    double s_other = 0.0;
+    double e_label = 0.0;
+#pragma unroll
+    for (int k = 0; k < MAX_CLASS; ++k) {
+      if (k < num_class && k != kmax) {
+        const double d = p[k] - wmax;
+        double ek = 0.0;
+        // Under USE_WEIGHT, require d >= -650.0 so e[k] >= exp(-650) > 2^-938 and pk, h stay strictly inside
+        // SoftmaxLeanWideNormal (>= 2^-959) before multiplying by weight (rows with d < -650 fall back so extreme
+        // weights like 1e300 cannot turn a clamped 0 into a wrong float). Unweighted rows safely clamp d < -700.0
+        // (e[k] < 2^-1009 << 0.5 * FLT_TRUE_MIN) to 0.0.
+        if (!(d <= 0.0)) {
+          ok = false;
+        } else if (d >= (USE_WEIGHT ? -650.0 : -700.0)) {
+          ek = SoftmaxLeanExpNeg(d);
+          s_other += ek;
+        } else if (USE_WEIGHT) {
+          ok = false;
+        }
+        p[k] = ek;
+        if (k == label) {
+          e_label = ek;
         }
       }
     }
 
-    // If kmax failed the cancellation margin (e.g. S_other in [2^-55, 1e-5]), try to certify exact class-order
-    // wsum_ord == wsum_orig via Dekker's FastTwoSum so we only pay ONE FP64 division (zero exp() calls!).
-    if (!kmax_ok && s_other < 0.25) {
-      bool wsum_exact = true;
-      double acc = 0.0;
-      bool seen_kmax = false;
+    if (ok) {
+      const double wsum = 1.0 + s_other;
+      const double inv0 = SoftmaxLeanFloatToDouble(__frcp_rn(SoftmaxLeanApproxFloatRN(wsum)));
+      const double inv_wsum = fma(fma(-wsum, inv0, 1.0), inv0, inv0);
+      const double f_inv = factor * inv_wsum;
+
+      // Precompute k == kmax ONCE per row (outside the unrolled class loop)
+      float g_kmax_out = 0.0f;
+      float h_kmax_out = 0.0f;
+      bool kmax_ok = true;
+      if (s_other < 0x1.0p-55) {
+        // Proven wsum_orig == 1.0 exact -> p_max_orig == 1.0 exact -> (1 - p_max_orig) == +0.0 exact
+        g_kmax_out = (label == kmax) ? 0.0f : (USE_WEIGHT ? static_cast<float>(weight) : 1.0f);
+        h_kmax_out = 0.0f;
+      } else {
+        const double qmax = s_other * inv_wsum;
+        const float qmax_f = SoftmaxLeanApproxFloatRN(qmax);
+        if (!(qmax_f > 0.0f)) {
+          kmax_ok = false;
+        } else {
+          const float qmax_cancel_margin = 1.25f * static_cast<float>(num_class) / qmax_f;
+          const double g_val = (label == kmax) ? -qmax : inv_wsum;
+          const double h_val = f_inv * qmax;
+          const double gw = USE_WEIGHT ? (g_val * weight) : g_val;
+          const double hw = USE_WEIGHT ? (h_val * weight) : h_val;
+          const float g_margin = (label == kmax) ? (4096.0f + qmax_cancel_margin) : 4096.0f;
+          const float h_margin = 6144.0f + qmax_cancel_margin;
+          if (!SoftmaxLeanSettledFloat(gw, g_margin, &g_kmax_out) ||
+              !SoftmaxLeanSettledNonNegFloat(hw, h_margin, &h_kmax_out)) {
+            kmax_ok = false;
+          }
+        }
+      }
+
+      // If kmax failed the cancellation margin (e.g. S_other in [2^-55, 1e-5]), try to certify exact class-order
+      // wsum_ord == wsum_orig via Dekker's FastTwoSum so we only pay ONE FP64 division (zero exp() calls!).
+      if (!kmax_ok && s_other < 0.25) {
+        bool wsum_exact = true;
+        double acc = 0.0;
+        bool seen_kmax = false;
 #pragma unroll
-      for (int k = 0; k < MAX_CLASS; ++k) {
-        if (k < num_class) {
+        for (int k = 0; k < MAX_CLASS; ++k) {
+          if (k < num_class) {
+            if (k == kmax) {
+              const double s = __dadd_rn(1.0, acc);
+              const double rem = __dsub_rn(acc, __dsub_rn(s, 1.0));
+              const double err = acc * 0x1.0p-41 + 0x1.0p-90;
+              if (!(fabs(rem) + err < 0x1.0p-53)) {
+                wsum_exact = false;
+              }
+              acc = s;
+              seen_kmax = true;
+            } else if (!seen_kmax) {
+              acc = __dadd_rn(acc, p[k]);
+            } else {
+              const double s = __dadd_rn(acc, p[k]);
+              const double rem = __dsub_rn(p[k], __dsub_rn(s, acc));
+              const double err = p[k] * 0x1.0p-42 + 0x1.0p-90;
+              if (!(fabs(rem) + err < 0x1.0p-53)) {
+                wsum_exact = false;
+              }
+              acc = s;
+            }
+          }
+        }
+        if (wsum_exact) {
+          const double pk = 1.0 / acc;
+          if (!USE_WEIGHT) {
+            g_kmax_out = static_cast<float>(label == kmax ? pk - 1.0f : pk);
+            h_kmax_out = static_cast<float>(factor * pk * (1.0f - pk));
+          } else {
+            g_kmax_out = static_cast<float>(label == kmax ? (pk - 1.0f) * weight : pk * weight);
+            h_kmax_out = static_cast<float>((factor * pk * (1.0f - pk)) * weight);
+          }
+          kmax_ok = true;
+        }
+      }
+      if (!kmax_ok) {
+        ok = false;
+      }
+
+      // Precompute k == label (when label != kmax) ONCE per row (1 DFMA instead of num_class DADDs)
+      float g_label_out = 0.0f;
+      if (ok && label != kmax && label >= 0 && label < num_class) {
+        const double g_val = fma(e_label, inv_wsum, -1.0);
+        const double gw = USE_WEIGHT ? (g_val * weight) : g_val;
+        if (!SoftmaxLeanSettledFloat(gw, 4096.0f, &g_label_out)) {
+          ok = false;
+        }
+      }
+
+      if (ok) {
+#pragma unroll
+        for (int k = 0; k < MAX_CLASS; ++k) {
+          if (k < num_class) {
+            float g_out = g_kmax_out;
+            float h_out = h_kmax_out;
+            if (k != kmax) {
+              const double pk = p[k] * inv_wsum;
+              const double fp = p[k] * f_inv;
+              const double h_val = fma(-pk, fp, fp);
+              const double hw = USE_WEIGHT ? (h_val * weight) : h_val;
+              if (!SoftmaxLeanSettledNonNegFloat(hw, 6144.0f, &h_out)) {
+                ok = false;
+              }
+              if (k == label) {
+                g_out = g_label_out;
+              } else {
+                const double gw = USE_WEIGHT ? (pk * weight) : pk;
+                if (!SoftmaxLeanSettledNonNegFloat(gw, 4096.0f, &g_out)) {
+                  ok = false;
+                }
+              }
+            }
+            const size_t idx = stride * k + data_index;
+            cuda_out_gradients[idx] = static_cast<score_t>(g_out);
+            cuda_out_hessians[idx] = static_cast<score_t>(h_out);
+          }
+        }
+      }
+    }
+
+    if (!ok) {
+      if constexpr (!FUSE_MINMAX) {
+        MulticlassSoftmaxExactFallback<USE_WEIGHT, MAX_CLASS>(
+          cuda_scores, label, weight, factor, num_class, num_data, data_index,
+          cuda_out_gradients, cuda_out_hessians);
+      } else {
+        fallback_rows |= (1u << r);
+      }
+    }
+  }
+
+  if constexpr (FUSE_MINMAX) {
+    if (fallback_rows != 0) {
+      for (int r = 0; r < kRows; ++r) {
+        if ((fallback_rows >> r) & 1u) {
+          const data_size_t data_index =
+            chunk_start + static_cast<data_size_t>(r * kSoftmaxLeanBlockSize) + static_cast<data_size_t>(threadIdx.x);
+          const int label = static_cast<int>(cuda_labels[data_index]);
+          const double weight = USE_WEIGHT ? static_cast<double>(cuda_weights[data_index]) : 1.0;
+          MulticlassSoftmaxExactFallback<USE_WEIGHT, MAX_CLASS>(
+            cuda_scores, label, weight, factor, num_class, num_data, data_index,
+            cuda_out_gradients, cuda_out_hessians);
+        }
+      }
+    }
+#if !defined(__HIP_PLATFORM_AMD__)
+    const uint32_t lane = threadIdx.x % WARPSIZE;
+    const uint32_t warp_id = threadIdx.x / WARPSIZE;
+    ReduceChunkGradHessMinMaxFromOutputs(
+      cuda_out_gradients, cuda_out_hessians, num_class, stride,
+      chunk_start, chunk_rem, full_chunk, chunk, num_blocks, lane, warp_id, out_block_minmax);
+#endif
+  }
+}
+
+template <bool USE_WEIGHT>
+__device__ __noinline__ void MulticlassSoftmaxWideExactFallback(
+  const double* cuda_scores, const int label, const double weight,
+  const double factor, const int num_class, const data_size_t num_data,
+  const data_size_t data_index, score_t* cuda_out_gradients, score_t* cuda_out_hessians) {
+  const size_t stride = static_cast<size_t>(num_data);
+  double wmax = cuda_scores[data_index];
+  for (int k = 1; k < num_class; ++k) {
+    wmax = max(cuda_scores[stride * k + data_index], wmax);
+  }
+  double wsum = 0.0;
+  for (int k = 0; k < num_class; ++k) {
+    wsum += exp(cuda_scores[stride * k + data_index] - wmax);
+  }
+  for (int k = 0; k < num_class; ++k) {
+    const size_t idx = stride * k + data_index;
+    const double pk = exp(cuda_scores[idx] - wmax) / wsum;
+    if (!USE_WEIGHT) {
+      cuda_out_gradients[idx] = static_cast<score_t>(label == k ? pk - 1.0f : pk);
+      cuda_out_hessians[idx] = static_cast<score_t>(factor * pk * (1.0f - pk));
+    } else {
+      cuda_out_gradients[idx] = static_cast<score_t>(label == k ? (pk - 1.0f) * weight : pk * weight);
+      cuda_out_hessians[idx] = static_cast<score_t>((factor * pk * (1.0f - pk)) * weight);
+    }
+  }
+}
+
+// Zero-scratch reduced-FP64 multiclass softmax for num_class <= kMaxSoftmaxWideLeanClasses when
+// score_t is float (serving 33..256 when softmax_registers is on, or <= 256 when off). Uses the
+// same SoftmaxLeanExpNeg (3 FP64 ops/exp) + reciprocal Newton step + Dekker FastTwoSum case (3) +
+// settled-float certification as GetGradientsKernel_MulticlassSoftmaxRegistersLean, recomputing
+// exp in pass 3 to eliminate the O(num_data * num_class) double scratch buffer and its global R/W
+// traffic. Error bound for N classes: exp error <= 1024 ulps, sum/reciprocal error <= (1024 + 2N)
+// ulps -> p/g error <= ~2048 + 2N ulps (margin 4096 + 4N) and h error <= ~3822 + 4N ulps (margin
+// 6144 + 4N). Capped at 256 classes so O(N^2) per-row fallback probability stays small; any
+// uncertified row falls back to MulticlassSoftmaxWideExactFallback, keeping outputs bit-identical.
+constexpr int kMaxSoftmaxWideLeanClasses = 256;
+
+template <bool USE_WEIGHT, bool FUSE_MINMAX = false>
+__global__ void __launch_bounds__(kSoftmaxLeanBlockSize) GetGradientsKernel_MulticlassSoftmaxWideLean(
+  const double* cuda_scores, const label_t* cuda_labels, const label_t* cuda_weights,
+  const double factor, const int num_class, const data_size_t num_data,
+  score_t* cuda_out_gradients, score_t* cuda_out_hessians,
+  score_t* out_block_minmax = nullptr, const int num_blocks = 0) {
+  PdlLaunchDependents();
+  const size_t stride = static_cast<size_t>(num_data);
+#if !defined(__HIP_PLATFORM_AMD__)
+  constexpr int kRows = FUSE_MINMAX ? kSoftmaxLeanRowsPerThread : 1;
+#else
+  constexpr int kRows = 1;
+#endif
+  const int chunk = static_cast<int>(blockIdx.x);
+  const data_size_t chunk_start =
+    FUSE_MINMAX ? (static_cast<data_size_t>(chunk) * GET_GRADIENTS_BLOCK_SIZE_MULTICLASS)
+                : (static_cast<data_size_t>(blockIdx.x) * kSoftmaxLeanBlockSize);
+  const data_size_t chunk_rem = num_data - chunk_start;
+  const bool full_chunk = FUSE_MINMAX ? (chunk_rem >= GET_GRADIENTS_BLOCK_SIZE_MULTICLASS)
+                                      : (chunk_rem >= kSoftmaxLeanBlockSize);
+  if constexpr (!FUSE_MINMAX) {
+    if (static_cast<data_size_t>(threadIdx.x) >= chunk_rem) {
+      return;
+    }
+  }
+
+  const float base_g_margin = 4096.0f + 4.0f * static_cast<float>(num_class);
+  const float base_h_margin = 6144.0f + 4.0f * static_cast<float>(num_class);
+  const double min_d = USE_WEIGHT ? -650.0 : -700.0;
+
+  [[maybe_unused]] uint32_t fallback_rows = 0;
+
+#pragma unroll 1
+  for (int r = 0; r < kRows; ++r) {
+    const data_size_t row_offset = static_cast<data_size_t>(r * kSoftmaxLeanBlockSize);
+    if constexpr (FUSE_MINMAX) {
+      if (r > 0 && row_offset >= chunk_rem) {
+        break;
+      }
+    }
+    const data_size_t local_row = row_offset + static_cast<data_size_t>(threadIdx.x);
+    if constexpr (FUSE_MINMAX) {
+      if (!full_chunk && local_row >= chunk_rem) {
+        continue;
+      }
+    }
+    const data_size_t data_index = chunk_start + local_row;
+    const int label = static_cast<int>(cuda_labels[data_index]);
+    const double weight = USE_WEIGHT ? static_cast<double>(cuda_weights[data_index]) : 1.0;
+
+    bool ok = (num_class >= 2) && SoftmaxLeanWideNormal(factor) &&
+              (base_h_margin < static_cast<float>(1 << 26));
+    if (USE_WEIGHT) {
+      ok = ok && SoftmaxLeanWideNormal(weight) && (weight > 0.0);
+    }
+
+    double wmax = cuda_scores[data_index];
+    int kmax = 0;
+    for (int k = 1; k < num_class; ++k) {
+      const double s = cuda_scores[stride * k + data_index];
+      if (s > wmax) {
+        wmax = s;
+        kmax = k;
+      }
+    }
+    const unsigned long long wmax_exp =  // NOLINT(runtime/int)
+      static_cast<unsigned long long>(__double_as_longlong(wmax)) & 0x7ff0000000000000ull;  // NOLINT(runtime/int)
+    if (wmax_exp == 0x7ff0000000000000ull) {
+      ok = false;
+    }
+
+    double s_other = 0.0;
+    double e_label = 0.0;
+    if (ok) {
+      for (int k = 0; k < num_class; ++k) {
+        if (k == kmax) {
+          continue;
+        }
+        const double d = cuda_scores[stride * k + data_index] - wmax;
+        double ek = 0.0;
+        if (!(d <= 0.0)) {
+          ok = false;
+          break;
+        } else if (d >= min_d) {
+          ek = SoftmaxLeanExpNeg(d);
+          s_other += ek;
+        } else if (USE_WEIGHT) {
+          ok = false;
+          break;
+        }
+        if (k == label) {
+          e_label = ek;
+        }
+      }
+    }
+
+    if (ok) {
+      const double wsum = 1.0 + s_other;
+      const double inv0 = SoftmaxLeanFloatToDouble(__frcp_rn(SoftmaxLeanApproxFloatRN(wsum)));
+      const double inv_wsum = fma(fma(-wsum, inv0, 1.0), inv0, inv0);
+      const double f_inv = factor * inv_wsum;
+
+      float g_kmax_out = 0.0f;
+      float h_kmax_out = 0.0f;
+      bool kmax_ok = true;
+      if (s_other < 0x1.0p-55) {
+        g_kmax_out = (label == kmax) ? 0.0f : (USE_WEIGHT ? static_cast<float>(weight) : 1.0f);
+        h_kmax_out = 0.0f;
+      } else {
+        const double qmax = s_other * inv_wsum;
+        const float qmax_f = SoftmaxLeanApproxFloatRN(qmax);
+        if (!(qmax_f > 0.0f)) {
+          kmax_ok = false;
+        } else {
+          const float qmax_cancel_margin = 1.25f * static_cast<float>(num_class) / qmax_f;
+          const double g_val = (label == kmax) ? -qmax : inv_wsum;
+          const double h_val = f_inv * qmax;
+          const double gw = USE_WEIGHT ? (g_val * weight) : g_val;
+          const double hw = USE_WEIGHT ? (h_val * weight) : h_val;
+          const float g_margin = (label == kmax) ? (base_g_margin + qmax_cancel_margin) : base_g_margin;
+          const float h_margin = base_h_margin + qmax_cancel_margin;
+          if (!SoftmaxLeanSettledFloat(gw, g_margin, &g_kmax_out) ||
+              !SoftmaxLeanSettledNonNegFloat(hw, h_margin, &h_kmax_out)) {
+            kmax_ok = false;
+          }
+        }
+      }
+      // Dekker FastTwoSum case (3): for confident rows (S_other in [2^-55, ~1e-5]) where kmax's
+      // cancellation margin fails, certify exact class-order wsum_ord == wsum_orig so only ONE
+      // FP64 division runs (zero libm exp() calls).
+      if (!kmax_ok && s_other < 0.25) {
+        bool wsum_exact = true;
+        double acc = 0.0;
+        bool seen_kmax = false;
+        for (int k = 0; k < num_class; ++k) {
           if (k == kmax) {
             const double s = __dadd_rn(1.0, acc);
             const double rem = __dsub_rn(acc, __dsub_rn(s, 1.0));
             const double err = acc * 0x1.0p-41 + 0x1.0p-90;
             if (!(fabs(rem) + err < 0x1.0p-53)) {
               wsum_exact = false;
+              break;
             }
             acc = s;
             seen_kmax = true;
-          } else if (!seen_kmax) {
-            acc = __dadd_rn(acc, p[k]);
           } else {
-            const double s = __dadd_rn(acc, p[k]);
-            const double rem = __dsub_rn(p[k], __dsub_rn(s, acc));
-            const double err = p[k] * 0x1.0p-42 + 0x1.0p-90;
-            if (!(fabs(rem) + err < 0x1.0p-53)) {
-              wsum_exact = false;
+            const double d = cuda_scores[stride * k + data_index] - wmax;
+            const double ek = (d >= min_d) ? SoftmaxLeanExpNeg(d) : 0.0;
+            if (!seen_kmax) {
+              acc = __dadd_rn(acc, ek);
+            } else {
+              const double s = __dadd_rn(acc, ek);
+              const double rem = __dsub_rn(ek, __dsub_rn(s, acc));
+              const double err = ek * 0x1.0p-42 + 0x1.0p-90;
+              if (!(fabs(rem) + err < 0x1.0p-53)) {
+                wsum_exact = false;
+                break;
+              }
+              acc = s;
             }
-            acc = s;
           }
         }
-      }
-      if (wsum_exact) {
-        const double pk = 1.0 / acc;
-        if (!USE_WEIGHT) {
-          g_kmax_out = static_cast<float>(label == kmax ? pk - 1.0f : pk);
-          h_kmax_out = static_cast<float>(factor * pk * (1.0f - pk));
-        } else {
-          g_kmax_out = static_cast<float>(label == kmax ? (pk - 1.0f) * weight : pk * weight);
-          h_kmax_out = static_cast<float>((factor * pk * (1.0f - pk)) * weight);
+        if (wsum_exact) {
+          const double pk = 1.0 / acc;
+          if (!USE_WEIGHT) {
+            g_kmax_out = static_cast<float>(label == kmax ? pk - 1.0f : pk);
+            h_kmax_out = static_cast<float>(factor * pk * (1.0f - pk));
+          } else {
+            g_kmax_out = static_cast<float>(label == kmax ? (pk - 1.0f) * weight : pk * weight);
+            h_kmax_out = static_cast<float>((factor * pk * (1.0f - pk)) * weight);
+          }
+          kmax_ok = true;
         }
-        kmax_ok = true;
       }
-    }
-    if (!kmax_ok) {
-      ok = false;
-    }
-
-    // Precompute k == label (when label != kmax) ONCE per row (1 DFMA instead of num_class DADDs)
-    float g_label_out = 0.0f;
-    if (ok && label != kmax && label >= 0 && label < num_class) {
-      const double g_val = fma(e_label, inv_wsum, -1.0);
-      const double gw = USE_WEIGHT ? (g_val * weight) : g_val;
-      if (!SoftmaxLeanSettledFloat(gw, 4096.0f, &g_label_out)) {
+      if (!kmax_ok) {
         ok = false;
       }
-    }
 
-    if (ok) {
-#pragma unroll
-      for (int k = 0; k < MAX_CLASS; ++k) {
-        if (k < num_class) {
+      float g_label_out = 0.0f;
+      if (ok && label != kmax && label >= 0 && label < num_class) {
+        const double g_val = fma(e_label, inv_wsum, -1.0);
+        const double gw = USE_WEIGHT ? (g_val * weight) : g_val;
+        if (!SoftmaxLeanSettledFloat(gw, base_g_margin, &g_label_out)) {
+          ok = false;
+        }
+      }
+
+      if (ok) {
+        for (int k = 0; k < num_class; ++k) {
+          const size_t idx = stride * k + data_index;
           float g_out = g_kmax_out;
           float h_out = h_kmax_out;
           if (k != kmax) {
-            const double pk = p[k] * inv_wsum;
-            const double fp = p[k] * f_inv;
+            const double d = cuda_scores[idx] - wmax;
+            const double ek = (d >= min_d) ? SoftmaxLeanExpNeg(d) : 0.0;
+            const double pk = ek * inv_wsum;
+            const double fp = ek * f_inv;
             const double h_val = fma(-pk, fp, fp);
             const double hw = USE_WEIGHT ? (h_val * weight) : h_val;
-            if (!SoftmaxLeanSettledNonNegFloat(hw, 6144.0f, &h_out)) {
+            if (!SoftmaxLeanSettledNonNegFloat(hw, base_h_margin, &h_out)) {
               ok = false;
+              break;
             }
             if (k == label) {
               g_out = g_label_out;
             } else {
               const double gw = USE_WEIGHT ? (pk * weight) : pk;
-              if (!SoftmaxLeanSettledNonNegFloat(gw, 4096.0f, &g_out)) {
+              if (!SoftmaxLeanSettledNonNegFloat(gw, base_g_margin, &g_out)) {
                 ok = false;
+                break;
               }
             }
           }
-          const size_t idx = stride * k + data_index;
           cuda_out_gradients[idx] = static_cast<score_t>(g_out);
           cuda_out_hessians[idx] = static_cast<score_t>(h_out);
         }
       }
     }
+
+    if (!ok) {
+      if constexpr (!FUSE_MINMAX) {
+        MulticlassSoftmaxWideExactFallback<USE_WEIGHT>(
+          cuda_scores, label, weight, factor, num_class, num_data, data_index,
+          cuda_out_gradients, cuda_out_hessians);
+      } else {
+        fallback_rows |= (1u << r);
+      }
+    }
   }
 
-  if (!ok) {
-    MulticlassSoftmaxExactFallback<USE_WEIGHT, MAX_CLASS>(
-      cuda_scores, label, weight, factor, num_class, num_data, data_index,
-      cuda_out_gradients, cuda_out_hessians);
+  if constexpr (FUSE_MINMAX) {
+    if (fallback_rows != 0) {
+      for (int r = 0; r < kRows; ++r) {
+        if ((fallback_rows >> r) & 1u) {
+          const data_size_t data_index =
+            chunk_start + static_cast<data_size_t>(r * kSoftmaxLeanBlockSize) + static_cast<data_size_t>(threadIdx.x);
+          const int label = static_cast<int>(cuda_labels[data_index]);
+          const double weight = USE_WEIGHT ? static_cast<double>(cuda_weights[data_index]) : 1.0;
+          MulticlassSoftmaxWideExactFallback<USE_WEIGHT>(
+            cuda_scores, label, weight, factor, num_class, num_data, data_index,
+            cuda_out_gradients, cuda_out_hessians);
+        }
+      }
+    }
+#if !defined(__HIP_PLATFORM_AMD__)
+    const uint32_t lane = threadIdx.x % WARPSIZE;
+    const uint32_t warp_id = threadIdx.x / WARPSIZE;
+    ReduceChunkGradHessMinMaxFromOutputs(
+      cuda_out_gradients, cuda_out_hessians, num_class, stride,
+      chunk_start, chunk_rem, full_chunk, chunk, num_blocks, lane, warp_id, out_block_minmax);
+#endif
   }
 }
 
-template <bool USE_WEIGHT, int MAX_CLASS>
+template <bool USE_WEIGHT, int MAX_CLASS, bool FUSE_MINMAX>
 static bool LaunchMulticlassSoftmaxRegisters(const double* scores, const label_t* labels,
                                              const label_t* weights, const double factor, const int num_class,
                                              const data_size_t num_data, score_t* gradients, score_t* hessians,
-                                             const bool lean) {
+                                             const bool lean, score_t* out_block_minmax) {
   if (num_class > MAX_CLASS) {
     return false;
   }
   if constexpr (kSoftmaxLeanScoreIsFloat) {
     if (lean) {
-      const int lean_blocks = CUDABlockCount(num_data, kSoftmaxLeanBlockSize);
-      GetGradientsKernel_MulticlassSoftmaxRegistersLean<USE_WEIGHT, MAX_CLASS><<<lean_blocks, kSoftmaxLeanBlockSize>>>(
-        scores, labels, weights, factor, num_class, num_data, gradients, hessians);
-      return true;
+      if constexpr (FUSE_MINMAX) {
+#if !defined(__HIP_PLATFORM_AMD__)
+        // FUSE_MINMAX lean: 256 threads * 4 rows/thread = 1024-row chunks matching CUDAPrecomputedGradMinMax::kBlockSize
+        const int minmax_blocks = CUDABlockCount(num_data, GET_GRADIENTS_BLOCK_SIZE_MULTICLASS);
+        GetGradientsKernel_MulticlassSoftmaxRegistersLean<USE_WEIGHT, MAX_CLASS, true>
+          <<<minmax_blocks, kSoftmaxLeanBlockSize>>>(
+            scores, labels, weights, factor, num_class, num_data, gradients, hessians,
+            out_block_minmax, minmax_blocks);
+        return true;
+#else
+        // HIP caller disables fuse_minmax when lean is true; never silently fall through to non-lean.
+        return false;
+#endif
+      } else {
+        const int lean_blocks = CUDABlockCount(num_data, kSoftmaxLeanBlockSize);
+        GetGradientsKernel_MulticlassSoftmaxRegistersLean<USE_WEIGHT, MAX_CLASS, false>
+          <<<lean_blocks, kSoftmaxLeanBlockSize>>>(
+            scores, labels, weights, factor, num_class, num_data, gradients, hessians);
+        return true;
+      }
     }
   }
-  constexpr int kBlockSize = SoftmaxRegistersBlockSize<MAX_CLASS>();
+  // FUSE_MINMAX: 1024-row blocks, so num_blocks is the count PreparePrecomputedGradMinMax sized the partials for
+  constexpr int kBlockSize = SoftmaxRegistersBlockSize<MAX_CLASS, FUSE_MINMAX>();
   const int num_blocks = CUDABlockCount(num_data, kBlockSize);
-  GetGradientsKernel_MulticlassSoftmaxRegisters<USE_WEIGHT, MAX_CLASS><<<num_blocks, kBlockSize>>>(
-    scores, labels, weights, factor, num_class, num_data, gradients, hessians);
+  GetGradientsKernel_MulticlassSoftmaxRegisters<USE_WEIGHT, MAX_CLASS, FUSE_MINMAX><<<num_blocks, kBlockSize>>>(
+    scores, labels, weights, factor, num_class, num_data, gradients, hessians, out_block_minmax, num_blocks);
   return true;
 }
 
 void CUDAMulticlassSoftmax::LaunchGetGradientsKernel(const double* scores, score_t* gradients, score_t* hessians) const {
-  if (num_data_ <= 0) {
+  if (num_data_ <= 0 || num_class_ <= 0) {
     return;
   }
   const FalcataPlan& plan = FalcataPlan::Get();
   if (plan.softmax_registers) {
-    // class capacities 8 / 16 (1024 threads) and 32 (256 threads, zero spills); the lean kernel runs 256-thread blocks
-    // at every capacity; wider class counts take the 2-pass scratch kernel
-    const bool lean = plan.softmax_fp64_lean;
-    const bool launched = cuda_weights_ == nullptr ?
-      (LaunchMulticlassSoftmaxRegisters<false, 8>(scores, cuda_labels_, cuda_weights_, factor_, num_class_,
-                                                  num_data_, gradients, hessians, lean) ||
-       LaunchMulticlassSoftmaxRegisters<false, 16>(scores, cuda_labels_, cuda_weights_, factor_, num_class_,
-                                                   num_data_, gradients, hessians, lean) ||
-       LaunchMulticlassSoftmaxRegisters<false, 32>(scores, cuda_labels_, cuda_weights_, factor_, num_class_,
-                                                   num_data_, gradients, hessians, lean)) :
-      (LaunchMulticlassSoftmaxRegisters<true, 8>(scores, cuda_labels_, cuda_weights_, factor_, num_class_,
-                                                 num_data_, gradients, hessians, lean) ||
-       LaunchMulticlassSoftmaxRegisters<true, 16>(scores, cuda_labels_, cuda_weights_, factor_, num_class_,
-                                                  num_data_, gradients, hessians, lean) ||
-       LaunchMulticlassSoftmaxRegisters<true, 32>(scores, cuda_labels_, cuda_weights_, factor_, num_class_,
-                                                  num_data_, gradients, hessians, lean));
+    // class capacities 8 / 16 (1024 threads) and 32 (256 threads, zero spills) for the non-lean registers kernel; the
+    // lean kernel uses 256-thread blocks (and 256 threads * 4 rows/thread = 1024-row chunks when fusing min/max) and
+    // stays spill-free across 8 / 16 / 32; wider counts up to kMaxSoftmaxWideLeanClasses use the zero-scratch wide
+    // lean kernel when softmax_fp64_lean is on, and larger counts take the 2-pass scratch kernel.
+    const bool lean = kSoftmaxLeanScoreIsFloat && plan.softmax_fp64_lean;
+#if !defined(__HIP_PLATFORM_AMD__)
+    const bool fuse_minmax = plan.grad_minmax_fuse && plan.quant_training && num_class_ <= 32;
+#else
+    const bool fuse_minmax = plan.grad_minmax_fuse && plan.quant_training && num_class_ <= 32 && !lean;
+#endif
+    bool launched = false;
+    if (fuse_minmax) {
+      const int minmax_blocks = CUDABlockCount(num_data_, GET_GRADIENTS_BLOCK_SIZE_MULTICLASS);
+      score_t* mm = PreparePrecomputedGradMinMax(gradients, hessians, num_data_, minmax_blocks, num_class_);
+      launched = cuda_weights_ == nullptr ?
+        (LaunchMulticlassSoftmaxRegisters<false, 8, true>(scores, cuda_labels_, cuda_weights_, factor_, num_class_,
+                                                          num_data_, gradients, hessians, lean, mm) ||
+         LaunchMulticlassSoftmaxRegisters<false, 16, true>(scores, cuda_labels_, cuda_weights_, factor_, num_class_,
+                                                           num_data_, gradients, hessians, lean, mm) ||
+         LaunchMulticlassSoftmaxRegisters<false, 32, true>(scores, cuda_labels_, cuda_weights_, factor_, num_class_,
+                                                           num_data_, gradients, hessians, lean, mm)) :
+        (LaunchMulticlassSoftmaxRegisters<true, 8, true>(scores, cuda_labels_, cuda_weights_, factor_, num_class_,
+                                                         num_data_, gradients, hessians, lean, mm) ||
+         LaunchMulticlassSoftmaxRegisters<true, 16, true>(scores, cuda_labels_, cuda_weights_, factor_, num_class_,
+                                                          num_data_, gradients, hessians, lean, mm) ||
+         LaunchMulticlassSoftmaxRegisters<true, 32, true>(scores, cuda_labels_, cuda_weights_, factor_, num_class_,
+                                                          num_data_, gradients, hessians, lean, mm));
+    } else {
+      launched = cuda_weights_ == nullptr ?
+        (LaunchMulticlassSoftmaxRegisters<false, 8, false>(scores, cuda_labels_, cuda_weights_, factor_, num_class_,
+                                                           num_data_, gradients, hessians, lean, nullptr) ||
+         LaunchMulticlassSoftmaxRegisters<false, 16, false>(scores, cuda_labels_, cuda_weights_, factor_, num_class_,
+                                                            num_data_, gradients, hessians, lean, nullptr) ||
+         LaunchMulticlassSoftmaxRegisters<false, 32, false>(scores, cuda_labels_, cuda_weights_, factor_, num_class_,
+                                                            num_data_, gradients, hessians, lean, nullptr)) :
+        (LaunchMulticlassSoftmaxRegisters<true, 8, false>(scores, cuda_labels_, cuda_weights_, factor_, num_class_,
+                                                          num_data_, gradients, hessians, lean, nullptr) ||
+         LaunchMulticlassSoftmaxRegisters<true, 16, false>(scores, cuda_labels_, cuda_weights_, factor_, num_class_,
+                                                           num_data_, gradients, hessians, lean, nullptr) ||
+         LaunchMulticlassSoftmaxRegisters<true, 32, false>(scores, cuda_labels_, cuda_weights_, factor_, num_class_,
+                                                           num_data_, gradients, hessians, lean, nullptr));
+    }
     if (launched) {
+      return;
+    }
+  }
+  if constexpr (kSoftmaxLeanScoreIsFloat) {
+    if (plan.softmax_fp64_lean && num_class_ <= kMaxSoftmaxWideLeanClasses) {
+#if !defined(__HIP_PLATFORM_AMD__)
+      const bool fuse_minmax = plan.grad_minmax_fuse && plan.quant_training;
+      if (fuse_minmax) {
+        const int minmax_blocks = CUDABlockCount(num_data_, GET_GRADIENTS_BLOCK_SIZE_MULTICLASS);
+        score_t* mm = PreparePrecomputedGradMinMax(gradients, hessians, num_data_, minmax_blocks, num_class_);
+        if (cuda_weights_ == nullptr) {
+          GetGradientsKernel_MulticlassSoftmaxWideLean<false, true>
+            <<<minmax_blocks, kSoftmaxLeanBlockSize>>>(
+              scores, cuda_labels_, cuda_weights_, factor_, num_class_, num_data_, gradients, hessians,
+              mm, minmax_blocks);
+        } else {
+          GetGradientsKernel_MulticlassSoftmaxWideLean<true, true>
+            <<<minmax_blocks, kSoftmaxLeanBlockSize>>>(
+              scores, cuda_labels_, cuda_weights_, factor_, num_class_, num_data_, gradients, hessians,
+              mm, minmax_blocks);
+        }
+        return;
+      }
+#endif
+      const int lean_blocks = CUDABlockCount(num_data_, kSoftmaxLeanBlockSize);
+      if (cuda_weights_ == nullptr) {
+        GetGradientsKernel_MulticlassSoftmaxWideLean<false, false><<<lean_blocks, kSoftmaxLeanBlockSize>>>(
+          scores, cuda_labels_, cuda_weights_, factor_, num_class_, num_data_, gradients, hessians);
+      } else {
+        GetGradientsKernel_MulticlassSoftmaxWideLean<true, false><<<lean_blocks, kSoftmaxLeanBlockSize>>>(
+          scores, cuda_labels_, cuda_weights_, factor_, num_class_, num_data_, gradients, hessians);
+      }
       return;
     }
   }
@@ -681,6 +1294,61 @@ void CUDAMulticlassSoftmax::LaunchGetGradientsKernel(const double* scores, score
       scores, cuda_labels_, cuda_weights_, factor_, num_class_, num_data_,
       softmax_buffer, gradients, hessians);
   }
+}
+
+// Single-pass register softmax for ConvertOutputCUDA (num_class <= 32): loads each row's class scores into registers
+// once, runs the exact FP64 class-order max / exp / sum / divide (bit-identical to ConvertOutputCUDAKernel_MulticlassSoftmax),
+// eliminates the global cuda_softmax_buffer_ allocation and 2 extra global passes, and stays aliasing-safe when input == output.
+template <int MAX_CLASS>
+__global__ void __launch_bounds__(SoftmaxRegistersBlockSize<MAX_CLASS, false>())
+ConvertOutputCUDAKernel_MulticlassSoftmaxRegisters(
+  const int num_class, const data_size_t num_data, const double* input, double* output) {
+  const data_size_t data_index = static_cast<data_size_t>(threadIdx.x + blockIdx.x * blockDim.x);
+  if (data_index >= num_data) {
+    return;
+  }
+  const size_t stride = static_cast<size_t>(num_data);
+  double p[MAX_CLASS];
+#pragma unroll
+  for (int k = 0; k < MAX_CLASS; ++k) {
+    if (k < num_class) {
+      p[k] = input[stride * k + data_index];
+    }
+  }
+  double wmax = p[0];
+#pragma unroll
+  for (int k = 1; k < MAX_CLASS; ++k) {
+    if (k < num_class) {
+      wmax = max(p[k], wmax);
+    }
+  }
+  double wsum = 0.0;
+#pragma unroll
+  for (int k = 0; k < MAX_CLASS; ++k) {
+    if (k < num_class) {
+      p[k] = exp(p[k] - wmax);
+      wsum += p[k];
+    }
+  }
+#pragma unroll
+  for (int k = 0; k < MAX_CLASS; ++k) {
+    if (k < num_class) {
+      output[stride * k + data_index] = p[k] / wsum;
+    }
+  }
+}
+
+template <int MAX_CLASS>
+static bool LaunchConvertOutputMulticlassSoftmaxRegisters(
+  const int num_class, const data_size_t num_data, const double* input, double* output) {
+  if (num_class > MAX_CLASS) {
+    return false;
+  }
+  constexpr int kBlockSize = SoftmaxRegistersBlockSize<MAX_CLASS, false>();
+  const int num_blocks = CUDABlockCount(num_data, kBlockSize);
+  ConvertOutputCUDAKernel_MulticlassSoftmaxRegisters<MAX_CLASS><<<num_blocks, kBlockSize>>>(
+    num_class, num_data, input, output);
+  return true;
 }
 
 __global__ void ConvertOutputCUDAKernel_MulticlassSoftmax(
@@ -708,8 +1376,15 @@ __global__ void ConvertOutputCUDAKernel_MulticlassSoftmax(
 
 const double* CUDAMulticlassSoftmax::LaunchConvertOutputCUDAKernel(
   const data_size_t num_data, const double* input, double* output) const {
-  if (num_data <= 0) {
+  if (num_data <= 0 || num_class_ <= 0) {
     return output;
+  }
+  if (FalcataPlan::Get().softmax_registers) {
+    if (LaunchConvertOutputMulticlassSoftmaxRegisters<8>(num_class_, num_data, input, output) ||
+        LaunchConvertOutputMulticlassSoftmaxRegisters<16>(num_class_, num_data, input, output) ||
+        LaunchConvertOutputMulticlassSoftmaxRegisters<32>(num_class_, num_data, input, output)) {
+      return output;
+    }
   }
   double* softmax_buffer = EnsureSoftmaxBuffer(num_data);
   const int num_blocks = CUDABlockCount(num_data, GET_GRADIENTS_BLOCK_SIZE_MULTICLASS);

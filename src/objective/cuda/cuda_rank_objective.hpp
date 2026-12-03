@@ -23,6 +23,22 @@
 
 namespace Falcata {
 
+#if defined(__CUDACC__)
+// Exact integer fast path for 2^l - g: CUDA libdevice pow(2.0, double(k)) is bit-exact for
+// integer k in [0, 10] (covering standard LTR relevance grades 0..5) while k in {11, 21, 29}
+// can differ by 1 ULP from exact 2^k on CUDA libdevice; capping the fast path at 10 preserves
+// 100% bit-identity with pow() for every possible label value.
+__device__ __forceinline__ double CUDAPhi(const label_t l, double g) {
+  if (l >= static_cast<label_t>(0) && l <= static_cast<label_t>(10)) {
+    const unsigned int k = static_cast<unsigned int>(l);
+    if (static_cast<label_t>(k) == l) {
+      return static_cast<double>(1u << k) - g;
+    }
+  }
+  return pow(2.0, static_cast<double>(l)) - g;
+}
+#endif
+
 /*! \brief Device copies of the CPU lambdarank objective's lookup tables, passed to every gradient kernel by value:
  *  the sigmoid table LambdarankNDCG::GetSigmoid reads (with its bounds and index factor) and the pair discounts
  *  1 / log2(2 + rank) of DCGCalculator::GetDiscount, so a pair's lambda is the CPU's to the bit */
@@ -112,9 +128,6 @@ class CUDALambdarankNDCG: public CUDALambdaRankObjectiveInterface<LambdarankNDCG
   // When true, the gradient kernel runs on a deterministic code path that
   // avoids order-dependent atomicAdd_block accumulation.
   bool deterministic_ = false;
-
-  // Cached once in Init() to avoid calling cudaGetDeviceProperties per iteration.
-  int device_warp_size_ = 32;
 };
 
 
@@ -131,14 +144,9 @@ class CUDARankXENDCG : public CUDALambdaRankObjectiveInterface<RankXENDCG> {
  protected:
   void LaunchGetGradientsKernel(const double* score, score_t* gradients, score_t* hessians) const;
 
-  /*! \brief draws this iteration's uniform for every item into cuda_item_rands_, on the device: item t of query q
-   *  gets the (t + 1)-th NextFloat of query q's generator, the same draws RankXENDCG makes from rands_[q] on the CPU */
-  void LaunchGenerateItemRandsKernel() const;
-
   /*! \brief the per-query generator states (the x of CPU Random), seeded seed_ + q like RankXENDCG's rands_ and
-   *  advanced by the query size every iteration */
+   *  advanced by the query size every iteration inside the fused gradient kernel */
   CUDAVector<uint32_t> cuda_query_rand_states_;
-  CUDAVector<double> cuda_item_rands_;
   CUDAVector<double> cuda_params_buffer_;
 };
 

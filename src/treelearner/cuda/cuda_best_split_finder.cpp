@@ -6,6 +6,7 @@
 
 #ifdef USE_CUDA
 
+#include <Falcata/cuda/cuda_device_sm.hpp>
 #include <Falcata/falcata_plan.h>
 
 #include <algorithm>
@@ -126,8 +127,18 @@ void CUDABestSplitFinder::InitFeatureMetaInfo(const Dataset* train_data) {
 void CUDABestSplitFinder::Init() {
   InitCUDAFeatureMetaInfo();
   cuda_streams_.resize(2);
-  CUDASUCCESS_OR_FATAL(cudaStreamCreate(&cuda_streams_[0]));
-  CUDASUCCESS_OR_FATAL(cudaStreamCreate(&cuda_streams_[1]));
+  int low_prio = 0, high_prio = 0;
+  CUDASUCCESS_OR_FATAL(cudaDeviceGetStreamPriorityRange(&low_prio, &high_prio));
+  if (FalcataPlan::Get().compact_prefill_dt && low_prio > high_prio) {
+    // Higher priority than the low-priority non-blocking compact_prefill_dt stream so
+    // device_tree / find kernels are never starved by background next-tree prefills.
+    const int prio = low_prio - 1;
+    CUDASUCCESS_OR_FATAL(cudaStreamCreateWithPriority(&cuda_streams_[0], cudaStreamDefault, prio));
+    CUDASUCCESS_OR_FATAL(cudaStreamCreateWithPriority(&cuda_streams_[1], cudaStreamDefault, prio));
+  } else {
+    CUDASUCCESS_OR_FATAL(cudaStreamCreate(&cuda_streams_[0]));
+    CUDASUCCESS_OR_FATAL(cudaStreamCreate(&cuda_streams_[1]));
+  }
   cuda_best_split_info_buffer_.Resize(8);
   if (use_global_memory_) {
     // 2x: separate staging regions for the forward and reverse direction
@@ -166,10 +177,119 @@ void CUDABestSplitFinder::SetTaskFeaturePenalties() {
   }
 }
 
+int CUDABestSplitFinder::NonquantThreadMinBlocks() {
+  if (nonquant_thread_min_blocks_ < 0) {
+    int device = 0;
+    CUDASUCCESS_OR_FATAL(cudaGetDevice(&device));
+    nonquant_thread_min_blocks_ = std::max(1, FalcataDeviceSMCount(device, kSMSiteFindSplitCap));
+  }
+  return nonquant_thread_min_blocks_;
+}
+
+void CUDABestSplitFinder::BuildNonquantTaskLists(
+    const std::vector<int>& source_tasks,
+    std::vector<int>* num_order,
+    std::vector<int>* cat_indices,
+    int* num_numerical) const {
+  num_order->clear();
+  num_order->reserve(source_tasks.size() + static_cast<size_t>(nonquant_has_mixed_direction_ ? 2 * WARPSIZE : 0));
+  if (cat_indices != nullptr) {
+    cat_indices->clear();
+  }
+  int n_num = 0;
+  if (nonquant_has_mixed_direction_) {
+    for (int bucket = 0; bucket < 3; ++bucket) {
+      if (bucket > 0 && !num_order->empty()) {
+        while (num_order->size() % static_cast<size_t>(WARPSIZE) != 0) {
+          num_order->push_back(-1);
+        }
+      }
+      for (const int task_index : source_tasks) {
+        const SplitFindTask& t = split_find_tasks_[task_index];
+        if (t.is_categorical) continue;
+        const int b = t.reverse ? 0 : ((t.na_as_missing && t.mfb_offset == 1) ? 1 : 2);
+        if (b == bucket) {
+          num_order->push_back(task_index);
+          ++n_num;
+        }
+      }
+    }
+    while (!num_order->empty() && num_order->back() < 0) {
+      num_order->pop_back();
+    }
+    if (has_categorical_feature_ && cat_indices != nullptr) {
+      for (const int task_index : source_tasks) {
+        if (split_find_tasks_[task_index].is_categorical) {
+          cat_indices->push_back(task_index);
+        }
+      }
+    }
+  } else {
+    for (const int task_index : source_tasks) {
+      if (split_find_tasks_[task_index].is_categorical) {
+        if (cat_indices != nullptr) {
+          cat_indices->push_back(task_index);
+        }
+      } else {
+        num_order->push_back(task_index);
+        ++n_num;
+      }
+    }
+  }
+  *num_numerical = n_num;
+}
+
 void CUDABestSplitFinder::UpdateWarpFindEligibility() {
   // a launch order cached for the all-tasks tree describes the task list being (re)built here; the next all-tasks
   // tree rebuilds and uploads it
   warp_find_order_all_tasks_ = false;
+  nonquant_task_order_all_tasks_ = false;
+  int n_rev = 0;
+  int n_fwd = 0;
+  int n_cat = 0;
+  vec_max_scan_len_ = 0;
+  for (const SplitFindTask& t : split_find_tasks_) {
+    if (!t.is_categorical) {
+      if (t.reverse) {
+        ++n_rev;
+      } else {
+        ++n_fwd;
+      }
+      const bool na_missing_head = (!t.reverse && t.na_as_missing && t.mfb_offset == 1);
+      const int scan_len = na_missing_head ? static_cast<int>(t.num_bin)
+                                           : static_cast<int>(t.num_bin) - static_cast<int>(t.mfb_offset);
+      vec_max_scan_len_ = std::max(vec_max_scan_len_, scan_len);
+    } else {
+      ++n_cat;
+    }
+  }
+  nonquant_num_numerical_tasks_ = n_rev + n_fwd;
+  nonquant_num_cat_tasks_ = n_cat;
+  nonquant_has_mixed_direction_ = (n_rev > 0 && n_fwd > 0);
+  nonquant_all_num_order_len_ = nonquant_num_numerical_tasks_;
+  if (!use_quantized_grad_ && !use_global_memory_ &&
+      FalcataPlan::Get().find_nonquant_thread && !FalcataFP32GainEnabled() &&
+      (has_categorical_feature_ || nonquant_has_mixed_direction_)) {
+    std::vector<int> all_tasks(static_cast<size_t>(num_tasks_));
+    for (int task_index = 0; task_index < num_tasks_; ++task_index) {
+      all_tasks[task_index] = task_index;
+    }
+    std::vector<int> all_num;
+    std::vector<int> all_cat;
+    int num_numerical = 0;
+    BuildNonquantTaskLists(all_tasks, &all_num, has_categorical_feature_ ? &all_cat : nullptr, &num_numerical);
+    nonquant_all_num_order_len_ = static_cast<int>(all_num.size());
+    if (!all_num.empty()) {
+      cuda_nonquant_all_num_task_indices_.Resize(all_num.size());
+      CopyFromHostToCUDADevice<int>(cuda_nonquant_all_num_task_indices_.RawData(), all_num.data(),
+                                    all_num.size(), __FILE__, __LINE__);
+    }
+    if (!all_cat.empty()) {
+      cuda_nonquant_all_cat_task_indices_.Resize(all_cat.size());
+      CopyFromHostToCUDADevice<int>(cuda_nonquant_all_cat_task_indices_.RawData(), all_cat.data(),
+                                    all_cat.size(), __FILE__, __LINE__);
+    }
+  }
 #if defined(__HIP_PLATFORM_AMD__)
   warp_find_eligible_ = false;
   warp_find_has_block_tasks_ = false;
@@ -616,6 +736,61 @@ void CUDABestSplitFinder::BeforeTrain(const std::vector<int8_t>& is_feature_used
     UploadTreeStartMeta<int>(cuda_used_task_indices_.RawData(), host_used_task_indices_.data(),
                              host_used_task_indices_.size());
   }
+  // Direction-grouped numerical launch order and compact categorical task list for the non-quantized
+  // 1-thread-per-task level finder (warps stay uniform across reverse, na_missing_head, and plain forward
+  // scans; mixed categorical datasets run numerical tasks on the thread kernel and categorical tasks on the
+  // block kernel).
+  nonquant_task_order_used_ = false;
+  nonquant_num_numerical_used_ = 0;
+  nonquant_num_cat_used_ = 0;
+  nonquant_task_order_len_ = 0;
+  if (!use_quantized_grad_ && FalcataPlan::Get().find_nonquant_thread &&
+      !FalcataFP32GainEnabled() && num_used_tasks_ > 0) {
+    if (has_categorical_feature_ || nonquant_has_mixed_direction_) {
+      const bool all_tasks = (num_used_tasks_ == num_tasks_);
+      if (all_tasks && nonquant_task_order_all_tasks_) {
+        nonquant_num_numerical_used_ = nonquant_all_num_numerical_;
+        nonquant_num_cat_used_ = nonquant_all_num_cat_;
+        nonquant_task_order_len_ = nonquant_all_order_len_;
+      } else {
+        int num_numerical = 0;
+        BuildNonquantTaskLists(
+            host_used_task_indices_, &host_nonquant_task_order_,
+            has_categorical_feature_ ? &host_nonquant_cat_task_indices_ : nullptr,
+            &num_numerical);
+        nonquant_num_numerical_used_ = num_numerical;
+        nonquant_num_cat_used_ = has_categorical_feature_ ?
+          static_cast<int>(host_nonquant_cat_task_indices_.size()) : 0;
+        nonquant_task_order_len_ = static_cast<int>(host_nonquant_task_order_.size());
+        if (nonquant_task_order_len_ > 0) {
+          const size_t max_order_cap = static_cast<size_t>(
+              nonquant_num_numerical_tasks_ + (nonquant_has_mixed_direction_ ? 2 * WARPSIZE : 0));
+          if (cuda_nonquant_task_order_.Size() < max_order_cap) {
+            cuda_nonquant_task_order_.Resize(max_order_cap);
+          }
+          UploadTreeStartMeta<int>(cuda_nonquant_task_order_.RawData(), host_nonquant_task_order_.data(),
+                                   host_nonquant_task_order_.size());
+        }
+        if (nonquant_num_cat_used_ > 0) {
+          if (cuda_nonquant_cat_task_indices_.Size() < static_cast<size_t>(nonquant_num_cat_tasks_)) {
+            cuda_nonquant_cat_task_indices_.Resize(static_cast<size_t>(nonquant_num_cat_tasks_));
+          }
+          UploadTreeStartMeta<int>(cuda_nonquant_cat_task_indices_.RawData(),
+                                   host_nonquant_cat_task_indices_.data(),
+                                   host_nonquant_cat_task_indices_.size());
+        }
+        nonquant_task_order_all_tasks_ = all_tasks;
+        nonquant_all_num_numerical_ = nonquant_num_numerical_used_;
+        nonquant_all_num_cat_ = nonquant_num_cat_used_;
+        nonquant_all_order_len_ = nonquant_task_order_len_;
+      }
+      nonquant_task_order_used_ = (nonquant_task_order_len_ > 0);
+    } else {
+      nonquant_num_numerical_used_ = num_used_tasks_;
+      nonquant_num_cat_used_ = 0;
+      nonquant_task_order_len_ = num_used_tasks_;
+    }
+  }
   // the level warp finder's launch order on a dataset that mixes narrow (<= 8 scan positions) and wide tasks (or
   // warp-eligible numerical tasks and block-only categorical tasks): the used narrow tasks first (eight per warp as
   // 4-lane groups), then the used wide ones (a warp each). Every item still writes at its own task index. On a
@@ -704,6 +879,206 @@ void CUDABestSplitFinder::BeforeTrain(const std::vector<int8_t>& is_feature_used
   warp_find_all_pad_ = warp_find_order_pad_;
   warp_find_all_num_wide_ = warp_find_num_wide_used_;
   warp_find_all_num_block_ = num_block_only_used_;
+}
+
+bool CUDABestSplitFinder::PrecomputeBeforeTrain(
+    const std::vector<int8_t>& is_feature_used_bytree,
+    PrefillMetaBatch* batch,
+    PrecomputedBeforeTrain* out) const {
+  if (batch == nullptr || out == nullptr) {
+    return false;
+  }
+  if (cuda_is_feature_used_bytree_.Size() != is_feature_used_bytree.size()) {
+    return false;
+  }
+  if (!batch->AddTyped(const_cast<int8_t*>(cuda_is_feature_used_bytree_.RawDataReadOnly()),
+                       is_feature_used_bytree.data(), is_feature_used_bytree.size())) {
+    return false;
+  }
+  out->used_task_indices.clear();
+  out->used_task_indices.reserve(static_cast<size_t>(num_tasks_));
+  for (int task_index = 0; task_index < num_tasks_; ++task_index) {
+    if (is_feature_used_bytree[split_find_tasks_[task_index].inner_feature_index]) {
+      out->used_task_indices.push_back(task_index);
+    }
+  }
+  out->num_used_tasks = static_cast<int>(out->used_task_indices.size());
+  if (out->num_used_tasks < num_tasks_ && out->num_used_tasks > 0) {
+    if (cuda_used_task_indices_.Size() < static_cast<size_t>(num_tasks_)) {
+      return false;
+    }
+    if (!batch->AddTyped(const_cast<int*>(cuda_used_task_indices_.RawDataReadOnly()),
+                         out->used_task_indices.data(), out->used_task_indices.size())) {
+      return false;
+    }
+  }
+  out->nonquant_task_order_used = false;
+  out->nonquant_num_numerical_used = 0;
+  out->nonquant_num_cat_used = 0;
+  out->nonquant_task_order_len = 0;
+  out->update_nonquant_all_tasks_cache = false;
+  out->nonquant_task_order_all_tasks = false;
+  if (!use_quantized_grad_ && FalcataPlan::Get().find_nonquant_thread &&
+      !FalcataFP32GainEnabled() && out->num_used_tasks > 0) {
+    if (has_categorical_feature_ || nonquant_has_mixed_direction_) {
+      const bool all_tasks = (out->num_used_tasks == num_tasks_);
+      if (all_tasks && nonquant_task_order_all_tasks_) {
+        out->nonquant_num_numerical_used = nonquant_all_num_numerical_;
+        out->nonquant_num_cat_used = nonquant_all_num_cat_;
+        out->nonquant_task_order_len = nonquant_all_order_len_;
+      } else {
+        int num_numerical = 0;
+        BuildNonquantTaskLists(
+            out->used_task_indices, &out->nonquant_task_order,
+            has_categorical_feature_ ? &out->nonquant_cat_task_indices : nullptr,
+            &num_numerical);
+        out->nonquant_num_numerical_used = num_numerical;
+        out->nonquant_num_cat_used = has_categorical_feature_ ?
+          static_cast<int>(out->nonquant_cat_task_indices.size()) : 0;
+        out->nonquant_task_order_len = static_cast<int>(out->nonquant_task_order.size());
+        if (out->nonquant_task_order_len > 0) {
+          if (cuda_nonquant_task_order_.Size() < out->nonquant_task_order.size()) {
+            return false;
+          }
+          if (!batch->AddTyped(const_cast<int*>(cuda_nonquant_task_order_.RawDataReadOnly()),
+                               out->nonquant_task_order.data(), out->nonquant_task_order.size())) {
+            return false;
+          }
+        }
+        if (out->nonquant_num_cat_used > 0) {
+          if (cuda_nonquant_cat_task_indices_.Size() < out->nonquant_cat_task_indices.size()) {
+            return false;
+          }
+          if (!batch->AddTyped(const_cast<int*>(cuda_nonquant_cat_task_indices_.RawDataReadOnly()),
+                               out->nonquant_cat_task_indices.data(),
+                               out->nonquant_cat_task_indices.size())) {
+            return false;
+          }
+        }
+        out->update_nonquant_all_tasks_cache = true;
+        out->nonquant_task_order_all_tasks = all_tasks;
+      }
+      out->nonquant_task_order_used = (out->nonquant_task_order_len > 0);
+    } else {
+      out->nonquant_num_numerical_used = out->num_used_tasks;
+      out->nonquant_num_cat_used = 0;
+      out->nonquant_task_order_len = out->num_used_tasks;
+    }
+  }
+  // The same launch order and block-only list as BeforeTrain (keep the two in step), with the uploads queued in the
+  // batch; a device buffer BeforeTrain would have to grow declines the precompute instead.
+  out->warp_find_num_narrow_used = 0;
+  out->warp_find_num_wide_used = 0;
+  out->warp_find_order_pad = 0;
+  out->warp_find_order_used = false;
+  out->num_block_only_used = 0;
+  out->update_all_tasks_cache = false;
+  out->warp_find_order_all_tasks = false;
+  if (!warp_find_eligible_ || out->num_used_tasks == 0) {
+    return true;
+  }
+  const bool group_direction = warp_find_narrow_mixed_direction_ && FalcataPlan::Get().find_group_direction;
+  const bool need_order = warp_find_has_block_tasks_ ||
+    (warp_find_num_narrow_ > 0 && (warp_find_num_narrow_ < num_tasks_ || group_direction));
+  if (!need_order) {
+    if (warp_find_max_positions_ <= 8) {
+      out->warp_find_num_narrow_used = out->num_used_tasks;
+    } else {
+      out->warp_find_num_wide_used = out->num_used_tasks;
+    }
+    return true;
+  }
+  out->warp_find_order_used = true;
+  if (out->num_used_tasks == num_tasks_ && warp_find_order_all_tasks_) {
+    out->warp_find_num_narrow_used = warp_find_all_num_narrow_;
+    out->warp_find_order_pad = warp_find_all_pad_;
+    out->warp_find_num_wide_used = warp_find_all_num_wide_;
+    out->num_block_only_used = warp_find_all_num_block_;
+    return true;
+  }
+  out->warp_find_order.clear();
+  out->warp_find_order.reserve(static_cast<size_t>(out->num_used_tasks) + 8);
+  out->block_only_task_indices.clear();
+  for (const int cls : {3, 2, 0}) {
+    const int narrow = cls >> 1;
+    for (int k = 0; k < out->num_used_tasks; ++k) {
+      const int task_index = out->used_task_indices[k];
+      if (!warp_find_task_eligible_[task_index]) continue;
+      if (warp_find_task_narrow_[task_index] != narrow) continue;
+      if (narrow && group_direction && static_cast<int>(split_find_tasks_[task_index].reverse) != (cls & 1)) {
+        continue;
+      }
+      if (narrow && !group_direction && cls == 2) continue;
+      out->warp_find_order.push_back(task_index);
+    }
+    while (cls == 3 && group_direction && out->warp_find_order.size() % 8 != 0) {
+      out->warp_find_order.push_back(-1);
+      ++out->warp_find_order_pad;
+    }
+    if (narrow) out->warp_find_num_narrow_used = static_cast<int>(out->warp_find_order.size());
+  }
+  out->warp_find_num_wide_used = static_cast<int>(out->warp_find_order.size()) - out->warp_find_num_narrow_used;
+  if (!out->warp_find_order.empty()) {
+    if (cuda_warp_find_order_.Size() < out->warp_find_order.size()) {
+      return false;
+    }
+    if (!batch->AddTyped(const_cast<int*>(cuda_warp_find_order_.RawDataReadOnly()),
+                         out->warp_find_order.data(), out->warp_find_order.size())) {
+      return false;
+    }
+  }
+  if (warp_find_has_block_tasks_) {
+    for (int k = 0; k < out->num_used_tasks; ++k) {
+      const int task_index = out->used_task_indices[k];
+      if (!warp_find_task_eligible_[task_index]) {
+        out->block_only_task_indices.push_back(task_index);
+      }
+    }
+    out->num_block_only_used = static_cast<int>(out->block_only_task_indices.size());
+    if (out->num_block_only_used > 0) {
+      if (cuda_block_only_task_indices_.Size() < out->block_only_task_indices.size()) {
+        return false;
+      }
+      if (!batch->AddTyped(const_cast<int*>(cuda_block_only_task_indices_.RawDataReadOnly()),
+                           out->block_only_task_indices.data(), out->block_only_task_indices.size())) {
+        return false;
+      }
+    }
+  }
+  out->update_all_tasks_cache = true;
+  out->warp_find_order_all_tasks = out->num_used_tasks == num_tasks_;
+  return true;
+}
+
+void CUDABestSplitFinder::ApplyPrecomputedBeforeTrain(PrecomputedBeforeTrain* pre) {
+  host_used_task_indices_.swap(pre->used_task_indices);
+  num_used_tasks_ = pre->num_used_tasks;
+  nonquant_num_numerical_used_ = pre->nonquant_num_numerical_used;
+  nonquant_num_cat_used_ = pre->nonquant_num_cat_used;
+  nonquant_task_order_len_ = pre->nonquant_task_order_len;
+  nonquant_task_order_used_ = pre->nonquant_task_order_used;
+  if (pre->update_nonquant_all_tasks_cache) {
+    host_nonquant_task_order_.swap(pre->nonquant_task_order);
+    host_nonquant_cat_task_indices_.swap(pre->nonquant_cat_task_indices);
+    nonquant_task_order_all_tasks_ = pre->nonquant_task_order_all_tasks;
+    nonquant_all_num_numerical_ = nonquant_num_numerical_used_;
+    nonquant_all_num_cat_ = nonquant_num_cat_used_;
+    nonquant_all_order_len_ = nonquant_task_order_len_;
+  }
+  warp_find_num_narrow_used_ = pre->warp_find_num_narrow_used;
+  warp_find_num_wide_used_ = pre->warp_find_num_wide_used;
+  warp_find_order_pad_ = pre->warp_find_order_pad;
+  warp_find_order_used_ = pre->warp_find_order_used;
+  num_block_only_used_ = pre->num_block_only_used;
+  if (pre->update_all_tasks_cache) {
+    host_warp_find_order_.swap(pre->warp_find_order);
+    host_block_only_task_indices_.swap(pre->block_only_task_indices);
+    warp_find_order_all_tasks_ = pre->warp_find_order_all_tasks;
+    warp_find_all_num_narrow_ = warp_find_num_narrow_used_;
+    warp_find_all_pad_ = warp_find_order_pad_;
+    warp_find_all_num_wide_ = warp_find_num_wide_used_;
+    warp_find_all_num_block_ = num_block_only_used_;
+  }
 }
 
 void CUDABestSplitFinder::FindBestSplitsForLeaf(
@@ -846,7 +1221,8 @@ void CUDABestSplitFinder::FindBestSplitsForLevel(
   const int num_pairs,
   const score_t* grad_scale,
   const score_t* hess_scale,
-  const bool gate_on_desc_counts) {
+  const bool gate_on_desc_counts,
+  const bool subtract_on_fly) {
   if (num_pairs <= 0) {
     return;
   }
@@ -854,8 +1230,9 @@ void CUDABestSplitFinder::FindBestSplitsForLevel(
   // order the batched find after the whole batched histogram phase of this level
   CUDASUCCESS_OR_FATAL(cudaStreamWaitEvent(cuda_streams_[0], hist_subtract_done_events_[0], 0));
   if (grad_scale != nullptr && hess_scale != nullptr) {
-    LaunchFindBestSplitsDiscretizedForLevelKernel(pair_descs, num_pairs, grad_scale, hess_scale);
+    LaunchFindBestSplitsDiscretizedForLevelKernel(pair_descs, num_pairs, grad_scale, hess_scale, subtract_on_fly);
   } else {
+    CHECK(!subtract_on_fly);
     LaunchFindBestSplitsForLevelKernel(pair_descs, num_pairs, gate_on_desc_counts);
   }
   if (FalcataDebug().dump) {

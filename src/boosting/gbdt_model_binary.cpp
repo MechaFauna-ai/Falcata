@@ -16,16 +16,17 @@
  */
 #include <Falcata/utils/common.h>
 #include <Falcata/utils/log.h>
+#include <Falcata/utils/openmp_wrapper.h>
 
 #include <zlib.h>
 
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <map>
 #include <memory>
-#include <set>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -65,11 +66,13 @@ struct TreeIO {
   static const std::vector<int>& LeafCount(const Tree& t) { return t.leaf_count_; }
 
   /*! \brief build an empty tree shell sized for `num_leaves`; the loader then
-   *  fills the arrays. Mirrors what Tree(const char*) does before parsing. */
+   *  fills the arrays. Uses DeferredHostStorageTag(0) to avoid allocating and
+   *  zero-filling 17 vectors that SetStructure/SetStats/SetDiagnostics replace. */
   static std::unique_ptr<Tree> MakeShell(int num_leaves, int num_cat,
                                          bool is_linear, int leaf_value_dim) {
     auto tree = std::unique_ptr<Tree>(
-        new Tree(std::max(num_leaves, 2), false, is_linear, leaf_value_dim));
+        new Tree(std::max(num_leaves, 2), false, is_linear, leaf_value_dim,
+                 Tree::DeferredHostStorageTag{}, 0));
     tree->num_leaves_ = num_leaves;
     tree->num_cat_ = num_cat;
     return tree;
@@ -164,6 +167,11 @@ struct TreeIO {
 
 namespace {
 
+/*! \brief number of internal nodes a tree of `num_leaves` leaves has. */
+inline size_t NodeCount(int num_leaves) {
+  return static_cast<size_t>(std::max(0, num_leaves - 1));
+}
+
 /*! \brief per-feature dictionary of the distinct thresholds occurring in the
  *  trees. See docs/design/binary-model-format-plan.md §3.1: bin bounds are NOT
  *  in the model (feature_infos is only [min:max]), so the format carries its
@@ -172,10 +180,11 @@ namespace {
  *  whole-model raw-f64 fallback for refit or text-edited models. */
 // Orders NaN after every number, all NaNs alike. std::less<double> is not a
 // strict weak ordering once a NaN threshold is present (every comparison with
-// it is false), and the set/map below then merge it with an unrelated value:
-// a model with a NaN threshold -- it loads from text, where the split simply
-// sends every value right -- predicted differently after a FALB round trip.
-// Finite values keep their order, so the bytes of ordinary models are unchanged.
+// it is false), which would break the sort/unique/lower_bound below and merge
+// NaN with an unrelated value: a model with a NaN threshold -- it loads from
+// text, where the split simply sends every value right -- would predict
+// differently after a FALB round trip. Finite values keep their order, so the
+// bytes of ordinary models are unchanged.
 struct ThresholdLess {
   bool operator()(double a, double b) const {
     if (std::isnan(a)) return false;
@@ -184,48 +193,114 @@ struct ThresholdLess {
   }
 };
 
+struct ThresholdEquiv {
+  bool operator()(double a, double b) const {
+    if (std::isnan(a)) return std::isnan(b);
+    return a == b;
+  }
+};
+
 class ThresholdDictionary {
  public:
   void Build(const std::vector<std::unique_ptr<Tree>>& models, int start,
              int end, int num_features) {
-    per_feature_.assign(num_features + 1, {});
+    num_slots_ = num_features >= 0 ? static_cast<size_t>(num_features) + 1 : 0;
+    std::vector<size_t> counts(num_slots_, 0);
+    size_t total_raw = 0;
     for (int i = start; i < end; ++i) {
       const Tree& t = *models[i];
       const auto& feats = TreeIO::SplitFeature(t);
       const auto& thr = TreeIO::Threshold(t);
       const auto& dtype = TreeIO::DecisionType(t);
-      const int n_node = TreeIO::NumLeaves(t) - 1;
-      for (int n = 0; n < n_node; ++n) {
+      const size_t n_node = NodeCount(TreeIO::NumLeaves(t));
+      const size_t limit = std::min({n_node, feats.size(), thr.size(), dtype.size()});
+      for (size_t n = 0; n < limit; ++n) {
         // categorical nodes store a cat_threshold INDEX in threshold_, not a
         // value -- it must never enter the numeric dictionary
         if ((dtype[n] & kCategoricalMask) > 0) continue;
         const int f = feats[n];
         if (f < 0 || f > num_features) continue;
-        per_feature_[f].insert(thr[n]);
+        ++counts[static_cast<size_t>(f)];
+        ++total_raw;
       }
     }
-    offsets_.assign(per_feature_.size() + 1, 0);
-    for (size_t f = 0; f < per_feature_.size(); ++f) {
-      for (double v : per_feature_[f]) values_.push_back(v);
-      offsets_[f + 1] = static_cast<uint32_t>(values_.size());
-      max_per_feature_ = std::max<size_t>(max_per_feature_, per_feature_[f].size());
+
+    std::vector<size_t> raw_offsets(num_slots_ + 1, 0);
+    for (size_t f = 0; f < num_slots_; ++f) {
+      raw_offsets[f + 1] = raw_offsets[f] + counts[f];
     }
-    // index lookup: value -> position within its feature's block
-    index_.resize(per_feature_.size());
-    for (size_t f = 0; f < per_feature_.size(); ++f) {
-      uint32_t k = 0;
-      for (double v : per_feature_[f]) index_[f][v] = k++;
+
+    std::vector<double> raw_values(total_raw);
+    std::vector<size_t> cursors(raw_offsets.begin(), raw_offsets.begin() + num_slots_);
+    for (int i = start; i < end; ++i) {
+      const Tree& t = *models[i];
+      const auto& feats = TreeIO::SplitFeature(t);
+      const auto& thr = TreeIO::Threshold(t);
+      const auto& dtype = TreeIO::DecisionType(t);
+      const size_t n_node = NodeCount(TreeIO::NumLeaves(t));
+      const size_t limit = std::min({n_node, feats.size(), thr.size(), dtype.size()});
+      for (size_t n = 0; n < limit; ++n) {
+        if ((dtype[n] & kCategoricalMask) > 0) continue;
+        const int f = feats[n];
+        if (f < 0 || f > num_features) continue;
+        raw_values[cursors[static_cast<size_t>(f)]++] = thr[n];
+      }
+    }
+
+    // Sort and deduplicate each feature's thresholds in place. std::stable_sort
+    // preserves scan order among ThresholdEquiv values (-0.0 vs +0.0, distinct
+    // NaN bit patterns), keeping the exact same first-seen entry as std::set.
+    std::vector<size_t> unique_counts(num_slots_, 0);
+    const int n_threads = (total_raw >= 16384) ? std::max(1, OMP_NUM_THREADS()) : 1;
+    OMP_INIT_EX();
+    #pragma omp parallel for num_threads(n_threads) schedule(dynamic, 16) if (n_threads > 1)
+    for (int64_t f_signed = 0; f_signed < static_cast<int64_t>(num_slots_); ++f_signed) {
+      OMP_LOOP_EX_BEGIN();
+      const size_t f = static_cast<size_t>(f_signed);
+      const size_t lo = raw_offsets[f];
+      const size_t hi = raw_offsets[f + 1];
+      if (hi - lo <= 1) {
+        unique_counts[f] = hi - lo;
+        continue;
+      }
+      double* begin = raw_values.data() + lo;
+      double* finish = raw_values.data() + hi;
+      std::stable_sort(begin, finish, ThresholdLess{});
+      double* uniq_end = std::unique(begin, finish, ThresholdEquiv{});
+      unique_counts[f] = static_cast<size_t>(uniq_end - begin);
+      OMP_LOOP_EX_END();
+    }
+    OMP_THROW_EX();
+
+    offsets_.assign(num_slots_ + 1, 0);
+    max_per_feature_ = 0;
+    size_t total_unique = 0;
+    for (size_t f = 0; f < num_slots_; ++f) {
+      total_unique += unique_counts[f];
+      offsets_[f + 1] = static_cast<uint32_t>(total_unique);
+      max_per_feature_ = std::max(max_per_feature_, unique_counts[f]);
+    }
+    values_.resize(total_unique);
+    for (size_t f = 0; f < num_slots_; ++f) {
+      const size_t u = unique_counts[f];
+      if (u > 0) {
+        std::memcpy(values_.data() + offsets_[f],
+                    raw_values.data() + raw_offsets[f],
+                    u * sizeof(double));
+      }
     }
   }
 
   uint32_t IndexOf(int feature, double value) const {
-    const auto& m = index_[ThresholdFeatureIndex(feature, index_.size())];
-    auto it = m.find(value);
-    if (it == m.end()) {
+    const size_t f = ThresholdFeatureIndex(feature, num_slots_);
+    const double* begin = values_.data() + offsets_[f];
+    const double* end = values_.data() + offsets_[f + 1];
+    const double* it = std::lower_bound(begin, end, value, ThresholdLess{});
+    if (it == end || ThresholdLess()(value, *it)) {
       Log::Fatal("FALB: threshold %.17g of feature %d missing from dictionary",
                  value, feature);
     }
-    return it->second;
+    return static_cast<uint32_t>(it - begin);
   }
 
   const std::vector<uint32_t>& offsets() const { return offsets_; }
@@ -233,45 +308,75 @@ class ThresholdDictionary {
   size_t max_per_feature() const { return max_per_feature_; }
 
  private:
-  // std::map keeps a deterministic (sorted) order, so the same model always
-  // produces byte-identical output
-  std::vector<std::set<double, ThresholdLess>> per_feature_;
-  std::vector<std::map<double, uint32_t, ThresholdLess>> index_;
+  size_t num_slots_ = 0;
   std::vector<uint32_t> offsets_;
   std::vector<double> values_;
   size_t max_per_feature_ = 0;
 };
 
-/*! \brief write `count` values narrowed to `dtype`. */
+inline size_t NarrowedDTypeWidth(uint32_t dtype) {
+  switch (dtype) {
+    case kDTypeU8: case kDTypeI8: return 1;
+    case kDTypeU16: case kDTypeI16: return 2;
+    case kDTypeU32: case kDTypeI32: return 4;
+    default:
+      Log::Fatal("FALB: cannot write dtype %s", DTypeName(dtype));
+      return 0;
+  }
+}
+
+/*! \brief write `count` values narrowed to `dtype` directly into `dst`. */
 template <typename SrcT>
-void WriteNarrowed(ByteWriter* w, const SrcT* src, size_t count, uint32_t dtype) {
+void WriteNarrowedToPtr(char* dst, const SrcT* src, size_t count, uint32_t dtype) {
   switch (dtype) {
     case kDTypeU8:
-      for (size_t i = 0; i < count; ++i) w->Write(static_cast<uint8_t>(src[i]));
+      for (size_t i = 0; i < count; ++i) {
+        const uint8_t v = static_cast<uint8_t>(src[i]);
+        std::memcpy(dst + i, &v, 1);
+      }
       break;
     case kDTypeU16:
-      for (size_t i = 0; i < count; ++i) w->Write(static_cast<uint16_t>(src[i]));
+      for (size_t i = 0; i < count; ++i) {
+        const uint16_t v = static_cast<uint16_t>(src[i]);
+        std::memcpy(dst + i * 2, &v, 2);
+      }
       break;
     case kDTypeU32:
-      for (size_t i = 0; i < count; ++i) w->Write(static_cast<uint32_t>(src[i]));
+      for (size_t i = 0; i < count; ++i) {
+        const uint32_t v = static_cast<uint32_t>(src[i]);
+        std::memcpy(dst + i * 4, &v, 4);
+      }
       break;
     case kDTypeI8:
-      for (size_t i = 0; i < count; ++i) w->Write(static_cast<int8_t>(src[i]));
+      for (size_t i = 0; i < count; ++i) {
+        const int8_t v = static_cast<int8_t>(src[i]);
+        std::memcpy(dst + i, &v, 1);
+      }
       break;
     case kDTypeI16:
-      for (size_t i = 0; i < count; ++i) w->Write(static_cast<int16_t>(src[i]));
+      for (size_t i = 0; i < count; ++i) {
+        const int16_t v = static_cast<int16_t>(src[i]);
+        std::memcpy(dst + i * 2, &v, 2);
+      }
       break;
     case kDTypeI32:
-      for (size_t i = 0; i < count; ++i) w->Write(static_cast<int32_t>(src[i]));
+      for (size_t i = 0; i < count; ++i) {
+        const int32_t v = static_cast<int32_t>(src[i]);
+        std::memcpy(dst + i * 4, &v, 4);
+      }
       break;
     default:
       Log::Fatal("FALB: cannot write dtype %s", DTypeName(dtype));
   }
 }
 
-/*! \brief number of internal nodes a tree of `num_leaves` leaves has. */
-inline size_t NodeCount(int num_leaves) {
-  return static_cast<size_t>(std::max(0, num_leaves - 1));
+/*! \brief write `count` values narrowed to `dtype`. */
+template <typename SrcT>
+void WriteNarrowed(ByteWriter* w, const SrcT* src, size_t count, uint32_t dtype) {
+  const size_t width = NarrowedDTypeWidth(dtype);
+  if (count == 0) return;
+  char* dst = w->Allocate(count * width);
+  WriteNarrowedToPtr(dst, src, count, dtype);
 }
 
 /*! \brief write exactly `count` items of a per-tree array, zero-filling a
@@ -293,18 +398,25 @@ template <typename T>
 void WriteCounted(ByteWriter* w, const std::vector<T>& src, size_t count) {
   const size_t n = std::min(count, src.size());
   w->WriteArray(src.data(), n);
-  for (size_t i = n; i < count; ++i) w->Write(static_cast<T>(0));
+  if (n < count) {
+    const size_t rem_bytes = (count - n) * sizeof(T);
+    std::memset(w->Allocate(rem_bytes), 0, rem_bytes);
+  }
 }
 
 /*! \brief WriteCounted through a dtype narrowing. */
 template <typename SrcT>
 void WriteNarrowedCounted(ByteWriter* w, const std::vector<SrcT>& src,
                           size_t count, uint32_t dtype) {
+  const size_t width = NarrowedDTypeWidth(dtype);
   const size_t n = std::min(count, src.size());
-  WriteNarrowed(w, src.data(), n, dtype);
+  if (n > 0) {
+    char* dst = w->Allocate(n * width);
+    WriteNarrowedToPtr(dst, src.data(), n, dtype);
+  }
   if (n < count) {
-    const std::vector<SrcT> zeros(count - n, SrcT());
-    WriteNarrowed(w, zeros.data(), zeros.size(), dtype);
+    const size_t rem_bytes = (count - n) * width;
+    std::memset(w->Allocate(rem_bytes), 0, rem_bytes);
   }
 }
 
@@ -375,6 +487,7 @@ void ReadWidened(const ByteReader& r, uint64_t offset, size_t count,
 struct SectionBuilder {
   SectionEntry entry;
   std::vector<char> payload;
+  size_t shuffle_item = 0;
 };
 
 }  // namespace
@@ -442,10 +555,26 @@ std::string GBDT::SaveModelToBinary(int start_iteration, int num_iteration,
   int max_feature = 0;
   int max_children_mag = 0;
   uint64_t max_cat_idx = 0;
+  size_t total_nodes = 0;
+  size_t total_leaves = 0;
+  size_t total_leaf_values = 0;
+  size_t total_cat_boundaries = 0;
+  size_t total_cat_thresholds = 0;
+  std::vector<size_t> tree_node_offsets(num_trees);
+  std::vector<size_t> tree_leaf_offsets(num_trees);
   for (int i = start_model; i < num_used_model; ++i) {
+    const int idx = i - start_model;
     const Tree& t = *models_[i];
     any_cat = any_cat || TreeIO::NumCat(t) > 0;
+    const size_t n_leaf = static_cast<size_t>(std::max(0, TreeIO::NumLeaves(t)));
     const size_t n_node = NodeCount(TreeIO::NumLeaves(t));
+    tree_node_offsets[idx] = total_nodes;
+    tree_leaf_offsets[idx] = total_leaves;
+    total_nodes += n_node;
+    total_leaves += n_leaf;
+    total_leaf_values += n_leaf * static_cast<size_t>(TreeIO::LeafValueDim(t));
+    total_cat_boundaries += TreeIO::CatBoundaries(t).size();
+    total_cat_thresholds += TreeIO::CatThreshold(t).size();
     const auto& feats = TreeIO::SplitFeature(t);
     const auto& thr = TreeIO::Threshold(t);
     const auto& dtypes = TreeIO::DecisionType(t);
@@ -482,58 +611,38 @@ std::string GBDT::SaveModelToBinary(int start_iteration, int num_iteration,
 
   const bool has_cat = any_cat;
 
-  // ---- build sections ----
+  // ---- build raw sections (compression runs in parallel below) ----
   std::vector<SectionBuilder> sections;
-  auto add_section = [&sections, compress_level](uint32_t id, uint32_t dtype,
-                                                 ByteWriter&& w,
-                                                 size_t shuffle_item = 0) {
+  sections.reserve(14);
+  auto add_raw_section = [&sections](uint32_t id, uint32_t dtype,
+                                     std::vector<char>&& payload,
+                                     size_t shuffle_item = 0) {
     SectionBuilder sb;
     sb.entry.id = id;
     sb.entry.dtype = dtype;
     sb.entry.codec = kCodecRaw;
     sb.entry.shuffle = 0;
-    sb.payload = std::move(w).release();
+    sb.payload = std::move(payload);
     sb.entry.raw_len = sb.payload.size();
     sb.entry.stored_len = sb.payload.size();
-    if (compress_level > 0 && !sb.payload.empty()) {
-      // byte-plane shuffle first when the array has multi-byte items: it is
-      // what lets the entropy coder see the near-constant high-order bytes
-      std::vector<char> staged;
-      const char* src = sb.payload.data();
-      if (shuffle_item > 1 && sb.payload.size() % shuffle_item == 0) {
-        staged = ShuffleBytes(sb.payload.data(), sb.payload.size() / shuffle_item,
-                              shuffle_item);
-        src = staged.data();
-        sb.entry.shuffle = static_cast<uint32_t>(shuffle_item);
-      }
-      uLongf bound = compressBound(static_cast<uLong>(sb.payload.size()));
-      std::vector<char> out(bound);
-      const int rc = compress2(reinterpret_cast<Bytef*>(out.data()), &bound,
-                               reinterpret_cast<const Bytef*>(src),
-                               static_cast<uLong>(sb.payload.size()),
-                               compress_level);
-      if (rc != Z_OK) Log::Fatal("FALB: zlib compression failed (%d)", rc);
-      // keep whichever is actually smaller; a section that does not compress
-      // stays raw and mmap-able
-      if (static_cast<size_t>(bound) < sb.payload.size()) {
-        out.resize(bound);
-        sb.payload = std::move(out);
-        sb.entry.codec = kCodecZlib;
-        sb.entry.stored_len = sb.payload.size();
-      } else {
-        sb.entry.shuffle = 0;
-      }
-    }
+    sb.shuffle_item = shuffle_item;
     sections.push_back(std::move(sb));
+  };
+  auto add_section = [&add_raw_section](uint32_t id, uint32_t dtype,
+                                        ByteWriter&& w,
+                                        size_t shuffle_item = 0) {
+    add_raw_section(id, dtype, std::move(w).release(), shuffle_item);
   };
 
   {
     ByteWriter w;
+    w.Reserve(meta.size());
     w.WriteBytes(meta.data(), meta.size());
     add_section(kSecMeta, kDTypeBytes, std::move(w), 1);
   }
   {
     ByteWriter w;
+    w.Reserve(static_cast<size_t>(num_trees) * sizeof(TreeIndexRecord));
     uint64_t node_off = 0, leaf_off = 0, cb_off = 0, ct_off = 0;
     for (int i = start_model; i < num_used_model; ++i) {
       const Tree& t = *models_[i];
@@ -561,70 +670,114 @@ std::string GBDT::SaveModelToBinary(int start_iteration, int num_iteration,
     add_section(kSecTreeIndex, kDTypeBytes, std::move(w), sizeof(TreeIndexRecord));
   }
   {
-    ByteWriter feat_w, thr_w, dt_w, lc_w, rc_w, lv_w;
+    // Validate every tree's array widths serially first for deterministic error reporting.
     for (int i = start_model; i < num_used_model; ++i) {
       const Tree& t = *models_[i];
       const size_t n_node = NodeCount(TreeIO::NumLeaves(t));
-      const auto& feats = TreeIO::SplitFeature(t);
-      const auto& thr = TreeIO::Threshold(t);
-      const auto& dtypes = TreeIO::DecisionType(t);
-      RequireWidth(feats.size(), n_node, "split_feature", i);
-      RequireWidth(thr.size(), n_node, "threshold", i);
-      RequireWidth(dtypes.size(), n_node, "decision_type", i);
+      RequireWidth(TreeIO::SplitFeature(t).size(), n_node, "split_feature", i);
+      RequireWidth(TreeIO::Threshold(t).size(), n_node, "threshold", i);
+      RequireWidth(TreeIO::DecisionType(t).size(), n_node, "decision_type", i);
       RequireWidth(TreeIO::LeftChild(t).size(), n_node, "left_child", i);
       RequireWidth(TreeIO::RightChild(t).size(), n_node, "right_child", i);
       RequireWidth(TreeIO::LeafValues(t).size(),
                    static_cast<size_t>(TreeIO::NumLeaves(t)) * TreeIO::LeafValueDim(t),
                    "leaf_value", i);
-      WriteNarrowed(&feat_w, feats.data(), n_node, feat_dtype);
-      for (size_t n = 0; n < n_node; ++n) {
-        // categorical nodes carry a cat_threshold index in threshold_; store it
-        // verbatim rather than through the numeric dictionary
-        const uint32_t idx = ((dtypes[n] & kCategoricalMask) > 0)
-            ? static_cast<uint32_t>(thr[n])
-            : dict.IndexOf(feats[n], thr[n]);
-        switch (thr_idx_dtype) {
-          case kDTypeU8: thr_w.Write(static_cast<uint8_t>(idx)); break;
-          case kDTypeU16: thr_w.Write(static_cast<uint16_t>(idx)); break;
-          default: thr_w.Write(static_cast<uint32_t>(idx)); break;
-        }
-      }
-      dt_w.WriteArray(dtypes.data(), n_node);
-      WriteNarrowed(&lc_w, TreeIO::LeftChild(t).data(), n_node, child_dtype);
-      WriteNarrowed(&rc_w, TreeIO::RightChild(t).data(), n_node, child_dtype);
-      if (f32_leaves) {
-        // opt-in and documented lossy (~6e-8 relative); f64 stays the default
-        // so "predictions are bit-identical" remains the standard guarantee
-        const auto& lv = TreeIO::LeafValues(t);
-        const size_t num_leaf_values =
-            static_cast<size_t>(TreeIO::NumLeaves(t)) * TreeIO::LeafValueDim(t);
-        for (size_t l = 0; l < num_leaf_values; ++l) {
-          lv_w.Write(static_cast<float>(lv[l]));
-        }
-      } else {
-        const size_t num_leaf_values =
-            static_cast<size_t>(TreeIO::NumLeaves(t)) * TreeIO::LeafValueDim(t);
-        lv_w.WriteArray(TreeIO::LeafValues(t).data(), num_leaf_values);
-      }
     }
-    auto width = [](uint32_t d) -> size_t {
-      switch (d) {
-        case kDTypeU8: case kDTypeI8: return 1;
-        case kDTypeU16: case kDTypeI16: return 2;
-        case kDTypeU32: case kDTypeI32: case kDTypeF32: return 4;
-        default: return 8;
+
+    const size_t feat_width = NarrowedDTypeWidth(feat_dtype);
+    const size_t thr_width = (thr_idx_dtype == kDTypeU8) ? 1 : ((thr_idx_dtype == kDTypeU16) ? 2 : 4);
+    const size_t thr_shuffle_width = (thr_idx_dtype == kDTypeU64) ? 8 : thr_width;
+    const size_t child_width = NarrowedDTypeWidth(child_dtype);
+    const size_t lv_width = f32_leaves ? sizeof(float) : sizeof(double);
+
+    std::vector<char> feat_buf(total_nodes * feat_width);
+    std::vector<char> thr_buf(total_nodes * thr_width);
+    std::vector<char> dt_buf(total_nodes);
+    std::vector<char> lc_buf(total_nodes * child_width);
+    std::vector<char> rc_buf(total_nodes * child_width);
+    std::vector<char> lv_buf(total_leaf_values * lv_width);
+
+    const int pack_threads = (total_nodes >= 16384) ? std::max(1, OMP_NUM_THREADS()) : 1;
+    OMP_INIT_EX();
+    #pragma omp parallel for num_threads(pack_threads) schedule(static) if (pack_threads > 1)
+    for (int idx = 0; idx < num_trees; ++idx) {
+      OMP_LOOP_EX_BEGIN();
+      const Tree& t = *models_[start_model + idx];
+      const size_t n_node = NodeCount(TreeIO::NumLeaves(t));
+      const size_t node_off = tree_node_offsets[idx];
+      if (n_node > 0) {
+        const auto& feats = TreeIO::SplitFeature(t);
+        const auto& thr = TreeIO::Threshold(t);
+        const auto& dtypes = TreeIO::DecisionType(t);
+        WriteNarrowedToPtr(feat_buf.data() + node_off * feat_width,
+                           feats.data(), n_node, feat_dtype);
+        char* thr_dst = thr_buf.data() + node_off * thr_width;
+        if (thr_idx_dtype == kDTypeU8) {
+          for (size_t n = 0; n < n_node; ++n) {
+            // categorical nodes carry a cat_threshold index in threshold_; store it
+            // verbatim rather than through the numeric dictionary
+            const uint32_t tidx = ((dtypes[n] & kCategoricalMask) > 0)
+                ? static_cast<uint32_t>(thr[n])
+                : dict.IndexOf(feats[n], thr[n]);
+            const uint8_t v = static_cast<uint8_t>(tidx);
+            std::memcpy(thr_dst + n, &v, 1);
+          }
+        } else if (thr_idx_dtype == kDTypeU16) {
+          for (size_t n = 0; n < n_node; ++n) {
+            const uint32_t tidx = ((dtypes[n] & kCategoricalMask) > 0)
+                ? static_cast<uint32_t>(thr[n])
+                : dict.IndexOf(feats[n], thr[n]);
+            const uint16_t v = static_cast<uint16_t>(tidx);
+            std::memcpy(thr_dst + n * 2, &v, 2);
+          }
+        } else {
+          for (size_t n = 0; n < n_node; ++n) {
+            const uint32_t tidx = ((dtypes[n] & kCategoricalMask) > 0)
+                ? static_cast<uint32_t>(thr[n])
+                : dict.IndexOf(feats[n], thr[n]);
+            std::memcpy(thr_dst + n * 4, &tidx, 4);
+          }
+        }
+        std::memcpy(dt_buf.data() + node_off, dtypes.data(), n_node);
+        WriteNarrowedToPtr(lc_buf.data() + node_off * child_width,
+                           TreeIO::LeftChild(t).data(), n_node, child_dtype);
+        WriteNarrowedToPtr(rc_buf.data() + node_off * child_width,
+                           TreeIO::RightChild(t).data(), n_node, child_dtype);
       }
-    };
-    add_section(kSecSplitFeature, feat_dtype, std::move(feat_w), width(feat_dtype));
-    add_section(kSecThresholdIdx, thr_idx_dtype, std::move(thr_w), width(thr_idx_dtype));
-    add_section(kSecDecisionType, kDTypeI8, std::move(dt_w), 1);
-    add_section(kSecLeftChild, child_dtype, std::move(lc_w), width(child_dtype));
-    add_section(kSecRightChild, child_dtype, std::move(rc_w), width(child_dtype));
-    add_section(kSecLeafValue, f32_leaves ? kDTypeF32 : kDTypeF64, std::move(lv_w),
-                f32_leaves ? 4 : 8);
+      const size_t num_leaf_values =
+          static_cast<size_t>(TreeIO::NumLeaves(t)) * TreeIO::LeafValueDim(t);
+      if (num_leaf_values > 0) {
+        const size_t lv_off =
+            tree_leaf_offsets[idx] * static_cast<size_t>(TreeIO::LeafValueDim(t));
+        const auto& lv = TreeIO::LeafValues(t);
+        if (f32_leaves) {
+          // opt-in and documented lossy (~6e-8 relative); f64 stays the default
+          // so "predictions are bit-identical" remains the standard guarantee
+          char* lv_dst = lv_buf.data() + lv_off * sizeof(float);
+          for (size_t l = 0; l < num_leaf_values; ++l) {
+            const float v = static_cast<float>(lv[l]);
+            std::memcpy(lv_dst + l * sizeof(float), &v, sizeof(float));
+          }
+        } else {
+          std::memcpy(lv_buf.data() + lv_off * sizeof(double), lv.data(),
+                      num_leaf_values * sizeof(double));
+        }
+      }
+      OMP_LOOP_EX_END();
+    }
+    OMP_THROW_EX();
+
+    add_raw_section(kSecSplitFeature, feat_dtype, std::move(feat_buf), feat_width);
+    add_raw_section(kSecThresholdIdx, thr_idx_dtype, std::move(thr_buf), thr_shuffle_width);
+    add_raw_section(kSecDecisionType, kDTypeI8, std::move(dt_buf), 1);
+    add_raw_section(kSecLeftChild, child_dtype, std::move(lc_buf), child_width);
+    add_raw_section(kSecRightChild, child_dtype, std::move(rc_buf), child_width);
+    add_raw_section(kSecLeafValue, f32_leaves ? kDTypeF32 : kDTypeF64, std::move(lv_buf), lv_width);
   }
   {
     ByteWriter off_w, val_w;
+    off_w.Reserve(dict.offsets().size() * sizeof(uint32_t));
+    val_w.Reserve(dict.values().size() * sizeof(double));
     off_w.WriteArray(dict.offsets().data(), dict.offsets().size());
     val_w.WriteArray(dict.values().data(), dict.values().size());
     add_section(kSecThresholdDictOffsets, kDTypeU32, std::move(off_w), 4);
@@ -632,6 +785,8 @@ std::string GBDT::SaveModelToBinary(int start_iteration, int num_iteration,
   }
   if (has_cat) {
     ByteWriter cb_w, ct_w;
+    cb_w.Reserve(total_cat_boundaries * sizeof(uint32_t));
+    ct_w.Reserve(total_cat_thresholds * sizeof(uint32_t));
     for (int i = start_model; i < num_used_model; ++i) {
       const Tree& t = *models_[i];
       // This section is addressed by the offsets stored in each record, so the
@@ -656,6 +811,8 @@ std::string GBDT::SaveModelToBinary(int start_iteration, int num_iteration,
   }
   if (with_stats) {
     ByteWriter w;
+    w.Reserve(total_leaves * (sizeof(double) + sizeof(int32_t)) +
+              total_nodes * (sizeof(double) + sizeof(int32_t)));
     for (int i = start_model; i < num_used_model; ++i) {
       const Tree& t = *models_[i];
       WriteCounted(&w, TreeIO::LeafWeight(t), TreeIO::NumLeaves(t));
@@ -683,6 +840,7 @@ std::string GBDT::SaveModelToBinary(int start_iteration, int num_iteration,
   }
   if (with_diagnostics) {
     ByteWriter w;
+    w.Reserve(total_nodes * (sizeof(float) + sizeof(double)));
     for (int i = start_model; i < num_used_model; ++i) {
       const Tree& t = *models_[i];
       WriteCounted(&w, TreeIO::SplitGain(t), NodeCount(TreeIO::NumLeaves(t)));
@@ -694,34 +852,100 @@ std::string GBDT::SaveModelToBinary(int start_iteration, int num_iteration,
     add_section(kSecDiagnostics, kDTypeBytes, std::move(w), 8);
   }
 
+  // ---- parallel byte-plane shuffle + zlib compression across sections ----
+  if (compress_level > 0 && !sections.empty()) {
+    const int num_sec = static_cast<int>(sections.size());
+    // Schedule largest sections first (LPT) so workers stay balanced while
+    // keeping `sections` in its exact original order for byte-identical output.
+    std::vector<int> order(num_sec);
+    for (int s = 0; s < num_sec; ++s) order[s] = s;
+    std::stable_sort(order.begin(), order.end(), [&sections](int a, int b) {
+      return sections[a].payload.size() > sections[b].payload.size();
+    });
+    const int n_threads = std::max(1, std::min(OMP_NUM_THREADS(), num_sec));
+    OMP_INIT_EX();
+    #pragma omp parallel for num_threads(n_threads) schedule(dynamic, 1) if (n_threads > 1)
+    for (int idx = 0; idx < num_sec; ++idx) {
+      OMP_LOOP_EX_BEGIN();
+      auto& sb = sections[order[idx]];
+      if (sb.payload.empty()) {
+        continue;
+      }
+      // byte-plane shuffle first when the array has multi-byte items: it is
+      // what lets the entropy coder see the near-constant high-order bytes
+      std::vector<char> staged;
+      const char* src = sb.payload.data();
+      if (sb.shuffle_item > 1 && sb.payload.size() % sb.shuffle_item == 0) {
+        staged = ShuffleBytes(sb.payload.data(), sb.payload.size() / sb.shuffle_item,
+                              sb.shuffle_item);
+        src = staged.data();
+        sb.entry.shuffle = static_cast<uint32_t>(sb.shuffle_item);
+      }
+      uLongf bound = compressBound(static_cast<uLong>(sb.payload.size()));
+      std::vector<char> out(bound);
+      const int rc = compress2(reinterpret_cast<Bytef*>(out.data()), &bound,
+                               reinterpret_cast<const Bytef*>(src),
+                               static_cast<uLong>(sb.payload.size()),
+                               compress_level);
+      if (rc != Z_OK) Log::Fatal("FALB: zlib compression failed (%d)", rc);
+      // keep whichever is actually smaller; a section that does not compress
+      // stays raw and mmap-able
+      if (static_cast<size_t>(bound) < sb.payload.size()) {
+        out.resize(bound);
+        sb.payload = std::move(out);
+        sb.entry.codec = kCodecZlib;
+        sb.entry.stored_len = sb.payload.size();
+      } else {
+        sb.entry.shuffle = 0;
+      }
+      OMP_LOOP_EX_END();
+    }
+    OMP_THROW_EX();
+  }
+
   // ---- container ----
   uint64_t flags = kFlagNone;
   if (with_stats) flags |= kFlagHasStats;
   if (with_diagnostics) flags |= kFlagHasDiagnostics;
   if (has_cat) flags |= kFlagHasCategorical;
 
-  ByteWriter out;
-  out.WriteBytes(kMagic, 4);
-  out.Write(static_cast<uint32_t>(kVersion));
-  out.Write(flags);
-  out.Write(static_cast<uint64_t>(num_trees));
-  out.Write(static_cast<uint32_t>(sections.size()));
-  out.Write(static_cast<uint32_t>(0));  // pad to 8-byte alignment
-  const size_t table_offset = out.size();
-  for (size_t i = 0; i < sections.size(); ++i) out.Write(sections[i].entry);
-
+  // Pre-compute section offsets and exact final size so the container writes
+  // directly into the returned std::string with zero reallocations or copies.
+  const size_t header_size = 32;
+  const size_t table_offset = header_size;
+  size_t total_out_size = header_size + sections.size() * sizeof(SectionEntry);
   for (size_t i = 0; i < sections.size(); ++i) {
-    out.Align(8);  // raw sections stay 8-byte aligned so they are mmap-friendly
-    sections[i].entry.offset = out.size();
-    out.WriteBytes(sections[i].payload.data(), sections[i].payload.size());
-    // This section is now owned by out; release its duplicate before growing
-    // the container further or making the final string copy.
-    std::vector<char>().swap(sections[i].payload);
-    out.PatchAt(table_offset + i * sizeof(SectionEntry), sections[i].entry);
+    const size_t rem = total_out_size % 8;
+    if (rem != 0) total_out_size += 8 - rem;
+    sections[i].entry.offset = total_out_size;
+    total_out_size += sections[i].payload.size();
   }
 
-  const auto& buf = out.buffer();
-  return std::string(buf.data(), buf.size());
+  std::string result;
+  result.reserve(total_out_size);
+  auto append_pod = [&result](const auto& v) {
+    result.append(reinterpret_cast<const char*>(&v), sizeof(v));
+  };
+  result.append(kMagic, 4);
+  append_pod(static_cast<uint32_t>(kVersion));
+  append_pod(flags);
+  append_pod(static_cast<uint64_t>(num_trees));
+  append_pod(static_cast<uint32_t>(sections.size()));
+  append_pod(static_cast<uint32_t>(0));  // pad to 8-byte alignment
+  CHECK_EQ(result.size(), table_offset);
+  for (size_t i = 0; i < sections.size(); ++i) {
+    append_pod(sections[i].entry);
+  }
+  for (size_t i = 0; i < sections.size(); ++i) {
+    const size_t rem = result.size() % 8;
+    if (rem != 0) result.append(8 - rem, '\0');
+    CHECK_EQ(result.size(), static_cast<size_t>(sections[i].entry.offset));
+    result.append(sections[i].payload.data(), sections[i].payload.size());
+    // This section is now owned by result; release its duplicate before
+    // moving on to the next section.
+    std::vector<char>().swap(sections[i].payload);
+  }
+  return result;
 }
 
 bool GBDT::LoadModelFromBinary(const char* buffer, size_t len) {
@@ -770,6 +994,43 @@ bool GBDT::LoadModelFromBinary(const char* buffer, size_t len) {
   // reader whose offsets are SECTION-relative, so no arithmetic on file
   // offsets can escape a section.
   std::map<uint32_t, std::vector<char>> owned;
+  auto decode_zlib_section = [](const SectionEntry& e, const char* stored) -> std::vector<char> {
+    // raw_len comes from the file, so bound it before allocating: a hostile
+    // header must not be able to ask for an arbitrary allocation. Deflate
+    // expands at most 1032:1, so a larger claim is corrupt; the 1 TiB cap
+    // alone still let a 4 KiB file allocate (and zero) terabytes.
+    constexpr uint64_t kMaxDeflateRatio = 1032;
+    const uint64_t max_raw_len =
+        e.stored_len > ((1ULL << 40) - 1024) / kMaxDeflateRatio
+            ? (1ULL << 40)
+            : e.stored_len * kMaxDeflateRatio + 1024;
+    if (e.raw_len > max_raw_len) {
+      Log::Fatal("FALB: corrupt model -- section %u declares an implausible "
+                 "decompressed size of %llu bytes from %llu stored bytes", e.id,
+                 static_cast<unsigned long long>(e.raw_len),       // NOLINT(runtime/int): %llu format
+                 static_cast<unsigned long long>(e.stored_len));  // NOLINT(runtime/int): %llu format
+    }
+    std::vector<char> out(static_cast<size_t>(e.raw_len));
+    uLongf out_len = static_cast<uLongf>(e.raw_len);
+    const int rc = uncompress(reinterpret_cast<Bytef*>(out.data()), &out_len,
+                              reinterpret_cast<const Bytef*>(stored),
+                              static_cast<uLong>(e.stored_len));
+    if (rc != Z_OK || out_len != e.raw_len) {
+      Log::Fatal("FALB: corrupt model -- section %u failed to decompress (%d)",
+                 e.id, rc);
+    }
+    if (e.shuffle > 1) {
+      if (out.size() % e.shuffle != 0) {
+        Log::Fatal("FALB: corrupt model -- section %u length %llu is not a "
+                   "multiple of its shuffle width %u", e.id,
+                   static_cast<unsigned long long>(out.size()), e.shuffle);  // NOLINT(runtime/int): %llu format
+      }
+      std::vector<char> flat(out.size());
+      UnshuffleBytes(out.data(), out.size() / e.shuffle, e.shuffle, flat.data());
+      out.swap(flat);
+    }
+    return out;
+  };
   auto section_reader = [&](uint32_t id) -> ByteReader {
     const SectionEntry& e = need(id);
     if (e.codec == kCodecRaw) {
@@ -782,42 +1043,8 @@ bool GBDT::LoadModelFromBinary(const char* buffer, size_t len) {
     }
     auto it = owned.find(id);
     if (it == owned.end()) {
-      // raw_len comes from the file, so bound it before allocating: a hostile
-      // header must not be able to ask for an arbitrary allocation. Deflate
-      // expands at most 1032:1, so a larger claim is corrupt; the 1 TiB cap
-      // alone still let a 4 KiB file allocate (and zero) terabytes.
       const char* stored = r.Bytes(e.offset, e.stored_len, "section");
-      constexpr uint64_t kMaxDeflateRatio = 1032;
-      const uint64_t max_raw_len =
-          e.stored_len > ((1ULL << 40) - 1024) / kMaxDeflateRatio
-              ? (1ULL << 40)
-              : e.stored_len * kMaxDeflateRatio + 1024;
-      if (e.raw_len > max_raw_len) {
-        Log::Fatal("FALB: corrupt model -- section %u declares an implausible "
-                   "decompressed size of %llu bytes from %llu stored bytes", e.id,
-                   static_cast<unsigned long long>(e.raw_len),       // NOLINT(runtime/int): %llu format
-                   static_cast<unsigned long long>(e.stored_len));  // NOLINT(runtime/int): %llu format
-      }
-      std::vector<char> out(static_cast<size_t>(e.raw_len));
-      uLongf out_len = static_cast<uLongf>(e.raw_len);
-      const int rc = uncompress(reinterpret_cast<Bytef*>(out.data()), &out_len,
-                                reinterpret_cast<const Bytef*>(stored),
-                                static_cast<uLong>(e.stored_len));
-      if (rc != Z_OK || out_len != e.raw_len) {
-        Log::Fatal("FALB: corrupt model -- section %u failed to decompress (%d)",
-                   e.id, rc);
-      }
-      if (e.shuffle > 1) {
-        if (out.size() % e.shuffle != 0) {
-          Log::Fatal("FALB: corrupt model -- section %u length %llu is not a "
-                     "multiple of its shuffle width %u", e.id,
-                     static_cast<unsigned long long>(out.size()), e.shuffle);  // NOLINT(runtime/int): %llu format
-        }
-        std::vector<char> flat(out.size());
-        UnshuffleBytes(out.data(), out.size() / e.shuffle, e.shuffle, flat.data());
-        out.swap(flat);
-      }
-      it = owned.emplace(id, std::move(out)).first;
+      it = owned.emplace(id, decode_zlib_section(e, stored)).first;
     }
     return ByteReader(it->second.data(), it->second.size());
   };
@@ -830,6 +1057,7 @@ bool GBDT::LoadModelFromBinary(const char* buffer, size_t len) {
     Log::Fatal("FALB: model metadata block failed to parse");
   }
   models_.clear();
+  InvalidateFlatForest();
 
   // The metadata is a ZERO-tree text model, and the text loader drops the
   // parameter blob on those: it writes "tree_sizes=" with an empty value,
@@ -857,19 +1085,20 @@ bool GBDT::LoadModelFromBinary(const char* buffer, size_t len) {
     }
   }
 
-  // ---- threshold dictionary ----
-  ByteReader doff_r = section_reader(kSecThresholdDictOffsets);
-  ByteReader dval_r = section_reader(kSecThresholdDictValues);
-  const size_t dict_n_off = doff_r.size() / sizeof(uint32_t);
-  const size_t dict_n_val = dval_r.size() / sizeof(double);
-  const auto dict_off = doff_r.View<uint32_t>(0, dict_n_off, "dict offsets");
-  const auto dict_val = dval_r.View<double>(0, dict_n_val, "dict values");
+  const bool has_cat = (flags & kFlagHasCategorical) != 0;
+  const bool has_stats = (flags & kFlagHasStats) != 0;
+  const bool has_diag = (flags & kFlagHasDiagnostics) != 0;
 
+  // Decode the compact tree index first so cheap metadata/leaf_dim/num_leaves
+  // checks run before allocating bulk section buffers and so categorical
+  // sections are only prefetched when at least one tree actually uses them.
   ByteReader idx_r = section_reader(kSecTreeIndex);
   const auto recs =
       idx_r.View<TreeIndexRecord>(0, num_trees, "tree index");
 
   uint32_t leaf_value_dim = 1;
+  bool any_cat_tree = false;
+  uint64_t total_nodes = 0, total_leaves = 0;
   if (num_trees > 0) {
     leaf_value_dim = recs[0].leaf_dim;
     if (leaf_value_dim == 0) {
@@ -880,16 +1109,81 @@ bool GBDT::LoadModelFromBinary(const char* buffer, size_t len) {
           "FALB: corrupt model -- leaf_dim=%u exceeds this build's maximum %d",
           leaf_value_dim, std::numeric_limits<int>::max());
     }
-    for (uint64_t i = 1; i < num_trees; ++i) {
-      if (recs[i].leaf_dim != leaf_value_dim) {
+    for (uint64_t i = 0; i < num_trees; ++i) {
+      if (i > 0 && recs[i].leaf_dim != leaf_value_dim) {
         Log::Fatal(
             "FALB: corrupt model -- mixed leaf dimensions: tree 0 has %u but "
             "tree %llu has %u",
             leaf_value_dim, static_cast<unsigned long long>(i),  // NOLINT(runtime/int): %llu format
             recs[i].leaf_dim);
       }
+      if (recs[i].num_leaves == 0) {
+        Log::Fatal("FALB: corrupt model -- tree %llu has 0 leaves",
+                   static_cast<unsigned long long>(i));  // NOLINT(runtime/int): %llu format
+      }
+      if (has_cat && recs[i].num_cat > 0) {
+        any_cat_tree = true;
+      }
+      total_nodes += recs[i].num_leaves - 1;
+      total_leaves += recs[i].num_leaves;
     }
   }
+
+  // Decompress and unshuffle all present bulk zlib sections in parallel before
+  // materializing trees. Missing sections are skipped here so need(id) still
+  // reports them in deterministic order below.
+  {
+    std::vector<uint32_t> section_ids = {
+        kSecThresholdDictOffsets, kSecThresholdDictValues,
+        kSecSplitFeature, kSecThresholdIdx, kSecDecisionType,
+        kSecLeftChild, kSecRightChild, kSecLeafValue};
+    if (any_cat_tree) {
+      section_ids.push_back(kSecCatBoundaries);
+      section_ids.push_back(kSecCatThreshold);
+    }
+    if (has_stats) {
+      section_ids.push_back(kSecStats);
+    }
+    if (has_diag) {
+      section_ids.push_back(kSecDiagnostics);
+    }
+    struct ZlibJob {
+      SectionEntry entry;
+      const char* stored;
+    };
+    std::vector<ZlibJob> jobs;
+    for (uint32_t id : section_ids) {
+      auto it = sec.find(id);
+      if (it == sec.end() || it->second.codec != kCodecZlib || owned.count(id)) {
+        continue;
+      }
+      const SectionEntry& e = it->second;
+      const char* stored = r.Bytes(e.offset, e.stored_len, "section");
+      jobs.push_back(ZlibJob{e, stored});
+    }
+    if (jobs.size() > 1 && OMP_NUM_THREADS() > 1) {
+      std::vector<std::vector<char>> decoded(jobs.size());
+      OMP_INIT_EX();
+      #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(dynamic, 1)
+      for (int j = 0; j < static_cast<int>(jobs.size()); ++j) {
+        OMP_LOOP_EX_BEGIN();
+        decoded[j] = decode_zlib_section(jobs[j].entry, jobs[j].stored);
+        OMP_LOOP_EX_END();
+      }
+      OMP_THROW_EX();
+      for (size_t j = 0; j < jobs.size(); ++j) {
+        owned.emplace(jobs[j].entry.id, std::move(decoded[j]));
+      }
+    }
+  }
+
+  // ---- threshold dictionary ----
+  ByteReader doff_r = section_reader(kSecThresholdDictOffsets);
+  ByteReader dval_r = section_reader(kSecThresholdDictValues);
+  const size_t dict_n_off = doff_r.size() / sizeof(uint32_t);
+  const size_t dict_n_val = dval_r.size() / sizeof(double);
+  const auto dict_off = doff_r.View<uint32_t>(0, dict_n_off, "dict offsets");
+  const auto dict_val = dval_r.View<double>(0, dict_n_val, "dict values");
 
   ByteReader sf_r = section_reader(kSecSplitFeature);
   ByteReader ti_r = section_reader(kSecThresholdIdx);
@@ -902,19 +1196,6 @@ bool GBDT::LoadModelFromBinary(const char* buffer, size_t len) {
   const SectionEntry& lc = need(kSecLeftChild);
   const SectionEntry& rc = need(kSecRightChild);
   const SectionEntry& lv = need(kSecLeafValue);
-
-  const bool has_cat = (flags & kFlagHasCategorical) != 0;
-  const bool has_stats = (flags & kFlagHasStats) != 0;
-  const bool has_diag = (flags & kFlagHasDiagnostics) != 0;
-
-  // total counts, for the stats/diagnostics sub-array offsets
-  uint64_t total_nodes = 0, total_leaves = 0;
-  for (uint64_t i = 0; i < num_trees; ++i) {
-    if (recs[i].num_leaves == 0) Log::Fatal("FALB: corrupt model -- tree %llu has 0 leaves",
-                                            static_cast<unsigned long long>(i));  // NOLINT(runtime/int): %llu format
-    total_nodes += recs[i].num_leaves - 1;
-    total_leaves += recs[i].num_leaves;
-  }
 
   // The stats and diagnostics sections carry no per-array offsets: their whole
   // layout follows from the leaf counts above, so their length is known here.
@@ -960,8 +1241,23 @@ bool GBDT::LoadModelFromBinary(const char* buffer, size_t len) {
     }
   };
 
-  models_.reserve(static_cast<size_t>(num_trees));
-  for (uint64_t i = 0; i < num_trees; ++i) {
+  uint32_t cb_dtype = kDTypeU32;
+  ByteReader cb_r(nullptr, 0);
+  ByteReader ct_r(nullptr, 0);
+  if (any_cat_tree) {
+    cb_dtype = need(kSecCatBoundaries).dtype;
+    cb_r = section_reader(kSecCatBoundaries);
+    ct_r = section_reader(kSecCatThreshold);
+  }
+  ByteReader st_r = has_stats ? section_reader(kSecStats) : ByteReader(nullptr, 0);
+  ByteReader dg_r = has_diag ? section_reader(kSecDiagnostics) : ByteReader(nullptr, 0);
+
+  models_.resize(static_cast<size_t>(num_trees));
+  OMP_INIT_EX();
+  #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static)
+  for (int64_t i_signed = 0; i_signed < static_cast<int64_t>(num_trees); ++i_signed) {
+    OMP_LOOP_EX_BEGIN();
+    const uint64_t i = static_cast<uint64_t>(i_signed);
     const TreeIndexRecord& rec = recs[i];
     const size_t n_node = rec.num_leaves - 1;
     const size_t n_leaf = rec.num_leaves;
@@ -1064,9 +1360,6 @@ bool GBDT::LoadModelFromBinary(const char* buffer, size_t len) {
                          static_cast<int>(rec.leaf_dim), rec.shrinkage, -1);
 
     if (has_cat && rec.num_cat > 0) {
-      const SectionEntry& cb = need(kSecCatBoundaries);
-      ByteReader cb_r = section_reader(kSecCatBoundaries);
-      ByteReader ct_r = section_reader(kSecCatThreshold);
       const size_t n_bound = static_cast<size_t>(rec.num_cat) + 1;
       if (rec.cat_boundary_offset > std::numeric_limits<uint64_t>::max() / sizeof(uint32_t) ||
           rec.cat_threshold_offset > std::numeric_limits<uint64_t>::max() / sizeof(uint32_t)) {
@@ -1074,7 +1367,7 @@ bool GBDT::LoadModelFromBinary(const char* buffer, size_t len) {
       }
       std::vector<int> cat_boundaries;
       ReadWidened(cb_r, rec.cat_boundary_offset * sizeof(uint32_t), n_bound,
-                  cb.dtype, "cat_boundaries", &cat_boundaries);
+                  cb_dtype, "cat_boundaries", &cat_boundaries);
       if (cat_boundaries.front() != 0) {
         Log::Fatal("FALB: corrupt model -- cat_boundaries must start at zero");
       }
@@ -1095,7 +1388,6 @@ bool GBDT::LoadModelFromBinary(const char* buffer, size_t len) {
     }
 
     if (has_stats) {
-      ByteReader st_r = section_reader(kSecStats);
       const uint64_t lw_base = 0;
       const uint64_t lcnt_base = lw_base + total_leaves * sizeof(double);
       const uint64_t iw_base = lcnt_base + total_leaves * sizeof(int32_t);
@@ -1119,7 +1411,6 @@ bool GBDT::LoadModelFromBinary(const char* buffer, size_t len) {
     }
 
     if (has_diag) {
-      ByteReader dg_r = section_reader(kSecDiagnostics);
       const uint64_t iv_base = total_nodes * sizeof(float);
       std::vector<float> split_gain(n_node);
       std::vector<double> internal_value(n_node);
@@ -1133,10 +1424,13 @@ bool GBDT::LoadModelFromBinary(const char* buffer, size_t len) {
     }
 
     TreeIO::ZeroFillMissing(tree.get());
-    models_.push_back(std::move(tree));
+    models_[i] = std::move(tree);
+    OMP_LOOP_EX_END();
   }
+  OMP_THROW_EX();
 
   ValidateLeafValueDimensions();
+  InvalidateFlatForest();
   num_iteration_for_pred_ = static_cast<int>(models_.size()) / num_tree_per_iteration_;
   num_init_iteration_ = num_iteration_for_pred_;
   iter_ = 0;

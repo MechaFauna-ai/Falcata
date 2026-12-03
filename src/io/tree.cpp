@@ -173,6 +173,375 @@ int Tree::SplitCategorical(int leaf, int feature, int real_feature, const uint32
   return num_leaves_ - 1;
 }
 
+namespace {
+
+constexpr uint8_t kDenseFlagIsCat = 1;
+constexpr uint8_t kDenseFlagHasMissing = 2;
+constexpr uint8_t kDenseFlagDefaultLeft = 4;
+
+enum class DenseBitMode : uint8_t {
+  k4Bit = 0,
+  k8Bit = 1,
+  k16Bit = 2,
+  kMixed = 3,
+};
+
+enum class DenseNodeKind : uint8_t {
+  kPureNumerical = 0,
+  kNumericalWithMissing = 1,
+  kWithCat = 2,
+};
+
+struct alignas(32) DenseScoreNode {
+  const void* data;
+  int32_t left_child;
+  int32_t right_child;
+  uint16_t min_bin;
+  uint16_t bin_range;
+  uint16_t most_freq_bin;
+  uint16_t threshold;
+  uint16_t missing_bin;
+  uint8_t offset;
+  uint8_t bit_kind;
+  uint8_t flags;
+  uint8_t pad[3];
+};
+
+static_assert(sizeof(DenseScoreNode) == 32, "DenseScoreNode must be 32 bytes");
+
+template <DenseBitMode BIT_MODE>
+inline uint32_t ReadRawDenseBin(const DenseScoreNode& n, data_size_t row) {
+  if constexpr (BIT_MODE == DenseBitMode::k8Bit) {
+    return static_cast<uint32_t>(static_cast<const uint8_t*>(n.data)[row]);
+  } else if constexpr (BIT_MODE == DenseBitMode::k4Bit) {
+    const uint8_t packed = static_cast<const uint8_t*>(n.data)[row >> 1];
+    return static_cast<uint32_t>((packed >> ((row & 1) << 2)) & 0xf);
+  } else if constexpr (BIT_MODE == DenseBitMode::k16Bit) {
+    return static_cast<uint32_t>(static_cast<const uint16_t*>(n.data)[row]);
+  } else {
+    if (n.bit_kind == 8) {
+      return static_cast<uint32_t>(static_cast<const uint8_t*>(n.data)[row]);
+    } else if (n.bit_kind == 4) {
+      const uint8_t packed = static_cast<const uint8_t*>(n.data)[row >> 1];
+      return static_cast<uint32_t>((packed >> ((row & 1) << 2)) & 0xf);
+    } else {
+      return static_cast<uint32_t>(static_cast<const uint16_t*>(n.data)[row]);
+    }
+  }
+}
+
+template <DenseBitMode BIT_MODE, DenseNodeKind NODE_KIND>
+inline int StepDenseNode(const DenseScoreNode& n, data_size_t row,
+                         const uint32_t* cat_thr, const int* cat_bnd) {
+  const uint32_t raw = ReadRawDenseBin<BIT_MODE>(n, row);
+  const uint32_t diff = raw - static_cast<uint32_t>(n.min_bin);
+  const uint32_t fval = (diff <= static_cast<uint32_t>(n.bin_range))
+                            ? (diff + static_cast<uint32_t>(n.offset))
+                            : static_cast<uint32_t>(n.most_freq_bin);
+  if constexpr (NODE_KIND == DenseNodeKind::kPureNumerical) {
+    (void)cat_thr;
+    (void)cat_bnd;
+    return (fval <= static_cast<uint32_t>(n.threshold)) ? n.left_child : n.right_child;
+  } else if constexpr (NODE_KIND == DenseNodeKind::kNumericalWithMissing) {
+    (void)cat_thr;
+    (void)cat_bnd;
+    bool go_left = (fval <= static_cast<uint32_t>(n.threshold));
+    if ((n.flags & kDenseFlagHasMissing) != 0 && fval == static_cast<uint32_t>(n.missing_bin)) {
+      go_left = (n.flags & kDenseFlagDefaultLeft) != 0;
+    }
+    return go_left ? n.left_child : n.right_child;
+  } else {
+    if ((n.flags & kDenseFlagIsCat) != 0) {
+      const int cat_idx = static_cast<int>(n.threshold);
+      const int start = cat_bnd[cat_idx];
+      const int len = cat_bnd[cat_idx + 1] - start;
+      return Common::FindInBitset(cat_thr + start, static_cast<size_t>(len), fval)
+                 ? n.left_child
+                 : n.right_child;
+    }
+    bool go_left = (fval <= static_cast<uint32_t>(n.threshold));
+    if ((n.flags & kDenseFlagHasMissing) != 0 && fval == static_cast<uint32_t>(n.missing_bin)) {
+      go_left = (n.flags & kDenseFlagDefaultLeft) != 0;
+    }
+    return go_left ? n.left_child : n.right_child;
+  }
+}
+
+template <DenseBitMode BIT_MODE, DenseNodeKind NODE_KIND, bool USE_INDICES>
+void ScoreDenseRange(const DenseScoreNode* nodes,
+                     const double* leaf_value,
+                     const uint32_t* cat_thr,
+                     const int* cat_bnd,
+                     const data_size_t* used_data_indices,
+                     data_size_t start,
+                     data_size_t end,
+                     double* score) {
+  const DenseScoreNode root = nodes[0];
+  data_size_t i = start;
+  const data_size_t end4 = (end - start >= 4) ? (end - 3) : start;
+  for (; i < end4; i += 4) {
+    const data_size_t r0 = USE_INDICES ? used_data_indices[i] : i;
+    const data_size_t r1 = USE_INDICES ? used_data_indices[i + 1] : (i + 1);
+    const data_size_t r2 = USE_INDICES ? used_data_indices[i + 2] : (i + 2);
+    const data_size_t r3 = USE_INDICES ? used_data_indices[i + 3] : (i + 3);
+    int n0 = StepDenseNode<BIT_MODE, NODE_KIND>(root, r0, cat_thr, cat_bnd);
+    int n1 = StepDenseNode<BIT_MODE, NODE_KIND>(root, r1, cat_thr, cat_bnd);
+    int n2 = StepDenseNode<BIT_MODE, NODE_KIND>(root, r2, cat_thr, cat_bnd);
+    int n3 = StepDenseNode<BIT_MODE, NODE_KIND>(root, r3, cat_thr, cat_bnd);
+    while ((n0 | n1 | n2 | n3) >= 0) {
+      n0 = StepDenseNode<BIT_MODE, NODE_KIND>(nodes[n0], r0, cat_thr, cat_bnd);
+      n1 = StepDenseNode<BIT_MODE, NODE_KIND>(nodes[n1], r1, cat_thr, cat_bnd);
+      n2 = StepDenseNode<BIT_MODE, NODE_KIND>(nodes[n2], r2, cat_thr, cat_bnd);
+      n3 = StepDenseNode<BIT_MODE, NODE_KIND>(nodes[n3], r3, cat_thr, cat_bnd);
+    }
+    while ((n0 & n1 & n2 & n3) >= 0) {
+      if (n0 >= 0) n0 = StepDenseNode<BIT_MODE, NODE_KIND>(nodes[n0], r0, cat_thr, cat_bnd);
+      if (n1 >= 0) n1 = StepDenseNode<BIT_MODE, NODE_KIND>(nodes[n1], r1, cat_thr, cat_bnd);
+      if (n2 >= 0) n2 = StepDenseNode<BIT_MODE, NODE_KIND>(nodes[n2], r2, cat_thr, cat_bnd);
+      if (n3 >= 0) n3 = StepDenseNode<BIT_MODE, NODE_KIND>(nodes[n3], r3, cat_thr, cat_bnd);
+    }
+    score[r0] += leaf_value[~n0];
+    score[r1] += leaf_value[~n1];
+    score[r2] += leaf_value[~n2];
+    score[r3] += leaf_value[~n3];
+  }
+  for (; i < end; ++i) {
+    const data_size_t r0 = USE_INDICES ? used_data_indices[i] : i;
+    int n0 = StepDenseNode<BIT_MODE, NODE_KIND>(root, r0, cat_thr, cat_bnd);
+    while (n0 >= 0) {
+      n0 = StepDenseNode<BIT_MODE, NODE_KIND>(nodes[n0], r0, cat_thr, cat_bnd);
+    }
+    score[r0] += leaf_value[~n0];
+  }
+}
+
+template <DenseBitMode BIT_MODE, DenseNodeKind NODE_KIND, bool USE_INDICES>
+void ScoreDenseParallel(const DenseScoreNode* nodes,
+                        const double* leaf_value,
+                        const uint32_t* cat_thr,
+                        const int* cat_bnd,
+                        const data_size_t* used_data_indices,
+                        data_size_t num_data,
+                        double* score) {
+  const int num_threads = OMP_NUM_THREADS();
+  constexpr data_size_t kMinRowsPerThread = 1024;
+  if (num_threads <= 1 || num_data < kMinRowsPerThread * 2) {
+    ScoreDenseRange<BIT_MODE, NODE_KIND, USE_INDICES>(
+        nodes, leaf_value, cat_thr, cat_bnd, used_data_indices, 0, num_data, score);
+    return;
+  }
+  const int64_t num_data_64 = static_cast<int64_t>(num_data);
+  const int n_blocks = static_cast<int>(
+      std::min<int64_t>(num_threads, (num_data_64 + kMinRowsPerThread - 1) / kMinRowsPerThread));
+  const int64_t raw_block = (num_data_64 + n_blocks - 1) / n_blocks;
+  const int64_t block_size = ((raw_block + 63) / 64) * 64;
+#pragma omp parallel for num_threads(n_blocks) schedule(static, 1)
+  for (int b = 0; b < n_blocks; ++b) {
+    const int64_t start_64 = static_cast<int64_t>(b) * block_size;
+    if (start_64 < num_data_64) {
+      const data_size_t start = static_cast<data_size_t>(start_64);
+      const data_size_t end =
+          static_cast<data_size_t>(std::min<int64_t>(num_data_64, start_64 + block_size));
+      ScoreDenseRange<BIT_MODE, NODE_KIND, USE_INDICES>(
+          nodes, leaf_value, cat_thr, cat_bnd, used_data_indices, start, end, score);
+    }
+  }
+}
+
+template <DenseNodeKind NODE_KIND, bool USE_INDICES>
+void DispatchDenseBitMode(DenseBitMode bit_mode,
+                          const DenseScoreNode* nodes,
+                          const double* leaf_value,
+                          const uint32_t* cat_thr,
+                          const int* cat_bnd,
+                          const data_size_t* used_data_indices,
+                          data_size_t num_data,
+                          double* score) {
+  switch (bit_mode) {
+    case DenseBitMode::k8Bit:
+      ScoreDenseParallel<DenseBitMode::k8Bit, NODE_KIND, USE_INDICES>(
+          nodes, leaf_value, cat_thr, cat_bnd, used_data_indices, num_data, score);
+      break;
+    case DenseBitMode::k4Bit:
+      ScoreDenseParallel<DenseBitMode::k4Bit, NODE_KIND, USE_INDICES>(
+          nodes, leaf_value, cat_thr, cat_bnd, used_data_indices, num_data, score);
+      break;
+    case DenseBitMode::k16Bit:
+      ScoreDenseParallel<DenseBitMode::k16Bit, NODE_KIND, USE_INDICES>(
+          nodes, leaf_value, cat_thr, cat_bnd, used_data_indices, num_data, score);
+      break;
+    case DenseBitMode::kMixed:
+      ScoreDenseParallel<DenseBitMode::kMixed, NODE_KIND, USE_INDICES>(
+          nodes, leaf_value, cat_thr, cat_bnd, used_data_indices, num_data, score);
+      break;
+  }
+}
+
+bool TryScoreDense(const Dataset* data,
+                   const data_size_t* used_data_indices,
+                   data_size_t num_data,
+                   double* score,
+                   int num_leaves,
+                   const std::vector<int>& split_feature_inner,
+                   const std::vector<uint32_t>& threshold_in_bin,
+                   const std::vector<int8_t>& decision_type,
+                   const std::vector<int>& left_child,
+                   const std::vector<int>& right_child,
+                   const std::vector<double>& leaf_value,
+                   const std::vector<uint32_t>& cat_threshold_inner,
+                   const std::vector<int>& cat_boundaries_inner) {
+  const int num_nodes = num_leaves - 1;
+  constexpr int kStackNodeCap = 256;
+  DenseScoreNode stack_nodes[kStackNodeCap];
+  std::vector<DenseScoreNode> heap_nodes;
+  DenseScoreNode* nodes = stack_nodes;
+  if (num_nodes > kStackNodeCap) {
+    heap_nodes.resize(static_cast<size_t>(num_nodes));
+    nodes = heap_nodes.data();
+  }
+
+  uint8_t seen_bits = 0;
+  bool has_cat = false;
+  bool has_missing = false;
+
+  for (int node = 0; node < num_nodes; ++node) {
+    const int fidx = split_feature_inner[node];
+    uint8_t bit_type = 0;
+    uint32_t min_bin = 0;
+    uint32_t max_bin = 0;
+    uint32_t most_freq_bin = 0;
+    const void* ptr = data->GetDenseFeatureData(fidx, &bit_type, &min_bin, &max_bin, &most_freq_bin);
+    if (ptr == nullptr || (bit_type != 4 && bit_type != 8 && bit_type != 16)) {
+      return false;
+    }
+    seen_bits |= bit_type;
+
+    // Narrow min_bin, max_bin, and most_freq_bin to the backing DenseBin's VAL_T
+    // (uint8_t for 4/8-bit, uint16_t for 16-bit) before computing offset, matching
+    // DenseBinIterator<VAL_T, IS_4BIT>'s constructor verbatim for bit-identity.
+    uint16_t min_b = 0;
+    uint16_t max_b = 0;
+    uint16_t mfb = 0;
+    if (bit_type == 4 || bit_type == 8) {
+      min_b = static_cast<uint8_t>(min_bin);
+      max_b = static_cast<uint8_t>(max_bin);
+      mfb = static_cast<uint8_t>(most_freq_bin);
+    } else {
+      min_b = static_cast<uint16_t>(min_bin);
+      max_b = static_cast<uint16_t>(max_bin);
+      mfb = static_cast<uint16_t>(most_freq_bin);
+    }
+    if (min_b > max_b) {
+      return false;
+    }
+
+    DenseScoreNode& rec = nodes[node];
+    rec.data = ptr;
+    rec.left_child = left_child[node];
+    rec.right_child = right_child[node];
+    rec.min_bin = min_b;
+    rec.bin_range = static_cast<uint16_t>(max_b - min_b);
+    rec.most_freq_bin = mfb;
+    rec.offset = (mfb == 0) ? 1 : 0;
+    rec.bit_kind = bit_type;
+    rec.flags = 0;
+    rec.missing_bin = 0;
+    rec.pad[0] = 0;
+    rec.pad[1] = 0;
+    rec.pad[2] = 0;
+
+    const int8_t dt = decision_type[node];
+    if (Tree::GetDecisionType(dt, kCategoricalMask)) {
+      const uint32_t raw_cat_idx = threshold_in_bin[node];
+      if (raw_cat_idx > 65535u ||
+          static_cast<size_t>(raw_cat_idx) + 1 >= cat_boundaries_inner.size()) {
+        return false;
+      }
+      const int start = cat_boundaries_inner[raw_cat_idx];
+      const int end = cat_boundaries_inner[raw_cat_idx + 1];
+      if (start < 0 || end < start || static_cast<size_t>(end) > cat_threshold_inner.size()) {
+        return false;
+      }
+      rec.threshold = static_cast<uint16_t>(raw_cat_idx);
+      rec.flags = kDenseFlagIsCat;
+      has_cat = true;
+    } else {
+      const uint32_t thr = threshold_in_bin[node];
+      if (thr > 65535u) {
+        return false;
+      }
+      rec.threshold = static_cast<uint16_t>(thr);
+      const uint8_t missing_type = static_cast<uint8_t>(Tree::GetMissingType(dt));
+      const bool default_left = Tree::GetDecisionType(dt, kDefaultLeftMask);
+      if (missing_type == MissingType::Zero) {
+        const uint32_t default_bin = data->FeatureBinMapper(fidx)->GetDefaultBin();
+        if (default_left != (default_bin <= thr)) {
+          if (default_bin > 65535u) {
+            return false;
+          }
+          rec.missing_bin = static_cast<uint16_t>(default_bin);
+          rec.flags = kDenseFlagHasMissing | (default_left ? kDenseFlagDefaultLeft : 0);
+          has_missing = true;
+        }
+      } else if (missing_type == MissingType::NaN) {
+        const int num_bin = data->FeatureBinMapper(fidx)->num_bin();
+        if (num_bin <= 0) {
+          return false;
+        }
+        const uint32_t local_max_bin = static_cast<uint32_t>(num_bin - 1);
+        if (default_left != (local_max_bin <= thr)) {
+          if (local_max_bin > 65535u) {
+            return false;
+          }
+          rec.missing_bin = static_cast<uint16_t>(local_max_bin);
+          rec.flags = kDenseFlagHasMissing | (default_left ? kDenseFlagDefaultLeft : 0);
+          has_missing = true;
+        }
+      }
+    }
+  }
+
+  DenseBitMode bit_mode = DenseBitMode::kMixed;
+  if (seen_bits == 8) {
+    bit_mode = DenseBitMode::k8Bit;
+  } else if (seen_bits == 4) {
+    bit_mode = DenseBitMode::k4Bit;
+  } else if (seen_bits == 16) {
+    bit_mode = DenseBitMode::k16Bit;
+  }
+
+  const double* leaf_val_ptr = leaf_value.data();
+  const uint32_t* cat_thr = cat_threshold_inner.data();
+  const int* cat_bnd = cat_boundaries_inner.data();
+
+  if (used_data_indices == nullptr) {
+    if (has_cat) {
+      ScoreDenseParallel<DenseBitMode::kMixed, DenseNodeKind::kWithCat, false>(
+          nodes, leaf_val_ptr, cat_thr, cat_bnd, nullptr, num_data, score);
+    } else if (has_missing) {
+      DispatchDenseBitMode<DenseNodeKind::kNumericalWithMissing, false>(
+          bit_mode, nodes, leaf_val_ptr, cat_thr, cat_bnd, nullptr, num_data, score);
+    } else {
+      DispatchDenseBitMode<DenseNodeKind::kPureNumerical, false>(
+          bit_mode, nodes, leaf_val_ptr, cat_thr, cat_bnd, nullptr, num_data, score);
+    }
+  } else {
+    if (has_cat) {
+      ScoreDenseParallel<DenseBitMode::kMixed, DenseNodeKind::kWithCat, true>(
+          nodes, leaf_val_ptr, cat_thr, cat_bnd, used_data_indices, num_data, score);
+    } else if (has_missing) {
+      DispatchDenseBitMode<DenseNodeKind::kNumericalWithMissing, true>(
+          bit_mode, nodes, leaf_val_ptr, cat_thr, cat_bnd, used_data_indices, num_data, score);
+    } else {
+      DispatchDenseBitMode<DenseNodeKind::kPureNumerical, true>(
+          bit_mode, nodes, leaf_val_ptr, cat_thr, cat_bnd, used_data_indices, num_data, score);
+    }
+  }
+  return true;
+}
+
+}  // namespace
+
 #define PredictionFun(niter, fidx_in_iter, start_pos, decision_fun, iter_idx, \
                       data_idx)                                               \
   std::vector<std::unique_ptr<BinIterator>> iter((niter));                    \
@@ -228,10 +597,14 @@ int Tree::SplitCategorical(int leaf, int feature, int real_feature, const uint32
 
 void Tree::AddPredictionToScore(const Dataset* data, data_size_t num_data, double* score) const {
   if (!is_linear_ && num_leaves_ <= 1) {
+    if (num_data <= 0) {
+      return;
+    }
     if (leaf_value_[0] != 0.0f) {
+      const double val = leaf_value_[0];
 #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static, 512) if (num_data >= 1024)
       for (data_size_t i = 0; i < num_data; ++i) {
-        score[i] += leaf_value_[0];
+        score[i] += val;
       }
     }
     return;
@@ -239,6 +612,16 @@ void Tree::AddPredictionToScore(const Dataset* data, data_size_t num_data, doubl
   if (split_feature_inner_.size() < static_cast<size_t>(num_leaves_ - 1) ||
       threshold_in_bin_.size() < static_cast<size_t>(num_leaves_ - 1)) {
     Log::Fatal("Dataset scoring requires a tree with training bin metadata; use raw prediction for loaded models");
+  }
+  if (num_data <= 0) {
+    return;
+  }
+  if (!is_linear_ &&
+      TryScoreDense(data, nullptr, num_data, score, num_leaves_,
+                    split_feature_inner_, threshold_in_bin_, decision_type_,
+                    left_child_, right_child_, leaf_value_,
+                    cat_threshold_inner_, cat_boundaries_inner_)) {
+    return;
   }
   std::vector<uint32_t> default_bins(num_leaves_ - 1);
   std::vector<uint32_t> max_bins(num_leaves_ - 1);
@@ -313,10 +696,14 @@ void Tree::AddPredictionToScore(const Dataset* data,
   const data_size_t* used_data_indices,
   data_size_t num_data, double* score) const {
   if (!is_linear_ && num_leaves_ <= 1) {
+    if (num_data <= 0) {
+      return;
+    }
     if (leaf_value_[0] != 0.0f) {
+      const double val = leaf_value_[0];
 #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static, 512) if (num_data >= 1024)
       for (data_size_t i = 0; i < num_data; ++i) {
-        score[used_data_indices[i]] += leaf_value_[0];
+        score[used_data_indices[i]] += val;
       }
     }
     return;
@@ -324,6 +711,16 @@ void Tree::AddPredictionToScore(const Dataset* data,
   if (split_feature_inner_.size() < static_cast<size_t>(num_leaves_ - 1) ||
       threshold_in_bin_.size() < static_cast<size_t>(num_leaves_ - 1)) {
     Log::Fatal("Dataset scoring requires a tree with training bin metadata; use raw prediction for loaded models");
+  }
+  if (num_data <= 0) {
+    return;
+  }
+  if (!is_linear_ &&
+      TryScoreDense(data, used_data_indices, num_data, score, num_leaves_,
+                    split_feature_inner_, threshold_in_bin_, decision_type_,
+                    left_child_, right_child_, leaf_value_,
+                    cat_threshold_inner_, cat_boundaries_inner_)) {
+    return;
   }
   std::vector<uint32_t> default_bins(num_leaves_ - 1);
   std::vector<uint32_t> max_bins(num_leaves_ - 1);
@@ -420,82 +817,124 @@ double Tree::GetLowerBoundValue() const {
   return lower_bound;
 }
 
-std::string Tree::ToString() const {
-  std::stringstream str_buf;
-  Common::C_stringstream(str_buf);
-
-  using CommonC::ArrayToString;
-
-  str_buf << "num_leaves=" << num_leaves_ << '\n';
-  str_buf << "num_cat=" << num_cat_ << '\n';
-  str_buf << "split_feature="
-    << ArrayToString(split_feature_, num_leaves_ - 1) << '\n';
-  str_buf << "split_gain="
-    << ArrayToString(split_gain_, num_leaves_ - 1) << '\n';
-  str_buf << "threshold="
-    << ArrayToString<true>(threshold_, num_leaves_ - 1) << '\n';
-  str_buf << "decision_type="
-    << ArrayToString(Common::ArrayCast<int8_t, int>(decision_type_), num_leaves_ - 1) << '\n';
-  str_buf << "left_child="
-    << ArrayToString(left_child_, num_leaves_ - 1) << '\n';
-  str_buf << "right_child="
-    << ArrayToString(right_child_, num_leaves_ - 1) << '\n';
-  if (leaf_value_dim_ > 1) {
-    str_buf << "leaf_value_dim=" << leaf_value_dim_ << '\n';
-  }
-  str_buf << "leaf_value="
-    << (leaf_value_dim_ == 1
-            ? ArrayToString<true>(leaf_value_, num_leaves_)
-            : ArrayToString<true>(leaf_values_vec_, num_leaves_ * leaf_value_dim_))
-    << '\n';
-  str_buf << "leaf_weight="
-    << ArrayToString<true>(leaf_weight_, num_leaves_) << '\n';
-  str_buf << "leaf_count="
-    << ArrayToString(leaf_count_, num_leaves_) << '\n';
-  str_buf << "internal_value="
-    << ArrayToString(internal_value_, num_leaves_ - 1) << '\n';
-  str_buf << "internal_weight="
-    << ArrayToString(internal_weight_, num_leaves_ - 1) << '\n';
-  str_buf << "internal_count="
-    << ArrayToString(internal_count_, num_leaves_ - 1) << '\n';
+size_t Tree::EstimateTextSize() const {
+  const size_t n_leaves = num_leaves_ > 0 ? static_cast<size_t>(num_leaves_) : 0;
+  const size_t n_internal = num_leaves_ > 1 ? static_cast<size_t>(num_leaves_ - 1) : 0;
+  const size_t dim = leaf_value_dim_ > 1 ? static_cast<size_t>(leaf_value_dim_) : 1;
+  size_t est = 256;
+  est += n_internal * 68;
+  est += n_leaves * 24;
+  est += n_leaves * dim * 22;
   if (num_cat_ > 0) {
-    str_buf << "cat_boundaries="
-      << ArrayToString(cat_boundaries_, num_cat_ + 1) << '\n';
-    str_buf << "cat_threshold="
-      << ArrayToString(cat_threshold_, cat_threshold_.size()) << '\n';
+    est += static_cast<size_t>(num_cat_ + 1) * 5 + cat_threshold_.size() * 2 + 32;
   }
-  str_buf << "is_linear=" << is_linear_ << '\n';
+  if (is_linear_) {
+    est += n_leaves * 28 + 64;
+    for (size_t i = 0; i < n_leaves && i < leaf_coeff_.size(); ++i) {
+      est += leaf_coeff_[i].size() * 26;
+    }
+  }
+  return est;
+}
+
+void Tree::AppendToString(std::string* out, const std::string* preformatted_shrinkage) const {
+  using CommonC::AppendArrayToString;
+  using CommonC::AppendIntToString;
+
+  const size_t n_leaves = num_leaves_ > 0 ? static_cast<size_t>(num_leaves_) : 0;
+  const size_t n_internal = num_leaves_ > 1 ? static_cast<size_t>(num_leaves_ - 1) : 0;
+
+  out->append("num_leaves=");
+  AppendIntToString(num_leaves_, out);
+  out->append("\nnum_cat=");
+  AppendIntToString(num_cat_, out);
+  out->append("\nsplit_feature=");
+  AppendArrayToString(split_feature_, n_internal, out);
+  out->append("\nsplit_gain=");
+  AppendArrayToString(split_gain_, n_internal, out);
+  out->append("\nthreshold=");
+  AppendArrayToString<true>(threshold_, n_internal, out);
+  out->append("\ndecision_type=");
+  AppendArrayToString(decision_type_, n_internal, out);
+  out->append("\nleft_child=");
+  AppendArrayToString(left_child_, n_internal, out);
+  out->append("\nright_child=");
+  AppendArrayToString(right_child_, n_internal, out);
+  if (leaf_value_dim_ > 1) {
+    out->append("\nleaf_value_dim=");
+    AppendIntToString(leaf_value_dim_, out);
+  }
+  out->append("\nleaf_value=");
+  if (leaf_value_dim_ == 1) {
+    AppendArrayToString<true>(leaf_value_, n_leaves, out);
+  } else {
+    AppendArrayToString<true>(leaf_values_vec_, n_leaves * static_cast<size_t>(leaf_value_dim_), out);
+  }
+  out->append("\nleaf_weight=");
+  AppendArrayToString<true>(leaf_weight_, n_leaves, out);
+  out->append("\nleaf_count=");
+  AppendArrayToString(leaf_count_, n_leaves, out);
+  out->append("\ninternal_value=");
+  AppendArrayToString(internal_value_, n_internal, out);
+  out->append("\ninternal_weight=");
+  AppendArrayToString(internal_weight_, n_internal, out);
+  out->append("\ninternal_count=");
+  AppendArrayToString(internal_count_, n_internal, out);
+  if (num_cat_ > 0) {
+    out->append("\ncat_boundaries=");
+    AppendArrayToString(cat_boundaries_, static_cast<size_t>(num_cat_) + 1, out);
+    out->append("\ncat_threshold=");
+    AppendArrayToString(cat_threshold_, cat_threshold_.size(), out);
+  }
+  out->append(is_linear_ ? "\nis_linear=1\n" : "\nis_linear=0\n");
 
   if (is_linear_) {
-    str_buf << "leaf_const="
-      << ArrayToString<true>(leaf_const_, num_leaves_) << '\n';
-    std::vector<int> num_feat(num_leaves_);
-    for (int i = 0; i < num_leaves_; ++i) {
+    out->append("leaf_const=");
+    AppendArrayToString<true>(leaf_const_, n_leaves, out);
+    out->push_back('\n');
+    std::vector<int> num_feat(n_leaves);
+    for (size_t i = 0; i < n_leaves; ++i) {
       num_feat[i] = static_cast<int>(leaf_coeff_[i].size());
     }
-    str_buf << "num_features="
-      << ArrayToString(num_feat, num_leaves_) << '\n';
-    str_buf << "leaf_features=";
-    for (int i = 0; i < num_leaves_; ++i) {
+    out->append("num_features=");
+    AppendArrayToString(num_feat, n_leaves, out);
+    out->append("\nleaf_features=");
+    for (size_t i = 0; i < n_leaves; ++i) {
       if (num_feat[i] > 0) {
-        str_buf << ArrayToString(leaf_features_[i], leaf_features_[i].size()) << ' ';
+        AppendArrayToString(leaf_features_[i], leaf_features_[i].size(), out);
+        out->push_back(' ');
       }
-      str_buf << ' ';
+      out->push_back(' ');
     }
-    str_buf << '\n';
-    str_buf << "leaf_coeff=";
-    for (int i = 0; i < num_leaves_; ++i) {
+    out->append("\nleaf_coeff=");
+    for (size_t i = 0; i < n_leaves; ++i) {
       if (num_feat[i] > 0) {
-        str_buf << ArrayToString<true>(leaf_coeff_[i], leaf_coeff_[i].size()) << ' ';
+        AppendArrayToString<true>(leaf_coeff_[i], leaf_coeff_[i].size(), out);
+        out->push_back(' ');
       }
-      str_buf << ' ';
+      out->push_back(' ');
     }
-    str_buf << '\n';
+    out->push_back('\n');
   }
-  str_buf << "shrinkage=" << shrinkage_ << '\n';
-  str_buf << '\n';
+  out->append("shrinkage=");
+  if (preformatted_shrinkage != nullptr) {
+    out->append(*preformatted_shrinkage);
+  } else if (shrinkage_ == 1.0) {
+    out->push_back('1');
+  } else {
+    std::stringstream shrink_buf;
+    Common::C_stringstream(shrink_buf);
+    shrink_buf << shrinkage_;
+    out->append(shrink_buf.str());
+  }
+  out->append("\n\n");
+}
 
-  return str_buf.str();
+std::string Tree::ToString() const {
+  std::string out;
+  out.reserve(EstimateTextSize());
+  AppendToString(&out);
+  return out;
 }
 
 std::string Tree::ToJSON() const {
@@ -1114,37 +1553,73 @@ Tree::Tree(const char* str, size_t* used_len) {
   }
 }
 
-void Tree::ExtendPath(PathElement *unique_path, int unique_depth,
-                      double zero_fraction, double one_fraction, int feature_index) {
+namespace {
+
+// Exact IEEE-754 lookup table for (k / static_cast<double>(d + 1)), matching the
+// denominator fractions evaluated inside Tree::UnwoundPathSum bit-for-bit.
+constexpr int kMaxShapFracDepth = 64;
+struct TreeShapFracTable {
+  double val[kMaxShapFracDepth + 1][kMaxShapFracDepth + 1];
+  constexpr TreeShapFracTable() : val{} {
+    for (int d = 1; d <= kMaxShapFracDepth; ++d) {
+      const double denom = static_cast<double>(d + 1);
+      for (int k = 1; k <= d; ++k) {
+        val[d][k] = static_cast<double>(k) / denom;
+      }
+    }
+  }
+};
+constexpr TreeShapFracTable kShapFracTable{};
+
+}  // namespace
+
+void Tree::ExtendPathFast(PathElement* unique_path, int unique_depth,
+                          double zero_fraction, double one_fraction, int feature_index,
+                          bool no_zero_cover) {
   unique_path[unique_depth].feature_index = feature_index;
   unique_path[unique_depth].zero_fraction = zero_fraction;
   unique_path[unique_depth].one_fraction = one_fraction;
-  unique_path[unique_depth].pweight = (unique_depth == 0 ? 1 : 0);
-  for (int i = unique_depth - 1; i >= 0; i--) {
-    unique_path[i + 1].pweight += one_fraction*unique_path[i].pweight*(i + 1)
-      / static_cast<double>(unique_depth + 1);
-    unique_path[i].pweight = zero_fraction*unique_path[i].pweight*(unique_depth - i)
-      / static_cast<double>(unique_depth + 1);
+  unique_path[unique_depth].pweight = (unique_depth == 0 ? 1.0 : 0.0);
+  const double d_plus_1 = static_cast<double>(unique_depth + 1);
+  if (no_zero_cover && one_fraction == 0.0) {
+    // On cold branches (one_fraction == 0) of positive-cover trees, all pweights are finite
+    // (never NaN/Inf/-0.0), so adding 0.0 * pweight * (i + 1) / (d + 1) is bit-identical to no-op.
+    for (int i = unique_depth - 1; i >= 0; --i) {
+      unique_path[i].pweight = zero_fraction * unique_path[i].pweight * (unique_depth - i) / d_plus_1;
+    }
+  } else {
+    for (int i = unique_depth - 1; i >= 0; --i) {
+      unique_path[i + 1].pweight += one_fraction * unique_path[i].pweight * (i + 1) / d_plus_1;
+      unique_path[i].pweight = zero_fraction * unique_path[i].pweight * (unique_depth - i) / d_plus_1;
+    }
   }
+}
+
+void Tree::ExtendPath(PathElement *unique_path, int unique_depth,
+                      double zero_fraction, double one_fraction, int feature_index) {
+  ExtendPathFast(unique_path, unique_depth, zero_fraction, one_fraction, feature_index, false);
 }
 
 void Tree::UnwindPath(PathElement *unique_path, int unique_depth, int path_index) {
   const double one_fraction = unique_path[path_index].one_fraction;
   const double zero_fraction = unique_path[path_index].zero_fraction;
+  const double d_plus_1 = static_cast<double>(unique_depth + 1);
   double next_one_portion = unique_path[unique_depth].pweight;
 
-  for (int i = unique_depth - 1; i >= 0; --i) {
-    if (one_fraction != 0) {
+  if (one_fraction != 0) {
+    for (int i = unique_depth - 1; i >= 0; --i) {
       const double tmp = unique_path[i].pweight;
-      unique_path[i].pweight = next_one_portion*(unique_depth + 1)
-        / static_cast<double>((i + 1)*one_fraction);
-      next_one_portion = tmp - unique_path[i].pweight*zero_fraction*(unique_depth - i)
-        / static_cast<double>(unique_depth + 1);
-    } else {
-      // zero_fraction is 0 for a zero-cover child; the resulting NaN matches the
-      // reference TreeSHAP (LightGBM), so it is not guarded here or in UnwoundPathSum
-      unique_path[i].pweight = (unique_path[i].pweight*(unique_depth + 1))
-        / static_cast<double>(zero_fraction*(unique_depth - i));
+      unique_path[i].pweight = next_one_portion * d_plus_1
+        / static_cast<double>((i + 1) * one_fraction);
+      next_one_portion = tmp - unique_path[i].pweight * zero_fraction * (unique_depth - i)
+        / d_plus_1;
+    }
+  } else {
+    // zero_fraction is 0 for a zero-cover child; the resulting NaN matches the
+    // reference TreeSHAP (LightGBM), so it is not guarded here or in UnwoundPathSum
+    for (int i = unique_depth - 1; i >= 0; --i) {
+      unique_path[i].pweight = (unique_path[i].pweight * d_plus_1)
+        / static_cast<double>(zero_fraction * (unique_depth - i));
     }
   }
 
@@ -1158,51 +1633,82 @@ void Tree::UnwindPath(PathElement *unique_path, int unique_depth, int path_index
 double Tree::UnwoundPathSum(const PathElement *unique_path, int unique_depth, int path_index) {
   const double one_fraction = unique_path[path_index].one_fraction;
   const double zero_fraction = unique_path[path_index].zero_fraction;
+  const double d_plus_1 = static_cast<double>(unique_depth + 1);
   double next_one_portion = unique_path[unique_depth].pweight;
-  double total = 0;
-  for (int i = unique_depth - 1; i >= 0; --i) {
-    if (one_fraction != 0) {
-      const double tmp = next_one_portion*(unique_depth + 1)
-        / static_cast<double>((i + 1)*one_fraction);
-      total += tmp;
-      next_one_portion = unique_path[i].pweight - tmp*zero_fraction*((unique_depth - i)
-                                                                     / static_cast<double>(unique_depth + 1));
+  double total = 0.0;
+  if (one_fraction != 0) {
+    if (unique_depth <= kMaxShapFracDepth) {
+      const double* fracs = kShapFracTable.val[unique_depth];
+      for (int i = unique_depth - 1; i >= 0; --i) {
+        const double tmp = next_one_portion * d_plus_1
+          / static_cast<double>((i + 1) * one_fraction);
+        total += tmp;
+        next_one_portion = unique_path[i].pweight - tmp * zero_fraction * fracs[unique_depth - i];
+      }
     } else {
-      total += (unique_path[i].pweight / zero_fraction) / ((unique_depth - i)
-                                                           / static_cast<double>(unique_depth + 1));
+      for (int i = unique_depth - 1; i >= 0; --i) {
+        const double tmp = next_one_portion * d_plus_1
+          / static_cast<double>((i + 1) * one_fraction);
+        total += tmp;
+        next_one_portion = unique_path[i].pweight - tmp * zero_fraction * ((unique_depth - i) / d_plus_1);
+      }
+    }
+  } else {
+    if (unique_depth <= kMaxShapFracDepth) {
+      const double* fracs = kShapFracTable.val[unique_depth];
+      for (int i = unique_depth - 1; i >= 0; --i) {
+        total += (unique_path[i].pweight / zero_fraction) / fracs[unique_depth - i];
+      }
+    } else {
+      for (int i = unique_depth - 1; i >= 0; --i) {
+        total += (unique_path[i].pweight / zero_fraction) / ((unique_depth - i) / d_plus_1);
+      }
     }
   }
   return total;
 }
 
-// recursive computation of SHAP values for a decision tree
-void Tree::TreeSHAP(const double *feature_values, double *phi,
-                    int node, int unique_depth,
-                    PathElement *parent_unique_path, double parent_zero_fraction,
-                    double parent_one_fraction, int parent_feature_index) const {
+template <bool HasCat>
+void Tree::TreeSHAPImpl(const double *feature_values, double *phi,
+                        int node, int unique_depth,
+                        PathElement *parent_unique_path, double parent_zero_fraction,
+                        double parent_one_fraction, int parent_feature_index) const {
   // extend the unique path
   PathElement* unique_path = parent_unique_path + unique_depth;
   if (unique_depth > 0) {
     std::copy(parent_unique_path, parent_unique_path + unique_depth, unique_path);
   }
-  ExtendPath(unique_path, unique_depth, parent_zero_fraction,
-             parent_one_fraction, parent_feature_index);
+  ExtendPathFast(unique_path, unique_depth, parent_zero_fraction,
+                 parent_one_fraction, parent_feature_index, !has_zero_cover_);
 
   // leaf node
   if (node < 0) {
+    const double leaf_val = leaf_value_[~node];
     for (int i = 1; i <= unique_depth; ++i) {
       const double w = UnwoundPathSum(unique_path, unique_depth, i);
       const PathElement &el = unique_path[i];
-      phi[el.feature_index] += w*(el.one_fraction - el.zero_fraction)*leaf_value_[~node];
+      phi[el.feature_index] += w * (el.one_fraction - el.zero_fraction) * leaf_val;
     }
 
-    // internal node
+  // internal node
   } else {
-    const int hot_index = Decision(feature_values[split_feature_[node]], node);
-    const int cold_index = (hot_index == left_child_[node] ? right_child_[node] : left_child_[node]);
-    const double w = data_count(node);
-    const double hot_zero_fraction = data_count(hot_index) / w;
-    const double cold_zero_fraction = data_count(cold_index) / w;
+    const int split_feat = split_feature_[node];
+    const int left = left_child_[node];
+    const int right = right_child_[node];
+    const int hot_index = HasCat ? Decision(feature_values[split_feat], node)
+                                 : NumericalDecision(feature_values[split_feat], node);
+    const bool hot_is_left = (hot_index == left);
+    const int cold_index = hot_is_left ? right : left;
+    double hot_zero_fraction;
+    double cold_zero_fraction;
+    if (shap_cache_valid_) {
+      hot_zero_fraction = hot_is_left ? left_zero_fraction_[node] : right_zero_fraction_[node];
+      cold_zero_fraction = hot_is_left ? right_zero_fraction_[node] : left_zero_fraction_[node];
+    } else {
+      const double w = data_count(node);
+      hot_zero_fraction = data_count(hot_index) / w;
+      cold_zero_fraction = data_count(cold_index) / w;
+    }
     double incoming_zero_fraction = 1;
     double incoming_one_fraction = 1;
 
@@ -1210,7 +1716,7 @@ void Tree::TreeSHAP(const double *feature_values, double *phi,
     // if so we undo that split so we can redo it for this node
     int path_index = 0;
     for (; path_index <= unique_depth; ++path_index) {
-      if (unique_path[path_index].feature_index == split_feature_[node]) break;
+      if (unique_path[path_index].feature_index == split_feat) break;
     }
     if (path_index != unique_depth + 1) {
       incoming_zero_fraction = unique_path[path_index].zero_fraction;
@@ -1219,11 +1725,92 @@ void Tree::TreeSHAP(const double *feature_values, double *phi,
       unique_depth -= 1;
     }
 
-    TreeSHAP(feature_values, phi, hot_index, unique_depth + 1, unique_path,
-             hot_zero_fraction*incoming_zero_fraction, incoming_one_fraction, split_feature_[node]);
+    TreeSHAPImpl<HasCat>(feature_values, phi, hot_index, unique_depth + 1, unique_path,
+                         hot_zero_fraction * incoming_zero_fraction, incoming_one_fraction, split_feat);
 
-    TreeSHAP(feature_values, phi, cold_index, unique_depth + 1, unique_path,
-             cold_zero_fraction*incoming_zero_fraction, 0, split_feature_[node]);
+    TreeSHAPImpl<HasCat>(feature_values, phi, cold_index, unique_depth + 1, unique_path,
+                         cold_zero_fraction * incoming_zero_fraction, 0, split_feat);
+  }
+}
+
+// recursive computation of SHAP values for a decision tree
+void Tree::TreeSHAP(const double *feature_values, double *phi,
+                    int node, int unique_depth,
+                    PathElement *parent_unique_path, double parent_zero_fraction,
+                    double parent_one_fraction, int parent_feature_index) const {
+  if (num_cat_ > 0) {
+    TreeSHAPImpl<true>(feature_values, phi, node, unique_depth, parent_unique_path,
+                       parent_zero_fraction, parent_one_fraction, parent_feature_index);
+  } else {
+    TreeSHAPImpl<false>(feature_values, phi, node, unique_depth, parent_unique_path,
+                        parent_zero_fraction, parent_one_fraction, parent_feature_index);
+  }
+}
+
+template <bool HasCat>
+void Tree::TreeSHAPByMapImpl(const std::unordered_map<int, double>& feature_values,
+                             std::unordered_map<int, double>* phi,
+                             int node, int unique_depth,
+                             PathElement *parent_unique_path, double parent_zero_fraction,
+                             double parent_one_fraction, int parent_feature_index) const {
+  // extend the unique path
+  PathElement* unique_path = parent_unique_path + unique_depth;
+  if (unique_depth > 0) {
+    std::copy(parent_unique_path, parent_unique_path + unique_depth, unique_path);
+  }
+  ExtendPathFast(unique_path, unique_depth, parent_zero_fraction,
+                 parent_one_fraction, parent_feature_index, !has_zero_cover_);
+
+  // leaf node
+  if (node < 0) {
+    const double leaf_val = leaf_value_[~node];
+    for (int i = 1; i <= unique_depth; ++i) {
+      const double w = UnwoundPathSum(unique_path, unique_depth, i);
+      const PathElement &el = unique_path[i];
+      (*phi)[el.feature_index] += w * (el.one_fraction - el.zero_fraction) * leaf_val;
+    }
+
+  // internal node
+  } else {
+    const int split_feat = split_feature_[node];
+    const auto val_it = feature_values.find(split_feat);
+    const double fval = (val_it != feature_values.end()) ? val_it->second : 0.0;
+    const int left = left_child_[node];
+    const int right = right_child_[node];
+    const int hot_index = HasCat ? Decision(fval, node) : NumericalDecision(fval, node);
+    const bool hot_is_left = (hot_index == left);
+    const int cold_index = hot_is_left ? right : left;
+    double hot_zero_fraction;
+    double cold_zero_fraction;
+    if (shap_cache_valid_) {
+      hot_zero_fraction = hot_is_left ? left_zero_fraction_[node] : right_zero_fraction_[node];
+      cold_zero_fraction = hot_is_left ? right_zero_fraction_[node] : left_zero_fraction_[node];
+    } else {
+      const double w = data_count(node);
+      hot_zero_fraction = data_count(hot_index) / w;
+      cold_zero_fraction = data_count(cold_index) / w;
+    }
+    double incoming_zero_fraction = 1;
+    double incoming_one_fraction = 1;
+
+    // see if we have already split on this feature,
+    // if so we undo that split so we can redo it for this node
+    int path_index = 0;
+    for (; path_index <= unique_depth; ++path_index) {
+      if (unique_path[path_index].feature_index == split_feat) break;
+    }
+    if (path_index != unique_depth + 1) {
+      incoming_zero_fraction = unique_path[path_index].zero_fraction;
+      incoming_one_fraction = unique_path[path_index].one_fraction;
+      UnwindPath(unique_path, unique_depth, path_index);
+      unique_depth -= 1;
+    }
+
+    TreeSHAPByMapImpl<HasCat>(feature_values, phi, hot_index, unique_depth + 1, unique_path,
+                              hot_zero_fraction * incoming_zero_fraction, incoming_one_fraction, split_feat);
+
+    TreeSHAPByMapImpl<HasCat>(feature_values, phi, cold_index, unique_depth + 1, unique_path,
+                              cold_zero_fraction * incoming_zero_fraction, 0, split_feat);
   }
 }
 
@@ -1232,54 +1819,19 @@ void Tree::TreeSHAPByMap(const std::unordered_map<int, double>& feature_values, 
                          int node, int unique_depth,
                          PathElement *parent_unique_path, double parent_zero_fraction,
                          double parent_one_fraction, int parent_feature_index) const {
-  // extend the unique path
-  PathElement* unique_path = parent_unique_path + unique_depth;
-  if (unique_depth > 0) {
-    std::copy(parent_unique_path, parent_unique_path + unique_depth, unique_path);
-  }
-  ExtendPath(unique_path, unique_depth, parent_zero_fraction,
-             parent_one_fraction, parent_feature_index);
-
-  // leaf node
-  if (node < 0) {
-    for (int i = 1; i <= unique_depth; ++i) {
-      const double w = UnwoundPathSum(unique_path, unique_depth, i);
-      const PathElement &el = unique_path[i];
-      (*phi)[el.feature_index] += w*(el.one_fraction - el.zero_fraction)*leaf_value_[~node];
-    }
-
-  // internal node
+  if (num_cat_ > 0) {
+    TreeSHAPByMapImpl<true>(feature_values, phi, node, unique_depth, parent_unique_path,
+                            parent_zero_fraction, parent_one_fraction, parent_feature_index);
   } else {
-    const int hot_index = Decision(feature_values.count(split_feature_[node]) > 0 ? feature_values.at(split_feature_[node]) : 0.0f, node);
-    const int cold_index = (hot_index == left_child_[node] ? right_child_[node] : left_child_[node]);
-    const double w = data_count(node);
-    const double hot_zero_fraction = data_count(hot_index) / w;
-    const double cold_zero_fraction = data_count(cold_index) / w;
-    double incoming_zero_fraction = 1;
-    double incoming_one_fraction = 1;
-
-    // see if we have already split on this feature,
-    // if so we undo that split so we can redo it for this node
-    int path_index = 0;
-    for (; path_index <= unique_depth; ++path_index) {
-      if (unique_path[path_index].feature_index == split_feature_[node]) break;
-    }
-    if (path_index != unique_depth + 1) {
-      incoming_zero_fraction = unique_path[path_index].zero_fraction;
-      incoming_one_fraction = unique_path[path_index].one_fraction;
-      UnwindPath(unique_path, unique_depth, path_index);
-      unique_depth -= 1;
-    }
-
-    TreeSHAPByMap(feature_values, phi, hot_index, unique_depth + 1, unique_path,
-                  hot_zero_fraction*incoming_zero_fraction, incoming_one_fraction, split_feature_[node]);
-
-    TreeSHAPByMap(feature_values, phi, cold_index, unique_depth + 1, unique_path,
-                  cold_zero_fraction*incoming_zero_fraction, 0, split_feature_[node]);
+    TreeSHAPByMapImpl<false>(feature_values, phi, node, unique_depth, parent_unique_path,
+                             parent_zero_fraction, parent_one_fraction, parent_feature_index);
   }
 }
 
 double Tree::ExpectedValue() const {
+  if (shap_cache_valid_) {
+    return expected_value_;
+  }
   if (num_leaves_ == 1) return LeafOutput(0);
   const double total_count = internal_count_[0];
   double exp_value = 0.0;
@@ -1418,8 +1970,14 @@ void Tree::CheckLoadedStructure(int num_features) const {
 }
 
 void Tree::RecomputeMaxDepth() {
+  InvalidateShapCache();
   if (num_leaves_ == 1) {
     max_depth_ = 0;
+    if (!leaf_value_.empty()) {
+      expected_value_ = leaf_value_[0];
+      has_zero_cover_ = false;
+      shap_cache_valid_ = true;
+    }
   } else {
     if (leaf_depth_.size() == 0) {
       RecomputeLeafDepths(0, 0);
@@ -1427,6 +1985,33 @@ void Tree::RecomputeMaxDepth() {
     max_depth_ = leaf_depth_[0];
     for (int i = 1; i < num_leaves(); ++i) {
       if (max_depth_ < leaf_depth_[i]) max_depth_ = leaf_depth_[i];
+    }
+    const int num_nodes = num_leaves_ - 1;
+    if (static_cast<int>(internal_count_.size()) >= num_nodes &&
+        static_cast<int>(leaf_count_.size()) >= num_leaves_ &&
+        static_cast<int>(leaf_value_.size()) >= num_leaves_) {
+      const double total_count = internal_count_[0];
+      double exp_value = 0.0;
+      for (int i = 0; i < num_leaves_; ++i) {
+        exp_value += (leaf_count_[i] / total_count) * leaf_value_[i];
+      }
+      expected_value_ = exp_value;
+      left_zero_fraction_.resize(static_cast<size_t>(num_nodes));
+      right_zero_fraction_.resize(static_cast<size_t>(num_nodes));
+      bool zero_cover = false;
+      for (int node = 0; node < num_nodes; ++node) {
+        const int ic = internal_count_[node];
+        const int lc = data_count(left_child_[node]);
+        const int rc = data_count(right_child_[node]);
+        const double w = static_cast<double>(ic);
+        left_zero_fraction_[node] = lc / w;
+        right_zero_fraction_[node] = rc / w;
+        if (ic <= 0 || lc <= 0 || rc <= 0) {
+          zero_cover = true;
+        }
+      }
+      has_zero_cover_ = zero_cover;
+      shap_cache_valid_ = true;
     }
   }
 }

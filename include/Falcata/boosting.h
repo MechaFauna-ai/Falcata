@@ -350,6 +350,77 @@ class FALCATA_EXPORT Boosting {
                                           const PredictRange& range) const = 0;
 
   /*!
+  * \brief Predict a batch of dense rows (each pointer has at least MaxFeatureIdx() + 1 doubles)
+  *        over an explicit iteration range. Default implementation falls back to row-by-row calls.
+  */
+  virtual void PredictDenseBatchInRange(const double* const* rows, int num_rows, double* output,
+                                        bool is_raw_score, const PredictionEarlyStopInstance* early_stop,
+                                        const PredictRange& range) const {
+    const int num_out = NumPredictOneRow(range.start_iteration, range.num_iteration, false, false);
+    for (int r = 0; r < num_rows; ++r) {
+      double* out_row = output + static_cast<size_t>(r) * static_cast<size_t>(num_out);
+      if (is_raw_score) {
+        PredictRawInRange(rows[r], out_row, early_stop, range);
+      } else {
+        PredictInRange(rows[r], out_row, early_stop, range);
+      }
+    }
+  }
+
+  /*!
+  * \brief Predict leaf indices for a batch of dense rows (each pointer has at least MaxFeatureIdx() + 1 doubles)
+  *        over an explicit iteration range. Default implementation falls back to row-by-row calls.
+  */
+  virtual void PredictLeafIndexBatchInRange(const double* const* rows, int num_rows, double* output,
+                                            const PredictRange& range) const {
+    const int num_out = NumPredictOneRow(range.start_iteration, range.num_iteration, true, false);
+    for (int r = 0; r < num_rows; ++r) {
+      PredictLeafIndexInRange(rows[r], output + static_cast<size_t>(r) * static_cast<size_t>(num_out), range);
+    }
+  }
+
+  /*!
+  * \brief Whether dense float64 rows need kZeroThreshold sanitization (0 < |v| <= kZeroThreshold -> 0.0)
+  *        to guarantee bit-identical output. True conservatively by default; false when every split in the
+  *        forest is a numerical split with |threshold| > kZeroThreshold or a categorical split, and no
+  *        linear leaf has active feature terms.
+  */
+  virtual bool NeedsZeroThresholdSanitize() const { return true; }
+
+  /*!
+  * \brief Whether this boosting model supports zero-copy native float32 dense prediction
+  *        (all trees are flat numerical/constant trees representable in FlatForestF32).
+  */
+  virtual bool SupportsDenseFloatPredict() const { return false; }
+
+  /*!
+  * \brief Predict raw scores for one dense float32 row (length >= MaxFeatureIdx() + 1)
+  *        over an explicit iteration range. Valid only when SupportsDenseFloatPredict() is true.
+  */
+  virtual void PredictRawFloatInRange(const float* /*features*/, double* /*output*/,
+                                      const PredictRange& /*range*/) const {
+    Log::Fatal("Native float32 prediction is not supported for this boosting type");
+  }
+
+  /*!
+  * \brief Predict transformed scores for one dense float32 row (length >= MaxFeatureIdx() + 1)
+  *        over an explicit iteration range. Valid only when SupportsDenseFloatPredict() is true.
+  */
+  virtual void PredictFloatInRange(const float* /*features*/, double* /*output*/,
+                                   const PredictRange& /*range*/) const {
+    Log::Fatal("Native float32 prediction is not supported for this boosting type");
+  }
+
+  /*!
+  * \brief Predict a batch of dense float32 rows (each pointer has at least MaxFeatureIdx() + 1 floats)
+  *        over an explicit iteration range. Valid only when SupportsDenseFloatPredict() is true.
+  */
+  virtual void PredictDenseBatchFloatInRange(const float* const* /*rows*/, int /*num_rows*/, double* /*output*/,
+                                             bool /*is_raw_score*/, const PredictRange& /*range*/) const {
+    Log::Fatal("Native float32 batch prediction is not supported for this boosting type");
+  }
+
+  /*!
   * \brief What a predictor that evaluates the trees itself (the CUDA predictor) needs: the trees of an iteration
   *        range in the order PredictRawInRange adds them, and how they map to outputs
   */

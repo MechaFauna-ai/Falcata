@@ -48,6 +48,12 @@ else()
   set(FLC_USE_CCACHE_DEFAULT ON)
 endif()
 option(USE_CCACHE "Compile through ccache (4.8 or newer) when it is found" ${FLC_USE_CCACHE_DEFAULT})
+if(__BUILD_FOR_R)
+  set(FLC_USE_PCH_DEFAULT OFF)
+else()
+  set(FLC_USE_PCH_DEFAULT ON)
+endif()
+option(USE_PCH "Use precompiled headers for C++ test targets" ${FLC_USE_PCH_DEFAULT})
 
 # If using Visual Studio generators, always target v10.x of the Windows SDK.
 # Doing this avoids lookups that could fall back to very old versions, e.g. by finding
@@ -166,20 +172,6 @@ if(USE_SWIG)
   endif()
   file(MAKE_DIRECTORY "${FLC_SWIG_DESTINATION_DIR}")
 endif()
-
-set(EIGEN_DIR "${PROJECT_SOURCE_DIR}/external_libs/eigen")
-# SYSTEM: vendored headers must not produce warnings we then promote to errors.
-include_directories(SYSTEM ${EIGEN_DIR})
-
-# See https://gitlab.com/libeigen/eigen/-/blob/master/COPYING.README
-add_definitions(-DEIGEN_MPL2_ONLY)
-add_definitions(-DEIGEN_DONT_PARALLELIZE)
-
-set(FAST_DOUBLE_PARSER_INCLUDE_DIR "${PROJECT_SOURCE_DIR}/external_libs/fast_double_parser/include")
-include_directories(SYSTEM ${FAST_DOUBLE_PARSER_INCLUDE_DIR})
-
-set(FMT_INCLUDE_DIR "${PROJECT_SOURCE_DIR}/external_libs/fmt/include")
-include_directories(SYSTEM ${FMT_INCLUDE_DIR})
 
 if(BUILD_CPP_TEST AND MSVC)
   # Use /MT flag to statically link the C runtime. Must be set before
@@ -340,10 +332,10 @@ if(USE_CUDA)
     # Warnings-as-errors gate our own sources on GCC/Clang. It is skipped under
     # MSVC -- matching the CPU build, which never adds /WX -- both for the host
     # -Xcompiler=-Werror and for nvcc's own device-side "-Werror all-warnings":
-    # on Windows, nvcc surfaces device-side diagnostics from vendored headers
-    # (fmt, fast_double_parser) that Linux's toolchain does not, and those are
-    # not our code. Device code is identical across platforms and is already
-    # gated by the Linux CUDA CI.
+    # on Windows, nvcc has surfaced device-side diagnostics from third-party
+    # headers that Linux's toolchain does not, and those are not our code.
+    # Device code is identical across platforms and is already gated by the
+    # Linux CUDA CI.
     if(USE_WERROR AND NOT __BUILD_FOR_R AND NOT MSVC)
         set(CMAKE_CUDA_FLAGS "${CMAKE_CUDA_FLAGS} -Xcompiler=-Werror")
         # nvcc's own device-side diagnostics (e.g. cross-execution-space-call) are
@@ -447,7 +439,12 @@ if(USE_CUDA)
     else()
         message(STATUS "No GPU detected at build time; building for every architecture the toolkit supports")
         if(CUDAToolkit_VERSION VERSION_LESS "13.0")
-            set(CUDA_ARCHS "60" "61" "62" "70" "75")
+            set(CUDA_ARCHS "60" "61")
+            if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)$")
+                # sm_62 is Tegra X2 (ARM64-only); skip on x86_64 builds.
+                list(APPEND CUDA_ARCHS "62")
+            endif()
+            list(APPEND CUDA_ARCHS "70" "75")
         else()
             set(CUDA_ARCHS "75")
         endif()
@@ -457,7 +454,11 @@ if(USE_CUDA)
         if(CUDAToolkit_VERSION VERSION_GREATER_EQUAL "11.1")
             list(APPEND CUDA_ARCHS "86")
         endif()
-        if(CUDAToolkit_VERSION VERSION_GREATER_EQUAL "11.5")
+        if(
+            CUDAToolkit_VERSION VERSION_GREATER_EQUAL "11.5"
+            AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)$"
+        )
+            # sm_87 is Jetson Orin (ARM64-only); skip on x86_64 builds.
             list(APPEND CUDA_ARCHS "87")
         endif()
         if(CUDAToolkit_VERSION VERSION_GREATER_EQUAL "11.8")
@@ -551,6 +552,30 @@ if(USE_CUDA)
       AND NOT CMAKE_CUDA_FLAGS MATCHES "(^| )(--threads|-t)(=| |$)"
     )
       set(CMAKE_CUDA_FLAGS "${CMAKE_CUDA_FLAGS} --threads=${FALCATA_NVCC_THREADS}")
+    endif()
+    # Optional cicc multi-threaded optimization within each CUDA TU (CUDA 12.8+).
+    # Off by default (1) because CUDA 13.2 cicc can emit malformed PTX under
+    # --split-compile on translation units with very high kernel counts (observed
+    # on cuda_data_partition.cu); pass -DFALCATA_NVCC_SPLIT_COMPILE=4 to opt in.
+    # Note: thread count multiplies with FALCATA_NVCC_THREADS and parallel Ninja/Make jobs.
+    set(
+      FALCATA_NVCC_SPLIT_COMPILE
+      "1"
+      CACHE STRING
+      "Max nvcc --split-compile threads per CUDA TU (CUDA 12.8+; 1 = disabled, 0 = all CPUs; multiplies with -j)"
+    )
+    if(NOT FALCATA_NVCC_SPLIT_COMPILE MATCHES "^[0-9]+$")
+      message(
+        WARNING
+        "Ignoring invalid FALCATA_NVCC_SPLIT_COMPILE='${FALCATA_NVCC_SPLIT_COMPILE}' (expected non-negative integer)"
+      )
+    elseif(
+      CMAKE_CUDA_COMPILER_ID STREQUAL "NVIDIA"
+      AND CUDAToolkit_VERSION VERSION_GREATER_EQUAL "12.8"
+      AND NOT "${FALCATA_NVCC_SPLIT_COMPILE}" STREQUAL "1"
+      AND NOT CMAKE_CUDA_FLAGS MATCHES "(^| )--split-compile(=| |$)"
+    )
+      set(CMAKE_CUDA_FLAGS "${CMAKE_CUDA_FLAGS} --split-compile=${FALCATA_NVCC_SPLIT_COMPILE}")
     endif()
     message(STATUS "CMAKE_CUDA_FLAGS: ${CMAKE_CUDA_FLAGS}")
 
@@ -648,6 +673,60 @@ if(UNIX OR MINGW OR CYGWIN)
   else()
       set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -O3")
   endif()
+  if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    # Default ON for local/CI developer builds; OFF for packaged release builds
+    # (Python wheels, R packages, SWIG jars) so release artifacts do not vary by host linker.
+    if(__BUILD_FOR_PYTHON OR __BUILD_FOR_R OR USE_SWIG)
+      set(FLC_USE_FAST_LINKER_DEFAULT OFF)
+    else()
+      set(FLC_USE_FAST_LINKER_DEFAULT ON)
+    endif()
+    option(
+      FALCATA_USE_FAST_LINKER
+      "Use the mold or lld linker when available on Linux"
+      ${FLC_USE_FAST_LINKER_DEFAULT}
+    )
+    if(
+      FALCATA_USE_FAST_LINKER
+      AND NOT CMAKE_LINKER_TYPE
+      AND NOT CMAKE_CXX_FLAGS MATCHES "-fuse-ld="
+      AND NOT CMAKE_EXE_LINKER_FLAGS MATCHES "-fuse-ld="
+      AND NOT CMAKE_SHARED_LINKER_FLAGS MATCHES "-fuse-ld="
+      AND NOT CMAKE_MODULE_LINKER_FLAGS MATCHES "-fuse-ld="
+    )
+      include(CheckLinkerFlag)
+      # gold is not a candidate: binutils deprecated it in 2.44 and no longer maintains it.
+      # lld cannot link GCC's LTO IR objects; skip it when GCC LTO is active.
+      set(_flc_ld_candidates mold lld)
+      if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+        if(CMAKE_INTERPROCEDURAL_OPTIMIZATION OR CMAKE_CXX_FLAGS MATCHES "(^| )-flto(=| |$)")
+          set(_flc_ld_candidates mold)
+        endif()
+      endif()
+      foreach(_flc_ld IN LISTS _flc_ld_candidates)
+        string(TOUPPER "${_flc_ld}" _flc_ld_upper)
+        check_linker_flag(CXX "-fuse-ld=${_flc_ld}" FALCATA_HAS_LD_${_flc_ld_upper})
+        if(FALCATA_HAS_LD_${_flc_ld_upper})
+          set(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} -fuse-ld=${_flc_ld}")
+          set(CMAKE_SHARED_LINKER_FLAGS "${CMAKE_SHARED_LINKER_FLAGS} -fuse-ld=${_flc_ld}")
+          set(CMAKE_MODULE_LINKER_FLAGS "${CMAKE_MODULE_LINKER_FLAGS} -fuse-ld=${_flc_ld}")
+          message(STATUS "Using fast linker: ${_flc_ld}")
+          break()
+        endif()
+      endforeach()
+    endif()
+    if(USE_DEBUG)
+      # Opt-in because .dwo files remain in the build directory (not installed alongside binaries).
+      option(FALCATA_SPLIT_DWARF "Use -gsplit-dwarf for faster Debug links on Linux (dev builds)" OFF)
+      if(FALCATA_SPLIT_DWARF)
+        include(CheckCXXCompilerFlag)
+        check_cxx_compiler_flag("-gsplit-dwarf" FALCATA_HAS_SPLIT_DWARF)
+        if(FALCATA_HAS_SPLIT_DWARF)
+          set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -gsplit-dwarf")
+        endif()
+      endif()
+    endif()
+  endif()
   if(USE_SWIG)
       set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -fno-strict-aliasing")
   endif()
@@ -679,17 +758,9 @@ if(WIN32)
 endif()
 
 if(MSVC)
-    # compiling 'fmt' on MSVC: "Unicode support requires compiling with /utf-8"
     set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} /W4 /MP /utf-8")
     if(USE_CUDA)
-        # -Xcompiler=/utf-8 reaches cl.exe for nvcc's host-side compilation,
-        # but fmt's use_utf8 check (fmt/base.h) detects /utf-8 by checking how
-        # the compiler itself encodes a "§" literal, and nvcc's own
-        # front-end parse of .cu files (separate from the host cl.exe it
-        # shells out to) doesn't pick up that flag. Disabling FMT_UNICODE
-        # skips that compile-time assertion; it only guards an unused
-        # Windows-console UTF-8 print codepath, not core formatting.
-        set(CMAKE_CUDA_FLAGS "${CMAKE_CUDA_FLAGS} -Xcompiler=/utf-8 -DFMT_UNICODE=0")
+        set(CMAKE_CUDA_FLAGS "${CMAKE_CUDA_FLAGS} -Xcompiler=/utf-8")
     endif()
     if(__BUILD_FOR_R)
         # MSVC does not like this commit:
@@ -791,6 +862,8 @@ set(
       src/treelearner/serial_tree_learner.cpp
       src/treelearner/tree_learner.cpp
       src/treelearner/voting_parallel_tree_learner.cpp
+      src/utils/common.cpp
+      src/utils/falcata_plan.cpp
       src/utils/openmp_wrapper.cpp
 )
 set(
@@ -800,8 +873,13 @@ set(
       src/boosting/cuda/cuda_score_updater.cu
       src/boosting/cuda/cuda_predictor.cpp
       src/boosting/cuda/cuda_predictor.cu
+      src/boosting/cuda/cuda_predictor_raw.cu
       src/boosting/cuda/cuda_predictor_pairwise_float.cu
+      src/boosting/cuda/cuda_predictor_pairwise_float_cat.cu
       src/boosting/cuda/cuda_predictor_pairwise_double.cu
+      src/boosting/cuda/cuda_predictor_pairwise_double_cat.cu
+      src/boosting/cuda/cuda_predictor_pairwise_jobs_float.cu
+      src/boosting/cuda/cuda_predictor_pairwise_jobs_double.cu
       src/metric/cuda/cuda_binary_metric.cpp
       src/metric/cuda/cuda_multiclass_metric.cpp
       src/metric/cuda/cuda_pointwise_metric.cpp
@@ -822,7 +900,7 @@ set(
       src/treelearner/cuda/cuda_histogram_constructor.cpp
       src/treelearner/cuda/cuda_leaf_splits.cpp
       src/treelearner/cuda/cuda_single_gpu_tree_learner.cpp
-      src/treelearner/cuda/cuda_best_split_finder.cu
+      src/treelearner/cuda/cuda_best_split_finder_warp_fp64.cu
       src/treelearner/cuda/cuda_best_split_finder_leaf_no_rand_no_l1_no_smoothing.cu
       src/treelearner/cuda/cuda_best_split_finder_leaf_no_rand_no_l1_smoothing.cu
       src/treelearner/cuda/cuda_best_split_finder_leaf_no_rand_l1_no_smoothing.cu
@@ -835,9 +913,16 @@ set(
       src/treelearner/cuda/cuda_data_partition.cu
       src/treelearner/cuda/cuda_gradient_discretizer.cu
       src/treelearner/cuda/cuda_histogram_constructor.cu
+      src/treelearner/cuda/cuda_histogram_constructor_pair_joint.cu
+      src/treelearner/cuda/cuda_histogram_constructor_pair_joint_code5.cu
+      src/treelearner/cuda/cuda_histogram_constructor_pair_joint_code5_dl.cu
       src/treelearner/cuda/cuda_histogram_constructor_bin8.cu
+      src/treelearner/cuda/cuda_histogram_constructor_bin8_quant.cu
       src/treelearner/cuda/cuda_histogram_constructor_bin16.cu
       src/treelearner/cuda/cuda_histogram_constructor_bin32.cu
+      src/treelearner/cuda/cuda_best_split_finder.cu
+      src/treelearner/cuda/cuda_best_split_finder_warp_fp32.cu
+      src/treelearner/cuda/cuda_best_split_finder_vector.cu
       src/treelearner/cuda/cuda_device_levels.cu
       src/treelearner/cuda/cuda_selective_r3.cu
       src/treelearner/cuda/cuda_leaf_splits.cu
@@ -1137,36 +1222,47 @@ if(BUILD_CPP_TEST)
       tests/cpp_tests/test_extreme_int_params.cpp
       tests/cpp_tests/test_falb_unaligned_view.cpp
       tests/cpp_tests/test_falb_writer_alignment.cpp
+      tests/cpp_tests/test_fast_model_serialization.cpp
       tests/cpp_tests/test_find_groups.cpp
+      tests/cpp_tests/test_flat_forest.cpp
+      tests/cpp_tests/test_flat_forest_f32.cpp
       tests/cpp_tests/test_histogram_pool_move.cpp
       tests/cpp_tests/test_host_quantization.cpp
       tests/cpp_tests/test_if_else_linear_tree.cpp
       tests/cpp_tests/test_init_score_layout.cpp
       tests/cpp_tests/test_int_histogram.cpp
+      tests/cpp_tests/test_lambdarank_ndcg_bit_parity.cpp
       tests/cpp_tests/test_leaf_splits.cpp
+      tests/cpp_tests/test_linear_leaf_solver.cpp
       tests/cpp_tests/test_linear_prediction_extra_coefficients.cpp
+      tests/cpp_tests/test_linear_tree_normal_eq.cpp
       tests/cpp_tests/test_linkers.cpp
       tests/cpp_tests/test_linkers_sendrecv.cpp
       tests/cpp_tests/test_loaded_binary_objective.cpp
       tests/cpp_tests/test_loaded_tree_copy.cpp
       tests/cpp_tests/test_loaded_tree_dataset_score.cpp
+      tests/cpp_tests/test_tree_add_prediction_score.cpp
       tests/cpp_tests/test_log.cpp
       tests/cpp_tests/test_main.cpp
       tests/cpp_tests/test_metric_score_transfer_scope.cpp
       tests/cpp_tests/test_multi_val_sparse_bin.cpp
       tests/cpp_tests/test_multi_val_sparse_bin_index.cpp
       tests/cpp_tests/test_multiclass_early_stop.cpp
+      tests/cpp_tests/test_multiclass_softmax_tiling.cpp
       tests/cpp_tests/test_nccl_row_split.cpp
       tests/cpp_tests/test_ndcg_reinitialization.cpp
       tests/cpp_tests/test_nonquant_hist_cost.cpp
       tests/cpp_tests/test_opencl_host_buffers.cpp
       tests/cpp_tests/test_partition_leaf_predictions.cpp
+      tests/cpp_tests/test_predict_batch_leaf_index.cpp
+      tests/cpp_tests/test_predict_colmajor_arrow_batch.cpp
       tests/cpp_tests/test_predictor_threads.cpp
       tests/cpp_tests/test_quantized_index.cpp
       tests/cpp_tests/test_random.cpp
       tests/cpp_tests/test_save_binary_no_features.cpp
       tests/cpp_tests/test_serialize.cpp
       tests/cpp_tests/test_single_row.cpp
+      tests/cpp_tests/test_sparse_text_construct.cpp
       tests/cpp_tests/test_split_info.cpp
       tests/cpp_tests/test_stream.cpp
       tests/cpp_tests/test_swig_string_array.cpp
@@ -1182,37 +1278,80 @@ if(BUILD_CPP_TEST)
   # the CLI Application (src/main.cpp only adds main()), for tests of CLI tasks
   add_executable(testfalcata ${CPP_TEST_SOURCES} src/application/application.cpp)
   target_link_libraries(testfalcata PRIVATE falcata_objs falcata_capi_objs nanoarrow_static GTest::GTest)
+  if(USE_PCH AND NOT __BUILD_FOR_R)
+    # Detect whether ccache (and not sccache) is the effective CXX launcher,
+    # whether configured by CMake above or passed via CMAKE_CXX_COMPILER_LAUNCHER.
+    set(_flc_test_cxx_launcher "${CMAKE_CXX_COMPILER_LAUNCHER}")
+    if(NOT _flc_test_cxx_launcher AND DEFINED ENV{CMAKE_CXX_COMPILER_LAUNCHER})
+      set(_flc_test_cxx_launcher "$ENV{CMAKE_CXX_COMPILER_LAUNCHER}")
+    endif()
+    set(_flc_test_launcher_exe "")
+    if(_flc_test_cxx_launcher)
+      list(GET _flc_test_cxx_launcher 0 _flc_test_launcher_exe)
+    endif()
+    if(_flc_test_launcher_exe MATCHES "(^|[/\\\\])ccache(\\.exe)?$")
+      if(NOT "${_flc_test_cxx_launcher}" MATCHES "sloppiness=")
+        list(APPEND _flc_test_cxx_launcher "sloppiness=pch_defines,time_macros")
+      endif()
+      set_target_properties(testfalcata PROPERTIES CXX_COMPILER_LAUNCHER "${_flc_test_cxx_launcher}")
+      if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+        target_compile_options(testfalcata PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-fpch-preprocess>)
+      elseif(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+        target_compile_options(testfalcata PRIVATE "$<$<COMPILE_LANGUAGE:CXX>:SHELL:-Xclang -fno-pch-timestamp>")
+      endif()
+    endif()
+    target_precompile_headers(
+      testfalcata
+      PRIVATE
+        <algorithm>
+        <cmath>
+        <cstdint>
+        <cstring>
+        <limits>
+        <memory>
+        <string>
+        <unordered_map>
+        <utility>
+        <vector>
+        <Falcata/meta.h>
+        <Falcata/utils/log.h>
+        <Falcata/utils/common.h>
+        <gtest/gtest.h>
+    )
+  endif()
   if(USE_CUDA)
+    # Only tests that define/launch device code directly or include device-only headers remain .cu;
+    # CUDA unit tests that only call library entry points compile as plain .cpp to avoid nvcc/fatbin overhead.
     target_sources(
       testfalcata
       PRIVATE
-        tests/cpp_tests/test_cuda_shuffle_reduce_min.cu
         tests/cpp_tests/test_cuda_algorithms.cu
-        tests/cpp_tests/test_cuda_prefix_sum_bounds.cu
-        tests/cpp_tests/test_cuda_metadata.cu
-        tests/cpp_tests/test_cuda_copy_subrow.cu
-        tests/cpp_tests/test_cuda_device_level_budget.cu
-        tests/cpp_tests/test_cuda_gradient_discretizer.cu
-        tests/cpp_tests/test_cuda_selective_r3.cu
-        tests/cpp_tests/test_cuda_lambdarank_cpu_parity.cu
-        tests/cpp_tests/test_cuda_multiclass_convert.cu
+        tests/cpp_tests/test_cuda_metadata.cpp
+        tests/cpp_tests/test_cuda_metadata_kernel.cu
+        tests/cpp_tests/test_cuda_copy_subrow.cpp
+        tests/cpp_tests/test_cuda_device_level_budget.cpp
+        tests/cpp_tests/test_cuda_gradient_discretizer.cpp
+        tests/cpp_tests/test_cuda_selective_r3.cpp
+        tests/cpp_tests/test_cuda_lambdarank_cpu_parity.cpp
+        tests/cpp_tests/test_cuda_multiclass_convert.cpp
         tests/cpp_tests/test_cuda_nonquant_fixed.cu
-        tests/cpp_tests/test_cuda_block_count.cu
+        tests/cpp_tests/test_cuda_block_count.cpp
         tests/cpp_tests/test_cuda_round_int.cu
-        tests/cpp_tests/test_cuda_tree_from_host.cu
-        tests/cpp_tests/test_cuda_vector_capacity.cu
-        tests/cpp_tests/test_cuda_hist_slab_size.cu
-        tests/cpp_tests/test_cuda_learner_destructors.cu
-        tests/cpp_tests/test_cuda_multi_target_index.cu
-        tests/cpp_tests/test_cuda_prefix_sum_exclusive.cu
-        tests/cpp_tests/test_cuda_random_advance.cu
-        tests/cpp_tests/test_cuda_rank_xendcg_query_bounds.cu
-        tests/cpp_tests/test_cuda_shuffle_reduce.cu
-        tests/cpp_tests/test_cuda_reduce_min_global.cu
-        tests/cpp_tests/test_cuda_binary_init_score.cu
-        tests/cpp_tests/test_cuda_row_data_partitions.cu
-        tests/cpp_tests/test_cuda_interleave_grad_hess.cu
-        tests/cpp_tests/test_cuda_split_packed_read8_cost.cu
+        tests/cpp_tests/test_cuda_tree_from_host.cpp
+        tests/cpp_tests/test_cuda_tree_score_node_table.cpp
+        tests/cpp_tests/test_cuda_vector_capacity.cpp
+        tests/cpp_tests/test_cuda_hist_slab_size.cpp
+        tests/cpp_tests/test_cuda_learner_destructors.cpp
+        tests/cpp_tests/test_cuda_multi_target_index.cpp
+        tests/cpp_tests/test_cuda_regression_objectives_chunk256.cpp
+        tests/cpp_tests/test_cuda_random_advance.cpp
+        tests/cpp_tests/test_cuda_rank_xendcg_query_bounds.cpp
+        tests/cpp_tests/test_cuda_rank_xendcg_parity.cu
+        tests/cpp_tests/test_cuda_binary_init_score.cpp
+        tests/cpp_tests/test_cuda_row_data_partitions.cpp
+        tests/cpp_tests/test_cuda_interleave_grad_hess.cpp
+        tests/cpp_tests/test_cuda_split_packed_read8_cost.cpp
+        tests/cpp_tests/test_cuda_bagging_parity.cpp
     )
     set_target_properties(
       testfalcata
@@ -1363,14 +1502,5 @@ if(INSTALL_HEADERS)
     install(
       DIRECTORY ${Falcata_HEADER_DIR}/Falcata
       DESTINATION ${CMAKE_INSTALL_PREFIX}/include
-    )
-    install(
-      FILES ${FAST_DOUBLE_PARSER_INCLUDE_DIR}/fast_double_parser.h
-      DESTINATION ${CMAKE_INSTALL_PREFIX}/include/Falcata/utils
-    )
-    install(
-      DIRECTORY ${FMT_INCLUDE_DIR}/
-      DESTINATION ${CMAKE_INSTALL_PREFIX}/include/Falcata/utils
-      FILES_MATCHING PATTERN "*.h"
     )
 endif()
