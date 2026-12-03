@@ -10,6 +10,7 @@
 #include <Falcata/metric.h>
 #include <Falcata/utils/common.h>
 #include <Falcata/utils/log.h>
+#include <Falcata/utils/threading.h>
 
 #include <string>
 #include <algorithm>
@@ -105,34 +106,34 @@ class CrossEntropyMetric : public Metric {
   }
 
   std::vector<double> Eval(const double* score, const ObjectiveFunction* objective) const override {
-    double sum_loss = 0.0f;
+    double sum_loss = 0.0;
     if (objective == nullptr) {
       if (weights_ == nullptr) {
-        #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static) reduction(+:sum_loss)
-        for (data_size_t i = 0; i < num_data_; ++i) {
-          sum_loss += XentLoss(label_[i], score[i]);  // NOTE: does not work unless score is a probability
-        }
+        sum_loss = Threading::ParallelSumFixedChunks<data_size_t>(
+            num_data_, [this, score](data_size_t i) {
+              return XentLoss(label_[i], score[i]);  // NOTE: does not work unless score is a probability
+            });
       } else {
-        #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static) reduction(+:sum_loss)
-        for (data_size_t i = 0; i < num_data_; ++i) {
-          sum_loss += XentLoss(label_[i], score[i]) * weights_[i];  // NOTE: does not work unless score is a probability
-        }
+        sum_loss = Threading::ParallelSumFixedChunks<data_size_t>(
+            num_data_, [this, score](data_size_t i) {
+              return XentLoss(label_[i], score[i]) * weights_[i];  // NOTE: does not work unless score is a probability
+            });
       }
     } else {
       if (weights_ == nullptr) {
-        #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static) reduction(+:sum_loss)
-        for (data_size_t i = 0; i < num_data_; ++i) {
-          double p = 0;
-          objective->ConvertOutput(&score[i], &p);
-          sum_loss += XentLoss(label_[i], p);
-        }
+        sum_loss = Threading::ParallelSumFixedChunks<data_size_t>(
+            num_data_, [this, score, objective](data_size_t i) {
+              double p = 0;
+              objective->ConvertOutput(&score[i], &p);
+              return XentLoss(label_[i], p);
+            });
       } else {
-        #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static) reduction(+:sum_loss)
-        for (data_size_t i = 0; i < num_data_; ++i) {
-          double p = 0;
-          objective->ConvertOutput(&score[i], &p);
-          sum_loss += XentLoss(label_[i], p) * weights_[i];
-        }
+        sum_loss = Threading::ParallelSumFixedChunks<data_size_t>(
+            num_data_, [this, score, objective](data_size_t i) {
+              double p = 0;
+              objective->ConvertOutput(&score[i], &p);
+              return XentLoss(label_[i], p) * weights_[i];
+            });
       }
     }
     double loss = sum_loss / sum_weights_;
@@ -190,36 +191,36 @@ class CrossEntropyLambdaMetric : public Metric {
   }
 
   std::vector<double> Eval(const double* score, const ObjectiveFunction* objective) const override {
-    double sum_loss = 0.0f;
+    double sum_loss = 0.0;
     if (objective == nullptr) {
       if (weights_ == nullptr) {
-        #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static) reduction(+:sum_loss)
-        for (data_size_t i = 0; i < num_data_; ++i) {
-          double hhat = std::max(score[i], 0.0) + std::log1p(std::exp(-std::fabs(score[i])));  // auto-convert
-          sum_loss += XentLambdaLoss(label_[i], 1.0f, hhat);
-        }
+        sum_loss = Threading::ParallelSumFixedChunks<data_size_t>(
+            num_data_, [this, score](data_size_t i) {
+              double hhat = std::max(score[i], 0.0) + std::log1p(std::exp(-std::fabs(score[i])));  // auto-convert
+              return XentLambdaLoss(label_[i], 1.0f, hhat);
+            });
       } else {
-        #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static) reduction(+:sum_loss)
-        for (data_size_t i = 0; i < num_data_; ++i) {
-          double hhat = std::max(score[i], 0.0) + std::log1p(std::exp(-std::fabs(score[i])));  // auto-convert
-          sum_loss += XentLambdaLoss(label_[i], weights_[i], hhat);
-        }
+        sum_loss = Threading::ParallelSumFixedChunks<data_size_t>(
+            num_data_, [this, score](data_size_t i) {
+              double hhat = std::max(score[i], 0.0) + std::log1p(std::exp(-std::fabs(score[i])));  // auto-convert
+              return XentLambdaLoss(label_[i], weights_[i], hhat);
+            });
       }
     } else {
       if (weights_ == nullptr) {
-        #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static) reduction(+:sum_loss)
-        for (data_size_t i = 0; i < num_data_; ++i) {
-          double hhat = 0;
-          objective->ConvertOutput(&score[i], &hhat);  // NOTE: this only works if objective = "xentlambda"
-          sum_loss += XentLambdaLoss(label_[i], 1.0f, hhat);
-        }
+        sum_loss = Threading::ParallelSumFixedChunks<data_size_t>(
+            num_data_, [this, score, objective](data_size_t i) {
+              double hhat = 0;
+              objective->ConvertOutput(&score[i], &hhat);  // NOTE: this only works if objective = "xentlambda"
+              return XentLambdaLoss(label_[i], 1.0f, hhat);
+            });
       } else {
-        #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static) reduction(+:sum_loss)
-        for (data_size_t i = 0; i < num_data_; ++i) {
-          double hhat = 0;
-          objective->ConvertOutput(&score[i], &hhat);  // NOTE: this only works if objective = "xentlambda"
-          sum_loss += XentLambdaLoss(label_[i], weights_[i], hhat);
-        }
+        sum_loss = Threading::ParallelSumFixedChunks<data_size_t>(
+            num_data_, [this, score, objective](data_size_t i) {
+              double hhat = 0;
+              objective->ConvertOutput(&score[i], &hhat);  // NOTE: this only works if objective = "xentlambda"
+              return XentLambdaLoss(label_[i], weights_[i], hhat);
+            });
       }
     }
     return std::vector<double>(1, sum_loss / static_cast<double>(num_data_));
@@ -297,34 +298,34 @@ class KullbackLeiblerDivergence : public Metric {
   }
 
   std::vector<double> Eval(const double* score, const ObjectiveFunction* objective) const override {
-    double sum_loss = 0.0f;
+    double sum_loss = 0.0;
     if (objective == nullptr) {
       if (weights_ == nullptr) {
-        #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static) reduction(+:sum_loss)
-        for (data_size_t i = 0; i < num_data_; ++i) {
-          sum_loss += XentLoss(label_[i], score[i]);  // NOTE: does not work unless score is a probability
-        }
+        sum_loss = Threading::ParallelSumFixedChunks<data_size_t>(
+            num_data_, [this, score](data_size_t i) {
+              return XentLoss(label_[i], score[i]);  // NOTE: does not work unless score is a probability
+            });
       } else {
-        #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static) reduction(+:sum_loss)
-        for (data_size_t i = 0; i < num_data_; ++i) {
-          sum_loss += XentLoss(label_[i], score[i]) * weights_[i];  // NOTE: does not work unless score is a probability
-        }
+        sum_loss = Threading::ParallelSumFixedChunks<data_size_t>(
+            num_data_, [this, score](data_size_t i) {
+              return XentLoss(label_[i], score[i]) * weights_[i];  // NOTE: does not work unless score is a probability
+            });
       }
     } else {
       if (weights_ == nullptr) {
-        #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static) reduction(+:sum_loss)
-        for (data_size_t i = 0; i < num_data_; ++i) {
-          double p = 0;
-          objective->ConvertOutput(&score[i], &p);
-          sum_loss += XentLoss(label_[i], p);
-        }
+        sum_loss = Threading::ParallelSumFixedChunks<data_size_t>(
+            num_data_, [this, score, objective](data_size_t i) {
+              double p = 0;
+              objective->ConvertOutput(&score[i], &p);
+              return XentLoss(label_[i], p);
+            });
       } else {
-        #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static) reduction(+:sum_loss)
-        for (data_size_t i = 0; i < num_data_; ++i) {
-          double p = 0;
-          objective->ConvertOutput(&score[i], &p);
-          sum_loss += XentLoss(label_[i], p) * weights_[i];
-        }
+        sum_loss = Threading::ParallelSumFixedChunks<data_size_t>(
+            num_data_, [this, score, objective](data_size_t i) {
+              double p = 0;
+              objective->ConvertOutput(&score[i], &p);
+              return XentLoss(label_[i], p) * weights_[i];
+            });
       }
     }
     double loss = presum_label_entropy_ + sum_loss / sum_weights_;
