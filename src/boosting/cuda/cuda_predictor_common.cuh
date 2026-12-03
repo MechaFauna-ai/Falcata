@@ -14,10 +14,49 @@
 
 namespace Falcata {
 
-void LaunchPairwiseCombineKernel(const double* partials, int64_t cells, int num_spans, double* out,
-                                 cudaStream_t stream);
+void LaunchPairwiseCombineKernel(const double* partials, int64_t cells, int num_spans,
+                                 const ScalarOutputConversion& conv, double* out, cudaStream_t stream);
+
+void LaunchScalarConvertKernel(double* out, int64_t n, const ScalarOutputConversion& conv, cudaStream_t stream);
 
 namespace cuda_predictor_detail {
+
+template <typename TIn, typename TThr, bool HAS_CAT>
+void LaunchPredictPairwiseByCat(const DeviceForestView<TThr>& forest, const DeviceRows<TIn>& rows, int tree_begin,
+                                int num_iteration, int num_tree_per_iteration, const PairwisePlan& plan,
+                                const ScalarOutputConversion& conv, double* out, double* partials,
+                                cudaStream_t stream);
+
+__host__ __device__ __forceinline__ bool HasScalarConversion(const ScalarOutputConversion& conv) {
+  return conv.kind != Boosting::OutputConversion::kNone || conv.avg_div > 1.0;
+}
+
+__device__ __forceinline__ double ApplyScalarOutputConversion(double x, const ScalarOutputConversion& conv) {
+  if (conv.avg_div > 1.0) {
+    x = __ddiv_rn(x, conv.avg_div);
+  }
+  switch (conv.kind) {
+    case Boosting::OutputConversion::kNone:
+      break;
+    case Boosting::OutputConversion::kSigmoid:
+      x = 1.0 / (1.0 + exp(-conv.param * x));
+      break;
+    case Boosting::OutputConversion::kExp:
+      x = exp(x);
+      break;
+    case Boosting::OutputConversion::kRegSqrt: {
+      const double sign = static_cast<double>((x > 0.0) - (x < 0.0));
+      x = __dmul_rn(__dmul_rn(sign, x), x);
+      break;
+    }
+    case Boosting::OutputConversion::kSoftplus:
+      x = (x < 0.0 ? 0.0 : x) + log1p(exp(-fabs(x)));
+      break;
+    default:
+      break;
+  }
+  return x;
+}
 
 constexpr int kRowBlockSize = 256;
 constexpr int kCombineBlockSize = 128;
@@ -71,16 +110,6 @@ template <typename TIn>
 struct StagedRow {
   const TIn* base;
   __device__ __forceinline__ TIn operator()(uint32_t feature) const { return base[feature]; }
-};
-
-/*! \brief reads features of one row staged (already zero-snapped, zero past the input's columns) in shared memory */
-template <typename TIn>
-struct SharedRow {
-  const TIn* base;
-  int32_t num_col;
-  __device__ __forceinline__ TIn operator()(uint32_t feature) const {
-    return feature < static_cast<uint32_t>(num_col) ? base[feature] : TIn(0);
-  }
 };
 
 static_assert(sizeof(PackedNode<float>) == 16 && alignof(PackedNode<float>) == 16,
@@ -200,8 +229,10 @@ template <typename TIn, typename TThr, bool HAS_CAT, bool FAST_NAN = false, type
 __device__ __forceinline__ int Step(const DeviceForestView<TThr>& forest, const Row& row, int node) {
   const PackedNode<TThr> n = LoadPackedNode(forest.nodes, node);
   const TIn x = row(n.feature_flags & kNodeFeatureMask);
-  if (HAS_CAT && (n.feature_flags & kNodeCategorical)) {
-    return CategoricalNext(n, static_cast<double>(x), forest);
+  if constexpr (HAS_CAT) {
+    if (n.feature_flags & kNodeCategorical) {
+      return CategoricalNext(n, static_cast<double>(x), forest);
+    }
   }
   return NumericalNext<TIn, TThr, FAST_NAN>(n, x);
 }
@@ -209,7 +240,7 @@ __device__ __forceinline__ int Step(const DeviceForestView<TThr>& forest, const 
 /*! \brief the global leaf the row reaches in a tree */
 template <typename TIn, typename TThr, bool HAS_CAT, typename Row>
 __device__ __forceinline__ int FindLeaf(const DeviceForestView<TThr>& forest, const Row& row, int tree) {
-  int node = forest.tree_root[tree];
+  int node = __ldg(forest.tree_root + tree);
   while (node >= 0) {
     node = Step<TIn, TThr, HAS_CAT>(forest, row, node);
   }
@@ -233,10 +264,98 @@ __device__ __forceinline__ double LinearLeafValue(const DeviceForestView<TThr>& 
 
 template <typename TIn, typename TThr, bool HAS_LINEAR, typename Row>
 __device__ __forceinline__ double LeafValue(const DeviceForestView<TThr>& forest, const Row& row, int tree, int leaf) {
-  if (HAS_LINEAR && forest.tree_is_linear[tree]) {
-    return LinearLeafValue<TIn, TThr>(forest, row, leaf);
+  if constexpr (HAS_LINEAR) {
+    if (forest.tree_is_linear[tree]) {
+      return LinearLeafValue<TIn, TThr>(forest, row, leaf);
+    }
   }
   return forest.leaf_values[leaf];
+}
+
+// ---- the compact layout (CompactSlot): the walk reads one slot per level, and the slot that reaches a leaf is its value
+
+__device__ __forceinline__ float SlotThreshold(const CompactSlot<float>& s) { return __uint_as_float(s.lo); }
+__device__ __forceinline__ double SlotThreshold(const CompactSlot<double>& s) { return s.value; }
+__device__ __forceinline__ uint32_t SlotRange(const CompactSlot<float>& s) { return s.lo; }
+__device__ __forceinline__ uint32_t SlotRange(const CompactSlot<double>& s) {
+  return static_cast<uint32_t>(__double2loint(s.value));
+}
+__device__ __forceinline__ double SlotValue(const CompactSlot<float>& s) {
+  return __hiloint2double(static_cast<int>(s.meta), static_cast<int>(s.lo));
+}
+__device__ __forceinline__ double SlotValue(const CompactSlot<double>& s) { return s.value; }
+
+__device__ __forceinline__ CompactSlot<float> LoadSlot(const CompactSlot<float>* slots, uint32_t pos) {
+  const uint2 u = __ldg(reinterpret_cast<const uint2*>(slots + pos));
+  CompactSlot<float> s;
+  s.lo = u.x;
+  s.meta = u.y;
+  return s;
+}
+__device__ __forceinline__ CompactSlot<double> LoadSlot(const CompactSlot<double>* slots, uint32_t pos) {
+  const uint4 u = __ldg(reinterpret_cast<const uint4*>(slots + pos));
+  CompactSlot<double> s;
+  s.value = __hiloint2double(static_cast<int>(u.y), static_cast<int>(u.x));
+  s.meta = u.z;
+  s.pad = u.w;
+  return s;
+}
+
+// Tree::NumericalDecision as a direction (x is zero-snapped)
+template <typename TIn, typename TThr>
+__device__ __forceinline__ bool GoesLeft(TIn x, TThr threshold, uint32_t meta, bool fast_nan) {
+  if (fast_nan) {
+    // MissingType::NaN with non-NaN threshold: IEEE unordered/ordered compare handles NaN in one instruction
+    return (meta & kSlotDefaultLeft) ? !(x > threshold) : (x <= threshold);
+  }
+  const int missing = static_cast<int>((meta >> kSlotMissingShift) & 3u);
+  if (isnan(x)) {
+    if (missing == kMissingNaN || missing == kMissingZero) {
+      return (meta & kSlotDefaultLeft) != 0;
+    }
+    x = TIn(0);
+  } else if (missing == kMissingZero && x == TIn(0)) {
+    return (meta & kSlotDefaultLeft) != 0;
+  }
+  return x <= threshold;
+}
+
+// Tree::CategoricalDecision as a direction
+template <typename TThr>
+__device__ __forceinline__ bool CategoryGoesLeft(uint32_t range, double v, const DeviceForestView<TThr>& forest) {
+  if (!(v >= -2147483648.0 && v <= 2147483647.0)) {
+    return false;
+  }
+  const int iv = static_cast<int>(v);
+  if (iv < 0) {
+    return false;
+  }
+  const int64_t word_begin = forest.cat_range[2 * static_cast<int64_t>(range)];
+  const int64_t word_count = forest.cat_range[2 * static_cast<int64_t>(range) + 1];
+  const int64_t word = iv / 32;
+  return word < word_count && ((forest.cat_words[word_begin + word] >> (iv % 32)) & 1u);
+}
+
+// one level from slot `pos` (an internal node): returns the child's slot; *leaf tells whether that child is a leaf
+template <typename TIn, typename TThr, bool HAS_CAT, typename Row>
+__device__ __forceinline__ uint32_t SlotStep(const DeviceForestView<TThr>& forest, const Row& row, uint32_t pos,
+                                             bool* leaf) {
+  const CompactSlot<TThr> s = LoadSlot(forest.slots, pos);
+  const uint32_t meta = s.meta;
+  const uint32_t low = meta & kSlotLowMask;
+  const TIn x = row(low & forest.feature_mask);
+  bool left;
+  if constexpr (HAS_CAT) {
+    if (meta & kSlotCategorical) {
+      left = CategoryGoesLeft(SlotRange(s), static_cast<double>(x), forest);
+    } else {
+      left = GoesLeft<TIn, TThr>(x, SlotThreshold(s), meta, forest.fast_nan_missing);
+    }
+  } else {
+    left = GoesLeft<TIn, TThr>(x, SlotThreshold(s), meta, forest.fast_nan_missing);
+  }
+  *leaf = (meta & (left ? kSlotLeftLeaf : kSlotRightLeaf)) != 0;
+  return pos + (low >> forest.feature_bits) + (left ? 0u : 1u);
 }
 
 // adds element `index` (0-based, in order) to a binary-counter stack of aligned subtree sums (entry l at stack[l*stride])

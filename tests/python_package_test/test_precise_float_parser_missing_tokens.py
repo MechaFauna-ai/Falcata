@@ -1,6 +1,6 @@
 """precise_float_parser=true reads missing values and spacing like the default text parser.
 
-The precise parser handed every token to fast_double_parser and then strtod, and failed when neither took it. An
+The precise parser handed every token to its number reader and then strtod, and failed when neither took it. An
 empty field (the usual way to write a missing value in CSV), NA or null failed with "no conversion to double", and
 a space between a value and the delimiter failed with "Input format error". The default parser reads all of these
 (the missing ones as NaN), so a file that loaded by default could not be loaded with the precise parser.

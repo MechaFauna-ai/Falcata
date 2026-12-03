@@ -48,7 +48,7 @@ jobs:
             method: with-sanitizers
             container: 'ubuntu:22.04'
             os-display-name: 'ubuntu22.04'
-          - os: macos-15-intel
+          - os: macos-26-intel
             task: cpp-tests
             compiler: clang
             method: with-sanitizers
@@ -72,7 +72,7 @@ jobs:
             os-display-name: 'ubuntu22.04'
             python_version: '3.14'
             setup-conda: 'true'
-          - os: macos-15-intel
+          - os: macos-26-intel
             task: if-else
             compiler: clang
             python_version: '3.10'

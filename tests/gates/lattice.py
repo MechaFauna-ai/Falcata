@@ -1295,8 +1295,8 @@ def build_cells():
             rounds=rounds,
             equal_to=base,
         )
-    # bagging_fused_scan: small and large bags, a bag reused for three rounds, and bigrow's 1.6M training rows: 1563
-    # blocks of 1024, more than one block of the base kernel's scan, so its carry runs across passes
+    # bagging_fused_scan: small and large bags, a bag reused for three rounds, and bigrow's 1.6M training rows
+    # (1563 tiles of 1024, exercising partial tile and non-multiple-of-4 tile count in the int4 base scan)
     for name, bag_params in [
         ("quant-bagged", bag),
         ("quant-bag05", {"bagging_fraction": 0.05, "bagging_freq": 1}),

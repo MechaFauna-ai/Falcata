@@ -8,8 +8,7 @@
 
 namespace Falcata {
 
-template void CUDAHistogramConstructor::LaunchConstructHistogramBatchedQuantInner0<DP_SHARED_HIST_SIZE, uint8_t>(const CUDAHybridPairDescriptor*, const int, const data_size_t, const data_size_t*);
-template void CUDAHistogramConstructor::LaunchConstructHistogramBatchedQuantInner0<SP_SHARED_HIST_SIZE, uint8_t>(const CUDAHybridPairDescriptor*, const int, const data_size_t, const data_size_t*);
+template void CUDAHistogramConstructor::LaunchConstructHistogramBatchedQuantInner0<uint8_t>(const CUDAHybridPairDescriptor*, const int, const data_size_t, const data_size_t*);
 
 template bool TryEnsureQuantDenseDynSharedMemoryForBin<uint8_t>(size_t);
 

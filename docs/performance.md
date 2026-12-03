@@ -1405,11 +1405,14 @@ Each of these rules was measured on the matrix shapes below against the alternat
 Measured and dropped: tasks over the real groups only (padding groups without a task), and refilling a finished walk's
 slot with the next tree of its task (both slower on the matrix).
 
-**The deterministic mode's kernel** (`kTileWs`). It stages 8 rows (4 for small batches) in shared memory; warp 0 keeps
-their running sums, lane r adding row r's leaf values in tree order, while seven warps walk the next tile of 64 trees
-for every (row, tree) pair, two walks in flight per thread; the tiles' leaf values are double-buffered, so the chains
-run beside the walks. Wide rows (2,000+ columns) stage as many rows as fit in 48 KiB when the walks read more features
-than the staging copies (1.4-2.4x on those rows over 8 rows read from global memory).
+**The deterministic mode's kernel** (`kTileWs`). It walks the same breadth-first `CompactSlot` layout and
+`fast_nan_missing` compare as the pairwise mode (falling back to `PackedNode` when linear leaves or layout limits
+require it) and stages 8 rows (4 for small batches) in shared memory over `max(num_col, num_feature)` columns so reads
+need no bounds check; warp 0 keeps their running sums, lane r adding row r's leaf values in tree order, while seven
+warps walk the next tile of 56 trees (112 for 4-row tiles with at least 224 trees, matching one full 224×2 worker pass
+without a sparse tail) for every (row, tree) pair, two walks in flight per thread; the tiles' leaf values are
+double-buffered, so the chains run beside the walks. Wide rows (2,000+ columns) stage as many rows as fit in 48 KiB
+when the walks read more features than the staging copies (1.4-2.4x on those rows over 8 rows read from global memory).
 
 **The deterministic kernel's speed rounds** (RTX 5090 on a rented box: driver 595.91.07, AMD Ryzen 9 9950X, 16 threads
 for the CPU predictor; device input, rows per second; every variant exact against the CPU predictor):
@@ -2194,22 +2197,27 @@ the plain tiled fill, as without the key, and pays no discarded histogram (`FALC
 the code view: plain tiled fill"). Same rows, same integer sums per histogram: md5-identical (the lattice's bagged
 cells, and key on/off on every shape below).
 
-**The out-of-bag pass (`oob_node_table`).** `GBDT::UpdateScore` scores the out-of-bag rows by walking the tree, after
-`ToHost` has freed the tree's device arrays; the walk re-uploaded the five structure arrays (five allocations,
-five synchronous copies, five frees: 3-4 us of host gap each) and chased split feature -> column -> per-feature tables
-per level. The key packs each node's routing values (column, bin range and offset, most-frequent bin, missing bin,
-threshold, children, default direction) on the host into one 48-byte record, uploads the table with one copy into a
-buffer the dataset keeps, and reads one record per level (28 registers instead of 48, so twice the resident threads
-of the 1024-thread blocks). Scalar-leaf trees without categorical splits, on the per-column view and the packed view.
+**The validation and out-of-bag pass (`oob_node_table`).** `GBDT::UpdateScore` scores validation sets and out-of-bag
+rows by walking the tree after `ToHost` has freed the tree's device structure arrays; the legacy path re-uploaded
+5-7 structure and categorical arrays (allocations, synchronous copies, stream sync, and frees per tree per dataset)
+and chased split feature -> column -> per-feature tables per level. The key pre-resolves each internal node's device
+column pointer, bit width/stride/shift, bin range and offset, most-frequent bin, missing bin or categorical bitset
+(inlined inside the 48-byte record for <=64 inner bins, packed contiguously after the node table for >64 inner bins),
+threshold, and children directly into a persistent 4-slot pinned host staging ring owned by `CUDAColumnData`, uploads
+them with one async H2D copy into reusable device scratch, and traverses in 256-thread blocks without per-level column
+pointer chasing or `EnsurePackedViewOnDevice()` uploads. Covers numerical, categorical, scalar-leaf, and vector-leaf
+trees on both the per-column view and the packed per-tree OOB view.
 
 **The bagging sample (`bagging_fused_scan`).** The device bag (`cuda_bagging.cu`) was a flag pass, a three-kernel
 global prefix sum over the flags and a scatter (~60 us per round at 4M rows, five launches and ~32 bytes of traffic
-per row). With the key it is three kernels and no flag array: per-block kept counts (`__syncthreads_count`), one
-block's scan of the block counts (which also holds the bag count the host reads), and a scatter that recomputes each
-row's Philox draw (a pure function of seed, iteration and row) and ranks it in its block by warp ballots: ~38 us at
-4M rows. The same draws and the same [in-bag ascending | out-of-bag from the tail] layout. CUDA builds only (32-lane
-ballots); ROCm keeps the global scan. higgs, bagging 0.5, 63 leaves depth 6 (3 pairs): 1.148 -> 1.125 ms per round
-(1.020, spread 0.002); at 1023 leaves (2 pairs): 2.061 -> 2.045 (1.008).
+per row). With the key it is three kernels and no 4-byte/row flag array: each 512-thread block (2 rows/thread =
+1024-row tile) draws Philox4x32-10 once, packs its 32 warp ballots into an L2-resident 1-bit/row `uint32_t` bitmask
+(125 KB/M rows) and writes its tile kept count; one block scans the tile counts in 4096-block vectorized `int4` passes
+(also writing the total bag count directly to mapped pinned host memory when available); and each block reads its 32
+masks from L2 in one coalesced 128-byte load, scans warp counts in warp 0 via `__shfl_up_sync`, and scatters every row
+without a second Philox pass. The same draws and the same [in-bag ascending | out-of-bag from the tail] layout. CUDA
+builds only (32-lane ballots); ROCm keeps the global scan. higgs, bagging 0.5, 63 leaves depth 6 (3 pairs): 1.148 ->
+1.125 ms per round (1.020, spread 0.002); at 1023 leaves (2 pairs): 2.061 -> 2.045 (1.008).
 
 Same-binary A/B, key off vs on (steady ms per round, median of rounds 150..300 (400 for higgs), tuner on, one
 `$HOME` per run, 2 interleaved pairs; md5-identical in every pair):
@@ -2485,13 +2493,14 @@ launch, 10 per round).
 
 **`dense_wide_hist`** (default on): under quantized training, on dense row data whose widest column has more than 16
 bins (not 4-bit packable), when the standard division gives more than one partition, the columns are divided again
-against a 2x table (12288 bins; 48 KB static shared, the portable static limit) with at most 504 columns per partition
-(see below for the row-lane rule) (one column per construct thread); if that gives fewer partitions it is kept and
-`CUDARowData::quant_hist_slots()` reports 2 x `shared_hist_size()`; otherwise the standard division and table. Every
-quantized dense launch (the per-leaf and the batched kernels, row data and compact view, raw 8-bit and the 4-bit codecs,
-the small-leaf kernels are table-free) is instantiated for `quant_hist_slots()` through one generic lambda per launch
-site (one body, two instantiations: 56 registers, no spills, 49 KB vs 25 KB static shared; 504-thread blocks stay at 2
-per SM on a 128 KB SM). The non-quantized branches CHECK the table is not wide (the gate requires quantized training).
+against a 2x table (12288 bins; 48 KB dynamic shared, the portable default limit requiring no opt-in attribute) with at
+most 504 columns per partition (see below for the row-lane rule) (one column per construct thread); if that gives fewer
+partitions it is kept and `CUDARowData::quant_hist_slots()` reports 2 x `shared_hist_size()`; otherwise the standard
+division and table. Every quantized dense launch (the per-leaf and the batched kernels, row data and compact view, raw
+8-bit and the 4-bit codecs; the small-leaf kernels are table-free) passes `(quant_hist_slots() / 2) * sizeof(int32_t)`
+dynamic shared memory bytes at launch (one instantiation per codec/bin-type: 56 registers, no spills; 504-thread blocks
+stay at 2 per SM on a 128 KB SM). The non-quantized branches CHECK the table is not wide (the gate requires quantized
+training).
 (The search build also made the since-removed construct JIT decline a wide table; that code went with #110.) The
 histogram's global layout (`column_hist_offsets_full`), the bins and the wrapping integer sums are unchanged:
 bit-identical.

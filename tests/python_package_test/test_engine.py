@@ -601,9 +601,9 @@ def test_cat_random_search_cuda(n_cat, quantized):
 
 @pytest.mark.skipif(getenv("TASK", "") != "cuda", reason="CUDA-only regression test")
 def test_rank_xendcg_cuda_singleton_query_does_not_clobber_next_query(rng):
-    # The CUDA rank_xendcg kernels assign NUM_QUERY_PER_BLOCK (10) queries to
-    # each block. A singleton query must zero only its own item; the first item
-    # of the following query (owned by another block) must keep its gradient.
+    # Each CUDA rank_xendcg block processes one query. A singleton query must
+    # zero only its own item; the first item of the following query (owned by
+    # another block) must keep its gradient.
     groups = []
     for _ in range(50):
         groups += [64] * 9 + [1]
