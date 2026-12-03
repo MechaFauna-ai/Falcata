@@ -22,6 +22,7 @@
 #include "cuda_data_partition.hpp"
 #include "cuda_best_split_finder.hpp"
 #include "cuda_device_levels.hpp"
+#include "cuda_linear_gram_ozaki2.hpp"
 
 #include "cuda_gradient_discretizer.hpp"
 #include "../serial_tree_learner.h"
@@ -1290,6 +1291,10 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
   mutable CUDAVector<data_size_t> cuda_refit_linear_indices_;
   // per inner feature whether its raw values hold a NaN, as the CPU LinearTreeLearner's contains_nan_
   std::vector<int8_t> linear_contains_nan_;
+  // per numeric column (cuda_raw_data_ slot) whether its raw values hold a NaN
+  std::vector<int8_t> linear_col_contains_nan_;
+  // grow-only scratch for Ozaki II INT8 Tensor Core wide-leaf Gram computation (allocated lazily)
+  mutable std::unique_ptr<CUDALinearGramOzaki2Workspace> cuda_linear_ozaki2_ws_;
   // device copies of the fitted per-leaf linear model, used by the score kernel.
   // Rebuilt from the (post-shrinkage) tree at score time, so mutable/const-built.
   mutable CUDAVector<double> cuda_linear_leaf_const_;
@@ -1299,6 +1304,7 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
   mutable CUDAVector<int> cuda_linear_leaf_num_coeff_;
   mutable CUDAVector<double> cuda_linear_leaf_output_;
   mutable bool last_tree_is_linear_ = false;
+  bool partition_pack_gh_diag_logged_ = false;
 };
 
 }  // namespace Falcata

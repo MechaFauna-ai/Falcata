@@ -2499,6 +2499,8 @@ __device__ __forceinline__ void ConstructDiscretizedHistogramDenseDirectInner(
     static_cast<size_t>(partition_column_start) * num_data);
   const uint32_t partition_hist_start = column_hist_offsets_full[blockIdx.x];
   const data_size_t* data_indices_ref_this_block = data_indices_ref + block_start;
+  const int32_t* leaf_gh_this_block = smaller_leaf_splits->leaf_gh_in_leaf != nullptr ?
+    smaller_leaf_splits->leaf_gh_in_leaf + block_start : nullptr;
   data_size_t block_num_data = max(0, min(num_data_in_smaller_leaf - block_start, num_data_per_thread * static_cast<data_size_t>(blockDim.y)));
   const data_size_t num_iteration_total = (block_num_data + blockDim.y - 1) / blockDim.y;
   const data_size_t remainder = block_num_data % blockDim.y;
@@ -2523,7 +2525,8 @@ __device__ __forceinline__ void ConstructDiscretizedHistogramDenseDirectInner(
   atomic_add_long_t* hist64 = reinterpret_cast<atomic_add_long_t*>(smaller_leaf_splits->hist_in_leaf);
   for (data_size_t i = 0; i < num_iteration_this; ++i) {
     const data_size_t data_index = data_indices_ref_this_block[inner_data_index];
-    const int32_t grad_and_hess = cuda_gradients_and_hessians[data_index];
+    const int32_t grad_and_hess = leaf_gh_this_block != nullptr ?
+      __ldg(leaf_gh_this_block + inner_data_index) : cuda_gradients_and_hessians[data_index];
     const BIN_TYPE* row_base = data_ptr + static_cast<size_t>(data_index) * row_stride;
     const int64_t gh64 = (static_cast<int64_t>(static_cast<int16_t>(grad_and_hess >> 16)) << 32) |
         (static_cast<int64_t>(grad_and_hess & 0x0000ffff));
@@ -2549,13 +2552,19 @@ __device__ __forceinline__ void ConstructDiscretizedHistogramDenseDirectInner(
 
 template <int N, bool PREFETCH, class PACK, typename BIN_TYPE>
 __device__ __forceinline__ void ConstructRowBatch(
-    const data_size_t (&idx)[N], const int32_t* cuda_gradients_and_hessians, const BIN_TYPE* data_ptr,
-    const int row_stride, const typename PACK::Cursor& pack_cursor, int32_t* shared_hist_ptr,
+    const data_size_t (&idx)[N], const int32_t* cuda_gradients_and_hessians,
+    const int32_t* leaf_gh_cur, const data_size_t gh_step,
+    const BIN_TYPE* data_ptr, const int row_stride, const typename PACK::Cursor& pack_cursor, int32_t* shared_hist_ptr,
     const data_size_t* next_src = nullptr, const data_size_t next_step = 0, data_size_t* next_idx = nullptr) {
   int32_t g[N];
   uint32_t bins[N];
+  if (leaf_gh_cur != nullptr) {
 #pragma unroll
-  for (int j = 0; j < N; ++j) g[j] = __ldg(cuda_gradients_and_hessians + idx[j]);
+    for (int j = 0; j < N; ++j) g[j] = __ldg(leaf_gh_cur + j * gh_step);
+  } else {
+#pragma unroll
+    for (int j = 0; j < N; ++j) g[j] = __ldg(cuda_gradients_and_hessians + idx[j]);
+  }
   if (PREFETCH) {
 #pragma unroll
     for (int j = 0; j < N; ++j) next_idx[j] = __ldg(next_src + j * next_step);
@@ -2568,14 +2577,17 @@ __device__ __forceinline__ void ConstructRowBatch(
 
 template <int N, bool PREFETCH, class PACK, typename BIN_TYPE>
 __device__ __forceinline__ void ConstructRowBatch2(
-    const data_size_t (&idx)[N], const int32_t* cuda_gradients_and_hessians, const BIN_TYPE* data_ptr,
+    const data_size_t (&idx)[N], const int32_t* gh_base, const bool packed_gh, const data_size_t gh_pos,
+    const data_size_t gh_step, const BIN_TYPE* data_ptr,
     const int row_stride, const typename PACK::Cursor& pack_cursor, const typename PACK::Cursor& pack_cursor2,
     int32_t* shared_hist_ptr, int32_t* shared_hist_ptr2,
     const data_size_t* next_src = nullptr, const data_size_t next_step = 0, data_size_t* next_idx = nullptr) {
+  // one gradient pointer with a selected offset, as ConstructPairRowBatch: gh_base is the gradient buffer read at the
+  // row indices, or (cuda_plan key partition_pack_gh, packed_gh) the leaf's gradients in partition order
   int32_t g[N];
   uint32_t b1[N], b2[N];
 #pragma unroll
-  for (int j = 0; j < N; ++j) g[j] = __ldg(cuda_gradients_and_hessians + idx[j]);
+  for (int j = 0; j < N; ++j) g[j] = __ldg(gh_base + (packed_gh ? gh_pos + j * gh_step : idx[j]));
   if (PREFETCH) {
 #pragma unroll
     for (int j = 0; j < N; ++j) next_idx[j] = __ldg(next_src + j * next_step);
@@ -2646,6 +2658,8 @@ __device__ __forceinline__ void ConstructDiscretizedHistogramDenseInner(
   __syncthreads();
   const unsigned int threadIdx_y = threadIdx.y;
   const data_size_t* data_indices_ref_this_block = data_indices_ref + block_start;
+  const int32_t* leaf_gh_this_block = smaller_leaf_splits->leaf_gh_in_leaf != nullptr ?
+    smaller_leaf_splits->leaf_gh_in_leaf + block_start : nullptr;
   data_size_t block_num_data = max(0, min(num_data_in_smaller_leaf - block_start, num_data_per_thread * static_cast<data_size_t>(blockDim.y)));
   const data_size_t num_iteration_total = (block_num_data + blockDim.y - 1) / blockDim.y;
   const data_size_t remainder = block_num_data % blockDim.y;
@@ -2680,9 +2694,10 @@ __device__ __forceinline__ void ConstructDiscretizedHistogramDenseInner(
           // without a next batch, re-read the current (valid) positions; the values go unused
           const bool has_next = i + 16 <= num_iteration_this;
           const data_size_t* next_src = data_indices_ref_this_block + inner_data_index + (has_next ? 8 * by : 0);
+          const int32_t* leaf_gh_cur = leaf_gh_this_block != nullptr ? leaf_gh_this_block + inner_data_index : nullptr;
           data_size_t next_idx[8];
-          ConstructRowBatch<8, true, PACK>(idx, cuda_gradients_and_hessians, data_ptr, row_stride, pack_cursor,
-                                           shared_hist_ptr, next_src, has_next ? by : 0, next_idx);
+          ConstructRowBatch<8, true, PACK>(idx, cuda_gradients_and_hessians, leaf_gh_cur, by, data_ptr, row_stride,
+                                           pack_cursor, shared_hist_ptr, next_src, has_next ? by : 0, next_idx);
 #pragma unroll
           for (int j = 0; j < 8; ++j) idx[j] = next_idx[j];
           inner_data_index += 8 * by;
@@ -2692,15 +2707,17 @@ __device__ __forceinline__ void ConstructDiscretizedHistogramDenseInner(
         data_size_t idx[4];
 #pragma unroll
         for (int j = 0; j < 4; ++j) idx[j] = __ldg(data_indices_ref_this_block + inner_data_index + j * by);
-        ConstructRowBatch<4, false, PACK>(idx, cuda_gradients_and_hessians, data_ptr, row_stride, pack_cursor,
-                                   shared_hist_ptr);
+        const int32_t* leaf_gh_cur = leaf_gh_this_block != nullptr ? leaf_gh_this_block + inner_data_index : nullptr;
+        ConstructRowBatch<4, false, PACK>(idx, cuda_gradients_and_hessians, leaf_gh_cur, by, data_ptr, row_stride,
+                                          pack_cursor, shared_hist_ptr);
         inner_data_index += 4 * by;
         i += 4;
       }
       for (; i < num_iteration_this; ++i) {
         const data_size_t idx[1] = {data_indices_ref_this_block[inner_data_index]};
-        ConstructRowBatch<1, false, PACK>(idx, cuda_gradients_and_hessians, data_ptr, row_stride, pack_cursor,
-                                   shared_hist_ptr);
+        const int32_t* leaf_gh_cur = leaf_gh_this_block != nullptr ? leaf_gh_this_block + inner_data_index : nullptr;
+        ConstructRowBatch<1, false, PACK>(idx, cuda_gradients_and_hessians, leaf_gh_cur, by, data_ptr, row_stride,
+                                          pack_cursor, shared_hist_ptr);
         inner_data_index += by;
       }
     }
@@ -2719,6 +2736,8 @@ __device__ __forceinline__ void ConstructDiscretizedHistogramDenseInner(
       // Gating on is_feature_used_bytree == nullptr avoids intra-warp divergence when feature_fraction < 1
       // mixes use1&&use2 and single-column threads inside the same warp.
       const data_size_t by = static_cast<data_size_t>(blockDim.y);
+      const bool packed_gh = leaf_gh_this_block != nullptr;
+      const int32_t* const gh_base = packed_gh ? leaf_gh_this_block : cuda_gradients_and_hessians;
       data_size_t i = 0;
       if (i + 4 <= num_iteration_this) {
         data_size_t idx[4];
@@ -2728,8 +2747,8 @@ __device__ __forceinline__ void ConstructDiscretizedHistogramDenseInner(
           const bool has_next = i + 8 <= num_iteration_this;
           const data_size_t* next_src = data_indices_ref_this_block + inner_data_index + (has_next ? 4 * by : 0);
           data_size_t next_idx[4];
-          ConstructRowBatch2<4, true, PACK>(idx, cuda_gradients_and_hessians, data_ptr, row_stride, pack_cursor,
-                                            pack_cursor2, shared_hist_ptr, shared_hist_ptr2,
+          ConstructRowBatch2<4, true, PACK>(idx, gh_base, packed_gh, inner_data_index, by, data_ptr, row_stride,
+                                            pack_cursor, pack_cursor2, shared_hist_ptr, shared_hist_ptr2,
                                             next_src, has_next ? by : 0, next_idx);
 #pragma unroll
           for (int j = 0; j < 4; ++j) idx[j] = next_idx[j];
@@ -2738,14 +2757,15 @@ __device__ __forceinline__ void ConstructDiscretizedHistogramDenseInner(
       }
       for (; i < num_iteration_this; ++i) {
         const data_size_t idx[1] = {__ldg(data_indices_ref_this_block + inner_data_index)};
-        ConstructRowBatch2<1, false, PACK>(idx, cuda_gradients_and_hessians, data_ptr, row_stride, pack_cursor,
-                                           pack_cursor2, shared_hist_ptr, shared_hist_ptr2);
+        ConstructRowBatch2<1, false, PACK>(idx, gh_base, packed_gh, inner_data_index, by, data_ptr, row_stride,
+                                           pack_cursor, pack_cursor2, shared_hist_ptr, shared_hist_ptr2);
         inner_data_index += by;
       }
     } else {
       for (data_size_t i = 0; i < num_iteration_this; ++i) {
         const data_size_t data_index = data_indices_ref_this_block[inner_data_index];
-        const int32_t grad_and_hess = cuda_gradients_and_hessians[data_index];
+        const int32_t grad_and_hess = leaf_gh_this_block != nullptr ?
+          __ldg(leaf_gh_this_block + inner_data_index) : cuda_gradients_and_hessians[data_index];
         const BIN_TYPE* row_base = data_ptr + static_cast<size_t>(data_index) * row_stride;
         if (use1) {
           const uint32_t bin = PACK::ExtractAt(row_base, pack_cursor);
@@ -3451,6 +3471,274 @@ __global__ void CUDAConstructDiscretizedHistogramSparseKernel(
         atomicAdd(feature_histogram_ptr + i, (atomic_add_long_t)(packed_grad_hess_int64));
       }
     }
+  }
+}
+
+template <typename BIN_TYPE, typename DATA_PTR_TYPE, bool USE_16BIT_HIST>
+__device__ __forceinline__ void ConstructDiscretizedHistogramSparseInner(
+  const CUDALeafSplitsStruct* smaller_leaf_splits,
+  int32_t* shared_hist_packed,
+  const int32_t* cuda_gradients_and_hessians,
+  const BIN_TYPE* data,
+  const DATA_PTR_TYPE* row_ptr,
+  const DATA_PTR_TYPE* partition_ptr,
+  const uint32_t* column_hist_offsets_full,
+  const data_size_t num_data,
+  const int dim_y,
+  const uint8_t* bin_used,
+  const data_size_t min_rows_per_thread,
+  const int block_y) {
+  const data_size_t num_data_in_smaller_leaf = smaller_leaf_splits->num_data_in_leaf;
+  const data_size_t num_data_per_thread = max((num_data_in_smaller_leaf + dim_y - 1) / dim_y, min_rows_per_thread);
+  const size_t block_start_wide = (static_cast<size_t>(block_y) * blockDim.y) * static_cast<size_t>(num_data_per_thread);
+  if (block_start_wide >= static_cast<size_t>(num_data_in_smaller_leaf)) {
+    return;
+  }
+  const data_size_t block_start = static_cast<data_size_t>(block_start_wide);
+  const data_size_t* data_indices_ref = smaller_leaf_splits->data_indices_in_leaf;
+  const DATA_PTR_TYPE* block_row_ptr = row_ptr + static_cast<size_t>(blockIdx.x) * static_cast<size_t>(num_data + 1);
+  const BIN_TYPE* data_ptr = data + static_cast<size_t>(partition_ptr[blockIdx.x]);
+  const uint32_t partition_hist_start = column_hist_offsets_full[blockIdx.x];
+  const uint32_t partition_hist_end = column_hist_offsets_full[blockIdx.x + 1];
+  const uint32_t num_items_in_partition = partition_hist_end - partition_hist_start;
+  const data_size_t* data_indices_ref_this_block = data_indices_ref + block_start;
+  const data_size_t block_num_data = max(
+    0, min(num_data_in_smaller_leaf - block_start, num_data_per_thread * static_cast<data_size_t>(blockDim.y)));
+  const data_size_t num_iteration_total = (block_num_data + blockDim.y - 1) / blockDim.y;
+  const data_size_t remainder = block_num_data % blockDim.y;
+  const data_size_t num_iteration_this =
+    remainder == 0 ? num_iteration_total : num_iteration_total - static_cast<data_size_t>(threadIdx.y >= remainder);
+  data_size_t inner_data_index = static_cast<data_size_t>(threadIdx.y);
+  const data_size_t by = static_cast<data_size_t>(blockDim.y);
+
+  // Small sparse blocks skip zeroing and scanning a wide shared histogram table and accumulate
+  // directly into global leaf histograms with device-scope integer atomics (bit-identical).
+  if (block_num_data <= 64 && num_items_in_partition >= 512) {
+    if (USE_16BIT_HIST) {
+      int32_t* feature_histogram_ptr =
+        reinterpret_cast<int32_t*>(smaller_leaf_splits->hist_in_leaf) + partition_hist_start;
+      for (data_size_t i = 0; i < num_iteration_this; ++i) {
+        const data_size_t data_index = __ldg(data_indices_ref_this_block + inner_data_index);
+        const DATA_PTR_TYPE row_start = __ldg(block_row_ptr + data_index);
+        const DATA_PTR_TYPE row_end = __ldg(block_row_ptr + data_index + 1);
+        const size_t row_size = static_cast<size_t>(row_end - row_start);
+        if (static_cast<size_t>(threadIdx.x) < row_size) {
+          const int32_t grad_and_hess = __ldg(cuda_gradients_and_hessians + data_index);
+          const size_t base = static_cast<size_t>(row_start);
+          for (size_t e = static_cast<size_t>(threadIdx.x); e < row_size; e += static_cast<size_t>(blockDim.x)) {
+            const uint32_t bin = static_cast<uint32_t>(__ldg(data_ptr + base + e));
+            if (bin_used == nullptr || __ldg(bin_used + partition_hist_start + bin)) {
+              atomicAdd(feature_histogram_ptr + bin, grad_and_hess);
+            }
+          }
+        }
+        inner_data_index += by;
+      }
+    } else {
+      atomic_add_long_t* feature_histogram_ptr =
+        reinterpret_cast<atomic_add_long_t*>(smaller_leaf_splits->hist_in_leaf) + partition_hist_start;
+      for (data_size_t i = 0; i < num_iteration_this; ++i) {
+        const data_size_t data_index = __ldg(data_indices_ref_this_block + inner_data_index);
+        const DATA_PTR_TYPE row_start = __ldg(block_row_ptr + data_index);
+        const DATA_PTR_TYPE row_end = __ldg(block_row_ptr + data_index + 1);
+        const size_t row_size = static_cast<size_t>(row_end - row_start);
+        if (static_cast<size_t>(threadIdx.x) < row_size) {
+          const int32_t grad_and_hess = __ldg(cuda_gradients_and_hessians + data_index);
+          const int64_t gh64 =
+            (static_cast<int64_t>(static_cast<int16_t>(grad_and_hess >> 16)) << 32) |
+            (static_cast<int64_t>(grad_and_hess & 0x0000ffff));
+          const size_t base = static_cast<size_t>(row_start);
+          for (size_t e = static_cast<size_t>(threadIdx.x); e < row_size; e += static_cast<size_t>(blockDim.x)) {
+            const uint32_t bin = static_cast<uint32_t>(__ldg(data_ptr + base + e));
+            if (bin_used == nullptr || __ldg(bin_used + partition_hist_start + bin)) {
+              atomicAdd(feature_histogram_ptr + bin, static_cast<atomic_add_long_t>(gh64));
+            }
+          }
+        }
+        inner_data_index += by;
+      }
+    }
+    return;
+  }
+
+  const unsigned int num_threads_per_block = blockDim.x * blockDim.y;
+  const unsigned int thread_idx = threadIdx.x + threadIdx.y * blockDim.x;
+  for (unsigned int i = thread_idx; i < num_items_in_partition; i += num_threads_per_block) {
+    shared_hist_packed[i] = 0;
+  }
+  __syncthreads();
+
+  // Issue index and CSR row_ptr loads for 4 rows in flight to overlap the dependent
+  // index -> row_ptr -> bin latency chain on sparse gathers.
+  constexpr int kSparseBatch = 4;
+  data_size_t i = 0;
+  for (; i + kSparseBatch <= num_iteration_this; i += kSparseBatch) {
+    data_size_t idx[kSparseBatch];
+    DATA_PTR_TYPE r_start[kSparseBatch];
+    DATA_PTR_TYPE r_end[kSparseBatch];
+#pragma unroll
+    for (int j = 0; j < kSparseBatch; ++j) {
+      idx[j] = __ldg(data_indices_ref_this_block + inner_data_index + j * by);
+    }
+#pragma unroll
+    for (int j = 0; j < kSparseBatch; ++j) {
+      r_start[j] = __ldg(block_row_ptr + idx[j]);
+      r_end[j] = __ldg(block_row_ptr + idx[j] + 1);
+    }
+#pragma unroll
+    for (int j = 0; j < kSparseBatch; ++j) {
+      const size_t row_size = static_cast<size_t>(r_end[j] - r_start[j]);
+      if (static_cast<size_t>(threadIdx.x) < row_size) {
+        const int32_t grad_and_hess = __ldg(cuda_gradients_and_hessians + idx[j]);
+        const size_t base = static_cast<size_t>(r_start[j]);
+        for (size_t e = static_cast<size_t>(threadIdx.x); e < row_size; e += static_cast<size_t>(blockDim.x)) {
+          const uint32_t bin = static_cast<uint32_t>(__ldg(data_ptr + base + e));
+          atomicAdd_block(shared_hist_packed + bin, grad_and_hess);
+        }
+      }
+    }
+    inner_data_index += kSparseBatch * by;
+  }
+  for (; i < num_iteration_this; ++i) {
+    const data_size_t data_index = __ldg(data_indices_ref_this_block + inner_data_index);
+    const DATA_PTR_TYPE row_start = __ldg(block_row_ptr + data_index);
+    const DATA_PTR_TYPE row_end = __ldg(block_row_ptr + data_index + 1);
+    const size_t row_size = static_cast<size_t>(row_end - row_start);
+    if (static_cast<size_t>(threadIdx.x) < row_size) {
+      const int32_t grad_and_hess = __ldg(cuda_gradients_and_hessians + data_index);
+      const size_t base = static_cast<size_t>(row_start);
+      for (size_t e = static_cast<size_t>(threadIdx.x); e < row_size; e += static_cast<size_t>(blockDim.x)) {
+        const uint32_t bin = static_cast<uint32_t>(__ldg(data_ptr + base + e));
+        atomicAdd_block(shared_hist_packed + bin, grad_and_hess);
+      }
+    }
+    inner_data_index += by;
+  }
+  __syncthreads();
+
+  if (USE_16BIT_HIST) {
+    int32_t* feature_histogram_ptr =
+      reinterpret_cast<int32_t*>(smaller_leaf_splits->hist_in_leaf) + partition_hist_start;
+    for (unsigned int b = thread_idx; b < num_items_in_partition; b += num_threads_per_block) {
+      if (bin_used != nullptr && !bin_used[partition_hist_start + b]) {
+        continue;
+      }
+      const int32_t packed_grad_hess = shared_hist_packed[b];
+      if (packed_grad_hess == 0) {
+        continue;
+      }
+      atomicAdd(feature_histogram_ptr + b, packed_grad_hess);
+    }
+  } else {
+    atomic_add_long_t* feature_histogram_ptr =
+      reinterpret_cast<atomic_add_long_t*>(smaller_leaf_splits->hist_in_leaf) + partition_hist_start;
+    for (unsigned int b = thread_idx; b < num_items_in_partition; b += num_threads_per_block) {
+      if (bin_used != nullptr && !bin_used[partition_hist_start + b]) {
+        continue;
+      }
+      const int32_t packed_grad_hess = shared_hist_packed[b];
+      if (packed_grad_hess == 0) {
+        continue;
+      }
+      const int64_t packed_grad_hess_int64 =
+        (static_cast<int64_t>(static_cast<int16_t>(packed_grad_hess >> 16)) << 32) |
+        (static_cast<int64_t>(packed_grad_hess & 0x0000ffff));
+      atomicAdd(feature_histogram_ptr + b, static_cast<atomic_add_long_t>(packed_grad_hess_int64));
+    }
+  }
+}
+
+template <typename BIN_TYPE, typename DATA_PTR_TYPE, bool DL = false>
+__global__ void CUDAConstructDiscretizedHistogramSparseBatchedKernel(
+  const CUDAHybridPairDescriptor* pair_descs,
+  const int32_t* cuda_gradients_and_hessians,
+  const BIN_TYPE* data,
+  const DATA_PTR_TYPE* row_ptr,
+  const DATA_PTR_TYPE* partition_ptr,
+  const uint32_t* column_hist_offsets_full,
+  const data_size_t num_data,
+  const uint8_t* bin_used,
+  const data_size_t min_data_in_leaf,
+  const double min_sum_hessian_in_leaf,
+  const data_size_t host_min_rows_per_thread,
+  const DenseBlockPrefix block_prefix,
+  const CUDADeviceLevelState* dls) {
+  PdlLaunchDependents();  // cuda_plan key pdl_level_chain: the next level-chain kernel may get resident
+  // packed grad<<16|hess slots; dynamic shared memory sized at launch ((quant_hist_slots / 2) * 4 B <= 48 KB).
+  extern __shared__ int32_t shared_hist_packed[];
+  if constexpr (DL) {
+    const int total = dls->construct_total_blocks;
+    if (total == 0) {
+      return;
+    }
+    const int dim_y = dls->construct_grid_y * static_cast<int>(blockDim.y);
+    const data_size_t min_rows_per_thread = dls->construct_min_rows;
+    int* claim = gridDim.x <= kDeviceLevelClaimColumns ?
+      const_cast<CUDADeviceLevelState*>(dls)->construct_next_block + blockIdx.x : nullptr;
+    for (int k = 0;; ++k) {
+      if (threadIdx.x == 0 && threadIdx.y == 0) {
+        shared_hist_packed[0] = claim != nullptr ? atomicAdd(claim, 1) :
+          static_cast<int>(blockIdx.y) + k * static_cast<int>(gridDim.y);
+      }
+      __syncthreads();
+      const int vb = shared_hist_packed[0];
+      __syncthreads();
+      if (vb >= total) {
+        break;
+      }
+      const int pair = DeviceLevelBlockPair(dls, vb);
+      const int block_y = vb - dls->construct_block_start[pair];
+      const CUDAHybridPairDescriptor* desc = pair_descs + pair;
+      if (desc->smaller_num_bits <= 16) {
+        ConstructDiscretizedHistogramSparseInner<BIN_TYPE, DATA_PTR_TYPE, true>(
+          desc->smaller_struct, shared_hist_packed, cuda_gradients_and_hessians,
+          data, row_ptr, partition_ptr, column_hist_offsets_full,
+          num_data, dim_y, bin_used, min_rows_per_thread, block_y);
+      } else {
+        ConstructDiscretizedHistogramSparseInner<BIN_TYPE, DATA_PTR_TYPE, false>(
+          desc->smaller_struct, shared_hist_packed, cuda_gradients_and_hessians,
+          data, row_ptr, partition_ptr, column_hist_offsets_full,
+          num_data, dim_y, bin_used, min_rows_per_thread, block_y);
+      }
+      __syncthreads();  // the next mapped block row reuses the shared table
+    }
+    return;
+  }
+  unsigned int pair_index = blockIdx.z;
+  int block_y = static_cast<int>(blockIdx.y);
+  int level_grid_y = static_cast<int>(gridDim.y);
+  if (block_prefix.num_pairs > 0) {
+    BlockPrefixLookup(block_prefix, &pair_index, &block_y);
+    level_grid_y = block_prefix.grid_y;
+  }
+  const CUDAHybridPairDescriptor* desc = pair_descs + pair_index;
+  if (!desc->construct_valid) {
+    return;
+  }
+  // The min_data_in_leaf gate is desc->construct_valid alone: quantized training never takes the speculative
+  // one-sync flow, so the host wrote it from exact counts, GLOBAL under NCCL. The struct's num_data_in_leaf is the
+  // rank-LOCAL count there; gating on it would let one rank skip its partial histogram, and NCCLReduceLevelHistograms
+  // plus the MFB subtraction would then fold that rank's mass into most_freq_bin. The struct hessian sums are global
+  // either way, so the hessian gate (which the root's descriptor defers to the device) stays.
+  const CUDALeafSplitsStruct* smaller_struct = desc->smaller_struct;
+  const double sum_hessians_smaller = smaller_struct->sum_of_hessians;
+  const CUDALeafSplitsStruct* larger_struct = desc->larger_struct;
+  const bool has_larger = larger_struct->leaf_index >= 0;
+  const double sum_hessians_larger = has_larger ? larger_struct->sum_of_hessians : 0.0;
+  if (sum_hessians_smaller <= min_sum_hessian_in_leaf && sum_hessians_larger <= min_sum_hessian_in_leaf) {
+    return;
+  }
+  const int dim_y = level_grid_y * static_cast<int>(blockDim.y);
+  if (desc->smaller_num_bits <= 16) {
+    ConstructDiscretizedHistogramSparseInner<BIN_TYPE, DATA_PTR_TYPE, true>(
+      smaller_struct, shared_hist_packed, cuda_gradients_and_hessians,
+      data, row_ptr, partition_ptr, column_hist_offsets_full,
+      num_data, dim_y, bin_used, host_min_rows_per_thread, block_y);
+  } else {
+    ConstructDiscretizedHistogramSparseInner<BIN_TYPE, DATA_PTR_TYPE, false>(
+      smaller_struct, shared_hist_packed, cuda_gradients_and_hessians,
+      data, row_ptr, partition_ptr, column_hist_offsets_full,
+      num_data, dim_y, bin_used, host_min_rows_per_thread, block_y);
   }
 }
 
@@ -5114,6 +5402,7 @@ void CUDAHistogramConstructor::LaunchConstructHistogramBatchedQuantInner0(
   const int num_pairs,
   const data_size_t max_num_data_in_smaller_leaf,
   const data_size_t* level_smaller_num_data) {
+  // shared-memory path only: dense, or quantized sparse under sparse_batched_level (SupportsBatchedLevel() gates the rest)
   int grid_dim_x = 0;
   int grid_dim_y = 0;
   int block_dim_x = 0;
@@ -5225,6 +5514,49 @@ void CUDAHistogramConstructor::LaunchConstructHistogramBatchedQuantInner0(
   if (dense_chunks.empty()) {
     dense_chunks.push_back(DenseLaunchChunk{grid_dim, 0, DenseBlockPrefix{}});
   }
+    if (cuda_row_data_->is_sparse()) {
+      CHECK(!cuda_row_data_->dense_wide_hist());
+      CHECK_EQ(cuda_row_data_->quant_hist_slots(), cuda_row_data_->shared_hist_size());
+      const size_t quant_smem_bytes =
+        static_cast<size_t>(cuda_row_data_->quant_hist_slots() / 2) * sizeof(int32_t);
+      CHECK_LE(quant_smem_bytes, static_cast<size_t>(48 * 1024));
+      DiagConstructKernel(dense_dls != nullptr ? "sparse_batched (device levels)" : "sparse_batched");
+      const uint8_t* bin_used =
+        any_feature_unused_bytree_ ? cuda_bin_used_bytree_.RawDataReadOnly() : nullptr;
+      auto launch_sparse_ptr = [&](auto ptr_tag) {
+        using PTR_TYPE = decltype(ptr_tag);
+        for (const DenseLaunchChunk& dense_chunk : dense_chunks) {
+          (dense_dls != nullptr ?
+            CUDAConstructDiscretizedHistogramSparseBatchedKernel<BIN_TYPE, PTR_TYPE, true> :
+            CUDAConstructDiscretizedHistogramSparseBatchedKernel<BIN_TYPE, PTR_TYPE, false>)
+            <<<dense_chunk.grid, block_dim, quant_smem_bytes, cuda_stream_>>>(
+            pair_descs + dense_chunk.pair_base,
+            reinterpret_cast<const int32_t*>(cuda_gradients_),
+            RowMajorBin<BIN_TYPE>(),
+            cuda_row_data_->GetRowPtr<PTR_TYPE>(),
+            cuda_row_data_->GetPartitionPtr<PTR_TYPE>(),
+            cuda_row_data_->cuda_partition_hist_offsets(),
+            num_data_,
+            bin_used,
+            static_cast<data_size_t>(min_data_in_leaf_),
+            min_sum_hessian_in_leaf_,
+            dense_min_rows_per_thread,
+            dense_chunk.prefix,
+            dense_dls);
+        }
+      };
+      if (cuda_row_data_->row_ptr_bit_type() == 16) {
+        launch_sparse_ptr(uint16_t{});
+      } else if (cuda_row_data_->row_ptr_bit_type() == 32) {
+        launch_sparse_ptr(uint32_t{});
+      } else if (cuda_row_data_->row_ptr_bit_type() == 64) {
+        launch_sparse_ptr(uint64_t{});
+      } else {
+        Log::Fatal("Unknown row_ptr_bit_type = %d", cuda_row_data_->row_ptr_bit_type());
+      }
+      CUDASUCCESS_OR_FATAL(cudaPeekAtLastError());
+      return;
+    }
     // All-small level fast path: when even the level's LARGEST smaller-leaf is
     // under the small-leaf threshold (deep-tree tail levels), launch the
     // dedicated direct kernel -- no shared zero/sync/merge, and zero register
