@@ -520,11 +520,13 @@ void SerialTreeLearner::FindBestSplits(const Tree* tree) {
 }
 
 void SerialTreeLearner::FindBestSplits(const Tree* tree, const std::set<int>* force_features) {
-  std::vector<int8_t> is_feature_used(num_features_, 0);
+  is_feature_used_scratch_.assign(num_features_, 0);
+  int8_t* is_feature_used_data = is_feature_used_scratch_.data();
+  const int8_t* is_feature_used_bytree = col_sampler_.is_feature_used_bytree().data();
   #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static, 256) if (num_features_ >= 512)
   for (int feature_index = 0; feature_index < num_features_; ++feature_index) {
     const bool is_forced = force_features != nullptr && force_features->find(feature_index) != force_features->end();
-    if (!col_sampler_.is_feature_used_bytree()[feature_index] && !is_forced) continue;
+    if (!is_feature_used_bytree[feature_index] && !is_forced) continue;
     // a feature the parent could not split on is skipped (no histogram is built for it), except
     // a forced-split feature: ForceSplits reads its histogram whatever the parent found
     if (!is_forced && parent_leaf_histogram_array_ != nullptr
@@ -532,12 +534,12 @@ void SerialTreeLearner::FindBestSplits(const Tree* tree, const std::set<int>* fo
       smaller_leaf_histogram_array_[feature_index].set_is_splittable(false);
       continue;
     }
-    is_feature_used[feature_index] = 1;
+    is_feature_used_data[feature_index] = 1;
   }
   bool use_subtract = parent_leaf_histogram_array_ != nullptr;
 
-  ConstructHistograms(is_feature_used, use_subtract);
-  FindBestSplitsFromHistograms(is_feature_used, use_subtract, tree);
+  ConstructHistograms(is_feature_used_scratch_, use_subtract);
+  FindBestSplitsFromHistograms(is_feature_used_scratch_, use_subtract, tree);
 }
 
 void SerialTreeLearner::ConstructHistograms(
@@ -568,28 +570,39 @@ void SerialTreeLearner::FindBestSplitsFromHistograms(
     const std::vector<int8_t>& is_feature_used, bool use_subtract, const Tree* tree) {
   Common::FunctionTimer fun_timer(
       "SerialTreeLearner::FindBestSplitsFromHistograms", global_timer);
-  struct alignas(64) AlignedSplitInfo {
-    SplitInfo info;
-    bool operator>(const AlignedSplitInfo& other) const {
-      return info > other.info;
+  const int num_threads = share_state_->num_threads;
+  const bool has_larger_leaf =
+      larger_leaf_splits_ != nullptr && larger_leaf_splits_->leaf_index() >= 0;
+  smaller_best_splits_.resize(num_threads);
+  thread_split_scratch_.resize(num_threads);
+  for (int t = 0; t < num_threads; ++t) {
+    smaller_best_splits_[t].info.ResetAll();
+  }
+  if (has_larger_leaf) {
+    larger_best_splits_.resize(num_threads);
+    for (int t = 0; t < num_threads; ++t) {
+      larger_best_splits_[t].info.ResetAll();
     }
-  };
-  std::vector<AlignedSplitInfo> smaller_best(share_state_->num_threads);
-  std::vector<AlignedSplitInfo> larger_best(share_state_->num_threads);
-  std::vector<int8_t> smaller_node_used_features = col_sampler_.GetByNode(tree, smaller_leaf_splits_->leaf_index());
-  std::vector<int8_t> larger_node_used_features;
+  }
+  const std::vector<int8_t>& smaller_node_used_features =
+      col_sampler_.GetByNode(tree, smaller_leaf_splits_->leaf_index(),
+                             &smaller_node_used_features_scratch_);
+  const std::vector<int8_t>* larger_node_used_features = nullptr;
   double smaller_leaf_parent_output = GetParentOutput(tree, smaller_leaf_splits_.get());
   double larger_leaf_parent_output = 0;
-  if (larger_leaf_splits_ != nullptr && larger_leaf_splits_->leaf_index() >= 0) {
+  if (has_larger_leaf) {
     larger_leaf_parent_output = GetParentOutput(tree, larger_leaf_splits_.get());
+    larger_node_used_features = &col_sampler_.GetByNode(
+        tree, larger_leaf_splits_->leaf_index(),
+        &larger_node_used_features_scratch_);
   }
-  if (larger_leaf_splits_->leaf_index() >= 0) {
-    larger_node_used_features = col_sampler_.GetByNode(tree, larger_leaf_splits_->leaf_index());
-  }
+  const int8_t* smaller_used_ptr = smaller_node_used_features.data();
+  const int8_t* larger_used_ptr =
+      has_larger_leaf ? larger_node_used_features->data() : nullptr;
 
   OMP_INIT_EX();
 // find splits
-#pragma omp parallel for schedule(static) num_threads(share_state_->num_threads)
+#pragma omp parallel for schedule(static) num_threads(num_threads)
   for (int feature_index = 0; feature_index < num_features_; ++feature_index) {
     OMP_LOOP_EX_BEGIN();
     if (!is_feature_used[feature_index]) {
@@ -602,16 +615,15 @@ void SerialTreeLearner::FindBestSplitsFromHistograms(
         smaller_leaf_histogram_array_[feature_index].RawData());
     int real_fidx = train_data_->RealFeatureIndex(feature_index);
 
-    ComputeBestSplitForFeature(smaller_leaf_histogram_array_, feature_index,
-                               real_fidx,
-                               smaller_node_used_features[feature_index],
-                               smaller_leaf_splits_->num_data_in_leaf(),
-                               smaller_leaf_splits_.get(), &smaller_best[tid].info,
-                               smaller_leaf_parent_output);
+    ComputeBestSplitForFeatureWithScratch(
+        smaller_leaf_histogram_array_, feature_index, real_fidx,
+        smaller_used_ptr[feature_index],
+        smaller_leaf_splits_->num_data_in_leaf(), smaller_leaf_splits_.get(),
+        &smaller_best_splits_[tid].info, smaller_leaf_parent_output,
+        &thread_split_scratch_[tid].info);
 
     // only has root leaf
-    if (larger_leaf_splits_ == nullptr ||
-        larger_leaf_splits_->leaf_index() < 0) {
+    if (!has_larger_leaf) {
       continue;
     }
 
@@ -625,25 +637,24 @@ void SerialTreeLearner::FindBestSplitsFromHistograms(
           larger_leaf_histogram_array_[feature_index].RawData());
     }
 
-    ComputeBestSplitForFeature(larger_leaf_histogram_array_, feature_index,
-                               real_fidx,
-                               larger_node_used_features[feature_index],
-                               larger_leaf_splits_->num_data_in_leaf(),
-                               larger_leaf_splits_.get(), &larger_best[tid].info,
-                               larger_leaf_parent_output);
+    ComputeBestSplitForFeatureWithScratch(
+        larger_leaf_histogram_array_, feature_index, real_fidx,
+        larger_used_ptr[feature_index],
+        larger_leaf_splits_->num_data_in_leaf(), larger_leaf_splits_.get(),
+        &larger_best_splits_[tid].info, larger_leaf_parent_output,
+        &thread_split_scratch_[tid].info);
 
     OMP_LOOP_EX_END();
   }
   OMP_THROW_EX();
-  auto smaller_best_idx = ArrayArgs<AlignedSplitInfo>::ArgMax(smaller_best);
+  auto smaller_best_idx = ArrayArgs<AlignedSplitInfo>::ArgMax(smaller_best_splits_);
   int leaf = smaller_leaf_splits_->leaf_index();
-  best_split_per_leaf_[leaf] = smaller_best[smaller_best_idx].info;
+  best_split_per_leaf_[leaf] = smaller_best_splits_[smaller_best_idx].info;
 
-  if (larger_leaf_splits_ != nullptr &&
-      larger_leaf_splits_->leaf_index() >= 0) {
+  if (has_larger_leaf) {
     leaf = larger_leaf_splits_->leaf_index();
-    auto larger_best_idx = ArrayArgs<AlignedSplitInfo>::ArgMax(larger_best);
-    best_split_per_leaf_[leaf] = larger_best[larger_best_idx].info;
+    auto larger_best_idx = ArrayArgs<AlignedSplitInfo>::ArgMax(larger_best_splits_);
+    best_split_per_leaf_[leaf] = larger_best_splits_[larger_best_idx].info;
   }
 }
 
@@ -1009,10 +1020,10 @@ void SerialTreeLearner::RenewTreeOutput(Tree* tree, const ObjectiveFunction* obj
   }
 }
 
-void SerialTreeLearner::ComputeBestSplitForFeature(
+void SerialTreeLearner::ComputeBestSplitForFeatureWithScratch(
     FeatureHistogram* histogram_array_, int feature_index, int real_fidx,
     int8_t is_feature_used, int num_data, const LeafSplits* leaf_splits,
-    SplitInfo* best_split, double parent_output) {
+    SplitInfo* best_split, double parent_output, SplitInfo* scratch_split) {
   bool is_feature_numerical = train_data_->FeatureBinMapper(feature_index)
                                   ->bin_type() == BinType::NumericalBin;
   if (is_feature_numerical & !config_->monotone_constraints.empty()) {
@@ -1020,26 +1031,36 @@ void SerialTreeLearner::ComputeBestSplitForFeature(
         constraints_.get(), feature_index, ~(leaf_splits->leaf_index()),
         train_data_->FeatureNumBin(feature_index));
   }
-  SplitInfo new_split;
+  scratch_split->ResetAll();
   histogram_array_[feature_index].FindBestThreshold(
       leaf_splits->sum_gradients(), leaf_splits->sum_hessians(), num_data,
-      constraints_->GetFeatureConstraint(leaf_splits->leaf_index(), feature_index), parent_output, &new_split);
-  new_split.feature = real_fidx;
+      constraints_->GetFeatureConstraint(leaf_splits->leaf_index(), feature_index), parent_output, scratch_split);
+  scratch_split->feature = real_fidx;
   if (cegb_ != nullptr) {
-    new_split.gain -=
+    scratch_split->gain -=
         cegb_->DeltaGain(feature_index, real_fidx, leaf_splits->leaf_index(),
-                         num_data, new_split);
+                         num_data, *scratch_split);
   }
-  if (new_split.monotone_type != 0) {
+  if (scratch_split->monotone_type != 0) {
     double penalty = constraints_->ComputeMonotoneSplitGainPenalty(
         leaf_splits->leaf_index(), config_->monotone_penalty);
-    new_split.gain *= penalty;
+    scratch_split->gain *= penalty;
   }
   // it is needed to filter the features after the above code.
   // Otherwise, the `is_splittable` in `FeatureHistogram` will be wrong, and cause some features being accidentally filtered in the later nodes.
-  if (new_split > *best_split && is_feature_used) {
-    *best_split = new_split;
+  if (*scratch_split > *best_split && is_feature_used) {
+    *best_split = *scratch_split;
   }
+}
+
+void SerialTreeLearner::ComputeBestSplitForFeature(
+    FeatureHistogram* histogram_array_, int feature_index, int real_fidx,
+    int8_t is_feature_used, int num_data, const LeafSplits* leaf_splits,
+    SplitInfo* best_split, double parent_output) {
+  SplitInfo new_split;
+  ComputeBestSplitForFeatureWithScratch(
+      histogram_array_, feature_index, real_fidx, is_feature_used, num_data,
+      leaf_splits, best_split, parent_output, &new_split);
 }
 
 double SerialTreeLearner::GetParentOutput(const Tree* tree, const LeafSplits* leaf_splits) const {
@@ -1069,7 +1090,12 @@ void SerialTreeLearner::RecomputeBestSplitForLeaf(Tree* tree, int leaf, SplitInf
   double sum_hessians = split->left_sum_hessian + split->right_sum_hessian;
   int num_data = split->left_count + split->right_count;
 
-  std::vector<SplitInfo> bests(share_state_->num_threads);
+  const int num_threads = share_state_->num_threads;
+  smaller_best_splits_.resize(num_threads);
+  thread_split_scratch_.resize(num_threads);
+  for (int t = 0; t < num_threads; ++t) {
+    smaller_best_splits_[t].info.ResetAll();
+  }
   LeafSplits leaf_splits(num_data, config_);
   leaf_splits.Init(leaf, sum_gradients, sum_hessians);
 
@@ -1083,8 +1109,10 @@ void SerialTreeLearner::RecomputeBestSplitForLeaf(Tree* tree, int leaf, SplitInf
 
   OMP_INIT_EX();
 // find splits
-std::vector<int8_t> node_used_features = col_sampler_.GetByNode(tree, leaf);
-#pragma omp parallel for schedule(static) num_threads(share_state_->num_threads)
+  const std::vector<int8_t>& node_used_features =
+      col_sampler_.GetByNode(tree, leaf, &smaller_node_used_features_scratch_);
+  const int8_t* node_used_ptr = node_used_features.data();
+#pragma omp parallel for schedule(static) num_threads(num_threads)
   for (int feature_index = 0; feature_index < num_features_; ++feature_index) {
     OMP_LOOP_EX_BEGIN();
     if (!col_sampler_.is_feature_used_bytree()[feature_index] ||
@@ -1093,14 +1121,16 @@ std::vector<int8_t> node_used_features = col_sampler_.GetByNode(tree, leaf);
     }
     const int tid = omp_get_thread_num();
     int real_fidx = train_data_->RealFeatureIndex(feature_index);
-    ComputeBestSplitForFeature(histogram_array_, feature_index, real_fidx, node_used_features[feature_index],
-                               num_data, &leaf_splits, &bests[tid], parent_output);
+    ComputeBestSplitForFeatureWithScratch(
+        histogram_array_, feature_index, real_fidx, node_used_ptr[feature_index],
+        num_data, &leaf_splits, &smaller_best_splits_[tid].info, parent_output,
+        &thread_split_scratch_[tid].info);
 
     OMP_LOOP_EX_END();
   }
   OMP_THROW_EX();
-  auto best_idx = ArrayArgs<SplitInfo>::ArgMax(bests);
-  *split = bests[best_idx];
+  auto best_idx = ArrayArgs<AlignedSplitInfo>::ArgMax(smaller_best_splits_);
+  *split = smaller_best_splits_[best_idx].info;
 }
 
 }  // namespace Falcata

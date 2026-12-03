@@ -141,6 +141,26 @@ struct SplitInfo {
     gain = kMinScore;
   }
 
+  inline void ResetAll() {
+    feature = -1;
+    threshold = 0;
+    left_count = 0;
+    right_count = 0;
+    num_cat_threshold = 0;
+    left_output = 0.0;
+    right_output = 0.0;
+    gain = kMinScore;
+    left_sum_gradient = 0;
+    left_sum_hessian = 0;
+    left_sum_gradient_and_hessian = 0;
+    right_sum_gradient = 0;
+    right_sum_hessian = 0;
+    right_sum_gradient_and_hessian = 0;
+    cat_threshold.clear();
+    default_left = true;
+    monotone_type = 0;
+  }
+
   inline bool operator > (const SplitInfo& si) const {
     double local_gain = this->gain;
     double other_gain = si.gain;

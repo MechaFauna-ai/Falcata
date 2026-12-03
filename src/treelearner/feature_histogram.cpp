@@ -8,6 +8,7 @@
 #include "feature_histogram.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <utility>
 #include <vector>
 
@@ -53,12 +54,29 @@ struct CatSortItem {
   int idx;
 };
 
-inline std::vector<CatSortItem>& CatSortBuffer() {
-  static thread_local std::vector<CatSortItem> buf;
+struct CatScratchBuffers {
+  std::vector<CatSortItem> sort_buf;
+  std::vector<int> pool;
+  std::vector<int> best_subset;
+};
+
+inline CatScratchBuffers& CatScratch() {
+  static thread_local CatScratchBuffers buf;
   return buf;
 }
 
 }  // namespace
+
+template <bool USE_RAND, bool USE_MC, bool USE_L1, bool USE_MAX_OUTPUT,
+          bool USE_SMOOTHING>  // NOLINT(whitespace/indent_namespace)
+void FeatureHistogram::FindBestThresholdCategoricalDispatch(
+    FeatureHistogram* self, double sum_gradient, double sum_hessian,
+    data_size_t num_data, const FeatureConstraint* constraints,
+    double parent_output, SplitInfo* output) {
+  self->FindBestThresholdCategoricalInner<USE_RAND, USE_MC, USE_L1,
+                                          USE_MAX_OUTPUT, USE_SMOOTHING>(
+      sum_gradient, sum_hessian, num_data, constraints, parent_output, output);
+}
 
 void FeatureHistogram::FuncForCategorical() {
   if (meta_->config->extra_trees) {
@@ -87,35 +105,27 @@ void FeatureHistogram::FuncForCategoricalL1() {
 
 template <bool USE_RAND, bool USE_MC, bool USE_SMOOTHING>
 void FeatureHistogram::FuncForCategoricalL2() {
-#define ARGUMENTS                                                      \
-std::placeholders::_1, std::placeholders::_2, std::placeholders::_3, \
-    std::placeholders::_4, std::placeholders::_5, std::placeholders::_6
   if (meta_->config->lambda_l1 > 0) {
     if (meta_->config->max_delta_step > 0) {
       find_best_threshold_fun_ =
-          std::bind(&FeatureHistogram::FindBestThresholdCategoricalInner<
-                        USE_RAND, USE_MC, true, true, USE_SMOOTHING>,
-                    this, ARGUMENTS);
+          &FeatureHistogram::FindBestThresholdCategoricalDispatch<
+              USE_RAND, USE_MC, true, true, USE_SMOOTHING>;
     } else {
       find_best_threshold_fun_ =
-          std::bind(&FeatureHistogram::FindBestThresholdCategoricalInner<
-                        USE_RAND, USE_MC, true, false, USE_SMOOTHING>,
-                    this, ARGUMENTS);
+          &FeatureHistogram::FindBestThresholdCategoricalDispatch<
+              USE_RAND, USE_MC, true, false, USE_SMOOTHING>;
     }
   } else {
     if (meta_->config->max_delta_step > 0) {
       find_best_threshold_fun_ =
-          std::bind(&FeatureHistogram::FindBestThresholdCategoricalInner<
-                        USE_RAND, USE_MC, false, true, USE_SMOOTHING>,
-                    this, ARGUMENTS);
+          &FeatureHistogram::FindBestThresholdCategoricalDispatch<
+              USE_RAND, USE_MC, false, true, USE_SMOOTHING>;
     } else {
       find_best_threshold_fun_ =
-          std::bind(&FeatureHistogram::FindBestThresholdCategoricalInner<
-                        USE_RAND, USE_MC, false, false, USE_SMOOTHING>,
-                    this, ARGUMENTS);
+          &FeatureHistogram::FindBestThresholdCategoricalDispatch<
+              USE_RAND, USE_MC, false, false, USE_SMOOTHING>;
     }
   }
-#undef ARGUMENTS
 }
 
 template <bool USE_RAND, bool USE_MC, bool USE_L1, bool USE_MAX_OUTPUT, bool USE_SMOOTHING>
@@ -125,6 +135,16 @@ void FeatureHistogram::FindBestThresholdCategoricalInner(double sum_gradient,
                                         const FeatureConstraint* constraints,
                                         double parent_output,
                                         SplitInfo* output) {
+  const Config* config = meta_->config;
+  const data_size_t min_data_in_leaf = config->min_data_in_leaf;
+  const double min_sum_hessian_in_leaf = config->min_sum_hessian_in_leaf;
+  const data_size_t min_data_per_group = config->min_data_per_group;
+  const double lambda_l1 = config->lambda_l1;
+  const double max_delta_step = config->max_delta_step;
+  const double path_smooth = config->path_smooth;
+  const double cat_smooth = config->cat_smooth;
+  const hist_t* data = data_;
+
   is_splittable_ = false;
   output->default_left = false;
   double best_gain = kMinScore;
@@ -137,28 +157,31 @@ void FeatureHistogram::FindBestThresholdCategoricalInner(double sum_gradient,
   }
   if (USE_SMOOTHING) {
     gain_shift = GetLeafGainGivenOutput<USE_L1>(
-        sum_gradient, sum_hessian, meta_->config->lambda_l1, meta_->config->lambda_l2, parent_output);
+        sum_gradient, sum_hessian, lambda_l1, config->lambda_l2, parent_output);
   } else {
     // Need special case for no smoothing to preserve existing behaviour. If no smoothing, the parent output is calculated
     // with the larger categorical l2, whereas min_split_gain uses the original l2.
     gain_shift = GetLeafGain<USE_L1, USE_MAX_OUTPUT, false>(sum_gradient, sum_hessian,
-        meta_->config->lambda_l1, meta_->config->lambda_l2, meta_->config->max_delta_step, 0,
+        lambda_l1, config->lambda_l2, max_delta_step, 0,
         num_data, 0);
   }
 
-  double min_gain_shift = gain_shift + meta_->config->min_gain_to_split;
+  double min_gain_shift = gain_shift + config->min_gain_to_split;
   const int8_t offset = meta_->offset;
   const int bin_start = 1 - offset;
   const int bin_end = meta_->num_bin - offset;
   int used_bin = -1;
 
-  std::vector<int> sorted_idx;
-  double l2 = meta_->config->lambda_l2;
-  bool use_onehot = meta_->num_bin <= meta_->config->max_cat_to_onehot;
+  double l2 = config->lambda_l2;
+  const bool use_onehot = meta_->num_bin <= config->max_cat_to_onehot;
+  const bool use_random_search = !use_onehot && config->cat_random_search > 0;
   int best_threshold = -1;
   int best_dir = 1;
   const double cnt_factor = num_data / sum_hessian;
   int rand_threshold = 0;
+  bool found_split = false;
+
+  auto& scratch = CatScratch();
   if (use_onehot) {
     if (USE_RAND) {
       if (bin_end - bin_start > 0) {
@@ -166,24 +189,24 @@ void FeatureHistogram::FindBestThresholdCategoricalInner(double sum_gradient,
       }
     }
     for (int t = bin_start; t < bin_end; ++t) {
-      const auto grad = GET_GRAD(data_, t);
-      const auto hess = GET_HESS(data_, t);
+      const auto grad = GET_GRAD(data, t);
+      const auto hess = GET_HESS(data, t);
       data_size_t cnt =
           static_cast<data_size_t>(Common::RoundInt(hess * cnt_factor));
       // if data not enough, or sum hessian too small
-      if (cnt < meta_->config->min_data_in_leaf ||
-          hess < meta_->config->min_sum_hessian_in_leaf) {
+      if (cnt < min_data_in_leaf ||
+          hess < min_sum_hessian_in_leaf) {
         continue;
       }
       data_size_t other_count = num_data - cnt;
       // if data not enough
-      if (other_count < meta_->config->min_data_in_leaf) {
+      if (other_count < min_data_in_leaf) {
         continue;
       }
 
       double sum_other_hessian = sum_hessian - hess - kEpsilon;
       // if sum hessian too small
-      if (sum_other_hessian < meta_->config->min_sum_hessian_in_leaf) {
+      if (sum_other_hessian < min_sum_hessian_in_leaf) {
         continue;
       }
 
@@ -196,15 +219,15 @@ void FeatureHistogram::FindBestThresholdCategoricalInner(double sum_gradient,
       // current split gain
       double current_gain = GetSplitGains<USE_MC, USE_L1, USE_MAX_OUTPUT, USE_SMOOTHING>(
           sum_other_gradient, sum_other_hessian, grad, hess + kEpsilon,
-          meta_->config->lambda_l1, l2, meta_->config->max_delta_step,
-          constraints, 0, meta_->config->path_smooth, other_count, cnt, parent_output);
+          lambda_l1, l2, max_delta_step,
+          constraints, 0, path_smooth, other_count, cnt, parent_output);
       // gain with split is worse than without split
       if (!(current_gain > min_gain_shift)) {  // also skips a NaN gain
         continue;
       }
 
       // mark as able to be split
-      is_splittable_ = true;
+      found_split = true;
       // better split point
       if (current_gain > best_gain) {
         best_threshold = t;
@@ -214,7 +237,7 @@ void FeatureHistogram::FindBestThresholdCategoricalInner(double sum_gradient,
         best_gain = current_gain;
       }
     }
-  } else if (meta_->config->cat_random_search > 0) {
+  } else if (use_random_search) {
     // RANDOM categorical search (YDF-style): each trial draws a random subset
     // of the present categories and evaluates subset-vs-rest with the exact
     // search's gain formula and constraints; the best subset wins. Subset
@@ -222,23 +245,24 @@ void FeatureHistogram::FindBestThresholdCategoricalInner(double sum_gradient,
     // puts on its prefix length -- drawing each category with probability 1/2
     // instead would put every subset of a high-cardinality feature over that
     // cap, so the feature would never split at all.
+    auto& pool = scratch.pool;
+    auto& best_subset = scratch.best_subset;
+    pool.clear();
+    best_subset.clear();
     for (int i = bin_start; i < bin_end; ++i) {
-      if (Common::RoundInt(GET_HESS(data_, i) * cnt_factor) >=
-          meta_->config->cat_smooth) {
-        sorted_idx.push_back(i);
+      if (Common::RoundInt(GET_HESS(data, i) * cnt_factor) >= cat_smooth) {
+        pool.push_back(i);
       }
     }
-    const int num_cand = static_cast<int>(sorted_idx.size());
+    const int num_cand = static_cast<int>(pool.size());
     const int max_num_cat =
-        std::min(meta_->config->max_cat_threshold, (num_cand + 1) / 2);
+        std::min(config->max_cat_threshold, (num_cand + 1) / 2);
 
-    l2 += meta_->config->cat_l2;
+    l2 += config->cat_l2;
 
-    std::vector<int> pool(sorted_idx);
-    std::vector<int> best_subset;
     uint64_t rand_state = SeedFromFeatureRandom(&meta_->rand);
-    for (int trial = 0; trial < meta_->config->cat_random_search && max_num_cat > 0;
-         ++trial) {
+    const int num_trials = config->cat_random_search;
+    for (int trial = 0; trial < num_trials && max_num_cat > 0; ++trial) {
       const int subset_size = 1 + NextIndex(&rand_state, max_num_cat);
       DrawSubset(&rand_state, subset_size, &pool);
 
@@ -247,8 +271,8 @@ void FeatureHistogram::FindBestThresholdCategoricalInner(double sum_gradient,
       data_size_t left_count = 0;
       for (int j = 0; j < subset_size; ++j) {
         const int t = pool[j];
-        const auto hess = GET_HESS(data_, t);
-        sum_left_gradient += GET_GRAD(data_, t);
+        const auto hess = GET_HESS(data, t);
+        sum_left_gradient += GET_GRAD(data, t);
         sum_left_hessian += hess;
         left_count +=
             static_cast<data_size_t>(Common::RoundInt(hess * cnt_factor));
@@ -256,29 +280,29 @@ void FeatureHistogram::FindBestThresholdCategoricalInner(double sum_gradient,
       // categories filtered by cat_smooth, and categories unseen in this node,
       // always go right
       const data_size_t right_count = num_data - left_count;
-      if (left_count < meta_->config->min_data_in_leaf ||
-          left_count < meta_->config->min_data_per_group ||
-          sum_left_hessian < meta_->config->min_sum_hessian_in_leaf) {
+      if (left_count < min_data_in_leaf ||
+          left_count < min_data_per_group ||
+          sum_left_hessian < min_sum_hessian_in_leaf) {
         continue;
       }
-      if (right_count < meta_->config->min_data_in_leaf ||
-          right_count < meta_->config->min_data_per_group) {
+      if (right_count < min_data_in_leaf ||
+          right_count < min_data_per_group) {
         continue;
       }
       const double sum_right_hessian = sum_hessian - sum_left_hessian;
-      if (sum_right_hessian < meta_->config->min_sum_hessian_in_leaf) {
+      if (sum_right_hessian < min_sum_hessian_in_leaf) {
         continue;
       }
       const double sum_right_gradient = sum_gradient - sum_left_gradient;
       double current_gain = GetSplitGains<USE_MC, USE_L1, USE_MAX_OUTPUT, USE_SMOOTHING>(
           sum_left_gradient, sum_left_hessian, sum_right_gradient,
-          sum_right_hessian, meta_->config->lambda_l1, l2,
-          meta_->config->max_delta_step, constraints, 0, meta_->config->path_smooth,
+          sum_right_hessian, lambda_l1, l2,
+          max_delta_step, constraints, 0, path_smooth,
           left_count, right_count, parent_output);
       if (!(current_gain > min_gain_shift)) {  // also skips a NaN gain
         continue;
       }
-      is_splittable_ = true;
+      found_split = true;
       if (current_gain > best_gain) {
         best_subset.assign(pool.begin(), pool.begin() + subset_size);
         best_left_count = left_count;
@@ -287,67 +311,73 @@ void FeatureHistogram::FindBestThresholdCategoricalInner(double sum_gradient,
         best_gain = current_gain;
       }
     }
-    if (is_splittable_) {
-      // the shared output block below emits sorted_idx's prefix as the left
-      // set; the bin order within a split is a bitset downstream, so the
+    if (found_split) {
+      // the shared output block below emits best_subset as the left set;
+      // the bin order within a split is a bitset downstream, so the
       // ascending order is for reproducible model text only
       std::sort(best_subset.begin(), best_subset.end());
-      sorted_idx = best_subset;
-      used_bin = static_cast<int>(sorted_idx.size());
+      used_bin = static_cast<int>(best_subset.size());
       best_threshold = used_bin - 1;
       best_dir = 1;
     }
   } else {
-    auto& cat_sort_buf = CatSortBuffer();
+    auto& cat_sort_buf = scratch.sort_buf;
     cat_sort_buf.clear();
-    const double cat_smooth = meta_->config->cat_smooth;
+    bool has_nan = false;
     for (int i = bin_start; i < bin_end; ++i) {
-      const double hess = GET_HESS(data_, i);
+      const double hess = GET_HESS(data, i);
       if (Common::RoundInt(hess * cnt_factor) >= cat_smooth) {
-        cat_sort_buf.push_back({GET_GRAD(data_, i) / (hess + cat_smooth), i});
+        const double ctr = GET_GRAD(data, i) / (hess + cat_smooth);
+        if (std::isnan(ctr)) {
+          has_nan = true;
+        }
+        cat_sort_buf.push_back({ctr, i});
       }
     }
     used_bin = static_cast<int>(cat_sort_buf.size());
 
-    l2 += meta_->config->cat_l2;
+    l2 += config->cat_l2;
 
-    std::stable_sort(
-        cat_sort_buf.begin(), cat_sort_buf.end(),
-        [](const CatSortItem& a, const CatSortItem& b) {
-          return a.ctr < b.ctr;
-        });
-    sorted_idx.resize(cat_sort_buf.size());
-    for (size_t i = 0; i < cat_sort_buf.size(); ++i) {
-      sorted_idx[i] = cat_sort_buf[i].idx;
+    if (!has_nan) {
+      // cat_sort_buf is populated in strictly increasing idx order, so breaking
+      // ctr ties by idx matches std::stable_sort bit-for-bit without heap scratch.
+      std::sort(
+          cat_sort_buf.begin(), cat_sort_buf.end(),
+          [](const CatSortItem& a, const CatSortItem& b) {
+            return (a.ctr < b.ctr) || (a.ctr == b.ctr && a.idx < b.idx);
+          });
+    } else {
+      std::stable_sort(
+          cat_sort_buf.begin(), cat_sort_buf.end(),
+          [](const CatSortItem& a, const CatSortItem& b) {
+            return a.ctr < b.ctr;
+          });
     }
 
-    std::vector<int> find_direction(1, 1);
-    std::vector<int> start_position(1, 0);
-    find_direction.push_back(-1);
-    start_position.push_back(used_bin - 1);
+    const int find_direction[2] = {1, -1};
+    const int start_position[2] = {0, used_bin - 1};
     const int max_num_cat =
-        std::min(meta_->config->max_cat_threshold, (used_bin + 1) / 2);
-    int max_threshold = std::max(std::min(max_num_cat, used_bin) - 1, 0);
+        std::min(config->max_cat_threshold, (used_bin + 1) / 2);
+    const int max_threshold = std::max(std::min(max_num_cat, used_bin) - 1, 0);
     if (USE_RAND) {
       if (max_threshold > 0) {
         rand_threshold = meta_->rand.NextInt(0, max_threshold);
       }
     }
 
-    is_splittable_ = false;
-    for (size_t out_i = 0; out_i < find_direction.size(); ++out_i) {
-      auto dir = find_direction[out_i];
-      auto start_pos = start_position[out_i];
-      data_size_t min_data_per_group = meta_->config->min_data_per_group;
+    const int scan_limit = std::min(used_bin, max_num_cat);
+    for (int out_i = 0; out_i < 2; ++out_i) {
+      const int dir = find_direction[out_i];
+      int start_pos = start_position[out_i];
       data_size_t cnt_cur_group = 0;
       double sum_left_gradient = 0.0f;
       double sum_left_hessian = kEpsilon;
       data_size_t left_count = 0;
-      for (int i = 0; i < used_bin && i < max_num_cat; ++i) {
-        auto t = sorted_idx[start_pos];
+      for (int i = 0; i < scan_limit; ++i) {
+        const int t = cat_sort_buf[start_pos].idx;
         start_pos += dir;
-        const auto grad = GET_GRAD(data_, t);
-        const auto hess = GET_HESS(data_, t);
+        const auto grad = GET_GRAD(data, t);
+        const auto hess = GET_HESS(data, t);
         data_size_t cnt =
             static_cast<data_size_t>(Common::RoundInt(hess * cnt_factor));
 
@@ -356,18 +386,18 @@ void FeatureHistogram::FindBestThresholdCategoricalInner(double sum_gradient,
         left_count += cnt;
         cnt_cur_group += cnt;
 
-        if (left_count < meta_->config->min_data_in_leaf ||
-            sum_left_hessian < meta_->config->min_sum_hessian_in_leaf) {
+        if (left_count < min_data_in_leaf ||
+            sum_left_hessian < min_sum_hessian_in_leaf) {
           continue;
         }
         data_size_t right_count = num_data - left_count;
-        if (right_count < meta_->config->min_data_in_leaf ||
+        if (right_count < min_data_in_leaf ||
             right_count < min_data_per_group) {
           break;
         }
 
         double sum_right_hessian = sum_hessian - sum_left_hessian;
-        if (sum_right_hessian < meta_->config->min_sum_hessian_in_leaf) {
+        if (sum_right_hessian < min_sum_hessian_in_leaf) {
           break;
         }
 
@@ -385,13 +415,13 @@ void FeatureHistogram::FindBestThresholdCategoricalInner(double sum_gradient,
         }
         double current_gain = GetSplitGains<USE_MC, USE_L1, USE_MAX_OUTPUT, USE_SMOOTHING>(
             sum_left_gradient, sum_left_hessian, sum_right_gradient,
-            sum_right_hessian, meta_->config->lambda_l1, l2,
-            meta_->config->max_delta_step, constraints, 0, meta_->config->path_smooth,
+            sum_right_hessian, lambda_l1, l2,
+            max_delta_step, constraints, 0, path_smooth,
             left_count, right_count, parent_output);
         if (!(current_gain > min_gain_shift)) {  // also skips a NaN gain
           continue;
         }
-        is_splittable_ = true;
+        found_split = true;
         if (current_gain > best_gain) {
           best_left_count = left_count;
           best_sum_left_gradient = sum_left_gradient;
@@ -404,6 +434,7 @@ void FeatureHistogram::FindBestThresholdCategoricalInner(double sum_gradient,
     }
   }
 
+  is_splittable_ = found_split;
   // best_threshold stays -1 if no candidate's gain beat kMinScore (e.g. NaN gains from
   // non-finite gradients): there is no split to emit, and best_threshold + offset would
   // index the category tables out of range
@@ -415,15 +446,15 @@ void FeatureHistogram::FindBestThresholdCategoricalInner(double sum_gradient,
     const BasicConstraint right_constraint = USE_MC ? constraints->RightToBasicConstraint() : BasicConstraint();
     output->left_output = CalculateSplittedLeafOutput<USE_MC, USE_L1, USE_MAX_OUTPUT, USE_SMOOTHING>(
         best_sum_left_gradient, best_sum_left_hessian,
-        meta_->config->lambda_l1, l2, meta_->config->max_delta_step,
-        left_constraint, meta_->config->path_smooth, best_left_count, parent_output);
+        lambda_l1, l2, max_delta_step,
+        left_constraint, path_smooth, best_left_count, parent_output);
     output->left_count = best_left_count;
     output->left_sum_gradient = best_sum_left_gradient;
     output->left_sum_hessian = best_sum_left_hessian - kEpsilon;
     output->right_output = CalculateSplittedLeafOutput<USE_MC, USE_L1, USE_MAX_OUTPUT, USE_SMOOTHING>(
         sum_gradient - best_sum_left_gradient,
-        sum_hessian - best_sum_left_hessian, meta_->config->lambda_l1, l2,
-        meta_->config->max_delta_step, right_constraint, meta_->config->path_smooth,
+        sum_hessian - best_sum_left_hessian, lambda_l1, l2,
+        max_delta_step, right_constraint, path_smooth,
         num_data - best_left_count, parent_output);
     output->right_count = num_data - best_left_count;
     output->right_sum_gradient = sum_gradient - best_sum_left_gradient;
@@ -432,21 +463,25 @@ void FeatureHistogram::FindBestThresholdCategoricalInner(double sum_gradient,
     output->gain = best_gain - min_gain_shift;
     if (use_onehot) {
       output->num_cat_threshold = 1;
-      output->cat_threshold =
-          std::vector<uint32_t>(1, static_cast<uint32_t>(best_threshold + offset));
+      output->cat_threshold.assign(1, static_cast<uint32_t>(best_threshold + offset));
+    } else if (use_random_search) {
+      output->num_cat_threshold = best_threshold + 1;
+      output->cat_threshold.resize(output->num_cat_threshold);
+      const auto& best_subset = scratch.best_subset;
+      for (int i = 0; i < output->num_cat_threshold; ++i) {
+        output->cat_threshold[i] = static_cast<uint32_t>(best_subset[i] + offset);
+      }
     } else {
       output->num_cat_threshold = best_threshold + 1;
-      output->cat_threshold =
-          std::vector<uint32_t>(output->num_cat_threshold);
+      output->cat_threshold.resize(output->num_cat_threshold);
+      const auto& cat_sort_buf = scratch.sort_buf;
       if (best_dir == 1) {
         for (int i = 0; i < output->num_cat_threshold; ++i) {
-          auto t = sorted_idx[i] + offset;
-          output->cat_threshold[i] = t;
+          output->cat_threshold[i] = static_cast<uint32_t>(cat_sort_buf[i].idx + offset);
         }
       } else {
         for (int i = 0; i < output->num_cat_threshold; ++i) {
-          auto t = sorted_idx[used_bin - 1 - i] + offset;
-          output->cat_threshold[i] = t;
+          output->cat_threshold[i] = static_cast<uint32_t>(cat_sort_buf[used_bin - 1 - i].idx + offset);
         }
       }
     }
