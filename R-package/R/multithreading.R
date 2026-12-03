@@ -1,4 +1,4 @@
-#' @name setLGBMThreads
+#' @name setFalcataThreads
 #' @title Set maximum number of threads used by Falcata
 #' @description Falcata attempts to speed up many operations by using multi-threading.
 #'              The number of threads used in those operations can be controlled via the
@@ -27,7 +27,7 @@ setFalcataThreads <- function(num_threads) {
     return(invisible(NULL))
 }
 
-#' @name getLGBMThreads
+#' @name getFalcataThreads
 #' @title Get default number of threads used by Falcata
 #' @description Falcata attempts to speed up many operations by using multi-threading.
 #'              The number of threads used in those operations can be controlled via the
