@@ -2498,6 +2498,8 @@ __device__ __forceinline__ void ConstructDiscretizedHistogramDenseDirectInner(
     static_cast<size_t>(partition_column_start) * num_data);
   const uint32_t partition_hist_start = column_hist_offsets_full[blockIdx.x];
   const data_size_t* data_indices_ref_this_block = data_indices_ref + block_start;
+  const int32_t* leaf_gh_this_block = smaller_leaf_splits->leaf_gh_in_leaf != nullptr ?
+    smaller_leaf_splits->leaf_gh_in_leaf + block_start : nullptr;
   data_size_t block_num_data = max(0, min(num_data_in_smaller_leaf - block_start, num_data_per_thread * static_cast<data_size_t>(blockDim.y)));
   const data_size_t num_iteration_total = (block_num_data + blockDim.y - 1) / blockDim.y;
   const data_size_t remainder = block_num_data % blockDim.y;
@@ -2522,7 +2524,8 @@ __device__ __forceinline__ void ConstructDiscretizedHistogramDenseDirectInner(
   atomic_add_long_t* hist64 = reinterpret_cast<atomic_add_long_t*>(smaller_leaf_splits->hist_in_leaf);
   for (data_size_t i = 0; i < num_iteration_this; ++i) {
     const data_size_t data_index = data_indices_ref_this_block[inner_data_index];
-    const int32_t grad_and_hess = cuda_gradients_and_hessians[data_index];
+    const int32_t grad_and_hess = leaf_gh_this_block != nullptr ?
+      __ldg(leaf_gh_this_block + inner_data_index) : cuda_gradients_and_hessians[data_index];
     const BIN_TYPE* row_base = data_ptr + static_cast<size_t>(data_index) * row_stride;
     const int64_t gh64 = (static_cast<int64_t>(static_cast<int16_t>(grad_and_hess >> 16)) << 32) |
         (static_cast<int64_t>(grad_and_hess & 0x0000ffff));
@@ -2548,13 +2551,19 @@ __device__ __forceinline__ void ConstructDiscretizedHistogramDenseDirectInner(
 
 template <int N, bool PREFETCH, class PACK, typename BIN_TYPE>
 __device__ __forceinline__ void ConstructRowBatch(
-    const data_size_t (&idx)[N], const int32_t* cuda_gradients_and_hessians, const BIN_TYPE* data_ptr,
-    const int row_stride, const typename PACK::Cursor& pack_cursor, int32_t* shared_hist_ptr,
+    const data_size_t (&idx)[N], const int32_t* cuda_gradients_and_hessians,
+    const int32_t* leaf_gh_cur, const data_size_t gh_step,
+    const BIN_TYPE* data_ptr, const int row_stride, const typename PACK::Cursor& pack_cursor, int32_t* shared_hist_ptr,
     const data_size_t* next_src = nullptr, const data_size_t next_step = 0, data_size_t* next_idx = nullptr) {
   int32_t g[N];
   uint32_t bins[N];
+  if (leaf_gh_cur != nullptr) {
 #pragma unroll
-  for (int j = 0; j < N; ++j) g[j] = __ldg(cuda_gradients_and_hessians + idx[j]);
+    for (int j = 0; j < N; ++j) g[j] = __ldg(leaf_gh_cur + j * gh_step);
+  } else {
+#pragma unroll
+    for (int j = 0; j < N; ++j) g[j] = __ldg(cuda_gradients_and_hessians + idx[j]);
+  }
   if (PREFETCH) {
 #pragma unroll
     for (int j = 0; j < N; ++j) next_idx[j] = __ldg(next_src + j * next_step);
@@ -2567,14 +2576,17 @@ __device__ __forceinline__ void ConstructRowBatch(
 
 template <int N, bool PREFETCH, class PACK, typename BIN_TYPE>
 __device__ __forceinline__ void ConstructRowBatch2(
-    const data_size_t (&idx)[N], const int32_t* cuda_gradients_and_hessians, const BIN_TYPE* data_ptr,
+    const data_size_t (&idx)[N], const int32_t* gh_base, const bool packed_gh, const data_size_t gh_pos,
+    const data_size_t gh_step, const BIN_TYPE* data_ptr,
     const int row_stride, const typename PACK::Cursor& pack_cursor, const typename PACK::Cursor& pack_cursor2,
     int32_t* shared_hist_ptr, int32_t* shared_hist_ptr2,
     const data_size_t* next_src = nullptr, const data_size_t next_step = 0, data_size_t* next_idx = nullptr) {
+  // one gradient pointer with a selected offset, as ConstructPairRowBatch: gh_base is the gradient buffer read at the
+  // row indices, or (cuda_plan key partition_pack_gh, packed_gh) the leaf's gradients in partition order
   int32_t g[N];
   uint32_t b1[N], b2[N];
 #pragma unroll
-  for (int j = 0; j < N; ++j) g[j] = __ldg(cuda_gradients_and_hessians + idx[j]);
+  for (int j = 0; j < N; ++j) g[j] = __ldg(gh_base + (packed_gh ? gh_pos + j * gh_step : idx[j]));
   if (PREFETCH) {
 #pragma unroll
     for (int j = 0; j < N; ++j) next_idx[j] = __ldg(next_src + j * next_step);
@@ -2644,6 +2656,8 @@ __device__ __forceinline__ void ConstructDiscretizedHistogramDenseInner(
   __syncthreads();
   const unsigned int threadIdx_y = threadIdx.y;
   const data_size_t* data_indices_ref_this_block = data_indices_ref + block_start;
+  const int32_t* leaf_gh_this_block = smaller_leaf_splits->leaf_gh_in_leaf != nullptr ?
+    smaller_leaf_splits->leaf_gh_in_leaf + block_start : nullptr;
   data_size_t block_num_data = max(0, min(num_data_in_smaller_leaf - block_start, num_data_per_thread * static_cast<data_size_t>(blockDim.y)));
   const data_size_t num_iteration_total = (block_num_data + blockDim.y - 1) / blockDim.y;
   const data_size_t remainder = block_num_data % blockDim.y;
@@ -2678,9 +2692,10 @@ __device__ __forceinline__ void ConstructDiscretizedHistogramDenseInner(
           // without a next batch, re-read the current (valid) positions; the values go unused
           const bool has_next = i + 16 <= num_iteration_this;
           const data_size_t* next_src = data_indices_ref_this_block + inner_data_index + (has_next ? 8 * by : 0);
+          const int32_t* leaf_gh_cur = leaf_gh_this_block != nullptr ? leaf_gh_this_block + inner_data_index : nullptr;
           data_size_t next_idx[8];
-          ConstructRowBatch<8, true, PACK>(idx, cuda_gradients_and_hessians, data_ptr, row_stride, pack_cursor,
-                                           shared_hist_ptr, next_src, has_next ? by : 0, next_idx);
+          ConstructRowBatch<8, true, PACK>(idx, cuda_gradients_and_hessians, leaf_gh_cur, by, data_ptr, row_stride,
+                                           pack_cursor, shared_hist_ptr, next_src, has_next ? by : 0, next_idx);
 #pragma unroll
           for (int j = 0; j < 8; ++j) idx[j] = next_idx[j];
           inner_data_index += 8 * by;
@@ -2690,15 +2705,17 @@ __device__ __forceinline__ void ConstructDiscretizedHistogramDenseInner(
         data_size_t idx[4];
 #pragma unroll
         for (int j = 0; j < 4; ++j) idx[j] = __ldg(data_indices_ref_this_block + inner_data_index + j * by);
-        ConstructRowBatch<4, false, PACK>(idx, cuda_gradients_and_hessians, data_ptr, row_stride, pack_cursor,
-                                   shared_hist_ptr);
+        const int32_t* leaf_gh_cur = leaf_gh_this_block != nullptr ? leaf_gh_this_block + inner_data_index : nullptr;
+        ConstructRowBatch<4, false, PACK>(idx, cuda_gradients_and_hessians, leaf_gh_cur, by, data_ptr, row_stride,
+                                          pack_cursor, shared_hist_ptr);
         inner_data_index += 4 * by;
         i += 4;
       }
       for (; i < num_iteration_this; ++i) {
         const data_size_t idx[1] = {data_indices_ref_this_block[inner_data_index]};
-        ConstructRowBatch<1, false, PACK>(idx, cuda_gradients_and_hessians, data_ptr, row_stride, pack_cursor,
-                                   shared_hist_ptr);
+        const int32_t* leaf_gh_cur = leaf_gh_this_block != nullptr ? leaf_gh_this_block + inner_data_index : nullptr;
+        ConstructRowBatch<1, false, PACK>(idx, cuda_gradients_and_hessians, leaf_gh_cur, by, data_ptr, row_stride,
+                                          pack_cursor, shared_hist_ptr);
         inner_data_index += by;
       }
     }
@@ -2717,6 +2734,8 @@ __device__ __forceinline__ void ConstructDiscretizedHistogramDenseInner(
       // Gating on is_feature_used_bytree == nullptr avoids intra-warp divergence when feature_fraction < 1
       // mixes use1&&use2 and single-column threads inside the same warp.
       const data_size_t by = static_cast<data_size_t>(blockDim.y);
+      const bool packed_gh = leaf_gh_this_block != nullptr;
+      const int32_t* const gh_base = packed_gh ? leaf_gh_this_block : cuda_gradients_and_hessians;
       data_size_t i = 0;
       if (i + 4 <= num_iteration_this) {
         data_size_t idx[4];
@@ -2726,8 +2745,8 @@ __device__ __forceinline__ void ConstructDiscretizedHistogramDenseInner(
           const bool has_next = i + 8 <= num_iteration_this;
           const data_size_t* next_src = data_indices_ref_this_block + inner_data_index + (has_next ? 4 * by : 0);
           data_size_t next_idx[4];
-          ConstructRowBatch2<4, true, PACK>(idx, cuda_gradients_and_hessians, data_ptr, row_stride, pack_cursor,
-                                            pack_cursor2, shared_hist_ptr, shared_hist_ptr2,
+          ConstructRowBatch2<4, true, PACK>(idx, gh_base, packed_gh, inner_data_index, by, data_ptr, row_stride,
+                                            pack_cursor, pack_cursor2, shared_hist_ptr, shared_hist_ptr2,
                                             next_src, has_next ? by : 0, next_idx);
 #pragma unroll
           for (int j = 0; j < 4; ++j) idx[j] = next_idx[j];
@@ -2736,14 +2755,15 @@ __device__ __forceinline__ void ConstructDiscretizedHistogramDenseInner(
       }
       for (; i < num_iteration_this; ++i) {
         const data_size_t idx[1] = {__ldg(data_indices_ref_this_block + inner_data_index)};
-        ConstructRowBatch2<1, false, PACK>(idx, cuda_gradients_and_hessians, data_ptr, row_stride, pack_cursor,
-                                           pack_cursor2, shared_hist_ptr, shared_hist_ptr2);
+        ConstructRowBatch2<1, false, PACK>(idx, gh_base, packed_gh, inner_data_index, by, data_ptr, row_stride,
+                                           pack_cursor, pack_cursor2, shared_hist_ptr, shared_hist_ptr2);
         inner_data_index += by;
       }
     } else {
       for (data_size_t i = 0; i < num_iteration_this; ++i) {
         const data_size_t data_index = data_indices_ref_this_block[inner_data_index];
-        const int32_t grad_and_hess = cuda_gradients_and_hessians[data_index];
+        const int32_t grad_and_hess = leaf_gh_this_block != nullptr ?
+          __ldg(leaf_gh_this_block + inner_data_index) : cuda_gradients_and_hessians[data_index];
         const BIN_TYPE* row_base = data_ptr + static_cast<size_t>(data_index) * row_stride;
         if (use1) {
           const uint32_t bin = PACK::ExtractAt(row_base, pack_cursor);

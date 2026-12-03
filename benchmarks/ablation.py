@@ -125,6 +125,7 @@ ALL_KEYS = {
     "dense_block_map": True,
     "dense_wide_hist": True,
     "dense_wide_hist_96k": True,
+    "partition_pack_gh": True,
     "final_map_only": True,
     "final_readback_first": True,
     "shape_memo": True,

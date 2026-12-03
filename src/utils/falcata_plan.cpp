@@ -164,6 +164,7 @@ bool* FalcataPlan::KeySlot(const std::string& key) {
   if (key == "index_parity_canonical") return &index_parity_canonical;
   if (key == "final_level_sub_in_find") return &final_level_sub_in_find;
   if (key == "hist_subtract_vec4") return &hist_subtract_vec4;
+  if (key == "partition_pack_gh") return &partition_pack_gh;
   return nullptr;
 }
 
@@ -328,6 +329,9 @@ FalcataPlan FalcataPlan::FromConfig(const Config& config, bool* overridden_out) 
       Log::Fatal("cuda_plan: unknown key \"%s\"", kv[0].c_str());
     }
     *slot = value;
+    if (kv[0] == std::string("partition_pack_gh")) {
+      plan.partition_pack_gh_forced = value;
+    }
     overridden = true;
   }
   if (overridden_out != nullptr) {
