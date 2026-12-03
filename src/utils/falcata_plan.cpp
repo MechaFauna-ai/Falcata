@@ -100,6 +100,7 @@ bool* FalcataPlan::KeySlot(const std::string& key) {
   if (key == "level_row_blocks") return &level_row_blocks;
   if (key == "dense_level_row_blocks") return &dense_level_row_blocks;
   if (key == "dense_block_map") return &dense_block_map;
+  if (key == "sparse_batched_level") return &sparse_batched_level;
   if (key == "all_rows_direct") return &all_rows_direct;
   if (key == "apply_row_batch") return &apply_row_batch;
   if (key == "sync_used_tasks") return &sync_used_tasks;

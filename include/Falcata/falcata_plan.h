@@ -603,6 +603,13 @@ struct FalcataPlan {
   // holds launches one mapped grid per prefix-full of pairs. Same blocks with
   // the same rows: bit-identical.
   bool dense_block_map = true;      // key: dense_block_map
+  // batched per-level sparse histogram construction (quantized training on sparse
+  // CSR row data whose partitions fit shared memory): unlocks batched level
+  // histograms (with dense_level_row_blocks / dense_block_map) and complete
+  // device_tree CUDA graph execution for sparse datasets instead of falling back
+  // to the per-leaf sparse kernel. Integer atomics are order-invariant:
+  // bit-identical.
+  bool sparse_batched_level = true;  // key: sparse_batched_level
   // pair_hist on a leaf that holds every row (the root without bagging): its
   // index list is a permutation of all rows, so each position is read as that
   // row number without the index gather. Same rows per block, same rows in

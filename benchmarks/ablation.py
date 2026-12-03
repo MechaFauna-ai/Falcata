@@ -123,6 +123,7 @@ ALL_KEYS = {
     "pair_block_map": True,
     "dense_level_row_blocks": True,
     "dense_block_map": True,
+    "sparse_batched_level": True,
     "dense_wide_hist": True,
     "dense_wide_hist_96k": True,
     "partition_pack_gh": True,
