@@ -104,6 +104,12 @@ struct FalcataPlan {
   // in flight with index prefetching + zero-bin flush skip. Same integer addends and wrapping sums mod 2^64:
   // bit-identical. Off restores the baseline per-row scalbnf + branched carry-atomic path.
   bool nonquant_fixed_prescale = true;  // key: nonquant_fixed_prescale
+  // non-quantized levels the host launches (the one-sync and selective flows of trees the complete device tree does
+  // not take: a binding leaf budget, max_depth > 11, num_leaves > 2047, device_tree:off) construct in fixed point
+  // wherever the training's histograms are the fixed-point ones (nonquant_deterministic, or nonquant_hist_cost's
+  // choice), like the device levels. Off = those levels take the deterministic double-slot construct (one private
+  // global-memory histogram row per thread lane and a merge), which is deterministic too and many times slower
+  bool nonquant_host_fixed = true;  // key: nonquant_host_fixed
   // per-tree compact column view for quantized construct at any
   // 0 < feature_fraction < 1 (win scales with the excluded fraction:
   // ~3.4x at ff=0.1, ~1.1x at ff=0.6)

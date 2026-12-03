@@ -3694,9 +3694,36 @@ key, pin the md5s; `dense/nonquant-atomic` (`nonquant_deterministic:off`, the de
 nondeterministic and metric-only.
 
 Deeper or wider depth-limited shapes keep the one-sync host flow (reason `nonquant_onesync`), budget-limited ones the
-selective one-sync flow (`nonquant_selective`): their double-slot deterministic construct equals the fixed-point one
-only empirically, so moving them would be a model decision of its own. `device_tree:off` (or `device_levels:off`)
-restores the one-sync flow with the double-slot construct for every non-quantized tree (`graph_loop:off`'s flow).
+selective one-sync flow (`nonquant_selective`), and `device_tree:off` (or `device_levels:off`) restores the one-sync
+flow for every non-quantized tree (`graph_loop:off`'s flow). The levels of these host flows construct in fixed point
+too wherever the training's histograms are the fixed-point ones (`nonquant_deterministic`, or `nonquant_hist_cost`'s
+choice): `nonquant_host_fixed` (default on). Before it they took the double-slot deterministic construct at every
+level: one private global-memory histogram row of doubles per thread lane, merged after the level, which is
+deterministic and slow whatever its scratch size (few lanes when the slab is small, memory-bound when it is large).
+Both constructs are run-to-run deterministic, but they are not the same arithmetic (doubles summed in a fixed lane
+order against scaled 64-bit integers), so a model can differ between them in its last bits: every pinned
+non-quantized cell of the lattice keeps its md5 and the `dense/flip-nonquant_host_fixed-*` cells hold the key's off
+arm to the same model, while the year-shaped regression below trains a different md5 with the same error (test RMSE
+4.2871214 against 4.2871211 after 100 rounds). The key's off arm keeps the double-slot construct. A training whose
+histograms are the float-atomic ones still takes the double-slot construct on these levels, and so does a compact-view
+tree (per-tree feature sampling), which never took it.
+
+Measured (RTX 5090, master `463b12a7`, `quant_mode=none`, 40 rounds, steady ms/round, `nonquant_host_fixed:off` -> on,
+5 interleaved pairs, fresh process per arm; `deterministic=true` unless noted):
+
+| shape | route | off -> on | ratio (pair range) | model |
+|---|---|---|---|---|
+| Higgs-shaped 6M x 28, 255 leaves / depth 10 | `nonquant_selective` | 112.4 -> 7.68 | 0.068 (0.067-0.068) | same md5 |
+| same, default plan (`deterministic=false`, the cost rule's fixed point) | `nonquant_selective` | 116.3 -> 7.65 | 0.067 (0.060-0.068) | same md5 |
+| same, 255 leaves / unbounded | `nonquant_selective` | 121.5 -> 8.86 | 0.073 (0.072-0.085) | same md5 |
+| same, 1023 leaves / depth 10, `device_tree:off` | `plan_off` | 119.2 -> 7.99 | 0.067 (0.066-0.068) | same md5 |
+| same, 1023 leaves / depth 10 (complete device tree, control) | device tree | 7.64 -> 7.59 | 0.988 (0.859-1.027) | same md5 |
+| year-shaped 515K x 90, regression, 255 leaves / depth 10 | `nonquant_selective` | 38.2 -> 4.09 | 0.107 (0.107-0.108) | md5 differs |
+| covtype 7-class, 63 leaves / unbounded | `nonquant_selective` | 36.6 -> 10.5 | 0.287 (0.285-0.290) | same md5 |
+| Numerai v6 2M x 1017, `feature_fraction=0.2`, 255 leaves / depth 10 (compact view) | `nonquant_selective` | 11.6 -> 12.0 | 1.013 (0.910-1.353) | same md5 |
+
+In the off arm `CUDAConstructHistogramDenseGMDeterministicBatchedKernel` is 95.5% of the GPU kernel time on the first
+row (nsys, 30 rounds; 30 ms for the 6M-row root against 1.3 ms for the fixed-point kernel).
 
 Measured (RTX 5090, strict A/B, 6 alternating pairs, 1000 rounds, master `4a5f88ef` (the graph loop) vs this change,
 md5 equal in every arm): nonquantized-control (128 leaves / depth 7, regression) 0.995 -> 0.708 s, **1.406x**; fraud

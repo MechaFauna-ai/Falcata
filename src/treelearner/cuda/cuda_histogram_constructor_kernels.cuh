@@ -6207,7 +6207,15 @@ void CUDAHistogramConstructor::LaunchConstructHistogramBatchedKernelInner0(
       (target_blocks + std::max(1, grid_dim_x) - 1) / std::max(1, grid_dim_x)))), 1);
   }
   const bool count_batched = nq_dls == nullptr && CountBatchedEligible();
-  const bool det_batched = nq_dls == nullptr && !count_batched && DetDenseBatchedEligible(num_pairs);
+  // cuda_plan key nonquant_host_fixed: a fixed-point launch keeps its level (the shared-memory integer construct of
+  // the device levels) instead of handing it to the double-slot one
+  const bool host_fixed = nq_fixed_launch_ && FalcataPlan::Get().nonquant_host_fixed;
+  const bool det_batched = nq_dls == nullptr && !count_batched && !host_fixed && DetDenseBatchedEligible(num_pairs);
+  if (nq_dls == nullptr && !count_batched && !nq_host_construct_reported_ && FalcataDebug().diag) {
+    nq_host_construct_reported_ = true;
+    fprintf(stderr, "[hybrid-diag] nonquant host level construct: %s\n",
+            det_batched ? "double_slot" : (nq_fixed_launch_ ? "fixed_point" : "float_atomic"));
+  }
   nq_fixed_kernel_launched_ = nq_fixed_launch_ && !count_batched && !det_batched;
   const int* level_dim_y = nullptr;
   const data_size_t* level_sizes_for_kernel = nullptr;

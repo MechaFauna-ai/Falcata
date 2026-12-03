@@ -21,6 +21,7 @@ bool* FalcataPlan::KeySlot(const std::string& key) {
   if (key == "hybrid") return &hybrid;
   if (key == "nonquant_deterministic") return &nonquant_deterministic;
   if (key == "nonquant_hist_cost") return &nonquant_hist_cost;
+  if (key == "nonquant_host_fixed") return &nonquant_host_fixed;
   if (key == "nonquant_fixed_prescale") return &nonquant_fixed_prescale;
   if (key == "compact_quant") return &compact_quant;
   if (key == "row_batch") return &row_batch;

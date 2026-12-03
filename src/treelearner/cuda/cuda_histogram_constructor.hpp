@@ -1578,6 +1578,8 @@ class CUDAHistogramConstructor {
    *  loop's atomic construct and the det construct+merge must not interleave
    *  within one tree). */
   bool det_batched_allowed_ = true;
+  // FALCATA_DEBUG=diag: the construct of the first host-launched non-quantized level was reported
+  bool nq_host_construct_reported_ = false;
   /*! \brief Slot-row TILE cap for the dense det slab. Normally kDetTileCap;
    *  shrinks when one slot row alone approaches the budget (ultra-wide
    *  histograms floor dy at 1, and kDetTileCap rows of a multi-MB stride
