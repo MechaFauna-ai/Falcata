@@ -20,15 +20,20 @@ namespace Falcata {
  * PCIe on each re-bagging iteration -- work proportional to the DATASET rather
  * than to the sample, and the dominant cost of bagged training.
  *
- * \param num_data          rows in the training set
- * \param bagging_fraction  probability a row is kept
- * \param iter              boosting iteration; part of the Philox counter, so
- *                          each re-bag draws an independent sample
- * \param seed              bagging seed
- * \param scratch           device scratch, resized as needed (flags + scan)
- * \param block_buffer      device scratch for the scan's per-block sums
- * \param out_indices       device buffer of at least num_data entries, filled
- *                          as [in-bag | out-of-bag]
+ * \param num_data               rows in the training set
+ * \param bagging_fraction       probability a row is kept
+ * \param iter                   boosting iteration; part of the Philox counter, so
+ *                               each re-bag draws an independent sample
+ * \param seed                   bagging seed
+ * \param scratch                device scratch, resized as needed (keep bitmask or flags + scan)
+ * \param block_buffer           device scratch for the scan's per-block sums
+ * \param out_indices            device buffer of at least num_data entries, filled
+ *                               as [in-bag | out-of-bag]
+ * \param pinned_bag_cnt         optional reusable pinned host buffer (1 element) for
+ *                               the 4-byte in-bag count readback
+ * \param mapped_bag_cnt_device  optional device alias of pinned_bag_cnt (from
+ *                               MappedHostDevicePointer) so the scan kernel writes the
+ *                               count directly without a separate D2H copy
  * \return number of in-bag rows
  */
 data_size_t CUDABaggingSample(data_size_t num_data,
@@ -37,7 +42,9 @@ data_size_t CUDABaggingSample(data_size_t num_data,
                               int seed,
                               CUDAVector<data_size_t>* scratch,
                               CUDAVector<data_size_t>* block_buffer,
-                              data_size_t* out_indices);
+                              data_size_t* out_indices,
+                              data_size_t* pinned_bag_cnt = nullptr,
+                              data_size_t* mapped_bag_cnt_device = nullptr);
 
 }  // namespace Falcata
 

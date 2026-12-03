@@ -26,7 +26,18 @@ class SampleStrategy {
  public:
   SampleStrategy() : balanced_bagging_(false), bagging_runner_(0, bagging_rand_block_), need_resize_gradients_(false) {}
 
-  virtual ~SampleStrategy() {}
+  SampleStrategy(const SampleStrategy&) = delete;
+  SampleStrategy& operator=(const SampleStrategy&) = delete;
+
+  virtual ~SampleStrategy() {
+    #ifdef USE_CUDA
+    if (cuda_bag_pinned_cnt_ != nullptr) {
+      (void)cudaFreeHost(cuda_bag_pinned_cnt_);
+      cuda_bag_pinned_cnt_ = nullptr;
+      cuda_bag_mapped_cnt_device_ = nullptr;
+    }
+    #endif  // USE_CUDA
+  }
 
   static SampleStrategy* CreateSampleStrategy(const Config* config, const Dataset* train_data, const ObjectiveFunction* objective_function, int num_tree_per_iteration);
 
@@ -69,8 +80,9 @@ class SampleStrategy {
   * the iterations after any reset (even one that changes nothing) redraw the samples of the first iterations. A new
   * bagging_seed, a new dataset (force) or a first call builds them afresh.
   */
-  void ResetBaggingRands(bool force) {
-    const size_t num_blocks = static_cast<size_t>((num_data_ + bagging_rand_block_ - 1) / bagging_rand_block_);
+  void ResetBaggingRands(bool force, data_size_t sample_count = -1) {
+    const data_size_t count = sample_count >= 0 ? sample_count : num_data_;
+    const size_t num_blocks = static_cast<size_t>((count + bagging_rand_block_ - 1) / bagging_rand_block_);
     if (!force && bagging_rands_.size() == num_blocks && bagging_rands_seed_ == config_->bagging_seed) {
       return;
     }
@@ -104,9 +116,12 @@ class SampleStrategy {
   #ifdef USE_CUDA
   /*! \brief Buffer for bag_data_indices_ on GPU, used only with cuda */
   CUDAVector<data_size_t> cuda_bag_data_indices_;
-  /*! \brief device scratch for the on-device sampler (flags + prefix scan) */
+  /*! \brief device scratch for the on-device sampler (keep bitmask or flags + prefix scan) */
   CUDAVector<data_size_t> cuda_bag_scratch_;
   CUDAVector<data_size_t> cuda_bag_block_buffer_;
+  /*! \brief reusable pinned (and mapped when supported) host scalar for the 4-byte in-bag count readback */
+  data_size_t* cuda_bag_pinned_cnt_ = nullptr;
+  data_size_t* cuda_bag_mapped_cnt_device_ = nullptr;
   #endif  // USE_CUDA
 };
 

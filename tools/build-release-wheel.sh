@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
-# Build the release wheel (CUDA 13): prebuilt CUDA binary for the architectures
-# users actually train on (sm_75 upward). No PTX -- a device outside this list
-# gets an actionable error at first use (CheckCUDADeviceSupportsThisBuild)
-# pointing at the sdist, which auto-detects the local GPU. Run inside a
-# manylinux container for a publishable platform tag; see the release checklist.
+# Build the release wheel (CUDA 13): prebuilt CUDA binary with a cubin for each
+# architecture family users train on (sm_75 upward) plus compute_120 PTX, which
+# the driver JIT-compiles on a newer GPU than the list covers (once; the driver
+# caches the result). CheckCUDADeviceSupportsThisBuild warns on such a device and
+# fails with an actionable error, pointing at the sdist, on one older than sm_75.
+# Run inside a manylinux container for a publishable platform tag; see the
+# release checklist.
 #
 #   FALCATA_WHEEL_ARCHS  override the architecture list
 set -euo pipefail
@@ -12,12 +14,13 @@ HERE="$(cd "$(dirname "$0")/.." && pwd)"
 # Cubins are upward-compatible within a major: 80/86/89 cover all Ampere and
 # Ada, 100 covers sm_100 (B200/GB200) and sm_103 (GB300), 120 covers RTX 50xx and sm_121.
 # Pascal/Volta (P100, GTX 10xx, V100) users build from source with CUDA 12.x.
-# PTX would be useless until CheckCUDADeviceSupportsThisBuild accepts an
-# unknown major that a -virtual entry can JIT; follow-up, not 1.1.
-ARCHS="${FALCATA_WHEEL_ARCHS:-75-real;80-real;86-real;89-real;90-real;100-real;120-real}"
+# Size-mode fatbin compression keeps the cubins compressed in the library
+# (about 7% of their raw size); the driver decompresses a module when it
+# loads it.
+ARCHS="${FALCATA_WHEEL_ARCHS:-75-real;80-real;86-real;89-real;90-real;100-real;120-real;120-virtual}"
 
 cd "$HERE"
-CMAKE_ARGS="-DCMAKE_CUDA_ARCHITECTURES=${ARCHS} -DUSE_NCCL=ON -DFALCATA_CUDA_LINEINFO=OFF" \
+CMAKE_ARGS="-DCMAKE_CUDA_ARCHITECTURES=${ARCHS} -DUSE_NCCL=ON -DFALCATA_CUDA_LINEINFO=OFF -DFALCATA_CUDA_FATBIN_COMPRESSION=size" \
   sh build-python.sh bdist_wheel --cuda
 
 # manylinux tag + graft libgomp; libcuda comes from the user's driver

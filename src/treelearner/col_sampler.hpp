@@ -38,8 +38,10 @@ class ColSampler {
   }
 
   void SetTrainingData(const Dataset* train_data) {
+    InvalidatePeek();
     train_data_ = train_data;
     is_feature_used_.resize(train_data_->num_features(), 1);
+    all_features_used_.assign(train_data_->num_features(), 1);
     valid_feature_indices_ = train_data->ValidFeatureIndices();
     if (fraction_bytree_ >= 1.0f) {
       need_reset_bytree_ = false;
@@ -53,11 +55,13 @@ class ColSampler {
   }
 
   void SetConfig(const Config* config) {
+    InvalidatePeek();
     fraction_bytree_ = config->feature_fraction;
     fraction_bynode_ = config->feature_fraction_bynode;
     // reset_parameter can change interaction_constraints too; a copy made only at construction kept the old ones
     SetInteractionConstraints(config);
     is_feature_used_.resize(train_data_->num_features(), 1);
+    all_features_used_.assign(train_data_->num_features(), 1);
     // seed is changed
     if (seed_ != config->feature_fraction_seed) {
       seed_ = config->feature_fraction_seed;
@@ -77,6 +81,15 @@ class ColSampler {
 
   void ResetByTree() {
     if (need_reset_bytree_) {
+      if (peeked_valid_ && peeked_rng_before_ == random_.State() &&
+          peeked_mask_.size() == is_feature_used_.size()) {
+        is_feature_used_.swap(peeked_mask_);
+        used_feature_indices_.swap(peeked_used_feature_indices_);
+        random_ = peeked_rng_after_;
+        peeked_valid_ = false;
+        return;
+      }
+      peeked_valid_ = false;
       // std::fill, not memset: with no used features the vector is empty and data() may be
       // null, which memset must not receive even for 0 bytes (UBSan: nonnull-attribute)
       std::fill(is_feature_used_.begin(), is_feature_used_.end(), 0);
@@ -91,6 +104,7 @@ class ColSampler {
         is_feature_used_[inner_feature_index] = 1;
       }
     } else {
+      peeked_valid_ = false;
       std::fill(is_feature_used_.begin(), is_feature_used_.end(), 1);
     }
   }
@@ -101,6 +115,38 @@ class ColSampler {
   /*! \brief The current per-tree sample (indices into the valid features; meaningful when need_reset_bytree()) */
   const std::vector<int>& used_feature_indices() const { return used_feature_indices_; }
 
+  /*! \brief Drop any cached next-tree peek without touching RNG state. */
+  void InvalidatePeek() { peeked_valid_ = false; }
+
+  /*!
+   * \brief Compute the next tree's per-tree feature mask without mutating this sampler's RNG state or active mask.
+   *        Caches the sample + post-draw RNG state so an immediate ResetByTree() consumes it in O(1) while any
+   *        early stopping, config reset, or intervening RNG draw leaves random_ untouched and falls back cleanly.
+   */
+  bool PeekNextByTree(std::vector<int8_t>* mask_out) {
+    if (!need_reset_bytree_) {
+      return false;
+    }
+    const unsigned int cur_state = random_.State();
+    if (!peeked_valid_ || peeked_rng_before_ != cur_state ||
+        peeked_mask_.size() != is_feature_used_.size()) {
+      peeked_rng_before_ = cur_state;
+      Random peek_rng = random_;
+      peeked_used_feature_indices_ = peek_rng.Sample(
+          static_cast<int>(valid_feature_indices_.size()), used_cnt_bytree_);
+      peeked_rng_after_ = peek_rng;
+      peeked_mask_.assign(is_feature_used_.size(), 0);
+      for (const int idx : peeked_used_feature_indices_) {
+        const int used_feature = valid_feature_indices_[idx];
+        const int inner_feature_index = train_data_->InnerFeatureIndex(used_feature);
+        peeked_mask_[inner_feature_index] = 1;
+      }
+      peeked_valid_ = true;
+    }
+    *mask_out = peeked_mask_;
+    return true;
+  }
+
   /*!
    * \brief Install a per-tree sample drawn by another sampler of the same config and data (the CUDA forest trainer,
    *        cuda_plan key forest_batched, draws every tree's sample in tree order with one sampler and hands each to
@@ -108,6 +154,7 @@ class ColSampler {
    *        without a per-tree sample. Does not touch the shared stream.
    */
   void SetByTreeSample(const std::vector<int>& used_feature_indices) {
+    InvalidatePeek();
     if (!need_reset_bytree_) {
       return;
     }
@@ -118,95 +165,23 @@ class ColSampler {
     }
   }
 
-  std::vector<int8_t> GetByNode(const Tree* tree, int leaf) {
-    // get interaction constraints for current branch
-    std::unordered_set<int> allowed_features;
-    if (!interaction_constraints_.empty()) {
-      std::vector<int> branch_features = tree->branch_features(leaf);
-      allowed_features.insert(branch_features.begin(), branch_features.end());
-      for (const auto& constraint : interaction_constraints_) {
-        int num_feat_found = 0;
-        if (branch_features.size() == 0) {
-          allowed_features.insert(constraint.begin(), constraint.end());
-        }
-        for (int feat : branch_features) {
-          if (constraint.count(feat) == 0) {
-            break;
-          }
-          ++num_feat_found;
-          if (num_feat_found == static_cast<int>(branch_features.size())) {
-            allowed_features.insert(constraint.begin(), constraint.end());
-            break;
-          }
-        }
-      }
+  const std::vector<int8_t>& GetByNode(const Tree* tree, int leaf,
+                                       std::vector<int8_t>* out) {
+    InvalidatePeek();
+    if (fraction_bynode_ >= 1.0f && interaction_constraints_.empty()) {
+      return all_features_used_;
     }
+    GetByNodeSlow(tree, leaf, out);
+    return *out;
+  }
 
-    std::vector<int8_t> ret(train_data_->num_features(), 0);
-    if (fraction_bynode_ >= 1.0f) {
-      if (interaction_constraints_.empty()) {
-        return std::vector<int8_t>(train_data_->num_features(), 1);
-      } else {
-        for (int feat : allowed_features) {
-          int inner_feat = train_data_->InnerFeatureIndex(feat);
-          if (inner_feat >= 0) {
-            ret[inner_feat] = 1;
-          }
-        }
-        return ret;
-      }
+  std::vector<int8_t> GetByNode(const Tree* tree, int leaf) {
+    InvalidatePeek();
+    if (fraction_bynode_ >= 1.0f && interaction_constraints_.empty()) {
+      return all_features_used_;
     }
-    if (need_reset_bytree_) {
-      auto used_feature_cnt = GetCnt(used_feature_indices_.size(), fraction_bynode_);
-      std::vector<int>* allowed_used_feature_indices;
-      std::vector<int> filtered_feature_indices;
-      if (interaction_constraints_.empty()) {
-        allowed_used_feature_indices = &used_feature_indices_;
-      } else {
-        for (int feat_ind : used_feature_indices_) {
-          if (allowed_features.count(valid_feature_indices_[feat_ind]) == 1) {
-            filtered_feature_indices.push_back(feat_ind);
-          }
-        }
-        used_feature_cnt = std::min(used_feature_cnt, static_cast<int>(filtered_feature_indices.size()));
-        allowed_used_feature_indices = &filtered_feature_indices;
-      }
-      auto sampled_indices = random_.Sample(
-          static_cast<int>((*allowed_used_feature_indices).size()), used_feature_cnt);
-      int omp_loop_size = static_cast<int>(sampled_indices.size());
-#pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static, 512) if (omp_loop_size >= 1024)
-      for (int i = 0; i < omp_loop_size; ++i) {
-        int used_feature =
-            valid_feature_indices_[(*allowed_used_feature_indices)[sampled_indices[i]]];
-        int inner_feature_index = train_data_->InnerFeatureIndex(used_feature);
-        ret[inner_feature_index] = 1;
-      }
-    } else {
-      auto used_feature_cnt =
-          GetCnt(valid_feature_indices_.size(), fraction_bynode_);
-      std::vector<int>* allowed_valid_feature_indices;
-      std::vector<int> filtered_feature_indices;
-      if (interaction_constraints_.empty()) {
-        allowed_valid_feature_indices = &valid_feature_indices_;
-      } else {
-        for (int feat : valid_feature_indices_) {
-          if (allowed_features.count(feat) == 1) {
-            filtered_feature_indices.push_back(feat);
-          }
-        }
-        allowed_valid_feature_indices = &filtered_feature_indices;
-        used_feature_cnt = std::min(used_feature_cnt, static_cast<int>(filtered_feature_indices.size()));
-      }
-      auto sampled_indices = random_.Sample(
-          static_cast<int>((*allowed_valid_feature_indices).size()), used_feature_cnt);
-      int omp_loop_size = static_cast<int>(sampled_indices.size());
-#pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static, 512) if (omp_loop_size >= 1024)
-      for (int i = 0; i < omp_loop_size; ++i) {
-        int used_feature = (*allowed_valid_feature_indices)[sampled_indices[i]];
-        int inner_feature_index = train_data_->InnerFeatureIndex(used_feature);
-        ret[inner_feature_index] = 1;
-      }
-    }
+    std::vector<int8_t> ret;
+    GetByNodeSlow(tree, leaf, &ret);
     return ret;
   }
 
@@ -301,11 +276,104 @@ class ColSampler {
   int used_cnt_bytree_;
   int seed_;
   Random random_;
+  bool peeked_valid_ = false;
+  unsigned int peeked_rng_before_ = 0;
+  Random peeked_rng_after_{0};
+  std::vector<int8_t> peeked_mask_;
+  std::vector<int> peeked_used_feature_indices_;
   std::vector<int8_t> is_feature_used_;
+  std::vector<int8_t> all_features_used_;
   std::vector<int> used_feature_indices_;
   std::vector<int> valid_feature_indices_;
   /*! \brief interaction constraints index in original (raw data) features */
   std::vector<std::unordered_set<int>> interaction_constraints_;
+
+  void GetByNodeSlow(const Tree* tree, int leaf, std::vector<int8_t>* out) {
+    std::unordered_set<int> allowed_features;
+    if (!interaction_constraints_.empty()) {
+      std::vector<int> branch_features = tree->branch_features(leaf);
+      allowed_features.insert(branch_features.begin(), branch_features.end());
+      for (const auto& constraint : interaction_constraints_) {
+        int num_feat_found = 0;
+        if (branch_features.size() == 0) {
+          allowed_features.insert(constraint.begin(), constraint.end());
+        }
+        for (int feat : branch_features) {
+          if (constraint.count(feat) == 0) {
+            break;
+          }
+          ++num_feat_found;
+          if (num_feat_found == static_cast<int>(branch_features.size())) {
+            allowed_features.insert(constraint.begin(), constraint.end());
+            break;
+          }
+        }
+      }
+    }
+
+    auto& ret = *out;
+    ret.assign(train_data_->num_features(), 0);
+    if (fraction_bynode_ >= 1.0f) {
+      for (int feat : allowed_features) {
+        int inner_feat = train_data_->InnerFeatureIndex(feat);
+        if (inner_feat >= 0) {
+          ret[inner_feat] = 1;
+        }
+      }
+      return;
+    }
+    if (need_reset_bytree_) {
+      auto used_feature_cnt = GetCnt(used_feature_indices_.size(), fraction_bynode_);
+      std::vector<int>* allowed_used_feature_indices;
+      std::vector<int> filtered_feature_indices;
+      if (interaction_constraints_.empty()) {
+        allowed_used_feature_indices = &used_feature_indices_;
+      } else {
+        for (int feat_ind : used_feature_indices_) {
+          if (allowed_features.count(valid_feature_indices_[feat_ind]) == 1) {
+            filtered_feature_indices.push_back(feat_ind);
+          }
+        }
+        used_feature_cnt = std::min(used_feature_cnt, static_cast<int>(filtered_feature_indices.size()));
+        allowed_used_feature_indices = &filtered_feature_indices;
+      }
+      auto sampled_indices = random_.Sample(
+          static_cast<int>((*allowed_used_feature_indices).size()), used_feature_cnt);
+      int omp_loop_size = static_cast<int>(sampled_indices.size());
+#pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static, 512) if (omp_loop_size >= 1024)
+      for (int i = 0; i < omp_loop_size; ++i) {
+        int used_feature =
+            valid_feature_indices_[(*allowed_used_feature_indices)[sampled_indices[i]]];
+        int inner_feature_index = train_data_->InnerFeatureIndex(used_feature);
+        ret[inner_feature_index] = 1;
+      }
+    } else {
+      auto used_feature_cnt =
+          GetCnt(valid_feature_indices_.size(), fraction_bynode_);
+      std::vector<int>* allowed_valid_feature_indices;
+      std::vector<int> filtered_feature_indices;
+      if (interaction_constraints_.empty()) {
+        allowed_valid_feature_indices = &valid_feature_indices_;
+      } else {
+        for (int feat : valid_feature_indices_) {
+          if (allowed_features.count(feat) == 1) {
+            filtered_feature_indices.push_back(feat);
+          }
+        }
+        allowed_valid_feature_indices = &filtered_feature_indices;
+        used_feature_cnt = std::min(used_feature_cnt, static_cast<int>(filtered_feature_indices.size()));
+      }
+      auto sampled_indices = random_.Sample(
+          static_cast<int>((*allowed_valid_feature_indices).size()), used_feature_cnt);
+      int omp_loop_size = static_cast<int>(sampled_indices.size());
+#pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static, 512) if (omp_loop_size >= 1024)
+      for (int i = 0; i < omp_loop_size; ++i) {
+        int used_feature = (*allowed_valid_feature_indices)[sampled_indices[i]];
+        int inner_feature_index = train_data_->InnerFeatureIndex(used_feature);
+        ret[inner_feature_index] = 1;
+      }
+    }
+  }
 
   void SetInteractionConstraints(const Config* config) {
     interaction_constraints_.clear();

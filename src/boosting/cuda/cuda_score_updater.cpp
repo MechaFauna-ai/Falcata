@@ -85,7 +85,16 @@ inline void CUDAScoreUpdater::AddScore(const Tree* tree, int cur_tree_id) {
     // the host, through cuda_score_'s device pointer: a segfault when update(train_set=...) or a validation set
     // rescored such a model. A constant goes through the device kernel, anything else through the host evaluator.
     if (tree->num_leaves() <= 1) {
-      AddScore(tree->LeafOutput(0), cur_tree_id);
+      const int num_planes = std::max(tree->leaf_value_dim(), 1);
+      const size_t total_score_size = static_cast<size_t>(num_data_) * static_cast<size_t>(num_planes);
+      CHECK_LE(offset + total_score_size, cuda_score_.Size());
+      if (num_planes > 1) {
+        for (int t = 0; t < num_planes; ++t) {
+          AddScore(tree->LeafOutput(0, t), cur_tree_id + t);
+        }
+      } else {
+        AddScore(tree->LeafOutput(0), cur_tree_id);
+      }
     } else {
       ScoreLinearTreeOnHost(tree, offset, nullptr, 0);
     }
@@ -93,7 +102,9 @@ inline void CUDAScoreUpdater::AddScore(const Tree* tree, int cur_tree_id) {
   }
   tree->AddPredictionToScore(data_, num_data_, cuda_score_.RawData() + offset);
   if (!boosting_on_cuda_) {
-    CopyFromCUDADeviceToHost<double>(score_.data() + offset, cuda_score_.RawData() + offset, static_cast<size_t>(num_data_), __FILE__, __LINE__);
+    const size_t copy_size = static_cast<size_t>(num_data_) * static_cast<size_t>(std::max(tree->leaf_value_dim(), 1));
+    CHECK_LE(offset + copy_size, score_.size());
+    CopyFromCUDADeviceToHost<double>(score_.data() + offset, cuda_score_.RawData() + offset, copy_size, __FILE__, __LINE__);
   }
 }
 
@@ -185,9 +196,12 @@ void CUDAScoreUpdater::ScoreLinearTreeOnHost(const Tree* tree, size_t offset,
   // while data_ is the narrower refit one, and the host evaluator dereferences
   // those and segfaults. That overload has its own linear path on the device
   // (CUDASingleGPUTreeLearner::AddPredictionToScore).
-  std::vector<double> host_score(static_cast<size_t>(num_data_));
+  const size_t num_planes = static_cast<size_t>(std::max(tree->leaf_value_dim(), 1));
+  const size_t total_score_size = static_cast<size_t>(num_data_) * num_planes;
+  CHECK_LE(offset + total_score_size, cuda_score_.Size());
+  std::vector<double> host_score(total_score_size);
   CopyFromCUDADeviceToHost<double>(host_score.data(), cuda_score_.RawData() + offset,
-                                   static_cast<size_t>(num_data_), __FILE__, __LINE__);
+                                   total_score_size, __FILE__, __LINE__);
   if (data_indices == nullptr) {
     tree->Tree::AddPredictionToScore(data_, num_data_, host_score.data());
   } else {
@@ -200,8 +214,9 @@ void CUDAScoreUpdater::ScoreLinearTreeOnHost(const Tree* tree, size_t offset,
     tree->Tree::AddPredictionToScore(data_, host_indices.data(), data_cnt, host_score.data());
   }
   CopyFromHostToCUDADevice<double>(cuda_score_.RawData() + offset, host_score.data(),
-                                   static_cast<size_t>(num_data_), __FILE__, __LINE__);
+                                   total_score_size, __FILE__, __LINE__);
   if (!boosting_on_cuda_) {
+    CHECK_LE(offset + total_score_size, score_.size());
     std::copy(host_score.begin(), host_score.end(), score_.data() + offset);
   }
 }
@@ -211,7 +226,9 @@ inline void CUDAScoreUpdater::AddScore(const TreeLearner* tree_learner, const Tr
   const size_t offset = static_cast<size_t>(num_data_) * cur_tree_id;
   tree_learner->AddPredictionToScore(tree, cuda_score_.RawData() + offset);
   if (!boosting_on_cuda_) {
-    CopyFromCUDADeviceToHost<double>(score_.data() + offset, cuda_score_.RawData() + offset, static_cast<size_t>(num_data_), __FILE__, __LINE__);
+    const size_t copy_size = static_cast<size_t>(num_data_) * static_cast<size_t>(std::max(tree->leaf_value_dim(), 1));
+    CHECK_LE(offset + copy_size, score_.size());
+    CopyFromCUDADeviceToHost<double>(score_.data() + offset, cuda_score_.RawData() + offset, copy_size, __FILE__, __LINE__);
   }
 }
 
@@ -237,7 +254,9 @@ inline void CUDAScoreUpdater::AddScore(const Tree* tree, const data_size_t* data
   }
   tree->AddPredictionToScore(data_, data_indices, data_cnt, cuda_score_.RawData() + offset);
   if (!boosting_on_cuda_) {
-    CopyFromCUDADeviceToHost<double>(score_.data() + offset, cuda_score_.RawData() + offset, static_cast<size_t>(num_data_), __FILE__, __LINE__);
+    const size_t copy_size = static_cast<size_t>(num_data_) * static_cast<size_t>(std::max(tree->leaf_value_dim(), 1));
+    CHECK_LE(offset + copy_size, score_.size());
+    CopyFromCUDADeviceToHost<double>(score_.data() + offset, cuda_score_.RawData() + offset, copy_size, __FILE__, __LINE__);
   }
 }
 

@@ -10,6 +10,7 @@
 #include <Falcata/network.h>
 #include <Falcata/objective_function.h>
 #include <Falcata/utils/common.h>
+#include <Falcata/utils/threading.h>
 
 #include <string>
 #include <algorithm>
@@ -139,6 +140,10 @@ class CrossEntropy: public ObjectiveFunction {
     output[0] = 1.0f / (1.0f + std::exp(-input[0]));
   }
 
+  OutputTransform DescribeOutputTransform() const override {
+    return OutputTransform{OutputTransformKind::kSigmoid, 1.0};
+  }
+
   std::string ToString() const override {
     std::stringstream str_buf;
     str_buf << GetName();
@@ -147,22 +152,22 @@ class CrossEntropy: public ObjectiveFunction {
 
   // implement custom average to boost from (if enabled among options)
   double BoostFromScore(int) const override {
-    double suml = 0.0f;
-    double sumw = 0.0f;
+    double suml = 0.0;
+    double sumw = 0.0;
     if (weights_ != nullptr) {
-      #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static) reduction(+:suml, sumw) if (!deterministic_)
-
-      for (data_size_t i = 0; i < num_data_; ++i) {
-        suml += static_cast<double>(label_[i]) * weights_[i];
-        sumw += weights_[i];
-      }
+      auto sums = Threading::ParallelSum2<data_size_t>(
+          num_data_, deterministic_, [this](data_size_t i, double* sl, double* sw) {
+            *sl += static_cast<double>(label_[i]) * weights_[i];
+            *sw += weights_[i];
+          });
+      suml = sums.first;
+      sumw = sums.second;
     } else {
       sumw = static_cast<double>(num_data_);
-      #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static) reduction(+:suml) if (!deterministic_)
-
-      for (data_size_t i = 0; i < num_data_; ++i) {
-        suml += label_[i];
-      }
+      suml = Threading::ParallelSum<data_size_t>(
+          num_data_, deterministic_, [this](data_size_t i) {
+            return static_cast<double>(label_[i]);
+          });
     }
     // the machines' label sums, as BinaryLogloss does: the boosting averages the init scores of the machines,
     // and an average of local scores is not the global one when the machines hold different numbers of rows
@@ -284,6 +289,10 @@ class CrossEntropyLambda: public ObjectiveFunction {
     output[0] = std::max(input[0], 0.0) + std::log1p(std::exp(-std::fabs(input[0])));
   }
 
+  OutputTransform DescribeOutputTransform() const override {
+    return OutputTransform{OutputTransformKind::kSoftplus, 1.0};
+  }
+
   std::string ToString() const override {
     std::stringstream str_buf;
     str_buf << GetName();
@@ -291,22 +300,22 @@ class CrossEntropyLambda: public ObjectiveFunction {
   }
 
   double BoostFromScore(int) const override {
-    double suml = 0.0f;
-    double sumw = 0.0f;
+    double suml = 0.0;
+    double sumw = 0.0;
     if (weights_ != nullptr) {
-      #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static) reduction(+:suml, sumw) if (!deterministic_)
-
-      for (data_size_t i = 0; i < num_data_; ++i) {
-        suml += static_cast<double>(label_[i]) * weights_[i];
-        sumw += weights_[i];
-      }
+      auto sums = Threading::ParallelSum2<data_size_t>(
+          num_data_, deterministic_, [this](data_size_t i, double* sl, double* sw) {
+            *sl += static_cast<double>(label_[i]) * weights_[i];
+            *sw += weights_[i];
+          });
+      suml = sums.first;
+      sumw = sums.second;
     } else {
       sumw = static_cast<double>(num_data_);
-      #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static) reduction(+:suml) if (!deterministic_)
-
-      for (data_size_t i = 0; i < num_data_; ++i) {
-        suml += label_[i];
-      }
+      suml = Threading::ParallelSum<data_size_t>(
+          num_data_, deterministic_, [this](data_size_t i) {
+            return static_cast<double>(label_[i]);
+          });
     }
     // the machines' label sums, as BinaryLogloss does: the boosting averages the init scores of the machines,
     // and an average of local scores is not the global one when the machines hold different numbers of rows

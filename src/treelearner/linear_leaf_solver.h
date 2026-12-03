@@ -16,13 +16,28 @@
 #include <Falcata/meta.h>
 #include <Falcata/tree.h>
 
-#include <Eigen/Dense>
-
 #include <vector>
 
 namespace Falcata {
 
 namespace LinearLeafSolver {
+
+// Solve coeffs = -(XtHX + lambda*I_features)^-1 * Xtg via full-pivoting LU
+// (PAQ = LU) with column-major pivot tie-breaking and Higham's rank threshold
+// max_pivot * eps * n. Rank counting stops at the first diagonal <= threshold
+// so back-substitution never divides by a sub-threshold pivot.
+//   n:          matrix dimension (num_feat + 1 >= 1)
+//   xthx:       upper-triangle (row-major) of the n x n symmetric gram,
+//               length n * (n + 1) / 2
+//   xtg:        length n right-hand side (last entry is the constant term)
+//   lambda:     ridge penalty added to diagonal entries 0 .. n-2
+//   out_coeffs: length n output buffer (may alias xtg)
+// Returns true on success (including finite rank-0 systems, which yield zeros).
+// Returns false if n <= 0, any input is non-finite, or intermediate/output
+// arithmetic overflows to non-finite; when n > 0, out_coeffs is zeroed on
+// failure.
+bool SolveNormalEquations(int n, const double* xthx, const double* xtg,
+                          double lambda, double* out_coeffs);
 
 // Solve coeffs = -(XtHX + lambda*I_features)^-1 * Xtg for one leaf, prune
 // near-zero coefficients (non-refit) or blend with the old model (refit), and
@@ -32,59 +47,12 @@ namespace LinearLeafSolver {
 //   xtg:  length num_feat+1 (last entry is the constant term)
 //   features_inner: num_feat inner feature indices, paired with the first
 //                   num_feat coefficients
-inline void SolveAndStore(Tree* tree, int leaf, int num_feat,
-                          const double* xthx, const double* xtg,
-                          const std::vector<int>& features_inner,
-                          const Dataset* train_data, double lambda,
-                          bool is_refit, double decay_rate, double shrinkage,
-                          const std::vector<int>& old_coeff_idx) {
-  Eigen::MatrixXd XTHX_mat(num_feat + 1, num_feat + 1);
-  Eigen::MatrixXd XTg_mat(num_feat + 1, 1);
-  int j = 0;
-  for (int feat1 = 0; feat1 < num_feat + 1; ++feat1) {
-    for (int feat2 = feat1; feat2 < num_feat + 1; ++feat2) {
-      XTHX_mat(feat1, feat2) = xthx[j];
-      XTHX_mat(feat2, feat1) = XTHX_mat(feat1, feat2);
-      if ((feat1 == feat2) && (feat1 < num_feat)) {
-        XTHX_mat(feat1, feat2) += lambda;
-      }
-      ++j;
-    }
-    XTg_mat(feat1) = xtg[feat1];
-  }
-  // explicit inverse matches upstream LightGBM's linear-leaf numerics; solve() would change fitted coefficients
-  Eigen::MatrixXd coeffs = -XTHX_mat.fullPivLu().inverse() * XTg_mat;
-  std::vector<double> coeffs_vec;
-  std::vector<int> features_new;
-  const std::vector<double> old_coeffs = tree->LeafCoeffs(leaf);
-  for (int i = 0; i < num_feat; ++i) {
-    if (is_refit) {
-      features_new.push_back(features_inner[i]);
-      // old_coeff_idx maps position i back to the original coefficient, since
-      // some features may have been skipped (absent from the refit dataset).
-      const int old_i = old_coeff_idx[i];
-      coeffs_vec.push_back(decay_rate * old_coeffs[old_i] + (1.0 - decay_rate) * coeffs(i) * shrinkage);
-    } else {
-      if (coeffs(i) < -kZeroThreshold || coeffs(i) > kZeroThreshold) {
-        coeffs_vec.push_back(coeffs(i));
-        features_new.push_back(features_inner[i]);
-      }
-    }
-  }
-  tree->SetLeafFeaturesInner(leaf, features_new);
-  std::vector<int> features_raw(features_new.size());
-  for (size_t i = 0; i < features_new.size(); ++i) {
-    features_raw[i] = train_data->RealFeatureIndex(features_new[i]);
-  }
-  tree->SetLeafFeatures(leaf, features_raw);
-  tree->SetLeafCoeffs(leaf, coeffs_vec);
-  if (is_refit) {
-    const double old_const = tree->LeafConst(leaf);
-    tree->SetLeafConst(leaf, decay_rate * old_const + (1.0 - decay_rate) * coeffs(num_feat) * shrinkage);
-  } else {
-    tree->SetLeafConst(leaf, coeffs(num_feat));
-  }
-}
+void SolveAndStore(Tree* tree, int leaf, int num_feat,
+                   const double* xthx, const double* xtg,
+                   const std::vector<int>& features_inner,
+                   const Dataset* train_data, double lambda,
+                   bool is_refit, double decay_rate, double shrinkage,
+                   const std::vector<int>& old_coeff_idx);
 
 }  // namespace LinearLeafSolver
 

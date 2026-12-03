@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <limits>
@@ -109,6 +110,10 @@ class RankingObjective : public ObjectiveFunction {
 
   bool NeedAccuratePrediction() const override { return false; }
 
+  OutputTransform DescribeOutputTransform() const override {
+    return OutputTransform{OutputTransformKind::kNone, 1.0};
+  }
+
  protected:
   int seed_;
   data_size_t num_queries_;
@@ -179,103 +184,55 @@ class LambdarankNDCG : public RankingObjective {
     ConstructSigmoidTable();
   }
 
+  void GetGradientsWithSampledQueries(const double* score,
+                                      const data_size_t num_sampled_queries,
+                                      const data_size_t* sampled_query_indices,
+                                      score_t* gradients,
+                                      score_t* hessians) const override {
+    const data_size_t num_queries =
+        (sampled_query_indices == nullptr ? num_queries_ : num_sampled_queries);
+#pragma omp parallel num_threads(OMP_NUM_THREADS())
+    {
+      LambdarankQueryWorkspace ws;
+#pragma omp for schedule(guided) nowait
+      for (data_size_t i = 0; i < num_queries; ++i) {
+        const data_size_t query_index =
+            (sampled_query_indices == nullptr ? i : sampled_query_indices[i]);
+        const data_size_t start = query_boundaries_[query_index];
+        const data_size_t cnt =
+            query_boundaries_[query_index + 1] - query_boundaries_[query_index];
+        const double* query_score = score + start;
+        if (num_position_ids_ > 0) {
+          ws.score_adjusted.resize(static_cast<size_t>(cnt));
+          for (data_size_t j = 0; j < cnt; ++j) {
+            ws.score_adjusted[static_cast<size_t>(j)] =
+                score[start + j] + pos_biases_[positions_[start + j]];
+          }
+          query_score = ws.score_adjusted.data();
+        }
+        GetGradientsForOneQueryImpl(query_index, cnt, label_ + start, query_score,
+                                    gradients + start, hessians + start, &ws);
+        if (weights_ != nullptr) {
+          for (data_size_t j = 0; j < cnt; ++j) {
+            gradients[start + j] =
+                static_cast<score_t>(gradients[start + j] * weights_[start + j]);
+            hessians[start + j] =
+                static_cast<score_t>(hessians[start + j] * weights_[start + j]);
+          }
+        }
+      }
+    }
+    if (num_position_ids_ > 0) {
+      UpdatePositionBiasFactors(gradients, hessians);
+    }
+  }
+
   inline void GetGradientsForOneQuery(data_size_t query_id, data_size_t cnt,
                                       const label_t* label, const double* score,
                                       score_t* lambdas,
                                       score_t* hessians) const override {
-    // an empty query (a zero group count) has no documents to rank; the code below
-    // reads its best-ranked document
-    if (cnt <= 0) {
-      return;
-    }
-    // get max DCG on current query
-    const double inverse_max_dcg = inverse_max_dcgs_[query_id];
-    // initialize with zero
-    for (data_size_t i = 0; i < cnt; ++i) {
-      lambdas[i] = 0.0f;
-      hessians[i] = 0.0f;
-    }
-    // get sorted indices for scores
-    std::vector<data_size_t> sorted_idx(cnt);
-    for (data_size_t i = 0; i < cnt; ++i) {
-      sorted_idx[i] = i;
-    }
-    std::stable_sort(
-        sorted_idx.begin(), sorted_idx.end(),
-        [score](data_size_t a, data_size_t b) { return score[a] > score[b]; });
-    // get best and worst score
-    const double best_score = score[sorted_idx[0]];
-    data_size_t worst_idx = cnt - 1;
-    if (worst_idx > 0 && score[sorted_idx[worst_idx]] == kMinScore) {
-      worst_idx -= 1;
-    }
-    const double worst_score = score[sorted_idx[worst_idx]];
-    double sum_lambdas = 0.0;
-    // start accumulate lambdas by pairs that contain at least one document above truncation level
-    for (data_size_t i = 0; i < cnt - 1 && i < truncation_level_; ++i) {
-      if (score[sorted_idx[i]] == kMinScore) {
-        continue;
-      }
-      for (data_size_t j = i + 1; j < cnt; ++j) {
-        if (score[sorted_idx[j]] == kMinScore) {
-          continue;
-        }
-        // skip pairs with the same labels
-        if (label[sorted_idx[i]] == label[sorted_idx[j]]) {
-          continue;
-        }
-        data_size_t high_rank, low_rank;
-        if (label[sorted_idx[i]] > label[sorted_idx[j]]) {
-          high_rank = i;
-          low_rank = j;
-        } else {
-          high_rank = j;
-          low_rank = i;
-        }
-        const data_size_t high = sorted_idx[high_rank];
-        const int high_label = static_cast<int>(label[high]);
-        const double high_score = score[high];
-        const double high_label_gain = label_gain_[high_label];
-        const double high_discount = DCGCalculator::GetDiscount(high_rank);
-        const data_size_t low = sorted_idx[low_rank];
-        const int low_label = static_cast<int>(label[low]);
-        const double low_score = score[low];
-        const double low_label_gain = label_gain_[low_label];
-        const double low_discount = DCGCalculator::GetDiscount(low_rank);
-
-        const double delta_score = high_score - low_score;
-
-        // get dcg gap
-        const double dcg_gap = high_label_gain - low_label_gain;
-        // get discount of this pair
-        const double paired_discount = fabs(high_discount - low_discount);
-        // get delta NDCG
-        double delta_pair_NDCG = dcg_gap * paired_discount * inverse_max_dcg;
-        // regular the delta_pair_NDCG by score distance
-        if (norm_ && best_score != worst_score) {
-          delta_pair_NDCG /= (0.01f + fabs(delta_score));
-        }
-        // calculate lambda for this pair
-        double p_lambda = GetSigmoid(delta_score);
-        double p_hessian = p_lambda * (1.0f - p_lambda);
-        // update
-        p_lambda *= -sigmoid_ * delta_pair_NDCG;
-        p_hessian *= sigmoid_ * sigmoid_ * delta_pair_NDCG;
-        lambdas[low] -= static_cast<score_t>(p_lambda);
-        hessians[low] += static_cast<score_t>(p_hessian);
-        lambdas[high] += static_cast<score_t>(p_lambda);
-        hessians[high] += static_cast<score_t>(p_hessian);
-        // lambda is negative, so use minus to accumulate
-        sum_lambdas -= 2 * p_lambda;
-      }
-    }
-    if (norm_ && sum_lambdas > 0) {
-      double norm_factor = std::log2(1 + sum_lambdas) / sum_lambdas;
-      for (data_size_t i = 0; i < cnt; ++i) {
-        lambdas[i] = static_cast<score_t>(lambdas[i] * norm_factor);
-        hessians[i] = static_cast<score_t>(hessians[i] * norm_factor);
-      }
-    }
+    LambdarankQueryWorkspace ws;
+    GetGradientsForOneQueryImpl(query_id, cnt, label, score, lambdas, hessians, &ws);
   }
 
   inline double GetSigmoid(double score) const {
@@ -348,6 +305,432 @@ class LambdarankNDCG : public RankingObjective {
   const char* GetName() const override { return "lambdarank"; }
 
  protected:
+  struct ScoreGain {
+    double score;
+    double gain;
+  };
+
+  struct GradHess {
+    score_t lam;
+    score_t hes;
+  };
+
+  struct LambdarankQueryWorkspace {
+    static constexpr data_size_t kStackCap = 256;
+
+    // Inline stack buffers avoid all heap allocations for typical queries (cnt <= 256).
+    DCGCalculator::ScoreIndex stack_score_idx[kStackCap];
+    int stack_label[kStackCap];
+    ScoreGain stack_sg[kStackCap];
+    GradHess stack_gh[kStackCap];
+
+    std::vector<DCGCalculator::ScoreIndex> heap_score_idx;
+    std::vector<int> heap_label;
+    std::vector<ScoreGain> heap_sg;
+    std::vector<GradHess> heap_gh;
+    std::vector<double> score_adjusted;
+
+    DCGCalculator::ScoreIndex* AcquireScoreIdx(data_size_t cnt) {
+      if (cnt <= kStackCap) {
+        return stack_score_idx;
+      }
+      heap_score_idx.resize(static_cast<size_t>(cnt));
+      return heap_score_idx.data();
+    }
+
+    void AcquireGathered(data_size_t cnt, int** labels_out, ScoreGain** sg_out,
+                         GradHess** gh_out) {
+      if (cnt <= kStackCap) {
+        *labels_out = stack_label;
+        *sg_out = stack_sg;
+        *gh_out = stack_gh;
+        return;
+      }
+      const size_t sz = static_cast<size_t>(cnt);
+      heap_label.resize(sz);
+      heap_sg.resize(sz);
+      heap_gh.resize(sz);
+      *labels_out = heap_label.data();
+      *sg_out = heap_sg.data();
+      *gh_out = heap_gh.data();
+    }
+  };
+
+  template <bool DoScoreNorm, bool InSigmoidBounds>
+  inline double AccumulatePairs(const data_size_t effective_cnt,
+                                const double inverse_max_dcg,
+                                const int* sorted_label,
+                                const ScoreGain* sorted_sg,
+                                GradHess* sorted_gh) const {
+    static constexpr data_size_t kChunk = 64;
+    static constexpr double kSignD[2] = {-1.0, 1.0};
+    static constexpr score_t kSignS[2] = {static_cast<score_t>(-1.0f), static_cast<score_t>(1.0f)};
+    const data_size_t max_i =
+        std::min<data_size_t>(effective_cnt - 1, truncation_level_);
+    const double* const discounts = DCGCalculator::GetDiscountPtr();
+    const double* const sigmoid_table = sigmoid_table_.data();
+    const double min_sig = min_sigmoid_input_;
+    const double max_sig = max_sigmoid_input_;
+    const double sig_idx_factor = sigmoid_table_idx_factor_;
+    const int32_t max_sig_idx = static_cast<int32_t>(_sigmoid_bins - 1);
+    const double neg_sigmoid = -sigmoid_;
+    const double sigmoid_sq = sigmoid_ * sigmoid_;
+    double sum_lambdas = 0.0;
+
+    if (effective_cnt <= 16) {
+      for (data_size_t i = 0; i < max_i; ++i) {
+        const int label_i = sorted_label[i];
+        const double score_i = sorted_sg[i].score;
+        const double gain_i = sorted_sg[i].gain;
+        const double discount_i = discounts[i];
+        score_t lam_i = sorted_gh[i].lam;
+        score_t hes_i = sorted_gh[i].hes;
+
+        for (data_size_t j = i + 1; j < effective_cnt; ++j) {
+          const int label_j = sorted_label[j];
+          if (label_i == label_j) {
+            continue;
+          }
+          const int i_higher = static_cast<int>(label_i > label_j);
+          const double sign_d = kSignD[i_higher];
+          const double abs_delta = score_i - sorted_sg[j].score;
+          const double delta_score = abs_delta * sign_d;
+          const double dcg_gap = (gain_i - sorted_sg[j].gain) * sign_d;
+          const double paired_discount = discount_i - discounts[j];
+          double delta_pair_NDCG = (dcg_gap * paired_discount) * inverse_max_dcg;
+          if constexpr (DoScoreNorm) {
+            delta_pair_NDCG /= (0.01f + abs_delta);
+          }
+          int32_t sig_idx;
+          if constexpr (InSigmoidBounds) {
+            sig_idx = static_cast<int32_t>((delta_score - min_sig) * sig_idx_factor);
+          } else {
+            if (delta_score <= min_sig) {
+              sig_idx = 0;
+            } else if (delta_score >= max_sig) {
+              sig_idx = max_sig_idx;
+            } else {
+              sig_idx = static_cast<int32_t>((delta_score - min_sig) * sig_idx_factor);
+            }
+          }
+          const double p_sig = sigmoid_table[sig_idx];
+          const double p_hess_raw = p_sig * (1.0f - p_sig);
+          const double p_lambda = p_sig * (neg_sigmoid * delta_pair_NDCG);
+          const double p_hessian = p_hess_raw * (sigmoid_sq * delta_pair_NDCG);
+          const score_t d_lam = static_cast<score_t>(p_lambda);
+          const score_t d_hes = static_cast<score_t>(p_hessian);
+          const score_t signed_d_lam = d_lam * kSignS[i_higher];
+          sorted_gh[j].lam -= signed_d_lam;
+          sorted_gh[j].hes += d_hes;
+          lam_i += signed_d_lam;
+          hes_i += d_hes;
+          sum_lambdas -= 2 * p_lambda;
+        }
+        sorted_gh[i].lam = lam_i;
+        sorted_gh[i].hes = hes_i;
+      }
+      return sum_lambdas;
+    }
+
+    data_size_t act_j[kChunk + 1];
+    int32_t act_sig_idx[kChunk];
+    double act_ndcg[kChunk];
+    score_t act_sign_s[kChunk];
+
+    for (data_size_t i = 0; i < max_i; ++i) {
+      const int label_i = sorted_label[i];
+      const double score_i = sorted_sg[i].score;
+      const double gain_i = sorted_sg[i].gain;
+      const double discount_i = discounts[i];
+      score_t lam_i = sorted_gh[i].lam;
+      score_t hes_i = sorted_gh[i].hes;
+
+      for (data_size_t j_begin = i + 1; j_begin < effective_cnt; j_begin += kChunk) {
+        const data_size_t j_end = std::min<data_size_t>(j_begin + kChunk, effective_cnt);
+
+        // Stage 1A: branchless compaction of active j (label_j != label_i) eliminates
+        // random branch mispredictions on equal-label pairs.
+        int n_act = 0;
+        for (data_size_t j = j_begin; j < j_end; ++j) {
+          act_j[n_act] = j;
+          n_act += static_cast<int>(sorted_label[j] != label_i);
+        }
+        if (n_act == 0) {
+          continue;
+        }
+
+        // Stage 1B: branchless delta_pair_NDCG + signed int32 sigmoid index + L1 prefetch
+        // into the 8 MB sigmoid_table_ with zero loop-carried dependencies.
+        for (int k = 0; k < n_act; ++k) {
+          const data_size_t j = act_j[k];
+          const int i_higher = static_cast<int>(label_i > sorted_label[j]);
+          const double sign_d = kSignD[i_higher];
+          // Non-NaN scores are descending, so score_i >= score_j and abs_delta >= 0.
+          const double abs_delta = score_i - sorted_sg[j].score;
+          const double delta_score = abs_delta * sign_d;
+          const double dcg_gap = (gain_i - sorted_sg[j].gain) * sign_d;
+          // Since i < j, discounts[i] > discounts[j], so fabs(high_discount - low_discount) == discount_i - discounts[j].
+          const double paired_discount = discount_i - discounts[j];
+          double delta_pair_NDCG = (dcg_gap * paired_discount) * inverse_max_dcg;
+          if constexpr (DoScoreNorm) {
+            delta_pair_NDCG /= (0.01f + abs_delta);
+          }
+          int32_t sig_idx;
+          if constexpr (InSigmoidBounds) {
+            sig_idx = static_cast<int32_t>((delta_score - min_sig) * sig_idx_factor);
+          } else {
+            if (delta_score <= min_sig) {
+              sig_idx = 0;
+            } else if (delta_score >= max_sig) {
+              sig_idx = max_sig_idx;
+            } else {
+              sig_idx = static_cast<int32_t>((delta_score - min_sig) * sig_idx_factor);
+            }
+          }
+          PREFETCH_T0(sigmoid_table + sig_idx);
+          act_sig_idx[k] = sig_idx;
+          act_ndcg[k] = delta_pair_NDCG;
+          act_sign_s[k] = kSignS[i_higher];
+        }
+
+        // Stage 2: consume prefetched sigmoid values and accumulate in exact ascending j order.
+        for (int k = 0; k < n_act; ++k) {
+          const double p_sig = sigmoid_table[act_sig_idx[k]];
+          const double delta_pair_NDCG = act_ndcg[k];
+          const double p_hess_raw = p_sig * (1.0f - p_sig);
+          const double p_lambda = p_sig * (neg_sigmoid * delta_pair_NDCG);
+          const double p_hessian = p_hess_raw * (sigmoid_sq * delta_pair_NDCG);
+          const score_t d_lam = static_cast<score_t>(p_lambda);
+          const score_t d_hes = static_cast<score_t>(p_hessian);
+          // IEEE-754: x - y == x + (-y) bit-identically (including signed zeros).
+          const score_t signed_d_lam = d_lam * act_sign_s[k];
+          const data_size_t j = act_j[k];
+          sorted_gh[j].lam -= signed_d_lam;
+          sorted_gh[j].hes += d_hes;
+          lam_i += signed_d_lam;
+          hes_i += d_hes;
+          // lambda is negative, so use minus to accumulate
+          sum_lambdas -= 2 * p_lambda;
+        }
+      }
+      sorted_gh[i].lam = lam_i;
+      sorted_gh[i].hes = hes_i;
+    }
+    return sum_lambdas;
+  }
+
+  void GetGradientsForOneQueryFallback(data_size_t query_id, data_size_t cnt,
+                                       const label_t* label, const double* score,
+                                       score_t* lambdas,
+                                       score_t* hessians) const {
+    const double inverse_max_dcg = inverse_max_dcgs_[query_id];
+    for (data_size_t i = 0; i < cnt; ++i) {
+      lambdas[i] = 0.0f;
+      hessians[i] = 0.0f;
+    }
+    std::vector<data_size_t> sorted_idx(static_cast<size_t>(cnt));
+    for (data_size_t i = 0; i < cnt; ++i) {
+      sorted_idx[static_cast<size_t>(i)] = i;
+    }
+    std::stable_sort(
+        sorted_idx.begin(), sorted_idx.end(),
+        [score](data_size_t a, data_size_t b) { return score[a] > score[b]; });
+    const double best_score = score[sorted_idx[0]];
+    data_size_t worst_idx = cnt - 1;
+    if (worst_idx > 0 && score[sorted_idx[static_cast<size_t>(worst_idx)]] == kMinScore) {
+      worst_idx -= 1;
+    }
+    const double worst_score = score[sorted_idx[static_cast<size_t>(worst_idx)]];
+    double sum_lambdas = 0.0;
+    for (data_size_t i = 0; i < cnt - 1 && i < truncation_level_; ++i) {
+      const data_size_t idx_i = sorted_idx[static_cast<size_t>(i)];
+      if (score[idx_i] == kMinScore) {
+        continue;
+      }
+      for (data_size_t j = i + 1; j < cnt; ++j) {
+        const data_size_t idx_j = sorted_idx[static_cast<size_t>(j)];
+        if (score[idx_j] == kMinScore) {
+          continue;
+        }
+        if (label[idx_i] == label[idx_j]) {
+          continue;
+        }
+        data_size_t high_rank, low_rank;
+        if (label[idx_i] > label[idx_j]) {
+          high_rank = i;
+          low_rank = j;
+        } else {
+          high_rank = j;
+          low_rank = i;
+        }
+        const data_size_t high = sorted_idx[static_cast<size_t>(high_rank)];
+        const int high_label = static_cast<int>(label[high]);
+        const double high_score = score[high];
+        const double high_label_gain = label_gain_[high_label];
+        const double high_discount = DCGCalculator::GetDiscount(high_rank);
+        const data_size_t low = sorted_idx[static_cast<size_t>(low_rank)];
+        const int low_label = static_cast<int>(label[low]);
+        const double low_score = score[low];
+        const double low_label_gain = label_gain_[low_label];
+        const double low_discount = DCGCalculator::GetDiscount(low_rank);
+
+        const double delta_score = high_score - low_score;
+        const double dcg_gap = high_label_gain - low_label_gain;
+        const double paired_discount = std::fabs(high_discount - low_discount);
+        double delta_pair_NDCG = dcg_gap * paired_discount * inverse_max_dcg;
+        if (norm_ && best_score != worst_score) {
+          delta_pair_NDCG /= (0.01f + std::fabs(delta_score));
+        }
+        double p_lambda = GetSigmoid(delta_score);
+        double p_hessian = p_lambda * (1.0f - p_lambda);
+        p_lambda *= -sigmoid_ * delta_pair_NDCG;
+        p_hessian *= sigmoid_ * sigmoid_ * delta_pair_NDCG;
+        lambdas[low] -= static_cast<score_t>(p_lambda);
+        hessians[low] += static_cast<score_t>(p_hessian);
+        lambdas[high] += static_cast<score_t>(p_lambda);
+        hessians[high] += static_cast<score_t>(p_hessian);
+        sum_lambdas -= 2 * p_lambda;
+      }
+    }
+    if (norm_ && sum_lambdas > 0) {
+      const double norm_factor = std::log2(1 + sum_lambdas) / sum_lambdas;
+      for (data_size_t i = 0; i < cnt; ++i) {
+        lambdas[i] = static_cast<score_t>(lambdas[i] * norm_factor);
+        hessians[i] = static_cast<score_t>(hessians[i] * norm_factor);
+      }
+    }
+  }
+
+  inline void GetGradientsForOneQueryImpl(data_size_t query_id, data_size_t cnt,
+                                          const label_t* label, const double* score,
+                                          score_t* lambdas, score_t* hessians,
+                                          LambdarankQueryWorkspace* ws) const {
+    // an empty query (a zero group count) has no documents to rank; the code below
+    // reads its best-ranked document
+    if (cnt <= 0) {
+      return;
+    }
+    if (cnt == 1 || truncation_level_ <= 0) {
+      std::fill_n(lambdas, cnt, static_cast<score_t>(0.0f));
+      std::fill_n(hessians, cnt, static_cast<score_t>(0.0f));
+      return;
+    }
+
+    DCGCalculator::ScoreIndex* const score_idx = ws->AcquireScoreIdx(cnt);
+    const label_t first_label = label[0];
+    double prev_score = score[0];
+    int diff_label = 0;
+    int any_nan = static_cast<int>(std::isnan(prev_score));
+    int unsorted = 0;
+    score_idx[0] = {prev_score, 0};
+    for (data_size_t i = 1; i < cnt; ++i) {
+      const double s = score[i];
+      diff_label |= static_cast<int>(label[i] != first_label);
+      any_nan |= static_cast<int>(std::isnan(s));
+      unsorted |= static_cast<int>(prev_score < s);
+      prev_score = s;
+      score_idx[i] = {s, i};
+    }
+    if (!diff_label) {
+      std::fill_n(lambdas, cnt, static_cast<score_t>(0.0f));
+      std::fill_n(hessians, cnt, static_cast<score_t>(0.0f));
+      return;
+    }
+    if (any_nan) {
+      GetGradientsForOneQueryFallback(query_id, cnt, label, score, lambdas, hessians);
+      return;
+    }
+
+    if (unsorted) {
+      if (cnt <= 16) {
+        // Stable insertion sort: preserves ascending idx on score ties (including -0.0 / +0.0).
+        for (data_size_t i = 1; i < cnt; ++i) {
+          const DCGCalculator::ScoreIndex key = score_idx[i];
+          data_size_t k = i;
+          while (k > 0 && key.score > score_idx[k - 1].score) {
+            score_idx[k] = score_idx[k - 1];
+            --k;
+          }
+          score_idx[k] = key;
+        }
+      } else {
+        std::sort(score_idx, score_idx + cnt,
+                  [](const DCGCalculator::ScoreIndex& a, const DCGCalculator::ScoreIndex& b) {
+                    return a.score != b.score ? a.score > b.score : a.idx < b.idx;
+                  });
+      }
+    }
+
+    // get best and worst score
+    const double best_score = score_idx[0].score;
+    data_size_t worst_idx = cnt - 1;
+    if (worst_idx > 0 && score_idx[worst_idx].score == kMinScore) {
+      worst_idx -= 1;
+    }
+    const double worst_score = score_idx[worst_idx].score;
+
+    // Non-NaN scores are descending, so any kMinScore (-inf) entries sit contiguously at the tail.
+    data_size_t effective_cnt = cnt;
+    while (effective_cnt > 0 && score_idx[effective_cnt - 1].score == kMinScore) {
+      --effective_cnt;
+    }
+    if (effective_cnt <= 1) {
+      std::fill_n(lambdas, cnt, static_cast<score_t>(0.0f));
+      std::fill_n(hessians, cnt, static_cast<score_t>(0.0f));
+      return;
+    }
+
+    int* sorted_label = nullptr;
+    ScoreGain* sorted_sg = nullptr;
+    GradHess* sorted_gh = nullptr;
+    ws->AcquireGathered(effective_cnt, &sorted_label, &sorted_sg, &sorted_gh);
+    const double* const label_gain = label_gain_.data();
+    for (data_size_t r = 0; r < effective_cnt; ++r) {
+      const data_size_t doc = score_idx[r].idx;
+      const int lbl = static_cast<int>(label[doc]);
+      sorted_label[r] = lbl;
+      sorted_sg[r] = {score_idx[r].score, label_gain[lbl]};
+      sorted_gh[r] = {static_cast<score_t>(0.0f), static_cast<score_t>(0.0f)};
+    }
+
+    const bool do_score_norm = norm_ && (best_score != worst_score);
+    const double min_eff_score = sorted_sg[effective_cnt - 1].score;
+    const bool in_sig_bounds =
+        std::isfinite(best_score) && std::isfinite(min_eff_score) &&
+        ((best_score - min_eff_score) < max_sigmoid_input_ * 0.999);
+    const double inverse_max_dcg = inverse_max_dcgs_[query_id];
+    double sum_lambdas;
+    if (do_score_norm) {
+      sum_lambdas = in_sig_bounds
+                        ? AccumulatePairs<true, true>(effective_cnt, inverse_max_dcg, sorted_label, sorted_sg, sorted_gh)
+                        : AccumulatePairs<true, false>(effective_cnt, inverse_max_dcg, sorted_label, sorted_sg, sorted_gh);
+    } else {
+      sum_lambdas = in_sig_bounds
+                        ? AccumulatePairs<false, true>(effective_cnt, inverse_max_dcg, sorted_label, sorted_sg, sorted_gh)
+                        : AccumulatePairs<false, false>(effective_cnt, inverse_max_dcg, sorted_label, sorted_sg, sorted_gh);
+    }
+
+    if (norm_ && sum_lambdas > 0) {
+      const double norm_factor = std::log2(1 + sum_lambdas) / sum_lambdas;
+      for (data_size_t r = 0; r < effective_cnt; ++r) {
+        const data_size_t doc = score_idx[r].idx;
+        lambdas[doc] = static_cast<score_t>(sorted_gh[r].lam * norm_factor);
+        hessians[doc] = static_cast<score_t>(sorted_gh[r].hes * norm_factor);
+      }
+    } else {
+      for (data_size_t r = 0; r < effective_cnt; ++r) {
+        const data_size_t doc = score_idx[r].idx;
+        lambdas[doc] = sorted_gh[r].lam;
+        hessians[doc] = sorted_gh[r].hes;
+      }
+    }
+    for (data_size_t r = effective_cnt; r < cnt; ++r) {
+      const data_size_t doc = score_idx[r].idx;
+      lambdas[doc] = static_cast<score_t>(0.0f);
+      hessians[doc] = static_cast<score_t>(0.0f);
+    }
+  }
+
   void LogDebugPositionBiasFactors() const {
     std::stringstream message_stream;
     message_stream << std::setw(15) << "position"

@@ -350,6 +350,8 @@
     <ClCompile Include="..\src\treelearner\gradient_discretizer.cpp">
       <Filter>src\treelearner</Filter>
     </ClCompile>
+    <ClCompile Include="..\src\utils\common.cpp" />
+    <ClCompile Include="..\src\utils\falcata_plan.cpp" />
     <ClCompile Include="..\src\utils\openmp_wrapper.cpp" />
   </ItemGroup>
 </Project>

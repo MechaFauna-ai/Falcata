@@ -31,6 +31,7 @@ struct TreeIO;
 // for the same reason as FALB::TreeIO: read-only access to the raw arrays
 // without widening the public interface.
 struct TreeDevicePacker;
+struct TreeFlatPacker;
 
 #define kCategoricalMask (1)
 #define kDefaultLeftMask (2)
@@ -132,6 +133,7 @@ class Tree {
   inline void SetLeafOutput(int leaf, double output) {
     CHECK_EQ(leaf_value_dim_, 1);
     leaf_value_[leaf] = MaybeRoundToZero(output);
+    InvalidateShapCache();
   }
 
   /*! \brief Set one target in a vector leaf. */
@@ -141,11 +143,13 @@ class Tree {
     const double rounded = MaybeRoundToZero(output);
     if (leaf_value_dim_ == 1) {
       leaf_value_[leaf] = rounded;
+      InvalidateShapCache();
       return;
     }
     leaf_values_vec_[static_cast<size_t>(leaf) * leaf_value_dim_ + target] = rounded;
     if (target == 0) {
       leaf_value_[leaf] = rounded;
+      InvalidateShapCache();
     }
   }
 
@@ -274,6 +278,7 @@ class Tree {
       }
     }
     shrinkage_ *= rate;
+    InvalidateShapCache();
   }
 
   inline double shrinkage() const { return shrinkage_; }
@@ -301,6 +306,7 @@ class Tree {
     }
     // force to 1.0
     shrinkage_ = 1.0f;
+    InvalidateShapCache();
   }
 
   virtual inline void AsConstantTree(double val, int count = 0) {
@@ -316,10 +322,17 @@ class Tree {
       leaf_const_[0] = val;
     }
     leaf_count_[0] = count;
+    InvalidateShapCache();
   }
 
   /*! \brief Serialize this object to string*/
   std::string ToString() const;
+
+  /*! \brief Append serialized text representation of this tree to `out` */
+  void AppendToString(std::string* out, const std::string* preformatted_shrinkage = nullptr) const;
+
+  /*! \brief Estimate serialized text length in bytes for pre-reservation */
+  size_t EstimateTextSize() const;
 
   /*! \brief Serialize this object to json*/
   std::string ToJSON() const;
@@ -362,6 +375,8 @@ class Tree {
   void RecomputeMaxDepth();
   /*! \brief Whether the maximum depth is known (computed by RecomputeMaxDepth or read from a FALB model) */
   inline bool HasMaxDepth() const { return max_depth_ >= 0; }
+  /*! \brief Whether TreeSHAP precomputed metadata (max_depth, expected value, node cover ratios) is valid */
+  inline bool HasShapCache() const { return max_depth_ >= 0 && shap_cache_valid_; }
 
   /*!
   * \brief Check a deserialized tree before anything walks it: children form
@@ -442,6 +457,7 @@ class Tree {
 
   friend struct FALB::TreeIO;
   friend struct TreeDevicePacker;
+  friend struct TreeFlatPacker;
 
  protected:
   std::string NumericalDecisionIfElse(int node) const;
@@ -583,12 +599,23 @@ class Tree {
   /*! \brief Extend our decision path with a fraction of one and zero extensions for TreeSHAP*/
   static void ExtendPath(PathElement *unique_path, int unique_depth,
                          double zero_fraction, double one_fraction, int feature_index);
+  static void ExtendPathFast(PathElement *unique_path, int unique_depth,
+                             double zero_fraction, double one_fraction, int feature_index,
+                             bool no_zero_cover);
 
   /*! \brief Undo a previous extension of the decision path for TreeSHAP*/
   static void UnwindPath(PathElement *unique_path, int unique_depth, int path_index);
 
   /*! determine what the total permutation weight would be if we unwound a previous extension in the decision path*/
   static double UnwoundPathSum(const PathElement *unique_path, int unique_depth, int path_index);
+
+  /*! \brief Tag for subclasses (CUDATree) that grow structure on device and size
+   *  the 16 host structure vectors once at final num_leaves_ instead of
+   *  allocating max_leaves_ up front and calling shrink_to_fit() on every tree. */
+  struct DeferredHostStorageTag {};
+
+  Tree(int max_leaves, bool track_branch_features, bool is_linear,
+       int leaf_value_dim, DeferredHostStorageTag, int reserve_leaves = 0);
 
   /*! \brief Number of max leaves*/
   int max_leaves_ = 0;
@@ -641,8 +668,59 @@ class Tree {
   bool track_branch_features_ = false;
   /*! \brief Features on leaf's branch, original index */
   std::vector<std::vector<int>> branch_features_;
+  void InvalidateShapCache() {
+    if (!shap_cache_valid_) {
+      return;
+    }
+    shap_cache_valid_ = false;
+    has_zero_cover_ = true;
+    expected_value_ = 0.0;
+    left_zero_fraction_.clear();
+    right_zero_fraction_.clear();
+  }
+
+  template <typename Fn>
+  static inline void WithShapPathScratch(int max_depth, const Fn& fn) {
+    const size_t max_path_len = static_cast<size_t>(max_depth) + 1;
+    const size_t needed = max_path_len * (max_path_len + 1) / 2;
+    constexpr size_t kStackPathCapacity = 512;
+    constexpr size_t kMaxRetainedTlsCapacity = 65536;  // <= 2 MiB per thread
+    if (needed <= kStackPathCapacity) {
+      PathElement stack_path[kStackPathCapacity];
+      fn(stack_path);
+    } else if (needed <= kMaxRetainedTlsCapacity) {
+      static thread_local std::vector<PathElement> tl_unique_path_data;
+      if (tl_unique_path_data.size() < needed) {
+        tl_unique_path_data.resize(needed);
+      }
+      fn(tl_unique_path_data.data());
+    } else {
+      std::vector<PathElement> unique_path_data(needed);
+      fn(unique_path_data.data());
+    }
+  }
+
+  template <bool HasCat>
+  void TreeSHAPImpl(const double* feature_values, double* phi,
+                    int node, int unique_depth,
+                    PathElement* parent_unique_path, double parent_zero_fraction,
+                    double parent_one_fraction, int parent_feature_index) const;
+
+  template <bool HasCat>
+  void TreeSHAPByMapImpl(const std::unordered_map<int, double>& feature_values,
+                         std::unordered_map<int, double>* phi,
+                         int node, int unique_depth,
+                         PathElement* parent_unique_path, double parent_zero_fraction,
+                         double parent_one_fraction, int parent_feature_index) const;
+
   double shrinkage_ = 1.0;
   int max_depth_ = -1;
+  /*! \brief Precomputed TreeSHAP metadata populated by RecomputeMaxDepth() and invalidated on tree mutation */
+  bool shap_cache_valid_ = false;
+  bool has_zero_cover_ = true;
+  double expected_value_ = 0.0;
+  std::vector<double> left_zero_fraction_;
+  std::vector<double> right_zero_fraction_;
   /*! \brief Tree has linear model at each leaf */
   bool is_linear_ = false;
   /*! \brief coefficients of linear models on leaves */
@@ -702,6 +780,7 @@ inline void Tree::Split(int leaf, int feature, int real_feature,
     branch_features_[num_leaves_].push_back(split_feature_[new_node_idx]);
     branch_features_[leaf].push_back(split_feature_[new_node_idx]);
   }
+  InvalidateShapCache();
 }
 
 inline double Tree::Predict(const double* feature_values) const {
@@ -802,24 +881,24 @@ inline int Tree::PredictLeafIndexByMap(const std::unordered_map<int, double>& fe
 
 inline void Tree::PredictContrib(const double* feature_values, int num_features, double* output) {
   output[num_features] += ExpectedValue();
-  // Run the recursion with preallocated space for the unique path data
+  // Run the recursion with stack scratch for typical depths (<=30) or bounded TLS scratch for deep trees
   if (num_leaves_ > 1) {
     CHECK_GE(max_depth_, 0);
-    const int max_path_len = max_depth_ + 1;
-    std::vector<PathElement> unique_path_data(max_path_len*(max_path_len + 1) / 2);
-    TreeSHAP(feature_values, output, 0, 0, unique_path_data.data(), 1, 1, -1);
+    WithShapPathScratch(max_depth_, [&](PathElement* scratch) {
+      TreeSHAP(feature_values, output, 0, 0, scratch, 1, 1, -1);
+    });
   }
 }
 
 inline void Tree::PredictContribByMap(const std::unordered_map<int, double>& feature_values,
                                       int num_features, std::unordered_map<int, double>* output) {
   (*output)[num_features] += ExpectedValue();
-  // Run the recursion with preallocated space for the unique path data
+  // Run the recursion with stack scratch for typical depths (<=30) or bounded TLS scratch for deep trees
   if (num_leaves_ > 1) {
     CHECK_GE(max_depth_, 0);
-    const int max_path_len = max_depth_ + 1;
-    std::vector<PathElement> unique_path_data(max_path_len*(max_path_len + 1) / 2);
-    TreeSHAPByMap(feature_values, output, 0, 0, unique_path_data.data(), 1, 1, -1);
+    WithShapPathScratch(max_depth_, [&](PathElement* scratch) {
+      TreeSHAPByMap(feature_values, output, 0, 0, scratch, 1, 1, -1);
+    });
   }
 }
 
@@ -857,11 +936,13 @@ inline int Tree::GetLeafByMap(const std::unordered_map<int, double>& feature_val
   int node = 0;
   if (num_cat_ > 0) {
     while (node >= 0) {
-      node = Decision(feature_values.count(split_feature_[node]) > 0 ? feature_values.at(split_feature_[node]) : 0.0f, node);
+      const auto it = feature_values.find(split_feature_[node]);
+      node = Decision(it != feature_values.end() ? it->second : 0.0, node);
     }
   } else {
     while (node >= 0) {
-      node = NumericalDecision(feature_values.count(split_feature_[node]) > 0 ? feature_values.at(split_feature_[node]) : 0.0f, node);
+      const auto it = feature_values.find(split_feature_[node]);
+      node = NumericalDecision(it != feature_values.end() ? it->second : 0.0, node);
     }
   }
   return ~node;

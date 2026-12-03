@@ -20,7 +20,7 @@ namespace Falcata {
 class BaggingSampleStrategy : public SampleStrategy {
  public:
   BaggingSampleStrategy(const Config* config, const Dataset* train_data, const ObjectiveFunction* objective_function, int num_tree_per_iteration)
-    : need_re_bagging_(false) {
+    : need_re_bagging_(false), num_sampled_queries_(0) {
     config_ = config;
     train_data_ = train_data;
     num_data_ = train_data->num_data();
@@ -64,10 +64,17 @@ class BaggingSampleStrategy : public SampleStrategy {
         if (cuda_bag_data_indices_.Size() < static_cast<size_t>(num_data_)) {
           cuda_bag_data_indices_.Resize(static_cast<size_t>(num_data_));
         }
+        if (cuda_bag_pinned_cnt_ == nullptr) {
+          AllocatePinnedMappedHost(reinterpret_cast<void**>(&cuda_bag_pinned_cnt_),
+                                   sizeof(data_size_t), __FILE__, __LINE__);
+          cuda_bag_mapped_cnt_device_ = static_cast<data_size_t*>(MappedHostDevicePointer(cuda_bag_pinned_cnt_));
+        }
         bag_data_cnt_ = CUDABaggingSample(num_data_, config_->bagging_fraction, iter,
                                           config_->bagging_seed, &cuda_bag_scratch_,
                                           &cuda_bag_block_buffer_,
-                                          cuda_bag_data_indices_.RawData());
+                                          cuda_bag_data_indices_.RawData(),
+                                          cuda_bag_pinned_cnt_,
+                                          cuda_bag_mapped_cnt_device_);
         // is_use_subset_ is always false on CUDA, so nothing reads the host
         // bag_data_indices_ array; leaving it unfilled is what buys the win.
         tree_learner->SetBaggingData(nullptr, cuda_bag_data_indices_.RawData(), bag_data_cnt_);
@@ -101,27 +108,31 @@ class BaggingSampleStrategy : public SampleStrategy {
           }, bag_query_indices_.data());
 
         sampled_query_boundaries_[0] = 0;
+        const int cur_num_threads = OMP_NUM_THREADS();
+        if (static_cast<int>(sampled_query_boundaries_thread_buffer_.size()) < cur_num_threads) {
+          sampled_query_boundaries_thread_buffer_.resize(static_cast<size_t>(cur_num_threads), 0);
+        }
         OMP_INIT_EX();
-        #pragma omp parallel for schedule(static) num_threads(num_threads_)
-        for (data_size_t i = 0; i < num_sampled_queries_; ++i) {
+        #pragma omp parallel for schedule(static) num_threads(cur_num_threads)
+        for (data_size_t i = 0; i < num_queries_; ++i) {
           OMP_LOOP_EX_BEGIN();
           sampled_query_boundaries_[i + 1] = query_boundaries_[bag_query_indices_[i] + 1] - query_boundaries_[bag_query_indices_[i]];
           OMP_LOOP_EX_END();
         }
         OMP_THROW_EX();
 
-        const int num_blocks = Threading::For<data_size_t>(0, num_sampled_queries_ + 1, 128, [this](int thread_index, data_size_t start_index, data_size_t end_index) {
+        const int num_blocks = Threading::For<data_size_t>(0, num_queries_ + 1, 128, [this](int thread_index, data_size_t start_index, data_size_t end_index) {
           for (data_size_t i = start_index + 1; i < end_index; ++i) {
             sampled_query_boundaries_[i] += sampled_query_boundaries_[i - 1];
           }
           sampled_query_boundaries_thread_buffer_[thread_index] = sampled_query_boundaries_[end_index - 1];
-         });
+        });
 
         for (int thread_index = 1; thread_index < num_blocks; ++thread_index) {
           sampled_query_boundaries_thread_buffer_[thread_index] += sampled_query_boundaries_thread_buffer_[thread_index - 1];
         }
 
-        Threading::For<data_size_t>(0, num_sampled_queries_ + 1, 128, [this](int thread_index, data_size_t start_index, data_size_t end_index) {
+        Threading::For<data_size_t>(0, num_queries_ + 1, 128, [this](int thread_index, data_size_t start_index, data_size_t end_index) {
           if (thread_index > 0) {
             for (data_size_t i = start_index; i < end_index; ++i) {
               sampled_query_boundaries_[i] += sampled_query_boundaries_thread_buffer_[thread_index - 1];
@@ -131,7 +142,10 @@ class BaggingSampleStrategy : public SampleStrategy {
 
         bag_data_cnt_ = sampled_query_boundaries_[num_sampled_queries_];
 
-        Threading::For<data_size_t>(0, num_sampled_queries_, 1, [this](int /*thread_index*/, data_size_t start_index, data_size_t end_index) {
+        // Expand both in-bag queries [0, num_sampled_queries_) and out-of-bag queries
+        // [num_sampled_queries_, num_queries_) so bag_data_indices_[bag_data_cnt_..num_data_-1]
+        // contains the exact out-of-bag rows for GBDT::UpdateScore rather than stale/zero entries.
+        Threading::For<data_size_t>(0, num_queries_, 1, [this](int /*thread_index*/, data_size_t start_index, data_size_t end_index) {
           for (data_size_t sampled_query_id = start_index; sampled_query_id < end_index; ++sampled_query_id) {
             const data_size_t query_index = bag_query_indices_[sampled_query_id];
             const data_size_t data_index_start = query_boundaries_[query_index];
@@ -179,6 +193,8 @@ class BaggingSampleStrategy : public SampleStrategy {
 
   void ResetSampleConfig(const Config* config, bool is_change_dataset) override {
     need_resize_gradients_ = false;
+    num_queries_ = train_data_->metadata().num_queries();
+    query_boundaries_ = train_data_->metadata().query_boundaries();
     // if need bagging, create buffer
     data_size_t num_pos_data = 0;
     if (objective_function_ != nullptr) {
@@ -187,11 +203,14 @@ class BaggingSampleStrategy : public SampleStrategy {
     bool balance_bagging_cond = (config->pos_bagging_fraction < 1.0 || config->neg_bagging_fraction < 1.0) && (num_pos_data > 0);
     balanced_bagging_ = balance_bagging_cond;
     if ((config->bagging_fraction < 1.0 || balance_bagging_cond) && config->bagging_freq > 0) {
+      if (config->bagging_by_query && (num_queries_ <= 0 || query_boundaries_ == nullptr)) {
+        Log::Fatal("bagging_by_query requires query/group information (num_queries > 0).");
+      }
       need_re_bagging_ = false;
       if (!is_change_dataset && !need_release_bag_ &&
         config_ != nullptr && config_->bagging_fraction == config->bagging_fraction && config_->bagging_freq == config->bagging_freq
         && config_->pos_bagging_fraction == config->pos_bagging_fraction && config_->neg_bagging_fraction == config->neg_bagging_fraction
-        && config_->bagging_seed == config->bagging_seed) {
+        && config_->bagging_seed == config->bagging_seed && config_->bagging_by_query == config->bagging_by_query) {
         config_ = config;
         return;
       }
@@ -212,12 +231,13 @@ class BaggingSampleStrategy : public SampleStrategy {
       if (!config_->bagging_by_query) {
         bagging_runner_.ReSize(num_data_);
       } else {
+        num_threads_ = OMP_NUM_THREADS();
         bagging_runner_.ReSize(num_queries_);
         sampled_query_boundaries_.resize(num_queries_ + 1, 0);
         sampled_query_boundaries_thread_buffer_.resize(num_threads_, 0);
-        bag_query_indices_.resize(num_data_);
+        bag_query_indices_.resize(num_queries_);
       }
-      ResetBaggingRands(is_change_dataset);
+      ResetBaggingRands(is_change_dataset, config_->bagging_by_query ? std::max(num_data_, num_queries_) : num_data_);
 
       double average_bag_rate =
           (static_cast<double>(bag_data_cnt_) / num_data_) / config_->bagging_freq;
@@ -254,6 +274,8 @@ class BaggingSampleStrategy : public SampleStrategy {
       // this branch had freed it; the buffer is released in Bagging once the learner has let go of it.
       need_release_bag_ = need_release_bag_ || !bag_data_indices_.empty();
       bag_data_indices_.clear();
+      bag_query_indices_.clear();
+      num_sampled_queries_ = 0;
       bagging_runner_.ReSize(0);
       is_use_subset_ = false;
     }
@@ -268,7 +290,7 @@ class BaggingSampleStrategy : public SampleStrategy {
   }
 
   const data_size_t* sampled_query_indices() const override {
-    return bag_query_indices_.data();
+    return (bag_query_indices_.empty() || bag_data_indices_.empty()) ? nullptr : bag_query_indices_.data();
   }
 
  private:
@@ -308,11 +330,11 @@ class BaggingSampleStrategy : public SampleStrategy {
   bool need_release_bag_ = false;
   /*! \brief number of threads */
   int num_threads_;
-  /*! \brief query boundaries of the in-bag queries */
+  /*! \brief cumulative row boundaries of all queries in bag_query_indices_ (in-bag first, then out-of-bag) */
   std::vector<data_size_t> sampled_query_boundaries_;
   /*! \brief buffer for calculating sampled_query_boundaries_ */
   std::vector<data_size_t> sampled_query_boundaries_thread_buffer_;
-  /*! \brief in-bag query indices */
+  /*! \brief partitioned query indices (in-bag in [0, num_sampled_queries_), out-of-bag in [num_sampled_queries_, num_queries_)) */
   std::vector<data_size_t, Common::AlignmentAllocator<data_size_t, kAlignedSize>> bag_query_indices_;
   /*! \brief number of queries in the training dataset */
   data_size_t num_queries_;

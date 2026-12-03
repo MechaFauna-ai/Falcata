@@ -32,13 +32,19 @@ class CUDAMulticlassSoftmax: public CUDAObjectiveInterface<MulticlassSoftmax> {
 
   void Init(const Metadata& metadata, data_size_t num_data) override;
 
+  CUDAOutputTransform GetCUDAOutputTransform(double* /*param*/) const override {
+    return CUDAOutputTransform::kSoftmax;
+  }
+
  private:
   void LaunchGetGradientsKernel(const double* scores, score_t* gradients, score_t* hessians) const;
 
   const double* LaunchConvertOutputCUDAKernel(const data_size_t num_data, const double* input, double* output) const;
 
-  // CUDA memory, held by this object
-  CUDAVector<double> cuda_softmax_buffer_;
+  double* EnsureSoftmaxBuffer(const data_size_t num_rows) const;
+
+  // CUDA memory, lazily allocated only when the scratch kernel or ConvertOutputCUDA runs
+  mutable CUDAVector<double> cuda_softmax_buffer_;
 };
 
 
@@ -65,6 +71,20 @@ class CUDAMulticlassOVA: public CUDAObjectiveInterface<MulticlassOVA> {
   ~CUDAMulticlassOVA();
 
   bool IsCUDAObjective() const override { return true; }
+
+  bool GetPrecomputedGradMinMax(int class_id, ObjectiveFunction::CUDAPrecomputedGradMinMax* out) const override {
+    if (class_id < 0 || class_id >= static_cast<int>(cuda_binary_loss_.size())) {
+      return false;
+    }
+    return cuda_binary_loss_[class_id]->GetPrecomputedGradMinMax(0, out);
+  }
+
+  CUDAOutputTransform GetCUDAOutputTransform(double* param) const override {
+    if (param != nullptr) {
+      *param = sigmoid_;
+    }
+    return CUDAOutputTransform::kSigmoid;
+  }
 
  private:
   void LaunchGetGradientsKernel(const double* /*scores*/, score_t* /*gradients*/, score_t* /*hessians*/) const {}

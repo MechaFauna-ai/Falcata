@@ -31,7 +31,145 @@ CUDAColumnData::CUDAColumnData(const data_size_t num_data, const int gpu_device_
   data_by_column_.clear();
 }
 
-CUDAColumnData::~CUDAColumnData() {}
+CUDAColumnData::~CUDAColumnData() {
+  score_node_staging_.Release();
+}
+
+uint8_t* CUDAColumnData::ScoreNodeStaging::AcquireHostSlot(
+    const size_t bytes, const int gpu_device_id, int* out_slot, bool* out_pinned) {
+  CHECK_GT(bytes, static_cast<size_t>(0));
+  device_id = gpu_device_id;
+  const int s = next_slot;
+  next_slot = (next_slot + 1) % kNumSlots;
+  if (event_pending[s] && events[s] != nullptr) {
+    const cudaError_t q = cudaEventQuery(events[s]);
+    if (q == cudaErrorNotReady) {
+      CUDASUCCESS_OR_FATAL(cudaEventSynchronize(events[s]));
+    } else {
+      CUDASUCCESS_OR_FATAL(q);
+    }
+    event_pending[s] = false;
+  }
+  if (host_caps[s] < bytes) {
+    const size_t new_cap = bytes > (size_t{1} << 20)
+        ? bytes
+        : std::max<size_t>(bytes, std::max<size_t>(4096, host_caps[s] * 2));
+    if (host_slots[s] != nullptr) {
+      if (host_pinned[s]) {
+        CUDASUCCESS_OR_FATAL(cudaFreeHost(host_slots[s]));
+      } else {
+        ::operator delete[](host_slots[s], std::align_val_t{16});
+      }
+      host_slots[s] = nullptr;
+      host_caps[s] = 0;
+      host_pinned[s] = false;
+    }
+    bool can_async = (events[s] != nullptr);
+    if (!can_async) {
+      if (cudaEventCreateWithFlags(&events[s], cudaEventDisableTiming) == cudaSuccess) {
+        can_async = true;
+        any_allocated = true;
+      } else {
+        (void)cudaGetLastError();
+        events[s] = nullptr;
+      }
+    }
+    void* ptr = nullptr;
+    if (can_async && cudaHostAlloc(&ptr, new_cap, cudaHostAllocDefault) == cudaSuccess) {
+      host_slots[s] = static_cast<uint8_t*>(ptr);
+      host_caps[s] = new_cap;
+      host_pinned[s] = true;
+      any_allocated = true;
+    } else {
+      if (can_async) {
+        (void)cudaGetLastError();
+      }
+      host_slots[s] = static_cast<uint8_t*>(::operator new[](new_cap, std::align_val_t{16}));
+      host_caps[s] = new_cap;
+      host_pinned[s] = false;
+      any_allocated = true;
+    }
+  }
+  *out_slot = s;
+  *out_pinned = host_pinned[s];
+  return host_slots[s];
+}
+
+uint8_t* CUDAColumnData::ScoreNodeStaging::UploadSlotToDevice(
+    const int slot_idx, const size_t bytes, const bool pinned) {
+  CHECK_GT(bytes, static_cast<size_t>(0));
+  if (device_scratch.Size() < bytes) {
+    const size_t new_cap = bytes > (size_t{1} << 20)
+        ? bytes
+        : std::max<size_t>(bytes, std::max<size_t>(4096, device_scratch.Size() * 2));
+    if (new_cap > bytes) {
+      if (!device_scratch.TryResizeDiscard(new_cap)) {
+        device_scratch.ResizeDiscard(bytes);
+      }
+    } else {
+      device_scratch.ResizeDiscard(bytes);
+    }
+    any_allocated = true;
+  }
+  if (pinned && events[slot_idx] != nullptr) {
+    CopyFromHostToCUDADeviceAsync<uint8_t>(
+        device_scratch.RawData(), host_slots[slot_idx], bytes, nullptr, __FILE__, __LINE__);
+    CUDASUCCESS_OR_FATAL(cudaEventRecord(events[slot_idx], nullptr));
+    event_pending[slot_idx] = true;
+  } else {
+    CopyFromHostToCUDADevice<uint8_t>(
+        device_scratch.RawData(), host_slots[slot_idx], bytes, __FILE__, __LINE__);
+  }
+  return device_scratch.RawData();
+}
+
+void CUDAColumnData::ScoreNodeStaging::Release() {
+  if (!any_allocated && device_scratch.Size() == 0) {
+    return;
+  }
+  int prev_device = -1;
+  bool switched_device = false;
+  if (device_id >= 0) {
+    if (cudaGetDevice(&prev_device) == cudaSuccess && prev_device != device_id) {
+      if (cudaSetDevice(device_id) == cudaSuccess) {
+        switched_device = true;
+      }
+    }
+  }
+  bool had_pending = false;
+  for (int i = 0; i < kNumSlots; ++i) {
+    if (event_pending[i]) {
+      had_pending = true;
+      break;
+    }
+  }
+  if (had_pending || device_scratch.Size() > 0) {
+    (void)cudaStreamSynchronize(nullptr);
+  }
+  for (int i = 0; i < kNumSlots; ++i) {
+    event_pending[i] = false;
+    if (events[i] != nullptr) {
+      (void)cudaEventDestroy(events[i]);
+      events[i] = nullptr;
+    }
+    if (host_slots[i] != nullptr) {
+      if (host_pinned[i]) {
+        (void)cudaFreeHost(host_slots[i]);
+      } else {
+        ::operator delete[](host_slots[i], std::align_val_t{16});
+      }
+      host_slots[i] = nullptr;
+      host_caps[i] = 0;
+      host_pinned[i] = false;
+    }
+  }
+  device_scratch.Clear();
+  any_allocated = false;
+  next_slot = 0;
+  if (switched_device) {
+    (void)cudaSetDevice(prev_device);
+  }
+}
 
 template <bool IS_SPARSE, bool IS_4BIT, typename BIN_TYPE>
 void CUDAColumnData::InitOneColumnData(const void* in_column_data, BinIterator* bin_iterator, CUDAVector<uint8_t>* out_column_data_pointer) {
@@ -71,18 +209,21 @@ void CUDAColumnData::InitOneNibbleColumnData(const void* in_column_data,
 
 bool CUDAColumnData::TryInitDenseColumnBatches(const std::vector<const void*>& column_data) {
   SetCUDADevice(gpu_device_id_, __FILE__, __LINE__);
-  // On wide datasets the per-column cudaMalloc and pageable copy overhead can
-  // dominate upload time. Keep the original encodings and pointers to each
-  // column, with one device allocation and copy per group of small columns.
-  constexpr size_t kBatchBytes = size_t{16} << 20;
+  // Coalesce dense columns into <=64 MiB device slabs uploaded asynchronously on
+  // a non-blocking stream. Already-pinned host columns (e.g. from CHAllocator)
+  // issue direct cudaMemcpyAsync with zero host staging memcpy or cudaHostAlloc;
+  // pageable or tiny (<64 KiB) columns pack into a double-buffered staging ring.
+  constexpr size_t kBatchBytes = size_t{64} << 20;
   constexpr size_t kColumnAlignment = 256;  // preserve cudaMalloc alignment for each column
-  constexpr size_t kMaxColumnBytes = size_t{1} << 20;
-  if (init_skipped_per_column_alloc_ || num_data_ <= 0 || num_columns_ < 128) {
+  constexpr size_t kMaxColumnBytes = kBatchBytes;
+  constexpr size_t kDirectPinMinBytes = size_t{64} << 10;
+  if (init_skipped_per_column_alloc_ || num_data_ <= 0 || num_columns_ < 4) {
     return false;
   }
 
   std::vector<size_t> column_bytes;
   std::vector<size_t> offsets(1, 0);
+  std::vector<uint8_t> col_is_pinned(num_columns_, 0);
   column_bytes.reserve(num_columns_);
   offsets.reserve(static_cast<size_t>(num_columns_) + 1);
   for (int c = 0; c < num_columns_; ++c) {
@@ -97,14 +238,22 @@ bool CUDAColumnData::TryInitDenseColumnBatches(const std::vector<const void*>& c
     column_bytes.push_back(bytes);
     const size_t aligned_bytes = (bytes + kColumnAlignment - 1) / kColumnAlignment * kColumnAlignment;
     offsets.push_back(offsets.back() + aligned_bytes);
+    cudaPointerAttributes attr;
+    if (cudaPointerGetAttributes(&attr, column_data[c]) == cudaSuccess) {
+      if (attr.type == cudaMemoryTypeHost) {
+        col_is_pinned[c] = 1;
+      }
+    } else {
+      (void)cudaGetLastError();
+    }
   }
 
-  std::unique_ptr<uint8_t[]> staging(new (std::nothrow) uint8_t[std::min(offsets.back(), kBatchBytes)]);
-  if (staging == nullptr) {
-    return false;
-  }
   std::vector<int> batch_ends;
+  std::vector<uint8_t> batch_direct;
   std::vector<std::unique_ptr<CUDAVector<uint8_t>>> batches;
+  size_t max_packed_batch_bytes = 0;
+  size_t total_packed_bytes = 0;
+  int num_packed_batches = 0;
   // If a larger allocation fails, discard the batches before trying the
   // original individual allocations. Publish the views only after all allocations succeed.
   int first = 0;
@@ -113,28 +262,129 @@ bool CUDAColumnData::TryInitDenseColumnBatches(const std::vector<const void*>& c
     while (end < num_columns_ && offsets[end + 1] - offsets[first] <= kBatchBytes) {
       ++end;
     }
+    const size_t batch_bytes = offsets[end] - offsets[first];
     auto batch = std::make_unique<CUDAVector<uint8_t>>();
-    if (!batch->TryResizeDiscard(offsets[end] - offsets[first])) {
+    if (!batch->TryResizeDiscard(batch_bytes)) {
       return false;
+    }
+    bool use_direct = (end - first == 1);
+    if (!use_direct) {
+      use_direct = true;
+      for (int c = first; c < end; ++c) {
+        if (!col_is_pinned[c] || column_bytes[c] < kDirectPinMinBytes) {
+          use_direct = false;
+          break;
+        }
+      }
+    }
+    if (!use_direct) {
+      max_packed_batch_bytes = std::max(max_packed_batch_bytes, batch_bytes);
+      total_packed_bytes += batch_bytes;
+      ++num_packed_batches;
     }
     batches.push_back(std::move(batch));
     batch_ends.push_back(end);
+    batch_direct.push_back(use_direct ? 1 : 0);
     first = end;
   }
 
+  // RAII holder for async upload stream, events, and optional staging ring.
+  struct AsyncUploadResources {
+    cudaStream_t stream = nullptr;
+    cudaEvent_t events[2] = {nullptr, nullptr};
+    uint8_t* stage[2] = {nullptr, nullptr};
+    bool pinned[2] = {false, false};
+    int num_bufs = 0;
+    ~AsyncUploadResources() {
+      if (stream != nullptr) {
+        (void)cudaStreamSynchronize(stream);
+      }
+      for (int b = 0; b < 2; ++b) {
+        if (events[b] != nullptr) {
+          (void)cudaEventDestroy(events[b]);
+        }
+        if (stage[b] != nullptr) {
+          if (pinned[b]) {
+            (void)cudaFreeHost(stage[b]);
+          } else {
+            delete[] stage[b];
+          }
+        }
+      }
+      if (stream != nullptr) {
+        (void)cudaStreamDestroy(stream);
+      }
+    }
+  } res;
+
+  if (cudaStreamCreateWithFlags(&res.stream, cudaStreamNonBlocking) != cudaSuccess) {
+    (void)cudaGetLastError();
+    res.stream = nullptr;
+    return false;
+  }
+  res.num_bufs = (num_packed_batches >= 2) ? 2 : (num_packed_batches == 1 ? 1 : 0);
+  if (res.num_bufs > 0) {
+    for (int b = 0; b < res.num_bufs; ++b) {
+      if (cudaEventCreateWithFlags(&res.events[b], cudaEventDisableTiming) != cudaSuccess) {
+        (void)cudaGetLastError();
+        res.events[b] = nullptr;
+        return false;
+      }
+    }
+    // Only pay cudaHostAlloc pinning overhead when staging >= 32 MiB total.
+    const bool try_pin_stage = (total_packed_bytes >= (size_t{32} << 20));
+    for (int b = 0; b < res.num_bufs; ++b) {
+      void* ptr = nullptr;
+      if (try_pin_stage &&
+          cudaHostAlloc(&ptr, max_packed_batch_bytes, cudaHostAllocDefault) == cudaSuccess) {
+        res.stage[b] = static_cast<uint8_t*>(ptr);
+        res.pinned[b] = true;
+      } else {
+        if (try_pin_stage) {
+          (void)cudaGetLastError();  // clear sticky OOM from cudaHostAlloc
+        }
+        res.stage[b] = new (std::nothrow) uint8_t[max_packed_batch_bytes];
+        if (res.stage[b] == nullptr) {
+          return false;
+        }
+        res.pinned[b] = false;
+      }
+    }
+  }
+
   first = 0;
+  int packed_idx = 0;
+  bool event_pending[2] = {false, false};
   for (size_t i = 0; i < batches.size(); ++i) {
     const int end = batch_ends[i];
     const size_t base = offsets[first];
-    Threading::For<int>(first, end, 8, [&](int, int start, int finish) {
-      for (int c = start; c < finish; ++c) {
-        uint8_t* dst = staging.get() + (offsets[c] - base);
-        std::memcpy(dst, column_data[c], column_bytes[c]);
-        std::memset(dst + column_bytes[c], 0, offsets[c + 1] - offsets[c] - column_bytes[c]);
-      }
-    });
     uint8_t* device = batches[i]->RawData();
-    CopyFromHostToCUDADevice(device, staging.get(), offsets[end] - base, __FILE__, __LINE__);
+    if (batch_direct[i]) {
+      // Already-pinned (or single-column) batch: issue direct async DMA with zero host memcpy.
+      for (int c = first; c < end; ++c) {
+        CUDASUCCESS_OR_FATAL(cudaMemcpyAsync(
+            device + (offsets[c] - base), column_data[c], column_bytes[c],
+            cudaMemcpyHostToDevice, res.stream));
+      }
+    } else {
+      const int b = (res.num_bufs == 2) ? (packed_idx & 1) : 0;
+      if (event_pending[b]) {
+        CUDASUCCESS_OR_FATAL(cudaEventSynchronize(res.events[b]));
+        event_pending[b] = false;
+      }
+      uint8_t* stage_buf = res.stage[b];
+      Threading::For<int>(first, end, 8, [&](int, int start, int finish) {
+        for (int c = start; c < finish; ++c) {
+          uint8_t* dst = stage_buf + (offsets[c] - base);
+          std::memcpy(dst, column_data[c], column_bytes[c]);
+        }
+      });
+      CUDASUCCESS_OR_FATAL(cudaMemcpyAsync(
+          device, stage_buf, offsets[end] - base, cudaMemcpyHostToDevice, res.stream));
+      CUDASUCCESS_OR_FATAL(cudaEventRecord(res.events[b], res.stream));
+      event_pending[b] = true;
+      ++packed_idx;
+    }
     for (int c = first; c < end; ++c) {
       data_by_column_[c]->SetView(device + (offsets[c] - base), column_bytes[c]);
       if (column_bit_type_[c] == 4) {
@@ -143,6 +393,7 @@ bool CUDAColumnData::TryInitDenseColumnBatches(const std::vector<const void*>& c
     }
     first = end;
   }
+  CUDASUCCESS_OR_FATAL(cudaStreamSynchronize(res.stream));
   dense_column_batches_ = std::move(batches);
   return true;
 }
@@ -266,7 +517,7 @@ void CUDAColumnData::Init(const int num_columns,
   original_column_bit_type_ = column_bit_type_;
   cuda_data_by_column_.InitFromHostVector(GetDataByColumnPointers(data_by_column_));
   original_column_view_active_ = !init_skipped_per_column_alloc_;
-  ++column_view_generation_;
+  column_view_generation_ = NextColumnViewGeneration();
   InitColumnMetaInfo();
 }
 
@@ -301,7 +552,7 @@ void CUDAColumnData::InitViewOf(const CUDAColumnData* source) {
   SetCUDADevice(gpu_device_id_, __FILE__, __LINE__);
   cuda_data_by_column_.InitFromHostVector(OriginalColumnPointers());
   original_column_view_active_ = !init_skipped_per_column_alloc_;
-  ++column_view_generation_;
+  column_view_generation_ = NextColumnViewGeneration();
   InitColumnMetaInfo();
 }
 
@@ -382,7 +633,7 @@ void CUDAColumnData::CopySubrow(
     }
     cuda_data_by_column_.InitFromHostVector(GetDataByColumnPointers(data_by_column_));
     original_column_view_active_ = !init_skipped_per_column_alloc_;
-    ++column_view_generation_;
+    column_view_generation_ = NextColumnViewGeneration();
     InitColumnMetaInfo();
     cur_subset_buffer_size_ = num_used_indices;
   } else {
@@ -445,7 +696,7 @@ void CUDAColumnData::SetCompactColumnView(const std::vector<int>& column_to_comp
   cuda_column_bit_type_.InitFromHostVector(column_bit_type_);
   packed_column_view_active_ = false;
   original_column_view_active_ = false;
-  ++column_view_generation_;
+  column_view_generation_ = NextColumnViewGeneration();
 }
 
 void CUDAColumnData::RestoreOriginalColumnView() {
@@ -461,7 +712,7 @@ void CUDAColumnData::RestoreOriginalColumnView() {
   cuda_column_bit_type_.InitFromHostVector(column_bit_type_);
   packed_column_view_active_ = false;
   original_column_view_active_ = true;
-  ++column_view_generation_;
+  column_view_generation_ = NextColumnViewGeneration();
 }
 
 void CUDAColumnData::SetCompactPackedColumnView(const std::vector<int>& column_to_compact_slot,
@@ -521,7 +772,7 @@ void CUDAColumnData::SetCompactPackedColumnView(const std::vector<int>& column_t
   compact_column_host_view_.assign(num_columns_, nullptr);
   packed_column_view_active_ = true;
   original_column_view_active_ = false;
-  ++column_view_generation_;
+  column_view_generation_ = NextColumnViewGeneration();
 }
 
 void CUDAColumnData::EnsurePackedViewOnDevice() {
@@ -562,6 +813,7 @@ void CUDAColumnData::ResizeWhenCopySubrow(const data_size_t num_used_indices) {
   }
   OMP_THROW_EX();
   cuda_data_by_column_.InitFromHostVector(GetDataByColumnPointers(data_by_column_));
+  column_view_generation_ = NextColumnViewGeneration();
 }
 
 void CUDAColumnData::InitMissingFlagSnapshots() {

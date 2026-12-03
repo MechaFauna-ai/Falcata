@@ -73,75 +73,100 @@ class LinearTreeLearner: public TREE_LEARNER_TYPE {
 
   template<bool HAS_NAN>
   void AddPredictionToScoreInner(const Tree* tree, double* out_score) const {
-    int num_leaves = tree->num_leaves();
-    std::vector<double> leaf_const(num_leaves);
+    struct ScoreLeafMeta {
+      const float* const* fptrs;
+      const double* coeffs;
+      double leaf_const;
+      double leaf_output;
+      int num_feat;
+    };
+    const int num_leaves = tree->num_leaves();
     std::vector<double> leaf_coeff;
     std::vector<std::size_t> leaf_offsets(num_leaves);
     std::vector<const float*> feat_ptr;
-    std::vector<double> leaf_output(num_leaves);
-    std::vector<int> leaf_num_features(num_leaves);
+    std::vector<ScoreLeafMeta> leaf_meta(num_leaves);
     for (int leaf_num = 0; leaf_num < num_leaves; ++leaf_num) {
-      leaf_const[leaf_num] = tree->LeafConst(leaf_num);
+      leaf_meta[leaf_num].leaf_const = tree->LeafConst(leaf_num);
+      leaf_meta[leaf_num].leaf_output = tree->LeafOutput(leaf_num);
       leaf_offsets[leaf_num] = leaf_coeff.size();
       const auto& coefficients = tree->LeafCoeffs(leaf_num);
       const auto features = tree->LeafFeaturesInner(leaf_num);
       CHECK_GE(coefficients.size(), features.size());
       leaf_coeff.insert(leaf_coeff.end(), coefficients.begin(), coefficients.begin() + features.size());
-      leaf_output[leaf_num] = tree->LeafOutput(leaf_num);
       for (int feat : features) {
         feat_ptr.push_back(this->train_data_->raw_index(feat));
       }
-      leaf_num_features[leaf_num] = static_cast<int>(features.size());
+      leaf_meta[leaf_num].num_feat = static_cast<int>(features.size());
     }
-    OMP_INIT_EX();
+    const double* const leaf_coeff_base = leaf_coeff.data();
+    const float* const* const feat_ptr_base = feat_ptr.data();
+    for (int leaf_num = 0; leaf_num < num_leaves; ++leaf_num) {
+      const std::size_t offset = leaf_offsets[leaf_num];
+      leaf_meta[leaf_num].fptrs = feat_ptr_base + offset;
+      leaf_meta[leaf_num].coeffs = leaf_coeff_base + offset;
+    }
+    const ScoreLeafMeta* const leaf_meta_ptr = leaf_meta.data();
+    const int* const leaf_map_ptr = leaf_map_.data();
 #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static) if (this->num_data_ > 1024)
     for (int i = 0; i < this->num_data_; ++i) {
-      OMP_LOOP_EX_BEGIN();
-      int leaf_num = leaf_map_[i];
+      const int leaf_num = leaf_map_ptr[i];
       if (leaf_num < 0) {
         continue;
       }
-      double output = leaf_const[leaf_num];
-      int num_feat = leaf_num_features[leaf_num];
-      const std::size_t offset = leaf_offsets[leaf_num];
-      if (HAS_NAN) {
+      const ScoreLeafMeta& meta = leaf_meta_ptr[leaf_num];
+      double output = meta.leaf_const;
+      const int num_feat = meta.num_feat;
+      const float* const* const leaf_fptrs = meta.fptrs;
+      const double* const leaf_coeffs = meta.coeffs;
+      if constexpr (HAS_NAN) {
         bool nan_found = false;
         for (int feat_ind = 0; feat_ind < num_feat; ++feat_ind) {
-          float val = feat_ptr[offset + feat_ind][i];
+          const float val = leaf_fptrs[feat_ind][i];
           if (!std::isfinite(val)) {
             nan_found = true;
             break;
           }
-          output += val * leaf_coeff[offset + feat_ind];
+          output += val * leaf_coeffs[feat_ind];
         }
         if (nan_found) {
-          out_score[i] += leaf_output[leaf_num];
+          out_score[i] += meta.leaf_output;
         } else {
           out_score[i] += output;
         }
       } else {
         for (int feat_ind = 0; feat_ind < num_feat; ++feat_ind) {
-          output += feat_ptr[offset + feat_ind][i] * leaf_coeff[offset + feat_ind];
+          output += leaf_fptrs[feat_ind][i] * leaf_coeffs[feat_ind];
         }
         out_score[i] += output;
       }
-      OMP_LOOP_EX_END();
     }
-    OMP_THROW_EX();
   }
 
  protected:
+  struct LeafMeta {
+    const float* const* raw_ptrs;
+    std::size_t buf_offset;
+    int num_feat;
+  };
   /*! \brief whether numerical features contain any nan values */
   std::vector<int8_t> contains_nan_;
   /*! whether any numerical feature contains a nan value */
-  bool any_nan_;
+  bool any_nan_ = false;
   /*! \brief map dataset to leaves */
   mutable std::vector<int> leaf_map_;
-  /*! \brief temporary storage for calculating linear model coefficients */
-  mutable std::vector<std::vector<double>> XTHX_;
-  mutable std::vector<std::vector<double>> XTg_;
-  mutable std::vector<std::vector<std::vector<double>>> XTHX_by_thread_;
-  mutable std::vector<std::vector<std::vector<double>>> XTg_by_thread_;
+  /*! \brief flat per-thread workspaces packing [XTg | XTHX] contiguously across all leaves */
+  mutable std::vector<std::vector<double>> normal_eq_by_thread_;
+  mutable std::vector<std::vector<int>> num_nonzero_by_thread_;
+  /*! \brief reusable overflow scratch buffers when a leaf exceeds stack capacity */
+  mutable std::vector<std::vector<double>> row_scratch_by_thread_;
+  mutable std::vector<std::vector<double>> agg_scratch_by_thread_;
+  /*! \brief reusable per-tree metadata buffers (capacity retained across trees) */
+  mutable std::vector<std::vector<int>> leaf_features_;
+  mutable std::vector<std::vector<int>> leaf_old_coeff_idx_;
+  mutable std::vector<LeafMeta> leaf_meta_;
+  mutable std::vector<const float*> flat_raw_data_ptrs_;
+  mutable std::vector<double*> thread_buf_ptrs_;
+  mutable std::vector<int*> thread_nonzero_ptrs_;
 };
 
 }  // namespace Falcata

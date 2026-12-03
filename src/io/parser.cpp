@@ -311,7 +311,7 @@ Parser* ParserFactory::getObject(std::string class_name, std::string config_str)
 }
 
 /*!
- * \brief precise_float_parser's value parser for text data: numbers go through fast_double_parser (strtod for what
+ * \brief precise_float_parser's value parser for text data: numbers go through CommonC::ParseDoubleToken (strtod for what
  *        it does not take: inf, nan, leading spaces, out-of-range values), exactly as Common::AtofPrecise. Everything
  *        else reads as with the default parser: a token that is not a number (an empty field, NA, null) goes to
  *        Common::Atof, which reads the missing-value tokens as NaN and refuses an unknown token, and the spaces after
@@ -319,7 +319,7 @@ Parser* ParserFactory::getObject(std::string class_name, std::string config_str)
  *        so a file the default parser loads failed with "no conversion to double" or "Input format error".
  */
 static const char* AtofPreciseText(const char* p, double* out) {
-  const char* end = fast_double_parser::parse_number(p, out);
+  const char* end = CommonC::ParseDoubleToken(p, out);
   if (end == nullptr) {
     char* end2 = nullptr;
     errno = 0;  // strtod reports overflow and underflow through errno only

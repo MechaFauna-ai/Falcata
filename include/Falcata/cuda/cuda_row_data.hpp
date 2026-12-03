@@ -30,6 +30,11 @@
 
 namespace Falcata {
 
+/*! \brief Non-fatally verify and raise cudaFuncAttributeMaxDynamicSharedMemorySize on the quantized dense dynamic
+ *  construct kernels for \p bit_type (8/16/32) on the active device. Clears any CUDA error and returns false if the
+ *  driver rejects the requested size so CUDARowData can fall back to the 48 KB default shared-memory table. */
+bool TryEnsureQuantDenseDynSharedMemory(uint8_t bit_type, size_t smem_bytes);
+
 class CUDARowData {
  public:
   CUDARowData(const Dataset* train_data,
@@ -72,6 +77,9 @@ class CUDARowData {
    *  InitDense4BitData for the layout invariant); bit_type() stays 8 */
   bool is_4bit_packed() const { return is_4bit_packed_; }
 
+  /*! \brief whether Init() populated dense row data via on-device GPU transpose from CUDAColumnData */
+  bool used_device_transpose() const { return used_device_transpose_; }
+
   /*! \brief prefix over partitions of the packed per-row byte widths
    *  (ceil(num_columns_in_partition / 2)); only valid when is_4bit_packed() */
   const int* cuda_packed_partition_byte_offsets() const { return cuda_packed_partition_byte_offsets_.RawData(); }
@@ -88,11 +96,12 @@ class CUDARowData {
 
   int shared_hist_size() const { return shared_hist_size_; }
 
-  /*! \brief cuda_plan key dense_wide_hist: the 16-bit slot count the quantized dense construct kernels' shared
-   *  histogram (SHARED_HIST_SIZE / 2 packed int32 bins) is instantiated for: shared_hist_size_, or 2x it when the
-   *  feature partitions were divided against the 2x table (dense_wide_hist()) */
+  /*! \brief cuda_plan key dense_wide_hist / dense_wide_hist_96k: the 16-bit slot count the quantized dense construct
+   *  kernels' dynamic shared histogram (quant_hist_slots() / 2 packed int32 bins) is sized for: shared_hist_size_ (1x),
+   *  2x it (48 KB default dynamic limit), or 4x/8x it (opt-in dynamic shared memory, dense_wide_hist_dynamic()). */
   int quant_hist_slots() const { return quant_hist_slots_; }
   bool dense_wide_hist() const { return quant_hist_slots_ != shared_hist_size_; }
+  bool dense_wide_hist_dynamic() const { return quant_hist_slots_ > shared_hist_size_ * 2; }
 
   // Host-side accessors for the CompactView path in CUDAHistogramConstructor.
   const std::vector<int>& host_feature_partition_column_index_offsets() const { return feature_partition_column_index_offsets_; }
@@ -151,6 +160,12 @@ class CUDARowData {
    *  values per byte; every column has <= 16 bins). See the implementation for
    *  the per-partition alignment invariant. */
   void InitDense4BitData(const Dataset* train_data, const uint8_t* host_data);
+
+  /*! \brief Return train_data's CUDAColumnData if all dense columns can be transposed on this GPU, else nullptr. */
+  const CUDAColumnData* TryGetColumnDataForDeviceTranspose(
+      const Dataset* train_data,
+      const std::vector<uint8_t>& column_bit_types,
+      int num_total_columns) const;
 
   /*! \brief Packed variant of BuildDensePartitionedFromColumns: writes nibbles. */
   void BuildDensePacked4BitFromColumns(const std::vector<const void*>& column_data,
@@ -244,6 +259,8 @@ class CUDARowData {
   bool request_columns_only_ = false;
   /*! \brief the 4-bit row-major matrix is not on the device (see dense_4bit_columns_only()) */
   bool dense_4bit_columns_only_ = false;
+  /*! \brief whether Init() used on-device GPU transpose from CUDAColumnData */
+  bool used_device_transpose_ = false;
   /*! \brief the Dataset's column buffers (host) the views are built from */
   std::vector<const void*> dense_column_data_;
   std::vector<uint8_t> dense_column_bit_types_;
