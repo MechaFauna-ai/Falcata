@@ -8,6 +8,7 @@
 
 #include <Falcata/metric.h>
 #include <Falcata/utils/log.h>
+#include <Falcata/utils/threading.h>
 
 #include <string>
 #include <algorithm>
@@ -57,38 +58,34 @@ class RegressionMetric: public Metric {
   }
 
   std::vector<double> Eval(const double* score, const ObjectiveFunction* objective) const override {
-    double sum_loss = 0.0f;
+    double sum_loss = 0.0;
     if (objective == nullptr) {
       if (weights_ == nullptr) {
-        #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static) reduction(+:sum_loss)
-        for (data_size_t i = 0; i < num_data_; ++i) {
-          // add loss
-          sum_loss += PointWiseLossCalculator::LossOnPoint(label_[i], score[i], config_);
-        }
+        sum_loss = Threading::ParallelSumFixedChunks<data_size_t>(
+            num_data_, [this, score](data_size_t i) {
+              return PointWiseLossCalculator::LossOnPoint(label_[i], score[i], config_);
+            });
       } else {
-        #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static) reduction(+:sum_loss)
-        for (data_size_t i = 0; i < num_data_; ++i) {
-          // add loss
-          sum_loss += PointWiseLossCalculator::LossOnPoint(label_[i], score[i], config_) * weights_[i];
-        }
+        sum_loss = Threading::ParallelSumFixedChunks<data_size_t>(
+            num_data_, [this, score](data_size_t i) {
+              return PointWiseLossCalculator::LossOnPoint(label_[i], score[i], config_) * weights_[i];
+            });
       }
     } else {
       if (weights_ == nullptr) {
-        #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static) reduction(+:sum_loss)
-        for (data_size_t i = 0; i < num_data_; ++i) {
-          // add loss
-          double t = 0;
-          objective->ConvertOutput(&score[i], &t);
-          sum_loss += PointWiseLossCalculator::LossOnPoint(label_[i], t, config_);
-        }
+        sum_loss = Threading::ParallelSumFixedChunks<data_size_t>(
+            num_data_, [this, score, objective](data_size_t i) {
+              double t = 0;
+              objective->ConvertOutput(&score[i], &t);
+              return PointWiseLossCalculator::LossOnPoint(label_[i], t, config_);
+            });
       } else {
-        #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static) reduction(+:sum_loss)
-        for (data_size_t i = 0; i < num_data_; ++i) {
-          // add loss
-          double t = 0;
-          objective->ConvertOutput(&score[i], &t);
-          sum_loss += PointWiseLossCalculator::LossOnPoint(label_[i], t, config_) * weights_[i];
-        }
+        sum_loss = Threading::ParallelSumFixedChunks<data_size_t>(
+            num_data_, [this, score, objective](data_size_t i) {
+              double t = 0;
+              objective->ConvertOutput(&score[i], &t);
+              return PointWiseLossCalculator::LossOnPoint(label_[i], t, config_) * weights_[i];
+            });
       }
     }
     double loss = PointWiseLossCalculator::AverageLoss(sum_loss, sum_weights_);
@@ -341,75 +338,72 @@ class R2Metric: public Metric {
     label_ = metadata.label();
     weights_ = metadata.weights();
 
-    double sum_label = 0.0f;
+    double sum_label = 0.0;
     if (weights_ == nullptr) {
       sum_weights_ = static_cast<double>(num_data_);
-      #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static) reduction(+:sum_label)
-      for (data_size_t i = 0; i < num_data_; ++i) {
-        sum_label += label_[i];
-      }
+      sum_label = Threading::ParallelSumFixedChunks<data_size_t>(
+          num_data_, [this](data_size_t i) {
+            return static_cast<double>(label_[i]);
+          });
     } else {
-      double local_sum_weights = 0.0f;
-      #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static) reduction(+:local_sum_weights, sum_label)
-      for (data_size_t i = 0; i < num_data_; ++i) {
-        local_sum_weights += weights_[i];
-        sum_label += label_[i] * weights_[i];
-      }
-      sum_weights_ = local_sum_weights;
+      auto sums = Threading::ParallelSum2FixedChunks<data_size_t>(
+          num_data_, [this](data_size_t i, double* sw, double* sl) {
+            *sw += weights_[i];
+            *sl += static_cast<double>(label_[i]) * weights_[i];
+          });
+      sum_weights_ = sums.first;
+      sum_label = sums.second;
     }
     label_mean_ = sum_label / sum_weights_;
 
-    total_sum_squares_ = 0.0f;
-    double local_total_sum_squares = 0.0f;
     if (weights_ == nullptr) {
-      #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static) reduction(+:local_total_sum_squares)
-      for (data_size_t i = 0; i < num_data_; ++i) {
-        double diff = label_[i] - label_mean_;
-        local_total_sum_squares += diff * diff;
-      }
+      total_sum_squares_ = Threading::ParallelSumFixedChunks<data_size_t>(
+          num_data_, [this](data_size_t i) {
+            double diff = label_[i] - label_mean_;
+            return diff * diff;
+          });
     } else {
-      #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static) reduction(+:local_total_sum_squares)
-      for (data_size_t i = 0; i < num_data_; ++i) {
-        double diff = label_[i] - label_mean_;
-        local_total_sum_squares += diff * diff * weights_[i];
-      }
+      total_sum_squares_ = Threading::ParallelSumFixedChunks<data_size_t>(
+          num_data_, [this](data_size_t i) {
+            double diff = label_[i] - label_mean_;
+            return diff * diff * weights_[i];
+          });
     }
-    total_sum_squares_ = local_total_sum_squares;
   }
 
   std::vector<double> Eval(const double* score, const ObjectiveFunction* objective) const override {
-    double residual_sum_squares = 0.0f;
+    double residual_sum_squares = 0.0;
     if (objective == nullptr) {
       if (weights_ == nullptr) {
-        #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static) reduction(+:residual_sum_squares)
-        for (data_size_t i = 0; i < num_data_; ++i) {
-          double diff = label_[i] - score[i];
-          residual_sum_squares += diff * diff;
-        }
+        residual_sum_squares = Threading::ParallelSumFixedChunks<data_size_t>(
+            num_data_, [this, score](data_size_t i) {
+              double diff = label_[i] - score[i];
+              return diff * diff;
+            });
       } else {
-        #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static) reduction(+:residual_sum_squares)
-        for (data_size_t i = 0; i < num_data_; ++i) {
-          double diff = label_[i] - score[i];
-          residual_sum_squares += diff * diff * weights_[i];
-        }
+        residual_sum_squares = Threading::ParallelSumFixedChunks<data_size_t>(
+            num_data_, [this, score](data_size_t i) {
+              double diff = label_[i] - score[i];
+              return diff * diff * weights_[i];
+            });
       }
     } else {
-        if (weights_ == nullptr) {
-        #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static) reduction(+:residual_sum_squares)
-        for (data_size_t i = 0; i < num_data_; ++i) {
-          double t = 0;
-          objective->ConvertOutput(&score[i], &t);
-          double diff = label_[i] - t;
-          residual_sum_squares += diff * diff;
-        }
+      if (weights_ == nullptr) {
+        residual_sum_squares = Threading::ParallelSumFixedChunks<data_size_t>(
+            num_data_, [this, score, objective](data_size_t i) {
+              double t = 0;
+              objective->ConvertOutput(&score[i], &t);
+              double diff = label_[i] - t;
+              return diff * diff;
+            });
       } else {
-        #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static) reduction(+:residual_sum_squares)
-        for (data_size_t i = 0; i < num_data_; ++i) {
-          double t = 0;
-          objective->ConvertOutput(&score[i], &t);
-          double diff = label_[i] - t;
-          residual_sum_squares += diff * diff * weights_[i];
-        }
+        residual_sum_squares = Threading::ParallelSumFixedChunks<data_size_t>(
+            num_data_, [this, score, objective](data_size_t i) {
+              double t = 0;
+              objective->ConvertOutput(&score[i], &t);
+              double diff = label_[i] - t;
+              return diff * diff * weights_[i];
+            });
       }
     }
 

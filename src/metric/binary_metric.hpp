@@ -10,6 +10,7 @@
 #include <Falcata/utils/common.h>
 #include <Falcata/utils/log.h>
 #include <Falcata/utils/openmp_wrapper.h>
+#include <Falcata/utils/threading.h>
 
 #include <algorithm>
 #include <atomic>
@@ -591,38 +592,34 @@ class BinaryMetric: public Metric {
   }
 
   std::vector<double> Eval(const double* score, const ObjectiveFunction* objective) const override {
-    double sum_loss = 0.0f;
+    double sum_loss = 0.0;
     if (objective == nullptr) {
       if (weights_ == nullptr) {
-        #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static) reduction(+:sum_loss)
-        for (data_size_t i = 0; i < num_data_; ++i) {
-          // add loss
-          sum_loss += PointWiseLossCalculator::LossOnPoint(label_[i], score[i]);
-        }
+        sum_loss = Threading::ParallelSumFixedChunks<data_size_t>(
+            num_data_, [this, score](data_size_t i) {
+              return PointWiseLossCalculator::LossOnPoint(label_[i], score[i]);
+            });
       } else {
-        #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static) reduction(+:sum_loss)
-        for (data_size_t i = 0; i < num_data_; ++i) {
-          // add loss
-          sum_loss += PointWiseLossCalculator::LossOnPoint(label_[i], score[i]) * weights_[i];
-        }
+        sum_loss = Threading::ParallelSumFixedChunks<data_size_t>(
+            num_data_, [this, score](data_size_t i) {
+              return PointWiseLossCalculator::LossOnPoint(label_[i], score[i]) * weights_[i];
+            });
       }
     } else {
       if (weights_ == nullptr) {
-        #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static) reduction(+:sum_loss)
-        for (data_size_t i = 0; i < num_data_; ++i) {
-          double prob = 0;
-          objective->ConvertOutput(&score[i], &prob);
-          // add loss
-          sum_loss += PointWiseLossCalculator::LossOnPoint(label_[i], prob);
-        }
+        sum_loss = Threading::ParallelSumFixedChunks<data_size_t>(
+            num_data_, [this, score, objective](data_size_t i) {
+              double prob = 0;
+              objective->ConvertOutput(&score[i], &prob);
+              return PointWiseLossCalculator::LossOnPoint(label_[i], prob);
+            });
       } else {
-        #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static) reduction(+:sum_loss)
-        for (data_size_t i = 0; i < num_data_; ++i) {
-          double prob = 0;
-          objective->ConvertOutput(&score[i], &prob);
-          // add loss
-          sum_loss += PointWiseLossCalculator::LossOnPoint(label_[i], prob) * weights_[i];
-        }
+        sum_loss = Threading::ParallelSumFixedChunks<data_size_t>(
+            num_data_, [this, score, objective](data_size_t i) {
+              double prob = 0;
+              objective->ConvertOutput(&score[i], &prob);
+              return PointWiseLossCalculator::LossOnPoint(label_[i], prob) * weights_[i];
+            });
       }
     }
     double loss = sum_loss / sum_weights_;

@@ -8,6 +8,7 @@
 
 #include <Falcata/metric.h>
 #include <Falcata/utils/log.h>
+#include <Falcata/utils/threading.h>
 
 #include <algorithm>
 #include <cmath>
@@ -824,17 +825,17 @@ class MultiRMSEMetric : public Metric {
       const label_t* target_label = label_ + offset;
       const double* target_score = score + offset;
       if (weights_ == nullptr) {
-        #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static) reduction(+:sum_loss)
-        for (data_size_t i = 0; i < num_data_; ++i) {
-          const double d = target_score[i] - target_label[i];
-          sum_loss += d * d;
-        }
+        sum_loss += Threading::ParallelSumFixedChunks<data_size_t>(
+            num_data_, [target_score, target_label](data_size_t i) {
+              const double d = target_score[i] - target_label[i];
+              return d * d;
+            });
       } else {
-        #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static) reduction(+:sum_loss)
-        for (data_size_t i = 0; i < num_data_; ++i) {
-          const double d = target_score[i] - target_label[i];
-          sum_loss += d * d * weights_[i];
-        }
+        sum_loss += Threading::ParallelSumFixedChunks<data_size_t>(
+            num_data_, [this, target_score, target_label](data_size_t i) {
+              const double d = target_score[i] - target_label[i];
+              return d * d * weights_[i];
+            });
       }
     }
     return std::vector<double>(1, std::sqrt(sum_loss / sum_weights_));
