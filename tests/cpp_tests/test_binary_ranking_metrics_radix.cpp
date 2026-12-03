@@ -474,6 +474,10 @@ TEST(BinaryRankingMetricsRadix, SortEntriesAllTeamSizesAndSkewedKeys) {
   using Falcata::binary_metric_detail::UnweightedRankEntry;
   std::mt19937_64 rng(202609);
   std::normal_distribution<double> dist(0.0, 1.0);
+  // Ask for no larger a team than the process's OpenMP default: a team bigger than that
+  // makes LLVM libomp allocate thread descriptors it never frees, which LeakSanitizer
+  // reports at exit on small CI runners. Larger machines still cover teams of 8 and 23.
+  const int max_team = std::max(1, OMP_NUM_THREADS());
   for (data_size_t n : {1, 2, 255, 256, 1000, 5000, 70001}) {
     std::vector<std::vector<double>> inputs(5, std::vector<double>(n));
     for (data_size_t i = 0; i < n; ++i) {
@@ -486,6 +490,9 @@ TEST(BinaryRankingMetricsRadix, SortEntriesAllTeamSizesAndSkewedKeys) {
     }
     for (const auto& scores : inputs) {
       for (int team : {1, 2, 3, 8, 23}) {
+        if (team > max_team) {
+          continue;
+        }
         BinaryRankBuffers<UnweightedRankEntry> buffers;
         const UnweightedRankEntry* sorted = SortEntriesByDescendingScore(
             scores.data(), n, &buffers,
@@ -512,6 +519,9 @@ TEST(BinaryRankingMetricsRadix, SortEntriesAllTeamSizesAndSkewedKeys) {
   std::vector<double> with_nan(5000, 1.0);
   with_nan[4321] = std::numeric_limits<double>::quiet_NaN();
   for (int team : {1, 2, 8, 23}) {
+    if (team > max_team) {
+      continue;
+    }
     BinaryRankBuffers<UnweightedRankEntry> buffers;
     EXPECT_EQ(SortEntriesByDescendingScore(
                   with_nan.data(), 5000, &buffers,
