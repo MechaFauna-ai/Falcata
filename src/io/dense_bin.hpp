@@ -131,6 +131,15 @@ class DenseBin : public Bin {
     }
   }
 
+  void PushIndexedBlock(int tid, data_size_t count,
+                        const data_size_t* indices, const uint32_t* bins) override {
+    for (data_size_t i = 0; i < count; ++i) {
+      if (bins[i] != kSkipBin) {
+        DenseBin<VAL_T, IS_4BIT>::Push(tid, indices[i], bins[i]);
+      }
+    }
+  }
+
   void ReSize(data_size_t num_data) override {
     if (num_data_ != num_data) {
       const size_t old_bytes = (static_cast<size_t>(num_data_) + 1) / 2;
@@ -576,7 +585,8 @@ class DenseBin : public Bin {
     const auto minb = static_cast<VAL_T>(min_bin);
     const auto maxb = static_cast<VAL_T>(max_bin);
     const VAL_T* FALCATA_DB_RESTRICT data_ptr = data_.data();
-    data_size_t* FALCATA_DB_RESTRICT lte_out = lte_indices;
+    // lte_out may alias data_indices (in-place single-block partition, lte_count <= i).
+    data_size_t* lte_out = lte_indices;
     data_size_t* FALCATA_DB_RESTRICT gt_out = gt_indices;
     data_size_t lte_count = 0;
     data_size_t gt_count = 0;
@@ -584,9 +594,11 @@ class DenseBin : public Bin {
     const bool missing_goes_left = (MISS_IS_ZERO || MISS_IS_NA) && default_left;
     const bool mfb_branch_left =
         ((MISS_IS_NA && MFB_IS_NA) || (MISS_IS_ZERO && MFB_IS_ZERO)) ? missing_goes_left : mfb_goes_left;
+    constexpr data_size_t pf_offset =
+        (sizeof(VAL_T) == 1) ? 32 : static_cast<data_size_t>(64 / sizeof(VAL_T));
+    const data_size_t pf_end = cnt - pf_offset;
     if (min_bin < max_bin) {
-      for (data_size_t i = 0; i < cnt; ++i) {
-        const data_size_t idx = data_indices[i];
+      auto step = [&](const data_size_t idx) {
         const auto bin = ReadBinPtr(data_ptr, idx);
         bool go_left;
         if ((MISS_IS_ZERO && !MFB_IS_ZERO && bin == t_zero_bin) ||
@@ -602,12 +614,24 @@ class DenseBin : public Bin {
         gt_out[gt_count] = idx;
         lte_count += static_cast<data_size_t>(go_left);
         gt_count += static_cast<data_size_t>(!go_left);
+      };
+      data_size_t i = 0;
+      for (; i < pf_end; ++i) {
+        const data_size_t pf_idx = data_indices[i + pf_offset];
+        if constexpr (IS_4BIT) {
+          PREFETCH_T0(data_ptr + (pf_idx >> 1));
+        } else {
+          PREFETCH_T0(data_ptr + pf_idx);
+        }
+        step(data_indices[i]);
+      }
+      for (; i < cnt; ++i) {
+        step(data_indices[i]);
       }
     } else {
       const bool max_bin_goes_left = (maxb <= th);
       const bool maxb_branch_left = (MISS_IS_NA && !MFB_IS_NA) ? missing_goes_left : max_bin_goes_left;
-      for (data_size_t i = 0; i < cnt; ++i) {
-        const data_size_t idx = data_indices[i];
+      auto step = [&](const data_size_t idx) {
         const auto bin = ReadBinPtr(data_ptr, idx);
         bool go_left;
         if (MISS_IS_ZERO && !MFB_IS_ZERO && bin == t_zero_bin) {
@@ -621,6 +645,19 @@ class DenseBin : public Bin {
         gt_out[gt_count] = idx;
         lte_count += static_cast<data_size_t>(go_left);
         gt_count += static_cast<data_size_t>(!go_left);
+      };
+      data_size_t i = 0;
+      for (; i < pf_end; ++i) {
+        const data_size_t pf_idx = data_indices[i + pf_offset];
+        if constexpr (IS_4BIT) {
+          PREFETCH_T0(data_ptr + (pf_idx >> 1));
+        } else {
+          PREFETCH_T0(data_ptr + pf_idx);
+        }
+        step(data_indices[i]);
+      }
+      for (; i < cnt; ++i) {
+        step(data_indices[i]);
       }
     }
     return lte_count;
@@ -688,29 +725,82 @@ class DenseBin : public Bin {
                                     const data_size_t* data_indices,
                                     data_size_t cnt, data_size_t* lte_indices,
                                     data_size_t* gt_indices) const {
+    const VAL_T* FALCATA_DB_RESTRICT data_ptr = data_.data();
+    // lte_out may alias data_indices (in-place single-block partition, lte_count <= i).
+    data_size_t* lte_out = lte_indices;
+    data_size_t* FALCATA_DB_RESTRICT gt_out = gt_indices;
     data_size_t lte_count = 0;
     data_size_t gt_count = 0;
-    data_size_t* default_indices = gt_indices;
-    data_size_t* default_count = &gt_count;
-    int8_t offset = most_freq_bin == 0 ? 1 : 0;
-    if (most_freq_bin > 0 &&
-        Common::FindInBitset(threshold, num_threshold, most_freq_bin)) {
-      default_indices = lte_indices;
-      default_count = &lte_count;
-    }
-    for (data_size_t i = 0; i < cnt; ++i) {
-      const data_size_t idx = data_indices[i];
-      const uint32_t bin = data(idx);
-      if (USE_MIN_BIN && (bin < min_bin || bin > max_bin)) {
-        default_indices[(*default_count)++] = idx;
-      } else if (!USE_MIN_BIN && bin == 0) {
-        default_indices[(*default_count)++] = idx;
-      } else if (Common::FindInBitset(threshold, num_threshold,
-                                      bin - min_bin + offset)) {
-        lte_indices[lte_count++] = idx;
-      } else {
-        gt_indices[gt_count++] = idx;
+    const size_t n_threshold =
+        num_threshold > 0 ? static_cast<size_t>(num_threshold) : 0;
+    const uint32_t offset = (most_freq_bin == 0) ? 1u : 0u;
+    const bool default_goes_left =
+        (most_freq_bin > 0 &&
+         Common::FindInBitset(threshold, n_threshold, most_freq_bin));
+    constexpr data_size_t pf_offset =
+        (sizeof(VAL_T) == 1) ? 32 : static_cast<data_size_t>(64 / sizeof(VAL_T));
+    const data_size_t pf_end = cnt - pf_offset;
+
+    auto run_loop = [&](auto&& classify) {
+      data_size_t i = 0;
+      for (; i < pf_end; ++i) {
+        const data_size_t pf_idx = data_indices[i + pf_offset];
+        if constexpr (IS_4BIT) {
+          PREFETCH_T0(data_ptr + (pf_idx >> 1));
+        } else {
+          PREFETCH_T0(data_ptr + pf_idx);
+        }
+        const data_size_t idx = data_indices[i];
+        const bool go_left = classify(static_cast<uint32_t>(ReadBinPtr(data_ptr, idx)));
+        lte_out[lte_count] = idx;
+        gt_out[gt_count] = idx;
+        lte_count += static_cast<data_size_t>(go_left);
+        gt_count += static_cast<data_size_t>(!go_left);
       }
+      for (; i < cnt; ++i) {
+        const data_size_t idx = data_indices[i];
+        const bool go_left = classify(static_cast<uint32_t>(ReadBinPtr(data_ptr, idx)));
+        lte_out[lte_count] = idx;
+        gt_out[gt_count] = idx;
+        lte_count += static_cast<data_size_t>(go_left);
+        gt_count += static_cast<data_size_t>(!go_left);
+      }
+    };
+
+    if (n_threshold <= 2) {
+      const uint64_t words01 =
+          (n_threshold >= 1 ? static_cast<uint64_t>(threshold[0]) : 0ull) |
+          (n_threshold == 2 ? (static_cast<uint64_t>(threshold[1]) << 32) : 0ull);
+      run_loop([min_bin, max_bin, offset, default_goes_left, words01](const uint32_t bin) {
+        const bool is_default =
+            USE_MIN_BIN ? (bin < min_bin || bin > max_bin) : (bin == 0);
+        const uint32_t shifted = bin - min_bin + offset;
+        const bool in_bitset =
+            (shifted < 64u) & (((words01 >> (shifted & 63u)) & 1ull) != 0ull);
+        return is_default ? default_goes_left : in_bitset;
+      });
+    } else if (n_threshold <= 8) {
+      uint32_t bits[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+      std::memcpy(bits, threshold, n_threshold * sizeof(uint32_t));
+      run_loop([min_bin, max_bin, offset, default_goes_left, &bits](const uint32_t bin) {
+        const bool is_default =
+            USE_MIN_BIN ? (bin < min_bin || bin > max_bin) : (bin == 0);
+        const uint32_t shifted = bin - min_bin + offset;
+        const uint32_t word = bits[(shifted >> 5) & 7u];
+        const bool in_bitset =
+            (shifted < 256u) & (((word >> (shifted & 31u)) & 1u) != 0u);
+        return is_default ? default_goes_left : in_bitset;
+      });
+    } else {
+      run_loop([min_bin, max_bin, offset, default_goes_left, threshold, n_threshold](
+                   const uint32_t bin) {
+        const bool is_default =
+            USE_MIN_BIN ? (bin < min_bin || bin > max_bin) : (bin == 0);
+        return is_default
+                   ? default_goes_left
+                   : Common::FindInBitset(threshold, n_threshold,
+                                          bin - min_bin + offset);
+      });
     }
     return lte_count;
   }
@@ -878,6 +968,15 @@ class DenseBin : public Bin {
   const void* GetColWiseData(uint8_t* bit_type, bool* is_sparse, std::vector<BinIterator*>* bin_iterator, const int num_threads) const override;
 
   const void* GetColWiseData(uint8_t* bit_type, bool* is_sparse, BinIterator** bin_iterator) const override;
+
+  const void* DenseData(uint8_t* bit_type) const override {
+    if (IS_4BIT) {
+      *bit_type = 4;
+    } else {
+      *bit_type = static_cast<uint8_t>(sizeof(VAL_T) * 8);
+    }
+    return data_.data();
+  }
 
  private:
 #ifdef USE_CUDA
