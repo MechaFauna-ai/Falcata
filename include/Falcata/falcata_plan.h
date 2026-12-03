@@ -603,6 +603,13 @@ struct FalcataPlan {
   // holds launches one mapped grid per prefix-full of pairs. Same blocks with
   // the same rows: bit-identical.
   bool dense_block_map = true;      // key: dense_block_map
+  // batched per-level sparse histogram construction (quantized training on sparse
+  // CSR row data whose partitions fit shared memory): unlocks batched level
+  // histograms (with dense_level_row_blocks / dense_block_map) and complete
+  // device_tree CUDA graph execution for sparse datasets instead of falling back
+  // to the per-leaf sparse kernel. Integer atomics are order-invariant:
+  // bit-identical.
+  bool sparse_batched_level = true;  // key: sparse_batched_level
   // pair_hist on a leaf that holds every row (the root without bagging): its
   // index list is a permutation of all rows, so each position is read as that
   // row number without the index gather. Same rows per block, same rows in
@@ -1101,6 +1108,17 @@ struct FalcataPlan {
   // learner slot (sharing immutable column/row data), overlapping GPU execution
   // across classes and eliminating per-class host-GPU stalls. Bit-identical.
   bool multiclass_concurrent = true;  // key: multiclass_concurrent
+  // partition-ordered quantized grad/hess ping-pong buffer (int32 per row x 2): maintained in lockstep with
+  // cuda_data_indices_ by the batched level apply (SplitLevelBatched / LaunchDeviceLevelApply), so level >= 1
+  // quantized histogram constructs read each row's packed (grad, hess) sequentially/coalesced alongside data_indices
+  // instead of a dependent random gather from cuda_gradients_and_hessians[idx]. Level 0 (and classic per-split /
+  // non-eligible flows) read cuda_gradients_and_hessians[idx] as before. Default true means hardware-gated auto
+  // (engages on dense/pair-joint batched constructs where raw quant gh exceeds the device persisting L2 budget, or
+  // on wide >=4-partition 8-bit dense constructs); explicit :on sets partition_pack_gh_forced=true to force packing
+  // at any hybrid quantized shape, and :off disables it everywhere. Same packed int32 values, same integer sums:
+  // bit-identical.
+  bool partition_pack_gh = true;    // key: partition_pack_gh
+  bool partition_pack_gh_forced = false;
   // prefill the next tree's compact column view on a side stream during the
   // current tree's training (bit-identical). Legacy toggle (default OFF);
   // modernized path is gated by compact_prefill_dt below.

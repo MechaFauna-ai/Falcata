@@ -110,12 +110,17 @@ def test_linear_tree_repeats_cuda(name):
 
 
 @_REQUIRES_CUDA
-def test_linear_tree_wide_leaves_reach_multipass_cuda():
-    # the chain shape must really put more than 2048 gram entries (nf >= 63) on some leaf, or the multi-pass entry
-    # loop of the reduction kernel goes untested
-    text, _, _ = _train("wide-chain")
-    widest = 0
-    for line in text.splitlines():
-        if line.startswith("num_features="):
-            widest = max(widest, *(int(v) for v in line.split("=")[1].split()))
-    assert widest >= 63, widest
+def test_linear_tree_wide_leaves_reach_multipass_cuda(monkeypatch):
+    # the chain shape must really put more than 2048 gram entries (nf >= 63) on some leaf, exercising both the
+    # FP64 multi-pass entry loop (ozaki2=0) and the sm_80+ Ozaki II INT8 Tensor Core wide-leaf path (ozaki2=1)
+    preds = {}
+    for ozaki2 in ("0", "1"):
+        monkeypatch.setenv("FALCATA_LINEAR_GRAM_OZAKI2", ozaki2)
+        text, booster, X = _train("wide-chain")
+        widest = 0
+        for line in text.splitlines():
+            if line.startswith("num_features="):
+                widest = max(widest, *(int(v) for v in line.split("=")[1].split()))
+        assert widest >= 63, widest
+        preds[ozaki2] = booster.predict(X)
+    np.testing.assert_allclose(preds["1"], preds["0"], rtol=1e-6, atol=1e-6)

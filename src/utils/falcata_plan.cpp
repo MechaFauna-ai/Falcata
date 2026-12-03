@@ -100,6 +100,7 @@ bool* FalcataPlan::KeySlot(const std::string& key) {
   if (key == "level_row_blocks") return &level_row_blocks;
   if (key == "dense_level_row_blocks") return &dense_level_row_blocks;
   if (key == "dense_block_map") return &dense_block_map;
+  if (key == "sparse_batched_level") return &sparse_batched_level;
   if (key == "all_rows_direct") return &all_rows_direct;
   if (key == "apply_row_batch") return &apply_row_batch;
   if (key == "sync_used_tasks") return &sync_used_tasks;
@@ -165,6 +166,7 @@ bool* FalcataPlan::KeySlot(const std::string& key) {
   if (key == "final_level_sub_in_find") return &final_level_sub_in_find;
   if (key == "hist_subtract_vec4") return &hist_subtract_vec4;
   if (key == "multiclass_concurrent") return &multiclass_concurrent;
+  if (key == "partition_pack_gh") return &partition_pack_gh;
   return nullptr;
 }
 
@@ -329,6 +331,9 @@ FalcataPlan FalcataPlan::FromConfig(const Config& config, bool* overridden_out) 
       Log::Fatal("cuda_plan: unknown key \"%s\"", kv[0].c_str());
     }
     *slot = value;
+    if (kv[0] == std::string("partition_pack_gh")) {
+      plan.partition_pack_gh_forced = value;
+    }
     overridden = true;
   }
   if (overridden_out != nullptr) {
