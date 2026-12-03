@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <random>
+#include <stdexcept>
 #include <vector>
 
 using Falcata::data_size_t;
@@ -104,4 +105,153 @@ TEST(ParallelPartitionRunner, EmptyInputReturnsZero) {
   EXPECT_EQ(left, 0);
   EXPECT_EQ(calls, 0);
   EXPECT_EQ(out[0], -7);
+}
+
+TEST(ParallelPartitionRunner, SingleAndMultiBlockParity) {
+  using Falcata::data_size_t;
+  const std::vector<data_size_t> counts = {1, 2, 17, 511, 512, 513, 1024, 1025, 4099};
+
+  // TWO_BUFFER = true (in-place on nblock == 1, single-barrier parallel on nblock > 1)
+  {
+    Falcata::ParallelPartitionRunner<data_size_t, true> runner(5000, 512);
+    for (int mode = 0; mode < 3; ++mode) {  // 0: mixed, 1: all-left, 2: all-right
+      for (const data_size_t cnt : counts) {
+        std::vector<data_size_t> data(cnt);
+        std::vector<data_size_t> ref_left, ref_right;
+        for (data_size_t i = 0; i < cnt; ++i) {
+          data[i] = i * 3 + 7;
+          const bool go_left = (mode == 1) ? true : (mode == 2 ? false : ((data[i] % 5) < 2));
+          if (go_left) {
+            ref_left.push_back(data[i]);
+          } else {
+            ref_right.push_back(data[i]);
+          }
+        }
+        data_size_t* base = data.data();
+        const data_size_t left_cnt = runner.Run<false>(
+            cnt,
+            [base, mode](int, data_size_t cur_start, data_size_t cur_cnt,
+                         data_size_t* left, data_size_t* right) -> data_size_t {
+              const data_size_t* in = base + cur_start;
+              data_size_t l = 0;
+              data_size_t r = 0;
+              for (data_size_t i = 0; i < cur_cnt; ++i) {
+                const data_size_t v = in[i];
+                const bool go_left = (mode == 1) ? true : (mode == 2 ? false : ((v % 5) < 2));
+                left[l] = v;
+                right[r] = v;
+                l += static_cast<data_size_t>(go_left);
+                r += static_cast<data_size_t>(!go_left);
+              }
+              return l;
+            },
+            base);
+        ASSERT_EQ(left_cnt, static_cast<data_size_t>(ref_left.size()))
+            << "mode=" << mode << " cnt=" << cnt;
+        for (size_t i = 0; i < ref_left.size(); ++i) {
+          EXPECT_EQ(data[i], ref_left[i]) << "mode=" << mode << " cnt=" << cnt << " l=" << i;
+        }
+        for (size_t i = 0; i < ref_right.size(); ++i) {
+          EXPECT_EQ(data[ref_left.size() + i], ref_right[i])
+              << "mode=" << mode << " cnt=" << cnt << " r=" << i;
+        }
+      }
+    }
+  }
+
+  // TWO_BUFFER = false, FORCE_SIZE = true (bagging/GOSS layout)
+  {
+    Falcata::ParallelPartitionRunner<data_size_t, false> runner(5000, 512);
+    for (const data_size_t cnt : counts) {
+      std::vector<data_size_t> out(cnt, -1);
+      std::vector<data_size_t> ref_left, ref_right;
+      for (data_size_t i = 0; i < cnt; ++i) {
+        if ((i % 3) == 0) {
+          ref_left.push_back(i);
+        } else {
+          ref_right.push_back(i);
+        }
+      }
+      const data_size_t left_cnt = runner.Run<true>(
+          cnt,
+          [](int, data_size_t cur_start, data_size_t cur_cnt,
+             data_size_t* buf, data_size_t*) -> data_size_t {
+            data_size_t l = 0;
+            data_size_t r = cur_cnt;
+            for (data_size_t i = 0; i < cur_cnt; ++i) {
+              const data_size_t idx = cur_start + i;
+              if ((idx % 3) == 0) {
+                buf[l++] = idx;
+              } else {
+                buf[--r] = idx;
+              }
+            }
+            return l;
+          },
+          out.data());
+      ASSERT_EQ(left_cnt, static_cast<data_size_t>(ref_left.size())) << "cnt=" << cnt;
+      for (size_t i = 0; i < ref_left.size(); ++i) {
+        EXPECT_EQ(out[i], ref_left[i]) << "cnt=" << cnt << " l=" << i;
+      }
+      for (size_t i = 0; i < ref_right.size(); ++i) {
+        EXPECT_EQ(out[ref_left.size() + i], ref_right[i]) << "cnt=" << cnt << " r=" << i;
+      }
+    }
+  }
+}
+
+TEST(ParallelPartitionRunner, PropagatesExceptionsOnSingleAndMultiBlock) {
+  using Falcata::data_size_t;
+  Falcata::ParallelPartitionRunner<data_size_t, true> runner(4096, 64);
+  for (const data_size_t cnt : {32, 2048}) {
+    std::vector<data_size_t> out(cnt, 99);
+    EXPECT_THROW(
+        runner.Run<false>(
+            cnt,
+            [](int blk, data_size_t, data_size_t, data_size_t*, data_size_t*) -> data_size_t {
+              if (blk == 0) {
+                throw std::runtime_error("partition failure");
+              }
+              return 0;
+            },
+            out.data()),
+        std::runtime_error);
+    if (cnt == 2048) {
+      // Phase 2 scatter must be skipped on exception, leaving out untouched.
+      for (data_size_t v : out) {
+        EXPECT_EQ(v, 99);
+      }
+    }
+  }
+}
+
+TEST(ThreadingFor, EmptySingleAndMultiBlock) {
+  using Falcata::data_size_t;
+  int calls = 0;
+  EXPECT_EQ(Falcata::Threading::For<data_size_t>(
+                10, 10, 16, [&calls](int, data_size_t, data_size_t) { ++calls; }),
+            0);
+  EXPECT_EQ(calls, 0);
+
+  std::vector<int> seen(20, 0);
+  const int single_blocks = Falcata::Threading::For<data_size_t>(
+      5, 20, 64, [&seen, &calls](int tid, data_size_t s, data_size_t e) {
+        ++calls;
+        EXPECT_EQ(tid, 0);
+        EXPECT_EQ(s, 5);
+        EXPECT_EQ(e, 20);
+        for (data_size_t i = s; i < e; ++i) seen[i] += 1;
+      });
+  EXPECT_EQ(single_blocks, 1);
+  EXPECT_EQ(calls, 1);
+  for (int i = 0; i < 5; ++i) EXPECT_EQ(seen[i], 0);
+  for (int i = 5; i < 20; ++i) EXPECT_EQ(seen[i], 1);
+
+  std::vector<int> multi(2048, 0);
+  const int multi_blocks = Falcata::Threading::For<data_size_t>(
+      0, 2048, 64, [&multi](int, data_size_t s, data_size_t e) {
+        for (data_size_t i = s; i < e; ++i) multi[i] += 1;
+      });
+  EXPECT_GE(multi_blocks, 1);
+  for (int i = 0; i < 2048; ++i) EXPECT_EQ(multi[i], 1);
 }

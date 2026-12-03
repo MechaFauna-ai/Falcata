@@ -54,6 +54,9 @@ else()
   set(FLC_USE_PCH_DEFAULT ON)
 endif()
 option(USE_PCH "Use precompiled headers for C++ test targets" ${FLC_USE_PCH_DEFAULT})
+# Off by default: the PCH is force-included by absolute build-dir path, so sccache
+# cannot share library objects across build directories or worktrees when it is on.
+option(USE_PCH_LIB "Also use precompiled headers for the library objects (falcata_objs)" OFF)
 
 # If using Visual Studio generators, always target v10.x of the Windows SDK.
 # Doing this avoids lookups that could fall back to very old versions, e.g. by finding
@@ -900,7 +903,7 @@ set(
       src/treelearner/cuda/cuda_histogram_constructor.cpp
       src/treelearner/cuda/cuda_leaf_splits.cpp
       src/treelearner/cuda/cuda_single_gpu_tree_learner.cpp
-      src/treelearner/cuda/cuda_best_split_finder.cu
+      src/treelearner/cuda/cuda_best_split_finder_warp_fp64.cu
       src/treelearner/cuda/cuda_best_split_finder_leaf_no_rand_no_l1_no_smoothing.cu
       src/treelearner/cuda/cuda_best_split_finder_leaf_no_rand_no_l1_smoothing.cu
       src/treelearner/cuda/cuda_best_split_finder_leaf_no_rand_l1_no_smoothing.cu
@@ -920,6 +923,9 @@ set(
       src/treelearner/cuda/cuda_histogram_constructor_bin8_quant.cu
       src/treelearner/cuda/cuda_histogram_constructor_bin16.cu
       src/treelearner/cuda/cuda_histogram_constructor_bin32.cu
+      src/treelearner/cuda/cuda_best_split_finder.cu
+      src/treelearner/cuda/cuda_best_split_finder_warp_fp32.cu
+      src/treelearner/cuda/cuda_best_split_finder_vector.cu
       src/treelearner/cuda/cuda_device_levels.cu
       src/treelearner/cuda/cuda_selective_r3.cu
       src/treelearner/cuda/cuda_leaf_splits.cu
@@ -943,7 +949,29 @@ if(USE_NCCL)
 endif()
 
 if(USE_CUDA OR USE_ROCM)
-  list(APPEND FLC_SOURCES ${FLC_CUDA_SOURCES})
+  # Schedule the longest CUDA/HIP device TUs before CXX sources so Ninja starts
+  # them at t=0 alongside cmake_pch.hxx.gch instead of stranding them behind the
+  # PCH-unblocked .cpp wave, while keeping lighter CUDA/HIP sources after
+  # FLC_SOURCES so long CPU TUs (bin.cpp, feature_histogram.cpp) also start early.
+  string(
+    CONCAT _flc_cuda_heavy_re
+    "^src/("
+    "boosting/cuda/cuda_predictor"
+    "|objective/cuda/cuda_multiclass_objective"
+    "|treelearner/cuda/(cuda_best_split_finder|cuda_histogram_constructor|cuda_data_partition)"
+    ").*\\.cu$"
+  )
+  set(_flc_cuda_heavy_cu "")
+  set(_flc_cuda_rest "")
+  foreach(_src IN LISTS FLC_CUDA_SOURCES)
+    if(_src MATCHES "${_flc_cuda_heavy_re}")
+      list(APPEND _flc_cuda_heavy_cu "${_src}")
+    else()
+      list(APPEND _flc_cuda_rest "${_src}")
+    endif()
+  endforeach()
+  list(PREPEND FLC_SOURCES ${_flc_cuda_heavy_cu})
+  list(APPEND FLC_SOURCES ${_flc_cuda_rest})
 endif()
 
 if(USE_ROCM)
@@ -1170,6 +1198,80 @@ if(__BUILD_FOR_R)
   target_link_libraries(falcata_capi_objs PUBLIC ${R_LIB})
 endif()
 
+function(falcata_enable_cxx_pch target)
+  if(NOT USE_PCH OR __BUILD_FOR_R)
+    return()
+  endif()
+  # Detect whether ccache (and not sccache) is the effective CXX launcher,
+  # whether configured by CMake above or passed via CMAKE_CXX_COMPILER_LAUNCHER.
+  set(_flc_pch_cxx_launcher "${CMAKE_CXX_COMPILER_LAUNCHER}")
+  if(NOT _flc_pch_cxx_launcher AND DEFINED ENV{CMAKE_CXX_COMPILER_LAUNCHER})
+    set(_flc_pch_cxx_launcher "$ENV{CMAKE_CXX_COMPILER_LAUNCHER}")
+  endif()
+  set(_flc_pch_launcher_exe "")
+  if(_flc_pch_cxx_launcher)
+    list(GET _flc_pch_cxx_launcher 0 _flc_pch_launcher_exe)
+  endif()
+  if(_flc_pch_launcher_exe MATCHES "(^|[/\\\\])ccache(\\.exe)?$")
+    # KEY=VALUE launcher arguments require ccache 4.8+. Check the version of
+    # the effective ccache executable (which may come from a user-supplied
+    # CMAKE_CXX_COMPILER_LAUNCHER rather than the auto-detect block above).
+    if(CCACHE_PROGRAM AND "${_flc_pch_launcher_exe}" STREQUAL "${CCACHE_PROGRAM}")
+      set(_flc_pch_ccache_version "${FLC_CCACHE_VERSION}")
+    else()
+      execute_process(
+        COMMAND "${_flc_pch_launcher_exe}" --version
+        OUTPUT_VARIABLE _flc_pch_ccache_out
+        ERROR_QUIET
+      )
+      string(REGEX MATCH "[0-9]+\\.[0-9]+(\\.[0-9]+)?" _flc_pch_ccache_version "${_flc_pch_ccache_out}")
+    endif()
+    if(_flc_pch_ccache_version AND NOT _flc_pch_ccache_version VERSION_LESS 4.8)
+      if(NOT "${_flc_pch_cxx_launcher}" MATCHES "sloppiness=")
+        list(APPEND _flc_pch_cxx_launcher "sloppiness=pch_defines,time_macros")
+      endif()
+      set_target_properties(${target} PROPERTIES CXX_COMPILER_LAUNCHER "${_flc_pch_cxx_launcher}")
+    endif()
+    if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+      target_compile_options(${target} PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-fpch-preprocess>)
+    elseif(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+      target_compile_options(${target} PRIVATE "$<$<COMPILE_LANGUAGE:CXX>:SHELL:-Xclang -fno-pch-timestamp>")
+    endif()
+  endif()
+  target_precompile_headers(${target} PRIVATE ${ARGN})
+endfunction()
+
+if(USE_PCH_LIB)
+  falcata_enable_cxx_pch(
+    falcata_objs
+    <algorithm>
+    <cmath>
+    <cstdint>
+    <cstring>
+    <limits>
+    <memory>
+    <string>
+    <unordered_map>
+    <unordered_set>
+    <utility>
+    <vector>
+    <Falcata/meta.h>
+    <Falcata/utils/log.h>
+    <Falcata/utils/openmp_wrapper.h>
+    <Falcata/utils/common.h>
+    <Falcata/utils/threading.h>
+    <Falcata/utils/file_io.h>
+    <Falcata/utils/random.h>
+    <Falcata/config.h>
+    <Falcata/bin.h>
+  )
+endif()
+# bin.cpp dominates the parallel CPU critical path (~19s of template instantiation);
+# skipping PCH lets it start at t=0 in parallel with cmake_pch.hxx.gch.
+if(USE_PCH_LIB AND USE_PCH AND NOT __BUILD_FOR_R)
+  set_source_files_properties(src/io/bin.cpp PROPERTIES SKIP_PRECOMPILE_HEADERS ON)
+endif()
+
 #-- Google C++ tests
 if(BUILD_CPP_TEST)
   find_package(GTest CONFIG)
@@ -1201,6 +1303,7 @@ if(BUILD_CPP_TEST)
       tests/cpp_tests/test_arrow_deprecated.cpp
       tests/cpp_tests/test_bin_mapper_serialize.cpp
       tests/cpp_tests/test_binary_default_predicate.cpp
+      tests/cpp_tests/test_binary_ranking_metrics_radix.cpp
       tests/cpp_tests/test_byte_buffer.cpp
       tests/cpp_tests/test_c_api_error.cpp
       tests/cpp_tests/test_chunked_array.cpp
@@ -1223,6 +1326,7 @@ if(BUILD_CPP_TEST)
       tests/cpp_tests/test_fast_model_serialization.cpp
       tests/cpp_tests/test_find_groups.cpp
       tests/cpp_tests/test_flat_forest.cpp
+      tests/cpp_tests/test_flat_forest_f32.cpp
       tests/cpp_tests/test_histogram_pool_move.cpp
       tests/cpp_tests/test_host_quantization.cpp
       tests/cpp_tests/test_if_else_linear_tree.cpp
@@ -1232,6 +1336,7 @@ if(BUILD_CPP_TEST)
       tests/cpp_tests/test_leaf_splits.cpp
       tests/cpp_tests/test_linear_leaf_solver.cpp
       tests/cpp_tests/test_linear_prediction_extra_coefficients.cpp
+      tests/cpp_tests/test_linear_tree_normal_eq.cpp
       tests/cpp_tests/test_linkers.cpp
       tests/cpp_tests/test_linkers_sendrecv.cpp
       tests/cpp_tests/test_loaded_binary_objective.cpp
@@ -1244,12 +1349,14 @@ if(BUILD_CPP_TEST)
       tests/cpp_tests/test_multi_val_sparse_bin.cpp
       tests/cpp_tests/test_multi_val_sparse_bin_index.cpp
       tests/cpp_tests/test_multiclass_early_stop.cpp
+      tests/cpp_tests/test_multiclass_softmax_tiling.cpp
       tests/cpp_tests/test_nccl_row_split.cpp
       tests/cpp_tests/test_ndcg_reinitialization.cpp
       tests/cpp_tests/test_nonquant_hist_cost.cpp
       tests/cpp_tests/test_opencl_host_buffers.cpp
       tests/cpp_tests/test_partition_leaf_predictions.cpp
       tests/cpp_tests/test_predict_batch_leaf_index.cpp
+      tests/cpp_tests/test_predict_colmajor_arrow_batch.cpp
       tests/cpp_tests/test_predictor_threads.cpp
       tests/cpp_tests/test_quantized_index.cpp
       tests/cpp_tests/test_random.cpp
@@ -1272,47 +1379,23 @@ if(BUILD_CPP_TEST)
   # the CLI Application (src/main.cpp only adds main()), for tests of CLI tasks
   add_executable(testfalcata ${CPP_TEST_SOURCES} src/application/application.cpp)
   target_link_libraries(testfalcata PRIVATE falcata_objs falcata_capi_objs nanoarrow_static GTest::GTest)
-  if(USE_PCH AND NOT __BUILD_FOR_R)
-    # Detect whether ccache (and not sccache) is the effective CXX launcher,
-    # whether configured by CMake above or passed via CMAKE_CXX_COMPILER_LAUNCHER.
-    set(_flc_test_cxx_launcher "${CMAKE_CXX_COMPILER_LAUNCHER}")
-    if(NOT _flc_test_cxx_launcher AND DEFINED ENV{CMAKE_CXX_COMPILER_LAUNCHER})
-      set(_flc_test_cxx_launcher "$ENV{CMAKE_CXX_COMPILER_LAUNCHER}")
-    endif()
-    set(_flc_test_launcher_exe "")
-    if(_flc_test_cxx_launcher)
-      list(GET _flc_test_cxx_launcher 0 _flc_test_launcher_exe)
-    endif()
-    if(_flc_test_launcher_exe MATCHES "(^|[/\\\\])ccache(\\.exe)?$")
-      if(NOT "${_flc_test_cxx_launcher}" MATCHES "sloppiness=")
-        list(APPEND _flc_test_cxx_launcher "sloppiness=pch_defines,time_macros")
-      endif()
-      set_target_properties(testfalcata PROPERTIES CXX_COMPILER_LAUNCHER "${_flc_test_cxx_launcher}")
-      if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
-        target_compile_options(testfalcata PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-fpch-preprocess>)
-      elseif(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
-        target_compile_options(testfalcata PRIVATE "$<$<COMPILE_LANGUAGE:CXX>:SHELL:-Xclang -fno-pch-timestamp>")
-      endif()
-    endif()
-    target_precompile_headers(
-      testfalcata
-      PRIVATE
-        <algorithm>
-        <cmath>
-        <cstdint>
-        <cstring>
-        <limits>
-        <memory>
-        <string>
-        <unordered_map>
-        <utility>
-        <vector>
-        <Falcata/meta.h>
-        <Falcata/utils/log.h>
-        <Falcata/utils/common.h>
-        <gtest/gtest.h>
-    )
-  endif()
+  falcata_enable_cxx_pch(
+    testfalcata
+    <algorithm>
+    <cmath>
+    <cstdint>
+    <cstring>
+    <limits>
+    <memory>
+    <string>
+    <unordered_map>
+    <utility>
+    <vector>
+    <Falcata/meta.h>
+    <Falcata/utils/log.h>
+    <Falcata/utils/common.h>
+    <gtest/gtest.h>
+  )
   if(USE_CUDA)
     # Only tests that define/launch device code directly or include device-only headers remain .cu;
     # CUDA unit tests that only call library entry points compile as plain .cpp to avoid nvcc/fatbin overhead.

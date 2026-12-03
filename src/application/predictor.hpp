@@ -19,6 +19,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -42,8 +43,6 @@ class Predictor {
   Predictor(Boosting* boosting, int start_iteration, int num_iteration, bool is_raw_score,
             bool predict_leaf_index, bool predict_contrib, bool early_stop,
             int early_stop_freq, double early_stop_margin) {
-    early_stop_ = CreatePredictionEarlyStopInstance(
-        "none", Falcata::PredictionEarlyStopConfig());
     if (early_stop && !boosting->NeedAccuratePrediction()) {
       PredictionEarlyStopConfig pred_early_stop_config;
       CHECK_GT(early_stop_freq, 0);
@@ -57,6 +56,13 @@ class Predictor {
         early_stop_ = CreatePredictionEarlyStopInstance("multiclass",
                                                         pred_early_stop_config);
       }
+      early_stop_ptr_ = &early_stop_;
+    } else {
+      early_stop_ptr_ = &NoEarlyStop();
+    }
+
+    if (predict_contrib && boosting->IsLinear()) {
+      Log::Fatal("Predicting SHAP feature contributions is not implemented for linear trees.");
     }
 
     // the range is resolved once and kept by this predictor: InitPredict would change the range shared by every
@@ -69,67 +75,12 @@ class Predictor {
     num_pred_one_row_ = boosting_->NumPredictOneRow(start_iteration,
         num_iteration, predict_leaf_index, predict_contrib);
     num_feature_ = boosting_->MaxFeatureIdx() + 1;
-    // one dense buffer per thread, allocated on the thread's first dense row
-    // (rows of a wide sparse model go through the map path and need none)
-    predict_buf_.resize(OMP_NUM_THREADS());
-    const int kFeatureThreshold = 100000;
-    const size_t KSparseThreshold = static_cast<size_t>(0.01 * num_feature_);
-    if (predict_leaf_index) {
-      predict_fun_ = [=](const std::vector<std::pair<int, double>>& features,
-                         double* output) {
-        if (num_feature_ > kFeatureThreshold &&
-            features.size() < KSparseThreshold) {
-          auto buf = CopyToPredictMap(features);
-          boosting_->PredictLeafIndexByMapInRange(buf, output, range_);
-        } else {
-          // get result for leaf index
-          WithPredictBuffer(features, [&](const double* buf) { boosting_->PredictLeafIndexInRange(buf, output, range_); });
-        }
-      };
-    } else if (predict_contrib) {
-      if (boosting_->IsLinear()) {
-        Log::Fatal("Predicting SHAP feature contributions is not implemented for linear trees.");
-      }
-      predict_fun_ = [=](const std::vector<std::pair<int, double>>& features,
-                         double* output) {
-        // get feature importances
-        WithPredictBuffer(features, [&](const double* buf) { boosting_->PredictContribInRange(buf, output, range_); });
-      };
-      predict_sparse_fun_ = [=](const std::vector<std::pair<int, double>>& features,
-                                std::vector<std::unordered_map<int, double>>* output) {
-        auto buf = CopyToPredictMap(features);
-        // get sparse feature importances
-        boosting_->PredictContribByMapInRange(buf, output, range_);
-      };
-
-    } else {
-      if (is_raw_score) {
-        predict_fun_ = [=](const std::vector<std::pair<int, double>>& features,
-                           double* output) {
-          if (num_feature_ > kFeatureThreshold &&
-              features.size() < KSparseThreshold) {
-            auto buf = CopyToPredictMap(features);
-            boosting_->PredictRawByMapInRange(buf, output, &early_stop_, range_);
-          } else {
-            WithPredictBuffer(features,
-                              [&](const double* buf) { boosting_->PredictRawInRange(buf, output, &early_stop_, range_); });
-          }
-        };
-      } else {
-        predict_fun_ = [=](const std::vector<std::pair<int, double>>& features,
-                           double* output) {
-          if (num_feature_ > kFeatureThreshold &&
-              features.size() < KSparseThreshold) {
-            auto buf = CopyToPredictMap(features);
-            boosting_->PredictByMapInRange(buf, output, &early_stop_, range_);
-          } else {
-            WithPredictBuffer(features,
-                              [&](const double* buf) { boosting_->PredictInRange(buf, output, &early_stop_, range_); });
-          }
-        };
-      }
-    }
   }
+
+  Predictor(const Predictor&) = delete;
+  Predictor& operator=(const Predictor&) = delete;
+  Predictor(Predictor&&) = delete;
+  Predictor& operator=(Predictor&&) = delete;
 
   /*!
   * \brief Destructor
@@ -138,11 +89,13 @@ class Predictor {
   }
 
   inline const PredictFunction& GetPredictFunction() const {
+    EnsurePredictFunctions();
     return predict_fun_;
   }
 
 
   inline const PredictSparseFunction& GetPredictSparseFunction() const {
+    EnsurePredictFunctions();
     return predict_sparse_fun_;
   }
 
@@ -153,9 +106,9 @@ class Predictor {
     if (predict_leaf_index_) {
       boosting_->PredictLeafIndexByMapInRange(features, output, range_);
     } else if (is_raw_score_) {
-      boosting_->PredictRawByMapInRange(features, output, &early_stop_, range_);
+      boosting_->PredictRawByMapInRange(features, output, early_stop_ptr_, range_);
     } else {
-      boosting_->PredictByMapInRange(features, output, &early_stop_, range_);
+      boosting_->PredictByMapInRange(features, output, early_stop_ptr_, range_);
     }
   }
 
@@ -171,9 +124,9 @@ class Predictor {
     } else if (predict_contrib_) {
       boosting_->PredictContribInRange(features, output, range_);
     } else if (is_raw_score_) {
-      boosting_->PredictRawInRange(features, output, &early_stop_, range_);
+      boosting_->PredictRawInRange(features, output, early_stop_ptr_, range_);
     } else {
-      boosting_->PredictInRange(features, output, &early_stop_, range_);
+      boosting_->PredictInRange(features, output, early_stop_ptr_, range_);
     }
   }
 
@@ -185,8 +138,36 @@ class Predictor {
     if (predict_leaf_index_) {
       boosting_->PredictLeafIndexBatchInRange(rows, num_rows, output, range_);
     } else {
-      boosting_->PredictDenseBatchInRange(rows, num_rows, output, is_raw_score_, &early_stop_, range_);
+      boosting_->PredictDenseBatchInRange(rows, num_rows, output, is_raw_score_, early_stop_ptr_, range_);
     }
+  }
+
+  /*!
+  * \brief Whether this predictor supports zero-copy native float32 dense prediction.
+  */
+  inline bool SupportsDenseFloat() const {
+    const bool use_early_stop =
+        (early_stop_ptr_->round_period > 0 && early_stop_ptr_->round_period <= range_.num_iteration);
+    return !predict_leaf_index_ && !predict_contrib_ && !use_early_stop &&
+           boosting_->SupportsDenseFloatPredict();
+  }
+
+  /*!
+  * \brief Thread-safe zero-copy prediction from a dense float32 row (length >= num_feature_).
+  */
+  inline void PredictDenseRowFloat(const float* features, double* output) const {
+    if (is_raw_score_) {
+      boosting_->PredictRawFloatInRange(features, output, range_);
+    } else {
+      boosting_->PredictFloatInRange(features, output, range_);
+    }
+  }
+
+  /*!
+  * \brief Thread-safe zero-copy cache-blocked batch prediction for dense float32 rows.
+  */
+  inline void PredictDenseBatchFloat(const float* const* rows, int num_rows, double* output) const {
+    boosting_->PredictDenseBatchFloatInRange(rows, num_rows, output, is_raw_score_, range_);
   }
 
   inline int num_feature() const { return num_feature_; }
@@ -346,17 +327,91 @@ class Predictor {
       OMP_THROW_EX();
       sink(num_rows, results.data());
     };
+    EnsurePredictFunctions();
     predict_data_reader.ReadAllAndProcessParallel(process_fun);
+  }
+
+  static const PredictionEarlyStopInstance& NoEarlyStop() {
+    static const PredictionEarlyStopInstance kNoEarlyStop =
+        CreatePredictionEarlyStopInstance("none", Falcata::PredictionEarlyStopConfig());
+    return kNoEarlyStop;
+  }
+
+  void EnsurePredictFunctions() const {
+    std::call_once(predict_fun_init_flag_, [this]() {
+      // one dense buffer per thread, allocated on the thread's first dense row
+      // (rows of a wide sparse model go through the map path and need none)
+      predict_buf_.resize(OMP_NUM_THREADS());
+      const size_t KSparseThreshold = static_cast<size_t>(0.01 * num_feature_);
+      if (predict_leaf_index_) {
+        predict_fun_ = [this, KSparseThreshold](
+                           const std::vector<std::pair<int, double>>& features,
+                           double* output) {
+          if (num_feature_ > kSparseFeatureThreshold &&
+              features.size() < KSparseThreshold) {
+            auto buf = CopyToPredictMap(features);
+            boosting_->PredictLeafIndexByMapInRange(buf, output, range_);
+          } else {
+            // get result for leaf index
+            WithPredictBuffer(features, [&](const double* buf) {
+              boosting_->PredictLeafIndexInRange(buf, output, range_);
+            });
+          }
+        };
+      } else if (predict_contrib_) {
+        predict_fun_ = [this](const std::vector<std::pair<int, double>>& features,
+                              double* output) {
+          // get feature importances
+          WithPredictBuffer(features, [&](const double* buf) {
+            boosting_->PredictContribInRange(buf, output, range_);
+          });
+        };
+        predict_sparse_fun_ = [this](const std::vector<std::pair<int, double>>& features,
+                                     std::vector<std::unordered_map<int, double>>* output) {
+          auto buf = CopyToPredictMap(features);
+          // get sparse feature importances
+          boosting_->PredictContribByMapInRange(buf, output, range_);
+        };
+      } else if (is_raw_score_) {
+        predict_fun_ = [this, KSparseThreshold](
+                           const std::vector<std::pair<int, double>>& features,
+                           double* output) {
+          if (num_feature_ > kSparseFeatureThreshold &&
+              features.size() < KSparseThreshold) {
+            auto buf = CopyToPredictMap(features);
+            boosting_->PredictRawByMapInRange(buf, output, early_stop_ptr_, range_);
+          } else {
+            WithPredictBuffer(features, [&](const double* buf) {
+              boosting_->PredictRawInRange(buf, output, early_stop_ptr_, range_);
+            });
+          }
+        };
+      } else {
+        predict_fun_ = [this, KSparseThreshold](
+                           const std::vector<std::pair<int, double>>& features,
+                           double* output) {
+          if (num_feature_ > kSparseFeatureThreshold &&
+              features.size() < KSparseThreshold) {
+            auto buf = CopyToPredictMap(features);
+            boosting_->PredictByMapInRange(buf, output, early_stop_ptr_, range_);
+          } else {
+            WithPredictBuffer(features, [&](const double* buf) {
+              boosting_->PredictInRange(buf, output, early_stop_ptr_, range_);
+            });
+          }
+        };
+      }
+    });
   }
 
   /*!
   * \brief Calls fun with a num_feature_-long dense buffer holding features (zero elsewhere).
-  *        The buffers are per OpenMP thread, sized with OMP_NUM_THREADS() at construction; a call
+  *        The buffers are per OpenMP thread, sized with OMP_NUM_THREADS() on first sparse/file use; a call
   *        from a thread number beyond that (a caller's own parallel region, a later larger thread
   *        count) uses a temporary buffer instead of indexing past them.
   */
   template <typename Fun>
-  void WithPredictBuffer(const std::vector<std::pair<int, double>>& features, const Fun& fun) {
+  void WithPredictBuffer(const std::vector<std::pair<int, double>>& features, const Fun& fun) const {
     const int tid = omp_get_thread_num();
     if (tid >= 0 && tid < static_cast<int>(predict_buf_.size())) {
       EnsurePredictBuffer(tid);
@@ -373,7 +428,7 @@ class Predictor {
 
   // the calling thread's dense buffer is allocated on its first dense row; the
   // allocation is out of line so the per-row check stays a single compare
-  void EnsurePredictBuffer(int tid) {
+  void EnsurePredictBuffer(int tid) const {
     if (predict_buf_[tid].empty()) {
       AllocatePredictBuffer(tid);
     }
@@ -382,11 +437,11 @@ class Predictor {
 #if defined(__GNUC__)
   __attribute__((noinline, cold))
 #endif
-  void AllocatePredictBuffer(int tid) {
+  void AllocatePredictBuffer(int tid) const {
     predict_buf_[tid].assign(num_feature_, 0.0);
   }
 
-  void CopyToPredictBuffer(double* pred_buf, const std::vector<std::pair<int, double>>& features) {
+  void CopyToPredictBuffer(double* pred_buf, const std::vector<std::pair<int, double>>& features) const {
     for (const auto &feature : features) {
       if (feature.first >= 0 && feature.first < num_feature_) {
         pred_buf[feature.first] = feature.second;
@@ -394,7 +449,7 @@ class Predictor {
     }
   }
 
-  void ClearPredictBuffer(double* pred_buf, size_t buf_size, const std::vector<std::pair<int, double>>& features) {
+  void ClearPredictBuffer(double* pred_buf, size_t buf_size, const std::vector<std::pair<int, double>>& features) const {
     if (features.size() > static_cast<size_t>(buf_size / 2)) {
       std::memset(pred_buf, 0, sizeof(double)*(buf_size));
     } else {
@@ -406,7 +461,7 @@ class Predictor {
     }
   }
 
-  std::unordered_map<int, double> CopyToPredictMap(const std::vector<std::pair<int, double>>& features) {
+  std::unordered_map<int, double> CopyToPredictMap(const std::vector<std::pair<int, double>>& features) const {
     std::unordered_map<int, double> buf;
     for (const auto &feature : features) {
       if (feature.first < num_feature_) {
@@ -420,16 +475,18 @@ class Predictor {
   const Boosting* boosting_;
   /*! \brief iterations used by this predictor, fixed at construction */
   Boosting::PredictRange range_;
-  /*! \brief function for prediction */
-  PredictFunction predict_fun_;
-  PredictSparseFunction predict_sparse_fun_;
+  /*! \brief lazily initialized functions for sparse/file prediction */
+  mutable std::once_flag predict_fun_init_flag_;
+  mutable PredictFunction predict_fun_;
+  mutable PredictSparseFunction predict_sparse_fun_;
   PredictionEarlyStopInstance early_stop_;
+  const PredictionEarlyStopInstance* early_stop_ptr_ = nullptr;
   bool is_raw_score_ = false;
   bool predict_leaf_index_ = false;
   bool predict_contrib_ = false;
   int num_feature_;
   int num_pred_one_row_;
-  std::vector<std::vector<double, Common::AlignmentAllocator<double, kAlignedSize>>> predict_buf_;
+  mutable std::vector<std::vector<double, Common::AlignmentAllocator<double, kAlignedSize>>> predict_buf_;
 };
 
 }  // namespace Falcata

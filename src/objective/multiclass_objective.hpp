@@ -18,6 +18,14 @@
 
 #include "binary_objective.hpp"
 
+#if defined(_MSC_VER)
+#define FALCATA_MC_OBJ_RESTRICT __restrict
+#elif defined(__GNUC__) || defined(__clang__)
+#define FALCATA_MC_OBJ_RESTRICT __restrict__
+#else
+#define FALCATA_MC_OBJ_RESTRICT
+#endif
+
 namespace Falcata {
 /*!
 * \brief Objective function for multiclass classification, use softmax as objective functions
@@ -89,48 +97,13 @@ class MulticlassSoftmax: public ObjectiveFunction {
   }
 
   void GetGradients(const double* score, score_t* gradients, score_t* hessians) const override {
+    if (num_data_ <= 0 || num_class_ <= 0) {
+      return;
+    }
     if (weights_ == nullptr) {
-      std::vector<double> rec;
-      #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static) private(rec)
-      for (data_size_t i = 0; i < num_data_; ++i) {
-        rec.resize(num_class_);
-        for (int k = 0; k < num_class_; ++k) {
-          size_t idx = static_cast<size_t>(num_data_) * k + i;
-          rec[k] = static_cast<double>(score[idx]);
-        }
-        Common::Softmax(&rec);
-        for (int k = 0; k < num_class_; ++k) {
-          auto p = rec[k];
-          size_t idx = static_cast<size_t>(num_data_) * k + i;
-          if (label_int_[i] == k) {
-            gradients[idx] = static_cast<score_t>(p - 1.0f);
-          } else {
-            gradients[idx] = static_cast<score_t>(p);
-          }
-          hessians[idx] = static_cast<score_t>(factor_ * p * (1.0f - p));
-        }
-      }
+      GetGradientsImpl<false>(score, gradients, hessians);
     } else {
-      std::vector<double> rec;
-      #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static) private(rec)
-      for (data_size_t i = 0; i < num_data_; ++i) {
-        rec.resize(num_class_);
-        for (int k = 0; k < num_class_; ++k) {
-          size_t idx = static_cast<size_t>(num_data_) * k + i;
-          rec[k] = static_cast<double>(score[idx]);
-        }
-        Common::Softmax(&rec);
-        for (int k = 0; k < num_class_; ++k) {
-          auto p = rec[k];
-          size_t idx = static_cast<size_t>(num_data_) * k + i;
-          if (label_int_[i] == k) {
-            gradients[idx] = static_cast<score_t>((p - 1.0f) * weights_[i]);
-          } else {
-            gradients[idx] = static_cast<score_t>(p * weights_[i]);
-          }
-          hessians[idx] = static_cast<score_t>((factor_ * p * (1.0f - p))* weights_[i]);
-        }
-      }
+      GetGradientsImpl<true>(score, gradients, hessians);
     }
   }
 
@@ -175,6 +148,147 @@ class MulticlassSoftmax: public ObjectiveFunction {
   }
 
  protected:
+  static constexpr data_size_t kMaxSoftmaxTileRows = 64;
+  static constexpr int kMaxTiledClasses = 4096;
+
+  static inline data_size_t SelectSoftmaxTileRows(int num_class) {
+    if (num_class <= 56) {
+      return 64;
+    } else if (num_class <= 112) {
+      return 32;
+    } else if (num_class <= 224) {
+      return 16;
+    } else {
+      return 8;
+    }
+  }
+
+  template <bool USE_WEIGHTS>
+  void GetGradientsImpl(const double* score, score_t* gradients, score_t* hessians) const {
+    const size_t stride = static_cast<size_t>(num_data_);
+    const double factor = factor_;
+    const int* labels_data = label_int_.data();
+    if (num_class_ > kMaxTiledClasses) {
+      const int num_threads = std::max(1, OMP_NUM_THREADS());
+      #pragma omp parallel num_threads(num_threads)
+      {
+        std::vector<double> rec(static_cast<size_t>(num_class_));
+        #pragma omp for schedule(static)
+        for (data_size_t i = 0; i < num_data_; ++i) {
+          for (int k = 0; k < num_class_; ++k) {
+            const size_t idx = stride * static_cast<size_t>(k) + static_cast<size_t>(i);
+            rec[k] = static_cast<double>(score[idx]);
+          }
+          Common::Softmax(&rec);
+          const int label = labels_data[i];
+          const label_t w = USE_WEIGHTS ? weights_[i] : static_cast<label_t>(1.0f);
+          for (int k = 0; k < num_class_; ++k) {
+            const double p = rec[k];
+            const size_t idx = stride * static_cast<size_t>(k) + static_cast<size_t>(i);
+            if constexpr (USE_WEIGHTS) {
+              gradients[idx] = static_cast<score_t>((label == k ? (p - 1.0f) : p) * w);
+              hessians[idx] = static_cast<score_t>((factor * p * (1.0f - p)) * w);
+            } else {
+              (void)w;
+              gradients[idx] = static_cast<score_t>(label == k ? (p - 1.0f) : p);
+              hessians[idx] = static_cast<score_t>(factor * p * (1.0f - p));
+            }
+          }
+        }
+      }
+      return;
+    }
+
+    const data_size_t tile_rows = SelectSoftmaxTileRows(num_class_);
+    const data_size_t num_tiles = (num_data_ - 1) / tile_rows + 1;
+    const int num_threads = std::max(1, std::min<int>(OMP_NUM_THREADS(), static_cast<int>(num_tiles)));
+    #pragma omp parallel num_threads(num_threads)
+    {
+      std::vector<double> exp_buf(static_cast<size_t>(tile_rows) * static_cast<size_t>(num_class_));
+      double max_val[kMaxSoftmaxTileRows];
+      double wsum[kMaxSoftmaxTileRows];
+      #pragma omp for schedule(static)
+      for (data_size_t tile = 0; tile < num_tiles; ++tile) {
+        const data_size_t i0 = tile * tile_rows;
+        const data_size_t b = std::min(tile_rows, num_data_ - i0);
+        const size_t b_sz = static_cast<size_t>(b);
+        double* exp_base = exp_buf.data();
+
+        // Pass 1: stage score tile into L1-resident buffer and find row-wise max in exact k = 0..K-1 order.
+        {
+          const double* score_0 = score + static_cast<size_t>(i0);
+          for (data_size_t j = 0; j < b; ++j) {
+            const double s = score_0[j];
+            exp_base[j] = s;
+            max_val[j] = s;
+          }
+        }
+        for (int k = 1; k < num_class_; ++k) {
+          const double* score_k = score + static_cast<size_t>(k) * stride + static_cast<size_t>(i0);
+          double* exp_k = exp_base + static_cast<size_t>(k) * b_sz;
+          for (data_size_t j = 0; j < b; ++j) {
+            const double s = score_k[j];
+            exp_k[j] = s;
+            max_val[j] = std::max(s, max_val[j]);
+          }
+        }
+
+        // Pass 2: exp(s - max_val) in-place and accumulate wsum in exact k = 0..K-1 order.
+        for (data_size_t j = 0; j < b; ++j) {
+          wsum[j] = 0.0;
+        }
+        for (int k = 0; k < num_class_; ++k) {
+          double* exp_k = exp_base + static_cast<size_t>(k) * b_sz;
+          #if defined(_MSC_VER)
+          #pragma loop(no_vector)
+          #endif
+          for (data_size_t j = 0; j < b; ++j) {
+            const double e = std::exp(exp_k[j] - max_val[j]);
+            exp_k[j] = e;
+            wsum[j] += e;
+          }
+        }
+
+        // Pass 3a: branchless vectorizable exact IEEE-754 division p = exp / wsum and contiguous grad/hess writes.
+        const label_t* FALCATA_MC_OBJ_RESTRICT weights_tile = USE_WEIGHTS ? (weights_ + i0) : nullptr;
+        for (int k = 0; k < num_class_; ++k) {
+          const double* FALCATA_MC_OBJ_RESTRICT exp_k = exp_base + static_cast<size_t>(k) * b_sz;
+          const size_t offset = static_cast<size_t>(k) * stride + static_cast<size_t>(i0);
+          score_t* FALCATA_MC_OBJ_RESTRICT grad_k = gradients + offset;
+          score_t* FALCATA_MC_OBJ_RESTRICT hess_k = hessians + offset;
+          if constexpr (USE_WEIGHTS) {
+            for (data_size_t j = 0; j < b; ++j) {
+              const double p = exp_k[j] / wsum[j];
+              const label_t w = weights_tile[j];
+              grad_k[j] = static_cast<score_t>(p * w);
+              hess_k[j] = static_cast<score_t>((factor * p * (1.0f - p)) * w);
+            }
+          } else {
+            (void)weights_tile;
+            for (data_size_t j = 0; j < b; ++j) {
+              const double p = exp_k[j] / wsum[j];
+              grad_k[j] = static_cast<score_t>(p);
+              hess_k[j] = static_cast<score_t>(factor * p * (1.0f - p));
+            }
+          }
+        }
+
+        // Pass 3b: adjust only the single true-class gradient per row in the tile (exact bit-identical p - 1.0f).
+        const int* FALCATA_MC_OBJ_RESTRICT labels_tile = labels_data + i0;
+        for (data_size_t j = 0; j < b; ++j) {
+          const int lbl = labels_tile[j];
+          const double p = exp_base[static_cast<size_t>(lbl) * b_sz + static_cast<size_t>(j)] / wsum[j];
+          const size_t offset = static_cast<size_t>(lbl) * stride + static_cast<size_t>(i0 + j);
+          if constexpr (USE_WEIGHTS) {
+            gradients[offset] = static_cast<score_t>((p - 1.0f) * weights_tile[j]);
+          } else {
+            gradients[offset] = static_cast<score_t>(p - 1.0f);
+          }
+        }
+      }
+    }
+  }
+
   double factor_;
   /*! \brief Number of data */
   data_size_t num_data_;
@@ -289,4 +403,7 @@ class MulticlassOVA: public ObjectiveFunction {
 };
 
 }  // namespace Falcata
+
+#undef FALCATA_MC_OBJ_RESTRICT
+
 #endif   // FALCATA_SRC_OBJECTIVE_MULTICLASS_OBJECTIVE_HPP_

@@ -273,7 +273,13 @@ __global__ void CalcBitsetLenKernel(const CUDASplitInfo* best_split_info, size_t
   size_t len = 0;
   if (i < best_split_info->num_cat_threshold) {
     const T val = vals[i];
-    len = (val / WARPSIZE) + 1;
+    if constexpr (std::is_signed<T>::value) {
+      if (val >= 0) {
+        len = (static_cast<size_t>(val) >> 5) + 1;
+      }
+    } else {
+      len = (static_cast<size_t>(val) >> 5) + 1;
+    }
   }
   const size_t block_max_len = ShuffleReduceMax<size_t>(len, shared_mem_buffer, blockDim.x);
   if (threadIdx.x == 0) {
@@ -304,8 +310,16 @@ __global__ void CUDAConstructBitsetKernel(const CUDASplitInfo* best_split_info, 
   const int i = static_cast<int>(threadIdx.x + blockIdx.x * blockDim.x);
   if (i < best_split_info->num_cat_threshold) {
     const T val = vals[i];
-    // can use add instead of or here, because each bit will only be added once
-    atomicAdd(out + (val / WARPSIZE), (0x1 << (val % WARPSIZE)));
+    if constexpr (std::is_signed<T>::value) {
+      if (val < 0) {
+        return;
+      }
+    }
+    const uint32_t uval = static_cast<uint32_t>(val);
+    const size_t word = static_cast<size_t>(uval >> 5);
+    if (word < cuda_bitset_len) {
+      atomicOr(out + word, 1u << (uval & 31u));
+    }
   }
 }
 

@@ -344,6 +344,147 @@ __device__ __forceinline__ void ReduceBlockGradMinMaxConstHess(
   }
 }
 
+// Test IEEE-754 double bit pattern for NaN using integer ops only (no FP64 pipe).
+__device__ __forceinline__ bool DoubleBitsIsNaN(const uint64_t bits) {
+  return (bits & 0x7fffffffffffffffULL) > 0x7ff0000000000000ULL;
+}
+
+// Map a non-NaN IEEE-754 double bit pattern to an order-preserving uint64_t:
+// larger double -> larger key; -0.0 and +0.0 map to the same key so `>` and `==`
+// match IEEE-754 double comparisons bit-identically on all non-NaN values (including +-inf).
+__device__ __forceinline__ uint64_t DoubleBitsToOrderedUint64(uint64_t bits) {
+  bits = (bits << 1) == 0ULL ? 0ULL : bits;
+  return (bits >> 63) ? ~bits : (bits | (1ULL << 63));
+}
+
+// Strict total-order keys for categorical bin sorting when ratios may be NaN or +-Inf
+// (e.g. cat_smooth == 0 on empty bins, or extreme custom-objective gradients/hessians):
+//   -Inf (0x000F...) < neg finite < +-0.0 (0x8000...) < pos finite < +Inf (0xFFF0...)
+//   < kOrderedUint64NaN (0xFFF8...) < kOrderedUint64Invalid (0xFFFF...).
+// On all finite non-NaN inputs, keys and comparisons match DoubleBitsToOrderedUint64
+// bit-identically, while invalid/filtered/padding bins can never tie with +Inf or fail
+// to swap past NaN inside bitonic sort.
+constexpr uint64_t kOrderedUint64NaN = 0xfff8000000000000ULL;
+constexpr uint64_t kOrderedUint64Invalid = 0xffffffffffffffffULL;
+
+__device__ __forceinline__ uint64_t DoubleBitsToOrderedUint64WithNaN(uint64_t bits) {
+  if (DoubleBitsIsNaN(bits)) {
+    return kOrderedUint64NaN;
+  }
+  return DoubleBitsToOrderedUint64(bits);
+}
+
+template <typename KEY_T, typename INDEX_T, bool ASCENDING, bool STABLE = false>
+__device__ __forceinline__ bool BitonicKeyValGreater(
+    const KEY_T ka, const INDEX_T ia, const KEY_T kb, const INDEX_T ib) {
+  return ka > kb || (STABLE && ka == kb && (ASCENDING ? ia > ib : ia < ib));
+}
+
+// Warp-shuffle + coalesced-SMEM key-value bitonic arg-sort for up to 1024 items
+// (blockDim.x must be a multiple of warpSize and >= next_pow2(num_items)).
+// Performs the exact same sequence of comparisons and swaps as BitonicArgSort_1024
+// with the same ASCENDING / STABLE semantics, keeping all warp-local stages
+// (half_segment_length < warpSize) in registers via __shfl_xor_sync without
+// __syncthreads(), and swapping (key, index) directly in SMEM on cross-warp stages
+// to avoid indirect scores[indices[...]] bank conflicts.
+// On return, shared_indices[0 .. blockDim.x - 1] contains the sorted indices
+// (visible to all threads after the trailing __syncthreads()).
+template <typename KEY_T, typename INDEX_T, bool ASCENDING, bool STABLE = false>
+__device__ __forceinline__ void BitonicArgSortKeyVal_1024(
+    KEY_T my_key, INDEX_T my_idx, KEY_T* shared_keys, INDEX_T* shared_indices, const INDEX_T num_items) {
+  static_assert(sizeof(INDEX_T) <= sizeof(int), "BitonicArgSortKeyVal_1024 index must fit in 32-bit shuffle");
+  const unsigned int tid = threadIdx.x;
+  unsigned int num_items_aligned = 1u;
+  if (num_items > 1) {
+    unsigned int ref = static_cast<unsigned int>(num_items - 1);
+    while (ref > 0u) {
+      ref >>= 1;
+      num_items_aligned <<= 1;
+    }
+  }
+  const bool active = tid < num_items_aligned;
+  // Phase 1: all outer_seg <= warpSize (2, 4, 8, 16, 32) stay purely in registers.
+  const unsigned int warp_outer_limit = num_items_aligned < static_cast<unsigned int>(warpSize)
+      ? num_items_aligned : static_cast<unsigned int>(warpSize);
+  for (unsigned int outer_seg = 2u; outer_seg <= warp_outer_limit; outer_seg <<= 1) {
+    const bool ascending = ASCENDING ? ((tid & outer_seg) == 0u) : ((tid & outer_seg) != 0u);
+    for (unsigned int stride = outer_seg >> 1; stride > 0u; stride >>= 1) {
+      const KEY_T other_key = __shfl_xor_sync(0xffffffffu, my_key, static_cast<int>(stride));
+      const INDEX_T other_idx = static_cast<INDEX_T>(
+          __shfl_xor_sync(0xffffffffu, static_cast<int>(my_idx), static_cast<int>(stride)));
+      if (active) {
+        const bool is_lo = (tid & stride) == 0u;
+        const KEY_T ka = is_lo ? my_key : other_key;
+        const INDEX_T ia = is_lo ? my_idx : other_idx;
+        const KEY_T kb = is_lo ? other_key : my_key;
+        const INDEX_T ib = is_lo ? other_idx : my_idx;
+        const bool need_swap = ascending
+            ? BitonicKeyValGreater<KEY_T, INDEX_T, ASCENDING, STABLE>(ka, ia, kb, ib)
+            : BitonicKeyValGreater<KEY_T, INDEX_T, ASCENDING, STABLE>(kb, ib, ka, ia);
+        if (need_swap) {
+          my_key = other_key;
+          my_idx = other_idx;
+        }
+      }
+    }
+  }
+  // Phase 2: outer_seg > warpSize (64, 128, ..., num_items_aligned):
+  // cross-warp stages in SMEM, followed by warp-local merge stages in registers.
+  for (unsigned int outer_seg = static_cast<unsigned int>(warpSize) << 1;
+       outer_seg <= num_items_aligned; outer_seg <<= 1) {
+    const bool ascending = ASCENDING ? ((tid & outer_seg) == 0u) : ((tid & outer_seg) != 0u);
+    if (active) {
+      shared_keys[tid] = my_key;
+      shared_indices[tid] = my_idx;
+    }
+    __syncthreads();
+    for (unsigned int stride = outer_seg >> 1; stride >= static_cast<unsigned int>(warpSize); stride >>= 1) {
+      if (active && (tid & stride) == 0u) {
+        const unsigned int partner = tid + stride;
+        const KEY_T ka = shared_keys[tid];
+        const INDEX_T ia = shared_indices[tid];
+        const KEY_T kb = shared_keys[partner];
+        const INDEX_T ib = shared_indices[partner];
+        const bool need_swap = ascending
+            ? BitonicKeyValGreater<KEY_T, INDEX_T, ASCENDING, STABLE>(ka, ia, kb, ib)
+            : BitonicKeyValGreater<KEY_T, INDEX_T, ASCENDING, STABLE>(kb, ib, ka, ia);
+        if (need_swap) {
+          shared_keys[tid] = kb;
+          shared_indices[tid] = ib;
+          shared_keys[partner] = ka;
+          shared_indices[partner] = ia;
+        }
+      }
+      __syncthreads();
+    }
+    if (active) {
+      my_key = shared_keys[tid];
+      my_idx = shared_indices[tid];
+    }
+    for (unsigned int stride = static_cast<unsigned int>(warpSize) >> 1; stride > 0u; stride >>= 1) {
+      const KEY_T other_key = __shfl_xor_sync(0xffffffffu, my_key, static_cast<int>(stride));
+      const INDEX_T other_idx = static_cast<INDEX_T>(
+          __shfl_xor_sync(0xffffffffu, static_cast<int>(my_idx), static_cast<int>(stride)));
+      if (active) {
+        const bool is_lo = (tid & stride) == 0u;
+        const KEY_T ka = is_lo ? my_key : other_key;
+        const INDEX_T ia = is_lo ? my_idx : other_idx;
+        const KEY_T kb = is_lo ? other_key : my_key;
+        const INDEX_T ib = is_lo ? other_idx : my_idx;
+        const bool need_swap = ascending
+            ? BitonicKeyValGreater<KEY_T, INDEX_T, ASCENDING, STABLE>(ka, ia, kb, ib)
+            : BitonicKeyValGreater<KEY_T, INDEX_T, ASCENDING, STABLE>(kb, ib, ka, ia);
+        if (need_swap) {
+          my_key = other_key;
+          my_idx = other_idx;
+        }
+      }
+    }
+  }
+  shared_indices[tid] = my_idx;
+  __syncthreads();
+}
+
 // Whether data index a precedes data index b in the total order the bitonic arg sorts build when STABLE: by value
 // in the final direction (ASCENDING), ties by ascending data index -- the order std::stable_sort produces. Without
 // STABLE it is the plain value comparison the sorts always used.

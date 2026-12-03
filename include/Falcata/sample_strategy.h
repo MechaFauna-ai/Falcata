@@ -80,8 +80,9 @@ class SampleStrategy {
   * the iterations after any reset (even one that changes nothing) redraw the samples of the first iterations. A new
   * bagging_seed, a new dataset (force) or a first call builds them afresh.
   */
-  void ResetBaggingRands(bool force) {
-    const size_t num_blocks = static_cast<size_t>((num_data_ + bagging_rand_block_ - 1) / bagging_rand_block_);
+  void ResetBaggingRands(bool force, data_size_t sample_count = -1) {
+    const data_size_t count = sample_count >= 0 ? sample_count : num_data_;
+    const size_t num_blocks = static_cast<size_t>((count + bagging_rand_block_ - 1) / bagging_rand_block_);
     if (!force && bagging_rands_.size() == num_blocks && bagging_rands_seed_ == config_->bagging_seed) {
       return;
     }
