@@ -5,9 +5,11 @@
 #include <gtest/gtest.h>
 #include <Falcata/c_api.h>
 #include <Falcata/dataset.h>
+#include <Falcata/falcata_plan.h>
 #include <Falcata/train_share_states.h>
 
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <vector>
@@ -208,6 +210,64 @@ TEST(CUDARowData, OnDeviceTransposeMatchesHostAcrossBitWidths) {
            /*require_odd_nonfinal_part=*/true, /*uniform_186_bins=*/true);
   // Fallback: CPU dataset must not use GPU transpose or trigger lazy CUDA column upload.
   run_case(107, 17, "verbosity=-1 device=cpu max_bin=63 min_data_in_bin=1 enable_bundle=false", false, 8, false);
+}
+
+// cuda_plan key dense_vec_narrow: the on-device column-to-row transpose writes the padded row matrix (16-byte rows
+// for 13 columns, zero padding) byte for byte as the host build does.
+TEST(CUDARowData, OnDeviceTransposeWritesDenseVecNarrowPaddedRows) {
+  Falcata::FalcataPlan& plan = Falcata::FalcataPlan::Mutable();
+  const Falcata::FalcataPlan saved_plan = plan;
+  ASSERT_EQ(setenv("FALCATA_TEST_FORCE_DENSE_VEC_NARROW", "1", 1), 0);
+  const int num_rows = 1003;
+  const int num_cols = 13;
+  std::vector<float> x(static_cast<size_t>(num_rows) * num_cols);
+  for (int r = 0; r < num_rows; ++r) {
+    for (int c = 0; c < num_cols; ++c) {
+      x[static_cast<size_t>(r) * num_cols + c] = static_cast<float>((r * 5 + c * 7) % 41);
+    }
+  }
+  auto build = [&](const char* params, bool expect_device_transpose, std::vector<uint8_t>* out) {
+    DatasetHandle handle = nullptr;
+    ASSERT_EQ(FLC_DatasetCreateFromMat(x.data(), C_API_DTYPE_FLOAT32, num_rows, num_cols, 1, params, nullptr,
+                                       &handle), 0);
+    const auto* dataset = reinterpret_cast<const Falcata::Dataset*>(handle);
+    // (after the Dataset: constructing it resolves the plan from its parameters)
+    plan.quant_training = true;
+    plan.dense_vec_narrow = true;
+    const std::vector<int8_t> is_feature_used(num_cols, 1);
+    std::unique_ptr<Falcata::TrainingShareStates> share_states(dataset->GetShareStates<false, 0>(
+      nullptr, nullptr, is_feature_used, false, /*force_col_wise=*/false, /*force_row_wise=*/true, 0,
+      /*is_cuda_tree_learner=*/true));
+    Falcata::CUDARowData row_data(dataset, share_states.get(), 0, /*gpu_use_dp=*/false);
+    row_data.Init(dataset, share_states.get());
+    ASSERT_FALSE(row_data.is_4bit_packed());
+    ASSERT_EQ(row_data.bit_type(), 8);
+    ASSERT_EQ(row_data.host_feature_partition_column_index_offsets().size(), 2u);
+    ASSERT_EQ(row_data.dense_row_stride(), 16);
+    EXPECT_EQ(row_data.used_device_transpose(), expect_device_transpose);
+    out->resize(static_cast<size_t>(num_rows) * 16);
+    Falcata::CopyFromCUDADeviceToHost<uint8_t>(out->data(), row_data.GetBin<uint8_t>(), out->size(), __FILE__,
+                                               __LINE__);
+    for (int c = 0; c < num_cols; ++c) {
+      std::unique_ptr<Falcata::BinIterator> it(dataset->FeatureIterator(c));
+      for (int r = 0; r < num_rows; ++r) {
+        ASSERT_EQ((*out)[static_cast<size_t>(r) * 16 + c], it->RawGet(r)) << "r=" << r << " c=" << c;
+      }
+    }
+    for (int r = 0; r < num_rows; ++r) {
+      for (int c = num_cols; c < 16; ++c) {
+        ASSERT_EQ((*out)[static_cast<size_t>(r) * 16 + c], 0u) << "padding r=" << r << " c=" << c;
+      }
+    }
+    EXPECT_EQ(FLC_DatasetFree(handle), 0);
+  };
+  std::vector<uint8_t> device_rows;
+  std::vector<uint8_t> host_rows;
+  build("verbosity=-1 device=cuda max_bin=63 min_data_in_bin=1 enable_bundle=false", true, &device_rows);
+  build("verbosity=-1 device=cpu max_bin=63 min_data_in_bin=1 enable_bundle=false", false, &host_rows);
+  EXPECT_EQ(device_rows, host_rows);
+  unsetenv("FALCATA_TEST_FORCE_DENSE_VEC_NARROW");
+  plan = saved_plan;
 }
 
 // Verify CUDARowData falls back to host transpose when a per-tree compact view

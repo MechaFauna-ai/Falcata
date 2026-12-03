@@ -438,7 +438,8 @@ void LaunchTransposeColumnsToRowPartitioned(
     const uint8_t* d_col_bit_types,
     data_size_t num_data,
     const std::vector<int>& partition_col_offsets,
-    BIN_TYPE* d_out);
+    BIN_TYPE* d_out,
+    int row_stride = 0);  // > 0: dense_vec_narrow's padded row stride (single partition, zero-filled padding)
 
 void LaunchTransposeColumnsToRowPacked4Bit(
     uint8_t* const* d_col_ptrs,

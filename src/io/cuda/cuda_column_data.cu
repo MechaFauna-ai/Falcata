@@ -141,6 +141,7 @@ __global__ void TransposePartitionKernel(
     const data_size_t num_data,
     const int col_start,
     const int width,
+    const int out_stride,
     BIN_TYPE* __restrict__ out_partition) {
   // 33-element stride avoids 32-way shared-memory bank conflicts for uint32_t (harmless for uint8_t/uint16_t).
   __shared__ BIN_TYPE smem[32][33];
@@ -158,7 +159,7 @@ __global__ void TransposePartitionKernel(
       const int lr = ty + k * 8;
       const data_size_t r_write = tile_r + lr;
       if (r_write < num_data) {
-        out_partition[static_cast<size_t>(r_write) * static_cast<size_t>(width) + c_write] =
+        out_partition[static_cast<size_t>(r_write) * static_cast<size_t>(out_stride) + c_write] =
             smem[tx][lr];
       }
     }
@@ -210,9 +211,17 @@ void LaunchTransposeColumnsToRowPartitioned(
     const uint8_t* d_col_bit_types,
     data_size_t num_data,
     const std::vector<int>& partition_col_offsets,
-    BIN_TYPE* d_out) {
+    BIN_TYPE* d_out,
+    const int row_stride) {
   if (num_data <= 0 || partition_col_offsets.size() < 2) {
     return;
+  }
+  if (row_stride > 0) {
+    // dense_vec_narrow's padded rows: one partition, padding bytes are zero
+    CHECK_EQ(partition_col_offsets.size(), 2u);
+    CHECK_GE(row_stride, partition_col_offsets[1] - partition_col_offsets[0]);
+    SetCUDAMemory<BIN_TYPE>(d_out, 0, static_cast<size_t>(num_data) * static_cast<size_t>(row_stride),
+                            __FILE__, __LINE__);
   }
   const dim3 block(32, 8);
   const unsigned int grid_x = static_cast<unsigned int>((static_cast<int64_t>(num_data) + 31) / 32);
@@ -225,7 +234,7 @@ void LaunchTransposeColumnsToRowPartitioned(
     const dim3 grid(grid_x, static_cast<unsigned int>((width + 31) / 32));
     BIN_TYPE* out_partition = d_out + static_cast<size_t>(num_data) * static_cast<size_t>(col_start);
     TransposePartitionKernel<BIN_TYPE><<<grid, block>>>(
-        d_col_ptrs, d_col_bit_types, num_data, col_start, width, out_partition);
+        d_col_ptrs, d_col_bit_types, num_data, col_start, width, row_stride > 0 ? row_stride : width, out_partition);
     CUDASUCCESS_OR_FATAL(cudaGetLastError());
   }
   SynchronizeCUDADevice(__FILE__, __LINE__);
@@ -260,11 +269,11 @@ void LaunchTransposeColumnsToRowPacked4Bit(
 }
 
 template void LaunchTransposeColumnsToRowPartitioned<uint8_t>(
-    uint8_t* const*, const uint8_t*, data_size_t, const std::vector<int>&, uint8_t*);
+    uint8_t* const*, const uint8_t*, data_size_t, const std::vector<int>&, uint8_t*, int);
 template void LaunchTransposeColumnsToRowPartitioned<uint16_t>(
-    uint8_t* const*, const uint8_t*, data_size_t, const std::vector<int>&, uint16_t*);
+    uint8_t* const*, const uint8_t*, data_size_t, const std::vector<int>&, uint16_t*, int);
 template void LaunchTransposeColumnsToRowPartitioned<uint32_t>(
-    uint8_t* const*, const uint8_t*, data_size_t, const std::vector<int>&, uint32_t*);
+    uint8_t* const*, const uint8_t*, data_size_t, const std::vector<int>&, uint32_t*, int);
 
 }  // namespace Falcata
 

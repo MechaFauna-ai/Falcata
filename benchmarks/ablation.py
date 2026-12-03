@@ -126,6 +126,7 @@ ALL_KEYS = {
     "sparse_batched_level": True,
     "dense_wide_hist": True,
     "dense_wide_hist_96k": True,
+    "dense_vec_narrow": True,
     "partition_pack_gh": True,
     "final_map_only": True,
     "final_readback_first": True,

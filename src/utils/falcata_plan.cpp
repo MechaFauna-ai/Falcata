@@ -154,6 +154,7 @@ bool* FalcataPlan::KeySlot(const std::string& key) {
   if (key == "wide_partitions") return &wide_partitions;
   if (key == "dense_wide_hist") return &dense_wide_hist;
   if (key == "dense_wide_hist_96k") return &dense_wide_hist_96k;
+  if (key == "dense_vec_narrow") return &dense_vec_narrow;
   if (key == "device_levels") return &device_levels;
   if (key == "device_tree") return &device_tree;
   if (key == "selective_r3_device") return &selective_r3_device;

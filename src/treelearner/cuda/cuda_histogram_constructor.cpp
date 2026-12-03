@@ -772,8 +772,7 @@ bool CUDAHistogramConstructor::ScanCompactLayout(
   for (int p = 0; p < num_partitions; ++p) {
     const int p_start = src_part_col_offsets[p];
     const int p_end = src_part_col_offsets[p + 1];
-    const int p_num = p_end - p_start;
-    layout->src_part_stride.push_back(p_num);
+    layout->src_part_stride.push_back(cuda_row_data_->dense_partition_row_stride(p));
     for (int c = p_start; c < p_end; ++c) {
       if (column_used[c]) {
         layout->src_local_col.push_back(c - p_start);
@@ -2467,6 +2466,7 @@ void CUDAHistogramConstructor::Init(const Dataset* train_data, TrainingShareStat
     cuda_row_data_.reset(new CUDARowData(train_data, share_state, gpu_device_id_, gpu_use_dp_));
     // colmajor_direct: no row-major matrix when the Dataset's columns can serve (the tree learner then builds a view)
     cuda_row_data_->RequestDense4BitColumnsOnly(FalcataPlan::Get().colmajor_fill && FalcataPlan::Get().colmajor_direct);
+    cuda_row_data_->SetFeatureFraction(feature_fraction_);
     cuda_row_data_->Init(train_data, share_state);
   }
 
@@ -3270,6 +3270,7 @@ void CUDAHistogramConstructor::ResetTrainingData(const Dataset* train_data, Trai
   colmajor_direct_ = false;
   cuda_row_data_.reset(new CUDARowData(train_data, share_states, gpu_device_id_, gpu_use_dp_));
   cuda_row_data_->RequestDense4BitColumnsOnly(FalcataPlan::Get().colmajor_fill && FalcataPlan::Get().colmajor_direct);
+  cuda_row_data_->SetFeatureFraction(feature_fraction_);
   cuda_row_data_->Init(train_data, share_states);
   quant_dense_dyn_smem_bytes_ = 0;
 
