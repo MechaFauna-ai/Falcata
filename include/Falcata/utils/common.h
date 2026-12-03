@@ -6,6 +6,7 @@
 #ifndef FALCATA_INCLUDE_FALCATA_UTILS_COMMON_H_
 #define FALCATA_INCLUDE_FALCATA_UTILS_COMMON_H_
 
+#include <Falcata/export.h>
 #include <Falcata/utils/json11.h>
 #include <Falcata/utils/log.h>
 #include <Falcata/utils/openmp_wrapper.h>
@@ -15,6 +16,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cerrno>
+#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -31,10 +33,6 @@
 #include <unordered_map>
 #include <utility>
 #include <vector>
-
-#define FMT_HEADER_ONLY
-#include "fast_double_parser.h"
-#include "fmt/format.h"
 
 #ifdef _MSC_VER
 #include <intrin.h>
@@ -373,26 +371,9 @@ inline static const char* Atof(const char* p, double* out) {
   return p;
 }
 
-// Use fast_double_parse and strtod (if parse failed) to parse double.
-inline static const char* AtofPrecise(const char* p, double* out) {
-  const char* end = fast_double_parser::parse_number(p, out);
-
-  if (end != nullptr) {
-    return end;
-  }
-
-  // Rare path: Not in RFC 7159 format. Possible "inf", "nan", etc. Fallback to standard library:
-  char* end2;
-  errno = 0;  // This is Required before calling strtod.
-  *out = std::strtod(p, &end2);  // strtod is locale aware.
-  if (end2 == p) {
-    Log::Fatal("no conversion to double for: %s", p);
-  }
-  if (errno == ERANGE) {
-    Log::Warning("convert to double got underflow or overflow: %s", p);
-  }
-  return end2;
-}
+// Parse a double with std::from_chars, and with strtod for what that does not take ("inf", "nan", ...).
+// Defined out-of-line in src/utils/common.cpp so callers do not pull in <charconv>.
+FALCATA_EXPORT const char* AtofPrecise(const char* p, double* out);
 
 inline static bool AtoiAndCheck(const char* p, int* out) {
   // range first: Atoi accumulates in int, so a value beyond it (e.g. num_class=1e30
@@ -1253,7 +1234,7 @@ struct __StringToTHelper {
 *          has **less** floating point precision than ``__StringToTHelper``.
 *          Both versions are kept to maintain bit-for-bit the "legacy" Falcata behaviour in terms of precision.
 *          Check ``StringToArrayFast`` and ``StringToArray`` for more details on this.
-* \note It is possible that ``fast_double_parser::parse_number`` is faster than ``Common::Atof``.
+* \note It is possible that ``Common::AtofPrecise`` is faster than ``Common::Atof``.
 */
 template<typename T>
 struct __StringToTHelper<T, true> {
@@ -1303,6 +1284,43 @@ inline static std::vector<T> StringToArrayFast(const std::string& str, int n) {
   return ret;
 }
 
+FALCATA_EXPORT const char* ParseDoubleToken(const char* start, double* out);
+FALCATA_EXPORT std::vector<double> StringToDoubleArray(const std::string& str, int n);
+FALCATA_EXPORT std::vector<double> StringToDoubleArray(const std::string& str, char delimiter);
+
+template<typename T, bool is_float>
+struct __StringToTokenHelper {
+  T operator()(const char* start, const char* end, char delimiter) const {
+    if (*end == '\0' || (delimiter != '-' && delimiter != '+' &&
+                         (delimiter < '0' || delimiter > '9'))) {
+      T ret = 0;
+      Falcata::Common::Atoi(start, &ret);
+      return ret;
+    }
+    std::string tmp(start, static_cast<size_t>(end - start));
+    return __StringToTHelper<T, false>()(tmp);
+  }
+};
+
+template<typename T>
+struct __StringToTokenHelper<T, true> {
+  T operator()(const char* start, const char* end, char delimiter) const {
+    const bool safe_delim = (*end == '\0') ||
+        (delimiter != '-' && delimiter != '+' && delimiter != '.' &&
+         delimiter != 'e' && delimiter != 'E' &&
+         (delimiter < '0' || delimiter > '9'));
+    if (safe_delim) {
+      double tmp = 0.0;
+      const char* parsed = ParseDoubleToken(start, &tmp);
+      if (parsed != nullptr && parsed == end) {
+        return static_cast<T>(tmp);
+      }
+    }
+    std::string tok(start, static_cast<size_t>(end - start));
+    return __StringToTHelper<T, true>()(tok);
+  }
+};
+
 /*!
 * \warning Do not replace calls to this method by ``StringToArrayFast``.
 *          This method is more precise for floating point numbers.
@@ -1310,18 +1328,34 @@ inline static std::vector<T> StringToArrayFast(const std::string& str, int n) {
 */
 template<typename T>
 inline static std::vector<T> StringToArray(const std::string& str, int n) {
-  if (n == 0) {
-    return std::vector<T>();
+  if constexpr (std::is_same_v<T, double>) {
+    return StringToDoubleArray(str, n);
+  } else {
+    if (n == 0) {
+      return std::vector<T>();
+    }
+    std::vector<T> ret;
+    if (n > 0) {
+      ret.reserve(std::min(static_cast<size_t>(n), (str.size() + 1) / 2));
+    }
+    __StringToTokenHelper<T, std::is_floating_point<T>::value> helper;
+    const char* p = str.c_str();
+    while (*p != '\0') {
+      while (*p == ' ') {
+        ++p;
+      }
+      if (*p == '\0') {
+        break;
+      }
+      const char* tok_start = p;
+      while (*p != '\0' && *p != ' ') {
+        ++p;
+      }
+      ret.push_back(helper(tok_start, p, ' '));
+    }
+    CHECK_EQ(ret.size(), static_cast<size_t>(n));
+    return ret;
   }
-  std::vector<std::string> strs = Falcata::Common::Split(str.c_str(), ' ');
-  CHECK_EQ(strs.size(), static_cast<size_t>(n));
-  std::vector<T> ret;
-  ret.reserve(strs.size());
-  __StringToTHelper<T, std::is_floating_point<T>::value> helper;
-  for (const auto& s : strs) {
-    ret.push_back(helper(s));
-  }
-  return ret;
 }
 
 /*!
@@ -1331,14 +1365,27 @@ inline static std::vector<T> StringToArray(const std::string& str, int n) {
 */
 template<typename T>
 inline static std::vector<T> StringToArray(const std::string& str, char delimiter) {
-  std::vector<std::string> strs = Falcata::Common::Split(str.c_str(), delimiter);
-  std::vector<T> ret;
-  ret.reserve(strs.size());
-  __StringToTHelper<T, std::is_floating_point<T>::value> helper;
-  for (const auto& s : strs) {
-    ret.push_back(helper(s));
+  if constexpr (std::is_same_v<T, double>) {
+    return StringToDoubleArray(str, delimiter);
+  } else {
+    std::vector<T> ret;
+    __StringToTokenHelper<T, std::is_floating_point<T>::value> helper;
+    const char* p = str.c_str();
+    while (*p != '\0') {
+      while (*p == delimiter) {
+        ++p;
+      }
+      if (*p == '\0') {
+        break;
+      }
+      const char* tok_start = p;
+      while (*p != '\0' && *p != delimiter) {
+        ++p;
+      }
+      ret.push_back(helper(tok_start, p, delimiter));
+    }
+    return ret;
   }
-  return ret;
 }
 
 /*!
@@ -1349,13 +1396,44 @@ inline static std::vector<T> StringToArray(const std::string& str, char delimite
 *       Correct usage will never incur in this problem:
 *         - The received buffer size shall be sufficient at all times for the input format string and value.
 */
+FALCATA_EXPORT void FormatSignedToBuf(char* buffer, size_t buf_len, const char* format, int64_t value);
+FALCATA_EXPORT void FormatUnsignedToBuf(char* buffer, size_t buf_len, const char* format, uint64_t value);
+FALCATA_EXPORT void FormatFloatToBuf(char* buffer, size_t buf_len, const char* format, float value);
+FALCATA_EXPORT void FormatDoubleToBuf(char* buffer, size_t buf_len, const char* format, double value);
+FALCATA_EXPORT void AppendFloatArrayToString(const float* data, size_t count, bool high_precision, std::string* out);
+FALCATA_EXPORT void AppendDoubleArrayToString(const double* data, size_t count, bool high_precision, std::string* out);
+
+template <typename T>
+inline static void AppendIntToString(T value, std::string* out) {
+  static_assert(std::is_integral_v<T> && !std::is_same_v<T, bool>,
+                "AppendIntToString requires an integer type");
+  char buf[32];
+  std::to_chars_result res;
+  if constexpr (std::is_signed_v<T> && sizeof(T) < sizeof(int)) {
+    res = std::to_chars(buf, buf + sizeof(buf), static_cast<int>(value));
+  } else if constexpr (std::is_unsigned_v<T> && sizeof(T) < sizeof(unsigned int)) {
+    res = std::to_chars(buf, buf + sizeof(buf), static_cast<unsigned int>(value));
+  } else {
+    res = std::to_chars(buf, buf + sizeof(buf), value);
+  }
+  out->append(buf, static_cast<size_t>(res.ptr - buf));
+}
+
 template <typename T>
 inline static void format_to_buf(char* buffer, const size_t buf_len, const char* format, const T value) {
-    auto result = fmt::format_to_n(buffer, buf_len, format, value);
-    if (result.size >= buf_len) {
-      Log::Fatal("Numerical conversion failed. Buffer is too small.");
-    }
-    buffer[result.size] = '\0';
+  static_assert(
+      std::is_arithmetic_v<T> && !std::is_same_v<T, bool> && !std::is_same_v<T, char> &&
+          !std::is_same_v<T, long double> && sizeof(T) <= sizeof(uint64_t),
+      "format_to_buf supports fixed-width numeric types (int/uint up to 64-bit, float, double)");
+  if constexpr (std::is_same_v<T, float>) {
+    FormatFloatToBuf(buffer, buf_len, format, value);
+  } else if constexpr (std::is_floating_point_v<T>) {
+    FormatDoubleToBuf(buffer, buf_len, format, static_cast<double>(value));
+  } else if constexpr (std::is_signed_v<T>) {
+    FormatSignedToBuf(buffer, buf_len, format, static_cast<int64_t>(value));
+  } else {
+    FormatUnsignedToBuf(buffer, buf_len, format, static_cast<uint64_t>(value));
+  }
 }
 
 template<typename T, bool is_float, bool high_precision>
@@ -1380,7 +1458,67 @@ struct __TToStringHelper<T, true, true> {
 };
 
 /*!
-* Converts an array to a string with with values separated by the space character.
+* Appends `count` values from `data`, separated by spaces, to `*out`.
+* Locale-independent and byte-identical to the legacy `ArrayToString`.
+*/
+template<bool high_precision_output = false, typename T>
+inline static void AppendArrayToString(const T* data, size_t count, std::string* out) {
+  if (count == 0) {
+    return;
+  }
+  if constexpr (std::is_same_v<T, float>) {
+    AppendFloatArrayToString(data, count, high_precision_output, out);
+  } else if constexpr (std::is_same_v<T, double>) {
+    AppendDoubleArrayToString(data, count, high_precision_output, out);
+  } else if constexpr (std::is_integral_v<T> && !std::is_same_v<T, bool>) {
+    char chunk[4096];
+    char* cur = chunk;
+    char* const chunk_end = chunk + sizeof(chunk);
+    // Max decimal length of any 64-bit integer is 20 chars + 1 leading space = 21 (< 32).
+    char* const chunk_limit = chunk_end - 32;
+    for (size_t i = 0; i < count; ++i) {
+      if (i > 0) {
+        *cur++ = ' ';
+      }
+      std::to_chars_result res;
+      if constexpr (std::is_signed_v<T> && sizeof(T) < sizeof(int)) {
+        res = std::to_chars(cur, chunk_end, static_cast<int>(data[i]));
+      } else if constexpr (std::is_unsigned_v<T> && sizeof(T) < sizeof(unsigned int)) {
+        res = std::to_chars(cur, chunk_end, static_cast<unsigned int>(data[i]));
+      } else {
+        res = std::to_chars(cur, chunk_end, data[i]);
+      }
+      cur = res.ptr;
+      if (cur >= chunk_limit) {
+        out->append(chunk, static_cast<size_t>(cur - chunk));
+        cur = chunk;
+      }
+    }
+    if (cur != chunk) {
+      out->append(chunk, static_cast<size_t>(cur - chunk));
+    }
+  } else {
+    __TToStringHelper<T, std::is_floating_point<T>::value, high_precision_output> helper;
+    const size_t buf_len = high_precision_output ? 32 : 16;
+    char buffer[32];
+    for (size_t i = 0; i < count; ++i) {
+      if (i > 0) {
+        out->push_back(' ');
+      }
+      helper(data[i], buffer, buf_len);
+      out->append(buffer);
+    }
+  }
+}
+
+template<bool high_precision_output = false, typename T>
+inline static void AppendArrayToString(const std::vector<T>& arr, size_t n, std::string* out) {
+  const size_t count = std::min(n, arr.size());
+  AppendArrayToString<high_precision_output>(arr.data(), count, out);
+}
+
+/*!
+* Converts an array to a string with values separated by the space character.
 * This method replaces Common's ``ArrayToString`` and ``ArrayToStringFast`` functionality
 * and is locale-independent.
 *
@@ -1389,21 +1527,17 @@ struct __TToStringHelper<T, true, true> {
 */
 template<bool high_precision_output = false, typename T>
 inline static std::string ArrayToString(const std::vector<T>& arr, size_t n) {
-  if (arr.empty() || n == 0) {
+  const size_t count = std::min(n, arr.size());
+  if (count == 0) {
     return std::string("");
   }
-  __TToStringHelper<T, std::is_floating_point<T>::value, high_precision_output> helper;
-  const size_t buf_len = high_precision_output ? 32 : 16;
-  std::vector<char> buffer(buf_len);
-  std::stringstream str_buf;
-  Common::C_stringstream(str_buf);
-  helper(arr[0], buffer.data(), buf_len);
-  str_buf << buffer.data();
-  for (size_t i = 1; i < std::min(n, arr.size()); ++i) {
-    helper(arr[i], buffer.data(), buf_len);
-    str_buf << ' ' << buffer.data();
+  std::string out;
+  const size_t est_per_elem = std::is_floating_point_v<T> ? (high_precision_output ? 22 : 10) : 4;
+  if (count <= out.max_size() / est_per_elem) {
+    out.reserve(count * est_per_elem);
   }
-  return str_buf.str();
+  AppendArrayToString<high_precision_output>(arr.data(), count, &out);
+  return out;
 }
 
 

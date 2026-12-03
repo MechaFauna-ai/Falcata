@@ -39,11 +39,12 @@ fi
 # ref:
 #   * https://cmake.org/cmake/help/latest/envvar/MACOSX_DEPLOYMENT_TARGET.html
 #   * https://github.com/scikit-build/scikit-build-core/blob/acb7d0346e4a05bcb47a4ea3939c705ab71e3145/src/scikit_build_core/builder/macos.py#L36
-if [[ $ARCH == "x86_64" ]]; then
-    export MACOSX_DEPLOYMENT_TARGET=10.15
-else
-    export MACOSX_DEPLOYMENT_TARGET=12.0
-fi
+#
+# The minimum supported macOS is 26 (Tahoe): the first whose system libc++ has
+# floating-point std::from_chars (std::to_chars needs 13.3), which src/utils/common.cpp
+# uses to read and write numbers. Older targets still build, through a slower
+# strtod / snprintf fallback.
+export MACOSX_DEPLOYMENT_TARGET=26.0
 
 if [[ "${TASK}" == "r-package" ]]; then
     bash "${BUILD_DIRECTORY}/.ci/test-r-package.sh" || exit 1

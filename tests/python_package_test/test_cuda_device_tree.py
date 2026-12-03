@@ -208,6 +208,19 @@ def _run(name, graph="on", base_plan="auto"):
     return json.loads(result.stdout.splitlines()[-1]), result.stderr
 
 
+def _complete_events(data, diag):
+    # one `device_tree: complete` line per round, each with the tree the model holds, and no fallback
+    events = re.findall(
+        r"device_tree: complete depth=(\d+) applied_levels=(\d+) splits=(\d+) "
+        r"growth_readbacks=1 host_tail=0 graph=(\d+) hits=(\d+) misses=(\d+)",
+        diag,
+    )
+    assert len(events) == data["rounds"], diag
+    assert not re.search(r"device_tree: fallback \((?!plan_off\))", diag)
+    assert all(int(e[2]) + 1 == count for e, count in zip(events, data["counts"], strict=True))
+    return events
+
+
 @_REQUIRES_CUDA
 @pytest.mark.parametrize("graph", ["off", "on"])
 @pytest.mark.parametrize(
@@ -237,14 +250,7 @@ def _run(name, graph="on", base_plan="auto"):
 )
 def test_device_tree_complete_cuda(case, graph):
     data, diag = _run(case, graph)
-    events = re.findall(
-        r"device_tree: complete depth=(\d+) applied_levels=(\d+) splits=(\d+) "
-        r"growth_readbacks=1 host_tail=0 graph=(\d+) hits=(\d+) misses=(\d+)",
-        diag,
-    )
-    assert len(events) == data["rounds"], diag
-    assert not re.search(r"device_tree: fallback \((?!plan_off\))", diag)
-    assert all(int(e[2]) + 1 == count for e, count in zip(events, data["counts"], strict=True))
+    events = _complete_events(data, diag)
     if case == "full":
         assert data["counts"] == [1024] * data["rounds"]
         assert data["depths"] == [10] * data["rounds"]
@@ -260,10 +266,23 @@ def test_device_tree_complete_cuda(case, graph):
             diag,
         )
         assert estimates == [(str(1 << (depth - 2)), "1", str(1 << (depth - 2)))], diag
-        # the live-grid route of every enqueued level (#168), up to the 2^(depth-2)-pair search; at the default budget
-        # these narrow levels stay under it (test_device_tree_deep_live_grid_cuda runs them live)
+        # the live-grid route of every enqueued level that runs the fix/subtract (#168); at the default budget these
+        # narrow levels stay under it (test_device_tree_deep_live_grid_cuda runs them live). The final searched level
+        # (2^(depth-2) pairs) runs no subtract by default (cuda_plan key final_level_sub_in_find, #671: the warp finder
+        # computes parent - smaller itself), so it reports its own line instead of a live-grid one.
         routes = _LIVE_GRID_LINE.findall(diag)
-        assert {int(r[0]) for r in routes} == {1 << level for level in range(depth - 1)}, routes
+        final = _FINAL_LEVEL_SUB_IN_FIND_LINE.findall(diag)
+        assert {int(r[0]) for r in routes} == {1 << level for level in range(depth - 2)}, routes
+        assert {int(pairs) for pairs, _ in final} == {1 << (depth - 2)}, final
+        assert {fix for _, fix in final} == {"none"}, final  # no feature of these fixtures needs the fix
+        if case == "deep11":
+            # final_level_sub_in_find:off: the fix/subtract of every level, up to the 2^(depth-2)-pair search
+            data_sub, diag_sub = _run(case, graph, base_plan="auto,final_level_sub_in_find:off")
+            _complete_events(data_sub, diag_sub)
+            assert data_sub["counts"] == data["counts"]
+            routes = _LIVE_GRID_LINE.findall(diag_sub)
+            assert {int(r[0]) for r in routes} == {1 << level for level in range(depth - 1)}, routes
+            assert not _FINAL_LEVEL_SUB_IN_FIND_LINE.search(diag_sub)
     elif case == "reset":
         assert data["budgets"] == [1024] * 4
         assert [int(e[0]) for e in events] == [1] * 3 + [10] * 3 + [3] * 3 + [10] * 3
@@ -277,9 +296,26 @@ def test_device_tree_complete_cuda(case, graph):
         assert data["counts"] == [2] * data["rounds"]
         assert all(e[:3] == ("1", "1", "1") for e in events)
     elif case == "layouts" and graph == "on":
-        # Exceed the ordinary prefix's nine-miss cutoff and still require every complete tree above.
-        assert int(events[-1][5]) >= 9
+        # Every tree samples another layout (column count, joint sizes, task counts). By default (cuda_plan key
+        # device_graph_indirect, #667) the captured kernels read those values from the per-tree graph params and the
+        # graph key holds their buckets only, so the trees replay a few graphs instead of capturing one each.
+        hits, misses = int(events[-1][4]), int(events[-1][5])
+        assert misses < 9, events[-1]
+        assert hits > misses, events[-1]
         assert "graphs off" not in diag
+        # device_graph_indirect:off keys the exact layout: exceed the ordinary prefix's nine-miss cutoff and still
+        # require every complete tree.
+        data_exact, diag_exact = _run(case, graph, base_plan="auto,device_graph_indirect:off")
+        events_exact = re.findall(
+            r"device_tree: complete depth=(\d+) applied_levels=(\d+) splits=(\d+) "
+            r"growth_readbacks=1 host_tail=0 graph=(\d+) hits=(\d+) misses=(\d+)",
+            diag_exact,
+        )
+        assert len(events_exact) == data_exact["rounds"], diag_exact
+        assert not re.search(r"device_tree: fallback \((?!plan_off\))", diag_exact)
+        assert data_exact["counts"] == data["counts"]
+        assert int(events_exact[-1][5]) >= 9, events_exact[-1]
+        assert "graphs off" not in diag_exact
     elif case == "reuse" and graph == "on":
         # Five-bin sampled columns spread over several original partitions. The final whole-row code-word launch
         # stays invariant while the preliminary per-partition maxima change with each sample.
@@ -300,6 +336,8 @@ def test_device_tree_complete_cuda(case, graph):
 _LIVE_GRID_LINE = re.compile(
     r"device_tree_live_grid: pairs=(\d+) budget=(\d+) fix_subtract=([\w-]+) grid_x=(\d+) copy=(\w+) copy_grid_x=(\d+)"
 )
+# cuda_plan key final_level_sub_in_find: the final searched level's line (its fix route; it runs no subtract)
+_FINAL_LEVEL_SUB_IN_FIND_LINE = re.compile(r"final_level_sub_in_find: pairs=(\d+) fix=([\w-]+)")
 
 
 @_REQUIRES_CUDA
@@ -311,7 +349,13 @@ def test_device_tree_deep_live_grid_cuda(case, graph):
     # These fixtures change histogram bit width at the 64-pair search, which stays under the budget; the live copy
     # moving real data is covered by the fullbig case of test_device_tree_live_grid_cuda.
     depth = int(case[4:])
-    data, diag = _run(case, graph, base_plan="auto,device_tree_live_grid:1")
+    # Disable final_level_sub_in_find and hist_subtract_vec4 so the widest search level (2^(depth-2) pairs)
+    # still launches the 1-bin-per-thread subtract/copy kernels whose live-grid routing this test exercises.
+    data, diag = _run(
+        case,
+        graph,
+        base_plan="auto,device_tree_live_grid:1,final_level_sub_in_find:off,hist_subtract_vec4:off",
+    )
     events = re.findall(r"device_tree: complete depth=(\d+) applied_levels=(\d+) ", diag)
     assert len(events) == data["rounds"]
     assert all(e == (str(depth), str(depth)) for e in events)
@@ -350,7 +394,13 @@ def test_device_tree_live_grid_cuda(case, extra, live_grid, expect, graph):
     # device_tree_live_grid blocks per SM runs the fix/subtract and the bit-change copy over its live pairs. The diag
     # line of every enqueued level (direct or captured) names the route; the probe compares the complete tree's model
     # bytes with the host flow's.
-    data, diag = _run(case, graph, base_plan=f"auto,device_tree_live_grid:{live_grid}{extra}")
+    # Disable final_level_sub_in_find and hist_subtract_vec4 so every searched level runs the 1-bin-per-thread
+    # subtract/copy kernels whose live-grid routing this test asserts.
+    data, diag = _run(
+        case,
+        graph,
+        base_plan=f"auto,device_tree_live_grid:{live_grid},final_level_sub_in_find:off,hist_subtract_vec4:off{extra}",
+    )
     assert diag.count("device_tree: complete") == data["rounds"]
     assert not re.search(r"device_tree: fallback \((?!plan_off\))", diag)
     lines = _LIVE_GRID_LINE.findall(diag)
@@ -381,7 +431,10 @@ def test_device_tree_live_grid_cuda(case, extra, live_grid, expect, graph):
     [
         # selective trees: the device levels up to the first binding level, then the host's selective loop
         ("binding", "auto", "selective hand-off"),
-        ("unbounded", "auto", "selective hand-off"),
+        ("unbounded", "auto,selective_r3_device:off", "selective hand-off"),
+        # ... or, by default from 128 leaves (cuda_plan key selective_r3_device, #652), the device's own selective
+        # loop: no hand-off to the host
+        ("unbounded", "auto", "selective_r3_device"),
         # per-node masks drawn on the host: the host flow
         ("bynode", "auto,device_bynode_masks:off", "(plan_off) route=host_two_sync prefix=bynode_host_masks"),
         # L1 / path smoothing and stumps keep their routes where the level flows would change the model (P6):
@@ -392,12 +445,22 @@ def test_device_tree_live_grid_cuda(case, extra, live_grid, expect, graph):
     ],
 )
 def test_device_tree_unsupported_cuda(case, plan, line):
-    _, diag = _run(case, base_plan=plan)
+    data, diag = _run(case, base_plan=plan)
     # outside the depth bound the selective device levels grow the tree up to its first binding level (one hand-off
     # line per tree); unsupported configurations use the host flow; the reason line names why and which controller
     # grew the trees, once (no route changes here; the comparison arms' plan_off lines aside)
+    hand_offs = re.findall(r"device_tree: selective hand-off at level \d+ \((binding|complete)\)", diag)
+    r3_trees = re.findall(r"selective_r3_device: complete r1_levels=\d+ r3_levels=\d+ bodies=\d+ splits=(\d+) ", diag)
     if line == "selective hand-off":
-        assert re.search(r"device_tree: selective hand-off at level \d+ \((binding|complete)\)", diag), diag[-3000:]
+        assert len(hand_offs) == data["rounds"], diag[-3000:]
+        assert not r3_trees, diag[-3000:]
+        assert not re.search(r"device_tree: fallback \((?!plan_off\))", diag), diag[-3000:]
+        assert "device_tree: complete" not in diag
+        return
+    if line == "selective_r3_device":
+        # every tree is grown to its leaf budget on the device: its own line with the tree's splits, no hand-off
+        assert [int(splits) + 1 for splits in r3_trees] == data["counts"], diag[-3000:]
+        assert not hand_offs, diag[-3000:]
         assert not re.search(r"device_tree: fallback \((?!plan_off\))", diag), diag[-3000:]
         assert "device_tree: complete" not in diag
         return

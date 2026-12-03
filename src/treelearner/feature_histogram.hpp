@@ -18,8 +18,28 @@
 #include <cstring>
 #include <limits>
 #include <memory>
+#include <type_traits>
 #include <utility>
 #include <vector>
+
+#if defined(__AVX512F__) || defined(__AVX2__)
+#include <immintrin.h>
+#define FALCATA_FH_USE_SSE2 1
+#elif defined(__SSE2__) || (defined(_M_X64) && !defined(_M_ARM64EC)) || \
+    (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
+#include <emmintrin.h>
+#define FALCATA_FH_USE_SSE2 1
+#else
+#define FALCATA_FH_USE_SSE2 0
+#endif
+
+#if defined(_MSC_VER)
+#define FALCATA_FH_RESTRICT __restrict
+#elif defined(__GNUC__) || defined(__clang__)
+#define FALCATA_FH_RESTRICT __restrict__
+#else
+#define FALCATA_FH_RESTRICT
+#endif
 
 #include "monotone_constraints.hpp"
 #include "split_info.hpp"
@@ -60,10 +80,9 @@ class FeatureHistogram {
    * \param feature the feature data for this histogram
    * \param min_num_data_one_leaf minimal number of data in one leaf
    */
-  void Init(hist_t* data, int16_t* data_int16, const FeatureMetainfo* meta) {
+  void Init(hist_t* data, int16_t* /*data_int16*/, const FeatureMetainfo* meta) {
     meta_ = meta;
     data_ = data;
-    data_int16_ = data_int16;
     ResetFunc();
   }
 
@@ -75,7 +94,6 @@ class FeatureHistogram {
   void Init(hist_t* data, const FeatureMetainfo* meta) {
     meta_ = meta;
     data_ = data;
-    data_int16_ = nullptr;
     ResetFunc();
   }
 
@@ -94,8 +112,73 @@ class FeatureHistogram {
    * \param other The histogram that want to subtract
    */
   void Subtract(const FeatureHistogram& other) {
-    for (int i = 0; i < (meta_->num_bin - meta_->offset) * 2; ++i) {
-      data_[i] -= other.data_[i];
+    const int n = (meta_->num_bin - meta_->offset) * 2;
+    if (n <= 0) {
+      return;
+    }
+    if (data_ == other.data_) {
+      for (int i = 0; i < n; ++i) {
+        data_[i] -= other.data_[i];
+      }
+      return;
+    }
+    hist_t* FALCATA_FH_RESTRICT dst = data_;
+    const hist_t* FALCATA_FH_RESTRICT src = other.data_;
+    if constexpr (std::is_same<hist_t, double>::value) {
+#if defined(__AVX512F__)
+      int i = 0;
+      for (; i <= n - 16; i += 16) {
+        _mm512_storeu_pd(dst + i, _mm512_sub_pd(_mm512_loadu_pd(dst + i), _mm512_loadu_pd(src + i)));
+        _mm512_storeu_pd(dst + i + 8, _mm512_sub_pd(_mm512_loadu_pd(dst + i + 8), _mm512_loadu_pd(src + i + 8)));
+      }
+      for (; i <= n - 8; i += 8) {
+        _mm512_storeu_pd(dst + i, _mm512_sub_pd(_mm512_loadu_pd(dst + i), _mm512_loadu_pd(src + i)));
+      }
+      for (; i <= n - 4; i += 4) {
+        _mm256_storeu_pd(dst + i, _mm256_sub_pd(_mm256_loadu_pd(dst + i), _mm256_loadu_pd(src + i)));
+      }
+      for (; i <= n - 2; i += 2) {
+        _mm_storeu_pd(dst + i, _mm_sub_pd(_mm_loadu_pd(dst + i), _mm_loadu_pd(src + i)));
+      }
+      for (; i < n; ++i) {
+        dst[i] -= src[i];
+      }
+#elif defined(__AVX2__)
+      int i = 0;
+      for (; i <= n - 8; i += 8) {
+        _mm256_storeu_pd(dst + i, _mm256_sub_pd(_mm256_loadu_pd(dst + i), _mm256_loadu_pd(src + i)));
+        _mm256_storeu_pd(dst + i + 4, _mm256_sub_pd(_mm256_loadu_pd(dst + i + 4), _mm256_loadu_pd(src + i + 4)));
+      }
+      for (; i <= n - 4; i += 4) {
+        _mm256_storeu_pd(dst + i, _mm256_sub_pd(_mm256_loadu_pd(dst + i), _mm256_loadu_pd(src + i)));
+      }
+      for (; i <= n - 2; i += 2) {
+        _mm_storeu_pd(dst + i, _mm_sub_pd(_mm_loadu_pd(dst + i), _mm_loadu_pd(src + i)));
+      }
+      for (; i < n; ++i) {
+        dst[i] -= src[i];
+      }
+#elif FALCATA_FH_USE_SSE2
+      int i = 0;
+      for (; i <= n - 4; i += 4) {
+        _mm_storeu_pd(dst + i, _mm_sub_pd(_mm_loadu_pd(dst + i), _mm_loadu_pd(src + i)));
+        _mm_storeu_pd(dst + i + 2, _mm_sub_pd(_mm_loadu_pd(dst + i + 2), _mm_loadu_pd(src + i + 2)));
+      }
+      for (; i <= n - 2; i += 2) {
+        _mm_storeu_pd(dst + i, _mm_sub_pd(_mm_loadu_pd(dst + i), _mm_loadu_pd(src + i)));
+      }
+      for (; i < n; ++i) {
+        dst[i] -= src[i];
+      }
+#else
+      for (int i = 0; i < n; ++i) {
+        dst[i] -= src[i];
+      }
+#endif
+    } else {
+      for (int i = 0; i < n; ++i) {
+        dst[i] -= src[i];
+      }
     }
   }
 
@@ -106,8 +189,8 @@ class FeatureHistogram {
                          SplitInfo* output) {
     output->default_left = true;
     output->gain = kMinScore;
-    find_best_threshold_fun_(sum_gradient, sum_hessian + 2 * kEpsilon, num_data,
-                             constraints, parent_output, output);
+    find_best_threshold_fun_(this, sum_gradient, sum_hessian + 2 * kEpsilon,
+                             num_data, constraints, parent_output, output);
     output->gain *= meta_->penalty;
   }
 
@@ -360,7 +443,7 @@ class FeatureHistogram {
     output->right_sum_hessian = sum_right_hessian - kEpsilon;
     output->gain = current_gain - min_gain_shift;
     output->num_cat_threshold = 1;
-    output->cat_threshold = std::vector<uint32_t>(1, threshold);
+    output->cat_threshold.assign(1, threshold);
   }
 
   /*!
@@ -499,13 +582,26 @@ class FeatureHistogram {
                                      const FeatureConstraint* constraints,
                                      double min_gain_shift, SplitInfo* output,
                                      int rand_threshold, double parent_output) {
+    const Config* config = meta_->config;
+    const data_size_t min_data_in_leaf = config->min_data_in_leaf;
+    const double min_sum_hessian_in_leaf = config->min_sum_hessian_in_leaf;
+    const double lambda_l1 = config->lambda_l1;
+    const double lambda_l2 = config->lambda_l2;
+    const double max_delta_step = config->max_delta_step;
+    const double path_smooth = config->path_smooth;
+    const int8_t monotone_type = meta_->monotone_type;
+    const int default_bin = static_cast<int>(meta_->default_bin);
+    const int num_bin = meta_->num_bin;
     const int8_t offset = meta_->offset;
+    const hist_t* data = data_;
+
     double best_sum_left_gradient = NAN;
     double best_sum_left_hessian = NAN;
     double best_gain = kMinScore;
     data_size_t best_left_count = 0;
-    uint32_t best_threshold = static_cast<uint32_t>(meta_->num_bin);
+    uint32_t best_threshold = static_cast<uint32_t>(num_bin);
     const double cnt_factor = num_data / sum_hessian;
+    bool found_split = false;
 
     BasicConstraint best_right_constraints;
     BasicConstraint best_left_constraints;
@@ -521,38 +617,38 @@ class FeatureHistogram {
       double sum_right_hessian = kEpsilon;
       data_size_t right_count = 0;
 
-      int t = meta_->num_bin - 1 - offset - NA_AS_MISSING;
+      int t = num_bin - 1 - offset - NA_AS_MISSING;
       const int t_end = 1 - offset;
 
       // from right to left, and we don't need data in bin0
       for (; t >= t_end; --t) {
         // need to skip default bin
         if (SKIP_DEFAULT_BIN) {
-          if ((t + offset) == static_cast<int>(meta_->default_bin)) {
+          if ((t + offset) == default_bin) {
             continue;
           }
         }
-        const auto grad = GET_GRAD(data_, t);
-        const auto hess = GET_HESS(data_, t);
+        const auto grad = GET_GRAD(data, t);
+        const auto hess = GET_HESS(data, t);
         data_size_t cnt =
             static_cast<data_size_t>(Common::RoundInt(hess * cnt_factor));
         sum_right_gradient += grad;
         sum_right_hessian += hess;
         right_count = SaturatingCount(right_count, cnt);
         // if data not enough, or sum hessian too small
-        if (right_count < meta_->config->min_data_in_leaf ||
-            sum_right_hessian < meta_->config->min_sum_hessian_in_leaf) {
+        if (right_count < min_data_in_leaf ||
+            sum_right_hessian < min_sum_hessian_in_leaf) {
           continue;
         }
         data_size_t left_count = SaturatingCount(num_data, -static_cast<int64_t>(right_count));
         // if data not enough
-        if (left_count < meta_->config->min_data_in_leaf) {
+        if (left_count < min_data_in_leaf) {
           break;
         }
 
         double sum_left_hessian = sum_hessian - sum_right_hessian;
         // if sum hessian too small
-        if (sum_left_hessian < meta_->config->min_sum_hessian_in_leaf) {
+        if (sum_left_hessian < min_sum_hessian_in_leaf) {
           break;
         }
 
@@ -570,9 +666,8 @@ class FeatureHistogram {
         // current split gain
         double current_gain = GetSplitGains<USE_MC, USE_L1, USE_MAX_OUTPUT, USE_SMOOTHING>(
             sum_left_gradient, sum_left_hessian, sum_right_gradient,
-            sum_right_hessian, meta_->config->lambda_l1,
-            meta_->config->lambda_l2, meta_->config->max_delta_step,
-            constraints, meta_->monotone_type, meta_->config->path_smooth,
+            sum_right_hessian, lambda_l1, lambda_l2, max_delta_step,
+            constraints, monotone_type, path_smooth,
             left_count, right_count, parent_output);
         // gain with split is worse than without split
         if (current_gain <= min_gain_shift) {
@@ -580,7 +675,7 @@ class FeatureHistogram {
         }
 
         // mark as able to be split
-        is_splittable_ = true;
+        found_split = true;
         // better split point
         if (current_gain > best_gain) {
           if (USE_MC) {
@@ -605,16 +700,16 @@ class FeatureHistogram {
       data_size_t left_count = 0;
 
       int t = 0;
-      const int t_end = meta_->num_bin - 2 - offset;
+      const int t_end = num_bin - 2 - offset;
 
       if (NA_AS_MISSING) {
         if (offset == 1) {
           sum_left_gradient = sum_gradient;
           sum_left_hessian = sum_hessian - kEpsilon;
           left_count = num_data;
-          for (int i = 0; i < meta_->num_bin - offset; ++i) {
-            const auto grad = GET_GRAD(data_, i);
-            const auto hess = GET_HESS(data_, i);
+          for (int i = 0; i < num_bin - offset; ++i) {
+            const auto grad = GET_GRAD(data, i);
+            const auto hess = GET_HESS(data, i);
             data_size_t cnt =
                 static_cast<data_size_t>(Common::RoundInt(hess * cnt_factor));
             sum_left_gradient -= grad;
@@ -627,29 +722,31 @@ class FeatureHistogram {
 
       for (; t <= t_end; ++t) {
         if (SKIP_DEFAULT_BIN) {
-          if ((t + offset) == static_cast<int>(meta_->default_bin)) {
+          if ((t + offset) == default_bin) {
             continue;
           }
         }
         if (t >= 0) {
-          sum_left_gradient += GET_GRAD(data_, t);
-          sum_left_hessian += GET_HESS(data_, t);
-          left_count = SaturatingCount(left_count, Common::RoundInt(GET_HESS(data_, t) * cnt_factor));
+          const auto grad = GET_GRAD(data, t);
+          const auto hess = GET_HESS(data, t);
+          sum_left_gradient += grad;
+          sum_left_hessian += hess;
+          left_count = SaturatingCount(left_count, Common::RoundInt(hess * cnt_factor));
         }
         // if data not enough, or sum hessian too small
-        if (left_count < meta_->config->min_data_in_leaf ||
-            sum_left_hessian < meta_->config->min_sum_hessian_in_leaf) {
+        if (left_count < min_data_in_leaf ||
+            sum_left_hessian < min_sum_hessian_in_leaf) {
           continue;
         }
         data_size_t right_count = SaturatingCount(num_data, -static_cast<int64_t>(left_count));
         // if data not enough
-        if (right_count < meta_->config->min_data_in_leaf) {
+        if (right_count < min_data_in_leaf) {
           break;
         }
 
         double sum_right_hessian = sum_hessian - sum_left_hessian;
         // if sum Hessian too small
-        if (sum_right_hessian < meta_->config->min_sum_hessian_in_leaf) {
+        if (sum_right_hessian < min_sum_hessian_in_leaf) {
           break;
         }
 
@@ -662,9 +759,8 @@ class FeatureHistogram {
         // current split gain
         double current_gain = GetSplitGains<USE_MC, USE_L1, USE_MAX_OUTPUT, USE_SMOOTHING>(
             sum_left_gradient, sum_left_hessian, sum_right_gradient,
-            sum_right_hessian, meta_->config->lambda_l1,
-            meta_->config->lambda_l2, meta_->config->max_delta_step,
-            constraints, meta_->monotone_type, meta_->config->path_smooth, left_count,
+            sum_right_hessian, lambda_l1, lambda_l2, max_delta_step,
+            constraints, monotone_type, path_smooth, left_count,
             right_count, parent_output);
         // gain with split is worse than without split
         if (current_gain <= min_gain_shift) {
@@ -672,7 +768,7 @@ class FeatureHistogram {
         }
 
         // mark as able to be split
-        is_splittable_ = true;
+        found_split = true;
         // better split point
         if (current_gain > best_gain) {
           if (USE_MC) {
@@ -692,27 +788,29 @@ class FeatureHistogram {
       }
     }
 
+    if (found_split) {
+      is_splittable_ = true;
+    }
     if (is_splittable_ && best_gain > output->gain + min_gain_shift) {
       // update split information
       output->threshold = best_threshold;
       output->left_output =
           CalculateSplittedLeafOutput<USE_MC, USE_L1, USE_MAX_OUTPUT, USE_SMOOTHING>(
               best_sum_left_gradient, best_sum_left_hessian,
-              meta_->config->lambda_l1, meta_->config->lambda_l2,
-              meta_->config->max_delta_step, best_left_constraints, meta_->config->path_smooth,
+              lambda_l1, lambda_l2, max_delta_step, best_left_constraints, path_smooth,
               best_left_count, parent_output);
       output->left_count = best_left_count;
       output->left_sum_gradient = best_sum_left_gradient;
       output->left_sum_hessian = best_sum_left_hessian - kEpsilon;
+      const data_size_t best_right_count =
+          SaturatingCount(num_data, -static_cast<int64_t>(best_left_count));
       output->right_output =
           CalculateSplittedLeafOutput<USE_MC, USE_L1, USE_MAX_OUTPUT, USE_SMOOTHING>(
               sum_gradient - best_sum_left_gradient,
-              sum_hessian - best_sum_left_hessian, meta_->config->lambda_l1,
-              meta_->config->lambda_l2, meta_->config->max_delta_step,
-              best_right_constraints, meta_->config->path_smooth,
-              SaturatingCount(num_data, -static_cast<int64_t>(best_left_count)),
-              parent_output);
-      output->right_count = SaturatingCount(num_data, -static_cast<int64_t>(best_left_count));
+              sum_hessian - best_sum_left_hessian, lambda_l1,
+              lambda_l2, max_delta_step, best_right_constraints, path_smooth,
+              best_right_count, parent_output);
+      output->right_count = best_right_count;
       output->right_sum_gradient = sum_gradient - best_sum_left_gradient;
       output->right_sum_hessian =
           sum_hessian - best_sum_left_hessian - kEpsilon;
@@ -721,15 +819,29 @@ class FeatureHistogram {
     }
   }
 
+  template <bool USE_RAND, bool USE_MC, bool USE_L1, bool USE_MAX_OUTPUT,
+            bool USE_SMOOTHING, int MISSING_MODE>
+  static void FindBestThresholdNumericalDispatch(
+      FeatureHistogram* self, double sum_gradient, double sum_hessian,
+      data_size_t num_data, const FeatureConstraint* constraints,
+      double parent_output, SplitInfo* output);
+
+  template <bool USE_RAND, bool USE_MC, bool USE_L1, bool USE_MAX_OUTPUT,
+            bool USE_SMOOTHING>
+  static void FindBestThresholdCategoricalDispatch(
+      FeatureHistogram* self, double sum_gradient, double sum_hessian,
+      data_size_t num_data, const FeatureConstraint* constraints,
+      double parent_output, SplitInfo* output);
+
+  using FindBestThresholdFn = void (*)(FeatureHistogram*, double, double,
+                                       data_size_t, const FeatureConstraint*,
+                                       double, SplitInfo*);
+
   const FeatureMetainfo* meta_;
   /*! \brief sum of gradient of each bin */
   hist_t* data_;
-  int16_t* data_int16_;
+  FindBestThresholdFn find_best_threshold_fun_ = nullptr;
   bool is_splittable_ = true;
-
-  std::function<void(double, double, data_size_t, const FeatureConstraint*,
-                     double, SplitInfo*)>
-      find_best_threshold_fun_;
 };
 
 class HistogramPool {

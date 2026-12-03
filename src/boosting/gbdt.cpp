@@ -605,6 +605,7 @@ void GBDT::RefitTree(const int* tree_leaf_prediction, const size_t nrow, const s
       models_[model_index].reset(new_tree);
     }
   }
+  InvalidateFlatForest();
 }
 
 /* If the custom "average" is implemented it will be used in place of the label average (if enabled)
@@ -734,7 +735,7 @@ bool GBDT::TrainOneIter(const score_t* gradients, const score_t* hessians) {
   bool should_continue = false;
   for (int cur_tree_id = 0; cur_tree_id < num_tree_per_iteration_; ++cur_tree_id) {
     const size_t offset = static_cast<size_t>(cur_tree_id) * num_data_;
-    std::unique_ptr<Tree> new_tree(new Tree(2, false, false));
+    std::unique_ptr<Tree> new_tree;
     if (class_need_train_[cur_tree_id] && train_data_->num_features() > 0) {
       auto grad = gradients + offset;
       auto hess = hessians + offset;
@@ -748,7 +749,24 @@ bool GBDT::TrainOneIter(const score_t* gradients, const score_t* hessians) {
         hess = hessians_pointer_ + offset;
       }
       bool is_first_tree = models_.size() < static_cast<size_t>(num_tree_per_iteration_);
+      #ifdef USE_CUDA
+      if (objective_function_ != nullptr) {
+        ObjectiveFunction::CUDAPrecomputedGradMinMax mm;
+        if (objective_function_->GetPrecomputedGradMinMax(cur_tree_id, &mm) &&
+            mm.for_gradients == grad && mm.for_hessians == hess && mm.num_data == num_data_) {
+          tree_learner_->SetPrecomputedGradMinMax(
+            mm.grad_min_blocks, mm.grad_max_blocks, mm.hess_min_blocks, mm.hess_max_blocks,
+            mm.for_gradients, mm.for_hessians, mm.num_data, mm.num_blocks, 0);
+        } else {
+          tree_learner_->SetPrecomputedGradMinMax(
+            nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, 0, 0, 0);
+        }
+      }
+      #endif  // USE_CUDA
       new_tree.reset(tree_learner_->Train(grad, hess, is_first_tree));
+    }
+    if (!new_tree) {
+      new_tree.reset(new Tree(2, false, false));
     }
 
     if (new_tree->num_leaves() > 1) {
@@ -785,6 +803,7 @@ bool GBDT::TrainOneIter(const score_t* gradients, const score_t* hessians) {
     CheckLeafOutputsAreFinite(new_tree.get(), iter_, cur_tree_id);
     models_.push_back(std::move(new_tree));
   }
+  InvalidateFlatForest();
 
   if (!should_continue) {
     Log::Warning("Stopped training because there are no more leaves that meet the split requirements");
@@ -904,6 +923,7 @@ bool GBDT::TrainOneIterMulticlassConcurrent(const score_t* gradients, const scor
     CheckLeafOutputsAreFinite(new_tree.get(), iter_, cur_tree_id);
     models_.push_back(std::move(new_tree));
   }
+  InvalidateFlatForest();
 
   if (!should_continue) {
     Log::Warning("Stopped training because there are no more leaves that meet the split requirements");
@@ -940,10 +960,40 @@ bool GBDT::VectorTrainOneIter() {
   // subset through the partition's index list)
   data_sample_strategy_->Bagging(iter_, tree_learner_.get(), gradients_.data(), hessians_.data());
 
-  std::unique_ptr<Tree> new_tree(new Tree(2, false, false, leaf_value_dim_));
+  std::unique_ptr<Tree> new_tree;
   if (train_data_->num_features() > 0) {
     const bool is_first_tree = models_.empty();
+    #ifdef USE_CUDA
+    if (objective_function_ != nullptr) {
+      ObjectiveFunction::CUDAPrecomputedGradMinMax mm0;
+      const bool has_plane0 =
+          objective_function_->GetPrecomputedGradMinMax(0, &mm0) &&
+          mm0.for_gradients == gradients &&
+          mm0.for_hessians == hessians &&
+          mm0.num_data == num_data_;
+      for (int t = 0; t < leaf_value_dim_; ++t) {
+        ObjectiveFunction::CUDAPrecomputedGradMinMax mmt;
+        const score_t* plane_grad = gradients + static_cast<size_t>(t) * num_data_;
+        if (has_plane0 &&
+            objective_function_->GetPrecomputedGradMinMax(t, &mmt) &&
+            mmt.for_gradients == plane_grad &&
+            mmt.num_data == num_data_ &&
+            mmt.num_blocks == mm0.num_blocks) {
+          tree_learner_->SetPrecomputedGradMinMax(
+            mmt.grad_min_blocks, mmt.grad_max_blocks,
+            mm0.hess_min_blocks, mm0.hess_max_blocks,
+            plane_grad, hessians, mmt.num_data, mmt.num_blocks, t);
+        } else {
+          tree_learner_->SetPrecomputedGradMinMax(
+            nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, 0, 0, t);
+        }
+      }
+    }
+    #endif  // USE_CUDA
     new_tree.reset(tree_learner_->Train(gradients, hessians, is_first_tree));
+  }
+  if (!new_tree) {
+    new_tree.reset(new Tree(2, false, false, leaf_value_dim_));
   }
 
   bool should_continue = false;
@@ -959,6 +1009,7 @@ bool GBDT::VectorTrainOneIter() {
   }
   CheckLeafOutputsAreFinite(new_tree.get(), iter_, 0);
   models_.push_back(std::move(new_tree));
+  InvalidateFlatForest();
 
   if (!should_continue) {
     Log::Warning("Stopped training because there are no more leaves that meet the split requirements");
@@ -990,6 +1041,7 @@ void GBDT::RollbackOneIter() {
   for (int cur_tree_id = 0; cur_tree_id < num_tree_per_iteration_; ++cur_tree_id) {
     models_.pop_back();
   }
+  InvalidateFlatForest();
   --iter_;
 }
 
@@ -1008,6 +1060,7 @@ bool GBDT::EvalAndCheckEarlyStopping() {
     for (int i = 0; i < early_stopping_round_ * num_tree_per_iteration_; ++i) {
       models_.pop_back();
     }
+    InvalidateFlatForest();
   }
   return is_met_early_stopping;
 }

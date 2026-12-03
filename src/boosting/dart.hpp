@@ -152,6 +152,9 @@ class DART: public GBDT {
         train_score_updater_->AddScore(models_[curr_tree].get(), cur_tree_id);
       }
     }
+    if (!drop_index_.empty()) {
+      InvalidateFlatForest();
+    }
     if (!config_->xgboost_dart_mode) {
       shrinkage_rate_ = config_->learning_rate / (1.0f + static_cast<double>(drop_index_.size()));
     } else {
@@ -170,6 +173,9 @@ class DART: public GBDT {
         models_[curr_tree]->Shrinkage(-1.0);
         train_score_updater_->AddScore(models_[curr_tree].get(), cur_tree_id);
       }
+    }
+    if (!drop_index_.empty()) {
+      InvalidateFlatForest();
     }
     drop_index_.clear();
   }
@@ -221,6 +227,9 @@ class DART: public GBDT {
           tree_weight_[i - num_init_iteration_] *= (k / (k + config_->learning_rate));
         }
       }
+    }
+    if (!drop_index_.empty()) {
+      InvalidateFlatForest();
     }
   }
   /*! \brief The weights of all trees, used to choose drop trees */

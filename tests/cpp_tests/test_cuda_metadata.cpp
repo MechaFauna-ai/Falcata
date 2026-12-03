@@ -1,6 +1,6 @@
 /*!
  * Copyright (c) 2026 The Falcata developers. All rights reserved.
- * Licensed under the MIT License. See LICENSE file in the project root.
+ * Licensed under the MIT License. See LICENSE file in the project root for license information.
  */
 #include <Falcata/dataset.h>
 #include <gtest/gtest.h>
@@ -13,6 +13,8 @@
 
 #include <Falcata/cuda/cuda_column_data.hpp>
 #include <Falcata/cuda/cuda_metadata.hpp>
+
+#include "test_cuda_metadata_kernel.h"
 
 namespace {
 using Falcata::CUDAColumnData;
@@ -31,10 +33,6 @@ void ExpectDeviceValues(const T* device, const std::vector<T>& expected) {
   std::vector<T> actual(expected.size());
   ASSERT_EQ(cudaMemcpy(actual.data(), device, actual.size() * sizeof(T), cudaMemcpyDeviceToHost), cudaSuccess);
   EXPECT_EQ(actual, expected);
-}
-
-__global__ void ReadWeights(const label_t* weights, label_t* output) {
-  output[threadIdx.x] = weights[threadIdx.x];
 }
 
 void InitColumns(CUDAColumnData* columns, bool flip) {
@@ -116,7 +114,8 @@ TEST(CUDAMetadata, ConcurrentFirstGetPublishesOneCompleteUpload) {
   ASSERT_EQ(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), cudaSuccess);
   label_t* output = nullptr;
   ASSERT_EQ(cudaMalloc(reinterpret_cast<void**>(&output), 4 * sizeof(label_t)), cudaSuccess);
-  ReadWeights<<<1, 4, 0, stream>>>(pointers[0], output);
+  FalcataTest::LaunchReadWeights(pointers[0], output, stream);
+  ASSERT_EQ(cudaGetLastError(), cudaSuccess);
   ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
   ExpectDeviceValues(output, std::vector<label_t>{2, 4, 6, 8});
   EXPECT_EQ(cudaFree(output), cudaSuccess);

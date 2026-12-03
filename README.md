@@ -178,10 +178,12 @@ pip install falcata
 
 On Linux x86_64 this installs a **prebuilt wheel** — no compilation, no CUDA
 toolkit needed — built with CUDA 13, with native GPU code for sm_75 through
-sm_120 (T4, RTX 20xx, A100, RTX 30xx/40xx, H100, B100/B200, RTX 50xx). It
-needs an NVIDIA driver that supports CUDA 13 (R580 or newer). Older GPUs
-(Pascal and Volta: P100, GTX 10xx, V100) fail fast with a message pointing at
-the source build below; build with CUDA 12.x for those.
+sm_120 (T4, RTX 20xx, A100, RTX 30xx/40xx, H100, B100/B200/B300, RTX 50xx)
+and PTX for GPUs newer than that, which the driver compiles on first use (once;
+it caches the result) after a warning. It needs an NVIDIA driver that supports
+CUDA 13 (R580 or newer). Older GPUs (Pascal and Volta: P100, GTX 10xx, V100)
+fail fast with a message pointing at the source build below; build with CUDA
+12.x for those.
 
 **Multi-GPU training** (`num_gpu > 1`) with the prebuilt wheel loads
 `libnccl.so.2` at runtime: install it with `pip install "falcata[multigpu]"`,

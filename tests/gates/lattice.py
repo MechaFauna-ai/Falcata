@@ -929,7 +929,9 @@ def build_cells():
         "apply_genbit_rows",
         "pair_code5_epilogue",
     ]
-    night6_flip = "auto," + ",".join(f"{k}:off" for k in night6_keys[:6]) + ",pair_code5_epilogue:on"
+    night6_flip = (
+        "auto," + ",".join(f"{k}:off" for k in night6_keys[:6]) + ",pair_code5_flat_table:off,pair_code5_epilogue:on"
+    )
     for profile in ["sampled", "dense"]:
         for key in night6_keys[:6]:
             cell(
@@ -984,7 +986,11 @@ def build_cells():
         ("-partword", partword, "sampledwide5/quant-partword"),
         ("-deep", deep, "sampledwide5/quant-deep"),
     ]:
-        for name, plan in [("pair_code5_epilogue_on", "auto,pair_code5_epilogue:on"), ("night6", night6_flip)]:
+        for name, plan in [
+            ("pair_code5_epilogue_on", "auto,pair_code5_flat_table:off,pair_code5_epilogue:on"),
+            ("pair_code5_flat_table", "auto,pair_code5_flat_table:off"),
+            ("night6", night6_flip),
+        ]:
             cell(
                 f"sampledwide5/flip-{name}{suffix}",
                 "sampledwide5",
@@ -1072,7 +1078,8 @@ def build_cells():
     code6_flips = [
         ("pair_code_wide", "pair_code_wide:off"),
         ("code6_branchy", "pair_code5_flat:off"),
-        ("code6_epilogue", "pair_code5_epilogue:on"),
+        ("code6_epilogue", "pair_code5_flat_table:off,pair_code5_epilogue:on"),
+        ("code6_flat_table", "pair_code5_flat_table:off"),
     ]
     for base_profile, suffix, base_params in [
         ("sampledwide", "ff30", ff30),
@@ -1208,6 +1215,23 @@ def build_cells():
             rounds=rounds,
             equal_to=base,
         )
+    # softmax_fp64_lean: cancellation-free reduced-FP64 softmax across class capacities 8 / 16 / 32, weighted, and
+    # non-quantized deterministic (where 1-ulp gradient/hessian differences are never masked by quantization)
+    for base, profile, base_params, rounds in [
+        ("graph/quant", "graph", {}, 25),
+        ("graph/nonquant-det", "graph", {"quant_mode": "none", "cuda_plan": "auto,device_tree:off"}, 50),
+        ("graph12/quant", "graph12", {}, 25),
+        ("graph24/quant", "graph24", {}, 25),
+        ("graph-w/quant", "graph-w", {}, 25),
+    ]:
+        plan = base_params.get("cuda_plan", "auto")
+        cell(
+            f"{profile}/flip-softmax_fp64_lean-{base.split('/', 1)[1]}",
+            profile,
+            {**base_params, "cuda_plan": f"{plan},softmax_fp64_lean:off"},
+            rounds=rounds,
+            equal_to=base,
+        )
     # sync_used_narrow: the full tree (readback_fused's mirror engages), dense, missing, and sampled (a no-op control:
     # feature-sampled trees already take the used-task kernel)
     for base, profile, base_params in [
@@ -1271,8 +1295,8 @@ def build_cells():
             rounds=rounds,
             equal_to=base,
         )
-    # bagging_fused_scan: small and large bags, a bag reused for three rounds, and bigrow's 1.6M training rows: 1563
-    # blocks of 1024, more than one block of the base kernel's scan, so its carry runs across passes
+    # bagging_fused_scan: small and large bags, a bag reused for three rounds, and bigrow's 1.6M training rows
+    # (1563 tiles of 1024, exercising partial tile and non-multiple-of-4 tile count in the int4 base scan)
     for name, bag_params in [
         ("quant-bagged", bag),
         ("quant-bag05", {"bagging_fraction": 0.05, "bagging_freq": 1}),
@@ -1456,14 +1480,26 @@ def build_cells():
         ]:
             base = f"{profile}/r8-{name}"
             cell(base, profile, params)
-            plan = params.get("cuda_plan", "auto") + ",split_packed_read8:off"
+            cell(
+                f"{profile}/flip-orig_split_view-{name}",
+                profile,
+                {**params, "cuda_plan": params.get("cuda_plan", "auto") + ",orig_split_view:off"},
+                equal_to=base,
+            )
+            plan = params.get("cuda_plan", "auto") + ",orig_split_view:off,split_packed_read8:off"
             cell(f"{profile}/flip-split_packed_read8-{name}", profile, {**params, "cuda_plan": plan}, equal_to=base)
             if name == "quant":
                 # the cost rule (split_packed_read8_cost) only chooses between the strided read and the gather
                 cell(
                     f"{profile}/flip-split_packed_read8_cost-{name}",
                     profile,
-                    {**params, "cuda_plan": "auto,split_packed_read8_cost:off"},
+                    {**params, "cuda_plan": "auto,orig_split_view:off,split_packed_read8_cost:off"},
+                    equal_to=base,
+                )
+                cell(
+                    f"{profile}/flip-dense_wide_hist_96k-{name}",
+                    profile,
+                    {**params, "cuda_plan": "auto,dense_wide_hist_96k:off"},
                     equal_to=base,
                 )
             if name == "quant-bagged":

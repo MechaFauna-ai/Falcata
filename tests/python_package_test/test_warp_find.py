@@ -5,8 +5,8 @@ cuda_plan key warp_find switches the quantized per-level split finder between on
 256-thread block per (task, leaf). Both scan the same integer histograms with the same fp64 gain math, so the
 trained model must be byte-identical whichever runs. The sweep covers what the warp kernel branches on: 16- and
 32-bit leaf histograms, forward and reverse scans, NaN handling, a stored or unstored most-frequent bin (with NaN
-handling, the forward scan then rebuilds bin 0 from the leaf total), unused features, the bagging ridge, the
-parameters that switch its fp32 pruning off (max_delta_step) or move the min-gain cutoff, objectives with
+handling, the forward scan then rebuilds bin 0 from the leaf total), unused features, the bagging ridge,
+max_delta_step-capped gains (including out-of-range fallback) and min-gain cutoffs, objectives with
 non-constant hessians (imbalanced binary, multiclass), and both tiers of the warp kernel (tasks of at most 8 scan
 positions as 4-lane groups, wider ones a warp each, and a dataset mixing both in one launch), their boundary widths
 (8/9, 64/65 and 128/129 positions) and a mixed dataset's trees that draw only narrow tasks. Every cuda_plan key of
@@ -99,7 +99,7 @@ def _train(kind, rows, params, seed=0, rounds=12, X=None, y=None):
 CONFIGS = [
     pytest.param({}, id="plain"),
     pytest.param({"bagging_fraction": 0.7, "bagging_freq": 1}, id="bagging-ridge"),
-    pytest.param({"max_delta_step": 0.5}, id="max-delta-step-no-pruning"),
+    pytest.param({"max_delta_step": 0.5}, id="max-delta-step"),
     pytest.param({"lambda_l2": 2.0, "min_gain_to_split": 0.05}, id="l2-min-gain"),
     pytest.param({"feature_fraction": 0.5}, id="feature-sampling"),
     pytest.param({"min_data_in_leaf": 2000}, id="large-min-data"),
@@ -224,8 +224,16 @@ def _finder_kernels(kind, categorical, params, rounds=2):
         pytest.param("dense", False, {"objective": "binary"}, "warp (tier: wide)", id="binary"),
         pytest.param("dense", False, {"objective": "multiclass", "num_class": 3}, "warp (tier: wide)", id="multiclass"),
         pytest.param("dense", False, {"cuda_plan": "auto,warp_find:off"}, "block", id="warp_find-off"),
-        pytest.param("dense", False, {"cuda_precision": "fp32"}, "block", id="fp32-gain"),
-        pytest.param("dense", True, {}, "block", id="categorical"),
+        pytest.param("dense", False, {"cuda_precision": "fp32"}, "warp (tier: wide)", id="fp32-gain"),
+        pytest.param(
+            "dense",
+            False,
+            {"cuda_precision": "fp32", "cuda_plan": "auto,warp_find_fp32:off"},
+            "block",
+            id="fp32-gain-warp-off",
+        ),
+        pytest.param("dense", True, {}, "warp+block (tier: wide)", id="categorical"),
+        pytest.param("dense", True, {"cuda_plan": "auto,warp_find_mixed_cat:off"}, "block", id="categorical-mixed-off"),
     ],
 )
 def test_datasets_reach_the_intended_finder_cuda(kind, categorical, params, kernel):
@@ -233,6 +241,19 @@ def test_datasets_reach_the_intended_finder_cuda(kind, categorical, params, kern
     kernels = _finder_kernels(kind, categorical, params)
     assert kernels, "no split-finder launch was logged"
     assert all(k == kernel for k in kernels), kernels
+
+
+@_REQUIRES_CUDA
+@pytest.mark.parametrize("max_delta_step", [0.01, 0.5, 1e-13])
+@pytest.mark.parametrize("kind", ["dense", "nan"])
+def test_warp_find_max_delta_step_pruning_bit_identical_cuda(kind, max_delta_step):
+    """Tight caps, moderate caps, and out-of-range fallback match both block and find_prune_fp32:off."""
+    params = {"quant_mode": "stochastic", "objective": "binary", "max_delta_step": max_delta_step}
+    rows = 60_001
+    default = _train(kind, rows, {**params, "cuda_plan": "auto"}, rounds=8)
+    no_prune = _train(kind, rows, {**params, "cuda_plan": "auto,find_prune_fp32:off"}, rounds=8)
+    block = _train(kind, rows, {**params, "cuda_plan": "auto,warp_find:off"}, rounds=8)
+    assert default == no_prune == block
 
 
 @_REQUIRES_CUDA

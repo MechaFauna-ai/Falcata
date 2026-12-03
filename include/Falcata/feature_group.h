@@ -10,11 +10,17 @@
 #include <Falcata/bin.h>
 #include <Falcata/meta.h>
 #include <Falcata/utils/bounded_reader.h>
+#include <Falcata/utils/openmp_wrapper.h>
 #include <Falcata/utils/random.h>
 
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
+#include <exception>
+#include <limits>
 #include <memory>
+#include <mutex>
+#include <utility>
 #include <vector>
 
 namespace Falcata {
@@ -77,7 +83,7 @@ class FeatureGroup {
     CreateBinData(num_data, is_multi_val_, true, false);
   }
 
-  FeatureGroup(const FeatureGroup& other, int num_data) {
+  FeatureGroup(const FeatureGroup& other, int num_data, bool zero_init = true) {
     num_feature_ = other.num_feature_;
     is_multi_val_ = other.is_multi_val_;
     is_dense_multi_val_ = other.is_dense_multi_val_;
@@ -89,7 +95,7 @@ class FeatureGroup {
     for (auto& bin_mapper : other.bin_mappers_) {
       bin_mappers_.emplace_back(new BinMapper(*bin_mapper));
     }
-    CreateBinData(num_data, is_multi_val_, !is_sparse_, is_sparse_);
+    CreateBinData(num_data, is_multi_val_, !is_sparse_, is_sparse_, zero_init);
   }
 
   FeatureGroup(std::vector<std::unique_ptr<BinMapper>>* bin_mappers,
@@ -128,23 +134,68 @@ class FeatureGroup {
     const char* memory_ptr = LoadDefinitionFromMemory(memory, memory_size, group_id);
     const size_t data_size = memory_size - static_cast<size_t>(memory_ptr - reinterpret_cast<const char*>(memory));
 
-    // Allocate memory for the data
+    // Allocate memory for the data (LoadFromMemory immediately overwrites every entry)
     data_size_t num_data = num_all_data;
     if (!local_used_indices.empty()) {
       num_data = static_cast<data_size_t>(local_used_indices.size());
     }
-    AllocateBins(num_data);
+    AllocateBins(num_data, /*zero_init=*/false);
 
     // Now load the actual data. The bins were sized from num_all_data, so
     // the group must hold at least that much bin data for the copy below.
     if (is_multi_val_) {
+      // Pre-scan per-subfeature byte spans sequentially so every bounds check
+      // runs identically before loading (potentially in parallel).
+      std::vector<const char*> bin_ptrs(static_cast<size_t>(num_feature_));
       size_t remaining = data_size;
       for (int i = 0; i < num_feature_; ++i) {
-        const size_t used = RequireBinBytes(multi_bin_data_[i].get(), memory_ptr, num_all_data,
-                                            local_used_indices, remaining);
-        multi_bin_data_[i]->LoadFromMemory(memory_ptr, local_used_indices);
+        const size_t used = (i == 0)
+            ? RequireBinBytes(multi_bin_data_[i].get(), memory_ptr, num_all_data,
+                              local_used_indices, remaining)
+            : multi_bin_data_[i]->SerializedSize(memory_ptr, remaining, num_all_data);
+        bin_ptrs[static_cast<size_t>(i)] = memory_ptr;
         memory_ptr += used;
         remaining -= used;
+      }
+
+#ifdef _OPENMP
+      const int num_threads = OMP_NUM_THREADS();
+      constexpr size_t kMinInnerParallelBytes = 256 * 1024;
+      if (!omp_in_parallel() && num_threads > 1 && num_feature_ > 1 &&
+          data_size >= kMinInnerParallelBytes) {
+        std::atomic<int> first_err_idx(std::numeric_limits<int>::max());
+        std::mutex err_mutex;
+        std::exception_ptr first_err;
+        #pragma omp parallel for num_threads(num_threads) schedule(dynamic, 1)
+        for (int i = 0; i < num_feature_; ++i) {
+          if (i >= first_err_idx.load(std::memory_order_relaxed)) {
+            continue;
+          }
+          try {
+            multi_bin_data_[i]->LoadFromMemory(bin_ptrs[static_cast<size_t>(i)], local_used_indices);
+            const uint32_t limit = static_cast<uint32_t>(bin_mappers_[i]->num_bin()) +
+                                   (bin_mappers_[i]->GetMostFreqBin() == 0 ? 0 : 1);
+            if (multi_bin_data_[i]->MaxStoredBin() >= limit) {
+              Log::Fatal("Binary dataset is corrupt: feature group %d stores a bin beyond its %u bins",
+                         group_id, limit);
+            }
+          } catch (...) {
+            std::lock_guard<std::mutex> lock(err_mutex);
+            if (i < first_err_idx.load(std::memory_order_relaxed)) {
+              first_err_idx.store(i, std::memory_order_relaxed);
+              first_err = std::current_exception();
+            }
+          }
+        }
+        if (first_err != nullptr) {
+          std::rethrow_exception(first_err);
+        }
+        return;  // CheckLoadedBins already validated every sub-feature above
+      }
+#endif  // _OPENMP
+
+      for (int i = 0; i < num_feature_; ++i) {
+        multi_bin_data_[i]->LoadFromMemory(bin_ptrs[static_cast<size_t>(i)], local_used_indices);
       }
     } else {
       RequireBinBytes(bin_data_.get(), memory_ptr, num_all_data, local_used_indices, data_size);
@@ -265,21 +316,21 @@ class FeatureGroup {
    * \brief Allocate the bins
    * \param num_data Number of data
    */
-  inline void AllocateBins(data_size_t num_data) {
+  inline void AllocateBins(data_size_t num_data, bool zero_init = true) {
     if (is_multi_val_) {
       for (int i = 0; i < num_feature_; ++i) {
         int addi = bin_mappers_[i]->GetMostFreqBin() == 0 ? 0 : 1;
         if (bin_mappers_[i]->sparse_rate() >= kSparseThreshold) {
           multi_bin_data_.emplace_back(Bin::CreateSparseBin(num_data, bin_mappers_[i]->num_bin() + addi));
         } else {
-          multi_bin_data_.emplace_back(Bin::CreateDenseBin(num_data, bin_mappers_[i]->num_bin() + addi));
+          multi_bin_data_.emplace_back(Bin::CreateDenseBin(num_data, bin_mappers_[i]->num_bin() + addi, zero_init));
         }
       }
     } else {
       if (is_sparse_) {
         bin_data_.reset(Bin::CreateSparseBin(num_data, num_total_bin_));
       } else {
-        bin_data_.reset(Bin::CreateDenseBin(num_data, num_total_bin_));
+        bin_data_.reset(Bin::CreateDenseBin(num_data, num_total_bin_, zero_init));
       }
     }
   }
@@ -674,8 +725,32 @@ class FeatureGroup {
     }
   }
 
+  /*!
+   * \brief Read-only dense-bin storage and decoding parameters for a sub-feature,
+   *        matching SubFeatureIterator(). Returns nullptr if the backing Bin is not dense.
+   */
+  inline const void* GetDenseSubFeatureData(int sub_feature,
+                                            uint8_t* bit_type,
+                                            uint32_t* min_bin,
+                                            uint32_t* max_bin,
+                                            uint32_t* most_freq_bin) const {
+    const Bin* bin = is_multi_val_ ? multi_bin_data_[sub_feature].get() : bin_data_.get();
+    if (bin == nullptr) {
+      return nullptr;
+    }
+    const void* ptr = bin->DenseData(bit_type);
+    if (ptr == nullptr) {
+      return nullptr;
+    }
+    *most_freq_bin = bin_mappers_[sub_feature]->GetMostFreqBin();
+    *min_bin = feature_min_bin(sub_feature);
+    *max_bin = feature_max_bin(sub_feature);
+    return ptr;
+  }
+
  private:
-  void CreateBinData(int num_data, bool is_multi_val, bool force_dense, bool force_sparse) {
+  void CreateBinData(int num_data, bool is_multi_val, bool force_dense, bool force_sparse,
+                     bool zero_init = true) {
     if (is_multi_val) {
       multi_bin_data_.clear();
       for (int i = 0; i < num_feature_; ++i) {
@@ -685,7 +760,7 @@ class FeatureGroup {
               num_data, bin_mappers_[i]->num_bin() + addi));
         } else {
           multi_bin_data_.emplace_back(
-              Bin::CreateDenseBin(num_data, bin_mappers_[i]->num_bin() + addi));
+              Bin::CreateDenseBin(num_data, bin_mappers_[i]->num_bin() + addi, zero_init));
         }
       }
       is_multi_val_ = true;
@@ -697,7 +772,7 @@ class FeatureGroup {
         bin_data_.reset(Bin::CreateSparseBin(num_data, num_total_bin_));
       } else {
         is_sparse_ = false;
-        bin_data_.reset(Bin::CreateDenseBin(num_data, num_total_bin_));
+        bin_data_.reset(Bin::CreateDenseBin(num_data, num_total_bin_, zero_init));
       }
       is_multi_val_ = false;
     }

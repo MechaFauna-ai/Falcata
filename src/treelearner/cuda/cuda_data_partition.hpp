@@ -146,6 +146,8 @@ class CUDADataPartition: public NCCLInfo {
    *  learner's private view, CUDAColumnData::InitViewOf); call before Init */
   void SetColumnData(const CUDAColumnData* column_data) { cuda_column_data_ = column_data; }
 
+  const CUDAColumnData* cuda_column_data() const { return cuda_column_data_; }
+
   /*! \brief cuda_plan key forest_batched: size the batched level apply's block-offset and packed-bit buffers for
    *  the worst case of any level (as the device levels do), so they never grow during training: a growth is a device
    *  synchronize, which stalls every forest slot */
@@ -374,6 +376,14 @@ class CUDADataPartition: public NCCLInfo {
   const data_size_t* cuda_leaf_num_data() const { return cuda_leaf_num_data_.RawData(); }
 
   const data_size_t* cuda_leaf_data_start() const { return cuda_leaf_data_start_.RawData(); }
+
+  data_size_t* cuda_leaf_num_data_mut() { return cuda_leaf_num_data_.RawData(); }
+
+  data_size_t* cuda_leaf_data_start_mut() { return cuda_leaf_data_start_.RawData(); }
+
+  data_size_t* cuda_leaf_data_end_mut() { return cuda_leaf_data_end_.RawData(); }
+
+  const int* cuda_split_info_buffer() const { return cuda_split_info_buffer_.RawDataReadOnly(); }
 
   const int* cuda_data_index_to_leaf_index() const { return cuda_data_index_to_leaf_index_.RawData(); }
 
@@ -605,47 +615,7 @@ class CUDADataPartition: public NCCLInfo {
   template <typename BIN_TYPE>
   void LaunchGenDataToLeftBitVectorKernelInner(
     GenDataToLeftBitVectorKernel_PARAMS,
-    const bool missing_is_zero,
-    const bool missing_is_na,
-    const bool mfb_is_zero,
-    const bool mfb_is_na,
-    const bool max_bin_to_left,
-    const bool is_single_feature_in_column);
-
-  template <bool MIN_IS_MAX, bool MISSING_IS_ZERO, typename BIN_TYPE>
-  void LaunchGenDataToLeftBitVectorKernelInner0(
-    GenDataToLeftBitVectorKernel_PARAMS,
-    const bool missing_is_na,
-    const bool mfb_is_zero,
-    const bool mfb_is_na,
-    const bool max_bin_to_left,
-    const bool is_single_feature_in_column);
-
-  template <bool MIN_IS_MAX, bool MISSING_IS_ZERO, bool MISSING_IS_NA, typename BIN_TYPE>
-  void LaunchGenDataToLeftBitVectorKernelInner1(
-    GenDataToLeftBitVectorKernel_PARAMS,
-    const bool mfb_is_zero,
-    const bool mfb_is_na,
-    const bool max_bin_to_left,
-    const bool is_single_feature_in_column);
-
-  template <bool MIN_IS_MAX, bool MISSING_IS_ZERO, bool MISSING_IS_NA, bool MFB_IS_ZERO, typename BIN_TYPE>
-  void LaunchGenDataToLeftBitVectorKernelInner2(
-    GenDataToLeftBitVectorKernel_PARAMS,
-    const bool mfb_is_na,
-    const bool max_bin_to_left,
-    const bool is_single_feature_in_column);
-
-  template <bool MIN_IS_MAX, bool MISSING_IS_ZERO, bool MISSING_IS_NA, bool MFB_IS_ZERO, bool MFB_IS_NA, typename BIN_TYPE>
-  void LaunchGenDataToLeftBitVectorKernelInner3(
-    GenDataToLeftBitVectorKernel_PARAMS,
-    const bool max_bin_to_left,
-    const bool is_single_feature_in_column);
-
-  template <bool MIN_IS_MAX, bool MISSING_IS_ZERO, bool MISSING_IS_NA, bool MFB_IS_ZERO, bool MFB_IS_NA, bool MAX_TO_LEFT, typename BIN_TYPE>
-  void LaunchGenDataToLeftBitVectorKernelInner4(
-    GenDataToLeftBitVectorKernel_PARAMS,
-    const bool is_single_feature_in_column);
+    const uint8_t split_flags);
 
 #undef GenDataToLeftBitVectorKernel_PARAMS
 
@@ -665,47 +635,7 @@ class CUDADataPartition: public NCCLInfo {
   template <typename BIN_TYPE>
   void LaunchUpdateDataIndexToLeafIndexKernel(
     UpdateDataIndexToLeafIndexKernel_PARAMS,
-    const bool missing_is_zero,
-    const bool missing_is_na,
-    const bool mfb_is_zero,
-    const bool mfb_is_na,
-    const bool max_to_left,
-    const bool is_single_feature_in_column);
-
-  template <bool MIN_IS_MAX, bool MISSING_IS_ZERO, typename BIN_TYPE>
-  void LaunchUpdateDataIndexToLeafIndexKernel_Inner0(
-    UpdateDataIndexToLeafIndexKernel_PARAMS,
-    const bool missing_is_na,
-    const bool mfb_is_zero,
-    const bool mfb_is_na,
-    const bool max_to_left,
-    const bool is_single_feature_in_column);
-
-  template <bool MIN_IS_MAX, bool MISSING_IS_ZERO, bool MISSING_IS_NA, typename BIN_TYPE>
-  void LaunchUpdateDataIndexToLeafIndexKernel_Inner1(
-    UpdateDataIndexToLeafIndexKernel_PARAMS,
-    const bool mfb_is_zero,
-    const bool mfb_is_na,
-    const bool max_to_left,
-    const bool is_single_feature_in_column);
-
-  template <bool MIN_IS_MAX, bool MISSING_IS_ZERO, bool MISSING_IS_NA, bool MFB_IS_ZERO, typename BIN_TYPE>
-  void LaunchUpdateDataIndexToLeafIndexKernel_Inner2(
-    UpdateDataIndexToLeafIndexKernel_PARAMS,
-    const bool mfb_is_na,
-    const bool max_to_left,
-    const bool is_single_feature_in_column);
-
-  template <bool MIN_IS_MAX, bool MISSING_IS_ZERO, bool MISSING_IS_NA, bool MFB_IS_ZERO, bool MFB_IS_NA, typename BIN_TYPE>
-  void LaunchUpdateDataIndexToLeafIndexKernel_Inner3(
-    UpdateDataIndexToLeafIndexKernel_PARAMS,
-    const bool max_to_left,
-    const bool is_single_feature_in_column);
-
-  template <bool MIN_IS_MAX, bool MISSING_IS_ZERO, bool MISSING_IS_NA, bool MFB_IS_ZERO, bool MFB_IS_NA, bool MAX_TO_LEFT, typename BIN_TYPE>
-  void LaunchUpdateDataIndexToLeafIndexKernel_Inner4(
-    UpdateDataIndexToLeafIndexKernel_PARAMS,
-    const bool is_single_feature_in_column);
+    const uint8_t split_flags);
 
 #undef UpdateDataIndexToLeafIndexKernel_PARAMS
 

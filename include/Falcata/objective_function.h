@@ -83,6 +83,30 @@ class ObjectiveFunction {
     output[0] = input[0];
   }
 
+  /*!
+  * \brief Built-in output transform kind for device-side prediction conversion.
+  *        Objectives that do not override DescribeOutputTransform default to kHostOnly
+  *        and fall back to ConvertOutput on the host.
+  */
+  enum class OutputTransformKind : int {
+    kNone = 0,       // identity (raw score is the prediction)
+    kSigmoid = 1,    // 1.0 / (1.0 + exp(-param * x))
+    kSoftmax = 2,    // row-wise softmax over num_output classes
+    kExp = 3,        // exp(x)
+    kRegSqrt = 4,    // Sign(x) * x * x
+    kSoftplus = 5,   // max(x, 0.0) + log1p(exp(-fabs(x)))
+    kHostOnly = 6,   // custom or unsupported on device: fall back to host ConvertOutput
+  };
+
+  struct OutputTransform {
+    OutputTransformKind kind = OutputTransformKind::kHostOnly;
+    double param = 1.0;
+  };
+
+  virtual OutputTransform DescribeOutputTransform() const {
+    return OutputTransform{OutputTransformKind::kHostOnly, 1.0};
+  }
+
   virtual std::string ToString() const = 0;
 
   ObjectiveFunction() = default;
@@ -134,6 +158,38 @@ class ObjectiveFunction {
 
   #ifdef USE_CUDA
   /*!
+  * \brief Per-1024-row block min/max partials produced by a CUDA objective's
+  * GetGradients kernel (cuda_plan key grad_minmax_fuse) so CUDAGradientDiscretizer
+  * can skip its full-dataset ReduceMinMax pass.
+  */
+  struct CUDAPrecomputedGradMinMax {
+    static constexpr int kBlockSize = 1024;
+    const score_t* grad_min_blocks = nullptr;
+    const score_t* grad_max_blocks = nullptr;
+    const score_t* hess_min_blocks = nullptr;
+    const score_t* hess_max_blocks = nullptr;
+    const score_t* for_gradients = nullptr;
+    const score_t* for_hessians = nullptr;
+    data_size_t num_data = 0;
+    int num_blocks = 0;
+  };
+
+  virtual bool GetPrecomputedGradMinMax(int /*class_id*/, CUDAPrecomputedGradMinMax* /*out*/) const {
+    return false;
+  }
+
+  /*!
+  * \brief Closed-form output transform of a CUDA objective so CUDA metrics can fuse it into their eval kernels
+  */
+  enum class CUDAOutputTransform {
+    kOther = 0,
+    kIdentity = 1,
+    kSigmoid = 2,
+    kExp = 3,
+    kSoftmax = 4,
+  };
+
+  /*!
   * \brief Convert output for CUDA version
   */
   virtual const double* ConvertOutputCUDA(data_size_t /*num_data*/, const double* input, double* /*output*/) const {
@@ -141,6 +197,10 @@ class ObjectiveFunction {
   }
 
   virtual bool NeedConvertOutputCUDA () const { return false; }
+
+  virtual CUDAOutputTransform GetCUDAOutputTransform(double* /*param*/) const {
+    return NeedConvertOutputCUDA() ? CUDAOutputTransform::kOther : CUDAOutputTransform::kIdentity;
+  }
 
   virtual void SetNCCLInfo(
     ncclComm_t /*nccl_communicator*/,

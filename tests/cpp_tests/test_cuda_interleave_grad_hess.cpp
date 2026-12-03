@@ -11,7 +11,7 @@
 
 namespace Falcata {
 void LaunchInterleaveGradHessKernel(const score_t* gradients, const score_t* hessians, float2* gradients_hessians,
-                                    data_size_t num_data, uint32_t* absmax_bits);
+                                    data_size_t num_data, uint32_t* absmax_bits, cudaStream_t stream = nullptr);
 }  // namespace Falcata
 
 // LaunchInterleaveGradHessKernel launched without checking the launch: a rejected launch (an empty grid for zero

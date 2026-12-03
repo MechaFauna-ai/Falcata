@@ -29,6 +29,8 @@
 
 namespace Falcata {
 
+struct CUDASelectiveR3Config;
+
 #define CUDA_SINGLE_GPU_TREE_LEARNER_BLOCK_SIZE (1024)
 
 class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
@@ -75,6 +77,18 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
     int gpu_device_id,
     data_size_t global_num_data) override;
 
+  void SetPrecomputedGradMinMax(
+    const score_t* grad_min_blocks, const score_t* grad_max_blocks,
+    const score_t* hess_min_blocks, const score_t* hess_max_blocks,
+    const score_t* for_gradients, const score_t* for_hessians,
+    data_size_t num_data, int num_blocks, int plane) override {
+    if (cuda_gradient_discretizer_ != nullptr) {
+      cuda_gradient_discretizer_->SetPrecomputedBlockMinMax(
+        grad_min_blocks, grad_max_blocks, hess_min_blocks, hess_max_blocks,
+        for_gradients, for_hessians, num_data, num_blocks, plane);
+    }
+  }
+
   /*! \brief enable feature-parallel multi-GPU: this learner constructs and
    *  searches only inner features with index %% num_ranks == rank; per-level
    *  winners are merged host-side through the shared state. Mutually
@@ -114,15 +128,9 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
   bool MulticlassConcurrentSupported() const;
   /*! \brief Conservative pre-allocation VRAM estimate (bytes) for creating a secondary multiclass slot. */
   size_t EstimateMulticlassSlotBytes() const;
-  /*! \brief Consume a pre-drawn column sample from a prior serial tree's compact_prefill (if any) so entering
-   *  concurrent mode preserves the exact RNG draw sequence. */
-  bool ConsumePredrawnTreeSample(std::vector<int>* out) {
-    if (!next_tree_col_sample_ready_) {
-      return false;
-    }
-    *out = col_sampler_.used_feature_indices();
-    next_tree_col_sample_ready_ = false;
-    return true;
+  /*! \brief Legacy helper retained for interface stability; compact_prefill now uses non-mutating RNG peeks. */
+  bool ConsumePredrawnTreeSample(std::vector<int>* /*out*/) {
+    return false;
   }
   cudaStream_t multiclass_exec_stream() const {
     return multiclass_stream_active_ ? multiclass_exec_stream_ : nullptr;
@@ -252,7 +260,7 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
   void InitLinearTreeCUDA(const Dataset* train_data);
   // Fit a linear model (const + sum coeff*rawfeat) at each leaf of the just-built
   // tree, matching the CPU LinearTreeLearner. Heavy XtHX/Xtg accumulation runs on
-  // the GPU; the small per-leaf solve runs on the host (Eigen) for CPU parity.
+  // the GPU; the small per-leaf solve runs on the host via LinearLeafSolver for CPU parity.
   void CalculateLinearCUDA(CUDATree* tree, const score_t* gradients, const score_t* hessians, bool is_first_tree);
   // Build the device per-leaf linear model arrays from the tree's CURRENT (post-shrinkage)
   // coefficients and upload them, so the score kernel matches the tree exactly (as the CPU
@@ -539,8 +547,21 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
                         bool record_split_infos = false);
   // selective trees: the levels up to the first binding level on the device (the root search, then
   // TrainDeviceLevels), and the selective records rebuilt from its journal. True when it ran: the host loop then
-  // continues with the readback of the last applied level's search (host_leaf_best_splits_, *pairs).
+  // continues with the readback of the last applied level's search (host_leaf_best_splits_, *pairs), unless
+  // selective_r3_completed_ is set (the device R3 loop finished the entire tree on the GPU).
   bool TrainSelectiveDevicePrefix(CUDATree* tree, std::vector<HybridPendingPair>* pairs);
+  // cuda_plan key selective_r3_device: live device-driven parallel R3 loop for binding selective levels
+  bool SelectiveR3DeviceUsable() const;
+  bool EnsureSelectiveR3LiveBuffers(int num_leaves, int min_record_capacity);
+  void ReleaseSelectiveR3LiveBuffers();
+  void GrowSelectiveR3LiveRecords(int new_record_capacity, int current_num_records, cudaStream_t stream);
+  CUDASelectiveR3Config BuildSelectiveR3LiveConfig(const CUDADeviceLevelConfig* dl_cfg_device) const;
+  void EnqueueSelectiveR3Body(const CUDADeviceLevelConfig& dl_cfg, const CUDASelectiveR3Config& r3_cfg,
+                              int body_levels);
+  bool LaunchSelectiveR3BodyGraph(const CUDADeviceLevelConfig& dl_cfg, const CUDASelectiveR3Config& r3_cfg,
+                                  int body_levels);
+  bool TrainSelectiveDeviceR3(const CUDADeviceLevelConfig& dl_cfg, int r1_levels_enqueued, int r1_levels_applied,
+                              int r1_total_splits);
   // the device levels' launches and stream edges (capturable: nothing on the legacy stream, nothing read back);
   // body: a selective tree's relaunched two-level body (num_levels == 2), which starts with the apply of the level
   // selected before it and ends with the next level's select and its flag
@@ -776,9 +797,28 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
   std::vector<int> compact_column_to_orig_;        // [slot] -> original column index
   std::vector<int> orig_column_to_compact_slot_;   // [col] -> slot, or -1
   // Per-slot precomputed metadata for the new (slot, row)-launched transpose:
+  std::vector<size_t> slot_p_byte_host_;
+  std::vector<int> slot_p_stride_host_;
+  std::vector<int> slot_col_in_p_host_;
+  bool slot_p_device_uploaded_ = false;
   CUDAVector<size_t> cuda_slot_p_byte_;
   CUDAVector<int> cuda_slot_p_stride_;
   CUDAVector<int> cuda_slot_col_in_p_;
+  void UploadCompactSlotMetadataIfNeeded();
+  void InvalidatePrefillMeta();
+  void MaybePrefillNextCompactView();
+  bool prefill_launched_this_tree_ = false;
+  std::vector<int8_t> prefill_next_mask_;
+  // Cross-tree overlapped metadata pre-staging (cuda_plan key compact_prefill_dt)
+  PrefillMetaBatch prefill_meta_batch_;
+  bool prefill_meta_ready_ = false;
+  std::vector<int8_t> prefill_meta_bitmap_;
+  CUDABestSplitFinder::PrecomputedBeforeTrain prefill_finder_state_;
+  CUDAHistogramConstructor::PrecomputedFeatureState prefill_hist_feature_state_;
+  // Static all-columns packed view + cached DeviceLevelFeatureSource generation
+  bool static_packed_view_active_ = false;
+  uint64_t static_packed_view_sig_ = 0;
+  int static_packed_view_k_ = -1;
   uint64_t compact_col_signature_ = 0;
   // Published-view generation when compact_col_signature_'s view was installed;
   // a mismatch means someone replaced the table and we must reinstall.
@@ -825,6 +865,10 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
   std::vector<int> host_vec_fanout_left_leaves_;
   CUDAVector<const CUDASplitInfo*> cuda_vec_fanout_infos_;
   CUDAVector<int> cuda_vec_fanout_left_leaves_;
+  // Quantized vector-leaf batched level descriptors: T contiguous blocks of num_pairs descriptors,
+  // where plane t points smaller_struct/larger_struct at plane t of each pair's slab.
+  std::vector<CUDAHybridPairDescriptor> host_vec_plane_pair_descs_;
+  CUDAVector<CUDAHybridPairDescriptor> cuda_vec_plane_pair_descs_;
   // Per-target root sums (host copies of the per-plane InitValues readbacks).
   std::vector<double> vec_root_sum_gradients_;
   std::vector<double> vec_root_sum_hessians_;
@@ -853,6 +897,7 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
   // EnqueueLevelBestSplitSearch); plane_slab holds this level's plane structs.
   void EnqueueLevelHistogramsAndFindVector(const int num_pairs,
     const data_size_t max_num_data_in_smaller_leaf,
+    const bool any_bit_change_copy,
     CUDALeafSplitsStruct* plane_slab);
 
   // cuda_plan key forest_batched (EnableForestSlot, SetTreeCount, SetNextTreeSample)
@@ -897,9 +942,6 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
   // Outlier-robust gradient scale within fixed-point mode (default ON when
   // fixedpoint_quant_ is on; disabled by cuda_plan=auto,robust_scale:off).
   bool fixedpoint_robust_scale_ = false;
-  // Compact-view prefill: the previous Train() already drew this tree's
-  // column sample (BeforeTrain must not draw again; cuda_plan compact_prefill)
-  bool next_tree_col_sample_ready_ = false;
 
   /*! \brief quantized training: the batched construct's saturation floor for this device (160 x SM count / 170,
    *  clamped to [10, 5120]; 0 = the plan's value), see Init */
@@ -1015,12 +1057,31 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
   /*! \brief selective trees: the unrolled levels end with level U's select on the device and the flag (the previous
    *  tree went past them), instead of the host's boundary test on the speculative readback */
   bool selective_device_boundary_ = false;
+  // ---- cuda_plan key selective_r3_device: live device-driven parallel R3 buffers ----
+  bool selective_r3_completed_ = false;
+  bool r3_live_oom_ = false;
+  char* r3_live_device_blob_ = nullptr;
+  char* r3_live_par_state_ = nullptr;
+  CUDAVector<CUDASplitInfo> r3_live_rec_info_;
+  CUDAVector<data_size_t> r3_live_rec_data_start_;
+  CUDAVector<data_size_t> r3_live_rec_num_data_;
+  CUDAVector<int> r3_live_leaf_live_;
+  char* r3_live_final_device_ = nullptr;
+  char* r3_live_final_pinned_ = nullptr;
+  size_t r3_live_final_bytes_ = 0;
+  int* r3_live_flag_pinned_ = nullptr;
+  int* r3_live_flag_device_ = nullptr;
+  int r3_live_num_leaves_ = 0;
+  int r3_live_record_capacity_ = 0;
   int* pinned_device_level_journal_ = nullptr;
   size_t device_level_journal_size_ = 0;
   CUDAVector<CUDAHybridGraphFeatureMeta> cuda_device_level_feature_meta_;
   CUDAVector<CUDAHybridGraphFeatureSource> cuda_device_level_feature_source_;
   CUDAVector<double> cuda_device_level_real_thresholds_;
   std::vector<CUDAHybridGraphFeatureSource> host_device_level_feature_source_;
+  const CUDAColumnData* device_level_feature_source_col_data_ = nullptr;
+  uint64_t device_level_feature_source_gen_ = 0;
+  bool device_level_feature_source_valid_ = false;
   cudaEvent_t device_level_select_event_ = nullptr;
   std::vector<int> device_level_batch_info_;
   // the last device levels' applied splits per level (from the journal's level tags)
@@ -1130,6 +1191,12 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
   CUDAVector<uint8_t> cuda_tree_pool_buffer_;
   // reusable growth buffers for the categorical split record of the tree being grown (see CUDATreeCatArena)
   CUDATreeCatArena cuda_tree_cat_arena_;
+  // persistent blocking stream borrowed by CUDATree instances during tree growth (zero per-tree stream create/destroy)
+  cudaStream_t cuda_tree_stream_ = nullptr;
+  // chunked refcounted device arena for retained per-tree cuda_leaf_value_ slices
+  CUDATreeLeafArena cuda_tree_leaf_arena_;
+  // previous tree's final leaf count, used to pre-reserve CUDATree host vectors during BeforeTrain() overlap
+  int last_tree_num_leaves_ = 0;
   // whether BeforeTrain deferred the root-sum readback (single-sync flow); the
   // readback (plus the root leaf-output init) then happens lazily in
   // EnsureRootSumsReadBack on the paths that need host root sums
