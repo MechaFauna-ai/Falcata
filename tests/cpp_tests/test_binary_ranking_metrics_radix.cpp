@@ -222,7 +222,7 @@ TEST(BinaryRankingMetricsRadix, SmallAndThresholdBoundarySizes) {
   std::normal_distribution<double> score_dist(0.0, 2.0);
   std::uniform_real_distribution<float> weight_dist(0.1f, 2.0f);
 
-  for (data_size_t n : {1, 2, 10, 4095, 4096, 4097}) {
+  for (data_size_t n : {1, 2, 10, 4095, 4096, 4097, 8191, 8192, 8193}) {
     std::vector<double> scores(n);
     std::vector<label_t> labels(n);
     std::vector<label_t> weights(n);
@@ -295,12 +295,10 @@ TEST(BinaryRankingMetricsRadix, NaNScoresFallback) {
   // Eval with NaN scores falls back to Common::ParallelSort with a comparator that is not a
   // strict weak ordering under NaN (undefined behaviour; MSVC debug iterators abort with
   // "sequence not ordered"). So check only that the radix sort declines NaN input, which is
-  // what sends Eval to the fallback, on the serial (1 thread) and parallel (4 threads) paths.
+  // what sends Eval to the fallback, on the serial (team of 1) and parallel (team of 4) paths.
   namespace d = Falcata::binary_metric_detail;
   const double qnan = std::numeric_limits<double>::quiet_NaN();
   for (int threads : {1, 4}) {
-    ScopedOmpThreads scoped(threads);
-    // At 4 threads, n=8192 runs 2 radix threads and n=16384 runs 4.
     for (data_size_t n : {8192, 16384}) {
       std::mt19937_64 rng(202604);
       std::normal_distribution<double> dist(0.0, 1.0);
@@ -311,9 +309,10 @@ TEST(BinaryRankingMetricsRadix, NaNScoresFallback) {
           s = dist(rng);
         }
         d::BinaryRankBuffers<d::UnweightedRankEntry> control;
-        EXPECT_NE(nullptr, d::ParallelRadixSortEntries(
+        EXPECT_NE(nullptr, d::SortEntriesByDescendingScore(
                                scores.data(), n, &control,
-                               [](uint64_t key, data_size_t) { return d::UnweightedRankEntry{key, 1u}; }))
+                               [](uint64_t key, data_size_t) { return d::UnweightedRankEntry{key, 1u}; },
+                               threads))
             << "threads=" << threads << " n=" << n;
       }
       for (data_size_t nan_pos : {0, 1, n / 2, n - 1}) {
@@ -323,14 +322,16 @@ TEST(BinaryRankingMetricsRadix, NaNScoresFallback) {
         }
         scores[nan_pos] = qnan;
         d::BinaryRankBuffers<d::UnweightedRankEntry> unweighted;
-        EXPECT_EQ(nullptr, d::ParallelRadixSortEntries(
+        EXPECT_EQ(nullptr, d::SortEntriesByDescendingScore(
                                scores.data(), n, &unweighted,
-                               [](uint64_t key, data_size_t) { return d::UnweightedRankEntry{key, 1u}; }))
+                               [](uint64_t key, data_size_t) { return d::UnweightedRankEntry{key, 1u}; },
+                               threads))
             << "threads=" << threads << " n=" << n << " nan_pos=" << nan_pos;
         d::BinaryRankBuffers<d::WeightedRankEntry> weighted;
-        EXPECT_EQ(nullptr, d::ParallelRadixSortEntries(
+        EXPECT_EQ(nullptr, d::SortEntriesByDescendingScore(
                                scores.data(), n, &weighted,
-                               [](uint64_t key, data_size_t) { return d::WeightedRankEntry{key, 1.0f, 1u}; }))
+                               [](uint64_t key, data_size_t) { return d::WeightedRankEntry{key, 1.0f, 1u}; },
+                               threads))
             << "threads=" << threads << " n=" << n << " nan_pos=" << nan_pos;
       }
     }
@@ -439,6 +440,86 @@ TEST(BinaryRankingMetricsRadix, LargeScale500KSingleAndMultiThread) {
     ScopedOmpThreads guard(4);
     VerifyBothMetricsBitIdentical(scores, labels, nullptr);
     VerifyBothMetricsBitIdentical(scores, labels, &weights);
+  }
+}
+
+// The radix sort must ask libgomp for the same team as Common::ParallelSort, whose
+// chunks hold at least 1,024 rows; a different team size retires or re-creates pool threads.
+TEST(BinaryRankingMetricsRadix, TeamSizeMatchesComparisonSort) {
+  using Falcata::binary_metric_detail::ComparisonSortTeamSize;
+#ifdef _OPENMP
+  {
+    ScopedOmpThreads guard(23);
+    EXPECT_EQ(ComparisonSortTeamSize(1024), 1);
+    EXPECT_EQ(ComparisonSortTeamSize(1025), 2);
+    EXPECT_EQ(ComparisonSortTeamSize(8192), 8);
+    EXPECT_EQ(ComparisonSortTeamSize(8193), 9);
+    EXPECT_EQ(ComparisonSortTeamSize(23 * 1024), 23);
+    EXPECT_EQ(ComparisonSortTeamSize(5000000), 23);
+  }
+#endif
+  {
+    ScopedOmpThreads guard(1);
+    EXPECT_EQ(ComparisonSortTeamSize(5000000), 1);
+  }
+}
+
+// Drives the sort directly with every team size, including the parallel bucket path
+// at sizes the metrics would sort serially, and checks that it returns a permutation
+// of the rows ordered by descending score.
+TEST(BinaryRankingMetricsRadix, SortEntriesAllTeamSizesAndSkewedKeys) {
+  using Falcata::binary_metric_detail::BinaryRankBuffers;
+  using Falcata::binary_metric_detail::DoubleToDescendingKey;
+  using Falcata::binary_metric_detail::SortEntriesByDescendingScore;
+  using Falcata::binary_metric_detail::UnweightedRankEntry;
+  std::mt19937_64 rng(202609);
+  std::normal_distribution<double> dist(0.0, 1.0);
+  for (data_size_t n : {1, 2, 255, 256, 1000, 5000, 70001}) {
+    std::vector<std::vector<double>> inputs(5, std::vector<double>(n));
+    for (data_size_t i = 0; i < n; ++i) {
+      const double x = dist(rng);
+      inputs[0][i] = x;                                  // distinct
+      inputs[1][i] = std::round(x * 4.0) / 4.0;          // many ties
+      inputs[2][i] = 0.25;                               // all equal
+      inputs[3][i] = (i % 97 == 0) ? x : 1.0;            // one dominant tie group
+      inputs[4][i] = static_cast<double>(n - i) * 1e-3;  // already sorted
+    }
+    for (const auto& scores : inputs) {
+      for (int team : {1, 2, 3, 8, 23}) {
+        BinaryRankBuffers<UnweightedRankEntry> buffers;
+        const UnweightedRankEntry* sorted = SortEntriesByDescendingScore(
+            scores.data(), n, &buffers,
+            [](uint64_t key, data_size_t i) {
+              return UnweightedRankEntry{key, static_cast<uint32_t>(i)};
+            },
+            team);
+        ASSERT_NE(sorted, nullptr);
+        std::vector<char> seen(n, 0);
+        for (data_size_t i = 0; i < n; ++i) {
+          const uint32_t row = sorted[i].flags;
+          ASSERT_LT(row, static_cast<uint32_t>(n));
+          ASSERT_EQ(seen[row], 0) << "row " << row << " appears twice, team=" << team;
+          seen[row] = 1;
+          ASSERT_EQ(sorted[i].key, DoubleToDescendingKey(scores[row]));
+          if (i > 0) {
+            ASSERT_LE(sorted[i - 1].key, sorted[i].key) << "n=" << n << " team=" << team << " i=" << i;
+          }
+        }
+      }
+    }
+  }
+  // A NaN anywhere makes every team size report failure, so the caller falls back.
+  std::vector<double> with_nan(5000, 1.0);
+  with_nan[4321] = std::numeric_limits<double>::quiet_NaN();
+  for (int team : {1, 2, 8, 23}) {
+    BinaryRankBuffers<UnweightedRankEntry> buffers;
+    EXPECT_EQ(SortEntriesByDescendingScore(
+                  with_nan.data(), 5000, &buffers,
+                  [](uint64_t key, data_size_t i) {
+                    return UnweightedRankEntry{key, static_cast<uint32_t>(i)};
+                  },
+                  team),
+              nullptr);
   }
 }
 

@@ -34,7 +34,9 @@ namespace Falcata {
 
 namespace binary_metric_detail {
 
-constexpr data_size_t kRadixSortThreshold = 4096;
+// Below this many rows the metrics keep the comparison sort (Common::ParallelSort):
+// it is cheap there, and at 4,096 rows the radix sort did not make training faster.
+constexpr data_size_t kRadixSortThreshold = 8192;
 
 struct UnweightedRankEntry {
   uint64_t key;
@@ -150,188 +152,218 @@ struct BinaryRankBuffers {
   }
 };
 
-// Parallel 8-bit LSD radix sort over descending IEEE-754 double keys.
-// Returns pointer to sorted Entry array inside `buffers`, or nullptr if any score is NaN
-// or temporary buffer allocation fails.
+// Ranges shorter than this are sorted with std::sort instead of eight radix passes.
+constexpr data_size_t kSmallRangeSort = 256;
+// Keys sampled per bucket when choosing the splitters of the parallel sort.
+constexpr int kSamplesPerBucket = 64;
+
+// Sorts a[0, n) by ascending key with an 8-bit LSD radix sort that uses b[0, n)
+// as scratch and leaves the result in a. Byte positions on which every key
+// agrees are skipped. The order inside a group of equal keys is unspecified:
+// callers only need equal keys to be contiguous (see EvalBinaryRankingMetric).
+template <typename Entry>
+inline void RadixSortRangeByKey(Entry* a, Entry* b, data_size_t n) {
+  if (n < 2) {
+    return;
+  }
+  if (n < kSmallRangeSort) {
+    std::sort(a, a + n, [](const Entry& x, const Entry& y) { return x.key < y.key; });
+    return;
+  }
+  // The byte histograms do not depend on the order of the entries, so all
+  // eight are built in one sweep and each pass only scatters.
+  data_size_t hist[8][256];
+  std::memset(hist, 0, sizeof(hist));
+  const uint64_t first_key = a[0].key;
+  uint64_t diff_mask = 0;
+  for (data_size_t i = 0; i < n; ++i) {
+    const uint64_t key = a[i].key;
+    diff_mask |= key ^ first_key;
+    for (int pass = 0; pass < 8; ++pass) {
+      ++hist[pass][(key >> (pass * 8)) & 0xFFu];
+    }
+  }
+  Entry* src = a;
+  Entry* dst = b;
+  for (int pass = 0; pass < 8; ++pass) {
+    const int shift = pass * 8;
+    if (((diff_mask >> shift) & 0xFFu) == 0u) {
+      continue;
+    }
+    data_size_t running = 0;
+    for (int d = 0; d < 256; ++d) {
+      const data_size_t c = hist[pass][d];
+      hist[pass][d] = running;
+      running += c;
+    }
+    for (data_size_t i = 0; i < n; ++i) {
+      const Entry e = src[i];
+      dst[hist[pass][(e.key >> shift) & 0xFFu]++] = e;
+    }
+    std::swap(src, dst);
+  }
+  if (src != a) {
+    std::memcpy(a, src, static_cast<size_t>(n) * sizeof(Entry));
+  }
+}
+
+// Index of the bucket that holds `key`: the number of splitters <= key, so
+// equal keys always land in the same bucket.
+inline int BucketOfKey(const uint64_t* splitters, int num_splitters, uint64_t key) {
+  // Branch-free upper-bound search: the comparisons are unpredictable.
+  if (num_splitters == 0) {
+    return 0;
+  }
+  const uint64_t* base = splitters;
+  int len = num_splitters;
+  while (len > 1) {
+    const int half = len / 2;
+    base = (base[half] <= key) ? base + half : base;
+    len -= half;
+  }
+  return static_cast<int>(base - splitters) + (base[0] <= key ? 1 : 0);
+}
+
+// Sorts the entries for score[0, num_data) by descending score into buffers->buf_a.
+// Returns that array, or nullptr if a score is NaN or the buffers cannot be allocated
+// (the caller then falls back to the comparison sort).
+//
+// team <= 1: serial radix sort, no OpenMP region.
+// team > 1: one parallel region with two barriers. Splitters taken from a strided
+// sample of the keys cut the key range into `team` buckets; every thread converts
+// and counts its slice of rows, scatters it into the buckets, and then radix-sorts
+// one bucket on its own.
 template <typename Entry, typename BuildEntryFn>
-inline const Entry* ParallelRadixSortEntries(
+inline const Entry* SortEntriesByDescendingScore(
     const double* score,
     data_size_t num_data,
     BinaryRankBuffers<Entry>* buffers,
-    BuildEntryFn build_entry) {
+    BuildEntryFn build_entry,
+    int team) {
   if (!buffers->Allocate(static_cast<size_t>(num_data))) {
     return nullptr;
   }
   Entry* buf_a = buffers->buf_a.get();
   Entry* buf_b = buffers->buf_b.get();
 
-  int max_threads = OMP_NUM_THREADS();
-  if (max_threads < 1) {
-    max_threads = 1;
-  }
-  constexpr data_size_t kMinChunkPerThread = 4096;
-  // The parallel path runs only when every thread of the team gets at least
-  // kMinChunkPerThread rows. A smaller num_threads() would make libgomp retire
-  // the surplus pool threads on every evaluation and re-create them in the next
-  // full-size region, and a full team with idle threads pays the wake-up cost of
-  // all of them at each of the sort's barriers; a serial sort is cheaper than both.
-  const int desired_threads =
-      num_data / kMinChunkPerThread >= max_threads ? max_threads : 1;
-
-  if (desired_threads <= 1) {
-    data_size_t hist[256] = {0};
-    const double first_raw = score[0];
-    if (std::isnan(first_raw)) {
-      return nullptr;
-    }
-    const uint64_t first_key = DoubleToDescendingKey(first_raw);
-    uint64_t diff_mask = 0;
+  if (team <= 1) {
     for (data_size_t i = 0; i < num_data; ++i) {
       const double raw = score[i];
       if (std::isnan(raw)) {
         return nullptr;
       }
-      const uint64_t key = DoubleToDescendingKey(raw);
-      diff_mask |= (key ^ first_key);
-      buf_a[i] = build_entry(key, i);
-      ++hist[key & 0xFFu];
+      buf_a[i] = build_entry(DoubleToDescendingKey(raw), i);
     }
-
-    Entry* src = buf_a;
-    Entry* dst = buf_b;
-    for (int pass = 0; pass < 8; ++pass) {
-      const int shift = pass * 8;
-      if (((diff_mask >> shift) & 0xFFu) == 0u) {
-        continue;
-      }
-      if (pass > 0) {
-        std::memset(hist, 0, sizeof(hist));
-        for (data_size_t i = 0; i < num_data; ++i) {
-          ++hist[(src[i].key >> shift) & 0xFFu];
-        }
-      }
-      data_size_t running = 0;
-      for (int b = 0; b < 256; ++b) {
-        const data_size_t c = hist[b];
-        hist[b] = running;
-        running += c;
-      }
-      for (data_size_t i = 0; i < num_data; ++i) {
-        const Entry e = src[i];
-        dst[hist[(e.key >> shift) & 0xFFu]++] = e;
-      }
-      std::swap(src, dst);
-    }
-    return src;
+    RadixSortRangeByKey(buf_a, buf_b, num_data);
+    return buf_a;
   }
 
-  std::vector<data_size_t> histograms_vec(static_cast<size_t>(desired_threads) * 256);
-  std::vector<uint64_t> thread_first_key_vec(static_cast<size_t>(desired_threads), 0);
-  std::vector<uint64_t> thread_or_diff_vec(static_cast<size_t>(desired_threads), 0);
-  data_size_t* histograms = histograms_vec.data();
-  uint64_t* thread_first_key = thread_first_key_vec.data();
-  uint64_t* thread_or_diff = thread_or_diff_vec.data();
+  // Splitters from a strided sample. A NaN anywhere sends the caller to the
+  // fallback, so finding one here can stop early.
+  const int num_samples = static_cast<int>(
+      std::min<int64_t>(num_data, static_cast<int64_t>(team) * kSamplesPerBucket));
+  std::vector<uint64_t> sample(static_cast<size_t>(num_samples));
+  for (int s = 0; s < num_samples; ++s) {
+    const double raw = score[(static_cast<int64_t>(s) * num_data) / num_samples];
+    if (std::isnan(raw)) {
+      return nullptr;
+    }
+    sample[s] = DoubleToDescendingKey(raw);
+  }
+  std::sort(sample.begin(), sample.end());
+  const int num_splitters = team - 1;
+  std::vector<uint64_t> splitters(static_cast<size_t>(num_splitters));
+  for (int t = 0; t < num_splitters; ++t) {
+    splitters[t] = sample[(static_cast<int64_t>(t + 1) * num_samples) / team];
+  }
 
+  // Per-thread rows, each starting on its own 64-byte cache line so that the
+  // threads' increments do not contend: counts row t holds how many rows of
+  // thread t's slice fall in each bucket, offsets row t where they go next.
+  constexpr size_t kLine = 64 / sizeof(data_size_t);
+  const size_t stride = (static_cast<size_t>(team) + kLine - 1) / kLine * kLine;
+  std::vector<data_size_t> row_storage(2 * static_cast<size_t>(team) * stride + kLine, 0);
+  data_size_t* rows = row_storage.data();
+  while (reinterpret_cast<uintptr_t>(rows) % 64 != 0) {
+    ++rows;
+  }
+  data_size_t* counts = rows;
+  data_size_t* offsets = rows + static_cast<size_t>(team) * stride;
   std::atomic<bool> any_nan(false);
-  uint64_t global_diff_mask = 0;
-  int num_executed_passes = 0;
 
-  #pragma omp parallel num_threads(desired_threads)
+  #pragma omp parallel num_threads(team)
   {
     const int tid = omp_get_thread_num();
 #ifdef _OPENMP
-    const int actual_threads = omp_get_num_threads();
+    const int nthreads = omp_get_num_threads();
 #else
-    const int actual_threads = 1;
+    const int nthreads = 1;
 #endif
     const data_size_t start = static_cast<data_size_t>(
-        (static_cast<int64_t>(tid) * num_data) / actual_threads);
+        (static_cast<int64_t>(tid) * num_data) / nthreads);
     const data_size_t end = static_cast<data_size_t>(
-        (static_cast<int64_t>(tid + 1) * num_data) / actual_threads);
-    data_size_t* my_hist = histograms + static_cast<size_t>(tid) * 256;
+        (static_cast<int64_t>(tid + 1) * num_data) / nthreads);
+    const uint64_t* spl = splitters.data();
+    data_size_t* my_counts = counts + static_cast<size_t>(tid) * stride;
+    data_size_t* my_offsets = offsets + static_cast<size_t>(tid) * stride;
 
-    std::memset(my_hist, 0, 256 * sizeof(data_size_t));
-    uint64_t local_first_key = 0;
-    uint64_t local_or_diff = 0;
-    bool local_has_nan = false;
-
-    if (start < end) {
-      const double first_raw = score[start];
-      if (std::isnan(first_raw)) {
-        local_has_nan = true;
-      } else {
-        local_first_key = DoubleToDescendingKey(first_raw);
-        for (data_size_t i = start; i < end; ++i) {
-          const double raw = score[i];
-          if (std::isnan(raw)) {
-            local_has_nan = true;
-            break;
-          }
-          const uint64_t key = DoubleToDescendingKey(raw);
-          local_or_diff |= (key ^ local_first_key);
-          buf_a[i] = build_entry(key, i);
-          ++my_hist[key & 0xFFu];
-        }
+    for (data_size_t i = start; i < end; ++i) {
+      const double raw = score[i];
+      if (std::isnan(raw)) {
+        any_nan.store(true, std::memory_order_relaxed);
+        break;
       }
-    }
-    thread_first_key[tid] = local_first_key;
-    thread_or_diff[tid] = local_or_diff;
-    if (local_has_nan) {
-      any_nan.store(true, std::memory_order_relaxed);
+      const uint64_t key = DoubleToDescendingKey(raw);
+      buf_b[i] = build_entry(key, i);
+      ++my_counts[BucketOfKey(spl, num_splitters, key)];
     }
 
     #pragma omp barrier
 
     if (!any_nan.load(std::memory_order_relaxed)) {
-      #pragma omp single
-      {
-        const uint64_t ref_key = thread_first_key[0];
-        uint64_t diff_mask = 0;
-        for (int t = 0; t < actual_threads; ++t) {
-          diff_mask |= thread_or_diff[t] | (thread_first_key[t] ^ ref_key);
+      // Bucket k starts after all rows of buckets < k; inside bucket k, thread t's
+      // rows follow those of threads < t.
+      data_size_t base = 0;
+      data_size_t my_bucket_begin = 0;
+      data_size_t my_bucket_end = 0;
+      for (int k = 0; k < team; ++k) {
+        data_size_t before_me = 0;
+        data_size_t total = 0;
+        for (int t = 0; t < nthreads; ++t) {
+          const data_size_t c = counts[static_cast<size_t>(t) * stride + k];
+          if (t < tid) {
+            before_me += c;
+          }
+          total += c;
         }
-        global_diff_mask = diff_mask;
+        my_offsets[k] = base + before_me;
+        if (k == tid) {
+          my_bucket_begin = base;
+          my_bucket_end = base + total;
+        }
+        base += total;
+      }
+      for (data_size_t i = start; i < end; ++i) {
+        const Entry e = buf_b[i];
+        buf_a[my_offsets[BucketOfKey(spl, num_splitters, e.key)]++] = e;
       }
 
-      Entry* src = buf_a;
-      Entry* dst = buf_b;
-      int local_passes = 0;
-      for (int pass = 0; pass < 8; ++pass) {
-        const int shift = pass * 8;
-        if (((global_diff_mask >> shift) & 0xFFu) == 0u) {
-          continue;
-        }
-        if (pass > 0) {
-          std::memset(my_hist, 0, 256 * sizeof(data_size_t));
-          for (data_size_t i = start; i < end; ++i) {
-            ++my_hist[(src[i].key >> shift) & 0xFFu];
+      #pragma omp barrier
+
+      RadixSortRangeByKey(buf_a + my_bucket_begin, buf_b + my_bucket_begin,
+                          my_bucket_end - my_bucket_begin);
+      // With fewer threads than buckets (the runtime may shrink the team),
+      // the last thread also sorts the buckets nobody owns.
+      if (tid == nthreads - 1) {
+        data_size_t b2 = my_bucket_end;
+        for (int k = tid + 1; k < team; ++k) {
+          data_size_t total = 0;
+          for (int t = 0; t < nthreads; ++t) {
+            total += counts[static_cast<size_t>(t) * stride + k];
           }
-          #pragma omp barrier
+          RadixSortRangeByKey(buf_a + b2, buf_b + b2, total);
+          b2 += total;
         }
-        #pragma omp single
-        {
-          data_size_t running = 0;
-          for (int b = 0; b < 256; ++b) {
-            for (int t = 0; t < actual_threads; ++t) {
-              data_size_t& slot = histograms[static_cast<size_t>(t) * 256 + b];
-              const data_size_t c = slot;
-              slot = running;
-              running += c;
-            }
-          }
-        }
-        data_size_t local_off[256];
-        std::memcpy(local_off, my_hist, 256 * sizeof(data_size_t));
-        for (data_size_t i = start; i < end; ++i) {
-          const Entry e = src[i];
-          dst[local_off[(e.key >> shift) & 0xFFu]++] = e;
-        }
-        std::swap(src, dst);
-        ++local_passes;
-        #pragma omp barrier
-      }
-      if (tid == 0) {
-        num_executed_passes = local_passes;
       }
     }
   }
@@ -339,7 +371,7 @@ inline const Entry* ParallelRadixSortEntries(
   if (any_nan.load(std::memory_order_relaxed)) {
     return nullptr;
   }
-  return (num_executed_passes & 1) ? buf_b : buf_a;
+  return buf_a;
 }
 
 struct AUCAccumulator {
@@ -426,6 +458,22 @@ inline double EvalBinaryRankingMetricFallback(
   return acc.Finalize(sum_weights);
 }
 
+// The team Common::ParallelSort uses for num_data rows: one thread per chunk of at
+// least 1,024 rows, at most OMP_NUM_THREADS(). The radix sort asks for the same team
+// as the comparison sort it replaces, so libgomp's thread pool goes through the same
+// changes as before: a different num_threads() would make libgomp retire or re-create
+// pool threads where the comparison sort does not.
+inline int ComparisonSortTeamSize(data_size_t num_data) {
+  constexpr int64_t kMinInnerLen = 1024;
+  const int64_t max_threads = std::max(1, OMP_NUM_THREADS());
+  const int64_t n = num_data;
+  if (n <= kMinInnerLen || max_threads <= 1) {
+    return 1;
+  }
+  const int64_t inner = std::max((n + max_threads - 1) / max_threads, kMinInnerLen);
+  return static_cast<int>((n + inner - 1) / inner);
+}
+
 template <typename Accumulator>
 inline double EvalBinaryRankingMetric(
     const double* score,
@@ -437,13 +485,15 @@ inline double EvalBinaryRankingMetric(
   if (std::numeric_limits<double>::is_iec559 &&
       sizeof(double) == sizeof(uint64_t) &&
       num_data >= kRadixSortThreshold) {
+    const int team = ComparisonSortTeamSize(num_data);
     if (weights == nullptr) {
       BinaryRankBuffers<UnweightedRankEntry> buffers;
-      const auto* sorted = ParallelRadixSortEntries(
+      const auto* sorted = SortEntriesByDescendingScore(
           score, num_data, &buffers,
           [label](uint64_t key, data_size_t i) {
             return UnweightedRankEntry{key, EncodeBinaryLabelFlags(label[i])};
-          });
+          },
+          team);
       if (sorted != nullptr) {
         Accumulator acc;
         int64_t cur_pos_cnt = 0;
@@ -465,11 +515,12 @@ inline double EvalBinaryRankingMetric(
       }
     } else if (weights_order_independent) {
       BinaryRankBuffers<WeightedRankEntry> buffers;
-      const auto* sorted = ParallelRadixSortEntries(
+      const auto* sorted = SortEntriesByDescendingScore(
           score, num_data, &buffers,
           [label, weights](uint64_t key, data_size_t i) {
             return WeightedRankEntry{key, weights[i], EncodeBinaryLabelFlags(label[i])};
-          });
+          },
+          team);
       if (sorted != nullptr) {
         Accumulator acc;
         double cur_pos = 0.0f;

@@ -22,7 +22,7 @@ def _eval_metric_from_scores(scores, labels, metric, weights=None, num_threads=4
 
 
 @pytest.mark.parametrize("metric", ["auc", "average_precision"])
-@pytest.mark.parametrize("n", [1, 2, 10, 4095, 4096, 4097, 20000])
+@pytest.mark.parametrize("n", [1, 2, 10, 4095, 4096, 4097, 8191, 8192, 8193, 20000])
 @pytest.mark.parametrize("weighted", [False, True])
 def test_binary_ranking_metrics_boundary_and_thread_bit_identity(metric, n, weighted):
     rng = np.random.default_rng(1000 + n)
