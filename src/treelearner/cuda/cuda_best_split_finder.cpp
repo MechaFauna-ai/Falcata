@@ -566,6 +566,9 @@ void CUDABestSplitFinder::ResetTrainingData(
   cuda_is_feature_used_bytree_.Clear();
   cuda_best_split_info_.Clear();
   InitCUDAFeatureMetaInfo();
+  if (vec_num_targets_ > 1) {
+    InitVectorMode(vec_num_targets_);
+  }
 }
 
 void CUDABestSplitFinder::ResetConfig(const Config* config, const hist_t* cuda_hist) {
@@ -612,11 +615,16 @@ void CUDABestSplitFinder::ResetConfig(const Config* config, const hist_t* cuda_h
   cuda_cat_threshold_real_leaf_.Resize(total_cat_threshold_size);
   AllocateCatVectors(cuda_leaf_best_split_info_.RawData(), cuda_cat_threshold_leaf_.RawData(), cuda_cat_threshold_real_leaf_.RawData(), cuda_best_leaf_split_info_buffer_size);
 
-  cuda_best_leaf_split_info_buffer_size = 2 * static_cast<size_t>(num_tasks_);
-  total_cat_threshold_size = max_num_categories_in_split_ * cuda_best_leaf_split_info_buffer_size;
+  const size_t task_split_info_buffer_size = cuda_best_split_info_.Size();
+  total_cat_threshold_size = max_num_categories_in_split_ * task_split_info_buffer_size;
   cuda_cat_threshold_feature_.Resize(total_cat_threshold_size);
   cuda_cat_threshold_real_feature_.Resize(total_cat_threshold_size);
-  AllocateCatVectors(cuda_best_split_info_.RawData(), cuda_cat_threshold_feature_.RawData(), cuda_cat_threshold_real_feature_.RawData(), cuda_best_leaf_split_info_buffer_size);
+  AllocateCatVectors(cuda_best_split_info_.RawData(), cuda_cat_threshold_feature_.RawData(), cuda_cat_threshold_real_feature_.RawData(), task_split_info_buffer_size);
+  if (vec_num_targets_ > 1) {
+    // AllocateCatVectors zeroes vec_payload and num_vec_targets on every slot, and
+    // num_leaves_ (hence cuda_leaf_best_split_info_.Size()) may have changed.
+    InitVectorMode(vec_num_targets_);
+  }
 
   // A reset can turn on a consumer of the per-task RNG state that Init left
   // unallocated; the kernels dereference the pointer unconditionally once one
