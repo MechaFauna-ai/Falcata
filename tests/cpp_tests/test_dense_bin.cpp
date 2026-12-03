@@ -402,7 +402,9 @@ TEST(DenseBin, ConstructHistogramConstHessianMatchesScalarReferenceBitIdenticall
             bin->ConstructHistogramDoubleCount(indices.data(), start, n, grads.data(), got.data());
 #if (defined(__SSE2__) || (defined(_M_X64) && !defined(_M_ARM64EC)) || \
      (defined(_M_IX86_FP) && _M_IX86_FP >= 2)) && !defined(SCORE_T_USE_DOUBLE)
-        ASSERT_TRUE(idx_dbl);
+        // 4-bit bins (num_bin <= 16) decline the indexed fast path and keep
+        // the scalar int-count loop (faster on hybrid-CPU E-cores).
+        ASSERT_EQ(idx_dbl, num_bin > 16);
 #endif
         if (idx_dbl) {
           for (data_size_t i = start; i < n; ++i) {

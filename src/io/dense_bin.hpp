@@ -172,8 +172,7 @@ class DenseBin : public Bin {
 
   static inline VAL_T ReadBinPtr(const VAL_T* data_ptr, data_size_t idx) {
     if (IS_4BIT) {
-      const uint8_t byte = static_cast<uint8_t>(data_ptr[idx >> 1]);
-      return static_cast<VAL_T>((idx & 1) ? (byte >> 4) : (byte & 0xf));
+      return (data_ptr[idx >> 1] >> ((idx & 1) << 2)) & 0xf;
     } else {
       return data_ptr[idx];
     }
@@ -195,7 +194,8 @@ class DenseBin : public Bin {
     hist_cnt_t* cnt = reinterpret_cast<hist_cnt_t*>(out + 1);
 
 #if FALCATA_DB_USE_SSE2
-    if constexpr (std::is_same<hist_t, double>::value) {
+    if constexpr (std::is_same<hist_t, double>::value &&
+                  (USE_HESSIAN || DOUBLE_COUNT)) {
       const __m128d one = _mm_set1_pd(1.0);
       auto acc4 = [=](const data_size_t base_i,
                       const uint32_t ti0, const uint32_t ti1,
@@ -214,7 +214,7 @@ class DenseBin : public Bin {
           _mm_storeu_pd(hist_out + ti1, _mm_add_pd(_mm_loadu_pd(hist_out + ti1), gh1));
           _mm_storeu_pd(hist_out + ti2, _mm_add_pd(_mm_loadu_pd(hist_out + ti2), gh2));
           _mm_storeu_pd(hist_out + ti3, _mm_add_pd(_mm_loadu_pd(hist_out + ti3), gh3));
-        } else if constexpr (DOUBLE_COUNT) {
+        } else {
           hist_t* FALCATA_DB_RESTRICT hist_out = out_ptr;
           const __m128 g4 = _mm_loadu_ps(grad_ptr + base_i);
           const __m128d g01 = _mm_cvtps_pd(g4);
@@ -227,18 +227,6 @@ class DenseBin : public Bin {
           _mm_storeu_pd(hist_out + ti1, _mm_add_pd(_mm_loadu_pd(hist_out + ti1), gc1));
           _mm_storeu_pd(hist_out + ti2, _mm_add_pd(_mm_loadu_pd(hist_out + ti2), gc2));
           _mm_storeu_pd(hist_out + ti3, _mm_add_pd(_mm_loadu_pd(hist_out + ti3), gc3));
-        } else {
-          const __m128 g4 = _mm_loadu_ps(grad_ptr + base_i);
-          const __m128d g01 = _mm_cvtps_pd(g4);
-          const __m128d g23 = _mm_cvtps_pd(_mm_movehl_ps(g4, g4));
-          out_ptr[ti0] += _mm_cvtsd_f64(g01);
-          ++cnt[ti0];
-          out_ptr[ti1] += _mm_cvtsd_f64(_mm_unpackhi_pd(g01, g01));
-          ++cnt[ti1];
-          out_ptr[ti2] += _mm_cvtsd_f64(g23);
-          ++cnt[ti2];
-          out_ptr[ti3] += _mm_cvtsd_f64(_mm_unpackhi_pd(g23, g23));
-          ++cnt[ti3];
         }
       };
       auto acc1 = [=](const data_size_t cur_i, const uint32_t ti) {
@@ -246,12 +234,9 @@ class DenseBin : public Bin {
           const __m128d gh = _mm_set_pd(static_cast<double>(hess_ptr[cur_i]),
                                         static_cast<double>(grad_ptr[cur_i]));
           _mm_storeu_pd(out_ptr + ti, _mm_add_pd(_mm_loadu_pd(out_ptr + ti), gh));
-        } else if constexpr (DOUBLE_COUNT) {
+        } else {
           const __m128d gc = _mm_set_pd(1.0, static_cast<double>(grad_ptr[cur_i]));
           _mm_storeu_pd(out_ptr + ti, _mm_add_pd(_mm_loadu_pd(out_ptr + ti), gc));
-        } else {
-          out_ptr[ti] += grad_ptr[cur_i];
-          ++cnt[ti];
         }
       };
       if constexpr (IS_4BIT && !USE_INDICES) {
@@ -396,7 +381,11 @@ class DenseBin : public Bin {
                                      const score_t* ordered_gradients,
                                      hist_t* out) const override {
 #if FALCATA_DB_USE_SSE2
-    if constexpr (std::is_same<hist_t, double>::value) {
+    // Not for 4-bit bins: with at most 16 bins, consecutive gathered rows often
+    // hit the same bin, and the 128-bit read-modify-write chain through the
+    // histogram is ~25% slower than the scalar int-count loop on the E-cores of
+    // a hybrid CPU (Core Ultra 9 285K). Returning false keeps master's path.
+    if constexpr (std::is_same<hist_t, double>::value && !IS_4BIT) {
       ConstructHistogramInner<true, true, false, true>(
           data_indices, start, end, ordered_gradients, nullptr, out);
       return true;
