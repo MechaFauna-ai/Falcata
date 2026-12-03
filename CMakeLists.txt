@@ -53,7 +53,10 @@ if(__BUILD_FOR_R)
 else()
   set(FLC_USE_PCH_DEFAULT ON)
 endif()
-option(USE_PCH "Use precompiled headers for C++ targets" ${FLC_USE_PCH_DEFAULT})
+option(USE_PCH "Use precompiled headers for C++ test targets" ${FLC_USE_PCH_DEFAULT})
+# Off by default: the PCH is force-included by absolute build-dir path, so sccache
+# cannot share library objects across build directories or worktrees when it is on.
+option(USE_PCH_LIB "Also use precompiled headers for the library objects (falcata_objs)" OFF)
 
 # If using Visual Studio generators, always target v10.x of the Windows SDK.
 # Doing this avoids lookups that could fall back to very old versions, e.g. by finding
@@ -1237,32 +1240,34 @@ function(falcata_enable_cxx_pch target)
   target_precompile_headers(${target} PRIVATE ${ARGN})
 endfunction()
 
-falcata_enable_cxx_pch(
-  falcata_objs
-  <algorithm>
-  <cmath>
-  <cstdint>
-  <cstring>
-  <limits>
-  <memory>
-  <string>
-  <unordered_map>
-  <unordered_set>
-  <utility>
-  <vector>
-  <Falcata/meta.h>
-  <Falcata/utils/log.h>
-  <Falcata/utils/openmp_wrapper.h>
-  <Falcata/utils/common.h>
-  <Falcata/utils/threading.h>
-  <Falcata/utils/file_io.h>
-  <Falcata/utils/random.h>
-  <Falcata/config.h>
-  <Falcata/bin.h>
-)
+if(USE_PCH_LIB)
+  falcata_enable_cxx_pch(
+    falcata_objs
+    <algorithm>
+    <cmath>
+    <cstdint>
+    <cstring>
+    <limits>
+    <memory>
+    <string>
+    <unordered_map>
+    <unordered_set>
+    <utility>
+    <vector>
+    <Falcata/meta.h>
+    <Falcata/utils/log.h>
+    <Falcata/utils/openmp_wrapper.h>
+    <Falcata/utils/common.h>
+    <Falcata/utils/threading.h>
+    <Falcata/utils/file_io.h>
+    <Falcata/utils/random.h>
+    <Falcata/config.h>
+    <Falcata/bin.h>
+  )
+endif()
 # bin.cpp dominates the parallel CPU critical path (~19s of template instantiation);
 # skipping PCH lets it start at t=0 in parallel with cmake_pch.hxx.gch.
-if(USE_PCH AND NOT __BUILD_FOR_R)
+if(USE_PCH_LIB AND USE_PCH AND NOT __BUILD_FOR_R)
   set_source_files_properties(src/io/bin.cpp PROPERTIES SKIP_PRECOMPILE_HEADERS ON)
 endif()
 
