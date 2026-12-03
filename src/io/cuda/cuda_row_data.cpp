@@ -391,9 +391,9 @@ void CUDARowData::DivideCUDAFeatureGroups(const Dataset* train_data, TrainingSha
   }();
   int num_partitions = DivideCUDAFeatureGroupsWithCap(train_data, column_hist_offsets, max_num_bin_per_partition, column_cap);
   quant_hist_slots_ = shared_hist_size_;
-  // cuda_plan key dense_wide_hist: the quantized dense construct kernels can hold a 2x shared table (48 KB static
-  // at the single-precision budget, the portable static limit); 8-bit data (widest column > 16 bins: not 4-bit
-  // packable) that the standard table splits into several partitions is divided against the 2x table when that
+  // cuda_plan key dense_wide_hist: the quantized dense construct kernels can hold a 2x shared table (48 KB default
+  // dynamic limit at the single-precision budget, requiring no opt-in attribute); 8-bit data (widest column > 16 bins:
+  // not 4-bit packable) that the standard table splits into several partitions is divided against the 2x table when that
   // gives fewer partitions, of at most 504 columns (one column per construct thread). Dense row data only (the
   // sparse kernels keep their table); quantized training only (the non-quantized kernels' tables are not widened).
   if (FalcataPlan::Get().dense_wide_hist && FalcataPlan::Get().quant_training && !is_sparse_ &&

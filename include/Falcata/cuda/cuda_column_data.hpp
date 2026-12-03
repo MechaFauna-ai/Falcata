@@ -16,6 +16,7 @@
 #include <atomic>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <vector>
 
 #include <Falcata/cuda/cuda_lazy_vector.hpp>
@@ -121,9 +122,37 @@ class CUDAColumnData {
 
   uint8_t* const* cuda_data_by_column() const { return cuda_data_by_column_.RawData(); }
 
-  /*! \brief Device scratch for the out-of-bag score pass's per-node table (cuda_plan key oob_node_table): grown
-   *  on demand, rewritten by every pass (the pass synchronizes before returning), never read across passes. */
-  CUDAVector<uint8_t>* score_node_scratch() const { return &score_node_scratch_; }
+  /*! \brief Persistent 4-slot pinned-host staging ring + reusable device scratch for
+   *  CUDATree::LaunchAddPredictionToScoreKernel (cuda_plan key oob_node_table): eliminates
+   *  steady-state per-tree cudaMalloc/cudaFree, pageable H2D copies, and host waits across
+   *  numerical, categorical, and vector-leaf validation/OOB scoring (the 4 pinned host slots let
+   *  back-to-back async scoring passes queue onto stream 0 without waiting for earlier H2D DMAs).
+   *  Lazily allocated and geometrically grown on demand, and cleanly released in ~CUDAColumnData(). */
+  struct ScoreNodeStaging {
+    static constexpr int kNumSlots = 4;
+
+    ScoreNodeStaging() = default;
+    ScoreNodeStaging(const ScoreNodeStaging&) = delete;
+    ScoreNodeStaging& operator=(const ScoreNodeStaging&) = delete;
+    ~ScoreNodeStaging() { Release(); }
+
+    uint8_t* AcquireHostSlot(size_t bytes, int gpu_device_id, int* out_slot, bool* out_pinned);
+    uint8_t* UploadSlotToDevice(int slot_idx, size_t bytes, bool pinned);
+    void Release();
+
+    uint8_t* host_slots[kNumSlots] = {nullptr, nullptr, nullptr, nullptr};
+    size_t host_caps[kNumSlots] = {0, 0, 0, 0};
+    bool host_pinned[kNumSlots] = {false, false, false, false};
+    cudaEvent_t events[kNumSlots] = {nullptr, nullptr, nullptr, nullptr};
+    bool event_pending[kNumSlots] = {false, false, false, false};
+    int next_slot = 0;
+    CUDAVector<uint8_t> device_scratch;
+    std::mutex mutex;
+    int device_id = -1;
+    bool any_allocated = false;
+  };
+
+  ScoreNodeStaging* score_node_staging() const { return &score_node_staging_; }
 
   uint32_t feature_min_bin(const int feature_index) const { return feature_min_bin_[feature_index]; }
 
@@ -384,7 +413,7 @@ class CUDAColumnData {
   CUDAVector<uint8_t> cuda_packed_column_bit_type_;
   uint64_t packed_view_device_generation_ = 0;
 
-  mutable CUDAVector<uint8_t> score_node_scratch_;
+  mutable ScoreNodeStaging score_node_staging_;
   CUDAVector<uint8_t> cuda_column_bit_type_;
   CUDAVector<uint32_t> cuda_feature_min_bin_;
   CUDAVector<uint32_t> cuda_feature_max_bin_;

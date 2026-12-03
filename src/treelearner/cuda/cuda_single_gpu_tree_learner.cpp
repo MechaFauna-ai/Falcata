@@ -7897,14 +7897,17 @@ void CUDASingleGPUTreeLearner::ResetConfig(const Config* config) {
       cuda_leaf_hessian_stat_buffer_.Resize(config_->num_leaves);
     }
   }
-  cuda_histogram_constructor_->ResetConfig(config);
-  cuda_best_split_finder_->ResetConfig(config, cuda_histogram_constructor_->cuda_hist());
   // per-node feature selection was decided once in Init: a reset that adds or removes interaction constraints or
   // changes feature_fraction_bynode was ignored (the CPU learner's ColSampler takes it, #522)
   select_features_by_node_ = !config_->interaction_constraints_vector.empty() || config_->feature_fraction_bynode < 1.0;
   bynode_keyed_ = FalcataPlan::Get().level_bynode_masks && config_->feature_fraction_bynode < 1.0 &&
     config_->interaction_constraints_vector.empty();
   bynode_level_masks_ = bynode_keyed_ && vec_num_targets_ <= 1;
+  if (vec_num_targets_ > 1) {
+    CheckVectorLeafSupported();
+  }
+  cuda_histogram_constructor_->ResetConfig(config);
+  cuda_best_split_finder_->ResetConfig(config, cuda_histogram_constructor_->cuda_hist());
   cuda_best_split_finder_->SetSelectFeaturesByNode(select_features_by_node_);
   cuda_best_split_finder_->EnableLevelNodeMasks(bynode_level_masks_);
   cuda_data_partition_->ResetConfig(config, cuda_histogram_constructor_->cuda_hist_pointer());
@@ -8007,8 +8010,8 @@ void CUDASingleGPUTreeLearner::RenewTreeOutput(Tree* tree, const ObjectiveFuncti
           cuda_tree->SetLeafOutput(i, outputs[i] / n_nozeroworker_perleaf[i]);
         }
       }
+      cuda_tree->SyncLeafOutputFromHostToCUDA();
     }
-    cuda_tree->SyncLeafOutputFromHostToCUDA();
   }
 }
 
@@ -8655,7 +8658,7 @@ void CUDASingleGPUTreeLearner::CalculateLinearCUDA(
   LaunchCalcLinearGramKernel(host_num_feat, feat_offset, feat_col_flat, gradients, hessians,
                              &h_gram, &gram_offset, &h_nonzero);
 
-  // ---- per-leaf solve (host Eigen, matching CPU exactly) + store into tree ----
+  // ---- per-leaf solve (shared host LinearLeafSolver, matching CPU exactly) + store into tree ----
   // a leaf model is fitted on the leaf's complete rows; with a NaN in a split feature, a leaf without linear
   // features (only categorical ones on its path) counts none and keeps the constant (CPU CalculateLinear<true>)
   const bool has_nan = LinearSplitsContainNan(tree);

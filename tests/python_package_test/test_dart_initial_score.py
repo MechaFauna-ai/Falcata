@@ -34,8 +34,6 @@ def test_dart_initial_score(tmp_path):
             "-fno-sanitize-recover=all",
             f"-I{root}",
             f"-I{root / 'include'}",
-            f"-I{root / 'external_libs/fast_double_parser/include'}",
-            f"-I{root / 'external_libs/fmt/include'}",
             str(root / "tests/train_regression/dart_initial_score.cpp"),
             str(library),
             f"-Wl,-rpath,{library.parent}",

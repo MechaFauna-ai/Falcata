@@ -1206,8 +1206,8 @@ class CUDAHistogramConstructor {
     const data_size_t max_num_data_in_smaller_leaf,
     const data_size_t* level_smaller_num_data);
 
-  /*! \brief Quantized batched level construct (independent of HIST_TYPE and USE_GH2). */
-  template <size_t SHARED_HIST_SIZE, typename BIN_TYPE>
+  /*! \brief Quantized batched level construct (independent of HIST_TYPE, SHARED_HIST_SIZE, and USE_GH2). */
+  template <typename BIN_TYPE>
   void LaunchConstructHistogramBatchedQuantInner0(
     const CUDAHybridPairDescriptor* pair_descs,
     const int num_pairs,
