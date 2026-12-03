@@ -350,6 +350,11 @@ void FeatureHistogram::FindBestThresholdCategoricalInner(double sum_gradient,
       std::stable_sort(
           cat_sort_buf.begin(), cat_sort_buf.end(),
           [](const CatSortItem& a, const CatSortItem& b) {
+            const bool a_nan = std::isnan(a.ctr);
+            const bool b_nan = std::isnan(b.ctr);
+            if (a_nan || b_nan) {
+              return !a_nan && b_nan;
+            }
             return a.ctr < b.ctr;
           });
     }
