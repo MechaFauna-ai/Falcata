@@ -556,7 +556,30 @@ bool TryScoreDense(const Dataset* data,
                           default_bins[node], max_bins[node]);                \
     }                                                                         \
     score[(data_idx)] += static_cast<double>(leaf_value_[~node]);             \
-  }\
+  }
+
+#define PredictionFunVec(niter, fidx_in_iter, start_pos, decision_fun,        \
+                         iter_idx, data_idx, plane_stride)                    \
+  std::vector<std::unique_ptr<BinIterator>> iter((niter));                    \
+  for (int i = 0; i < (niter); ++i) {                                         \
+    iter[i].reset(data->FeatureIterator((fidx_in_iter)));                     \
+    iter[i]->Reset((start_pos));                                              \
+  }                                                                           \
+  const int dim = leaf_value_dim_;                                            \
+  for (data_size_t i = start; i < end; ++i) {                                 \
+    int node = 0;                                                             \
+    while (node >= 0) {                                                       \
+      node = decision_fun(iter[(iter_idx)]->Get((data_idx)), node,            \
+                          default_bins[node], max_bins[node]);                \
+    }                                                                         \
+    const int leaf = ~node;                                                   \
+    const double* vals = leaf_values_vec_.data() +                            \
+                         static_cast<size_t>(leaf) * static_cast<size_t>(dim);\
+    const data_size_t row = (data_idx);                                       \
+    for (int t = 0; t < dim; ++t) {                                           \
+      score[static_cast<size_t>(t) * (plane_stride) + row] += vals[t];        \
+    }                                                                         \
+  }
 
 
 #define PredictionFunLinear(niter, fidx_in_iter, start_pos, decision_fun,     \
@@ -600,6 +623,21 @@ void Tree::AddPredictionToScore(const Dataset* data, data_size_t num_data, doubl
     if (num_data <= 0) {
       return;
     }
+    if (leaf_value_dim_ > 1) {
+      const size_t plane_stride = data != nullptr ? static_cast<size_t>(data->num_data())
+                                                  : static_cast<size_t>(num_data);
+      for (int t = 0; t < leaf_value_dim_; ++t) {
+        const double val = LeafOutput(0, t);
+        if (val != 0.0) {
+          double* plane_score = score + static_cast<size_t>(t) * plane_stride;
+#pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static, 512) if (num_data >= 1024)
+          for (data_size_t i = 0; i < num_data; ++i) {
+            plane_score[i] += val;
+          }
+        }
+      }
+      return;
+    }
     if (leaf_value_[0] != 0.0f) {
       const double val = leaf_value_[0];
 #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static, 512) if (num_data >= 1024)
@@ -616,7 +654,7 @@ void Tree::AddPredictionToScore(const Dataset* data, data_size_t num_data, doubl
   if (num_data <= 0) {
     return;
   }
-  if (!is_linear_ &&
+  if (!is_linear_ && leaf_value_dim_ == 1 &&
       TryScoreDense(data, nullptr, num_data, score, num_leaves_,
                     split_feature_inner_, threshold_in_bin_, decision_type_,
                     left_child_, right_child_, leaf_value_,
@@ -663,6 +701,33 @@ void Tree::AddPredictionToScore(const Dataset* data, data_size_t num_data, doubl
         });
       }
     }
+  } else if (leaf_value_dim_ > 1) {
+    const size_t plane_stride = static_cast<size_t>(data->num_data());
+    if (num_cat_ > 0) {
+      if (data->num_features() > num_leaves_ - 1) {
+        Threading::For<data_size_t>(0, num_data, 512, [this, &data, score, &default_bins, &max_bins, plane_stride]
+        (int, data_size_t start, data_size_t end) {
+          PredictionFunVec(num_leaves_ - 1, split_feature_inner_[i], start, DecisionInner, node, i, plane_stride);
+        });
+      } else {
+        Threading::For<data_size_t>(0, num_data, 512, [this, &data, score, &default_bins, &max_bins, plane_stride]
+        (int, data_size_t start, data_size_t end) {
+          PredictionFunVec(data->num_features(), i, start, DecisionInner, split_feature_inner_[node], i, plane_stride);
+        });
+      }
+    } else {
+      if (data->num_features() > num_leaves_ - 1) {
+        Threading::For<data_size_t>(0, num_data, 512, [this, &data, score, &default_bins, &max_bins, plane_stride]
+        (int, data_size_t start, data_size_t end) {
+          PredictionFunVec(num_leaves_ - 1, split_feature_inner_[i], start, NumericalDecisionInner, node, i, plane_stride);
+        });
+      } else {
+        Threading::For<data_size_t>(0, num_data, 512, [this, &data, score, &default_bins, &max_bins, plane_stride]
+        (int, data_size_t start, data_size_t end) {
+          PredictionFunVec(data->num_features(), i, start, NumericalDecisionInner, split_feature_inner_[node], i, plane_stride);
+        });
+      }
+    }
   } else {
     if (num_cat_ > 0) {
       if (data->num_features() > num_leaves_ - 1) {
@@ -699,6 +764,21 @@ void Tree::AddPredictionToScore(const Dataset* data,
     if (num_data <= 0) {
       return;
     }
+    if (leaf_value_dim_ > 1) {
+      CHECK_NOTNULL(data);
+      const size_t plane_stride = static_cast<size_t>(data->num_data());
+      for (int t = 0; t < leaf_value_dim_; ++t) {
+        const double val = LeafOutput(0, t);
+        if (val != 0.0) {
+          double* plane_score = score + static_cast<size_t>(t) * plane_stride;
+#pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static, 512) if (num_data >= 1024)
+          for (data_size_t i = 0; i < num_data; ++i) {
+            plane_score[used_data_indices[i]] += val;
+          }
+        }
+      }
+      return;
+    }
     if (leaf_value_[0] != 0.0f) {
       const double val = leaf_value_[0];
 #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static, 512) if (num_data >= 1024)
@@ -715,7 +795,7 @@ void Tree::AddPredictionToScore(const Dataset* data,
   if (num_data <= 0) {
     return;
   }
-  if (!is_linear_ &&
+  if (!is_linear_ && leaf_value_dim_ == 1 &&
       TryScoreDense(data, used_data_indices, num_data, score, num_leaves_,
                     split_feature_inner_, threshold_in_bin_, decision_type_,
                     left_child_, right_child_, leaf_value_,
@@ -765,6 +845,33 @@ void Tree::AddPredictionToScore(const Dataset* data,
         });
       }
     }
+  } else if (leaf_value_dim_ > 1) {
+    const size_t plane_stride = static_cast<size_t>(data->num_data());
+    if (num_cat_ > 0) {
+      if (data->num_features() > num_leaves_ - 1) {
+        Threading::For<data_size_t>(0, num_data, 512, [this, &data, score, used_data_indices, &default_bins, &max_bins, plane_stride]
+        (int, data_size_t start, data_size_t end) {
+          PredictionFunVec(num_leaves_ - 1, split_feature_inner_[i], used_data_indices[start], DecisionInner, node, used_data_indices[i], plane_stride);
+        });
+      } else {
+        Threading::For<data_size_t>(0, num_data, 512, [this, &data, score, used_data_indices, &default_bins, &max_bins, plane_stride]
+        (int, data_size_t start, data_size_t end) {
+          PredictionFunVec(data->num_features(), i, used_data_indices[start], DecisionInner, split_feature_inner_[node], used_data_indices[i], plane_stride);
+        });
+      }
+    } else {
+      if (data->num_features() > num_leaves_ - 1) {
+        Threading::For<data_size_t>(0, num_data, 512, [this, &data, score, used_data_indices, &default_bins, &max_bins, plane_stride]
+        (int, data_size_t start, data_size_t end) {
+          PredictionFunVec(num_leaves_ - 1, split_feature_inner_[i], used_data_indices[start], NumericalDecisionInner, node, used_data_indices[i], plane_stride);
+        });
+      } else {
+        Threading::For<data_size_t>(0, num_data, 512, [this, &data, score, used_data_indices, &default_bins, &max_bins, plane_stride]
+        (int, data_size_t start, data_size_t end) {
+          PredictionFunVec(data->num_features(), i, used_data_indices[start], NumericalDecisionInner, split_feature_inner_[node], used_data_indices[i], plane_stride);
+        });
+      }
+    }
   } else {
     if (num_cat_ > 0) {
       if (data->num_features() > num_leaves_ - 1) {
@@ -795,6 +902,7 @@ void Tree::AddPredictionToScore(const Dataset* data,
 }
 
 #undef PredictionFun
+#undef PredictionFunVec
 #undef PredictionFunLinear
 
 double Tree::GetUpperBoundValue() const {

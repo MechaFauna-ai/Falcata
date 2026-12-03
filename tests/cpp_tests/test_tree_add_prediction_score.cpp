@@ -36,13 +36,24 @@ class RefTreeEvaluator : public Tree {
  public:
   using Tree::Tree;
 
+  void PromoteToVectorDim(int dim) {
+    leaf_value_dim_ = dim;
+    leaf_values_vec_.assign(static_cast<size_t>(num_leaves_) * static_cast<size_t>(dim), 0.0);
+  }
+
   void RefAddScore(const Dataset* data, const data_size_t* used_indices,
                    data_size_t num_data, double* score) const {
+    const int dim = leaf_value_dim();
+    const size_t plane_stride = static_cast<size_t>(data->num_data());
     if (num_leaves_ <= 1) {
-      if (leaf_value_[0] != 0.0) {
-        for (data_size_t i = 0; i < num_data; ++i) {
-          const data_size_t row = used_indices ? used_indices[i] : i;
-          score[row] += leaf_value_[0];
+      for (int t = 0; t < dim; ++t) {
+        const double val = LeafOutput(0, t);
+        if (val != 0.0) {
+          double* plane = score + static_cast<size_t>(t) * plane_stride;
+          for (data_size_t i = 0; i < num_data; ++i) {
+            const data_size_t row = used_indices ? used_indices[i] : i;
+            plane[row] += val;
+          }
         }
       }
       return;
@@ -67,7 +78,10 @@ class RefTreeEvaluator : public Tree {
       while (node >= 0) {
         node = DecisionInner(iters[node]->Get(row), node, default_bins[node], max_bins[node]);
       }
-      score[row] += leaf_value_[~node];
+      const int leaf = ~node;
+      for (int t = 0; t < dim; ++t) {
+        score[static_cast<size_t>(t) * plane_stride + row] += LeafOutput(leaf, t);
+      }
     }
   }
 };
@@ -376,4 +390,91 @@ TEST(SerialTreeLearnerScore, LoadBalancedAndSmallPartitionsBitIdentical) {
     learner.AddPredictionToScore(&tree, got.data());
     ASSERT_EQ(std::memcmp(got.data(), ref.data(), got.size() * sizeof(double)), 0);
   }
+}
+
+TEST(TreeDatasetScore, VectorLeafMultiPlaneFullAndIndexedBitIdentical) {
+  const data_size_t nrow = 1200;
+  const int ncol = 5;
+  const int dim = 3;
+  std::vector<double> mat(static_cast<size_t>(nrow) * ncol);
+  for (data_size_t r = 0; r < nrow; ++r) {
+    mat[static_cast<size_t>(r) * ncol + 0] = static_cast<double>(r % 8);  // categorical
+    mat[static_cast<size_t>(r) * ncol + 1] = static_cast<double>((r * 5) % 40) * 0.1;
+    mat[static_cast<size_t>(r) * ncol + 2] = static_cast<double>((r * 7) % 50) * 0.1;
+    mat[static_cast<size_t>(r) * ncol + 3] = static_cast<double>((r * 11) % 60) * 0.1;
+    mat[static_cast<size_t>(r) * ncol + 4] = static_cast<double>((r * 13) % 70) * 0.1;
+  }
+  DatasetHandle handle = CreateMatDataset(mat, nrow, ncol, "categorical_feature=0 min_data_in_bin=1");
+  ASSERT_NE(handle, nullptr);
+  const auto* data = reinterpret_cast<const Dataset*>(handle);
+
+  std::vector<data_size_t> subset;
+  for (data_size_t r = 1; r < nrow; r += 3) {
+    subset.push_back(r);
+  }
+
+  auto assign_vec_outputs = [&](RefTreeEvaluator* tree) {
+    tree->PromoteToVectorDim(dim);
+    for (int leaf = 0; leaf < tree->num_leaves(); ++leaf) {
+      for (int t = 0; t < dim; ++t) {
+        tree->SetLeafOutput(leaf, t, static_cast<double>((leaf + 1) * (t + 2)) * 0.125 * ((t % 2) ? -1.0 : 1.0));
+      }
+    }
+  };
+
+  // 1. Stump vector-leaf tree (1 leaf, full + indexed).
+  {
+    RefTreeEvaluator tree(2, false, false);
+    assign_vec_outputs(&tree);
+    VerifyTreeAgainstRef(tree, data, subset);
+  }
+
+  // 2. Numerical vector-leaf tree with num_features > num_leaves - 1 (3 leaves).
+  {
+    RefTreeEvaluator tree(4, false, false);
+    tree.Split(0, 1, 1, 10, 1.0, 0.0, 0.0, 100, 100, 100.0, 100.0, 1.0f, MissingType::None, true);
+    tree.Split(1, 2, 2, 15, 1.5, 0.0, 0.0, 50, 50, 50.0, 50.0, 1.0f, MissingType::None, false);
+    assign_vec_outputs(&tree);
+    VerifyTreeAgainstRef(tree, data, subset);
+  }
+
+  // 3. Numerical vector-leaf tree with num_features <= num_leaves - 1 (7 leaves).
+  {
+    RefTreeEvaluator tree(8, false, false);
+    for (int i = 0; i < 6; ++i) {
+      const int f = 1 + (i % 4);
+      tree.Split(i, f, f, static_cast<uint32_t>(5 + i * 3), 1.0, 0.0, 0.0, 20, 20, 20.0, 20.0, 1.0f,
+                 MissingType::None, (i % 2) == 0);
+    }
+    assign_vec_outputs(&tree);
+    VerifyTreeAgainstRef(tree, data, subset);
+  }
+
+  // 4. Categorical vector-leaf tree with num_features > num_leaves - 1 (3 leaves).
+  {
+    RefTreeEvaluator tree(4, false, false);
+    std::vector<uint32_t> cat_bits = {0x00000015u};
+    tree.SplitCategorical(0, 0, 0, cat_bits.data(), 1, cat_bits.data(), 1, 0.0, 0.0, 100, 100, 100.0, 100.0, 1.0f,
+                          MissingType::None);
+    tree.Split(1, 2, 2, 12, 1.2, 0.0, 0.0, 50, 50, 50.0, 50.0, 1.0f, MissingType::None, true);
+    assign_vec_outputs(&tree);
+    VerifyTreeAgainstRef(tree, data, subset);
+  }
+
+  // 5. Categorical vector-leaf tree with num_features <= num_leaves - 1 (7 leaves).
+  {
+    RefTreeEvaluator tree(8, false, false);
+    std::vector<uint32_t> cat_bits = {0x00000015u};
+    tree.SplitCategorical(0, 0, 0, cat_bits.data(), 1, cat_bits.data(), 1, 0.0, 0.0, 100, 100, 100.0, 100.0, 1.0f,
+                          MissingType::None);
+    for (int i = 1; i < 6; ++i) {
+      const int f = 1 + (i % 4);
+      tree.Split(i, f, f, static_cast<uint32_t>(6 + i * 3), 1.0, 0.0, 0.0, 20, 20, 20.0, 20.0, 1.0f,
+                 MissingType::None, true);
+    }
+    assign_vec_outputs(&tree);
+    VerifyTreeAgainstRef(tree, data, subset);
+  }
+
+  ASSERT_EQ(FLC_DatasetFree(handle), 0);
 }
