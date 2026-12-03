@@ -19,7 +19,9 @@ key nonquant_deterministic, opt-in since 1.2; _with_det):
 * the trained model must round-trip through text and FALB serialization.
 """
 
+import hashlib
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -1085,3 +1087,441 @@ def test_vector_leaf_cuda_distinct_targets_exact_leaf_outputs(mode):
     _assert_same_leaf_partition(booster.predict(X, pred_leaf=True), swapped.predict(X, pred_leaf=True))
     tol = 1e-12 if mode != "fp64" else 1e-10
     np.testing.assert_allclose(swapped_preds, preds[:, perm_idx], rtol=tol, atol=tol)
+
+
+@_REQUIRES_CUDA
+@pytest.mark.parametrize("max_bin", [15, 31, 63, 127, 255])
+@pytest.mark.parametrize("mode", ["fp64", "quant_16bit", "quant_32bit"])
+def test_vector_leaf_cuda_max_bin_tiers_match_scalar(max_bin, mode):
+    """Exercise every warp PPL tier (<=32, <=64, <=128, <=256) in both
+    quantized and non-quantized vector split finders, verifying exact leaf
+    partition and output agreement across hybrid, classic, and scalar."""
+    rng = np.random.default_rng(20261210 + max_bin)
+    n_rows = 3000
+    n_feat = 10
+    num_targets = 8
+    X = rng.normal(size=(n_rows, n_feat))
+    y0 = (
+        2.0 * X[:, 0]
+        - 1.4 * X[:, 3]
+        + np.where(X[:, 5] > 0.2, 1.0, -1.0)
+        + 0.5 * X[:, 7] * X[:, 1]
+        + 0.05 * rng.normal(size=n_rows)
+    )
+    labels = np.column_stack([y0] * num_targets)
+
+    extra = {
+        "max_bin": max_bin,
+        "num_leaves": 15,
+        "max_depth": 4,
+        "min_data_in_leaf": 20,
+        "learning_rate": 0.1,
+        "lambda_l2": 1.0,
+    }
+    if mode == "quant_16bit":
+        extra.update(_QUANT_PARAMS)
+    elif mode == "quant_32bit":
+        extra.update(_QUANT_PARAMS_32BIT)
+
+    vec_hybrid = _train_vector(X, labels, num_boost_round=8, extra_params=dict(extra, cuda_plan="auto"))
+    vec_classic = _train_vector(X, labels, num_boost_round=8, extra_params=dict(extra, cuda_plan="auto,hybrid:off"))
+    scalar = _train_scalar(X, y0, num_boost_round=8, extra_params=dict(extra, cuda_plan="auto,hybrid:off"))
+
+    _assert_same_leaf_partition(vec_hybrid.predict(X, pred_leaf=True), vec_classic.predict(X, pred_leaf=True))
+    np.testing.assert_array_equal(vec_classic.predict(X, pred_leaf=True), scalar.predict(X, pred_leaf=True))
+    tol = 1e-12 if mode != "fp64" else 1e-9
+    np.testing.assert_allclose(vec_hybrid.predict(X), vec_classic.predict(X), rtol=tol, atol=tol)
+    scal_pred = scalar.predict(X, device="cpu")
+    vec_pred = vec_classic.predict(X, device="cpu")
+    for t in range(num_targets):
+        np.testing.assert_allclose(vec_pred[:, t], scal_pred, rtol=1e-9, atol=1e-9)
+
+
+@_REQUIRES_CUDA
+@pytest.mark.parametrize("max_bin", [15, 63, 255])
+@pytest.mark.parametrize("mode", ["fp64", "quant_16bit", "quant_32bit"])
+def test_vector_leaf_cuda_min_gain_to_split_and_zero_survivors(max_bin, mode):
+    """Verify FP32 min_gain_shift cutoff pruning (including the 0-survivor early
+    exit when min_gain_to_split exceeds every split gain) matches scalar
+    exactly for duplicated targets."""
+    rng = np.random.default_rng(20261211 + max_bin)
+    n_rows = 2500
+    n_feat = 8
+    num_targets = 4
+    X = rng.normal(size=(n_rows, n_feat))
+    y0 = 1.5 * X[:, 0] - 0.9 * X[:, 2] + 0.05 * rng.normal(size=n_rows)
+    labels = np.column_stack([y0] * num_targets)
+
+    for scalar_min_gain in (5.0, 1e9):
+        base_extra = {
+            "max_bin": max_bin,
+            "num_leaves": 15,
+            "max_depth": 4,
+            "min_data_in_leaf": 20,
+            "learning_rate": 0.1,
+            "lambda_l2": 2.0,
+        }
+        if mode == "quant_16bit":
+            base_extra.update(_QUANT_PARAMS)
+        elif mode == "quant_32bit":
+            base_extra.update(_QUANT_PARAMS_32BIT)
+
+        vec_extra = dict(base_extra, min_gain_to_split=scalar_min_gain * num_targets)
+        scal_extra = dict(base_extra, min_gain_to_split=scalar_min_gain)
+
+        vec_hybrid = _train_vector(X, labels, num_boost_round=6, extra_params=dict(vec_extra, cuda_plan="auto"))
+        vec_classic = _train_vector(
+            X, labels, num_boost_round=6, extra_params=dict(vec_extra, cuda_plan="auto,hybrid:off")
+        )
+        scalar = _train_scalar(X, y0, num_boost_round=6, extra_params=dict(scal_extra, cuda_plan="auto,hybrid:off"))
+
+        _assert_same_leaf_partition(vec_hybrid.predict(X, pred_leaf=True), vec_classic.predict(X, pred_leaf=True))
+        if scalar_min_gain >= 1e8:
+            assert all(t["num_leaves"] == 1 for t in vec_hybrid.dump_model()["tree_info"])
+            assert vec_hybrid.dump_model()["tree_info"] == vec_classic.dump_model()["tree_info"]
+            np.testing.assert_array_equal(vec_hybrid.predict(X), vec_classic.predict(X))
+        else:
+            np.testing.assert_array_equal(vec_classic.predict(X, pred_leaf=True), scalar.predict(X, pred_leaf=True))
+            scal_pred = scalar.predict(X, device="cpu")
+            for vec in (vec_hybrid, vec_classic):
+                vec_pred = vec.predict(X, device="cpu")
+                for t in range(num_targets):
+                    np.testing.assert_allclose(vec_pred[:, t], scal_pred, rtol=1e-9, atol=1e-9)
+
+
+@_REQUIRES_CUDA
+@pytest.mark.parametrize("max_bin", [31, 63, 255])
+@pytest.mark.parametrize("mode", ["fp64", "quant_16bit", "quant_32bit"])
+def test_vector_leaf_cuda_plateau_many_survivors_tie_breaking(max_bin, mode):
+    """Force >8 surviving bins with identical optimal gain (exact plateau across
+    many bins) so both the >8-survivor fallback and exact lower-bin tie-breaking
+    are exercised across narrow warp and wide block/warp paths."""
+    rng = np.random.default_rng(20261212 + max_bin)
+    n_rows = 2400
+    # Feature 0 has 60 distinct bins; labels depend only on whether x0 < -1 or > 1,
+    # creating a broad plateau of >16 tied thresholds in [-1, 1] that all survive
+    # FP32 pruning and must tie-break to the lowest scan position.
+    grid = np.linspace(-3.0, 3.0, 60)
+    x0 = rng.choice(grid, size=n_rows)
+    y0 = np.where(x0 < -1.0, -2.0, np.where(x0 > 1.0, 2.0, 0.0))
+    X = np.column_stack([x0, x0, rng.normal(size=(n_rows, 3))])
+    num_targets = 8
+    labels = np.column_stack([y0] * num_targets)
+
+    extra = {
+        "max_bin": max_bin,
+        "min_data_in_bin": 1,
+        "num_leaves": 15,
+        "max_depth": 4,
+        "min_data_in_leaf": 20,
+        "learning_rate": 0.1,
+        "lambda_l2": 0.0,
+    }
+    if mode == "quant_16bit":
+        extra.update(_QUANT_PARAMS)
+    elif mode == "quant_32bit":
+        extra.update(_QUANT_PARAMS_32BIT)
+
+    # First check exact hybrid == classic agreement even at min_gain_to_split=0.0
+    vec_h0 = _train_vector(X, labels, num_boost_round=4, extra_params=dict(extra, cuda_plan="auto"))
+    vec_c0 = _train_vector(X, labels, num_boost_round=4, extra_params=dict(extra, cuda_plan="auto,hybrid:off"))
+    _assert_same_leaf_partition(vec_h0.predict(X, pred_leaf=True), vec_c0.predict(X, pred_leaf=True))
+    tol = 1e-12 if mode != "fp64" else 1e-9
+    np.testing.assert_allclose(vec_h0.predict(X), vec_c0.predict(X), rtol=tol, atol=tol)
+
+    # With tiny min_gain_to_split to ignore 1e-15 zero-gain cancellation on pure
+    # constant sub-leaves, duplicated targets also match scalar tie-breaking exactly.
+    vec_hybrid = _train_vector(
+        X, labels, num_boost_round=6, extra_params=dict(extra, min_gain_to_split=1e-5 * num_targets, cuda_plan="auto")
+    )
+    vec_classic = _train_vector(
+        X,
+        labels,
+        num_boost_round=6,
+        extra_params=dict(extra, min_gain_to_split=1e-5 * num_targets, cuda_plan="auto,hybrid:off"),
+    )
+    scalar = _train_scalar(
+        X, y0, num_boost_round=6, extra_params=dict(extra, min_gain_to_split=1e-5, cuda_plan="auto,hybrid:off")
+    )
+
+    _assert_same_leaf_partition(vec_hybrid.predict(X, pred_leaf=True), vec_classic.predict(X, pred_leaf=True))
+    np.testing.assert_array_equal(vec_classic.predict(X, pred_leaf=True), scalar.predict(X, pred_leaf=True))
+    scal_pred = scalar.predict(X, device="cpu")
+    vec_pred = vec_classic.predict(X, device="cpu")
+    for t in range(num_targets):
+        np.testing.assert_allclose(vec_pred[:, t], scal_pred, rtol=1e-9, atol=1e-9)
+
+
+@_REQUIRES_CUDA
+@pytest.mark.parametrize("scale", [1e-12, 1e13])
+@pytest.mark.parametrize("max_bin", [15, 255])
+def test_vector_leaf_cuda_extreme_gradient_scales_fp32_guard(scale, max_bin):
+    """Exercise the certified FP32 range guard (values exceeding kVecBoundMaxGrad
+    or near underflow) and verify exact agreement with scalar FP64."""
+    rng = np.random.default_rng(20261213 + max_bin)
+    n_rows = 2000
+    n_feat = 6
+    X = rng.normal(size=(n_rows, n_feat))
+    y0 = (2.0 * X[:, 0] - 1.5 * X[:, 2] + np.where(X[:, 4] > 0.0, 1.0, -1.0)) * scale
+    labels = np.column_stack([y0, y0, y0, y0])
+
+    extra = {
+        "max_bin": max_bin,
+        "num_leaves": 15,
+        "max_depth": 4,
+        "min_data_in_leaf": 20,
+        "learning_rate": 0.1,
+        "lambda_l2": 1.0,
+    }
+    vec_hybrid = _train_vector(X, labels, num_boost_round=5, extra_params=dict(extra, cuda_plan="auto"))
+    vec_classic = _train_vector(X, labels, num_boost_round=5, extra_params=dict(extra, cuda_plan="auto,hybrid:off"))
+    scalar = _train_scalar(X, y0, num_boost_round=5, extra_params=dict(extra, cuda_plan="auto,hybrid:off"))
+
+    _assert_same_leaf_partition(vec_hybrid.predict(X, pred_leaf=True), vec_classic.predict(X, pred_leaf=True))
+    np.testing.assert_array_equal(vec_classic.predict(X, pred_leaf=True), scalar.predict(X, pred_leaf=True))
+    scal_pred = scalar.predict(X, device="cpu")
+    vec_pred = vec_classic.predict(X, device="cpu")
+    for t in range(4):
+        np.testing.assert_allclose(vec_pred[:, t], scal_pred, rtol=1e-9, atol=1e-9 * scale)
+
+
+@_REQUIRES_CUDA
+@pytest.mark.parametrize("max_bin", [15, 63, 255])
+@pytest.mark.parametrize("num_targets", [2, 8, 16])
+@pytest.mark.parametrize("mode", ["fp64", "quant_16bit", "quant_32bit"])
+def test_vector_leaf_cuda_missing_values_across_warp_tiers(max_bin, num_targets, mode):
+    """Exercise NaN (na_missing_head) and zero_as_missing (skip_default_bin)
+    across narrow warp and wide tiers for T in {2, 8, 16}."""
+    rng = np.random.default_rng(20261214 + max_bin + num_targets)
+    n_rows = 2400
+    n_feat = 8
+    X = rng.normal(size=(n_rows, n_feat))
+    X[:, :4][rng.random((n_rows, 4)) < 0.55] = 0.0
+    X[rng.random((n_rows, n_feat)) < 0.12] = np.nan
+    y0 = 1.6 * np.nan_to_num(X[:, 0], nan=-1.5) - 1.1 * np.nan_to_num(X[:, 4], nan=1.2) + 0.05 * rng.normal(size=n_rows)
+    labels = np.column_stack([y0] * num_targets)
+
+    for zero_as_missing in (False, True):
+        extra = {
+            "max_bin": max_bin,
+            "num_leaves": 15,
+            "max_depth": 4,
+            "min_data_in_leaf": 20,
+            "learning_rate": 0.1,
+            "lambda_l2": 0.5,
+            "zero_as_missing": zero_as_missing,
+        }
+        if mode == "quant_16bit":
+            extra.update(_QUANT_PARAMS)
+        elif mode == "quant_32bit":
+            extra.update(_QUANT_PARAMS_32BIT)
+
+        vec_hybrid = _train_vector(X, labels, num_boost_round=5, extra_params=dict(extra, cuda_plan="auto"))
+        vec_classic = _train_vector(X, labels, num_boost_round=5, extra_params=dict(extra, cuda_plan="auto,hybrid:off"))
+        scalar = _train_scalar(X, y0, num_boost_round=5, extra_params=dict(extra, cuda_plan="auto,hybrid:off"))
+
+        _assert_same_leaf_partition(vec_hybrid.predict(X, pred_leaf=True), vec_classic.predict(X, pred_leaf=True))
+        np.testing.assert_array_equal(vec_classic.predict(X, pred_leaf=True), scalar.predict(X, pred_leaf=True))
+        tol = 1e-12 if mode != "fp64" else 1e-9
+        np.testing.assert_allclose(vec_hybrid.predict(X), vec_classic.predict(X), rtol=tol, atol=tol)
+
+
+# ---- CUDA vector-leaf prediction bit-identity tests --------------------------
+
+
+def _repair_tree_sizes(model: str) -> str:
+    tree_start = model.index("Tree=0\n")
+    tree_end = model.index("end of trees\n", tree_start)
+    tree_payload = model[tree_start:tree_end]
+    starts = [match.start() for match in re.finditer(r"(?m)^Tree=\d+\n", tree_payload)]
+    boundaries = starts[1:] + [len(tree_payload)]
+    sizes = [boundary - start for start, boundary in zip(starts, boundaries, strict=True)]
+    return re.sub(
+        r"(?m)^tree_sizes=.*$",
+        "tree_sizes=" + " ".join(map(str, sizes)),
+        model,
+        count=1,
+    )
+
+
+def _widen_vector_model(model: str, src_dim: int, dst_dim: int) -> str:
+    """Widen a trained vector-leaf model from src_dim to dst_dim distinct targets."""
+    rng = np.random.default_rng(20261210 + dst_dim)
+    scales = rng.uniform(0.4, 1.8, size=dst_dim)
+    biases = rng.uniform(-0.1, 0.1, size=dst_dim)
+    output = []
+    for line in model.splitlines():
+        if line.startswith("num_class="):
+            output.append(f"num_class={dst_dim}")
+        elif line.startswith("objective="):
+            output.append(f"objective=multi_regression num_class:{dst_dim}")
+        elif line.startswith("leaf_value_dim="):
+            output.append(f"leaf_value_dim={dst_dim}")
+        elif line.startswith("leaf_value="):
+            vals = np.fromstring(line.removeprefix("leaf_value="), sep=" ", dtype=np.float64)
+            n_leaves = vals.size // src_dim
+            mat = vals.reshape(n_leaves, src_dim)
+            idx = np.arange(dst_dim) % src_dim
+            wide = mat[:, idx] * scales[None, :] + biases[None, :]
+            output.append("leaf_value=" + " ".join(repr(float(x)) for x in wide.ravel()))
+        else:
+            output.append(line)
+    return _repair_tree_sizes("\n".join(output) + "\n")
+
+
+def _assert_cuda_matches_cpu_exact(booster, X, **kwargs):
+    """Assert 100% bit-for-bit identical predictions (array_equal + SHA-256) between CUDA and CPU."""
+    cpu = np.ascontiguousarray(booster.predict(X, device="cpu", **kwargs))
+    for det in (False, True):
+        gpu = np.ascontiguousarray(booster.predict(X, device="cuda", deterministic=det, **kwargs))
+        assert gpu.shape == cpu.shape, (gpu.shape, cpu.shape)
+        assert gpu.dtype == cpu.dtype, (gpu.dtype, cpu.dtype)
+        np.testing.assert_array_equal(gpu, cpu)
+        assert hashlib.sha256(gpu.view(np.uint8)).hexdigest() == hashlib.sha256(cpu.view(np.uint8)).hexdigest()
+
+
+def _inject_special_values(X, rng):
+    """Inject NaN, -0.0, +0.0, +/-inf, and sub-kZeroThreshold values into rows."""
+    out = X.copy()
+    specials = [0.0, -0.0, 1e-36, -1e-36, 1e-35, 2e-35, np.inf, -np.inf, np.nan]
+    for i, val in enumerate(specials):
+        if i < len(out):
+            out[i, :] = val
+    if len(out) > len(specials):
+        mask = rng.random((len(out) - len(specials), out.shape[1])) < 0.08
+        out[len(specials) :][mask] = np.nan
+    return out
+
+
+@pytest.fixture(scope="module")
+def vec_predict_base_model():
+    if os.environ.get("TASK", "") != "cuda":
+        pytest.skip("requires CUDA-enabled Falcata build (set TASK=cuda)")
+    X_train, labels4 = _multi_target_labels(4, seed=20261212)
+    base_booster = _train_vector(X_train, labels4, num_boost_round=70, extra_params={"num_leaves": 31})
+    return base_booster.model_to_string(), X_train.shape[1]
+
+
+@_REQUIRES_CUDA
+@pytest.mark.parametrize("num_output", [2, 3, 4, 8, 12, 16, 32, 40, 64, 100, 130, 300])
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+def test_vector_leaf_cuda_predict_exact_parity_targets_and_batches(num_output, dtype, vec_predict_base_model):
+    """Bit-identical CUDA vs CPU prediction across target counts (Tile16, Tile8 PER_LANE=1/2/4/8/0,
+    and SmallBatch both <=256 and >256), float32/float64, C/F layouts, special values, and batch sizes."""
+    base_model_str, n_feat = vec_predict_base_model
+    rng = np.random.default_rng(20261211 + num_output)
+    if num_output == 4:
+        booster = lgb.Booster(model_str=base_model_str)
+    else:
+        booster = lgb.Booster(model_str=_widen_vector_model(base_model_str, 4, num_output))
+
+    # Exercise small batch (1, 7, 64 -> PredictVectorSmallBatchKernel) and large batch (5000 -> Tile16/Tile8)
+    X_big = _inject_special_values(rng.normal(size=(5000, n_feat)).astype(dtype), rng)
+    for n_rows in (1, 7, 64, 5000):
+        X_slice = np.ascontiguousarray(X_big[:n_rows])
+        _assert_cuda_matches_cpu_exact(booster, X_slice)
+
+    # Fortran-contiguous input (col_stride != 1)
+    _assert_cuda_matches_cpu_exact(booster, np.asfortranarray(X_big[:513]))
+
+
+@_REQUIRES_CUDA
+@pytest.mark.parametrize("missing_params", [{}, {"zero_as_missing": True}, {"use_missing": False}])
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+def test_vector_leaf_cuda_predict_exact_parity_missing_modes(missing_params, dtype):
+    """Verify fast_nan_missing=True (default) and fast_nan_missing=False (zero_as_missing / use_missing=False)
+    on NaN, -0.0, +0.0, +/-inf, and sub-threshold inputs."""
+    rng = np.random.default_rng(20261213)
+    X_train = rng.normal(size=(2000, 12))
+    X_train[rng.random(X_train.shape) < 0.15] = 0.0
+    X_train[rng.random(X_train.shape) < 0.10] = np.nan
+    y = np.column_stack(
+        [
+            1.5 * np.nan_to_num(X_train[:, 0]) - np.nan_to_num(X_train[:, 1]) + 0.05 * rng.normal(size=2000),
+            -0.8 * np.nan_to_num(X_train[:, 2]) + np.nan_to_num(X_train[:, 3]) + 0.05 * rng.normal(size=2000),
+        ]
+    )
+    booster = _train_vector(X_train, y, num_boost_round=40, extra_params=missing_params)
+    X_test = _inject_special_values(rng.normal(size=(600, 12)).astype(dtype), rng)
+    _assert_cuda_matches_cpu_exact(booster, X_test)
+    _assert_cuda_matches_cpu_exact(booster, X_test[:17])
+
+
+@_REQUIRES_CUDA
+@pytest.mark.parametrize("num_output", [4, 32, 64])
+def test_vector_leaf_cuda_predict_exact_parity_categorical(num_output):
+    """Verify bit-identical CUDA vs CPU predictions on categorical vector-leaf models."""
+    X_train, y0, y1, cat_indices = _make_cat_data(seed=20261214)
+    params = _base_params()
+    params.update(
+        {
+            "objective": "multi_regression",
+            "metric": "multi_rmse",
+            "num_class": 2,
+            "tree_mode": "vector_leaf",
+        }
+    )
+    base_booster = lgb.train(
+        params,
+        lgb.Dataset(X_train, label=np.column_stack((y0, y1)), categorical_feature=cat_indices),
+        num_boost_round=40,
+    )
+    booster = lgb.Booster(model_str=_widen_vector_model(base_booster.model_to_string(), 2, num_output))
+
+    rng = np.random.default_rng(20261215)
+    X_test = X_train[:600].copy()
+    X_test[rng.random(len(X_test)) < 0.05, cat_indices[0]] = np.nan
+    X_test[rng.random(len(X_test)) < 0.05, cat_indices[1]] = -3.0
+    for dtype in (np.float32, np.float64):
+        Xt = np.ascontiguousarray(X_test.astype(dtype))
+        _assert_cuda_matches_cpu_exact(booster, Xt)
+        _assert_cuda_matches_cpu_exact(booster, Xt[:33])
+
+
+@_REQUIRES_CUDA
+@pytest.mark.parametrize("num_output", [4, 32])
+def test_vector_leaf_cuda_predict_exact_parity_wide_unstaged(num_output):
+    """Wide features (2000 cols) exceed SMEM staging budget -> exercises unstaged GlobalRow path."""
+    rng = np.random.default_rng(20261216)
+    n_rows = 800
+    n_feat = 2000
+    X = rng.normal(size=(n_rows, n_feat)).astype(np.float32)
+    # Drive splits across high feature indices so num_split_features is near 2000
+    y0 = 2.0 * X[:, 0] - 1.5 * X[:, 1995] + X[:, 1999] + 0.05 * rng.normal(size=n_rows)
+    y1 = -1.2 * X[:, 500] + 1.8 * X[:, 1998] + 0.05 * rng.normal(size=n_rows)
+    base_booster = _train_vector(
+        X, np.column_stack((y0, y1)), num_boost_round=30, extra_params={"num_leaves": 15, "min_data_in_leaf": 10}
+    )
+    booster = lgb.Booster(model_str=_widen_vector_model(base_booster.model_to_string(), 2, num_output))
+
+    X_test = _inject_special_values(rng.normal(size=(600, n_feat)).astype(np.float32), rng)
+    _assert_cuda_matches_cpu_exact(booster, X_test)
+    _assert_cuda_matches_cpu_exact(booster, X_test[:19])
+    _assert_cuda_matches_cpu_exact(booster, np.ascontiguousarray(X_test[:600].astype(np.float64)))
+
+
+@_REQUIRES_CUDA
+def test_vector_leaf_cuda_predict_exact_parity_slicing_empty_and_shape_check():
+    """Verify start_iteration/num_iteration slicing, num_tree=0 (start_iteration past end),
+    single-leaf trees, and predict_disable_shape_check (num_col < num_feature and > num_feature)."""
+    rng = np.random.default_rng(20261217)
+    X_train, labels = _multi_target_labels(8, seed=20261218)
+    booster = _train_vector(X_train, labels, num_boost_round=80, extra_params={"num_leaves": 15})
+    X_test = _inject_special_values(rng.normal(size=(500, X_train.shape[1])).astype(np.float32), rng)
+
+    # Iteration slicing across wave boundaries (64, 128) and small counts
+    for start_it, num_it in [(0, 1), (0, 15), (0, 64), (10, 50), (75, 5), (80, 0), (100, 10)]:
+        _assert_cuda_matches_cpu_exact(booster, X_test, start_iteration=start_it, num_iteration=num_it)
+        _assert_cuda_matches_cpu_exact(booster, X_test[:17], start_iteration=start_it, num_iteration=num_it)
+
+    # predict_disable_shape_check: fewer and more columns than model features
+    _assert_cuda_matches_cpu_exact(booster, np.ascontiguousarray(X_test[:, :4]), predict_disable_shape_check=True)
+    X_extra = np.ascontiguousarray(np.hstack([X_test, np.ones((len(X_test), 5), dtype=np.float32)]))
+    _assert_cuda_matches_cpu_exact(booster, X_extra, predict_disable_shape_check=True)
+
+    # Single-leaf trees (tree_root < 0)
+    stump_booster = _train_vector(
+        X_train[:200], labels[:200], num_boost_round=5, extra_params={"min_data_in_leaf": 500}
+    )
+    _assert_cuda_matches_cpu_exact(stump_booster, X_test)
+    _assert_cuda_matches_cpu_exact(stump_booster, X_test[:11])

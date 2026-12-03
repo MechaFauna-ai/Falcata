@@ -389,9 +389,20 @@ class GBDT : public GBDTBase {
   void PredictDenseBatchInRange(const double* const* rows, int num_rows, double* output,
                                 bool is_raw_score, const PredictionEarlyStopInstance* early_stop,
                                 const PredictRange& range) const override;
+  void PredictLeafIndexBatchInRange(const double* const* rows, int num_rows, double* output,
+                                    const PredictRange& range) const override;
   bool NeedsZeroThresholdSanitize() const override {
     return EnsureFlatForest()->needs_zero_threshold_sanitize;
   }
+  bool SupportsDenseFloatPredict() const override {
+    return EnsureFlatForestF32()->all_trees_flat;
+  }
+  void PredictRawFloatInRange(const float* features, double* output,
+                              const PredictRange& range) const override;
+  void PredictFloatInRange(const float* features, double* output,
+                           const PredictRange& range) const override;
+  void PredictDenseBatchFloatInRange(const float* const* rows, int num_rows, double* output,
+                                     bool is_raw_score, const PredictRange& range) const override;
   TreeRangeView TreesInRange(const PredictRange& range) const override;
   TreeRangeView RangeShape(const PredictRange& range) const override;
   void ConvertRawToPrediction(double* output, const PredictRange& range) const override;
@@ -743,15 +754,20 @@ class GBDT : public GBDTBase {
   int max_feature_idx_;
   /*! \brief Parser config file content */
   std::string parser_config_str_ = "";
-  /*! \brief Invalidate compiled flat AoS prediction arena on any models_ or tree mutation. */
+  /*! \brief Invalidate compiled flat AoS prediction arenas on any models_ or tree mutation. */
   inline void InvalidateFlatForest() {
     ++models_gen_;
     flat_forest_gen_.store(0, std::memory_order_release);
     flat_forest_.reset();
+    flat_forest_f32_gen_.store(0, std::memory_order_release);
+    flat_forest_f32_.reset();
   }
 
   /*! \brief Lazily build and return the compiled flat AoS forest for CPU inference (thread-safe). */
   const FlatForest* EnsureFlatForest() const;
+
+  /*! \brief Lazily build and return the compiled native float32 flat forest for CPU inference (thread-safe). */
+  const FlatForestF32* EnsureFlatForestF32() const;
 
   /*! \brief Are the models initialized (passed RecomputeMaxDepth phase) */
   mutable std::atomic<bool> models_initialized_{false};
@@ -761,6 +777,9 @@ class GBDT : public GBDTBase {
   mutable std::unique_ptr<FlatForest> flat_forest_;
   uint64_t models_gen_ = 1;
   mutable std::atomic<uint64_t> flat_forest_gen_{0};
+  /*! \brief Compiled native float32 flat tree arena for zero-copy float32 CPU prediction */
+  mutable std::unique_ptr<FlatForestF32> flat_forest_f32_;
+  mutable std::atomic<uint64_t> flat_forest_f32_gen_{0};
 
 #ifdef USE_CUDA
   /*! \brief First order derivative of training data */

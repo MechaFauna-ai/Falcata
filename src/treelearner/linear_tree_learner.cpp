@@ -6,12 +6,89 @@
 #include "linear_tree_learner.h"
 
 #include <algorithm>
+#include <cstring>
 #include <memory>
 #include <vector>
 
 #include "linear_leaf_solver.h"
 
+#if defined(_MSC_VER)
+#define FALCATA_LINEAR_RESTRICT __restrict
+#elif defined(__GNUC__) || defined(__clang__)
+#define FALCATA_LINEAR_RESTRICT __restrict__
+#else
+#define FALCATA_LINEAR_RESTRICT
+#endif
+
 namespace Falcata {
+
+namespace {
+
+template <int NUM_FEAT, bool HAS_NAN>
+inline void AccumulateRowFixed(int i,
+                               const float* const* FALCATA_LINEAR_RESTRICT feat_ptrs,
+                               double g_d,
+                               double h_d,
+                               double* FALCATA_LINEAR_RESTRICT leaf_xtg,
+                               double* FALCATA_LINEAR_RESTRICT leaf_xthx,
+                               int* my_nonzero_leaf) {
+  double curr_row[NUM_FEAT + 1];
+  for (int f = 0; f < NUM_FEAT; ++f) {
+    const float val = feat_ptrs[f][i];
+    if constexpr (HAS_NAN) {
+      if (!std::isfinite(val)) {
+        return;
+      }
+    }
+    curr_row[f] = static_cast<double>(val);
+  }
+  if constexpr (HAS_NAN && NUM_FEAT > 0) {
+    *my_nonzero_leaf += 1;
+  }
+  curr_row[NUM_FEAT] = 1.0;
+  constexpr int kDim = NUM_FEAT + 1;
+  int j = 0;
+  for (int feat1 = 0; feat1 < kDim; ++feat1) {
+    const double f1_val = curr_row[feat1];
+    leaf_xtg[feat1] += f1_val * g_d;
+    const double f1_h = f1_val * h_d;
+    for (int feat2 = feat1; feat2 < kDim; ++feat2) {
+      leaf_xthx[j] += f1_h * curr_row[feat2];
+      ++j;
+    }
+  }
+}
+
+inline void AccumulateRowNormalEq(int dim,
+                                  double g_d,
+                                  double h_d,
+                                  const double* FALCATA_LINEAR_RESTRICT curr_row,
+                                  double* FALCATA_LINEAR_RESTRICT leaf_xtg,
+                                  double* FALCATA_LINEAR_RESTRICT leaf_xthx) {
+  for (int feat1 = 0; feat1 < dim; ++feat1) {
+    const double f1_val = curr_row[feat1];
+    leaf_xtg[feat1] += f1_val * g_d;
+    const double f1_h = f1_val * h_d;
+    const int rem = dim - feat1;
+    const double* const FALCATA_LINEAR_RESTRICT row_slice = curr_row + feat1;
+    for (int k = 0; k < rem; ++k) {
+      leaf_xthx[k] += f1_h * row_slice[k];
+    }
+    leaf_xthx += rem;
+  }
+}
+
+inline void AddDoubleArrays(double* FALCATA_LINEAR_RESTRICT dst,
+                            const double* FALCATA_LINEAR_RESTRICT src,
+                            size_t n) {
+  for (size_t j = 0; j < n; ++j) {
+    dst[j] += src[j];
+  }
+}
+
+}  // namespace
+
+#undef FALCATA_LINEAR_RESTRICT
 
 template <typename TREE_LEARNER_TYPE>
 void LinearTreeLearner<TREE_LEARNER_TYPE>::Init(const Dataset* train_data, bool is_constant_hessian) {
@@ -21,24 +98,21 @@ void LinearTreeLearner<TREE_LEARNER_TYPE>::Init(const Dataset* train_data, bool 
 
 template <typename TREE_LEARNER_TYPE>
 void LinearTreeLearner<TREE_LEARNER_TYPE>::ResetConfig(const Config* config) {
+  // Normal-equation workspaces grow lazily per tree/thread in CalculateLinear,
+  // so parameter resets (including num_leaves / num_threads changes) do not
+  // need to rescan raw data for non-finite values.
   TREE_LEARNER_TYPE::ResetConfig(config);
-  // The base reset resizes its leaf storage, but not the linear-fit workspaces.
-  // Keep existing capacity on shrink and leave parameter-only resets untouched.
-  if (config->num_leaves > static_cast<int>(XTHX_.size()) ||
-      OMP_NUM_THREADS() > static_cast<int>(XTHX_by_thread_.size())) {
-    InitLinear(this->train_data_, std::max(config->num_leaves, static_cast<int>(XTHX_.size())));
-  }
 }
 
 template <typename TREE_LEARNER_TYPE>
 void LinearTreeLearner<TREE_LEARNER_TYPE>::ResetTrainingData(const Dataset* train_data, bool is_constant_hessian) {
   TREE_LEARNER_TYPE::ResetTrainingData(train_data, is_constant_hessian);
   // Row counts and missing-value flags belong to the current raw dataset.
-  InitLinear(train_data, std::max(this->config_->num_leaves, static_cast<int>(XTHX_.size())));
+  InitLinear(train_data, this->config_->num_leaves);
 }
 
 template <typename TREE_LEARNER_TYPE>
-void LinearTreeLearner<TREE_LEARNER_TYPE>::InitLinear(const Dataset* train_data, const int max_leaves) {
+void LinearTreeLearner<TREE_LEARNER_TYPE>::InitLinear(const Dataset* train_data, const int /*max_leaves*/) {
   // the linear models are fit on the raw feature values, which a Dataset keeps only when it was constructed with
   // linear_tree=true; without them raw_index() below read an empty buffer (the Python package checks this through
   // FLC_DatasetUpdateParamChecking, the raw C API and the CLI did not)
@@ -46,8 +120,8 @@ void LinearTreeLearner<TREE_LEARNER_TYPE>::InitLinear(const Dataset* train_data,
     Log::Fatal("linear_tree=true needs a Dataset constructed with linear_tree=true (it keeps the raw feature "
                "values the linear models are fit on)");
   }
-  leaf_map_ = std::vector<int>(train_data->num_data(), -1);
-  contains_nan_ = std::vector<int8_t>(train_data->num_features(), 0);
+  leaf_map_.assign(train_data->num_data(), -1);
+  contains_nan_.assign(train_data->num_features(), 0);
   // identify features containing values a linear model cannot use: NaN, and +-inf (an input
   // beyond the float range, e.g. 1e300, is +-inf in the raw float copy). Such rows take the
   // leaf's constant, at fit and at score time, as NaN always did.
@@ -70,20 +144,6 @@ void LinearTreeLearner<TREE_LEARNER_TYPE>::InitLinear(const Dataset* train_data,
       any_nan_ = true;
       break;
     }
-  }
-  // Allocate matrix storage lazily from each leaf's actual feature count.
-  // Reserving num_leaves squared coefficients for every leaf and thread can
-  // otherwise dominate memory even when tree paths use only a few features.
-  XTHX_.assign(max_leaves, {});
-  XTg_.assign(max_leaves, {});
-  // Prediction can temporarily lower the process-wide thread count. Retain
-  // every previously allocated thread when refreshing data or leaf capacity.
-  const int max_threads = std::max(OMP_NUM_THREADS(), static_cast<int>(XTHX_by_thread_.size()));
-  XTHX_by_thread_.clear();
-  XTg_by_thread_.clear();
-  for (int i = 0; i < max_threads; ++i) {
-    XTHX_by_thread_.push_back(XTHX_);
-    XTg_by_thread_.push_back(XTg_);
   }
 }
 
@@ -202,17 +262,38 @@ Tree* LinearTreeLearner<TREE_LEARNER_TYPE>::FitByExistingTree(const Tree* old_tr
 
 template <typename TREE_LEARNER_TYPE>
 void LinearTreeLearner<TREE_LEARNER_TYPE>::GetLeafMap(Tree* tree) const {
-#pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static) if (this->num_data_ >= 65536)
-  for (data_size_t i = 0; i < this->num_data_; ++i) {
-    leaf_map_[i] = -1;
-  }
-  // map data to leaf number
-  const data_size_t* ind = this->data_partition_->indices();
-#pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(dynamic)
-  for (int i = 0; i < tree->num_leaves(); ++i) {
-    data_size_t idx = this->data_partition_->leaf_begin(i);
-    for (int j = 0; j < this->data_partition_->leaf_count(i); ++j) {
-      leaf_map_[ind[idx + j]] = i;
+  const int num_leaves = tree->num_leaves();
+  const data_size_t* const ind = this->data_partition_->indices();
+  int* const leaf_map_ptr = leaf_map_.data();
+  if (this->num_data_ >= 65536) {
+#pragma omp parallel num_threads(OMP_NUM_THREADS())
+    {
+#pragma omp for schedule(static)
+      for (data_size_t i = 0; i < this->num_data_; ++i) {
+        leaf_map_ptr[i] = -1;
+      }
+      // map data to leaf number
+#pragma omp for schedule(dynamic)
+      for (int i = 0; i < num_leaves; ++i) {
+        const data_size_t idx = this->data_partition_->leaf_begin(i);
+        const data_size_t cnt = this->data_partition_->leaf_count(i);
+        const data_size_t* const leaf_ind = ind + idx;
+        for (data_size_t j = 0; j < cnt; ++j) {
+          leaf_map_ptr[leaf_ind[j]] = i;
+        }
+      }
+    }
+  } else {
+    std::fill_n(leaf_map_ptr, this->num_data_, -1);
+    // map data to leaf number
+#pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(dynamic) if (num_leaves > 1 && OMP_NUM_THREADS() > 1)
+    for (int i = 0; i < num_leaves; ++i) {
+      const data_size_t idx = this->data_partition_->leaf_begin(i);
+      const data_size_t cnt = this->data_partition_->leaf_count(i);
+      const data_size_t* const leaf_ind = ind + idx;
+      for (data_size_t j = 0; j < cnt; ++j) {
+        leaf_map_ptr[leaf_ind[j]] = i;
+      }
     }
   }
 }
@@ -222,15 +303,8 @@ template<typename TREE_LEARNER_TYPE>
 template <bool HAS_NAN>
 void LinearTreeLearner<TREE_LEARNER_TYPE>::CalculateLinear(Tree* tree, bool is_refit, const score_t* gradients, const score_t* hessians, bool is_first_tree) const {
   tree->SetIsLinear(true);
-  int num_leaves = tree->num_leaves();
-  int num_threads = OMP_NUM_THREADS();
-  // the per-thread normal-equation buffers were sized for the thread count at InitLinear; a prediction on the same
-  // process (whose own num_threads sets the process-wide count) can raise it before the next iteration, and the
-  // loops below index the buffers by thread id (heap-buffer-overflow)
-  while (static_cast<int>(XTHX_by_thread_.size()) < num_threads) {
-    XTHX_by_thread_.push_back(XTHX_);
-    XTg_by_thread_.push_back(XTg_);
-  }
+  const int num_leaves = tree->num_leaves();
+  const int num_threads = OMP_NUM_THREADS();
   if (is_first_tree) {
     for (int leaf_num = 0; leaf_num < num_leaves; ++leaf_num) {
       tree->SetLeafConst(leaf_num, tree->LeafOutput(leaf_num));
@@ -248,15 +322,20 @@ void LinearTreeLearner<TREE_LEARNER_TYPE>::CalculateLinear(Tree* tree, bool is_r
   // g is the vector of gradients
   // the subscript _T denotes the transpose
 
-  // create array of pointers to raw data, and coefficient matrices, for each leaf
-  std::vector<std::vector<int>> leaf_features;
-  // for each leaf and each surviving feature, its position in the old leaf's feature list (used when is_refit)
-  std::vector<std::vector<int>> leaf_old_coeff_idx;
-  std::vector<int> leaf_num_features;
-  std::vector<std::vector<const float*>> raw_data_ptr;
+  // Build per-leaf feature lists, flat raw-data pointer table, and packed [XTg | XTHX] offsets,
+  // reusing vector capacity across trees to avoid per-tree heap reallocations.
+  leaf_features_.resize(num_leaves);
+  if (is_refit) {
+    leaf_old_coeff_idx_.resize(num_leaves);
+  }
+  leaf_meta_.resize(num_leaves);
+  flat_raw_data_ptrs_.clear();
+
+  std::vector<int> raw_features;
   size_t max_num_features = 0;
+  size_t total_leaf_doubles = 0;
+  size_t max_leaf_doubles = 0;
   for (int i = 0; i < num_leaves; ++i) {
-    std::vector<int> raw_features;
     if (is_refit) {
       raw_features = tree->LeafFeatures(i);
     } else {
@@ -265,152 +344,295 @@ void LinearTreeLearner<TREE_LEARNER_TYPE>::CalculateLinear(Tree* tree, bool is_r
     std::sort(raw_features.begin(), raw_features.end());
     auto new_end = std::unique(raw_features.begin(), raw_features.end());
     raw_features.erase(new_end, raw_features.end());
-    std::vector<int> numerical_features;
-    std::vector<int> old_coeff_idx;
-    std::vector<const float*> data_ptr;
+
+    auto& numerical_features = leaf_features_[i];
+    numerical_features.clear();
+    if (is_refit) {
+      leaf_old_coeff_idx_[i].clear();
+    }
     for (size_t j = 0; j < raw_features.size(); ++j) {
-      int feat = this->train_data_->InnerFeatureIndex(raw_features[j]);
+      const int feat = this->train_data_->InnerFeatureIndex(raw_features[j]);
       // feat may be -1 when a feature from the original model is absent from the refit dataset
       // (e.g. constant-valued feature filtered out during Dataset construction); skip it
       if (feat < 0) continue;
       auto bin_mapper = this->train_data_->FeatureBinMapper(feat);
       if (bin_mapper->bin_type() == BinType::NumericalBin) {
         numerical_features.push_back(feat);
-        old_coeff_idx.push_back(static_cast<int>(j));
-        data_ptr.push_back(this->train_data_->raw_index(feat));
+        if (is_refit) {
+          leaf_old_coeff_idx_[i].push_back(static_cast<int>(j));
+        }
+        flat_raw_data_ptrs_.push_back(this->train_data_->raw_index(feat));
       }
     }
-    leaf_features.push_back(numerical_features);
-    leaf_old_coeff_idx.push_back(old_coeff_idx);
-    raw_data_ptr.push_back(data_ptr);
-    leaf_num_features.push_back(static_cast<int>(numerical_features.size()));
-    if (numerical_features.size() > max_num_features) {
-      max_num_features = numerical_features.size();
+    const size_t num_feat = numerical_features.size();
+    leaf_meta_[i].num_feat = static_cast<int>(num_feat);
+    leaf_meta_[i].buf_offset = total_leaf_doubles;
+    const size_t dim = num_feat + 1;
+    const size_t leaf_doubles = dim + dim * (dim + 1) / 2;
+    total_leaf_doubles += leaf_doubles;
+    if (num_feat > max_num_features) {
+      max_num_features = num_feat;
+    }
+    if (leaf_doubles > max_leaf_doubles) {
+      max_leaf_doubles = leaf_doubles;
     }
   }
-  // clear the coefficient matrices
-#pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static)
-  for (int i = 0; i < num_threads; ++i) {
-    for (int leaf_num = 0; leaf_num < num_leaves; ++leaf_num) {
-      size_t num_feat = leaf_features[leaf_num].size();
-      XTHX_by_thread_[i][leaf_num].assign((num_feat + 1) * (num_feat + 2) / 2 + 8, 0.0);
-      XTg_by_thread_[i][leaf_num].assign(num_feat + 9, 0.0);
+  {
+    const float* const* const raw_base = flat_raw_data_ptrs_.data();
+    size_t ptr_offset = 0;
+    for (int i = 0; i < num_leaves; ++i) {
+      leaf_meta_[i].raw_ptrs = raw_base + ptr_offset;
+      ptr_offset += static_cast<size_t>(leaf_meta_[i].num_feat);
     }
   }
-#pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static)
-  for (int leaf_num = 0; leaf_num < num_leaves; ++leaf_num) {
-    size_t num_feat = leaf_features[leaf_num].size();
-    XTHX_[leaf_num].assign((num_feat + 1) * (num_feat + 2) / 2 + 8, 0.0);
-    XTg_[leaf_num].assign(num_feat + 9, 0.0);
-  }
-  std::vector<std::vector<int>> num_nonzero;
-  for (int i = 0; i < num_threads; ++i) {
-    if (HAS_NAN) {
-      num_nonzero.push_back(std::vector<int>(num_leaves, 0));
-    }
-  }
-  OMP_INIT_EX();
+
   // Each thread sums its rows into its own X^T H X and X^T g, and the per-thread sums are added
   // afterwards: the floating-point grouping follows the thread count. deterministic=true promises
   // the same model for any num_threads, so it sums all rows on one thread.
-  const bool parallel_rows = this->num_data_ > 1024 && !this->config_->deterministic;
-#pragma omp parallel num_threads(OMP_NUM_THREADS()) if (parallel_rows)
-  {
-    std::vector<float> curr_row(max_num_features + 1);
-    int tid = omp_get_thread_num();
-#pragma omp for schedule(static)
-    for (int i = 0; i < this->num_data_; ++i) {
-      OMP_LOOP_EX_BEGIN();
-      int leaf_num = leaf_map_[i];
-      if (leaf_num < 0) {
-        continue;
+  const bool parallel_rows = (this->num_data_ > 1024) && !this->config_->deterministic && (num_threads > 1);
+  const int alloc_threads = parallel_rows ? num_threads : 1;
+
+  // The per-thread normal-equation buffers were sized for the thread count at InitLinear; a
+  // prediction on the same process (whose own num_threads sets the process-wide count) can raise
+  // it before the next iteration. Grow lazily and retain capacity across trees.
+  if (static_cast<int>(normal_eq_by_thread_.size()) < alloc_threads) {
+    normal_eq_by_thread_.resize(alloc_threads);
+  }
+  thread_buf_ptrs_.resize(alloc_threads);
+  // Pad by 8 doubles (64 bytes) so adjacent thread allocations never share a cache line.
+  const size_t required_doubles = total_leaf_doubles + 8;
+  for (int t = 0; t < alloc_threads; ++t) {
+    if (normal_eq_by_thread_[t].size() < required_doubles) {
+      normal_eq_by_thread_[t].resize(required_doubles);
+    }
+    thread_buf_ptrs_[t] = normal_eq_by_thread_[t].data();
+  }
+  if constexpr (HAS_NAN) {
+    if (static_cast<int>(num_nonzero_by_thread_.size()) < alloc_threads) {
+      num_nonzero_by_thread_.resize(alloc_threads);
+    }
+    thread_nonzero_ptrs_.resize(alloc_threads);
+    const size_t required_ints = static_cast<size_t>(num_leaves) + 16;
+    for (int t = 0; t < alloc_threads; ++t) {
+      if (num_nonzero_by_thread_[t].size() < required_ints) {
+        num_nonzero_by_thread_[t].resize(required_ints);
       }
-      bool nan_found = false;
-      int num_feat = leaf_num_features[leaf_num];
+      thread_nonzero_ptrs_[t] = num_nonzero_by_thread_[t].data();
+    }
+  }
+
+  const int* const leaf_map_ptr = leaf_map_.data();
+  const LeafMeta* const leaf_meta_ptr = leaf_meta_.data();
+  double* const* const thread_bufs = thread_buf_ptrs_.data();
+  int* const* const thread_nonzeros = HAS_NAN ? thread_nonzero_ptrs_.data() : nullptr;
+
+  const double shrinkage = tree->shrinkage();
+  const double decay_rate = this->config_->refit_decay_rate;
+  const double linear_lambda = this->config_->linear_lambda;
+  const std::vector<int> empty_old_coeff_idx;
+
+  auto accumulate_row = [&](int i, double* my_buf, int* my_nonzero, double* curr_row) {
+    const int leaf_num = leaf_map_ptr[i];
+    if (leaf_num < 0) {
+      return;
+    }
+    const LeafMeta& meta = leaf_meta_ptr[leaf_num];
+    const int num_feat = meta.num_feat;
+    const float* const* const feat_ptrs = meta.raw_ptrs;
+    double* const leaf_xtg = my_buf + meta.buf_offset;
+    double* const leaf_xthx = leaf_xtg + num_feat + 1;
+    const double h_d = static_cast<double>(static_cast<float>(hessians[i]));
+    const double g_d = static_cast<double>(static_cast<float>(gradients[i]));
+    int* const nz_ptr = HAS_NAN ? (my_nonzero + leaf_num) : nullptr;
+    switch (num_feat) {
+      case 0: AccumulateRowFixed<0, HAS_NAN>(i, feat_ptrs, g_d, h_d, leaf_xtg, leaf_xthx, nz_ptr); return;
+      case 1: AccumulateRowFixed<1, HAS_NAN>(i, feat_ptrs, g_d, h_d, leaf_xtg, leaf_xthx, nz_ptr); return;
+      case 2: AccumulateRowFixed<2, HAS_NAN>(i, feat_ptrs, g_d, h_d, leaf_xtg, leaf_xthx, nz_ptr); return;
+      case 3: AccumulateRowFixed<3, HAS_NAN>(i, feat_ptrs, g_d, h_d, leaf_xtg, leaf_xthx, nz_ptr); return;
+      case 4: AccumulateRowFixed<4, HAS_NAN>(i, feat_ptrs, g_d, h_d, leaf_xtg, leaf_xthx, nz_ptr); return;
+      case 5: AccumulateRowFixed<5, HAS_NAN>(i, feat_ptrs, g_d, h_d, leaf_xtg, leaf_xthx, nz_ptr); return;
+      case 6: AccumulateRowFixed<6, HAS_NAN>(i, feat_ptrs, g_d, h_d, leaf_xtg, leaf_xthx, nz_ptr); return;
+      case 7: AccumulateRowFixed<7, HAS_NAN>(i, feat_ptrs, g_d, h_d, leaf_xtg, leaf_xthx, nz_ptr); return;
+      case 8: AccumulateRowFixed<8, HAS_NAN>(i, feat_ptrs, g_d, h_d, leaf_xtg, leaf_xthx, nz_ptr); return;
+      case 9: AccumulateRowFixed<9, HAS_NAN>(i, feat_ptrs, g_d, h_d, leaf_xtg, leaf_xthx, nz_ptr); return;
+      case 10: AccumulateRowFixed<10, HAS_NAN>(i, feat_ptrs, g_d, h_d, leaf_xtg, leaf_xthx, nz_ptr); return;
+      default: break;
+    }
+    if constexpr (HAS_NAN) {
       for (int feat = 0; feat < num_feat; ++feat) {
-        if (HAS_NAN) {
-          float val = raw_data_ptr[leaf_num][feat][i];
-          if (!std::isfinite(val)) {
-            nan_found = true;
-            break;
-          }
-          curr_row[feat] = val;
-        } else {
-          curr_row[feat] = raw_data_ptr[leaf_num][feat][i];
+        const float val = feat_ptrs[feat][i];
+        if (!std::isfinite(val)) {
+          return;
         }
+        curr_row[feat] = static_cast<double>(val);
       }
-      if (HAS_NAN) {
-        if (nan_found) {
-          continue;
-        }
-        // complete rows of a leaf with linear features; a leaf without any (only categorical
-        // features on its path) keeps a count of 0 and so the constant fallback below, as
-        // before complete rows were counted (and as LightGBM, which counts feature values)
-        if (num_feat > 0) {
-          num_nonzero[tid][leaf_num] += 1;
-        }
+      // complete rows of a leaf with linear features; a leaf without any (only categorical
+      // features on its path) keeps a count of 0 and so the constant fallback below, as
+      // before complete rows were counted (and as LightGBM, which counts feature values)
+      if (num_feat > 0) {
+        *nz_ptr += 1;
       }
-      curr_row[num_feat] = 1.0;
-      float h = static_cast<float>(hessians[i]);
-      float g = static_cast<float>(gradients[i]);
-      int j = 0;
-      for (int feat1 = 0; feat1 < num_feat + 1; ++feat1) {
-        double f1_val = static_cast<double>(curr_row[feat1]);
-        XTg_by_thread_[tid][leaf_num][feat1] += f1_val * g;
-        f1_val *= h;
-        for (int feat2 = feat1; feat2 < num_feat + 1; ++feat2) {
-          XTHX_by_thread_[tid][leaf_num][j] += f1_val * curr_row[feat2];
-          ++j;
-        }
-      }
-      OMP_LOOP_EX_END();
-    }
-  }
-  OMP_THROW_EX();
-  auto total_nonzero = std::vector<int>(tree->num_leaves());
-  // aggregate results from different threads
-  for (int tid = 0; tid < num_threads; ++tid) {
-#pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static)
-    for (int leaf_num = 0; leaf_num < num_leaves; ++leaf_num) {
-      size_t num_feat = leaf_features[leaf_num].size();
-      for (size_t j = 0; j < (num_feat + 1) * (num_feat + 2) / 2; ++j) {
-        XTHX_[leaf_num][j] += XTHX_by_thread_[tid][leaf_num][j];
-      }
-      for (size_t feat1 = 0; feat1 < num_feat + 1; ++feat1) {
-        XTg_[leaf_num][feat1] += XTg_by_thread_[tid][leaf_num][feat1];
-      }
-      if (HAS_NAN) {
-        total_nonzero[leaf_num] += num_nonzero[tid][leaf_num];
+    } else {
+      for (int feat = 0; feat < num_feat; ++feat) {
+        curr_row[feat] = static_cast<double>(feat_ptrs[feat][i]);
       }
     }
-  }
-  if (!HAS_NAN) {
-    for (int leaf_num = 0; leaf_num < num_leaves; ++leaf_num) {
-      total_nonzero[leaf_num] = this->data_partition_->leaf_count(leaf_num);
-    }
-  }
-  double shrinkage = tree->shrinkage();
-  double decay_rate = this->config_->refit_decay_rate;
-  // copy into eigen matrices and solve
-#pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static)
-  for (int leaf_num = 0; leaf_num < num_leaves; ++leaf_num) {
-    if (total_nonzero[leaf_num] < static_cast<int>(leaf_features[leaf_num].size()) + 1) {
+    curr_row[num_feat] = 1.0;
+    AccumulateRowNormalEq(num_feat + 1, g_d, h_d, curr_row, leaf_xtg, leaf_xthx);
+  };
+
+  auto solve_leaf = [&](int leaf_num, int total_nonzero, const double* leaf_xtg, const double* leaf_xthx) {
+    const int num_feat = leaf_meta_ptr[leaf_num].num_feat;
+    if (total_nonzero < num_feat + 1) {
       if (is_refit) {
-        double old_const = tree->LeafConst(leaf_num);
+        const double old_const = tree->LeafConst(leaf_num);
         tree->SetLeafConst(leaf_num, decay_rate * old_const + (1.0 - decay_rate) * tree->LeafOutput(leaf_num) * shrinkage);
-        tree->SetLeafCoeffs(leaf_num, std::vector<double>(leaf_features[leaf_num].size(), 0));
-        tree->SetLeafFeaturesInner(leaf_num, leaf_features[leaf_num]);
+        tree->SetLeafCoeffs(leaf_num, std::vector<double>(num_feat, 0.0));
+        tree->SetLeafFeaturesInner(leaf_num, leaf_features_[leaf_num]);
       } else {
         tree->SetLeafConst(leaf_num, tree->LeafOutput(leaf_num));
       }
-      continue;
+      return;
     }
     // Device-agnostic solve + store (shared with the CUDA tree learner).
-    const int num_feat = static_cast<int>(leaf_features[leaf_num].size());
     LinearLeafSolver::SolveAndStore(
-        tree, leaf_num, num_feat, XTHX_[leaf_num].data(), XTg_[leaf_num].data(),
-        leaf_features[leaf_num], this->train_data_, this->config_->linear_lambda,
-        is_refit, decay_rate, shrinkage, leaf_old_coeff_idx[leaf_num]);
+        tree, leaf_num, num_feat, leaf_xthx, leaf_xtg,
+        leaf_features_[leaf_num], this->train_data_, linear_lambda,
+        is_refit, decay_rate, shrinkage,
+        is_refit ? leaf_old_coeff_idx_[leaf_num] : empty_old_coeff_idx);
+  };
+
+  constexpr size_t kStackRowCap = 64;
+  constexpr size_t kStackAggCap = 512;
+
+  if (parallel_rows) {
+    const bool need_heap_row = (max_num_features + 1) > kStackRowCap;
+    const bool need_heap_agg = max_leaf_doubles > kStackAggCap;
+    if (need_heap_row) {
+      if (static_cast<int>(row_scratch_by_thread_.size()) < num_threads) {
+        row_scratch_by_thread_.resize(num_threads);
+      }
+      const size_t req = max_num_features + 9;
+      for (int t = 0; t < num_threads; ++t) {
+        if (row_scratch_by_thread_[t].size() < req) {
+          row_scratch_by_thread_[t].resize(req);
+        }
+      }
+    }
+    if (need_heap_agg) {
+      if (static_cast<int>(agg_scratch_by_thread_.size()) < num_threads) {
+        agg_scratch_by_thread_.resize(num_threads);
+      }
+      const size_t req = max_leaf_doubles + 8;
+      for (int t = 0; t < num_threads; ++t) {
+        if (agg_scratch_by_thread_[t].size() < req) {
+          agg_scratch_by_thread_[t].resize(req);
+        }
+      }
+    }
+
+    int actual_threads = 1;
+    OMP_INIT_EX();
+#pragma omp parallel num_threads(num_threads)
+    {
+      const int tid = omp_get_thread_num();
+      if (tid == 0) {
+#ifdef _OPENMP
+        actual_threads = omp_get_num_threads();
+#else
+        actual_threads = 1;
+#endif
+      }
+      double* const my_buf = thread_bufs[tid];
+      std::fill_n(my_buf, total_leaf_doubles, 0.0);
+      int* const my_nonzero = HAS_NAN ? thread_nonzeros[tid] : nullptr;
+      if constexpr (HAS_NAN) {
+        std::fill_n(my_nonzero, num_leaves, 0);
+      }
+
+      double stack_row[kStackRowCap];
+      double* const curr_row = need_heap_row ? row_scratch_by_thread_[tid].data() : stack_row;
+
+#pragma omp for schedule(static)
+      for (int i = 0; i < this->num_data_; ++i) {
+        accumulate_row(i, my_buf, my_nonzero, curr_row);
+      }
+      // Implicit barrier at end of #pragma omp for guarantees all per-thread
+      // normal-equation buffers and actual_threads are ready for reduction.
+
+      double stack_agg[kStackAggCap];
+      double* const agg_buf = need_heap_agg ? agg_scratch_by_thread_[tid].data() : stack_agg;
+
+      // Single-barrier loop-inverted thread reduction fused with per-leaf solve:
+      // exact tid = 0..actual_threads-1 summation order with L1-resident agg_buf.
+#pragma omp for schedule(static)
+      for (int leaf_num = 0; leaf_num < num_leaves; ++leaf_num) {
+        OMP_LOOP_EX_BEGIN();
+        int total_nonzero = 0;
+        if constexpr (HAS_NAN) {
+          for (int t = 0; t < actual_threads; ++t) {
+            total_nonzero += thread_nonzeros[t][leaf_num];
+          }
+        } else {
+          total_nonzero = this->data_partition_->leaf_count(leaf_num);
+        }
+        const LeafMeta& meta = leaf_meta_ptr[leaf_num];
+        const int num_feat = meta.num_feat;
+        if (total_nonzero < num_feat + 1) {
+          solve_leaf(leaf_num, total_nonzero, nullptr, nullptr);
+        } else {
+          const size_t offset = meta.buf_offset;
+          const size_t dim = static_cast<size_t>(num_feat) + 1;
+          const size_t leaf_doubles = dim + dim * (dim + 1) / 2;
+          if (actual_threads == 1) {
+            const double* const leaf_xtg = thread_bufs[0] + offset;
+            solve_leaf(leaf_num, total_nonzero, leaf_xtg, leaf_xtg + dim);
+          } else {
+            const double* const src0 = thread_bufs[0] + offset;
+            std::memcpy(agg_buf, src0, leaf_doubles * sizeof(double));
+            for (int t = 1; t < actual_threads; ++t) {
+              AddDoubleArrays(agg_buf, thread_bufs[t] + offset, leaf_doubles);
+            }
+            solve_leaf(leaf_num, total_nonzero, agg_buf, agg_buf + dim);
+          }
+        }
+        OMP_LOOP_EX_END();
+      }
+    }
+    OMP_THROW_EX();
+  } else {
+    double* const my_buf = thread_bufs[0];
+    std::fill_n(my_buf, total_leaf_doubles, 0.0);
+    int* const my_nonzero = HAS_NAN ? thread_nonzeros[0] : nullptr;
+    if constexpr (HAS_NAN) {
+      std::fill_n(my_nonzero, num_leaves, 0);
+    }
+
+    double stack_row[kStackRowCap];
+    std::vector<double> heap_row;
+    double* curr_row = stack_row;
+    if (max_num_features + 1 > kStackRowCap) {
+      heap_row.resize(max_num_features + 1);
+      curr_row = heap_row.data();
+    }
+    for (int i = 0; i < this->num_data_; ++i) {
+      accumulate_row(i, my_buf, my_nonzero, curr_row);
+    }
+
+    OMP_INIT_EX();
+#pragma omp parallel for num_threads(num_threads) schedule(static) if (num_leaves > 1 && num_threads > 1)
+    for (int leaf_num = 0; leaf_num < num_leaves; ++leaf_num) {
+      OMP_LOOP_EX_BEGIN();
+      const int total_nonzero = HAS_NAN ? my_nonzero[leaf_num]
+                                        : this->data_partition_->leaf_count(leaf_num);
+      const LeafMeta& meta = leaf_meta_ptr[leaf_num];
+      const size_t offset = meta.buf_offset;
+      const size_t dim = static_cast<size_t>(meta.num_feat) + 1;
+      const double* const leaf_xtg = my_buf + offset;
+      solve_leaf(leaf_num, total_nonzero, leaf_xtg, leaf_xtg + dim);
+      OMP_LOOP_EX_END();
+    }
+    OMP_THROW_EX();
   }
 }
 

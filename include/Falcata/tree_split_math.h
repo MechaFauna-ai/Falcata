@@ -44,6 +44,33 @@ FLC_HOSTDEV inline T CalculateLeafOutput(T sum_gradients, T sum_hessians,
                                           T l1, T l2, T max_delta_step,
                                           T path_smooth, data_size_t num_data,
                                           T parent_output) {
+#if defined(__CUDA_ARCH__)
+  const T g = USE_L1 ? ThresholdL1(sum_gradients, l1) : sum_gradients;
+  const T denom = sum_hessians + l2;
+  T ret;
+  if (USE_MAX_OUTPUT && max_delta_step > static_cast<T>(0) && denom > static_cast<T>(0)) {
+    // Strictly above the cap with >1000-ULP safety margin (false on overflow to +inf or NaN):
+    // -g / denom is guaranteed to clamp to +-max_delta_step, avoiding an fp64 division on device
+    // while staying bit-identical for every IEEE-754 input.
+    constexpr T kCapMargin = sizeof(T) >= 8 ? static_cast<T>(1.0 + 1e-12) : static_cast<T>(1.0 + 1e-5);
+    const T cap_thresh = denom * max_delta_step * kCapMargin;
+    if (cap_thresh > static_cast<T>(0) && fabs(g) > cap_thresh) {
+      ret = g >= static_cast<T>(0) ? -max_delta_step : max_delta_step;
+    } else {
+      ret = -g / denom;
+      if (fabs(ret) > max_delta_step) {
+        ret = ret >= static_cast<T>(0) ? max_delta_step : -max_delta_step;
+      }
+    }
+  } else {
+    ret = -g / denom;
+    if (USE_MAX_OUTPUT) {
+      if (max_delta_step > static_cast<T>(0) && fabs(ret) > max_delta_step) {
+        ret = ret >= static_cast<T>(0) ? max_delta_step : -max_delta_step;
+      }
+    }
+  }
+#else
   T ret = USE_L1 ? (-ThresholdL1(sum_gradients, l1) / (sum_hessians + l2))
                  : (-sum_gradients / (sum_hessians + l2));
   if (USE_MAX_OUTPUT) {
@@ -51,6 +78,7 @@ FLC_HOSTDEV inline T CalculateLeafOutput(T sum_gradients, T sum_hessians,
       ret = ret >= static_cast<T>(0) ? max_delta_step : -max_delta_step;
     }
   }
+#endif
   // callers select USE_SMOOTHING only when path_smooth > 0 (> kEpsilon on CPU), so the divisor is nonzero
   if (USE_SMOOTHING) {
     ret = ret * (num_data / path_smooth) / (num_data / path_smooth + 1)

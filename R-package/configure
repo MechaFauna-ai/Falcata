@@ -1751,12 +1751,6 @@ ac_compiler_gnu=$ac_cv_cxx_compiler_gnu
 # Falcata-specific flags
 LGB_CPPFLAGS=""
 
-#########
-# Eigen #
-#########
-
-LGB_CPPFLAGS="${LGB_CPPFLAGS} -DEIGEN_MPL2_ONLY -DEIGEN_DONT_PARALLELIZE"
-
 ###############
 # MM_PREFETCH #
 ###############
