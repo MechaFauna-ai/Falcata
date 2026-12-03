@@ -166,6 +166,7 @@ bool* FalcataPlan::KeySlot(const std::string& key) {
   if (key == "index_parity_canonical") return &index_parity_canonical;
   if (key == "final_level_sub_in_find") return &final_level_sub_in_find;
   if (key == "hist_subtract_vec4") return &hist_subtract_vec4;
+  if (key == "multiclass_concurrent") return &multiclass_concurrent;
   if (key == "partition_pack_gh") return &partition_pack_gh;
   return nullptr;
 }

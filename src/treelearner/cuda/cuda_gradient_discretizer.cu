@@ -914,13 +914,13 @@ void CUDAGradientDiscretizer::DiscretizeGradientsForPlaneImpl(
   const score_t* reduce_in_hess_max =
       use_precomputed_minmax ? precomputed.hess_max : hess_max_block_buffer_.RawDataReadOnly();
 
-  // cuda_plan key async_tree_start: these kernels share the legacy default stream and the host reads none of
+  // cuda_plan key async_tree_start: these kernels share the stream and the host reads none of
   // their outputs in between, so the device syncs between them only add launch gaps
-  const bool device_syncs = !AsyncTreeStart();
+  const bool device_syncs = stream_ == nullptr && !AsyncTreeStart();
   // cuda_plan key pdl_level_chain: a programmatic dependent of the kernel before it (the tree start's leaf window init)
   const bool pdl_reduce = PdlLevelChainEnabled();
   // cuda_plan key pdl_level_chain: the tree-start chain (block min/max, discretize, scale snapshot) launched as
-  // programmatic dependents of the kernel before each on the legacy default stream, where no device sync separates them
+  // programmatic dependents of the kernel before each on the stream, where no device sync separates them
   const bool pdl = !device_syncs && pdl_reduce;
   if (!use_precomputed_minmax) {
     if (chunk_warp) {
@@ -929,14 +929,14 @@ void CUDAGradientDiscretizer::DiscretizeGradientsForPlaneImpl(
       constexpr int kChunkWarpThreads = 256;
       const int chunk_grid = (num_reduce_blocks_ * WARPSIZE + kChunkWarpThreads - 1) / kChunkWarpThreads;
       if (const_hess) {
-        LaunchLevelChainKernel(pdl_reduce, ReduceMinMaxChunkWarpKernel<true>, dim3(chunk_grid), dim3(kChunkWarpThreads), 0, nullptr,
+        LaunchLevelChainKernel(pdl_reduce, ReduceMinMaxChunkWarpKernel<true>, dim3(chunk_grid), dim3(kChunkWarpThreads), 0, stream_,
           num_data, num_reduce_blocks_, input_gradients, input_hessians,
           grad_min_block_buffer_.RawData(),
           grad_max_block_buffer_.RawData(),
           hess_min_block_buffer_.RawData(),
           hess_max_block_buffer_.RawData());
       } else {
-        LaunchLevelChainKernel(pdl_reduce, ReduceMinMaxChunkWarpKernel<false>, dim3(chunk_grid), dim3(kChunkWarpThreads), 0, nullptr,
+        LaunchLevelChainKernel(pdl_reduce, ReduceMinMaxChunkWarpKernel<false>, dim3(chunk_grid), dim3(kChunkWarpThreads), 0, stream_,
           num_data, num_reduce_blocks_, input_gradients, input_hessians,
           grad_min_block_buffer_.RawData(),
           grad_max_block_buffer_.RawData(),
@@ -946,7 +946,7 @@ void CUDAGradientDiscretizer::DiscretizeGradientsForPlaneImpl(
 #endif
     } else {
       LaunchLevelChainKernel(pdl_reduce, ReduceMinMaxKernel, dim3(num_reduce_blocks_), dim3(CUDA_GRADIENT_DISCRETIZER_BLOCK_SIZE), 0,
-        nullptr,
+        stream_,
         num_data, input_gradients, input_hessians,
         grad_min_block_buffer_.RawData(),
         grad_max_block_buffer_.RawData(),
@@ -958,7 +958,7 @@ void CUDAGradientDiscretizer::DiscretizeGradientsForPlaneImpl(
     }
   }
   LaunchLevelChainKernel(use_precomputed_minmax ? pdl_reduce : pdl,
-    ReduceBlockMinMaxKernel, dim3(1), dim3(CUDA_GRADIENT_DISCRETIZER_BLOCK_SIZE), 0, nullptr,
+    ReduceBlockMinMaxKernel, dim3(1), dim3(CUDA_GRADIENT_DISCRETIZER_BLOCK_SIZE), 0, stream_,
     num_reduce_blocks_,
     num_grad_quant_bins_,
     reduce_in_grad_min,
@@ -1002,7 +1002,7 @@ void CUDAGradientDiscretizer::DiscretizeGradientsForPlaneImpl(
           SetCUDAMemory<unsigned int>(grad_mag_hist_buffer_.RawData(), 0, kNumMagBuckets, __FILE__, __LINE__);
         } else {
           CUDASUCCESS_OR_FATAL(cudaMemsetAsync(grad_mag_hist_buffer_.RawData(), 0,
-            static_cast<size_t>(kNumMagBuckets) * sizeof(unsigned int), nullptr));
+            static_cast<size_t>(kNumMagBuckets) * sizeof(unsigned int), stream_));
         }
         mag_hist_zeroed_ = true;
       }
@@ -1012,7 +1012,7 @@ void CUDAGradientDiscretizer::DiscretizeGradientsForPlaneImpl(
       const int mag_hist_grid = std::max(1, std::min(min_blocks, max_blocks));
       const bool pdl_hist = pdl && nccl_communicator_ == nullptr;
       LaunchLevelChainKernel(pdl_hist, ComputeGradMagHistogramAsyncKernel,
-        dim3(mag_hist_grid), dim3(kMagHistBlockSize), mag_hist_shared_bytes, nullptr,
+        dim3(mag_hist_grid), dim3(kMagHistBlockSize), mag_hist_shared_bytes, stream_,
         num_data, input_gradients,
         grad_max_block_buffer_.RawDataReadOnly(),
         num_grad_quant_bins_,
@@ -1022,7 +1022,7 @@ void CUDAGradientDiscretizer::DiscretizeGradientsForPlaneImpl(
         SynchronizeCUDADevice(__FILE__, __LINE__);
       }
       LaunchLevelChainKernel(pdl, ComputeRobustGradScaleAsyncKernel,
-        dim3(1), dim3(kMagHistBlockSize), 0, nullptr,
+        dim3(1), dim3(kMagHistBlockSize), 0, stream_,
         kNumMagBuckets,
         num_grad_quant_bins_,
         num_data,
@@ -1033,23 +1033,32 @@ void CUDAGradientDiscretizer::DiscretizeGradientsForPlaneImpl(
         SynchronizeCUDADevice(__FILE__, __LINE__);
       }
     } else {
-      SetCUDAMemory<unsigned int>(grad_mag_hist_buffer_.RawData(), 0, kNumMagBuckets, __FILE__, __LINE__);
+      if (stream_ != nullptr) {
+        CUDASUCCESS_OR_FATAL(cudaMemsetAsync(grad_mag_hist_buffer_.RawData(), 0,
+                                             static_cast<size_t>(kNumMagBuckets) * sizeof(unsigned int), stream_));
+      } else {
+        SetCUDAMemory<unsigned int>(grad_mag_hist_buffer_.RawData(), 0, kNumMagBuckets, __FILE__, __LINE__);
+      }
       mag_hist_zeroed_ = false;
-      ComputeGradMagHistogramKernel<<<num_reduce_blocks_, CUDA_GRADIENT_DISCRETIZER_BLOCK_SIZE, mag_hist_shared_bytes>>>(
+      ComputeGradMagHistogramKernel<<<num_reduce_blocks_, CUDA_GRADIENT_DISCRETIZER_BLOCK_SIZE, mag_hist_shared_bytes, stream_>>>(
         num_data, input_gradients,
         grad_max_block_buffer_.RawDataReadOnly(),
         num_grad_quant_bins_,
         kNumMagBuckets,
         grad_mag_hist_buffer_.RawData());
-      SynchronizeCUDADevice(__FILE__, __LINE__);
-      ComputeRobustGradScaleKernel<<<1, 1>>>(
+      if (stream_ == nullptr) {
+        SynchronizeCUDADevice(__FILE__, __LINE__);
+      }
+      ComputeRobustGradScaleKernel<<<1, 1, 0, stream_>>>(
         kNumMagBuckets,
         num_grad_quant_bins_,
         num_data,
         grad_mag_hist_buffer_.RawDataReadOnly(),
         grad_min_block_buffer_.RawData(),
         grad_max_block_buffer_.RawData());
-      SynchronizeCUDADevice(__FILE__, __LINE__);
+      if (stream_ == nullptr) {
+        SynchronizeCUDADevice(__FILE__, __LINE__);
+      }
     }
   }
 
@@ -1064,10 +1073,14 @@ void CUDAGradientDiscretizer::DiscretizeGradientsForPlaneImpl(
     if (ef_inbag_mask_.Size() < static_cast<size_t>(num_data)) {
       ef_inbag_mask_.Resize(static_cast<size_t>(num_data));
     }
-    SetCUDAMemory<uint8_t>(ef_inbag_mask_.RawData(), 0, static_cast<size_t>(num_data), __FILE__, __LINE__);
+    if (stream_ != nullptr) {
+      CUDASUCCESS_OR_FATAL(cudaMemsetAsync(ef_inbag_mask_.RawData(), 0, static_cast<size_t>(num_data), stream_));
+    } else {
+      SetCUDAMemory<uint8_t>(ef_inbag_mask_.RawData(), 0, static_cast<size_t>(num_data), __FILE__, __LINE__);
+    }
     if (ef_inbag_count_ > 0) {
       const int mask_blocks = CUDABlockCount(ef_inbag_count_, CUDA_GRADIENT_DISCRETIZER_BLOCK_SIZE);
-      BuildInbagMaskKernel<<<mask_blocks, CUDA_GRADIENT_DISCRETIZER_BLOCK_SIZE>>>(
+      BuildInbagMaskKernel<<<mask_blocks, CUDA_GRADIENT_DISCRETIZER_BLOCK_SIZE, 0, stream_>>>(
         ef_inbag_count_, ef_inbag_indices_, ef_inbag_mask_.RawData());
     }
     ef_mask = ef_inbag_mask_.RawData();
@@ -1145,26 +1158,26 @@ void CUDAGradientDiscretizer::DiscretizeGradientsForPlaneImpl(
     if (stochastic_rounding_) {
       if (const_hess) {
         LaunchLevelChainKernel(pdl, DiscretizeGradientsChunk256Kernel<true, false, true>,
-          dim3(num_reduce_blocks_), dim3(kChunk256Threads), 0, nullptr, DiscretizeChunk256_ARGS);
+          dim3(num_reduce_blocks_), dim3(kChunk256Threads), 0, stream_, DiscretizeChunk256_ARGS);
       } else {
         LaunchLevelChainKernel(pdl, DiscretizeGradientsChunk256Kernel<true, false, false>,
-          dim3(num_reduce_blocks_), dim3(kChunk256Threads), 0, nullptr, DiscretizeChunk256_ARGS);
+          dim3(num_reduce_blocks_), dim3(kChunk256Threads), 0, stream_, DiscretizeChunk256_ARGS);
       }
     } else if (robust_scale_) {
       if (const_hess) {
         LaunchLevelChainKernel(pdl, DiscretizeGradientsChunk256Kernel<false, true, true>,
-          dim3(num_reduce_blocks_), dim3(kChunk256Threads), 0, nullptr, DiscretizeChunk256_ARGS);
+          dim3(num_reduce_blocks_), dim3(kChunk256Threads), 0, stream_, DiscretizeChunk256_ARGS);
       } else {
         LaunchLevelChainKernel(pdl, DiscretizeGradientsChunk256Kernel<false, true, false>,
-          dim3(num_reduce_blocks_), dim3(kChunk256Threads), 0, nullptr, DiscretizeChunk256_ARGS);
+          dim3(num_reduce_blocks_), dim3(kChunk256Threads), 0, stream_, DiscretizeChunk256_ARGS);
       }
     } else {
       if (const_hess) {
         LaunchLevelChainKernel(pdl, DiscretizeGradientsChunk256Kernel<false, false, true>,
-          dim3(num_reduce_blocks_), dim3(kChunk256Threads), 0, nullptr, DiscretizeChunk256_ARGS);
+          dim3(num_reduce_blocks_), dim3(kChunk256Threads), 0, stream_, DiscretizeChunk256_ARGS);
       } else {
         LaunchLevelChainKernel(pdl, DiscretizeGradientsChunk256Kernel<false, false, false>,
-          dim3(num_reduce_blocks_), dim3(kChunk256Threads), 0, nullptr, DiscretizeChunk256_ARGS);
+          dim3(num_reduce_blocks_), dim3(kChunk256Threads), 0, stream_, DiscretizeChunk256_ARGS);
       }
     }
     #undef DiscretizeChunk256_ARGS
@@ -1172,31 +1185,31 @@ void CUDAGradientDiscretizer::DiscretizeGradientsForPlaneImpl(
     if (stochastic_rounding_) {
       if (const_hess) {
         LaunchLevelChainKernel(pdl, DiscretizeGradientsKernel<true, false, false, true, true>,
-          dim3(num_reduce_blocks_), dim3(CUDA_GRADIENT_DISCRETIZER_BLOCK_SIZE), 0, nullptr,
+          dim3(num_reduce_blocks_), dim3(CUDA_GRADIENT_DISCRETIZER_BLOCK_SIZE), 0, stream_,
           DiscretizeGradientsKernel_FUSED_ARGS);
       } else {
         LaunchLevelChainKernel(pdl, DiscretizeGradientsKernel<true, false, false, false, true>,
-          dim3(num_reduce_blocks_), dim3(CUDA_GRADIENT_DISCRETIZER_BLOCK_SIZE), 0, nullptr,
+          dim3(num_reduce_blocks_), dim3(CUDA_GRADIENT_DISCRETIZER_BLOCK_SIZE), 0, stream_,
           DiscretizeGradientsKernel_FUSED_ARGS);
       }
     } else if (robust_scale_) {
       if (const_hess) {
         LaunchLevelChainKernel(pdl, DiscretizeGradientsKernel<false, true, false, true, true>,
-          dim3(num_reduce_blocks_), dim3(CUDA_GRADIENT_DISCRETIZER_BLOCK_SIZE), 0, nullptr,
+          dim3(num_reduce_blocks_), dim3(CUDA_GRADIENT_DISCRETIZER_BLOCK_SIZE), 0, stream_,
           DiscretizeGradientsKernel_FUSED_ARGS);
       } else {
         LaunchLevelChainKernel(pdl, DiscretizeGradientsKernel<false, true, false, false, true>,
-          dim3(num_reduce_blocks_), dim3(CUDA_GRADIENT_DISCRETIZER_BLOCK_SIZE), 0, nullptr,
+          dim3(num_reduce_blocks_), dim3(CUDA_GRADIENT_DISCRETIZER_BLOCK_SIZE), 0, stream_,
           DiscretizeGradientsKernel_FUSED_ARGS);
       }
     } else {
       if (const_hess) {
         LaunchLevelChainKernel(pdl, DiscretizeGradientsKernel<false, false, false, true, true>,
-          dim3(num_reduce_blocks_), dim3(CUDA_GRADIENT_DISCRETIZER_BLOCK_SIZE), 0, nullptr,
+          dim3(num_reduce_blocks_), dim3(CUDA_GRADIENT_DISCRETIZER_BLOCK_SIZE), 0, stream_,
           DiscretizeGradientsKernel_FUSED_ARGS);
       } else {
         LaunchLevelChainKernel(pdl, DiscretizeGradientsKernel<false, false, false, false, true>,
-          dim3(num_reduce_blocks_), dim3(CUDA_GRADIENT_DISCRETIZER_BLOCK_SIZE), 0, nullptr,
+          dim3(num_reduce_blocks_), dim3(CUDA_GRADIENT_DISCRETIZER_BLOCK_SIZE), 0, stream_,
           DiscretizeGradientsKernel_FUSED_ARGS);
       }
     }
@@ -1205,41 +1218,41 @@ void CUDAGradientDiscretizer::DiscretizeGradientsForPlaneImpl(
     if (stochastic_rounding_) {
       // Stochastic path never uses the robust scale (it is a fixed-point-only mode).
       if (copy_hess) {
-        LaunchLevelChainKernel(pdl, DiscretizeGradientsKernel<true, false, true>, dim3(num_reduce_blocks_), dim3(CUDA_GRADIENT_DISCRETIZER_BLOCK_SIZE), 0, nullptr,
+        LaunchLevelChainKernel(pdl, DiscretizeGradientsKernel<true, false, true>, dim3(num_reduce_blocks_), dim3(CUDA_GRADIENT_DISCRETIZER_BLOCK_SIZE), 0, stream_,
           DiscretizeGradientsKernel_ARGS);
       } else if (const_hess) {
-        LaunchLevelChainKernel(pdl, DiscretizeGradientsKernel<true, false, false, true>, dim3(num_reduce_blocks_), dim3(CUDA_GRADIENT_DISCRETIZER_BLOCK_SIZE), 0, nullptr,
+        LaunchLevelChainKernel(pdl, DiscretizeGradientsKernel<true, false, false, true>, dim3(num_reduce_blocks_), dim3(CUDA_GRADIENT_DISCRETIZER_BLOCK_SIZE), 0, stream_,
           DiscretizeGradientsKernel_ARGS);
       } else {
-        LaunchLevelChainKernel(pdl, DiscretizeGradientsKernel<true, false, false>, dim3(num_reduce_blocks_), dim3(CUDA_GRADIENT_DISCRETIZER_BLOCK_SIZE), 0, nullptr,
+        LaunchLevelChainKernel(pdl, DiscretizeGradientsKernel<true, false, false>, dim3(num_reduce_blocks_), dim3(CUDA_GRADIENT_DISCRETIZER_BLOCK_SIZE), 0, stream_,
           DiscretizeGradientsKernel_ARGS);
       }
     } else if (robust_scale_) {
       if (copy_hess) {
-        LaunchLevelChainKernel(pdl, DiscretizeGradientsKernel<false, true, true>, dim3(num_reduce_blocks_), dim3(CUDA_GRADIENT_DISCRETIZER_BLOCK_SIZE), 0, nullptr,
+        LaunchLevelChainKernel(pdl, DiscretizeGradientsKernel<false, true, true>, dim3(num_reduce_blocks_), dim3(CUDA_GRADIENT_DISCRETIZER_BLOCK_SIZE), 0, stream_,
           DiscretizeGradientsKernel_ARGS);
       } else if (const_hess) {
-        LaunchLevelChainKernel(pdl, DiscretizeGradientsKernel<false, true, false, true>, dim3(num_reduce_blocks_), dim3(CUDA_GRADIENT_DISCRETIZER_BLOCK_SIZE), 0, nullptr,
+        LaunchLevelChainKernel(pdl, DiscretizeGradientsKernel<false, true, false, true>, dim3(num_reduce_blocks_), dim3(CUDA_GRADIENT_DISCRETIZER_BLOCK_SIZE), 0, stream_,
           DiscretizeGradientsKernel_ARGS);
       } else {
-        LaunchLevelChainKernel(pdl, DiscretizeGradientsKernel<false, true, false>, dim3(num_reduce_blocks_), dim3(CUDA_GRADIENT_DISCRETIZER_BLOCK_SIZE), 0, nullptr,
+        LaunchLevelChainKernel(pdl, DiscretizeGradientsKernel<false, true, false>, dim3(num_reduce_blocks_), dim3(CUDA_GRADIENT_DISCRETIZER_BLOCK_SIZE), 0, stream_,
           DiscretizeGradientsKernel_ARGS);
       }
     } else {
       if (copy_hess) {
-        LaunchLevelChainKernel(pdl, DiscretizeGradientsKernel<false, false, true>, dim3(num_reduce_blocks_), dim3(CUDA_GRADIENT_DISCRETIZER_BLOCK_SIZE), 0, nullptr,
+        LaunchLevelChainKernel(pdl, DiscretizeGradientsKernel<false, false, true>, dim3(num_reduce_blocks_), dim3(CUDA_GRADIENT_DISCRETIZER_BLOCK_SIZE), 0, stream_,
           DiscretizeGradientsKernel_ARGS);
       } else if (const_hess) {
-        LaunchLevelChainKernel(pdl, DiscretizeGradientsKernel<false, false, false, true>, dim3(num_reduce_blocks_), dim3(CUDA_GRADIENT_DISCRETIZER_BLOCK_SIZE), 0, nullptr,
+        LaunchLevelChainKernel(pdl, DiscretizeGradientsKernel<false, false, false, true>, dim3(num_reduce_blocks_), dim3(CUDA_GRADIENT_DISCRETIZER_BLOCK_SIZE), 0, stream_,
           DiscretizeGradientsKernel_ARGS);
       } else {
-        LaunchLevelChainKernel(pdl, DiscretizeGradientsKernel<false, false, false>, dim3(num_reduce_blocks_), dim3(CUDA_GRADIENT_DISCRETIZER_BLOCK_SIZE), 0, nullptr,
+        LaunchLevelChainKernel(pdl, DiscretizeGradientsKernel<false, false, false>, dim3(num_reduce_blocks_), dim3(CUDA_GRADIENT_DISCRETIZER_BLOCK_SIZE), 0, stream_,
           DiscretizeGradientsKernel_ARGS);
       }
     }
     // the scales the find kernels dequantize with: per-plane for the gradient,
     // plane 0's for the shared hessian (fused path snapshots these in block 0 of DiscretizeGradientsKernel)
-    LaunchLevelChainKernel(pdl, SnapshotPlaneScalesKernel, dim3(1), dim3(1), 0, nullptr,
+    LaunchLevelChainKernel(pdl, SnapshotPlaneScalesKernel, dim3(1), dim3(1), 0, stream_,
       grad_max_block_buffer_.RawDataReadOnly(),
       hess_max_block_buffer_.RawDataReadOnly(),
       plane_grad_scale_.RawData() + plane,

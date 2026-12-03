@@ -263,7 +263,7 @@ class CUDATree : public Tree {
     uint8_t* pooled_device_buffer = nullptr, int leaf_value_dim = 1,
     CUDATreeCatArena* cat_arena = nullptr, cudaStream_t tree_stream = nullptr,
     CUDATreeLeafArena* leaf_arena = nullptr, int host_reserve_leaves = 0,
-    bool defer_root_init = false);
+    bool defer_root_init = false, cudaStream_t init_stream = nullptr);
 
   /*! \brief bytes needed by the pooled per-tree device arrays (16 arrays of
    *  max_leaves entries + the batched split descriptors), 8-byte aligned */
@@ -381,7 +381,7 @@ class CUDATree : public Tree {
    *  output before the call (it seeds the internal_value_ chain), and in
    *  vector-leaf mode leaf_values_vec_[0, T) must hold the root's per-target
    *  outputs. */
-  void RebuildFromHostSplits(const std::vector<CUDATreeHostSplit>& splits);
+  void RebuildFromHostSplits(const std::vector<CUDATreeHostSplit>& splits, cudaStream_t stream = nullptr);
 
   /*! \brief categorical level record: apply one whole level, numerical and categorical splits, in level order
    *  (splits[k].num_leaves_at_split must equal the tree's num_leaves before split k, as in SplitBatch; the entries
@@ -478,9 +478,9 @@ class CUDATree : public Tree {
   bool root_initialized() const { return root_initialized_; }
 
   /*! \brief Lazily launch InitTreeRootKernel if construction deferred it for DeviceLevelResetKernel. */
-  void EnsureRootInitializedOnDevice() {
+  void EnsureRootInitializedOnDevice(cudaStream_t stream = nullptr) {
     if (!root_initialized_) {
-      LaunchInitTreeRootKernel();
+      LaunchInitTreeRootKernel(stream);
       root_initialized_ = true;
     }
   }
@@ -496,24 +496,15 @@ class CUDATree : public Tree {
                                     const CUDASplitInfo* cuda_split_info);
 
   inline void Shrinkage(double rate) override;
+  void ShrinkageOnStream(double rate, cudaStream_t stream);
 
   inline void AddBias(double val) override;
+  void AddBiasOnStream(double val, cudaStream_t stream);
 
-  /*! \brief read the tree back to the host vectors and release the per-tree device arrays. readback_staging_*
-   *  (cuda_plan key readback_kernel, optional): a caller-owned mapped pinned buffer of readback_staging_bytes bytes
-   *  and its device alias; when it holds the pooled slab, the slab is copied into it by a kernel on the default
-   *  stream (CopyFromCUDADeviceToMappedHost) instead of a cudaMemcpy into a pageable staging vector.
-   *  after_device_copy (cuda_plan key final_readback_first, optional) is called right after the device arrays are
-   *  read back and before the host-side scatter and the device release: GPU work that reads none of the tree's
-   *  arrays can be queued there and run while the host finishes the copy. slab_in_staging (cuda_plan key
-   *  final_readback_first): the staging buffer already holds this pooled tree's final slab (LaunchSlabReadback,
-   *  followed by its producer-stream synchronization), so no copy is issued. A whole
-   *  active-prefix readback provides every field prefix read here at the same
-   *  full-L offsets; unused slab bytes need not be initialized. */
   void ToHost(void* readback_staging_host = nullptr, void* readback_staging_device = nullptr,
               size_t readback_staging_bytes = 0,
               const std::function<void()>& after_device_copy = std::function<void()>(),
-              bool slab_in_staging = false);
+              bool slab_in_staging = false, cudaStream_t stream = nullptr);
 
   /*! \brief cuda_plan key final_readback_first: launch, without a synchronize, the copy kernel ToHost would launch
    *  for a pooled tree's slab into readback_staging_device (the device alias of a mapped pinned buffer of
@@ -531,14 +522,23 @@ class CUDATree : public Tree {
                                const data_size_t* exact_counts, const int* device_journal,
                                int max_total_splits, cudaStream_t stream) const;
 
-  void SyncLeafOutputFromHostToCUDA();
+  void SyncLeafOutputFromHostToCUDA(cudaStream_t stream = nullptr);
 
   void SyncLeafOutputFromCUDAToHost();
 
   /*! \brief cuda_plan key tree_end_prealloc: allocate the owned device buffer ToHost keeps the leaf values in, for
    *  a tree expected to end with num_leaves leaves; ToHost uses it only if the tree ends with exactly that many
-   *  leaves on the pooled slab, and frees it otherwise */
+   *  leaves on the pooled slab (or any <= num_leaves when stream != nullptr), and frees it otherwise */
   void PrepareRetainedLeafValues(int num_leaves);
+  /*! \brief adopt an externally allocated device buffer (size >= max_leaves) as prepared_leaf_value_ so ToHost /
+   *  RebuildFromHostSplits materialize cuda_leaf_value_ with zero cudaMalloc while concurrent streams are active */
+  void AdoptPreparedRetainedLeafValues(double* ptr, size_t size) {
+    if (prepared_leaf_value_ != nullptr) {
+      DeallocateCUDAMemory<double>(&prepared_leaf_value_, __FILE__, __LINE__);
+    }
+    prepared_leaf_value_ = ptr;
+    prepared_leaf_value_size_ = size;
+  }
 
  private:
   double* prepared_leaf_value_ = nullptr;
@@ -547,12 +547,14 @@ class CUDATree : public Tree {
   /*! \brief shared tail of ToHost() and RebuildFromHostSplits(): shrink the host
    *  vectors to num_leaves_, materialize the retained device leaf values and
    *  release every other per-tree device array + the per-tree stream */
-  void ShrinkHostVectorsAndReleaseDevice();
+  void ShrinkHostVectorsAndReleaseDevice(cudaStream_t stream = nullptr);
 
   /*! \brief part of ShrinkHostVectorsAndReleaseDevice(): keep exact-size owned copies of the inner bitsets and
    *  boundaries (AddPredictionToScore reads them for the tree's lifetime) and give the growth buffers back to the
-   *  learner's arena; no device memory is freed */
-  void ReturnCategoricalArena();
+   *  learner's arena; no device memory is freed. With a non-null \p stream (multiclass_concurrent) the copies are
+   *  ordered on \p stream and the tree stream waits for them, since the slot's non-blocking streams do not order
+   *  against the legacy default stream and the next tree on the slot reuses the arena */
+  void ReturnCategoricalArena(cudaStream_t stream = nullptr);
 
   /*! \brief categorical level record: make Size() of both bitsets exact again after SplitLevel appended on the
    *  device (reads the two word counts back from the boundary arrays); no-op when nothing is pending */
@@ -561,16 +563,17 @@ class CUDATree : public Tree {
   /*! \brief categorical level record: ToHost's readback of the categorical record of a tree SplitLevel
    *  recorded: one pack kernel and one copy into the host record; false (nothing done) for a tree without SplitLevel
    *  records or when the record's word bound is too large for the one-copy path */
-  bool ReadCategoricalRecordOneCopy();
+  bool ReadCategoricalRecordOneCopy(cudaStream_t stream = nullptr);
 
   void LaunchSplitCategoricalLevelKernel(const int first_split, const int num_cat_splits, const CUDATreeCatLevel& cat,
                                          const int* device_counts = nullptr);
 
   void LaunchPackCategoricalRecordKernel(uint32_t* out, size_t words_bound, size_t words_inner_bound);
 
-  void InitCUDAMemory(uint8_t* pooled_device_buffer, cudaStream_t tree_stream, bool defer_root_init);
+  void InitCUDAMemory(uint8_t* pooled_device_buffer, cudaStream_t tree_stream, bool defer_root_init,
+                      cudaStream_t init_stream = nullptr);
 
-  void LaunchInitTreeRootKernel();
+  void LaunchInitTreeRootKernel(cudaStream_t init_stream = nullptr);
 
   void InitCUDA();
 
@@ -606,9 +609,9 @@ class CUDATree : public Tree {
                                         data_size_t num_data, double* score,
                                         int* leaf_index_out = nullptr) const;
 
-  void LaunchShrinkageKernel(const double rate);
+  void LaunchShrinkageKernel(const double rate, cudaStream_t stream = nullptr);
 
-  void LaunchAddBiasKernel(const double val);
+  void LaunchAddBiasKernel(const double val, cudaStream_t stream = nullptr);
 
   void LaunchSetVectorLeafValuesFromSplitKernel(const int left_leaf_index,
     const int right_leaf_index, const CUDASplitInfo* cuda_split_info);

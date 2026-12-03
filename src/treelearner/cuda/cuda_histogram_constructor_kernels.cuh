@@ -132,7 +132,8 @@ void LaunchInterleaveGradHessKernel(
   const score_t* hessians,
   float2* gradients_hessians,
   data_size_t num_data,
-  uint32_t* absmax_bits);
+  uint32_t* absmax_bits,
+  cudaStream_t stream = nullptr);
 
 void LaunchFillCompactDataKernel(
   cudaStream_t stream,
@@ -5357,7 +5358,8 @@ __global__ void NonquantFixedScaleKernel(const uint32_t* absmax_bits, const int 
                                          double* inv_scale);
 
 void LaunchNonquantFixedScale(const score_t* gradients, const score_t* hessians, const data_size_t n,
-                              const bool absmax_ready, uint32_t* absmax_bits, int* scale, double* inv_scale);
+                              const bool absmax_ready, uint32_t* absmax_bits, int* scale, double* inv_scale,
+                              cudaStream_t stream = nullptr);
 
 __global__ void ApplyFusedRootHistogramKernel(
   const CUDAHybridPairDescriptor* pair_descs,

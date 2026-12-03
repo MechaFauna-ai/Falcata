@@ -20,7 +20,7 @@ CUDATree::CUDATree(int max_leaves, bool track_branch_features, bool is_linear,
   const int gpu_device_id, const bool has_categorical_feature,
   uint8_t* pooled_device_buffer, int leaf_value_dim, CUDATreeCatArena* cat_arena,
   cudaStream_t tree_stream, CUDATreeLeafArena* leaf_arena,
-  int host_reserve_leaves, bool defer_root_init):
+  int host_reserve_leaves, bool defer_root_init, cudaStream_t init_stream):
 Tree(max_leaves, track_branch_features, is_linear, leaf_value_dim, DeferredHostStorageTag{}, host_reserve_leaves),
 leaf_arena_(leaf_arena),
 num_threads_per_block_add_prediction_to_score_(1024) {
@@ -53,7 +53,7 @@ num_threads_per_block_add_prediction_to_score_(1024) {
   if (leaf_value_dim_ > 1) {
     cuda_leaf_values_vec_.Resize(static_cast<size_t>(max_leaves_) * leaf_value_dim_);
   }
-  InitCUDAMemory(pooled_device_buffer, tree_stream, defer_root_init && leaf_value_dim_ <= 1);
+  InitCUDAMemory(pooled_device_buffer, tree_stream, defer_root_init && leaf_value_dim_ <= 1, init_stream);
 }
 
 CUDATree::CUDATree(const Tree* host_tree):
@@ -88,7 +88,8 @@ void CUDATree::PrepareRetainedLeafValues(const int num_leaves) {
   prepared_leaf_value_size_ = static_cast<size_t>(num_leaves);
 }
 
-void CUDATree::InitCUDAMemory(uint8_t* pooled_device_buffer, cudaStream_t tree_stream, bool defer_root_init) {
+void CUDATree::InitCUDAMemory(uint8_t* pooled_device_buffer, cudaStream_t tree_stream, bool defer_root_init,
+                              cudaStream_t init_stream) {
   if (pooled_device_buffer != nullptr) {
     // carve every per-tree array from the caller-owned slab as non-owning views:
     // no per-tree cudaMalloc, and the whole set reads back with one D2H copy in
@@ -140,10 +141,10 @@ void CUDATree::InitCUDAMemory(uint8_t* pooled_device_buffer, cudaStream_t tree_s
     cuda_split_gain_.Resize(static_cast<size_t>(max_leaves_));
   }
   if (!defer_root_init) {
-    // Single tiny default-stream launch initializes root leaf_value/leaf_weight/leaf_parent
+    // Single tiny launch on init_stream (or default stream) initializes root leaf_value/leaf_weight/leaf_parent
     // (and root vector outputs when leaf_value_dim_ > 1), ordered after any previous tree's
-    // stream-0 D2D leaf copy and before every blocking-stream consumer (find_stream, tree_stream).
-    LaunchInitTreeRootKernel();
+    // D2D leaf copy and before every consumer.
+    LaunchInitTreeRootKernel(init_stream);
     root_initialized_ = true;
   } else {
     root_initialized_ = false;
@@ -155,7 +156,7 @@ void CUDATree::InitCUDAMemory(uint8_t* pooled_device_buffer, cudaStream_t tree_s
     CUDASUCCESS_OR_FATAL(cudaStreamCreate(&cuda_stream_));
     owns_cuda_stream_ = true;
   }
-  if (!pooled_) {
+  if (!pooled_ && init_stream == nullptr) {
     SynchronizeCUDADevice(__FILE__, __LINE__);
   }
 }
@@ -474,9 +475,19 @@ inline void CUDATree::Shrinkage(double rate) {
   LaunchShrinkageKernel(rate);
 }
 
+void CUDATree::ShrinkageOnStream(double rate, cudaStream_t stream) {
+  Tree::Shrinkage(rate);
+  LaunchShrinkageKernel(rate, stream);
+}
+
 inline void CUDATree::AddBias(double val) {
   Tree::AddBias(val);
   LaunchAddBiasKernel(val);
+}
+
+void CUDATree::AddBiasOnStream(double val, cudaStream_t stream) {
+  Tree::AddBias(val);
+  LaunchAddBiasKernel(val, stream);
 }
 
 bool CUDATree::LaunchSlabReadback(void* readback_staging_device, size_t readback_staging_bytes) const {
@@ -491,9 +502,9 @@ bool CUDATree::LaunchSlabReadback(void* readback_staging_device, size_t readback
 
 void CUDATree::ToHost(void* readback_staging_host, void* readback_staging_device,
                       size_t readback_staging_bytes, const std::function<void()>& after_device_copy,
-                      bool slab_in_staging) {
+                      bool slab_in_staging, cudaStream_t stream) {
   InvalidateShapCache();
-  EnsureRootInitializedOnDevice();
+  EnsureRootInitializedOnDevice(stream);
   const size_t num_leaves_size = static_cast<size_t>(std::max(num_leaves_, 0));
   const size_t n_internal = num_leaves_size > 1 ? num_leaves_size - 1 : 0;
 
@@ -510,14 +521,18 @@ void CUDATree::ToHost(void* readback_staging_host, void* readback_staging_device
     const uint8_t* slab = reinterpret_cast<const uint8_t*>(cuda_threshold_.RawData());
     const uint8_t* p = nullptr;
     if (readback_staging_device != nullptr && readback_staging_bytes >= slab_bytes) {
-      // cuda_plan key readback_kernel: copy kernel on the default stream into the caller's mapped pinned buffer
+      // cuda_plan key readback_kernel: copy kernel on stream (or default stream) into the caller's mapped pinned buffer
       // (cuda_plan key final_readback_first: already copied there and synchronized, see LaunchSlabReadback)
-      // CopyFromCUDADeviceToMappedHost syncs stream 0 before returning, so p is safe to read immediately
       if (!slab_in_staging) {
         CopyFromCUDADeviceToMappedHost(readback_staging_device, readback_staging_host, slab, slab_bytes,
-                                       __FILE__, __LINE__);
+                                       __FILE__, __LINE__, stream);
       }
       p = static_cast<const uint8_t*>(readback_staging_host);
+    } else if (stream != nullptr) {
+      staging.resize(slab_bytes);
+      CopyFromCUDADeviceToHostAsync<uint8_t>(staging.data(), slab, slab_bytes, stream, __FILE__, __LINE__);
+      CUDASUCCESS_OR_FATAL(cudaStreamSynchronize(stream));
+      p = staging.data();
     } else {
       staging.resize(slab_bytes);
       CopyFromCUDADeviceToHost<uint8_t>(staging.data(), slab, slab_bytes, __FILE__, __LINE__);
@@ -591,7 +606,11 @@ void CUDATree::ToHost(void* readback_staging_host, void* readback_staging_device
   if (num_cat_ > 0) {
     // the first num_cat_ + 1 boundaries are the record (the buffers hold max_leaves or more)
     const size_t num_boundaries = static_cast<size_t>(num_cat_) + 1;
-    if (!ReadCategoricalRecordOneCopy()) {
+    if (!ReadCategoricalRecordOneCopy(stream)) {
+      // legacy-stream copies below: wait for a non-blocking external tree stream first (as the one-copy path does)
+      if (stream != nullptr && cuda_stream_ != nullptr) {
+        CUDASUCCESS_OR_FATAL(cudaStreamSynchronize(cuda_stream_));
+      }
       SettleCategoricalRecordSizes();
       cat_boundaries_.resize(num_boundaries);
       cat_boundaries_inner_.resize(num_boundaries);
@@ -618,10 +637,10 @@ void CUDATree::ToHost(void* readback_staging_host, void* readback_staging_device
     }
   }
 
-  ShrinkHostVectorsAndReleaseDevice();
+  ShrinkHostVectorsAndReleaseDevice(stream);
 }
 
-bool CUDATree::ReadCategoricalRecordOneCopy() {
+bool CUDATree::ReadCategoricalRecordOneCopy(cudaStream_t stream) {
   // the categorical level record: the boundaries hold the word counts, so one pack kernel gathers both boundary
   // arrays and both bitsets (each up to its bound) into the arena's staging and one copy brings them over, instead
   // of four copies of which two wait for the other two's counts. When the bound passes kMaxWords (high-cardinality
@@ -647,8 +666,14 @@ bool CUDATree::ReadCategoricalRecordOneCopy() {
   if (packed.size() < total) {
     packed.resize(total);
   }
-  // legacy-stream copy: waits for the pack kernel on the (blocking) tree stream
-  CopyFromCUDADeviceToHost<uint32_t>(packed.data(), staging.RawData(), total, __FILE__, __LINE__);
+  // legacy-stream copy: waits for the pack kernel on the (blocking) tree stream;
+  // when using a non-blocking external stream, copy and sync on cuda_stream_ without touching stream 0
+  if (stream != nullptr && cuda_stream_ != nullptr) {
+    CopyFromCUDADeviceToHostAsync<uint32_t>(packed.data(), staging.RawData(), total, cuda_stream_, __FILE__, __LINE__);
+    CUDASUCCESS_OR_FATAL(cudaStreamSynchronize(cuda_stream_));
+  } else {
+    CopyFromCUDADeviceToHost<uint32_t>(packed.data(), staging.RawData(), total, __FILE__, __LINE__);
+  }
   cat_boundaries_.resize(num_boundaries);
   cat_boundaries_inner_.resize(num_boundaries);
   std::memcpy(cat_boundaries_.data(), packed.data(), num_boundaries * sizeof(int));
@@ -667,7 +692,7 @@ bool CUDATree::ReadCategoricalRecordOneCopy() {
   return true;
 }
 
-void CUDATree::ShrinkHostVectorsAndReleaseDevice() {
+void CUDATree::ShrinkHostVectorsAndReleaseDevice(cudaStream_t stream) {
   // Trim any host vector that still exceeds its exact size (ToHost and
   // RebuildFromHostSplits size all 16 directly to num_leaves_, so the common
   // path skips all 16 shrink_to_fit() reallocations).
@@ -707,7 +732,7 @@ void CUDATree::ShrinkHostVectorsAndReleaseDevice() {
   // below frees device memory (the retained leaf values are copied out on the default stream, ahead of the next
   // tree's writes to the slab): the host need not wait for the device, e.g. for a leaf-map pass queued after the
   // tree's copy (CUDASingleGPUTreeLearner::FlushEarlyLeafMap)
-  if (!(pooled_ && FalcataPlan::Get().final_readback_first)) {
+  if (stream == nullptr && !(pooled_ && FalcataPlan::Get().final_readback_first)) {
     SynchronizeCUDADevice(__FILE__, __LINE__);
   }
 
@@ -720,13 +745,19 @@ void CUDATree::ShrinkHostVectorsAndReleaseDevice() {
   // is zero per-tree cudaMalloc / sync cudaMemcpy and zero dangling pointers
   // if this tree outlives the learner.
   if (prepared_leaf_value_ != nullptr) {
-    if (cuda_leaf_value_.IsView() && num_leaves_ > 0 && num_leaves_ <= max_leaves_ &&
-        cuda_leaf_value_.Size() >= static_cast<size_t>(num_leaves_) &&
-        prepared_leaf_value_size_ == static_cast<size_t>(num_leaves_)) {
-      // cuda_plan key tree_end_prealloc: the bytes Resize would copy, into the buffer allocated at the final level,
-      // on the same legacy default stream without the host wait (the readers are later work on that stream)
-      CopyFromCUDADeviceToCUDADeviceAsync<double>(prepared_leaf_value_, cuda_leaf_value_.RawData(),
-                                                  static_cast<size_t>(num_leaves_), __FILE__, __LINE__);
+    const bool size_ok = stream != nullptr ?
+      (prepared_leaf_value_size_ >= static_cast<size_t>(num_leaves_)) :
+      (num_leaves_ <= max_leaves_ && prepared_leaf_value_size_ == static_cast<size_t>(num_leaves_));
+    if (cuda_leaf_value_.IsView() && num_leaves_ > 0 &&
+        cuda_leaf_value_.Size() >= static_cast<size_t>(num_leaves_) && size_ok) {
+      // cuda_plan key tree_end_prealloc / multiclass_concurrent: async D2D into the preallocated owned buffer
+      if (stream != nullptr) {
+        CopyFromCUDADeviceToCUDADeviceAsync<double>(prepared_leaf_value_, cuda_leaf_value_.RawData(),
+                                                    static_cast<size_t>(num_leaves_), stream, __FILE__, __LINE__);
+      } else {
+        CopyFromCUDADeviceToCUDADeviceAsync<double>(prepared_leaf_value_, cuda_leaf_value_.RawData(),
+                                                    static_cast<size_t>(num_leaves_), __FILE__, __LINE__);
+      }
       cuda_leaf_value_.Adopt(prepared_leaf_value_, static_cast<size_t>(num_leaves_));
     } else {
       DeallocateCUDAMemory<double>(&prepared_leaf_value_, __FILE__, __LINE__);
@@ -738,14 +769,28 @@ void CUDATree::ShrinkHostVectorsAndReleaseDevice() {
       cuda_leaf_value_.Size() >= static_cast<size_t>(num_leaves_)) {
     const size_t n_leaves = static_cast<size_t>(num_leaves_);
     auto alloc = leaf_arena_->Allocate(n_leaves);
-    CopyFromCUDADeviceToCUDADeviceAsync<double>(alloc.first, cuda_leaf_value_.RawData(),
-                                                n_leaves, __FILE__, __LINE__);
+    if (stream != nullptr) {
+      CopyFromCUDADeviceToCUDADeviceAsync<double>(alloc.first, cuda_leaf_value_.RawData(),
+                                                  n_leaves, stream, __FILE__, __LINE__);
+    } else {
+      CopyFromCUDADeviceToCUDADeviceAsync<double>(alloc.first, cuda_leaf_value_.RawData(),
+                                                  n_leaves, __FILE__, __LINE__);
+    }
     retained_leaf_slab_ = std::move(alloc.second);
     cuda_leaf_value_.SetView(alloc.first, n_leaves);
   }
   leaf_arena_ = nullptr;
+  if (stream != nullptr && cuda_leaf_value_.IsView() && num_leaves_ > 0) {
+    // materialize on `stream` without touching stream 0
+    double* owned = nullptr;
+    AllocateCUDAMemory<double>(&owned, static_cast<size_t>(num_leaves_), __FILE__, __LINE__);
+    CopyFromCUDADeviceToCUDADeviceAsync<double>(owned, cuda_leaf_value_.RawData(),
+                                                static_cast<size_t>(num_leaves_), stream, __FILE__, __LINE__);
+    cuda_leaf_value_.Adopt(owned, static_cast<size_t>(num_leaves_));
+  }
   if (retained_leaf_slab_ == nullptr) {
-    if (num_leaves_ > 0 && num_leaves_ < max_leaves_ && cuda_leaf_value_.Size() > 0) {
+    if (num_leaves_ > 0 && num_leaves_ < max_leaves_ && cuda_leaf_value_.Size() > 0 &&
+        cuda_leaf_value_.Size() != static_cast<size_t>(num_leaves_)) {
       cuda_leaf_value_.Resize(static_cast<size_t>(num_leaves_));
     }
     cuda_leaf_value_.Materialize();
@@ -772,7 +817,7 @@ void CUDATree::ShrinkHostVectorsAndReleaseDevice() {
   cuda_internal_count_.Clear();
   cuda_split_gain_.Clear();
   cuda_batch_splits_.Clear();
-  ReturnCategoricalArena();
+  ReturnCategoricalArena(stream);
 
   // Release the per-tree CUDA stream — only destroy it if this tree created it.
   if (cuda_stream_ != nullptr) {
@@ -784,30 +829,46 @@ void CUDATree::ShrinkHostVectorsAndReleaseDevice() {
   }
 }
 
-void CUDATree::ReturnCategoricalArena() {
+void CUDATree::ReturnCategoricalArena(cudaStream_t stream) {
   if (cat_arena_ == nullptr) {
     return;
   }
   // a record SplitLevel left pending (no ToHost in between) gets its exact sizes first
   SettleCategoricalRecordSizes();
   // AddPredictionToScore traverses this tree's categorical nodes through the inner bitsets for the tree's whole
-  // lifetime: copy the record into refcounted arena slices on stream 0 (async D2D, no per-tree cudaMalloc/cudaFree).
-  // The copies are ordered on the default stream after the blocking tree stream and before the next tree's writes to
-  // the arena. A tree whose device record is empty (the selective flow builds categorical splits on the host) keeps
-  // none, as before: prediction uploads them from the host vectors.
+  // lifetime: copy the record into refcounted arena slices (async D2D, no per-tree cudaMalloc/cudaFree).
+  // Without a stream the copies are ordered on the default stream after the blocking tree stream and before the next
+  // tree's writes to the arena. With one (multiclass_concurrent: the slot's exec stream) the slot's streams are
+  // non-blocking, so the copies go on that stream and the tree stream waits for them: the next tree on the slot (a
+  // later wave) writes the arena on those two streams. A tree whose device record is empty (the selective flow builds
+  // categorical splits on the host) keeps none, as before: prediction uploads them from the host vectors.
   CUDAVector<uint32_t> kept_bitset_inner;
   CUDAVector<int> kept_boundaries_inner;
   if (num_cat_ > 0 && cuda_bitset_inner_.Size() > 0) {
     const size_t num_words = cuda_bitset_inner_.Size();
     const size_t num_boundaries = static_cast<size_t>(num_cat_) + 1;
     auto words_alloc = cat_arena_->kept_bitset_inner_arena.Allocate(num_words);
-    CopyFromCUDADeviceToCUDADeviceAsync<uint32_t>(words_alloc.first, cuda_bitset_inner_.RawData(),
-                                                  num_words, __FILE__, __LINE__);
+    auto boundaries_alloc = cat_arena_->kept_boundaries_inner_arena.Allocate(num_boundaries);
+    if (stream != nullptr) {
+      CopyFromCUDADeviceToCUDADeviceAsync<uint32_t>(words_alloc.first, cuda_bitset_inner_.RawData(),
+                                                    num_words, stream, __FILE__, __LINE__);
+      CopyFromCUDADeviceToCUDADeviceAsync<int>(boundaries_alloc.first, cuda_cat_boundaries_inner_.RawData(),
+                                               num_boundaries, stream, __FILE__, __LINE__);
+      if (cuda_stream_ != nullptr && cuda_stream_ != stream) {
+        cudaEvent_t copied = nullptr;
+        CUDASUCCESS_OR_FATAL(cudaEventCreateWithFlags(&copied, cudaEventDisableTiming));
+        CUDASUCCESS_OR_FATAL(cudaEventRecord(copied, stream));
+        CUDASUCCESS_OR_FATAL(cudaStreamWaitEvent(cuda_stream_, copied, 0));
+        CUDASUCCESS_OR_FATAL(cudaEventDestroy(copied));
+      }
+    } else {
+      CopyFromCUDADeviceToCUDADeviceAsync<uint32_t>(words_alloc.first, cuda_bitset_inner_.RawData(),
+                                                    num_words, __FILE__, __LINE__);
+      CopyFromCUDADeviceToCUDADeviceAsync<int>(boundaries_alloc.first, cuda_cat_boundaries_inner_.RawData(),
+                                               num_boundaries, __FILE__, __LINE__);
+    }
     retained_bitset_inner_slab_ = std::move(words_alloc.second);
     kept_bitset_inner.SetView(words_alloc.first, num_words);
-    auto boundaries_alloc = cat_arena_->kept_boundaries_inner_arena.Allocate(num_boundaries);
-    CopyFromCUDADeviceToCUDADeviceAsync<int>(boundaries_alloc.first, cuda_cat_boundaries_inner_.RawData(),
-                                             num_boundaries, __FILE__, __LINE__);
     retained_boundaries_inner_slab_ = std::move(boundaries_alloc.second);
     kept_boundaries_inner.SetView(boundaries_alloc.first, num_boundaries);
   }
@@ -825,7 +886,7 @@ void CUDATree::ReturnCategoricalArena() {
   cat_arena_ = nullptr;
 }
 
-void CUDATree::RebuildFromHostSplits(const std::vector<CUDATreeHostSplit>& splits) {
+void CUDATree::RebuildFromHostSplits(const std::vector<CUDATreeHostSplit>& splits, cudaStream_t stream) {
   InvalidateShapCache();
   // Host replay of SplitKernel, one split at a time in classic (greedy) order.
   // Size all 16 host vectors once directly to the exact final split/leaf counts.
@@ -932,9 +993,38 @@ void CUDATree::RebuildFromHostSplits(const std::vector<CUDATreeHostSplit>& split
     RecordBranchFeatures(leaf_index, num_leaves_, s.real_feature_index);
     ++num_leaves_;
   }
-  // upload the final leaf values directly into the chunked leaf arena when
-  // available (skipping an intermediate pooled-slab copy); AddPredictionToScore,
+  // upload the final leaf values directly into the preallocated buffer or chunked leaf arena
+  // when available (skipping an intermediate pooled-slab copy); AddPredictionToScore,
   // Shrinkage and the leaf renewal kernels read them.
+  if (stream != nullptr) {
+    if (prepared_leaf_value_ != nullptr && prepared_leaf_value_size_ >= static_cast<size_t>(num_leaves_) &&
+        cuda_leaf_value_.IsView()) {
+      CopyFromHostToCUDADeviceAsync<double>(prepared_leaf_value_, leaf_value_.data(),
+        static_cast<size_t>(num_leaves_), stream, __FILE__, __LINE__);
+      cuda_leaf_value_.Adopt(prepared_leaf_value_, static_cast<size_t>(num_leaves_));
+      prepared_leaf_value_ = nullptr;
+      prepared_leaf_value_size_ = 0;
+    } else if (leaf_arena_ != nullptr && num_leaves_ > 0) {
+      const size_t n_leaves_u = static_cast<size_t>(num_leaves_);
+      auto alloc = leaf_arena_->Allocate(n_leaves_u);
+      CopyFromHostToCUDADeviceAsync<double>(alloc.first, leaf_value_.data(), n_leaves_u, stream, __FILE__, __LINE__);
+      retained_leaf_slab_ = std::move(alloc.second);
+      cuda_leaf_value_.SetView(alloc.first, n_leaves_u);
+      leaf_arena_ = nullptr;
+    } else {
+      CopyFromHostToCUDADeviceAsync<double>(cuda_leaf_value_.RawData(), leaf_value_.data(),
+        static_cast<size_t>(num_leaves_), stream, __FILE__, __LINE__);
+    }
+    if (leaf_value_dim_ > 1) {
+      CopyFromHostToCUDADeviceAsync<double>(cuda_leaf_values_vec_.RawData(), leaf_values_vec_.data(),
+        static_cast<size_t>(num_leaves_) * leaf_value_dim_, stream, __FILE__, __LINE__);
+    }
+    // Wait for the small host-to-device leaf_value_ upload before returning so a caller's
+    // immediate ShrinkageOnStream() cannot mutate host leaf_value_ while the H2D is in flight.
+    CUDASUCCESS_OR_FATAL(cudaStreamSynchronize(stream));
+    ShrinkHostVectorsAndReleaseDevice(stream);
+    return;
+  }
   if (leaf_arena_ != nullptr && num_leaves_ > 0) {
     const size_t n_leaves_u = static_cast<size_t>(num_leaves_);
     auto alloc = leaf_arena_->Allocate(n_leaves_u);
@@ -950,11 +1040,21 @@ void CUDATree::RebuildFromHostSplits(const std::vector<CUDATreeHostSplit>& split
     CopyFromHostToCUDADevice<double>(cuda_leaf_values_vec_.RawData(), leaf_values_vec_.data(),
       static_cast<size_t>(num_leaves_) * leaf_value_dim_, __FILE__, __LINE__);
   }
-  ShrinkHostVectorsAndReleaseDevice();
+  ShrinkHostVectorsAndReleaseDevice(stream);
 }
 
-void CUDATree::SyncLeafOutputFromHostToCUDA() {
-  EnsureRootInitializedOnDevice();
+void CUDATree::SyncLeafOutputFromHostToCUDA(cudaStream_t stream) {
+  EnsureRootInitializedOnDevice(stream);
+  if (stream != nullptr) {
+    CopyFromHostToCUDADeviceAsync<double>(cuda_leaf_value_.RawData(), leaf_value_.data(), leaf_value_.size(), stream,
+                                          __FILE__, __LINE__);
+    if (leaf_value_dim_ > 1) {
+      const size_t count = std::min(leaf_values_vec_.size(), cuda_leaf_values_vec_.Size());
+      CopyFromHostToCUDADeviceAsync<double>(cuda_leaf_values_vec_.RawData(), leaf_values_vec_.data(), count, stream,
+                                            __FILE__, __LINE__);
+    }
+    return;
+  }
   CopyFromHostToCUDADevice<double>(cuda_leaf_value_.RawData(), leaf_value_.data(), leaf_value_.size(), __FILE__, __LINE__);
   if (leaf_value_dim_ > 1) {
     const size_t count = std::min(leaf_values_vec_.size(), cuda_leaf_values_vec_.Size());

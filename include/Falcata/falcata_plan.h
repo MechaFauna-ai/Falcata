@@ -1110,6 +1110,11 @@ struct FalcataPlan {
   // the main array; bagged trees before the bag is copied into it (a new bag, or RestoreBagOrder's copy at every score
   // update, which also covers a bag kept for several trees). No row is read from the swapped-out buffer: bit-identical.
   bool index_parity_canonical = true;  // key: index_parity_canonical
+  // single-host-thread multi-stream concurrent multiclass GBDT round execution:
+  // each class tree of an iteration runs on its own non-blocking CUDA stream and
+  // learner slot (sharing immutable column/row data), overlapping GPU execution
+  // across classes and eliminating per-class host-GPU stalls. Bit-identical.
+  bool multiclass_concurrent = true;  // key: multiclass_concurrent
   // partition-ordered quantized grad/hess ping-pong buffer (int32 per row x 2): maintained in lockstep with
   // cuda_data_indices_ by the batched level apply (SplitLevelBatched / LaunchDeviceLevelApply), so level >= 1
   // quantized histogram constructs read each row's packed (grad, hess) sequentially/coalesced alongside data_indices
