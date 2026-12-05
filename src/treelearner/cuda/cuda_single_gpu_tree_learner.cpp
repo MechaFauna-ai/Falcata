@@ -7970,9 +7970,8 @@ void CUDASingleGPUTreeLearner::ResetConfig(const Config* config) {
     leaf_sum_hessians_.resize(config_->num_leaves, 0.0f);
     if (cuda_gradient_discretizer_ != nullptr) {
       // Host bookkeeping of histogram widths is leaf-indexed as well. A budget increase must not index the old
-      // vectors; reinitialize only the base metadata, retaining the device residuals and stochastic tree counter.
-      cuda_gradient_discretizer_->GradientDiscretizer::Init(
-        num_data_, config_->num_leaves, train_data_->num_features(), train_data_);
+      // vectors; reinitialize only the leaf metadata, retaining the device residuals and stochastic tree counter.
+      cuda_gradient_discretizer_->InitLeafMetadata(config_->num_leaves);
       cuda_leaf_gradient_stat_buffer_.Resize(config_->num_leaves);
       cuda_leaf_hessian_stat_buffer_.Resize(config_->num_leaves);
     }

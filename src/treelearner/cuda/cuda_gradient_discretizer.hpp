@@ -165,9 +165,27 @@ class CUDAGradientDiscretizer: public GradientDiscretizer, public NCCLInfo {
     ef_inbag_count_ = inbag_count;
   }
 
+  /*! \brief Initialize only the host leaf-indexed histogram bit-width metadata
+   *  used by the CUDA tree learner. Skips GradientDiscretizer::Init's per-row
+   *  host gradient/hessian buffers and std::mt19937 random tables, which CUDA
+   *  never reads (CUDA discretizes on device with in-kernel Philox noise). */
+  void InitLeafMetadata(const int num_leaves) {
+    max_gradient_abs_ = 0.0f;
+    max_hessian_abs_ = 0.0f;
+    gradient_scale_ = 0.0f;
+    hessian_scale_ = 0.0f;
+    inverse_gradient_scale_ = 0.0f;
+    inverse_hessian_scale_ = 0.0f;
+    num_leaves_ = num_leaves;
+    leaf_num_bits_in_histogram_bin_.assign(num_leaves_, 0);
+    node_num_bits_in_histogram_bin_.assign(num_leaves_, 0);
+    global_leaf_num_bits_in_histogram_bin_.assign(num_leaves_, 0);
+    global_node_num_bits_in_histogram_bin_.assign(num_leaves_, 0);
+  }
+
   void Init(const data_size_t num_data, const int num_leaves,
-    const int num_features, const Dataset* train_data) override {
-    GradientDiscretizer::Init(num_data, num_leaves, num_features, train_data);
+    const int /*num_features*/, const Dataset* /*train_data*/) override {
+    InitLeafMetadata(num_leaves);
     // Each data point stores an int16 gradient and an int16 hessian (see
     // DiscretizeGradientsKernel, which writes through an int16_t* view). That is
     // 2 * sizeof(int16_t) = 4 bytes per data point. The buffer is int8_t, so it
