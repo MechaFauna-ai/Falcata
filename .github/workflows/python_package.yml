@@ -118,41 +118,6 @@ jobs:
             compiler: clang-17
             python_version: '3.14'
             in-ubuntu-base-container: 'true'
-          #########################
-          # OpenCL-based GPU jobs #
-          #########################
-          # clang-17 jobs are run on machines with actual GPUs because
-          # the package built with that compiler toolchain can't target the
-          # CPUs on GitHub's runners.
-          #
-          # ref: https://github.com/lightgbm-org/LightGBM/pull/7096/files#r2590879590
-          # TODO(jameslamb): restore these GPU jobs when we've clarified handling of GPU CI
-          #             ref: https://github.com/lightgbm-org/LightGBM/issues/7187
-          # - os: github-hosted-linux-gpu-amd64
-          #   container: nvcr.io/nvidia/cuda:12.9.1-devel-ubuntu22.04
-          #   os-display-name: ubuntu22.04-with-gpu
-          #   task: bdist
-          #   compiler: clang-17
-          #   method: wheel
-          #   python_version: '3.11'
-          #   in-ubuntu-base-container: 'true'
-          # - os: github-hosted-linux-gpu-amd64
-          #   container: nvcr.io/nvidia/cuda:12.9.1-devel-ubuntu22.04
-          #   os-display-name: ubuntu22.04-with-gpu
-          #   task: gpu
-          #   compiler: clang-17
-          #   method: source
-          #   python_version: '3.12'
-          #   in-ubuntu-base-container: 'true'
-          - os: ubuntu-latest
-            container: &manylinux_amd64_image ghcr.io/lightgbm-org/lightgbm-vsts-agent:manylinux_2_28_x86_64
-            os-display-name: &manylinux_amd64_display_name 'manylinux_2_28'
-            task: gpu
-            method: source
-            compiler: gcc
-            python_version: '3.14'
-            in-ubuntu-base-container: 'false'
-            setup-conda: 'false'
           ############
           # MPI jobs #
           ############
@@ -162,8 +127,8 @@ jobs:
             method: source
             python_version: '3.12'
           - os: ubuntu-latest
-            container: *manylinux_amd64_image
-            os-display-name: *manylinux_amd64_display_name
+            container: &manylinux_amd64_image ghcr.io/lightgbm-org/lightgbm-vsts-agent:manylinux_2_28_x86_64
+            os-display-name: &manylinux_amd64_display_name 'manylinux_2_28'
             task: mpi
             compiler: gcc
             method: source
@@ -326,11 +291,6 @@ jobs:
           export PRODUCES_ARTIFACTS="${{ matrix.produces-artifacts }}"
           $GITHUB_WORKSPACE/.ci/setup.sh || exit 1
           $GITHUB_WORKSPACE/.ci/test.sh || exit 1
-      - name: Install OpenCL on Windows
-        if: startsWith(matrix.os, 'windows') && (matrix.task == 'bdist')
-        shell: pwsh -command ". {0}"
-        run: |
-          & "$env:GITHUB_WORKSPACE/.ci/install-opencl.ps1"
       # 'conda init powershell' needs to be run in a separate process
       # ref: https://docs.conda.io/projects/conda/en/stable/dev-guide/deep-dives/activation.html
       - name: Initialize conda on Windows

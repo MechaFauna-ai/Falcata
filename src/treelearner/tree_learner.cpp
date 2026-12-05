@@ -9,7 +9,6 @@
 #include <string>
 #include <unordered_map>
 
-#include "gpu_tree_learner.h"
 #include "linear_tree_learner.h"
 #include "parallel_tree_learner.h"
 #include "serial_tree_learner.h"
@@ -20,8 +19,7 @@ namespace Falcata {
 namespace {
 
 // Build the standard serial / parallel / linear family on top of a given base
-// learner. CPU and OpenCL share this exact structure -- only the base learner
-// differs -- so it lives here once instead of being copy-pasted per backend.
+// learner.
 template <typename Base>
 TreeLearner* MakeSerialFamily(const std::string& learner_type, const Config* config) {
   if (learner_type == std::string("serial")) {
@@ -44,9 +42,9 @@ TreeLearner* MakeSerialFamily(const std::string& learner_type, const Config* con
 TreeLearner* TreeLearner::CreateTreeLearner(const std::string& learner_type, const std::string& device_type,
                                             const Config* config, const bool boosting_on_cuda) {
   // Raw C++ callers can bypass Config::Set; host learners require float gradients.
-  if ((device_type == "cpu" || device_type == "gpu") && config->use_quantized_grad) {
+  if (device_type == "cpu" && config->use_quantized_grad) {
     Log::Fatal("Quantized training requires device_type=cuda in Falcata; "
-               "use quant_mode=none for CPU or OpenCL training.");
+               "use quant_mode=none for CPU training.");
   }
   // Backend SPI. Each entry maps a device_type to a factory that produces a
   // TreeLearner (the backend interface). Adding a new backend is a one-line
@@ -57,10 +55,6 @@ TreeLearner* TreeLearner::CreateTreeLearner(const std::string& learner_type, con
   static const std::unordered_map<std::string, Factory> registry = {
     {"cpu", [](const std::string& lt, const Config* c, bool) {
       return MakeSerialFamily<SerialTreeLearner>(lt, c);
-    }},
-    // device_type=gpu is the OpenCL learner
-    {"gpu", [](const std::string& lt, const Config* c, bool) {
-      return MakeSerialFamily<GPUTreeLearner>(lt, c);
     }},
     // linear_tree is handled inside CUDASingleGPUTreeLearner (InitLinearTreeCUDA), not via LinearTreeLearner
     {"cuda", [](const std::string& lt, const Config* c, bool on_cuda) -> TreeLearner* {

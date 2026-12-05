@@ -52,7 +52,6 @@ OBJECTS = \
     treelearner/feature_histogram.o \
     treelearner/feature_histogram_numerical.o \
     treelearner/feature_parallel_tree_learner.o \
-    treelearner/gpu_tree_learner.o \
     treelearner/gradient_discretizer.o \
     treelearner/linear_leaf_solver.o \
     treelearner/linear_tree_learner.o \

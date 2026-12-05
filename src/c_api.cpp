@@ -1163,8 +1163,8 @@ class Booster {
          old_config.device_type == std::string("cuda"))) {
       // CUDA needs device-specific metadata baked in at construction; switching
       // a Dataset to/from cuda after the fact leaves cuda_metadata_ unset and
-      // SIGSEGVs. cpu<->gpu (OpenCL) reuse is safe and supported upstream
-      // (see test_dual.py::test_cpu_and_gpu_work), so only guard the cuda case.
+      // SIGSEGVs. cpu is the only other device type, so guarding the cuda case
+      // covers every switch.
       Log::Fatal("Cannot change device_type to/from cuda after constructed Dataset handle.");
     }
     if (new_param.count("max_bin") &&

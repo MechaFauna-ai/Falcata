@@ -116,11 +116,7 @@ if ($env:PYTHON_VERSION -eq "3.10") {
     Write-Output "conda list:"
     conda list -n $env:CONDA_ENV
 
-    # 'bdist' job invokes 'RefreshEnv' to update PATH from the registry (which may have been modified
-    # by building in OpenCL support), so defer activating the conda environment until later for those builds.
-    if ($env:TASK -ne "bdist") {
-        conda activate $env:CONDA_ENV
-    }
+    conda activate $env:CONDA_ENV
 }
 
 Set-Location "$env:BUILD_SOURCESDIRECTORY"
@@ -135,19 +131,6 @@ if ($env:TASK -eq "regular") {
     sh ./.ci/check-python-dists.sh ./dist ; Assert-Output $?
     Set-Location dist; pip install --no-deps @(Get-ChildItem *.gz) -v ; Assert-Output $?
 } elseif ($env:TASK -eq "bdist") {
-    # Import the Chocolatey profile module so that the RefreshEnv command
-    # invoked below properly updates the current PowerShell session environment.
-    $module = "$env:ChocolateyInstall\helpers\chocolateyProfile.psm1"
-    Import-Module "$module" ; Assert-Output $?
-    RefreshEnv
-
-    Write-Output "Current OpenCL drivers:"
-    Get-ItemProperty -Path Registry::HKEY_LOCAL_MACHINE\SOFTWARE\Khronos\OpenCL\Vendors
-
-    # (re-) activate conda environment, in case any activation logic was overridden by that 'RefreshEnv' call above
-    conda activate $env:CONDA_ENV
-
-    # TODO: restore --integrated-opencl as part of https://github.com/lightgbm-org/LightGBM/issues/6968
     sh "build-python.sh" bdist_wheel ; Assert-Output $?
     sh ./.ci/check-python-dists.sh ./dist ; Assert-Output $?
     Set-Location dist; pip install --no-deps @(Get-ChildItem *py3-none-win_amd64.whl) ; Assert-Output $?
@@ -166,12 +149,6 @@ if (($env:TASK -eq "sdist") -or (($env:APPVEYOR -eq "true") -and ($env:TASK -eq 
 } else {
     $tests = "$env:BUILD_SOURCESDIRECTORY/tests"
 }
-if ($env:TASK -eq "bdist") {
-    # Make sure we can do both CPU and GPU; see tests/python_package_test/test_dual.py
-    # TODO: set FALCATA_TEST_DUAL_CPU_GPU back to "1" as part of https://github.com/lightgbm-org/LightGBM/issues/6968
-    $env:FALCATA_TEST_DUAL_CPU_GPU = "0"
-}
-
 pytest -ra $tests ; Assert-Output $?
 
 if (($env:TASK -eq "regular") -or (($env:APPVEYOR -eq "true") -and ($env:TASK -eq "python"))) {

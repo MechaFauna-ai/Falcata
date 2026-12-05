@@ -49,7 +49,7 @@ default. A CPU-only build exists, but it is not what the project is for:
    pip install falcata --config-settings=cmake.define.USE_CUDA=OFF
 
 The rest of this page covers building the CLI, the R package and the language
-bindings from a checkout, plus the CPU, MPI and legacy OpenCL configurations.
+bindings from a checkout, plus the CPU and MPI configurations.
 
 Versioning
 ~~~~~~~~~~
@@ -621,121 +621,10 @@ gcc
      cmake -B build -S . -DUSE_MPI=ON
      cmake --build build -j4
 
-Build GPU Version
-~~~~~~~~~~~~~~~~~
-
-Windows
-^^^^^^^
-
-On Windows, a GPU version of Falcata (``device_type=gpu``) can be built using
-
-- **OpenCL**, **Boost**, **CMake** and **VS Build Tools**;
-- **OpenCL**, **Boost**, **CMake** and **MinGW**.
-
-If you use **MinGW**, the build procedure is similar to the build on Linux.
-
-Following procedure is for the **MSVC** (Microsoft Visual C++) build.
-
-1. Install `Git for Windows`_, `CMake`_ and `VS Build Tools`_ (**VS Build Tools** is not needed if **Visual Studio** is installed).
-
-2. Install **OpenCL** for Windows. The installation depends on the brand (NVIDIA, AMD, Intel) of your GPU card.
-
-   - For running on Intel, get `Intel SDK for OpenCL`_.
-
-   - For running on AMD, get AMD APP SDK.
-
-   - For running on NVIDIA, get `CUDA Toolkit`_.
-
-
-3. Install `Boost Binaries`_.
-
-   **Note**: Match your Visual C++ version:
-
-   Visual Studio 2017 -> ``msvc-14.1-64.exe``,
-
-   Visual Studio 2019 -> ``msvc-14.2-64.exe``,
-
-   Visual Studio 2022 -> ``msvc-14.3-64.exe``.
-
-4. Run the following commands:
-
-   .. code:: console
-
-     git clone --recursive https://github.com/MechaFauna-ai/Falcata
-     cd Falcata
-     cmake -B build -S . -A x64 -DUSE_GPU=ON -DBOOST_ROOT=C:/local/boost_1_63_0 -DBOOST_LIBRARYDIR=C:/local/boost_1_63_0/lib64-msvc-14.3
-     # if you have installed NVIDIA CUDA to a customized location, you should specify paths to OpenCL headers and library like the following:
-     # cmake -B build -S . -A x64 -DUSE_GPU=ON -DBOOST_ROOT=C:/local/boost_1_63_0 -DBOOST_LIBRARYDIR=C:/local/boost_1_63_0/lib64-msvc-14.3 -DOpenCL_LIBRARY="C:/Program Files/NVIDIA GPU Computing Toolkit/CUDA/v10.0/lib/x64/OpenCL.lib" -DOpenCL_INCLUDE_DIR="C:/Program Files/NVIDIA GPU Computing Toolkit/CUDA/v10.0/include"
-     cmake --build build --target ALL_BUILD --config Release
-
-   **Note**: ``C:/local/boost_1_63_0`` and ``C:/local/boost_1_63_0/lib64-msvc-14.3`` are locations of your **Boost** binaries (assuming you've downloaded 1.63.0 version for Visual Studio 2022).
-
-The ``.exe`` and ``.dll`` files will be in ``Falcata/Release`` folder.
-
-Linux
-^^^^^
-
-On Linux, a GPU version of Falcata (``device_type=gpu``) can be built using
-
-- **CMake**, **OpenCL**, **Boost** and **gcc**;
-- **CMake**, **OpenCL**, **Boost** and **Clang**.
-
-**OpenCL** headers and libraries are usually provided by GPU manufacture.
-The generic OpenCL ICD packages (for example, Debian packages ``ocl-icd-libopencl1``, ``ocl-icd-opencl-dev``, ``pocl-opencl-icd``) can also be used.
-
-Required **Boost** libraries (Boost.Align, Boost.System, Boost.Filesystem, Boost.Chrono) should be provided by the following Debian packages: ``libboost-dev``, ``libboost-system-dev``, ``libboost-filesystem-dev``, ``libboost-chrono-dev``.
-
-After compilation the executable and ``.so`` files will be in ``Falcata/`` folder.
-
-gcc
-***
-
-1. Install `CMake`_, **gcc**, **OpenCL** and **Boost**.
-
-2. Run the following commands:
-
-   .. code:: sh
-
-     git clone --recursive https://github.com/MechaFauna-ai/Falcata
-     cd Falcata
-     cmake -B build -S . -DUSE_GPU=ON
-     # if you have installed NVIDIA CUDA to a customized location, you should specify paths to OpenCL headers and library like the following:
-     # cmake -B build -S . -DUSE_GPU=ON -DOpenCL_LIBRARY=/usr/local/cuda/lib64/libOpenCL.so -DOpenCL_INCLUDE_DIR=/usr/local/cuda/include/
-     cmake --build build -j4
-
-Clang
-*****
-
-1. Install `CMake`_, **Clang**, **OpenMP**, **OpenCL** and **Boost**.
-
-2. Run the following commands:
-
-   .. code:: sh
-
-     git clone --recursive https://github.com/MechaFauna-ai/Falcata
-     cd Falcata
-     export CXX=clang++-14 CC=clang-14  # replace "14" with version of Clang installed on your machine
-     cmake -B build -S . -DUSE_GPU=ON
-     # if you have installed NVIDIA CUDA to a customized location, you should specify paths to OpenCL headers and library like the following:
-     # cmake -B build -S . -DUSE_GPU=ON -DOpenCL_LIBRARY=/usr/local/cuda/lib64/libOpenCL.so -DOpenCL_INCLUDE_DIR=/usr/local/cuda/include/
-     cmake --build build -j4
-
-macOS
-^^^^^
-
-The GPU version is not supported on macOS.
-
-Docker
-^^^^^^
-
-Refer to the `Docker folder <https://github.com/MechaFauna-ai/Falcata/tree/master/docker>`__.
-
 Build CUDA Version
 ~~~~~~~~~~~~~~~~~~
 
-The `original GPU version <#build-gpu-version>`__ of Falcata (``device_type=gpu``) is based on OpenCL, and only computes histograms on GPUs, with other parts of training in CPUs.
-
-The CUDA-based version (``device_type=cuda``) is a separate implementation that runs significantly faster by putting all the training process on GPUs. It also supports multi-GPU training on a single machine (distributed multi-machine training is CPU-only; see `Features <./Features.rst>`__).
+The CUDA-based version (``device_type=cuda``) puts the whole training process on GPUs. It also supports multi-GPU training on a single machine (distributed multi-machine training is CPU-only; see `Features <./Features.rst>`__).
 Use this version on Linux or Windows with an NVIDIA GPU with compute capability 6.0 or higher (7.5+ with recent CUDA toolkits, which have dropped older architectures).
 
 Windows
@@ -851,15 +740,12 @@ The CUDA version is not supported on macOS.
 Build ROCm Version
 ~~~~~~~~~~~~~~~~~~
 
-The `original GPU version <#build-gpu-version>`__ of Falcata (``device_type=gpu``) is based on OpenCL.
-
 The ROCm-based version (``device_type=cuda``) is a separate implementation. Yes, the ROCm version reuses the ``device_type=cuda`` as a convenience for users.  Use this version in Linux environments with an AMD GPU.
 
 Windows
 ^^^^^^^
 
 The ROCm version is not supported on Windows.
-Use the `GPU version <#build-gpu-version>`__ (``device_type=gpu``) for GPU acceleration on Windows.
 
 Linux
 ^^^^^
@@ -1202,11 +1088,7 @@ gcc
 
 .. _Open MPI: https://www.open-mpi.org/
 
-.. _Intel SDK for OpenCL: https://software.intel.com/en-us/articles/opencl-drivers
-
 .. _CUDA Toolkit: https://developer.nvidia.com/cuda-downloads
-
-.. _Boost Binaries: https://sourceforge.net/projects/boost/files/boost-binaries/
 
 .. _SWIG: https://www.swig.org/download.html
 

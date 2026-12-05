@@ -7,7 +7,6 @@
 * [Installation](#installation)
     - [Installing the CRAN-style Tarball](#installing-the-cran-package)
     - [Installing from Source with CMake](#install)
-    - [Installing a GPU-enabled Build](#installing-a-gpu-enabled-build)
     - [Installing Precompiled Binaries](#installing-precompiled-binaries)
     - [Installing from a Pre-compiled lib_falcata](#lib_falcata)
 * [Examples](#examples)
@@ -25,7 +24,7 @@ Falcata is not published to CRAN; install by building the CRAN-style tarball loc
 
 If you experience any issues with that, try ["Installing from Source with CMake"](#install). This can produce a more efficient version of the library on Windows systems with Visual Studio.
 
-To build a GPU-enabled version of the package, follow the steps in ["Installing a GPU-enabled Build"](#installing-a-gpu-enabled-build). Note: the R package supports CPU and the legacy OpenCL backend only; Falcata's primary CUDA backend is currently available from the Python package and the CLI.
+Note: the R package supports the CPU backend only; Falcata's primary CUDA backend is currently available from the Python package and the CLI.
 
 If any of the above options do not work for you or do not meet your needs, please let the maintainers know by [opening an issue](https://github.com/MechaFauna-ai/Falcata/issues).
 
@@ -163,42 +162,10 @@ The `build_r.R` script builds the package in a temporary directory called `falca
     - by default, this script uses single-thread compilation
     - for best results, set `-j` to the number of physical CPUs
 - `--skip-install`: Build the package tarball, but do not install it.
-- `--use-gpu`: Build a GPU-enabled version of the library.
 - `--use-mingw`: Force the use of MinGW toolchain, regardless of R version.
 - `--use-msys2`: Force the use of MSYS2 toolchain, regardless of R version.
 
 Note: for the build with Visual Studio/VS Build Tools in Windows, you should use the Windows CMD or PowerShell.
-
-### Installing a GPU-enabled Build
-
-You will need to install Boost and OpenCL first: details for installation can be found in [Installation-Guide](https://github.com/MechaFauna-ai/Falcata/blob/master/docs/Installation-Guide.rst#build-gpu-version).
-
-After installing these other libraries, follow the steps in ["Installing from Source with CMake"](#install). When you reach the step that mentions `build_r.R`, pass the flag `--use-gpu`.
-
-```shell
-Rscript build_r.R --use-gpu
-```
-
-You may also need or want to provide additional configuration, depending on your setup. For example, you may need to provide locations for Boost and OpenCL.
-
-```shell
-Rscript build_r.R \
-    --use-gpu \
-    --opencl-library=/usr/lib/x86_64-linux-gnu/libOpenCL.so \
-    --boost-librarydir=/usr/lib/x86_64-linux-gnu
-```
-
-The following options correspond to the [CMake FindBoost options](https://cmake.org/cmake/help/latest/module/FindBoost.html) by the same names.
-
-* `--boost-root`
-* `--boost-dir`
-* `--boost-include-dir`
-* `--boost-librarydir`
-
-The following options correspond to the [CMake FindOpenCL options](https://cmake.org/cmake/help/latest/module/FindOpenCL.html) by the same names.
-
-* `--opencl-include-dir`
-* `--opencl-library`
 
 ### Installing Precompiled Binaries
 

@@ -73,6 +73,12 @@ should stay that way: they appear in saved models, in user configs, and in
 every tuning artifact. Falcata-specific additions use their own names
 (`quant_mode`, `cuda_precision`, `cuda_plan`).
 
+This holds for the names of removed features too. The legacy OpenCL backend is
+gone, but `gpu_platform_id` still parses (it has no effect) and is still
+written to saved models, so LightGBM configs and models that carry it keep
+loading. The value `device_type=gpu` logs a deprecation warning and routes to
+`device_type=cuda`, so a LightGBM config that asks for the GPU still gets it.
+
 ## Versioning
 
 Falcata versions independently of LightGBM, starting at **1.0.0** (semver).

@@ -645,13 +645,4 @@ template Tree* LinearTreeLearner<SerialTreeLearner>::FitByExistingTree(const Tre
 template Tree* LinearTreeLearner<SerialTreeLearner>::FitByExistingTree(const Tree* old_tree, const std::vector<int>& leaf_pred,
                                            const score_t* gradients, const score_t *hessians) const;
 
-template void LinearTreeLearner<GPUTreeLearner>::Init(const Dataset* train_data, bool is_constant_hessian);
-template void LinearTreeLearner<GPUTreeLearner>::InitLinear(const Dataset* train_data, const int max_leaves);
-template void LinearTreeLearner<GPUTreeLearner>::ResetConfig(const Config* config);
-template void LinearTreeLearner<GPUTreeLearner>::ResetTrainingData(const Dataset* train_data, bool is_constant_hessian);
-template Tree* LinearTreeLearner<GPUTreeLearner>::Train(const score_t* gradients, const score_t *hessians, bool is_first_tree);
-template Tree* LinearTreeLearner<GPUTreeLearner>::FitByExistingTree(const Tree* old_tree, const score_t* gradients, const score_t *hessians) const;
-template Tree* LinearTreeLearner<GPUTreeLearner>::FitByExistingTree(const Tree* old_tree, const std::vector<int>& leaf_pred,
-                                           const score_t* gradients, const score_t *hessians) const;
-
 }  // namespace Falcata

@@ -1,6 +1,3 @@
-[submodule "include/boost/compute"]
-	path = external_libs/compute
-	url = https://github.com/boostorg/compute
 [submodule "external_libs/nanoarrow"]
 	path = external_libs/nanoarrow
 	url = https://github.com/apache/arrow-nanoarrow.git

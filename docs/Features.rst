@@ -116,8 +116,8 @@ bit-identical to the CPU predictor; device arrays stay on the device end to
 end. See the README's `GPU inference section
 <https://github.com/MechaFauna-ai/Falcata#gpu-inference>`__.
 
-A legacy OpenCL backend (``device_type=gpu``, from upstream
-LightGBM\ `[11] <#references>`__) still exists but is not developed here.
+The legacy OpenCL backend inherited from upstream LightGBM\ `[11] <#references>`__
+has been removed; ``device_type=gpu`` now warns and runs as ``device_type=cuda``.
 
 Shared Engine Fundamentals
 --------------------------

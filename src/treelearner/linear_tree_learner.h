@@ -13,7 +13,6 @@
 #include <random>
 #include <vector>
 
-#include "gpu_tree_learner.h"
 #include "serial_tree_learner.h"
 
 namespace Falcata {
