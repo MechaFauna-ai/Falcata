@@ -73,6 +73,7 @@ CUDADataPartition::~CUDADataPartition() {
   if (pinned_split_info_ != nullptr) {
     CUDASUCCESS_OR_FATAL(cudaFreeHost(pinned_split_info_));
   }
+  ReleaseSeqEvalStaging();
 }
 
 void CUDADataPartition::Init() {
@@ -459,7 +460,8 @@ void CUDADataPartition::BuildDeviceLevelFeatureSource(
 #endif  // FALCATA_HYBRID_GRAPH_SUPPORTED
 
 void CUDADataPartition::SplitLevelBatched(const std::vector<CUDAHybridApplySplitInput>& splits,
-                                          const bool write_leaf_map, const bool map_only) {
+                                          const bool write_leaf_map, const bool map_only,
+                                          const bool skip_gh_scatter) {
   const int num_splits = static_cast<int>(splits.size());
   if (num_splits <= 0) {
     return;
@@ -718,7 +720,8 @@ void CUDADataPartition::SplitLevelBatched(const std::vector<CUDAHybridApplySplit
     LaunchBuildCatBitsetArenaKernel(static_cast<int>(cat_desc_indices.size()),
                                     cat_desc_indices, cat_mfb_bins);
   }
-  const bool do_pack_gh = cuda_raw_quant_gh_ != nullptr && !map_only && !write_leaf_map &&
+  const bool no_gh_scatter = write_leaf_map || skip_gh_scatter;
+  const bool do_pack_gh = cuda_raw_quant_gh_ != nullptr && !map_only && !no_gh_scatter &&
     nccl_communicator_ == nullptr && use_quantized_grad_;
   if (do_pack_gh && !leaf_gh_valid_ && num_gaps > 0) {
     // A GH_MODE=1 level (leaf_gh_valid_ == false) populates gaps from raw_quant_gh into out_leaf_gh
@@ -729,7 +732,7 @@ void CUDADataPartition::SplitLevelBatched(const std::vector<CUDAHybridApplySplit
   LaunchSplitLevelBatchedKernels(num_splits, max_num_blocks, num_gaps, max_gap_blocks,
                                  total_flat_blocks, gap_flat_blocks,
                                  write_leaf_map, map_only, nullptr, nullptr, false, false, 0,
-                                 /*skip_gh_scatter=*/write_leaf_map);
+                                 /*skip_gh_scatter=*/no_gh_scatter);
   if (map_only) {
     // cuda_plan key final_map_only: nothing was written to the out buffer; the main array keeps every unsplit
     // leaf's window and the split leaves' rows in their parents' ranges
