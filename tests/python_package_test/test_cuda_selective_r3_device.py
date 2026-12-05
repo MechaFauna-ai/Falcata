@@ -1,11 +1,11 @@
 # coding: utf-8
 """Bit-identity and activation gate tests for cuda_plan key selective_r3_device.
 
-Under ``selective_r3_device:on`` (the default), selective trees with ``num_leaves >= 128`` hand off
+Under ``selective_r3_device:on`` (the default), selective trees with ``num_leaves >= 16`` hand off
 directly on-device from the dynamic R1 prefix into the captured two-level parallel R3 device loop.
 Every tested configuration must produce an identical model ``md5`` to ``selective_r3_device:off``,
 including tie-heavy discrete datasets where parallel R3's exact tie-break fallback must engage, and
-tiny trees (``num_leaves < 128``) must keep the device R3 loop off.
+tiny trees (``num_leaves < 16``) must keep the device R3 loop off.
 """
 
 import json
@@ -58,6 +58,7 @@ def _run_diag(X, y, params, rounds):
         "displaced": sum(int(m.group(1)) for m in found),
         "resumes": sum(int(m.group(2)) for m in found),
         "graph_hits": max((int(m.group(3)) for m in found), default=0),
+        "pack_gh_active": "partition_pack_gh: active" in proc.stderr,
     }
     return info["md5"], info["trees"], stats
 
@@ -211,7 +212,21 @@ _CASES = [
         True,
     ),
     (
-        "tiny_gate_off_63",
+        "unbounded_31",
+        "continuous",
+        {
+            "objective": "regression",
+            "num_leaves": 31,
+            "max_depth": -1,
+            "max_bin": 63,
+            "min_data_in_leaf": 10,
+            "quant_mode": "stochastic",
+        },
+        6,
+        True,
+    ),
+    (
+        "unbounded_63",
         "continuous",
         {
             "objective": "regression",
@@ -222,9 +237,71 @@ _CASES = [
             "quant_mode": "stochastic",
         },
         6,
+        True,
+    ),
+    (
+        "unbounded_16",
+        "continuous",
+        {
+            "objective": "regression",
+            "num_leaves": 16,
+            "max_depth": -1,
+            "max_bin": 63,
+            "min_data_in_leaf": 10,
+            "quant_mode": "stochastic",
+        },
+        6,
+        True,
+    ),
+    (
+        "tiny_gate_off_15",
+        "continuous",
+        {
+            "objective": "regression",
+            "num_leaves": 15,
+            "max_depth": -1,
+            "max_bin": 63,
+            "min_data_in_leaf": 10,
+            "quant_mode": "stochastic",
+        },
+        6,
         False,
     ),
 ]
+
+
+@_REQUIRES_CUDA
+@pytest.mark.parametrize("extra_plan", ["", ",partition_pack_gh:on"])
+def test_selective_r3_gap_copy_once_is_bit_identical_cuda(extra_plan):
+    """gap_copy_once inside live device R3 must be bit-identical to gap_copy_once:off (including collapses)."""
+    X, y = _make_dataset("continuous")
+    base = {
+        "device_type": "cuda",
+        "objective": "regression",
+        "num_leaves": 31,
+        "max_depth": -1,
+        "max_bin": 63,
+        "min_data_in_leaf": 10,
+        "quant_mode": "stochastic",
+        "verbose": -1,
+        "metric": "None",
+        "num_threads": 24,
+        "seed": 42,
+    }
+    md5_on, trees_on, stats_on = _run_diag(
+        X, y, {**base, "cuda_plan": f"auto,selective_r3_device:on,gap_copy_once:on{extra_plan}"}, 8
+    )
+    md5_off, trees_off, stats_off = _run_diag(
+        X, y, {**base, "cuda_plan": f"auto,selective_r3_device:on,gap_copy_once:off{extra_plan}"}, 8
+    )
+    assert md5_on == md5_off
+    assert trees_on == trees_off
+    assert stats_on["r3_complete"] > 0
+    assert stats_off["r3_complete"] > 0
+    assert stats_on["displaced"] > 0
+    if "partition_pack_gh:on" in extra_plan:
+        assert stats_on["pack_gh_active"]
+        assert stats_off["pack_gh_active"]
 
 
 @_REQUIRES_CUDA
@@ -253,4 +330,4 @@ def test_selective_r3_device_bit_identity_and_activation_cuda(name, kind, extra,
         if name in ("tie_binary_255", "tie_quant3_255"):
             assert stats_on["resumes"] > 0, f"{name}: expected exact tie-break resumes, got {stats_on}"
     else:
-        assert stats_on["r3_complete"] == 0, f"{name}: expected gate off for num_leaves<128, got {stats_on}"
+        assert stats_on["r3_complete"] == 0, f"{name}: expected gate off for num_leaves<16, got {stats_on}"

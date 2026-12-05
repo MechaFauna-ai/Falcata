@@ -193,6 +193,10 @@ class CUDADataPartition: public NCCLInfo {
    *  nullptr to disable partition-ordered gh packing for this tree. Lazily allocates the ping-pong gh buffers with
    *  TryResizeDiscard (gracefully falling back to raw gh gathers on VRAM OOM), releases them when disabled,
    *  canonicalizes their parity at tree start, and returns whether packing is active. */
+  /*! \brief Whether partition_pack_gh is active for this tree without having seeded the ping-pong gh buffers yet
+   *  (i.e. next apply runs GH_MODE=1, writing only out_leaf_gh, so gap_copy_once must not skip gap copies). */
+  bool quant_gh_unseeded() const { return cuda_raw_quant_gh_ != nullptr && !leaf_gh_valid_; }
+
   bool SetQuantizedGradHess(const int32_t* raw_quant_gh) {
     cuda_raw_quant_gh_ = raw_quant_gh;
     leaf_gh_valid_ = false;
