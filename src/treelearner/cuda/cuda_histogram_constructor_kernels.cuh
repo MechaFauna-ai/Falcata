@@ -3115,11 +3115,12 @@ __device__ __forceinline__ void ConstructDiscretizedHistogramDenseNarrowInner(
   const data_size_t block_num_data =
       max(0, min(num_data_in_smaller_leaf - block_start, num_data_per_thread * by));
 
-  // Small-block direct global atomic fast path: when a block handles few rows (deep levels of device_tree),
-  // skip shared-memory zero/sync/scan/flush completely and accumulate exact integer sums directly to global memory.
   const int32_t* leaf_gh_this_block = (!DIRECT && smaller_leaf_splits->leaf_gh_in_leaf != nullptr)
                                           ? (smaller_leaf_splits->leaf_gh_in_leaf + block_start)
                                           : nullptr;
+
+  // Small-block direct global atomic fast path: when a block handles few rows (deep levels of device_tree),
+  // skip shared-memory zero/sync/scan/flush completely and accumulate exact integer sums directly to global memory.
   if (!DIRECT && block_num_data <= 384 &&
       static_cast<uint32_t>(block_num_data) * static_cast<uint32_t>(num_cols) <= num_items * 2u) {
     const int c0 = static_cast<int>(tx) * 4;

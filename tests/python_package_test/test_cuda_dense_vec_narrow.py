@@ -161,6 +161,13 @@ def test_dense_vec_narrow_diag_activation_cuda():
     out_on = _run_diag_probe(28, "auto,dense_vec_narrow:on", feature_fraction=1.0, force_narrow=True)
     assert "quantized construct: dense_vec_narrow_32B kernel" in out_on, out_on
 
+    # Forced partition_pack_gh:on alongside narrow kernel confirms both engage together.
+    out_pack = _run_diag_probe(
+        13, "auto,dense_vec_narrow:on,partition_pack_gh:on", feature_fraction=1.0, force_narrow=True
+    )
+    assert "quantized construct: dense_vec_narrow_16B kernel" in out_pack, out_pack
+    assert "[hybrid-diag] partition_pack_gh: active" in out_pack, out_pack
+
     # Key off: narrow kernel does not engage.
     out_off = _run_diag_probe(28, "auto,dense_vec_narrow:off", feature_fraction=1.0, force_narrow=True)
     assert "quantized construct:" in out_off, out_off
