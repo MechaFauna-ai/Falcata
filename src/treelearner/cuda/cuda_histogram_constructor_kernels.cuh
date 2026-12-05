@@ -3038,6 +3038,8 @@ template <int N, int TX, bool PREFETCH>
 __device__ __forceinline__ void ConstructNarrowSubwarpBatch(
     const data_size_t (&idx)[N],
     const int32_t* __restrict__ cuda_gradients_and_hessians,
+    const int32_t* __restrict__ leaf_gh_cur,
+    const data_size_t gh_step,
     const uint32_t* __restrict__ data_col,
     const uint32_t off0,
     const uint32_t off1,
@@ -3052,9 +3054,16 @@ __device__ __forceinline__ void ConstructNarrowSubwarpBatch(
     data_size_t* next_idx = nullptr) {
   int32_t g[N];
   uint32_t w[N];
+  if (leaf_gh_cur != nullptr) {
 #pragma unroll
-  for (int j = 0; j < N; ++j) {
-    g[j] = __ldg(cuda_gradients_and_hessians + idx[j]);
+    for (int j = 0; j < N; ++j) {
+      g[j] = __ldg(leaf_gh_cur + j * gh_step);
+    }
+  } else {
+#pragma unroll
+    for (int j = 0; j < N; ++j) {
+      g[j] = __ldg(cuda_gradients_and_hessians + idx[j]);
+    }
   }
   if constexpr (PREFETCH) {
 #pragma unroll
@@ -3108,6 +3117,9 @@ __device__ __forceinline__ void ConstructDiscretizedHistogramDenseNarrowInner(
 
   // Small-block direct global atomic fast path: when a block handles few rows (deep levels of device_tree),
   // skip shared-memory zero/sync/scan/flush completely and accumulate exact integer sums directly to global memory.
+  const int32_t* leaf_gh_this_block = (!DIRECT && smaller_leaf_splits->leaf_gh_in_leaf != nullptr)
+                                          ? (smaller_leaf_splits->leaf_gh_in_leaf + block_start)
+                                          : nullptr;
   if (!DIRECT && block_num_data <= 384 &&
       static_cast<uint32_t>(block_num_data) * static_cast<uint32_t>(num_cols) <= num_items * 2u) {
     const int c0 = static_cast<int>(tx) * 4;
@@ -3123,7 +3135,8 @@ __device__ __forceinline__ void ConstructDiscretizedHistogramDenseNarrowInner(
       const data_size_t* data_indices_ref_this_block = smaller_leaf_splits->data_indices_in_leaf + block_start;
       for (data_size_t pos = static_cast<data_size_t>(ty); pos < block_num_data; pos += by) {
         const data_size_t idx = __ldg(data_indices_ref_this_block + pos);
-        const int32_t gj = __ldg(cuda_gradients_and_hessians + idx);
+        const int32_t gj = leaf_gh_this_block != nullptr ? __ldg(leaf_gh_this_block + pos)
+                                                         : __ldg(cuda_gradients_and_hessians + idx);
         const uint32_t word = __ldg(data_col + static_cast<size_t>(idx) * TX);
         if constexpr (USE_16BIT_HIST) {
           int32_t* h16 = reinterpret_cast<int32_t*>(smaller_leaf_splits->hist_in_leaf);
@@ -3183,7 +3196,8 @@ __device__ __forceinline__ void ConstructDiscretizedHistogramDenseNarrowInner(
 #pragma unroll
         for (int j = 0; j < kB; ++j) idx[j] = block_start + inner_data_index + j * by;
         ConstructNarrowSubwarpBatch<kB, TX, false>(
-            idx, cuda_gradients_and_hessians, data_col, off0, off1, off2, off3, has1, has2, has3, shared_hist_packed);
+            idx, cuda_gradients_and_hessians, nullptr, 0, data_col, off0, off1, off2, off3, has1, has2, has3,
+            shared_hist_packed);
         inner_data_index += kB * by;
       }
       if (i + 4 <= num_iteration_this) {
@@ -3191,14 +3205,16 @@ __device__ __forceinline__ void ConstructDiscretizedHistogramDenseNarrowInner(
 #pragma unroll
         for (int j = 0; j < 4; ++j) idx[j] = block_start + inner_data_index + j * by;
         ConstructNarrowSubwarpBatch<4, TX, false>(
-            idx, cuda_gradients_and_hessians, data_col, off0, off1, off2, off3, has1, has2, has3, shared_hist_packed);
+            idx, cuda_gradients_and_hessians, nullptr, 0, data_col, off0, off1, off2, off3, has1, has2, has3,
+            shared_hist_packed);
         inner_data_index += 4 * by;
         i += 4;
       }
       for (; i < num_iteration_this; ++i) {
         const data_size_t idx[1] = {block_start + inner_data_index};
         ConstructNarrowSubwarpBatch<1, TX, false>(
-            idx, cuda_gradients_and_hessians, data_col, off0, off1, off2, off3, has1, has2, has3, shared_hist_packed);
+            idx, cuda_gradients_and_hessians, nullptr, 0, data_col, off0, off1, off2, off3, has1, has2, has3,
+            shared_hist_packed);
         inner_data_index += by;
       }
     } else {
@@ -3209,9 +3225,10 @@ __device__ __forceinline__ void ConstructDiscretizedHistogramDenseNarrowInner(
         for (; i + kB <= num_iteration_this; i += kB) {
           const bool has_next = i + 2 * kB <= num_iteration_this;
           const data_size_t* next_src = data_indices_ref_this_block + inner_data_index + (has_next ? kB * by : 0);
+          const int32_t* leaf_gh_cur = leaf_gh_this_block != nullptr ? leaf_gh_this_block + inner_data_index : nullptr;
           data_size_t next_idx[kB];
           ConstructNarrowSubwarpBatch<kB, TX, true>(
-              idx, cuda_gradients_and_hessians, data_col, off0, off1, off2, off3, has1, has2, has3,
+              idx, cuda_gradients_and_hessians, leaf_gh_cur, by, data_col, off0, off1, off2, off3, has1, has2, has3,
               shared_hist_packed, next_src, has_next ? by : 0, next_idx);
 #pragma unroll
           for (int j = 0; j < kB; ++j) idx[j] = next_idx[j];
@@ -3222,15 +3239,19 @@ __device__ __forceinline__ void ConstructDiscretizedHistogramDenseNarrowInner(
         data_size_t idx[4];
 #pragma unroll
         for (int j = 0; j < 4; ++j) idx[j] = __ldg(data_indices_ref_this_block + inner_data_index + j * by);
+        const int32_t* leaf_gh_cur = leaf_gh_this_block != nullptr ? leaf_gh_this_block + inner_data_index : nullptr;
         ConstructNarrowSubwarpBatch<4, TX, false>(
-            idx, cuda_gradients_and_hessians, data_col, off0, off1, off2, off3, has1, has2, has3, shared_hist_packed);
+            idx, cuda_gradients_and_hessians, leaf_gh_cur, by, data_col, off0, off1, off2, off3, has1, has2, has3,
+            shared_hist_packed);
         inner_data_index += 4 * by;
         i += 4;
       }
       for (; i < num_iteration_this; ++i) {
         const data_size_t idx[1] = {__ldg(data_indices_ref_this_block + inner_data_index)};
+        const int32_t* leaf_gh_cur = leaf_gh_this_block != nullptr ? leaf_gh_this_block + inner_data_index : nullptr;
         ConstructNarrowSubwarpBatch<1, TX, false>(
-            idx, cuda_gradients_and_hessians, data_col, off0, off1, off2, off3, has1, has2, has3, shared_hist_packed);
+            idx, cuda_gradients_and_hessians, leaf_gh_cur, by, data_col, off0, off1, off2, off3, has1, has2, has3,
+            shared_hist_packed);
         inner_data_index += by;
       }
     }

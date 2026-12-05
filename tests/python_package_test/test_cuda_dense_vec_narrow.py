@@ -69,6 +69,10 @@ def _make_dataset(rows, cols, objective, seed=7):
         (29, "binary", 63, 6, 0.3, 1.0, "stochastic", "", {}),
         (29, "binary", 63, 6, 0.7, 0.7, "stochastic", "", {}),
         (29, "binary", 63, -1, 1.0, 1.0, "stochastic", "", {}),
+        (13, "binary", 255, 8, 1.0, 1.0, "stochastic", ",partition_pack_gh:on", {}),
+        (13, "binary", 63, -1, 1.0, 1.0, "stochastic", ",partition_pack_gh:on", {}),
+        (28, "binary", 127, 7, 1.0, 1.0, "fixedpoint", ",partition_pack_gh:on", {}),
+        (13, "binary", 63, 6, 1.0, 1.0, "stochastic", ",device_tree:off,partition_pack_gh:on", {}),
     ],
 )
 def test_dense_vec_narrow_is_bit_identical_cuda(monkeypatch, case):
