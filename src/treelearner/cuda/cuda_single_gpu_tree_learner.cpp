@@ -8287,6 +8287,19 @@ void CUDASingleGPUTreeLearner::FinishSelectivePrefixAndStartHostLoop(AsyncTrainS
   if (levels_applied == 0) {
     state->sel_pairs.assign(1, state->sel_root_pair);
   }
+  if (FalcataDebug().diag) {
+    // TrainSelectiveDevicePrefix's hand-off line, so a concurrent multiclass round reports each selective tree as the
+    // serial rounds do (test_cuda_selective_device_prefix.py counts these lines)
+    int frontier = 0;
+    for (const HybridPendingPair& pair : state->sel_pairs) {
+      frontier += host_leaf_best_splits_[pair.smaller].is_valid ? 1 : 0;
+      frontier += pair.larger >= 0 && host_leaf_best_splits_[pair.larger].is_valid ? 1 : 0;
+    }
+    fprintf(stderr, "[hybrid-diag] device_tree: selective hand-off at level %d (%s) splits=%d leaves=%d frontier=%d "
+            "unrolled=%d bodies=%d graph_hits=%d graph_misses=%d\n", levels_applied,
+            selective_binding_ ? "binding" : "complete", num_splits, leaves, frontier, state->sel_unrolled_levels,
+            selective_bodies_, device_level_graph_hits_, device_level_graph_misses_);
+  }
   growth_route_ = GrowthRoute::kSelectiveDevice;
 
   // First host selective iteration (from the readback already in host_leaf_best_splits_)
@@ -9068,10 +9081,13 @@ Tree* CUDASingleGPUTreeLearner::FinalizeTrainAsync(AsyncTrainState* state) {
 
   const bool all_map_complete = inline_all_map && levels_applied == num_levels && level_counts[num_levels - 1] > 0;
   const bool deferred_final = final_map_only && all_map_complete;
+  int deferred_splits = 0;
+  int deferred_gaps = 0;
+  int64_t deferred_flat_blocks = 0;
   if (deferred_final) {
     const int actual_leaves = total_splits + 1;
     CHECK_LE(actual_leaves, config_->num_leaves);
-    const int deferred_splits = level_counts[num_levels - 1];
+    deferred_splits = level_counts[num_levels - 1];
     const int leaves_before = actual_leaves - deferred_splits;
     CHECK_EQ(leaves_before, prefix_final_leaves_before_);
     const auto* counts = reinterpret_cast<const data_size_t*>(
@@ -9083,7 +9099,6 @@ Tree* CUDASingleGPUTreeLearner::FinalizeTrainAsync(AsyncTrainState* state) {
       root_rows += counts[leaf];
     }
     CHECK_EQ(root_rows, static_cast<int64_t>(num_data_));
-    int64_t deferred_flat_blocks = 0;
     for (int k = 0; k < deferred_splits; ++k) {
       const int left = journal[kDeviceLevelJournalHeader +
                                kDeviceLevelJournalRecord * (total_splits - deferred_splits + k)];
@@ -9096,7 +9111,6 @@ Tree* CUDASingleGPUTreeLearner::FinalizeTrainAsync(AsyncTrainState* state) {
       deferred_flat_blocks += (parent_rows + SPLIT_INDICES_BLOCK_SIZE_DATA_PARTITION - 1) /
         SPLIT_INDICES_BLOCK_SIZE_DATA_PARTITION;
     }
-    int deferred_gaps = 0;
     int deferred_max_gap_blocks = 0;
     const int gap_block = cfg.gap_block_dim;
     for (int leaf = 0; leaf < leaves_before; ++leaf) {
@@ -9131,6 +9145,34 @@ Tree* CUDASingleGPUTreeLearner::FinalizeTrainAsync(AsyncTrainState* state) {
     CHECK_EQ(tree->num_leaves(), total_splits + 1);
     prefetched_tree_num_leaves_ = tree->num_leaves();
     prefetched_tree_counts_ = true;
+  }
+  if (FalcataDebug().diag) {
+    // the per-tree lines TrainDeviceLevels prints for a complete device tree, so a concurrent multiclass round reports
+    // every device tree as the serial rounds do (test_cuda_device_tree_root_tail.py counts the completion marker)
+    fprintf(stderr, "[hybrid-diag] device_tree_final_all_map: enabled=%d complete=%d "
+            "final_splits=%d leaves=%d\n", inline_all_map ? 1 : 0, all_map_complete ? 1 : 0,
+            all_map_complete ? level_counts[num_levels - 1] : 0,
+            tree->num_leaves());
+    fprintf(stderr, "[hybrid-diag] device_tree_final_map_only: enabled=%d deferred=%d "
+            "splits=%d gaps=%d flat=%" PRId64 "\n", final_map_only ? 1 : 0, deferred_final ? 1 : 0,
+            deferred_splits, deferred_gaps, deferred_flat_blocks);
+    fprintf(stderr, "[hybrid-diag] device_tree_host_cache: skipped=%d split_info_bytes=%zu stale=%d\n",
+            skip_host_cache ? 1 : 0,
+            skip_host_cache ? size_t{0} : 18 * sizeof(int) * static_cast<size_t>(max_total_splits),
+            whole_host_leaf_cache_stale_ ? 1 : 0);
+    fprintf(stderr, "[hybrid-diag] device_tree_active_readback: queued=%d ready=%d leaves=%d\n",
+            state->active_prefix_readback ? 1 : 0,
+            state->active_prefix_readback && prefetched_tree_num_leaves_ > 0 ? 1 : 0, tree->num_leaves());
+    fprintf(stderr, "[hybrid-diag] device_tree_end_readback: queued=%d ready=%d leaves=%d counts=%d\n",
+            prefetch_tree_end ? 1 : 0, prefetched_tree_num_leaves_ > 0 ? 1 : 0, tree->num_leaves(),
+            prefetched_tree_counts_ ? 1 : 0);
+    fprintf(stderr, "[hybrid-diag] device_tree: complete depth=%d applied_levels=%d splits=%d "
+            "growth_readbacks=1 host_tail=%d graph=%d hits=%d misses=%d\n", num_levels, levels_applied,
+            total_splits, 0 /* host_tail: no root tail since P6, kept for the line's parsers */,
+            state->graph_launched ? 1 : 0, device_level_graph_hits_, device_level_graph_misses_);
+    fprintf(stderr, "[hybrid-diag] device_level_graph_update: updates=%d refused=%d stopped=%d last_refusal=%d\n",
+            device_level_graph_update_hits_, device_level_graph_update_misses_,
+            device_level_graph_update_failed_ ? 1 : 0, device_level_graph_update_last_refusal_);
   }
   if (total_splits < config_->num_leaves - 1) {
     Log::Warning("No further splits with positive gain, training stopped with %d leaves.", total_splits + 1);
