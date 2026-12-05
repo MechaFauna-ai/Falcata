@@ -396,7 +396,8 @@ def test_forest_batched_update_past_num_iterations_keeps_slots_cuda():
     assert res.stdout.split()[-1] == "15"
     inits = [line for line in res.stderr.splitlines() if line.startswith("[forest-diag] slot ")]
     # slot 0 is the booster's learner; the other classes' slots are made for the planned rounds and once more after
-    assert len(inits) <= 2 * (params["num_class"] - 1), inits
+    # (at least once: the forest trainer engaged)
+    assert params["num_class"] - 1 <= len(inits) <= 2 * (params["num_class"] - 1), inits
 
     X, y = _data("multiclass")
     models = {}
