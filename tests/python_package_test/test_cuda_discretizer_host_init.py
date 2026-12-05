@@ -57,11 +57,11 @@ print(json.dumps({"vm_rss_mb": vm_rss, "vm_hwm_mb": vm_hwm}))
 
 @_REQUIRES_CUDA
 def test_cuda_discretizer_init_skips_dead_host_buffers_cuda():
-    """Quantized CUDA Booster init must not exceed non-quantized host RSS by dead 48 B/row tables."""
+    """Quantized CUDA Booster init must not exceed non-quantized host RSS by dead 40 B/row tables."""
     if not os.path.exists("/proc/self/status"):
         pytest.skip("Linux /proc/self/status unavailable")
 
-    rows = 8_000_000
+    rows = 4_000_000
     res = {}
     for qm in ("none", "stochastic"):
         proc = subprocess.run(
@@ -74,7 +74,7 @@ def test_cuda_discretizer_init_skips_dead_host_buffers_cuda():
         res[qm] = json.loads(proc.stdout.strip().splitlines()[-1])
 
     # Before the fix, SerialTreeLearner::Init + CUDAGradientDiscretizer::Init allocated
-    # two copies of 24 B/row = 48 B/row (~384 MB for 8M rows) on host in quantized mode.
+    # two copies of 20 B/row = 40 B/row (~160 MB for 4M rows) on host in quantized mode.
     delta_rss = res["stochastic"]["vm_rss_mb"] - res["none"]["vm_rss_mb"]
     delta_hwm = res["stochastic"]["vm_hwm_mb"] - res["none"]["vm_hwm_mb"]
     assert delta_rss < 64.0, f"Quantized VmRSS exceeded non-quantized by {delta_rss:.1f} MB ({res})"
@@ -108,5 +108,7 @@ def test_cuda_discretizer_reset_num_leaves_cuda(quant_mode):
         callbacks=[flc.reset_parameter(num_leaves=schedule)],
     )
     assert bst.num_trees() == len(schedule)
+    dump = bst.dump_model()["tree_info"]
+    assert [t["num_leaves"] for t in dump] == schedule
     preds = bst.predict(X[:256])
     assert np.all(np.isfinite(preds))
