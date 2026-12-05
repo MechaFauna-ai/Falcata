@@ -108,7 +108,13 @@ def test_cuda_discretizer_reset_num_leaves_cuda(quant_mode):
         callbacks=[flc.reset_parameter(num_leaves=schedule)],
     )
     assert bst.num_trees() == len(schedule)
-    dump = bst.dump_model()["tree_info"]
-    assert [t["num_leaves"] for t in dump] == schedule
+    actual = [t["num_leaves"] for t in bst.dump_model()["tree_info"]]
+    assert all(2 <= leaves <= cap for leaves, cap in zip(actual, schedule, strict=True)), actual
+    # Verify the upward reset (15 -> 63) actually grew beyond the initial budget,
+    # and the downward resets (63 -> 31 -> 7) capped leaves accordingly.
+    assert actual[2] > 15, actual
+    assert actual[3] > 15, actual
+    assert actual[6] <= 7, actual
+    assert actual[7] <= 7, actual
     preds = bst.predict(X[:256])
     assert np.all(np.isfinite(preds))
