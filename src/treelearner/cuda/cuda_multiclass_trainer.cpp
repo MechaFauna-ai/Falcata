@@ -275,6 +275,14 @@ void CUDAMulticlassTrainer::TrainRound(const score_t* gradients, const score_t* 
       --remaining;
     };
 
+    // FinalizeTrainAsync prints a tree's [hybrid-diag] lines, which readers pair with the model's trees by position:
+    // with diagnostics on, finalize in class order instead of completion order.
+    if (FalcataDebug().diag) {
+      for (int w = 0; w < wave_len; ++w) {
+        finalize_one(w);
+      }
+    }
+
     while (remaining > 0) {
       bool progressed = false;
       for (int w = 0; w < wave_len; ++w) {
