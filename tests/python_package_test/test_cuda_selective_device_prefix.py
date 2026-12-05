@@ -12,10 +12,10 @@ host flow (device_levels:off) across objectives, leaf budgets, gain and data gat
 chunks; FALCATA_DEBUG=diag reports one `device_tree: selective hand-off at level k (binding|complete)` line per tree,
 so the tests also check where the device handed the tree over.
 
-From 128 leaves (cuda_plan key selective_r3_device, on by default) the device's own selective loop takes a tree at its
+From 16 leaves (cuda_plan key selective_r3_device, on by default) the device's own selective loop takes a tree at its
 first binding level and grows it to its leaf budget: no hand-off to the host, one `selective_r3_device: complete` line
 instead. A tree the levels finish (no valid leaf left) keeps its hand-off line. Those shapes are also trained with
-selective_r3_device:off, where the hand-off is checked as below 128 leaves and the model must be the same.
+selective_r3_device:off, where the hand-off is checked as below 16 leaves and the model must be the same.
 """
 
 import collections
@@ -36,7 +36,7 @@ _REQUIRES_CUDA = pytest.mark.skipif(
 
 _OFF = ",device_tree:off"
 _R3_OFF = ",selective_r3_device:off"
-_R3_LEAVES = 128  # the device's selective loop engages from this many leaves
+_R3_LEAVES = 16  # the device's selective loop engages from this many leaves
 
 
 def _data(objective, rows=8000, cols=12, seed=7):
