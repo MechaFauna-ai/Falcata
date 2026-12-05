@@ -1077,7 +1077,7 @@ struct FalcataPlan {
   // which no search, simulation or renumbering reads: bit-identical. device_tree:off: the host's selective loop for
   // the whole tree (the removed selective_device_prefix key's static first levels are gone).
   bool device_tree = true;          // key: device_tree
-  // selective trees (device_tree + device_levels, quantized, single GPU, scalar numerical leaves, num_leaves >= 128):
+  // selective trees (device_tree + device_levels, quantized, single GPU, scalar numerical leaves, num_leaves >= 16):
   // after the dynamic R1 device levels stop at the first binding level, keep the binding levels on the device using
   // parallel R3 (cuda_selective_r3) in a captured two-level device loop instead of reading back and running the
   // host's two-sync selective loop per level. Same greedy order, tie-break and collapse: bit-identical. Off: the host

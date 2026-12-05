@@ -6261,7 +6261,7 @@ bool CUDASingleGPUTreeLearner::TrainSelectiveDevicePrefix(CUDATree* tree, std::v
 bool CUDASingleGPUTreeLearner::SelectiveR3DeviceUsable() const {
   const FalcataPlan& plan = FalcataPlan::Get();
   return plan.selective_r3_device && !r3_live_oom_ && SelectiveDeviceTree() && !FalcataDebug().r3shadow &&
-         config_->num_leaves >= 128 &&
+         config_->num_leaves >= 16 &&
          static_cast<size_t>(config_->num_leaves + 2) * sizeof(int) <= 47 * 1024;
 }
 
@@ -6429,6 +6429,7 @@ CUDASelectiveR3Config CUDASingleGPUTreeLearner::BuildSelectiveR3LiveConfig(
   cfg.rec_num_data = const_cast<data_size_t*>(r3_live_rec_num_data_.RawDataReadOnly());
   cfg.rec_info = const_cast<CUDASplitInfo*>(r3_live_rec_info_.RawDataReadOnly());
   cfg.leaf_live = const_cast<int*>(r3_live_leaf_live_.RawDataReadOnly());
+  cfg.gap_copy_once = (FalcataPlan::Get().gap_copy_once && !cuda_data_partition_->quant_gh_unseeded()) ? 1 : 0;
   return cfg;
 }
 
@@ -6542,6 +6543,7 @@ bool CUDASingleGPUTreeLearner::LaunchSelectiveR3BodyGraph(const CUDADeviceLevelC
   key.push_back(static_cast<const void*>(r3_cfg.persist));
   key.push_back(static_cast<const void*>(r3_cfg.par_global));
   key.push_back(reinterpret_cast<const void*>(static_cast<uintptr_t>(r3_cfg.record_capacity)));
+  key.push_back(reinterpret_cast<const void*>(static_cast<uintptr_t>(r3_cfg.gap_copy_once)));
   key.push_back(static_cast<const void*>(r3_live_flag_device_));
   cudaStream_t find_stream = cuda_best_split_finder_->find_stream();
   for (size_t i = 0; i < device_level_graphs_.size(); ++i) {
