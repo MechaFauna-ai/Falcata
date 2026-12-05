@@ -2219,7 +2219,8 @@ void CUDADataPartition::LaunchSplitLevelBatchedKernels(const int num_splits, con
                                                        const CUDADeviceLevelConfig* dl_cfg,
                                                        const bool dl_map_only, const bool whole_joint_grid_bound,
                                                        const int joint_leaves, const bool skip_gh_scatter) {
-  CHECK(!dl_map_only || (dls != nullptr && write_leaf_map && !map_only));
+  // Under seq_eval_score, dl_map_only runs with write_leaf_map=false (struct-only: no leaf_map scatter or index partition).
+  CHECK(!dl_map_only || (dls != nullptr && !map_only));
   // cuda_plan key device_levels (dls != nullptr): the counts above are the level's worst case (grid sizing only);
   // the kernels read the live ones from dls
   const CUDAHybridApplyDescriptor* descs = cuda_apply_descs_.RawDataReadOnly();
