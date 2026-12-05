@@ -11,7 +11,6 @@
 #define FALCATA_TREELEARNER_CUDA_CUDA_BEST_SPLIT_FINDER_WARP_CUH_
 
 #ifdef USE_CUDA
-#if !defined(__HIP_PLATFORM_AMD__)
 
 #include "cuda_best_split_finder_common.cuh"
 #include "cuda_device_levels.hpp"
@@ -1053,7 +1052,6 @@ void CUDABestSplitFinder::LaunchFindBestSplitsDiscretizedForLevelWarpKernelInner
 
 }  // namespace Falcata
 
-#endif  // !defined(__HIP_PLATFORM_AMD__)
 #endif  // USE_CUDA
 
 #endif  // FALCATA_TREELEARNER_CUDA_CUDA_BEST_SPLIT_FINDER_WARP_CUH_

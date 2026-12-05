@@ -13,7 +13,6 @@
 #include "cuda_device_levels.cuh"
 
 #include <Falcata/cuda/cuda_algorithms.hpp>
-#include <Falcata/cuda/cuda_rocm_interop.h>
 #include <Falcata/falcata_plan.h>
 #include <Falcata/tree.h>
 

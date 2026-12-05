@@ -292,11 +292,6 @@ void CUDABestSplitFinder::UpdateWarpFindEligibility() {
                                     all_cat.size(), __FILE__, __LINE__);
     }
   }
-#if defined(__HIP_PLATFORM_AMD__)
-  warp_find_eligible_ = false;
-  warp_find_has_block_tasks_ = false;
-  warp_find_num_block_tasks_ = 0;
-#else
   // Per-task eligibility for the warp-per-task quantized level finder: a numerical scan of at most 256 positions
   // (reverse scans with or without NaN handling, forward scans with NaN handling, and under warp_find_mixed_cat
   // zero-as-missing skip_default_bin scans in both directions), with mfb_offset <= 1. The warp kernel's math has no
@@ -343,7 +338,6 @@ void CUDABestSplitFinder::UpdateWarpFindEligibility() {
     warp_find_has_block_tasks_ = false;
   }
   warp_find_narrow_mixed_direction_ = narrow_reverse > 0 && narrow_reverse < warp_find_num_narrow_;
-#endif
 }
 
 void CUDABestSplitFinder::InitCUDAFeatureMetaInfo() {

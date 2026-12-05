@@ -10,8 +10,6 @@
 #include "cuda_best_split_finder.hpp"
 #include "cuda_best_split_finder_common.cuh"
 
-#include <Falcata/cuda/cuda_rocm_interop.h>
-
 #include <algorithm>
 #include <cfloat>
 #include <cstring>
@@ -748,11 +746,7 @@ __device__ __forceinline__ void StepCandidateBufferedF64(
   // together in lockstep (turning 1-lane-active fp64 warp instructions into full-warp work)
   // while strictly preserving each lane's ascending scan order.
   const bool need_flush = pend->active && cand_survives;
-#if !defined(__HIP_PLATFORM_AMD__)
   const bool do_flush = can_prune ? __any_sync(__activemask(), need_flush) : need_flush;
-#else
-  const bool do_flush = need_flush;
-#endif
   if (do_flush) {
     FlushPendingCandidateF64<USE_L1, USE_SMOOTHING>(
         reverse, sum_gradients, sum_hessians, num_data,

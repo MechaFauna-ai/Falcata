@@ -6,7 +6,6 @@
 
 #ifdef USE_CUDA
 
-#include <Falcata/cuda/cuda_rocm_interop.h>
 #include <Falcata/cuda/cuda_utils.hu>
 
 namespace Falcata {

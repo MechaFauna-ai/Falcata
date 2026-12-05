@@ -13,7 +13,6 @@
 
 #include <Falcata/cuda/cuda_algorithms.hpp>
 #include <Falcata/cuda/cuda_device_sm.hpp>
-#include <Falcata/cuda/cuda_rocm_interop.h>
 
 #include <algorithm>
 #include <cinttypes>
@@ -274,7 +273,6 @@ __global__ void CUDAFillCompactData4BitKernel(
   }
 }
 
-#if !defined(__HIP_PLATFORM_AMD__)
 __global__ void __launch_bounds__(kFill4BitTiledThreads, 4) CUDAFillCompactData4BitTiledKernel(
   const uint8_t* __restrict__ src_data,
   uint8_t* __restrict__ compact_data,
@@ -382,7 +380,6 @@ size_t FusedRootHistFillSharedBytes(int num_slots, int hist_entries) {
          static_cast<size_t>(hist_entries) * sizeof(int32_t) + kFusedRootRunSlack;
 }
 
-#endif  // !defined(__HIP_PLATFORM_AMD__)
 DeviceLaunchLimits CurrentDeviceLaunchLimits() {
   struct Entry {
     int device;
@@ -493,7 +490,6 @@ bool LaunchFillCompactData4BitTiledRootHistKernel(
   int code_bits,
   bool* code_view_written) {
   *code_view_written = false;
-#if !defined(__HIP_PLATFORM_AMD__)
   // the packed per-block row bound, and the default dynamic shared-memory limit (the slot-major table where it
   // was requested and fits, else one cell per local bin): the device's, as the launch does not opt in to more
   const int max_tiles_per_block = std::min(16, max_rows_per_block / kFill4BitTiledRows);
@@ -580,15 +576,6 @@ bool LaunchFillCompactData4BitTiledRootHistKernel(
   }
   *code_view_written = code5;
   return true;
-#else
-  (void)stream; (void)src_data; (void)compact_data; (void)bs_src_nib0; (void)bs_src_nib1; (void)bs_dst_byte;
-  (void)bs_dst_stride; (void)total_byte_slots; (void)num_data; (void)slot_first_bin; (void)local_bin_hist_pos;
-  (void)num_local_bins; (void)slot_major_span; (void)strided_tiles; (void)run_copy; (void)word_prefetch; (void)l2_lead;
-  (void)max_rows_per_block; (void)grad_and_hess; (void)hist_16bit;
-  (void)root_hist_scratch; (void)root_hist_scratch_bytes; (void)code_view; (void)code_table; (void)code_row_words;
-  (void)code_bits;
-  return false;
-#endif
 }
 
 bool LaunchFillCompactData4BitTiledCodeKernel(
@@ -609,7 +596,6 @@ bool LaunchFillCompactData4BitTiledCodeKernel(
   const uint8_t* code_table,
   int code_row_words,
   int code_bits) {
-#if !defined(__HIP_PLATFORM_AMD__)
   if (code_view == nullptr || (code_bits != 5 && code_bits != 6 && code_bits != kCodeRadix)) {
     return false;
   }
@@ -673,12 +659,6 @@ bool LaunchFillCompactData4BitTiledCodeKernel(
     !FalcataPlan::Get().pair_code5_l2_store, code_wide_regs);
   CUDASUCCESS_OR_FATAL(cudaPeekAtLastError());
   return true;
-#else
-  (void)stream; (void)src_data; (void)compact_data; (void)bs_src_nib0; (void)bs_src_nib1; (void)bs_dst_byte;
-  (void)bs_dst_stride; (void)total_byte_slots; (void)num_data; (void)strided_tiles; (void)run_copy;
-  (void)word_prefetch; (void)l2_lead; (void)code_view; (void)code_table; (void)code_row_words; (void)code_bits;
-  return false;
-#endif
 }
 
 void LaunchFillCompactData4BitKernel(
@@ -693,16 +673,12 @@ void LaunchFillCompactData4BitKernel(
   int total_byte_slots,
   data_size_t num_data,
   bool tiled) {
-#if !defined(__HIP_PLATFORM_AMD__)
   if (tiled) {
     const int grid = (num_data + kFill4BitTiledRows - 1) / kFill4BitTiledRows;
     CUDAFillCompactData4BitTiledKernel<<<grid, kFill4BitTiledThreads, Fill4BitTiledSharedBytes(total_byte_slots), stream>>>(
       src_data, compact_data, bs_src_nib0, bs_src_nib1, bs_dst_byte, bs_dst_stride, total_byte_slots, num_data);
     return;
   }
-#else
-  (void)tiled;
-#endif
   const int TX = 32;
   const int TY = 32;
   int grid_y = (num_data + TY - 1) / TY;

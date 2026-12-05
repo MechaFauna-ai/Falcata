@@ -8,7 +8,6 @@
 #include "cuda_linear_gram_ozaki2.hpp"
 
 #include <Falcata/cuda/cuda_algorithms.hpp>
-#include <Falcata/cuda/cuda_rocm_interop.h>
 #include <Falcata/cuda/cuda_utils.hu>
 
 #include <algorithm>
@@ -584,7 +583,7 @@ __device__ __forceinline__ void MmaM16N8K32S8(
     int32_t* d0, int32_t* d1, int32_t* d2, int32_t* d3,
     const uint32_t a0, const uint32_t a1, const uint32_t a2, const uint32_t a3,
     const uint32_t b0, const uint32_t b1) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800) && !defined(__HIP_PLATFORM_AMD__)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
   asm volatile(
       "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
       "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
@@ -856,10 +855,6 @@ bool EnsureCrtTablesInitialized(const int device_id, CUDALinearGramOzaki2Workspa
 }
 
 int CachedDeviceSMCount(const int device_id) {
-#if defined(USE_ROCM)
-  (void)device_id;
-  return 64;
-#else
   constexpr int kMaxCachedDevices = 64;
   static std::atomic<int> sm_counts[kMaxCachedDevices];
   const int dev = device_id < 0 ? 0 : device_id;
@@ -875,16 +870,11 @@ int CachedDeviceSMCount(const int device_id) {
     sm_counts[dev].store(count, std::memory_order_relaxed);
   }
   return count;
-#endif
 }
 
 }  // namespace
 
 bool CUDALinearGramOzaki2Supported(const int device_id) {
-#if defined(USE_ROCM)
-  (void)device_id;
-  return false;
-#else
   constexpr int kMaxCachedDevices = 64;
   static std::atomic<int> supported[kMaxCachedDevices];  // 0=unknown, 1=no, 2=yes
   const int dev = device_id < 0 ? 0 : device_id;
@@ -912,7 +902,6 @@ bool CUDALinearGramOzaki2Supported(const int device_id) {
     supported[dev].store(ok ? 2 : 1, std::memory_order_relaxed);
   }
   return ok;
-#endif
 }
 
 int CUDALinearGramOzaki2Mode() {

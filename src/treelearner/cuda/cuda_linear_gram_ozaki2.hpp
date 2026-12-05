@@ -45,7 +45,7 @@ struct CUDALinearGramOzaki2Workspace {
 
 /*!
  * \brief Returns true if the CUDA device AND the loaded device-code image support sm_80+ PTX
- *        mma.sync.aligned.m16n8k32 INT8 Tensor Cores (always false on ROCm, cc < 8.0, or sm_75-only PTX builds).
+ *        mma.sync.aligned.m16n8k32 INT8 Tensor Cores (always false on cc < 8.0 or sm_75-only PTX builds).
  */
 bool CUDALinearGramOzaki2Supported(int device_id);
 
