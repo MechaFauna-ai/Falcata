@@ -1957,7 +1957,9 @@ __device__ __forceinline__ void HybridSplitInnerFusedBatchBody(FALCATA_SPLIT_INN
     num_struct_blocks = num_struct_blocks > 0 ? dls->live_splits : 0;
     cuda_split_info_buffer_base += 18 * dls->split_info_base;
   }
-  const int all_flat_blocks = num_struct_blocks + total_flat_blocks + gap_flat_blocks;
+  const int all_flat_blocks = (DL && dl_map_only && write_leaf_map == 0)
+                                ? num_struct_blocks
+                                : (num_struct_blocks + total_flat_blocks + gap_flat_blocks);
   // cuda_plan key device_levels (dl_cfg != nullptr): the launch's first block (the first one resident) writes the
   // children's search descriptors (DeviceLevelPairsBlock) while the others partition: it reads only the aggregate's
   // counts and the level's split infos, and the construct after this kernel reads its output
@@ -2331,7 +2333,10 @@ void CUDADataPartition::LaunchSplitLevelBatchedKernels(const int num_splits, con
     }
     const int num_struct_blocks = struct_fused ? num_splits : 0;
     const int fused_gap_flat_blocks = gap_fused ? gap_flat_blocks : 0;
-    const int all_flat_blocks = num_struct_blocks + total_flat_blocks + fused_gap_flat_blocks;
+    const bool dl_struct_only = dls != nullptr && dl_map_only && !write_leaf_map;
+    const int all_flat_blocks = dl_struct_only
+                                  ? num_struct_blocks
+                                  : (num_struct_blocks + total_flat_blocks + fused_gap_flat_blocks);
     // (cuda_plan key device_levels: one more block for the children's descriptors, dl_cfg)
     unsigned int fused_grid = static_cast<unsigned int>(all_flat_blocks < 8192 ? all_flat_blocks : 8192) +
       (dl_cfg != nullptr ? 1u : 0u);
@@ -2342,7 +2347,7 @@ void CUDADataPartition::LaunchSplitLevelBatchedKernels(const int num_splits, con
     // ceil(N / 1024) + 2 * num_splits - 1. Keep a positive worker grid and the separate controller CTA;
     // the existing id += gridDim.x - 1 loop still visits EVERY actual descriptor/chunk without truncation.
     // dl_cfg is a DEVICE pointer: the caller supplies this host bool, never read dl_cfg on the host.
-    if (whole_joint_grid_bound && dls != nullptr && dl_cfg != nullptr &&
+    if (!dl_struct_only && whole_joint_grid_bound && dls != nullptr && dl_cfg != nullptr &&
         SPLIT_INDICES_BLOCK_SIZE_DATA_PARTITION == 1024 && (block_dim / rows) * rows == 1024) {
       const int64_t root_chunks = (static_cast<int64_t>(num_data_) + 1023) / 1024;
       // (joint_leaves: the level's most leaves where it exceeds its most splits, selective levels: S + G <= that)
@@ -2404,7 +2409,7 @@ void CUDADataPartition::LaunchSplitLevelBatchedKernels(const int num_splits, con
         launch(LaunchHybridSplitInnerFusedBatchKernel<1, false, false, 0>);
       }
     }
-  } else {
+  } else if (!map_only || write_leaf_map) {
     LaunchLevelSplitInnerKernel(num_splits, total_flat_blocks, write_leaf_map, map_only);
   }
   if (struct_fused) {
@@ -2707,6 +2712,320 @@ void CUDADataPartition::LaunchAddPredictionToScoreVectorKernel(
     SynchronizeCUDADevice(__FILE__, __LINE__);
   }
   global_timer.Stop("CUDADataPartition::AddPredictionToScoreKernel");
+}
+
+namespace {
+
+constexpr uint8_t kSeqEvalHasMissing = 1u;
+constexpr uint8_t kSeqEvalDefaultLeft = 2u;
+constexpr int kSeqEvalBlockSize = 256;
+constexpr int kSeqEvalMaxGrid = 2048;
+constexpr int kSeqEvalSmemMaxLeaves = 1024;
+
+__global__ void AddConstantLeafFromPtrKernel(
+  const double* __restrict__ leaf_value,
+  double* __restrict__ cuda_scores,
+  const data_size_t num_data) {
+  PdlWaitForProducer();
+  PdlLaunchDependents();
+  const double val = __ldg(leaf_value);
+  const data_size_t stride = static_cast<data_size_t>(blockDim.x) * static_cast<data_size_t>(gridDim.x);
+  for (data_size_t row = static_cast<data_size_t>(blockIdx.x) * static_cast<data_size_t>(blockDim.x) +
+                         static_cast<data_size_t>(threadIdx.x);
+       row < num_data; row += stride) {
+    cuda_scores[row] += val;
+  }
+}
+
+template <int ROW_STRIDE, bool USE_SMEM>
+__global__ void __launch_bounds__(kSeqEvalBlockSize) SeqEvalAddScoreKernel(
+  const uint8_t* __restrict__ row_data,
+  const int row_stride,
+  const CUDASeqEvalNode* __restrict__ nodes,
+  const int num_nodes,
+  const double* __restrict__ leaf_value,
+  const int num_leaves,
+  double* __restrict__ cuda_scores,
+  const data_size_t num_data) {
+  PdlWaitForProducer();
+  PdlLaunchDependents();
+  extern __shared__ __align__(16) uint8_t smem[];
+  CUDASeqEvalNode* s_nodes = nullptr;
+  double* s_leaf_val = nullptr;
+  if constexpr (USE_SMEM) {
+    s_nodes = reinterpret_cast<CUDASeqEvalNode*>(smem);
+    s_leaf_val = reinterpret_cast<double*>(smem + static_cast<size_t>(num_nodes) * sizeof(CUDASeqEvalNode));
+    for (int i = static_cast<int>(threadIdx.x); i < num_nodes; i += static_cast<int>(blockDim.x)) {
+      reinterpret_cast<uint4*>(s_nodes)[i] = __ldg(reinterpret_cast<const uint4*>(nodes) + i);
+    }
+    for (int i = static_cast<int>(threadIdx.x); i < num_leaves; i += static_cast<int>(blockDim.x)) {
+      s_leaf_val[i] = __ldg(leaf_value + i);
+    }
+    __syncthreads();
+  }
+  const data_size_t grid_stride = static_cast<data_size_t>(blockDim.x) * static_cast<data_size_t>(gridDim.x);
+  for (data_size_t row = static_cast<data_size_t>(blockIdx.x) * static_cast<data_size_t>(blockDim.x) +
+                         static_cast<data_size_t>(threadIdx.x);
+       row < num_data; row += grid_stride) {
+    uint32_t r4 = 0u;
+    uint2 r8 = make_uint2(0u, 0u);
+    uint4 r16_0 = make_uint4(0u, 0u, 0u, 0u);
+    uint4 r16_1 = make_uint4(0u, 0u, 0u, 0u);
+    const uint8_t* row_ptr = nullptr;
+    if constexpr (ROW_STRIDE == 4) {
+      r4 = __ldg(reinterpret_cast<const uint32_t*>(row_data) + static_cast<size_t>(row));
+    } else if constexpr (ROW_STRIDE == 8) {
+      r8 = __ldg(reinterpret_cast<const uint2*>(row_data) + static_cast<size_t>(row));
+    } else if constexpr (ROW_STRIDE == 16) {
+      r16_0 = __ldg(reinterpret_cast<const uint4*>(row_data) + static_cast<size_t>(row));
+    } else if constexpr (ROW_STRIDE == 32) {
+      const uint4* p = reinterpret_cast<const uint4*>(row_data) + static_cast<size_t>(row) * 2u;
+      r16_0 = __ldg(p);
+      r16_1 = __ldg(p + 1);
+    } else {
+      row_ptr = row_data + static_cast<size_t>(row) * static_cast<size_t>(row_stride);
+    }
+    int node = 0;
+    while (node >= 0) {
+      CUDASeqEvalNode n;
+      if constexpr (USE_SMEM) {
+        n = s_nodes[node];
+      } else {
+        const uint4 raw = __ldg(reinterpret_cast<const uint4*>(nodes + node));
+        memcpy(&n, &raw, sizeof(n));
+      }
+      const uint32_t col = static_cast<uint32_t>(n.col);
+      uint32_t raw_bin;
+      if constexpr (ROW_STRIDE == 4) {
+        raw_bin = (r4 >> (col << 3)) & 0xffu;
+      } else if constexpr (ROW_STRIDE == 8) {
+        const uint32_t w = (col & 4u) ? r8.y : r8.x;
+        raw_bin = (w >> ((col & 3u) << 3)) & 0xffu;
+      } else if constexpr (ROW_STRIDE == 16) {
+        const uint32_t w = (col & 8u) ? ((col & 4u) ? r16_0.w : r16_0.z)
+                                      : ((col & 4u) ? r16_0.y : r16_0.x);
+        raw_bin = (w >> ((col & 3u) << 3)) & 0xffu;
+      } else if constexpr (ROW_STRIDE == 32) {
+        const uint4& rq = (col & 16u) ? r16_1 : r16_0;
+        const uint32_t w = (col & 8u) ? ((col & 4u) ? rq.w : rq.z)
+                                      : ((col & 4u) ? rq.y : rq.x);
+        raw_bin = (w >> ((col & 3u) << 3)) & 0xffu;
+      } else {
+        raw_bin = static_cast<uint32_t>(__ldg(row_ptr + col));
+      }
+      const uint32_t min_bin = static_cast<uint32_t>(n.min_bin);
+      const uint32_t max_bin = static_cast<uint32_t>(n.max_bin);
+      const uint32_t bin = (raw_bin >= min_bin && raw_bin <= max_bin)
+                             ? static_cast<uint32_t>(static_cast<int>(raw_bin) + static_cast<int>(n.delta))
+                             : static_cast<uint32_t>(n.most_freq_bin);
+      bool go_left;
+      if ((n.flags & kSeqEvalHasMissing) != 0u && bin == static_cast<uint32_t>(n.missing_bin)) {
+        go_left = (n.flags & kSeqEvalDefaultLeft) != 0u;
+      } else {
+        go_left = bin <= static_cast<uint32_t>(n.threshold);
+      }
+      node = go_left ? static_cast<int>(n.left_child) : static_cast<int>(n.right_child);
+    }
+    const int leaf = ~node;
+    cuda_scores[row] += USE_SMEM ? s_leaf_val[leaf] : __ldg(leaf_value + leaf);
+  }
+}
+
+template <bool USE_SMEM>
+void LaunchSeqEvalDispatch(
+  const int row_stride,
+  const uintptr_t row_ptr_addr,
+  const int num_blocks,
+  const size_t smem_bytes,
+  cudaStream_t stream,
+  const uint8_t* row_data,
+  const CUDASeqEvalNode* nodes,
+  const int num_nodes,
+  const double* leaf_value,
+  const int num_leaves,
+  double* cuda_scores,
+  const data_size_t num_data) {
+  const bool pdl = PdlLevelChainEnabled();
+  if (row_stride == 16 && (row_ptr_addr & 15u) == 0u) {
+    LaunchLevelChainKernel(pdl, SeqEvalAddScoreKernel<16, USE_SMEM>, dim3(num_blocks), dim3(kSeqEvalBlockSize),
+      smem_bytes, stream, row_data, row_stride, nodes, num_nodes, leaf_value, num_leaves, cuda_scores, num_data);
+  } else if (row_stride == 32 && (row_ptr_addr & 15u) == 0u) {
+    LaunchLevelChainKernel(pdl, SeqEvalAddScoreKernel<32, USE_SMEM>, dim3(num_blocks), dim3(kSeqEvalBlockSize),
+      smem_bytes, stream, row_data, row_stride, nodes, num_nodes, leaf_value, num_leaves, cuda_scores, num_data);
+  } else if (row_stride == 8 && (row_ptr_addr & 7u) == 0u) {
+    LaunchLevelChainKernel(pdl, SeqEvalAddScoreKernel<8, USE_SMEM>, dim3(num_blocks), dim3(kSeqEvalBlockSize),
+      smem_bytes, stream, row_data, row_stride, nodes, num_nodes, leaf_value, num_leaves, cuda_scores, num_data);
+  } else if (row_stride == 4 && (row_ptr_addr & 3u) == 0u) {
+    LaunchLevelChainKernel(pdl, SeqEvalAddScoreKernel<4, USE_SMEM>, dim3(num_blocks), dim3(kSeqEvalBlockSize),
+      smem_bytes, stream, row_data, row_stride, nodes, num_nodes, leaf_value, num_leaves, cuda_scores, num_data);
+  } else {
+    LaunchLevelChainKernel(pdl, SeqEvalAddScoreKernel<0, USE_SMEM>, dim3(num_blocks), dim3(kSeqEvalBlockSize),
+      smem_bytes, stream, row_data, row_stride, nodes, num_nodes, leaf_value, num_leaves, cuda_scores, num_data);
+  }
+}
+
+}  // namespace
+
+void CUDADataPartition::ReleaseSeqEvalStaging() {
+  for (int i = 0; i < kSeqEvalStagingSlots; ++i) {
+    if (seq_eval_events_[i] != nullptr) {
+      if (seq_eval_event_pending_[i]) {
+        (void)cudaEventSynchronize(seq_eval_events_[i]);
+        seq_eval_event_pending_[i] = false;
+      }
+      CUDASUCCESS_OR_FATAL(cudaEventDestroy(seq_eval_events_[i]));
+      seq_eval_events_[i] = nullptr;
+    }
+    if (seq_eval_host_slots_[i] != nullptr) {
+      CUDASUCCESS_OR_FATAL(cudaFreeHost(seq_eval_host_slots_[i]));
+      seq_eval_host_slots_[i] = nullptr;
+    }
+    seq_eval_host_caps_[i] = 0;
+  }
+  seq_eval_next_slot_ = 0;
+  cuda_seq_eval_nodes_.Clear();
+}
+
+bool CUDADataPartition::UpdateTrainScoreSeqEval(
+  const Tree* tree, const CUDARowData* row_data,
+  const CUDAColumnData* column_data, double* cuda_scores) {
+  if (use_bagging_ || tree == nullptr || row_data == nullptr || column_data == nullptr || !tree->is_cuda_tree()) {
+    return false;
+  }
+  const CUDATree* cuda_tree = reinterpret_cast<const CUDATree*>(tree);
+  if (cuda_tree->leaf_value_dim() > 1 || cuda_tree->cuda_leaf_value() == nullptr) {
+    return false;
+  }
+  const int num_leaves = tree->num_leaves();
+  if (num_leaves <= 0 || num_leaves > 32768) {
+    return false;
+  }
+  if (num_data_ <= 0) {
+    return true;
+  }
+  if (num_leaves == 1) {
+    global_timer.Start("CUDADataPartition::AddPredictionToScoreKernel");
+    const int blocks_needed = (num_data_ + kSeqEvalBlockSize - 1) / kSeqEvalBlockSize;
+    const int num_blocks = blocks_needed < kSeqEvalMaxGrid ? blocks_needed : kSeqEvalMaxGrid;
+    LaunchLevelChainKernel(PdlLevelChainEnabled(), AddConstantLeafFromPtrKernel,
+      dim3(num_blocks), dim3(kSeqEvalBlockSize), 0, exec_stream_,
+      cuda_tree->cuda_leaf_value(), cuda_scores, num_data_);
+    if (exec_stream_ == nullptr && !AsyncTreeStart()) {
+      SynchronizeCUDADevice(__FILE__, __LINE__);
+    }
+    global_timer.Stop("CUDADataPartition::AddPredictionToScoreKernel");
+    return true;
+  }
+  if (!tree->HasDatasetScoringMetadata()) {
+    return false;
+  }
+  if (row_data->is_sparse() || row_data->is_4bit_packed() || row_data->bit_type() != 8 ||
+      row_data->num_feature_partitions() != 1 || row_data->NumLargeBinPartition() != 0) {
+    return false;
+  }
+  const uint8_t* row_data_ptr = row_data->GetBin<uint8_t>();
+  const int row_stride = row_data->dense_partition_row_stride(0);
+  if (row_data_ptr == nullptr || row_stride <= 0 || row_stride > 32) {
+    return false;
+  }
+  const int num_nodes = num_leaves - 1;
+  const int num_columns = column_data->num_columns();
+  const int slot = seq_eval_next_slot_;
+  if (seq_eval_event_pending_[slot] && seq_eval_events_[slot] != nullptr) {
+    CUDASUCCESS_OR_FATAL(cudaEventSynchronize(seq_eval_events_[slot]));
+    seq_eval_event_pending_[slot] = false;
+  }
+  if (seq_eval_host_caps_[slot] < static_cast<size_t>(num_nodes)) {
+    if (seq_eval_host_slots_[slot] != nullptr) {
+      CUDASUCCESS_OR_FATAL(cudaFreeHost(seq_eval_host_slots_[slot]));
+      seq_eval_host_slots_[slot] = nullptr;
+    }
+    const size_t new_cap = std::max<size_t>(static_cast<size_t>(num_nodes),
+                                            std::max<size_t>(seq_eval_host_caps_[slot] * 2, 1024));
+    CUDASUCCESS_OR_FATAL(cudaHostAlloc(reinterpret_cast<void**>(&seq_eval_host_slots_[slot]),
+                                       new_cap * sizeof(CUDASeqEvalNode), cudaHostAllocDefault));
+    seq_eval_host_caps_[slot] = new_cap;
+  }
+  CUDASeqEvalNode* host_nodes = seq_eval_host_slots_[slot];
+  for (int node = 0; node < num_nodes; ++node) {
+    if (!tree->IsNumericalSplit(node)) {
+      return false;
+    }
+    const int feature = tree->split_feature_inner(node);
+    if (feature < 0) {
+      return false;
+    }
+    const int col = column_data->feature_to_column(feature);
+    if (col < 0 || col >= num_columns || col >= row_stride || column_data->column_is_sparse(col)) {
+      return false;
+    }
+    const int left = tree->left_child(node);
+    const int right = tree->right_child(node);
+    if (left < -num_leaves || left >= num_nodes || right < -num_leaves || right >= num_nodes) {
+      return false;
+    }
+    const uint32_t min_bin = column_data->feature_min_bin(feature);
+    const uint32_t max_bin = column_data->feature_max_bin(feature);
+    const uint32_t offset = column_data->feature_offset(feature);
+    const uint32_t most_freq_bin = column_data->feature_most_freq_bin(feature);
+    const uint32_t threshold = tree->threshold_in_bin(node);
+    const int8_t dt = tree->decision_type(node);
+    const int8_t missing_type = Tree::GetMissingType(dt);
+    const uint32_t missing_bin = missing_type == 1 ? column_data->feature_default_bin(feature)
+                                                   : (missing_type == 2 ? (max_bin - min_bin + offset) : 0u);
+    const int delta_i = static_cast<int>(offset) - static_cast<int>(min_bin);
+    if (min_bin > 255u || max_bin > 255u || threshold > 65535u || missing_bin > 65535u ||
+        most_freq_bin > 65535u || delta_i < -32768 || delta_i > 32767) {
+      return false;
+    }
+    CUDASeqEvalNode& rec = host_nodes[node];
+    rec.left_child = static_cast<int16_t>(left);
+    rec.right_child = static_cast<int16_t>(right);
+    rec.col = static_cast<uint8_t>(col);
+    rec.min_bin = static_cast<uint8_t>(min_bin);
+    rec.max_bin = static_cast<uint8_t>(max_bin);
+    rec.flags = static_cast<uint8_t>(
+        ((missing_type == 1 || missing_type == 2) ? kSeqEvalHasMissing : 0u) |
+        (Tree::GetDecisionType(dt, kDefaultLeftMask) ? kSeqEvalDefaultLeft : 0u));
+    rec.threshold = static_cast<uint16_t>(threshold);
+    rec.missing_bin = static_cast<uint16_t>(missing_bin);
+    rec.most_freq_bin = static_cast<uint16_t>(most_freq_bin);
+    rec.delta = static_cast<int16_t>(delta_i);
+  }
+  global_timer.Start("CUDADataPartition::AddPredictionToScoreKernel");
+  if (cuda_seq_eval_nodes_.Size() < static_cast<size_t>(num_nodes)) {
+    if (cuda_seq_eval_nodes_.Size() > 0 && exec_stream_ != nullptr) {
+      CUDASUCCESS_OR_FATAL(cudaStreamSynchronize(exec_stream_));
+    }
+    cuda_seq_eval_nodes_.ResizeDiscard(std::max<size_t>(static_cast<size_t>(num_nodes), 1024));
+  }
+  CopyFromHostToCUDADeviceAsync<CUDASeqEvalNode>(
+      cuda_seq_eval_nodes_.RawData(), host_nodes, static_cast<size_t>(num_nodes), exec_stream_, __FILE__, __LINE__);
+  if (seq_eval_events_[slot] == nullptr) {
+    CUDASUCCESS_OR_FATAL(cudaEventCreateWithFlags(&seq_eval_events_[slot], cudaEventDisableTiming));
+  }
+  CUDASUCCESS_OR_FATAL(cudaEventRecord(seq_eval_events_[slot], exec_stream_));
+  seq_eval_event_pending_[slot] = true;
+  seq_eval_next_slot_ = (slot + 1) % kSeqEvalStagingSlots;
+  const int blocks_needed = (num_data_ + kSeqEvalBlockSize - 1) / kSeqEvalBlockSize;
+  const int num_blocks = blocks_needed < kSeqEvalMaxGrid ? blocks_needed : kSeqEvalMaxGrid;
+  const uintptr_t row_ptr_addr = reinterpret_cast<uintptr_t>(row_data_ptr);
+  if (num_leaves <= kSeqEvalSmemMaxLeaves) {
+    const size_t smem_bytes = static_cast<size_t>(num_nodes) * sizeof(CUDASeqEvalNode) +
+                              static_cast<size_t>(num_leaves) * sizeof(double);
+    LaunchSeqEvalDispatch<true>(row_stride, row_ptr_addr, num_blocks, smem_bytes, exec_stream_,
+      row_data_ptr, cuda_seq_eval_nodes_.RawDataReadOnly(), num_nodes,
+      cuda_tree->cuda_leaf_value(), num_leaves, cuda_scores, num_data_);
+  } else {
+    LaunchSeqEvalDispatch<false>(row_stride, row_ptr_addr, num_blocks, 0, exec_stream_,
+      row_data_ptr, cuda_seq_eval_nodes_.RawDataReadOnly(), num_nodes,
+      cuda_tree->cuda_leaf_value(), num_leaves, cuda_scores, num_data_);
+  }
+  if (exec_stream_ == nullptr && !AsyncTreeStart()) {
+    SynchronizeCUDADevice(__FILE__, __LINE__);
+  }
+  global_timer.Stop("CUDADataPartition::AddPredictionToScoreKernel");
+  return true;
 }
 
 // Multi-block-per-leaf reduction: each leaf is covered by RENEW_BLOCKS_PER_LEAF

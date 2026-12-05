@@ -174,6 +174,8 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
     bool skip_host_cache = false;
     bool inline_all_map = false;
     bool final_map_only = false;
+    bool skip_final_leaf_map = false;
+    bool seq_eval_score_active = false;
     bool prefetch_tree_end = false;
     bool active_prefix_readback = false;
     bool cat_tree = false;
@@ -358,6 +360,15 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
   bool LevelFlowsTakeNodeMasks() const;
   // cuda_plan key leaf_map_no_zero: whether this tree's flow makes the tree start's map zero store dead
   bool LeafMapZeroDead() const;
+  /*! \brief cuda_plan key seq_eval_score: cache whether train_data_->cuda_row_data() is a single-partition dense
+   *  8-bit narrow matrix (<= 32 B row stride, no multi-val/sparse columns) whose bytes match CUDAColumnData 1-to-1. */
+  void RefreshSeqEvalRowDataCompatible();
+  /*! \brief cuda_plan key seq_eval_score: whether this tree can skip writing cuda_data_index_to_leaf_index_ and
+   *  instead evaluate the finished tree sequentially in row order in AddPredictionToScore. */
+  bool SeqEvalScoreUsable() const;
+  /*! \brief Materialize cuda_data_index_to_leaf_index_ lazily if seq_eval_score deferred it for the last tree. */
+  void EnsureLeafMapMaterialized() const;
+  void LogSeqEvalScoreDiagOnce();
   // Whether the hybrid prefix will run the single-sync (speculative) level
   // pipeline (see TrainLevelWisePrefixOneSync); requires both batched phases
   // and non-quantized training.
@@ -567,7 +578,8 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
   // body: a selective tree's relaunched two-level body (num_levels == 2), which starts with the apply of the level
   // selected before it and ends with the next level's select and its flag
   void EnqueueDeviceLevels(CUDATree* tree, const CUDADeviceLevelConfig& cfg, const int num_levels,
-                           const bool inline_all_map, const bool final_map_only, const bool body = false);
+                           const bool inline_all_map, const bool final_map_only, const bool body = false,
+                           const bool skip_final_leaf_map = false);
   // selective trees (cfg.r1_binding): count levels from first_level (first_level < 0: a relaunched body, the levels
   // the device state reached), each its apply, its children's search and the next level's select (the unrolled
   // levels: not after the last one), a body then its flag (LaunchDeviceLevelSegmentEnd)
@@ -575,7 +587,8 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
   // cuda_plan key device_level_graph: launch the levels as a cached graph. Selective prefixes capture a graph once
   // its key recurs. Return false when the caller needs to enqueue the levels directly.
   bool LaunchDeviceLevelGraph(CUDATree* tree, const CUDADeviceLevelConfig& cfg, const int num_levels,
-                              const bool inline_all_map, const bool final_map_only, const bool body = false);
+                              const bool inline_all_map, const bool final_map_only, const bool body = false,
+                              const bool skip_final_leaf_map = false);
   struct DeviceLevelGraph {
     std::vector<const void*> key;
     cudaGraph_t graph = nullptr;
@@ -1388,6 +1401,12 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
   mutable CUDAVector<double> cuda_linear_leaf_output_;
   mutable bool last_tree_is_linear_ = false;
   bool partition_pack_gh_diag_logged_ = false;
+  // cuda_plan key seq_eval_score: dense-row compatibility, active verdict for current tree, and lazy map fallback
+  bool seq_eval_row_data_compatible_ = false;
+  bool seq_eval_score_active_ = false;
+  bool seq_eval_score_diag_logged_ = false;
+  mutable bool seq_eval_deferred_leaf_map_ = false;
+  mutable int seq_eval_deferred_num_leaves_ = 0;
 };
 
 }  // namespace Falcata

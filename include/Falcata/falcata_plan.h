@@ -1144,6 +1144,16 @@ struct FalcataPlan {
   // double-buffered alt storage + dedicated alt metadata. The next tree consumes it via
   // O(1) buffer/metadata swap + cudaStreamWaitEvent with zero host sync. Bit-identical.
   bool compact_prefill_dt = true;   // key: compact_prefill_dt
+  // Sequential row-major tree-evaluation score update for large-row narrow dense 8-bit single-partition
+  // datasets whose row -> leaf map (num_data * 4 B) exceeds the device L2 cache: skip writing
+  // cuda_data_index_to_leaf_index (eliminating both the tree-start zeroing and the L2-thrashing random
+  // scatter in final_map_only / MaterializeHybridLeafMap) and evaluate the finished tree sequentially in
+  // row order directly from the coalesced dense 8-bit row matrix with nodes + leaf values cached in shared
+  // memory. Skipping initial zeroing is safe across all eligible flows (including selective and
+  // non-quantized) because bagging is excluded so leaf windows cover every row, and any rare non-score
+  // consumer of the leaf map runs a full MaterializeHybridLeafMap lazily. Exact same leaf assignment and
+  // FP64 addition per row: bit-identical.
+  bool seq_eval_score = true;       // key: seq_eval_score
 
   // --- baked tuning constants (no keys) ------------------------------------
   int batch_construct_min_rows_per_thread = 64;
