@@ -107,8 +107,8 @@ reference:
     contents:
       - '`getLGBMthreads`'
       - '`setLGBMthreads`'
-      - '`getLGBMThreads`'
-      - '`setLGBMThreads`'
+      - '`getFalcataThreads`'
+      - '`setFalcataThreads`'
   - title: Deprecated
     desc: Functionality that will be removed in the future
     contents:
