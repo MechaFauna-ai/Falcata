@@ -6620,10 +6620,8 @@ int FLC_HasCUDAPredictor(int* out) {
   API_BEGIN();
 #ifdef USE_CUDA
   bool driver = true;
-#if !defined(USE_ROCM)
   // a driverless host must not reach the CUDA runtime (see CudaDriverShim)
   driver = Falcata::CudaDriverShim::MissingDriverMessage() == nullptr;
-#endif  // !defined(USE_ROCM)
   int count = 0;
   if (driver && cudaGetDeviceCount(&count) != cudaSuccess) {
     cudaGetLastError();  // consume the error: no usable device is an answer here, not a failure

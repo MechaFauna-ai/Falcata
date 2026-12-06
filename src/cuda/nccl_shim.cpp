@@ -2,7 +2,7 @@
  * Copyright (c) 2026 Falcata contributors. Licensed under the MIT License.
  * See LICENSE file in the project root for license information.
  */
-#if defined(USE_NCCL) && !defined(USE_ROCM)
+#if defined(USE_NCCL)
 
 #define FALCATA_NCCL_SHIM_IMPL
 #include <Falcata/cuda/nccl_shim.hpp>
@@ -130,4 +130,4 @@ const char* GetErrorString(ncclResult_t result) {
 }  // namespace NcclShim
 }  // namespace Falcata
 
-#endif  // defined(USE_NCCL) && !defined(USE_ROCM)
+#endif  // defined(USE_NCCL)

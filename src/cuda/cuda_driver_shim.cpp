@@ -2,7 +2,7 @@
  * Copyright (c) 2026 Falcata contributors. Licensed under the MIT License.
  * See LICENSE file in the project root for license information.
  */
-#if defined(USE_CUDA) && !defined(USE_ROCM)
+#if defined(USE_CUDA)
 
 #include <Falcata/cuda/cuda_driver_shim.hpp>
 
@@ -42,4 +42,4 @@ const char* MissingDriverMessage() {
 }  // namespace CudaDriverShim
 }  // namespace Falcata
 
-#endif  // defined(USE_CUDA) && !defined(USE_ROCM)
+#endif  // defined(USE_CUDA)

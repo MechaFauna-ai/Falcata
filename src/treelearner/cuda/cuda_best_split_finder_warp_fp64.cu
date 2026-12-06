@@ -4,7 +4,6 @@
  */
 // FP64 (GAIN_T=double) warp-level quantized split finder kernels and launcher.
 #ifdef USE_CUDA
-#if !defined(__HIP_PLATFORM_AMD__)
 
 #include "cuda_best_split_finder_warp.cuh"
 
@@ -17,5 +16,4 @@ template void CUDABestSplitFinder::LaunchFindBestSplitsDiscretizedForLevelWarpKe
 
 }  // namespace Falcata
 
-#endif  // !defined(__HIP_PLATFORM_AMD__)
 #endif  // USE_CUDA

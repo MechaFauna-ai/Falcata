@@ -11,10 +11,8 @@
 #include <Falcata/utils/common.h>
 
 #ifdef USE_CUDA
-#ifndef USE_ROCM
 #include <cuda.h>
 #include <cuda_runtime.h>
-#endif  // USE_ROCM
 #include <Falcata/cuda/cuda_utils.hu>
 #endif  // USE_CUDA
 #include <stdio.h>
@@ -146,12 +144,6 @@ struct CHAllocator {
         cudaPointerAttributes attributes;
         const cudaError_t ret = cudaPointerGetAttributes(&attributes, p);
         if (ret != cudaSuccess) {
-          #ifdef USE_ROCM
-            // HIP reports host memory it did not allocate or register as an error
-            (void)cudaGetLastError();
-            _mm_free(p);
-            return;
-          #else
             // CUDA (>= 11) reports pageable memory as unregistered, not as an error. Without a usable device (no GPU
             // visible, no driver) nothing can have been pinned: allocate fell back to _mm_malloc. Any other error
             // leaves the kind of the pointer unknown: leak it rather than free it the wrong way. Never throw here:
@@ -165,7 +157,6 @@ struct CHAllocator {
                            cudaGetErrorString(ret));
             }
             return;
-          #endif
         }
         if (attributes.type == cudaMemoryTypeHost) {
           CUDASUCCESS_OR_FATAL(cudaFreeHost(p));

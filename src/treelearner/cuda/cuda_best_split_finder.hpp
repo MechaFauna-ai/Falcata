@@ -11,7 +11,6 @@
 #ifdef USE_CUDA
 
 #include <Falcata/bin.h>
-#include <Falcata/cuda/cuda_rocm_interop.h>
 #include <Falcata/dataset.h>
 #include <Falcata/falcata_plan.h>
 
@@ -132,11 +131,7 @@ class CUDABestSplitFinder {
   /*! \brief whether LaunchFindBestSplitsDiscretizedForLevelKernel runs the warp-per-task kernel (required for
    *  cuda_plan key final_level_sub_in_find, which computes parent - smaller on the fly inside WarpFindBest) */
   bool WarpFindDiscretizedActive() const {
-#if defined(__HIP_PLATFORM_AMD__)
-    return false;
-#else
     return warp_find_eligible_ && (!FalcataFP32GainEnabled() || FalcataPlan::Get().warp_find_fp32);
-#endif
   }
 
   /*! \brief cuda_plan key final_level_sub_in_find: whether the learner may skip the final searched level's histogram
@@ -894,7 +889,6 @@ class CUDABestSplitFinder {
                                                           const score_t* grad_scale, const score_t* hess_scale,
                                                           bool block_only_list);
 
-#if !defined(__HIP_PLATFORM_AMD__)
   // Warp-level quantized split finder helpers (cuda_best_split_finder_warp.cuh; double instantiated in
   // cuda_best_split_finder_warp_fp64.cu, float instantiated in cuda_best_split_finder_warp_fp32.cu).
   template <typename GAIN_T>
@@ -914,7 +908,6 @@ class CUDABestSplitFinder {
     const score_t* hess_scale,
     bool subtract_on_fly,
     bool indirect);
-#endif  // !defined(__HIP_PLATFORM_AMD__)
 
   template <bool USE_RAND, bool USE_L1, bool USE_SMOOTHING, typename GAIN_T>
   void LaunchFindBestSplitsDiscretizedForLeafKernelInner3(LaunchFindBestSplitsDiscretizedForLeafKernel_PARAMS);

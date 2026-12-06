@@ -14,7 +14,7 @@
 #include <utility>
 
 // programmatic dependent launch: CUDA 11.8 runtime (cudaLaunchKernelEx, the launch attribute) on sm_90 and later
-#if !defined(__HIP_PLATFORM_AMD__) && defined(CUDART_VERSION) && CUDART_VERSION >= 11080
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 11080
 #define FALCATA_PDL_SUPPORTED 1
 #else
 #define FALCATA_PDL_SUPPORTED 0

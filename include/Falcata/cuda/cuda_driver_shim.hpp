@@ -5,7 +5,7 @@
 #ifndef FALCATA_CUDA_CUDA_DRIVER_SHIM_HPP_
 #define FALCATA_CUDA_CUDA_DRIVER_SHIM_HPP_
 
-#if defined(USE_CUDA) && !defined(USE_ROCM)
+#if defined(USE_CUDA)
 
 // The CUDA driver library (libcuda.so.1) is never linked: libcuda ships with
 // the NVIDIA driver, not the toolkit, so it is the one CUDA library a wheel
@@ -27,6 +27,6 @@ const char* MissingDriverMessage();
 }  // namespace CudaDriverShim
 }  // namespace Falcata
 
-#endif  // defined(USE_CUDA) && !defined(USE_ROCM)
+#endif  // defined(USE_CUDA)
 
 #endif  // FALCATA_CUDA_CUDA_DRIVER_SHIM_HPP_

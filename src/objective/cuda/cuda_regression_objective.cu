@@ -25,7 +25,6 @@ static_assert(GET_GRADIENTS_BLOCK_SIZE_REGRESSION == ObjectiveFunction::CUDAPrec
 
 namespace {
 
-#if !defined(__HIP_PLATFORM_AMD__)
 constexpr int kChunk256Threads = 256;
 constexpr int kChunk256RowsPerThread = GET_GRADIENTS_BLOCK_SIZE_REGRESSION / kChunk256Threads;  // 4
 static_assert(GET_GRADIENTS_BLOCK_SIZE_REGRESSION == kChunk256Threads * kChunk256RowsPerThread,
@@ -90,7 +89,6 @@ __device__ __forceinline__ void ReduceChunk256GradHessMinMax(
     }
   }
 }
-#endif  // !defined(__HIP_PLATFORM_AMD__)
 
 constexpr bool kRegressionLeanScoreIsFloat = std::is_same<score_t, float>::value;
 constexpr bool kRegressionLeanLabelIsFloat = std::is_same<label_t, float>::value;
@@ -367,7 +365,6 @@ __global__ void GetGradientsKernel_RegressionL2(const double* cuda_scores, const
   }
 }
 
-#if !defined(__HIP_PLATFORM_AMD__)
 // cuda_plan key grad_minmax_fuse: one 256-thread block (8 warps, 4 rows/thread) per 1024-row chunk.
 // Saturates all SMs from ~250k rows up while keeping 6 blocks/SM (100% occupancy on sm_120) so the
 // 8-warp shared min/max reduction never stalls the SM.
@@ -461,7 +458,6 @@ __global__ void GetGradientsChunk256Kernel_RegressionL2(
     }
   }
 }
-#endif  // !defined(__HIP_PLATFORM_AMD__)
 
 void CUDARegressionL2loss::LaunchGetGradientsKernel(const double* score, score_t* gradients, score_t* hessians) const {
   const int num_blocks = CUDABlockCount(num_data_, GET_GRADIENTS_BLOCK_SIZE_REGRESSION);
@@ -472,7 +468,6 @@ void CUDARegressionL2loss::LaunchGetGradientsKernel(const double* score, score_t
     score_t* g_max = mm + num_blocks;
     score_t* h_min = mm + 2 * num_blocks;
     score_t* h_max = mm + 3 * num_blocks;
-#if !defined(__HIP_PLATFORM_AMD__)
     if (cuda_weights_ == nullptr) {
       const bool skip_hess = SkipConstantHessianWrite(hessians, static_cast<size_t>(num_data_));
       if (skip_hess) {
@@ -486,21 +481,6 @@ void CUDARegressionL2loss::LaunchGetGradientsKernel(const double* score, score_t
       GetGradientsChunk256Kernel_RegressionL2<true, true><<<num_blocks, kChunk256Threads>>>(
         score, cuda_labels_, cuda_weights_, num_data_, gradients, hessians, g_min, g_max, h_min, h_max);
     }
-#else
-    if (cuda_weights_ == nullptr) {
-      const bool skip_hess = SkipConstantHessianWrite(hessians, static_cast<size_t>(num_data_));
-      if (skip_hess) {
-        GetGradientsKernel_RegressionL2<false, false, true><<<num_blocks, GET_GRADIENTS_BLOCK_SIZE_REGRESSION>>>(
-          score, cuda_labels_, nullptr, num_data_, gradients, hessians, g_min, g_max, h_min, h_max);
-      } else {
-        GetGradientsKernel_RegressionL2<false, true, true><<<num_blocks, GET_GRADIENTS_BLOCK_SIZE_REGRESSION>>>(
-          score, cuda_labels_, nullptr, num_data_, gradients, hessians, g_min, g_max, h_min, h_max);
-      }
-    } else {
-      GetGradientsKernel_RegressionL2<true, true, true><<<num_blocks, GET_GRADIENTS_BLOCK_SIZE_REGRESSION>>>(
-        score, cuda_labels_, cuda_weights_, num_data_, gradients, hessians, g_min, g_max, h_min, h_max);
-    }
-#endif
     return;
   }
   if (cuda_weights_ == nullptr) {
@@ -589,7 +569,6 @@ __global__ void GetGradientsKernel_MultiRegressionL2(const double* cuda_scores, 
   }
 }
 
-#if !defined(__HIP_PLATFORM_AMD__)
 // 256-thread x 4-rows/thread (1024-row chunk) multi-target L2 kernel with optional fused per-target min/max.
 template <bool USE_WEIGHT, bool WRITE_HESS, bool FUSE_MINMAX>
 __global__ void GetGradientsChunk256Kernel_MultiRegressionL2(
@@ -666,7 +645,6 @@ __global__ void GetGradientsChunk256Kernel_MultiRegressionL2(
     }
   }
 }
-#endif  // !defined(__HIP_PLATFORM_AMD__)
 
 void CUDAMultiRegressionL2::LaunchGetGradientsKernel(const double* score, score_t* gradients, score_t* hessians) const {
   if (num_data_ <= 0 || num_target_ <= 0) {
@@ -677,7 +655,6 @@ void CUDAMultiRegressionL2::LaunchGetGradientsKernel(const double* score, score_
   const bool fuse_minmax = FalcataPlan::Get().grad_minmax_fuse && FalcataPlan::Get().quant_training;
   score_t* mm = fuse_minmax ? PreparePrecomputedGradMinMax(gradients, hessians, num_data_, num_blocks, num_target_)
                             : nullptr;
-#if !defined(__HIP_PLATFORM_AMD__)
   if (fuse_minmax) {
     if (cuda_weights_ == nullptr) {
       const bool skip_hess = SkipConstantHessianWrite(
@@ -709,39 +686,6 @@ void CUDAMultiRegressionL2::LaunchGetGradientsKernel(const double* score, score_
         score, cuda_labels_, cuda_weights_, num_data_, num_target_, gradients, hessians, nullptr, 0);
     }
   }
-#else
-  if (fuse_minmax) {
-    if (cuda_weights_ == nullptr) {
-      const bool skip_hess = SkipConstantHessianWrite(
-        hessians, static_cast<size_t>(num_data_) * static_cast<size_t>(num_target_));
-      if (skip_hess) {
-        GetGradientsKernel_MultiRegressionL2<false, false, true><<<grid, GET_GRADIENTS_BLOCK_SIZE_REGRESSION>>>(
-          score, cuda_labels_, nullptr, num_data_, num_target_, gradients, hessians, mm, num_blocks);
-      } else {
-        GetGradientsKernel_MultiRegressionL2<false, true, true><<<grid, GET_GRADIENTS_BLOCK_SIZE_REGRESSION>>>(
-          score, cuda_labels_, nullptr, num_data_, num_target_, gradients, hessians, mm, num_blocks);
-      }
-    } else {
-      GetGradientsKernel_MultiRegressionL2<true, true, true><<<grid, GET_GRADIENTS_BLOCK_SIZE_REGRESSION>>>(
-        score, cuda_labels_, cuda_weights_, num_data_, num_target_, gradients, hessians, mm, num_blocks);
-    }
-  } else {
-    if (cuda_weights_ == nullptr) {
-      const bool skip_hess = SkipConstantHessianWrite(
-        hessians, static_cast<size_t>(num_data_) * static_cast<size_t>(num_target_));
-      if (skip_hess) {
-        GetGradientsKernel_MultiRegressionL2<false, false, false><<<grid, GET_GRADIENTS_BLOCK_SIZE_REGRESSION>>>(
-          score, cuda_labels_, nullptr, num_data_, num_target_, gradients, hessians);
-      } else {
-        GetGradientsKernel_MultiRegressionL2<false, true, false><<<grid, GET_GRADIENTS_BLOCK_SIZE_REGRESSION>>>(
-          score, cuda_labels_, nullptr, num_data_, num_target_, gradients, hessians);
-      }
-    } else {
-      GetGradientsKernel_MultiRegressionL2<true, true, false><<<grid, GET_GRADIENTS_BLOCK_SIZE_REGRESSION>>>(
-        score, cuda_labels_, cuda_weights_, num_data_, num_target_, gradients, hessians);
-    }
-  }
-#endif
 }
 
 
@@ -817,7 +761,6 @@ __global__ void GetGradientsKernel_RegressionL1(const double* cuda_scores, const
   }
 }
 
-#if !defined(__HIP_PLATFORM_AMD__)
 template <bool USE_WEIGHT, bool WRITE_HESS, bool FUSE_MINMAX>
 __global__ void GetGradientsChunk256Kernel_RegressionL1(
   const double* cuda_scores, const label_t* cuda_labels, const label_t* cuda_weights,
@@ -869,7 +812,6 @@ __global__ void GetGradientsChunk256Kernel_RegressionL1(
       out_grad_min, out_grad_max, out_hess_min, out_hess_max, chunk);
   }
 }
-#endif  // !defined(__HIP_PLATFORM_AMD__)
 
 void CUDARegressionL1loss::LaunchGetGradientsKernel(const double* score, score_t* gradients, score_t* hessians) const {
   if (num_data_ <= 0) {
@@ -883,7 +825,6 @@ void CUDARegressionL1loss::LaunchGetGradientsKernel(const double* score, score_t
     score_t* g_max = mm + num_blocks;
     score_t* h_min = mm + 2 * num_blocks;
     score_t* h_max = mm + 3 * num_blocks;
-#if !defined(__HIP_PLATFORM_AMD__)
     if (cuda_weights_ == nullptr) {
       const bool skip_hess = SkipConstantHessianWrite(hessians, static_cast<size_t>(num_data_));
       if (skip_hess) {
@@ -897,24 +838,8 @@ void CUDARegressionL1loss::LaunchGetGradientsKernel(const double* score, score_t
       GetGradientsChunk256Kernel_RegressionL1<true, true, true><<<num_blocks, kChunk256Threads>>>(
         score, cuda_labels_, cuda_weights_, num_data_, gradients, hessians, g_min, g_max, h_min, h_max);
     }
-#else
-    if (cuda_weights_ == nullptr) {
-      const bool skip_hess = SkipConstantHessianWrite(hessians, static_cast<size_t>(num_data_));
-      if (skip_hess) {
-        GetGradientsKernel_RegressionL1<false, false, true><<<num_blocks, GET_GRADIENTS_BLOCK_SIZE_REGRESSION>>>(
-          score, cuda_labels_, nullptr, num_data_, gradients, hessians, g_min, g_max, h_min, h_max);
-      } else {
-        GetGradientsKernel_RegressionL1<false, true, true><<<num_blocks, GET_GRADIENTS_BLOCK_SIZE_REGRESSION>>>(
-          score, cuda_labels_, nullptr, num_data_, gradients, hessians, g_min, g_max, h_min, h_max);
-      }
-    } else {
-      GetGradientsKernel_RegressionL1<true, true, true><<<num_blocks, GET_GRADIENTS_BLOCK_SIZE_REGRESSION>>>(
-        score, cuda_labels_, cuda_weights_, num_data_, gradients, hessians, g_min, g_max, h_min, h_max);
-    }
-#endif
     return;
   }
-#if !defined(__HIP_PLATFORM_AMD__)
   if (cuda_weights_ == nullptr) {
     const bool skip_hess = SkipConstantHessianWrite(hessians, static_cast<size_t>(num_data_));
     if (skip_hess) {
@@ -928,21 +853,6 @@ void CUDARegressionL1loss::LaunchGetGradientsKernel(const double* score, score_t
     GetGradientsChunk256Kernel_RegressionL1<true, true, false><<<num_blocks, kChunk256Threads>>>(
       score, cuda_labels_, cuda_weights_, num_data_, gradients, hessians, nullptr, nullptr, nullptr, nullptr);
   }
-#else
-  if (cuda_weights_ == nullptr) {
-    const bool skip_hess = SkipConstantHessianWrite(hessians, static_cast<size_t>(num_data_));
-    if (skip_hess) {
-      GetGradientsKernel_RegressionL1<false, false, false><<<num_blocks, GET_GRADIENTS_BLOCK_SIZE_REGRESSION>>>(
-        score, cuda_labels_, nullptr, num_data_, gradients, hessians);
-    } else {
-      GetGradientsKernel_RegressionL1<false, true, false><<<num_blocks, GET_GRADIENTS_BLOCK_SIZE_REGRESSION>>>(
-        score, cuda_labels_, nullptr, num_data_, gradients, hessians);
-    }
-  } else {
-    GetGradientsKernel_RegressionL1<true, true, false><<<num_blocks, GET_GRADIENTS_BLOCK_SIZE_REGRESSION>>>(
-      score, cuda_labels_, cuda_weights_, num_data_, gradients, hessians);
-  }
-#endif
 }
 
 template <bool USE_WEIGHT>
@@ -1093,7 +1003,6 @@ __global__ void GetGradientsKernel_Huber(const double* cuda_scores, const label_
   }
 }
 
-#if !defined(__HIP_PLATFORM_AMD__)
 template <bool USE_WEIGHT, bool WRITE_HESS, bool FUSE_MINMAX>
 __global__ void GetGradientsChunk256Kernel_Huber(
   const double* cuda_scores, const label_t* cuda_labels, const label_t* cuda_weights,
@@ -1157,7 +1066,6 @@ __global__ void GetGradientsChunk256Kernel_Huber(
       out_grad_min, out_grad_max, out_hess_min, out_hess_max, chunk);
   }
 }
-#endif  // !defined(__HIP_PLATFORM_AMD__)
 
 void CUDARegressionHuberLoss::LaunchGetGradientsKernel(const double* score, score_t* gradients, score_t* hessians) const {
   if (num_data_ <= 0) {
@@ -1171,7 +1079,6 @@ void CUDARegressionHuberLoss::LaunchGetGradientsKernel(const double* score, scor
     score_t* g_max = mm + num_blocks;
     score_t* h_min = mm + 2 * num_blocks;
     score_t* h_max = mm + 3 * num_blocks;
-#if !defined(__HIP_PLATFORM_AMD__)
     if (cuda_weights_ == nullptr) {
       const bool skip_hess = SkipConstantHessianWrite(hessians, static_cast<size_t>(num_data_));
       if (skip_hess) {
@@ -1185,24 +1092,8 @@ void CUDARegressionHuberLoss::LaunchGetGradientsKernel(const double* score, scor
       GetGradientsChunk256Kernel_Huber<true, true, true><<<num_blocks, kChunk256Threads>>>(
         score, cuda_labels_, cuda_weights_, num_data_, alpha_, gradients, hessians, g_min, g_max, h_min, h_max);
     }
-#else
-    if (cuda_weights_ == nullptr) {
-      const bool skip_hess = SkipConstantHessianWrite(hessians, static_cast<size_t>(num_data_));
-      if (skip_hess) {
-        GetGradientsKernel_Huber<false, false, true><<<num_blocks, GET_GRADIENTS_BLOCK_SIZE_REGRESSION>>>(
-          score, cuda_labels_, nullptr, num_data_, alpha_, gradients, hessians, g_min, g_max, h_min, h_max);
-      } else {
-        GetGradientsKernel_Huber<false, true, true><<<num_blocks, GET_GRADIENTS_BLOCK_SIZE_REGRESSION>>>(
-          score, cuda_labels_, nullptr, num_data_, alpha_, gradients, hessians, g_min, g_max, h_min, h_max);
-      }
-    } else {
-      GetGradientsKernel_Huber<true, true, true><<<num_blocks, GET_GRADIENTS_BLOCK_SIZE_REGRESSION>>>(
-        score, cuda_labels_, cuda_weights_, num_data_, alpha_, gradients, hessians, g_min, g_max, h_min, h_max);
-    }
-#endif
     return;
   }
-#if !defined(__HIP_PLATFORM_AMD__)
   if (cuda_weights_ == nullptr) {
     const bool skip_hess = SkipConstantHessianWrite(hessians, static_cast<size_t>(num_data_));
     if (skip_hess) {
@@ -1216,21 +1107,6 @@ void CUDARegressionHuberLoss::LaunchGetGradientsKernel(const double* score, scor
     GetGradientsChunk256Kernel_Huber<true, true, false><<<num_blocks, kChunk256Threads>>>(
       score, cuda_labels_, cuda_weights_, num_data_, alpha_, gradients, hessians, nullptr, nullptr, nullptr, nullptr);
   }
-#else
-  if (cuda_weights_ == nullptr) {
-    const bool skip_hess = SkipConstantHessianWrite(hessians, static_cast<size_t>(num_data_));
-    if (skip_hess) {
-      GetGradientsKernel_Huber<false, false, false><<<num_blocks, GET_GRADIENTS_BLOCK_SIZE_REGRESSION>>>(
-        score, cuda_labels_, nullptr, num_data_, alpha_, gradients, hessians);
-    } else {
-      GetGradientsKernel_Huber<false, true, false><<<num_blocks, GET_GRADIENTS_BLOCK_SIZE_REGRESSION>>>(
-        score, cuda_labels_, nullptr, num_data_, alpha_, gradients, hessians);
-    }
-  } else {
-    GetGradientsKernel_Huber<true, true, false><<<num_blocks, GET_GRADIENTS_BLOCK_SIZE_REGRESSION>>>(
-      score, cuda_labels_, cuda_weights_, num_data_, alpha_, gradients, hessians);
-  }
-#endif
 }
 
 
@@ -1291,7 +1167,6 @@ __global__ void GetGradientsKernel_Fair(const double* cuda_scores, const label_t
   }
 }
 
-#if !defined(__HIP_PLATFORM_AMD__)
 template <bool USE_WEIGHT, bool FUSE_MINMAX>
 __global__ void GetGradientsChunk256Kernel_Fair(
   const double* cuda_scores, const label_t* cuda_labels, const label_t* cuda_weights,
@@ -1352,7 +1227,6 @@ __global__ void GetGradientsChunk256Kernel_Fair(
       out_grad_min, out_grad_max, out_hess_min, out_hess_max, chunk);
   }
 }
-#endif  // !defined(__HIP_PLATFORM_AMD__)
 
 void CUDARegressionFairLoss::LaunchGetGradientsKernel(const double* score, score_t* gradients, score_t* hessians) const {
   if (num_data_ <= 0) {
@@ -1367,7 +1241,6 @@ void CUDARegressionFairLoss::LaunchGetGradientsKernel(const double* score, score
     score_t* g_max = mm + num_blocks;
     score_t* h_min = mm + 2 * num_blocks;
     score_t* h_max = mm + 3 * num_blocks;
-#if !defined(__HIP_PLATFORM_AMD__)
     if (cuda_weights_ == nullptr) {
       GetGradientsChunk256Kernel_Fair<false, true><<<num_blocks, kChunk256Threads>>>(
         score, cuda_labels_, nullptr, num_data_, c_, gradients, hessians, lean, g_min, g_max, h_min, h_max);
@@ -1375,18 +1248,8 @@ void CUDARegressionFairLoss::LaunchGetGradientsKernel(const double* score, score
       GetGradientsChunk256Kernel_Fair<true, true><<<num_blocks, kChunk256Threads>>>(
         score, cuda_labels_, cuda_weights_, num_data_, c_, gradients, hessians, lean, g_min, g_max, h_min, h_max);
     }
-#else
-    if (cuda_weights_ == nullptr) {
-      GetGradientsKernel_Fair<false, true><<<num_blocks, GET_GRADIENTS_BLOCK_SIZE_REGRESSION>>>(
-        score, cuda_labels_, nullptr, num_data_, c_, gradients, hessians, lean, g_min, g_max, h_min, h_max);
-    } else {
-      GetGradientsKernel_Fair<true, true><<<num_blocks, GET_GRADIENTS_BLOCK_SIZE_REGRESSION>>>(
-        score, cuda_labels_, cuda_weights_, num_data_, c_, gradients, hessians, lean, g_min, g_max, h_min, h_max);
-    }
-#endif
     return;
   }
-#if !defined(__HIP_PLATFORM_AMD__)
   if (cuda_weights_ == nullptr) {
     GetGradientsChunk256Kernel_Fair<false, false><<<num_blocks, kChunk256Threads>>>(
       score, cuda_labels_, nullptr, num_data_, c_, gradients, hessians, lean, nullptr, nullptr, nullptr, nullptr);
@@ -1394,15 +1257,6 @@ void CUDARegressionFairLoss::LaunchGetGradientsKernel(const double* score, score
     GetGradientsChunk256Kernel_Fair<true, false><<<num_blocks, kChunk256Threads>>>(
       score, cuda_labels_, cuda_weights_, num_data_, c_, gradients, hessians, lean, nullptr, nullptr, nullptr, nullptr);
   }
-#else
-  if (cuda_weights_ == nullptr) {
-    GetGradientsKernel_Fair<false, false><<<num_blocks, GET_GRADIENTS_BLOCK_SIZE_REGRESSION>>>(
-      score, cuda_labels_, nullptr, num_data_, c_, gradients, hessians, lean);
-  } else {
-    GetGradientsKernel_Fair<true, false><<<num_blocks, GET_GRADIENTS_BLOCK_SIZE_REGRESSION>>>(
-      score, cuda_labels_, cuda_weights_, num_data_, c_, gradients, hessians, lean);
-  }
-#endif
 }
 
 void CUDARegressionPoissonLoss::LaunchCheckLabelKernel() const {
@@ -1583,7 +1437,6 @@ __global__ void GetGradientsKernel_Poisson(const double* cuda_scores, const labe
   }
 }
 
-#if !defined(__HIP_PLATFORM_AMD__)
 template <bool USE_WEIGHT, bool FUSE_MINMAX>
 __global__ void GetGradientsChunk256Kernel_Poisson(
   const double* cuda_scores, const label_t* cuda_labels, const label_t* cuda_weights,
@@ -1643,7 +1496,6 @@ __global__ void GetGradientsChunk256Kernel_Poisson(
       out_grad_min, out_grad_max, out_hess_min, out_hess_max, chunk);
   }
 }
-#endif  // !defined(__HIP_PLATFORM_AMD__)
 
 void CUDARegressionPoissonLoss::LaunchGetGradientsKernel(const double* score, score_t* gradients, score_t* hessians) const {
   if (num_data_ <= 0) {
@@ -1658,7 +1510,6 @@ void CUDARegressionPoissonLoss::LaunchGetGradientsKernel(const double* score, sc
     score_t* g_max = mm + num_blocks;
     score_t* h_min = mm + 2 * num_blocks;
     score_t* h_max = mm + 3 * num_blocks;
-#if !defined(__HIP_PLATFORM_AMD__)
     if (cuda_weights_ == nullptr) {
       GetGradientsChunk256Kernel_Poisson<false, true><<<num_blocks, kChunk256Threads>>>(
         score, cuda_labels_, nullptr, num_data_, exp_max_delta_step_, gradients, hessians, lean, g_min, g_max, h_min, h_max);
@@ -1666,18 +1517,8 @@ void CUDARegressionPoissonLoss::LaunchGetGradientsKernel(const double* score, sc
       GetGradientsChunk256Kernel_Poisson<true, true><<<num_blocks, kChunk256Threads>>>(
         score, cuda_labels_, cuda_weights_, num_data_, exp_max_delta_step_, gradients, hessians, lean, g_min, g_max, h_min, h_max);
     }
-#else
-    if (cuda_weights_ == nullptr) {
-      GetGradientsKernel_Poisson<false, true><<<num_blocks, GET_GRADIENTS_BLOCK_SIZE_REGRESSION>>>(
-        score, cuda_labels_, nullptr, num_data_, exp_max_delta_step_, gradients, hessians, lean, g_min, g_max, h_min, h_max);
-    } else {
-      GetGradientsKernel_Poisson<true, true><<<num_blocks, GET_GRADIENTS_BLOCK_SIZE_REGRESSION>>>(
-        score, cuda_labels_, cuda_weights_, num_data_, exp_max_delta_step_, gradients, hessians, lean, g_min, g_max, h_min, h_max);
-    }
-#endif
     return;
   }
-#if !defined(__HIP_PLATFORM_AMD__)
   if (cuda_weights_ == nullptr) {
     GetGradientsChunk256Kernel_Poisson<false, false><<<num_blocks, kChunk256Threads>>>(
       score, cuda_labels_, nullptr, num_data_, exp_max_delta_step_, gradients, hessians, lean, nullptr, nullptr, nullptr, nullptr);
@@ -1685,15 +1526,6 @@ void CUDARegressionPoissonLoss::LaunchGetGradientsKernel(const double* score, sc
     GetGradientsChunk256Kernel_Poisson<true, false><<<num_blocks, kChunk256Threads>>>(
       score, cuda_labels_, cuda_weights_, num_data_, exp_max_delta_step_, gradients, hessians, lean, nullptr, nullptr, nullptr, nullptr);
   }
-#else
-  if (cuda_weights_ == nullptr) {
-    GetGradientsKernel_Poisson<false, false><<<num_blocks, GET_GRADIENTS_BLOCK_SIZE_REGRESSION>>>(
-      score, cuda_labels_, nullptr, num_data_, exp_max_delta_step_, gradients, hessians, lean);
-  } else {
-    GetGradientsKernel_Poisson<true, false><<<num_blocks, GET_GRADIENTS_BLOCK_SIZE_REGRESSION>>>(
-      score, cuda_labels_, cuda_weights_, num_data_, exp_max_delta_step_, gradients, hessians, lean);
-  }
-#endif
 }
 
 __global__ void ConvertOutputCUDAKernel_Regression_Poisson(const data_size_t num_data, const double* input, double* output) {
@@ -1859,7 +1691,6 @@ __global__ void GetGradientsKernel_RegressionQuantile(const double* cuda_scores,
   }
 }
 
-#if !defined(__HIP_PLATFORM_AMD__)
 template <bool USE_WEIGHT, bool WRITE_HESS, bool FUSE_MINMAX>
 __global__ void GetGradientsChunk256Kernel_RegressionQuantile(
   const double* cuda_scores, const label_t* cuda_labels, const label_t* cuda_weights,
@@ -1912,7 +1743,6 @@ __global__ void GetGradientsChunk256Kernel_RegressionQuantile(
       out_grad_min, out_grad_max, out_hess_min, out_hess_max, chunk);
   }
 }
-#endif  // !defined(__HIP_PLATFORM_AMD__)
 
 void CUDARegressionQuantileloss::LaunchGetGradientsKernel(const double* score, score_t* gradients, score_t* hessians) const {
   if (num_data_ <= 0) {
@@ -1926,7 +1756,6 @@ void CUDARegressionQuantileloss::LaunchGetGradientsKernel(const double* score, s
     score_t* g_max = mm + num_blocks;
     score_t* h_min = mm + 2 * num_blocks;
     score_t* h_max = mm + 3 * num_blocks;
-#if !defined(__HIP_PLATFORM_AMD__)
     if (cuda_weights_ == nullptr) {
       const bool skip_hess = SkipConstantHessianWrite(hessians, static_cast<size_t>(num_data_));
       if (skip_hess) {
@@ -1940,24 +1769,8 @@ void CUDARegressionQuantileloss::LaunchGetGradientsKernel(const double* score, s
       GetGradientsChunk256Kernel_RegressionQuantile<true, true, true><<<num_blocks, kChunk256Threads>>>(
         score, cuda_labels_, cuda_weights_, num_data_, alpha_, gradients, hessians, g_min, g_max, h_min, h_max);
     }
-#else
-    if (cuda_weights_ == nullptr) {
-      const bool skip_hess = SkipConstantHessianWrite(hessians, static_cast<size_t>(num_data_));
-      if (skip_hess) {
-        GetGradientsKernel_RegressionQuantile<false, false, true><<<num_blocks, GET_GRADIENTS_BLOCK_SIZE_REGRESSION>>>(
-          score, cuda_labels_, nullptr, num_data_, alpha_, gradients, hessians, g_min, g_max, h_min, h_max);
-      } else {
-        GetGradientsKernel_RegressionQuantile<false, true, true><<<num_blocks, GET_GRADIENTS_BLOCK_SIZE_REGRESSION>>>(
-          score, cuda_labels_, nullptr, num_data_, alpha_, gradients, hessians, g_min, g_max, h_min, h_max);
-      }
-    } else {
-      GetGradientsKernel_RegressionQuantile<true, true, true><<<num_blocks, GET_GRADIENTS_BLOCK_SIZE_REGRESSION>>>(
-        score, cuda_labels_, cuda_weights_, num_data_, alpha_, gradients, hessians, g_min, g_max, h_min, h_max);
-    }
-#endif
     return;
   }
-#if !defined(__HIP_PLATFORM_AMD__)
   if (cuda_weights_ == nullptr) {
     const bool skip_hess = SkipConstantHessianWrite(hessians, static_cast<size_t>(num_data_));
     if (skip_hess) {
@@ -1971,21 +1784,6 @@ void CUDARegressionQuantileloss::LaunchGetGradientsKernel(const double* score, s
     GetGradientsChunk256Kernel_RegressionQuantile<true, true, false><<<num_blocks, kChunk256Threads>>>(
       score, cuda_labels_, cuda_weights_, num_data_, alpha_, gradients, hessians, nullptr, nullptr, nullptr, nullptr);
   }
-#else
-  if (cuda_weights_ == nullptr) {
-    const bool skip_hess = SkipConstantHessianWrite(hessians, static_cast<size_t>(num_data_));
-    if (skip_hess) {
-      GetGradientsKernel_RegressionQuantile<false, false, false><<<num_blocks, GET_GRADIENTS_BLOCK_SIZE_REGRESSION>>>(
-        score, cuda_labels_, nullptr, num_data_, alpha_, gradients, hessians);
-    } else {
-      GetGradientsKernel_RegressionQuantile<false, true, false><<<num_blocks, GET_GRADIENTS_BLOCK_SIZE_REGRESSION>>>(
-        score, cuda_labels_, nullptr, num_data_, alpha_, gradients, hessians);
-    }
-  } else {
-    GetGradientsKernel_RegressionQuantile<true, true, false><<<num_blocks, GET_GRADIENTS_BLOCK_SIZE_REGRESSION>>>(
-      score, cuda_labels_, cuda_weights_, num_data_, alpha_, gradients, hessians);
-  }
-#endif
 }
 
 }  // namespace Falcata
