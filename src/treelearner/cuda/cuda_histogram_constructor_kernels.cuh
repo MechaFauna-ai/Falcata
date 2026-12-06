@@ -14,7 +14,6 @@
 
 #include <Falcata/cuda/cuda_algorithms.hpp>
 #include <Falcata/cuda/cuda_device_sm.hpp>
-#include <Falcata/cuda/cuda_rocm_interop.h>
 
 #include <algorithm>
 #include <cmath>
@@ -158,7 +157,6 @@ __global__ void CUDAFillCompactData4BitKernel(
   const int total_byte_slots,
   const data_size_t num_data);
 
-#if !defined(__HIP_PLATFORM_AMD__)
 constexpr int kFill4BitTiledThreads = 256;
 
 constexpr int kFill4BitTiledUnroll = 10;
@@ -867,7 +865,6 @@ __global__ void __launch_bounds__(kFusedRootThreads, 2) CUDAFillCompactData4BitT
   }
 }
 
-#endif  // !defined(__HIP_PLATFORM_AMD__)
 DeviceLaunchLimits CurrentDeviceLaunchLimits();
 
 bool LaunchFillCompactData4BitTiledCodeKernel(
@@ -1044,7 +1041,7 @@ __device__ __forceinline__ nq_fixed_t HistAddend<nq_fixed_t>(const score_t v, co
 // overlap the shared-atomic return latency (still bit-identical mod 2^64).
 __device__ __forceinline__ uint32_t HistSharedAddFixedCarryHi(const uint32_t old, const uint32_t lo,
                                                               const uint32_t v_hi) {
-#if !defined(__HIP_PLATFORM_AMD__) && defined(__CUDA_ARCH__)
+#if defined(__CUDA_ARCH__)
   uint32_t hi;
   asm("{\n\t"
       ".reg .u32 _sum_lo;\n\t"

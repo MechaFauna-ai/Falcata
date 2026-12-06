@@ -7,10 +7,7 @@
 
 #ifdef USE_CUDA
 
-#ifndef USE_ROCM
 #include <cuda_runtime.h>
-#endif
-#include <Falcata/cuda/cuda_rocm_interop.h>
 
 #include <cmath>
 

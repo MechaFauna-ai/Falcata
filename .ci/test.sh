@@ -279,7 +279,6 @@ matplotlib.use\(\"Agg\"\)\
     # importing the library should succeed even if all optional dependencies are not present
     if [[ "${PYTHON_ENV_MANAGER}" != "pixi" ]]; then
         conda uninstall -n $CONDA_ENV --force --yes \
-            cffi \
             dask \
             distributed \
             joblib \

@@ -13,7 +13,6 @@
 #include "../../treelearner/cuda/cuda_pdl_launch.hpp"
 
 #include <Falcata/cuda/cuda_algorithms.hpp>
-#include <Falcata/cuda/cuda_rocm_interop.h>
 #include <Falcata/falcata_plan.h>
 
 #include <algorithm>
@@ -418,7 +417,6 @@ __global__ void GetGradientsKernel_BinaryLogloss(const double* cuda_scores, cons
   hessians, \
   FalcataPlan::Get().gradient_fp64_lean
 
-#if !defined(__HIP_PLATFORM_AMD__)
 // cuda_plan key grad_minmax_fuse: one 256-thread block (8 warps, 4 rows/thread) per 1024-row chunk.
 // Saturates all SMs from ~250k rows up while keeping 5-6 blocks/SM (83-100% occupancy on sm_120) so the
 // 8-warp shared min/max reduction never stalls the SM.
@@ -534,7 +532,6 @@ __global__ void GetGradientsChunk256Kernel_BinaryLogloss(
     }
   }
 }
-#endif  // !defined(__HIP_PLATFORM_AMD__)
 
 void CUDABinaryLogloss::LaunchGetGradientsKernel(const double* scores, score_t* gradients, score_t* hessians) const {
   const int num_blocks = (num_data_ + GET_GRADIENTS_BLOCK_SIZE_BINARY - 1) / GET_GRADIENTS_BLOCK_SIZE_BINARY;
@@ -545,7 +542,6 @@ void CUDABinaryLogloss::LaunchGetGradientsKernel(const double* scores, score_t* 
     score_t* g_max = mm + num_blocks;
     score_t* h_min = mm + 2 * num_blocks;
     score_t* h_max = mm + 3 * num_blocks;
-#if !defined(__HIP_PLATFORM_AMD__)
     constexpr int kChunk256Threads = 256;
     #define GetGradientsChunk256_Binary_ARGS \
       scores, cuda_label_, cuda_label_weights_.RawData(), cuda_weights_, sigmoid_, num_data_, \
@@ -564,25 +560,6 @@ void CUDABinaryLogloss::LaunchGetGradientsKernel(const double* scores, score_t* 
       }
     }
     #undef GetGradientsChunk256_Binary_ARGS
-#else
-    if (cuda_label_weights_.Size() == 0) {
-      if (cuda_weights_ == nullptr) {
-        GetGradientsKernel_BinaryLogloss<false, false, true><<<num_blocks, GET_GRADIENTS_BLOCK_SIZE_BINARY>>>(
-          GetGradientsKernel_BinaryLogloss_ARGS, g_min, g_max, h_min, h_max);
-      } else {
-        GetGradientsKernel_BinaryLogloss<false, true, true><<<num_blocks, GET_GRADIENTS_BLOCK_SIZE_BINARY>>>(
-          GetGradientsKernel_BinaryLogloss_ARGS, g_min, g_max, h_min, h_max);
-      }
-    } else {
-      if (cuda_weights_ == nullptr) {
-        GetGradientsKernel_BinaryLogloss<true, false, true><<<num_blocks, GET_GRADIENTS_BLOCK_SIZE_BINARY>>>(
-          GetGradientsKernel_BinaryLogloss_ARGS, g_min, g_max, h_min, h_max);
-      } else {
-        GetGradientsKernel_BinaryLogloss<true, true, true><<<num_blocks, GET_GRADIENTS_BLOCK_SIZE_BINARY>>>(
-          GetGradientsKernel_BinaryLogloss_ARGS, g_min, g_max, h_min, h_max);
-      }
-    }
-#endif
     return;
   }
   if (cuda_label_weights_.Size() == 0) {

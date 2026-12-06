@@ -1175,7 +1175,7 @@ void GetGradientsKernel_RankXENDCG_Register(
   const double* cuda_scores_pointer = cuda_scores + item_index_start;
   const uint32_t rand_state = cuda_query_rand_states[query_index];
   const data_size_t block_reduce_size = query_item_count >= kRankXENDCGMaxBlockDim ? kRankXENDCGMaxBlockDim : query_item_count;
-  // assert that warpSize == 32 (or WARPSIZE on ROCm)
+  // assert that warpSize == 32
   __shared__ double shared_buffer[kRankXENDCGMaxBlockDim / WARPSIZE];
   __shared__ double reduce_result;
 
@@ -1334,7 +1334,7 @@ void GetGradientsKernel_RankXENDCG_GlobalMemory(
   const uint32_t rand_state = cuda_query_rand_states[query_index];
   double* cuda_params_buffer_pointer = cuda_params_buffer + item_index_start;
   const data_size_t block_reduce_size = query_item_count > kRankXENDCGMaxBlockDim ? kRankXENDCGMaxBlockDim : query_item_count;
-  // assert that warpSize == 32 (or WARPSIZE on ROCm), so buffer size is 1024 / WARPSIZE
+  // assert that warpSize == 32, so buffer size is 1024 / WARPSIZE
   __shared__ double shared_buffer[kRankXENDCGMaxBlockDim / WARPSIZE];
   __shared__ double reduce_result;
 

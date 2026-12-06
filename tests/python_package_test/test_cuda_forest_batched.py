@@ -348,3 +348,64 @@ def test_forest_batched_slot_threads_log_like_the_caller_cuda(plan):
     warned = sorted(line for line in logged if "No further splits" in line)
     assert warned, logged[:5]
     assert warned == sorted(line for line in logged_off if "No further splits" in line)
+
+
+_UPDATE_CHILD = r"""
+import json, sys
+import numpy as np
+import falcata as flc
+cfg = json.loads(sys.argv[1])
+rng = np.random.default_rng(7)
+X = rng.standard_normal((20000, 12)).astype(np.float32)
+y = np.digitize(X[:, 0] + 0.3 * rng.standard_normal(20000), [-1.0, -0.3, 0.3, 1.0]).astype(np.float32)
+booster = flc.Booster(params=cfg["params"], train_set=flc.Dataset(X, label=y, params={"max_bin": 63, "verbose": -1}))
+for _ in range(cfg["rounds"]):
+    booster.update()
+print(booster.current_iteration())
+"""
+
+
+def test_forest_batched_update_past_num_iterations_keeps_slots_cuda():
+    # an update() loop that runs past num_iterations (the Booster default is 100) makes the class slots once more after
+    # the planned rounds and keeps them; it used to make and free every class's slot each round (#768). The forest is
+    # the sequential learner's either way
+    params = {
+        "boosting": "rf",
+        "device_type": "cuda",
+        "objective": "multiclass",
+        "num_class": 5,
+        "quant_mode": "stochastic",
+        "bagging_fraction": 0.632,
+        "bagging_freq": 1,
+        "num_leaves": 31,
+        "num_iterations": 3,
+        "seed": 7,
+        "verbose": -1,
+    }
+    env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+    env["FALCATA_DEBUG"] = "diag"
+    res = subprocess.run(
+        [sys.executable, "-c", _UPDATE_CHILD, json.dumps({"params": params, "rounds": 15})],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=900,
+        check=False,
+    )
+    assert res.returncode == 0, res.stderr[-3000:]
+    assert res.stdout.split()[-1] == "15"
+    inits = [line for line in res.stderr.splitlines() if line.startswith("[forest-diag] slot ")]
+    # slot 0 is the booster's learner; the other classes' slots are made for the planned rounds and once more after
+    # (at least once: the forest trainer engaged)
+    assert params["num_class"] - 1 <= len(inits) <= 2 * (params["num_class"] - 1), inits
+
+    X, y = _data("multiclass")
+    models = {}
+    for name, plan in {"off": OFF, "auto": "auto"}.items():
+        q = {**params, "num_iterations": 4, "cuda_plan": plan, "min_data_in_leaf": 5, "max_bin": 63}
+        booster = flc.Booster(params=q, train_set=flc.Dataset(X, label=y, params={"max_bin": 63, "verbose": -1}))
+        for _ in range(11):
+            booster.update()
+        models[name] = (_md5(booster), booster.predict(X[:3000]))
+    assert models["auto"][0] == models["off"][0]
+    np.testing.assert_array_equal(models["auto"][1], models["off"][1])

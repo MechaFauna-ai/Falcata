@@ -367,7 +367,7 @@ void Config::Set(const std::unordered_map<std::string, std::string>& params) {
   }
 #endif  // USE_CUDA
   if (device_type == std::string("cuda")) {
-#if defined(USE_CUDA) && !defined(USE_ROCM)
+#if defined(USE_CUDA)
     // Refuse here, before any CUDA object exists: a driverless host otherwise
     // fails inside allocators whose destructors then fail again during
     // unwinding, and the process terminates instead of raising.

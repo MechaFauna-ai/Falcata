@@ -10,15 +10,12 @@
 
 #ifdef USE_CUDA
 
-#ifndef USE_ROCM
 #include <cuda.h>
 #include <cuda_runtime.h>
-#endif
 #include <stdio.h>
 
 #include <Falcata/bin.h>
 #include <Falcata/cuda/cuda_utils.hu>
-#include <Falcata/cuda/cuda_rocm_interop.h>
 #include <Falcata/utils/log.h>
 
 #include <algorithm>
@@ -1031,7 +1028,7 @@ __device__ __forceinline__ void WarpScan256InPlace(uint32_t* s_cdf) {
 }
 
 __device__ __forceinline__ void AccumulateHistogramBin(uint32_t* hist_bank, const uint32_t bucket) {
-#if !defined(USE_ROCM) && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
   const uint32_t active_mask = __activemask();
   const uint32_t peers = __match_any_sync(active_mask, bucket);
   const int leader = __ffs(static_cast<int>(peers)) - 1;

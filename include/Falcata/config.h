@@ -273,12 +273,12 @@ struct Config {
   // options = cpu, cuda
   // alias = device
   // desc = device for the tree learning
-  // desc = ``cuda`` is Falcata's primary backend: the CUDA-native tree learner (also targets ROCm). This is where Falcata's speed lives -- see `Features <./Features.rst#the-cuda-native-training-pipeline>`__ and the related parameters ``quant_mode``, ``cuda_precision``, ``cuda_plan``
+  // desc = ``cuda`` is Falcata's primary backend: the CUDA-native tree learner. This is where Falcata's speed lives -- see `Features <./Features.rst#the-cuda-native-training-pipeline>`__ and the related parameters ``quant_mode``, ``cuda_precision``, ``cuda_plan``
   // desc = ``cpu`` is the portable full-precision backend and supports the widest range of operating systems and hardware; quantized training requires ``cuda``
   // desc = ``gpu`` selected the legacy OpenCL backend inherited from LightGBM. That backend has been removed: ``gpu`` now logs a warning and behaves exactly as ``cuda``. It is deprecated and will be removed in a future version; use ``cuda``
   // desc = **Note**: on CUDA builds, leaving ``device_type`` unset auto-selects ``cuda`` when a usable GPU is present (a one-time log line reports the choice); pass ``device_type=cpu`` to force CPU training
   // desc = **Note**: in the Python package, ``Booster.predict()`` of a numpy array with a model trained with ``device_type=cuda`` runs on the GPU only when a cost estimate expects the GPU to finish first by a clear margin and the call's device buffers are small (at most 256 MiB and a tenth of the free device memory; feature contributions stay on the CPU); otherwise on the CPU predictor, as in 1.1.0. Either way the result is the CPU predictor's bit for bit (unless ``deterministic=False`` is passed). The estimate's constants were measured on one RTX 5090; pass ``device="cuda"`` or ``device="cpu"`` to ``predict`` to choose (see its docstring and section 8 of `performance <https://github.com/MechaFauna-ai/Falcata/blob/master/docs/performance.md>`__)
-  // desc = **Note**: refer to `Installation Guide <./Installation-Guide.rst>`__ to build Falcata with CUDA or ROCm support
+  // desc = **Note**: refer to `Installation Guide <./Installation-Guide.rst>`__ to build Falcata with CUDA support
   std::string device_type = "cpu";
 
   // [no-automatically-extract]

@@ -17,7 +17,6 @@ if(WIN32)
 else()
     option(USE_NCCL "Enable NCCL for multi-GPU CUDA training (requires USE_CUDA)" ON)
 endif()
-option(USE_ROCM "Enable ROCm-accelerated training " OFF)
 option(USE_DEBUG "Set to ON for Debug mode" OFF)
 option(USE_SANITIZER "Use sanitizer flags" OFF)
 # Applies to GNU/Clang and nvcc. Never applied to the R-package build: CRAN
@@ -248,11 +247,6 @@ if(USE_CUDA)
     endif()
     set(FALCATA_CUDA_ARCHS_TRACKED ON CACHE INTERNAL "")
     set(USE_OPENMP ON CACHE BOOL "CUDA requires OpenMP" FORCE)
-endif()
-
-if(USE_ROCM)
-    enable_language(HIP)
-    set(USE_OPENMP ON CACHE BOOL "ROCm requires OpenMP" FORCE)
 endif()
 
 if(USE_OPENMP)
@@ -556,37 +550,6 @@ if(USE_CUDA)
       set(CMAKE_CUDA_STANDARD 17)
       set(CMAKE_CUDA_STANDARD_REQUIRED ON)
     endif()
-endif()
-
-if(USE_ROCM)
-    find_package(HIP)
-    include_directories(${HIP_INCLUDE_DIRS})
-    set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -D__HIP_PLATFORM_AMD__")
-    set(CMAKE_HIP_FLAGS "${CMAKE_HIP_FLAGS} ${OpenMP_CXX_FLAGS} -fPIC -Wall")
-
-    # avoid warning: unused variable 'mask' due to __shfl_down_sync work-around
-    set(DISABLED_WARNINGS "${DISABLED_WARNINGS} -Wno-unused-variable")
-    # avoid warning: 'hipHostAlloc' is deprecated: use hipHostMalloc instead
-    set(DISABLED_WARNINGS "${DISABLED_WARNINGS} -Wno-deprecated-declarations")
-    # avoid many warnings about missing overrides
-    set(DISABLED_WARNINGS "${DISABLED_WARNINGS} -Wno-inconsistent-missing-override")
-    # avoid warning: shift count >= width of type in feature_histogram.hpp
-    set(DISABLED_WARNINGS "${DISABLED_WARNINGS} -Wno-shift-count-overflow")
-
-    set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} ${DISABLED_WARNINGS}")
-    set(CMAKE_HIP_FLAGS "${CMAKE_HIP_FLAGS} ${DISABLED_WARNINGS}")
-
-    if(USE_DEBUG)
-      set(CMAKE_HIP_FLAGS "${CMAKE_HIP_FLAGS} -g -O0")
-    else()
-      set(CMAKE_HIP_FLAGS "${CMAKE_HIP_FLAGS} -O3")
-    endif()
-    message(STATUS "CMAKE_HIP_FLAGS: ${CMAKE_HIP_FLAGS}")
-
-    # Building for ROCm almost always means USE_CUDA.
-    # Exceptions to this will be guarded by USE_ROCM.
-    add_definitions(-DUSE_CUDA)
-    add_definitions(-DUSE_ROCM)
 endif()
 
 include(CheckCXXSourceCompiles)
@@ -913,10 +876,10 @@ if(USE_NCCL)
   list(APPEND FLC_CUDA_SOURCES src/boosting/cuda/nccl_gbdt.cpp src/cuda/nccl_shim.cpp)
 endif()
 
-if(USE_CUDA OR USE_ROCM)
-  # Schedule the longest CUDA/HIP device TUs before CXX sources so Ninja starts
+if(USE_CUDA)
+  # Schedule the longest CUDA device TUs before CXX sources so Ninja starts
   # them at t=0 alongside cmake_pch.hxx.gch instead of stranding them behind the
-  # PCH-unblocked .cpp wave, while keeping lighter CUDA/HIP sources after
+  # PCH-unblocked .cpp wave, while keeping lighter CUDA sources after
   # FLC_SOURCES so long CPU TUs (bin.cpp, feature_histogram.cpp) also start early.
   string(
     CONCAT _flc_cuda_heavy_re
@@ -937,17 +900,6 @@ if(USE_CUDA OR USE_ROCM)
   endforeach()
   list(PREPEND FLC_SOURCES ${_flc_cuda_heavy_cu})
   list(APPEND FLC_SOURCES ${_flc_cuda_rest})
-endif()
-
-if(USE_ROCM)
-  set(CU_FILES "")
-  foreach(file IN LISTS FLC_CUDA_SOURCES)
-      string(REGEX MATCH "\\.cu$" is_cu_file "${file}")
-      if(is_cu_file)
-          list(APPEND CU_FILES "${file}")
-      endif()
-  endforeach()
-  set_source_files_properties(${CU_FILES} PROPERTIES LANGUAGE HIP)
 endif()
 
 add_library(falcata_objs OBJECT ${FLC_SOURCES})
@@ -1085,11 +1037,6 @@ if(USE_CUDA)
   target_link_libraries(falcata_objs PUBLIC ${CMAKE_DL_LIBS})
 endif()
 
-if(USE_ROCM)
-  find_package(rccl)
-  target_link_libraries(falcata_objs PUBLIC ${RCCL_LIBRARY})
-endif()
-
 if(USE_CUDA)
 
   # Whole-program device compilation. No __device__ function or device global
@@ -1126,10 +1073,6 @@ if(USE_CUDA)
         CUDA_ARCHITECTURES "${CUDA_ARCHS}"
     )
   endif()
-endif()
-
-if(USE_ROCM)
-  target_link_libraries(falcata_objs PUBLIC hip::host)
 endif()
 
 if(WIN32)

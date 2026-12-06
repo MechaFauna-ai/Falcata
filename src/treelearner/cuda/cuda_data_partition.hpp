@@ -568,9 +568,7 @@ class CUDADataPartition: public NCCLInfo {
   }
 
   static size_t HybridBitWordUnits(const data_size_t total_slots) {
-    // warp size 32 is the smallest any supported target uses, so it yields the
-    // largest word count -- a safe upper bound on wave64 (ROCm) too, where the
-    // kernel writes half as many words per block.
+    // warp size is 32 on every supported target.
     const size_t warps_per_block =
       static_cast<size_t>(SPLIT_INDICES_BLOCK_SIZE_DATA_PARTITION) / 32;
     return static_cast<size_t>(total_slots) * warps_per_block * 2;
