@@ -1180,8 +1180,46 @@ static bool LaunchMulticlassSoftmaxRegisters(const double* scores, const label_t
   return true;
 }
 
+template <bool USE_WEIGHT>
+__global__ void GetGradientsKernel_MulticlassClassShare(
+  const double* cuda_scores, const label_t* cuda_labels, const label_t* cuda_weights,
+  const int num_class, const data_size_t num_data,
+  score_t* cuda_out_gradients, score_t* cuda_out_hessians) {
+  PdlLaunchDependents();
+  const data_size_t data_index = static_cast<data_size_t>(threadIdx.x + blockIdx.x * blockDim.x);
+  if (data_index < num_data) {
+    const size_t stride = static_cast<size_t>(num_data);
+    const int label = static_cast<int>(cuda_labels[data_index]);
+    const double weight = USE_WEIGHT ? static_cast<double>(cuda_weights[data_index]) : 1.0;
+    for (int k = 0; k < num_class; ++k) {
+      const size_t idx = stride * static_cast<size_t>(k) + static_cast<size_t>(data_index);
+      const double s = cuda_scores[idx];
+      const double diff = (label == k) ? (s - 1.0) : s;
+      if constexpr (USE_WEIGHT) {
+        cuda_out_gradients[idx] = static_cast<score_t>(diff * weight);
+        cuda_out_hessians[idx] = static_cast<score_t>(weight);
+      } else {
+        (void)weight;
+        cuda_out_gradients[idx] = static_cast<score_t>(diff);
+        cuda_out_hessians[idx] = static_cast<score_t>(1.0f);
+      }
+    }
+  }
+}
+
 void CUDAMulticlassSoftmax::LaunchGetGradientsKernel(const double* scores, score_t* gradients, score_t* hessians) const {
   if (num_data_ <= 0 || num_class_ <= 0) {
+    return;
+  }
+  if (class_share_) {
+    const int num_blocks = CUDABlockCount(num_data_, GET_GRADIENTS_BLOCK_SIZE_MULTICLASS);
+    if (cuda_weights_ == nullptr) {
+      GetGradientsKernel_MulticlassClassShare<false><<<num_blocks, GET_GRADIENTS_BLOCK_SIZE_MULTICLASS>>>(
+        scores, cuda_labels_, cuda_weights_, num_class_, num_data_, gradients, hessians);
+    } else {
+      GetGradientsKernel_MulticlassClassShare<true><<<num_blocks, GET_GRADIENTS_BLOCK_SIZE_MULTICLASS>>>(
+        scores, cuda_labels_, cuda_weights_, num_class_, num_data_, gradients, hessians);
+    }
     return;
   }
   const FalcataPlan& plan = FalcataPlan::Get();
@@ -1349,9 +1387,52 @@ __global__ void ConvertOutputCUDAKernel_MulticlassSoftmax(
   }
 }
 
+__global__ void ConvertOutputCUDAKernel_MulticlassNormalize(
+  const int num_class, const data_size_t num_data, const double* input, double* output) {
+  const data_size_t data_index = static_cast<data_size_t>(threadIdx.x + blockIdx.x * blockDim.x);
+  if (data_index < num_data) {
+    const size_t stride = static_cast<size_t>(num_data);
+    double sum = 0.0;
+    bool has_nan = false;
+    for (int k = 0; k < num_class; ++k) {
+      const size_t idx = stride * static_cast<size_t>(k) + static_cast<size_t>(data_index);
+      const double v = input[idx];
+      if (isnan(v)) {
+        has_nan = true;
+      } else {
+        const double c = v > 0.0 ? v : 0.0;
+        output[idx] = c;
+        sum += c;
+      }
+    }
+    if (has_nan) {
+      const double nan_val = static_cast<double>(NAN);
+      for (int k = 0; k < num_class; ++k) {
+        output[stride * static_cast<size_t>(k) + static_cast<size_t>(data_index)] = nan_val;
+      }
+    } else if (sum > 0.0) {
+      for (int k = 0; k < num_class; ++k) {
+        const size_t idx = stride * static_cast<size_t>(k) + static_cast<size_t>(data_index);
+        output[idx] /= sum;
+      }
+    } else {
+      const double uniform = 1.0 / static_cast<double>(num_class);
+      for (int k = 0; k < num_class; ++k) {
+        output[stride * static_cast<size_t>(k) + static_cast<size_t>(data_index)] = uniform;
+      }
+    }
+  }
+}
+
 const double* CUDAMulticlassSoftmax::LaunchConvertOutputCUDAKernel(
   const data_size_t num_data, const double* input, double* output) const {
   if (num_data <= 0 || num_class_ <= 0) {
+    return output;
+  }
+  if (class_share_) {
+    const int num_blocks = CUDABlockCount(num_data, GET_GRADIENTS_BLOCK_SIZE_MULTICLASS);
+    ConvertOutputCUDAKernel_MulticlassNormalize<<<num_blocks, GET_GRADIENTS_BLOCK_SIZE_MULTICLASS>>>(
+      num_class_, num_data, input, output);
     return output;
   }
   if (FalcataPlan::Get().softmax_registers) {

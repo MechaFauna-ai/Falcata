@@ -1216,6 +1216,85 @@ __global__ void ConvertSoftmaxLargeKernel(double* out, int64_t num_row, int num_
   }
 }
 
+// single-pass register-resident row-major positive normalization for num_output <= 32 (W lanes per row, W in {4, 8, 16, 32})
+template <int W>
+__global__ void ConvertNormalizeSmallKernel(double* out, int64_t num_row, int num_output, double avg_div) {
+  constexpr int kRowsPerBlock = kRowBlockSize / W;
+  const int row_in_block = threadIdx.x / W;
+  const int lane_in_row = threadIdx.x & (W - 1);
+  const int64_t row = static_cast<int64_t>(blockIdx.x) * kRowsPerBlock + row_in_block;
+  double* p = row < num_row ? out + row * num_output : nullptr;
+  double c = 0.0;
+  int has_nan = 0;
+  if (p != nullptr && lane_in_row < num_output) {
+    double v = p[lane_in_row];
+    if (avg_div > 1.0) {
+      v = __ddiv_rn(v, avg_div);
+    }
+    if (isnan(v)) {
+      has_nan = 1;
+    } else if (v > 0.0) {
+      c = v;
+    }
+  }
+  double sum = c;
+  #pragma unroll
+  for (int off = 1; off < W; off <<= 1) {
+    sum += __shfl_xor_sync(0xffffffffu, sum, off, W);
+    has_nan |= __shfl_xor_sync(0xffffffffu, has_nan, off, W);
+  }
+  if (p != nullptr && lane_in_row < num_output) {
+    if (has_nan) {
+      p[lane_in_row] = static_cast<double>(NAN);
+    } else if (sum > 0.0) {
+      p[lane_in_row] = c / sum;
+    } else {
+      p[lane_in_row] = 1.0 / static_cast<double>(num_output);
+    }
+  }
+}
+
+// streaming warp-per-row row-major positive normalization for arbitrary num_output > 32 (zero scratch memory)
+__global__ void ConvertNormalizeLargeKernel(double* out, int64_t num_row, int num_output, double avg_div) {
+  constexpr int kWarpsPerBlock = kRowBlockSize / 32;
+  const int lane = threadIdx.x & 31;
+  const int64_t row = static_cast<int64_t>(blockIdx.x) * kWarpsPerBlock + (threadIdx.x >> 5);
+  if (row >= num_row) {
+    return;
+  }
+  double* p = out + row * num_output;
+  double sum = 0.0;
+  int has_nan = 0;
+  for (int c = lane; c < num_output; c += 32) {
+    double v = p[c];
+    if (avg_div > 1.0) {
+      v = __ddiv_rn(v, avg_div);
+    }
+    if (isnan(v)) {
+      has_nan = 1;
+    } else {
+      const double clamped = v > 0.0 ? v : 0.0;
+      p[c] = clamped;
+      sum += clamped;
+    }
+  }
+  #pragma unroll
+  for (int off = 16; off > 0; off >>= 1) {
+    sum += __shfl_xor_sync(0xffffffffu, sum, off);
+  }
+  has_nan = __any_sync(0xffffffffu, has_nan != 0) ? 1 : 0;
+  const double uniform = 1.0 / static_cast<double>(num_output);
+  for (int c = lane; c < num_output; c += 32) {
+    if (has_nan) {
+      p[c] = static_cast<double>(NAN);
+    } else if (sum > 0.0) {
+      p[c] /= sum;
+    } else {
+      p[c] = uniform;
+    }
+  }
+}
+
 }  // namespace
 
 void LaunchPairwiseCombineKernel(const double* partials, int64_t cells, int num_spans,
@@ -1259,6 +1338,29 @@ void LaunchConvertOutputKernel(double* out, int64_t num_row, int num_output,
     } else {
       constexpr int kWarpsPerBlock = kRowBlockSize / 32;
       ConvertSoftmaxLargeKernel<<<Blocks(num_row, kWarpsPerBlock), kRowBlockSize, 0, stream>>>(
+          out, num_row, num_output, avg_div);
+    }
+    CUDASUCCESS_OR_FATAL(cudaGetLastError());
+  } else if (conv.kind == Boosting::OutputConversion::kNormalize) {
+    if (num_output <= 4) {
+      constexpr int kW = 4;
+      ConvertNormalizeSmallKernel<kW><<<Blocks(num_row, kRowBlockSize / kW), kRowBlockSize, 0, stream>>>(
+          out, num_row, num_output, avg_div);
+    } else if (num_output <= 8) {
+      constexpr int kW = 8;
+      ConvertNormalizeSmallKernel<kW><<<Blocks(num_row, kRowBlockSize / kW), kRowBlockSize, 0, stream>>>(
+          out, num_row, num_output, avg_div);
+    } else if (num_output <= 16) {
+      constexpr int kW = 16;
+      ConvertNormalizeSmallKernel<kW><<<Blocks(num_row, kRowBlockSize / kW), kRowBlockSize, 0, stream>>>(
+          out, num_row, num_output, avg_div);
+    } else if (num_output <= 32) {
+      constexpr int kW = 32;
+      ConvertNormalizeSmallKernel<kW><<<Blocks(num_row, kRowBlockSize / kW), kRowBlockSize, 0, stream>>>(
+          out, num_row, num_output, avg_div);
+    } else {
+      constexpr int kWarpsPerBlock = kRowBlockSize / 32;
+      ConvertNormalizeLargeKernel<<<Blocks(num_row, kWarpsPerBlock), kRowBlockSize, 0, stream>>>(
           out, num_row, num_output, avg_div);
     }
     CUDASUCCESS_OR_FATAL(cudaGetLastError());

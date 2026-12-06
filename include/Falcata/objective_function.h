@@ -95,7 +95,8 @@ class ObjectiveFunction {
     kExp = 3,        // exp(x)
     kRegSqrt = 4,    // Sign(x) * x * x
     kSoftplus = 5,   // max(x, 0.0) + log1p(exp(-fabs(x)))
-    kHostOnly = 6,   // custom or unsupported on device: fall back to host ConvertOutput
+    kNormalize = 6,  // row-wise max(x, 0.0) / sum_j max(x_j, 0.0), uniform 1/K if sum <= 0
+    kHostOnly = 7,   // custom or unsupported on device: fall back to host ConvertOutput
   };
 
   struct OutputTransform {
