@@ -39,7 +39,6 @@ echo ""
 
 echo "checking that imports work without any optional dependencies"
 pip uninstall --yes \
-    cffi \
     dask \
     distributed \
     graphviz \
