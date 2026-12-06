@@ -1931,8 +1931,6 @@ def test_all_expected_params_are_written_out_to_model_text(tmp_path):
     if BuildInfo.has_cuda:
         params["device_type"] = "cuda"
         params["gpu_use_dp"] = True
-    elif BuildInfo.has_gpu:
-        params["device_type"] = "gpu"
     dtrain = lgb.Dataset(data=X, label=y)
     gbm = lgb.train(params=params, train_set=dtrain, num_boost_round=3)
 
@@ -2072,12 +2070,10 @@ def test_all_expected_params_are_written_out_to_model_text(tmp_path):
 
     # add device-specific entries
     #
-    # passed-in force_col_wise / force_row_wise parameters are ignored on CUDA and GPU builds...
+    # passed-in force_col_wise / force_row_wise parameters are ignored on CUDA builds...
     # https://github.com/lightgbm-org/LightGBM/blob/1d7ee63686272bceffd522284127573b511df6be/src/io/config.cpp#L375-L377
     if BuildInfo.has_cuda:
         device_entries = ["[force_col_wise: 0]", "[force_row_wise: 1]", "[device_type: cuda]", "[gpu_use_dp: 1]"]
-    elif BuildInfo.has_gpu:
-        device_entries = ["[force_col_wise: 1]", "[force_row_wise: 0]", "[device_type: gpu]", "[gpu_use_dp: 0]"]
     else:
         device_entries = ["[force_col_wise: 0]", "[force_row_wise: 0]", "[device_type: cpu]", "[gpu_use_dp: 0]"]
 

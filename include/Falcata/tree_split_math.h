@@ -4,7 +4,7 @@
  * license information.
  *
  * Single source of truth for the per-leaf split-gain / leaf-output numeric
- * math shared by every backend (CPU serial learner, OpenCL, CUDA).
+ * math shared by every backend (CPU serial learner, CUDA).
  *
  * Defined ONCE as __host__ __device__ free functions so the CPU and device
  * paths cannot disagree -- per-backend copies of this math inevitably drift

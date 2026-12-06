@@ -57,7 +57,6 @@ task_to_local_factory = {
 
 pytestmark = [
     pytest.mark.skipif(BuildInfo.has_cuda, reason="Fails to run with CUDA interface"),
-    pytest.mark.skipif(BuildInfo.has_gpu, reason="Fails to run with GPU interface"),
     pytest.mark.skipif(BuildInfo.has_mpi, reason="Fails to run with MPI interface"),
 ]
 

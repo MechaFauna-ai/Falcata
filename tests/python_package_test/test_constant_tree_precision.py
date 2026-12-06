@@ -12,7 +12,7 @@ from falcata.basic import _LIB
 
 
 def test_constant_tree_precision(tmp_path):
-    if sys.platform != "linux" or os.getenv("TASK") in {"cuda", "gpu", "mpi"}:
+    if sys.platform != "linux" or os.getenv("TASK") in {"cuda", "mpi"}:
         pytest.skip("Native harness requires a Linux CPU build")
     if _LIB.FLC_DatasetDeviceBuilderFree(None) == 0:
         pytest.skip("Private-header harness does not support CUDA library layouts")

@@ -20,7 +20,6 @@ $(() => {
         const collapsible = [
             "#build-threadless-version-not-recommended",
             "#build-mpi-version",
-            "#build-gpu-version",
             "#build-cuda-version",
             "#build-java-wrapper",
             "#build-python-package",

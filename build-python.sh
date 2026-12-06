@@ -22,26 +22,10 @@
 #
 # [options]
 #
-#     --boost-dir=FILEPATH
-#                                   Directory with Boost package configuration file.
-#     --boost-include-dir=FILEPATH
-#                                   Directory containing Boost headers.
-#     --boost-librarydir=FILEPATH
-#                                   Preferred Boost library directory.
-#     --boost-root=FILEPATH
-#                                   Boost preferred installation prefix.
-#     --opencl-include-dir=FILEPATH
-#                                   OpenCL include directory.
-#     --opencl-library=FILEPATH
-#                                   Path to OpenCL library.
 #     --bit32
 #                                   Compile 32-bit version.
 #     --cuda
 #                                   Compile CUDA version.
-#     --gpu
-#                                   Compile GPU version.
-#     --integrated-opencl
-#                                   Compile integrated OpenCL version.
 #     --mingw
 #                                   Compile with MinGW.
 #     --mpi
@@ -94,51 +78,6 @@ while [ $# -gt 0 ]; do
     bdist_wheel)
       BUILD_WHEEL="true"
       ;;
-    ############################
-    # customized library paths #
-    ############################
-    --boost-dir|--boost-dir=*)
-        if echo "$1" | grep -q '^*=*$';
-            then shift;
-        fi
-        BOOST_DIR="${1#*=}"
-        BUILD_ARGS="${BUILD_ARGS} --config-setting=cmake.define.Boost_DIR='${BOOST_DIR}'"
-        ;;
-    --boost-include-dir|--boost-include-dir=*)
-        if echo "$1" | grep -q '^*=*$';
-            then shift;
-        fi
-        BOOST_INCLUDE_DIR="${1#*=}"
-        BUILD_ARGS="${BUILD_ARGS} --config-setting=cmake.define.Boost_INCLUDE_DIR='${BOOST_INCLUDE_DIR}'"
-        ;;
-    --boost-librarydir|--boost-librarydir=*)
-        if echo "$1" | grep -q '^*=*$';
-            then shift;
-        fi
-        BOOST_LIBRARY_DIR="${1#*=}"
-        BUILD_ARGS="${BUILD_ARGS} --config-setting=cmake.define.BOOST_LIBRARYDIR='${BOOST_LIBRARY_DIR}'"
-        ;;
-    --boost-root|--boost-root=*)
-        if echo "$1" | grep -q '^*=*$';
-            then shift;
-        fi
-        BOOST_ROOT="${1#*=}"
-        BUILD_ARGS="${BUILD_ARGS} --config-setting=cmake.define.Boost_ROOT='${BOOST_ROOT}'"
-        ;;
-    --opencl-include-dir|--opencl-include-dir=*)
-        if echo "$1" | grep -q '^*=*$';
-            then shift;
-        fi
-        OPENCL_INCLUDE_DIR="${1#*=}"
-        BUILD_ARGS="${BUILD_ARGS} --config-setting=cmake.define.OpenCL_INCLUDE_DIR='${OPENCL_INCLUDE_DIR}'"
-        ;;
-    --opencl-library|--opencl-library=*)
-        if echo "$1" | grep -q '^*=*$';
-            then shift;
-        fi
-        OPENCL_LIBRARY="${1#*=}"
-        BUILD_ARGS="${BUILD_ARGS} --config-setting=cmake.define.OpenCL_LIBRARY='${OPENCL_LIBRARY}'"
-        ;;
     #########
     # flags #
     #########
@@ -148,12 +87,6 @@ while [ $# -gt 0 ]; do
         ;;
     --cuda)
         BUILD_ARGS="${BUILD_ARGS} --config-setting=cmake.define.USE_CUDA=ON"
-        ;;
-    --gpu)
-        BUILD_ARGS="${BUILD_ARGS} --config-setting=cmake.define.USE_GPU=ON"
-        ;;
-    --integrated-opencl)
-        BUILD_ARGS="${BUILD_ARGS} --config-setting=cmake.define.__INTEGRATE_OPENCL=ON"
         ;;
     --mingw)
         # ref: https://stackoverflow.com/a/45104058/3986677
@@ -240,15 +173,6 @@ create_isolated_source_dir() {
     cp \
         external_libs/nccl/* \
         ./falcata-python/external_libs/nccl/
-
-    ###################
-    # compute (Boost) #
-    ###################
-    mkdir -p ./falcata-python/external_libs/compute
-    cp \
-        -R \
-        external_libs/compute/include \
-        ./falcata-python/external_libs/compute/include/
 
     #############
     # nanoarrow #

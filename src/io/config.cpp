@@ -208,7 +208,10 @@ void GetDeviceType(const std::unordered_map<std::string, std::string>& params, s
     if (value == std::string("cpu")) {
       *device_type = "cpu";
     } else if (value == std::string("gpu")) {
-      *device_type = "gpu";
+      // device_type=gpu selected the OpenCL backend inherited from LightGBM, which was removed; it now routes to cuda
+      Log::Warning("device_type=gpu (the OpenCL backend) has been removed; routing to device_type=cuda. "
+                   "'gpu' will be removed in a future version -- use 'cuda'.");
+      *device_type = "cuda";
     } else if (value == std::string("cuda")) {
       *device_type = "cuda";
     } else {
@@ -706,18 +709,7 @@ void Config::CheckParamConflict(const std::unordered_map<std::string, std::strin
       num_leaves = static_cast<int>(full_num_leaves);
     }
   }
-  if (device_type == std::string("gpu")) {
-    // force col-wise for gpu version
-    force_col_wise = true;
-    force_row_wise = false;
-    if (deterministic) {
-      Log::Warning("Although \"deterministic\" is set, the results ran by GPU may be non-deterministic.");
-    }
-    if (use_quantized_grad) {
-      Log::Warning("Quantized training is not supported by GPU tree learner. Switch to full precision training.");
-      use_quantized_grad = false;
-    }
-  } else if (device_type == std::string("cuda")) {
+  if (device_type == std::string("cuda")) {
     // force row-wise for cuda version
     force_col_wise = false;
     force_row_wise = true;
@@ -794,11 +786,11 @@ void Config::CheckParamConflict(const std::unordered_map<std::string, std::strin
                  "Use device_type=\"cpu\", or use cegb_penalty_feature_coupled / cegb_penalty_split instead.");
     }
   }
-  // linear tree learner must be serial type and run on CPU, GPU or CUDA device
+  // linear tree learner must be serial type and run on CPU or CUDA device
   if (linear_tree) {
-    if (device_type != std::string("cpu") && device_type != std::string("gpu") && device_type != std::string("cuda")) {
+    if (device_type != std::string("cpu") && device_type != std::string("cuda")) {
       device_type = "cpu";
-      Log::Warning("Linear tree learner only works with CPU, GPU and CUDA. Falling back to CPU now.");
+      Log::Warning("Linear tree learner only works with CPU and CUDA. Falling back to CPU now.");
     }
     if (tree_learner != std::string("serial")) {
       tree_learner = "serial";

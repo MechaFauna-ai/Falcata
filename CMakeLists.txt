@@ -2,7 +2,6 @@ cmake_minimum_required(VERSION 3.28)
 
 option(USE_MPI "Enable MPI-based distributed learning" OFF)
 option(USE_OPENMP "Enable OpenMP" ON)
-option(USE_GPU "Enable GPU-accelerated training" OFF)
 option(USE_SWIG "Enable SWIG to generate Java API" OFF)
 option(USE_TIMETAG "Set to ON to output time costs" OFF)
 option(USE_CUDA "Enable CUDA-accelerated training " OFF)
@@ -38,7 +37,6 @@ option(BUILD_STATIC_LIB "Build static library" OFF)
 option(INSTALL_HEADERS "Install headers to CMAKE_INSTALL_PREFIX (e.g. '/usr/local/include')" ON)
 option(__BUILD_FOR_PYTHON "Set to ON if building lib_falcata for use with the Python-package" OFF)
 option(__BUILD_FOR_R "Set to ON if building lib_falcata for use with the R-package" OFF)
-option(__INTEGRATE_OPENCL "Set to ON if building Falcata with the OpenCL ICD Loader and its dependencies included" OFF)
 # The Python- and R-package builds configure a fresh temporary directory each time,
 # so a cache would never be hit there.
 if(__BUILD_FOR_PYTHON OR __BUILD_FOR_R)
@@ -113,12 +111,6 @@ if(USE_SANITIZER)
   endif()
   include(cmake/Sanitizer.cmake)
   enable_sanitizers("${ENABLED_SANITIZERS}")
-endif()
-
-if(__INTEGRATE_OPENCL)
-  set(__INTEGRATE_OPENCL ON CACHE BOOL "" FORCE)
-  set(USE_GPU OFF CACHE BOOL "" FORCE)
-  message(STATUS "Building library with integrated OpenCL components")
 endif()
 
 if(__BUILD_FOR_PYTHON OR __BUILD_FOR_R OR USE_SWIG)
@@ -279,33 +271,6 @@ if(USE_OPENMP)
         find_package(OpenMP REQUIRED)
     endif()
     set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} ${OpenMP_CXX_FLAGS}")
-endif()
-
-if(USE_GPU)
-    set(BOOST_COMPUTE_HEADER_DIR ${PROJECT_SOURCE_DIR}/external_libs/compute/include)
-    include_directories(${BOOST_COMPUTE_HEADER_DIR})
-    find_package(OpenCL REQUIRED)
-    include_directories(${OpenCL_INCLUDE_DIRS})
-    message(STATUS "OpenCL include directory: " ${OpenCL_INCLUDE_DIRS})
-    if(WIN32)
-        set(Boost_USE_STATIC_LIBS ON)
-    endif()
-    find_package(Boost 1.56.0 COMPONENTS filesystem system REQUIRED)
-    if(WIN32)
-        # disable autolinking in boost
-        add_definitions(-DBOOST_ALL_NO_LIB)
-    endif()
-    include_directories(${Boost_INCLUDE_DIRS})
-    add_definitions(-DUSE_GPU)
-endif()
-
-if(__INTEGRATE_OPENCL)
-    if(APPLE)
-        message(FATAL_ERROR "Integrated OpenCL build is not available on macOS")
-    else()
-        include(cmake/IntegratedOpenCL.cmake)
-        add_definitions(-DUSE_GPU)
-    endif()
 endif()
 
 if(USE_CUDA)
@@ -821,7 +786,6 @@ set(
       src/treelearner/feature_histogram.cpp
       src/treelearner/feature_histogram_numerical.cpp
       src/treelearner/feature_parallel_tree_learner.cpp
-      src/treelearner/gpu_tree_learner.cpp
       src/treelearner/gradient_discretizer.cpp
       src/treelearner/linear_leaf_solver.cpp
       src/treelearner/linear_tree_learner.cpp
@@ -1063,10 +1027,6 @@ if(USE_OPENMP)
   endif()
 endif()
 
-if(USE_GPU)
-  target_link_libraries(falcata_objs PUBLIC ${OpenCL_LIBRARY} ${Boost_LIBRARIES})
-endif()
-
 if(USE_CUDA)
   # The CUDA driver library (libcuda.so.1) is deliberately NOT linked: it
   # ships with the NVIDIA driver rather than the toolkit, so a wheel linked to
@@ -1075,15 +1035,6 @@ if(USE_CUDA)
   # src/cuda/nccl_shim.cpp), which is why the build needs neither a driver nor
   # the toolkit's link-time stub.
   target_link_libraries(falcata_objs PUBLIC ${CMAKE_DL_LIBS})
-endif()
-
-if(__INTEGRATE_OPENCL)
-  # targets OpenCL and Boost are added in IntegratedOpenCL.cmake
-  add_dependencies(falcata_objs OpenCL Boost)
-  # variables INTEGRATED_OPENCL_* are set in IntegratedOpenCL.cmake
-  target_include_directories(falcata_objs PRIVATE ${INTEGRATED_OPENCL_INCLUDES})
-  target_compile_definitions(falcata_objs PRIVATE ${INTEGRATED_OPENCL_DEFINITIONS})
-  target_link_libraries(falcata_objs PUBLIC ${INTEGRATED_OPENCL_LIBRARIES} ${CMAKE_DL_LIBS})
 endif()
 
 if(USE_CUDA)
@@ -1297,7 +1248,6 @@ if(BUILD_CPP_TEST)
       tests/cpp_tests/test_nccl_row_split.cpp
       tests/cpp_tests/test_ndcg_reinitialization.cpp
       tests/cpp_tests/test_nonquant_hist_cost.cpp
-      tests/cpp_tests/test_opencl_host_buffers.cpp
       tests/cpp_tests/test_partition_leaf_predictions.cpp
       tests/cpp_tests/test_predict_batch_leaf_index.cpp
       tests/cpp_tests/test_predict_colmajor_arrow_batch.cpp

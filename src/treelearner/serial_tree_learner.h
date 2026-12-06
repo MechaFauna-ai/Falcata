@@ -31,12 +31,6 @@
 #include "monotone_constraints.hpp"
 #include "split_info.hpp"
 
-#ifdef USE_GPU
-// Use 4KBytes aligned allocator for ordered gradients and ordered Hessians when GPU is enabled.
-// This is necessary to pin the two arrays in memory and make transferring faster.
-#include <boost/align/aligned_allocator.hpp>
-#endif
-
 namespace Falcata {
 
 using json11_internal_lightgbm::Json;
@@ -334,12 +328,7 @@ class SerialTreeLearner: public TreeLearner {
   /*! \brief stores best thresholds for all feature for larger leaf; allocated in Init and never null,
    *  leaf_index() < 0 means there is no larger leaf (e.g. at the root) */
   std::unique_ptr<LeafSplits> larger_leaf_splits_;
-#if defined(USE_GPU)
-  /*! \brief gradients of current iteration, ordered for cache optimized, aligned to 4K page */
-  std::vector<score_t, boost::alignment::aligned_allocator<score_t, 4096>> ordered_gradients_;
-  /*! \brief hessians of current iteration, ordered for cache optimized, aligned to 4K page */
-  std::vector<score_t, boost::alignment::aligned_allocator<score_t, 4096>> ordered_hessians_;
-#elif defined(USE_CUDA)
+#if defined(USE_CUDA)
   /*! \brief gradients of current iteration, ordered for cache optimized */
   std::vector<score_t, CHAllocator<score_t>> ordered_gradients_;
   /*! \brief hessians of current iteration, ordered for cache optimized */

@@ -1,5 +1,4 @@
 # User options
-use_gpu <- FALSE
 make_args_from_build_script <- character(0L)
 
 # For Windows, the package will be built with Visual Studio
@@ -163,10 +162,6 @@ if (use_mingw) {
 }
 windows_build_tool <- WINDOWS_BUILD_TOOLS[[windows_toolchain]][["build_tool"]]
 windows_makefile_generator <- WINDOWS_BUILD_TOOLS[[windows_toolchain]][["makefile_generator"]]
-
-if (use_gpu) {
-  cmake_args <- c(cmake_args, "-DUSE_GPU=ON")
-}
 
 # the checks below might already run `cmake -G`. If they do, set this flag
 # to TRUE to avoid re-running it later
