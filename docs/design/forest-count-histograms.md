@@ -33,7 +33,8 @@ the CPU reference". The price is global-memory traffic per (row, column) instead
 and the learner gets a device pointer that does not change during training. Every row has the same score, so:
 
 - binary logloss: two gradient values (one per label), one hessian value (`|r| (σ - |r|)` of the common score);
-- multiclass softmax / one-vs-rest: per class tree, two gradient values (`p_k - [y = k]`, scaled) and one hessian;
+- multiclass softmax: per class tree, two gradient values (`p_k - [y = k]`) and unit hessian (`1`, #779);
+- multiclass one-vs-rest: per class tree, two gradient values (`p_k - [y = k]`) and one hessian (`p_k (1 - p_k)`);
 - regression L2: one gradient value per distinct label (`s0 - y`), hessian 1. numerai's 5 label values give 5
   gradient values; higgs and covtype labels give 2 per tree.
 

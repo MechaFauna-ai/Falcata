@@ -101,6 +101,15 @@ class GBDT : public GBDTBase {
       Log::Fatal("Cannot merge a model with %d features into one with %d",
                  other_gbdt->max_feature_idx_ + 1, max_feature_idx_ + 1);
     }
+    if (!other_gbdt->models_.empty() && other_gbdt->objective_function_ != nullptr && objective_function_ != nullptr &&
+        (other_gbdt->objective_function_->DescribeOutputTransform().kind ==
+         ObjectiveFunction::OutputTransformKind::kNormalize) !=
+            (objective_function_->DescribeOutputTransform().kind ==
+             ObjectiveFunction::OutputTransformKind::kNormalize)) {
+      Log::Fatal("Cannot merge models with incompatible objectives '%s' and '%s' "
+                 "(incompatible leaf output representation)",
+                 other_gbdt->objective_function_->ToString().c_str(), objective_function_->ToString().c_str());
+    }
 
     // tmp move to other vector
     auto original_models = std::move(models_);

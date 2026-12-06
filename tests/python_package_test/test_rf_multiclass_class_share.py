@@ -209,7 +209,7 @@ def test_rf_multiclass_linear_tree_clamps_and_normalizes():
 
 
 def test_legacy_multiclass_average_output_model_keeps_softmax():
-    """Saved LightGBM / Falcata <=1.2.1 multiclass RF models lack the class_share token and must keep softmax."""
+    """Saved LightGBM / pre-class_share Falcata multiclass RF models lack class_share and must keep softmax."""
     rng = np.random.default_rng(41)
     X = rng.standard_normal((200, 5)).astype(np.float32)
     y = rng.integers(0, 4, size=200)
@@ -280,6 +280,63 @@ def test_class_share_normalize_edge_cases_cpu():
     # Mix of negative and positive -> clamp negatives to 0 and normalize positives
     bst_mix = _make_constant_class_share_model([-0.5, 0.25, 0.75, -1.0])
     np.testing.assert_allclose(bst_mix.predict(X), np.tile([0.0, 0.25, 0.75, 0.0], (4, 1)))
+
+    # Finite positive values whose sum overflows to +inf -> rescale by max_val and still sum to 1
+    bst_ovf = _make_constant_class_share_model([1e308, 1e308, 0.0, -5.0])
+    np.testing.assert_allclose(bst_ovf.predict(X), np.tile([0.5, 0.5, 0.0, 0.0], (4, 1)), rtol=1e-14, atol=1e-14)
+
+    # NaN propagation: any NaN in a row propagates NaN to every class of that row
+    bst_nan = _make_constant_class_share_model([0.2, float("nan"), 0.8])
+    assert np.all(np.isnan(bst_nan.predict(X)))
+
+
+def test_rf_multiclass_refit_and_incompatible_merge_or_reset():
+    rng = np.random.default_rng(51)
+    X = rng.standard_normal((300, 6)).astype(np.float32)
+    y = rng.integers(0, 3, size=300)
+    rf_params = {
+        "objective": "multiclass",
+        "num_class": 3,
+        "boosting": "rf",
+        "bagging_fraction": 0.7,
+        "bagging_freq": 1,
+        "num_leaves": 15,
+        "min_data_in_leaf": 5,
+        "device_type": "cpu",
+        "seed": 4,
+        "verbose": -1,
+    }
+    ds = flc.Dataset(X, y)
+    bst_rf = flc.train(rf_params, ds, num_boost_round=5, keep_training_booster=True)
+
+    # Refit keeps class-share leaves in [0, 1] and normalized probabilities summing to 1.
+    X2 = rng.standard_normal((250, 6)).astype(np.float32)
+    y2 = rng.integers(0, 3, size=250)
+    refit_bst = bst_rf.refit(X2, y2)
+    refit_probs = refit_bst.predict(X2[:40])
+    assert np.all(np.isfinite(refit_probs))
+    assert np.all(refit_probs >= 0.0)
+    np.testing.assert_allclose(refit_probs.sum(axis=1), 1.0, rtol=1e-12, atol=1e-12)
+    vals = []
+    for tree in refit_bst.dump_model()["tree_info"]:
+        _collect_leaf_values(tree["tree_structure"], vals)
+    assert min(vals) >= -1e-6
+    assert max(vals) <= 1.0 + 1e-6
+
+    # Resetting an RF booster with existing class_share trees to a non-class_share objective must fail.
+    with pytest.raises(flc.basic.FalcataError, match="incompatible leaf output representation"):
+        bst_rf.reset_parameter({"objective": "multiclassova", "num_class": 3})
+
+    # Merging a legacy softmax model into a class_share RF model (and vice versa) must fail.
+    bst_gbdt = flc.train(
+        {"objective": "multiclass", "num_class": 3, "device_type": "cpu", "seed": 4, "verbose": -1},
+        flc.Dataset(X, y),
+        num_boost_round=3,
+    )
+    with pytest.raises(flc.basic.FalcataError, match="incompatible leaf output representation"):
+        flc.basic._safe_call(flc.basic._LIB.FLC_BoosterMerge(bst_rf._handle, bst_gbdt._handle))
+    with pytest.raises(flc.basic.FalcataError, match="incompatible leaf output representation"):
+        flc.basic._safe_call(flc.basic._LIB.FLC_BoosterMerge(bst_gbdt._handle, bst_rf._handle))
 
 
 @_REQUIRES_CUDA
@@ -356,3 +413,92 @@ def test_class_share_normalize_edge_cases_cuda(num_class):
     gpu_mix_det = bst_mix.predict(X, device="cuda", deterministic=True)
     np.testing.assert_array_equal(gpu_mix_det, cpu_mix)
     np.testing.assert_allclose(gpu_mix, cpu_mix, rtol=1e-14, atol=1e-14)
+
+    # Finite positive values overflowing sum to +inf -> rescale by max_val cleanly on GPU too
+    vals_ovf = [1e308 if k < 2 else (0.0 if k % 2 == 0 else -1.0) for k in range(num_class)]
+    bst_ovf = _make_constant_class_share_model(vals_ovf)
+    cpu_ovf = bst_ovf.predict(X, device="cpu")
+    gpu_ovf = bst_ovf.predict(X, device="cuda")
+    gpu_ovf_det = bst_ovf.predict(X, device="cuda", deterministic=True)
+    np.testing.assert_array_equal(gpu_ovf_det, cpu_ovf)
+    np.testing.assert_allclose(gpu_ovf, cpu_ovf, rtol=1e-14, atol=1e-14)
+    np.testing.assert_allclose(gpu_ovf.sum(axis=1), 1.0, rtol=1e-14, atol=1e-14)
+
+    # NaN propagation on GPU (Small and Large kernels)
+    vals_nan = [float("nan") if k == 1 else float(k + 1) for k in range(num_class)]
+    bst_nan = _make_constant_class_share_model(vals_nan)
+    assert np.all(np.isnan(bst_nan.predict(X, device="cuda")))
+    assert np.all(np.isnan(bst_nan.predict(X, device="cuda", deterministic=True)))
+
+
+@_REQUIRES_CUDA
+def test_rf_multiclass_cuda_weighted_and_forest_batched_edge_cases():
+    """Verify weighted CUDA class_share gradients and forest_batched with absent + 1-leaf rare classes."""
+    rng = np.random.default_rng(77)
+    n_rows = 2000
+    X = rng.standard_normal((n_rows, 8)).astype(np.float32)
+    # 4 classes: class 0 & 1 common, class 2 rare (only 3 rows -> 1-leaf tree under min_data_in_leaf=20),
+    # class 3 completely absent (!class_need_train_).
+    y = rng.integers(0, 2, size=n_rows)
+    y[:3] = 2
+    w = rng.uniform(0.5, 2.5, size=n_rows).astype(np.float32)
+
+    base = {
+        "objective": "multiclass",
+        "num_class": 4,
+        "boosting": "rf",
+        "num_leaves": 31,
+        "bagging_fraction": 0.632,
+        "bagging_freq": 1,
+        "min_data_in_leaf": 20,
+        "quant_mode": "none",
+        "metric": ["multi_logloss", "multi_error"],
+        "device_type": "cuda",
+        "seed": 9,
+        "verbose": -1,
+    }
+    ds_tr = flc.Dataset(X, y, weight=w, params={"verbose": -1}, free_raw_data=False)
+    ds_va = flc.Dataset(X[:300], y[:300], weight=w[:300], reference=ds_tr)
+
+    # Compare forest_batched:on + rf_device_objective:on vs rf_device_objective:off (host gradients + sequential).
+    evals_on, evals_off = {}, {}
+    bst_on = flc.train(
+        {**base, "cuda_plan": "auto,device_tree:off,nonquant_deterministic:on"},
+        ds_tr,
+        num_boost_round=8,
+        valid_sets=[ds_va],
+        valid_names=["valid"],
+        callbacks=[flc.record_evaluation(evals_on)],
+    )
+    bst_off = flc.train(
+        {**base, "cuda_plan": "auto,rf_device_objective:off,device_tree:off,nonquant_deterministic:on"},
+        ds_tr,
+        num_boost_round=8,
+        valid_sets=[ds_va],
+        valid_names=["valid"],
+        callbacks=[flc.record_evaluation(evals_off)],
+    )
+    pred_on = bst_on.predict(X[:300], device="cpu")
+    pred_off = bst_off.predict(X[:300], device="cpu")
+    np.testing.assert_array_equal(pred_on, pred_off)
+    np.testing.assert_array_equal(pred_on[:, 3], 0.0)  # absent class stays exactly 0 across rounds
+    np.testing.assert_allclose(pred_on.sum(axis=1), 1.0, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(evals_on["valid"]["multi_logloss"], evals_off["valid"]["multi_logloss"], rtol=1e-9)
+    np.testing.assert_allclose(evals_on["valid"]["multi_error"], evals_off["valid"]["multi_error"], rtol=1e-9)
+
+    # Also verify CPU vs CUDA training produces leaves in [0, 1] and matching probability calibration.
+    bst_cpu = flc.train(
+        {**base, "device_type": "cpu"},
+        flc.Dataset(X, y, weight=w),
+        num_boost_round=8,
+    )
+    vals_cuda, vals_cpu = [], []
+    for t in bst_on.dump_model()["tree_info"]:
+        _collect_leaf_values(t["tree_structure"], vals_cuda)
+    for t in bst_cpu.dump_model()["tree_info"]:
+        _collect_leaf_values(t["tree_structure"], vals_cpu)
+    assert min(vals_cuda) >= -1e-6
+    assert max(vals_cuda) <= 1.0 + 1e-6
+    assert min(vals_cpu) >= -1e-6
+    assert max(vals_cpu) <= 1.0 + 1e-6
+    np.testing.assert_allclose(bst_cpu.predict(X[:300])[:, 3], 0.0)

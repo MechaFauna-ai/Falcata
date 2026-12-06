@@ -32,8 +32,6 @@ class CUDAMulticlassSoftmax: public CUDAObjectiveInterface<MulticlassSoftmax> {
 
   void Init(const Metadata& metadata, data_size_t num_data) override;
 
-  bool NeedConvertOutputCUDA() const override { return true; }
-
   CUDAOutputTransform GetCUDAOutputTransform(double* /*param*/) const override {
     return class_share_ ? CUDAOutputTransform::kOther : CUDAOutputTransform::kSoftmax;
   }

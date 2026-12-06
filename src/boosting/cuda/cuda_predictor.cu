@@ -1238,10 +1238,29 @@ __global__ void ConvertNormalizeSmallKernel(double* out, int64_t num_row, int nu
     }
   }
   double sum = c;
+  double max_val = c;
   #pragma unroll
   for (int off = 1; off < W; off <<= 1) {
     sum += __shfl_xor_sync(0xffffffffu, sum, off, W);
+    const double other_max = __shfl_xor_sync(0xffffffffu, max_val, off, W);
+    if (other_max > max_val) {
+      max_val = other_max;
+    }
     has_nan |= __shfl_xor_sync(0xffffffffu, has_nan, off, W);
+  }
+  const bool overflow = !has_nan && isinf(sum) && isfinite(max_val) && max_val > 0.0;
+  if (__any_sync(0xffffffffu, overflow)) {
+    if (overflow) {
+      c /= max_val;
+    }
+    double scaled_sum = overflow ? c : 0.0;
+    #pragma unroll
+    for (int off = 1; off < W; off <<= 1) {
+      scaled_sum += __shfl_xor_sync(0xffffffffu, scaled_sum, off, W);
+    }
+    if (overflow) {
+      sum = scaled_sum;
+    }
   }
   if (p != nullptr && lane_in_row < num_output) {
     if (has_nan) {
@@ -1264,6 +1283,7 @@ __global__ void ConvertNormalizeLargeKernel(double* out, int64_t num_row, int nu
   }
   double* p = out + row * num_output;
   double sum = 0.0;
+  double max_val = 0.0;
   int has_nan = 0;
   for (int c = lane; c < num_output; c += 32) {
     double v = p[c];
@@ -1275,14 +1295,34 @@ __global__ void ConvertNormalizeLargeKernel(double* out, int64_t num_row, int nu
     } else {
       const double clamped = v > 0.0 ? v : 0.0;
       p[c] = clamped;
+      if (clamped > max_val) {
+        max_val = clamped;
+      }
       sum += clamped;
     }
   }
   #pragma unroll
   for (int off = 16; off > 0; off >>= 1) {
     sum += __shfl_xor_sync(0xffffffffu, sum, off);
+    const double other_max = __shfl_xor_sync(0xffffffffu, max_val, off);
+    if (other_max > max_val) {
+      max_val = other_max;
+    }
   }
   has_nan = __any_sync(0xffffffffu, has_nan != 0) ? 1 : 0;
+  if (!has_nan && isinf(sum) && isfinite(max_val) && max_val > 0.0) {
+    double scaled_sum = 0.0;
+    for (int c = lane; c < num_output; c += 32) {
+      const double scaled = p[c] / max_val;
+      p[c] = scaled;
+      scaled_sum += scaled;
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+      scaled_sum += __shfl_xor_sync(0xffffffffu, scaled_sum, off);
+    }
+    sum = scaled_sum;
+  }
   const double uniform = 1.0 / static_cast<double>(num_output);
   for (int c = lane; c < num_output; c += 32) {
     if (has_nan) {

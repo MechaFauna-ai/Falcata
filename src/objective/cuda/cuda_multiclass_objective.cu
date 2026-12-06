@@ -1393,6 +1393,7 @@ __global__ void ConvertOutputCUDAKernel_MulticlassNormalize(
   if (data_index < num_data) {
     const size_t stride = static_cast<size_t>(num_data);
     double sum = 0.0;
+    double max_val = 0.0;
     bool has_nan = false;
     for (int k = 0; k < num_class; ++k) {
       const size_t idx = stride * static_cast<size_t>(k) + static_cast<size_t>(data_index);
@@ -1402,6 +1403,9 @@ __global__ void ConvertOutputCUDAKernel_MulticlassNormalize(
       } else {
         const double c = v > 0.0 ? v : 0.0;
         output[idx] = c;
+        if (c > max_val) {
+          max_val = c;
+        }
         sum += c;
       }
     }
@@ -1409,6 +1413,17 @@ __global__ void ConvertOutputCUDAKernel_MulticlassNormalize(
       const double nan_val = static_cast<double>(NAN);
       for (int k = 0; k < num_class; ++k) {
         output[stride * static_cast<size_t>(k) + static_cast<size_t>(data_index)] = nan_val;
+      }
+    } else if (isinf(sum) && isfinite(max_val) && max_val > 0.0) {
+      double scaled_sum = 0.0;
+      for (int k = 0; k < num_class; ++k) {
+        const size_t idx = stride * static_cast<size_t>(k) + static_cast<size_t>(data_index);
+        output[idx] /= max_val;
+        scaled_sum += output[idx];
+      }
+      for (int k = 0; k < num_class; ++k) {
+        const size_t idx = stride * static_cast<size_t>(k) + static_cast<size_t>(data_index);
+        output[idx] /= scaled_sum;
       }
     } else if (sum > 0.0) {
       for (int k = 0; k < num_class; ++k) {

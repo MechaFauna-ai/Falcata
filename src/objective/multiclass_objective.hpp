@@ -39,7 +39,8 @@ class MulticlassSoftmax: public ObjectiveFunction {
     // Using the softmax Hessian f * p_k * (1 - p_k) scales each class's leaf Newton steps by 1 / (f * p_k * (1 - p_k)),
     // making rare-class leaves 100x+ larger than common-class leaves and causing argmax/softmax to overpredict rare
     // classes (#779). Fit class-k indicator targets y_k with unit Hessian instead so each leaf stores its class share
-    // (smoothed toward p_k under lambda_l2 > 0), and normalize the forest's averaged class shares at prediction time.
+    // (smoothed toward init_score -- p_k under fresh boost_from_average=true, 0 otherwise -- when lambda_l2 > 0), and
+    // normalize the forest's averaged class shares at prediction time.
     class_share_ = config.boosting == std::string("rf");
     // This factor is to rescale the redundant form of K-classification, to the non-redundant form.
     // In the traditional settings of K-classification, there is one redundant class, whose output is set to 0 (like the class 0 in binary classification).
@@ -137,6 +138,7 @@ class MulticlassSoftmax: public ObjectiveFunction {
       return;
     }
     double sum = 0.0;
+    double max_val = 0.0;
     bool has_nan = false;
     for (int k = 0; k < num_class_; ++k) {
       const double v = input[k];
@@ -145,6 +147,9 @@ class MulticlassSoftmax: public ObjectiveFunction {
       } else {
         const double c = v > 0.0 ? v : 0.0;
         output[k] = c;
+        if (c > max_val) {
+          max_val = c;
+        }
         sum += c;
       }
     }
@@ -152,6 +157,16 @@ class MulticlassSoftmax: public ObjectiveFunction {
       const double nan_val = std::numeric_limits<double>::quiet_NaN();
       for (int k = 0; k < num_class_; ++k) {
         output[k] = nan_val;
+      }
+    } else if (std::isinf(sum) && std::isfinite(max_val) && max_val > 0.0) {
+      // Finite positive values overflowed sum to +inf: rescale by max_val so the row still sums to 1.
+      double scaled_sum = 0.0;
+      for (int k = 0; k < num_class_; ++k) {
+        output[k] /= max_val;
+        scaled_sum += output[k];
+      }
+      for (int k = 0; k < num_class_; ++k) {
+        output[k] /= scaled_sum;
       }
     } else if (sum > 0.0) {
       for (int k = 0; k < num_class_; ++k) {
