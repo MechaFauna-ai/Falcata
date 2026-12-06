@@ -2,6 +2,7 @@
 """Plotting library."""
 
 import math
+import sys
 from copy import deepcopy
 from io import BytesIO
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple, Union
@@ -10,7 +11,6 @@ import numpy as np
 
 from .basic import Booster, _data_from_pandas, _is_zero, _log_warning, _MissingType
 from .compat import pd_DataFrame
-from .sklearn import FalcataModel
 
 __all__ = [
     "create_tree_digraph",
@@ -21,7 +21,21 @@ __all__ = [
 ]
 
 if TYPE_CHECKING:
+    from typing import TypeGuard
+
     import matplotlib
+
+    from .sklearn import FalcataModel
+
+
+def _is_falcata_model(obj: Any) -> "TypeGuard[FalcataModel]":
+    """Check whether obj is a FalcataModel without importing falcata.sklearn (and scikit-learn).
+
+    A FalcataModel instance can only exist once falcata.sklearn has been imported, so if it
+    is not in sys.modules, obj is not one.
+    """
+    sklearn_module = sys.modules.get("falcata.sklearn")
+    return sklearn_module is not None and isinstance(obj, sklearn_module.FalcataModel)
 
 
 def _check_not_tuple_of_2_elements(obj: Any, obj_name: str) -> None:
@@ -35,7 +49,7 @@ def _float2str(value: float, precision: Optional[int]) -> str:
 
 
 def plot_importance(
-    booster: Union[Booster, FalcataModel],
+    booster: Union[Booster, "FalcataModel"],
     ax: "Optional[matplotlib.axes.Axes]" = None,
     height: float = 0.2,
     xlim: Optional[Tuple[float, float]] = None,
@@ -108,7 +122,7 @@ def plot_importance(
     except ImportError as err:
         raise ImportError("You must install matplotlib and restart your session to plot importance.") from err
 
-    if isinstance(booster, FalcataModel):
+    if _is_falcata_model(booster):
         if importance_type == "auto":
             importance_type = booster.importance_type
         booster = booster.booster_
@@ -174,7 +188,7 @@ def plot_importance(
 
 
 def plot_split_value_histogram(
-    booster: Union[Booster, FalcataModel],
+    booster: Union[Booster, "FalcataModel"],
     feature: Union[int, str],
     bins: Union[int, str, None] = None,
     ax: "Optional[matplotlib.axes.Axes]" = None,
@@ -247,7 +261,7 @@ def plot_split_value_histogram(
             "You must install matplotlib and restart your session to plot split value histogram."
         ) from err
 
-    if isinstance(booster, FalcataModel):
+    if _is_falcata_model(booster):
         booster = booster.booster_
     elif not isinstance(booster, Booster):
         raise TypeError("booster must be Booster or FalcataModel.")
@@ -292,7 +306,7 @@ def plot_split_value_histogram(
 
 
 def plot_metric(
-    booster: Union[Dict, FalcataModel],
+    booster: Union[Dict, "FalcataModel"],
     metric: Optional[str] = None,
     dataset_names: Optional[List[str]] = None,
     ax: "Optional[matplotlib.axes.Axes]" = None,
@@ -352,7 +366,7 @@ def plot_metric(
     except ImportError as err:
         raise ImportError("You must install matplotlib and restart your session to plot metric.") from err
 
-    if isinstance(booster, FalcataModel):
+    if _is_falcata_model(booster):
         eval_results = deepcopy(booster.evals_result_)
     elif isinstance(booster, dict):
         eval_results = deepcopy(booster)
@@ -620,7 +634,7 @@ def _to_graphviz(
 
 
 def create_tree_digraph(
-    booster: Union[Booster, FalcataModel],
+    booster: Union[Booster, "FalcataModel"],
     tree_index: int = 0,
     show_info: Optional[List[str]] = None,
     precision: Optional[int] = 3,
@@ -696,7 +710,7 @@ def create_tree_digraph(
     graph : graphviz.Digraph
         The digraph representation of specified tree.
     """
-    if isinstance(booster, FalcataModel):
+    if _is_falcata_model(booster):
         booster = booster.booster_
     elif not isinstance(booster, Booster):
         raise TypeError("booster must be Booster or FalcataModel.")
@@ -742,7 +756,7 @@ def create_tree_digraph(
 
 
 def plot_tree(
-    booster: Union[Booster, FalcataModel],
+    booster: Union[Booster, "FalcataModel"],
     ax: "Optional[matplotlib.axes.Axes]" = None,
     tree_index: int = 0,
     figsize: Optional[Tuple[float, float]] = None,

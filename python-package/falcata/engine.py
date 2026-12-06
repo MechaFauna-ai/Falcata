@@ -6,7 +6,7 @@ import json
 from collections import OrderedDict, defaultdict
 from operator import attrgetter
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple, Union
+from typing import TYPE_CHECKING, Any, Callable, Dict, Iterable, List, Optional, Tuple, Union
 
 import numpy as np
 
@@ -24,7 +24,9 @@ from .basic import (
     _InnerPredictor,
     _log_warning,
 )
-from .compat import SKLEARN_INSTALLED, _FalcataBaseCrossValidator, _FalcataGroupKFold, _FalcataStratifiedKFold
+
+if TYPE_CHECKING:
+    from .compat import _FalcataBaseCrossValidator
 
 __all__ = [
     "cv",
@@ -550,7 +552,7 @@ class CVBooster:
 def _make_n_folds(
     *,
     full_data: Dataset,
-    folds: Optional[Union[Iterable[Tuple[np.ndarray, np.ndarray]], _FalcataBaseCrossValidator]],
+    folds: Optional[Union[Iterable[Tuple[np.ndarray, np.ndarray]], "_FalcataBaseCrossValidator"]],
     nfold: int,
     params: Dict[str, Any],
     seed: int,
@@ -582,6 +584,9 @@ def _make_n_folds(
             in {"lambdarank", "rank_xendcg", "xendcg", "xe_ndcg", "xe_ndcg_mart", "xendcg_mart"}
             for obj_alias in _ConfigAliases.get("objective")
         ):
+            # imported here, not at module level, so that 'import falcata' does not import scikit-learn
+            from .compat import SKLEARN_INSTALLED, _FalcataGroupKFold  # noqa: PLC0415
+
             if not SKLEARN_INSTALLED:
                 raise FalcataError("scikit-learn is required for ranking cv")
             # ranking task, split according to groups
@@ -590,6 +595,8 @@ def _make_n_folds(
             group_kfold = _FalcataGroupKFold(n_splits=nfold)
             folds = group_kfold.split(X=np.empty(num_data), groups=flatted_group)
         elif stratified:
+            from .compat import SKLEARN_INSTALLED, _FalcataStratifiedKFold  # noqa: PLC0415
+
             if not SKLEARN_INSTALLED:
                 raise FalcataError("scikit-learn is required for stratified cv")
             skf = _FalcataStratifiedKFold(n_splits=nfold, shuffle=shuffle, random_state=seed)
@@ -655,7 +662,7 @@ def cv(
     params: Dict[str, Any],
     train_set: Dataset,
     num_boost_round: int = 100,
-    folds: Optional[Union[Iterable[Tuple[np.ndarray, np.ndarray]], _FalcataBaseCrossValidator]] = None,
+    folds: Optional[Union[Iterable[Tuple[np.ndarray, np.ndarray]], "_FalcataBaseCrossValidator"]] = None,
     nfold: int = 5,
     stratified: bool = True,
     shuffle: bool = True,
