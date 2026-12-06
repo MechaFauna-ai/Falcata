@@ -501,7 +501,8 @@ class RF : public GBDT {
 
   /*! \brief The device memory of the forest slots back once the training's rounds are trained (the booster lives on
    *  for predictions): the trainer goes, unless a slot carries a class's fixedpoint error-feedback residual (a
-   *  continued training needs it); another update() makes the slots again */
+   *  continued training needs it); another update() makes the slots again, and keeps them for the rounds after
+   *  (see TrainOneIterForest) */
   void ReleaseForestSlots() {
     #ifdef USE_CUDA
     if (forest_trainer_ != nullptr && forest_rounds_.empty() &&
@@ -629,8 +630,11 @@ class RF : public GBDT {
     }
     InvalidateFlatForest();
     ++iter_;
-    if (iter_ >= config_->num_iterations && forest_rounds_.empty()) {
-      ReleaseForestSlots();  // the planned rounds are trained
+    if (iter_ == config_->num_iterations && forest_rounds_.empty()) {
+      // the planned rounds are trained. Only here, once: an update() loop that runs past num_iterations (the
+      // Booster default is 100) grows one-round groups on the slots it makes for the first of them and keeps them,
+      // instead of making and freeing every class's slot each round (#768)
+      ReleaseForestSlots();
     }
     return true;
   }
