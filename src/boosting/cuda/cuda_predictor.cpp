@@ -1371,8 +1371,9 @@ bool CanConvertOnDevice(const Boosting::OutputConversion& conv, bool determinist
   }
   // deterministic=True requires bit-identity with host libm ConvertRawToPrediction: exact IEEE-754
   // algebraic ops (average division, reg_sqrt) match bit-for-bit on device, while transcendentals
-  // (exp/log1p) can differ by 1 ULP from host libm and stay on the host in deterministic mode.
-  if (deterministic && conv.uses_transcendental()) {
+  // (exp/log1p) and row-wise butterfly reductions (kNormalize) can differ by 1 ULP from host order
+  // and stay on the host in deterministic mode.
+  if (deterministic && (conv.uses_transcendental() || conv.is_rowwise())) {
     return false;
   }
   return true;
@@ -1428,10 +1429,11 @@ void CUDAPredictor::Predict(const Boosting* boosting, const Boosting::PredictRan
   }
   const bool need_convert = req.predict_type == C_API_PREDICT_NORMAL && !conv.is_noop();
   const bool device_convert = need_convert && CanConvertOnDevice(conv, req.deterministic);
-  // elementwise conversions are fused into the raw-score kernels' epilogues; row-wise softmax, and vector leaves
-  // (LaunchPredictVectorKernel has no conversion epilogue: RF averaging of vector leaves), keep the separate kernel
+  // elementwise conversions are fused into the raw-score kernels' epilogues; row-wise transforms (softmax,
+  // class-share normalization), and vector leaves (LaunchPredictVectorKernel has no conversion epilogue: RF
+  // averaging of vector leaves), keep the separate kernel
   const bool fuse_convert =
-      device_convert && conv.kind != Boosting::OutputConversion::kSoftmax && !view.vector_leaf;
+      device_convert && !conv.is_rowwise() && !view.vector_leaf;
   const bool post_device_convert = device_convert && !fuse_convert;
   const bool host_convert = need_convert && !device_convert;
 
@@ -1866,7 +1868,7 @@ void CUDAPredictor::PredictMany(const std::vector<CUDAPredictJob>& jobs, const C
       if (!p.conv.is_noop()) {
         // deterministic=false is safe here because deterministic jobs route through Predict individually above.
         if (CanConvertOnDevice(p.conv, false)) {
-          if (p.conv.kind != Boosting::OutputConversion::kSoftmax) {
+          if (!p.conv.is_rowwise()) {
             p.scalar_conv = MakeScalarOutputConversion(p.conv);
           } else {
             p.post_device_convert = true;

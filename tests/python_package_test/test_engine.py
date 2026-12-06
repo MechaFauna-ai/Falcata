@@ -771,8 +771,13 @@ def test_multiclass_rf():
     gbm = lgb.train(
         params, lgb_train, num_boost_round=50, valid_sets=lgb_eval, callbacks=[lgb.record_evaluation(evals_result)]
     )
-    ret = multi_logloss(y_test, gbm.predict(X_test))
-    assert ret < 0.23
+    pred = gbm.predict(X_test)
+    ret = multi_logloss(y_test, pred)
+    # RF multiclass averages class shares (like RandomForestClassifier, ~0.30 on digits) rather than
+    # applying softmax to 10x prior-scaled Newton steps (#779), so logloss is calibrated (~0.27)
+    # while accuracy remains > 95%.
+    assert ret < 0.32
+    assert np.mean(pred.argmax(axis=1) == y_test) > 0.95
     assert evals_result["valid_0"]["multi_logloss"][-1] == pytest.approx(ret)
 
 

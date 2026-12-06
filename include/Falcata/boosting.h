@@ -471,12 +471,14 @@ class FALCATA_EXPORT Boosting {
       kExp = 3,        // exp(x)
       kRegSqrt = 4,    // Sign(x) * x * x
       kSoftplus = 5,   // max(x, 0.0) + log1p(exp(-fabs(x)))
-      kHostOnly = 6,   // unsupported on device: fall back to host ConvertRawToPrediction
+      kNormalize = 6,  // row-wise max(x, 0.0) / sum_j max(x_j, 0.0), uniform 1/K if sum <= 0
+      kHostOnly = 7,   // unsupported on device: fall back to host ConvertRawToPrediction
     };
     Kind kind = kHostOnly;
     double param = 1.0;
     int average_divisor = 0;
     bool is_noop() const { return kind == kNone && average_divisor <= 1; }
+    bool is_rowwise() const { return kind == kSoftmax || kind == kNormalize; }
     bool uses_transcendental() const {
       return kind == kSigmoid || kind == kSoftmax || kind == kExp || kind == kSoftplus;
     }
