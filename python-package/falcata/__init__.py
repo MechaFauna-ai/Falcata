@@ -4,7 +4,11 @@
 Contributors: https://github.com/MechaFauna-ai/Falcata/graphs/contributors.
 """
 
+import importlib as _importlib
 from pathlib import Path
+from typing import TYPE_CHECKING as _TYPE_CHECKING
+from typing import Any as _Any
+from typing import List as _List
 
 # .basic is intentionally loaded as early as possible, to dlopen() lib_falcata.{dll,dylib,so}
 # and its dependencies as early as possible
@@ -15,29 +19,72 @@ from .importers import from_catboost, from_xgboost
 from .oblique import ObliquePool
 
 try:
+    from .plotting import create_tree_digraph, plot_importance, plot_metric, plot_split_value_histogram, plot_tree
+except ImportError:
+    pass
+
+# The scikit-learn and Dask estimators are imported on first use, through the module
+# __getattr__ below (PEP 562), not here: falcata.sklearn imports scikit-learn, and importing
+# it eagerly loaded scikit-learn's bundled OpenMP runtime next to lib_falcata's in every
+# program, including those that never use these estimators
+# (https://github.com/MechaFauna-ai/Falcata/issues/764).
+#
+# The LGBM* names are backwards-compatible aliases for the pre-rename class names, kept so
+# that code written against the LightGBM-era spelling keeps working. They are the same
+# objects, not subclasses.
+_LAZY_ATTRS = {
+    "FalcataModel": ("sklearn", "FalcataModel"),
+    "FalcataRegressor": ("sklearn", "FalcataRegressor"),
+    "FalcataClassifier": ("sklearn", "FalcataClassifier"),
+    "FalcataRanker": ("sklearn", "FalcataRanker"),
+    "LGBMModel": ("sklearn", "FalcataModel"),
+    "LGBMRegressor": ("sklearn", "FalcataRegressor"),
+    "LGBMClassifier": ("sklearn", "FalcataClassifier"),
+    "LGBMRanker": ("sklearn", "FalcataRanker"),
+    "DaskFalcataRegressor": ("dask", "DaskFalcataRegressor"),
+    "DaskFalcataClassifier": ("dask", "DaskFalcataClassifier"),
+    "DaskFalcataRanker": ("dask", "DaskFalcataRanker"),
+    "DaskLGBMRegressor": ("dask", "DaskFalcataRegressor"),
+    "DaskLGBMClassifier": ("dask", "DaskFalcataClassifier"),
+    "DaskLGBMRanker": ("dask", "DaskFalcataRanker"),
+}
+_LAZY_SUBMODULES = frozenset({"sklearn", "dask"})
+
+if _TYPE_CHECKING:
+    # let type checkers see the real classes
+    from .dask import DaskFalcataClassifier, DaskFalcataRanker, DaskFalcataRegressor
     from .sklearn import FalcataClassifier, FalcataModel, FalcataRanker, FalcataRegressor
 
-    # Backwards-compatible aliases for the pre-rename class names. Falcata's
-    # estimators are Falcata*; these keep code written against the LightGBM-era
-    # spelling working. They are the same objects, not subclasses.
     LGBMModel = FalcataModel
     LGBMRegressor = FalcataRegressor
     LGBMClassifier = FalcataClassifier
     LGBMRanker = FalcataRanker
-except ImportError:
-    pass
-try:
-    from .plotting import create_tree_digraph, plot_importance, plot_metric, plot_split_value_histogram, plot_tree
-except ImportError:
-    pass
-try:
-    from .dask import DaskFalcataClassifier, DaskFalcataRanker, DaskFalcataRegressor
-
     DaskLGBMRegressor = DaskFalcataRegressor
     DaskLGBMClassifier = DaskFalcataClassifier
     DaskLGBMRanker = DaskFalcataRanker
-except ImportError:
-    pass
+
+
+def __getattr__(name: str) -> _Any:
+    if name in _LAZY_SUBMODULES:
+        module_name, attr = name, None
+    elif name in _LAZY_ATTRS:
+        module_name, attr = _LAZY_ATTRS[name]
+    else:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    # As when these were imported eagerly inside 'try: ... except ImportError: pass', a
+    # submodule that cannot be imported leaves its names absent: AttributeError here,
+    # ImportError for 'from falcata import ...'.
+    try:
+        module = _importlib.import_module(f"{__name__}.{module_name}")
+    except ImportError as err:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}") from err
+    value = module if attr is None else getattr(module, attr)
+    globals()[name] = value
+    return value
+
+
+def __dir__() -> _List[str]:
+    return sorted(set(globals()) | _LAZY_SUBMODULES | set(_LAZY_ATTRS))
 
 
 _version_path = Path(__file__).resolve().parent / "VERSION.txt"

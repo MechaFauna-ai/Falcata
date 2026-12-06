@@ -1612,6 +1612,70 @@ def test_import_succeeds_when_sklearn_module_is_unavailable():
     assert proc.returncode == 0, proc.stderr
 
 
+def test_import_does_not_import_sklearn_until_sklearn_api_is_used():
+    # Importing scikit-learn loads its bundled OpenMP runtime next to lib_falcata's, which slows
+    # training (https://github.com/MechaFauna-ai/Falcata/issues/764), so 'import falcata' and the
+    # core API must not import it; the scikit-learn estimators import it on first use.
+    code = (
+        "import sys\n"
+        "import numpy as np\n"
+        "import falcata\n"
+        "assert 'sklearn' not in sys.modules\n"
+        "assert 'falcata.sklearn' not in sys.modules and 'falcata.dask' not in sys.modules\n"
+        "X = np.random.default_rng(0).standard_normal((200, 4))\n"
+        "y = X[:, 0]\n"
+        "params = {'objective': 'regression', 'verbose': -1}\n"
+        "bst = falcata.train(params, falcata.Dataset(X, y), num_boost_round=2)\n"
+        "falcata.cv(params, falcata.Dataset(X, y), num_boost_round=2, nfold=2, stratified=False)\n"
+        "assert not falcata.plotting._is_falcata_model(bst)\n"
+        "assert 'sklearn' not in sys.modules, 'the core API imported scikit-learn'\n"
+        "from falcata import FalcataRegressor\n"
+        "assert 'sklearn' in sys.modules\n"
+        "assert FalcataRegressor.__module__ == 'falcata.sklearn'\n"
+        "assert falcata.LGBMRegressor is FalcataRegressor is falcata.sklearn.FalcataRegressor\n"
+    )
+    proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, proc.stderr
+
+
+def test_lazily_imported_names_resolve():
+    code = (
+        "import falcata\n"
+        "import falcata.dask\n"
+        "import falcata.sklearn\n"
+        "names = set(dir(falcata))\n"
+        "for name in falcata.__all__:\n"
+        "    assert name in names, name\n"
+        "    assert getattr(falcata, name) is not None, name\n"
+        "assert {'sklearn', 'dask'} <= names\n"
+        "assert falcata.DaskLGBMRegressor is falcata.DaskFalcataRegressor is falcata.dask.DaskFalcataRegressor\n"
+        "assert falcata.LGBMModel is falcata.FalcataModel is falcata.sklearn.FalcataModel\n"
+        "ns = {}\n"
+        "exec('from falcata import *', ns)\n"
+        "assert set(falcata.__all__) <= set(ns), set(falcata.__all__) - set(ns)\n"
+    )
+    proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, proc.stderr
+
+
+def test_lazy_sklearn_names_are_absent_when_falcata_sklearn_cannot_be_imported():
+    code = (
+        "import sys\n"
+        "sys.modules['falcata.sklearn'] = None\n"
+        "import falcata\n"
+        "for name in ('FalcataRegressor', 'LGBMClassifier', 'DaskFalcataRegressor', 'sklearn', 'dask'):\n"
+        "    assert not hasattr(falcata, name), name\n"
+        "try:\n"
+        "    from falcata import FalcataRegressor\n"
+        "except ImportError:\n"
+        "    pass\n"
+        "else:\n"
+        "    raise AssertionError('expected ImportError')\n"
+    )
+    proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, proc.stderr
+
+
 @pytest.mark.parametrize("label", ["9.5", "9.649e-05", "250", "-12"])
 @pytest.mark.parametrize("row", [0, 3])
 def test_libsvm_label_only_row_does_not_add_features(tmp_path, label, row):
