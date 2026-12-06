@@ -8,7 +8,6 @@
 #   * latest versions of falcata's dependencies,
 #   * including pre-releases and nightlies
 #
-cffi>=2.0.0
 matplotlib>=3.11.0.dev0
 narwhals>=2.21.0.dev0
 numpy>=2.5.0.dev0
