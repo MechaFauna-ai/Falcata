@@ -69,6 +69,10 @@ def _make_dataset(rows, cols, objective, seed=7):
         (29, "binary", 63, 6, 0.3, 1.0, "stochastic", "", {}),
         (29, "binary", 63, 6, 0.7, 0.7, "stochastic", "", {}),
         (29, "binary", 63, -1, 1.0, 1.0, "stochastic", "", {}),
+        (13, "binary", 255, 8, 1.0, 1.0, "stochastic", ",partition_pack_gh:on", {}),
+        (13, "binary", 63, -1, 1.0, 1.0, "stochastic", ",partition_pack_gh:on", {}),
+        (28, "binary", 127, 7, 1.0, 1.0, "fixedpoint", ",partition_pack_gh:on", {}),
+        (13, "binary", 63, 6, 1.0, 1.0, "stochastic", ",device_tree:off,partition_pack_gh:on", {}),
     ],
 )
 def test_dense_vec_narrow_is_bit_identical_cuda(monkeypatch, case):
@@ -156,6 +160,13 @@ def test_dense_vec_narrow_diag_activation_cuda():
     # Forced L2 spill + key on + ff=1.0: narrow kernel engages.
     out_on = _run_diag_probe(28, "auto,dense_vec_narrow:on", feature_fraction=1.0, force_narrow=True)
     assert "quantized construct: dense_vec_narrow_32B kernel" in out_on, out_on
+
+    # Forced partition_pack_gh:on alongside narrow kernel confirms both engage together.
+    out_pack = _run_diag_probe(
+        13, "auto,dense_vec_narrow:on,partition_pack_gh:on", feature_fraction=1.0, force_narrow=True
+    )
+    assert "quantized construct: dense_vec_narrow_16B kernel" in out_pack, out_pack
+    assert "[hybrid-diag] partition_pack_gh: active" in out_pack, out_pack
 
     # Key off: narrow kernel does not engage.
     out_off = _run_diag_probe(28, "auto,dense_vec_narrow:off", feature_fraction=1.0, force_narrow=True)

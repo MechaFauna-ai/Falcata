@@ -12,7 +12,6 @@
 #include "cuda_device_levels.cuh"
 
 #include <Falcata/cuda/cuda_device_sm.hpp>
-#include <Falcata/cuda/cuda_rocm_interop.h>
 
 #include <algorithm>
 #include <cfloat>
@@ -36,7 +35,6 @@ extern template void CUDABestSplitFinder::LaunchFindBestSplitsDiscretizedForLeve
 extern template void CUDABestSplitFinder::LaunchFindBestSplitsDiscretizedForLevelKernelInner<true, true>(
   dim3, const int*, const int*, const CUDAHybridPairDescriptor*, const score_t*, const score_t*, bool);
 
-#if !defined(__HIP_PLATFORM_AMD__)
 // compiled in cuda_best_split_finder_warp_fp64.cu and cuda_best_split_finder_warp_fp32.cu
 extern template int CUDABestSplitFinder::WarpFindWideBlocksPerSM<double>() const;
 extern template int CUDABestSplitFinder::WarpFindWideBlocksPerSM<float>() const;
@@ -46,7 +44,6 @@ extern template void CUDABestSplitFinder::LaunchFindBestSplitsDiscretizedForLeve
 extern template void CUDABestSplitFinder::LaunchFindBestSplitsDiscretizedForLevelWarpKernelInner<float>(
   unsigned int, bool, int, int, int, const int*, const CUDAHybridPairDescriptor*, int,
   const score_t*, const score_t*, bool, bool);
-#endif  // !defined(__HIP_PLATFORM_AMD__)
 
 // Instantiated in cuda_best_split_finder_leaf_*.cu.
 extern template void CUDABestSplitFinder::LaunchFindBestSplitsForLeafKernelInner2<false, false, false>(LaunchFindBestSplitsForLeafKernel_PARAMS);
@@ -1270,7 +1267,6 @@ void CUDABestSplitFinder::FillDeviceTreeGraphParams(CUDADeviceTreeGraphParams* p
   ComputeWarpFindCounts(&num_narrow, &num_wide);
   const bool fp32_gain = FalcataFP32GainEnabled();
   int& split_block_cap = fp32_gain ? warp_find_split_block_cap_fp32_ : warp_find_split_block_cap_;
-#if !defined(__HIP_PLATFORM_AMD__)
   if (split_block_cap < 0 && num_wide > 0) {
     int device = 0;
     CUDASUCCESS_OR_FATAL(cudaGetDevice(&device));
@@ -1278,7 +1274,6 @@ void CUDABestSplitFinder::FillDeviceTreeGraphParams(CUDADeviceTreeGraphParams* p
     const int blocks_per_sm = fp32_gain ? WarpFindWideBlocksPerSM<float>() : WarpFindWideBlocksPerSM<double>();
     split_block_cap = std::max(1, num_sms) * std::max(1, blocks_per_sm);
   }
-#endif
   params->num_used_tasks = num_used_tasks_;
   // In quantized mode warp_num_narrow/warp_num_wide hold the warp finder's live task counts;
   // in non-quantized mode warp_num_narrow holds the live slot count of cuda_nonquant_task_order_
@@ -1327,7 +1322,6 @@ void CUDABestSplitFinder::LaunchFindBestSplitsDiscretizedForLevelKernel(
       num_narrow == 0 ? " (tier: wide)" : " (tier: few-position + wide)";
     Log::Info("split finder: %s kernel for this tree's quantized levels%s", kind, tier);
   }
-#if !defined(__HIP_PLATFORM_AMD__)
   if (run_warp) {
     const int* task_order = warp_find_order_used_ ? cuda_warp_find_order_.RawDataReadOnly() :
                             compact_tasks ? cuda_used_task_indices_.RawDataReadOnly() : nullptr;
@@ -1399,7 +1393,6 @@ void CUDABestSplitFinder::LaunchFindBestSplitsDiscretizedForLevelKernel(
       /*block_only_list=*/true);
     return;
   }
-#endif
   const int grid_x = LevelNodeTaskLists() != nullptr ? LevelNodeGridX() :
                      compact_tasks ? (indirect ? BucketBlockTasks(num_used_tasks_, num_tasks_) : num_used_tasks_) :
                      num_tasks_;
@@ -1456,11 +1449,7 @@ void CUDABestSplitFinder::LaunchSyncBestSplitForLevelKernel(
       cuda_best_split_info_.RawData(), num_tasks_, min_data_in_leaf_, min_sum_hessian_in_leaf_, gate_on_desc_counts, \
       leaf_mirror, device_level_state_, device_level_select_cfg_, \
       indirect ? device_tree_graph_params_ : nullptr
-#if !defined(__HIP_PLATFORM_AMD__)
     const bool sync_copy_batched = FalcataPlan::Get().sync_copy_batched;
-#else
-    const bool sync_copy_batched = false;  // the integer-key reduction assumes 32-lane warps
-#endif
     // cuda_plan key pdl_level_chain: a programmatic dependent of the find kernel launched just before on this stream
     LaunchLevelChainKernel(PdlLevelChainEnabled(),
       device_level_select_cfg_ != nullptr ?
@@ -1475,11 +1464,7 @@ void CUDABestSplitFinder::LaunchSyncBestSplitForLevelKernel(
   }
   last_sync_ran_select_ = false;
   dim3 grid_dim(2, num_pairs, num_blocks_per_leaf);
-#if !defined(__HIP_PLATFORM_AMD__)
   const bool sync_copy_batched = FalcataPlan::Get().sync_copy_batched;
-#else
-  const bool sync_copy_batched = false;  // the integer-key reduction assumes 32-lane warps
-#endif
   if (sync_copy_batched) {
     SyncBestSplitForLevelKernel<true><<<grid_dim, NUM_TASKS_PER_SYNC_BLOCK, 0, cuda_streams_[0]>>>(
       pair_descs, cuda_leaf_best_split_info_.RawData(), cuda_split_find_tasks_.RawData(),

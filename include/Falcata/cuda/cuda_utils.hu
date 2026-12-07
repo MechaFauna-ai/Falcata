@@ -10,21 +10,16 @@
 
 #ifdef USE_CUDA
 
-#if defined(USE_ROCM)
-#include <Falcata/cuda/cuda_rocm_interop.h>
-#else
 #include <cuda.h>
 #include <cuda_runtime.h>
 #include <Falcata/cuda/cuda_driver_shim.hpp>
-#endif
+
+// CUDA warpSize is not a constexpr, but always 32
+#define WARPSIZE 32
 
 #ifdef USE_NCCL
-#if defined(USE_ROCM)
-#include <rccl/rccl.h>
-#else
 #include <nccl.h>
 #include <Falcata/cuda/nccl_shim.hpp>
-#endif
 #else  // USE_NCCL
 // NCCL has no official distribution for Windows, so single-GPU builds
 // (USE_CUDA=ON, USE_NCCL=OFF) stand in minimal types/functions instead of
@@ -70,13 +65,11 @@ typedef unsigned long long atomic_add_long_t;
 #define CUDASUCCESS_OR_FATAL(ans) { gpuAssert((ans), __FILE__, __LINE__); }
 inline void gpuAssert(cudaError_t code, const char *file, int line, bool abort = true) {
   if (code != cudaSuccess) {
-#if !defined(USE_ROCM)
     // Without the NVIDIA driver the runtime reports "driver version is
     // insufficient", which misleads: name the actual cause and the CPU fallback.
     if (const char* missing_driver = Falcata::CudaDriverShim::MissingDriverMessage()) {
       Falcata::Log::Fatal("[CUDA] %s (%s %s %d)", missing_driver, cudaGetErrorString(code), file, line);
     }
-#endif
     Falcata::Log::Fatal("[CUDA] %s %s %d\n", cudaGetErrorString(code), file, line);
     if (abort) exit(code);
   }

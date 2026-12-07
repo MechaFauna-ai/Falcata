@@ -1102,6 +1102,8 @@ __global__ void __launch_bounds__(kR3ParThreads) SelectiveR3ParallelKernel(const
           cfg.leaf_data_start[rec.left_leaf] = ds;
           cfg.leaf_num_data[rec.left_leaf] = dn;
           cfg.leaf_data_end[rec.left_leaf] = ds + dn;
+          // Collapsed subtree root may hold different permutations across ping-pong buffers: mark unsynced.
+          cfg.leaf_live[rec.left_leaf] = 1;
         }
       }
     }
@@ -1279,7 +1281,10 @@ __global__ void __launch_bounds__(kR3ParThreads) SelectiveR3ParallelKernel(const
       slot_pos += d.num_blocks + 1;
       flat_pos += d.num_blocks;
     }
-    // gaps: every live leaf (post-collapse, pre-new-right) not split at this level
+    // gaps: every live leaf (post-collapse, pre-new-right) not split at this level.
+    // Under gap_copy_once, leaf_live==2 marks a dormant leaf whose window is already identical in both
+    // ping-pong buffers (copied on an earlier level and neither split nor collapsed since), so it is skipped.
+    const bool copy_once = cfg.gap_copy_once != 0;
     const int leaf_chunk = (pre_num_allocated + kThreads - 1) / kThreads;
     const int l_begin = min(tid * leaf_chunk, pre_num_allocated);
     const int l_end = min(l_begin + leaf_chunk, pre_num_allocated);
@@ -1287,7 +1292,9 @@ __global__ void __launch_bounds__(kR3ParThreads) SelectiveR3ParallelKernel(const
     int my_gap_flat = 0;
     for (int l = l_begin; l < l_end; ++l) {
       const data_size_t num = cfg.leaf_num_data[l];
-      if (cfg.leaf_live[l] != 0 && is_split[l] == 0 && num > 0) {
+      const int live = cfg.leaf_live[l];
+      const bool needs_gap = (copy_once ? (live == 1) : (live != 0)) && is_split[l] == 0 && num > 0;
+      if (needs_gap) {
         ++my_gaps;
         my_gap_flat += (num + SPLIT_INDICES_BLOCK_SIZE_DATA_PARTITION - 1) / SPLIT_INDICES_BLOCK_SIZE_DATA_PARTITION;
       }
@@ -1298,7 +1305,11 @@ __global__ void __launch_bounds__(kR3ParThreads) SelectiveR3ParallelKernel(const
     const int gap_flat_blocks = s_flag[3];
     for (int l = l_begin; l < l_end; ++l) {
       const data_size_t num = cfg.leaf_num_data[l];
-      if (cfg.leaf_live[l] != 0 && is_split[l] == 0 && num > 0) {
+      const int live = cfg.leaf_live[l];
+      if (live != 0 && is_split[l] != 0) {
+        // Left child keeps index l and is partitioned into out_buf only: mark unsynced.
+        cfg.leaf_live[l] = 1;
+      } else if ((copy_once ? (live == 1) : (live != 0)) && is_split[l] == 0 && num > 0) {
         CUDAHybridApplyDescriptor g;
         memset(&g, 0, sizeof(CUDAHybridApplyDescriptor));
         g.left_leaf_index = l;
@@ -1309,6 +1320,9 @@ __global__ void __launch_bounds__(kR3ParThreads) SelectiveR3ParallelKernel(const
         dl.apply_descs[num_created + gap_pos] = g;
         ++gap_pos;
         gap_flat_pos += (num + SPLIT_INDICES_BLOCK_SIZE_DATA_PARTITION - 1) / SPLIT_INDICES_BLOCK_SIZE_DATA_PARTITION;
+        if (copy_once) {
+          cfg.leaf_live[l] = 2;
+        }
       }
     }
     __syncthreads();
@@ -1474,7 +1488,7 @@ __global__ void __launch_bounds__(kR3Threads) SelectiveR3PackFinalKernel(const C
     }
   }
   for (int l = tid; l < num_allocated; l += kR3Threads) {
-    pack.leaf_live[l] = cfg.leaf_live[l];
+    pack.leaf_live[l] = cfg.leaf_live[l] != 0 ? 1 : 0;
     pack.leaf_num_data[l] = cfg.leaf_num_data[l];
     pack.leaf_data_start[l] = cfg.leaf_data_start[l];
   }

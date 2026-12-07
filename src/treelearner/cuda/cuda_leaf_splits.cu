@@ -11,7 +11,6 @@
 
 #include "cuda_leaf_splits.hpp"
 #include <Falcata/cuda/cuda_algorithms.hpp>
-#include <Falcata/cuda/cuda_rocm_interop.h>
 #include <Falcata/falcata_plan.h>
 
 #include "cuda_pdl_launch.hpp"
@@ -128,7 +127,6 @@ __global__ void CUDAInitValuesKernel3(const int16_t* cuda_gradients_and_hessians
 // root_sums_warp): lane l sums the chunk's rows l, l + warp size, ..., the rows thread l + 32 w of the block
 // version held. Integer sums do not depend on the order, so every chunk writes the same three partials, through
 // the same expressions, for every chunk index the block version had (empty chunks included). CUDA only.
-#if !defined(__HIP_PLATFORM_AMD__)
 template <bool USE_INDICES>
 __global__ void CUDAInitValuesChunkWarpKernel(const int16_t* cuda_gradients_and_hessians,
   const data_size_t num_data, const data_size_t* cuda_bagging_data_indices, const int num_chunks,
@@ -166,7 +164,6 @@ __global__ void CUDAInitValuesChunkWarpKernel(const int16_t* cuda_gradients_and_
     cuda_sum_of_hessians_hessians[chunk] = ((block_sum_gradient << 32) | block_sum_hessian);
   }
 }
-#endif  // !defined(__HIP_PLATFORM_AMD__)
 
 __global__ void CUDAInitValuesKernel4(
   const double lambda_l1,
@@ -446,13 +443,8 @@ void CUDALeafSplits::LaunchInitValuesKernel(
   const score_t* hess_scale,
   const bool precomputed_chunk_sums) {
   if (!precomputed_chunk_sums) {
-#if !defined(__HIP_PLATFORM_AMD__)
     const bool chunk_warp = FalcataPlan::Get().root_sums_warp;
-#else
-    const bool chunk_warp = false;  // the warp-per-chunk kernel is CUDA only
-#endif
     if (chunk_warp) {
-#if !defined(__HIP_PLATFORM_AMD__)
       // one warp per chunk, eight chunks per 256-thread block
       constexpr int kChunkWarpThreads = 256;
       const int chunk_grid = (num_blocks_init_from_gradients_ * WARPSIZE + kChunkWarpThreads - 1) / kChunkWarpThreads;
@@ -468,7 +460,6 @@ void CUDALeafSplits::LaunchInitValuesKernel(
           cuda_sum_of_hessians_buffer_.RawData(), cuda_sum_of_gradients_hessians_buffer_.RawData(), grad_scale,
           hess_scale);
       }
-#endif
     } else if (cuda_bagging_data_indices == nullptr) {
       CUDAInitValuesKernel3<false><<<num_blocks_init_from_gradients_, NUM_THREADS_PER_BLOCK_LEAF_SPLITS, 0, stream_>>>(
         reinterpret_cast<const int16_t*>(cuda_gradients_), num_used_indices, nullptr, cuda_sum_of_gradients_buffer_.RawData(),

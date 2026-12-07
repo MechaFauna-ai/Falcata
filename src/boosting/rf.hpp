@@ -501,7 +501,8 @@ class RF : public GBDT {
 
   /*! \brief The device memory of the forest slots back once the training's rounds are trained (the booster lives on
    *  for predictions): the trainer goes, unless a slot carries a class's fixedpoint error-feedback residual (a
-   *  continued training needs it); another update() makes the slots again */
+   *  continued training needs it); another update() makes the slots again, and keeps them for the rounds after
+   *  (see TrainOneIterForest) */
   void ReleaseForestSlots() {
     #ifdef USE_CUDA
     if (forest_trainer_ != nullptr && forest_rounds_.empty() &&
@@ -571,7 +572,10 @@ class RF : public GBDT {
                                      new Tree(2, false, false));
       TreeLearner* const learner = round.slots[cur_tree_id] >= 0 ?
         forest_trainer_->learner(round.slots[cur_tree_id]) : tree_learner_.get();
-      if (new_tree->num_leaves() > 1) {
+      if (class_need_train_[cur_tree_id]) {
+        if (new_tree->num_leaves() == 1 && !std::isfinite(new_tree->LeafOutput(0))) {
+          new_tree->SetLeafOutput(0, 0.0);
+        }
         double pred = init_scores_[cur_tree_id];
         auto residual_getter = [pred](const label_t* label, int i) {return static_cast<double>(label[i]) - pred; };
         const size_t offset = static_cast<size_t>(cur_tree_id) * num_data_;
@@ -581,13 +585,19 @@ class RF : public GBDT {
           renew_score = cuda_init_score_.RawData() + offset;
         }
         // the slot's partition still holds this tree's leaves: no slot grows a second tree before its group is used up
-        learner->RenewTreeOutput(new_tree.get(), objective_function_, residual_getter,
-          num_data_, nullptr, round.bag_cnt, renew_score);
+        if (round.bag_cnt > 0 && train_data_->num_features() > 0) {
+          learner->RenewTreeOutput(new_tree.get(), objective_function_, residual_getter,
+            num_data_, nullptr, round.bag_cnt, renew_score);
+        }
         if (std::fabs(init_scores_[cur_tree_id]) > kEpsilon) {
           new_tree->AddBias(init_scores_[cur_tree_id]);
         }
+        CheckTreeOutputsAreFinite(new_tree.get(), iter_, cur_tree_id);
         const int num_averaged = iter_ + num_init_iteration_;
-        if (DeferTrainScore()) {
+        if (new_tree->num_leaves() <= 1) {
+          FlushDeferredTrainTrees();
+          AddTreeToAveragedScores(new_tree.get(), cur_tree_id, num_averaged);
+        } else if (DeferTrainScore()) {
           // as TrainOneIter, without the bag order restore: a slot's next tree starts from a fresh copy of its bag
           deferred_train_trees_.push_back({new_tree.get(), cur_tree_id, num_averaged});
           for (auto& score_updater : valid_score_updater_) {
@@ -613,24 +623,22 @@ class RF : public GBDT {
           }
           MultiplyScore(cur_tree_id, 1.0 / (num_averaged + 1));
         }
-      } else if (models_.size() < static_cast<size_t>(num_tree_per_iteration_)) {
-        // only add default score one-time (as TrainOneIter)
-        double output = 0.0;
-        if (!class_need_train_[cur_tree_id]) {
-          output = objective_function_->BoostFromScore(cur_tree_id);
-        }
-        new_tree->AsConstantTree(output, num_data_);
+      } else {
+        // As TrainOneIter: every round carries the absent/constant class's constant so the forest average does not drift.
+        new_tree->AsConstantTree(objective_function_->BoostFromScore(cur_tree_id), num_data_);
+        CheckTreeOutputsAreFinite(new_tree.get(), iter_, cur_tree_id);
         FlushDeferredTrainTrees();
-        MultiplyScore(cur_tree_id, (iter_ + num_init_iteration_));
-        UpdateScore(new_tree.get(), cur_tree_id);
-        MultiplyScore(cur_tree_id, 1.0 / (iter_ + num_init_iteration_ + 1));
+        AddTreeToAveragedScores(new_tree.get(), cur_tree_id, iter_ + num_init_iteration_);
       }
       models_.push_back(std::move(new_tree));
     }
     InvalidateFlatForest();
     ++iter_;
-    if (iter_ >= config_->num_iterations && forest_rounds_.empty()) {
-      ReleaseForestSlots();  // the planned rounds are trained
+    if (iter_ == config_->num_iterations && forest_rounds_.empty()) {
+      // the planned rounds are trained. Only here, once: an update() loop that runs past num_iterations (the
+      // Booster default is 100) grows one-round groups on the slots it makes for the first of them and keeps them,
+      // instead of making and freeing every class's slot each round (#768)
+      ReleaseForestSlots();
     }
     return true;
   }

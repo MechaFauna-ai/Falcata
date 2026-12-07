@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <vector>
 
@@ -34,6 +35,13 @@ class MulticlassSoftmax: public ObjectiveFunction {
  public:
   explicit MulticlassSoftmax(const Config& config) {
     num_class_ = config.num_class;
+    // In random forest mode (boosting=rf), gradients are computed once at the initial class prior and never updated.
+    // Using the softmax Hessian f * p_k * (1 - p_k) scales each class's leaf Newton steps by 1 / (f * p_k * (1 - p_k)),
+    // making rare-class leaves 100x+ larger than common-class leaves and causing argmax/softmax to overpredict rare
+    // classes (#779). Fit class-k indicator targets y_k with unit Hessian instead so each leaf stores its class share
+    // (smoothed toward init_score -- p_k under fresh boost_from_average=true, 0 otherwise -- when lambda_l2 > 0), and
+    // normalize the forest's averaged class shares at prediction time.
+    class_share_ = config.boosting == std::string("rf");
     // This factor is to rescale the redundant form of K-classification, to the non-redundant form.
     // In the traditional settings of K-classification, there is one redundant class, whose output is set to 0 (like the class 0 in binary classification).
     // This is from the Friedman GBDT paper.
@@ -42,7 +50,12 @@ class MulticlassSoftmax: public ObjectiveFunction {
 
   explicit MulticlassSoftmax(const std::vector<std::string>& strs) {
     num_class_ = -1;
+    class_share_ = false;
     for (auto str : strs) {
+      if (str == std::string("class_share")) {
+        class_share_ = true;
+        continue;
+      }
       auto tokens = Common::Split(str.c_str(), ':');
       if (tokens.size() == 2) {
         if (tokens[0] == std::string("num_class")) {
@@ -100,6 +113,14 @@ class MulticlassSoftmax: public ObjectiveFunction {
     if (num_data_ <= 0 || num_class_ <= 0) {
       return;
     }
+    if (class_share_) {
+      if (weights_ == nullptr) {
+        GetGradientsClassShareImpl<false>(score, gradients, hessians);
+      } else {
+        GetGradientsClassShareImpl<true>(score, gradients, hessians);
+      }
+      return;
+    }
     if (weights_ == nullptr) {
       GetGradientsImpl<false>(score, gradients, hessians);
     } else {
@@ -107,12 +128,60 @@ class MulticlassSoftmax: public ObjectiveFunction {
     }
   }
 
+  bool IsConstantHessian() const override {
+    return class_share_ && weights_ == nullptr;
+  }
+
   void ConvertOutput(const double* input, double* output) const override {
-    Common::Softmax(input, output, num_class_);
+    if (!class_share_) {
+      Common::Softmax(input, output, num_class_);
+      return;
+    }
+    double sum = 0.0;
+    double max_val = 0.0;
+    bool has_nan = false;
+    for (int k = 0; k < num_class_; ++k) {
+      const double v = input[k];
+      if (std::isnan(v)) {
+        has_nan = true;
+      } else {
+        const double c = v > 0.0 ? v : 0.0;
+        output[k] = c;
+        if (c > max_val) {
+          max_val = c;
+        }
+        sum += c;
+      }
+    }
+    if (has_nan) {
+      const double nan_val = std::numeric_limits<double>::quiet_NaN();
+      for (int k = 0; k < num_class_; ++k) {
+        output[k] = nan_val;
+      }
+    } else if (std::isinf(sum) && std::isfinite(max_val) && max_val > 0.0) {
+      // Finite positive values overflowed sum to +inf: rescale by max_val so the row still sums to 1.
+      double scaled_sum = 0.0;
+      for (int k = 0; k < num_class_; ++k) {
+        output[k] /= max_val;
+        scaled_sum += output[k];
+      }
+      for (int k = 0; k < num_class_; ++k) {
+        output[k] /= scaled_sum;
+      }
+    } else if (sum > 0.0) {
+      for (int k = 0; k < num_class_; ++k) {
+        output[k] /= sum;
+      }
+    } else {
+      const double uniform = 1.0 / static_cast<double>(num_class_);
+      for (int k = 0; k < num_class_; ++k) {
+        output[k] = uniform;
+      }
+    }
   }
 
   OutputTransform DescribeOutputTransform() const override {
-    return OutputTransform{OutputTransformKind::kSoftmax, 1.0};
+    return OutputTransform{class_share_ ? OutputTransformKind::kNormalize : OutputTransformKind::kSoftmax, 1.0};
   }
 
   const char* GetName() const override {
@@ -123,6 +192,9 @@ class MulticlassSoftmax: public ObjectiveFunction {
     std::stringstream str_buf;
     str_buf << GetName() << " ";
     str_buf << "num_class:" << num_class_;
+    if (class_share_) {
+      str_buf << " class_share";
+    }
     return str_buf.str();
   }
 
@@ -135,6 +207,10 @@ class MulticlassSoftmax: public ObjectiveFunction {
   bool NeedAccuratePrediction() const override { return false; }
 
   double BoostFromScore(int class_id) const override {
+    if (class_share_) {
+      const double p = class_init_probs_[class_id];
+      return std::isfinite(p) ? p : 0.0;
+    }
     return std::log(std::max<double>(kEpsilon, class_init_probs_[class_id]));
   }
 
@@ -289,17 +365,44 @@ class MulticlassSoftmax: public ObjectiveFunction {
     }
   }
 
+  template <bool USE_WEIGHTS>
+  void GetGradientsClassShareImpl(const double* score, score_t* gradients, score_t* hessians) const {
+    const size_t stride = static_cast<size_t>(num_data_);
+    const int* labels_data = label_int_.data();
+    const int num_threads = std::max(1, OMP_NUM_THREADS());
+    for (int k = 0; k < num_class_; ++k) {
+      const size_t offset = stride * static_cast<size_t>(k);
+      const double* score_k = score + offset;
+      score_t* grad_k = gradients + offset;
+      score_t* hess_k = hessians + offset;
+      #pragma omp parallel for num_threads(num_threads) schedule(static)
+      for (data_size_t i = 0; i < num_data_; ++i) {
+        const double s = score_k[i];
+        const double diff = (labels_data[i] == k) ? (s - 1.0) : s;
+        if constexpr (USE_WEIGHTS) {
+          const double w = static_cast<double>(weights_[i]);
+          grad_k[i] = static_cast<score_t>(diff * w);
+          hess_k[i] = static_cast<score_t>(w);
+        } else {
+          grad_k[i] = static_cast<score_t>(diff);
+          hess_k[i] = static_cast<score_t>(1.0f);
+        }
+      }
+    }
+  }
+
   double factor_;
+  bool class_share_ = false;
   /*! \brief Number of data */
-  data_size_t num_data_;
+  data_size_t num_data_ = 0;
   /*! \brief Number of classes */
-  int num_class_;
+  int num_class_ = 0;
   /*! \brief Pointer of label */
-  const label_t* label_;
+  const label_t* label_ = nullptr;
   /*! \brief Corresponding integers of label_ */
   std::vector<int> label_int_;
   /*! \brief Weights for data */
-  const label_t* weights_;
+  const label_t* weights_ = nullptr;
   std::vector<double> class_init_probs_;
 };
 

@@ -72,7 +72,7 @@ void SerialTreeLearner::Init(const Dataset* train_data, bool is_constant_hessian
   ordered_gradients_.resize(num_data_);
   ordered_hessians_.resize(num_data_);
 
-  if (config_->use_quantized_grad) {
+  if (config_->use_quantized_grad && !IsCUDATreeLearner()) {
     gradient_discretizer_.reset(new GradientDiscretizer(config_->num_grad_quant_bins, config_->num_iterations, config_->seed, is_constant_hessian, config_->stochastic_rounding));
     gradient_discretizer_->Init(num_data_, config_->num_leaves, num_features_, train_data_);
   }
@@ -95,10 +95,14 @@ void SerialTreeLearner::GetShareStates(const Dataset* dataset,
   if (config_->use_quantized_grad && !IsCUDATreeLearner()) {
     Log::Fatal("Quantized training requires the CUDA tree learner in Falcata.");
   }
+  score_t* ordered_int_gh = gradient_discretizer_ != nullptr
+      ? reinterpret_cast<score_t*>(gradient_discretizer_->ordered_int_gradients_and_hessians())
+      : nullptr;
   if (is_first_time) {
     if (config_->use_quantized_grad) {
+      CHECK(ordered_int_gh != nullptr || config_->force_col_wise || config_->force_row_wise);
       share_state_.reset(dataset->GetShareStates<true, 32>(
-        reinterpret_cast<score_t*>(gradient_discretizer_->ordered_int_gradients_and_hessians()), nullptr,
+        ordered_int_gh, nullptr,
         col_sampler_.is_feature_used_bytree(), is_constant_hessian,
         config_->force_col_wise, config_->force_row_wise, config_->num_grad_quant_bins,
         IsCUDATreeLearner()));
@@ -114,7 +118,7 @@ void SerialTreeLearner::GetShareStates(const Dataset* dataset,
     // cannot change is_hist_col_wise during training
     if (config_->use_quantized_grad) {
       share_state_.reset(dataset->GetShareStates<true, 32>(
-          reinterpret_cast<score_t*>(gradient_discretizer_->ordered_int_gradients_and_hessians()), nullptr,
+          ordered_int_gh, nullptr,
           col_sampler_.is_feature_used_bytree(), is_constant_hessian,
           share_state_->is_col_wise, !share_state_->is_col_wise, config_->num_grad_quant_bins,
           IsCUDATreeLearner()));

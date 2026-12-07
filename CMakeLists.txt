@@ -2,7 +2,6 @@ cmake_minimum_required(VERSION 3.28)
 
 option(USE_MPI "Enable MPI-based distributed learning" OFF)
 option(USE_OPENMP "Enable OpenMP" ON)
-option(USE_GPU "Enable GPU-accelerated training" OFF)
 option(USE_SWIG "Enable SWIG to generate Java API" OFF)
 option(USE_TIMETAG "Set to ON to output time costs" OFF)
 option(USE_CUDA "Enable CUDA-accelerated training " OFF)
@@ -18,7 +17,6 @@ if(WIN32)
 else()
     option(USE_NCCL "Enable NCCL for multi-GPU CUDA training (requires USE_CUDA)" ON)
 endif()
-option(USE_ROCM "Enable ROCm-accelerated training " OFF)
 option(USE_DEBUG "Set to ON for Debug mode" OFF)
 option(USE_SANITIZER "Use sanitizer flags" OFF)
 # Applies to GNU/Clang and nvcc. Never applied to the R-package build: CRAN
@@ -39,7 +37,6 @@ option(BUILD_STATIC_LIB "Build static library" OFF)
 option(INSTALL_HEADERS "Install headers to CMAKE_INSTALL_PREFIX (e.g. '/usr/local/include')" ON)
 option(__BUILD_FOR_PYTHON "Set to ON if building lib_falcata for use with the Python-package" OFF)
 option(__BUILD_FOR_R "Set to ON if building lib_falcata for use with the R-package" OFF)
-option(__INTEGRATE_OPENCL "Set to ON if building Falcata with the OpenCL ICD Loader and its dependencies included" OFF)
 # The Python- and R-package builds configure a fresh temporary directory each time,
 # so a cache would never be hit there.
 if(__BUILD_FOR_PYTHON OR __BUILD_FOR_R)
@@ -114,12 +111,6 @@ if(USE_SANITIZER)
   endif()
   include(cmake/Sanitizer.cmake)
   enable_sanitizers("${ENABLED_SANITIZERS}")
-endif()
-
-if(__INTEGRATE_OPENCL)
-  set(__INTEGRATE_OPENCL ON CACHE BOOL "" FORCE)
-  set(USE_GPU OFF CACHE BOOL "" FORCE)
-  message(STATUS "Building library with integrated OpenCL components")
 endif()
 
 if(__BUILD_FOR_PYTHON OR __BUILD_FOR_R OR USE_SWIG)
@@ -258,11 +249,6 @@ if(USE_CUDA)
     set(USE_OPENMP ON CACHE BOOL "CUDA requires OpenMP" FORCE)
 endif()
 
-if(USE_ROCM)
-    enable_language(HIP)
-    set(USE_OPENMP ON CACHE BOOL "ROCm requires OpenMP" FORCE)
-endif()
-
 if(USE_OPENMP)
     if(APPLE)
         find_package(OpenMP)
@@ -285,33 +271,6 @@ if(USE_OPENMP)
         find_package(OpenMP REQUIRED)
     endif()
     set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} ${OpenMP_CXX_FLAGS}")
-endif()
-
-if(USE_GPU)
-    set(BOOST_COMPUTE_HEADER_DIR ${PROJECT_SOURCE_DIR}/external_libs/compute/include)
-    include_directories(${BOOST_COMPUTE_HEADER_DIR})
-    find_package(OpenCL REQUIRED)
-    include_directories(${OpenCL_INCLUDE_DIRS})
-    message(STATUS "OpenCL include directory: " ${OpenCL_INCLUDE_DIRS})
-    if(WIN32)
-        set(Boost_USE_STATIC_LIBS ON)
-    endif()
-    find_package(Boost 1.56.0 COMPONENTS filesystem system REQUIRED)
-    if(WIN32)
-        # disable autolinking in boost
-        add_definitions(-DBOOST_ALL_NO_LIB)
-    endif()
-    include_directories(${Boost_INCLUDE_DIRS})
-    add_definitions(-DUSE_GPU)
-endif()
-
-if(__INTEGRATE_OPENCL)
-    if(APPLE)
-        message(FATAL_ERROR "Integrated OpenCL build is not available on macOS")
-    else()
-        include(cmake/IntegratedOpenCL.cmake)
-        add_definitions(-DUSE_GPU)
-    endif()
 endif()
 
 if(USE_CUDA)
@@ -593,37 +552,6 @@ if(USE_CUDA)
     endif()
 endif()
 
-if(USE_ROCM)
-    find_package(HIP)
-    include_directories(${HIP_INCLUDE_DIRS})
-    set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -D__HIP_PLATFORM_AMD__")
-    set(CMAKE_HIP_FLAGS "${CMAKE_HIP_FLAGS} ${OpenMP_CXX_FLAGS} -fPIC -Wall")
-
-    # avoid warning: unused variable 'mask' due to __shfl_down_sync work-around
-    set(DISABLED_WARNINGS "${DISABLED_WARNINGS} -Wno-unused-variable")
-    # avoid warning: 'hipHostAlloc' is deprecated: use hipHostMalloc instead
-    set(DISABLED_WARNINGS "${DISABLED_WARNINGS} -Wno-deprecated-declarations")
-    # avoid many warnings about missing overrides
-    set(DISABLED_WARNINGS "${DISABLED_WARNINGS} -Wno-inconsistent-missing-override")
-    # avoid warning: shift count >= width of type in feature_histogram.hpp
-    set(DISABLED_WARNINGS "${DISABLED_WARNINGS} -Wno-shift-count-overflow")
-
-    set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} ${DISABLED_WARNINGS}")
-    set(CMAKE_HIP_FLAGS "${CMAKE_HIP_FLAGS} ${DISABLED_WARNINGS}")
-
-    if(USE_DEBUG)
-      set(CMAKE_HIP_FLAGS "${CMAKE_HIP_FLAGS} -g -O0")
-    else()
-      set(CMAKE_HIP_FLAGS "${CMAKE_HIP_FLAGS} -O3")
-    endif()
-    message(STATUS "CMAKE_HIP_FLAGS: ${CMAKE_HIP_FLAGS}")
-
-    # Building for ROCm almost always means USE_CUDA.
-    # Exceptions to this will be guarded by USE_ROCM.
-    add_definitions(-DUSE_CUDA)
-    add_definitions(-DUSE_ROCM)
-endif()
-
 include(CheckCXXSourceCompiles)
 check_cxx_source_compiles("
 #include <xmmintrin.h>
@@ -858,7 +786,6 @@ set(
       src/treelearner/feature_histogram.cpp
       src/treelearner/feature_histogram_numerical.cpp
       src/treelearner/feature_parallel_tree_learner.cpp
-      src/treelearner/gpu_tree_learner.cpp
       src/treelearner/gradient_discretizer.cpp
       src/treelearner/linear_leaf_solver.cpp
       src/treelearner/linear_tree_learner.cpp
@@ -949,10 +876,10 @@ if(USE_NCCL)
   list(APPEND FLC_CUDA_SOURCES src/boosting/cuda/nccl_gbdt.cpp src/cuda/nccl_shim.cpp)
 endif()
 
-if(USE_CUDA OR USE_ROCM)
-  # Schedule the longest CUDA/HIP device TUs before CXX sources so Ninja starts
+if(USE_CUDA)
+  # Schedule the longest CUDA device TUs before CXX sources so Ninja starts
   # them at t=0 alongside cmake_pch.hxx.gch instead of stranding them behind the
-  # PCH-unblocked .cpp wave, while keeping lighter CUDA/HIP sources after
+  # PCH-unblocked .cpp wave, while keeping lighter CUDA sources after
   # FLC_SOURCES so long CPU TUs (bin.cpp, feature_histogram.cpp) also start early.
   string(
     CONCAT _flc_cuda_heavy_re
@@ -973,17 +900,6 @@ if(USE_CUDA OR USE_ROCM)
   endforeach()
   list(PREPEND FLC_SOURCES ${_flc_cuda_heavy_cu})
   list(APPEND FLC_SOURCES ${_flc_cuda_rest})
-endif()
-
-if(USE_ROCM)
-  set(CU_FILES "")
-  foreach(file IN LISTS FLC_CUDA_SOURCES)
-      string(REGEX MATCH "\\.cu$" is_cu_file "${file}")
-      if(is_cu_file)
-          list(APPEND CU_FILES "${file}")
-      endif()
-  endforeach()
-  set_source_files_properties(${CU_FILES} PROPERTIES LANGUAGE HIP)
 endif()
 
 add_library(falcata_objs OBJECT ${FLC_SOURCES})
@@ -1111,10 +1027,6 @@ if(USE_OPENMP)
   endif()
 endif()
 
-if(USE_GPU)
-  target_link_libraries(falcata_objs PUBLIC ${OpenCL_LIBRARY} ${Boost_LIBRARIES})
-endif()
-
 if(USE_CUDA)
   # The CUDA driver library (libcuda.so.1) is deliberately NOT linked: it
   # ships with the NVIDIA driver rather than the toolkit, so a wheel linked to
@@ -1123,20 +1035,6 @@ if(USE_CUDA)
   # src/cuda/nccl_shim.cpp), which is why the build needs neither a driver nor
   # the toolkit's link-time stub.
   target_link_libraries(falcata_objs PUBLIC ${CMAKE_DL_LIBS})
-endif()
-
-if(USE_ROCM)
-  find_package(rccl)
-  target_link_libraries(falcata_objs PUBLIC ${RCCL_LIBRARY})
-endif()
-
-if(__INTEGRATE_OPENCL)
-  # targets OpenCL and Boost are added in IntegratedOpenCL.cmake
-  add_dependencies(falcata_objs OpenCL Boost)
-  # variables INTEGRATED_OPENCL_* are set in IntegratedOpenCL.cmake
-  target_include_directories(falcata_objs PRIVATE ${INTEGRATED_OPENCL_INCLUDES})
-  target_compile_definitions(falcata_objs PRIVATE ${INTEGRATED_OPENCL_DEFINITIONS})
-  target_link_libraries(falcata_objs PUBLIC ${INTEGRATED_OPENCL_LIBRARIES} ${CMAKE_DL_LIBS})
 endif()
 
 if(USE_CUDA)
@@ -1175,10 +1073,6 @@ if(USE_CUDA)
         CUDA_ARCHITECTURES "${CUDA_ARCHS}"
     )
   endif()
-endif()
-
-if(USE_ROCM)
-  target_link_libraries(falcata_objs PUBLIC hip::host)
 endif()
 
 if(WIN32)
@@ -1309,6 +1203,7 @@ if(BUILD_CPP_TEST)
       tests/cpp_tests/test_c_api_error.cpp
       tests/cpp_tests/test_chunked_array.cpp
       tests/cpp_tests/test_cli_custom_objective.cpp
+      tests/cpp_tests/test_cli_rf_multiclass_continuation.cpp
       tests/cpp_tests/test_cli_refit_feature_count.cpp
       tests/cpp_tests/test_cli_valid_header_order.cpp
       tests/cpp_tests/test_colwise_iterators.cpp
@@ -1354,7 +1249,6 @@ if(BUILD_CPP_TEST)
       tests/cpp_tests/test_nccl_row_split.cpp
       tests/cpp_tests/test_ndcg_reinitialization.cpp
       tests/cpp_tests/test_nonquant_hist_cost.cpp
-      tests/cpp_tests/test_opencl_host_buffers.cpp
       tests/cpp_tests/test_partition_leaf_predictions.cpp
       tests/cpp_tests/test_predict_batch_leaf_index.cpp
       tests/cpp_tests/test_predict_colmajor_arrow_batch.cpp

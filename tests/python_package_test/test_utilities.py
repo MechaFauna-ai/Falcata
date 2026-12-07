@@ -113,11 +113,6 @@ WARNING | More than one metric available, picking one to plot.
 """.strip()
 
     gpu_lines = [
-        "INFO | [Falcata] [Info] This is the GPU trainer",
-        "INFO | [Falcata] [Info] Using GPU Device:",
-        "INFO | [Falcata] [Info] Compiling OpenCL Kernel with 16 bins...",
-        "INFO | [Falcata] [Info] GPU programs have been built",
-        "INFO | [Falcata] [Warning] GPU acceleration is disabled because no non-trivial dense features can be found",
         "INFO | [Falcata] [Warning] Using sparse features with CUDA is currently not supported.",
         "INFO | [Falcata] [Warning] CUDA currently requires double precision calculations.",
         "INFO | [Falcata] [Info] Falcata using CUDA trainer with DP float!!",

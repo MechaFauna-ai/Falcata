@@ -8,7 +8,6 @@
 #ifdef USE_CUDA
 
 #include <Falcata/config.h>
-#include <Falcata/cuda/cuda_rocm_interop.h>
 
 #include <algorithm>
 #include <atomic>
@@ -704,27 +703,20 @@ void LaunchCopyToMappedHost(void* dst_device, const void* src, size_t size_in_by
 }
 
 void* MappedHostDevicePointer(void* host_ptr) {
-#ifndef USE_ROCM
   void* device_ptr = nullptr;
   if (host_ptr == nullptr || cudaHostGetDevicePointer(&device_ptr, host_ptr, 0) != cudaSuccess) {
     cudaGetLastError();  // not mapped: the caller keeps the cudaMemcpy readback
     return nullptr;
   }
   return device_ptr;
-#else
-  (void)host_ptr;
-  return nullptr;
-#endif
 }
 
 void AllocatePinnedMappedHost(void** host_ptr, size_t size_in_bytes, const char* file, const int line) {
-#ifndef USE_ROCM
   // portable: pinned and mapped for every device context (multi-GPU ranks), not only the allocating one
   if (cudaHostAlloc(host_ptr, size_in_bytes, cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess) {
     return;
   }
   cudaGetLastError();  // the device cannot map host memory: a plain pinned buffer (MappedHostDevicePointer fails)
-#endif
   CUDASUCCESS_OR_FATAL_OUTER(cudaHostAlloc(host_ptr, size_in_bytes, cudaHostAllocDefault));
 }
 

@@ -12,7 +12,6 @@
 
 #include <Falcata/cuda/cuda_algorithms.hpp>
 #include <Falcata/falcata_plan.h>
-#include <Falcata/cuda/cuda_rocm_interop.h>
 
 #include <algorithm>
 #include <vector>
@@ -528,7 +527,7 @@ void CUDASingleGPUTreeLearner::LaunchCalcLeafValuesGivenGradStat(CUDATree* cuda_
 //
 // Entry e of a leaf with nf features (m = nf + 1 columns, the last the constant 1): e < m is Xtg[e], e >= m is XtHX
 // upper-triangle element e - m. Each term is rounded as the CPU rounds it: x1 * g and (x1 * h) * x2 in double (the
-// first products of two floats are exact), no FMA contraction. On sm_80+ non-ROCm GPUs, eligible wide leaves dispatch
+// first products of two floats are exact), no FMA contraction. On sm_80+ GPUs, eligible wide leaves dispatch
 // to 53-bit Ozaki II INT8 Tensor Cores (cuda_linear_gram_ozaki2.cu) with automatic fallback here on non-finite rows,
 // wide intra-column exponent spans, or workspace OOM.
 #define LINEAR_GRAM_CHUNK 2048
@@ -1002,8 +1001,8 @@ void CUDASingleGPUTreeLearner::LaunchLinearAddScoreKernel(
 
 #endif  // USE_CUDA
 
-// Still CUDA-only: CMakeLists.txt compiles this file only for USE_CUDA/USE_ROCM builds
-// (both define USE_CUDA), so the NCCL code below is never built without it.
+// Still CUDA-only: CMakeLists.txt compiles this file only for USE_CUDA builds,
+// so the NCCL code below is never built without it.
 namespace Falcata {
 
 // ---- NCCL compacted histogram reduce -------------------------------------

@@ -199,7 +199,6 @@ GetGradientsKernel_MulticlassSoftmaxRegisters(
 constexpr bool kSoftmaxLeanScoreIsFloat = std::is_same<score_t, float>::value;
 constexpr int kSoftmaxLeanBlockSize = 256;
 
-#if !defined(__HIP_PLATFORM_AMD__)
 constexpr int kSoftmaxLeanRowsPerThread = GET_GRADIENTS_BLOCK_SIZE_MULTICLASS / kSoftmaxLeanBlockSize;  // 4
 constexpr int kSoftmaxLeanNumWarps = kSoftmaxLeanBlockSize / WARPSIZE;  // 8
 static_assert(kSoftmaxLeanBlockSize * kSoftmaxLeanRowsPerThread == GET_GRADIENTS_BLOCK_SIZE_MULTICLASS,
@@ -342,7 +341,6 @@ __device__ __forceinline__ void ReduceChunkGradHessMinMaxFromOutputs(
     }
   }
 }
-#endif  // !defined(__HIP_PLATFORM_AMD__)
 
 // Integer round-to-nearest double -> float in float's normal range (relative error <= 2^-24); avoids the 1/64-rate
 // FP64 pipe's F2F.F32.F64 instruction.
@@ -618,11 +616,7 @@ GetGradientsKernel_MulticlassSoftmaxRegistersLean(
   score_t* out_block_minmax = nullptr, const int num_blocks = 0) {
   PdlLaunchDependents();  // cuda_plan key pdl_level_chain: the next kernel (index fill, bagging count) may get resident
   const size_t stride = static_cast<size_t>(num_data);
-#if !defined(__HIP_PLATFORM_AMD__)
   constexpr int kRows = FUSE_MINMAX ? kSoftmaxLeanRowsPerThread : 1;
-#else
-  constexpr int kRows = 1;
-#endif
   const int chunk = static_cast<int>(blockIdx.x);
   const data_size_t chunk_start =
     FUSE_MINMAX ? (static_cast<data_size_t>(chunk) * GET_GRADIENTS_BLOCK_SIZE_MULTICLASS)
@@ -857,13 +851,11 @@ GetGradientsKernel_MulticlassSoftmaxRegistersLean(
         }
       }
     }
-#if !defined(__HIP_PLATFORM_AMD__)
     const uint32_t lane = threadIdx.x % WARPSIZE;
     const uint32_t warp_id = threadIdx.x / WARPSIZE;
     ReduceChunkGradHessMinMaxFromOutputs(
       cuda_out_gradients, cuda_out_hessians, num_class, stride,
       chunk_start, chunk_rem, full_chunk, chunk, num_blocks, lane, warp_id, out_block_minmax);
-#endif
   }
 }
 
@@ -913,11 +905,7 @@ __global__ void __launch_bounds__(kSoftmaxLeanBlockSize) GetGradientsKernel_Mult
   score_t* out_block_minmax = nullptr, const int num_blocks = 0) {
   PdlLaunchDependents();
   const size_t stride = static_cast<size_t>(num_data);
-#if !defined(__HIP_PLATFORM_AMD__)
   constexpr int kRows = FUSE_MINMAX ? kSoftmaxLeanRowsPerThread : 1;
-#else
-  constexpr int kRows = 1;
-#endif
   const int chunk = static_cast<int>(blockIdx.x);
   const data_size_t chunk_start =
     FUSE_MINMAX ? (static_cast<data_size_t>(chunk) * GET_GRADIENTS_BLOCK_SIZE_MULTICLASS)
@@ -1149,13 +1137,11 @@ __global__ void __launch_bounds__(kSoftmaxLeanBlockSize) GetGradientsKernel_Mult
         }
       }
     }
-#if !defined(__HIP_PLATFORM_AMD__)
     const uint32_t lane = threadIdx.x % WARPSIZE;
     const uint32_t warp_id = threadIdx.x / WARPSIZE;
     ReduceChunkGradHessMinMaxFromOutputs(
       cuda_out_gradients, cuda_out_hessians, num_class, stride,
       chunk_start, chunk_rem, full_chunk, chunk, num_blocks, lane, warp_id, out_block_minmax);
-#endif
   }
 }
 
@@ -1170,7 +1156,6 @@ static bool LaunchMulticlassSoftmaxRegisters(const double* scores, const label_t
   if constexpr (kSoftmaxLeanScoreIsFloat) {
     if (lean) {
       if constexpr (FUSE_MINMAX) {
-#if !defined(__HIP_PLATFORM_AMD__)
         // FUSE_MINMAX lean: 256 threads * 4 rows/thread = 1024-row chunks matching CUDAPrecomputedGradMinMax::kBlockSize
         const int minmax_blocks = CUDABlockCount(num_data, GET_GRADIENTS_BLOCK_SIZE_MULTICLASS);
         GetGradientsKernel_MulticlassSoftmaxRegistersLean<USE_WEIGHT, MAX_CLASS, true>
@@ -1178,10 +1163,6 @@ static bool LaunchMulticlassSoftmaxRegisters(const double* scores, const label_t
             scores, labels, weights, factor, num_class, num_data, gradients, hessians,
             out_block_minmax, minmax_blocks);
         return true;
-#else
-        // HIP caller disables fuse_minmax when lean is true; never silently fall through to non-lean.
-        return false;
-#endif
       } else {
         const int lean_blocks = CUDABlockCount(num_data, kSoftmaxLeanBlockSize);
         GetGradientsKernel_MulticlassSoftmaxRegistersLean<USE_WEIGHT, MAX_CLASS, false>
@@ -1199,8 +1180,46 @@ static bool LaunchMulticlassSoftmaxRegisters(const double* scores, const label_t
   return true;
 }
 
+template <bool USE_WEIGHT>
+__global__ void GetGradientsKernel_MulticlassClassShare(
+  const double* cuda_scores, const label_t* cuda_labels, const label_t* cuda_weights,
+  const int num_class, const data_size_t num_data,
+  score_t* cuda_out_gradients, score_t* cuda_out_hessians) {
+  PdlLaunchDependents();
+  const data_size_t data_index = static_cast<data_size_t>(threadIdx.x + blockIdx.x * blockDim.x);
+  if (data_index < num_data) {
+    const size_t stride = static_cast<size_t>(num_data);
+    const int label = static_cast<int>(cuda_labels[data_index]);
+    const double weight = USE_WEIGHT ? static_cast<double>(cuda_weights[data_index]) : 1.0;
+    for (int k = 0; k < num_class; ++k) {
+      const size_t idx = stride * static_cast<size_t>(k) + static_cast<size_t>(data_index);
+      const double s = cuda_scores[idx];
+      const double diff = (label == k) ? (s - 1.0) : s;
+      if constexpr (USE_WEIGHT) {
+        cuda_out_gradients[idx] = static_cast<score_t>(diff * weight);
+        cuda_out_hessians[idx] = static_cast<score_t>(weight);
+      } else {
+        (void)weight;
+        cuda_out_gradients[idx] = static_cast<score_t>(diff);
+        cuda_out_hessians[idx] = static_cast<score_t>(1.0f);
+      }
+    }
+  }
+}
+
 void CUDAMulticlassSoftmax::LaunchGetGradientsKernel(const double* scores, score_t* gradients, score_t* hessians) const {
   if (num_data_ <= 0 || num_class_ <= 0) {
+    return;
+  }
+  if (class_share_) {
+    const int num_blocks = CUDABlockCount(num_data_, GET_GRADIENTS_BLOCK_SIZE_MULTICLASS);
+    if (cuda_weights_ == nullptr) {
+      GetGradientsKernel_MulticlassClassShare<false><<<num_blocks, GET_GRADIENTS_BLOCK_SIZE_MULTICLASS>>>(
+        scores, cuda_labels_, cuda_weights_, num_class_, num_data_, gradients, hessians);
+    } else {
+      GetGradientsKernel_MulticlassClassShare<true><<<num_blocks, GET_GRADIENTS_BLOCK_SIZE_MULTICLASS>>>(
+        scores, cuda_labels_, cuda_weights_, num_class_, num_data_, gradients, hessians);
+    }
     return;
   }
   const FalcataPlan& plan = FalcataPlan::Get();
@@ -1210,11 +1229,7 @@ void CUDAMulticlassSoftmax::LaunchGetGradientsKernel(const double* scores, score
     // stays spill-free across 8 / 16 / 32; wider counts up to kMaxSoftmaxWideLeanClasses use the zero-scratch wide
     // lean kernel when softmax_fp64_lean is on, and larger counts take the 2-pass scratch kernel.
     const bool lean = kSoftmaxLeanScoreIsFloat && plan.softmax_fp64_lean;
-#if !defined(__HIP_PLATFORM_AMD__)
     const bool fuse_minmax = plan.grad_minmax_fuse && plan.quant_training && num_class_ <= 32;
-#else
-    const bool fuse_minmax = plan.grad_minmax_fuse && plan.quant_training && num_class_ <= 32 && !lean;
-#endif
     bool launched = false;
     if (fuse_minmax) {
       const int minmax_blocks = CUDABlockCount(num_data_, GET_GRADIENTS_BLOCK_SIZE_MULTICLASS);
@@ -1253,7 +1268,6 @@ void CUDAMulticlassSoftmax::LaunchGetGradientsKernel(const double* scores, score
   }
   if constexpr (kSoftmaxLeanScoreIsFloat) {
     if (plan.softmax_fp64_lean && num_class_ <= kMaxSoftmaxWideLeanClasses) {
-#if !defined(__HIP_PLATFORM_AMD__)
       const bool fuse_minmax = plan.grad_minmax_fuse && plan.quant_training;
       if (fuse_minmax) {
         const int minmax_blocks = CUDABlockCount(num_data_, GET_GRADIENTS_BLOCK_SIZE_MULTICLASS);
@@ -1271,7 +1285,6 @@ void CUDAMulticlassSoftmax::LaunchGetGradientsKernel(const double* scores, score
         }
         return;
       }
-#endif
       const int lean_blocks = CUDABlockCount(num_data_, kSoftmaxLeanBlockSize);
       if (cuda_weights_ == nullptr) {
         GetGradientsKernel_MulticlassSoftmaxWideLean<false, false><<<lean_blocks, kSoftmaxLeanBlockSize>>>(
@@ -1374,9 +1387,67 @@ __global__ void ConvertOutputCUDAKernel_MulticlassSoftmax(
   }
 }
 
+__global__ void ConvertOutputCUDAKernel_MulticlassNormalize(
+  const int num_class, const data_size_t num_data, const double* input, double* output) {
+  const data_size_t data_index = static_cast<data_size_t>(threadIdx.x + blockIdx.x * blockDim.x);
+  if (data_index < num_data) {
+    const size_t stride = static_cast<size_t>(num_data);
+    double sum = 0.0;
+    double max_val = 0.0;
+    bool has_nan = false;
+    for (int k = 0; k < num_class; ++k) {
+      const size_t idx = stride * static_cast<size_t>(k) + static_cast<size_t>(data_index);
+      const double v = input[idx];
+      if (isnan(v)) {
+        has_nan = true;
+      } else {
+        const double c = v > 0.0 ? v : 0.0;
+        output[idx] = c;
+        if (c > max_val) {
+          max_val = c;
+        }
+        sum += c;
+      }
+    }
+    if (has_nan) {
+      const double nan_val = static_cast<double>(NAN);
+      for (int k = 0; k < num_class; ++k) {
+        output[stride * static_cast<size_t>(k) + static_cast<size_t>(data_index)] = nan_val;
+      }
+    } else if (isinf(sum) && isfinite(max_val) && max_val > 0.0) {
+      double scaled_sum = 0.0;
+      for (int k = 0; k < num_class; ++k) {
+        const size_t idx = stride * static_cast<size_t>(k) + static_cast<size_t>(data_index);
+        output[idx] /= max_val;
+        scaled_sum += output[idx];
+      }
+      for (int k = 0; k < num_class; ++k) {
+        const size_t idx = stride * static_cast<size_t>(k) + static_cast<size_t>(data_index);
+        output[idx] /= scaled_sum;
+      }
+    } else if (sum > 0.0) {
+      for (int k = 0; k < num_class; ++k) {
+        const size_t idx = stride * static_cast<size_t>(k) + static_cast<size_t>(data_index);
+        output[idx] /= sum;
+      }
+    } else {
+      const double uniform = 1.0 / static_cast<double>(num_class);
+      for (int k = 0; k < num_class; ++k) {
+        output[stride * static_cast<size_t>(k) + static_cast<size_t>(data_index)] = uniform;
+      }
+    }
+  }
+}
+
 const double* CUDAMulticlassSoftmax::LaunchConvertOutputCUDAKernel(
   const data_size_t num_data, const double* input, double* output) const {
   if (num_data <= 0 || num_class_ <= 0) {
+    return output;
+  }
+  if (class_share_) {
+    const int num_blocks = CUDABlockCount(num_data, GET_GRADIENTS_BLOCK_SIZE_MULTICLASS);
+    ConvertOutputCUDAKernel_MulticlassNormalize<<<num_blocks, GET_GRADIENTS_BLOCK_SIZE_MULTICLASS>>>(
+      num_class_, num_data, input, output);
     return output;
   }
   if (FalcataPlan::Get().softmax_registers) {

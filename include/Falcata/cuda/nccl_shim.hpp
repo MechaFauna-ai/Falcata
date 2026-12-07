@@ -5,7 +5,7 @@
 #ifndef FALCATA_CUDA_NCCL_SHIM_HPP_
 #define FALCATA_CUDA_NCCL_SHIM_HPP_
 
-#if defined(USE_NCCL) && !defined(USE_ROCM)
+#if defined(USE_NCCL)
 
 // NCCL is loaded at runtime, never linked: types come from the vendored
 // header (external_libs/nccl), the six entry points below resolve via dlopen
@@ -46,6 +46,6 @@ const char* GetErrorString(ncclResult_t result);
 #define ncclGetErrorString Falcata::NcclShim::GetErrorString
 #endif  // FALCATA_NCCL_SHIM_IMPL
 
-#endif  // defined(USE_NCCL) && !defined(USE_ROCM)
+#endif  // defined(USE_NCCL)
 
 #endif  // FALCATA_CUDA_NCCL_SHIM_HPP_

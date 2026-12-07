@@ -18,6 +18,7 @@
 #include <vector>
 
 #include <Falcata/cuda/cuda_column_data.hpp>
+#include <Falcata/cuda/cuda_row_data.hpp>
 #include <Falcata/cuda/cuda_split_info.hpp>
 #include <Falcata/cuda/cuda_tree.hpp>
 
@@ -29,6 +30,24 @@
 #define AGGREGATE_BLOCK_SIZE_DATA_PARTITION (1024)
 
 namespace Falcata {
+
+/*! \brief Compact 16-byte internal tree node for sequential dense-row score evaluation
+ *  (cuda_plan key seq_eval_score): fits 1023 nodes (~16 KB) + 1024 leaf values (8 KB)
+ *  in 24 KB of shared memory so each thread loads its dense row coalesced once into registers
+ *  and walks root -> leaf with zero global memory traffic. */
+struct alignas(16) CUDASeqEvalNode {
+  int16_t left_child;     // >= 0: internal node, < 0: ~leaf_index
+  int16_t right_child;    // >= 0: internal node, < 0: ~leaf_index
+  uint8_t col;            // column index in [0, row_stride)
+  uint8_t min_bin;
+  uint8_t max_bin;
+  uint8_t flags;          // bit 0: has_missing, bit 1: default_left
+  uint16_t threshold;
+  uint16_t missing_bin;
+  uint16_t most_freq_bin;
+  int16_t delta;          // static_cast<int16_t>(offset - min_bin)
+};
+static_assert(sizeof(CUDASeqEvalNode) == 16, "CUDASeqEvalNode must be 16 bytes");
 
 /*! \brief Host-side per-split input for the batched (per-level) apply phase of the
  *  hybrid growth: everything the per-split Split() call receives, with the children's
@@ -193,6 +212,10 @@ class CUDADataPartition: public NCCLInfo {
    *  nullptr to disable partition-ordered gh packing for this tree. Lazily allocates the ping-pong gh buffers with
    *  TryResizeDiscard (gracefully falling back to raw gh gathers on VRAM OOM), releases them when disabled,
    *  canonicalizes their parity at tree start, and returns whether packing is active. */
+  /*! \brief Whether partition_pack_gh is active for this tree without having seeded the ping-pong gh buffers yet
+   *  (i.e. next apply runs GH_MODE=1, writing only out_leaf_gh, so gap_copy_once must not skip gap copies). */
+  bool quant_gh_unseeded() const { return cuda_raw_quant_gh_ != nullptr && !leaf_gh_valid_; }
+
   bool SetQuantizedGradHess(const int32_t* raw_quant_gh) {
     cuda_raw_quant_gh_ = raw_quant_gh;
     leaf_gh_valid_ = false;
@@ -365,7 +388,8 @@ class CUDADataPartition: public NCCLInfo {
    *  writes only the map; the windows are not partitioned (no gap copy, no buffer swap) until EnsureLevelPartitioned;
    *  the main index array keeps every row of the tree, the split leaves' rows in their parents' ranges */
   void SplitLevelBatched(const std::vector<CUDAHybridApplySplitInput>& splits,
-                         const bool write_leaf_map = false, const bool map_only = false);
+                         const bool write_leaf_map = false, const bool map_only = false,
+                         const bool skip_gh_scatter = false);
 
   /*! \brief cuda_plan key final_map_only: complete a map-only level's index partition (no-op if none is pending);
    *  every reader of leaf index windows after a batched level calls it first */
@@ -395,6 +419,14 @@ class CUDADataPartition: public NCCLInfo {
                          int num_leaves);
 
   void UpdateTrainScore(const Tree* tree, double* cuda_scores);
+
+  /*! \brief cuda_plan key seq_eval_score: update training scores directly by evaluating \p tree
+   *  sequentially over the dense 8-bit single-partition row matrix without reading cuda_data_index_to_leaf_index_.
+   *  Returns false if \p tree cannot be encoded (caller must fall back to MaterializeHybridLeafMap + UpdateTrainScore). */
+  bool UpdateTrainScoreSeqEval(const Tree* tree, const CUDARowData* row_data,
+                               const CUDAColumnData* column_data, double* cuda_scores);
+
+  void ReleaseSeqEvalStaging();
 
   /*! \brief The bag's rows back in bag order in the index array (the next bagged tree starts from that order) */
   void RestoreBagOrder();
@@ -536,9 +568,7 @@ class CUDADataPartition: public NCCLInfo {
   }
 
   static size_t HybridBitWordUnits(const data_size_t total_slots) {
-    // warp size 32 is the smallest any supported target uses, so it yields the
-    // largest word count -- a safe upper bound on wave64 (ROCm) too, where the
-    // kernel writes half as many words per block.
+    // warp size is 32 on every supported target.
     const size_t warps_per_block =
       static_cast<size_t>(SPLIT_INDICES_BLOCK_SIZE_DATA_PARTITION) / 32;
     return static_cast<size_t>(total_slots) * warps_per_block * 2;
@@ -785,6 +815,14 @@ class CUDADataPartition: public NCCLInfo {
   CUDAVector<int> cuda_data_index_to_leaf_index_;
   /*! \brief staging for MaterializeHybridLeafMapSubset's leaf list */
   CUDAVector<int> cuda_materialize_leaf_list_;
+  /*! \brief cuda_plan key seq_eval_score: 4-slot pinned host staging ring + device node buffer */
+  static constexpr int kSeqEvalStagingSlots = 4;
+  CUDASeqEvalNode* seq_eval_host_slots_[kSeqEvalStagingSlots] = {nullptr, nullptr, nullptr, nullptr};
+  size_t seq_eval_host_caps_[kSeqEvalStagingSlots] = {0, 0, 0, 0};
+  cudaEvent_t seq_eval_events_[kSeqEvalStagingSlots] = {nullptr, nullptr, nullptr, nullptr};
+  bool seq_eval_event_pending_[kSeqEvalStagingSlots] = {false, false, false, false};
+  int seq_eval_next_slot_ = 0;
+  CUDAVector<CUDASeqEvalNode> cuda_seq_eval_nodes_;
   /*! \brief prefix sum of number of data going to left in all blocks */
   CUDAVector<data_size_t> cuda_block_data_to_left_offset_;
   /*! \brief prefix sum of number of data going to right in all blocks */

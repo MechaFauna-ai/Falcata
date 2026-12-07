@@ -88,8 +88,7 @@ __global__ void BaggingScatterKernel(const data_size_t num_data,
 // an L2-resident uint32_t keep_mask (1 bit/row) and writes its kept count; one block scans the block counts into
 // exclusive bases (and writes the total bag count, directly to mapped pinned host memory when available); and each
 // block reads keep_mask from L2, scans the 32 warp counts in warp 0 via __shfl_up_sync, and scatters every row.
-// 32-lane warp ballots and scans: CUDA only (ROCm builds keep the flag pass and the global prefix sum)
-#if !defined(__HIP_PLATFORM_AMD__)
+// 32-lane warp ballots and scans.
 constexpr int kBagBaseBlock = GLOBAL_PREFIX_SUM_BLOCK_SIZE;
 static_assert(kBagBaseBlock % 32 == 0 && kBagBaseBlock <= 1024, "whole warps, at most 32 of them");
 
@@ -291,7 +290,6 @@ __global__ void BaggingBlockScatterKernel(const data_size_t num_data,
     }
   }
 }
-#endif  // !defined(__HIP_PLATFORM_AMD__)
 
 data_size_t CUDABaggingSample(const data_size_t num_data,
                               const double bagging_fraction,
@@ -307,7 +305,6 @@ data_size_t CUDABaggingSample(const data_size_t num_data,
   if (num_data <= 0) {
     return 0;
   }
-#if !defined(__HIP_PLATFORM_AMD__)
   if (FalcataPlan::Get().bagging_fused_scan) {
     const int fused_blocks = CUDABlockCount(num_data, kBagTile);
     const size_t mask_words = static_cast<size_t>(fused_blocks) * kBagWarpsPerTile;
@@ -347,7 +344,6 @@ data_size_t CUDABaggingSample(const data_size_t num_data,
     CopyFromCUDADeviceToHost<data_size_t>(&fused_bag_cnt, block_counts + fused_blocks, 1, __FILE__, __LINE__);
     return fused_bag_cnt;
   }
-#endif  // !defined(__HIP_PLATFORM_AMD__)
   constexpr int kBlock = GLOBAL_PREFIX_SUM_BLOCK_SIZE;
   const int num_blocks = CUDABlockCount(num_data, kBlock);
   // The scan runs over a whole number of blocks: the padding flags past

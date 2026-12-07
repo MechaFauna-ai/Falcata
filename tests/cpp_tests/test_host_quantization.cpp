@@ -45,7 +45,7 @@ TEST(HostQuantization, DeterministicKeepsExplicitQuantBins) {
 #endif  // USE_CUDA
 
 TEST(HostQuantization, FactoryChecksSelectedBackendForEveryFamily) {
-  for (const std::string device : {"cpu", "gpu"}) {
+  for (const std::string device : {"cpu"}) {
     for (const std::string family : {"serial", "feature", "data", "voting"}) {
       for (bool linear : {false, true}) {
         SCOPED_TRACE(device + "/" + family + (linear ? "/linear" : ""));
@@ -62,14 +62,67 @@ TEST(HostQuantization, FactoryChecksSelectedBackendForEveryFamily) {
   }
 }
 
-TEST(HostQuantization, OpenCLConflictResolutionKeepsFloatTrainingAdmitted) {
-  Config config({{"device_type", "gpu"}, {"quant_mode", "stochastic"}, {"verbosity", "-1"}});
-  EXPECT_EQ("gpu", config.device_type);
-  EXPECT_FALSE(config.use_quantized_grad);
-#ifdef USE_GPU
-  std::unique_ptr<TreeLearner> learner(TreeLearner::CreateTreeLearner("serial", "gpu", &config, false));
-  EXPECT_NE(nullptr, learner);
-#endif
+std::vector<std::string>& CapturedLog() {
+  static std::vector<std::string> lines;
+  return lines;
+}
+void CaptureLog(const char* line) { CapturedLog().emplace_back(line); }
+
+// Parse a parameter string as the bindings do (Str2Map resolves aliases); returns the resulting Config's text form,
+// or the error it raised, and appends every warning logged during the parse to *warnings.
+std::string ParseOutcome(const std::string& parameters, std::vector<std::string>* warnings) {
+  const Log::Callback previous = Log::CurrentCallBack();
+  CapturedLog().clear();
+  Log::ResetCallBack(CaptureLog);
+  std::string outcome;
+  try {
+    Config config(Config::Str2Map(parameters.c_str()));
+    outcome = "ok:" + config.ToString();
+  } catch (const std::runtime_error& e) {
+    outcome = std::string("error:") + e.what();
+  }
+  Log::ResetCallBack(previous);
+  // the callback receives each message in pieces (prefix, text, newline): join them back into lines
+  std::string joined;
+  for (const std::string& piece : CapturedLog()) joined += piece;
+  size_t start = 0;
+  for (size_t end; (end = joined.find('\n', start)) != std::string::npos; start = end + 1) {
+    const std::string line = joined.substr(start, end - start);
+    if (line.find("[Warning]") != std::string::npos) warnings->push_back(line);
+  }
+  return outcome;
+}
+
+// device_type=gpu selected the OpenCL backend, which was removed: it now warns once per parse and then behaves
+// exactly as device_type=cuda (the same Config on a CUDA build, the same error wherever cuda itself is refused),
+// under either spelling of the parameter.
+TEST(RemovedOpenCLBackend, DeviceTypeGpuWarnsAndRoutesToCuda) {
+  std::vector<std::string> cuda_warnings;
+  const std::string cuda = ParseOutcome("device_type=cuda verbosity=0", &cuda_warnings);
+  for (const std::string key : {"device_type", "device"}) {
+    for (const std::string value : {"gpu", "GPU"}) {
+      SCOPED_TRACE(key + "=" + value);
+      std::vector<std::string> warnings;
+      const std::string gpu = ParseOutcome(key + "=" + value + " verbosity=0", &warnings);
+      EXPECT_EQ(cuda, gpu);
+      ASSERT_EQ(cuda_warnings.size() + 1, warnings.size());
+      int routed = 0;
+      for (const std::string& line : warnings) {
+        if (line.find("device_type=gpu (the OpenCL backend) has been removed; routing to device_type=cuda") !=
+            std::string::npos) {
+          ++routed;
+        }
+      }
+      EXPECT_EQ(1, routed);
+    }
+  }
+}
+
+// The OpenCL-only parameter names still parse, so LightGBM parameter files and models that carry them keep loading.
+TEST(RemovedOpenCLBackend, LegacyParameterNamesStillParse) {
+  Config config({{"gpu_platform_id", "1"}, {"gpu_use_dp", "true"}, {"verbosity", "-1"}});
+  EXPECT_EQ(1, config.gpu_platform_id);
+  EXPECT_TRUE(config.gpu_use_dp);
 }
 
 TEST(HostQuantization, RejectsHostInitAndConfigResetBeforeAccessingTrainingState) {

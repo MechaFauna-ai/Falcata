@@ -7,7 +7,6 @@
 
 #ifdef USE_CUDA
 
-#include <Falcata/cuda/cuda_rocm_interop.h>
 #include <Falcata/cuda/cuda_utils.hu>
 #include <Falcata/falcata_plan.h>
 

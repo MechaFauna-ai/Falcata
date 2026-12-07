@@ -150,7 +150,7 @@ elif [[ $TASK == "bdist" ]]; then
             cp "$(echo "dist/falcata-${LGB_VER}-py3-none-macosx"*.whl)" "${BUILD_ARTIFACTSTAGINGDIRECTORY}" || exit 1
         fi
     else
-        sh ./build-python.sh bdist_wheel --integrated-opencl || exit 1
+        sh ./build-python.sh bdist_wheel || exit 1
 
         # print some debugging logs about the wheel's GLIBC version and dependencies on shared libraries
         pip install 'auditwheel>=6.5.1'
@@ -183,38 +183,13 @@ elif [[ $TASK == "bdist" ]]; then
             fi
             cp "dist/falcata-${LGB_VER}-py3-none-${PLATFORM}.whl" "${BUILD_ARTIFACTSTAGINGDIRECTORY}" || exit 1
         fi
-        # Make sure we can do both CPU and GPU; see tests/python_package_test/test_dual.py
-        export FALCATA_TEST_DUAL_CPU_GPU=1
     fi
     pip install -v --no-deps ./dist/*.whl || exit 1
     pytest -ra ./tests || exit 1
     exit 0
 fi
 
-if [[ $TASK == "gpu" ]]; then
-    sed -i'.bak' 's/std::string device_type = "cpu";/std::string device_type = "gpu";/' ./include/Falcata/config.h
-    grep -q 'std::string device_type = "gpu"' ./include/Falcata/config.h || exit 1  # make sure that changes were really done
-    if [[ $METHOD == "pip" ]]; then
-        sh ./build-python.sh sdist || exit 1
-        sh .ci/check-python-dists.sh ./dist || exit 1
-        pip install \
-            -v \
-            --no-deps \
-            --config-settings=cmake.define.USE_GPU=ON \
-            "./dist/falcata-${LGB_VER}.tar.gz" \
-        || exit 1
-        pytest -ra ./tests/python_package_test || exit 1
-        exit 0
-    elif [[ $METHOD == "wheel" ]]; then
-        sh ./build-python.sh bdist_wheel --gpu || exit 1
-        sh ./.ci/check-python-dists.sh ./dist || exit 1
-        pip install -v --no-deps "$(echo "./dist/falcata-${LGB_VER}"*.whl)" || exit 1
-        pytest -ra ./tests || exit 1
-        exit 0
-    elif [[ $METHOD == "source" ]]; then
-        cmake -B build -S . -DUSE_GPU=ON
-    fi
-elif [[ $TASK == "cuda" ]]; then
+if [[ $TASK == "cuda" ]]; then
     sed -i'.bak' 's/std::string device_type = "cpu";/std::string device_type = "cuda";/' ./include/Falcata/config.h
     grep -q 'std::string device_type = "cuda"' ./include/Falcata/config.h || exit 1  # make sure that changes were really done
     # by default ``gpu_use_dp=false`` for efficiency. change to ``true`` here for exact results in ci tests
@@ -304,7 +279,6 @@ matplotlib.use\(\"Agg\"\)\
     # importing the library should succeed even if all optional dependencies are not present
     if [[ "${PYTHON_ENV_MANAGER}" != "pixi" ]]; then
         conda uninstall -n $CONDA_ENV --force --yes \
-            cffi \
             dask \
             distributed \
             joblib \

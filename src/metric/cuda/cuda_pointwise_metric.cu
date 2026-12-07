@@ -9,7 +9,6 @@
 #ifdef USE_CUDA
 
 #include <Falcata/cuda/cuda_algorithms.hpp>
-#include <Falcata/cuda/cuda_rocm_interop.h>
 
 #include "cuda_binary_metric.hpp"
 #include "cuda_pointwise_metric.hpp"
