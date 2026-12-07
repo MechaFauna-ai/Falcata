@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <new>
@@ -435,7 +436,15 @@ void CUDAColumnData::Init(const int num_columns,
     int bytes_per = (bt == 4 || bt == 8) ? 1 : (bt == 16 ? 2 : 4);
     expected_total_bytes += static_cast<size_t>(num_data_) * bytes_per;
   }
-  init_skipped_per_column_alloc_ = (expected_total_bytes > kCUDAPerColumnMaxBytes);
+  size_t per_column_max_bytes = kCUDAPerColumnMaxBytes;
+  if (const char* env = std::getenv("FALCATA_TEST_PER_COLUMN_MAX_BYTES"); env != nullptr && env[0] != '\0') {
+    char* endptr = nullptr;
+    const uint64_t parsed = static_cast<uint64_t>(std::strtoull(env, &endptr, 10));
+    if (endptr != env && *endptr == '\0') {
+      per_column_max_bytes = static_cast<size_t>(parsed);
+    }
+  }
+  init_skipped_per_column_alloc_ = (expected_total_bytes > per_column_max_bytes);
   if (init_skipped_per_column_alloc_) {
     Log::Warning("CUDAColumnData: skipping per-column allocation (would be %.2f GB). "
                  "Caller must invoke SetCompactColumnView per tree.", expected_total_bytes / 1e9);
@@ -586,21 +595,32 @@ void CUDAColumnData::CopySubrow(
   InitMissingFlagSnapshots();
   feature_to_column_ = full_set->feature_to_column_;
   // Propagate the Tier-2 skip flag from the full set. When the full set's
-  // per-column GPU buffers were skipped (e.g. >8GB total — Init() decides),
-  // its data_by_column_ entries are empty. The CopySubrow kernel cannot read
-  // from them, so the subset must also skip per-column allocation and rely on
-  // the compact-view system (BuildCompactColumnView / SetCompactColumnView),
-  // which reads from the subset's CUDARowData and therefore naturally produces
-  // subset-sized buffers per tree.
+  // dense per-column GPU buffers were skipped (e.g. >8GB total — Init() decides),
+  // its dense data_by_column_ entries are null and come from the per-tree compact
+  // view instead. Sparse-encoded columns are STILL materialized on the parent
+  // (their encoding differs from the row matrix's) and must be materialized and
+  // subrow-copied on the subset too, so SetCompactColumnView /
+  // SetCompactPackedColumnView never publish a null pointer for them (#630).
   init_skipped_per_column_alloc_ = full_set->init_skipped_per_column_alloc_;
+  bool has_sparse_columns = false;
+  for (const uint8_t is_sparse : column_is_sparse_) {
+    if (is_sparse != 0) {
+      has_sparse_columns = true;
+      break;
+    }
+  }
   if (cuda_used_indices_.Size() == 0) {
     // initialize the subset cuda column data
     const size_t num_used_indices_size = static_cast<size_t>(num_used_indices);
     cuda_used_indices_.Resize(num_used_indices_size);
     for (int column_index = 0; column_index < num_columns_; ++column_index) {
-      data_by_column_.emplace_back(new CUDAVector<uint8_t>());
+      if (init_skipped_per_column_alloc_ && !column_is_sparse(column_index)) {
+        data_by_column_.emplace_back(nullptr);
+      } else {
+        data_by_column_.emplace_back(new CUDAVector<uint8_t>());
+      }
     }
-    if (!init_skipped_per_column_alloc_) {
+    if (!init_skipped_per_column_alloc_ || has_sparse_columns) {
       OMP_INIT_EX();
       #pragma omp parallel num_threads(num_threads_)
       {
@@ -608,6 +628,9 @@ void CUDAColumnData::CopySubrow(
         #pragma omp for schedule(static)
         for (int column_index = 0; column_index < num_columns_; ++column_index) {
           OMP_LOOP_EX_BEGIN();
+          if (init_skipped_per_column_alloc_ && !column_is_sparse(column_index)) {
+            continue;
+          }
           const uint8_t bit_type = column_bit_type_[column_index];
           if (bit_type == kNibbleColumnBitType) {
             CUDAVector<uint8_t> column_data;
@@ -631,6 +654,9 @@ void CUDAColumnData::CopySubrow(
       }
       OMP_THROW_EX();
     }
+    if (init_skipped_per_column_alloc_) {
+      compact_column_host_view_.assign(num_columns_, nullptr);
+    }
     cuda_data_by_column_.InitFromHostVector(GetDataByColumnPointers(data_by_column_));
     original_column_view_active_ = !init_skipped_per_column_alloc_;
     column_view_generation_ = NextColumnViewGeneration();
@@ -640,12 +666,23 @@ void CUDAColumnData::CopySubrow(
     if (num_used_indices > cur_subset_buffer_size_) {
       ResizeWhenCopySubrow(num_used_indices);
       cur_subset_buffer_size_ = num_used_indices;
+    } else if (!original_column_view_active_) {
+      // Ensure cuda_data_by_column_ points at this subset's own buffers (not a
+      // previous tree's compact view) before LaunchCopySubrowKernel writes to it.
+      cuda_data_by_column_.InitFromHostVector(GetDataByColumnPointers(data_by_column_));
+      if (init_skipped_per_column_alloc_) {
+        compact_column_host_view_.assign(num_columns_, nullptr);
+      } else {
+        compact_column_host_view_.clear();
+      }
+      cuda_column_bit_type_.InitFromHostVector(column_bit_type_);
+      packed_column_view_active_ = false;
+      original_column_view_active_ = !init_skipped_per_column_alloc_;
+      column_view_generation_ = NextColumnViewGeneration();
     }
   }
   cuda_used_indices_.InitFromHostMemory(used_indices, static_cast<size_t>(num_used_indices));
   num_used_indices_ = num_used_indices;
-  // In the skipped path full_set has no per-column buffers to copy from; the
-  // subset's per-tree buffers come from the compact-view system instead.
   if (!init_skipped_per_column_alloc_) {
     // The kernel reads the full set's published pointer table, so it must be
     // the original one: a per-tree compact view left behind by the last tree
@@ -654,6 +691,21 @@ void CUDAColumnData::CopySubrow(
       const_cast<CUDAColumnData*>(full_set)->RestoreOriginalColumnView();
     }
     LaunchCopySubrowKernel(full_set->cuda_data_by_column());
+  } else if (has_sparse_columns) {
+    // In the skipped path, dense entries are null and only sparse columns are
+    // materialized. Read the parent's original pointer table directly so any
+    // compact view left active on full_set is bypassed; CopySubrowKernel skips
+    // null dense entries.
+    const std::vector<uint8_t*> full_orig_ptrs = full_set->OriginalColumnPointers();
+    for (int c = 0; c < num_columns_; ++c) {
+      if (column_is_sparse(c)) {
+        CHECK_NOTNULL(full_orig_ptrs[c]);
+        CHECK_NOTNULL(OriginalColumnPointer(c));
+      }
+    }
+    CUDAVector<uint8_t*> cuda_full_orig_ptrs;
+    cuda_full_orig_ptrs.InitFromHostVector(full_orig_ptrs);
+    LaunchCopySubrowKernel(cuda_full_orig_ptrs.RawDataReadOnly());
   }
   SynchronizeCUDADevice(__FILE__, __LINE__);
 }
@@ -669,7 +721,9 @@ void CUDAColumnData::SetCompactColumnView(const std::vector<int>& column_to_comp
   uint8_t* base = reinterpret_cast<uint8_t*>(compact_buf);
   for (int c = 0; c < num_columns_; ++c) {
     if (column_is_sparse(c)) {
-      compact_column_host_view_[c] = OriginalColumnPointer(c);
+      uint8_t* sparse_ptr = OriginalColumnPointer(c);
+      CHECK_NOTNULL(sparse_ptr);
+      compact_column_host_view_[c] = sparse_ptr;
       continue;
     }
     if (c < static_cast<int>(column_to_compact_slot.size()) && column_to_compact_slot[c] >= 0) {
@@ -746,7 +800,9 @@ void CUDAColumnData::SetCompactPackedColumnView(const std::vector<int>& column_t
         // SparseBin reports 8/16/32, Init Fatals on anything else, and nothing
         // flips a sparse column's published bit type. HybridLoadBin and the
         // packed traversal therefore only ever see 4/8/16/32 here.
-        packed_column_ptr_[c] = OriginalColumnPointer(c);
+        uint8_t* sparse_ptr = OriginalColumnPointer(c);
+        CHECK_NOTNULL(sparse_ptr);
+        packed_column_ptr_[c] = sparse_ptr;
         packed_column_bit_type_[c] = column_bit_type_[c];
       } else if (source_is_8bit) {
         // 8-bit row-major source (cuda_plan key split_packed_read8): one byte per row, rows a stride apart
@@ -801,6 +857,9 @@ void CUDAColumnData::ResizeWhenCopySubrow(const data_size_t num_used_indices) {
     #pragma omp for schedule(static)
     for (int column_index = 0; column_index < num_columns_; ++column_index) {
       OMP_LOOP_EX_BEGIN();
+      if (init_skipped_per_column_alloc_ && !column_is_sparse(column_index)) {
+        continue;
+      }
       const uint8_t bit_type = column_bit_type_[column_index];
       if (bit_type == kNibbleColumnBitType) {
         data_by_column_[column_index]->Resize((num_used_indices_size + 1) / 2);
@@ -816,6 +875,14 @@ void CUDAColumnData::ResizeWhenCopySubrow(const data_size_t num_used_indices) {
   }
   OMP_THROW_EX();
   cuda_data_by_column_.InitFromHostVector(GetDataByColumnPointers(data_by_column_));
+  if (init_skipped_per_column_alloc_) {
+    compact_column_host_view_.assign(num_columns_, nullptr);
+  } else {
+    compact_column_host_view_.clear();
+  }
+  cuda_column_bit_type_.InitFromHostVector(column_bit_type_);
+  packed_column_view_active_ = false;
+  original_column_view_active_ = !init_skipped_per_column_alloc_;
   column_view_generation_ = NextColumnViewGeneration();
 }
 
