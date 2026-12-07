@@ -868,7 +868,7 @@ class Dataset {
     FeatureGroup* grp = feature_groups_[group].get();
     const BinMapper* mapper = grp->bin_mappers_[sub].get();
     const uint32_t mfb = mapper->GetMostFreqBin();
-    const uint32_t base_off = grp->is_multi_val_ ? 1u : grp->bin_offsets_[sub];
+    const uint32_t base_off = grp->UseMultiBinForPush() ? 1u : grp->bin_offsets_[sub];
     h.target = grp->PushTargetBin(sub);
     h.mapper = mapper;
     h.most_freq_bin = mfb;

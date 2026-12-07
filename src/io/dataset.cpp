@@ -1080,6 +1080,7 @@ void Dataset::Construct(std::vector<std::unique_ptr<BinMapper>>* bin_mappers,
   }
 
   std::vector<int8_t> group_is_multi_val(used_features.size(), 0);
+  bool stage_efb_verify = false;
   if (io_config.enable_bundle && !used_features.empty()) {
     bool lgbm_is_gpu_used = io_config.device_type == std::string("cuda");
     features_in_group = FastFeatureBundling(
@@ -1087,23 +1088,10 @@ void Dataset::Construct(std::vector<std::unique_ptr<BinMapper>>* bin_mappers,
         used_features, num_data_, lgbm_is_gpu_used,
         is_sparse, &group_is_multi_val);
     if (static_cast<size_t>(num_data_) > total_sample_cnt) {
-      // the group search proves exclusivity on the sampled rows only
-      int bundled = 0;
-      for (size_t g = 0; g < features_in_group.size(); ++g) {
-        if (!group_is_multi_val[g] && features_in_group[g].size() > 1) {
-          bundled += static_cast<int>(features_in_group[g].size());
-        }
-      }
-      if (bundled > 0) {
-        Log::Warning(
-            "Feature bundling put %d features into shared bins after checking "
-            "%zu of %d rows for conflicts. A row outside the sample where two "
-            "of them are both off their most frequent bin keeps only one of "
-            "the two bins and is routed wrongly by the other's splits. Set "
-            "bin_construct_sample_cnt >= the number of rows for exact "
-            "bundles, or enable_bundle=false.",
-            bundled, total_sample_cnt, num_data_);
-      }
+      // The group search proved exclusivity only on the sampled rows. Stage
+      // multi-feature single-value groups separately during push so FinishLoad
+      // can verify all rows and split any out-of-sample collisions (#634).
+      stage_efb_verify = true;
     }
   }
 
@@ -1165,7 +1153,7 @@ void Dataset::Construct(std::vector<std::unique_ptr<BinMapper>>* bin_mappers,
       OMP_LOOP_EX_BEGIN();
       feature_groups_[i].reset(new FeatureGroup(
           static_cast<int>(group_bin_mappers[i].size()), group_is_multi_val[i],
-          &group_bin_mappers[i], num_data_, i));
+          &group_bin_mappers[i], num_data_, i, stage_efb_verify));
       feature_groups_[i]->ReservePushThreads(outer_num_threads);
       OMP_LOOP_EX_END();
     }
@@ -1353,7 +1341,7 @@ void Dataset::PushDenseFloatRows(const T* data, int32_t nrow, int32_t ncol,
     FeatureGroup* grp = feature_groups_[feature2group_[feature_idx]].get();
     const BinMapper* mapper = FeatureBinMapper(feature_idx);
     const uint32_t mfb = mapper->GetMostFreqBin();
-    const uint32_t base_off = grp->is_multi_val_ ? 1u : grp->bin_offsets_[sub];
+    const uint32_t base_off = grp->UseMultiBinForPush() ? 1u : grp->bin_offsets_[sub];
     col_info[col].target = grp->PushTargetBin(sub);
     col_info[col].mapper = mapper;
     col_info[col].most_freq_bin = mfb;
@@ -1622,23 +1610,122 @@ void Dataset::FinishLoad() {
     return;
   }
   if (num_groups_ > 0) {
-    // Multi-val groups parallelize across their sub-features internally; run them
-    // outside the parallel region so OpenMP does not serialize their inner loop.
+    // Multi-val (and staged EFB) groups parallelize across their sub-features internally;
+    // run them outside the parallel region so OpenMP does not serialize their inner loop.
+    bool has_staged_efb = false;
     for (int i = 0; i < num_groups_; ++i) {
-      if (feature_groups_[i]->is_multi_val_) {
+      if (feature_groups_[i]->UseMultiBinForPush()) {
         feature_groups_[i]->FinishLoad();
+        if (feature_groups_[i]->efb_stage_separate()) {
+          has_staged_efb = true;
+        }
       }
     }
     OMP_INIT_EX();
     #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(dynamic)
     for (int i = 0; i < num_groups_; ++i) {
       OMP_LOOP_EX_BEGIN();
-      if (!feature_groups_[i]->is_multi_val_) {
+      if (!feature_groups_[i]->UseMultiBinForPush()) {
         feature_groups_[i]->FinishLoad();
       }
       OMP_LOOP_EX_END();
     }
     OMP_THROW_EX();
+
+    if (has_staged_efb) {
+      // Verify staged single-value EFB bundles over all num_data_ rows (#634).
+      std::vector<std::unique_ptr<FeatureGroup>> new_groups;
+      std::vector<std::vector<int>> new_group_old_fidx;
+      new_groups.reserve(static_cast<size_t>(num_groups_));
+      new_group_old_fidx.reserve(static_cast<size_t>(num_groups_));
+      int total_ejected = 0;
+      for (int g = 0; g < num_groups_; ++g) {
+        const int f_start = group_feature_start_[g];
+        const int f_cnt = group_feature_cnt_[g];
+        if (!feature_groups_[g]->efb_stage_separate()) {
+          std::vector<int> old_fidxs;
+          old_fidxs.reserve(static_cast<size_t>(f_cnt));
+          for (int sub = 0; sub < f_cnt; ++sub) {
+            old_fidxs.push_back(f_start + sub);
+          }
+          new_groups.emplace_back(std::move(feature_groups_[g]));
+          new_group_old_fidx.emplace_back(std::move(old_fidxs));
+          continue;
+        }
+        std::vector<std::unique_ptr<FeatureGroup>> ejected_groups;
+        std::vector<int> kept_subs;
+        std::vector<int> ejected_subs;
+        feature_groups_[g]->FinalizeStagedEFBBundle(
+            num_data_, &ejected_groups, &kept_subs, &ejected_subs);
+        std::vector<int> kept_old_fidxs;
+        kept_old_fidxs.reserve(kept_subs.size());
+        for (int sub : kept_subs) {
+          kept_old_fidxs.push_back(f_start + sub);
+        }
+        new_groups.emplace_back(std::move(feature_groups_[g]));
+        new_group_old_fidx.emplace_back(std::move(kept_old_fidxs));
+        for (size_t e = 0; e < ejected_groups.size(); ++e) {
+          new_groups.emplace_back(std::move(ejected_groups[e]));
+          new_group_old_fidx.push_back({f_start + ejected_subs[e]});
+          ++total_ejected;
+        }
+      }
+      feature_groups_ = std::move(new_groups);
+      if (total_ejected > 0) {
+        Log::Info("Feature bundling split %d feature(s) with out-of-sample "
+                  "collisions into separate exact groups.", total_ejected);
+        const std::vector<int> old_real_feature_idx = real_feature_idx_;
+        const std::vector<int> old_numeric_feature_map = numeric_feature_map_;
+        std::vector<std::vector<float>> old_raw_data;
+        if (has_raw_ && !raw_data_.empty()) {
+          old_raw_data = std::move(raw_data_);
+          raw_data_.resize(old_raw_data.size());
+        }
+        num_groups_ = static_cast<int>(feature_groups_.size());
+        group_feature_start_.resize(num_groups_);
+        group_feature_cnt_.resize(num_groups_);
+        group_bin_boundaries_.clear();
+        uint64_t num_total_bin = 0;
+        group_bin_boundaries_.push_back(num_total_bin);
+        used_feature_map_.assign(num_total_features_, -1);
+        feature_need_push_zeros_.clear();
+        numeric_feature_map_.assign(num_features_, -1);
+        num_numeric_features_ = 0;
+        int cur_fidx = 0;
+        for (int g = 0; g < num_groups_; ++g) {
+          const auto& old_fidxs = new_group_old_fidx[static_cast<size_t>(g)];
+          const int cnt = static_cast<int>(old_fidxs.size());
+          group_feature_start_[g] = cur_fidx;
+          group_feature_cnt_[g] = cnt;
+          for (int sub = 0; sub < cnt; ++sub) {
+            const int old_fidx = old_fidxs[static_cast<size_t>(sub)];
+            const int real_fidx = old_real_feature_idx[static_cast<size_t>(old_fidx)];
+            used_feature_map_[real_fidx] = cur_fidx;
+            real_feature_idx_[cur_fidx] = real_fidx;
+            feature2group_[cur_fidx] = g;
+            feature2subfeature_[cur_fidx] = sub;
+            const BinMapper* mapper = feature_groups_[g]->bin_mappers_[sub].get();
+            if (mapper->GetDefaultBin() != mapper->GetMostFreqBin()) {
+              feature_need_push_zeros_.push_back(cur_fidx);
+            }
+            if (mapper->bin_type() == BinType::NumericalBin) {
+              if (!old_raw_data.empty()) {
+                const int old_num_idx = old_numeric_feature_map[static_cast<size_t>(old_fidx)];
+                CHECK_GE(old_num_idx, 0);
+                raw_data_[static_cast<size_t>(num_numeric_features_)] =
+                    std::move(old_raw_data[static_cast<size_t>(old_num_idx)]);
+              }
+              numeric_feature_map_[cur_fidx] = num_numeric_features_;
+              ++num_numeric_features_;
+            }
+            ++cur_fidx;
+          }
+          num_total_bin += feature_groups_[g]->num_total_bin_;
+          group_bin_boundaries_.push_back(num_total_bin);
+        }
+        CHECK_EQ(cur_fidx, num_features_);
+      }
+    }
   }
   metadata_.FinishLoad();
 

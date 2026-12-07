@@ -123,3 +123,58 @@ def test_bundled_rows_follow_their_raw_values(case, device, tmp_path):
     assert _misplaced_rows(booster, x) == 0
     if case == "one_hot":
         assert _num_groups(dataset, tmp_path) < x.shape[1]  # the exclusive columns still share groups
+
+
+@pytest.mark.parametrize("device", _DEVICES)
+def test_out_of_sample_efb_collision_is_split_and_exact(device, tmp_path):
+    """Regression for #634: collisions outside bin_construct_sample_cnt must not misroute rows."""
+    rng = np.random.default_rng(0)
+    n = 250_000
+    level = rng.integers(0, 4, size=n)
+    x = np.zeros((n, 6), dtype=np.float32)
+    x[np.arange(n), level] = 1.0
+    # Plant 5 colliding rows (col 0 == 1 and col 1 == 1) that miss the 50k sample.
+    cand = np.where(level == 0)[0]
+    x[cand[5:10], 1] = 1.0
+    x[:, 4] = rng.standard_normal(n)
+    x[:, 5] = rng.standard_normal(n)
+    y = (5.0 * x[:, 0] + 3.0 * x[:, 1] + x[:, 4] + 0.1 * rng.standard_normal(n)).astype(np.float32)
+    params = {
+        "objective": "regression",
+        "num_leaves": 15,
+        "min_data_in_leaf": 1,
+        "learning_rate": 0.3,
+        "device_type": device,
+        "enable_bundle": True,
+        "bin_construct_sample_cnt": 50_000,
+        "verbose": -1,
+        "seed": 1,
+    }
+    dataset = lgb.Dataset(x, label=y, params=params, free_raw_data=False)
+    booster = lgb.train(params, dataset, num_boost_round=10)
+    assert _misplaced_rows(booster, x) == 0
+    # Columns 2 and 3 never collided, so exclusive columns still bundle.
+    assert _num_groups(dataset, tmp_path) < x.shape[1]
+
+
+@pytest.mark.parametrize("device", _DEVICES)
+def test_out_of_sample_true_one_hot_stays_bundled(device, tmp_path):
+    """Exclusive columns above bin_construct_sample_cnt remain bundled and exact."""
+    rng = np.random.default_rng(11)
+    n = 250_000
+    x, y = _one_hot_data(rng, n)
+    params = {
+        "objective": "regression",
+        "num_leaves": 8,
+        "min_data_in_leaf": 1,
+        "learning_rate": 0.3,
+        "device_type": device,
+        "enable_bundle": True,
+        "bin_construct_sample_cnt": 50_000,
+        "verbose": -1,
+        "seed": 1,
+    }
+    dataset = lgb.Dataset(x, label=y, params=params, free_raw_data=False)
+    booster = lgb.train(params, dataset, num_boost_round=8)
+    assert _misplaced_rows(booster, x) == 0
+    assert _num_groups(dataset, tmp_path) < x.shape[1]

@@ -310,8 +310,8 @@ CUDADenseBinnerCtx* Dataset::GPUDenseBinnerBegin(DenseBinnerDType dtype,
   // per-group storage layout
   std::vector<int> group_width(num_groups_, -1);
   for (int gid = 0; gid < num_groups_; ++gid) {
-    if (feature_groups_[gid]->is_multi_val_) {
-      return fallback("multi-val feature group");
+    if (feature_groups_[gid]->UseMultiBinForPush()) {
+      return fallback("multi-val or staged EFB feature group");
     }
     uint8_t bit_type = 0;
     bool is_sparse = false;

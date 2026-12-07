@@ -13,6 +13,7 @@
 #include <Falcata/utils/openmp_wrapper.h>
 #include <Falcata/utils/random.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
@@ -46,8 +47,10 @@ class FeatureGroup {
   */
   FeatureGroup(int num_feature, int8_t is_multi_val,
     std::vector<std::unique_ptr<BinMapper>>* bin_mappers,
-    data_size_t num_data, int group_id) :
-    num_feature_(num_feature), is_multi_val_(is_multi_val > 0), is_sparse_(false) {
+    data_size_t num_data, int group_id,
+    bool stage_efb_verify = false) :
+    num_feature_(num_feature), is_multi_val_(is_multi_val > 0), is_sparse_(false),
+    efb_stage_separate_(stage_efb_verify && is_multi_val <= 0 && num_feature > 1) {
     CHECK_EQ(static_cast<int>(bin_mappers->size()), num_feature);
     auto& ref_bin_mappers = *bin_mappers;
     double sum_sparse_rate = 0.0f;
@@ -80,14 +83,44 @@ class FeatureGroup {
       num_total_bin_ += num_bin;
       bin_offsets_.emplace_back(num_total_bin_);
     }
-    CreateBinData(num_data, is_multi_val_, true, false);
+    if (efb_stage_separate_) {
+      // Stage each sub-feature in its own Bin during push so out-of-sample rows
+      // where two bundled features are both off their most frequent bin never
+      // overwrite one another. FinalizeStagedEFBBundle verifies all rows and
+      // either packs into bin_data_ or splits colliding features out (#634).
+      AllocateSubFeatureBins(num_data, true);
+    } else {
+      CreateBinData(num_data, is_multi_val_, true, false);
+    }
+  }
+
+  // Construct a finalized 1-feature single-value group adopting an already-loaded
+  // sub-feature Bin (e.g. a feature ejected during out-of-sample EFB verification).
+  FeatureGroup(std::unique_ptr<BinMapper> bin_mapper, std::unique_ptr<Bin> bin_data)
+      : num_feature_(1),
+        is_multi_val_(false),
+        is_dense_multi_val_(false),
+        is_sparse_(bin_mapper->sparse_rate() >= kSparseThreshold),
+        efb_stage_separate_(false) {
+    num_total_bin_ = 1;
+    bin_offsets_.emplace_back(num_total_bin_);
+    int num_bin = bin_mapper->num_bin();
+    if (bin_mapper->GetMostFreqBin() == 0) {
+      num_bin -= 1;
+    }
+    num_total_bin_ += num_bin;
+    bin_offsets_.emplace_back(num_total_bin_);
+    bin_mappers_.emplace_back(std::move(bin_mapper));
+    bin_data_ = std::move(bin_data);
   }
 
   FeatureGroup(const FeatureGroup& other, int num_data, bool zero_init = true) {
+    CHECK(!other.efb_stage_separate_);
     num_feature_ = other.num_feature_;
     is_multi_val_ = other.is_multi_val_;
     is_dense_multi_val_ = other.is_dense_multi_val_;
     is_sparse_ = other.is_sparse_;
+    efb_stage_separate_ = false;
     num_total_bin_ = other.num_total_bin_;
     bin_offsets_ = other.bin_offsets_;
 
@@ -99,7 +132,7 @@ class FeatureGroup {
   }
 
   FeatureGroup(std::vector<std::unique_ptr<BinMapper>>* bin_mappers,
-    data_size_t num_data) : num_feature_(1), is_multi_val_(false) {
+    data_size_t num_data) : num_feature_(1), is_multi_val_(false), efb_stage_separate_(false) {
     CHECK_EQ(static_cast<int>(bin_mappers->size()), 1);
     // use bin at zero to store default_bin
     num_total_bin_ = 1;
@@ -335,13 +368,17 @@ class FeatureGroup {
     }
   }
 
+  inline bool UseMultiBinForPush() const { return is_multi_val_ || efb_stage_separate_; }
+
+  inline bool efb_stage_separate() const { return efb_stage_separate_; }
+
   /*!
   * \brief Initialize for pushing in a streaming fashion.  By default, no action needed.
   * \param num_thread The number of external threads that will be calling the push APIs
   * \param omp_max_threads The maximum number of OpenMP threads to allocate for
   */
   void ReservePushThreads(int num_thread) {
-    if (is_multi_val_) {
+    if (UseMultiBinForPush()) {
       for (int i = 0; i < num_feature_; ++i) {
         multi_bin_data_[i]->ReservePushThreads(num_thread);
       }
@@ -351,7 +388,7 @@ class FeatureGroup {
   }
 
   void InitStreaming(int32_t num_thread, int32_t omp_max_threads) {
-    if (is_multi_val_) {
+    if (UseMultiBinForPush()) {
       for (int i = 0; i < num_feature_; ++i) {
         multi_bin_data_[i]->InitStreaming(num_thread, omp_max_threads);
       }
@@ -375,7 +412,7 @@ class FeatureGroup {
     if (bin_mappers_[sub_feature_idx]->GetMostFreqBin() == 0) {
       bin -= 1;
     }
-    if (is_multi_val_) {
+    if (UseMultiBinForPush()) {
       multi_bin_data_[sub_feature_idx]->Push(tid, line_idx, bin + 1);
     } else {
       bin += bin_offsets_[sub_feature_idx];
@@ -398,7 +435,7 @@ class FeatureGroup {
     if (bin_mappers_[sub_feature_idx]->GetMostFreqBin() == 0) {
       bin -= 1;
     }
-    if (is_multi_val_) {
+    if (UseMultiBinForPush()) {
       return bin + 1;
     }
     return bin + bin_offsets_[sub_feature_idx];
@@ -406,11 +443,11 @@ class FeatureGroup {
 
   /*! \brief The Bin that PushData writes the subfeature's records into */
   inline Bin* PushTargetBin(int sub_feature_idx) {
-    return is_multi_val_ ? multi_bin_data_[sub_feature_idx].get() : bin_data_.get();
+    return UseMultiBinForPush() ? multi_bin_data_[sub_feature_idx].get() : bin_data_.get();
   }
 
   void ReSize(int num_data) {
-    if (!is_multi_val_) {
+    if (!UseMultiBinForPush()) {
       bin_data_->ReSize(num_data);
     } else {
       for (int i = 0; i < num_feature_; ++i) {
@@ -503,7 +540,7 @@ class FeatureGroup {
   }
 
   inline void FinishLoad() {
-    if (is_multi_val_) {
+    if (UseMultiBinForPush()) {
       OMP_INIT_EX();
 #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(guided)
       for (int i = 0; i < num_feature_; ++i) {
@@ -515,6 +552,136 @@ class FeatureGroup {
     } else {
       bin_data_->FinishLoad();
     }
+  }
+
+  /*!
+   * \brief Verify a staged single-value EFB bundle across all \p num_data rows.
+   *
+   * Sub-features with zero collisions are packed into a single-value bin_data_
+   * (bit-identical to un-staged bundling); any sub-feature that collides with an
+   * earlier kept sub-feature on some out-of-sample row is ejected into its own
+   * 1-feature FeatureGroup reusing its already-built Bin.
+   *
+   * \return true if any sub-features were ejected (Dataset must rebuild group maps).
+   */
+  bool FinalizeStagedEFBBundle(
+      data_size_t num_data,
+      std::vector<std::unique_ptr<FeatureGroup>>* ejected_groups,
+      std::vector<int>* kept_sub_indices,
+      std::vector<int>* ejected_sub_indices) {
+    CHECK(efb_stage_separate_);
+    CHECK(!is_multi_val_);
+    CHECK_EQ(static_cast<int>(multi_bin_data_.size()), num_feature_);
+    kept_sub_indices->clear();
+    ejected_sub_indices->clear();
+    ejected_groups->clear();
+
+    const size_t num_words = (static_cast<size_t>(std::max<data_size_t>(0, num_data)) + 63) / 64;
+    std::vector<uint64_t> occupied(num_words, 0);
+
+    auto make_sub_iter = [&](int sub) -> std::unique_ptr<BinIterator> {
+      const uint32_t mfb = bin_mappers_[sub]->GetMostFreqBin();
+      const uint32_t addi = (mfb == 0u) ? 0u : 1u;
+      const uint32_t max_b = static_cast<uint32_t>(bin_mappers_[sub]->num_bin()) - 1u + addi;
+      std::unique_ptr<BinIterator> it(multi_bin_data_[sub]->GetIterator(1u, max_b, mfb));
+      it->Reset(0);
+      return it;
+    };
+
+    // Sub-feature 0 always anchors the bundle.
+    kept_sub_indices->push_back(0);
+    {
+      auto it = make_sub_iter(0);
+      for (data_size_t r = 0; r < num_data; ++r) {
+        if (it->RawGet(r) != 0u) {
+          occupied[static_cast<size_t>(r) >> 6] |= (uint64_t{1} << (r & 63));
+        }
+      }
+    }
+
+    for (int sub = 1; sub < num_feature_; ++sub) {
+      auto it = make_sub_iter(sub);
+      bool collides = false;
+      for (data_size_t r = 0; r < num_data; ++r) {
+        if (it->RawGet(r) != 0u &&
+            (occupied[static_cast<size_t>(r) >> 6] & (uint64_t{1} << (r & 63))) != 0u) {
+          collides = true;
+          break;
+        }
+      }
+      if (collides) {
+        ejected_sub_indices->push_back(sub);
+      } else {
+        kept_sub_indices->push_back(sub);
+        it->Reset(0);
+        for (data_size_t r = 0; r < num_data; ++r) {
+          if (it->RawGet(r) != 0u) {
+            occupied[static_cast<size_t>(r) >> 6] |= (uint64_t{1} << (r & 63));
+          }
+        }
+      }
+    }
+
+    // Eject colliding sub-features into 1-feature groups reusing their Bins directly.
+    for (int ej : *ejected_sub_indices) {
+      ejected_groups->emplace_back(
+          new FeatureGroup(std::move(bin_mappers_[ej]), std::move(multi_bin_data_[ej])));
+    }
+
+    if (kept_sub_indices->size() == 1) {
+      const int k0 = (*kept_sub_indices)[0];
+      std::unique_ptr<BinMapper> m0 = std::move(bin_mappers_[k0]);
+      std::unique_ptr<Bin> b0 = std::move(multi_bin_data_[k0]);
+      bin_mappers_.clear();
+      bin_mappers_.emplace_back(std::move(m0));
+      num_feature_ = 1;
+      is_sparse_ = (bin_mappers_[0]->sparse_rate() >= kSparseThreshold);
+      num_total_bin_ = 1 + bin_mappers_[0]->num_bin() - (bin_mappers_[0]->GetMostFreqBin() == 0 ? 1 : 0);
+      bin_offsets_.assign({1u, static_cast<uint32_t>(num_total_bin_)});
+      bin_data_ = std::move(b0);
+      multi_bin_data_.clear();
+      efb_stage_separate_ = false;
+      return !ejected_sub_indices->empty();
+    }
+
+    // Compact kept sub-features and pack into a single-value DenseBin.
+    std::vector<std::unique_ptr<BinMapper>> kept_mappers;
+    std::vector<std::unique_ptr<Bin>> kept_bins;
+    kept_mappers.reserve(kept_sub_indices->size());
+    kept_bins.reserve(kept_sub_indices->size());
+    bin_offsets_.clear();
+    num_total_bin_ = 1;
+    bin_offsets_.emplace_back(static_cast<uint32_t>(num_total_bin_));
+    for (int sub : *kept_sub_indices) {
+      int nb = bin_mappers_[sub]->num_bin();
+      if (bin_mappers_[sub]->GetMostFreqBin() == 0) {
+        nb -= 1;
+      }
+      num_total_bin_ += nb;
+      bin_offsets_.emplace_back(static_cast<uint32_t>(num_total_bin_));
+      kept_mappers.emplace_back(std::move(bin_mappers_[sub]));
+      kept_bins.emplace_back(std::move(multi_bin_data_[sub]));
+    }
+    bin_mappers_ = std::move(kept_mappers);
+    multi_bin_data_ = std::move(kept_bins);
+    num_feature_ = static_cast<int>(bin_mappers_.size());
+    is_sparse_ = false;
+    bin_data_.reset(Bin::CreateDenseBin(num_data, num_total_bin_, true));
+    bin_data_->ReservePushThreads(1);
+    for (int sub = 0; sub < num_feature_; ++sub) {
+      const uint32_t offset = bin_offsets_[sub];
+      auto it = make_sub_iter(sub);
+      for (data_size_t r = 0; r < num_data; ++r) {
+        const uint32_t v = it->RawGet(r);
+        if (v != 0u) {
+          bin_data_->Push(0, r, (v - 1u) + offset);
+        }
+      }
+    }
+    bin_data_->FinishLoad();
+    multi_bin_data_.clear();
+    efb_stage_separate_ = false;
+    return !ejected_sub_indices->empty();
   }
 
   inline BinIterator* FeatureGroupIterator() {
@@ -749,20 +916,24 @@ class FeatureGroup {
   }
 
  private:
+  void AllocateSubFeatureBins(int num_data, bool zero_init) {
+    multi_bin_data_.clear();
+    for (int i = 0; i < num_feature_; ++i) {
+      int addi = bin_mappers_[i]->GetMostFreqBin() == 0 ? 0 : 1;
+      if (bin_mappers_[i]->sparse_rate() >= kSparseThreshold) {
+        multi_bin_data_.emplace_back(Bin::CreateSparseBin(
+            num_data, bin_mappers_[i]->num_bin() + addi));
+      } else {
+        multi_bin_data_.emplace_back(
+            Bin::CreateDenseBin(num_data, bin_mappers_[i]->num_bin() + addi, zero_init));
+      }
+    }
+  }
+
   void CreateBinData(int num_data, bool is_multi_val, bool force_dense, bool force_sparse,
                      bool zero_init = true) {
     if (is_multi_val) {
-      multi_bin_data_.clear();
-      for (int i = 0; i < num_feature_; ++i) {
-        int addi = bin_mappers_[i]->GetMostFreqBin() == 0 ? 0 : 1;
-        if (bin_mappers_[i]->sparse_rate() >= kSparseThreshold) {
-          multi_bin_data_.emplace_back(Bin::CreateSparseBin(
-              num_data, bin_mappers_[i]->num_bin() + addi));
-        } else {
-          multi_bin_data_.emplace_back(
-              Bin::CreateDenseBin(num_data, bin_mappers_[i]->num_bin() + addi, zero_init));
-        }
-      }
+      AllocateSubFeatureBins(num_data, zero_init);
       is_multi_val_ = true;
     } else {
       if (force_sparse ||
@@ -791,6 +962,8 @@ class FeatureGroup {
   bool is_multi_val_;
   bool is_dense_multi_val_;
   bool is_sparse_;
+  /*! \brief Temporary per-subfeature staging before FinishLoad verifies EFB bundles */
+  bool efb_stage_separate_ = false;
   int num_total_bin_;
 };
 
