@@ -335,7 +335,7 @@ void ScoreDenseParallel(const DenseScoreNode* nodes,
       std::min<int64_t>(num_threads, (num_data_64 + kMinRowsPerThread - 1) / kMinRowsPerThread));
   const int64_t raw_block = (num_data_64 + n_blocks - 1) / n_blocks;
   const int64_t block_size = ((raw_block + 63) / 64) * 64;
-#pragma omp parallel for num_threads(n_blocks) schedule(static, 1)
+#pragma omp parallel for num_threads(num_threads) schedule(static, 1)
   for (int b = 0; b < n_blocks; ++b) {
     const int64_t start_64 = static_cast<int64_t>(b) * block_size;
     if (start_64 < num_data_64) {

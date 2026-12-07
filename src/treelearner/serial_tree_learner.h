@@ -187,8 +187,13 @@ class SerialTreeLearner: public TreeLearner {
       }
     }
     const int64_t num_chunks = static_cast<int64_t>(pos);
-    const int active_threads = static_cast<int>(std::min<int64_t>(num_threads, num_chunks));
-#pragma omp parallel for num_threads(active_threads) schedule(static, 1)
+    if (num_chunks <= 1 || num_threads <= 1) {
+      for (int64_t c = 0; c < num_chunks; ++c) {
+        add_leaf_chunk(chunks[c].idx, chunks[c].cnt, chunks[c].output);
+      }
+      return;
+    }
+#pragma omp parallel for num_threads(num_threads) schedule(static, 1)
     for (int64_t c = 0; c < num_chunks; ++c) {
       add_leaf_chunk(chunks[c].idx, chunks[c].cnt, chunks[c].output);
     }
