@@ -141,12 +141,20 @@ def test_device_tree_default_engages_past_depth_12_cuda(leaves, depth):
 )
 def test_device_tree_default_reports_fallback_cuda(leaves, depth):
     # outside the depth bound the default runs the selective device levels and reports, under diag, the level each
-    # tree handed over at (dynamic R1), not a fallback line
+    # tree handed over at (dynamic R1), not a fallback line; from 16 leaves (cuda_plan key selective_r3_device) the
+    # device's own selective loop takes the tree at that level instead and reports `selective_r3_device: complete`,
+    # while a tree the levels finish keeps its hand-off line. One of the two lines per tree
+    hand_off = r"device_tree: selective hand-off at level \d+ \((binding|complete)\)"
     diag = _diag("auto", leaves, depth)
     assert "device_tree: complete" not in diag
     assert "device_tree: fallback (" not in diag, diag[-3000:]
+    assert len(re.findall(hand_off, diag)) + diag.count("selective_r3_device: complete") == 3, diag[-3000:]
+    # selective_r3_device:off: the host's selective loop takes every tree from its hand-off level
     # (8190 leaves at depth 13: the trees reach the depth limit on the device, no valid leaf left: complete)
-    assert re.search(r"device_tree: selective hand-off at level \d+ \((binding|complete)\)", diag), diag[-3000:]
+    r3_off = _diag("auto,selective_r3_device:off", leaves, depth)
+    assert not re.search(r"device_tree: fallback \((?!plan_off\))", r3_off), r3_off[-3000:]
+    assert len(re.findall(hand_off, r3_off)) == 3, r3_off[-3000:]
+    assert "selective_r3_device: complete" not in r3_off
     # device_tree:off: the host's selective loop runs every level
     off = _diag("auto,device_tree:off", leaves, depth)
     assert "device_levels: host fallback (plan_off)" in off
