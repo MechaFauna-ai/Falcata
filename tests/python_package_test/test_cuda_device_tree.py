@@ -430,10 +430,11 @@ def test_device_tree_live_grid_cuda(case, extra, live_grid, expect, graph):
     ("case", "plan", "line"),
     [
         # selective trees: the device levels up to the first binding level, then the host's selective loop
-        ("binding", "auto", "selective hand-off"),
+        ("binding", "auto,selective_r3_device:off", "selective hand-off"),
         ("unbounded", "auto,selective_r3_device:off", "selective hand-off"),
-        # ... or, by default from 128 leaves (cuda_plan key selective_r3_device, #652), the device's own selective
+        # ... or, by default from 16 leaves (cuda_plan key selective_r3_device, #652, #772), the device's own selective
         # loop: no hand-off to the host
+        ("binding", "auto", "selective_r3_device"),
         ("unbounded", "auto", "selective_r3_device"),
         # per-node masks drawn on the host: the host flow
         ("bynode", "auto,device_bynode_masks:off", "(plan_off) route=host_two_sync prefix=bynode_host_masks"),

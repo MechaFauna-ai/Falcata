@@ -232,11 +232,15 @@ def test_forest_single_job_modes_cuda(extra, mode):
 @pytest.mark.parametrize("shape", [{"num_leaves": 127, "max_depth": -1}, {"num_leaves": 40, "max_depth": 7}])
 def test_forest_single_job_takes_the_selective_device_prefix_cuda(shape):
     # unbounded depth / a binding leaf budget: selective growth, whose levels up to the first binding level run on the
-    # device in a solo tree
-    for key, want in (("", 6), (KEY_OFF, 0)):
+    # device in a solo tree. From 16 leaves (cuda_plan key selective_r3_device, on by default) the device's own
+    # selective loop then grows the tree to its leaf budget: one `selective_r3_device: complete` line per tree, no
+    # hand-off to the host. With that key off the device levels hand each tree to the host's selective loop. A slot
+    # (forest_single_job_device off) takes neither
+    for key, solo, r3, hand_off in (("", 6, 6, 0), (",selective_r3_device:off", 6, 0, 6), (KEY_OFF, 0, 0, 0)):
         lines = _diag_lines(_engage_params(cuda_plan="auto,forest_group:1" + key, **shape), 6)
-        assert sum(line.endswith("mode single job (non-slot)") for line in lines) == want
-        assert sum("device_tree: selective hand-off at level" in line for line in lines) == want
+        assert sum(line.endswith("mode single job (non-slot)") for line in lines) == solo
+        assert sum("selective_r3_device: complete" in line for line in lines) == r3
+        assert sum("device_tree: selective hand-off at level" in line for line in lines) == hand_off
         assert not any("device_tree: complete" in line for line in lines)
 
 
