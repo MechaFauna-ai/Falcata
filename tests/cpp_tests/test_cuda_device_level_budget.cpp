@@ -34,7 +34,7 @@ class DeviceBuffer {
 // from the state): it applies every valid leaf in ascending order while leaves + valid <= budget, else stops at its
 // first binding level (journal[3]) without applying it
 void CheckSelection(const std::vector<double>& gains, const std::vector<bool>& valid, const int budget,
-                    const bool final_depth = true, const bool selective = false) {
+                    const bool final_depth = true, const bool selective = false, const bool indirect = false) {
   using Falcata::kDeviceLevelJournalRecord;
   using Falcata::kDeviceTreeSharedSplits;
   using Falcata::CUDADeviceLevelConfig;
@@ -153,12 +153,18 @@ void CheckSelection(const std::vector<double>& gains, const std::vector<bool>& v
     cfg.select_gaps = select_gaps.data();
     cfg.select_capacity = leaves;
   }
+  DeviceBuffer<CUDADeviceLevelConfig> device_cfg(1);
+  const CUDADeviceLevelConfig* cfg_device = nullptr;
+  if (indirect) {
+    ASSERT_EQ(cudaMemcpy(device_cfg.data(), &cfg, sizeof(cfg), cudaMemcpyHostToDevice), cudaSuccess);
+    cfg_device = device_cfg.data();
+  }
   if (selective) {
     // the learner's launch: the level's most splits (R1: at most budget / 2) and leaves pick the select's capacity
     // (register-batched up to 1024 leaves, shared up to 4096, global beyond); the level from the state
-    LaunchDeviceLevelSelect(cfg, -1, std::max(1, std::min(leaves, budget / 2)), nullptr, leaves);
+    LaunchDeviceLevelSelect(cfg, -1, std::max(1, std::min(leaves, budget / 2)), nullptr, leaves, cfg_device);
   } else {
-    LaunchDeviceLevelSelect(cfg, level, leaves, nullptr);
+    LaunchDeviceLevelSelect(cfg, level, leaves, nullptr, 0, cfg_device);
   }
   ASSERT_EQ(cudaGetLastError(), cudaSuccess);
   ASSERT_EQ(cudaMemcpy(&state, device_state.data(), sizeof(state), cudaMemcpyDeviceToHost), cudaSuccess);
@@ -223,7 +229,7 @@ void CheckSelection(const std::vector<double>& gains, const std::vector<bool>& v
   EXPECT_EQ(state.num_gaps, gap);
   if (!final_depth || selective) return;
   // No child search at the final depth, while live_splits remains available to the tree record.
-  LaunchDeviceLevelPairs(cfg, level, leaves, nullptr);
+  LaunchDeviceLevelPairs(cfg, level, leaves, nullptr, cfg_device);
   ASSERT_EQ(cudaGetLastError(), cudaSuccess);
   ASSERT_EQ(cudaMemcpy(&state, device_state.data(), sizeof(state), cudaMemcpyDeviceToHost), cudaSuccess);
   EXPECT_EQ(state.live_splits, static_cast<int>(expected.size()));
@@ -307,6 +313,17 @@ TEST(CUDADeviceLevelBudget, SelectiveLevelsApplyWhileR1HoldsAndStopAtTheFirstBin
       SCOPED_TRACE(::testing::Message() << "leaves=" << leaves << " budget=" << budget);
       CheckSelection(gains, valid, budget, true, true);
     }
+  }
+}
+
+TEST(CUDADeviceLevelBudget, IndirectWideSelectAndPairsRespectKernelThreadLimit) {
+  // Exercise indirect (cfg_device != nullptr) shared-memory and global-scratch selects at wide levels where
+  // DeviceLevelThreads(max_splits) asks for 1024 threads; kernels that compile past 64 registers must clamp cleanly
+  // to attr.maxThreadsPerBlock instead of failing with cudaErrorLaunchOutOfResources.
+  for (const int leaves : {512, 1024, 2048, 4096}) {
+    SCOPED_TRACE(::testing::Message() << "indirect leaves=" << leaves);
+    CheckSelection(std::vector<double>(leaves, 7.0), std::vector<bool>(leaves, true), 2 * leaves - 1, true, false,
+                   true);
   }
 }
 
