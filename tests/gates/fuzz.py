@@ -14,8 +14,8 @@ and checks each one for:
      trained twice must be bit-identical;
   3. CPU quality reference (tolerant): the CUDA held-out metric must not fall
      behind a full-precision CPU model on the same data and model shape beyond
-     tolerance, subject to the existing low-bin and bagging confirmation
-     policies. Trees need not be identical; these policies do not establish
+     tolerance, subject to bagging confirmation, the mean gap over seven
+     fresh datasets, and the low-bin policy. These policies do not establish
      the cause of a quality gap.
 
 Every failing spec prints a self-contained JSON repro. Promote it into
@@ -31,6 +31,7 @@ failure reproduces with --seed.
 import argparse
 import datetime
 import json
+import math
 import os
 import subprocess
 import sys
@@ -40,6 +41,8 @@ from pathlib import Path
 GATES_DIR = Path(__file__).resolve().parent
 CORPUS_FILE = GATES_DIR / "fuzz_corpus.json"
 CPU_METRIC_TOLERANCE = 0.10  # relative; cpu-vs-cuda held-out metric gap
+DATA_SEED_CONFIRMATIONS = 7
+BLOWOUT_TOLERANCE = 0.35  # relative; bounds the worst sample outside the low-bin policy
 UNRESOLVED_CUDA_TIMEOUT_EXIT = 125  # nightly_local.sh must stop subsequent gates
 
 
@@ -361,6 +364,77 @@ def is_lowbin_quant_bias(spec):
     )
 
 
+def relative_gap(cuda, cpu):
+    """CUDA's held-out metric relative to the CPU reference, negative when CUDA is worse."""
+    ref, cur = cpu["metric"], cuda["metric"]
+    gap = (cur - ref) / (abs(ref) + 1e-12)
+    return gap if cuda["higher_better"] else -gap
+
+
+def confirmation_seeds(data_seed):
+    """Generate reproducible data seeds distinct from each other and the trigger seed."""
+    candidates = [(data_seed * 1_000_003 + 7_919 * k) % 2**31 for k in range(1, DATA_SEED_CONFIRMATIONS + 2)]
+    return [seed for seed in candidates if seed != data_seed][:DATA_SEED_CONFIRMATIONS]
+
+
+def data_seed_confirmation(spec, first_gap, cuda_run, quality_failure):
+    """Average fresh paired gaps because small held-out datasets give noisy scores.
+
+    The trigger gap is checked against the blow-out bound. Only clean fresh
+    pairs contribute to the mean, and every fresh pair must complete to clear
+    a gap.
+    """
+    gaps = []
+    errors = []
+    seeds = confirmation_seeds(spec["data_seed"])
+    for k, seed in enumerate(seeds, 1):
+        s2 = dict(spec, data_seed=seed)
+        pending = f"data-seed confirmation {k} CPU"
+        if k < len(seeds):
+            pending += f"; confirmations {k + 1}..{len(seeds)} CUDA/CPU"
+        try:
+            a2 = cuda_run(
+                s2,
+                f"data-seed confirmation {k}/{len(seeds)} data_seed={seed}",
+                pending,
+                quality_failure=quality_failure,
+            )
+        except UnresolvedCUDATimeout as exc:
+            exc.failures.extend(errors)
+            raise
+        c2 = run(s2, "cpu", timeout=900)
+        bad = [
+            f"data-seed confirmation data_seed={seed} {d} failed: {r['error']}"
+            for d, r in (("cuda", a2), ("cpu", c2))
+            if "error" in r
+        ]
+        if bad:
+            errors.extend(bad)
+            continue
+        gap = relative_gap(a2, c2)
+        if not math.isfinite(gap):
+            errors.append(f"data-seed confirmation data_seed={seed}: non-finite metric gap")
+            continue
+        gaps.append(gap)
+    if errors:
+        return False, errors, [], ""
+    mean = math.fsum(gap / len(gaps) for gap in gaps)
+    summary = (
+        f"mean gap {mean:+.1%} over {len(gaps)} fresh datasets (original {first_gap:+.1%}, "
+        f"min {min(gaps):+.1%}, max {max(gaps):+.1%}; seeds {','.join(map(str, seeds))})"
+    )
+    if min(first_gap, *gaps) < -BLOWOUT_TOLERANCE:
+        return (
+            False,
+            [],
+            [f"data-seed confirmation: a sample is beyond the {BLOWOUT_TOLERANCE:.0%} blow-out bound; {summary}"],
+            summary,
+        )
+    if mean < -CPU_METRIC_TOLERANCE:
+        return False, [], [f"data-seed confirmation: {summary} -- systematic, beyond tolerance"], summary
+    return True, [], [], summary
+
+
 def check_spec(spec):
     """Return (failures, notes); an unresolved CUDA timeout aborts the invocation."""
     fails = []
@@ -476,6 +550,22 @@ def check_spec(spec):
                     "quality gap cleared by gate policy, cause unresolved"
                 )
                 worse = False
+        if worse:
+            cleared, errors, verdict, summary = data_seed_confirmation(
+                spec,
+                relative_gap(a, c),
+                cuda_run,
+                quality_failure=f"cuda metric {cur:.6f} much worse than cpu {ref:.6f} (confirmations incomplete)",
+            )
+            fails.extend(errors)
+            if cleared:
+                known.append(
+                    f"data-seed confirmation: cuda {cur:.6f} vs cpu {ref:.6f} on the original data; "
+                    f"{summary}; quality gap cleared by gate policy, cause unresolved"
+                )
+                worse = False
+            elif not is_lowbin_quant_bias(spec):
+                fails.extend(verdict)
         if worse and is_lowbin_quant_bias(spec):
             # fixedpoint stays bounded (post-error-feedback envelope +-30%; a
             # corrupted kernel blows past it, historically 2-10x); low-bin

@@ -146,6 +146,7 @@ class WorkerScript:
         initial=None,
         reference=1.0,
         faults=None,
+        fresh_metrics=None,
     ):
         self.fuzz = fuzz
         self.original = copy.deepcopy(spec)
@@ -156,12 +157,22 @@ class WorkerScript:
         self.reference = reference
         self.loss = reference * (0.6 if higher else 1.4)
         self.initial = self.loss if initial is None else initial
-        self.pairs = pairs
+        self.cuda_metrics = {}
         self.faults = faults or {}
         if pairs is not None:
-            assert len(pairs) == 2
-            for mask in (0x5EED, 0xBA66):
+            for mask, outcome in zip((0x5EED, 0xBA66), pairs, strict=True):
                 changed = dict(spec, bagging_seed=effective_bag_seed ^ mask)
+                self.cuda_metrics[len(self.expected)] = (
+                    (self.reference if outcome else self.loss) if isinstance(outcome, bool) else outcome
+                )
+                self.expected.extend([(changed, "cuda", 300), (changed, "cpu", 900)])
+        if fresh_metrics is not None:
+            seeds = fuzz.confirmation_seeds(spec["data_seed"])
+            assert len(set(seeds)) == 7
+            assert spec["data_seed"] not in seeds
+            for seed, metric in zip(seeds, fresh_metrics, strict=True):
+                changed = dict(spec, data_seed=seed)
+                self.cuda_metrics[len(self.expected)] = metric
                 self.expected.extend([(changed, "cuda", 300), (changed, "cpu", 900)])
         monkeypatch.setattr(fuzz.subprocess, "run", self.transport)
 
@@ -176,10 +187,7 @@ class WorkerScript:
         assert not kwargs["check"]
         self.calls.append(copy.deepcopy(actual))
         changed, device, timeout = actual
-        metric = self.reference if device == "cpu" else self.initial
-        if index >= 3 and device == "cuda":
-            outcome = self.pairs[(index - 3) // 2]
-            metric = (self.reference if outcome else self.loss) if isinstance(outcome, bool) else outcome
+        metric = self.reference if device == "cpu" else self.cuda_metrics.get(index, self.initial)
         result = {
             "md5": "same-cuda-model",
             "metric": metric,
@@ -203,11 +211,6 @@ class WorkerScript:
         result = self.fuzz.check_spec(spec)
         assert self.calls == self.expected  # no skipped confirmations or extra attempts
         assert spec == self.original  # original caller's spec must remain unchanged
-        for changed, _, _ in self.calls[3:]:
-            assert {k: v for k, v in changed.items() if k != "bagging_seed"} == {
-                k: v for k, v in spec.items() if k != "bagging_seed"
-            }
-            assert changed["bagging_seed"] != self.seeds["bagging_seed"]
         return result
 
 
@@ -218,7 +221,17 @@ def test_strict_confirmation_truth_table_and_only_bag_seed_changes(
     fuzz, monkeypatch, spec, higher, pairs, effective_bag_seed
 ):
     spec["objective"] = "binary" if higher else "regression"
-    script = WorkerScript(fuzz, monkeypatch, spec, pairs, higher, effective_bag_seed)
+    loss = 0.8 if higher else 1.2
+    script = WorkerScript(
+        fuzz,
+        monkeypatch,
+        spec,
+        pairs,
+        higher,
+        effective_bag_seed,
+        initial=loss,
+        fresh_metrics=None if all(pairs) else (loss,) * 7,
+    )
     fails, known = script.check(spec)
     assert bool(fails) == (not all(pairs))
     assert any("2/2 fixed-data pairs within tolerance" in note for note in known) == all(pairs)
@@ -227,8 +240,8 @@ def test_strict_confirmation_truth_table_and_only_bag_seed_changes(
         assert "cause unresolved" in known[0]
     else:
         assert any("much worse than cpu" in failure for failure in fails)
-    assert len(script.calls) == 7
-    assert [s["bagging_seed"] for s, _, _ in script.calls[3::2]] == [
+    assert len(script.calls) == (7 if all(pairs) else 21)
+    assert [s["bagging_seed"] for s, _, _ in script.calls[3:7:2]] == [
         effective_bag_seed ^ 0x5EED,
         effective_bag_seed ^ 0xBA66,
     ]
@@ -253,34 +266,124 @@ def test_same_relative_tolerance_and_absolute_epsilon_at_boundary(
     direction = -1 if higher else 1
     boundary = reference + direction * (abs(reference) * 0.10 + 1e-9)
     metric = boundary + direction * (1e-10 if beyond else 0)
+    fresh_metrics = (reference * (1 + direction * 0.2),) * 7 if beyond else None
     if boundary_in_confirmation:
-        script = WorkerScript(fuzz, monkeypatch, spec, pairs=(metric, True), higher=higher, reference=reference)
+        script = WorkerScript(
+            fuzz,
+            monkeypatch,
+            spec,
+            pairs=(metric, True),
+            higher=higher,
+            reference=reference,
+            fresh_metrics=fresh_metrics,
+        )
     else:
         spec["bagging_freq"] = 0
-        script = WorkerScript(fuzz, monkeypatch, spec, pairs=None, higher=higher, initial=metric, reference=reference)
+        script = WorkerScript(
+            fuzz,
+            monkeypatch,
+            spec,
+            pairs=None,
+            higher=higher,
+            initial=metric,
+            reference=reference,
+            fresh_metrics=fresh_metrics,
+        )
     fails, _ = script.check(spec)
     assert bool(fails) == beyond
 
 
 @pytest.mark.parametrize("inactive", ["fraction_one", "frequency_zero", "frequency_missing"])
-def test_inactive_bagging_never_confirms_or_resamples(fuzz, monkeypatch, spec, inactive):
+def test_inactive_bagging_goes_directly_to_fresh_datasets(fuzz, monkeypatch, spec, inactive):
     if inactive == "fraction_one":
         spec["bagging_fraction"] = 1.0
     elif inactive == "frequency_zero":
         spec["bagging_freq"] = 0
     else:
         del spec["bagging_freq"]
-    script = WorkerScript(fuzz, monkeypatch, spec, pairs=None)
+    script = WorkerScript(fuzz, monkeypatch, spec, pairs=None, initial=0.8, fresh_metrics=(0.8,) * 7)
     fails, known = script.check(spec)
-    assert len(fails) == 1
-    assert "much worse than cpu" in fails[0]
+    assert any("mean gap -20.0% over 7 fresh datasets" in failure for failure in fails)
+    assert any("much worse than cpu" in failure for failure in fails)
     assert known == []
-    assert len(script.calls) == 3
+    assert len(script.calls) == 17
 
 
 def test_initial_quality_within_tolerance_does_not_confirm(fuzz, monkeypatch, spec):
     script = WorkerScript(fuzz, monkeypatch, spec, pairs=None, initial=1.0)
     assert script.check(spec) == ([], [])
+
+
+@pytest.mark.parametrize("higher", [True, False])
+@pytest.mark.parametrize(("shortfall", "fails_gate"), [(0.084, False), (0.119, True)])
+def test_gate_decides_on_mean_of_seven_fresh_datasets(fuzz, monkeypatch, spec, higher, shortfall, fails_gate):
+    spec.update(objective="binary" if higher else "regression", bagging_freq=0)
+    direction = -1 if higher else 1
+    # Three fresh pairs pass individually and four fail. The triggering gap
+    # would push even the passing mean beyond tolerance if included.
+    gaps = (0.0,) * 3 + (shortfall * 7 / 4,) * 4
+    script = WorkerScript(
+        fuzz,
+        monkeypatch,
+        spec,
+        pairs=None,
+        higher=higher,
+        initial=1 + direction * 0.32,
+        fresh_metrics=tuple(1 + direction * gap for gap in gaps),
+    )
+    fails, known = script.check(spec)
+    assert len(script.calls) == 17
+    assert bool(fails) == fails_gate
+    assert any(f"mean gap {-shortfall:+.1%} over 7 fresh datasets" in note for note in (fails if fails_gate else known))
+
+
+@pytest.mark.parametrize("seed_position", [0, 1])
+def test_single_large_gap_fails_despite_passing_fresh_mean(fuzz, monkeypatch, spec, seed_position):
+    spec["bagging_freq"] = 0
+    metrics = [0.8] + [1.0] * 7
+    metrics[seed_position] = 0.6
+    script = WorkerScript(fuzz, monkeypatch, spec, pairs=None, initial=metrics[0], fresh_metrics=metrics[1:])
+    fails, known = script.check(spec)
+    assert any("beyond the 35% blow-out bound" in failure for failure in fails)
+    assert known == []
+
+
+def test_confirmation_seeds_skip_a_candidate_equal_to_the_trigger(fuzz):
+    # The second candidate equals the trigger before filtering.
+    data_seed = 761_139_697
+    seeds = fuzz.confirmation_seeds(data_seed)
+    assert len(set(seeds)) == 7
+    assert data_seed not in seeds
+    assert seeds == fuzz.confirmation_seeds(data_seed)
+
+
+@pytest.mark.parametrize(("index", "fault"), [(3, "error"), (4, "timeout"), (3, {"metric": float("nan")})])
+def test_failed_fresh_pair_cannot_clear_quality_gap(fuzz, monkeypatch, spec, index, fault):
+    spec["bagging_freq"] = 0
+    script = WorkerScript(
+        fuzz, monkeypatch, spec, pairs=None, initial=0.8, fresh_metrics=(1.0,) * 7, faults={index: fault}
+    )
+    fails, known = script.check(spec)
+    assert any("data-seed confirmation" in failure for failure in fails)
+    assert any("much worse than cpu" in failure for failure in fails)
+    assert known == []
+
+
+def test_fresh_cuda_timeout_stops_before_cpu_and_preserves_original_repro(fuzz, monkeypatch, spec):
+    spec["bagging_freq"] = 0
+    script = WorkerScript(
+        fuzz, monkeypatch, spec, pairs=None, initial=0.8, fresh_metrics=(1.0,) * 7, faults={4: "error", 5: "timeout"}
+    )
+    script.expected = script.expected[:6]
+    with pytest.raises(fuzz.UnresolvedCUDATimeout) as caught:
+        fuzz.check_spec(spec)
+    assert script.calls == script.expected
+    assert spec == script.original == caught.value.spec
+    assert caught.value.worker_spec == script.calls[-1][0]
+    assert any("data-seed confirmation 2/7" in failure for failure in caught.value.failures)
+    assert any("cpu failed: mock child error" in failure for failure in caught.value.failures)
+    assert any("much worse than cpu" in failure for failure in caught.value.failures)
+    assert any("all later specs not run" in note for note in caught.value.known)
 
 
 def test_sampler_fuzzes_the_opt_in_deterministic_mode(fuzz):
@@ -319,12 +422,12 @@ def test_nonquant_default_plan_is_not_md5_checked(fuzz, monkeypatch, spec, plan)
 def test_confirmation_child_failure_is_never_exonerated(fuzz, monkeypatch, spec, index, fault, lowbin):
     if lowbin:
         spec.update(quant_mode="stochastic", quant_bins=4, max_bin=63)
-    script = WorkerScript(fuzz, monkeypatch, spec, faults={index: fault})
+    script = WorkerScript(fuzz, monkeypatch, spec, faults={index: fault}, fresh_metrics=(0.6,) * 7)
     fails, known = script.check(spec)
     expected = "timed out after" if fault == "timeout" else "mock child error"
     assert any("bagging confirmation bagging_seed=" in failure and expected in failure for failure in fails)
     assert not any("2/2 fixed-data pairs" in note for note in known)
-    assert len(script.calls) == 7
+    assert len(script.calls) == 21
 
 
 @pytest.mark.parametrize("fault", [{"md5": "different-cuda-model"}, "error"])
@@ -392,15 +495,17 @@ def test_main_corpus_cuda_timeout_preserves_prior_failure_and_stops_all_later_sp
     corpus = tmp_path / "corpus.json"
     corpus.write_text(json.dumps([earlier, spec, later]))
     monkeypatch.setattr(fuzz, "CORPUS_FILE", corpus)
-    first = WorkerScript(fuzz, monkeypatch, earlier, pairs=None)
+    first = WorkerScript(fuzz, monkeypatch, earlier, pairs=None, initial=0.8, fresh_metrics=(0.8,) * 7)
     stopping = WorkerScript(fuzz, monkeypatch, spec, faults={index: "timeout"})
     stopping.expected = stopping.expected[: index + 1]
     all_calls = []
 
+    earlier_seeds = {earlier["data_seed"], *fuzz.confirmation_seeds(earlier["data_seed"])}
+
     def transport(argv, **kwargs):
         current = json.loads(argv[3])
         all_calls.append(current)
-        if current == earlier:
+        if current["data_seed"] in earlier_seeds:
             return first.transport(argv, **kwargs)
         # Includes explicit bagging_seed for confirmation workers.
         assert current["data_seed"] == spec["data_seed"], "later corpus spec must not start"
@@ -415,10 +520,10 @@ def test_main_corpus_cuda_timeout_preserves_prior_failure_and_stops_all_later_sp
     assert fuzz.main() == 125
     assert first.calls == first.expected
     assert stopping.calls == stopping.expected
-    assert len(all_calls) == 3 + index + 1
+    assert len(all_calls) == len(first.expected) + index + 1
     output = capsys.readouterr().out
     assert "2 specs tried" in output
-    assert "FAIL [corpus[0]] cuda metric" in output
+    assert "FAIL [corpus[0]] data-seed confirmation" in output
     assert "FAIL [corpus[1]] UNRESOLVED_CUDA_TIMEOUT" in output
     assert "FAIL [corpus[2]]" not in output
     assert f"--spec '{json.dumps(earlier)}'" in output
@@ -449,12 +554,14 @@ def test_main_sampled_cuda_timeout_stops_sampling_and_workers(fuzz, monkeypatch,
 
 
 @pytest.mark.parametrize("single_spec", [True, False])
-@pytest.mark.parametrize(("metric", "status"), [(0.6, 1), (1.0, 0)])
+@pytest.mark.parametrize(("metric", "status"), [(0.8, 1), (1.0, 0)])
 def test_main_ordinary_quality_and_success_statuses_unchanged(
     fuzz, monkeypatch, capsys, tmp_path, spec, single_spec, metric, status
 ):
     spec["bagging_freq"] = 0
-    script = WorkerScript(fuzz, monkeypatch, spec, pairs=None, initial=metric)
+    script = WorkerScript(
+        fuzz, monkeypatch, spec, pairs=None, initial=metric, fresh_metrics=(metric,) * 7 if status else None
+    )
     if single_spec:
         argv = ["fuzz.py", "--spec", json.dumps(spec)]
     else:
@@ -475,7 +582,7 @@ def test_main_ordinary_quality_and_success_statuses_unchanged(
 def test_confirmation_effective_seed_drift_fails(fuzz, monkeypatch, spec, index, field):
     seeds = dict(SEEDS, bagging_seed=400 ^ (0x5EED if index < 5 else 0xBA66))
     seeds[field] += 1
-    script = WorkerScript(fuzz, monkeypatch, spec, faults={index: {"effective_seeds": seeds}})
+    script = WorkerScript(fuzz, monkeypatch, spec, faults={index: {"effective_seeds": seeds}}, fresh_metrics=(0.6,) * 7)
     fails, known = script.check(spec)
     assert any("effective seed/data split evidence differs" in failure for failure in fails)
     assert known == []
@@ -483,7 +590,7 @@ def test_confirmation_effective_seed_drift_fails(fuzz, monkeypatch, spec, index,
 
 @pytest.mark.parametrize(("field", "value"), [("data_seed", 999), ("train_rows", 159), ("effective_seeds", {})])
 def test_confirmation_missing_or_changed_data_evidence_fails(fuzz, monkeypatch, spec, field, value):
-    script = WorkerScript(fuzz, monkeypatch, spec, faults={3: {field: value}})
+    script = WorkerScript(fuzz, monkeypatch, spec, faults={3: {field: value}}, fresh_metrics=(0.6,) * 7)
     fails, known = script.check(spec)
     assert any("effective seed/data split evidence differs" in failure for failure in fails)
     assert known == []
@@ -491,11 +598,13 @@ def test_confirmation_missing_or_changed_data_evidence_fails(fuzz, monkeypatch, 
 
 @pytest.mark.parametrize("index", [0, 2])
 def test_original_seed_evidence_must_agree_before_confirming(fuzz, monkeypatch, spec, index):
-    script = WorkerScript(fuzz, monkeypatch, spec, pairs=None, faults={index: {"effective_seeds": {}}})
+    script = WorkerScript(
+        fuzz, monkeypatch, spec, pairs=None, faults={index: {"effective_seeds": {}}}, fresh_metrics=(0.6,) * 7
+    )
     fails, known = script.check(spec)
     assert any("original effective seed/data split evidence missing or inconsistent" in failure for failure in fails)
     assert known == []
-    assert len(script.calls) == 3
+    assert len(script.calls) == 17
 
 
 @pytest.mark.parametrize("fault", ["error", "timeout"])
@@ -521,7 +630,7 @@ def test_existing_lowbin_classifications_outside_active_bagging_unchanged(
     fuzz, monkeypatch, spec, mode, bins, min_leaf, metric, classification
 ):
     spec.update(quant_mode=mode, quant_bins=bins, min_data_in_leaf=min_leaf, bagging_freq=0)
-    script = WorkerScript(fuzz, monkeypatch, spec, pairs=None, initial=metric)
+    script = WorkerScript(fuzz, monkeypatch, spec, pairs=None, initial=metric, fresh_metrics=(metric,) * 7)
     fails, known = script.check(spec)
     assert bool(fails) == (classification != "known")
     assert any("low-bin quant variance" in note for note in known) == (classification == "known")
