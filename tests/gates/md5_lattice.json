@@ -203,8 +203,8 @@
    "metric_name": "ova_logloss"
   },
   "graph/rf-fixedpoint-bagged": {
-   "md5": "f5a76cfa40d12c6bb58d3fc92ffcbdbe",
-   "metric": 0.848742,
+   "md5": "2c2280fec11d443cec760d52d78e1a43",
+   "metric": 0.872328,
    "metric_name": "mlogloss"
   },
   "graph12/quant": {
@@ -442,8 +442,8 @@
    "metric_name": "auc"
   },
   "route/r09b-rf-mc": {
-   "md5": "7ad4ae030aad97f2084096494e54d873",
-   "metric": 1.061927,
+   "md5": "819fc08359d7c12801bb0ba5602e77de",
+   "metric": 0.617417,
    "metric_name": "mlogloss"
   },
   "route/r12-vector": {
