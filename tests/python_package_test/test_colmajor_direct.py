@@ -70,6 +70,10 @@ THRESHOLD_ONLY = "auto,view_pair_rule:off"
 
 OFF = "auto,colmajor_direct:off"
 
+# the pair-joint construct's diag line, from a host level or a device level: since #772 a tree of 16 leaves or more
+# finishes on the device (cuda_plan key selective_r3_device) and may run no host level at all
+PAIR_JOINT = re.compile(r"quantized construct: pair_hist(?: \(device levels\))? kernel")
+
 
 def _data(shape, seed=0):
     rows, cols, values, _ = SHAPES[shape]
@@ -326,7 +330,7 @@ def test_view_pair_rule_cuda(shape, fraction, regime):
         # the prediction is the construct's own choice: served runs the pair-joint kernel, not served never does
         served = "): served" in out and "): not served" not in out
         assert served == (regime == STORE), out[-3000:]
-        assert ("quantized construct: pair_hist kernel" in out) == (regime == STORE), out[-3000:]
+        assert bool(PAIR_JOINT.search(out)) == (regime == STORE), out[-3000:]
     off, md5_off_rule = _child(shape, plan=THRESHOLD_ONLY, feature_fraction=fraction)
     assert off.count(MASK if fraction >= 0.85 else STORE) == 1, off[-3000:]
     assert md5 == md5_off_rule == _md5_off(shape, (None,), feature_fraction=fraction)
@@ -343,7 +347,7 @@ def test_view_pair_rule_declines_where_the_construct_always_does_cuda(plan_keys)
     out, md5 = _child("chunked", plan=plan, feature_fraction=0.9)
     assert out.count(MASK) == 1, out[-3000:]
     assert STORE not in out, out[-3000:]
-    assert "quantized construct: pair_hist kernel" not in out, out[-3000:]
+    assert not PAIR_JOINT.search(out), out[-3000:]
     assert md5 == _child("chunked", plan=f"{OFF},{plan_keys}", feature_fraction=0.9)[1]
 
 
