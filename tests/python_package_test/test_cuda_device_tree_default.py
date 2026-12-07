@@ -149,6 +149,8 @@ def test_device_tree_default_reports_fallback_cuda(leaves, depth):
     assert "device_tree: complete" not in diag
     assert "device_tree: fallback (" not in diag, diag[-3000:]
     assert len(re.findall(hand_off, diag)) + diag.count("selective_r3_device: complete") == 3, diag[-3000:]
+    # every case has 16 leaves or more, so a tree that reaches a binding level is never the host's
+    assert "(binding)" not in diag, diag[-3000:]
     # selective_r3_device:off: the host's selective loop takes every tree from its hand-off level
     # (8190 leaves at depth 13: the trees reach the depth limit on the device, no valid leaf left: complete)
     r3_off = _diag("auto,selective_r3_device:off", leaves, depth)
