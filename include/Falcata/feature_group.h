@@ -49,9 +49,11 @@ class FeatureGroup {
     std::vector<std::unique_ptr<BinMapper>>* bin_mappers,
     data_size_t num_data, int group_id,
     bool stage_efb_verify = false,
-    bool is_enable_sparse = true) :
+    bool is_enable_sparse = true,
+    bool defer_efb_stage_for_gpu = false) :
     num_feature_(num_feature), is_multi_val_(is_multi_val > 0), is_sparse_(false),
-    efb_stage_separate_(stage_efb_verify && is_multi_val <= 0 && num_feature > 1) {
+    efb_stage_separate_(stage_efb_verify && !defer_efb_stage_for_gpu && is_multi_val <= 0 && num_feature > 1),
+    efb_verify_pending_(stage_efb_verify && defer_efb_stage_for_gpu && is_multi_val <= 0 && num_feature > 1) {
     CHECK_EQ(static_cast<int>(bin_mappers->size()), num_feature);
     auto& ref_bin_mappers = *bin_mappers;
     double sum_sparse_rate = 0.0f;
@@ -119,11 +121,13 @@ class FeatureGroup {
 
   FeatureGroup(const FeatureGroup& other, int num_data, bool zero_init = true) {
     CHECK(!other.efb_stage_separate_);
+    CHECK(!other.efb_verify_pending_);
     num_feature_ = other.num_feature_;
     is_multi_val_ = other.is_multi_val_;
     is_dense_multi_val_ = other.is_dense_multi_val_;
     is_sparse_ = other.is_sparse_;
     efb_stage_separate_ = false;
+    efb_verify_pending_ = false;
     num_total_bin_ = other.num_total_bin_;
     bin_offsets_ = other.bin_offsets_;
 
@@ -375,6 +379,32 @@ class FeatureGroup {
 
   inline bool efb_stage_separate() const { return efb_stage_separate_; }
 
+  inline bool efb_verify_pending() const { return efb_verify_pending_; }
+
+  inline void ClearPendingEFBVerify() { efb_verify_pending_ = false; }
+
+  /*!
+   * \brief Switch an optimistically GPU-verified bundle into host-staged EFB
+   *        mode (drops bin_data_ and allocates temporary per-subfeature bins).
+   */
+  inline void ConvertPendingEFBToStaged(data_size_t num_data,
+                                        bool is_enable_sparse,
+                                        int num_push_threads) {
+    CHECK(efb_verify_pending_);
+    CHECK(!is_multi_val_);
+    bin_data_.reset();
+    efb_verify_pending_ = false;
+    efb_stage_separate_ = true;
+    AllocateSubFeatureBins(num_data, true, is_enable_sparse);
+    ReservePushThreads(num_push_threads);
+  }
+
+  inline void ZeroBinDataForReplay() {
+    if (bin_data_ != nullptr) {
+      bin_data_->ZeroData();
+    }
+  }
+
   /*!
   * \brief Initialize for pushing in a streaming fashion.  By default, no action needed.
   * \param num_thread The number of external threads that will be calling the push APIs
@@ -567,6 +597,7 @@ class FeatureGroup {
    */
   void FinalizeStagedEFBBundle(
       data_size_t num_data,
+      bool force_dense_output,
       std::vector<std::unique_ptr<FeatureGroup>>* ejected_groups,
       std::vector<int>* kept_sub_indices,
       std::vector<int>* ejected_sub_indices) {
@@ -582,39 +613,57 @@ class FeatureGroup {
 
     // Sub-feature 0 always anchors the bundle.
     kept_sub_indices->push_back(0);
-    multi_bin_data_[0]->ForEachNonZero(
-        num_data, [&occupied](data_size_t r, uint32_t) {
+    VisitNonZeroFast(
+        multi_bin_data_[0].get(), num_data, [&occupied](data_size_t r, uint32_t) {
           occupied[static_cast<size_t>(r) >> 6] |= (uint64_t{1} << (r & 63));
           return true;
         });
 
     for (int sub = 1; sub < num_feature_; ++sub) {
-      const bool no_collision = multi_bin_data_[sub]->ForEachNonZero(
-          num_data, [&occupied](data_size_t r, uint32_t) {
+      const bool no_collision = VisitNonZeroFast(
+          multi_bin_data_[sub].get(), num_data, [&occupied](data_size_t r, uint32_t) {
             return (occupied[static_cast<size_t>(r) >> 6] & (uint64_t{1} << (r & 63))) == 0u;
           });
       if (!no_collision) {
         ejected_sub_indices->push_back(sub);
       } else {
         kept_sub_indices->push_back(sub);
-        multi_bin_data_[sub]->ForEachNonZero(
-            num_data, [&occupied](data_size_t r, uint32_t) {
+        VisitNonZeroFast(
+            multi_bin_data_[sub].get(), num_data, [&occupied](data_size_t r, uint32_t) {
               occupied[static_cast<size_t>(r) >> 6] |= (uint64_t{1} << (r & 63));
               return true;
             });
       }
     }
 
-    // Eject colliding sub-features into 1-feature groups reusing their Bins directly.
+    auto maybe_materialize_dense = [num_data, force_dense_output](
+        const BinMapper* mapper, std::unique_ptr<Bin> bin) -> std::unique_ptr<Bin> {
+      uint8_t bt = 0;
+      if (!force_dense_output || bin->DenseData(&bt) != nullptr) {
+        return bin;
+      }
+      const int total_bin = 1 + mapper->num_bin() - (mapper->GetMostFreqBin() == 0 ? 1 : 0);
+      std::unique_ptr<Bin> dense(Bin::CreateDenseBin(num_data, total_bin, true));
+      ScatterBinToDense(bin.get(), num_data, 1u, dense.get());
+      dense->SetLoadedFromRawData();
+      return dense;
+    };
+
+    // Eject colliding sub-features into 1-feature groups reusing their Bins directly
+    // (or materializing dense storage on CUDA when temporary staging used SparseBin).
     for (int ej : *ejected_sub_indices) {
+      std::unique_ptr<BinMapper> ej_mapper = std::move(bin_mappers_[ej]);
+      std::unique_ptr<Bin> ej_bin =
+          maybe_materialize_dense(ej_mapper.get(), std::move(multi_bin_data_[ej]));
       ejected_groups->emplace_back(
-          new FeatureGroup(std::move(bin_mappers_[ej]), std::move(multi_bin_data_[ej])));
+          new FeatureGroup(std::move(ej_mapper), std::move(ej_bin)));
     }
 
     if (kept_sub_indices->size() == 1) {
       const int k0 = (*kept_sub_indices)[0];
       std::unique_ptr<BinMapper> m0 = std::move(bin_mappers_[k0]);
-      std::unique_ptr<Bin> b0 = std::move(multi_bin_data_[k0]);
+      std::unique_ptr<Bin> b0 =
+          maybe_materialize_dense(m0.get(), std::move(multi_bin_data_[k0]));
       bin_mappers_.clear();
       bin_mappers_.emplace_back(std::move(m0));
       num_feature_ = 1;
@@ -651,16 +700,41 @@ class FeatureGroup {
     num_feature_ = static_cast<int>(bin_mappers_.size());
     is_sparse_ = false;
     bin_data_.reset(Bin::CreateDenseBin(num_data, num_total_bin_, true));
-    bin_data_->ReservePushThreads(1);
-    for (int sub = 0; sub < num_feature_; ++sub) {
-      const uint32_t offset = bin_offsets_[sub];
-      multi_bin_data_[sub]->ForEachNonZero(
-          num_data, [this, offset](data_size_t r, uint32_t v) {
-            bin_data_->Push(0, r, (v - 1u) + offset);
-            return true;
-          });
+    uint8_t dst_bit_type = 0;
+    const bool direct_dense = (bin_data_->DenseData(&dst_bit_type) != nullptr);
+    if (direct_dense) {
+      bool scattered = false;
+#ifdef _OPENMP
+      const int nthreads = OMP_NUM_THREADS();
+      if (!omp_in_parallel() && nthreads > 1 && dst_bit_type >= 8 && num_feature_ >= 4) {
+        // Kept sub-features are proven disjoint across all rows; for >= 8-bit
+        // storage each row owns an independent byte/word so scattering in
+        // parallel across sub-features is race-free.
+        #pragma omp parallel for num_threads(nthreads) schedule(dynamic)
+        for (int sub = 0; sub < num_feature_; ++sub) {
+          ScatterBinToDense(multi_bin_data_[sub].get(), num_data, bin_offsets_[sub], bin_data_.get());
+        }
+        scattered = true;
+      }
+#endif  // _OPENMP
+      if (!scattered) {
+        for (int sub = 0; sub < num_feature_; ++sub) {
+          ScatterBinToDense(multi_bin_data_[sub].get(), num_data, bin_offsets_[sub], bin_data_.get());
+        }
+      }
+      bin_data_->SetLoadedFromRawData();
+    } else {
+      bin_data_->ReservePushThreads(1);
+      for (int sub = 0; sub < num_feature_; ++sub) {
+        const uint32_t offset = bin_offsets_[sub];
+        multi_bin_data_[sub]->ForEachNonZero(
+            num_data, [this, offset](data_size_t r, uint32_t v) {
+              bin_data_->Push(0, r, (v - 1u) + offset);
+              return true;
+            });
+      }
+      bin_data_->FinishLoad();
     }
-    bin_data_->FinishLoad();
     multi_bin_data_.clear();
     efb_stage_separate_ = false;
   }
@@ -897,6 +971,80 @@ class FeatureGroup {
   }
 
  private:
+  template <typename Fn>
+  static bool VisitNonZeroFast(const Bin* bin, data_size_t num_data, Fn&& fn) {
+    uint8_t bit_type = 0;
+    if (const void* raw = bin->DenseData(&bit_type); raw != nullptr) {
+      if (bit_type == 4) {
+        const uint8_t* ptr = reinterpret_cast<const uint8_t*>(raw);
+        for (data_size_t r = 0; r < num_data; ++r) {
+          const uint32_t v = (ptr[r >> 1] >> ((r & 1) << 2)) & 0xfu;
+          if (v != 0u && !fn(r, v)) {
+            return false;
+          }
+        }
+        return true;
+      } else if (bit_type == 8) {
+        const uint8_t* ptr = reinterpret_cast<const uint8_t*>(raw);
+        for (data_size_t r = 0; r < num_data; ++r) {
+          if (ptr[r] != 0u && !fn(r, ptr[r])) {
+            return false;
+          }
+        }
+        return true;
+      } else if (bit_type == 16) {
+        const uint16_t* ptr = reinterpret_cast<const uint16_t*>(raw);
+        for (data_size_t r = 0; r < num_data; ++r) {
+          if (ptr[r] != 0u && !fn(r, ptr[r])) {
+            return false;
+          }
+        }
+        return true;
+      } else if (bit_type == 32) {
+        const uint32_t* ptr = reinterpret_cast<const uint32_t*>(raw);
+        for (data_size_t r = 0; r < num_data; ++r) {
+          if (ptr[r] != 0u && !fn(r, ptr[r])) {
+            return false;
+          }
+        }
+        return true;
+      }
+    }
+    return bin->ForEachNonZero(num_data, fn);
+  }
+
+  static void ScatterBinToDense(const Bin* src, data_size_t num_data,
+                                uint32_t offset, Bin* dst) {
+    uint8_t dst_bit_type = 0;
+    CHECK_NOTNULL(dst->DenseData(&dst_bit_type));
+    void* raw_dst = dst->get_data();
+    if (dst_bit_type == 4) {
+      uint8_t* out = reinterpret_cast<uint8_t*>(raw_dst);
+      VisitNonZeroFast(src, num_data, [out, offset](data_size_t r, uint32_t v) {
+        out[r >> 1] |= static_cast<uint8_t>(((v - 1u) + offset) << ((r & 1) << 2));
+        return true;
+      });
+    } else if (dst_bit_type == 8) {
+      uint8_t* out = reinterpret_cast<uint8_t*>(raw_dst);
+      VisitNonZeroFast(src, num_data, [out, offset](data_size_t r, uint32_t v) {
+        out[r] = static_cast<uint8_t>((v - 1u) + offset);
+        return true;
+      });
+    } else if (dst_bit_type == 16) {
+      uint16_t* out = reinterpret_cast<uint16_t*>(raw_dst);
+      VisitNonZeroFast(src, num_data, [out, offset](data_size_t r, uint32_t v) {
+        out[r] = static_cast<uint16_t>((v - 1u) + offset);
+        return true;
+      });
+    } else {
+      uint32_t* out = reinterpret_cast<uint32_t*>(raw_dst);
+      VisitNonZeroFast(src, num_data, [out, offset](data_size_t r, uint32_t v) {
+        out[r] = (v - 1u) + offset;
+        return true;
+      });
+    }
+  }
+
   void AllocateSubFeatureBins(int num_data, bool zero_init, bool is_enable_sparse = true) {
     multi_bin_data_.clear();
     for (int i = 0; i < num_feature_; ++i) {
@@ -945,6 +1093,8 @@ class FeatureGroup {
   bool is_sparse_;
   /*! \brief Temporary per-subfeature staging before FinishLoad verifies EFB bundles */
   bool efb_stage_separate_ = false;
+  /*! \brief Optimistic GPU-binner EFB collision verification pending */
+  bool efb_verify_pending_ = false;
   int num_total_bin_;
 };
 

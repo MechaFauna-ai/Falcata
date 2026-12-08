@@ -250,7 +250,11 @@ def test_edge_cases_early_stop_zero_threshold_and_fallback_dtypes():
             inner_es.predict(Xn),
         )
 
-    # Non-native endianness and integer dtype fall back cleanly
+    # Non-native endianness, read-only buffer, and integer dtype fall back / work cleanly
+    X_ro = X_tiny.copy()
+    X_ro.setflags(write=False)
+    np.testing.assert_array_equal(bst.predict(X_ro, device="cpu"), ref)
+    np.testing.assert_array_equal(bst.predict(X_ro[:1], device="cpu"), ref[:1])
     X_be = X_tiny.astype(">f8")
     np.testing.assert_array_equal(bst.predict(X_be, device="cpu"), ref)
     X_i32 = np.ones((4, 6), dtype=np.int32)
@@ -320,3 +324,99 @@ def test_concurrent_single_row_and_small_batch_predict():
 
     with ThreadPoolExecutor(max_workers=8) as pool:
         list(pool.map(_worker, range(28)))
+
+
+def test_fast_config_cache_reuse_bounds_and_invalidation():
+    X_train, y_train, params = _make_dataset(909, 250, 10, "binary")
+    bst = flc.train(params, flc.Dataset(X_train, label=y_train), num_boost_round=12)
+    X1 = np.ascontiguousarray(X_train[:1])
+    X10 = np.ascontiguousarray(X_train[:10])
+    X50 = np.ascontiguousarray(X_train[:50])
+
+    # Different batch sizes with the same layout/dtype/params share one cached FastConfig
+    assert len(bst._fast_predict_cache) == 0
+    p1 = bst.predict(X1, device="cpu")
+    assert len(bst._fast_predict_cache) == 1
+    p10 = bst.predict(X10, device="cpu")
+    p50 = bst.predict(X50, device="cpu")
+    assert len(bst._fast_predict_cache) == 1
+    np.testing.assert_array_equal(p1, p10[:1])
+    np.testing.assert_array_equal(p10, p50[:10])
+
+    # Cache stays bounded when queried with >8 distinct configurations
+    for k in range(1, 13):
+        got = bst.predict(X1, num_iteration=k, device="cpu")
+        ref = _InnerPredictor.from_booster(bst, pred_parameter={}).predict(X1, num_iteration=k)
+        np.testing.assert_array_equal(got, ref)
+    assert len(bst._fast_predict_cache) <= 8
+
+    # set_leaf_output invalidates cached FastConfig and updates predictions immediately
+    before_leaf = bst.predict(X10, raw_score=True, device="cpu")
+    bst.set_leaf_output(0, 0, bst.get_leaf_output(0, 0) + 5.0)
+    assert len(bst._fast_predict_cache) == 0
+    after_leaf = bst.predict(X10, raw_score=True, device="cpu")
+    assert not np.array_equal(before_leaf, after_leaf)
+    np.testing.assert_array_equal(
+        after_leaf, _InnerPredictor.from_booster(bst, pred_parameter={}).predict(X10, raw_score=True)
+    )
+
+    # shuffle_models invalidates cached FastConfig
+    bst.shuffle_models(0, 6)
+    assert len(bst._fast_predict_cache) == 0
+    np.testing.assert_array_equal(
+        bst.predict(X10, raw_score=True, device="cpu"),
+        _InnerPredictor.from_booster(bst, pred_parameter={}).predict(X10, raw_score=True),
+    )
+
+    # free_dataset (on a training booster) and model_from_binary invalidate cached FastConfig
+    train_bst = flc.train(params, flc.Dataset(X_train, label=y_train), num_boost_round=6, keep_training_booster=True)
+    train_bst.predict(X1, device="cpu")
+    assert len(train_bst._fast_predict_cache) == 1
+    train_bst.free_dataset()
+    assert len(train_bst._fast_predict_cache) == 0
+    np.testing.assert_array_equal(
+        train_bst.predict(X10, device="cpu"),
+        _InnerPredictor.from_booster(train_bst, pred_parameter={}).predict(X10),
+    )
+
+    payload = bst.model_to_binary()
+    bst.predict(X1, device="cpu")
+    assert len(bst._fast_predict_cache) >= 1
+    bst.model_from_binary(payload)
+    assert len(bst._fast_predict_cache) == 0
+    np.testing.assert_array_equal(
+        bst.predict(X10, device="cpu"),
+        _InnerPredictor.from_booster(bst, pred_parameter={}).predict(X10),
+    )
+
+    # _replace_model_handle holds _fast_predict_lock across cache clear + handle swap
+    old_handle_before_swap = bst._handle
+    assert bst._fast_predict_cache
+    bst.model_from_string(bst.model_to_string())
+    assert bst._handle != old_handle_before_swap
+    assert len(bst._fast_predict_cache) == 0
+    np.testing.assert_array_equal(
+        bst.predict(X10, device="cpu"),
+        _InnerPredictor.from_booster(bst, pred_parameter={}).predict(X10),
+    )
+
+
+@pytest.mark.parametrize("task", ["regression", "binary", "multiclass"])
+@pytest.mark.parametrize("dtype", [np.float64, np.float32])
+def test_zero_row_dense_predict_shapes_and_parity(task, dtype):
+    X_train, y_train, params = _make_dataset(910, 200, 8, task)
+    bst = flc.train(params, flc.Dataset(X_train, label=y_train), num_boost_round=6)
+    X0 = np.empty((0, 8), dtype=dtype)
+    inner = _InnerPredictor.from_booster(bst, pred_parameter={})
+
+    for kwargs in (
+        {},
+        {"raw_score": True},
+        {"pred_contrib": True},
+        {"pred_leaf": True},
+    ):
+        got = bst.predict(X0, device="cpu", **kwargs)
+        ref = inner.predict(X0, **kwargs)
+        assert got.shape == ref.shape
+        assert got.dtype == ref.dtype
+        np.testing.assert_array_equal(got, ref)

@@ -552,6 +552,12 @@ class Bin {
   virtual void SetLoadedFromRawData() {}
 
   /*!
+  * \brief Zero the bin's raw storage (and any 4-bit odd-nibble staging buffer)
+  *        so incremental Push can replay cleanly into an already-allocated bin.
+  */
+  virtual void ZeroData() {}
+
+  /*!
   * \brief Create object for bin data of one feature, used for dense feature
   * \param num_data Total number of data
   * \param num_bin Number of bin

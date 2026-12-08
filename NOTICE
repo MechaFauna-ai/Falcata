@@ -30,10 +30,3 @@ Falcata's `FLC_*` API, and `import lightgbm` continues to work as an alias for
 `import falcata`.
 
 See docs/design/format-compatibility.md for what is frozen and why.
-
-Third-party components
-----------------------
-
-This distribution bundles third-party libraries under external_libs/, each
-under its own license: nanoarrow (Apache-2.0). Its license text ships with
-its sources.
