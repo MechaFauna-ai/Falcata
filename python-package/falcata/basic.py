@@ -25,7 +25,7 @@ from functools import wraps
 from os import SEEK_END, environ
 from pathlib import Path
 from tempfile import NamedTemporaryFile
-from threading import RLock, local
+from threading import Lock, RLock, local
 from typing import TYPE_CHECKING, Any, Callable, Dict, Iterable, Iterator, List, Optional, Set, Tuple, Union
 
 import narwhals as nw
@@ -321,47 +321,74 @@ def _log_callback(msg: bytes) -> None:
 
 
 # connect the Python logger to logging in lib_falcata
-_FLC_PREDICT_MAT: Any = None
-_FLC_PREDICT_SINGLE_ROW: Any = None
+_FLC_PREDICT_MAT_FAST_INIT: Any = None
+_FLC_PREDICT_MAT_FAST: Any = None
+_FLC_FAST_CONFIG_FREE: Any = None
 if environ.get("FALCATA_BUILD_DOC", "False") != "True":
     _LIB.FLC_GetLastError.restype = ctypes.c_char_p
     callback = ctypes.CFUNCTYPE(None, ctypes.c_char_p)
     _LIB.callback = callback(_log_callback)  # type: ignore[attr-defined]
     if _LIB.FLC_RegisterLogCallback(_LIB.callback) != 0:
         raise FalcataError(_decode_native_text(_LIB.FLC_GetLastError()))
-    _FLC_PREDICT_MAT = ctypes.CFUNCTYPE(
+    _FLC_PREDICT_MAT_FAST_INIT = ctypes.CFUNCTYPE(
         ctypes.c_int,
         ctypes.c_void_p,
-        ctypes.c_void_p,
         ctypes.c_int,
-        ctypes.c_int32,
-        ctypes.c_int32,
         ctypes.c_int,
         ctypes.c_int,
         ctypes.c_int,
+        ctypes.c_int32,
         ctypes.c_int,
         ctypes.c_char_p,
         ctypes.POINTER(ctypes.c_int64),
-        ctypes.c_void_p,
-    )(("FLC_BoosterPredictForMat", _LIB))
-    _FLC_PREDICT_SINGLE_ROW = ctypes.CFUNCTYPE(
+        ctypes.POINTER(ctypes.c_void_p),
+    )(("FLC_BoosterPredictForMatFastInit", _LIB))
+    _FLC_PREDICT_MAT_FAST = ctypes.CFUNCTYPE(
         ctypes.c_int,
         ctypes.c_void_p,
         ctypes.c_void_p,
-        ctypes.c_int,
         ctypes.c_int32,
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.c_char_p,
         ctypes.POINTER(ctypes.c_int64),
         ctypes.c_void_p,
-    )(("FLC_BoosterPredictForMatSingleRow", _LIB))
+    )(("FLC_BoosterPredictForMatFast", _LIB))
+    _FLC_FAST_CONFIG_FREE = ctypes.CFUNCTYPE(
+        ctypes.c_int,
+        ctypes.c_void_p,
+    )(("FLC_FastConfigFree", _LIB))
 
 _NP_FLOAT64 = np.dtype(np.float64)
 _NP_FLOAT32 = np.dtype(np.float32)
 _EMPTY_BYTES = b""
+_MAX_FAST_PREDICT_CACHE_SIZE = 8
+_C_CHAR_FROM_BUFFER = ctypes.c_char.from_buffer
+_CTYPES_ADDRESSOF = ctypes.addressof
+
+
+class _FastConfigHolder:
+    """RAII holder for a cached native FastConfigHandle.
+
+    Keeping the handle inside a refcounted holder ensures a concurrent cache clear or eviction
+    never frees the native ``FastConfigHandle`` while another thread is actively predicting with
+    it (it does not extend the lifetime of the underlying ``Booster`` handle).
+    """
+
+    __slots__ = ("handle", "out_width", "_free")
+
+    def __init__(self, handle: ctypes.c_void_p, out_width: int, free_fn: Any) -> None:
+        self.handle: Optional[ctypes.c_void_p] = handle
+        self.out_width = out_width
+        self._free = free_fn
+
+    def __del__(self) -> None:
+        handle = self.handle
+        if handle is not None:
+            self.handle = None
+            try:
+                free_fn = self._free
+                if free_fn is not None:
+                    free_fn(handle)
+            except (AttributeError, TypeError):
+                pass
 
 
 _NUMERIC_TYPES = (int, float, bool)
@@ -4313,6 +4340,8 @@ class Booster:
             Model will be loaded from this string.
         """
         self._handle = ctypes.c_void_p()
+        self._fast_predict_cache: Dict[Tuple[int, int, int, bytes, int, int, int], _FastConfigHolder] = {}
+        self._fast_predict_lock = Lock()
         self._network = False
         self._network_state: Optional[_NetworkState] = None
         self.__need_reload_eval_info = True
@@ -4449,7 +4478,21 @@ class Booster:
             )
         self.params = params
 
+    def _clear_fast_predict_cache(self) -> None:
+        cache = getattr(self, "_fast_predict_cache", None)
+        if cache:
+            lock = getattr(self, "_fast_predict_lock", None)
+            if lock is not None:
+                with lock:
+                    cache.clear()
+            else:
+                cache.clear()
+
     def __del__(self) -> None:
+        try:
+            self._clear_fast_predict_cache()
+        except Exception:
+            pass
         try:
             if self._network:
                 self.free_network()
@@ -4470,9 +4513,11 @@ class Booster:
 
     def __getstate__(self) -> Dict[str, Any]:
         this = self.__dict__.copy()
-        # A serialized model does not own this process's native network.
+        # A serialized model does not own this process's native network or FastConfig handles.
         this["_network"] = False
         this.pop("_network_state", None)
+        this.pop("_fast_predict_cache", None)
+        this.pop("_fast_predict_lock", None)
         handle = this["_handle"]
         this.pop("train_set", None)
         this.pop("valid_sets", None)
@@ -4540,6 +4585,8 @@ class Booster:
         # Also discard ownership flags from pickles written by older versions.
         self._network = False
         self._network_state = None
+        self._fast_predict_cache = {}
+        self._fast_predict_lock = Lock()
 
     def _get_loaded_param(self) -> Dict[str, Any]:
         buffer_len = 1 << 20
@@ -4597,8 +4644,19 @@ class Booster:
 
     def _replace_model_handle(self, new_handle: ctypes.c_void_p) -> None:
         """Replace the native model and invalidate state tied to the old handle."""
-        old_handle = self._handle
-        self._handle = new_handle
+        cache = getattr(self, "_fast_predict_cache", None)
+        lock = getattr(self, "_fast_predict_lock", None)
+        if lock is not None:
+            with lock:
+                if cache:
+                    cache.clear()
+                old_handle = self._handle
+                self._handle = new_handle
+        else:
+            if cache:
+                cache.clear()
+            old_handle = self._handle
+            self._handle = new_handle
         self._drop_datasets()
         self._free_buffer()
         if old_handle:
@@ -4937,6 +4995,7 @@ class Booster:
                     _c_str(params_str),
                 )
             )
+            self._clear_fast_predict_cache()
             # a reset can rebuild the metrics (objective, eval_at, ...), changing their number and names
             self.__need_reload_eval_info = True
         self.params.update(params)
@@ -5002,6 +5061,7 @@ class Booster:
                     train_set.construct()._handle,
                 )
             )
+            self._clear_fast_predict_cache()
             # The native reset checks alignment against the previous Dataset.
             # Keep its Python owner alive and commit bookkeeping only on success.
             self.train_set = train_set
@@ -5017,6 +5077,7 @@ class Booster:
                     ctypes.byref(produced_empty_tree),
                 )
             )
+            self._clear_fast_predict_cache()
             self.__is_predicted_cur_iter = [False for _ in range(self.__num_dataset)]
             return produced_empty_tree.value == 1
         else:
@@ -5084,6 +5145,7 @@ class Booster:
                 ctypes.byref(produced_empty_tree),
             )
         )
+        self._clear_fast_predict_cache()
         self.__is_predicted_cur_iter = [False for _ in range(self.__num_dataset)]
         return produced_empty_tree.value == 1
 
@@ -5096,6 +5158,7 @@ class Booster:
             Booster with rolled back one iteration.
         """
         _safe_call(_LIB.FLC_BoosterRollbackOneIter(self._handle))
+        self._clear_fast_predict_cache()
         self.__is_predicted_cur_iter = [False for _ in range(self.__num_dataset)]
         return self
 
@@ -5556,6 +5619,7 @@ class Booster:
                 ctypes.c_int(end_iteration),
             )
         )
+        self._clear_fast_predict_cache()
         return self
 
     def model_from_string(self, model_str: str) -> "Booster":
@@ -5989,6 +6053,44 @@ class Booster:
         }
         return out
 
+    def _create_fast_predict_config(
+        self,
+        key: Tuple[int, int, int, bytes, int, int, int],
+        predict_type: int,
+        start_iteration: int,
+        num_iteration: int,
+        param_bytes: bytes,
+        dtype_code: int,
+        layout: int,
+        ncol: int,
+    ) -> _FastConfigHolder:
+        cache = self._fast_predict_cache
+        with self._fast_predict_lock:
+            entry = cache.get(key)
+            if entry is not None:
+                return entry
+            out_width = ctypes.c_int64(0)
+            fast_handle = ctypes.c_void_p()
+            _safe_call(
+                _FLC_PREDICT_MAT_FAST_INIT(
+                    self._handle,
+                    predict_type,
+                    start_iteration,
+                    num_iteration,
+                    dtype_code,
+                    ncol,
+                    layout,
+                    param_bytes,
+                    ctypes.byref(out_width),
+                    ctypes.byref(fast_handle),
+                )
+            )
+            entry = _FastConfigHolder(fast_handle, out_width.value, _FLC_FAST_CONFIG_FREE)
+            if len(cache) >= _MAX_FAST_PREDICT_CACHE_SIZE:
+                del cache[next(iter(cache))]
+            cache[key] = entry
+            return entry
+
     def _cpu_predict_np2d_fast(
         self,
         data: np.ndarray,
@@ -6000,61 +6102,58 @@ class Booster:
         predict_type: int,
         kwargs: Dict[str, Any],
     ) -> np.ndarray:
-        """Low-latency CPU prediction for dense 2-D float32/float64 numpy arrays (normal or raw_score)."""
-        if data.flags.c_contiguous:
+        """Low-latency CPU prediction for dense 2-D float32/float64 numpy arrays using cached FastConfig."""
+        flags = data.flags
+        if flags.c_contiguous:
             mat = data
             layout = _C_API_IS_ROW_MAJOR
-        elif data.flags.f_contiguous:
+        elif flags.f_contiguous:
             mat = data
             layout = _C_API_IS_COL_MAJOR
         else:
             mat = np.ascontiguousarray(data)
             layout = _C_API_IS_ROW_MAJOR
-        num_class = self.__num_class
-        if num_class == 1:
-            preds = np.empty(nrow, dtype=np.float64)
-            n_preds = nrow
-        else:
-            preds = np.empty((nrow, num_class), dtype=np.float64)
-            n_preds = nrow * num_class
         dtype_code = _C_API_DTYPE_FLOAT64 if dtype == _NP_FLOAT64 else _C_API_DTYPE_FLOAT32
         param_bytes = _param_dict_to_str(kwargs).encode("utf-8") if kwargs else _EMPTY_BYTES
-        out_num_preds = ctypes.c_int64(0)
-        if nrow == 1 and layout == _C_API_IS_ROW_MAJOR and not (kwargs and kwargs.get("pred_early_stop")):
-            _safe_call(
-                _FLC_PREDICT_SINGLE_ROW(
-                    self._handle,
-                    mat.ctypes.data,
-                    dtype_code,
-                    ncol,
-                    _C_API_IS_ROW_MAJOR,
-                    predict_type,
-                    start_iteration,
-                    num_iteration,
-                    param_bytes,
-                    ctypes.byref(out_num_preds),
-                    preds.ctypes.data,
-                )
+        key = (predict_type, start_iteration, num_iteration, param_bytes, dtype_code, layout, ncol)
+        entry = self._fast_predict_cache.get(key)
+        if entry is None:
+            entry = self._create_fast_predict_config(
+                key,
+                predict_type,
+                start_iteration,
+                num_iteration,
+                param_bytes,
+                dtype_code,
+                layout,
+                ncol,
             )
+        out_width = entry.out_width
+        if out_width == 1 and predict_type != _C_API_PREDICT_CONTRIB:
+            preds = np.empty(nrow, _NP_FLOAT64)
         else:
-            _safe_call(
-                _FLC_PREDICT_MAT(
-                    self._handle,
-                    mat.ctypes.data,
-                    dtype_code,
-                    nrow,
-                    ncol,
-                    layout,
-                    predict_type,
-                    start_iteration,
-                    num_iteration,
-                    param_bytes,
-                    ctypes.byref(out_num_preds),
-                    preds.ctypes.data,
-                )
+            preds = np.empty((nrow, out_width), _NP_FLOAT64)
+        if nrow == 0:
+            in_ptr = 0
+            out_ptr = 0
+        else:
+            if layout == _C_API_IS_ROW_MAJOR and ncol > 0:
+                try:
+                    in_ptr = _CTYPES_ADDRESSOF(_C_CHAR_FROM_BUFFER(mat))
+                except TypeError:
+                    in_ptr = mat.ctypes.data
+            else:
+                in_ptr = mat.ctypes.data
+            out_ptr = _CTYPES_ADDRESSOF(_C_CHAR_FROM_BUFFER(preds)) if out_width > 0 else 0
+        _safe_call(
+            _FLC_PREDICT_MAT_FAST(
+                entry.handle,
+                in_ptr,
+                nrow,
+                None,
+                out_ptr,
             )
-        if n_preds != out_num_preds.value:
-            raise ValueError("Wrong length for predict results")
+        )
         return preds
 
     def predict(
@@ -6175,7 +6274,6 @@ class Booster:
                 "on the GPU with its own CUDA predictor (see the device argument)"
             )
         is_ndarray = type(data) is np.ndarray
-        cai = None if is_ndarray else getattr(data, "__cuda_array_interface__", None)
         predict_type = _C_API_PREDICT_NORMAL
         if raw_score:
             predict_type = _C_API_PREDICT_RAW_SCORE
@@ -6183,9 +6281,20 @@ class Booster:
             predict_type = _C_API_PREDICT_LEAF_INDEX
         if pred_contrib:
             predict_type = _C_API_PREDICT_CONTRIB
-        chosen = self._predict_device(
-            data, device, kwargs, cai is not None, start_iteration, num_iteration, predict_type
-        )
+        if is_ndarray:
+            cai = None
+            if device == "cpu":
+                chosen = "cpu"
+            elif device is None and not self._trained_on_cuda():
+                self._last_auto_predict = None
+                chosen = "cpu"
+            else:
+                chosen = self._predict_device(data, device, kwargs, False, start_iteration, num_iteration, predict_type)
+        else:
+            cai = getattr(data, "__cuda_array_interface__", None)
+            chosen = self._predict_device(
+                data, device, kwargs, cai is not None, start_iteration, num_iteration, predict_type
+            )
         if chosen == "cuda":
             if cai is None and isinstance(data, pd_DataFrame):
                 if validate_features:
@@ -6209,24 +6318,19 @@ class Booster:
                 cai=cai,
                 deterministic=deterministic,
             )
-        if (
-            type(data) is np.ndarray
-            and _FLC_PREDICT_MAT is not None
-            and (predict_type == _C_API_PREDICT_NORMAL or predict_type == _C_API_PREDICT_RAW_SCORE)
-            and data.ndim == 2
-        ):
+        if type(data) is np.ndarray and _FLC_PREDICT_MAT_FAST is not None and not pred_leaf and data.ndim == 2:
             dtype = data.dtype
             nrow, ncol = data.shape
-            if (dtype == _NP_FLOAT64 or dtype == _NP_FLOAT32) and 0 < nrow <= _MAX_INT32:
+            if (dtype == _NP_FLOAT64 or dtype == _NP_FLOAT32) and 0 <= nrow <= _MAX_INT32:
                 return self._cpu_predict_np2d_fast(
-                    data=data,
-                    dtype=dtype,
-                    nrow=nrow,
-                    ncol=ncol,
-                    start_iteration=start_iteration,
-                    num_iteration=num_iteration,
-                    predict_type=predict_type,
-                    kwargs=kwargs,
+                    data,
+                    dtype,
+                    nrow,
+                    ncol,
+                    start_iteration,
+                    num_iteration,
+                    predict_type,
+                    kwargs,
                 )
         predictor = _InnerPredictor.from_booster(
             booster=self,
@@ -6480,6 +6584,7 @@ class Booster:
                 ctypes.c_double(value),
             )
         )
+        self._clear_fast_predict_cache()
         return self
 
     def num_feature(self) -> int:
