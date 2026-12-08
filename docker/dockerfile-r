@@ -5,8 +5,7 @@ COPY . /src/Falcata
 
 RUN apt-get update && \
     apt-get install -y --no-install-recommends \
-        build-essential \
-        libomp-dev && \
+        build-essential && \
     cd /src/Falcata && \
     sh build-cran-package.sh --no-build-vignettes && \
     R CMD INSTALL ./falcata_*.tar.gz && \

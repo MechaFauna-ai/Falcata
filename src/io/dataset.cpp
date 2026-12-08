@@ -1028,11 +1028,12 @@ void Dataset::Construct(std::vector<std::unique_ptr<BinMapper>>* bin_mappers,
                         const int* num_per_col,
                         int num_sample_col,
                         size_t total_sample_cnt,
-                        const Config& io_config) {
+                        const Config& io_config,
+                        bool optimistic_gpu_efb) {
   const ArraysEFBSampleView sample(sample_non_zero_indices, sample_values,
                                    num_per_col, num_sample_col);
   Construct(bin_mappers, num_total_features, forced_bins, sample,
-            total_sample_cnt, io_config);
+            total_sample_cnt, io_config, optimistic_gpu_efb);
 }
 
 void Dataset::Construct(std::vector<std::unique_ptr<BinMapper>>* bin_mappers,
@@ -1040,7 +1041,8 @@ void Dataset::Construct(std::vector<std::unique_ptr<BinMapper>>* bin_mappers,
                         const std::vector<std::vector<double>>& forced_bins,
                         const EFBSampleView& sample,
                         size_t total_sample_cnt,
-                        const Config& io_config) {
+                        const Config& io_config,
+                        bool optimistic_gpu_efb) {
   num_total_features_ = num_total_features;
   CHECK_EQ(num_total_features_, static_cast<int>(bin_mappers->size()));
   // get num_features
@@ -1059,6 +1061,7 @@ void Dataset::Construct(std::vector<std::unique_ptr<BinMapper>>* bin_mappers,
   }
   auto features_in_group = OneFeaturePerGroup(used_features);
 
+  stage_efb_enable_sparse_ = io_config.is_enable_sparse;
   auto is_sparse = io_config.is_enable_sparse;
   if (io_config.device_type == std::string("cuda")) {
     FLC_config_::current_device = lgbm_device_cuda;
@@ -1078,6 +1081,8 @@ void Dataset::Construct(std::vector<std::unique_ptr<BinMapper>>* bin_mappers,
       }
     }
   }
+  force_dense_efb_output_ =
+      (io_config.device_type == std::string("cuda")) && !is_sparse;
 
   std::vector<int8_t> group_is_multi_val(used_features.size(), 0);
   bool stage_efb_verify = false;
@@ -1088,12 +1093,23 @@ void Dataset::Construct(std::vector<std::unique_ptr<BinMapper>>* bin_mappers,
         used_features, num_data_, lgbm_is_gpu_used,
         is_sparse, &group_is_multi_val);
     if (static_cast<size_t>(num_data_) > total_sample_cnt) {
-      // The group search proved exclusivity only on the sampled rows. Stage
-      // multi-feature single-value groups separately during push so FinishLoad
-      // can verify all rows and split any out-of-sample collisions (#634).
+      // The group search proved exclusivity only on the sampled rows. Verify
+      // multi-feature single-value groups across all rows so any out-of-sample
+      // collisions are split into separate exact groups (#634).
       stage_efb_verify = true;
     }
   }
+#ifdef USE_CUDA
+  const bool use_optimistic_gpu_efb =
+      stage_efb_verify &&
+      optimistic_gpu_efb &&
+      io_config.device_type == std::string("cuda") &&
+      FalcataPlan::Get().gpu_construct &&
+      !io_config.linear_tree;
+#else
+  (void)optimistic_gpu_efb;
+  const bool use_optimistic_gpu_efb = false;
+#endif  // USE_CUDA
 
   num_features_ = 0;
   for (const auto& fs : features_in_group) {
@@ -1145,15 +1161,21 @@ void Dataset::Construct(std::vector<std::unique_ptr<BinMapper>>* bin_mappers,
   OMP_INIT_EX();
   #pragma omp parallel num_threads(outer_num_threads)
   {
-#ifdef USE_CUDA
-    FLC_config_::ScopedPinHostAllocs pin_guard(should_pin);
-#endif  // USE_CUDA
     #pragma omp for schedule(dynamic)
     for (int i = 0; i < num_groups_; ++i) {
       OMP_LOOP_EX_BEGIN();
+#ifdef USE_CUDA
+      const bool stage_now =
+          stage_efb_verify && !use_optimistic_gpu_efb &&
+          group_is_multi_val[i] <= 0 && group_bin_mappers[i].size() > 1;
+      // Temporary per-subfeature EFB staging bins are discarded in FinishLoad,
+      // so skip cudaHostAlloc pinning for them and allow SparseBin storage.
+      FLC_config_::ScopedPinHostAllocs pin_guard(should_pin && !stage_now);
+#endif  // USE_CUDA
       feature_groups_[i].reset(new FeatureGroup(
           static_cast<int>(group_bin_mappers[i].size()), group_is_multi_val[i],
-          &group_bin_mappers[i], num_data_, i, stage_efb_verify, is_sparse));
+          &group_bin_mappers[i], num_data_, i, stage_efb_verify,
+          stage_efb_enable_sparse_, use_optimistic_gpu_efb));
       feature_groups_[i]->ReservePushThreads(outer_num_threads);
       OMP_LOOP_EX_END();
     }
@@ -1605,6 +1627,60 @@ template void Dataset::PushCSRRows<int64_t, double>(const int64_t* indptr, const
                                                     data_size_t start_row, int push_threads,
                                                     int tid_offset);
 
+#ifdef USE_CUDA
+void Dataset::MaterializeStagedEFBForHostPush(
+    const std::vector<uint32_t>* gpu_collided_groups,
+    bool clear_non_collided_bins) {
+  if (num_groups_ <= 0) {
+    return;
+  }
+  bool any_pending = false;
+  for (int g = 0; g < num_groups_; ++g) {
+    if (feature_groups_[g]->efb_verify_pending()) {
+      any_pending = true;
+      break;
+    }
+  }
+  if (!any_pending && !clear_non_collided_bins) {
+    return;
+  }
+  if (gpu_collided_groups != nullptr) {
+    CHECK_EQ(static_cast<int>(gpu_collided_groups->size()), num_groups_);
+    // Colliding bundles will eject features and change group numbering, so
+    // any pre-ejection GPU verify capture no longer maps 1:1 to final groups.
+    gpu_bin_verify_data_.clear();
+    gpu_bin_verify_data_.shrink_to_fit();
+  }
+  const int outer_num_threads = OMP_NUM_THREADS();
+  OMP_INIT_EX();
+  #pragma omp parallel num_threads(outer_num_threads)
+  {
+    // Staging bins are temporary and discarded in FinishLoad: never pin them.
+    FLC_config_::ScopedPinHostAllocs pin_guard(false);
+    #pragma omp for schedule(dynamic)
+    for (int g = 0; g < num_groups_; ++g) {
+      OMP_LOOP_EX_BEGIN();
+      if (feature_groups_[g]->efb_verify_pending()) {
+        if (gpu_collided_groups == nullptr ||
+            (*gpu_collided_groups)[static_cast<size_t>(g)] != 0u) {
+          feature_groups_[g]->ConvertPendingEFBToStaged(
+              num_data_, stage_efb_enable_sparse_, outer_num_threads);
+        } else {
+          feature_groups_[g]->ClearPendingEFBVerify();
+          if (clear_non_collided_bins) {
+            feature_groups_[g]->ZeroBinDataForReplay();
+          }
+        }
+      } else if (clear_non_collided_bins) {
+        feature_groups_[g]->ZeroBinDataForReplay();
+      }
+      OMP_LOOP_EX_END();
+    }
+  }
+  OMP_THROW_EX();
+}
+#endif  // USE_CUDA
+
 void Dataset::FinishLoad() {
   if (is_finish_load_) {
     return;
@@ -1614,6 +1690,9 @@ void Dataset::FinishLoad() {
     // run them outside the parallel region so OpenMP does not serialize their inner loop.
     bool has_staged_efb = false;
     for (int i = 0; i < num_groups_; ++i) {
+      // Every optimistically deferred EFB bundle must have been verified either
+      // on the GPU (zero collisions) or materialized for host staging above.
+      CHECK(!feature_groups_[i]->efb_verify_pending());
       if (feature_groups_[i]->UseMultiBinForPush()) {
         feature_groups_[i]->FinishLoad();
         if (feature_groups_[i]->efb_stage_separate()) {
@@ -1652,23 +1731,35 @@ void Dataset::FinishLoad() {
       const bool should_pin_verify =
           ShouldPinHostBins(static_cast<size_t>(num_groups_), num_data_);
 #endif  // USE_CUDA
-      OMP_INIT_EX();
-      #pragma omp parallel num_threads(verify_threads)
-      {
+      if (num_staged == 1) {
 #ifdef USE_CUDA
         FLC_config_::ScopedPinHostAllocs pin_guard(should_pin_verify);
 #endif  // USE_CUDA
-        #pragma omp for schedule(dynamic)
-        for (int idx = 0; idx < num_staged; ++idx) {
-          OMP_LOOP_EX_BEGIN();
-          const int g = staged_groups[idx];
-          auto& res = staged_results[static_cast<size_t>(g)];
-          feature_groups_[g]->FinalizeStagedEFBBundle(
-              num_data_, &res.ejected_groups, &res.kept_subs, &res.ejected_subs);
-          OMP_LOOP_EX_END();
+        const int g = staged_groups[0];
+        auto& res = staged_results[static_cast<size_t>(g)];
+        feature_groups_[g]->FinalizeStagedEFBBundle(
+            num_data_, force_dense_efb_output_,
+            &res.ejected_groups, &res.kept_subs, &res.ejected_subs);
+      } else {
+        OMP_INIT_EX();
+        #pragma omp parallel num_threads(verify_threads)
+        {
+#ifdef USE_CUDA
+          FLC_config_::ScopedPinHostAllocs pin_guard(should_pin_verify);
+#endif  // USE_CUDA
+          #pragma omp for schedule(dynamic)
+          for (int idx = 0; idx < num_staged; ++idx) {
+            OMP_LOOP_EX_BEGIN();
+            const int g = staged_groups[idx];
+            auto& res = staged_results[static_cast<size_t>(g)];
+            feature_groups_[g]->FinalizeStagedEFBBundle(
+                num_data_, force_dense_efb_output_,
+                &res.ejected_groups, &res.kept_subs, &res.ejected_subs);
+            OMP_LOOP_EX_END();
+          }
         }
+        OMP_THROW_EX();
       }
-      OMP_THROW_EX();
 
       std::vector<std::unique_ptr<FeatureGroup>> new_groups;
       std::vector<std::vector<int>> new_group_old_fidx;

@@ -225,20 +225,11 @@ No GPU? There is a CPU build, though it is not what this library is for:
 pip install falcata --config-settings=cmake.define.USE_CUDA=OFF
 ```
 
-**Multi-GPU training** additionally needs NCCL *and its headers* — on
-Debian/Ubuntu `sudo apt-get install libnccl2 libnccl-dev`, or
-`conda install -c conda-forge nccl`. `BUILD_WITH_SHARED_NCCL` links
-`libnccl.so` instead of the static archive, which avoids nvlink failures
-against some static NCCL builds on newer architectures:
-
-```bash
-pip install falcata \
-  --config-settings=cmake.define.USE_NCCL=ON \
-  --config-settings=cmake.define.BUILD_WITH_SHARED_NCCL=ON
-```
-
-With `USE_NCCL=ON` but no NCCL headers on the include path, configuration
-fails with `Could NOT find NCCL (missing: NCCL_INCLUDE_DIR)`.
+**Multi-GPU training** on Linux works out of the box with source builds too:
+`USE_NCCL` is enabled by default using the vendored header and loads
+`libnccl.so.2` at runtime via `dlopen` (no build-time NCCL headers needed). At
+runtime, provide `libnccl.so.2` via `pip install "falcata[multigpu]"`, system
+`libnccl2`, or `conda install -c conda-forge nccl`.
 
 Build from source (development)
 -------------------------------
@@ -246,7 +237,6 @@ Build from source (development)
 ```bash
 git clone https://github.com/MechaFauna-ai/Falcata.git
 cd Falcata
-git submodule update --init --recursive
 sh build-python.sh install --cuda
 ```
 

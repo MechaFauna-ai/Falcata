@@ -686,17 +686,15 @@ On Linux, a CUDA version of Falcata can be built using
 
 Please refer to `this detailed guide`_ for **CUDA** libraries installation.
 
-The default build is **single-GPU** and has no NCCL dependency.
-
-For **multi-GPU** training (several GPUs in one machine), add ``-DUSE_NCCL=ON``.
-NCCL's headers are then needed at configure time, so install the development
-package (``libnccl-dev`` on Debian/Ubuntu, ``libnccl-devel`` on Fedora/RHEL,
-or ``conda install -c conda-forge nccl``); otherwise configuration fails with
-``Could NOT find NCCL (missing: NCCL_INCLUDE_DIR)``. If NCCL is installed
-outside the standard locations, point ``NCCL_ROOT`` at it. Pass
-``-DBUILD_WITH_SHARED_NCCL=ON`` to link ``libnccl.so`` rather than
-``libnccl_static.a``, which avoids nvlink failures against some static NCCL
-builds. NCCL has no official Windows distribution, so Windows builds stay
+On Linux, ``USE_NCCL`` defaults to ``ON``: multi-GPU support compiles against
+the vendored NCCL header (``external_libs/nccl/nccl.h``) and loads
+``libnccl.so.2`` dynamically at runtime via ``dlopen``, so no NCCL headers or
+development packages are needed at build time. At runtime, multi-GPU training
+(``num_gpu > 1``) only needs ``libnccl.so.2`` to be discoverable (e.g.
+``pip install "falcata[multigpu]"``, system ``libnccl2``, or
+``conda install -c conda-forge nccl``); without it, training logs a warning and
+continues on a single GPU. Pass ``-DUSE_NCCL=OFF`` to omit the multi-GPU
+code path. NCCL has no official Windows distribution, so Windows builds stay
 single-GPU.
 
 After compilation the executable and ``.so`` files will be in ``Falcata/`` folder.
@@ -704,7 +702,7 @@ After compilation the executable and ``.so`` files will be in ``Falcata/`` folde
 gcc
 ***
 
-1. Install `CMake`_, **gcc** and **CUDA** (plus **NCCL** for multi-GPU; see above).
+1. Install `CMake`_, **gcc** and **CUDA**.
 
 2. Run the following commands:
 
@@ -715,12 +713,12 @@ gcc
      cmake -B build -S . -DUSE_CUDA=ON
      cmake --build build -j4
 
-   This builds the single-GPU library. For multi-GPU, add NCCL and use ``-DUSE_CUDA=ON -DUSE_NCCL=ON``.
+   This includes runtime multi-GPU support (``USE_NCCL=ON`` by default on Linux); pass ``-DUSE_NCCL=OFF`` for a single-GPU-only build.
 
 Clang
 *****
 
-1. Install `CMake`_, **Clang**, **OpenMP** and **CUDA** (plus **NCCL** for multi-GPU; see above).
+1. Install `CMake`_, **Clang**, **OpenMP** and **CUDA**.
 
 2. Run the following commands:
 

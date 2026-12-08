@@ -16,7 +16,15 @@
 #include <utility>
 #include <vector>
 
-#include <nanoarrow/nanoarrow.hpp>
+#include "arrow_test_utils.hpp"
+
+using Falcata::ArrowType;
+using Falcata::UniqueArrowArray;
+using Falcata::UniqueArrowSchema;
+using Falcata::arrow_test::MakePrimitiveArray;
+using Falcata::arrow_test::MakeStream;
+using Falcata::arrow_test::MakeStructArrayFromChildren;
+using Falcata::arrow_test::MakeStructSchema;
 
 namespace {
 
@@ -126,57 +134,35 @@ void CheckColMajorMatchesRowMajor(BoosterHandle booster, const std::vector<T>& r
   ExpectBitIdentical(out_row, out_col, ctx);
 }
 
-nanoarrow::UniqueSchema MakeArrowStructSchema(const std::vector<ArrowType>& types) {
-  nanoarrow::UniqueSchema schema;
-  ArrowSchemaInit(schema.get());
-  EXPECT_EQ(ArrowSchemaSetTypeStruct(schema.get(), static_cast<int64_t>(types.size())), NANOARROW_OK);
-  for (size_t i = 0; i < types.size(); ++i) {
-    EXPECT_EQ(ArrowSchemaSetType(schema->children[i], types[i]), NANOARROW_OK);
-  }
-  return schema;
+UniqueArrowSchema MakeArrowStructSchema(const std::vector<ArrowType>& types) {
+  return MakeStructSchema(types);
 }
 
-nanoarrow::UniqueArray MakeArrowStructChunk(const std::vector<ArrowType>& types,
-                                            const std::vector<double>& dense_rows,
-                                            int64_t row_start, int64_t chunk_len,
-                                            int ncol, int64_t slice_prefix) {
-  auto schema = MakeArrowStructSchema(types);
-  nanoarrow::UniqueArray arr;
-  EXPECT_EQ(ArrowArrayInitFromSchema(arr.get(), schema.get(), nullptr), NANOARROW_OK);
-  EXPECT_EQ(ArrowArrayStartAppending(arr.get()), NANOARROW_OK);
-  // Prepend dummy prefix rows and slice them off afterwards to exercise non-zero Arrow offsets.
-  for (int64_t p = 0; p < slice_prefix; ++p) {
-    for (int j = 0; j < ncol; ++j) {
-      EXPECT_EQ(ArrowArrayAppendNull(arr->children[j], 1), NANOARROW_OK);
+UniqueArrowArray MakeArrowStructChunk(const std::vector<ArrowType>& types,
+                                      const std::vector<double>& dense_rows,
+                                      int64_t row_start, int64_t chunk_len,
+                                      int ncol, int64_t slice_prefix) {
+  const int64_t total_len = slice_prefix + chunk_len;
+  std::vector<UniqueArrowArray> children;
+  children.reserve(static_cast<size_t>(ncol));
+  for (int j = 0; j < ncol; ++j) {
+    std::vector<double> col_vals(static_cast<size_t>(total_len), 0.0);
+    std::vector<int64_t> null_indices;
+    for (int64_t p = 0; p < slice_prefix; ++p) {
+      null_indices.push_back(p);
     }
-    EXPECT_EQ(ArrowArrayFinishElement(arr.get()), NANOARROW_OK);
-  }
-  for (int64_t r = 0; r < chunk_len; ++r) {
-    for (int j = 0; j < ncol; ++j) {
+    for (int64_t r = 0; r < chunk_len; ++r) {
       double v = dense_rows[static_cast<size_t>(row_start + r) * static_cast<size_t>(ncol) +
                             static_cast<size_t>(j)];
       if (std::isnan(v)) {
-        EXPECT_EQ(ArrowArrayAppendNull(arr->children[j], 1), NANOARROW_OK);
-      } else if (types[static_cast<size_t>(j)] == NANOARROW_TYPE_BOOL) {
-        EXPECT_EQ(ArrowArrayAppendInt(arr->children[j], v != 0.0 ? 1 : 0), NANOARROW_OK);
-      } else if (types[static_cast<size_t>(j)] == NANOARROW_TYPE_FLOAT ||
-                 types[static_cast<size_t>(j)] == NANOARROW_TYPE_DOUBLE) {
-        EXPECT_EQ(ArrowArrayAppendDouble(arr->children[j], v), NANOARROW_OK);
-      } else if (types[static_cast<size_t>(j)] == NANOARROW_TYPE_UINT8 ||
-                 types[static_cast<size_t>(j)] == NANOARROW_TYPE_UINT32) {
-        EXPECT_EQ(ArrowArrayAppendUInt(arr->children[j], static_cast<uint64_t>(v)), NANOARROW_OK);
+        null_indices.push_back(slice_prefix + r);
       } else {
-        EXPECT_EQ(ArrowArrayAppendInt(arr->children[j], static_cast<int64_t>(v)), NANOARROW_OK);
+        col_vals[static_cast<size_t>(slice_prefix + r)] = v;
       }
     }
-    EXPECT_EQ(ArrowArrayFinishElement(arr.get()), NANOARROW_OK);
+    children.emplace_back(MakePrimitiveArray<double>(types[static_cast<size_t>(j)], col_vals, null_indices));
   }
-  EXPECT_EQ(ArrowArrayFinishBuildingDefault(arr.get(), nullptr), NANOARROW_OK);
-  if (slice_prefix > 0) {
-    arr->offset += slice_prefix;
-    arr->length -= slice_prefix;
-  }
-  return arr;
+  return MakeStructArrayFromChildren(std::move(children), chunk_len, slice_prefix);
 }
 
 }  // namespace
@@ -279,9 +265,9 @@ TEST(PredictColMajorAndArrowBatch, ColMajorBitIdenticalAcrossDtypesAndEdgeCases)
 
 TEST(PredictColMajorAndArrowBatch, ArrowBatchBitIdenticalAcrossRowCountsAndObjectives) {
   const std::vector<ArrowType> col_types = {
-      NANOARROW_TYPE_DOUBLE, NANOARROW_TYPE_FLOAT, NANOARROW_TYPE_INT8,  NANOARROW_TYPE_INT32,
-      NANOARROW_TYPE_INT64,  NANOARROW_TYPE_UINT8, NANOARROW_TYPE_UINT32, NANOARROW_TYPE_BOOL,
-      NANOARROW_TYPE_DOUBLE, NANOARROW_TYPE_FLOAT,
+      ArrowType::DOUBLE, ArrowType::FLOAT, ArrowType::INT8,  ArrowType::INT32,
+      ArrowType::INT64,  ArrowType::UINT8, ArrowType::UINT32, ArrowType::BOOL,
+      ArrowType::DOUBLE, ArrowType::FLOAT,
   };
   const int ncol = static_cast<int>(col_types.size());
 
@@ -306,14 +292,14 @@ TEST(PredictColMajorAndArrowBatch, ArrowBatchBitIdenticalAcrossRowCountsAndObjec
           double v = 0.0;
           if ((r * 7 + j * 3) % 19 == 0) {
             v = std::numeric_limits<double>::quiet_NaN();
-          } else if (col_types[static_cast<size_t>(j)] == NANOARROW_TYPE_BOOL) {
+          } else if (col_types[static_cast<size_t>(j)] == ArrowType::BOOL) {
             v = ((r + j) % 2 == 0) ? 1.0 : 0.0;
-          } else if (col_types[static_cast<size_t>(j)] == NANOARROW_TYPE_FLOAT) {
+          } else if (col_types[static_cast<size_t>(j)] == ArrowType::FLOAT) {
             v = static_cast<double>(static_cast<float>(std::sin(0.19 * r + 0.53 * j)));
-          } else if (col_types[static_cast<size_t>(j)] == NANOARROW_TYPE_DOUBLE) {
+          } else if (col_types[static_cast<size_t>(j)] == ArrowType::DOUBLE) {
             v = std::cos(0.29 * r - 0.41 * j);
-          } else if (col_types[static_cast<size_t>(j)] == NANOARROW_TYPE_UINT8 ||
-                     col_types[static_cast<size_t>(j)] == NANOARROW_TYPE_UINT32) {
+          } else if (col_types[static_cast<size_t>(j)] == ArrowType::UINT8 ||
+                     col_types[static_cast<size_t>(j)] == ArrowType::UINT32) {
             v = static_cast<double>((r + j) % 25);
           } else {
             v = static_cast<double>(((r + j) % 21) - 10);
@@ -336,15 +322,14 @@ TEST(PredictColMajorAndArrowBatch, ArrowBatchBitIdenticalAcrossRowCountsAndObjec
       for (const int ptype : {C_API_PREDICT_NORMAL, C_API_PREDICT_RAW_SCORE}) {
         for (const char* param : {"num_threads=1", "num_threads=4",
                                   "num_threads=2 pred_early_stop=true pred_early_stop_freq=3 pred_early_stop_margin=0.5"}) {
-          std::vector<nanoarrow::UniqueArray> chunks;
+          std::vector<UniqueArrowArray> chunks;
           for (size_t ci = 0; ci < chunk_spans.size(); ++ci) {
             chunks.emplace_back(MakeArrowStructChunk(
                 col_types, dense, chunk_spans[ci].first, chunk_spans[ci].second, ncol,
                 chunk_spans[ci].second > 0 ? static_cast<int64_t>((ci + 1) * 3) : 0));
           }
-          nanoarrow::UniqueArrayStream stream;
           auto schema = MakeArrowStructSchema(col_types);
-          nanoarrow::VectorArrayStream(schema.get(), std::move(chunks)).ToArrayStream(stream.get());
+          auto stream = MakeStream(std::move(schema), std::move(chunks));
 
           std::vector<double> out_arrow(static_cast<size_t>(nrow) * static_cast<size_t>(num_out), -1.0);
           std::vector<double> out_dense(static_cast<size_t>(nrow) * static_cast<size_t>(num_out), -2.0);

@@ -13,6 +13,7 @@ from .libpath import _LIB  # isort: skip
 
 import abc
 import ctypes
+import importlib
 import inspect
 import io
 import json
@@ -25,19 +26,36 @@ from functools import wraps
 from os import SEEK_END, environ
 from pathlib import Path
 from tempfile import NamedTemporaryFile
-from threading import RLock, local
+from threading import Lock, RLock, local
 from typing import TYPE_CHECKING, Any, Callable, Dict, Iterable, Iterator, List, Optional, Set, Tuple, Union
 
-import narwhals as nw
-import narwhals.dependencies as nwd
-import narwhals.typing as nwt
 import numpy as np
-import scipy.sparse
 
-from .compat import PANDAS_INSTALLED, concat, pd_CategoricalDtype, pd_DataFrame, pd_Series
+from .compat import (
+    PANDAS_INSTALLED,
+    _arrow_dataframe_column_names,
+    _arrow_dataframe_shape,
+    _arrow_dataframe_take,
+    _arrow_series_all_ones,
+    _ArrowCStreamLike,
+    _ArrowLike,
+    _export_arrow_c_stream,
+    _is_arrow_dataframe,
+    _is_arrow_object,
+    _is_arrow_series,
+    _is_scipy_csc,
+    _is_scipy_csr,
+    _is_scipy_spmatrix,
+    concat,
+    pd_CategoricalDtype,
+    pd_DataFrame,
+    pd_Series,
+)
 
 if TYPE_CHECKING:
     from typing import Literal, TypeGuard
+
+    import scipy.sparse
 
 
 __all__ = [
@@ -106,7 +124,7 @@ _FALCATA_GroupType = Union[
     List[int],
     np.ndarray,
     pd_Series,
-    nwt.IntoSeries,
+    _ArrowLike,
 ]
 _FALCATA_PositionType = Union[
     np.ndarray,
@@ -118,19 +136,18 @@ _FALCATA_InitScoreType = Union[
     np.ndarray,
     pd_Series,
     pd_DataFrame,
-    nwt.IntoSeries,
-    nwt.IntoDataFrame,
+    _ArrowLike,
 ]
 _FALCATA_TrainDataType = Union[
     str,
     Path,
     np.ndarray,
     pd_DataFrame,
-    scipy.sparse.spmatrix,
+    "scipy.sparse.spmatrix",
     "Sequence",
     List["Sequence"],
     List[np.ndarray],
-    nwt.IntoDataFrame,
+    _ArrowCStreamLike,
 ]
 _FALCATA_LabelType = Union[
     List[float],
@@ -138,32 +155,31 @@ _FALCATA_LabelType = Union[
     np.ndarray,
     pd_Series,
     pd_DataFrame,
-    nwt.IntoSeries,
-    nwt.IntoDataFrame,
+    _ArrowLike,
 ]
 _FALCATA_PredictDataType = Union[
     str,
     Path,
     np.ndarray,
     pd_DataFrame,
-    scipy.sparse.spmatrix,
-    nwt.IntoDataFrame,
+    "scipy.sparse.spmatrix",
+    _ArrowCStreamLike,
 ]
 _FALCATA_PredictReturnType = Union[
     np.ndarray,
-    scipy.sparse.spmatrix,
-    List[scipy.sparse.spmatrix],
+    "scipy.sparse.spmatrix",
+    List["scipy.sparse.spmatrix"],
 ]
 _FALCATA_PredictSparseReturnType = Union[
-    scipy.sparse.spmatrix,
-    List[scipy.sparse.spmatrix],
+    "scipy.sparse.spmatrix",
+    List["scipy.sparse.spmatrix"],
 ]
 _FALCATA_WeightType = Union[
     List[float],
     List[int],
     np.ndarray,
     pd_Series,
-    nwt.IntoSeries,
+    _ArrowLike,
 ]
 _FALCATA_SetFieldType = Union[
     List[List[float]],
@@ -173,7 +189,7 @@ _FALCATA_SetFieldType = Union[
     np.ndarray,
     pd_Series,
     pd_DataFrame,
-    nwt.IntoDataFrame,
+    _ArrowLike,
 ]
 
 ZERO_THRESHOLD = 1e-35
@@ -321,47 +337,74 @@ def _log_callback(msg: bytes) -> None:
 
 
 # connect the Python logger to logging in lib_falcata
-_FLC_PREDICT_MAT: Any = None
-_FLC_PREDICT_SINGLE_ROW: Any = None
+_FLC_PREDICT_MAT_FAST_INIT: Any = None
+_FLC_PREDICT_MAT_FAST: Any = None
+_FLC_FAST_CONFIG_FREE: Any = None
 if environ.get("FALCATA_BUILD_DOC", "False") != "True":
     _LIB.FLC_GetLastError.restype = ctypes.c_char_p
     callback = ctypes.CFUNCTYPE(None, ctypes.c_char_p)
     _LIB.callback = callback(_log_callback)  # type: ignore[attr-defined]
     if _LIB.FLC_RegisterLogCallback(_LIB.callback) != 0:
         raise FalcataError(_decode_native_text(_LIB.FLC_GetLastError()))
-    _FLC_PREDICT_MAT = ctypes.CFUNCTYPE(
+    _FLC_PREDICT_MAT_FAST_INIT = ctypes.CFUNCTYPE(
         ctypes.c_int,
         ctypes.c_void_p,
-        ctypes.c_void_p,
         ctypes.c_int,
-        ctypes.c_int32,
-        ctypes.c_int32,
         ctypes.c_int,
         ctypes.c_int,
         ctypes.c_int,
+        ctypes.c_int32,
         ctypes.c_int,
         ctypes.c_char_p,
         ctypes.POINTER(ctypes.c_int64),
-        ctypes.c_void_p,
-    )(("FLC_BoosterPredictForMat", _LIB))
-    _FLC_PREDICT_SINGLE_ROW = ctypes.CFUNCTYPE(
+        ctypes.POINTER(ctypes.c_void_p),
+    )(("FLC_BoosterPredictForMatFastInit", _LIB))
+    _FLC_PREDICT_MAT_FAST = ctypes.CFUNCTYPE(
         ctypes.c_int,
         ctypes.c_void_p,
         ctypes.c_void_p,
-        ctypes.c_int,
         ctypes.c_int32,
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.c_char_p,
         ctypes.POINTER(ctypes.c_int64),
         ctypes.c_void_p,
-    )(("FLC_BoosterPredictForMatSingleRow", _LIB))
+    )(("FLC_BoosterPredictForMatFast", _LIB))
+    _FLC_FAST_CONFIG_FREE = ctypes.CFUNCTYPE(
+        ctypes.c_int,
+        ctypes.c_void_p,
+    )(("FLC_FastConfigFree", _LIB))
 
 _NP_FLOAT64 = np.dtype(np.float64)
 _NP_FLOAT32 = np.dtype(np.float32)
 _EMPTY_BYTES = b""
+_MAX_FAST_PREDICT_CACHE_SIZE = 8
+_C_CHAR_FROM_BUFFER = ctypes.c_char.from_buffer
+_CTYPES_ADDRESSOF = ctypes.addressof
+
+
+class _FastConfigHolder:
+    """RAII holder for a cached native FastConfigHandle.
+
+    Keeping the handle inside a refcounted holder ensures a concurrent cache clear or eviction
+    never frees the native ``FastConfigHandle`` while another thread is actively predicting with
+    it (it does not extend the lifetime of the underlying ``Booster`` handle).
+    """
+
+    __slots__ = ("handle", "out_width", "_free")
+
+    def __init__(self, handle: ctypes.c_void_p, out_width: int, free_fn: Any) -> None:
+        self.handle: Optional[ctypes.c_void_p] = handle
+        self.out_width = out_width
+        self._free = free_fn
+
+    def __del__(self) -> None:
+        handle = self.handle
+        if handle is not None:
+            self.handle = None
+            try:
+                free_fn = self._free
+                if free_fn is not None:
+                    free_fn(handle)
+            except (AttributeError, TypeError):
+                pass
 
 
 _NUMERIC_TYPES = (int, float, bool)
@@ -739,6 +782,13 @@ _C_API_MATRIX_TYPE_CSC = 1
 """Macro definition of feature importance type"""
 _C_API_FEATURE_IMPORTANCE_SPLIT = 0
 _C_API_FEATURE_IMPORTANCE_GAIN = 1
+
+_C_API_TREES_DF_FLAG_HAS_SPLIT = 1 << 0
+_C_API_TREES_DF_FLAG_HAS_SINGLE_NODE_TREE = 1 << 1
+_C_API_TREES_DF_FLAG_HAS_NUMERIC_SPLIT = 1 << 2
+_C_API_TREES_DF_FLAG_HAS_CATEGORICAL_SPLIT = 1 << 3
+_C_API_TREES_DF_FLAG_ALL_WEIGHTS_INT = 1 << 4
+_C_API_TREES_DF_FLAG_ALL_VALUES_INT = 1 << 5
 
 """Data type of data field"""
 _FIELD_TYPE_MAPPER = {
@@ -1427,7 +1477,14 @@ class _InnerPredictor:
                 empty_leaf_range = True
                 predict_type = _C_API_PREDICT_RAW_SCORE
 
-        if isinstance(data, (str, Path)):
+        if isinstance(data, np.ndarray):
+            preds, nrow = self.__pred_for_np2d(
+                mat=data,
+                start_iteration=start_iteration,
+                num_iteration=num_iteration,
+                predict_type=predict_type,
+            )
+        elif isinstance(data, (str, Path)):
             preds, nrow = self.__pred_for_file(
                 path=data,
                 data_has_header=data_has_header,
@@ -1435,7 +1492,7 @@ class _InnerPredictor:
                 num_iteration=num_iteration,
                 predict_type=predict_type,
             )
-        elif isinstance(data, scipy.sparse.csr_matrix):
+        elif _is_scipy_csr(data):
             # TODO: remove 'type: ignore[assignment]' when https://github.com/lightgbm-org/LightGBM/pull/6348 is resolved.
             preds, nrow = self.__pred_for_csr(  # type: ignore[assignment]
                 csr=_canonical_sparse(data),
@@ -1443,7 +1500,7 @@ class _InnerPredictor:
                 num_iteration=num_iteration,
                 predict_type=predict_type,
             )
-        elif isinstance(data, scipy.sparse.csc_matrix):
+        elif _is_scipy_csc(data):
             # TODO: remove 'type: ignore[assignment]' when https://github.com/lightgbm-org/LightGBM/pull/6348 is resolved.
             preds, nrow = self.__pred_for_csc(  # type: ignore[assignment]
                 csc=_canonical_sparse(data),
@@ -1451,16 +1508,9 @@ class _InnerPredictor:
                 num_iteration=num_iteration,
                 predict_type=predict_type,
             )
-        elif isinstance(data, np.ndarray):
-            preds, nrow = self.__pred_for_np2d(
-                mat=data,
-                start_iteration=start_iteration,
-                num_iteration=num_iteration,
-                predict_type=predict_type,
-            )
-        elif nwd.is_into_dataframe(data):
-            preds, nrow = self.__pred_for_narwhals(
-                data=nw.from_native(data),
+        elif _is_arrow_dataframe(data):
+            preds, nrow = self.__pred_for_arrow(
+                data=data,
                 start_iteration=start_iteration,
                 num_iteration=num_iteration,
                 predict_type=predict_type,
@@ -1478,6 +1528,12 @@ class _InnerPredictor:
             )
         else:
             try:
+                import scipy.sparse  # noqa: PLC0415
+            except ImportError as err:
+                raise TypeError(
+                    f"Cannot predict data for type {type(data).__name__} (scipy is not installed for sparse conversion)"
+                ) from err
+            try:
                 _log_warning("Converting data to scipy sparse matrix.")
                 csr = scipy.sparse.csr_matrix(data)
             except BaseException as err:
@@ -1493,7 +1549,7 @@ class _InnerPredictor:
             return np.empty((nrow, 0), dtype=np.int32)
         if pred_leaf:
             preds = preds.astype(np.int32)
-        is_sparse = isinstance(preds, (list, scipy.sparse.spmatrix))
+        is_sparse = type(preds) is not np.ndarray and (isinstance(preds, list) or _is_scipy_spmatrix(preds))
         if not is_sparse and (nrow == 0 or preds.size != nrow or pred_leaf or pred_contrib):
             if nrow == 0:
                 width = self.__get_num_preds(
@@ -1681,7 +1737,7 @@ class _InnerPredictor:
 
     def __create_sparse_native(
         self,
-        cs: Union[scipy.sparse.csc_matrix, scipy.sparse.csr_matrix],
+        cs: Union["scipy.sparse.csc_matrix", "scipy.sparse.csr_matrix"],
         out_shape: np.ndarray,
         out_ptr_indptr: "ctypes._Pointer",
         out_ptr_indices: "ctypes._Pointer",
@@ -1690,6 +1746,8 @@ class _InnerPredictor:
         data_type: int,
         is_csr: bool,
     ) -> _FALCATA_PredictSparseReturnType:
+        import scipy.sparse  # noqa: PLC0415
+
         # create numpy array from output arrays
         data_indices_len = out_shape[0]
         indptr_len = out_shape[1]
@@ -1744,7 +1802,7 @@ class _InnerPredictor:
 
     def __inner_predict_csr(
         self,
-        csr: scipy.sparse.csr_matrix,
+        csr: "scipy.sparse.csr_matrix",
         start_iteration: int,
         num_iteration: int,
         predict_type: int,
@@ -1793,7 +1851,7 @@ class _InnerPredictor:
 
     def __inner_predict_csr_sparse(
         self,
-        csr: scipy.sparse.csr_matrix,
+        csr: "scipy.sparse.csr_matrix",
         start_iteration: int,
         num_iteration: int,
         predict_type: int,
@@ -1851,7 +1909,7 @@ class _InnerPredictor:
 
     def __pred_for_csr(
         self,
-        csr: scipy.sparse.csr_matrix,
+        csr: "scipy.sparse.csr_matrix",
         start_iteration: int,
         num_iteration: int,
         predict_type: int,
@@ -1860,6 +1918,8 @@ class _InnerPredictor:
         if csr.shape[1] > _MAX_INT32:
             raise ValueError(f"CSR prediction cannot use more than {_MAX_INT32} columns")
         if csr.shape[0] == 0 and predict_type == _C_API_PREDICT_CONTRIB:
+            import scipy.sparse  # noqa: PLC0415
+
             width = (
                 self.__get_num_preds(
                     start_iteration=start_iteration, num_iteration=num_iteration, nrow=1, predict_type=predict_type
@@ -1915,7 +1975,7 @@ class _InnerPredictor:
 
     def __inner_predict_sparse_csc(
         self,
-        csc: scipy.sparse.csc_matrix,
+        csc: "scipy.sparse.csc_matrix",
         start_iteration: int,
         num_iteration: int,
         predict_type: int,
@@ -1973,7 +2033,7 @@ class _InnerPredictor:
 
     def __pred_for_csc(
         self,
-        csc: scipy.sparse.csc_matrix,
+        csc: "scipy.sparse.csc_matrix",
         start_iteration: int,
         num_iteration: int,
         predict_type: int,
@@ -2031,26 +2091,29 @@ class _InnerPredictor:
             raise ValueError("Wrong length for predict results")
         return preds, nrow
 
-    def __pred_for_narwhals(
+    def __pred_for_arrow(
         self,
-        data: nw.DataFrame,
+        data: _ArrowCStreamLike,
         start_iteration: int,
         num_iteration: int,
         predict_type: int,
     ) -> Tuple[np.ndarray, int]:
-        """Predict for a narwhals DataFrame."""
+        """Predict for an Arrow-compatible table/DataFrame."""
+        shape = _arrow_dataframe_shape(data)
+        assert shape is not None
+        nrow = shape[0]
         # Prepare prediction output array
         n_preds = self.__get_num_preds(
             start_iteration=start_iteration,
             num_iteration=num_iteration,
-            nrow=data.shape[0],
+            nrow=nrow,
             predict_type=predict_type,
         )
         preds = np.empty(n_preds, dtype=np.float64)
         out_num_preds = ctypes.c_int64(0)
 
-        # Export narwhals DataFrame to Arrow and run prediction
-        pycapsule = data.__arrow_c_stream__()
+        # Export Arrow table/DataFrame via Arrow PyCapsule Interface and run prediction
+        pycapsule = _export_arrow_c_stream(data)
         _safe_call(
             _LIB.FLC_BoosterPredictForArrowStream(
                 self._handle,
@@ -2065,7 +2128,7 @@ class _InnerPredictor:
         )
         if n_preds != out_num_preds.value:
             raise ValueError("Wrong length for predict results")
-        return preds, data.shape[0]
+        return preds, nrow
 
     def current_iteration(self) -> int:
         """Get the index of the current iteration.
@@ -2426,7 +2489,7 @@ class Dataset:
             data_has_header = any(self.params.get(alias, False) for alias in _ConfigAliases.get("header"))
         num_data = self.num_data()
         if predictor is not None:
-            init_score: Union[np.ndarray, scipy.sparse.spmatrix] = predictor.predict(
+            init_score: Union[np.ndarray, "scipy.sparse.spmatrix"] = predictor.predict(
                 data=data,
                 raw_score=True,
                 data_has_header=data_has_header,
@@ -2476,8 +2539,10 @@ class Dataset:
                 categorical_feature=categorical_feature,
                 pandas_categorical=self.pandas_categorical,
             )
-        if nwd.is_into_dataframe(data) and feature_name == "auto":
-            feature_name = nw.from_native(data).schema.names()
+        if feature_name == "auto" and _is_arrow_dataframe(data):
+            col_names = _arrow_dataframe_column_names(data)
+            if col_names is not None:
+                feature_name = col_names
 
         # 'feature_name == "auto"' after the block above means no feature names were provided
         # by either the data type (DataFrame/pyarrow) or the user's 'feature_name' argument.
@@ -2524,7 +2589,9 @@ class Dataset:
         elif reference is not None:
             raise TypeError("Reference dataset should be None or dataset instance")
         # start construct data
-        if isinstance(data, (str, Path)):
+        if isinstance(data, np.ndarray):
+            self.__init_from_np2d(mat=data, params_str=params_str, ref_dataset=ref_dataset)
+        elif isinstance(data, (str, Path)):
             self._handle = ctypes.c_void_p()
             _safe_call(
                 _LIB.FLC_DatasetCreateFromFile(
@@ -2534,16 +2601,14 @@ class Dataset:
                     ctypes.byref(self._handle),
                 )
             )
-        elif isinstance(data, scipy.sparse.csr_matrix):
+        elif _is_scipy_csr(data):
             self.__init_from_csr(csr=_canonical_sparse(data), params_str=params_str, ref_dataset=ref_dataset)
-        elif isinstance(data, scipy.sparse.csc_matrix):
+        elif _is_scipy_csc(data):
             self.__init_from_csc(csc=_canonical_sparse(data), params_str=params_str, ref_dataset=ref_dataset)
-        elif isinstance(data, np.ndarray):
-            self.__init_from_np2d(mat=data, params_str=params_str, ref_dataset=ref_dataset)
         elif hasattr(data, "__cuda_array_interface__"):
             self.__init_from_cuda_array_interface(data=data, params_str=params_str, ref_dataset=ref_dataset)
-        elif nwd.is_into_dataframe(data):
-            self.__init_from_narwhals(data=nw.from_native(data), params_str=params_str, ref_dataset=ref_dataset)
+        elif _is_arrow_dataframe(data):
+            self.__init_from_arrow(data=data, params_str=params_str, ref_dataset=ref_dataset)
         elif isinstance(data, list) and len(data) > 0:
             if _is_list_of_cuda_arrays(data):
                 self.__init_from_list_cuda_arrays(mats=data, params_str=params_str, ref_dataset=ref_dataset)
@@ -2556,6 +2621,12 @@ class Dataset:
         elif isinstance(data, Sequence):
             self.__init_from_seqs(seqs=[data], ref_dataset=ref_dataset)
         else:
+            try:
+                import scipy.sparse  # noqa: PLC0415
+            except ImportError as err:
+                raise TypeError(
+                    f"Cannot initialize Dataset from {type(data).__name__} (scipy is not installed for sparse conversion)"
+                ) from err
             try:
                 csr = scipy.sparse.csr_matrix(data)
                 self.__init_from_csr(csr=csr, params_str=params_str, ref_dataset=ref_dataset)
@@ -2890,7 +2961,7 @@ class Dataset:
     def __init_from_csr(
         self,
         *,
-        csr: scipy.sparse.csr_matrix,
+        csr: "scipy.sparse.csr_matrix",
         params_str: str,
         ref_dataset: Optional[_DatasetHandle],
     ) -> "Dataset":
@@ -2926,7 +2997,7 @@ class Dataset:
     def __init_from_csc(
         self,
         *,
-        csc: scipy.sparse.csc_matrix,
+        csc: "scipy.sparse.csc_matrix",
         params_str: str,
         ref_dataset: Optional[_DatasetHandle],
     ) -> "Dataset":
@@ -2959,16 +3030,16 @@ class Dataset:
         )
         return self
 
-    def __init_from_narwhals(
+    def __init_from_arrow(
         self,
         *,
-        data: nw.DataFrame,
+        data: _ArrowCStreamLike,
         params_str: str,
         ref_dataset: Optional[_DatasetHandle],
     ) -> "Dataset":
-        """Initialize data from a narwhals DataFrame."""
-        # Export narwhals DataFrame to Arrow
-        pycapsule = data.__arrow_c_stream__()
+        """Initialize data from an Arrow-compatible table/DataFrame."""
+        # Export Arrow table/DataFrame via Arrow PyCapsule Interface
+        pycapsule = _export_arrow_c_stream(data)
 
         # Create dataset
         self._handle = ctypes.c_void_p()
@@ -3303,10 +3374,8 @@ class Dataset:
             return self
 
         # If the data is Arrow, we can just pass it to C
-        if (nwd.is_into_dataframe(data) or nwd.is_into_series(data)) and not isinstance(
-            data, (pd_DataFrame, pd_Series)
-        ):
-            pycapsule = nw.from_native(data, allow_series=True).__arrow_c_stream__()
+        if _is_arrow_object(data):
+            pycapsule = _export_arrow_c_stream(data)
             _safe_call(
                 _LIB.FLC_DatasetSetFieldFromArrowStream(
                     self._handle,
@@ -3576,6 +3645,7 @@ class Dataset:
         """
         self.label = label
         if self._handle is not None:
+            label_array: Union[np.ndarray, _ArrowLike]
             if isinstance(label, np.ndarray) and label.ndim == 2 and label.shape[1] > 1:
                 # multi-target label matrix (objective="multi_regression" with
                 # num_class = number of targets): flatten column-major so the
@@ -3585,7 +3655,7 @@ class Dataset:
                 if len(label.columns) > 1:
                     raise ValueError("DataFrame for label cannot have multiple columns")
                 label_array = np.ravel(_pandas_to_numpy(label, target_dtype=np.float32))
-            elif (nwd.is_into_dataframe(label) or nwd.is_into_series(label)) and not isinstance(label, pd_Series):
+            elif _is_arrow_object(label):
                 label_array = label
             else:
                 label_array = _list_to_1d_numpy(data=label, dtype=np.float32, name="label")
@@ -3611,8 +3681,8 @@ class Dataset:
         """
         # Check if the weight contains values other than one
         if weight is not None:
-            if nwd.is_into_series(weight):
-                if (nw.from_native(weight, series_only=True) == 1).all():
+            if _is_arrow_series(weight):
+                if _arrow_series_all_ones(weight):
                     weight = None
             elif np.all(weight == 1):
                 weight = None
@@ -3620,7 +3690,7 @@ class Dataset:
 
         # Set field
         if self._handle is not None and weight is not None:
-            if isinstance(weight, pd_Series) or not nwd.is_into_series(weight):
+            if not _is_arrow_series(weight):
                 weight = _list_to_1d_numpy(data=weight, dtype=np.float32, name="weight")
             self.set_field("weight", weight)
             self.weight = self.get_field("weight")  # original values can be modified at cpp side
@@ -3670,7 +3740,7 @@ class Dataset:
         """
         self.group = group
         if self._handle is not None and group is not None:
-            if isinstance(group, pd_Series) or not nwd.is_into_series(group):
+            if not _is_arrow_series(group):
                 group = _list_to_1d_numpy(data=group, dtype=np.int32, name="group")
             self.set_field("group", group)
             # original values can be modified at cpp side
@@ -3799,15 +3869,21 @@ class Dataset:
         if self._need_slice and self.used_indices is not None and self.reference is not None:
             self.data = self.reference.data
             if self.data is not None:
-                if isinstance(self.data, (np.ndarray, scipy.sparse.spmatrix)):
+                if isinstance(self.data, np.ndarray) or _is_scipy_spmatrix(self.data):
                     self.data = self.data[self.used_indices, :]
                 elif isinstance(self.data, pd_DataFrame):
                     self.data = self.data.iloc[self.used_indices].copy()
                 elif isinstance(self.data, Sequence):
                     self.data = self.data[self.used_indices]
-                elif nwd.is_into_dataframe(self.data):
+                elif _is_arrow_dataframe(self.data):
                     indices = np.array(self.used_indices)
-                    self.data = nw.from_native(self.data)[indices].to_native()
+                    subset_data = _arrow_dataframe_take(self.data, indices)
+                    if subset_data is not None:
+                        self.data = subset_data
+                    else:
+                        _log_warning(
+                            f"Cannot subset {type(self.data).__name__} type of raw data.\nReturning original raw data"
+                        )
                 elif _is_list_of_sequences(self.data) and len(self.data) > 0:
                     self.data = np.array(list(self._yield_row_from_seqlist(self.data, self.used_indices)))
                 else:
@@ -3986,15 +4062,17 @@ class Dataset:
             if isinstance(self.data, np.ndarray):
                 if isinstance(other.data, np.ndarray):
                     self.data = np.hstack((self.data, other.data))
-                elif isinstance(other.data, scipy.sparse.spmatrix):
+                elif _is_scipy_spmatrix(other.data):
                     self.data = np.hstack((self.data, other.data.toarray()))
                 elif isinstance(other.data, pd_DataFrame):
                     self.data = np.hstack((self.data, other.data.values))
                 else:
                     self.data = None
-            elif isinstance(self.data, scipy.sparse.spmatrix):
+            elif _is_scipy_spmatrix(self.data):
+                import scipy.sparse  # noqa: PLC0415
+
                 sparse_format = self.data.getformat()
-                if isinstance(other.data, (np.ndarray, scipy.sparse.spmatrix)):
+                if isinstance(other.data, np.ndarray) or _is_scipy_spmatrix(other.data):
                     self.data = scipy.sparse.hstack((self.data, other.data), format=sparse_format)
                 elif isinstance(other.data, pd_DataFrame):
                     self.data = scipy.sparse.hstack((self.data, other.data.values), format=sparse_format)
@@ -4009,7 +4087,7 @@ class Dataset:
                     )
                 if isinstance(other.data, np.ndarray):
                     self.data = concat((self.data, pd_DataFrame(other.data)), axis=1, ignore_index=True)
-                elif isinstance(other.data, scipy.sparse.spmatrix):
+                elif _is_scipy_spmatrix(other.data):
                     self.data = concat((self.data, pd_DataFrame(other.data.toarray())), axis=1, ignore_index=True)
                 elif isinstance(other.data, pd_DataFrame):
                     self.data = concat((self.data, other.data), axis=1, ignore_index=True)
@@ -4313,6 +4391,8 @@ class Booster:
             Model will be loaded from this string.
         """
         self._handle = ctypes.c_void_p()
+        self._fast_predict_cache: Dict[Tuple[int, int, int, bytes, int, int, int], _FastConfigHolder] = {}
+        self._fast_predict_lock = Lock()
         self._network = False
         self._network_state: Optional[_NetworkState] = None
         self.__need_reload_eval_info = True
@@ -4449,7 +4529,21 @@ class Booster:
             )
         self.params = params
 
+    def _clear_fast_predict_cache(self) -> None:
+        cache = getattr(self, "_fast_predict_cache", None)
+        if cache:
+            lock = getattr(self, "_fast_predict_lock", None)
+            if lock is not None:
+                with lock:
+                    cache.clear()
+            else:
+                cache.clear()
+
     def __del__(self) -> None:
+        try:
+            self._clear_fast_predict_cache()
+        except Exception:
+            pass
         try:
             if self._network:
                 self.free_network()
@@ -4470,9 +4564,11 @@ class Booster:
 
     def __getstate__(self) -> Dict[str, Any]:
         this = self.__dict__.copy()
-        # A serialized model does not own this process's native network.
+        # A serialized model does not own this process's native network or FastConfig handles.
         this["_network"] = False
         this.pop("_network_state", None)
+        this.pop("_fast_predict_cache", None)
+        this.pop("_fast_predict_lock", None)
         handle = this["_handle"]
         this.pop("train_set", None)
         this.pop("valid_sets", None)
@@ -4540,6 +4636,8 @@ class Booster:
         # Also discard ownership flags from pickles written by older versions.
         self._network = False
         self._network_state = None
+        self._fast_predict_cache = {}
+        self._fast_predict_lock = Lock()
 
     def _get_loaded_param(self) -> Dict[str, Any]:
         buffer_len = 1 << 20
@@ -4597,8 +4695,19 @@ class Booster:
 
     def _replace_model_handle(self, new_handle: ctypes.c_void_p) -> None:
         """Replace the native model and invalidate state tied to the old handle."""
-        old_handle = self._handle
-        self._handle = new_handle
+        cache = getattr(self, "_fast_predict_cache", None)
+        lock = getattr(self, "_fast_predict_lock", None)
+        if lock is not None:
+            with lock:
+                if cache:
+                    cache.clear()
+                old_handle = self._handle
+                self._handle = new_handle
+        else:
+            if cache:
+                cache.clear()
+            old_handle = self._handle
+            self._handle = new_handle
         self._drop_datasets()
         self._free_buffer()
         if old_handle:
@@ -4697,42 +4806,8 @@ class Booster:
                 self._network_state = None
         return self
 
-    def trees_to_dataframe(self) -> pd_DataFrame:
-        """Parse the fitted model and return in an easy-to-read pandas DataFrame.
-
-        The returned DataFrame has the following columns.
-
-            - ``tree_index`` : int64, which tree a node belongs to. 0-based, so a value of ``6``, for example, means "this node is in the 7th tree".
-            - ``node_depth`` : int64, how far a node is from the root of the tree. The root node has a value of ``1``, its direct children are ``2``, etc.
-            - ``node_index`` : str, unique identifier for a node.
-            - ``left_child`` : str, ``node_index`` of the child node to the left of a split. ``None`` for leaf nodes.
-            - ``right_child`` : str, ``node_index`` of the child node to the right of a split. ``None`` for leaf nodes.
-            - ``parent_index`` : str, ``node_index`` of this node's parent. ``None`` for the root node.
-            - ``split_feature`` : str, name of the feature used for splitting. ``None`` for leaf nodes.
-            - ``split_gain`` : float64, gain from adding this split to the tree. ``NaN`` for leaf nodes.
-            - ``threshold`` : float64, value of the feature used to decide which side of the split a record will go down. ``NaN`` for leaf nodes.
-            - ``decision_type`` : str, logical operator describing how to compare a value to ``threshold``.
-              For example, ``split_feature = "Column_10", threshold = 15, decision_type = "<="`` means that
-              records where ``Column_10 <= 15`` follow the left side of the split, otherwise follows the right side of the split. ``None`` for leaf nodes.
-            - ``missing_direction`` : str, split direction that missing values should go to. ``None`` for leaf nodes.
-            - ``missing_type`` : str, describes what types of values are treated as missing.
-            - ``value`` : float64, predicted value for this leaf node, multiplied by the learning rate.
-            - ``weight`` : float64 or int64, sum of Hessian (second-order derivative of objective), summed over observations that fall in this node.
-            - ``count`` : int64, number of records in the training data that fall into this node.
-
-        Returns
-        -------
-        result : pandas DataFrame
-            Returns a pandas DataFrame of the parsed model.
-        """
-        if not PANDAS_INSTALLED:
-            raise FalcataError(
-                "This method cannot be run without pandas installed. "
-                "You must install pandas and restart your session to use this method."
-            )
-
-        if self.num_trees() == 0:
-            raise FalcataError("There are no trees in this Booster and thus nothing to parse")
+    def _trees_to_dataframe_from_dump(self) -> pd_DataFrame:
+        """Fallback JSON-based dataframe export used for vector-leaf models."""
 
         def _is_split_node(tree: Dict[str, Any]) -> bool:
             return "split_index" in tree.keys()
@@ -4774,7 +4849,6 @@ class Booster:
                 # also carries leaf_const / leaf_features / leaf_coeff
                 return not _is_split_node(tree) and "leaf_index" not in tree
 
-            # Create the node record, and populate universal data members
             node: Dict[str, Union[int, str, None]] = OrderedDict()
             node["tree_index"] = tree_index
             node["node_depth"] = node_depth
@@ -4792,7 +4866,6 @@ class Booster:
             node["weight"] = None
             node["count"] = None
 
-            # Update values to reflect node type (leaf or split)
             if _is_split_node(tree):
                 node["left_child"] = _get_node_index(tree["left_child"], tree_index)
                 node["right_child"] = _get_node_index(tree["right_child"], tree_index)
@@ -4830,9 +4903,7 @@ class Booster:
             res = [node]
 
             if _is_split_node(tree):
-                # traverse the next level of the tree
-                children = ["left_child", "right_child"]
-                for child in children:
+                for child in ("left_child", "right_child"):
                     subtree_list = tree_dict_to_node_list(
                         tree=tree[child],
                         node_depth=node_depth + 1,
@@ -4840,8 +4911,6 @@ class Booster:
                         feature_names=feature_names,
                         parent_node=node["node_index"],
                     )
-                    # In tree format, "subtree_list" is a list of node records (dicts),
-                    # and we add node to the list.
                     res.extend(subtree_list)
             return res
 
@@ -4856,6 +4925,323 @@ class Booster:
             )
 
         return pd_DataFrame(model_list, columns=model_list[0].keys())
+
+    def trees_to_dataframe(self) -> pd_DataFrame:
+        """Parse the fitted model and return in an easy-to-read pandas DataFrame.
+
+        The returned DataFrame has the following columns.
+
+            - ``tree_index`` : int64, which tree a node belongs to. 0-based, so a value of ``6``, for example, means "this node is in the 7th tree".
+            - ``node_depth`` : int64, how far a node is from the root of the tree. The root node has a value of ``1``, its direct children are ``2``, etc.
+            - ``node_index`` : str, unique identifier for a node.
+            - ``left_child`` : str, ``node_index`` of the child node to the left of a split. ``None`` for leaf nodes.
+            - ``right_child`` : str, ``node_index`` of the child node to the right of a split. ``None`` for leaf nodes.
+            - ``parent_index`` : str, ``node_index`` of this node's parent. ``None`` for the root node.
+            - ``split_feature`` : str, name of the feature used for splitting. ``None`` for leaf nodes.
+            - ``split_gain`` : float64, gain from adding this split to the tree. ``NaN`` for leaf nodes.
+            - ``threshold`` : float64, value of the feature used to decide which side of the split a record will go down. ``NaN`` for leaf nodes.
+            - ``decision_type`` : str, logical operator describing how to compare a value to ``threshold``.
+              For example, ``split_feature = "Column_10", threshold = 15, decision_type = "<="`` means that
+              records where ``Column_10 <= 15`` follow the left side of the split, otherwise follows the right side of the split. ``None`` for leaf nodes.
+            - ``missing_direction`` : str, split direction that missing values should go to. ``None`` for leaf nodes.
+            - ``missing_type`` : str, describes what types of values are treated as missing.
+            - ``value`` : float64, predicted value for this leaf node, multiplied by the learning rate.
+            - ``weight`` : float64 or int64, sum of Hessian (second-order derivative of objective), summed over observations that fall in this node.
+            - ``count`` : int64, number of records in the training data that fall into this node.
+
+        Returns
+        -------
+        result : pandas DataFrame
+            Returns a pandas DataFrame of the parsed model.
+        """
+        if not PANDAS_INSTALLED:
+            raise FalcataError(
+                "This method cannot be run without pandas installed. "
+                "You must install pandas and restart your session to use this method."
+            )
+
+        if self.num_trees() == 0:
+            raise FalcataError("There are no trees in this Booster and thus nothing to parse")
+
+        if self._leaf_value_dim() > 1:
+            return self._trees_to_dataframe_from_dump()
+
+        num_iteration = self.best_iteration
+        out_num_nodes = ctypes.c_int64(0)
+        out_node_index_buf_len = ctypes.c_int64(0)
+        out_cat_threshold_buf_len = ctypes.c_int64(0)
+        _safe_call(
+            _LIB.FLC_BoosterGetTreesToDataFrameSizes(
+                self._handle,
+                ctypes.c_int(0),
+                ctypes.c_int(num_iteration),
+                ctypes.byref(out_num_nodes),
+                ctypes.byref(out_node_index_buf_len),
+                ctypes.byref(out_cat_threshold_buf_len),
+            )
+        )
+        num_nodes = out_num_nodes.value
+        node_index_buf_len = out_node_index_buf_len.value
+        cat_threshold_buf_len = out_cat_threshold_buf_len.value
+        if num_nodes == 0:
+            raise FalcataError("There are no trees in this Booster and thus nothing to parse")
+
+        tree_index = np.empty(num_nodes, dtype=np.int64)
+        node_depth = np.empty(num_nodes, dtype=np.int64)
+        node_index_offsets = np.empty(num_nodes + 1, dtype=np.int64)
+        node_index_buf = np.empty(node_index_buf_len, dtype=np.uint8)
+        left_child_row = np.empty(num_nodes, dtype=np.int32)
+        right_child_row = np.empty(num_nodes, dtype=np.int32)
+        parent_row = np.empty(num_nodes, dtype=np.int32)
+        split_feature_idx = np.empty(num_nodes, dtype=np.int32)
+        split_gain = np.empty(num_nodes, dtype=np.float64)
+        threshold = np.empty(num_nodes, dtype=np.float64)
+        if cat_threshold_buf_len > 0:
+            cat_offs_arr = np.empty(num_nodes + 1, dtype=np.int64)
+            cat_buf_arr = np.empty(cat_threshold_buf_len, dtype=np.uint8)
+            cat_threshold_offsets: Optional[np.ndarray] = cat_offs_arr
+            cat_threshold_buf: Optional[np.ndarray] = cat_buf_arr
+            cat_offsets_ptr = cat_offs_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_int64))
+            cat_buf_ptr = cat_buf_arr.ctypes.data_as(ctypes.c_char_p)
+        else:
+            cat_threshold_offsets = None
+            cat_threshold_buf = None
+            cat_offsets_ptr = ctypes.POINTER(ctypes.c_int64)()
+            cat_buf_ptr = ctypes.c_char_p(None)
+        decision_type_code = np.empty(num_nodes, dtype=np.int8)
+        missing_direction_code = np.empty(num_nodes, dtype=np.int8)
+        missing_type_code = np.empty(num_nodes, dtype=np.int8)
+        value = np.empty(num_nodes, dtype=np.float64)
+        weight = np.empty(num_nodes, dtype=np.float64)
+        count = np.empty(num_nodes, dtype=np.int64)
+        flags = ctypes.c_uint32(0)
+
+        _safe_call(
+            _LIB.FLC_BoosterTreesToDataFrame(
+                self._handle,
+                ctypes.c_int(0),
+                ctypes.c_int(num_iteration),
+                ctypes.c_int64(num_nodes),
+                ctypes.c_int64(node_index_buf_len),
+                ctypes.c_int64(cat_threshold_buf_len),
+                tree_index.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
+                node_depth.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
+                node_index_offsets.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
+                node_index_buf.ctypes.data_as(ctypes.c_char_p),
+                left_child_row.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                right_child_row.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                parent_row.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                split_feature_idx.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                split_gain.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                threshold.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                cat_offsets_ptr,
+                cat_buf_ptr,
+                decision_type_code.ctypes.data_as(ctypes.POINTER(ctypes.c_int8)),
+                missing_direction_code.ctypes.data_as(ctypes.POINTER(ctypes.c_int8)),
+                missing_type_code.ctypes.data_as(ctypes.POINTER(ctypes.c_int8)),
+                value.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                weight.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                count.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
+                ctypes.byref(flags),
+            )
+        )
+
+        flag_bits = flags.value
+        has_split = bool(flag_bits & _C_API_TREES_DF_FLAG_HAS_SPLIT)
+        has_single_node = bool(flag_bits & _C_API_TREES_DF_FLAG_HAS_SINGLE_NODE_TREE)
+        has_numeric_split = bool(flag_bits & _C_API_TREES_DF_FLAG_HAS_NUMERIC_SPLIT)
+        has_categorical_split = bool(flag_bits & _C_API_TREES_DF_FLAG_HAS_CATEGORICAL_SPLIT)
+        all_weights_int = bool(flag_bits & _C_API_TREES_DF_FLAG_ALL_WEIGHTS_INT)
+        all_values_int = bool(flag_bits & _C_API_TREES_DF_FLAG_ALL_VALUES_INT)
+
+        default_str_dtype: Any = pd_Series(["a"]).dtype
+        use_arrow_str = getattr(default_str_dtype, "storage", None) == "pyarrow" and hasattr(
+            default_str_dtype, "__from_arrow__"
+        )
+        pa: Any = None
+        pc: Any = None
+        if use_arrow_str:
+            try:
+                pa = importlib.import_module("pyarrow")
+                pc = importlib.import_module("pyarrow.compute")
+            except ImportError:
+                use_arrow_str = False
+
+        value_col: np.ndarray = value.astype(np.int64) if all_values_int else value
+
+        if not has_split:
+            if use_arrow_str:
+                pa_node = pa.Array.from_buffers(
+                    pa.large_string(),
+                    num_nodes,
+                    [None, pa.py_buffer(node_index_offsets), pa.py_buffer(node_index_buf)],
+                )
+                node_index_col: Any = default_str_dtype.__from_arrow__(pa_node)
+            else:
+                node_str = node_index_buf.tobytes().decode("ascii")
+                off_list = node_index_offsets.tolist()
+                node_index_col = [node_str[off_list[i] : off_list[i + 1]] for i in range(num_nodes)]
+
+            return pd_DataFrame(
+                {
+                    "tree_index": tree_index,
+                    "node_depth": node_depth,
+                    "node_index": node_index_col,
+                    "left_child": np.full(num_nodes, None, dtype=object),
+                    "right_child": np.full(num_nodes, None, dtype=object),
+                    "parent_index": np.full(num_nodes, None, dtype=object),
+                    "split_feature": np.full(num_nodes, None, dtype=object),
+                    "split_gain": np.full(num_nodes, None, dtype=object),
+                    "threshold": np.full(num_nodes, None, dtype=object),
+                    "decision_type": np.full(num_nodes, None, dtype=object),
+                    "missing_direction": np.full(num_nodes, None, dtype=object),
+                    "missing_type": np.full(num_nodes, None, dtype=object),
+                    "value": value_col,
+                    "weight": np.full(num_nodes, None, dtype=object),
+                    "count": np.full(num_nodes, None, dtype=object),
+                },
+                copy=False,
+            )
+
+        feature_names = self.feature_name()
+        weight_col: np.ndarray = weight.astype(np.int64) if (not has_single_node and all_weights_int) else weight
+        if has_single_node:
+            count_col: np.ndarray = count.astype(np.float64)
+            count_col[count < 0] = np.nan
+        else:
+            count_col = count
+
+        if use_arrow_str:
+            data_buf = pa.py_buffer(node_index_buf)
+            pa_node = pa.Array.from_buffers(
+                pa.large_string(),
+                num_nodes,
+                [None, pa.py_buffer(node_index_offsets), data_buf],
+            )
+            valid_bits = np.full((num_nodes + 8) >> 3, 255, dtype=np.uint8)
+            valid_bits[num_nodes >> 3] = 255 ^ (1 << (num_nodes & 7))
+            off_n1 = np.empty(num_nodes + 2, dtype=np.int64)
+            off_n1[: num_nodes + 1] = node_index_offsets
+            off_n1[num_nodes + 1] = node_index_offsets[num_nodes]
+            pa_node_n1 = pa.Array.from_buffers(
+                pa.large_string(),
+                num_nodes + 1,
+                [pa.py_buffer(valid_bits), pa.py_buffer(off_n1), data_buf],
+            )
+            left_child_row[left_child_row < 0] = num_nodes
+            right_child_row[right_child_row < 0] = num_nodes
+            parent_row[parent_row < 0] = num_nodes
+            node_index_col = default_str_dtype.__from_arrow__(pa_node)
+            left_child_col: Any = default_str_dtype.__from_arrow__(
+                pc.take(pa_node_n1, left_child_row, boundscheck=False)
+            )
+            right_child_col: Any = default_str_dtype.__from_arrow__(
+                pc.take(pa_node_n1, right_child_row, boundscheck=False)
+            )
+            parent_index_col: Any = default_str_dtype.__from_arrow__(pc.take(pa_node_n1, parent_row, boundscheck=False))
+            num_feat = len(feature_names)
+            split_feature_idx[split_feature_idx < 0] = num_feat
+            pa_feat_lookup = pa.array([*feature_names, None], type=pa.large_string())
+            split_feature_col: Any = default_str_dtype.__from_arrow__(
+                pc.take(pa_feat_lookup, split_feature_idx, boundscheck=False)
+            )
+            decision_type_col: Any = default_str_dtype.__from_arrow__(
+                pc.take(pa.array([None, "<=", "=="], type=pa.large_string()), decision_type_code, boundscheck=False)
+            )
+            missing_direction_col: Any = default_str_dtype.__from_arrow__(
+                pc.take(
+                    pa.array([None, "right", "left"], type=pa.large_string()),
+                    missing_direction_code,
+                    boundscheck=False,
+                )
+            )
+            missing_type_col: Any = default_str_dtype.__from_arrow__(
+                pc.take(
+                    pa.array([None, "None", "Zero", "NaN"], type=pa.large_string()),
+                    missing_type_code,
+                    boundscheck=False,
+                )
+            )
+        else:
+            node_str = node_index_buf.tobytes().decode("ascii")
+            off_list = node_index_offsets.tolist()
+            node_lookup = np.empty(num_nodes + 1, dtype=object)
+            node_lookup[:num_nodes] = [node_str[off_list[i] : off_list[i + 1]] for i in range(num_nodes)]
+            node_lookup[num_nodes] = None
+            node_index_col = node_lookup[:num_nodes]
+            left_child_col = node_lookup[left_child_row]
+            right_child_col = node_lookup[right_child_row]
+            parent_index_col = node_lookup[parent_row]
+            feat_lookup = np.empty(len(feature_names) + 1, dtype=object)
+            feat_lookup[:-1] = feature_names
+            feat_lookup[-1] = None
+            split_feature_col = feat_lookup[split_feature_idx]
+            decision_type_col = np.array([None, "<=", "=="], dtype=object)[decision_type_code]
+            missing_direction_col = np.array([None, "right", "left"], dtype=object)[missing_direction_code]
+            missing_type_col = np.array([None, "None", "Zero", "NaN"], dtype=object)[missing_type_code]
+
+        threshold_col: Any
+        if not has_categorical_split:
+            threshold_col = threshold
+        elif not has_numeric_split:
+            if use_arrow_str:
+                if cat_threshold_buf_len > 0 and cat_threshold_offsets is not None and cat_threshold_buf is not None:
+                    cat_valid = np.packbits(decision_type_code == 2, bitorder="little")
+                    pa_thr = pa.Array.from_buffers(
+                        pa.large_string(),
+                        num_nodes,
+                        [pa.py_buffer(cat_valid), pa.py_buffer(cat_threshold_offsets), pa.py_buffer(cat_threshold_buf)],
+                    )
+                    threshold_col = default_str_dtype.__from_arrow__(pa_thr)
+                else:
+                    threshold_col = default_str_dtype.__from_arrow__(
+                        pc.take(
+                            pa.array([None, None, ""], type=pa.large_string()),
+                            decision_type_code,
+                            boundscheck=False,
+                        )
+                    )
+            else:
+                threshold_col = np.full(num_nodes, None, dtype=object)
+                cat_rows = np.flatnonzero(decision_type_code == 2)
+                if cat_threshold_buf_len > 0 and cat_threshold_offsets is not None and cat_threshold_buf is not None:
+                    cat_str = cat_threshold_buf.tobytes().decode("ascii")
+                    cat_offs = cat_threshold_offsets
+                    threshold_col[cat_rows] = [cat_str[cat_offs[i] : cat_offs[i + 1]] for i in cat_rows.tolist()]
+                else:
+                    threshold_col[cat_rows] = ""
+        else:
+            threshold_col = np.full(num_nodes, None, dtype=object)
+            num_mask = decision_type_code == 1
+            threshold_col[num_mask] = threshold[num_mask]
+            cat_rows = np.flatnonzero(decision_type_code == 2)
+            if cat_threshold_buf_len > 0 and cat_threshold_offsets is not None and cat_threshold_buf is not None:
+                cat_str = cat_threshold_buf.tobytes().decode("ascii")
+                cat_offs = cat_threshold_offsets
+                threshold_col[cat_rows] = [cat_str[cat_offs[i] : cat_offs[i + 1]] for i in cat_rows.tolist()]
+            else:
+                threshold_col[cat_rows] = ""
+
+        return pd_DataFrame(
+            {
+                "tree_index": tree_index,
+                "node_depth": node_depth,
+                "node_index": node_index_col,
+                "left_child": left_child_col,
+                "right_child": right_child_col,
+                "parent_index": parent_index_col,
+                "split_feature": split_feature_col,
+                "split_gain": split_gain,
+                "threshold": threshold_col,
+                "decision_type": decision_type_col,
+                "missing_direction": missing_direction_col,
+                "missing_type": missing_type_col,
+                "value": value_col,
+                "weight": weight_col,
+                "count": count_col,
+            },
+            copy=False,
+        )
 
     def set_train_data_name(self, name: str) -> "Booster":
         """Set the name to the training Dataset.
@@ -4937,6 +5323,7 @@ class Booster:
                     _c_str(params_str),
                 )
             )
+            self._clear_fast_predict_cache()
             # a reset can rebuild the metrics (objective, eval_at, ...), changing their number and names
             self.__need_reload_eval_info = True
         self.params.update(params)
@@ -5002,6 +5389,7 @@ class Booster:
                     train_set.construct()._handle,
                 )
             )
+            self._clear_fast_predict_cache()
             # The native reset checks alignment against the previous Dataset.
             # Keep its Python owner alive and commit bookkeeping only on success.
             self.train_set = train_set
@@ -5017,6 +5405,7 @@ class Booster:
                     ctypes.byref(produced_empty_tree),
                 )
             )
+            self._clear_fast_predict_cache()
             self.__is_predicted_cur_iter = [False for _ in range(self.__num_dataset)]
             return produced_empty_tree.value == 1
         else:
@@ -5039,6 +5428,7 @@ class Booster:
                     train_set.construct()._handle,
                 )
             )
+            self._clear_fast_predict_cache()
             self.train_set = train_set
             self.__inner_predict_buffer[0] = None
             self.train_set_version = self.train_set.version
@@ -5069,6 +5459,7 @@ class Booster:
             )
         finally:
             if num_iters > 0:
+                self._clear_fast_predict_cache()
                 self.__is_predicted_cur_iter = [False for _ in range(self.__num_dataset)]
         return completed_iters.value, produced_empty_tree.value == 1
 
@@ -5180,6 +5571,7 @@ class Booster:
             )
         finally:
             if num_iters > 0:
+                self._clear_fast_predict_cache()
                 self.__is_predicted_cur_iter = [False for _ in range(self.__num_dataset)]
         return completed_iters.value, num_evals.value, stop_reason.value, winning_slot.value
 
@@ -5242,6 +5634,7 @@ class Booster:
                 ctypes.byref(produced_empty_tree),
             )
         )
+        self._clear_fast_predict_cache()
         self.__is_predicted_cur_iter = [False for _ in range(self.__num_dataset)]
         return produced_empty_tree.value == 1
 
@@ -5254,6 +5647,7 @@ class Booster:
             Booster with rolled back one iteration.
         """
         _safe_call(_LIB.FLC_BoosterRollbackOneIter(self._handle))
+        self._clear_fast_predict_cache()
         self.__is_predicted_cur_iter = [False for _ in range(self.__num_dataset)]
         return self
 
@@ -5714,6 +6108,7 @@ class Booster:
                 ctypes.c_int(end_iteration),
             )
         )
+        self._clear_fast_predict_cache()
         return self
 
     def model_from_string(self, model_str: str) -> "Booster":
@@ -6147,6 +6542,44 @@ class Booster:
         }
         return out
 
+    def _create_fast_predict_config(
+        self,
+        key: Tuple[int, int, int, bytes, int, int, int],
+        predict_type: int,
+        start_iteration: int,
+        num_iteration: int,
+        param_bytes: bytes,
+        dtype_code: int,
+        layout: int,
+        ncol: int,
+    ) -> _FastConfigHolder:
+        cache = self._fast_predict_cache
+        with self._fast_predict_lock:
+            entry = cache.get(key)
+            if entry is not None:
+                return entry
+            out_width = ctypes.c_int64(0)
+            fast_handle = ctypes.c_void_p()
+            _safe_call(
+                _FLC_PREDICT_MAT_FAST_INIT(
+                    self._handle,
+                    predict_type,
+                    start_iteration,
+                    num_iteration,
+                    dtype_code,
+                    ncol,
+                    layout,
+                    param_bytes,
+                    ctypes.byref(out_width),
+                    ctypes.byref(fast_handle),
+                )
+            )
+            entry = _FastConfigHolder(fast_handle, out_width.value, _FLC_FAST_CONFIG_FREE)
+            if len(cache) >= _MAX_FAST_PREDICT_CACHE_SIZE:
+                del cache[next(iter(cache))]
+            cache[key] = entry
+            return entry
+
     def _cpu_predict_np2d_fast(
         self,
         data: np.ndarray,
@@ -6158,61 +6591,58 @@ class Booster:
         predict_type: int,
         kwargs: Dict[str, Any],
     ) -> np.ndarray:
-        """Low-latency CPU prediction for dense 2-D float32/float64 numpy arrays (normal or raw_score)."""
-        if data.flags.c_contiguous:
+        """Low-latency CPU prediction for dense 2-D float32/float64 numpy arrays using cached FastConfig."""
+        flags = data.flags
+        if flags.c_contiguous:
             mat = data
             layout = _C_API_IS_ROW_MAJOR
-        elif data.flags.f_contiguous:
+        elif flags.f_contiguous:
             mat = data
             layout = _C_API_IS_COL_MAJOR
         else:
             mat = np.ascontiguousarray(data)
             layout = _C_API_IS_ROW_MAJOR
-        num_class = self.__num_class
-        if num_class == 1:
-            preds = np.empty(nrow, dtype=np.float64)
-            n_preds = nrow
-        else:
-            preds = np.empty((nrow, num_class), dtype=np.float64)
-            n_preds = nrow * num_class
         dtype_code = _C_API_DTYPE_FLOAT64 if dtype == _NP_FLOAT64 else _C_API_DTYPE_FLOAT32
         param_bytes = _param_dict_to_str(kwargs).encode("utf-8") if kwargs else _EMPTY_BYTES
-        out_num_preds = ctypes.c_int64(0)
-        if nrow == 1 and layout == _C_API_IS_ROW_MAJOR and not (kwargs and kwargs.get("pred_early_stop")):
-            _safe_call(
-                _FLC_PREDICT_SINGLE_ROW(
-                    self._handle,
-                    mat.ctypes.data,
-                    dtype_code,
-                    ncol,
-                    _C_API_IS_ROW_MAJOR,
-                    predict_type,
-                    start_iteration,
-                    num_iteration,
-                    param_bytes,
-                    ctypes.byref(out_num_preds),
-                    preds.ctypes.data,
-                )
+        key = (predict_type, start_iteration, num_iteration, param_bytes, dtype_code, layout, ncol)
+        entry = self._fast_predict_cache.get(key)
+        if entry is None:
+            entry = self._create_fast_predict_config(
+                key,
+                predict_type,
+                start_iteration,
+                num_iteration,
+                param_bytes,
+                dtype_code,
+                layout,
+                ncol,
             )
+        out_width = entry.out_width
+        if out_width == 1 and predict_type != _C_API_PREDICT_CONTRIB:
+            preds = np.empty(nrow, _NP_FLOAT64)
         else:
-            _safe_call(
-                _FLC_PREDICT_MAT(
-                    self._handle,
-                    mat.ctypes.data,
-                    dtype_code,
-                    nrow,
-                    ncol,
-                    layout,
-                    predict_type,
-                    start_iteration,
-                    num_iteration,
-                    param_bytes,
-                    ctypes.byref(out_num_preds),
-                    preds.ctypes.data,
-                )
+            preds = np.empty((nrow, out_width), _NP_FLOAT64)
+        if nrow == 0:
+            in_ptr = 0
+            out_ptr = 0
+        else:
+            if layout == _C_API_IS_ROW_MAJOR and ncol > 0:
+                try:
+                    in_ptr = _CTYPES_ADDRESSOF(_C_CHAR_FROM_BUFFER(mat))
+                except TypeError:
+                    in_ptr = mat.ctypes.data
+            else:
+                in_ptr = mat.ctypes.data
+            out_ptr = _CTYPES_ADDRESSOF(_C_CHAR_FROM_BUFFER(preds)) if out_width > 0 else 0
+        _safe_call(
+            _FLC_PREDICT_MAT_FAST(
+                entry.handle,
+                in_ptr,
+                nrow,
+                None,
+                out_ptr,
             )
-        if n_preds != out_num_preds.value:
-            raise ValueError("Wrong length for predict results")
+        )
         return preds
 
     def predict(
@@ -6333,7 +6763,6 @@ class Booster:
                 "on the GPU with its own CUDA predictor (see the device argument)"
             )
         is_ndarray = type(data) is np.ndarray
-        cai = None if is_ndarray else getattr(data, "__cuda_array_interface__", None)
         predict_type = _C_API_PREDICT_NORMAL
         if raw_score:
             predict_type = _C_API_PREDICT_RAW_SCORE
@@ -6341,9 +6770,20 @@ class Booster:
             predict_type = _C_API_PREDICT_LEAF_INDEX
         if pred_contrib:
             predict_type = _C_API_PREDICT_CONTRIB
-        chosen = self._predict_device(
-            data, device, kwargs, cai is not None, start_iteration, num_iteration, predict_type
-        )
+        if is_ndarray:
+            cai = None
+            if device == "cpu":
+                chosen = "cpu"
+            elif device is None and not self._trained_on_cuda():
+                self._last_auto_predict = None
+                chosen = "cpu"
+            else:
+                chosen = self._predict_device(data, device, kwargs, False, start_iteration, num_iteration, predict_type)
+        else:
+            cai = getattr(data, "__cuda_array_interface__", None)
+            chosen = self._predict_device(
+                data, device, kwargs, cai is not None, start_iteration, num_iteration, predict_type
+            )
         if chosen == "cuda":
             if cai is None and isinstance(data, pd_DataFrame):
                 if validate_features:
@@ -6367,24 +6807,19 @@ class Booster:
                 cai=cai,
                 deterministic=deterministic,
             )
-        if (
-            type(data) is np.ndarray
-            and _FLC_PREDICT_MAT is not None
-            and (predict_type == _C_API_PREDICT_NORMAL or predict_type == _C_API_PREDICT_RAW_SCORE)
-            and data.ndim == 2
-        ):
+        if type(data) is np.ndarray and _FLC_PREDICT_MAT_FAST is not None and not pred_leaf and data.ndim == 2:
             dtype = data.dtype
             nrow, ncol = data.shape
-            if (dtype == _NP_FLOAT64 or dtype == _NP_FLOAT32) and 0 < nrow <= _MAX_INT32:
+            if (dtype == _NP_FLOAT64 or dtype == _NP_FLOAT32) and 0 <= nrow <= _MAX_INT32:
                 return self._cpu_predict_np2d_fast(
-                    data=data,
-                    dtype=dtype,
-                    nrow=nrow,
-                    ncol=ncol,
-                    start_iteration=start_iteration,
-                    num_iteration=num_iteration,
-                    predict_type=predict_type,
-                    kwargs=kwargs,
+                    data,
+                    dtype,
+                    nrow,
+                    ncol,
+                    start_iteration,
+                    num_iteration,
+                    predict_type,
+                    kwargs,
                 )
         predictor = _InnerPredictor.from_booster(
             booster=self,
@@ -6638,6 +7073,7 @@ class Booster:
                 ctypes.c_double(value),
             )
         )
+        self._clear_fast_predict_cache()
         return self
 
     def num_feature(self) -> int:

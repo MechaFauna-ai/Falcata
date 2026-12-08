@@ -85,14 +85,11 @@ There is a CPU build, though it is not what this library is for:
 
     pip install falcata --config-settings=cmake.define.USE_CUDA=OFF
 
-Multi-GPU training additionally needs NCCL *and its headers*
-(``libnccl-dev`` on Debian/Ubuntu):
-
-.. code:: sh
-
-    pip install falcata \
-      --config-settings=cmake.define.USE_NCCL=ON \
-      --config-settings=cmake.define.BUILD_WITH_SHARED_NCCL=ON
+Multi-GPU training (``num_gpu > 1``) is enabled by default on Linux — source
+builds use the vendored NCCL header and load ``libnccl.so.2`` at runtime, so no
+build-time NCCL headers are needed. At runtime, install ``libnccl.so.2`` via
+``pip install "falcata[multigpu]"``, system ``libnccl2``, or
+``conda install -c conda-forge nccl``.
 
 Falcata installs under its own name only, so it coexists with stock LightGBM in
 one environment; ``import lightgbm`` keeps resolving to LightGBM.

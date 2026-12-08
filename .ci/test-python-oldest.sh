@@ -47,7 +47,8 @@ pip uninstall --yes \
     pandas \
     psutil \
     pyarrow \
-    scikit-learn
+    scikit-learn \
+    scipy
 
 python -c "import falcata"
 

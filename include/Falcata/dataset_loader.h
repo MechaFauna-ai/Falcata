@@ -37,7 +37,8 @@ class DatasetLoader {
                                                    const int* num_per_col,
                                                    size_t total_sample_size,
                                                    data_size_t num_local_data,
-                                                   int64_t num_dist_data);
+                                                   int64_t num_dist_data,
+                                                   bool optimistic_gpu_efb = false);
 
   /*!
   * \brief Same dataset as ConstructFromSampleData on the expanded sample, from
