@@ -5,7 +5,7 @@
 Falcata
 =======
 
-CUDA gradient boosted decision trees and random forests for NVIDIA GPUs.
+CUDA accelerated gradient boosted decision trees and random forests for NVIDIA GPUs.
 
 *Falcataria moluccana* — the falcata — is one of the fastest-growing trees on
 earth. This one grows them faster too.

@@ -23,7 +23,7 @@ dependencies = [
     "numpy>=1.21.3",
     "scipy"
 ]
-description = "Falcata: CUDA gradient boosted decision trees and random forests for NVIDIA GPUs"
+description = "Falcata: CUDA accelerated gradient boosted decision trees and random forests for NVIDIA GPUs"
 license = "MIT"
 license-files = [
     "LICENSE",
