@@ -34,6 +34,10 @@ Create a pull request into `master` which prepares the source code for release.
 
 Copy the description and checklist from the previous release PR.
 
+Add a section for the new version at the top of `CHANGELOG.md`: a few lines
+summarizing the release, and a link to its GitHub release at the bottom of the
+file.
+
 This should usually also include a checklist of other issues and PRs that should be completed for the release,
 and the PR should be used to discuss what makes it into the release.
 
