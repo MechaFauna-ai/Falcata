@@ -1,4 +1,11 @@
-"""Perf regression gate over cell construct+train timings.
+"""Perf regression gate over every timed phase of each cell.
+
+Each cell's result yields several timing series, judged independently by the
+same rule: the cell id itself (construct+train, the series kept since the gate
+began), plus "<cell>:construct", "<cell>:train" and, when the tier times it,
+"<cell>:predict". A regression in any series fails the gate, and the failure
+names the phase and the cells. A phase is judged on its own so that a slower
+dataset construction cannot hide inside a long training time.
 
 Only strict gpuq jobs may evaluate or record timings: invoke with --gpuq-strict
 inside a gpuq submit --exclusive job with an explicit bounded timeout. The daemon
@@ -34,6 +41,18 @@ from pathlib import Path
 DEFAULT_BASELINE = Path.home() / ".cache" / "falcata-gates" / "perf_baseline.json"
 HISTORY = 20
 REMEASURE_TRIES = 3
+# Timed phases each result may carry, as (series suffix, result field).
+PHASES = (("construct", "construct_sec"), ("train", "train_sec"), ("predict", "predict_sec"))
+TOTAL = "construct+train"
+
+
+def series(cell_id, result):
+    """The timing series one cell result contributes: {series key: (phase, seconds)}."""
+    out = {cell_id: (TOTAL, round(result["construct_sec"] + result["train_sec"], 4))}
+    for phase, field in PHASES:
+        if field in result:
+            out[f"{cell_id}:{phase}"] = (phase, round(result[field], 4))
+    return out
 
 
 class UnresolvedCUDATimeout(RuntimeError):
@@ -167,7 +186,7 @@ def remeasure_argv(cell_id, out):
 
 
 def remeasure(cell_id):
-    """Re-run one cell and return its construct+train seconds.
+    """Re-run one cell and return its timing series, as series() gives them.
 
     Returns None if the re-run cannot be done (tier failure, missing cell or data);
     the caller then falls back to the original timing. An unresolved timeout
@@ -199,7 +218,7 @@ def remeasure(cell_id):
             if proc.returncode != 0:
                 raise ValueError(f"exit {proc.returncode}")
             r = json.loads(out.read_text())["results"][cell_id]
-            return round(r["construct_sec"] + r["train_sec"], 4)
+            return {key: seconds for key, (_, seconds) in series(cell_id, r).items()}
         except (OSError, KeyError, TypeError, ValueError) as exc:
             last = (stderr or "").strip().splitlines()[-1:] or [""]
             print(f"  note {cell_id}: re-measurement unavailable ({exc!r} {last[0][:200]}), keeping original timing")
@@ -216,29 +235,39 @@ def evaluate(args, queue):
         return queue.skip()
 
     results = json.loads(Path(args.results).read_text())["results"]
-    times = {
-        rid: round(r["construct_sec"] + r["train_sec"], 4)
-        for rid, r in results.items()
-        if r.get("ok") and "construct_sec" in r
-    }
+    times, phase_of, cell_of = {}, {}, {}
+    for rid, r in results.items():
+        if r.get("ok") and "construct_sec" in r:
+            for key, (phase, seconds) in series(rid, r).items():
+                times[key], phase_of[key], cell_of[key] = seconds, phase, rid
     history = json.loads(baseline_file.read_text()) if baseline_file.exists() else {}
     pending_prev = set(history.get("_pending", []))
     failures, warnings, pending_now = [], [], []
+    regressed = {}  # phase -> cells that failed in it
+    # Re-measurements of a cell serve every series of that cell: a cell whose
+    # construction and total both regressed is re-run REMEASURE_TRIES times, not twice that.
+    remeasured = {}
 
     for cid, t in sorted(times.items()):
         past = history.get(cid, [])
         if len(past) >= 3:
             ref = statistics.median(past)
+            if ref <= 0:
+                print(f"  ok   {cid}: {t:.3f}s (median {ref:.3f}s, too short to judge)")
+                continue
             pct = (t - ref) / ref * 100.0
             if pct > args.fail_pct:
                 if cid in pending_prev:
                     best = None
-                    for _ in range(REMEASURE_TRIES):
-                        if queue.contended():
-                            return queue.skip()
-                        again = remeasure(cid)
-                        if queue.contended():
-                            return queue.skip()
+                    samples = remeasured.setdefault(cell_of[cid], [])
+                    for attempt in range(REMEASURE_TRIES):
+                        if attempt == len(samples):
+                            if queue.contended():
+                                return queue.skip()
+                            samples.append(remeasure(cell_of[cid]))
+                            if queue.contended():
+                                return queue.skip()
+                        again = (samples[attempt] or {}).get(cid)
                         if again is None:
                             break
                         best = again if best is None else min(best, again)
@@ -256,6 +285,7 @@ def evaluate(args, queue):
                         failures.append(
                             f"{cid}: {t:.3f}s vs median {ref:.3f}s (+{pct:.0f}%) [2nd consecutive run, {how}]"
                         )
+                        regressed.setdefault(phase_of[cid], []).append(cell_of[cid])
                     else:
                         warnings.append(
                             f"{cid}: cleared on re-measurement ({t:.3f}s vs median {ref:.3f}s, {pct:+.0f}%)"
@@ -270,7 +300,11 @@ def evaluate(args, queue):
             else:
                 print(f"  ok   {cid}: {t:.3f}s (median {ref:.3f}s, {pct:+.0f}%)")
         else:
-            print(f"  new  {cid}: {t:.3f}s ({len(past)} historical runs; gate needs 3)")
+            so_far = ""
+            if past and statistics.median(past) > 0:
+                ref = statistics.median(past)
+                so_far = f", median so far {ref:.3f}s, {(t - ref) / ref * 100.0:+.0f}%"
+            print(f"  new  {cid}: {t:.3f}s ({len(past)} historical runs; gate needs 3{so_far})")
 
     # Preserve consecutiveness even without --record. Suspect timings never
     # enter history, and any failure prevents the entire run from recording.
@@ -292,6 +326,8 @@ def evaluate(args, queue):
         print(f"  WARN {w}")
     for f in failures:
         print(f"  FAIL {f}")
+    for phase, cells in sorted(regressed.items()):
+        print(f"  FAIL {phase} regressed on: {', '.join(sorted(cells))}")
     if recording:
         print(f"perf baseline updated -> {baseline_file}")
     return 1 if failures else 0

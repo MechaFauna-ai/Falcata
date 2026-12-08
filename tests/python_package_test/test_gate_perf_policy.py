@@ -72,9 +72,9 @@ def test_broad_real_regression_fails_under_clean_strict(perf, queue, files, monk
     set_times(files, a=1.5, b=1.5)
     assert invoke(perf, monkeypatch, files) == 0
     first = json.loads(files[1].read_text())
-    assert first == {"a": [1.0] * 3, "b": [1.0] * 3, "_pending": ["a", "b"]}
+    assert (first["a"], first["b"], first["_pending"]) == ([1.0] * 3, [1.0] * 3, ["a", "b"])
     calls = []
-    monkeypatch.setattr(perf, "remeasure", lambda cid: calls.append(cid) or 1.5)
+    monkeypatch.setattr(perf, "remeasure", lambda cid: calls.append(cid) or {cid: 1.5})
     assert invoke(perf, monkeypatch, files) == 1
     assert calls == ["a"] * 3 + ["b"] * 3
     assert "2nd consecutive run" in capsys.readouterr().out
@@ -88,9 +88,9 @@ def test_warn_threshold_and_nonrecord_pending(perf, queue, files, monkeypatch, c
     assert "WARN a:" in capsys.readouterr().out
     assert json.loads(files[1].read_text())["a"][-1] == 1.05
     set_times(files, a=1.5)
-    before = json.loads(files[1].read_text())["a"]
+    before = json.loads(files[1].read_text())
     assert invoke(perf, monkeypatch, files, record=False) == 0
-    assert json.loads(files[1].read_text()) == {"a": before, "_pending": ["a"]}
+    assert json.loads(files[1].read_text()) == {**before, "_pending": ["a"]}
 
 
 @pytest.mark.parametrize("exists", [False, True])
@@ -149,7 +149,7 @@ def test_contention_during_remeasurement_invalidates_entire_run(perf, queue, fil
     def remeasure(cid):
         calls.append(cid)
         queue.write_text("1792200001 foreign compute\n")
-        return again
+        return None if again is None else {cid: again}
 
     monkeypatch.setattr(perf, "remeasure", remeasure)
     assert invoke(perf, monkeypatch, files) == 0
@@ -170,7 +170,7 @@ def test_evidence_lost_during_remeasurement_is_an_error(perf, queue, files, monk
             replacement = queue.with_suffix(".new")
             replacement.write_text("")
             replacement.replace(queue)
-        return 1.0
+        return {cid: 1.0}
 
     monkeypatch.setattr(perf, "remeasure", remeasure)
     assert invoke(perf, monkeypatch, files) == 2
@@ -194,9 +194,10 @@ def test_contention_immediately_before_history_write_is_not_recorded(perf, queue
 def test_cleared_remeasurement_records_the_good_sample(perf, queue, files, monkeypatch, capsys):
     files[1].write_text('{"a": [1,1,1], "_pending": ["a"]}\n')
     set_times(files, a=1.5)
-    monkeypatch.setattr(perf, "remeasure", lambda _: 1.02)
+    monkeypatch.setattr(perf, "remeasure", lambda cid: {cid: 1.02})
     assert invoke(perf, monkeypatch, files) == 0
-    assert json.loads(files[1].read_text()) == {"a": [1, 1, 1, 1.02], "_pending": []}
+    after = json.loads(files[1].read_text())
+    assert (after["a"], after["_pending"]) == ([1, 1, 1, 1.02], [])
     out = capsys.readouterr().out
     assert "cleared on re-measurement" in out
     assert "earlier timing was contention" not in out
@@ -242,6 +243,116 @@ def test_no_implicit_standalone_bypass(perf, queue, files, monkeypatch):
     with pytest.raises(SystemExit, match="2"):
         perf.main()
     assert files[1].read_bytes() == before
+
+
+def set_phases(files, **cells):
+    """Write results with explicit phase times: cell=(construct, train, predict)."""
+    files[0].write_text(
+        json.dumps(
+            {
+                "results": {
+                    cid: {"ok": True, "construct_sec": c, "train_sec": t, "predict_sec": p}
+                    for cid, (c, t, p) in cells.items()
+                }
+            }
+        )
+    )
+
+
+def phase_history(**cells):
+    """Three clean runs of every series for cell=(construct, train, predict)."""
+    history = {"_pending": []}
+    for cid, (c, t, p) in cells.items():
+        history[cid] = [round(c + t, 4)] * 3
+        for phase, seconds in (("construct", c), ("train", t), ("predict", p)):
+            history[f"{cid}:{phase}"] = [seconds] * 3
+    return history
+
+
+REFERENCE = {"covtype": (0.1, 0.9, 0.2), "h60": (3.0, 4.0, 0.5)}
+
+
+def test_unchanged_build_passes_and_records_every_phase(perf, queue, files, monkeypatch, capsys):
+    files[1].write_text(json.dumps(phase_history(**REFERENCE)))
+    set_phases(files, **REFERENCE)
+    monkeypatch.setattr(perf, "remeasure", lambda _: pytest.fail("an unchanged build needs no re-measurement"))
+    assert invoke(perf, monkeypatch, files) == 0
+    after = json.loads(files[1].read_text())
+    assert after["_pending"] == []
+    for key, runs in phase_history(**REFERENCE).items():
+        if key != "_pending":
+            assert after[key] == runs + [runs[0]], key
+    out = capsys.readouterr().out
+    assert "WARN" not in out
+    assert "FAIL" not in out
+    assert "ok   covtype:construct: 0.100s (median 0.100s, +0%)" in out
+
+
+@pytest.mark.parametrize("phase", ["construct", "train", "predict"])
+def test_injected_slowdown_in_one_phase_fails_naming_phase_and_cell(perf, queue, files, monkeypatch, capsys, phase):
+    # Three times slower in one phase; for construct and predict the total
+    # construct+train series stays within the fail threshold, so only the
+    # phase's own series can catch it.
+    files[1].write_text(json.dumps(phase_history(**REFERENCE)))
+    slow = dict(zip(("construct", "train", "predict"), REFERENCE["covtype"], strict=True))
+    slow[phase] *= 3
+    if phase == "construct":
+        slow["train"] = 0.75  # total 1.05 against 1.0: a warning at most
+    set_phases(files, covtype=tuple(slow.values()), h60=REFERENCE["h60"])
+    calls = []
+
+    def remeasure(cid):
+        calls.append(cid)
+        return {f"{cid}:{p}": s for p, s in slow.items()} | {cid: round(slow["construct"] + slow["train"], 4)}
+
+    monkeypatch.setattr(perf, "remeasure", remeasure)
+    assert invoke(perf, monkeypatch, files) == 0
+    assert f"covtype:{phase}" in json.loads(files[1].read_text())["_pending"]
+    assert "1st occurrence" in capsys.readouterr().out
+
+    assert invoke(perf, monkeypatch, files) == 1
+    out = capsys.readouterr().out
+    assert f"FAIL covtype:{phase}: " in out
+    assert f"FAIL {phase} regressed on: covtype" in out
+    assert "h60" not in out.split("FAIL", 1)[1]
+    # One cell's re-measurements serve all its regressed series.
+    assert calls == ["covtype"] * perf.REMEASURE_TRIES
+    after = json.loads(files[1].read_text())
+    assert after[f"covtype:{phase}"] == phase_history(**REFERENCE)[f"covtype:{phase}"]
+
+
+def test_slowdown_that_clears_on_remeasurement_passes(perf, queue, files, monkeypatch, capsys):
+    history = phase_history(**REFERENCE)
+    history["_pending"] = ["covtype:construct"]
+    files[1].write_text(json.dumps(history))
+    set_phases(files, covtype=(0.3, 0.9, 0.2), h60=REFERENCE["h60"])
+    monkeypatch.setattr(perf, "remeasure", lambda cid: {cid: 1.0, f"{cid}:construct": 0.101})
+    assert invoke(perf, monkeypatch, files) == 0
+    assert "covtype:construct: cleared on re-measurement" in capsys.readouterr().out
+    assert json.loads(files[1].read_text())["covtype:construct"][-1] == 0.101
+
+
+def test_cells_without_a_predict_phase_are_judged_on_the_others(perf, queue, files, monkeypatch):
+    files[0].write_text(json.dumps({"results": {"h60": {"ok": True, "construct_sec": 3.0, "train_sec": 4.0}}}))
+    assert invoke(perf, monkeypatch, files) == 0
+    assert set(json.loads(files[1].read_text())) == {"a", "_pending", "h60", "h60:construct", "h60:train"}
+
+
+def test_young_series_report_against_the_history_so_far(perf, queue, files, monkeypatch, capsys):
+    files[1].write_text(json.dumps({"a": [1.0, 1.2], "a:construct": [0.1]}))
+    set_phases(files, a=(0.3, 0.7, 0.2))
+    assert invoke(perf, monkeypatch, files) == 0
+    out = capsys.readouterr().out
+    assert "new  a: 1.000s (2 historical runs; gate needs 3, median so far 1.100s, -9%)" in out
+    assert "new  a:construct: 0.300s (1 historical runs; gate needs 3, median so far 0.100s, +200%)" in out
+    assert "new  a:predict: 0.200s (0 historical runs; gate needs 3)" in out
+
+
+def test_zero_reference_is_not_judged(perf, queue, files, monkeypatch, capsys):
+    files[1].write_text(json.dumps({"a": [1.0] * 3, "a:construct": [0] * 3}))
+    set_times(files, a=1.0)
+    assert invoke(perf, monkeypatch, files) == 0
+    assert "a:construct: 0.000s (median 0.000s, too short to judge)" in capsys.readouterr().out
 
 
 @pytest.fixture

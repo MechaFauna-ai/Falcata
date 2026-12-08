@@ -2,7 +2,7 @@
 
 The per-commit lattice cannot resolve single-digit-percent perf regressions
 (1-second cells, +/-10% noise). This tier trains REAL bench-cache datasets at
-full benchmark scale, 3 repeats, median construct/train per cell -- enough
+full benchmark scale, 3 repeats, median construct/train/predict per cell -- enough
 resolution for the ~2%-class regressions that so far only same-session A/B
 caught (e.g. the colcap non-quant regression, fixed in 35a7e683, whose shape
 is the numerai-nonquant-fp32 cell here).
@@ -13,7 +13,8 @@ Emits the lattice_results.json schema so perf_gate.py consumes it unchanged:
       --baseline-file ~/.cache/falcata-gates/bench_baseline.json \
       --warn-pct 4 --fail-pct 8 --record
 
-perf_gate.py re-measures a regressed bench/* cell with --only <cell id>.
+perf_gate.py judges each phase on its own and re-measures a regressed bench/*
+cell with --only <cell id>.
 """
 
 import argparse
@@ -37,6 +38,12 @@ REPEATS = 3
 # that: int(3.0 / 0.4) + 1 gives eight repeats, costing about 3.2 seconds.
 MEASURE_BUDGET_SEC = 3.0
 MAX_REPEATS = 15
+# Prediction is timed on the first PREDICT_ROWS training rows (enough that the
+# shortest cell predicts for tens of milliseconds), copied out once before
+# timing so that page faults on the memory-mapped Numerai matrix stay out of it.
+# The h60 cell loads a saved binary dataset, which has no raw rows to predict
+# on, so it times construction and training only.
+PREDICT_ROWS = 400_000
 
 BASE = {
     "device_type": "cuda",
@@ -193,13 +200,16 @@ def run_h60_cell(cid, params, rounds):
 
 
 def run_cell(cid, dataset, params, rounds):
+    import numpy as np
+
     import falcata as lgb
 
     if dataset == "numerai-h60":
         return run_h60_cell(cid, params, rounds)
     X, y = load(dataset)
+    X_predict = np.ascontiguousarray(X[:PREDICT_ROWS])
     p = {**BASE, **params}
-    cs, ts = [], []
+    cs, ts, ps = [], [], []
     repeats = REPEATS
     for attempt in range(MAX_REPEATS):
         t0 = time.monotonic()
@@ -212,11 +222,16 @@ def run_cell(cid, dataset, params, rounds):
         actual_trees = bst.num_trees()
         if actual_trees != expected_trees:
             raise RuntimeError(f"Expected {expected_trees} trees, got {actual_trees}")
+        t3 = time.monotonic()
+        bst.predict(X_predict)
+        t4 = time.monotonic()
         cs.append(t1 - t0)
         ts.append(t2 - t1)
+        ps.append(t4 - t3)
         del bst, ds
         if attempt == 0:
             # Budget the repeats off the first one: long cells stay at three.
+            # Prediction is left out so construct and train keep their repeat count.
             per_run = max(t2 - t0, 1e-6)
             repeats = max(REPEATS, min(MAX_REPEATS, int(MEASURE_BUDGET_SEC / per_run) + 1))
         if attempt + 1 >= repeats:
@@ -226,6 +241,7 @@ def run_cell(cid, dataset, params, rounds):
         "ok": True,
         "construct_sec": round(statistics.median(cs), 4),
         "train_sec": round(statistics.median(ts), 4),
+        "predict_sec": round(statistics.median(ps), 4),
     }
 
 
