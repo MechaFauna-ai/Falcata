@@ -14,6 +14,7 @@
 #include <cstdint>
 #include <iomanip>
 #include <limits>
+#include <memory>
 #include <string>
 #include <functional>
 #include <sstream>
@@ -583,6 +584,61 @@ class Bin {
   *        Returns nullptr for non-dense (e.g. SparseBin) implementations.
   */
   virtual const void* DenseData(uint8_t* /*bit_type*/) const { return nullptr; }
+
+  /*!
+  * \brief Visit every (row, raw_bin) entry where raw_bin != 0 in ascending row order.
+  *        Stops early and returns false if \p fn returns false; returns true otherwise.
+  */
+  virtual bool ForEachNonZero(
+      data_size_t num_data,
+      const std::function<bool(data_size_t, uint32_t)>& fn) const {
+    uint8_t bit_type = 0;
+    if (const void* raw = DenseData(&bit_type); raw != nullptr) {
+      if (bit_type == 4) {
+        const uint8_t* ptr = reinterpret_cast<const uint8_t*>(raw);
+        for (data_size_t r = 0; r < num_data; ++r) {
+          const uint32_t v = (ptr[r >> 1] >> ((r & 1) << 2)) & 0xfu;
+          if (v != 0u && !fn(r, v)) {
+            return false;
+          }
+        }
+        return true;
+      } else if (bit_type == 8) {
+        const uint8_t* ptr = reinterpret_cast<const uint8_t*>(raw);
+        for (data_size_t r = 0; r < num_data; ++r) {
+          if (ptr[r] != 0u && !fn(r, ptr[r])) {
+            return false;
+          }
+        }
+        return true;
+      } else if (bit_type == 16) {
+        const uint16_t* ptr = reinterpret_cast<const uint16_t*>(raw);
+        for (data_size_t r = 0; r < num_data; ++r) {
+          if (ptr[r] != 0u && !fn(r, ptr[r])) {
+            return false;
+          }
+        }
+        return true;
+      } else if (bit_type == 32) {
+        const uint32_t* ptr = reinterpret_cast<const uint32_t*>(raw);
+        for (data_size_t r = 0; r < num_data; ++r) {
+          if (ptr[r] != 0u && !fn(r, ptr[r])) {
+            return false;
+          }
+        }
+        return true;
+      }
+    }
+    std::unique_ptr<BinIterator> it(GetIterator(0u, 0u, 0u));
+    it->Reset(0);
+    for (data_size_t r = 0; r < num_data; ++r) {
+      const uint32_t v = it->RawGet(r);
+      if (v != 0u && !fn(r, v)) {
+        return false;
+      }
+    }
+    return true;
+  }
 };
 
 

@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
+#include <functional>
 #include <limits>
 #include <utility>
 #include <vector>
@@ -434,6 +435,23 @@ class SparseBin : public Bin {
       *cur_pos = num_data_;
       return false;
     }
+  }
+
+  bool ForEachNonZero(
+      data_size_t num_data,
+      const std::function<bool(data_size_t, uint32_t)>& fn) const override {
+    data_size_t i_delta = -1;
+    data_size_t cur_pos = 0;
+    while (NextNonzero(&i_delta, &cur_pos)) {
+      if (cur_pos >= num_data) {
+        break;
+      }
+      const uint32_t v = static_cast<uint32_t>(vals_[i_delta]);
+      if (v != 0u && !fn(cur_pos, v)) {
+        return false;
+      }
+    }
+    return true;
   }
 
   template <bool MISS_IS_ZERO, bool MISS_IS_NA, bool MFB_IS_ZERO,

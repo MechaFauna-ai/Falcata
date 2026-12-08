@@ -1153,7 +1153,7 @@ void Dataset::Construct(std::vector<std::unique_ptr<BinMapper>>* bin_mappers,
       OMP_LOOP_EX_BEGIN();
       feature_groups_[i].reset(new FeatureGroup(
           static_cast<int>(group_bin_mappers[i].size()), group_is_multi_val[i],
-          &group_bin_mappers[i], num_data_, i, stage_efb_verify));
+          &group_bin_mappers[i], num_data_, i, stage_efb_verify, is_sparse));
       feature_groups_[i]->ReservePushThreads(outer_num_threads);
       OMP_LOOP_EX_END();
     }
@@ -1633,7 +1633,43 @@ void Dataset::FinishLoad() {
     OMP_THROW_EX();
 
     if (has_staged_efb) {
-      // Verify staged single-value EFB bundles over all num_data_ rows (#634).
+      // Verify staged single-value EFB bundles in parallel over all num_data_ rows (#634).
+      std::vector<int> staged_groups;
+      for (int g = 0; g < num_groups_; ++g) {
+        if (feature_groups_[g]->efb_stage_separate()) {
+          staged_groups.push_back(g);
+        }
+      }
+      struct StagedResult {
+        std::vector<std::unique_ptr<FeatureGroup>> ejected_groups;
+        std::vector<int> kept_subs;
+        std::vector<int> ejected_subs;
+      };
+      std::vector<StagedResult> staged_results(static_cast<size_t>(num_groups_));
+      const int verify_threads = OMP_NUM_THREADS();
+#ifdef USE_CUDA
+      const bool should_pin_verify =
+          (device_type_ == std::string("cuda")) &&
+          ShouldPinHostBins(static_cast<size_t>(num_groups_), num_data_);
+#endif  // USE_CUDA
+      OMP_INIT_EX();
+      #pragma omp parallel num_threads(verify_threads)
+      {
+#ifdef USE_CUDA
+        FLC_config_::ScopedPinHostAllocs pin_guard(should_pin_verify);
+#endif  // USE_CUDA
+        #pragma omp for schedule(dynamic)
+        for (size_t idx = 0; idx < staged_groups.size(); ++idx) {
+          OMP_LOOP_EX_BEGIN();
+          const int g = staged_groups[idx];
+          auto& res = staged_results[static_cast<size_t>(g)];
+          feature_groups_[g]->FinalizeStagedEFBBundle(
+              num_data_, &res.ejected_groups, &res.kept_subs, &res.ejected_subs);
+          OMP_LOOP_EX_END();
+        }
+      }
+      OMP_THROW_EX();
+
       std::vector<std::unique_ptr<FeatureGroup>> new_groups;
       std::vector<std::vector<int>> new_group_old_fidx;
       new_groups.reserve(static_cast<size_t>(num_groups_));
@@ -1642,7 +1678,8 @@ void Dataset::FinishLoad() {
       for (int g = 0; g < num_groups_; ++g) {
         const int f_start = group_feature_start_[g];
         const int f_cnt = group_feature_cnt_[g];
-        if (!feature_groups_[g]->efb_stage_separate()) {
+        auto& res = staged_results[static_cast<size_t>(g)];
+        if (res.kept_subs.empty()) {
           std::vector<int> old_fidxs;
           old_fidxs.reserve(static_cast<size_t>(f_cnt));
           for (int sub = 0; sub < f_cnt; ++sub) {
@@ -1652,24 +1689,21 @@ void Dataset::FinishLoad() {
           new_group_old_fidx.emplace_back(std::move(old_fidxs));
           continue;
         }
-        std::vector<std::unique_ptr<FeatureGroup>> ejected_groups;
-        std::vector<int> kept_subs;
-        std::vector<int> ejected_subs;
-        feature_groups_[g]->FinalizeStagedEFBBundle(
-            num_data_, &ejected_groups, &kept_subs, &ejected_subs);
         std::vector<int> kept_old_fidxs;
-        kept_old_fidxs.reserve(kept_subs.size());
-        for (int sub : kept_subs) {
+        kept_old_fidxs.reserve(res.kept_subs.size());
+        for (int sub : res.kept_subs) {
           kept_old_fidxs.push_back(f_start + sub);
         }
         new_groups.emplace_back(std::move(feature_groups_[g]));
         new_group_old_fidx.emplace_back(std::move(kept_old_fidxs));
-        for (size_t e = 0; e < ejected_groups.size(); ++e) {
-          new_groups.emplace_back(std::move(ejected_groups[e]));
-          new_group_old_fidx.push_back({f_start + ejected_subs[e]});
+        for (size_t e = 0; e < res.ejected_groups.size(); ++e) {
+          new_groups.emplace_back(std::move(res.ejected_groups[e]));
+          new_group_old_fidx.push_back({f_start + res.ejected_subs[e]});
           ++total_ejected;
         }
       }
+      Log::Debug("Verified %zu staged EFB bundle(s) across %d rows (%d feature(s) ejected).",
+                 staged_groups.size(), num_data_, total_ejected);
       feature_groups_ = std::move(new_groups);
       if (total_ejected > 0) {
         Log::Info("Feature bundling split %d feature(s) with out-of-sample "
