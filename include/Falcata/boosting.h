@@ -20,6 +20,7 @@ namespace Falcata {
 /*! \brief forward declaration */
 class Dataset;
 class Tree;
+struct TreeDataFrameBuffers;
 class ObjectiveFunction;
 class Metric;
 struct PredictionEarlyStopInstance;
@@ -190,6 +191,30 @@ class FALCATA_EXPORT Boosting {
   * \return Json format string of model
   */
   virtual std::string DumpModel(int start_iteration, int num_iteration, int feature_importance_type) const = 0;
+
+  /*!
+  * \brief Query required buffer sizes for columnar tree dataframe export.
+  */
+  virtual void GetTreesToDataFrameSizes(int /*start_iteration*/,
+                                        int /*num_iteration*/,
+                                        int64_t* /*out_num_nodes*/,
+                                        int64_t* /*out_node_index_buf_len*/,
+                                        int64_t* /*out_cat_threshold_buf_len*/) const {
+    Log::Fatal("TreesToDataFrame is not implemented for this boosting type");
+  }
+
+  /*!
+  * \brief Export trees directly into caller-allocated columnar dataframe buffers.
+  */
+  virtual void TreesToDataFrame(int /*start_iteration*/,
+                                int /*num_iteration*/,
+                                int64_t /*num_nodes*/,
+                                int64_t /*node_index_buf_len*/,
+                                int64_t /*cat_threshold_buf_len*/,
+                                const TreeDataFrameBuffers& /*bufs*/,
+                                uint32_t* /*out_flags*/) const {
+    Log::Fatal("TreesToDataFrame is not implemented for this boosting type");
+  }
 
   /*!
   * \brief Translate model to if-else statement

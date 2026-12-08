@@ -1,3 +1,0 @@
-[submodule "external_libs/nanoarrow"]
-	path = external_libs/nanoarrow
-	url = https://github.com/apache/arrow-nanoarrow.git

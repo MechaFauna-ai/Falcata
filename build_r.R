@@ -239,7 +239,7 @@ result <- file.remove(
 EXTERNAL_LIBS_R_DIR <- file.path(TEMP_SOURCE_DIR, "external_libs")
 dir.create(EXTERNAL_LIBS_R_DIR)
 # The R build consumes none of the directories under external_libs/
-# (nanoarrow, nccl, or leftover eigen, fmt, fast_double_parser or compute
+# (nccl, or leftover nanoarrow, eigen, fmt, fast_double_parser or compute
 # checkouts from before their removal), so none are packaged into it.
 
 # copy files into the place CMake expects

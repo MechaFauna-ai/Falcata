@@ -42,6 +42,36 @@ struct TreeFlatPacker;
 #define kCategoricalMask (1)
 #define kDefaultLeftMask (2)
 
+/*! \brief Summary flags emitted by Tree/GBDT columnar dataframe export. */
+constexpr uint32_t kTreeDataFrameFlagHasSplit = 1u << 0;
+constexpr uint32_t kTreeDataFrameFlagHasSingleNodeTree = 1u << 1;
+constexpr uint32_t kTreeDataFrameFlagHasNumericSplit = 1u << 2;
+constexpr uint32_t kTreeDataFrameFlagHasCategoricalSplit = 1u << 3;
+constexpr uint32_t kTreeDataFrameFlagAllWeightsInt = 1u << 4;
+constexpr uint32_t kTreeDataFrameFlagAllValuesInt = 1u << 5;
+
+/*! \brief Output column buffers for direct tree-to-dataframe export. */
+struct TreeDataFrameBuffers {
+  int64_t* tree_index = nullptr;
+  int64_t* node_depth = nullptr;
+  int64_t* node_index_offsets = nullptr;
+  char* node_index_buf = nullptr;
+  int32_t* left_child_row = nullptr;
+  int32_t* right_child_row = nullptr;
+  int32_t* parent_row = nullptr;
+  int32_t* split_feature = nullptr;
+  double* split_gain = nullptr;
+  double* threshold = nullptr;
+  int64_t* cat_threshold_offsets = nullptr;
+  char* cat_threshold_buf = nullptr;
+  int8_t* decision_type = nullptr;
+  int8_t* missing_direction = nullptr;
+  int8_t* missing_type = nullptr;
+  double* value = nullptr;
+  double* weight = nullptr;
+  int64_t* count = nullptr;
+};
+
 /*!
 * \brief Tree model
 */
@@ -346,6 +376,19 @@ class Tree {
 
   /*! \brief Serialize this object to json*/
   std::string ToJSON() const;
+
+  /*! \brief Compute exact row count and string byte sizes for columnar dataframe export. */
+  void GetDataFrameExportSizes(int tree_idx,
+                               int64_t* out_num_nodes,
+                               int64_t* out_node_index_buf_len,
+                               int64_t* out_cat_threshold_buf_len) const;
+
+  /*! \brief Export all nodes of this tree in pre-order DFS directly into columnar buffers. */
+  uint32_t ExportToDataFrameColumns(int tree_idx,
+                                    int64_t row_offset,
+                                    int64_t node_index_byte_offset,
+                                    int64_t cat_threshold_byte_offset,
+                                    const TreeDataFrameBuffers& bufs) const;
 
   /*! \brief Serialize linear model of tree node to json*/
   std::string LinearModelToJSON(int index) const;
