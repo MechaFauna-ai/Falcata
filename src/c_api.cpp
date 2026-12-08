@@ -2607,6 +2607,30 @@ class Booster {
                                 feature_importance_type);
   }
 
+  void GetTreesToDataFrameSizes(int start_iteration,
+                                int num_iteration,
+                                int64_t* out_num_nodes,
+                                int64_t* out_node_index_buf_len,
+                                int64_t* out_cat_threshold_buf_len) const {
+    SHARED_LOCK(mutex_)
+    boosting_->GetTreesToDataFrameSizes(start_iteration, num_iteration,
+                                        out_num_nodes, out_node_index_buf_len,
+                                        out_cat_threshold_buf_len);
+  }
+
+  void TreesToDataFrame(int start_iteration,
+                        int num_iteration,
+                        int64_t num_nodes,
+                        int64_t node_index_buf_len,
+                        int64_t cat_threshold_buf_len,
+                        const TreeDataFrameBuffers& bufs,
+                        uint32_t* out_flags) const {
+    SHARED_LOCK(mutex_)
+    boosting_->TreesToDataFrame(start_iteration, num_iteration,
+                                num_nodes, node_index_buf_len, cat_threshold_buf_len,
+                                bufs, out_flags);
+  }
+
   std::vector<double> FeatureImportance(int num_iteration, int importance_type) const {
     SHARED_LOCK(mutex_)
     return boosting_->FeatureImportance(num_iteration, importance_type);
@@ -6909,6 +6933,90 @@ int FLC_BoosterDumpModel(BoosterHandle handle,
   if (*out_len <= buffer_len) {
     std::memcpy(out_str, model.c_str(), *out_len);
   }
+  API_END();
+}
+
+int FLC_BoosterGetTreesToDataFrameSizes(BoosterHandle handle,
+                                        int start_iteration,
+                                        int num_iteration,
+                                        int64_t* out_num_nodes,
+                                        int64_t* out_node_index_buf_len,
+                                        int64_t* out_cat_threshold_buf_len) {
+  API_BEGIN();
+  CHECK_NOTNULL(handle);
+  CHECK_NOTNULL(out_num_nodes);
+  CHECK_NOTNULL(out_node_index_buf_len);
+  CHECK_NOTNULL(out_cat_threshold_buf_len);
+  Booster* ref_booster = reinterpret_cast<Booster*>(handle);
+  ref_booster->GetTreesToDataFrameSizes(
+      start_iteration, num_iteration,
+      out_num_nodes, out_node_index_buf_len, out_cat_threshold_buf_len);
+  API_END();
+}
+
+int FLC_BoosterTreesToDataFrame(BoosterHandle handle,
+                                int start_iteration,
+                                int num_iteration,
+                                int64_t num_nodes,
+                                int64_t node_index_buf_len,
+                                int64_t cat_threshold_buf_len,
+                                int64_t* out_tree_index,
+                                int64_t* out_node_depth,
+                                int64_t* out_node_index_offsets,
+                                char* out_node_index_buf,
+                                int32_t* out_left_child_row,
+                                int32_t* out_right_child_row,
+                                int32_t* out_parent_row,
+                                int32_t* out_split_feature,
+                                double* out_split_gain,
+                                double* out_threshold,
+                                int64_t* out_cat_threshold_offsets,
+                                char* out_cat_threshold_buf,
+                                int8_t* out_decision_type,
+                                int8_t* out_missing_direction,
+                                int8_t* out_missing_type,
+                                double* out_value,
+                                double* out_weight,
+                                int64_t* out_count,
+                                uint32_t* out_flags) {
+  API_BEGIN();
+  CHECK_NOTNULL(handle);
+  static_assert(C_API_TREES_DF_FLAG_HAS_SPLIT == Falcata::kTreeDataFrameFlagHasSplit,
+                "C API flag mismatch: HAS_SPLIT");
+  static_assert(C_API_TREES_DF_FLAG_HAS_SINGLE_NODE_TREE == Falcata::kTreeDataFrameFlagHasSingleNodeTree,
+                "C API flag mismatch: HAS_SINGLE_NODE_TREE");
+  static_assert(C_API_TREES_DF_FLAG_HAS_NUMERIC_SPLIT == Falcata::kTreeDataFrameFlagHasNumericSplit,
+                "C API flag mismatch: HAS_NUMERIC_SPLIT");
+  static_assert(C_API_TREES_DF_FLAG_HAS_CATEGORICAL_SPLIT == Falcata::kTreeDataFrameFlagHasCategoricalSplit,
+                "C API flag mismatch: HAS_CATEGORICAL_SPLIT");
+  static_assert(C_API_TREES_DF_FLAG_ALL_WEIGHTS_INT == Falcata::kTreeDataFrameFlagAllWeightsInt,
+                "C API flag mismatch: ALL_WEIGHTS_INT");
+  static_assert(C_API_TREES_DF_FLAG_ALL_VALUES_INT == Falcata::kTreeDataFrameFlagAllValuesInt,
+                "C API flag mismatch: ALL_VALUES_INT");
+  Falcata::TreeDataFrameBuffers bufs;
+  bufs.tree_index = out_tree_index;
+  bufs.node_depth = out_node_depth;
+  bufs.node_index_offsets = out_node_index_offsets;
+  bufs.node_index_buf = out_node_index_buf;
+  bufs.left_child_row = out_left_child_row;
+  bufs.right_child_row = out_right_child_row;
+  bufs.parent_row = out_parent_row;
+  bufs.split_feature = out_split_feature;
+  bufs.split_gain = out_split_gain;
+  bufs.threshold = out_threshold;
+  bufs.cat_threshold_offsets = out_cat_threshold_offsets;
+  bufs.cat_threshold_buf = out_cat_threshold_buf;
+  bufs.decision_type = out_decision_type;
+  bufs.missing_direction = out_missing_direction;
+  bufs.missing_type = out_missing_type;
+  bufs.value = out_value;
+  bufs.weight = out_weight;
+  bufs.count = out_count;
+  Booster* ref_booster = reinterpret_cast<Booster*>(handle);
+  ref_booster->TreesToDataFrame(
+      start_iteration, num_iteration,
+      num_nodes, node_index_buf_len, cat_threshold_buf_len,
+      bufs, out_flags);
   API_END();
 }
 

@@ -13,6 +13,7 @@ from .libpath import _LIB  # isort: skip
 
 import abc
 import ctypes
+import importlib
 import inspect
 import io
 import json
@@ -739,6 +740,13 @@ _C_API_MATRIX_TYPE_CSC = 1
 """Macro definition of feature importance type"""
 _C_API_FEATURE_IMPORTANCE_SPLIT = 0
 _C_API_FEATURE_IMPORTANCE_GAIN = 1
+
+_C_API_TREES_DF_FLAG_HAS_SPLIT = 1 << 0
+_C_API_TREES_DF_FLAG_HAS_SINGLE_NODE_TREE = 1 << 1
+_C_API_TREES_DF_FLAG_HAS_NUMERIC_SPLIT = 1 << 2
+_C_API_TREES_DF_FLAG_HAS_CATEGORICAL_SPLIT = 1 << 3
+_C_API_TREES_DF_FLAG_ALL_WEIGHTS_INT = 1 << 4
+_C_API_TREES_DF_FLAG_ALL_VALUES_INT = 1 << 5
 
 """Data type of data field"""
 _FIELD_TYPE_MAPPER = {
@@ -4697,42 +4705,8 @@ class Booster:
                 self._network_state = None
         return self
 
-    def trees_to_dataframe(self) -> pd_DataFrame:
-        """Parse the fitted model and return in an easy-to-read pandas DataFrame.
-
-        The returned DataFrame has the following columns.
-
-            - ``tree_index`` : int64, which tree a node belongs to. 0-based, so a value of ``6``, for example, means "this node is in the 7th tree".
-            - ``node_depth`` : int64, how far a node is from the root of the tree. The root node has a value of ``1``, its direct children are ``2``, etc.
-            - ``node_index`` : str, unique identifier for a node.
-            - ``left_child`` : str, ``node_index`` of the child node to the left of a split. ``None`` for leaf nodes.
-            - ``right_child`` : str, ``node_index`` of the child node to the right of a split. ``None`` for leaf nodes.
-            - ``parent_index`` : str, ``node_index`` of this node's parent. ``None`` for the root node.
-            - ``split_feature`` : str, name of the feature used for splitting. ``None`` for leaf nodes.
-            - ``split_gain`` : float64, gain from adding this split to the tree. ``NaN`` for leaf nodes.
-            - ``threshold`` : float64, value of the feature used to decide which side of the split a record will go down. ``NaN`` for leaf nodes.
-            - ``decision_type`` : str, logical operator describing how to compare a value to ``threshold``.
-              For example, ``split_feature = "Column_10", threshold = 15, decision_type = "<="`` means that
-              records where ``Column_10 <= 15`` follow the left side of the split, otherwise follows the right side of the split. ``None`` for leaf nodes.
-            - ``missing_direction`` : str, split direction that missing values should go to. ``None`` for leaf nodes.
-            - ``missing_type`` : str, describes what types of values are treated as missing.
-            - ``value`` : float64, predicted value for this leaf node, multiplied by the learning rate.
-            - ``weight`` : float64 or int64, sum of Hessian (second-order derivative of objective), summed over observations that fall in this node.
-            - ``count`` : int64, number of records in the training data that fall into this node.
-
-        Returns
-        -------
-        result : pandas DataFrame
-            Returns a pandas DataFrame of the parsed model.
-        """
-        if not PANDAS_INSTALLED:
-            raise FalcataError(
-                "This method cannot be run without pandas installed. "
-                "You must install pandas and restart your session to use this method."
-            )
-
-        if self.num_trees() == 0:
-            raise FalcataError("There are no trees in this Booster and thus nothing to parse")
+    def _trees_to_dataframe_from_dump(self) -> pd_DataFrame:
+        """Fallback JSON-based dataframe export used for vector-leaf models."""
 
         def _is_split_node(tree: Dict[str, Any]) -> bool:
             return "split_index" in tree.keys()
@@ -4774,7 +4748,6 @@ class Booster:
                 # also carries leaf_const / leaf_features / leaf_coeff
                 return not _is_split_node(tree) and "leaf_index" not in tree
 
-            # Create the node record, and populate universal data members
             node: Dict[str, Union[int, str, None]] = OrderedDict()
             node["tree_index"] = tree_index
             node["node_depth"] = node_depth
@@ -4792,7 +4765,6 @@ class Booster:
             node["weight"] = None
             node["count"] = None
 
-            # Update values to reflect node type (leaf or split)
             if _is_split_node(tree):
                 node["left_child"] = _get_node_index(tree["left_child"], tree_index)
                 node["right_child"] = _get_node_index(tree["right_child"], tree_index)
@@ -4830,9 +4802,7 @@ class Booster:
             res = [node]
 
             if _is_split_node(tree):
-                # traverse the next level of the tree
-                children = ["left_child", "right_child"]
-                for child in children:
+                for child in ("left_child", "right_child"):
                     subtree_list = tree_dict_to_node_list(
                         tree=tree[child],
                         node_depth=node_depth + 1,
@@ -4840,8 +4810,6 @@ class Booster:
                         feature_names=feature_names,
                         parent_node=node["node_index"],
                     )
-                    # In tree format, "subtree_list" is a list of node records (dicts),
-                    # and we add node to the list.
                     res.extend(subtree_list)
             return res
 
@@ -4856,6 +4824,323 @@ class Booster:
             )
 
         return pd_DataFrame(model_list, columns=model_list[0].keys())
+
+    def trees_to_dataframe(self) -> pd_DataFrame:
+        """Parse the fitted model and return in an easy-to-read pandas DataFrame.
+
+        The returned DataFrame has the following columns.
+
+            - ``tree_index`` : int64, which tree a node belongs to. 0-based, so a value of ``6``, for example, means "this node is in the 7th tree".
+            - ``node_depth`` : int64, how far a node is from the root of the tree. The root node has a value of ``1``, its direct children are ``2``, etc.
+            - ``node_index`` : str, unique identifier for a node.
+            - ``left_child`` : str, ``node_index`` of the child node to the left of a split. ``None`` for leaf nodes.
+            - ``right_child`` : str, ``node_index`` of the child node to the right of a split. ``None`` for leaf nodes.
+            - ``parent_index`` : str, ``node_index`` of this node's parent. ``None`` for the root node.
+            - ``split_feature`` : str, name of the feature used for splitting. ``None`` for leaf nodes.
+            - ``split_gain`` : float64, gain from adding this split to the tree. ``NaN`` for leaf nodes.
+            - ``threshold`` : float64, value of the feature used to decide which side of the split a record will go down. ``NaN`` for leaf nodes.
+            - ``decision_type`` : str, logical operator describing how to compare a value to ``threshold``.
+              For example, ``split_feature = "Column_10", threshold = 15, decision_type = "<="`` means that
+              records where ``Column_10 <= 15`` follow the left side of the split, otherwise follows the right side of the split. ``None`` for leaf nodes.
+            - ``missing_direction`` : str, split direction that missing values should go to. ``None`` for leaf nodes.
+            - ``missing_type`` : str, describes what types of values are treated as missing.
+            - ``value`` : float64, predicted value for this leaf node, multiplied by the learning rate.
+            - ``weight`` : float64 or int64, sum of Hessian (second-order derivative of objective), summed over observations that fall in this node.
+            - ``count`` : int64, number of records in the training data that fall into this node.
+
+        Returns
+        -------
+        result : pandas DataFrame
+            Returns a pandas DataFrame of the parsed model.
+        """
+        if not PANDAS_INSTALLED:
+            raise FalcataError(
+                "This method cannot be run without pandas installed. "
+                "You must install pandas and restart your session to use this method."
+            )
+
+        if self.num_trees() == 0:
+            raise FalcataError("There are no trees in this Booster and thus nothing to parse")
+
+        if self._leaf_value_dim() > 1:
+            return self._trees_to_dataframe_from_dump()
+
+        num_iteration = self.best_iteration
+        out_num_nodes = ctypes.c_int64(0)
+        out_node_index_buf_len = ctypes.c_int64(0)
+        out_cat_threshold_buf_len = ctypes.c_int64(0)
+        _safe_call(
+            _LIB.FLC_BoosterGetTreesToDataFrameSizes(
+                self._handle,
+                ctypes.c_int(0),
+                ctypes.c_int(num_iteration),
+                ctypes.byref(out_num_nodes),
+                ctypes.byref(out_node_index_buf_len),
+                ctypes.byref(out_cat_threshold_buf_len),
+            )
+        )
+        num_nodes = out_num_nodes.value
+        node_index_buf_len = out_node_index_buf_len.value
+        cat_threshold_buf_len = out_cat_threshold_buf_len.value
+        if num_nodes == 0:
+            raise FalcataError("There are no trees in this Booster and thus nothing to parse")
+
+        tree_index = np.empty(num_nodes, dtype=np.int64)
+        node_depth = np.empty(num_nodes, dtype=np.int64)
+        node_index_offsets = np.empty(num_nodes + 1, dtype=np.int64)
+        node_index_buf = np.empty(node_index_buf_len, dtype=np.uint8)
+        left_child_row = np.empty(num_nodes, dtype=np.int32)
+        right_child_row = np.empty(num_nodes, dtype=np.int32)
+        parent_row = np.empty(num_nodes, dtype=np.int32)
+        split_feature_idx = np.empty(num_nodes, dtype=np.int32)
+        split_gain = np.empty(num_nodes, dtype=np.float64)
+        threshold = np.empty(num_nodes, dtype=np.float64)
+        if cat_threshold_buf_len > 0:
+            cat_offs_arr = np.empty(num_nodes + 1, dtype=np.int64)
+            cat_buf_arr = np.empty(cat_threshold_buf_len, dtype=np.uint8)
+            cat_threshold_offsets: Optional[np.ndarray] = cat_offs_arr
+            cat_threshold_buf: Optional[np.ndarray] = cat_buf_arr
+            cat_offsets_ptr = cat_offs_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_int64))
+            cat_buf_ptr = cat_buf_arr.ctypes.data_as(ctypes.c_char_p)
+        else:
+            cat_threshold_offsets = None
+            cat_threshold_buf = None
+            cat_offsets_ptr = ctypes.POINTER(ctypes.c_int64)()
+            cat_buf_ptr = ctypes.c_char_p(None)
+        decision_type_code = np.empty(num_nodes, dtype=np.int8)
+        missing_direction_code = np.empty(num_nodes, dtype=np.int8)
+        missing_type_code = np.empty(num_nodes, dtype=np.int8)
+        value = np.empty(num_nodes, dtype=np.float64)
+        weight = np.empty(num_nodes, dtype=np.float64)
+        count = np.empty(num_nodes, dtype=np.int64)
+        flags = ctypes.c_uint32(0)
+
+        _safe_call(
+            _LIB.FLC_BoosterTreesToDataFrame(
+                self._handle,
+                ctypes.c_int(0),
+                ctypes.c_int(num_iteration),
+                ctypes.c_int64(num_nodes),
+                ctypes.c_int64(node_index_buf_len),
+                ctypes.c_int64(cat_threshold_buf_len),
+                tree_index.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
+                node_depth.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
+                node_index_offsets.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
+                node_index_buf.ctypes.data_as(ctypes.c_char_p),
+                left_child_row.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                right_child_row.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                parent_row.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                split_feature_idx.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                split_gain.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                threshold.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                cat_offsets_ptr,
+                cat_buf_ptr,
+                decision_type_code.ctypes.data_as(ctypes.POINTER(ctypes.c_int8)),
+                missing_direction_code.ctypes.data_as(ctypes.POINTER(ctypes.c_int8)),
+                missing_type_code.ctypes.data_as(ctypes.POINTER(ctypes.c_int8)),
+                value.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                weight.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                count.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
+                ctypes.byref(flags),
+            )
+        )
+
+        flag_bits = flags.value
+        has_split = bool(flag_bits & _C_API_TREES_DF_FLAG_HAS_SPLIT)
+        has_single_node = bool(flag_bits & _C_API_TREES_DF_FLAG_HAS_SINGLE_NODE_TREE)
+        has_numeric_split = bool(flag_bits & _C_API_TREES_DF_FLAG_HAS_NUMERIC_SPLIT)
+        has_categorical_split = bool(flag_bits & _C_API_TREES_DF_FLAG_HAS_CATEGORICAL_SPLIT)
+        all_weights_int = bool(flag_bits & _C_API_TREES_DF_FLAG_ALL_WEIGHTS_INT)
+        all_values_int = bool(flag_bits & _C_API_TREES_DF_FLAG_ALL_VALUES_INT)
+
+        default_str_dtype: Any = pd_Series(["a"]).dtype
+        use_arrow_str = getattr(default_str_dtype, "storage", None) == "pyarrow" and hasattr(
+            default_str_dtype, "__from_arrow__"
+        )
+        pa: Any = None
+        pc: Any = None
+        if use_arrow_str:
+            try:
+                pa = importlib.import_module("pyarrow")
+                pc = importlib.import_module("pyarrow.compute")
+            except ImportError:
+                use_arrow_str = False
+
+        value_col: np.ndarray = value.astype(np.int64) if all_values_int else value
+
+        if not has_split:
+            if use_arrow_str:
+                pa_node = pa.Array.from_buffers(
+                    pa.large_string(),
+                    num_nodes,
+                    [None, pa.py_buffer(node_index_offsets), pa.py_buffer(node_index_buf)],
+                )
+                node_index_col: Any = default_str_dtype.__from_arrow__(pa_node)
+            else:
+                node_str = node_index_buf.tobytes().decode("ascii")
+                off_list = node_index_offsets.tolist()
+                node_index_col = [node_str[off_list[i] : off_list[i + 1]] for i in range(num_nodes)]
+
+            return pd_DataFrame(
+                {
+                    "tree_index": tree_index,
+                    "node_depth": node_depth,
+                    "node_index": node_index_col,
+                    "left_child": np.full(num_nodes, None, dtype=object),
+                    "right_child": np.full(num_nodes, None, dtype=object),
+                    "parent_index": np.full(num_nodes, None, dtype=object),
+                    "split_feature": np.full(num_nodes, None, dtype=object),
+                    "split_gain": np.full(num_nodes, None, dtype=object),
+                    "threshold": np.full(num_nodes, None, dtype=object),
+                    "decision_type": np.full(num_nodes, None, dtype=object),
+                    "missing_direction": np.full(num_nodes, None, dtype=object),
+                    "missing_type": np.full(num_nodes, None, dtype=object),
+                    "value": value_col,
+                    "weight": np.full(num_nodes, None, dtype=object),
+                    "count": np.full(num_nodes, None, dtype=object),
+                },
+                copy=False,
+            )
+
+        feature_names = self.feature_name()
+        weight_col: np.ndarray = weight.astype(np.int64) if (not has_single_node and all_weights_int) else weight
+        if has_single_node:
+            count_col: np.ndarray = count.astype(np.float64)
+            count_col[count < 0] = np.nan
+        else:
+            count_col = count
+
+        if use_arrow_str:
+            data_buf = pa.py_buffer(node_index_buf)
+            pa_node = pa.Array.from_buffers(
+                pa.large_string(),
+                num_nodes,
+                [None, pa.py_buffer(node_index_offsets), data_buf],
+            )
+            valid_bits = np.full((num_nodes + 8) >> 3, 255, dtype=np.uint8)
+            valid_bits[num_nodes >> 3] = 255 ^ (1 << (num_nodes & 7))
+            off_n1 = np.empty(num_nodes + 2, dtype=np.int64)
+            off_n1[: num_nodes + 1] = node_index_offsets
+            off_n1[num_nodes + 1] = node_index_offsets[num_nodes]
+            pa_node_n1 = pa.Array.from_buffers(
+                pa.large_string(),
+                num_nodes + 1,
+                [pa.py_buffer(valid_bits), pa.py_buffer(off_n1), data_buf],
+            )
+            left_child_row[left_child_row < 0] = num_nodes
+            right_child_row[right_child_row < 0] = num_nodes
+            parent_row[parent_row < 0] = num_nodes
+            node_index_col = default_str_dtype.__from_arrow__(pa_node)
+            left_child_col: Any = default_str_dtype.__from_arrow__(
+                pc.take(pa_node_n1, left_child_row, boundscheck=False)
+            )
+            right_child_col: Any = default_str_dtype.__from_arrow__(
+                pc.take(pa_node_n1, right_child_row, boundscheck=False)
+            )
+            parent_index_col: Any = default_str_dtype.__from_arrow__(pc.take(pa_node_n1, parent_row, boundscheck=False))
+            num_feat = len(feature_names)
+            split_feature_idx[split_feature_idx < 0] = num_feat
+            pa_feat_lookup = pa.array([*feature_names, None], type=pa.large_string())
+            split_feature_col: Any = default_str_dtype.__from_arrow__(
+                pc.take(pa_feat_lookup, split_feature_idx, boundscheck=False)
+            )
+            decision_type_col: Any = default_str_dtype.__from_arrow__(
+                pc.take(pa.array([None, "<=", "=="], type=pa.large_string()), decision_type_code, boundscheck=False)
+            )
+            missing_direction_col: Any = default_str_dtype.__from_arrow__(
+                pc.take(
+                    pa.array([None, "right", "left"], type=pa.large_string()),
+                    missing_direction_code,
+                    boundscheck=False,
+                )
+            )
+            missing_type_col: Any = default_str_dtype.__from_arrow__(
+                pc.take(
+                    pa.array([None, "None", "Zero", "NaN"], type=pa.large_string()),
+                    missing_type_code,
+                    boundscheck=False,
+                )
+            )
+        else:
+            node_str = node_index_buf.tobytes().decode("ascii")
+            off_list = node_index_offsets.tolist()
+            node_lookup = np.empty(num_nodes + 1, dtype=object)
+            node_lookup[:num_nodes] = [node_str[off_list[i] : off_list[i + 1]] for i in range(num_nodes)]
+            node_lookup[num_nodes] = None
+            node_index_col = node_lookup[:num_nodes]
+            left_child_col = node_lookup[left_child_row]
+            right_child_col = node_lookup[right_child_row]
+            parent_index_col = node_lookup[parent_row]
+            feat_lookup = np.empty(len(feature_names) + 1, dtype=object)
+            feat_lookup[:-1] = feature_names
+            feat_lookup[-1] = None
+            split_feature_col = feat_lookup[split_feature_idx]
+            decision_type_col = np.array([None, "<=", "=="], dtype=object)[decision_type_code]
+            missing_direction_col = np.array([None, "right", "left"], dtype=object)[missing_direction_code]
+            missing_type_col = np.array([None, "None", "Zero", "NaN"], dtype=object)[missing_type_code]
+
+        threshold_col: Any
+        if not has_categorical_split:
+            threshold_col = threshold
+        elif not has_numeric_split:
+            if use_arrow_str:
+                if cat_threshold_buf_len > 0 and cat_threshold_offsets is not None and cat_threshold_buf is not None:
+                    cat_valid = np.packbits(decision_type_code == 2, bitorder="little")
+                    pa_thr = pa.Array.from_buffers(
+                        pa.large_string(),
+                        num_nodes,
+                        [pa.py_buffer(cat_valid), pa.py_buffer(cat_threshold_offsets), pa.py_buffer(cat_threshold_buf)],
+                    )
+                    threshold_col = default_str_dtype.__from_arrow__(pa_thr)
+                else:
+                    threshold_col = default_str_dtype.__from_arrow__(
+                        pc.take(
+                            pa.array([None, None, ""], type=pa.large_string()),
+                            decision_type_code,
+                            boundscheck=False,
+                        )
+                    )
+            else:
+                threshold_col = np.full(num_nodes, None, dtype=object)
+                cat_rows = np.flatnonzero(decision_type_code == 2)
+                if cat_threshold_buf_len > 0 and cat_threshold_offsets is not None and cat_threshold_buf is not None:
+                    cat_str = cat_threshold_buf.tobytes().decode("ascii")
+                    cat_offs = cat_threshold_offsets
+                    threshold_col[cat_rows] = [cat_str[cat_offs[i] : cat_offs[i + 1]] for i in cat_rows.tolist()]
+                else:
+                    threshold_col[cat_rows] = ""
+        else:
+            threshold_col = np.full(num_nodes, None, dtype=object)
+            num_mask = decision_type_code == 1
+            threshold_col[num_mask] = threshold[num_mask]
+            cat_rows = np.flatnonzero(decision_type_code == 2)
+            if cat_threshold_buf_len > 0 and cat_threshold_offsets is not None and cat_threshold_buf is not None:
+                cat_str = cat_threshold_buf.tobytes().decode("ascii")
+                cat_offs = cat_threshold_offsets
+                threshold_col[cat_rows] = [cat_str[cat_offs[i] : cat_offs[i + 1]] for i in cat_rows.tolist()]
+            else:
+                threshold_col[cat_rows] = ""
+
+        return pd_DataFrame(
+            {
+                "tree_index": tree_index,
+                "node_depth": node_depth,
+                "node_index": node_index_col,
+                "left_child": left_child_col,
+                "right_child": right_child_col,
+                "parent_index": parent_index_col,
+                "split_feature": split_feature_col,
+                "split_gain": split_gain,
+                "threshold": threshold_col,
+                "decision_type": decision_type_col,
+                "missing_direction": missing_direction_col,
+                "missing_type": missing_type_col,
+                "value": value_col,
+                "weight": weight_col,
+                "count": count_col,
+            },
+            copy=False,
+        )
 
     def set_train_data_name(self, name: str) -> "Booster":
         """Set the name to the training Dataset.
