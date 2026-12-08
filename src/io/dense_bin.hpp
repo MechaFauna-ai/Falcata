@@ -167,6 +167,16 @@ class DenseBin : public Bin {
     }
   }
 
+  void ZeroData() override {
+    if (data_.size() > 0) {
+      std::memset(data_.data(), 0, data_.size() * sizeof(VAL_T));
+    }
+    if (IS_4BIT && buf_ != nullptr) {
+      const size_t packed_bytes = (static_cast<size_t>(num_data_) + 1) / 2;
+      std::memset(buf_.get(), 0, packed_bytes);
+    }
+  }
+
   BinIterator* GetIterator(uint32_t min_bin, uint32_t max_bin,
                            uint32_t most_freq_bin) const override;
 
