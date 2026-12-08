@@ -35,6 +35,9 @@ namespace Falcata {
  *  driver rejects the requested size so CUDARowData can fall back to the 48 KB default shared-memory table. */
 bool TryEnsureQuantDenseDynSharedMemory(uint8_t bit_type, size_t smem_bytes);
 
+/*! \brief Static shared-memory footprint (bytes) of the non-quantized fixed-point histogram construct kernels. */
+size_t NonquantFixedStaticSharedBytes();
+
 class CUDARowData {
  public:
   CUDARowData(const Dataset* train_data,

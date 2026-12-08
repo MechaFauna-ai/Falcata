@@ -264,8 +264,12 @@ int PairJointCappedRows(const int row_bytes, const size_t smem_bytes, const int 
     // the extra warps pay off only while the gathers keep at least half of the unified L1: at most 64% of the SM's
     // shared memory for the tables (the 64 KB tier of 100 KB on sm_120); past it the carveout jumps to the full
     // 100 KB, L1 falls to a quarter, and the capped build measured slower in every such shape (3 blocks of 22 KB
-    // tables -0.7%, 4 blocks of 18 KB at 40 registers -4.5%), so the default build is kept
-    if (percent > 64) {
+    // tables -0.7%, 4 blocks of 18 KB at 40 registers -4.5%), so the default build is kept. On 64 KB SMEM GPUs
+    // (e.g. Turing sm_75, 96 KB unified L1/SMEM with 32 KB / 64 KB hardware tiers), anything above 50% rounds up to
+    // 64 KB and leaves only 32 KB (one third) as L1, so cap at 50% to preserve the same >= 50% L1 invariant
+    // (derived from the hardware carveout tiers rather than separately benchmarked on T4).
+    const int max_carveout_pct = (smem_per_sm <= 65536) ? 50 : 64;
+    if (percent > max_carveout_pct) {
       best_y = 0;
     } else {
       CUDASUCCESS_OR_FATAL(cudaFuncSetAttribute(capped.gather, cudaFuncAttributePreferredSharedMemoryCarveout, percent));
