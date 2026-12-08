@@ -1791,8 +1791,7 @@ class Booster {
       auto pred_fun = predictor.GetPredictFunction();
       for (const auto& sc : chunks) {
         const int64_t chunk_len = sc.length;
-        const int chunk_threads = static_cast<int>(std::min<int64_t>(n_threads, chunk_len));
-        if (chunk_len <= 1 || chunk_threads <= 1) {
+        if (chunk_len <= 1 || n_threads <= 1) {
           std::vector<std::pair<int, double>> one_row;
           one_row.reserve(static_cast<size_t>(copy_cols));
           for (int64_t r = 0; r < chunk_len; ++r) {
@@ -1806,7 +1805,7 @@ class Booster {
           }
         } else {
           OMP_INIT_EX();
-          #pragma omp parallel num_threads(chunk_threads)
+          #pragma omp parallel num_threads(n_threads)
           {
             std::vector<std::pair<int, double>> one_row;
             #pragma omp for schedule(static)
@@ -1886,15 +1885,14 @@ class Booster {
       }
     };
 
-    const int active_threads = static_cast<int>(std::min<int64_t>(n_threads, num_tasks));
-    if (num_tasks <= 1 || active_threads <= 1) {
+    if (num_tasks <= 1 || n_threads <= 1) {
       std::vector<double> tile_buf;
       for (int64_t ti = 0; ti < num_tasks; ++ti) {
         run_task(ti, &tile_buf);
       }
     } else {
       OMP_INIT_EX();
-      #pragma omp parallel num_threads(active_threads)
+      #pragma omp parallel num_threads(n_threads)
       {
         std::vector<double> tile_buf;
         #pragma omp for schedule(static)
@@ -1920,12 +1918,13 @@ class Booster {
       return;
     }
     const int num_feature = predictor.num_feature();
-    // Batches below kSerialBatchWork row x tree evaluations (tens of microseconds) run serially:
-    // waking the team costs more than it saves. Anything larger runs on the full team, never a
-    // smaller one: when a region asks libgomp for fewer threads than the previous one, the
-    // surplus pool threads exit and the next full-size region (e.g. a large batch) has to
-    // re-create them, so a per-call thread cap turns mixed batch sizes into thread churn.
-    constexpr int64_t kSerialBatchWork = 1024;
+    // Batches below kSerialBatchWork row x tree evaluations run serially: waking the
+    // OpenMP team costs more than it saves (~100-500 us on hybrid CPUs vs ~65-120 us serial
+    // for 32-64 rows x 100 trees). Anything larger runs on the full team, never a smaller
+    // one: when a region asks libgomp for fewer threads than the previous one, the surplus
+    // pool threads exit and the next full-size region (e.g. a large batch) has to re-create
+    // them, so a per-call thread cap turns mixed batch sizes into thread churn.
+    constexpr int64_t kSerialBatchWork = 8192;
     const int max_threads = OMP_NUM_THREADS();
     const int64_t work = static_cast<int64_t>(nrow) * std::max<int>(1, predictor.num_trees_in_range());
     const int active_threads = (max_threads > 1 && work >= kSerialBatchWork) ? max_threads : 1;

@@ -2808,34 +2808,14 @@ void Dataset::ConstructHistogramsInner(
   auto ptr_ordered_hess = hessians;
   if (num_used_dense_group > 0) {
     constexpr data_size_t kGatherPrefetchOffset = 16;
-    auto parallel_gather_blocks = [&](auto&& block_fn) {
-      if (num_data <= 0) {
+    auto gather_range = [&](data_size_t start, data_size_t end) {
+      if (start >= end) {
         return;
       }
-      int n_block = 1;
-      int64_t block_size = static_cast<int64_t>(num_data);
-      if (num_data >= 1024) {
-        Threading::BlockInfo<int64_t>(
-            OMP_NUM_THREADS(), static_cast<int64_t>(num_data), 512,
-            &n_block, &block_size);
-      }
-  #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static, 1) if (n_block > 1)
-      for (int b = 0; b < n_block; ++b) {
-        const int64_t start64 = static_cast<int64_t>(b) * block_size;
-        if (start64 >= num_data) {
-          continue;
-        }
-        const data_size_t start = static_cast<data_size_t>(start64);
-        const data_size_t end = static_cast<data_size_t>(
-            std::min<int64_t>(start64 + block_size, num_data));
-        block_fn(start, end);
-      }
-    };
-    if (USE_QUANT_GRAD) {
-      int16_t* ordered_gradients_and_hessians = reinterpret_cast<int16_t*>(ordered_gradients);
-      const int16_t* gradients_and_hessians = reinterpret_cast<const int16_t*>(gradients);
-      if (USE_INDICES) {
-        parallel_gather_blocks([&](data_size_t start, data_size_t end) {
+      if constexpr (USE_QUANT_GRAD) {
+        if constexpr (USE_INDICES) {
+          int16_t* ordered_gradients_and_hessians = reinterpret_cast<int16_t*>(ordered_gradients);
+          const int16_t* gradients_and_hessians = reinterpret_cast<const int16_t*>(gradients);
           data_size_t i = start;
           const data_size_t pf_end = end - kGatherPrefetchOffset;
           for (; i < pf_end; ++i) {
@@ -2845,14 +2825,10 @@ void Dataset::ConstructHistogramsInner(
           for (; i < end; ++i) {
             ordered_gradients_and_hessians[i] = gradients_and_hessians[data_indices[i]];
           }
-        });
-        ptr_ordered_grad = reinterpret_cast<const score_t*>(ordered_gradients);
-        ptr_ordered_hess = nullptr;
-      }
-    } else {
-      if (USE_INDICES) {
-        if (USE_HESSIAN) {
-          parallel_gather_blocks([&](data_size_t start, data_size_t end) {
+        }
+      } else {
+        if constexpr (USE_INDICES) {
+          if constexpr (USE_HESSIAN) {
             data_size_t i = start;
             const data_size_t pf_end = end - kGatherPrefetchOffset;
             for (; i < pf_end; ++i) {
@@ -2868,11 +2844,7 @@ void Dataset::ConstructHistogramsInner(
               ordered_gradients[i] = gradients[idx];
               ordered_hessians[i] = hessians[idx];
             }
-          });
-          ptr_ordered_grad = ordered_gradients;
-          ptr_ordered_hess = ordered_hessians;
-        } else {
-          parallel_gather_blocks([&](data_size_t start, data_size_t end) {
+          } else {
             data_size_t i = start;
             const data_size_t pf_end = end - kGatherPrefetchOffset;
             for (; i < pf_end; ++i) {
@@ -2882,15 +2854,23 @@ void Dataset::ConstructHistogramsInner(
             for (; i < end; ++i) {
               ordered_gradients[i] = gradients[data_indices[i]];
             }
-          });
-          ptr_ordered_grad = ordered_gradients;
+          }
+        }
+      }
+    };
+    if constexpr (USE_INDICES) {
+      if constexpr (USE_QUANT_GRAD) {
+        ptr_ordered_grad = reinterpret_cast<const score_t*>(ordered_gradients);
+        ptr_ordered_hess = nullptr;
+      } else {
+        ptr_ordered_grad = ordered_gradients;
+        if constexpr (USE_HESSIAN) {
+          ptr_ordered_hess = ordered_hessians;
         }
       }
     }
-    OMP_INIT_EX();
-#pragma omp parallel for schedule(static) num_threads(share_state->num_threads)
-    for (int gi = 0; gi < num_used_dense_group; ++gi) {
-      OMP_LOOP_EX_BEGIN();
+
+    auto build_group = [&](int gi) {
       int group = used_dense_group[gi];
       const int num_bin = feature_groups_[group]->num_total_bin_;
       if (USE_QUANT_GRAD) {
@@ -2986,9 +2966,57 @@ void Dataset::ConstructHistogramsInner(
           }
         }
       }
-      OMP_LOOP_EX_END();
+    };
+
+    const int hist_threads = share_state->num_threads;
+    const bool parallel_gather = USE_INDICES && num_data >= 1024;
+    if (hist_threads <= 1 || (!parallel_gather && num_used_dense_group <= 1)) {
+      if constexpr (USE_INDICES) {
+        gather_range(0, num_data);
+      }
+      for (int gi = 0; gi < num_used_dense_group; ++gi) {
+        build_group(gi);
+      }
+    } else if (!parallel_gather) {
+      if constexpr (USE_INDICES) {
+        gather_range(0, num_data);
+      }
+      OMP_INIT_EX();
+      #pragma omp parallel for schedule(static) num_threads(hist_threads)
+      for (int gi = 0; gi < num_used_dense_group; ++gi) {
+        OMP_LOOP_EX_BEGIN();
+        build_group(gi);
+        OMP_LOOP_EX_END();
+      }
+      OMP_THROW_EX();
+    } else {
+      int n_gather_block = 1;
+      int64_t gather_block_size = static_cast<int64_t>(num_data);
+      Threading::BlockInfo<int64_t>(
+          hist_threads, static_cast<int64_t>(num_data), 512,
+          &n_gather_block, &gather_block_size);
+      OMP_INIT_EX();
+      #pragma omp parallel num_threads(hist_threads)
+      {
+        #pragma omp for schedule(static, 1)
+        for (int b = 0; b < n_gather_block; ++b) {
+          const int64_t start64 = static_cast<int64_t>(b) * gather_block_size;
+          if (start64 < num_data) {
+            const data_size_t start = static_cast<data_size_t>(start64);
+            const data_size_t end = static_cast<data_size_t>(
+                std::min<int64_t>(start64 + gather_block_size, num_data));
+            gather_range(start, end);
+          }
+        }
+        #pragma omp for schedule(static)
+        for (int gi = 0; gi < num_used_dense_group; ++gi) {
+          OMP_LOOP_EX_BEGIN();
+          build_group(gi);
+          OMP_LOOP_EX_END();
+        }
+      }
+      OMP_THROW_EX();
     }
-    OMP_THROW_EX();
   }
   global_timer.Stop("Dataset::dense_bin_histogram");
   if (multi_val_groud_id >= 0) {

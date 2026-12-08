@@ -356,7 +356,7 @@ class MultiValDenseBin : public MultiValBin {
     if (n_block <= 1) {
       copy_range(0, num_data_);
     } else {
-#pragma omp parallel for num_threads(n_block) schedule(static, 1)
+#pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static, 1)
       for (int tid = 0; tid < n_block; ++tid) {
         data_size_t start = tid * block_size;
         data_size_t end = std::min(num_data_, start + block_size);
