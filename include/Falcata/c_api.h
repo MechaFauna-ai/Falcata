@@ -989,6 +989,81 @@ FALCATA_C_EXPORT int FLC_BoosterUpdateOneIter(BoosterHandle handle,
                                                 int* produced_empty_tree);
 
 /*!
+ * \brief Update the model for multiple iterations.
+ * \param handle Handle of booster
+ * \param num_iters Number of iterations to run (must be >= 0)
+ * \param stop_on_empty_tree If non-zero, stop immediately when an iteration produces an empty tree
+ *                           (i.e. ``FLC_BoosterUpdateOneIter`` would set ``produced_empty_tree`` to 1).
+ *                           If 0, run all ``num_iters`` iterations even when empty trees occur.
+ * \param[out] out_completed_iters Number of iterations actually executed (may be NULL; updated with partial progress on failure)
+ * \param[out] out_produced_empty_tree 1 if the last executed iteration produced an empty tree, 0 otherwise (may be NULL; updated on failure)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_BoosterUpdateManyIters(BoosterHandle handle,
+                                                int num_iters,
+                                                int stop_on_empty_tree,
+                                                int* out_completed_iters,
+                                                int* out_produced_empty_tree);
+
+/*!
+ * \brief Update the model for multiple iterations with optional built-in metric evaluation
+ *        and early stopping inside C++.
+ * \param handle Handle of booster
+ * \param num_iters Number of iterations to run in this call (must be >= 0)
+ * \param init_iteration Global 0-based starting iteration index of the training run (for ``min_iterations``)
+ * \param start_step 0-based step offset of this call within ``total_iters`` (must be >= 0)
+ * \param total_iters Total planned steps in the training run (must be >= ``start_step + num_iters``)
+ * \param eval_freq Evaluate every ``eval_freq`` steps and on ``total_iters - 1`` (must be >= 1)
+ * \param num_eval_datasets Number of dataset indices in ``eval_data_indices`` (must be >= 0)
+ * \param eval_data_indices Array of dataset indices to evaluate in order (0 = train, 1+ = valid_sets), length ``num_eval_datasets``
+ * \param stopping_rounds Early stopping patience in evaluations; <= 0 disables early stopping
+ * \param min_iterations Minimum 1-based iteration count before early stopping records or counts (must be >= 0)
+ * \param early_stop_active Per-slot flags (1 = active, 0 = ignored), length ``num_eval_datasets * num_metrics`` (may be NULL if ``stopping_rounds <= 0``)
+ * \param higher_better Per-slot flags (1 = higher is better, 0 = lower is better), length ``num_eval_datasets * num_metrics`` (may be NULL if ``stopping_rounds <= 0``)
+ * \param min_delta Per-slot minimum improvement delta, length ``num_eval_datasets * num_metrics`` (may be NULL if ``stopping_rounds <= 0``)
+ * \param[in,out] es_has_best 0 before first post-warmup evaluation, 1 after full slot update, 2 if stopped during first post-warmup slot update (may be NULL if ``stopping_rounds <= 0``)
+ * \param[in,out] es_best_score Per-slot best score, length ``num_slots`` (may be NULL if ``stopping_rounds <= 0``)
+ * \param[in,out] es_best_iter Per-slot best 0-based global iteration, length ``num_slots`` (may be NULL if ``stopping_rounds <= 0``)
+ * \param[in,out] es_evals_since_best Per-slot evaluations since best, length ``num_slots`` (may be NULL if ``stopping_rounds <= 0``)
+ * \param[in,out] es_best_score_rows Row-major ``num_slots x num_slots`` array storing the full eval vector at ``es_best_iter[slot]`` (may be NULL if ``stopping_rounds <= 0``)
+ * \param[out] out_completed_iters Number of iterations actually executed (may be NULL; updated with partial progress on failure)
+ * \param[out] out_num_evals Number of evaluations actually performed (may be NULL; updated with partial progress on failure)
+ * \param[out] out_stop_reason 0 = completed ``num_iters``, 1 = early stopped, 2 = final iteration check (may be NULL)
+ * \param[out] out_winning_slot Winning slot index when ``out_stop_reason`` is 1 or 2, else -1 (may be NULL)
+ * \param[out] out_eval_results Optional row-major buffer receiving every evaluation (may be NULL). When non-NULL,
+ *                              must have capacity for at least ``E * num_eval_datasets * num_metrics`` doubles,
+ *                              where ``E`` is the number of evaluation steps ``s`` in ``[start_step, start_step + num_iters)``
+ *                              satisfying ``eval_freq == 1 || (s + 1) % eval_freq == 0 || s == total_iters - 1``.
+ * \param[out] out_last_eval_results Optional buffer of size ``num_slots`` receiving the last evaluation performed (may be NULL)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_BoosterUpdateManyItersWithEval(
+    BoosterHandle handle,
+    int num_iters,
+    int init_iteration,
+    int start_step,
+    int total_iters,
+    int eval_freq,
+    int num_eval_datasets,
+    const int* eval_data_indices,
+    int stopping_rounds,
+    int min_iterations,
+    const int8_t* early_stop_active,
+    const int8_t* higher_better,
+    const double* min_delta,
+    int* es_has_best,
+    double* es_best_score,
+    int* es_best_iter,
+    int* es_evals_since_best,
+    double* es_best_score_rows,
+    int* out_completed_iters,
+    int* out_num_evals,
+    int* out_stop_reason,
+    int* out_winning_slot,
+    double* out_eval_results,
+    double* out_last_eval_results);
+
+/*!
  * \brief Refit the tree model using the new data (online learning).
  * \param handle Handle of booster
  * \param leaf_preds Pointer to predicted leaf indices
