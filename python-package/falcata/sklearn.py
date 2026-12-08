@@ -9,11 +9,7 @@ from inspect import signature
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple, Union
 
-import narwhals as nw
-import narwhals.dependencies as nwd
-import narwhals.typing as nwt
 import numpy as np
-import scipy.sparse
 
 from .basic import (
     _MULTICLASS_OBJECTIVES,
@@ -39,6 +35,8 @@ from .compat import (
     SKLEARN_CHECK_SAMPLE_WEIGHT_HAS_ALLOW_ZERO_WEIGHTS_ARG,
     SKLEARN_INSTALLED,
     FalcataNotFittedError,
+    _arrow_dataframe_shape,
+    _ArrowCStreamLike,
     _FalcataAssertAllFinite,
     _FalcataCheckClassificationTargets,
     _FalcataCheckSampleWeight,
@@ -49,12 +47,15 @@ from .compat import (
     _FalcataModelBase,
     _FalcataRegressorBase,
     _FalcataValidateData,
+    _is_arrow_dataframe,
     _sklearn_version,
     pd_DataFrame,
 )
 from .engine import train
 
 if TYPE_CHECKING:
+    import scipy.sparse
+
     from .compat import _sklearn_Tags
 
 
@@ -121,8 +122,8 @@ _FALCATA_ScikitMatrixLike = Union[
     List[Union[List[float], List[int]]],
     np.ndarray,
     pd_DataFrame,
-    nwt.IntoDataFrame,
-    scipy.sparse.spmatrix,
+    _ArrowCStreamLike,
+    "scipy.sparse.spmatrix",
 ]
 _FALCATA_ScikitCustomObjectiveFunction = Union[
     # f(labels, preds)
@@ -1073,9 +1074,11 @@ class FalcataModel(_FalcataModelBase):
         if isinstance(X, pd_DataFrame):
             _X, _y = X, y
             self.n_features_in_ = _X.shape[1]
-        elif nwd.is_into_dataframe(X):
+        elif _is_arrow_dataframe(X):
             _X, _y = X, y
-            self.n_features_in_ = nw.from_native(X).shape[1]
+            shape = _arrow_dataframe_shape(X)
+            assert shape is not None
+            self.n_features_in_ = shape[1]
         else:
             # NOTE: _FalcataValidateData() is also responsible for setting n_features_in_
             _X, _y = _FalcataValidateData(
@@ -1316,7 +1319,7 @@ class FalcataModel(_FalcataModelBase):
             and not hasattr(self, "feature_names_in_")
         ):
             pass
-        elif not isinstance(X, pd_DataFrame) and not nwd.is_into_dataframe(X):
+        elif not isinstance(X, pd_DataFrame) and not _is_arrow_dataframe(X):
             X = _FalcataValidateData(
                 self,
                 X,
