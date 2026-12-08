@@ -220,6 +220,494 @@ static inline double ReadArrowCell(enum ArrowType col_type,
 }
 #endif  // LGB_R_BUILD
 
+struct ColumnArrayDesc {
+  const void* data;
+  const uint8_t* na_mask;
+  int dtype;
+  int64_t stride;
+  bool neg_is_na;
+};
+
+static inline int64_t ColumnArrayDTypeSize(int data_type) {
+  switch (data_type) {
+    case C_API_DTYPE_INT8:
+    case C_API_DTYPE_UINT8:
+    case C_API_DTYPE_BOOL:
+      return 1;
+    case C_API_DTYPE_INT16:
+    case C_API_DTYPE_UINT16:
+    case C_API_DTYPE_FLOAT16:
+      return 2;
+    case C_API_DTYPE_FLOAT32:
+    case C_API_DTYPE_INT32:
+    case C_API_DTYPE_UINT32:
+      return 4;
+    case C_API_DTYPE_FLOAT64:
+    case C_API_DTYPE_INT64:
+    case C_API_DTYPE_UINT64:
+      return 8;
+    default:
+      return 0;
+  }
+}
+
+static inline bool IsSignedIntColumnDType(int data_type) {
+  return data_type == C_API_DTYPE_INT8 || data_type == C_API_DTYPE_INT16 ||
+         data_type == C_API_DTYPE_INT32 || data_type == C_API_DTYPE_INT64;
+}
+
+static std::vector<ColumnArrayDesc> ValidateAndBuildColumnDescs(
+    int32_t nrow, int32_t ncol, const void* const* col_data, const uint8_t* const* col_na_mask,
+    const int* col_dtypes, const int64_t* col_strides, const int* col_flags, const char* api_name) {
+  if (nrow < 0) {
+    Log::Fatal("%s: nrow (%d) must be non-negative", api_name, nrow);
+  }
+  if (ncol < 0) {
+    Log::Fatal("%s: ncol (%d) must be non-negative", api_name, ncol);
+  }
+  std::vector<ColumnArrayDesc> cols(static_cast<size_t>(ncol));
+  if (ncol == 0) {
+    return cols;
+  }
+  if (col_data == nullptr) {
+    Log::Fatal("%s: col_data cannot be null when ncol (%d) > 0", api_name, ncol);
+  }
+  if (col_dtypes == nullptr) {
+    Log::Fatal("%s: col_dtypes cannot be null when ncol (%d) > 0", api_name, ncol);
+  }
+  for (int32_t j = 0; j < ncol; ++j) {
+    const int dt = col_dtypes[j];
+    const int64_t elem_size = ColumnArrayDTypeSize(dt);
+    if (elem_size == 0) {
+      Log::Fatal("%s: unsupported column dtype %d at column %d", api_name, dt, j);
+    }
+    if (nrow > 0 && col_data[j] == nullptr) {
+      Log::Fatal("%s: col_data[%d] cannot be null when nrow (%d) > 0", api_name, j, nrow);
+    }
+    const int flags = (col_flags != nullptr) ? col_flags[j] : C_API_COLUMN_FLAG_NONE;
+    if ((flags & ~C_API_COLUMN_FLAG_NEG_IS_NA) != 0) {
+      Log::Fatal("%s: unsupported column flags %d at column %d", api_name, flags, j);
+    }
+    const bool neg_is_na = (flags & C_API_COLUMN_FLAG_NEG_IS_NA) != 0;
+    if (neg_is_na && !IsSignedIntColumnDType(dt)) {
+      Log::Fatal("%s: C_API_COLUMN_FLAG_NEG_IS_NA requires a signed integer dtype at column %d (got dtype %d)",
+                 api_name, j, dt);
+    }
+    cols[static_cast<size_t>(j)] = {
+        col_data[j],
+        (col_na_mask != nullptr) ? col_na_mask[j] : nullptr,
+        dt,
+        (col_strides != nullptr) ? col_strides[j] : elem_size,
+        neg_is_na,
+    };
+  }
+  return cols;
+}
+
+template <typename T>
+static inline bool IsAlignedContiguous(const ColumnArrayDesc& col) {
+  return (col.stride == static_cast<int64_t>(sizeof(T))) &&
+         ((reinterpret_cast<uintptr_t>(col.data) % alignof(T)) == 0);
+}
+
+template <typename T>
+static inline T LoadStridedElem(const void* data, int64_t stride, int64_t row) {
+  T val;
+  std::memcpy(&val, static_cast<const uint8_t*>(data) + row * stride, sizeof(T));
+  return val;
+}
+
+template <typename T, bool IsHalf = false, bool IsBool = false>
+static inline double ConvertColumnVal(T val, bool neg_is_na) {
+  if constexpr (IsHalf) {
+    return static_cast<double>(Falcata::Common::HalfBitsToFloat(val));
+  } else if constexpr (IsBool) {
+    return (val != 0) ? 1.0 : 0.0;
+  } else if constexpr (std::is_signed_v<T> && std::is_integral_v<T>) {
+    if (neg_is_na && val < 0) {
+      return std::numeric_limits<double>::quiet_NaN();
+    }
+    return static_cast<double>(val);
+  } else {
+    return static_cast<double>(val);
+  }
+}
+
+static inline double ReadColumnCell(const ColumnArrayDesc& col, int32_t row, bool need_sanitize) {
+  const double kNaN = std::numeric_limits<double>::quiet_NaN();
+  if (col.na_mask != nullptr && col.na_mask[row] != 0) {
+    return kNaN;
+  }
+  auto read_val = [&](auto tag, auto is_half_tag, auto is_bool_tag) -> double {
+    using T = decltype(tag);
+    constexpr bool kIsHalf = decltype(is_half_tag)::value;
+    constexpr bool kIsBool = decltype(is_bool_tag)::value;
+    T raw = IsAlignedContiguous<T>(col)
+                ? static_cast<const T*>(col.data)[row]
+                : LoadStridedElem<T>(col.data, col.stride, static_cast<int64_t>(row));
+    double v = ConvertColumnVal<T, kIsHalf, kIsBool>(raw, col.neg_is_na);
+    if constexpr (std::is_floating_point_v<T> || kIsHalf) {
+      if (need_sanitize && !(std::fabs(v) > kZeroThreshold || std::isnan(v))) {
+        v = 0.0;
+      }
+    }
+    return v;
+  };
+  switch (col.dtype) {
+    case C_API_DTYPE_FLOAT64:
+      return read_val(double{}, std::false_type{}, std::false_type{});
+    case C_API_DTYPE_FLOAT32:
+      return read_val(float{}, std::false_type{}, std::false_type{});
+    case C_API_DTYPE_FLOAT16:
+      return read_val(uint16_t{}, std::true_type{}, std::false_type{});
+    case C_API_DTYPE_INT8:
+      return read_val(int8_t{}, std::false_type{}, std::false_type{});
+    case C_API_DTYPE_INT16:
+      return read_val(int16_t{}, std::false_type{}, std::false_type{});
+    case C_API_DTYPE_INT32:
+      return read_val(int32_t{}, std::false_type{}, std::false_type{});
+    case C_API_DTYPE_INT64:
+      return read_val(int64_t{}, std::false_type{}, std::false_type{});
+    case C_API_DTYPE_UINT8:
+      return read_val(uint8_t{}, std::false_type{}, std::false_type{});
+    case C_API_DTYPE_UINT16:
+      return read_val(uint16_t{}, std::false_type{}, std::false_type{});
+    case C_API_DTYPE_UINT32:
+      return read_val(uint32_t{}, std::false_type{}, std::false_type{});
+    case C_API_DTYPE_UINT64:
+      return read_val(uint64_t{}, std::false_type{}, std::false_type{});
+    case C_API_DTYPE_BOOL:
+      return read_val(uint8_t{}, std::false_type{}, std::true_type{});
+    default:
+      Log::Fatal("Unsupported column dtype %d", col.dtype);
+      return 0.0;
+  }
+}
+
+template <typename T, bool IsHalf = false, bool IsBool = false>
+static inline void FillColumnNumericTile(const ColumnArrayDesc& col, int32_t row_start, int32_t count,
+                                         int row_stride, int col_idx, bool need_sanitize, double* tile_buf) {
+  const size_t dst_stride = static_cast<size_t>(row_stride);
+  double* dst = tile_buf + static_cast<size_t>(col_idx);
+  const double kNaN = std::numeric_limits<double>::quiet_NaN();
+  const uint8_t* mask = (col.na_mask != nullptr) ? (col.na_mask + row_start) : nullptr;
+  const bool contiguous = IsAlignedContiguous<T>(col);
+  const bool neg_is_na = col.neg_is_na;
+  constexpr bool kIsFloat = std::is_floating_point_v<T> || IsHalf;
+
+  auto emit = [&](auto get_elem) {
+    if (mask == nullptr) {
+      if constexpr (kIsFloat) {
+        if (!need_sanitize) {
+          for (int32_t r = 0; r < count; ++r) {
+            dst[static_cast<size_t>(r) * dst_stride] = ConvertColumnVal<T, IsHalf, IsBool>(get_elem(r), false);
+          }
+        } else {
+          for (int32_t r = 0; r < count; ++r) {
+            const double v = ConvertColumnVal<T, IsHalf, IsBool>(get_elem(r), false);
+            dst[static_cast<size_t>(r) * dst_stride] = (std::fabs(v) > kZeroThreshold || std::isnan(v)) ? v : 0.0;
+          }
+        }
+      } else if constexpr (std::is_signed_v<T> && std::is_integral_v<T>) {
+        if (!neg_is_na) {
+          for (int32_t r = 0; r < count; ++r) {
+            dst[static_cast<size_t>(r) * dst_stride] = static_cast<double>(get_elem(r));
+          }
+        } else {
+          for (int32_t r = 0; r < count; ++r) {
+            const T v = get_elem(r);
+            dst[static_cast<size_t>(r) * dst_stride] = (v < 0) ? kNaN : static_cast<double>(v);
+          }
+        }
+      } else {
+        for (int32_t r = 0; r < count; ++r) {
+          dst[static_cast<size_t>(r) * dst_stride] = ConvertColumnVal<T, IsHalf, IsBool>(get_elem(r), false);
+        }
+      }
+    } else {
+      if constexpr (kIsFloat) {
+        if (!need_sanitize) {
+          for (int32_t r = 0; r < count; ++r) {
+            dst[static_cast<size_t>(r) * dst_stride] =
+                (mask[r] != 0) ? kNaN : ConvertColumnVal<T, IsHalf, IsBool>(get_elem(r), false);
+          }
+        } else {
+          for (int32_t r = 0; r < count; ++r) {
+            if (mask[r] != 0) {
+              dst[static_cast<size_t>(r) * dst_stride] = kNaN;
+            } else {
+              const double v = ConvertColumnVal<T, IsHalf, IsBool>(get_elem(r), false);
+              dst[static_cast<size_t>(r) * dst_stride] = (std::fabs(v) > kZeroThreshold || std::isnan(v)) ? v : 0.0;
+            }
+          }
+        }
+      } else if constexpr (std::is_signed_v<T> && std::is_integral_v<T>) {
+        if (!neg_is_na) {
+          for (int32_t r = 0; r < count; ++r) {
+            dst[static_cast<size_t>(r) * dst_stride] = (mask[r] != 0) ? kNaN : static_cast<double>(get_elem(r));
+          }
+        } else {
+          for (int32_t r = 0; r < count; ++r) {
+            if (mask[r] != 0) {
+              dst[static_cast<size_t>(r) * dst_stride] = kNaN;
+            } else {
+              const T v = get_elem(r);
+              dst[static_cast<size_t>(r) * dst_stride] = (v < 0) ? kNaN : static_cast<double>(v);
+            }
+          }
+        }
+      } else {
+        for (int32_t r = 0; r < count; ++r) {
+          dst[static_cast<size_t>(r) * dst_stride] =
+              (mask[r] != 0) ? kNaN : ConvertColumnVal<T, IsHalf, IsBool>(get_elem(r), false);
+        }
+      }
+    }
+  };
+
+  if (contiguous) {
+    const T* src = static_cast<const T*>(col.data) + row_start;
+    emit([&](int32_t r) -> T { return src[r]; });
+  } else {
+    const uint8_t* base = static_cast<const uint8_t*>(col.data) + static_cast<int64_t>(row_start) * col.stride;
+    const int64_t stride = col.stride;
+    emit([&](int32_t r) -> T { return LoadStridedElem<T>(base, stride, static_cast<int64_t>(r)); });
+  }
+}
+
+static inline void FillColumnTile(const ColumnArrayDesc& col, int32_t row_start, int32_t count,
+                                  int row_stride, int col_idx, bool need_sanitize, double* tile_buf) {
+  switch (col.dtype) {
+    case C_API_DTYPE_FLOAT64:
+      FillColumnNumericTile<double>(col, row_start, count, row_stride, col_idx, need_sanitize, tile_buf);
+      break;
+    case C_API_DTYPE_FLOAT32:
+      FillColumnNumericTile<float>(col, row_start, count, row_stride, col_idx, need_sanitize, tile_buf);
+      break;
+    case C_API_DTYPE_FLOAT16:
+      FillColumnNumericTile<uint16_t, true, false>(col, row_start, count, row_stride, col_idx, need_sanitize, tile_buf);
+      break;
+    case C_API_DTYPE_INT8:
+      FillColumnNumericTile<int8_t>(col, row_start, count, row_stride, col_idx, need_sanitize, tile_buf);
+      break;
+    case C_API_DTYPE_INT16:
+      FillColumnNumericTile<int16_t>(col, row_start, count, row_stride, col_idx, need_sanitize, tile_buf);
+      break;
+    case C_API_DTYPE_INT32:
+      FillColumnNumericTile<int32_t>(col, row_start, count, row_stride, col_idx, need_sanitize, tile_buf);
+      break;
+    case C_API_DTYPE_INT64:
+      FillColumnNumericTile<int64_t>(col, row_start, count, row_stride, col_idx, need_sanitize, tile_buf);
+      break;
+    case C_API_DTYPE_UINT8:
+      FillColumnNumericTile<uint8_t>(col, row_start, count, row_stride, col_idx, need_sanitize, tile_buf);
+      break;
+    case C_API_DTYPE_UINT16:
+      FillColumnNumericTile<uint16_t>(col, row_start, count, row_stride, col_idx, need_sanitize, tile_buf);
+      break;
+    case C_API_DTYPE_UINT32:
+      FillColumnNumericTile<uint32_t>(col, row_start, count, row_stride, col_idx, need_sanitize, tile_buf);
+      break;
+    case C_API_DTYPE_UINT64:
+      FillColumnNumericTile<uint64_t>(col, row_start, count, row_stride, col_idx, need_sanitize, tile_buf);
+      break;
+    case C_API_DTYPE_BOOL:
+      FillColumnNumericTile<uint8_t, false, true>(col, row_start, count, row_stride, col_idx, need_sanitize, tile_buf);
+      break;
+    default:
+      Log::Fatal("Unsupported column dtype %d", col.dtype);
+  }
+}
+
+template <typename T, bool IsHalf = false, bool IsBool = false>
+static inline void SampleColumnTyped(const ColumnArrayDesc& col, const std::vector<int>& sample_indices,
+                                     std::vector<double>* out_values, std::vector<int>* out_idx) {
+  const size_t n_samples = sample_indices.size();
+  const double kNaN = std::numeric_limits<double>::quiet_NaN();
+  const uint8_t* mask = col.na_mask;
+  const bool contiguous = IsAlignedContiguous<T>(col);
+  const bool neg_is_na = col.neg_is_na;
+
+  auto run = [&](auto get_row) {
+    if (mask == nullptr) {
+      for (size_t s = 0; s < n_samples; ++s) {
+        const double v = ConvertColumnVal<T, IsHalf, IsBool>(get_row(sample_indices[s]), neg_is_na);
+        if (std::fabs(v) > kZeroThreshold || std::isnan(v)) {
+          out_values->emplace_back(v);
+          out_idx->emplace_back(static_cast<int>(s));
+        }
+      }
+    } else {
+      for (size_t s = 0; s < n_samples; ++s) {
+        const int row = sample_indices[s];
+        const double v = (mask[row] != 0) ? kNaN : ConvertColumnVal<T, IsHalf, IsBool>(get_row(row), neg_is_na);
+        if (std::fabs(v) > kZeroThreshold || std::isnan(v)) {
+          out_values->emplace_back(v);
+          out_idx->emplace_back(static_cast<int>(s));
+        }
+      }
+    }
+  };
+
+  if (contiguous) {
+    const T* ptr = static_cast<const T*>(col.data);
+    run([&](int row) -> T { return ptr[row]; });
+  } else {
+    const void* data = col.data;
+    const int64_t stride = col.stride;
+    run([&](int row) -> T { return LoadStridedElem<T>(data, stride, static_cast<int64_t>(row)); });
+  }
+}
+
+static inline void SampleColumnArray(const ColumnArrayDesc& col, const std::vector<int>& sample_indices,
+                                     std::vector<double>* out_values, std::vector<int>* out_idx) {
+  switch (col.dtype) {
+    case C_API_DTYPE_FLOAT64:
+      SampleColumnTyped<double>(col, sample_indices, out_values, out_idx);
+      break;
+    case C_API_DTYPE_FLOAT32:
+      SampleColumnTyped<float>(col, sample_indices, out_values, out_idx);
+      break;
+    case C_API_DTYPE_FLOAT16:
+      SampleColumnTyped<uint16_t, true, false>(col, sample_indices, out_values, out_idx);
+      break;
+    case C_API_DTYPE_INT8:
+      SampleColumnTyped<int8_t>(col, sample_indices, out_values, out_idx);
+      break;
+    case C_API_DTYPE_INT16:
+      SampleColumnTyped<int16_t>(col, sample_indices, out_values, out_idx);
+      break;
+    case C_API_DTYPE_INT32:
+      SampleColumnTyped<int32_t>(col, sample_indices, out_values, out_idx);
+      break;
+    case C_API_DTYPE_INT64:
+      SampleColumnTyped<int64_t>(col, sample_indices, out_values, out_idx);
+      break;
+    case C_API_DTYPE_UINT8:
+      SampleColumnTyped<uint8_t>(col, sample_indices, out_values, out_idx);
+      break;
+    case C_API_DTYPE_UINT16:
+      SampleColumnTyped<uint16_t>(col, sample_indices, out_values, out_idx);
+      break;
+    case C_API_DTYPE_UINT32:
+      SampleColumnTyped<uint32_t>(col, sample_indices, out_values, out_idx);
+      break;
+    case C_API_DTYPE_UINT64:
+      SampleColumnTyped<uint64_t>(col, sample_indices, out_values, out_idx);
+      break;
+    case C_API_DTYPE_BOOL:
+      SampleColumnTyped<uint8_t, false, true>(col, sample_indices, out_values, out_idx);
+      break;
+    default:
+      Log::Fatal("Unsupported column dtype %d", col.dtype);
+  }
+}
+
+template <typename T, bool IsHalf = false, bool IsBool = false>
+static inline void PushColumnRangeTyped(const ColumnArrayDesc& col, const Dataset::ColumnPushHandle& handle,
+                                        const uint32_t* lut, uint32_t nan_bin, int tid,
+                                        data_size_t r0, data_size_t r1) {
+  constexpr data_size_t kBlock = 512;
+  uint32_t bins[kBlock];
+  const double kNaN = std::numeric_limits<double>::quiet_NaN();
+  const float kNaNF = static_cast<float>(kNaN);
+  const bool contiguous = IsAlignedContiguous<T>(col);
+  const bool neg_is_na = col.neg_is_na;
+  const uint8_t* mask_all = col.na_mask;
+
+  auto run = [&](auto get_elem) {
+    data_size_t cur = r0;
+    while (cur < r1) {
+      const data_size_t cnt = std::min<data_size_t>(kBlock, r1 - cur);
+      const uint8_t* mask = (mask_all != nullptr) ? (mask_all + cur) : nullptr;
+      if constexpr (std::is_same_v<T, int8_t> || std::is_same_v<T, uint8_t>) {
+        constexpr int kLutOff = std::is_same_v<T, int8_t> ? 128 : 0;
+        if (lut != nullptr && mask == nullptr) {
+          for (data_size_t k = 0; k < cnt; ++k) {
+            bins[k] = lut[static_cast<int>(get_elem(cur + k)) + kLutOff];
+          }
+        } else if (lut != nullptr) {
+          for (data_size_t k = 0; k < cnt; ++k) {
+            bins[k] = (mask[k] != 0) ? nan_bin : lut[static_cast<int>(get_elem(cur + k)) + kLutOff];
+          }
+        } else if (mask == nullptr) {
+          for (data_size_t k = 0; k < cnt; ++k) {
+            bins[k] = handle.EncodeValue(ConvertColumnVal<T, IsHalf, IsBool>(get_elem(cur + k), neg_is_na));
+          }
+        } else {
+          for (data_size_t k = 0; k < cnt; ++k) {
+            bins[k] = (mask[k] != 0)
+                          ? nan_bin
+                          : handle.EncodeValue(ConvertColumnVal<T, IsHalf, IsBool>(get_elem(cur + k), neg_is_na));
+          }
+        }
+      } else if constexpr (std::is_signed_v<T> && std::is_integral_v<T>) {
+        if (mask == nullptr && !neg_is_na) {
+          for (data_size_t k = 0; k < cnt; ++k) {
+            bins[k] = handle.EncodeValue(static_cast<double>(get_elem(cur + k)));
+          }
+        } else if (mask == nullptr) {
+          for (data_size_t k = 0; k < cnt; ++k) {
+            const T v = get_elem(cur + k);
+            bins[k] = (v < 0) ? nan_bin : handle.EncodeValue(static_cast<double>(v));
+          }
+        } else if (!neg_is_na) {
+          for (data_size_t k = 0; k < cnt; ++k) {
+            bins[k] = (mask[k] != 0) ? nan_bin : handle.EncodeValue(static_cast<double>(get_elem(cur + k)));
+          }
+        } else {
+          for (data_size_t k = 0; k < cnt; ++k) {
+            if (mask[k] != 0) {
+              bins[k] = nan_bin;
+            } else {
+              const T v = get_elem(cur + k);
+              bins[k] = (v < 0) ? nan_bin : handle.EncodeValue(static_cast<double>(v));
+            }
+          }
+        }
+      } else {
+        if (mask == nullptr) {
+          for (data_size_t k = 0; k < cnt; ++k) {
+            bins[k] = handle.EncodeValue(ConvertColumnVal<T, IsHalf, IsBool>(get_elem(cur + k), false));
+          }
+        } else {
+          for (data_size_t k = 0; k < cnt; ++k) {
+            bins[k] = (mask[k] != 0)
+                          ? nan_bin
+                          : handle.EncodeValue(ConvertColumnVal<T, IsHalf, IsBool>(get_elem(cur + k), false));
+          }
+        }
+      }
+
+      if (handle.raw_data != nullptr) {
+        float* raw = handle.raw_data + cur;
+        if (mask == nullptr) {
+          for (data_size_t k = 0; k < cnt; ++k) {
+            raw[k] = static_cast<float>(ConvertColumnVal<T, IsHalf, IsBool>(get_elem(cur + k), neg_is_na));
+          }
+        } else {
+          for (data_size_t k = 0; k < cnt; ++k) {
+            raw[k] = (mask[k] != 0)
+                         ? kNaNF
+                         : static_cast<float>(ConvertColumnVal<T, IsHalf, IsBool>(get_elem(cur + k), neg_is_na));
+          }
+        }
+      }
+      handle.target->PushBlock(tid, cur, cnt, bins);
+      cur += cnt;
+    }
+  };
+
+  if (contiguous) {
+    const T* ptr = static_cast<const T*>(col.data);
+    run([&](data_size_t row) -> T { return ptr[row]; });
+  } else {
+    const void* data = col.data;
+    const int64_t stride = col.stride;
+    run([&](data_size_t row) -> T { return LoadStridedElem<T>(data, stride, static_cast<int64_t>(row)); });
+  }
+}
+
 // Fast-path prediction config lookup: reuse a single default Config when parameter is empty/null
 // instead of constructing and parsing a full Config struct on every low-latency predict call.
 static inline const Config& GetPredictionConfig(const char* parameter, std::unique_ptr<Config>* owned) {
@@ -1907,6 +2395,148 @@ class Booster {
     *out_len = num_pred_in_one_row * static_cast<int64_t>(total_rows);
   }
 #endif  // LGB_R_BUILD
+
+  void PredictColumnArrays(int start_iteration, int num_iteration, int predict_type,
+                           int32_t nrow, const std::vector<ColumnArrayDesc>& cols,
+                           const Config& config, double* out_result, int64_t* out_len) const {
+    const int ncol = static_cast<int>(cols.size());
+    SHARED_LOCK(mutex_);
+    auto predictor = CreatePredictor(start_iteration, num_iteration, predict_type, ncol, config);
+    const int64_t num_pred_in_one_row = predictor.num_pred_one_row();
+    if (nrow <= 0) {
+      *out_len = 0;
+      return;
+    }
+    const int num_feature = predictor.num_feature();
+    const int copy_cols = std::min<int>(ncol, num_feature);
+    const bool need_sanitize = predictor.needs_zero_threshold_sanitize();
+
+    constexpr int64_t kSerialBatchWork = 8192;
+    const int max_threads = OMP_NUM_THREADS();
+    const int64_t work = static_cast<int64_t>(nrow) * std::max<int>(1, predictor.num_trees_in_range());
+    const int active_threads = (max_threads > 1 && work >= kSerialBatchWork) ? max_threads : 1;
+
+    // Preserve Predictor's sparse-map memory bound when shape checks are disabled and a very wide
+    // (>100K-feature) model receives a narrow table (<1% of features).
+    if (num_feature > 100000 && static_cast<size_t>(ncol) < static_cast<size_t>(0.01 * num_feature) &&
+        predict_type != C_API_PREDICT_CONTRIB) {
+      auto pred_fun = predictor.GetPredictFunction();
+      if (nrow <= 1 || active_threads <= 1) {
+        std::vector<std::pair<int, double>> one_row;
+        one_row.reserve(static_cast<size_t>(copy_cols));
+        for (int32_t r = 0; r < nrow; ++r) {
+          one_row.clear();
+          for (int j = 0; j < copy_cols; ++j) {
+            one_row.emplace_back(j, ReadColumnCell(cols[static_cast<size_t>(j)], r, need_sanitize));
+          }
+          pred_fun(one_row, out_result + static_cast<size_t>(r) * static_cast<size_t>(num_pred_in_one_row));
+        }
+      } else {
+        OMP_INIT_EX();
+        #pragma omp parallel num_threads(active_threads)
+        {
+          std::vector<std::pair<int, double>> one_row;
+          #pragma omp for schedule(static)
+          for (int32_t r = 0; r < nrow; ++r) {
+            OMP_LOOP_EX_BEGIN();
+            one_row.clear();
+            one_row.reserve(static_cast<size_t>(copy_cols));
+            for (int j = 0; j < copy_cols; ++j) {
+              one_row.emplace_back(j, ReadColumnCell(cols[static_cast<size_t>(j)], r, need_sanitize));
+            }
+            pred_fun(one_row, out_result + static_cast<size_t>(r) * static_cast<size_t>(num_pred_in_one_row));
+            OMP_LOOP_EX_END();
+          }
+        }
+        OMP_THROW_EX();
+      }
+      *out_len = num_pred_in_one_row * static_cast<int64_t>(nrow);
+      return;
+    }
+
+    constexpr int32_t kMaxColTileRows = 64;
+    const int tile_stride = PaddedStageRowStride(num_feature);
+    const size_t row_bytes = std::max<size_t>(1, static_cast<size_t>(tile_stride)) * sizeof(double);
+    int32_t tile_rows = std::max<int32_t>(
+        1, std::min<int32_t>(kMaxColTileRows, static_cast<int32_t>((256u * 1024u) / row_bytes)));
+    if (nrow < tile_rows) {
+      tile_rows = nrow;
+    }
+    if (active_threads > 1 && static_cast<int64_t>(nrow) < static_cast<int64_t>(tile_rows) * active_threads) {
+      tile_rows = std::max<int32_t>(
+          1, static_cast<int32_t>((static_cast<int64_t>(nrow) + active_threads - 1) / active_threads));
+    }
+    const int64_t num_tiles = (static_cast<int64_t>(nrow) + tile_rows - 1) / tile_rows;
+    const size_t tile_buf_elems = static_cast<size_t>(tile_rows) * static_cast<size_t>(tile_stride);
+    const bool use_dense_batch =
+        predict_type == C_API_PREDICT_LEAF_INDEX ||
+        ((predict_type == C_API_PREDICT_NORMAL || predict_type == C_API_PREDICT_RAW_SCORE) &&
+         !config.pred_early_stop);
+
+    constexpr size_t kStackStageDoubles = 2048;
+    const bool use_stack_stage = (tile_buf_elems <= kStackStageDoubles);
+
+    auto run_tile = [&](int64_t ti, double* stack_buf, std::vector<double>* heap_buf) {
+      double* buf = nullptr;
+      if (use_stack_stage) {
+        buf = stack_buf;
+      } else {
+        if (heap_buf->empty()) {
+          heap_buf->assign(tile_buf_elems, 0.0);
+        }
+        buf = heap_buf->data();
+      }
+      const int32_t row_start = static_cast<int32_t>(ti * tile_rows);
+      const int32_t count = std::min<int32_t>(tile_rows, nrow - row_start);
+      for (int j = 0; j < copy_cols; ++j) {
+        FillColumnTile(cols[static_cast<size_t>(j)], row_start, count, tile_stride, j, need_sanitize, buf);
+      }
+      if (use_dense_batch && count >= 4) {
+        const double* row_ptrs[kMaxColTileRows];
+        for (int32_t r = 0; r < count; ++r) {
+          row_ptrs[r] = buf + static_cast<size_t>(r) * static_cast<size_t>(tile_stride);
+        }
+        predictor.PredictDenseBatch(
+            row_ptrs, count,
+            out_result + static_cast<size_t>(row_start) * static_cast<size_t>(num_pred_in_one_row));
+      } else {
+        for (int32_t r = 0; r < count; ++r) {
+          predictor.PredictDenseRow(
+              buf + static_cast<size_t>(r) * static_cast<size_t>(tile_stride),
+              out_result + static_cast<size_t>(row_start + r) * static_cast<size_t>(num_pred_in_one_row));
+        }
+      }
+    };
+
+    if (num_tiles <= 1 || active_threads <= 1) {
+      double stack_buf[kStackStageDoubles];
+      if (use_stack_stage && copy_cols < num_feature) {
+        std::memset(stack_buf, 0, tile_buf_elems * sizeof(double));
+      }
+      std::vector<double> heap_buf;
+      for (int64_t ti = 0; ti < num_tiles; ++ti) {
+        run_tile(ti, stack_buf, &heap_buf);
+      }
+    } else {
+      OMP_INIT_EX();
+      #pragma omp parallel num_threads(active_threads)
+      {
+        double stack_buf[kStackStageDoubles];
+        if (use_stack_stage && copy_cols < num_feature) {
+          std::memset(stack_buf, 0, tile_buf_elems * sizeof(double));
+        }
+        std::vector<double> heap_buf;
+        #pragma omp for schedule(static)
+        for (int64_t ti = 0; ti < num_tiles; ++ti) {
+          OMP_LOOP_EX_BEGIN();
+          run_tile(ti, stack_buf, &heap_buf);
+          OMP_LOOP_EX_END();
+        }
+      }
+      OMP_THROW_EX();
+    }
+    *out_len = num_pred_in_one_row * static_cast<int64_t>(nrow);
+  }
 
   void PredictDenseBatchLocked(int start_iteration, int num_iteration, int predict_type,
                                const void* data, int data_type, int32_t nrow, int32_t ncol, int is_row_major,
@@ -5586,6 +6216,216 @@ int FLC_DatasetCreateFromArrowStream(ArrowArrayStream* stream,
 }
 #endif  // LGB_R_BUILD
 
+int FLC_DatasetCreateFromColumnArrays(int32_t nrow,
+                                      int32_t ncol,
+                                      const void* const* col_data,
+                                      const uint8_t* const* col_na_mask,
+                                      const int* col_dtypes,
+                                      const int64_t* col_strides,
+                                      const int* col_flags,
+                                      const char* parameters,
+                                      const DatasetHandle reference,
+                                      DatasetHandle* out) {
+  API_BEGIN();
+  auto param = Config::Str2Map(parameters);
+  Config config;
+  config.Set(param);
+  OMP_SET_NUM_THREADS(config.num_threads);
+#ifdef USE_CUDA
+  const CUDAContextWarmup cuda_warmup(config);
+#endif  // USE_CUDA
+  CheckNoMissingSentinel(config, "columnar");
+
+  const auto cols = Falcata::ValidateAndBuildColumnDescs(
+      nrow, ncol, col_data, col_na_mask, col_dtypes, col_strides, col_flags,
+      "FLC_DatasetCreateFromColumnArrays");
+
+  std::unique_ptr<Dataset> ret;
+  if (reference == nullptr) {
+    auto sample_indices = CreateSampleIndices(nrow, config);
+    const int sample_count = static_cast<int>(sample_indices.size());
+    std::vector<std::vector<double>> sample_values(static_cast<size_t>(ncol));
+    std::vector<std::vector<int>> sample_idx(static_cast<size_t>(ncol));
+
+    OMP_INIT_EX();
+    #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static)
+    for (int32_t j = 0; j < ncol; ++j) {
+      OMP_LOOP_EX_BEGIN();
+      sample_values[static_cast<size_t>(j)].reserve(sample_indices.size());
+      sample_idx[static_cast<size_t>(j)].reserve(sample_indices.size());
+      Falcata::SampleColumnArray(cols[static_cast<size_t>(j)], sample_indices,
+                                 &sample_values[static_cast<size_t>(j)],
+                                 &sample_idx[static_cast<size_t>(j)]);
+      OMP_LOOP_EX_END();
+    }
+    OMP_THROW_EX();
+
+    DatasetLoader loader(config, nullptr, 1, nullptr);
+    ret.reset(loader.ConstructFromSampleData(Vector2Ptr<double>(&sample_values).data(),
+                                             Vector2Ptr<int>(&sample_idx).data(),
+                                             ncol,
+                                             VectorSize<double>(sample_values).data(),
+                                             sample_count,
+                                             nrow,
+                                             nrow));
+  } else {
+    CheckReferenceColumns(reinterpret_cast<const Dataset*>(reference), ncol, "The columnar data");
+    ret.reset(new Dataset(nrow));
+    ret->CreateValid(reinterpret_cast<const Dataset*>(reference));
+    if (ret->has_raw()) {
+      ret->ResizeRaw(nrow);
+    }
+  }
+
+  std::vector<Dataset::ColumnPushHandle> col_handles(static_cast<size_t>(ncol));
+  std::vector<std::vector<uint32_t>> col_lut(static_cast<size_t>(ncol));
+  std::vector<uint32_t> col_nan_bin(static_cast<size_t>(ncol), Falcata::Bin::kSkipBin);
+  std::vector<int> active_cols;
+  active_cols.reserve(static_cast<size_t>(ncol));
+  const double kNaN = std::numeric_limits<double>::quiet_NaN();
+  for (int32_t j = 0; j < ncol; ++j) {
+    col_handles[static_cast<size_t>(j)] = ret->GetColumnPushHandle(j);
+    if (col_handles[static_cast<size_t>(j)].target != nullptr) {
+      active_cols.push_back(j);
+      col_nan_bin[static_cast<size_t>(j)] = col_handles[static_cast<size_t>(j)].EncodeValue(kNaN);
+    }
+  }
+
+  if (!active_cols.empty() && nrow > 0) {
+    // Precompute tiny 256-entry value->bin LUTs for 8-bit / bool columns (including int8 categoricals).
+    if (nrow >= 512) {
+      const int num_active = static_cast<int>(active_cols.size());
+      OMP_INIT_EX();
+      #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static) if (num_active >= 4)
+      for (int idx = 0; idx < num_active; ++idx) {
+        OMP_LOOP_EX_BEGIN();
+        const int j = active_cols[static_cast<size_t>(idx)];
+        const auto& col = cols[static_cast<size_t>(j)];
+        const auto& handle = col_handles[static_cast<size_t>(j)];
+        if (col.dtype == C_API_DTYPE_INT8) {
+          auto& lut = col_lut[static_cast<size_t>(j)];
+          lut.resize(256);
+          const uint32_t nan_bin = col_nan_bin[static_cast<size_t>(j)];
+          for (int v = 0; v < 256; ++v) {
+            const int8_t sv = static_cast<int8_t>(v - 128);
+            lut[static_cast<size_t>(v)] =
+                (col.neg_is_na && sv < 0) ? nan_bin : handle.EncodeValue(static_cast<double>(sv));
+          }
+        } else if (col.dtype == C_API_DTYPE_UINT8) {
+          auto& lut = col_lut[static_cast<size_t>(j)];
+          lut.resize(256);
+          for (int v = 0; v < 256; ++v) {
+            lut[static_cast<size_t>(v)] = handle.EncodeValue(static_cast<double>(v));
+          }
+        } else if (col.dtype == C_API_DTYPE_BOOL) {
+          auto& lut = col_lut[static_cast<size_t>(j)];
+          lut.resize(256);
+          const uint32_t bin0 = handle.EncodeValue(0.0);
+          const uint32_t bin1 = handle.EncodeValue(1.0);
+          lut[0] = bin0;
+          for (int v = 1; v < 256; ++v) {
+            lut[static_cast<size_t>(v)] = bin1;
+          }
+        }
+        OMP_LOOP_EX_END();
+      }
+      OMP_THROW_EX();
+    }
+
+    auto push_col_range = [&](int tid, int j, data_size_t r0, data_size_t r1) {
+      const auto& col = cols[static_cast<size_t>(j)];
+      const auto& handle = col_handles[static_cast<size_t>(j)];
+      const uint32_t* lut = col_lut[static_cast<size_t>(j)].empty() ? nullptr : col_lut[static_cast<size_t>(j)].data();
+      const uint32_t nan_bin = col_nan_bin[static_cast<size_t>(j)];
+      switch (col.dtype) {
+        case C_API_DTYPE_FLOAT64:
+          Falcata::PushColumnRangeTyped<double>(col, handle, lut, nan_bin, tid, r0, r1);
+          break;
+        case C_API_DTYPE_FLOAT32:
+          Falcata::PushColumnRangeTyped<float>(col, handle, lut, nan_bin, tid, r0, r1);
+          break;
+        case C_API_DTYPE_FLOAT16:
+          Falcata::PushColumnRangeTyped<uint16_t, true, false>(col, handle, lut, nan_bin, tid, r0, r1);
+          break;
+        case C_API_DTYPE_INT8:
+          Falcata::PushColumnRangeTyped<int8_t>(col, handle, lut, nan_bin, tid, r0, r1);
+          break;
+        case C_API_DTYPE_INT16:
+          Falcata::PushColumnRangeTyped<int16_t>(col, handle, lut, nan_bin, tid, r0, r1);
+          break;
+        case C_API_DTYPE_INT32:
+          Falcata::PushColumnRangeTyped<int32_t>(col, handle, lut, nan_bin, tid, r0, r1);
+          break;
+        case C_API_DTYPE_INT64:
+          Falcata::PushColumnRangeTyped<int64_t>(col, handle, lut, nan_bin, tid, r0, r1);
+          break;
+        case C_API_DTYPE_UINT8:
+          Falcata::PushColumnRangeTyped<uint8_t>(col, handle, lut, nan_bin, tid, r0, r1);
+          break;
+        case C_API_DTYPE_UINT16:
+          Falcata::PushColumnRangeTyped<uint16_t>(col, handle, lut, nan_bin, tid, r0, r1);
+          break;
+        case C_API_DTYPE_UINT32:
+          Falcata::PushColumnRangeTyped<uint32_t>(col, handle, lut, nan_bin, tid, r0, r1);
+          break;
+        case C_API_DTYPE_UINT64:
+          Falcata::PushColumnRangeTyped<uint64_t>(col, handle, lut, nan_bin, tid, r0, r1);
+          break;
+        case C_API_DTYPE_BOOL:
+          Falcata::PushColumnRangeTyped<uint8_t, false, true>(col, handle, lut, nan_bin, tid, r0, r1);
+          break;
+        default:
+          Log::Fatal("Unsupported column dtype %d", col.dtype);
+      }
+    };
+
+    const int num_threads = OMP_NUM_THREADS();
+    const int num_groups = ret->num_feature_groups();
+    if (nrow < static_cast<data_size_t>(num_threads) * 64 && num_groups >= num_threads) {
+      std::vector<std::vector<int>> group_cols(static_cast<size_t>(num_groups));
+      for (int j : active_cols) {
+        group_cols[static_cast<size_t>(col_handles[static_cast<size_t>(j)].group_id)].push_back(j);
+      }
+      OMP_INIT_EX();
+      #pragma omp parallel for num_threads(num_threads) schedule(dynamic)
+      for (int gid = 0; gid < num_groups; ++gid) {
+        OMP_LOOP_EX_BEGIN();
+        const int tid = omp_get_thread_num();
+        for (int j : group_cols[static_cast<size_t>(gid)]) {
+          push_col_range(tid, j, 0, nrow);
+        }
+        OMP_LOOP_EX_END();
+      }
+      OMP_THROW_EX();
+    } else {
+      constexpr int64_t kMaxTileRows = 4096;
+      const int64_t denom = static_cast<int64_t>(num_threads) * 4;
+      const int64_t tile_rows = std::min<int64_t>(
+          kMaxTileRows,
+          std::max<int64_t>(64, (static_cast<int64_t>(nrow) + denom - 1) / denom));
+      const int64_t num_tiles = (static_cast<int64_t>(nrow) + tile_rows - 1) / tile_rows;
+      OMP_INIT_EX();
+      #pragma omp parallel for num_threads(num_threads) schedule(static)
+      for (int64_t tile = 0; tile < num_tiles; ++tile) {
+        OMP_LOOP_EX_BEGIN();
+        const int tid = omp_get_thread_num();
+        const data_size_t r0 = static_cast<data_size_t>(tile * tile_rows);
+        const data_size_t r1 = static_cast<data_size_t>(
+            std::min<int64_t>(nrow, (tile + 1) * tile_rows));
+        for (int j : active_cols) {
+          push_col_range(tid, j, r0, r1);
+        }
+        OMP_LOOP_EX_END();
+      }
+      OMP_THROW_EX();
+    }
+  }
+
+  ret->FinishLoad();
+  *out = ret.release();
+  API_END();
+}
+
 int FLC_DatasetGetSubset(
   const DatasetHandle handle,
   const int32_t* used_row_indices,
@@ -6797,6 +7637,39 @@ int FLC_BoosterPredictForArrowStream(BoosterHandle handle,
   API_END();
 }
 #endif  // LGB_R_BUILD
+
+int FLC_BoosterPredictForColumnArrays(BoosterHandle handle,
+                                      int32_t nrow,
+                                      int32_t ncol,
+                                      const void* const* col_data,
+                                      const uint8_t* const* col_na_mask,
+                                      const int* col_dtypes,
+                                      const int64_t* col_strides,
+                                      const int* col_flags,
+                                      int predict_type,
+                                      int start_iteration,
+                                      int num_iteration,
+                                      const char* parameter,
+                                      int64_t* out_len,
+                                      double* out_result) {
+  API_BEGIN();
+  std::unique_ptr<Config> owned_config;
+  const Config& config = GetPredictionConfig(parameter, &owned_config);
+  OMP_SET_NUM_THREADS(config.num_threads);
+  const auto cols = Falcata::ValidateAndBuildColumnDescs(
+      nrow, ncol, col_data, col_na_mask, col_dtypes, col_strides, col_flags,
+      "FLC_BoosterPredictForColumnArrays");
+  Booster* ref_booster = reinterpret_cast<Booster*>(handle);
+  ref_booster->PredictColumnArrays(start_iteration,
+                                   num_iteration,
+                                   predict_type,
+                                   nrow,
+                                   cols,
+                                   config,
+                                   out_result,
+                                   out_len);
+  API_END();
+}
 
 int FLC_BoosterSaveModel(BoosterHandle handle,
                           int start_iteration,

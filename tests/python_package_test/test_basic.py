@@ -1754,3 +1754,333 @@ def test_booster_merge_rejects_incompatible_models(rng):
     narrower = train(X1, X1[:, 0])
     assert merge(narrower) == 0
     np.testing.assert_allclose(base.predict(X2), expected + narrower.predict(X1))
+
+
+def test_columnar_pandas_dataset_and_predict_bit_parity(rng):
+    pd = pytest.importorskip("pandas")
+    nrow = 700
+    f32 = rng.standard_normal(nrow).astype(np.float32)
+    f32[::17] = np.nan
+    f64 = rng.standard_normal(nrow).astype(np.float64)
+    f64[::23] = 1e-40
+    f16 = rng.uniform(-4.0, 4.0, size=nrow).astype(np.float16)
+    be_f32 = rng.standard_normal(nrow).astype(">f4")
+    cat_unord_codes = rng.integers(-1, 10, size=nrow, dtype=np.int8)
+    cat_ord_codes = rng.integers(-1, 5, size=nrow, dtype=np.int8)
+    cat_hi_codes = rng.integers(-1, 160, size=nrow, dtype=np.int16)
+
+    df = pd.DataFrame(
+        {
+            "f32": f32,
+            "f64": f64,
+            "f16": f16,
+            "be_f32": be_f32,
+            "i8": rng.integers(-50, 50, size=nrow, dtype=np.int8),
+            "i16": rng.integers(-500, 500, size=nrow, dtype=np.int16),
+            "i32": rng.integers(-50000, 50000, size=nrow, dtype=np.int32),
+            "i64": rng.integers(-1000000, 1000000, size=nrow, dtype=np.int64),
+            "u8": rng.integers(0, 200, size=nrow, dtype=np.uint8),
+            "u16": rng.integers(0, 4000, size=nrow, dtype=np.uint16),
+            "u32": rng.integers(0, 50000, size=nrow, dtype=np.uint32),
+            "u64": rng.integers(0, 50000, size=nrow, dtype=np.uint64),
+            "b": rng.integers(0, 2, size=nrow, dtype=np.bool_),
+            "cat_unord": pd.Categorical.from_codes(cat_unord_codes, [f"u{k}" for k in range(10)], ordered=False),
+            "cat_ord": pd.Categorical.from_codes(cat_ord_codes, [f"o{k}" for k in range(5)], ordered=True),
+            "cat_hi": pd.Categorical.from_codes(cat_hi_codes, [f"h{k}" for k in range(160)], ordered=False),
+            "ni64": pd.arrays.IntegerArray(rng.integers(-100, 100, size=nrow, dtype=np.int64), rng.random(nrow) < 0.1),
+            "nf32": pd.arrays.FloatingArray(rng.standard_normal(nrow).astype(np.float32), rng.random(nrow) < 0.1),
+            "nbool": pd.arrays.BooleanArray(rng.integers(0, 2, size=nrow, dtype=np.bool_), rng.random(nrow) < 0.1),
+            "sp_f32": pd.arrays.SparseArray(
+                np.where(rng.random(nrow) < 0.2, rng.standard_normal(nrow).astype(np.float32), 0.0)
+            ),
+        }
+    )
+    y = (np.nan_to_num(f32) + 0.5 * f64 + 0.05 * df["i8"].to_numpy()).astype(np.float32)
+
+    # Snapshot original categorical columns to confirm zero mutation
+    orig_unord = df["cat_unord"].copy()
+
+    # Build reference via explicit _data_from_pandas dense numpy array
+    ref_arr, ref_fnames, ref_cats, ref_pd_cats = lgb.basic._data_from_pandas(
+        data=df, feature_name="auto", categorical_feature="auto", pandas_categorical=None
+    )
+
+    for extra_params in (
+        {"objective": "regression"},
+        {"objective": "regression", "linear_tree": True},
+        {"objective": "regression", "zero_as_missing": True},
+        {"objective": "multiclass", "num_class": 3},
+    ):
+        params = {
+            "num_leaves": 15,
+            "min_data_in_leaf": 5,
+            "min_data_in_bin": 1,
+            "learning_rate": 0.1,
+            "num_threads": 2,
+            "verbosity": -1,
+            "seed": 42,
+            **extra_params,
+        }
+        y_use = (np.arange(nrow) % 3).astype(np.float32) if extra_params["objective"] == "multiclass" else y
+
+        ds_col = lgb.Dataset(df, label=y_use, params=params).construct()
+        ds_ref = lgb.Dataset(
+            ref_arr, label=y_use, feature_name=ref_fnames, categorical_feature=ref_cats, params=params
+        ).construct()
+        assert ds_col.pandas_categorical == ref_pd_cats
+        assert ds_col.get_feature_name() == ds_ref.get_feature_name()
+
+        bst_col = lgb.train(params, ds_col, num_boost_round=6)
+        bst_ref = lgb.train(params, ds_ref, num_boost_round=6)
+        bst_ref.pandas_categorical = ref_pd_cats
+        assert bst_col.model_to_string() == bst_ref.model_to_string()
+
+        # Predict on normal, strided, reversed, single-row, and remapped/unseen categorical DataFrames
+        df_remapped = df.iloc[:40].copy()
+        df_remapped["cat_unord"] = pd.Categorical(
+            ["u9", "unseen_cat"] * 20, categories=["unseen_cat", "u9", "u0"], ordered=False
+        )
+        for sub_df in (df, df.iloc[::2], df.iloc[::-1], df.iloc[:1], df.iloc[:3], df_remapped):
+            sub_arr = lgb.basic._data_from_pandas(
+                data=sub_df, feature_name=[], categorical_feature=[], pandas_categorical=ref_pd_cats
+            )[0]
+            np.testing.assert_array_equal(
+                bst_col.predict(sub_df, validate_features=True, num_threads=2),
+                bst_ref.predict(sub_arr, num_threads=2),
+            )
+            np.testing.assert_array_equal(
+                bst_col.predict(sub_df, raw_score=True, num_threads=2),
+                bst_ref.predict(sub_arr, raw_score=True, num_threads=2),
+            )
+            np.testing.assert_array_equal(
+                bst_col.predict(sub_df, pred_leaf=True, num_threads=2),
+                bst_ref.predict(sub_arr, pred_leaf=True, num_threads=2),
+            )
+            if len(sub_df) <= 50 and not extra_params.get("linear_tree"):
+                np.testing.assert_array_equal(
+                    bst_col.predict(sub_df, pred_contrib=True, num_threads=2),
+                    bst_ref.predict(sub_arr, pred_contrib=True, num_threads=2),
+                )
+
+    # Continued training with init_model on mixed-dtype DataFrame
+    cont_params = {"objective": "regression", "num_leaves": 15, "min_data_in_leaf": 5, "verbosity": -1, "seed": 7}
+    base_col = lgb.train(cont_params, lgb.Dataset(df, label=y), num_boost_round=3)
+    cont_col = lgb.train(cont_params, lgb.Dataset(df, label=y), num_boost_round=3, init_model=base_col)
+    base_ref = lgb.train(
+        cont_params,
+        lgb.Dataset(ref_arr, label=y, feature_name=ref_fnames, categorical_feature=ref_cats),
+        num_boost_round=3,
+    )
+    cont_ref = lgb.train(
+        cont_params,
+        lgb.Dataset(ref_arr, label=y, feature_name=ref_fnames, categorical_feature=ref_cats),
+        num_boost_round=3,
+        init_model=base_ref,
+    )
+    cont_ref.pandas_categorical = ref_pd_cats
+    assert cont_col.model_to_string() == cont_ref.model_to_string()
+
+    # Original DataFrame was not mutated
+    pd.testing.assert_series_equal(df["cat_unord"], orig_unord)
+
+
+def test_columnar_pandas_free_raw_data_subset_and_add_features(rng):
+    pd = pytest.importorskip("pandas")
+    df1 = pd.DataFrame(
+        {
+            "a": rng.standard_normal(100).astype(np.float32),
+            "c": pd.Categorical(rng.choice(["x", "y", "z"], size=100)),
+            "ni": pd.array(rng.integers(0, 10, size=100), dtype="Int64"),
+        }
+    )
+    df2 = pd.DataFrame({"b": rng.integers(0, 5, size=100, dtype=np.int32)})
+    y = rng.standard_normal(100).astype(np.float32)
+
+    ds1 = lgb.Dataset(df1, label=y, free_raw_data=False).construct()
+    assert isinstance(ds1.get_data(), pd.DataFrame)
+    pd.testing.assert_frame_equal(ds1.get_data(), df1)
+
+    sub = ds1.subset(list(range(0, 50, 2))).construct()
+    assert isinstance(sub.get_data(), pd.DataFrame)
+    assert len(sub.get_data()) == 25
+
+    ds2 = lgb.Dataset(df2, label=y, free_raw_data=False).construct()
+    ds1.add_features_from(ds2)
+    assert ds1.num_feature() == 4
+    assert isinstance(ds1.get_data(), pd.DataFrame)
+    assert ds1.get_data().shape == (100, 4)
+
+
+def test_columnar_pandas_error_parity(rng):
+    pd = pytest.importorskip("pandas")
+    df = pd.DataFrame(
+        {
+            "f32": rng.standard_normal(50).astype(np.float32),
+            "cat": pd.Categorical(rng.choice(["a", "b"], size=50)),
+        }
+    )
+    y = rng.standard_normal(50).astype(np.float32)
+    ds = lgb.Dataset(df, label=y).construct()
+    bst = lgb.train({"objective": "regression", "verbosity": -1}, ds, num_boost_round=2)
+
+    # Mismatched categorical count on validation Dataset and predict
+    df_nocat = pd.DataFrame({"f32": rng.standard_normal(20).astype(np.float32), "i32": np.arange(20, dtype=np.int32)})
+    with pytest.raises(ValueError, match="categorical_feature do not match"):
+        lgb.Dataset(df_nocat, label=y[:20], reference=ds).construct()
+    with pytest.raises(ValueError, match="categorical_feature do not match"):
+        bst.predict(df_nocat)
+
+    # Bad dtypes raise exact ValueError
+    for bad_col in (
+        ["s"] * 20,
+        pd.date_range("2020-01-01", periods=20),
+        pd.to_timedelta(np.arange(20), unit="s"),
+        np.arange(20) + 1j,
+    ):
+        df_bad = pd.DataFrame(
+            {
+                "f32": np.arange(20, dtype=np.float32),
+                "cat": pd.Categorical(["a", "b"] * 10),
+                "bad": bad_col,
+            }
+        )
+        with pytest.raises(ValueError, match="pandas dtypes must be int, float or bool"):
+            lgb.Dataset(df_bad, label=y[:20]).construct()
+        with pytest.raises(ValueError, match="pandas dtypes must be int, float or bool"):
+            bst.predict(df_bad)
+
+    # validate_features catches mismatched column names before columnar extraction
+    df_wrong_names = df.rename(columns={"f32": "wrong_name"})
+    with pytest.raises(lgb.basic.FalcataError, match="Expected 'f32' at position 0"):
+        bst.predict(df_wrong_names, validate_features=True)
+
+
+def test_columnar_pandas_dtype_aliases(rng):
+    pd = pytest.importorskip("pandas")
+    nrow = 200
+    # np.longlong ("q"), np.ulonglong ("Q"), np.intc, np.uintc can be distinct scalar classes
+    # from np.int64/np.uint64/np.int32/np.uint32 depending on platform and NumPy version.
+    df = pd.DataFrame(
+        {
+            "ll": rng.integers(-1000, 1000, size=nrow).astype(np.dtype("q")),
+            "ull": rng.integers(0, 1000, size=nrow).astype(np.dtype("Q")),
+            "ic": rng.integers(-500, 500, size=nrow).astype(np.intc),
+            "uic": rng.integers(0, 500, size=nrow).astype(np.uintc),
+            "f32": rng.standard_normal(nrow).astype(np.float32),
+            "cat": pd.Categorical(rng.choice(["a", "b", "c"], size=nrow)),
+        },
+        copy=False,
+    )
+    y = (0.01 * df["ll"].to_numpy() + 0.005 * df["ull"].to_numpy() + df["f32"].to_numpy()).astype(np.float32)
+
+    assert lgb.basic._should_use_pandas_columnar(df)
+    ref_arr, ref_fnames, ref_cats, ref_pd_cats = lgb.basic._data_from_pandas(
+        data=df, feature_name="auto", categorical_feature="auto", pandas_categorical=None
+    )
+    params = {
+        "objective": "regression",
+        "num_leaves": 11,
+        "min_data_in_leaf": 3,
+        "min_data_in_bin": 1,
+        "num_threads": 2,
+        "verbosity": -1,
+        "seed": 11,
+    }
+    bst_col = lgb.train(params, lgb.Dataset(df, label=y, params=params), num_boost_round=5)
+    bst_ref = lgb.train(
+        params,
+        lgb.Dataset(ref_arr, label=y, feature_name=ref_fnames, categorical_feature=ref_cats, params=params),
+        num_boost_round=5,
+    )
+    bst_ref.pandas_categorical = ref_pd_cats
+    assert bst_col.model_to_string() == bst_ref.model_to_string()
+    np.testing.assert_array_equal(bst_col.predict(df, num_threads=2), bst_ref.predict(ref_arr, num_threads=2))
+
+    # Also test a single-block np.longlong DataFrame (which takes the columnar path).
+    df_ll = pd.DataFrame({"ll": rng.integers(-1000, 1000, size=nrow).astype(np.longlong)}, copy=False)
+    assert lgb.basic._should_use_pandas_columnar(df_ll)
+    bst_ll = lgb.train(params, lgb.Dataset(df_ll, label=y, params=params), num_boost_round=3)
+    bst_ll_ref = lgb.train(
+        params,
+        lgb.Dataset(df_ll.to_numpy(dtype=np.float64), label=y, feature_name=["ll"], params=params),
+        num_boost_round=3,
+    )
+    bst_ll_ref.pandas_categorical = []
+    assert bst_ll.model_to_string() == bst_ll_ref.model_to_string()
+    np.testing.assert_array_equal(
+        bst_ll.predict(df_ll, num_threads=2),
+        bst_ll_ref.predict(df_ll.to_numpy(dtype=np.float64), num_threads=2),
+    )
+
+
+def test_columnar_pandas_unaligned_buffers(rng):
+    pd = pytest.importorskip("pandas")
+    nrow = 200
+    raw_f64 = bytearray(nrow * 8 + 1)
+    raw_f32 = bytearray(nrow * 4 + 1)
+    raw_i64 = bytearray(nrow * 8 + 1)
+    raw_u32 = bytearray(nrow * 4 + 1)
+
+    u_f64 = np.frombuffer(raw_f64, dtype=np.float64, count=nrow, offset=1)
+    u_f32 = np.frombuffer(raw_f32, dtype=np.float32, count=nrow, offset=1)
+    u_i64 = np.frombuffer(raw_i64, dtype=np.int64, count=nrow, offset=1)
+    u_u32 = np.frombuffer(raw_u32, dtype=np.uint32, count=nrow, offset=1)
+
+    u_f64[:] = rng.standard_normal(nrow)
+    u_f64[::19] = np.nan
+    u_f32[:] = rng.standard_normal(nrow).astype(np.float32)
+    u_i64[:] = rng.integers(-1000, 1000, size=nrow, dtype=np.int64)
+    u_u32[:] = rng.integers(0, 1000, size=nrow, dtype=np.uint32)
+
+    assert u_f64.ctypes.data % 8 != 0
+    assert u_f32.ctypes.data % 4 != 0
+    assert u_i64.ctypes.data % 8 != 0
+    assert u_u32.ctypes.data % 4 != 0
+
+    df_unaligned = pd.DataFrame(
+        {"f64": u_f64, "f32": u_f32, "i64": u_i64, "u32": u_u32},
+        copy=False,
+    )
+    assert lgb.basic._should_use_pandas_columnar(df_unaligned)
+    col_table = lgb.basic._columns_from_pandas(
+        data=df_unaligned, feature_name="auto", categorical_feature="auto", pandas_categorical=None
+    )[0]
+    assert int(col_table.data_ptrs[0]) % 8 != 0
+    assert int(col_table.data_ptrs[1]) % 4 != 0
+    assert int(col_table.data_ptrs[2]) % 8 != 0
+    assert int(col_table.data_ptrs[3]) % 4 != 0
+
+    y = (np.nan_to_num(u_f64) + u_f32 + 0.01 * u_i64).astype(np.float32)
+    ref_arr = lgb.basic._data_from_pandas(
+        data=df_unaligned, feature_name="auto", categorical_feature="auto", pandas_categorical=None
+    )[0]
+
+    params = {
+        "objective": "regression",
+        "num_leaves": 11,
+        "min_data_in_leaf": 3,
+        "min_data_in_bin": 1,
+        "num_threads": 2,
+        "verbosity": -1,
+        "seed": 13,
+    }
+    bst_col = lgb.train(params, lgb.Dataset(df_unaligned, label=y, params=params), num_boost_round=5)
+    bst_ref = lgb.train(
+        params,
+        lgb.Dataset(ref_arr, label=y, feature_name=["f64", "f32", "i64", "u32"], params=params),
+        num_boost_round=5,
+    )
+    bst_ref.pandas_categorical = []
+    assert bst_col.model_to_string() == bst_ref.model_to_string()
+    np.testing.assert_array_equal(
+        bst_col.predict(df_unaligned, num_threads=2),
+        bst_ref.predict(ref_arr, num_threads=2),
+    )
+    np.testing.assert_array_equal(
+        bst_col.predict(df_unaligned, pred_leaf=True, num_threads=2),
+        bst_ref.predict(ref_arr, pred_leaf=True, num_threads=2),
+    )
+    np.testing.assert_array_equal(
+        bst_col.predict(df_unaligned, pred_contrib=True, num_threads=2),
+        bst_ref.predict(ref_arr, pred_contrib=True, num_threads=2),
+    )
