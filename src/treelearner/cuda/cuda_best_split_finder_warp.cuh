@@ -360,6 +360,84 @@ __device__ __forceinline__ void WarpFindBest(
       return;
     }
   } else {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 800 || __CUDA_ARCH__ == 900 || __CUDA_ARCH__ == 1000)
+  // Full-rate (1/2) FP64 datacenter architectures (A100/H100/B100): direct FP64 gain evaluation eliminates the FP32
+  // pruning loop, 9 KB s_compact shared-memory survivor buffer, and associated register pressure (raising SM
+  // occupancy from 25% while producing bit-identical FP64 splits).
+  (void)prune_fp32;
+  (void)compact;
+  (void)prune_sure;
+  (void)s_compact;
+  (void)s_merge_thr;
+  uint32_t vmask = 0;
+#pragma unroll
+  for (int i = 0; i < PPL; ++i) {
+    const uint32_t t = position(i);
+    const bool candidate = (t != skip_t) &&
+      (REVERSE ? (t >= na && t <= task->num_bin - 2) : (t + 2 <= fnb + shift));
+    if (candidate) vmask |= (1u << i);
+  }
+  if constexpr (!STRIDED) {
+    // Exact dominance within a lane: an empty bin repeats the previous position's prefix and loses the tie.
+    const uint32_t cand_mask = vmask;
+#pragma unroll
+    for (int i = 1; i < PPL; ++i) {
+      if (((cand_mask >> (i - 1)) & 1u) && v[i] == v[i - 1]) vmask &= ~(1u << i);
+    }
+  }
+  if (max_delta_step <= 0.0) {
+    if constexpr (PPL >= 4) {
+#pragma unroll 1
+      for (int i = 0; i < PPL; ++i) {
+        if ((vmask >> i) & 1u) {
+          WarpFindCandidate<double> o;
+          if (prep(v[i] + excl, o)) {
+            const double current_gain =
+              SplitGainMath::LeafGain<false, false, false, double>(
+                  o.sl_g, o.sl_h + kEpsilon, 0.0, lambda_l2, 0.0, 0.0, o.lc, 0.0) +
+              SplitGainMath::LeafGain<false, false, false, double>(
+                  o.sr_g, o.sr_h + kEpsilon, 0.0, lambda_l2, 0.0, 0.0, o.rc, 0.0);
+            if (current_gain > min_gain_shift &&
+                (best_t == kNoThreshold || current_gain - min_gain_shift > best_gain)) {
+              best_gain = current_gain - min_gain_shift;
+              best_t = position(i);
+              best = o;
+            }
+          }
+        }
+      }
+    } else {
+#pragma unroll
+      for (int i = 0; i < PPL; ++i) {
+        if ((vmask >> i) & 1u) {
+          WarpFindCandidate<double> o;
+          if (prep(v[i] + excl, o)) {
+            const double current_gain =
+              SplitGainMath::LeafGain<false, false, false, double>(
+                  o.sl_g, o.sl_h + kEpsilon, 0.0, lambda_l2, 0.0, 0.0, o.lc, 0.0) +
+              SplitGainMath::LeafGain<false, false, false, double>(
+                  o.sr_g, o.sr_h + kEpsilon, 0.0, lambda_l2, 0.0, 0.0, o.rc, 0.0);
+            if (current_gain > min_gain_shift &&
+                (best_t == kNoThreshold || current_gain - min_gain_shift > best_gain)) {
+              best_gain = current_gain - min_gain_shift;
+              best_t = position(i);
+              best = o;
+            }
+          }
+        }
+      }
+    }
+  } else {
+#pragma unroll 1
+    for (int i = 0; i < PPL; ++i) {
+      if ((vmask >> i) & 1u) {
+        WarpFindCandidate<double> o;
+        if (prep(v[i] + excl, o)) consider(o, position(i));
+      }
+    }
+  }
+  local_best_t = best_t;
+#else
   // Pruning (both uncapped g^2/(h+eps+l2) and max_delta_step-capped
   // 2*M*|g| - M^2*(h+eps+l2) when |g| > M*(h+eps+l2)): an fp32 estimate widened
   // by 2e-4 relative plus 1e-30 absolute bounds each candidate. The piecewise
@@ -647,6 +725,7 @@ __device__ __forceinline__ void WarpFindBest(
     }
   }
   local_best_t = best_t;
+#endif
   // Cross-lane selection over the group's lanes (offsets G/2 .. 1). A 4-lane group's positions are one 8-position
   // lane of the reference scan: the exact first maximum of (gain, then lower position). A warp's lanes are the
   // reference's 8-position lanes, compared through OtherIsBetterWithTieBreak in the same pairing order. In integer
@@ -807,7 +886,11 @@ __device__ __forceinline__ void WarpFindBest(
 // GAIN_T: double (default) or float (cuda_precision=fp32 with warp_find_fp32: zero survivor compaction shared memory,
 // zero fp64 survivor rounds, zero fp64 divisions, direct fp32 gains/reduction/child outputs).
 template <bool WIDE, typename GAIN_T = double>
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 800 || __CUDA_ARCH__ == 900 || __CUDA_ARCH__ == 1000)
+__global__ void __launch_bounds__(128, WIDE ? 7 : 5) FindBestSplitsDiscretizedForLevelWarpKernel(
+#else
 __global__ void __launch_bounds__(128) FindBestSplitsDiscretizedForLevelWarpKernel(
+#endif
   const int8_t* is_feature_used_bytree,
   const int8_t* const* node_masks,
   const int num_tasks,
@@ -839,14 +922,20 @@ __global__ void __launch_bounds__(128) FindBestSplitsDiscretizedForLevelWarpKern
   constexpr bool kFP32 = std::is_same<GAIN_T, float>::value;
   using BitsT = std::conditional_t<kFP32, uint32_t, uint64_t>;
   // find_compact_survivors (fp64 wide units only): each warp's survivor list, at most 256 prefix values (8 bytes each at
-  // most) and their positions (one byte each). Unused in fp32 mode (no survivor compaction).
+  // most) and their positions (one byte each). Unused in fp32 mode and on 1/2-rate FP64 datacenter SMs (sm_80/90/100).
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 800 || __CUDA_ARCH__ == 900 || __CUDA_ARCH__ == 1000)
+  constexpr bool kNativeFP64 = true;
+#else
+  constexpr bool kNativeFP64 = false;
+#endif
+  constexpr bool kUseCompactSmem = WIDE && !kFP32 && !kNativeFP64;
   constexpr int kCompactBytesPerWarp = 256 * 8 + 256;
-  __shared__ __align__(16) unsigned char s_compact[(WIDE && !kFP32) ? (128 / 32) * kCompactBytesPerWarp : 16];
+  __shared__ __align__(16) unsigned char s_compact[kUseCompactSmem ? (128 / 32) * kCompactBytesPerWarp : 16];
   // find_split_small (wide units only): the block's four partial winners
   __shared__ BitsT s_merge_bits[WIDE ? 4 : 1];
   __shared__ uint32_t s_merge_t[WIDE ? 4 : 1];
   __shared__ float s_merge_thr[WIDE ? 4 : 1];
-  unsigned char* s_compact_warp = s_compact + ((WIDE && !kFP32) ? (threadIdx.x / 32u) * kCompactBytesPerWarp : 0u);
+  unsigned char* s_compact_warp = s_compact + (kUseCompactSmem ? (threadIdx.x / 32u) * kCompactBytesPerWarp : 0u);
   const int active_narrow = graph_params != nullptr ? graph_params->warp_num_narrow : num_narrow;
   const int active_wide = graph_params != nullptr ? graph_params->warp_num_wide : num_wide;
   const double active_ridge = graph_params != nullptr ? graph_params->hessian_ridge_quanta : hessian_ridge_quanta;
