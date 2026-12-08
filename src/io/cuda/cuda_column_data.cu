@@ -42,6 +42,9 @@ __global__ void CopySubrowKernel_ColumnData(
     for (int column_index = 0; column_index < num_column; ++column_index) {
       const uint8_t* in_column_data = in_cuda_data_by_column[column_index];
       uint8_t* out_column_data = out_cuda_data_by_column[column_index];
+      if (in_column_data == nullptr || out_column_data == nullptr) {
+        continue;
+      }
       const uint8_t bit_type = cuda_column_bit_type[column_index];
       if (bit_type == kNibbleColumnBitType) {
         // Two output rows share a byte, so let the even thread compose both
