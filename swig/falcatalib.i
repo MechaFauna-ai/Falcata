@@ -10,6 +10,7 @@
 %ignore FLC_BoosterGetFeatureNames;
 %ignore FLC_DatasetCreateFromColumnArrays;
 %ignore FLC_BoosterPredictForColumnArrays;
+%ignore FLC_ObliqueTransform;
 %{
 /* Includes the header in the wrapper code */
 #include "../include/Falcata/export.h"

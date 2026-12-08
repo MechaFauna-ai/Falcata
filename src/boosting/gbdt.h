@@ -508,6 +508,16 @@ class GBDT : public GBDTBase {
   *          input: every offset and length is validated before use. */
   bool LoadModelFromBinary(const char* buffer, size_t len) override;
 
+  /*! \brief Import an XGBoost JSON model directly into memory. */
+  bool LoadModelFromXGBoostJson(
+      const char* buffer, size_t len,
+      const std::vector<std::string>* feature_names) override;
+
+  /*! \brief Import a CatBoost JSON model directly into memory. */
+  bool LoadModelFromCatBoostJson(
+      const char* buffer, size_t len,
+      const std::vector<std::string>* feature_names) override;
+
   /*!
   * \brief Restore from a serialized buffer
   */

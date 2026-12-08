@@ -745,6 +745,7 @@ set(
     FLC_SOURCES
       src/boosting/boosting.cpp
       src/boosting/gbdt_model_binary.cpp
+      src/boosting/gbdt_model_import.cpp
       src/boosting/gbdt_model_text.cpp
       src/boosting/gbdt_prediction.cpp
       src/boosting/gbdt.cpp
@@ -1225,6 +1226,7 @@ if(BUILD_CPP_TEST)
       tests/cpp_tests/test_log.cpp
       tests/cpp_tests/test_main.cpp
       tests/cpp_tests/test_metric_score_transfer_scope.cpp
+      tests/cpp_tests/test_model_importers.cpp
       tests/cpp_tests/test_multi_val_sparse_bin.cpp
       tests/cpp_tests/test_multi_val_sparse_bin_index.cpp
       tests/cpp_tests/test_multiclass_early_stop.cpp
@@ -1232,6 +1234,7 @@ if(BUILD_CPP_TEST)
       tests/cpp_tests/test_nccl_row_split.cpp
       tests/cpp_tests/test_ndcg_reinitialization.cpp
       tests/cpp_tests/test_nonquant_hist_cost.cpp
+      tests/cpp_tests/test_oblique_transform.cpp
       tests/cpp_tests/test_partition_leaf_predictions.cpp
       tests/cpp_tests/test_predict_batch_leaf_index.cpp
       tests/cpp_tests/test_predict_colmajor_arrow_batch.cpp
@@ -1250,6 +1253,7 @@ if(BUILD_CPP_TEST)
       tests/cpp_tests/test_text_reader.cpp
       tests/cpp_tests/test_threshold_dictionary_bounds.cpp
       tests/cpp_tests/test_trees_to_dataframe.cpp
+      tests/cpp_tests/test_update_many_iters.cpp
       tests/cpp_tests/test_xentropy_lambda.cpp
       tests/cpp_tests/testutils.cpp
     )
@@ -1306,6 +1310,7 @@ if(BUILD_CPP_TEST)
         tests/cpp_tests/test_cuda_rank_xendcg_parity.cu
         tests/cpp_tests/test_cuda_binary_init_score.cpp
         tests/cpp_tests/test_cuda_row_data_partitions.cpp
+        tests/cpp_tests/test_cuda_compact_fill_from_cols.cpp
         tests/cpp_tests/test_cuda_interleave_grad_hess.cpp
         tests/cpp_tests/test_cuda_split_packed_read8_cost.cpp
         tests/cpp_tests/test_cuda_bagging_parity.cpp

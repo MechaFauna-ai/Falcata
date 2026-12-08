@@ -17,6 +17,7 @@
 #include <Falcata/tree.h>
 #include <Falcata/utils/byte_buffer.h>
 #include <Falcata/utils/common.h>
+#include <Falcata/utils/file_io.h>
 #include <Falcata/utils/log.h>
 #include <Falcata/utils/openmp_wrapper.h>
 #include <Falcata/utils/random.h>
@@ -30,6 +31,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <fstream>
 #include <functional>
 #include <limits>
 #include <memory>
@@ -52,6 +54,7 @@
 
 #include "application/predictor.hpp"
 #include "c_api_csc_row_iterator.hpp"
+#include "io/oblique_transform.hpp"
 #ifndef LGB_R_BUILD
 #include "arrow/array.hpp"
 #endif  // LGB_R_BUILD
@@ -2315,6 +2318,234 @@ class Booster {
     return boosting_->TrainOneIter(nullptr, nullptr);
   }
 
+  void TrainManyIters(int num_iters,
+                      bool stop_on_empty_tree,
+                      int* out_completed_iters,
+                      int* out_produced_empty_tree) {
+    int completed = 0;
+    bool produced_empty = false;
+    struct OutputGuard {
+      int* completed_out;
+      int* produced_empty_out;
+      const int& completed_ref;
+      const bool& produced_empty_ref;
+      ~OutputGuard() {
+        if (completed_out != nullptr) {
+          *completed_out = completed_ref;
+        }
+        if (produced_empty_out != nullptr) {
+          *produced_empty_out = produced_empty_ref ? 1 : 0;
+        }
+      }
+    } output_guard{out_completed_iters, out_produced_empty_tree, completed, produced_empty};
+
+    CHECK_GE(num_iters, 0);
+    if (num_iters > 0) {
+      UNIQUE_LOCK(mutex_)
+      InvalidateDevicePredictor();
+      RequireTrainData("train");
+      CheckTrainDataUnchanged();
+      RebuildObjectiveIfTrainFieldsChanged();
+      for (int i = 0; i < num_iters; ++i) {
+        produced_empty = boosting_->TrainOneIter(nullptr, nullptr);
+        ++completed;
+        if (stop_on_empty_tree && produced_empty) {
+          break;
+        }
+      }
+    }
+  }
+
+  void TrainManyItersWithEval(
+      int num_iters,
+      int init_iteration,
+      int start_step,
+      int total_iters,
+      int eval_freq,
+      int num_eval_datasets,
+      const int* eval_data_indices,
+      int stopping_rounds,
+      int min_iterations,
+      const int8_t* early_stop_active,
+      const int8_t* higher_better,
+      const double* min_delta,
+      int* es_has_best,
+      double* es_best_score,
+      int* es_best_iter,
+      int* es_evals_since_best,
+      double* es_best_score_rows,
+      int* out_completed_iters,
+      int* out_num_evals,
+      int* out_stop_reason,
+      int* out_winning_slot,
+      double* out_eval_results,
+      double* out_last_eval_results) {
+    int completed_iters = 0;
+    int num_evals = 0;
+    int stop_reason = 0;
+    int winning_slot = -1;
+    struct OutputGuard {
+      int* completed_out;
+      int* num_evals_out;
+      int* stop_reason_out;
+      int* winning_slot_out;
+      const int& completed_ref;
+      const int& num_evals_ref;
+      const int& stop_reason_ref;
+      const int& winning_slot_ref;
+      ~OutputGuard() {
+        if (completed_out != nullptr) {
+          *completed_out = completed_ref;
+        }
+        if (num_evals_out != nullptr) {
+          *num_evals_out = num_evals_ref;
+        }
+        if (stop_reason_out != nullptr) {
+          *stop_reason_out = stop_reason_ref;
+        }
+        if (winning_slot_out != nullptr) {
+          *winning_slot_out = winning_slot_ref;
+        }
+      }
+    } output_guard{
+        out_completed_iters, out_num_evals, out_stop_reason, out_winning_slot,
+        completed_iters, num_evals, stop_reason, winning_slot};
+
+    CHECK_GE(num_iters, 0);
+    CHECK_GE(start_step, 0);
+    CHECK_LE(num_iters, total_iters - start_step);
+    CHECK_GE(eval_freq, 1);
+    CHECK_GE(num_eval_datasets, 0);
+    CHECK_GE(min_iterations, 0);
+    if (num_eval_datasets > 0) {
+      CHECK_NOTNULL(eval_data_indices);
+    }
+
+    if (num_iters > 0) {
+      UNIQUE_LOCK(mutex_)
+      InvalidateDevicePredictor();
+      RequireTrainData("train");
+      CheckTrainDataUnchanged();
+      RebuildObjectiveIfTrainFieldsChanged();
+
+      const int num_datasets = 1 + static_cast<int>(valid_data_.size());
+      for (int d = 0; d < num_eval_datasets; ++d) {
+        CHECK_GE(eval_data_indices[d], 0);
+        CHECK_LT(eval_data_indices[d], num_datasets);
+      }
+
+      int num_metrics = 0;
+      for (const auto& metric : train_metric_) {
+        num_metrics += static_cast<int>(metric->GetName().size());
+      }
+      const int num_slots = num_eval_datasets * num_metrics;
+      const bool use_early_stopping = (stopping_rounds > 0 && num_slots > 0);
+      if (use_early_stopping) {
+        CHECK_NOTNULL(early_stop_active);
+        CHECK_NOTNULL(higher_better);
+        CHECK_NOTNULL(min_delta);
+        CHECK_NOTNULL(es_has_best);
+        CHECK_NOTNULL(es_best_score);
+        CHECK_NOTNULL(es_best_iter);
+        CHECK_NOTNULL(es_evals_since_best);
+        CHECK_NOTNULL(es_best_score_rows);
+      }
+
+      std::vector<double> cur_eval(static_cast<size_t>(num_slots));
+
+      for (int local_iter = 0; local_iter < num_iters; ++local_iter) {
+        const int step = start_step + local_iter;
+        const int global_iter = init_iteration + step;
+
+        boosting_->TrainOneIter(nullptr, nullptr);
+        ++completed_iters;
+
+        const bool is_final_iter = (step == total_iters - 1);
+        const bool is_eval_iter =
+            (num_slots > 0) &&
+            (eval_freq == 1 || ((step + 1) % eval_freq == 0) || is_final_iter);
+
+        if (!is_eval_iter) {
+          continue;
+        }
+
+        int slot_offset = 0;
+        for (int d = 0; d < num_eval_datasets; ++d) {
+          auto scores = boosting_->GetEvalAt(eval_data_indices[d]);
+          CHECK_EQ(static_cast<int>(scores.size()), num_metrics);
+          for (int m = 0; m < num_metrics; ++m) {
+            cur_eval[static_cast<size_t>(slot_offset + m)] = static_cast<double>(scores[m]);
+          }
+          slot_offset += num_metrics;
+        }
+
+        if (out_eval_results != nullptr) {
+          double* dst = out_eval_results + static_cast<size_t>(num_evals) * static_cast<size_t>(num_slots);
+          std::memcpy(dst, cur_eval.data(), static_cast<size_t>(num_slots) * sizeof(double));
+        }
+        if (out_last_eval_results != nullptr) {
+          std::memcpy(out_last_eval_results, cur_eval.data(), static_cast<size_t>(num_slots) * sizeof(double));
+        }
+        ++num_evals;
+
+        if (!use_early_stopping) {
+          continue;
+        }
+
+        if (global_iter + 1 < min_iterations) {
+          continue;
+        }
+
+        const bool first_time = (*es_has_best == 0);
+        bool triggered_stop = false;
+        for (int slot = 0; slot < num_slots; ++slot) {
+          const double metric_value = cur_eval[static_cast<size_t>(slot)];
+          bool improved = first_time;
+          if (!improved) {
+            if (higher_better[slot] != 0) {
+              improved = metric_value > es_best_score[slot] + min_delta[slot];
+            } else {
+              improved = metric_value < es_best_score[slot] - min_delta[slot];
+            }
+          }
+          if (improved) {
+            es_best_score[slot] = metric_value;
+            es_best_iter[slot] = global_iter;
+            std::memcpy(
+                es_best_score_rows + static_cast<size_t>(slot) * static_cast<size_t>(num_slots),
+                cur_eval.data(),
+                static_cast<size_t>(num_slots) * sizeof(double));
+            es_evals_since_best[slot] = 0;
+          } else {
+            ++es_evals_since_best[slot];
+          }
+
+          if (early_stop_active[slot] == 0) {
+            continue;
+          }
+          if (es_evals_since_best[slot] >= stopping_rounds) {
+            stop_reason = 1;
+            winning_slot = slot;
+            triggered_stop = true;
+            break;
+          }
+          if (is_final_iter) {
+            stop_reason = 2;
+            winning_slot = slot;
+            triggered_stop = true;
+            break;
+          }
+        }
+        if (first_time) {
+          *es_has_best = triggered_stop ? 2 : 1;
+        }
+        if (triggered_stop) {
+          break;
+        }
+      }
+    }
+  }
+
   void Refit(const int32_t* leaf_preds, int32_t nrow, int32_t ncol) {
     UNIQUE_LOCK(mutex_)
     InvalidateDevicePredictor();
@@ -3346,6 +3577,18 @@ class Booster {
   void LoadModelFromBinary(const char* buffer, size_t len) {
     InvalidateDevicePredictor();
     boosting_->LoadModelFromBinary(buffer, len);
+  }
+
+  void LoadModelFromXGBoostJson(const char* buffer, size_t len,
+                                const std::vector<std::string>* feature_names) {
+    InvalidateDevicePredictor();
+    boosting_->LoadModelFromXGBoostJson(buffer, len, feature_names);
+  }
+
+  void LoadModelFromCatBoostJson(const char* buffer, size_t len,
+                                 const std::vector<std::string>* feature_names) {
+    InvalidateDevicePredictor();
+    boosting_->LoadModelFromCatBoostJson(buffer, len, feature_names);
   }
 
   std::string DumpModel(int start_iteration, int num_iteration,
@@ -6975,6 +7218,74 @@ int FLC_BoosterUpdateOneIter(BoosterHandle handle, int* produced_empty_tree) {
   API_END();
 }
 
+int FLC_BoosterUpdateManyIters(BoosterHandle handle,
+                               int num_iters,
+                               int stop_on_empty_tree,
+                               int* out_completed_iters,
+                               int* out_produced_empty_tree) {
+  API_BEGIN();
+  Booster* ref_booster = reinterpret_cast<Booster*>(handle);
+  ref_booster->TrainManyIters(num_iters,
+                              stop_on_empty_tree != 0,
+                              out_completed_iters,
+                              out_produced_empty_tree);
+  API_END();
+}
+
+int FLC_BoosterUpdateManyItersWithEval(
+    BoosterHandle handle,
+    int num_iters,
+    int init_iteration,
+    int start_step,
+    int total_iters,
+    int eval_freq,
+    int num_eval_datasets,
+    const int* eval_data_indices,
+    int stopping_rounds,
+    int min_iterations,
+    const int8_t* early_stop_active,
+    const int8_t* higher_better,
+    const double* min_delta,
+    int* es_has_best,
+    double* es_best_score,
+    int* es_best_iter,
+    int* es_evals_since_best,
+    double* es_best_score_rows,
+    int* out_completed_iters,
+    int* out_num_evals,
+    int* out_stop_reason,
+    int* out_winning_slot,
+    double* out_eval_results,
+    double* out_last_eval_results) {
+  API_BEGIN();
+  Booster* ref_booster = reinterpret_cast<Booster*>(handle);
+  ref_booster->TrainManyItersWithEval(
+      num_iters,
+      init_iteration,
+      start_step,
+      total_iters,
+      eval_freq,
+      num_eval_datasets,
+      eval_data_indices,
+      stopping_rounds,
+      min_iterations,
+      early_stop_active,
+      higher_better,
+      min_delta,
+      es_has_best,
+      es_best_score,
+      es_best_iter,
+      es_evals_since_best,
+      es_best_score_rows,
+      out_completed_iters,
+      out_num_evals,
+      out_stop_reason,
+      out_winning_slot,
+      out_eval_results,
+      out_last_eval_results);
+  API_END();
+}
+
 int FLC_BoosterUpdateOneIterCustom(BoosterHandle handle,
                                     const float* grad,
                                     const float* hess,
@@ -7977,6 +8288,170 @@ int FLC_BoosterCreateFromBinary(const char* buf,
   API_END();
 }
 
+namespace {
+
+const std::vector<std::string>* BuildFeatureNameOverride(
+    const char** feature_names,
+    int num_feature_names,
+    std::vector<std::string>* storage) {
+  if (num_feature_names < 0) {
+    return nullptr;
+  }
+  storage->clear();
+  storage->reserve(static_cast<size_t>(num_feature_names));
+  if (num_feature_names > 0 && feature_names == nullptr) {
+    throw std::invalid_argument("feature_names cannot be null when num_feature_names > 0");
+  }
+  for (int i = 0; i < num_feature_names; ++i) {
+    if (feature_names[i] == nullptr) {
+      throw std::invalid_argument("feature names must be non-empty and contain no whitespace");
+    }
+    storage->emplace_back(feature_names[i]);
+  }
+  return storage;
+}
+
+struct OwnedByteBuffer {
+  std::unique_ptr<char[]> owned;
+  std::vector<char> fallback;
+  const char* data = nullptr;
+  size_t size = 0;
+};
+
+OwnedByteBuffer ReadModelJsonFile(const char* filename) {
+  if (filename == nullptr || filename[0] == '\0') {
+    throw std::invalid_argument("model filename cannot be empty");
+  }
+  auto reader = Falcata::VirtualFileReader::Make(filename);
+  if (!reader->Init()) {
+    throw std::runtime_error(std::string("Could not open model file ") + filename);
+  }
+  OwnedByteBuffer buf;
+  // Fast uninitialized single-buffer direct read when local file size is known.
+  {
+    std::ifstream probe(filename, std::ios::binary | std::ios::ate);
+    if (probe.good()) {
+      const auto pos = probe.tellg();
+      if (pos > 0) {
+        const size_t expected = static_cast<size_t>(pos);
+        buf.owned.reset(new char[expected]);
+        size_t total = 0;
+        while (total < expected) {
+          const size_t got = reader->Read(buf.owned.get() + total, expected - total);
+          if (got == 0) {
+            break;
+          }
+          total += got;
+        }
+        // Check if the file grew concurrently beyond `expected`.
+        char extra_probe[4096];
+        const size_t extra_got = (total == expected) ? reader->Read(extra_probe, sizeof(extra_probe)) : 0;
+        if (extra_got == 0) {
+          buf.data = buf.owned.get();
+          buf.size = total;
+          return buf;
+        }
+        buf.fallback.reserve(total + extra_got + 65536);
+        buf.fallback.insert(buf.fallback.end(), buf.owned.get(), buf.owned.get() + total);
+        buf.fallback.insert(buf.fallback.end(), extra_probe, extra_probe + extra_got);
+        buf.owned.reset();
+        std::vector<char> chunk(4 * 1024 * 1024);
+        size_t got = 0;
+        while ((got = reader->Read(chunk.data(), chunk.size())) > 0) {
+          buf.fallback.insert(buf.fallback.end(), chunk.data(), chunk.data() + got);
+        }
+        buf.data = buf.fallback.data();
+        buf.size = buf.fallback.size();
+        return buf;
+      }
+    }
+  }
+  std::vector<char> chunk(4 * 1024 * 1024);
+  size_t got = 0;
+  while ((got = reader->Read(chunk.data(), chunk.size())) > 0) {
+    buf.fallback.insert(buf.fallback.end(), chunk.data(), chunk.data() + got);
+  }
+  buf.data = buf.fallback.data();
+  buf.size = buf.fallback.size();
+  return buf;
+}
+
+}  // namespace
+
+int FLC_BoosterCreateFromXGBoostJson(const char* json_str,
+                                     int64_t json_len,
+                                     const char** feature_names,
+                                     int num_feature_names,
+                                     int* out_num_iterations,
+                                     BoosterHandle* out) {
+  API_BEGIN();
+  if (json_len < 0) {
+    throw std::invalid_argument("XGBoost JSON length cannot be negative");
+  }
+  std::vector<std::string> names_storage;
+  const std::vector<std::string>* names_ptr =
+      BuildFeatureNameOverride(feature_names, num_feature_names, &names_storage);
+  auto ret = std::unique_ptr<Booster>(new Booster(nullptr));
+  ret->LoadModelFromXGBoostJson(json_str, static_cast<size_t>(json_len), names_ptr);
+  *out_num_iterations = ret->GetBoosting()->GetCurrentIteration();
+  *out = ret.release();
+  API_END();
+}
+
+int FLC_BoosterCreateFromXGBoostFile(const char* filename,
+                                     const char** feature_names,
+                                     int num_feature_names,
+                                     int* out_num_iterations,
+                                     BoosterHandle* out) {
+  API_BEGIN();
+  std::vector<std::string> names_storage;
+  const std::vector<std::string>* names_ptr =
+      BuildFeatureNameOverride(feature_names, num_feature_names, &names_storage);
+  const OwnedByteBuffer content = ReadModelJsonFile(filename);
+  auto ret = std::unique_ptr<Booster>(new Booster(nullptr));
+  ret->LoadModelFromXGBoostJson(content.data, content.size, names_ptr);
+  *out_num_iterations = ret->GetBoosting()->GetCurrentIteration();
+  *out = ret.release();
+  API_END();
+}
+
+int FLC_BoosterCreateFromCatBoostJson(const char* json_str,
+                                      int64_t json_len,
+                                      const char** feature_names,
+                                      int num_feature_names,
+                                      int* out_num_iterations,
+                                      BoosterHandle* out) {
+  API_BEGIN();
+  if (json_len < 0) {
+    throw std::invalid_argument("CatBoost JSON length cannot be negative");
+  }
+  std::vector<std::string> names_storage;
+  const std::vector<std::string>* names_ptr =
+      BuildFeatureNameOverride(feature_names, num_feature_names, &names_storage);
+  auto ret = std::unique_ptr<Booster>(new Booster(nullptr));
+  ret->LoadModelFromCatBoostJson(json_str, static_cast<size_t>(json_len), names_ptr);
+  *out_num_iterations = ret->GetBoosting()->GetCurrentIteration();
+  *out = ret.release();
+  API_END();
+}
+
+int FLC_BoosterCreateFromCatBoostFile(const char* filename,
+                                      const char** feature_names,
+                                      int num_feature_names,
+                                      int* out_num_iterations,
+                                      BoosterHandle* out) {
+  API_BEGIN();
+  std::vector<std::string> names_storage;
+  const std::vector<std::string>* names_ptr =
+      BuildFeatureNameOverride(feature_names, num_feature_names, &names_storage);
+  const OwnedByteBuffer content = ReadModelJsonFile(filename);
+  auto ret = std::unique_ptr<Booster>(new Booster(nullptr));
+  ret->LoadModelFromCatBoostJson(content.data, content.size, names_ptr);
+  *out_num_iterations = ret->GetBoosting()->GetCurrentIteration();
+  *out = ret.release();
+  API_END();
+}
+
 int FLC_BoosterDumpModel(BoosterHandle handle,
                           int start_iteration,
                           int num_iteration,
@@ -8175,6 +8650,29 @@ int FLC_SetMaxThreads(int num_threads) {
 int FLC_GetMaxThreads(int* out) {
   API_BEGIN();
   *out = FLC_MAX_NUM_THREADS;
+  API_END();
+}
+
+int FLC_ObliqueTransform(const void* data,
+                         int data_type,
+                         int64_t nrow,
+                         int32_t ncol,
+                         int64_t row_stride,
+                         int64_t col_stride,
+                         int32_t num_proj,
+                         const int64_t* proj_offsets,
+                         const int32_t* proj_cols,
+                         const float* proj_weights,
+                         const float* center,
+                         const float* scale,
+                         int copy_orig,
+                         int out_dtype,
+                         void* out,
+                         int num_threads) {
+  API_BEGIN();
+  Falcata::ObliqueTransform(data, data_type, nrow, ncol, row_stride, col_stride, num_proj,
+                            proj_offsets, proj_cols, proj_weights, center, scale,
+                            copy_orig, out_dtype, out, num_threads);
   API_END();
 }
 

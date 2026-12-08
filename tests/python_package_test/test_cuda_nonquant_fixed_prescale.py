@@ -12,6 +12,7 @@ FALCATA_TEST_FORCE_NONQUANT_64K=1 fallback, and nonquant_hist_cost auto-selectio
 import hashlib
 import json
 import os
+import re
 import subprocess
 import sys
 
@@ -231,6 +232,90 @@ def test_nonquant_fixed_prescale_forced_64k_fallback_cuda(monkeypatch, capfd):
     assert on_md5 == off_md5 == ref_md5, (on_md5, off_md5, ref_md5)
     log = capfd.readouterr()
     assert "TEST ONLY: nonquant shared limit 65536 bytes, classic fallback=1" in log.out + log.err
+
+
+@_REQUIRES_CUDA
+def test_nonquant_fixed_simulated_64k_smem_cap_cuda():
+    # Simulating a 64 KiB opt-in SMEM GPU (e.g. T4 sm_75) in both CUDARowData and InitNonquantFixed must:
+    # (1) cap non-quantized partition bins so fixed-point stays active and bit-identical to uncapped >= 100 KiB GPUs;
+    # (2) skip the cap when neither nonquant_deterministic nor nonquant_hist_cost is enabled;
+    # (3) skip the cap when a single column exceeds the 64 KiB fit limit so it is not pushed into large_bin_partitions_.
+    code = """
+import hashlib, os, sys
+import numpy as np
+import falcata as lgb
+
+rng = np.random.RandomState(23)
+mode = sys.argv[1]
+if mode in ("multi_col", "multi_col_off"):
+    X = rng.randn(12000, 40).astype(np.float32)
+    y = (X[:, 0] * 2.0 - X[:, 1] + rng.randn(12000) * 0.1).astype(np.float32)
+    plan = (
+        "auto,nonquant_deterministic:on,nonquant_fixed_prescale:on"
+        if mode == "multi_col"
+        else "auto,nonquant_hist_cost:off,nonquant_deterministic:off"
+    )
+    params = {
+        "device_type": "cuda",
+        "objective": "regression",
+        "quant_mode": "none",
+        "cuda_plan": plan,
+        "num_leaves": 127,
+        "max_depth": 7,
+        "max_bin": 255,
+        "min_data_in_leaf": 5,
+        "verbose": 1,
+        "seed": 7,
+        "num_threads": 4,
+    }
+else:
+    X = rng.randn(20000, 2).astype(np.float32)
+    y = (X[:, 0] + rng.randn(20000) * 0.1).astype(np.float32)
+    params = {
+        "device_type": "cuda",
+        "objective": "regression",
+        "quant_mode": "none",
+        "cuda_plan": "auto,nonquant_hist_cost:on",
+        "num_leaves": 31,
+        "max_depth": 5,
+        "max_bin": 5000,
+        "min_data_in_bin": 1,
+        "min_data_in_leaf": 5,
+        "verbose": 1,
+        "seed": 7,
+        "num_threads": 4,
+    }
+ds = lgb.Dataset(X, label=y, params=params, free_raw_data=False)
+bst = lgb.train(params, ds, num_boost_round=8)
+print("MD5:" + hashlib.md5(bst.model_to_string().encode("utf-8")).hexdigest())
+"""
+    base_env = os.environ.copy()
+    base_env["FALCATA_DEBUG"] = "diag,dump"
+    sim_env = base_env.copy()
+    sim_env["FALCATA_TEST_SIMULATE_64K_SMEM"] = "1"
+
+    def _run(mode, env):
+        out = subprocess.check_output([sys.executable, "-c", code, mode], env=env, stderr=subprocess.STDOUT).decode()
+        md5 = [ln.split("MD5:", 1)[1].strip() for ln in out.splitlines() if ln.startswith("MD5:")][-1]
+        return md5, out
+
+    ref_md5, _ = _run("multi_col", base_env)
+    sim_md5, sim_out = _run("multi_col", sim_env)
+    assert sim_md5 == ref_md5, (sim_md5, ref_md5)
+    assert "shared_hist_size=12288(bins=6144)" not in sim_out, sim_out[-2000:]
+    assert "[hybrid-diag] nonquant_fixed_prescale: active" in sim_out, sim_out[-2000:]
+    assert "using the deterministic classic CUDA training loop" not in sim_out, sim_out[-2000:]
+    assert "large_parts=0" in sim_out, sim_out[-2000:]
+
+    _, off_out = _run("multi_col_off", sim_env)
+    assert "shared_hist_size=12288(bins=6144)" in off_out, off_out[-2000:]
+
+    _, lb_out = _run("large_col", sim_env)
+    assert "shared_hist_size=12288(bins=6144)" in lb_out, lb_out[-2000:]
+    m = re.search(r"max_part_bins=(\d+)", lb_out)
+    assert m is not None, lb_out[-2000:]
+    assert int(m.group(1)) > 4096, lb_out[-2000:]
+    assert "large_parts=0" in lb_out, lb_out[-2000:]
 
 
 @_REQUIRES_CUDA

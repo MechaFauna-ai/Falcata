@@ -4920,6 +4920,40 @@ class Booster:
             )
         self.params = params
 
+    @classmethod
+    def _from_handle(cls, handle: ctypes.c_void_p) -> "Booster":
+        """Wrap an already-created native BoosterHandle (used by native importers)."""
+        self = cls.__new__(cls)
+        self._handle = handle
+        self._fast_predict_cache = {}
+        self._fast_predict_lock = Lock()
+        self._network = False
+        self._network_state = None
+        self.__need_reload_eval_info = True
+        self.__num_dataset = 0
+        self._train_data_name = "training"
+        self.__set_objective_to_none = False
+        self.best_iteration = -1
+        self.best_score = {}
+        self.__inner_predict_buffer = []
+        self.__is_predicted_cur_iter = []
+        out_num_class = ctypes.c_int(0)
+        try:
+            _safe_call(
+                _LIB.FLC_BoosterGetNumClasses(
+                    handle,
+                    ctypes.byref(out_num_class),
+                )
+            )
+            self.__num_class = out_num_class.value
+            self.pandas_categorical = None
+            self.params = self._get_loaded_param()
+        except Exception:
+            self._handle = ctypes.c_void_p()
+            _LIB.FLC_BoosterFree(handle)
+            raise
+        return self
+
     def _clear_fast_predict_cache(self) -> None:
         cache = getattr(self, "_fast_predict_cache", None)
         if cache:
@@ -5804,6 +5838,167 @@ class Booster:
                 self.reset_parameter({"objective": "none"}).__set_objective_to_none = True
             grad, hess = fobj(self.__inner_predict(data_idx=0), self.train_set)
             return self.__boost(grad=grad, hess=hess)
+
+    def _sync_train_set_if_needed(self) -> None:
+        """Reset native training data if the attached Dataset's version changed."""
+        if self.train_set_version != self.train_set.version:
+            train_set = self.train_set
+            if not isinstance(train_set, Dataset):
+                raise TypeError(f"Training data should be Dataset instance, met {type(train_set).__name__}")
+            if train_set._predictor is not self.__init_predictor:
+                raise FalcataError("Replace training data failed, you should use same predictor for these data")
+            _safe_call(
+                _LIB.FLC_BoosterResetTrainingData(
+                    self._handle,
+                    train_set.construct()._handle,
+                )
+            )
+            self._clear_fast_predict_cache()
+            self.train_set = train_set
+            self.__inner_predict_buffer[0] = None
+            self.train_set_version = self.train_set.version
+
+    def _update_many(
+        self,
+        num_iters: int,
+        *,
+        stop_on_empty_tree: bool = False,
+    ) -> Tuple[int, bool]:
+        """Update Booster for multiple iterations inside C++ (built-in objective only)."""
+        if num_iters < 0:
+            raise ValueError(f"num_iters must be non-negative, got {num_iters}")
+        self._sync_train_set_if_needed()
+        if self.__set_objective_to_none:
+            raise FalcataError("Cannot update due to null objective function.")
+        completed_iters = ctypes.c_int(0)
+        produced_empty_tree = ctypes.c_int(0)
+        try:
+            _safe_call(
+                _LIB.FLC_BoosterUpdateManyIters(
+                    self._handle,
+                    ctypes.c_int(num_iters),
+                    ctypes.c_int(1 if stop_on_empty_tree else 0),
+                    ctypes.byref(completed_iters),
+                    ctypes.byref(produced_empty_tree),
+                )
+            )
+        finally:
+            if num_iters > 0:
+                self._clear_fast_predict_cache()
+                self.__is_predicted_cur_iter = [False for _ in range(self.__num_dataset)]
+        return completed_iters.value, produced_empty_tree.value == 1
+
+    def _get_eval_metadata(
+        self,
+        *,
+        include_train: bool,
+    ) -> Tuple[List[int], List[Tuple[str, str, bool]]]:
+        """Return C++ dataset indices and per-slot (dataset_name, metric_name, higher_better) metadata."""
+        self.__get_eval_info()
+        data_indices: List[int] = []
+        data_names: List[str] = []
+        if include_train:
+            data_indices.append(0)
+            data_names.append(self._train_data_name)
+        for i in range(1, self.__num_dataset):
+            data_indices.append(i)
+            data_names.append(self.name_valid_sets[i - 1])
+        slot_meta: List[Tuple[str, str, bool]] = [
+            (ds_name, self.__name_inner_eval[m], self.__higher_better_inner_eval[m])
+            for ds_name in data_names
+            for m in range(self.__num_inner_eval)
+        ]
+        return data_indices, slot_meta
+
+    def _update_many_with_eval(
+        self,
+        *,
+        num_iters: int,
+        init_iteration: int,
+        start_step: int,
+        total_iters: int,
+        eval_freq: int,
+        eval_data_indices: np.ndarray,
+        stopping_rounds: int,
+        min_iterations: int,
+        early_stop_active: Optional[np.ndarray],
+        higher_better: Optional[np.ndarray],
+        min_delta: Optional[np.ndarray],
+        es_has_best: Optional[ctypes.c_int],
+        es_best_score: Optional[np.ndarray],
+        es_best_iter: Optional[np.ndarray],
+        es_evals_since_best: Optional[np.ndarray],
+        es_best_score_rows: Optional[np.ndarray],
+        out_eval_results: Optional[np.ndarray],
+        out_last_eval_results: Optional[np.ndarray],
+    ) -> Tuple[int, int, int, int]:
+        """Run multiple boosting iterations with built-in evaluation and optional early stopping inside C++."""
+        self._sync_train_set_if_needed()
+        if self.__set_objective_to_none:
+            raise FalcataError("Cannot update due to null objective function.")
+        null_int_p = ctypes.POINTER(ctypes.c_int)()
+        null_int8_p = ctypes.POINTER(ctypes.c_int8)()
+        null_double_p = ctypes.POINTER(ctypes.c_double)()
+
+        eval_indices_ptr = (
+            eval_data_indices.ctypes.data_as(ctypes.POINTER(ctypes.c_int)) if len(eval_data_indices) > 0 else null_int_p
+        )
+        completed_iters = ctypes.c_int(0)
+        num_evals = ctypes.c_int(0)
+        stop_reason = ctypes.c_int(0)
+        winning_slot = ctypes.c_int(-1)
+        try:
+            _safe_call(
+                _LIB.FLC_BoosterUpdateManyItersWithEval(
+                    self._handle,
+                    ctypes.c_int(num_iters),
+                    ctypes.c_int(init_iteration),
+                    ctypes.c_int(start_step),
+                    ctypes.c_int(total_iters),
+                    ctypes.c_int(eval_freq),
+                    ctypes.c_int(len(eval_data_indices)),
+                    eval_indices_ptr,
+                    ctypes.c_int(stopping_rounds),
+                    ctypes.c_int(min_iterations),
+                    early_stop_active.ctypes.data_as(ctypes.POINTER(ctypes.c_int8))
+                    if early_stop_active is not None
+                    else null_int8_p,
+                    higher_better.ctypes.data_as(ctypes.POINTER(ctypes.c_int8))
+                    if higher_better is not None
+                    else null_int8_p,
+                    min_delta.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
+                    if min_delta is not None
+                    else null_double_p,
+                    ctypes.byref(es_has_best) if es_has_best is not None else null_int_p,
+                    es_best_score.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
+                    if es_best_score is not None
+                    else null_double_p,
+                    es_best_iter.ctypes.data_as(ctypes.POINTER(ctypes.c_int))
+                    if es_best_iter is not None
+                    else null_int_p,
+                    es_evals_since_best.ctypes.data_as(ctypes.POINTER(ctypes.c_int))
+                    if es_evals_since_best is not None
+                    else null_int_p,
+                    es_best_score_rows.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
+                    if es_best_score_rows is not None
+                    else null_double_p,
+                    ctypes.byref(completed_iters),
+                    ctypes.byref(num_evals),
+                    ctypes.byref(stop_reason),
+                    ctypes.byref(winning_slot),
+                    out_eval_results.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
+                    if out_eval_results is not None
+                    else null_double_p,
+                    out_last_eval_results.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
+                    if out_last_eval_results is not None
+                    else null_double_p,
+                )
+            )
+        finally:
+            if num_iters > 0:
+                self._clear_fast_predict_cache()
+                self.__is_predicted_cur_iter = [False for _ in range(self.__num_dataset)]
+        return completed_iters.value, num_evals.value, stop_reason.value, winning_slot.value
 
     def __boost(
         self,

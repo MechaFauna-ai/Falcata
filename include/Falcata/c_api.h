@@ -1028,6 +1028,81 @@ FALCATA_C_EXPORT int FLC_BoosterUpdateOneIter(BoosterHandle handle,
                                                 int* produced_empty_tree);
 
 /*!
+ * \brief Update the model for multiple iterations.
+ * \param handle Handle of booster
+ * \param num_iters Number of iterations to run (must be >= 0)
+ * \param stop_on_empty_tree If non-zero, stop immediately when an iteration produces an empty tree
+ *                           (i.e. ``FLC_BoosterUpdateOneIter`` would set ``produced_empty_tree`` to 1).
+ *                           If 0, run all ``num_iters`` iterations even when empty trees occur.
+ * \param[out] out_completed_iters Number of iterations actually executed (may be NULL; updated with partial progress on failure)
+ * \param[out] out_produced_empty_tree 1 if the last executed iteration produced an empty tree, 0 otherwise (may be NULL; updated on failure)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_BoosterUpdateManyIters(BoosterHandle handle,
+                                                int num_iters,
+                                                int stop_on_empty_tree,
+                                                int* out_completed_iters,
+                                                int* out_produced_empty_tree);
+
+/*!
+ * \brief Update the model for multiple iterations with optional built-in metric evaluation
+ *        and early stopping inside C++.
+ * \param handle Handle of booster
+ * \param num_iters Number of iterations to run in this call (must be >= 0)
+ * \param init_iteration Global 0-based starting iteration index of the training run (for ``min_iterations``)
+ * \param start_step 0-based step offset of this call within ``total_iters`` (must be >= 0)
+ * \param total_iters Total planned steps in the training run (must be >= ``start_step + num_iters``)
+ * \param eval_freq Evaluate every ``eval_freq`` steps and on ``total_iters - 1`` (must be >= 1)
+ * \param num_eval_datasets Number of dataset indices in ``eval_data_indices`` (must be >= 0)
+ * \param eval_data_indices Array of dataset indices to evaluate in order (0 = train, 1+ = valid_sets), length ``num_eval_datasets``
+ * \param stopping_rounds Early stopping patience in evaluations; <= 0 disables early stopping
+ * \param min_iterations Minimum 1-based iteration count before early stopping records or counts (must be >= 0)
+ * \param early_stop_active Per-slot flags (1 = active, 0 = ignored), length ``num_eval_datasets * num_metrics`` (may be NULL if ``stopping_rounds <= 0``)
+ * \param higher_better Per-slot flags (1 = higher is better, 0 = lower is better), length ``num_eval_datasets * num_metrics`` (may be NULL if ``stopping_rounds <= 0``)
+ * \param min_delta Per-slot minimum improvement delta, length ``num_eval_datasets * num_metrics`` (may be NULL if ``stopping_rounds <= 0``)
+ * \param[in,out] es_has_best 0 before first post-warmup evaluation, 1 after full slot update, 2 if stopped during first post-warmup slot update (may be NULL if ``stopping_rounds <= 0``)
+ * \param[in,out] es_best_score Per-slot best score, length ``num_slots`` (may be NULL if ``stopping_rounds <= 0``)
+ * \param[in,out] es_best_iter Per-slot best 0-based global iteration, length ``num_slots`` (may be NULL if ``stopping_rounds <= 0``)
+ * \param[in,out] es_evals_since_best Per-slot evaluations since best, length ``num_slots`` (may be NULL if ``stopping_rounds <= 0``)
+ * \param[in,out] es_best_score_rows Row-major ``num_slots x num_slots`` array storing the full eval vector at ``es_best_iter[slot]`` (may be NULL if ``stopping_rounds <= 0``)
+ * \param[out] out_completed_iters Number of iterations actually executed (may be NULL; updated with partial progress on failure)
+ * \param[out] out_num_evals Number of evaluations actually performed (may be NULL; updated with partial progress on failure)
+ * \param[out] out_stop_reason 0 = completed ``num_iters``, 1 = early stopped, 2 = final iteration check (may be NULL)
+ * \param[out] out_winning_slot Winning slot index when ``out_stop_reason`` is 1 or 2, else -1 (may be NULL)
+ * \param[out] out_eval_results Optional row-major buffer receiving every evaluation (may be NULL). When non-NULL,
+ *                              must have capacity for at least ``E * num_eval_datasets * num_metrics`` doubles,
+ *                              where ``E`` is the number of evaluation steps ``s`` in ``[start_step, start_step + num_iters)``
+ *                              satisfying ``eval_freq == 1 || (s + 1) % eval_freq == 0 || s == total_iters - 1``.
+ * \param[out] out_last_eval_results Optional buffer of size ``num_slots`` receiving the last evaluation performed (may be NULL)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_BoosterUpdateManyItersWithEval(
+    BoosterHandle handle,
+    int num_iters,
+    int init_iteration,
+    int start_step,
+    int total_iters,
+    int eval_freq,
+    int num_eval_datasets,
+    const int* eval_data_indices,
+    int stopping_rounds,
+    int min_iterations,
+    const int8_t* early_stop_active,
+    const int8_t* higher_better,
+    const double* min_delta,
+    int* es_has_best,
+    double* es_best_score,
+    int* es_best_iter,
+    int* es_evals_since_best,
+    double* es_best_score_rows,
+    int* out_completed_iters,
+    int* out_num_evals,
+    int* out_stop_reason,
+    int* out_winning_slot,
+    double* out_eval_results,
+    double* out_last_eval_results);
+
+/*!
  * \brief Refit the tree model using the new data (online learning).
  * \param handle Handle of booster
  * \param leaf_preds Pointer to predicted leaf indices
@@ -2133,6 +2208,70 @@ FALCATA_C_EXPORT int FLC_BoosterCreateFromBinary(const char* buf,
                                                  BoosterHandle* out);
 
 /*!
+ * \brief Import an XGBoost JSON model buffer directly into a Falcata booster.
+ * \param json_str UTF-8 JSON buffer (need not be NUL-terminated)
+ * \param json_len Length of ``json_str`` in bytes
+ * \param feature_names Optional feature name override array (ignored when ``num_feature_names < 0``)
+ * \param num_feature_names Number of entries in ``feature_names``, or ``< 0`` to use names from the JSON
+ * \param[out] out_num_iterations Number of iterations of this booster
+ * \param[out] out Handle of created booster
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_BoosterCreateFromXGBoostJson(const char* json_str,
+                                                      int64_t json_len,
+                                                      const char** feature_names,
+                                                      int num_feature_names,
+                                                      int* out_num_iterations,
+                                                      BoosterHandle* out);
+
+/*!
+ * \brief Import an XGBoost JSON model file directly into a Falcata booster.
+ * \param filename Path to the XGBoost ``.json`` model file
+ * \param feature_names Optional feature name override array (ignored when ``num_feature_names < 0``)
+ * \param num_feature_names Number of entries in ``feature_names``, or ``< 0`` to use names from the JSON
+ * \param[out] out_num_iterations Number of iterations of this booster
+ * \param[out] out Handle of created booster
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_BoosterCreateFromXGBoostFile(const char* filename,
+                                                      const char** feature_names,
+                                                      int num_feature_names,
+                                                      int* out_num_iterations,
+                                                      BoosterHandle* out);
+
+/*!
+ * \brief Import a CatBoost JSON model buffer directly into a Falcata booster.
+ * \param json_str UTF-8 JSON buffer (need not be NUL-terminated)
+ * \param json_len Length of ``json_str`` in bytes
+ * \param feature_names Optional feature name override array (ignored when ``num_feature_names < 0``)
+ * \param num_feature_names Number of entries in ``feature_names``, or ``< 0`` to use names from the JSON
+ * \param[out] out_num_iterations Number of iterations of this booster
+ * \param[out] out Handle of created booster
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_BoosterCreateFromCatBoostJson(const char* json_str,
+                                                       int64_t json_len,
+                                                       const char** feature_names,
+                                                       int num_feature_names,
+                                                       int* out_num_iterations,
+                                                       BoosterHandle* out);
+
+/*!
+ * \brief Import a CatBoost JSON model file directly into a Falcata booster.
+ * \param filename Path to the CatBoost ``.json`` model file
+ * \param feature_names Optional feature name override array (ignored when ``num_feature_names < 0``)
+ * \param num_feature_names Number of entries in ``feature_names``, or ``< 0`` to use names from the JSON
+ * \param[out] out_num_iterations Number of iterations of this booster
+ * \param[out] out Handle of created booster
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_BoosterCreateFromCatBoostFile(const char* filename,
+                                                       const char** feature_names,
+                                                       int num_feature_names,
+                                                       int* out_num_iterations,
+                                                       BoosterHandle* out);
+
+/*!
  * \brief Dump model to JSON.
  * \param handle Handle of booster
  * \param start_iteration Start index of the iteration that should be dumped
@@ -2331,6 +2470,52 @@ FALCATA_C_EXPORT int FLC_SetMaxThreads(int num_threads);
  * \return 0 when succeed, -1 when failure happens
  */
 FALCATA_C_EXPORT int FLC_GetMaxThreads(int* out);
+
+/*!
+ * \brief Compute sparse oblique linear projections of a dense matrix on CPU.
+ *
+ * For each row ``i`` and projection ``j`` with terms ``t`` in ``[proj_offsets[j], proj_offsets[j + 1])``:
+ * ``v = float32(data[i, col])``; if ``isnan(v)``, ``v = center[col]``;
+ * ``Z[i, j] = sum_t ((v - center[col]) / scale[col]) * proj_weights[t]`` (accumulated in float32, cast to ``out_dtype``).
+ * When ``copy_orig == 1``, writes ``[X, Z]`` into ``out`` of shape ``(nrow, ncol + num_proj)`` in a single fused pass;
+ * when ``copy_orig == 0``, writes ``Z`` into ``out`` of shape ``(nrow, num_proj)``.
+ *
+ * \param data Pointer to element ``(0, 0)`` of the input matrix
+ * \param data_type Input element type (``C_API_DTYPE_FLOAT32``, ``C_API_DTYPE_FLOAT64``, ``C_API_DTYPE_INT32``,
+ *                  ``C_API_DTYPE_INT64``, ``C_API_DTYPE_INT8``, ``C_API_DTYPE_INT16``, ``C_API_DTYPE_UINT8``,
+ *                  ``C_API_DTYPE_UINT16`` or ``C_API_DTYPE_FLOAT16``)
+ * \param nrow Number of rows (>= 0)
+ * \param ncol Number of original feature columns (>= 0)
+ * \param row_stride Stride between consecutive rows in elements (may be negative)
+ * \param col_stride Stride between consecutive columns in elements (may be negative)
+ * \param num_proj Number of oblique projections (>= 0)
+ * \param proj_offsets Monotonic offset array of length ``num_proj + 1`` with ``proj_offsets[0] == 0``
+ * \param proj_cols Flattened feature indices of length ``proj_offsets[num_proj]``, each in ``[0, ncol)``
+ * \param proj_weights Flattened float32 projection weights of length ``proj_offsets[num_proj]``
+ * \param center Per-feature float32 medians of length ``ncol``
+ * \param scale Per-feature float32 robust scales of length ``ncol``
+ * \param copy_orig 1 to write ``[X, Z]`` of width ``ncol + num_proj``, 0 to write only ``Z`` of width ``num_proj``
+ * \param out_dtype Output element type (``C_API_DTYPE_FLOAT32`` or ``C_API_DTYPE_FLOAT64``)
+ * \param[out] out Pre-allocated C-contiguous output buffer
+ * \param num_threads Maximum OpenMP threads to use (<= 0 uses ``OMP_NUM_THREADS()``)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_ObliqueTransform(const void* data,
+                                          int data_type,
+                                          int64_t nrow,
+                                          int32_t ncol,
+                                          int64_t row_stride,
+                                          int64_t col_stride,
+                                          int32_t num_proj,
+                                          const int64_t* proj_offsets,
+                                          const int32_t* proj_cols,
+                                          const float* proj_weights,
+                                          const float* center,
+                                          const float* scale,
+                                          int copy_orig,
+                                          int out_dtype,
+                                          void* out,
+                                          int num_threads);
 
 #if !defined(__cplusplus) && (!defined(__STDC__) || (__STDC_VERSION__ < 199901L))
 /*! \brief Inline specifier no-op in C using standards before C99. */
