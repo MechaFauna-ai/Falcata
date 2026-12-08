@@ -3,7 +3,9 @@
 persistable, and (b) actually help on a rotated decision boundary -- the
 workload class it exists for."""
 
+import copy
 import json
+import pickle
 
 import numpy as np
 import pytest
@@ -303,3 +305,183 @@ def test_dataframe_rejects_non_numeric_columns():
     frame = pd_DataFrame({"numeric": [1.0, 2.0], "text": ["one", "two"]})
     with pytest.raises(ValueError, match="numeric"):
         ObliquePool(num_projections=2).fit(frame)
+
+
+def _reference_numpy_transform(pool, matrix, dtype=None):
+    out_dtype = dtype or (matrix.dtype if matrix.dtype in (np.float32, np.float64) else np.float32)
+    Z = np.empty((matrix.shape[0], pool.num_projections), dtype=np.float32)
+    center = np.asarray(pool.center_, dtype=np.float32)
+    scale = np.asarray(pool.scale_, dtype=np.float32)
+    for j, (idx, w) in enumerate(zip(pool.feature_idx_, pool.weights_, strict=True)):
+        cols = np.asarray(matrix[:, idx], dtype=np.float32)
+        cols = np.where(np.isnan(cols), center[idx], cols)
+        cols = (cols - center[idx]) / scale[idx]
+        Z[:, j] = cols @ np.asarray(w, dtype=np.float32)
+    return np.concatenate([np.asarray(matrix, dtype=out_dtype), Z.astype(out_dtype)], axis=1)
+
+
+@pytest.mark.parametrize(
+    "in_dtype",
+    [
+        np.float16,
+        np.float32,
+        np.float64,
+        np.int8,
+        np.int16,
+        np.int32,
+        np.int64,
+        np.uint8,
+        np.uint16,
+        np.uint32,
+        np.uint64,
+        np.bool_,
+        np.dtype(">f4"),
+    ],
+)
+@pytest.mark.parametrize("layout", ["C", "F", "strided_cols", "reversed_rows", "reversed_both"])
+@pytest.mark.parametrize("out_dtype", [None, np.float32, np.float64])
+def test_native_cpu_transform_matches_reference_across_dtypes_and_layouts(in_dtype, layout, out_dtype):
+    rng = np.random.default_rng(19)
+    fitted = rng.normal(size=(23, 8)).astype(np.float32)
+    pool = ObliquePool(num_projections=17, density=3.0, seed=7).fit(fitted)
+
+    if in_dtype == np.bool_:
+        host = rng.integers(0, 2, size=(23, 8)).astype(np.bool_)
+    elif np.issubdtype(in_dtype, np.unsignedinteger):
+        host = rng.integers(0, 50, size=(23, 8)).astype(in_dtype)
+    elif np.issubdtype(in_dtype, np.signedinteger):
+        host = rng.integers(-25, 25, size=(23, 8)).astype(in_dtype)
+    else:
+        host = (fitted * 3.0).astype(in_dtype)
+        host[0, 2] = np.nan
+        host[1, pool.feature_idx_[0][0]] = np.inf
+        host[2, 1] = -np.inf
+        pool.weights_[0][0] = 0.0
+
+    if layout == "F":
+        mat = np.asfortranarray(host)
+    elif layout == "strided_cols":
+        mat = np.repeat(host, 2, axis=1)[:, ::2]
+    elif layout == "reversed_rows":
+        mat = host[::-1].copy()[::-1]
+    elif layout == "reversed_both":
+        mat = host[::-1, ::-1].copy()[::-1, ::-1]
+    else:
+        mat = host
+
+    with np.errstate(invalid="ignore"):
+        expected = _reference_numpy_transform(pool, mat, dtype=out_dtype)
+        actual = pool.transform(mat, dtype=out_dtype)
+
+    assert actual.dtype == expected.dtype
+    assert actual.shape == expected.shape
+    np.testing.assert_allclose(
+        actual[:, : mat.shape[1]], expected[:, : mat.shape[1]], rtol=0.0, atol=0.0, equal_nan=True
+    )
+    np.testing.assert_allclose(
+        actual[:, mat.shape[1] :], expected[:, mat.shape[1] :], rtol=2e-6, atol=2e-6, equal_nan=True
+    )
+
+
+def test_native_cpu_transform_empty_batch_and_direct_path():
+    rng = np.random.default_rng(5)
+    # p=64, K=4 -> total_terms < p exercises the direct (non-norm-block) C++ path
+    X = rng.normal(size=(500, 64)).astype(np.float32)
+    X[rng.random(X.shape) < 0.05] = np.nan
+    pool = ObliquePool(num_projections=4, density=2.0, seed=9).fit(X)
+
+    expected = _reference_numpy_transform(pool, X)
+    actual = pool.transform(X)
+    np.testing.assert_allclose(actual, expected, rtol=2e-6, atol=2e-6, equal_nan=True)
+
+    # Empty batch (0 rows)
+    empty_res = pool.transform(np.empty((0, 64), dtype=np.float64))
+    assert empty_res.shape == (0, 68)
+    assert empty_res.dtype == np.float64
+
+
+def test_native_cpu_transform_tracks_mutations_and_pickle_roundtrip():
+    rng = np.random.default_rng(31)
+    X = rng.normal(size=(32, 6)).astype(np.float32)
+    pool = ObliquePool(num_projections=8, density=3.0, seed=13).fit(X)
+    before = pool.transform(X)
+
+    # In-place mutation of weights and center must not return stale cached values
+    pool.weights_[0][0] += 1.5
+    pool.center_[0] -= 0.75
+    after = pool.transform(X)
+    expected_after = _reference_numpy_transform(pool, X)
+    np.testing.assert_allclose(after, expected_after, rtol=2e-6, atol=2e-6)
+    assert not np.allclose(before, after)
+
+    # Pickle roundtrip rebuilds packed metadata cleanly
+    restored = pickle.loads(pickle.dumps(pool))
+    np.testing.assert_array_equal(restored.transform(X), after)
+
+    # Invalid metadata mutations must raise ValueError
+    pool_bad_w = pickle.loads(pickle.dumps(pool))
+    pool_bad_w.weights_[0] = pool_bad_w.weights_[0][:-1]
+    with pytest.raises(ValueError, match="metadata"):
+        pool_bad_w.transform(X)
+
+    pool_bad_idx = pickle.loads(pickle.dumps(pool))
+    pool_bad_idx.feature_idx_[0][0] = 6
+    with pytest.raises(ValueError, match="metadata"):
+        pool_bad_idx.transform(X)
+
+    pool_bad_center = pickle.loads(pickle.dumps(pool))
+    pool_bad_center.center_ = pool_bad_center.center_[:-1]
+    with pytest.raises(ValueError, match="metadata"):
+        pool_bad_center.transform(X)
+
+
+def test_legacy_pickle_without_packed_cache_and_deepcopy():
+    rng = np.random.default_rng(47)
+    X = rng.normal(size=(24, 6)).astype(np.float32)
+    pool = ObliquePool(num_projections=8, density=3.0, seed=5).fit(X)
+    expected = pool.transform(X)
+
+    # Pickle state must omit internal _packed_* cache entries
+    state = pool.__getstate__()
+    assert not any(k.startswith("_packed_") for k in state)
+
+    # Simulate a pre-PR / 1.3.0 unpickled pool whose __dict__ lacks _packed_*
+    legacy_pool = ObliquePool.__new__(ObliquePool)
+    legacy_pool.__setstate__(copy.deepcopy(state))
+    np.testing.assert_array_equal(legacy_pool.transform(X), expected)
+
+    # Even if __setstate__ was bypassed entirely, _get_cpu_packed_metadata stays safe
+    raw_legacy = ObliquePool.__new__(ObliquePool)
+    raw_legacy.__dict__.update(copy.deepcopy(state))
+    np.testing.assert_array_equal(raw_legacy.transform(X), expected)
+
+    # copy.deepcopy produces an independent pool whose mutations don't leak back
+    cloned = copy.deepcopy(pool)
+    np.testing.assert_array_equal(cloned.transform(X), expected)
+    cloned.weights_[0][0] += 2.0
+    np.testing.assert_array_equal(pool.transform(X), expected)
+    assert not np.allclose(cloned.transform(X), expected)
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+def test_unaligned_c_contiguous_input_buffer(dtype):
+    rng = np.random.default_rng(53)
+    src = rng.normal(size=(25, 6)).astype(dtype)
+    src[2, 3] = np.nan
+    pool = ObliquePool(num_projections=10, density=3.0, seed=11).fit(src)
+    expected = _reference_numpy_transform(pool, src)
+
+    raw = bytearray(1 + src.nbytes)
+    raw[1:] = src.tobytes(order="C")
+    unaligned = np.frombuffer(raw, dtype=dtype, offset=1).reshape(src.shape)
+    assert unaligned.flags["C_CONTIGUOUS"]
+    assert not unaligned.flags["ALIGNED"]
+
+    actual = pool.transform(unaligned)
+    assert actual.dtype == expected.dtype
+    np.testing.assert_allclose(
+        actual[:, : src.shape[1]], expected[:, : src.shape[1]], rtol=0.0, atol=0.0, equal_nan=True
+    )
+    np.testing.assert_allclose(
+        actual[:, src.shape[1] :], expected[:, src.shape[1] :], rtol=2e-6, atol=2e-6, equal_nan=True
+    )

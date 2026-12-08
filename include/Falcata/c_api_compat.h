@@ -140,6 +140,7 @@ inline int LGBM_NetworkFree() { return FLC_NetworkFree(); }
 inline int LGBM_NetworkInitWithFunctions(int num_machines, int rank, void* reduce_scatter_ext_fun, void* allgather_ext_fun) { return FLC_NetworkInitWithFunctions(num_machines, rank, reduce_scatter_ext_fun, allgather_ext_fun); }
 inline int LGBM_SetMaxThreads(int num_threads) { return FLC_SetMaxThreads(num_threads); }
 inline int LGBM_GetMaxThreads(int* out) { return FLC_GetMaxThreads(out); }
+inline int LGBM_ObliqueTransform(const void* data, int data_type, int64_t nrow, int32_t ncol, int64_t row_stride, int64_t col_stride, int32_t num_proj, const int64_t* proj_offsets, const int32_t* proj_cols, const float* proj_weights, const float* center, const float* scale, int copy_orig, int out_dtype, void* out, int num_threads) { return FLC_ObliqueTransform(data, data_type, nrow, ncol, row_stride, col_stride, num_proj, proj_offsets, proj_cols, proj_weights, center, scale, copy_orig, out_dtype, out, num_threads); }
 inline void LGBM_SetLastError(const char* msg) { FLC_SetLastError(msg); }
 
 #endif  /* FALCATA_C_API_COMPAT_H_ */

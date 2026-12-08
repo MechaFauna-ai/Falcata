@@ -52,6 +52,7 @@
 
 #include "application/predictor.hpp"
 #include "c_api_csc_row_iterator.hpp"
+#include "io/oblique_transform.hpp"
 #ifndef LGB_R_BUILD
 #include "arrow/array.hpp"
 #endif  // LGB_R_BUILD
@@ -7304,6 +7305,29 @@ int FLC_SetMaxThreads(int num_threads) {
 int FLC_GetMaxThreads(int* out) {
   API_BEGIN();
   *out = FLC_MAX_NUM_THREADS;
+  API_END();
+}
+
+int FLC_ObliqueTransform(const void* data,
+                         int data_type,
+                         int64_t nrow,
+                         int32_t ncol,
+                         int64_t row_stride,
+                         int64_t col_stride,
+                         int32_t num_proj,
+                         const int64_t* proj_offsets,
+                         const int32_t* proj_cols,
+                         const float* proj_weights,
+                         const float* center,
+                         const float* scale,
+                         int copy_orig,
+                         int out_dtype,
+                         void* out,
+                         int num_threads) {
+  API_BEGIN();
+  Falcata::ObliqueTransform(data, data_type, nrow, ncol, row_stride, col_stride, num_proj,
+                            proj_offsets, proj_cols, proj_weights, center, scale,
+                            copy_orig, out_dtype, out, num_threads);
   API_END();
 }
 
