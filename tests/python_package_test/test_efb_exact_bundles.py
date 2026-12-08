@@ -123,3 +123,75 @@ def test_bundled_rows_follow_their_raw_values(case, device, tmp_path):
     assert _misplaced_rows(booster, x) == 0
     if case == "one_hot":
         assert _num_groups(dataset, tmp_path) < x.shape[1]  # the exclusive columns still share groups
+
+
+@pytest.mark.parametrize("device", _DEVICES)
+def test_out_of_sample_efb_collision_is_split_and_exact(device, tmp_path):
+    """Regression for #634: collisions outside bin_construct_sample_cnt must not misroute rows."""
+    rng = np.random.default_rng(0)
+    n = 250_000
+    level = rng.integers(0, 4, size=n)
+    x_clean = np.zeros((n, 6), dtype=np.float32)
+    x_clean[np.arange(n), level] = 1.0
+    x_clean[:, 4] = rng.standard_normal(n)
+    x_clean[:, 5] = rng.standard_normal(n)
+
+    # Plant 5 colliding rows (col 0 == 1 and col 1 == 1) that miss the 50k sample.
+    x = x_clean.copy()
+    cand = np.where(level == 0)[0]
+    x[cand[5:10], 1] = 1.0
+    y = (5.0 * x[:, 0] + 3.0 * x[:, 1] + x[:, 4] + 0.1 * rng.standard_normal(n)).astype(np.float32)
+    params = {
+        "objective": "regression",
+        "num_leaves": 15,
+        "min_data_in_leaf": 1,
+        "learning_rate": 0.3,
+        "device_type": device,
+        "enable_bundle": True,
+        "bin_construct_sample_cnt": 50_000,
+        "verbose": -1,
+        "seed": 1,
+    }
+    clean_ds = lgb.Dataset(x_clean, label=y, params=params, free_raw_data=False).construct()
+    dataset = lgb.Dataset(x, label=y, params=params, free_raw_data=False).construct()
+    # Clean one-hot block packs cols 0..3 into 1 group (+2 dense cols = 3 groups);
+    # the colliding dataset must eject col 1 into its own group (4 groups total).
+    assert _num_groups(clean_ds, tmp_path) == 3
+    assert _num_groups(dataset, tmp_path) == 4
+
+    # Validation set built from the post-ejection reference must construct and score cleanly.
+    valid_ds = lgb.Dataset(x[:2000], label=y[:2000], reference=dataset, params=params)
+    booster = lgb.train(params, dataset, num_boost_round=10, valid_sets=[valid_ds])
+    assert _misplaced_rows(booster, x) == 0
+
+    # Also verify linear_tree=True (raw_data_ remapping after feature ejection) on CPU.
+    if device == "cpu":
+        lt_params = {**params, "linear_tree": True, "num_leaves": 8, "min_data_in_leaf": 20}
+        lt_ds = lgb.Dataset(x, label=y, params=lt_params, free_raw_data=False).construct()
+        assert _num_groups(lt_ds, tmp_path) == 4
+        lt_bst = lgb.train(lt_params, lt_ds, num_boost_round=4)
+        preds = lt_bst.predict(x[:100])
+        assert np.all(np.isfinite(preds))
+
+
+@pytest.mark.parametrize("device", _DEVICES)
+def test_out_of_sample_true_one_hot_stays_bundled(device, tmp_path):
+    """Exclusive columns above bin_construct_sample_cnt remain bundled and exact."""
+    rng = np.random.default_rng(11)
+    n = 250_000
+    x, y = _one_hot_data(rng, n)
+    params = {
+        "objective": "regression",
+        "num_leaves": 8,
+        "min_data_in_leaf": 1,
+        "learning_rate": 0.3,
+        "device_type": device,
+        "enable_bundle": True,
+        "bin_construct_sample_cnt": 50_000,
+        "verbose": -1,
+        "seed": 1,
+    }
+    dataset = lgb.Dataset(x, label=y, params=params, free_raw_data=False)
+    booster = lgb.train(params, dataset, num_boost_round=8)
+    assert _misplaced_rows(booster, x) == 0
+    assert _num_groups(dataset, tmp_path) < x.shape[1]
