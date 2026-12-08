@@ -170,6 +170,21 @@ void CheckSelection(const std::vector<double>& gains, const std::vector<bool>& v
     // the learner's launch: the level's most splits (R1: at most budget / 2) and leaves pick the select's capacity
     // (register-batched up to 1024 leaves, shared up to 4096, global beyond); the level from the state
     LaunchDeviceLevelSelect(cfg, -1, std::max(1, std::min(leaves, budget / 2)), nullptr, leaves, cfg_device);
+  } else if (indirect && !final_depth) {
+    // Capture and replay the indirect wide select launch inside a CUDA graph (matching production capture).
+    cudaStream_t stream = nullptr;
+    cudaGraph_t graph = nullptr;
+    cudaGraphExec_t exec = nullptr;
+    ASSERT_EQ(cudaStreamCreate(&stream), cudaSuccess);
+    ASSERT_EQ(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal), cudaSuccess);
+    LaunchDeviceLevelSelect(cfg, level, leaves, stream, 0, cfg_device);
+    ASSERT_EQ(cudaStreamEndCapture(stream, &graph), cudaSuccess);
+    ASSERT_EQ(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0), cudaSuccess);
+    ASSERT_EQ(cudaGraphLaunch(exec, stream), cudaSuccess);
+    ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+    ASSERT_EQ(cudaGraphExecDestroy(exec), cudaSuccess);
+    ASSERT_EQ(cudaGraphDestroy(graph), cudaSuccess);
+    ASSERT_EQ(cudaStreamDestroy(stream), cudaSuccess);
   } else {
     LaunchDeviceLevelSelect(cfg, level, leaves, nullptr, 0, cfg_device);
   }
