@@ -1764,6 +1764,8 @@ class CUDAHistogramConstructor {
   CUDAVector<int> prefill_slot_src_stride_;
   CUDAVector<size_t> prefill_slot_dst_byte_;
   CUDAVector<int> prefill_slot_dst_stride_;
+  CUDAVector<const uint8_t*> prefill_slot_src_col_ptr_;
+  CUDAVector<uint8_t> prefill_slot_src_bit_type_;
   CUDAVector<size_t> prefill_col_src_nib_base_;
   CUDAVector<int> prefill_col_src_stride_nib_;
   CUDAVector<size_t> prefill_ws_dst_byte_;
@@ -1922,6 +1924,11 @@ class CUDAHistogramConstructor {
   CUDAVector<int> cuda_slot_src_stride_;
   CUDAVector<size_t> cuda_slot_dst_byte_;
   CUDAVector<int> cuda_slot_dst_stride_;
+  CUDAVector<const uint8_t*> cuda_slot_src_col_ptr_;
+  CUDAVector<uint8_t> cuda_slot_src_bit_type_;
+  /*! \brief resident original 8-bit/nibble column-major pointers from CUDAColumnData (empty when unavailable) */
+  std::vector<const uint8_t*> dense_8bit_col_ptrs_;
+  std::vector<uint8_t> dense_8bit_col_bit_types_;
   /*! \brief indices of feature whose histograms need to be fixed */
   CUDAVector<int> cuda_need_fix_histogram_features_;
   /*! \brief aligned number of bins of the features whose histograms need to be fixed */
@@ -1956,6 +1963,8 @@ class CUDAHistogramConstructor {
   // nonquant_hist_cost rule's choice (DecideNonquantHistograms)
   bool nonquant_ordered_ = false;
   int max_depth_ = -1;
+  /*! \brief resolves whether original 8-bit CUDAColumnData columns can serve the 8-bit compact fill */
+  void InitDense8BitColPtrs(const Dataset* train_data);
   /*! \brief resolves the non-quantized construct and storage layout after InitNonquantFixed */
   void DecideNonquantHistograms();
   // dynamic shared bytes of the fixed-point table (the widest partition's items x 8) and the kernels whose

@@ -199,6 +199,10 @@ class CUDAColumnData {
 
   uint8_t column_bit_type(const int column_index) const { return column_bit_type_[column_index]; }
 
+  uint8_t original_column_bit_type(const int column_index) const {
+    return original_column_bit_type_[column_index];
+  }
+
   // ===== Per-tree compact column view =====
   // Set a compact column buffer for sampled features. Updates data_by_column_[c]
   // pointers for sampled features to point into compact_buf at strided offsets;

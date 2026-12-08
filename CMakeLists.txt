@@ -1305,6 +1305,7 @@ if(BUILD_CPP_TEST)
         tests/cpp_tests/test_cuda_rank_xendcg_parity.cu
         tests/cpp_tests/test_cuda_binary_init_score.cpp
         tests/cpp_tests/test_cuda_row_data_partitions.cpp
+        tests/cpp_tests/test_cuda_compact_fill_from_cols.cpp
         tests/cpp_tests/test_cuda_interleave_grad_hess.cpp
         tests/cpp_tests/test_cuda_split_packed_read8_cost.cpp
         tests/cpp_tests/test_cuda_bagging_parity.cpp
