@@ -29,9 +29,7 @@ python3 -m venv "$ROOT/env-falcata"
 source "$ROOT/env-falcata/bin/activate"
 pip install -q --upgrade pip
 pip install -q -r "$HERE/requirements.txt"
-# BUILD_WITH_SHARED_NCCL avoids nvlink failures against the static NCCL on
-# arches it was not device-linked for (e.g. Blackwell)
-(cd "$REPO" && CMAKE_ARGS="-DCMAKE_CUDA_ARCHITECTURES=$ARCHS -DBUILD_WITH_SHARED_NCCL=ON" sh build-python.sh install --cuda)
+(cd "$REPO" && CMAKE_ARGS="-DCMAKE_CUDA_ARCHITECTURES=$ARCHS" sh build-python.sh install --cuda)
 git -C "$REPO" rev-parse HEAD > "$ROOT/results/falcata_sha.txt"
 python -c "import falcata as f; print('falcata OK', f.__version__)"
 deactivate

@@ -140,42 +140,42 @@ static inline void FillArrowBoolTile(const ArrowChunkedArray::StructChunk::Colum
   }
 }
 
-static inline void FillArrowColumnTile(enum ArrowType col_type,
+static inline void FillArrowColumnTile(ArrowType col_type,
                                        const ArrowChunkedArray::StructChunk::Column& col,
                                        int64_t local_start, int32_t count, int row_stride, int col_idx,
                                        double* tile_buf) {
   switch (col_type) {
-    case NANOARROW_TYPE_DOUBLE:
+    case ArrowType::DOUBLE:
       FillArrowNumericTile<double>(col, local_start, count, row_stride, col_idx, tile_buf);
       break;
-    case NANOARROW_TYPE_FLOAT:
+    case ArrowType::FLOAT:
       FillArrowNumericTile<float>(col, local_start, count, row_stride, col_idx, tile_buf);
       break;
-    case NANOARROW_TYPE_INT8:
+    case ArrowType::INT8:
       FillArrowNumericTile<int8_t>(col, local_start, count, row_stride, col_idx, tile_buf);
       break;
-    case NANOARROW_TYPE_INT16:
+    case ArrowType::INT16:
       FillArrowNumericTile<int16_t>(col, local_start, count, row_stride, col_idx, tile_buf);
       break;
-    case NANOARROW_TYPE_INT32:
+    case ArrowType::INT32:
       FillArrowNumericTile<int32_t>(col, local_start, count, row_stride, col_idx, tile_buf);
       break;
-    case NANOARROW_TYPE_INT64:
+    case ArrowType::INT64:
       FillArrowNumericTile<int64_t>(col, local_start, count, row_stride, col_idx, tile_buf);
       break;
-    case NANOARROW_TYPE_UINT8:
+    case ArrowType::UINT8:
       FillArrowNumericTile<uint8_t>(col, local_start, count, row_stride, col_idx, tile_buf);
       break;
-    case NANOARROW_TYPE_UINT16:
+    case ArrowType::UINT16:
       FillArrowNumericTile<uint16_t>(col, local_start, count, row_stride, col_idx, tile_buf);
       break;
-    case NANOARROW_TYPE_UINT32:
+    case ArrowType::UINT32:
       FillArrowNumericTile<uint32_t>(col, local_start, count, row_stride, col_idx, tile_buf);
       break;
-    case NANOARROW_TYPE_UINT64:
+    case ArrowType::UINT64:
       FillArrowNumericTile<uint64_t>(col, local_start, count, row_stride, col_idx, tile_buf);
       break;
-    case NANOARROW_TYPE_BOOL:
+    case ArrowType::BOOL:
       FillArrowBoolTile(col, local_start, count, row_stride, col_idx, tile_buf);
       break;
     default:
@@ -183,7 +183,7 @@ static inline void FillArrowColumnTile(enum ArrowType col_type,
   }
 }
 
-static inline double ReadArrowCell(enum ArrowType col_type,
+static inline double ReadArrowCell(ArrowType col_type,
                                    const ArrowChunkedArray::StructChunk::Column& col,
                                    int64_t local_row) {
   const int64_t idx = col.offset + local_row;
@@ -191,27 +191,27 @@ static inline double ReadArrowCell(enum ArrowType col_type,
     return std::numeric_limits<double>::quiet_NaN();
   }
   switch (col_type) {
-    case NANOARROW_TYPE_DOUBLE:
+    case ArrowType::DOUBLE:
       return static_cast<const double*>(col.data)[idx];
-    case NANOARROW_TYPE_FLOAT:
+    case ArrowType::FLOAT:
       return static_cast<double>(static_cast<const float*>(col.data)[idx]);
-    case NANOARROW_TYPE_INT8:
+    case ArrowType::INT8:
       return static_cast<double>(static_cast<const int8_t*>(col.data)[idx]);
-    case NANOARROW_TYPE_INT16:
+    case ArrowType::INT16:
       return static_cast<double>(static_cast<const int16_t*>(col.data)[idx]);
-    case NANOARROW_TYPE_INT32:
+    case ArrowType::INT32:
       return static_cast<double>(static_cast<const int32_t*>(col.data)[idx]);
-    case NANOARROW_TYPE_INT64:
+    case ArrowType::INT64:
       return static_cast<double>(static_cast<const int64_t*>(col.data)[idx]);
-    case NANOARROW_TYPE_UINT8:
+    case ArrowType::UINT8:
       return static_cast<double>(static_cast<const uint8_t*>(col.data)[idx]);
-    case NANOARROW_TYPE_UINT16:
+    case ArrowType::UINT16:
       return static_cast<double>(static_cast<const uint16_t*>(col.data)[idx]);
-    case NANOARROW_TYPE_UINT32:
+    case ArrowType::UINT32:
       return static_cast<double>(static_cast<const uint32_t*>(col.data)[idx]);
-    case NANOARROW_TYPE_UINT64:
+    case ArrowType::UINT64:
       return static_cast<double>(static_cast<const uint64_t*>(col.data)[idx]);
-    case NANOARROW_TYPE_BOOL:
+    case ArrowType::BOOL:
       return ArrowBitGet(static_cast<const uint8_t*>(col.data), idx) ? 1.0 : 0.0;
     default:
       Log::Fatal("Unsupported Arrow type: %s", ArrowTypeString(col_type));
@@ -1769,7 +1769,7 @@ class Booster {
 
 #ifndef LGB_R_BUILD
   void PredictArrow(int start_iteration, int num_iteration, int predict_type,
-                    int32_t total_rows, const std::vector<enum ArrowType>& col_types,
+                    int32_t total_rows, const std::vector<ArrowType>& col_types,
                     const std::vector<ArrowChunkedArray::StructChunk>& chunks,
                     const Config& config, double* out_result, int64_t* out_len) const {
     const int ncol = static_cast<int>(col_types.size());
@@ -1791,8 +1791,7 @@ class Booster {
       auto pred_fun = predictor.GetPredictFunction();
       for (const auto& sc : chunks) {
         const int64_t chunk_len = sc.length;
-        const int chunk_threads = static_cast<int>(std::min<int64_t>(n_threads, chunk_len));
-        if (chunk_len <= 1 || chunk_threads <= 1) {
+        if (chunk_len <= 1 || n_threads <= 1) {
           std::vector<std::pair<int, double>> one_row;
           one_row.reserve(static_cast<size_t>(copy_cols));
           for (int64_t r = 0; r < chunk_len; ++r) {
@@ -1806,7 +1805,7 @@ class Booster {
           }
         } else {
           OMP_INIT_EX();
-          #pragma omp parallel num_threads(chunk_threads)
+          #pragma omp parallel num_threads(n_threads)
           {
             std::vector<std::pair<int, double>> one_row;
             #pragma omp for schedule(static)
@@ -1886,15 +1885,14 @@ class Booster {
       }
     };
 
-    const int active_threads = static_cast<int>(std::min<int64_t>(n_threads, num_tasks));
-    if (num_tasks <= 1 || active_threads <= 1) {
+    if (num_tasks <= 1 || n_threads <= 1) {
       std::vector<double> tile_buf;
       for (int64_t ti = 0; ti < num_tasks; ++ti) {
         run_task(ti, &tile_buf);
       }
     } else {
       OMP_INIT_EX();
-      #pragma omp parallel num_threads(active_threads)
+      #pragma omp parallel num_threads(n_threads)
       {
         std::vector<double> tile_buf;
         #pragma omp for schedule(static)
@@ -1920,12 +1918,13 @@ class Booster {
       return;
     }
     const int num_feature = predictor.num_feature();
-    // Batches below kSerialBatchWork row x tree evaluations (tens of microseconds) run serially:
-    // waking the team costs more than it saves. Anything larger runs on the full team, never a
-    // smaller one: when a region asks libgomp for fewer threads than the previous one, the
-    // surplus pool threads exit and the next full-size region (e.g. a large batch) has to
-    // re-create them, so a per-call thread cap turns mixed batch sizes into thread churn.
-    constexpr int64_t kSerialBatchWork = 1024;
+    // Batches below kSerialBatchWork row x tree evaluations run serially: waking the
+    // OpenMP team costs more than it saves (~100-500 us on hybrid CPUs vs ~65-120 us serial
+    // for 32-64 rows x 100 trees). Anything larger runs on the full team, never a smaller
+    // one: when a region asks libgomp for fewer threads than the previous one, the surplus
+    // pool threads exit and the next full-size region (e.g. a large batch) has to re-create
+    // them, so a per-call thread cap turns mixed batch sizes into thread churn.
+    constexpr int64_t kSerialBatchWork = 8192;
     const int max_threads = OMP_NUM_THREADS();
     const int64_t work = static_cast<int64_t>(nrow) * std::max<int>(1, predictor.num_trees_in_range());
     const int active_threads = (max_threads > 1 && work >= kSerialBatchWork) ? max_threads : 1;
@@ -2843,7 +2842,10 @@ class Booster {
 // explicitly declare symbols from Falcata namespace
 using Falcata::AllgatherFunction;
 #ifndef LGB_R_BUILD
+using Falcata::ArrowBitGet;
 using Falcata::ArrowChunkedArray;
+using Falcata::ArrowType;
+using Falcata::ArrowTypeString;
 #endif  // LGB_R_BUILD
 using Falcata::Booster;
 using Falcata::Common::CheckElementsIntervalClosed;
@@ -4021,7 +4023,8 @@ int FLC_DatasetCreateFromMats(int32_t nmat,
                                              VectorSize<double>(sample_values).data(),
                                              sample_cnt,
                                              total_nrow,
-                                             total_nrow));
+                                             total_nrow,
+                                             /*optimistic_gpu_efb=*/true));
   } else {
     CheckReferenceColumns(reinterpret_cast<const Dataset*>(reference), ncol, "The matrix");
     ret.reset(new Dataset(total_nrow));
@@ -4075,10 +4078,20 @@ int FLC_DatasetCreateFromMats(int32_t nmat,
           }
         }
         binner->Finalize();
-        gpu_binned = !binner->verify();
+        const bool has_collision = binner->HasEFBCollision();
+        const bool verify = binner->verify();
+        gpu_binned = !verify && !has_collision;
+        if (has_collision) {
+          ret->MaterializeStagedEFBForHostPush(&binner->collided_groups(), !verify);
+        } else if (verify) {
+          ret->MaterializeStagedEFBForHostPush(nullptr, false);
+        }
         delete binner;
       }
     }
+  }
+  if (!gpu_binned) {
+    ret->MaterializeStagedEFBForHostPush(nullptr, false);
   }
 #endif  // USE_CUDA
   for (int j = 0; j < nmat && !gpu_binned; ++j) {
@@ -4356,7 +4369,8 @@ int FLC_DatasetCreateFromMatDevice(const void* data,
                                              VectorSize<double>(sample_values).data(),
                                              sample_cnt,
                                              nrow,
-                                             nrow));
+                                             nrow,
+                                             /*optimistic_gpu_efb=*/true));
   } else {
     CheckReferenceColumns(reinterpret_cast<const Dataset*>(reference), ncol, "The matrix");
     ret.reset(new Dataset(nrow));
@@ -5498,17 +5512,17 @@ void DatasetCreateFromArrowChunkedArray(ArrowChunkedArray& chunked_array,
         }
       };
       switch (field_views[j].type()) {
-        case NANOARROW_TYPE_INT8:    run_typed(int8_t{}); break;
-        case NANOARROW_TYPE_INT16:   run_typed(int16_t{}); break;
-        case NANOARROW_TYPE_INT32:   run_typed(int32_t{}); break;
-        case NANOARROW_TYPE_INT64:   run_typed(int64_t{}); break;
-        case NANOARROW_TYPE_UINT8:   run_typed(uint8_t{}); break;
-        case NANOARROW_TYPE_UINT16:  run_typed(uint16_t{}); break;
-        case NANOARROW_TYPE_UINT32:  run_typed(uint32_t{}); break;
-        case NANOARROW_TYPE_UINT64:  run_typed(uint64_t{}); break;
-        case NANOARROW_TYPE_FLOAT:   run_typed(float{}); break;
-        case NANOARROW_TYPE_DOUBLE:  run_typed(double{}); break;
-        case NANOARROW_TYPE_BOOL:    run_typed(bool{}); break;
+        case ArrowType::INT8:    run_typed(int8_t{}); break;
+        case ArrowType::INT16:   run_typed(int16_t{}); break;
+        case ArrowType::INT32:   run_typed(int32_t{}); break;
+        case ArrowType::INT64:   run_typed(int64_t{}); break;
+        case ArrowType::UINT8:   run_typed(uint8_t{}); break;
+        case ArrowType::UINT16:  run_typed(uint16_t{}); break;
+        case ArrowType::UINT32:  run_typed(uint32_t{}); break;
+        case ArrowType::UINT64:  run_typed(uint64_t{}); break;
+        case ArrowType::FLOAT:   run_typed(float{}); break;
+        case ArrowType::DOUBLE:  run_typed(double{}); break;
+        case ArrowType::BOOL:    run_typed(bool{}); break;
         default:
           Log::Fatal("Unsupported Arrow type: %s", ArrowTypeString(field_views[j].type()));
       }
@@ -6747,7 +6761,7 @@ void FLC_BoosterPredictForArrowChunkedArray(BoosterHandle handle,
 
   // Validate row count first, then extract validated column types and direct per-chunk descriptors.
   const int32_t total_rows = CheckedRowCount(chunked_array.get_length(), "FLC_BoosterPredictForArrow");
-  std::vector<enum ArrowType> col_types;
+  std::vector<ArrowType> col_types;
   std::vector<ArrowChunkedArray::StructChunk> chunks;
   chunked_array.ExtractStructChunks(&col_types, &chunks);
 

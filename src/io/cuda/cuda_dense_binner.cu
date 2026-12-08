@@ -191,6 +191,9 @@ __global__ void CUDADenseBinChunkKernel(const T* __restrict__ in,
             meta);
       }
       if (enc != kDeviceSkipBin) {
+        if (tables.group_collided != nullptr && vals[t] != 0) {
+          tables.group_collided[group] = 1u;
+        }
         vals[t] = enc;
       }
     }

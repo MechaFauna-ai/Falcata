@@ -19,6 +19,7 @@ namespace Falcata {
 
 class Bin;
 class Dataset;
+class FeatureGroup;
 
 // Fixed tile column widths for the 16-bit and float32 tile kernels
 // (128 bytes = 1 cache line per input row; shared with host grid.y check).
@@ -50,6 +51,7 @@ struct CUDADenseBinnerTables {
   const uint32_t* cat_bins = nullptr;   // float mode: flattened category->bin tables
   const CUDADenseBinnerColMeta* col_meta = nullptr;  // float mode
   const int* col_group = nullptr;       // tile mode: the group of each column, -1 if none
+  uint32_t* group_collided = nullptr;   // optional [num_groups]: set to 1 if any row has >=2 active sub-features in the group
 };
 
 // bins one chunk of a dense matrix into per-group packed column bins.
@@ -111,6 +113,13 @@ class CUDADenseBinnerCtx {
    *         and the host push path must run as well (FinishLoad compares). */
   bool verify() const { return verify_; }
 
+  /*! \brief True when device-side EFB verification detected an out-of-sample
+   *         collision in at least one optimistically verified bundle. */
+  bool HasEFBCollision() const { return has_efb_collision_; }
+
+  /*! \brief Per-group collision flags (nonzero = collided), populated in Finalize(). */
+  const std::vector<uint32_t>& collided_groups() const { return collided_groups_; }
+
   /*!
    * \brief End the session: log, and outside verify mode mark the bin
    *        storage as device-loaded. Call after the last BinChunk, before
@@ -148,11 +157,15 @@ class CUDADenseBinnerCtx {
   int64_t bytes_per_pair_total_ = 0;
   std::vector<uint8_t*> group_dst_;   // live bin storage or verify capture
   std::vector<Bin*> group_bins_;      // for SetLoadedFromRawData in Finalize
+  std::vector<FeatureGroup*> pending_efb_groups_;  // cleared in Finalize on 0 collisions
   // device tables
   int* d_group_col_ptr_ = nullptr;
   int* d_group_cols_ = nullptr;
   uint8_t* d_group_width_ = nullptr;
   int64_t* d_group_pair_off_ = nullptr;
+  uint32_t* d_group_collided_ = nullptr;
+  std::vector<uint32_t> collided_groups_;
+  bool has_efb_collision_ = false;
   uint32_t* d_lut_ = nullptr;
   int64_t* d_col_lut_off_ = nullptr;
   double* d_bounds_ = nullptr;

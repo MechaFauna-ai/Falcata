@@ -1,7 +1,11 @@
 # coding: utf-8
 """Compatibility library."""
 
-from typing import TYPE_CHECKING, Any, List
+import sys
+from functools import lru_cache
+from typing import TYPE_CHECKING, Any, List, Optional, Protocol, Tuple, Union
+
+import numpy as np
 
 """sklearn"""
 # scikit-learn is not imported here. falcata.compat used to import it at module level, so
@@ -68,8 +72,12 @@ def __getattr__(name: str) -> Any:
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
-# additional scikit-learn imports only for type hints
+# additional optional imports only for type hints
 if TYPE_CHECKING:
+    from typing import TypeGuard
+
+    import scipy.sparse
+
     # sklearn.utils.Tags can be imported unconditionally once
     # falcata's minimum scikit-learn version is 1.6 or higher
     try:
@@ -110,6 +118,196 @@ except ImportError:
             pass
 
     concat = None
+
+"""scipy.sparse (lazy)"""
+
+
+def _is_scipy_spmatrix(obj: Any) -> "TypeGuard[scipy.sparse.spmatrix]":
+    """Check whether ``obj`` is a ``scipy.sparse.spmatrix`` without importing ``scipy``."""
+    ss = sys.modules.get("scipy.sparse")
+    return ss is not None and isinstance(obj, ss.spmatrix)
+
+
+def _is_scipy_csr(obj: Any) -> "TypeGuard[scipy.sparse.csr_matrix]":
+    """Check whether ``obj`` is a ``scipy.sparse.csr_matrix`` without importing ``scipy``."""
+    ss = sys.modules.get("scipy.sparse")
+    return ss is not None and isinstance(obj, ss.csr_matrix)
+
+
+def _is_scipy_csc(obj: Any) -> "TypeGuard[scipy.sparse.csc_matrix]":
+    """Check whether ``obj`` is a ``scipy.sparse.csc_matrix`` without importing ``scipy``."""
+    ss = sys.modules.get("scipy.sparse")
+    return ss is not None and isinstance(obj, ss.csc_matrix)
+
+
+"""Arrow PyCapsule Interface"""
+
+
+class _ArrowCStreamLike(Protocol):
+    """Protocol for objects implementing the Arrow PyCapsule C Stream interface."""
+
+    def __len__(self) -> int: ...
+
+    def __arrow_c_stream__(self, requested_schema: Any = None) -> Any: ...
+
+
+class _ArrowCArrayLike(Protocol):
+    """Protocol for objects implementing the Arrow PyCapsule C Array interface."""
+
+    def __len__(self) -> int: ...
+
+    def __arrow_c_array__(self, requested_schema: Any = None) -> Any: ...
+
+
+_ArrowLike = Union[_ArrowCStreamLike, _ArrowCArrayLike]
+
+
+def _arrow_dataframe_shape(obj: Any) -> Optional[Tuple[int, int]]:
+    """Return ``(nrows, ncols)`` for a 2-D Arrow-compatible table/DataFrame, else ``None``."""
+    shape = getattr(obj, "shape", None)
+    if isinstance(shape, tuple) and len(shape) == 2:
+        return (int(shape[0]), int(shape[1]))
+    num_rows = getattr(obj, "num_rows", None)
+    num_columns = getattr(obj, "num_columns", None)
+    if isinstance(num_rows, int) and isinstance(num_columns, int):
+        return (num_rows, num_columns)
+    return None
+
+
+@lru_cache(maxsize=1)
+def _has_pyarrow_spec() -> bool:
+    import importlib.util  # noqa: PLC0415
+
+    return importlib.util.find_spec("pyarrow") is not None
+
+
+def _pyarrow_available() -> bool:
+    """Return whether ``pyarrow`` is importable without importing it."""
+    return "pyarrow" in sys.modules or _has_pyarrow_spec()
+
+
+def _is_arrow_dataframe(obj: Any) -> "TypeGuard[_ArrowCStreamLike]":
+    """Check whether ``obj`` is a 2-D Arrow-compatible table/DataFrame (excluding pandas)."""
+    if type(obj) is np.ndarray or isinstance(obj, (pd_DataFrame, pd_Series)):
+        return False
+    if hasattr(obj, "__arrow_c_stream__"):
+        return _arrow_dataframe_shape(obj) is not None
+    # Polars 1.0.x does not expose __arrow_c_stream__ on DataFrame, only to_arrow().
+    pl = sys.modules.get("polars")
+    return pl is not None and isinstance(obj, pl.DataFrame)
+
+
+def _is_arrow_series(obj: Any) -> "TypeGuard[_ArrowLike]":
+    """Check whether ``obj`` is a 1-D Arrow-compatible array/Series (excluding pandas)."""
+    if type(obj) is np.ndarray or isinstance(obj, (pd_DataFrame, pd_Series)):
+        return False
+    if hasattr(obj, "__arrow_c_stream__"):
+        return _arrow_dataframe_shape(obj) is None and not hasattr(obj, "schema")
+    if hasattr(obj, "__arrow_c_array__"):
+        return _arrow_dataframe_shape(obj) is None and not hasattr(obj, "schema") and _pyarrow_available()
+    # Polars 1.0.x does not expose __arrow_c_stream__ on Series, only to_arrow().
+    pl = sys.modules.get("polars")
+    return pl is not None and isinstance(obj, pl.Series)
+
+
+def _is_arrow_object(obj: Any) -> "TypeGuard[_ArrowLike]":
+    """Check whether ``obj`` is a 1-D or 2-D Arrow-compatible object (excluding pandas)."""
+    if type(obj) is np.ndarray or isinstance(obj, (pd_DataFrame, pd_Series)):
+        return False
+    if hasattr(obj, "__arrow_c_stream__"):
+        return True
+    if hasattr(obj, "__arrow_c_array__"):
+        return _pyarrow_available()
+    pl = sys.modules.get("polars")
+    return pl is not None and isinstance(obj, (pl.DataFrame, pl.Series))
+
+
+def _arrow_dataframe_column_names(obj: Any) -> Optional[List[str]]:
+    """Return column names for a 2-D Arrow-compatible table/DataFrame without consuming its stream."""
+    col_names = getattr(obj, "column_names", None)
+    if isinstance(col_names, list):
+        return list(col_names)
+    columns = getattr(obj, "columns", None)
+    if isinstance(columns, list) and (len(columns) == 0 or isinstance(columns[0], str)):
+        return list(columns)
+    schema = getattr(obj, "schema", None)
+    if schema is not None:
+        names = getattr(schema, "names", None)
+        if isinstance(names, list):
+            return list(names)
+        if callable(names):
+            return list(names())
+    return None
+
+
+def _export_arrow_c_stream(obj: Any) -> object:
+    """Export an Arrow-compatible object to an ``arrow_array_stream`` PyCapsule."""
+    arrow_c_stream = getattr(obj, "__arrow_c_stream__", None)
+    if arrow_c_stream is not None:
+        return arrow_c_stream()
+    # Polars 1.0.x exposes to_arrow() before __arrow_c_stream__ was added.
+    to_arrow = getattr(obj, "to_arrow", None)
+    if to_arrow is not None:
+        arrow_obj = to_arrow()
+        arrow_c_stream = getattr(arrow_obj, "__arrow_c_stream__", None)
+        if arrow_c_stream is not None:
+            return arrow_c_stream()
+        obj = arrow_obj
+    # 1-D Arrow arrays (e.g. pyarrow.Array or custom __arrow_c_array__ exporters)
+    # only expose __arrow_c_array__; wrap them in a single-chunk stream via pyarrow.
+    if hasattr(obj, "__arrow_c_array__"):
+        try:
+            import pyarrow as pa  # noqa: PLC0415
+        except ImportError as err:
+            raise TypeError(
+                f"Object of type {type(obj).__name__} only supports __arrow_c_array__ "
+                "(pyarrow is required to wrap it as an Arrow stream)."
+            ) from err
+        arr = obj if isinstance(obj, pa.Array) else pa.array(obj)
+        return pa.chunked_array([arr]).__arrow_c_stream__()
+    raise TypeError(f"Object of type {type(obj).__name__} does not support the Arrow C Stream interface.")
+
+
+def _arrow_series_all_ones(obj: Any) -> bool:
+    """Check whether every element in a 1-D Arrow-compatible series/array equals 1."""
+    try:
+        pl = sys.modules.get("polars")
+        if pl is not None and isinstance(obj, pl.Series):
+            return obj.null_count() == 0 and bool((obj == 1).all())
+        pa = sys.modules.get("pyarrow")
+        if pa is not None and isinstance(obj, (pa.ChunkedArray, pa.Array)):
+            if obj.null_count != 0:
+                return False
+            chunks = obj.chunks if isinstance(obj, pa.ChunkedArray) else (obj,)
+            return all(len(chunk) == 0 or bool(np.all(chunk.to_numpy(zero_copy_only=False) == 1)) for chunk in chunks)
+        arr = np.asarray(obj)
+        return arr.dtype != object and bool(np.all(arr == 1))
+    except Exception:
+        return False
+
+
+def _arrow_dataframe_take(obj: Any, indices: np.ndarray) -> Optional[Any]:
+    """Subset rows of a 2-D Arrow-compatible table/DataFrame by integer indices.
+
+    Returns ``None`` if the object cannot be subsetted.
+    """
+    take = getattr(obj, "take", None)
+    if callable(take):
+        return take(indices)
+    pl = sys.modules.get("polars")
+    if pl is not None and isinstance(obj, pl.DataFrame):
+        return obj[indices]
+    if hasattr(obj, "__getitem__"):
+        try:
+            return obj[indices]
+        except (TypeError, KeyError, IndexError):
+            pass
+    if hasattr(obj, "__arrow_c_stream__") and _pyarrow_available():
+        import pyarrow as pa  # noqa: PLC0415
+
+        return pa.table(obj).take(indices)
+    return None
+
 
 """cpu_count()"""
 

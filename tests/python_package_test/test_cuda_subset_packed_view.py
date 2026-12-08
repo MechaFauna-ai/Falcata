@@ -66,3 +66,56 @@ def test_orig_split_view_bit_identical_and_deferred_classic_fallback(max_bin):
     m_classic = flc.train({**base, "cuda_plan": "auto,orig_split_view:off,hybrid:off"}, ds, num_boost_round=10)
     np.testing.assert_array_equal(m_on.predict(X), m_off.predict(X))
     np.testing.assert_array_equal(m_on.predict(X), m_classic.predict(X))
+
+
+@pytest.mark.skipif(not BuildInfo.has_cuda, reason="requires CUDA")
+@pytest.mark.parametrize("hybrid", ["on", "off"])
+@pytest.mark.parametrize("feature_fraction", [1.0, 0.5])
+def test_subset_with_sparse_columns_when_per_column_alloc_skipped(hybrid, feature_fraction, monkeypatch):
+    """Regression for #630: a device-resident parent whose dense per-column alloc was
+    skipped (>8 GiB) still materializes sparse columns; subsets must copy those
+    sparse columns instead of publishing nullptr in SetCompactColumnView /
+    SetCompactPackedColumnView."""
+    monkeypatch.setenv("FALCATA_TEST_PER_COLUMN_MAX_BYTES", "1")
+    rng = np.random.default_rng(29)
+    n = 2000
+    X = np.zeros((n, 8), dtype=np.float32)
+    # Dense columns
+    X[:, :4] = rng.standard_normal((n, 4)).astype(np.float32)
+    # Sparse columns (~90% zero -> SparseBin on host, sparse-encoded column on CUDA)
+    for c in range(4, 8):
+        mask = rng.random(n) < 0.10
+        X[mask, c] = rng.standard_normal(int(mask.sum())).astype(np.float32)
+    y = (X[:, 0] + 2.5 * X[:, 4] - 1.8 * X[:, 5] + 0.1 * rng.standard_normal(n)).astype(np.float32)
+
+    params = {
+        "device_type": "cuda",
+        "objective": "regression",
+        "num_leaves": 15,
+        "max_bin": 63,
+        "feature_fraction": feature_fraction,
+        "enable_bundle": False,
+        "deterministic": True,
+        "seed": 3,
+        "verbose": -1,
+        "cuda_plan": f"auto,hybrid:{hybrid}",
+    }
+    ds = flc.Dataset(X, y, params=params, free_raw_data=False).construct()
+    # Put parent columns on device with init_skipped_per_column_alloc_=True
+    flc.train(params, ds, num_boost_round=1)
+
+    sub_idx = np.arange(0, n, 2, dtype=np.int32)
+    sub_ds = ds.subset(sub_idx).construct()
+    sub_bst = flc.train(params, sub_ds, num_boost_round=6)
+
+    pred_skipped = sub_bst.predict(X)
+    assert np.all(np.isfinite(pred_skipped))
+    assert np.corrcoef(pred_skipped, y)[0, 1] > 0.7
+
+    # Exact bit parity against training the same subset when per-column alloc is NOT skipped.
+    monkeypatch.delenv("FALCATA_TEST_PER_COLUMN_MAX_BYTES")
+    ds_normal = flc.Dataset(X, y, params=params, free_raw_data=False).construct()
+    flc.train(params, ds_normal, num_boost_round=1)
+    sub_normal = ds_normal.subset(sub_idx).construct()
+    pred_normal = flc.train(params, sub_normal, num_boost_round=6).predict(X)
+    np.testing.assert_array_equal(pred_skipped, pred_normal)

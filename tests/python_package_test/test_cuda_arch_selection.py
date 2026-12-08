@@ -16,8 +16,8 @@ pytestmark = pytest.mark.skipif(
     shutil.which("cmake") is None
     or shutil.which("ninja") is None
     or NVCC is None
-    or not (SOURCE_DIR / "external_libs" / "nanoarrow" / "CMakeLists.txt").exists(),
-    reason="needs cmake, ninja, nvcc and a source checkout with submodules",
+    or not (SOURCE_DIR / "CMakeLists.txt").exists(),
+    reason="needs cmake, ninja, nvcc and a source checkout",
 )
 
 

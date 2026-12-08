@@ -87,8 +87,7 @@ if(USE_CCACHE AND NOT MSVC)
       # hash without -g; a per-build-directory namespace keeps cached CUDA objects
       # byte-identical. C and C++ objects do not embed the build directory (and ccache
       # hashes cwd automatically under -g), so passing base_dir lets them share cache
-      # entries across build directories even when referencing generated build headers
-      # (e.g. nanoarrow_config.h).
+      # entries across build directories even when referencing generated build headers.
       foreach(lang C CXX CUDA)
         # CUDA is enabled after this point, so CMake has not yet applied its environment launcher.
         if(NOT DEFINED CMAKE_${lang}_COMPILER_LAUNCHER AND NOT DEFINED ENV{CMAKE_${lang}_COMPILER_LAUNCHER})
@@ -168,22 +167,9 @@ if(USE_SWIG)
 endif()
 
 if(BUILD_CPP_TEST AND MSVC)
-  # Use /MT flag to statically link the C runtime. Must be set before
-  # add_subdirectory(nanoarrow) so the bundled library uses the same runtime
-  # as the test executable; otherwise linking fails with unresolved __imp_*
-  # symbols (e.g. __imp_realloc).
+  # Use /MT flag to statically link the C runtime so all targets share the
+  # same runtime as the test executable.
   set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
-endif()
-
-# nanoarrow is only needed by the Arrow-based C API entry points, which are
-# disabled for the R package (the R API never calls them). Skipping the
-# subdirectory keeps the package tarball free of nanoarrow sources, which
-# would otherwise trigger CRAN warnings about diagnostic-suppressing pragmas.
-if(NOT __BUILD_FOR_R)
-  add_subdirectory("${PROJECT_SOURCE_DIR}/external_libs/nanoarrow" EXCLUDE_FROM_ALL)
-  if(NOT BUILD_STATIC_LIB)
-    set_target_properties(nanoarrow_static PROPERTIES POSITION_INDEPENDENT_CODE ON)
-  endif()
 endif()
 
 if(__BUILD_FOR_R)
@@ -904,7 +890,6 @@ endif()
 
 add_library(falcata_objs OBJECT ${FLC_SOURCES})
 if(NOT __BUILD_FOR_R)
-  target_link_libraries(falcata_objs PRIVATE nanoarrow_static)
   target_link_libraries(falcata_objs PUBLIC ZLIB::ZLIB)
 endif()
 
@@ -921,9 +906,6 @@ if(__BUILD_FOR_R)
 endif()
 
 add_library(falcata_capi_objs OBJECT ${API_SOURCES})
-if(NOT __BUILD_FOR_R)
-  target_link_libraries(falcata_capi_objs PRIVATE nanoarrow_static)
-endif()
 
 if(BUILD_STATIC_LIB)
   add_library(_falcata STATIC)
@@ -1273,7 +1255,7 @@ if(BUILD_CPP_TEST)
   endif()
   # the CLI Application (src/main.cpp only adds main()), for tests of CLI tasks
   add_executable(testfalcata ${CPP_TEST_SOURCES} src/application/application.cpp)
-  target_link_libraries(testfalcata PRIVATE falcata_objs falcata_capi_objs nanoarrow_static GTest::GTest)
+  target_link_libraries(testfalcata PRIVATE falcata_objs falcata_capi_objs GTest::GTest)
   falcata_enable_cxx_pch(
     testfalcata
     <algorithm>

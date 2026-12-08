@@ -13,13 +13,10 @@ COPY . /src/Falcata
 RUN apt-get update && \
     apt-get install -y --no-install-recommends \
         ca-certificates \
-        cmake \
         build-essential \
         gcc \
         g++ \
-        curl \
-        git \
-        libomp-dev && \
+        curl && \
     # python environment
     curl -sL https://github.com/conda-forge/miniforge/releases/latest/download/Miniforge3-Linux-x86_64.sh -o miniforge.sh && \
     /bin/bash miniforge.sh -f -b -p $CONDA_DIR && \

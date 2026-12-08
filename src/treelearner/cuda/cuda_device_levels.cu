@@ -306,44 +306,75 @@ void LaunchDeviceLevelReset(const CUDADeviceLevelConfig& config, const int num_l
   }
 }
 
+template <typename KernelFn>
+int ClampDeviceLevelThreads(KernelFn fn, const int requested) {
+  cudaFuncAttributes attr = {};
+  CUDASUCCESS_OR_FATAL(cudaFuncGetAttributes(&attr, fn));
+  CHECK_GE(attr.maxThreadsPerBlock, 32);
+  const int cap = attr.maxThreadsPerBlock & ~31;
+  return std::min(requested, cap);
+}
+
 void LaunchDeviceLevelSelect(const CUDADeviceLevelConfig& config, const int level, const int max_splits,
                              cudaStream_t stream, const int max_leaves, const CUDADeviceLevelConfig* cfg_device) {
   // the select holds MAX_SPLITS splits of 2 * MAX_SPLITS leaves: the register-batched block kDeviceLevelMaxPairs
   // (nonbinding levels only), the shared block kDeviceTreeSharedSplits, the global one config.select_capacity
   const int leaves = max_leaves > 0 ? max_leaves : 2 * max_splits;
-  // cuda_plan key pdl_level_chain: a programmatic dependent of the level sync launched just before on this stream
+  const int req_threads = DeviceLevelThreads(max_splits);
+  // cuda_plan key pdl_level_chain: a programmatic dependent of the level sync launched just before on this stream.
+  // Wide select kernels can compile to >64 registers depending on CUDA toolkit and SM architecture (e.g. 70-80 regs
+  // under CUDA 13.0 on sm_75/80/89/90/120, whereas CUDA 13.2 sm_120 builds fit 1024 threads), capping their maximum
+  // legal block size below 1024. Every loop in DeviceLevelSelectBlock strides by blockDim.x and its scan accepts any
+  // multiple of 32 threads, so clamping against cudaFuncAttributes::maxThreadsPerBlock avoids
+  // cudaErrorLaunchOutOfResources without altering builds where 1024 threads fit.
   if (cfg_device != nullptr) {
     if (leaves > 2 * kDeviceTreeSharedSplits) {
-      // The indirect global select compiles to 72 registers (the by-value one to 64), which caps its block at 896
-      // threads: a 1024-thread launch fails with "too many resources requested for launch". Its loops stride by
-      // blockDim.x and its scan takes any whole number of warps, so a smaller block gives the same result, entry for
-      // entry.
-      LaunchLevelChainKernel(PdlLevelChainEnabled(), DeviceLevelSelectIndirectKernel<kDeviceTreeSharedSplits, true>,
-                             dim3(1), dim3(std::min(DeviceLevelThreads(max_splits), kDeviceLevelIndirectWideSelectThreads)),
-                             0, stream, cfg_device, level);
+      constexpr auto kFn = DeviceLevelSelectIndirectKernel<kDeviceTreeSharedSplits, true>;
+      LaunchLevelChainKernel(
+        PdlLevelChainEnabled(), kFn, dim3(1),
+        dim3(ClampDeviceLevelThreads(kFn, std::min(req_threads, kDeviceLevelIndirectWideSelectThreads))),
+        0, stream, cfg_device, level);
     } else if (config.whole_tree || leaves > 2 * kDeviceLevelMaxPairs || max_splits > kDeviceLevelMaxPairs) {
-      LaunchLevelChainKernel(PdlLevelChainEnabled(), DeviceLevelSelectIndirectKernel<kDeviceTreeSharedSplits>,
-                             dim3(1), dim3(DeviceLevelThreads(max_splits)), 0, stream, cfg_device, level);
-    } else {
-      LaunchLevelChainKernel(PdlLevelChainEnabled(), DeviceLevelSelectIndirectKernel<kDeviceLevelMaxPairs>,
-                             dim3(1), dim3(std::min(DeviceLevelThreads(max_splits), kDeviceLevelFastSelectThreads)),
+      constexpr auto kFn = DeviceLevelSelectIndirectKernel<kDeviceTreeSharedSplits>;
+      LaunchLevelChainKernel(PdlLevelChainEnabled(), kFn, dim3(1), dim3(ClampDeviceLevelThreads(kFn, req_threads)),
                              0, stream, cfg_device, level);
+    } else {
+      constexpr auto kFastFn = DeviceLevelSelectIndirectKernel<kDeviceLevelMaxPairs>;
+      const int fast_threads = ClampDeviceLevelThreads(kFastFn, std::min(req_threads, kDeviceLevelFastSelectThreads));
+      // DeviceLevelSelectBlockFast holds at most 4 leaves per thread (CHUNK = 4); if the fast kernel's register limit
+      // ever clamps below ceil(leaves / 4) threads, fall back to the general shared-memory select instead of failing.
+      if (4 * fast_threads >= leaves) {
+        LaunchLevelChainKernel(PdlLevelChainEnabled(), kFastFn, dim3(1), dim3(fast_threads), 0, stream, cfg_device,
+                               level);
+      } else {
+        constexpr auto kFn = DeviceLevelSelectIndirectKernel<kDeviceTreeSharedSplits>;
+        LaunchLevelChainKernel(PdlLevelChainEnabled(), kFn, dim3(1), dim3(ClampDeviceLevelThreads(kFn, req_threads)),
+                               0, stream, cfg_device, level);
+      }
     }
     return;
   }
   if (leaves > 2 * kDeviceTreeSharedSplits) {
     // a level wider than the shared select: the same select over global scratch (DeviceLevelBitonicSortGlobal)
-    LaunchLevelChainKernel(PdlLevelChainEnabled(), DeviceLevelSelectKernel<kDeviceTreeSharedSplits, true>, dim3(1),
-                           dim3(DeviceLevelThreads(max_splits)), 0, stream, config, level);
+    constexpr auto kFn = DeviceLevelSelectKernel<kDeviceTreeSharedSplits, true>;
+    LaunchLevelChainKernel(PdlLevelChainEnabled(), kFn, dim3(1), dim3(ClampDeviceLevelThreads(kFn, req_threads)),
+                           0, stream, config, level);
   } else if (config.whole_tree || leaves > 2 * kDeviceLevelMaxPairs || max_splits > kDeviceLevelMaxPairs) {
-    LaunchLevelChainKernel(PdlLevelChainEnabled(), DeviceLevelSelectKernel<kDeviceTreeSharedSplits>, dim3(1),
-                           dim3(DeviceLevelThreads(max_splits)), 0, stream, config, level);
+    constexpr auto kFn = DeviceLevelSelectKernel<kDeviceTreeSharedSplits>;
+    LaunchLevelChainKernel(PdlLevelChainEnabled(), kFn, dim3(1), dim3(ClampDeviceLevelThreads(kFn, req_threads)),
+                           0, stream, config, level);
   } else {
     // the register-batched block (~150 registers per thread) launches at most 256 threads, as the copy fused into the
     // sync kernel does: CHUNK = 4 leaves and splits per thread cover 1024 leaves (more threads exceed the register file)
-    LaunchLevelChainKernel(PdlLevelChainEnabled(), DeviceLevelSelectKernel<kDeviceLevelMaxPairs>, dim3(1),
-                           dim3(std::min(DeviceLevelThreads(max_splits), kDeviceLevelFastSelectThreads)), 0, stream,
-                           config, level);
+    constexpr auto kFastFn = DeviceLevelSelectKernel<kDeviceLevelMaxPairs>;
+    const int fast_threads = ClampDeviceLevelThreads(kFastFn, std::min(req_threads, kDeviceLevelFastSelectThreads));
+    if (4 * fast_threads >= leaves) {
+      LaunchLevelChainKernel(PdlLevelChainEnabled(), kFastFn, dim3(1), dim3(fast_threads), 0, stream, config, level);
+    } else {
+      constexpr auto kFn = DeviceLevelSelectKernel<kDeviceTreeSharedSplits>;
+      LaunchLevelChainKernel(PdlLevelChainEnabled(), kFn, dim3(1), dim3(ClampDeviceLevelThreads(kFn, req_threads)),
+                             0, stream, config, level);
+    }
   }
 }
 
@@ -360,12 +391,15 @@ void LaunchDeviceLevelSegmentEnd(const CUDADeviceLevelConfig& config, int* flag,
 void LaunchDeviceLevelPairs(const CUDADeviceLevelConfig& config, const int level, const int max_splits,
                             cudaStream_t stream, const CUDADeviceLevelConfig* cfg_device) {
   // cuda_plan key pdl_level_chain: a programmatic dependent of the apply's partition kernel launched just before
+  const int req_threads = DeviceLevelThreads(max_splits);
   if (cfg_device != nullptr) {
-    LaunchLevelChainKernel(PdlLevelChainEnabled(), DeviceLevelPairsIndirectKernel, dim3(1),
-                           dim3(DeviceLevelThreads(max_splits)), 0, stream, cfg_device, level);
+    constexpr auto kFn = DeviceLevelPairsIndirectKernel;
+    LaunchLevelChainKernel(PdlLevelChainEnabled(), kFn, dim3(1), dim3(ClampDeviceLevelThreads(kFn, req_threads)),
+                           0, stream, cfg_device, level);
   } else {
-    LaunchLevelChainKernel(PdlLevelChainEnabled(), DeviceLevelPairsKernel, dim3(1),
-                           dim3(DeviceLevelThreads(max_splits)), 0, stream, config, level);
+    constexpr auto kFn = DeviceLevelPairsKernel;
+    LaunchLevelChainKernel(PdlLevelChainEnabled(), kFn, dim3(1), dim3(ClampDeviceLevelThreads(kFn, req_threads)),
+                           0, stream, config, level);
   }
 }
 
