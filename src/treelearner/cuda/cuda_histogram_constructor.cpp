@@ -596,6 +596,19 @@ void LaunchFillCompactDataKernel(
   data_size_t num_data,
   uint8_t* colmajor_out);
 
+void LaunchFillCompactDataFromColsKernel(
+  cudaStream_t stream,
+  const uint8_t* const* slot_src_col_ptr,
+  const uint8_t* slot_src_bit_type,
+  uint8_t* compact_data,
+  const size_t* slot_dst_byte,
+  const int* slot_dst_stride,
+  const int* part_col_offsets,
+  int num_partitions,
+  int max_part_width,
+  int total_compact_cols,
+  data_size_t num_data);
+
 // Implemented in cuda_histogram_constructor.cu — 4-bit packed source AND
 // destination variant (one thread per destination byte = compact column pair).
 void LaunchTransposeToColMajorNibbleKernel(
@@ -1688,18 +1701,33 @@ void CUDAHistogramConstructor::LaunchCompactFill(
     // Build per-slot src/dst metadata host-side. Each compact slot has a fully
     // computed source byte offset and destination byte offset, so the kernel
     // does no per-thread partition lookups (massive win on this gather pattern).
+    const bool use_cols = FalcataPlan::Get().colmajor_fill && !dense_8bit_col_ptrs_.empty();
     const std::vector<int>& src_part_stride_h = layout.src_part_stride;
-    std::vector<size_t> slot_src_byte_h(total_compact);
-    std::vector<int> slot_src_stride_h(total_compact);
+    std::vector<const uint8_t*> slot_src_col_ptr_h;
+    std::vector<uint8_t> slot_src_bit_type_h;
+    std::vector<size_t> slot_src_byte_h;
+    std::vector<int> slot_src_stride_h;
     std::vector<size_t> slot_dst_byte_h(total_compact);
     std::vector<int> slot_dst_stride_h(total_compact);
+    if (use_cols) {
+      slot_src_col_ptr_h.resize(total_compact);
+      slot_src_bit_type_h.resize(total_compact);
+    } else {
+      slot_src_byte_h.resize(total_compact);
+      slot_src_stride_h.resize(total_compact);
+    }
     for (int s = 0; s < total_compact; ++s) {
       const int p = partition_for_compact_h[s];
       const int p_start = src_part_col_offsets[p];
-      const size_t src_p_byte = static_cast<size_t>(p_start) * static_cast<size_t>(num_data);
       const int src_local = src_local_col_for_compact_h[s];
-      slot_src_byte_h[s] = src_p_byte + static_cast<size_t>(src_local);
-      slot_src_stride_h[s] = src_part_stride_h[p];
+      if (use_cols) {
+        slot_src_col_ptr_h[s] = dense_8bit_col_ptrs_[p_start + src_local];
+        slot_src_bit_type_h[s] = dense_8bit_col_bit_types_[p_start + src_local];
+      } else {
+        const size_t src_p_byte = static_cast<size_t>(p_start) * static_cast<size_t>(num_data);
+        slot_src_byte_h[s] = src_p_byte + static_cast<size_t>(src_local);
+        slot_src_stride_h[s] = src_part_stride_h[p];
+      }
       const int compact_part_start = compact_part_col_offsets[p];
       const int compact_stride = compact_part_col_offsets[p + 1] - compact_part_start;
       const int compact_col_in_p = s - compact_part_start;
@@ -1707,32 +1735,68 @@ void CUDAHistogramConstructor::LaunchCompactFill(
       slot_dst_byte_h[s] = compact_p_byte + static_cast<size_t>(compact_col_in_p);
       slot_dst_stride_h[s] = compact_stride;
     }
-    if (cuda_slot_src_byte_.Size() < static_cast<size_t>(total_compact)) {
-      cuda_slot_src_byte_.Resize(total_compact);
-      cuda_slot_src_stride_.Resize(total_compact);
-      cuda_slot_dst_byte_.Resize(total_compact);
-      cuda_slot_dst_stride_.Resize(total_compact);
+    if (use_cols) {
+      if (cuda_slot_src_col_ptr_.Size() < static_cast<size_t>(total_compact)) {
+        cuda_slot_src_col_ptr_.Resize(total_compact);
+        cuda_slot_src_bit_type_.Resize(total_compact);
+      }
+      if (cuda_slot_dst_byte_.Size() < static_cast<size_t>(total_compact)) {
+        cuda_slot_dst_byte_.Resize(total_compact);
+        cuda_slot_dst_stride_.Resize(total_compact);
+      }
+      upload(cuda_slot_src_col_ptr_.RawData(), slot_src_col_ptr_h.data(),
+             sizeof(const uint8_t*) * total_compact, &pin_off);
+      upload(cuda_slot_src_bit_type_.RawData(), slot_src_bit_type_h.data(),
+             sizeof(uint8_t) * total_compact, &pin_off);
+      upload(cuda_slot_dst_byte_.RawData(), slot_dst_byte_h.data(), sizeof(size_t) * total_compact, &pin_off);
+      upload(cuda_slot_dst_stride_.RawData(), slot_dst_stride_h.data(), sizeof(int) * total_compact, &pin_off);
+      FlushTreeStartMetaBatch();  // cuda_plan key tree_meta_batch
+      int max_part_width = 0;
+      for (int p = 0; p < num_partitions; ++p) {
+        max_part_width = std::max(max_part_width, compact_part_col_offsets[p + 1] - compact_part_col_offsets[p]);
+      }
+      const int* part_offsets_d =
+        (dst == compact_data_uint8_t_.RawData()) ? compact_feature_partition_column_index_offsets_.RawData() : nullptr;
+      LaunchFillCompactDataFromColsKernel(
+        stream,
+        cuda_slot_src_col_ptr_.RawData(),
+        cuda_slot_src_bit_type_.RawData(),
+        dst,
+        cuda_slot_dst_byte_.RawData(),
+        cuda_slot_dst_stride_.RawData(),
+        part_offsets_d,
+        num_partitions,
+        max_part_width,
+        total_compact,
+        num_data);
+    } else {
+      if (cuda_slot_src_byte_.Size() < static_cast<size_t>(total_compact)) {
+        cuda_slot_src_byte_.Resize(total_compact);
+        cuda_slot_src_stride_.Resize(total_compact);
+        cuda_slot_dst_byte_.Resize(total_compact);
+        cuda_slot_dst_stride_.Resize(total_compact);
+      }
+      upload(cuda_slot_src_byte_.RawData(), slot_src_byte_h.data(), sizeof(size_t) * total_compact, &pin_off);
+      upload(cuda_slot_src_stride_.RawData(), slot_src_stride_h.data(), sizeof(int) * total_compact, &pin_off);
+      upload(cuda_slot_dst_byte_.RawData(), slot_dst_byte_h.data(), sizeof(size_t) * total_compact, &pin_off);
+      upload(cuda_slot_dst_stride_.RawData(), slot_dst_stride_h.data(), sizeof(int) * total_compact, &pin_off);
+      FlushTreeStartMetaBatch();  // cuda_plan key tree_meta_batch
+      // NOTE: a fused column-major second output here was measured SLOWER than
+      // the tree learner's separate tile-transposed gather from the compact
+      // matrix (the fill's slot-major warps write the column-major layout one
+      // 32-byte sector per byte); keep the fill single-output.
+      LaunchFillCompactDataKernel(
+        stream,
+        RowMajorBin<uint8_t>(),
+        dst,
+        cuda_slot_src_byte_.RawData(),
+        cuda_slot_src_stride_.RawData(),
+        cuda_slot_dst_byte_.RawData(),
+        cuda_slot_dst_stride_.RawData(),
+        total_compact,
+        num_data,
+        nullptr);
     }
-    upload(cuda_slot_src_byte_.RawData(), slot_src_byte_h.data(), sizeof(size_t) * total_compact, &pin_off);
-    upload(cuda_slot_src_stride_.RawData(), slot_src_stride_h.data(), sizeof(int) * total_compact, &pin_off);
-    upload(cuda_slot_dst_byte_.RawData(), slot_dst_byte_h.data(), sizeof(size_t) * total_compact, &pin_off);
-    upload(cuda_slot_dst_stride_.RawData(), slot_dst_stride_h.data(), sizeof(int) * total_compact, &pin_off);
-    FlushTreeStartMetaBatch();  // cuda_plan key tree_meta_batch
-    // NOTE: a fused column-major second output here was measured SLOWER than
-    // the tree learner's separate tile-transposed gather from the compact
-    // matrix (the fill's slot-major warps write the column-major layout one
-    // 32-byte sector per byte); keep the fill single-output.
-    LaunchFillCompactDataKernel(
-      stream,
-      RowMajorBin<uint8_t>(),
-      dst,
-      cuda_slot_src_byte_.RawData(),
-      cuda_slot_src_stride_.RawData(),
-      cuda_slot_dst_byte_.RawData(),
-      cuda_slot_dst_stride_.RawData(),
-      total_compact,
-      num_data,
-      nullptr);
   }
 }
 
@@ -1903,8 +1967,11 @@ void CUDAHistogramConstructor::PrefillNextCompactView(
   const uint8_t* fill_src_4bit = nullptr;
 
   // 8-bit fill vectors
+  std::vector<const uint8_t*> slot_src_col_ptr_h;
+  std::vector<uint8_t> slot_src_bit_type_h;
   std::vector<size_t> slot_src_byte_h, slot_dst_byte_h;
   std::vector<int> slot_src_stride_h, slot_dst_stride_h;
+  const bool use_cols_8bit = FalcataPlan::Get().colmajor_fill && !dense_8bit_col_ptrs_.empty();
 
   if (layout.codec != PackCodecId::kNibble4) {
     const std::vector<int>& src_packed_offsets = cuda_row_data_->host_packed_partition_byte_offsets();
@@ -2152,17 +2219,27 @@ void CUDAHistogramConstructor::PrefillNextCompactView(
     }
   } else {
     const std::vector<int>& src_part_stride_h = layout.src_part_stride;
-    slot_src_byte_h.resize(total_compact);
-    slot_src_stride_h.resize(total_compact);
+    if (use_cols_8bit) {
+      slot_src_col_ptr_h.resize(total_compact);
+      slot_src_bit_type_h.resize(total_compact);
+    } else {
+      slot_src_byte_h.resize(total_compact);
+      slot_src_stride_h.resize(total_compact);
+    }
     slot_dst_byte_h.resize(total_compact);
     slot_dst_stride_h.resize(total_compact);
     for (int s = 0; s < total_compact; ++s) {
       const int p = partition_for_compact_h[s];
       const int p_start = src_part_col_offsets[p];
-      const size_t src_p_byte = static_cast<size_t>(p_start) * static_cast<size_t>(num_data);
       const int src_local = src_local_col_for_compact_h[s];
-      slot_src_byte_h[s] = src_p_byte + static_cast<size_t>(src_local);
-      slot_src_stride_h[s] = src_part_stride_h[p];
+      if (use_cols_8bit) {
+        slot_src_col_ptr_h[s] = dense_8bit_col_ptrs_[p_start + src_local];
+        slot_src_bit_type_h[s] = dense_8bit_col_bit_types_[p_start + src_local];
+      } else {
+        const size_t src_p_byte = static_cast<size_t>(p_start) * static_cast<size_t>(num_data);
+        slot_src_byte_h[s] = src_p_byte + static_cast<size_t>(src_local);
+        slot_src_stride_h[s] = src_part_stride_h[p];
+      }
       const int compact_part_start = compact_part_col_offsets[p];
       const int compact_stride = compact_part_col_offsets[p + 1] - compact_part_start;
       const int compact_col_in_p = s - compact_part_start;
@@ -2170,19 +2247,37 @@ void CUDAHistogramConstructor::PrefillNextCompactView(
       slot_dst_byte_h[s] = compact_p_byte + static_cast<size_t>(compact_col_in_p);
       slot_dst_stride_h[s] = compact_stride;
     }
-    if (prefill_slot_src_byte_.Size() < static_cast<size_t>(total_compact)) {
-      sync_before_realloc();
-      if (!prefill_slot_src_byte_.TryResizeDiscard(num_total_cols) ||
-          !prefill_slot_src_stride_.TryResizeDiscard(num_total_cols) ||
-          !prefill_slot_dst_byte_.TryResizeDiscard(num_total_cols) ||
-          !prefill_slot_dst_stride_.TryResizeDiscard(num_total_cols)) {
-        return;
+    if (use_cols_8bit) {
+      if (prefill_slot_src_col_ptr_.Size() < static_cast<size_t>(total_compact) ||
+          prefill_slot_src_bit_type_.Size() < static_cast<size_t>(total_compact) ||
+          prefill_slot_dst_byte_.Size() < static_cast<size_t>(total_compact)) {
+        sync_before_realloc();
+        if (!prefill_slot_src_col_ptr_.TryResizeDiscard(num_total_cols) ||
+            !prefill_slot_src_bit_type_.TryResizeDiscard(num_total_cols) ||
+            !prefill_slot_dst_byte_.TryResizeDiscard(num_total_cols) ||
+            !prefill_slot_dst_stride_.TryResizeDiscard(num_total_cols)) {
+          return;
+        }
       }
+      add_pin(sizeof(const uint8_t*) * total_compact);
+      add_pin(sizeof(uint8_t) * total_compact);
+      add_pin(sizeof(size_t) * total_compact);
+      add_pin(sizeof(int) * total_compact);
+    } else {
+      if (prefill_slot_src_byte_.Size() < static_cast<size_t>(total_compact)) {
+        sync_before_realloc();
+        if (!prefill_slot_src_byte_.TryResizeDiscard(num_total_cols) ||
+            !prefill_slot_src_stride_.TryResizeDiscard(num_total_cols) ||
+            !prefill_slot_dst_byte_.TryResizeDiscard(num_total_cols) ||
+            !prefill_slot_dst_stride_.TryResizeDiscard(num_total_cols)) {
+          return;
+        }
+      }
+      add_pin(sizeof(size_t) * total_compact);
+      add_pin(sizeof(int) * total_compact);
+      add_pin(sizeof(size_t) * total_compact);
+      add_pin(sizeof(int) * total_compact);
     }
-    add_pin(sizeof(size_t) * total_compact);
-    add_pin(sizeof(int) * total_compact);
-    add_pin(sizeof(size_t) * total_compact);
-    add_pin(sizeof(int) * total_compact);
   }
 
   // Wait for any previous prefill's KB-scale metadata H2D copy before touching prefill_pinned_.
@@ -2308,6 +2403,31 @@ void CUDAHistogramConstructor::PrefillNextCompactView(
         num_data,
         tiled);
     }
+  } else if (use_cols_8bit) {
+    stage_upload(prefill_slot_src_col_ptr_.RawData(), slot_src_col_ptr_h.data(),
+                 sizeof(const uint8_t*) * total_compact);
+    stage_upload(prefill_slot_src_bit_type_.RawData(), slot_src_bit_type_h.data(),
+                 sizeof(uint8_t) * total_compact);
+    stage_upload(prefill_slot_dst_byte_.RawData(), slot_dst_byte_h.data(), sizeof(size_t) * total_compact);
+    stage_upload(prefill_slot_dst_stride_.RawData(), slot_dst_stride_h.data(), sizeof(int) * total_compact);
+    CUDASUCCESS_OR_FATAL(cudaEventRecord(prefill_meta_done_event_, prefetch_stream_));
+    prefill_meta_pending_ = true;
+    int max_part_width = 0;
+    for (int p = 0; p < num_partitions; ++p) {
+      max_part_width = std::max(max_part_width, compact_part_col_offsets[p + 1] - compact_part_col_offsets[p]);
+    }
+    LaunchFillCompactDataFromColsKernel(
+      prefetch_stream_,
+      prefill_slot_src_col_ptr_.RawData(),
+      prefill_slot_src_bit_type_.RawData(),
+      compact_data_uint8_t_alt_.RawData(),
+      prefill_slot_dst_byte_.RawData(),
+      prefill_slot_dst_stride_.RawData(),
+      compact_feature_partition_column_index_offsets_alt_.RawData(),
+      num_partitions,
+      max_part_width,
+      total_compact,
+      num_data);
   } else {
     stage_upload(prefill_slot_src_byte_.RawData(), slot_src_byte_h.data(), sizeof(size_t) * total_compact);
     stage_upload(prefill_slot_src_stride_.RawData(), slot_src_stride_h.data(), sizeof(int) * total_compact);
@@ -2458,6 +2578,7 @@ void CUDAHistogramConstructor::Init(const Dataset* train_data, TrainingShareStat
     cuda_row_data_->SetFeatureFraction(feature_fraction_);
     cuda_row_data_->Init(train_data, share_state);
   }
+  InitDense8BitColPtrs(train_data);
 
   // Deterministic float-mode construct scratch (see ResetTrainingData; both
   // entry points size it because either can be the only one a flow calls).
@@ -3262,6 +3383,7 @@ void CUDAHistogramConstructor::ResetTrainingData(const Dataset* train_data, Trai
   cuda_row_data_->SetFeatureFraction(feature_fraction_);
   cuda_row_data_->Init(train_data, share_states);
   quant_dense_dyn_smem_bytes_ = 0;
+  InitDense8BitColPtrs(train_data);
 
   InitDeterministicTileScratch(num_data_);
   InitDeterministicDenseScratch();
@@ -3274,6 +3396,44 @@ void CUDAHistogramConstructor::ResetTrainingData(const Dataset* train_data, Trai
   // the tree learner chooses the regime for the new data (ChooseViewRegime)
   colmajor_direct_ = cuda_row_data_->dense_4bit_columns_only();
   InitCountConstruct();
+}
+
+void CUDAHistogramConstructor::InitDense8BitColPtrs(const Dataset* train_data) {
+  dense_8bit_col_ptrs_.clear();
+  dense_8bit_col_bit_types_.clear();
+  if (cuda_row_data_ == nullptr || train_data == nullptr || cuda_row_data_->is_sparse() ||
+      cuda_row_data_->bit_type() != 8 || cuda_row_data_->is_4bit_packed() ||
+      !train_data->has_cuda_column_data()) {
+    return;
+  }
+  const auto& part_offsets = cuda_row_data_->host_feature_partition_column_index_offsets();
+  if (part_offsets.empty()) {
+    return;
+  }
+  const int num_total_cols = part_offsets.back();
+  const int effective_gpu = gpu_device_id_ >= 0 ? gpu_device_id_ : 0;
+  const CUDAColumnData* col_data = train_data->cuda_column_data();
+  if (col_data == nullptr || col_data->gpu_device_id() != effective_gpu ||
+      col_data->num_data() < num_data_ || !col_data->has_original_column_view() ||
+      col_data->num_columns() != num_total_cols) {
+    return;
+  }
+  std::vector<const uint8_t*> ptrs(num_total_cols, nullptr);
+  std::vector<uint8_t> bit_types(num_total_cols, 0);
+  for (int c = 0; c < num_total_cols; ++c) {
+    const uint8_t bt = col_data->original_column_bit_type(c);
+    if (col_data->column_is_sparse(c) || (bt != 8 && bt != kNibbleColumnBitType)) {
+      return;
+    }
+    const uint8_t* ptr = col_data->OriginalColumnPointer(c);
+    if (ptr == nullptr) {
+      return;
+    }
+    ptrs[c] = ptr;
+    bit_types[c] = bt;
+  }
+  dense_8bit_col_ptrs_ = std::move(ptrs);
+  dense_8bit_col_bit_types_ = std::move(bit_types);
 }
 
 void CUDAHistogramConstructor::DecideNonquantHistograms() {

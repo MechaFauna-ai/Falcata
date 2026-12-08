@@ -242,6 +242,287 @@ void LaunchFillCompactDataKernel(
     colmajor_out);
 }
 
+// 32x32 tiled transpose from already-resident 8-bit or nibble-packed column-major
+// CUDAColumnData columns into row-major partitioned compact_data. Uses 32x8 threads
+// (4 columns/rows per thread) for high occupancy, reading 16B (nibble) or 32B (8-bit)
+// coalesced segments along rows (avoiding ~1/feature_fraction row-major read
+// amplification) and writing 32B coalesced segments along compact columns, using
+// zero extra VRAM.
+__global__ void CUDAFillCompactDataFromColsKernel(
+  const uint8_t* const* __restrict__ slot_src_col_ptr,
+  const uint8_t* __restrict__ slot_src_bit_type,
+  uint8_t* __restrict__ compact_data,
+  const size_t* __restrict__ slot_dst_byte,
+  const int* __restrict__ slot_dst_stride,
+  const int total_compact_cols,
+  const data_size_t num_data) {
+  __shared__ uint8_t tile[32][33];
+  const int col_base = static_cast<int>(blockIdx.x) * 32;
+  const int tx = static_cast<int>(threadIdx.x);
+  const int ty = static_cast<int>(threadIdx.y);
+  const uint8_t* src_col[4];
+  uint8_t src_bt[4];
+  #pragma unroll
+  for (int k = 0; k < 4; ++k) {
+    const int read_slot = col_base + ty + k * 8;
+    if (read_slot < total_compact_cols) {
+      src_col[k] = slot_src_col_ptr[read_slot];
+      src_bt[k] = slot_src_bit_type[read_slot];
+    } else {
+      src_col[k] = nullptr;
+      src_bt[k] = 0;
+    }
+  }
+  const int write_slot = col_base + tx;
+  const bool valid_write = write_slot < total_compact_cols;
+  const size_t dst_byte = valid_write ? slot_dst_byte[write_slot] : 0;
+  const size_t dst_stride = valid_write ? static_cast<size_t>(slot_dst_stride[write_slot]) : 0;
+  const data_size_t row_step = static_cast<data_size_t>(gridDim.y) * 32;
+  for (data_size_t row_base = static_cast<data_size_t>(blockIdx.y) * 32;
+       row_base < num_data; row_base += row_step) {
+    const data_size_t r_in = row_base + tx;
+    if (r_in < num_data) {
+      const size_t r_half = static_cast<size_t>(r_in) >> 1;
+      const int nib_shift = static_cast<int>(r_in & 1) << 2;
+      #pragma unroll
+      for (int k = 0; k < 4; ++k) {
+        const uint8_t* ptr = src_col[k];
+        if (ptr != nullptr) {
+          tile[ty + k * 8][tx] = (src_bt[k] == kNibbleColumnBitType)
+            ? static_cast<uint8_t>((ptr[r_half] >> nib_shift) & 0xf)
+            : ptr[r_in];
+        }
+      }
+    }
+    __syncthreads();
+    if (valid_write) {
+      #pragma unroll
+      for (int k = 0; k < 4; ++k) {
+        const int lr = ty + k * 8;
+        const data_size_t r_out = row_base + lr;
+        if (r_out < num_data) {
+          compact_data[dst_byte + static_cast<size_t>(r_out) * dst_stride] = tile[tx][lr];
+        }
+      }
+    }
+    __syncthreads();
+  }
+}
+
+// Partition-run variant of CUDAFillCompactDataFromColsKernel for partitions with
+// width <= 128: each block handles 4 consecutive 64-row tiles (256 rows = 128 B
+// full L2 line for nibble columns) of an entire partition, staging each 64 x W
+// output run contiguously in 8 KB shared memory and writing it with aligned
+// 32-bit (128 B/warp) coalesced stores (eliminating partial-sector L2 RFOs and
+// 1-byte LSU bottlenecks).
+__global__ void __launch_bounds__(256, 6) CUDAFillCompactDataFromColsRunKernel(
+  const uint8_t* const* __restrict__ slot_src_col_ptr,
+  const uint8_t* __restrict__ slot_src_bit_type,
+  uint8_t* __restrict__ compact_data,
+  const int* __restrict__ part_col_offsets,
+  const data_size_t num_data) {
+  constexpr int kRowsPerTile = 64;
+  constexpr int kTilesPerBlock = 4;
+  constexpr int kMaxWidth = 128;
+  __shared__ alignas(16) uint8_t smem[kRowsPerTile * kMaxWidth];
+  __shared__ const uint8_t* s_col_ptr[kMaxWidth];
+  __shared__ uint8_t s_col_bt[kMaxWidth];
+
+  const int p = static_cast<int>(blockIdx.y);
+  const int p_start = part_col_offsets[p];
+  const int width = part_col_offsets[p + 1] - p_start;
+  if (width <= 0) {
+    return;
+  }
+  const size_t compact_p_byte = static_cast<size_t>(p_start) * static_cast<size_t>(num_data);
+  const data_size_t num_row_tiles = (num_data + kRowsPerTile - 1) / kRowsPerTile;
+  const data_size_t tile_start = static_cast<data_size_t>(blockIdx.x) * kTilesPerBlock;
+  if (tile_start >= num_row_tiles) {
+    return;
+  }
+  const data_size_t tile_end = (tile_start + kTilesPerBlock < num_row_tiles)
+    ? (tile_start + kTilesPerBlock)
+    : num_row_tiles;
+
+  const int tx = static_cast<int>(threadIdx.x);
+  const int ty = static_cast<int>(threadIdx.y);
+  const int tid = ty * 32 + tx;
+
+  if (tid < width) {
+    s_col_ptr[tid] = slot_src_col_ptr[p_start + tid];
+    s_col_bt[tid] = slot_src_bit_type[p_start + tid];
+  }
+  __syncthreads();
+
+  for (data_size_t tile = tile_start; tile < tile_end; ++tile) {
+    const data_size_t row_base = tile * kRowsPerTile;
+    const data_size_t rem = num_data - row_base;
+    const int rows_this_tile = rem < kRowsPerTile ? static_cast<int>(rem) : kRowsPerTile;
+    const bool full_tile = (rows_this_tile == kRowsPerTile);
+    const size_t row_half = (static_cast<size_t>(row_base) >> 1) + tx;
+    const size_t row_full0 = static_cast<size_t>(row_base) + tx;
+    const size_t row_full1 = row_full0 + 32;
+
+    // Load phase: issue up to 4 columns per warp in flight (4x MLP) before
+    // scattering unpacked bins into row-major smem[r * width + c].
+    if (full_tile) {
+      int c_base = 0;
+      for (; c_base + 32 <= width; c_base += 32) {
+        uint8_t lo[4];
+        uint8_t hi[4];
+        #pragma unroll
+        for (int u = 0; u < 4; ++u) {
+          const int c = c_base + u * 8 + ty;
+          const uint8_t* ptr = s_col_ptr[c];
+          if (s_col_bt[c] == kNibbleColumnBitType) {
+            const uint8_t b = __ldg(ptr + row_half);
+            lo[u] = static_cast<uint8_t>(b & 0xf);
+            hi[u] = static_cast<uint8_t>(b >> 4);
+          } else {
+            lo[u] = __ldg(ptr + row_full0);
+            hi[u] = __ldg(ptr + row_full1);
+          }
+        }
+        #pragma unroll
+        for (int u = 0; u < 4; ++u) {
+          const int c = c_base + u * 8 + ty;
+          if (s_col_bt[c] == kNibbleColumnBitType) {
+            smem[(2 * tx) * width + c] = lo[u];
+            smem[(2 * tx + 1) * width + c] = hi[u];
+          } else {
+            smem[tx * width + c] = lo[u];
+            smem[(tx + 32) * width + c] = hi[u];
+          }
+        }
+      }
+      for (; c_base < width; c_base += 8) {
+        const int c = c_base + ty;
+        if (c < width) {
+          const uint8_t* ptr = s_col_ptr[c];
+          if (s_col_bt[c] == kNibbleColumnBitType) {
+            const uint8_t b = __ldg(ptr + row_half);
+            smem[(2 * tx) * width + c] = static_cast<uint8_t>(b & 0xf);
+            smem[(2 * tx + 1) * width + c] = static_cast<uint8_t>(b >> 4);
+          } else {
+            smem[tx * width + c] = __ldg(ptr + row_full0);
+            smem[(tx + 32) * width + c] = __ldg(ptr + row_full1);
+          }
+        }
+      }
+    } else {
+      for (int c_base = 0; c_base < width; c_base += 8) {
+        const int c = c_base + ty;
+        if (c < width) {
+          const uint8_t* ptr = s_col_ptr[c];
+          if (s_col_bt[c] == kNibbleColumnBitType) {
+            const int r0 = 2 * tx;
+            if (r0 < rows_this_tile) {
+              const uint8_t b = __ldg(ptr + row_half);
+              smem[r0 * width + c] = static_cast<uint8_t>(b & 0xf);
+              if (r0 + 1 < rows_this_tile) {
+                smem[(r0 + 1) * width + c] = static_cast<uint8_t>(b >> 4);
+              }
+            }
+          } else {
+            if (tx < rows_this_tile) {
+              smem[tx * width + c] = __ldg(ptr + row_full0);
+            }
+            if (tx + 32 < rows_this_tile) {
+              smem[(tx + 32) * width + c] = __ldg(ptr + row_full1);
+            }
+          }
+        }
+      }
+    }
+    __syncthreads();
+
+    // Store phase: linear coalesced 32-bit (128B/warp) stores across rows_this_tile * width.
+    const size_t total_bytes = static_cast<size_t>(rows_this_tile) * static_cast<size_t>(width);
+    uint8_t* dst = compact_data + compact_p_byte + static_cast<size_t>(row_base) * static_cast<size_t>(width);
+    const uintptr_t addr = reinterpret_cast<uintptr_t>(dst);
+    const size_t prefix = (4u - static_cast<unsigned int>(addr & 3u)) & 3u;
+    if (total_bytes >= prefix + 4) {
+      if (static_cast<size_t>(tid) < prefix) {
+        dst[tid] = smem[tid];
+      }
+      const size_t aligned_bytes = (total_bytes - prefix) & ~static_cast<size_t>(3);
+      uint32_t* dst32 = reinterpret_cast<uint32_t*>(dst + prefix);
+      const size_t num_u32 = aligned_bytes >> 2;
+      if (prefix == 0) {
+        const uint32_t* src32 = reinterpret_cast<const uint32_t*>(smem);
+        for (size_t i = tid; i < num_u32; i += 256) {
+          dst32[i] = src32[i];
+        }
+      } else {
+        for (size_t i = tid; i < num_u32; i += 256) {
+          const size_t off = prefix + (i << 2);
+          const uint32_t v = static_cast<uint32_t>(smem[off]) |
+                             (static_cast<uint32_t>(smem[off + 1]) << 8) |
+                             (static_cast<uint32_t>(smem[off + 2]) << 16) |
+                             (static_cast<uint32_t>(smem[off + 3]) << 24);
+          dst32[i] = v;
+        }
+      }
+      const size_t tail_start = prefix + aligned_bytes;
+      if (tail_start + tid < total_bytes) {
+        dst[tail_start + tid] = smem[tail_start + tid];
+      }
+    } else {
+      if (static_cast<size_t>(tid) < total_bytes) {
+        dst[tid] = smem[tid];
+      }
+    }
+    __syncthreads();
+  }
+}
+
+void LaunchFillCompactDataFromColsKernel(
+  cudaStream_t stream,
+  const uint8_t* const* slot_src_col_ptr,
+  const uint8_t* slot_src_bit_type,
+  uint8_t* compact_data,
+  const size_t* slot_dst_byte,
+  const int* slot_dst_stride,
+  const int* part_col_offsets,
+  int num_partitions,
+  int max_part_width,
+  int total_compact_cols,
+  data_size_t num_data) {
+  if (total_compact_cols <= 0 || num_data <= 0) {
+    return;
+  }
+  if (part_col_offsets != nullptr && num_partitions > 0 && num_partitions <= 65535 &&
+      max_part_width > 0 && max_part_width <= 128) {
+    constexpr int kRowsPerTile = 64;
+    constexpr int kTilesPerBlock = 4;
+    const data_size_t num_row_tiles = (num_data + kRowsPerTile - 1) / kRowsPerTile;
+    const int grid_x = static_cast<int>((num_row_tiles + kTilesPerBlock - 1) / kTilesPerBlock);
+    dim3 block_dim(32, 8);
+    dim3 grid_dim(grid_x, num_partitions);
+    CUDAFillCompactDataFromColsRunKernel<<<grid_dim, block_dim, 0, stream>>>(
+      slot_src_col_ptr,
+      slot_src_bit_type,
+      compact_data,
+      part_col_offsets,
+      num_data);
+    return;
+  }
+  const int TX = 32;
+  const int TY = 8;
+  int grid_y = (num_data + 31) / 32;
+  if (grid_y > 32768) grid_y = 32768;
+  dim3 block_dim(TX, TY);
+  dim3 grid_dim((total_compact_cols + 31) / 32, grid_y);
+  CUDAFillCompactDataFromColsKernel<<<grid_dim, block_dim, 0, stream>>>(
+    slot_src_col_ptr,
+    slot_src_bit_type,
+    compact_data,
+    slot_dst_byte,
+    slot_dst_stride,
+    total_compact_cols,
+    num_data);
+}
+
 __global__ void CUDAFillCompactData4BitKernel(
   const uint8_t* __restrict__ src_data,
   uint8_t* __restrict__ compact_data,

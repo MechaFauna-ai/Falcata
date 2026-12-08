@@ -146,6 +146,19 @@ void LaunchFillCompactDataKernel(
   data_size_t num_data,
   uint8_t* colmajor_out);
 
+void LaunchFillCompactDataFromColsKernel(
+  cudaStream_t stream,
+  const uint8_t* const* slot_src_col_ptr,
+  const uint8_t* slot_src_bit_type,
+  uint8_t* compact_data,
+  const size_t* slot_dst_byte,
+  const int* slot_dst_stride,
+  const int* part_col_offsets,
+  int num_partitions,
+  int max_part_width,
+  int total_compact_cols,
+  data_size_t num_data);
+
 __global__ void CUDAFillCompactData4BitKernel(
   const uint8_t* __restrict__ src_data,
   uint8_t* __restrict__ compact_data,
