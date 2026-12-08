@@ -4023,7 +4023,8 @@ int FLC_DatasetCreateFromMats(int32_t nmat,
                                              VectorSize<double>(sample_values).data(),
                                              sample_cnt,
                                              total_nrow,
-                                             total_nrow));
+                                             total_nrow,
+                                             /*optimistic_gpu_efb=*/true));
   } else {
     CheckReferenceColumns(reinterpret_cast<const Dataset*>(reference), ncol, "The matrix");
     ret.reset(new Dataset(total_nrow));
@@ -4077,10 +4078,20 @@ int FLC_DatasetCreateFromMats(int32_t nmat,
           }
         }
         binner->Finalize();
-        gpu_binned = !binner->verify();
+        const bool has_collision = binner->HasEFBCollision();
+        const bool verify = binner->verify();
+        gpu_binned = !verify && !has_collision;
+        if (has_collision) {
+          ret->MaterializeStagedEFBForHostPush(&binner->collided_groups(), !verify);
+        } else if (verify) {
+          ret->MaterializeStagedEFBForHostPush(nullptr, false);
+        }
         delete binner;
       }
     }
+  }
+  if (!gpu_binned) {
+    ret->MaterializeStagedEFBForHostPush(nullptr, false);
   }
 #endif  // USE_CUDA
   for (int j = 0; j < nmat && !gpu_binned; ++j) {
@@ -4358,7 +4369,8 @@ int FLC_DatasetCreateFromMatDevice(const void* data,
                                              VectorSize<double>(sample_values).data(),
                                              sample_cnt,
                                              nrow,
-                                             nrow));
+                                             nrow,
+                                             /*optimistic_gpu_efb=*/true));
   } else {
     CheckReferenceColumns(reinterpret_cast<const Dataset*>(reference), ncol, "The matrix");
     ret.reset(new Dataset(nrow));

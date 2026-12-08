@@ -1385,7 +1385,8 @@ Dataset* DatasetLoader::ConstructFromSampleData(double** sample_values,
                                                 const int* num_per_col,
                                                 size_t total_sample_size,
                                                 data_size_t num_local_data,
-                                                int64_t num_dist_data) {
+                                                int64_t num_dist_data,
+                                                bool optimistic_gpu_efb) {
   CheckSampleSize(total_sample_size, static_cast<size_t>(num_dist_data));
   int num_total_features = num_col;
   if (Network::num_machines() > 1) {
@@ -1518,7 +1519,7 @@ Dataset* DatasetLoader::ConstructFromSampleData(double** sample_values,
   }
   CheckCategoricalFeatureNumBin(bin_mappers, config_.max_bin, config_.max_bin_by_feature);
   auto dataset = std::unique_ptr<Dataset>(new Dataset(num_local_data));
-  dataset->Construct(&bin_mappers, num_total_features, forced_bin_bounds, sample_indices, sample_values, num_per_col, num_col, total_sample_size, config_);
+  dataset->Construct(&bin_mappers, num_total_features, forced_bin_bounds, sample_indices, sample_values, num_per_col, num_col, total_sample_size, config_, optimistic_gpu_efb);
   if (dataset->has_raw()) {
     dataset->ResizeRaw(num_local_data);
   }
