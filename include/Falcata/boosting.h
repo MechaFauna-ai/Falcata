@@ -278,6 +278,22 @@ class FALCATA_EXPORT Boosting {
     return false;
   }
 
+  /*! \brief Import an XGBoost JSON model directly into memory. */
+  virtual bool LoadModelFromXGBoostJson(
+      const char* /*buffer*/, size_t /*len*/,
+      const std::vector<std::string>* /*feature_names*/) {
+    Log::Fatal("XGBoost JSON import is not implemented for this boosting type");
+    return false;
+  }
+
+  /*! \brief Import a CatBoost JSON model directly into memory. */
+  virtual bool LoadModelFromCatBoostJson(
+      const char* /*buffer*/, size_t /*len*/,
+      const std::vector<std::string>* /*feature_names*/) {
+    Log::Fatal("CatBoost JSON import is not implemented for this boosting type");
+    return false;
+  }
+
   /*!
   * \brief Calculate feature importances
   * \param num_iteration Number of model that want to use for feature importance, -1 means use all

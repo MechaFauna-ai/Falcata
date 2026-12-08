@@ -4529,6 +4529,40 @@ class Booster:
             )
         self.params = params
 
+    @classmethod
+    def _from_handle(cls, handle: ctypes.c_void_p) -> "Booster":
+        """Wrap an already-created native BoosterHandle (used by native importers)."""
+        self = cls.__new__(cls)
+        self._handle = handle
+        self._fast_predict_cache = {}
+        self._fast_predict_lock = Lock()
+        self._network = False
+        self._network_state = None
+        self.__need_reload_eval_info = True
+        self.__num_dataset = 0
+        self._train_data_name = "training"
+        self.__set_objective_to_none = False
+        self.best_iteration = -1
+        self.best_score = {}
+        self.__inner_predict_buffer = []
+        self.__is_predicted_cur_iter = []
+        out_num_class = ctypes.c_int(0)
+        try:
+            _safe_call(
+                _LIB.FLC_BoosterGetNumClasses(
+                    handle,
+                    ctypes.byref(out_num_class),
+                )
+            )
+            self.__num_class = out_num_class.value
+            self.pandas_categorical = None
+            self.params = self._get_loaded_param()
+        except Exception:
+            self._handle = ctypes.c_void_p()
+            _LIB.FLC_BoosterFree(handle)
+            raise
+        return self
+
     def _clear_fast_predict_cache(self) -> None:
         cache = getattr(self, "_fast_predict_cache", None)
         if cache:

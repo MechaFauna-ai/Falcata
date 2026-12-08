@@ -17,6 +17,7 @@
 #include <Falcata/tree.h>
 #include <Falcata/utils/byte_buffer.h>
 #include <Falcata/utils/common.h>
+#include <Falcata/utils/file_io.h>
 #include <Falcata/utils/log.h>
 #include <Falcata/utils/openmp_wrapper.h>
 #include <Falcata/utils/random.h>
@@ -30,6 +31,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <fstream>
 #include <functional>
 #include <limits>
 #include <memory>
@@ -2947,6 +2949,18 @@ class Booster {
   void LoadModelFromBinary(const char* buffer, size_t len) {
     InvalidateDevicePredictor();
     boosting_->LoadModelFromBinary(buffer, len);
+  }
+
+  void LoadModelFromXGBoostJson(const char* buffer, size_t len,
+                                const std::vector<std::string>* feature_names) {
+    InvalidateDevicePredictor();
+    boosting_->LoadModelFromXGBoostJson(buffer, len, feature_names);
+  }
+
+  void LoadModelFromCatBoostJson(const char* buffer, size_t len,
+                                 const std::vector<std::string>* feature_names) {
+    InvalidateDevicePredictor();
+    boosting_->LoadModelFromCatBoostJson(buffer, len, feature_names);
   }
 
   std::string DumpModel(int start_iteration, int num_iteration,
@@ -7398,6 +7412,170 @@ int FLC_BoosterCreateFromBinary(const char* buf,
   API_BEGIN();
   auto ret = std::unique_ptr<Booster>(new Booster(nullptr));
   ret->LoadModelFromBinary(buf, static_cast<size_t>(len));
+  *out_num_iterations = ret->GetBoosting()->GetCurrentIteration();
+  *out = ret.release();
+  API_END();
+}
+
+namespace {
+
+const std::vector<std::string>* BuildFeatureNameOverride(
+    const char** feature_names,
+    int num_feature_names,
+    std::vector<std::string>* storage) {
+  if (num_feature_names < 0) {
+    return nullptr;
+  }
+  storage->clear();
+  storage->reserve(static_cast<size_t>(num_feature_names));
+  if (num_feature_names > 0 && feature_names == nullptr) {
+    throw std::invalid_argument("feature_names cannot be null when num_feature_names > 0");
+  }
+  for (int i = 0; i < num_feature_names; ++i) {
+    if (feature_names[i] == nullptr) {
+      throw std::invalid_argument("feature names must be non-empty and contain no whitespace");
+    }
+    storage->emplace_back(feature_names[i]);
+  }
+  return storage;
+}
+
+struct OwnedByteBuffer {
+  std::unique_ptr<char[]> owned;
+  std::vector<char> fallback;
+  const char* data = nullptr;
+  size_t size = 0;
+};
+
+OwnedByteBuffer ReadModelJsonFile(const char* filename) {
+  if (filename == nullptr || filename[0] == '\0') {
+    throw std::invalid_argument("model filename cannot be empty");
+  }
+  auto reader = Falcata::VirtualFileReader::Make(filename);
+  if (!reader->Init()) {
+    throw std::runtime_error(std::string("Could not open model file ") + filename);
+  }
+  OwnedByteBuffer buf;
+  // Fast uninitialized single-buffer direct read when local file size is known.
+  {
+    std::ifstream probe(filename, std::ios::binary | std::ios::ate);
+    if (probe.good()) {
+      const auto pos = probe.tellg();
+      if (pos > 0) {
+        const size_t expected = static_cast<size_t>(pos);
+        buf.owned.reset(new char[expected]);
+        size_t total = 0;
+        while (total < expected) {
+          const size_t got = reader->Read(buf.owned.get() + total, expected - total);
+          if (got == 0) {
+            break;
+          }
+          total += got;
+        }
+        // Check if the file grew concurrently beyond `expected`.
+        char extra_probe[4096];
+        const size_t extra_got = (total == expected) ? reader->Read(extra_probe, sizeof(extra_probe)) : 0;
+        if (extra_got == 0) {
+          buf.data = buf.owned.get();
+          buf.size = total;
+          return buf;
+        }
+        buf.fallback.reserve(total + extra_got + 65536);
+        buf.fallback.insert(buf.fallback.end(), buf.owned.get(), buf.owned.get() + total);
+        buf.fallback.insert(buf.fallback.end(), extra_probe, extra_probe + extra_got);
+        buf.owned.reset();
+        std::vector<char> chunk(4 * 1024 * 1024);
+        size_t got = 0;
+        while ((got = reader->Read(chunk.data(), chunk.size())) > 0) {
+          buf.fallback.insert(buf.fallback.end(), chunk.data(), chunk.data() + got);
+        }
+        buf.data = buf.fallback.data();
+        buf.size = buf.fallback.size();
+        return buf;
+      }
+    }
+  }
+  std::vector<char> chunk(4 * 1024 * 1024);
+  size_t got = 0;
+  while ((got = reader->Read(chunk.data(), chunk.size())) > 0) {
+    buf.fallback.insert(buf.fallback.end(), chunk.data(), chunk.data() + got);
+  }
+  buf.data = buf.fallback.data();
+  buf.size = buf.fallback.size();
+  return buf;
+}
+
+}  // namespace
+
+int FLC_BoosterCreateFromXGBoostJson(const char* json_str,
+                                     int64_t json_len,
+                                     const char** feature_names,
+                                     int num_feature_names,
+                                     int* out_num_iterations,
+                                     BoosterHandle* out) {
+  API_BEGIN();
+  if (json_len < 0) {
+    throw std::invalid_argument("XGBoost JSON length cannot be negative");
+  }
+  std::vector<std::string> names_storage;
+  const std::vector<std::string>* names_ptr =
+      BuildFeatureNameOverride(feature_names, num_feature_names, &names_storage);
+  auto ret = std::unique_ptr<Booster>(new Booster(nullptr));
+  ret->LoadModelFromXGBoostJson(json_str, static_cast<size_t>(json_len), names_ptr);
+  *out_num_iterations = ret->GetBoosting()->GetCurrentIteration();
+  *out = ret.release();
+  API_END();
+}
+
+int FLC_BoosterCreateFromXGBoostFile(const char* filename,
+                                     const char** feature_names,
+                                     int num_feature_names,
+                                     int* out_num_iterations,
+                                     BoosterHandle* out) {
+  API_BEGIN();
+  std::vector<std::string> names_storage;
+  const std::vector<std::string>* names_ptr =
+      BuildFeatureNameOverride(feature_names, num_feature_names, &names_storage);
+  const OwnedByteBuffer content = ReadModelJsonFile(filename);
+  auto ret = std::unique_ptr<Booster>(new Booster(nullptr));
+  ret->LoadModelFromXGBoostJson(content.data, content.size, names_ptr);
+  *out_num_iterations = ret->GetBoosting()->GetCurrentIteration();
+  *out = ret.release();
+  API_END();
+}
+
+int FLC_BoosterCreateFromCatBoostJson(const char* json_str,
+                                      int64_t json_len,
+                                      const char** feature_names,
+                                      int num_feature_names,
+                                      int* out_num_iterations,
+                                      BoosterHandle* out) {
+  API_BEGIN();
+  if (json_len < 0) {
+    throw std::invalid_argument("CatBoost JSON length cannot be negative");
+  }
+  std::vector<std::string> names_storage;
+  const std::vector<std::string>* names_ptr =
+      BuildFeatureNameOverride(feature_names, num_feature_names, &names_storage);
+  auto ret = std::unique_ptr<Booster>(new Booster(nullptr));
+  ret->LoadModelFromCatBoostJson(json_str, static_cast<size_t>(json_len), names_ptr);
+  *out_num_iterations = ret->GetBoosting()->GetCurrentIteration();
+  *out = ret.release();
+  API_END();
+}
+
+int FLC_BoosterCreateFromCatBoostFile(const char* filename,
+                                      const char** feature_names,
+                                      int num_feature_names,
+                                      int* out_num_iterations,
+                                      BoosterHandle* out) {
+  API_BEGIN();
+  std::vector<std::string> names_storage;
+  const std::vector<std::string>* names_ptr =
+      BuildFeatureNameOverride(feature_names, num_feature_names, &names_storage);
+  const OwnedByteBuffer content = ReadModelJsonFile(filename);
+  auto ret = std::unique_ptr<Booster>(new Booster(nullptr));
+  ret->LoadModelFromCatBoostJson(content.data, content.size, names_ptr);
   *out_num_iterations = ret->GetBoosting()->GetCurrentIteration();
   *out = ret.release();
   API_END();
