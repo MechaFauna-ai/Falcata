@@ -393,11 +393,10 @@ static inline void FillColumnNumericTile(const ColumnArrayDesc& col, int32_t row
   const uint8_t* mask = (col.na_mask != nullptr) ? (col.na_mask + row_start) : nullptr;
   const bool contiguous = IsAlignedContiguous<T>(col);
   const bool neg_is_na = col.neg_is_na;
-  constexpr bool kIsFloat = std::is_floating_point_v<T> || IsHalf;
 
   auto emit = [&](auto get_elem) {
     if (mask == nullptr) {
-      if constexpr (kIsFloat) {
+      if constexpr (std::is_floating_point_v<T> || IsHalf) {
         if (!need_sanitize) {
           for (int32_t r = 0; r < count; ++r) {
             dst[static_cast<size_t>(r) * dst_stride] = ConvertColumnVal<T, IsHalf, IsBool>(get_elem(r), false);
@@ -425,7 +424,7 @@ static inline void FillColumnNumericTile(const ColumnArrayDesc& col, int32_t row
         }
       }
     } else {
-      if constexpr (kIsFloat) {
+      if constexpr (std::is_floating_point_v<T> || IsHalf) {
         if (!need_sanitize) {
           for (int32_t r = 0; r < count; ++r) {
             dst[static_cast<size_t>(r) * dst_stride] =
@@ -607,7 +606,7 @@ template <typename T, bool IsHalf = false, bool IsBool = false>
 static inline void PushColumnRangeTyped(const ColumnArrayDesc& col, const Dataset::ColumnPushHandle& handle,
                                         const uint32_t* lut, uint32_t nan_bin, int tid,
                                         data_size_t r0, data_size_t r1) {
-  constexpr data_size_t kBlock = 512;
+  static constexpr data_size_t kBlock = 512;
   uint32_t bins[kBlock];
   const double kNaN = std::numeric_limits<double>::quiet_NaN();
   const float kNaNF = static_cast<float>(kNaN);
@@ -2454,7 +2453,7 @@ class Booster {
       return;
     }
 
-    constexpr int32_t kMaxColTileRows = 64;
+    static constexpr int32_t kMaxColTileRows = 64;
     const int tile_stride = PaddedStageRowStride(num_feature);
     const size_t row_bytes = std::max<size_t>(1, static_cast<size_t>(tile_stride)) * sizeof(double);
     int32_t tile_rows = std::max<int32_t>(
