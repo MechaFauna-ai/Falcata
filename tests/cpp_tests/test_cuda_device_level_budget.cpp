@@ -55,10 +55,11 @@ void CheckSelection(const std::vector<double>& gains, const std::vector<bool>& v
   while ((1 << level) < leaves) ++level;
   const int cursor = leaves - 1;
   DeviceBuffer<CUDASplitInfo> best(leaves);
-  DeviceBuffer<data_size_t> counts(leaves), starts(leaves);
+  DeviceBuffer<data_size_t> counts(2 * leaves), starts(leaves);
   DeviceBuffer<CUDADeviceLevelState> device_state(1);
   DeviceBuffer<CUDATreeBatchSplit> batch(leaves);
   DeviceBuffer<CUDAHybridApplyDescriptor> descs(2 * leaves);
+  DeviceBuffer<Falcata::CUDAHybridPairDescriptor> pair_descs(leaves);
   DeviceBuffer<CUDALeafSplitsStruct> slots(2 * leaves);
   DeviceBuffer<CUDAHybridGraphFeatureMeta> device_meta(1);
   DeviceBuffer<CUDAHybridGraphFeatureSource> device_source(1);
@@ -72,7 +73,7 @@ void CheckSelection(const std::vector<double>& gains, const std::vector<bool>& v
   DeviceBuffer<int2> select_gaps(global_select ? 2 * leaves : 1);
   DeviceBuffer<CUDASplitInfo> split_info_journal(2 * leaves);
   std::vector<CUDASplitInfo> splits(leaves);
-  std::vector<data_size_t> host_counts(leaves), host_starts(leaves);
+  std::vector<data_size_t> host_counts(2 * leaves, 4), host_starts(leaves);
   std::vector<int> expected;
   int next_start = 0;
   for (int leaf = 0; leaf < leaves; ++leaf) {
@@ -103,7 +104,7 @@ void CheckSelection(const std::vector<double>& gains, const std::vector<bool>& v
     expected.resize(rejected ? 0 : static_cast<size_t>(budget - leaves));
   }
   ASSERT_EQ(cudaMemcpy(best.data(), splits.data(), leaves * sizeof(CUDASplitInfo), cudaMemcpyHostToDevice), cudaSuccess);
-  ASSERT_EQ(cudaMemcpy(counts.data(), host_counts.data(), leaves * sizeof(data_size_t), cudaMemcpyHostToDevice), cudaSuccess);
+  ASSERT_EQ(cudaMemcpy(counts.data(), host_counts.data(), 2 * leaves * sizeof(data_size_t), cudaMemcpyHostToDevice), cudaSuccess);
   ASSERT_EQ(cudaMemcpy(starts.data(), host_starts.data(), leaves * sizeof(data_size_t), cudaMemcpyHostToDevice), cudaSuccess);
   DeviceBuffer<int> block_start(leaves + 1);  // the block map (the reset sets this pointer in production)
   CUDADeviceLevelState state{};
@@ -133,7 +134,13 @@ void CheckSelection(const std::vector<double>& gains, const std::vector<bool>& v
   cfg.leaf_data_start = starts.data();
   cfg.tree_batch_splits = batch.data();
   cfg.apply_descs = descs.data();
+  cfg.pair_descs = pair_descs.data();
   cfg.pair_slots = slots.data();
+  cfg.shape.block_y = 1;
+  cfg.construct_min_grid_dim_y = 1;
+  cfg.construct_min_rows_per_thread = 1;
+  cfg.construct_saturation_floor = 1;
+  cfg.num_grad_quant_bins = 255;
   cfg.feature_meta = device_meta.data();
   cfg.feature_source = device_source.data();
   cfg.real_thresholds = thresholds.data();
@@ -227,7 +234,37 @@ void CheckSelection(const std::vector<double>& gains, const std::vector<bool>& v
     EXPECT_EQ(d.num_data_in_leaf, host_counts[leaf]);
   }
   EXPECT_EQ(state.num_gaps, gap);
-  if (!final_depth || selective) return;
+  if (selective) return;
+  if (!final_depth) {
+    // Non-final level: exercise DeviceLevelPairsBlock's live-pair descriptor generation and block reduction,
+    // including CUDA graph capture + replay on the indirect path.
+    if (indirect) {
+      cudaStream_t stream = nullptr;
+      cudaGraph_t graph = nullptr;
+      cudaGraphExec_t exec = nullptr;
+      ASSERT_EQ(cudaStreamCreate(&stream), cudaSuccess);
+      ASSERT_EQ(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal), cudaSuccess);
+      LaunchDeviceLevelPairs(cfg, level, leaves, stream, cfg_device);
+      ASSERT_EQ(cudaStreamEndCapture(stream, &graph), cudaSuccess);
+      ASSERT_EQ(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0), cudaSuccess);
+      ASSERT_EQ(cudaGraphLaunch(exec, stream), cudaSuccess);
+      ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+      ASSERT_EQ(cudaGraphExecDestroy(exec), cudaSuccess);
+      ASSERT_EQ(cudaGraphDestroy(graph), cudaSuccess);
+      ASSERT_EQ(cudaStreamDestroy(stream), cudaSuccess);
+    } else {
+      LaunchDeviceLevelPairs(cfg, level, leaves, nullptr, cfg_device);
+      ASSERT_EQ(cudaGetLastError(), cudaSuccess);
+    }
+    ASSERT_EQ(cudaMemcpy(&state, device_state.data(), sizeof(state), cudaMemcpyDeviceToHost), cudaSuccess);
+    EXPECT_EQ(state.live_splits, static_cast<int>(expected.size()));
+    EXPECT_EQ(state.live_pairs, static_cast<int>(expected.size()));
+    if (!expected.empty()) {
+      EXPECT_GT(state.construct_total_blocks, 0);
+      EXPECT_GT(state.max_smaller, 0);
+    }
+    return;
+  }
   // No child search at the final depth, while live_splits remains available to the tree record.
   LaunchDeviceLevelPairs(cfg, level, leaves, nullptr, cfg_device);
   ASSERT_EQ(cudaGetLastError(), cudaSuccess);
@@ -318,13 +355,19 @@ TEST(CUDADeviceLevelBudget, SelectiveLevelsApplyWhileR1HoldsAndStopAtTheFirstBin
 
 TEST(CUDADeviceLevelBudget, IndirectWideSelectAndPairsRespectKernelThreadLimit) {
   // Exercise indirect (cfg_device != nullptr) shared-memory and global-scratch selects at wide levels where
-  // DeviceLevelThreads(max_splits) asks for 1024 threads; kernels that compile past 64 registers must clamp cleanly
-  // to attr.maxThreadsPerBlock instead of failing with cudaErrorLaunchOutOfResources.
+  // DeviceLevelThreads(max_splits) asks for 1024 threads, across both final-depth and non-final-depth (live pairs)
+  // plus selective paths; kernels that compile past 64 registers must clamp cleanly to attr.maxThreadsPerBlock
+  // instead of failing with cudaErrorLaunchOutOfResources.
   for (const int leaves : {512, 1024, 2048, 4096}) {
-    SCOPED_TRACE(::testing::Message() << "indirect leaves=" << leaves);
+    SCOPED_TRACE(::testing::Message() << "indirect final leaves=" << leaves);
     CheckSelection(std::vector<double>(leaves, 7.0), std::vector<bool>(leaves, true), 2 * leaves - 1, true, false,
                    true);
   }
+  for (const int leaves : {512, 1024}) {
+    SCOPED_TRACE(::testing::Message() << "indirect non-final leaves=" << leaves);
+    CheckSelection(std::vector<double>(leaves, 7.0), std::vector<bool>(leaves, true), 2 * leaves, false, false, true);
+  }
+  CheckSelection(std::vector<double>(2048, 3.0), std::vector<bool>(2048, true), 4096, true, true, true);
 }
 
 TEST(CUDADeviceLevelBudget, BynodeChunkCapKeepsTaskOffsetsInIntRange) {
