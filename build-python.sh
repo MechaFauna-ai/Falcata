@@ -173,36 +173,6 @@ create_isolated_source_dir() {
     cp \
         external_libs/nccl/* \
         ./falcata-python/external_libs/nccl/
-
-    #############
-    # nanoarrow #
-    #############
-    mkdir -p ./falcata-python/external_libs/nanoarrow
-    cp \
-        external_libs/nanoarrow/CMakeLists.txt \
-        external_libs/nanoarrow/LICENSE.txt \
-        external_libs/nanoarrow/NOTICE.txt \
-        ./falcata-python/external_libs/nanoarrow/
-    cp -R \
-        external_libs/nanoarrow/cmake \
-        ./falcata-python/external_libs/nanoarrow/cmake/
-    mkdir -p ./falcata-python/external_libs/nanoarrow/src/nanoarrow
-    cp \
-        external_libs/nanoarrow/src/nanoarrow/nanoarrow.h \
-        external_libs/nanoarrow/src/nanoarrow/nanoarrow.hpp \
-        external_libs/nanoarrow/src/nanoarrow/nanoarrow_config.h.in \
-        ./falcata-python/external_libs/nanoarrow/src/nanoarrow/
-    mkdir -p ./falcata-python/external_libs/nanoarrow/src/nanoarrow/common
-    cp -R \
-        external_libs/nanoarrow/src/nanoarrow/common/*.h \
-        ./falcata-python/external_libs/nanoarrow/src/nanoarrow/common
-    cp -R \
-        external_libs/nanoarrow/src/nanoarrow/common/*.c \
-        ./falcata-python/external_libs/nanoarrow/src/nanoarrow/common
-    mkdir -p ./falcata-python/external_libs/nanoarrow/src/nanoarrow/hpp
-    cp -R \
-        external_libs/nanoarrow/src/nanoarrow/hpp/*.hpp \
-        ./falcata-python/external_libs/nanoarrow/src/nanoarrow/hpp
 }
 
 create_isolated_source_dir
