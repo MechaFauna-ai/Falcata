@@ -1786,6 +1786,65 @@ FALCATA_C_EXPORT int FLC_BoosterPredictForMatSingleRowFast(FastConfigHandle fast
                                                              double* out_result);
 
 /*!
+ * \brief Initialize and return a ``FastConfigHandle`` for use with ``FLC_BoosterPredictForMatFast``.
+ *
+ * Pre-parses prediction parameters and pre-initializes the internal predictor so repeated single-row
+ * or multi-row dense matrix predictions avoid per-call config parsing and predictor construction.
+ * Release the ``FastConfig`` by passing its handle to ``FLC_FastConfigFree`` when no longer needed.
+ *
+ * \param handle Booster handle
+ * \param predict_type What should be predicted
+ *   - ``C_API_PREDICT_NORMAL``: normal prediction, with transform (if needed);
+ *   - ``C_API_PREDICT_RAW_SCORE``: raw score;
+ *   - ``C_API_PREDICT_LEAF_INDEX``: leaf index;
+ *   - ``C_API_PREDICT_CONTRIB``: feature contributions (SHAP values)
+ * \param start_iteration Start index of the iteration to predict
+ * \param num_iteration Number of iterations for prediction, <= 0 means no limit
+ * \param data_type Type of ``data`` pointer, can be ``C_API_DTYPE_FLOAT32``, ``C_API_DTYPE_FLOAT64``, ``C_API_DTYPE_INT8``, ``C_API_DTYPE_INT16``, ``C_API_DTYPE_UINT8``, ``C_API_DTYPE_UINT16`` or ``C_API_DTYPE_FLOAT16``
+ * \param ncol Number of columns
+ * \param is_row_major 1 for row-major, 0 for column-major
+ * \param parameter Other parameters for prediction, e.g. early stopping for prediction
+ * \param[out] out_num_pred_one_row Optional (may be nullptr) number of predicted values per row
+ * \param[out] out_fastConfig FastConfig object with which you can call ``FLC_BoosterPredictForMatFast``
+ * \return 0 when it succeeds, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_BoosterPredictForMatFastInit(BoosterHandle handle,
+                                                      const int predict_type,
+                                                      const int start_iteration,
+                                                      const int num_iteration,
+                                                      const int data_type,
+                                                      const int32_t ncol,
+                                                      const int is_row_major,
+                                                      const char* parameter,
+                                                      int64_t* out_num_pred_one_row,
+                                                      FastConfigHandle* out_fastConfig);
+
+/*!
+ * \brief Faster variant of ``FLC_BoosterPredictForMat`` supporting any ``nrow >= 0`` (single-row and batch).
+ *
+ * Reuses the pre-parsed configuration and pre-initialized predictor inside ``fastConfig_handle``
+ * created with ``FLC_BoosterPredictForMatFastInit``. Thread-safe for concurrent predictions on the
+ * same ``FastConfigHandle``; automatically refreshes if the booster is mutated, or fails if the
+ * per-row output width changed.
+ *
+ * \note
+ *   Concurrent calls on a shared handle with large batches each launch an OpenMP team; pass
+ *   ``num_threads=1`` in ``parameter`` when driving parallelism from caller threads.
+ *
+ * \param fastConfig_handle FastConfig object handle returned by ``FLC_BoosterPredictForMatFastInit``
+ * \param data Pointer to the dense matrix data (may be nullptr when ``nrow == 0``)
+ * \param nrow Number of rows (>= 0)
+ * \param[out] out_len Optional (may be nullptr) length of output result
+ * \param[out] out_result Pointer to pre-allocated array with predictions (may be nullptr when ``nrow == 0``)
+ * \return 0 when it succeeds, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_BoosterPredictForMatFast(FastConfigHandle fastConfig_handle,
+                                                  const void* data,
+                                                  const int32_t nrow,
+                                                  int64_t* out_len,
+                                                  double* out_result);
+
+/*!
  * \brief Make prediction for a new dataset presented in a form of array of pointers to rows.
  * \note
  * You should pre-allocate memory for ``out_result``:
