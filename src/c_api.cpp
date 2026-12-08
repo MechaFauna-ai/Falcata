@@ -1918,11 +1918,12 @@ class Booster {
       return;
     }
     const int num_feature = predictor.num_feature();
-    // Batches below kSerialBatchWork row x tree evaluations (tens of microseconds) run serially:
-    // waking the team costs more than it saves. Anything larger runs on the full team, never a
-    // smaller one: when a region asks libgomp for fewer threads than the previous one, the
-    // surplus pool threads exit and the next full-size region (e.g. a large batch) has to
-    // re-create them, so a per-call thread cap turns mixed batch sizes into thread churn.
+    // Batches below kSerialBatchWork row x tree evaluations run serially: waking the
+    // OpenMP team costs more than it saves (~100-500 us on hybrid CPUs vs ~65-120 us serial
+    // for 32-64 rows x 100 trees). Anything larger runs on the full team, never a smaller
+    // one: when a region asks libgomp for fewer threads than the previous one, the surplus
+    // pool threads exit and the next full-size region (e.g. a large batch) has to re-create
+    // them, so a per-call thread cap turns mixed batch sizes into thread churn.
     constexpr int64_t kSerialBatchWork = 8192;
     const int max_threads = OMP_NUM_THREADS();
     const int64_t work = static_cast<int64_t>(nrow) * std::max<int>(1, predictor.num_trees_in_range());
