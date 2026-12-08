@@ -317,7 +317,12 @@ __global__ void CUDAFillCompactDataFromColsKernel(
 // output run contiguously in 8 KB shared memory and writing it with aligned
 // 32-bit (128 B/warp) coalesced stores (eliminating partial-sector L2 RFOs and
 // 1-byte LSU bottlenecks).
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 750)
+// sm_75 (Turing) has max 1024 threads/SM (4 * 256); sm_80+ has >= 1536 (6 * 256).
+__global__ void __launch_bounds__(256, 4) CUDAFillCompactDataFromColsRunKernel(
+#else
 __global__ void __launch_bounds__(256, 6) CUDAFillCompactDataFromColsRunKernel(
+#endif
   const uint8_t* const* __restrict__ slot_src_col_ptr,
   const uint8_t* __restrict__ slot_src_bit_type,
   uint8_t* __restrict__ compact_data,
