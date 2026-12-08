@@ -39,4 +39,32 @@ OLD_RPATH=$(patchelf --print-rpath "$LIB")
 patchelf --set-rpath "${OLD_RPATH}:\$ORIGIN/../../nvidia/nccl/lib" "$LIB"
 python -m wheel pack /tmp/fal-wheel/* -d dist/
 rm -rf /tmp/fal-wheel
+
+# Refuse to hand over a wheel that lacks SASS for any listed architecture (or
+# the PTX of a -virtual entry): a build that quietly fell back to the build
+# host's GPU would otherwise ship sm_120 only. cuobjdump must come from the
+# CUDA 13 toolkit that built the library; older ones cannot read compressed
+# fatbins.
+FINAL="$REPAIRED"  # wheel pack rewrote it in place
+CUOBJDUMP="$(dirname "$(command -v nvcc)")/cuobjdump"
+CHECK_DIR=$(mktemp -d)
+python -c 'import sys, zipfile; zipfile.ZipFile(sys.argv[1]).extract("falcata/lib/lib_falcata.so", sys.argv[2])' "$FINAL" "$CHECK_DIR"
+ELF=$("$CUOBJDUMP" --list-elf "$CHECK_DIR/falcata/lib/lib_falcata.so" 2>/dev/null || true)
+PTX=$("$CUOBJDUMP" --list-ptx "$CHECK_DIR/falcata/lib/lib_falcata.so" 2>/dev/null || true)
+rm -rf "$CHECK_DIR"
+MISSING=""
+for a in $(echo "$ARCHS" | tr ';' ' '); do
+  n="${a%%-*}"
+  case "$a" in
+    *-virtual) echo "$PTX" | grep -q "\.sm_${n}\.ptx" || MISSING="$MISSING compute_${n}(PTX)" ;;
+    *-real) echo "$ELF" | grep -q "\.sm_${n}\.cubin" || MISSING="$MISSING sm_${n}" ;;
+    *) echo "$ELF" | grep -q "\.sm_${n}\.cubin" || MISSING="$MISSING sm_${n}"
+       echo "$PTX" | grep -q "\.sm_${n}\.ptx" || MISSING="$MISSING compute_${n}(PTX)" ;;
+  esac
+done
+if [ -n "$MISSING" ]; then
+  echo "ERROR: $FINAL is missing device code for:$MISSING (wanted ${ARCHS})" >&2
+  exit 1
+fi
+echo "device code OK: SASS $(echo "$ELF" | grep -o 'sm_[0-9a-z]*' | sort -uV | tr '\n' ' ')PTX $(echo "$PTX" | grep -o 'sm_[0-9a-z]*' | sort -uV | tr '\n' ' ')"
 du -h dist/*manylinux*.whl
