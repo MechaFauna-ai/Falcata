@@ -441,6 +441,20 @@ class GBDT : public GBDTBase {
   std::string DumpModel(int start_iteration, int num_iteration,
                         int feature_importance_type) const override;
 
+  void GetTreesToDataFrameSizes(int start_iteration,
+                                int num_iteration,
+                                int64_t* out_num_nodes,
+                                int64_t* out_node_index_buf_len,
+                                int64_t* out_cat_threshold_buf_len) const override;
+
+  void TreesToDataFrame(int start_iteration,
+                        int num_iteration,
+                        int64_t num_nodes,
+                        int64_t node_index_buf_len,
+                        int64_t cat_threshold_buf_len,
+                        const TreeDataFrameBuffers& bufs,
+                        uint32_t* out_flags) const override;
+
   /*!
   * \brief Translate model to if-else statement
   * \param num_iteration Number of iterations that want to translate, -1 means translate all

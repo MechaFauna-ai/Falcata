@@ -10,6 +10,7 @@
 #include <Falcata/utils/common.h>
 
 #include <algorithm>
+#include <cinttypes>
 #include <cstring>
 #include <limits>
 #include <string>
@@ -50,6 +51,33 @@ std::string JSONQuote(const std::string& s) {
   }
   out.push_back('"');
   return out;
+}
+
+// Compute the clamped [start_model, end_model) range in 64-bit arithmetic so
+// large start_iteration / num_iteration (e.g. INT_MAX) cannot overflow int.
+std::pair<int, int> ClampModelIterationRange(size_t num_models,
+                                             int num_tree_per_iteration,
+                                             int start_iteration,
+                                             int num_iteration) {
+  const int64_t total_models = static_cast<int64_t>(num_models);
+  if (total_models <= 0 || num_tree_per_iteration <= 0) {
+    return {0, 0};
+  }
+  const int64_t trees_per_iter = static_cast<int64_t>(num_tree_per_iteration);
+  const int64_t total_iteration = total_models / trees_per_iter;
+  const int64_t clamped_start_iter = std::min<int64_t>(
+      std::max<int64_t>(static_cast<int64_t>(start_iteration), 0),
+      total_iteration);
+  const int64_t start_model = std::min<int64_t>(clamped_start_iter * trees_per_iter, total_models);
+  int64_t end_model = total_models;
+  if (num_iteration > 0) {
+    const int64_t end_iter = clamped_start_iter + static_cast<int64_t>(num_iteration);
+    if (end_iter <= total_iteration) {
+      end_model = std::min<int64_t>(end_iter * trees_per_iter, total_models);
+    }
+  }
+  end_model = std::max(start_model, end_model);
+  return {static_cast<int>(start_model), static_cast<int>(end_model)};
 }
 
 }  // namespace
@@ -168,6 +196,151 @@ std::string GBDT::DumpModel(int start_iteration, int num_iteration, int feature_
   str_buf << "}" << '\n';
 
   return str_buf.str();
+}
+
+void GBDT::GetTreesToDataFrameSizes(int start_iteration,
+                                    int num_iteration,
+                                    int64_t* out_num_nodes,
+                                    int64_t* out_node_index_buf_len,
+                                    int64_t* out_cat_threshold_buf_len) const {
+  const auto model_range = ClampModelIterationRange(
+      models_.size(), num_tree_per_iteration_, start_iteration, num_iteration);
+  const int start_model = model_range.first;
+  const int end_model = model_range.second;
+  int64_t total_nodes = 0;
+  int64_t total_node_bytes = 0;
+  int64_t total_cat_bytes = 0;
+  for (int i = start_model; i < end_model; ++i) {
+    int64_t n_nodes = 0;
+    int64_t n_node_bytes = 0;
+    int64_t n_cat_bytes = 0;
+    models_[i]->GetDataFrameExportSizes(i, &n_nodes, &n_node_bytes, &n_cat_bytes);
+    total_nodes += n_nodes;
+    total_node_bytes += n_node_bytes;
+    total_cat_bytes += n_cat_bytes;
+  }
+  *out_num_nodes = total_nodes;
+  *out_node_index_buf_len = total_node_bytes;
+  *out_cat_threshold_buf_len = total_cat_bytes;
+}
+
+void GBDT::TreesToDataFrame(int start_iteration,
+                            int num_iteration,
+                            int64_t num_nodes,
+                            int64_t node_index_buf_len,
+                            int64_t cat_threshold_buf_len,
+                            const TreeDataFrameBuffers& bufs,
+                            uint32_t* out_flags) const {
+  const auto model_range = ClampModelIterationRange(
+      models_.size(), num_tree_per_iteration_, start_iteration, num_iteration);
+  const int start_model = model_range.first;
+  const int end_model = model_range.second;
+  const int num_trees = end_model - start_model;
+
+  std::vector<int64_t> row_offsets(static_cast<size_t>(num_trees) + 1, 0);
+  std::vector<int64_t> node_byte_offsets(static_cast<size_t>(num_trees) + 1, 0);
+  std::vector<int64_t> cat_byte_offsets(static_cast<size_t>(num_trees) + 1, 0);
+
+  for (int t = 0; t < num_trees; ++t) {
+    int64_t n_nodes = 0;
+    int64_t n_node_bytes = 0;
+    int64_t n_cat_bytes = 0;
+    models_[start_model + t]->GetDataFrameExportSizes(
+        start_model + t, &n_nodes, &n_node_bytes, &n_cat_bytes);
+    row_offsets[t + 1] = row_offsets[t] + n_nodes;
+    node_byte_offsets[t + 1] = node_byte_offsets[t] + n_node_bytes;
+    cat_byte_offsets[t + 1] = cat_byte_offsets[t] + n_cat_bytes;
+  }
+
+  const int64_t total_nodes = row_offsets[num_trees];
+  const int64_t total_node_bytes = node_byte_offsets[num_trees];
+  const int64_t total_cat_bytes = cat_byte_offsets[num_trees];
+
+  if (num_nodes != total_nodes) {
+    Log::Fatal(
+        "TreesToDataFrame num_nodes mismatch: provided %" PRId64 ", required %" PRId64,
+        num_nodes, total_nodes);
+  }
+  if (node_index_buf_len != total_node_bytes) {
+    Log::Fatal(
+        "TreesToDataFrame node_index_buf_len mismatch: provided %" PRId64 ", required %" PRId64,
+        node_index_buf_len, total_node_bytes);
+  }
+  if (cat_threshold_buf_len != total_cat_bytes) {
+    Log::Fatal(
+        "TreesToDataFrame cat_threshold_buf_len mismatch: provided %" PRId64 ", required %" PRId64,
+        cat_threshold_buf_len, total_cat_bytes);
+  }
+  if (total_nodes > static_cast<int64_t>(std::numeric_limits<int32_t>::max() - 1)) {
+    Log::Fatal(
+        "TreesToDataFrame exceeded maximum supported node count (%" PRId64 ")",
+        total_nodes);
+  }
+
+  if (total_nodes == 0) {
+    if (bufs.node_index_offsets != nullptr) {
+      bufs.node_index_offsets[0] = 0;
+    }
+    if (bufs.cat_threshold_offsets != nullptr) {
+      bufs.cat_threshold_offsets[0] = 0;
+    }
+    if (out_flags != nullptr) {
+      *out_flags = 0;
+    }
+    return;
+  }
+
+  CHECK_NOTNULL(bufs.tree_index);
+  CHECK_NOTNULL(bufs.node_depth);
+  CHECK_NOTNULL(bufs.node_index_offsets);
+  CHECK_NOTNULL(bufs.node_index_buf);
+  CHECK_NOTNULL(bufs.left_child_row);
+  CHECK_NOTNULL(bufs.right_child_row);
+  CHECK_NOTNULL(bufs.parent_row);
+  CHECK_NOTNULL(bufs.split_feature);
+  CHECK_NOTNULL(bufs.split_gain);
+  CHECK_NOTNULL(bufs.threshold);
+  CHECK_NOTNULL(bufs.decision_type);
+  CHECK_NOTNULL(bufs.missing_direction);
+  CHECK_NOTNULL(bufs.missing_type);
+  CHECK_NOTNULL(bufs.value);
+  CHECK_NOTNULL(bufs.weight);
+  CHECK_NOTNULL(bufs.count);
+  if (total_cat_bytes > 0) {
+    CHECK_NOTNULL(bufs.cat_threshold_offsets);
+    CHECK_NOTNULL(bufs.cat_threshold_buf);
+  }
+
+  std::vector<uint32_t> tree_flags(static_cast<size_t>(num_trees), 0);
+  OMP_INIT_EX();
+  #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(dynamic, 16) if (total_nodes >= 16384 && num_trees >= 4)
+  for (int t = 0; t < num_trees; ++t) {
+    OMP_LOOP_EX_BEGIN();
+    tree_flags[t] = models_[start_model + t]->ExportToDataFrameColumns(
+        start_model + t, row_offsets[t], node_byte_offsets[t], cat_byte_offsets[t], bufs);
+    OMP_LOOP_EX_END();
+  }
+  OMP_THROW_EX();
+
+  bufs.node_index_offsets[total_nodes] = total_node_bytes;
+  if (bufs.cat_threshold_offsets != nullptr) {
+    bufs.cat_threshold_offsets[total_nodes] = total_cat_bytes;
+  }
+
+  if (out_flags != nullptr) {
+    constexpr uint32_t kHasMask =
+        kTreeDataFrameFlagHasSplit | kTreeDataFrameFlagHasSingleNodeTree |
+        kTreeDataFrameFlagHasNumericSplit | kTreeDataFrameFlagHasCategoricalSplit;
+    constexpr uint32_t kAllMask =
+        kTreeDataFrameFlagAllWeightsInt | kTreeDataFrameFlagAllValuesInt;
+    uint32_t combined_has = 0;
+    uint32_t combined_all = kAllMask;
+    for (int t = 0; t < num_trees; ++t) {
+      combined_has |= (tree_flags[t] & kHasMask);
+      combined_all &= (tree_flags[t] & kAllMask);
+    }
+    *out_flags = combined_has | combined_all;
+  }
 }
 
 std::string GBDT::ModelToIfElse(int num_iteration) const {

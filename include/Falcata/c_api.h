@@ -55,6 +55,13 @@ typedef void* DatasetBuilderHandle; /*!< \brief Handle of a chunked device datas
 #define C_API_FEATURE_IMPORTANCE_SPLIT (0)  /*!< \brief Split type of feature importance. */
 #define C_API_FEATURE_IMPORTANCE_GAIN  (1)  /*!< \brief Gain type of feature importance. */
 
+#define C_API_TREES_DF_FLAG_HAS_SPLIT             (1U << 0)  /*!< \brief At least one tree has a split node. */
+#define C_API_TREES_DF_FLAG_HAS_SINGLE_NODE_TREE  (1U << 1)  /*!< \brief At least one tree has only a single leaf node. */
+#define C_API_TREES_DF_FLAG_HAS_NUMERIC_SPLIT     (1U << 2)  /*!< \brief At least one split node is numerical. */
+#define C_API_TREES_DF_FLAG_HAS_CATEGORICAL_SPLIT (1U << 3)  /*!< \brief At least one split node is categorical. */
+#define C_API_TREES_DF_FLAG_ALL_WEIGHTS_INT       (1U << 4)  /*!< \brief All non-null node weights are exact JSON integers. */
+#define C_API_TREES_DF_FLAG_ALL_VALUES_INT        (1U << 5)  /*!< \brief All node values are exact JSON integers. */
+
 #if defined(_MSC_VER)
 #  define FALCATA_DEPRECATED(msg) __declspec(deprecated(msg))  /*!< \brief Deprecated function. */
 #elif defined(__GNUC__) || defined(__clang__)
@@ -2068,6 +2075,78 @@ FALCATA_C_EXPORT int FLC_BoosterDumpModel(BoosterHandle handle,
                                             int64_t buffer_len,
                                             int64_t* out_len,
                                             char* out_str);
+
+/*!
+ * \brief Query required buffer sizes for exporting booster trees into columnar dataframe arrays.
+ * \param handle Handle of booster
+ * \param start_iteration Start index of the iteration that should be exported
+ * \param num_iteration Number of iterations that should be exported, <= 0 means export all
+ * \param[out] out_num_nodes Total number of tree nodes (rows in the dataframe)
+ * \param[out] out_node_index_buf_len Total byte length required for ``out_node_index_buf``
+ * \param[out] out_cat_threshold_buf_len Total byte length required for ``out_cat_threshold_buf`` (0 if no categorical splits)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_BoosterGetTreesToDataFrameSizes(BoosterHandle handle,
+                                                         int start_iteration,
+                                                         int num_iteration,
+                                                         int64_t* out_num_nodes,
+                                                         int64_t* out_node_index_buf_len,
+                                                         int64_t* out_cat_threshold_buf_len);
+
+/*!
+ * \brief Export booster trees directly into pre-allocated columnar arrays matching ``Booster.trees_to_dataframe()``.
+ * \param handle Handle of booster
+ * \param start_iteration Start index of the iteration that should be exported
+ * \param num_iteration Number of iterations that should be exported, <= 0 means export all
+ * \param num_nodes Length (in rows) of the node arrays, must equal ``out_num_nodes`` from ``FLC_BoosterGetTreesToDataFrameSizes``
+ * \param node_index_buf_len Length (in bytes) of ``out_node_index_buf``, must equal ``out_node_index_buf_len`` from ``FLC_BoosterGetTreesToDataFrameSizes``
+ * \param cat_threshold_buf_len Length (in bytes) of ``out_cat_threshold_buf``, must equal ``out_cat_threshold_buf_len`` from ``FLC_BoosterGetTreesToDataFrameSizes`` (0 when no categorical bytes are needed)
+ * \param[out] out_tree_index Array of length ``num_nodes`` receiving 0-based tree indices
+ * \param[out] out_node_depth Array of length ``num_nodes`` receiving 1-based node depths
+ * \param[out] out_node_index_offsets Array of length ``num_nodes + 1`` receiving byte offsets into ``out_node_index_buf``
+ * \param[out] out_node_index_buf Buffer of length ``node_index_buf_len`` receiving concatenated ASCII node index strings (e.g., ``"0-S0"``, ``"0-L1"``)
+ * \param[out] out_left_child_row Array of length ``num_nodes`` receiving row indices of left children, or -1 for leaves
+ * \param[out] out_right_child_row Array of length ``num_nodes`` receiving row indices of right children, or -1 for leaves
+ * \param[out] out_parent_row Array of length ``num_nodes`` receiving row indices of parents, or -1 for roots
+ * \param[out] out_split_feature Array of length ``num_nodes`` receiving 0-based split feature indices, or -1 for leaves
+ * \param[out] out_split_gain Array of length ``num_nodes`` receiving split gains, or NaN for leaves
+ * \param[out] out_threshold Array of length ``num_nodes`` receiving numerical split thresholds, or NaN for leaves and categorical splits
+ * \param[out] out_cat_threshold_offsets Optional array of length ``num_nodes + 1`` receiving byte offsets into ``out_cat_threshold_buf`` (may be NULL if ``cat_threshold_buf_len == 0``)
+ * \param[out] out_cat_threshold_buf Optional buffer of length ``cat_threshold_buf_len`` receiving concatenated ``"||"``-joined categorical thresholds (may be NULL if ``cat_threshold_buf_len == 0``)
+ * \param[out] out_decision_type Array of length ``num_nodes`` receiving codes: 0=leaf/null, 1=``"<="``, 2=``"=="``
+ * \param[out] out_missing_direction Array of length ``num_nodes`` receiving codes: 0=leaf/null, 1=``"right"``, 2=``"left"``
+ * \param[out] out_missing_type Array of length ``num_nodes`` receiving codes: 0=leaf/null, 1=``"None"``, 2=``"Zero"``, 3=``"NaN"``
+ * \param[out] out_value Array of length ``num_nodes`` receiving internal or leaf values
+ * \param[out] out_weight Array of length ``num_nodes`` receiving internal or leaf weights, or NaN for single-node trees
+ * \param[out] out_count Array of length ``num_nodes`` receiving internal or leaf counts, or -1 for single-node trees
+ * \param[out] out_flags Optional pointer receiving a bitmask of ``C_API_TREES_DF_FLAG_*`` summary flags (may be NULL)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_BoosterTreesToDataFrame(BoosterHandle handle,
+                                                 int start_iteration,
+                                                 int num_iteration,
+                                                 int64_t num_nodes,
+                                                 int64_t node_index_buf_len,
+                                                 int64_t cat_threshold_buf_len,
+                                                 int64_t* out_tree_index,
+                                                 int64_t* out_node_depth,
+                                                 int64_t* out_node_index_offsets,
+                                                 char* out_node_index_buf,
+                                                 int32_t* out_left_child_row,
+                                                 int32_t* out_right_child_row,
+                                                 int32_t* out_parent_row,
+                                                 int32_t* out_split_feature,
+                                                 double* out_split_gain,
+                                                 double* out_threshold,
+                                                 int64_t* out_cat_threshold_offsets,
+                                                 char* out_cat_threshold_buf,
+                                                 int8_t* out_decision_type,
+                                                 int8_t* out_missing_direction,
+                                                 int8_t* out_missing_type,
+                                                 double* out_value,
+                                                 double* out_weight,
+                                                 int64_t* out_count,
+                                                 uint32_t* out_flags);
 
 /*!
  * \brief Get leaf value.

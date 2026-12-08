@@ -10,9 +10,10 @@
 #include <Falcata/utils/threading.h>
 
 #include <algorithm>
+#include <cmath>
+#include <cstring>
 #include <functional>
 #include <iomanip>
-#include <cmath>
 #include <limits>
 #include <sstream>
 #include <string>
@@ -1194,6 +1195,308 @@ std::string Tree::NodeToJSON(int root) const {
     }
   }
   return str_buf.str();
+}
+
+namespace {
+
+inline int UintDigits(uint64_t v) {
+  int d = 1;
+  while (v >= 10) {
+    v /= 10;
+    ++d;
+  }
+  return d;
+}
+
+// Sum of decimal digit lengths for all integers in [0, count).
+inline int64_t SumUintDigits(int count) {
+  if (count <= 0) {
+    return 0;
+  }
+  int64_t total = 0;
+  int64_t start = 0;
+  int64_t limit = 10;
+  int digits = 1;
+  while (start < count) {
+    const int64_t end = std::min<int64_t>(count, limit);
+    total += (end - start) * digits;
+    start = end;
+    limit *= 10;
+    ++digits;
+  }
+  return total;
+}
+
+inline char* WriteUint(uint64_t v, char* dst) {
+  char tmp[24];
+  int len = 0;
+  do {
+    tmp[len++] = static_cast<char>('0' + (v % 10));
+    v /= 10;
+  } while (v != 0);
+  for (int i = len - 1; i >= 0; --i) {
+    *dst++ = tmp[i];
+  }
+  return dst;
+}
+
+inline int64_t CatThresholdFormattedLen(const uint32_t* bits, int num_words) {
+  int64_t total = 0;
+  bool first = true;
+  for (int w_idx = 0; w_idx < num_words; ++w_idx) {
+    const uint32_t w = bits[w_idx];
+    if (w == 0) {
+      continue;
+    }
+    const int base = w_idx * 32;
+    for (int b = 0; b < 32; ++b) {
+      if ((w >> b) & 1u) {
+        if (!first) {
+          total += 2;
+        }
+        total += UintDigits(static_cast<uint64_t>(base + b));
+        first = false;
+      }
+    }
+  }
+  return total;
+}
+
+inline char* WriteCatThreshold(const uint32_t* bits, int num_words, char* dst) {
+  bool first = true;
+  for (int w_idx = 0; w_idx < num_words; ++w_idx) {
+    const uint32_t w = bits[w_idx];
+    if (w == 0) {
+      continue;
+    }
+    const int base = w_idx * 32;
+    for (int b = 0; b < 32; ++b) {
+      if ((w >> b) & 1u) {
+        if (!first) {
+          *dst++ = '|';
+          *dst++ = '|';
+        }
+        dst = WriteUint(static_cast<uint64_t>(base + b), dst);
+        first = false;
+      }
+    }
+  }
+  return dst;
+}
+
+// Matches std::stringstream << std::setprecision(17) producing an integer literal
+// (no decimal point or exponent) so json.loads() parses it as a Python int.
+inline bool IsJsonIntegerDouble(double x) {
+  return std::isfinite(x) && x == std::trunc(x) && std::abs(x) < 1e17;
+}
+
+}  // namespace
+
+void Tree::GetDataFrameExportSizes(int tree_idx,
+                                   int64_t* out_num_nodes,
+                                   int64_t* out_node_index_buf_len,
+                                   int64_t* out_cat_threshold_buf_len) const {
+  CHECK_GE(tree_idx, 0);
+  if (leaf_value_dim_ > 1) {
+    Log::Fatal(
+        "TreesToDataFrame does not support vector leaves (leaf_value_dim=%d).",
+        leaf_value_dim_);
+  }
+  const int tree_digits = UintDigits(static_cast<uint64_t>(tree_idx));
+  if (num_leaves_ <= 1) {
+    *out_num_nodes = 1;
+    // "{tree_idx}-L0"
+    *out_node_index_buf_len = static_cast<int64_t>(tree_digits) + 3;
+    *out_cat_threshold_buf_len = 0;
+    return;
+  }
+  const int num_splits = num_leaves_ - 1;
+  const int64_t num_nodes = static_cast<int64_t>(num_leaves_) + num_splits;
+  *out_num_nodes = num_nodes;
+  // Each node is "{tree_idx}-S{s}" or "{tree_idx}-L{l}" (prefix "{tree_idx}-S"/"-L" has tree_digits + 2 bytes).
+  *out_node_index_buf_len =
+      num_nodes * (static_cast<int64_t>(tree_digits) + 2) +
+      SumUintDigits(num_splits) + SumUintDigits(num_leaves_);
+  int64_t cat_bytes = 0;
+  if (num_cat_ > 0) {
+    for (int s = 0; s < num_splits; ++s) {
+      if (GetDecisionType(decision_type_[s], kCategoricalMask)) {
+        const int cat_idx = static_cast<int>(threshold_[s]);
+        CHECK_GE(cat_idx, 0);
+        CHECK_LT(cat_idx + 1, static_cast<int>(cat_boundaries_.size()));
+        const int start = cat_boundaries_[cat_idx];
+        const int end = cat_boundaries_[cat_idx + 1];
+        cat_bytes += CatThresholdFormattedLen(cat_threshold_.data() + start, end - start);
+      }
+    }
+  }
+  *out_cat_threshold_buf_len = cat_bytes;
+}
+
+uint32_t Tree::ExportToDataFrameColumns(int tree_idx,
+                                        int64_t row_offset,
+                                        int64_t node_index_byte_offset,
+                                        int64_t cat_threshold_byte_offset,
+                                        const TreeDataFrameBuffers& bufs) const {
+  const double kNaN = std::numeric_limits<double>::quiet_NaN();
+  char prefix_buf[24];
+  char* prefix_end = WriteUint(static_cast<uint64_t>(tree_idx), prefix_buf);
+  *prefix_end++ = '-';
+  const size_t prefix_len = static_cast<size_t>(prefix_end - prefix_buf);
+
+  if (num_leaves_ <= 1) {
+    const int64_t r = row_offset;
+    bufs.tree_index[r] = static_cast<int64_t>(tree_idx);
+    bufs.node_depth[r] = 1;
+    bufs.node_index_offsets[r] = node_index_byte_offset;
+    char* p = bufs.node_index_buf + node_index_byte_offset;
+    std::memcpy(p, prefix_buf, prefix_len);
+    p += prefix_len;
+    *p++ = 'L';
+    *p++ = '0';
+    bufs.left_child_row[r] = -1;
+    bufs.right_child_row[r] = -1;
+    bufs.parent_row[r] = -1;
+    bufs.split_feature[r] = -1;
+    bufs.split_gain[r] = kNaN;
+    bufs.threshold[r] = kNaN;
+    if (bufs.cat_threshold_offsets != nullptr) {
+      bufs.cat_threshold_offsets[r] = cat_threshold_byte_offset;
+    }
+    bufs.decision_type[r] = 0;
+    bufs.missing_direction[r] = 0;
+    bufs.missing_type[r] = 0;
+    const double val = leaf_value_[0];
+    bufs.value[r] = val;
+    bufs.weight[r] = kNaN;
+    bufs.count[r] = -1;
+    return kTreeDataFrameFlagHasSingleNodeTree |
+           kTreeDataFrameFlagAllWeightsInt |
+           (IsJsonIntegerDouble(val) ? kTreeDataFrameFlagAllValuesInt : 0u);
+  }
+
+  struct Frame {
+    int node;
+    int32_t parent_row;
+    int32_t depth;
+    bool is_right;
+  };
+  std::vector<Frame> stack;
+  stack.reserve(64);
+  stack.push_back({0, -1, 1, false});
+
+  int64_t r = row_offset;
+  int64_t node_pos = node_index_byte_offset;
+  int64_t cat_pos = cat_threshold_byte_offset;
+  uint32_t has_flags = kTreeDataFrameFlagHasSplit;
+  bool all_weights_int = true;
+  bool all_values_int = true;
+
+  while (!stack.empty()) {
+    const Frame cur = stack.back();
+    stack.pop_back();
+    const int32_t r32 = static_cast<int32_t>(r);
+    if (cur.is_right) {
+      bufs.right_child_row[cur.parent_row] = r32;
+    }
+    bufs.tree_index[r] = static_cast<int64_t>(tree_idx);
+    bufs.node_depth[r] = static_cast<int64_t>(cur.depth);
+    bufs.node_index_offsets[r] = node_pos;
+    char* p = bufs.node_index_buf + node_pos;
+    std::memcpy(p, prefix_buf, prefix_len);
+    p += prefix_len;
+    bufs.parent_row[r] = cur.parent_row;
+
+    if (cur.node >= 0) {
+      const int s = cur.node;
+      *p++ = 'S';
+      p = WriteUint(static_cast<uint64_t>(s), p);
+      node_pos = static_cast<int64_t>(p - bufs.node_index_buf);
+
+      bufs.left_child_row[r] = r32 + 1;
+      bufs.right_child_row[r] = -1;
+      bufs.split_feature[r] = split_feature_[s];
+      bufs.split_gain[r] = static_cast<double>(Common::AvoidInf(split_gain_[s]));
+      if (bufs.cat_threshold_offsets != nullptr) {
+        bufs.cat_threshold_offsets[r] = cat_pos;
+      }
+      const int8_t dt = decision_type_[s];
+      if (GetDecisionType(dt, kCategoricalMask)) {
+        has_flags |= kTreeDataFrameFlagHasCategoricalSplit;
+        bufs.threshold[r] = kNaN;
+        bufs.decision_type[r] = 2;
+        if (bufs.cat_threshold_buf != nullptr) {
+          const int cat_idx = static_cast<int>(threshold_[s]);
+          const int start = cat_boundaries_[cat_idx];
+          const int end = cat_boundaries_[cat_idx + 1];
+          char* cat_end = WriteCatThreshold(
+              cat_threshold_.data() + start, end - start,
+              bufs.cat_threshold_buf + cat_pos);
+          cat_pos = static_cast<int64_t>(cat_end - bufs.cat_threshold_buf);
+        }
+      } else {
+        has_flags |= kTreeDataFrameFlagHasNumericSplit;
+        bufs.threshold[r] = Common::AvoidInf(threshold_[s]);
+        bufs.decision_type[r] = 1;
+      }
+      bufs.missing_direction[r] = GetDecisionType(dt, kDefaultLeftMask) ? 2 : 1;
+      const uint8_t mtype = GetMissingType(dt);
+      if (mtype == MissingType::None) {
+        bufs.missing_type[r] = 1;
+      } else if (mtype == MissingType::Zero) {
+        bufs.missing_type[r] = 2;
+      } else {
+        bufs.missing_type[r] = 3;
+      }
+      const double val = internal_value_[s];
+      const double wgt = internal_weight_[s];
+      bufs.value[r] = val;
+      bufs.weight[r] = wgt;
+      bufs.count[r] = static_cast<int64_t>(internal_count_[s]);
+      if (all_values_int && !IsJsonIntegerDouble(val)) {
+        all_values_int = false;
+      }
+      if (all_weights_int && !IsJsonIntegerDouble(wgt)) {
+        all_weights_int = false;
+      }
+      // Push right first so left is visited first (pre-order DFS).
+      stack.push_back({right_child_[s], r32, cur.depth + 1, true});
+      stack.push_back({left_child_[s], r32, cur.depth + 1, false});
+    } else {
+      const int leaf = ~cur.node;
+      *p++ = 'L';
+      p = WriteUint(static_cast<uint64_t>(leaf), p);
+      node_pos = static_cast<int64_t>(p - bufs.node_index_buf);
+
+      bufs.left_child_row[r] = -1;
+      bufs.right_child_row[r] = -1;
+      bufs.split_feature[r] = -1;
+      bufs.split_gain[r] = kNaN;
+      bufs.threshold[r] = kNaN;
+      if (bufs.cat_threshold_offsets != nullptr) {
+        bufs.cat_threshold_offsets[r] = cat_pos;
+      }
+      bufs.decision_type[r] = 0;
+      bufs.missing_direction[r] = 0;
+      bufs.missing_type[r] = 0;
+      const double val = leaf_value_[leaf];
+      const double wgt = leaf_weight_[leaf];
+      bufs.value[r] = val;
+      bufs.weight[r] = wgt;
+      bufs.count[r] = static_cast<int64_t>(leaf_count_[leaf]);
+      if (all_values_int && !IsJsonIntegerDouble(val)) {
+        all_values_int = false;
+      }
+      if (all_weights_int && !IsJsonIntegerDouble(wgt)) {
+        all_weights_int = false;
+      }
+    }
+    ++r;
+  }
+
+  return has_flags |
+         (all_weights_int ? kTreeDataFrameFlagAllWeightsInt : 0u) |
+         (all_values_int ? kTreeDataFrameFlagAllValuesInt : 0u);
 }
 
 namespace {
