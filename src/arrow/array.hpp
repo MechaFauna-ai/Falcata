@@ -12,54 +12,295 @@
 #include <Falcata/utils/log.h>
 
 #include <algorithm>
+#include <cstddef>
+#include <cstdint>
 #include <limits>
 #include <memory>
+#include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
-#include <nanoarrow/nanoarrow.hpp>
-
 namespace Falcata {
 
-/* ------------------------------------------- UTILS ------------------------------------------- */
+/* ------------------------------------------- TYPES ------------------------------------------- */
 
-inline struct ArrowSchemaView MakeSchemaView(const struct ArrowSchema* schema) {
-  struct ArrowSchemaView view;
-  struct ArrowError error;
-  auto ret = ArrowSchemaViewInit(&view, schema, &error);
-  if (ret != NANOARROW_OK) {
-    throw nanoarrow::Exception("Failed to initialize ArrowSchemaView: " +
-                               std::string(ArrowErrorMessage(&error)));
+class ArrowException : public std::runtime_error {
+ public:
+  explicit ArrowException(const std::string& msg) : std::runtime_error(msg) {}
+};
+
+enum class ArrowType {
+  INT8,
+  INT16,
+  INT32,
+  INT64,
+  UINT8,
+  UINT16,
+  UINT32,
+  UINT64,
+  FLOAT,
+  DOUBLE,
+  BOOL,
+  STRUCT,
+};
+
+inline const char* ArrowTypeString(ArrowType type) noexcept {
+  switch (type) {
+    case ArrowType::INT8: return "int8";
+    case ArrowType::INT16: return "int16";
+    case ArrowType::INT32: return "int32";
+    case ArrowType::INT64: return "int64";
+    case ArrowType::UINT8: return "uint8";
+    case ArrowType::UINT16: return "uint16";
+    case ArrowType::UINT32: return "uint32";
+    case ArrowType::UINT64: return "uint64";
+    case ArrowType::FLOAT: return "float";
+    case ArrowType::DOUBLE: return "double";
+    case ArrowType::BOOL: return "bool";
+    case ArrowType::STRUCT: return "struct";
   }
-  return view;
+  return "unknown";
+}
+
+inline bool ArrowBitGet(const uint8_t* bits, int64_t i) noexcept {
+  const size_t u = static_cast<size_t>(i);
+  return ((bits[u >> 3] >> (u & 7u)) & 1u) != 0;
+}
+
+/* ------------------------------------------- RAII -------------------------------------------- */
+
+/**
+ * @brief Move-only RAII wrapper for Arrow C Data/Stream Interface structs
+ *        (ArrowSchema, ArrowArray, ArrowArrayStream).
+ */
+template <typename T>
+class UniqueArrow {
+ public:
+  UniqueArrow() noexcept : raw_{} {}
+
+  explicit UniqueArrow(T* src) noexcept : raw_{} {
+    if (src != nullptr) {
+      raw_ = *src;
+      src->release = nullptr;
+    }
+  }
+
+  UniqueArrow(UniqueArrow&& other) noexcept : raw_(other.raw_) {
+    other.raw_ = {};
+  }
+
+  UniqueArrow& operator=(UniqueArrow&& other) noexcept {
+    if (this != &other) {
+      reset();
+      raw_ = other.raw_;
+      other.raw_ = {};
+    }
+    return *this;
+  }
+
+  UniqueArrow(const UniqueArrow&) = delete;
+  UniqueArrow& operator=(const UniqueArrow&) = delete;
+
+  ~UniqueArrow() { reset(); }
+
+  void reset() noexcept {
+    if (raw_.release != nullptr) {
+      raw_.release(&raw_);
+    }
+    raw_ = {};
+  }
+
+  void move(T* dst) noexcept {
+    *dst = raw_;
+    raw_ = {};
+  }
+
+  T* get() noexcept { return &raw_; }
+  const T* get() const noexcept { return &raw_; }
+  T* operator->() noexcept { return &raw_; }
+  const T* operator->() const noexcept { return &raw_; }
+
+ private:
+  T raw_;
+};
+
+using UniqueArrowSchema = UniqueArrow<struct ArrowSchema>;
+using UniqueArrowArray = UniqueArrow<struct ArrowArray>;
+using UniqueArrowArrayStream = UniqueArrow<struct ArrowArrayStream>;
+
+/* ----------------------------------------- VALIDATION ---------------------------------------- */
+
+constexpr int kMaxArrowDepth = 64;
+
+/**
+ * @brief Parse an Arrow C Data Interface format string into a supported ArrowType.
+ *        Zero-allocation on the valid path.
+ */
+inline ArrowType ParseArrowFormat(const char* format) {
+  if (format == nullptr || format[0] == '\0') {
+    throw ArrowException("Invalid Arrow schema: format is NULL or empty");
+  }
+  if (format[1] == '\0') {
+    switch (format[0]) {
+      case 'c': return ArrowType::INT8;
+      case 's': return ArrowType::INT16;
+      case 'i': return ArrowType::INT32;
+      case 'l': return ArrowType::INT64;
+      case 'C': return ArrowType::UINT8;
+      case 'S': return ArrowType::UINT16;
+      case 'I': return ArrowType::UINT32;
+      case 'L': return ArrowType::UINT64;
+      case 'f': return ArrowType::FLOAT;
+      case 'g': return ArrowType::DOUBLE;
+      case 'b': return ArrowType::BOOL;
+      default: break;
+    }
+  } else if (format[0] == '+' && format[1] == 's' && format[2] == '\0') {
+    return ArrowType::STRUCT;
+  }
+  throw ArrowException("Unsupported Arrow type: format '" + std::string(format) + "'");
 }
 
 /**
- * @brief Check that the pointers nanoarrow dereferences while it validates an array are set.
- * nanoarrow takes the struct members' pointers on trust, so a NULL ``buffers`` or ``children``
- * array (or child) must be rejected before it looks at them.
+ * @brief Validate an ArrowSchema (and its children for structs) and return its ArrowType.
+ *        Zero-allocation on the valid path.
  */
-inline void CheckArrowArrayPointers(const struct ArrowArray* array) {
+inline ArrowType ValidateArrowSchema(const struct ArrowSchema* schema, int depth = 0) {
+  if (depth > kMaxArrowDepth) {
+    throw ArrowException("Invalid Arrow schema: nesting depth exceeds maximum");
+  }
+  if (schema == nullptr) {
+    throw ArrowException("Invalid Arrow schema: schema is NULL");
+  }
+  if (schema->release == nullptr) {
+    throw ArrowException("Invalid Arrow schema: the schema was already released");
+  }
+  if (schema->dictionary != nullptr) {
+    throw ArrowException("Unsupported Arrow type: dictionary-encoded arrays are not supported");
+  }
+  if (schema->n_children < 0) {
+    throw ArrowException("Invalid Arrow schema: n_children is negative (" +
+                         std::to_string(schema->n_children) + ")");
+  }
+  if (schema->n_children > 0 && schema->children == nullptr) {
+    throw ArrowException("Invalid Arrow schema: n_children is " +
+                         std::to_string(schema->n_children) + " but children is NULL");
+  }
+  const ArrowType type = ParseArrowFormat(schema->format);
+  if (type == ArrowType::STRUCT) {
+    for (int64_t i = 0; i < schema->n_children; ++i) {
+      if (schema->children[i] == nullptr) {
+        throw ArrowException("Invalid Arrow schema: child " + std::to_string(i) + " is NULL");
+      }
+      ValidateArrowSchema(schema->children[i], depth + 1);
+    }
+  } else if (schema->n_children != 0) {
+    throw ArrowException("Invalid Arrow schema: primitive type must have 0 children, got " +
+                         std::to_string(schema->n_children));
+  }
+  return type;
+}
+
+inline void ValidateArrowArrayCommon(const struct ArrowArray* array) {
+  if (array == nullptr) {
+    throw ArrowException("Invalid Arrow array: array is NULL");
+  }
   if (array->release == nullptr) {
-    throw nanoarrow::Exception("Invalid Arrow array: the array was already released");
+    throw ArrowException("Invalid Arrow array: the array was already released");
+  }
+  if (array->length < 0) {
+    throw ArrowException("Invalid Arrow array: length is negative (" +
+                         std::to_string(array->length) + ")");
+  }
+  if (array->offset < 0) {
+    throw ArrowException("Invalid Arrow array: offset is negative (" +
+                         std::to_string(array->offset) + ")");
+  }
+  if (array->offset > std::numeric_limits<int64_t>::max() - array->length) {
+    throw ArrowException("Invalid Arrow array: offset + length overflows int64");
+  }
+  if (array->null_count < -1 || array->null_count > array->length) {
+    throw ArrowException("Invalid Arrow array: null_count (" + std::to_string(array->null_count) +
+                         ") is out of range for length " + std::to_string(array->length));
+  }
+  if (array->n_buffers < 0) {
+    throw ArrowException("Invalid Arrow array: n_buffers is negative (" +
+                         std::to_string(array->n_buffers) + ")");
   }
   if (array->n_buffers > 0 && array->buffers == nullptr) {
-    throw nanoarrow::Exception("Invalid Arrow array: n_buffers is " + std::to_string(array->n_buffers) +
-                               " but buffers is NULL");
+    throw ArrowException("Invalid Arrow array: n_buffers is " + std::to_string(array->n_buffers) +
+                         " but buffers is NULL");
+  }
+  if (array->n_children < 0) {
+    throw ArrowException("Invalid Arrow array: n_children is negative (" +
+                         std::to_string(array->n_children) + ")");
   }
   if (array->n_children > 0 && array->children == nullptr) {
-    throw nanoarrow::Exception("Invalid Arrow array: n_children is " + std::to_string(array->n_children) +
-                               " but children is NULL");
-  }
-  for (int64_t i = 0; i < array->n_children; ++i) {
-    if (array->children[i] == nullptr) {
-      throw nanoarrow::Exception("Invalid Arrow array: child " + std::to_string(i) + " is NULL");
-    }
-    CheckArrowArrayPointers(array->children[i]);
+    throw ArrowException("Invalid Arrow array: n_children is " + std::to_string(array->n_children) +
+                         " but children is NULL");
   }
   if (array->dictionary != nullptr) {
-    CheckArrowArrayPointers(array->dictionary);
+    throw ArrowException("Invalid Arrow array: unexpected non-NULL dictionary");
+  }
+}
+
+inline void ValidatePrimitiveArrowArray(const struct ArrowArray* array) {
+  ValidateArrowArrayCommon(array);
+  if (array->n_buffers != 2) {
+    throw ArrowException("Invalid Arrow array: primitive array must have 2 buffers, got " +
+                         std::to_string(array->n_buffers));
+  }
+  if (array->n_children != 0) {
+    throw ArrowException("Invalid Arrow array: primitive array must have 0 children, got " +
+                         std::to_string(array->n_children));
+  }
+  if (array->null_count > 0 && array->buffers[0] == nullptr) {
+    throw ArrowException("Invalid Arrow array: null_count > 0 but validity buffer is NULL");
+  }
+  if (array->length > 0 && array->buffers[1] == nullptr) {
+    throw ArrowException("Invalid Arrow array: data buffer is NULL for non-empty array");
+  }
+}
+
+inline void ValidateArrowArrayWithValidatedSchema(ArrowType type,
+                                                  const struct ArrowSchema* schema,
+                                                  const struct ArrowArray* array,
+                                                  int depth = 0) {
+  if (depth > kMaxArrowDepth) {
+    throw ArrowException("Invalid Arrow array: nesting depth exceeds maximum");
+  }
+  if (type != ArrowType::STRUCT) {
+    ValidatePrimitiveArrowArray(array);
+    return;
+  }
+  ValidateArrowArrayCommon(array);
+  if (array->n_buffers != 1) {
+    throw ArrowException("Invalid Arrow array: struct array must have 1 buffer, got " +
+                         std::to_string(array->n_buffers));
+  }
+  if (array->null_count > 0 && array->buffers[0] == nullptr) {
+    throw ArrowException("Invalid Arrow array: null_count > 0 but validity buffer is NULL");
+  }
+  if (array->n_children != schema->n_children) {
+    throw ArrowException("Invalid Arrow array: struct has " + std::to_string(array->n_children) +
+                         " children, expected " + std::to_string(schema->n_children));
+  }
+  const int64_t required_child_len = array->offset + array->length;
+  for (int64_t i = 0; i < array->n_children; ++i) {
+    const struct ArrowArray* child = array->children[i];
+    if (child == nullptr) {
+      throw ArrowException("Invalid Arrow array: child " + std::to_string(i) + " is NULL");
+    }
+    const ArrowType child_type = ParseArrowFormat(schema->children[i]->format);
+    ValidateArrowArrayWithValidatedSchema(child_type, schema->children[i], child, depth + 1);
+    if (child->length < required_child_len) {
+      throw ArrowException("Invalid Arrow array: struct child " + std::to_string(i) +
+                           " has length " + std::to_string(child->length) +
+                           ", shorter than parent offset + length (" +
+                           std::to_string(required_child_len) + ")");
+    }
   }
 }
 
@@ -67,18 +308,12 @@ inline void CheckArrowArrayPointers(const struct ArrowArray* array) {
  * @brief Validate an Arrow array against its schema before any of its values are read.
  * The values are read straight from the buffers, so a negative length or offset, a missing or
  * NULL data buffer, a buffer count or child count that does not match the type, or a struct
- * child shorter than its parent would otherwise be read out of bounds. This runs nanoarrow's
- * default validation, which costs O(1) per buffer for the fixed-width types read here.
+ * child shorter than its parent would otherwise be read out of bounds. Zero-allocation on the
+ * valid path, O(1) per fixed-width array.
  */
 inline void ValidateArrowArray(const struct ArrowSchema* schema, const struct ArrowArray* array) {
-  CheckArrowArrayPointers(array);
-  nanoarrow::UniqueArrayView array_view;
-  struct ArrowError error;
-  error.message[0] = '\0';
-  if (ArrowArrayViewInitFromSchema(array_view.get(), schema, &error) != NANOARROW_OK ||
-      ArrowArrayViewSetArray(array_view.get(), array, &error) != NANOARROW_OK) {
-    throw nanoarrow::Exception("Invalid Arrow array: " + std::string(ArrowErrorMessage(&error)));
-  }
+  const ArrowType type = ValidateArrowSchema(schema);
+  ValidateArrowArrayWithValidatedSchema(type, schema, array, 0);
 }
 
 /* --------------------------------------------------------------------------------------------- */
@@ -86,9 +321,60 @@ inline void ValidateArrowArray(const struct ArrowSchema* schema, const struct Ar
 /* --------------------------------------------------------------------------------------------- */
 
 class ArrowChunkedArray {
-  enum ArrowType type_;
-  nanoarrow::UniqueSchema schema_;
-  std::vector<nanoarrow::UniqueArray> chunks_;
+  ArrowType type_;
+  UniqueArrowSchema schema_;
+  std::vector<ArrowType> child_types_;
+  std::vector<UniqueArrowArray> chunks_;
+
+  void InitSchemaType() {
+    type_ = ValidateArrowSchema(schema_.get());
+    if (type_ == ArrowType::STRUCT) {
+      const int64_t n = schema_->n_children;
+      child_types_.resize(static_cast<size_t>(n));
+      for (int64_t i = 0; i < n; ++i) {
+        child_types_[static_cast<size_t>(i)] = ParseArrowFormat(schema_->children[i]->format);
+      }
+    }
+  }
+
+  void ValidateChunk(const struct ArrowArray* chunk) const {
+    if (type_ != ArrowType::STRUCT) {
+      ValidatePrimitiveArrowArray(chunk);
+      return;
+    }
+    ValidateArrowArrayCommon(chunk);
+    if (chunk->n_buffers != 1) {
+      throw ArrowException("Invalid Arrow array: struct array must have 1 buffer, got " +
+                           std::to_string(chunk->n_buffers));
+    }
+    if (chunk->null_count > 0 && chunk->buffers[0] == nullptr) {
+      throw ArrowException("Invalid Arrow array: null_count > 0 but validity buffer is NULL");
+    }
+    const int64_t n_fields = static_cast<int64_t>(child_types_.size());
+    if (chunk->n_children != n_fields) {
+      throw ArrowException("Invalid Arrow array: struct has " + std::to_string(chunk->n_children) +
+                           " children, expected " + std::to_string(n_fields));
+    }
+    const int64_t required_child_len = chunk->offset + chunk->length;
+    for (int64_t i = 0; i < n_fields; ++i) {
+      const struct ArrowArray* child = chunk->children[i];
+      if (child == nullptr) {
+        throw ArrowException("Invalid Arrow array: child " + std::to_string(i) + " is NULL");
+      }
+      const ArrowType child_type = child_types_[static_cast<size_t>(i)];
+      if (child_type != ArrowType::STRUCT) {
+        ValidatePrimitiveArrowArray(child);
+      } else {
+        ValidateArrowArrayWithValidatedSchema(child_type, schema_->children[i], child, 1);
+      }
+      if (child->length < required_child_len) {
+        throw ArrowException("Invalid Arrow array: struct child " + std::to_string(i) +
+                             " has length " + std::to_string(child->length) +
+                             ", shorter than parent offset + length (" +
+                             std::to_string(required_child_len) + ")");
+      }
+    }
+  }
 
  public:
   class View;
@@ -105,28 +391,45 @@ class ArrowChunkedArray {
    * @param stream The Arrow array stream to consume.
    */
   explicit ArrowChunkedArray(ArrowArrayStream* stream) {
-    nanoarrow::UniqueArrayStream stream_(stream);
-
-    // Extract the schema
-    auto ret = stream_->get_schema(stream_.get(), schema_.get());
-    if (ret != NANOARROW_OK) {
-      throw nanoarrow::Exception("Failed to get schema from Arrow array stream: " +
-                                 std::string(stream_->get_last_error(stream_.get())));
+    if (stream == nullptr) {
+      throw ArrowException("Arrow array stream is NULL");
+    }
+    UniqueArrowArrayStream owned_stream(stream);
+    if (owned_stream->release == nullptr) {
+      throw ArrowException("Invalid Arrow array stream: the stream was already released");
+    }
+    if (owned_stream->get_schema == nullptr || owned_stream->get_next == nullptr) {
+      throw ArrowException("Invalid Arrow array stream: missing required callback");
     }
 
-    // Turn the schema into a type
-    type_ = MakeSchemaView(schema_.get()).type;
+    auto last_error = [&owned_stream]() -> std::string {
+      if (owned_stream->get_last_error != nullptr) {
+        const char* msg = owned_stream->get_last_error(owned_stream.get());
+        if (msg != nullptr) {
+          return std::string(msg);
+        }
+      }
+      return "unknown error";
+    };
+
+    // Extract the schema
+    const int schema_ret = owned_stream->get_schema(owned_stream.get(), schema_.get());
+    if (schema_ret != 0) {
+      throw ArrowException("Failed to get schema from Arrow array stream: " + last_error());
+    }
+
+    // Parse and validate the schema once
+    InitSchemaType();
 
     // Extract all chunks
     while (true) {
-      nanoarrow::UniqueArray chunk;
-      auto ret = stream_->get_next(stream_.get(), chunk.get());
-      if (ret != NANOARROW_OK) {
-        throw nanoarrow::Exception("Failed to get next chunk from Arrow array stream: " +
-                                   std::string(stream_->get_last_error(stream_.get())));
+      UniqueArrowArray chunk;
+      const int next_ret = owned_stream->get_next(owned_stream.get(), chunk.get());
+      if (next_ret != 0) {
+        throw ArrowException("Failed to get next chunk from Arrow array stream: " + last_error());
       }
       if (chunk->release == nullptr) break;
-      ValidateArrowArray(schema_.get(), chunk.get());
+      ValidateChunk(chunk.get());
       chunks_.emplace_back(std::move(chunk));
     }
   }
@@ -142,28 +445,30 @@ class ArrowChunkedArray {
    */
   explicit ArrowChunkedArray(int64_t n_chunks, struct ArrowArray* chunks,
                              struct ArrowSchema* schema) {
-    if (schema == nullptr) {
-      throw nanoarrow::Exception("Arrow schema is NULL");
+    // Take ownership upfront so any validation failure still releases caller-provided resources.
+    if (schema != nullptr) {
+      schema_ = UniqueArrowSchema(schema);
     }
-    // Take ownership of schema
-    schema_ = nanoarrow::UniqueSchema(schema);
-    type_ = MakeSchemaView(schema_.get()).type;
-
+    if (n_chunks > 0 && chunks != nullptr) {
+      chunks_.reserve(static_cast<size_t>(n_chunks));
+      for (int64_t i = 0; i < n_chunks; ++i) {
+        chunks_.emplace_back(&chunks[i]);
+      }
+    }
+    if (schema == nullptr) {
+      throw ArrowException("Arrow schema is NULL");
+    }
     if (n_chunks < 0) {
-      throw nanoarrow::Exception("The number of Arrow chunks must be non-negative, got " +
-                                 std::to_string(n_chunks));
+      throw ArrowException("The number of Arrow chunks must be non-negative, got " +
+                           std::to_string(n_chunks));
     }
     if (n_chunks > 0 && chunks == nullptr) {
-      throw nanoarrow::Exception("Arrow chunks is NULL but n_chunks is " + std::to_string(n_chunks));
+      throw ArrowException("Arrow chunks is NULL but n_chunks is " + std::to_string(n_chunks));
     }
 
-    // Take ownership of chunks
-    chunks_.reserve(n_chunks);
-    for (int64_t i = 0; i < n_chunks; ++i) {
-      chunks_.emplace_back(&chunks[i]);
-    }
+    InitSchemaType();
     for (const auto& chunk : chunks_) {
-      ValidateArrowArray(schema_.get(), chunk.get());
+      ValidateChunk(chunk.get());
     }
   }
 
@@ -171,7 +476,7 @@ class ArrowChunkedArray {
    * @brief Whether the chunked array is a struct and has multiple fields.
    * A struct chunked array is typically interpreted as a table.
    */
-  bool is_struct() const { return type_ == NANOARROW_TYPE_STRUCT; }
+  bool is_struct() const { return type_ == ArrowType::STRUCT; }
 
   /**
    * @brief Get the length of the chunked array as the sum of all chunk lengths.
@@ -181,6 +486,9 @@ class ArrowChunkedArray {
   int64_t get_length() const {
     int64_t length = 0;
     for (const auto& chunk : chunks_) {
+      if (chunk->length > std::numeric_limits<int64_t>::max() - length) {
+        throw ArrowException("Invalid Arrow chunked array: total length overflows int64");
+      }
       length += chunk->length;
     }
     return length;
@@ -236,33 +544,18 @@ class ArrowChunkedArray {
    *        Enforces the same schema, child-count, slice-bound, and supported-type checks as
    *        View::field() + View::visit().
    */
-  void ExtractStructChunks(std::vector<enum ArrowType>* out_types,
+  void ExtractStructChunks(std::vector<ArrowType>* out_types,
                            std::vector<StructChunk>* out_chunks) const {
     if (!is_struct()) {
       Log::Fatal("Expected struct type for array, got %s", ArrowTypeString(type_));
     }
-    const int64_t n_fields = schema_.get()->n_children;
-    out_types->resize(static_cast<size_t>(n_fields));
-    for (int64_t j = 0; j < n_fields; ++j) {
-      const enum ArrowType col_type = MakeSchemaView(schema_.get()->children[j]).type;
-      switch (col_type) {
-        case NANOARROW_TYPE_INT8:
-        case NANOARROW_TYPE_INT16:
-        case NANOARROW_TYPE_INT32:
-        case NANOARROW_TYPE_INT64:
-        case NANOARROW_TYPE_UINT8:
-        case NANOARROW_TYPE_UINT16:
-        case NANOARROW_TYPE_UINT32:
-        case NANOARROW_TYPE_UINT64:
-        case NANOARROW_TYPE_FLOAT:
-        case NANOARROW_TYPE_DOUBLE:
-        case NANOARROW_TYPE_BOOL:
-          (*out_types)[static_cast<size_t>(j)] = col_type;
-          break;
-        default:
-          Log::Fatal("Unsupported Arrow type: %s", ArrowTypeString(col_type));
+    const int64_t n_fields = static_cast<int64_t>(child_types_.size());
+    for (ArrowType col_type : child_types_) {
+      if (col_type == ArrowType::STRUCT) {
+        Log::Fatal("Unsupported Arrow type: %s", ArrowTypeString(col_type));
       }
     }
+    *out_types = child_types_;
 
     out_chunks->clear();
     out_chunks->reserve(chunks_.size());
@@ -280,7 +573,9 @@ class ArrowChunkedArray {
       sc.columns.resize(static_cast<size_t>(n_fields));
       for (int64_t j = 0; j < n_fields; ++j) {
         const struct ArrowArray* child = chunk->children[j];
-        if (chunk->offset < 0 || chunk->length < 0 || child->length < chunk->offset + chunk->length) {
+        if (chunk->offset < 0 || chunk->length < 0 ||
+            chunk->offset > std::numeric_limits<int64_t>::max() - chunk->length ||
+            child->length < chunk->offset + chunk->length) {
           Log::Fatal("Arrow struct child %s has length %s, shorter than its parent's offset %s plus length %s",
                      std::to_string(j).c_str(), std::to_string(child->length).c_str(),
                      std::to_string(chunk->offset).c_str(), std::to_string(chunk->length).c_str());
@@ -305,20 +600,20 @@ class ArrowChunkedArray {
   class View {
     friend class ArrowChunkedArray;
 
-    enum ArrowType type_;
+    ArrowType type_;
     const struct ArrowSchema* schema_;
     std::vector<const struct ArrowArray*> chunks_;
     // Shallow, non-owning copies of struct children re-based onto their parent's slice (see
     // field()); chunks_ may point into them, so the view keeps them alive.
     std::vector<std::shared_ptr<const struct ArrowArray>> slices_;
 
-    View(enum ArrowType type, const struct ArrowSchema* schema,
+    View(ArrowType type, const struct ArrowSchema* schema,
          std::vector<const struct ArrowArray*> chunks,
          std::vector<std::shared_ptr<const struct ArrowArray>> slices = {})
         : type_(type), schema_(schema), chunks_(std::move(chunks)), slices_(std::move(slices)) {}
 
    public:
-    enum ArrowType type() const { return type_; }
+    ArrowType type() const { return type_; }
     const std::vector<const struct ArrowArray*>& chunks() const { return chunks_; }
     explicit View(std::vector<View> views) {
       if (views.empty()) {
@@ -344,7 +639,7 @@ class ArrowChunkedArray {
      * @return View A view on the field at the given index.
      */
     View field(int64_t field_idx) const {
-      if (type_ != NANOARROW_TYPE_STRUCT) {
+      if (type_ != ArrowType::STRUCT) {
         Log::Fatal("Expected struct type for array, got %s", ArrowTypeString(type_));
       }
 
@@ -364,7 +659,9 @@ class ArrowChunkedArray {
         const struct ArrowArray* child = chunk->children[field_idx];
         // Element i of a struct is element (parent offset + i) of each child: a sliced struct
         // keeps its offset and length on the parent and leaves the children whole.
-        if (chunk->offset < 0 || chunk->length < 0 || child->length < chunk->offset + chunk->length) {
+        if (chunk->offset < 0 || chunk->length < 0 ||
+            chunk->offset > std::numeric_limits<int64_t>::max() - chunk->length ||
+            child->length < chunk->offset + chunk->length) {
           Log::Fatal("Arrow struct child %s has length %s, shorter than its parent's offset %s plus length %s",
                      std::to_string(field_idx).c_str(), std::to_string(child->length).c_str(),
                      std::to_string(chunk->offset).c_str(), std::to_string(chunk->length).c_str());
@@ -382,8 +679,8 @@ class ArrowChunkedArray {
         slices.push_back(std::move(slice));
       }
 
-      auto type = MakeSchemaView(schema_->children[field_idx]).type;
-      return View(type, schema_->children[field_idx], std::move(chunk_ptrs), std::move(slices));
+      const ArrowType child_type = ParseArrowFormat(schema_->children[field_idx]->format);
+      return View(child_type, schema_->children[field_idx], std::move(chunk_ptrs), std::move(slices));
     }
 
     /**
@@ -401,27 +698,27 @@ class ArrowChunkedArray {
     decltype(auto) visit(F&& f) const {
       // Switch on the schema type and construct the appropriate visitor
       switch (type_) {
-        case NANOARROW_TYPE_INT8:
+        case ArrowType::INT8:
           return f(Visitor<int8_t, OutputT>(chunks_, slices_));
-        case NANOARROW_TYPE_INT16:
+        case ArrowType::INT16:
           return f(Visitor<int16_t, OutputT>(chunks_, slices_));
-        case NANOARROW_TYPE_INT32:
+        case ArrowType::INT32:
           return f(Visitor<int32_t, OutputT>(chunks_, slices_));
-        case NANOARROW_TYPE_INT64:
+        case ArrowType::INT64:
           return f(Visitor<int64_t, OutputT>(chunks_, slices_));
-        case NANOARROW_TYPE_UINT8:
+        case ArrowType::UINT8:
           return f(Visitor<uint8_t, OutputT>(chunks_, slices_));
-        case NANOARROW_TYPE_UINT16:
+        case ArrowType::UINT16:
           return f(Visitor<uint16_t, OutputT>(chunks_, slices_));
-        case NANOARROW_TYPE_UINT32:
+        case ArrowType::UINT32:
           return f(Visitor<uint32_t, OutputT>(chunks_, slices_));
-        case NANOARROW_TYPE_UINT64:
+        case ArrowType::UINT64:
           return f(Visitor<uint64_t, OutputT>(chunks_, slices_));
-        case NANOARROW_TYPE_FLOAT:
+        case ArrowType::FLOAT:
           return f(Visitor<float, OutputT>(chunks_, slices_));
-        case NANOARROW_TYPE_DOUBLE:
+        case ArrowType::DOUBLE:
           return f(Visitor<double, OutputT>(chunks_, slices_));
-        case NANOARROW_TYPE_BOOL:
+        case ArrowType::BOOL:
           return f(Visitor<bool, OutputT>(chunks_, slices_));
         default:
           Log::Fatal("Unsupported Arrow type: %s", ArrowTypeString(type_));
@@ -454,7 +751,7 @@ class ArrowChunkedArray {
       }
     }
 
-    ArrowT is_valid(int64_t chunk_idx, int64_t element_idx) const {
+    bool is_valid(int64_t chunk_idx, int64_t element_idx) const {
       auto arr = chunks_[chunk_idx];
       return arr->buffers[0] == nullptr ||
              ArrowBitGet(static_cast<const uint8_t*>(arr->buffers[0]), arr->offset + element_idx);
@@ -599,6 +896,6 @@ class ArrowChunkedArray {
   };
 };
 
-};  // namespace Falcata
+}  // namespace Falcata
 
 #endif  // FALCATA_SRC_ARROW_ARRAY_HPP_

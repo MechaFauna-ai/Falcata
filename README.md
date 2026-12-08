@@ -246,7 +246,6 @@ Build from source (development)
 ```bash
 git clone https://github.com/MechaFauna-ai/Falcata.git
 cd Falcata
-git submodule update --init --recursive
 sh build-python.sh install --cuda
 ```
 

@@ -21,51 +21,29 @@
 #include <string>
 #include <vector>
 
-#include <nanoarrow/nanoarrow.hpp>
+#include "arrow_test_utils.hpp"
+
+using Falcata::ArrowType;
+using Falcata::UniqueArrowArray;
+using Falcata::UniqueArrowSchema;
+using Falcata::arrow_test::MakePrimitiveArray;
+using Falcata::arrow_test::MakePrimitiveSchema;
+using Falcata::arrow_test::MakeStructArray;
+using Falcata::arrow_test::MakeStructSchema;
 
 namespace {
 
-nanoarrow::UniqueSchema MakePrimitiveSchema(ArrowType type) {
-  nanoarrow::UniqueSchema schema;
-  EXPECT_EQ(ArrowSchemaInitFromType(schema.get(), type), NANOARROW_OK);
-  return schema;
+UniqueArrowSchema MakeFloatStructSchema(int n_fields) {
+  return MakeStructSchema(std::vector<ArrowType>(static_cast<size_t>(n_fields), ArrowType::FLOAT));
 }
 
-nanoarrow::UniqueSchema MakeFloatStructSchema(int n_fields) {
-  nanoarrow::UniqueSchema schema;
-  ArrowSchemaInit(schema.get());
-  EXPECT_EQ(ArrowSchemaSetTypeStruct(schema.get(), n_fields), NANOARROW_OK);
-  for (int i = 0; i < n_fields; ++i) {
-    EXPECT_EQ(ArrowSchemaSetType(schema->children[i], NANOARROW_TYPE_FLOAT), NANOARROW_OK);
-  }
-  return schema;
+UniqueArrowArray MakeFloatArray(const std::vector<float>& values) {
+  return MakePrimitiveArray<float>(ArrowType::FLOAT, values);
 }
 
-nanoarrow::UniqueArray MakeFloatArray(const std::vector<float>& values) {
-  nanoarrow::UniqueArray array;
-  EXPECT_EQ(ArrowArrayInitFromType(array.get(), NANOARROW_TYPE_FLOAT), NANOARROW_OK);
-  EXPECT_EQ(ArrowArrayStartAppending(array.get()), NANOARROW_OK);
-  for (auto v : values) {
-    EXPECT_EQ(ArrowArrayAppendDouble(array.get(), v), NANOARROW_OK);
-  }
-  EXPECT_EQ(ArrowArrayFinishBuildingDefault(array.get(), nullptr), NANOARROW_OK);
-  return array;
-}
-
-nanoarrow::UniqueArray MakeFloatStructArray(const struct ArrowSchema* schema,
-                                            const std::vector<std::vector<float>>& columns) {
-  nanoarrow::UniqueArray array;
-  EXPECT_EQ(ArrowArrayInitFromSchema(array.get(), schema, nullptr), NANOARROW_OK);
-  EXPECT_EQ(ArrowArrayStartAppending(array.get()), NANOARROW_OK);
-  const size_t n = columns[0].size();
-  for (size_t i = 0; i < n; ++i) {
-    for (size_t c = 0; c < columns.size(); ++c) {
-      EXPECT_EQ(ArrowArrayAppendDouble(array->children[c], columns[c][i]), NANOARROW_OK);
-    }
-    EXPECT_EQ(ArrowArrayFinishElement(array.get()), NANOARROW_OK);
-  }
-  EXPECT_EQ(ArrowArrayFinishBuildingDefault(array.get(), nullptr), NANOARROW_OK);
-  return array;
+UniqueArrowArray MakeFloatStructArray(const std::vector<std::vector<float>>& columns) {
+  return MakeStructArray<float>(
+      std::vector<ArrowType>(columns.size(), ArrowType::FLOAT), columns);
 }
 
 }  // namespace
@@ -75,7 +53,7 @@ TEST(ArrowDeprecatedTest, DatasetCreateFromArrow) {
   std::vector<std::vector<float>> columns = {
       {1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f},
       {6.0f, 5.0f, 4.0f, 3.0f, 2.0f, 1.0f}};
-  auto array = MakeFloatStructArray(schema.get(), columns);
+  auto array = MakeFloatStructArray(columns);
 
   // Move ownership of schema and array out of the unique wrappers; the
   // deprecated API takes ownership of both.
@@ -114,7 +92,7 @@ TEST(ArrowDeprecatedTest, DatasetSetFieldFromArrow) {
 
   // Set the label using the deprecated Arrow API.
   std::vector<float> label_values = {0.0f, 1.0f, 0.0f, 1.0f};
-  auto label_schema = MakePrimitiveSchema(NANOARROW_TYPE_FLOAT);
+  auto label_schema = MakePrimitiveSchema(ArrowType::FLOAT);
   auto label_array = MakeFloatArray(label_values);
 
   ArrowSchema raw_schema;
@@ -178,7 +156,7 @@ TEST(ArrowDeprecatedTest, BoosterPredictForArrow) {
   std::vector<std::vector<float>> columns = {
       {1.0f, 4.0f, 8.0f},
       {1.0f, 4.0f, 8.0f}};
-  auto array = MakeFloatStructArray(schema.get(), columns);
+  auto array = MakeFloatStructArray(columns);
 
   ArrowSchema raw_schema;
   schema.move(&raw_schema);
@@ -219,10 +197,10 @@ namespace {
 // Chunks that claim 2^30 rows each over a one-row buffer, 3 * 2^30 rows in all: past INT32_MAX,
 // which a Dataset or a prediction cannot hold. The count must be rejected before any row is read
 // (it used to be cast to int: -2^30 here).
-std::vector<ArrowArray> MakeHugeFloatStructChunks(const struct ArrowSchema* schema, int n_chunks) {
+std::vector<ArrowArray> MakeHugeFloatStructChunks(int n_chunks) {
   std::vector<ArrowArray> raw_chunks(n_chunks);
   for (int i = 0; i < n_chunks; ++i) {
-    auto array = MakeFloatStructArray(schema, {{1.0f}, {2.0f}});
+    auto array = MakeFloatStructArray({{1.0f}, {2.0f}});
     array->length = int64_t{1} << 30;
     array->children[0]->length = array->length;
     array->children[1]->length = array->length;
@@ -235,7 +213,7 @@ std::vector<ArrowArray> MakeHugeFloatStructChunks(const struct ArrowSchema* sche
 
 TEST(ArrowDeprecatedTest, DatasetCreateFromArrowRejectsRowCountPastInt32) {
   auto schema = MakeFloatStructSchema(2);
-  auto raw_chunks = MakeHugeFloatStructChunks(schema.get(), 3);
+  auto raw_chunks = MakeHugeFloatStructChunks(3);
   ArrowSchema raw_schema;
   schema.move(&raw_schema);
 
@@ -263,7 +241,7 @@ TEST(ArrowDeprecatedTest, BoosterPredictForArrowRejectsRowCountPastInt32) {
   ASSERT_EQ(FLC_BoosterUpdateOneIter(booster, &finished), 0);
 
   auto schema = MakeFloatStructSchema(2);
-  auto raw_chunks = MakeHugeFloatStructChunks(schema.get(), 3);
+  auto raw_chunks = MakeHugeFloatStructChunks(3);
   ArrowSchema raw_schema;
   schema.move(&raw_schema);
   std::vector<double> out(4, 0.0);
