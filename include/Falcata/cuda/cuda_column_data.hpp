@@ -200,9 +200,6 @@ class CUDAColumnData {
   uint8_t column_bit_type(const int column_index) const { return column_bit_type_[column_index]; }
 
   uint8_t original_column_bit_type(const int column_index) const {
-    if (view_source_ != nullptr) {
-      return view_source_->original_column_bit_type(column_index);
-    }
     return original_column_bit_type_[column_index];
   }
 

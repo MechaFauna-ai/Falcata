@@ -4,13 +4,32 @@
  */
 #include <gtest/gtest.h>
 #include <Falcata/c_api.h>
+#include <Falcata/cuda/cuda_utils.hu>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <sstream>
 #include <string>
 #include <utility>
 #include <vector>
+
+#include <Falcata/cuda/cuda_column_data.hpp>
+
+namespace Falcata {
+void LaunchFillCompactDataFromColsKernel(
+  cudaStream_t stream,
+  const uint8_t* const* slot_src_col_ptr,
+  const uint8_t* slot_src_bit_type,
+  uint8_t* compact_data,
+  const size_t* slot_dst_byte,
+  const int* slot_dst_stride,
+  const int* part_col_offsets,
+  int num_partitions,
+  int max_part_width,
+  int total_compact_cols,
+  data_size_t num_data);
+}  // namespace Falcata
 
 namespace {
 
@@ -134,6 +153,138 @@ TEST(CUDACompactFillFromCols, WidePartitionFallbackBitExact) {
   const TrainResult on = TrainAndPredict(x, y, num_rows, num_cols, base, "colmajor_fill:on", 8);
   EXPECT_EQ(on.model_stripped, off.model_stripped);
   EXPECT_EQ(on.preds, off.preds);
+}
+
+// Multi-value feature groups (enabled bundling with dense+sparse features) must be
+// rejected by InitDense8BitColPtrs so per-feature most_freq_bin remapping is preserved.
+TEST(CUDACompactFillFromCols, MultiValueGroupRemappingBitExact) {
+  const int num_rows = 400;
+  const int num_cols = 40;
+  std::vector<float> x(static_cast<size_t>(num_rows) * num_cols, 0.0f);
+  std::vector<float> y(static_cast<size_t>(num_rows), 0.0f);
+  for (int r = 0; r < num_rows; ++r) {
+    // Disjoint sparse features encourage multi-val bundling when enable_bundle=true.
+    const int active = r % 10;
+    x[static_cast<size_t>(r) * num_cols + active] = static_cast<float>((r % 15) + 1);
+    for (int c = 10; c < num_cols; ++c) {
+      x[static_cast<size_t>(r) * num_cols + c] =
+          (c % 5 == 0) ? static_cast<float>((r * 29 + c) % 180) : static_cast<float>((r + c) % 5);
+    }
+    y[static_cast<size_t>(r)] = static_cast<float>(active) * 0.25f + x[static_cast<size_t>(r) * num_cols + 10] * 0.01f;
+  }
+  auto run_bundled = [&](const std::string& plan) -> std::vector<double> {
+    DatasetHandle dtrain = nullptr;
+    EXPECT_EQ(FLC_DatasetCreateFromMat(
+        x.data(), C_API_DTYPE_FLOAT32, num_rows, num_cols, 1,
+        "verbosity=-1 device_type=cuda max_bin=255 enable_bundle=true max_conflict_rate=0.05",
+        nullptr, &dtrain), 0);
+    EXPECT_EQ(FLC_DatasetSetField(dtrain, "label", y.data(), num_rows, C_API_DTYPE_FLOAT32), 0);
+    const std::string params =
+        "objective=regression device_type=cuda deterministic=true quant_mode=fixedpoint "
+        "num_leaves=15 max_depth=4 learning_rate=0.1 feature_fraction=0.5 min_data_in_leaf=3 "
+        "max_bin=255 verbosity=-1 seed=41 cuda_plan=" + plan;
+    BoosterHandle booster = nullptr;
+    EXPECT_EQ(FLC_BoosterCreate(dtrain, params.c_str(), &booster), 0);
+    for (int r = 0; r < 6; ++r) {
+      int fin = 0;
+      EXPECT_EQ(FLC_BoosterUpdateOneIter(booster, &fin), 0);
+    }
+    std::vector<double> preds(static_cast<size_t>(num_rows), 0.0);
+    int64_t plen = 0;
+    EXPECT_EQ(FLC_BoosterPredictForMat(
+        booster, x.data(), C_API_DTYPE_FLOAT32, num_rows, num_cols, 1,
+        C_API_PREDICT_NORMAL, 0, -1, "verbosity=-1", &plen, preds.data()), 0);
+    EXPECT_EQ(FLC_BoosterFree(booster), 0);
+    EXPECT_EQ(FLC_DatasetFree(dtrain), 0);
+    return preds;
+  };
+  EXPECT_EQ(run_bundled("colmajor_fill:on"), run_bundled("colmajor_fill:off"));
+}
+
+// Directly invoke LaunchFillCompactDataFromColsKernel on both the partition-run path
+// (width <= 128, multi-partition with an empty partition and misaligned partition starts)
+// and the generic 32x8 tiled fallback (width > 128), asserting byte-for-byte identity.
+TEST(CUDACompactFillFromCols, DirectRunAndFallbackKernelsMatchReferenceBytes) {
+  auto verify_layout = [](const int num_rows, const std::vector<int>& part_offsets) {
+    const int num_parts = static_cast<int>(part_offsets.size()) - 1;
+    const int total_cols = part_offsets.back();
+    int max_w = 0;
+    for (int p = 0; p < num_parts; ++p) {
+      max_w = std::max(max_w, part_offsets[p + 1] - part_offsets[p]);
+    }
+
+    std::vector<std::vector<uint8_t>> logical_cols(total_cols, std::vector<uint8_t>(num_rows));
+    std::vector<uint8_t> bit_types(total_cols);
+    std::vector<Falcata::CUDAVector<uint8_t>> dev_cols(total_cols);
+    std::vector<const uint8_t*> col_ptrs(total_cols, nullptr);
+    for (int c = 0; c < total_cols; ++c) {
+      const bool nibble = (c % 3 != 0);
+      bit_types[c] = nibble ? Falcata::kNibbleColumnBitType : static_cast<uint8_t>(8);
+      for (int r = 0; r < num_rows; ++r) {
+        logical_cols[c][r] = nibble
+            ? static_cast<uint8_t>((r * 7 + c * 5) % 16)
+            : static_cast<uint8_t>((r * 31 + c * 17) % 251);
+      }
+      if (nibble) {
+        std::vector<uint8_t> packed((num_rows + 1) / 2, 0);
+        for (int r = 0; r < num_rows; ++r) {
+          packed[r >> 1] |= static_cast<uint8_t>((logical_cols[c][r] & 0xf) << ((r & 1) << 2));
+        }
+        dev_cols[c].InitFromHostVector(packed);
+      } else {
+        dev_cols[c].InitFromHostVector(logical_cols[c]);
+      }
+      col_ptrs[c] = dev_cols[c].RawData();
+    }
+
+    std::vector<size_t> dst_byte(total_cols);
+    std::vector<int> dst_stride(total_cols);
+    std::vector<uint8_t> expected(static_cast<size_t>(total_cols) * num_rows, 0);
+    for (int p = 0; p < num_parts; ++p) {
+      const int p_start = part_offsets[p];
+      const int w = part_offsets[p + 1] - p_start;
+      const size_t p_byte = static_cast<size_t>(p_start) * num_rows;
+      for (int local = 0; local < w; ++local) {
+        const int s = p_start + local;
+        dst_byte[s] = p_byte + static_cast<size_t>(local);
+        dst_stride[s] = w;
+        for (int r = 0; r < num_rows; ++r) {
+          expected[p_byte + static_cast<size_t>(r) * w + local] = logical_cols[s][r];
+        }
+      }
+    }
+
+    Falcata::CUDAVector<const uint8_t*> d_ptrs;
+    Falcata::CUDAVector<uint8_t> d_bts;
+    Falcata::CUDAVector<size_t> d_dst_byte;
+    Falcata::CUDAVector<int> d_dst_stride;
+    Falcata::CUDAVector<int> d_part_offsets;
+    Falcata::CUDAVector<uint8_t> d_out;
+    d_ptrs.InitFromHostVector(col_ptrs);
+    d_bts.InitFromHostVector(bit_types);
+    d_dst_byte.InitFromHostVector(dst_byte);
+    d_dst_stride.InitFromHostVector(dst_stride);
+    d_part_offsets.InitFromHostVector(part_offsets);
+    d_out.Resize(expected.size());
+    d_out.SetValue(0xA5);
+
+    Falcata::LaunchFillCompactDataFromColsKernel(
+        nullptr, d_ptrs.RawData(), d_bts.RawData(), d_out.RawData(),
+        d_dst_byte.RawData(), d_dst_stride.RawData(), d_part_offsets.RawData(),
+        num_parts, max_w, total_cols, num_rows);
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+    std::vector<uint8_t> actual(expected.size(), 0);
+    Falcata::CopyFromCUDADeviceToHost<uint8_t>(actual.data(), d_out.RawData(), actual.size(), __FILE__, __LINE__);
+    EXPECT_EQ(actual, expected);
+  };
+
+  // Run kernel: odd rows (523), 4 partitions including empty partition and odd widths (misaligned starts).
+  verify_layout(523, {0, 37, 37, 108, 139});
+  // Run kernel tail-only: rows < 64.
+  verify_layout(29, {0, 13, 30});
+  // Generic 32x8 fallback: single partition with width 141 > 128 and odd rows.
+  verify_layout(317, {0, 141});
 }
 
 // Small odd row count (< 64, tail-only tile) + bagging + sub-tile misaligned writes.

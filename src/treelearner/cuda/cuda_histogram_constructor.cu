@@ -12,6 +12,7 @@
 #include "cuda_device_levels.hpp"
 
 #include <Falcata/cuda/cuda_algorithms.hpp>
+#include <Falcata/cuda/cuda_column_data.hpp>
 #include <Falcata/cuda/cuda_device_sm.hpp>
 
 #include <algorithm>
@@ -277,11 +278,12 @@ __global__ void CUDAFillCompactDataFromColsKernel(
   const bool valid_write = write_slot < total_compact_cols;
   const size_t dst_byte = valid_write ? slot_dst_byte[write_slot] : 0;
   const size_t dst_stride = valid_write ? static_cast<size_t>(slot_dst_stride[write_slot]) : 0;
-  const data_size_t row_step = static_cast<data_size_t>(gridDim.y) * 32;
-  for (data_size_t row_base = static_cast<data_size_t>(blockIdx.y) * 32;
-       row_base < num_data; row_base += row_step) {
-    const data_size_t r_in = row_base + tx;
-    if (r_in < num_data) {
+  const int64_t num_rows = static_cast<int64_t>(num_data);
+  const int64_t row_step = static_cast<int64_t>(gridDim.y) * 32;
+  for (int64_t row_base = static_cast<int64_t>(blockIdx.y) * 32;
+       row_base < num_rows; row_base += row_step) {
+    const int64_t r_in = row_base + tx;
+    if (r_in < num_rows) {
       const size_t r_half = static_cast<size_t>(r_in) >> 1;
       const int nib_shift = static_cast<int>(r_in & 1) << 2;
       #pragma unroll
@@ -290,7 +292,7 @@ __global__ void CUDAFillCompactDataFromColsKernel(
         if (ptr != nullptr) {
           tile[ty + k * 8][tx] = (src_bt[k] == kNibbleColumnBitType)
             ? static_cast<uint8_t>((ptr[r_half] >> nib_shift) & 0xf)
-            : ptr[r_in];
+            : ptr[static_cast<size_t>(r_in)];
         }
       }
     }
@@ -299,8 +301,8 @@ __global__ void CUDAFillCompactDataFromColsKernel(
       #pragma unroll
       for (int k = 0; k < 4; ++k) {
         const int lr = ty + k * 8;
-        const data_size_t r_out = row_base + lr;
-        if (r_out < num_data) {
+        const int64_t r_out = row_base + lr;
+        if (r_out < num_rows) {
           compact_data[dst_byte + static_cast<size_t>(r_out) * dst_stride] = tile[tx][lr];
         }
       }
@@ -331,16 +333,17 @@ __global__ void __launch_bounds__(256, 6) CUDAFillCompactDataFromColsRunKernel(
   const int p = static_cast<int>(blockIdx.y);
   const int p_start = part_col_offsets[p];
   const int width = part_col_offsets[p + 1] - p_start;
-  if (width <= 0) {
+  if (width <= 0 || width > kMaxWidth) {
     return;
   }
-  const size_t compact_p_byte = static_cast<size_t>(p_start) * static_cast<size_t>(num_data);
-  const data_size_t num_row_tiles = (num_data + kRowsPerTile - 1) / kRowsPerTile;
-  const data_size_t tile_start = static_cast<data_size_t>(blockIdx.x) * kTilesPerBlock;
+  const int64_t num_rows = static_cast<int64_t>(num_data);
+  const size_t compact_p_byte = static_cast<size_t>(p_start) * static_cast<size_t>(num_rows);
+  const int64_t num_row_tiles = (num_rows + kRowsPerTile - 1) / kRowsPerTile;
+  const int64_t tile_start = static_cast<int64_t>(blockIdx.x) * kTilesPerBlock;
   if (tile_start >= num_row_tiles) {
     return;
   }
-  const data_size_t tile_end = (tile_start + kTilesPerBlock < num_row_tiles)
+  const int64_t tile_end = (tile_start + kTilesPerBlock < num_row_tiles)
     ? (tile_start + kTilesPerBlock)
     : num_row_tiles;
 
@@ -354,9 +357,9 @@ __global__ void __launch_bounds__(256, 6) CUDAFillCompactDataFromColsRunKernel(
   }
   __syncthreads();
 
-  for (data_size_t tile = tile_start; tile < tile_end; ++tile) {
-    const data_size_t row_base = tile * kRowsPerTile;
-    const data_size_t rem = num_data - row_base;
+  for (int64_t tile = tile_start; tile < tile_end; ++tile) {
+    const int64_t row_base = tile * kRowsPerTile;
+    const int64_t rem = num_rows - row_base;
     const int rows_this_tile = rem < kRowsPerTile ? static_cast<int>(rem) : kRowsPerTile;
     const bool full_tile = (rows_this_tile == kRowsPerTile);
     const size_t row_half = (static_cast<size_t>(row_base) >> 1) + tx;
@@ -495,7 +498,7 @@ void LaunchFillCompactDataFromColsKernel(
       max_part_width > 0 && max_part_width <= 128) {
     constexpr int kRowsPerTile = 64;
     constexpr int kTilesPerBlock = 4;
-    const data_size_t num_row_tiles = (num_data + kRowsPerTile - 1) / kRowsPerTile;
+    const int64_t num_row_tiles = (static_cast<int64_t>(num_data) + kRowsPerTile - 1) / kRowsPerTile;
     const int grid_x = static_cast<int>((num_row_tiles + kTilesPerBlock - 1) / kTilesPerBlock);
     dim3 block_dim(32, 8);
     dim3 grid_dim(grid_x, num_partitions);
@@ -509,8 +512,8 @@ void LaunchFillCompactDataFromColsKernel(
   }
   const int TX = 32;
   const int TY = 8;
-  int grid_y = (num_data + 31) / 32;
-  if (grid_y > 32768) grid_y = 32768;
+  const int64_t row_tiles = (static_cast<int64_t>(num_data) + 31) / 32;
+  const int grid_y = static_cast<int>(row_tiles > 32768 ? 32768 : row_tiles);
   dim3 block_dim(TX, TY);
   dim3 grid_dim((total_compact_cols + 31) / 32, grid_y);
   CUDAFillCompactDataFromColsKernel<<<grid_dim, block_dim, 0, stream>>>(

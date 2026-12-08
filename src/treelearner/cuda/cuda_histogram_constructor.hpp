@@ -24,7 +24,6 @@
 #include <tuple>
 #include <vector>
 
-#include <Falcata/cuda/cuda_column_data.hpp>
 #include <Falcata/cuda/cuda_device_sm.hpp>
 #include <Falcata/cuda/cuda_device_tree_reason.hpp>
 #include <Falcata/cuda/cuda_row_data.hpp>
