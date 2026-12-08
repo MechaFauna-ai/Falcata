@@ -5,14 +5,14 @@
 Falcata
 =======
 
-GPU-first gradient boosted decision trees.
+CUDA gradient boosted decision trees and random forests for NVIDIA GPUs.
 
 *Falcataria moluccana* — the falcata — is one of the fastest-growing trees on
 earth. This one grows them faster too.
 
-Falcata is a CUDA-native GBDT library: a leaf-wise learner whose training loop
-was rebuilt around batched, level-parallel GPU kernels rather than one split at
-a time.
+Falcata is a CUDA-native library for gradient boosted decision trees and random
+forests (`boosting="rf"`): a leaf-wise learner whose training loop was rebuilt
+around batched, level-parallel GPU kernels rather than one split at a time.
 
 For the story behind the design, see [Falcata: GPU gradient boosting](https://mechafauna.ai/blog/falcata-gpu-gradient-boosting)
 on the MechaFauna blog.
