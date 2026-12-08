@@ -2541,6 +2541,12 @@ void CUDAHistogramConstructor::InitNonquantFixed() {
     shared_limit = std::min(shared_limit, 64 * 1024);
     Log::Info("TEST ONLY: nonquant shared limit 65536 bytes, classic fallback=%d",
               static_cast<int>(need > static_cast<size_t>(shared_limit)));
+  } else {
+    // Testing-only hook paired with CUDARowData::DivideCUDAFeatureGroups to exercise the 64 KiB cap + fixed-point path.
+    const char* sim_64k = std::getenv("FALCATA_TEST_SIMULATE_64K_SMEM");
+    if (sim_64k != nullptr && std::strcmp(sim_64k, "1") == 0) {
+      shared_limit = std::min(shared_limit, 64 * 1024);
+    }
   }
   nq_fixed_supported_ = need <= static_cast<size_t>(shared_limit);
   if (!nq_fixed_supported_) {
