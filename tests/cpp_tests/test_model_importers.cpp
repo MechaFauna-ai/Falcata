@@ -329,10 +329,11 @@ TEST(ModelImporters, CatBoostObliviousScaleBiasAndNaN) {
   EXPECT_DOUBLE_EQ(preds[4], 15.0);
 
   // Verify file-loading C API matches buffer-loading C API.
-  const std::string tmp_path = "/tmp/test_model_importers_cb.json";
+  const std::string tmp_path = ::testing::TempDir() + "test_model_importers_cb.json";
   {
     std::ofstream ofs(tmp_path, std::ios::binary);
     ofs.write(json.data(), static_cast<std::streamsize>(json.size()));
+    ASSERT_TRUE(ofs.good());
   }
   BoosterGuard bst_file;
   int n_iters_file = 0;
@@ -500,6 +501,99 @@ TEST(ModelImporters, SafeNumericConversionsAndRejections) {
       R"("split_conditions":[0.0],"split_indices":[0],"sum_hessian":[NaN]}]}}}})";
   EXPECT_NE(FLC_BoosterCreateFromXGBoostJson(
       nan_hess.data(), static_cast<int64_t>(nan_hess.size()), nullptr, -1, &n_iters, &bad_handle), 0);
+}
+
+TEST(ModelImporters, Float32MaxRoundingBoundary) {
+  // 3.4028235E38 is the shortest decimal for FLT_MAX; its parsed double is
+  // slightly above FLT_MAX (3.4028234663852886e+38) but below the IEEE-754
+  // round-to-nearest-even overflow threshold (0x1.ffffffp+127 ~= 3.4028235677973366e+38),
+  // so it must round to FLT_MAX (matching NumPy), while 3.4028236E38 overflows to +inf.
+  const float flt_max = std::numeric_limits<float>::max();
+  const float below_flt_max = std::nextafterf(flt_max, -std::numeric_limits<float>::infinity());
+
+  // 1) Threshold 3.4028235E38 rounds to FLT_MAX: x < FLT_MAX sends below_flt_max left (1.0)
+  //    and flt_max itself right (2.0).
+  const std::string thr_flt_max = R"({
+    "version": [3, 2, 0],
+    "learner": {
+      "learner_model_param": {"base_score": "0.0", "num_class": "0", "num_feature": "1"},
+      "objective": {"name": "reg:squarederror"},
+      "gradient_booster": {
+        "name": "gbtree",
+        "model": {
+          "tree_info": [0],
+          "trees": [{
+            "default_left": [0, 0, 0],
+            "left_children": [1, -1, -1],
+            "right_children": [2, -1, -1],
+            "split_conditions": [3.4028235E38, 1.0, 2.0],
+            "split_indices": [0, 0, 0]
+          }]
+        }
+      }
+    }
+  })";
+  {
+    BoosterGuard bst;
+    int n_iters = 0;
+    ASSERT_EQ(FLC_BoosterCreateFromXGBoostJson(
+        thr_flt_max.data(), static_cast<int64_t>(thr_flt_max.size()),
+        nullptr, -1, &n_iters, &bst.handle), 0)
+        << FLC_GetLastError();
+    const std::vector<float> x = {below_flt_max, flt_max};
+    const auto preds = PredictRows(bst.handle, x, 2, 1);
+    ASSERT_EQ(preds.size(), 2u);
+    EXPECT_DOUBLE_EQ(preds[0], 1.0);
+    EXPECT_DOUBLE_EQ(preds[1], 2.0);
+  }
+
+  // 2) Leaf values at +/-3.4028235E38 stay finite (+/-FLT_MAX), while +/-3.4028236E38 overflow to +/-inf.
+  auto make_stump = [](const std::string& leaf_tok) {
+    return std::string(
+        R"({"version":[3,2,0],"learner":{"learner_model_param":{"base_score":"0.0","num_class":"0","num_feature":"1"},)"
+        R"("objective":{"name":"reg:squarederror"},"gradient_booster":{"name":"gbtree","model":{"tree_info":[0],)"
+        R"("trees":[{"default_left":[0],"left_children":[-1],"right_children":[-1],)"
+        R"("split_conditions":[)") + leaf_tok + R"(],"split_indices":[0]}]}}}})";
+  };
+  const std::vector<float> x0 = {0.0f};
+  {
+    const std::string j = make_stump("3.4028235E38");
+    BoosterGuard bst;
+    int n_iters = 0;
+    ASSERT_EQ(FLC_BoosterCreateFromXGBoostJson(
+        j.data(), static_cast<int64_t>(j.size()), nullptr, -1, &n_iters, &bst.handle), 0);
+    const auto preds = PredictRows(bst.handle, x0, 1, 1);
+    EXPECT_TRUE(std::isfinite(preds[0]));
+    EXPECT_DOUBLE_EQ(preds[0], static_cast<double>(flt_max));
+  }
+  {
+    const std::string j = make_stump("-3.4028235E38");
+    BoosterGuard bst;
+    int n_iters = 0;
+    ASSERT_EQ(FLC_BoosterCreateFromXGBoostJson(
+        j.data(), static_cast<int64_t>(j.size()), nullptr, -1, &n_iters, &bst.handle), 0);
+    const auto preds = PredictRows(bst.handle, x0, 1, 1);
+    EXPECT_TRUE(std::isfinite(preds[0]));
+    EXPECT_DOUBLE_EQ(preds[0], -static_cast<double>(flt_max));
+  }
+  {
+    const std::string j = make_stump("3.4028236E38");
+    BoosterGuard bst;
+    int n_iters = 0;
+    ASSERT_EQ(FLC_BoosterCreateFromXGBoostJson(
+        j.data(), static_cast<int64_t>(j.size()), nullptr, -1, &n_iters, &bst.handle), 0);
+    const auto preds = PredictRows(bst.handle, x0, 1, 1);
+    EXPECT_TRUE(std::isinf(preds[0]) && preds[0] > 0.0);
+  }
+  {
+    const std::string j = make_stump("-3.4028236E38");
+    BoosterGuard bst;
+    int n_iters = 0;
+    ASSERT_EQ(FLC_BoosterCreateFromXGBoostJson(
+        j.data(), static_cast<int64_t>(j.size()), nullptr, -1, &n_iters, &bst.handle), 0);
+    const auto preds = PredictRows(bst.handle, x0, 1, 1);
+    EXPECT_TRUE(std::isinf(preds[0]) && preds[0] < 0.0);
+  }
 }
 
 TEST(ModelImporters, RejectTrailingGarbageAfterRootObject) {

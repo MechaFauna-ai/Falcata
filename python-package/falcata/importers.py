@@ -40,7 +40,7 @@ engines genuinely disagree are handled explicitly rather than papered over:
 import ctypes
 import json
 from pathlib import Path
-from typing import Any, List, Optional, Tuple, Union
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 import numpy as np
 
@@ -48,6 +48,34 @@ from .basic import Booster, _c_str
 from .libpath import _LIB
 
 __all__ = ["from_catboost", "from_xgboost"]
+
+
+def _catboost_objective(raw: Dict[str, Any]) -> Tuple[str, Any]:
+    """(falcata objective string, leaf transform) for a CatBoost loss."""
+    info = raw.get("model_info", {}) or {}
+    params = info.get("params")
+    loss = ""
+    if isinstance(params, str):
+        try:
+            params = json.loads(params)
+        except ValueError:
+            params = {}
+    if isinstance(params, dict):
+        loss_fn = params.get("loss_function")
+        if isinstance(loss_fn, dict):
+            loss = str(loss_fn.get("type") or "")
+        elif loss_fn is not None:
+            loss = str(loss_fn)
+    if loss in ("RMSE", "Quantile", "MAE", "LossFunctionChange"):
+        return "regression", None
+    if loss == "Logloss":
+        return "binary sigmoid:1", None
+    if loss == "Poisson":
+        return "poisson", None
+    raise ValueError(
+        f"CatBoost loss_function '{loss}' is not supported by from_catboost(); "
+        "supported: RMSE, MAE, Quantile, Logloss, Poisson"
+    )
 
 
 def _json_default(obj: Any) -> Any:

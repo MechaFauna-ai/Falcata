@@ -283,12 +283,24 @@ inline float NarrowDoubleToFloat(double d) {
   if (std::isnan(d)) {
     return std::numeric_limits<float>::quiet_NaN();
   }
+  // IEEE-754 round-to-nearest-even overflow threshold for binary32:
+  // midpoint between FLT_MAX ((2^24 - 1) * 2^104) and 2^128 is (2^24 - 0.5) * 2^104,
+  // which is exact in binary64 (0x1.ffffffp+127 ~= 3.4028235677973366e+38).
+  // Because FLT_MAX has an odd significand, ties at this boundary round to +/-inf;
+  // values strictly between FLT_MAX and this boundary (e.g. 3.4028235E38) round to +/-FLT_MAX.
+  constexpr double kFloatOverflowBoundary = 0x1.ffffffp+127;
   constexpr double kMaxFloat = static_cast<double>(std::numeric_limits<float>::max());
-  if (d > kMaxFloat) {
+  if (d >= kFloatOverflowBoundary) {
     return std::numeric_limits<float>::infinity();
   }
-  if (d < -kMaxFloat) {
+  if (d <= -kFloatOverflowBoundary) {
     return -std::numeric_limits<float>::infinity();
+  }
+  if (d > kMaxFloat) {
+    return std::numeric_limits<float>::max();
+  }
+  if (d < -kMaxFloat) {
+    return -std::numeric_limits<float>::max();
   }
   return static_cast<float>(d);
 }
@@ -1948,7 +1960,8 @@ bool GBDT::LoadModelFromXGBoostJson(
     base_margins.push_back(ApplyXgbInverseLink(obj_info.inv_link, bs));
   }
   if (base_margins.size() == 1) {
-    base_margins.assign(static_cast<size_t>(obj_info.trees_per_iter), base_margins[0]);
+    const double margin = base_margins[0];
+    base_margins.assign(static_cast<size_t>(obj_info.trees_per_iter), margin);
   } else if (base_margins.size() != static_cast<size_t>(obj_info.trees_per_iter)) {
     ThrowImportError(
         "base_score has " + std::to_string(base_margins.size()) + " entries for " +
