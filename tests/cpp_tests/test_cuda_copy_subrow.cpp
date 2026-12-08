@@ -158,7 +158,21 @@ TEST(CUDAColumnData, CopySubrowSkippedAllocMaterializesSparseColumns) {
   subset.SetCompactPackedColumnView({0, 1}, dummy_compact.RawData(), {0, 0}, {1, 1}, {0, 0}, nullptr, 0, true);
   EXPECT_EQ(subset.packed_column_data(1), subset.OriginalColumnPointer(1));
 
-  // Growing the subset via a second CopySubrow exercises ResizeWhenCopySubrow in
+  // Reusing the subset without growing after a packed view was installed
+  // (bagging/GOSS steady state) must restore the subset's own output pointers
+  // and copy the new sparse rows cleanly.
+  const std::vector<Falcata::data_size_t> idx_reuse = {6, 1};
+  subset.CopySubrow(&full, idx_reuse.data(), static_cast<Falcata::data_size_t>(idx_reuse.size()));
+  EXPECT_EQ(subset.OriginalColumnPointer(0), nullptr);
+  ASSERT_NE(subset.OriginalColumnPointer(1), nullptr);
+  std::vector<uint8_t> got_reuse(idx_reuse.size(), 0);
+  ASSERT_EQ(cudaMemcpy(got_reuse.data(), subset.OriginalColumnPointer(1), got_reuse.size(), cudaMemcpyDeviceToHost),
+            cudaSuccess);
+  EXPECT_EQ(got_reuse, (std::vector<uint8_t>{5, 7}));
+  subset.SetCompactColumnView({0, 1}, dummy_compact.RawData(), 8);
+  EXPECT_EQ(subset.GetColumnData(1), subset.OriginalColumnPointer(1));
+
+  // Growing the subset via a subsequent CopySubrow exercises ResizeWhenCopySubrow in
   // the skipped-alloc path: dense column stays null, sparse column grows and copies.
   const std::vector<Falcata::data_size_t> idx2 = {7, 6, 3, 1, 0};
   subset.CopySubrow(&full, idx2.data(), static_cast<Falcata::data_size_t>(idx2.size()));
@@ -167,4 +181,12 @@ TEST(CUDAColumnData, CopySubrowSkippedAllocMaterializesSparseColumns) {
   std::vector<uint8_t> got2(idx2.size(), 0);
   ASSERT_EQ(cudaMemcpy(got2.data(), subset.OriginalColumnPointer(1), got2.size(), cudaMemcpyDeviceToHost), cudaSuccess);
   EXPECT_EQ(got2, (std::vector<uint8_t>{2, 5, 3, 7, 0}));
+
+  // An empty subset of a skipped-alloc parent with sparse columns must succeed
+  // with null sparse buffers and leave no sticky CUDA error.
+  Falcata::CUDAColumnData empty_subset(1, 0);
+  empty_subset.CopySubrow(&full, nullptr, 0);
+  EXPECT_EQ(empty_subset.OriginalColumnPointer(0), nullptr);
+  EXPECT_EQ(empty_subset.OriginalColumnPointer(1), nullptr);
+  EXPECT_EQ(cudaGetLastError(), cudaSuccess);
 }

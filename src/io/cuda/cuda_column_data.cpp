@@ -10,6 +10,7 @@
 #include <Falcata/utils/threading.h>
 
 #include <algorithm>
+#include <cctype>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -437,7 +438,8 @@ void CUDAColumnData::Init(const int num_columns,
     expected_total_bytes += static_cast<size_t>(num_data_) * bytes_per;
   }
   size_t per_column_max_bytes = kCUDAPerColumnMaxBytes;
-  if (const char* env = std::getenv("FALCATA_TEST_PER_COLUMN_MAX_BYTES"); env != nullptr && env[0] != '\0') {
+  if (const char* env = std::getenv("FALCATA_TEST_PER_COLUMN_MAX_BYTES");
+      env != nullptr && std::isdigit(static_cast<unsigned char>(env[0]))) {
     char* endptr = nullptr;
     const uint64_t parsed = static_cast<uint64_t>(std::strtoull(env, &endptr, 10));
     if (endptr != env && *endptr == '\0') {
@@ -691,11 +693,12 @@ void CUDAColumnData::CopySubrow(
       const_cast<CUDAColumnData*>(full_set)->RestoreOriginalColumnView();
     }
     LaunchCopySubrowKernel(full_set->cuda_data_by_column());
-  } else if (has_sparse_columns) {
+  } else if (has_sparse_columns && num_used_indices > 0) {
     // In the skipped path, dense entries are null and only sparse columns are
     // materialized. Read the parent's original pointer table directly so any
     // compact view left active on full_set is bypassed; CopySubrowKernel skips
-    // null dense entries.
+    // null dense entries. When num_used_indices == 0, sparse subset buffers are
+    // legitimately empty (null) and there is nothing to copy.
     const std::vector<uint8_t*> full_orig_ptrs = full_set->OriginalColumnPointers();
     for (int c = 0; c < num_columns_; ++c) {
       if (column_is_sparse(c)) {
