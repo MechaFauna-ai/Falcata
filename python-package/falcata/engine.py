@@ -2,7 +2,10 @@
 """Library with training routines of Falcata."""
 
 import copy
+import ctypes
 import json
+import math
+import time
 from collections import OrderedDict, defaultdict
 from operator import attrgetter
 from pathlib import Path
@@ -22,6 +25,7 @@ from .basic import (
     _FALCATA_CustomObjectiveFunction,
     _FALCATA_EvalFunctionResultType,
     _InnerPredictor,
+    _log_info,
     _log_warning,
 )
 
@@ -329,34 +333,24 @@ def train(
         raise ValueError(f"eval_freq must be >= 1, got {eval_freq}")
 
     # start training
-    for i in range(init_iteration, init_iteration + num_boost_round):
-        for cb in callbacks_before_iter:
-            cb(
-                callback.CallbackEnv(
-                    model=booster,
-                    params=params,
-                    iteration=i,
-                    begin_iteration=init_iteration,
-                    end_iteration=init_iteration + num_boost_round,
-                    evaluation_result_list=None,
-                )
-            )
-
-        booster.update(fobj=fobj)
-
-        evaluation_result_list: List[_FALCATA_BoosterEvalMethodResultType] = []
-        # check evaluation result. With eval_freq > 1 most iterations skip
-        # this entirely and leave the list empty; the final iteration always
-        # evaluates so the reported best score reflects the finished model.
-        is_eval_iteration = (
-            eval_freq <= 1 or (i - init_iteration + 1) % eval_freq == 0 or i == init_iteration + num_boost_round - 1
-        )
-        if valid_sets is not None and is_eval_iteration:
-            if is_valid_contain_train:
-                evaluation_result_list.extend(booster.eval_train(feval))
-            evaluation_result_list.extend(booster.eval_valid(feval))
-        try:
-            for cb in callbacks_after_iter:
+    fast_eval_result = _try_cpp_train_loop(
+        booster=booster,
+        params=params,
+        init_iteration=init_iteration,
+        num_boost_round=num_boost_round,
+        has_valid_sets=(valid_sets is not None) and (is_valid_contain_train or len(reduced_valid_sets) > 0),
+        is_valid_contain_train=is_valid_contain_train,
+        fobj=fobj,
+        feval=feval,
+        callbacks_before_iter=callbacks_before_iter,
+        callbacks_after_iter=callbacks_after_iter,
+        eval_freq=eval_freq,
+    )
+    if fast_eval_result is not None:
+        evaluation_result_list = fast_eval_result
+    else:
+        for i in range(init_iteration, init_iteration + num_boost_round):
+            for cb in callbacks_before_iter:
                 cb(
                     callback.CallbackEnv(
                         model=booster,
@@ -364,21 +358,517 @@ def train(
                         iteration=i,
                         begin_iteration=init_iteration,
                         end_iteration=init_iteration + num_boost_round,
-                        evaluation_result_list=evaluation_result_list,
+                        evaluation_result_list=None,
                     )
                 )
-        except callback.EarlyStopException as earlyStopException:
-            booster.best_iteration = earlyStopException.best_iteration + 1
-            # eval results from cv() have a 5th element with the standard deviation of metrics,
-            # which is not needed for early stopping
-            evaluation_result_list = [item[:4] for item in earlyStopException.best_score]
-            break
+
+            booster.update(fobj=fobj)
+
+            evaluation_result_list = []
+            # check evaluation result. With eval_freq > 1 most iterations skip
+            # this entirely and leave the list empty; the final iteration always
+            # evaluates so the reported best score reflects the finished model.
+            is_eval_iteration = (
+                eval_freq <= 1 or (i - init_iteration + 1) % eval_freq == 0 or i == init_iteration + num_boost_round - 1
+            )
+            if valid_sets is not None and is_eval_iteration:
+                if is_valid_contain_train:
+                    evaluation_result_list.extend(booster.eval_train(feval))
+                evaluation_result_list.extend(booster.eval_valid(feval))
+            try:
+                for cb in callbacks_after_iter:
+                    cb(
+                        callback.CallbackEnv(
+                            model=booster,
+                            params=params,
+                            iteration=i,
+                            begin_iteration=init_iteration,
+                            end_iteration=init_iteration + num_boost_round,
+                            evaluation_result_list=evaluation_result_list,
+                        )
+                    )
+            except callback.EarlyStopException as earlyStopException:
+                booster.best_iteration = earlyStopException.best_iteration + 1
+                # eval results from cv() have a 5th element with the standard deviation of metrics,
+                # which is not needed for early stopping
+                evaluation_result_list = [item[:4] for item in earlyStopException.best_score]
+                break
     booster.best_score = defaultdict(OrderedDict)
     for dataset_name, metric_name, metric_value, _ in evaluation_result_list:
         booster.best_score[dataset_name][metric_name] = metric_value
     if not keep_training_booster:
         booster.model_from_string(booster.model_to_string()).free_dataset()
     return booster
+
+
+def _classify_fast_callbacks(
+    callbacks_after_iter: List[Callable],
+) -> Optional[
+    Tuple[
+        List[callback._RecordEvaluationCallback],
+        List[callback._LogEvaluationCallback],
+        Optional[callback._EarlyStoppingCallback],
+    ]
+]:
+    """Classify built-in after-iteration callbacks eligible for the C++ batch loop.
+
+    Returns ``None`` if any custom callback, subclass, multiple early-stopping
+    callbacks, or non-standard callback ordering requires the Python loop.
+    """
+    record_cbs: List[callback._RecordEvaluationCallback] = []
+    log_cbs: List[callback._LogEvaluationCallback] = []
+    es_cb: Optional[callback._EarlyStoppingCallback] = None
+    for cb in callbacks_after_iter:
+        if isinstance(cb, callback._RecordEvaluationCallback) and type(cb) is callback._RecordEvaluationCallback:
+            record_cbs.append(cb)
+        elif isinstance(cb, callback._LogEvaluationCallback) and type(cb) is callback._LogEvaluationCallback:
+            log_cbs.append(cb)
+        elif isinstance(cb, callback._EarlyStoppingCallback) and type(cb) is callback._EarlyStoppingCallback:
+            if es_cb is not None:
+                return None
+            es_cb = cb
+        else:
+            return None
+    if es_cb is not None:
+        if any(cb.order >= es_cb.order for cb in record_cbs):
+            return None
+        if any(cb.period > 0 and cb.order >= es_cb.order for cb in log_cbs):
+            return None
+    return record_cbs, log_cbs, es_cb
+
+
+def _count_eval_steps(start_step: int, num_iters: int, total_iters: int, eval_freq: int) -> int:
+    """Count evaluation steps within ``[start_step, start_step + num_iters)``."""
+    if num_iters <= 0:
+        return 0
+    if eval_freq <= 1:
+        return num_iters
+    end_step = start_step + num_iters
+    count = (end_step // eval_freq) - (start_step // eval_freq)
+    if end_step == total_iters and total_iters % eval_freq != 0:
+        count += 1
+    return count
+
+
+def _next_log_eval_step(
+    cur_step: int,
+    init_iteration: int,
+    total_iters: int,
+    eval_freq: int,
+    active_log_cbs: List[callback._LogEvaluationCallback],
+) -> int:
+    """Return the earliest evaluated step in ``[cur_step, total_iters - 1]`` where any log callback fires."""
+    last_step = total_iters - 1
+    step_stride = max(1, eval_freq)
+    first_eval = cur_step if step_stride == 1 else ((cur_step // step_stride) + 1) * step_stride - 1
+    if first_eval >= last_step:
+        return last_step
+    best = last_step
+    base = init_iteration + first_eval + 1
+    for cb in active_log_cbs:
+        period = cb.period
+        rhs = (-base) % period
+        g = math.gcd(step_stride, period)
+        if rhs % g != 0:
+            continue
+        mod = period // g
+        k = ((rhs // g) * pow(step_stride // g, -1, mod)) % mod
+        candidate = first_eval + k * step_stride
+        best = min(best, candidate)
+    return best
+
+
+_CPP_LOOP_INIT_CHUNK = 32
+_CPP_LOOP_MAX_CHUNK = 256
+_CPP_LOOP_TARGET_SECONDS = 0.05
+
+
+def _next_adaptive_chunk(cur_chunk: int, completed_iters: int, elapsed_s: float) -> int:
+    """Adapt C++ batch size to target ~50 ms per native call for Ctrl-C and lock responsiveness."""
+    if completed_iters <= 0 or elapsed_s <= 0.0:
+        return cur_chunk
+    per_iter = elapsed_s / completed_iters
+    if per_iter >= _CPP_LOOP_TARGET_SECONDS:
+        return 1
+    target = int(_CPP_LOOP_TARGET_SECONDS / per_iter)
+    if target > cur_chunk:
+        return min(_CPP_LOOP_MAX_CHUNK, target, cur_chunk * 2)
+    return max(1, min(_CPP_LOOP_MAX_CHUNK, target))
+
+
+def _update_many_chunked(booster: Booster, num_iters: int) -> None:
+    """Run ``num_iters`` native updates in adaptively sized chunks."""
+    remaining = num_iters
+    chunk = _CPP_LOOP_INIT_CHUNK
+    while remaining > 0:
+        step_iters = min(remaining, chunk)
+        t0 = time.perf_counter()
+        completed, _ = booster._update_many(step_iters)
+        elapsed = time.perf_counter() - t0
+        remaining -= completed
+        chunk = _next_adaptive_chunk(chunk, completed, elapsed)
+
+
+def _row_to_eval_list(
+    row: np.ndarray,
+    slot_meta: List[Tuple[str, str, bool]],
+) -> List[_FALCATA_BoosterEvalMethodResultType]:
+    return [(ds, metric, row[j], higher_better) for j, (ds, metric, higher_better) in enumerate(slot_meta)]
+
+
+def _run_eval_freq_batched_loop(
+    *,
+    booster: Booster,
+    params: Dict[str, Any],
+    init_iteration: int,
+    num_boost_round: int,
+    is_valid_contain_train: bool,
+    feval: Optional[Union[_FALCATA_CustomMetricFunction, List[_FALCATA_CustomMetricFunction]]],
+    callbacks_after_iter: List[Callable],
+    eval_freq: int,
+) -> List[_FALCATA_BoosterEvalMethodResultType]:
+    """Batch non-eval iterations in C++ when ``eval_freq > 1`` with custom ``feval`` or per-iter logging."""
+    end_iteration = init_iteration + num_boost_round
+
+    def _run_after(iteration: int, eval_list: List[_FALCATA_BoosterEvalMethodResultType]) -> None:
+        env = callback.CallbackEnv(
+            model=booster,
+            params=params,
+            iteration=iteration,
+            begin_iteration=init_iteration,
+            end_iteration=end_iteration,
+            evaluation_result_list=eval_list,
+        )
+        for cb in callbacks_after_iter:
+            cb(env)
+
+    first_eval_step = min(eval_freq - 1, num_boost_round - 1)
+    if first_eval_step > 0 and callbacks_after_iter:
+        _run_after(init_iteration, [])
+    prev_completed = 0
+    eval_step = first_eval_step
+    evaluation_result_list: List[_FALCATA_BoosterEvalMethodResultType] = []
+    while True:
+        gap = (eval_step + 1) - prev_completed
+        _update_many_chunked(booster, gap)
+        prev_completed = eval_step + 1
+        evaluation_result_list = []
+        if is_valid_contain_train:
+            evaluation_result_list.extend(booster.eval_train(feval))
+        evaluation_result_list.extend(booster.eval_valid(feval))
+        try:
+            _run_after(init_iteration + eval_step, evaluation_result_list)
+        except callback.EarlyStopException as earlyStopException:
+            booster.best_iteration = earlyStopException.best_iteration + 1
+            return [item[:4] for item in earlyStopException.best_score]
+        if eval_step == num_boost_round - 1:
+            break
+        eval_step = min(eval_step + eval_freq, num_boost_round - 1)
+    return evaluation_result_list
+
+
+def _run_cpp_eval_loop(
+    *,
+    booster: Booster,
+    params: Dict[str, Any],
+    init_iteration: int,
+    num_boost_round: int,
+    is_valid_contain_train: bool,
+    callbacks_after_iter: List[Callable],
+    record_cbs: List[callback._RecordEvaluationCallback],
+    active_log_cbs: List[callback._LogEvaluationCallback],
+    es_cb: Optional[callback._EarlyStoppingCallback],
+    eval_data_indices: List[int],
+    slot_meta: List[Tuple[str, str, bool]],
+    eval_freq: int,
+) -> List[_FALCATA_BoosterEvalMethodResultType]:
+    """Run training with built-in evaluation and optional early stopping inside C++."""
+    end_iteration = init_iteration + num_boost_round
+
+    def _run_after(iteration: int, eval_list: List[_FALCATA_BoosterEvalMethodResultType]) -> None:
+        env = callback.CallbackEnv(
+            model=booster,
+            params=params,
+            iteration=iteration,
+            begin_iteration=init_iteration,
+            end_iteration=end_iteration,
+            evaluation_result_list=eval_list,
+        )
+        for cb in callbacks_after_iter:
+            cb(env)
+
+    # Run up to and including the first evaluation step through Python callbacks so that
+    # callback initialization (_init, parameter validation, and startup log ordering) is
+    # 100% identical, then run the remaining iterations inside C++.
+    first_eval_step = min(eval_freq - 1, num_boost_round - 1)
+    if first_eval_step > 0:
+        if callbacks_after_iter:
+            _run_after(init_iteration, [])
+        _update_many_chunked(booster, first_eval_step)
+
+    booster.update(fobj=None)
+    evaluation_result_list: List[_FALCATA_BoosterEvalMethodResultType] = []
+    if is_valid_contain_train:
+        evaluation_result_list.extend(booster.eval_train(None))
+    evaluation_result_list.extend(booster.eval_valid(None))
+    try:
+        _run_after(init_iteration + first_eval_step, evaluation_result_list)
+    except callback.EarlyStopException as earlyStopException:
+        booster.best_iteration = earlyStopException.best_iteration + 1
+        return [item[:4] for item in earlyStopException.best_score]
+
+    cur_step = first_eval_step + 1
+    if cur_step >= num_boost_round:
+        return evaluation_result_list
+
+    num_slots = len(slot_meta)
+    eval_indices_arr = np.asarray(eval_data_indices, dtype=np.intc)
+    last_eval_row = np.empty(num_slots, dtype=np.float64)
+
+    use_es = es_cb is not None and es_cb.enabled
+    stopping_rounds = 0
+    min_iterations = 0
+    early_stop_active: Optional[np.ndarray] = None
+    higher_better_arr: Optional[np.ndarray] = None
+    min_delta_arr: Optional[np.ndarray] = None
+    es_has_best: Optional[ctypes.c_int] = None
+    es_best_score: Optional[np.ndarray] = None
+    es_best_iter: Optional[np.ndarray] = None
+    es_evals_since_best: Optional[np.ndarray] = None
+    es_best_score_rows: Optional[np.ndarray] = None
+
+    if use_es:
+        assert es_cb is not None
+        stopping_rounds = es_cb.stopping_rounds
+        min_iterations = es_cb.min_iterations
+        early_stop_active = np.asarray(
+            [
+                0 if (ds == booster._train_data_name or (es_cb.first_metric_only and m != es_cb.first_metric)) else 1
+                for ds, m, _ in slot_meta
+            ],
+            dtype=np.int8,
+        )
+        higher_better_arr = np.asarray([1 if hb else 0 for _, _, hb in slot_meta], dtype=np.int8)
+        min_delta_arr = np.asarray(es_cb._deltas, dtype=np.float64)
+        has_best_init = len(es_cb.best_score_list) > 0
+        es_has_best = ctypes.c_int(1 if has_best_init else 0)
+        es_best_score = np.asarray(es_cb.best_score, dtype=np.float64)
+        es_best_iter = np.asarray(es_cb.best_iter, dtype=np.intc)
+        if has_best_init:
+            es_evals_since_best = np.asarray(es_cb.evals_since_best, dtype=np.intc)
+            es_best_score_rows = np.asarray(
+                [[item[2] for item in row_list] for row_list in es_cb.best_score_list],
+                dtype=np.float64,
+            )
+        else:
+            es_evals_since_best = np.zeros(num_slots, dtype=np.intc)
+            es_best_score_rows = np.zeros((num_slots, num_slots), dtype=np.float64)
+
+    need_record = len(record_cbs) > 0
+    slot_keys = [(ds_name, metric_name) for ds_name, metric_name, _ in slot_meta]
+    has_unique_slot_keys = len(set(slot_keys)) == len(slot_keys)
+    stop_reason = 0
+    winning_slot = -1
+    any_eval_in_cpp = False
+    adaptive_chunk = _CPP_LOOP_INIT_CHUNK
+    next_log_step = -1
+
+    while cur_step < num_boost_round:
+        if active_log_cbs:
+            if cur_step > next_log_step:
+                next_log_step = _next_log_eval_step(
+                    cur_step, init_iteration, num_boost_round, eval_freq, active_log_cbs
+                )
+            chunk_iters = min(next_log_step - cur_step + 1, adaptive_chunk)
+        else:
+            chunk_iters = min(num_boost_round - cur_step, adaptive_chunk)
+
+        max_chunk_evals = _count_eval_steps(cur_step, chunk_iters, num_boost_round, eval_freq)
+        chunk_eval_buf = (
+            np.empty((max_chunk_evals, num_slots), dtype=np.float64) if (need_record and max_chunk_evals > 0) else None
+        )
+
+        t0 = time.perf_counter()
+        completed_iters, num_evals, stop_reason, winning_slot = booster._update_many_with_eval(
+            num_iters=chunk_iters,
+            init_iteration=init_iteration,
+            start_step=cur_step,
+            total_iters=num_boost_round,
+            eval_freq=eval_freq,
+            eval_data_indices=eval_indices_arr,
+            stopping_rounds=stopping_rounds,
+            min_iterations=min_iterations,
+            early_stop_active=early_stop_active,
+            higher_better=higher_better_arr,
+            min_delta=min_delta_arr,
+            es_has_best=es_has_best,
+            es_best_score=es_best_score,
+            es_best_iter=es_best_iter,
+            es_evals_since_best=es_evals_since_best,
+            es_best_score_rows=es_best_score_rows,
+            out_eval_results=chunk_eval_buf,
+            out_last_eval_results=last_eval_row,
+        )
+        elapsed_s = time.perf_counter() - t0
+        adaptive_chunk = _next_adaptive_chunk(adaptive_chunk, completed_iters, elapsed_s)
+
+        if num_evals > 0:
+            any_eval_in_cpp = True
+            if chunk_eval_buf is not None:
+                valid_evals = chunk_eval_buf[:num_evals]
+                if has_unique_slot_keys:
+                    for rec_cb in record_cbs:
+                        for slot, (ds_name, metric_name) in enumerate(slot_keys):
+                            rec_cb.eval_result[ds_name][metric_name].extend(valid_evals[:, slot])
+                else:
+                    for rec_cb in record_cbs:
+                        for row_idx in range(num_evals):
+                            row = valid_evals[row_idx]
+                            for slot, (ds_name, metric_name) in enumerate(slot_keys):
+                                rec_cb.eval_result[ds_name][metric_name].append(row[slot])
+
+        last_executed_step = cur_step + completed_iters - 1
+        cur_step += completed_iters
+
+        if active_log_cbs and num_evals > 0:
+            is_last_eval = (
+                eval_freq <= 1 or (last_executed_step + 1) % eval_freq == 0 or last_executed_step == num_boost_round - 1
+            )
+            if is_last_eval:
+                last_iter = init_iteration + last_executed_step
+                if any((last_iter + 1) % cb.period == 0 for cb in active_log_cbs):
+                    log_eval_list = _row_to_eval_list(last_eval_row, slot_meta)
+                    log_env = callback.CallbackEnv(
+                        model=booster,
+                        params=params,
+                        iteration=last_iter,
+                        begin_iteration=init_iteration,
+                        end_iteration=end_iteration,
+                        evaluation_result_list=log_eval_list,
+                    )
+                    for log_cb in active_log_cbs:
+                        log_cb(log_env)
+
+        if stop_reason != 0:
+            break
+
+    if use_es:
+        assert es_cb is not None
+        assert es_has_best is not None
+        assert es_best_score is not None
+        assert es_best_iter is not None
+        assert es_evals_since_best is not None
+        assert es_best_score_rows is not None
+        if es_has_best.value != 0:
+            n_populated = (winning_slot + 1) if es_has_best.value == 2 else num_slots
+            es_cb.best_score = [es_best_score[k] for k in range(num_slots)]
+            es_cb.best_iter = [int(es_best_iter[k]) for k in range(num_slots)]
+            es_cb.evals_since_best = [int(es_evals_since_best[k]) for k in range(n_populated)]
+            es_cb.best_score_list = [_row_to_eval_list(es_best_score_rows[k], slot_meta) for k in range(n_populated)]
+
+        if stop_reason in (1, 2):
+            best_iter = int(es_best_iter[winning_slot])
+            best_eval_list = _row_to_eval_list(es_best_score_rows[winning_slot], slot_meta)
+            if es_cb.verbose:
+                best_score_str = "\t".join([callback._format_eval_result(x, show_stdv=True) for x in best_eval_list])
+                if stop_reason == 1:
+                    _log_info(f"Early stopping, best iteration is:\n[{best_iter + 1}]\t{best_score_str}")
+                else:
+                    _log_info(f"Did not meet early stopping. Best iteration is:\n[{best_iter + 1}]\t{best_score_str}")
+                if es_cb.first_metric_only:
+                    _log_info(f"Evaluated only: {slot_meta[winning_slot][1]}")
+            booster.best_iteration = best_iter + 1
+            return best_eval_list
+
+    return _row_to_eval_list(last_eval_row, slot_meta) if any_eval_in_cpp else evaluation_result_list
+
+
+def _try_cpp_train_loop(
+    *,
+    booster: Booster,
+    params: Dict[str, Any],
+    init_iteration: int,
+    num_boost_round: int,
+    has_valid_sets: bool,
+    is_valid_contain_train: bool,
+    fobj: Optional[_FALCATA_CustomObjectiveFunction],
+    feval: Optional[Union[_FALCATA_CustomMetricFunction, List[_FALCATA_CustomMetricFunction]]],
+    callbacks_before_iter: List[Callable],
+    callbacks_after_iter: List[Callable],
+    eval_freq: int,
+) -> Optional[List[_FALCATA_BoosterEvalMethodResultType]]:
+    """Run training inside C++ when semantics match the Python loop identically.
+
+    Returns the final ``evaluation_result_list`` if handled, or ``None`` to fall
+    back to the per-iteration Python loop.
+    """
+    classified = None if (fobj is not None or callbacks_before_iter) else _classify_fast_callbacks(callbacks_after_iter)
+    if classified is None:
+        return None
+    record_cbs, log_cbs, es_cb = classified
+    active_log_cbs = [cb for cb in log_cbs if cb.period > 0]
+
+    eval_data_indices: List[int] = []
+    slot_meta: List[Tuple[str, str, bool]] = []
+    if has_valid_sets and feval is None:
+        eval_data_indices, slot_meta = booster._get_eval_metadata(include_train=is_valid_contain_train)
+
+    # Branch 1: No evaluations will ever be produced.
+    if (not has_valid_sets) or (feval is None and len(slot_meta) == 0):
+        if callbacks_after_iter:
+            env = callback.CallbackEnv(
+                model=booster,
+                params=params,
+                iteration=init_iteration,
+                begin_iteration=init_iteration,
+                end_iteration=init_iteration + num_boost_round,
+                evaluation_result_list=[],
+            )
+            for cb in callbacks_after_iter:
+                cb(env)
+        _update_many_chunked(booster, num_boost_round)
+        return []
+
+    # Branch 2: Valid sets present with built-in metrics, but no active callback consumes
+    # intermediate evaluations — only the final evaluation is needed for booster.best_score.
+    if feval is None and not record_cbs and es_cb is None and not active_log_cbs:
+        _update_many_chunked(booster, num_boost_round)
+        final_eval: List[_FALCATA_BoosterEvalMethodResultType] = []
+        if is_valid_contain_train:
+            final_eval.extend(booster.eval_train(None))
+        final_eval.extend(booster.eval_valid(None))
+        return final_eval
+
+    # Branch 4: Custom feval (or per-iteration log_evaluation) with eval_freq > 1.
+    if feval is not None or any(cb.period == 1 for cb in active_log_cbs):
+        if eval_freq <= 1:
+            return None
+        return _run_eval_freq_batched_loop(
+            booster=booster,
+            params=params,
+            init_iteration=init_iteration,
+            num_boost_round=num_boost_round,
+            is_valid_contain_train=is_valid_contain_train,
+            feval=feval,
+            callbacks_after_iter=callbacks_after_iter,
+            eval_freq=eval_freq,
+        )
+
+    # Branch 3: Built-in metrics + record_evaluation / early_stopping / log_evaluation(period > 1).
+    return _run_cpp_eval_loop(
+        booster=booster,
+        params=params,
+        init_iteration=init_iteration,
+        num_boost_round=num_boost_round,
+        is_valid_contain_train=is_valid_contain_train,
+        callbacks_after_iter=callbacks_after_iter,
+        record_cbs=record_cbs,
+        active_log_cbs=active_log_cbs,
+        es_cb=es_cb,
+        eval_data_indices=eval_data_indices,
+        slot_meta=slot_meta,
+        eval_freq=eval_freq,
+    )
 
 
 class CVBooster:

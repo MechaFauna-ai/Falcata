@@ -1250,6 +1250,7 @@ if(BUILD_CPP_TEST)
       tests/cpp_tests/test_text_reader.cpp
       tests/cpp_tests/test_threshold_dictionary_bounds.cpp
       tests/cpp_tests/test_trees_to_dataframe.cpp
+      tests/cpp_tests/test_update_many_iters.cpp
       tests/cpp_tests/test_xentropy_lambda.cpp
       tests/cpp_tests/testutils.cpp
     )
