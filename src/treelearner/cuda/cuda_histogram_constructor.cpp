@@ -3772,14 +3772,6 @@ void CUDACountHistCache::Clear() {
   entries_.clear();
 }
 
-inline int MaxPartitionWidth(const std::vector<int>& part_col_offsets, const int num_partitions) {
-  int max_w = 0;
-  for (int p = 0; p < num_partitions; ++p) {
-    max_w = std::max(max_w, part_col_offsets[p + 1] - part_col_offsets[p]);
-  }
-  return max_w;
-}
-
 }  // namespace Falcata
 
 #endif  // USE_CUDA
