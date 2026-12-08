@@ -395,11 +395,32 @@ TEST(ObliqueTransform, EdgeCasesAndValidationErrors) {
             0);
   EXPECT_EQ(out_copy, x);
 
-  // Projection with 0 terms writes 0.0
+  // Projection with 0 terms writes 0.0 (across row-major, col-major, strided, and ncol == 0 with copy_orig == 1)
   std::vector<int64_t> empty_offsets = {0, 0};
   std::vector<float> out_zero(2, 99.0f);
   EXPECT_EQ(FLC_ObliqueTransform(nullptr, C_API_DTYPE_FLOAT32, 2, 2, 2, 1, 1, empty_offsets.data(), nullptr, nullptr,
                                  nullptr, nullptr, 0, C_API_DTYPE_FLOAT32, out_zero.data(), 0),
+            0);
+  EXPECT_EQ(out_zero[0], 0.0f);
+  EXPECT_EQ(out_zero[1], 0.0f);
+
+  out_zero.assign(2, 99.0f);
+  EXPECT_EQ(FLC_ObliqueTransform(nullptr, C_API_DTYPE_FLOAT32, 2, 2, 1, 2, 1, empty_offsets.data(), nullptr, nullptr,
+                                 nullptr, nullptr, 0, C_API_DTYPE_FLOAT32, out_zero.data(), 0),
+            0);
+  EXPECT_EQ(out_zero[0], 0.0f);
+  EXPECT_EQ(out_zero[1], 0.0f);
+
+  out_zero.assign(2, 99.0f);
+  EXPECT_EQ(FLC_ObliqueTransform(nullptr, C_API_DTYPE_FLOAT32, 2, 2, 4, 2, 1, empty_offsets.data(), nullptr, nullptr,
+                                 nullptr, nullptr, 0, C_API_DTYPE_FLOAT32, out_zero.data(), 0),
+            0);
+  EXPECT_EQ(out_zero[0], 0.0f);
+  EXPECT_EQ(out_zero[1], 0.0f);
+
+  out_zero.assign(2, 99.0f);
+  EXPECT_EQ(FLC_ObliqueTransform(nullptr, C_API_DTYPE_FLOAT32, 2, 0, 0, 1, 1, empty_offsets.data(), nullptr, nullptr,
+                                 nullptr, nullptr, 1, C_API_DTYPE_FLOAT32, out_zero.data(), 0),
             0);
   EXPECT_EQ(out_zero[0], 0.0f);
   EXPECT_EQ(out_zero[1], 0.0f);

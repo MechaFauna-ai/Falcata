@@ -23,6 +23,11 @@ namespace Falcata {
 
 namespace oblique_detail {
 
+constexpr int kObliqueRowBlock = 8;
+constexpr int32_t kMaxNormBlockCols = 4096;
+constexpr int64_t kColMajorCopyTile = 64;
+constexpr int64_t kMinOpsPerThread = 32768;
+
 template <typename InT, bool kIsFloat16>
 inline float LoadAsFloat32(InT val) {
   if constexpr (kIsFloat16) {
@@ -124,10 +129,6 @@ void ObliqueTransformTyped(const InT* src,
                            int copy_orig,
                            OutT* dst,
                            int num_threads) {
-  constexpr int kRowBlock = 8;
-  constexpr int32_t kMaxNormBlockCols = 4096;
-  constexpr int64_t kColMajorCopyTile = 64;
-
   const int64_t orig_cols = copy_orig ? static_cast<int64_t>(ncol) : 0;
   const int64_t out_cols = orig_cols + static_cast<int64_t>(num_proj);
   const size_t out_row_stride = static_cast<size_t>(out_cols);
@@ -139,17 +140,23 @@ void ObliqueTransformTyped(const InT* src,
   const ptrdiff_t c_stride = static_cast<ptrdiff_t>(col_stride);
 
   auto process_range = [=](int64_t r_start, int64_t r_end) {
+    if (orig_cols == 0 && total_terms == 0) {
+      std::fill_n(dst + static_cast<size_t>(r_start) * out_row_stride,
+                  static_cast<size_t>(r_end - r_start) * out_row_stride,
+                  static_cast<OutT>(0));
+      return;
+    }
     if (col_stride == 1) {
       if (use_norm_block) {
         std::vector<float> norm_row(static_cast<size_t>(ncol));
-        std::vector<float> norm_block(static_cast<size_t>(ncol) * static_cast<size_t>(kRowBlock));
+        std::vector<float> norm_block(static_cast<size_t>(ncol) * static_cast<size_t>(kObliqueRowBlock));
         float* nr_ptr = norm_row.data();
         float* nb_ptr = norm_block.data();
         int64_t i = r_start;
-        for (; i + kRowBlock <= r_end; i += kRowBlock) {
-          for (int r = 0; r < kRowBlock; ++r) {
+        for (; i + kObliqueRowBlock <= r_end; i += kObliqueRowBlock) {
+          for (int r = 0; r < kObliqueRowBlock; ++r) {
             const InT* in_row = src + static_cast<ptrdiff_t>(i + r) * r_stride;
-            if (copy_orig) {
+            if (orig_cols > 0) {
               OutT* out_orig = dst + static_cast<size_t>(i + r) * out_row_stride;
               CopyContiguousOrigRow<InT, kIsFloat16, OutT>(in_row, ncol, out_orig);
             }
@@ -157,17 +164,18 @@ void ObliqueTransformTyped(const InT* src,
               nr_ptr[c] = NormalizeValue<InT, kIsFloat16>(in_row[c], center[c], scale[c]);
             }
             for (int32_t c = 0; c < ncol; ++c) {
-              nb_ptr[static_cast<size_t>(c) * static_cast<size_t>(kRowBlock) + static_cast<size_t>(r)] = nr_ptr[c];
+              nb_ptr[static_cast<size_t>(c) * static_cast<size_t>(kObliqueRowBlock) + static_cast<size_t>(r)] =
+                  nr_ptr[c];
             }
           }
           OutT* out_proj_base = dst + static_cast<size_t>(i) * out_row_stride + orig_cols_sz;
-          ComputeProjectionsBlock<OutT, kRowBlock>(
+          ComputeProjectionsBlock<OutT, kObliqueRowBlock>(
               nb_ptr, num_proj, proj_offsets, proj_cols, proj_weights, out_proj_base, out_row_stride);
         }
         for (; i < r_end; ++i) {
           const InT* in_row = src + static_cast<ptrdiff_t>(i) * r_stride;
           OutT* out_row = dst + static_cast<size_t>(i) * out_row_stride;
-          if (copy_orig) {
+          if (orig_cols > 0) {
             CopyContiguousOrigRow<InT, kIsFloat16, OutT>(in_row, ncol, out_row);
           }
           for (int32_t c = 0; c < ncol; ++c) {
@@ -180,48 +188,50 @@ void ObliqueTransformTyped(const InT* src,
         for (int64_t i = r_start; i < r_end; ++i) {
           const InT* in_row = src + static_cast<ptrdiff_t>(i) * r_stride;
           OutT* out_row = dst + static_cast<size_t>(i) * out_row_stride;
-          if (copy_orig) {
+          if (orig_cols > 0) {
             CopyContiguousOrigRow<InT, kIsFloat16, OutT>(in_row, ncol, out_row);
           }
-          OutT* out_proj = out_row + orig_cols_sz;
-          for (int32_t j = 0; j < num_proj; ++j) {
-            const int64_t t_start = proj_offsets[j];
-            const int64_t t_end = proj_offsets[j + 1];
-            float acc = 0.0f;
-            for (int64_t t = t_start; t < t_end; ++t) {
-              const int32_t col = proj_cols[t];
-              acc += NormalizeValue<InT, kIsFloat16>(in_row[col], center[col], scale[col]) * proj_weights[t];
+          if (num_proj > 0) {
+            OutT* out_proj = out_row + orig_cols_sz;
+            for (int32_t j = 0; j < num_proj; ++j) {
+              const int64_t t_start = proj_offsets[j];
+              const int64_t t_end = proj_offsets[j + 1];
+              float acc = 0.0f;
+              for (int64_t t = t_start; t < t_end; ++t) {
+                const int32_t col = proj_cols[t];
+                acc += NormalizeValue<InT, kIsFloat16>(in_row[col], center[col], scale[col]) * proj_weights[t];
+              }
+              out_proj[j] = static_cast<OutT>(acc);
             }
-            out_proj[j] = static_cast<OutT>(acc);
           }
         }
       }
     } else if (row_stride == 1) {
       if (use_norm_block) {
-        std::vector<float> norm_block(static_cast<size_t>(ncol) * static_cast<size_t>(kRowBlock));
+        std::vector<float> norm_block(static_cast<size_t>(ncol) * static_cast<size_t>(kObliqueRowBlock));
         float* nb_ptr = norm_block.data();
         int64_t i = r_start;
-        for (; i + kRowBlock <= r_end; i += kRowBlock) {
+        for (; i + kObliqueRowBlock <= r_end; i += kObliqueRowBlock) {
           OutT* out_block_base = dst + static_cast<size_t>(i) * out_row_stride;
           for (int32_t c = 0; c < ncol; ++c) {
             const InT* in_col = src + static_cast<ptrdiff_t>(c) * c_stride + static_cast<ptrdiff_t>(i);
             const float ctr = center[c];
             const float scl = scale[c];
-            float* nb = nb_ptr + static_cast<size_t>(c) * static_cast<size_t>(kRowBlock);
-            if (copy_orig) {
-              for (int r = 0; r < kRowBlock; ++r) {
+            float* nb = nb_ptr + static_cast<size_t>(c) * static_cast<size_t>(kObliqueRowBlock);
+            if (orig_cols > 0) {
+              for (int r = 0; r < kObliqueRowBlock; ++r) {
                 const InT raw = in_col[r];
                 out_block_base[static_cast<size_t>(r) * out_row_stride + static_cast<size_t>(c)] =
                     LoadAsOut<InT, kIsFloat16, OutT>(raw);
                 nb[r] = NormalizeValue<InT, kIsFloat16>(raw, ctr, scl);
               }
             } else {
-              for (int r = 0; r < kRowBlock; ++r) {
+              for (int r = 0; r < kObliqueRowBlock; ++r) {
                 nb[r] = NormalizeValue<InT, kIsFloat16>(in_col[r], ctr, scl);
               }
             }
           }
-          ComputeProjectionsBlock<OutT, kRowBlock>(
+          ComputeProjectionsBlock<OutT, kObliqueRowBlock>(
               nb_ptr, num_proj, proj_offsets, proj_cols, proj_weights,
               out_block_base + orig_cols_sz, out_row_stride);
         }
@@ -232,7 +242,7 @@ void ObliqueTransformTyped(const InT* src,
             OutT* out_row = dst + static_cast<size_t>(i) * out_row_stride;
             for (int32_t c = 0; c < ncol; ++c) {
               const InT raw = src[static_cast<ptrdiff_t>(c) * c_stride + static_cast<ptrdiff_t>(i)];
-              if (copy_orig) {
+              if (orig_cols > 0) {
                 out_row[c] = LoadAsOut<InT, kIsFloat16, OutT>(raw);
               }
               nr_ptr[c] = NormalizeValue<InT, kIsFloat16>(raw, center[c], scale[c]);
@@ -244,7 +254,7 @@ void ObliqueTransformTyped(const InT* src,
       } else {
         for (int64_t i0 = r_start; i0 < r_end; i0 += kColMajorCopyTile) {
           const int64_t i1 = std::min<int64_t>(r_end, i0 + kColMajorCopyTile);
-          if (copy_orig) {
+          if (orig_cols > 0) {
             for (int32_t c = 0; c < ncol; ++c) {
               const InT* in_col = src + static_cast<ptrdiff_t>(c) * c_stride;
               for (int64_t i = i0; i < i1; ++i) {
@@ -253,18 +263,20 @@ void ObliqueTransformTyped(const InT* src,
               }
             }
           }
-          for (int64_t i = i0; i < i1; ++i) {
-            OutT* out_proj = dst + static_cast<size_t>(i) * out_row_stride + orig_cols_sz;
-            for (int32_t j = 0; j < num_proj; ++j) {
-              const int64_t t_start = proj_offsets[j];
-              const int64_t t_end = proj_offsets[j + 1];
-              float acc = 0.0f;
-              for (int64_t t = t_start; t < t_end; ++t) {
-                const int32_t col = proj_cols[t];
-                const InT raw = src[static_cast<ptrdiff_t>(col) * c_stride + static_cast<ptrdiff_t>(i)];
-                acc += NormalizeValue<InT, kIsFloat16>(raw, center[col], scale[col]) * proj_weights[t];
+          if (num_proj > 0) {
+            for (int64_t i = i0; i < i1; ++i) {
+              OutT* out_proj = dst + static_cast<size_t>(i) * out_row_stride + orig_cols_sz;
+              for (int32_t j = 0; j < num_proj; ++j) {
+                const int64_t t_start = proj_offsets[j];
+                const int64_t t_end = proj_offsets[j + 1];
+                float acc = 0.0f;
+                for (int64_t t = t_start; t < t_end; ++t) {
+                  const int32_t col = proj_cols[t];
+                  const InT raw = src[static_cast<ptrdiff_t>(col) * c_stride + static_cast<ptrdiff_t>(i)];
+                  acc += NormalizeValue<InT, kIsFloat16>(raw, center[col], scale[col]) * proj_weights[t];
+                }
+                out_proj[j] = static_cast<OutT>(acc);
               }
-              out_proj[j] = static_cast<OutT>(acc);
             }
           }
         }
@@ -281,7 +293,7 @@ void ObliqueTransformTyped(const InT* src,
         if (use_norm_block) {
           for (int32_t c = 0; c < ncol; ++c) {
             const InT raw = in_row_base[static_cast<ptrdiff_t>(c) * c_stride];
-            if (copy_orig) {
+            if (orig_cols > 0) {
               out_row[c] = LoadAsOut<InT, kIsFloat16, OutT>(raw);
             }
             nr_ptr[c] = NormalizeValue<InT, kIsFloat16>(raw, center[c], scale[c]);
@@ -289,22 +301,24 @@ void ObliqueTransformTyped(const InT* src,
           ComputeProjectionsRowFromNorm<OutT>(
               nr_ptr, num_proj, proj_offsets, proj_cols, proj_weights, out_row + orig_cols_sz);
         } else {
-          if (copy_orig) {
+          if (orig_cols > 0) {
             for (int32_t c = 0; c < ncol; ++c) {
               out_row[c] = LoadAsOut<InT, kIsFloat16, OutT>(in_row_base[static_cast<ptrdiff_t>(c) * c_stride]);
             }
           }
-          OutT* out_proj = out_row + orig_cols_sz;
-          for (int32_t j = 0; j < num_proj; ++j) {
-            const int64_t t_start = proj_offsets[j];
-            const int64_t t_end = proj_offsets[j + 1];
-            float acc = 0.0f;
-            for (int64_t t = t_start; t < t_end; ++t) {
-              const int32_t col = proj_cols[t];
-              const InT raw = in_row_base[static_cast<ptrdiff_t>(col) * c_stride];
-              acc += NormalizeValue<InT, kIsFloat16>(raw, center[col], scale[col]) * proj_weights[t];
+          if (num_proj > 0) {
+            OutT* out_proj = out_row + orig_cols_sz;
+            for (int32_t j = 0; j < num_proj; ++j) {
+              const int64_t t_start = proj_offsets[j];
+              const int64_t t_end = proj_offsets[j + 1];
+              float acc = 0.0f;
+              for (int64_t t = t_start; t < t_end; ++t) {
+                const int32_t col = proj_cols[t];
+                const InT raw = in_row_base[static_cast<ptrdiff_t>(col) * c_stride];
+                acc += NormalizeValue<InT, kIsFloat16>(raw, center[col], scale[col]) * proj_weights[t];
+              }
+              out_proj[j] = static_cast<OutT>(acc);
             }
-            out_proj[j] = static_cast<OutT>(acc);
           }
         }
       }
@@ -321,7 +335,6 @@ void ObliqueTransformTyped(const InT* src,
   const int64_t ops_per_row =
       orig_cols + total_terms + (use_norm_block ? static_cast<int64_t>(ncol) : 0);
   const int64_t total_ops = nrow * std::max<int64_t>(1, ops_per_row);
-  constexpr int64_t kMinOpsPerThread = 32768;
   int par_threads = static_cast<int>(
       std::min<int64_t>(max_threads, std::max<int64_t>(1, total_ops / kMinOpsPerThread)));
   if (static_cast<int64_t>(par_threads) > nrow) {
