@@ -27,6 +27,12 @@ namespace FALB {
 struct TreeIO;
 }  // namespace FALB
 
+namespace ModelImport {
+// The native XGBoost/CatBoost model importers construct Tree instances
+// directly from parsed JSON arrays without round-tripping through text.
+struct TreeBuilder;
+}  // namespace ModelImport
+
 // The CUDA predictor packs the tree arrays into its device layout; a friend
 // for the same reason as FALB::TreeIO: read-only access to the raw arrays
 // without widening the public interface.
@@ -460,6 +466,7 @@ class Tree {
   }
 
   friend struct FALB::TreeIO;
+  friend struct ModelImport::TreeBuilder;
   friend struct TreeDevicePacker;
   friend struct TreeFlatPacker;
 

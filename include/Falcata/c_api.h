@@ -1992,6 +1992,70 @@ FALCATA_C_EXPORT int FLC_BoosterCreateFromBinary(const char* buf,
                                                  BoosterHandle* out);
 
 /*!
+ * \brief Import an XGBoost JSON model buffer directly into a Falcata booster.
+ * \param json_str UTF-8 JSON buffer (need not be NUL-terminated)
+ * \param json_len Length of ``json_str`` in bytes
+ * \param feature_names Optional feature name override array (ignored when ``num_feature_names < 0``)
+ * \param num_feature_names Number of entries in ``feature_names``, or ``< 0`` to use names from the JSON
+ * \param[out] out_num_iterations Number of iterations of this booster
+ * \param[out] out Handle of created booster
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_BoosterCreateFromXGBoostJson(const char* json_str,
+                                                      int64_t json_len,
+                                                      const char** feature_names,
+                                                      int num_feature_names,
+                                                      int* out_num_iterations,
+                                                      BoosterHandle* out);
+
+/*!
+ * \brief Import an XGBoost JSON model file directly into a Falcata booster.
+ * \param filename Path to the XGBoost ``.json`` model file
+ * \param feature_names Optional feature name override array (ignored when ``num_feature_names < 0``)
+ * \param num_feature_names Number of entries in ``feature_names``, or ``< 0`` to use names from the JSON
+ * \param[out] out_num_iterations Number of iterations of this booster
+ * \param[out] out Handle of created booster
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_BoosterCreateFromXGBoostFile(const char* filename,
+                                                      const char** feature_names,
+                                                      int num_feature_names,
+                                                      int* out_num_iterations,
+                                                      BoosterHandle* out);
+
+/*!
+ * \brief Import a CatBoost JSON model buffer directly into a Falcata booster.
+ * \param json_str UTF-8 JSON buffer (need not be NUL-terminated)
+ * \param json_len Length of ``json_str`` in bytes
+ * \param feature_names Optional feature name override array (ignored when ``num_feature_names < 0``)
+ * \param num_feature_names Number of entries in ``feature_names``, or ``< 0`` to use names from the JSON
+ * \param[out] out_num_iterations Number of iterations of this booster
+ * \param[out] out Handle of created booster
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_BoosterCreateFromCatBoostJson(const char* json_str,
+                                                       int64_t json_len,
+                                                       const char** feature_names,
+                                                       int num_feature_names,
+                                                       int* out_num_iterations,
+                                                       BoosterHandle* out);
+
+/*!
+ * \brief Import a CatBoost JSON model file directly into a Falcata booster.
+ * \param filename Path to the CatBoost ``.json`` model file
+ * \param feature_names Optional feature name override array (ignored when ``num_feature_names < 0``)
+ * \param num_feature_names Number of entries in ``feature_names``, or ``< 0`` to use names from the JSON
+ * \param[out] out_num_iterations Number of iterations of this booster
+ * \param[out] out Handle of created booster
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_BoosterCreateFromCatBoostFile(const char* filename,
+                                                       const char** feature_names,
+                                                       int num_feature_names,
+                                                       int* out_num_iterations,
+                                                       BoosterHandle* out);
+
+/*!
  * \brief Dump model to JSON.
  * \param handle Handle of booster
  * \param start_iteration Start index of the iteration that should be dumped
