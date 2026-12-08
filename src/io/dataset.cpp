@@ -1647,9 +1647,9 @@ void Dataset::FinishLoad() {
       };
       std::vector<StagedResult> staged_results(static_cast<size_t>(num_groups_));
       const int verify_threads = OMP_NUM_THREADS();
+      const int num_staged = static_cast<int>(staged_groups.size());
 #ifdef USE_CUDA
       const bool should_pin_verify =
-          (device_type_ == std::string("cuda")) &&
           ShouldPinHostBins(static_cast<size_t>(num_groups_), num_data_);
 #endif  // USE_CUDA
       OMP_INIT_EX();
@@ -1659,7 +1659,7 @@ void Dataset::FinishLoad() {
         FLC_config_::ScopedPinHostAllocs pin_guard(should_pin_verify);
 #endif  // USE_CUDA
         #pragma omp for schedule(dynamic)
-        for (size_t idx = 0; idx < staged_groups.size(); ++idx) {
+        for (int idx = 0; idx < num_staged; ++idx) {
           OMP_LOOP_EX_BEGIN();
           const int g = staged_groups[idx];
           auto& res = staged_results[static_cast<size_t>(g)];
