@@ -1189,6 +1189,7 @@ if(BUILD_CPP_TEST)
       tests/cpp_tests/test_cli_rf_multiclass_continuation.cpp
       tests/cpp_tests/test_cli_refit_feature_count.cpp
       tests/cpp_tests/test_cli_valid_header_order.cpp
+      tests/cpp_tests/test_column_arrays.cpp
       tests/cpp_tests/test_colwise_iterators.cpp
       tests/cpp_tests/test_common.cpp
       tests/cpp_tests/test_csc_row_iterator.cpp

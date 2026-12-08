@@ -43,6 +43,12 @@ typedef void* DatasetBuilderHandle; /*!< \brief Handle of a chunked device datas
 #define C_API_DTYPE_UINT8   (6)  /*!< \brief uint8. */
 #define C_API_DTYPE_UINT16  (7)  /*!< \brief uint16. */
 #define C_API_DTYPE_FLOAT16 (8)  /*!< \brief float16, passed as the raw IEEE 754 half bit patterns. */
+#define C_API_DTYPE_UINT32  (9)  /*!< \brief uint32. */
+#define C_API_DTYPE_UINT64  (10) /*!< \brief uint64. */
+#define C_API_DTYPE_BOOL    (11) /*!< \brief bool (1 byte per element, 0 = false, nonzero = true). */
+
+#define C_API_COLUMN_FLAG_NONE      (0) /*!< \brief No special per-column flags. */
+#define C_API_COLUMN_FLAG_NEG_IS_NA (1) /*!< \brief Signed negative values map to missing (NaN), e.g. pandas categorical codes. */
 
 #define C_API_PREDICT_NORMAL     (0)  /*!< \brief Normal prediction, with transform (if needed). */
 #define C_API_PREDICT_RAW_SCORE  (1)  /*!< \brief Predict raw score. */
@@ -642,6 +648,32 @@ FALCATA_C_EXPORT int FLC_DatasetCreateFromArrowStream(struct ArrowArrayStream* s
                                                         const char* parameters,
                                                         const DatasetHandle reference,
                                                         DatasetHandle *out);
+
+/*!
+ * \brief Create dataset directly from per-column typed host buffers (e.g. mixed-dtype / categorical pandas DataFrames).
+ * \param nrow Number of rows
+ * \param ncol Number of columns
+ * \param col_data Array of ``ncol`` pointers to each column's element buffer
+ * \param col_na_mask Optional array of ``ncol`` pointers to contiguous 1-byte NA masks (nonzero = missing/NaN);
+ *                    the outer array or any individual entry may be nullptr
+ * \param col_dtypes Array of ``ncol`` ``C_API_DTYPE_*`` codes (all numeric, float16 and bool types supported)
+ * \param col_strides Optional array of ``ncol`` signed byte strides between consecutive rows; nullptr means contiguous
+ * \param col_flags Optional array of ``ncol`` ``C_API_COLUMN_FLAG_*`` bitmasks; nullptr means all zero
+ * \param parameters Additional parameters
+ * \param reference Used to align bin mapper with other dataset, nullptr means isn't used
+ * \param[out] out Created dataset
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_DatasetCreateFromColumnArrays(int32_t nrow,
+                                                       int32_t ncol,
+                                                       const void* const* col_data,
+                                                       const uint8_t* const* col_na_mask,
+                                                       const int* col_dtypes,
+                                                       const int64_t* col_strides,
+                                                       const int* col_flags,
+                                                       const char* parameters,
+                                                       const DatasetHandle reference,
+                                                       DatasetHandle* out);
 
 /*!
  * \brief Create subset of a data.
@@ -2027,6 +2059,49 @@ FALCATA_C_EXPORT int FLC_BoosterPredictForArrowStream(BoosterHandle handle,
                                                         const char* parameter,
                                                         int64_t* out_len,
                                                         double* out_result);
+
+/*!
+ * \brief Make prediction directly from per-column typed host buffers (e.g. mixed-dtype / categorical pandas DataFrames).
+ * \note
+ * You should pre-allocate memory for ``out_result``:
+ *   - for normal and raw score, its length is equal to ``num_class * nrow``;
+ *   - for leaf index, its length is equal to ``num_class * nrow * num_iteration``;
+ *   - for feature contributions, its length is equal to ``num_class * nrow * (num_feature + 1)``.
+ * \param handle Handle of booster
+ * \param nrow Number of rows
+ * \param ncol Number of columns
+ * \param col_data Array of ``ncol`` pointers to each column's element buffer
+ * \param col_na_mask Optional array of ``ncol`` pointers to contiguous 1-byte NA masks (nonzero = missing/NaN);
+ *                    the outer array or any individual entry may be nullptr
+ * \param col_dtypes Array of ``ncol`` ``C_API_DTYPE_*`` codes (all numeric, float16 and bool types supported)
+ * \param col_strides Optional array of ``ncol`` signed byte strides between consecutive rows; nullptr means contiguous
+ * \param col_flags Optional array of ``ncol`` ``C_API_COLUMN_FLAG_*`` bitmasks; nullptr means all zero
+ * \param predict_type What should be predicted
+ *   - ``C_API_PREDICT_NORMAL``: normal prediction, with transform (if needed);
+ *   - ``C_API_PREDICT_RAW_SCORE``: raw score;
+ *   - ``C_API_PREDICT_LEAF_INDEX``: leaf index;
+ *   - ``C_API_PREDICT_CONTRIB``: feature contributions (SHAP values)
+ * \param start_iteration Start index of the iteration to predict
+ * \param num_iteration Number of iteration for prediction, <= 0 means no limit
+ * \param parameter Other parameters for prediction, e.g. early stopping for prediction
+ * \param[out] out_len Length of output result
+ * \param[out] out_result Pointer to array with predictions
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_BoosterPredictForColumnArrays(BoosterHandle handle,
+                                                       int32_t nrow,
+                                                       int32_t ncol,
+                                                       const void* const* col_data,
+                                                       const uint8_t* const* col_na_mask,
+                                                       const int* col_dtypes,
+                                                       const int64_t* col_strides,
+                                                       const int* col_flags,
+                                                       int predict_type,
+                                                       int start_iteration,
+                                                       int num_iteration,
+                                                       const char* parameter,
+                                                       int64_t* out_len,
+                                                       double* out_result);
 
 /*!
  * \brief Save model into file.

@@ -340,6 +340,8 @@ def _log_callback(msg: bytes) -> None:
 _FLC_PREDICT_MAT_FAST_INIT: Any = None
 _FLC_PREDICT_MAT_FAST: Any = None
 _FLC_FAST_CONFIG_FREE: Any = None
+_FLC_DATASET_CREATE_COLUMNS: Any = None
+_FLC_PREDICT_COLUMNS: Any = None
 if environ.get("FALCATA_BUILD_DOC", "False") != "True":
     _LIB.FLC_GetLastError.restype = ctypes.c_char_p
     callback = ctypes.CFUNCTYPE(None, ctypes.c_char_p)
@@ -371,6 +373,36 @@ if environ.get("FALCATA_BUILD_DOC", "False") != "True":
         ctypes.c_int,
         ctypes.c_void_p,
     )(("FLC_FastConfigFree", _LIB))
+    _FLC_DATASET_CREATE_COLUMNS = ctypes.CFUNCTYPE(
+        ctypes.c_int,
+        ctypes.c_int32,
+        ctypes.c_int32,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_char_p,
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_void_p),
+    )(("FLC_DatasetCreateFromColumnArrays", _LIB))
+    _FLC_PREDICT_COLUMNS = ctypes.CFUNCTYPE(
+        ctypes.c_int,
+        ctypes.c_void_p,
+        ctypes.c_int32,
+        ctypes.c_int32,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_char_p,
+        ctypes.POINTER(ctypes.c_int64),
+        ctypes.c_void_p,
+    )(("FLC_BoosterPredictForColumnArrays", _LIB))
 
 _NP_FLOAT64 = np.dtype(np.float64)
 _NP_FLOAT32 = np.dtype(np.float32)
@@ -764,6 +796,29 @@ _C_API_DTYPE_INT16 = 5
 _C_API_DTYPE_UINT8 = 6
 _C_API_DTYPE_UINT16 = 7
 _C_API_DTYPE_FLOAT16 = 8
+_C_API_DTYPE_UINT32 = 9
+_C_API_DTYPE_UINT64 = 10
+_C_API_DTYPE_BOOL = 11
+
+"""Macro definition of per-column flags in columnar C API of Falcata"""
+_C_API_COLUMN_FLAG_NONE = 0
+_C_API_COLUMN_FLAG_NEG_IS_NA = 1
+
+_NUMPY_TO_C_API_DTYPE: Dict[Tuple[str, int], int] = {
+    ("f", 2): _C_API_DTYPE_FLOAT16,
+    ("f", 4): _C_API_DTYPE_FLOAT32,
+    ("f", 8): _C_API_DTYPE_FLOAT64,
+    ("i", 1): _C_API_DTYPE_INT8,
+    ("i", 2): _C_API_DTYPE_INT16,
+    ("i", 4): _C_API_DTYPE_INT32,
+    ("i", 8): _C_API_DTYPE_INT64,
+    ("u", 1): _C_API_DTYPE_UINT8,
+    ("u", 2): _C_API_DTYPE_UINT16,
+    ("u", 4): _C_API_DTYPE_UINT32,
+    ("u", 8): _C_API_DTYPE_UINT64,
+    ("b", 1): _C_API_DTYPE_BOOL,
+}
+_SIGNED_INT_KIND_SIZES = frozenset({("i", 1), ("i", 2), ("i", 4), ("i", 8)})
 
 """Macro definition of data order in matrix"""
 _C_API_IS_COL_MAJOR = 0
@@ -943,6 +998,7 @@ def _validate_dataframe_feature_names(handle: _BoosterHandle, data: pd_DataFrame
 
 _SMALL_OR_F32_DTYPES = (np.int8, np.int16, np.uint8, np.uint16, np.float32, np.float16, np.bool_)
 _SMALL_INT_DTYPES = (np.int8, np.int16, np.uint8, np.uint16)
+_SINGLE_BLOCK_ZERO_COPY_DTYPES = (np.float32, np.float64, np.int8, np.int16, np.uint8, np.uint16)
 
 
 def _single_numeric_block_dtype(data: pd_DataFrame) -> Optional[np.dtype]:
@@ -1095,6 +1151,241 @@ def _data_from_pandas(
         feature_name,
         categorical_feature,
         pandas_categorical,
+    )
+
+
+class _PandasColumnTable:
+    """Zero-copy columnar descriptor for a pandas DataFrame passed to C++ columnar APIs."""
+
+    __slots__ = (
+        "nrow",
+        "ncol",
+        "data_ptrs",
+        "na_mask_ptrs",
+        "dtypes",
+        "strides",
+        "flags",
+        "holders",
+    )
+
+    def __init__(
+        self,
+        *,
+        nrow: int,
+        ncol: int,
+        data_ptrs: np.ndarray,
+        na_mask_ptrs: Optional[np.ndarray],
+        dtypes: np.ndarray,
+        strides: np.ndarray,
+        flags: Optional[np.ndarray],
+        holders: List[Any],
+    ) -> None:
+        self.nrow = nrow
+        self.ncol = ncol
+        self.data_ptrs = data_ptrs
+        self.na_mask_ptrs = na_mask_ptrs
+        self.dtypes = dtypes
+        self.strides = strides
+        self.flags = flags
+        self.holders = holders
+
+
+def _should_use_pandas_columnar(
+    data: pd_DataFrame,
+    params: Optional[Dict[str, Any]] = None,
+) -> bool:
+    """Return True when a pandas DataFrame should take the zero-copy C++ columnar path."""
+    if len(data.shape) != 2 or data.shape[0] < 1 or data.shape[1] < 1 or data.shape[0] > _MAX_INT32:
+        return False
+    if params and params.get("missing_sentinel") not in (None, ""):
+        return False
+    single_dt = _single_numeric_block_dtype(data)
+    if single_dt is not None and single_dt.type in _SINGLE_BLOCK_ZERO_COPY_DTYPES:
+        return False
+    return True
+
+
+def _extract_pandas_block_columns(data: pd_DataFrame, nrow: int, ncol: int) -> Optional[List[Any]]:
+    """Fast zero-copy extraction of per-column backing arrays via pandas BlockManager."""
+    mgr = getattr(data, "_mgr", None)
+    blocks = getattr(mgr, "blocks", None)
+    if blocks is None:
+        return None
+    cols: List[Any] = [None] * ncol
+    seen = 0
+    for block in blocks:
+        locs = getattr(block, "mgr_locs", None)
+        loc_arr = getattr(locs, "as_array", None) if locs is not None else None
+        if loc_arr is None:
+            return None
+        vals = block.values
+        n_locs = len(loc_arr)
+        if isinstance(vals, np.ndarray) and vals.ndim == 2 and vals.shape == (n_locs, nrow):
+            for i, col_idx in enumerate(loc_arr):
+                cols[int(col_idx)] = vals[i]
+                seen += 1
+        elif n_locs == 1 and getattr(vals, "shape", None) == (nrow,):
+            cols[int(loc_arr[0])] = vals
+            seen += 1
+        else:
+            return None
+    return cols if seen == ncol else None
+
+
+def _columns_from_pandas(
+    data: pd_DataFrame,
+    feature_name: _FALCATA_FeatureNameConfiguration,
+    categorical_feature: _FALCATA_CategoricalFeatureConfiguration,
+    pandas_categorical: Optional[List[List]],
+) -> Tuple[_PandasColumnTable, List[str], Union[List[str], List[int]], List[List]]:
+    """Extract per-column zero-copy descriptors from a pandas DataFrame without 2-D consolidation."""
+    if len(data.shape) != 2 or data.shape[0] < 1:
+        raise ValueError("Input data must be 2 dimensional and non empty.")
+
+    nrow, ncol = data.shape
+    columns = data.columns
+    if feature_name == "auto":
+        feature_name = [str(col) for col in columns]
+
+    raw_cols = _extract_pandas_block_columns(data, nrow, ncol)
+    if raw_cols is None:
+        raw_cols = [data.iloc[:, j]._values for j in range(ncol)]
+
+    cat_indices: List[int] = []
+    cat_cols_not_ordered: List[Any] = []
+    for j in range(ncol):
+        rc = raw_cols[j]
+        dt = rc.dtype
+        if isinstance(dt, pd_CategoricalDtype):
+            cat_indices.append(j)
+            if not rc.ordered:
+                cat_cols_not_ordered.append(columns[j])
+
+    out_pandas_categorical: List[List]
+    if pandas_categorical is None:
+        out_pandas_categorical = [list(raw_cols[j].categories) for j in cat_indices]
+    else:
+        if len(cat_indices) != len(pandas_categorical):
+            raise ValueError("train and valid dataset categorical_feature do not match.")
+        out_pandas_categorical = pandas_categorical
+
+    if categorical_feature == "auto":
+        categorical_feature = cat_cols_not_ordered
+
+    data_ptrs = np.empty(ncol, dtype=np.uintp)
+    dtypes = np.empty(ncol, dtype=np.intc)
+    strides = np.empty(ncol, dtype=np.int64)
+    na_mask_ptrs: Optional[np.ndarray] = None
+    flags: Optional[np.ndarray] = None
+    holders: List[Any] = []
+    bad_pandas_dtypes: List[str] = []
+    cat_pos = 0
+
+    for j in range(ncol):
+        rc = raw_cols[j]
+        dt = rc.dtype
+        if isinstance(dt, pd_CategoricalDtype):
+            if pandas_categorical is None:
+                codes = rc.codes
+            else:
+                expected_cats = pandas_categorical[cat_pos]
+                if list(rc.categories) != list(expected_cats):
+                    codes = rc.set_categories(expected_cats).codes
+                else:
+                    codes = rc.codes
+            cat_pos += 1
+            if (
+                not isinstance(codes, np.ndarray)
+                or (codes.dtype.kind, codes.dtype.itemsize) not in _SIGNED_INT_KIND_SIZES
+            ):
+                codes = np.asarray(codes, dtype=np.int32)
+            elif not codes.dtype.isnative:
+                codes = np.ascontiguousarray(codes, dtype=codes.dtype.newbyteorder("="))
+            data_ptrs[j] = codes.ctypes.data
+            dtypes[j] = _NUMPY_TO_C_API_DTYPE[(codes.dtype.kind, codes.dtype.itemsize)]
+            strides[j] = codes.strides[0]
+            if flags is None:
+                flags = np.zeros(ncol, dtype=np.intc)
+            flags[j] = _C_API_COLUMN_FLAG_NEG_IS_NA
+            holders.append(codes)
+        elif isinstance(rc, np.ndarray):
+            c_dtype = _NUMPY_TO_C_API_DTYPE.get((dt.kind, dt.itemsize))
+            if not _is_allowed_numpy_dtype(dt.type) or c_dtype is None:
+                bad_pandas_dtypes.append(f"{columns[j]}: {dt}")
+                continue
+            arr = rc
+            if not arr.dtype.isnative:
+                arr = np.ascontiguousarray(arr, dtype=arr.dtype.newbyteorder("="))
+            data_ptrs[j] = arr.ctypes.data
+            dtypes[j] = c_dtype
+            strides[j] = arr.strides[0]
+            holders.append(arr)
+        else:
+            type_cls = getattr(dt, "type", None)
+            if not isinstance(type_cls, type) or not _is_allowed_numpy_dtype(type_cls):
+                bad_pandas_dtypes.append(f"{columns[j]}: {dt}")
+                continue
+            data_arr = getattr(rc, "_data", None)
+            mask_arr = getattr(rc, "_mask", None)
+            data_c_dtype = (
+                _NUMPY_TO_C_API_DTYPE.get((data_arr.dtype.kind, data_arr.dtype.itemsize))
+                if isinstance(data_arr, np.ndarray)
+                else None
+            )
+            if (
+                isinstance(data_arr, np.ndarray)
+                and isinstance(mask_arr, np.ndarray)
+                and data_arr.ndim == 1
+                and mask_arr.ndim == 1
+                and len(data_arr) == nrow
+                and len(mask_arr) == nrow
+                and data_c_dtype is not None
+                and mask_arr.dtype == np.bool_
+            ):
+                if not data_arr.dtype.isnative:
+                    data_arr = np.ascontiguousarray(data_arr, dtype=data_arr.dtype.newbyteorder("="))
+                if mask_arr.strides[0] != 1:
+                    mask_arr = np.ascontiguousarray(mask_arr, dtype=np.uint8)
+                data_ptrs[j] = data_arr.ctypes.data
+                dtypes[j] = data_c_dtype
+                strides[j] = data_arr.strides[0]
+                if na_mask_ptrs is None:
+                    na_mask_ptrs = np.zeros(ncol, dtype=np.uintp)
+                na_mask_ptrs[j] = mask_arr.ctypes.data
+                holders.append(data_arr)
+                holders.append(mask_arr)
+            else:
+                fallback_dt: "np.typing.DTypeLike" = np.float32 if type_cls in _SMALL_OR_F32_DTYPES else np.float64
+                try:
+                    arr = rc.to_numpy(dtype=fallback_dt, na_value=np.nan)
+                except TypeError:
+                    arr = np.asarray(rc.astype(fallback_dt), dtype=fallback_dt)
+                if not arr.dtype.isnative:
+                    arr = np.ascontiguousarray(arr, dtype=arr.dtype.newbyteorder("="))
+                data_ptrs[j] = arr.ctypes.data
+                dtypes[j] = _NUMPY_TO_C_API_DTYPE[(arr.dtype.kind, arr.dtype.itemsize)]
+                strides[j] = arr.strides[0]
+                holders.append(arr)
+
+    if bad_pandas_dtypes:
+        raise ValueError(
+            f"pandas dtypes must be int, float or bool.\nFields with bad pandas dtypes: {', '.join(bad_pandas_dtypes)}"
+        )
+
+    return (
+        _PandasColumnTable(
+            nrow=nrow,
+            ncol=ncol,
+            data_ptrs=data_ptrs,
+            na_mask_ptrs=na_mask_ptrs,
+            dtypes=dtypes,
+            strides=strides,
+            flags=flags,
+            holders=holders,
+        ),
+        feature_name,
+        categorical_feature,
+        out_pandas_categorical,
     )
 
 
@@ -1402,7 +1693,7 @@ class _InnerPredictor:
 
     def predict(
         self,
-        data: _FALCATA_PredictDataType,
+        data: Union[_FALCATA_PredictDataType, _PandasColumnTable],
         start_iteration: int = 0,
         num_iteration: int = -1,
         raw_score: bool = False,
@@ -1447,12 +1738,20 @@ class _InnerPredictor:
             _validate_dataframe_feature_names(self._handle, data)
 
         if isinstance(data, pd_DataFrame):
-            data = _data_from_pandas(
-                data=data,
-                feature_name=[],
-                categorical_feature=[],
-                pandas_categorical=self.pandas_categorical,
-            )[0]
+            if _should_use_pandas_columnar(data):
+                data = _columns_from_pandas(
+                    data=data,
+                    feature_name=[],
+                    categorical_feature=[],
+                    pandas_categorical=self.pandas_categorical,
+                )[0]
+            else:
+                data = _data_from_pandas(
+                    data=data,
+                    feature_name=[],
+                    categorical_feature=[],
+                    pandas_categorical=self.pandas_categorical,
+                )[0]
 
         predict_type = _C_API_PREDICT_NORMAL
         if raw_score:
@@ -1504,6 +1803,13 @@ class _InnerPredictor:
             # TODO: remove 'type: ignore[assignment]' when https://github.com/lightgbm-org/LightGBM/pull/6348 is resolved.
             preds, nrow = self.__pred_for_csc(  # type: ignore[assignment]
                 csc=_canonical_sparse(data),
+                start_iteration=start_iteration,
+                num_iteration=num_iteration,
+                predict_type=predict_type,
+            )
+        elif isinstance(data, _PandasColumnTable):
+            preds, nrow = self.__pred_for_columns(
+                table=data,
                 start_iteration=start_iteration,
                 num_iteration=num_iteration,
                 predict_type=predict_type,
@@ -2130,6 +2436,51 @@ class _InnerPredictor:
             raise ValueError("Wrong length for predict results")
         return preds, nrow
 
+    def __pred_for_columns(
+        self,
+        table: _PandasColumnTable,
+        start_iteration: int,
+        num_iteration: int,
+        predict_type: int,
+    ) -> Tuple[np.ndarray, int]:
+        """Predict directly from per-column typed host buffers."""
+        nrow = table.nrow
+        if predict_type in (_C_API_PREDICT_NORMAL, _C_API_PREDICT_RAW_SCORE) and nrow <= _MAX_INT32:
+            n_preds = nrow * self.num_class
+        else:
+            n_preds = self.__get_num_preds(
+                start_iteration=start_iteration,
+                num_iteration=num_iteration,
+                nrow=nrow,
+                predict_type=predict_type,
+            )
+        preds = np.empty(n_preds, dtype=np.float64)
+        out_num_preds = ctypes.c_int64(0)
+        param_bytes = self.pred_parameter.encode("utf-8") if self.pred_parameter else _EMPTY_BYTES
+        na_ptr = table.na_mask_ptrs.ctypes.data if table.na_mask_ptrs is not None else 0
+        flags_ptr = table.flags.ctypes.data if table.flags is not None else 0
+        _safe_call(
+            _FLC_PREDICT_COLUMNS(
+                self._handle,
+                nrow,
+                table.ncol,
+                table.data_ptrs.ctypes.data,
+                na_ptr,
+                table.dtypes.ctypes.data,
+                table.strides.ctypes.data,
+                flags_ptr,
+                predict_type,
+                start_iteration,
+                num_iteration,
+                param_bytes,
+                ctypes.byref(out_num_preds),
+                preds.ctypes.data,
+            )
+        )
+        if n_preds != out_num_preds.value:
+            raise ValueError("Wrong length for predict results")
+        return preds, nrow
+
     def current_iteration(self) -> int:
         """Get the index of the current iteration.
 
@@ -2480,7 +2831,7 @@ class Dataset:
     def _set_init_score_by_predictor(
         self,
         predictor: Optional[_InnerPredictor],
-        data: _FALCATA_TrainDataType,
+        data: Union[_FALCATA_TrainDataType, _PandasColumnTable],
         used_indices: Optional[Union[List[int], np.ndarray]],
     ) -> "Dataset":
         data_has_header = False
@@ -2532,15 +2883,26 @@ class Dataset:
         if reference is not None:
             self.pandas_categorical = reference.pandas_categorical
             categorical_feature = reference.categorical_feature
+        data_obj: Union[_FALCATA_TrainDataType, _PandasColumnTable]
         if isinstance(data, pd_DataFrame):
-            data, feature_name, categorical_feature, self.pandas_categorical = _data_from_pandas(
-                data=data,
-                feature_name=feature_name,
-                categorical_feature=categorical_feature,
-                pandas_categorical=self.pandas_categorical,
-            )
-        if feature_name == "auto" and _is_arrow_dataframe(data):
-            col_names = _arrow_dataframe_column_names(data)
+            if _should_use_pandas_columnar(data, params=params):
+                data_obj, feature_name, categorical_feature, self.pandas_categorical = _columns_from_pandas(
+                    data=data,
+                    feature_name=feature_name,
+                    categorical_feature=categorical_feature,
+                    pandas_categorical=self.pandas_categorical,
+                )
+            else:
+                data_obj, feature_name, categorical_feature, self.pandas_categorical = _data_from_pandas(
+                    data=data,
+                    feature_name=feature_name,
+                    categorical_feature=categorical_feature,
+                    pandas_categorical=self.pandas_categorical,
+                )
+        else:
+            data_obj = data
+        if feature_name == "auto" and not isinstance(data_obj, _PandasColumnTable) and _is_arrow_dataframe(data_obj):
+            col_names = _arrow_dataframe_column_names(data_obj)
             if col_names is not None:
                 feature_name = col_names
 
@@ -2589,49 +2951,51 @@ class Dataset:
         elif reference is not None:
             raise TypeError("Reference dataset should be None or dataset instance")
         # start construct data
-        if isinstance(data, np.ndarray):
-            self.__init_from_np2d(mat=data, params_str=params_str, ref_dataset=ref_dataset)
-        elif isinstance(data, (str, Path)):
+        if isinstance(data_obj, np.ndarray):
+            self.__init_from_np2d(mat=data_obj, params_str=params_str, ref_dataset=ref_dataset)
+        elif isinstance(data_obj, _PandasColumnTable):
+            self.__init_from_column_arrays(table=data_obj, params_str=params_str, ref_dataset=ref_dataset)
+        elif isinstance(data_obj, (str, Path)):
             self._handle = ctypes.c_void_p()
             _safe_call(
                 _LIB.FLC_DatasetCreateFromFile(
-                    _c_str(str(data)),
+                    _c_str(str(data_obj)),
                     _c_str(params_str),
                     ref_dataset,
                     ctypes.byref(self._handle),
                 )
             )
-        elif _is_scipy_csr(data):
-            self.__init_from_csr(csr=_canonical_sparse(data), params_str=params_str, ref_dataset=ref_dataset)
-        elif _is_scipy_csc(data):
-            self.__init_from_csc(csc=_canonical_sparse(data), params_str=params_str, ref_dataset=ref_dataset)
-        elif hasattr(data, "__cuda_array_interface__"):
-            self.__init_from_cuda_array_interface(data=data, params_str=params_str, ref_dataset=ref_dataset)
-        elif _is_arrow_dataframe(data):
-            self.__init_from_arrow(data=data, params_str=params_str, ref_dataset=ref_dataset)
-        elif isinstance(data, list) and len(data) > 0:
-            if _is_list_of_cuda_arrays(data):
-                self.__init_from_list_cuda_arrays(mats=data, params_str=params_str, ref_dataset=ref_dataset)
-            elif _is_list_of_numpy_arrays(data):
-                self.__init_from_list_np2d(mats=data, params_str=params_str, ref_dataset=ref_dataset)
-            elif _is_list_of_sequences(data):
-                self.__init_from_seqs(seqs=data, ref_dataset=ref_dataset)
+        elif _is_scipy_csr(data_obj):
+            self.__init_from_csr(csr=_canonical_sparse(data_obj), params_str=params_str, ref_dataset=ref_dataset)
+        elif _is_scipy_csc(data_obj):
+            self.__init_from_csc(csc=_canonical_sparse(data_obj), params_str=params_str, ref_dataset=ref_dataset)
+        elif hasattr(data_obj, "__cuda_array_interface__"):
+            self.__init_from_cuda_array_interface(data=data_obj, params_str=params_str, ref_dataset=ref_dataset)
+        elif _is_arrow_dataframe(data_obj):
+            self.__init_from_arrow(data=data_obj, params_str=params_str, ref_dataset=ref_dataset)
+        elif isinstance(data_obj, list) and len(data_obj) > 0:
+            if _is_list_of_cuda_arrays(data_obj):
+                self.__init_from_list_cuda_arrays(mats=data_obj, params_str=params_str, ref_dataset=ref_dataset)
+            elif _is_list_of_numpy_arrays(data_obj):
+                self.__init_from_list_np2d(mats=data_obj, params_str=params_str, ref_dataset=ref_dataset)
+            elif _is_list_of_sequences(data_obj):
+                self.__init_from_seqs(seqs=data_obj, ref_dataset=ref_dataset)
             else:
                 raise TypeError("Data list can only be of ndarray, CUDA array or Sequence")
-        elif isinstance(data, Sequence):
-            self.__init_from_seqs(seqs=[data], ref_dataset=ref_dataset)
+        elif isinstance(data_obj, Sequence):
+            self.__init_from_seqs(seqs=[data_obj], ref_dataset=ref_dataset)
         else:
             try:
                 import scipy.sparse  # noqa: PLC0415
             except ImportError as err:
                 raise TypeError(
-                    f"Cannot initialize Dataset from {type(data).__name__} (scipy is not installed for sparse conversion)"
+                    f"Cannot initialize Dataset from {type(data_obj).__name__} (scipy is not installed for sparse conversion)"
                 ) from err
             try:
-                csr = scipy.sparse.csr_matrix(data)
+                csr = scipy.sparse.csr_matrix(data_obj)
                 self.__init_from_csr(csr=csr, params_str=params_str, ref_dataset=ref_dataset)
             except BaseException as err:
-                raise TypeError(f"Cannot initialize Dataset from {type(data).__name__}") from err
+                raise TypeError(f"Cannot initialize Dataset from {type(data_obj).__name__}") from err
         if label is not None:
             self.set_label(label)
         if self.get_label() is None:
@@ -2645,7 +3009,7 @@ class Dataset:
         if isinstance(predictor, _InnerPredictor):
             if self._predictor is None and init_score is not None:
                 _log_warning("The init_score will be overridden by the prediction of init_model.")
-            self._set_init_score_by_predictor(predictor=predictor, data=data, used_indices=None)
+            self._set_init_score_by_predictor(predictor=predictor, data=data_obj, used_indices=None)
         elif init_score is not None:
             self.set_init_score(init_score)
         elif predictor is not None:
@@ -2764,6 +3128,33 @@ class Dataset:
                 ctypes.c_int32(mat.shape[1]),
                 ctypes.c_int(layout),
                 _c_str(params_str),
+                ref_dataset,
+                ctypes.byref(self._handle),
+            )
+        )
+        return self
+
+    def __init_from_column_arrays(
+        self,
+        *,
+        table: _PandasColumnTable,
+        params_str: str,
+        ref_dataset: Optional[_DatasetHandle],
+    ) -> "Dataset":
+        """Initialize data directly from per-column typed host buffers."""
+        self._handle = ctypes.c_void_p()
+        na_ptr = table.na_mask_ptrs.ctypes.data if table.na_mask_ptrs is not None else 0
+        flags_ptr = table.flags.ctypes.data if table.flags is not None else 0
+        _safe_call(
+            _FLC_DATASET_CREATE_COLUMNS(
+                table.nrow,
+                table.ncol,
+                table.data_ptrs.ctypes.data,
+                na_ptr,
+                table.dtypes.ctypes.data,
+                table.strides.ctypes.data,
+                flags_ptr,
+                params_str.encode("utf-8"),
                 ref_dataset,
                 ctypes.byref(self._handle),
             )
@@ -6679,6 +7070,49 @@ class Booster:
         )
         return preds
 
+    def _cpu_predict_columns_fast(
+        self,
+        table: _PandasColumnTable,
+        start_iteration: int,
+        num_iteration: int,
+        predict_type: int,
+        kwargs: Dict[str, Any],
+    ) -> np.ndarray:
+        """Low-latency CPU prediction for mixed-dtype/categorical pandas DataFrames (normal or raw_score)."""
+        nrow = table.nrow
+        num_class = self.__num_class
+        if num_class == 1:
+            preds = np.empty(nrow, dtype=np.float64)
+            n_preds = nrow
+        else:
+            preds = np.empty((nrow, num_class), dtype=np.float64)
+            n_preds = nrow * num_class
+        param_bytes = _param_dict_to_str(kwargs).encode("utf-8") if kwargs else _EMPTY_BYTES
+        out_num_preds = ctypes.c_int64(0)
+        na_ptr = table.na_mask_ptrs.ctypes.data if table.na_mask_ptrs is not None else 0
+        flags_ptr = table.flags.ctypes.data if table.flags is not None else 0
+        _safe_call(
+            _FLC_PREDICT_COLUMNS(
+                self._handle,
+                nrow,
+                table.ncol,
+                table.data_ptrs.ctypes.data,
+                na_ptr,
+                table.dtypes.ctypes.data,
+                table.strides.ctypes.data,
+                flags_ptr,
+                predict_type,
+                start_iteration,
+                num_iteration,
+                param_bytes,
+                ctypes.byref(out_num_preds),
+                preds.ctypes.data,
+            )
+        )
+        if n_preds != out_num_preds.value:
+            raise ValueError("Wrong length for predict results")
+        return preds
+
     def predict(
         self,
         data: _FALCATA_PredictDataType,
@@ -6855,6 +7289,27 @@ class Booster:
                     predict_type,
                     kwargs,
                 )
+        if (
+            isinstance(data, pd_DataFrame)
+            and _FLC_PREDICT_COLUMNS is not None
+            and (predict_type == _C_API_PREDICT_NORMAL or predict_type == _C_API_PREDICT_RAW_SCORE)
+            and _should_use_pandas_columnar(data)
+        ):
+            if validate_features:
+                _validate_dataframe_feature_names(self._handle, data)
+            col_table = _columns_from_pandas(
+                data=data,
+                feature_name=[],
+                categorical_feature=[],
+                pandas_categorical=self.pandas_categorical,
+            )[0]
+            return self._cpu_predict_columns_fast(
+                table=col_table,
+                start_iteration=start_iteration,
+                num_iteration=num_iteration,
+                predict_type=predict_type,
+                kwargs=kwargs,
+            )
         predictor = _InnerPredictor.from_booster(
             booster=self,
             pred_parameter=kwargs,
