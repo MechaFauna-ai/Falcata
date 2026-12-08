@@ -451,8 +451,25 @@ void CUDARowData::DivideCUDAFeatureGroups(const Dataset* train_data, TrainingSha
         cudaGetLastError();
         opt_in_bytes = 0;
       }
+      int cc_major = 0;
+      int cc_minor = 0;
+      if (cudaDeviceGetAttribute(&cc_major, cudaDevAttrComputeCapabilityMajor, device) != cudaSuccess ||
+          cudaDeviceGetAttribute(&cc_minor, cudaDevAttrComputeCapabilityMinor, device) != cudaSuccess) {
+        cudaGetLastError();
+        cc_major = 0;
+        cc_minor = 0;
+      }
+      // On sm_80 (A100: 108 SMs, 2048 threads/SM, 163 KB opt-in SMEM), the 96 KB 1008-thread dynamic kernel compiles
+      // to 64 regs/thread (65536 regs/block = 1 block/SM = 49% occupancy) and halves partition parallelism below SM
+      // count, regressing wide dense workloads (e.g. epsilon shallow +7.9%, deep +1.3%) vs the 48 KB 504-thread 2x
+      // table (2 blocks/SM). Because A100's 163 KB opt-in already excludes the 196 KB 8x tier, skipping mult == 4
+      // keeps A100 on the 2x static tier while leaving sm_89/90/100/120 unchanged.
+      const bool skip_4x_on_sm80 = (cc_major == 8 && cc_minor == 0);
       const int dyn_mults[] = {4, 8};
       for (const int mult : dyn_mults) {
+        if (skip_4x_on_sm80 && mult == 4) {
+          continue;
+        }
         const size_t table_bytes =
             static_cast<size_t>(max_num_bin_per_partition) * static_cast<size_t>(mult) * sizeof(int32_t);
         const size_t min_opt_in = mult >= 8 ? table_bytes + 4 * 1024 : table_bytes;
