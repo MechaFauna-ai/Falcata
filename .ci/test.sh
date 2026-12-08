@@ -288,7 +288,8 @@ matplotlib.use\(\"Agg\"\)\
             psutil \
             pyarrow \
             python-graphviz \
-            scikit-learn || exit 1
+            scikit-learn \
+            scipy || exit 1
     fi
     python -c "import falcata" || exit 1
 fi

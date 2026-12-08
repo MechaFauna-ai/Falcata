@@ -28,16 +28,33 @@ from tempfile import NamedTemporaryFile
 from threading import RLock, local
 from typing import TYPE_CHECKING, Any, Callable, Dict, Iterable, Iterator, List, Optional, Set, Tuple, Union
 
-import narwhals as nw
-import narwhals.dependencies as nwd
-import narwhals.typing as nwt
 import numpy as np
-import scipy.sparse
 
-from .compat import PANDAS_INSTALLED, concat, pd_CategoricalDtype, pd_DataFrame, pd_Series
+from .compat import (
+    PANDAS_INSTALLED,
+    _arrow_dataframe_column_names,
+    _arrow_dataframe_shape,
+    _arrow_dataframe_take,
+    _arrow_series_all_ones,
+    _ArrowCStreamLike,
+    _ArrowLike,
+    _export_arrow_c_stream,
+    _is_arrow_dataframe,
+    _is_arrow_object,
+    _is_arrow_series,
+    _is_scipy_csc,
+    _is_scipy_csr,
+    _is_scipy_spmatrix,
+    concat,
+    pd_CategoricalDtype,
+    pd_DataFrame,
+    pd_Series,
+)
 
 if TYPE_CHECKING:
     from typing import Literal, TypeGuard
+
+    import scipy.sparse
 
 
 __all__ = [
@@ -106,7 +123,7 @@ _FALCATA_GroupType = Union[
     List[int],
     np.ndarray,
     pd_Series,
-    nwt.IntoSeries,
+    _ArrowLike,
 ]
 _FALCATA_PositionType = Union[
     np.ndarray,
@@ -118,19 +135,18 @@ _FALCATA_InitScoreType = Union[
     np.ndarray,
     pd_Series,
     pd_DataFrame,
-    nwt.IntoSeries,
-    nwt.IntoDataFrame,
+    _ArrowLike,
 ]
 _FALCATA_TrainDataType = Union[
     str,
     Path,
     np.ndarray,
     pd_DataFrame,
-    scipy.sparse.spmatrix,
+    "scipy.sparse.spmatrix",
     "Sequence",
     List["Sequence"],
     List[np.ndarray],
-    nwt.IntoDataFrame,
+    _ArrowCStreamLike,
 ]
 _FALCATA_LabelType = Union[
     List[float],
@@ -138,32 +154,31 @@ _FALCATA_LabelType = Union[
     np.ndarray,
     pd_Series,
     pd_DataFrame,
-    nwt.IntoSeries,
-    nwt.IntoDataFrame,
+    _ArrowLike,
 ]
 _FALCATA_PredictDataType = Union[
     str,
     Path,
     np.ndarray,
     pd_DataFrame,
-    scipy.sparse.spmatrix,
-    nwt.IntoDataFrame,
+    "scipy.sparse.spmatrix",
+    _ArrowCStreamLike,
 ]
 _FALCATA_PredictReturnType = Union[
     np.ndarray,
-    scipy.sparse.spmatrix,
-    List[scipy.sparse.spmatrix],
+    "scipy.sparse.spmatrix",
+    List["scipy.sparse.spmatrix"],
 ]
 _FALCATA_PredictSparseReturnType = Union[
-    scipy.sparse.spmatrix,
-    List[scipy.sparse.spmatrix],
+    "scipy.sparse.spmatrix",
+    List["scipy.sparse.spmatrix"],
 ]
 _FALCATA_WeightType = Union[
     List[float],
     List[int],
     np.ndarray,
     pd_Series,
-    nwt.IntoSeries,
+    _ArrowLike,
 ]
 _FALCATA_SetFieldType = Union[
     List[List[float]],
@@ -173,7 +188,7 @@ _FALCATA_SetFieldType = Union[
     np.ndarray,
     pd_Series,
     pd_DataFrame,
-    nwt.IntoDataFrame,
+    _ArrowLike,
 ]
 
 ZERO_THRESHOLD = 1e-35
@@ -1427,7 +1442,14 @@ class _InnerPredictor:
                 empty_leaf_range = True
                 predict_type = _C_API_PREDICT_RAW_SCORE
 
-        if isinstance(data, (str, Path)):
+        if isinstance(data, np.ndarray):
+            preds, nrow = self.__pred_for_np2d(
+                mat=data,
+                start_iteration=start_iteration,
+                num_iteration=num_iteration,
+                predict_type=predict_type,
+            )
+        elif isinstance(data, (str, Path)):
             preds, nrow = self.__pred_for_file(
                 path=data,
                 data_has_header=data_has_header,
@@ -1435,7 +1457,7 @@ class _InnerPredictor:
                 num_iteration=num_iteration,
                 predict_type=predict_type,
             )
-        elif isinstance(data, scipy.sparse.csr_matrix):
+        elif _is_scipy_csr(data):
             # TODO: remove 'type: ignore[assignment]' when https://github.com/lightgbm-org/LightGBM/pull/6348 is resolved.
             preds, nrow = self.__pred_for_csr(  # type: ignore[assignment]
                 csr=_canonical_sparse(data),
@@ -1443,7 +1465,7 @@ class _InnerPredictor:
                 num_iteration=num_iteration,
                 predict_type=predict_type,
             )
-        elif isinstance(data, scipy.sparse.csc_matrix):
+        elif _is_scipy_csc(data):
             # TODO: remove 'type: ignore[assignment]' when https://github.com/lightgbm-org/LightGBM/pull/6348 is resolved.
             preds, nrow = self.__pred_for_csc(  # type: ignore[assignment]
                 csc=_canonical_sparse(data),
@@ -1451,16 +1473,9 @@ class _InnerPredictor:
                 num_iteration=num_iteration,
                 predict_type=predict_type,
             )
-        elif isinstance(data, np.ndarray):
-            preds, nrow = self.__pred_for_np2d(
-                mat=data,
-                start_iteration=start_iteration,
-                num_iteration=num_iteration,
-                predict_type=predict_type,
-            )
-        elif nwd.is_into_dataframe(data):
-            preds, nrow = self.__pred_for_narwhals(
-                data=nw.from_native(data),
+        elif _is_arrow_dataframe(data):
+            preds, nrow = self.__pred_for_arrow(
+                data=data,
                 start_iteration=start_iteration,
                 num_iteration=num_iteration,
                 predict_type=predict_type,
@@ -1478,6 +1493,12 @@ class _InnerPredictor:
             )
         else:
             try:
+                import scipy.sparse  # noqa: PLC0415
+            except ImportError as err:
+                raise TypeError(
+                    f"Cannot predict data for type {type(data).__name__} (scipy is not installed for sparse conversion)"
+                ) from err
+            try:
                 _log_warning("Converting data to scipy sparse matrix.")
                 csr = scipy.sparse.csr_matrix(data)
             except BaseException as err:
@@ -1493,7 +1514,7 @@ class _InnerPredictor:
             return np.empty((nrow, 0), dtype=np.int32)
         if pred_leaf:
             preds = preds.astype(np.int32)
-        is_sparse = isinstance(preds, (list, scipy.sparse.spmatrix))
+        is_sparse = type(preds) is not np.ndarray and (isinstance(preds, list) or _is_scipy_spmatrix(preds))
         if not is_sparse and (nrow == 0 or preds.size != nrow or pred_leaf or pred_contrib):
             if nrow == 0:
                 width = self.__get_num_preds(
@@ -1681,7 +1702,7 @@ class _InnerPredictor:
 
     def __create_sparse_native(
         self,
-        cs: Union[scipy.sparse.csc_matrix, scipy.sparse.csr_matrix],
+        cs: Union["scipy.sparse.csc_matrix", "scipy.sparse.csr_matrix"],
         out_shape: np.ndarray,
         out_ptr_indptr: "ctypes._Pointer",
         out_ptr_indices: "ctypes._Pointer",
@@ -1690,6 +1711,8 @@ class _InnerPredictor:
         data_type: int,
         is_csr: bool,
     ) -> _FALCATA_PredictSparseReturnType:
+        import scipy.sparse  # noqa: PLC0415
+
         # create numpy array from output arrays
         data_indices_len = out_shape[0]
         indptr_len = out_shape[1]
@@ -1744,7 +1767,7 @@ class _InnerPredictor:
 
     def __inner_predict_csr(
         self,
-        csr: scipy.sparse.csr_matrix,
+        csr: "scipy.sparse.csr_matrix",
         start_iteration: int,
         num_iteration: int,
         predict_type: int,
@@ -1793,7 +1816,7 @@ class _InnerPredictor:
 
     def __inner_predict_csr_sparse(
         self,
-        csr: scipy.sparse.csr_matrix,
+        csr: "scipy.sparse.csr_matrix",
         start_iteration: int,
         num_iteration: int,
         predict_type: int,
@@ -1851,7 +1874,7 @@ class _InnerPredictor:
 
     def __pred_for_csr(
         self,
-        csr: scipy.sparse.csr_matrix,
+        csr: "scipy.sparse.csr_matrix",
         start_iteration: int,
         num_iteration: int,
         predict_type: int,
@@ -1860,6 +1883,8 @@ class _InnerPredictor:
         if csr.shape[1] > _MAX_INT32:
             raise ValueError(f"CSR prediction cannot use more than {_MAX_INT32} columns")
         if csr.shape[0] == 0 and predict_type == _C_API_PREDICT_CONTRIB:
+            import scipy.sparse  # noqa: PLC0415
+
             width = (
                 self.__get_num_preds(
                     start_iteration=start_iteration, num_iteration=num_iteration, nrow=1, predict_type=predict_type
@@ -1915,7 +1940,7 @@ class _InnerPredictor:
 
     def __inner_predict_sparse_csc(
         self,
-        csc: scipy.sparse.csc_matrix,
+        csc: "scipy.sparse.csc_matrix",
         start_iteration: int,
         num_iteration: int,
         predict_type: int,
@@ -1973,7 +1998,7 @@ class _InnerPredictor:
 
     def __pred_for_csc(
         self,
-        csc: scipy.sparse.csc_matrix,
+        csc: "scipy.sparse.csc_matrix",
         start_iteration: int,
         num_iteration: int,
         predict_type: int,
@@ -2031,26 +2056,29 @@ class _InnerPredictor:
             raise ValueError("Wrong length for predict results")
         return preds, nrow
 
-    def __pred_for_narwhals(
+    def __pred_for_arrow(
         self,
-        data: nw.DataFrame,
+        data: _ArrowCStreamLike,
         start_iteration: int,
         num_iteration: int,
         predict_type: int,
     ) -> Tuple[np.ndarray, int]:
-        """Predict for a narwhals DataFrame."""
+        """Predict for an Arrow-compatible table/DataFrame."""
+        shape = _arrow_dataframe_shape(data)
+        assert shape is not None
+        nrow = shape[0]
         # Prepare prediction output array
         n_preds = self.__get_num_preds(
             start_iteration=start_iteration,
             num_iteration=num_iteration,
-            nrow=data.shape[0],
+            nrow=nrow,
             predict_type=predict_type,
         )
         preds = np.empty(n_preds, dtype=np.float64)
         out_num_preds = ctypes.c_int64(0)
 
-        # Export narwhals DataFrame to Arrow and run prediction
-        pycapsule = data.__arrow_c_stream__()
+        # Export Arrow table/DataFrame via Arrow PyCapsule Interface and run prediction
+        pycapsule = _export_arrow_c_stream(data)
         _safe_call(
             _LIB.FLC_BoosterPredictForArrowStream(
                 self._handle,
@@ -2065,7 +2093,7 @@ class _InnerPredictor:
         )
         if n_preds != out_num_preds.value:
             raise ValueError("Wrong length for predict results")
-        return preds, data.shape[0]
+        return preds, nrow
 
     def current_iteration(self) -> int:
         """Get the index of the current iteration.
@@ -2426,7 +2454,7 @@ class Dataset:
             data_has_header = any(self.params.get(alias, False) for alias in _ConfigAliases.get("header"))
         num_data = self.num_data()
         if predictor is not None:
-            init_score: Union[np.ndarray, scipy.sparse.spmatrix] = predictor.predict(
+            init_score: Union[np.ndarray, "scipy.sparse.spmatrix"] = predictor.predict(
                 data=data,
                 raw_score=True,
                 data_has_header=data_has_header,
@@ -2476,8 +2504,10 @@ class Dataset:
                 categorical_feature=categorical_feature,
                 pandas_categorical=self.pandas_categorical,
             )
-        if nwd.is_into_dataframe(data) and feature_name == "auto":
-            feature_name = nw.from_native(data).schema.names()
+        if feature_name == "auto" and _is_arrow_dataframe(data):
+            col_names = _arrow_dataframe_column_names(data)
+            if col_names is not None:
+                feature_name = col_names
 
         # 'feature_name == "auto"' after the block above means no feature names were provided
         # by either the data type (DataFrame/pyarrow) or the user's 'feature_name' argument.
@@ -2524,7 +2554,9 @@ class Dataset:
         elif reference is not None:
             raise TypeError("Reference dataset should be None or dataset instance")
         # start construct data
-        if isinstance(data, (str, Path)):
+        if isinstance(data, np.ndarray):
+            self.__init_from_np2d(mat=data, params_str=params_str, ref_dataset=ref_dataset)
+        elif isinstance(data, (str, Path)):
             self._handle = ctypes.c_void_p()
             _safe_call(
                 _LIB.FLC_DatasetCreateFromFile(
@@ -2534,16 +2566,14 @@ class Dataset:
                     ctypes.byref(self._handle),
                 )
             )
-        elif isinstance(data, scipy.sparse.csr_matrix):
+        elif _is_scipy_csr(data):
             self.__init_from_csr(csr=_canonical_sparse(data), params_str=params_str, ref_dataset=ref_dataset)
-        elif isinstance(data, scipy.sparse.csc_matrix):
+        elif _is_scipy_csc(data):
             self.__init_from_csc(csc=_canonical_sparse(data), params_str=params_str, ref_dataset=ref_dataset)
-        elif isinstance(data, np.ndarray):
-            self.__init_from_np2d(mat=data, params_str=params_str, ref_dataset=ref_dataset)
         elif hasattr(data, "__cuda_array_interface__"):
             self.__init_from_cuda_array_interface(data=data, params_str=params_str, ref_dataset=ref_dataset)
-        elif nwd.is_into_dataframe(data):
-            self.__init_from_narwhals(data=nw.from_native(data), params_str=params_str, ref_dataset=ref_dataset)
+        elif _is_arrow_dataframe(data):
+            self.__init_from_arrow(data=data, params_str=params_str, ref_dataset=ref_dataset)
         elif isinstance(data, list) and len(data) > 0:
             if _is_list_of_cuda_arrays(data):
                 self.__init_from_list_cuda_arrays(mats=data, params_str=params_str, ref_dataset=ref_dataset)
@@ -2556,6 +2586,12 @@ class Dataset:
         elif isinstance(data, Sequence):
             self.__init_from_seqs(seqs=[data], ref_dataset=ref_dataset)
         else:
+            try:
+                import scipy.sparse  # noqa: PLC0415
+            except ImportError as err:
+                raise TypeError(
+                    f"Cannot initialize Dataset from {type(data).__name__} (scipy is not installed for sparse conversion)"
+                ) from err
             try:
                 csr = scipy.sparse.csr_matrix(data)
                 self.__init_from_csr(csr=csr, params_str=params_str, ref_dataset=ref_dataset)
@@ -2890,7 +2926,7 @@ class Dataset:
     def __init_from_csr(
         self,
         *,
-        csr: scipy.sparse.csr_matrix,
+        csr: "scipy.sparse.csr_matrix",
         params_str: str,
         ref_dataset: Optional[_DatasetHandle],
     ) -> "Dataset":
@@ -2926,7 +2962,7 @@ class Dataset:
     def __init_from_csc(
         self,
         *,
-        csc: scipy.sparse.csc_matrix,
+        csc: "scipy.sparse.csc_matrix",
         params_str: str,
         ref_dataset: Optional[_DatasetHandle],
     ) -> "Dataset":
@@ -2959,16 +2995,16 @@ class Dataset:
         )
         return self
 
-    def __init_from_narwhals(
+    def __init_from_arrow(
         self,
         *,
-        data: nw.DataFrame,
+        data: _ArrowCStreamLike,
         params_str: str,
         ref_dataset: Optional[_DatasetHandle],
     ) -> "Dataset":
-        """Initialize data from a narwhals DataFrame."""
-        # Export narwhals DataFrame to Arrow
-        pycapsule = data.__arrow_c_stream__()
+        """Initialize data from an Arrow-compatible table/DataFrame."""
+        # Export Arrow table/DataFrame via Arrow PyCapsule Interface
+        pycapsule = _export_arrow_c_stream(data)
 
         # Create dataset
         self._handle = ctypes.c_void_p()
@@ -3303,10 +3339,8 @@ class Dataset:
             return self
 
         # If the data is Arrow, we can just pass it to C
-        if (nwd.is_into_dataframe(data) or nwd.is_into_series(data)) and not isinstance(
-            data, (pd_DataFrame, pd_Series)
-        ):
-            pycapsule = nw.from_native(data, allow_series=True).__arrow_c_stream__()
+        if _is_arrow_object(data):
+            pycapsule = _export_arrow_c_stream(data)
             _safe_call(
                 _LIB.FLC_DatasetSetFieldFromArrowStream(
                     self._handle,
@@ -3576,6 +3610,7 @@ class Dataset:
         """
         self.label = label
         if self._handle is not None:
+            label_array: Union[np.ndarray, _ArrowLike]
             if isinstance(label, np.ndarray) and label.ndim == 2 and label.shape[1] > 1:
                 # multi-target label matrix (objective="multi_regression" with
                 # num_class = number of targets): flatten column-major so the
@@ -3585,7 +3620,7 @@ class Dataset:
                 if len(label.columns) > 1:
                     raise ValueError("DataFrame for label cannot have multiple columns")
                 label_array = np.ravel(_pandas_to_numpy(label, target_dtype=np.float32))
-            elif (nwd.is_into_dataframe(label) or nwd.is_into_series(label)) and not isinstance(label, pd_Series):
+            elif _is_arrow_object(label):
                 label_array = label
             else:
                 label_array = _list_to_1d_numpy(data=label, dtype=np.float32, name="label")
@@ -3611,8 +3646,8 @@ class Dataset:
         """
         # Check if the weight contains values other than one
         if weight is not None:
-            if nwd.is_into_series(weight):
-                if (nw.from_native(weight, series_only=True) == 1).all():
+            if _is_arrow_series(weight):
+                if _arrow_series_all_ones(weight):
                     weight = None
             elif np.all(weight == 1):
                 weight = None
@@ -3620,7 +3655,7 @@ class Dataset:
 
         # Set field
         if self._handle is not None and weight is not None:
-            if isinstance(weight, pd_Series) or not nwd.is_into_series(weight):
+            if not _is_arrow_series(weight):
                 weight = _list_to_1d_numpy(data=weight, dtype=np.float32, name="weight")
             self.set_field("weight", weight)
             self.weight = self.get_field("weight")  # original values can be modified at cpp side
@@ -3670,7 +3705,7 @@ class Dataset:
         """
         self.group = group
         if self._handle is not None and group is not None:
-            if isinstance(group, pd_Series) or not nwd.is_into_series(group):
+            if not _is_arrow_series(group):
                 group = _list_to_1d_numpy(data=group, dtype=np.int32, name="group")
             self.set_field("group", group)
             # original values can be modified at cpp side
@@ -3799,15 +3834,21 @@ class Dataset:
         if self._need_slice and self.used_indices is not None and self.reference is not None:
             self.data = self.reference.data
             if self.data is not None:
-                if isinstance(self.data, (np.ndarray, scipy.sparse.spmatrix)):
+                if isinstance(self.data, np.ndarray) or _is_scipy_spmatrix(self.data):
                     self.data = self.data[self.used_indices, :]
                 elif isinstance(self.data, pd_DataFrame):
                     self.data = self.data.iloc[self.used_indices].copy()
                 elif isinstance(self.data, Sequence):
                     self.data = self.data[self.used_indices]
-                elif nwd.is_into_dataframe(self.data):
+                elif _is_arrow_dataframe(self.data):
                     indices = np.array(self.used_indices)
-                    self.data = nw.from_native(self.data)[indices].to_native()
+                    subset_data = _arrow_dataframe_take(self.data, indices)
+                    if subset_data is not None:
+                        self.data = subset_data
+                    else:
+                        _log_warning(
+                            f"Cannot subset {type(self.data).__name__} type of raw data.\nReturning original raw data"
+                        )
                 elif _is_list_of_sequences(self.data) and len(self.data) > 0:
                     self.data = np.array(list(self._yield_row_from_seqlist(self.data, self.used_indices)))
                 else:
@@ -3986,15 +4027,17 @@ class Dataset:
             if isinstance(self.data, np.ndarray):
                 if isinstance(other.data, np.ndarray):
                     self.data = np.hstack((self.data, other.data))
-                elif isinstance(other.data, scipy.sparse.spmatrix):
+                elif _is_scipy_spmatrix(other.data):
                     self.data = np.hstack((self.data, other.data.toarray()))
                 elif isinstance(other.data, pd_DataFrame):
                     self.data = np.hstack((self.data, other.data.values))
                 else:
                     self.data = None
-            elif isinstance(self.data, scipy.sparse.spmatrix):
+            elif _is_scipy_spmatrix(self.data):
+                import scipy.sparse  # noqa: PLC0415
+
                 sparse_format = self.data.getformat()
-                if isinstance(other.data, (np.ndarray, scipy.sparse.spmatrix)):
+                if isinstance(other.data, np.ndarray) or _is_scipy_spmatrix(other.data):
                     self.data = scipy.sparse.hstack((self.data, other.data), format=sparse_format)
                 elif isinstance(other.data, pd_DataFrame):
                     self.data = scipy.sparse.hstack((self.data, other.data.values), format=sparse_format)
@@ -4009,7 +4052,7 @@ class Dataset:
                     )
                 if isinstance(other.data, np.ndarray):
                     self.data = concat((self.data, pd_DataFrame(other.data)), axis=1, ignore_index=True)
-                elif isinstance(other.data, scipy.sparse.spmatrix):
+                elif _is_scipy_spmatrix(other.data):
                     self.data = concat((self.data, pd_DataFrame(other.data.toarray())), axis=1, ignore_index=True)
                 elif isinstance(other.data, pd_DataFrame):
                     self.data = concat((self.data, other.data), axis=1, ignore_index=True)
