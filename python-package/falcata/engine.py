@@ -4,6 +4,7 @@
 import copy
 import ctypes
 import json
+import math
 import time
 from collections import OrderedDict, defaultdict
 from operator import attrgetter
@@ -458,20 +459,23 @@ def _next_log_eval_step(
 ) -> int:
     """Return the earliest evaluated step in ``[cur_step, total_iters - 1]`` where any log callback fires."""
     last_step = total_iters - 1
-    if eval_freq <= 1:
-        best = last_step
-        for cb in active_log_cbs:
-            rem = (init_iteration + cur_step + 1) % cb.period
-            delta = (cb.period - rem) % cb.period
-            best = min(best, cur_step + delta)
-        return best
-    s = ((cur_step // eval_freq) + 1) * eval_freq - 1
-    while s < last_step:
-        iter_num = init_iteration + s + 1
-        if any(iter_num % cb.period == 0 for cb in active_log_cbs):
-            return s
-        s += eval_freq
-    return last_step
+    step_stride = max(1, eval_freq)
+    first_eval = cur_step if step_stride == 1 else ((cur_step // step_stride) + 1) * step_stride - 1
+    if first_eval >= last_step:
+        return last_step
+    best = last_step
+    base = init_iteration + first_eval + 1
+    for cb in active_log_cbs:
+        period = cb.period
+        rhs = (-base) % period
+        g = math.gcd(step_stride, period)
+        if rhs % g != 0:
+            continue
+        mod = period // g
+        k = ((rhs // g) * pow(step_stride // g, -1, mod)) % mod
+        candidate = first_eval + k * step_stride
+        best = min(best, candidate)
+    return best
 
 
 _CPP_LOOP_INIT_CHUNK = 32
@@ -667,11 +671,15 @@ def _run_cpp_eval_loop(
     winning_slot = -1
     any_eval_in_cpp = False
     adaptive_chunk = _CPP_LOOP_INIT_CHUNK
+    next_log_step = -1
 
     while cur_step < num_boost_round:
         if active_log_cbs:
-            target_step = _next_log_eval_step(cur_step, init_iteration, num_boost_round, eval_freq, active_log_cbs)
-            chunk_iters = min(target_step - cur_step + 1, adaptive_chunk)
+            if cur_step > next_log_step:
+                next_log_step = _next_log_eval_step(
+                    cur_step, init_iteration, num_boost_round, eval_freq, active_log_cbs
+                )
+            chunk_iters = min(next_log_step - cur_step + 1, adaptive_chunk)
         else:
             chunk_iters = min(num_boost_round - cur_step, adaptive_chunk)
 

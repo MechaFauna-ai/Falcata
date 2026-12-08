@@ -1,8 +1,6 @@
 # coding: utf-8
 """Parity and edge-case tests for the C++ multi-iteration training loop."""
 
-import logging
-
 import numpy as np
 import pytest
 
@@ -178,6 +176,7 @@ def test_cpp_loop_higher_better_auc_and_log_output_parity(monkeypatch):
             def warning(self, msg):
                 records.append(("WARNING", msg))
 
+        previous_logger = (flc.basic._LOGGER, flc.basic._INFO_METHOD_NAME, flc.basic._WARNING_METHOD_NAME)
         flc.register_logger(_CaptureLogger())
         try:
             ds_tr = flc.Dataset(X_tr, label=y_tr)
@@ -199,7 +198,7 @@ def test_cpp_loop_higher_better_auc_and_log_output_parity(monkeypatch):
             )
             return bst, evals, records
         finally:
-            flc.register_logger(logging.getLogger("falcata"))
+            flc.register_logger(*previous_logger)
 
     (bst_fast, evals_fast, logs_fast), (bst_py, evals_py, logs_py) = _run_both_paths(monkeypatch, _run)
     _assert_models_equal(bst_fast, bst_py)
@@ -495,3 +494,108 @@ def test_cpp_loop_train_and_valid_early_stopping_ignores_train_parity(monkeypatc
     assert es_fast.evals_since_best == es_py.evals_since_best
     # Train metric kept improving while valid stopped.
     assert es_fast.evals_since_best[0] < es_fast.evals_since_best[1]
+
+
+def test_next_log_eval_step_matches_reference_and_is_constant_time():
+    def _ref(cur_step, init_iteration, total_iters, eval_freq, cbs):
+        last_step = total_iters - 1
+        if eval_freq <= 1:
+            for s in range(cur_step, last_step):
+                if any((init_iteration + s + 1) % cb.period == 0 for cb in cbs):
+                    return s
+            return last_step
+        s = ((cur_step // eval_freq) + 1) * eval_freq - 1
+        while s < last_step:
+            if any((init_iteration + s + 1) % cb.period == 0 for cb in cbs):
+                return s
+            s += eval_freq
+        return last_step
+
+    for init_iteration in (0, 1, 2, 5):
+        for eval_freq in (1, 2, 3, 4, 6):
+            for periods in ((1,), (2,), (3,), (4,), (6,), (4, 6), (5, 7)):
+                cbs = [flc.log_evaluation(period=p) for p in periods]
+                total_iters = 37
+                for cur_step in (0, 1, 2, 5, 11, 35, 36):
+                    assert engine._next_log_eval_step(cur_step, init_iteration, total_iters, eval_freq, cbs) == _ref(
+                        cur_step, init_iteration, total_iters, eval_freq, cbs
+                    )
+
+    # Non-matching congruence case: odd init_iteration, eval_freq=2, period=2 (gcd=2).
+    # Must resolve in O(1) without scanning all remaining evaluations.
+    cbs = [flc.log_evaluation(period=2)]
+    assert (
+        engine._next_log_eval_step(2, init_iteration=1, total_iters=10_000_000, eval_freq=2, active_log_cbs=cbs)
+        == 9_999_999
+    )
+
+
+def test_cpp_loop_odd_init_iteration_eval_freq_log_period_parity_and_caching(monkeypatch):
+    X_tr, y_tr, X_va, y_va = _make_regression_data(seed=83)
+    params = {
+        "objective": "regression",
+        "metric": "l2",
+        "num_leaves": 15,
+        "min_data_in_leaf": 5,
+        "learning_rate": 0.1,
+        "deterministic": True,
+        "seed": 83,
+        "num_threads": 2,
+        "device": "cpu",
+        "verbose": -1,
+    }
+
+    calls = 0
+    orig_next_log = engine._next_log_eval_step
+
+    def _counting_next_log(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return orig_next_log(*args, **kwargs)
+
+    # Force small chunks so the run spans many native chunks.
+    monkeypatch.setattr(engine, "_CPP_LOOP_INIT_CHUNK", 4)
+    monkeypatch.setattr(engine, "_CPP_LOOP_MAX_CHUNK", 4)
+    monkeypatch.setattr(engine, "_next_log_eval_step", _counting_next_log)
+
+    def _run():
+        records = []
+
+        class _CaptureLogger:
+            def info(self, msg):
+                records.append(("INFO", msg))
+
+            def warning(self, msg):
+                records.append(("WARNING", msg))
+
+        previous_logger = (flc.basic._LOGGER, flc.basic._INFO_METHOD_NAME, flc.basic._WARNING_METHOD_NAME)
+        flc.register_logger(_CaptureLogger())
+        try:
+            ds_tr = flc.Dataset(X_tr, label=y_tr, free_raw_data=False)
+            ds_va = flc.Dataset(X_va, label=y_va, reference=ds_tr, free_raw_data=False)
+            init_bst = flc.train(params, ds_tr, num_boost_round=1, keep_training_booster=True)
+            assert init_bst.current_iteration() == 1
+            evals = {}
+            bst = flc.train(
+                params,
+                ds_tr,
+                num_boost_round=25,
+                valid_sets=[ds_va],
+                valid_names=["val"],
+                init_model=init_bst,
+                callbacks=[flc.log_evaluation(period=2), flc.record_evaluation(evals)],
+                eval_freq=2,
+                keep_training_booster=True,
+            )
+            return bst, evals, records
+        finally:
+            flc.register_logger(*previous_logger)
+
+    (bst_fast, evals_fast, logs_fast), (bst_py, evals_py, logs_py) = _run_both_paths(monkeypatch, _run)
+    _assert_models_equal(bst_fast, bst_py)
+    assert evals_fast == evals_py
+    assert logs_fast == logs_py
+    # Final iteration is 1 + 25 = 26 (even), so only the final evaluated step logs.
+    assert len(logs_fast) == 1
+    # Cached across all chunks: _next_log_eval_step should be computed only once for the entire loop.
+    assert calls == 1
