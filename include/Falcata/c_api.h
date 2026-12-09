@@ -938,6 +938,19 @@ FALCATA_C_EXPORT int FLC_BoosterLoadModelFromString(const char* model_str,
                                                       BoosterHandle* out);
 
 /*!
+ * \brief Deep-copy an existing booster in memory, detached from any training or validation datasets.
+ * \param handle Handle of source booster
+ * \param start_iteration Start index of the iteration that should be copied
+ * \param num_iteration Number of iterations to copy; ``<= 0`` means all remaining iterations
+ * \param[out] out Handle of cloned booster
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_BoosterClone(BoosterHandle handle,
+                                      int start_iteration,
+                                      int num_iteration,
+                                      BoosterHandle* out);
+
+/*!
  * \brief Get parameters as JSON string.
  * \param handle Handle of booster
  * \param buffer_len Allocated space for string

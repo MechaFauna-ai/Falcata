@@ -1216,6 +1216,7 @@ if(BUILD_CPP_TEST)
       tests/cpp_tests/test_bin_mapper_serialize.cpp
       tests/cpp_tests/test_binary_default_predicate.cpp
       tests/cpp_tests/test_binary_ranking_metrics_radix.cpp
+      tests/cpp_tests/test_booster_clone.cpp
       tests/cpp_tests/test_byte_buffer.cpp
       tests/cpp_tests/test_c_api_error.cpp
       tests/cpp_tests/test_chunked_array.cpp

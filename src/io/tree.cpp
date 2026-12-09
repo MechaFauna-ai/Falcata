@@ -15,6 +15,7 @@
 #include <functional>
 #include <iomanip>
 #include <limits>
+#include <memory>
 #include <sstream>
 #include <string>
 #include <unordered_map>
@@ -1981,6 +1982,95 @@ Tree::Tree(const char* str, size_t* used_len) {
       Log::Fatal("Tree model should contain cat_threshold field");
     }
   }
+}
+
+namespace {
+
+template <typename T>
+std::vector<T> CopyPrefixPadded(const std::vector<T>& src, size_t count) {
+  std::vector<T> dst;
+  if (count == 0) {
+    return dst;
+  }
+  const size_t n_copy = std::min(src.size(), count);
+  dst.reserve(count);
+  if (n_copy > 0) {
+    dst.assign(src.data(), src.data() + n_copy);
+  }
+  if (n_copy < count) {
+    dst.resize(count);
+  }
+  return dst;
+}
+
+}  // namespace
+
+std::unique_ptr<Tree> Tree::Clone() const {
+  std::unique_ptr<Tree> ret(new Tree());
+  ret->max_leaves_ = 0;
+  ret->num_leaves_ = num_leaves_;
+  ret->num_cat_ = num_cat_;
+  ret->leaf_value_dim_ = leaf_value_dim_;
+  ret->shrinkage_ = shrinkage_;
+  ret->is_linear_ = is_linear_;
+  ret->max_depth_ = -1;
+  ret->shap_cache_valid_ = false;
+  ret->has_zero_cover_ = true;
+  ret->expected_value_ = 0.0;
+  ret->track_branch_features_ = false;
+  #ifdef USE_CUDA
+  ret->is_cuda_tree_ = false;
+  #endif  // USE_CUDA
+
+  const size_t n_leaves = num_leaves_ > 0 ? static_cast<size_t>(num_leaves_) : 0;
+  const size_t n_internal = num_leaves_ > 1 ? static_cast<size_t>(num_leaves_ - 1) : 0;
+
+  if (leaf_value_dim_ == 1) {
+    ret->leaf_value_ = CopyPrefixPadded(leaf_value_, n_leaves);
+  } else {
+    ret->leaf_values_vec_ = CopyPrefixPadded(
+        leaf_values_vec_, n_leaves * static_cast<size_t>(leaf_value_dim_));
+    ret->leaf_value_.resize(n_leaves);
+    for (size_t leaf = 0; leaf < n_leaves; ++leaf) {
+      ret->leaf_value_[leaf] =
+          ret->leaf_values_vec_[leaf * static_cast<size_t>(leaf_value_dim_)];
+    }
+  }
+  ret->leaf_weight_ = CopyPrefixPadded(leaf_weight_, n_leaves);
+  ret->leaf_count_ = CopyPrefixPadded(leaf_count_, n_leaves);
+
+  if (n_internal > 0) {
+    ret->left_child_ = CopyPrefixPadded(left_child_, n_internal);
+    ret->right_child_ = CopyPrefixPadded(right_child_, n_internal);
+    ret->split_feature_ = CopyPrefixPadded(split_feature_, n_internal);
+    ret->threshold_ = CopyPrefixPadded(threshold_, n_internal);
+    ret->decision_type_ = CopyPrefixPadded(decision_type_, n_internal);
+    ret->split_gain_ = CopyPrefixPadded(split_gain_, n_internal);
+    ret->internal_value_ = CopyPrefixPadded(internal_value_, n_internal);
+    ret->internal_weight_ = CopyPrefixPadded(internal_weight_, n_internal);
+    ret->internal_count_ = CopyPrefixPadded(internal_count_, n_internal);
+  }
+
+  if (is_linear_) {
+    ret->leaf_const_ = CopyPrefixPadded(leaf_const_, n_leaves);
+    ret->leaf_coeff_ = CopyPrefixPadded(leaf_coeff_, n_leaves);
+    ret->leaf_features_ = CopyPrefixPadded(leaf_features_, n_leaves);
+    // Match Tree(const char*, size_t*): reserve empty inner feature slots so
+    // HasLinearMetadata() stays true on cloned linear trees.
+    ret->leaf_features_inner_.resize(n_leaves);
+  }
+
+  if (num_cat_ > 0) {
+    const size_t n_bounds = static_cast<size_t>(num_cat_) + 1;
+    ret->cat_boundaries_ = CopyPrefixPadded(cat_boundaries_, n_bounds);
+    const size_t n_thresh =
+        (!ret->cat_boundaries_.empty() && ret->cat_boundaries_.back() > 0)
+            ? static_cast<size_t>(ret->cat_boundaries_.back())
+            : 0;
+    ret->cat_threshold_ = CopyPrefixPadded(cat_threshold_, n_thresh);
+  }
+
+  return ret;
 }
 
 namespace {
