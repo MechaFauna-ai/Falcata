@@ -102,7 +102,7 @@ void Booster::CreateObjectiveAndMetrics() {
 
 // the metrics of config_.metric on data. Metric::CreateMetric picks the CUDA or the host metrics by
 // ObjectiveFunction::BoostsOnDevice(config_), the predicate the objective factory uses: build the metrics from the
-
+// config the objective was built from.
 std::vector<std::unique_ptr<Metric>> Booster::CreateMetrics(const Dataset* data) const {
   std::vector<std::unique_ptr<Metric>> metrics;
   for (auto metric_type : config_.metric) {
@@ -689,7 +689,7 @@ bool Booster::TrainOneIter(const score_t* gradients, const score_t* hessians) {
 // The tree learner sized itself for the training Dataset's features when it was set up; features added to that
 // Dataset afterwards (FLC_DatasetAddFeaturesFrom) would be read through those stale sizes. Every operation that
 // reaches the tree learner or the training Dataset's bin mappers checks this: training, parameter resets (the
-
+// histogram pool re-reads the feature metadata: heap-use-after-free), refit and adding validation data.
 void Booster::CheckTrainDataUnchanged() const {
   if (train_data_ != nullptr && train_data_->num_total_features() != train_data_num_total_features_) {
     Log::Fatal("The training Dataset gained features (%d, was %d) after this Booster was created on it; "
@@ -701,7 +701,7 @@ void Booster::CheckTrainDataUnchanged() const {
 // The objective and the training metrics hold pointers into the training Dataset's metadata (labels, weights,
 // query boundaries). FLC_DatasetSetField on that Dataset after the Booster was created reallocates them: a new
 // group layout left lambdarank reading the freed query boundaries (heap-use-after-free), and new or cleared
-
+// weights were silently ignored. Rebuild both from the current metadata before training on it.
 void Booster::RebuildObjectiveIfTrainFieldsChanged() {
   // validation metrics hold pointers into their own Dataset's metadata the same way (NDCG read freed query
   // boundaries after a validation Dataset's group was set)
@@ -734,7 +734,7 @@ void Booster::RebuildObjectiveIfTrainFieldsChanged() {
 }
 
 // A Booster loaded from a model (FLC_BoosterCreateFromModelfile, FLC_BoosterLoadModelFromString, ...) has no
-
+// training data, objective or training config: the GBDT methods that use them dereferenced null pointers.
 void Booster::RequireTrainData(const char* operation) const {
   if (train_data_ == nullptr) {
     Log::Fatal("Cannot %s: this Booster has no training data (it was loaded from a model, or its Datasets were freed)", operation);
@@ -941,6 +941,10 @@ using Falcata::ReduceScatterFunction;
 
 // start of c_api functions
 
+#ifdef _MSC_VER
+  #pragma warning(disable : 4702)
+#endif
+
 namespace {
 // One buffer per thread for the whole library: FLC_SetLastError and FLC_GetLastError are both defined here, so a
 // caller in another translation unit or library (the SWIG wrapper) sets the message FLC_GetLastError returns.
@@ -1026,9 +1030,6 @@ int FLC_BoosterGetLoadedParam(
   API_END();
 }
 
-#ifdef _MSC_VER
-  #pragma warning(disable : 4702)
-#endif
 int FLC_BoosterFree(BoosterHandle handle) {
   API_BEGIN();
   delete reinterpret_cast<Booster*>(handle);

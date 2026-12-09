@@ -2604,6 +2604,9 @@ using Falcata::RowFunctionFromCSR;
 using Falcata::SingleRowPredictor;
 using Falcata::ValidateAndBuildColumnDescs;
 
+#ifdef _MSC_VER
+  #pragma warning(disable : 4702)
+#endif
 int FLC_BoosterPredictForFile(BoosterHandle handle,
                                const char* data_filename,
                                int data_has_header,
@@ -2656,9 +2659,6 @@ int FLC_BoosterPredictForFileToArray(BoosterHandle handle,
   API_END();
 }
 
-#ifdef _MSC_VER
-  #pragma warning(disable : 4702)
-#endif
 int FLC_BoosterFreePredictForFileResult(double* result) {
   API_BEGIN();
   delete[] result;
