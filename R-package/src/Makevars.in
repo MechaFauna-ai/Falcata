@@ -35,10 +35,14 @@ OBJECTS = \
     io/config_auto.o \
     io/dataset.o \
     io/dataset_loader.o \
+    io/dense_bin.o \
     io/file_io.o \
     io/json11.o \
     io/metadata.o \
+    io/multi_val_dense_bin.o \
+    io/multi_val_sparse_bin.o \
     io/parser.o \
+    io/sparse_bin.o \
     io/train_share_states.o \
     io/tree.o \
     metric/dcg_calculator.o \
