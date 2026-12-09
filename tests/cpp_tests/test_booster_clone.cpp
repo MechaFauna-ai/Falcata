@@ -577,7 +577,7 @@ TEST(BoosterClone, ConcurrentCloneAndPredContrib) {
         }
       });
     } else {
-      threads.emplace_back([src, &x_test, n_cols]() {
+      threads.emplace_back([src, &x_test]() {
         for (int r = 0; r < 5; ++r) {
           auto contrib = PredictMat(src, x_test, 40, n_cols, C_API_PREDICT_CONTRIB);
           EXPECT_EQ(contrib.size(), static_cast<size_t>(40 * (n_cols + 1)));
