@@ -75,7 +75,7 @@ __device__ __forceinline__ double IntD(int v) { return static_cast<double>(v); }
 
 // Exact IEEE-754 reciprocal 2^(-k) for a positive power-of-two integer n = 2^k (k <= 30).
 __device__ __forceinline__ double InvPow2(int n) {
-  const int k = 31 - __clz(n);
+  const int k = 31 - static_cast<int>(__clz(n));
   return __longlong_as_double(static_cast<int64_t>(1023 - k) << 52);
 }
 
@@ -687,7 +687,7 @@ __global__ void PredictContribWarpKernel(const DeviceForestView<TThr> forest, co
           const double d_plus_1 = IntD(d + 1);
           const int frac_base = d * (d - 1) / 2;
           const unsigned nz_mask = __ballot_sync(0xffffffffu, lane <= d && __double_as_longlong(my_pw) != 0);
-          const int nz = no_zero_cover ? (nz_mask == 0u ? -1 : (31 - __clz(nz_mask))) : d;
+          const int nz = no_zero_cover ? (nz_mask == 0u ? -1 : (31 - static_cast<int>(__clz(nz_mask)))) : d;
 
           const bool in_leaf = (lane >= 1 && lane <= d);
           const bool is_hot = in_leaf && UnpackOne(my_packed);
