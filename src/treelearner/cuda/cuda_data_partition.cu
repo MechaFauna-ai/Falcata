@@ -1486,9 +1486,15 @@ __global__ void __launch_bounds__(SPLIT_INDICES_BLOCK_SIZE_DATA_PARTITION / ROWS
   }
   if constexpr (ORDERED) {
     if (num_split_descs > 2 && num_split_descs <= CUDADataPartition::kGenBitOrderMaxSplits) {
-      // Plain grid-stride over the feature-grouped flat order keeps resident CTAs within a tight window
-      // of consecutive chunks (few distinct columns live in L2 at once).
-      for (int flat = static_cast<int>(blockIdx.x); flat < total_flat_blocks; flat += static_cast<int>(gridDim.x)) {
+      // Balanced contiguous partition over the feature-grouped flat range keeps each CTA's chunks
+      // inside the same column when total_flat_blocks > gridDim.x (e.g., 92M-row airline).
+      const int g = static_cast<int>(gridDim.x);
+      const int q = total_flat_blocks / g;
+      const int r = total_flat_blocks - q * g;
+      const int bx = static_cast<int>(blockIdx.x);
+      const int flat_beg = bx * q + (bx < r ? bx : r);
+      const int flat_end = flat_beg + q + (bx < r ? 1 : 0);
+      for (int flat = flat_beg; flat < flat_end; ++flat) {
         const int pos = HybridFlatBlockPrefixPos(genbit_flat_prefix, num_split_descs, flat);
         const int desc_index = genbit_order[pos];
         const CUDAHybridApplyDescriptor d = descs[desc_index];
