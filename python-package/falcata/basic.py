@@ -337,6 +337,7 @@ def _log_callback(msg: bytes) -> None:
 
 
 # connect the Python logger to logging in lib_falcata
+_DEFAULT_LIB: Any = _LIB
 _FLC_PREDICT_MAT_FAST_INIT: Any = None
 _FLC_PREDICT_MAT_FAST: Any = None
 _FLC_PREDICT_CSR_FAST_INIT: Any = None
@@ -7481,97 +7482,98 @@ class Booster:
                 cai=cai,
                 deterministic=deterministic,
             )
-        if (
-            type(data) is np.ndarray
-            and _FLC_PREDICT_MAT_FAST is not None
-            and not (pred_leaf and pred_contrib)
-            and data.ndim == 2
-        ):
-            dtype = data.dtype
-            nrow, ncol = data.shape
-            if (dtype == _NP_FLOAT64 or dtype == _NP_FLOAT32) and 0 <= nrow <= _MAX_INT32:
-                return self._cpu_predict_np2d_fast(
-                    data,
-                    dtype,
-                    nrow,
-                    ncol,
-                    start_iteration,
-                    num_iteration,
-                    predict_type,
-                    kwargs,
-                )
-        if _is_scipy_csr(data) and _FLC_PREDICT_CSR_FAST is not None and predict_type != _C_API_PREDICT_CONTRIB:
-            csr = _canonical_sparse(data)
-            nrow = len(csr.indptr) - 1
-            ncol = csr.shape[1]
-            data_dtype = csr.data.dtype
-            indptr_dtype = csr.indptr.dtype
+        if _LIB is _DEFAULT_LIB:
             if (
-                0 <= nrow <= _MAX_INT32
-                and 0 < ncol < _MAX_INT32
-                and csr.indptr.ndim == 1
-                and csr.data.ndim == 1
-                and csr.indices.ndim == 1
-                and (data_dtype == _NP_FLOAT64 or data_dtype == _NP_FLOAT32)
-                and (indptr_dtype == _NP_INT32 or indptr_dtype == _NP_INT64)
-            ):
-                return self._cpu_predict_csr_fast(
-                    csr,
-                    nrow,
-                    ncol,
-                    start_iteration,
-                    num_iteration,
-                    predict_type,
-                    kwargs,
-                )
-        if (
-            isinstance(data, pd_DataFrame)
-            and not (pred_leaf and pred_contrib)
-            and len(data.shape) == 2
-            and 1 <= data.shape[0] <= _MAX_INT32
-            and data.shape[1] >= 1
-        ):
-            single_dt = _single_numeric_block_dtype(data)
-            if (
-                single_dt is not None
-                and (single_dt == _NP_FLOAT64 or single_dt == _NP_FLOAT32)
+                type(data) is np.ndarray
                 and _FLC_PREDICT_MAT_FAST is not None
+                and not (pred_leaf and pred_contrib)
+                and data.ndim == 2
             ):
-                if validate_features:
-                    _validate_dataframe_feature_names(self._handle, data)
-                if self.pandas_categorical is not None and len(self.pandas_categorical) != 0:
-                    raise ValueError("train and valid dataset categorical_feature do not match.")
-                mat = data.to_numpy(dtype=single_dt, copy=False)
-                return self._cpu_predict_np2d_fast(
-                    mat,
-                    mat.dtype,
-                    mat.shape[0],
-                    mat.shape[1],
-                    start_iteration,
-                    num_iteration,
-                    predict_type,
-                    kwargs,
-                )
+                dtype = data.dtype
+                nrow, ncol = data.shape
+                if (dtype == _NP_FLOAT64 or dtype == _NP_FLOAT32) and 0 <= nrow <= _MAX_INT32:
+                    return self._cpu_predict_np2d_fast(
+                        data,
+                        dtype,
+                        nrow,
+                        ncol,
+                        start_iteration,
+                        num_iteration,
+                        predict_type,
+                        kwargs,
+                    )
+            if _is_scipy_csr(data) and _FLC_PREDICT_CSR_FAST is not None and predict_type != _C_API_PREDICT_CONTRIB:
+                csr = _canonical_sparse(data)
+                nrow = len(csr.indptr) - 1
+                ncol = csr.shape[1]
+                data_dtype = csr.data.dtype
+                indptr_dtype = csr.indptr.dtype
+                if (
+                    0 <= nrow <= _MAX_INT32
+                    and 0 < ncol < _MAX_INT32
+                    and csr.indptr.ndim == 1
+                    and csr.data.ndim == 1
+                    and csr.indices.ndim == 1
+                    and (data_dtype == _NP_FLOAT64 or data_dtype == _NP_FLOAT32)
+                    and (indptr_dtype == _NP_INT32 or indptr_dtype == _NP_INT64)
+                ):
+                    return self._cpu_predict_csr_fast(
+                        csr,
+                        nrow,
+                        ncol,
+                        start_iteration,
+                        num_iteration,
+                        predict_type,
+                        kwargs,
+                    )
             if (
-                _FLC_PREDICT_COLUMNS_FAST is not None
-                and (single_dt is None or single_dt.type not in _SINGLE_BLOCK_ZERO_COPY_DTYPES)
-                and not (kwargs and kwargs.get("missing_sentinel") not in (None, ""))
+                isinstance(data, pd_DataFrame)
+                and not (pred_leaf and pred_contrib)
+                and len(data.shape) == 2
+                and 1 <= data.shape[0] <= _MAX_INT32
+                and data.shape[1] >= 1
             ):
-                if validate_features:
-                    _validate_dataframe_feature_names(self._handle, data)
-                col_table = _columns_from_pandas(
-                    data=data,
-                    feature_name=[],
-                    categorical_feature=[],
-                    pandas_categorical=self.pandas_categorical,
-                )[0]
-                return self._cpu_predict_columns_fast(
-                    table=col_table,
-                    start_iteration=start_iteration,
-                    num_iteration=num_iteration,
-                    predict_type=predict_type,
-                    kwargs=kwargs,
-                )
+                single_dt = _single_numeric_block_dtype(data)
+                if (
+                    single_dt is not None
+                    and (single_dt == _NP_FLOAT64 or single_dt == _NP_FLOAT32)
+                    and _FLC_PREDICT_MAT_FAST is not None
+                ):
+                    if validate_features:
+                        _validate_dataframe_feature_names(self._handle, data)
+                    if self.pandas_categorical is not None and len(self.pandas_categorical) != 0:
+                        raise ValueError("train and valid dataset categorical_feature do not match.")
+                    mat = data.to_numpy(dtype=single_dt, copy=False)
+                    return self._cpu_predict_np2d_fast(
+                        mat,
+                        mat.dtype,
+                        mat.shape[0],
+                        mat.shape[1],
+                        start_iteration,
+                        num_iteration,
+                        predict_type,
+                        kwargs,
+                    )
+                if (
+                    _FLC_PREDICT_COLUMNS_FAST is not None
+                    and (single_dt is None or single_dt.type not in _SINGLE_BLOCK_ZERO_COPY_DTYPES)
+                    and not (kwargs and kwargs.get("missing_sentinel") not in (None, ""))
+                ):
+                    if validate_features:
+                        _validate_dataframe_feature_names(self._handle, data)
+                    col_table = _columns_from_pandas(
+                        data=data,
+                        feature_name=[],
+                        categorical_feature=[],
+                        pandas_categorical=self.pandas_categorical,
+                    )[0]
+                    return self._cpu_predict_columns_fast(
+                        table=col_table,
+                        start_iteration=start_iteration,
+                        num_iteration=num_iteration,
+                        predict_type=predict_type,
+                        kwargs=kwargs,
+                    )
         predictor = _InnerPredictor.from_booster(
             booster=self,
             pred_parameter=kwargs,
