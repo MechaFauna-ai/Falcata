@@ -30,6 +30,83 @@ struct WarpFindCandidate {
   int64_t slgh, srgh;
 };
 
+// Shared helpers used by both WarpFindBest and WarpFindWidePruneCoalesced so bin loading,
+// 16/32-bit packed unpacking, bin-0 synthesis, and FP32 gain-bound math stay single-sourced.
+template <bool B16, typename ACC_T>
+__device__ __forceinline__ int64_t WarpUnpackPacked(const ACC_T acc) {
+  if constexpr (B16) {
+    return (static_cast<int64_t>(static_cast<int16_t>(acc >> 16)) << 32) |
+           static_cast<int64_t>(acc & 0x0000ffff);
+  }
+  return static_cast<int64_t>(acc);
+}
+
+template <bool B16, typename ACC_T>
+__device__ __forceinline__ std::make_unsigned_t<ACC_T> WarpLoadBin(
+    const ACC_T* hist, const ACC_T* sub_same, const int64_t* parent64,
+    const int32_t* smaller32, const int sub_mode, const uint32_t idx) {
+  using UT = std::make_unsigned_t<ACC_T>;
+  if (sub_mode == 0) {
+    return static_cast<UT>(hist[idx]);
+  }
+  if (sub_mode == 1) {
+    return static_cast<UT>(hist[idx]) - static_cast<UT>(sub_same[idx]);
+  }
+  const int64_t p = parent64[idx];
+  const int32_t s32 = smaller32[idx];
+  const int64_t s64 = static_cast<int64_t>(
+      (static_cast<uint64_t>(static_cast<int64_t>(static_cast<int16_t>(s32 >> 16))) << 32) |
+      static_cast<uint64_t>(s32 & 0x0000ffff));
+  const int64_t diff = p - s64;
+  if constexpr (B16) {
+    return static_cast<UT>(
+        (static_cast<uint32_t>(static_cast<uint16_t>(diff >> 32)) << 16) |
+        static_cast<uint32_t>(static_cast<uint16_t>(diff)));
+  }
+  return static_cast<UT>(diff);
+}
+
+template <bool B16, typename ACC_T>
+__device__ __forceinline__ std::make_unsigned_t<ACC_T> WarpSynthBin0(
+    const std::make_unsigned_t<ACC_T> total, const int64_t sum_gradients_hessians) {
+  using UT = std::make_unsigned_t<ACC_T>;
+  const int64_t non_default_packed = WarpUnpackPacked<B16, ACC_T>(static_cast<ACC_T>(total));
+  const int64_t default_bin_packed = sum_gradients_hessians - non_default_packed;
+  const ACC_T bin0 = B16 ?
+    static_cast<ACC_T>(static_cast<int32_t>(
+      (static_cast<uint32_t>(static_cast<int32_t>(default_bin_packed >> 32)) << 16) |
+      (static_cast<uint32_t>(default_bin_packed) & 0x0000ffffu))) :
+    static_cast<ACC_T>(default_bin_packed);
+  return static_cast<UT>(bin0);
+}
+
+__device__ __forceinline__ float WarpLeafGainF32(
+    const float g, const float d, const bool has_cap, const float m_f, const float gs_f, bool* ok) {
+  if (has_cap) {
+    const float ag = fabsf(g);
+    if (ag < 0x1p-40f || ag > 0x1p40f || d < 0x1p-40f || d > 0x1p40f) {
+      *ok = false;
+      return 0.0f;
+    }
+    const float md = __fmul_rn(m_f, d);
+    if (ag > md) {
+      return __fsub_rn(__fmul_rn(2.0f, __fmul_rn(m_f, ag)), __fmul_rn(m_f, md));
+    }
+    return __fdiv_rn(__fmul_rn(g, g), d);
+  }
+  // With gs_f >= FLT_MIN, a nonzero int32 * gs_f cannot round to 0.0f, so g == 0.0f implies the exact
+  // integer gradient sum (and thus FP64 leaf gain) is 0.0.
+  if (g == 0.0f && gs_f >= FLT_MIN) {
+    return 0.0f;
+  }
+  const float g2 = g * g;
+  if (g2 < FLT_MIN) {
+    *ok = false;
+    return 0.0f;
+  }
+  return g2 / d;
+}
+
 // One group of G lanes scans one (task, leaf), PPL positions per lane, in two tiers chosen per task by its scan width
 // (positions 0 .. num_bin - mfb_offset + shift - 1; the level launch sorts the tasks into them):
 //  - few-position tier (G = 4, PPL = 2): a task of at most 8 positions, eight per warp. Lane l's slot i holds
@@ -117,24 +194,7 @@ __device__ __forceinline__ void WarpFindBest(
     smaller32 = reinterpret_cast<const int32_t*>(smaller_hist_base) + task->hist_offset;
   }
   auto load_bin = [&](const uint32_t idx) -> UT {
-    if (sub_mode == 0) {
-      return static_cast<UT>(hist[idx]);
-    }
-    if (sub_mode == 1) {
-      return static_cast<UT>(hist[idx]) - static_cast<UT>(sub_same[idx]);
-    }
-    const int64_t p = parent64[idx];
-    const int32_t s32 = smaller32[idx];
-    const int64_t s64 = static_cast<int64_t>(
-        (static_cast<uint64_t>(static_cast<int64_t>(static_cast<int16_t>(s32 >> 16))) << 32) |
-        static_cast<uint64_t>(s32 & 0x0000ffff));
-    const int64_t diff = p - s64;
-    if constexpr (B16) {
-      return static_cast<UT>(
-          (static_cast<uint32_t>(static_cast<uint16_t>(diff >> 32)) << 16) |
-          static_cast<uint32_t>(static_cast<uint16_t>(diff)));
-    }
-    return static_cast<UT>(diff);
+    return WarpLoadBin<B16, ACC_T>(hist, sub_same, parent64, smaller32, sub_mode, idx);
   };
 
   UT v[PPL];
@@ -204,26 +264,12 @@ __device__ __forceinline__ void WarpFindBest(
   if (shift != 0) {
     // bin 0 = leaf total - sum of the stored bins, through the block kernel's packed conversions; it sits at
     // position 0, so it adds to every prefix
-    const ACC_T sum_non_default = static_cast<ACC_T>(total);
-    const int64_t non_default_packed = B16 ?
-      ((static_cast<int64_t>(static_cast<int16_t>(sum_non_default >> 16)) << 32) |
-       static_cast<int64_t>(sum_non_default & 0x0000ffff)) :
-      static_cast<int64_t>(sum_non_default);
-    const int64_t default_bin_packed = sum_gradients_hessians - non_default_packed;
-    const ACC_T bin0 = B16 ?
-      static_cast<ACC_T>(static_cast<int32_t>(
-        (static_cast<uint32_t>(static_cast<int32_t>(default_bin_packed >> 32)) << 16) |
-        (static_cast<uint32_t>(default_bin_packed) & 0x0000ffffu))) :
-      static_cast<ACC_T>(default_bin_packed);
-    excl += static_cast<UT>(bin0);
+    excl += WarpSynthBin0<B16, ACC_T>(total, sum_gradients_hessians);
   }
 
   // the block kernel's unpack and validity gates for one threshold
   auto prep = [&](UT accu, WarpFindCandidate<GAIN_T>& o) -> bool {
-    const ACC_T acc = static_cast<ACC_T>(accu);
-    const int64_t packed = B16 ?
-      ((static_cast<int64_t>(static_cast<int16_t>(acc >> 16)) << 32) | static_cast<int64_t>(acc & 0x0000ffff)) :
-      static_cast<int64_t>(acc);
+    const int64_t packed = WarpUnpackPacked<B16, ACC_T>(static_cast<ACC_T>(accu));
     const int64_t other = sum_gradients_hessians - packed;
     const GAIN_T p_g = static_cast<GAIN_T>(static_cast<int32_t>((packed & 0xffffffff00000000) >> 32)) * grad_scale;
     const GAIN_T p_h = static_cast<GAIN_T>(static_cast<int32_t>(packed & 0x00000000ffffffff)) * hess_scale;
@@ -443,27 +489,7 @@ __device__ __forceinline__ void WarpFindBest(
   const bool prune = lambda_l2 >= 0.0 && (!has_cap || (m_f >= 0x1p-40f && m_f <= 0x1p40f));
   const float gs_f_check = static_cast<float>(grad_scale);
   auto warp_leaf_gain_f32 = [has_cap, m_f, gs_f_check](const float g, const float d, bool* ok) -> float {
-    if (has_cap) {
-      const float ag = fabsf(g);
-      if (ag < 0x1p-40f || ag > 0x1p40f || d < 0x1p-40f || d > 0x1p40f) {
-        *ok = false;
-        return 0.0f;
-      }
-      const float md = __fmul_rn(m_f, d);
-      if (ag > md) {
-        return __fsub_rn(__fmul_rn(2.0f, __fmul_rn(m_f, ag)), __fmul_rn(m_f, md));
-      }
-      return __fdiv_rn(__fmul_rn(g, g), d);
-    }
-    if (g == 0.0f && gs_f_check >= FLT_MIN) {
-      return 0.0f;
-    }
-    const float g2 = g * g;
-    if (g2 < FLT_MIN) {
-      *ok = false;
-      return 0.0f;
-    }
-    return g2 / d;
+    return WarpLeafGainF32(g, d, has_cap, m_f, gs_f_check, ok);
   };
   // For uncapped g^2/(h+l2e), all sums are non-negative with zero cancellation; worst-case fp32
   // relative error is < 6e-7, so 1e-5f keeps >15x safety margin while cutting false survivors 20x.
@@ -926,34 +952,14 @@ __device__ __forceinline__ int WarpFindWidePruneCoalesced(
     parent64 = reinterpret_cast<const int64_t*>(parent_hist_base) + task->hist_offset;
     smaller32 = reinterpret_cast<const int32_t*>(smaller_hist_base) + task->hist_offset;
   }
-  auto load_bin = [&](const uint32_t idx) -> UT {
-    if (sub_mode == 0) {
-      return static_cast<UT>(hist[idx]);
-    }
-    if (sub_mode == 1) {
-      return static_cast<UT>(hist[idx]) - static_cast<UT>(sub_same[idx]);
-    }
-    const int64_t p = parent64[idx];
-    const int32_t s32 = smaller32[idx];
-    const int64_t s64 = static_cast<int64_t>(
-        (static_cast<uint64_t>(static_cast<int64_t>(static_cast<int16_t>(s32 >> 16))) << 32) |
-        static_cast<uint64_t>(s32 & 0x0000ffff));
-    const int64_t diff = p - s64;
-    if constexpr (B16) {
-      return static_cast<UT>(
-          (static_cast<uint32_t>(static_cast<uint16_t>(diff >> 32)) << 16) |
-          static_cast<uint32_t>(static_cast<uint16_t>(diff)));
-    }
-    return static_cast<UT>(diff);
-  };
-
   UT v[PPL];
 #pragma unroll
   for (int i = 0; i < PPL; ++i) {
     const uint32_t t = base + static_cast<uint32_t>(i);
     UT x = 0;
     if (t != skip_t && t >= load_lo && t < load_hi) {
-      x = load_bin(reverse ? (fnb - 1u - t) : (t - shift));
+      x = WarpLoadBin<B16, ACC_T>(hist, sub_same, parent64, smaller32, sub_mode,
+                                  reverse ? (fnb - 1u - t) : (t - shift));
     }
     v[i] = x;
   }
@@ -972,18 +978,7 @@ __device__ __forceinline__ int WarpFindWidePruneCoalesced(
   UT excl = incl - run;
   if (shift != 0) {
     const UT total = __shfl_sync(mask, incl, 31);
-    const ACC_T sum_non_default = static_cast<ACC_T>(total);
-    const int64_t non_default_packed = B16 ?
-      ((static_cast<int64_t>(static_cast<int16_t>(sum_non_default >> 16)) << 32) |
-       static_cast<int64_t>(sum_non_default & 0x0000ffff)) :
-      static_cast<int64_t>(sum_non_default);
-    const int64_t default_bin_packed = sum_gradients_hessians - non_default_packed;
-    const ACC_T bin0 = B16 ?
-      static_cast<ACC_T>(static_cast<int32_t>(
-        (static_cast<uint32_t>(static_cast<int32_t>(default_bin_packed >> 32)) << 16) |
-        (static_cast<uint32_t>(default_bin_packed) & 0x0000ffffu))) :
-      static_cast<ACC_T>(default_bin_packed);
-    excl += static_cast<UT>(bin0);
+    excl += WarpSynthBin0<B16, ACC_T>(total, sum_gradients_hessians);
   }
 
   const bool has_cap = max_delta_step > 0.0;
@@ -998,30 +993,6 @@ __device__ __forceinline__ int WarpFindWidePruneCoalesced(
   const float mg = static_cast<float>(min_gain_shift);
   const float kRel = has_cap ? 2.0e-4f : 1.0e-5f;
   constexpr float kAbs = 1.0e-30f;
-
-  auto warp_leaf_gain_f32 = [has_cap, m_f, gs_f](const float g, const float d, bool* ok) -> float {
-    if (has_cap) {
-      const float ag = fabsf(g);
-      if (ag < 0x1p-40f || ag > 0x1p40f || d < 0x1p-40f || d > 0x1p40f) {
-        *ok = false;
-        return 0.0f;
-      }
-      const float md = __fmul_rn(m_f, d);
-      if (ag > md) {
-        return __fsub_rn(__fmul_rn(2.0f, __fmul_rn(m_f, ag)), __fmul_rn(m_f, md));
-      }
-      return __fdiv_rn(__fmul_rn(g, g), d);
-    }
-    if (g == 0.0f && gs_f >= FLT_MIN) {
-      return 0.0f;
-    }
-    const float g2 = g * g;
-    if (g2 < FLT_MIN) {
-      *ok = false;
-      return 0.0f;
-    }
-    return g2 / d;
-  };
 
   float up[PPL];
   uint32_t vmask = 0;
@@ -1044,7 +1015,9 @@ __device__ __forceinline__ int WarpFindWidePruneCoalesced(
                           cf_f >= FLT_MIN && cf_f <= FLT_MAX;
   const float scr_lo = md_f * (1.0f - 1.0e-5f);
   const float scr_hi = (static_cast<float>(num_data - min_data_in_leaf) + 0.5f) * (1.0f + 1.0e-5f);
-  constexpr float kGateRel = 1.9073486328125e-6f;  // 2^-19 (covers FP32 cf_f rounding with >10x margin)
+  // With cf_f computed in FP32 (up to ~7u ~= 4.2e-7 relative error on xc = h_f * cf_f),
+  // 2^-19 (~1.9e-6) keeps a ~4.5x safety margin over worst-case FP32 rounding.
+  constexpr float kGateRel = 1.9073486328125e-6f;  // 2^-19
   constexpr float kGateAbs = 0.00390625f;           // 2^-8
   const int64_t k64 = static_cast<int64_t>(num_data) - static_cast<int64_t>(min_data_in_leaf);
   if (k64 < min_data_in_leaf) {
@@ -1059,10 +1032,7 @@ __device__ __forceinline__ int WarpFindWidePruneCoalesced(
 #pragma unroll
   for (int i = 0; i < PPL; ++i) {
     if ((vmask >> i) & 1u) {
-      const ACC_T acc = static_cast<ACC_T>(v[i] + excl);
-      const int64_t packed = B16 ?
-        ((static_cast<int64_t>(static_cast<int16_t>(acc >> 16)) << 32) | static_cast<int64_t>(acc & 0x0000ffff)) :
-        static_cast<int64_t>(acc);
+      const int64_t packed = WarpUnpackPacked<B16, ACC_T>(static_cast<ACC_T>(v[i] + excl));
       const int64_t other = sum_gradients_hessians - packed;
       const int64_t left = reverse ? other : packed;
       const int64_t right = reverse ? packed : other;
@@ -1076,8 +1046,8 @@ __device__ __forceinline__ int WarpFindWidePruneCoalesced(
         continue;
       }
       bool ok_l = true, ok_r = true;
-      const float al = warp_leaf_gain_f32(gl, hl + l2e, &ok_l);
-      const float ar = warp_leaf_gain_f32(gr, hr + l2e, &ok_r);
+      const float al = WarpLeafGainF32(gl, hl + l2e, has_cap, m_f, gs_f, &ok_l);
+      const float ar = WarpLeafGainF32(gr, hr + l2e, has_cap, m_f, gs_f, &ok_r);
       if (!ok_l || !ok_r) continue;
       const float a = al + ar;
       up[i] = a * (1.0f + kRel) + kAbs;
@@ -1123,11 +1093,7 @@ __device__ __forceinline__ int WarpFindWidePruneCoalesced(
   while (rem != 0u) {
     const int i = __ffs(rem) - 1;
     rem &= rem - 1u;
-    const ACC_T acc = static_cast<ACC_T>(value_at(i) + excl);
-    const int64_t packed = B16 ?
-      ((static_cast<int64_t>(static_cast<int16_t>(acc >> 16)) << 32) | static_cast<int64_t>(acc & 0x0000ffff)) :
-      static_cast<int64_t>(acc);
-    s_val_warp[w] = packed;
+    s_val_warp[w] = WarpUnpackPacked<B16, ACC_T>(static_cast<ACC_T>(value_at(i) + excl));
     s_pos_warp[w] = static_cast<uint8_t>(base + static_cast<uint32_t>(i));
     ++w;
   }
@@ -1189,13 +1155,12 @@ __global__ void __launch_bounds__(128) FindBestSplitsDiscretizedForLevelWarpKern
   constexpr int kCompactBytesPerWarp = 256 * 8 + 256;
   struct CoalesceSmem {
     int64_t val[4][256];
-    uint64_t bits[4][256];
     uint8_t pos[4][256];
     WarpCoalesceMeta meta[4];
+    uint64_t red_bits[4][4];
+    uint32_t red_t[4][4];
+    uint8_t red_li[4][4];
     int cnt[4];
-    int64_t win_val[4];
-    uint64_t win_bits[4];
-    uint32_t win_t[4];
   };
   union SharedWarpBuf {
     unsigned char compact[kUseCompactSmem ? (128 / 32) * kCompactBytesPerWarp : 16];
@@ -1382,10 +1347,14 @@ __global__ void __launch_bounds__(128) FindBestSplitsDiscretizedForLevelWarpKern
           }
         }
       }
-      if (lane == 0) {
+      if (lane == 0u) {
         if (!is_active_wide) sm.meta[w].active = 0u;
         sm.cnt[w] = my_cnt;
-        sm.win_t[w] = kNoThreshold;
+      }
+      if (lane < 4u) {
+        sm.red_t[w][lane] = kNoThreshold;
+        sm.red_bits[w][lane] = 0ull;
+        sm.red_li[w][lane] = 0u;
       }
       __syncthreads();
       const int c0 = sm.cnt[0];
@@ -1412,119 +1381,123 @@ __global__ void __launch_bounds__(128) FindBestSplitsDiscretizedForLevelWarpKern
       } else {
         __syncthreads();
       }
-      // Single shared FP64 survivor evaluation loop (zero code duplication, zero stack spill).
-      for (int idx = static_cast<int>(threadIdx.x); idx < total_blk; idx += 128) {
-        const int ow = (idx >= off2) ? ((idx >= off3) ? 3 : 2) : ((idx >= off1) ? 1 : 0);
-        const int li = idx - (ow == 0 ? 0 : ow == 1 ? off1 : ow == 2 ? off2 : off3);
-        const WarpCoalesceMeta& m = sm.meta[ow];
-        const int64_t packed = sm.val[ow][li];
-        const int64_t other = m.sum_gradients_hessians - packed;
-        const double p_g = static_cast<double>(static_cast<int32_t>((packed & 0xffffffff00000000) >> 32)) * gscale_d;
-        const double p_h = static_cast<double>(static_cast<int32_t>(packed & 0x00000000ffffffff)) * hscale_d;
-        const data_size_t p_c = static_cast<data_size_t>(CUDARoundInt(p_h * m.cnt_factor));
-        const double o_g = static_cast<double>(static_cast<int32_t>((other & 0xffffffff00000000) >> 32)) * gscale_d;
-        const double o_h = static_cast<double>(static_cast<int32_t>(other & 0x00000000ffffffff)) * hscale_d;
-        const data_size_t o_c = m.num_data - p_c;
-        const bool rev = m.reverse != 0u;
-        const double sl_g = rev ? o_g : p_g;
-        const double sl_h = rev ? o_h : p_h;
-        const data_size_t lc = rev ? o_c : p_c;
-        const double sr_g = rev ? p_g : o_g;
-        const double sr_h = rev ? p_h : o_h;
-        const data_size_t rc = rev ? p_c : o_c;
+      // Single shared FP64 survivor evaluation + inline pure-integer warp reduction (zero 8 KB bits buffer,
+      // zero CTA barriers inside the chunk loop, zero stack spill).
+      const int n_chunks = warp0_only ? 1 : ((total_blk + 127) >> 7);
+      for (int chunk = 0; chunk < n_chunks; ++chunk) {
+        const int idx = (chunk << 7) + static_cast<int>(threadIdx.x);
+        int ow = -1;
+        uint8_t li = 0u;
         uint64_t gbits = 0ull;
-        if (sl_h >= min_sum_hessian_in_leaf && lc >= min_data_in_leaf &&
-            sr_h >= min_sum_hessian_in_leaf && rc >= min_data_in_leaf) {
-          const double current_gain = CUDALeafSplits::GetSplitGains<false, false, double>(
-              sl_g, sl_h + kEpsilon, sr_g, sr_h + kEpsilon, 0.0,
-              lambda_l2_d, 0.0, max_delta_d, lc, rc, m.parent_output);
-          if (current_gain > m.min_gain_shift) {
-            gbits = static_cast<uint64_t>(__double_as_longlong(current_gain - m.min_gain_shift));
-          }
-        }
-        sm.bits[ow][li] = gbits;
-      }
-      // Phase 3: pure-integer winner reduction (ZERO FP64 instructions).
-      if (warp0_only) {
-        __syncwarp(0xffffffffu);
-        if (lane < 4u && sm.cnt[lane] > 0) {
-          const int cnt_w = sm.cnt[lane];
-          uint64_t best_bits = 0ull;
-          uint32_t best_t = kNoThreshold;
-          int64_t best_val = 0;
-          for (int li = 0; li < cnt_w; ++li) {
-            const uint64_t cb = sm.bits[lane][li];
-            if (cb != 0ull) {
-              const uint32_t ct = static_cast<uint32_t>(sm.pos[lane][li]);
-              if (best_t == kNoThreshold ||
-                  ((cb != kInfBits && best_bits != kInfBits) &&
-                   (cb > best_bits || (cb == best_bits && ct < best_t)))) {
-                best_bits = cb;
-                best_t = ct;
-                best_val = sm.val[lane][li];
-              }
+        uint32_t gt = kNoThreshold;
+        if (idx < total_blk) {
+          ow = (idx >= off2) ? ((idx >= off3) ? 3 : 2) : ((idx >= off1) ? 1 : 0);
+          li = static_cast<uint8_t>(idx - (ow == 0 ? 0 : ow == 1 ? off1 : ow == 2 ? off2 : off3));
+          const WarpCoalesceMeta& m = sm.meta[ow];
+          const int64_t packed = sm.val[ow][li];
+          const int64_t other = m.sum_gradients_hessians - packed;
+          const double p_g = static_cast<double>(static_cast<int32_t>((packed & 0xffffffff00000000) >> 32)) * gscale_d;
+          const double p_h = static_cast<double>(static_cast<int32_t>(packed & 0x00000000ffffffff)) * hscale_d;
+          const data_size_t p_c = static_cast<data_size_t>(CUDARoundInt(p_h * m.cnt_factor));
+          const double o_g = static_cast<double>(static_cast<int32_t>((other & 0xffffffff00000000) >> 32)) * gscale_d;
+          const double o_h = static_cast<double>(static_cast<int32_t>(other & 0x00000000ffffffff)) * hscale_d;
+          const data_size_t o_c = m.num_data - p_c;
+          const bool rev = m.reverse != 0u;
+          const double sl_g = rev ? o_g : p_g;
+          const double sl_h = rev ? o_h : p_h;
+          const data_size_t lc = rev ? o_c : p_c;
+          const double sr_g = rev ? p_g : o_g;
+          const double sr_h = rev ? p_h : o_h;
+          const data_size_t rc = rev ? p_c : o_c;
+          if (sl_h >= min_sum_hessian_in_leaf && lc >= min_data_in_leaf &&
+              sr_h >= min_sum_hessian_in_leaf && rc >= min_data_in_leaf) {
+            const double current_gain = CUDALeafSplits::GetSplitGains<false, false, double>(
+                sl_g, sl_h + kEpsilon, sr_g, sr_h + kEpsilon, 0.0,
+                lambda_l2_d, 0.0, max_delta_d, lc, rc, m.parent_output);
+            if (current_gain > m.min_gain_shift) {
+              gbits = static_cast<uint64_t>(__double_as_longlong(current_gain - m.min_gain_shift));
+              gt = static_cast<uint32_t>(sm.pos[ow][li]);
             }
           }
-          sm.win_t[lane] = best_t;
-          sm.win_bits[lane] = best_bits;
-          sm.win_val[lane] = best_val;
-          if (best_t == kNoThreshold) {
+        }
+#pragma unroll
+        for (int tw = 0; tw < 4; ++tw) {
+          const unsigned int active_m = __ballot_sync(0xffffffffu, ow == tw && gt != kNoThreshold);
+          if (active_m == 0u) continue;
+          uint32_t bt = (ow == tw) ? gt : kNoThreshold;
+          uint64_t bb = (ow == tw) ? gbits : 0ull;
+          uint32_t bli = (ow == tw) ? static_cast<uint32_t>(li) : 0u;
+#pragma unroll
+          for (uint32_t off = 16; off > 0; off >>= 1) {
+            const uint32_t other_t = __shfl_xor_sync(0xffffffffu, bt, off);
+            const uint64_t other_b = __shfl_xor_sync(0xffffffffu, bb, off);
+            const uint32_t other_li = __shfl_xor_sync(0xffffffffu, bli, off);
+            if (other_t != kNoThreshold &&
+                (bt == kNoThreshold ||
+                 ((other_b != kInfBits && bb != kInfBits) &&
+                  (other_b > bb || (other_b == bb && other_t < bt))))) {
+              bt = other_t;
+              bb = other_b;
+              bli = other_li;
+            }
+          }
+          if (lane == 0u) {
+            const uint32_t cur_t = sm.red_t[w][tw];
+            const uint64_t cur_b = sm.red_bits[w][tw];
+            if (cur_t == kNoThreshold ||
+                ((bb != kInfBits && cur_b != kInfBits) &&
+                 (bb > cur_b || (bb == cur_b && bt < cur_t)))) {
+              sm.red_t[w][tw] = bt;
+              sm.red_bits[w][tw] = bb;
+              sm.red_li[w][tw] = static_cast<uint8_t>(bli);
+            }
+          }
+        }
+      }
+      // Phase 3: merge the 4 per-warp partial winners (only needed when !warp0_only) and mark empty winners invalid.
+      if (!warp0_only) {
+        __syncthreads();
+        if (w != 0u) return;
+        if (lane < 4u && sm.cnt[lane] > 0) {
+          uint32_t bt = sm.red_t[0][lane];
+          uint64_t bb = sm.red_bits[0][lane];
+          uint8_t bli = sm.red_li[0][lane];
+#pragma unroll
+          for (int rw = 1; rw < 4; ++rw) {
+            const uint32_t other_t = sm.red_t[rw][lane];
+            const uint64_t other_b = sm.red_bits[rw][lane];
+            const uint8_t other_li = sm.red_li[rw][lane];
+            if (other_t != kNoThreshold &&
+                (bt == kNoThreshold ||
+                 ((other_b != kInfBits && bb != kInfBits) &&
+                  (other_b > bb || (other_b == bb && other_t < bt))))) {
+              bt = other_t;
+              bb = other_b;
+              bli = other_li;
+            }
+          }
+          sm.red_t[0][lane] = bt;
+          sm.red_bits[0][lane] = bb;
+          sm.red_li[0][lane] = bli;
+          if (bt == kNoThreshold) {
             sm.meta[lane].out->is_valid = false;
           }
         }
         __syncwarp(0xffffffffu);
       } else {
-        __syncthreads();
-        if (my_cnt > 0) {
-          uint64_t best_bits = 0ull;
-          uint32_t best_t = kNoThreshold;
-          int64_t best_val = 0;
-          for (int li = static_cast<int>(lane); li < my_cnt; li += 32) {
-            const uint64_t cb = sm.bits[w][li];
-            if (cb != 0ull) {
-              const uint32_t ct = static_cast<uint32_t>(sm.pos[w][li]);
-              if (best_t == kNoThreshold ||
-                  ((cb != kInfBits && best_bits != kInfBits) &&
-                   (cb > best_bits || (cb == best_bits && ct < best_t)))) {
-                best_bits = cb;
-                best_t = ct;
-                best_val = sm.val[w][li];
-              }
-            }
-          }
-#pragma unroll
-          for (uint32_t off = 16; off > 0; off >>= 1) {
-            const uint32_t other_t = __shfl_xor_sync(0xffffffffu, best_t, off);
-            const uint64_t other_b = __shfl_xor_sync(0xffffffffu, best_bits, off);
-            const int64_t other_v = __shfl_xor_sync(0xffffffffu, best_val, off);
-            if (other_t != kNoThreshold &&
-                (best_t == kNoThreshold ||
-                 ((other_b != kInfBits && best_bits != kInfBits) &&
-                  (other_b > best_bits || (other_b == best_bits && other_t < best_t))))) {
-              best_bits = other_b;
-              best_t = other_t;
-              best_val = other_v;
-            }
-          }
-          if (lane == 0) {
-            sm.win_t[w] = best_t;
-            sm.win_bits[w] = best_bits;
-            sm.win_val[w] = best_val;
-            if (best_t == kNoThreshold) {
-              sm.meta[w].out->is_valid = false;
-            }
-          }
+        __syncwarp(0xffffffffu);
+        if (lane < 4u && sm.cnt[lane] > 0 && sm.red_t[0][lane] == kNoThreshold) {
+          sm.meta[lane].out->is_valid = false;
         }
-        __syncthreads();
       }
       // Phase 4: block-coalesced FP64 epilogue (ONLY Warp 0 lanes 0..7 = 4 tasks x 2 children).
       if (threadIdx.x < 8u) {
         const unsigned int ow = threadIdx.x >> 1;
         const bool is_right = (threadIdx.x & 1u) != 0u;
-        const uint32_t bt = sm.win_t[ow];
+        const uint32_t bt = sm.red_t[0][ow];
         if (sm.meta[ow].active && bt != kNoThreshold) {
           const WarpCoalesceMeta& m = sm.meta[ow];
-          const int64_t packed = sm.win_val[ow];
+          const int64_t packed = sm.val[ow][sm.red_li[0][ow]];
           const int64_t other = m.sum_gradients_hessians - packed;
           const double p_g = static_cast<double>(static_cast<int32_t>((packed & 0xffffffff00000000) >> 32)) * gscale_d;
           const double p_h = static_cast<double>(static_cast<int32_t>(packed & 0x00000000ffffffff)) * hscale_d;
@@ -1549,7 +1522,7 @@ __global__ void __launch_bounds__(128) FindBestSplitsDiscretizedForLevelWarpKern
           CUDASplitInfo* out = m.out;
           if (!is_right) {
             const SplitFindTask* task = m.task;
-            const double best_gain = __longlong_as_double(static_cast<long long>(sm.win_bits[ow]));  // NOLINT(runtime/int)
+            const double best_gain = __longlong_as_double(static_cast<long long>(sm.red_bits[0][ow]));  // NOLINT(runtime/int)
             out->is_valid = true;
             out->threshold = rev ? static_cast<uint32_t>(task->num_bin - 2 - bt) :
                                    static_cast<uint32_t>(bt + task->mfb_offset - m.shift);
