@@ -263,79 +263,60 @@ def test_narrow_only_trees_take_the_narrow_launch_cuda():
     assert set(kernels) == {"warp (tier: few-position)", "warp (tier: few-position + wide)"}, kernels
 
 
+def _train_raw(x: np.ndarray, y: np.ndarray, quant_mode: str, plan: str, seed: int, extra: dict | None = None) -> str:
+    dtrain = flc.Dataset(x, label=y, params={"max_bin": 255, "device_type": "cuda"}).construct()
+    params = {
+        "device_type": "cuda",
+        "objective": "regression",
+        "quant_mode": quant_mode,
+        "num_leaves": 31,
+        "max_depth": 6,
+        "min_data_in_leaf": 20,
+        "learning_rate": 0.1,
+        "seed": seed,
+        "verbose": -1,
+        "cuda_plan": plan,
+        **(extra or {}),
+    }
+    model = flc.train(params, dtrain, num_boost_round=6).model_to_string()
+    return re.sub(r"^\[cuda_plan: .*\]$", "", model, flags=re.M)
+
+
 @_REQUIRES_CUDA
 @pytest.mark.parametrize("quant_mode", ["fixedpoint", "stochastic"])
 def test_warp_find_coalesced_many_survivors_bit_identical_cuda(quant_mode):
-    """Many near-tied wide candidates force total_blk > 32 (>128 across 4 warps) and match block bit-for-bit."""
-    rng = np.random.default_rng(123)
+    """Constant gradients with lambda_l2=0 produce ~190 tied candidates per wide feature (total_blk >> 128)."""
     n_rows = 4096
     n_cols = 8
-    # 200 distinct uniform values per feature -> wide tier (G=32, PPL=8); near-constant target causes
-    # almost every threshold to tie within kRel = 1e-5, driving total_blk well past 32 (and past 128).
+    # 200 uniform bins per feature -> wide tier (G=32, PPL=8); with boost_from_average=False, lambda_l2=0,
+    # and constant y=1.0, every valid split has identical gain g_l^2/h_l + g_r^2/h_r = N (within kEpsilon),
+    # so nearly all thresholds survive FP32 pruning (total_blk > 700 across 4 warps -> multiple 128-wide chunks).
     x = np.column_stack([np.tile(np.arange(200, dtype=np.float32), n_rows // 200 + 1)[:n_rows] for _ in range(n_cols)])
-    for c in range(n_cols):
-        rng.shuffle(x[:, c])
-    y = np.full(n_rows, 0.5, dtype=np.float32)
-    y[:64] = 0.5 + 1e-4
-    y[64:128] = 0.5 - 1e-4
-
-    def _run(plan: str) -> str:
-        dtrain = flc.Dataset(x, label=y, params={"max_bin": 255, "device_type": "cuda"}).construct()
-        params = {
-            "device_type": "cuda",
-            "objective": "regression",
-            "quant_mode": quant_mode,
-            "num_leaves": 31,
-            "max_depth": 6,
-            "min_data_in_leaf": 20,
-            "learning_rate": 0.1,
-            "seed": 7,
-            "verbose": -1,
-            "cuda_plan": plan,
-        }
-        model = flc.train(params, dtrain, num_boost_round=6).model_to_string()
-        return re.sub(r"^\[cuda_plan: .*\]$", "", model, flags=re.M)
-
-    coalesced = _run("auto,find_split_small:off")
-    no_prune = _run("auto,find_split_small:off,find_prune_fp32:off")
-    block = _run("auto,warp_find:off")
+    y = np.ones(n_rows, dtype=np.float32)
+    extra = {"boost_from_average": False, "lambda_l2": 0.0}
+    coalesced = _train_raw(x, y, quant_mode, "auto,find_split_small:off", seed=7, extra=extra)
+    no_prune = _train_raw(x, y, quant_mode, "auto,find_split_small:off,find_prune_fp32:off", seed=7, extra=extra)
+    block = _train_raw(x, y, quant_mode, "auto,warp_find:off", seed=7, extra=extra)
     assert coalesced == no_prune == block
 
 
 @_REQUIRES_CUDA
 @pytest.mark.parametrize("quant_mode", ["fixedpoint", "stochastic"])
 def test_warp_find_zero_gradient_side_bit_identical_cuda(quant_mode):
-    """Wide features with exact zero-gradient prefix/suffix sides exercise the g==0 shortcut bit-identically."""
+    """Wide features with exact zero-gradient prefix sums (boost_from_average=False) match block bit-for-bit."""
     n_rows = 4096
     n_cols = 8
     bins = np.repeat(np.arange(128, dtype=np.float32), n_rows // 128)
     x = np.column_stack([bins for _ in range(n_cols)])
-    # Lower 64 bins have exact +1 / -1 balanced residuals (sum g == 0.0 on every prefix in the lower half);
-    # upper 64 bins carry a clear signal so valid splits exist and zero-gradient bins are pruned/evaluated.
+    # With boost_from_average=False, initial predictions are 0 so lower-half bins have exact +/-1 gradients
+    # whose prefix sums are identically 0.0; upper-half bins carry a clear split signal.
     y = np.zeros(n_rows, dtype=np.float32)
     half = n_rows // 2
     y[:half:2] = 1.0
     y[1:half:2] = -1.0
     y[half:] = np.where(bins[half:] >= 96, 2.0, -0.5)
-
-    def _run(plan: str) -> str:
-        dtrain = flc.Dataset(x, label=y, params={"max_bin": 255, "device_type": "cuda"}).construct()
-        params = {
-            "device_type": "cuda",
-            "objective": "regression",
-            "quant_mode": quant_mode,
-            "num_leaves": 31,
-            "max_depth": 6,
-            "min_data_in_leaf": 20,
-            "learning_rate": 0.1,
-            "seed": 11,
-            "verbose": -1,
-            "cuda_plan": plan,
-        }
-        model = flc.train(params, dtrain, num_boost_round=6).model_to_string()
-        return re.sub(r"^\[cuda_plan: .*\]$", "", model, flags=re.M)
-
-    coalesced = _run("auto,find_split_small:off")
-    no_prune = _run("auto,find_split_small:off,find_prune_fp32:off")
-    block = _run("auto,warp_find:off")
+    extra = {"boost_from_average": False}
+    coalesced = _train_raw(x, y, quant_mode, "auto,find_split_small:off", seed=11, extra=extra)
+    no_prune = _train_raw(x, y, quant_mode, "auto,find_split_small:off,find_prune_fp32:off", seed=11, extra=extra)
+    block = _train_raw(x, y, quant_mode, "auto,warp_find:off", seed=11, extra=extra)
     assert coalesced == no_prune == block
