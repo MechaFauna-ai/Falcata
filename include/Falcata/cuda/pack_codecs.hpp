@@ -234,10 +234,78 @@ struct PackRadix32 {
     return q_i - R * q_next;
   }
 
+  template <int K>
+  FALCATA_PACK_FN static constexpr PackMagic MagicFor() {
+    if constexpr (K < D) {
+      return MakeMagic(Pow(K));
+    } else {
+      return PackMagic{0, 32};
+    }
+  }
+
+  /*! \brief switch-based lookup for magic(R^i) so nvcc emits immediate
+   *  constants instead of materializing a D*16-byte MagicTable in thread-local
+   *  stack memory when i = col % D is a runtime value. */
+  FALCATA_PACK_FN static constexpr PackMagic MagicAt(int i) {
+    static_assert(D <= 13, "MagicAt switch covers digits 0..12");
+    switch (i) {
+      case 0: return MagicFor<0>();
+      case 1: return MagicFor<1>();
+      case 2: return MagicFor<2>();
+      case 3: return MagicFor<3>();
+      case 4: return MagicFor<4>();
+      case 5: return MagicFor<5>();
+      case 6: return MagicFor<6>();
+      case 7: return MagicFor<7>();
+      case 8: return MagicFor<8>();
+      case 9: return MagicFor<9>();
+      case 10: return MagicFor<10>();
+      case 11: return MagicFor<11>();
+      case 12: return MagicFor<12>();
+      default: return PackMagic{0, 32};
+    }
+  }
+
+  FALCATA_PACK_FN static uint32_t DivMagicCompact(uint32_t w, uint32_t mul_lo, uint32_t sh_hi) {
+    // Every MakeMagic(R^i) with 1 <= R^i < 2^31 has (mul >> 32) == 1, so
+    // (w * mul) >> 32 == w + umulhi(w, mul_lo) and sh_hi = shift - 32.
+#if defined(__CUDA_ARCH__)
+    const uint32_t lo_part = __umulhi(w, mul_lo);
+#else
+    const uint32_t lo_part = static_cast<uint32_t>((static_cast<uint64_t>(w) * mul_lo) >> 32);
+#endif
+    return static_cast<uint32_t>((static_cast<uint64_t>(w) + lo_part) >> sh_hi);
+  }
+
   /*! \brief per-column extraction constants, resolved ONCE per thread and
    *  held in registers through the row loop. Extract(row_ptr, col) indexes the
    *  constexpr magic table with a runtime index, which nvcc materializes in
-   *  thread-LOCAL memory -- rereading it per row was a ~19x slowdown. */
+   *  thread-LOCAL memory -- rereading it per row was a ~19x slowdown.
+   *
+   *  Cursor is strictly kernel-local (never crosses the host/device ABI
+   *  boundary). On Blackwell (sm_100+), MagicAt() eliminates the 176-208 B/thread
+   *  MagicTable local-memory stack spill in Prepare(), and shrinking Cursor to
+   *  3 registers (word, mul_lo, sh_hi) with 32-bit __umulhi + __ldg + (q_i % R)
+   *  reduces register pressure. Gated to sm_100+ because q_i % R adds serial
+   *  latency after q_i on sm_75/sm_89. */
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+  struct Cursor {
+    unsigned word;    // word index within the row segment
+    uint32_t mul_lo;  // low 32 bits of magic for R^i (bit 32 is always 1)
+    uint32_t sh_hi;   // shift - 32
+  };
+  FALCATA_PACK_FN static Cursor Prepare(unsigned col) {
+    const int i = static_cast<int>(col % D);
+    const PackMagic m = MagicAt(i);
+    return Cursor{col / D, static_cast<uint32_t>(m.mul), m.shift - 32u};
+  }
+  template <typename T>
+  FALCATA_PACK_FN static uint32_t ExtractAt(const T* row_ptr, const Cursor& c) {
+    const uint32_t w = __ldg(&(reinterpret_cast<const uint32_t*>(row_ptr)[c.word]));
+    const uint32_t q_i = DivMagicCompact(w, c.mul_lo, c.sh_hi);
+    return q_i % R;
+  }
+#else
   struct Cursor {
     unsigned word;      // word index within the row segment
     uint64_t mul_i;     // magic for R^i
@@ -268,6 +336,7 @@ struct PackRadix32 {
     const uint32_t q_n = (c.mul_n != 0) ? DivMagic(w, c.mul_n, c.sh_n) : 0u;
     return q_i - R * q_n;
   }
+#endif
   FALCATA_PACK_FN static uint32_t DivMagic(uint32_t w, uint64_t mul, uint32_t shift) {
     const uint64_t hi_part = static_cast<uint64_t>(w) * (mul >> 32);
     const uint64_t lo_part = (static_cast<uint64_t>(w) * static_cast<uint32_t>(mul)) >> 32;
@@ -324,6 +393,11 @@ static_assert(PackRadix6x32::Pow(12) < (1ULL << 32), "radix6 digits fit uint32")
 template <class C>
 constexpr bool CodecRoundtripProof() {
   for (int i = 0; i < C::kValuesPerWord; ++i) {
+    const PackMagic m = C::MagicAt(i);
+    if (m.mul != C::kMagicsTable.v[i].mul || m.shift != C::kMagicsTable.v[i].shift) return false;
+    if ((m.mul >> 32) != 1ULL || m.shift < 32u) return false;
+    const uint32_t mul_lo = static_cast<uint32_t>(m.mul);
+    const uint32_t sh_hi = m.shift - 32u;
     for (uint32_t v = 0; v < static_cast<uint32_t>(C::kMaxBins); ++v) {
       // word holding v at digit i and (kMaxBins-1) at every other digit
       // (worst-case neighbors for carry/borrow errors)
@@ -341,6 +415,10 @@ constexpr bool CodecRoundtripProof() {
           ((static_cast<uint64_t>(word) * static_cast<uint32_t>(C::kMagicsTable.v[i + 1].mul)) >> 32))
           >> (C::kMagicsTable.v[i + 1].shift - 32)) : 0u;
       if (q_i - static_cast<uint32_t>(C::kMaxBins) * q_n != v) return false;
+      const uint32_t lo_part = static_cast<uint32_t>((static_cast<uint64_t>(word) * mul_lo) >> 32);
+      const uint32_t q_compact = static_cast<uint32_t>((static_cast<uint64_t>(word) + lo_part) >> sh_hi);
+      if (q_compact != q_i) return false;
+      if (q_compact % static_cast<uint32_t>(C::kMaxBins) != v) return false;
     }
   }
   return true;
