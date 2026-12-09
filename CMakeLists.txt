@@ -741,37 +741,39 @@ if(NOT ZLIB_FOUND)
   add_library(ZLIB::ZLIB ALIAS zlibstatic)
 endif()
 
+# Order the heaviest CPU TUs first so Ninja launches them at t=0 instead of
+# stranding them at the tail of parallel builds.
 set(
     FLC_SOURCES
+      src/io/bin.cpp
+      src/treelearner/feature_histogram.cpp
+      src/io/dataset.cpp
+      src/metric/metric.cpp
+      src/io/tree.cpp
+      src/objective/objective_function.cpp
+      src/io/dataset_loader.cpp
+      src/boosting/gbdt_prediction.cpp
+      src/treelearner/feature_histogram_numerical.cpp
       src/boosting/boosting.cpp
       src/boosting/gbdt_model_binary.cpp
       src/boosting/gbdt_model_import.cpp
       src/boosting/gbdt_model_text.cpp
-      src/boosting/gbdt_prediction.cpp
       src/boosting/gbdt.cpp
       src/boosting/prediction_early_stop.cpp
       src/boosting/sample_strategy.cpp
-      src/io/bin.cpp
       src/io/config_auto.cpp
       src/io/config.cpp
-      src/io/dataset_loader.cpp
-      src/io/dataset.cpp
       src/io/file_io.cpp
       src/io/json11.cpp
       src/io/metadata.cpp
       src/io/parser.cpp
       src/io/train_share_states.cpp
-      src/io/tree.cpp
       src/metric/dcg_calculator.cpp
-      src/metric/metric.cpp
       src/network/linker_topo.cpp
       src/network/linkers_mpi.cpp
       src/network/linkers_socket.cpp
       src/network/network.cpp
-      src/objective/objective_function.cpp
       src/treelearner/data_parallel_tree_learner.cpp
-      src/treelearner/feature_histogram.cpp
-      src/treelearner/feature_histogram_numerical.cpp
       src/treelearner/feature_parallel_tree_learner.cpp
       src/treelearner/gradient_discretizer.cpp
       src/treelearner/linear_leaf_solver.cpp
@@ -866,8 +868,8 @@ endif()
 if(USE_CUDA)
   # Schedule the longest CUDA device TUs before CXX sources so Ninja starts
   # them at t=0 alongside cmake_pch.hxx.gch instead of stranding them behind the
-  # PCH-unblocked .cpp wave, while keeping lighter CUDA sources after
-  # FLC_SOURCES so long CPU TUs (bin.cpp, feature_histogram.cpp) also start early.
+  # PCH-unblocked .cpp wave, followed by mid-heavy CUDA TUs and heavy CPU TUs,
+  # while keeping lighter CUDA sources at the tail to backfill idle workers.
   string(
     CONCAT _flc_cuda_heavy_re
     "^src/("
@@ -876,18 +878,49 @@ if(USE_CUDA)
     "|treelearner/cuda/(cuda_best_split_finder|cuda_histogram_constructor|cuda_data_partition)"
     ").*\\.cu$"
   )
+  string(
+    CONCAT _flc_cuda_mid_re
+    "^src/("
+    "(treelearner/cuda/(cuda_selective_r3|cuda_device_levels|cuda_single_gpu_tree_learner"
+    "|cuda_gradient_discretizer|cuda_linear_gram_ozaki2)"
+    "|objective/cuda/cuda_regression_objective"
+    "|io/cuda/(cuda_tree|cuda_dense_binner)"
+    "|cuda/cuda_algorithms)\\.cu"
+    "|treelearner/cuda/cuda_single_gpu_tree_learner\\.cpp"
+    ")$"
+  )
   set(_flc_cuda_heavy_cu "")
+  set(_flc_cuda_mid_cu "")
   set(_flc_cuda_rest "")
   foreach(_src IN LISTS FLC_CUDA_SOURCES)
     if(_src MATCHES "${_flc_cuda_heavy_re}")
       list(APPEND _flc_cuda_heavy_cu "${_src}")
+    elseif(_src MATCHES "${_flc_cuda_mid_re}")
+      list(APPEND _flc_cuda_mid_cu "${_src}")
     else()
       list(APPEND _flc_cuda_rest "${_src}")
     endif()
   endforeach()
-  list(PREPEND FLC_SOURCES ${_flc_cuda_heavy_cu})
+  list(PREPEND FLC_SOURCES ${_flc_cuda_heavy_cu} ${_flc_cuda_mid_cu})
   list(APPEND FLC_SOURCES ${_flc_cuda_rest})
 endif()
+
+# Declare falcata_capi_objs before falcata_objs so Ninja schedules the heavy
+# C API TUs at t=0 instead of starting them after the falcata_objs wave.
+set(
+  API_SOURCES
+    src/c_api_dataset.cpp
+    src/c_api_predict.cpp
+    src/c_api_oblique.cpp
+    src/c_api.cpp
+)
+# Only build the R part of the library if building for
+# use with the R-package
+if(__BUILD_FOR_R)
+  list(APPEND API_SOURCES "src/falcata_R.cpp")
+endif()
+
+add_library(falcata_capi_objs OBJECT ${API_SOURCES})
 
 add_library(falcata_objs OBJECT ${FLC_SOURCES})
 if(NOT __BUILD_FOR_R)
@@ -898,15 +931,6 @@ if(BUILD_CLI)
     add_executable(falcata src/main.cpp src/application/application.cpp)
     target_link_libraries(falcata PRIVATE falcata_objs)
 endif()
-
-set(API_SOURCES "src/c_api.cpp")
-# Only build the R part of the library if building for
-# use with the R-package
-if(__BUILD_FOR_R)
-  list(APPEND API_SOURCES "src/falcata_R.cpp")
-endif()
-
-add_library(falcata_capi_objs OBJECT ${API_SOURCES})
 
 if(BUILD_STATIC_LIB)
   add_library(_falcata STATIC)

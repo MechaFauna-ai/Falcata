@@ -1,0 +1,340 @@
+/*!
+ * Copyright (c) 2016-2026 Microsoft Corporation. All rights reserved.
+ * Copyright (c) 2016-2026 The LightGBM developers. All rights reserved.
+ * Copyright (c) 2026 The Falcata developers. All rights reserved.
+ * Licensed under the MIT License. See LICENSE file in the project root for license information.
+ */
+#ifndef FALCATA_SRC_C_API_BOOSTER_INTERNAL_HPP_
+#define FALCATA_SRC_C_API_BOOSTER_INTERNAL_HPP_
+
+#include <Falcata/boosting.h>
+#include <Falcata/config.h>
+#include <Falcata/meta.h>
+#include <Falcata/metric.h>
+#include <Falcata/objective_function.h>
+
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <string>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+#include "c_api_internal.hpp"
+
+namespace Falcata {
+
+#ifndef LGB_R_BUILD
+class ArrowChunkedArray;
+#endif  // LGB_R_BUILD
+class Dataset;
+class Predictor;
+class SingleRowPredictorInner;
+struct SingleRowPredictor;
+
+struct SingleRowPredictorInnerDeleter {
+  void operator()(SingleRowPredictorInner* ptr) const;
+};
+
+#ifdef USE_CUDA
+class CUDAPredictor;
+struct CUDAPredictJob;
+struct CUDAPredictRequest;
+struct CUDAPredictStats;
+
+CUDAPredictor* CreateCUDAPredictor();
+
+struct CUDAPredictorDeleter {
+  void operator()(CUDAPredictor* ptr) const;
+};
+#endif  // USE_CUDA
+
+class Booster {
+ public:
+  explicit Booster(const char* filename);
+
+  Booster(const Dataset* train_data, const char* parameters);
+
+  void MergeFrom(const Booster* other);
+
+  ~Booster();
+
+  void CreateObjectiveAndMetrics();
+
+  std::vector<std::unique_ptr<Metric>> CreateMetrics(const Dataset* data) const;
+
+  void ResetTrainingData(const Dataset* train_data);
+
+  static void CheckDatasetResetConfig(
+      const Config& old_config,
+      const std::unordered_map<std::string, std::string>& new_param);
+
+  /*! \brief Whether a reset map sets one of the given parameters */
+  template <size_t N>
+  static bool ResetsAnyOf(const std::unordered_map<std::string, std::string>& param, const char* const (&names)[N]) {
+    for (const char* name : names) {
+      if (param.count(name) > 0) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  void ResetConfig(const char* parameters);
+
+  void AddValidData(const Dataset* valid_data);
+
+  bool TrainOneIter();
+
+  void TrainManyIters(int num_iters,
+                      bool stop_on_empty_tree,
+                      int* out_completed_iters,
+                      int* out_produced_empty_tree);
+
+  void TrainManyItersWithEval(
+      int num_iters,
+      int init_iteration,
+      int start_step,
+      int total_iters,
+      int eval_freq,
+      int num_eval_datasets,
+      const int* eval_data_indices,
+      int stopping_rounds,
+      int min_iterations,
+      const int8_t* early_stop_active,
+      const int8_t* higher_better,
+      const double* min_delta,
+      int* es_has_best,
+      double* es_best_score,
+      int* es_best_iter,
+      int* es_evals_since_best,
+      double* es_best_score_rows,
+      int* out_completed_iters,
+      int* out_num_evals,
+      int* out_stop_reason,
+      int* out_winning_slot,
+      double* out_eval_results,
+      double* out_last_eval_results);
+
+  void Refit(const int32_t* leaf_preds, int32_t nrow, int32_t ncol);
+
+  bool TrainOneIter(const score_t* gradients, const score_t* hessians);
+
+  void CheckTrainDataUnchanged() const;
+
+  void RebuildObjectiveIfTrainFieldsChanged();
+
+  void RequireTrainData(const char* operation) const;
+
+  void RollbackOneIter();
+
+  void SetSingleRowPredictorInner(int start_iteration, int num_iteration, int predict_type, const Config& config);
+
+  std::unique_ptr<SingleRowPredictor> InitSingleRowPredictor(int predict_type, int start_iteration, int num_iteration,
+                                                             int data_type, int32_t num_cols, const char* parameters,
+                                                             int is_row_major = 1);
+
+  void PredictSingleRow(int predict_type, int ncol,
+                        std::function<std::vector<std::pair<int, double>>(int row_idx)> get_row_fun,
+                        const Config& config,
+                        double* out_result, int64_t* out_len) const;
+
+  void PredictSingleRowDense(int start_iteration, int num_iteration, int predict_type,
+                             const void* data, int data_type, int32_t ncol, int is_row_major,
+                             const Config& config, double* out_result, int64_t* out_len) const;
+
+  void PredictDenseMat(int start_iteration, int num_iteration, int predict_type,
+                       const void* data, int data_type, int32_t nrow, int32_t ncol, int is_row_major,
+                       const Config& config, double* out_result, int64_t* out_len) const;
+
+  void PredictDenseRows(int start_iteration, int num_iteration, int predict_type,
+                        const void** data, int data_type, int32_t nrow, int32_t ncol,
+                        const Config& config, double* out_result, int64_t* out_len) const;
+
+  Predictor CreatePredictor(int start_iteration, int num_iteration, int predict_type, int ncol,
+                            const Config& config) const;
+
+#ifndef LGB_R_BUILD
+  void PredictArrow(int start_iteration, int num_iteration, int predict_type,
+                    int32_t total_rows, const ArrowChunkedArray& chunked_array,
+                    const Config& config, double* out_result, int64_t* out_len) const;
+#endif  // LGB_R_BUILD
+
+  void PredictColumnArrays(int start_iteration, int num_iteration, int predict_type,
+                           int32_t nrow, const std::vector<ColumnArrayDesc>& cols,
+                           const Config& config, double* out_result, int64_t* out_len) const;
+
+  void PredictCSRSingleRow(int start_iteration, int num_iteration, int predict_type,
+                           const void* indptr, int indptr_type, const int32_t* indices,
+                           const void* data, int data_type, int32_t ncol,
+                           const Config& config, double* out_result, int64_t* out_len);
+
+  void PredictCSR(int start_iteration, int num_iteration, int predict_type,
+                  int32_t nrow, int32_t ncol,
+                  const void* indptr, int indptr_type, const int32_t* indices,
+                  const void* data, int data_type,
+                  const Config& config, double* out_result, int64_t* out_len) const;
+
+  void PredictCSC(int start_iteration, int num_iteration, int predict_type,
+                  int32_t nrow, int32_t ncol,
+                  const void* col_ptr, int col_ptr_type, const int32_t* indices,
+                  const void* data, int data_type,
+                  const Config& config, double* out_result, int64_t* out_len) const;
+
+  void Predict(int start_iteration, int num_iteration, int predict_type, int nrow, int ncol,
+               std::function<std::vector<std::pair<int, double>>(int row_idx)> get_row_fun,
+               const Config& config,
+               double* out_result, int64_t* out_len) const;
+
+  void PredictSparse(int start_iteration, int num_iteration, int predict_type, int64_t nrow, int ncol,
+                     std::function<std::vector<std::pair<int, double>>(int64_t row_idx)> get_row_fun,
+                     const Config& config, int64_t* out_elements_size,
+                     std::vector<std::vector<std::unordered_map<int, double>>>* agg_ptr,
+                     int32_t** out_indices, void** out_data, int data_type,
+                     bool* is_data_float32_ptr, int num_matrices) const;
+
+  void PredictSparseCSR(int start_iteration, int num_iteration, int predict_type, int64_t nrow, int ncol,
+                        std::function<std::vector<std::pair<int, double>>(int64_t row_idx)> get_row_fun,
+                        const Config& config,
+                        int64_t* out_len, void** out_indptr, int indptr_type,
+                        int32_t** out_indices, void** out_data, int data_type) const;
+
+  void PredictSparseCSC(int start_iteration, int num_iteration, int predict_type, int64_t nrow, int ncol,
+                        std::function<std::vector<std::pair<int, double>>(int64_t row_idx)> get_row_fun,
+                        const Config& config,
+                        int64_t* out_len, void** out_col_ptr, int col_ptr_type,
+                        int32_t** out_indices, void** out_data, int data_type) const;
+
+  void Predict(int start_iteration, int num_iteration, int predict_type, const char* data_filename,
+               int data_has_header, const Config& config,
+               const char* result_filename) const;
+
+  void PredictToArray(int start_iteration, int num_iteration, int predict_type, const char* data_filename,
+                      int data_has_header, const Config& config, std::vector<double>* out_result,
+                      int64_t* out_num_row) const;
+
+  void GetPredictAt(int data_idx, double* out_result, int64_t* out_len) const;
+
+  int64_t GetNumPredictAt(int data_idx) const;
+
+  void SaveModelToFile(int start_iteration, int num_iteration, int feature_importance_type,
+                       const char* filename) const;
+
+  void LoadModelFromString(const char* model_str);
+
+  std::string SaveModelToString(int start_iteration, int num_iteration,
+                                int feature_importance_type) const;
+
+  std::string SaveModelToBinary(int start_iteration, int num_iteration,
+                                int feature_importance_type, bool with_stats,
+                                bool with_diagnostics, bool f32_leaves,
+                                int compress_level) const;
+
+  void LoadModelFromBinary(const char* buffer, size_t len);
+
+  void LoadModelFromXGBoostJson(const char* buffer, size_t len,
+                                const std::vector<std::string>* feature_names);
+
+  void LoadModelFromCatBoostJson(const char* buffer, size_t len,
+                                 const std::vector<std::string>* feature_names);
+
+  std::string DumpModel(int start_iteration, int num_iteration,
+                        int feature_importance_type) const;
+
+  void GetTreesToDataFrameSizes(int start_iteration,
+                                int num_iteration,
+                                int64_t* out_num_nodes,
+                                int64_t* out_node_index_buf_len,
+                                int64_t* out_cat_threshold_buf_len) const;
+
+  void TreesToDataFrame(int start_iteration,
+                        int num_iteration,
+                        int64_t num_nodes,
+                        int64_t node_index_buf_len,
+                        int64_t cat_threshold_buf_len,
+                        const TreeDataFrameBuffers& bufs,
+                        uint32_t* out_flags) const;
+
+  std::vector<double> FeatureImportance(int num_iteration, int importance_type) const;
+
+  int GetCurrentIteration() const;
+
+  int64_t CalcNumPredict(int num_row, int predict_type, int start_iteration, int num_iteration) const;
+
+  double UpperBoundValue() const;
+
+  double LowerBoundValue() const;
+
+  double GetLeafValue(int tree_idx, int leaf_idx) const;
+
+  void SetLeafValue(int tree_idx, int leaf_idx, double val);
+
+  void ShuffleModels(int start_iter, int end_iter);
+
+  int GetEvalCounts() const;
+
+  int GetEvalNames(char** out_strs, const int len, const size_t buffer_len, size_t* out_buffer_len) const;
+
+  int GetFeatureNames(char** out_strs, const int len, const size_t buffer_len, size_t* out_buffer_len) const;
+
+  const Boosting* GetBoosting() const { return boosting_.get(); }
+
+  void CUDAPredictCostInputs(int start_iteration, int num_iteration, int gpu_device_id, int what, double* out) const;
+
+#ifdef USE_CUDA
+  void PredictCUDA(int start_iteration, int num_iteration, const Config& config, CUDAPredictRequest request,
+                   int64_t* out_len, CUDAPredictStats* stats) const;
+
+  CUDAPredictJob CUDAJob(int start_iteration, int num_iteration, const Config& config, int predict_type,
+                         const void* data, int64_t nrow, int32_t ncol, int64_t row_stride, int64_t col_stride,
+                         void* out, int64_t* out_len) const;
+
+  std::unique_ptr<yamc::shared_lock<yamc::alternate::shared_mutex>> SharedLock() const;
+#endif  // USE_CUDA
+
+ private:
+  /*! \brief the model changed: device copies, cached single-row predictors, and external FastConfigs are stale */
+  void InvalidateDevicePredictor();
+
+#ifdef USE_CUDA
+  /*! \brief the model packed for the CUDA predictor, kept across predictions until the model changes */
+  mutable std::unique_ptr<CUDAPredictor, CUDAPredictorDeleter> cuda_predictor_{CreateCUDAPredictor()};
+#endif  // USE_CUDA
+
+  // nullptr for a model-loaded Booster: the filename constructor never
+  // attaches training data
+  const Dataset* train_data_ = nullptr;
+  /*! \brief train_data_->field_version() when the objective and training metrics were built from its metadata */
+  uint64_t train_data_field_version_ = 0;
+  /*! \brief valid_data_[i]->field_version() when valid_metrics_[i] were built */
+  std::vector<uint64_t> valid_data_field_versions_;
+  /*! \brief train_data_->num_total_features() when the boosting was set up on it */
+  int train_data_num_total_features_ = 0;
+  std::unique_ptr<Boosting> boosting_;
+  std::unique_ptr<SingleRowPredictorInner, SingleRowPredictorInnerDeleter> single_row_predictor_[PREDICTOR_TYPES];
+
+  /*! \brief All configs */
+  Config config_;
+  /*! \brief Metric for training data */
+  std::vector<std::unique_ptr<Metric>> train_metric_;
+  /*! \brief objectives and metrics of failed ResetTrainingData calls, which GBDT may still point at */
+  std::vector<std::unique_ptr<ObjectiveFunction>> rejected_reset_objectives_;
+  std::vector<std::vector<std::unique_ptr<Metric>>> rejected_reset_metrics_;
+  /*! \brief Metrics for validation data */
+  std::vector<std::vector<std::unique_ptr<Metric>>> valid_metrics_;
+  /*! \brief Validation data, one per valid_metrics_ entry (their metrics are rebuilt when the objective changes) */
+  std::vector<const Dataset*> valid_data_;
+  /*! \brief Training objective function */
+  std::unique_ptr<ObjectiveFunction> objective_fun_;
+  /*! \brief Monotonic counter incremented on every model or parameter mutation for O(1) FastConfig validation */
+  std::atomic<uint64_t> model_generation_{0};
+  /*! \brief mutex for threading safe call */
+  mutable yamc::alternate::shared_mutex mutex_;
+};
+
+}  // namespace Falcata
+
+#endif  // FALCATA_SRC_C_API_BOOSTER_INTERNAL_HPP_
