@@ -2,6 +2,7 @@
 """Plotting library."""
 
 import math
+import operator
 import sys
 from copy import deepcopy
 from io import BytesIO
@@ -715,15 +716,24 @@ def create_tree_digraph(
     elif not isinstance(booster, Booster):
         raise TypeError("booster must be Booster or FalcataModel.")
 
-    model = booster.dump_model()
-    tree_infos = model["tree_info"]
+    total_trees = booster.num_trees()
+    if booster.best_iteration > 0:
+        total_trees = min(booster.best_iteration * booster.num_model_per_iteration(), total_trees)
+
+    tree_index = operator.index(tree_index)
+    if tree_index < 0:
+        resolved_tree_index = total_trees + tree_index
+        if resolved_tree_index < 0:
+            raise IndexError("tree_index is out of range.")
+    elif tree_index >= total_trees:
+        raise IndexError("tree_index is out of range.")
+    else:
+        resolved_tree_index = tree_index
+
+    model = booster._dump_single_tree(resolved_tree_index)
+    tree_info = model["tree_info"][0]
     feature_names = model.get("feature_names", None)
     monotone_constraints = model.get("monotone_constraints", None)
-
-    if tree_index < len(tree_infos):
-        tree_info = tree_infos[tree_index]
-    else:
-        raise IndexError("tree_index is out of range.")
 
     if show_info is None:
         show_info = []

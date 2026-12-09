@@ -82,34 +82,38 @@ std::pair<int, int> ClampModelIterationRange(size_t num_models,
 
 }  // namespace
 
+void GBDT::WriteModelJsonHeader(std::ostream* str_buf) const {
+  *str_buf << "{";
+  *str_buf << "\"name\":\"" << SubModelName() << "\"," << '\n';
+  *str_buf << "\"version\":\"" << kModelVersion << "\"," << '\n';
+  *str_buf << "\"num_class\":" << num_class_ << "," << '\n';
+  *str_buf << "\"num_tree_per_iteration\":" << num_tree_per_iteration_ << "," << '\n';
+  *str_buf << "\"label_index\":" << label_idx_ << "," << '\n';
+  *str_buf << "\"max_feature_idx\":" << max_feature_idx_ << "," << '\n';
+  if (objective_function_ != nullptr) {
+    *str_buf << "\"objective\":\"" << objective_function_->ToString() << "\",\n";
+  }
+
+  *str_buf << "\"average_output\":" << (average_output_ ? "true" : "false") << ",\n";
+
+  *str_buf << "\"feature_names\":[";
+  for (size_t i = 0; i < feature_names_.size(); ++i) {
+    if (i > 0) {
+      *str_buf << ",";
+    }
+    *str_buf << JSONQuote(feature_names_[i]);
+  }
+  *str_buf << "]," << '\n';
+
+  *str_buf << "\"monotone_constraints\":["
+           << CommonC::Join(monotone_constraints_, ",") << "]," << '\n';
+}
+
 std::string GBDT::DumpModel(int start_iteration, int num_iteration, int feature_importance_type) const {
   std::stringstream str_buf;
   Common::C_stringstream(str_buf);
 
-  str_buf << "{";
-  str_buf << "\"name\":\"" << SubModelName() << "\"," << '\n';
-  str_buf << "\"version\":\"" << kModelVersion << "\"," << '\n';
-  str_buf << "\"num_class\":" << num_class_ << "," << '\n';
-  str_buf << "\"num_tree_per_iteration\":" << num_tree_per_iteration_ << "," << '\n';
-  str_buf << "\"label_index\":" << label_idx_ << "," << '\n';
-  str_buf << "\"max_feature_idx\":" << max_feature_idx_ << "," << '\n';
-  if (objective_function_ != nullptr) {
-    str_buf << "\"objective\":\"" << objective_function_->ToString() << "\",\n";
-  }
-
-  str_buf << "\"average_output\":" << (average_output_ ? "true" : "false") << ",\n";
-
-  str_buf << "\"feature_names\":[";
-  for (size_t i = 0; i < feature_names_.size(); ++i) {
-    if (i > 0) {
-      str_buf << ",";
-    }
-    str_buf << JSONQuote(feature_names_[i]);
-  }
-  str_buf << "]," << '\n';
-
-  str_buf << "\"monotone_constraints\":["
-          << CommonC::Join(monotone_constraints_, ",") << "]," << '\n';
+  WriteModelJsonHeader(&str_buf);
 
   str_buf << "\"feature_infos\":" << "{";
   bool first_obj = true;
@@ -193,6 +197,24 @@ std::string GBDT::DumpModel(int start_iteration, int num_iteration, int feature_
   }
   str_buf << "}" << '\n';
 
+  str_buf << "}" << '\n';
+
+  return str_buf.str();
+}
+
+std::string GBDT::DumpSingleTree(int tree_index) const {
+  if (tree_index < 0 || static_cast<size_t>(tree_index) >= models_.size()) {
+    Log::Fatal("Tree index %d is out of range (num_trees=%zu)", tree_index, models_.size());
+  }
+  std::stringstream str_buf;
+  Common::C_stringstream(str_buf);
+
+  WriteModelJsonHeader(&str_buf);
+
+  str_buf << "\"tree_info\":[{";
+  str_buf << "\"tree_index\":" << tree_index << ",";
+  str_buf << models_[tree_index]->ToJSON();
+  str_buf << "}]" << '\n';
   str_buf << "}" << '\n';
 
   return str_buf.str();

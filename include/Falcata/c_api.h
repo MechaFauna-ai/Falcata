@@ -2138,6 +2138,28 @@ FALCATA_C_EXPORT int FLC_BoosterSaveModelToString(BoosterHandle handle,
                                                     char* out_str);
 
 /*!
+ * \brief Save model to string into a newly allocated buffer.
+ * \param handle Handle of booster
+ * \param start_iteration Start index of the iteration that should be saved
+ * \param num_iteration Index of the iteration that should be saved, <= 0 means save all
+ * \param feature_importance_type Type of feature importance, can be ``C_API_FEATURE_IMPORTANCE_SPLIT`` or ``C_API_FEATURE_IMPORTANCE_GAIN``
+ * \param[out] out_len Exact output length in bytes (excluding the trailing NUL terminator)
+ * \param[out] out_str Newly allocated NUL-terminated UTF-8 string; release with ``FLC_FreeOwnedBuffer``
+ * \return 0 when succeed, -1 when failure happens
+ *
+ * This entry point serializes the model once without requiring the caller to guess the output buffer size.
+ * Unlike ``FLC_BoosterSaveModelToString``, ``*out_len`` excludes the trailing NUL terminator
+ * (the buffer is still NUL-terminated at ``(*out_str)[*out_len]``).
+ * On failure, ``*out_len`` is reset to 0 and ``*out_str`` is reset to NULL.
+ */
+FALCATA_C_EXPORT int FLC_BoosterSaveModelToStringOwned(BoosterHandle handle,
+                                                       int start_iteration,
+                                                       int num_iteration,
+                                                       int feature_importance_type,
+                                                       int64_t* out_len,
+                                                       char** out_str);
+
+/*!
  * \brief Save model in the FALB binary format.
  * \param handle Handle of booster
  * \param start_iteration Start index of the iteration that should be saved
@@ -2292,6 +2314,48 @@ FALCATA_C_EXPORT int FLC_BoosterDumpModel(BoosterHandle handle,
                                             int64_t buffer_len,
                                             int64_t* out_len,
                                             char* out_str);
+
+/*!
+ * \brief Dump model to JSON into a newly allocated buffer.
+ * \param handle Handle of booster
+ * \param start_iteration Start index of the iteration that should be dumped
+ * \param num_iteration Index of the iteration that should be dumped, <= 0 means dump all
+ * \param feature_importance_type Type of feature importance, can be ``C_API_FEATURE_IMPORTANCE_SPLIT`` or ``C_API_FEATURE_IMPORTANCE_GAIN``
+ * \param[out] out_len Exact output length in bytes (excluding the trailing NUL terminator)
+ * \param[out] out_str Newly allocated NUL-terminated UTF-8 JSON string; release with ``FLC_FreeOwnedBuffer``
+ * \return 0 when succeed, -1 when failure happens
+ *
+ * This entry point serializes the model once without requiring the caller to guess the output buffer size.
+ * Unlike ``FLC_BoosterDumpModel``, ``*out_len`` excludes the trailing NUL terminator
+ * (the buffer is still NUL-terminated at ``(*out_str)[*out_len]``).
+ * On failure, ``*out_len`` is reset to 0 and ``*out_str`` is reset to NULL.
+ */
+FALCATA_C_EXPORT int FLC_BoosterDumpModelOwned(BoosterHandle handle,
+                                               int start_iteration,
+                                               int num_iteration,
+                                               int feature_importance_type,
+                                               int64_t* out_len,
+                                               char** out_str);
+
+/*!
+ * \brief Dump a single tree and minimal model metadata to JSON into a newly allocated buffer.
+ * \param handle Handle of booster
+ * \param tree_index Zero-based index of the tree to dump
+ * \param[out] out_len Exact output length in bytes (excluding the trailing NUL terminator)
+ * \param[out] out_str Newly allocated NUL-terminated UTF-8 JSON string; release with ``FLC_FreeOwnedBuffer``
+ * \return 0 when succeed, -1 when failure happens (e.g., ``tree_index`` out of range)
+ *
+ * The returned JSON contains model header fields (``name``, ``version``, ``num_class``,
+ * ``num_tree_per_iteration``, ``label_index``, ``max_feature_idx``, ``objective`` when present,
+ * ``average_output``, ``feature_names``, ``monotone_constraints``) and a single-element
+ * ``tree_info`` array for ``tree_index``. Unlike ``FLC_BoosterDumpModel``, ``*out_len`` excludes
+ * the trailing NUL terminator (the buffer is still NUL-terminated at ``(*out_str)[*out_len]``).
+ * On failure, ``*out_len`` is reset to 0 and ``*out_str`` is reset to NULL.
+ */
+FALCATA_C_EXPORT int FLC_BoosterDumpSingleTreeOwned(BoosterHandle handle,
+                                                    int tree_index,
+                                                    int64_t* out_len,
+                                                    char** out_str);
 
 /*!
  * \brief Query required buffer sizes for exporting booster trees into columnar dataframe arrays.
