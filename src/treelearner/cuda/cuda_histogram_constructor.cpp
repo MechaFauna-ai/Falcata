@@ -3300,6 +3300,71 @@ void CUDAHistogramConstructor::InitFixMFBMask() {
   }
   fix_subtract_masked_block_ = std::min<int>(FIX_HISTOGRAM_BLOCK_SIZE,
     std::max<int>(kFixSubtractMaskedMinBlock, static_cast<int>(widest_aligned)));
+
+  all_feature_warp_fix_sub_ok_ = false;
+  warp_fix_only_ok_ = false;
+  if (use_quantized_grad_ && num_features_ > 0 && num_total_bin_ > 0) {
+    int device = gpu_device_id_;
+    if (device < 0) {
+      if (cudaGetDevice(&device) != cudaSuccess) {
+        cudaGetLastError();
+        device = 0;
+      }
+    }
+    int cc_major = 0;
+    if (cudaDeviceGetAttribute(&cc_major, cudaDevAttrComputeCapabilityMajor, device) != cudaSuccess) {
+      cudaGetLastError();
+      cc_major = 0;
+    }
+    // On sm_80+ (L4, RTX 5090), large L2 makes 1-warp-per-feature win from 64+ features;
+    // on sm < 80 (T4, 40 SMs), 256+ features are needed to fill SMs with 8-warp blocks.
+    const int min_features = (cc_major >= 8) ? 64 : 256;
+    warp_fix_only_ok_ = static_cast<int>(need_fix_histogram_features_.size()) >= min_features;
+    if (num_features_ >= min_features &&
+        static_cast<int>(feature_hist_offsets_.size()) >= num_features_ &&
+        static_cast<int>(feature_num_bins_.size()) == num_features_ &&
+        static_cast<int>(feature_most_freq_bins_.size()) == num_features_) {
+      std::vector<uint8_t> need_fix_map(static_cast<size_t>(num_features_), 0);
+      for (const int f : need_fix_histogram_features_) {
+        if (f >= 0 && f < num_features_) {
+          need_fix_map[static_cast<size_t>(f)] = 1;
+        }
+      }
+      std::vector<uint32_t> host_info;
+      host_info.reserve(static_cast<size_t>(num_features_) * 2);
+      const uint32_t total_bins = static_cast<uint32_t>(num_total_bin_);
+      uint32_t expected_start = feature_hist_offsets_[0];
+      bool ok = expected_start <= 1u && expected_start <= total_bins;
+      for (int f = 0; f < num_features_ && ok; ++f) {
+        const uint32_t bin_start = feature_hist_offsets_[f];
+        const uint32_t bin_end = (f + 1 < static_cast<int>(feature_hist_offsets_.size()))
+            ? feature_hist_offsets_[f + 1]
+            : total_bins;
+        if (bin_start != expected_start || bin_end <= bin_start || bin_end > total_bins) {
+          ok = false;
+          break;
+        }
+        const uint32_t span = bin_end - bin_start;
+        const uint32_t num_bin = feature_num_bins_[f];
+        const uint32_t mfb = feature_most_freq_bins_[f];
+        const bool nf = need_fix_map[static_cast<size_t>(f)] != 0;
+        if (span > 256u || (nf && (num_bin == 0u || num_bin > span || mfb >= num_bin))) {
+          ok = false;
+          break;
+        }
+        host_info.push_back(bin_start);
+        host_info.push_back((span - 1u) | (nf ? (((num_bin - 1u) << 8) | (mfb << 16) | (1u << 24)) : 0u));
+        expected_start = bin_end;
+      }
+      if (ok && expected_start == total_bins) {
+        cuda_all_feature_fix_sub_info_.InitFromHostVector(host_info);
+        all_feature_warp_fix_sub_ok_ = true;
+      }
+    }
+  }
+  if (!all_feature_warp_fix_sub_ok_) {
+    cuda_all_feature_fix_sub_info_.Clear();
+  }
 }
 
 void CUDAHistogramConstructor::SubtractHistogramForLeaf(

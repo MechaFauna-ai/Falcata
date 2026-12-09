@@ -1731,6 +1731,270 @@ __global__ void FixHistogramDiscretizedBatchedKernel(
   }
 }
 
+__device__ __forceinline__ uint64_t WarpXorSumU64(uint64_t val) {
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1) {
+    val += __shfl_xor_sync(0xffffffffu, val, off);
+  }
+  return val;
+}
+
+__device__ __forceinline__ uint32_t WarpXorSumU32(uint32_t val) {
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1) {
+    val += __shfl_xor_sync(0xffffffffu, val, off);
+  }
+  return val;
+}
+
+// 1-warp-per-feature fused Fix + Subtract: reads smaller_hist ONCE into registers, computes MFB fix
+// via 5 warp shuffles (zero SMEM, zero __syncthreads), writes smaller[mfb], and subtracts into larger_hist
+// using the exact register values (eliminating both the second smaller_hist read and fix_mfb_mask reads).
+template <bool LIVE>
+__global__ void __launch_bounds__(256) FixSubtractDiscretizedWarpKernel(
+  const int num_features,
+  const int num_total_bin,
+  const uint32_t* __restrict__ all_feature_info,
+  const CUDAHybridPairDescriptor* __restrict__ pair_descs,
+  hist_t* __restrict__ num_bit_change_buffer,
+  const int8_t* __restrict__ feature_used,
+  const CUDADeviceLevelState* __restrict__ dls) {
+  PdlWaitForProducer();
+  PdlLaunchDependents();
+  const unsigned int lane = threadIdx.x & 31u;
+  const int f = static_cast<int>((blockIdx.x * (blockDim.x >> 5)) + (threadIdx.x >> 5));
+  if (f >= num_features) {
+    return;
+  }
+  if (feature_used != nullptr && !feature_used[f]) {
+    return;
+  }
+  const uint2 item = __ldg(reinterpret_cast<const uint2*>(all_feature_info) + f);
+  const uint32_t bin_start = item.x;
+  const uint32_t span = (item.y & 0xffu) + 1u;
+  const bool need_fix = (item.y >> 24) != 0u;
+  const uint32_t num_bin = ((item.y >> 8) & 0xffu) + 1u;
+  const uint32_t mfb = (item.y >> 16) & 0xffu;
+  const size_t pair_stride = BitChangePairStride(num_total_bin);
+
+  const unsigned int p_start = blockIdx.y;
+  const unsigned int p_end = LIVE
+      ? (dls->live_pairs > 0 ? static_cast<unsigned int>(dls->live_pairs) : 0u)
+      : (p_start + 1u);
+  const unsigned int p_step = LIVE ? gridDim.y : 1u;
+  if (!LIVE && DeviceLevelBeyondLivePairs(dls, p_start)) {
+    return;
+  }
+
+  for (unsigned int p = p_start; p < p_end; p += p_step) {
+    const CUDAHybridPairDescriptor* desc = pair_descs + p;
+    const CUDALeafSplitsStruct* smaller = desc->smaller_struct;
+    const CUDALeafSplitsStruct* larger = desc->larger_struct;
+    const bool larger_exists = larger->leaf_index >= 0;
+    if (!need_fix && !larger_exists) {
+      continue;
+    }
+    const uint8_t parent_num_bits = desc->parent_num_bits;
+    const uint8_t smaller_num_bits = desc->smaller_num_bits;
+    const uint8_t larger_num_bits = desc->larger_num_bits;
+    const int sub_case = parent_num_bits <= 16 ? 0 :
+        (larger_num_bits <= 16 ? 1 : (smaller_num_bits <= 16 ? 2 : 3));
+
+    if (smaller_num_bits <= 16) {
+      int32_t* smaller32 = reinterpret_cast<int32_t*>(smaller->hist_in_leaf) + bin_start;
+      int32_t s_val[8];
+      uint32_t lane_sum = 0u;
+#pragma unroll
+      for (int k = 0; k < 8; ++k) {
+        const uint32_t bin = static_cast<uint32_t>(k * 32) + lane;
+        int32_t v = 0;
+        if (bin < span) {
+          v = smaller32[bin];
+          if (need_fix && bin < num_bin && bin != mfb) {
+            lane_sum += static_cast<uint32_t>(v);
+          }
+        }
+        s_val[k] = v;
+      }
+      if (need_fix) {
+        const uint32_t total_sum = WarpXorSumU32(lane_sum);
+        if (lane == (mfb & 31u)) {
+          const int64_t leaf_sum64 = smaller->sum_of_gradients_hessians;
+          const uint32_t leaf_sum32 =
+              (static_cast<uint32_t>(static_cast<int32_t>(leaf_sum64 >> 32)) << 16) |
+              static_cast<uint32_t>(leaf_sum64 & 0x000000000000ffffll);
+          const int32_t fixed_mfb = static_cast<int32_t>(leaf_sum32 - total_sum);
+          smaller32[mfb] = fixed_mfb;
+          const int mfb_k = static_cast<int>(mfb >> 5);
+#pragma unroll
+          for (int k = 0; k < 8; ++k) {
+            if (k == mfb_k) {
+              s_val[k] = fixed_mfb;
+            }
+          }
+        }
+      }
+      if (larger_exists) {
+        if (sub_case == 0) {
+          int32_t* larger32 = reinterpret_cast<int32_t*>(larger->hist_in_leaf) + bin_start;
+#pragma unroll
+          for (int k = 0; k < 8; ++k) {
+            const uint32_t bin = static_cast<uint32_t>(k * 32) + lane;
+            if (bin < span) {
+              larger32[bin] = static_cast<int32_t>(
+                  static_cast<uint32_t>(larger32[bin]) - static_cast<uint32_t>(s_val[k]));
+            }
+          }
+        } else if (sub_case == 1) {
+          const int64_t* larger64 = reinterpret_cast<const int64_t*>(larger->hist_in_leaf) + bin_start;
+          int32_t* buf32 = reinterpret_cast<int32_t*>(num_bit_change_buffer) +
+              static_cast<size_t>(p) * pair_stride + bin_start;
+#pragma unroll
+          for (int k = 0; k < 8; ++k) {
+            const uint32_t bin = static_cast<uint32_t>(k * 32) + lane;
+            if (bin < span) {
+              const int32_t sv = s_val[k];
+              const uint64_t s64 =
+                  (static_cast<uint64_t>(static_cast<int64_t>(static_cast<int16_t>(sv >> 16))) << 32) |
+                  static_cast<uint64_t>(sv & 0x0000ffff);
+              const int64_t l64 = static_cast<int64_t>(static_cast<uint64_t>(larger64[bin]) - s64);
+              buf32[bin] = static_cast<int32_t>(
+                  (static_cast<uint32_t>(static_cast<int32_t>(static_cast<int16_t>(l64 >> 32))) << 16) |
+                  static_cast<uint32_t>(l64 & 0x000000000000ffffll));
+            }
+          }
+        } else {  // sub_case == 2
+          int64_t* larger64 = reinterpret_cast<int64_t*>(larger->hist_in_leaf) + bin_start;
+#pragma unroll
+          for (int k = 0; k < 8; ++k) {
+            const uint32_t bin = static_cast<uint32_t>(k * 32) + lane;
+            if (bin < span) {
+              const int32_t sv = s_val[k];
+              const uint64_t s64 =
+                  (static_cast<uint64_t>(static_cast<int64_t>(static_cast<int16_t>(sv >> 16))) << 32) |
+                  static_cast<uint64_t>(sv & 0x0000ffff);
+              larger64[bin] = static_cast<int64_t>(static_cast<uint64_t>(larger64[bin]) - s64);
+            }
+          }
+        }
+      }
+    } else {
+      // sub_case == 3: both smaller and larger are 64-bit
+      int64_t* smaller64 = reinterpret_cast<int64_t*>(smaller->hist_in_leaf) + bin_start;
+      int64_t s_val[8];
+      uint64_t lane_sum = 0ull;
+#pragma unroll
+      for (int k = 0; k < 8; ++k) {
+        const uint32_t bin = static_cast<uint32_t>(k * 32) + lane;
+        int64_t v = 0;
+        if (bin < span) {
+          v = smaller64[bin];
+          if (need_fix && bin < num_bin && bin != mfb) {
+            lane_sum += static_cast<uint64_t>(v);
+          }
+        }
+        s_val[k] = v;
+      }
+      if (need_fix) {
+        const uint64_t total_sum = WarpXorSumU64(lane_sum);
+        if (lane == (mfb & 31u)) {
+          const int64_t fixed_mfb = static_cast<int64_t>(
+              static_cast<uint64_t>(smaller->sum_of_gradients_hessians) - total_sum);
+          smaller64[mfb] = fixed_mfb;
+          const int mfb_k = static_cast<int>(mfb >> 5);
+#pragma unroll
+          for (int k = 0; k < 8; ++k) {
+            if (k == mfb_k) {
+              s_val[k] = fixed_mfb;
+            }
+          }
+        }
+      }
+      if (larger_exists) {
+        int64_t* larger64 = reinterpret_cast<int64_t*>(larger->hist_in_leaf) + bin_start;
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+          const uint32_t bin = static_cast<uint32_t>(k * 32) + lane;
+          if (bin < span) {
+            larger64[bin] = static_cast<int64_t>(
+                static_cast<uint64_t>(larger64[bin]) - static_cast<uint64_t>(s_val[k]));
+          }
+        }
+      }
+    }
+  }
+}
+
+template <bool LIVE>
+__global__ void __launch_bounds__(256) FixHistogramDiscretizedWarpKernel(
+  const int num_need_fix,
+  const uint32_t* __restrict__ cuda_feature_num_bins,
+  const uint32_t* __restrict__ cuda_feature_hist_offsets,
+  const uint32_t* __restrict__ cuda_feature_most_freq_bins,
+  const int* __restrict__ cuda_need_fix_histogram_features,
+  const CUDAHybridPairDescriptor* __restrict__ pair_descs,
+  const int8_t* __restrict__ feature_used,
+  const CUDADeviceLevelState* __restrict__ dls) {
+  PdlWaitForProducer();
+  PdlLaunchDependents();
+  const unsigned int lane = threadIdx.x & 31u;
+  const int fix_idx = static_cast<int>((blockIdx.x * (blockDim.x >> 5)) + (threadIdx.x >> 5));
+  if (fix_idx >= num_need_fix) {
+    return;
+  }
+  const int feature_index = cuda_need_fix_histogram_features[fix_idx];
+  if (feature_used != nullptr && !feature_used[feature_index]) {
+    return;
+  }
+  const uint32_t bin_start = cuda_feature_hist_offsets[feature_index];
+  const uint32_t num_bin = cuda_feature_num_bins[feature_index];
+  const uint32_t mfb = cuda_feature_most_freq_bins[feature_index];
+
+  const unsigned int p_start = blockIdx.y;
+  const unsigned int p_end = LIVE
+      ? (dls->live_pairs > 0 ? static_cast<unsigned int>(dls->live_pairs) : 0u)
+      : (p_start + 1u);
+  const unsigned int p_step = LIVE ? gridDim.y : 1u;
+  if (!LIVE && DeviceLevelBeyondLivePairs(dls, p_start)) {
+    return;
+  }
+
+  for (unsigned int p = p_start; p < p_end; p += p_step) {
+    const CUDAHybridPairDescriptor* desc = pair_descs + p;
+    const CUDALeafSplitsStruct* smaller = desc->smaller_struct;
+    if (desc->smaller_num_bits <= 16) {
+      int32_t* hist = reinterpret_cast<int32_t*>(smaller->hist_in_leaf) + bin_start;
+      uint32_t lane_sum = 0u;
+      for (uint32_t bin = lane; bin < num_bin; bin += 32u) {
+        if (bin != mfb) {
+          lane_sum += static_cast<uint32_t>(hist[bin]);
+        }
+      }
+      const uint32_t total_sum = WarpXorSumU32(lane_sum);
+      if (lane == 0u) {
+        const int64_t leaf_sum64 = smaller->sum_of_gradients_hessians;
+        const uint32_t leaf_sum32 =
+            (static_cast<uint32_t>(static_cast<int32_t>(leaf_sum64 >> 32)) << 16) |
+            static_cast<uint32_t>(leaf_sum64 & 0x000000000000ffffll);
+        hist[mfb] = static_cast<int32_t>(leaf_sum32 - total_sum);
+      }
+    } else {
+      int64_t* hist = reinterpret_cast<int64_t*>(smaller->hist_in_leaf) + bin_start;
+      uint64_t lane_sum = 0ull;
+      for (uint32_t bin = lane; bin < num_bin; bin += 32u) {
+        if (bin != mfb) {
+          lane_sum += static_cast<uint64_t>(hist[bin]);
+        }
+      }
+      const uint64_t total_sum = WarpXorSumU64(lane_sum);
+      if (lane == 0u) {
+        hist[mfb] = static_cast<int64_t>(
+            static_cast<uint64_t>(smaller->sum_of_gradients_hessians) - total_sum);
+      }
+    }
+  }
+}
+
 __global__ void FixHistogramDiscretizedLiveKernel(
   const uint32_t* cuda_feature_num_bins,
   const uint32_t* cuda_feature_hist_offsets,
@@ -3326,6 +3590,35 @@ void CUDAHistogramConstructor::LaunchFixOnlyHistogramBatchedKernel(
       pair_descs,
       device_level_state_,
       indirect ? device_tree_graph_params_ : nullptr);
+  } else if (warp_fix_only_ok_) {
+    const int warp_blocks = (num_need_fix + 7) / 8;
+    if (device_level_whole_tree_ && LiveGridPays(warp_blocks, num_pairs)) {
+      fix_route = "warp-live";
+      const dim3 grid(static_cast<unsigned int>(warp_blocks), LiveGridRows(warp_blocks, num_pairs));
+      LaunchLevelChainKernel(PdlLevelChainEnabled(), FixHistogramDiscretizedWarpKernel<true>,
+        grid, dim3(256), 0, cuda_stream_,
+        num_need_fix,
+        cuda_feature_num_bins_.RawData(),
+        cuda_feature_hist_offsets_.RawData(),
+        cuda_feature_most_freq_bins_.RawData(),
+        cuda_need_fix_histogram_features_.RawData(),
+        pair_descs,
+        any_feature_unused_bytree_ ? cuda_is_feature_used_bytree_.RawDataReadOnly() : nullptr,
+        device_level_state_);
+    } else {
+      fix_route = "warp-batched";
+      const dim3 fix_grid(static_cast<unsigned int>(warp_blocks), num_pairs);
+      LaunchLevelChainKernel(PdlLevelChainEnabled(), FixHistogramDiscretizedWarpKernel<false>,
+        fix_grid, dim3(256), 0, cuda_stream_,
+        num_need_fix,
+        cuda_feature_num_bins_.RawData(),
+        cuda_feature_hist_offsets_.RawData(),
+        cuda_feature_most_freq_bins_.RawData(),
+        cuda_need_fix_histogram_features_.RawData(),
+        pair_descs,
+        any_feature_unused_bytree_ ? cuda_is_feature_used_bytree_.RawDataReadOnly() : nullptr,
+        device_level_state_);
+    }
   } else {
     const int block = fix_subtract_masked_block_ > 0 ? fix_subtract_masked_block_ : FIX_HISTOGRAM_BLOCK_SIZE;
     if (device_level_whole_tree_ && LiveGridPays(num_need_fix, num_pairs)) {
@@ -3484,6 +3777,35 @@ void CUDAHistogramConstructor::LaunchSubtractHistogramBatchedKernel(
       fused_fix_subtract = true;  // the kernel also did CopyChangedNumBitHistogramBatchedKernel's copies
       fix_route = "fused";
       fix_grid_x = 1;
+    } else if (FixSubtractMaskedEnabled() && all_feature_warp_fix_sub_ok_) {
+      const int warp_blocks = (num_features_ + 7) / 8;
+      fix_grid_x = warp_blocks;
+      if (live_tree && LiveGridPays(warp_blocks, num_pairs)) {
+        fix_route = "warp-live";
+        const dim3 grid(static_cast<unsigned int>(warp_blocks), LiveGridRows(warp_blocks, num_pairs));
+        LaunchLevelChainKernel(PdlLevelChainEnabled(), FixSubtractDiscretizedWarpKernel<true>,
+          grid, dim3(256), 0, cuda_stream_,
+          num_features_,
+          num_total_bin_,
+          cuda_all_feature_fix_sub_info_.RawDataReadOnly(),
+          pair_descs,
+          hist_buffer_for_num_bit_change_.RawData(),
+          any_feature_unused_bytree_ ? cuda_is_feature_used_bytree_.RawDataReadOnly() : nullptr,
+          dls);
+      } else {
+        fix_route = "warp-batched";
+        const dim3 grid(static_cast<unsigned int>(warp_blocks), num_pairs);
+        LaunchLevelChainKernel(PdlLevelChainEnabled(), FixSubtractDiscretizedWarpKernel<false>,
+          grid, dim3(256), 0, cuda_stream_,
+          num_features_,
+          num_total_bin_,
+          cuda_all_feature_fix_sub_info_.RawDataReadOnly(),
+          pair_descs,
+          hist_buffer_for_num_bit_change_.RawData(),
+          any_feature_unused_bytree_ ? cuda_is_feature_used_bytree_.RawDataReadOnly() : nullptr,
+          dls);
+      }
+      CUDASUCCESS_OR_FATAL(cudaPeekAtLastError());
     } else if (FixSubtractMaskedEnabled() && live_tree && LiveGridPays(FixSubtractMaskedGridX(), num_pairs)) {
       fix_route = "live-masked";
       const dim3 grid(FixSubtractMaskedGridX(), LiveGridRows(FixSubtractMaskedGridX(), num_pairs));

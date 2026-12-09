@@ -1625,6 +1625,10 @@ class CUDAHistogramConstructor {
    *  fused small-leaf fix+subtract kernel's subtract blocks skip these (the fix
    *  blocks own them) */
   CUDAVector<uint8_t> cuda_fix_mfb_mask_;
+  // Packed (bin_start, meta) per feature for fused 1-warp-per-feature fix+subtract (span <= 256).
+  CUDAVector<uint32_t> cuda_all_feature_fix_sub_info_;
+  bool all_feature_warp_fix_sub_ok_ = false;
+  bool warp_fix_only_ok_ = false;
   /*! \brief fix_subtract_masked's block size: the widest need-fix feature's power-of-two bin count, at least
    *  kFixSubtractMaskedMinBlock and at most FIX_HISTOGRAM_BLOCK_SIZE (the fix loop strides over wider features) */
   static constexpr int kFixSubtractMaskedMinBlock = 128;
