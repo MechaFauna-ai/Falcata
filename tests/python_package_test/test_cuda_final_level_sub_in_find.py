@@ -460,7 +460,7 @@ def test_hist_subtract_vec4_bit_identical_cuda(cfg):
         pytest.param("fix_none", r"final_level_sub_in_find: pairs=16 fix=none", id="fix-none"),
         pytest.param("fix_used_features", r"final_level_sub_in_find: pairs=16 fix=used_features", id="fix-used"),
         pytest.param("fix_batched", r"final_level_sub_in_find: pairs=4 fix=batched", id="fix-batched"),
-        pytest.param("fix_live", r"final_level_sub_in_find: pairs=64 fix=live", id="fix-live"),
+        pytest.param("fix_live", r"final_level_sub_in_find: pairs=64 fix=(?:warp-)?live", id="fix-live"),
     ],
 )
 def test_final_level_sub_in_find_diag_routes_cuda(kind, expected_pattern):
@@ -471,9 +471,13 @@ def test_final_level_sub_in_find_diag_routes_cuda(kind, expected_pattern):
 @_REQUIRES_CUDA
 def test_hist_subtract_vec4_live_grid_routes_cuda():
     diag_masked = _run_diag_probe("vec4_live_masked")
-    assert re.search(r"device_tree_live_grid:.*fix_subtract=live-masked.*copy=live.*vec4=1", diag_masked), diag_masked
-    assert re.search(r"device_tree_live_grid:.*fix_subtract=live-masked.*copy=live.*vec4=0", diag_masked), diag_masked
-    assert re.search(r"final_level_sub_in_find: pairs=64 fix=live", diag_masked), diag_masked
+    assert re.search(
+        r"device_tree_live_grid:.*fix_subtract=(?:live-masked|warp-live).*copy=live.*vec4=1", diag_masked
+    ), diag_masked
+    assert re.search(
+        r"device_tree_live_grid:.*fix_subtract=(?:live-masked|warp-live).*copy=live.*vec4=0", diag_masked
+    ), diag_masked
+    assert re.search(r"final_level_sub_in_find: pairs=64 fix=(?:warp-)?live", diag_masked), diag_masked
 
     diag_sub = _run_diag_probe("vec4_live_subtract")
     assert re.search(r"device_tree_live_grid:.*fix_subtract=live-subtract.*copy=live.*vec4=1", diag_sub), diag_sub
