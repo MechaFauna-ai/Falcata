@@ -1235,7 +1235,11 @@ __device__ __forceinline__ void HybridGenBitChunk(
   uint16_t* block_to_left_offset,
   data_size_t* block_to_left_offset_buffer,
   data_size_t* block_to_right_offset_buffer,
-  uint16_t* shared_mem_buffer) {
+  uint32_t* shared_mem_buffer) {
+  static_assert(BLOCK == 0 || (BLOCK >= WARPSIZE && BLOCK % WARPSIZE == 0),
+                "BLOCK must be a positive multiple of WARPSIZE");
+  static_assert(BLOCK == 0 || (ROWS * BLOCK) / WARPSIZE <= WARPSIZE,
+                "chunk_words must fit in shared_mem_buffer[WARPSIZE]");
   const unsigned int block_dim = BLOCK > 0 ? static_cast<unsigned int>(BLOCK) : blockDim.x;
   const unsigned int chunk_rows = ROWS * block_dim;
   const unsigned int words_per_pass = block_dim / WARPSIZE;
@@ -1261,6 +1265,36 @@ __device__ __forceinline__ void HybridGenBitChunk(
   // stored per (descriptor, block) slot -- d.block_offset_start is a unique
   // monotone per-desc slot base in both the host flat path and the graph path
   uint32_t* bit_words = reinterpret_cast<uint32_t*>(block_to_left_offset);
+  uint32_t block_left = 0;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+  // Stage ballot words in shared memory so Warp 0 issues a single coalesced
+  // 128-byte global store (instead of 32 uncoalesced 4-byte stores) and
+  // reduces block_left via warp shuffles instead of 32 serial SMEM loads.
+#pragma unroll
+  for (int k = 0; k < ROWS; ++k) {
+    const uint16_t to_left = global_data_index[k] >= 0 ? HybridGenBitVectorDecision(d, bin[k]) : 0;
+    const uint32_t ballot = __ballot_sync(0xffffffffu, to_left != 0);
+    const unsigned int word = k * words_per_pass + warp;
+    if (lane == 0) {
+      shared_mem_buffer[word] = ballot;
+    }
+  }
+  __syncthreads();
+  if (warp == 0) {
+    uint32_t cnt = 0u;
+    const size_t base = (static_cast<size_t>(d.block_offset_start) + block_x) * chunk_words;
+    for (unsigned int w = lane; w < chunk_words; w += WARPSIZE) {
+      const uint32_t b = shared_mem_buffer[w];
+      bit_words[base + w] = b;
+      cnt += static_cast<uint32_t>(__popc(b));
+    }
+#pragma unroll
+    for (unsigned int off = WARPSIZE / 2; off > 0; off >>= 1) {
+      cnt += __shfl_down_sync(0xffffffffu, cnt, off);
+    }
+    block_left = cnt;
+  }
+#else
 #pragma unroll
   for (int k = 0; k < ROWS; ++k) {
     const uint16_t to_left = global_data_index[k] >= 0 ? HybridGenBitVectorDecision(d, bin[k]) : 0;
@@ -1269,15 +1303,17 @@ __device__ __forceinline__ void HybridGenBitChunk(
     if (lane == 0) {
       bit_words[(static_cast<size_t>(d.block_offset_start) + block_x) * chunk_words + word] = ballot;
       // block totals for the aggregate kernel (unchanged layout)
-      shared_mem_buffer[word] = static_cast<uint16_t>(__popc(ballot));
+      shared_mem_buffer[word] = static_cast<uint32_t>(__popc(ballot));
     }
   }
   __syncthreads();
   if (threadIdx.x == 0) {
-    uint32_t block_left = 0;
     for (unsigned int w = 0; w < chunk_words; ++w) {
       block_left += shared_mem_buffer[w];
     }
+  }
+#endif
+  if (threadIdx.x == 0) {
     const data_size_t num_data_in_block =
       (static_cast<data_size_t>(block_x) + 1) * static_cast<data_size_t>(chunk_rows) <= d.num_data_in_leaf ?
         static_cast<data_size_t>(chunk_rows) :
@@ -1306,7 +1342,7 @@ __global__ void HybridGenBitVectorUpdateLeafIndexBatchKernel(
   const int total_flat_blocks_param,
   const CUDADeviceLevelState* dls) {
   PdlLaunchDependents();  // cuda_plan key pdl_level_chain: the next level-chain kernel may get resident
-  __shared__ uint16_t shared_mem_buffer[WARPSIZE];
+  __shared__ uint32_t shared_mem_buffer[WARPSIZE];
   (void)cuda_data_index_to_leaf_index;
   // cuda_plan key device_levels: the level's split count and chunks from the device (the launch is worst-case)
   const int num_split_descs = dls != nullptr ? dls->live_splits : num_split_descs_param;
@@ -1476,7 +1512,7 @@ __global__ void __launch_bounds__(SPLIT_INDICES_BLOCK_SIZE_DATA_PARTITION / ROWS
   const int* genbit_flat_prefix = nullptr) {
   PdlLaunchDependents();  // cuda_plan key pdl_level_chain: the next level-chain kernel may get resident
   constexpr int kBlock = SPLIT_INDICES_BLOCK_SIZE_DATA_PARTITION / ROWS;
-  __shared__ uint16_t shared_mem_buffer[WARPSIZE];
+  __shared__ uint32_t shared_mem_buffer[WARPSIZE];
   // cuda_plan key device_levels: the level's split count and chunks from the device (the launch is worst-case)
   int num_split_descs = num_split_descs_param;
   int total_flat_blocks = total_flat_blocks_param;
