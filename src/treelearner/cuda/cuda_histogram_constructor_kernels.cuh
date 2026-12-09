@@ -3151,18 +3151,18 @@ __device__ __forceinline__ void ConstructDiscretizedHistogramDenseNarrowInner(
         const uint32_t word = __ldg(data_col + static_cast<size_t>(idx) * TX);
         if constexpr (USE_16BIT_HIST) {
           int32_t* h16 = reinterpret_cast<int32_t*>(smaller_leaf_splits->hist_in_leaf);
-          atomicAdd_system(h16 + off0 + (word & 0xffu), gj);
-          if (has1) atomicAdd_system(h16 + off1 + ((word >> 8) & 0xffu), gj);
-          if (has2) atomicAdd_system(h16 + off2 + ((word >> 16) & 0xffu), gj);
-          if (has3) atomicAdd_system(h16 + off3 + (word >> 24), gj);
+          atomicAdd(h16 + off0 + (word & 0xffu), gj);
+          if (has1) atomicAdd(h16 + off1 + ((word >> 8) & 0xffu), gj);
+          if (has2) atomicAdd(h16 + off2 + ((word >> 16) & 0xffu), gj);
+          if (has3) atomicAdd(h16 + off3 + (word >> 24), gj);
         } else {
           atomic_add_long_t* h64 = reinterpret_cast<atomic_add_long_t*>(smaller_leaf_splits->hist_in_leaf);
           const int64_t gh64 = (static_cast<int64_t>(static_cast<int16_t>(gj >> 16)) << 32) |
                                (static_cast<int64_t>(gj & 0x0000ffff));
-          atomicAdd_system(h64 + off0 + (word & 0xffu), (atomic_add_long_t)gh64);
-          if (has1) atomicAdd_system(h64 + off1 + ((word >> 8) & 0xffu), (atomic_add_long_t)gh64);
-          if (has2) atomicAdd_system(h64 + off2 + ((word >> 16) & 0xffu), (atomic_add_long_t)gh64);
-          if (has3) atomicAdd_system(h64 + off3 + (word >> 24), (atomic_add_long_t)gh64);
+          atomicAdd(h64 + off0 + (word & 0xffu), (atomic_add_long_t)gh64);
+          if (has1) atomicAdd(h64 + off1 + ((word >> 8) & 0xffu), (atomic_add_long_t)gh64);
+          if (has2) atomicAdd(h64 + off2 + ((word >> 16) & 0xffu), (atomic_add_long_t)gh64);
+          if (has3) atomicAdd(h64 + off3 + (word >> 24), (atomic_add_long_t)gh64);
         }
       }
     }
@@ -3199,7 +3199,15 @@ __device__ __forceinline__ void ConstructDiscretizedHistogramDenseNarrowInner(
     data_size_t inner_data_index = static_cast<data_size_t>(ty);
     const data_size_t* data_indices_ref_this_block = smaller_leaf_splits->data_indices_in_leaf + block_start;
 
+    // On sm_80+ (64K regs/SM), TX == 8 with kB = 8 uses ~72-96 regs and stays spill-free
+    // under __launch_bounds__(512, 1), preserving 8-row MLP. On sm < 800 (e.g. T4 sm_75),
+    // dropping to (512, 1) hurts occupancy, so shrink TX == 8 to kB = 4 to eliminate
+    // local-stack spills while keeping (512, 2). TX <= 4 always keeps kB = 8 and (512, 2).
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+    constexpr int kB = (TX == 8) ? 4 : 8;
+#else
     constexpr int kB = 8;
+#endif
     data_size_t i = 0;
     if constexpr (DIRECT) {
       for (; i + kB <= num_iteration_this; i += kB) {
@@ -3274,7 +3282,7 @@ __device__ __forceinline__ void ConstructDiscretizedHistogramDenseNarrowInner(
     for (uint32_t k = tid; k < num_items; k += nthreads) {
       const int32_t packed_grad_hess = shared_hist_packed[k];
       if (packed_grad_hess == 0) continue;
-      atomicAdd_system(feature_histogram_ptr + k, packed_grad_hess);
+      atomicAdd(feature_histogram_ptr + k, packed_grad_hess);
     }
   } else {
     atomic_add_long_t* feature_histogram_ptr =
@@ -3285,13 +3293,21 @@ __device__ __forceinline__ void ConstructDiscretizedHistogramDenseNarrowInner(
       const int64_t packed_grad_hess_int64 =
           (static_cast<int64_t>(static_cast<int16_t>(packed_grad_hess >> 16)) << 32) |
           (static_cast<int64_t>(packed_grad_hess & 0x0000ffff));
-      atomicAdd_system(feature_histogram_ptr + k, (atomic_add_long_t)(packed_grad_hess_int64));
+      atomicAdd(feature_histogram_ptr + k, (atomic_add_long_t)(packed_grad_hess_int64));
     }
   }
 }
 
+// On sm_80+, TX == 8 with kB = 8 needs ~72-96 regs and spills 40-56B to local stack under
+// (512, 2); relaxing TX == 8 to (512, 1) eliminates all spills (STACK:0) while keeping 8-row MLP.
+// On sm < 800, TX == 8 uses kB = 4 instead so (512, 2) occupancy is preserved with STACK:0.
+// TX <= 4 keeps (512, 2) and kB = 8 on all architectures.
 template <int TX, bool DL, bool DIRECT>
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+__global__ void __launch_bounds__(512, TX == 8 ? 1 : 2) CUDAConstructDiscretizedHistogramDenseNarrowKernel(
+#else
 __global__ void __launch_bounds__(512, 2) CUDAConstructDiscretizedHistogramDenseNarrowKernel(
+#endif
     const CUDAHybridPairDescriptor* pair_descs,
     const int32_t* __restrict__ cuda_gradients_and_hessians,
     const uint32_t* __restrict__ data_u32,
