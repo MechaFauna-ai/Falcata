@@ -580,6 +580,16 @@ class FALCATA_EXPORT Boosting {
   virtual std::string ParserConfigStr() const = 0;
 
   /*!
+  * \brief Dump a single tree and minimal model metadata to json format string
+  * \param tree_index Zero-based index of the tree to dump
+  * \return Json format string containing model metadata and the single tree
+  */
+  virtual std::string DumpSingleTree(int /*tree_index*/) const {
+    Log::Fatal("DumpSingleTree is not implemented for this boosting type");
+    return std::string();
+  }
+
+  /*!
   * \brief Deep-copy this boosting model in memory, detached from any training or validation datasets.
   * \param start_iteration Start iteration to include (clamped to [0, total_iterations]).
   * \param num_iteration Number of iterations to include (<= 0 means all remaining iterations).

@@ -12,11 +12,13 @@
 from .libpath import _LIB  # isort: skip
 
 import abc
+import codecs
 import ctypes
 import importlib
 import inspect
 import io
 import json
+import operator
 import os
 import warnings
 from collections import OrderedDict
@@ -4817,6 +4819,16 @@ _FALCATA_CustomEvalFunction = Union[
 ]
 
 
+def _decode_owned_utf8(out_str: ctypes.c_void_p, out_len: int) -> str:
+    try:
+        if out_len <= 0 or not out_str.value:
+            return ""
+        buf = (ctypes.c_char * out_len).from_address(out_str.value)
+        return codecs.utf_8_decode(buf)[0]
+    finally:
+        _LIB.FLC_FreeOwnedBuffer(out_str)
+
+
 class Booster:
     """Booster in Falcata."""
 
@@ -6712,38 +6724,19 @@ class Booster:
         if num_iteration is None:
             num_iteration = self.best_iteration
         importance_type_int = _FEATURE_IMPORTANCE_TYPE_MAPPER[importance_type]
-        buffer_len = 1 << 20
-        tmp_out_len = ctypes.c_int64(0)
-        string_buffer = ctypes.create_string_buffer(buffer_len)
-        ptr_string_buffer = ctypes.c_char_p(ctypes.addressof(string_buffer))
+        out_len = ctypes.c_int64(0)
+        out_str = ctypes.c_void_p()
         _safe_call(
-            _LIB.FLC_BoosterSaveModelToString(
+            _LIB.FLC_BoosterSaveModelToStringOwned(
                 self._handle,
                 ctypes.c_int(start_iteration),
                 ctypes.c_int(num_iteration),
                 ctypes.c_int(importance_type_int),
-                ctypes.c_int64(buffer_len),
-                ctypes.byref(tmp_out_len),
-                ptr_string_buffer,
+                ctypes.byref(out_len),
+                ctypes.byref(out_str),
             )
         )
-        actual_len = tmp_out_len.value
-        # if buffer length is not long enough, re-allocate a buffer
-        if actual_len > buffer_len:
-            string_buffer = ctypes.create_string_buffer(actual_len)
-            ptr_string_buffer = ctypes.c_char_p(ctypes.addressof(string_buffer))
-            _safe_call(
-                _LIB.FLC_BoosterSaveModelToString(
-                    self._handle,
-                    ctypes.c_int(start_iteration),
-                    ctypes.c_int(num_iteration),
-                    ctypes.c_int(importance_type_int),
-                    ctypes.c_int64(actual_len),
-                    ctypes.byref(tmp_out_len),
-                    ptr_string_buffer,
-                )
-            )
-        ret = string_buffer.value.decode("utf-8")
+        ret = _decode_owned_utf8(out_str, out_len.value)
         ret += _dump_pandas_categorical(self.pandas_categorical)
         return ret
 
@@ -6786,44 +6779,58 @@ class Booster:
         if num_iteration is None:
             num_iteration = self.best_iteration
         importance_type_int = _FEATURE_IMPORTANCE_TYPE_MAPPER[importance_type]
-        buffer_len = 1 << 20
-        tmp_out_len = ctypes.c_int64(0)
-        string_buffer = ctypes.create_string_buffer(buffer_len)
-        ptr_string_buffer = ctypes.c_char_p(ctypes.addressof(string_buffer))
+        out_len = ctypes.c_int64(0)
+        out_str = ctypes.c_void_p()
         _safe_call(
-            _LIB.FLC_BoosterDumpModel(
+            _LIB.FLC_BoosterDumpModelOwned(
                 self._handle,
                 ctypes.c_int(start_iteration),
                 ctypes.c_int(num_iteration),
                 ctypes.c_int(importance_type_int),
-                ctypes.c_int64(buffer_len),
-                ctypes.byref(tmp_out_len),
-                ptr_string_buffer,
+                ctypes.byref(out_len),
+                ctypes.byref(out_str),
             )
         )
-        actual_len = tmp_out_len.value
-        # if buffer length is not long enough, reallocate a buffer
-        if actual_len > buffer_len:
-            string_buffer = ctypes.create_string_buffer(actual_len)
-            ptr_string_buffer = ctypes.c_char_p(ctypes.addressof(string_buffer))
-            _safe_call(
-                _LIB.FLC_BoosterDumpModel(
-                    self._handle,
-                    ctypes.c_int(start_iteration),
-                    ctypes.c_int(num_iteration),
-                    ctypes.c_int(importance_type_int),
-                    ctypes.c_int64(actual_len),
-                    ctypes.byref(tmp_out_len),
-                    ptr_string_buffer,
-                )
-            )
-        ret = json.loads(string_buffer.value.decode("utf-8"), object_hook=object_hook)
+        json_str = _decode_owned_utf8(out_str, out_len.value)
+        ret = json.loads(json_str, object_hook=object_hook)
         ret["pandas_categorical"] = json.loads(
             json.dumps(
                 self.pandas_categorical,
                 default=_json_default_with_numpy,
             )
         )
+        return ret
+
+    def _dump_single_tree(
+        self,
+        tree_index: int,
+        object_hook: Optional[Callable[[Dict[str, Any]], Dict[str, Any]]] = None,
+    ) -> Dict[str, Any]:
+        """Dump a single tree and minimal model metadata to JSON format."""
+        tree_index = operator.index(tree_index)
+        if tree_index < -0x80000000 or tree_index > 0x7FFFFFFF:
+            raise FalcataError(f"Tree index {tree_index} is out of range")
+        out_len = ctypes.c_int64(0)
+        out_str = ctypes.c_void_p()
+        _safe_call(
+            _LIB.FLC_BoosterDumpSingleTreeOwned(
+                self._handle,
+                ctypes.c_int(tree_index),
+                ctypes.byref(out_len),
+                ctypes.byref(out_str),
+            )
+        )
+        json_str = _decode_owned_utf8(out_str, out_len.value)
+        ret = json.loads(json_str, object_hook=object_hook)
+        if self.pandas_categorical is None:
+            ret["pandas_categorical"] = None
+        else:
+            ret["pandas_categorical"] = json.loads(
+                json.dumps(
+                    self.pandas_categorical,
+                    default=_json_default_with_numpy,
+                )
+            )
         return ret
 
     def _trained_on_cuda(self) -> bool:

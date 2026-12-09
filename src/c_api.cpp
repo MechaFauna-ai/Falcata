@@ -1123,6 +1123,11 @@ std::string Booster::DumpModel(int start_iteration, int num_iteration,
                               feature_importance_type);
 }
 
+std::string Booster::DumpSingleTree(int tree_index) const {
+  SHARED_LOCK(mutex_)
+  return boosting_->DumpSingleTree(tree_index);
+}
+
 void Booster::GetTreesToDataFrameSizes(int start_iteration,
                               int num_iteration,
                               int64_t* out_num_nodes,
@@ -1744,6 +1749,20 @@ int FLC_BoosterSaveModel(BoosterHandle handle,
   API_END();
 }
 
+namespace {
+
+void CopyStringToOwnedBuffer(const std::string& str, int64_t* out_len, char** out_str) {
+  std::unique_ptr<char[]> owned(new char[str.size() + 1]);
+  if (!str.empty()) {
+    std::memcpy(owned.get(), str.data(), str.size());
+  }
+  owned[str.size()] = '\0';
+  *out_len = static_cast<int64_t>(str.size());
+  *out_str = owned.release();
+}
+
+}  // namespace
+
 int FLC_BoosterSaveModelToString(BoosterHandle handle,
                                   int start_iteration,
                                   int num_iteration,
@@ -1759,6 +1778,29 @@ int FLC_BoosterSaveModelToString(BoosterHandle handle,
   if (*out_len <= buffer_len) {
     std::memcpy(out_str, model.c_str(), *out_len);
   }
+  API_END();
+}
+
+int FLC_BoosterSaveModelToStringOwned(BoosterHandle handle,
+                                      int start_iteration,
+                                      int num_iteration,
+                                      int feature_importance_type,
+                                      int64_t* out_len,
+                                      char** out_str) {
+  API_BEGIN();
+  if (out_len != nullptr) {
+    *out_len = 0;
+  }
+  if (out_str != nullptr) {
+    *out_str = nullptr;
+  }
+  CHECK_NOTNULL(handle);
+  CHECK_NOTNULL(out_len);
+  CHECK_NOTNULL(out_str);
+  Booster* ref_booster = reinterpret_cast<Booster*>(handle);
+  std::string model = ref_booster->SaveModelToString(
+      start_iteration, num_iteration, feature_importance_type);
+  CopyStringToOwnedBuffer(model, out_len, out_str);
   API_END();
 }
 
@@ -2011,6 +2053,49 @@ int FLC_BoosterDumpModel(BoosterHandle handle,
   if (*out_len <= buffer_len) {
     std::memcpy(out_str, model.c_str(), *out_len);
   }
+  API_END();
+}
+
+int FLC_BoosterDumpModelOwned(BoosterHandle handle,
+                              int start_iteration,
+                              int num_iteration,
+                              int feature_importance_type,
+                              int64_t* out_len,
+                              char** out_str) {
+  API_BEGIN();
+  if (out_len != nullptr) {
+    *out_len = 0;
+  }
+  if (out_str != nullptr) {
+    *out_str = nullptr;
+  }
+  CHECK_NOTNULL(handle);
+  CHECK_NOTNULL(out_len);
+  CHECK_NOTNULL(out_str);
+  Booster* ref_booster = reinterpret_cast<Booster*>(handle);
+  std::string model = ref_booster->DumpModel(start_iteration, num_iteration,
+                                             feature_importance_type);
+  CopyStringToOwnedBuffer(model, out_len, out_str);
+  API_END();
+}
+
+int FLC_BoosterDumpSingleTreeOwned(BoosterHandle handle,
+                                   int tree_index,
+                                   int64_t* out_len,
+                                   char** out_str) {
+  API_BEGIN();
+  if (out_len != nullptr) {
+    *out_len = 0;
+  }
+  if (out_str != nullptr) {
+    *out_str = nullptr;
+  }
+  CHECK_NOTNULL(handle);
+  CHECK_NOTNULL(out_len);
+  CHECK_NOTNULL(out_str);
+  Booster* ref_booster = reinterpret_cast<Booster*>(handle);
+  std::string model = ref_booster->DumpSingleTree(tree_index);
+  CopyStringToOwnedBuffer(model, out_len, out_str);
   API_END();
 }
 

@@ -441,6 +441,8 @@ class GBDT : public GBDTBase {
   std::string DumpModel(int start_iteration, int num_iteration,
                         int feature_importance_type) const override;
 
+  std::string DumpSingleTree(int tree_index) const override;
+
   void GetTreesToDataFrameSizes(int start_iteration,
                                 int num_iteration,
                                 int64_t* out_num_nodes,
@@ -755,6 +757,11 @@ class GBDT : public GBDTBase {
   std::string OutputMetric(int iter);
 
   virtual double BoostFromAverage(int class_id, bool update_scorer);
+
+  /*!
+  * \brief Write common JSON header fields shared by DumpModel and DumpSingleTree.
+  */
+  void WriteModelJsonHeader(std::ostream* str_buf) const;
 
   /*!
   * \brief Reset gradient buffers, must be called after sample strategy is reset

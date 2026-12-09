@@ -285,6 +285,8 @@ class Booster {
   std::string DumpModel(int start_iteration, int num_iteration,
                         int feature_importance_type) const;
 
+  std::string DumpSingleTree(int tree_index) const;
+
   void GetTreesToDataFrameSizes(int start_iteration,
                                 int num_iteration,
                                 int64_t* out_num_nodes,
