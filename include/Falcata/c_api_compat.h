@@ -75,6 +75,7 @@ inline int LGBM_BoosterGetLeafValueDim(BoosterHandle handle, int* out) { return 
 inline int LGBM_BoosterCreate(const DatasetHandle train_data, const char* parameters, BoosterHandle* out) { return FLC_BoosterCreate(train_data, parameters, out); }
 inline int LGBM_BoosterCreateFromModelfile(const char* filename, int* out_num_iterations, BoosterHandle* out) { return FLC_BoosterCreateFromModelfile(filename, out_num_iterations, out); }
 inline int LGBM_BoosterLoadModelFromString(const char* model_str, int* out_num_iterations, BoosterHandle* out) { return FLC_BoosterLoadModelFromString(model_str, out_num_iterations, out); }
+inline int LGBM_BoosterClone(BoosterHandle handle, int start_iteration, int num_iteration, BoosterHandle* out) { return FLC_BoosterClone(handle, start_iteration, num_iteration, out); }
 inline int LGBM_BoosterGetLoadedParam(BoosterHandle handle, int64_t buffer_len, int64_t* out_len, char* out_str) { return FLC_BoosterGetLoadedParam(handle, buffer_len, out_len, out_str); }
 inline int LGBM_BoosterFree(BoosterHandle handle) { return FLC_BoosterFree(handle); }
 inline int LGBM_BoosterShuffleModels(BoosterHandle handle, int start_iter, int end_iter) { return FLC_BoosterShuffleModels(handle, start_iter, end_iter); }

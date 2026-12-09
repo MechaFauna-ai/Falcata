@@ -42,6 +42,15 @@ Booster::Booster(const char* filename) {
   boosting_.reset(Boosting::CreateBoosting("gbdt", filename, std::string("cpu"), 0));
 }
 
+Booster::Booster(std::unique_ptr<Boosting> boosting)
+    : boosting_(std::move(boosting)) {}
+
+std::unique_ptr<Booster> Booster::Clone(int start_iteration, int num_iteration) const {
+  SHARED_LOCK(mutex_)
+  return std::unique_ptr<Booster>(
+      new Booster(boosting_->Clone(start_iteration, num_iteration)));
+}
+
 Booster::Booster(const Dataset* train_data,
         const char* parameters) {
   auto param = Config::Str2Map(parameters);
@@ -1011,6 +1020,20 @@ int FLC_BoosterLoadModelFromString(
   auto ret = std::unique_ptr<Booster>(new Booster(nullptr));
   ret->LoadModelFromString(model_str);
   *out_num_iterations = ret->GetBoosting()->GetCurrentIteration();
+  *out = ret.release();
+  API_END();
+}
+
+int FLC_BoosterClone(
+  BoosterHandle handle,
+  int start_iteration,
+  int num_iteration,
+  BoosterHandle* out) {
+  API_BEGIN();
+  CHECK_NOTNULL(handle);
+  CHECK_NOTNULL(out);
+  const Booster* ref_booster = reinterpret_cast<const Booster*>(handle);
+  auto ret = ref_booster->Clone(start_iteration, num_iteration);
   *out = ret.release();
   API_END();
 }

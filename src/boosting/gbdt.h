@@ -524,6 +524,11 @@ class GBDT : public GBDTBase {
   bool LoadModelFromString(const char* buffer, size_t len) override;
 
   /*!
+  * \brief Deep-copy this model in memory, detached from training/validation datasets
+  */
+  std::unique_ptr<Boosting> Clone(int start_iteration, int num_iteration) const override;
+
+  /*!
   * \brief Calculate feature importances
   * \param num_iteration Number of model that want to use for feature importance, -1 means use all
   * \param importance_type: 0 for split, 1 for gain
@@ -669,6 +674,9 @@ class GBDT : public GBDTBase {
  protected:
   /*! \brief Stop training on a non-finite leaf output (a diverged or degenerate tree), as TrainOneIter does */
   static void CheckTreeOutputsAreFinite(const Tree* tree, int iter, int tree_id);
+
+  /*! \brief Format persisted model parameters (from config_ or loaded_parameter_). */
+  std::string FormatLoadedParameter() const;
 
   /*! \brief Validate per-tree output dimensions after model loading. */
   void ValidateLeafValueDimensions();

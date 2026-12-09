@@ -56,7 +56,11 @@ class Booster {
  public:
   explicit Booster(const char* filename);
 
+  explicit Booster(std::unique_ptr<Boosting> boosting);
+
   Booster(const Dataset* train_data, const char* parameters);
+
+  std::unique_ptr<Booster> Clone(int start_iteration, int num_iteration) const;
 
   void MergeFrom(const Booster* other);
 

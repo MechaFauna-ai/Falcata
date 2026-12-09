@@ -4983,9 +4983,45 @@ class Booster:
     def __copy__(self) -> "Booster":
         return self.__deepcopy__(None)
 
+    def _clone_handle(self, start_iteration: int = 0, num_iteration: int = -1) -> ctypes.c_void_p:
+        new_handle = ctypes.c_void_p()
+        _safe_call(
+            _LIB.FLC_BoosterClone(
+                self._handle,
+                ctypes.c_int(start_iteration),
+                ctypes.c_int(num_iteration),
+                ctypes.byref(new_handle),
+            )
+        )
+        return new_handle
+
+    def _clone_in_place(
+        self,
+        start_iteration: int,
+        num_iteration: int,
+    ) -> "Booster":
+        new_handle = self._clone_handle(
+            start_iteration=start_iteration,
+            num_iteration=num_iteration,
+        )
+        out_num_class = ctypes.c_int(0)
+        try:
+            _safe_call(_LIB.FLC_BoosterGetNumClasses(new_handle, ctypes.byref(out_num_class)))
+        except Exception:
+            _LIB.FLC_BoosterFree(new_handle)
+            raise
+        self._replace_model_handle(new_handle)
+        self.__num_class = out_num_class.value
+        self.pandas_categorical = deepcopy(self.pandas_categorical)
+        return self
+
     def __deepcopy__(self, *args: Any, **kwargs: Any) -> "Booster":
-        model_str = self.model_to_string(num_iteration=-1)
-        return Booster(model_str=model_str)
+        new_handle = self._clone_handle(start_iteration=0, num_iteration=-1)
+        cloned = Booster._from_handle(new_handle)
+        cloned.pandas_categorical = deepcopy(self.pandas_categorical)
+        cloned.best_iteration = self.best_iteration
+        cloned.best_score = deepcopy(self.best_score)
+        return cloned
 
     def __getstate__(self) -> Dict[str, Any]:
         this = self.__dict__.copy()
@@ -5102,9 +5138,9 @@ class Booster:
         """
         if self.__dict__.get("train_set") is not None:
             # The native training booster keeps pointers to its Datasets, which are freed with them: detach it
-            # first by reloading the model (as ``train()`` does with ``keep_training_booster=False``), so a later
-            # update(), reset_parameter() or eval_train() fails cleanly instead of reading the freed Datasets.
-            self.model_from_string(self.model_to_string(num_iteration=-1))
+            # first by cloning the model in memory (as ``train()`` does with ``keep_training_booster=False``), so a
+            # later update(), reset_parameter() or eval_train() fails cleanly instead of reading the freed Datasets.
+            self._clone_in_place(start_iteration=0, num_iteration=-1)
         self._drop_datasets()
         return self
 

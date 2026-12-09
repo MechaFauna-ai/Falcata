@@ -397,7 +397,7 @@ def train(
     for dataset_name, metric_name, metric_value, _ in evaluation_result_list:
         booster.best_score[dataset_name][metric_name] = metric_value
     if not keep_training_booster:
-        booster.model_from_string(booster.model_to_string()).free_dataset()
+        booster._clone_in_place(start_iteration=0, num_iteration=booster.best_iteration).free_dataset()
     return booster
 
 

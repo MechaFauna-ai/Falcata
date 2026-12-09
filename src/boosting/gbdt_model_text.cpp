@@ -13,6 +13,7 @@
 #include <cinttypes>
 #include <cstring>
 #include <limits>
+#include <memory>
 #include <string>
 #include <sstream>
 #include <unordered_map>
@@ -628,16 +629,10 @@ std::string GBDT::SaveModelToString(int start_iteration, int num_iteration, int 
   append_joined_strings(feature_infos_, &header);
   header.push_back('\n');
 
-  int num_used_model = static_cast<int>(models_.size());
-  int total_iteration = num_used_model / num_tree_per_iteration_;
-  start_iteration = std::max(start_iteration, 0);
-  start_iteration = std::min(start_iteration, total_iteration);
-  if (num_iteration > 0) {
-    int end_iteration = start_iteration + num_iteration;
-    num_used_model = std::min(end_iteration * num_tree_per_iteration_, num_used_model);
-  }
-
-  int start_model = start_iteration * num_tree_per_iteration_;
+  const auto model_range = ClampModelIterationRange(
+      models_.size(), num_tree_per_iteration_, start_iteration, num_iteration);
+  const int start_model = model_range.first;
+  const int num_used_model = model_range.second;
   const int num_trees = std::max(0, num_used_model - start_model);
 
   // Pre-format the common shrinkage once on the main thread so worker threads
@@ -709,23 +704,10 @@ std::string GBDT::SaveModelToString(int start_iteration, int num_iteration, int 
     CommonC::AppendIntToString(pairs[i].first, &footer);
     footer.push_back('\n');
   }
-  if (config_ != nullptr) {
+  const std::string param_dump = FormatLoadedParameter();
+  if (!param_dump.empty()) {
     footer.append("\nparameters:\n");
-    std::string param_dump = config_->ToString();
-    if (config_->device_type_from_auto) {
-      // the device was chosen by the unset-means-auto probe on THIS machine;
-      // a saved model is device-portable and must not pin that choice
-      const std::string from = "[device_type: " + config_->device_type + "]";
-      const size_t pos = param_dump.find(from);
-      if (pos != std::string::npos) {
-        param_dump.replace(pos, from.size(), "[device_type: cpu]");
-      }
-    }
     footer.append(param_dump);
-    footer.append("\nend of parameters\n");
-  } else if (!loaded_parameter_.empty()) {
-    footer.append("\nparameters:\n");
-    footer.append(loaded_parameter_);
     footer.append("\nend of parameters\n");
   }
   if (!parser_config_str_.empty()) {
@@ -1119,6 +1101,86 @@ bool GBDT::LoadModelFromString(const char* buffer, size_t len) {
   ss.clear();
   ss.str("");
   return true;
+}
+
+std::string GBDT::FormatLoadedParameter() const {
+  if (config_ != nullptr) {
+    std::string param_dump = config_->ToString();
+    if (config_->device_type_from_auto) {
+      // the device was chosen by the unset-means-auto probe on THIS machine;
+      // a saved model is device-portable and must not pin that choice
+      const std::string from = "[device_type: " + config_->device_type + "]";
+      const size_t pos = param_dump.find(from);
+      if (pos != std::string::npos) {
+        param_dump.replace(pos, from.size(), "[device_type: cpu]");
+      }
+    }
+    return param_dump;
+  }
+  return loaded_parameter_;
+}
+
+std::unique_ptr<Boosting> GBDT::Clone(int start_iteration, int num_iteration) const {
+  CHECK_GT(num_tree_per_iteration_, 0);
+  std::unique_ptr<GBDT> cloned(new GBDT());
+  cloned->num_data_ = 0;
+  cloned->start_iteration_for_pred_ = 0;
+  cloned->is_constant_hessian_ = false;
+  cloned->need_re_bagging_ = false;
+  cloned->balanced_bagging_ = false;
+
+  cloned->num_class_ = num_class_;
+  cloned->num_tree_per_iteration_ = num_tree_per_iteration_;
+  cloned->label_idx_ = label_idx_;
+  cloned->max_feature_idx_ = max_feature_idx_;
+  cloned->average_output_ = average_output_;
+  cloned->feature_names_ = feature_names_;
+  cloned->monotone_constraints_ = monotone_constraints_;
+  cloned->feature_infos_ = feature_infos_;
+  cloned->linear_tree_ = linear_tree_;
+  cloned->loaded_parameter_ = FormatLoadedParameter();
+  cloned->parser_config_str_ = parser_config_str_;
+  // Preserve FALB provenance flags so clones of models loaded without stats or
+  // diagnostics keep the TreeSHAP guard and split-importance fallback.
+  cloned->falb_without_stats_ = falb_without_stats_;
+  cloned->falb_without_diagnostics_ = falb_without_diagnostics_;
+
+  if (objective_function_ != nullptr) {
+    const std::string obj_str = objective_function_->ToString();
+    cloned->loaded_objective_.reset(
+        ObjectiveFunction::CreateObjectiveFunction(ParseObjectiveAlias(obj_str)));
+    cloned->objective_function_ = cloned->loaded_objective_.get();
+  }
+
+  const auto model_range = ClampModelIterationRange(
+      models_.size(), num_tree_per_iteration_, start_iteration, num_iteration);
+  const int start_model = model_range.first;
+  const int end_model = model_range.second;
+  const int num_trees = std::max(0, end_model - start_model);
+  cloned->models_.resize(static_cast<size_t>(num_trees));
+
+  OMP_INIT_EX();
+  #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static) if (num_trees >= 64)
+  for (int i = 0; i < num_trees; ++i) {
+    OMP_LOOP_EX_BEGIN();
+    cloned->models_[static_cast<size_t>(i)] =
+        models_[static_cast<size_t>(start_model + i)]->Clone();
+    OMP_LOOP_EX_END();
+  }
+  OMP_THROW_EX();
+
+  // Preserve source output layout even when the cloned iteration range is empty
+  // (e.g. a 0-tree or past-the-end slice of a vector-leaf model).
+  cloned->leaf_value_dim_ =
+      cloned->models_.empty() ? leaf_value_dim_ : cloned->models_.front()->leaf_value_dim();
+  cloned->vector_leaf_mode_ =
+      cloned->models_.empty() ? vector_leaf_mode_ : (cloned->leaf_value_dim_ > 1);
+  cloned->num_iteration_for_pred_ =
+      static_cast<int>(cloned->models_.size()) / cloned->num_tree_per_iteration_;
+  cloned->num_init_iteration_ = cloned->num_iteration_for_pred_;
+  cloned->iter_ = 0;
+
+  return cloned;
 }
 
 std::vector<double> GBDT::FeatureImportance(int num_iteration, int importance_type) const {

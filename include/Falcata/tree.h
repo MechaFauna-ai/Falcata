@@ -94,6 +94,11 @@ class Tree {
   */
   Tree(const char* str, size_t* used_len);
 
+  /*!
+  * \brief Deep-copy this tree for inference/serialization, omitting training-only dataset bin arrays.
+  */
+  std::unique_ptr<Tree> Clone() const;
+
   virtual ~Tree() noexcept = default;
 
   /*!
@@ -667,6 +672,8 @@ class Tree {
    *  the 16 host structure vectors once at final num_leaves_ instead of
    *  allocating max_leaves_ up front and calling shrink_to_fit() on every tree. */
   struct DeferredHostStorageTag {};
+
+  Tree() = default;
 
   Tree(int max_leaves, bool track_branch_features, bool is_linear,
        int leaf_value_dim, DeferredHostStorageTag, int reserve_leaves = 0);
