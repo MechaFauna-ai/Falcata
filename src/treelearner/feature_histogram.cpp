@@ -65,6 +65,74 @@ inline CatScratchBuffers& CatScratch() {
   return buf;
 }
 
+int SortCategoriesByCtr(const hist_t* data, int bin_start, int bin_end,
+                        double cnt_factor, double cat_smooth,
+                        std::vector<CatSortItem>* cat_sort_buf) {
+  cat_sort_buf->clear();
+  bool has_nan = false;
+  for (int i = bin_start; i < bin_end; ++i) {
+    const double hess = GET_HESS(data, i);
+    if (Common::RoundInt(hess * cnt_factor) >= cat_smooth) {
+      const double ctr = GET_GRAD(data, i) / (hess + cat_smooth);
+      if (std::isnan(ctr)) {
+        has_nan = true;
+      }
+      cat_sort_buf->push_back({ctr, i});
+    }
+  }
+  if (!has_nan) {
+    // cat_sort_buf is populated in strictly increasing idx order, so breaking
+    // ctr ties by idx matches std::stable_sort bit-for-bit without heap scratch.
+    std::sort(
+        cat_sort_buf->begin(), cat_sort_buf->end(),
+        [](const CatSortItem& a, const CatSortItem& b) {
+          return (a.ctr < b.ctr) || (a.ctr == b.ctr && a.idx < b.idx);
+        });
+  } else {
+    std::stable_sort(
+        cat_sort_buf->begin(), cat_sort_buf->end(),
+        [](const CatSortItem& a, const CatSortItem& b) {
+          const bool a_nan = std::isnan(a.ctr);
+          const bool b_nan = std::isnan(b.ctr);
+          if (a_nan || b_nan) {
+            return !a_nan && b_nan;
+          }
+          return a.ctr < b.ctr;
+        });
+  }
+  return static_cast<int>(cat_sort_buf->size());
+}
+
+void WriteCategoricalThresholds(bool use_onehot, bool use_random_search,
+                                int best_threshold, int best_dir, int used_bin,
+                                int8_t offset, const CatScratchBuffers& scratch,
+                                SplitInfo* output) {
+  if (use_onehot) {
+    output->num_cat_threshold = 1;
+    output->cat_threshold.assign(1, static_cast<uint32_t>(best_threshold + offset));
+  } else if (use_random_search) {
+    output->num_cat_threshold = best_threshold + 1;
+    output->cat_threshold.resize(output->num_cat_threshold);
+    const auto& best_subset = scratch.best_subset;
+    for (int i = 0; i < output->num_cat_threshold; ++i) {
+      output->cat_threshold[i] = static_cast<uint32_t>(best_subset[i] + offset);
+    }
+  } else {
+    output->num_cat_threshold = best_threshold + 1;
+    output->cat_threshold.resize(output->num_cat_threshold);
+    const auto& cat_sort_buf = scratch.sort_buf;
+    if (best_dir == 1) {
+      for (int i = 0; i < output->num_cat_threshold; ++i) {
+        output->cat_threshold[i] = static_cast<uint32_t>(cat_sort_buf[i].idx + offset);
+      }
+    } else {
+      for (int i = 0; i < output->num_cat_threshold; ++i) {
+        output->cat_threshold[i] = static_cast<uint32_t>(cat_sort_buf[used_bin - 1 - i].idx + offset);
+      }
+    }
+  }
+}
+
 }  // namespace
 
 template <bool USE_RAND, bool USE_MC, bool USE_L1, bool USE_MAX_OUTPUT,
@@ -322,42 +390,9 @@ void FeatureHistogram::FindBestThresholdCategoricalInner(double sum_gradient,
     }
   } else {
     auto& cat_sort_buf = scratch.sort_buf;
-    cat_sort_buf.clear();
-    bool has_nan = false;
-    for (int i = bin_start; i < bin_end; ++i) {
-      const double hess = GET_HESS(data, i);
-      if (Common::RoundInt(hess * cnt_factor) >= cat_smooth) {
-        const double ctr = GET_GRAD(data, i) / (hess + cat_smooth);
-        if (std::isnan(ctr)) {
-          has_nan = true;
-        }
-        cat_sort_buf.push_back({ctr, i});
-      }
-    }
-    used_bin = static_cast<int>(cat_sort_buf.size());
+    used_bin = SortCategoriesByCtr(data, bin_start, bin_end, cnt_factor, cat_smooth, &cat_sort_buf);
 
     l2 += config->cat_l2;
-
-    if (!has_nan) {
-      // cat_sort_buf is populated in strictly increasing idx order, so breaking
-      // ctr ties by idx matches std::stable_sort bit-for-bit without heap scratch.
-      std::sort(
-          cat_sort_buf.begin(), cat_sort_buf.end(),
-          [](const CatSortItem& a, const CatSortItem& b) {
-            return (a.ctr < b.ctr) || (a.ctr == b.ctr && a.idx < b.idx);
-          });
-    } else {
-      std::stable_sort(
-          cat_sort_buf.begin(), cat_sort_buf.end(),
-          [](const CatSortItem& a, const CatSortItem& b) {
-            const bool a_nan = std::isnan(a.ctr);
-            const bool b_nan = std::isnan(b.ctr);
-            if (a_nan || b_nan) {
-              return !a_nan && b_nan;
-            }
-            return a.ctr < b.ctr;
-          });
-    }
 
     const int find_direction[2] = {1, -1};
     const int start_position[2] = {0, used_bin - 1};
@@ -466,30 +501,8 @@ void FeatureHistogram::FindBestThresholdCategoricalInner(double sum_gradient,
     output->right_sum_hessian =
         sum_hessian - best_sum_left_hessian - kEpsilon;
     output->gain = best_gain - min_gain_shift;
-    if (use_onehot) {
-      output->num_cat_threshold = 1;
-      output->cat_threshold.assign(1, static_cast<uint32_t>(best_threshold + offset));
-    } else if (use_random_search) {
-      output->num_cat_threshold = best_threshold + 1;
-      output->cat_threshold.resize(output->num_cat_threshold);
-      const auto& best_subset = scratch.best_subset;
-      for (int i = 0; i < output->num_cat_threshold; ++i) {
-        output->cat_threshold[i] = static_cast<uint32_t>(best_subset[i] + offset);
-      }
-    } else {
-      output->num_cat_threshold = best_threshold + 1;
-      output->cat_threshold.resize(output->num_cat_threshold);
-      const auto& cat_sort_buf = scratch.sort_buf;
-      if (best_dir == 1) {
-        for (int i = 0; i < output->num_cat_threshold; ++i) {
-          output->cat_threshold[i] = static_cast<uint32_t>(cat_sort_buf[i].idx + offset);
-        }
-      } else {
-        for (int i = 0; i < output->num_cat_threshold; ++i) {
-          output->cat_threshold[i] = static_cast<uint32_t>(cat_sort_buf[used_bin - 1 - i].idx + offset);
-        }
-      }
-    }
+    WriteCategoricalThresholds(use_onehot, use_random_search, best_threshold, best_dir,
+                               used_bin, offset, scratch, output);
     output->monotone_type = 0;
   }
 }

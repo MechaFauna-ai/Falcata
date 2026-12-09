@@ -745,15 +745,15 @@ endif()
 # stranding them at the tail of parallel builds.
 set(
     FLC_SOURCES
-      src/io/bin.cpp
-      src/treelearner/feature_histogram.cpp
       src/io/dataset.cpp
       src/metric/metric.cpp
+      src/treelearner/feature_histogram_numerical.cpp
       src/io/tree.cpp
       src/objective/objective_function.cpp
       src/io/dataset_loader.cpp
       src/boosting/gbdt_prediction.cpp
-      src/treelearner/feature_histogram_numerical.cpp
+      src/io/multi_val_sparse_bin.cpp
+      src/treelearner/feature_histogram.cpp
       src/boosting/boosting.cpp
       src/boosting/gbdt_model_binary.cpp
       src/boosting/gbdt_model_import.cpp
@@ -761,12 +761,16 @@ set(
       src/boosting/gbdt.cpp
       src/boosting/prediction_early_stop.cpp
       src/boosting/sample_strategy.cpp
+      src/io/bin.cpp
       src/io/config_auto.cpp
       src/io/config.cpp
+      src/io/dense_bin.cpp
       src/io/file_io.cpp
       src/io/json11.cpp
       src/io/metadata.cpp
+      src/io/multi_val_dense_bin.cpp
       src/io/parser.cpp
+      src/io/sparse_bin.cpp
       src/io/train_share_states.cpp
       src/metric/dcg_calculator.cpp
       src/network/linker_topo.cpp
@@ -792,7 +796,15 @@ set(
       src/boosting/cuda/cuda_score_updater.cu
       src/boosting/cuda/cuda_predictor.cpp
       src/boosting/cuda/cuda_predictor.cu
-      src/boosting/cuda/cuda_predictor_raw.cu
+      src/boosting/cuda/cuda_predictor_leaf.cu
+      src/boosting/cuda/cuda_predictor_contrib_float.cu
+      src/boosting/cuda/cuda_predictor_contrib_double.cu
+      src/boosting/cuda/cuda_predictor_raw_float.cu
+      src/boosting/cuda/cuda_predictor_raw_double.cu
+      src/boosting/cuda/cuda_predictor_vector_float.cu
+      src/boosting/cuda/cuda_predictor_vector_float_cat.cu
+      src/boosting/cuda/cuda_predictor_vector_double.cu
+      src/boosting/cuda/cuda_predictor_vector_double_cat.cu
       src/boosting/cuda/cuda_predictor_pairwise_float.cu
       src/boosting/cuda/cuda_predictor_pairwise_float_cat.cu
       src/boosting/cuda/cuda_predictor_pairwise_double.cu
@@ -811,6 +823,9 @@ set(
       src/objective/cuda/cuda_regression_objective.cpp
       src/objective/cuda/cuda_binary_objective.cu
       src/objective/cuda/cuda_multiclass_objective.cu
+      src/objective/cuda/cuda_multiclass_objective_registers.cu
+      src/objective/cuda/cuda_multiclass_objective_lean_unweighted.cu
+      src/objective/cuda/cuda_multiclass_objective_lean_weighted.cu
       src/objective/cuda/cuda_rank_objective.cu
       src/objective/cuda/cuda_regression_objective.cu
       src/treelearner/cuda/cuda_best_split_finder.cpp
@@ -1167,11 +1182,6 @@ if(USE_PCH_LIB)
     <Falcata/config.h>
     <Falcata/bin.h>
   )
-endif()
-# bin.cpp dominates the parallel CPU critical path (~19s of template instantiation);
-# skipping PCH lets it start at t=0 in parallel with cmake_pch.hxx.gch.
-if(USE_PCH_LIB AND USE_PCH AND NOT __BUILD_FOR_R)
-  set_source_files_properties(src/io/bin.cpp PROPERTIES SKIP_PRECOMPILE_HEADERS ON)
 endif()
 
 #-- Google C++ tests

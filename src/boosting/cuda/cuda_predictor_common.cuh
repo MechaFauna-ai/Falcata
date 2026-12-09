@@ -27,6 +27,11 @@ void LaunchPredictPairwiseByCat(const DeviceForestView<TThr>& forest, const Devi
                                 const ScalarOutputConversion& conv, double* out, double* partials,
                                 cudaStream_t stream);
 
+template <typename TIn, typename TThr, bool HAS_CAT>
+void LaunchPredictVectorByCat(const DeviceForestView<TThr>& forest, const DeviceRows<TIn>& rows, int tree_begin,
+                              int num_tree, int num_output, int sms, size_t max_shared, double* out,
+                              cudaStream_t stream);
+
 __host__ __device__ __forceinline__ bool HasScalarConversion(const ScalarOutputConversion& conv) {
   return conv.kind != Boosting::OutputConversion::kNone || conv.avg_div > 1.0;
 }
