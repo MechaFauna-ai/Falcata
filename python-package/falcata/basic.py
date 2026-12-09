@@ -12,6 +12,7 @@
 from .libpath import _LIB  # isort: skip
 
 import abc
+import codecs
 import ctypes
 import importlib
 import inspect
@@ -4753,6 +4754,16 @@ _FALCATA_CustomEvalFunction = Union[
 ]
 
 
+def _decode_owned_utf8(out_str: ctypes.c_void_p, out_len: int) -> str:
+    try:
+        if out_len <= 0 or not out_str.value:
+            return ""
+        buf = (ctypes.c_char * out_len).from_address(out_str.value)
+        return codecs.utf_8_decode(buf)[0]
+    finally:
+        _LIB.FLC_FreeOwnedBuffer(out_str)
+
+
 class Booster:
     """Booster in Falcata."""
 
@@ -6611,10 +6622,7 @@ class Booster:
                 ctypes.byref(out_str),
             )
         )
-        try:
-            ret = ctypes.string_at(out_str, out_len.value).decode("utf-8")
-        finally:
-            _LIB.FLC_FreeOwnedBuffer(out_str)
+        ret = _decode_owned_utf8(out_str, out_len.value)
         ret += _dump_pandas_categorical(self.pandas_categorical)
         return ret
 
@@ -6669,10 +6677,7 @@ class Booster:
                 ctypes.byref(out_str),
             )
         )
-        try:
-            json_str = ctypes.string_at(out_str, out_len.value).decode("utf-8")
-        finally:
-            _LIB.FLC_FreeOwnedBuffer(out_str)
+        json_str = _decode_owned_utf8(out_str, out_len.value)
         ret = json.loads(json_str, object_hook=object_hook)
         ret["pandas_categorical"] = json.loads(
             json.dumps(
@@ -6701,10 +6706,7 @@ class Booster:
                 ctypes.byref(out_str),
             )
         )
-        try:
-            json_str = ctypes.string_at(out_str, out_len.value).decode("utf-8")
-        finally:
-            _LIB.FLC_FreeOwnedBuffer(out_str)
+        json_str = _decode_owned_utf8(out_str, out_len.value)
         ret = json.loads(json_str, object_hook=object_hook)
         if self.pandas_categorical is None:
             ret["pandas_categorical"] = None

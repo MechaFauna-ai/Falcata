@@ -507,8 +507,8 @@ def test_owned_buffer_freed_on_copy_failure(monkeypatch, method):
 
     monkeypatch.setattr(basic._LIB, "FLC_FreeOwnedBuffer", free_and_record)
     monkeypatch.setattr(
-        basic.ctypes,
-        "string_at",
+        basic.codecs,
+        "utf_8_decode",
         lambda *_args: (_ for _ in ()).throw(RuntimeError("copy failed")),
     )
     call = (lambda: bst._dump_single_tree(0)) if method == "_dump_single_tree" else getattr(bst, method)

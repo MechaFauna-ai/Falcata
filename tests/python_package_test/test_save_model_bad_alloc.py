@@ -40,6 +40,8 @@ _CHILD = textwrap.dedent(
             booster.model_to_string()
         except flc.basic.FalcataError as err:
             print("CLEAN", headroom_mb, err)
+        except MemoryError:
+            print("MEMERR", headroom_mb)
         else:
             print("SAVED", headroom_mb)
     """
