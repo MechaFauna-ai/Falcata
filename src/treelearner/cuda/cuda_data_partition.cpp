@@ -941,7 +941,6 @@ void CUDADataPartition::ResetConfig(const Config* config, hist_t* cuda_hist) {
   cuda_leaf_num_data_.Resize(static_cast<size_t>(num_leaves_));
   cuda_hist_pool_.Resize(static_cast<size_t>(num_leaves_));
   cuda_leaf_output_.Resize(static_cast<size_t>(num_leaves_));
-  EnsureGenBitOrderScratch();
   cuda_split_info_buffer_.Resize(18 * static_cast<size_t>(num_leaves_) + 18);
   cuda_level_smaller_counts_.Resize(static_cast<size_t>(num_leaves_) + 1);
 }

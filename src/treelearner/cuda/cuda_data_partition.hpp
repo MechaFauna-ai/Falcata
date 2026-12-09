@@ -188,8 +188,8 @@ class CUDADataPartition: public NCCLInfo {
   }
 
 
-  /*! \brief cuda_plan key device_levels: size every buffer a device-driven level writes for its worst case (the
-   *  host never learns a device level's real counts before the levels are read back) */
+  /*! \brief Allocate per-instance feature-grouped gen-bit scheduling scratch when dataset columns exceed 2x L2. */
+  static constexpr int kGenBitOrderMaxSplits = 2048;
   void EnsureGenBitOrderScratch() {
     if (l2_cache_bytes_ == 0) {
       int device = 0;
@@ -209,6 +209,8 @@ class CUDADataPartition: public NCCLInfo {
     }
   }
 
+  /*! \brief cuda_plan key device_levels: size every buffer a device-driven level writes for its worst case (the
+   *  host never learns a device level's real counts before the levels are read back) */
   void EnsureDeviceLevelCapacity(const int max_prefix_leaves) {
     PresizeLevelBuffers();
     const size_t desc_capacity = static_cast<size_t>(max_prefix_leaves) + 4;
@@ -878,7 +880,6 @@ class CUDADataPartition: public NCCLInfo {
   /*! \brief device copy of one level's batched apply descriptors */
   CUDAVector<CUDAHybridApplyDescriptor> cuda_apply_descs_;
   /*! \brief feature-grouped schedule for HybridGenBitVectorFlatRowsKernel (up to kGenBitOrderMaxSplits splits) */
-  static constexpr int kGenBitOrderMaxSplits = 2048;
   int l2_cache_bytes_ = 0;
   CUDAVector<int> cuda_genbit_order_;
   CUDAVector<int> cuda_genbit_flat_prefix_;
