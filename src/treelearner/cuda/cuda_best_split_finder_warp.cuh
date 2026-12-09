@@ -50,7 +50,7 @@ struct WarpFindCandidate {
 // positions before pos0 is the warp's carry-in and the four partial winners are merged through s_merge_bits /
 // s_merge_t (4 entries each) after a block barrier, which every warp of the block must reach (the block's warps
 // share the task and the leaf, so every earlier return is block-uniform).
-template <bool REVERSE, bool B16, typename ACC_T, int PPL, int G, bool SPLIT = false, int S = 4, typename GAIN_T = double>
+template <bool B16, typename ACC_T, int PPL, int G, bool SPLIT = false, int S = 4, typename GAIN_T = double>
 __device__ __forceinline__ void WarpFindBest(
     const ACC_T* hist, const SplitFindTask* task,
     const GAIN_T lambda_l2, const GAIN_T max_delta_step, const data_size_t min_data_in_leaf,
@@ -87,15 +87,20 @@ __device__ __forceinline__ void WarpFindBest(
   auto position = [&](const int i) -> uint32_t {
     return STRIDED ? static_cast<uint32_t>(i) * static_cast<uint32_t>(G) + lane : base + static_cast<uint32_t>(i);
   };
+  const bool reverse = task->reverse;
   // Forward scan with a NaN bin AND an unstored most-frequent bin 0 (the block kernel's na_as_missing &&
   // mfb_offset == 1 case): position t holds bin t, read from hist[t - 1] for t >= 1, and bin 0 is synthesised
   // from the leaf total below.
-  const uint32_t shift = (!REVERSE && task->na_as_missing && task->mfb_offset == 1) ? 1u : 0u;
+  const uint32_t shift = (!reverse && task->na_as_missing && task->mfb_offset == 1) ? 1u : 0u;
   // Zero-as-missing (skip_default_bin): position of the default bin to exclude from both the prefix sum and
   // candidate evaluation, matching FindBestSplitsDiscretizedForLeafKernelInner bit-for-bit.
   const uint32_t skip_t = !task->skip_default_bin ? kNoThreshold :
-    REVERSE ? (task->default_bin < task->num_bin ? task->num_bin - 1u - task->default_bin : kNoThreshold) :
+    reverse ? (task->default_bin < task->num_bin ? task->num_bin - 1u - task->default_bin : kNoThreshold) :
               (task->default_bin >= task->mfb_offset ? task->default_bin - task->mfb_offset : kNoThreshold);
+  const uint32_t load_lo = reverse ? na : shift;
+  const uint32_t load_hi = fnb + shift;
+  const uint32_t cand_lo = reverse ? na : 0u;
+  const uint32_t cand_lim = reverse ? task->num_bin : (fnb + shift);
 
   // cuda_plan key final_level_sub_in_find: when subtract_on_fly is active on the larger child, read parent_hist and
   // smaller_hist and compute parent - smaller directly in registers (matching SubtractHistogramDiscretizedInner
@@ -137,8 +142,8 @@ __device__ __forceinline__ void WarpFindBest(
   for (int i = 0; i < PPL; ++i) {
     const uint32_t t = position(i);
     UT x = 0;
-    if (t != skip_t && (REVERSE ? (t >= na && t < fnb) : (t >= shift && t - shift < fnb))) {
-      x = load_bin(REVERSE ? (fnb - 1 - t) : (t - shift));
+    if (t != skip_t && t >= load_lo && t < load_hi) {
+      x = load_bin(reverse ? (fnb - 1u - t) : (t - shift));
     }
     v[i] = x;
   }
@@ -151,8 +156,8 @@ __device__ __forceinline__ void WarpFindBest(
     UT all = 0;
     for (uint32_t t = lane; t < fnb + shift; t += 32u) {
       UT x = 0;
-      if (t != skip_t && (REVERSE ? (t >= na && t < fnb) : (t >= shift && t - shift < fnb))) {
-        x = load_bin(REVERSE ? (fnb - 1 - t) : (t - shift));
+      if (t != skip_t && t >= load_lo && t < load_hi) {
+        x = load_bin(reverse ? (fnb - 1u - t) : (t - shift));
       }
       if (t < pos0) carry += x;
       all += x;
@@ -219,25 +224,21 @@ __device__ __forceinline__ void WarpFindBest(
     const int64_t packed = B16 ?
       ((static_cast<int64_t>(static_cast<int16_t>(acc >> 16)) << 32) | static_cast<int64_t>(acc & 0x0000ffff)) :
       static_cast<int64_t>(acc);
-    if constexpr (REVERSE) {
-      o.srgh = packed;
-      o.sr_g = static_cast<GAIN_T>(static_cast<int32_t>((o.srgh & 0xffffffff00000000) >> 32)) * grad_scale;
-      o.sr_h = static_cast<GAIN_T>(static_cast<int32_t>(o.srgh & 0x00000000ffffffff)) * hess_scale;
-      o.rc = static_cast<data_size_t>(CUDARoundInt(o.sr_h * cnt_factor));
-      o.slgh = sum_gradients_hessians - o.srgh;
-      o.sl_g = static_cast<GAIN_T>(static_cast<int32_t>((o.slgh & 0xffffffff00000000) >> 32)) * grad_scale;
-      o.sl_h = static_cast<GAIN_T>(static_cast<int32_t>(o.slgh & 0x00000000ffffffff)) * hess_scale;
-      o.lc = num_data - o.rc;
-    } else {
-      o.slgh = packed;
-      o.sl_g = static_cast<GAIN_T>(static_cast<int32_t>((o.slgh & 0xffffffff00000000) >> 32)) * grad_scale;
-      o.sl_h = static_cast<GAIN_T>(static_cast<int32_t>(o.slgh & 0x00000000ffffffff)) * hess_scale;
-      o.lc = static_cast<data_size_t>(CUDARoundInt(o.sl_h * cnt_factor));
-      o.srgh = sum_gradients_hessians - o.slgh;
-      o.sr_g = static_cast<GAIN_T>(static_cast<int32_t>((o.srgh & 0xffffffff00000000) >> 32)) * grad_scale;
-      o.sr_h = static_cast<GAIN_T>(static_cast<int32_t>(o.srgh & 0x00000000ffffffff)) * hess_scale;
-      o.rc = num_data - o.lc;
-    }
+    const int64_t other = sum_gradients_hessians - packed;
+    const GAIN_T p_g = static_cast<GAIN_T>(static_cast<int32_t>((packed & 0xffffffff00000000) >> 32)) * grad_scale;
+    const GAIN_T p_h = static_cast<GAIN_T>(static_cast<int32_t>(packed & 0x00000000ffffffff)) * hess_scale;
+    const data_size_t p_c = static_cast<data_size_t>(CUDARoundInt(p_h * cnt_factor));
+    const GAIN_T o_g = static_cast<GAIN_T>(static_cast<int32_t>((other & 0xffffffff00000000) >> 32)) * grad_scale;
+    const GAIN_T o_h = static_cast<GAIN_T>(static_cast<int32_t>(other & 0x00000000ffffffff)) * hess_scale;
+    const data_size_t o_c = num_data - p_c;
+    o.slgh = reverse ? other : packed;
+    o.sl_g = reverse ? o_g : p_g;
+    o.sl_h = reverse ? o_h : p_h;
+    o.lc = reverse ? o_c : p_c;
+    o.srgh = reverse ? packed : other;
+    o.sr_g = reverse ? p_g : o_g;
+    o.sr_h = reverse ? p_h : o_h;
+    o.rc = reverse ? p_c : o_c;
     return o.sl_h >= min_sum_hessian_in_leaf && o.lc >= min_data_in_leaf &&
            o.sr_h >= min_sum_hessian_in_leaf && o.rc >= min_data_in_leaf;
   };
@@ -269,8 +270,7 @@ __device__ __forceinline__ void WarpFindBest(
     for (int i = 0; i < PPL; ++i) {
       const uint32_t t = position(i);
       // (t != skip_t: zero_as_missing's default-bin position is no threshold, as in the fp64 mask below)
-      const bool candidate = (t != skip_t) &&
-        (REVERSE ? (t >= na && t <= task->num_bin - 2) : (t + 2 <= fnb + shift));
+      const bool candidate = (t != skip_t) && (t >= cand_lo) && (t + 2u <= cand_lim);
       if (candidate) vmask |= (1u << i);
     }
     if constexpr (!STRIDED) {
@@ -372,8 +372,7 @@ __device__ __forceinline__ void WarpFindBest(
 #pragma unroll
     for (int i = 0; i < PPL; ++i) {
       const uint32_t t = position(i);
-      const bool candidate = (t != skip_t) &&
-        (REVERSE ? (t >= na && t <= task->num_bin - 2) : (t + 2 <= fnb + shift));
+      const bool candidate = (t != skip_t) && (t >= cand_lo) && (t + 2u <= cand_lim);
       if (candidate) vmask |= (1u << i);
     }
     if constexpr (!STRIDED) {
@@ -471,8 +470,7 @@ __device__ __forceinline__ void WarpFindBest(
 #pragma unroll
   for (int i = 0; i < PPL; ++i) {
     const uint32_t t = position(i);
-    const bool candidate = (t != skip_t) &&
-      (REVERSE ? (t >= na && t <= task->num_bin - 2) : (t + 2 <= fnb + shift));
+    const bool candidate = (t != skip_t) && (t >= cand_lo) && (t + 2u <= cand_lim);
     if (candidate) vmask |= (1u << i);
     up[i] = INFINITY;
   }
@@ -550,13 +548,13 @@ __device__ __forceinline__ void WarpFindBest(
             ((static_cast<int64_t>(static_cast<int16_t>(acc >> 16)) << 32) | static_cast<int64_t>(acc & 0x0000ffff)) :
             static_cast<int64_t>(acc);
           const int64_t other = sum_gradients_hessians - packed;
-          const int64_t left = REVERSE ? other : packed;
-          const int64_t right = REVERSE ? packed : other;
+          const int64_t left = reverse ? other : packed;
+          const int64_t right = reverse ? packed : other;
           const float gl = static_cast<float>(static_cast<int32_t>(left >> 32)) * gs_f;
           const float hl = static_cast<float>(static_cast<int32_t>(left & 0x00000000ffffffff)) * hs_f;
           const float gr = static_cast<float>(static_cast<int32_t>(right >> 32)) * gs_f;
           const float hr = static_cast<float>(static_cast<int32_t>(right & 0x00000000ffffffff)) * hs_f;
-          const float xc = (REVERSE ? hr : hl) * cf_f;
+          const float xc = (reverse ? hr : hl) * cf_f;
           if ((screen && (hl < scr_h || hr < scr_h)) || (screen_cnt && (xc < scr_lo || xc > scr_hi))) {
             vmask &= ~(1u << i);
             continue;
@@ -848,7 +846,7 @@ __device__ __forceinline__ void WarpFindBest(
                                                                                    lambda_l2, child_output);
     if (is_winner) {
       out->is_valid = true;
-      out->threshold = REVERSE ? static_cast<uint32_t>(task->num_bin - 2 - best_t) :
+      out->threshold = reverse ? static_cast<uint32_t>(task->num_bin - 2 - best_t) :
                                  static_cast<uint32_t>(best_t + task->mfb_offset - shift);
       out->gain = static_cast<double>(best_gain) * task->penalty;
       out->default_left = task->assume_out_default_left;
@@ -1042,46 +1040,38 @@ __global__ void __launch_bounds__(128) FindBestSplitsDiscretizedForLevelWarpKern
     (void)s_merge_t;
     (void)s_merge_thr;
   }
-#define FALCATA_WARP_FIND_PPL(REV, B16, ACC_T, PPL, G) \
-  WarpFindBest<REV, B16, ACC_T, PPL, G, false, 4, GAIN_T>( \
+#define FALCATA_WARP_FIND_PPL(B16, ACC_T, PPL, G) \
+  WarpFindBest<B16, ACC_T, PPL, G, false, 4, GAIN_T>( \
     reinterpret_cast<const ACC_T*>(hist_in_leaf) + task->hist_offset, \
     task, lambda_l2, max_delta_step_acc, min_data_in_leaf, min_sum_hessian_acc, min_gain_shift, \
     sum_gradients_hessians, num_data, parent_output, gscale, hscale, prune_fp32, select_int, compact_survivors, \
     prune_sure, s_compact_warp, out, 0u, nullptr, nullptr, nullptr, hist_in_leaf, sub_hist_base, sub_mode)
-#define FALCATA_WARP_FIND(REV, B16, ACC_T) \
+#define FALCATA_WARP_FIND(B16, ACC_T) \
   if constexpr (!WIDE) { \
-    FALCATA_WARP_FIND_PPL(REV, B16, ACC_T, 2, 4); \
+    FALCATA_WARP_FIND_PPL(B16, ACC_T, 2, 4); \
   } else { \
     if (narrow) { \
-      FALCATA_WARP_FIND_PPL(REV, B16, ACC_T, 2, 4); \
+      FALCATA_WARP_FIND_PPL(B16, ACC_T, 2, 4); \
     } else if (split_wide) { \
       /* find_split_small: this warp's 64 positions of the task (2 per lane), merged over the block's 4 warps */ \
-      WarpFindBest<REV, B16, ACC_T, 2, 32, true, 4, GAIN_T>( \
+      WarpFindBest<B16, ACC_T, 2, 32, true, 4, GAIN_T>( \
         reinterpret_cast<const ACC_T*>(hist_in_leaf) + task->hist_offset, \
         task, lambda_l2, max_delta_step_acc, min_data_in_leaf, min_sum_hessian_acc, min_gain_shift, \
         sum_gradients_hessians, num_data, parent_output, gscale, hscale, prune_fp32, select_int, compact_survivors, \
         prune_sure, s_compact_warp, out, sub * 64u, s_merge_bits, s_merge_t, s_merge_thr, \
         hist_in_leaf, sub_hist_base, sub_mode); \
     } else if (mid_ppl_slots == 2u) { \
-      FALCATA_WARP_FIND_PPL(REV, B16, ACC_T, 2, 32); \
+      FALCATA_WARP_FIND_PPL(B16, ACC_T, 2, 32); \
     } else if (mid_ppl_slots == 4u) { \
-      FALCATA_WARP_FIND_PPL(REV, B16, ACC_T, 4, 32); \
+      FALCATA_WARP_FIND_PPL(B16, ACC_T, 4, 32); \
     } else { \
-      FALCATA_WARP_FIND_PPL(REV, B16, ACC_T, 8, 32); \
+      FALCATA_WARP_FIND_PPL(B16, ACC_T, 8, 32); \
     } \
   }
   if (leaf_num_bits <= 16) {
-    if (task->reverse) {
-      FALCATA_WARP_FIND(true, true, int32_t);
-    } else {
-      FALCATA_WARP_FIND(false, true, int32_t);
-    }
+    FALCATA_WARP_FIND(true, int32_t);
   } else {
-    if (task->reverse) {
-      FALCATA_WARP_FIND(true, false, int64_t);
-    } else {
-      FALCATA_WARP_FIND(false, false, int64_t);
-    }
+    FALCATA_WARP_FIND(false, int64_t);
   }
 #undef FALCATA_WARP_FIND
 #undef FALCATA_WARP_FIND_PPL
