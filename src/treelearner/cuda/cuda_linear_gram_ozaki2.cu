@@ -151,7 +151,7 @@ __device__ __forceinline__ double U192ToDoubleExact(const U192 v) {
     return static_cast<double>(v.w[0]);
   }
   const int top_word = (v.w[2] != 0ULL) ? 2 : 1;
-  const int lz = __clzll(static_cast<long long>(v.w[top_word]));  // NOLINT(runtime/int)
+  const int lz = static_cast<int>(__clzll(static_cast<long long>(v.w[top_word])));  // NOLINT(runtime/int)
   const int msb = top_word * 64 + (63 - lz);  // >= 64
   int shift = msb - 52;  // >= 12
   const int widx = shift >> 6;
@@ -229,7 +229,7 @@ __device__ __forceinline__ int FloatExactExp(const uint32_t abs_bits) {
     return static_cast<int>(exp_raw) - 127;
   }
   const uint32_t mant = abs_bits & 0x7FFFFFu;
-  return -126 - 23 + (31 - __clz(static_cast<int>(mant)));
+  return -126 - 23 + (31 - static_cast<int>(__clz(static_cast<int>(mant))));
 }
 
 __device__ __forceinline__ int FloatMulExactExp(const uint32_t ax, const uint32_t ah) {
@@ -240,7 +240,7 @@ __device__ __forceinline__ int FloatMulExactExp(const uint32_t ax, const uint32_
   const int ex = (ex_raw == 0u) ? -126 : (static_cast<int>(ex_raw) - 127);
   const int eh = (eh_raw == 0u) ? -126 : (static_cast<int>(eh_raw) - 127);
   const uint64_t prod = static_cast<uint64_t>(mx) * static_cast<uint64_t>(mh);
-  const int msb = 63 - __clzll(static_cast<long long>(prod));  // NOLINT(runtime/int)
+  const int msb = 63 - static_cast<int>(__clzll(static_cast<long long>(prod)));  // NOLINT(runtime/int)
   return ex + eh - 46 + msb;
 }
 

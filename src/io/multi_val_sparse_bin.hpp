@@ -176,8 +176,8 @@ class MultiValSparseBin : public MultiValBin {
                        const score_t gradient, const score_t hessian) {
       const VAL_T* FALCATA_MVSB_RESTRICT row_data = data_ptr + j_start;
       const size_t row_len = static_cast<size_t>(j_end - j_start);
-      const size_t row_len_unroll = row_len & ~static_cast<size_t>(3);
 #if FALCATA_MVSB_USE_SSE2
+      const size_t row_len_unroll = row_len & ~static_cast<size_t>(3);
       if constexpr (std::is_same<hist_t, double>::value) {
         const __m128d gh = _mm_set_pd(static_cast<double>(hessian),
                                       static_cast<double>(gradient));

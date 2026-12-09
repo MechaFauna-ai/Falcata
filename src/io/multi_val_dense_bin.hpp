@@ -81,7 +81,9 @@ class MultiValDenseBin : public MultiValBin {
     const uint32_t* FALCATA_MVDB_RESTRICT offsets_ptr = offsets_.data();
     hist_t* FALCATA_MVDB_RESTRICT out_ptr = out;
     const int n_feat = num_feature_;
+#if FALCATA_MVDB_USE_SSE2
     const int n_feat_unroll = n_feat & ~3;
+#endif
 
     auto acc_row = [&](const VAL_T* FALCATA_MVDB_RESTRICT data_ptr,
                        const score_t gradient, const score_t hessian) {

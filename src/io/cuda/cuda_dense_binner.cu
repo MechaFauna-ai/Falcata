@@ -641,7 +641,7 @@ CUDADenseBinTileF32Kernel(const float* __restrict__ in, int64_t in_stride,
     const float* ub = tables.bounds_f32 + meta.bounds_offset;
     if (r_init <= 32) {
       const float my_ub = (lane < r_init) ? ub[lane] : 0.0f;
-      const int steps = (r_init > 0) ? (32 - __clz(r_init)) : 0;
+      const int steps = (r_init > 0) ? (32 - static_cast<int>(__clz(r_init))) : 0;
       #pragma unroll
       for (int r_base = 0; r_base < kF32TileRows; r_base += 32) {
         const data_size_t row = row_base + r_base + lane;
