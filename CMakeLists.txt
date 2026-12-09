@@ -835,16 +835,17 @@ set(
       src/treelearner/cuda/cuda_histogram_constructor.cpp
       src/treelearner/cuda/cuda_leaf_splits.cpp
       src/treelearner/cuda/cuda_single_gpu_tree_learner.cpp
+      src/treelearner/cuda/cuda_best_split_finder_vector.cu
       src/treelearner/cuda/cuda_best_split_finder_warp_fp64.cu
-      src/treelearner/cuda/cuda_best_split_finder_leaf_no_rand_no_l1_no_smoothing.cu
-      src/treelearner/cuda/cuda_best_split_finder_leaf_no_rand_no_l1_smoothing.cu
-      src/treelearner/cuda/cuda_best_split_finder_leaf_no_rand_l1_no_smoothing.cu
-      src/treelearner/cuda/cuda_best_split_finder_leaf_no_rand_l1_smoothing.cu
-      src/treelearner/cuda/cuda_best_split_finder_leaf_rand_no_l1_no_smoothing.cu
-      src/treelearner/cuda/cuda_best_split_finder_leaf_rand_no_l1_smoothing.cu
-      src/treelearner/cuda/cuda_best_split_finder_leaf_rand_l1_no_smoothing.cu
-      src/treelearner/cuda/cuda_best_split_finder_leaf_rand_l1_smoothing.cu
-      src/treelearner/cuda/cuda_best_split_finder_level_l1_smoothing.cu
+      src/treelearner/cuda/cuda_best_split_finder_leaf_fast_nonquant_fp64.cu
+      src/treelearner/cuda/cuda_best_split_finder_leaf_special_nonquant_fp64.cu
+      src/treelearner/cuda/cuda_best_split_finder_leaf_fast_nonquant_fp32.cu
+      src/treelearner/cuda/cuda_best_split_finder_leaf_special_nonquant_fp32.cu
+      src/treelearner/cuda/cuda_best_split_finder_leaf_fast_discretized.cu
+      src/treelearner/cuda/cuda_best_split_finder_leaf_special_discretized.cu
+      src/treelearner/cuda/cuda_best_split_finder_level_fast.cu
+      src/treelearner/cuda/cuda_best_split_finder_level_reg.cu
+      src/treelearner/cuda/cuda_best_split_finder_level_nonquant.cu
       src/treelearner/cuda/cuda_data_partition.cu
       src/treelearner/cuda/cuda_gradient_discretizer.cu
       src/treelearner/cuda/cuda_histogram_constructor.cu
@@ -857,7 +858,6 @@ set(
       src/treelearner/cuda/cuda_histogram_constructor_bin32.cu
       src/treelearner/cuda/cuda_best_split_finder.cu
       src/treelearner/cuda/cuda_best_split_finder_warp_fp32.cu
-      src/treelearner/cuda/cuda_best_split_finder_vector.cu
       src/treelearner/cuda/cuda_device_levels.cu
       src/treelearner/cuda/cuda_selective_r3.cu
       src/treelearner/cuda/cuda_leaf_splits.cu

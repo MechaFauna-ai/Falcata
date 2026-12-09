@@ -36,6 +36,14 @@ FLC_HOSTDEV inline T ThresholdL1(T s, T l1) {
   return s >= static_cast<T>(0) ? reg_s : -reg_s;
 }
 
+// Path smoothing applied to a leaf output toward its parent output.
+// Callers invoke this only when path_smooth > 0, so the divisor is nonzero.
+template <typename T = double>
+FLC_HOSTDEV inline T ApplyPathSmoothing(T ret, T path_smooth, data_size_t num_data, T parent_output) {
+  return ret * (num_data / path_smooth) / (num_data / path_smooth + 1)
+       + parent_output / (num_data / path_smooth + 1);
+}
+
 // Newton leaf output -g/(h+l2) with optional L1 shrink, max_delta_step cap, and
 // path smoothing -- applied in that order (matching the CPU formula). Monotone
 // clamping is applied by the caller (it depends on per-leaf constraints).
@@ -81,8 +89,7 @@ FLC_HOSTDEV inline T CalculateLeafOutput(T sum_gradients, T sum_hessians,
 #endif
   // callers select USE_SMOOTHING only when path_smooth > 0 (> kEpsilon on CPU), so the divisor is nonzero
   if (USE_SMOOTHING) {
-    ret = ret * (num_data / path_smooth) / (num_data / path_smooth + 1)
-        + parent_output / (num_data / path_smooth + 1);
+    ret = ApplyPathSmoothing(ret, path_smooth, num_data, parent_output);
   }
   return ret;
 }
