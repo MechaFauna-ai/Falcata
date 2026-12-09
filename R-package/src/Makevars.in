@@ -66,4 +66,7 @@ OBJECTS = \
     utils/falcata_plan.o \
     utils/openmp_wrapper.o \
     c_api.o \
+    c_api_dataset.o \
+    c_api_oblique.o \
+    c_api_predict.o \
     falcata_R.o

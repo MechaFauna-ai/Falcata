@@ -240,6 +240,15 @@
     <ClInclude Include="..\include\Falcata\utils\binary_writer.h">
       <Filter>include\Falcata\utils</Filter>
     </ClInclude>
+    <ClInclude Include="..\src\c_api_booster_internal.hpp">
+      <Filter>src</Filter>
+    </ClInclude>
+    <ClInclude Include="..\src\c_api_csc_row_iterator.hpp">
+      <Filter>src</Filter>
+    </ClInclude>
+    <ClInclude Include="..\src\c_api_internal.hpp">
+      <Filter>src</Filter>
+    </ClInclude>
   </ItemGroup>
   <ItemGroup>
     <ClCompile Include="..\src\application\application.cpp">
@@ -324,6 +333,15 @@
       <Filter>src</Filter>
     </ClCompile>
     <ClCompile Include="..\src\c_api.cpp">
+      <Filter>src</Filter>
+    </ClCompile>
+    <ClCompile Include="..\src\c_api_dataset.cpp">
+      <Filter>src</Filter>
+    </ClCompile>
+    <ClCompile Include="..\src\c_api_oblique.cpp">
+      <Filter>src</Filter>
+    </ClCompile>
+    <ClCompile Include="..\src\c_api_predict.cpp">
       <Filter>src</Filter>
     </ClCompile>
     <ClCompile Include="..\src\io\dataset_loader.cpp">
