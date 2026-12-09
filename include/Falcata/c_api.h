@@ -938,6 +938,19 @@ FALCATA_C_EXPORT int FLC_BoosterLoadModelFromString(const char* model_str,
                                                       BoosterHandle* out);
 
 /*!
+ * \brief Deep-copy an existing booster in memory, detached from any training or validation datasets.
+ * \param handle Handle of source booster
+ * \param start_iteration Start index of the iteration that should be copied
+ * \param num_iteration Number of iterations to copy; ``<= 0`` means all remaining iterations
+ * \param[out] out Handle of cloned booster
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_BoosterClone(BoosterHandle handle,
+                                      int start_iteration,
+                                      int num_iteration,
+                                      BoosterHandle* out);
+
+/*!
  * \brief Get parameters as JSON string.
  * \param handle Handle of booster
  * \param buffer_len Allocated space for string
@@ -1101,6 +1114,74 @@ FALCATA_C_EXPORT int FLC_BoosterUpdateManyItersWithEval(
     int* out_winning_slot,
     double* out_eval_results,
     double* out_last_eval_results);
+
+/*!
+ * \brief Update multiple cross-validation fold boosters for up to ``num_iters`` iterations,
+ *        computing cross-fold mean and population standard deviation (ddof=0) of built-in
+ *        evaluation metrics and optional early stopping inside C++.
+ * \param handles Array of ``num_folds`` distinct non-NULL booster handles
+ * \param num_folds Number of cross-validation folds (must be > 0)
+ * \param num_iters Maximum number of iterations to execute in this call (must be >= 0)
+ * \param init_iteration Starting iteration index for early-stopping ``min_iterations`` and ``es_best_iter`` (must be >= 0)
+ * \param start_step 0-based step offset within the overall run of length ``total_iters`` (must be >= 0)
+ * \param total_iters Total planned iterations in the overall run (must satisfy ``start_step + num_iters <= total_iters``)
+ * \param eval_freq Evaluate every ``eval_freq`` steps and on the final step ``total_iters - 1`` (must be >= 1)
+ * \param num_eval_datasets Number of dataset indices in ``eval_data_indices`` (may be 0)
+ * \param eval_data_indices Dataset indices (0 = train, 1.. = valid) to evaluate on each fold in order
+ * \param stopping_rounds Early-stopping patience in evaluations (<= 0 disables early stopping)
+ * \param min_iterations Minimum 1-based iteration count before early stopping records or triggers (must be >= 0)
+ * \param early_stop_active Per-slot flags (1 = active, 0 = ignored), length ``num_eval_datasets * num_metrics`` (may be NULL if ``stopping_rounds <= 0``)
+ * \param higher_better Per-slot flags (1 = higher is better, 0 = lower is better), length ``num_eval_datasets * num_metrics`` (may be NULL if ``stopping_rounds <= 0``)
+ * \param min_delta Per-slot minimum improvement delta, length ``num_eval_datasets * num_metrics`` (may be NULL if ``stopping_rounds <= 0``)
+ * \param[in,out] es_has_best 0 before first post-warmup evaluation, 1 after full slot update, 2 if stopped during first post-warmup slot update (may be NULL if ``stopping_rounds <= 0``)
+ * \param[in,out] es_best_score Per-slot best mean score, length ``num_slots`` (may be NULL if ``stopping_rounds <= 0``)
+ * \param[in,out] es_best_iter Per-slot best 0-based global iteration, length ``num_slots`` (may be NULL if ``stopping_rounds <= 0``)
+ * \param[in,out] es_evals_since_best Per-slot evaluations since best, length ``num_slots`` (may be NULL if ``stopping_rounds <= 0``)
+ * \param[in,out] es_best_mean_rows Optional row-major ``num_slots x num_slots`` array storing the full mean eval vector at ``es_best_iter[slot]`` (may be NULL)
+ * \param[in,out] es_best_std_rows Optional row-major ``num_slots x num_slots`` array storing the full stdv eval vector at ``es_best_iter[slot]`` (may be NULL)
+ * \param[out] out_completed_iters Number of full cross-fold iterations actually executed (may be NULL; updated with partial progress on failure)
+ * \param[out] out_num_evals Number of cross-fold evaluations actually performed (may be NULL; updated with partial progress on failure)
+ * \param[out] out_stop_reason 0 = completed ``num_iters``, 1 = early stopped, 2 = final iteration check (may be NULL)
+ * \param[out] out_winning_slot Winning slot index when ``out_stop_reason`` is 1 or 2, else -1 (may be NULL)
+ * \param[out] out_eval_means Optional row-major buffer receiving cross-fold mean metrics for every evaluation (may be NULL). When non-NULL,
+ *                            must have capacity for at least ``E * num_eval_datasets * num_metrics`` doubles,
+ *                            where ``E`` is the number of evaluation steps ``s`` in ``[start_step, start_step + num_iters)``
+ *                            satisfying ``eval_freq == 1 || (s + 1) % eval_freq == 0 || s == total_iters - 1``.
+ * \param[out] out_eval_stds Optional row-major buffer receiving cross-fold stdv (ddof=0) metrics for every evaluation (may be NULL). When non-NULL,
+ *                           must have capacity for at least ``E * num_eval_datasets * num_metrics`` doubles.
+ * \param[out] out_last_eval_means Optional buffer of size ``num_slots`` receiving the last cross-fold mean evaluation (may be NULL)
+ * \param[out] out_last_eval_stds Optional buffer of size ``num_slots`` receiving the last cross-fold stdv evaluation (may be NULL)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_CVBoostersUpdateManyItersWithEval(
+    const BoosterHandle* handles,
+    int num_folds,
+    int num_iters,
+    int init_iteration,
+    int start_step,
+    int total_iters,
+    int eval_freq,
+    int num_eval_datasets,
+    const int* eval_data_indices,
+    int stopping_rounds,
+    int min_iterations,
+    const int8_t* early_stop_active,
+    const int8_t* higher_better,
+    const double* min_delta,
+    int* es_has_best,
+    double* es_best_score,
+    int* es_best_iter,
+    int* es_evals_since_best,
+    double* es_best_mean_rows,
+    double* es_best_std_rows,
+    int* out_completed_iters,
+    int* out_num_evals,
+    int* out_stop_reason,
+    int* out_winning_slot,
+    double* out_eval_means,
+    double* out_eval_stds,
+    double* out_last_eval_means,
+    double* out_last_eval_stds);
 
 /*!
  * \brief Refit the tree model using the new data (online learning).

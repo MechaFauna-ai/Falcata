@@ -6571,3 +6571,374 @@ def test_sparse_csr_csc_direct_predict_parity():
     env["OMP_THREAD_LIMIT"] = "1"
     proc = subprocess.run([sys.executable, "-c", sub_code], env=env, capture_output=True, text=True, check=False)
     assert proc.returncode == 0, f"OMP_THREAD_LIMIT=1 CSC check failed:\n{proc.stderr}"
+
+
+def _run_cv_fast_and_py(monkeypatch, run_fn, expect_fast_calls=True):
+    """Run ``run_fn`` with the C++ CV fast path and with the Python fallback loop."""
+    fast_calls = 0
+    orig_cpp_cv = lgb.engine._cv_boosters_update_many_with_eval
+
+    def _counting_cpp_cv(*args, **kwargs):
+        nonlocal fast_calls
+        fast_calls += 1
+        return orig_cpp_cv(*args, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(lgb.engine, "_cv_boosters_update_many_with_eval", _counting_cpp_cv)
+        fast_res = run_fn()
+    if expect_fast_calls:
+        assert fast_calls > 0, "Expected C++ CV fast path to be exercised"
+    else:
+        assert fast_calls == 0, "Expected Python fallback path"
+
+    with monkeypatch.context() as mp:
+        mp.setattr(lgb.engine, "_try_cpp_cv_loop", lambda **kwargs: None)
+        py_res = run_fn()
+    return fast_res, py_res
+
+
+def _assert_cv_results_equal(fast_res, py_res, *, rtol=1e-13, atol=1e-13):
+    assert list(fast_res.keys()) == list(py_res.keys())
+    for k in fast_res:
+        if k == "cvbooster":
+            cvb_f, cvb_p = fast_res[k], py_res[k]
+            assert cvb_f.best_iteration == cvb_p.best_iteration
+            assert cvb_f.current_iteration() == cvb_p.current_iteration()
+            assert len(cvb_f.boosters) == len(cvb_p.boosters)
+            for bst_f, bst_p in zip(cvb_f.boosters, cvb_p.boosters, strict=True):
+                assert bst_f.best_iteration == bst_p.best_iteration
+                assert bst_f.model_to_string() == bst_p.model_to_string()
+        else:
+            assert all(type(v) is float for v in fast_res[k])
+            np.testing.assert_allclose(fast_res[k], py_res[k], rtol=rtol, atol=atol)
+
+
+@pytest.mark.parametrize("eval_train_metric", [False, True])
+@pytest.mark.parametrize("nfold", [5, 8, 10])
+def test_cpp_cv_loop_regression_and_train_metric_parity(monkeypatch, eval_train_metric, nfold):
+    rng = np.random.default_rng(101)
+    X = rng.standard_normal((240, 6)).astype(np.float32)
+    w = rng.standard_normal(6).astype(np.float32)
+    y = (X @ w + 0.5 * rng.standard_normal(240)).astype(np.float32)
+    params = {
+        "objective": "regression",
+        "metric": ["l2", "l1"],
+        "num_leaves": 15,
+        "min_data_in_leaf": 5,
+        "learning_rate": 0.15,
+        "deterministic": True,
+        "seed": 42,
+        "num_threads": 2,
+        "device": "cpu",
+        "verbose": -1,
+    }
+
+    def _run():
+        ds = lgb.Dataset(X, label=y)
+        return lgb.cv(
+            params,
+            ds,
+            num_boost_round=25,
+            nfold=nfold,
+            stratified=False,
+            shuffle=True,
+            seed=7,
+            eval_train_metric=eval_train_metric,
+            return_cvbooster=True,
+        )
+
+    fast_res, py_res = _run_cv_fast_and_py(monkeypatch, _run)
+    _assert_cv_results_equal(fast_res, py_res)
+    for k in fast_res:
+        if k != "cvbooster":
+            assert fast_res[k] == py_res[k]
+
+
+@pytest.mark.parametrize("eval_train_metric", [False, True])
+@pytest.mark.parametrize("first_metric_only", [False, True])
+@pytest.mark.parametrize("min_delta", [0.0, 0.01, [0.0, 0.02]])
+@pytest.mark.parametrize("min_iterations", [0, 5, 40])
+def test_cpp_cv_loop_early_stopping_and_record_parity(
+    monkeypatch, eval_train_metric, first_metric_only, min_delta, min_iterations
+):
+    rng = np.random.default_rng(202)
+    X = rng.standard_normal((220, 6)).astype(np.float32)
+    w = rng.standard_normal(6).astype(np.float32)
+    y = (X @ w + 0.6 * rng.standard_normal(220)).astype(np.float32)
+    params = {
+        "objective": "regression",
+        "metric": ["l2", "l1"],
+        "num_leaves": 31,
+        "min_data_in_leaf": 3,
+        "learning_rate": 0.25,
+        "deterministic": True,
+        "seed": 17,
+        "num_threads": 2,
+        "device": "cpu",
+        "verbose": -1,
+    }
+
+    def _run():
+        ds = lgb.Dataset(X, label=y)
+        evals = {}
+        es_cb = lgb.early_stopping(
+            stopping_rounds=3,
+            first_metric_only=first_metric_only,
+            verbose=False,
+            min_delta=min_delta,
+            min_iterations=min_iterations,
+        )
+        res = lgb.cv(
+            params,
+            ds,
+            num_boost_round=30,
+            nfold=3,
+            stratified=False,
+            seed=9,
+            eval_train_metric=eval_train_metric,
+            return_cvbooster=True,
+            callbacks=[lgb.record_evaluation(evals), es_cb],
+        )
+        return res, evals, es_cb
+
+    (res_f, evals_f, es_f), (res_p, evals_p, es_p) = _run_cv_fast_and_py(monkeypatch, _run)
+    _assert_cv_results_equal(res_f, res_p)
+    assert evals_f == evals_p
+    assert es_f.best_iter == es_p.best_iter
+    assert es_f.best_score == es_p.best_score
+    assert es_f.evals_since_best == es_p.evals_since_best
+    assert es_f.best_score_list == es_p.best_score_list
+
+
+@pytest.mark.parametrize("period", [1, 3])
+@pytest.mark.parametrize("show_stdv", [True, False])
+def test_cpp_cv_loop_binary_higher_better_and_log_output_parity(monkeypatch, period, show_stdv):
+    rng = np.random.default_rng(303)
+    X = rng.standard_normal((240, 6)).astype(np.float32)
+    w = rng.standard_normal(6).astype(np.float32)
+    y = ((X @ w + 0.7 * rng.standard_normal(240)) > 0).astype(np.int32)
+    params = {
+        "objective": "binary",
+        "metric": ["auc", "binary_logloss"],
+        "num_leaves": 15,
+        "min_data_in_leaf": 5,
+        "learning_rate": 0.2,
+        "deterministic": True,
+        "seed": 3,
+        "num_threads": 2,
+        "device": "cpu",
+        "verbose": -1,
+    }
+
+    def _run():
+        records = []
+
+        class _CaptureLogger:
+            def info(self, msg):
+                records.append(("INFO", msg))
+
+            def warning(self, msg):
+                records.append(("WARNING", msg))
+
+        prev = (lgb.basic._LOGGER, lgb.basic._INFO_METHOD_NAME, lgb.basic._WARNING_METHOD_NAME)
+        lgb.register_logger(_CaptureLogger())
+        try:
+            ds = lgb.Dataset(X, label=y)
+            evals = {}
+            res = lgb.cv(
+                params,
+                ds,
+                num_boost_round=20,
+                nfold=4,
+                stratified=True,
+                seed=5,
+                eval_train_metric=True,
+                return_cvbooster=True,
+                callbacks=[
+                    lgb.log_evaluation(period=period, show_stdv=show_stdv),
+                    lgb.record_evaluation(evals),
+                    lgb.early_stopping(stopping_rounds=4, first_metric_only=True, verbose=True),
+                ],
+            )
+            return res, evals, records
+        finally:
+            lgb.register_logger(*prev)
+
+    (res_f, evals_f, logs_f), (res_p, evals_p, logs_p) = _run_cv_fast_and_py(monkeypatch, _run)
+    _assert_cv_results_equal(res_f, res_p)
+    assert evals_f == evals_p
+    assert logs_f == logs_p
+
+
+def test_cpp_cv_loop_multiclass_and_init_model_parity(monkeypatch):
+    rng = np.random.default_rng(404)
+    X = rng.standard_normal((240, 6)).astype(np.float32)
+    logits = np.column_stack([X[:, 0] - X[:, 1], X[:, 2] + 0.5 * X[:, 3], -X[:, 0] + X[:, 4]])
+    y = np.argmax(logits + 0.6 * rng.standard_normal(logits.shape), axis=1).astype(np.int32)
+    params = {
+        "objective": "multiclass",
+        "num_class": 3,
+        "metric": ["multi_logloss", "multi_error"],
+        "num_leaves": 15,
+        "min_data_in_leaf": 5,
+        "learning_rate": 0.2,
+        "deterministic": True,
+        "seed": 11,
+        "num_threads": 2,
+        "device": "cpu",
+        "verbose": -1,
+    }
+
+    def _run():
+        ds = lgb.Dataset(X, label=y, free_raw_data=False)
+        init_bst = lgb.train(params, ds, num_boost_round=3, keep_training_booster=True)
+        return lgb.cv(
+            params,
+            ds,
+            num_boost_round=18,
+            nfold=3,
+            stratified=True,
+            seed=11,
+            init_model=init_bst,
+            eval_train_metric=True,
+            return_cvbooster=True,
+            callbacks=[lgb.early_stopping(stopping_rounds=3, verbose=False)],
+        )
+
+    res_f, res_p = _run_cv_fast_and_py(monkeypatch, _run)
+    _assert_cv_results_equal(res_f, res_p)
+
+
+def test_cpp_cv_loop_edge_cases_and_fallbacks_parity(monkeypatch):
+    rng = np.random.default_rng(505)
+    X = rng.standard_normal((180, 5)).astype(np.float32)
+    y = (X @ rng.standard_normal(5) + 0.4 * rng.standard_normal(180)).astype(np.float32)
+    base_params = {
+        "objective": "regression",
+        "metric": "l2",
+        "num_leaves": 15,
+        "min_data_in_leaf": 5,
+        "learning_rate": 0.2,
+        "deterministic": True,
+        "seed": 19,
+        "num_threads": 2,
+        "device": "cpu",
+        "verbose": -1,
+    }
+
+    # 1. metrics="None" with record_evaluation (no metrics produced, dict cleared)
+    def _run_no_metrics():
+        evals = {"stale": {"m": [1.0]}}
+        res = lgb.cv(
+            base_params,
+            lgb.Dataset(X, label=y),
+            num_boost_round=8,
+            nfold=3,
+            stratified=False,
+            metrics="None",
+            return_cvbooster=True,
+            callbacks=[lgb.record_evaluation(evals)],
+        )
+        return res, dict(evals)
+
+    (res_f, evals_f), (res_p, evals_p) = _run_cv_fast_and_py(monkeypatch, _run_no_metrics)
+    _assert_cv_results_equal(res_f, res_p)
+    assert evals_f == evals_p == {}
+
+    # 2. metrics="None" + early_stopping completes all rounds identically (no eval results)
+    def _run_no_metrics_es():
+        return lgb.cv(
+            base_params,
+            lgb.Dataset(X, label=y),
+            num_boost_round=5,
+            nfold=3,
+            stratified=False,
+            metrics="None",
+            return_cvbooster=True,
+            callbacks=[lgb.early_stopping(2, verbose=False)],
+        )
+
+    res_f, res_p = _run_cv_fast_and_py(monkeypatch, _run_no_metrics_es)
+    _assert_cv_results_equal(res_f, res_p)
+    assert set(res_f.keys()) == {"cvbooster"}
+    assert res_f["cvbooster"].best_iteration == -1
+    assert res_f["cvbooster"].current_iteration() == [5, 5, 5]
+
+    # 3. DART + early_stopping (early stopping disabled cleanly)
+    def _run_dart():
+        p = dict(base_params, boosting="dart")
+        es_cb = lgb.early_stopping(2, verbose=False)
+        res = lgb.cv(
+            p,
+            lgb.Dataset(X, label=y),
+            num_boost_round=10,
+            nfold=3,
+            stratified=False,
+            return_cvbooster=True,
+            callbacks=[es_cb],
+        )
+        return res, es_cb.enabled
+
+    (res_f, en_f), (res_p, en_p) = _run_cv_fast_and_py(monkeypatch, _run_dart)
+    _assert_cv_results_equal(res_f, res_p)
+    assert en_f is False
+    assert en_p is False
+
+    # 4. num_boost_round=1 with early_stopping
+    def _run_single_iter():
+        return lgb.cv(
+            base_params,
+            lgb.Dataset(X, label=y),
+            num_boost_round=1,
+            nfold=3,
+            stratified=False,
+            return_cvbooster=True,
+            callbacks=[lgb.early_stopping(3, verbose=False)],
+        )
+
+    # Iteration 0 runs in Python when callbacks are present, so C++ chunk loop isn't needed for 1 round.
+    res_f, res_p = _run_cv_fast_and_py(monkeypatch, _run_single_iter, expect_fast_calls=False)
+    _assert_cv_results_equal(res_f, res_p)
+
+    # 5. Reordered callbacks (record after early_stopping) -> fallback parity
+    def _run_reordered():
+        evals = {}
+        rec_cb = lgb.record_evaluation(evals)
+        es_cb = lgb.early_stopping(2, verbose=False)
+        rec_cb.order = 50
+        res = lgb.cv(
+            dict(base_params, learning_rate=0.35),
+            lgb.Dataset(X, label=y),
+            num_boost_round=25,
+            nfold=3,
+            stratified=False,
+            return_cvbooster=True,
+            callbacks=[rec_cb, es_cb],
+        )
+        return res, evals
+
+    (res_f, evals_f), (res_p, evals_p) = _run_cv_fast_and_py(monkeypatch, _run_reordered, expect_fast_calls=False)
+    _assert_cv_results_equal(res_f, res_p)
+    assert evals_f == evals_p
+
+    # 6. fpreproc producing different metrics per fold -> fallback parity
+    def _run_heterogeneous_fpreproc():
+        counter = {"k": 0}
+
+        def fpreproc(dtrain, dtest, tparam):
+            tparam["metric"] = "l2" if counter["k"] % 2 == 0 else "l1"
+            counter["k"] += 1
+            return dtrain, dtest, tparam
+
+        return lgb.cv(
+            base_params,
+            lgb.Dataset(X, label=y),
+            num_boost_round=8,
+            nfold=3,
+            stratified=False,
+            fpreproc=fpreproc,
+            return_cvbooster=True,
+        )
+
+    res_f, res_p = _run_cv_fast_and_py(monkeypatch, _run_heterogeneous_fpreproc, expect_fast_calls=False)
+    _assert_cv_results_equal(res_f, res_p)

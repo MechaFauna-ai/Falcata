@@ -56,7 +56,11 @@ class Booster {
  public:
   explicit Booster(const char* filename);
 
+  explicit Booster(std::unique_ptr<Boosting> boosting);
+
   Booster(const Dataset* train_data, const char* parameters);
+
+  std::unique_ptr<Booster> Clone(int start_iteration, int num_iteration) const;
 
   void MergeFrom(const Booster* other);
 
@@ -118,6 +122,36 @@ class Booster {
       int* out_winning_slot,
       double* out_eval_results,
       double* out_last_eval_results);
+
+  static void TrainCVManyItersWithEval(
+      const BoosterHandle* handles,
+      int num_folds,
+      int num_iters,
+      int init_iteration,
+      int start_step,
+      int total_iters,
+      int eval_freq,
+      int num_eval_datasets,
+      const int* eval_data_indices,
+      int stopping_rounds,
+      int min_iterations,
+      const int8_t* early_stop_active,
+      const int8_t* higher_better,
+      const double* min_delta,
+      int* es_has_best,
+      double* es_best_score,
+      int* es_best_iter,
+      int* es_evals_since_best,
+      double* es_best_mean_rows,
+      double* es_best_std_rows,
+      int* out_completed_iters,
+      int* out_num_evals,
+      int* out_stop_reason,
+      int* out_winning_slot,
+      double* out_eval_means,
+      double* out_eval_stds,
+      double* out_last_eval_means,
+      double* out_last_eval_stds);
 
   void Refit(const int32_t* leaf_preds, int32_t nrow, int32_t ncol);
 

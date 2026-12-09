@@ -10,8 +10,9 @@
 #include <Falcata/meta.h>
 #include <Falcata/utils/log.h>
 
-#include <string>
 #include <map>
+#include <memory>
+#include <string>
 #include <unordered_map>
 #include <vector>
 
@@ -586,6 +587,19 @@ class FALCATA_EXPORT Boosting {
   virtual std::string DumpSingleTree(int /*tree_index*/) const {
     Log::Fatal("DumpSingleTree is not implemented for this boosting type");
     return std::string();
+  }
+
+  /*!
+  * \brief Deep-copy this boosting model in memory, detached from any training or validation datasets.
+  * \param start_iteration Start iteration to include (clamped to [0, total_iterations]).
+  * \param num_iteration Number of iterations to include (<= 0 means all remaining iterations).
+  * \return Independent Boosting instance with cloned trees and prediction metadata.
+  */
+  virtual std::unique_ptr<Boosting> Clone(int start_iteration, int num_iteration) const {
+    (void)start_iteration;
+    (void)num_iteration;
+    Log::Fatal("Clone is not implemented for this boosting type");
+    return nullptr;
   }
 };
 
