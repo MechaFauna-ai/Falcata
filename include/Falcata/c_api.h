@@ -1667,6 +1667,67 @@ FALCATA_C_EXPORT int FLC_BoosterPredictForCSRSingleRowFast(FastConfigHandle fast
                                                              double* out_result);
 
 /*!
+ * \brief Initialize and return a ``FastConfigHandle`` for use with ``FLC_BoosterPredictForCSRFast``.
+ *
+ * Pre-parses prediction parameters and pre-initializes the internal predictor so repeated single-row
+ * or multi-row CSR sparse matrix predictions avoid per-call config parsing and predictor construction.
+ * Release the ``FastConfig`` by passing its handle to ``FLC_FastConfigFree`` when no longer needed.
+ *
+ * \param handle Booster handle
+ * \param predict_type What should be predicted
+ *   - ``C_API_PREDICT_NORMAL``: normal prediction, with transform (if needed);
+ *   - ``C_API_PREDICT_RAW_SCORE``: raw score;
+ *   - ``C_API_PREDICT_LEAF_INDEX``: leaf index;
+ *   - ``C_API_PREDICT_CONTRIB``: feature contributions (SHAP values)
+ * \param start_iteration Start index of the iteration to predict
+ * \param num_iteration Number of iterations for prediction, <= 0 means no limit
+ * \param data_type Type of ``data`` pointer, can be ``C_API_DTYPE_FLOAT32`` or ``C_API_DTYPE_FLOAT64``
+ * \param num_col Number of columns
+ * \param parameter Other parameters for prediction, e.g. early stopping for prediction
+ * \param[out] out_num_pred_one_row Optional (may be nullptr) number of predicted values per row
+ * \param[out] out_fastConfig FastConfig object with which you can call ``FLC_BoosterPredictForCSRFast``
+ * \return 0 when it succeeds, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_BoosterPredictForCSRFastInit(BoosterHandle handle,
+                                                      const int predict_type,
+                                                      const int start_iteration,
+                                                      const int num_iteration,
+                                                      const int data_type,
+                                                      const int64_t num_col,
+                                                      const char* parameter,
+                                                      int64_t* out_num_pred_one_row,
+                                                      FastConfigHandle* out_fastConfig);
+
+/*!
+ * \brief Faster variant of ``FLC_BoosterPredictForCSR`` supporting any ``nrow >= 0`` (single-row and batch).
+ *
+ * Reuses the pre-parsed configuration and pre-initialized predictor inside ``fastConfig_handle``
+ * created with ``FLC_BoosterPredictForCSRFastInit``. Thread-safe for concurrent predictions on the
+ * same ``FastConfigHandle``; automatically refreshes if the booster is mutated, or fails if the
+ * per-row output width changed.
+ *
+ * \param fastConfig_handle FastConfig object handle returned by ``FLC_BoosterPredictForCSRFastInit``
+ * \param indptr Pointer to row headers (may be nullptr when ``nindptr == 1``, i.e. 0 rows)
+ * \param indptr_type Type of ``indptr``, can be ``C_API_DTYPE_INT32`` or ``C_API_DTYPE_INT64``
+ * \param indices Pointer to column indices (may be nullptr when ``nelem == 0``)
+ * \param data Pointer to the data space (may be nullptr when ``nelem == 0``)
+ * \param nindptr Number of rows in the matrix + 1 (>= 1)
+ * \param nelem Number of nonzero elements in the matrix (>= 0)
+ * \param[out] out_len Optional (may be nullptr) length of output result
+ * \param[out] out_result Pointer to pre-allocated array with predictions (may be nullptr when ``nindptr == 1``)
+ * \return 0 when it succeeds, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_BoosterPredictForCSRFast(FastConfigHandle fastConfig_handle,
+                                                  const void* indptr,
+                                                  const int indptr_type,
+                                                  const int32_t* indices,
+                                                  const void* data,
+                                                  const int64_t nindptr,
+                                                  const int64_t nelem,
+                                                  int64_t* out_len,
+                                                  double* out_result);
+
+/*!
  * \brief Make prediction for a new dataset in CSC format.
  * \note
  * You should pre-allocate memory for ``out_result``:
@@ -2183,6 +2244,67 @@ FALCATA_C_EXPORT int FLC_BoosterPredictForColumnArrays(BoosterHandle handle,
                                                        const char* parameter,
                                                        int64_t* out_len,
                                                        double* out_result);
+
+/*!
+ * \brief Initialize and return a ``FastConfigHandle`` for use with ``FLC_BoosterPredictForColumnArraysFast``.
+ *
+ * Pre-parses prediction parameters and pre-initializes the internal predictor so repeated columnar
+ * predictions (e.g. mixed-dtype / categorical pandas DataFrames) avoid per-call config parsing and
+ * predictor construction.
+ * Release the ``FastConfig`` by passing its handle to ``FLC_FastConfigFree`` when no longer needed.
+ *
+ * \param handle Booster handle
+ * \param predict_type What should be predicted
+ *   - ``C_API_PREDICT_NORMAL``: normal prediction, with transform (if needed);
+ *   - ``C_API_PREDICT_RAW_SCORE``: raw score;
+ *   - ``C_API_PREDICT_LEAF_INDEX``: leaf index;
+ *   - ``C_API_PREDICT_CONTRIB``: feature contributions (SHAP values)
+ * \param start_iteration Start index of the iteration to predict
+ * \param num_iteration Number of iterations for prediction, <= 0 means no limit
+ * \param ncol Number of columns (>= 0)
+ * \param parameter Other parameters for prediction, e.g. early stopping for prediction
+ * \param[out] out_num_pred_one_row Optional (may be nullptr) number of predicted values per row
+ * \param[out] out_fastConfig FastConfig object with which you can call ``FLC_BoosterPredictForColumnArraysFast``
+ * \return 0 when it succeeds, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_BoosterPredictForColumnArraysFastInit(BoosterHandle handle,
+                                                               const int predict_type,
+                                                               const int start_iteration,
+                                                               const int num_iteration,
+                                                               const int32_t ncol,
+                                                               const char* parameter,
+                                                               int64_t* out_num_pred_one_row,
+                                                               FastConfigHandle* out_fastConfig);
+
+/*!
+ * \brief Faster variant of ``FLC_BoosterPredictForColumnArrays`` supporting any ``nrow >= 0``.
+ *
+ * Reuses the pre-parsed configuration and pre-initialized predictor inside ``fastConfig_handle``
+ * created with ``FLC_BoosterPredictForColumnArraysFastInit``. Thread-safe for concurrent predictions
+ * on the same ``FastConfigHandle``; automatically refreshes if the booster is mutated, or fails if
+ * the per-row output width changed.
+ *
+ * \param fastConfig_handle FastConfig object handle returned by ``FLC_BoosterPredictForColumnArraysFastInit``
+ * \param nrow Number of rows (>= 0)
+ * \param col_data Array of ``ncol`` pointers to each column's element buffer
+ * \param col_na_mask Optional array of ``ncol`` pointers to contiguous 1-byte NA masks (nonzero = missing/NaN);
+ *                    the outer array or any individual entry may be nullptr
+ * \param col_dtypes Array of ``ncol`` ``C_API_DTYPE_*`` codes (all numeric, float16 and bool types supported)
+ * \param col_strides Optional array of ``ncol`` signed byte strides between consecutive rows; nullptr means contiguous
+ * \param col_flags Optional array of ``ncol`` ``C_API_COLUMN_FLAG_*`` bitmasks; nullptr means all zero
+ * \param[out] out_len Optional (may be nullptr) length of output result
+ * \param[out] out_result Pointer to pre-allocated array with predictions (may be nullptr when ``nrow == 0``)
+ * \return 0 when it succeeds, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_BoosterPredictForColumnArraysFast(FastConfigHandle fastConfig_handle,
+                                                           const int32_t nrow,
+                                                           const void* const* col_data,
+                                                           const uint8_t* const* col_na_mask,
+                                                           const int* col_dtypes,
+                                                           const int64_t* col_strides,
+                                                           const int* col_flags,
+                                                           int64_t* out_len,
+                                                           double* out_result);
 
 /*!
  * \brief Save model into file.

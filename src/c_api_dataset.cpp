@@ -49,18 +49,18 @@
 
 namespace Falcata {
 
-std::vector<ColumnArrayDesc> ValidateAndBuildColumnDescs(
+void ValidateAndBuildColumnDescsInto(
     int32_t nrow, int32_t ncol, const void* const* col_data, const uint8_t* const* col_na_mask,
-    const int* col_dtypes, const int64_t* col_strides, const int* col_flags, const char* api_name) {
+    const int* col_dtypes, const int64_t* col_strides, const int* col_flags, const char* api_name,
+    ColumnArrayDesc* out_cols) {
   if (nrow < 0) {
     Log::Fatal("%s: nrow (%d) must be non-negative", api_name, nrow);
   }
   if (ncol < 0) {
     Log::Fatal("%s: ncol (%d) must be non-negative", api_name, ncol);
   }
-  std::vector<ColumnArrayDesc> cols(static_cast<size_t>(ncol));
   if (ncol == 0) {
-    return cols;
+    return;
   }
   if (col_data == nullptr) {
     Log::Fatal("%s: col_data cannot be null when ncol (%d) > 0", api_name, ncol);
@@ -86,7 +86,7 @@ std::vector<ColumnArrayDesc> ValidateAndBuildColumnDescs(
       Log::Fatal("%s: C_API_COLUMN_FLAG_NEG_IS_NA requires a signed integer dtype at column %d (got dtype %d)",
                  api_name, j, dt);
     }
-    cols[static_cast<size_t>(j)] = {
+    out_cols[j] = {
         col_data[j],
         (col_na_mask != nullptr) ? col_na_mask[j] : nullptr,
         dt,
@@ -94,6 +94,20 @@ std::vector<ColumnArrayDesc> ValidateAndBuildColumnDescs(
         neg_is_na,
     };
   }
+}
+
+std::vector<ColumnArrayDesc> ValidateAndBuildColumnDescs(
+    int32_t nrow, int32_t ncol, const void* const* col_data, const uint8_t* const* col_na_mask,
+    const int* col_dtypes, const int64_t* col_strides, const int* col_flags, const char* api_name) {
+  if (nrow < 0) {
+    Log::Fatal("%s: nrow (%d) must be non-negative", api_name, nrow);
+  }
+  if (ncol < 0) {
+    Log::Fatal("%s: ncol (%d) must be non-negative", api_name, ncol);
+  }
+  std::vector<ColumnArrayDesc> cols(static_cast<size_t>(ncol));
+  ValidateAndBuildColumnDescsInto(nrow, ncol, col_data, col_na_mask, col_dtypes, col_strides,
+                                  col_flags, api_name, cols.data());
   return cols;
 }
 
