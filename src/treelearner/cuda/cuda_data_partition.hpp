@@ -188,8 +188,9 @@ class CUDADataPartition: public NCCLInfo {
   }
 
 
-  /*! \brief Allocate per-instance feature-grouped gen-bit scheduling scratch when dataset columns exceed 2x L2. */
   static constexpr int kGenBitOrderMaxSplits = 2048;
+
+  /*! \brief Allocate per-instance feature-grouped gen-bit scheduling scratch when dataset columns exceed 2x L2. */
   void EnsureGenBitOrderScratch() {
     if (l2_cache_bytes_ == 0) {
       int device = 0;
