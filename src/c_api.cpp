@@ -838,6 +838,14 @@ void Booster::TreesToDataFrame(int start_iteration,
                               bufs, out_flags);
 }
 
+void Booster::GetSplitThresholds(int start_iteration,
+                                 int num_iteration,
+                                 int feature_idx,
+                                 std::vector<double>* out) const {
+  SHARED_LOCK(mutex_)
+  boosting_->GetSplitThresholds(start_iteration, num_iteration, feature_idx, out);
+}
+
 std::vector<double> Booster::FeatureImportance(int num_iteration, int importance_type) const {
   SHARED_LOCK(mutex_)
   return boosting_->FeatureImportance(num_iteration, importance_type);
@@ -1423,6 +1431,10 @@ void FLC_FreeOwnedBuffer(char* buffer) {
   delete[] buffer;
 }
 
+void FLC_FreeOwnedDoubleBuffer(double* buffer) {
+  delete[] buffer;
+}
+
 int FLC_BoosterCreateFromBinary(const char* buf,
                                 int64_t len,
                                 int* out_num_iterations,
@@ -1698,6 +1710,34 @@ int FLC_BoosterTreesToDataFrame(BoosterHandle handle,
       start_iteration, num_iteration,
       num_nodes, node_index_buf_len, cat_threshold_buf_len,
       bufs, out_flags);
+  API_END();
+}
+
+int FLC_BoosterGetSplitThresholdsOwned(BoosterHandle handle,
+                                       int start_iteration,
+                                       int num_iteration,
+                                       int feature_idx,
+                                       int64_t* out_len,
+                                       double** out_buf) {
+  API_BEGIN();
+  if (out_len != nullptr) {
+    *out_len = 0;
+  }
+  if (out_buf != nullptr) {
+    *out_buf = nullptr;
+  }
+  CHECK_NOTNULL(handle);
+  CHECK_NOTNULL(out_len);
+  CHECK_NOTNULL(out_buf);
+  Booster* ref_booster = reinterpret_cast<Booster*>(handle);
+  std::vector<double> thresholds;
+  ref_booster->GetSplitThresholds(start_iteration, num_iteration, feature_idx, &thresholds);
+  if (!thresholds.empty()) {
+    std::unique_ptr<double[]> owned(new double[thresholds.size()]);
+    std::memcpy(owned.get(), thresholds.data(), thresholds.size() * sizeof(double));
+    *out_len = static_cast<int64_t>(thresholds.size());
+    *out_buf = owned.release();
+  }
   API_END();
 }
 

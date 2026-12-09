@@ -258,6 +258,11 @@ class Booster {
                         const TreeDataFrameBuffers& bufs,
                         uint32_t* out_flags) const;
 
+  void GetSplitThresholds(int start_iteration,
+                          int num_iteration,
+                          int feature_idx,
+                          std::vector<double>* out) const;
+
   std::vector<double> FeatureImportance(int num_iteration, int importance_type) const;
 
   int GetCurrentIteration() const;

@@ -2194,6 +2194,9 @@ FALCATA_C_EXPORT int FLC_BoosterSaveModelToBinaryOwned(BoosterHandle handle,
 /*! \brief Release a buffer returned by an owned-buffer API. */
 FALCATA_C_EXPORT void FLC_FreeOwnedBuffer(char* buffer);
 
+/*! \brief Release a double buffer returned by an owned-buffer API. */
+FALCATA_C_EXPORT void FLC_FreeOwnedDoubleBuffer(double* buffer);
+
 /*!
  * \brief Load an existing booster from a FALB binary model.
  * \param buf Model bytes
@@ -2361,6 +2364,26 @@ FALCATA_C_EXPORT int FLC_BoosterTreesToDataFrame(BoosterHandle handle,
                                                  double* out_weight,
                                                  int64_t* out_count,
                                                  uint32_t* out_flags);
+
+/*!
+ * \brief Collect all numeric split thresholds for a feature into a newly allocated buffer.
+ * \param handle Handle of booster
+ * \param start_iteration Start index of the iteration to scan
+ * \param num_iteration Number of iterations to scan; <= 0 means all remaining iterations
+ * \param feature_idx Zero-based feature index to collect thresholds for
+ * \param[out] out_len Number of thresholds written to ``out_buf``
+ * \param[out] out_buf Newly allocated buffer of length ``out_len`` (NULL when ``out_len == 0``);
+ *                     release with ``FLC_FreeOwnedDoubleBuffer``
+ * \return 0 when succeed, -1 when failure happens (e.g., ``feature_idx`` has a categorical split)
+ *
+ * On failure, ``*out_len`` is reset to 0 and ``*out_buf`` is reset to NULL.
+ */
+FALCATA_C_EXPORT int FLC_BoosterGetSplitThresholdsOwned(BoosterHandle handle,
+                                                        int start_iteration,
+                                                        int num_iteration,
+                                                        int feature_idx,
+                                                        int64_t* out_len,
+                                                        double** out_buf);
 
 /*!
  * \brief Get leaf value.

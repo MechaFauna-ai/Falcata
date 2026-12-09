@@ -455,6 +455,11 @@ class GBDT : public GBDTBase {
                         const TreeDataFrameBuffers& bufs,
                         uint32_t* out_flags) const override;
 
+  void GetSplitThresholds(int start_iteration,
+                          int num_iteration,
+                          int feature_idx,
+                          std::vector<double>* out) const override;
+
   /*!
   * \brief Translate model to if-else statement
   * \param num_iteration Number of iterations that want to translate, -1 means translate all
