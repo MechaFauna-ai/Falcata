@@ -942,6 +942,7 @@ void CUDABestSplitFinder::LaunchFindBestSplitsDiscretizedForLevelKernel(
     const double cap = static_cast<double>(split_block_cap) * FalcataPlan::Get().find_split_waves;
     const double blocks_plain = static_cast<double>((warps_plain + 3) / 4);
     const int split = FalcataPlan::Get().find_split_small && num_wide > 0 && blocks_plain * 4.0 <= cap ? 4 : 1;
+    int split_for_dispatch = split;
     const uint64_t warps = split > 1 ? (((narrow_units + 3) & ~static_cast<uint64_t>(3)) +
                                         static_cast<uint64_t>(split) * static_cast<uint64_t>(num_wide)) * sides :
                                        warps_plain;
@@ -961,16 +962,17 @@ void CUDABestSplitFinder::LaunchFindBestSplitsDiscretizedForLevelKernel(
          4u * static_cast<uint64_t>(bucket_w)) * sides :
         (static_cast<uint64_t>(bucket_nu) + static_cast<uint64_t>(bucket_w)) * sides;
       CHECK_GE(launch_warps, warps);
+      split_for_dispatch = may_split ? 4 : 1;
     }
     const unsigned int blocks = static_cast<unsigned int>((launch_warps + 3) / 4);
     const bool wide = num_wide != 0;
     if (fp32_gain) {
       LaunchFindBestSplitsDiscretizedForLevelWarpKernelInner<float>(
-        blocks, wide, num_narrow, num_wide, split, task_order, pair_descs, num_pairs,
+        blocks, wide, num_narrow, num_wide, split_for_dispatch, task_order, pair_descs, num_pairs,
         grad_scale, hess_scale, subtract_on_fly, indirect);
     } else {
       LaunchFindBestSplitsDiscretizedForLevelWarpKernelInner<double>(
-        blocks, wide, num_narrow, num_wide, split, task_order, pair_descs, num_pairs,
+        blocks, wide, num_narrow, num_wide, split_for_dispatch, task_order, pair_descs, num_pairs,
         grad_scale, hess_scale, subtract_on_fly, indirect);
     }
     if (!run_block_mixed) {
