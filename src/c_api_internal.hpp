@@ -172,6 +172,11 @@ inline bool IsSignedIntColumnDType(int data_type) {
          data_type == C_API_DTYPE_INT32 || data_type == C_API_DTYPE_INT64;
 }
 
+void ValidateAndBuildColumnDescsInto(
+    int32_t nrow, int32_t ncol, const void* const* col_data, const uint8_t* const* col_na_mask,
+    const int* col_dtypes, const int64_t* col_strides, const int* col_flags, const char* api_name,
+    ColumnArrayDesc* out_cols);
+
 std::vector<ColumnArrayDesc> ValidateAndBuildColumnDescs(
     int32_t nrow, int32_t ncol, const void* const* col_data, const uint8_t* const* col_na_mask,
     const int* col_dtypes, const int64_t* col_strides, const int* col_flags, const char* api_name);

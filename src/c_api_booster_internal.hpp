@@ -35,6 +35,12 @@ class Predictor;
 class SingleRowPredictorInner;
 struct SingleRowPredictor;
 
+enum class FastConfigKind : uint8_t {
+  kDense = 0,
+  kCSR = 1,
+  kColumnArrays = 2,
+};
+
 struct SingleRowPredictorInnerDeleter {
   void operator()(SingleRowPredictorInner* ptr) const;
 };
@@ -135,7 +141,8 @@ class Booster {
 
   std::unique_ptr<SingleRowPredictor> InitSingleRowPredictor(int predict_type, int start_iteration, int num_iteration,
                                                              int data_type, int32_t num_cols, const char* parameters,
-                                                             int is_row_major = 1);
+                                                             int is_row_major = 1,
+                                                             FastConfigKind kind = FastConfigKind::kDense);
 
   void PredictSingleRow(int predict_type, int ncol,
                         std::function<std::vector<std::pair<int, double>>(int row_idx)> get_row_fun,

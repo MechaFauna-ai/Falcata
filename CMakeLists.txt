@@ -1272,6 +1272,7 @@ if(BUILD_CPP_TEST)
       tests/cpp_tests/test_partition_leaf_predictions.cpp
       tests/cpp_tests/test_predict_batch_leaf_index.cpp
       tests/cpp_tests/test_predict_colmajor_arrow_batch.cpp
+      tests/cpp_tests/test_predict_fast_csr_cols.cpp
       tests/cpp_tests/test_predict_mat_fast.cpp
       tests/cpp_tests/test_predictor_threads.cpp
       tests/cpp_tests/test_quantized_index.cpp
