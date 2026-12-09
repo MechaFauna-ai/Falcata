@@ -188,6 +188,28 @@ class CUDADataPartition: public NCCLInfo {
   }
 
 
+  static constexpr int kGenBitOrderMaxSplits = 2048;
+
+  /*! \brief Allocate per-instance feature-grouped gen-bit scheduling scratch when dataset columns exceed 2x L2. */
+  void EnsureGenBitOrderScratch() {
+    if (l2_cache_bytes_ == 0) {
+      int device = 0;
+      if (cudaGetDevice(&device) == cudaSuccess) {
+        int l2_bytes = 0;
+        if (cudaDeviceGetAttribute(&l2_bytes, cudaDevAttrL2CacheSize, device) == cudaSuccess && l2_bytes > 0) {
+          l2_cache_bytes_ = l2_bytes;
+        }
+      }
+    }
+    if (l2_cache_bytes_ > 0 && num_features_ > 0 &&
+        static_cast<int64_t>(num_data_) * static_cast<int64_t>(num_features_) >
+          static_cast<int64_t>(l2_cache_bytes_) * 2 &&
+        cuda_genbit_order_.Size() < static_cast<size_t>(kGenBitOrderMaxSplits)) {
+      cuda_genbit_order_.Resize(static_cast<size_t>(kGenBitOrderMaxSplits));
+      cuda_genbit_flat_prefix_.Resize(static_cast<size_t>(kGenBitOrderMaxSplits));
+    }
+  }
+
   /*! \brief cuda_plan key device_levels: size every buffer a device-driven level writes for its worst case (the
    *  host never learns a device level's real counts before the levels are read back) */
   void EnsureDeviceLevelCapacity(const int max_prefix_leaves) {
@@ -198,6 +220,7 @@ class CUDADataPartition: public NCCLInfo {
       SetCUDAMemory<CUDAHybridApplyDescriptor>(cuda_apply_descs_.RawData(), 0, cuda_apply_descs_.Size(),
                                                __FILE__, __LINE__);
     }
+    EnsureGenBitOrderScratch();
   }
 
   /*! \brief cuda_plan key device_levels: the apply of one device-driven level of at most max_splits splits: the
@@ -857,6 +880,10 @@ class CUDADataPartition: public NCCLInfo {
   }
   /*! \brief device copy of one level's batched apply descriptors */
   CUDAVector<CUDAHybridApplyDescriptor> cuda_apply_descs_;
+  /*! \brief feature-grouped schedule for HybridGenBitVectorFlatRowsKernel (up to kGenBitOrderMaxSplits splits) */
+  int l2_cache_bytes_ = 0;
+  CUDAVector<int> cuda_genbit_order_;
+  CUDAVector<int> cuda_genbit_flat_prefix_;
   /*! \brief per-level INNER-bitset arena for batched categorical applies:
    *  regions sized by host bin-range caps, content built on-device from the
    *  finder's cat thresholds (no per-split D2H syncs, unlike the classic
