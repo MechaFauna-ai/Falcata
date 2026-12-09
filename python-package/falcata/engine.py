@@ -20,6 +20,7 @@ from .basic import (
     FalcataError,
     _choose_param_value,
     _ConfigAliases,
+    _cv_boosters_update_many_with_eval,
     _FALCATA_BoosterEvalMethodResultType,
     _FALCATA_BoosterEvalMethodResultWithStandardDeviationType,
     _FALCATA_CustomObjectiveFunction,
@@ -1148,6 +1149,321 @@ def _agg_cv_result(
     return [(k[0], k[1], float(np.mean(v)), metric_types[k], float(np.std(v))) for k, v in metric_values.items()]
 
 
+def _cv_row_to_eval_list(
+    mean_row: np.ndarray,
+    std_row: np.ndarray,
+    slot_meta: List[Tuple[str, str, bool]],
+) -> List[_FALCATA_BoosterEvalMethodResultWithStandardDeviationType]:
+    return [
+        (ds, metric, float(mean_row[j]), higher_better, float(std_row[j]))
+        for j, (ds, metric, higher_better) in enumerate(slot_meta)
+    ]
+
+
+def _build_cv_results_dict(
+    all_means: np.ndarray,
+    all_stds: np.ndarray,
+    slot_meta: List[Tuple[str, str, bool]],
+    n_keep: int,
+) -> Dict[str, List[float]]:
+    results: Dict[str, List[float]] = {}
+    for slot, (ds_name, metric_name, _) in enumerate(slot_meta):
+        results[f"{ds_name} {metric_name}-mean"] = all_means[:n_keep, slot].tolist()
+        results[f"{ds_name} {metric_name}-stdv"] = all_stds[:n_keep, slot].tolist()
+    return results
+
+
+def _run_cpp_cv_eval_loop(
+    *,
+    cvbooster: CVBooster,
+    params: Dict[str, Any],
+    num_boost_round: int,
+    callbacks_after_iter: List[Callable],
+    record_cbs: List[callback._RecordEvaluationCallback],
+    active_log_cbs: List[callback._LogEvaluationCallback],
+    es_cb: Optional[callback._EarlyStoppingCallback],
+    eval_data_indices: List[int],
+    slot_meta: List[Tuple[str, str, bool]],
+) -> Dict[str, List[float]]:
+    """Run CV boosting with built-in cross-fold metrics and optional callbacks inside C++."""
+    boosters = cvbooster.boosters
+    num_slots = len(slot_meta)
+    adaptive_chunk = max(1, _CPP_LOOP_INIT_CHUNK // len(boosters))
+    all_means = np.empty((num_boost_round, num_slots), dtype=np.float64)
+    all_stds = np.empty((num_boost_round, num_slots), dtype=np.float64)
+    cur_step = 0
+
+    if callbacks_after_iter:
+        # Run iteration 0 in Python so callback initialization (_init, parameter validation,
+        # DART detection, and startup log ordering) is 100% identical to the Python loop.
+        cvbooster.update(fobj=None)  # type: ignore[call-arg]
+        res0 = _agg_cv_result(cvbooster.eval_valid(None))  # type: ignore[call-arg]
+        for slot, (_, _, metric_mean, _, metric_std_dev) in enumerate(res0):
+            all_means[0, slot] = metric_mean
+            all_stds[0, slot] = metric_std_dev
+        try:
+            env0 = callback.CallbackEnv(
+                model=cvbooster,
+                params=params,
+                iteration=0,
+                begin_iteration=0,
+                end_iteration=num_boost_round,
+                evaluation_result_list=res0,
+            )
+            for cb in callbacks_after_iter:
+                cb(env0)
+        except callback.EarlyStopException as earlyStopException:
+            cvbooster.best_iteration = earlyStopException.best_iteration + 1
+            for bst in boosters:
+                bst.best_iteration = cvbooster.best_iteration
+            return _build_cv_results_dict(all_means, all_stds, slot_meta, cvbooster.best_iteration)
+        cur_step = 1
+        if cur_step >= num_boost_round:
+            return _build_cv_results_dict(all_means, all_stds, slot_meta, cur_step)
+
+    use_es = es_cb is not None and es_cb.enabled
+    stopping_rounds = 0
+    min_iterations = 0
+    early_stop_active: Optional[np.ndarray] = None
+    higher_better_arr: Optional[np.ndarray] = None
+    min_delta_arr: Optional[np.ndarray] = None
+    es_has_best: Optional[ctypes.c_int] = None
+    es_best_score: Optional[np.ndarray] = None
+    es_best_iter: Optional[np.ndarray] = None
+    es_evals_since_best: Optional[np.ndarray] = None
+
+    if use_es:
+        assert es_cb is not None
+        stopping_rounds = es_cb.stopping_rounds
+        min_iterations = es_cb.min_iterations
+        early_stop_active = np.asarray(
+            [
+                0 if (ds == "train" or (es_cb.first_metric_only and m != es_cb.first_metric)) else 1
+                for ds, m, _ in slot_meta
+            ],
+            dtype=np.int8,
+        )
+        higher_better_arr = np.asarray([1 if hb else 0 for _, _, hb in slot_meta], dtype=np.int8)
+        min_delta_arr = np.asarray(es_cb._deltas, dtype=np.float64)
+        has_best_init = len(es_cb.best_score_list) > 0
+        es_has_best = ctypes.c_int(1 if has_best_init else 0)
+        es_best_score = np.asarray(es_cb.best_score, dtype=np.float64)
+        es_best_iter = np.asarray(es_cb.best_iter, dtype=np.intc)
+        if has_best_init:
+            es_evals_since_best = np.asarray(es_cb.evals_since_best, dtype=np.intc)
+        else:
+            es_evals_since_best = np.zeros(num_slots, dtype=np.intc)
+
+    eval_indices_arr = np.asarray(eval_data_indices, dtype=np.intc)
+    stop_reason = 0
+    winning_slot = -1
+    next_log_step = -1
+
+    while cur_step < num_boost_round:
+        if active_log_cbs:
+            if cur_step > next_log_step:
+                next_log_step = _next_log_eval_step(cur_step, 0, num_boost_round, 1, active_log_cbs)
+            chunk_iters = min(next_log_step - cur_step + 1, adaptive_chunk)
+        else:
+            chunk_iters = min(num_boost_round - cur_step, adaptive_chunk)
+
+        chunk_means = all_means[cur_step : cur_step + chunk_iters]
+        chunk_stds = all_stds[cur_step : cur_step + chunk_iters]
+
+        t0 = time.perf_counter()
+        completed_iters, num_evals, stop_reason, winning_slot = _cv_boosters_update_many_with_eval(
+            boosters,
+            num_iters=chunk_iters,
+            init_iteration=0,
+            start_step=cur_step,
+            total_iters=num_boost_round,
+            eval_freq=1,
+            eval_data_indices=eval_indices_arr,
+            stopping_rounds=stopping_rounds,
+            min_iterations=min_iterations,
+            early_stop_active=early_stop_active,
+            higher_better=higher_better_arr,
+            min_delta=min_delta_arr,
+            es_has_best=es_has_best,
+            es_best_score=es_best_score,
+            es_best_iter=es_best_iter,
+            es_evals_since_best=es_evals_since_best,
+            es_best_mean_rows=None,
+            es_best_std_rows=None,
+            out_eval_means=chunk_means,
+            out_eval_stds=chunk_stds,
+            out_last_eval_means=None,
+            out_last_eval_stds=None,
+        )
+        elapsed_s = time.perf_counter() - t0
+        adaptive_chunk = _next_adaptive_chunk(adaptive_chunk, completed_iters, elapsed_s)
+
+        if num_evals > 0 and record_cbs:
+            valid_means = chunk_means[:num_evals]
+            valid_stds = chunk_stds[:num_evals]
+            for rec_cb in record_cbs:
+                for slot, (ds_name, metric_name, _) in enumerate(slot_meta):
+                    rec_cb.eval_result[ds_name][f"{metric_name}-mean"].extend(valid_means[:, slot].tolist())
+                    rec_cb.eval_result[ds_name][f"{metric_name}-stdv"].extend(valid_stds[:, slot].tolist())
+
+        last_executed_step = cur_step + completed_iters - 1
+        cur_step += completed_iters
+
+        if active_log_cbs and num_evals > 0:
+            if any((last_executed_step + 1) % cb.period == 0 for cb in active_log_cbs):
+                log_eval_list = _cv_row_to_eval_list(
+                    all_means[last_executed_step], all_stds[last_executed_step], slot_meta
+                )
+                log_env = callback.CallbackEnv(
+                    model=cvbooster,
+                    params=params,
+                    iteration=last_executed_step,
+                    begin_iteration=0,
+                    end_iteration=num_boost_round,
+                    evaluation_result_list=log_eval_list,
+                )
+                for log_cb in active_log_cbs:
+                    log_cb(log_env)
+
+        if stop_reason != 0:
+            break
+
+    n_keep = cur_step
+    if use_es:
+        assert es_cb is not None
+        assert es_has_best is not None
+        assert es_best_score is not None
+        assert es_best_iter is not None
+        assert es_evals_since_best is not None
+        if es_has_best.value != 0:
+            n_populated = (winning_slot + 1) if es_has_best.value == 2 else num_slots
+            es_cb.best_score = [float(es_best_score[k]) for k in range(num_slots)]
+            es_cb.best_iter = [int(es_best_iter[k]) for k in range(num_slots)]
+            es_cb.evals_since_best = [int(es_evals_since_best[k]) for k in range(n_populated)]
+            es_cb.best_score_list = [
+                _cv_row_to_eval_list(all_means[int(es_best_iter[k])], all_stds[int(es_best_iter[k])], slot_meta)
+                for k in range(n_populated)
+            ]
+
+        if stop_reason in (1, 2):
+            best_iter = int(es_best_iter[winning_slot])
+            best_eval_list = _cv_row_to_eval_list(all_means[best_iter], all_stds[best_iter], slot_meta)
+            if es_cb.verbose:
+                best_score_str = "\t".join([callback._format_eval_result(x, show_stdv=True) for x in best_eval_list])
+                if stop_reason == 1:
+                    _log_info(f"Early stopping, best iteration is:\n[{best_iter + 1}]\t{best_score_str}")
+                else:
+                    _log_info(f"Did not meet early stopping. Best iteration is:\n[{best_iter + 1}]\t{best_score_str}")
+                if es_cb.first_metric_only:
+                    _log_info(f"Evaluated only: {slot_meta[winning_slot][1]}")
+            cvbooster.best_iteration = best_iter + 1
+            for bst in boosters:
+                bst.best_iteration = cvbooster.best_iteration
+            n_keep = cvbooster.best_iteration
+
+    return _build_cv_results_dict(all_means, all_stds, slot_meta, n_keep)
+
+
+def _try_cpp_cv_loop(
+    *,
+    cvbooster: CVBooster,
+    params: Dict[str, Any],
+    num_boost_round: int,
+    fobj: Optional[_FALCATA_CustomObjectiveFunction],
+    feval: Optional[Union[_FALCATA_CustomMetricFunction, List[_FALCATA_CustomMetricFunction]]],
+    callbacks_before_iter: List[Callable],
+    callbacks_after_iter: List[Callable],
+) -> Optional[Dict[str, List[float]]]:
+    """Run CV boosting, cross-fold metric aggregation, and optional early stopping inside C++.
+
+    Returns the aggregated CV results dict if handled, or ``None`` to fall back to the
+    per-iteration Python loop.
+    """
+    boosters = cvbooster.boosters
+    classified = (
+        None
+        if (not boosters or fobj is not None or feval is not None or callbacks_before_iter)
+        else _classify_fast_callbacks(callbacks_after_iter)
+    )
+    if classified is None:
+        return None
+    record_cbs, log_cbs, es_cb = classified
+    active_log_cbs = [cb for cb in log_cbs if cb.period > 0]
+
+    eval_data_indices, slot_meta = boosters[0]._get_eval_metadata(include_train=False)
+    for bst in boosters[1:]:
+        fold_indices, fold_meta = bst._get_eval_metadata(include_train=False)
+        if fold_indices != eval_data_indices or fold_meta != slot_meta:
+            return None
+
+    slot_keys = [(ds_name, metric_name) for ds_name, metric_name, _ in slot_meta]
+    if len(set(slot_keys)) != len(slot_keys):
+        return None
+
+    # Branch 1: No built-in metrics (e.g. metrics="None").
+    if not slot_meta:
+        cur_step = 0
+        if callbacks_after_iter:
+            cvbooster.update(fobj=None)  # type: ignore[call-arg]
+            env0 = callback.CallbackEnv(
+                model=cvbooster,
+                params=params,
+                iteration=0,
+                begin_iteration=0,
+                end_iteration=num_boost_round,
+                evaluation_result_list=[],
+            )
+            for cb in callbacks_after_iter:
+                cb(env0)
+            cur_step = 1
+        adaptive_chunk = max(1, _CPP_LOOP_INIT_CHUNK // len(boosters))
+        empty_indices = np.empty(0, dtype=np.intc)
+        while cur_step < num_boost_round:
+            chunk_iters = min(num_boost_round - cur_step, adaptive_chunk)
+            t0 = time.perf_counter()
+            completed_iters, _, _, _ = _cv_boosters_update_many_with_eval(
+                boosters,
+                num_iters=chunk_iters,
+                init_iteration=0,
+                start_step=cur_step,
+                total_iters=num_boost_round,
+                eval_freq=1,
+                eval_data_indices=empty_indices,
+                stopping_rounds=0,
+                min_iterations=0,
+                early_stop_active=None,
+                higher_better=None,
+                min_delta=None,
+                es_has_best=None,
+                es_best_score=None,
+                es_best_iter=None,
+                es_evals_since_best=None,
+                es_best_mean_rows=None,
+                es_best_std_rows=None,
+                out_eval_means=None,
+                out_eval_stds=None,
+                out_last_eval_means=None,
+                out_last_eval_stds=None,
+            )
+            elapsed_s = time.perf_counter() - t0
+            adaptive_chunk = _next_adaptive_chunk(adaptive_chunk, completed_iters, elapsed_s)
+            cur_step += completed_iters
+        return {}
+
+    # Branch 2: Built-in metrics with optional record_evaluation / log_evaluation / early_stopping.
+    return _run_cpp_cv_eval_loop(
+        cvbooster=cvbooster,
+        params=params,
+        num_boost_round=num_boost_round,
+        callbacks_after_iter=callbacks_after_iter,
+        record_cbs=record_cbs,
+        active_log_cbs=active_log_cbs,
+        es_cb=es_cb,
+        eval_data_indices=eval_data_indices,
+        slot_meta=slot_meta,
+    )
+
+
 def cv(
     params: Dict[str, Any],
     train_set: Dataset,
@@ -1313,7 +1629,6 @@ def cv(
 
     train_set._update_params(params)._set_predictor(predictor)
 
-    results = defaultdict(list)
     cvbooster = _make_n_folds(
         full_data=train_set,
         folds=folds,
@@ -1354,25 +1669,21 @@ def cv(
     callbacks_before_iter = sorted(callbacks_before_iter_set, key=attrgetter("order"))
     callbacks_after_iter = sorted(callbacks_after_iter_set, key=attrgetter("order"))
 
-    for i in range(num_boost_round):
-        for cb in callbacks_before_iter:
-            cb(
-                callback.CallbackEnv(
-                    model=cvbooster,
-                    params=params,
-                    iteration=i,
-                    begin_iteration=0,
-                    end_iteration=num_boost_round,
-                    evaluation_result_list=None,
-                )
-            )
-        cvbooster.update(fobj=fobj)  # type: ignore[call-arg]
-        res = _agg_cv_result(cvbooster.eval_valid(feval))  # type: ignore[call-arg]
-        for dataset_name, metric_name, metric_mean, _, metric_std_dev in res:
-            results[f"{dataset_name} {metric_name}-mean"].append(metric_mean)
-            results[f"{dataset_name} {metric_name}-stdv"].append(metric_std_dev)
-        try:
-            for cb in callbacks_after_iter:
+    fast_results = _try_cpp_cv_loop(
+        cvbooster=cvbooster,
+        params=params,
+        num_boost_round=num_boost_round,
+        fobj=fobj,
+        feval=feval,
+        callbacks_before_iter=callbacks_before_iter,
+        callbacks_after_iter=callbacks_after_iter,
+    )
+    if fast_results is not None:
+        results: Dict[str, Union[List[float], CVBooster]] = dict(fast_results)
+    else:
+        py_results: Dict[str, List[float]] = defaultdict(list)
+        for i in range(num_boost_round):
+            for cb in callbacks_before_iter:
                 cb(
                     callback.CallbackEnv(
                         model=cvbooster,
@@ -1380,18 +1691,36 @@ def cv(
                         iteration=i,
                         begin_iteration=0,
                         end_iteration=num_boost_round,
-                        evaluation_result_list=res,
+                        evaluation_result_list=None,
                     )
                 )
-        except callback.EarlyStopException as earlyStopException:
-            cvbooster.best_iteration = earlyStopException.best_iteration + 1
-            for bst in cvbooster.boosters:
-                bst.best_iteration = cvbooster.best_iteration
-            for k in results:
-                results[k] = results[k][: cvbooster.best_iteration]
-            break
+            cvbooster.update(fobj=fobj)  # type: ignore[call-arg]
+            res = _agg_cv_result(cvbooster.eval_valid(feval))  # type: ignore[call-arg]
+            for dataset_name, metric_name, metric_mean, _, metric_std_dev in res:
+                py_results[f"{dataset_name} {metric_name}-mean"].append(metric_mean)
+                py_results[f"{dataset_name} {metric_name}-stdv"].append(metric_std_dev)
+            try:
+                for cb in callbacks_after_iter:
+                    cb(
+                        callback.CallbackEnv(
+                            model=cvbooster,
+                            params=params,
+                            iteration=i,
+                            begin_iteration=0,
+                            end_iteration=num_boost_round,
+                            evaluation_result_list=res,
+                        )
+                    )
+            except callback.EarlyStopException as earlyStopException:
+                cvbooster.best_iteration = earlyStopException.best_iteration + 1
+                for bst in cvbooster.boosters:
+                    bst.best_iteration = cvbooster.best_iteration
+                for k in py_results:
+                    py_results[k] = py_results[k][: cvbooster.best_iteration]
+                break
+        results = dict(py_results)
 
     if return_cvbooster:
-        results["cvbooster"] = cvbooster  # type: ignore[assignment]
+        results["cvbooster"] = cvbooster
 
-    return dict(results)
+    return results

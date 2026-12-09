@@ -5858,6 +5858,19 @@ class Booster:
             self.__inner_predict_buffer[0] = None
             self.train_set_version = self.train_set.version
 
+    def _check_can_update_builtin(self) -> None:
+        self._sync_train_set_if_needed()
+        if self.__set_objective_to_none:
+            raise FalcataError("Cannot update due to null objective function.")
+
+    def _mark_updated(self) -> None:
+        self._clear_fast_predict_cache()
+        self.__is_predicted_cur_iter = [False for _ in range(self.__num_dataset)]
+
+    def _get_num_inner_eval(self) -> int:
+        self.__get_eval_info()
+        return self.__num_inner_eval
+
     def _update_many(
         self,
         num_iters: int,
@@ -8060,3 +8073,159 @@ def predict_many(
             raise FalcataError(f"predict_many: job {i} wrote {c_len[i]} values, expected {parts[i][3] * widths[i]}")
     _CUDA_PREDICTOR_LOADED.add(_gpu_device_key(kwargs))
     return outs
+
+
+def _cv_boosters_update_many_with_eval(
+    boosters: List[Booster],
+    *,
+    num_iters: int,
+    init_iteration: int,
+    start_step: int,
+    total_iters: int,
+    eval_freq: int,
+    eval_data_indices: np.ndarray,
+    stopping_rounds: int,
+    min_iterations: int,
+    early_stop_active: Optional[np.ndarray],
+    higher_better: Optional[np.ndarray],
+    min_delta: Optional[np.ndarray],
+    es_has_best: Optional[ctypes.c_int],
+    es_best_score: Optional[np.ndarray],
+    es_best_iter: Optional[np.ndarray],
+    es_evals_since_best: Optional[np.ndarray],
+    es_best_mean_rows: Optional[np.ndarray],
+    es_best_std_rows: Optional[np.ndarray],
+    out_eval_means: Optional[np.ndarray],
+    out_eval_stds: Optional[np.ndarray],
+    out_last_eval_means: Optional[np.ndarray],
+    out_last_eval_stds: Optional[np.ndarray],
+) -> Tuple[int, int, int, int]:
+    """Run multiple CV boosting iterations with built-in cross-fold eval and optional early stopping inside C++."""
+    if not boosters:
+        raise ValueError("boosters must be non-empty.")
+    for booster in boosters:
+        booster._check_can_update_builtin()
+
+    for name, arr, expected_dtype in (
+        ("eval_data_indices", eval_data_indices, np.dtype(np.intc)),
+        ("early_stop_active", early_stop_active, np.dtype(np.int8)),
+        ("higher_better", higher_better, np.dtype(np.int8)),
+        ("min_delta", min_delta, np.dtype(np.float64)),
+        ("es_best_score", es_best_score, np.dtype(np.float64)),
+        ("es_best_iter", es_best_iter, np.dtype(np.intc)),
+        ("es_evals_since_best", es_evals_since_best, np.dtype(np.intc)),
+        ("es_best_mean_rows", es_best_mean_rows, np.dtype(np.float64)),
+        ("es_best_std_rows", es_best_std_rows, np.dtype(np.float64)),
+        ("out_eval_means", out_eval_means, np.dtype(np.float64)),
+        ("out_eval_stds", out_eval_stds, np.dtype(np.float64)),
+        ("out_last_eval_means", out_last_eval_means, np.dtype(np.float64)),
+        ("out_last_eval_stds", out_last_eval_stds, np.dtype(np.float64)),
+    ):
+        if arr is not None:
+            if not arr.flags.c_contiguous:
+                raise ValueError(f"{name} must be C-contiguous.")
+            if arr.dtype != expected_dtype:
+                raise ValueError(f"{name} must have dtype {expected_dtype}, got {arr.dtype}.")
+
+    num_slots = len(eval_data_indices) * boosters[0]._get_num_inner_eval()
+    if num_slots > 0:
+        for name, arr, min_size in (
+            ("early_stop_active", early_stop_active, num_slots),
+            ("higher_better", higher_better, num_slots),
+            ("min_delta", min_delta, num_slots),
+            ("es_best_score", es_best_score, num_slots),
+            ("es_best_iter", es_best_iter, num_slots),
+            ("es_evals_since_best", es_evals_since_best, num_slots),
+            ("es_best_mean_rows", es_best_mean_rows, num_slots * num_slots),
+            ("es_best_std_rows", es_best_std_rows, num_slots * num_slots),
+            ("out_last_eval_means", out_last_eval_means, num_slots),
+            ("out_last_eval_stds", out_last_eval_stds, num_slots),
+        ):
+            if arr is not None and arr.size < min_size:
+                raise ValueError(f"{name} must have at least {min_size} elements, got {arr.size}.")
+        if num_iters > 0 and eval_freq >= 1 and (out_eval_means is not None or out_eval_stds is not None):
+            if eval_freq == 1:
+                expected_evals = num_iters
+            else:
+                end_step = start_step + num_iters
+                expected_evals = (end_step // eval_freq) - (start_step // eval_freq)
+                if end_step == total_iters and total_iters % eval_freq != 0:
+                    expected_evals += 1
+            min_eval_elems = expected_evals * num_slots
+            for name, arr in (("out_eval_means", out_eval_means), ("out_eval_stds", out_eval_stds)):
+                if arr is not None and arr.size < min_eval_elems:
+                    raise ValueError(f"{name} must have at least {min_eval_elems} elements, got {arr.size}.")
+
+    null_int_p = ctypes.POINTER(ctypes.c_int)()
+    null_int8_p = ctypes.POINTER(ctypes.c_int8)()
+    null_double_p = ctypes.POINTER(ctypes.c_double)()
+
+    num_folds = len(boosters)
+    c_handles = (ctypes.c_void_p * num_folds)(
+        *[b._handle.value if isinstance(b._handle, ctypes.c_void_p) else b._handle for b in boosters]
+    )
+    eval_indices_ptr = (
+        eval_data_indices.ctypes.data_as(ctypes.POINTER(ctypes.c_int)) if len(eval_data_indices) > 0 else null_int_p
+    )
+    completed_iters = ctypes.c_int(0)
+    num_evals = ctypes.c_int(0)
+    stop_reason = ctypes.c_int(0)
+    winning_slot = ctypes.c_int(-1)
+    try:
+        _safe_call(
+            _LIB.FLC_CVBoostersUpdateManyItersWithEval(
+                c_handles,
+                ctypes.c_int(num_folds),
+                ctypes.c_int(num_iters),
+                ctypes.c_int(init_iteration),
+                ctypes.c_int(start_step),
+                ctypes.c_int(total_iters),
+                ctypes.c_int(eval_freq),
+                ctypes.c_int(len(eval_data_indices)),
+                eval_indices_ptr,
+                ctypes.c_int(stopping_rounds),
+                ctypes.c_int(min_iterations),
+                early_stop_active.ctypes.data_as(ctypes.POINTER(ctypes.c_int8))
+                if early_stop_active is not None
+                else null_int8_p,
+                higher_better.ctypes.data_as(ctypes.POINTER(ctypes.c_int8))
+                if higher_better is not None
+                else null_int8_p,
+                min_delta.ctypes.data_as(ctypes.POINTER(ctypes.c_double)) if min_delta is not None else null_double_p,
+                ctypes.byref(es_has_best) if es_has_best is not None else null_int_p,
+                es_best_score.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
+                if es_best_score is not None
+                else null_double_p,
+                es_best_iter.ctypes.data_as(ctypes.POINTER(ctypes.c_int)) if es_best_iter is not None else null_int_p,
+                es_evals_since_best.ctypes.data_as(ctypes.POINTER(ctypes.c_int))
+                if es_evals_since_best is not None
+                else null_int_p,
+                es_best_mean_rows.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
+                if es_best_mean_rows is not None
+                else null_double_p,
+                es_best_std_rows.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
+                if es_best_std_rows is not None
+                else null_double_p,
+                ctypes.byref(completed_iters),
+                ctypes.byref(num_evals),
+                ctypes.byref(stop_reason),
+                ctypes.byref(winning_slot),
+                out_eval_means.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
+                if out_eval_means is not None
+                else null_double_p,
+                out_eval_stds.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
+                if out_eval_stds is not None
+                else null_double_p,
+                out_last_eval_means.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
+                if out_last_eval_means is not None
+                else null_double_p,
+                out_last_eval_stds.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
+                if out_last_eval_stds is not None
+                else null_double_p,
+            )
+        )
+    finally:
+        if num_iters > 0:
+            for booster in boosters:
+                booster._mark_updated()
+    return completed_iters.value, num_evals.value, stop_reason.value, winning_slot.value

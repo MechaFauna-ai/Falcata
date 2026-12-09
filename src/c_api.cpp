@@ -480,6 +480,136 @@ void Booster::TrainManyIters(int num_iters,
   }
 }
 
+namespace {
+
+struct TrainManyEvalOutputGuard {
+  int* completed_out;
+  int* num_evals_out;
+  int* stop_reason_out;
+  int* winning_slot_out;
+  const int& completed_ref;
+  const int& num_evals_ref;
+  const int& stop_reason_ref;
+  const int& winning_slot_ref;
+  ~TrainManyEvalOutputGuard() {
+    if (completed_out != nullptr) {
+      *completed_out = completed_ref;
+    }
+    if (num_evals_out != nullptr) {
+      *num_evals_out = num_evals_ref;
+    }
+    if (stop_reason_out != nullptr) {
+      *stop_reason_out = stop_reason_ref;
+    }
+    if (winning_slot_out != nullptr) {
+      *winning_slot_out = winning_slot_ref;
+    }
+  }
+};
+
+double PairwiseSumDouble(const double* data, int n) {
+  if (n < 8) {
+    double res = 0.0;
+    for (int i = 0; i < n; ++i) {
+      res += data[i];
+    }
+    return res;
+  }
+  if (n <= 128) {
+    // Match NumPy's 8-lane unrolled pairwise summation order for bit-exact mean/std parity.
+    double r[8] = {
+        data[0], data[1], data[2], data[3],
+        data[4], data[5], data[6], data[7]};
+    int i = 8;
+    for (; i + 8 <= n; i += 8) {
+      for (int k = 0; k < 8; ++k) {
+        r[k] += data[i + k];
+      }
+    }
+    double res = ((r[0] + r[1]) + (r[2] + r[3])) + ((r[4] + r[5]) + (r[6] + r[7]));
+    for (; i < n; ++i) {
+      res += data[i];
+    }
+    return res;
+  }
+  const int half = n / 2;
+  return PairwiseSumDouble(data, half) + PairwiseSumDouble(data + half, n - half);
+}
+
+bool UpdateEarlyStoppingStep(
+    int global_iter,
+    bool is_final_iter,
+    int num_slots,
+    int stopping_rounds,
+    const double* cur_scores,
+    const double* cur_stds,
+    const int8_t* early_stop_active,
+    const int8_t* higher_better,
+    const double* min_delta,
+    int* es_has_best,
+    double* es_best_score,
+    int* es_best_iter,
+    int* es_evals_since_best,
+    double* es_best_score_rows,
+    double* es_best_std_rows,
+    int* stop_reason,
+    int* winning_slot) {
+  const bool first_time = (*es_has_best == 0);
+  bool triggered_stop = false;
+  for (int slot = 0; slot < num_slots; ++slot) {
+    const double metric_value = cur_scores[slot];
+    bool improved = first_time;
+    if (!improved) {
+      if (higher_better[slot] != 0) {
+        improved = metric_value > es_best_score[slot] + min_delta[slot];
+      } else {
+        improved = metric_value < es_best_score[slot] - min_delta[slot];
+      }
+    }
+    if (improved) {
+      es_best_score[slot] = metric_value;
+      es_best_iter[slot] = global_iter;
+      if (es_best_score_rows != nullptr) {
+        std::memcpy(
+            es_best_score_rows + static_cast<size_t>(slot) * static_cast<size_t>(num_slots),
+            cur_scores,
+            static_cast<size_t>(num_slots) * sizeof(double));
+      }
+      if (es_best_std_rows != nullptr && cur_stds != nullptr) {
+        std::memcpy(
+            es_best_std_rows + static_cast<size_t>(slot) * static_cast<size_t>(num_slots),
+            cur_stds,
+            static_cast<size_t>(num_slots) * sizeof(double));
+      }
+      es_evals_since_best[slot] = 0;
+    } else {
+      ++es_evals_since_best[slot];
+    }
+
+    if (early_stop_active[slot] == 0) {
+      continue;
+    }
+    if (es_evals_since_best[slot] >= stopping_rounds) {
+      *stop_reason = 1;
+      *winning_slot = slot;
+      triggered_stop = true;
+      break;
+    }
+    if (is_final_iter) {
+      *stop_reason = 2;
+      *winning_slot = slot;
+      triggered_stop = true;
+      break;
+    }
+  }
+  if (first_time) {
+    *es_has_best = triggered_stop ? 2 : 1;
+  }
+  return triggered_stop;
+}
+
+}  // namespace
+
 void Booster::TrainManyItersWithEval(
     int num_iters,
     int init_iteration,
@@ -508,36 +638,17 @@ void Booster::TrainManyItersWithEval(
   int num_evals = 0;
   int stop_reason = 0;
   int winning_slot = -1;
-  struct OutputGuard {
-    int* completed_out;
-    int* num_evals_out;
-    int* stop_reason_out;
-    int* winning_slot_out;
-    const int& completed_ref;
-    const int& num_evals_ref;
-    const int& stop_reason_ref;
-    const int& winning_slot_ref;
-    ~OutputGuard() {
-      if (completed_out != nullptr) {
-        *completed_out = completed_ref;
-      }
-      if (num_evals_out != nullptr) {
-        *num_evals_out = num_evals_ref;
-      }
-      if (stop_reason_out != nullptr) {
-        *stop_reason_out = stop_reason_ref;
-      }
-      if (winning_slot_out != nullptr) {
-        *winning_slot_out = winning_slot_ref;
-      }
-    }
-  } output_guard{
+  TrainManyEvalOutputGuard output_guard{
       out_completed_iters, out_num_evals, out_stop_reason, out_winning_slot,
       completed_iters, num_evals, stop_reason, winning_slot};
 
   CHECK_GE(num_iters, 0);
+  CHECK_GE(init_iteration, 0);
   CHECK_GE(start_step, 0);
+  CHECK_GE(total_iters, 0);
+  CHECK_LE(start_step, total_iters);
   CHECK_LE(num_iters, total_iters - start_step);
+  CHECK_LE(total_iters, std::numeric_limits<int>::max() - init_iteration);
   CHECK_GE(eval_freq, 1);
   CHECK_GE(num_eval_datasets, 0);
   CHECK_GE(min_iterations, 0);
@@ -562,7 +673,10 @@ void Booster::TrainManyItersWithEval(
     for (const auto& metric : train_metric_) {
       num_metrics += static_cast<int>(metric->GetName().size());
     }
-    const int num_slots = num_eval_datasets * num_metrics;
+    const int64_t num_slots_64 =
+        static_cast<int64_t>(num_eval_datasets) * static_cast<int64_t>(num_metrics);
+    CHECK_LE(num_slots_64, static_cast<int64_t>(std::numeric_limits<int>::max()));
+    const int num_slots = static_cast<int>(num_slots_64);
     const bool use_early_stopping = (stopping_rounds > 0 && num_slots > 0);
     if (use_early_stopping) {
       CHECK_NOTNULL(early_stop_active);
@@ -620,52 +734,238 @@ void Booster::TrainManyItersWithEval(
         continue;
       }
 
-      const bool first_time = (*es_has_best == 0);
-      bool triggered_stop = false;
-      for (int slot = 0; slot < num_slots; ++slot) {
-        const double metric_value = cur_eval[static_cast<size_t>(slot)];
-        bool improved = first_time;
-        if (!improved) {
-          if (higher_better[slot] != 0) {
-            improved = metric_value > es_best_score[slot] + min_delta[slot];
-          } else {
-            improved = metric_value < es_best_score[slot] - min_delta[slot];
-          }
-        }
-        if (improved) {
-          es_best_score[slot] = metric_value;
-          es_best_iter[slot] = global_iter;
-          std::memcpy(
-              es_best_score_rows + static_cast<size_t>(slot) * static_cast<size_t>(num_slots),
+      if (UpdateEarlyStoppingStep(
+              global_iter,
+              is_final_iter,
+              num_slots,
+              stopping_rounds,
               cur_eval.data(),
-              static_cast<size_t>(num_slots) * sizeof(double));
-          es_evals_since_best[slot] = 0;
-        } else {
-          ++es_evals_since_best[slot];
-        }
-
-        if (early_stop_active[slot] == 0) {
-          continue;
-        }
-        if (es_evals_since_best[slot] >= stopping_rounds) {
-          stop_reason = 1;
-          winning_slot = slot;
-          triggered_stop = true;
-          break;
-        }
-        if (is_final_iter) {
-          stop_reason = 2;
-          winning_slot = slot;
-          triggered_stop = true;
-          break;
-        }
-      }
-      if (first_time) {
-        *es_has_best = triggered_stop ? 2 : 1;
-      }
-      if (triggered_stop) {
+              nullptr,
+              early_stop_active,
+              higher_better,
+              min_delta,
+              es_has_best,
+              es_best_score,
+              es_best_iter,
+              es_evals_since_best,
+              es_best_score_rows,
+              nullptr,
+              &stop_reason,
+              &winning_slot)) {
         break;
       }
+    }
+  }
+}
+
+void Booster::TrainCVManyItersWithEval(
+    const BoosterHandle* handles,
+    int num_folds,
+    int num_iters,
+    int init_iteration,
+    int start_step,
+    int total_iters,
+    int eval_freq,
+    int num_eval_datasets,
+    const int* eval_data_indices,
+    int stopping_rounds,
+    int min_iterations,
+    const int8_t* early_stop_active,
+    const int8_t* higher_better,
+    const double* min_delta,
+    int* es_has_best,
+    double* es_best_score,
+    int* es_best_iter,
+    int* es_evals_since_best,
+    double* es_best_mean_rows,
+    double* es_best_std_rows,
+    int* out_completed_iters,
+    int* out_num_evals,
+    int* out_stop_reason,
+    int* out_winning_slot,
+    double* out_eval_means,
+    double* out_eval_stds,
+    double* out_last_eval_means,
+    double* out_last_eval_stds) {
+  int completed_iters = 0;
+  int num_evals = 0;
+  int stop_reason = 0;
+  int winning_slot = -1;
+  TrainManyEvalOutputGuard output_guard{
+      out_completed_iters, out_num_evals, out_stop_reason, out_winning_slot,
+      completed_iters, num_evals, stop_reason, winning_slot};
+
+  CHECK_GT(num_folds, 0);
+  CHECK_NOTNULL(handles);
+  CHECK_GE(num_iters, 0);
+  CHECK_GE(init_iteration, 0);
+  CHECK_GE(start_step, 0);
+  CHECK_GE(total_iters, 0);
+  CHECK_LE(start_step, total_iters);
+  CHECK_LE(num_iters, total_iters - start_step);
+  CHECK_LE(total_iters, std::numeric_limits<int>::max() - init_iteration);
+  CHECK_GE(eval_freq, 1);
+  CHECK_GE(num_eval_datasets, 0);
+  CHECK_GE(min_iterations, 0);
+  if (num_eval_datasets > 0) {
+    CHECK_NOTNULL(eval_data_indices);
+  }
+
+  std::vector<Booster*> boosters(static_cast<size_t>(num_folds));
+  for (int f = 0; f < num_folds; ++f) {
+    CHECK_NOTNULL(handles[f]);
+    boosters[static_cast<size_t>(f)] = reinterpret_cast<Booster*>(handles[f]);
+  }
+  std::vector<Booster*> sorted_boosters(boosters);
+  std::sort(sorted_boosters.begin(), sorted_boosters.end());
+  if (std::adjacent_find(sorted_boosters.begin(), sorted_boosters.end()) != sorted_boosters.end()) {
+    Log::Fatal("Duplicate booster handle passed to FLC_CVBoostersUpdateManyItersWithEval.");
+  }
+
+  if (num_iters == 0) {
+    return;
+  }
+
+  // Acquire all fold mutexes in canonical address order to prevent deadlocks.
+  std::vector<std::unique_lock<yamc::alternate::shared_mutex>> locks;
+  locks.reserve(static_cast<size_t>(num_folds));
+  for (Booster* b : sorted_boosters) {
+    locks.emplace_back(b->mutex_);
+  }
+
+  int num_metrics = 0;
+  for (int f = 0; f < num_folds; ++f) {
+    Booster* b = boosters[static_cast<size_t>(f)];
+    b->InvalidateDevicePredictor();
+    b->RequireTrainData("train");
+    b->CheckTrainDataUnchanged();
+    b->RebuildObjectiveIfTrainFieldsChanged();
+
+    const int num_datasets_f = 1 + static_cast<int>(b->valid_data_.size());
+    for (int d = 0; d < num_eval_datasets; ++d) {
+      CHECK_GE(eval_data_indices[d], 0);
+      CHECK_LT(eval_data_indices[d], num_datasets_f);
+    }
+
+    int num_metrics_f = 0;
+    for (const auto& metric : b->train_metric_) {
+      num_metrics_f += static_cast<int>(metric->GetName().size());
+    }
+    if (f == 0) {
+      num_metrics = num_metrics_f;
+    } else {
+      CHECK_EQ(num_metrics_f, num_metrics);
+    }
+  }
+
+  const int64_t num_slots_64 =
+      static_cast<int64_t>(num_eval_datasets) * static_cast<int64_t>(num_metrics);
+  CHECK_LE(num_slots_64, static_cast<int64_t>(std::numeric_limits<int>::max()));
+  const int num_slots = static_cast<int>(num_slots_64);
+  const bool use_early_stopping = (stopping_rounds > 0 && num_slots > 0);
+  if (use_early_stopping) {
+    CHECK_NOTNULL(early_stop_active);
+    CHECK_NOTNULL(higher_better);
+    CHECK_NOTNULL(min_delta);
+    CHECK_NOTNULL(es_has_best);
+    CHECK_NOTNULL(es_best_score);
+    CHECK_NOTNULL(es_best_iter);
+    CHECK_NOTNULL(es_evals_since_best);
+  }
+
+  std::vector<double> fold_scores(static_cast<size_t>(num_slots) * static_cast<size_t>(num_folds));
+  std::vector<double> sq_diffs(static_cast<size_t>(num_folds));
+  std::vector<double> cur_means(static_cast<size_t>(num_slots));
+  std::vector<double> cur_stds(static_cast<size_t>(num_slots));
+  const double num_folds_d = static_cast<double>(num_folds);
+
+  for (int local_iter = 0; local_iter < num_iters; ++local_iter) {
+    const int step = start_step + local_iter;
+    const int global_iter = init_iteration + step;
+
+    for (int f = 0; f < num_folds; ++f) {
+      boosters[static_cast<size_t>(f)]->boosting_->TrainOneIter(nullptr, nullptr);
+    }
+    ++completed_iters;
+
+    const bool is_final_iter = (step == total_iters - 1);
+    const bool is_eval_iter =
+        (num_slots > 0) &&
+        (eval_freq == 1 || ((step + 1) % eval_freq == 0) || is_final_iter);
+
+    if (!is_eval_iter) {
+      continue;
+    }
+
+    for (int f = 0; f < num_folds; ++f) {
+      auto* boosting = boosters[static_cast<size_t>(f)]->boosting_.get();
+      int slot_offset = 0;
+      for (int d = 0; d < num_eval_datasets; ++d) {
+        auto scores = boosting->GetEvalAt(eval_data_indices[d]);
+        CHECK_EQ(static_cast<int>(scores.size()), num_metrics);
+        for (int m = 0; m < num_metrics; ++m) {
+          const size_t slot = static_cast<size_t>(slot_offset + m);
+          fold_scores[slot * static_cast<size_t>(num_folds) + static_cast<size_t>(f)] =
+              static_cast<double>(scores[m]);
+        }
+        slot_offset += num_metrics;
+      }
+    }
+
+    for (int slot = 0; slot < num_slots; ++slot) {
+      const double* vals = fold_scores.data() + static_cast<size_t>(slot) * static_cast<size_t>(num_folds);
+      const double mean = PairwiseSumDouble(vals, num_folds) / num_folds_d;
+      for (int f = 0; f < num_folds; ++f) {
+        const double diff = vals[f] - mean;
+        sq_diffs[static_cast<size_t>(f)] = diff * diff;
+      }
+      cur_means[static_cast<size_t>(slot)] = mean;
+      cur_stds[static_cast<size_t>(slot)] = std::sqrt(PairwiseSumDouble(sq_diffs.data(), num_folds) / num_folds_d);
+    }
+
+    if (out_eval_means != nullptr) {
+      double* dst = out_eval_means + static_cast<size_t>(num_evals) * static_cast<size_t>(num_slots);
+      std::memcpy(dst, cur_means.data(), static_cast<size_t>(num_slots) * sizeof(double));
+    }
+    if (out_eval_stds != nullptr) {
+      double* dst = out_eval_stds + static_cast<size_t>(num_evals) * static_cast<size_t>(num_slots);
+      std::memcpy(dst, cur_stds.data(), static_cast<size_t>(num_slots) * sizeof(double));
+    }
+    if (out_last_eval_means != nullptr) {
+      std::memcpy(out_last_eval_means, cur_means.data(), static_cast<size_t>(num_slots) * sizeof(double));
+    }
+    if (out_last_eval_stds != nullptr) {
+      std::memcpy(out_last_eval_stds, cur_stds.data(), static_cast<size_t>(num_slots) * sizeof(double));
+    }
+    ++num_evals;
+
+    if (!use_early_stopping) {
+      continue;
+    }
+
+    if (global_iter + 1 < min_iterations) {
+      continue;
+    }
+
+    if (UpdateEarlyStoppingStep(
+            global_iter,
+            is_final_iter,
+            num_slots,
+            stopping_rounds,
+            cur_means.data(),
+            cur_stds.data(),
+            early_stop_active,
+            higher_better,
+            min_delta,
+            es_has_best,
+            es_best_score,
+            es_best_iter,
+            es_evals_since_best,
+            es_best_mean_rows,
+            es_best_std_rows,
+            &stop_reason,
+            &winning_slot)) {
+      break;
     }
   }
 }
@@ -1195,6 +1495,68 @@ int FLC_BoosterUpdateManyItersWithEval(
       out_winning_slot,
       out_eval_results,
       out_last_eval_results);
+  API_END();
+}
+
+int FLC_CVBoostersUpdateManyItersWithEval(
+    const BoosterHandle* handles,
+    int num_folds,
+    int num_iters,
+    int init_iteration,
+    int start_step,
+    int total_iters,
+    int eval_freq,
+    int num_eval_datasets,
+    const int* eval_data_indices,
+    int stopping_rounds,
+    int min_iterations,
+    const int8_t* early_stop_active,
+    const int8_t* higher_better,
+    const double* min_delta,
+    int* es_has_best,
+    double* es_best_score,
+    int* es_best_iter,
+    int* es_evals_since_best,
+    double* es_best_mean_rows,
+    double* es_best_std_rows,
+    int* out_completed_iters,
+    int* out_num_evals,
+    int* out_stop_reason,
+    int* out_winning_slot,
+    double* out_eval_means,
+    double* out_eval_stds,
+    double* out_last_eval_means,
+    double* out_last_eval_stds) {
+  API_BEGIN();
+  Booster::TrainCVManyItersWithEval(
+      handles,
+      num_folds,
+      num_iters,
+      init_iteration,
+      start_step,
+      total_iters,
+      eval_freq,
+      num_eval_datasets,
+      eval_data_indices,
+      stopping_rounds,
+      min_iterations,
+      early_stop_active,
+      higher_better,
+      min_delta,
+      es_has_best,
+      es_best_score,
+      es_best_iter,
+      es_evals_since_best,
+      es_best_mean_rows,
+      es_best_std_rows,
+      out_completed_iters,
+      out_num_evals,
+      out_stop_reason,
+      out_winning_slot,
+      out_eval_means,
+      out_eval_stds,
+      out_last_eval_means,
+      out_last_eval_stds);
   API_END();
 }
 
