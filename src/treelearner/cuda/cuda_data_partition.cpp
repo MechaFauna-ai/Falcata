@@ -108,6 +108,7 @@ void CUDADataPartition::Init() {
   cuda_level_smaller_counts_.Resize(static_cast<size_t>(num_leaves_) + 1);
 
   cuda_leaf_output_.Resize(static_cast<size_t>(num_leaves_));
+  EnsureGenBitOrderScratch();
 
   cuda_streams_.resize(4);
   gpuAssert(cudaStreamCreate(&cuda_streams_[0]), __FILE__, __LINE__);
@@ -927,6 +928,7 @@ void CUDADataPartition::ResetTrainingData(const Dataset* train_data, const int n
   use_bagging_ = false;
   num_used_indices_ = 0;
   cur_num_leaves_ = 1;
+  EnsureGenBitOrderScratch();
 }
 
 void CUDADataPartition::ResetConfig(const Config* config, hist_t* cuda_hist) {
@@ -939,6 +941,7 @@ void CUDADataPartition::ResetConfig(const Config* config, hist_t* cuda_hist) {
   cuda_leaf_num_data_.Resize(static_cast<size_t>(num_leaves_));
   cuda_hist_pool_.Resize(static_cast<size_t>(num_leaves_));
   cuda_leaf_output_.Resize(static_cast<size_t>(num_leaves_));
+  EnsureGenBitOrderScratch();
   cuda_split_info_buffer_.Resize(18 * static_cast<size_t>(num_leaves_) + 18);
   cuda_level_smaller_counts_.Resize(static_cast<size_t>(num_leaves_) + 1);
 }

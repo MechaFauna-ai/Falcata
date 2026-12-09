@@ -1337,6 +1337,93 @@ __global__ void HybridGenBitVectorUpdateLeafIndexBatchKernel(
     block_to_left_offset_buffer, block_to_right_offset_buffer, shared_mem_buffer);
 }
 
+static constexpr int kGenBitOrderMaxSplits = 2048;
+
+// Groups the level's split descriptors by column_data pointer so HybridGenBitVectorFlatRowsKernel
+// sweeps one feature column at a time across concurrent waves instead of thrashing L2 across
+// all features simultaneously. Writes the descriptor order and its exclusive num_blocks prefix sum.
+__global__ void BuildGenBitFeatureOrderKernel(
+    const CUDAHybridApplyDescriptor* descs,
+    const int num_split_descs_param,
+    const CUDADeviceLevelState* dls,
+    int* genbit_order,
+    int* genbit_flat_prefix) {
+  const int n = dls != nullptr ? dls->live_splits : num_split_descs_param;
+  if (n <= 2 || n > kGenBitOrderMaxSplits) {
+    return;
+  }
+  int m = 1;
+  while (m < n) {
+    m <<= 1;
+  }
+  __shared__ uint64_t s_key[kGenBitOrderMaxSplits];
+  __shared__ int s_idx[kGenBitOrderMaxSplits];
+  for (int i = static_cast<int>(threadIdx.x); i < m; i += static_cast<int>(blockDim.x)) {
+    if (i < n) {
+      s_key[i] = reinterpret_cast<uintptr_t>(descs[i].column_data);
+      s_idx[i] = i;
+    } else {
+      s_key[i] = ~static_cast<uint64_t>(0);
+      s_idx[i] = i;
+    }
+  }
+  __syncthreads();
+  const int half_m = m >> 1;
+  for (int k = 2; k <= m; k <<= 1) {
+    for (int j = k >> 1; j > 0; j >>= 1) {
+      for (int pair_idx = static_cast<int>(threadIdx.x); pair_idx < half_m; pair_idx += static_cast<int>(blockDim.x)) {
+        const int low = pair_idx & (j - 1);
+        const int i = ((pair_idx - low) << 1) | low;
+        const int ixj = i | j;
+        const bool asc = ((i & k) == 0);
+        const uint64_t ki = s_key[i];
+        const uint64_t kj = s_key[ixj];
+        const int ii = s_idx[i];
+        const int ij = s_idx[ixj];
+        const bool swap = asc ? (ki > kj || (ki == kj && ii > ij))
+                              : (ki < kj || (ki == kj && ii < ij));
+        if (swap) {
+          s_key[i] = kj;
+          s_key[ixj] = ki;
+          s_idx[i] = ij;
+          s_idx[ixj] = ii;
+        }
+      }
+      __syncthreads();
+    }
+  }
+  // Write sorted order and exclusive prefix sum of num_blocks.
+  // Reuse s_key[0..n-1] as int32 num_blocks scratch for an in-block prefix sum.
+  int* s_nb = reinterpret_cast<int*>(s_key);
+  for (int i = static_cast<int>(threadIdx.x); i < n; i += static_cast<int>(blockDim.x)) {
+    const int di = s_idx[i];
+    genbit_order[i] = di;
+    s_nb[i] = descs[di].num_blocks;
+  }
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    int acc = 0;
+    for (int i = 0; i < n; ++i) {
+      genbit_flat_prefix[i] = acc;
+      acc += s_nb[i];
+    }
+  }
+}
+
+__device__ __forceinline__ int HybridFlatBlockPrefixPos(const int* prefix, const int num_descs, const int flat) {
+  int lo = 0;
+  int hi = num_descs - 1;
+  while (lo < hi) {
+    const int mid = (lo + hi + 1) >> 1;
+    if (prefix[mid] <= flat) {
+      lo = mid;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  return lo;
+}
+
 // cuda_plan key apply_genbit_rows: the host-launched flat path of HybridGenBitVectorUpdateLeafIndexBatchKernel with
 // each 1024-row chunk taken by SPLIT_INDICES_BLOCK_SIZE_DATA_PARTITION / ROWS threads whose count is a compile-time
 // constant (the per-row offsets become immediates instead of per-row address registers) and that block's launch
@@ -1351,7 +1438,9 @@ __global__ void __launch_bounds__(SPLIT_INDICES_BLOCK_SIZE_DATA_PARTITION / ROWS
   data_size_t* block_to_right_offset_buffer,
   const int num_split_descs_param,
   const int total_flat_blocks_param,
-  const CUDADeviceLevelState* dls) {
+  const CUDADeviceLevelState* dls,
+  const int* genbit_order = nullptr,
+  const int* genbit_flat_prefix = nullptr) {
   PdlLaunchDependents();  // cuda_plan key pdl_level_chain: the next level-chain kernel may get resident
   constexpr int kBlock = SPLIT_INDICES_BLOCK_SIZE_DATA_PARTITION / ROWS;
   __shared__ uint16_t shared_mem_buffer[WARPSIZE];
@@ -1361,6 +1450,27 @@ __global__ void __launch_bounds__(SPLIT_INDICES_BLOCK_SIZE_DATA_PARTITION / ROWS
   if constexpr (DL) {
     num_split_descs = dls->live_splits;
     total_flat_blocks = dls->total_flat_blocks;
+  }
+  if (genbit_order != nullptr && genbit_flat_prefix != nullptr &&
+      num_split_descs > 2 && num_split_descs <= kGenBitOrderMaxSplits) {
+    // Contiguous balanced block partition over the feature-grouped flat range so concurrent waves
+    // share the same column_data in L2 with zero tail imbalance across SMs.
+    const int g = static_cast<int>(gridDim.x);
+    const int q = total_flat_blocks / g;
+    const int r = total_flat_blocks - q * g;
+    const int bx = static_cast<int>(blockIdx.x);
+    const int flat_beg = bx * q + (bx < r ? bx : r);
+    const int flat_end = flat_beg + q + (bx < r ? 1 : 0);
+    for (int flat = flat_beg; flat < flat_end; ++flat) {
+      const int pos = HybridFlatBlockPrefixPos(genbit_flat_prefix, num_split_descs, flat);
+      const int desc_index = genbit_order[pos];
+      const CUDAHybridApplyDescriptor d = descs[desc_index];
+      HybridGenBitChunk<ROWS, kBlock>(d, static_cast<unsigned int>(flat - genbit_flat_prefix[pos]),
+        cuda_data_indices_param, block_to_left_offset,
+        block_to_left_offset_buffer, block_to_right_offset_buffer, shared_mem_buffer);
+      __syncthreads();
+    }
+    return;
   }
   for (int flat = static_cast<int>(blockIdx.x); flat < total_flat_blocks; flat += static_cast<int>(gridDim.x)) {
     const int desc_index = HybridFlatBlockDesc(descs, num_split_descs, flat);
@@ -2266,12 +2376,29 @@ void CUDADataPartition::LaunchSplitLevelBatchedKernels(const int num_splits, con
   if (apply_row_batch && FalcataPlan::Get().apply_genbit_rows &&
       ApplyRowsTakes(HybridGenBitVectorFlatRowsKernel<kGenBitWideRows>, block_dim / kGenBitWideRows, kGenBitWideRows,
                      HybridGenBitVectorUpdateLeafIndexBatchKernel<kApplyRows>, block_dim / kApplyRows, kApplyRows)) {
+    // Activate feature-grouped gen-bit scheduling when the level's column working set exceeds 2x L2
+    // cache and splits reuse features across leaves (avoids sort launch overhead on L2-resident datasets).
+    const int64_t est_working_set_bytes =
+      static_cast<int64_t>(num_data_) * static_cast<int64_t>(std::min(num_splits, num_features_));
+    const bool use_feature_order =
+      (num_splits >= 16 && num_splits <= kGenBitOrderMaxSplits) &&
+      num_features_ > 0 && num_splits * 2 >= num_features_ &&
+      l2_cache_bytes_ > 0 && est_working_set_bytes > static_cast<int64_t>(l2_cache_bytes_) * 2 &&
+      cuda_genbit_order_.Size() >= static_cast<size_t>(kGenBitOrderMaxSplits);
+    int* genbit_order_ptr = nullptr;
+    int* genbit_prefix_ptr = nullptr;
+    if (use_feature_order) {
+      genbit_order_ptr = cuda_genbit_order_.RawData();
+      genbit_prefix_ptr = cuda_genbit_flat_prefix_.RawData();
+      BuildGenBitFeatureOrderKernel<<<1, 256, 0, cuda_streams_[0]>>>(
+        descs, num_splits, dls, genbit_order_ptr, genbit_prefix_ptr);
+    }
     auto* genbit = dls != nullptr ? HybridGenBitVectorFlatRowsKernel<kGenBitWideRows, true> :
                                     HybridGenBitVectorFlatRowsKernel<kGenBitWideRows, false>;
     genbit<<<flat_grid, block_dim / kGenBitWideRows, 0, cuda_streams_[0]>>>(
       descs, cuda_data_indices_.RawData(), cuda_block_to_left_offset_.RawData(),
       cuda_block_data_to_left_offset_.RawData(), cuda_block_data_to_right_offset_.RawData(), num_splits,
-      total_flat_blocks, dls);
+      total_flat_blocks, dls, genbit_order_ptr, genbit_prefix_ptr);
   } else if (apply_row_batch) {
     HybridGenBitVectorUpdateLeafIndexBatchKernel<kApplyRows><<<flat_grid, block_dim / kApplyRows, 0, cuda_streams_[0]>>>(
       descs, cuda_data_indices_.RawData(), cuda_block_to_left_offset_.RawData(),
