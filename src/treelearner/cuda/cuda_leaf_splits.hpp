@@ -311,6 +311,126 @@ class CUDALeafSplits: public NCCLInfo {
            GetLeafGainGivenOutput<USE_L1>(sum_right_gradients, sum_right_hessians, l1, l2, right_output);
   }
 
+  // Collapsed L1 / path-smoothing helpers parameterized on a single USE_REG flag.
+  // When USE_REG == false (the default fast path), every helper delegates directly
+  // via `if constexpr` to the <false, false> specialization so codegen is identical.
+  // When USE_REG == true, L1 is guarded by `l1 > T(0)` (never calling ThresholdL1
+  // with l1 == 0, which would turn NaN into 0 and flip -0.0's sign) and smoothing
+  // is guarded by `path_smooth > T(0)`, staying bit-identical across all 4 combos.
+  template <bool USE_REG, typename T = double>
+  __device__ static T CalculateSplittedLeafOutputReg(T sum_gradients,
+                                                     T sum_hessians, T l1, T l2,
+                                                     T path_smooth, T max_delta_step,
+                                                     data_size_t num_data,
+                                                     T parent_output) {
+    if constexpr (!USE_REG) {
+      return CalculateSplittedLeafOutput<false, false, T>(
+          sum_gradients, sum_hessians, l1, l2, path_smooth, max_delta_step, num_data, parent_output);
+    } else {
+      const T g = (l1 > static_cast<T>(0)) ? SplitGainMath::ThresholdL1(sum_gradients, l1) : sum_gradients;
+      T ret = CalculateSplittedLeafOutput<false, false, T>(
+          g, sum_hessians, static_cast<T>(0), l2, static_cast<T>(0), max_delta_step, num_data, parent_output);
+      if (path_smooth > static_cast<T>(0)) {
+        ret = SplitGainMath::ApplyPathSmoothing(ret, path_smooth, num_data, parent_output);
+      }
+      return ret;
+    }
+  }
+
+  template <bool USE_REG, typename T = double>
+  __device__ static T GetLeafGainGivenOutputReg(T sum_gradients,
+                                                T sum_hessians, T l1,
+                                                T l2, T output) {
+    if constexpr (!USE_REG) {
+      return GetLeafGainGivenOutput<false, T>(sum_gradients, sum_hessians, l1, l2, output);
+    } else {
+      const T g = (l1 > static_cast<T>(0)) ? SplitGainMath::ThresholdL1(sum_gradients, l1) : sum_gradients;
+      return SplitGainMath::LeafGainGivenOutput<false, T>(g, sum_hessians, static_cast<T>(0), l2, output);
+    }
+  }
+
+  template <bool USE_REG, typename T = double>
+  __device__ static T GetLeafGainReg(T sum_gradients, T sum_hessians,
+                                     T l1, T l2, T path_smooth, T max_delta_step,
+                                     data_size_t num_data, T parent_output) {
+    if constexpr (!USE_REG) {
+      return GetLeafGain<false, false, T>(
+          sum_gradients, sum_hessians, l1, l2, path_smooth, max_delta_step, num_data, parent_output);
+    } else {
+      const T g = (l1 > static_cast<T>(0)) ? SplitGainMath::ThresholdL1(sum_gradients, l1) : sum_gradients;
+      if (!(max_delta_step > static_cast<T>(0)) && !(path_smooth > static_cast<T>(0))) {
+        return (g * g) / (sum_hessians + l2);
+      }
+      T output = CalculateSplittedLeafOutput<false, false, T>(
+          g, sum_hessians, static_cast<T>(0), l2, static_cast<T>(0), max_delta_step, num_data, parent_output);
+      if (path_smooth > static_cast<T>(0)) {
+        output = SplitGainMath::ApplyPathSmoothing(output, path_smooth, num_data, parent_output);
+      }
+      return SplitGainMath::LeafGainGivenOutput<false, T>(g, sum_hessians, static_cast<T>(0), l2, output);
+    }
+  }
+
+  template <bool USE_REG, typename T = double>
+  __device__ static T GetSplitGainsReg(T sum_left_gradients,
+                                       T sum_left_hessians,
+                                       T sum_right_gradients,
+                                       T sum_right_hessians,
+                                       T l1, T l2,
+                                       T path_smooth,
+                                       T max_delta_step,
+                                       data_size_t left_count,
+                                       data_size_t right_count,
+                                       T parent_output) {
+    return GetLeafGainReg<USE_REG, T>(sum_left_gradients, sum_left_hessians,
+                                      l1, l2, path_smooth, max_delta_step, left_count, parent_output) +
+           GetLeafGainReg<USE_REG, T>(sum_right_gradients, sum_right_hessians,
+                                      l1, l2, path_smooth, max_delta_step, right_count, parent_output);
+  }
+
+  template <bool USE_REG>
+  __device__ static double CalculateSplittedLeafOutputMCReg(double sum_gradients,
+                                                            double sum_hessians, double l1, double l2,
+                                                            double path_smooth, double max_delta_step,
+                                                            data_size_t num_data,
+                                                            double parent_output,
+                                                            double constraint_min, double constraint_max) {
+    double ret = CalculateSplittedLeafOutputReg<USE_REG, double>(
+        sum_gradients, sum_hessians, l1, l2, path_smooth, max_delta_step, num_data, parent_output);
+    if (ret < constraint_min) {
+      ret = constraint_min;
+    } else if (ret > constraint_max) {
+      ret = constraint_max;
+    }
+    return ret;
+  }
+
+  template <bool USE_REG>
+  __device__ static double GetSplitGainsMCReg(double sum_left_gradients,
+                                              double sum_left_hessians,
+                                              double sum_right_gradients,
+                                              double sum_right_hessians,
+                                              double l1, double l2,
+                                              double path_smooth,
+                                              double max_delta_step,
+                                              data_size_t left_count,
+                                              data_size_t right_count,
+                                              double parent_output,
+                                              double constraint_min, double constraint_max,
+                                              int8_t monotone_constraint) {
+    const double left_output = CalculateSplittedLeafOutputMCReg<USE_REG>(
+        sum_left_gradients, sum_left_hessians, l1, l2, path_smooth, max_delta_step, left_count,
+        parent_output, constraint_min, constraint_max);
+    const double right_output = CalculateSplittedLeafOutputMCReg<USE_REG>(
+        sum_right_gradients, sum_right_hessians, l1, l2, path_smooth, max_delta_step, right_count,
+        parent_output, constraint_min, constraint_max);
+    if (((monotone_constraint > 0) && (left_output > right_output)) ||
+        ((monotone_constraint < 0) && (left_output < right_output))) {
+      return -INFINITY;
+    }
+    return GetLeafGainGivenOutputReg<USE_REG, double>(sum_left_gradients, sum_left_hessians, l1, l2, left_output) +
+           GetLeafGainGivenOutputReg<USE_REG, double>(sum_right_gradients, sum_right_hessians, l1, l2, right_output);
+  }
+
  private:
   void LaunchInitValuesEmptyKernel();
 

@@ -841,17 +841,8 @@ class CUDABestSplitFinder {
 
   void LaunchAssignVecPayloadKernel(CUDASplitInfo* cuda_split_infos, double* payload_slab, size_t len);
 
-  template <bool USE_RAND>
-  void LaunchFindBestSplitsForLeafKernelInner0(LaunchFindBestSplitsForLeafKernel_PARAMS);
-
-  template <bool USE_RAND, bool USE_L1>
-  void LaunchFindBestSplitsForLeafKernelInner1(LaunchFindBestSplitsForLeafKernel_PARAMS);
-
-  template <bool USE_RAND, bool USE_L1, bool USE_SMOOTHING>
-  void LaunchFindBestSplitsForLeafKernelInner2(LaunchFindBestSplitsForLeafKernel_PARAMS);
-
-  template <bool USE_RAND, bool USE_L1, bool USE_SMOOTHING, typename GAIN_T>
-  void LaunchFindBestSplitsForLeafKernelInner3(LaunchFindBestSplitsForLeafKernel_PARAMS);
+  template <bool USE_SPECIAL, typename GAIN_T>
+  void LaunchFindBestSplitsForLeafKernelInner(LaunchFindBestSplitsForLeafKernel_PARAMS);
 
   #undef LaunchFindBestSplitsForLeafKernel_PARAMS
 
@@ -871,18 +862,15 @@ class CUDABestSplitFinder {
 
   void LaunchFindBestSplitsDiscretizedForLeafKernel(LaunchFindBestSplitsDiscretizedForLeafKernel_PARAMS);
 
-  template <bool USE_RAND>
-  void LaunchFindBestSplitsDiscretizedForLeafKernelInner0(LaunchFindBestSplitsDiscretizedForLeafKernel_PARAMS);
+  template <bool USE_SPECIAL>
+  void LaunchFindBestSplitsDiscretizedForLeafKernelInner(LaunchFindBestSplitsDiscretizedForLeafKernel_PARAMS);
 
-  template <bool USE_RAND, bool USE_L1>
-  void LaunchFindBestSplitsDiscretizedForLeafKernelInner1(LaunchFindBestSplitsDiscretizedForLeafKernel_PARAMS);
-
-  template <bool USE_RAND, bool USE_L1, bool USE_SMOOTHING>
+  template <bool USE_SPECIAL, typename GAIN_T>
   void LaunchFindBestSplitsDiscretizedForLeafKernelInner2(LaunchFindBestSplitsDiscretizedForLeafKernel_PARAMS);
 
-  // the level finder's launch for one L1 / path-smoothing combination (cuda_best_split_finder_level.cuh; the default
-  // combination is compiled in cuda_best_split_finder.cu, the others in cuda_best_split_finder_level_l1_smoothing.cu)
-  template <bool USE_L1, bool USE_SMOOTHING>
+  // the level finder's launch: default fast path (USE_REG=false) in cuda_best_split_finder_level_fast.cu,
+  // L1 / path-smoothing regularized path (USE_REG=true) in cuda_best_split_finder_level_reg.cu
+  template <bool USE_REG>
   void LaunchFindBestSplitsDiscretizedForLevelKernelInner(dim3 grid_dim, const int* task_indices,
                                                           const int* node_tasks,
                                                           const CUDAHybridPairDescriptor* pair_descs,
@@ -908,9 +896,6 @@ class CUDABestSplitFinder {
     const score_t* hess_scale,
     bool subtract_on_fly,
     bool indirect);
-
-  template <bool USE_RAND, bool USE_L1, bool USE_SMOOTHING, typename GAIN_T>
-  void LaunchFindBestSplitsDiscretizedForLeafKernelInner3(LaunchFindBestSplitsDiscretizedForLeafKernel_PARAMS);
 
   #undef LaunchFindBestSplitsDiscretizedForLeafKernel_PARAMS
 
