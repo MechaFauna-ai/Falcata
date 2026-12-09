@@ -332,6 +332,7 @@ class _EarlyStoppingCallback:
         # difference jumps by 5000 per evaluation and any stopping_rounds
         # below that fires on the second evaluation regardless of its value.
         self.evals_since_best: List[int] = []
+        self._deltas: List[float] = []
 
     def _gt_delta(self, *, curr_score: float, best_score: float, delta: float) -> bool:
         return curr_score > best_score + delta
@@ -408,6 +409,7 @@ class _EarlyStoppingCallback:
             deltas = [self.min_delta] * n_datasets * n_metrics
 
         self.first_metric = first_metric_name
+        self._deltas = [float(d) for d in deltas]
         for eval_ret, delta in zip(env.evaluation_result_list, deltas, strict=True):
             self.best_iter.append(0)
             if eval_ret[3]:  # greater is better

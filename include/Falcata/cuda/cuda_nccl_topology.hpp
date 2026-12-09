@@ -9,13 +9,7 @@
 
 #ifdef USE_CUDA
 
-#ifdef USE_ROCM
-#include <rccl/rccl.h>
-#else
 #include <nccl.h>
-
-#include <Falcata/cuda/nccl_shim.hpp>
-#endif
 
 #include <Falcata/cuda/cuda_utils.hu>
 #include <Falcata/network.h>
@@ -29,6 +23,8 @@
 #include <vector>
 #include <functional>
 #include <thread>
+
+#include <Falcata/cuda/nccl_shim.hpp>
 
 namespace Falcata {
 

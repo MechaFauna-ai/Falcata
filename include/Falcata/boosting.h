@@ -20,6 +20,7 @@ namespace Falcata {
 /*! \brief forward declaration */
 class Dataset;
 class Tree;
+struct TreeDataFrameBuffers;
 class ObjectiveFunction;
 class Metric;
 struct PredictionEarlyStopInstance;
@@ -192,6 +193,30 @@ class FALCATA_EXPORT Boosting {
   virtual std::string DumpModel(int start_iteration, int num_iteration, int feature_importance_type) const = 0;
 
   /*!
+  * \brief Query required buffer sizes for columnar tree dataframe export.
+  */
+  virtual void GetTreesToDataFrameSizes(int /*start_iteration*/,
+                                        int /*num_iteration*/,
+                                        int64_t* /*out_num_nodes*/,
+                                        int64_t* /*out_node_index_buf_len*/,
+                                        int64_t* /*out_cat_threshold_buf_len*/) const {
+    Log::Fatal("TreesToDataFrame is not implemented for this boosting type");
+  }
+
+  /*!
+  * \brief Export trees directly into caller-allocated columnar dataframe buffers.
+  */
+  virtual void TreesToDataFrame(int /*start_iteration*/,
+                                int /*num_iteration*/,
+                                int64_t /*num_nodes*/,
+                                int64_t /*node_index_buf_len*/,
+                                int64_t /*cat_threshold_buf_len*/,
+                                const TreeDataFrameBuffers& /*bufs*/,
+                                uint32_t* /*out_flags*/) const {
+    Log::Fatal("TreesToDataFrame is not implemented for this boosting type");
+  }
+
+  /*!
   * \brief Translate model to if-else statement
   * \param num_iteration Number of iterations that want to translate, -1 means translate all
   * \return if-else format codes of model
@@ -250,6 +275,22 @@ class FALCATA_EXPORT Boosting {
   /*! \brief Restore from a FALB binary model. */
   virtual bool LoadModelFromBinary(const char* /*buffer*/, size_t /*len*/) {
     Log::Fatal("FALB binary deserialization is not implemented for this boosting type");
+    return false;
+  }
+
+  /*! \brief Import an XGBoost JSON model directly into memory. */
+  virtual bool LoadModelFromXGBoostJson(
+      const char* /*buffer*/, size_t /*len*/,
+      const std::vector<std::string>* /*feature_names*/) {
+    Log::Fatal("XGBoost JSON import is not implemented for this boosting type");
+    return false;
+  }
+
+  /*! \brief Import a CatBoost JSON model directly into memory. */
+  virtual bool LoadModelFromCatBoostJson(
+      const char* /*buffer*/, size_t /*len*/,
+      const std::vector<std::string>* /*feature_names*/) {
+    Log::Fatal("CatBoost JSON import is not implemented for this boosting type");
     return false;
   }
 
@@ -471,12 +512,14 @@ class FALCATA_EXPORT Boosting {
       kExp = 3,        // exp(x)
       kRegSqrt = 4,    // Sign(x) * x * x
       kSoftplus = 5,   // max(x, 0.0) + log1p(exp(-fabs(x)))
-      kHostOnly = 6,   // unsupported on device: fall back to host ConvertRawToPrediction
+      kNormalize = 6,  // row-wise max(x, 0.0) / sum_j max(x_j, 0.0), uniform 1/K if sum <= 0
+      kHostOnly = 7,   // unsupported on device: fall back to host ConvertRawToPrediction
     };
     Kind kind = kHostOnly;
     double param = 1.0;
     int average_divisor = 0;
     bool is_noop() const { return kind == kNone && average_divisor <= 1; }
+    bool is_rowwise() const { return kind == kSoftmax || kind == kNormalize; }
     bool uses_transcendental() const {
       return kind == kSigmoid || kind == kSoftmax || kind == kExp || kind == kSoftplus;
     }

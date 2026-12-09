@@ -270,15 +270,15 @@ struct Config {
   // [no-automatically-extract]
   // [no-save]
   // type = enum
-  // options = cpu, gpu, cuda
+  // options = cpu, cuda
   // alias = device
   // desc = device for the tree learning
-  // desc = ``cuda`` is Falcata's primary backend: the CUDA-native tree learner (also targets ROCm). This is where Falcata's speed lives -- see `Features <./Features.rst#the-cuda-native-training-pipeline>`__ and the related parameters ``quant_mode``, ``cuda_precision``, ``cuda_plan``
+  // desc = ``cuda`` is Falcata's primary backend: the CUDA-native tree learner. This is where Falcata's speed lives -- see `Features <./Features.rst#the-cuda-native-training-pipeline>`__ and the related parameters ``quant_mode``, ``cuda_precision``, ``cuda_plan``
   // desc = ``cpu`` is the portable full-precision backend and supports the widest range of operating systems and hardware; quantized training requires ``cuda``
-  // desc = ``gpu`` is the legacy OpenCL backend inherited from LightGBM; it is not developed here. If you use it: smaller ``max_bin`` (e.g. 63) speeds it up, and it accumulates in 32-bit floats by default (``gpu_use_dp=true`` restores 64-bit at a speed cost)
+  // desc = ``gpu`` selected the legacy OpenCL backend inherited from LightGBM. That backend has been removed: ``gpu`` now logs a warning and behaves exactly as ``cuda``. It is deprecated and will be removed in a future version; use ``cuda``
   // desc = **Note**: on CUDA builds, leaving ``device_type`` unset auto-selects ``cuda`` when a usable GPU is present (a one-time log line reports the choice); pass ``device_type=cpu`` to force CPU training
   // desc = **Note**: in the Python package, ``Booster.predict()`` of a numpy array with a model trained with ``device_type=cuda`` runs on the GPU only when a cost estimate expects the GPU to finish first by a clear margin and the call's device buffers are small (at most 256 MiB and a tenth of the free device memory; feature contributions stay on the CPU); otherwise on the CPU predictor, as in 1.1.0. Either way the result is the CPU predictor's bit for bit (unless ``deterministic=False`` is passed). The estimate's constants were measured on one RTX 5090; pass ``device="cuda"`` or ``device="cpu"`` to ``predict`` to choose (see its docstring and section 8 of `performance <https://github.com/MechaFauna-ai/Falcata/blob/master/docs/performance.md>`__)
-  // desc = **Note**: refer to `Installation Guide <./Installation-Guide.rst>`__ to build Falcata with CUDA, ROCm, or OpenCL support
+  // desc = **Note**: refer to `Installation Guide <./Installation-Guide.rst>`__ to build Falcata with CUDA support
   std::string device_type = "cpu";
 
   // [no-automatically-extract]
@@ -726,7 +726,7 @@ struct Config {
   // desc = categorical features are used for splits as normal but are not used in the linear models
   // desc = missing values should not be encoded as ``0``. Use ``np.nan`` for Python, ``NA`` for the CLI, and ``NA``, ``NA_real_``, or ``NA_integer_`` for R
   // desc = it is recommended to rescale data before training so that features have similar mean and standard deviation
-  // desc = **Note**: works only with ``cpu``, ``gpu``, and ``cuda`` device type and ``serial`` tree learner
+  // desc = **Note**: works only with ``cpu`` and ``cuda`` device type and ``serial`` tree learner
   // desc = **Note**: ``regression_l1`` objective is not supported with linear tree boosting
   // desc = **Note**: setting ``linear_tree=true`` significantly increases the memory use of Falcata
   // desc = **Note**: if you specify ``monotone_constraints``, constraints will be enforced when choosing the split points, but not when fitting the linear models on leaves
@@ -1183,16 +1183,13 @@ struct Config {
   #pragma region GPU Parameters
   #endif  // __NVCC__
 
-  // desc = used only with ``gpu`` device type
-  // desc = OpenCL platform ID. Usually each GPU vendor exposes one OpenCL platform
-  // desc = ``-1`` means the system-wide default platform
-  // desc = **Note**: applies to the legacy OpenCL backend (``device_type=gpu``) only; use ``clinfo`` to enumerate platforms/devices
+  // desc = OpenCL platform ID of the removed legacy OpenCL backend (``device_type=gpu``)
+  // desc = **Note**: has no effect; it is still accepted so that LightGBM parameter files and models that set it keep loading
   int gpu_platform_id = -1;
 
-  // desc = OpenCL device ID in the specified platform or CUDA device ID. Each GPU in the selected platform has a unique device ID
-  // desc = ``-1`` means the default device in the selected platform
+  // desc = CUDA device ID
+  // desc = ``-1`` means the default device
   // desc = in multi-GPU case (``num_gpu>1``) means ID of the master GPU
-  // desc = **Note**: used by both the CUDA backend (``device_type=cuda``, where it is the CUDA device ID) and the legacy OpenCL backend (``device_type=gpu``, where it is the OpenCL device ID within ``gpu_platform_id``; use ``clinfo`` to enumerate platforms/devices)
   int gpu_device_id = -1;
 
   // desc = list of CUDA device IDs
@@ -1200,8 +1197,8 @@ struct Config {
   // desc = if empty, the devices with the smallest IDs will be used
   std::string gpu_device_id_list = "";
 
-  // desc = set this to ``true`` to use double precision math on the legacy OpenCL backend (``device_type=gpu``), which accumulates in single precision by default
-  // desc = **Note**: with ``device_type=cuda``, histogram/gain precision is controlled by ``cuda_precision`` instead; setting ``gpu_use_dp=true`` there forces double-precision histograms even if ``cuda_precision=fp32``
+  // desc = set this to ``true`` to force double-precision histograms with ``device_type=cuda``, even if ``cuda_precision=fp32``
+  // desc = **Note**: otherwise histogram/gain precision is controlled by ``cuda_precision``
   bool gpu_use_dp = false;
 
   // check = >0

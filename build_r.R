@@ -13,10 +13,9 @@ TEMP_SOURCE_DIR <- file.path(TEMP_R_DIR, "src")
 # [description]
 #     Parse the content of commandArgs() into a structured
 #     list. This returns a list with two sections.
-#       * "flags" = a character of vector of flags like "--use-gpu"
+#       * "flags" = a character of vector of flags like "--use-mingw"
 #       * "keyword_args" = a named character vector, where names
-#           refer to options and values are the option values. For
-#           example, c("--boost-librarydir" = "/usr/lib/x86_64-linux-gnu")
+#           refer to options and values are the option values.
 .parse_args <- function(args) {
   out_list <- list(
     "flags" = character(0L)
@@ -40,24 +39,15 @@ TEMP_SOURCE_DIR <- file.path(TEMP_R_DIR, "src")
 parsed_args <- .parse_args(args)
 
 SKIP_VIGNETTES <- "--no-build-vignettes" %in% parsed_args[["flags"]]
-USING_GPU <- "--use-gpu" %in% parsed_args[["flags"]]
 USING_MINGW <- "--use-mingw" %in% parsed_args[["flags"]]
 USING_MSYS2 <- "--use-msys2" %in% parsed_args[["flags"]]
 
 # this maps command-line arguments to defines passed into CMake,
-ARGS_TO_DEFINES <- c(
-  "--boost-root" = "-DBOOST_ROOT"
-  , "--boost-dir" = "-DBoost_DIR"
-  , "--boost-include-dir" = "-DBoost_INCLUDE_DIR"
-  , "--boost-librarydir" = "-DBOOST_LIBRARYDIR"
-  , "--opencl-include-dir" = "-DOpenCL_INCLUDE_DIR"
-  , "--opencl-library" = "-DOpenCL_LIBRARY"
-)
+ARGS_TO_DEFINES <- character(0L)
 
 recognized_args <- c(
   "--no-build-vignettes"
   , "--skip-install"
-  , "--use-gpu"
   , "--use-mingw"
   , "--use-msys2"
   , names(ARGS_TO_DEFINES)
@@ -89,7 +79,6 @@ if (length(unrecognized_args) > 0L) {
 install_libs_content <- readLines(
   file.path("R-package", "src", "install.libs.R")
 )
-install_libs_content <- .replace_flag("use_gpu", USING_GPU, install_libs_content)
 install_libs_content <- .replace_flag("use_mingw", USING_MINGW, install_libs_content)
 install_libs_content <- .replace_flag("use_msys2", USING_MSYS2, install_libs_content)
 
@@ -249,23 +238,9 @@ result <- file.remove(
 #------------#
 EXTERNAL_LIBS_R_DIR <- file.path(TEMP_SOURCE_DIR, "external_libs")
 dir.create(EXTERNAL_LIBS_R_DIR)
-# Explicitly list only the submodules the R build consumes so unused
-# directories under external_libs/ (nanoarrow, nccl, or leftover eigen, fmt
-# or fast_double_parser checkouts from before their removal) are never
-# packaged into the R build. The CPU build needs none.
-r_submodules <- character(0L)
-if (USING_GPU) {
-  r_submodules <- c(r_submodules, "compute")
-}
-for (submodule in r_submodules) {
-  result <- file.copy(
-    from = sprintf("%s/", file.path("external_libs", submodule))
-    , to = sprintf("%s/", EXTERNAL_LIBS_R_DIR)
-    , recursive = TRUE
-    , overwrite = TRUE
-  )
-  .handle_result(result)
-}
+# The R build consumes none of the directories under external_libs/
+# (nccl, or leftover nanoarrow, eigen, fmt, fast_double_parser or compute
+# checkouts from before their removal), so none are packaged into it.
 
 # copy files into the place CMake expects
 CMAKE_MODULES_R_DIR <- file.path(TEMP_SOURCE_DIR, "cmake", "modules")

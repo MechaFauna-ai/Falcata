@@ -9,7 +9,7 @@ import pytest
 import falcata as flc
 
 pytestmark = pytest.mark.skipif(
-    sys.platform in {"win32", "cygwin"} or os.environ.get("TASK", "") in {"cuda", "gpu", "mpi"},
+    sys.platform in {"win32", "cygwin"} or os.environ.get("TASK", "") in {"cuda", "mpi"},
     reason="Dask distributed training requires a supported CPU build",
 )
 

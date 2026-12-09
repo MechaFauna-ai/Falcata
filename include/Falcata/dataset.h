@@ -563,7 +563,8 @@ class Dataset {
     const int* num_per_col,
     int num_sample_col,
     size_t total_sample_cnt,
-    const Config& io_config);
+    const Config& io_config,
+    bool optimistic_gpu_efb = false);
 
   /*!
   * \brief Construct from bin mappers and a view of the bin-construction sample
@@ -575,7 +576,8 @@ class Dataset {
     const std::vector<std::vector<double>>& forced_bins,
     const EFBSampleView& sample,
     size_t total_sample_cnt,
-    const Config& io_config);
+    const Config& io_config,
+    bool optimistic_gpu_efb = false);
 
   /*! \brief Destructor */
   FALCATA_EXPORT ~Dataset();
@@ -827,6 +829,18 @@ class Dataset {
                                           bool host_input_possible,
                                           bool input_is_device,
                                           double missing_sentinel);
+
+  /*!
+   * \brief Materialize any optimistically GPU-verified EFB bundles into
+   *        host-staged per-subfeature bins before running a host push path.
+   *        When \p gpu_collided_groups is non-null, only groups marked collided
+   *        are staged (non-collided groups already passed device verification);
+   *        if \p clear_non_collided_bins is true, non-collided dense bins are
+   *        zeroed so the host replay starts from a clean state.
+   */
+  void MaterializeStagedEFBForHostPush(
+      const std::vector<uint32_t>* gpu_collided_groups = nullptr,
+      bool clear_non_collided_bins = false);
   #endif  // USE_CUDA
 
   /*!
@@ -868,7 +882,7 @@ class Dataset {
     FeatureGroup* grp = feature_groups_[group].get();
     const BinMapper* mapper = grp->bin_mappers_[sub].get();
     const uint32_t mfb = mapper->GetMostFreqBin();
-    const uint32_t base_off = grp->is_multi_val_ ? 1u : grp->bin_offsets_[sub];
+    const uint32_t base_off = grp->UseMultiBinForPush() ? 1u : grp->bin_offsets_[sub];
     h.target = grp->PushTargetBin(sub);
     h.mapper = mapper;
     h.most_freq_bin = mfb;
@@ -1557,6 +1571,8 @@ class Dataset {
   /*! \brief Incremented by every Set*Field call (label, weight, group, ...), see field_version() */
   uint64_t field_version_ = 0;
   bool has_raw_ = false;
+  bool stage_efb_enable_sparse_ = true;
+  bool force_dense_efb_output_ = false;
   /*! map feature (inner index) to its index in the list of numeric (non-categorical) features */
   std::vector<int> numeric_feature_map_;
   int num_numeric_features_ = 0;

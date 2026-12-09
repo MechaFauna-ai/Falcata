@@ -309,9 +309,13 @@ CUDADenseBinnerCtx* Dataset::GPUDenseBinnerBegin(DenseBinnerDType dtype,
   }
   // per-group storage layout
   std::vector<int> group_width(num_groups_, -1);
+  int num_pending_efb = 0;
   for (int gid = 0; gid < num_groups_; ++gid) {
-    if (feature_groups_[gid]->is_multi_val_) {
-      return fallback("multi-val feature group");
+    if (feature_groups_[gid]->UseMultiBinForPush()) {
+      return fallback("multi-val or staged EFB feature group");
+    }
+    if (feature_groups_[gid]->efb_verify_pending()) {
+      ++num_pending_efb;
     }
     uint8_t bit_type = 0;
     bool is_sparse = false;
@@ -519,6 +523,9 @@ CUDADenseBinnerCtx* Dataset::GPUDenseBinnerBegin(DenseBinnerDType dtype,
       static_cast<int64_t>((group_cols.size() + group_col_ptr.size() +
                             group_pair_off.size()) * sizeof(int64_t)) +
       static_cast<int64_t>(group_width_u8.size()) +
+      (num_pending_efb > 0
+           ? static_cast<int64_t>(num_groups_) * static_cast<int64_t>(sizeof(uint32_t))
+           : 0) +
       (tiled ? static_cast<int64_t>(ncol) * static_cast<int64_t>(sizeof(int))
              : 0);
   if (gpu_device_id_ >= 0) {
@@ -619,6 +626,24 @@ CUDADenseBinnerCtx* Dataset::GPUDenseBinnerBegin(DenseBinnerDType dtype,
   ctx->tables_.bounds_f32 = ctx->d_bounds_f32_;
   ctx->tables_.cat_bins = ctx->d_cat_bins_;
   ctx->tables_.col_meta = ctx->d_col_meta_;
+  if (num_pending_efb > 0) {
+    // Pending EFB bundles always have >1 column, so single_col_groups is false
+    // and CUDADenseBinChunkKernel (which checks tables_.group_collided) runs.
+    CHECK(!ctx->tiled_);
+    AllocateCUDAMemory<uint32_t>(&ctx->d_group_collided_,
+                                 static_cast<size_t>(num_groups_),
+                                 __FILE__, __LINE__);
+    SetCUDAMemory<uint32_t>(ctx->d_group_collided_, 0u,
+                            static_cast<size_t>(num_groups_),
+                            __FILE__, __LINE__);
+    ctx->tables_.group_collided = ctx->d_group_collided_;
+    ctx->pending_efb_groups_.reserve(static_cast<size_t>(num_pending_efb));
+    for (int gid = 0; gid < num_groups_; ++gid) {
+      if (feature_groups_[gid]->efb_verify_pending()) {
+        ctx->pending_efb_groups_.push_back(feature_groups_[gid].get());
+      }
+    }
+  }
   // staging ring: H2D on its own stream (construct_h2d_overlap; else on the
   // kernel's), the bin kernel on stream_, the bulk D2H on a third stream, so
   // the upload of chunk k, the kernel of chunk k-1 and the download of chunk
@@ -846,6 +871,35 @@ void CUDADenseBinnerCtx::Finalize() {
   if (tile_bin_f32_) {
     Log::Debug("GPU construct: float32 / 16-bit tile binning (construct_tile_bin_f32)");
   }
+  if (d_group_collided_ != nullptr) {
+    if (gpu_device_id_ >= 0) {
+      SetCUDADevice(gpu_device_id_, __FILE__, __LINE__);
+    }
+    collided_groups_.assign(static_cast<size_t>(num_groups_), 0u);
+    CopyFromCUDADeviceToHost<uint32_t>(collided_groups_.data(), d_group_collided_,
+                                       static_cast<size_t>(num_groups_),
+                                       __FILE__, __LINE__);
+    int num_collided = 0;
+    for (uint32_t c : collided_groups_) {
+      if (c != 0u) {
+        ++num_collided;
+      }
+    }
+    has_efb_collision_ = (num_collided > 0);
+    if (has_efb_collision_) {
+      Log::Debug("GPU construct detected out-of-sample EFB collision in %d of %zu "
+                 "bundle(s) across %d rows; replaying on host for exact splitting.",
+                 num_collided, pending_efb_groups_.size(), rows_binned_);
+      return;
+    }
+    if (!verify_) {
+      for (FeatureGroup* fg : pending_efb_groups_) {
+        fg->ClearPendingEFBVerify();
+      }
+      Log::Debug("GPU construct verified %zu EFB bundle(s) across %d rows (0 collisions).",
+                 pending_efb_groups_.size(), rows_binned_);
+    }
+  }
   if (verify_) {
     // the host path runs too; FinishLoad compares against the capture
     return;
@@ -898,6 +952,9 @@ CUDADenseBinnerCtx::~CUDADenseBinnerCtx() {
   }
   DeallocateCUDAMemory<uint8_t>(&d_group_width_, __FILE__, __LINE__);
   DeallocateCUDAMemory<int64_t>(&d_group_pair_off_, __FILE__, __LINE__);
+  if (d_group_collided_ != nullptr) {
+    DeallocateCUDAMemory<uint32_t>(&d_group_collided_, __FILE__, __LINE__);
+  }
   if (d_lut_ != nullptr) {
     DeallocateCUDAMemory<uint32_t>(&d_lut_, __FILE__, __LINE__);
   }
@@ -924,19 +981,27 @@ bool Dataset::GPUBinDenseRows(const void* data, DenseBinnerDType dtype,
                               bool data_is_device, double missing_sentinel) {
   if (nrow <= 0 || nrow != num_data_) {
     // partial-matrix push: only the chunked builder handles row subranges
+    MaterializeStagedEFBForHostPush(nullptr, false);
     return false;
   }
   CUDADenseBinnerCtx* ctx = GPUDenseBinnerBegin(
       dtype, ncol, /*host_input_possible=*/!data_is_device,
       /*input_is_device=*/data_is_device, missing_sentinel);
   if (ctx == nullptr) {
+    MaterializeStagedEFBForHostPush(nullptr, false);
     return false;
   }
   ctx->BinChunk(data, nrow, is_row_major, data_is_device, 0);
   ctx->Finalize();
-  const bool binned = !ctx->verify();
+  const bool has_collision = ctx->HasEFBCollision();
+  const bool verify = ctx->verify();
+  if (has_collision) {
+    MaterializeStagedEFBForHostPush(&ctx->collided_groups(), !verify);
+  } else if (verify) {
+    MaterializeStagedEFBForHostPush(nullptr, false);
+  }
   delete ctx;
-  return binned;
+  return !verify && !has_collision;
 }
 
 }  // namespace Falcata

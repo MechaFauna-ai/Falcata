@@ -140,7 +140,8 @@ struct CUDASelectiveR3Config {
   data_size_t* rec_data_start = nullptr;  // [record_capacity]
   data_size_t* rec_num_data = nullptr;    // [record_capacity]
   CUDASplitInfo* rec_info = nullptr;      // [record_capacity]
-  int* leaf_live = nullptr;               // [leaf_capacity]
+  int* leaf_live = nullptr;               // [leaf_capacity]: 0=dead, 1=live unsynced, 2=live gap-synced across ping-pong
+  int gap_copy_once = 0;                  // 1: skip re-copying leaves already synced across both ping-pong buffers
 };
 
 /*! \brief the tie-break order of FindBestFromAllSplitsKernel (256 threads, strided scan, 8-warp shuffle-down with

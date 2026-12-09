@@ -14,7 +14,7 @@ from falcata.basic import _LIB
 
 
 def test_linear_missing_feature(tmp_path):
-    if sys.platform != "linux" or os.getenv("TASK") in {"cuda", "gpu", "mpi"}:
+    if sys.platform != "linux" or os.getenv("TASK") in {"cuda", "mpi"}:
         pytest.skip("Native bounds-check harness requires a Linux CPU build")
     # Deleting a null device builder is a no-op on CUDA builds; CPU builds reject
     # this API before touching the handle. Probe the loaded library without GPU work.

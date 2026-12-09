@@ -7,7 +7,6 @@
 #ifdef USE_CUDA
 
 #include <Falcata/cuda/cuda_algorithms.hpp>
-#include <Falcata/cuda/cuda_rocm_interop.h>
 
 #include "cuda_multiclass_metric.hpp"
 

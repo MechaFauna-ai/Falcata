@@ -39,7 +39,6 @@ echo ""
 
 echo "checking that imports work without any optional dependencies"
 pip uninstall --yes \
-    cffi \
     dask \
     distributed \
     graphviz \
@@ -48,7 +47,8 @@ pip uninstall --yes \
     pandas \
     psutil \
     pyarrow \
-    scikit-learn
+    scikit-learn \
+    scipy
 
 python -c "import falcata"
 

@@ -2,9 +2,10 @@
  * Copyright (c) 2026 Falcata contributors. All rights reserved.
  * Licensed under the MIT License. See LICENSE file in the project root for license information.
  */
-// The batched per-level quantized split finder and its launcher, shared by cuda_best_split_finder.cu (the variant
-// without L1 and path smoothing) and cuda_best_split_finder_level_l1_smoothing.cu (the other three): each module
-// holds only the variants it instantiates, so a run loads only the code it uses.
+// The batched per-level quantized split finder and its launcher, shared by
+// cuda_best_split_finder_level_fast.cu (USE_REG=false: the default fast path without L1 or path smoothing)
+// and cuda_best_split_finder_level_reg.cu (USE_REG=true: L1 and/or path smoothing): each module holds only
+// the variant it instantiates, so a run loads only the code it uses.
 #ifndef FALCATA_TREELEARNER_CUDA_CUDA_BEST_SPLIT_FINDER_LEVEL_CUH_
 #define FALCATA_TREELEARNER_CUDA_CUDA_BEST_SPLIT_FINDER_LEVEL_CUH_
 
@@ -15,7 +16,7 @@
 
 namespace Falcata {
 
-template <bool USE_RAND, bool USE_L1, bool USE_SMOOTHING, typename GAIN_T>
+template <bool USE_REG, typename GAIN_T>
 __global__ void FindBestSplitsDiscretizedForLevelKernel(
   const int8_t* is_feature_used_bytree,
   const int8_t* const* node_masks,
@@ -93,8 +94,8 @@ __global__ void FindBestSplitsDiscretizedForLevelKernel(
   const unsigned int output_offset = pair_index * (2 * static_cast<unsigned int>(num_tasks)) +
     (is_larger ? task_index + num_tasks : task_index);
   CUDASplitInfo* out = cuda_best_split_info + output_offset;
-  CUDARandom* cuda_random = USE_RAND ?
-    (is_larger ? cuda_randoms + task_index * 2 + 1 : cuda_randoms + task_index * 2) : nullptr;
+  (void)cuda_randoms;
+  CUDARandom* cuda_random = nullptr;
   // per-leaf histogram bit width (the descriptor's)
   const uint8_t leaf_num_bits = (is_larger ? desc->larger_num_bits : desc->smaller_num_bits);
   const bool use_16bit_bin = leaf_num_bits <= 16;
@@ -115,8 +116,8 @@ __global__ void FindBestSplitsDiscretizedForLevelKernel(
         const CatHistReaderQuant16 hist_reader{
           reinterpret_cast<const int32_t*>(hist_base) + task->hist_offset,
           static_cast<double>(*grad_scale), static_cast<double>(*hess_scale)};
-        FindBestSplitsForLeafKernelCategoricalInner<USE_RAND, USE_L1, USE_SMOOTHING, CatHistReaderQuant16>(
-          hist_reader, task, cuda_random,
+        FindBestSplitsForLeafKernelCategoricalInner<USE_REG, CatHistReaderQuant16>(
+          hist_reader, task, cuda_random, /*use_rand=*/false,
           lambda_l1, lambda_l2, path_smooth, max_delta_step,
           min_data_in_leaf, min_sum_hessian_in_leaf, min_gain_to_split,
           cat_smooth, cat_l2, max_cat_threshold, min_data_per_group,
@@ -129,8 +130,8 @@ __global__ void FindBestSplitsDiscretizedForLevelKernel(
         const CatHistReaderQuant32 hist_reader{
           reinterpret_cast<const int64_t*>(hist_base) + task->hist_offset,
           static_cast<double>(*grad_scale), static_cast<double>(*hess_scale)};
-        FindBestSplitsForLeafKernelCategoricalInner<USE_RAND, USE_L1, USE_SMOOTHING, CatHistReaderQuant32>(
-          hist_reader, task, cuda_random,
+        FindBestSplitsForLeafKernelCategoricalInner<USE_REG, CatHistReaderQuant32>(
+          hist_reader, task, cuda_random, /*use_rand=*/false,
           lambda_l1, lambda_l2, path_smooth, max_delta_step,
           min_data_in_leaf, min_sum_hessian_in_leaf, min_gain_to_split,
           cat_smooth, cat_l2, max_cat_threshold, min_data_per_group,
@@ -142,8 +143,8 @@ __global__ void FindBestSplitsDiscretizedForLevelKernel(
       if (use_16bit_bin) {
         const int32_t* hist_ptr =
           reinterpret_cast<const int32_t*>(leaf_splits->hist_in_leaf) + task->hist_offset;
-        FindBestSplitsDiscretizedForLeafKernelInner<USE_RAND, USE_L1, USE_SMOOTHING, false, int32_t, int32_t, true, true, GAIN_T>(
-          hist_ptr, task, cuda_random,
+        FindBestSplitsDiscretizedForLeafKernelInner<USE_REG, false, int32_t, int32_t, true, true, GAIN_T>(
+          hist_ptr, task, cuda_random, /*use_rand=*/false,
           lambda_l1, lambda_l2, path_smooth, max_delta_step,
           min_data_in_leaf, min_sum_hessian_in_leaf, min_gain_to_split,
           parent_gain, sum_gradients_hessians, num_data, parent_output,
@@ -152,8 +153,8 @@ __global__ void FindBestSplitsDiscretizedForLevelKernel(
         // 32-bit histogram is int64-per-bin; read as int64 (see the per-pair kernel)
         const int64_t* hist_ptr =
           reinterpret_cast<const int64_t*>(leaf_splits->hist_in_leaf) + task->hist_offset;
-        FindBestSplitsDiscretizedForLeafKernelInner<USE_RAND, USE_L1, USE_SMOOTHING, false, int64_t, int64_t, false, false, GAIN_T>(
-          hist_ptr, task, cuda_random,
+        FindBestSplitsDiscretizedForLeafKernelInner<USE_REG, false, int64_t, int64_t, false, false, GAIN_T>(
+          hist_ptr, task, cuda_random, /*use_rand=*/false,
           lambda_l1, lambda_l2, path_smooth, max_delta_step,
           min_data_in_leaf, min_sum_hessian_in_leaf, min_gain_to_split,
           parent_gain, sum_gradients_hessians, num_data, parent_output,
@@ -163,8 +164,8 @@ __global__ void FindBestSplitsDiscretizedForLevelKernel(
       if (use_16bit_bin) {
         const int32_t* hist_ptr =
           reinterpret_cast<const int32_t*>(leaf_splits->hist_in_leaf) + task->hist_offset;
-        FindBestSplitsDiscretizedForLeafKernelInner<USE_RAND, USE_L1, USE_SMOOTHING, true, int32_t, int32_t, true, true, GAIN_T>(
-          hist_ptr, task, cuda_random,
+        FindBestSplitsDiscretizedForLeafKernelInner<USE_REG, true, int32_t, int32_t, true, true, GAIN_T>(
+          hist_ptr, task, cuda_random, /*use_rand=*/false,
           lambda_l1, lambda_l2, path_smooth, max_delta_step,
           min_data_in_leaf, min_sum_hessian_in_leaf, min_gain_to_split,
           parent_gain, sum_gradients_hessians, num_data, parent_output,
@@ -172,8 +173,8 @@ __global__ void FindBestSplitsDiscretizedForLevelKernel(
       } else {
         const int64_t* hist_ptr =
           reinterpret_cast<const int64_t*>(leaf_splits->hist_in_leaf) + task->hist_offset;
-        FindBestSplitsDiscretizedForLeafKernelInner<USE_RAND, USE_L1, USE_SMOOTHING, true, int64_t, int64_t, false, false, GAIN_T>(
-          hist_ptr, task, cuda_random,
+        FindBestSplitsDiscretizedForLeafKernelInner<USE_REG, true, int64_t, int64_t, false, false, GAIN_T>(
+          hist_ptr, task, cuda_random, /*use_rand=*/false,
           lambda_l1, lambda_l2, path_smooth, max_delta_step,
           min_data_in_leaf, min_sum_hessian_in_leaf, min_gain_to_split,
           parent_gain, sum_gradients_hessians, num_data, parent_output,
@@ -185,7 +186,7 @@ __global__ void FindBestSplitsDiscretizedForLevelKernel(
   }
 }
 
-template <bool USE_L1, bool USE_SMOOTHING>
+template <bool USE_REG>
 void CUDABestSplitFinder::LaunchFindBestSplitsDiscretizedForLevelKernelInner(
   const dim3 grid_dim, const int* task_indices, const int* node_tasks,
   const CUDAHybridPairDescriptor* pair_descs,
@@ -222,11 +223,11 @@ void CUDABestSplitFinder::LaunchFindBestSplitsDiscretizedForLevelKernelInner(
       indirect ? device_tree_graph_params_ : nullptr, \
       block_only_list
   if (FalcataFP32GainEnabled()) {
-    FindBestSplitsDiscretizedForLevelKernel<false, USE_L1, USE_SMOOTHING, float>
+    FindBestSplitsDiscretizedForLevelKernel<USE_REG, float>
       <<<grid_dim, NUM_THREADS_PER_BLOCK_BEST_SPLIT_FINDER, 0, cuda_streams_[0]>>>(
         FindBestSplitsDiscretizedForLevelKernel_ARGS);
   } else {
-    FindBestSplitsDiscretizedForLevelKernel<false, USE_L1, USE_SMOOTHING, double>
+    FindBestSplitsDiscretizedForLevelKernel<USE_REG, double>
       <<<grid_dim, NUM_THREADS_PER_BLOCK_BEST_SPLIT_FINDER, 0, cuda_streams_[0]>>>(
         FindBestSplitsDiscretizedForLevelKernel_ARGS);
   }

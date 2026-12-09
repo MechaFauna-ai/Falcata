@@ -5,17 +5,20 @@
 Falcata
 =======
 
-GPU-first gradient boosted decision trees.
+CUDA accelerated gradient boosted decision trees and random forests for NVIDIA GPUs.
 
 *Falcataria moluccana* — the falcata — is one of the fastest-growing trees on
 earth. This one grows them faster too.
 
-Falcata is a CUDA-native GBDT library: a leaf-wise learner whose training loop
-was rebuilt around batched, level-parallel GPU kernels rather than one split at
-a time.
+Falcata is a CUDA-native library for gradient boosted decision trees and random
+forests (`boosting="rf"`): a leaf-wise learner whose training loop was rebuilt
+around batched, level-parallel GPU kernels rather than one split at a time.
 
 For the story behind the design, see [Falcata: GPU gradient boosting](https://mechafauna.ai/blog/falcata-gpu-gradient-boosting)
-on the MechaFauna blog.
+on the MechaFauna blog. [Falcata 1.3.0: four months on, measured again](https://mechafauna.ai/blog/falcata-1.3.0)
+benchmarks 1.3.0 against 1.0.0, XGBoost, LightGBM, CatBoost and cuML.
+What changed in each version is in [CHANGELOG.md](CHANGELOG.md), with the full
+notes on the [releases page](https://github.com/MechaFauna-ai/Falcata/releases).
 
 What makes it fast
 ------------------
@@ -224,20 +227,11 @@ No GPU? There is a CPU build, though it is not what this library is for:
 pip install falcata --config-settings=cmake.define.USE_CUDA=OFF
 ```
 
-**Multi-GPU training** additionally needs NCCL *and its headers* — on
-Debian/Ubuntu `sudo apt-get install libnccl2 libnccl-dev`, or
-`conda install -c conda-forge nccl`. `BUILD_WITH_SHARED_NCCL` links
-`libnccl.so` instead of the static archive, which avoids nvlink failures
-against some static NCCL builds on newer architectures:
-
-```bash
-pip install falcata \
-  --config-settings=cmake.define.USE_NCCL=ON \
-  --config-settings=cmake.define.BUILD_WITH_SHARED_NCCL=ON
-```
-
-With `USE_NCCL=ON` but no NCCL headers on the include path, configuration
-fails with `Could NOT find NCCL (missing: NCCL_INCLUDE_DIR)`.
+**Multi-GPU training** on Linux works out of the box with source builds too:
+`USE_NCCL` is enabled by default using the vendored header and loads
+`libnccl.so.2` at runtime via `dlopen` (no build-time NCCL headers needed). At
+runtime, provide `libnccl.so.2` via `pip install "falcata[multigpu]"`, system
+`libnccl2`, or `conda install -c conda-forge nccl`.
 
 Build from source (development)
 -------------------------------
@@ -245,7 +239,6 @@ Build from source (development)
 ```bash
 git clone https://github.com/MechaFauna-ai/Falcata.git
 cd Falcata
-git submodule update --init --recursive
 sh build-python.sh install --cuda
 ```
 

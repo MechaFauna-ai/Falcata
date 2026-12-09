@@ -12,7 +12,7 @@ per cell, the sequence of distinct (reason, route[, prefix]) tuples the run must
 `("complete", "device_tree")` is a complete device tree, `("selective_handoff", "binding" | "complete")` a selective
 tree the device levels grew up to its first binding level (`device_tree: selective hand-off at level k (binding)`) or
 to the end (no valid leaf left), `("selective_r3_device", "complete")` a selective tree the device's own selective
-loop grew from its first binding level to its leaf budget (`selective_r3_device: complete ...`, from 128 leaves). A
+loop grew from its first binding level to its leaf budget (`selective_r3_device: complete ...`, from 16 leaves). A
 change that moves a cell to another controller (a port to the device, a deleted fallback) updates its row here, in the
 same change. ROUTES_EXPECTED_KEY_OFF holds the cells that a cuda_plan key moved between routes: the route with that key
 off, which must train the same model.
@@ -76,7 +76,7 @@ ROUTES_EXPECTED = {
     # vramfree=1: the per-pair search scratch runs in pair chunks instead of the former memory gate (P4)
     "route/r02-memgate": [_COMPLETE],
     # selective trees on the device levels up to their first binding level (dynamic R1, P7), then on the device's
-    # selective loop to their leaf budget (cuda_plan key selective_r3_device, from 128 leaves); depth 10 lets some
+    # selective loop to their leaf budget (cuda_plan key selective_r3_device, from 16 leaves); depth 10 lets some
     # trees finish on the device levels (no valid leaf left: complete)
     "route/r03a-budget": [_DEVICE_R3, (_HANDOFF, "complete")],
     "route/r03b-unbounded": [_DEVICE_R3],
@@ -127,9 +127,10 @@ ROUTES_EXPECTED = {
     # device roots are compared with the host flows in test_cuda_device_tree_root_tail.py
     "route/r22-roottail": [_COMPLETE],
     # every tree samples another layout; the captured device-level kernels read it from the per-tree graph params
-    # (cuda_plan key device_graph_indirect), so the graphs stay on and every tree keeps its device levels
-    # (test_route_pin_r24_exact_graph_key_churns_cuda pins the route with the key off)
-    "route/r24-churn": [_BINDING],
+    # (cuda_plan key device_graph_indirect), so the graphs stay on and every tree keeps its device levels, then the
+    # device's selective loop (31 leaves; test_route_pin_r24_exact_graph_key_churns_cuda pins the route with the key
+    # off)
+    "route/r24-churn": [_DEVICE_R3],
     "route/r27a-goss": [_COMPLETE],
     "route/r27b-renew": [_COMPLETE],
 }
@@ -139,6 +140,7 @@ ROUTES_EXPECTED_KEY_OFF = {
     # the host's selective loop grows the trees from their first binding level
     "route/r03a-budget": (_R3_KEY, [_BINDING, (_HANDOFF, "complete")]),
     "route/r03b-unbounded": (_R3_KEY, [_BINDING]),
+    "route/r24-churn": (_R3_KEY, [_BINDING]),
 }
 
 _LINE = re.compile(
@@ -201,13 +203,14 @@ def _reported(cell, tmp_path):
 @_REQUIRES_CUDA
 def test_route_pin_r24_exact_graph_key_churns_cuda(tmp_path):
     # cuda_plan key device_graph_indirect off: the graph key holds every tree's exact layout, so the selective device
-    # levels turn their graphs off after 9 misses and the host's selective loop grows the rest. The same model.
+    # levels turn their graphs off after 9 misses and the host's selective loop grows the rest (the trees before
+    # that: the device levels, then the device's selective loop). The same model.
     cell = CELLS["route/r24-churn"]
     assert "cuda_plan" not in cell["params"]
     _, md5, _ = _reported(cell, tmp_path)
     exact = {**cell, "params": {**cell["params"], "cuda_plan": "auto,device_graph_indirect:off"}}
     seen, md5_exact, diag = _reported(exact, tmp_path)
-    assert seen == [_BINDING, ("selective_unbounded", "selective_two_sync", "prefix_graph_churn")], diag[-3000:]
+    assert seen == [_DEVICE_R3, ("selective_unbounded", "selective_two_sync", "prefix_graph_churn")], diag[-3000:]
     assert "graphs off" in diag
     assert "unclassified" not in diag
     assert md5_exact == md5

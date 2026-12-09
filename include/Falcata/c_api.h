@@ -43,6 +43,12 @@ typedef void* DatasetBuilderHandle; /*!< \brief Handle of a chunked device datas
 #define C_API_DTYPE_UINT8   (6)  /*!< \brief uint8. */
 #define C_API_DTYPE_UINT16  (7)  /*!< \brief uint16. */
 #define C_API_DTYPE_FLOAT16 (8)  /*!< \brief float16, passed as the raw IEEE 754 half bit patterns. */
+#define C_API_DTYPE_UINT32  (9)  /*!< \brief uint32. */
+#define C_API_DTYPE_UINT64  (10) /*!< \brief uint64. */
+#define C_API_DTYPE_BOOL    (11) /*!< \brief bool (1 byte per element, 0 = false, nonzero = true). */
+
+#define C_API_COLUMN_FLAG_NONE      (0) /*!< \brief No special per-column flags. */
+#define C_API_COLUMN_FLAG_NEG_IS_NA (1) /*!< \brief Signed negative values map to missing (NaN), e.g. pandas categorical codes. */
 
 #define C_API_PREDICT_NORMAL     (0)  /*!< \brief Normal prediction, with transform (if needed). */
 #define C_API_PREDICT_RAW_SCORE  (1)  /*!< \brief Predict raw score. */
@@ -54,6 +60,13 @@ typedef void* DatasetBuilderHandle; /*!< \brief Handle of a chunked device datas
 
 #define C_API_FEATURE_IMPORTANCE_SPLIT (0)  /*!< \brief Split type of feature importance. */
 #define C_API_FEATURE_IMPORTANCE_GAIN  (1)  /*!< \brief Gain type of feature importance. */
+
+#define C_API_TREES_DF_FLAG_HAS_SPLIT             (1U << 0)  /*!< \brief At least one tree has a split node. */
+#define C_API_TREES_DF_FLAG_HAS_SINGLE_NODE_TREE  (1U << 1)  /*!< \brief At least one tree has only a single leaf node. */
+#define C_API_TREES_DF_FLAG_HAS_NUMERIC_SPLIT     (1U << 2)  /*!< \brief At least one split node is numerical. */
+#define C_API_TREES_DF_FLAG_HAS_CATEGORICAL_SPLIT (1U << 3)  /*!< \brief At least one split node is categorical. */
+#define C_API_TREES_DF_FLAG_ALL_WEIGHTS_INT       (1U << 4)  /*!< \brief All non-null node weights are exact JSON integers. */
+#define C_API_TREES_DF_FLAG_ALL_VALUES_INT        (1U << 5)  /*!< \brief All node values are exact JSON integers. */
 
 #if defined(_MSC_VER)
 #  define FALCATA_DEPRECATED(msg) __declspec(deprecated(msg))  /*!< \brief Deprecated function. */
@@ -637,6 +650,32 @@ FALCATA_C_EXPORT int FLC_DatasetCreateFromArrowStream(struct ArrowArrayStream* s
                                                         DatasetHandle *out);
 
 /*!
+ * \brief Create dataset directly from per-column typed host buffers (e.g. mixed-dtype / categorical pandas DataFrames).
+ * \param nrow Number of rows
+ * \param ncol Number of columns
+ * \param col_data Array of ``ncol`` pointers to each column's element buffer
+ * \param col_na_mask Optional array of ``ncol`` pointers to contiguous 1-byte NA masks (nonzero = missing/NaN);
+ *                    the outer array or any individual entry may be nullptr
+ * \param col_dtypes Array of ``ncol`` ``C_API_DTYPE_*`` codes (all numeric, float16 and bool types supported)
+ * \param col_strides Optional array of ``ncol`` signed byte strides between consecutive rows; nullptr means contiguous
+ * \param col_flags Optional array of ``ncol`` ``C_API_COLUMN_FLAG_*`` bitmasks; nullptr means all zero
+ * \param parameters Additional parameters
+ * \param reference Used to align bin mapper with other dataset, nullptr means isn't used
+ * \param[out] out Created dataset
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_DatasetCreateFromColumnArrays(int32_t nrow,
+                                                       int32_t ncol,
+                                                       const void* const* col_data,
+                                                       const uint8_t* const* col_na_mask,
+                                                       const int* col_dtypes,
+                                                       const int64_t* col_strides,
+                                                       const int* col_flags,
+                                                       const char* parameters,
+                                                       const DatasetHandle reference,
+                                                       DatasetHandle* out);
+
+/*!
  * \brief Create subset of a data.
  * \param handle Handle of full dataset
  * \param used_row_indices Indices used in subset
@@ -987,6 +1026,81 @@ FALCATA_C_EXPORT int FLC_BoosterGetNumClasses(BoosterHandle handle,
  */
 FALCATA_C_EXPORT int FLC_BoosterUpdateOneIter(BoosterHandle handle,
                                                 int* produced_empty_tree);
+
+/*!
+ * \brief Update the model for multiple iterations.
+ * \param handle Handle of booster
+ * \param num_iters Number of iterations to run (must be >= 0)
+ * \param stop_on_empty_tree If non-zero, stop immediately when an iteration produces an empty tree
+ *                           (i.e. ``FLC_BoosterUpdateOneIter`` would set ``produced_empty_tree`` to 1).
+ *                           If 0, run all ``num_iters`` iterations even when empty trees occur.
+ * \param[out] out_completed_iters Number of iterations actually executed (may be NULL; updated with partial progress on failure)
+ * \param[out] out_produced_empty_tree 1 if the last executed iteration produced an empty tree, 0 otherwise (may be NULL; updated on failure)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_BoosterUpdateManyIters(BoosterHandle handle,
+                                                int num_iters,
+                                                int stop_on_empty_tree,
+                                                int* out_completed_iters,
+                                                int* out_produced_empty_tree);
+
+/*!
+ * \brief Update the model for multiple iterations with optional built-in metric evaluation
+ *        and early stopping inside C++.
+ * \param handle Handle of booster
+ * \param num_iters Number of iterations to run in this call (must be >= 0)
+ * \param init_iteration Global 0-based starting iteration index of the training run (for ``min_iterations``)
+ * \param start_step 0-based step offset of this call within ``total_iters`` (must be >= 0)
+ * \param total_iters Total planned steps in the training run (must be >= ``start_step + num_iters``)
+ * \param eval_freq Evaluate every ``eval_freq`` steps and on ``total_iters - 1`` (must be >= 1)
+ * \param num_eval_datasets Number of dataset indices in ``eval_data_indices`` (must be >= 0)
+ * \param eval_data_indices Array of dataset indices to evaluate in order (0 = train, 1+ = valid_sets), length ``num_eval_datasets``
+ * \param stopping_rounds Early stopping patience in evaluations; <= 0 disables early stopping
+ * \param min_iterations Minimum 1-based iteration count before early stopping records or counts (must be >= 0)
+ * \param early_stop_active Per-slot flags (1 = active, 0 = ignored), length ``num_eval_datasets * num_metrics`` (may be NULL if ``stopping_rounds <= 0``)
+ * \param higher_better Per-slot flags (1 = higher is better, 0 = lower is better), length ``num_eval_datasets * num_metrics`` (may be NULL if ``stopping_rounds <= 0``)
+ * \param min_delta Per-slot minimum improvement delta, length ``num_eval_datasets * num_metrics`` (may be NULL if ``stopping_rounds <= 0``)
+ * \param[in,out] es_has_best 0 before first post-warmup evaluation, 1 after full slot update, 2 if stopped during first post-warmup slot update (may be NULL if ``stopping_rounds <= 0``)
+ * \param[in,out] es_best_score Per-slot best score, length ``num_slots`` (may be NULL if ``stopping_rounds <= 0``)
+ * \param[in,out] es_best_iter Per-slot best 0-based global iteration, length ``num_slots`` (may be NULL if ``stopping_rounds <= 0``)
+ * \param[in,out] es_evals_since_best Per-slot evaluations since best, length ``num_slots`` (may be NULL if ``stopping_rounds <= 0``)
+ * \param[in,out] es_best_score_rows Row-major ``num_slots x num_slots`` array storing the full eval vector at ``es_best_iter[slot]`` (may be NULL if ``stopping_rounds <= 0``)
+ * \param[out] out_completed_iters Number of iterations actually executed (may be NULL; updated with partial progress on failure)
+ * \param[out] out_num_evals Number of evaluations actually performed (may be NULL; updated with partial progress on failure)
+ * \param[out] out_stop_reason 0 = completed ``num_iters``, 1 = early stopped, 2 = final iteration check (may be NULL)
+ * \param[out] out_winning_slot Winning slot index when ``out_stop_reason`` is 1 or 2, else -1 (may be NULL)
+ * \param[out] out_eval_results Optional row-major buffer receiving every evaluation (may be NULL). When non-NULL,
+ *                              must have capacity for at least ``E * num_eval_datasets * num_metrics`` doubles,
+ *                              where ``E`` is the number of evaluation steps ``s`` in ``[start_step, start_step + num_iters)``
+ *                              satisfying ``eval_freq == 1 || (s + 1) % eval_freq == 0 || s == total_iters - 1``.
+ * \param[out] out_last_eval_results Optional buffer of size ``num_slots`` receiving the last evaluation performed (may be NULL)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_BoosterUpdateManyItersWithEval(
+    BoosterHandle handle,
+    int num_iters,
+    int init_iteration,
+    int start_step,
+    int total_iters,
+    int eval_freq,
+    int num_eval_datasets,
+    const int* eval_data_indices,
+    int stopping_rounds,
+    int min_iterations,
+    const int8_t* early_stop_active,
+    const int8_t* higher_better,
+    const double* min_delta,
+    int* es_has_best,
+    double* es_best_score,
+    int* es_best_iter,
+    int* es_evals_since_best,
+    double* es_best_score_rows,
+    int* out_completed_iters,
+    int* out_num_evals,
+    int* out_stop_reason,
+    int* out_winning_slot,
+    double* out_eval_results,
+    double* out_last_eval_results);
 
 /*!
  * \brief Refit the tree model using the new data (online learning).
@@ -1786,6 +1900,65 @@ FALCATA_C_EXPORT int FLC_BoosterPredictForMatSingleRowFast(FastConfigHandle fast
                                                              double* out_result);
 
 /*!
+ * \brief Initialize and return a ``FastConfigHandle`` for use with ``FLC_BoosterPredictForMatFast``.
+ *
+ * Pre-parses prediction parameters and pre-initializes the internal predictor so repeated single-row
+ * or multi-row dense matrix predictions avoid per-call config parsing and predictor construction.
+ * Release the ``FastConfig`` by passing its handle to ``FLC_FastConfigFree`` when no longer needed.
+ *
+ * \param handle Booster handle
+ * \param predict_type What should be predicted
+ *   - ``C_API_PREDICT_NORMAL``: normal prediction, with transform (if needed);
+ *   - ``C_API_PREDICT_RAW_SCORE``: raw score;
+ *   - ``C_API_PREDICT_LEAF_INDEX``: leaf index;
+ *   - ``C_API_PREDICT_CONTRIB``: feature contributions (SHAP values)
+ * \param start_iteration Start index of the iteration to predict
+ * \param num_iteration Number of iterations for prediction, <= 0 means no limit
+ * \param data_type Type of ``data`` pointer, can be ``C_API_DTYPE_FLOAT32``, ``C_API_DTYPE_FLOAT64``, ``C_API_DTYPE_INT8``, ``C_API_DTYPE_INT16``, ``C_API_DTYPE_UINT8``, ``C_API_DTYPE_UINT16`` or ``C_API_DTYPE_FLOAT16``
+ * \param ncol Number of columns
+ * \param is_row_major 1 for row-major, 0 for column-major
+ * \param parameter Other parameters for prediction, e.g. early stopping for prediction
+ * \param[out] out_num_pred_one_row Optional (may be nullptr) number of predicted values per row
+ * \param[out] out_fastConfig FastConfig object with which you can call ``FLC_BoosterPredictForMatFast``
+ * \return 0 when it succeeds, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_BoosterPredictForMatFastInit(BoosterHandle handle,
+                                                      const int predict_type,
+                                                      const int start_iteration,
+                                                      const int num_iteration,
+                                                      const int data_type,
+                                                      const int32_t ncol,
+                                                      const int is_row_major,
+                                                      const char* parameter,
+                                                      int64_t* out_num_pred_one_row,
+                                                      FastConfigHandle* out_fastConfig);
+
+/*!
+ * \brief Faster variant of ``FLC_BoosterPredictForMat`` supporting any ``nrow >= 0`` (single-row and batch).
+ *
+ * Reuses the pre-parsed configuration and pre-initialized predictor inside ``fastConfig_handle``
+ * created with ``FLC_BoosterPredictForMatFastInit``. Thread-safe for concurrent predictions on the
+ * same ``FastConfigHandle``; automatically refreshes if the booster is mutated, or fails if the
+ * per-row output width changed.
+ *
+ * \note
+ *   Concurrent calls on a shared handle with large batches each launch an OpenMP team; pass
+ *   ``num_threads=1`` in ``parameter`` when driving parallelism from caller threads.
+ *
+ * \param fastConfig_handle FastConfig object handle returned by ``FLC_BoosterPredictForMatFastInit``
+ * \param data Pointer to the dense matrix data (may be nullptr when ``nrow == 0``)
+ * \param nrow Number of rows (>= 0)
+ * \param[out] out_len Optional (may be nullptr) length of output result
+ * \param[out] out_result Pointer to pre-allocated array with predictions (may be nullptr when ``nrow == 0``)
+ * \return 0 when it succeeds, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_BoosterPredictForMatFast(FastConfigHandle fastConfig_handle,
+                                                  const void* data,
+                                                  const int32_t nrow,
+                                                  int64_t* out_len,
+                                                  double* out_result);
+
+/*!
  * \brief Make prediction for a new dataset presented in a form of array of pointers to rows.
  * \note
  * You should pre-allocate memory for ``out_result``:
@@ -1886,6 +2059,49 @@ FALCATA_C_EXPORT int FLC_BoosterPredictForArrowStream(BoosterHandle handle,
                                                         const char* parameter,
                                                         int64_t* out_len,
                                                         double* out_result);
+
+/*!
+ * \brief Make prediction directly from per-column typed host buffers (e.g. mixed-dtype / categorical pandas DataFrames).
+ * \note
+ * You should pre-allocate memory for ``out_result``:
+ *   - for normal and raw score, its length is equal to ``num_class * nrow``;
+ *   - for leaf index, its length is equal to ``num_class * nrow * num_iteration``;
+ *   - for feature contributions, its length is equal to ``num_class * nrow * (num_feature + 1)``.
+ * \param handle Handle of booster
+ * \param nrow Number of rows
+ * \param ncol Number of columns
+ * \param col_data Array of ``ncol`` pointers to each column's element buffer
+ * \param col_na_mask Optional array of ``ncol`` pointers to contiguous 1-byte NA masks (nonzero = missing/NaN);
+ *                    the outer array or any individual entry may be nullptr
+ * \param col_dtypes Array of ``ncol`` ``C_API_DTYPE_*`` codes (all numeric, float16 and bool types supported)
+ * \param col_strides Optional array of ``ncol`` signed byte strides between consecutive rows; nullptr means contiguous
+ * \param col_flags Optional array of ``ncol`` ``C_API_COLUMN_FLAG_*`` bitmasks; nullptr means all zero
+ * \param predict_type What should be predicted
+ *   - ``C_API_PREDICT_NORMAL``: normal prediction, with transform (if needed);
+ *   - ``C_API_PREDICT_RAW_SCORE``: raw score;
+ *   - ``C_API_PREDICT_LEAF_INDEX``: leaf index;
+ *   - ``C_API_PREDICT_CONTRIB``: feature contributions (SHAP values)
+ * \param start_iteration Start index of the iteration to predict
+ * \param num_iteration Number of iteration for prediction, <= 0 means no limit
+ * \param parameter Other parameters for prediction, e.g. early stopping for prediction
+ * \param[out] out_len Length of output result
+ * \param[out] out_result Pointer to array with predictions
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_BoosterPredictForColumnArrays(BoosterHandle handle,
+                                                       int32_t nrow,
+                                                       int32_t ncol,
+                                                       const void* const* col_data,
+                                                       const uint8_t* const* col_na_mask,
+                                                       const int* col_dtypes,
+                                                       const int64_t* col_strides,
+                                                       const int* col_flags,
+                                                       int predict_type,
+                                                       int start_iteration,
+                                                       int num_iteration,
+                                                       const char* parameter,
+                                                       int64_t* out_len,
+                                                       double* out_result);
 
 /*!
  * \brief Save model into file.
@@ -1992,6 +2208,70 @@ FALCATA_C_EXPORT int FLC_BoosterCreateFromBinary(const char* buf,
                                                  BoosterHandle* out);
 
 /*!
+ * \brief Import an XGBoost JSON model buffer directly into a Falcata booster.
+ * \param json_str UTF-8 JSON buffer (need not be NUL-terminated)
+ * \param json_len Length of ``json_str`` in bytes
+ * \param feature_names Optional feature name override array (ignored when ``num_feature_names < 0``)
+ * \param num_feature_names Number of entries in ``feature_names``, or ``< 0`` to use names from the JSON
+ * \param[out] out_num_iterations Number of iterations of this booster
+ * \param[out] out Handle of created booster
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_BoosterCreateFromXGBoostJson(const char* json_str,
+                                                      int64_t json_len,
+                                                      const char** feature_names,
+                                                      int num_feature_names,
+                                                      int* out_num_iterations,
+                                                      BoosterHandle* out);
+
+/*!
+ * \brief Import an XGBoost JSON model file directly into a Falcata booster.
+ * \param filename Path to the XGBoost ``.json`` model file
+ * \param feature_names Optional feature name override array (ignored when ``num_feature_names < 0``)
+ * \param num_feature_names Number of entries in ``feature_names``, or ``< 0`` to use names from the JSON
+ * \param[out] out_num_iterations Number of iterations of this booster
+ * \param[out] out Handle of created booster
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_BoosterCreateFromXGBoostFile(const char* filename,
+                                                      const char** feature_names,
+                                                      int num_feature_names,
+                                                      int* out_num_iterations,
+                                                      BoosterHandle* out);
+
+/*!
+ * \brief Import a CatBoost JSON model buffer directly into a Falcata booster.
+ * \param json_str UTF-8 JSON buffer (need not be NUL-terminated)
+ * \param json_len Length of ``json_str`` in bytes
+ * \param feature_names Optional feature name override array (ignored when ``num_feature_names < 0``)
+ * \param num_feature_names Number of entries in ``feature_names``, or ``< 0`` to use names from the JSON
+ * \param[out] out_num_iterations Number of iterations of this booster
+ * \param[out] out Handle of created booster
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_BoosterCreateFromCatBoostJson(const char* json_str,
+                                                       int64_t json_len,
+                                                       const char** feature_names,
+                                                       int num_feature_names,
+                                                       int* out_num_iterations,
+                                                       BoosterHandle* out);
+
+/*!
+ * \brief Import a CatBoost JSON model file directly into a Falcata booster.
+ * \param filename Path to the CatBoost ``.json`` model file
+ * \param feature_names Optional feature name override array (ignored when ``num_feature_names < 0``)
+ * \param num_feature_names Number of entries in ``feature_names``, or ``< 0`` to use names from the JSON
+ * \param[out] out_num_iterations Number of iterations of this booster
+ * \param[out] out Handle of created booster
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_BoosterCreateFromCatBoostFile(const char* filename,
+                                                       const char** feature_names,
+                                                       int num_feature_names,
+                                                       int* out_num_iterations,
+                                                       BoosterHandle* out);
+
+/*!
  * \brief Dump model to JSON.
  * \param handle Handle of booster
  * \param start_iteration Start index of the iteration that should be dumped
@@ -2009,6 +2289,78 @@ FALCATA_C_EXPORT int FLC_BoosterDumpModel(BoosterHandle handle,
                                             int64_t buffer_len,
                                             int64_t* out_len,
                                             char* out_str);
+
+/*!
+ * \brief Query required buffer sizes for exporting booster trees into columnar dataframe arrays.
+ * \param handle Handle of booster
+ * \param start_iteration Start index of the iteration that should be exported
+ * \param num_iteration Number of iterations that should be exported, <= 0 means export all
+ * \param[out] out_num_nodes Total number of tree nodes (rows in the dataframe)
+ * \param[out] out_node_index_buf_len Total byte length required for ``out_node_index_buf``
+ * \param[out] out_cat_threshold_buf_len Total byte length required for ``out_cat_threshold_buf`` (0 if no categorical splits)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_BoosterGetTreesToDataFrameSizes(BoosterHandle handle,
+                                                         int start_iteration,
+                                                         int num_iteration,
+                                                         int64_t* out_num_nodes,
+                                                         int64_t* out_node_index_buf_len,
+                                                         int64_t* out_cat_threshold_buf_len);
+
+/*!
+ * \brief Export booster trees directly into pre-allocated columnar arrays matching ``Booster.trees_to_dataframe()``.
+ * \param handle Handle of booster
+ * \param start_iteration Start index of the iteration that should be exported
+ * \param num_iteration Number of iterations that should be exported, <= 0 means export all
+ * \param num_nodes Length (in rows) of the node arrays, must equal ``out_num_nodes`` from ``FLC_BoosterGetTreesToDataFrameSizes``
+ * \param node_index_buf_len Length (in bytes) of ``out_node_index_buf``, must equal ``out_node_index_buf_len`` from ``FLC_BoosterGetTreesToDataFrameSizes``
+ * \param cat_threshold_buf_len Length (in bytes) of ``out_cat_threshold_buf``, must equal ``out_cat_threshold_buf_len`` from ``FLC_BoosterGetTreesToDataFrameSizes`` (0 when no categorical bytes are needed)
+ * \param[out] out_tree_index Array of length ``num_nodes`` receiving 0-based tree indices
+ * \param[out] out_node_depth Array of length ``num_nodes`` receiving 1-based node depths
+ * \param[out] out_node_index_offsets Array of length ``num_nodes + 1`` receiving byte offsets into ``out_node_index_buf``
+ * \param[out] out_node_index_buf Buffer of length ``node_index_buf_len`` receiving concatenated ASCII node index strings (e.g., ``"0-S0"``, ``"0-L1"``)
+ * \param[out] out_left_child_row Array of length ``num_nodes`` receiving row indices of left children, or -1 for leaves
+ * \param[out] out_right_child_row Array of length ``num_nodes`` receiving row indices of right children, or -1 for leaves
+ * \param[out] out_parent_row Array of length ``num_nodes`` receiving row indices of parents, or -1 for roots
+ * \param[out] out_split_feature Array of length ``num_nodes`` receiving 0-based split feature indices, or -1 for leaves
+ * \param[out] out_split_gain Array of length ``num_nodes`` receiving split gains, or NaN for leaves
+ * \param[out] out_threshold Array of length ``num_nodes`` receiving numerical split thresholds, or NaN for leaves and categorical splits
+ * \param[out] out_cat_threshold_offsets Optional array of length ``num_nodes + 1`` receiving byte offsets into ``out_cat_threshold_buf`` (may be NULL if ``cat_threshold_buf_len == 0``)
+ * \param[out] out_cat_threshold_buf Optional buffer of length ``cat_threshold_buf_len`` receiving concatenated ``"||"``-joined categorical thresholds (may be NULL if ``cat_threshold_buf_len == 0``)
+ * \param[out] out_decision_type Array of length ``num_nodes`` receiving codes: 0=leaf/null, 1=``"<="``, 2=``"=="``
+ * \param[out] out_missing_direction Array of length ``num_nodes`` receiving codes: 0=leaf/null, 1=``"right"``, 2=``"left"``
+ * \param[out] out_missing_type Array of length ``num_nodes`` receiving codes: 0=leaf/null, 1=``"None"``, 2=``"Zero"``, 3=``"NaN"``
+ * \param[out] out_value Array of length ``num_nodes`` receiving internal or leaf values
+ * \param[out] out_weight Array of length ``num_nodes`` receiving internal or leaf weights, or NaN for single-node trees
+ * \param[out] out_count Array of length ``num_nodes`` receiving internal or leaf counts, or -1 for single-node trees
+ * \param[out] out_flags Optional pointer receiving a bitmask of ``C_API_TREES_DF_FLAG_*`` summary flags (may be NULL)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_BoosterTreesToDataFrame(BoosterHandle handle,
+                                                 int start_iteration,
+                                                 int num_iteration,
+                                                 int64_t num_nodes,
+                                                 int64_t node_index_buf_len,
+                                                 int64_t cat_threshold_buf_len,
+                                                 int64_t* out_tree_index,
+                                                 int64_t* out_node_depth,
+                                                 int64_t* out_node_index_offsets,
+                                                 char* out_node_index_buf,
+                                                 int32_t* out_left_child_row,
+                                                 int32_t* out_right_child_row,
+                                                 int32_t* out_parent_row,
+                                                 int32_t* out_split_feature,
+                                                 double* out_split_gain,
+                                                 double* out_threshold,
+                                                 int64_t* out_cat_threshold_offsets,
+                                                 char* out_cat_threshold_buf,
+                                                 int8_t* out_decision_type,
+                                                 int8_t* out_missing_direction,
+                                                 int8_t* out_missing_type,
+                                                 double* out_value,
+                                                 double* out_weight,
+                                                 int64_t* out_count,
+                                                 uint32_t* out_flags);
 
 /*!
  * \brief Get leaf value.
@@ -2118,6 +2470,52 @@ FALCATA_C_EXPORT int FLC_SetMaxThreads(int num_threads);
  * \return 0 when succeed, -1 when failure happens
  */
 FALCATA_C_EXPORT int FLC_GetMaxThreads(int* out);
+
+/*!
+ * \brief Compute sparse oblique linear projections of a dense matrix on CPU.
+ *
+ * For each row ``i`` and projection ``j`` with terms ``t`` in ``[proj_offsets[j], proj_offsets[j + 1])``:
+ * ``v = float32(data[i, col])``; if ``isnan(v)``, ``v = center[col]``;
+ * ``Z[i, j] = sum_t ((v - center[col]) / scale[col]) * proj_weights[t]`` (accumulated in float32, cast to ``out_dtype``).
+ * When ``copy_orig == 1``, writes ``[X, Z]`` into ``out`` of shape ``(nrow, ncol + num_proj)`` in a single fused pass;
+ * when ``copy_orig == 0``, writes ``Z`` into ``out`` of shape ``(nrow, num_proj)``.
+ *
+ * \param data Pointer to element ``(0, 0)`` of the input matrix
+ * \param data_type Input element type (``C_API_DTYPE_FLOAT32``, ``C_API_DTYPE_FLOAT64``, ``C_API_DTYPE_INT32``,
+ *                  ``C_API_DTYPE_INT64``, ``C_API_DTYPE_INT8``, ``C_API_DTYPE_INT16``, ``C_API_DTYPE_UINT8``,
+ *                  ``C_API_DTYPE_UINT16`` or ``C_API_DTYPE_FLOAT16``)
+ * \param nrow Number of rows (>= 0)
+ * \param ncol Number of original feature columns (>= 0)
+ * \param row_stride Stride between consecutive rows in elements (may be negative)
+ * \param col_stride Stride between consecutive columns in elements (may be negative)
+ * \param num_proj Number of oblique projections (>= 0)
+ * \param proj_offsets Monotonic offset array of length ``num_proj + 1`` with ``proj_offsets[0] == 0``
+ * \param proj_cols Flattened feature indices of length ``proj_offsets[num_proj]``, each in ``[0, ncol)``
+ * \param proj_weights Flattened float32 projection weights of length ``proj_offsets[num_proj]``
+ * \param center Per-feature float32 medians of length ``ncol``
+ * \param scale Per-feature float32 robust scales of length ``ncol``
+ * \param copy_orig 1 to write ``[X, Z]`` of width ``ncol + num_proj``, 0 to write only ``Z`` of width ``num_proj``
+ * \param out_dtype Output element type (``C_API_DTYPE_FLOAT32`` or ``C_API_DTYPE_FLOAT64``)
+ * \param[out] out Pre-allocated C-contiguous output buffer
+ * \param num_threads Maximum OpenMP threads to use (<= 0 uses ``OMP_NUM_THREADS()``)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_ObliqueTransform(const void* data,
+                                          int data_type,
+                                          int64_t nrow,
+                                          int32_t ncol,
+                                          int64_t row_stride,
+                                          int64_t col_stride,
+                                          int32_t num_proj,
+                                          const int64_t* proj_offsets,
+                                          const int32_t* proj_cols,
+                                          const float* proj_weights,
+                                          const float* center,
+                                          const float* scale,
+                                          int copy_orig,
+                                          int out_dtype,
+                                          void* out,
+                                          int num_threads);
 
 #if !defined(__cplusplus) && (!defined(__STDC__) || (__STDC_VERSION__ < 199901L))
 /*! \brief Inline specifier no-op in C using standards before C99. */

@@ -282,5 +282,4 @@ def assert_all_trees_valid(model_dump):
 #
 class BuildInfo:
     has_cuda = os.getenv("TASK", "") == "cuda"
-    has_gpu = os.getenv("TASK", "") == "gpu"
     has_mpi = os.getenv("TASK", "") == "mpi"

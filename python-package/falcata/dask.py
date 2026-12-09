@@ -17,13 +17,13 @@ from typing import TYPE_CHECKING, Any, Dict, Iterable, List, Optional, Tuple, Ty
 from urllib.parse import urlparse
 
 import numpy as np
-import scipy.sparse as ss
 
 from .basic import FalcataError, _choose_param_value, _ConfigAliases, _log_info, _log_warning
 from .compat import (
     PANDAS_INSTALLED,
     SKLEARN_INSTALLED,
     FalcataNotFittedError,
+    _is_scipy_spmatrix,
     concat,
     pd_DataFrame,
     pd_Series,
@@ -50,11 +50,12 @@ __all__ = [
 if TYPE_CHECKING:
     import dask
     import distributed
+    import scipy.sparse as ss
 
 _DaskCollection = Union["dask.array.Array", "dask.dataframe.DataFrame", "dask.dataframe.Series"]
 _DaskMatrixLike = Union["dask.array.Array", "dask.dataframe.DataFrame"]
 _DaskVectorLike = Union["dask.array.Array", "dask.dataframe.Series"]
-_DaskPart = Union[np.ndarray, pd_DataFrame, pd_Series, ss.spmatrix]
+_DaskPart = Union[np.ndarray, pd_DataFrame, pd_Series, "ss.spmatrix"]
 
 # catching 'ValueError' here because of this:
 # https://github.com/lightgbm-org/LightGBM/issues/6365#issuecomment-2002330003
@@ -163,7 +164,9 @@ def _concat(seq: List[_DaskPart]) -> _DaskPart:
         return np.concatenate(seq, axis=0)
     elif isinstance(seq[0], (pd_DataFrame, pd_Series)):
         return concat(seq, axis=0)
-    elif isinstance(seq[0], ss.spmatrix):
+    elif _is_scipy_spmatrix(seq[0]):
+        import scipy.sparse as ss  # noqa: PLC0415
+
         return ss.vstack(seq, format="csr")
     else:
         raise TypeError(
@@ -986,7 +989,7 @@ def _predict(
         # are returned as a list of sparse matrices (one per class)
         num_classes = model._n_classes
 
-        if num_classes > 2 and pred_contrib and isinstance(data._meta, ss.spmatrix):
+        if num_classes > 2 and pred_contrib and _is_scipy_spmatrix(data._meta):
             data = data.rechunk({1: -1})
             predict_function = partial(
                 _predict_part,
@@ -1028,6 +1031,8 @@ def _predict(
 
             # by default, dask.array.concatenate() concatenates sparse arrays into a COO matrix
             # the code below is used instead to ensure that the sparse type is preserved during concatenation
+            import scipy.sparse as ss  # noqa: PLC0415
+
             if isinstance(pred_meta, ss.csr_matrix):
                 concat_fn = partial(ss.vstack, format="csr")
             elif isinstance(pred_meta, ss.csc_matrix):

@@ -25,6 +25,7 @@ OBJECTS = \
     boosting/boosting.o \
     boosting/gbdt.o \
     boosting/gbdt_model_binary.o \
+    boosting/gbdt_model_import.o \
     boosting/gbdt_model_text.o \
     boosting/gbdt_prediction.o \
     boosting/prediction_early_stop.o \
@@ -34,10 +35,14 @@ OBJECTS = \
     io/config_auto.o \
     io/dataset.o \
     io/dataset_loader.o \
+    io/dense_bin.o \
     io/file_io.o \
     io/json11.o \
     io/metadata.o \
+    io/multi_val_dense_bin.o \
+    io/multi_val_sparse_bin.o \
     io/parser.o \
+    io/sparse_bin.o \
     io/train_share_states.o \
     io/tree.o \
     metric/dcg_calculator.o \
@@ -51,7 +56,6 @@ OBJECTS = \
     treelearner/feature_histogram.o \
     treelearner/feature_histogram_numerical.o \
     treelearner/feature_parallel_tree_learner.o \
-    treelearner/gpu_tree_learner.o \
     treelearner/gradient_discretizer.o \
     treelearner/linear_leaf_solver.o \
     treelearner/linear_tree_learner.o \
@@ -62,4 +66,7 @@ OBJECTS = \
     utils/falcata_plan.o \
     utils/openmp_wrapper.o \
     c_api.o \
+    c_api_dataset.o \
+    c_api_oblique.o \
+    c_api_predict.o \
     falcata_R.o

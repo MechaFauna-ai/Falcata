@@ -264,6 +264,13 @@ void GBDT::Init(const Config* config, const Dataset* train_data, const Objective
     forced_splits_json_ = ParseForcedSplits(buffer.str(), config->forcedsplits_filename);
   }
 
+  if (!models_.empty() && loaded_objective_ != nullptr && objective_function != nullptr &&
+      (loaded_objective_->DescribeOutputTransform().kind == ObjectiveFunction::OutputTransformKind::kNormalize) !=
+          (objective_function->DescribeOutputTransform().kind == ObjectiveFunction::OutputTransformKind::kNormalize)) {
+    Log::Fatal("Cannot continue training from an input model with objective '%s' using objective '%s' "
+               "(incompatible leaf output representation)",
+               loaded_objective_->ToString().c_str(), objective_function->ToString().c_str());
+  }
   objective_function_ = objective_function;
   num_tree_per_iteration_ = num_class_;
   if (objective_function_ != nullptr) {
@@ -1381,6 +1388,13 @@ void GBDT::ResetTrainingData(const Dataset* train_data, const ObjectiveFunction*
     CHECK_EQ(num_tree_per_iteration_, objective_function->NumModelPerIteration());
     if (objective_function->IsRenewTreeOutput() && !config_->monotone_constraints.empty()) {
       Log::Fatal("Cannot use ``monotone_constraints`` in %s objective, please disable it.", objective_function->GetName());
+    }
+    if (!models_.empty() && objective_function_ != nullptr &&
+        (objective_function_->DescribeOutputTransform().kind == ObjectiveFunction::OutputTransformKind::kNormalize) !=
+            (objective_function->DescribeOutputTransform().kind == ObjectiveFunction::OutputTransformKind::kNormalize)) {
+      Log::Fatal("Cannot reset objective from '%s' to '%s' on a model that already has trees "
+                 "(incompatible leaf output representation)",
+                 objective_function_->ToString().c_str(), objective_function->ToString().c_str());
     }
   }
   objective_function_ = objective_function;

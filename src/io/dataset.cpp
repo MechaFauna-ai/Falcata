@@ -1028,11 +1028,12 @@ void Dataset::Construct(std::vector<std::unique_ptr<BinMapper>>* bin_mappers,
                         const int* num_per_col,
                         int num_sample_col,
                         size_t total_sample_cnt,
-                        const Config& io_config) {
+                        const Config& io_config,
+                        bool optimistic_gpu_efb) {
   const ArraysEFBSampleView sample(sample_non_zero_indices, sample_values,
                                    num_per_col, num_sample_col);
   Construct(bin_mappers, num_total_features, forced_bins, sample,
-            total_sample_cnt, io_config);
+            total_sample_cnt, io_config, optimistic_gpu_efb);
 }
 
 void Dataset::Construct(std::vector<std::unique_ptr<BinMapper>>* bin_mappers,
@@ -1040,7 +1041,8 @@ void Dataset::Construct(std::vector<std::unique_ptr<BinMapper>>* bin_mappers,
                         const std::vector<std::vector<double>>& forced_bins,
                         const EFBSampleView& sample,
                         size_t total_sample_cnt,
-                        const Config& io_config) {
+                        const Config& io_config,
+                        bool optimistic_gpu_efb) {
   num_total_features_ = num_total_features;
   CHECK_EQ(num_total_features_, static_cast<int>(bin_mappers->size()));
   // get num_features
@@ -1059,6 +1061,7 @@ void Dataset::Construct(std::vector<std::unique_ptr<BinMapper>>* bin_mappers,
   }
   auto features_in_group = OneFeaturePerGroup(used_features);
 
+  stage_efb_enable_sparse_ = io_config.is_enable_sparse;
   auto is_sparse = io_config.is_enable_sparse;
   if (io_config.device_type == std::string("cuda")) {
     FLC_config_::current_device = lgbm_device_cuda;
@@ -1078,34 +1081,35 @@ void Dataset::Construct(std::vector<std::unique_ptr<BinMapper>>* bin_mappers,
       }
     }
   }
+  force_dense_efb_output_ =
+      (io_config.device_type == std::string("cuda")) && !is_sparse;
 
   std::vector<int8_t> group_is_multi_val(used_features.size(), 0);
+  bool stage_efb_verify = false;
   if (io_config.enable_bundle && !used_features.empty()) {
-    bool lgbm_is_gpu_used = io_config.device_type == std::string("gpu") || io_config.device_type == std::string("cuda");
+    bool lgbm_is_gpu_used = io_config.device_type == std::string("cuda");
     features_in_group = FastFeatureBundling(
         *bin_mappers, sample, static_cast<data_size_t>(total_sample_cnt),
         used_features, num_data_, lgbm_is_gpu_used,
         is_sparse, &group_is_multi_val);
     if (static_cast<size_t>(num_data_) > total_sample_cnt) {
-      // the group search proves exclusivity on the sampled rows only
-      int bundled = 0;
-      for (size_t g = 0; g < features_in_group.size(); ++g) {
-        if (!group_is_multi_val[g] && features_in_group[g].size() > 1) {
-          bundled += static_cast<int>(features_in_group[g].size());
-        }
-      }
-      if (bundled > 0) {
-        Log::Warning(
-            "Feature bundling put %d features into shared bins after checking "
-            "%zu of %d rows for conflicts. A row outside the sample where two "
-            "of them are both off their most frequent bin keeps only one of "
-            "the two bins and is routed wrongly by the other's splits. Set "
-            "bin_construct_sample_cnt >= the number of rows for exact "
-            "bundles, or enable_bundle=false.",
-            bundled, total_sample_cnt, num_data_);
-      }
+      // The group search proved exclusivity only on the sampled rows. Verify
+      // multi-feature single-value groups across all rows so any out-of-sample
+      // collisions are split into separate exact groups (#634).
+      stage_efb_verify = true;
     }
   }
+#ifdef USE_CUDA
+  const bool use_optimistic_gpu_efb =
+      stage_efb_verify &&
+      optimistic_gpu_efb &&
+      io_config.device_type == std::string("cuda") &&
+      FalcataPlan::Get().gpu_construct &&
+      !io_config.linear_tree;
+#else
+  (void)optimistic_gpu_efb;
+  const bool use_optimistic_gpu_efb = false;
+#endif  // USE_CUDA
 
   num_features_ = 0;
   for (const auto& fs : features_in_group) {
@@ -1157,15 +1161,21 @@ void Dataset::Construct(std::vector<std::unique_ptr<BinMapper>>* bin_mappers,
   OMP_INIT_EX();
   #pragma omp parallel num_threads(outer_num_threads)
   {
-#ifdef USE_CUDA
-    FLC_config_::ScopedPinHostAllocs pin_guard(should_pin);
-#endif  // USE_CUDA
     #pragma omp for schedule(dynamic)
     for (int i = 0; i < num_groups_; ++i) {
       OMP_LOOP_EX_BEGIN();
+#ifdef USE_CUDA
+      const bool stage_now =
+          stage_efb_verify && !use_optimistic_gpu_efb &&
+          group_is_multi_val[i] <= 0 && group_bin_mappers[i].size() > 1;
+      // Temporary per-subfeature EFB staging bins are discarded in FinishLoad,
+      // so skip cudaHostAlloc pinning for them and allow SparseBin storage.
+      FLC_config_::ScopedPinHostAllocs pin_guard(should_pin && !stage_now);
+#endif  // USE_CUDA
       feature_groups_[i].reset(new FeatureGroup(
           static_cast<int>(group_bin_mappers[i].size()), group_is_multi_val[i],
-          &group_bin_mappers[i], num_data_, i));
+          &group_bin_mappers[i], num_data_, i, stage_efb_verify,
+          stage_efb_enable_sparse_, use_optimistic_gpu_efb));
       feature_groups_[i]->ReservePushThreads(outer_num_threads);
       OMP_LOOP_EX_END();
     }
@@ -1353,7 +1363,7 @@ void Dataset::PushDenseFloatRows(const T* data, int32_t nrow, int32_t ncol,
     FeatureGroup* grp = feature_groups_[feature2group_[feature_idx]].get();
     const BinMapper* mapper = FeatureBinMapper(feature_idx);
     const uint32_t mfb = mapper->GetMostFreqBin();
-    const uint32_t base_off = grp->is_multi_val_ ? 1u : grp->bin_offsets_[sub];
+    const uint32_t base_off = grp->UseMultiBinForPush() ? 1u : grp->bin_offsets_[sub];
     col_info[col].target = grp->PushTargetBin(sub);
     col_info[col].mapper = mapper;
     col_info[col].most_freq_bin = mfb;
@@ -1617,28 +1627,230 @@ template void Dataset::PushCSRRows<int64_t, double>(const int64_t* indptr, const
                                                     data_size_t start_row, int push_threads,
                                                     int tid_offset);
 
+#ifdef USE_CUDA
+void Dataset::MaterializeStagedEFBForHostPush(
+    const std::vector<uint32_t>* gpu_collided_groups,
+    bool clear_non_collided_bins) {
+  if (num_groups_ <= 0) {
+    return;
+  }
+  bool any_pending = false;
+  for (int g = 0; g < num_groups_; ++g) {
+    if (feature_groups_[g]->efb_verify_pending()) {
+      any_pending = true;
+      break;
+    }
+  }
+  if (!any_pending && !clear_non_collided_bins) {
+    return;
+  }
+  if (gpu_collided_groups != nullptr) {
+    CHECK_EQ(static_cast<int>(gpu_collided_groups->size()), num_groups_);
+    // Colliding bundles will eject features and change group numbering, so
+    // any pre-ejection GPU verify capture no longer maps 1:1 to final groups.
+    gpu_bin_verify_data_.clear();
+    gpu_bin_verify_data_.shrink_to_fit();
+  }
+  const int outer_num_threads = OMP_NUM_THREADS();
+  OMP_INIT_EX();
+  #pragma omp parallel num_threads(outer_num_threads)
+  {
+    // Staging bins are temporary and discarded in FinishLoad: never pin them.
+    FLC_config_::ScopedPinHostAllocs pin_guard(false);
+    #pragma omp for schedule(dynamic)
+    for (int g = 0; g < num_groups_; ++g) {
+      OMP_LOOP_EX_BEGIN();
+      if (feature_groups_[g]->efb_verify_pending()) {
+        if (gpu_collided_groups == nullptr ||
+            (*gpu_collided_groups)[static_cast<size_t>(g)] != 0u) {
+          feature_groups_[g]->ConvertPendingEFBToStaged(
+              num_data_, stage_efb_enable_sparse_, outer_num_threads);
+        } else {
+          feature_groups_[g]->ClearPendingEFBVerify();
+          if (clear_non_collided_bins) {
+            feature_groups_[g]->ZeroBinDataForReplay();
+          }
+        }
+      } else if (clear_non_collided_bins) {
+        feature_groups_[g]->ZeroBinDataForReplay();
+      }
+      OMP_LOOP_EX_END();
+    }
+  }
+  OMP_THROW_EX();
+}
+#endif  // USE_CUDA
+
 void Dataset::FinishLoad() {
   if (is_finish_load_) {
     return;
   }
   if (num_groups_ > 0) {
-    // Multi-val groups parallelize across their sub-features internally; run them
-    // outside the parallel region so OpenMP does not serialize their inner loop.
+    // Multi-val (and staged EFB) groups parallelize across their sub-features internally;
+    // run them outside the parallel region so OpenMP does not serialize their inner loop.
+    bool has_staged_efb = false;
     for (int i = 0; i < num_groups_; ++i) {
-      if (feature_groups_[i]->is_multi_val_) {
+      // Every optimistically deferred EFB bundle must have been verified either
+      // on the GPU (zero collisions) or materialized for host staging above.
+      CHECK(!feature_groups_[i]->efb_verify_pending());
+      if (feature_groups_[i]->UseMultiBinForPush()) {
         feature_groups_[i]->FinishLoad();
+        if (feature_groups_[i]->efb_stage_separate()) {
+          has_staged_efb = true;
+        }
       }
     }
     OMP_INIT_EX();
     #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(dynamic)
     for (int i = 0; i < num_groups_; ++i) {
       OMP_LOOP_EX_BEGIN();
-      if (!feature_groups_[i]->is_multi_val_) {
+      if (!feature_groups_[i]->UseMultiBinForPush()) {
         feature_groups_[i]->FinishLoad();
       }
       OMP_LOOP_EX_END();
     }
     OMP_THROW_EX();
+
+    if (has_staged_efb) {
+      // Verify staged single-value EFB bundles in parallel over all num_data_ rows (#634).
+      std::vector<int> staged_groups;
+      for (int g = 0; g < num_groups_; ++g) {
+        if (feature_groups_[g]->efb_stage_separate()) {
+          staged_groups.push_back(g);
+        }
+      }
+      struct StagedResult {
+        std::vector<std::unique_ptr<FeatureGroup>> ejected_groups;
+        std::vector<int> kept_subs;
+        std::vector<int> ejected_subs;
+      };
+      std::vector<StagedResult> staged_results(static_cast<size_t>(num_groups_));
+      const int verify_threads = OMP_NUM_THREADS();
+      const int num_staged = static_cast<int>(staged_groups.size());
+#ifdef USE_CUDA
+      const bool should_pin_verify =
+          ShouldPinHostBins(static_cast<size_t>(num_groups_), num_data_);
+#endif  // USE_CUDA
+      if (num_staged == 1) {
+#ifdef USE_CUDA
+        FLC_config_::ScopedPinHostAllocs pin_guard(should_pin_verify);
+#endif  // USE_CUDA
+        const int g = staged_groups[0];
+        auto& res = staged_results[static_cast<size_t>(g)];
+        feature_groups_[g]->FinalizeStagedEFBBundle(
+            num_data_, force_dense_efb_output_,
+            &res.ejected_groups, &res.kept_subs, &res.ejected_subs);
+      } else {
+        OMP_INIT_EX();
+        #pragma omp parallel num_threads(verify_threads)
+        {
+#ifdef USE_CUDA
+          FLC_config_::ScopedPinHostAllocs pin_guard(should_pin_verify);
+#endif  // USE_CUDA
+          #pragma omp for schedule(dynamic)
+          for (int idx = 0; idx < num_staged; ++idx) {
+            OMP_LOOP_EX_BEGIN();
+            const int g = staged_groups[idx];
+            auto& res = staged_results[static_cast<size_t>(g)];
+            feature_groups_[g]->FinalizeStagedEFBBundle(
+                num_data_, force_dense_efb_output_,
+                &res.ejected_groups, &res.kept_subs, &res.ejected_subs);
+            OMP_LOOP_EX_END();
+          }
+        }
+        OMP_THROW_EX();
+      }
+
+      std::vector<std::unique_ptr<FeatureGroup>> new_groups;
+      std::vector<std::vector<int>> new_group_old_fidx;
+      new_groups.reserve(static_cast<size_t>(num_groups_));
+      new_group_old_fidx.reserve(static_cast<size_t>(num_groups_));
+      int total_ejected = 0;
+      for (int g = 0; g < num_groups_; ++g) {
+        const int f_start = group_feature_start_[g];
+        const int f_cnt = group_feature_cnt_[g];
+        auto& res = staged_results[static_cast<size_t>(g)];
+        if (res.kept_subs.empty()) {
+          std::vector<int> old_fidxs;
+          old_fidxs.reserve(static_cast<size_t>(f_cnt));
+          for (int sub = 0; sub < f_cnt; ++sub) {
+            old_fidxs.push_back(f_start + sub);
+          }
+          new_groups.emplace_back(std::move(feature_groups_[g]));
+          new_group_old_fidx.emplace_back(std::move(old_fidxs));
+          continue;
+        }
+        std::vector<int> kept_old_fidxs;
+        kept_old_fidxs.reserve(res.kept_subs.size());
+        for (int sub : res.kept_subs) {
+          kept_old_fidxs.push_back(f_start + sub);
+        }
+        new_groups.emplace_back(std::move(feature_groups_[g]));
+        new_group_old_fidx.emplace_back(std::move(kept_old_fidxs));
+        for (size_t e = 0; e < res.ejected_groups.size(); ++e) {
+          new_groups.emplace_back(std::move(res.ejected_groups[e]));
+          new_group_old_fidx.push_back({f_start + res.ejected_subs[e]});
+          ++total_ejected;
+        }
+      }
+      Log::Debug("Verified %zu staged EFB bundle(s) across %d rows (%d feature(s) ejected).",
+                 staged_groups.size(), num_data_, total_ejected);
+      feature_groups_ = std::move(new_groups);
+      if (total_ejected > 0) {
+        Log::Info("Feature bundling split %d feature(s) with out-of-sample "
+                  "collisions into separate exact groups.", total_ejected);
+        const std::vector<int> old_real_feature_idx = real_feature_idx_;
+        const std::vector<int> old_numeric_feature_map = numeric_feature_map_;
+        std::vector<std::vector<float>> old_raw_data;
+        if (has_raw_ && !raw_data_.empty()) {
+          old_raw_data = std::move(raw_data_);
+          raw_data_.resize(old_raw_data.size());
+        }
+        num_groups_ = static_cast<int>(feature_groups_.size());
+        group_feature_start_.resize(num_groups_);
+        group_feature_cnt_.resize(num_groups_);
+        group_bin_boundaries_.clear();
+        uint64_t num_total_bin = 0;
+        group_bin_boundaries_.push_back(num_total_bin);
+        used_feature_map_.assign(num_total_features_, -1);
+        feature_need_push_zeros_.clear();
+        numeric_feature_map_.assign(num_features_, -1);
+        num_numeric_features_ = 0;
+        int cur_fidx = 0;
+        for (int g = 0; g < num_groups_; ++g) {
+          const auto& old_fidxs = new_group_old_fidx[static_cast<size_t>(g)];
+          const int cnt = static_cast<int>(old_fidxs.size());
+          group_feature_start_[g] = cur_fidx;
+          group_feature_cnt_[g] = cnt;
+          for (int sub = 0; sub < cnt; ++sub) {
+            const int old_fidx = old_fidxs[static_cast<size_t>(sub)];
+            const int real_fidx = old_real_feature_idx[static_cast<size_t>(old_fidx)];
+            used_feature_map_[real_fidx] = cur_fidx;
+            real_feature_idx_[cur_fidx] = real_fidx;
+            feature2group_[cur_fidx] = g;
+            feature2subfeature_[cur_fidx] = sub;
+            const BinMapper* mapper = feature_groups_[g]->bin_mappers_[sub].get();
+            if (mapper->GetDefaultBin() != mapper->GetMostFreqBin()) {
+              feature_need_push_zeros_.push_back(cur_fidx);
+            }
+            if (mapper->bin_type() == BinType::NumericalBin) {
+              if (!old_raw_data.empty()) {
+                const int old_num_idx = old_numeric_feature_map[static_cast<size_t>(old_fidx)];
+                CHECK_GE(old_num_idx, 0);
+                raw_data_[static_cast<size_t>(num_numeric_features_)] =
+                    std::move(old_raw_data[static_cast<size_t>(old_num_idx)]);
+              }
+              numeric_feature_map_[cur_fidx] = num_numeric_features_;
+              ++num_numeric_features_;
+            }
+            ++cur_fidx;
+          }
+          num_total_bin += feature_groups_[g]->num_total_bin_;
+          group_bin_boundaries_.push_back(num_total_bin);
+        }
+        CHECK_EQ(cur_fidx, num_features_);
+      }
+    }
   }
   metadata_.FinishLoad();
 
@@ -2808,34 +3020,14 @@ void Dataset::ConstructHistogramsInner(
   auto ptr_ordered_hess = hessians;
   if (num_used_dense_group > 0) {
     constexpr data_size_t kGatherPrefetchOffset = 16;
-    auto parallel_gather_blocks = [&](auto&& block_fn) {
-      if (num_data <= 0) {
+    auto gather_range = [&](data_size_t start, data_size_t end) {
+      if (start >= end) {
         return;
       }
-      int n_block = 1;
-      int64_t block_size = static_cast<int64_t>(num_data);
-      if (num_data >= 1024) {
-        Threading::BlockInfo<int64_t>(
-            OMP_NUM_THREADS(), static_cast<int64_t>(num_data), 512,
-            &n_block, &block_size);
-      }
-  #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static, 1) if (n_block > 1)
-      for (int b = 0; b < n_block; ++b) {
-        const int64_t start64 = static_cast<int64_t>(b) * block_size;
-        if (start64 >= num_data) {
-          continue;
-        }
-        const data_size_t start = static_cast<data_size_t>(start64);
-        const data_size_t end = static_cast<data_size_t>(
-            std::min<int64_t>(start64 + block_size, num_data));
-        block_fn(start, end);
-      }
-    };
-    if (USE_QUANT_GRAD) {
-      int16_t* ordered_gradients_and_hessians = reinterpret_cast<int16_t*>(ordered_gradients);
-      const int16_t* gradients_and_hessians = reinterpret_cast<const int16_t*>(gradients);
-      if (USE_INDICES) {
-        parallel_gather_blocks([&](data_size_t start, data_size_t end) {
+      if constexpr (USE_QUANT_GRAD) {
+        if constexpr (USE_INDICES) {
+          int16_t* ordered_gradients_and_hessians = reinterpret_cast<int16_t*>(ordered_gradients);
+          const int16_t* gradients_and_hessians = reinterpret_cast<const int16_t*>(gradients);
           data_size_t i = start;
           const data_size_t pf_end = end - kGatherPrefetchOffset;
           for (; i < pf_end; ++i) {
@@ -2845,14 +3037,10 @@ void Dataset::ConstructHistogramsInner(
           for (; i < end; ++i) {
             ordered_gradients_and_hessians[i] = gradients_and_hessians[data_indices[i]];
           }
-        });
-        ptr_ordered_grad = reinterpret_cast<const score_t*>(ordered_gradients);
-        ptr_ordered_hess = nullptr;
-      }
-    } else {
-      if (USE_INDICES) {
-        if (USE_HESSIAN) {
-          parallel_gather_blocks([&](data_size_t start, data_size_t end) {
+        }
+      } else {
+        if constexpr (USE_INDICES) {
+          if constexpr (USE_HESSIAN) {
             data_size_t i = start;
             const data_size_t pf_end = end - kGatherPrefetchOffset;
             for (; i < pf_end; ++i) {
@@ -2868,11 +3056,7 @@ void Dataset::ConstructHistogramsInner(
               ordered_gradients[i] = gradients[idx];
               ordered_hessians[i] = hessians[idx];
             }
-          });
-          ptr_ordered_grad = ordered_gradients;
-          ptr_ordered_hess = ordered_hessians;
-        } else {
-          parallel_gather_blocks([&](data_size_t start, data_size_t end) {
+          } else {
             data_size_t i = start;
             const data_size_t pf_end = end - kGatherPrefetchOffset;
             for (; i < pf_end; ++i) {
@@ -2882,15 +3066,23 @@ void Dataset::ConstructHistogramsInner(
             for (; i < end; ++i) {
               ordered_gradients[i] = gradients[data_indices[i]];
             }
-          });
-          ptr_ordered_grad = ordered_gradients;
+          }
+        }
+      }
+    };
+    if constexpr (USE_INDICES) {
+      if constexpr (USE_QUANT_GRAD) {
+        ptr_ordered_grad = reinterpret_cast<const score_t*>(ordered_gradients);
+        ptr_ordered_hess = nullptr;
+      } else {
+        ptr_ordered_grad = ordered_gradients;
+        if constexpr (USE_HESSIAN) {
+          ptr_ordered_hess = ordered_hessians;
         }
       }
     }
-    OMP_INIT_EX();
-#pragma omp parallel for schedule(static) num_threads(share_state->num_threads)
-    for (int gi = 0; gi < num_used_dense_group; ++gi) {
-      OMP_LOOP_EX_BEGIN();
+
+    auto build_group = [&](int gi) {
       int group = used_dense_group[gi];
       const int num_bin = feature_groups_[group]->num_total_bin_;
       if (USE_QUANT_GRAD) {
@@ -2986,9 +3178,57 @@ void Dataset::ConstructHistogramsInner(
           }
         }
       }
-      OMP_LOOP_EX_END();
+    };
+
+    const int hist_threads = share_state->num_threads;
+    const bool parallel_gather = USE_INDICES && num_data >= 1024;
+    if (hist_threads <= 1 || (!parallel_gather && num_used_dense_group <= 1)) {
+      if constexpr (USE_INDICES) {
+        gather_range(0, num_data);
+      }
+      for (int gi = 0; gi < num_used_dense_group; ++gi) {
+        build_group(gi);
+      }
+    } else if (!parallel_gather) {
+      if constexpr (USE_INDICES) {
+        gather_range(0, num_data);
+      }
+      OMP_INIT_EX();
+      #pragma omp parallel for schedule(static) num_threads(hist_threads)
+      for (int gi = 0; gi < num_used_dense_group; ++gi) {
+        OMP_LOOP_EX_BEGIN();
+        build_group(gi);
+        OMP_LOOP_EX_END();
+      }
+      OMP_THROW_EX();
+    } else {
+      int n_gather_block = 1;
+      int64_t gather_block_size = static_cast<int64_t>(num_data);
+      Threading::BlockInfo<int64_t>(
+          hist_threads, static_cast<int64_t>(num_data), 512,
+          &n_gather_block, &gather_block_size);
+      OMP_INIT_EX();
+      #pragma omp parallel num_threads(hist_threads)
+      {
+        #pragma omp for schedule(static, 1)
+        for (int b = 0; b < n_gather_block; ++b) {
+          const int64_t start64 = static_cast<int64_t>(b) * gather_block_size;
+          if (start64 < num_data) {
+            const data_size_t start = static_cast<data_size_t>(start64);
+            const data_size_t end = static_cast<data_size_t>(
+                std::min<int64_t>(start64 + gather_block_size, num_data));
+            gather_range(start, end);
+          }
+        }
+        #pragma omp for schedule(static)
+        for (int gi = 0; gi < num_used_dense_group; ++gi) {
+          OMP_LOOP_EX_BEGIN();
+          build_group(gi);
+          OMP_LOOP_EX_END();
+        }
+      }
+      OMP_THROW_EX();
     }
-    OMP_THROW_EX();
   }
   global_timer.Stop("Dataset::dense_bin_histogram");
   if (multi_val_groud_id >= 0) {

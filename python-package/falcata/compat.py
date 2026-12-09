@@ -1,163 +1,83 @@
 # coding: utf-8
 """Compatibility library."""
 
-import inspect
-from typing import TYPE_CHECKING, Any, List
+import sys
+from functools import lru_cache
+from typing import TYPE_CHECKING, Any, List, Optional, Protocol, Tuple, Union
 
-# scikit-learn is intentionally imported first here,
-# see https://github.com/lightgbm-org/LightGBM/issues/6509
+import numpy as np
+
 """sklearn"""
-try:
-    from sklearn import __version__ as _sklearn_version
-    from sklearn.base import BaseEstimator, ClassifierMixin, RegressorMixin
-    from sklearn.preprocessing import LabelEncoder
-    from sklearn.utils.class_weight import compute_sample_weight
-    from sklearn.utils.multiclass import check_classification_targets
-    from sklearn.utils.validation import assert_all_finite, check_array, check_X_y
+# scikit-learn is not imported here. falcata.compat used to import it at module level, so
+# ``import falcata`` loaded scikit-learn, and with it scikit-learn's bundled OpenMP runtime
+# next to the one lib_falcata uses, even in programs that never touch the scikit-learn API
+# (https://github.com/MechaFauna-ai/Falcata/issues/764). The scikit-learn shims now live in
+# falcata._sklearn_compat, which the module __getattr__ below imports the first time one of
+# these names is looked up, e.g. when falcata.sklearn is imported.
+#
+# One consequence: scikit-learn used to be imported here before pandas, for
+# https://github.com/lightgbm-org/LightGBM/issues/6509 (static TLS exhaustion on aarch64
+# Linux). It is now imported whenever falcata.sklearn is first used. lib_falcata itself is
+# still loaded first, see the top of basic.py.
+_SKLEARN_COMPAT_NAMES = frozenset(
+    {
+        "SKLEARN_INSTALLED",
+        "SKLEARN_CHECK_SAMPLE_WEIGHT_HAS_ALLOW_ZERO_WEIGHTS_ARG",
+        "FalcataNotFittedError",
+        "_FalcataAssertAllFinite",
+        "_FalcataBaseCrossValidator",
+        "_FalcataCheckClassificationTargets",
+        "_FalcataCheckSampleWeight",
+        "_FalcataClassifierBase",
+        "_FalcataComputeSampleWeight",
+        "_FalcataGroupKFold",
+        "_FalcataLabelEncoder",
+        "_FalcataModelBase",
+        "_FalcataRegressorBase",
+        "_FalcataStratifiedKFold",
+        "_FalcataValidateData",
+        "_sklearn_version",
+    }
+)
 
-    try:
-        from sklearn.exceptions import NotFittedError
-        from sklearn.model_selection import BaseCrossValidator, GroupKFold, StratifiedKFold
-    except ImportError:
-        from sklearn.cross_validation import BaseCrossValidator, GroupKFold, StratifiedKFold
-        from sklearn.utils.validation import NotFittedError
-    try:
-        from sklearn.utils.validation import _check_sample_weight
-
-        # As of https://github.com/scikit-learn/scikit-learn/pull/32212, scikit-learn started raising an error
-        # when sample weights are all 0. This argument allow_all_zero_weights can be used switch back
-        # to the old behavior of allowing them.
-        #
-        # This can be removed when the minimum scikit-learn version supported here is v1.9.
-        SKLEARN_CHECK_SAMPLE_WEIGHT_HAS_ALLOW_ZERO_WEIGHTS_ARG = (
-            "allow_all_zero_weights" in inspect.signature(_check_sample_weight).parameters
-        )
-
-    except ImportError:
-        from sklearn.utils.validation import check_consistent_length
-
-        SKLEARN_CHECK_SAMPLE_WEIGHT_HAS_ALLOW_ZERO_WEIGHTS_ARG = False
-
-        # dummy function to support older version of scikit-learn
-        def _check_sample_weight(sample_weight: Any, X: Any, dtype: Any = None) -> Any:
-            check_consistent_length(sample_weight, X)
-            return sample_weight
-
-    try:
-        from sklearn.utils.validation import validate_data
-    except ImportError:
-        # validate_data() was added in scikit-learn 1.6, this function roughly imitates it for older versions.
-        # It can be removed when falcata's minimum scikit-learn version is at least 1.6.
-        def validate_data(
-            _estimator: Any,
-            X: Any,
-            y: Any = "no_validation",
-            accept_sparse: bool = True,
-            # 'force_all_finite' was renamed to 'ensure_all_finite' in scikit-learn 1.6
-            ensure_all_finite: bool = False,
-            ensure_min_samples: int = 1,
-            # trap other keyword arguments that only work on scikit-learn >=1.6, like 'reset'
-            **ignored_kwargs: Any,
-        ) -> Any:
-            # it's safe to import _num_features unconditionally because:
-            #
-            #  * it was first added in scikit-learn 0.24.2
-            #  * falcata cannot be used with scikit-learn versions older than that
-            #  * this validate_data() re-implementation will not be called in scikit-learn>=1.6
-            #
-            from sklearn.utils.validation import _num_features  # noqa: PLC0415
-
-            # _num_features() raises a TypeError on 1-dimensional input. That's a problem
-            # because scikit-learn's 'check_fit1d' estimator check sets that expectation that
-            # estimators must raise a ValueError when a 1-dimensional input is passed to fit().
-            #
-            # So here, falcata avoids calling _num_features() on 1-dimensional inputs.
-            if hasattr(X, "shape") and len(X.shape) == 1:
-                n_features_in_ = 1
-            else:
-                n_features_in_ = _num_features(X)
-
-            no_val_y = isinstance(y, str) and y == "no_validation"
-
-            # NOTE: check_X_y() calls check_array() internally, so only need to call one or the other of them here
-            if no_val_y:
-                X = check_array(
-                    X,
-                    accept_sparse=accept_sparse,
-                    force_all_finite=ensure_all_finite,
-                    ensure_min_samples=ensure_min_samples,
-                )
-            else:
-                X, y = check_X_y(
-                    X,
-                    y,
-                    accept_sparse=accept_sparse,
-                    force_all_finite=ensure_all_finite,
-                    ensure_min_samples=ensure_min_samples,
-                )
-
-                # this only needs to be updated at fit() time
-                _estimator.n_features_in_ = n_features_in_
-
-            # raise the same error that scikit-learn's `validate_data()` does on scikit-learn>=1.6
-            if _estimator.__sklearn_is_fitted__() and _estimator._n_features != n_features_in_:
-                raise ValueError(
-                    f"X has {n_features_in_} features, but {_estimator.__class__.__name__} "
-                    f"is expecting {_estimator._n_features} features as input."
-                )
-
-            if no_val_y:
-                return X
-            else:
-                return X, y
-
-    SKLEARN_INSTALLED = True
-    _FalcataBaseCrossValidator = BaseCrossValidator
-    _FalcataModelBase = BaseEstimator
-    _FalcataRegressorBase = RegressorMixin
-    _FalcataClassifierBase = ClassifierMixin
-    _FalcataLabelEncoder = LabelEncoder
-    FalcataNotFittedError = NotFittedError
-    _FalcataStratifiedKFold = StratifiedKFold
-    _FalcataGroupKFold = GroupKFold
-    _FalcataCheckSampleWeight = _check_sample_weight
-    _FalcataAssertAllFinite = assert_all_finite
-    _FalcataCheckClassificationTargets = check_classification_targets
-    _FalcataComputeSampleWeight = compute_sample_weight
-    _FalcataValidateData = validate_data
-except ImportError:
-    SKLEARN_INSTALLED = False
-    SKLEARN_CHECK_SAMPLE_WEIGHT_HAS_ALLOW_ZERO_WEIGHTS_ARG = False
-
-    class _FalcataModelBase:  # type: ignore
-        """Dummy class for sklearn.base.BaseEstimator."""
-
-        pass
-
-    class _FalcataClassifierBase:  # type: ignore
-        """Dummy class for sklearn.base.ClassifierMixin."""
-
-        pass
-
-    class _FalcataRegressorBase:  # type: ignore
-        """Dummy class for sklearn.base.RegressorMixin."""
-
-        pass
-
-    _FalcataBaseCrossValidator = None
-    _FalcataLabelEncoder = None
-    FalcataNotFittedError = ValueError
-    _FalcataStratifiedKFold = None
-    _FalcataGroupKFold = None
-    _FalcataCheckSampleWeight = None
-    _FalcataAssertAllFinite = None
-    _FalcataCheckClassificationTargets = None
-    _FalcataComputeSampleWeight = None
-    _FalcataValidateData = None
-    _sklearn_version = None
-
-# additional scikit-learn imports only for type hints
 if TYPE_CHECKING:
+    # for type checkers only; at runtime the module __getattr__ below provides these names
+    from ._sklearn_compat import (  # noqa: F401
+        SKLEARN_CHECK_SAMPLE_WEIGHT_HAS_ALLOW_ZERO_WEIGHTS_ARG,
+        SKLEARN_INSTALLED,
+        FalcataNotFittedError,
+        _FalcataAssertAllFinite,
+        _FalcataBaseCrossValidator,
+        _FalcataCheckClassificationTargets,
+        _FalcataCheckSampleWeight,
+        _FalcataClassifierBase,
+        _FalcataComputeSampleWeight,
+        _FalcataGroupKFold,
+        _FalcataLabelEncoder,
+        _FalcataModelBase,
+        _FalcataRegressorBase,
+        _FalcataStratifiedKFold,
+        _FalcataValidateData,
+        _sklearn_version,
+    )
+
+
+def __getattr__(name: str) -> Any:
+    if name in _SKLEARN_COMPAT_NAMES:
+        from . import _sklearn_compat  # noqa: PLC0415
+
+        value = getattr(_sklearn_compat, name)
+        globals()[name] = value
+        return value
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+# additional optional imports only for type hints
+if TYPE_CHECKING:
+    from typing import TypeGuard
+
+    import scipy.sparse
+
     # sklearn.utils.Tags can be imported unconditionally once
     # falcata's minimum scikit-learn version is 1.6 or higher
     try:
@@ -198,6 +118,196 @@ except ImportError:
             pass
 
     concat = None
+
+"""scipy.sparse (lazy)"""
+
+
+def _is_scipy_spmatrix(obj: Any) -> "TypeGuard[scipy.sparse.spmatrix]":
+    """Check whether ``obj`` is a ``scipy.sparse.spmatrix`` without importing ``scipy``."""
+    ss = sys.modules.get("scipy.sparse")
+    return ss is not None and isinstance(obj, ss.spmatrix)
+
+
+def _is_scipy_csr(obj: Any) -> "TypeGuard[scipy.sparse.csr_matrix]":
+    """Check whether ``obj`` is a ``scipy.sparse.csr_matrix`` without importing ``scipy``."""
+    ss = sys.modules.get("scipy.sparse")
+    return ss is not None and isinstance(obj, ss.csr_matrix)
+
+
+def _is_scipy_csc(obj: Any) -> "TypeGuard[scipy.sparse.csc_matrix]":
+    """Check whether ``obj`` is a ``scipy.sparse.csc_matrix`` without importing ``scipy``."""
+    ss = sys.modules.get("scipy.sparse")
+    return ss is not None and isinstance(obj, ss.csc_matrix)
+
+
+"""Arrow PyCapsule Interface"""
+
+
+class _ArrowCStreamLike(Protocol):
+    """Protocol for objects implementing the Arrow PyCapsule C Stream interface."""
+
+    def __len__(self) -> int: ...
+
+    def __arrow_c_stream__(self, requested_schema: Any = None) -> Any: ...
+
+
+class _ArrowCArrayLike(Protocol):
+    """Protocol for objects implementing the Arrow PyCapsule C Array interface."""
+
+    def __len__(self) -> int: ...
+
+    def __arrow_c_array__(self, requested_schema: Any = None) -> Any: ...
+
+
+_ArrowLike = Union[_ArrowCStreamLike, _ArrowCArrayLike]
+
+
+def _arrow_dataframe_shape(obj: Any) -> Optional[Tuple[int, int]]:
+    """Return ``(nrows, ncols)`` for a 2-D Arrow-compatible table/DataFrame, else ``None``."""
+    shape = getattr(obj, "shape", None)
+    if isinstance(shape, tuple) and len(shape) == 2:
+        return (int(shape[0]), int(shape[1]))
+    num_rows = getattr(obj, "num_rows", None)
+    num_columns = getattr(obj, "num_columns", None)
+    if isinstance(num_rows, int) and isinstance(num_columns, int):
+        return (num_rows, num_columns)
+    return None
+
+
+@lru_cache(maxsize=1)
+def _has_pyarrow_spec() -> bool:
+    import importlib.util  # noqa: PLC0415
+
+    return importlib.util.find_spec("pyarrow") is not None
+
+
+def _pyarrow_available() -> bool:
+    """Return whether ``pyarrow`` is importable without importing it."""
+    return "pyarrow" in sys.modules or _has_pyarrow_spec()
+
+
+def _is_arrow_dataframe(obj: Any) -> "TypeGuard[_ArrowCStreamLike]":
+    """Check whether ``obj`` is a 2-D Arrow-compatible table/DataFrame (excluding pandas)."""
+    if type(obj) is np.ndarray or isinstance(obj, (pd_DataFrame, pd_Series)):
+        return False
+    if hasattr(obj, "__arrow_c_stream__"):
+        return _arrow_dataframe_shape(obj) is not None
+    # Polars 1.0.x does not expose __arrow_c_stream__ on DataFrame, only to_arrow().
+    pl = sys.modules.get("polars")
+    return pl is not None and isinstance(obj, pl.DataFrame)
+
+
+def _is_arrow_series(obj: Any) -> "TypeGuard[_ArrowLike]":
+    """Check whether ``obj`` is a 1-D Arrow-compatible array/Series (excluding pandas)."""
+    if type(obj) is np.ndarray or isinstance(obj, (pd_DataFrame, pd_Series)):
+        return False
+    if hasattr(obj, "__arrow_c_stream__"):
+        return _arrow_dataframe_shape(obj) is None and not hasattr(obj, "schema")
+    if hasattr(obj, "__arrow_c_array__"):
+        return _arrow_dataframe_shape(obj) is None and not hasattr(obj, "schema") and _pyarrow_available()
+    # Polars 1.0.x does not expose __arrow_c_stream__ on Series, only to_arrow().
+    pl = sys.modules.get("polars")
+    return pl is not None and isinstance(obj, pl.Series)
+
+
+def _is_arrow_object(obj: Any) -> "TypeGuard[_ArrowLike]":
+    """Check whether ``obj`` is a 1-D or 2-D Arrow-compatible object (excluding pandas)."""
+    if type(obj) is np.ndarray or isinstance(obj, (pd_DataFrame, pd_Series)):
+        return False
+    if hasattr(obj, "__arrow_c_stream__"):
+        return True
+    if hasattr(obj, "__arrow_c_array__"):
+        return _pyarrow_available()
+    pl = sys.modules.get("polars")
+    return pl is not None and isinstance(obj, (pl.DataFrame, pl.Series))
+
+
+def _arrow_dataframe_column_names(obj: Any) -> Optional[List[str]]:
+    """Return column names for a 2-D Arrow-compatible table/DataFrame without consuming its stream."""
+    col_names = getattr(obj, "column_names", None)
+    if isinstance(col_names, list):
+        return list(col_names)
+    columns = getattr(obj, "columns", None)
+    if isinstance(columns, list) and (len(columns) == 0 or isinstance(columns[0], str)):
+        return list(columns)
+    schema = getattr(obj, "schema", None)
+    if schema is not None:
+        names = getattr(schema, "names", None)
+        if isinstance(names, list):
+            return list(names)
+        if callable(names):
+            return list(names())
+    return None
+
+
+def _export_arrow_c_stream(obj: Any) -> object:
+    """Export an Arrow-compatible object to an ``arrow_array_stream`` PyCapsule."""
+    arrow_c_stream = getattr(obj, "__arrow_c_stream__", None)
+    if arrow_c_stream is not None:
+        return arrow_c_stream()
+    # Polars 1.0.x exposes to_arrow() before __arrow_c_stream__ was added.
+    to_arrow = getattr(obj, "to_arrow", None)
+    if to_arrow is not None:
+        arrow_obj = to_arrow()
+        arrow_c_stream = getattr(arrow_obj, "__arrow_c_stream__", None)
+        if arrow_c_stream is not None:
+            return arrow_c_stream()
+        obj = arrow_obj
+    # 1-D Arrow arrays (e.g. pyarrow.Array or custom __arrow_c_array__ exporters)
+    # only expose __arrow_c_array__; wrap them in a single-chunk stream via pyarrow.
+    if hasattr(obj, "__arrow_c_array__"):
+        try:
+            import pyarrow as pa  # noqa: PLC0415
+        except ImportError as err:
+            raise TypeError(
+                f"Object of type {type(obj).__name__} only supports __arrow_c_array__ "
+                "(pyarrow is required to wrap it as an Arrow stream)."
+            ) from err
+        arr = obj if isinstance(obj, pa.Array) else pa.array(obj)
+        return pa.chunked_array([arr]).__arrow_c_stream__()
+    raise TypeError(f"Object of type {type(obj).__name__} does not support the Arrow C Stream interface.")
+
+
+def _arrow_series_all_ones(obj: Any) -> bool:
+    """Check whether every element in a 1-D Arrow-compatible series/array equals 1."""
+    try:
+        pl = sys.modules.get("polars")
+        if pl is not None and isinstance(obj, pl.Series):
+            return obj.null_count() == 0 and bool((obj == 1).all())
+        pa = sys.modules.get("pyarrow")
+        if pa is not None and isinstance(obj, (pa.ChunkedArray, pa.Array)):
+            if obj.null_count != 0:
+                return False
+            chunks = obj.chunks if isinstance(obj, pa.ChunkedArray) else (obj,)
+            return all(len(chunk) == 0 or bool(np.all(chunk.to_numpy(zero_copy_only=False) == 1)) for chunk in chunks)
+        arr = np.asarray(obj)
+        return arr.dtype != object and bool(np.all(arr == 1))
+    except Exception:
+        return False
+
+
+def _arrow_dataframe_take(obj: Any, indices: np.ndarray) -> Optional[Any]:
+    """Subset rows of a 2-D Arrow-compatible table/DataFrame by integer indices.
+
+    Returns ``None`` if the object cannot be subsetted.
+    """
+    take = getattr(obj, "take", None)
+    if callable(take):
+        return take(indices)
+    pl = sys.modules.get("polars")
+    if pl is not None and isinstance(obj, pl.DataFrame):
+        return obj[indices]
+    if hasattr(obj, "__getitem__"):
+        try:
+            return obj[indices]
+        except (TypeError, KeyError, IndexError):
+            pass
+    if hasattr(obj, "__arrow_c_stream__") and _pyarrow_available():
+        import pyarrow as pa  # noqa: PLC0415
+
+        return pa.table(obj).take(indices)
+    return None
+
 
 """cpu_count()"""
 

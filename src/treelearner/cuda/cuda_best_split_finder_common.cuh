@@ -12,8 +12,6 @@
 #include "cuda_best_split_finder.hpp"
 #include "cuda_round_int.cuh"
 
-#include <Falcata/cuda/cuda_rocm_interop.h>
-
 #include <cfloat>
 #include <cstdint>
 

@@ -40,6 +40,27 @@ bool RowData4BitVerifyEnabled() {
   return FalcataVerifyEnabled();
 }
 
+bool IsEnvFlagOne(const char* name) {
+  const char* val = std::getenv(name);
+  return val != nullptr && std::strcmp(val, "1") == 0;
+}
+
+int QueryDeviceOptInSharedMemBytes(const int gpu_device_id) {
+  int device = gpu_device_id;
+  if (device < 0) {
+    if (cudaGetDevice(&device) != cudaSuccess) {
+      cudaGetLastError();
+      device = 0;
+    }
+  }
+  int opt_in_bytes = 0;
+  if (cudaDeviceGetAttribute(&opt_in_bytes, cudaDevAttrMaxSharedMemoryPerBlockOptin, device) != cudaSuccess) {
+    cudaGetLastError();
+    opt_in_bytes = 0;
+  }
+  return opt_in_bytes;
+}
+
 // cuda_plan key dense_vec_narrow: row padding + streaming sub-warp gathers pay when the unpadded narrow 8-bit row
 // matrix exceeds the GPU's L2 cache (random-row gathers spill to DRAM, where 32B sector splits cost up to 1.88x);
 // L2-resident matrices (e.g. fraud 8.3 MB, covtype EFB 7.5 MB) keep the unpadded 2D kernel.
@@ -351,11 +372,41 @@ void CUDARowData::Init(const Dataset* train_data, TrainingShareStates* train_sha
 }
 
 void CUDARowData::DivideCUDAFeatureGroups(const Dataset* train_data, TrainingShareStates* share_state) {
-  const uint32_t max_num_bin_per_partition = shared_hist_size_ / 2;
+  uint32_t max_num_bin_per_partition = shared_hist_size_ / 2;
   const std::vector<uint32_t>& column_hist_offsets = share_state->column_hist_offsets();
   uint32_t max_bin_per_col = 0;
   for (size_t i = 0; i + 1 < column_hist_offsets.size(); ++i) {
     max_bin_per_col = std::max(max_bin_per_col, column_hist_offsets[i + 1] - column_hist_offsets[i]);
+  }
+  // On < 100 KiB opt-in SMEM GPUs (e.g. Turing T4 sm_75 at 64 KiB, Volta V100 sm_70 at 96 KiB),
+  // SP_SHARED_HIST_SIZE / 2 = 6144 bins requires 96 KiB + static SMEM for the non-quantized 16 B/bin fixed-point
+  // histogram table (2 * int64_t), forcing InitNonquantFixed() to fail and fall back to slower float-atomic / classic
+  // kernels. When fixed-point construction may be selected, cap non-quantized dense partition bins to fit the device's
+  // opt-in SMEM limit (using the exact static SMEM query from NonquantFixedStaticSharedBytes()), unless a single column
+  // exceeds the cap (which would both disable fixed-point anyway and push that column onto the global-memory large-bin
+  // path). Leaves >= 100 KiB SMs (sm_80/86/89/90/100/120, where 6144 * 16 + static <= 101376) and
+  // FALCATA_TEST_FORCE_NONQUANT_64K untouched.
+  const FalcataPlan& plan = FalcataPlan::Get();
+  if (!plan.quant_training && !is_sparse_ &&
+      (plan.nonquant_deterministic || plan.nonquant_hist_cost) &&
+      !IsEnvFlagOne("FALCATA_TEST_FORCE_NONQUANT_64K")) {
+    int opt_in_bytes = QueryDeviceOptInSharedMemBytes(gpu_device_id_);
+    // Testing-only hook (absent from cuda_plan) to exercise the 64 KiB cap path on >= 100 KiB CI GPUs.
+    if (IsEnvFlagOne("FALCATA_TEST_SIMULATE_64K_SMEM")) {
+      opt_in_bytes = std::min(opt_in_bytes, 64 * 1024);
+    }
+    constexpr size_t kNqFixedBytesPerBin = 2 * sizeof(int64_t);  // grad + hess nq_fixed_t
+    const size_t static_shared = NonquantFixedStaticSharedBytes();
+    if (opt_in_bytes > static_cast<int>(static_shared) &&
+        static_cast<size_t>(opt_in_bytes) <
+            static_cast<size_t>(max_num_bin_per_partition) * kNqFixedBytesPerBin + static_shared) {
+      const uint32_t fit_bins =
+          static_cast<uint32_t>((static_cast<size_t>(opt_in_bytes) - static_shared) / kNqFixedBytesPerBin);
+      // Never cap below a standard 256-bin feature or below the widest column (which would create large-bin partitions).
+      if (fit_bins >= 256 && fit_bins < max_num_bin_per_partition && max_bin_per_col <= fit_bins) {
+        max_num_bin_per_partition = fit_bins;
+      }
+    }
   }
   // Shape-specialized column cap (see ConstructColumnCap): 504 upstream, lower
   // for low-bin many-feature data to raise construct block_dim_y. Auto-trigger:
@@ -439,6 +490,7 @@ void CUDARowData::DivideCUDAFeatureGroups(const Dataset* train_data, TrainingSha
     // 84->21 partitions won -4.1% steady), and 504 / max_columns >= 2 ensures >= 2 row lanes on 504-thread launches
     // and >= 4 on 1008-thread launches.
     if (FalcataPlan::Get().dense_wide_hist_96k && best_num_partitions > 4) {
+      const int opt_in_bytes = QueryDeviceOptInSharedMemBytes(gpu_device_id_);
       int device = gpu_device_id_;
       if (device < 0) {
         if (cudaGetDevice(&device) != cudaSuccess) {
@@ -446,13 +498,25 @@ void CUDARowData::DivideCUDAFeatureGroups(const Dataset* train_data, TrainingSha
           device = 0;
         }
       }
-      int opt_in_bytes = 0;
-      if (cudaDeviceGetAttribute(&opt_in_bytes, cudaDevAttrMaxSharedMemoryPerBlockOptin, device) != cudaSuccess) {
+      int cc_major = 0;
+      int cc_minor = 0;
+      if (cudaDeviceGetAttribute(&cc_major, cudaDevAttrComputeCapabilityMajor, device) != cudaSuccess ||
+          cudaDeviceGetAttribute(&cc_minor, cudaDevAttrComputeCapabilityMinor, device) != cudaSuccess) {
         cudaGetLastError();
-        opt_in_bytes = 0;
+        cc_major = 0;
+        cc_minor = 0;
       }
+      // On sm_80 (A100: 108 SMs, 2048 threads/SM, 163 KB opt-in SMEM), the 96 KB 1008-thread dynamic kernel compiles
+      // to 64 regs/thread (65536 regs/block = 1 block/SM = 49% occupancy) and halves partition parallelism below SM
+      // count, regressing wide dense workloads (e.g. epsilon shallow +7.9%, deep +1.3%) vs the 48 KB 504-thread 2x
+      // table (2 blocks/SM). Because A100's 163 KB opt-in already excludes the 196 KB 8x tier, skipping mult == 4
+      // keeps A100 on the 2x static tier while leaving sm_89/90/100/120 unchanged.
+      const bool skip_4x_on_sm80 = (cc_major == 8 && cc_minor == 0);
       const int dyn_mults[] = {4, 8};
       for (const int mult : dyn_mults) {
+        if (skip_4x_on_sm80 && mult == 4) {
+          continue;
+        }
         const size_t table_bytes =
             static_cast<size_t>(max_num_bin_per_partition) * static_cast<size_t>(mult) * sizeof(int32_t);
         const size_t min_opt_in = mult >= 8 ? table_bytes + 4 * 1024 : table_bytes;
@@ -497,7 +561,7 @@ void CUDARowData::DivideCUDAFeatureGroups(const Dataset* train_data, TrainingSha
   // Diagnostic-only (perf characterization; behind FALCATA_DEBUG=dump, no
   // behavior change): report the partitioning + binding constraint per benchmark.
   if (FalcataDebug().dump) {
-    const uint32_t part_bin_cap = quant_hist_slots_ / 2;
+    const uint32_t part_bin_cap = plan.quant_training ? (quant_hist_slots_ / 2) : max_num_bin_per_partition;
     uint32_t max_partition_bins = 0, min_partition_bins = 0xffffffffu;
     int col_capped = 0, bin_capped = 0;
     for (size_t i = 0; i + 1 < partition_hist_offsets_.size(); ++i) {

@@ -1077,7 +1077,7 @@ struct FalcataPlan {
   // which no search, simulation or renumbering reads: bit-identical. device_tree:off: the host's selective loop for
   // the whole tree (the removed selective_device_prefix key's static first levels are gone).
   bool device_tree = true;          // key: device_tree
-  // selective trees (device_tree + device_levels, quantized, single GPU, scalar numerical leaves, num_leaves >= 128):
+  // selective trees (device_tree + device_levels, quantized, single GPU, scalar numerical leaves, num_leaves >= 16):
   // after the dynamic R1 device levels stop at the first binding level, keep the binding levels on the device using
   // parallel R3 (cuda_selective_r3) in a captured two-level device loop instead of reading back and running the
   // host's two-sync selective loop per level. Same greedy order, tie-break and collapse: bit-identical. Off: the host
@@ -1126,7 +1126,7 @@ struct FalcataPlan {
   // quantized histogram constructs read each row's packed (grad, hess) sequentially/coalesced alongside data_indices
   // instead of a dependent random gather from cuda_gradients_and_hessians[idx]. Level 0 (and classic per-split /
   // non-eligible flows) read cuda_gradients_and_hessians[idx] as before. Default true means hardware-gated auto
-  // (engages on dense/pair-joint batched constructs where raw quant gh exceeds the device persisting L2 budget, or
+  // (engages on dense/narrow/pair-joint batched constructs where raw quant gh exceeds the device persisting L2 budget, or
   // on wide >=4-partition 8-bit dense constructs); explicit :on sets partition_pack_gh_forced=true to force packing
   // at any hybrid quantized shape, and :off disables it everywhere. Same packed int32 values, same integer sums:
   // bit-identical.
@@ -1144,6 +1144,16 @@ struct FalcataPlan {
   // double-buffered alt storage + dedicated alt metadata. The next tree consumes it via
   // O(1) buffer/metadata swap + cudaStreamWaitEvent with zero host sync. Bit-identical.
   bool compact_prefill_dt = true;   // key: compact_prefill_dt
+  // Sequential row-major tree-evaluation score update for large-row narrow dense 8-bit single-partition
+  // datasets whose row -> leaf map (num_data * 4 B) exceeds the device L2 cache: skip writing
+  // cuda_data_index_to_leaf_index (eliminating both the tree-start zeroing and the L2-thrashing random
+  // scatter in final_map_only / MaterializeHybridLeafMap) and evaluate the finished tree sequentially in
+  // row order directly from the coalesced dense 8-bit row matrix with nodes + leaf values cached in shared
+  // memory. Skipping initial zeroing is safe across all eligible flows (including selective and
+  // non-quantized) because bagging is excluded so leaf windows cover every row, and any rare non-score
+  // consumer of the leaf map runs a full MaterializeHybridLeafMap lazily. Exact same leaf assignment and
+  // FP64 addition per row: bit-identical.
+  bool seq_eval_score = true;       // key: seq_eval_score
 
   // --- baked tuning constants (no keys) ------------------------------------
   int batch_construct_min_rows_per_thread = 64;

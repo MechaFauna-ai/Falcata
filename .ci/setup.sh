@@ -108,34 +108,11 @@ else  # Linux
             || exit 1
         fi
     fi
-    if [[ $TASK == "gpu" ]]; then
+    if [[ $TASK == "bdist" ]]; then
         if [[ $IN_UBUNTU_BASE_CONTAINER == "true" ]]; then
             sudo apt-get update
             sudo apt-get install --no-install-recommends -y \
-                libboost1.74-dev \
-                libboost-filesystem1.74-dev \
-                ocl-icd-opencl-dev
-        else  # in manylinux image
-            sudo yum update -y
-            sudo yum install -y \
-                boost-devel \
-                ocl-icd-devel \
-                opencl-headers \
-            || exit 1
-        fi
-    fi
-    if [[ $TASK == "gpu" || $TASK == "bdist" ]]; then
-        if [[ $IN_UBUNTU_BASE_CONTAINER == "true" ]]; then
-            sudo apt-get update
-            sudo apt-get install --no-install-recommends -y \
-                patchelf \
-                pocl-opencl-icd
-        elif [[ $(uname -m) == "x86_64" ]]; then
-            sudo yum update -y
-            sudo yum install -y \
-                ocl-icd-devel \
-                opencl-headers \
-            || exit 1
+                patchelf
         fi
     fi
     if [[ $TASK == "cuda" ]]; then

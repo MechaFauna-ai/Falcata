@@ -122,8 +122,8 @@ class TreeLearner {
 
   /*!
   * \brief Create object of tree learner
-  * CPU and OpenCL backends require config->use_quantized_grad == false.
-  * Config::Set rejects CPU quantization and disables it for OpenCL. Callers
+  * The CPU backend requires config->use_quantized_grad == false.
+  * Config::Set rejects CPU quantization. Callers
   * constructing Config directly must also respect this constraint at creation
   * and on subsequent configuration changes; the selected device_type controls
   * the backend, independently of config->device_type.

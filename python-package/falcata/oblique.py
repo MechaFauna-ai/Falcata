@@ -49,14 +49,30 @@ Numerical design choices (documented because they differ from the papers):
   ``check_schema=False`` opt-out at transform time.
 """
 
+import ctypes
 import json
 from functools import lru_cache
+from os import environ
 from pathlib import Path
-from typing import Any, List, Optional
+from typing import Any, List, Optional, Tuple
 
 import numpy as np
 
+from .basic import (
+    _C_API_DTYPE_FLOAT16,
+    _C_API_DTYPE_FLOAT32,
+    _C_API_DTYPE_FLOAT64,
+    _C_API_DTYPE_INT8,
+    _C_API_DTYPE_INT16,
+    _C_API_DTYPE_INT32,
+    _C_API_DTYPE_INT64,
+    _C_API_DTYPE_UINT8,
+    _C_API_DTYPE_UINT16,
+    FalcataError,
+    _decode_native_text,
+)
 from .compat import PANDAS_INSTALLED, pd_DataFrame
+from .libpath import _LIB
 
 try:  # optional: only needed when the caller passes device matrices
     import cupy as _cupy
@@ -64,6 +80,99 @@ except ImportError:
     _cupy = None
 
 __all__ = ["ObliquePool"]
+
+_NUMPY_TO_C_API_DTYPE = {
+    np.dtype(np.float32): _C_API_DTYPE_FLOAT32,
+    np.dtype(np.float64): _C_API_DTYPE_FLOAT64,
+    np.dtype(np.int32): _C_API_DTYPE_INT32,
+    np.dtype(np.int64): _C_API_DTYPE_INT64,
+    np.dtype(np.int8): _C_API_DTYPE_INT8,
+    np.dtype(np.int16): _C_API_DTYPE_INT16,
+    np.dtype(np.uint8): _C_API_DTYPE_UINT8,
+    np.dtype(np.uint16): _C_API_DTYPE_UINT16,
+    np.dtype(np.float16): _C_API_DTYPE_FLOAT16,
+}
+
+_FLC_OBLIQUE_TRANSFORM: Any = None
+if environ.get("FALCATA_BUILD_DOC", "False") != "True":
+    _FLC_OBLIQUE_TRANSFORM = ctypes.CFUNCTYPE(
+        ctypes.c_int,
+        ctypes.c_void_p,
+        ctypes.c_int,
+        ctypes.c_int64,
+        ctypes.c_int32,
+        ctypes.c_int64,
+        ctypes.c_int64,
+        ctypes.c_int32,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_void_p,
+        ctypes.c_int,
+    )(("FLC_ObliqueTransform", _LIB))
+
+
+def _pack_projection_metadata(
+    feature_indices: List[np.ndarray],
+    weights: List[np.ndarray],
+    num_projections: int,
+    num_features: int,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    if (
+        len(feature_indices) != num_projections
+        or len(weights) != num_projections
+        or any(np.ndim(indices) != 1 for indices in feature_indices)
+        or any(np.ndim(weight) != 1 for weight in weights)
+        or any(len(indices) != len(weight) for indices, weight in zip(feature_indices, weights, strict=True))
+    ):
+        raise ValueError("projection metadata have inconsistent shapes")
+    offsets = np.zeros(num_projections + 1, dtype=np.int64)
+    np.cumsum([len(indices) for indices in feature_indices], out=offsets[1:])
+    total_terms = int(offsets[-1])
+    if total_terms == 0:
+        return offsets, np.empty(0, dtype=np.int32), np.empty(0, dtype=np.float64)
+    raw_indices = np.concatenate(feature_indices)
+    if raw_indices.dtype.kind not in "iu" or np.any(raw_indices < 0) or np.any(raw_indices >= num_features):
+        raise ValueError("projection metadata contain invalid feature indices")
+    if np.any(raw_indices > np.iinfo(np.int32).max):
+        raise ValueError("projection metadata exceed the int32 feature index limit")
+    packed_indices = np.ascontiguousarray(raw_indices, dtype=np.int32)
+    packed_weights = np.ascontiguousarray(np.concatenate(weights), dtype=np.float64)
+    return offsets, packed_indices, packed_weights
+
+
+_PackedCacheKey = Tuple[
+    List[np.ndarray],
+    List[np.ndarray],
+    Tuple[np.ndarray, ...],
+    Tuple[np.ndarray, ...],
+]
+
+
+def _build_packed_projection_views(
+    feature_indices: List[np.ndarray],
+    weights: List[np.ndarray],
+    num_projections: int,
+    num_features: int,
+) -> Tuple[
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    List[np.ndarray],
+    List[np.ndarray],
+    _PackedCacheKey,
+]:
+    offsets, packed_indices, packed_weights = _pack_projection_metadata(
+        feature_indices, weights, num_projections, num_features
+    )
+    idx_views = [packed_indices[int(offsets[j]) : int(offsets[j + 1])] for j in range(num_projections)]
+    w_views = [packed_weights[int(offsets[j]) : int(offsets[j + 1])] for j in range(num_projections)]
+    cache_key: _PackedCacheKey = (idx_views, w_views, tuple(idx_views), tuple(w_views))
+    return offsets, packed_indices, packed_weights, idx_views, w_views, cache_key
 
 
 def _xp(mat: Any) -> Any:
@@ -231,6 +340,36 @@ class ObliquePool:
         self.num_features_: Optional[int] = None
         self.feature_names_: Optional[List[str]] = None
         self.feature_schema_: Optional[List[Any]] = None
+        # packed contiguous backing arrays for zero-copy C++ transform dispatch
+        self._packed_offsets_: Optional[np.ndarray] = None
+        self._packed_indices_: Optional[np.ndarray] = None
+        self._packed_weights_: Optional[np.ndarray] = None
+        self._packed_cache_key_: Optional[_PackedCacheKey] = None
+
+    def __getstate__(self) -> dict[str, Any]:
+        return {k: v for k, v in self.__dict__.items() if not k.startswith("_packed_")}
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        self.__dict__.update(state)
+        self._packed_offsets_ = None
+        self._packed_indices_ = None
+        self._packed_weights_ = None
+        self._packed_cache_key_ = None
+        if self.feature_idx_ is not None and self.weights_ is not None and self.num_features_ is not None:
+            try:
+                (
+                    self._packed_offsets_,
+                    self._packed_indices_,
+                    self._packed_weights_,
+                    self.feature_idx_,
+                    self.weights_,
+                    self._packed_cache_key_,
+                ) = _build_packed_projection_views(
+                    self.feature_idx_, self.weights_, self.num_projections, int(self.num_features_)
+                )
+            except ValueError:
+                # Leave malformed state uncached so transform() reports the validation error.
+                pass
 
     # ---- fitting ----
 
@@ -285,6 +424,10 @@ class ObliquePool:
             order = np.argsort(idx)
             weights.append(w[order].astype(np.float64))
 
+        packed_offsets, packed_indices, packed_weights, idx_views, w_views, cache_key = _build_packed_projection_views(
+            feature_idx, weights, self.num_projections, int(p)
+        )
+
         # Commit the fitted state only after every validation and calculation
         # succeeds, so a rejected refit leaves the previous pool usable.
         self.num_features_ = int(p)
@@ -292,9 +435,114 @@ class ObliquePool:
         self.feature_schema_ = feature_schema
         self.center_ = center
         self.scale_ = scale
-        self.feature_idx_ = feature_idx
-        self.weights_ = weights
+        self.feature_idx_ = idx_views
+        self.weights_ = w_views
+        self._packed_offsets_ = packed_offsets
+        self._packed_indices_ = packed_indices
+        self._packed_weights_ = packed_weights
+        self._packed_cache_key_ = cache_key
         return self
+
+    def _get_cpu_packed_metadata(
+        self, num_features: int
+    ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        assert self.feature_idx_ is not None
+        assert self.weights_ is not None
+        assert self.center_ is not None
+        assert self.scale_ is not None
+        if self.center_.shape != (num_features,) or self.scale_.shape != (num_features,):
+            raise ValueError("projection metadata have inconsistent shapes")
+        key = getattr(self, "_packed_cache_key_", None)
+        packed_offsets = getattr(self, "_packed_offsets_", None)
+        packed_indices = getattr(self, "_packed_indices_", None)
+        packed_weights = getattr(self, "_packed_weights_", None)
+        if (
+            key is not None
+            and packed_offsets is not None
+            and packed_indices is not None
+            and packed_weights is not None
+            and self.feature_idx_ is key[0]
+            and self.weights_ is key[1]
+            and len(self.feature_idx_) == self.num_projections
+            and len(self.weights_) == self.num_projections
+            and len(key[2]) == self.num_projections
+            and len(key[3]) == self.num_projections
+            and all(a is b for a, b in zip(self.feature_idx_, key[2], strict=True))
+            and all(a is b for a, b in zip(self.weights_, key[3], strict=True))
+        ):
+            offsets = packed_offsets
+            indices = packed_indices
+            weights_f32 = np.ascontiguousarray(packed_weights, dtype=np.float32)
+        else:
+            offsets, indices, packed_w = _pack_projection_metadata(
+                self.feature_idx_, self.weights_, self.num_projections, num_features
+            )
+            weights_f32 = np.ascontiguousarray(packed_w, dtype=np.float32)
+        center_f32 = np.ascontiguousarray(self.center_, dtype=np.float32)
+        scale_f32 = np.ascontiguousarray(self.scale_, dtype=np.float32)
+        return offsets, indices, weights_f32, center_f32, scale_f32
+
+    def _transform_cpu_native(self, matrix: np.ndarray, out_dtype: np.dtype) -> Optional[np.ndarray]:
+        if _FLC_OBLIQUE_TRANSFORM is None or matrix.ndim != 2:
+            return None
+        if out_dtype == np.dtype(np.float32):
+            out_dtype_code = _C_API_DTYPE_FLOAT32
+        elif out_dtype == np.dtype(np.float64):
+            out_dtype_code = _C_API_DTYPE_FLOAT64
+        else:
+            return None
+        if matrix.dtype.kind not in "biuf":
+            return None
+
+        mat_in = matrix
+        if mat_in.dtype == np.bool_:
+            mat_in = np.asarray(mat_in, dtype=np.uint8)
+        elif mat_in.dtype == np.uint32:
+            mat_in = np.ascontiguousarray(mat_in, dtype=np.int64)
+        in_dtype_code = _NUMPY_TO_C_API_DTYPE.get(mat_in.dtype)
+        if in_dtype_code is None:
+            native_dt = mat_in.dtype.newbyteorder("=")
+            if native_dt in _NUMPY_TO_C_API_DTYPE:
+                mat_in = np.ascontiguousarray(mat_in, dtype=native_dt)
+                in_dtype_code = _NUMPY_TO_C_API_DTYPE[native_dt]
+            else:
+                return None
+
+        itemsize = mat_in.itemsize
+        if not mat_in.flags["ALIGNED"]:
+            mat_in = np.array(mat_in, copy=True, order="C")
+        elif mat_in.strides[0] % itemsize != 0 or mat_in.strides[1] % itemsize != 0:
+            mat_in = np.ascontiguousarray(mat_in)
+        row_stride = mat_in.strides[0] // itemsize
+        col_stride = mat_in.strides[1] // itemsize
+
+        n, p = mat_in.shape
+        offsets, indices, weights_f32, center_f32, scale_f32 = self._get_cpu_packed_metadata(p)
+        augmented = np.empty((n, p + self.num_projections), dtype=out_dtype)
+        ret = _FLC_OBLIQUE_TRANSFORM(
+            mat_in.ctypes.data,
+            in_dtype_code,
+            n,
+            p,
+            row_stride,
+            col_stride,
+            self.num_projections,
+            offsets.ctypes.data,
+            indices.ctypes.data,
+            weights_f32.ctypes.data,
+            center_f32.ctypes.data,
+            scale_f32.ctypes.data,
+            1,
+            out_dtype_code,
+            augmented.ctypes.data,
+            0,
+        )
+        if ret != 0:
+            msg = _decode_native_text(_LIB.FLC_GetLastError())
+            if "projection metadata" in msg:
+                raise ValueError(msg)
+            raise FalcataError(msg)
+        return augmented
 
     # ---- applying ----
 
@@ -330,28 +578,32 @@ class ObliquePool:
         xp = _xp(matrix)
         n = matrix.shape[0]
         out_dtype = dtype or (matrix.dtype if matrix.dtype in (xp.float32, xp.float64) else xp.float32)
-        Z = xp.empty((n, self.num_projections), dtype=xp.float32)
-        center = xp.asarray(self.center_, dtype=xp.float32)
-        scale = xp.asarray(self.scale_, dtype=xp.float32)
-        if xp is not np and matrix.dtype.kind != "c":
-            _fill_cupy_projections(
-                xp,
-                matrix,
-                feature_indices=self.feature_idx_,
-                weights=self.weights_,
-                center=center,
-                scale=scale,
-                output=Z,
-            )
-        else:
-            for j, (idx_h, w_h) in enumerate(zip(self.feature_idx_, self.weights_, strict=True)):
-                idx = xp.asarray(idx_h)
-                w = xp.asarray(w_h, dtype=xp.float32)
-                cols = xp.asarray(matrix[:, idx], dtype=xp.float32)
-                cols = xp.where(xp.isnan(cols), center[idx], cols)
-                cols = (cols - center[idx]) / scale[idx]
-                Z[:, j] = cols @ w
-        augmented = xp.concatenate([xp.asarray(matrix, dtype=out_dtype), Z.astype(out_dtype)], axis=1)
+        augmented: Any = None
+        if xp is np and isinstance(matrix, np.ndarray):
+            augmented = self._transform_cpu_native(matrix, np.dtype(out_dtype))
+        if augmented is None:
+            Z = xp.empty((n, self.num_projections), dtype=xp.float32)
+            center = xp.asarray(self.center_, dtype=xp.float32)
+            scale = xp.asarray(self.scale_, dtype=xp.float32)
+            if xp is not np and matrix.dtype.kind != "c":
+                _fill_cupy_projections(
+                    xp,
+                    matrix,
+                    feature_indices=self.feature_idx_,
+                    weights=self.weights_,
+                    center=center,
+                    scale=scale,
+                    output=Z,
+                )
+            else:
+                for j, (idx_h, w_h) in enumerate(zip(self.feature_idx_, self.weights_, strict=True)):
+                    idx = xp.asarray(idx_h)
+                    w = xp.asarray(w_h, dtype=xp.float32)
+                    cols = xp.asarray(matrix[:, idx], dtype=xp.float32)
+                    cols = xp.where(xp.isnan(cols), center[idx], cols)
+                    cols = (cols - center[idx]) / scale[idx]
+                    Z[:, j] = cols @ w
+            augmented = xp.concatenate([xp.asarray(matrix, dtype=out_dtype), Z.astype(out_dtype)], axis=1)
         if is_dataframe:
             assert feature_names is not None
             columns = feature_names + [f"oblique_{j}" for j in range(self.num_projections)]
@@ -437,6 +689,15 @@ class ObliquePool:
             pool.feature_schema_ = [_column_schema_key(name) for name in feature_names]
         pool.center_ = np.asarray(blob["center"], dtype=np.float64)
         pool.scale_ = np.asarray(blob["scale"], dtype=np.float64)
-        pool.feature_idx_ = [np.asarray(p["features"], dtype=np.int32) for p in blob["projections"]]
-        pool.weights_ = [np.asarray(p["weights"], dtype=np.float64) for p in blob["projections"]]
+        feature_idx = [np.asarray(p["features"], dtype=np.int32) for p in blob["projections"]]
+        weights = [np.asarray(p["weights"], dtype=np.float64) for p in blob["projections"]]
+        assert pool.num_features_ is not None
+        (
+            pool._packed_offsets_,
+            pool._packed_indices_,
+            pool._packed_weights_,
+            pool.feature_idx_,
+            pool.weights_,
+            pool._packed_cache_key_,
+        ) = _build_packed_projection_views(feature_idx, weights, pool.num_projections, int(pool.num_features_))
         return pool

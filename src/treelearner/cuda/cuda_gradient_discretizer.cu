@@ -93,7 +93,6 @@ __global__ void ReduceMinMaxKernel(
   }
 }
 
-#if !defined(__HIP_PLATFORM_AMD__)
 // ReduceMinMaxKernel with one warp per chunk of CUDA_GRADIENT_DISCRETIZER_BLOCK_SIZE rows (cuda_plan key
 // minmax_warp). The block version's thread 32 w + l holds row 32 w + l of the chunk (or the +-inf fill past
 // num_data); ShuffleReduce{Min,Max} run every warp's shuffle tree over its 32 rows, then warp 0's tree over the
@@ -189,7 +188,6 @@ __global__ void ReduceMinMaxChunkWarpKernel(
     hess_max_block_buffer[chunk] = hess_max_warp;
   }
 }
-#endif  // !defined(__HIP_PLATFORM_AMD__)
 
 __global__ void ReduceBlockMinMaxKernel(
   const int num_blocks,
@@ -695,7 +693,6 @@ __global__ void DiscretizeGradientsKernel(
 
 // Snapshot the reduced dequantization scales out of the shared reduce scratch,
 // which the next plane's reduction overwrites.
-#if !defined(__HIP_PLATFORM_AMD__)
 // cuda_plan key discretize_root_sums: one 256-thread block (8 warps, 4 rows/thread) per 1024-row chunk.
 // Launches num_chunks blocks so even 285k-580k datasets saturate all 170 SMs, while 256-thread blocks keep
 // 5-6 blocks resident per SM on sm_120 (83-100% occupancy vs 1 block / 66% at 1024 threads) so the tiny
@@ -834,7 +831,6 @@ __global__ void DiscretizeGradientsChunk256Kernel(
     }
   }
 }
-#endif  // !defined(__HIP_PLATFORM_AMD__)
 
 __global__ void SnapshotPlaneScalesKernel(
   const score_t* grad_scale_src,
@@ -886,11 +882,7 @@ void CUDAGradientDiscretizer::DiscretizeGradientsForPlaneImpl(
   int64_t* out_block_sum_grad_hess) {
   // cuda_plan key const_hess_reads: see SetHessiansConstant
   const bool const_hess = hessians_constant_ && FalcataPlan::Get().const_hess_reads && num_data > 0;
-#if !defined(__HIP_PLATFORM_AMD__)
   const bool chunk_warp = FalcataPlan::Get().minmax_warp;
-#else
-  const bool chunk_warp = false;  // the warp-per-chunk kernel is CUDA only
-#endif
   // cuda_plan key grad_minmax_fuse: reuse the per-1024-row block min/max partials already produced by
   // the objective's GetGradients kernel (consumed once per plane so stale pointers can never survive)
   PrecomputedBlockMinMax precomputed;
@@ -924,7 +916,6 @@ void CUDAGradientDiscretizer::DiscretizeGradientsForPlaneImpl(
   const bool pdl = !device_syncs && pdl_reduce;
   if (!use_precomputed_minmax) {
     if (chunk_warp) {
-#if !defined(__HIP_PLATFORM_AMD__)
       // one warp per chunk, eight chunks per 256-thread block
       constexpr int kChunkWarpThreads = 256;
       const int chunk_grid = (num_reduce_blocks_ * WARPSIZE + kChunkWarpThreads - 1) / kChunkWarpThreads;
@@ -943,7 +934,6 @@ void CUDAGradientDiscretizer::DiscretizeGradientsForPlaneImpl(
           hess_min_block_buffer_.RawData(),
           hess_max_block_buffer_.RawData());
       }
-#endif
     } else {
       LaunchLevelChainKernel(pdl_reduce, ReduceMinMaxKernel, dim3(num_reduce_blocks_), dim3(CUDA_GRADIENT_DISCRETIZER_BLOCK_SIZE), 0,
         stream_,
@@ -1133,7 +1123,6 @@ void CUDAGradientDiscretizer::DiscretizeGradientsForPlaneImpl(
     plane_hess_scale_.RawData()
 
   if (fuse_root_sums) {
-#if !defined(__HIP_PLATFORM_AMD__)
     constexpr int kChunk256Threads = 256;
     #define DiscretizeChunk256_ARGS \
       num_data, \
@@ -1181,39 +1170,6 @@ void CUDAGradientDiscretizer::DiscretizeGradientsForPlaneImpl(
       }
     }
     #undef DiscretizeChunk256_ARGS
-#else
-    if (stochastic_rounding_) {
-      if (const_hess) {
-        LaunchLevelChainKernel(pdl, DiscretizeGradientsKernel<true, false, false, true, true>,
-          dim3(num_reduce_blocks_), dim3(CUDA_GRADIENT_DISCRETIZER_BLOCK_SIZE), 0, stream_,
-          DiscretizeGradientsKernel_FUSED_ARGS);
-      } else {
-        LaunchLevelChainKernel(pdl, DiscretizeGradientsKernel<true, false, false, false, true>,
-          dim3(num_reduce_blocks_), dim3(CUDA_GRADIENT_DISCRETIZER_BLOCK_SIZE), 0, stream_,
-          DiscretizeGradientsKernel_FUSED_ARGS);
-      }
-    } else if (robust_scale_) {
-      if (const_hess) {
-        LaunchLevelChainKernel(pdl, DiscretizeGradientsKernel<false, true, false, true, true>,
-          dim3(num_reduce_blocks_), dim3(CUDA_GRADIENT_DISCRETIZER_BLOCK_SIZE), 0, stream_,
-          DiscretizeGradientsKernel_FUSED_ARGS);
-      } else {
-        LaunchLevelChainKernel(pdl, DiscretizeGradientsKernel<false, true, false, false, true>,
-          dim3(num_reduce_blocks_), dim3(CUDA_GRADIENT_DISCRETIZER_BLOCK_SIZE), 0, stream_,
-          DiscretizeGradientsKernel_FUSED_ARGS);
-      }
-    } else {
-      if (const_hess) {
-        LaunchLevelChainKernel(pdl, DiscretizeGradientsKernel<false, false, false, true, true>,
-          dim3(num_reduce_blocks_), dim3(CUDA_GRADIENT_DISCRETIZER_BLOCK_SIZE), 0, stream_,
-          DiscretizeGradientsKernel_FUSED_ARGS);
-      } else {
-        LaunchLevelChainKernel(pdl, DiscretizeGradientsKernel<false, false, false, false, true>,
-          dim3(num_reduce_blocks_), dim3(CUDA_GRADIENT_DISCRETIZER_BLOCK_SIZE), 0, stream_,
-          DiscretizeGradientsKernel_FUSED_ARGS);
-      }
-    }
-#endif
   } else {
     if (stochastic_rounding_) {
       // Stochastic path never uses the robust scale (it is a fixed-point-only mode).

@@ -12,10 +12,10 @@ host flow (device_levels:off) across objectives, leaf budgets, gain and data gat
 chunks; FALCATA_DEBUG=diag reports one `device_tree: selective hand-off at level k (binding|complete)` line per tree,
 so the tests also check where the device handed the tree over.
 
-From 128 leaves (cuda_plan key selective_r3_device, on by default) the device's own selective loop takes a tree at its
+From 16 leaves (cuda_plan key selective_r3_device, on by default) the device's own selective loop takes a tree at its
 first binding level and grows it to its leaf budget: no hand-off to the host, one `selective_r3_device: complete` line
 instead. A tree the levels finish (no valid leaf left) keeps its hand-off line. Those shapes are also trained with
-selective_r3_device:off, where the hand-off is checked as below 128 leaves and the model must be the same.
+selective_r3_device:off, where the hand-off is checked as below 16 leaves and the model must be the same.
 """
 
 import collections
@@ -36,7 +36,7 @@ _REQUIRES_CUDA = pytest.mark.skipif(
 
 _OFF = ",device_tree:off"
 _R3_OFF = ",selective_r3_device:off"
-_R3_LEAVES = 128  # the device's selective loop engages from this many leaves
+_R3_LEAVES = 16  # the device's selective loop engages from this many leaves
 
 
 def _data(objective, rows=8000, cols=12, seed=7):
@@ -123,8 +123,16 @@ def _same(
     assert all(isinstance(h, Handoff) for h in handoffs), handoffs
     if len(device) == 2:
         on_device = [h.level if h.kind == "binding" else h for h in handoffs]
-        default = [h.r1_levels if isinstance(h, DeviceR3) else h for h in lines[plans[0]]]
+        # Concurrent multiclass rounds (iter >= 1, unbagged) run StartTrainAsync's lockstep host tail
+        # (emitting Handoff(kind="binding")) rather than synchronous device R3; serial trees still run DeviceR3.
+        concurrent_mc = params.get("objective") == "multiclass" and "bagging_freq" not in params
+        default = [
+            h.r1_levels if isinstance(h, DeviceR3) else (h.level if concurrent_mc and h.kind == "binding" else h)
+            for h in lines[plans[0]]
+        ]
         assert default == on_device, (lines[plans[0]], handoffs)
+        if any(h.kind == "binding" for h in handoffs):
+            assert any(isinstance(h, DeviceR3) for h in lines[plans[0]]), lines[plans[0]]
     return handoffs
 
 

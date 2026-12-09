@@ -134,8 +134,9 @@ class MultiValBinWrapper {
       }
 
       // Multi-block path: fuse histogram build, L1-tiled SIMD merge, and
-      // optional move into a single OpenMP parallel region. Scale the team size
-      // to actual work so small/medium leaves do not wake idle threads.
+      // optional move into a single OpenMP parallel region. Always launch the
+      // full num_threads_ team so libgomp never tears down and re-creates pool
+      // threads between regions (#752); idle threads skip empty work blocks.
       const int64_t merge_passes =
           (USE_QUANT_GRAD && HIST_BITS == 16 && inner_hist_bits == 8)
               ? static_cast<int64_t>(n_data_block_)
@@ -158,11 +159,9 @@ class MultiValBinWrapper {
       const bool need_move =
           is_use_subcol_ || (USE_QUANT_GRAD && HIST_BITS == 16 && inner_hist_bits == 8);
       const int move_cnt = static_cast<int>(hist_move_src_.size());
-      const int active_threads =
-          std::min(num_threads_, std::max(1, std::max(n_data_block_, n_bin_block)));
 
       OMP_INIT_EX();
-      #pragma omp parallel num_threads(active_threads)
+      #pragma omp parallel num_threads(num_threads_)
       {
         #pragma omp for schedule(static, 1)
         for (int block_id = 0; block_id < n_data_block_; ++block_id) {

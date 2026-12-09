@@ -103,6 +103,8 @@ def test_device_tree_root_tail_matches_host_cuda(graph, variant):
     # after cache hits); each is a genuine stump: the host flows' classic root search finds no split either (the
     # models above are equal)
     assert all(e[3] == "0" for e in events)
+    # the lines come in model (tree) order, also where the classes of a round are grown concurrently
+    assert [int(e[2]) + 1 for e in events] == data["device"], result.stderr
     roots = [i for i, e in enumerate(events) if int(e[2]) == 0]
     assert roots, "fixture no longer reaches a level root without a valid split"
     assert roots[-1] > 0

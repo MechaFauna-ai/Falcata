@@ -7,7 +7,7 @@
  * equations (XtHX, Xtg) are accumulated per backend -- an OMP loop on CPU, a
  * CUDA kernel on GPU -- but the ridge-regularized solve, coefficient pruning,
  * and storage onto the Tree are identical, so they live here once and are
- * shared by LinearTreeLearner (CPU/OpenCL) and the CUDA tree learner.
+ * shared by LinearTreeLearner (CPU) and the CUDA tree learner.
  */
 #ifndef FALCATA_TREELEARNER_LINEAR_LEAF_SOLVER_H_
 #define FALCATA_TREELEARNER_LINEAR_LEAF_SOLVER_H_

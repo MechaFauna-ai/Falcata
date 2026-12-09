@@ -2,7 +2,6 @@ cmake_minimum_required(VERSION 3.28)
 
 option(USE_MPI "Enable MPI-based distributed learning" OFF)
 option(USE_OPENMP "Enable OpenMP" ON)
-option(USE_GPU "Enable GPU-accelerated training" OFF)
 option(USE_SWIG "Enable SWIG to generate Java API" OFF)
 option(USE_TIMETAG "Set to ON to output time costs" OFF)
 option(USE_CUDA "Enable CUDA-accelerated training " OFF)
@@ -18,7 +17,6 @@ if(WIN32)
 else()
     option(USE_NCCL "Enable NCCL for multi-GPU CUDA training (requires USE_CUDA)" ON)
 endif()
-option(USE_ROCM "Enable ROCm-accelerated training " OFF)
 option(USE_DEBUG "Set to ON for Debug mode" OFF)
 option(USE_SANITIZER "Use sanitizer flags" OFF)
 # Applies to GNU/Clang and nvcc. Never applied to the R-package build: CRAN
@@ -39,7 +37,6 @@ option(BUILD_STATIC_LIB "Build static library" OFF)
 option(INSTALL_HEADERS "Install headers to CMAKE_INSTALL_PREFIX (e.g. '/usr/local/include')" ON)
 option(__BUILD_FOR_PYTHON "Set to ON if building lib_falcata for use with the Python-package" OFF)
 option(__BUILD_FOR_R "Set to ON if building lib_falcata for use with the R-package" OFF)
-option(__INTEGRATE_OPENCL "Set to ON if building Falcata with the OpenCL ICD Loader and its dependencies included" OFF)
 # The Python- and R-package builds configure a fresh temporary directory each time,
 # so a cache would never be hit there.
 if(__BUILD_FOR_PYTHON OR __BUILD_FOR_R)
@@ -90,8 +87,7 @@ if(USE_CCACHE AND NOT MSVC)
       # hash without -g; a per-build-directory namespace keeps cached CUDA objects
       # byte-identical. C and C++ objects do not embed the build directory (and ccache
       # hashes cwd automatically under -g), so passing base_dir lets them share cache
-      # entries across build directories even when referencing generated build headers
-      # (e.g. nanoarrow_config.h).
+      # entries across build directories even when referencing generated build headers.
       foreach(lang C CXX CUDA)
         # CUDA is enabled after this point, so CMake has not yet applied its environment launcher.
         if(NOT DEFINED CMAKE_${lang}_COMPILER_LAUNCHER AND NOT DEFINED ENV{CMAKE_${lang}_COMPILER_LAUNCHER})
@@ -114,12 +110,6 @@ if(USE_SANITIZER)
   endif()
   include(cmake/Sanitizer.cmake)
   enable_sanitizers("${ENABLED_SANITIZERS}")
-endif()
-
-if(__INTEGRATE_OPENCL)
-  set(__INTEGRATE_OPENCL ON CACHE BOOL "" FORCE)
-  set(USE_GPU OFF CACHE BOOL "" FORCE)
-  message(STATUS "Building library with integrated OpenCL components")
 endif()
 
 if(__BUILD_FOR_PYTHON OR __BUILD_FOR_R OR USE_SWIG)
@@ -177,22 +167,9 @@ if(USE_SWIG)
 endif()
 
 if(BUILD_CPP_TEST AND MSVC)
-  # Use /MT flag to statically link the C runtime. Must be set before
-  # add_subdirectory(nanoarrow) so the bundled library uses the same runtime
-  # as the test executable; otherwise linking fails with unresolved __imp_*
-  # symbols (e.g. __imp_realloc).
+  # Use /MT flag to statically link the C runtime so all targets share the
+  # same runtime as the test executable.
   set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
-endif()
-
-# nanoarrow is only needed by the Arrow-based C API entry points, which are
-# disabled for the R package (the R API never calls them). Skipping the
-# subdirectory keeps the package tarball free of nanoarrow sources, which
-# would otherwise trigger CRAN warnings about diagnostic-suppressing pragmas.
-if(NOT __BUILD_FOR_R)
-  add_subdirectory("${PROJECT_SOURCE_DIR}/external_libs/nanoarrow" EXCLUDE_FROM_ALL)
-  if(NOT BUILD_STATIC_LIB)
-    set_target_properties(nanoarrow_static PROPERTIES POSITION_INDEPENDENT_CODE ON)
-  endif()
 endif()
 
 if(__BUILD_FOR_R)
@@ -258,11 +235,6 @@ if(USE_CUDA)
     set(USE_OPENMP ON CACHE BOOL "CUDA requires OpenMP" FORCE)
 endif()
 
-if(USE_ROCM)
-    enable_language(HIP)
-    set(USE_OPENMP ON CACHE BOOL "ROCm requires OpenMP" FORCE)
-endif()
-
 if(USE_OPENMP)
     if(APPLE)
         find_package(OpenMP)
@@ -285,33 +257,6 @@ if(USE_OPENMP)
         find_package(OpenMP REQUIRED)
     endif()
     set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} ${OpenMP_CXX_FLAGS}")
-endif()
-
-if(USE_GPU)
-    set(BOOST_COMPUTE_HEADER_DIR ${PROJECT_SOURCE_DIR}/external_libs/compute/include)
-    include_directories(${BOOST_COMPUTE_HEADER_DIR})
-    find_package(OpenCL REQUIRED)
-    include_directories(${OpenCL_INCLUDE_DIRS})
-    message(STATUS "OpenCL include directory: " ${OpenCL_INCLUDE_DIRS})
-    if(WIN32)
-        set(Boost_USE_STATIC_LIBS ON)
-    endif()
-    find_package(Boost 1.56.0 COMPONENTS filesystem system REQUIRED)
-    if(WIN32)
-        # disable autolinking in boost
-        add_definitions(-DBOOST_ALL_NO_LIB)
-    endif()
-    include_directories(${Boost_INCLUDE_DIRS})
-    add_definitions(-DUSE_GPU)
-endif()
-
-if(__INTEGRATE_OPENCL)
-    if(APPLE)
-        message(FATAL_ERROR "Integrated OpenCL build is not available on macOS")
-    else()
-        include(cmake/IntegratedOpenCL.cmake)
-        add_definitions(-DUSE_GPU)
-    endif()
 endif()
 
 if(USE_CUDA)
@@ -593,37 +538,6 @@ if(USE_CUDA)
     endif()
 endif()
 
-if(USE_ROCM)
-    find_package(HIP)
-    include_directories(${HIP_INCLUDE_DIRS})
-    set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -D__HIP_PLATFORM_AMD__")
-    set(CMAKE_HIP_FLAGS "${CMAKE_HIP_FLAGS} ${OpenMP_CXX_FLAGS} -fPIC -Wall")
-
-    # avoid warning: unused variable 'mask' due to __shfl_down_sync work-around
-    set(DISABLED_WARNINGS "${DISABLED_WARNINGS} -Wno-unused-variable")
-    # avoid warning: 'hipHostAlloc' is deprecated: use hipHostMalloc instead
-    set(DISABLED_WARNINGS "${DISABLED_WARNINGS} -Wno-deprecated-declarations")
-    # avoid many warnings about missing overrides
-    set(DISABLED_WARNINGS "${DISABLED_WARNINGS} -Wno-inconsistent-missing-override")
-    # avoid warning: shift count >= width of type in feature_histogram.hpp
-    set(DISABLED_WARNINGS "${DISABLED_WARNINGS} -Wno-shift-count-overflow")
-
-    set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} ${DISABLED_WARNINGS}")
-    set(CMAKE_HIP_FLAGS "${CMAKE_HIP_FLAGS} ${DISABLED_WARNINGS}")
-
-    if(USE_DEBUG)
-      set(CMAKE_HIP_FLAGS "${CMAKE_HIP_FLAGS} -g -O0")
-    else()
-      set(CMAKE_HIP_FLAGS "${CMAKE_HIP_FLAGS} -O3")
-    endif()
-    message(STATUS "CMAKE_HIP_FLAGS: ${CMAKE_HIP_FLAGS}")
-
-    # Building for ROCm almost always means USE_CUDA.
-    # Exceptions to this will be guarded by USE_ROCM.
-    add_definitions(-DUSE_CUDA)
-    add_definitions(-DUSE_ROCM)
-endif()
-
 include(CheckCXXSourceCompiles)
 check_cxx_source_compiles("
 #include <xmmintrin.h>
@@ -827,38 +741,44 @@ if(NOT ZLIB_FOUND)
   add_library(ZLIB::ZLIB ALIAS zlibstatic)
 endif()
 
+# Order the heaviest CPU TUs first so Ninja launches them at t=0 instead of
+# stranding them at the tail of parallel builds.
 set(
     FLC_SOURCES
+      src/io/dataset.cpp
+      src/metric/metric.cpp
+      src/treelearner/feature_histogram_numerical.cpp
+      src/io/tree.cpp
+      src/objective/objective_function.cpp
+      src/io/dataset_loader.cpp
+      src/boosting/gbdt_prediction.cpp
+      src/io/multi_val_sparse_bin.cpp
+      src/treelearner/feature_histogram.cpp
       src/boosting/boosting.cpp
       src/boosting/gbdt_model_binary.cpp
+      src/boosting/gbdt_model_import.cpp
       src/boosting/gbdt_model_text.cpp
-      src/boosting/gbdt_prediction.cpp
       src/boosting/gbdt.cpp
       src/boosting/prediction_early_stop.cpp
       src/boosting/sample_strategy.cpp
       src/io/bin.cpp
       src/io/config_auto.cpp
       src/io/config.cpp
-      src/io/dataset_loader.cpp
-      src/io/dataset.cpp
+      src/io/dense_bin.cpp
       src/io/file_io.cpp
       src/io/json11.cpp
       src/io/metadata.cpp
+      src/io/multi_val_dense_bin.cpp
       src/io/parser.cpp
+      src/io/sparse_bin.cpp
       src/io/train_share_states.cpp
-      src/io/tree.cpp
       src/metric/dcg_calculator.cpp
-      src/metric/metric.cpp
       src/network/linker_topo.cpp
       src/network/linkers_mpi.cpp
       src/network/linkers_socket.cpp
       src/network/network.cpp
-      src/objective/objective_function.cpp
       src/treelearner/data_parallel_tree_learner.cpp
-      src/treelearner/feature_histogram.cpp
-      src/treelearner/feature_histogram_numerical.cpp
       src/treelearner/feature_parallel_tree_learner.cpp
-      src/treelearner/gpu_tree_learner.cpp
       src/treelearner/gradient_discretizer.cpp
       src/treelearner/linear_leaf_solver.cpp
       src/treelearner/linear_tree_learner.cpp
@@ -876,7 +796,15 @@ set(
       src/boosting/cuda/cuda_score_updater.cu
       src/boosting/cuda/cuda_predictor.cpp
       src/boosting/cuda/cuda_predictor.cu
-      src/boosting/cuda/cuda_predictor_raw.cu
+      src/boosting/cuda/cuda_predictor_leaf.cu
+      src/boosting/cuda/cuda_predictor_contrib_float.cu
+      src/boosting/cuda/cuda_predictor_contrib_double.cu
+      src/boosting/cuda/cuda_predictor_raw_float.cu
+      src/boosting/cuda/cuda_predictor_raw_double.cu
+      src/boosting/cuda/cuda_predictor_vector_float.cu
+      src/boosting/cuda/cuda_predictor_vector_float_cat.cu
+      src/boosting/cuda/cuda_predictor_vector_double.cu
+      src/boosting/cuda/cuda_predictor_vector_double_cat.cu
       src/boosting/cuda/cuda_predictor_pairwise_float.cu
       src/boosting/cuda/cuda_predictor_pairwise_float_cat.cu
       src/boosting/cuda/cuda_predictor_pairwise_double.cu
@@ -895,6 +823,9 @@ set(
       src/objective/cuda/cuda_regression_objective.cpp
       src/objective/cuda/cuda_binary_objective.cu
       src/objective/cuda/cuda_multiclass_objective.cu
+      src/objective/cuda/cuda_multiclass_objective_registers.cu
+      src/objective/cuda/cuda_multiclass_objective_lean_unweighted.cu
+      src/objective/cuda/cuda_multiclass_objective_lean_weighted.cu
       src/objective/cuda/cuda_rank_objective.cu
       src/objective/cuda/cuda_regression_objective.cu
       src/treelearner/cuda/cuda_best_split_finder.cpp
@@ -904,16 +835,17 @@ set(
       src/treelearner/cuda/cuda_histogram_constructor.cpp
       src/treelearner/cuda/cuda_leaf_splits.cpp
       src/treelearner/cuda/cuda_single_gpu_tree_learner.cpp
+      src/treelearner/cuda/cuda_best_split_finder_vector.cu
       src/treelearner/cuda/cuda_best_split_finder_warp_fp64.cu
-      src/treelearner/cuda/cuda_best_split_finder_leaf_no_rand_no_l1_no_smoothing.cu
-      src/treelearner/cuda/cuda_best_split_finder_leaf_no_rand_no_l1_smoothing.cu
-      src/treelearner/cuda/cuda_best_split_finder_leaf_no_rand_l1_no_smoothing.cu
-      src/treelearner/cuda/cuda_best_split_finder_leaf_no_rand_l1_smoothing.cu
-      src/treelearner/cuda/cuda_best_split_finder_leaf_rand_no_l1_no_smoothing.cu
-      src/treelearner/cuda/cuda_best_split_finder_leaf_rand_no_l1_smoothing.cu
-      src/treelearner/cuda/cuda_best_split_finder_leaf_rand_l1_no_smoothing.cu
-      src/treelearner/cuda/cuda_best_split_finder_leaf_rand_l1_smoothing.cu
-      src/treelearner/cuda/cuda_best_split_finder_level_l1_smoothing.cu
+      src/treelearner/cuda/cuda_best_split_finder_leaf_fast_nonquant_fp64.cu
+      src/treelearner/cuda/cuda_best_split_finder_leaf_special_nonquant_fp64.cu
+      src/treelearner/cuda/cuda_best_split_finder_leaf_fast_nonquant_fp32.cu
+      src/treelearner/cuda/cuda_best_split_finder_leaf_special_nonquant_fp32.cu
+      src/treelearner/cuda/cuda_best_split_finder_leaf_fast_discretized.cu
+      src/treelearner/cuda/cuda_best_split_finder_leaf_special_discretized.cu
+      src/treelearner/cuda/cuda_best_split_finder_level_fast.cu
+      src/treelearner/cuda/cuda_best_split_finder_level_reg.cu
+      src/treelearner/cuda/cuda_best_split_finder_level_nonquant.cu
       src/treelearner/cuda/cuda_data_partition.cu
       src/treelearner/cuda/cuda_gradient_discretizer.cu
       src/treelearner/cuda/cuda_histogram_constructor.cu
@@ -926,7 +858,6 @@ set(
       src/treelearner/cuda/cuda_histogram_constructor_bin32.cu
       src/treelearner/cuda/cuda_best_split_finder.cu
       src/treelearner/cuda/cuda_best_split_finder_warp_fp32.cu
-      src/treelearner/cuda/cuda_best_split_finder_vector.cu
       src/treelearner/cuda/cuda_device_levels.cu
       src/treelearner/cuda/cuda_selective_r3.cu
       src/treelearner/cuda/cuda_leaf_splits.cu
@@ -949,11 +880,11 @@ if(USE_NCCL)
   list(APPEND FLC_CUDA_SOURCES src/boosting/cuda/nccl_gbdt.cpp src/cuda/nccl_shim.cpp)
 endif()
 
-if(USE_CUDA OR USE_ROCM)
-  # Schedule the longest CUDA/HIP device TUs before CXX sources so Ninja starts
+if(USE_CUDA)
+  # Schedule the longest CUDA device TUs before CXX sources so Ninja starts
   # them at t=0 alongside cmake_pch.hxx.gch instead of stranding them behind the
-  # PCH-unblocked .cpp wave, while keeping lighter CUDA/HIP sources after
-  # FLC_SOURCES so long CPU TUs (bin.cpp, feature_histogram.cpp) also start early.
+  # PCH-unblocked .cpp wave, followed by mid-heavy CUDA TUs and heavy CPU TUs,
+  # while keeping lighter CUDA sources at the tail to backfill idle workers.
   string(
     CONCAT _flc_cuda_heavy_re
     "^src/("
@@ -962,42 +893,42 @@ if(USE_CUDA OR USE_ROCM)
     "|treelearner/cuda/(cuda_best_split_finder|cuda_histogram_constructor|cuda_data_partition)"
     ").*\\.cu$"
   )
+  string(
+    CONCAT _flc_cuda_mid_re
+    "^src/("
+    "(treelearner/cuda/(cuda_selective_r3|cuda_device_levels|cuda_single_gpu_tree_learner"
+    "|cuda_gradient_discretizer|cuda_linear_gram_ozaki2)"
+    "|objective/cuda/cuda_regression_objective"
+    "|io/cuda/(cuda_tree|cuda_dense_binner)"
+    "|cuda/cuda_algorithms)\\.cu"
+    "|treelearner/cuda/cuda_single_gpu_tree_learner\\.cpp"
+    ")$"
+  )
   set(_flc_cuda_heavy_cu "")
+  set(_flc_cuda_mid_cu "")
   set(_flc_cuda_rest "")
   foreach(_src IN LISTS FLC_CUDA_SOURCES)
     if(_src MATCHES "${_flc_cuda_heavy_re}")
       list(APPEND _flc_cuda_heavy_cu "${_src}")
+    elseif(_src MATCHES "${_flc_cuda_mid_re}")
+      list(APPEND _flc_cuda_mid_cu "${_src}")
     else()
       list(APPEND _flc_cuda_rest "${_src}")
     endif()
   endforeach()
-  list(PREPEND FLC_SOURCES ${_flc_cuda_heavy_cu})
+  list(PREPEND FLC_SOURCES ${_flc_cuda_heavy_cu} ${_flc_cuda_mid_cu})
   list(APPEND FLC_SOURCES ${_flc_cuda_rest})
 endif()
 
-if(USE_ROCM)
-  set(CU_FILES "")
-  foreach(file IN LISTS FLC_CUDA_SOURCES)
-      string(REGEX MATCH "\\.cu$" is_cu_file "${file}")
-      if(is_cu_file)
-          list(APPEND CU_FILES "${file}")
-      endif()
-  endforeach()
-  set_source_files_properties(${CU_FILES} PROPERTIES LANGUAGE HIP)
-endif()
-
-add_library(falcata_objs OBJECT ${FLC_SOURCES})
-if(NOT __BUILD_FOR_R)
-  target_link_libraries(falcata_objs PRIVATE nanoarrow_static)
-  target_link_libraries(falcata_objs PUBLIC ZLIB::ZLIB)
-endif()
-
-if(BUILD_CLI)
-    add_executable(falcata src/main.cpp src/application/application.cpp)
-    target_link_libraries(falcata PRIVATE falcata_objs)
-endif()
-
-set(API_SOURCES "src/c_api.cpp")
+# Declare falcata_capi_objs before falcata_objs so Ninja schedules the heavy
+# C API TUs at t=0 instead of starting them after the falcata_objs wave.
+set(
+  API_SOURCES
+    src/c_api_dataset.cpp
+    src/c_api_predict.cpp
+    src/c_api_oblique.cpp
+    src/c_api.cpp
+)
 # Only build the R part of the library if building for
 # use with the R-package
 if(__BUILD_FOR_R)
@@ -1005,8 +936,15 @@ if(__BUILD_FOR_R)
 endif()
 
 add_library(falcata_capi_objs OBJECT ${API_SOURCES})
+
+add_library(falcata_objs OBJECT ${FLC_SOURCES})
 if(NOT __BUILD_FOR_R)
-  target_link_libraries(falcata_capi_objs PRIVATE nanoarrow_static)
+  target_link_libraries(falcata_objs PUBLIC ZLIB::ZLIB)
+endif()
+
+if(BUILD_CLI)
+    add_executable(falcata src/main.cpp src/application/application.cpp)
+    target_link_libraries(falcata PRIVATE falcata_objs)
 endif()
 
 if(BUILD_STATIC_LIB)
@@ -1111,10 +1049,6 @@ if(USE_OPENMP)
   endif()
 endif()
 
-if(USE_GPU)
-  target_link_libraries(falcata_objs PUBLIC ${OpenCL_LIBRARY} ${Boost_LIBRARIES})
-endif()
-
 if(USE_CUDA)
   # The CUDA driver library (libcuda.so.1) is deliberately NOT linked: it
   # ships with the NVIDIA driver rather than the toolkit, so a wheel linked to
@@ -1123,20 +1057,6 @@ if(USE_CUDA)
   # src/cuda/nccl_shim.cpp), which is why the build needs neither a driver nor
   # the toolkit's link-time stub.
   target_link_libraries(falcata_objs PUBLIC ${CMAKE_DL_LIBS})
-endif()
-
-if(USE_ROCM)
-  find_package(rccl)
-  target_link_libraries(falcata_objs PUBLIC ${RCCL_LIBRARY})
-endif()
-
-if(__INTEGRATE_OPENCL)
-  # targets OpenCL and Boost are added in IntegratedOpenCL.cmake
-  add_dependencies(falcata_objs OpenCL Boost)
-  # variables INTEGRATED_OPENCL_* are set in IntegratedOpenCL.cmake
-  target_include_directories(falcata_objs PRIVATE ${INTEGRATED_OPENCL_INCLUDES})
-  target_compile_definitions(falcata_objs PRIVATE ${INTEGRATED_OPENCL_DEFINITIONS})
-  target_link_libraries(falcata_objs PUBLIC ${INTEGRATED_OPENCL_LIBRARIES} ${CMAKE_DL_LIBS})
 endif()
 
 if(USE_CUDA)
@@ -1175,10 +1095,6 @@ if(USE_CUDA)
         CUDA_ARCHITECTURES "${CUDA_ARCHS}"
     )
   endif()
-endif()
-
-if(USE_ROCM)
-  target_link_libraries(falcata_objs PUBLIC hip::host)
 endif()
 
 if(WIN32)
@@ -1267,11 +1183,6 @@ if(USE_PCH_LIB)
     <Falcata/bin.h>
   )
 endif()
-# bin.cpp dominates the parallel CPU critical path (~19s of template instantiation);
-# skipping PCH lets it start at t=0 in parallel with cmake_pch.hxx.gch.
-if(USE_PCH_LIB AND USE_PCH AND NOT __BUILD_FOR_R)
-  set_source_files_properties(src/io/bin.cpp PROPERTIES SKIP_PRECOMPILE_HEADERS ON)
-endif()
 
 #-- Google C++ tests
 if(BUILD_CPP_TEST)
@@ -1309,8 +1220,10 @@ if(BUILD_CPP_TEST)
       tests/cpp_tests/test_c_api_error.cpp
       tests/cpp_tests/test_chunked_array.cpp
       tests/cpp_tests/test_cli_custom_objective.cpp
+      tests/cpp_tests/test_cli_rf_multiclass_continuation.cpp
       tests/cpp_tests/test_cli_refit_feature_count.cpp
       tests/cpp_tests/test_cli_valid_header_order.cpp
+      tests/cpp_tests/test_column_arrays.cpp
       tests/cpp_tests/test_colwise_iterators.cpp
       tests/cpp_tests/test_common.cpp
       tests/cpp_tests/test_csc_row_iterator.cpp
@@ -1347,6 +1260,7 @@ if(BUILD_CPP_TEST)
       tests/cpp_tests/test_log.cpp
       tests/cpp_tests/test_main.cpp
       tests/cpp_tests/test_metric_score_transfer_scope.cpp
+      tests/cpp_tests/test_model_importers.cpp
       tests/cpp_tests/test_multi_val_sparse_bin.cpp
       tests/cpp_tests/test_multi_val_sparse_bin_index.cpp
       tests/cpp_tests/test_multiclass_early_stop.cpp
@@ -1354,10 +1268,11 @@ if(BUILD_CPP_TEST)
       tests/cpp_tests/test_nccl_row_split.cpp
       tests/cpp_tests/test_ndcg_reinitialization.cpp
       tests/cpp_tests/test_nonquant_hist_cost.cpp
-      tests/cpp_tests/test_opencl_host_buffers.cpp
+      tests/cpp_tests/test_oblique_transform.cpp
       tests/cpp_tests/test_partition_leaf_predictions.cpp
       tests/cpp_tests/test_predict_batch_leaf_index.cpp
       tests/cpp_tests/test_predict_colmajor_arrow_batch.cpp
+      tests/cpp_tests/test_predict_mat_fast.cpp
       tests/cpp_tests/test_predictor_threads.cpp
       tests/cpp_tests/test_quantized_index.cpp
       tests/cpp_tests/test_random.cpp
@@ -1371,6 +1286,8 @@ if(BUILD_CPP_TEST)
       tests/cpp_tests/test_tcp_socket.cpp
       tests/cpp_tests/test_text_reader.cpp
       tests/cpp_tests/test_threshold_dictionary_bounds.cpp
+      tests/cpp_tests/test_trees_to_dataframe.cpp
+      tests/cpp_tests/test_update_many_iters.cpp
       tests/cpp_tests/test_xentropy_lambda.cpp
       tests/cpp_tests/testutils.cpp
     )
@@ -1379,7 +1296,7 @@ if(BUILD_CPP_TEST)
   endif()
   # the CLI Application (src/main.cpp only adds main()), for tests of CLI tasks
   add_executable(testfalcata ${CPP_TEST_SOURCES} src/application/application.cpp)
-  target_link_libraries(testfalcata PRIVATE falcata_objs falcata_capi_objs nanoarrow_static GTest::GTest)
+  target_link_libraries(testfalcata PRIVATE falcata_objs falcata_capi_objs GTest::GTest)
   falcata_enable_cxx_pch(
     testfalcata
     <algorithm>
@@ -1427,6 +1344,7 @@ if(BUILD_CPP_TEST)
         tests/cpp_tests/test_cuda_rank_xendcg_parity.cu
         tests/cpp_tests/test_cuda_binary_init_score.cpp
         tests/cpp_tests/test_cuda_row_data_partitions.cpp
+        tests/cpp_tests/test_cuda_compact_fill_from_cols.cpp
         tests/cpp_tests/test_cuda_interleave_grad_hess.cpp
         tests/cpp_tests/test_cuda_split_packed_read8_cost.cpp
         tests/cpp_tests/test_cuda_bagging_parity.cpp

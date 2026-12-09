@@ -11,7 +11,6 @@
 #ifdef USE_CUDA
 
 #include <Falcata/bin.h>
-#include <Falcata/cuda/cuda_rocm_interop.h>
 #include <Falcata/dataset.h>
 #include <Falcata/falcata_plan.h>
 
@@ -132,11 +131,7 @@ class CUDABestSplitFinder {
   /*! \brief whether LaunchFindBestSplitsDiscretizedForLevelKernel runs the warp-per-task kernel (required for
    *  cuda_plan key final_level_sub_in_find, which computes parent - smaller on the fly inside WarpFindBest) */
   bool WarpFindDiscretizedActive() const {
-#if defined(__HIP_PLATFORM_AMD__)
-    return false;
-#else
     return warp_find_eligible_ && (!FalcataFP32GainEnabled() || FalcataPlan::Get().warp_find_fp32);
-#endif
   }
 
   /*! \brief cuda_plan key final_level_sub_in_find: whether the learner may skip the final searched level's histogram
@@ -846,17 +841,8 @@ class CUDABestSplitFinder {
 
   void LaunchAssignVecPayloadKernel(CUDASplitInfo* cuda_split_infos, double* payload_slab, size_t len);
 
-  template <bool USE_RAND>
-  void LaunchFindBestSplitsForLeafKernelInner0(LaunchFindBestSplitsForLeafKernel_PARAMS);
-
-  template <bool USE_RAND, bool USE_L1>
-  void LaunchFindBestSplitsForLeafKernelInner1(LaunchFindBestSplitsForLeafKernel_PARAMS);
-
-  template <bool USE_RAND, bool USE_L1, bool USE_SMOOTHING>
-  void LaunchFindBestSplitsForLeafKernelInner2(LaunchFindBestSplitsForLeafKernel_PARAMS);
-
-  template <bool USE_RAND, bool USE_L1, bool USE_SMOOTHING, typename GAIN_T>
-  void LaunchFindBestSplitsForLeafKernelInner3(LaunchFindBestSplitsForLeafKernel_PARAMS);
+  template <bool USE_SPECIAL, typename GAIN_T>
+  void LaunchFindBestSplitsForLeafKernelInner(LaunchFindBestSplitsForLeafKernel_PARAMS);
 
   #undef LaunchFindBestSplitsForLeafKernel_PARAMS
 
@@ -876,25 +862,21 @@ class CUDABestSplitFinder {
 
   void LaunchFindBestSplitsDiscretizedForLeafKernel(LaunchFindBestSplitsDiscretizedForLeafKernel_PARAMS);
 
-  template <bool USE_RAND>
-  void LaunchFindBestSplitsDiscretizedForLeafKernelInner0(LaunchFindBestSplitsDiscretizedForLeafKernel_PARAMS);
+  template <bool USE_SPECIAL>
+  void LaunchFindBestSplitsDiscretizedForLeafKernelInner(LaunchFindBestSplitsDiscretizedForLeafKernel_PARAMS);
 
-  template <bool USE_RAND, bool USE_L1>
-  void LaunchFindBestSplitsDiscretizedForLeafKernelInner1(LaunchFindBestSplitsDiscretizedForLeafKernel_PARAMS);
-
-  template <bool USE_RAND, bool USE_L1, bool USE_SMOOTHING>
+  template <bool USE_SPECIAL, typename GAIN_T>
   void LaunchFindBestSplitsDiscretizedForLeafKernelInner2(LaunchFindBestSplitsDiscretizedForLeafKernel_PARAMS);
 
-  // the level finder's launch for one L1 / path-smoothing combination (cuda_best_split_finder_level.cuh; the default
-  // combination is compiled in cuda_best_split_finder.cu, the others in cuda_best_split_finder_level_l1_smoothing.cu)
-  template <bool USE_L1, bool USE_SMOOTHING>
+  // the level finder's launch: default fast path (USE_REG=false) in cuda_best_split_finder_level_fast.cu,
+  // L1 / path-smoothing regularized path (USE_REG=true) in cuda_best_split_finder_level_reg.cu
+  template <bool USE_REG>
   void LaunchFindBestSplitsDiscretizedForLevelKernelInner(dim3 grid_dim, const int* task_indices,
                                                           const int* node_tasks,
                                                           const CUDAHybridPairDescriptor* pair_descs,
                                                           const score_t* grad_scale, const score_t* hess_scale,
                                                           bool block_only_list);
 
-#if !defined(__HIP_PLATFORM_AMD__)
   // Warp-level quantized split finder helpers (cuda_best_split_finder_warp.cuh; double instantiated in
   // cuda_best_split_finder_warp_fp64.cu, float instantiated in cuda_best_split_finder_warp_fp32.cu).
   template <typename GAIN_T>
@@ -914,10 +896,6 @@ class CUDABestSplitFinder {
     const score_t* hess_scale,
     bool subtract_on_fly,
     bool indirect);
-#endif  // !defined(__HIP_PLATFORM_AMD__)
-
-  template <bool USE_RAND, bool USE_L1, bool USE_SMOOTHING, typename GAIN_T>
-  void LaunchFindBestSplitsDiscretizedForLeafKernelInner3(LaunchFindBestSplitsDiscretizedForLeafKernel_PARAMS);
 
   #undef LaunchFindBestSplitsDiscretizedForLeafKernel_PARAMS
 

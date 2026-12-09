@@ -360,7 +360,7 @@ TEST(Stream, PushSparseRowsWithMetadata) {
   EXPECT_EQ(0, result) << "FLC_DatasetFree result code: " << result;
 }
 
-// Internal helper of the CSC row iterators, defined in src/c_api.cpp.
+// Internal helper of the CSC row iterators, defined in src/c_api_dataset.cpp.
 std::function<std::pair<int, double>(int idx)> IterateFunctionFromCSC(const void* col_ptr, int col_ptr_type,
                                                                      const int32_t* indices, const void* data,
                                                                      int data_type, int64_t ncol_ptr, int64_t nelem,
