@@ -343,6 +343,24 @@ void GBDT::TreesToDataFrame(int start_iteration,
   }
 }
 
+void GBDT::GetSplitThresholds(int start_iteration,
+                              int num_iteration,
+                              int feature_idx,
+                              std::vector<double>* out) const {
+  CHECK_NOTNULL(out);
+  out->clear();
+  if (feature_idx < 0 || feature_idx > max_feature_idx_) {
+    return;
+  }
+  const auto model_range = ClampModelIterationRange(
+      models_.size(), num_tree_per_iteration_, start_iteration, num_iteration);
+  const int start_model = model_range.first;
+  const int end_model = model_range.second;
+  for (int i = start_model; i < end_model; ++i) {
+    models_[i]->CollectSplitThresholds(feature_idx, out);
+  }
+}
+
 std::string GBDT::ModelToIfElse(int num_iteration) const {
   if (leaf_value_dim_ > 1) {
     Log::Fatal(

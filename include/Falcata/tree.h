@@ -390,6 +390,9 @@ class Tree {
                                     int64_t cat_threshold_byte_offset,
                                     const TreeDataFrameBuffers& bufs) const;
 
+  /*! \brief Append numerical split thresholds for ``feature_idx`` into ``out``; fatal on categorical split. */
+  void CollectSplitThresholds(int feature_idx, std::vector<double>* out) const;
+
   /*! \brief Serialize linear model of tree node to json*/
   std::string LinearModelToJSON(int index) const;
 

@@ -7666,6 +7666,31 @@ class Booster:
         else:
             return result
 
+    def _get_split_thresholds(self, feature_idx: int, num_iteration: int) -> np.ndarray:
+        """Collect all numeric split thresholds for ``feature_idx`` via the C++ scan API."""
+        out_len = ctypes.c_int64(0)
+        out_buf = ctypes.c_void_p()
+        _safe_call(
+            _LIB.FLC_BoosterGetSplitThresholdsOwned(
+                self._handle,
+                ctypes.c_int(0),
+                ctypes.c_int(num_iteration),
+                ctypes.c_int(feature_idx),
+                ctypes.byref(out_len),
+                ctypes.byref(out_buf),
+            )
+        )
+        try:
+            n = out_len.value
+            if n == 0:
+                return np.empty(0, dtype=np.float64)
+            result = np.empty(n, dtype=np.float64)
+            ctypes.memmove(result.ctypes.data, out_buf, n * ctypes.sizeof(ctypes.c_double))
+            return result
+        finally:
+            if out_buf.value is not None:
+                _LIB.FLC_FreeOwnedDoubleBuffer(out_buf)
+
     def get_split_value_histogram(
         self,
         feature: Union[int, str],
@@ -7704,27 +7729,29 @@ class Booster:
         result_array_like : numpy array or pandas DataFrame (if pandas is installed)
             If ``xgboost_style=True``, the histogram of used splitting values for the specified feature.
         """
+        num_iteration = self.best_iteration
+        feature_indices: List[int]
+        if isinstance(feature, str):
+            feature_indices = [idx for idx, name in enumerate(self.feature_name()) if name == feature]
+        elif isinstance(feature, (int, np.integer, np.bool_)):
+            idx = int(feature)
+            feature_indices = [idx] if 0 <= idx <= 0x7FFFFFFF else []
+        elif isinstance(feature, (float, np.floating)):
+            if np.isfinite(feature) and float(feature).is_integer():
+                idx = int(feature)
+                feature_indices = [idx] if 0 <= idx <= 0x7FFFFFFF else []
+            else:
+                feature_indices = []
+        else:
+            feature_indices = []
 
-        def add(root: Dict[str, Any]) -> None:
-            """Recursively add thresholds."""
-            if "split_index" in root:  # non-leaf
-                if feature_names is not None and isinstance(feature, str):
-                    split_feature = feature_names[root["split_feature"]]
-                else:
-                    split_feature = root["split_feature"]
-                if split_feature == feature:
-                    if isinstance(root["threshold"], str):
-                        raise FalcataError("Cannot compute split value histogram for the categorical feature")
-                    values.append(root["threshold"])
-                add(root["left_child"])
-                add(root["right_child"])
-
-        model = self.dump_model()
-        feature_names = model.get("feature_names")
-        tree_infos = model["tree_info"]
-        values: List[float] = []
-        for tree_info in tree_infos:
-            add(tree_info["tree_structure"])
+        if not feature_indices:
+            values = np.empty(0, dtype=np.float64)
+        elif len(feature_indices) == 1:
+            values = self._get_split_thresholds(feature_indices[0], num_iteration)
+        else:
+            chunks = [self._get_split_thresholds(idx, num_iteration) for idx in feature_indices]
+            values = np.concatenate(chunks)
 
         if bins is None or isinstance(bins, int) and xgboost_style:
             n_unique = len(np.unique(values))

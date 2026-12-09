@@ -217,6 +217,17 @@ class FALCATA_EXPORT Boosting {
   }
 
   /*!
+  * \brief Collect all numeric split thresholds for ``feature_idx`` across iterations
+  *        ``[start_iteration, start_iteration + num_iteration)`` (or all remaining iterations if ``num_iteration <= 0``).
+  */
+  virtual void GetSplitThresholds(int /*start_iteration*/,
+                                  int /*num_iteration*/,
+                                  int /*feature_idx*/,
+                                  std::vector<double>* /*out*/) const {
+    Log::Fatal("GetSplitThresholds is not implemented for this boosting type");
+  }
+
+  /*!
   * \brief Translate model to if-else statement
   * \param num_iteration Number of iterations that want to translate, -1 means translate all
   * \return if-else format codes of model

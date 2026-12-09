@@ -1499,6 +1499,25 @@ uint32_t Tree::ExportToDataFrameColumns(int tree_idx,
          (all_values_int ? kTreeDataFrameFlagAllValuesInt : 0u);
 }
 
+void Tree::CollectSplitThresholds(int feature_idx, std::vector<double>* out) const {
+  CHECK_NOTNULL(out);
+  if (num_leaves_ <= 1) {
+    return;
+  }
+  const int num_splits = num_leaves_ - 1;
+  const int* split_features = split_feature_.data();
+  const int8_t* decision_types = decision_type_.data();
+  const double* thresholds = threshold_.data();
+  for (int s = 0; s < num_splits; ++s) {
+    if (split_features[s] == feature_idx) {
+      if (GetDecisionType(decision_types[s], kCategoricalMask)) {
+        Log::Fatal("Cannot compute split value histogram for the categorical feature");
+      }
+      out->push_back(Common::AvoidInf(thresholds[s]));
+    }
+  }
+}
+
 namespace {
 
 // a double as a C++ expression for the if-else export: std::stringstream
