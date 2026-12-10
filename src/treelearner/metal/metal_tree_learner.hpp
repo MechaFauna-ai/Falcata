@@ -73,12 +73,14 @@ class MetalTreeLearner : public SerialTreeLearner {
   bool use_i32_hist_ = true;
   uint32_t gpu_num_features_ = 0;
   uint32_t f_pad_ = 0;
+  uint32_t fg_count_ = 0;
   uint32_t n_pad_ = 0;
   bool has_col_bins_ = false;
 
   // Per-tree compact column view state (active when feature_fraction < 0.65)
   bool compact_active_ = false;
   uint32_t compact_f_pad_ = 0;
+  uint32_t compact_fg_count_ = 0;
   uint32_t hist_feat_stride_ = 0;
 
   // Mapping between Dataset inner features [0..num_features_-1] and GPU features [0..gpu_num_features_-1]
@@ -135,8 +137,12 @@ class MetalTreeLearner : public SerialTreeLearner {
 
   void ExtractDatasetToMetal();
   void AllocateHistBuffers(int num_leaves);
+  void AllocateDeviceTreeBuffers(int max_leaves, data_size_t num_data);
   void PrepareTreeGradients(const score_t* gradients, const score_t* hessians);
   void EnsureRootIndicesMaterialized() const;
+  void RunCompleteDeviceTree(Tree* tree_ptr,
+                             const std::vector<uint32_t>& active_gpu_feats,
+                             int* out_cur_depth);
   void RunGpuHistAndSplit(
       const std::vector<int>& compute_leaves,
       const std::vector<std::pair<int, int>>& sub_pairs,

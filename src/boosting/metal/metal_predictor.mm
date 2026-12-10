@@ -12,8 +12,11 @@
 #include <Falcata/utils/openmp_wrapper.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <mutex>
@@ -87,8 +90,8 @@ struct alignas(16) InferParams {
   float avg_inv_lo;
   float param_hi;
   float param_lo;
-  uint32_t pad0;
-  uint32_t pad1;
+  uint32_t num_feat;
+  uint32_t tg_stride;
 };
 static_assert(sizeof(InferParams) == 64, "InferParams must be 64 bytes");
 
@@ -142,6 +145,11 @@ inline Float2 SplitDouble(double d) {
   const float hi = static_cast<float>(d);
   const float lo = static_cast<float>(d - static_cast<double>(hi));
   return Float2{hi, lo};
+}
+
+inline double NowMs() {
+  using clk = std::chrono::steady_clock;
+  return std::chrono::duration<double, std::milli>(clk::now().time_since_epoch()).count();
 }
 
 inline void FastParallelMemcpy(void* dst, const void* src, size_t bytes) {
@@ -204,8 +212,8 @@ struct InferParams {
   float avg_inv_lo;
   float param_hi;
   float param_lo;
-  uint pad0;
-  uint pad1;
+  uint num_feat;
+  uint tg_stride;
 };
 
 constant uint kN16FlagLeaf        = (1u << 31);
@@ -702,6 +710,113 @@ kernel void infer_n8_4t_ilp2(
   }
 }
 
+// 4T per row, 16 KB TG-staged rows + ILP=4 lockstep traversal (K==1)
+kernel void infer_n8_4t_ilp4_tgx16k(
+    device const float* X [[buffer(0)]],
+    device const TreeNode8* nodes [[buffer(1)]],
+    device const uint* tree_offsets [[buffer(2)]],
+    device const float2* leaf_dd [[buffer(3)]],
+    device uint2* out [[buffer(4)]],
+    constant InferParams& p [[buffer(5)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]],
+    uint tg_size [[threads_per_threadgroup]])
+{
+  threadgroup float tg_x[4096];
+  uint rows_per_tg = tg_size >> 2;
+  uint base_row = tgid * rows_per_tg;
+  uint nrows = (base_row < p.N) ? min(rows_per_tg, p.N - base_row) : 0u;
+  uint ncopy = nrows * p.num_feat;
+  device const float* src = X + (ulong)base_row * p.ncol;
+  for (uint i = tid; i < ncopy; i += tg_size) {
+    uint r = i / p.num_feat;
+    uint c = i - r * p.num_feat;
+    tg_x[r * p.tg_stride + c] = src[(ulong)r * p.ncol + c];
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  uint local_r = tid >> 2;
+  uint row_id = base_row + local_r;
+  if (row_id >= p.N) return;
+  uint sub = tid & 3u;
+  threadgroup const float* row = tg_x + local_r * p.tg_stride;
+  float2 acc = float2(0.0f, 0.0f);
+  uint end_iter = p.start_iter + p.num_iter;
+  uint t = p.start_iter + sub;
+  for (; t + 12u < end_iter; t += 16u) {
+    device const TreeNode8* ta = nodes + tree_offsets[t];
+    device const TreeNode8* tb = nodes + tree_offsets[t + 4u];
+    device const TreeNode8* tc = nodes + tree_offsets[t + 8u];
+    device const TreeNode8* td = nodes + tree_offsets[t + 12u];
+    uint ia = 0u, ib = 0u, ic = 0u, id = 0u;
+    for (;;) {
+      bool da = (ia & 0x80000000u) != 0u;
+      bool db = (ib & 0x80000000u) != 0u;
+      bool dc = (ic & 0x80000000u) != 0u;
+      bool dd = (id & 0x80000000u) != 0u;
+      if (da && db && dc && dd) break;
+      TreeNode8 na = ta[da ? 0u : ia];
+      TreeNode8 nb = tb[db ? 0u : ib];
+      TreeNode8 nc = tc[dc ? 0u : ic];
+      TreeNode8 nd = td[dd ? 0u : id];
+      if (!da) {
+        if (na.feat_flag & 0x8000u) {
+          ia = as_type<uint>(na.val) | 0x80000000u;
+        } else {
+          float v = row[na.feat_flag & 0x3FFFu];
+          ia = (uint)na.left + ((na.feat_flag & 0x4000u) ? (uint)(v > na.val) : (uint)(!(v <= na.val)));
+        }
+      }
+      if (!db) {
+        if (nb.feat_flag & 0x8000u) {
+          ib = as_type<uint>(nb.val) | 0x80000000u;
+        } else {
+          float v = row[nb.feat_flag & 0x3FFFu];
+          ib = (uint)nb.left + ((nb.feat_flag & 0x4000u) ? (uint)(v > nb.val) : (uint)(!(v <= nb.val)));
+        }
+      }
+      if (!dc) {
+        if (nc.feat_flag & 0x8000u) {
+          ic = as_type<uint>(nc.val) | 0x80000000u;
+        } else {
+          float v = row[nc.feat_flag & 0x3FFFu];
+          ic = (uint)nc.left + ((nc.feat_flag & 0x4000u) ? (uint)(v > nc.val) : (uint)(!(v <= nc.val)));
+        }
+      }
+      if (!dd) {
+        if (nd.feat_flag & 0x8000u) {
+          id = as_type<uint>(nd.val) | 0x80000000u;
+        } else {
+          float v = row[nd.feat_flag & 0x3FFFu];
+          id = (uint)nd.left + ((nd.feat_flag & 0x4000u) ? (uint)(v > nd.val) : (uint)(!(v <= nd.val)));
+        }
+      }
+    }
+    acc = dd_add(acc, leaf_dd[ia & 0x7FFFFFFFu]);
+    acc = dd_add(acc, leaf_dd[ib & 0x7FFFFFFFu]);
+    acc = dd_add(acc, leaf_dd[ic & 0x7FFFFFFFu]);
+    acc = dd_add(acc, leaf_dd[id & 0x7FFFFFFFu]);
+  }
+  for (; t < end_iter; t += 4u) {
+    device const TreeNode8* tree = nodes + tree_offsets[t];
+    uint idx = 0u;
+    for (;;) {
+      TreeNode8 nd = tree[idx];
+      if (nd.feat_flag & 0x8000u) {
+        acc = dd_add(acc, leaf_dd[as_type<uint>(nd.val)]);
+        break;
+      }
+      float v = row[nd.feat_flag & 0x3FFFu];
+      idx = (uint)nd.left + ((nd.feat_flag & 0x4000u) ? (uint)(v > nd.val) : (uint)(!(v <= nd.val)));
+    }
+  }
+  acc = dd_add(acc, float2(simd_shuffle_xor(acc.x, 2), simd_shuffle_xor(acc.y, 2)));
+  acc = dd_add(acc, float2(simd_shuffle_xor(acc.x, 1), simd_shuffle_xor(acc.y, 1)));
+  if (sub == 0u) {
+    out[row_id] = finalize_output(acc, p);
+  }
+}
+
 kernel void infer_n8_8t(
     device const float* X [[buffer(0)]],
     device const TreeNode8* nodes [[buffer(1)]],
@@ -1172,6 +1287,7 @@ class MetalPredRuntime {
   }
 
   bool available() const { return available_; }
+  bool profile_enabled() const { return profile_enabled_; }
   id<MTLDevice> device() const { return device_; }
   id<MTLCommandQueue> queue() const { return queue_; }
   size_t page_size() const { return page_size_; }
@@ -1179,6 +1295,7 @@ class MetalPredRuntime {
   id<MTLComputePipelineState> pso_n8_1t() const { return pso_n8_1t_; }
   id<MTLComputePipelineState> pso_n8_2t() const { return pso_n8_2t_; }
   id<MTLComputePipelineState> pso_n8_4t_ilp2() const { return pso_n8_4t_ilp2_; }
+  id<MTLComputePipelineState> pso_n8_4t_ilp4_tgx16k() const { return pso_n8_4t_ilp4_tgx16k_; }
   id<MTLComputePipelineState> pso_n8_8t() const { return pso_n8_8t_; }
   id<MTLComputePipelineState> pso_n8_16t() const { return pso_n8_16t_; }
   id<MTLComputePipelineState> pso_leaf_n8() const { return pso_leaf_n8_; }
@@ -1200,6 +1317,9 @@ class MetalPredRuntime {
  private:
   MetalPredRuntime() {
     @autoreleasepool {
+      const char* prof_env = std::getenv("FALCATA_METAL_PREDICT_PROFILE");
+      profile_enabled_ = (prof_env != nullptr && prof_env[0] == '1');
+
       long ps = sysconf(_SC_PAGESIZE);
       page_size_ = (ps > 0) ? static_cast<size_t>(ps) : 16384u;
 
@@ -1251,6 +1371,7 @@ class MetalPredRuntime {
       pso_n8_1t_ = make_pso("infer_n8_1t");
       pso_n8_2t_ = make_pso("infer_n8_2t");
       pso_n8_4t_ilp2_ = make_pso("infer_n8_4t_ilp2");
+      pso_n8_4t_ilp4_tgx16k_ = make_pso("infer_n8_4t_ilp4_tgx16k");
       pso_n8_8t_ = make_pso("infer_n8_8t");
       pso_n8_16t_ = make_pso("infer_n8_16t");
       pso_leaf_n8_ = make_pso("infer_leaf_n8");
@@ -1270,7 +1391,8 @@ class MetalPredRuntime {
       pso_leaf_n16_f64_ = make_pso("infer_leaf_n16_f64");
 
       available_ = (pso_n8_1t_ != nil && pso_n8_2t_ != nil && pso_n8_4t_ilp2_ != nil &&
-                    pso_n8_8t_ != nil && pso_n8_16t_ != nil && pso_leaf_n8_ != nil &&
+                    pso_n8_4t_ilp4_tgx16k_ != nil && pso_n8_8t_ != nil && pso_n8_16t_ != nil &&
+                    pso_leaf_n8_ != nil &&
                     pso_n16_f32_1t_ != nil && pso_n16_f32_2t_ != nil && pso_n16_f32_4t_ != nil &&
                     pso_n16_f32_8t_ != nil && pso_n16_f32_16t_ != nil && pso_leaf_n16_f32_ != nil &&
                     pso_n16_f64_1t_ != nil && pso_n16_f64_2t_ != nil && pso_n16_f64_4t_ != nil &&
@@ -1279,6 +1401,7 @@ class MetalPredRuntime {
   }
 
   bool available_ = false;
+  bool profile_enabled_ = false;
   size_t page_size_ = 16384u;
   id<MTLDevice> device_ = nil;
   id<MTLCommandQueue> queue_ = nil;
@@ -1286,6 +1409,7 @@ class MetalPredRuntime {
   id<MTLComputePipelineState> pso_n8_1t_ = nil;
   id<MTLComputePipelineState> pso_n8_2t_ = nil;
   id<MTLComputePipelineState> pso_n8_4t_ilp2_ = nil;
+  id<MTLComputePipelineState> pso_n8_4t_ilp4_tgx16k_ = nil;
   id<MTLComputePipelineState> pso_n8_8t_ = nil;
   id<MTLComputePipelineState> pso_n8_16t_ = nil;
   id<MTLComputePipelineState> pso_leaf_n8_ = nil;
@@ -1811,6 +1935,9 @@ struct MetalPredictor::Impl {
       return;
     }
 
+    const bool prof = MetalPredRuntime::Instance().profile_enabled();
+    const double t_start = prof ? NowMs() : 0.0;
+
     std::lock_guard<std::mutex> lock(mutex_);
     if (!EnsureForestCommon()) {
       PredictOnCPU(gbdt_, data, data_type, nrow, ncol, predict_type, range, view, out_result);
@@ -1830,8 +1957,8 @@ struct MetalPredictor::Impl {
         return;
       }
     }
+    const double t_pack_done = prof ? NowMs() : 0.0;
 
-    // Decide GPU-fused vs host output conversion for C_API_PREDICT_NORMAL
     uint32_t gpu_conv_kind = 0u;
     uint32_t gpu_use_avg = 0u;
     Float2 avg_inv_dd{1.0f, 0.0f};
@@ -1860,6 +1987,11 @@ struct MetalPredictor::Impl {
     }
 
     int32_t gpu_rows = nrow;
+    double prep_ms = 0.0;
+    double gpu_cb_ms = 0.0;
+    double out_copy_ms = 0.0;
+    const char* kernel_tag = "other";
+
     @autoreleasepool {
       MetalPredRuntime& rt = MetalPredRuntime::Instance();
       id<MTLDevice> dev = rt.device();
@@ -1869,9 +2001,17 @@ struct MetalPredictor::Impl {
       const size_t row_in_bytes = static_cast<size_t>(ncol) * elem_in;
       const size_t row_out_bytes = static_cast<size_t>(num_out) * sizeof(double);
       const size_t total_in_bytes = static_cast<size_t>(nrow) * row_in_bytes;
+      const size_t total_out_bytes = static_cast<size_t>(nrow) * row_out_bytes;
 
+      // For <= 64 MiB inputs (e.g. 200K x 50 = 40 MB), persistent staging + FastParallelMemcpy
+      // avoids Metal driver per-call IOMMU/TLB page-wiring penalty (~1.5-2.5 ms).
+      // Above 64 MiB (e.g. 1M x 28 = 112 MB), aligned-prefix zero-copy wins.
       id<MTLBuffer> nocopy_in = nil;
-      if (total_in_bytes >= page_size && (reinterpret_cast<uintptr_t>(data) % page_size) == 0) {
+      const bool prefer_in_nocopy =
+          (total_in_bytes > (size_t(64) << 20)) ||
+          ((total_in_bytes >= page_size) && ((total_in_bytes % page_size) == 0));
+      if (prefer_in_nocopy && total_in_bytes >= page_size &&
+          (reinterpret_cast<uintptr_t>(data) % page_size) == 0) {
         const size_t aligned_in_bytes = (total_in_bytes / page_size) * page_size;
         const int32_t prefix_rows = static_cast<int32_t>(aligned_in_bytes / row_in_bytes);
         if (aligned_in_bytes == total_in_bytes || prefix_rows >= 4096) {
@@ -1885,15 +2025,24 @@ struct MetalPredictor::Impl {
         }
       }
 
-      const size_t gpu_out_bytes = static_cast<size_t>(gpu_rows) * row_out_bytes;
       id<MTLBuffer> nocopy_out = nil;
-      if (gpu_out_bytes > 0 &&
-          (reinterpret_cast<uintptr_t>(out_result) % page_size) == 0 &&
-          (gpu_out_bytes % page_size) == 0) {
-        nocopy_out = [dev newBufferWithBytesNoCopy:out_result
-                                            length:gpu_out_bytes
-                                           options:MTLResourceStorageModeShared
-                                       deallocator:nil];
+      const bool prefer_out_nocopy =
+          (total_out_bytes >= (size_t(4) << 20)) ||
+          ((total_out_bytes >= page_size) && ((total_out_bytes % page_size) == 0));
+      if (prefer_out_nocopy && total_out_bytes >= page_size &&
+          (reinterpret_cast<uintptr_t>(out_result) % page_size) == 0) {
+        const size_t gpu_out_bytes = static_cast<size_t>(gpu_rows) * row_out_bytes;
+        const size_t aligned_out_bytes = (gpu_out_bytes / page_size) * page_size;
+        const int32_t prefix_out_rows = static_cast<int32_t>(aligned_out_bytes / row_out_bytes);
+        if (aligned_out_bytes >= page_size && prefix_out_rows >= 4096) {
+          nocopy_out = [dev newBufferWithBytesNoCopy:out_result
+                                              length:aligned_out_bytes
+                                             options:MTLResourceStorageModeShared
+                                         deallocator:nil];
+          if (nocopy_out != nil) {
+            gpu_rows = std::min(gpu_rows, prefix_out_rows);
+          }
+        }
       }
 
       const size_t max_chunk_bytes = size_t(128) << 20;
@@ -1914,7 +2063,21 @@ struct MetalPredictor::Impl {
       const int32_t tail_rows = nrow - gpu_rows;
       bool tail_computed = false;
 
+      // Determine if TG-staged 16KB ILP=4 kernel applies (K==1, non-det, TreeNode8, num_feat<=127)
+      const uint32_t active_feat = static_cast<uint32_t>(std::max(1, num_feature_));
+      const uint32_t tg_stride = ((active_feat & 1u) == 0u) ? (active_feat + 1u) : active_feat;
+      uint32_t tgx_tg_size = 0u;
+      if (use_n8 && !is_leaf && !deterministic && K == 1 &&
+          num_feature_ > 0 && ncol > 0 && range.num_iteration >= 16) {
+        if (64u * tg_stride <= 4096u) {
+          tgx_tg_size = 256u;
+        } else if (32u * tg_stride <= 4096u) {
+          tgx_tg_size = 128u;
+        }
+      }
+
       for (int32_t r0 = 0; r0 < gpu_rows; r0 += chunk_rows) {
+        const double tp0 = prof ? NowMs() : 0.0;
         const int32_t nr = std::min(chunk_rows, gpu_rows - r0);
         const size_t chunk_in_bytes = static_cast<size_t>(nr) * row_in_bytes;
         const size_t chunk_out_bytes = static_cast<size_t>(nr) * row_out_bytes;
@@ -1939,6 +2102,8 @@ struct MetalPredictor::Impl {
           buf_out = EnsureStaging(out_staging_, out_staging_bytes_, chunk_out_bytes);
           out_offset = 0u;
         }
+        const double tp1 = prof ? NowMs() : 0.0;
+        prep_ms += (tp1 - tp0);
 
         InferParams params;
         params.N = static_cast<uint32_t>(nr);
@@ -1955,13 +2120,14 @@ struct MetalPredictor::Impl {
         params.avg_inv_lo = avg_inv_dd.y;
         params.param_hi = param_dd.x;
         params.param_lo = param_dd.y;
-        params.pad0 = 0u;
-        params.pad1 = 0u;
+        params.num_feat = active_feat;
+        params.tg_stride = tg_stride;
 
         id<MTLCommandBuffer> cb = [queue commandBuffer];
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
 
         if (is_leaf) {
+          kernel_tag = use_n8 ? "leaf_n8" : (is_f64 ? "leaf_n16_f64" : "leaf_n16_f32");
           id<MTLComputePipelineState> pso =
               use_n8 ? rt.pso_leaf_n8() : (is_f64 ? rt.pso_leaf_n16_f64() : rt.pso_leaf_n16_f32());
           [enc setComputePipelineState:pso];
@@ -1987,6 +2153,19 @@ struct MetalPredictor::Impl {
           const uint32_t gy = (static_cast<uint32_t>(nr) + ty - 1u) / ty;
           [enc dispatchThreadgroups:MTLSizeMake(gx, gy, 1)
               threadsPerThreadgroup:MTLSizeMake(tx, ty, 1)];
+        } else if (tgx_tg_size > 0u && nr >= 1024) {
+          kernel_tag = (tgx_tg_size == 256u) ? "n8_4t_ilp4_tgx16k_256" : "n8_4t_ilp4_tgx16k_128";
+          [enc setComputePipelineState:rt.pso_n8_4t_ilp4_tgx16k()];
+          [enc setBuffer:buf_in offset:in_offset atIndex:0];
+          [enc setBuffer:buf_nodes8_ offset:0 atIndex:1];
+          [enc setBuffer:buf_tree_offsets_ offset:0 atIndex:2];
+          [enc setBuffer:buf_leaf_dd_ offset:0 atIndex:3];
+          [enc setBuffer:buf_out offset:out_offset atIndex:4];
+          [enc setBytes:&params length:sizeof(params) atIndex:5];
+          const uint32_t rows_per_tg = tgx_tg_size >> 2;
+          const NSUInteger ntg = static_cast<NSUInteger>((static_cast<uint32_t>(nr) + rows_per_tg - 1u) / rows_per_tg);
+          [enc dispatchThreadgroups:MTLSizeMake(ntg, 1, 1)
+              threadsPerThreadgroup:MTLSizeMake(tgx_tg_size, 1, 1)];
         } else {
           int tpr = 1;
           if (!deterministic && range.num_iteration >= 8) {
@@ -2001,27 +2180,27 @@ struct MetalPredictor::Impl {
           id<MTLComputePipelineState> pso = nil;
           if (use_n8) {
             switch (tpr) {
-              case 16: pso = rt.pso_n8_16t(); break;
-              case 8:  pso = rt.pso_n8_8t(); break;
-              case 4:  pso = rt.pso_n8_4t_ilp2(); break;
-              case 2:  pso = rt.pso_n8_2t(); break;
-              default: pso = rt.pso_n8_1t(); break;
+              case 16: pso = rt.pso_n8_16t(); kernel_tag = "n8_16t"; break;
+              case 8:  pso = rt.pso_n8_8t(); kernel_tag = "n8_8t"; break;
+              case 4:  pso = rt.pso_n8_4t_ilp2(); kernel_tag = "n8_4t_ilp2"; break;
+              case 2:  pso = rt.pso_n8_2t(); kernel_tag = "n8_2t"; break;
+              default: pso = rt.pso_n8_1t(); kernel_tag = "n8_1t"; break;
             }
           } else if (is_f64) {
             switch (tpr) {
-              case 16: pso = rt.pso_n16_f64_16t(); break;
-              case 8:  pso = rt.pso_n16_f64_8t(); break;
-              case 4:  pso = rt.pso_n16_f64_4t(); break;
-              case 2:  pso = rt.pso_n16_f64_2t(); break;
-              default: pso = rt.pso_n16_f64_1t(); break;
+              case 16: pso = rt.pso_n16_f64_16t(); kernel_tag = "n16_f64_16t"; break;
+              case 8:  pso = rt.pso_n16_f64_8t(); kernel_tag = "n16_f64_8t"; break;
+              case 4:  pso = rt.pso_n16_f64_4t(); kernel_tag = "n16_f64_4t"; break;
+              case 2:  pso = rt.pso_n16_f64_2t(); kernel_tag = "n16_f64_2t"; break;
+              default: pso = rt.pso_n16_f64_1t(); kernel_tag = "n16_f64_1t"; break;
             }
           } else {
             switch (tpr) {
-              case 16: pso = rt.pso_n16_f32_16t(); break;
-              case 8:  pso = rt.pso_n16_f32_8t(); break;
-              case 4:  pso = rt.pso_n16_f32_4t(); break;
-              case 2:  pso = rt.pso_n16_f32_2t(); break;
-              default: pso = rt.pso_n16_f32_1t(); break;
+              case 16: pso = rt.pso_n16_f32_16t(); kernel_tag = "n16_f32_16t"; break;
+              case 8:  pso = rt.pso_n16_f32_8t(); kernel_tag = "n16_f32_8t"; break;
+              case 4:  pso = rt.pso_n16_f32_4t(); kernel_tag = "n16_f32_4t"; break;
+              case 2:  pso = rt.pso_n16_f32_2t(); kernel_tag = "n16_f32_2t"; break;
+              default: pso = rt.pso_n16_f32_1t(); kernel_tag = "n16_f32_1t"; break;
             }
           }
           [enc setComputePipelineState:pso];
@@ -2050,7 +2229,6 @@ struct MetalPredictor::Impl {
         [enc endEncoding];
         [cb commit];
 
-        // Overlap the tiny unaligned tail rows on CPU while GPU executes the prefix
         if (!tail_computed && tail_rows > 0) {
           tail_computed = true;
           PredictOnCPU(gbdt_,
@@ -2061,6 +2239,8 @@ struct MetalPredictor::Impl {
         }
 
         [cb waitUntilCompleted];
+        const double tp2 = prof ? NowMs() : 0.0;
+        gpu_cb_ms += (tp2 - tp1);
         if ([cb status] == MTLCommandBufferStatusError) {
           NSError* cberr = [cb error];
           Log::Fatal("MetalPredictor: GPU command buffer failed: %s",
@@ -2071,12 +2251,24 @@ struct MetalPredictor::Impl {
           FastParallelMemcpy(out_result + static_cast<size_t>(r0) * num_out,
                              [buf_out contents],
                              chunk_out_bytes);
+          if (prof) {
+            out_copy_ms += (NowMs() - tp2);
+          }
         }
       }
     }
 
     if (need_host_convert && gpu_rows > 0) {
       ConvertOnHost(gbdt_, range, out_result, gpu_rows, num_out);
+    }
+
+    if (prof) {
+      const double total_ms = NowMs() - t_start;
+      std::fprintf(stderr,
+                   "[MetalPredictor] N=%d ncol=%d iter=%d K=%d kernel=%s tail=%d "
+                   "pack=%.2fms prep=%.2fms gpu=%.2fms out=%.2fms total=%.2fms\n",
+                   nrow, ncol, range.num_iteration, K, kernel_tag, nrow - gpu_rows,
+                   t_pack_done - t_start, prep_ms, gpu_cb_ms, out_copy_ms, total_ms);
     }
   }
 
