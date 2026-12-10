@@ -1228,6 +1228,7 @@ if(BUILD_CPP_TEST)
       tests/cpp_tests/test_colwise_iterators.cpp
       tests/cpp_tests/test_common.cpp
       tests/cpp_tests/test_csc_row_iterator.cpp
+      tests/cpp_tests/test_csr_csc_bounds_and_empty.cpp
       tests/cpp_tests/test_dataset_constructor_init.cpp
       tests/cpp_tests/test_dataset_subset.cpp
       tests/cpp_tests/test_dense_bin.cpp

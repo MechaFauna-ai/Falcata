@@ -2887,17 +2887,18 @@ int FLC_BoosterPredictForCSR(BoosterHandle handle,
                               int64_t* out_len,
                               double* out_result) {
   API_BEGIN();
-  (void)nelem;
   if (num_col <= 0) {
     Log::Fatal("The number of columns should be greater than zero.");
   } else if (num_col >= INT32_MAX) {
     Log::Fatal("The number of columns should be smaller than INT32_MAX.");
   }
+  Falcata::CheckCSRDataTypes(indptr_type, data_type, "Unknown data type in RowFunctionFromCSR");
+  int nrow = CheckedRowCount(nindptr - 1, "FLC_BoosterPredictForCSR");
+  Falcata::ValidateCompressedPtrs(indptr, indptr_type, indices, data, nindptr, nelem, "FLC_BoosterPredictForCSR");
   std::unique_ptr<Config> owned_config;
   const Config& config = Falcata::GetPredictionConfig(parameter, &owned_config);
   OMP_SET_NUM_THREADS(config.num_threads);
   Booster* ref_booster = reinterpret_cast<Booster*>(handle);
-  int nrow = CheckedRowCount(nindptr - 1, "FLC_BoosterPredictForCSR");
   ref_booster->PredictCSR(start_iteration, num_iteration, predict_type, nrow, static_cast<int32_t>(num_col),
                           indptr, indptr_type, indices, data, data_type, config, out_result, out_len);
   API_END();
@@ -2933,12 +2934,16 @@ int FLC_BoosterPredictSparseOutput(BoosterHandle handle,
     } else if (num_col_or_row >= INT32_MAX) {
       Log::Fatal("The number of columns should be smaller than INT32_MAX.");
     }
+    Falcata::CheckCSRDataTypes(indptr_type, data_type, "Unknown data type in RowFunctionFromCSR");
+    Falcata::ValidateCompressedPtrs(indptr, indptr_type, indices, data, nindptr, nelem, "FLC_BoosterPredictSparseOutput");
     auto get_row_fun = RowFunctionFromCSR<int64_t>(indptr, indptr_type, indices, data, data_type, nindptr, nelem);
     int64_t nrow = nindptr - 1;
     ref_booster->PredictSparseCSR(start_iteration, num_iteration, predict_type, nrow, static_cast<int>(num_col_or_row), get_row_fun,
                                   config, out_len, out_indptr, indptr_type, out_indices, out_data, data_type);
   } else if (matrix_type == C_API_MATRIX_TYPE_CSC) {
     int num_threads = OMP_NUM_THREADS();
+    Falcata::CheckCSRDataTypes(indptr_type, data_type, "Unknown data type in CSC matrix");
+    Falcata::ValidateCompressedPtrs(indptr, indptr_type, indices, data, nindptr, nelem, "FLC_BoosterPredictSparseOutput");
     int ncol = static_cast<int>(nindptr - 1);
     CheckCSCRowIndicesSorted(indptr, indptr_type, indices, nindptr, nelem, "FLC_BoosterPredictSparseOutput");
     // one iterator per column for each thread, built by the thread on its first row (in parallel, and only
@@ -3004,13 +3009,16 @@ int FLC_BoosterPredictForCSRSingleRow(BoosterHandle handle,
                                        int64_t* out_len,
                                        double* out_result) {
   API_BEGIN();
-  (void)nindptr;
-  (void)nelem;
   if (num_col <= 0) {
     Log::Fatal("The number of columns should be greater than zero.");
   } else if (num_col >= INT32_MAX) {
     Log::Fatal("The number of columns should be smaller than INT32_MAX.");
   }
+  if (nindptr < 2) {
+    Log::Fatal("FLC_BoosterPredictForCSRSingleRow: nindptr must be at least 2.");
+  }
+  Falcata::CheckCSRDataTypes(indptr_type, data_type, "Unknown data type in RowFunctionFromCSR");
+  Falcata::ValidateCompressedPtrs(indptr, indptr_type, indices, data, 2, nelem, "FLC_BoosterPredictForCSRSingleRow");
   std::unique_ptr<Config> owned_config;
   const Config& config = Falcata::GetPredictionConfig(parameter, &owned_config);
   OMP_SET_NUM_THREADS(config.num_threads);
@@ -3064,11 +3072,13 @@ int FLC_BoosterPredictForCSRSingleRowFast(FastConfigHandle fastConfig_handle,
                                            int64_t* out_len,
                                            double* out_result) {
   API_BEGIN();
-  (void)nindptr;
-  (void)nelem;
   if (fastConfig_handle == nullptr) {
     Log::Fatal("FastConfig handle cannot be null.");
   }
+  if (nindptr < 2) {
+    Log::Fatal("FLC_BoosterPredictForCSRSingleRowFast: nindptr must be at least 2.");
+  }
+  Falcata::ValidateCompressedPtrs(indptr, indptr_type, indices, data, 2, nelem, "FLC_BoosterPredictForCSRSingleRowFast");
   SingleRowPredictor *single_row_predictor = reinterpret_cast<SingleRowPredictor*>(fastConfig_handle);
   single_row_predictor->PredictCSR(indptr, indptr_type, indices, data, out_result, out_len);
   API_END();
@@ -3153,6 +3163,8 @@ int FLC_BoosterPredictForCSC(BoosterHandle handle,
   std::unique_ptr<Config> owned_config;
   const Config& config = Falcata::GetPredictionConfig(parameter, &owned_config);
   OMP_SET_NUM_THREADS(config.num_threads);
+  Falcata::CheckCSRDataTypes(col_ptr_type, data_type, "Unknown data type in CSC matrix");
+  Falcata::ValidateCompressedPtrs(col_ptr, col_ptr_type, indices, data, ncol_ptr, nelem, "FLC_BoosterPredictForCSC");
   int ncol = static_cast<int>(ncol_ptr - 1);
   CheckCSCRowIndicesSorted(col_ptr, col_ptr_type, indices, ncol_ptr, nelem, "FLC_BoosterPredictForCSC");
   ref_booster->PredictCSC(start_iteration, num_iteration, predict_type,
