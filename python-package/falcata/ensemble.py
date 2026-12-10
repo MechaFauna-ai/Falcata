@@ -200,6 +200,28 @@ def _stable_sigmoid(x: np.ndarray) -> np.ndarray:
     return out
 
 
+def _average_normalized_ranks(vals: np.ndarray) -> np.ndarray:
+    """Compute tie-averaged ranks normalized to [0, 1] without external dependencies."""
+    n = vals.shape[0]
+    if n <= 1:
+        return np.zeros(n, dtype=np.float64)
+    order = np.argsort(vals, kind="mergesort")
+    sorted_vals = vals[order]
+    diff = np.empty(n, dtype=np.bool_)
+    diff[0] = True
+    diff[1:] = sorted_vals[1:] != sorted_vals[:-1]
+    run_starts = np.flatnonzero(diff)
+    run_ends = np.empty_like(run_starts)
+    run_ends[:-1] = run_starts[1:]
+    run_ends[-1] = n
+    avg_pos = 0.5 * (run_starts + run_ends - 1)
+    run_lengths = run_ends - run_starts
+    sorted_ranks = np.repeat(avg_pos, run_lengths) / float(n - 1)
+    r = np.empty(n, dtype=np.float64)
+    r[order] = sorted_ranks
+    return r
+
+
 def _get_param_by_aliases(params: Dict[str, Any], main_param_name: str, default: Any = None) -> Any:
     """Resolve a parameter with canonical-name precedence and deterministic alias ordering."""
     if main_param_name in params and params[main_param_name] is not None:
@@ -867,38 +889,52 @@ class Ensemble:
         niters = self._effective_num_iterations(use_best_iteration)
         sigmoids = np.asarray(self._member_sigmoids, dtype=np.float64)
 
+        start_iter = kwargs.get("start_iteration", 0)
+        num_iter = kwargs.get("num_iteration", None)
+        has_iter_range = bool(start_iter) or (num_iter is not None and num_iter > 0)
+        if (kwargs.get("pred_leaf") or kwargs.get("pred_contrib")) and (
+            has_iter_range or members or aggregate != "margin_mean"
+        ):
+            raise ValueError(
+                "pred_leaf and pred_contrib are not supported with members=True, non-margin aggregation, "
+                "or per-member iteration ranges; use to_booster().predict(...) instead."
+            )
+
         if not members and aggregate == "margin_mean":
             if self._is_binary and len(set(self._member_sigmoids)) > 1:
                 raise FalcataError(
                     "aggregate='margin_mean' requires all binary/focal members to share the same sigmoid; "
                     "use aggregate='prob_mean' or members=True instead."
                 )
-            if weights is None:
-                bst = self._merged_margin_cache.get(use_best_iteration)
-                if bst is None:
+            if not has_iter_range:
+                if weights is None:
+                    bst = self._merged_margin_cache.get(use_best_iteration)
+                    if bst is None:
+                        bst = merge_boosters(
+                            self.boosters_,
+                            weights=None,
+                            num_iterations=niters,
+                            use_best_iteration=use_best_iteration,
+                            strided_members=False,
+                        )
+                        self._merged_margin_cache[use_best_iteration] = bst
+                else:
                     bst = merge_boosters(
                         self.boosters_,
-                        weights=None,
+                        weights=w_arr.tolist(),
                         num_iterations=niters,
                         use_best_iteration=use_best_iteration,
                         strided_members=False,
                     )
-                    self._merged_margin_cache[use_best_iteration] = bst
-            else:
-                bst = merge_boosters(
-                    self.boosters_,
-                    weights=w_arr.tolist(),
-                    num_iterations=niters,
-                    use_best_iteration=use_best_iteration,
-                    strided_members=False,
+                if deltas is None:
+                    return np.asarray(bst.predict(X, raw_score=raw_score, **kwargs))
+                raw_margin = np.asarray(bst.predict(X, raw_score=True, **kwargs), dtype=np.float64)
+                shifted = raw_margin + float(np.dot(w_arr, deltas))
+                return (
+                    shifted
+                    if (raw_score or not self._is_binary)
+                    else _stable_sigmoid(self._member_sigmoids[0] * shifted)
                 )
-            if deltas is None:
-                return np.asarray(bst.predict(X, raw_score=raw_score, **kwargs))
-            raw_margin = np.asarray(bst.predict(X, raw_score=True, **kwargs), dtype=np.float64)
-            shifted = raw_margin + float(np.dot(w_arr, deltas))
-            return (
-                shifted if (raw_score or not self._is_binary) else _stable_sigmoid(self._member_sigmoids[0] * shifted)
-            )
 
         # Per-member raw margins in one single strided predictor pass -> shape (N, K)
         strided_bst = self._merged_strided_cache.get(use_best_iteration)
@@ -920,17 +956,16 @@ class Ensemble:
         if members:
             return _stable_sigmoid(raw_mat * sigmoids[None, :]) if (not raw_score and self._is_binary) else raw_mat
 
-        if aggregate == "prob_mean":
+        if aggregate == "margin_mean":
+            margin = raw_mat @ w_arr
+            out = margin if (raw_score or not self._is_binary) else _stable_sigmoid(self._member_sigmoids[0] * margin)
+        elif aggregate == "prob_mean":
             probs = _stable_sigmoid(raw_mat * sigmoids[None, :]) if self._is_binary else raw_mat
             out = probs @ w_arr
         elif aggregate == "rank_mean":
-            n = raw_mat.shape[0]
             ranks = np.empty_like(raw_mat)
             for j in range(k):
-                order = np.argsort(raw_mat[:, j], kind="mergesort")
-                r = np.empty(n, dtype=np.float64)
-                r[order] = np.linspace(0.0, 1.0, n, endpoint=True)
-                ranks[:, j] = r
+                ranks[:, j] = _average_normalized_ranks(raw_mat[:, j])
             out = ranks @ w_arr
         else:
             raise ValueError(

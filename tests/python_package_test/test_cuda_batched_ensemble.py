@@ -1228,3 +1228,43 @@ def test_ensemble_multi_wave_stochastic_per_member_seed_and_quant_immutables():
         ref = flc.train(ref_params, ds, num_boost_round=10)
         assert _tree_md5(ens.boosters_[k]) == _tree_md5(ref), f"stochastic seed mismatch on member {k}"
         np.testing.assert_allclose(ens.boosters_[k].predict(X[:64]), ref.predict(X[:64]), rtol=1e-12, atol=1e-12)
+
+
+def test_average_normalized_ranks_handles_ties_and_constants():
+    """Tie-averaged rank normalization assigns equal ranks to equal predictions and 0.5 to constant outputs."""
+    rank_fn = flc.ensemble._average_normalized_ranks
+    np.testing.assert_allclose(rank_fn(np.array([10.0, 20.0, 30.0])), [0.0, 0.5, 1.0])
+    np.testing.assert_allclose(rank_fn(np.array([10.0, 20.0, 20.0, 30.0])), [0.0, 0.5, 0.5, 1.0])
+    np.testing.assert_allclose(rank_fn(np.array([5.0, 5.0, 5.0, 5.0])), [0.5, 0.5, 0.5, 0.5])
+    np.testing.assert_allclose(rank_fn(np.array([42.0])), [0.0])
+
+
+@cuda_only
+def test_ensemble_predict_iteration_range_and_tied_rank_mean():
+    """Ensemble.predict applies num_iteration/start_iteration per member and assigns equal ranks to ties."""
+    X, y = _make_regression_data(n=512, f=8, seed=231)
+    ds = flc.Dataset(X, label=y, params={"device_type": "cuda"}).construct()
+    params = {
+        "objective": "regression",
+        "device_type": "cuda",
+        "max_depth": 4,
+        "num_leaves": 15,
+        "learning_rate": 0.1,
+        "verbose": -1,
+    }
+    ens = flc.Ensemble(params=params, members=flc.Bags(k=3, base_seed=19), num_boost_round=16).fit(ds)
+
+    X_eval = X[:32]
+    # Per-member num_iteration and start_iteration must match mean of individual booster predictions
+    pred_n6 = ens.predict(X_eval, num_iteration=6)
+    expected_n6 = np.mean([b.predict(X_eval, num_iteration=6) for b in ens.boosters_], axis=0)
+    np.testing.assert_allclose(pred_n6, expected_n6, rtol=1e-10, atol=1e-10)
+
+    pred_s4_n5 = ens.predict(X_eval, start_iteration=4, num_iteration=5)
+    expected_s4_n5 = np.mean([b.predict(X_eval, start_iteration=4, num_iteration=5) for b in ens.boosters_], axis=0)
+    np.testing.assert_allclose(pred_s4_n5, expected_s4_n5, rtol=1e-10, atol=1e-10)
+
+    # Duplicate rows must receive identical rank_mean predictions
+    X_dup = np.vstack([X_eval[:4], X_eval[:4]])
+    ranks = ens.predict(X_dup, aggregate="rank_mean")
+    np.testing.assert_allclose(ranks[:4], ranks[4:], rtol=0, atol=1e-15)
