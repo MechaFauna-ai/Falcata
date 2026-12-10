@@ -5,7 +5,7 @@ site_url: https://mechafauna-ai.github.io/Falcata/
 repo_name: MechaFauna-ai/Falcata
 repo_url: https://github.com/MechaFauna-ai/Falcata
 edit_uri: edit/master/docs/
-copyright: Copyright &copy; Falcata contributors. MIT License.
+copyright: Copyright &copy; MechaFauna &amp; Falcata contributors. MIT License.
 
 docs_dir: docs
 site_dir: site
@@ -35,8 +35,9 @@ exclude_docs: |
 
 theme:
   name: material
-  logo: logo/falcata-mark.svg
+  logo: logo/falcata-icon.svg
   favicon: logo/falcata-icon-32.png
+  font: false
   features:
     - navigation.tabs
     - navigation.tabs.sticky
@@ -50,20 +51,33 @@ theme:
     - content.code.annotate
     - toc.follow
   palette:
-    - media: "(prefers-color-scheme: light)"
-      scheme: default
-      primary: deep orange
-      accent: amber
+    - scheme: default
+      primary: custom
+      accent: custom
       toggle:
         icon: material/brightness-7
         name: Switch to dark mode
-    - media: "(prefers-color-scheme: dark)"
-      scheme: slate
-      primary: deep orange
-      accent: amber
+    - scheme: slate
+      primary: custom
+      accent: custom
       toggle:
         icon: material/brightness-4
         name: Switch to light mode
+
+extra_css:
+  - stylesheets/mechafauna.css
+
+extra:
+  social:
+    - icon: fontawesome/solid/globe
+      link: https://mechafauna.ai
+      name: MechaFauna
+    - icon: fontawesome/solid/pen-nib
+      link: https://mechafauna.ai/blog
+      name: MechaFauna Blog
+    - icon: fontawesome/brands/github
+      link: https://github.com/MechaFauna-ai/Falcata
+      name: Falcata on GitHub
 
 markdown_extensions:
   - admonition
