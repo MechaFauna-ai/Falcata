@@ -1,11 +1,17 @@
 """Tests for level-batched, device_tree, and per-pair CUDA extra_trees=True via stateless Philox RNG (#834)."""
 
 import hashlib
+import os
 
 import numpy as np
 import pytest
 
 import falcata as flc
+
+pytestmark = pytest.mark.skipif(
+    os.getenv("TASK", "") != "cuda",
+    reason="requires CUDA-enabled Falcata build (set TASK=cuda)",
+)
 
 
 def _trees_only(booster: flc.Booster) -> str:
