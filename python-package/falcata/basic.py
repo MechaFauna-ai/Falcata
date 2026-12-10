@@ -6914,12 +6914,17 @@ class Booster:
                 return "cuda"
         if not early_stop and predict_type != _C_API_PREDICT_CONTRIB and self._trained_on_metal():
             if isinstance(data, np.ndarray) and data.ndim == 2 and data.shape[0] > 0:
-                metal_nrow = data.shape[0]
-            elif isinstance(data, pd_DataFrame) and _pandas_cuda_itemsize(data, self.pandas_categorical) is not None:
-                metal_nrow = data.shape[0]
+                metal_itemsize: Optional[int] = 8 if data.dtype == np.float64 else 4
+                metal_nrow, metal_ncol = data.shape
+            elif isinstance(data, pd_DataFrame):
+                metal_itemsize = _pandas_cuda_itemsize(data, self.pandas_categorical)
+                metal_nrow, metal_ncol = data.shape if metal_itemsize is not None else (0, 0)
             else:
-                metal_nrow = 0
-            if metal_nrow > 0 and metal_nrow * self.num_trees() >= 50000 and _has_metal_predictor():
+                metal_itemsize = None
+                metal_nrow, metal_ncol = 0, 0
+            if metal_itemsize is not None and self._auto_predict_on_metal_shape(
+                metal_nrow, metal_ncol, metal_itemsize, start_iteration, num_iteration
+            ):
                 return "metal"
         return "cpu"
 
@@ -7014,6 +7019,35 @@ class Booster:
                 )
         self._last_auto_predict = estimate
         return estimate["device"] == "cuda"
+
+    def _auto_predict_on_metal_shape(
+        self,
+        nrow: int,
+        ncol: int,
+        in_itemsize: int,
+        start_iteration: int,
+        num_iteration: int,
+    ) -> bool:
+        """Apply the cost rule of ``predict(device=None)`` for Metal from ``(nrow, ncol, in_itemsize)``.
+
+        Balances Metal GPU page-wiring/copy bandwidth against tree traversal work so wide, shallow
+        batches (where CPU FlatForest touches only split columns) stay on CPU.
+        """
+        total = self.current_iteration()
+        remaining = max(0, total - max(start_iteration, 0))
+        n_iter = min(num_iteration, remaining) if num_iteration > 0 else remaining
+        n_trees = self.num_model_per_iteration() * n_iter
+        if nrow <= 0 or ncol <= 0 or n_trees <= 0:
+            return False
+        work = nrow * n_trees
+        if work < 50000:
+            return False
+        input_bytes = float(nrow) * float(ncol) * float(in_itemsize)
+        metal_est_s = 0.0003 + input_bytes / 18e9 + float(work) * 0.25e-9
+        cpu_est_s = float(work) * 1.5e-9
+        if metal_est_s * 1.3 >= cpu_est_s:
+            return False
+        return _has_metal_predictor()
 
     def _cuda_predict(
         self,

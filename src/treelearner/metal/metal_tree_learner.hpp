@@ -24,7 +24,7 @@ namespace Falcata {
  * Inherits SerialTreeLearner to share col_sampler_, constraints_, cegb_,
  * SetRefitLeafOutputs, and GetParentOutput while executing histogram
  * construction, sibling subtraction, and numerical split finding on Metal
- * unified memory and row partitioning on CPU zero-copy.
+ * unified memory and branchless LUT row partitioning on CPU zero-copy.
  */
 class MetalTreeLearner : public SerialTreeLearner {
  public:
@@ -70,10 +70,16 @@ class MetalTreeLearner : public SerialTreeLearner {
   std::unique_ptr<MetalBuffers> metal_;
 
   bool is_constant_hessian_ = false;
+  bool use_i32_hist_ = true;
   uint32_t gpu_num_features_ = 0;
   uint32_t f_pad_ = 0;
   uint32_t n_pad_ = 0;
   bool has_col_bins_ = false;
+
+  // Per-tree compact column view state (active when feature_fraction < 0.65)
+  bool compact_active_ = false;
+  uint32_t compact_f_pad_ = 0;
+  uint32_t hist_feat_stride_ = 0;
 
   // Mapping between Dataset inner features [0..num_features_-1] and GPU features [0..gpu_num_features_-1]
   std::vector<int32_t> feat_to_gpu_;
@@ -88,6 +94,7 @@ class MetalTreeLearner : public SerialTreeLearner {
   mutable std::vector<data_size_t> leaf_begin_;
   mutable std::vector<data_size_t> leaf_count_;
   mutable std::vector<data_size_t> scratch_indices_;
+  mutable bool root_implicit_iota_ = false;
   const data_size_t* used_data_indices_ = nullptr;
   data_size_t used_data_count_ = 0;
 
@@ -99,7 +106,6 @@ class MetalTreeLearner : public SerialTreeLearner {
     double parent_output = 0.0;
     int hist_slot = 0;
     int depth = 0;
-    bool splittable = true;
   };
   std::vector<LeafState> leaf_states_;
 
@@ -109,18 +115,36 @@ class MetalTreeLearner : public SerialTreeLearner {
   double scale_h_ = 1.0;
   double inv_scale_h_ = 1.0;
   bool use_packed16_ = false;
+  int qbins_ = 64;
   uint64_t tree_counter_ = 0;
+
+  // Env-gated phase profiler (FALCATA_METAL_PROFILE=1)
+  struct ProfileStats {
+    bool enabled = false;
+    double init_extract_us = 0.0;
+    double prep_grad_us = 0.0;
+    double gpu_cb_us = 0.0;
+    double cpu_split_reduce_us = 0.0;
+    double partition_us = 0.0;
+    double tree_commit_us = 0.0;
+    double cpu_small_hist_us = 0.0;
+    mutable double add_pred_us = 0.0;
+    uint64_t cb_count = 0;
+  };
+  ProfileStats prof_;
 
   void ExtractDatasetToMetal();
   void AllocateHistBuffers(int num_leaves);
   void PrepareTreeGradients(const score_t* gradients, const score_t* hessians);
+  void EnsureRootIndicesMaterialized() const;
   void RunGpuHistAndSplit(
       const std::vector<int>& compute_leaves,
       const std::vector<std::pair<int, int>>& sub_pairs,
       const std::vector<int>& eval_leaves,
       const std::vector<uint32_t>& active_gpu_feats,
-      const Tree* tree,
-      bool skip_gpu_split);
+      bool gather_compact_first,
+      bool skip_gpu_split,
+      bool use_gpu_argmax);
   void RunCpuHistAndSub(
       int smaller_leaf,
       int parent_slot,
@@ -131,7 +155,8 @@ class MetalTreeLearner : public SerialTreeLearner {
       const std::vector<uint32_t>& active_gpu_feats,
       const std::vector<int>& active_wide_feats,
       const Tree* tree,
-      bool gpu_split_valid);
+      bool gpu_split_valid,
+      bool gpu_argmax_valid);
   bool PartitionLeaf(int leaf, int inner_feat, uint32_t threshold,
                      const std::vector<uint32_t>& cat_bitset_inner,
                      bool is_numerical, bool default_left,
