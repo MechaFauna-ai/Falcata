@@ -8,14 +8,19 @@
 
 #include <Falcata/boosting.h>
 
-#include <string>
 #include <algorithm>
 #include <cstdio>
 #include <fstream>
+#include <memory>
+#include <string>
+#include <utility>
 #include <vector>
 
 #include "gbdt.h"
 #include "score_updater.hpp"
+#ifdef USE_CUDA
+#include "cuda/cuda_dart.hpp"
+#endif  // USE_CUDA
 
 namespace Falcata {
 /*!
@@ -45,6 +50,29 @@ class DART: public GBDT {
     GBDT::Init(config, train_data, objective_function, training_metrics);
     random_for_drop_ = Random(config_->drop_seed);
     sum_weight_ = 0.0f;
+#ifdef USE_CUDA
+    InitCUDADartCaches();
+#endif  // USE_CUDA
+  }
+
+  void ResetTrainingData(const Dataset* train_data, const ObjectiveFunction* objective_function,
+                         const std::vector<const Metric*>& training_metrics) override {
+    GBDT::ResetTrainingData(train_data, objective_function, training_metrics);
+#ifdef USE_CUDA
+    InitCUDADartCaches();
+#endif  // USE_CUDA
+  }
+
+  void AddValidDataset(const Dataset* valid_data,
+                       const std::vector<const Metric*>& valid_metrics) override {
+    GBDT::AddValidDataset(valid_data, valid_metrics);
+#ifdef USE_CUDA
+    if (UseCUDADartCache()) {
+      auto cache = std::unique_ptr<CUDADartLeafCache>(new CUDADartLeafCache());
+      cache->Init(valid_data->num_data(), 256ULL << 20);
+      cuda_valid_caches_.push_back(std::move(cache));
+    }
+#endif  // USE_CUDA
   }
 
   void ResetConfig(const Config* config) override {
@@ -149,9 +177,9 @@ class DART: public GBDT {
       for (int cur_tree_id = 0; cur_tree_id < num_tree_per_iteration_; ++cur_tree_id) {
         auto curr_tree = i * num_tree_per_iteration_ + cur_tree_id;
         models_[curr_tree]->Shrinkage(-1.0);
-        train_score_updater_->AddScore(models_[curr_tree].get(), cur_tree_id);
       }
     }
+    ApplyDroppedTreesToTrainScore();
     if (!drop_index_.empty()) {
       InvalidateFlatForest();
     }
@@ -171,9 +199,9 @@ class DART: public GBDT {
       for (int cur_tree_id = 0; cur_tree_id < num_tree_per_iteration_; ++cur_tree_id) {
         auto curr_tree = i * num_tree_per_iteration_ + cur_tree_id;
         models_[curr_tree]->Shrinkage(-1.0);
-        train_score_updater_->AddScore(models_[curr_tree].get(), cur_tree_id);
       }
     }
+    ApplyDroppedTreesToTrainScore();
     if (!drop_index_.empty()) {
       InvalidateFlatForest();
     }
@@ -195,43 +223,186 @@ class DART: public GBDT {
       for (auto i : drop_index_) {
         for (int cur_tree_id = 0; cur_tree_id < num_tree_per_iteration_; ++cur_tree_id) {
           auto curr_tree = i * num_tree_per_iteration_ + cur_tree_id;
-          // update validation score
           models_[curr_tree]->Shrinkage(1.0f / (k + 1.0f));
-          for (auto& score_updater : valid_score_updater_) {
-            score_updater->AddScore(models_[curr_tree].get(), cur_tree_id);
-          }
-          // update training score
+        }
+      }
+      ApplyDroppedTreesToValidScores();
+      for (auto i : drop_index_) {
+        for (int cur_tree_id = 0; cur_tree_id < num_tree_per_iteration_; ++cur_tree_id) {
+          auto curr_tree = i * num_tree_per_iteration_ + cur_tree_id;
           models_[curr_tree]->Shrinkage(-k);
-          train_score_updater_->AddScore(models_[curr_tree].get(), cur_tree_id);
         }
         if (!config_->uniform_drop) {
           sum_weight_ -= tree_weight_[i - num_init_iteration_] * (1.0f / (k + 1.0f));
           tree_weight_[i - num_init_iteration_] *= (k / (k + 1.0f));
         }
       }
+      ApplyDroppedTreesToTrainScore();
     } else {
       for (auto i : drop_index_) {
         for (int cur_tree_id = 0; cur_tree_id < num_tree_per_iteration_; ++cur_tree_id) {
           auto curr_tree = i * num_tree_per_iteration_ + cur_tree_id;
-          // update validation score
           models_[curr_tree]->Shrinkage(shrinkage_rate_);
-          for (auto& score_updater : valid_score_updater_) {
-            score_updater->AddScore(models_[curr_tree].get(), cur_tree_id);
-          }
-          // update training score
+        }
+      }
+      ApplyDroppedTreesToValidScores();
+      for (auto i : drop_index_) {
+        for (int cur_tree_id = 0; cur_tree_id < num_tree_per_iteration_; ++cur_tree_id) {
+          auto curr_tree = i * num_tree_per_iteration_ + cur_tree_id;
           models_[curr_tree]->Shrinkage(-k / config_->learning_rate);
-          train_score_updater_->AddScore(models_[curr_tree].get(), cur_tree_id);
         }
         if (!config_->uniform_drop) {
-          sum_weight_ -= tree_weight_[i - num_init_iteration_] * (1.0f / (k + config_->learning_rate));;
+          sum_weight_ -= tree_weight_[i - num_init_iteration_] * (1.0f / (k + config_->learning_rate));
           tree_weight_[i - num_init_iteration_] *= (k / (k + config_->learning_rate));
         }
       }
+      ApplyDroppedTreesToTrainScore();
     }
     if (!drop_index_.empty()) {
       InvalidateFlatForest();
     }
   }
+
+  void UpdateScore(const Tree* tree, const int cur_tree_id) override {
+    GBDT::UpdateScore(tree, cur_tree_id);
+#ifdef USE_CUDA
+    if (UseCUDADartCache() && tree != nullptr && tree->is_cuda_tree()) {
+      const CUDATree* cuda_tree = reinterpret_cast<const CUDATree*>(tree);
+      const int tree_idx = static_cast<int>(models_.size());
+      const int* in_bag_leaf_map =
+          (!data_sample_strategy_->is_use_subset() && tree_learner_ != nullptr)
+              ? tree_learner_->CUDATrainingLeafMap()
+              : nullptr;
+      const data_size_t bag_cnt = data_sample_strategy_->bag_data_cnt();
+      const data_size_t* bag_idx =
+          (bag_cnt < num_data_) ? data_sample_strategy_->cuda_bag_data_indices().RawDataReadOnly() : nullptr;
+      cuda_train_cache_->CaptureFromTrainingTree(
+          tree_idx, cuda_tree, train_data_, in_bag_leaf_map, bag_idx, bag_cnt);
+      for (size_t v = 0; v < valid_score_updater_.size() && v < cuda_valid_caches_.size(); ++v) {
+        if (cuda_valid_caches_[v] != nullptr) {
+          cuda_valid_caches_[v]->CaptureFromTree(tree_idx, cuda_tree, valid_score_updater_[v]->data());
+        }
+      }
+    }
+#endif  // USE_CUDA
+  }
+
+  void ApplyDroppedTreesToTrainScore() {
+    if (drop_index_.empty()) {
+      return;
+    }
+#ifdef USE_CUDA
+    double* d_score = UseCUDADartCache() ? train_score_updater_->mutable_cuda_score() : nullptr;
+    if (d_score != nullptr) {
+      std::vector<int> cached_idx;
+      std::vector<const Tree*> cached_trees;
+      cached_idx.reserve(drop_index_.size());
+      cached_trees.reserve(drop_index_.size());
+      for (int cur_tree_id = 0; cur_tree_id < num_tree_per_iteration_; ++cur_tree_id) {
+        cached_idx.clear();
+        cached_trees.clear();
+        for (auto i : drop_index_) {
+          const int curr_tree = i * num_tree_per_iteration_ + cur_tree_id;
+          if (cuda_train_cache_->IsCached(curr_tree)) {
+            cached_idx.push_back(curr_tree);
+            cached_trees.push_back(models_[curr_tree].get());
+          } else {
+            train_score_updater_->AddScore(models_[curr_tree].get(), cur_tree_id);
+          }
+        }
+        if (!cached_idx.empty()) {
+          cuda_train_cache_->ApplyFusedScoreDelta(
+              cached_idx, cached_trees, d_score + static_cast<size_t>(cur_tree_id) * num_data_);
+        }
+      }
+      return;
+    }
+#endif  // USE_CUDA
+    for (auto i : drop_index_) {
+      for (int cur_tree_id = 0; cur_tree_id < num_tree_per_iteration_; ++cur_tree_id) {
+        auto curr_tree = i * num_tree_per_iteration_ + cur_tree_id;
+        train_score_updater_->AddScore(models_[curr_tree].get(), cur_tree_id);
+      }
+    }
+  }
+
+  void ApplyDroppedTreesToValidScores() {
+    if (drop_index_.empty() || valid_score_updater_.empty()) {
+      return;
+    }
+#ifdef USE_CUDA
+    if (UseCUDADartCache()) {
+      std::vector<int> cached_idx;
+      std::vector<const Tree*> cached_trees;
+      cached_idx.reserve(drop_index_.size());
+      cached_trees.reserve(drop_index_.size());
+      for (size_t v = 0; v < valid_score_updater_.size(); ++v) {
+        double* d_score = valid_score_updater_[v]->mutable_cuda_score();
+        CUDADartLeafCache* vcache = (v < cuda_valid_caches_.size()) ? cuda_valid_caches_[v].get() : nullptr;
+        if (d_score != nullptr && vcache != nullptr) {
+          const data_size_t v_n = valid_score_updater_[v]->num_data();
+          for (int cur_tree_id = 0; cur_tree_id < num_tree_per_iteration_; ++cur_tree_id) {
+            cached_idx.clear();
+            cached_trees.clear();
+            for (auto i : drop_index_) {
+              const int curr_tree = i * num_tree_per_iteration_ + cur_tree_id;
+              if (vcache->IsCached(curr_tree)) {
+                cached_idx.push_back(curr_tree);
+                cached_trees.push_back(models_[curr_tree].get());
+              } else {
+                valid_score_updater_[v]->AddScore(models_[curr_tree].get(), cur_tree_id);
+              }
+            }
+            if (!cached_idx.empty()) {
+              vcache->ApplyFusedScoreDelta(
+                  cached_idx, cached_trees, d_score + static_cast<size_t>(cur_tree_id) * v_n);
+            }
+          }
+        } else {
+          for (auto i : drop_index_) {
+            for (int cur_tree_id = 0; cur_tree_id < num_tree_per_iteration_; ++cur_tree_id) {
+              auto curr_tree = i * num_tree_per_iteration_ + cur_tree_id;
+              valid_score_updater_[v]->AddScore(models_[curr_tree].get(), cur_tree_id);
+            }
+          }
+        }
+      }
+      return;
+    }
+#endif  // USE_CUDA
+    for (auto i : drop_index_) {
+      for (int cur_tree_id = 0; cur_tree_id < num_tree_per_iteration_; ++cur_tree_id) {
+        auto curr_tree = i * num_tree_per_iteration_ + cur_tree_id;
+        for (auto& score_updater : valid_score_updater_) {
+          score_updater->AddScore(models_[curr_tree].get(), cur_tree_id);
+        }
+      }
+    }
+  }
+
+#ifdef USE_CUDA
+  bool UseCUDADartCache() const {
+    return boosting_on_gpu_ && config_ != nullptr &&
+           config_->device_type == std::string("cuda") &&
+           !config_->linear_tree && leaf_value_dim_ == 1 &&
+           cuda_train_cache_ != nullptr;
+  }
+
+  void InitCUDADartCaches() {
+    cuda_valid_caches_.clear();
+    if (boosting_on_gpu_ && config_ != nullptr &&
+        config_->device_type == std::string("cuda") &&
+        !config_->linear_tree && leaf_value_dim_ == 1) {
+      cuda_train_cache_.reset(new CUDADartLeafCache());
+      cuda_train_cache_->Init(num_data_, 1ULL << 30);
+    } else {
+      cuda_train_cache_.reset();
+    }
+  }
+
+  std::unique_ptr<CUDADartLeafCache> cuda_train_cache_;
+  std::vector<std::unique_ptr<CUDADartLeafCache>> cuda_valid_caches_;
+#endif  // USE_CUDA
   /*! \brief The weights of all trees, used to choose drop trees */
   std::vector<double> tree_weight_;
   /*! \brief sum weights of all trees */

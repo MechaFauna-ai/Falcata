@@ -1463,6 +1463,16 @@ void CUDASingleGPUTreeLearner::RestoreBagOrder() {
   cuda_data_partition_->RestoreBagOrder();
 }
 
+const int* CUDASingleGPUTreeLearner::CUDATrainingLeafMap() const {
+  if (config_->post_prune_gamma > 0.0) {
+    return nullptr;
+  }
+  if (seq_eval_deferred_leaf_map_) {
+    EnsureLeafMapMaterialized();
+  }
+  return cuda_data_partition_->cuda_data_index_to_leaf_index();
+}
+
 bool CUDASingleGPUTreeLearner::HybridGrowthUsable() const {
   // Insufficient fixed shared memory: the existing classic per-pair kernels are deterministic for every layout.
   if (cuda_histogram_constructor_ != nullptr && cuda_histogram_constructor_->NonquantClassicFallback()) {

@@ -52,6 +52,10 @@ class CUDAScoreUpdater: public ScoreUpdater {
     }
   }
 
+  double* mutable_cuda_score() override {
+    return boosting_on_cuda_ ? cuda_score_.RawData() : nullptr;
+  }
+
   /*! \brief Disable copy */
   CUDAScoreUpdater& operator=(const CUDAScoreUpdater&) = delete;
 
