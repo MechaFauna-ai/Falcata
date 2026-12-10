@@ -73,6 +73,9 @@ CUDADataPartition::~CUDADataPartition() {
   if (pinned_split_info_ != nullptr) {
     CUDASUCCESS_OR_FATAL(cudaFreeHost(pinned_split_info_));
   }
+  if (pinned_post_prune_map_ != nullptr) {
+    CUDASUCCESS_OR_FATAL(cudaFreeHost(pinned_post_prune_map_));
+  }
   ReleaseSeqEvalStaging();
 }
 
@@ -80,6 +83,8 @@ void CUDADataPartition::Init() {
   level_shared_gaps_valid_ = false;  // cuda_plan key gap_copy_once: writes outside the batched level apply
   pending_device_level_role_undo_ = false;
   level_partition_pending_ = false;  // cuda_plan key final_map_only
+  pending_post_prune_new_leaves_ = 0;
+  post_prune_leaf_map_active_ = false;
   cuda_raw_quant_gh_ = nullptr;
   leaf_gh_valid_ = false;
   // allocate CUDA memory
@@ -124,6 +129,8 @@ void CUDADataPartition::Init() {
 }
 
 void CUDADataPartition::BeforeTrain() {
+  pending_post_prune_new_leaves_ = 0;
+  post_prune_leaf_map_active_ = false;
   if (use_bagging_) {
     EnsureLevelPartitioned();  // cuda_plan key final_map_only: the bagged tree starts from the index array as left
   } else if (level_partition_pending_ && pending_device_level_role_undo_) {
@@ -865,6 +872,8 @@ void CUDADataPartition::CalcBlockDim(const data_size_t num_data_in_leaf) {
 }
 
 void CUDADataPartition::SetUsedDataIndices(const data_size_t* used_indices, const data_size_t num_used_indices) {
+  pending_post_prune_new_leaves_ = 0;
+  post_prune_leaf_map_active_ = false;
   if (used_indices == nullptr) {
     // bagging turned off by a parameter reset: train on every row again (BeforeTrain refills the identity
     // indices) and forget the bag, whose buffer the sample strategy frees next
@@ -889,6 +898,8 @@ void CUDADataPartition::SetUsedDataIndices(const data_size_t* used_indices, cons
 }
 
 void CUDADataPartition::ResetTrainingData(const Dataset* train_data, const int num_total_bin, hist_t* cuda_hist) {
+  pending_post_prune_new_leaves_ = 0;
+  post_prune_leaf_map_active_ = false;
   pending_device_level_role_undo_ = false;
   level_partition_pending_ = false;  // cuda_plan key final_map_only: the index arrays are rebuilt
   level_shared_gaps_valid_ = false;  // cuda_plan key gap_copy_once: writes outside the batched level apply
@@ -932,6 +943,8 @@ void CUDADataPartition::ResetTrainingData(const Dataset* train_data, const int n
 }
 
 void CUDADataPartition::ResetConfig(const Config* config, hist_t* cuda_hist) {
+  pending_post_prune_new_leaves_ = 0;
+  post_prune_leaf_map_active_ = false;
   EnsureLevelPartitioned();  // consume saved scratch/creation-time repair geometry before any resize
   num_threads_ = OMP_NUM_THREADS();
   num_leaves_ = config->num_leaves;
@@ -946,6 +959,8 @@ void CUDADataPartition::ResetConfig(const Config* config, hist_t* cuda_hist) {
 }
 
 void CUDADataPartition::ResetByLeafPred(const std::vector<int>& leaf_pred, int num_leaves) {
+  pending_post_prune_new_leaves_ = 0;
+  post_prune_leaf_map_active_ = false;
   EnsureLevelPartitioned();  // map replacement does NOT reconstruct windows used by smoothed refit
   pending_device_level_role_undo_ = false;
   level_partition_pending_ = false;  // the old assignment is now materialized before replacement

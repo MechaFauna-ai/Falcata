@@ -293,6 +293,19 @@ Tree* SerialTreeLearner::Train(const score_t* gradients, const score_t *hessians
     cur_depth = std::max(cur_depth, tree->leaf_depth(left_leaf));
   }
 
+  if (config_->post_prune_gamma > 0.0 && tree->num_leaves() > 1) {
+    const int orig_num_leaves = tree->num_leaves();
+    std::vector<int> old_to_new_leaf;
+    const int pruned = tree->PostPrune(config_->post_prune_gamma, &old_to_new_leaf);
+    if (pruned > 0) {
+      data_partition_->MergeLeaves(orig_num_leaves, tree->num_leaves(), old_to_new_leaf);
+      cur_depth = 0;
+      for (int i = 0; i < tree->num_leaves(); ++i) {
+        cur_depth = std::max(cur_depth, tree->leaf_depth(i));
+      }
+    }
+  }
+
   Log::Debug("Trained a tree with leaves = %d and depth = %d", tree->num_leaves(), cur_depth);
   return tree.release();
 }

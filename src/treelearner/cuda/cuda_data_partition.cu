@@ -2736,6 +2736,11 @@ void CUDADataPartition::LaunchLevelGapCopyKernel(const int num_splits, const int
 
 void CUDADataPartition::EnsureLevelPartitioned() {
   if (!level_partition_pending_) {
+    if (pending_post_prune_new_leaves_ > 0) {
+      const int nl = pending_post_prune_new_leaves_;
+      pending_post_prune_new_leaves_ = 0;
+      LaunchMergePostPrunedLeafWindows(pending_post_prune_map_, nl);
+    }
     return;
   }
   // cuda_plan key final_map_only: a reader of the child windows after all -- run the level's partition now from
@@ -2750,6 +2755,286 @@ void CUDADataPartition::EnsureLevelPartitioned() {
   cuda_leaf_gh_.Swap(&cuda_out_leaf_gh_);
   leaf_gh_valid_ = false;
   level_shared_gaps_valid_ = false;
+  if (pending_post_prune_new_leaves_ > 0) {
+    const int nl = pending_post_prune_new_leaves_;
+    pending_post_prune_new_leaves_ = 0;
+    LaunchMergePostPrunedLeafWindows(pending_post_prune_map_, nl);
+  }
+}
+
+namespace {
+
+template <bool USE_BAGGING, bool USE_SMEM>
+__global__ void RemapPostPrunedLeafMapKernel(
+  const data_size_t* __restrict__ used_indices,
+  const int* __restrict__ old_to_new,
+  const int orig_num_leaves,
+  int* __restrict__ leaf_map,
+  const data_size_t num_rows) {
+  extern __shared__ int s_map[];
+  if constexpr (USE_SMEM) {
+    for (int i = static_cast<int>(threadIdx.x); i < orig_num_leaves; i += static_cast<int>(blockDim.x)) {
+      s_map[i] = old_to_new[i];
+    }
+    __syncthreads();
+  }
+  const data_size_t stride = static_cast<data_size_t>(gridDim.x) * static_cast<data_size_t>(blockDim.x);
+  for (data_size_t idx = static_cast<data_size_t>(blockIdx.x) * static_cast<data_size_t>(blockDim.x) +
+                         static_cast<data_size_t>(threadIdx.x);
+       idx < num_rows; idx += stride) {
+    const data_size_t row = USE_BAGGING ? used_indices[idx] : idx;
+    const int old_leaf = leaf_map[row];
+    leaf_map[row] = USE_SMEM ? s_map[old_leaf] : __ldg(old_to_new + old_leaf);
+  }
+}
+
+__global__ void MergePostPrunedLeafWindowsSmemKernel(
+  const int* __restrict__ old_to_new,
+  const int orig_num_leaves,
+  const int new_num_leaves,
+  data_size_t* __restrict__ leaf_data_start,
+  data_size_t* __restrict__ leaf_num_data,
+  data_size_t* __restrict__ leaf_data_end) {
+  extern __shared__ data_size_t s_buf[];
+  data_size_t* s_start = s_buf;
+  data_size_t* s_count = s_buf + new_num_leaves;
+  for (int nl = static_cast<int>(threadIdx.x); nl < new_num_leaves; nl += static_cast<int>(blockDim.x)) {
+    s_start[nl] = INT_MAX;
+    s_count[nl] = 0;
+  }
+  __syncthreads();
+  for (int old_l = static_cast<int>(threadIdx.x); old_l < orig_num_leaves; old_l += static_cast<int>(blockDim.x)) {
+    const data_size_t cnt = leaf_num_data[old_l];
+    if (cnt > 0) {
+      const int nl = old_to_new[old_l];
+      const data_size_t st = leaf_data_start[old_l];
+      atomicMin(&s_start[nl], st);
+      atomicAdd(&s_count[nl], cnt);
+    }
+  }
+  __syncthreads();
+  for (int nl = static_cast<int>(threadIdx.x); nl < new_num_leaves; nl += static_cast<int>(blockDim.x)) {
+    const data_size_t cnt = s_count[nl];
+    const data_size_t st = cnt > 0 ? s_start[nl] : 0;
+    leaf_data_start[nl] = st;
+    leaf_num_data[nl] = cnt;
+    leaf_data_end[nl] = st + cnt;
+  }
+  for (int l = new_num_leaves + static_cast<int>(threadIdx.x); l < orig_num_leaves; l += static_cast<int>(blockDim.x)) {
+    leaf_data_start[l] = 0;
+    leaf_num_data[l] = 0;
+    leaf_data_end[l] = 0;
+  }
+}
+
+__global__ void MergePostPrunedLeafWindowsGlobalInitKernel(
+  const int new_num_leaves,
+  data_size_t* __restrict__ new_start,
+  data_size_t* __restrict__ new_count) {
+  const int nl = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+  if (nl < new_num_leaves) {
+    new_start[nl] = INT_MAX;
+    new_count[nl] = 0;
+  }
+}
+
+__global__ void MergePostPrunedLeafWindowsGlobalAccumKernel(
+  const int* __restrict__ old_to_new,
+  const int orig_num_leaves,
+  const data_size_t* __restrict__ leaf_data_start,
+  const data_size_t* __restrict__ leaf_num_data,
+  data_size_t* __restrict__ new_start,
+  data_size_t* __restrict__ new_count) {
+  const int old_l = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+  if (old_l < orig_num_leaves) {
+    const data_size_t cnt = leaf_num_data[old_l];
+    if (cnt > 0) {
+      const int nl = old_to_new[old_l];
+      atomicMin(&new_start[nl], leaf_data_start[old_l]);
+      atomicAdd(&new_count[nl], cnt);
+    }
+  }
+}
+
+__global__ void MergePostPrunedLeafWindowsGlobalWriteKernel(
+  const int orig_num_leaves,
+  const int new_num_leaves,
+  const data_size_t* __restrict__ new_start,
+  const data_size_t* __restrict__ new_count,
+  data_size_t* __restrict__ leaf_data_start,
+  data_size_t* __restrict__ leaf_num_data,
+  data_size_t* __restrict__ leaf_data_end) {
+  const int idx = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+  if (idx < new_num_leaves) {
+    const data_size_t cnt = new_count[idx];
+    const data_size_t st = cnt > 0 ? new_start[idx] : 0;
+    leaf_data_start[idx] = st;
+    leaf_num_data[idx] = cnt;
+    leaf_data_end[idx] = st + cnt;
+  } else if (idx < orig_num_leaves) {
+    leaf_data_start[idx] = 0;
+    leaf_num_data[idx] = 0;
+    leaf_data_end[idx] = 0;
+  }
+}
+
+}  // namespace
+
+void CUDADataPartition::UploadPostPruneMapAsync(const std::vector<int>& old_to_new_leaf) {
+  const size_t n = old_to_new_leaf.size();
+  if (n == 0) {
+    return;
+  }
+  if (cuda_post_prune_map_.Size() < n) {
+    cuda_post_prune_map_.Resize(n);
+  }
+  if (pinned_post_prune_map_cap_ < n) {
+    if (pinned_post_prune_map_ != nullptr) {
+      if (exec_stream_ != nullptr) {
+        CUDASUCCESS_OR_FATAL(cudaStreamSynchronize(exec_stream_));
+      } else {
+        SynchronizeCUDADevice(__FILE__, __LINE__);
+      }
+      CUDASUCCESS_OR_FATAL(cudaFreeHost(pinned_post_prune_map_));
+      pinned_post_prune_map_ = nullptr;
+      pinned_post_prune_map_cap_ = 0;
+    }
+    const size_t cap = std::max<size_t>(n, std::max<size_t>(static_cast<size_t>(num_leaves_), 256));
+    CUDASUCCESS_OR_FATAL(cudaHostAlloc(reinterpret_cast<void**>(&pinned_post_prune_map_),
+                                       cap * sizeof(int), cudaHostAllocDefault));
+    pinned_post_prune_map_cap_ = cap;
+  }
+  std::memcpy(pinned_post_prune_map_, old_to_new_leaf.data(), n * sizeof(int));
+  CopyFromHostToCUDADeviceAsync<int>(cuda_post_prune_map_.RawData(), pinned_post_prune_map_,
+                                     n, exec_stream_, __FILE__, __LINE__);
+}
+
+void CUDADataPartition::LaunchMergePostPrunedLeafWindows(
+  const std::vector<int>& old_to_new_leaf, const int new_num_leaves) {
+  const int orig_num_leaves = static_cast<int>(old_to_new_leaf.size());
+  if (orig_num_leaves <= 0 || new_num_leaves <= 0) {
+    return;
+  }
+  UploadPostPruneMapAsync(old_to_new_leaf);
+  constexpr int kMaxSmemLeaves = 4096;
+  if (new_num_leaves <= kMaxSmemLeaves) {
+    const size_t smem_bytes = 2 * static_cast<size_t>(new_num_leaves) * sizeof(data_size_t);
+    MergePostPrunedLeafWindowsSmemKernel<<<1, 256, smem_bytes, exec_stream_>>>(
+      cuda_post_prune_map_.RawDataReadOnly(), orig_num_leaves, new_num_leaves,
+      cuda_leaf_data_start_.RawData(), cuda_leaf_num_data_.RawData(), cuda_leaf_data_end_.RawData());
+  } else {
+    if (cuda_post_prune_new_start_.Size() < static_cast<size_t>(new_num_leaves)) {
+      cuda_post_prune_new_start_.Resize(static_cast<size_t>(new_num_leaves));
+      cuda_post_prune_new_count_.Resize(static_cast<size_t>(new_num_leaves));
+    }
+    const int init_blocks = (new_num_leaves + 255) / 256;
+    const int orig_blocks = (orig_num_leaves + 255) / 256;
+    MergePostPrunedLeafWindowsGlobalInitKernel<<<init_blocks, 256, 0, exec_stream_>>>(
+      new_num_leaves, cuda_post_prune_new_start_.RawData(), cuda_post_prune_new_count_.RawData());
+    MergePostPrunedLeafWindowsGlobalAccumKernel<<<orig_blocks, 256, 0, exec_stream_>>>(
+      cuda_post_prune_map_.RawDataReadOnly(), orig_num_leaves,
+      cuda_leaf_data_start_.RawDataReadOnly(), cuda_leaf_num_data_.RawDataReadOnly(),
+      cuda_post_prune_new_start_.RawData(), cuda_post_prune_new_count_.RawData());
+    MergePostPrunedLeafWindowsGlobalWriteKernel<<<orig_blocks, 256, 0, exec_stream_>>>(
+      orig_num_leaves, new_num_leaves,
+      cuda_post_prune_new_start_.RawDataReadOnly(), cuda_post_prune_new_count_.RawDataReadOnly(),
+      cuda_leaf_data_start_.RawData(), cuda_leaf_num_data_.RawData(), cuda_leaf_data_end_.RawData());
+  }
+  CUDASUCCESS_OR_FATAL(cudaGetLastError());
+  cur_num_leaves_ = new_num_leaves;
+}
+
+void CUDADataPartition::RemapPostPrunedLeaves(
+  const std::vector<int>& old_to_new_leaf, const int new_num_leaves,
+  const bool remap_leaf_map, const bool merge_windows_now, const bool eager_remap_leaf_map) {
+  const int orig_num_leaves = static_cast<int>(old_to_new_leaf.size());
+  if (orig_num_leaves <= 0 || new_num_leaves <= 0) {
+    return;
+  }
+  const bool do_merge_now = merge_windows_now || !level_partition_pending_;
+  if (merge_windows_now && level_partition_pending_) {
+    pending_post_prune_new_leaves_ = 0;
+    EnsureLevelPartitioned();
+  }
+  const bool need_upload = remap_leaf_map || do_merge_now;
+  if (need_upload) {
+    UploadPostPruneMapAsync(old_to_new_leaf);
+  }
+  if (remap_leaf_map) {
+    if (!eager_remap_leaf_map) {
+      // Zero-cost hot path: fold old_to_new lookup into AddPredictionToScoreMappedKernel's shared memory,
+      // eliminating the full-dataset read+write pass over cuda_data_index_to_leaf_index_.
+      post_prune_leaf_map_active_ = true;
+      post_prune_orig_num_leaves_ = orig_num_leaves;
+    } else {
+      post_prune_leaf_map_active_ = false;
+      const data_size_t num_rows = root_num_data();
+      if (num_rows > 0) {
+        constexpr int kBlock = 256;
+        constexpr int kMaxBlocks = 2048;
+        constexpr int kMaxSmemMap = 8192;
+        const int blocks_needed = static_cast<int>((num_rows + kBlock - 1) / kBlock);
+        const int num_blocks = blocks_needed < kMaxBlocks ? blocks_needed : kMaxBlocks;
+        if (orig_num_leaves <= kMaxSmemMap) {
+          const size_t smem_bytes = static_cast<size_t>(orig_num_leaves) * sizeof(int);
+          if (use_bagging_) {
+            RemapPostPrunedLeafMapKernel<true, true><<<num_blocks, kBlock, smem_bytes, exec_stream_>>>(
+              used_indices_, cuda_post_prune_map_.RawDataReadOnly(), orig_num_leaves,
+              cuda_data_index_to_leaf_index_.RawData(), num_rows);
+          } else {
+            RemapPostPrunedLeafMapKernel<false, true><<<num_blocks, kBlock, smem_bytes, exec_stream_>>>(
+              nullptr, cuda_post_prune_map_.RawDataReadOnly(), orig_num_leaves,
+              cuda_data_index_to_leaf_index_.RawData(), num_rows);
+          }
+        } else {
+          if (use_bagging_) {
+            RemapPostPrunedLeafMapKernel<true, false><<<num_blocks, kBlock, 0, exec_stream_>>>(
+              used_indices_, cuda_post_prune_map_.RawDataReadOnly(), orig_num_leaves,
+              cuda_data_index_to_leaf_index_.RawData(), num_rows);
+          } else {
+            RemapPostPrunedLeafMapKernel<false, false><<<num_blocks, kBlock, 0, exec_stream_>>>(
+              nullptr, cuda_post_prune_map_.RawDataReadOnly(), orig_num_leaves,
+              cuda_data_index_to_leaf_index_.RawData(), num_rows);
+          }
+        }
+        CUDASUCCESS_OR_FATAL(cudaGetLastError());
+      }
+    }
+  } else {
+    post_prune_leaf_map_active_ = false;
+  }
+  if (do_merge_now) {
+    pending_post_prune_new_leaves_ = 0;
+    constexpr int kMaxSmemLeaves = 4096;
+    if (new_num_leaves <= kMaxSmemLeaves) {
+      const size_t smem_bytes = 2 * static_cast<size_t>(new_num_leaves) * sizeof(data_size_t);
+      MergePostPrunedLeafWindowsSmemKernel<<<1, 256, smem_bytes, exec_stream_>>>(
+        cuda_post_prune_map_.RawDataReadOnly(), orig_num_leaves, new_num_leaves,
+        cuda_leaf_data_start_.RawData(), cuda_leaf_num_data_.RawData(), cuda_leaf_data_end_.RawData());
+    } else {
+      if (cuda_post_prune_new_start_.Size() < static_cast<size_t>(new_num_leaves)) {
+        cuda_post_prune_new_start_.Resize(static_cast<size_t>(new_num_leaves));
+        cuda_post_prune_new_count_.Resize(static_cast<size_t>(new_num_leaves));
+      }
+      const int init_blocks = (new_num_leaves + 255) / 256;
+      const int orig_blocks = (orig_num_leaves + 255) / 256;
+      MergePostPrunedLeafWindowsGlobalInitKernel<<<init_blocks, 256, 0, exec_stream_>>>(
+        new_num_leaves, cuda_post_prune_new_start_.RawData(), cuda_post_prune_new_count_.RawData());
+      MergePostPrunedLeafWindowsGlobalAccumKernel<<<orig_blocks, 256, 0, exec_stream_>>>(
+        cuda_post_prune_map_.RawDataReadOnly(), orig_num_leaves,
+        cuda_leaf_data_start_.RawDataReadOnly(), cuda_leaf_num_data_.RawDataReadOnly(),
+        cuda_post_prune_new_start_.RawData(), cuda_post_prune_new_count_.RawData());
+      MergePostPrunedLeafWindowsGlobalWriteKernel<<<orig_blocks, 256, 0, exec_stream_>>>(
+        orig_num_leaves, new_num_leaves,
+        cuda_post_prune_new_start_.RawDataReadOnly(), cuda_post_prune_new_count_.RawDataReadOnly(),
+        cuda_leaf_data_start_.RawData(), cuda_leaf_num_data_.RawData(), cuda_leaf_data_end_.RawData());
+    }
+    CUDASUCCESS_OR_FATAL(cudaGetLastError());
+    cur_num_leaves_ = new_num_leaves;
+  } else {
+    pending_post_prune_map_ = old_to_new_leaf;
+    pending_post_prune_new_leaves_ = new_num_leaves;
+  }
 }
 
 
@@ -2884,15 +3169,63 @@ __global__ void AddPredictionToScoreVectorKernel(
   }
 }
 
+template <bool USE_BAGGING, bool USE_SMEM>
+__global__ void AddPredictionToScoreMappedKernel(
+  const data_size_t* __restrict__ data_indices_in_leaf,
+  const double* __restrict__ leaf_value,
+  const int* __restrict__ old_to_new,
+  const int orig_num_leaves,
+  double* __restrict__ cuda_scores,
+  const int* __restrict__ cuda_data_index_to_leaf_index,
+  const data_size_t num_data) {
+  PdlWaitForProducer();  // cuda_plan key pdl_level_chain: the kernel before it on the stream is complete and visible
+  extern __shared__ double s_leaf_val[];
+  if constexpr (USE_SMEM) {
+    for (int l = static_cast<int>(threadIdx.x); l < orig_num_leaves; l += static_cast<int>(blockDim.x)) {
+      s_leaf_val[l] = leaf_value[old_to_new[l]];
+    }
+    __syncthreads();
+  }
+  const data_size_t local_data_index = static_cast<data_size_t>(blockIdx.x * blockDim.x + threadIdx.x);
+  if (local_data_index < num_data) {
+    if constexpr (USE_BAGGING) {
+      const data_size_t data_index = data_indices_in_leaf[local_data_index];
+      const int old_leaf = cuda_data_index_to_leaf_index[data_index];
+      cuda_scores[data_index] += USE_SMEM ? s_leaf_val[old_leaf] : leaf_value[__ldg(old_to_new + old_leaf)];
+    } else {
+      const int old_leaf = cuda_data_index_to_leaf_index[local_data_index];
+      cuda_scores[local_data_index] += USE_SMEM ? s_leaf_val[old_leaf] : leaf_value[__ldg(old_to_new + old_leaf)];
+    }
+  }
+}
+
 void CUDADataPartition::LaunchAddPredictionToScoreKernel(const double* leaf_value, double* cuda_scores) {
   global_timer.Start("CUDADataPartition::AddPredictionToScoreKernel");
   const data_size_t num_data_in_root = root_num_data();
   const int num_blocks = (num_data_in_root + FILL_INDICES_BLOCK_SIZE_DATA_PARTITION - 1) / FILL_INDICES_BLOCK_SIZE_DATA_PARTITION;
-  // cuda_plan key pdl_level_chain: a programmatic dependent of the kernel before it (the leaf value shrinkage)
-  LaunchLevelChainKernel(PdlLevelChainEnabled(),
-    use_bagging_ ? AddPredictionToScoreKernel<true> : AddPredictionToScoreKernel<false>, dim3(num_blocks),
-    dim3(FILL_INDICES_BLOCK_SIZE_DATA_PARTITION), 0, exec_stream_,
-    cuda_data_indices_.RawData(), leaf_value, cuda_scores, cuda_data_index_to_leaf_index_.RawData(), num_data_in_root);
+  if (!post_prune_leaf_map_active_) {
+    // cuda_plan key pdl_level_chain: a programmatic dependent of the kernel before it (the leaf value shrinkage)
+    LaunchLevelChainKernel(PdlLevelChainEnabled(),
+      use_bagging_ ? AddPredictionToScoreKernel<true> : AddPredictionToScoreKernel<false>, dim3(num_blocks),
+      dim3(FILL_INDICES_BLOCK_SIZE_DATA_PARTITION), 0, exec_stream_,
+      cuda_data_indices_.RawData(), leaf_value, cuda_scores, cuda_data_index_to_leaf_index_.RawData(), num_data_in_root);
+  } else {
+    constexpr int kMaxSmemLeaves = 4096;
+    if (post_prune_orig_num_leaves_ <= kMaxSmemLeaves) {
+      const size_t smem_bytes = static_cast<size_t>(post_prune_orig_num_leaves_) * sizeof(double);
+      LaunchLevelChainKernel(PdlLevelChainEnabled(),
+        use_bagging_ ? AddPredictionToScoreMappedKernel<true, true> : AddPredictionToScoreMappedKernel<false, true>,
+        dim3(num_blocks), dim3(FILL_INDICES_BLOCK_SIZE_DATA_PARTITION), smem_bytes, exec_stream_,
+        cuda_data_indices_.RawData(), leaf_value, cuda_post_prune_map_.RawDataReadOnly(), post_prune_orig_num_leaves_,
+        cuda_scores, cuda_data_index_to_leaf_index_.RawData(), num_data_in_root);
+    } else {
+      LaunchLevelChainKernel(PdlLevelChainEnabled(),
+        use_bagging_ ? AddPredictionToScoreMappedKernel<true, false> : AddPredictionToScoreMappedKernel<false, false>,
+        dim3(num_blocks), dim3(FILL_INDICES_BLOCK_SIZE_DATA_PARTITION), 0, exec_stream_,
+        cuda_data_indices_.RawData(), leaf_value, cuda_post_prune_map_.RawDataReadOnly(), post_prune_orig_num_leaves_,
+        cuda_scores, cuda_data_index_to_leaf_index_.RawData(), num_data_in_root);
+    }
+  }
   // cuda_plan key async_tree_start: the score's consumers (the next gradients, any host copy) are stream-ordered
   // behind this kernel, so the host need not wait for it
   if (exec_stream_ == nullptr && !AsyncTreeStart()) {

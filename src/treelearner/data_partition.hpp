@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <limits>
 #include <vector>
 
 namespace Falcata {
@@ -132,6 +133,50 @@ class DataPartition {
     CHECK(leaf_count_[leaf] == 0 || leaf_count_[right_leaf] == 0);
     leaf_count_[leaf] += leaf_count_[right_leaf];
     leaf_count_[right_leaf] = 0;
+  }
+
+  /*!
+  * \brief Merge leaf partitions after bottom-up post-pruning in O(num_leaves) with zero index copies.
+  *        Relies on the invariant that every split partitions [begin, begin + count) in place, so all
+  *        original leaves of any collapsed subtree occupy one contiguous slice of indices_.
+  */
+  void MergeLeaves(int orig_num_leaves, int new_num_leaves, const std::vector<int>& old_to_new_leaf) {
+    CHECK_EQ(static_cast<int>(old_to_new_leaf.size()), orig_num_leaves);
+    CHECK_GT(new_num_leaves, 0);
+    CHECK_LE(new_num_leaves, orig_num_leaves);
+    std::vector<data_size_t> new_begin(static_cast<size_t>(new_num_leaves), std::numeric_limits<data_size_t>::max());
+    std::vector<data_size_t> new_end(static_cast<size_t>(new_num_leaves), 0);
+    std::vector<data_size_t> new_count(static_cast<size_t>(new_num_leaves), 0);
+    for (int old_l = 0; old_l < orig_num_leaves; ++old_l) {
+      const int nl = old_to_new_leaf[old_l];
+      CHECK_GE(nl, 0);
+      CHECK_LT(nl, new_num_leaves);
+      const data_size_t cnt = leaf_count_[old_l];
+      if (cnt > 0) {
+        const data_size_t b = leaf_begin_[old_l];
+        if (b < new_begin[nl]) {
+          new_begin[nl] = b;
+        }
+        if (b + cnt > new_end[nl]) {
+          new_end[nl] = b + cnt;
+        }
+        new_count[nl] += cnt;
+      }
+    }
+    for (int nl = 0; nl < new_num_leaves; ++nl) {
+      if (new_count[nl] > 0) {
+        CHECK_EQ(new_end[nl] - new_begin[nl], new_count[nl]);
+        leaf_begin_[nl] = new_begin[nl];
+        leaf_count_[nl] = new_count[nl];
+      } else {
+        leaf_begin_[nl] = 0;
+        leaf_count_[nl] = 0;
+      }
+    }
+    for (int l = new_num_leaves; l < orig_num_leaves; ++l) {
+      leaf_begin_[l] = 0;
+      leaf_count_[l] = 0;
+    }
   }
 
   /*!

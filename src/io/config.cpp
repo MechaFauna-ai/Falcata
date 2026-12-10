@@ -586,6 +586,9 @@ void Config::CheckParamConflict(const std::unordered_map<std::string, std::strin
     if (linear_tree) {
       Log::Fatal("tree_mode=vector_leaf does not support linear_tree=true.");
     }
+    if (multi_target && post_prune_gamma > 0.0) {
+      Log::Fatal("tree_mode=vector_leaf multi-target training does not yet support post_prune_gamma > 0.");
+    }
     if (multi_target) {
       if (num_class > 16) {
         Log::Fatal("tree_mode=vector_leaf supports at most 16 targets "
@@ -830,6 +833,12 @@ void Config::CheckParamConflict(const std::unordered_map<std::string, std::strin
     // split initially, then the sampling needs to be recorded or done once again, which is currently not supported
     Log::Warning("Cannot use \"intermediate\" or \"advanced\" monotone constraints with feature fraction different from 1, auto set monotone constraints to \"basic\" method.");
     monotone_constraints_method = "basic";
+  }
+  if (post_prune_gamma > 0.0 && !monotone_constraints.empty() && monotone_constraints_method != std::string("basic")) {
+    // intermediate/advanced fit other leaves against the outputs of a subtree's leaves, so collapsing that subtree to
+    // its internal value can break monotonicity; basic bounds are fixed when a node is created, so collapsing is safe
+    Log::Fatal("post_prune_gamma > 0 only supports the \"basic\" monotone_constraints_method. Got \"%s\".",
+               monotone_constraints_method.c_str());
   }
   if (max_depth > 0 && monotone_penalty >= max_depth) {
     Log::Warning("Monotone penalty greater than tree depth. Monotone features won't be used.");
