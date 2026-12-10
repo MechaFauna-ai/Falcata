@@ -1222,6 +1222,20 @@ Objective Parameters
 
    -  parameter for the sigmoid function
 
+-  ``focal_gamma`` :raw-html:`<a id="focal_gamma" title="Permalink to this parameter" href="#focal_gamma">&#x1F517;&#xFE0E;</a>`, default = ``0.0``, type = double, constraints: ``focal_gamma >= 0.0``
+
+   -  used only in ``binary``, ``focal``, and ``multiclassova`` applications
+
+   -  focusing parameter gamma for Focal Loss (0.0 reduces to standard binary logloss; ``objective=focal`` / ``binary_focal`` / ``focal_loss`` defaults this to 2.0)
+
+-  ``focal_alpha`` :raw-html:`<a id="focal_alpha" title="Permalink to this parameter" href="#focal_alpha">&#x1F517;&#xFE0E;</a>`, default = ``-1.0``, type = double, constraints: ``focal_alpha < 1.0``
+
+   -  used only in ``binary``, ``focal``, and ``multiclassova`` applications
+
+   -  optional class-balancing factor alpha in (0, 1) for Focal Loss (positive weight alpha, negative weight 1 - alpha; negative disables)
+
+   -  **Note**: this parameter cannot be used at the same time with ``is_unbalance`` or ``scale_pos_weight``
+
 -  ``boost_from_average`` :raw-html:`<a id="boost_from_average" title="Permalink to this parameter" href="#boost_from_average">&#x1F517;&#xFE0E;</a>`, default = ``true``, type = bool
 
    -  used only in ``regression``, ``binary``, ``multiclassova`` and ``cross-entropy`` applications

@@ -112,6 +112,7 @@ nav:
       - Quantized Training & Determinism: guides/quantized-training.md
       - GPU Inference & predict_many: guides/gpu-inference.md
       - Random Forests, Vector Leaves & Linear Trees: guides/advanced-features.md
+      - Imbalanced Learning & Focal Loss: guides/imbalanced-learning.md
       - Pruning, Regularization & Constraints: guides/regularization-and-pruning.md
       - Multi-GPU & Distributed Training: guides/multi-gpu-and-distributed.md
       - Model Formats, Importers & LightGBM Compatibility: guides/formats-and-compatibility.md

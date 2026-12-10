@@ -37,6 +37,7 @@ template void CUDAPointwiseMetricInterface<TweedieMetric, CUDATweedieMetric>::In
 
 // Binary metrics
 template void CUDAPointwiseMetricInterface<BinaryLoglossMetric, CUDABinaryLoglossMetric>::Init(const Metadata& metadata, data_size_t num_data);
+template void CUDAPointwiseMetricInterface<BinaryFocalMetric, CUDABinaryFocalMetric>::Init(const Metadata& metadata, data_size_t num_data);
 template void CUDAPointwiseMetricInterface<BinaryErrorMetric, CUDABinaryErrorMetric>::Init(const Metadata& metadata, data_size_t num_data);
 
 }  // namespace Falcata

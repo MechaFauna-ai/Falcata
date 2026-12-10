@@ -311,6 +311,8 @@ const std::unordered_set<std::string>& Config::parameter_set() {
   "is_unbalance",
   "scale_pos_weight",
   "sigmoid",
+  "focal_gamma",
+  "focal_alpha",
   "boost_from_average",
   "reg_sqrt",
   "alpha",
@@ -631,6 +633,12 @@ void Config::GetMembersFromString(const std::unordered_map<std::string, std::str
   GetDouble(params, "sigmoid", &sigmoid);
   CHECK_GT(sigmoid, 0.0);
 
+  GetDouble(params, "focal_gamma", &focal_gamma);
+  CHECK_GE(focal_gamma, 0.0);
+
+  GetDouble(params, "focal_alpha", &focal_alpha);
+  CHECK_LT(focal_alpha, 1.0);
+
   GetBool(params, "boost_from_average", &boost_from_average);
 
   GetBool(params, "reg_sqrt", &reg_sqrt);
@@ -804,6 +812,8 @@ std::string Config::SaveMembersToString() const {
   str_buf << "[is_unbalance: " << is_unbalance << "]\n";
   str_buf << "[scale_pos_weight: " << scale_pos_weight << "]\n";
   str_buf << "[sigmoid: " << sigmoid << "]\n";
+  str_buf << "[focal_gamma: " << focal_gamma << "]\n";
+  str_buf << "[focal_alpha: " << focal_alpha << "]\n";
   str_buf << "[boost_from_average: " << boost_from_average << "]\n";
   str_buf << "[reg_sqrt: " << reg_sqrt << "]\n";
   str_buf << "[alpha: " << alpha << "]\n";
@@ -954,6 +964,8 @@ const std::unordered_map<std::string, std::vector<std::string>>& Config::paramet
     {"is_unbalance", {"unbalance", "unbalanced_sets"}},
     {"scale_pos_weight", {}},
     {"sigmoid", {}},
+    {"focal_gamma", {}},
+    {"focal_alpha", {}},
     {"boost_from_average", {}},
     {"reg_sqrt", {}},
     {"alpha", {}},
@@ -1107,6 +1119,8 @@ const std::unordered_map<std::string, std::string>& Config::ParameterTypes() {
     {"is_unbalance", "bool"},
     {"scale_pos_weight", "double"},
     {"sigmoid", "double"},
+    {"focal_gamma", "double"},
+    {"focal_alpha", "double"},
     {"boost_from_average", "bool"},
     {"reg_sqrt", "bool"},
     {"alpha", "double"},

@@ -1017,6 +1017,17 @@ struct Config {
   // desc = parameter for the sigmoid function
   double sigmoid = 1.0;
 
+  // check = >=0.0
+  // desc = used only in ``binary``, ``focal``, and ``multiclassova`` applications
+  // desc = focusing parameter gamma for Focal Loss (0.0 reduces to standard binary logloss; ``objective=focal`` / ``binary_focal`` / ``focal_loss`` defaults this to 2.0)
+  double focal_gamma = 0.0;
+
+  // check = <1.0
+  // desc = used only in ``binary``, ``focal``, and ``multiclassova`` applications
+  // desc = optional class-balancing factor alpha in (0, 1) for Focal Loss (positive weight alpha, negative weight 1 - alpha; negative disables)
+  // desc = **Note**: this parameter cannot be used at the same time with ``is_unbalance`` or ``scale_pos_weight``
+  double focal_alpha = -1.0;
+
   // desc = used only in ``regression``, ``binary``, ``multiclassova`` and ``cross-entropy`` applications
   // desc = adjusts initial score to the mean of labels for faster convergence
   bool boost_from_average = true;
@@ -1263,6 +1274,10 @@ struct Config {
   // SaveModelToString: a model trained wherever stays device-portable)
   bool device_type_from_auto = false;
 
+  // Tracks focal_gamma provenance: 0 = unset default, 1 = implicit 2.0 from focal alias, 2 = explicit user value.
+  // Only an implicit alias default is cleared/filled across objective resets; explicit values (including 0.0) are preserved.
+  uint8_t focal_gamma_source = 0;
+
   size_t file_load_progress_interval_bytes = size_t(10) * 1024 * 1024 * 1024;
 
   bool is_parallel = false;
@@ -1412,6 +1427,8 @@ inline std::string ParseObjectiveAlias(const std::string& type) {
   } else if (type == std::string("regression_l1") || type == std::string("mean_absolute_error")
     || type == std::string("l1") || type == std::string("mae")) {
     return "regression_l1";
+  } else if (type == std::string("focal") || type == std::string("binary_focal") || type == std::string("focal_loss")) {
+    return "binary";
   } else if (type == std::string("multiclass") || type == std::string("softmax")) {
     return "multiclass";
   } else if (type == std::string("multiclassova") || type == std::string("multiclass_ova") || type == std::string("ova") || type == std::string("ovr")) {
@@ -1440,6 +1457,8 @@ inline std::string ParseMetricAlias(const std::string& type) {
     return "l1";
   } else if (type == std::string("binary_logloss") || type == std::string("binary")) {
     return "binary_logloss";
+  } else if (type == std::string("focal") || type == std::string("binary_focal") || type == std::string("focal_loss")) {
+    return "binary_focal";
   } else if (type == std::string("ndcg") || type == std::string("lambdarank") || type == std::string("rank_xendcg")
              || type == std::string("xendcg") || type == std::string("xe_ndcg") || type == std::string("xe_ndcg_mart") || type == std::string("xendcg_mart")) {
     return "ndcg";
