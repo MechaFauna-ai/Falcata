@@ -1,7 +1,9 @@
 # coding: utf-8
 """Tests for unified uint8 row_mult sampling, Tomek Links, and Imbalanced Learning (#825, #823)."""
 
+import multiprocessing as mp
 import os
+import socket
 
 import numpy as np
 import pytest
@@ -581,3 +583,134 @@ def test_row_mult_multiclass_drops_entire_class_exact(device, objective):
     b_cleared.update()
     cleared_info = b_cleared.dump_model()["tree_info"]
     assert cleared_info[2]["num_leaves"] > 1
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("next_mode", ["clear", "binary_mask"])
+def test_row_mult_clearing_or_masking_invalidates_const_hess_cache(device, next_mode):
+    """Clearing row_mult or switching to {0,1} after >1 multiplicities must restore unit hessians."""
+    X, y = _make_regression(n=512, f=8, seed=211)
+    rng = np.random.default_rng(212)
+    # Strong >1 multiplicities so stale scaled hessians would noticeably shift later splits/leaves
+    mult_gt1 = rng.choice(np.array([0, 1, 5, 9], dtype=np.uint8), size=len(y), p=[0.2, 0.3, 0.25, 0.25])
+    if (mult_gt1 == 0).all() or not (mult_gt1 > 1).any():
+        mult_gt1[0] = 5
+    binary_mask = (np.arange(len(y)) % 3 != 0).astype(np.uint8)
+
+    ds_params = {"device": device, "min_data_in_leaf": 5, "feature_pre_filter": False}
+    d_full = flc.Dataset(X, label=y, params=ds_params).construct()
+
+    params = {
+        "objective": "regression",
+        "device": device,
+        "learning_rate": 0.2,
+        "num_leaves": 7,
+        "min_data_in_leaf": 5,
+        "deterministic": True,
+        "verbosity": -1,
+    }
+    if device == "cuda":
+        params["quant_mode"] = "none"
+
+    # Train 3 iterations with >1 multiplicities, then clear or switch to binary mask and train 4 more
+    b_test = flc.Booster(params=params, train_set=d_full)
+    b_test.set_row_mult(mult_gt1)
+    for _ in range(3):
+        b_test.update()
+    phase1_preds = b_test.predict(X)
+
+    if next_mode == "clear":
+        b_test.set_row_mult(None)
+        d_phase2 = flc.Dataset(X, label=y, init_score=phase1_preds, reference=d_full, params=ds_params).construct()
+    else:
+        b_test.set_row_mult(binary_mask)
+        active = binary_mask > 0
+        d_phase2 = flc.Dataset(
+            X[active],
+            label=y[active],
+            init_score=phase1_preds[active],
+            reference=d_full,
+            params=ds_params,
+        ).construct()
+    for _ in range(4):
+        b_test.update()
+
+    # Reference booster starts from phase1_preds with clean unit hessians (boost_from_average=False)
+    ref_params = {**params, "boost_from_average": False}
+    b_ref = flc.train(ref_params, d_phase2, num_boost_round=4)
+    expected = phase1_preds + b_ref.predict(X)
+    np.testing.assert_allclose(b_test.predict(X), expected, rtol=1e-5, atol=1e-5)
+
+
+def _free_local_ports(n: int):
+    socks = [socket.socket(socket.AF_INET, socket.SOCK_STREAM) for _ in range(n)]
+    for s in socks:
+        s.bind(("127.0.0.1", 0))
+    ports = [s.getsockname()[1] for s in socks]
+    for s in socks:
+        s.close()
+    return ports
+
+
+def _distributed_empty_bag_worker(rank: int, ports, rank1_uses_row_mult: bool, queue):
+    rng = np.random.default_rng(300 + rank)
+    n = 200
+    X = rng.integers(0, 8, size=(n, 4)).astype(np.float32)
+    y = (X[:, 0] - 0.5 * X[:, 1] + 0.1 * rng.standard_normal(n)).astype(np.float32)
+    # Rank 0 has only 1 active row in row_mult, so bagging_fraction=0.05 draws an empty local bag
+    # on most iterations while rank 1 remains non-empty (with or without row_mult set).
+    if rank == 0:
+        row_mult = np.zeros(n, dtype=np.uint8)
+        row_mult[0] = 1
+    elif rank1_uses_row_mult:
+        row_mult = np.ones(n, dtype=np.uint8)
+    else:
+        row_mult = None
+    params = {
+        "objective": "regression",
+        "device_type": "cpu",
+        "tree_learner": "data",
+        "num_machines": 2,
+        "machines": ",".join(f"127.0.0.1:{p}" for p in ports),
+        "local_listen_port": ports[rank],
+        "pre_partition": True,
+        "bagging_fraction": 0.05,
+        "bagging_freq": 1,
+        "bagging_seed": 7,
+        "num_leaves": 7,
+        "min_data_in_leaf": 2,
+        "num_threads": 1,
+        "deterministic": True,
+        "verbose": -1,
+    }
+    ds = flc.Dataset(X, label=y, params=params)
+    bst = flc.train(params, ds, num_boost_round=12, row_mult=row_mult)
+    X_eval = np.random.default_rng(999).integers(0, 8, size=(16, 4)).astype(np.float32)
+    queue.put((rank, bst.num_trees(), bst.predict(X_eval)))
+
+
+@pytest.mark.parametrize("rank1_uses_row_mult", [True, False])
+def test_row_mult_distributed_asymmetric_empty_bag_does_not_hang(rank1_uses_row_mult):
+    """Distributed CPU GBDT with row_mult + bagging must synchronize empty-bag skip decisions."""
+    ctx = mp.get_context("spawn")
+    queue = ctx.Queue()
+    ports = _free_local_ports(2)
+    procs = [
+        ctx.Process(target=_distributed_empty_bag_worker, args=(r, ports, rank1_uses_row_mult, queue)) for r in range(2)
+    ]
+    for p in procs:
+        p.start()
+    try:
+        items = [queue.get(timeout=60) for _ in procs]
+    finally:
+        for p in procs:
+            p.join(timeout=30)
+            if p.is_alive():
+                p.terminate()
+                p.join()
+    assert [p.exitcode for p in procs] == [0, 0]
+    results = {rank: (num_trees, preds) for rank, num_trees, preds in items}
+    assert results[0][0] == 12
+    assert results[1][0] == 12
+    assert np.std(results[0][1]) > 0.0
+    np.testing.assert_allclose(results[0][1], results[1][1], rtol=1e-12, atol=1e-12)
