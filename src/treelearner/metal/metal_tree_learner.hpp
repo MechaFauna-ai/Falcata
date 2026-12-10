@@ -118,6 +118,7 @@ class MetalTreeLearner : public SerialTreeLearner {
   double inv_scale_h_ = 1.0;
   bool use_packed16_ = false;
   int qbins_ = 64;
+  uint32_t packed_flush_iters_ = 1u;
   uint64_t tree_counter_ = 0;
 
   // Env-gated phase profiler (FALCATA_METAL_PROFILE=1)

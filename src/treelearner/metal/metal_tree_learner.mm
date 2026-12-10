@@ -40,7 +40,7 @@ namespace Falcata {
 
 namespace {
 
-constexpr const char* kMetalTreeLibKey = "falcata_treelearner_v3";
+constexpr const char* kMetalTreeLibKey = "falcata_treelearner_v4";
 constexpr size_t kMaxColBinsBytes = 256ULL * 1024ULL * 1024ULL;
 constexpr data_size_t kMaxI32HistRows = 2000000;
 
@@ -890,6 +890,16 @@ void MetalTreeLearner::PrepareTreeGradients(const score_t* gradients, const scor
     scale_h_ = 1.0 / h_step;
     inv_scale_h_ = h_step;
     use_packed16_ = (qbins_ <= 128);
+    {
+      const uint32_t max_qg = static_cast<uint32_t>(std::ceil(max_abs_g * scale_g_ + 1.0));
+      const uint32_t max_qh = is_constant_hessian_
+                                  ? 1u
+                                  : static_cast<uint32_t>(std::ceil(max_abs_h * scale_h_ + 1.0));
+      const uint32_t safe_g = 32000u / std::max<uint32_t>(1u, max_qg);
+      const uint32_t safe_h = 65000u / std::max<uint32_t>(1u, max_qh);
+      const uint32_t safe_rows = std::min(safe_g, safe_h);
+      packed_flush_iters_ = std::min<uint32_t>(64u, std::max<uint32_t>(1u, safe_rows / 256u));
+    }
 
     const uint64_t tree_seed = static_cast<uint64_t>(config_->seed) +
                                tree_counter_ * 0x9E3779B97F4A7C15ULL;
@@ -1035,7 +1045,8 @@ void MetalTreeLearner::RunGpuHistAndSplit(
   auto t0 = prof_.enabled ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
   const uint32_t num_active = static_cast<uint32_t>(active_gpu_feats.size());
   const size_t elem_size = use_i32_hist_ ? sizeof(int32_t) : sizeof(int64_t);
-  const uint32_t flush_iters = (qbins_ <= 32) ? 4u : ((qbins_ <= 64) ? 2u : 1u);
+  const uint32_t flush_iters = packed_flush_iters_;
+  const uint32_t const_hess_u = is_constant_hessian_ ? 1u : 0u;
   const bool is_contig_active = compact_active_ || (num_active == gpu_num_features_);
   id<MTLBuffer> tiled_bins_use = compact_active_ ? metal_->compact_tiled_bins : metal_->tiled_bins;
 
@@ -1097,7 +1108,7 @@ void MetalTreeLearner::RunGpuHistAndSplit(
         if (num_data_ < 32768) B = 1u;
         metal::MetalHistDispatchParams hp{
             static_cast<uint32_t>(num_data_), n_pad_, hist_feat_stride_,
-            num_active, 1u, B, 1u, flush_iters};
+            num_active, 1u, B, 1u, flush_iters, const_hess_u, 0u, 0u, 0u};
         if (B > 1u) {
           size_t pbytes = static_cast<size_t>(num_active) * B * 256ULL * elem_size;
           EnsureSharedBuffer(metal_->dev, metal_->partial_g, pbytes);
@@ -1150,7 +1161,7 @@ void MetalTreeLearner::RunGpuHistAndSplit(
         uint32_t B = std::max<uint32_t>(1u, std::min<uint32_t>(16u, 160u / std::max(1u, num_active)));
         metal::MetalHistDispatchParams hp{
             static_cast<uint32_t>(num_data_), n_pad_, hist_feat_stride_,
-            num_active, 1u, B, 0u, flush_iters};
+            num_active, 1u, B, 0u, flush_iters, const_hess_u, 0u, 0u, 0u};
         if (B > 1u) {
           size_t pbytes = static_cast<size_t>(num_active) * B * 256ULL * elem_size;
           EnsureSharedBuffer(metal_->dev, metal_->partial_g, pbytes);
@@ -1188,13 +1199,13 @@ void MetalTreeLearner::RunGpuHistAndSplit(
         const uint32_t fgroups = (num_active + 7u) / 8u;
         const uint32_t tasks = K * fgroups;
         uint32_t B = 1u;
-        if (tasks < 40u && total_rows >= 32768ULL) {
-          B = std::min<uint32_t>(8u, std::max<uint32_t>(1u, 120u / std::max(1u, tasks)));
+        if (tasks < 64u && total_rows >= 32768ULL) {
+          B = std::min<uint32_t>(16u, std::max<uint32_t>(1u, 160u / std::max(1u, tasks)));
         }
         const uint32_t impl_iota = (root_implicit_iota_ && K == 1u && compute_leaves[0] == 0) ? 1u : 0u;
         metal::MetalHistDispatchParams hp{
             static_cast<uint32_t>(num_data_), n_pad_, hist_feat_stride_,
-            num_active, K, B, impl_iota, flush_iters};
+            num_active, K, B, impl_iota, flush_iters, const_hess_u, 0u, 0u, 0u};
         if (B > 1u) {
           size_t pbytes = static_cast<size_t>(K) * num_active * B * 256ULL * elem_size;
           EnsureSharedBuffer(metal_->dev, metal_->partial_g, pbytes);
@@ -1386,7 +1397,8 @@ void MetalTreeLearner::RunCompleteDeviceTree(
   const uint32_t max_d = static_cast<uint32_t>(config_->max_depth);
   const uint32_t num_active = static_cast<uint32_t>(active_gpu_feats.size());
   const uint32_t fgroups = (num_active + 7u) / 8u;
-  const uint32_t flush_iters = (qbins_ <= 32) ? 4u : ((qbins_ <= 64) ? 2u : 1u);
+  const uint32_t flush_iters = packed_flush_iters_;
+  const uint32_t const_hess_u = is_constant_hessian_ ? 1u : 0u;
   const bool is_contig_active = compact_active_ || (num_active == gpu_num_features_);
   id<MTLBuffer> tiled_bins_use = compact_active_ ? metal_->compact_tiled_bins : metal_->tiled_bins;
   id<MTLBuffer> col_bins_safe = has_col_bins_ ? metal_->col_bins : metal_->tiled_bins;
@@ -1432,7 +1444,7 @@ void MetalTreeLearner::RunCompleteDeviceTree(
 
   metal::MetalHistDispatchParams hp_dev{
       static_cast<uint32_t>(num_data_), n_pad_, hist_feat_stride_,
-      num_active, 0u, 0u, 0u, flush_iters};
+      num_active, 0u, 0u, 0u, flush_iters, const_hess_u, 0u, 0u, 0u};
 
   metal::MetalSplitDispatchParams sp_dev{};
   sp_dev.num_leaves = 0u;  // read K_eval dynamically from dev_level_state[d]
@@ -1504,7 +1516,7 @@ void MetalTreeLearner::RunCompleteDeviceTree(
       if (d == 0u && root_implicit_iota_ && has_col_bins_) {
         metal::MetalHistDispatchParams hp0{
             static_cast<uint32_t>(num_data_), n_pad_, hist_feat_stride_,
-            num_active, 1u, B0, 1u, flush_iters};
+            num_active, 1u, B0, 1u, flush_iters, const_hess_u, 0u, 0u, 0u};
         id<MTLBuffer> dst_g = (B0 > 1u) ? metal_->partial_g : metal_->hist_g;
         id<MTLBuffer> dst_h = (B0 > 1u) ? metal_->partial_h : metal_->hist_h;
         if (use_packed16_) {

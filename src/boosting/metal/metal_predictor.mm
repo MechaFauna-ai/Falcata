@@ -92,8 +92,12 @@ struct alignas(16) InferParams {
   float param_lo;
   uint32_t num_feat;
   uint32_t tg_stride;
+  uint32_t tile_sz;
+  uint32_t n_tiles;
+  uint32_t pad0;
+  uint32_t pad1;
 };
-static_assert(sizeof(InferParams) == 64, "InferParams must be 64 bytes");
+static_assert(sizeof(InferParams) == 80, "InferParams must be 80 bytes");
 
 constexpr uint32_t kN16FlagLeaf = 1u << 31;
 constexpr uint32_t kN16FlagCat = 1u << 30;
@@ -214,6 +218,10 @@ struct InferParams {
   float param_lo;
   uint num_feat;
   uint tg_stride;
+  uint tile_sz;
+  uint n_tiles;
+  uint pad0;
+  uint pad1;
 };
 
 constant uint kN16FlagLeaf        = (1u << 31);
@@ -424,6 +432,23 @@ inline uint eval_tree_n8_leaf_idx(
     if (nd.feat_flag & 0x8000u) {
       out_local_leaf = (uint)nd.left;
       return as_type<uint>(nd.val);
+    }
+    float v = row[nd.feat_flag & 0x3FFFu];
+    bool def_left = (nd.feat_flag & 0x4000u) != 0u;
+    uint go_right = def_left ? (uint)(v > nd.val) : (uint)(!(v <= nd.val));
+    idx = (uint)nd.left + go_right;
+  }
+}
+
+inline float eval_tree_n8_fast(
+    device const TreeNode8* tree,
+    device const float* row)
+{
+  uint idx = 0u;
+  for (;;) {
+    TreeNode8 nd = tree[idx];
+    if (nd.feat_flag & 0x8000u) {
+      return nd.val;
     }
     float v = row[nd.feat_flag & 0x3FFFu];
     bool def_left = (nd.feat_flag & 0x4000u) != 0u;
@@ -904,6 +929,350 @@ kernel void infer_leaf_n8(
   out[(ulong)gid.y * p.total_trees + gid.x] = uint_to_fp64_bits(local_leaf);
 }
 
+// ---- Fast direct-float TreeNode8 Kernels (zero leaf_dd indirection, !deterministic) ----
+
+kernel void infer_n8_fast_1t(
+    device const float* X [[buffer(0)]],
+    device const TreeNode8* nodes [[buffer(1)]],
+    device const uint* tree_offsets [[buffer(2)]],
+    device uint2* out [[buffer(3)]],
+    constant InferParams& p [[buffer(4)]],
+    uint gid [[thread_position_in_grid]])
+{
+  ulong total_tasks = (ulong)p.N * p.K;
+  if ((ulong)gid >= total_tasks) return;
+  uint row_id = gid / p.K;
+  uint k = gid - row_id * p.K;
+  device const float* row = X + (ulong)row_id * p.ncol;
+  float acc = 0.0f;
+  uint end_iter = p.start_iter + p.num_iter;
+  for (uint it = p.start_iter; it < end_iter; ++it) {
+    acc += eval_tree_n8_fast(nodes + tree_offsets[it * p.K + k], row);
+  }
+  out[gid] = finalize_output(float2(acc, 0.0f), p);
+}
+
+kernel void infer_n8_fast_2t(
+    device const float* X [[buffer(0)]],
+    device const TreeNode8* nodes [[buffer(1)]],
+    device const uint* tree_offsets [[buffer(2)]],
+    device uint2* out [[buffer(3)]],
+    constant InferParams& p [[buffer(4)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]],
+    uint tg_size [[threads_per_threadgroup]])
+{
+  uint tasks_per_tg = tg_size >> 1;
+  ulong task_id = (ulong)tgid * tasks_per_tg + (tid >> 1);
+  ulong total_tasks = (ulong)p.N * p.K;
+  if (task_id >= total_tasks) return;
+  uint sub = tid & 1u;
+  uint row_id = (uint)(task_id / p.K);
+  uint k = (uint)(task_id - (ulong)row_id * p.K);
+  device const float* row = X + (ulong)row_id * p.ncol;
+  float acc = 0.0f;
+  uint end_iter = p.start_iter + p.num_iter;
+  for (uint it = p.start_iter + sub; it < end_iter; it += 2u) {
+    acc += eval_tree_n8_fast(nodes + tree_offsets[it * p.K + k], row);
+  }
+  acc += simd_shuffle_xor(acc, 1);
+  if (sub == 0u) {
+    out[task_id] = finalize_output(float2(acc, 0.0f), p);
+  }
+}
+
+kernel void infer_n8_fast_4t_ilp2(
+    device const float* X [[buffer(0)]],
+    device const TreeNode8* nodes [[buffer(1)]],
+    device const uint* tree_offsets [[buffer(2)]],
+    device uint2* out [[buffer(3)]],
+    constant InferParams& p [[buffer(4)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]],
+    uint tg_size [[threads_per_threadgroup]])
+{
+  uint tasks_per_tg = tg_size >> 2;
+  ulong task_id = (ulong)tgid * tasks_per_tg + (tid >> 2);
+  ulong total_tasks = (ulong)p.N * p.K;
+  if (task_id >= total_tasks) return;
+  uint sub = tid & 3u;
+  uint row_id = (uint)(task_id / p.K);
+  uint k = (uint)(task_id - (ulong)row_id * p.K);
+  device const float* row = X + (ulong)row_id * p.ncol;
+  float acc = 0.0f;
+  uint end_iter = p.start_iter + p.num_iter;
+  uint it = p.start_iter + sub;
+  for (; it + 4u < end_iter; it += 8u) {
+    device const TreeNode8* ta = nodes + tree_offsets[it * p.K + k];
+    device const TreeNode8* tb = nodes + tree_offsets[(it + 4u) * p.K + k];
+    uint ia = 0u;
+    uint ib = 0u;
+    for (;;) {
+      bool da = (ia & 0x80000000u) != 0u;
+      bool db = (ib & 0x80000000u) != 0u;
+      if (da && db) break;
+      TreeNode8 na = ta[da ? 0u : ia];
+      TreeNode8 nb = tb[db ? 0u : ib];
+      if (!da) {
+        if (na.feat_flag & 0x8000u) {
+          acc += na.val;
+          ia = 0x80000000u;
+        } else {
+          float v = row[na.feat_flag & 0x3FFFu];
+          ia = (uint)na.left + ((na.feat_flag & 0x4000u) ? (uint)(v > na.val) : (uint)(!(v <= na.val)));
+        }
+      }
+      if (!db) {
+        if (nb.feat_flag & 0x8000u) {
+          acc += nb.val;
+          ib = 0x80000000u;
+        } else {
+          float v = row[nb.feat_flag & 0x3FFFu];
+          ib = (uint)nb.left + ((nb.feat_flag & 0x4000u) ? (uint)(v > nb.val) : (uint)(!(v <= nb.val)));
+        }
+      }
+    }
+  }
+  for (; it < end_iter; it += 4u) {
+    acc += eval_tree_n8_fast(nodes + tree_offsets[it * p.K + k], row);
+  }
+  acc += simd_shuffle_xor(acc, 2);
+  acc += simd_shuffle_xor(acc, 1);
+  if (sub == 0u) {
+    out[task_id] = finalize_output(float2(acc, 0.0f), p);
+  }
+}
+
+kernel void infer_n8_fast_8t(
+    device const float* X [[buffer(0)]],
+    device const TreeNode8* nodes [[buffer(1)]],
+    device const uint* tree_offsets [[buffer(2)]],
+    device uint2* out [[buffer(3)]],
+    constant InferParams& p [[buffer(4)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]],
+    uint tg_size [[threads_per_threadgroup]])
+{
+  uint tasks_per_tg = tg_size >> 3;
+  ulong task_id = (ulong)tgid * tasks_per_tg + (tid >> 3);
+  ulong total_tasks = (ulong)p.N * p.K;
+  if (task_id >= total_tasks) return;
+  uint sub = tid & 7u;
+  uint row_id = (uint)(task_id / p.K);
+  uint k = (uint)(task_id - (ulong)row_id * p.K);
+  device const float* row = X + (ulong)row_id * p.ncol;
+  float acc = 0.0f;
+  uint end_iter = p.start_iter + p.num_iter;
+  for (uint it = p.start_iter + sub; it < end_iter; it += 8u) {
+    acc += eval_tree_n8_fast(nodes + tree_offsets[it * p.K + k], row);
+  }
+  acc += simd_shuffle_xor(acc, 4);
+  acc += simd_shuffle_xor(acc, 2);
+  acc += simd_shuffle_xor(acc, 1);
+  if (sub == 0u) {
+    out[task_id] = finalize_output(float2(acc, 0.0f), p);
+  }
+}
+
+kernel void infer_n8_fast_16t(
+    device const float* X [[buffer(0)]],
+    device const TreeNode8* nodes [[buffer(1)]],
+    device const uint* tree_offsets [[buffer(2)]],
+    device uint2* out [[buffer(3)]],
+    constant InferParams& p [[buffer(4)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]],
+    uint tg_size [[threads_per_threadgroup]])
+{
+  uint tasks_per_tg = tg_size >> 4;
+  ulong task_id = (ulong)tgid * tasks_per_tg + (tid >> 4);
+  ulong total_tasks = (ulong)p.N * p.K;
+  if (task_id >= total_tasks) return;
+  uint sub = tid & 15u;
+  uint row_id = (uint)(task_id / p.K);
+  uint k = (uint)(task_id - (ulong)row_id * p.K);
+  device const float* row = X + (ulong)row_id * p.ncol;
+  float acc = 0.0f;
+  uint end_iter = p.start_iter + p.num_iter;
+  for (uint it = p.start_iter + sub; it < end_iter; it += 16u) {
+    acc += eval_tree_n8_fast(nodes + tree_offsets[it * p.K + k], row);
+  }
+  acc += simd_shuffle_xor(acc, 8);
+  acc += simd_shuffle_xor(acc, 4);
+  acc += simd_shuffle_xor(acc, 2);
+  acc += simd_shuffle_xor(acc, 1);
+  if (sub == 0u) {
+    out[task_id] = finalize_output(float2(acc, 0.0f), p);
+  }
+}
+
+inline void load_tg_rows(
+    device const float* X,
+    threadgroup float* tg_x,
+    uint base_row,
+    uint nrows,
+    uint tid,
+    uint tg_size,
+    constant InferParams& p)
+{
+  device const float* src = X + (ulong)base_row * p.ncol;
+  if (p.num_feat <= 64u) {
+    uint r_step = tg_size >> 6;
+    uint r0 = tid >> 6;
+    uint c0 = tid & 63u;
+    if (c0 < p.num_feat) {
+      for (uint r = r0; r < nrows; r += r_step) {
+        tg_x[r * p.tg_stride + c0] = src[(ulong)r * p.ncol + c0];
+      }
+    }
+  } else {
+    uint r_step = tg_size >> 7;
+    uint r0 = tid >> 7;
+    uint c0 = tid & 127u;
+    if (c0 < p.num_feat) {
+      for (uint r = r0; r < nrows; r += r_step) {
+        tg_x[r * p.tg_stride + c0] = src[(ulong)r * p.ncol + c0];
+      }
+    }
+  }
+}
+
+inline float eval_tg_range_4t_ilp4_fast(
+    threadgroup const float* row,
+    device const TreeNode8* nodes,
+    device const uint* tree_offsets,
+    uint t_begin,
+    uint t_end,
+    uint sub)
+{
+  float acc = 0.0f;
+  uint t = t_begin + sub;
+  for (; t + 12u < t_end; t += 16u) {
+    device const TreeNode8* ta = nodes + tree_offsets[t];
+    device const TreeNode8* tb = nodes + tree_offsets[t + 4u];
+    device const TreeNode8* tc = nodes + tree_offsets[t + 8u];
+    device const TreeNode8* td = nodes + tree_offsets[t + 12u];
+    uint ia = 0u, ib = 0u, ic = 0u, id = 0u;
+    for (;;) {
+      bool da = (ia & 0x80000000u) != 0u;
+      bool db = (ib & 0x80000000u) != 0u;
+      bool dc = (ic & 0x80000000u) != 0u;
+      bool dd = (id & 0x80000000u) != 0u;
+      if (da && db && dc && dd) break;
+      TreeNode8 na = ta[da ? 0u : ia];
+      TreeNode8 nb = tb[db ? 0u : ib];
+      TreeNode8 nc = tc[dc ? 0u : ic];
+      TreeNode8 nd = td[dd ? 0u : id];
+      if (!da) {
+        if (na.feat_flag & 0x8000u) { acc += na.val; ia = 0x80000000u; }
+        else { float v = row[na.feat_flag & 0x3FFFu]; ia = (uint)na.left + ((na.feat_flag & 0x4000u) ? (uint)(v > na.val) : (uint)(!(v <= na.val))); }
+      }
+      if (!db) {
+        if (nb.feat_flag & 0x8000u) { acc += nb.val; ib = 0x80000000u; }
+        else { float v = row[nb.feat_flag & 0x3FFFu]; ib = (uint)nb.left + ((nb.feat_flag & 0x4000u) ? (uint)(v > nb.val) : (uint)(!(v <= nb.val))); }
+      }
+      if (!dc) {
+        if (nc.feat_flag & 0x8000u) { acc += nc.val; ic = 0x80000000u; }
+        else { float v = row[nc.feat_flag & 0x3FFFu]; ic = (uint)nc.left + ((nc.feat_flag & 0x4000u) ? (uint)(v > nc.val) : (uint)(!(v <= nc.val))); }
+      }
+      if (!dd) {
+        if (nd.feat_flag & 0x8000u) { acc += nd.val; id = 0x80000000u; }
+        else { float v = row[nd.feat_flag & 0x3FFFu]; id = (uint)nd.left + ((nd.feat_flag & 0x4000u) ? (uint)(v > nd.val) : (uint)(!(v <= nd.val))); }
+      }
+    }
+  }
+  for (; t < t_end; t += 4u) {
+    device const TreeNode8* tree = nodes + tree_offsets[t];
+    uint idx = 0u;
+    for (;;) {
+      TreeNode8 nd = tree[idx];
+      if (nd.feat_flag & 0x8000u) { acc += nd.val; break; }
+      float v = row[nd.feat_flag & 0x3FFFu];
+      idx = (uint)nd.left + ((nd.feat_flag & 0x4000u) ? (uint)(v > nd.val) : (uint)(!(v <= nd.val)));
+    }
+  }
+  acc += simd_shuffle_xor(acc, 2);
+  acc += simd_shuffle_xor(acc, 1);
+  return acc;
+}
+
+kernel void infer_n8_fast_4t_ilp4_tgx16k(
+    device const float* X [[buffer(0)]],
+    device const TreeNode8* nodes [[buffer(1)]],
+    device const uint* tree_offsets [[buffer(2)]],
+    device uint2* out [[buffer(3)]],
+    constant InferParams& p [[buffer(4)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]],
+    uint tg_size [[threads_per_threadgroup]])
+{
+  threadgroup float tg_x[4096];
+  uint rows_per_tg = tg_size >> 2;
+  uint base_row = tgid * rows_per_tg;
+  uint nrows = (base_row < p.N) ? min(rows_per_tg, p.N - base_row) : 0u;
+  load_tg_rows(X, tg_x, base_row, nrows, tid, tg_size, p);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  uint local_r = tid >> 2;
+  uint row_id = base_row + local_r;
+  if (row_id >= p.N) return;
+  uint sub = tid & 3u;
+  float acc = eval_tg_range_4t_ilp4_fast(
+      tg_x + local_r * p.tg_stride, nodes, tree_offsets,
+      p.start_iter, p.start_iter + p.num_iter, sub);
+  if (sub == 0u) {
+    out[row_id] = finalize_output(float2(acc, 0.0f), p);
+  }
+}
+
+kernel void infer_n8_fast_4t_ilp4_tgx16k_tile(
+    device const float* X [[buffer(0)]],
+    device const TreeNode8* nodes [[buffer(1)]],
+    device const uint* tree_offsets [[buffer(2)]],
+    device float* partial [[buffer(3)]],
+    constant InferParams& p [[buffer(4)]],
+    uint2 tgid2 [[threadgroup_position_in_grid]],
+    uint2 tid2 [[thread_position_in_threadgroup]],
+    uint2 tg_size2 [[threads_per_threadgroup]])
+{
+  uint tid = tid2.x;
+  uint tg_size = tg_size2.x;
+  threadgroup float tg_x[4096];
+  uint rows_per_tg = tg_size >> 2;
+  uint base_row = tgid2.x * rows_per_tg;
+  uint nrows = (base_row < p.N) ? min(rows_per_tg, p.N - base_row) : 0u;
+  load_tg_rows(X, tg_x, base_row, nrows, tid, tg_size, p);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  uint local_r = tid >> 2;
+  uint row_id = base_row + local_r;
+  if (row_id >= p.N) return;
+  uint sub = tid & 3u;
+  uint tile_id = tgid2.y;
+  uint t_begin = p.start_iter + tile_id * p.tile_sz;
+  uint t_end = min(p.start_iter + p.num_iter, t_begin + p.tile_sz);
+  float acc = eval_tg_range_4t_ilp4_fast(
+      tg_x + local_r * p.tg_stride, nodes, tree_offsets,
+      t_begin, t_end, sub);
+  if (sub == 0u) {
+    partial[(ulong)tile_id * p.N + row_id] = acc;
+  }
+}
+
+kernel void infer_reduce_tiles(
+    device const float* partial [[buffer(0)]],
+    device uint2* out [[buffer(1)]],
+    constant InferParams& p [[buffer(2)]],
+    uint gid [[thread_position_in_grid]])
+{
+  if (gid >= p.N) return;
+  float2 acc = float2(0.0f, 0.0f);
+  for (uint k = 0; k < p.n_tiles; ++k) {
+    acc = dd_add(acc, float2(partial[(ulong)k * p.N + gid], 0.0f));
+  }
+  out[gid] = finalize_output(acc, p);
+}
+
 // ---- TreeNode16 Kernels (float32) ----
 
 kernel void infer_n16_f32_1t(
@@ -1300,6 +1669,17 @@ class MetalPredRuntime {
   id<MTLComputePipelineState> pso_n8_16t() const { return pso_n8_16t_; }
   id<MTLComputePipelineState> pso_leaf_n8() const { return pso_leaf_n8_; }
 
+  id<MTLComputePipelineState> pso_n8_fast_1t() const { return pso_n8_fast_1t_; }
+  id<MTLComputePipelineState> pso_n8_fast_2t() const { return pso_n8_fast_2t_; }
+  id<MTLComputePipelineState> pso_n8_fast_4t_ilp2() const { return pso_n8_fast_4t_ilp2_; }
+  id<MTLComputePipelineState> pso_n8_fast_4t_ilp4_tgx16k() const { return pso_n8_fast_4t_ilp4_tgx16k_; }
+  id<MTLComputePipelineState> pso_n8_fast_4t_ilp4_tgx16k_tile() const {
+    return pso_n8_fast_4t_ilp4_tgx16k_tile_;
+  }
+  id<MTLComputePipelineState> pso_reduce_tiles() const { return pso_reduce_tiles_; }
+  id<MTLComputePipelineState> pso_n8_fast_8t() const { return pso_n8_fast_8t_; }
+  id<MTLComputePipelineState> pso_n8_fast_16t() const { return pso_n8_fast_16t_; }
+
   id<MTLComputePipelineState> pso_n16_f32_1t() const { return pso_n16_f32_1t_; }
   id<MTLComputePipelineState> pso_n16_f32_2t() const { return pso_n16_f32_2t_; }
   id<MTLComputePipelineState> pso_n16_f32_4t() const { return pso_n16_f32_4t_; }
@@ -1376,6 +1756,15 @@ class MetalPredRuntime {
       pso_n8_16t_ = make_pso("infer_n8_16t");
       pso_leaf_n8_ = make_pso("infer_leaf_n8");
 
+      pso_n8_fast_1t_ = make_pso("infer_n8_fast_1t");
+      pso_n8_fast_2t_ = make_pso("infer_n8_fast_2t");
+      pso_n8_fast_4t_ilp2_ = make_pso("infer_n8_fast_4t_ilp2");
+      pso_n8_fast_4t_ilp4_tgx16k_ = make_pso("infer_n8_fast_4t_ilp4_tgx16k");
+      pso_n8_fast_4t_ilp4_tgx16k_tile_ = make_pso("infer_n8_fast_4t_ilp4_tgx16k_tile");
+      pso_reduce_tiles_ = make_pso("infer_reduce_tiles");
+      pso_n8_fast_8t_ = make_pso("infer_n8_fast_8t");
+      pso_n8_fast_16t_ = make_pso("infer_n8_fast_16t");
+
       pso_n16_f32_1t_ = make_pso("infer_n16_f32_1t");
       pso_n16_f32_2t_ = make_pso("infer_n16_f32_2t");
       pso_n16_f32_4t_ = make_pso("infer_n16_f32_4t");
@@ -1393,6 +1782,9 @@ class MetalPredRuntime {
       available_ = (pso_n8_1t_ != nil && pso_n8_2t_ != nil && pso_n8_4t_ilp2_ != nil &&
                     pso_n8_4t_ilp4_tgx16k_ != nil && pso_n8_8t_ != nil && pso_n8_16t_ != nil &&
                     pso_leaf_n8_ != nil &&
+                    pso_n8_fast_1t_ != nil && pso_n8_fast_2t_ != nil && pso_n8_fast_4t_ilp2_ != nil &&
+                    pso_n8_fast_4t_ilp4_tgx16k_ != nil && pso_n8_fast_4t_ilp4_tgx16k_tile_ != nil &&
+                    pso_reduce_tiles_ != nil && pso_n8_fast_8t_ != nil && pso_n8_fast_16t_ != nil &&
                     pso_n16_f32_1t_ != nil && pso_n16_f32_2t_ != nil && pso_n16_f32_4t_ != nil &&
                     pso_n16_f32_8t_ != nil && pso_n16_f32_16t_ != nil && pso_leaf_n16_f32_ != nil &&
                     pso_n16_f64_1t_ != nil && pso_n16_f64_2t_ != nil && pso_n16_f64_4t_ != nil &&
@@ -1413,6 +1805,15 @@ class MetalPredRuntime {
   id<MTLComputePipelineState> pso_n8_8t_ = nil;
   id<MTLComputePipelineState> pso_n8_16t_ = nil;
   id<MTLComputePipelineState> pso_leaf_n8_ = nil;
+
+  id<MTLComputePipelineState> pso_n8_fast_1t_ = nil;
+  id<MTLComputePipelineState> pso_n8_fast_2t_ = nil;
+  id<MTLComputePipelineState> pso_n8_fast_4t_ilp2_ = nil;
+  id<MTLComputePipelineState> pso_n8_fast_4t_ilp4_tgx16k_ = nil;
+  id<MTLComputePipelineState> pso_n8_fast_4t_ilp4_tgx16k_tile_ = nil;
+  id<MTLComputePipelineState> pso_reduce_tiles_ = nil;
+  id<MTLComputePipelineState> pso_n8_fast_8t_ = nil;
+  id<MTLComputePipelineState> pso_n8_fast_16t_ = nil;
 
   id<MTLComputePipelineState> pso_n16_f32_1t_ = nil;
   id<MTLComputePipelineState> pso_n16_f32_2t_ = nil;
@@ -1600,6 +2001,7 @@ struct MetalPredictor::Impl {
     }
 
     buf_nodes8_ = nil;
+    buf_nodes8_fast_ = nil;
     buf_nodes16_f32_ = nil;
     buf_nodes16_f64_ = nil;
     buf_tree_offsets_ = nil;
@@ -1696,8 +2098,8 @@ struct MetalPredictor::Impl {
     return true;
   }
 
-  bool EnsureNodes8() {
-    if (buf_nodes8_ != nil) {
+  bool BuildNodes8(__strong id<MTLBuffer>& target, bool direct_leaf_float) {
+    if (target != nil) {
       return true;
     }
     using P = TreeDevicePacker;
@@ -1713,7 +2115,8 @@ struct MetalPredictor::Impl {
         TreeNode8& nd = nodes[slot_cursor++];
         nd.left = 0;
         nd.feat_flag = 0x8000u;
-        nd.val = BitsToFloat(leaf_base);
+        nd.val = direct_leaf_float ? static_cast<float>(P::LeafValue(t, 0, 0))
+                                   : BitsToFloat(leaf_base);
         leaf_base += 1u;
         continue;
       }
@@ -1731,7 +2134,9 @@ struct MetalPredictor::Impl {
           const uint32_t local_leaf = static_cast<uint32_t>(~cur);
           dst.left = static_cast<uint16_t>(local_leaf);
           dst.feat_flag = 0x8000u;
-          dst.val = BitsToFloat(leaf_base + local_leaf);
+          dst.val = direct_leaf_float
+                        ? static_cast<float>(P::LeafValue(t, static_cast<int>(local_leaf), 0))
+                        : BitsToFloat(leaf_base + local_leaf);
         } else {
           const uint32_t child_left = static_cast<uint32_t>(queue.size());
           queue.push_back(left[cur]);
@@ -1752,11 +2157,15 @@ struct MetalPredictor::Impl {
     }
 
     id<MTLDevice> dev = MetalPredRuntime::Instance().device();
-    buf_nodes8_ = [dev newBufferWithBytes:nodes.data()
-                                   length:nodes.size() * sizeof(TreeNode8)
-                                  options:MTLResourceStorageModeShared];
-    return buf_nodes8_ != nil;
+    target = [dev newBufferWithBytes:nodes.data()
+                              length:nodes.size() * sizeof(TreeNode8)
+                             options:MTLResourceStorageModeShared];
+    return target != nil;
   }
+
+  bool EnsureNodes8() { return BuildNodes8(buf_nodes8_, /*direct_leaf_float=*/false); }
+
+  bool EnsureNodes8Fast() { return BuildNodes8(buf_nodes8_fast_, /*direct_leaf_float=*/true); }
 
   bool EnsureNodes16(bool is_f64) {
     __strong id<MTLBuffer>& target = is_f64 ? buf_nodes16_f64_ : buf_nodes16_f32_;
@@ -1944,10 +2353,14 @@ struct MetalPredictor::Impl {
       return;
     }
 
+    const bool is_leaf = (predict_type == C_API_PREDICT_LEAF_INDEX);
     const bool is_f64 = (data_type == C_API_DTYPE_FLOAT64);
     const bool use_n8 = (!is_f64 && can_use_n8_);
+    bool use_fast_n8 = false;
     if (use_n8) {
-      if (!EnsureNodes8()) {
+      if (!is_leaf && !deterministic && EnsureNodes8Fast()) {
+        use_fast_n8 = true;
+      } else if (!EnsureNodes8()) {
         PredictOnCPU(gbdt_, data, data_type, nrow, ncol, predict_type, range, view, out_result);
         return;
       }
@@ -2059,7 +2472,6 @@ struct MetalPredictor::Impl {
       std::memcpy(&zero_bits, &kZeroThreshold, sizeof(zero_bits));
       const uint32_t zero_lo = static_cast<uint32_t>(zero_bits & 0xFFFFFFFFULL);
       const uint32_t zero_hi = static_cast<uint32_t>(zero_bits >> 32);
-      const bool is_leaf = (predict_type == C_API_PREDICT_LEAF_INDEX);
       const int32_t tail_rows = nrow - gpu_rows;
       bool tail_computed = false;
 
@@ -2122,6 +2534,10 @@ struct MetalPredictor::Impl {
         params.param_lo = param_dd.y;
         params.num_feat = active_feat;
         params.tg_stride = tg_stride;
+        params.tile_sz = 0u;
+        params.n_tiles = 1u;
+        params.pad0 = 0u;
+        params.pad1 = 0u;
 
         id<MTLCommandBuffer> cb = [queue commandBuffer];
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
@@ -2154,18 +2570,72 @@ struct MetalPredictor::Impl {
           [enc dispatchThreadgroups:MTLSizeMake(gx, gy, 1)
               threadsPerThreadgroup:MTLSizeMake(tx, ty, 1)];
         } else if (tgx_tg_size > 0u && nr >= 1024) {
-          kernel_tag = (tgx_tg_size == 256u) ? "n8_4t_ilp4_tgx16k_256" : "n8_4t_ilp4_tgx16k_128";
-          [enc setComputePipelineState:rt.pso_n8_4t_ilp4_tgx16k()];
-          [enc setBuffer:buf_in offset:in_offset atIndex:0];
-          [enc setBuffer:buf_nodes8_ offset:0 atIndex:1];
-          [enc setBuffer:buf_tree_offsets_ offset:0 atIndex:2];
-          [enc setBuffer:buf_leaf_dd_ offset:0 atIndex:3];
-          [enc setBuffer:buf_out offset:out_offset atIndex:4];
-          [enc setBytes:&params length:sizeof(params) atIndex:5];
           const uint32_t rows_per_tg = tgx_tg_size >> 2;
           const NSUInteger ntg = static_cast<NSUInteger>((static_cast<uint32_t>(nr) + rows_per_tg - 1u) / rows_per_tg);
-          [enc dispatchThreadgroups:MTLSizeMake(ntg, 1, 1)
-              threadsPerThreadgroup:MTLSizeMake(tgx_tg_size, 1, 1)];
+          if (use_fast_n8) {
+            uint32_t n_tiles = 1u;
+            uint32_t tile_sz = static_cast<uint32_t>(range.num_iteration);
+            id<MTLBuffer> buf_partial = nil;
+            if (range.num_iteration >= 160) {
+              const uint32_t target = (static_cast<uint32_t>(range.num_iteration) + 99u) / 100u;
+              n_tiles = std::min<uint32_t>(16u, std::max<uint32_t>(2u, target));
+              const size_t need_partial = static_cast<size_t>(nr) * static_cast<size_t>(n_tiles) * sizeof(float);
+              if (need_partial <= (size_t(32) << 20)) {
+                buf_partial = EnsureStaging(partial_staging_, partial_staging_bytes_, need_partial);
+                if (buf_partial != nil) {
+                  tile_sz = (static_cast<uint32_t>(range.num_iteration) + n_tiles - 1u) / n_tiles;
+                } else {
+                  n_tiles = 1u;
+                }
+              } else {
+                n_tiles = 1u;
+              }
+            }
+            if (n_tiles >= 2u && buf_partial != nil) {
+              params.tile_sz = tile_sz;
+              params.n_tiles = n_tiles;
+              kernel_tag = (tgx_tg_size == 256u) ? "n8_fast_4t_ilp4_tgx16k_tile_256"
+                                                 : "n8_fast_4t_ilp4_tgx16k_tile_128";
+              [enc setComputePipelineState:rt.pso_n8_fast_4t_ilp4_tgx16k_tile()];
+              [enc setBuffer:buf_in offset:in_offset atIndex:0];
+              [enc setBuffer:buf_nodes8_fast_ offset:0 atIndex:1];
+              [enc setBuffer:buf_tree_offsets_ offset:0 atIndex:2];
+              [enc setBuffer:buf_partial offset:0 atIndex:3];
+              [enc setBytes:&params length:sizeof(params) atIndex:4];
+              [enc dispatchThreadgroups:MTLSizeMake(ntg, n_tiles, 1)
+                  threadsPerThreadgroup:MTLSizeMake(tgx_tg_size, 1, 1)];
+
+              [enc setComputePipelineState:rt.pso_reduce_tiles()];
+              [enc setBuffer:buf_partial offset:0 atIndex:0];
+              [enc setBuffer:buf_out offset:out_offset atIndex:1];
+              [enc setBytes:&params length:sizeof(params) atIndex:2];
+              const NSUInteger ntg_red = static_cast<NSUInteger>((static_cast<uint32_t>(nr) + 255u) / 256u);
+              [enc dispatchThreadgroups:MTLSizeMake(ntg_red, 1, 1)
+                  threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            } else {
+              kernel_tag = (tgx_tg_size == 256u) ? "n8_fast_4t_ilp4_tgx16k_256"
+                                                 : "n8_fast_4t_ilp4_tgx16k_128";
+              [enc setComputePipelineState:rt.pso_n8_fast_4t_ilp4_tgx16k()];
+              [enc setBuffer:buf_in offset:in_offset atIndex:0];
+              [enc setBuffer:buf_nodes8_fast_ offset:0 atIndex:1];
+              [enc setBuffer:buf_tree_offsets_ offset:0 atIndex:2];
+              [enc setBuffer:buf_out offset:out_offset atIndex:3];
+              [enc setBytes:&params length:sizeof(params) atIndex:4];
+              [enc dispatchThreadgroups:MTLSizeMake(ntg, 1, 1)
+                  threadsPerThreadgroup:MTLSizeMake(tgx_tg_size, 1, 1)];
+            }
+          } else {
+            kernel_tag = (tgx_tg_size == 256u) ? "n8_4t_ilp4_tgx16k_256" : "n8_4t_ilp4_tgx16k_128";
+            [enc setComputePipelineState:rt.pso_n8_4t_ilp4_tgx16k()];
+            [enc setBuffer:buf_in offset:in_offset atIndex:0];
+            [enc setBuffer:buf_nodes8_ offset:0 atIndex:1];
+            [enc setBuffer:buf_tree_offsets_ offset:0 atIndex:2];
+            [enc setBuffer:buf_leaf_dd_ offset:0 atIndex:3];
+            [enc setBuffer:buf_out offset:out_offset atIndex:4];
+            [enc setBytes:&params length:sizeof(params) atIndex:5];
+            [enc dispatchThreadgroups:MTLSizeMake(ntg, 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(tgx_tg_size, 1, 1)];
+          }
         } else {
           int tpr = 1;
           if (!deterministic && range.num_iteration >= 8) {
@@ -2178,7 +2648,15 @@ struct MetalPredictor::Impl {
             }
           }
           id<MTLComputePipelineState> pso = nil;
-          if (use_n8) {
+          if (use_fast_n8) {
+            switch (tpr) {
+              case 16: pso = rt.pso_n8_fast_16t(); kernel_tag = "n8_fast_16t"; break;
+              case 8:  pso = rt.pso_n8_fast_8t(); kernel_tag = "n8_fast_8t"; break;
+              case 4:  pso = rt.pso_n8_fast_4t_ilp2(); kernel_tag = "n8_fast_4t_ilp2"; break;
+              case 2:  pso = rt.pso_n8_fast_2t(); kernel_tag = "n8_fast_2t"; break;
+              default: pso = rt.pso_n8_fast_1t(); kernel_tag = "n8_fast_1t"; break;
+            }
+          } else if (use_n8) {
             switch (tpr) {
               case 16: pso = rt.pso_n8_16t(); kernel_tag = "n8_16t"; break;
               case 8:  pso = rt.pso_n8_8t(); kernel_tag = "n8_8t"; break;
@@ -2205,7 +2683,12 @@ struct MetalPredictor::Impl {
           }
           [enc setComputePipelineState:pso];
           [enc setBuffer:buf_in offset:in_offset atIndex:0];
-          if (use_n8) {
+          if (use_fast_n8) {
+            [enc setBuffer:buf_nodes8_fast_ offset:0 atIndex:1];
+            [enc setBuffer:buf_tree_offsets_ offset:0 atIndex:2];
+            [enc setBuffer:buf_out offset:out_offset atIndex:3];
+            [enc setBytes:&params length:sizeof(params) atIndex:4];
+          } else if (use_n8) {
             [enc setBuffer:buf_nodes8_ offset:0 atIndex:1];
             [enc setBuffer:buf_tree_offsets_ offset:0 atIndex:2];
             [enc setBuffer:buf_leaf_dd_ offset:0 atIndex:3];
@@ -2297,6 +2780,7 @@ struct MetalPredictor::Impl {
   std::vector<const Tree*> packed_trees_;
 
   id<MTLBuffer> buf_nodes8_ = nil;
+  id<MTLBuffer> buf_nodes8_fast_ = nil;
   id<MTLBuffer> buf_nodes16_f32_ = nil;
   id<MTLBuffer> buf_nodes16_f64_ = nil;
   id<MTLBuffer> buf_tree_offsets_ = nil;
@@ -2307,6 +2791,8 @@ struct MetalPredictor::Impl {
   size_t in_staging_bytes_ = 0;
   id<MTLBuffer> out_staging_ = nil;
   size_t out_staging_bytes_ = 0;
+  id<MTLBuffer> partial_staging_ = nil;
+  size_t partial_staging_bytes_ = 0;
 };
 
 MetalPredictor::MetalPredictor(const GBDT* gbdt) : impl_(std::make_unique<Impl>(gbdt)) {}

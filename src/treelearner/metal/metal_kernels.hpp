@@ -77,6 +77,10 @@ struct MetalHistDispatchParams {
   uint32_t blocks_per_task;
   uint32_t implicit_iota;     // 1 -> row = i directly without reading data_indices
   uint32_t packed_flush_iters;
+  uint32_t const_hess;        // 1 -> h = 1 constant in register (skip hess_i DRAM reads!)
+  uint32_t pad0;
+  uint32_t pad1;
+  uint32_t pad2;
 };
 
 struct MetalSplitDispatchParams {
@@ -288,6 +292,10 @@ struct MetalHistDispatchParams {
   uint blocks_per_task;
   uint implicit_iota;
   uint packed_flush_iters;
+  uint const_hess;
+  uint pad0;
+  uint pad1;
+  uint pad2;
 };
 
 struct MetalSplitDispatchParams {
@@ -524,26 +532,42 @@ kernel void hist_col_vec4_i32(
   device const uint* col4 = (device const uint*)col;
   device const int4* grad4 = (device const int4*)grad_i;
   device const int4* hess4 = (device const int4*)hess_i;
+  const bool ch = (p.const_hess != 0u);
 
-  for (uint i = start4 + tid; i < end4; i += tg_size) {
-    uint b4 = col4[i];
-    int4 g4 = grad4[i];
-    int4 h4 = hess4[i];
-    atomic_fetch_add_explicit(&tg_g[b4 & 0xFFu], g4.x, memory_order_relaxed);
-    atomic_fetch_add_explicit(&tg_h[b4 & 0xFFu], h4.x, memory_order_relaxed);
-    atomic_fetch_add_explicit(&tg_g[(b4 >> 8) & 0xFFu], g4.y, memory_order_relaxed);
-    atomic_fetch_add_explicit(&tg_h[(b4 >> 8) & 0xFFu], h4.y, memory_order_relaxed);
-    atomic_fetch_add_explicit(&tg_g[(b4 >> 16) & 0xFFu], g4.z, memory_order_relaxed);
-    atomic_fetch_add_explicit(&tg_h[(b4 >> 16) & 0xFFu], h4.z, memory_order_relaxed);
-    atomic_fetch_add_explicit(&tg_g[b4 >> 24], g4.w, memory_order_relaxed);
-    atomic_fetch_add_explicit(&tg_h[b4 >> 24], h4.w, memory_order_relaxed);
+  if (ch) {
+    for (uint i = start4 + tid; i < end4; i += tg_size) {
+      uint b4 = col4[i];
+      int4 g4 = grad4[i];
+      atomic_fetch_add_explicit(&tg_g[b4 & 0xFFu], g4.x, memory_order_relaxed);
+      atomic_fetch_add_explicit(&tg_h[b4 & 0xFFu], 1, memory_order_relaxed);
+      atomic_fetch_add_explicit(&tg_g[(b4 >> 8) & 0xFFu], g4.y, memory_order_relaxed);
+      atomic_fetch_add_explicit(&tg_h[(b4 >> 8) & 0xFFu], 1, memory_order_relaxed);
+      atomic_fetch_add_explicit(&tg_g[(b4 >> 16) & 0xFFu], g4.z, memory_order_relaxed);
+      atomic_fetch_add_explicit(&tg_h[(b4 >> 16) & 0xFFu], 1, memory_order_relaxed);
+      atomic_fetch_add_explicit(&tg_g[b4 >> 24], g4.w, memory_order_relaxed);
+      atomic_fetch_add_explicit(&tg_h[b4 >> 24], 1, memory_order_relaxed);
+    }
+  } else {
+    for (uint i = start4 + tid; i < end4; i += tg_size) {
+      uint b4 = col4[i];
+      int4 g4 = grad4[i];
+      int4 h4 = hess4[i];
+      atomic_fetch_add_explicit(&tg_g[b4 & 0xFFu], g4.x, memory_order_relaxed);
+      atomic_fetch_add_explicit(&tg_h[b4 & 0xFFu], h4.x, memory_order_relaxed);
+      atomic_fetch_add_explicit(&tg_g[(b4 >> 8) & 0xFFu], g4.y, memory_order_relaxed);
+      atomic_fetch_add_explicit(&tg_h[(b4 >> 8) & 0xFFu], h4.y, memory_order_relaxed);
+      atomic_fetch_add_explicit(&tg_g[(b4 >> 16) & 0xFFu], g4.z, memory_order_relaxed);
+      atomic_fetch_add_explicit(&tg_h[(b4 >> 16) & 0xFFu], h4.z, memory_order_relaxed);
+      atomic_fetch_add_explicit(&tg_g[b4 >> 24], g4.w, memory_order_relaxed);
+      atomic_fetch_add_explicit(&tg_h[b4 >> 24], h4.w, memory_order_relaxed);
+    }
   }
   if (blk + 1u == p.blocks_per_task) {
     uint tail_start = n4 * 4u;
     if (tail_start + tid < p.total_N) {
       uint b = (uint)col[tail_start + tid];
       atomic_fetch_add_explicit(&tg_g[b], grad_i[tail_start + tid], memory_order_relaxed);
-      atomic_fetch_add_explicit(&tg_h[b], hess_i[tail_start + tid], memory_order_relaxed);
+      atomic_fetch_add_explicit(&tg_h[b], ch ? 1 : hess_i[tail_start + tid], memory_order_relaxed);
     }
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -573,8 +597,12 @@ kernel void hist_col_vec4_packed16_i32(
     uint tg_size [[threads_per_threadgroup]])
 {
   threadgroup atomic_uint tg_gh[256];
+  threadgroup int tg_acc_g[256];
+  threadgroup int tg_acc_h[256];
   if (tid < 256u) {
     atomic_store_explicit(&tg_gh[tid], 0u, memory_order_relaxed);
+    tg_acc_g[tid] = 0;
+    tg_acc_h[tid] = 0;
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -589,10 +617,10 @@ kernel void hist_col_vec4_packed16_i32(
   device const uint* col4 = (device const uint*)col;
   device const uint4* p4_buf = (device const uint4*)packed_gh;
 
-  uint stride_flush = tg_size * max(1u, p.packed_flush_iters);
-  uint flush_iter = 0u;
+  uint fi = max(1u, p.packed_flush_iters);
+  uint stride_flush = tg_size * fi;
   for (uint base4 = start4; base4 < end4; base4 += stride_flush) {
-    for (uint sub = 0u; sub < p.packed_flush_iters; ++sub) {
+    for (uint sub = 0u; sub < fi; ++sub) {
       uint i = base4 + sub * tg_size + tid;
       if (i < end4) {
         uint b4 = col4[i];
@@ -608,22 +636,9 @@ kernel void hist_col_vec4_packed16_i32(
       uint s = atomic_exchange_explicit(&tg_gh[tid], 0u, memory_order_relaxed);
       int g = (int)(short)(s & 0xFFFFu);
       int h = (int)((s - (uint)g) >> 16);
-      ulong out_idx;
-      if (p.blocks_per_task == 1u) {
-        uint dst_f = (p.hist_stride == p.num_active) ? act_idx : feat;
-        out_idx = (ulong)dst_f * 256ul + tid;
-      } else {
-        out_idx = ((ulong)act_idx * p.blocks_per_task + blk) * 256ul + tid;
-      }
-      if (flush_iter == 0u) {
-        out_g[out_idx] = g;
-        out_h[out_idx] = h;
-      } else {
-        out_g[out_idx] += g;
-        out_h[out_idx] += h;
-      }
+      tg_acc_g[tid] += g;
+      tg_acc_h[tid] += h;
     }
-    flush_iter++;
     threadgroup_barrier(mem_flags::mem_threadgroup);
   }
   if (blk + 1u == p.blocks_per_task) {
@@ -638,22 +653,22 @@ kernel void hist_col_vec4_packed16_i32(
         uint s = atomic_load_explicit(&tg_gh[tid], memory_order_relaxed);
         int g = (int)(short)(s & 0xFFFFu);
         int h = (int)((s - (uint)g) >> 16);
-        ulong out_idx;
-        if (p.blocks_per_task == 1u) {
-          uint dst_f = (p.hist_stride == p.num_active) ? act_idx : feat;
-          out_idx = (ulong)dst_f * 256ul + tid;
-        } else {
-          out_idx = ((ulong)act_idx * p.blocks_per_task + blk) * 256ul + tid;
-        }
-        if (flush_iter == 0u) {
-          out_g[out_idx] = g;
-          out_h[out_idx] = h;
-        } else {
-          out_g[out_idx] += g;
-          out_h[out_idx] += h;
-        }
+        tg_acc_g[tid] += g;
+        tg_acc_h[tid] += h;
       }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
     }
+  }
+  if (tid < 256u) {
+    ulong out_idx;
+    if (p.blocks_per_task == 1u) {
+      uint dst_f = (p.hist_stride == p.num_active) ? act_idx : feat;
+      out_idx = (ulong)dst_f * 256ul + tid;
+    } else {
+      out_idx = ((ulong)act_idx * p.blocks_per_task + blk) * 256ul + tid;
+    }
+    out_g[out_idx] = tg_acc_g[tid];
+    out_h[out_idx] = tg_acc_h[tid];
   }
 }
 
@@ -687,11 +702,12 @@ kernel void hist_col_indexed_i32(
   uint end = ld.begin + (uint)(((ulong)(blk + 1u) * ld.count) / p.blocks_per_task);
   device const uchar* col = col_bins + (ulong)feat * p.N_pad;
 
+  const bool ch = (p.const_hess != 0u);
   for (uint i = start + tid; i < end; i += tg_size) {
     uint row = (uint)data_indices[i];
     uint b = (uint)col[row];
     atomic_fetch_add_explicit(&tg_g[b], grad_i[row], memory_order_relaxed);
-    atomic_fetch_add_explicit(&tg_h[b], hess_i[row], memory_order_relaxed);
+    atomic_fetch_add_explicit(&tg_h[b], ch ? 1 : hess_i[row], memory_order_relaxed);
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -751,23 +767,45 @@ kernel void hist_tiled_8feat_i32(
   uint start = ld.begin + (uint)(((ulong)blk * ld.count) / B);
   uint end = ld.begin + (uint)(((ulong)(blk + 1u) * ld.count) / B);
   device const ulong* tile_fg = tiled_bins + (ulong)fg * p.N_pad;
+  const bool ch = (p.const_hess != 0u);
 
-  for (uint i = start + tid; i < end; i += tg_size) {
-    uint row = (impl_iota != 0u) ? i : (uint)data_indices[i];
-    int g = grad_i[row];
-    int h = hess_i[row];
-    ulong b8 = tile_fg[row];
-    if (nfeat == 8u) {
-      for (uint df = 0u; df < 8u; ++df) {
-        uint b = df * 256u + (uint)((b8 >> (df * 8u)) & 0xFFul);
-        atomic_fetch_add_explicit(&tg_g[b], g, memory_order_relaxed);
-        atomic_fetch_add_explicit(&tg_h[b], h, memory_order_relaxed);
+  if (ch) {
+    for (uint i = start + tid; i < end; i += tg_size) {
+      uint row = (impl_iota != 0u) ? i : (uint)data_indices[i];
+      int g = grad_i[row];
+      ulong b8 = tile_fg[row];
+      if (nfeat == 8u) {
+        for (uint df = 0u; df < 8u; ++df) {
+          uint b = df * 256u + (uint)((b8 >> (df * 8u)) & 0xFFul);
+          atomic_fetch_add_explicit(&tg_g[b], g, memory_order_relaxed);
+          atomic_fetch_add_explicit(&tg_h[b], 1, memory_order_relaxed);
+        }
+      } else {
+        for (uint df = 0u; df < nfeat; ++df) {
+          uint b = df * 256u + (uint)((b8 >> (df * 8u)) & 0xFFul);
+          atomic_fetch_add_explicit(&tg_g[b], g, memory_order_relaxed);
+          atomic_fetch_add_explicit(&tg_h[b], 1, memory_order_relaxed);
+        }
       }
-    } else {
-      for (uint df = 0u; df < nfeat; ++df) {
-        uint b = df * 256u + (uint)((b8 >> (df * 8u)) & 0xFFul);
-        atomic_fetch_add_explicit(&tg_g[b], g, memory_order_relaxed);
-        atomic_fetch_add_explicit(&tg_h[b], h, memory_order_relaxed);
+    }
+  } else {
+    for (uint i = start + tid; i < end; i += tg_size) {
+      uint row = (impl_iota != 0u) ? i : (uint)data_indices[i];
+      int g = grad_i[row];
+      int h = hess_i[row];
+      ulong b8 = tile_fg[row];
+      if (nfeat == 8u) {
+        for (uint df = 0u; df < 8u; ++df) {
+          uint b = df * 256u + (uint)((b8 >> (df * 8u)) & 0xFFul);
+          atomic_fetch_add_explicit(&tg_g[b], g, memory_order_relaxed);
+          atomic_fetch_add_explicit(&tg_h[b], h, memory_order_relaxed);
+        }
+      } else {
+        for (uint df = 0u; df < nfeat; ++df) {
+          uint b = df * 256u + (uint)((b8 >> (df * 8u)) & 0xFFul);
+          atomic_fetch_add_explicit(&tg_g[b], g, memory_order_relaxed);
+          atomic_fetch_add_explicit(&tg_h[b], h, memory_order_relaxed);
+        }
       }
     }
   }
@@ -808,8 +846,12 @@ kernel void hist_tiled_8feat_packed16_i32(
     uint tg_size [[threads_per_threadgroup]])
 {
   threadgroup atomic_uint tg_gh[8 * 256];
+  threadgroup int tg_acc_g[8 * 256];
+  threadgroup int tg_acc_h[8 * 256];
   for (uint k = tid; k < 2048u; k += tg_size) {
     atomic_store_explicit(&tg_gh[k], 0u, memory_order_relaxed);
+    tg_acc_g[k] = 0;
+    tg_acc_h[k] = 0;
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -829,31 +871,12 @@ kernel void hist_tiled_8feat_packed16_i32(
   MetalHistLeafDesc ld = leaves[leaf_idx];
   uint start = ld.begin + (uint)(((ulong)blk * ld.count) / B);
   uint end = ld.begin + (uint)(((ulong)(blk + 1u) * ld.count) / B);
-  device int* out_g = (B == 1u) ? hist_g : partial_g;
-  device int* out_h = (B == 1u) ? hist_h : partial_h;
-
-  if (start >= end) {
-    if (tid < 256u) {
-      for (uint df = 0u; df < nfeat; ++df) {
-        ulong base_out;
-        if (B == 1u) {
-          base_out = ((ulong)ld.hist_slot * p.hist_stride + (a0 + df)) * 256ul + tid;
-        } else {
-          uint task_feat = leaf_idx * p.num_active + (a0 + df);
-          base_out = ((ulong)task_feat * B + blk) * 256ul + tid;
-        }
-        out_g[base_out] = 0;
-        out_h[base_out] = 0;
-      }
-    }
-    return;
-  }
 
   device const ulong* tile_fg = tiled_bins + (ulong)fg * p.N_pad;
-  uint stride_flush = tg_size * max(1u, p.packed_flush_iters);
-  uint flush_iter = 0u;
+  uint fi = max(1u, p.packed_flush_iters);
+  uint stride_flush = tg_size * fi;
   for (uint base = start; base < end; base += stride_flush) {
-    for (uint sub = 0u; sub < p.packed_flush_iters; ++sub) {
+    for (uint sub = 0u; sub < fi; ++sub) {
       uint i = base + sub * tg_size + tid;
       if (i < end) {
         uint row = (impl_iota != 0u) ? i : (uint)data_indices[i];
@@ -873,29 +896,30 @@ kernel void hist_tiled_8feat_packed16_i32(
       }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (tid < 256u) {
-      for (uint df = 0u; df < nfeat; ++df) {
-        uint s = atomic_exchange_explicit(&tg_gh[df * 256u + tid], 0u, memory_order_relaxed);
-        int g = (int)(short)(s & 0xFFFFu);
-        int h = (int)((s - (uint)g) >> 16);
-        ulong base_out;
-        if (B == 1u) {
-          base_out = ((ulong)ld.hist_slot * p.hist_stride + (a0 + df)) * 256ul + tid;
-        } else {
-          uint task_feat = leaf_idx * p.num_active + (a0 + df);
-          base_out = ((ulong)task_feat * B + blk) * 256ul + tid;
-        }
-        if (flush_iter == 0u) {
-          out_g[base_out] = g;
-          out_h[base_out] = h;
-        } else {
-          out_g[base_out] += g;
-          out_h[base_out] += h;
-        }
-      }
+    for (uint k = tid; k < nfeat * 256u; k += tg_size) {
+      uint s = atomic_exchange_explicit(&tg_gh[k], 0u, memory_order_relaxed);
+      int g = (int)(short)(s & 0xFFFFu);
+      int h = (int)((s - (uint)g) >> 16);
+      tg_acc_g[k] += g;
+      tg_acc_h[k] += h;
     }
-    flush_iter++;
     threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+
+  device int* out_g = (B == 1u) ? hist_g : partial_g;
+  device int* out_h = (B == 1u) ? hist_h : partial_h;
+  if (tid < 256u) {
+    for (uint df = 0u; df < nfeat; ++df) {
+      ulong base_out;
+      if (B == 1u) {
+        base_out = ((ulong)ld.hist_slot * p.hist_stride + (a0 + df)) * 256ul + tid;
+      } else {
+        uint task_feat = leaf_idx * p.num_active + (a0 + df);
+        base_out = ((ulong)task_feat * B + blk) * 256ul + tid;
+      }
+      out_g[base_out] = tg_acc_g[df * 256u + tid];
+      out_h[base_out] = tg_acc_h[df * 256u + tid];
+    }
   }
 }
 
@@ -947,10 +971,11 @@ kernel void hist_tiled_gather_8feat_i32(
   uint start = ld.begin + (uint)(((ulong)blk * ld.count) / B);
   uint end = ld.begin + (uint)(((ulong)(blk + 1u) * ld.count) / B);
 
+  const bool ch = (p.const_hess != 0u);
   for (uint i = start + tid; i < end; i += tg_size) {
     uint row = (impl_iota != 0u) ? i : (uint)data_indices[i];
     int g = grad_i[row];
-    int h = hess_i[row];
+    int h = ch ? 1 : hess_i[row];
     for (uint df = 0u; df < nfeat; ++df) {
       uint f = feats_local[df];
       uint sfg = f >> 3;
@@ -1400,6 +1425,30 @@ inline long sg_shuffle_long(long v, ushort lane) {
   return as_type<long>(simd_shuffle(as_type<uint2>(v), lane));
 }
 
+inline float f32_threshold_l1(float s, float l1) {
+  float ab = abs(s) - l1;
+  return (ab > 0.0f) ? ((s < 0.0f) ? -ab : ab) : 0.0f;
+}
+
+inline float f32_leaf_gain(float sum_g, float sum_h, float l1, float l2,
+                           float max_delta, float path_smooth,
+                           uint cnt, float parent_out) {
+  float g = (l1 > 0.0f) ? f32_threshold_l1(sum_g, l1) : sum_g;
+  float denom = max(sum_h + l2, 1e-15f);
+  if (max_delta <= 0.0f && path_smooth <= 1e-15f) {
+    return (g * g) / denom;
+  }
+  float ret = -g / denom;
+  if (max_delta > 0.0f) {
+    ret = clamp(ret, -max_delta, max_delta);
+  }
+  if (path_smooth > 1e-15f) {
+    float ratio = (float)cnt / path_smooth;
+    ret = (ret * ratio + parent_out) / (ratio + 1.0f);
+  }
+  return -(2.0f * g * ret + denom * ret * ret);
+}
+
 kernel void split_find_numerical_simdgroup_i32(
     device const int* hist_g [[buffer(0)]],
     device const int* hist_h [[buffer(1)]],
@@ -1433,16 +1482,19 @@ kernel void split_find_numerical_simdgroup_i32(
 
   MetalSplitLeafDesc ld = leaves[leaf_idx];
   uint hist_f = (p.compact_active != 0u) ? act_idx : feat;
-  ulong hist_base = ((ulong)ld.hist_slot * p.hist_stride + hist_f) * 256ul + lane * 8u;
+  ulong hb4 = ((ulong)ld.hist_slot * p.hist_stride + hist_f) * 64ul + lane * 2ul;
 
-  int g[8], h[8];
+  int4 gv0 = ((device const int4*)hist_g)[hb4];
+  int4 gv1 = ((device const int4*)hist_g)[hb4 + 1ul];
+  int4 hv0 = ((device const int4*)hist_h)[hb4];
+  int4 hv1 = ((device const int4*)hist_h)[hb4 + 1ul];
+
+  int g[8] = {gv0.x, gv0.y, gv0.z, gv0.w, gv1.x, gv1.y, gv1.z, gv1.w};
+  int h[8] = {hv0.x, hv0.y, hv0.z, hv0.w, hv1.x, hv1.y, hv1.z, hv1.w};
   int lg = 0, lh = 0;
   for (uint k = 0u; k < 8u; ++k) {
     uint b = lane * 8u + k;
-    if (b < fm.num_bin) {
-      g[k] = hist_g[hist_base + k];
-      h[k] = hist_h[hist_base + k];
-    } else {
+    if (b >= fm.num_bin) {
       g[k] = 0;
       h[k] = 0;
     }
@@ -1455,22 +1507,20 @@ kernel void split_find_numerical_simdgroup_i32(
   long tot_g_i = (long)simd_shuffle(ex_g + lg, 31u);
   long tot_h_i = (long)simd_shuffle(ex_h + lh, 31u);
 
-  dd inv_g = {p.inv_scale_g_hi, p.inv_scale_g_lo};
-  dd inv_h = {p.inv_scale_h_hi, p.inv_scale_h_lo};
-  dd tot_g_d = dd_mul(dd_from_long(tot_g_i), inv_g);
-  dd tot_h_d = dd_mul(dd_from_long(tot_h_i), inv_h);
-  dd tot_h_eff = dd_add(tot_h_d, {0.0f, 1e-15f});
-  dd parent_out = {ld.parent_out_hi, ld.parent_out_lo};
-
-  float tot_h_f = max(tot_h_d.hi, 1e-15f);
+  float inv_g_f = p.inv_scale_g_hi;
+  float inv_h_f = p.inv_scale_h_hi;
+  float tot_g_f = (float)tot_g_i * inv_g_f;
+  float tot_h_raw_f = (float)tot_h_i * inv_h_f;
+  float tot_h_eff_f = tot_h_raw_f + 1e-15f;
+  float tot_h_f = max(tot_h_raw_f, 1e-15f);
   float cnt_factor = (float)ld.num_data / tot_h_f;
+
   uint c_bin[8];
   uint lc_sum = 0u;
   for (uint k = 0u; k < 8u; ++k) {
     uint b = lane * 8u + k;
     if (b < fm.num_bin) {
-      float bh = (float)h[k] * p.inv_scale_h_hi;
-      float prod = bh * cnt_factor;
+      float prod = ((float)h[k] * inv_h_f) * cnt_factor;
       uint c = (prod >= 0.0f) ? (uint)(prod + 0.5f) : 0u;
       c_bin[k] = c;
       lc_sum += c;
@@ -1493,14 +1543,12 @@ kernel void split_find_numerical_simdgroup_i32(
   long sp_g = (long)simd_shuffle(sp_g_cand, sp_lane);
   long sp_h = (long)simd_shuffle(sp_h_cand, sp_lane);
   uint sp_c = simd_shuffle(sp_c_cand, sp_lane);
+  const bool sp_nonzero = (sp_g != 0L || sp_h != 0L);
 
-  dd min_gain_shift = dd_add(
-      dd_leaf_gain(tot_g_d, tot_h_eff, p.lambda_l1, p.lambda_l2,
-                   p.max_delta_step, p.path_smooth, ld.num_data, parent_out),
-      dd_make(p.min_gain_to_split));
-  dd min_h_dd = dd_make(p.min_sum_hessian);
+  const bool l2_only = (p.lambda_l1 <= 0.0f && p.max_delta_step <= 0.0f && p.path_smooth <= 1e-15f);
+  const float par_out_f = ld.parent_out_hi;
 
-  dd best_gain = {-1e30f, 0.0f};
+  float best_gain = -1e30f;
   uint best_bin = 0u;
   uint best_def_left = (fm.missing_mode != 3u) ? 1u : 0u;
   uint best_lcnt = 0u;
@@ -1519,7 +1567,8 @@ kernel void split_find_numerical_simdgroup_i32(
     uint bin = lane * 8u + k;
     if (bin + 1u >= fm.num_bin) continue;
 
-    uint num_dirs = (fm.missing_mode <= 1u) ? 2u : 1u;
+    uint num_dirs = (fm.missing_mode <= 1u &&
+                     (sp_nonzero || (fm.missing_mode == 0u && bin + 1u == fm.default_bin))) ? 2u : 1u;
     for (uint dir = 0u; dir < num_dirs; ++dir) {
       bool def_left = (fm.missing_mode <= 1u) ? (dir == 0u) : (fm.missing_mode == 2u);
       long lg_cand = run_g;
@@ -1557,29 +1606,33 @@ kernel void split_find_numerical_simdgroup_i32(
       uint rcnt_cand = (ld.num_data > lcnt_cand) ? (ld.num_data - lcnt_cand) : 0u;
       if (rcnt_cand < p.min_data_in_leaf) continue;
 
-      dd lh_d = dd_add(dd_mul(dd_from_long(lh_cand), inv_h), {0.0f, 1e-15f});
-      dd rh_d = dd_sub(tot_h_eff, lh_d);
-      if (!dd_ge(lh_d, min_h_dd) || !dd_ge(rh_d, min_h_dd)) continue;
+      float lh_f = (float)lh_cand * inv_h_f + 1e-15f;
+      float rh_f = tot_h_eff_f - lh_f;
+      if (lh_f < p.min_sum_hessian || rh_f < p.min_sum_hessian) continue;
 
-      dd lg_d = dd_mul(dd_from_long(lg_cand), inv_g);
-      dd rg_d = dd_sub(tot_g_d, lg_d);
-      dd gain_raw = dd_add(
-          dd_leaf_gain(lg_d, lh_d, p.lambda_l1, p.lambda_l2,
-                       p.max_delta_step, p.path_smooth, lcnt_cand, parent_out),
-          dd_leaf_gain(rg_d, rh_d, p.lambda_l1, p.lambda_l2,
-                       p.max_delta_step, p.path_smooth, rcnt_cand, parent_out));
-      dd net_gain = dd_sub(gain_raw, min_gain_shift);
+      float lg_f = (float)lg_cand * inv_g_f;
+      float rg_f = tot_g_f - lg_f;
+      float raw_gain;
+      if (l2_only) {
+        raw_gain = (lg_f * lg_f) / max(lh_f + p.lambda_l2, 1e-15f) +
+                   (rg_f * rg_f) / max(rh_f + p.lambda_l2, 1e-15f);
+      } else {
+        raw_gain = f32_leaf_gain(lg_f, lh_f, p.lambda_l1, p.lambda_l2,
+                                 p.max_delta_step, p.path_smooth, lcnt_cand, par_out_f) +
+                   f32_leaf_gain(rg_f, rh_f, p.lambda_l1, p.lambda_l2,
+                                 p.max_delta_step, p.path_smooth, rcnt_cand, par_out_f);
+      }
 
       uint dl_u = def_left ? 1u : 0u;
       bool take = false;
-      if (!any_found || dd_gt(net_gain, best_gain)) {
+      if (!any_found || raw_gain > best_gain) {
         take = true;
-      } else if (net_gain.hi == best_gain.hi && net_gain.lo == best_gain.lo) {
+      } else if (raw_gain == best_gain) {
         if (bin < best_bin || (bin == best_bin && dl_u > best_def_left)) take = true;
       }
       if (take) {
         any_found = true;
-        best_gain = net_gain;
+        best_gain = raw_gain;
         best_bin = bin;
         best_def_left = dl_u;
         best_lcnt = lcnt_cand;
@@ -1590,8 +1643,7 @@ kernel void split_find_numerical_simdgroup_i32(
   }
 
   for (ushort mask = 16u; mask >= 1u; mask >>= 1) {
-    float og_hi = simd_shuffle_xor(best_gain.hi, mask);
-    float og_lo = simd_shuffle_xor(best_gain.lo, mask);
+    float og = simd_shuffle_xor(best_gain, mask);
     uint ob = simd_shuffle_xor(best_bin, mask);
     uint odl = simd_shuffle_xor(best_def_left, mask);
     uint ocnt = simd_shuffle_xor(best_lcnt, mask);
@@ -1599,11 +1651,10 @@ kernel void split_find_numerical_simdgroup_i32(
     long olh = as_type<long>(simd_shuffle_xor(as_type<uint2>(best_lh), mask));
     uint oany = simd_shuffle_xor(any_found ? 1u : 0u, mask);
     if (oany != 0u) {
-      dd og = {og_hi, og_lo};
       bool take = false;
-      if (!any_found || dd_gt(og, best_gain)) {
+      if (!any_found || og > best_gain) {
         take = true;
-      } else if (og.hi == best_gain.hi && og.lo == best_gain.lo) {
+      } else if (og == best_gain) {
         if (ob < best_bin || (ob == best_bin && odl > best_def_left)) take = true;
       }
       if (take) {
@@ -1620,7 +1671,27 @@ kernel void split_find_numerical_simdgroup_i32(
 
   if (lane == 0u) {
     if (any_found) {
-      dd pen = dd_mul(best_gain, dd_make(fm.penalty));
+      dd inv_g = {p.inv_scale_g_hi, p.inv_scale_g_lo};
+      dd inv_h = {p.inv_scale_h_hi, p.inv_scale_h_lo};
+      dd tot_g_d = dd_mul(dd_from_long(tot_g_i), inv_g);
+      dd tot_h_eff = dd_add(dd_mul(dd_from_long(tot_h_i), inv_h), {0.0f, 1e-15f});
+      dd parent_out = {ld.parent_out_hi, ld.parent_out_lo};
+      dd min_gain_shift = dd_add(
+          dd_leaf_gain(tot_g_d, tot_h_eff, p.lambda_l1, p.lambda_l2,
+                       p.max_delta_step, p.path_smooth, ld.num_data, parent_out),
+          dd_make(p.min_gain_to_split));
+      dd lg_d = dd_mul(dd_from_long(best_lg), inv_g);
+      dd lh_d = dd_add(dd_mul(dd_from_long(best_lh), inv_h), {0.0f, 1e-15f});
+      dd rg_d = dd_sub(tot_g_d, lg_d);
+      dd rh_d = dd_sub(tot_h_eff, lh_d);
+      uint rcnt_win = ld.num_data - best_lcnt;
+      dd gain_raw = dd_add(
+          dd_leaf_gain(lg_d, lh_d, p.lambda_l1, p.lambda_l2,
+                       p.max_delta_step, p.path_smooth, best_lcnt, parent_out),
+          dd_leaf_gain(rg_d, rh_d, p.lambda_l1, p.lambda_l2,
+                       p.max_delta_step, p.path_smooth, rcnt_win, parent_out));
+      dd net_gain = dd_sub(gain_raw, min_gain_shift);
+      dd pen = dd_mul(net_gain, dd_make(fm.penalty));
       uint bf = (best_bin & 0xFFFFu) | ((best_def_left & 1u) << 16) | (1u << 17);
       out_splits[lf] = {pen.hi, pen.lo, bf, best_lcnt, best_lg, best_lh, tot_g_i, tot_h_i};
     } else {
@@ -2386,9 +2457,9 @@ kernel void dev_part_scan_and_advance(
     uint fgroups = (cfg.num_active + 7u) / 8u;
     uint tasks = next_comp * fgroups;
     uint B_next = 1u;
-    if (next_comp > 0u && tasks < 40u && next_comp_rows >= 32768ul) {
-      uint b_cap = min(8u, 32u / next_comp);
-      B_next = max(1u, min(b_cap, 120u / max(1u, tasks)));
+    if (next_comp > 0u && tasks < 64u && next_comp_rows >= 32768ul) {
+      uint b_cap = min(16u, 32u / next_comp);
+      B_next = max(1u, min(b_cap, 160u / max(1u, tasks)));
     }
     *next_lstate = {next_comp, next_sub, next_eval, B_next, 0u, 0u, 0u, 0u};
     next_indirect[0] = {0u, 1u, 1u, 0u};
