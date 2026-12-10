@@ -4129,7 +4129,8 @@ bool CUDASingleGPUTreeLearner::SetupDeviceLevels(const int num_levels, const boo
   const int max_prefix_leaves = 1 << num_levels;
   device_level_journal_size_ = static_cast<size_t>(kDeviceLevelJournalHeader) +
     kDeviceLevelJournalRecord * static_cast<size_t>(max_prefix_leaves);
-  cuda_device_level_journal_.Resize(device_level_journal_size_);
+  cuda_device_level_journal_.ResizeDiscard(device_level_journal_size_);
+  SetCUDAMemory<int>(cuda_device_level_journal_.RawData(), 0, device_level_journal_size_, __FILE__, __LINE__);
   if (pinned_device_level_journal_ != nullptr) {
     cudaFreeHost(pinned_device_level_journal_);
     pinned_device_level_journal_ = nullptr;
@@ -4156,26 +4157,26 @@ bool CUDASingleGPUTreeLearner::SetupDeviceLevels(const int num_levels, const boo
   device_level_scratch_pairs_ = scratch_pairs;
   const size_t max_slots = static_cast<size_t>(max_prefix_leaves) + 2;
   if (hybrid_pair_slots_.Size() < max_slots) {
-    hybrid_pair_slots_.Resize(max_slots);
+    hybrid_pair_slots_.ResizeDiscard(max_slots);
   }
   if (cuda_hybrid_pair_descs_.Size() < static_cast<size_t>(max_pairs)) {
-    cuda_hybrid_pair_descs_.Resize(static_cast<size_t>(max_pairs));
+    cuda_hybrid_pair_descs_.ResizeDiscard(static_cast<size_t>(max_pairs));
   }
   if (cuda_device_level_block_start_.Size() < static_cast<size_t>(max_pairs) + 1) {
-    cuda_device_level_block_start_.Resize(static_cast<size_t>(max_pairs) + 1);
+    cuda_device_level_block_start_.ResizeDiscard(static_cast<size_t>(max_pairs) + 1);
   }
   // a complete tree's levels wider than the shared select: its arrays in global scratch (the final level's splits)
   const size_t final_splits = static_cast<size_t>(max_prefix_leaves) / 2;
   if (whole_tree && final_splits > static_cast<size_t>(kDeviceTreeSharedSplits) &&
       cuda_device_level_select_leaves_.Size() < final_splits) {
-    cuda_device_level_select_leaves_.Resize(final_splits);
-    cuda_device_level_select_gains_.Resize(final_splits);
-    cuda_device_level_select_bits_.Resize(2 * final_splits / 32);
-    cuda_device_level_select_gaps_.Resize(2 * final_splits);
+    cuda_device_level_select_leaves_.ResizeDiscard(final_splits);
+    cuda_device_level_select_gains_.ResizeDiscard(final_splits);
+    cuda_device_level_select_bits_.ResizeDiscard(2 * final_splits / 32);
+    cuda_device_level_select_gaps_.ResizeDiscard(2 * final_splits);
   }
   const int chunks = whole_tree ? DeviceTreeChunks(max_pairs) : 1;
   if (chunks > 1 && cuda_device_level_chunk_states_.Size() < static_cast<size_t>(chunks)) {
-    cuda_device_level_chunk_states_.Resize(static_cast<size_t>(chunks));
+    cuda_device_level_chunk_states_.ResizeDiscard(static_cast<size_t>(chunks));
   }
   cuda_data_partition_->EnsureDeviceLevelCapacity(max_prefix_leaves);
   cuda_best_split_finder_->EnsureDeviceLevelCapacity(scratch_pairs);
@@ -4187,20 +4188,20 @@ bool CUDASingleGPUTreeLearner::SetupDeviceLevels(const int num_levels, const boo
     size_t level_splits = 0;
     DeviceTreeCatWorstCase(&record_splits, &level_splits);
     if (cuda_batch_cat_bitset_.Size() < level_splits * batch_cat_bitset_stride_) {
-      cuda_batch_cat_bitset_.Resize(level_splits * batch_cat_bitset_stride_);
+      cuda_batch_cat_bitset_.ResizeDiscard(level_splits * batch_cat_bitset_stride_);
     }
     if (cuda_batch_cat_bitset_inner_.Size() < level_splits * batch_cat_bitset_inner_stride_) {
-      cuda_batch_cat_bitset_inner_.Resize(level_splits * batch_cat_bitset_inner_stride_);
+      cuda_batch_cat_bitset_inner_.ResizeDiscard(level_splits * batch_cat_bitset_inner_stride_);
     }
     if (cuda_batch_cat_infos_.Size() < level_splits) {
-      cuda_batch_cat_infos_.Resize(level_splits);
-      cuda_batch_cat_feats_.Resize(level_splits);
+      cuda_batch_cat_infos_.ResizeDiscard(level_splits);
+      cuda_batch_cat_feats_.ResizeDiscard(level_splits);
     }
     if (cuda_batch_cat_lens_.Size() < 2 * level_splits) {
-      cuda_batch_cat_lens_.Resize(2 * level_splits);
+      cuda_batch_cat_lens_.ResizeDiscard(2 * level_splits);
     }
     if (cuda_device_tree_cat_split_index_.Size() < level_splits) {
-      cuda_device_tree_cat_split_index_.Resize(level_splits);
+      cuda_device_tree_cat_split_index_.ResizeDiscard(level_splits);
     }
   }
   device_levels_ready_ = true;
@@ -4562,6 +4563,8 @@ bool CUDASingleGPUTreeLearner::LaunchDeviceLevelGraph(CUDATree* tree, const CUDA
   key.push_back(static_cast<const void*>(cfg.tree_leaf_value_zero));
   key.push_back(static_cast<const void*>(cfg.tree_leaf_weight));
   key.push_back(static_cast<const void*>(cfg.tree_leaf_parent));
+  key.push_back(static_cast<const void*>(cfg.tree_leaf_depth));
+  key.push_back(static_cast<const void*>(cfg.tree_leaf_count));
   if (!cuda_histogram_constructor_->DeviceLevelGraphCapturable()) {
     return false;  // the construct would rewrite this tree's compact view first (a per-tree state, not a launch)
   }
@@ -4779,6 +4782,8 @@ int CUDASingleGPUTreeLearner::TrainDeviceLevels(CUDATree* tree, const int num_le
   cfg.tree_leaf_value_zero = (reset_root && !config_->use_quantized_grad) ? tree->cuda_leaf_value_ref() : nullptr;
   cfg.tree_leaf_weight = reset_root ? tree->cuda_leaf_weight_ref() : nullptr;
   cfg.tree_leaf_parent = reset_root ? tree->cuda_leaf_parent_ref() : nullptr;
+  cfg.tree_leaf_depth = reset_root ? tree->cuda_leaf_depth_ref() : nullptr;
+  cfg.tree_leaf_count = reset_root ? tree->cuda_leaf_count_ref() : nullptr;
   cfg.leaf_num_data = cuda_data_partition_->cuda_leaf_num_data();
   cfg.leaf_data_start = cuda_data_partition_->cuda_leaf_data_start();
   cfg.tree_batch_splits = tree->hybrid_graph_batch_splits();
@@ -6216,7 +6221,9 @@ bool CUDASingleGPUTreeLearner::TrainSelectiveDevicePrefix(CUDATree* tree, std::v
   // bodies' flag (sized once per learner, before any level is enqueued or captured)
   const int max_splits = config_->num_leaves - 1;
   if (cuda_selective_prefix_split_infos_.Size() < static_cast<size_t>(max_splits)) {
-    cuda_selective_prefix_split_infos_.Resize(static_cast<size_t>(max_splits));
+    cuda_selective_prefix_split_infos_.ResizeDiscard(static_cast<size_t>(max_splits));
+    SetCUDAMemory<CUDASplitInfo>(cuda_selective_prefix_split_infos_.RawData(), 0,
+                                 static_cast<size_t>(max_splits), __FILE__, __LINE__);
   }
   if (pinned_selective_prefix_split_infos_count_ < static_cast<size_t>(max_splits)) {
     if (pinned_selective_prefix_split_infos_ != nullptr) {
@@ -6420,6 +6427,7 @@ bool CUDASingleGPUTreeLearner::EnsureSelectiveR3LiveBuffers(const int num_leaves
         !r3_live_rec_num_data_.TryResizeDiscard(static_cast<size_t>(new_cap))) {
       return oom();
     }
+    SetCUDAMemory<CUDASplitInfo>(r3_live_rec_info_.RawData(), 0, static_cast<size_t>(new_cap), __FILE__, __LINE__);
     r3_live_record_capacity_ = new_cap;
   }
   if (r3_live_par_state_ == nullptr || leaves_changed) {
@@ -7020,7 +7028,8 @@ Tree* CUDASingleGPUTreeLearner::Train(const score_t* gradients,
   // ResetConfig num_leaves changes are honored
   const size_t tree_pool_bytes = CUDATree::PooledDeviceBufferSize(config_->num_leaves);
   if (cuda_tree_pool_buffer_.Size() < tree_pool_bytes) {
-    cuda_tree_pool_buffer_.Resize(tree_pool_bytes);
+    cuda_tree_pool_buffer_.ResizeDiscard(tree_pool_bytes);
+    SetCUDAMemory<uint8_t>(cuda_tree_pool_buffer_.RawData(), 0, tree_pool_bytes, __FILE__, __LINE__);
   }
   if (cuda_tree_stream_ == nullptr) {
     CUDASUCCESS_OR_FATAL(cudaStreamCreate(&cuda_tree_stream_));
@@ -8549,7 +8558,8 @@ void CUDASingleGPUTreeLearner::StartTrainAsync(const score_t* gradients, const s
   const bool track_branch_features = !(config_->interaction_constraints_vector.empty()) || config_->linear_tree;
   const size_t tree_pool_bytes = CUDATree::PooledDeviceBufferSize(config_->num_leaves);
   if (cuda_tree_pool_buffer_.Size() < tree_pool_bytes) {
-    cuda_tree_pool_buffer_.Resize(tree_pool_bytes);
+    cuda_tree_pool_buffer_.ResizeDiscard(tree_pool_bytes);
+    SetCUDAMemory<uint8_t>(cuda_tree_pool_buffer_.RawData(), 0, tree_pool_bytes, __FILE__, __LINE__);
   }
   const int host_reserve_leaves = std::max(1, config_->num_leaves);
   state->tree.reset(new CUDATree(config_->num_leaves, track_branch_features,
@@ -8833,7 +8843,9 @@ void CUDASingleGPUTreeLearner::StartTrainAsync(const score_t* gradients, const s
     if (selective_ok) {
       const int max_splits = config_->num_leaves - 1;
       if (cuda_selective_prefix_split_infos_.Size() < static_cast<size_t>(max_splits)) {
-        cuda_selective_prefix_split_infos_.Resize(static_cast<size_t>(max_splits));
+        cuda_selective_prefix_split_infos_.ResizeDiscard(static_cast<size_t>(max_splits));
+        SetCUDAMemory<CUDASplitInfo>(cuda_selective_prefix_split_infos_.RawData(), 0,
+                                     static_cast<size_t>(max_splits), __FILE__, __LINE__);
       }
       if (pinned_selective_prefix_split_infos_count_ < static_cast<size_t>(max_splits)) {
         if (pinned_selective_prefix_split_infos_ != nullptr) {

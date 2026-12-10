@@ -141,7 +141,8 @@ void CUDABestSplitFinder::Init() {
     CUDASUCCESS_OR_FATAL(cudaStreamCreate(&cuda_streams_[0]));
     CUDASUCCESS_OR_FATAL(cudaStreamCreate(&cuda_streams_[1]));
   }
-  cuda_best_split_info_buffer_.Resize(8);
+  cuda_best_split_info_buffer_.ResizeDiscard(8);
+  SetCUDAMemory<int>(cuda_best_split_info_buffer_.RawData(), 0, 8, __FILE__, __LINE__);
   if (use_global_memory_) {
     // 2x: separate staging regions for the forward and reverse direction
     // tasks of a feature (they run as concurrent blocks of one launch)
@@ -542,12 +543,15 @@ void CUDABestSplitFinder::InitCUDAFeatureMetaInfo() {
   SetCUDAMemory<CUDASplitInfo>(cuda_best_split_info_.RawData(), 0, output_buffer_size, __FILE__, __LINE__);
 
   max_num_categories_in_split_ = std::min(max_cat_threshold_, max_num_categorical_bin_ / 2);
-  cuda_cat_threshold_feature_.Resize(max_num_categories_in_split_ * output_buffer_size);
-  cuda_cat_threshold_real_feature_.Resize(max_num_categories_in_split_ * output_buffer_size);
-  cuda_cat_threshold_leaf_.Resize(max_num_categories_in_split_ * cuda_best_leaf_split_info_buffer_size);
-  cuda_cat_threshold_real_leaf_.Resize(max_num_categories_in_split_ * cuda_best_leaf_split_info_buffer_size);
+  cuda_cat_threshold_feature_.ResizeDiscard(max_num_categories_in_split_ * output_buffer_size);
+  cuda_cat_threshold_real_feature_.ResizeDiscard(max_num_categories_in_split_ * output_buffer_size);
+  cuda_cat_threshold_leaf_.ResizeDiscard(max_num_categories_in_split_ * cuda_best_leaf_split_info_buffer_size);
+  cuda_cat_threshold_real_leaf_.ResizeDiscard(max_num_categories_in_split_ * cuda_best_leaf_split_info_buffer_size);
+  if (cuda_cat_threshold_real_leaf_.Size() > 0) {
+    SetCUDAMemory<int>(cuda_cat_threshold_real_leaf_.RawData(), 0, cuda_cat_threshold_real_leaf_.Size(), __FILE__, __LINE__);
+  }
   AllocateCatVectors(cuda_leaf_best_split_info_.RawData(), cuda_cat_threshold_leaf_.RawData(), cuda_cat_threshold_real_leaf_.RawData(), cuda_best_leaf_split_info_buffer_size);
-  AllocateCatVectors(cuda_best_split_info_.RawData(), cuda_cat_threshold_feature_.RawData(), cuda_cat_threshold_real_feature_.RawData(), output_buffer_size);
+  AllocateCatVectors(cuda_best_split_info_.RawData(), cuda_cat_threshold_feature_.RawData(), nullptr, output_buffer_size);
 }
 
 void CUDABestSplitFinder::ResetTrainingData(
@@ -611,15 +615,18 @@ void CUDABestSplitFinder::ResetConfig(const Config* config, const hist_t* cuda_h
   }
   max_num_categories_in_split_ = std::min(max_cat_threshold_, max_num_categorical_bin_ / 2);
   size_t total_cat_threshold_size = max_num_categories_in_split_ * cuda_best_leaf_split_info_buffer_size;
-  cuda_cat_threshold_leaf_.Resize(total_cat_threshold_size);
-  cuda_cat_threshold_real_leaf_.Resize(total_cat_threshold_size);
+  cuda_cat_threshold_leaf_.ResizeDiscard(total_cat_threshold_size);
+  cuda_cat_threshold_real_leaf_.ResizeDiscard(total_cat_threshold_size);
+  if (total_cat_threshold_size > 0) {
+    SetCUDAMemory<int>(cuda_cat_threshold_real_leaf_.RawData(), 0, total_cat_threshold_size, __FILE__, __LINE__);
+  }
   AllocateCatVectors(cuda_leaf_best_split_info_.RawData(), cuda_cat_threshold_leaf_.RawData(), cuda_cat_threshold_real_leaf_.RawData(), cuda_best_leaf_split_info_buffer_size);
 
   const size_t task_split_info_buffer_size = cuda_best_split_info_.Size();
   total_cat_threshold_size = max_num_categories_in_split_ * task_split_info_buffer_size;
-  cuda_cat_threshold_feature_.Resize(total_cat_threshold_size);
-  cuda_cat_threshold_real_feature_.Resize(total_cat_threshold_size);
-  AllocateCatVectors(cuda_best_split_info_.RawData(), cuda_cat_threshold_feature_.RawData(), cuda_cat_threshold_real_feature_.RawData(), task_split_info_buffer_size);
+  cuda_cat_threshold_feature_.ResizeDiscard(total_cat_threshold_size);
+  cuda_cat_threshold_real_feature_.ResizeDiscard(total_cat_threshold_size);
+  AllocateCatVectors(cuda_best_split_info_.RawData(), cuda_cat_threshold_feature_.RawData(), nullptr, task_split_info_buffer_size);
   if (vec_num_targets_ > 1) {
     // AllocateCatVectors zeroes vec_payload and num_vec_targets on every slot, and
     // num_leaves_ (hence cuda_leaf_best_split_info_.Size()) may have changed.
@@ -1202,15 +1209,15 @@ void CUDABestSplitFinder::EnsureHybridLevelCapacity(const int num_pairs) {
     // must grow with the output buffer (numerical-only datasets just get their
     // pointers nulled, keeping the sync kernel's wholesale struct copies safe)
     if (has_categorical_feature_) {
-      cuda_cat_threshold_feature_.Resize(static_cast<size_t>(max_num_categories_in_split_) * needed);
-      cuda_cat_threshold_real_feature_.Resize(static_cast<size_t>(max_num_categories_in_split_) * needed);
+      cuda_cat_threshold_feature_.ResizeDiscard(static_cast<size_t>(max_num_categories_in_split_) * needed);
+      cuda_cat_threshold_real_feature_.ResizeDiscard(static_cast<size_t>(max_num_categories_in_split_) * needed);
     }
     AllocateCatVectors(cuda_best_split_info_.RawData(), cuda_cat_threshold_feature_.RawData(),
-                       cuda_cat_threshold_real_feature_.RawData(), needed);
+                       nullptr, needed);
     if (vec_num_targets_ > 1) {
       // the vector payload slab is indexed by task slot, so it grows with the
       // output buffer and every slot's pointer is reassigned
-      cuda_vec_payload_task_.Resize(needed *
+      cuda_vec_payload_task_.ResizeDiscard(needed *
         static_cast<size_t>(kNumVecPayloadFields) * static_cast<size_t>(vec_num_targets_));
       LaunchAssignVecPayloadKernel(cuda_best_split_info_.RawData(),
                                    cuda_vec_payload_task_.RawData(), needed);
@@ -1393,7 +1400,7 @@ void CUDABestSplitFinder::CommitLevelNodeMasks(const std::vector<int>& leaves,
     const size_t capacity = std::max(task_ints, 2 * level_node_tasks_capacity_);
     CUDASUCCESS_OR_FATAL(cudaMallocHost(reinterpret_cast<void**>(&host_level_node_tasks_), capacity * sizeof(int)));
     std::memset(host_level_node_tasks_, 0, capacity * sizeof(int));
-    cuda_level_node_tasks_.Resize(capacity);
+    cuda_level_node_tasks_.ResizeDiscard(capacity);
     level_node_tasks_capacity_ = capacity;
   }
   int* ranges = host_level_node_tasks_;

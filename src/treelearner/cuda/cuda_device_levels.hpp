@@ -292,6 +292,8 @@ struct CUDADeviceLevelConfig {
   double* tree_leaf_value_zero;
   double* tree_leaf_weight;
   int* tree_leaf_parent;
+  int* tree_leaf_depth;
+  data_size_t* tree_leaf_count;
   const data_size_t* leaf_num_data;
   const data_size_t* leaf_data_start;
   CUDATreeBatchSplit* tree_batch_splits;

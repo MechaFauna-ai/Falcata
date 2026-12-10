@@ -909,6 +909,11 @@ inline static std::vector<uint32_t> EmptyBitset(size_t n) {
 
 template<typename T>
 inline static void InsertBitset(std::vector<uint32_t>* vec, const T val) {
+  if constexpr (std::is_signed<T>::value) {
+    if (val < 0) {
+      return;
+    }
+  }
   auto& ref_v = *vec;
   const size_t i1 = static_cast<size_t>(val / 32);
   const int i2 = static_cast<int>(val % 32);
@@ -922,12 +927,17 @@ template<typename T>
 inline static std::vector<uint32_t> ConstructBitset(const T* vals, int n) {
   std::vector<uint32_t> ret;
   for (int i = 0; i < n; ++i) {
-    int i1 = vals[i] / 32;
-    int i2 = vals[i] % 32;
-    if (static_cast<int>(ret.size()) < i1 + 1) {
+    if constexpr (std::is_signed<T>::value) {
+      if (vals[i] < 0) {
+        continue;
+      }
+    }
+    const size_t i1 = static_cast<size_t>(vals[i] / 32);
+    const int i2 = static_cast<int>(vals[i] % 32);
+    if (ret.size() < i1 + 1) {
       ret.resize(i1 + 1, 0);
     }
-    ret[i1] |= (1 << i2);
+    ret[i1] |= (1u << i2);
   }
   return ret;
 }

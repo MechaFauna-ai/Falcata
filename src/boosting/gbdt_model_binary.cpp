@@ -251,7 +251,7 @@ class ThresholdDictionary {
     // preserves scan order among ThresholdEquiv values (-0.0 vs +0.0, distinct
     // NaN bit patterns), keeping the exact same first-seen entry as std::set.
     std::vector<size_t> unique_counts(num_slots_, 0);
-    const int n_threads = (total_raw >= 16384) ? std::max(1, OMP_NUM_THREADS()) : 1;
+    [[maybe_unused]] const int n_threads = (total_raw >= 16384) ? std::max(1, OMP_NUM_THREADS()) : 1;
     OMP_INIT_EX();
     #pragma omp parallel for num_threads(n_threads) schedule(dynamic, 16) if (n_threads > 1)
     for (int64_t f_signed = 0; f_signed < static_cast<int64_t>(num_slots_); ++f_signed) {
@@ -697,7 +697,7 @@ std::string GBDT::SaveModelToBinary(int start_iteration, int num_iteration,
     std::vector<char> rc_buf(total_nodes * child_width);
     std::vector<char> lv_buf(total_leaf_values * lv_width);
 
-    const int pack_threads = (total_nodes >= 16384) ? std::max(1, OMP_NUM_THREADS()) : 1;
+    [[maybe_unused]] const int pack_threads = (total_nodes >= 16384) ? std::max(1, OMP_NUM_THREADS()) : 1;
     OMP_INIT_EX();
     #pragma omp parallel for num_threads(pack_threads) schedule(static) if (pack_threads > 1)
     for (int idx = 0; idx < num_trees; ++idx) {
@@ -862,7 +862,7 @@ std::string GBDT::SaveModelToBinary(int start_iteration, int num_iteration,
     std::stable_sort(order.begin(), order.end(), [&sections](int a, int b) {
       return sections[a].payload.size() > sections[b].payload.size();
     });
-    const int n_threads = std::max(1, std::min(OMP_NUM_THREADS(), num_sec));
+    [[maybe_unused]] const int n_threads = std::max(1, std::min(OMP_NUM_THREADS(), num_sec));
     OMP_INIT_EX();
     #pragma omp parallel for num_threads(n_threads) schedule(dynamic, 1) if (n_threads > 1)
     for (int idx = 0; idx < num_sec; ++idx) {

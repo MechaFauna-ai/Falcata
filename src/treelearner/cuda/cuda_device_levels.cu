@@ -45,6 +45,12 @@ __device__ __forceinline__ void DeviceLevelResetBody(const CUDADeviceLevelConfig
     if (cfg.tree_leaf_parent != nullptr) {
       cfg.tree_leaf_parent[0] = -1;
     }
+    if (cfg.tree_leaf_depth != nullptr) {
+      cfg.tree_leaf_depth[0] = 0;
+    }
+    if (cfg.tree_leaf_count != nullptr) {
+      cfg.tree_leaf_count[0] = 0;
+    }
     st->live_splits = 0;
     st->total_flat_blocks = 0;
     st->num_gaps = 0;

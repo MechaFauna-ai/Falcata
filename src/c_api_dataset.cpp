@@ -1232,7 +1232,7 @@ int FLC_DatasetPushRows(DatasetHandle dataset,
   if (p_dataset->has_raw()) {
     p_dataset->ResizeRaw(p_dataset->num_data());
   }
-  const int push_threads = PreparePushThreads(p_dataset, 0);
+  [[maybe_unused]] const int push_threads = PreparePushThreads(p_dataset, 0);
   OMP_INIT_EX();
   #pragma omp parallel for num_threads(push_threads) schedule(static)
   for (int i = 0; i < nrow; ++i) {
@@ -1318,7 +1318,7 @@ int FLC_DatasetPushRowsByCSR(DatasetHandle dataset,
   if (p_dataset->has_raw()) {
     p_dataset->ResizeRaw(p_dataset->num_data());
   }
-  const int push_threads = PreparePushThreads(p_dataset, 0);
+  [[maybe_unused]] const int push_threads = PreparePushThreads(p_dataset, 0);
   PushCSRToDataset(p_dataset, indptr, indptr_type, indices, data, data_type,
                    nrow, static_cast<data_size_t>(start_row), push_threads);
   if (!p_dataset->wait_for_manual_finish() && (start_row + nrow == static_cast<int64_t>(p_dataset->num_data()))) {

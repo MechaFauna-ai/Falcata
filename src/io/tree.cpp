@@ -163,6 +163,10 @@ int Tree::SplitCategorical(int leaf, int feature, int real_feature, const uint32
   threshold_in_bin_[new_node_idx] = num_cat_;
   threshold_[new_node_idx] = num_cat_;
   ++num_cat_;
+  if (num_threshold < 0 || cat_boundaries_.back() > std::numeric_limits<int>::max() - num_threshold ||
+      num_threshold_bin < 0 || cat_boundaries_inner_.back() > std::numeric_limits<int>::max() - num_threshold_bin) {
+    Log::Fatal("Categorical threshold bitset size exceeds int32 limit.");
+  }
   cat_boundaries_.push_back(cat_boundaries_.back() + num_threshold);
   for (int i = 0; i < num_threshold; ++i) {
     cat_threshold_.push_back(threshold[i]);

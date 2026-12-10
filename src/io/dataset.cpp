@@ -1546,7 +1546,7 @@ void Dataset::PushCSRRows(const IndPtrT* indptr, const int32_t* indices, const D
     constexpr bool kHasRaw = decltype(has_raw_tag)::value;
     // MSVC does not capture a name that a generic lambda uses only in an OpenMP clause
     // (C2065), so read it in the body first.
-    const int team_threads = n_threads;
+    [[maybe_unused]] const int team_threads = n_threads;
     OMP_INIT_EX();
     #pragma omp parallel num_threads(team_threads)
     {
@@ -1725,7 +1725,7 @@ void Dataset::FinishLoad() {
         std::vector<int> ejected_subs;
       };
       std::vector<StagedResult> staged_results(static_cast<size_t>(num_groups_));
-      const int verify_threads = OMP_NUM_THREADS();
+      [[maybe_unused]] const int verify_threads = OMP_NUM_THREADS();
       const int num_staged = static_cast<int>(staged_groups.size());
 #ifdef USE_CUDA
       const bool should_pin_verify =
@@ -2332,7 +2332,7 @@ void Dataset::CopyFeatureMapperFrom(const Dataset* dataset) {
   // copy feature bin mapper data (CopySubrow/CopySubrowToDevice overwrites all dense bins next)
   feature_groups_.resize(num_groups_);
   const int outer_num_threads = OMP_NUM_THREADS();
-  bool use_parallel_alloc = true;
+  [[maybe_unused]] bool use_parallel_alloc = true;
 #ifdef USE_CUDA
   const bool should_pin = ShouldPinHostBins(static_cast<size_t>(num_groups_), num_data_);
   // cudaHostAlloc serializes inside the CUDA driver; avoid thread contention when pinning.
@@ -2399,7 +2399,7 @@ void Dataset::CreateValid(const Dataset* dataset) {
   group_feature_cnt_.resize(num_groups_);
   feature_groups_.resize(num_features_);
   const int outer_num_threads = OMP_NUM_THREADS();
-  bool use_parallel_alloc = true;
+  [[maybe_unused]] bool use_parallel_alloc = true;
 #ifdef USE_CUDA
   const bool should_pin = ShouldPinHostBins(static_cast<size_t>(num_features_), num_data_);
   // cudaHostAlloc serializes inside the CUDA driver; avoid thread contention when pinning.

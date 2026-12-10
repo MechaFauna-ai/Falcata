@@ -1849,6 +1849,9 @@ __global__ void __launch_bounds__(256) FixSubtractDiscretizedWarpKernel(
           const int64_t* larger64 = reinterpret_cast<const int64_t*>(larger->hist_in_leaf) + bin_start;
           int32_t* buf32 = reinterpret_cast<int32_t*>(num_bit_change_buffer) +
               static_cast<size_t>(p) * pair_stride + bin_start;
+          if (f == 0 && bin_start == 1u && lane == 0u) {
+            *(buf32 - 1) = 0;
+          }
 #pragma unroll
           for (int k = 0; k < 8; ++k) {
             const uint32_t bin = static_cast<uint32_t>(k * 32) + lane;

@@ -299,12 +299,12 @@ class CUDAVector {
   }
 
   void InitFromHostVector(const std::vector<T>& host_vector) {
-    Resize(host_vector.size());
+    ResizeDiscard(host_vector.size());
     CopyFromHostToCUDADevice(data_, host_vector.data(), host_vector.size(), __FILE__, __LINE__);
   }
 
   void InitFromHostMemory(const T* host_memory, size_t len) {
-    Resize(len);
+    ResizeDiscard(len);
     CopyFromHostToCUDADevice(data_, host_memory, len, __FILE__, __LINE__);
   }
 
