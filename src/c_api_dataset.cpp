@@ -122,6 +122,64 @@ void CheckDatasetFinished(const Dataset* dataset, const char* what) {
   }
 }
 
+// Validate compressed CSR/CSC pointer arrays before indexing into indices/data.
+// When allow_base_offset is true (streaming CSR push batches where indptr is
+// sliced into a larger CSR while indices/data stay at the base pointer and
+// nelem is the batch's non-zero count), checks monotonicity and batch width
+// (indptr[i] - indptr[0] <= nelem); otherwise enforces absolute [0, nelem] bounds.
+template <typename PtrT>
+static void ValidateCompressedPtrsTyped(const PtrT* ptr, int64_t n_major, int64_t nelem,
+                                        const int32_t* indices, const void* data, const char* what,
+                                        bool allow_base_offset) {
+  const int64_t base = static_cast<int64_t>(ptr[0]);
+  if (base < 0 || (!allow_base_offset && base > nelem)) {
+    Log::Fatal("%s: indptr[0] (%s) is out of range [0, %s].", what,
+               std::to_string(base).c_str(), std::to_string(nelem).c_str());
+  }
+  int64_t prev = base;
+  for (int64_t i = 0; i < n_major; ++i) {
+    const int64_t cur = static_cast<int64_t>(ptr[i + 1]);
+    // Short-circuit monotonicity first so cur >= prev >= base >= 0 before cur - base.
+    if (cur < prev || (allow_base_offset ? (cur - base > nelem) : (cur > nelem))) {
+      Log::Fatal("%s: invalid indptr[%s]=%s (prev=%s, base=%s, nelem=%s).",
+                 what, std::to_string(i + 1).c_str(), std::to_string(cur).c_str(),
+                 std::to_string(prev).c_str(), std::to_string(base).c_str(),
+                 std::to_string(nelem).c_str());
+    }
+    prev = cur;
+  }
+  if (prev > base && (indices == nullptr || data == nullptr)) {
+    Log::Fatal("%s: indices and data cannot be null when non-empty entries exist.", what);
+  }
+}
+
+void ValidateCompressedPtrs(const void* ptr, int ptr_type, const int32_t* indices,
+                            const void* data, int64_t nptr, int64_t nelem, const char* what,
+                            bool allow_base_offset) {
+  if (nelem < 0) {
+    Log::Fatal("%s: nelem (%s) must be non-negative.", what, std::to_string(nelem).c_str());
+  }
+  if (nptr < 1) {
+    Log::Fatal("%s: pointer array length (%s) must be at least 1.", what, std::to_string(nptr).c_str());
+  }
+  const int64_t n_major = nptr - 1;
+  if (n_major == 0) {
+    return;
+  }
+  if (ptr == nullptr) {
+    Log::Fatal("%s: pointer array cannot be null.", what);
+  }
+  if (ptr_type == C_API_DTYPE_INT32) {
+    ValidateCompressedPtrsTyped(reinterpret_cast<const int32_t*>(ptr), n_major, nelem, indices, data,
+                                what, allow_base_offset);
+  } else if (ptr_type == C_API_DTYPE_INT64) {
+    ValidateCompressedPtrsTyped(reinterpret_cast<const int64_t*>(ptr), n_major, nelem, indices, data,
+                                what, allow_base_offset);
+  } else {
+    Log::Fatal("%s: unknown indptr type %d.", what, ptr_type);
+  }
+}
+
 // CSC_RowIterator walks a column's stored rows in order and returns 0 for a row it has passed, so row
 // indices that are not strictly increasing within a column (unsorted, or a row stored twice) were read as
 // different values without any error: training and prediction silently used the wrong matrix.
@@ -1247,13 +1305,15 @@ int FLC_DatasetPushRowsByCSR(DatasetHandle dataset,
                               const void* data,
                               int data_type,
                               int64_t nindptr,
-                              int64_t /*nelem*/,
+                              int64_t nelem,
                               int64_t,
                               int64_t start_row) {
   API_BEGIN();
   auto p_dataset = reinterpret_cast<Dataset*>(dataset);
   Falcata::CheckCSRDataTypes(indptr_type, data_type, "Unknown data type in RowFunctionFromCSR");
   int32_t nrow = CheckedRowCount(nindptr - 1, "CSR rows to push");
+  Falcata::ValidateCompressedPtrs(indptr, indptr_type, indices, data, nindptr, nelem,
+                                  "FLC_DatasetPushRowsByCSR", true);
   CheckPushRowRange(p_dataset, start_row, nrow);
   if (p_dataset->has_raw()) {
     p_dataset->ResizeRaw(p_dataset->num_data());
@@ -1274,7 +1334,7 @@ int FLC_DatasetPushRowsByCSRWithMetadata(DatasetHandle dataset,
                                           const void* data,
                                           int data_type,
                                           int64_t nindptr,
-                                          int64_t /*nelem*/,
+                                          int64_t nelem,
                                           int64_t start_row,
                                           const float* labels,
                                           const float* weights,
@@ -1291,6 +1351,8 @@ int FLC_DatasetPushRowsByCSRWithMetadata(DatasetHandle dataset,
   auto p_dataset = reinterpret_cast<Dataset*>(dataset);
   Falcata::CheckCSRDataTypes(indptr_type, data_type, "Unknown data type in RowFunctionFromCSR");
   int32_t nrow = CheckedRowCount(nindptr - 1, "CSR rows to push");
+  Falcata::ValidateCompressedPtrs(indptr, indptr_type, indices, data, nindptr, nelem,
+                                  "FLC_DatasetPushRowsByCSRWithMetadata", true);
   CheckPushRowRange(p_dataset, start_row, nrow);
   if (p_dataset->has_raw()) {
     p_dataset->ResizeRaw(p_dataset->num_data());
@@ -2430,7 +2492,7 @@ int FLC_DatasetCreateFromCSR(const void* indptr,
                               const void* data,
                               int data_type,
                               int64_t nindptr,
-                              int64_t /*nelem*/,
+                              int64_t nelem,
                               int64_t num_col,
                               const char* parameters,
                               const DatasetHandle reference,
@@ -2449,6 +2511,7 @@ int FLC_DatasetCreateFromCSR(const void* indptr,
   std::unique_ptr<Dataset> ret;
   Falcata::CheckCSRDataTypes(indptr_type, data_type, "Unknown data type in RowFunctionFromCSR");
   int32_t nrow = CheckedRowCount(nindptr - 1, "FLC_DatasetCreateFromCSR");
+  Falcata::ValidateCompressedPtrs(indptr, indptr_type, indices, data, nindptr, nelem, "FLC_DatasetCreateFromCSR");
   if (reference == nullptr) {
     // sample data first
     auto sample_indices = CreateSampleIndices(nrow, config);
@@ -2579,10 +2642,11 @@ int FLC_DatasetCreateFromCSC(const void* col_ptr,
   CheckNoMissingSentinel(config, "CSC");
   std::unique_ptr<Dataset> ret;
   int32_t nrow = CheckedRowCount(num_row, "FLC_DatasetCreateFromCSC");
-  CheckCSCRowIndicesSorted(col_ptr, col_ptr_type, indices, ncol_ptr, nelem, "FLC_DatasetCreateFromCSC");
   if (ncol_ptr > 1) {
     Falcata::CheckCSRDataTypes(col_ptr_type, data_type, "Unknown data type in CSC matrix");
   }
+  Falcata::ValidateCompressedPtrs(col_ptr, col_ptr_type, indices, data, ncol_ptr, nelem, "FLC_DatasetCreateFromCSC");
+  CheckCSCRowIndicesSorted(col_ptr, col_ptr_type, indices, ncol_ptr, nelem, "FLC_DatasetCreateFromCSC");
   if (reference == nullptr) {
     // sample data first
     auto sample_indices = CreateSampleIndices(nrow, config);

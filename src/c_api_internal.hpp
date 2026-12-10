@@ -90,6 +90,10 @@ void CheckDatasetFinished(const Dataset* dataset, const char* what);
 void CheckDatasetResetConfig(const Config& old_config,
                              const std::unordered_map<std::string, std::string>& new_param);
 
+void ValidateCompressedPtrs(const void* ptr, int ptr_type, const int32_t* indices,
+                            const void* data, int64_t nptr, int64_t nelem, const char* what,
+                            bool allow_base_offset = false);
+
 void CheckCSCRowIndicesSorted(const void* col_ptr, int col_ptr_type, const int32_t* indices,
                               int64_t ncol_ptr, int64_t nelem, const char* what);
 

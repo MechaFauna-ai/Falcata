@@ -412,6 +412,9 @@ void DatasetLoader::CheckNotMonotoneCategorical(int feature_idx) const {
 }
 
 void CheckSampleSize(size_t sample_cnt, size_t num_data) {
+  if (num_data == 0) {
+    return;
+  }
   if (static_cast<double>(sample_cnt) / num_data < 0.2f &&
       sample_cnt < 100000) {
     Log::Warning(
@@ -1325,8 +1328,10 @@ Dataset* DatasetLoader::ConstructFromSampleSource(const SampleColumnSource& sour
   std::string forced_bins_path = config_.forcedbins_filename;
   std::vector<std::vector<double>> forced_bin_bounds = DatasetLoader::GetForcedBins(forced_bins_path, num_col, categorical_features_);
   CheckFeatureIndexParams(categorical_features_, ignore_features_, num_total_features);
-  const data_size_t filter_cnt = static_cast<data_size_t>(
-    static_cast<double>(config_.min_data_in_leaf * total_sample_size) / num_dist_data);
+  const data_size_t filter_cnt = (num_dist_data > 0)
+      ? static_cast<data_size_t>(
+            static_cast<double>(config_.min_data_in_leaf * total_sample_size) / num_dist_data)
+      : 0;
 
   // One column at a time per thread: expand it from the source, find its bin
   // mapper, record what feature bundling needs later (its count and, where the
@@ -1411,8 +1416,10 @@ Dataset* DatasetLoader::ConstructFromSampleData(double** sample_values,
   // against the global count: in distributed construction a worker may lack trailing features the others have
   CheckFeatureIndexParams(categorical_features_, ignore_features_, num_total_features);
 
-  const data_size_t filter_cnt = static_cast<data_size_t>(
-    static_cast<double>(config_.min_data_in_leaf * total_sample_size) / num_dist_data);
+  const data_size_t filter_cnt = (num_dist_data > 0)
+      ? static_cast<data_size_t>(
+            static_cast<double>(config_.min_data_in_leaf * total_sample_size) / num_dist_data)
+      : 0;
   if (Network::num_machines() == 1) {
     // if only one machine, find bin locally
     OMP_INIT_EX();
@@ -2020,8 +2027,10 @@ void DatasetLoader::ConstructBinMappersFromTextData(int rank, int num_machines,
   dataset->set_feature_names(feature_names_);
   CheckFeatureIndexParams(categorical_features_, ignore_features_, dataset->num_total_features_);
   std::vector<std::unique_ptr<BinMapper>> bin_mappers(dataset->num_total_features_);
-  const data_size_t filter_cnt = static_cast<data_size_t>(
-    static_cast<double>(config_.min_data_in_leaf* sample_data.size()) / dataset->num_data_);
+  const data_size_t filter_cnt = (dataset->num_data_ > 0)
+      ? static_cast<data_size_t>(
+            static_cast<double>(config_.min_data_in_leaf * sample_data.size()) / dataset->num_data_)
+      : 0;
   // start find bins
   if (num_machines == 1) {
     // if only one machine, find bin locally
