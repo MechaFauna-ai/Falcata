@@ -40,6 +40,11 @@
 #include "boosting/cuda/cuda_predictor.hpp"
 #endif  // USE_CUDA
 
+#ifdef USE_METAL
+#include "boosting/gbdt.h"
+#include "boosting/metal/metal_predictor.hpp"
+#endif  // USE_METAL
+
 #include "application/predictor.hpp"
 #include "c_api_booster_internal.hpp"
 #include "c_api_csc_row_iterator.hpp"
@@ -1898,6 +1903,12 @@ void CUDAPredictorDeleter::operator()(CUDAPredictor* ptr) const {
 }
 #endif  // USE_CUDA
 
+#ifdef USE_METAL
+void MetalPredictorDeleter::operator()(MetalPredictor* ptr) const {
+  delete ptr;
+}
+#endif  // USE_METAL
+
 Booster::~Booster() {
 }
 
@@ -2755,12 +2766,70 @@ std::unique_ptr<yamc::shared_lock<yamc::alternate::shared_mutex>> Booster::Share
 }
 #endif  // USE_CUDA
 
+#ifdef USE_METAL
+void Booster::PredictMetal(int start_iteration, int num_iteration, int predict_type,
+                           const void* data, int data_type, int32_t nrow, int32_t ncol,
+                           int is_row_major, const Config& config, double* out_result,
+                           int64_t* out_len) const {
+  CheckDensePredictInput(data_type, ncol);
+  CheckPredictType(predict_type);
+  bool fallback_to_cpu = false;
+  {
+    SHARED_LOCK(mutex_);
+    if (!config.predict_disable_shape_check && ncol != boosting_->MaxFeatureIdx() + 1) {
+      Log::Fatal("The number of features in data (%d) is not the same as it was in training data (%d).\n"
+                 "You can set ``predict_disable_shape_check=true`` to discard this error, but please be aware what you are doing.",
+                 ncol, boosting_->MaxFeatureIdx() + 1);
+    }
+    if (nrow <= 0) {
+      *out_len = 0;
+      return;
+    }
+    const GBDT* gbdt = dynamic_cast<const GBDT*>(boosting_.get());
+    if (gbdt == nullptr || is_row_major == 0 || config.pred_early_stop) {
+      fallback_to_cpu = true;
+    } else {
+      {
+        std::lock_guard<std::mutex> guard(metal_predictor_mutex_);
+        if (metal_predictor_ == nullptr) {
+          metal_predictor_.reset(new MetalPredictor(gbdt));
+        }
+      }
+      if (!metal_predictor_->CanPredict(predict_type, num_iteration)) {
+        fallback_to_cpu = true;
+      } else {
+        const bool is_leaf = (predict_type == C_API_PREDICT_LEAF_INDEX);
+        const bool is_contrib = (predict_type == C_API_PREDICT_CONTRIB);
+        if (is_contrib) {
+          (void)boosting_->ResolvePredictRange(start_iteration, num_iteration, true);
+        }
+        const int64_t per_row = boosting_->NumPredictOneRow(start_iteration, num_iteration, is_leaf, is_contrib);
+        metal_predictor_->Predict(data, data_type, nrow, ncol, predict_type, start_iteration, num_iteration,
+                                  config.deterministic, out_result);
+        *out_len = per_row * static_cast<int64_t>(nrow);
+        return;
+      }
+    }
+  }
+  if (fallback_to_cpu) {
+    PredictDenseMat(start_iteration, num_iteration, predict_type, data, data_type,
+                    nrow, ncol, is_row_major, config, out_result, out_len);
+  }
+}
+#endif  // USE_METAL
+
 /*! \brief the model changed: device copies, cached single-row predictors, and external FastConfigs are stale */
 void Booster::InvalidateDevicePredictor() {
   model_generation_.fetch_add(1, std::memory_order_release);
 #ifdef USE_CUDA
   cuda_predictor_->Invalidate();
 #endif  // USE_CUDA
+#ifdef USE_METAL
+  {
+    std::lock_guard<std::mutex> guard(metal_predictor_mutex_);
+    metal_predictor_.reset();
+  }
+#endif  // USE_METAL
   for (int i = 0; i < PREDICTOR_TYPES; ++i) {
     single_row_predictor_[i].reset();
   }
@@ -3381,6 +3450,58 @@ int FLC_BoosterCUDAPredictCostInputs(BoosterHandle handle,
   }
   reinterpret_cast<Booster*>(handle)->CUDAPredictCostInputs(start_iteration, num_iteration, gpu_device_id, what,
                                                             out_values);
+  API_END();
+}
+
+int FLC_HasMetalPredictor(int* out) {
+  API_BEGIN();
+#ifdef USE_METAL
+  *out = Falcata::MetalPredictor::IsAvailable() ? 1 : 0;
+#else
+  *out = 0;
+#endif  // USE_METAL
+  API_END();
+}
+
+int FLC_BoosterPredictForMatMetal(BoosterHandle handle,
+                                  const void* data,
+                                  int data_type,
+                                  int32_t nrow,
+                                  int32_t ncol,
+                                  int is_row_major,
+                                  int predict_type,
+                                  int start_iteration,
+                                  int num_iteration,
+                                  const char* parameter,
+                                  int64_t* out_len,
+                                  double* out_result) {
+  API_BEGIN();
+#ifndef USE_METAL
+  (void)handle;
+  (void)data;
+  (void)data_type;
+  (void)nrow;
+  (void)ncol;
+  (void)is_row_major;
+  (void)predict_type;
+  (void)start_iteration;
+  (void)num_iteration;
+  (void)parameter;
+  (void)out_len;
+  (void)out_result;
+  Log::Fatal("The Metal predictor requires a Metal build of Falcata");
+#else
+  if (nrow < 0 || ncol < 0) {
+    Log::Fatal("FLC_BoosterPredictForMatMetal: negative shape (%s rows, %d columns)",
+               std::to_string(nrow).c_str(), ncol);
+  }
+  std::unique_ptr<Config> owned_config;
+  const Config& config = GetPredictionConfig(parameter, &owned_config);
+  OMP_SET_NUM_THREADS(config.num_threads);
+  Booster* ref_booster = reinterpret_cast<Booster*>(handle);
+  ref_booster->PredictMetal(start_iteration, num_iteration, predict_type, data, data_type,
+                            nrow, ncol, is_row_major, config, out_result, out_len);
+#endif  // USE_METAL
   API_END();
 }
 
