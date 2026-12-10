@@ -1197,6 +1197,86 @@ FALCATA_C_EXPORT int FLC_CVBoostersUpdateManyItersWithEval(
     double* out_last_eval_stds);
 
 /*!
+ * \brief Train K independent GBDT chains (ensemble or all-folds-at-once CV) concurrently on one GPU
+ *        sharing one immutable Dataset and unified uint8 row_mult sample multiplicities.
+ * \param train_data Handle of training Dataset
+ * \param base_parameters Shared base parameters string
+ * \param num_members Number of ensemble members K (>= 1)
+ * \param member_param_overrides Array of K per-member override parameter strings (nullable)
+ * \param member_row_policies Array of K RowMultPolicy codes (0=all, 1=subsample, 2=bootstrap,
+ *        3=fold_mask, 4=balanced_rus, 5=balanced_ros; nullable => all)
+ * \param member_fold_ids Array of K holdout fold indices when policy==3 (nullable)
+ * \param member_row_params Array of K floats/doubles: subsample fraction or RUS/ROS ratio (nullable)
+ * \param member_row_stochastic Array of K ints: non-zero for stochastic Poisson ROS (nullable => 1)
+ * \param member_seeds Array of K uint32 seeds for Philox row_mult generation (nullable)
+ * \param member_max_iterations Array of K per-member max rounds (<=0 uses num_iterations; nullable)
+ * \param fold_ids Optional uint8 array of length num_data assigning each row to a CV fold (nullable)
+ * \param base_row_mult Optional uint8 array of length num_data composed into every member's row_mult
+ *        (e.g. Tomek Links keep mask from FLC_FindTomekLinks; nullable)
+ * \param shared_feature_sampling Non-zero to share feature_fraction mask across members per iteration
+ * \param num_iterations Global maximum boosting iterations
+ * \param early_stopping_rounds Patience rounds (0 disables early stopping)
+ * \param early_stopping_mode 0=none, 1=mean across folds, 2=per-fold independent early stopping
+ * \param return_oof Non-zero to populate out_oof_preds for CV fold members
+ * \param oof_raw_score Non-zero to write raw margins instead of probabilities into out_oof_preds
+ * \param valid_metric_kind 0=L2 (MSE), 1=RMSE, 2=binary_logloss, 3=binary_focal
+ * \param[out] out_boosters Pre-allocated array of K BoosterHandles
+ * \param[out] out_best_iterations Optional array of K ints receiving 1-based best iteration per member
+ * \param[out] out_global_best_iteration Optional output receiving 1-based global best iteration
+ * \param[out] out_completed_iterations Optional output receiving completed iterations count
+ * \param[out] out_valid_metrics Optional buffer of size max_iters * K receiving row-major valid metrics
+ * \param[out] out_oof_preds Optional buffer of size num_data receiving OOF predictions
+ * \param[out] out_member_train_priors Optional buffer of size K receiving effective positive training priors
+ * \param[out] out_stats_ints Optional buffer of 7 ints receiving run diagnostics
+ * \param[out] out_stats_doubles Optional buffer of 3 doubles receiving VRAM/timing diagnostics
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_EnsembleTrainCUDA(
+    DatasetHandle train_data,
+    const char* base_parameters,
+    int num_members,
+    const char* const* member_param_overrides,
+    const int* member_row_policies,
+    const int* member_fold_ids,
+    const double* member_row_params,
+    const int* member_row_stochastic,
+    const uint32_t* member_seeds,
+    const int* member_max_iterations,
+    const uint8_t* fold_ids,
+    const uint8_t* base_row_mult,
+    int shared_feature_sampling,
+    int num_iterations,
+    int early_stopping_rounds,
+    int early_stopping_mode,
+    int return_oof,
+    int oof_raw_score,
+    int valid_metric_kind,
+    BoosterHandle* out_boosters,
+    int* out_best_iterations,
+    int* out_global_best_iteration,
+    int* out_completed_iterations,
+    double* out_valid_metrics,
+    double* out_oof_preds,
+    double* out_member_train_priors,
+    int* out_stats_ints,
+    double* out_stats_doubles);
+
+/*!
+ * \brief Merge K single-output boosters into one booster:
+ *        strided_members == 0: margin_mean (concatenated trees with member k leaves scaled by weights[k]).
+ *        strided_members == 1: per-member raw outputs (num_tree_per_iteration = K, zero-stump padded).
+ *        num_iterations: optional array of length K (<= 0 uses all trees of member k).
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_EnsembleMergeBoosters(
+    const BoosterHandle* member_handles,
+    int num_members,
+    const double* weights,
+    const int* num_iterations,
+    int strided_members,
+    BoosterHandle* out_booster);
+
+/*!
  * \brief Refit the tree model using the new data (online learning).
  * \param handle Handle of booster
  * \param leaf_preds Pointer to predicted leaf indices

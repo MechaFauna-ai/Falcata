@@ -538,6 +538,24 @@ class GBDT : public GBDTBase {
   std::unique_ptr<Boosting> Clone(int start_iteration, int num_iteration) const override;
 
   /*!
+  * \brief Build a detached model-only GBDT from a trained sequence of trees (used by CUDAEnsembleTrainer).
+  */
+  static std::unique_ptr<GBDT> BuildFromTrainedTrees(
+      const Config& config, const Dataset& train_data, const ObjectiveFunction* objective_function,
+      std::vector<std::unique_ptr<Tree>>&& trees, int num_tree_per_iteration = 1);
+
+  /*!
+  * \brief Merge K single-output GBDT members into one detached GBDT:
+  *        - strided_members == false (margin_mean): concatenate trees with member k's leaves scaled by weights[k].
+  *        - strided_members == true  (per-member raw): num_tree_per_iteration = K, iteration-major layout
+  *          (padded with zero stumps for unequal member lengths) for single-pass (N, K) raw-margin prediction.
+  *        Optional num_iterations (empty or length K, <= 0 uses all trees) truncates each member's trees.
+  */
+  static std::unique_ptr<GBDT> BuildMergedEnsemble(
+      const std::vector<const GBDT*>& members, const std::vector<double>& weights, bool strided_members,
+      const std::vector<int>& num_iterations = {});
+
+  /*!
   * \brief Calculate feature importances
   * \param num_iteration Number of model that want to use for feature importance, -1 means use all
   * \param importance_type: 0 for split, 1 for gain

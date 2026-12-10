@@ -188,3 +188,4 @@ booster = flc.train(
     - Start with `objective="focal"` (`focal_gamma=1.0` or `2.0`) or `BalancedRUS(ratio="auto")` when optimizing rank-based metrics such as PR-AUC (`average_precision`) or TPR@5%FPR.
     - Prefer `BalancedRUS` with `ratio="auto"` (or moderate `0.1–0.5`) over extreme 1:1 undersampling on 100:1 datasets so informative majority negatives are not discarded.
     - When calibrated probabilities are needed after `BalancedRUS` or `BalancedROS`, apply `flc.recalibrate_prior` using the original and effective training priors.
+    - To train K diverse balanced members simultaneously on one shared GPU `Dataset`, see [Batched GPU Ensembles & All-Folds-at-Once CV](batched-ensembles.md).

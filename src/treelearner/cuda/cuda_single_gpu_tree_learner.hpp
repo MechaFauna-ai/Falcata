@@ -120,6 +120,23 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
     forest_row_data_source_ = source;
     multiclass_ef_source_ = source;
   }
+  /*! \brief Before Init: mark an ensemble slot. Shares immutable CUDARowData from source (when non-null) and uses
+   *  a private CUDAColumnData::InitViewOf, while keeping per-slot quant_ef residuals independent across members. */
+  void EnableEnsembleSlot(bool private_column_view, CUDASingleGPUTreeLearner* source = nullptr) {
+    forest_private_column_view_ = private_column_view;
+    forest_row_data_source_ = source;
+    multiclass_ef_source_ = nullptr;
+  }
+  /*! \brief Zero private error-feedback residuals when reusing an ensemble slot for a new wave member. */
+  void ResetDiscretizerErrorFeedback(cudaStream_t stream = nullptr) {
+    if (cuda_gradient_discretizer_ != nullptr &&
+        cuda_gradient_discretizer_->ef_residuals_data() != nullptr &&
+        cuda_gradient_discretizer_->ef_residuals_size() > 0) {
+      CUDASUCCESS_OR_FATAL(cudaMemsetAsync(
+          cuda_gradient_discretizer_->ef_residuals_data(), 0,
+          cuda_gradient_discretizer_->ef_residuals_size() * sizeof(int8_t), stream));
+    }
+  }
   /*! \brief Redirect this learner's subcomponents onto a private non-blocking execution stream and tree stream. */
   void EnableMulticlassStream();
   /*! \brief Restore this learner's subcomponents to their default streams. */

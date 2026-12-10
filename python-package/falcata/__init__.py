@@ -15,6 +15,7 @@ from typing import List as _List
 from .basic import Booster, Dataset, Sequence, get_pickle_format, predict_many, register_logger, set_pickle_format
 from .callback import EarlyStopException, early_stopping, log_evaluation, record_evaluation, reset_parameter
 from .engine import CVBooster, cv, train
+from .ensemble import Bags, Ensemble, GroupKFold, LogUniform, merge_boosters
 from .imbalance import (
     BalancedROS,
     BalancedRUS,
@@ -117,6 +118,11 @@ __all__ = [
     "register_logger",
     "train",
     "cv",
+    "Bags",
+    "LogUniform",
+    "GroupKFold",
+    "Ensemble",
+    "merge_boosters",
     "Subsample",
     "Bootstrap",
     "FoldMask",
