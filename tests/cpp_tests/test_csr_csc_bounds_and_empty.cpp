@@ -7,6 +7,7 @@
 #include <Falcata/c_api.h>
 
 #include <cstdint>
+#include <limits>
 #include <vector>
 
 namespace {
@@ -242,4 +243,55 @@ TEST(CSRCscBoundsAndEmpty, SparsePredictRejectsInvalidPointers) {
   }
 
   EXPECT_EQ(FLC_BoosterFree(bst), 0);
+}
+
+TEST(CSRCscBoundsAndEmpty, PushRowsByCSRHandlesOffsetBatchesAndInt64Overflow) {
+  // Build a 2-column dataset schema accepting 4 rows via streaming CSR push.
+  const int32_t nrow_total = 4;
+  const int32_t ncol = 2;
+  std::vector<double> col0 = {0.0, 1.0, 2.0, 3.0};
+  std::vector<double> col1 = {1.0, 2.0, 3.0, 4.0};
+  double* sample_data[2] = {col0.data(), col1.data()};
+  int32_t sample_cnt[2] = {4, 4};
+  DatasetHandle ds = nullptr;
+  ASSERT_EQ(FLC_DatasetCreateFromSampledColumn(
+                sample_data, nullptr, ncol, sample_cnt, 4, nrow_total, nrow_total,
+                "verbose=-1 num_threads=1 min_data_in_bin=1", &ds),
+            0);
+  ASSERT_NE(ds, nullptr);
+
+  const int32_t all_indices[4] = {0, 1, 0, 1};
+  const double all_data[4] = {1.0, 2.0, 3.0, 4.0};
+
+  // Hostile int64 indptr {1, INT64_MIN} must be rejected cleanly without signed-overflow UB.
+  {
+    const int64_t hostile[2] = {1, std::numeric_limits<int64_t>::min()};
+    EXPECT_EQ(FLC_DatasetPushRowsByCSR(ds, hostile, C_API_DTYPE_INT64, all_indices, all_data,
+                                       C_API_DTYPE_FLOAT64, 2, 2, ncol, 0),
+              -1);
+  }
+
+  // Decreasing indptr and unknown ptr_type must be rejected cleanly.
+  {
+    const int32_t dec[3] = {2, 3, 1};
+    EXPECT_EQ(FLC_DatasetPushRowsByCSR(ds, dec, C_API_DTYPE_INT32, all_indices, all_data,
+                                       C_API_DTYPE_FLOAT64, 3, 2, ncol, 0),
+              -1);
+    const int32_t ok_ptr[2] = {0, 1};
+    EXPECT_EQ(FLC_DatasetPushRowsByCSR(ds, ok_ptr, 999, all_indices, all_data,
+                                       C_API_DTYPE_FLOAT64, 2, 1, ncol, 0),
+              -1);
+  }
+
+  // Valid sliced streaming push: batch 0 uses indptr {0, 1, 2} (nelem=2),
+  // batch 1 uses base-offset indptr {2, 3, 4} (chunk-local nelem=2) with int64 ptrs.
+  const int64_t batch0[3] = {0, 1, 2};
+  const int64_t batch1[3] = {2, 3, 4};
+  EXPECT_EQ(FLC_DatasetPushRowsByCSR(ds, batch0, C_API_DTYPE_INT64, all_indices, all_data,
+                                     C_API_DTYPE_FLOAT64, 3, 2, ncol, 0),
+            0);
+  EXPECT_EQ(FLC_DatasetPushRowsByCSR(ds, batch1, C_API_DTYPE_INT64, all_indices, all_data,
+                                     C_API_DTYPE_FLOAT64, 3, 2, ncol, 2),
+            0);
+  EXPECT_EQ(FLC_DatasetFree(ds), 0);
 }

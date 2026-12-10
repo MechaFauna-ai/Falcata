@@ -122,9 +122,11 @@ void CheckDatasetFinished(const Dataset* dataset, const char* what) {
   }
 }
 
-// CSC_RowIterator walks a column's stored rows in order and returns 0 for a row it has passed, so row
-// indices that are not strictly increasing within a column (unsorted, or a row stored twice) were read as
-// different values without any error: training and prediction silently used the wrong matrix.
+// Validate compressed CSR/CSC pointer arrays before indexing into indices/data.
+// When allow_base_offset is true (streaming CSR push batches where indptr is
+// sliced into a larger CSR while indices/data stay at the base pointer and
+// nelem is the batch's non-zero count), checks monotonicity and batch width
+// (indptr[i] - indptr[0] <= nelem); otherwise enforces absolute [0, nelem] bounds.
 template <typename PtrT>
 static void ValidateCompressedPtrsTyped(const PtrT* ptr, int64_t n_major, int64_t nelem,
                                         const int32_t* indices, const void* data, const char* what,
@@ -137,8 +139,8 @@ static void ValidateCompressedPtrsTyped(const PtrT* ptr, int64_t n_major, int64_
   int64_t prev = base;
   for (int64_t i = 0; i < n_major; ++i) {
     const int64_t cur = static_cast<int64_t>(ptr[i + 1]);
-    const bool past_end = allow_base_offset ? (cur - base > nelem) : (cur > nelem);
-    if (cur < prev || past_end) {
+    // Short-circuit monotonicity first so cur >= prev >= base >= 0 before cur - base.
+    if (cur < prev || (allow_base_offset ? (cur - base > nelem) : (cur > nelem))) {
       Log::Fatal("%s: invalid indptr[%s]=%s (prev=%s, base=%s, nelem=%s).",
                  what, std::to_string(i + 1).c_str(), std::to_string(cur).c_str(),
                  std::to_string(prev).c_str(), std::to_string(base).c_str(),
@@ -178,6 +180,9 @@ void ValidateCompressedPtrs(const void* ptr, int ptr_type, const int32_t* indice
   }
 }
 
+// CSC_RowIterator walks a column's stored rows in order and returns 0 for a row it has passed, so row
+// indices that are not strictly increasing within a column (unsorted, or a row stored twice) were read as
+// different values without any error: training and prediction silently used the wrong matrix.
 void CheckCSCRowIndicesSorted(const void* col_ptr, int col_ptr_type, const int32_t* indices,
                                      int64_t ncol_ptr, int64_t nelem, const char* what) {
   if (col_ptr == nullptr || indices == nullptr || ncol_ptr < 2) {
