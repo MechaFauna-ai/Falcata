@@ -118,6 +118,7 @@ void CUDAForestTrainer::Train(const std::vector<Job>& jobs, std::vector<std::uni
   job_counters_.assign(num_jobs, base);
   job_samplers_.clear();
   job_samplers_.resize(num_jobs);
+  const uint32_t extra_step = config_->extra_trees ? 1u : 0u;
   for (int k = 0; k < num_jobs; ++k) {
     const Job& job = jobs[k];
     CHECK(job.slot >= 0 && job.slot < num_slots());
@@ -127,6 +128,7 @@ void CUDAForestTrainer::Train(const std::vector<Job>& jobs, std::vector<std::uni
     CUDASingleGPUTreeLearner::TreeCounters counters;
     counters.bynode = base.bynode + static_cast<uint64_t>(k);
     counters.discretizer = base.discretizer + k;
+    counters.extra_trees = base.extra_trees + extra_step * static_cast<uint32_t>(k);
     job_counters_[k] = counters;
     slot->SetTreeCounters(counters);
     if (sampler->need_reset_bytree()) {
@@ -199,6 +201,7 @@ void CUDAForestTrainer::Train(const std::vector<Job>& jobs, std::vector<std::uni
   CUDASingleGPUTreeLearner::TreeCounters next;
   next.bynode = base.bynode + static_cast<uint64_t>(num_jobs);
   next.discretizer = base.discretizer + num_jobs;
+  next.extra_trees = base.extra_trees + extra_step * static_cast<uint32_t>(num_jobs);
   main->SetTreeCounters(next);
   SetCUDADevice(main->gpu_device_id(), __FILE__, __LINE__);
   last_first_trees_ = first_trees;

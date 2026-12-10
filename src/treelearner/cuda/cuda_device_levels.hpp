@@ -274,7 +274,8 @@ struct alignas(16) CUDADeviceTreeGraphParams {
   // split finder (cuda_plan key warp_find_mixed): this tree's block-only tasks, the live blocks of the block finder's
   // bucketed launch over them beside the warp launch (0: no such launch)
   int num_block_only_tasks;
-  uint64_t warp_split_max_blocks;
+  uint32_t warp_split_max_blocks;
+  uint32_t extra_tree_counter;
   double hessian_ridge_quanta;
 };
 static_assert(sizeof(CUDADeviceTreeGraphParams) == 64, "CUDADeviceTreeGraphParams fits one 64-byte cache line");

@@ -581,6 +581,10 @@ void CUDABestSplitFinder::ResetConfig(const Config* config, const hist_t* cuda_h
   max_cat_to_onehot_ = config->max_cat_to_onehot;
   cat_random_search_ = config->cat_random_search;
   extra_trees_ = config->extra_trees;
+  const bool extra_seed_changed = (extra_seed_ != config->extra_seed);
+  if (extra_seed_changed) {
+    extra_tree_counter_ = 0;
+  }
   extra_seed_ = config->extra_seed;
   use_smoothing_ = (config->path_smooth > 0.0f);
   use_quantized_grad_ = config->use_quantized_grad;
@@ -623,10 +627,12 @@ void CUDABestSplitFinder::ResetConfig(const Config* config, const hist_t* cuda_h
   }
 
   // A reset can turn on a consumer of the per-task RNG state that Init left
-  // unallocated; the kernels dereference the pointer unconditionally once one
-  // of them is on.
-  if ((extra_trees_ || cat_random_search_ > 0) && cuda_randoms_.Size() == 0) {
-    cuda_randoms_.Resize(num_tasks_ * 2);
+  // unallocated, or change extra_seed_ on an already-allocated state.
+  if ((extra_trees_ || cat_random_search_ > 0) &&
+      (cuda_randoms_.Size() == 0 || extra_seed_changed)) {
+    if (cuda_randoms_.Size() == 0) {
+      cuda_randoms_.Resize(num_tasks_ * 2);
+    }
     LaunchInitCUDARandomKernel();
   }
 
@@ -718,6 +724,10 @@ void CUDABestSplitFinder::MarkFeatureUsedInSplit(const int inner_feature_index) 
 }
 
 void CUDABestSplitFinder::BeforeTrain(const std::vector<int8_t>& is_feature_used_bytree) {
+  active_extra_tree_counter_ = extra_tree_counter_;
+  if (extra_trees_) {
+    ++extra_tree_counter_;
+  }
   // NOTE: CEGB's is_feature_used_in_split_ is intentionally NOT reset here. On the
   // CPU path it accumulates across the whole model (cleared only once, at session
   // init), so the coupled penalty for a feature is paid once for the entire model.
@@ -1055,6 +1065,10 @@ bool CUDABestSplitFinder::PrecomputeBeforeTrain(
 }
 
 void CUDABestSplitFinder::ApplyPrecomputedBeforeTrain(PrecomputedBeforeTrain* pre) {
+  active_extra_tree_counter_ = extra_tree_counter_;
+  if (extra_trees_) {
+    ++extra_tree_counter_;
+  }
   host_used_task_indices_.swap(pre->used_task_indices);
   num_used_tasks_ = pre->num_used_tasks;
   nonquant_num_numerical_used_ = pre->nonquant_num_numerical_used;

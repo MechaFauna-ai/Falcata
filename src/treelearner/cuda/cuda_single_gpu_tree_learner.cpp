@@ -3520,7 +3520,7 @@ DeviceTreeReason CUDASingleGPUTreeLearner::DeviceTreeRefusal() const {
   if (layout == R::kSparseLayout || layout == R::kEmptyTaskList) {
     return layout;
   }
-  if (finder == R::kExtraTrees || finder == R::kCatRandomSearch) {
+  if (finder == R::kCatRandomSearch) {
     return finder;
   }
   if (!config_->interaction_constraints_vector.empty()) {
@@ -8139,6 +8139,7 @@ CUDASingleGPUTreeLearner::TreeCounters CUDASingleGPUTreeLearner::tree_counters()
   TreeCounters counters;
   counters.bynode = bynode_tree_count_;
   counters.discretizer = cuda_gradient_discretizer_ ? cuda_gradient_discretizer_->iteration() : 0;
+  counters.extra_trees = cuda_best_split_finder_ ? cuda_best_split_finder_->extra_tree_counter() : 0u;
   return counters;
 }
 
@@ -8146,6 +8147,9 @@ void CUDASingleGPUTreeLearner::SetTreeCounters(const TreeCounters& counters) {
   bynode_tree_count_ = counters.bynode;
   if (cuda_gradient_discretizer_) {
     cuda_gradient_discretizer_->SetIteration(counters.discretizer);
+  }
+  if (cuda_best_split_finder_) {
+    cuda_best_split_finder_->SetExtraTreeCounter(counters.extra_trees);
   }
 }
 

@@ -98,10 +98,10 @@ ROUTES_EXPECTED = {
     "route/r09a-rf-g4": [("forest_slots", "forest_slots"), _COMPLETE],
     "route/r09b-rf-mc": [("forest_slots", "forest_slots")],
     "route/r12-vector": [("vector_leaves", "selective_two_sync")],
-    # lambda_l1 and path_smooth take the level finder's L1 / smoothing instantiations (P6; same md5)
+    # lambda_l1, path_smooth, and extra_trees take the level finders (P6 / #834)
     "route/r13a-l1": [_COMPLETE],
     "route/r13b-smooth": [_COMPLETE],
-    "route/r13c-extra": [("extra_trees", "host_two_sync")],
+    "route/r13c-extra": [_COMPLETE],
     "route/r13d-catrand": [("cat_random_search", "host_two_sync")],
     # non-quantized sparse-mc keeps the CSR row data
     "route/r14a-sparse": [("sparse_layout", "host_two_sync")],

@@ -3807,7 +3807,7 @@ Reasons, in their order (several can hold; the first is reported):
 | `no_shared_memory` | non-quantized fixed-point table larger than the device's shared memory | classic |
 | `nonquant_gt_256_bins` | non-quantized feature with more than 256 bins (global-memory finder; a column too wide for a shared-memory histogram partition is such a feature) | classic |
 | `sparse_layout` | sparse row data | host two-sync, per-pair kernels |
-| `extra_trees`, `cat_random_search` | the level finder has no batched variant | host two-sync, per-pair search |
+| `cat_random_search` | the level finder has no batched variant (`extra_trees` uses stateless Philox level finders since #834) | host two-sync, per-pair search |
 | `interaction_constraints` | interaction constraints (shared-stream per-node draws) | classic |
 | `monotone`, `cegb`, `forced_splits` | per-split constraints (monotone constraints need `quant_mode=none` on CUDA) | classic |
 | `linear_budget` | linear trees with a binding budget | classic |

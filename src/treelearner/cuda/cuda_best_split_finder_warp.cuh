@@ -16,6 +16,7 @@
 #include "cuda_device_levels.hpp"
 #include "cuda_pdl_launch.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <cfloat>
 #include <type_traits>
@@ -128,7 +129,7 @@ __device__ __forceinline__ float WarpLeafGainF32(
 // positions before pos0 is the warp's carry-in and the four partial winners are merged through s_merge_bits /
 // s_merge_t (4 entries each) after a block barrier, which every warp of the block must reach (the block's warps
 // share the task and the leaf, so every earlier return is block-uniform).
-template <bool B16, typename ACC_T, int PPL, int G, bool SPLIT = false, int S = 4, typename GAIN_T = double>
+template <bool B16, typename ACC_T, int PPL, int G, bool SPLIT = false, int S = 4, typename GAIN_T = double, bool EXTRA_TREES = false>
 __device__ __forceinline__ void WarpFindBest(
     const ACC_T* hist, const SplitFindTask* task,
     const GAIN_T lambda_l2, const GAIN_T max_delta_step, const data_size_t min_data_in_leaf,
@@ -139,7 +140,11 @@ __device__ __forceinline__ void WarpFindBest(
     CUDASplitInfo* out, const uint32_t pos0 = 0,
     std::conditional_t<std::is_same<GAIN_T, float>::value, uint32_t, uint64_t>* s_merge_bits = nullptr,
     uint32_t* s_merge_t = nullptr, float* s_merge_thr = nullptr,
-    const hist_t* parent_hist_base = nullptr, const hist_t* smaller_hist_base = nullptr, const int sub_mode = 0) {
+    const hist_t* parent_hist_base = nullptr, const hist_t* smaller_hist_base = nullptr, const int sub_mode = 0,
+    const uint32_t rand_target_t = 0xffffffffu) {
+  if constexpr (!EXTRA_TREES) {
+    (void)rand_target_t;
+  }
   constexpr bool kFP32 = std::is_same<GAIN_T, float>::value;
   using UT = std::make_unsigned_t<ACC_T>;
   constexpr uint32_t kNoThreshold = 0xffffffffu;
@@ -317,10 +322,13 @@ __device__ __forceinline__ void WarpFindBest(
     for (int i = 0; i < PPL; ++i) {
       const uint32_t t = position(i);
       // (t != skip_t: zero_as_missing's default-bin position is no threshold, as in the fp64 mask below)
-      const bool candidate = (t != skip_t) && (t >= cand_lo) && (t + 2u <= cand_lim);
+      bool candidate = (t != skip_t) && (t >= cand_lo) && (t + 2u <= cand_lim);
+      if constexpr (EXTRA_TREES) {
+        candidate = candidate && (t == rand_target_t);
+      }
       if (candidate) vmask |= (1u << i);
     }
-    if constexpr (!STRIDED) {
+    if constexpr (!STRIDED && !EXTRA_TREES) {
       // Exact dominance within a lane: an empty bin repeats the previous position's prefix and loses the tie.
       const uint32_t cand_mask = vmask;
 #pragma unroll
@@ -419,10 +427,13 @@ __device__ __forceinline__ void WarpFindBest(
 #pragma unroll
     for (int i = 0; i < PPL; ++i) {
       const uint32_t t = position(i);
-      const bool candidate = (t != skip_t) && (t >= cand_lo) && (t + 2u <= cand_lim);
+      bool candidate = (t != skip_t) && (t >= cand_lo) && (t + 2u <= cand_lim);
+      if constexpr (EXTRA_TREES) {
+        candidate = candidate && (t == rand_target_t);
+      }
       if (candidate) vmask |= (1u << i);
     }
-    if constexpr (!STRIDED) {
+    if constexpr (!STRIDED && !EXTRA_TREES) {
       // Exact dominance within a lane: an empty bin repeats the previous position's prefix and loses the tie.
       const uint32_t cand_mask = vmask;
 #pragma unroll
@@ -487,7 +498,8 @@ __device__ __forceinline__ void WarpFindBest(
   // are never pruned and set no lower bound.
   const bool has_cap = max_delta_step > 0.0;
   const float m_f = has_cap ? __double2float_rn(max_delta_step) : 0.0f;
-  const bool prune = lambda_l2 >= 0.0 && (!has_cap || (m_f >= 0x1p-40f && m_f <= 0x1p40f));
+  const bool prune = !EXTRA_TREES && lambda_l2 >= 0.0 &&
+                     (!has_cap || (m_f >= 0x1p-40f && m_f <= 0x1p40f));
   const float gs_f_check = static_cast<float>(grad_scale);
   auto warp_leaf_gain_f32 = [has_cap, m_f, gs_f_check](const float g, const float d, bool* ok) -> float {
     return WarpLeafGainF32(g, d, has_cap, m_f, gs_f_check, ok);
@@ -503,11 +515,26 @@ __device__ __forceinline__ void WarpFindBest(
 #pragma unroll
   for (int i = 0; i < PPL; ++i) {
     const uint32_t t = position(i);
-    const bool candidate = (t != skip_t) && (t >= cand_lo) && (t + 2u <= cand_lim);
+    bool candidate = (t != skip_t) && (t >= cand_lo) && (t + 2u <= cand_lim);
+    if constexpr (EXTRA_TREES) {
+      candidate = candidate && (t == rand_target_t);
+    }
     if (candidate) vmask |= (1u << i);
     up[i] = INFINITY;
   }
-  if (prune) {
+  if constexpr (EXTRA_TREES) {
+    (void)warp_leaf_gain_f32;
+    (void)kRel;
+    (void)kAbs;
+    (void)up;
+    (void)prune_fp32;
+    (void)compact;
+    (void)prune_sure;
+    (void)s_compact;
+    (void)s_merge_thr;
+  }
+  if constexpr (!EXTRA_TREES) {
+    if (prune) {
     const float l2e = static_cast<float>(lambda_l2 + kEpsilon);
     const float mg = static_cast<float>(min_gain_shift);
     float threshold = mg - fabsf(mg) * kRel - kAbs;
@@ -662,6 +689,7 @@ __device__ __forceinline__ void WarpFindBest(
     for (int i = 0; i < PPL; ++i) {
       if (up[i] < threshold) vmask &= ~(1u << i);
     }
+    }
   }
 
   if constexpr (G == 32) {
@@ -675,8 +703,16 @@ __device__ __forceinline__ void WarpFindBest(
       return val;
     };
     // find_compact_survivors: the lane that processed best_t is found by ballot (any lane may hold any position)
-    compacted = prune_fp32 && compact;
-    if (compacted) {
+    compacted = !EXTRA_TREES && prune_fp32 && compact;
+    if constexpr (EXTRA_TREES) {
+      uint32_t rem = vmask;
+      while (rem != 0u) {
+        const int i = __ffs(rem) - 1;
+        rem &= rem - 1u;
+        WarpFindCandidate<GAIN_T> o;
+        if (prep(value_at(i) + excl, o)) consider(o, base + static_cast<uint32_t>(i));
+      }
+    } else if (compacted) {
       // cuda_plan key find_compact_survivors: the warp's survivors in one list, in ascending position order (lane
       // by lane, each lane's slots ascending), and round r hands survivor r * 32 + lane to each lane: a lane's
       // positions still arrive in ascending order, so the strict > below keeps the lowest position among equal
@@ -1532,7 +1568,7 @@ static inline bool WarpDeviceHasNativeFP64() {
 // tier carries neither the G = 32 code's registers nor its shared memory).
 // GAIN_T: double (default) or float (cuda_precision=fp32 with warp_find_fp32: zero survivor compaction shared memory,
 // zero fp64 survivor rounds, zero fp64 divisions, direct fp32 gains/reduction/child outputs).
-template <bool WIDE, typename GAIN_T = double>
+template <bool WIDE, typename GAIN_T = double, bool EXTRA_TREES = false>
 #if defined(FALCATA_WARP_NATIVE_FP64) || (defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 800 || __CUDA_ARCH__ == 900))
 __global__ void __launch_bounds__(128, (WIDE && std::is_same<GAIN_T, double>::value) ? 7 : 1)
 FindBestSplitsDiscretizedForLevelWarpKernel(
@@ -1565,18 +1601,20 @@ __global__ void __launch_bounds__(128) FindBestSplitsDiscretizedForLevelWarpKern
   const bool subtract_on_fly,
   CUDASplitInfo* cuda_best_split_info,
   const CUDADeviceLevelState* dls,
-  const CUDADeviceTreeGraphParams* graph_params = nullptr) {
+  const CUDADeviceTreeGraphParams* graph_params = nullptr,
+  const uint32_t extra_seed = 0,
+  const uint32_t extra_tree_counter = 0) {
   PdlLaunchDependents();  // cuda_plan key pdl_level_chain: the next level-chain kernel may get resident
   constexpr bool kFP32 = std::is_same<GAIN_T, float>::value;
   using BitsT = std::conditional_t<kFP32, uint32_t, uint64_t>;
   // find_compact_survivors (fp64 wide units only): each warp's survivor list, at most 256 prefix values (8 bytes each at
-  // most) and their positions (one byte each). Unused in fp32 mode and on 1/2-rate FP64 datacenter SMs (sm_80/90).
+  // most) and their positions (one byte each). Unused in fp32 mode, extra_trees mode, and on 1/2-rate FP64 datacenter SMs.
 #if defined(FALCATA_WARP_NATIVE_FP64) || (defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 800 || __CUDA_ARCH__ == 900))
   constexpr bool kNativeFP64 = true;
 #else
   constexpr bool kNativeFP64 = false;
 #endif
-  constexpr bool kUseCompactSmem = WIDE && !kFP32 && !kNativeFP64;
+  constexpr bool kUseCompactSmem = WIDE && !kFP32 && !kNativeFP64 && !EXTRA_TREES;
   constexpr int kCompactBytesPerWarp = 256 * 8 + 256;
   union SharedWarpBuf {
     unsigned char compact[kUseCompactSmem ? (128 / 32) * kCompactBytesPerWarp : 16];
@@ -1860,12 +1898,22 @@ __global__ void __launch_bounds__(128) FindBestSplitsDiscretizedForLevelWarpKern
     (void)s_merge_t;
     (void)s_merge_thr;
   }
+  uint32_t rand_target_t = 0xffffffffu;
+  if constexpr (EXTRA_TREES) {
+    const uint32_t active_tree_id = (graph_params != nullptr) ? graph_params->extra_tree_counter : extra_tree_counter;
+    const int node_leaf = is_larger ? desc->larger_leaf_index : desc->smaller_leaf_index;
+    const int pair_split_id = max(desc->smaller_leaf_index, desc->larger_leaf_index);
+    rand_target_t = ExtraTreesWarpTargetT(extra_seed, active_tree_id, node_leaf, pair_split_id, task_index, task);
+  } else {
+    (void)extra_seed;
+    (void)extra_tree_counter;
+  }
 #define FALCATA_WARP_FIND_PPL(B16, ACC_T, PPL, G) \
-  WarpFindBest<B16, ACC_T, PPL, G, false, 4, GAIN_T>( \
+  WarpFindBest<B16, ACC_T, PPL, G, false, 4, GAIN_T, EXTRA_TREES>( \
     reinterpret_cast<const ACC_T*>(hist_in_leaf) + task->hist_offset, \
     task, lambda_l2, max_delta_step_acc, min_data_in_leaf, min_sum_hessian_acc, min_gain_shift, \
     sum_gradients_hessians, num_data, parent_output, gscale, hscale, prune_fp32, select_int, compact_survivors, \
-    prune_sure, s_compact_warp, out, 0u, nullptr, nullptr, nullptr, hist_in_leaf, sub_hist_base, sub_mode)
+    prune_sure, s_compact_warp, out, 0u, nullptr, nullptr, nullptr, hist_in_leaf, sub_hist_base, sub_mode, rand_target_t)
 #define FALCATA_WARP_FIND(B16, ACC_T) \
   if constexpr (!WIDE) { \
     FALCATA_WARP_FIND_PPL(B16, ACC_T, 2, 4); \
@@ -1874,12 +1922,12 @@ __global__ void __launch_bounds__(128) FindBestSplitsDiscretizedForLevelWarpKern
       FALCATA_WARP_FIND_PPL(B16, ACC_T, 2, 4); \
     } else if (split_wide) { \
       /* find_split_small: this warp's 64 positions of the task (2 per lane), merged over the block's 4 warps */ \
-      WarpFindBest<B16, ACC_T, 2, 32, true, 4, GAIN_T>( \
+      WarpFindBest<B16, ACC_T, 2, 32, true, 4, GAIN_T, EXTRA_TREES>( \
         reinterpret_cast<const ACC_T*>(hist_in_leaf) + task->hist_offset, \
         task, lambda_l2, max_delta_step_acc, min_data_in_leaf, min_sum_hessian_acc, min_gain_shift, \
         sum_gradients_hessians, num_data, parent_output, gscale, hscale, prune_fp32, select_int, compact_survivors, \
         prune_sure, s_compact_warp, out, sub * 64u, s_merge_bits, s_merge_t, s_merge_thr, \
-        hist_in_leaf, sub_hist_base, sub_mode); \
+        hist_in_leaf, sub_hist_base, sub_mode, rand_target_t); \
     } else if (mid_ppl_slots == 2u) { \
       FALCATA_WARP_FIND_PPL(B16, ACC_T, 2, 32); \
     } else if (mid_ppl_slots == 4u) { \
@@ -1930,10 +1978,16 @@ void CUDABestSplitFinder::LaunchFindBestSplitsDiscretizedForLevelWarpKernelInner
     task_order, pair_descs, num_pairs, min_data_in_leaf_, min_sum_hessian_in_leaf_, min_gain_to_split_, lambda_l2_, \
     max_delta_step_, grad_scale, hess_scale, indirect ? 0.0 : hessian_ridge_quanta_, mid_ppl, prune_fp32, select_int, \
     compact_survivors, prune_sure, subtract_on_fly, cuda_best_split_info_.RawData(), device_level_state_, \
-    indirect ? device_tree_graph_params_ : nullptr
+    indirect ? device_tree_graph_params_ : nullptr, static_cast<uint32_t>(extra_seed_), \
+    indirect ? 0u : active_extra_tree_counter_
   if (!wide) {
-    FindBestSplitsDiscretizedForLevelWarpKernel<false, GAIN_T><<<blocks, 128, 0, cuda_streams_[0]>>>(
-      FindBestSplitsDiscretizedForLevelWarpKernel_ARGS);
+    if (extra_trees_) {
+      FindBestSplitsDiscretizedForLevelWarpKernel<false, GAIN_T, true><<<blocks, 128, 0, cuda_streams_[0]>>>(
+        FindBestSplitsDiscretizedForLevelWarpKernel_ARGS);
+    } else {
+      FindBestSplitsDiscretizedForLevelWarpKernel<false, GAIN_T, false><<<blocks, 128, 0, cuda_streams_[0]>>>(
+        FindBestSplitsDiscretizedForLevelWarpKernel_ARGS);
+    }
   } else {
     if constexpr (std::is_same<GAIN_T, double>::value) {
       const bool has_cap_h = max_delta_step_ > 0.0;
@@ -1941,7 +1995,7 @@ void CUDABestSplitFinder::LaunchFindBestSplitsDiscretizedForLevelWarpKernelInner
       // In indirect CUDA-graph mode, a captured graph replays across trees whose colsample_bytree-sampled
       // warp_num_narrow can vary; require zero narrow tasks in the entire dataset so warp_num_narrow is always 0.
       const bool wide_only_ok = indirect ? (warp_find_num_narrow_ == 0) : (num_narrow == 0);
-      const bool use_coalesced_kernel = !WarpDeviceHasNativeFP64() && (split <= 1) && wide_only_ok &&
+      const bool use_coalesced_kernel = !extra_trees_ && !WarpDeviceHasNativeFP64() && (split <= 1) && wide_only_ok &&
           prune_fp32 && compact_survivors && select_int && prune_sure && lambda_l2_ >= 0.0 &&
           (!has_cap_h || (m_f_h >= 0x1p-40f && m_f_h <= 0x1p40f)) && min_sum_hessian_in_leaf_ > 0.0;
       if (use_coalesced_kernel) {
@@ -1955,8 +2009,13 @@ void CUDABestSplitFinder::LaunchFindBestSplitsDiscretizedForLevelWarpKernelInner
         return;
       }
     }
-    FindBestSplitsDiscretizedForLevelWarpKernel<true, GAIN_T><<<blocks, 128, 0, cuda_streams_[0]>>>(
-      FindBestSplitsDiscretizedForLevelWarpKernel_ARGS);
+    if (extra_trees_) {
+      FindBestSplitsDiscretizedForLevelWarpKernel<true, GAIN_T, true><<<blocks, 128, 0, cuda_streams_[0]>>>(
+        FindBestSplitsDiscretizedForLevelWarpKernel_ARGS);
+    } else {
+      FindBestSplitsDiscretizedForLevelWarpKernel<true, GAIN_T, false><<<blocks, 128, 0, cuda_streams_[0]>>>(
+        FindBestSplitsDiscretizedForLevelWarpKernel_ARGS);
+    }
   }
   #undef FindBestSplitsDiscretizedForLevelWarpKernel_ARGS
 }
