@@ -1725,8 +1725,12 @@ __global__ void AllocateCatVectorsKernel(
   const size_t i = threadIdx.x + blockIdx.x * blockDim.x;
   if (i < len) {
     if (has_categorical_feature) {
-      cuda_split_infos[i].cat_threshold = cat_threshold_vec + i * max_num_categories_in_split;
-      cuda_split_infos[i].cat_threshold_real = cat_threshold_real_vec + i * max_num_categories_in_split;
+      cuda_split_infos[i].cat_threshold = cat_threshold_vec != nullptr
+          ? (cat_threshold_vec + i * max_num_categories_in_split)
+          : nullptr;
+      cuda_split_infos[i].cat_threshold_real = cat_threshold_real_vec != nullptr
+          ? (cat_threshold_real_vec + i * max_num_categories_in_split)
+          : nullptr;
       cuda_split_infos[i].num_cat_threshold = 0;
     } else {
       cuda_split_infos[i].cat_threshold = nullptr;

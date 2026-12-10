@@ -471,8 +471,13 @@ class CUDATree : public Tree {
 
   int* cuda_leaf_parent_ref() { return cuda_leaf_parent_.RawData(); }
 
-  /*! \brief DeviceLevelResetKernel fused root initialization (leaf_value[0], leaf_weight[0], leaf_parent[0]);
-   *  marks root initialized so no standalone InitTreeRootKernel launch is needed on the device-tree path. */
+  int* cuda_leaf_depth_ref() { return cuda_leaf_depth_.RawData(); }
+
+  data_size_t* cuda_leaf_count_ref() { return cuda_leaf_count_.RawData(); }
+
+  /*! \brief DeviceLevelResetKernel fused root initialization (leaf_value[0], leaf_weight[0], leaf_parent[0],
+   *  leaf_depth[0], leaf_count[0]); marks root initialized so no standalone InitTreeRootKernel launch is
+   *  needed on the device-tree path. */
   void MarkRootInitializedOnDevice() { root_initialized_ = true; }
 
   bool root_initialized() const { return root_initialized_; }

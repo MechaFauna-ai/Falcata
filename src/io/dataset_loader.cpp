@@ -1065,7 +1065,7 @@ Dataset* DatasetLoader::LoadFromBinFile(const char* data_filename, const char* b
           if (sz > 0) {
             if (!pin_host_bins && num_threads > 1 && sz >= 2 * kStripeBytes) {
               const int num_stripes = static_cast<int>((sz + kStripeBytes - 1) / kStripeBytes);
-              const int io_threads = std::min(num_threads, num_stripes);
+              [[maybe_unused]] const int io_threads = std::min(num_threads, num_stripes);
               std::atomic<size_t> total_read(0);
               #pragma omp parallel for num_threads(io_threads) schedule(static)
               for (int s = 0; s < num_stripes; ++s) {

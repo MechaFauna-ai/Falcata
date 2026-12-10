@@ -541,7 +541,7 @@ class CUDAHistogramConstructor {
   void PresizeBitChangeScratch(const int max_pairs, const size_t max_bytes) {
     const size_t bytes = BitChangeScratchGrowthBytes(max_pairs);
     if (bytes > 0 && bytes <= max_bytes) {
-      hist_buffer_for_num_bit_change_.Resize(bytes / sizeof(hist_t));
+      hist_buffer_for_num_bit_change_.ResizeDiscard(bytes / sizeof(hist_t));
     }
   }
 
@@ -971,7 +971,7 @@ class CUDAHistogramConstructor {
     }
     const size_t needed = BitChangeScratchEntries(max_pairs);
     if (hist_buffer_for_num_bit_change_.Size() < needed) {
-      hist_buffer_for_num_bit_change_.Resize(needed);
+      hist_buffer_for_num_bit_change_.ResizeDiscard(needed);
     }
   }
 

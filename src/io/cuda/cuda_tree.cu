@@ -61,12 +61,15 @@ __global__ void WholeActiveReadbackKernel(const uint8_t* slab, uint8_t* staging,
 }
 
 __global__ void InitTreeRootKernel(double* leaf_value, double* leaf_weight, int* leaf_parent,
+                                   int* leaf_depth, data_size_t* leaf_count,
                                    double* leaf_values_vec, const int leaf_value_dim) {
   const int tid = static_cast<int>(threadIdx.x);
   if (tid == 0) {
     leaf_value[0] = 0.0;
     leaf_weight[0] = 0.0;
     leaf_parent[0] = -1;
+    leaf_depth[0] = 0;
+    leaf_count[0] = 0;
   }
   if (leaf_values_vec != nullptr) {
     for (int t = tid; t < leaf_value_dim; t += static_cast<int>(blockDim.x)) {
@@ -83,6 +86,8 @@ void CUDATree::LaunchInitTreeRootKernel(cudaStream_t init_stream) {
     cuda_leaf_value_.RawData(),
     cuda_leaf_weight_.RawData(),
     cuda_leaf_parent_.RawData(),
+    cuda_leaf_depth_.RawData(),
+    cuda_leaf_count_.RawData(),
     leaf_value_dim_ > 1 ? cuda_leaf_values_vec_.RawData() : nullptr,
     leaf_value_dim_);
   CUDASUCCESS_OR_FATAL(cudaGetLastError());

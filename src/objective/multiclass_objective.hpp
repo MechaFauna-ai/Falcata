@@ -245,7 +245,7 @@ class MulticlassSoftmax: public ObjectiveFunction {
     const double factor = factor_;
     const int* labels_data = label_int_.data();
     if (num_class_ > kMaxTiledClasses) {
-      const int num_threads = std::max(1, OMP_NUM_THREADS());
+      [[maybe_unused]] const int num_threads = std::max(1, OMP_NUM_THREADS());
       #pragma omp parallel num_threads(num_threads)
       {
         std::vector<double> rec(static_cast<size_t>(num_class_));
@@ -277,7 +277,7 @@ class MulticlassSoftmax: public ObjectiveFunction {
 
     const data_size_t tile_rows = SelectSoftmaxTileRows(num_class_);
     const data_size_t num_tiles = (num_data_ - 1) / tile_rows + 1;
-    const int num_threads = std::max(1, std::min<int>(OMP_NUM_THREADS(), static_cast<int>(num_tiles)));
+    [[maybe_unused]] const int num_threads = std::max(1, std::min<int>(OMP_NUM_THREADS(), static_cast<int>(num_tiles)));
     #pragma omp parallel num_threads(num_threads)
     {
       std::vector<double> exp_buf(static_cast<size_t>(tile_rows) * static_cast<size_t>(num_class_));
@@ -369,7 +369,7 @@ class MulticlassSoftmax: public ObjectiveFunction {
   void GetGradientsClassShareImpl(const double* score, score_t* gradients, score_t* hessians) const {
     const size_t stride = static_cast<size_t>(num_data_);
     const int* labels_data = label_int_.data();
-    const int num_threads = std::max(1, OMP_NUM_THREADS());
+    [[maybe_unused]] const int num_threads = std::max(1, OMP_NUM_THREADS());
     for (int k = 0; k < num_class_; ++k) {
       const size_t offset = stride * static_cast<size_t>(k);
       const double* score_k = score + offset;
