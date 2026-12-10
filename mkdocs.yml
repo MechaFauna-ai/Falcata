@@ -1,0 +1,119 @@
+site_name: Falcata
+site_description: >-
+  CUDA-native gradient boosted decision trees and random forests for NVIDIA GPUs
+site_url: https://mechafauna-ai.github.io/Falcata/
+repo_name: MechaFauna-ai/Falcata
+repo_url: https://github.com/MechaFauna-ai/Falcata
+edit_uri: edit/master/docs/
+copyright: Copyright &copy; Falcata contributors. MIT License.
+
+docs_dir: docs
+site_dir: site
+
+# Exclude legacy Sphinx .rst sources, raw benchmark data, build scripts, and
+# internal scratch/audit artifacts so MkDocs builds only the site Markdown.
+exclude_docs: |
+  *.rst
+  *.json
+  *.jsonl
+  *.csv
+  *.txt
+  *.py
+  *.sh
+  *.yml
+  *.yaml
+  *.html
+  *.css
+  *.js
+  *.toml
+  Makefile
+  .gitignore
+  _static/**
+  _build/**
+  perf-plots/data/**
+  logo/README.md
+  2026-10-10_numerai-six-state-throughput.md
+  blog/**
+  design/**
+  performance.md
+  perf-dead-ends.md
+
+theme:
+  name: material
+  logo: logo/falcata-mark.svg
+  favicon: logo/falcata-icon-32.png
+  features:
+    - navigation.tabs
+    - navigation.tabs.sticky
+    - navigation.sections
+    - navigation.top
+    - navigation.footer
+    - navigation.indexes
+    - search.suggest
+    - search.highlight
+    - content.code.copy
+    - content.code.annotate
+    - toc.follow
+  palette:
+    - media: "(prefers-color-scheme: light)"
+      scheme: default
+      primary: deep orange
+      accent: amber
+      toggle:
+        icon: material/brightness-7
+        name: Switch to dark mode
+    - media: "(prefers-color-scheme: dark)"
+      scheme: slate
+      primary: deep orange
+      accent: amber
+      toggle:
+        icon: material/brightness-4
+        name: Switch to light mode
+
+markdown_extensions:
+  - admonition
+  - attr_list
+  - def_list
+  - footnotes
+  - md_in_html
+  - tables
+  - toc:
+      permalink: true
+      toc_depth: 3
+  - pymdownx.details
+  - pymdownx.highlight:
+      anchor_linenums: true
+      line_spans: __span
+      pygments_lang_class: true
+  - pymdownx.inlinehilite
+  - pymdownx.snippets
+  - pymdownx.superfences
+  - pymdownx.tabbed:
+      alternate_style: true
+
+plugins:
+  - search
+
+nav:
+  - Home: index.md
+  - Getting Started:
+      - Installation: getting-started/installation.md
+      - Quick Start: getting-started/quickstart.md
+  - User Guides:
+      - GPU Training Engine: guides/gpu-training.md
+      - Quantized Training & Determinism: guides/quantized-training.md
+      - GPU Inference & predict_many: guides/gpu-inference.md
+      - Random Forests, Vector Leaves & Linear Trees: guides/advanced-features.md
+      - Pruning, Regularization & Constraints: guides/regularization-and-pruning.md
+      - Multi-GPU & Distributed Training: guides/multi-gpu-and-distributed.md
+      - Model Formats, Importers & LightGBM Compatibility: guides/formats-and-compatibility.md
+      - CUDA Execution Plan & Environment Variables: guides/cuda-plan-and-env.md
+  - Reference:
+      - Python API: reference/python-api.md
+      - Parameters: reference/parameters.md
+      - C API, R Package & CLI: reference/c-api-r-cli.md
+      - Performance & Design Notes: reference/performance-and-design.md
+  - Release Notes:
+      - Falcata 1.3.0: release-notes/1.3.0.md
+      - Falcata 1.2.0: release-notes/1.2.0.md
+      - Falcata 1.1.0: release-notes/1.1.0.md

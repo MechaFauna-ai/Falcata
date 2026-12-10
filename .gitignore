@@ -352,6 +352,9 @@ docs/_build/
 docs/pythonapi/
 *.flag
 
+# MkDocs build output
+/site/
+
 # Doxygen documentation
 docs/doxyoutput/
 

@@ -1,0 +1,107 @@
+# GPU Training Engine
+
+Falcata's primary backend is its CUDA-native tree learner (`device_type="cuda"`). Rather than porting LightGBM's one-split-at-a-time CPU loop to the GPU, Falcata runs whole trees on the device with minimal host-GPU synchronization.
+
+---
+
+## Automatic Device Selection
+
+On CUDA builds:
+
+- Leaving `device_type` unset **automatically selects `device_type="cuda"`** when a usable NVIDIA GPU is present, logging a one-time startup message.
+- Pass `"device_type": "cpu"` to force the CPU backend.
+- The legacy LightGBM alias `"device_type": "gpu"` logs a deprecation warning and routes to `"cuda"` (OpenCL has been removed).
+- Use `gpu_device_id` (default `-1`, meaning the current/default CUDA device) to pick a specific GPU on multi-GPU hosts.
+
+---
+
+## How Falcata Grows Trees on the GPU
+
+Falcata selects its execution route automatically via the built-in static planner (`cuda_plan="auto"`). Every growth route is engineered to produce the same mathematical split decisions as exact leaf-wise growth (or bit-identical models across planner optimizations).
+
+### 1. Complete Device Trees (`device_tree`)
+
+In the **depth-limited regime** where every level before the depth cap can split all valid leaves (`max_depth > 0` and `2^max_depth <= num_leaves + 1`, e.g. `max_depth=6, num_leaves=63` or `max_depth=10, num_leaves=1023`):
+
+- Every level's split selection, row partitioning, histogram construction, subtraction, and best-split search execute **entirely on the GPU**, captured as a **cached CUDA graph** (`device_level_graph`, `device_graph_indirect`).
+- Per-tree runtime scalars (active task counts, feature-sampled layouts, quantization ridge) live in a device parameter block uploaded once per tree, so feature-sampled and GOSS runs hit the same cached CUDA graph without graph churn.
+- A single compact journal readback finishes the tree (`device_tree_lean_end`), with no per-level host-GPU synchronization.
+- On Hopper/Blackwell GPUs (`sm_90`+), producer-consumer kernels on the level chain launch with **Programmatic Dependent Launch (PDL)** (`pdl_level_chain`) to overlap grid setup with producer drain.
+
+For **non-quantized** training (`quant_mode="none"`), depth-limited trees up to `max_depth <= 11` and `num_leaves <= 2047` (single GPU, scalar leaves, no categoricals or per-node masks) also execute as complete device trees.
+
+### 2. Selective Leaf-Wise Growth on the Device (`selective_r3_device`)
+
+When the leaf budget binds before `max_depth` (`2^max_depth > num_leaves + 1`, or `max_depth=-1`), greedy leaf-wise growth cannot split every leaf at a level:
+
+- Levels before the leaf budget can bind (`applied_splits + valid_leaves <= num_leaves - 1`) run on the device via the dynamic R1 prefix (where splitting every valid leaf is provably identical to greedy best-first selection).
+- Once the leaf budget binds, quantized single-GPU numerical trees with `num_leaves >= 16` stay on the device using **parallel R3 greedy selection** (`selective_r3_device`) inside a cached two-level CUDA graph, ranking leaves with a bitonic sort and pruning unselected branches identically to the host greedy order.
+- Unsupported combinations (such as interaction constraints, forced splits, or very wide leaf tables exceeding shared memory) fall back cleanly to the host selective loop or classic per-split loop.
+
+### 3. Concurrent Multiclass Rounds (`multiclass_concurrent`)
+
+In single-GPU multiclass GBDT training (`objective="multiclass"` or `"multiclassova"`), Falcata grows up to `min(num_class, 8)` class trees of each boosting round **concurrently** on separate non-blocking CUDA streams from a single host thread over shared read-only row/column data. Free device memory automatically caps concurrency (reserving `max(1 GiB, total_vram / 8, 2 * per_tree_vram)`).
+
+---
+
+## GPU-Native Binning & Memory Layouts
+
+Dataset construction (`flc.Dataset(X, label=y)`) and per-tree feature access are heavily specialized for GPU memory bandwidth:
+
+- **GPU dense binning (`gpu_construct`)**: Dense host arrays (`int8`, `uint8`, `int16`, `uint16`, `float16`, `float32`, `float64`) and GPU-resident arrays (`__cuda_array_interface__` from CuPy/PyTorch) are binned directly on the GPU using shared-memory tiled kernels (`construct_tile_bin`, `construct_tile_bin_f32`) with overlapped H2D transfers (`construct_h2d_overlap`) and a persistent pinned staging pool (`construct_staging_pool`).
+- **4-bit packed & code-word feature views**: Features with `<= 16` bins are packed two columns per byte (`rowdata_4bit`). When `feature_fraction < 1.0`, Falcata builds a per-tree **compact column view** (`compact_quant`) containing only the sampled columns — and for low-bin datasets, packs pairs of columns into 5-bit, 6-bit, or mixed-radix **joint histogram code words** (`pair_code5`, `pair_code_wide`, `pair_code_radix`), dramatically cutting DRAM sector traffic per gathered row.
+- **Fused root histogram & async prefill**: On unbagged trees, the root histogram is accumulated inside the compact-view fill kernel (`fused_root_hist`). The next tree's compact view is pre-sampled and filled asynchronously on a low-priority stream (`compact_prefill_dt`) while the current tree trains.
+- **Adaptive shared-memory histograms**: Wide 8-bit dense datasets automatically opt into 48 KB, 96 KB, or 192 KB of dynamic shared memory (`dense_wide_hist`, `dense_wide_hist_96k`) to reduce partition passes. Narrow L2-spilling 8-bit datasets pad rows to power-of-two widths and use sub-warp vectorized gathers (`dense_vec_narrow`).
+- **Sequential row-major score updates (`seq_eval_score`)**: On large narrow 8-bit unbagged datasets where the `row -> leaf` map exceeds L2 cache, Falcata skips scattering the leaf map and evaluates finished trees sequentially in row order directly from coalesced rows.
+- **Sparse datasets**: Sparse input is automatically densified on the GPU when the dense row matrix fits within 25% of device VRAM (`dense_rowdata`). Larger quantized sparse datasets that remain in CSR format use batched level sparse histogram construction (`sparse_batched_level`) and still unlock the complete device tree and CUDA graph route.
+
+---
+
+## Precision Modes (`cuda_precision`)
+
+`cuda_precision` controls floating-point precision in CUDA split-gain math and non-quantized histogram storage:
+
+| Value | Behavior |
+| --- | --- |
+| `"fp64"` *(default)* | Double-precision histogram accumulation and split-gain math. Bit-stable reference path. On consumer GPUs with 1/64-rate FP64, the quantized warp split finder (`warp_find`) uses certified FP32 gain-bound pruning (`find_prune_fp32`, `find_prune_sure`) and compacts only surviving thresholds for exact FP64 evaluation — preserving bit-identical splits while avoiding almost all FP64 work. |
+| `"fp32"` | Single-precision split-gain math. In quantized training, runs an all-FP32 warp split finder (`warp_find_fp32`). In non-quantized training on supported single-plane dense numeric data using float atomics, also halves histogram memory and bandwidth using FP32 histograms. |
+
+!!! tip "When to use `cuda_precision='fp32'`"
+    With quantized training (`quant_mode="stochastic"` or `"fixedpoint"`), `cuda_precision="fp64"` is already fast because certified FP32 pruning eliminates >95% of FP64 evaluations while keeping exact FP64 winner selection. `cuda_precision="fp32"` primarily benefits non-quantized float-atomic runs or consumer GPUs with heavy continuous-feature split finding where small last-bit numerical differences are acceptable.
+
+---
+
+## Objectives & Metrics on the GPU
+
+All common objectives run natively on the GPU, with fused min/max reductions for quantized training (`grad_minmax_fuse`), lean reduced-FP64 exponentials with exact-rounding certification (`gradient_fp64_lean`, `softmax_fp64_lean`), and O(N) radix-select leaf renewal for L1/Quantile losses:
+
+- **Regression**: `regression` (L2), `regression_l1` (L1), `huber`, `fair`, `poisson`, `quantile`, `mape`, `gamma`, `tweedie`, `multi_regression`
+- **Classification**: `binary`, `multiclass`, `multiclassova`, `cross_entropy`, `cross_entropy_lambda`
+- **Ranking**: `lambdarank`, `rank_xendcg`
+
+Evaluation metrics including `rmse`/`l2`, `l1`, `binary_logloss`, `binary_error`, `poisson`, `multi_logloss`, `multi_error`, and `multi_rmse` evaluate directly on device memory without copying prediction arrays back to the host.
+
+---
+
+## Memory Management & VRAM Tips
+
+1. **Free GPU dataset buffers when done training**:
+   ```python
+   dtrain.free_device_data()
+   ```
+   This releases cached device-side bin buffers owned by the `Dataset` if you keep the Python `Dataset` handle around for later host work.
+2. **Release booster references**: Call `booster.free_dataset()` after training if you only need inference.
+3. **Prefer `max_bin <= 255` (8-bit) or low-bin data (`<= 15` bins)**: Datasets with `<= 16` bins per feature pack at 4 bits per value (half the VRAM of 8-bit bins).
+4. **Feature sampling saves VRAM too**: When `feature_fraction` is high (`>= 0.85` by default, controlled by `view_mask_ff`), Falcata switches from keeping a column-major store plus a compact view to keeping a single full row-major matrix with column masks (`view_mode=mask`), cutting peak matrix VRAM nearly in half.
+5. **Diagnose fallback routes**: Set `FALCATA_DEBUG=diag` in the environment to log per-phase timings and any `device_tree: fallback (<reason>)` notices explaining why a tree did not take the complete device tree path.
+
+---
+
+## Summary of Recommended Starting Configs
+
+| Workload Goal | Recommended Parameters |
+| --- | --- |
+| **Fastest overall (default-quality)** | `quant_mode="stochastic"` (auto `quant_bins=4`), `max_depth=7..10`, `num_leaves=2^max_depth - 1` |
+| **Near-lossless + cross-GPU bit-identical** | `quant_mode="fixedpoint"` (auto `quant_bins=64`) or `deterministic=True` |
+| **Exact full-precision (no gradient quantization)** | `quant_mode="none"`, `cuda_precision="fp64"` (add `deterministic=True` for run-to-run bit-identity) |
+| **Fastest non-quantized** | `quant_mode="none"`, `cuda_precision="fp32"` |

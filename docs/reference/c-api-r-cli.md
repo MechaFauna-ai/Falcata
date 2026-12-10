@@ -1,0 +1,124 @@
+# C API, R Package & CLI Reference
+
+---
+
+## 1. C API (`include/Falcata/c_api.h`)
+
+Falcata exports a stable C ABI prefixed with **`FLC_*`** in `lib_falcata.so` / `lib_falcata.dylib` / `lib_falcata.dll`.
+
+For existing C/C++ integrations migrating from LightGBM, `include/Falcata/c_api_compat.h` provides zero-cost inline **`LGBM_*`** forwarding aliases to the corresponding `FLC_*` symbols.
+
+All C API functions return `0` on success and `-1` on failure; call `FLC_GetLastError()` to retrieve the thread-local UTF-8 error message.
+
+### Core & Runtime Utilities
+
+- `FLC_GetLastError`, `FLC_SetLastError`, `FLC_RegisterLogCallback`
+- `FLC_DumpParamAliases`
+- `FLC_SetMaxThreads`, `FLC_GetMaxThreads`
+- `FLC_FreeOwnedBuffer`, `FLC_FreeOwnedDoubleBuffer`, `FLC_ByteBufferGetAt`, `FLC_ByteBufferFree`
+- `FLC_GetSampleCount`, `FLC_SampleIndices`
+- `FLC_ObliqueTransform` — Native CPU oblique projection kernel used by `ObliquePool`.
+
+### Dataset Construction & Management
+
+- **Host inputs**: `FLC_DatasetCreateFromFile`, `FLC_DatasetCreateFromMat`, `FLC_DatasetCreateFromMats`, `FLC_DatasetCreateFromCSR`, `FLC_DatasetCreateFromCSRFunc`, `FLC_DatasetCreateFromCSC`, `FLC_DatasetCreateFromSampledColumn`, `FLC_DatasetCreateByReference`, `FLC_DatasetCreateFromSerializedReference`, `FLC_DatasetGetSubset`
+- **Columnar / Arrow zero-copy**: `FLC_DatasetCreateFromArrowStream`, `FLC_DatasetCreateFromColumnArrays`, `FLC_DatasetSetFieldFromArrowStream`
+- **Streaming push**: `FLC_DatasetInitStreaming`, `FLC_DatasetPushRows`, `FLC_DatasetPushRowsWithMetadata`, `FLC_DatasetPushRowsByCSR`, `FLC_DatasetPushRowsByCSRWithMetadata`, `FLC_DatasetSetWaitForManualFinish`, `FLC_DatasetMarkFinished`
+- **GPU device-resident inputs (Falcata CUDA)**:
+  - `FLC_DatasetCreateFromMatDevice`, `FLC_DatasetCreateFromMatsDevice`
+  - Chunked GPU builder: `FLC_DatasetDeviceBuilderCreate`, `FLC_DatasetDeviceBuilderSampleChunk`, `FLC_DatasetDeviceBuilderPushChunk`, `FLC_DatasetDeviceBuilderFinish`, `FLC_DatasetDeviceBuilderFree`
+  - `FLC_DatasetFreeDeviceData` — Release cached GPU bin buffers owned by a `Dataset`.
+- **Metadata & persistence**: `FLC_DatasetSetField`, `FLC_DatasetGetField`, `FLC_DatasetSetFeatureNames`, `FLC_DatasetGetFeatureNames`, `FLC_DatasetGetNumData`, `FLC_DatasetGetNumFeature`, `FLC_DatasetGetFeatureNumBin`, `FLC_DatasetAddFeaturesFrom`, `FLC_DatasetUpdateParamChecking`, `FLC_DatasetSaveBinary`, `FLC_DatasetSerializeReferenceToBinary`, `FLC_DatasetDumpText`, `FLC_DatasetFree`
+
+### Booster Lifecycle & Training
+
+- **Creation & cloning**: `FLC_BoosterCreate`, `FLC_BoosterCreateFromModelfile`, `FLC_BoosterLoadModelFromString`, `FLC_BoosterCreateFromBinary`, `FLC_BoosterClone`, `FLC_BoosterFree`
+- **Foreign importers (Falcata)**: `FLC_BoosterCreateFromXGBoostJson`, `FLC_BoosterCreateFromXGBoostFile`, `FLC_BoosterCreateFromCatBoostJson`, `FLC_BoosterCreateFromCatBoostFile`
+- **Training iterations**: `FLC_BoosterUpdateOneIter`, `FLC_BoosterUpdateOneIterCustom`, `FLC_BoosterUpdateManyIters`, `FLC_BoosterUpdateManyItersWithEval`, `FLC_CVBoostersUpdateManyItersWithEval`, `FLC_BoosterRollbackOneIter`, `FLC_BoosterRefit`
+- **Structure & state**: `FLC_BoosterAddValidData`, `FLC_BoosterResetTrainingData`, `FLC_BoosterResetParameter`, `FLC_BoosterMerge`, `FLC_BoosterShuffleModels`, `FLC_BoosterGetCurrentIteration`, `FLC_BoosterNumModelPerIteration`, `FLC_BoosterNumberOfTotalModel`, `FLC_BoosterGetNumClasses`, `FLC_BoosterGetNumFeature`, `FLC_BoosterGetFeatureNames`, `FLC_BoosterValidateFeatureNames`, `FLC_BoosterGetLinear`, `FLC_BoosterGetLeafValueDim`, `FLC_BoosterGetLoadedParam`, `FLC_BoosterGetEvalCounts`, `FLC_BoosterGetEvalNames`, `FLC_BoosterGetEval`, `FLC_BoosterGetNumPredict`, `FLC_BoosterGetPredict`, `FLC_BoosterGetLeafValue`, `FLC_BoosterSetLeafValue`, `FLC_BoosterFeatureImportance`, `FLC_BoosterGetUpperBoundValue`, `FLC_BoosterGetLowerBoundValue`
+
+### Prediction (GPU & CPU)
+
+- **Native CUDA Predictor (Falcata)**:
+  - `FLC_HasCUDAPredictor` — Check whether the loaded library was built with CUDA predictor support.
+  - `FLC_BoosterCUDAPredictCostInputs` — Query tree/split statistics for host-side CPU vs GPU routing.
+  - `FLC_BoosterPredictForMatCUDA` — Single-booster GPU prediction (host or device pointers, raw/normal/leaf/TreeSHAP, deterministic or pairwise).
+  - `FLC_BoostersPredictForMatCUDA` — Batched multi-booster GPU prediction powering `falcata.predict_many`.
+- **CPU Dense / Sparse / Columnar / File**:
+  - `FLC_BoosterPredictForMat`, `FLC_BoosterPredictForMats`, `FLC_BoosterPredictForMatSingleRow`, `FLC_BoosterPredictForMatFastInit`, `FLC_BoosterPredictForMatFast`, `FLC_BoosterPredictForMatSingleRowFastInit`, `FLC_BoosterPredictForMatSingleRowFast`
+  - `FLC_BoosterPredictForCSR`, `FLC_BoosterPredictForCSRSingleRow`, `FLC_BoosterPredictForCSRFastInit`, `FLC_BoosterPredictForCSRFast`, `FLC_BoosterPredictForCSRSingleRowFastInit`, `FLC_BoosterPredictForCSRSingleRowFast`, `FLC_BoosterPredictForCSC`, `FLC_BoosterPredictSparseOutput`, `FLC_BoosterFreePredictSparse`
+  - `FLC_BoosterPredictForArrowStream`, `FLC_BoosterPredictForColumnArrays`, `FLC_BoosterPredictForColumnArraysFastInit`, `FLC_BoosterPredictForColumnArraysFast`
+  - `FLC_BoosterPredictForFile`, `FLC_BoosterPredictForFileToArray`, `FLC_BoosterFreePredictForFileResult`, `FLC_BoosterCalcNumPredict`, `FLC_FastConfigFree`
+
+### Model Serialization & Inspection
+
+- **Text & FALB Binary**: `FLC_BoosterSaveModel`, `FLC_BoosterSaveModelToString`, `FLC_BoosterSaveModelToStringOwned`, `FLC_BoosterSaveModelToBinary`, `FLC_BoosterSaveModelToBinaryOwned`
+- **Model inspection**: `FLC_BoosterDumpModel`, `FLC_BoosterDumpModelOwned`, `FLC_BoosterDumpSingleTreeOwned`, `FLC_BoosterGetTreesToDataFrameSizes`, `FLC_BoosterTreesToDataFrame`, `FLC_BoosterGetSplitThresholdsOwned`
+
+*(Note: `*_Owned` functions allocate exact-sized buffers inside `lib_falcata` so callers avoid double-pass size queries; free them with `FLC_FreeOwnedBuffer` or `FLC_FreeOwnedDoubleBuffer`.)*
+
+### Distributed Network
+
+- `FLC_NetworkInit`, `FLC_NetworkInitWithFunctions`, `FLC_NetworkFree`
+
+---
+
+## 2. R Package (`falcata`)
+
+Falcata ships an R package under `R-package/` requiring R ≥ 4.0 and C++17 (`data.table`, `Matrix`, `R6`, `jsonlite`).
+
+### Building & Installing the R Package
+
+From a checkout of the repository:
+
+```bash
+sh build-cran-package.sh
+R CMD INSTALL falcata_*.tar.gz
+```
+
+### Exported R API
+
+The R package keeps LightGBM-compatible function names (`lgb.*`) alongside `falcata` entry points:
+
+- **Training & CV**: `falcata()`, `lgb.train()`, `lgb.cv()`
+- **Datasets**: `lgb.Dataset()`, `lgb.Dataset.construct()`, `lgb.Dataset.create.valid()`, `lgb.Dataset.save()`, `lgb.Dataset.set.categorical()`, `lgb.Dataset.set.reference()`, `lgb.slice.Dataset()`, `lgb.convert_with_rules()`, `get_field()`, `set_field()`
+- **Persistence & Prediction**: `predict()` (S3 method on `lgb.Booster`), `lgb.save()`, `lgb.load()`, `lgb.dump()`, `lgb.make_serializable()`, `lgb.restore_handle()`, `lgb.drop_serialized()`, `lgb.configure_fast_predict()`
+- **Inspection & Plotting**: `lgb.importance()`, `lgb.plot.importance()`, `lgb.interpret()`, `lgb.plot.interpretation()`, `lgb.model.dt.tree()`, `lgb.get.eval.result()`
+- **Threading**: `setFalcataThreads()` / `getFalcataThreads()` (aliases `setLGBMthreads()` / `getLGBMthreads()`)
+
+---
+
+## 3. Command-Line Tools
+
+### A. Python Artifact CLI (`python -m falcata`)
+
+Convert saved models losslessly (or with optional size-reduction flags) between LightGBM text and Falcata binary (`.falb`):
+
+```bash
+python -m falcata convert INPUT OUTPUT [options]
+```
+
+| Flag | Default | Description |
+| --- | --- | --- |
+| `--format {auto,txt,falb}` | `auto` | Output format (`auto` detects `.falb` vs text by file extension). |
+| `--drop-stats` | off | Discard per-node counts/weights (~3× smaller FALB; disables `pred_contrib`). |
+| `--drop-diagnostics` | off | Discard `split_gain`/`internal_value` (disables gain importance). |
+| `--f32-leaves` | off | Store leaf values as `float32` (**lossy**, ~35% smaller). |
+| `--compress-level N` | `6` | FALB zlib level `0..9` (`0` keeps sections uncompressed and mmap-able). |
+
+### B. Native C++ CLI (`falcata`)
+
+When built with `-DBUILD_CLI=ON` (the default for CMake builds), the `falcata` executable runs config-file-driven tasks directly from the shell:
+
+```bash
+# Train using a config file (and optional inline parameter overrides)
+./falcata config=train.conf device_type=cuda quant_mode=fixedpoint
+
+# Predict
+./falcata config=predict.conf task=predict input_model=model.txt data=test.csv
+
+# Save a binary .dataset cache for repeated training runs
+./falcata config=train.conf task=save_binary
+```
+
+All parameters listed in the [Parameters Reference](parameters.md) (including CLI-only `config`, `task`, `data`, `valid_data`, `input_model`, `output_model`, `output_result`, `convert_model`) can be supplied in the config file or as `key=value` command-line arguments.
