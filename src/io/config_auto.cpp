@@ -53,6 +53,7 @@ const std::unordered_map<std::string, std::string>& Config::alias_table() {
   {"tree", "tree_learner"},
   {"tree_type", "tree_learner"},
   {"tree_learner_type", "tree_learner"},
+  {"growing_strategy", "tree_growth"},
   {"num_thread", "num_threads"},
   {"nthread", "num_threads"},
   {"nthreads", "num_threads"},
@@ -203,6 +204,7 @@ const std::unordered_set<std::string>& Config::parameter_set() {
   "num_leaves",
   "tree_learner",
   "tree_mode",
+  "tree_growth",
   "num_threads",
   "device_type",
   "seed",
@@ -364,6 +366,8 @@ void Config::GetMembersFromString(const std::unordered_map<std::string, std::str
   CHECK_LE(num_leaves, 131072);
 
   GetString(params, "tree_mode", &tree_mode);
+
+  GetString(params, "tree_growth", &tree_growth);
 
   GetInt(params, "num_threads", &num_threads);
 
@@ -721,6 +725,7 @@ std::string Config::SaveMembersToString() const {
   str_buf << "[num_iterations: " << num_iterations << "]\n";
   str_buf << "[learning_rate: " << learning_rate << "]\n";
   str_buf << "[num_leaves: " << num_leaves << "]\n";
+  str_buf << "[tree_growth: " << tree_growth << "]\n";
   str_buf << "[num_threads: " << num_threads << "]\n";
   str_buf << "[seed: " << seed << "]\n";
   str_buf << "[deterministic: " << deterministic << "]\n";
@@ -856,6 +861,7 @@ const std::unordered_map<std::string, std::vector<std::string>>& Config::paramet
     {"num_leaves", {"num_leaf", "max_leaves", "max_leaf", "max_leaf_nodes"}},
     {"tree_learner", {"tree", "tree_type", "tree_learner_type"}},
     {"tree_mode", {}},
+    {"tree_growth", {"growing_strategy"}},
     {"num_threads", {"num_thread", "nthread", "nthreads", "n_jobs"}},
     {"device_type", {"device"}},
     {"seed", {"random_seed", "random_state"}},
@@ -1011,6 +1017,7 @@ const std::unordered_map<std::string, std::string>& Config::ParameterTypes() {
     {"num_leaves", "int"},
     {"tree_learner", "string"},
     {"tree_mode", "string"},
+    {"tree_growth", "string"},
     {"num_threads", "int"},
     {"device_type", "string"},
     {"seed", "int"},

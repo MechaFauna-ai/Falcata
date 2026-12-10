@@ -251,46 +251,54 @@ Tree* SerialTreeLearner::Train(const score_t* gradients, const score_t *hessians
   // only root leaf can be splitted on first time
   int right_leaf = -1;
 
-  int init_splits = ForceSplits(tree_ptr, &left_leaf, &right_leaf, &cur_depth);
+  if (config_->tree_growth == std::string("oblivious")) {
+    TrainOblivious(tree_ptr);
+    cur_depth = 0;
+    for (int i = 0; i < tree->num_leaves(); ++i) {
+      cur_depth = std::max(cur_depth, tree->leaf_depth(i));
+    }
+  } else {
+    int init_splits = ForceSplits(tree_ptr, &left_leaf, &right_leaf, &cur_depth);
 
-  for (int split = init_splits; split < config_->num_leaves - 1; ++split) {
-    // some initial works before finding best split
-    if (BeforeFindBestSplit(tree_ptr, left_leaf, right_leaf)) {
-      // find best threshold for every feature
-      FindBestSplits(tree_ptr);
-    }
-    bool did_split = false;
-    while (true) {
-      // Get a leaf with max split gain
-      int best_leaf = static_cast<int>(ArrayArgs<SplitInfo>::ArgMax(best_split_per_leaf_));
-      // Get split information for best leaf
-      const SplitInfo& best_leaf_SplitInfo = best_split_per_leaf_[best_leaf];
-      if (std::getenv("FALCATA_DEBUG_SPLITS") != nullptr) {
-        fprintf(stderr, "CPUSPLIT leaf=%d feat=%d thr=%u gain=%.17g slg=%.17g slh=%.17g lc=%d rc=%d\n",
-                best_leaf, best_leaf_SplitInfo.feature, best_leaf_SplitInfo.threshold,
-                best_leaf_SplitInfo.gain, best_leaf_SplitInfo.left_sum_gradient,
-                best_leaf_SplitInfo.left_sum_hessian,
-                best_leaf_SplitInfo.left_count, best_leaf_SplitInfo.right_count);
+    for (int split = init_splits; split < config_->num_leaves - 1; ++split) {
+      // some initial works before finding best split
+      if (BeforeFindBestSplit(tree_ptr, left_leaf, right_leaf)) {
+        // find best threshold for every feature
+        FindBestSplits(tree_ptr);
       }
-      // cannot split, quit
-      // !(gain > 0): a NaN gain (from non-finite gradients) is not a positive gain either; SplitInfo ranks it as
-      // kMinScore, so it can still win ArgMax over a leaf without any split candidate
-      if (!(best_leaf_SplitInfo.gain > 0.0)) {
-        Log::Warning("No further splits with positive gain, best gain: %f", best_leaf_SplitInfo.gain);
+      bool did_split = false;
+      while (true) {
+        // Get a leaf with max split gain
+        int best_leaf = static_cast<int>(ArrayArgs<SplitInfo>::ArgMax(best_split_per_leaf_));
+        // Get split information for best leaf
+        const SplitInfo& best_leaf_SplitInfo = best_split_per_leaf_[best_leaf];
+        if (std::getenv("FALCATA_DEBUG_SPLITS") != nullptr) {
+          fprintf(stderr, "CPUSPLIT leaf=%d feat=%d thr=%u gain=%.17g slg=%.17g slh=%.17g lc=%d rc=%d\n",
+                  best_leaf, best_leaf_SplitInfo.feature, best_leaf_SplitInfo.threshold,
+                  best_leaf_SplitInfo.gain, best_leaf_SplitInfo.left_sum_gradient,
+                  best_leaf_SplitInfo.left_sum_hessian,
+                  best_leaf_SplitInfo.left_count, best_leaf_SplitInfo.right_count);
+        }
+        // cannot split, quit
+        // !(gain > 0): a NaN gain (from non-finite gradients) is not a positive gain either; SplitInfo ranks it as
+        // kMinScore, so it can still win ArgMax over a leaf without any split candidate
+        if (!(best_leaf_SplitInfo.gain > 0.0)) {
+          Log::Warning("No further splits with positive gain, best gain: %f", best_leaf_SplitInfo.gain);
+          break;
+        }
+        if (Split(tree_ptr, best_leaf, &left_leaf, &right_leaf)) {
+          did_split = true;
+          break;
+        }
+        // Counts inferred from Hessians can admit an actually empty child.
+        // Keep this leaf terminal and try the remaining leaves in this tree.
+        best_split_per_leaf_[best_leaf].gain = kMinScore;
+      }
+      if (!did_split) {
         break;
       }
-      if (Split(tree_ptr, best_leaf, &left_leaf, &right_leaf)) {
-        did_split = true;
-        break;
-      }
-      // Counts inferred from Hessians can admit an actually empty child.
-      // Keep this leaf terminal and try the remaining leaves in this tree.
-      best_split_per_leaf_[best_leaf].gain = kMinScore;
+      cur_depth = std::max(cur_depth, tree->leaf_depth(left_leaf));
     }
-    if (!did_split) {
-      break;
-    }
-    cur_depth = std::max(cur_depth, tree->leaf_depth(left_leaf));
   }
 
   if (config_->post_prune_gamma > 0.0 && tree->num_leaves() > 1) {
@@ -1148,6 +1156,630 @@ void SerialTreeLearner::RecomputeBestSplitForLeaf(Tree* tree, int leaf, SplitInf
   OMP_THROW_EX();
   auto best_idx = ArrayArgs<AlignedSplitInfo>::ArgMax(smaller_best_splits_);
   *split = smaller_best_splits_[best_idx].info;
+}
+
+namespace {
+
+inline uint64_t ObliviousSplitMix64(uint64_t x) {
+  x += 0x9e3779b97f4a7c15ULL;
+  x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+  x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+  return x ^ (x >> 31);
+}
+
+inline double ObliviousThresholdL1CPU(double sum_g, double l1) {
+  if (l1 <= 0.0) return sum_g;
+  const double abs_g = std::fabs(sum_g);
+  if (abs_g > l1) {
+    return (sum_g > 0.0) ? (sum_g - l1) : (sum_g + l1);
+  }
+  return 0.0;
+}
+
+inline double ObliviousCalcLeafOutput(double sum_g, double sum_h, data_size_t cnt,
+                                      double parent_output, const Config* cfg) {
+  if (cnt <= 0) {
+    return parent_output;
+  }
+  const double l1 = cfg->lambda_l1;
+  const double l2 = cfg->lambda_l2;
+  const double max_delta = cfg->max_delta_step;
+  const double ps = cfg->path_smooth;
+  double out = 0.0;
+  if (ps > kEpsilon) {
+    const double eff_g = sum_g - ps * parent_output;
+    const double reg_g = ObliviousThresholdL1CPU(eff_g, l1);
+    const double denom = sum_h + l2 + ps;
+    out = (denom > kEpsilon) ? (-reg_g / denom) : 0.0;
+  } else {
+    const double reg_g = ObliviousThresholdL1CPU(sum_g, l1);
+    const double denom = sum_h + l2;
+    out = (denom > kEpsilon) ? (-reg_g / denom) : 0.0;
+  }
+  if (max_delta > 0.0) {
+    if (out > max_delta) out = max_delta;
+    if (out < -max_delta) out = -max_delta;
+  }
+  return out;
+}
+
+inline double ObliviousCalcLeafGain(double sum_g, double sum_h, data_size_t cnt,
+                                    double parent_output, const Config* cfg) {
+  if (cnt <= 0) {
+    return 0.0;
+  }
+  const double l1 = cfg->lambda_l1;
+  const double l2 = cfg->lambda_l2;
+  const double max_delta = cfg->max_delta_step;
+  const double ps = cfg->path_smooth;
+  const double out = ObliviousCalcLeafOutput(sum_g, sum_h, cnt, parent_output, cfg);
+  if (max_delta <= 0.0 && ps <= kEpsilon) {
+    const double reg_g = ObliviousThresholdL1CPU(sum_g, l1);
+    const double denom = sum_h + l2;
+    return (denom > kEpsilon) ? ((reg_g * reg_g) / denom) : 0.0;
+  }
+  double eff_g = sum_g;
+  double eff_h = sum_h + l2;
+  if (ps > kEpsilon) {
+    eff_g -= ps * parent_output;
+    eff_h += ps;
+  }
+  const double reg_g = ObliviousThresholdL1CPU(eff_g, l1);
+  return -2.0 * reg_g * out - eff_h * out * out;
+}
+
+struct ObliviousCandidate {
+  int inner_feature = -1;
+  int real_feature = -1;
+  bool is_categorical = false;
+  uint32_t threshold = 0;
+  bool default_left = true;
+  std::vector<uint32_t> cat_bins;
+  double total_gain = kMinScore;
+
+  bool BetterThan(const ObliviousCandidate& other) const {
+    if (inner_feature < 0) return false;
+    if (other.inner_feature < 0) return true;
+    if (total_gain != other.total_gain) return total_gain > other.total_gain;
+    return real_feature < other.real_feature;
+  }
+};
+
+}  // namespace
+
+void SerialTreeLearner::TrainOblivious(Tree* tree) {
+  Common::FunctionTimer fun_timer("SerialTreeLearner::TrainOblivious", global_timer);
+  const int target_depth = std::max(1, std::min(config_->max_depth, 12));
+  const int max_leaves = 1 << target_depth;
+  const uint64_t tree_idx = oblivious_tree_counter_++;
+
+  if (num_features_ <= 0 || RootLeafCount() < 2 * config_->min_data_in_leaf) {
+    return;
+  }
+
+  std::vector<double> leaf_sum_g(static_cast<size_t>(max_leaves), 0.0);
+  std::vector<double> leaf_sum_h(static_cast<size_t>(max_leaves), 0.0);
+  std::vector<data_size_t> leaf_cnt(static_cast<size_t>(max_leaves), 0);
+  std::vector<double> leaf_out(static_cast<size_t>(max_leaves), 0.0);
+  std::vector<double> leaf_gain(static_cast<size_t>(max_leaves), 0.0);
+
+  const LeafSplits* root_splits = RootLeafSplits();
+  leaf_sum_g[0] = root_splits->sum_gradients();
+  leaf_sum_h[0] = root_splits->sum_hessians();
+  leaf_cnt[0] = RootLeafCount();
+  leaf_out[0] = ObliviousCalcLeafOutput(leaf_sum_g[0], leaf_sum_h[0], leaf_cnt[0], 0.0, config_);
+  leaf_gain[0] = ObliviousCalcLeafGain(leaf_sum_g[0], leaf_sum_h[0], leaf_cnt[0], 0.0, config_);
+  tree->SetLeafOutput(0, leaf_out[0]);
+
+  const std::vector<int8_t>& used_bytree = col_sampler_.is_feature_used_bytree();
+  std::vector<int8_t> all_used_bytree(used_bytree.begin(), used_bytree.end());
+
+  auto build_leaf_hist = [&](int leaf_id, const std::vector<int8_t>& feat_mask) -> FeatureHistogram* {
+    FeatureHistogram* hist_arr = nullptr;
+    histogram_pool_.Get(leaf_id, &hist_arr);
+    data_size_t cnt = 0;
+    const data_size_t* indices = data_partition_->GetIndexOnLeaf(leaf_id, &cnt);
+    hist_t* ptr = hist_arr[0].RawData() - kHistOffset;
+    if (cnt > 0) {
+      train_data_->ConstructHistograms<false, 0>(
+          feat_mask, indices, cnt, gradients_, hessians_,
+          ordered_gradients_.data(), ordered_hessians_.data(), share_state_.get(), ptr);
+    } else {
+      for (int f = 0; f < num_features_; ++f) {
+        if (feat_mask[f]) {
+          const FeatureMetainfo* m = hist_arr[f].meta();
+          const int n = (m->num_bin - m->offset) * 2;
+          if (n > 0) {
+            std::memset(hist_arr[f].RawData(), 0, static_cast<size_t>(n) * sizeof(hist_t));
+          }
+        }
+      }
+    }
+    return hist_arr;
+  };
+
+  // Build root histogram once.
+  std::vector<int> level_leaves = {0};
+  std::vector<uint8_t> hist_valid(static_cast<size_t>(max_leaves), 0);
+  build_leaf_hist(0, all_used_bytree);
+  hist_valid[0] = 1;
+
+  const int num_threads = std::max(1, share_state_->num_threads);
+  const data_size_t min_data_in_leaf = config_->min_data_in_leaf;
+  const double min_sum_hess = config_->min_sum_hessian_in_leaf;
+
+  for (int d = 0; d < target_depth; ++d) {
+    const int num_level_leaves = static_cast<int>(level_leaves.size());
+    // Ensure every active leaf has its histogram resident in histogram_pool_.
+    std::vector<FeatureHistogram*> level_hists(static_cast<size_t>(num_level_leaves), nullptr);
+    bool any_splittable_leaf = false;
+    for (int u = 0; u < num_level_leaves; ++u) {
+      const int lid = level_leaves[static_cast<size_t>(u)];
+      if (leaf_cnt[static_cast<size_t>(lid)] >= 2 * min_data_in_leaf) {
+        any_splittable_leaf = true;
+      }
+      FeatureHistogram* h_ptr = nullptr;
+      const bool hit = histogram_pool_.Get(lid, &h_ptr);
+      if (!hit || !hist_valid[static_cast<size_t>(lid)]) {
+        h_ptr = build_leaf_hist(lid, all_used_bytree);
+        hist_valid[static_cast<size_t>(lid)] = 1;
+      }
+      level_hists[static_cast<size_t>(u)] = h_ptr;
+    }
+    if (!any_splittable_leaf) {
+      break;
+    }
+
+    // Per-level feature subsampling (feature_fraction_bynode).
+    const std::vector<int8_t>& level_feat_mask =
+        (config_->feature_fraction_bynode < 1.0 - kEpsilon)
+            ? col_sampler_.GetByNode(tree, level_leaves[0], &smaller_node_used_features_scratch_)
+            : all_used_bytree;
+
+    std::vector<ObliviousCandidate> thread_best(static_cast<size_t>(num_threads));
+    OMP_INIT_EX();
+    #pragma omp parallel for num_threads(num_threads) schedule(dynamic, 1)
+    for (int f = 0; f < num_features_; ++f) {
+      OMP_LOOP_EX_BEGIN();
+      if (!all_used_bytree[static_cast<size_t>(f)] || !level_feat_mask[static_cast<size_t>(f)]) {
+        continue;
+      }
+      const FeatureMetainfo* meta = level_hists[0][f].meta();
+      const int num_bin = meta->num_bin;
+      if (num_bin <= 1) {
+        continue;
+      }
+      const int8_t offset = meta->offset;
+      const MissingType missing_type = meta->missing_type;
+      const uint32_t default_bin = meta->default_bin;
+      const int real_f = train_data_->RealFeatureIndex(f);
+      const int tid = omp_get_thread_num();
+
+      // Reconstruct full [num_level_leaves x num_bin] (g, h, cnt) tables for feature f.
+      std::vector<double> bin_g(static_cast<size_t>(num_level_leaves) * static_cast<size_t>(num_bin), 0.0);
+      std::vector<double> bin_h(static_cast<size_t>(num_level_leaves) * static_cast<size_t>(num_bin), 0.0);
+      std::vector<data_size_t> bin_c(static_cast<size_t>(num_level_leaves) * static_cast<size_t>(num_bin), 0);
+
+      for (int u = 0; u < num_level_leaves; ++u) {
+        const int lid = level_leaves[static_cast<size_t>(u)];
+        const data_size_t lcnt = leaf_cnt[static_cast<size_t>(lid)];
+        if (lcnt <= 0) {
+          continue;
+        }
+        const double sg = leaf_sum_g[static_cast<size_t>(lid)];
+        const double sh = leaf_sum_h[static_cast<size_t>(lid)];
+        const double cnt_factor = (sh > kEpsilon) ? (static_cast<double>(lcnt) / sh) : 0.0;
+        const hist_t* hdata = level_hists[static_cast<size_t>(u)][f].RawData();
+        const size_t base = static_cast<size_t>(u) * static_cast<size_t>(num_bin);
+        double rest_g = sg;
+        double rest_h = sh;
+        data_size_t rest_c = lcnt;
+        for (int i = 0; i < num_bin - offset; ++i) {
+          const int b = i + offset;
+          const double g = static_cast<double>(GET_GRAD(hdata, i));
+          const double h = static_cast<double>(GET_HESS(hdata, i));
+          const data_size_t c = static_cast<data_size_t>(std::max<int64_t>(0, Common::RoundInt(h * cnt_factor)));
+          bin_g[base + static_cast<size_t>(b)] = g;
+          bin_h[base + static_cast<size_t>(b)] = h;
+          bin_c[base + static_cast<size_t>(b)] = c;
+          if (offset == 1) {
+            rest_g -= g;
+            rest_h -= h;
+            rest_c = std::max<data_size_t>(0, rest_c - c);
+          }
+        }
+        if (offset == 1) {
+          bin_g[base] = rest_g;
+          bin_h[base] = std::max(0.0, rest_h);
+          bin_c[base] = rest_c;
+        }
+      }
+
+      if (meta->bin_type == BinType::NumericalBin) {
+        const bool is_zero_missing = (missing_type == MissingType::Zero);
+        const bool is_nan_missing = (missing_type == MissingType::NaN);
+        const int max_thr_default_right = num_bin - 2;
+        const int max_thr_default_left = is_nan_missing ? (num_bin - 3) : (num_bin - 2);
+        const int num_dirs = (is_zero_missing || is_nan_missing) ? 2 : 1;
+
+        int forced_thr = -1;
+        if (config_->extra_trees && max_thr_default_right >= 0) {
+          const uint64_t h = ObliviousSplitMix64(
+              (static_cast<uint64_t>(config_->extra_seed) << 32) ^
+              (tree_idx * 0x9e3779b97f4a7c15ULL) ^
+              (static_cast<uint64_t>(d) << 20) ^
+              static_cast<uint64_t>(real_f));
+          forced_thr = static_cast<int>(h % static_cast<uint64_t>(max_thr_default_right + 1));
+        }
+
+        std::vector<double> gain_sum(static_cast<size_t>(num_bin), 0.0);
+        std::vector<uint8_t> has_valid(static_cast<size_t>(num_bin), 0);
+
+        for (int dir = 0; dir < num_dirs; ++dir) {
+          const bool def_left = (num_dirs == 1) ? true : (dir == 0);
+          const int max_thr = def_left ? max_thr_default_left : max_thr_default_right;
+          if (max_thr < 0) {
+            continue;
+          }
+          std::fill(gain_sum.begin(), gain_sum.begin() + max_thr + 1, 0.0);
+          std::fill(has_valid.begin(), has_valid.begin() + max_thr + 1, 0);
+
+          for (int u = 0; u < num_level_leaves; ++u) {
+            const int lid = level_leaves[static_cast<size_t>(u)];
+            const data_size_t pcnt = leaf_cnt[static_cast<size_t>(lid)];
+            if (pcnt < 2 * min_data_in_leaf) {
+              continue;
+            }
+            const double pg = leaf_sum_g[static_cast<size_t>(lid)];
+            const double ph = leaf_sum_h[static_cast<size_t>(lid)];
+            const double pout = leaf_out[static_cast<size_t>(lid)];
+            const double pgain = leaf_gain[static_cast<size_t>(lid)];
+            const size_t base = static_cast<size_t>(u) * static_cast<size_t>(num_bin);
+
+            double lg = 0.0;
+            double lh = 0.0;
+            data_size_t lc = 0;
+            if (is_nan_missing && def_left) {
+              lg += bin_g[base + static_cast<size_t>(num_bin - 1)];
+              lh += bin_h[base + static_cast<size_t>(num_bin - 1)];
+              lc += bin_c[base + static_cast<size_t>(num_bin - 1)];
+            } else if (is_zero_missing && def_left && static_cast<int>(default_bin) < num_bin) {
+              lg += bin_g[base + static_cast<size_t>(default_bin)];
+              lh += bin_h[base + static_cast<size_t>(default_bin)];
+              lc += bin_c[base + static_cast<size_t>(default_bin)];
+            }
+
+            for (int thr = 0; thr <= max_thr; ++thr) {
+              if (!(is_zero_missing && static_cast<uint32_t>(thr) == default_bin)) {
+                lg += bin_g[base + static_cast<size_t>(thr)];
+                lh += bin_h[base + static_cast<size_t>(thr)];
+                lc += bin_c[base + static_cast<size_t>(thr)];
+              }
+              if (forced_thr >= 0 && thr != forced_thr) {
+                continue;
+              }
+              if (is_zero_missing && static_cast<uint32_t>(thr) == default_bin) {
+                continue;
+              }
+              const data_size_t rc = std::max<data_size_t>(0, pcnt - lc);
+              const double rh = ph - lh;
+              if (lc < min_data_in_leaf || rc < min_data_in_leaf ||
+                  lh < min_sum_hess || rh < min_sum_hess) {
+                continue;
+              }
+              const double rg = pg - lg;
+              const double child_gain =
+                  ObliviousCalcLeafGain(lg, lh, lc, pout, config_) +
+                  ObliviousCalcLeafGain(rg, rh, rc, pout, config_);
+              const double delta_gain = child_gain - pgain;
+              if (delta_gain > 0.0) {
+                gain_sum[static_cast<size_t>(thr)] += delta_gain;
+                has_valid[static_cast<size_t>(thr)] = 1;
+              }
+            }
+          }
+
+          for (int thr = 0; thr <= max_thr; ++thr) {
+            if (!has_valid[static_cast<size_t>(thr)]) {
+              continue;
+            }
+            const double total_g = gain_sum[static_cast<size_t>(thr)];
+            if (total_g > config_->min_gain_to_split) {
+              ObliviousCandidate cand;
+              cand.inner_feature = f;
+              cand.real_feature = real_f;
+              cand.is_categorical = false;
+              cand.threshold = static_cast<uint32_t>(thr);
+              cand.default_left = def_left;
+              cand.total_gain = total_g;
+              if (cand.BetterThan(thread_best[static_cast<size_t>(tid)])) {
+                thread_best[static_cast<size_t>(tid)] = std::move(cand);
+              }
+            }
+          }
+        }
+      } else {
+        // Categorical oblivious split: aggregate category stats globally across level leaves.
+        const int cat_start = (missing_type == MissingType::NaN) ? 1 : 0;
+        std::vector<int> active_cats;
+        std::vector<double> glob_g(static_cast<size_t>(num_bin), 0.0);
+        std::vector<double> glob_h(static_cast<size_t>(num_bin), 0.0);
+        std::vector<data_size_t> glob_c(static_cast<size_t>(num_bin), 0);
+        for (int b = cat_start; b < num_bin; ++b) {
+          for (int u = 0; u < num_level_leaves; ++u) {
+            const size_t idx = static_cast<size_t>(u) * static_cast<size_t>(num_bin) + static_cast<size_t>(b);
+            glob_g[static_cast<size_t>(b)] += bin_g[idx];
+            glob_h[static_cast<size_t>(b)] += bin_h[idx];
+            glob_c[static_cast<size_t>(b)] += bin_c[idx];
+          }
+          if (glob_c[static_cast<size_t>(b)] > 0) {
+            active_cats.push_back(b);
+          }
+        }
+        if (active_cats.size() < 2) {
+          continue;
+        }
+
+        auto eval_cat_subset = [&](const std::vector<uint32_t>& subset_bins) {
+          if (subset_bins.empty() || subset_bins.size() >= active_cats.size()) {
+            return;
+          }
+          double total_g = 0.0;
+          bool any_v = false;
+          for (int u = 0; u < num_level_leaves; ++u) {
+            const int lid = level_leaves[static_cast<size_t>(u)];
+            const data_size_t pcnt = leaf_cnt[static_cast<size_t>(lid)];
+            if (pcnt < 2 * min_data_in_leaf) {
+              continue;
+            }
+            const size_t base = static_cast<size_t>(u) * static_cast<size_t>(num_bin);
+            double lg = 0.0, lh = 0.0;
+            data_size_t lc = 0;
+            for (uint32_t b : subset_bins) {
+              lg += bin_g[base + static_cast<size_t>(b)];
+              lh += bin_h[base + static_cast<size_t>(b)];
+              lc += bin_c[base + static_cast<size_t>(b)];
+            }
+            const data_size_t rc = std::max<data_size_t>(0, pcnt - lc);
+            const double rh = leaf_sum_h[static_cast<size_t>(lid)] - lh;
+            if (lc < min_data_in_leaf || rc < min_data_in_leaf ||
+                lh < min_sum_hess || rh < min_sum_hess) {
+              continue;
+            }
+            const double rg = leaf_sum_g[static_cast<size_t>(lid)] - lg;
+            const double pout = leaf_out[static_cast<size_t>(lid)];
+            const double delta_gain =
+                ObliviousCalcLeafGain(lg, lh, lc, pout, config_) +
+                ObliviousCalcLeafGain(rg, rh, rc, pout, config_) -
+                leaf_gain[static_cast<size_t>(lid)];
+            if (delta_gain > 0.0) {
+              total_g += delta_gain;
+              any_v = true;
+            }
+          }
+          if (any_v && total_g > config_->min_gain_to_split) {
+            ObliviousCandidate cand;
+            cand.inner_feature = f;
+            cand.real_feature = real_f;
+            cand.is_categorical = true;
+            cand.default_left = false;
+            cand.cat_bins = subset_bins;
+            cand.total_gain = total_g;
+            if (cand.BetterThan(thread_best[static_cast<size_t>(tid)])) {
+              thread_best[static_cast<size_t>(tid)] = std::move(cand);
+            }
+          }
+        };
+
+        if (static_cast<int>(active_cats.size()) <= config_->max_cat_to_onehot) {
+          for (int b : active_cats) {
+            eval_cat_subset({static_cast<uint32_t>(b)});
+          }
+        } else if (config_->cat_random_search > 0) {
+          const int trials = config_->cat_random_search;
+          const int max_sub = std::min<int>(static_cast<int>(active_cats.size()) - 1, config_->max_cat_threshold);
+          for (int tr = 0; tr < trials; ++tr) {
+            std::vector<uint32_t> sub;
+            for (size_t i = 0; i < active_cats.size(); ++i) {
+              const uint64_t h = ObliviousSplitMix64(
+                  (static_cast<uint64_t>(config_->extra_seed) << 32) ^
+                  (tree_idx * 0x9e3779b97f4a7c15ULL) ^
+                  (static_cast<uint64_t>(d) << 24) ^
+                  (static_cast<uint64_t>(real_f) << 12) ^
+                  (static_cast<uint64_t>(tr) << 6) ^ static_cast<uint64_t>(i));
+              if ((h & 1ULL) != 0ULL && static_cast<int>(sub.size()) < max_sub) {
+                sub.push_back(static_cast<uint32_t>(active_cats[i]));
+              }
+            }
+            if (sub.empty()) {
+              sub.push_back(static_cast<uint32_t>(active_cats[0]));
+            }
+            eval_cat_subset(sub);
+          }
+        } else {
+          // Sort active categories by regularized mean gradient (Fisher ordering).
+          std::sort(active_cats.begin(), active_cats.end(), [&](int a, int b) {
+            const double va = glob_g[static_cast<size_t>(a)] / (glob_h[static_cast<size_t>(a)] + config_->cat_smooth);
+            const double vb = glob_g[static_cast<size_t>(b)] / (glob_h[static_cast<size_t>(b)] + config_->cat_smooth);
+            if (va != vb) return va < vb;
+            return a < b;
+          });
+          const int max_prefix = std::min<int>(static_cast<int>(active_cats.size()) - 1, config_->max_cat_threshold);
+          std::vector<uint32_t> prefix;
+          prefix.reserve(static_cast<size_t>(max_prefix));
+          for (int k = 0; k < max_prefix; ++k) {
+            prefix.push_back(static_cast<uint32_t>(active_cats[static_cast<size_t>(k)]));
+            eval_cat_subset(prefix);
+          }
+        }
+      }
+      OMP_LOOP_EX_END();
+    }
+    OMP_THROW_EX();
+
+    ObliviousCandidate best;
+    for (int t = 0; t < num_threads; ++t) {
+      if (thread_best[static_cast<size_t>(t)].BetterThan(best)) {
+        best = thread_best[static_cast<size_t>(t)];
+      }
+    }
+    if (best.inner_feature < 0 || !(best.total_gain > config_->min_gain_to_split)) {
+      break;
+    }
+
+    // Prepare split payload once for the level.
+    const int best_f = best.inner_feature;
+    const int best_real_f = best.real_feature;
+    const MissingType best_mt = train_data_->FeatureBinMapper(best_f)->missing_type();
+    double threshold_double = 0.0;
+    std::vector<uint32_t> cat_bitset_inner;
+    std::vector<uint32_t> cat_bitset_real;
+    if (!best.is_categorical) {
+      threshold_double = train_data_->RealThreshold(best_f, best.threshold);
+    } else {
+      cat_bitset_inner = Common::ConstructBitset(best.cat_bins.data(), static_cast<int>(best.cat_bins.size()));
+      std::vector<int> real_cats(best.cat_bins.size());
+      for (size_t i = 0; i < best.cat_bins.size(); ++i) {
+        real_cats[i] = static_cast<int>(train_data_->RealThreshold(best_f, best.cat_bins[i]));
+      }
+      cat_bitset_real = Common::ConstructBitset(real_cats.data(), static_cast<int>(real_cats.size()));
+    }
+
+    // Apply the winning split to EVERY leaf at depth d to maintain exact symmetry.
+    std::vector<int> next_level_leaves;
+    next_level_leaves.reserve(static_cast<size_t>(num_level_leaves) * 2);
+    std::vector<std::pair<int, int>> split_pairs;
+    split_pairs.reserve(static_cast<size_t>(num_level_leaves));
+
+    for (int u = 0; u < num_level_leaves; ++u) {
+      const int left_leaf = level_leaves[static_cast<size_t>(u)];
+      const int next_leaf_id = tree->NextLeafId();
+      const data_size_t pcnt = data_partition_->leaf_count(left_leaf);
+
+      if (pcnt == 0) {
+        data_partition_->SplitEmpty(left_leaf, next_leaf_id);
+      } else if (!best.is_categorical) {
+        data_partition_->Split(left_leaf, train_data_, best_f, &best.threshold, 1,
+                               best.default_left, next_leaf_id);
+      } else {
+        data_partition_->Split(left_leaf, train_data_, best_f,
+                               cat_bitset_inner.data(), static_cast<int>(cat_bitset_inner.size()),
+                               false, next_leaf_id);
+      }
+
+      // Compute exact post-partition gradient/hessian sums for left and right children.
+      data_size_t lc = 0, rc = 0;
+      const data_size_t* l_idx = data_partition_->GetIndexOnLeaf(left_leaf, &lc);
+      const data_size_t* r_idx = data_partition_->GetIndexOnLeaf(next_leaf_id, &rc);
+      double lg = 0.0, lh = 0.0, rg = 0.0, rh = 0.0;
+      for (data_size_t j = 0; j < lc; ++j) {
+        const data_size_t row = l_idx[j];
+        lg += static_cast<double>(gradients_[row]);
+        lh += static_cast<double>(hessians_[row]);
+      }
+      for (data_size_t j = 0; j < rc; ++j) {
+        const data_size_t row = r_idx[j];
+        rg += static_cast<double>(gradients_[row]);
+        rh += static_cast<double>(hessians_[row]);
+      }
+
+      const double pout = leaf_out[static_cast<size_t>(left_leaf)];
+      const double pgain = leaf_gain[static_cast<size_t>(left_leaf)];
+      const double lout = ObliviousCalcLeafOutput(lg, lh, lc, pout, config_);
+      const double rout = ObliviousCalcLeafOutput(rg, rh, rc, pout, config_);
+      const double lgain_val = ObliviousCalcLeafGain(lg, lh, lc, pout, config_);
+      const double rgain_val = ObliviousCalcLeafGain(rg, rh, rc, pout, config_);
+      const float node_gain = static_cast<float>((lc > 0 && rc > 0) ? std::max(0.0, lgain_val + rgain_val - pgain) : 0.0);
+
+      int right_leaf = -1;
+      if (!best.is_categorical) {
+        right_leaf = tree->Split(
+            left_leaf, best_f, best_real_f, best.threshold, threshold_double,
+            lout, rout, lc, rc, lh, rh, node_gain, best_mt, best.default_left);
+      } else {
+        right_leaf = tree->SplitCategorical(
+            left_leaf, best_f, best_real_f,
+            cat_bitset_inner.data(), static_cast<int>(cat_bitset_inner.size()),
+            cat_bitset_real.data(), static_cast<int>(cat_bitset_real.size()),
+            lout, rout, lc, rc, lh, rh, node_gain, best_mt);
+      }
+      CHECK_EQ(right_leaf, next_leaf_id);
+
+      leaf_sum_g[static_cast<size_t>(left_leaf)] = lg;
+      leaf_sum_h[static_cast<size_t>(left_leaf)] = lh;
+      leaf_cnt[static_cast<size_t>(left_leaf)] = lc;
+      leaf_out[static_cast<size_t>(left_leaf)] = lout;
+      leaf_gain[static_cast<size_t>(left_leaf)] = lgain_val;
+
+      leaf_sum_g[static_cast<size_t>(right_leaf)] = rg;
+      leaf_sum_h[static_cast<size_t>(right_leaf)] = rh;
+      leaf_cnt[static_cast<size_t>(right_leaf)] = rc;
+      leaf_out[static_cast<size_t>(right_leaf)] = rout;
+      leaf_gain[static_cast<size_t>(right_leaf)] = rgain_val;
+
+      next_level_leaves.push_back(left_leaf);
+      next_level_leaves.push_back(right_leaf);
+      split_pairs.emplace_back(left_leaf, right_leaf);
+    }
+
+    // Maintain histograms for next depth via subtraction trick.
+    if (d + 1 < target_depth) {
+      for (const auto& pr : split_pairs) {
+        const int left_leaf = pr.first;
+        const int right_leaf = pr.second;
+        const data_size_t lc = leaf_cnt[static_cast<size_t>(left_leaf)];
+        const data_size_t rc = leaf_cnt[static_cast<size_t>(right_leaf)];
+
+        FeatureHistogram* parent_hist = nullptr;
+        const bool parent_hit = hist_valid[static_cast<size_t>(left_leaf)] &&
+                                histogram_pool_.Get(left_leaf, &parent_hist);
+
+        if (lc == 0 && rc == 0) {
+          hist_valid[static_cast<size_t>(left_leaf)] = 0;
+          hist_valid[static_cast<size_t>(right_leaf)] = 0;
+        } else if (lc == 0) {
+          if (parent_hit) {
+            histogram_pool_.Move(left_leaf, right_leaf);
+            hist_valid[static_cast<size_t>(right_leaf)] = 1;
+          } else {
+            build_leaf_hist(right_leaf, all_used_bytree);
+            hist_valid[static_cast<size_t>(right_leaf)] = 1;
+          }
+          hist_valid[static_cast<size_t>(left_leaf)] = 0;
+        } else if (rc == 0) {
+          if (!parent_hit) {
+            build_leaf_hist(left_leaf, all_used_bytree);
+          }
+          hist_valid[static_cast<size_t>(left_leaf)] = 1;
+          hist_valid[static_cast<size_t>(right_leaf)] = 0;
+        } else if (parent_hit) {
+          int smaller_leaf = (lc < rc) ? left_leaf : right_leaf;
+          int larger_leaf = (lc < rc) ? right_leaf : left_leaf;
+          if (smaller_leaf == left_leaf) {
+            histogram_pool_.Move(left_leaf, right_leaf);
+          }
+          FeatureHistogram* larger_hist = nullptr;
+          histogram_pool_.Get(larger_leaf, &larger_hist);
+          FeatureHistogram* smaller_hist = build_leaf_hist(smaller_leaf, all_used_bytree);
+          #pragma omp parallel for num_threads(num_threads) schedule(static)
+          for (int f = 0; f < num_features_; ++f) {
+            if (all_used_bytree[static_cast<size_t>(f)]) {
+              larger_hist[f].Subtract(smaller_hist[f]);
+            }
+          }
+          hist_valid[static_cast<size_t>(smaller_leaf)] = 1;
+          hist_valid[static_cast<size_t>(larger_leaf)] = 1;
+        } else {
+          build_leaf_hist(left_leaf, all_used_bytree);
+          build_leaf_hist(right_leaf, all_used_bytree);
+          hist_valid[static_cast<size_t>(left_leaf)] = 1;
+          hist_valid[static_cast<size_t>(right_leaf)] = 1;
+        }
+      }
+    }
+
+    level_leaves.swap(next_level_leaves);
+  }
 }
 
 }  // namespace Falcata

@@ -106,6 +106,8 @@ class FeatureHistogram {
   }
 
   hist_t* RawData() { return data_; }
+  const hist_t* RawData() const { return data_; }
+  const FeatureMetainfo* meta() const { return meta_; }
 
   /*!
    * \brief Subtract current histograms with other

@@ -135,6 +135,12 @@ class DataPartition {
     leaf_count_[right_leaf] = 0;
   }
 
+  /*! \brief Record a symmetric split of an already-empty leaf without scanning data. */
+  void SplitEmpty(int leaf, int right_leaf) {
+    leaf_begin_[right_leaf] = leaf_begin_[leaf];
+    leaf_count_[right_leaf] = 0;
+  }
+
   /*!
   * \brief Merge leaf partitions after bottom-up post-pruning in O(num_leaves) with zero index copies.
   *        Relies on the invariant that every split partitions [begin, begin + count) in place, so all
