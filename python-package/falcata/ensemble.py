@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import ctypes
+import functools
 import math
 from dataclasses import dataclass
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple, Union
@@ -59,39 +60,50 @@ _VALID_METRIC_BINARY_FOCAL = 3
 _BINARY_OBJECTIVES = frozenset({"binary", "binary_logloss", "focal", "binary_focal", "focal_loss"})
 _FOCAL_OBJECTIVES = frozenset({"focal", "binary_focal", "focal_loss"})
 
-_NUM_ITER_ALIASES = frozenset(_ConfigAliases.get("num_iterations"))
-_FEATURE_FRACTION_ALIASES = frozenset(_ConfigAliases.get("feature_fraction"))
-_BAGGING_FRACTION_ALIASES = frozenset(_ConfigAliases.get("bagging_fraction"))
-_SIGMOID_ALIASES = frozenset(_ConfigAliases.get("sigmoid"))
 
-_IMMUTABLE_PARAMS = frozenset(
-    set().union(
-        _ConfigAliases.get("objective"),
-        _ConfigAliases.get("boosting"),
-        _ConfigAliases.get("use_quantized_grad"),
-        _ConfigAliases.get("quant_mode"),
-        _ConfigAliases.get("cuda_precision"),
-        _ConfigAliases.get("max_bin"),
-        _ConfigAliases.get("device_type"),
-        _ConfigAliases.get("data_random_seed"),
-        _ConfigAliases.get("linear_tree"),
-        _ConfigAliases.get("bagging_by_query"),
-        _ConfigAliases.get("num_gpu"),
-        _ConfigAliases.get("data_sample_strategy"),
-        _ConfigAliases.get("reg_sqrt"),
-        _ConfigAliases.get("pos_bagging_fraction"),
-        _ConfigAliases.get("neg_bagging_fraction"),
-        _ConfigAliases.get("forcedsplits_filename"),
+@functools.lru_cache(maxsize=1)
+def _immutable_params() -> frozenset[str]:
+    return frozenset(
+        set().union(
+            _ConfigAliases.get("objective"),
+            _ConfigAliases.get("boosting"),
+            _ConfigAliases.get("use_quantized_grad"),
+            _ConfigAliases.get("quant_mode"),
+            _ConfigAliases.get("cuda_precision"),
+            _ConfigAliases.get("max_bin"),
+            _ConfigAliases.get("device_type"),
+            _ConfigAliases.get("data_random_seed"),
+            _ConfigAliases.get("linear_tree"),
+            _ConfigAliases.get("bagging_by_query"),
+            _ConfigAliases.get("num_gpu"),
+            _ConfigAliases.get("data_sample_strategy"),
+            _ConfigAliases.get("reg_sqrt"),
+            _ConfigAliases.get("pos_bagging_fraction"),
+            _ConfigAliases.get("neg_bagging_fraction"),
+            _ConfigAliases.get("forcedsplits_filename"),
+        )
     )
-)
-_SHAPE_PARAMS = frozenset(
-    set().union(
-        _ConfigAliases.get("max_depth"),
-        _ConfigAliases.get("num_leaves"),
-        _NUM_ITER_ALIASES,
+
+
+@functools.lru_cache(maxsize=1)
+def _shape_params() -> frozenset[str]:
+    return frozenset(
+        set().union(
+            _ConfigAliases.get("max_depth"),
+            _ConfigAliases.get("num_leaves"),
+            _ConfigAliases.get("num_iterations"),
+        )
     )
-)
-_WORK_PARAMS = frozenset(_BAGGING_FRACTION_ALIASES | _FEATURE_FRACTION_ALIASES)
+
+
+@functools.lru_cache(maxsize=1)
+def _work_params() -> frozenset[str]:
+    return frozenset(
+        set().union(
+            _ConfigAliases.get("bagging_fraction"),
+            _ConfigAliases.get("feature_fraction"),
+        )
+    )
 
 
 @dataclass(frozen=True)
@@ -165,11 +177,11 @@ class GroupKFold:
 
 
 def _classify_override(key: str) -> str:
-    if key in _IMMUTABLE_PARAMS:
+    if key in _immutable_params():
         return "immutable"
-    if key in _SHAPE_PARAMS:
+    if key in _shape_params():
         return "shape"
-    if key in _WORK_PARAMS:
+    if key in _work_params():
         return "work"
     return "free"
 
@@ -447,7 +459,7 @@ class Ensemble:
             cls = _classify_override(key)
             if cls == "immutable":
                 raise FalcataError(f"Parameter '{key}' is dataset/global-immutable and cannot vary across members.")
-            if self.feature_sampling == "shared_per_iter" and key in _FEATURE_FRACTION_ALIASES:
+            if self.feature_sampling == "shared_per_iter" and key in _ConfigAliases.get("feature_fraction"):
                 raise FalcataError(
                     f"Parameter '{key}' cannot vary across members when feature_sampling='shared_per_iter'."
                 )
@@ -657,7 +669,7 @@ class Ensemble:
                 else (self.members_spec.base_seed + i)
             )
             mi_val = _get_param_by_aliases(per_member_ov[i], "num_iterations", -1)
-            for alias in _NUM_ITER_ALIASES:
+            for alias in _ConfigAliases.get("num_iterations"):
                 per_member_ov[i].pop(alias, None)
             m_max_iters.append(int(mi_val))
             member_sigmoids.append(float(_get_param_by_aliases(per_member_ov[i], "sigmoid", self._sigmoid)))

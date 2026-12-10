@@ -1514,11 +1514,6 @@ def _try_batched_cuda_cv(
         raise _BatchedCVIneligible(reason)
 
     try:
-        if fobj is not None or feval is not None or fpreproc is not None or init_model is not None or eval_train_metric:
-            _reject("fobj, feval, fpreproc, init_model, and eval_train_metric require the legacy CV loop")
-        if train_set.get_init_score() is not None:
-            _reject("Dataset init_score is not supported in batched CUDA CV")
-
         dev_raw = None
         for alias in _ConfigAliases.get("device_type"):
             if alias in params:
@@ -1532,6 +1527,14 @@ def _try_batched_cuda_cv(
             raise _BatchedCVIneligible(
                 "device_type is unset under batched='auto' (pass device_type='cuda' or batched=True)"
             )
+
+        if fobj is not None or feval is not None or fpreproc is not None or init_model is not None or eval_train_metric:
+            _reject("fobj, feval, fpreproc, init_model, and eval_train_metric require the legacy CV loop")
+        has_init_score = (
+            train_set.init_score is not None if train_set._handle is None else train_set.get_init_score() is not None
+        )
+        if has_init_score:
+            _reject("Dataset init_score is not supported in batched CUDA CV")
 
         boosting = None
         for alias in _ConfigAliases.get("boosting"):
@@ -1653,6 +1656,8 @@ def _try_batched_cuda_cv(
                     _reject(f"callback {type(cb).__name__} is not supported in batched CUDA CV")
 
         full_data = train_set.construct()
+        if full_data.get_init_score() is not None:
+            _reject("Dataset init_score is not supported in batched CUDA CV")
         num_data = full_data.num_data()
         if num_data <= 0:
             _reject("empty dataset")
