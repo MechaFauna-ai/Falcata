@@ -284,7 +284,7 @@ See [Sparse Oblique Projections](../guides/advanced-features.md#sparse-oblique-p
 | `record_evaluation` | `record_evaluation(eval_result)` | Record evaluation history into the provided `dict`. |
 | `reset_parameter` | `reset_parameter(**kwargs)` | Update parameters per iteration via a list or `callable(iteration) -> value` (e.g., learning-rate decay). |
 | `EarlyStopException` | `EarlyStopException(best_iteration, best_score)` | Exception raised internally by custom early-stopping callbacks. |
-| `CallbackEnv` | — | Namedtuple passed into callbacks (`model`, `params`, `iteration`, `begin_iteration`, `end_iteration`, `evaluation_result_list`). |
+| `CallbackEnv` *(in `falcata.callback`)* | — | Dataclass passed into callbacks (`model`, `params`, `iteration`, `begin_iteration`, `end_iteration`, `evaluation_result_list`). |
 
 ---
 
@@ -293,7 +293,7 @@ See [Sparse Oblique Projections](../guides/advanced-features.md#sparse-oblique-p
 Requires `falcata[plotting]` (`matplotlib` and, for tree graphs, `graphviz`):
 
 - `plot_importance(booster, ax=None, importance_type="auto", max_num_features=None, ...)`
-- `plot_metric(booster, metric=None, dataset_names=None, ax=None, ...)`
+- `plot_metric(booster, metric=None, dataset_names=None, ax=None, ...)` — accepts an `evals_result` dict (from `record_evaluation`) or a fitted `FalcataModel` estimator (not a raw `Booster`)
 - `plot_split_value_histogram(booster, feature, bins=None, ax=None, ...)`
 - `plot_tree(booster, ax=None, tree_index=0, show_info=None, orientation="horizontal", example_case=None, ...)`
 - `create_tree_digraph(booster, tree_index=0, show_info=None, orientation="horizontal", example_case=None, ...)`
@@ -307,6 +307,5 @@ Requires `falcata[plotting]` (`matplotlib` and, for tree graphs, `graphviz`):
 | `set_pickle_format(fmt)` / `get_pickle_format()` | Select `"falb"` (default) or `"text"` payload format for `pickle` serialization of `Booster`s. |
 | `register_logger(logger, info_method_name="info", warning_method_name="warning")` | Route Falcata C++ log messages into a Python logger (such as `logging.getLogger(...)`). |
 | `Sequence` | Abstract base class (`__getitem__`, `__len__`, `batch_size`) for streaming chunked data into `Dataset`. |
-| `FalcataError` | Base exception raised for native library errors. |
-| `FalcataDeprecationWarning` | `FutureWarning` subclass for deprecated APIs. |
-| `Priority` / `PrioritySingleton` | Internal callback ordering constants (exported via `callback`). |
+| `FalcataError` *(in `falcata.basic`)* | Base exception raised for native library errors. |
+| `FalcataDeprecationWarning` *(in `falcata.basic`)* | `FutureWarning` subclass for deprecated APIs. |

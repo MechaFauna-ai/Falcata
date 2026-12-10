@@ -21,10 +21,11 @@ on:
       - '.github/workflows/docs.yml'
   workflow_dispatch:
 
-# Keep in-progress deployments intact; only one Pages deployment runs at a time.
+# Cancel stale PR/branch builds independently; keep Pages deployments serialized
+# on the deploy job below so PR builds never interfere with master deploys.
 concurrency:
-  group: pages
-  cancel-in-progress: false
+  group: docs-${{ github.ref }}
+  cancel-in-progress: true
 
 # Default to zero permissions; each job requests only what it needs.
 permissions: {}
@@ -54,22 +55,31 @@ jobs:
           python ./.ci/parameter-generator.py
           git diff --exit-code -- docs/reference/parameters.md docs/Parameters.rst src/io/config_auto.cpp
       - name: Configure Pages
-        if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+        if: >-
+          (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+          && github.ref == 'refs/heads/master'
         uses: actions/configure-pages@983d7736d9b0ae728b81ab479565c72886d7745b  # v5
       - name: Build site with strict validation
         run: mkdocs build --strict
       - name: Upload Pages artifact
-        if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+        if: >-
+          (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+          && github.ref == 'refs/heads/master'
         uses: actions/upload-pages-artifact@7b1f4a764d45c48632c6b24a0339c27f5614fb0b  # v4
         with:
           path: site
 
   deploy:
     name: Deploy to GitHub Pages
-    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    if: >-
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+      && github.ref == 'refs/heads/master'
     needs: build
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    concurrency:
+      group: pages
+      cancel-in-progress: false
     permissions:
       pages: write
       id-token: write

@@ -40,7 +40,7 @@ When the leaf budget binds before `max_depth` (`2^max_depth > num_leaves + 1`, o
 
 ### 3. Concurrent Multiclass Rounds (`multiclass_concurrent`)
 
-In single-GPU multiclass GBDT training (`objective="multiclass"` or `"multiclassova"`), Falcata grows up to `min(num_class, 8)` class trees of each boosting round **concurrently** on separate non-blocking CUDA streams from a single host thread over shared read-only row/column data. Free device memory automatically caps concurrency (reserving `max(1 GiB, total_vram / 8, 2 * per_tree_vram)`).
+In single-GPU multiclass GBDT training (`objective="multiclass"` or `"multiclassova"` on dense row data without device R3 selective growth), Falcata grows up to `min(num_class, 8)` class trees of each boosting round **concurrently** on separate non-blocking CUDA streams from a single host thread over shared read-only row/column data. Free device memory automatically caps concurrency (reserving `max(1 GiB, total_vram / 8, 2 * per_tree_vram)`). Sparse row data and device R3 selective runs use the serial class loop.
 
 ---
 
@@ -66,18 +66,27 @@ Dataset construction (`flc.Dataset(X, label=y)`) and per-tree feature access are
 | `"fp64"` *(default)* | Double-precision histogram accumulation and split-gain math. Bit-stable reference path. On consumer GPUs with 1/64-rate FP64, the quantized warp split finder (`warp_find`) uses certified FP32 gain-bound pruning (`find_prune_fp32`, `find_prune_sure`) and compacts only surviving thresholds for exact FP64 evaluation — preserving bit-identical splits while avoiding almost all FP64 work. |
 | `"fp32"` | Single-precision split-gain math. In quantized training, runs an all-FP32 warp split finder (`warp_find_fp32`). In non-quantized training on supported single-plane dense numeric data using float atomics, also halves histogram memory and bandwidth using FP32 histograms. |
 
-!!! tip "When to use `cuda_precision='fp32'`"
-    With quantized training (`quant_mode="stochastic"` or `"fixedpoint"`), `cuda_precision="fp64"` is already fast because certified FP32 pruning eliminates >95% of FP64 evaluations while keeping exact FP64 winner selection. `cuda_precision="fp32"` primarily benefits non-quantized float-atomic runs or consumer GPUs with heavy continuous-feature split finding where small last-bit numerical differences are acceptable.
+!!! tip "When to use `cuda_precision='fp32'` (and `gpu_use_dp`)"
+    With quantized training (`quant_mode="stochastic"` or `"fixedpoint"`), `cuda_precision="fp64"` is already fast because certified FP32 pruning eliminates >95% of FP64 evaluations while keeping exact FP64 winner selection. `cuda_precision="fp32"` primarily benefits non-quantized float-atomic runs or consumer GPUs with heavy continuous-feature split finding where small last-bit numerical differences are acceptable. Setting `gpu_use_dp=True` forces double-precision histograms on CUDA even when `cuda_precision="fp32"`.
 
 ---
 
 ## Objectives & Metrics on the GPU
 
-All common objectives run natively on the GPU, with fused min/max reductions for quantized training (`grad_minmax_fuse`), lean reduced-FP64 exponentials with exact-rounding certification (`gradient_fp64_lean`, `softmax_fp64_lean`), and O(N) radix-select leaf renewal for L1/Quantile losses:
+### Native GPU Objectives
 
-- **Regression**: `regression` (L2), `regression_l1` (L1), `huber`, `fair`, `poisson`, `quantile`, `mape`, `gamma`, `tweedie`, `multi_regression`
-- **Classification**: `binary`, `multiclass`, `multiclassova`, `cross_entropy`, `cross_entropy_lambda`
+The following objectives compute gradients, hessians, and score updates directly on the GPU — with fused min/max reductions for quantized training (`grad_minmax_fuse`), lean reduced-FP64 exponentials with exact-rounding certification (`gradient_fp64_lean`, `softmax_fp64_lean`), and O(N) radix-select leaf renewal for L1/Quantile losses:
+
+- **Regression**: `regression` (L2), `regression_l1` (L1), `huber`, `fair`, `poisson`, `quantile`, `multi_regression`
+- **Classification**: `binary`, `multiclass`, `multiclassova`
 - **Ranking**: `lambdarank`, `rank_xendcg`
+
+### Host-Gradient Objectives (Trees Still Grown on GPU)
+
+The following objectives compute gradients on the CPU and transfer them to the GPU for tree construction:
+
+- `mape`, `gamma`, `tweedie`, `cross_entropy`, `cross_entropy_lambda`, and custom Python/C objectives (`objective="custom"`).
+- In addition, `data_sample_strategy="goss"` always evaluates gradients through the host objective path before tree growth.
 
 Evaluation metrics including `rmse`/`l2`, `l1`, `binary_logloss`, `binary_error`, `poisson`, `multi_logloss`, `multi_error`, and `multi_rmse` evaluate directly on device memory without copying prediction arrays back to the host.
 
@@ -91,8 +100,8 @@ Evaluation metrics including `rmse`/`l2`, `l1`, `binary_logloss`, `binary_error`
    ```
    This releases cached device-side bin buffers owned by the `Dataset` if you keep the Python `Dataset` handle around for later host work.
 2. **Release booster references**: Call `booster.free_dataset()` after training if you only need inference.
-3. **Prefer `max_bin <= 255` (8-bit) or low-bin data (`<= 15` bins)**: Datasets with `<= 16` bins per feature pack at 4 bits per value (half the VRAM of 8-bit bins).
-4. **Feature sampling saves VRAM too**: When `feature_fraction` is high (`>= 0.85` by default, controlled by `view_mask_ff`), Falcata switches from keeping a column-major store plus a compact view to keeping a single full row-major matrix with column masks (`view_mode=mask`), cutting peak matrix VRAM nearly in half.
+3. **Prefer `max_bin <= 255` (8-bit) or low-bin data (`<= 16` bins per feature)**: Features with at most 16 bins pack at 4 bits per value (half the VRAM of 8-bit bins).
+4. **Feature sampling saves VRAM too**: When `feature_fraction` is high (`>= 0.85` by default, controlled by `view_mask_ff`) and the compact view cannot be served by `pair_hist` (or `view_pair_rule:off`), Falcata switches from keeping a column-major store plus a compact view to keeping a single full row-major matrix with column masks (`view_mode=mask`), cutting peak matrix VRAM nearly in half.
 5. **Diagnose fallback routes**: Set `FALCATA_DEBUG=diag` in the environment to log per-phase timings and any `device_tree: fallback (<reason>)` notices explaining why a tree did not take the complete device tree path.
 
 ---

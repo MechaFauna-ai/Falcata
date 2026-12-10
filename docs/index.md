@@ -14,7 +14,7 @@ Falcata is a fork of LightGBM rebuilt from the ground up around NVIDIA GPUs. Rat
 | **Quantized & full-precision modes** | Choose `quant_mode="stochastic"` (fastest), `quant_mode="fixedpoint"` (near-lossless, deterministic across GPUs), or `quant_mode="none"` (full precision with `fp64` or `fp32`). |
 | **Native GPU inference & `predict_many`** | Automatic CPU/GPU routing, zero-copy CuPy/PyTorch tensor I/O, device-side output transforms, GPU TreeSHAP (`pred_contrib`), and batched multi-model scoring (`falcata.predict_many`). |
 | **Random Forests & Multi-Target** | Batched GPU random forests (`boosting="rf"`), shared-structure vector-leaf multi-target regression (`tree_mode="vector_leaf"`), Tensor Core linear trees (`linear_tree=True`), and sparse oblique projections (`ObliquePool`). |
-| **Drop-in LightGBM compatibility** | Same core and scikit-learn APIs (including `LGBMRegressor` / `LGBMClassifier` / `LGBMRanker` aliases), byte-identical scalar text models (`version=v4`), and a ~10× smaller binary `.falb` format. |
+| **Drop-in LightGBM compatibility** | Same core and scikit-learn APIs (including `LGBMRegressor` / `LGBMClassifier` / `LGBMRanker` aliases), format-compatible scalar text models (`version=v4`, excluding multiclass RF and vector-leaf extensions), and a ~10× smaller binary `.falb` format. |
 | **Foreign model import** | Exact conversion of XGBoost (`from_xgboost`) and CatBoost (`from_catboost`) models into Falcata `Booster`s to score everything through one GPU/CPU engine. |
 
 ---
@@ -71,21 +71,21 @@ booster.save_model("model.txt")
 ## Documentation Map
 
 - **Getting Started**
-  - [Installation](getting-started/installation.md) — Prebuilt wheels, optional extras, source builds, CMake options, and versioning.
-  - [Quick Start](getting-started/quickstart.md) — Core `train`/`cv`, scikit-learn estimators, GPU-resident CuPy/PyTorch inputs, and saving/loading.
+    - [Installation](getting-started/installation.md) — Prebuilt wheels, optional extras, source builds, CMake options, and versioning.
+    - [Quick Start](getting-started/quickstart.md) — Core `train`/`cv`, scikit-learn estimators, GPU-resident CuPy/PyTorch inputs, and saving/loading.
 - **User Guides**
-  - [GPU Training Engine](guides/gpu-training.md) — How Falcata's CUDA pipeline works, precision modes, VRAM management, and determinism.
-  - [Quantized Training & Determinism](guides/quantized-training.md) — `stochastic`, `fixedpoint`, `none`, error feedback, outlier-robust scaling, and bit-reproducibility.
-  - [GPU Inference & `predict_many`](guides/gpu-inference.md) — Auto routing, pairwise vs tree-order summation, GPU TreeSHAP, and batched multi-model scoring.
-  - [Random Forests, Vector Leaves & Linear Trees](guides/advanced-features.md) — Batched GPU forests, multi-target vector leaves, Ozaki II Tensor Core linear trees, and `ObliquePool`.
-  - [Pruning, Regularization & Constraints](guides/regularization-and-pruning.md) — Leaf/depth controls, L1/L2/path smoothing, pre-pruning & post-pruning, sampling, categoricals, and monotone/interaction constraints.
-  - [Multi-GPU & Distributed Training](guides/multi-gpu-and-distributed.md) — Single-node multi-GPU via NCCL, multi-machine distributed learning, and Dask estimators.
-  - [Model Formats, Importers & LightGBM Compatibility](guides/formats-and-compatibility.md) — `.falb` vs text v4, pickle payloads, `from_xgboost`, `from_catboost`, and LightGBM migration notes.
-  - [CUDA Execution Plan & Environment Variables](guides/cuda-plan-and-env.md) — Complete `cuda_plan` key reference and `FALCATA_*` environment variables.
+    - [GPU Training Engine](guides/gpu-training.md) — How Falcata's CUDA pipeline works, precision modes, VRAM management, and determinism.
+    - [Quantized Training & Determinism](guides/quantized-training.md) — `stochastic`, `fixedpoint`, `none`, error feedback, outlier-robust scaling, and bit-reproducibility.
+    - [GPU Inference & `predict_many`](guides/gpu-inference.md) — Auto routing, pairwise vs tree-order summation, GPU TreeSHAP, and batched multi-model scoring.
+    - [Random Forests, Vector Leaves & Linear Trees](guides/advanced-features.md) — Batched GPU forests, multi-target vector leaves, Ozaki II Tensor Core linear trees, and `ObliquePool`.
+    - [Pruning, Regularization & Constraints](guides/regularization-and-pruning.md) — Leaf/depth controls, L1/L2/path smoothing, pre-pruning & post-pruning, sampling, categoricals, and monotone/interaction constraints.
+    - [Multi-GPU & Distributed Training](guides/multi-gpu-and-distributed.md) — Single-node multi-GPU via NCCL, multi-machine distributed learning, and Dask estimators.
+    - [Model Formats, Importers & LightGBM Compatibility](guides/formats-and-compatibility.md) — `.falb` vs text v4, pickle payloads, `from_xgboost`, `from_catboost`, and LightGBM migration notes.
+    - [CUDA Execution Plan & Environment Variables](guides/cuda-plan-and-env.md) — Complete `cuda_plan` key reference and `FALCATA_*` environment variables.
 - **Reference**
-  - [Python API](reference/python-api.md) — All exported classes, methods, functions, callbacks, and plotting helpers.
-  - [Parameters](reference/parameters.md) — Auto-generated complete list of every engine parameter from `include/Falcata/config.h`.
-  - [C API, R Package & CLI](reference/c-api-r-cli.md) — Exported `FLC_*` symbols, `LGBM_*` compatibility aliases, R package, and CLI tools.
-  - [Performance & Design Notes](reference/performance-and-design.md) — Benchmark methodology, headline speedups, and pointers to design docs.
+    - [Python API](reference/python-api.md) — All exported classes, methods, functions, callbacks, and plotting helpers.
+    - [Parameters](reference/parameters.md) — Auto-generated complete list of every engine parameter from `include/Falcata/config.h`.
+    - [C API, R Package & CLI](reference/c-api-r-cli.md) — Exported `FLC_*` symbols, `LGBM_*` compatibility aliases, R package, and CLI tools.
+    - [Performance & Design Notes](reference/performance-and-design.md) — Benchmark methodology, headline speedups, and pointers to design docs.
 - **Release Notes**
-  - [Falcata 1.3.0](release-notes/1.3.0.md), [1.2.0](release-notes/1.2.0.md), and [1.1.0](release-notes/1.1.0.md).
+    - [Falcata 1.3.0](release-notes/1.3.0.md), [1.2.0](release-notes/1.2.0.md), and [1.1.0](release-notes/1.1.0.md).

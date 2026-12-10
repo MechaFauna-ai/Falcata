@@ -18,8 +18,8 @@ params = {
     "objective": "binary",            # or "regression", "multiclass", "multiclassova"
     "num_leaves": 1023,
     "max_depth": 10,
-    "bagging_fraction": 0.632,        # required for RF
-    "bagging_freq": 1,                # required for RF
+    "bagging_fraction": 0.632,        # RF requires bagging or feature_fraction < 1
+    "bagging_freq": 1,                # required when using bagging_fraction < 1
     "feature_fraction_bynode": 0.15,  # e.g. ~sqrt(p)/p per node
     "quant_mode": "fixedpoint",       # or "none" (uses exact count histograms!)
 }
@@ -44,7 +44,7 @@ Starting in Falcata 1.3.0, multiclass Random Forests (`boosting="rf"`, `objectiv
 
 ## Multi-Target Regression & Vector-Leaf Trees
 
-Falcata supports two multi-target regression modes via `objective="multi_regression"` and `num_class=T` (where `y` is a 2-D array of shape `(n_rows, T)` or a flattened target-major/row-major array passed via `Dataset(X, label=Y)`):
+Falcata supports two multi-target regression modes via `objective="multi_regression"` and `num_class=T`. Pass labels to `Dataset(X, label=Y)` either as a **2-D array of shape `(n_rows, T)`** (transposed internally by `Dataset.set_label`) or as a **1-D array flattened in target-major order** (`Y.ravel(order="F")`, where target `t`, row `i` sits at `t * n_rows + i`). Do **not** pass a row-major flattened 1-D array (`Y.ravel(order="C")`), as 1-D arrays are forwarded unchanged and would associate targets with the wrong rows.
 
 | Mode | Configuration | Tree Structure | Best For |
 | --- | --- | --- | --- |
@@ -79,9 +79,9 @@ preds = booster.predict(X[:1_000], device="cuda")
 
 ### Vector-Leaf Capabilities & Limits
 
-- **Supported**: CUDA single-GPU training, L2 loss (`multi_regression`), up to **`T <= 16` targets**, numerical and categorical features, plain per-row bagging (`bagging_fraction`), quantized (`fixedpoint` / `stochastic`) and non-quantized training, both exact depth-limited and selective grow-then-prune hybrid level flows, and native GPU/CPU prediction.
+- **Supported**: CUDA single-GPU training, L2 loss (`multi_regression`), up to **`T <= 16` targets**, numerical features (and categorical features when `quant_mode="none"`), plain per-row bagging (`bagging_fraction`), quantized (`fixedpoint` / `stochastic`, numerical features) and non-quantized training, both exact depth-limited and selective grow-then-prune hybrid level flows, and native GPU/CPU prediction.
 - **Shared-hessian optimization**: Because squared-error hessians are target-independent, gradient planes `1 .. T-1` construct **gradients only**, cutting histogram traffic from `2T` to `T + 1` per row.
-- **Current constraints**: `cuda_precision="fp64"` only, `max_bin <= 256`, `boost_from_average` is forced off, single GPU only, and no GOSS, query/balanced bagging, L1, `path_smooth`, `max_delta_step`, `extra_trees`, monotone/interaction constraints, forced splits, or CEGB.
+- **Current constraints**: `cuda_precision="fp64"` only, `max_bin <= 256`, `boost_from_average` is forced off, single GPU only, and no GOSS, query/balanced bagging, `linear_tree`, L1, `path_smooth`, `max_delta_step`, `extra_trees`, monotone/interaction constraints, forced splits, `cat_random_search`, or CEGB.
 - **Model format note**: Vector-leaf text models add `leaf_value_dim=T` to each tree and store `num_leaves * T` leaf values. Both Falcata text and `.falb` support vector-leaf models seamlessly, but **stock LightGBM cannot load vector-leaf models**. See [Model Formats & Compatibility](formats-and-compatibility.md).
 
 ---
@@ -109,10 +109,11 @@ booster = flc.train(params, dtrain, num_boost_round=200)
 - **Built-in LU solver (1.3.0+)**: Falcata uses an internal LU solver (Eigen dependency removed).
 - **Important caveats**:
   - Works with `cpu` and `cuda` (`tree_learner="serial"` only).
-  - `regression_l1` is not supported with `linear_tree=True`.
+  - `regression_l1` and `zero_as_missing=True` are not supported with `linear_tree=True` (fatal error).
   - Encode missing values as `np.nan` (never `0`), and consider standardizing features so linear coefficients are well-conditioned.
   - Significantly increases memory usage compared to constant-leaf trees.
   - `monotone_constraints` are enforced on tree splits, not on leaf linear coefficients.
+  - **Serialization**: `.falb` binary serialization does not support linear trees — save linear-tree models in LightGBM text format (`format="txt"`). Python `pickle` automatically falls back to text for linear-tree models.
 
 ---
 

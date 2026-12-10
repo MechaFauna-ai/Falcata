@@ -8,7 +8,7 @@ Falcata exports a stable C ABI prefixed with **`FLC_*`** in `lib_falcata.so` / `
 
 For existing C/C++ integrations migrating from LightGBM, `include/Falcata/c_api_compat.h` provides zero-cost inline **`LGBM_*`** forwarding aliases to the corresponding `FLC_*` symbols.
 
-All C API functions return `0` on success and `-1` on failure; call `FLC_GetLastError()` to retrieve the thread-local UTF-8 error message.
+Most C API functions return `0` on success and `-1` on failure; call `FLC_GetLastError()` (returns `const char*`) to retrieve the thread-local UTF-8 error message. The four non-`int` exceptions are `FLC_GetLastError` (`const char*`) and `FLC_FreeOwnedBuffer`, `FLC_FreeOwnedDoubleBuffer`, `FLC_SetLastError` (`void`).
 
 ### Core & Runtime Utilities
 

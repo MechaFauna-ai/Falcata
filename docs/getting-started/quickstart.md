@@ -47,19 +47,21 @@ preds = booster.predict(X_valid, num_iteration=booster.best_iteration)
 ```
 
 !!! tip "Automatic GPU selection"
-    On CUDA builds, leaving `device_type` unset automatically selects `device_type="cuda"` when an NVIDIA GPU is detected (logged once at startup). Pass `"device_type": "cpu"` explicitly if you want CPU training.
+    On CUDA builds, leaving `device_type` unset automatically selects `device_type="cuda"` when an NVIDIA GPU is detected (logged once at startup). To run the example above on CPU instead, set both `"device_type": "cpu"` and `"quant_mode": "none"` (quantized training is CUDA-only).
 
 ### Supported Input Data Types
 
-`flc.Dataset` and `Booster.predict` accept:
+`flc.Dataset` accepts:
 
-- **NumPy** 2-D arrays (`float32`, `float64`, integer/uint/float16 dtypes for `Dataset`)
-- **GPU device arrays** via `__cuda_array_interface__` (**CuPy**, **PyTorch CUDA tensors**, cuDF) — zero-copy on device!
+- **NumPy** 2-D arrays (`float32`, `float64`, integer/uint/float16 dtypes)
+- **GPU device arrays** via `__cuda_array_interface__` (**CuPy**, **PyTorch CUDA tensors**, cuDF) for the feature matrix `X` (labels, weights, groups, and init scores are host arrays)
 - **pandas DataFrames** (including `category` dtype for automatic categorical feature detection)
 - **Polars DataFrames** and **PyArrow Tables / RecordBatchReaders** (columnar zero-copy C Data Interface)
 - **SciPy sparse matrices** (`csr_matrix`, `csc_matrix`)
 - **Text files** (CSV, TSV, LibSVM) and **binary `.dataset` files**
 - **Custom `flc.Sequence`** objects for streaming/out-of-core datasets
+
+`Booster.predict` accepts NumPy 2-D arrays, GPU device arrays (`__cuda_array_interface__`), pandas DataFrames, Polars DataFrames, PyArrow Tables, SciPy CSR/CSC sparse matrices, and text files (CSV/TSV/LibSVM).
 
 ---
 
@@ -105,17 +107,17 @@ Any Falcata engine parameter (such as `quant_mode`, `quant_bins`, `cuda_precisio
 
 ## 3. End-to-End GPU Workflow (CuPy / PyTorch)
 
-When your data already lives on the GPU, pass CuPy arrays or PyTorch CUDA tensors directly to `Dataset` and `predict` — no host round-trip is performed, and predictions are returned as device arrays of the same library:
+When your feature matrix already lives on the GPU, pass a CuPy array or PyTorch CUDA tensor directly as `data` to `Dataset` and `predict` — features stay on device without a host round-trip, and predictions are returned as device arrays of the same library. Labels (and optional weights/groups/init scores) are passed as host arrays (e.g., NumPy):
 
 ```python
 import cupy as cp
 import falcata as flc
 
 X_gpu = cp.random.randn(200_000, 128, dtype=cp.float32)
-y_gpu = (X_gpu[:, 0] * 2.0 - X_gpu[:, 1]).astype(cp.float32)
+y_host = cp.asnumpy((X_gpu[:, 0] * 2.0 - X_gpu[:, 1]).astype(cp.float32))
 
-# Binned directly on the GPU without copying X_gpu back to CPU
-dtrain = flc.Dataset(X_gpu, label=y_gpu)
+# Feature matrix is binned directly on the GPU without copying X_gpu back to CPU
+dtrain = flc.Dataset(X_gpu, label=y_host)
 booster = flc.train(
     {"objective": "regression", "num_leaves": 127, "max_depth": 7, "quant_mode": "stochastic"},
     dtrain,

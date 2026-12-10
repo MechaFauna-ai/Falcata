@@ -48,35 +48,35 @@ default = `train`, type = enum, options: `train`, `predict`, `convert_model`, `r
 default = `regression`, type = enum, options: `regression`, `regression_l1`, `huber`, `fair`, `poisson`, `quantile`, `mape`, `gamma`, `tweedie`, `binary`, `multiclass`, `multiclassova`, `cross_entropy`, `cross_entropy_lambda`, `lambdarank`, `rank_xendcg`, aliases: `objective_type`, `app`, `application`, `loss`
 
 - regression application
-  - `regression`, L2 loss, aliases: `regression_l2`, `l2`, `mean_squared_error`, `mse`, `l2_root`, `root_mean_squared_error`, `rmse`
-  - `regression_l1`, L1 loss, aliases: `l1`, `mean_absolute_error`, `mae`
-  - `huber`, [Huber loss](https://en.wikipedia.org/wiki/Huber_loss)
-  - `fair`, [Fair loss](https://www.kaggle.com/c/allstate-claims-severity/discussion/24520)
-  - `poisson`, [Poisson regression](https://en.wikipedia.org/wiki/Poisson_regression)
-  - `quantile`, [Quantile regression](https://en.wikipedia.org/wiki/Quantile_regression)
-  - `mape`, [MAPE loss](https://en.wikipedia.org/wiki/Mean_absolute_percentage_error), aliases: `mean_absolute_percentage_error`
-  - `gamma`, Gamma regression with log-link. It might be useful, e.g., for modeling insurance claims severity, or for any target that might be [gamma-distributed](https://en.wikipedia.org/wiki/Gamma_distribution#Occurrence_and_applications)
-  - `tweedie`, Tweedie regression with log-link. It might be useful, e.g., for modeling total loss in insurance, or for any target that might be [tweedie-distributed](https://en.wikipedia.org/wiki/Tweedie_distribution#Occurrence_and_applications)
+    - `regression`, L2 loss, aliases: `regression_l2`, `l2`, `mean_squared_error`, `mse`, `l2_root`, `root_mean_squared_error`, `rmse`
+    - `regression_l1`, L1 loss, aliases: `l1`, `mean_absolute_error`, `mae`
+    - `huber`, [Huber loss](https://en.wikipedia.org/wiki/Huber_loss)
+    - `fair`, [Fair loss](https://www.kaggle.com/c/allstate-claims-severity/discussion/24520)
+    - `poisson`, [Poisson regression](https://en.wikipedia.org/wiki/Poisson_regression)
+    - `quantile`, [Quantile regression](https://en.wikipedia.org/wiki/Quantile_regression)
+    - `mape`, [MAPE loss](https://en.wikipedia.org/wiki/Mean_absolute_percentage_error), aliases: `mean_absolute_percentage_error`
+    - `gamma`, Gamma regression with log-link. It might be useful, e.g., for modeling insurance claims severity, or for any target that might be [gamma-distributed](https://en.wikipedia.org/wiki/Gamma_distribution#Occurrence_and_applications)
+    - `tweedie`, Tweedie regression with log-link. It might be useful, e.g., for modeling total loss in insurance, or for any target that might be [tweedie-distributed](https://en.wikipedia.org/wiki/Tweedie_distribution#Occurrence_and_applications)
 - binary classification application
-  - `binary`, binary [log loss](https://en.wikipedia.org/wiki/Cross_entropy) classification (or logistic regression)
-  - requires labels in {0, 1}; see `cross-entropy` application for general probability labels in [0, 1]
+    - `binary`, binary [log loss](https://en.wikipedia.org/wiki/Cross_entropy) classification (or logistic regression)
+    - requires labels in {0, 1}; see `cross-entropy` application for general probability labels in [0, 1]
 - multi-class classification application
-  - `multiclass`, [softmax](https://en.wikipedia.org/wiki/Softmax_function) objective function, aliases: `softmax`
-  - `multiclassova`, [One-vs-All](https://en.wikipedia.org/wiki/Multiclass_classification#One-vs.-rest) binary objective function, aliases: `multiclass_ova`, `ova`, `ovr`
-  - `num_class` should be set as well
+    - `multiclass`, [softmax](https://en.wikipedia.org/wiki/Softmax_function) objective function, aliases: `softmax`
+    - `multiclassova`, [One-vs-All](https://en.wikipedia.org/wiki/Multiclass_classification#One-vs.-rest) binary objective function, aliases: `multiclass_ova`, `ova`, `ovr`
+    - `num_class` should be set as well
 - cross-entropy application
-  - `cross_entropy`, objective function for cross-entropy (with optional linear weights), aliases: `xentropy`
-  - `cross_entropy_lambda`, alternative parameterization of cross-entropy, aliases: `xentlambda`
-  - label is anything in interval [0, 1]
+    - `cross_entropy`, objective function for cross-entropy (with optional linear weights), aliases: `xentropy`
+    - `cross_entropy_lambda`, alternative parameterization of cross-entropy, aliases: `xentlambda`
+    - label is anything in interval [0, 1]
 - ranking application
-  - `lambdarank`, [lambdarank](https://proceedings.neurips.cc/paper/2006/hash/af44c4c56f385c43f2529f9b1b018f6a-Abstract.html) objective. [label_gain](#label_gain) can be used to set the gain (weight) of `int` label and all values in `label` must be smaller than number of elements in `label_gain`
-  - `rank_xendcg`, [XE_NDCG_MART](https://arxiv.org/abs/1911.09798) ranking objective function, aliases: `xendcg`, `xe_ndcg`, `xe_ndcg_mart`, `xendcg_mart`
-  - `rank_xendcg` is faster than and achieves the similar performance as `lambdarank`
-  - label should be `int` type, and larger number represents the higher relevance (e.g. 0:bad, 1:fair, 2:good, 3:perfect)
+    - `lambdarank`, [lambdarank](https://proceedings.neurips.cc/paper/2006/hash/af44c4c56f385c43f2529f9b1b018f6a-Abstract.html) objective. [label_gain](#label_gain) can be used to set the gain (weight) of `int` label and all values in `label` must be smaller than number of elements in `label_gain`
+    - `rank_xendcg`, [XE_NDCG_MART](https://arxiv.org/abs/1911.09798) ranking objective function, aliases: `xendcg`, `xe_ndcg`, `xe_ndcg_mart`, `xendcg_mart`
+    - `rank_xendcg` is faster than and achieves the similar performance as `lambdarank`
+    - label should be `int` type, and larger number represents the higher relevance (e.g. 0:bad, 1:fair, 2:good, 3:perfect)
 - custom objective function (gradients and hessians not computed directly by Falcata)
-  - `custom`
-  - must be passed through parameters explicitly in the C API
-  - **Note**: cannot be used in CLI version
+    - `custom`
+    - must be passed through parameters explicitly in the C API
+    - **Note**: cannot be used in CLI version
 
 #### boosting
 
@@ -85,14 +85,14 @@ default = `gbdt`, type = enum, options: `gbdt`, `rf`, `dart`, aliases: `boosting
 - `gbdt`, traditional Gradient Boosting Decision Tree, aliases: `gbrt`
 - `rf`, Random Forest, aliases: `random_forest`
 - `dart`, [Dropouts meet Multiple Additive Regression Trees](https://arxiv.org/abs/1505.01866)
-  - **Note**: internally, Falcata uses `gbdt` mode for the first `1 / learning_rate` iterations
+    - **Note**: internally, Falcata uses `gbdt` mode for the first `1 / learning_rate` iterations
 
 #### data_sample_strategy
 
 default = `bagging`, type = enum, options: `bagging`, `goss`
 
 - `bagging`, Randomly Bagging Sampling
-  - **Note**: `bagging` is only effective when `bagging_freq > 0` and `bagging_fraction < 1.0`
+    - **Note**: `bagging` is only effective when `bagging_freq > 0` and `bagging_fraction < 1.0`
 - `goss`, Gradient-based One-Side Sampling
 - *New in version 4.0.0*
 
@@ -202,9 +202,9 @@ default = `false`, type = bool
 - used only with `cpu` device type
 - set this to `true` to force col-wise histogram building
 - enabling this is recommended when:
-  - the number of columns is large, or the total number of bins is large
-  - `num_threads` is large, e.g. `> 20`
-  - you want to reduce memory cost
+    - the number of columns is large, or the total number of bins is large
+    - `num_threads` is large, e.g. `> 20`
+    - you want to reduce memory cost
 - **Note**: when both `force_col_wise` and `force_row_wise` are `false`, Falcata will firstly try them both, and then use the faster one. To remove the overhead of testing set the faster one to `true` manually
 - **Note**: this parameter cannot be used at the same time with `force_row_wise`, choose only one of them
 
@@ -215,9 +215,9 @@ default = `false`, type = bool
 - used only with `cpu` device type
 - set this to `true` to force row-wise histogram building
 - enabling this is recommended when:
-  - the number of data points is large, and the total number of bins is relatively small
-  - `num_threads` is relatively small, e.g. `<= 16`
-  - you want to use small `bagging_fraction` or `goss` sample strategy to speed up
+    - the number of data points is large, and the total number of bins is relatively small
+    - `num_threads` is relatively small, e.g. `<= 16`
+    - you want to use small `bagging_fraction` or `goss` sample strategy to speed up
 - **Note**: setting this to `true` will double the memory cost for Dataset object. If you have not enough memory, you can try setting `force_col_wise=true`
 - **Note**: when both `force_col_wise` and `force_row_wise` are `false`, Falcata will firstly try them both, and then use the faster one. To remove the overhead of testing set the faster one to `true` manually
 - **Note**: this parameter cannot be used at the same time with `force_col_wise`, choose only one of them
@@ -527,9 +527,9 @@ default = `basic`, type = enum, options: `basic`, `intermediate`, `advanced`, al
 
 - used only if `monotone_constraints` is set
 - monotone constraints method
-  - `basic`, the most basic monotone constraints method. It does not slow down the training speed at all, but over-constrains the predictions
-  - `intermediate`, a [more advanced method](https://hal.science/hal-02862802/document), which may slow down the training speed very slightly. However, this method is much less constraining than the basic method and should significantly improve the results
-  - `advanced`, an [even more advanced method](https://hal.science/hal-02862802/document), which may slow down the training speed. However, this method is even less constraining than the intermediate method and should again significantly improve the results
+    - `basic`, the most basic monotone constraints method. It does not slow down the training speed at all, but over-constrains the predictions
+    - `intermediate`, a [more advanced method](https://hal.science/hal-02862802/document), which may slow down the training speed very slightly. However, this method is much less constraining than the basic method and should significantly improve the results
+    - `advanced`, an [even more advanced method](https://hal.science/hal-02862802/document), which may slow down the training speed. However, this method is even less constraining than the intermediate method and should again significantly improve the results
 - **CUDA**: only `basic` is supported with `device_type=cuda`; the other two raise an error
 
 #### monotone_penalty
@@ -601,8 +601,8 @@ default = `0`, type = double, constraints: `path_smooth >=  0.0`
 - if `0.0` (the default), no smoothing is applied
 - if `path_smooth > 0` then `min_data_in_leaf` must be at least `2`
 - larger values give stronger regularization
-  - the weight of each node is `w * (n / path_smooth) / (n / path_smooth + 1) + w_p / (n / path_smooth + 1)`, where `n` is the number of samples in the node, `w` is the optimal node weight to minimise the loss (approximately `-sum_gradients / sum_hessians`), and `w_p` is the weight of the parent node
-  - note that the parent output `w_p` itself has smoothing applied, unless it is the root node, so that the smoothing effect accumulates with the tree depth
+    - the weight of each node is `w * (n / path_smooth) / (n / path_smooth + 1) + w_p / (n / path_smooth + 1)`, where `n` is the number of samples in the node, `w` is the optimal node weight to minimise the loss (approximately `-sum_gradients / sum_hessians`), and `w_p` is the weight of the parent node
+    - note that the parent output `w_p` itself has smoothing applied, unless it is the root node, so that the smoothing effect accumulates with the tree depth
 
 #### interaction_constraints
 
@@ -610,9 +610,9 @@ default = `""`, type = string
 
 - controls which features can appear in the same branch
 - by default interaction constraints are disabled, to enable them you can specify
-  - for CLI, lists separated by commas, e.g. `[0,1,2],[2,3]`
-  - for Python-package, list of lists, e.g. `[[0, 1, 2], [2, 3]]`
-  - for R-package, list of character or numeric vectors, e.g. `list(c("var1", "var2", "var3"), c("var3", "var4"))` or `list(c(1L, 2L, 3L), c(3L, 4L))`. Numeric vectors should use 1-based indexing, where `1L` is the first feature, `2L` is the second feature, etc.
+    - for CLI, lists separated by commas, e.g. `[0,1,2],[2,3]`
+    - for Python-package, list of lists, e.g. `[[0, 1, 2], [2, 3]]`
+    - for R-package, list of character or numeric vectors, e.g. `list(c("var1", "var2", "var3"), c("var3", "var4"))` or `list(c(1L, 2L, 3L), c(3L, 4L))`. Numeric vectors should use 1-based indexing, where `1L` is the first feature, `2L` is the second feature, etc.
 - any two features can only appear in the same branch only if there exists a constraint containing both features
 
 #### verbosity
@@ -1147,32 +1147,32 @@ default = `0.0`, type = double, constraints: `lambdarank_position_bias_regulariz
 default = `""`, type = multi-enum, aliases: `metrics`, `metric_types`
 
 - metric(s) to be evaluated on the evaluation set(s)
-  - `""` (empty string or not specified) means that metric corresponding to specified `objective` will be used (this is possible only for pre-defined objective functions, otherwise no evaluation metric will be added)
-  - `"None"` (string, **not** a `None` value) means that no metric will be registered, aliases: `na`, `null`, `custom`
-  - `l1`, absolute loss, aliases: `mean_absolute_error`, `mae`, `regression_l1`
-  - `l2`, square loss, aliases: `mean_squared_error`, `mse`, `regression_l2`, `regression`
-  - `rmse`, root square loss, aliases: `root_mean_squared_error`, `l2_root`
-  - `quantile`, [Quantile regression](https://en.wikipedia.org/wiki/Quantile_regression)
-  - `mape`, [MAPE loss](https://en.wikipedia.org/wiki/Mean_absolute_percentage_error), aliases: `mean_absolute_percentage_error`
-  - `huber`, [Huber loss](https://en.wikipedia.org/wiki/Huber_loss)
-  - `fair`, [Fair loss](https://www.kaggle.com/c/allstate-claims-severity/discussion/24520)
-  - `poisson`, negative log-likelihood for [Poisson regression](https://en.wikipedia.org/wiki/Poisson_regression)
-  - `gamma`, negative log-likelihood for **Gamma** regression
-  - `gamma_deviance`, residual deviance for **Gamma** regression
-  - `tweedie`, negative log-likelihood for **Tweedie** regression
-  - `ndcg`, [NDCG](https://en.wikipedia.org/wiki/Discounted_cumulative_gain#Normalized_DCG), aliases: `lambdarank`, `rank_xendcg`, `xendcg`, `xe_ndcg`, `xe_ndcg_mart`, `xendcg_mart`
-  - `map`, [MAP](https://makarandtapaswi.wordpress.com/2012/07/02/intuition-behind-average-precision-and-map/), aliases: `mean_average_precision`
-  - `auc`, [AUC](https://en.wikipedia.org/wiki/Receiver_operating_characteristic#Area_under_the_curve)
-  - `average_precision`, [average precision score](https://scikit-learn.org/stable/modules/generated/sklearn.metrics.average_precision_score.html)
-  - `r2`, [R-squared](https://scikit-learn.org/stable/modules/generated/sklearn.metrics.r2_score.html)
-  - `binary_logloss`, [log loss](https://en.wikipedia.org/wiki/Cross_entropy), aliases: `binary`
-  - `binary_error`, for one sample: `0` for correct classification, `1` for error classification
-  - `auc_mu`, [AUC-mu](https://proceedings.mlr.press/v97/kleiman19a.html)
-  - `multi_logloss`, log loss for multi-class classification, aliases: `multiclass`, `softmax`, `multiclassova`, `multiclass_ova`, `ova`, `ovr`
-  - `multi_error`, error rate for multi-class classification
-  - `cross_entropy`, cross-entropy (with optional linear weights), aliases: `xentropy`
-  - `cross_entropy_lambda`, "intensity-weighted" cross-entropy, aliases: `xentlambda`
-  - `kullback_leibler`, [Kullback-Leibler divergence](https://en.wikipedia.org/wiki/Kullback%E2%80%93Leibler_divergence), aliases: `kldiv`
+    - `""` (empty string or not specified) means that metric corresponding to specified `objective` will be used (this is possible only for pre-defined objective functions, otherwise no evaluation metric will be added)
+    - `"None"` (string, **not** a `None` value) means that no metric will be registered, aliases: `na`, `null`, `custom`
+    - `l1`, absolute loss, aliases: `mean_absolute_error`, `mae`, `regression_l1`
+    - `l2`, square loss, aliases: `mean_squared_error`, `mse`, `regression_l2`, `regression`
+    - `rmse`, root square loss, aliases: `root_mean_squared_error`, `l2_root`
+    - `quantile`, [Quantile regression](https://en.wikipedia.org/wiki/Quantile_regression)
+    - `mape`, [MAPE loss](https://en.wikipedia.org/wiki/Mean_absolute_percentage_error), aliases: `mean_absolute_percentage_error`
+    - `huber`, [Huber loss](https://en.wikipedia.org/wiki/Huber_loss)
+    - `fair`, [Fair loss](https://www.kaggle.com/c/allstate-claims-severity/discussion/24520)
+    - `poisson`, negative log-likelihood for [Poisson regression](https://en.wikipedia.org/wiki/Poisson_regression)
+    - `gamma`, negative log-likelihood for **Gamma** regression
+    - `gamma_deviance`, residual deviance for **Gamma** regression
+    - `tweedie`, negative log-likelihood for **Tweedie** regression
+    - `ndcg`, [NDCG](https://en.wikipedia.org/wiki/Discounted_cumulative_gain#Normalized_DCG), aliases: `lambdarank`, `rank_xendcg`, `xendcg`, `xe_ndcg`, `xe_ndcg_mart`, `xendcg_mart`
+    - `map`, [MAP](https://makarandtapaswi.wordpress.com/2012/07/02/intuition-behind-average-precision-and-map/), aliases: `mean_average_precision`
+    - `auc`, [AUC](https://en.wikipedia.org/wiki/Receiver_operating_characteristic#Area_under_the_curve)
+    - `average_precision`, [average precision score](https://scikit-learn.org/stable/modules/generated/sklearn.metrics.average_precision_score.html)
+    - `r2`, [R-squared](https://scikit-learn.org/stable/modules/generated/sklearn.metrics.r2_score.html)
+    - `binary_logloss`, [log loss](https://en.wikipedia.org/wiki/Cross_entropy), aliases: `binary`
+    - `binary_error`, for one sample: `0` for correct classification, `1` for error classification
+    - `auc_mu`, [AUC-mu](https://proceedings.mlr.press/v97/kleiman19a.html)
+    - `multi_logloss`, log loss for multi-class classification, aliases: `multiclass`, `softmax`, `multiclassova`, `multiclass_ova`, `ova`, `ovr`
+    - `multi_error`, error rate for multi-class classification
+    - `cross_entropy`, cross-entropy (with optional linear weights), aliases: `xentropy`
+    - `cross_entropy_lambda`, "intensity-weighted" cross-entropy, aliases: `xentlambda`
+    - `kullback_leibler`, [Kullback-Leibler divergence](https://en.wikipedia.org/wiki/Kullback%E2%80%93Leibler_divergence), aliases: `kldiv`
 - support multiple metrics, separated by `,`
 
 #### metric_freq
@@ -1203,7 +1203,7 @@ default = `1`, type = int, constraints: `multi_error_top_k > 0`
 - used only with `multi_error` metric
 - threshold for top-k multi-error metric
 - the error on each sample is `0` if the true class is among the top `multi_error_top_k` predictions, and `1` otherwise
-  - more precisely, the error on a sample is `0` if there are at least `num_classes - multi_error_top_k` predictions strictly less than the prediction on the true class
+    - more precisely, the error on a sample is `0` if there are at least `num_classes - multi_error_top_k` predictions strictly less than the prediction on the true class
 - when `multi_error_top_k=1` this is equivalent to the usual multi-error metric
 
 #### auc_mu_weights

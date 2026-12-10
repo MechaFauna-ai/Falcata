@@ -9,10 +9,10 @@ Falcata exposes the full LightGBM tree-regularization toolkit on both GPU and CP
 | Parameter | Alias | Default | Role |
 | --- | --- | --- | --- |
 | `num_leaves` | `max_leaves` | `31` | Maximum number of leaves per tree (`2 <= num_leaves <= 131072`). Primary capacity knob for leaf-wise growth. |
-| `max_depth` | — | `-1` (unlimited) | Maximum tree depth. Setting `max_depth > 0` with `num_leaves <= 2^max_depth - 1` unlocks Falcata's fastest complete-device-tree CUDA graph path. |
+| `max_depth` | — | `-1` (unlimited) | Maximum tree depth. Setting `max_depth > 0` with `2^max_depth <= num_leaves + 1` (e.g. `max_depth=7, num_leaves=127`) unlocks Falcata's fastest complete-device-tree CUDA graph path. |
 | `min_data_in_leaf` | `min_child_samples` | `20` | Minimum number of rows required in any leaf. |
 | `min_sum_hessian_in_leaf` | `min_child_weight` | `1e-3` | Minimum sum of hessians required in any leaf. |
-| `max_delta_step` | — | `0.0` (disabled) | Caps the magnitude of raw leaf outputs (helpful for imbalanced binary/Poisson/Gamma objectives). |
+| `max_delta_step` | `max_tree_output`, `max_leaf_output` | `-1.0` (auto) | Limits maximum raw leaf output. Negative values enable **automatic stabilization** for non-quantized `binary`, `multiclass`, and `multiclassova` (GBDT/GOSS/DART) to prevent huge Newton steps when Hessians approach zero; `0.0` disables the constraint (historical unbounded Newton step); positive values cap raw leaf outputs (final step bounded by `learning_rate * max_delta_step`). |
 
 ---
 
@@ -22,7 +22,7 @@ Falcata exposes the full LightGBM tree-regularization toolkit on both GPU and CP
 | --- | --- | --- | --- |
 | `lambda_l1` | `reg_alpha` | `0.0` | L1 penalty on leaf weights (soft-thresholds the leaf gradient sum). |
 | `lambda_l2` | `reg_lambda` | `0.0` | L2 penalty added to the denominator of leaf weights and split gains. |
-| `path_smooth` | — | `0.0` | Hierarchical shrinkage smoothing each child leaf output toward its parent's smoothed output: `w_smooth = (n * w + path_smooth * w_p) / (n + path_smooth)`. Requires `min_data_in_leaf >= 2`. |
+| `path_smooth` | — | `0.0` | Hierarchical shrinkage smoothing each child leaf output toward its parent's smoothed output: `w_smooth = (n * w + path_smooth * w_p) / (n + path_smooth)`. Automatically raises `min_data_in_leaf` to `2` if set smaller. |
 
 ---
 
@@ -47,7 +47,7 @@ Unlike pre-pruning, **XGBoost-style bottom-up post-pruning** lets the tree grow 
 - **How it differs from `min_gain_to_split`**:
   - `min_gain_to_split` prunes **top-down during growth** (cannot look past weak parent splits).
   - `post_prune_gamma` prunes **bottom-up after growth** (preserves weak parent splits if they lead to strong grandchildren, while collapsing dead branches that never paid off).
-- **Scale note**: Falcata's split gain is `G = G_L^2 / (H_L + λ) + G_R^2 / (H_R + λ) - (G_L + G_R)^2 / (H_L + H_R + λ)` (twice XGBoost's `0.5 * G` convention), so a Falcata threshold `post_prune_gamma = g` corresponds to XGBoost's `gamma = g / 2`.
+- **Scale note**: `post_prune_gamma` is evaluated in Falcata's native `split_gain` units, matching XGBoost's `gamma` / `min_split_loss` **1:1**.
 
 ---
 
@@ -103,10 +103,13 @@ Enforce monotonic relationships between specific features and model predictions 
 params = {
     "objective": "regression",
     "monotone_constraints": [1, -1, 0, 0],
-    "monotone_constraints_method": "basic",  # or "intermediate" / "advanced"
-    "monotone_penalty": 0.0,                 # penalize early splits on constrained features
+    "monotone_constraints_method": "basic",  # CUDA supports "basic" only; CPU also supports "intermediate" / "advanced"
+    "monotone_penalty": 0.0,                 # CPU only (must be 0.0 on CUDA)
 }
 ```
+
+!!! note "CUDA constraint limits"
+    On `device_type="cuda"`, `monotone_constraints_method` must be `"basic"`, `monotone_penalty` must be `0.0`, and `cegb_penalty_feature_lazy` is unsupported (use `device_type="cpu"` if you need those options).
 
 ### Interaction Constraints
 

@@ -27,7 +27,7 @@ When `device=None`, Falcata decides on the host before initializing CUDA:
    - Always predicted on that array's GPU.
    - Returns a device array of the same library (PyTorch tensor for PyTorch input; CuPy array for CuPy or generic `__cuda_array_interface__` inputs).
 2. **Host 2-D NumPy array or eligible pandas DataFrame** on a model configured with `device_type="cuda"` (without `pred_early_stop` or `pred_contrib`):
-   - Evaluated by a host-side cost model weighing row count, average split depth, column count, PCIe H2D/D2H copy cost, CPU thread count, whether the CUDA predictor is already loaded, and whether this model is already packed on the GPU.
+   - Evaluated by a host-side cost model weighing row count, average split depth, column count, PCIe H2D/D2H copy cost, CPU thread count (respecting `num_threads` / `OMP_NUM_THREADS`), whether the CUDA predictor is already loaded, and whether this model is already packed on the GPU.
    - Routes to the GPU only when:
      - the GPU is predicted to finish faster by a clear margin, **and**
      - the call's input+output buffers fit within `256 MiB` and `10%` of free device VRAM.
@@ -144,9 +144,11 @@ checkpoint_preds = flc.predict_many(
 
 ### `predict_many` Rules & Behavior
 
-- **Inputs**: `data` can be a single 2-D array shared across all jobs, or a `list` of 2-D arrays (one per job). Inputs within a single call must be either all NumPy arrays (returns a `list` of NumPy arrays) or all GPU device arrays on the same GPU (returns a `list` of device arrays of that library).
-- **Dtypes**: All inputs in a call must be float32 or all float64 (other dtypes are converted to float32).
+- **Inputs**: `data` can be a single 2-D array shared across all jobs, or a `list` of 2-D arrays (one per job). Inputs within a single call must be either all NumPy arrays (returns a `list` of NumPy arrays) or all GPU device arrays on the same GPU (returns a `list` of device arrays of that library). pandas DataFrames are not accepted directly (convert with `.to_numpy()` first).
+- **Dtypes & dimensions**: All inputs in a call must be float32 or all float64 (other dtypes are converted to float32); row and feature counts must fit in signed 32-bit integers.
 - **Iteration slicing**: `start_iteration` and `num_iteration` can each be a single scalar/None or a per-job `list`.
+- **Supported modes**: Raw scores (`raw_score=True`) and transformed predictions (`raw_score=False`). `pred_leaf` and `pred_contrib` are not supported in `predict_many`.
+- **Summation order**: `deterministic` defaults to `False` (shared batched launches); `deterministic=True` evaluates jobs sequentially in strict tree order.
 - **Shared kwargs**: Extra prediction options such as `predict_disable_shape_check` and `gpu_device_id` apply to all jobs.
 - **Requirement**: Requires a CUDA build and an NVIDIA GPU (raises an error otherwise).
 

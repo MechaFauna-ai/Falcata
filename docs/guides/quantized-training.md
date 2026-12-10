@@ -25,7 +25,7 @@ Control gradient and hessian quantization with `quant_mode` (CUDA only; CPU trai
 | Parameter | Alias | Default | Notes |
 | --- | --- | --- | --- |
 | `quant_mode` | — | `"auto"` | `"auto"`, `"none"`, `"stochastic"`, or `"fixedpoint"`. |
-| `num_grad_quant_bins` | `quant_bins` | `0` (auto) | Number of quantization bins (`[2, 32767]`, the `int16` range of per-row quantized hessians). `0` selects `4` for `stochastic` and `64` for `fixedpoint`; `stochastic` automatically promotes to `16` (`64` for constant-hessian objectives) on large datasets with small leaves (`>= 100k` rows and `< 4096` expected rows per leaf, excluding multiclass and `>= 50:1`-imbalanced binary). Training rejects bin counts whose histogram sums could overflow at your row count. |
+| `num_grad_quant_bins` | `quant_bins` | `0` (auto) | Number of quantization bins (`[2, 32767]`, the `int16` range of per-row quantized hessians; clamped to `<= 256` for objectives with non-constant hessians). `0` selects `4` for `stochastic` and `64` for `fixedpoint`; `stochastic` automatically promotes to `16` (`64` for constant-hessian objectives) on large datasets with small leaves (`>= 100k` rows and `< 4096` expected rows per leaf, excluding multiclass and `>= 50:1`-imbalanced binary). Training rejects bin counts whose histogram sums could overflow at your row count. |
 | `use_quantized_grad` | — | `false` | Legacy LightGBM toggle. When `quant_mode="auto"`, setting `use_quantized_grad=True` selects `quant_mode="stochastic"`. |
 | `stochastic_rounding` | — | `true` | Applies when `use_quantized_grad=True` / `quant_mode="stochastic"`. Uses deterministic Philox per-row noise so runs are repeatable. |
 | `quant_train_renew_leaf` | — | `false` | Recomputes final leaf values of each tree using the original unquantized gradients and hessians. Especially helpful for **ranking objectives** (`lambdarank`, `rank_xendcg`) and high-skew losses. |
@@ -71,7 +71,7 @@ Two built-in mechanisms distinguish `quant_mode="fixedpoint"` from naive uniform
 
 1. **Gap-gated outlier-robust gradient scale (`robust_scale`, default `on`)**:
    - On heavily skewed objectives or extreme class imbalance, a handful of outlier gradients can blow up `max(|g|)` and starve the remaining 99.9% of rows of quantization resolution.
-   - `robust_scale` runs an asynchronous magnitude histogram and bucket scan (`robust_scale_async`) and clips the quantization scale when a clear outlier gap is detected, preserving dynamic range for the bulk of the data.
+   - `robust_scale` runs an asynchronous magnitude histogram and bucket scan (`robust_scale_async`) and clips the quantization scale when a clear outlier gap is detected, preserving dynamic range for the bulk of the data (active for non-multiclass objectives with `quant_bins <= 256`).
 2. **Error-feedback accumulation (`quant_ef`, default `on`)**:
    - Each row carries its quantization rounding residual forward into the next boosting iteration, so round-to-nearest bias telescopes away across trees instead of accumulating systematically.
    - Completely deterministic.
@@ -87,8 +87,9 @@ Reproducibility in Falcata depends on `device_type`, `quant_mode`, and `determin
 
 ### 1. Quantized CUDA Training (`stochastic` / `fixedpoint`)
 
-- **Always run-to-run deterministic** regardless of whether `deterministic=True` or `False`.
-- **Bit-identical across different NVIDIA GPU models and host CPUs** (for the same Falcata version, dataset, seed, and single-GPU config), because all histogram sums are order-invariant integers and random draws (bagging, stochastic rounding, keyed `feature_fraction_bynode`) use deterministic counter-based RNGs.
+- **Single-GPU quantized training is run-to-run deterministic and cross-GPU bit-identical** (for the same Falcata version, dataset, seed, and single-GPU config), because all histogram sums are order-invariant integers and random draws (bagging, stochastic rounding, keyed `feature_fraction_bynode`) use deterministic counter-based RNGs — with two exceptions:
+  - **`lambdarank` with `deterministic=False`**: its default CUDA gradient kernel uses floating-point `atomicAdd_block`; set `deterministic=True` to select its ordered gradient kernel.
+  - **Multi-GPU (`num_gpu > 1`)**: never guaranteed deterministic (NCCL reduction order).
 
 ### 2. Non-Quantized CUDA Training (`quant_mode="none"`)
 
@@ -116,9 +117,9 @@ params = {
 Even with `deterministic=True`, the following modes are **not** guaranteed run-to-run bit-identical on CUDA:
 
 - **Multi-GPU training (`num_gpu > 1`)**: NCCL histogram all-reduce order can differ across runs and from single-GPU models.
-- **Ranking objectives (`lambdarank`, `rank_xendcg`)** without quantization: gradient computation uses floating-point atomics.
+- **Ranking objectives**: `rank_xendcg` (and `lambdarank` when `deterministic=False`) use floating-point atomics in gradient computation (`lambdarank` switches to an ordered gradient kernel when `deterministic=True`, though `config.h` documents ranking objectives conservatively as an exception).
 - **Multi-target vector-leaf trees (`tree_mode="vector_leaf"`)** without quantization.
-- **Linear trees (`linear_tree=True`)**: standard FP64 Gram reduction is non-deterministic unless the leaf qualifies for Ozaki II INT8 Tensor Core Gram matrices (`FALCATA_LINEAR_GRAM_OZAKI2=auto`, which uses exact integer sums).
+- **Linear trees (`linear_tree=True`)**: `nonquant_deterministic` does not cover `linear_tree=True` histogram accumulation on CUDA (the FP64 linear-tree Gram reduction itself is already a fixed-order deterministic reduction; Ozaki II Tensor Cores are selected purely for speed).
 
 ### 4. CPU Determinism
 

@@ -2,30 +2,35 @@
 
 Falcata supports three scaling tiers beyond a single GPU:
 
-1. **Single-node multi-GPU via NCCL** (`num_gpu > 1`)
-2. **Multi-machine distributed learning** (`tree_learner="feature"|"data"|"voting"`, sockets or MPI)
-3. **Dask distributed estimators** (`DaskFalcataRegressor`, `DaskFalcataClassifier`, `DaskFalcataRanker`)
+1. **Single-node multi-GPU via NCCL** (`device_type="cuda"`, `num_gpu > 1`, `boosting="gbdt"`)
+2. **Multi-machine distributed learning on CPU** (`device_type="cpu"`, `tree_learner="data"|"voting"` via sockets or MPI)
+3. **Dask distributed estimators on CPU** (`DaskFalcataRegressor`, `DaskFalcataClassifier`, `DaskFalcataRanker` with `device_type="cpu"`)
 
 ---
 
 ## Single-Node Multi-GPU Training (`num_gpu > 1`)
 
-When a dataset exceeds the VRAM of a single GPU, partition it across multiple GPUs on the same host with `num_gpu` and `gpu_device_id`:
+When a dataset exceeds the VRAM of a single GPU, partition it across multiple GPUs on the same host with `num_gpu` (and optionally `gpu_device_id` or `gpu_device_id_list`):
 
 ```python
 import falcata as flc
 
 params = {
     "device_type": "cuda",
-    "num_gpu": 4,          # number of GPUs on this node
-    "gpu_device_id": 0,    # master GPU ID (-1 = default device)
+    "num_gpu": 4,                # number of GPUs on this node
+    "gpu_device_id": 0,          # master GPU ID (-1 = default device)
+    # "gpu_device_id_list": "0,1,2,3",  # optional explicit GPU IDs
+    # "tree_learner": "serial",  # default: row-split across GPUs; "feature" = single-node feature-split
     "objective": "binary",
     "num_leaves": 127,
-    "max_depth": 7,        # required when quantized gradients are active (2^7 <= 127 + 1)
+    "max_depth": 7,              # required when quantized gradients are active (2^7 <= 127 + 1)
     "quant_mode": "fixedpoint",
 }
 booster = flc.train(params, dtrain, num_boost_round=500)
 ```
+
+- **Row-split vs feature-split on a single node**: `tree_learner="serial"` (default) partitions rows across GPUs; `tree_learner="feature"` with `num_gpu > 1` selects Falcata's in-process single-node **feature-parallel** multi-GPU strategy (full rows on each GPU, feature stripes across GPUs, small per-level winner merge).
+- **Boosting types**: Multi-GPU NCCL training applies to `boosting="gbdt"` only (`rf` and `dart` silently train on a single GPU).
 
 ### Installing the NCCL Runtime
 
@@ -44,33 +49,34 @@ If `libnccl.so.2` is not found at runtime, Falcata logs a warning and **continue
 ### Important Constraints & Performance Characteristics
 
 !!! warning "Multi-GPU is for capacity, not small-data speed"
-    - **Host-staged NCCL transport**: By default, the multi-GPU trainer sets `NCCL_P2P_DISABLE=1` (unless already explicitly set in your environment) and exchanges histograms over host-staged transport. Multi-GPU is designed for **datasets that do not fit on one GPU** — on small/medium data that fits on a single card, `num_gpu > 1` is typically several times slower than `num_gpu=1`.
+    - **Host-staged NCCL transport**: By default, the multi-GPU trainer sets `NCCL_P2P_DISABLE=1` (unless already explicitly set in your environment) and exchanges histograms over host-staged transport, because NCCL peer-to-peer transport currently deadlocks the multi-GPU trainer on P2P-capable topologies (do not set `NCCL_P2P_DISABLE=0` unless debugging). Multi-GPU is designed for **datasets that do not fit on one GPU** — on small/medium data that fits on a single card, `num_gpu > 1` is typically several times slower than `num_gpu=1`.
     - **Quantized training requires depth-limited trees**: When `num_gpu > 1` and gradient quantization is active (`quant_mode` other than `"none"`, including via `use_quantized_grad=True` or `deterministic=True`), you **must** specify a depth-limited configuration:
       - a positive `max_depth` with `2^max_depth <= num_leaves + 1` (e.g., `num_leaves=127, max_depth=7`), or `num_leaves=2`,
       - no forced splits, and no CEGB.
       - Otherwise training fails fast with `"multi-GPU + quantized gradients requires the hybrid level flow"`.
     - **Determinism**: Models trained with `num_gpu > 1` differ from single-GPU models (due to cross-rank histogram reduction order) and are **not guaranteed run-to-run deterministic** even when `deterministic=True`.
-    - **Sparse-to-dense threshold**: With `dense_rowdata=on`, multi-GPU decides once across all ranks based on the largest rank's row count and the smallest GPU's VRAM.
+    - **Sparse-to-dense threshold**: With `cuda_plan` key `dense_rowdata:on` (default), multi-GPU decides once across all ranks based on the largest rank's row count and the smallest GPU's VRAM.
 
 ---
 
 ## Distributed Learning
 
-For multi-machine training (CPU or multi-node GPU), set `tree_learner` along with network topology parameters:
+Multi-machine distributed training (sockets, MPI, and Dask) is **CPU-only**: the CUDA learner supports single-machine training only (`tree_learner="serial"`, or `tree_learner="feature"` with `num_gpu > 1`) and aborts with a fatal error if given multi-machine learners such as `data` or `voting`. Always pass **`device_type="cpu"`** on CUDA builds so Falcata does not auto-select CUDA.
 
-| `tree_learner` | Aliases | How It Scales | Best When |
+| `tree_learner` | Aliases | Scope & Support | Best When |
 | --- | --- | --- | --- |
-| `"serial"` *(default)* | — | Single machine (supports `num_gpu >= 1`). | Data fits on one node. |
-| `"data"` | `data_parallel` | Partitions rows across machines; all-reduces histograms per level using Reduce-Scatter. | Many rows, moderate number of features. |
-| `"feature"` | `feature_parallel` | Partitions features across machines; each worker finds local best splits and broadcasts winning row partitions. | Very wide feature matrices, moderate row count. |
-| `"voting"` | `voting_parallel` | Two-stage top-`k` (`top_k`, default `20`) voting across data-parallel workers to reduce communication cost on both many rows and many features. | Large row count **and** large feature count. |
+| `"serial"` *(default)* | — | Single machine (CPU or CUDA with `num_gpu >= 1`). | Data fits on one node. |
+| `"data"` | `data_parallel` | Multi-machine **CPU only** (Python, C API, Dask, CLI). Partitions rows across machines; all-reduces histograms per level using Reduce-Scatter. | Many rows, moderate number of features. |
+| `"voting"` | `voting_parallel` | Multi-machine **CPU only** (Python, C API, Dask, CLI). Two-stage top-`k` (`top_k`, default `20`) voting across data-parallel workers. | Large row count **and** large feature count. |
+| `"feature"` | `feature_parallel` | **Two distinct modes**: (1) Single-node **CUDA** with `num_gpu > 1` (in-process feature-split multi-GPU); (2) Multi-machine **CPU CLI only** (rejected in the Python / C API with `"Do not support feature parallel in c api"`). | Very wide feature matrices, moderate row count. |
 
 ### Network Configuration Parameters
 
-When using socket-based distributed training (no MPI build required):
+When using socket-based distributed CPU training (no MPI build required):
 
 ```python
 params = {
+    "device_type": "cpu",
     "tree_learner": "data",
     "num_machines": 4,
     "local_listen_port": 12400,
@@ -88,11 +94,11 @@ booster.set_network(
     listen_time_out=120,
     num_machines=2,
 )
-# ... train ...
+# ... train with device_type="cpu" ...
 booster.free_network()
 ```
 
-For MPI clusters, build Falcata with `-DUSE_MPI=ON` and launch via `mpirun`. Each machine in a distributed job can also use a different `num_gpu` count.
+For MPI clusters, build Falcata with `-DUSE_MPI=ON` and launch CPU workers via `mpirun`.
 
 ---
 
@@ -104,7 +110,7 @@ Install the Dask extra:
 pip install "falcata[dask]"
 ```
 
-Falcata provides scikit-learn-compatible Dask estimators (and `DaskLGBM*` aliases) that orchestrate distributed training over `dask.array` and `dask.dataframe` collections across a `dask.distributed.Client`:
+Falcata provides scikit-learn-compatible Dask estimators (and `DaskLGBM*` aliases) that orchestrate multi-worker **CPU** distributed training over `dask.array` and `dask.dataframe` collections across a `dask.distributed.Client`:
 
 - `falcata.DaskFalcataRegressor` (alias `DaskLGBMRegressor`)
 - `falcata.DaskFalcataClassifier` (alias `DaskLGBMClassifier`)
@@ -125,6 +131,7 @@ y = (X[:, 0] + 0.5 * X[:, 1]).astype("float32")
 
 model = flc.DaskFalcataRegressor(
     client=client,
+    device_type="cpu",    # required on CUDA builds: multi-worker Dask training is CPU-only
     n_estimators=200,
     num_leaves=63,
     max_depth=6,

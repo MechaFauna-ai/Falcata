@@ -215,38 +215,18 @@ def gen_parameter_description(
         heading_sign = lvl_mapper[section_lvl]
         params_to_write.append(f"{section_name}\n{heading_sign * len(section_name)}")
         for param_desc in section_params:
-            name = param_desc["name"][0]
-            default_raw = param_desc["default"][0]
-            default = default_raw.strip('"') if len(default_raw.strip('"')) > 0 else default_raw
-            param_type = param_desc.get("type", param_desc["inner_type"])[0].replace("std::", "")
-            containers = ""
-            while param_type.startswith("vector<") and param_type.endswith(">"):
-                containers += "multi-"
-                param_type = param_type[len("vector<") : -1]
-            param_type = containers + param_type
-            options = param_desc.get("options", [])
-            if len(options) > 0:
-                opts = "``, ``".join([x.strip() for x in options[0].split(",")])
+            name, default, param_type, options, aliases, checks = _format_param_meta(param_desc)
+            if options:
+                opts = "``, ``".join([x.strip() for x in options.split(",")])
                 options_str = f", options: ``{opts}``"
             else:
                 options_str = ""
-            aliases = param_desc.get("alias", [])
-            if len(aliases) > 0:
-                aliases_joined = "``, ``".join([x.strip() for x in aliases[0].split(",")])
+            if aliases:
+                aliases_joined = "``, ``".join([x.strip() for x in aliases.split(",")])
                 aliases_str = f", aliases: ``{aliases_joined}``"
             else:
                 aliases_str = ""
-            checks = sorted(param_desc.get("check", []))
-            checks_len = len(checks)
-            if checks_len > 1:
-                number1, sign1 = parse_check(checks[0])
-                number2, sign2 = parse_check(checks[1], reverse=True)
-                checks_str = f", constraints: ``{number2} {sign2} {name} {sign1} {number1}``"
-            elif checks_len == 1:
-                number, sign = parse_check(checks[0])
-                checks_str = f", constraints: ``{name} {sign} {number}``"
-            else:
-                checks_str = ""
+            checks_str = f", constraints: ``{checks}``" if checks else ""
             main_desc = f'-  ``{name}`` :raw-html:`<a id="{name}" title="Permalink to this parameter" href="#{name}">&#x1F517;&#xFE0E;</a>`, default = ``{default}``, type = {param_type}{options_str}{aliases_str}{checks_str}'
             params_to_write.append(main_desc)
             params_to_write.extend([f"{' ' * 3 * int(desc[0][-1])}-  {desc[1]}" for desc in param_desc["desc"]])
@@ -287,7 +267,10 @@ def _rst_inline_to_markdown(text: str) -> str:
     def _replace_link(match: re.Match[str]) -> str:
         label = match.group(1).strip()
         target = match.group(2).strip()
-        target = _RST_LINK_REWRITES.get(target, target)
+        if target in _RST_LINK_REWRITES:
+            target = _RST_LINK_REWRITES[target]
+        elif re.match(r"^\./[^#]+\.rst(#.*)?$", target):
+            raise ValueError(f"Unmapped relative .rst link in config.h: {target}")
         return f"[{label}]({target})"
 
     converted = _RST_LINK_RE.sub(_replace_link, text)
@@ -356,7 +339,7 @@ def gen_parameter_markdown(
             header = f"#### {name}\n\n{', '.join(parts)}"
             lines = [header, ""]
             for level, raw_desc in param_desc["desc"]:
-                indent = "  " * (int(level[-1]) - 1)
+                indent = "    " * (int(level[-1]) - 1)
                 lines.append(f"{indent}- {_rst_inline_to_markdown(raw_desc)}")
             blocks.append("\n".join(lines))
 
@@ -523,5 +506,4 @@ if __name__ == "__main__":
     params_md = current_dir.parent / "docs" / "reference" / "parameters.md"
     sections, descriptions = gen_parameter_code(config_hpp, config_out_cpp)
     gen_parameter_description(sections, descriptions, params_rst)
-    if params_md.exists():
-        gen_parameter_markdown(sections, descriptions, params_md)
+    gen_parameter_markdown(sections, descriptions, params_md)

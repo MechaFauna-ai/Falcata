@@ -11,8 +11,9 @@ Falcata maintains seamless interoperability with stock LightGBM while adding a c
 | **File size** | ~**10× smaller** than text (even smaller with `f32_leaves=True`). | Human-readable plain text. |
 | **Load / save speed** | Fast binary serialization with optional zlib compression (level 0–9, default 6; level `0` keeps sections raw and mmap-able). | Standard LightGBM text parser (optimized in Falcata 1.3.0). |
 | **Predictions** | **Bit-identical** to text by default (`f32_leaves=False`). | Reference format. |
-| **Readers** | Falcata only. | Falcata, stock `lightgbm`, Treelite, NVIDIA FIL, `m2cgen`, etc. |
+| **Readers** | Falcata only. | Falcata, stock `lightgbm`, Treelite, NVIDIA FIL, `m2cgen`, etc. (for standard scalar GBDT models). |
 | **Vector-leaf models** | Supported natively. | Supported by Falcata via `leaf_value_dim=T` extension (not readable by stock LightGBM). |
+| **Linear trees (`linear_tree=True`)** | **Not supported** (saving fails). | Supported natively (text only). |
 
 ### Saving & Loading in Python
 
@@ -63,7 +64,7 @@ python -m falcata convert model.falb model.txt
 
 ## 2. Python `pickle` Payload Format
 
-When pickling a `Booster` or scikit-learn estimator (`pickle.dumps(model)`), Falcata writes the compact **`falb`** payload by default (~10× smaller pickles, bit-identical predictions). Unpickling **always accepts both** `falb` and `text` payloads.
+When pickling a `Booster` or scikit-learn estimator (`pickle.dumps(model)`), Falcata writes the compact **`falb`** payload by default (~10× smaller pickles, bit-identical predictions), automatically falling back to text for linear-tree models (which `.falb` does not support). Unpickling **always accepts both** `falb` and `text` payloads.
 
 ```python
 import falcata as flc
@@ -119,7 +120,7 @@ preds = booster.predict(X_test, device="cuda")
 
 Falcata preserves intentional compatibility layers so LightGBM pipelines can adopt Falcata with minimal changes:
 
-1. **Scalar text models (`version=v4`)**: Byte-for-byte compatible in both directions with stock LightGBM. Scalar models trained on Falcata GPU can be served directly by stock `lightgbm` on CPU (and vice versa).
+1. **Scalar text models (`version=v4`)**: Format-compatible in both directions with stock LightGBM for standard scalar GBDT models — scalar GBDT models trained on Falcata GPU can be served directly by stock `lightgbm` on CPU with identical predictions (and vice versa). *(Falcata writes its own parameter lines in the trailing metadata section, which stock LightGBM ignores; **vector-leaf** models and 1.3.0+ **multiclass Random Forests** using `class_share` are Falcata extensions and must be served by Falcata, not stock LightGBM.)*
 2. **Binary `.dataset` caches**: Preserves the LightGBM binary dataset header tokens so existing `.dataset` caches load without rebuilding.
 3. **Python API & sklearn aliases**: Exports `LGBMModel`, `LGBMRegressor`, `LGBMClassifier`, `LGBMRanker`, `DaskLGBMRegressor`, `DaskLGBMClassifier`, and `DaskLGBMRanker` alongside the `Falcata*` names.
 4. **Parameter names & legacy spellings**:

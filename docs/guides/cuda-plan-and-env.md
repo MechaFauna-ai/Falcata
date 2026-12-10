@@ -249,11 +249,14 @@ Old plan strings containing keys removed in 1.2 or 2026-10-15 still parse withou
 | --- | --- | --- |
 | `FALCATA_PICKLE_FORMAT` | `falb` *(default)* \| `text` | Initial payload format used by Python `pickle` for `Booster` objects (overridable at runtime via `falcata.set_pickle_format()`). |
 | `FALCATA_LINEAR_GRAM_OZAKI2` | `auto` *(default)* \| `0`/`off`/`false` \| `force`/`all` | Controls Ozaki Scheme II INT8 Tensor Core Gram matrix computation for CUDA linear trees on `sm_80`+ GPUs. |
-| `NCCL_P2P_DISABLE` | unset *(auto-set to `1` by multi-GPU trainer)* | Standard NCCL variable. Falcata sets `NCCL_P2P_DISABLE=1` for host-staged transport if unset; set explicitly (e.g., `NCCL_P2P_DISABLE=0`) to override. |
+| `NCCL_P2P_DISABLE` | unset *(auto-set to `1` by multi-GPU trainer)* | Standard NCCL variable. Falcata sets `NCCL_P2P_DISABLE=1` for host-staged transport if unset; **do not set `NCCL_P2P_DISABLE=0` in production** as NCCL P2P currently deadlocks the multi-GPU trainer on P2P-capable topologies (`cuda_nccl_topology.hpp`). |
+| `OMP_NUM_THREADS` | system default | Controls OpenMP CPU thread count and feeds the CPU thread estimate used by `Booster.predict(device=None)` auto-routing. |
 | `FALCATA_WHEEL_ARCHS` | semicolon list (e.g. `80;89;90;120`) | Overrides target CUDA architectures in `tools/build-release-wheel.sh`. |
 | `CUDAARCHS` | semicolon list (e.g. `89`) | Target GPU architecture(s) when building via `build-python.sh`. |
 
 ### Developer Verification & Diagnostic Variables
+
+`FALCATA_VERIFY` and `FALCATA_DEBUG` are read **once per process** on first access (export them before starting Python/training; mutating `os.environ` mid-process after initialization has no effect).
 
 | Variable | Values | Purpose |
 | --- | --- | --- |

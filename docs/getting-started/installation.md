@@ -58,7 +58,7 @@ On platforms without a prebuilt wheel (or with `pip install --no-binary falcata 
 
 ### Prerequisites
 
-- **CUDA Toolkit** ≥ 11.0 (for CUDA builds; CUDA 12.x for Pascal/Volta, CUDA 13.x for Blackwell `sm_120`)
+- **CUDA Toolkit** ≥ 11.0 (for CUDA builds; CUDA 12.x for Pascal/Volta, CUDA ≥ 12.8 for Blackwell `sm_120`)
 - **CMake** ≥ 3.28
 - **C++17 compiler** (GCC, Clang, or MSVC; on macOS, macOS 26+ is required for `std::to_chars`/`std::from_chars` floating-point support)
 - **Python** ≥ 3.10
@@ -100,10 +100,10 @@ pip install falcata \
 ### Python Package
 
 ```bash
-git clone --recursive https://github.com/MechaFauna-ai/Falcata.git
+git clone https://github.com/MechaFauna-ai/Falcata.git
 cd Falcata
 
-# Build and install editable/wheel using the helper script
+# Build and install the Python package using the helper script
 CUDAARCHS=89 sh build-python.sh install
 ```
 
@@ -127,7 +127,7 @@ This produces the shared library (`lib_falcata.so` / `lib_falcata.dylib` / `lib_
 | `USE_CUDA` | `OFF` (CMake) / `ON` (Python `pyproject.toml`) | Enable CUDA-accelerated training and prediction. |
 | `USE_OPENMP` | `ON` | Enable OpenMP CPU multithreading. |
 | `USE_MPI` | `OFF` | Enable MPI-based distributed training. |
-| `USE_NCCL` | `OFF` | Compile-time NCCL flag (Python CUDA builds dynamically load `libnccl.so.2` at runtime without needing this). |
+| `USE_NCCL` | `ON` (Linux) / `OFF` (Windows) | Enable multi-GPU CUDA support (`num_gpu > 1`, dynamically loads `libnccl.so.2` at runtime when `USE_CUDA=ON`). Setting `OFF` builds single-GPU only. |
 | `USE_SWIG` | `OFF` | Generate Java SWIG bindings. |
 | `BUILD_CLI` | `ON` | Build the `falcata` command-line executable in addition to `lib_falcata`. |
 | `BUILD_STATIC_LIB` | `OFF` | Build a static library instead of a shared library. |
@@ -137,12 +137,13 @@ This produces the shared library (`lib_falcata.so` / `lib_falcata.dylib` / `lib_
 | `USE_SANITIZER` | `OFF` | Enable AddressSanitizer/UBSan flags. |
 | `USE_WERROR` | `ON` | Treat compiler warnings as errors. |
 | `USE_TIMETAG` | `OFF` | Output internal phase timing tags. |
-| `USE_CCACHE` | `OFF` | Compile through `ccache` (≥ 4.8). |
+| `USE_CCACHE` | `ON` (non-MSVC) / `OFF` (MSVC) | Compile through `ccache` (≥ 4.8) when found. |
 | `USE_PCH` / `USE_PCH_LIB` | Auto / `OFF` | Precompiled headers for C++ tests / library objects. |
 | `FALCATA_CUDA_LINEINFO` | `ON` | Embed CUDA `-lineinfo` for Nsight profiling. |
 | `FALCATA_USE_FAST_LINKER` | Auto | Use `mold` or `lld` on Linux when available. |
 | `FALCATA_SPLIT_DWARF` | `OFF` | Emit `-gsplit-dwarf` for faster Debug links on Linux. |
-| `FALCATA_PREDICT_DEBUG_KERNELS` | `OFF` | Compile extra non-default `predict_ilp` debug kernel instantiations. |
+
+*(Developers benchmarking extra non-default `predict_ilp` CUDA predictor kernels can pass the preprocessor macro `-DFALCATA_PREDICT_DEBUG_KERNELS` via compiler flags.)*
 
 For building release wheels across an explicit architecture list, `tools/build-release-wheel.sh` respects the `FALCATA_WHEEL_ARCHS` environment variable.
 
