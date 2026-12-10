@@ -510,6 +510,11 @@ void GBDT::SetRowMult(const uint8_t* row_mult, data_size_t num_data) {
   multiclass_trainer_.reset();
   #endif  // USE_CUDA
   data_sample_strategy_->SetRowMult(row_mult, num_data);
+  if (objective_function_ != nullptr) {
+    // Changing or clearing row_mult after in-place multiplicity scaling must invalidate any
+    // cached constant-hessian buffer so the next Boosting() restores unit hessians.
+    objective_function_->InvalidateConstHessCache();
+  }
   if (objective_function_ != nullptr && objective_function_->SkipEmptyClass()) {
     CHECK_EQ(num_tree_per_iteration_, num_class_);
     const uint8_t* eff_mult = data_sample_strategy_->host_row_mult();
@@ -827,12 +832,19 @@ bool GBDT::TrainOneIter(const score_t* gradients, const score_t* hessians) {
   (void)custom_objective;
 #endif  // USE_CUDA
 
+  // Distributed learners exchange histograms inside Train: every machine must make the same
+  // grow-or-skip decision, so synchronize the bag count across all workers unconditionally
+  // (even if only a subset of workers have row_mult set).
+  const int64_t global_bag_data_cnt =
+      Network::num_machines() > 1
+          ? Network::GlobalSyncUpBySum(static_cast<int64_t>(bag_data_cnt))
+          : static_cast<int64_t>(bag_data_cnt);
   bool should_continue = false;
   for (int cur_tree_id = 0; cur_tree_id < num_tree_per_iteration_; ++cur_tree_id) {
     const size_t offset = static_cast<size_t>(cur_tree_id) * num_data_;
     std::unique_ptr<Tree> new_tree;
     if (class_need_train_[cur_tree_id] && train_data_->num_features() > 0 &&
-        (!data_sample_strategy_->HasRowMult() || bag_data_cnt > 0)) {
+        global_bag_data_cnt > 0) {
       auto grad = gradients + offset;
       auto hess = hessians + offset;
       // need to copy gradients for bagging subset.
@@ -1499,6 +1511,9 @@ void GBDT::ResetTrainingData(const Dataset* train_data, const ObjectiveFunction*
   data_sample_strategy_->UpdateObjectiveFunction(objective_function);
   if (train_data != train_data_) {
     data_sample_strategy_->ClearRowMult();
+    if (objective_function_ != nullptr) {
+      objective_function_->InvalidateConstHessCache();
+    }
   }
   if (objective_function_ != nullptr && objective_function_->SkipEmptyClass()) {
     CHECK_EQ(num_tree_per_iteration_, num_class_);
