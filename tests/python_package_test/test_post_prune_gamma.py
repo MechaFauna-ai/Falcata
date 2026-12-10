@@ -462,6 +462,22 @@ def test_reset_parameter_and_validation_errors():
     dtr = flc.Dataset(X, label=y, free_raw_data=False)
     with pytest.raises(flc.basic.FalcataError, match="post_prune_gamma"):
         flc.train({"objective": "regression", "post_prune_gamma": -1.0, "verbose": -1}, dtr, num_boost_round=1)
+    # CUDA rejects intermediate/advanced on its own, so check the post-pruning guard on CPU
+    dtr_cpu = flc.Dataset(X, label=y, params={"device_type": "cpu"}, free_raw_data=False)
+    for method in ("intermediate", "advanced"):
+        with pytest.raises(flc.basic.FalcataError, match="post_prune_gamma"):
+            flc.train(
+                {
+                    "objective": "regression",
+                    "post_prune_gamma": 1.0,
+                    "monotone_constraints": [1] + [0] * 7,
+                    "monotone_constraints_method": method,
+                    "device_type": "cpu",
+                    "verbose": -1,
+                },
+                dtr_cpu,
+                num_boost_round=1,
+            )
 
     bst = flc.train(
         {"objective": "regression", "max_depth": 5, "num_leaves": 31, "post_prune_gamma": 0.0, "verbose": -1},

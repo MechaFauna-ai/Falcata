@@ -472,6 +472,7 @@ struct Config {
   // check = >=0.0
   // desc = minimum split gain required to keep an internal node during bottom-up post-pruning (in Falcata's native ``split_gain`` units, matching XGBoost's ``gamma`` / ``min_split_loss`` 1:1)
   // desc = ``0.0`` disables post-pruning with zero overhead
+  // desc = with ``monotone_constraints``, only ``monotone_constraints_method = basic`` is supported
   double post_prune_gamma = 0.0;
 
   // alias = rate_drop

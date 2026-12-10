@@ -3178,6 +3178,7 @@ __global__ void AddPredictionToScoreMappedKernel(
   double* __restrict__ cuda_scores,
   const int* __restrict__ cuda_data_index_to_leaf_index,
   const data_size_t num_data) {
+  PdlWaitForProducer();  // cuda_plan key pdl_level_chain: the kernel before it on the stream is complete and visible
   extern __shared__ double s_leaf_val[];
   if constexpr (USE_SMEM) {
     for (int l = static_cast<int>(threadIdx.x); l < orig_num_leaves; l += static_cast<int>(blockDim.x)) {

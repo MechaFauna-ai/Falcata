@@ -525,6 +525,8 @@ Learning Control Parameters
 
    -  ``0.0`` disables post-pruning with zero overhead
 
+   -  with ``monotone_constraints``, only ``monotone_constraints_method = basic`` is supported
+
 -  ``drop_rate`` :raw-html:`<a id="drop_rate" title="Permalink to this parameter" href="#drop_rate">&#x1F517;&#xFE0E;</a>`, default = ``0.1``, type = double, aliases: ``rate_drop``, constraints: ``0.0 <= drop_rate <= 1.0``
 
    -  used only in ``dart``
