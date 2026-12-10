@@ -1521,7 +1521,7 @@ def _try_batched_cuda_cv(
                 break
         if dev_raw is not None:
             dev = str(dev_raw).lower()
-            if dev not in ("cuda", "gpu"):
+            if dev != "cuda":
                 _reject(f"device_type={dev!r} is not CUDA")
         elif batched == "auto":
             raise _BatchedCVIneligible(
@@ -1642,15 +1642,22 @@ def _try_batched_cuda_cv(
             else:
                 _reject(f"metric={m0!r} is not supported for objective={obj!r}")
 
-        # Validate callbacks: only optional early_stopping (with min_delta == 0) is supported in batched path.
+        # Validate callbacks: only optional early_stopping (with min_delta == 0 and min_iterations == 0)
+        # is supported in batched path.
         if float(params.get("early_stopping_min_delta", 0.0) or 0.0) != 0.0:
             _reject("non-zero early_stopping_min_delta is not supported")
         es_rounds = int(params.get("early_stopping_round", 0) or 0)
         if callbacks:
             for cb in callbacks:
                 if isinstance(cb, callback._EarlyStoppingCallback):
+                    if not callback._should_enable_early_stopping(cb.stopping_rounds):
+                        continue
                     if cb.min_delta != 0.0:
                         _reject("non-zero early_stopping min_delta is not supported")
+                    if cb.min_iterations != 0:
+                        _reject("non-zero early_stopping min_iterations is not supported")
+                    if es_rounds > 0 and es_rounds != int(cb.stopping_rounds):
+                        _reject("conflicting early_stopping_round values are not supported")
                     es_rounds = int(cb.stopping_rounds)
                 else:
                     _reject(f"callback {type(cb).__name__} is not supported in batched CUDA CV")
@@ -1717,6 +1724,8 @@ def _try_batched_cuda_cv(
         else:
             if nfold < 2 or nfold > 255:
                 _reject(f"nfold={nfold} outside [2, 255]")
+            if nfold > num_data:
+                _reject(f"nfold={nfold} exceeds num_data={num_data}")
             if stratified:
                 from .compat import SKLEARN_INSTALLED, _FalcataStratifiedKFold  # noqa: PLC0415
 

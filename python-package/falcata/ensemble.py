@@ -6,6 +6,7 @@ from __future__ import annotations
 import ctypes
 import functools
 import math
+from copy import deepcopy
 from dataclasses import dataclass
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple, Union
 
@@ -312,12 +313,24 @@ def _run_ensemble_train_cuda(
         )
     )
 
+    pandas_categorical = getattr(train_set, "pandas_categorical", None)
     boosters: List[Booster] = []
-    for idx in range(k):
-        bst = Booster._from_handle(ctypes.c_void_p(out_handles[idx]))
-        if out_best_iters[idx] > 0:
-            bst.best_iteration = int(out_best_iters[idx])
-        boosters.append(bst)
+    next_unowned = 0
+    try:
+        for idx in range(k):
+            handle = ctypes.c_void_p(out_handles[idx])
+            next_unowned = idx + 1  # Booster._from_handle takes ownership and frees handle on error.
+            bst = Booster._from_handle(handle)
+            if pandas_categorical is not None:
+                bst.pandas_categorical = deepcopy(pandas_categorical)
+            if out_best_iters[idx] > 0:
+                bst.best_iteration = int(out_best_iters[idx])
+            boosters.append(bst)
+    except Exception:
+        for idx in range(next_unowned, k):
+            if out_handles[idx]:
+                _LIB.FLC_BoosterFree(ctypes.c_void_p(out_handles[idx]))
+        raise
 
     completed = int(out_completed.value)
     valid_metrics = valid_metrics_buf[:completed].copy() if valid_metrics_buf is not None else None
@@ -364,6 +377,15 @@ def merge_boosters(
     k = len(boosters)
     if k == 0:
         raise ValueError("boosters must be non-empty")
+    non_empty_cats = [b.pandas_categorical for b in boosters if b.pandas_categorical]
+    merged_pandas_categorical: Optional[List[List[Any]]] = None
+    if non_empty_cats:
+        first_cats = non_empty_cats[0]
+        if any(b.pandas_categorical != first_cats for b in boosters):
+            raise ValueError("Cannot merge boosters with incompatible pandas_categorical metadata")
+        merged_pandas_categorical = deepcopy(first_cats)
+    elif any(b.pandas_categorical is not None for b in boosters):
+        merged_pandas_categorical = []
     handles = (ctypes.c_void_p * k)(*[b._handle for b in boosters])
     if weights is None:
         w_vals = [1.0 / k] * k
@@ -397,7 +419,10 @@ def merge_boosters(
             ctypes.byref(out_handle),
         )
     )
-    return Booster._from_handle(out_handle)
+    merged = Booster._from_handle(out_handle)
+    if merged_pandas_categorical is not None:
+        merged.pandas_categorical = merged_pandas_categorical
+    return merged
 
 
 class Ensemble:
@@ -489,14 +514,19 @@ class Ensemble:
                 per_member[i].setdefault("feature_fraction_seed", base_seed)
         return per_member, classes
 
-    def _resolve_valid_metric_kind(self) -> int:
+    def _resolve_valid_metric_kind(self, require_supported: bool = False) -> int:
         metric_param = _get_param_by_aliases(self.params, "metric", None)
         kind: Optional[int] = None
         if metric_param is not None:
             m_list = [metric_param] if isinstance(metric_param, str) else list(metric_param)
-            if len(m_list) > 0:
+            if len(m_list) > 1:
+                if require_supported:
+                    raise ValueError(f"Ensemble fold validation supports at most one metric, got {m_list!r}")
+            elif len(m_list) == 1:
                 m0 = str(m_list[0]).lower()
-                if not self._is_binary and m0 in ("rmse", "l2_root", "root_mean_squared_error"):
+                if m0 == "":
+                    pass
+                elif not self._is_binary and m0 in ("rmse", "l2_root", "root_mean_squared_error"):
                     kind = _VALID_METRIC_RMSE
                 elif not self._is_binary and m0 in ("l2", "regression", "regression_l2", "mse", "mean_squared_error"):
                     kind = _VALID_METRIC_L2
@@ -504,6 +534,12 @@ class Ensemble:
                     kind = _VALID_METRIC_BINARY_FOCAL
                 elif self._is_binary and m0 in ("binary_logloss", "binary"):
                     kind = _VALID_METRIC_BINARY_LOGLOSS
+                elif require_supported:
+                    supported = "binary_logloss, binary_focal" if self._is_binary else "l2, rmse"
+                    raise ValueError(
+                        f"Ensemble fold validation does not support metric={m0!r} "
+                        f"(supported for this objective: {supported})"
+                    )
         if kind is None:
             if self._is_focal:
                 kind = _VALID_METRIC_BINARY_FOCAL
@@ -693,7 +729,7 @@ class Ensemble:
         if early_stopping_rounds > 0:
             es_mode_int = _ES_MEAN if early_stopping_mode == "mean" else _ES_PER_FOLD
 
-        valid_metric_kind = self._resolve_valid_metric_kind()
+        valid_metric_kind = self._resolve_valid_metric_kind(require_supported=fold_arr is not None)
 
         res = _run_ensemble_train_cuda(
             train_set=train_set,

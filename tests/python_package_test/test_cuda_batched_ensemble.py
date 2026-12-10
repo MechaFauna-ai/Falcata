@@ -913,3 +913,210 @@ def test_cv_multi_wave_lockstep_mean_early_stopping():
     assert len(res["valid l2-mean"]) == gbest
     assert res["oof_predictions"].shape == (1800,)
     assert np.all(np.isfinite(res["oof_predictions"]))
+
+
+def test_merge_boosters_preserves_pandas_categorical():
+    """merge_boosters preserves compatible pandas_categorical metadata and rejects mismatches."""
+    pd = pytest.importorskip("pandas")
+    rng = np.random.default_rng(141)
+    n = 300
+    cats = ["alpha", "beta", "gamma"]
+    cat_vals = rng.choice(cats, size=n)
+    x_num = rng.standard_normal(n).astype(np.float32)
+    effects = {"alpha": -2.0, "beta": 0.5, "gamma": 3.0}
+    y = (x_num + np.array([effects[c] for c in cat_vals]) + 0.1 * rng.standard_normal(n)).astype(np.float32)
+    df = pd.DataFrame({"x": x_num, "cat": pd.Categorical(cat_vals, categories=cats)})
+    ds = flc.Dataset(df, label=y, params={"device_type": "cpu"}).construct()
+    params = {"objective": "regression", "device_type": "cpu", "max_depth": 4, "num_leaves": 15, "verbose": -1}
+    b0 = flc.train({**params, "seed": 1}, ds, num_boost_round=10)
+    b1 = flc.train({**params, "seed": 2}, ds, num_boost_round=10)
+
+    merged = flc.merge_boosters([b0, b1])
+    assert merged.pandas_categorical == b0.pandas_categorical == [cats]
+
+    # Reordered / subsetted categories must align to training categories during prediction.
+    df_reordered = pd.DataFrame(
+        {
+            "x": np.array([0.2, -0.5, 1.0, -0.1], dtype=np.float32),
+            "cat": pd.Categorical(["gamma", "alpha", "gamma", "alpha"], categories=["gamma", "alpha"]),
+        }
+    )
+    expected = 0.5 * (b0.predict(df_reordered) + b1.predict(df_reordered))
+    np.testing.assert_allclose(merged.predict(df_reordered), expected, rtol=1e-6, atol=1e-6)
+
+    # Incompatible pandas_categorical metadata must be rejected.
+    df_other = pd.DataFrame({"x": x_num, "cat": pd.Categorical(cat_vals, categories=["gamma", "beta", "alpha"])})
+    b_other = flc.train(
+        {**params, "seed": 3},
+        flc.Dataset(df_other, label=y, params={"device_type": "cpu"}).construct(),
+        num_boost_round=10,
+    )
+    with pytest.raises(ValueError, match="pandas_categorical"):
+        flc.merge_boosters([b0, b_other])
+
+    b_numpy = flc.train(
+        {**params, "seed": 4},
+        flc.Dataset(np.column_stack([x_num, np.zeros(n)]), label=y, params={"device_type": "cpu"}).construct(),
+        num_boost_round=5,
+    )
+    with pytest.raises(ValueError, match="pandas_categorical"):
+        flc.merge_boosters([b0, b_numpy])
+
+
+def test_cv_rejects_early_stopping_min_iterations_when_batched():
+    """batched=True rejects early_stopping(..., min_iterations>0) instead of ignoring warmup."""
+    X, y = _make_regression_data(n=300, f=8, seed=151)
+    ds = flc.Dataset(X, label=y)
+    with pytest.raises(flc.basic.FalcataError, match="min_iterations"):
+        flc.cv(
+            {"objective": "regression", "device_type": "cuda", "verbose": -1},
+            ds,
+            num_boost_round=15,
+            nfold=3,
+            stratified=False,
+            callbacks=[flc.early_stopping(stopping_rounds=2, min_iterations=6, verbose=False)],
+            batched=True,
+        )
+
+
+@cuda_only
+def test_cuda_ensemble_and_cv_preserve_pandas_categorical():
+    """CUDA Ensemble and batched cv() preserve Dataset.pandas_categorical on member and merged boosters."""
+    pd = pytest.importorskip("pandas")
+    rng = np.random.default_rng(161)
+    n = 400
+    cats = ["alpha", "beta", "gamma"]
+    cat_vals = rng.choice(cats, size=n)
+    x_num = rng.standard_normal(n).astype(np.float32)
+    effects = {"alpha": -2.0, "beta": 0.5, "gamma": 3.0}
+    y = (x_num + np.array([effects[c] for c in cat_vals]) + 0.1 * rng.standard_normal(n)).astype(np.float32)
+    df = pd.DataFrame({"x": x_num, "cat": pd.Categorical(cat_vals, categories=cats)})
+    ds = flc.Dataset(df, label=y, params={"device_type": "cuda"}).construct()
+
+    params = {
+        "objective": "regression",
+        "device_type": "cuda",
+        "max_depth": 4,
+        "num_leaves": 15,
+        "learning_rate": 0.1,
+        "verbose": -1,
+    }
+    ens = flc.Ensemble(params=params, members=flc.Bags(k=2, base_seed=5), num_boost_round=10).fit(ds)
+    for b in ens.boosters_:
+        assert b.pandas_categorical == [cats]
+    assert ens.to_booster().pandas_categorical == [cats]
+
+    df_reordered = pd.DataFrame(
+        {
+            "x": np.array([0.2, -0.5, 1.0, -0.1], dtype=np.float32),
+            "cat": pd.Categorical(["gamma", "alpha", "gamma", "alpha"], categories=["gamma", "alpha"]),
+        }
+    )
+    expected = np.mean([b.predict(df_reordered) for b in ens.boosters_], axis=0)
+    np.testing.assert_allclose(ens.predict(df_reordered), expected, rtol=1e-6, atol=1e-6)
+
+    cv_res = flc.cv(params, ds, num_boost_round=8, nfold=3, stratified=False, return_cvbooster=True, batched=True)
+    for b in cv_res["cvbooster"].boosters:
+        assert b.pandas_categorical == [cats]
+
+
+@cuda_only
+def test_cuda_cv_early_stopping_min_iterations_auto_falls_back():
+    """Under batched='auto', early_stopping(..., min_iterations=N) falls back to legacy CV and honors warmup."""
+    rng = np.random.default_rng(171)
+    X = rng.standard_normal((300, 8)).astype(np.float32)
+    y = rng.standard_normal(300).astype(np.float32)
+    ds = flc.Dataset(X, label=y, params={"device_type": "cuda"}).construct()
+    res = flc.cv(
+        {
+            "objective": "regression",
+            "metric": "l2",
+            "device_type": "cuda",
+            "learning_rate": 0.9,
+            "max_depth": 4,
+            "num_leaves": 15,
+            "verbose": -1,
+        },
+        ds,
+        num_boost_round=20,
+        nfold=3,
+        stratified=False,
+        callbacks=[flc.early_stopping(stopping_rounds=2, min_iterations=8, verbose=False)],
+        batched="auto",
+    )
+    # With pure noise and lr=0.9, validation loss degrades immediately; warmup must keep best_iteration >= 8.
+    assert len(res["valid l2-mean"]) >= 8
+
+
+def test_cv_rejects_opencl_gpu_when_batched():
+    """batched=True rejects device_type='gpu' (OpenCL) before touching CUDA."""
+    X, y = _make_regression_data(n=6, f=4, seed=181)
+    ds = flc.Dataset(X, label=y)
+    with pytest.raises(flc.basic.FalcataError, match="not CUDA"):
+        flc.cv(
+            {"objective": "regression", "device_type": "gpu", "verbose": -1},
+            ds,
+            num_boost_round=5,
+            nfold=3,
+            stratified=False,
+            batched=True,
+        )
+
+
+@cuda_only
+def test_cuda_cv_rejects_empty_nfold_and_rearms_early_stopping_callback():
+    """batched=True rejects nfold > num_data and honors reused early_stopping callbacks."""
+    X, y = _make_regression_data(n=6, f=4, seed=182)
+    ds = flc.Dataset(X, label=y, params={"device_type": "cuda"}).construct()
+    with pytest.raises(flc.basic.FalcataError, match="exceeds num_data"):
+        flc.cv(
+            {"objective": "regression", "device_type": "cuda", "verbose": -1},
+            ds,
+            num_boost_round=5,
+            nfold=8,
+            stratified=False,
+            batched=True,
+        )
+
+    # Simulate a callback previously disabled by a run with no validation sets:
+    # batched CV must re-arm it based on stopping_rounds rather than skipping it.
+    reused_cb = flc.early_stopping(stopping_rounds=2, min_iterations=4, verbose=False)
+    reused_cb.enabled = False
+    with pytest.raises(flc.basic.FalcataError, match="min_iterations"):
+        flc.cv(
+            {"objective": "regression", "device_type": "cuda", "verbose": -1},
+            ds,
+            num_boost_round=10,
+            nfold=3,
+            stratified=False,
+            callbacks=[reused_cb],
+            batched=True,
+        )
+
+
+@cuda_only
+def test_ensemble_fold_validation_rejects_unsupported_or_multiple_metrics():
+    """Ensemble.fit(..., fold_ids=...) rejects unsupported or multi-metric configs instead of substituting defaults."""
+    X, y = _make_binary_data(n=120, f=6, seed=191)
+    fids = (np.arange(len(y)) % 3).astype(np.uint8)
+
+    ens_bad = flc.Ensemble(
+        params={"objective": "binary", "metric": "auc", "device_type": "cuda", "verbose": -1},
+        members=3,
+        num_boost_round=5,
+    )
+    with pytest.raises(ValueError, match="does not support metric"):
+        ens_bad.fit(X, y, fold_ids=fids)
+
+    ens_multi = flc.Ensemble(
+        params={
+            "objective": "binary",
+            "metric": ["binary_logloss", "binary_focal"],
+            "device_type": "cuda",
+            "verbose": -1,
+        },
+        members=3,
+        num_boost_round=5,
+    )
+    with pytest.raises(ValueError, match="at most one metric"):
+        ens_multi.fit(X, y, fold_ids=fids)
