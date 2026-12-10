@@ -11,7 +11,7 @@ Falcata trains **K independent GBDT boosting chains in parallel on a single GPU*
 
 ## 1. Unified `uint8` `row_mult` Architecture
 
-`Ensemble` and batched `cv()` are built directly on Falcata's unified 1-byte-per-row [`uint8` sample-multiplicity engine](imbalanced-learning.md#1-unified-uint8-sample-multiplicity-row_mult):
+`Ensemble` and batched `cv()` are built directly on Falcata's unified 1-byte-per-row [`uint8` sample-multiplicity engine](imbalanced-learning.md):
 
 - **Zero dataset duplication:** the quantized bin matrix is uploaded once and shared read-only across all K members.
 - **1 byte per row per member:** each member generates its own `uint8` multiplicity vector `row_mult[0..N-1]` directly on device using stateless Philox4x32-10 (`0` = excluded / held-out fold / Tomek link / OOB, `1` = active 1×, `2..255` = integer replication for `Bootstrap` and `BalancedROS`).
