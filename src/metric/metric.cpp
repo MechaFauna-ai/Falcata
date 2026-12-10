@@ -43,6 +43,8 @@ Metric* Metric::CreateMetric(const std::string& type, const Config& config) {
       return new CUDAPoissonMetric(config);
     } else if (type == std::string("binary_logloss")) {
       return new CUDABinaryLoglossMetric(config);
+    } else if (type == std::string("binary_focal")) {
+      return new CUDABinaryFocalMetric(config);
     } else if (type == std::string("binary_error")) {
       return new CUDABinaryErrorMetric(config);
     } else if (type == std::string("auc")) {
@@ -105,6 +107,8 @@ Metric* Metric::CreateMetric(const std::string& type, const Config& config) {
       return new PoissonMetric(config);
     } else if (type == std::string("binary_logloss")) {
       return new BinaryLoglossMetric(config);
+    } else if (type == std::string("binary_focal")) {
+      return new BinaryFocalMetric(config);
     } else if (type == std::string("binary_error")) {
       return new BinaryErrorMetric(config);
     } else if (type == std::string("auc")) {

@@ -401,6 +401,14 @@ default = `0.0`, type = double, aliases: `min_split_gain`, constraints: `min_gai
 - the minimal gain to perform split
 - can be used to speed up training
 
+#### post_prune_gamma
+
+default = `0.0`, type = double, aliases: `min_split_loss`, constraints: `post_prune_gamma >= 0.0`
+
+- minimum split gain required to keep an internal node during bottom-up post-pruning (in Falcata's native `split_gain` units, matching XGBoost's `gamma` / `min_split_loss` 1:1)
+- `0.0` disables post-pruning with zero overhead
+- with `monotone_constraints`, only `monotone_constraints_method = basic` is supported
+
 #### drop_rate
 
 default = `0.1`, type = double, aliases: `rate_drop`, constraints: `0.0 <= drop_rate <= 1.0`
@@ -1062,6 +1070,21 @@ default = `1.0`, type = double, constraints: `sigmoid > 0.0`
 
 - used only in `binary` and `multiclassova` classification and in `lambdarank` applications
 - parameter for the sigmoid function
+
+#### focal_gamma
+
+default = `0.0`, type = double, constraints: `focal_gamma >= 0.0`
+
+- used only in `binary`, `focal`, and `multiclassova` applications
+- focusing parameter gamma for Focal Loss (0.0 reduces to standard binary logloss; `objective=focal` / `binary_focal` / `focal_loss` defaults this to 2.0)
+
+#### focal_alpha
+
+default = `-1.0`, type = double, constraints: `focal_alpha < 1.0`
+
+- used only in `binary`, `focal`, and `multiclassova` applications
+- optional class-balancing factor alpha in (0, 1) for Focal Loss (positive weight alpha, negative weight 1 - alpha; negative disables)
+- **Note**: this parameter cannot be used at the same time with `is_unbalance` or `scale_pos_weight`
 
 #### boost_from_average
 

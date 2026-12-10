@@ -345,8 +345,26 @@ void Config::Set(const std::unordered_map<std::string, std::string>& params) {
   GetTaskType(params, &task);
   GetBoostingType(params, &boosting);
   GetDataSampleStrategy(params, &data_sample_strategy);
+  std::string raw_objective;
+  if (Config::GetString(params, "objective", &raw_objective)) {
+    std::transform(raw_objective.begin(), raw_objective.end(), raw_objective.begin(),
+                   [](unsigned char c){ return std::tolower(c); });
+  }
+  const bool focal_alias = (raw_objective == std::string("focal") ||
+                            raw_objective == std::string("binary_focal") ||
+                            raw_objective == std::string("focal_loss"));
   GetObjectiveType(params, &objective);
-  GetMetricType(params, objective, &metric);
+  if (params.count("focal_gamma") != 0) {
+    focal_gamma_source = 2;
+  } else if (focal_alias && focal_gamma_source == 0) {
+    focal_gamma = 2.0;
+    focal_gamma_source = 1;
+  } else if (!raw_objective.empty() && !focal_alias && focal_gamma_source == 1) {
+    // Switching objective away from a focal alias clears only the implicit 2.0 default.
+    focal_gamma = 0.0;
+    focal_gamma_source = 0;
+  }
+  GetMetricType(params, focal_alias ? std::string("binary_focal") : objective, &metric);
   GetDeviceType(params, &device_type);
 #ifdef USE_CUDA
   CheckConfigLayoutOnce();
@@ -380,6 +398,9 @@ void Config::Set(const std::unordered_map<std::string, std::string>& params) {
   GetTreeLearnerType(params, &tree_learner);
 
   GetMembersFromString(params);
+  if (focal_alpha == 0.0) {
+    Log::Fatal("focal_alpha should be in (0, 1) when enabled (or negative to disable)");
+  }
 
   if (params.count("max_delta_step") != 0 || max_delta_step < 0.0) {
     max_delta_step_from_auto = max_delta_step < 0.0;
@@ -513,6 +534,9 @@ void Config::SetForPrediction(const std::unordered_map<std::string, std::string>
   GetDeviceType(params, &device_type);
   // every member, with the per-member checks of the generated parser (e.g. num_gpu > 0)
   GetMembersFromString(params);
+  if (focal_alpha == 0.0) {
+    Log::Fatal("focal_alpha should be in (0, 1) when enabled (or negative to disable)");
+  }
   CheckSharedParams();
 }
 

@@ -356,9 +356,9 @@ void Booster::ResetConfig(const char* parameters) {
   // config_ and were merged into every later reset (and GBDT::ResetConfig rolls its own
   // state back to the config it keeps)
   const Config previous_config(config_);
-  config_.Set(param);
 
   try {
+    config_.Set(param);
     OMP_SET_NUM_THREADS(config_.num_threads);
 
     // The objective and the metrics are built from one config: a CUDA metric converts the score only through a
@@ -369,9 +369,9 @@ void Booster::ResetConfig(const char* parameters) {
     // only the metrics, so the objective keeps its state (ranking position biases, rank_xendcg generators). These
     // are the Objective and Metric parameters of docs/Parameters.rst; num_class and metric cannot change in a reset.
     static const char* const kObjectiveParameters[] = {
-        "objective_seed", "is_unbalance", "scale_pos_weight", "sigmoid", "boost_from_average", "reg_sqrt", "alpha",
-        "fair_c", "poisson_max_delta_step", "tweedie_variance_power", "lambdarank_truncation_level",
-        "lambdarank_norm", "label_gain", "lambdarank_position_bias_regularization"};
+        "objective_seed", "is_unbalance", "scale_pos_weight", "sigmoid", "focal_gamma", "focal_alpha",
+        "boost_from_average", "reg_sqrt", "alpha", "fair_c", "poisson_max_delta_step", "tweedie_variance_power",
+        "lambdarank_truncation_level", "lambdarank_norm", "label_gain", "lambdarank_position_bias_regularization"};
     static const char* const kMetricParameters[] = {"eval_at", "multi_error_top_k", "auc_mu_weights"};
     // a model-loaded booster has no objective or metrics to rebuild: its parameter resets only update config_
     const bool rebuild_objective =

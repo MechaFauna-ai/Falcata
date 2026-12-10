@@ -31,9 +31,20 @@ class BinaryLogloss: public ObjectiveFunction {
     }
     is_unbalance_ = config.is_unbalance;
     scale_pos_weight_ = static_cast<double>(config.scale_pos_weight);
+    focal_gamma_ = static_cast<double>(config.focal_gamma);
+    focal_alpha_ = static_cast<double>(config.focal_alpha);
     max_delta_step_zero_ = config.max_delta_step <= 0.0;
+    if (focal_gamma_ < 0.0) {
+      Log::Fatal("focal_gamma %f should be non-negative", focal_gamma_);
+    }
+    if (focal_alpha_ >= 0.0 && (focal_alpha_ <= 0.0 || focal_alpha_ >= 1.0)) {
+      Log::Fatal("focal_alpha %f should be in (0, 1) when enabled (or negative to disable)", focal_alpha_);
+    }
     if (is_unbalance_ && std::fabs(scale_pos_weight_ - 1.0f) > 1e-6) {
       Log::Fatal("Cannot set is_unbalance and scale_pos_weight at the same time");
+    }
+    if (focal_alpha_ >= 0.0 && (is_unbalance_ || std::fabs(scale_pos_weight_ - 1.0f) > 1e-6)) {
+      Log::Fatal("Cannot set focal_alpha at the same time with is_unbalance or scale_pos_weight");
     }
     is_pos_ = is_pos;
     if (is_pos_ == nullptr) {
@@ -122,6 +133,91 @@ class BinaryLogloss: public ObjectiveFunction {
       }
     }
     label_weights_[1] *= scale_pos_weight_;
+    if (focal_alpha_ >= 0.0) {
+      label_weights_[1] = focal_alpha_;
+      label_weights_[0] = 1.0 - focal_alpha_;
+    }
+  }
+
+  // Exact analytical first derivative and convex-floored second derivative of Focal Loss
+  // L(z) = -(1 - p_t)^gamma * log(p_t), where p_t = sigmoid(label * s * z), q_t = 1 - p_t.
+  // For x << 0, L(x) is mildly concave; flooring h at the focal-weighted BCE curvature
+  // s^2 * p_t * q_t^(gamma + 1) keeps h strictly positive while remaining exact everywhere L is convex.
+  inline static void FocalGradHess(const double score, const int label, const double sigmoid,
+                                   const double gamma, double* out_g, double* out_h) {
+    const double x = static_cast<double>(label) * sigmoid * score;
+    double pt, qt, log_pt;
+    if (x >= 0.0) {
+      const double emx = std::exp(-x);
+      const double inv = 1.0 / (1.0 + emx);
+      pt = inv;
+      qt = emx * inv;
+      log_pt = -std::log1p(emx);
+    } else {
+      const double ex = std::exp(x);
+      const double inv = 1.0 / (1.0 + ex);
+      pt = ex * inv;
+      qt = inv;
+      log_pt = x - std::log1p(ex);
+    }
+    const double qg = (gamma == 1.0) ? qt : (gamma == 2.0 ? qt * qt : std::pow(qt, gamma));
+    *out_g = static_cast<double>(label) * sigmoid * qg * (gamma * pt * log_pt - qt);
+    const double h_exact = sigmoid * sigmoid * pt * qg *
+        (gamma * (qt - gamma * pt) * log_pt + (2.0 * gamma + 1.0) * qt);
+    const double h_gn = sigmoid * sigmoid * pt * qg * qt;
+    *out_h = (h_exact > h_gn) ? h_exact : h_gn;
+  }
+
+  // Solve sum_pos * w_pos * g+(u) + sum_neg * w_neg * g-(u) = 0 for u = sigmoid * z via bisection.
+  inline static double SolveFocalInitScore(const double sum_pos, const double sum_neg,
+                                           const double w_pos, const double w_neg,
+                                           const double sigmoid, const double gamma) {
+    const double pos_mass = std::max<double>(sum_pos, kEpsilon) * w_pos;
+    const double neg_mass = std::max<double>(sum_neg, kEpsilon) * w_neg;
+    if (gamma == 0.0) {
+      return std::log(pos_mass / neg_mass) / sigmoid;
+    }
+    auto eval_deriv = [pos_mass, neg_mass, gamma](const double u) -> double {
+      double p, q, log_p, log_q;
+      if (u >= 0.0) {
+        const double emu = std::exp(-u);
+        const double inv = 1.0 / (1.0 + emu);
+        p = inv;
+        q = emu * inv;
+        log_p = -std::log1p(emu);
+        log_q = -u - std::log1p(emu);
+      } else {
+        const double eu = std::exp(u);
+        const double inv = 1.0 / (1.0 + eu);
+        p = eu * inv;
+        q = inv;
+        log_p = u - std::log1p(eu);
+        log_q = -std::log1p(eu);
+      }
+      const double qg = (gamma == 1.0) ? q : (gamma == 2.0 ? q * q : std::pow(q, gamma));
+      const double pg = (gamma == 1.0) ? p : (gamma == 2.0 ? p * p : std::pow(p, gamma));
+      const double gp = qg * (gamma * p * log_p - q);
+      const double gn = -pg * (gamma * q * log_q - p);
+      return pos_mass * gp + neg_mass * gn;
+    };
+    double lo = -20.0;
+    double hi = 20.0;
+    // Dynamically expand bounds until the strictly increasing derivative changes sign.
+    for (int expand = 0; expand < 6 && eval_deriv(lo) > 0.0; ++expand) {
+      lo *= 2.0;
+    }
+    for (int expand = 0; expand < 6 && eval_deriv(hi) < 0.0; ++expand) {
+      hi *= 2.0;
+    }
+    for (int iter = 0; iter < 64; ++iter) {
+      const double u = 0.5 * (lo + hi);
+      if (eval_deriv(u) < 0.0) {
+        lo = u;
+      } else {
+        hi = u;
+      }
+    }
+    return 0.5 * (lo + hi) / sigmoid;
   }
 
   void GetGradients(const double* score, score_t* gradients, score_t* hessians) const override {
@@ -129,6 +225,32 @@ class BinaryLogloss: public ObjectiveFunction {
       return;
     }
     const bool use_default_label = is_pos_.target<DefaultLabelPredicate>() != nullptr;
+    if (focal_gamma_ > 0.0) {
+      if (weights_ == nullptr) {
+        #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static)
+        for (data_size_t i = 0; i < num_data_; ++i) {
+          const int is_pos = use_default_label ? label_[i] > 0 : is_pos_(label_[i]);
+          const int label = label_val_[is_pos];
+          const double label_weight = label_weights_[is_pos];
+          double g = 0.0, h = 0.0;
+          FocalGradHess(score[i], label, sigmoid_, focal_gamma_, &g, &h);
+          gradients[i] = static_cast<score_t>(g * label_weight);
+          hessians[i] = static_cast<score_t>(h * label_weight);
+        }
+      } else {
+        #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static)
+        for (data_size_t i = 0; i < num_data_; ++i) {
+          const int is_pos = use_default_label ? label_[i] > 0 : is_pos_(label_[i]);
+          const int label = label_val_[is_pos];
+          const double label_weight = label_weights_[is_pos] * weights_[i];
+          double g = 0.0, h = 0.0;
+          FocalGradHess(score[i], label, sigmoid_, focal_gamma_, &g, &h);
+          gradients[i] = static_cast<score_t>(g * label_weight);
+          hessians[i] = static_cast<score_t>(h * label_weight);
+        }
+      }
+      return;
+    }
     if (weights_ == nullptr) {
       #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static)
       for (data_size_t i = 0; i < num_data_; ++i) {
@@ -184,7 +306,9 @@ class BinaryLogloss: public ObjectiveFunction {
     double pavg = suml / sumw;
     pavg = std::min(pavg, 1.0 - kEpsilon);
     pavg = std::max<double>(pavg, kEpsilon);
-    double initscore = std::log(pavg / (1.0f - pavg)) / sigmoid_;
+    double initscore = (focal_gamma_ > 0.0 || focal_alpha_ >= 0.0) ?
+        SolveFocalInitScore(pavg, 1.0 - pavg, label_weights_[1], label_weights_[0], sigmoid_, focal_gamma_) :
+        std::log(pavg / (1.0f - pavg)) / sigmoid_;
     Log::Info("[%s:%s]: pavg=%f -> initscore=%f", GetName(), __func__, pavg, initscore);
     return initscore;
   }
@@ -242,6 +366,8 @@ class BinaryLogloss: public ObjectiveFunction {
   /*! \brief Weights for data */
   const label_t* weights_;
   double scale_pos_weight_;
+  double focal_gamma_ = 0.0;
+  double focal_alpha_ = -1.0;
   std::function<bool(label_t)> is_pos_;
   bool need_train_;
   const bool deterministic_;

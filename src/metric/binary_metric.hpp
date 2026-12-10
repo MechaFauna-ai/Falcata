@@ -663,6 +663,98 @@ class BinaryLoglossMetric: public BinaryMetric<BinaryLoglossMetric> {
     return "binary_logloss";
   }
 };
+
+/*!
+* \brief Focal loss metric for binary classification task.
+* Inherits Metric directly rather than BinaryMetric<> because per-point loss depends on
+* instance parameters focal_gamma_ and focal_alpha_ rather than a static LossOnPoint.
+*/
+class BinaryFocalMetric: public Metric {
+ public:
+  explicit BinaryFocalMetric(const Config& config)
+      : focal_gamma_(config.focal_gamma), focal_alpha_(config.focal_alpha) {
+    if (focal_gamma_ < 0.0) {
+      Log::Fatal("focal_gamma %f should be non-negative", focal_gamma_);
+    }
+    if (focal_alpha_ >= 0.0 && (focal_alpha_ <= 0.0 || focal_alpha_ >= 1.0)) {
+      Log::Fatal("focal_alpha %f should be in (0, 1) when enabled (or negative to disable)", focal_alpha_);
+    }
+  }
+
+  virtual ~BinaryFocalMetric() {}
+
+  void Init(const Metadata& metadata, data_size_t num_data) override {
+    name_.emplace_back("binary_focal");
+    num_data_ = num_data;
+    label_ = metadata.label();
+    weights_ = metadata.weights();
+    if (weights_ == nullptr) {
+      sum_weights_ = static_cast<double>(num_data_);
+    } else {
+      sum_weights_ = 0.0;
+      for (data_size_t i = 0; i < num_data_; ++i) {
+        sum_weights_ += weights_[i];
+      }
+    }
+  }
+
+  const std::vector<std::string>& GetName() const override { return name_; }
+
+  double factor_to_bigger_better() const override { return -1.0; }
+
+  inline double LossOnPoint(label_t label, double prob) const {
+    const double pt = (label > 0) ? prob : (1.0 - prob);
+    const double qt = 1.0 - pt;
+    const double pt_safe = (pt > kEpsilon) ? pt : kEpsilon;
+    const double mod = (focal_gamma_ == 0.0) ? 1.0 :
+                       (focal_gamma_ == 1.0 ? qt : (focal_gamma_ == 2.0 ? qt * qt : std::pow(qt, focal_gamma_)));
+    const double alpha_w = (focal_alpha_ >= 0.0) ? ((label > 0) ? focal_alpha_ : (1.0 - focal_alpha_)) : 1.0;
+    return -alpha_w * mod * std::log(pt_safe);
+  }
+
+  std::vector<double> Eval(const double* score, const ObjectiveFunction* objective) const override {
+    double sum_loss = 0.0;
+    if (objective == nullptr) {
+      if (weights_ == nullptr) {
+        sum_loss = Threading::ParallelSumFixedChunks<data_size_t>(
+            num_data_, [this, score](data_size_t i) {
+              return LossOnPoint(label_[i], score[i]);
+            });
+      } else {
+        sum_loss = Threading::ParallelSumFixedChunks<data_size_t>(
+            num_data_, [this, score](data_size_t i) {
+              return LossOnPoint(label_[i], score[i]) * weights_[i];
+            });
+      }
+    } else {
+      if (weights_ == nullptr) {
+        sum_loss = Threading::ParallelSumFixedChunks<data_size_t>(
+            num_data_, [this, score, objective](data_size_t i) {
+              double prob = 0.0;
+              objective->ConvertOutput(&score[i], &prob);
+              return LossOnPoint(label_[i], prob);
+            });
+      } else {
+        sum_loss = Threading::ParallelSumFixedChunks<data_size_t>(
+            num_data_, [this, score, objective](data_size_t i) {
+              double prob = 0.0;
+              objective->ConvertOutput(&score[i], &prob);
+              return LossOnPoint(label_[i], prob) * weights_[i];
+            });
+      }
+    }
+    return std::vector<double>(1, sum_loss / sum_weights_);
+  }
+
+ protected:
+  double focal_gamma_ = 0.0;
+  double focal_alpha_ = -1.0;
+  data_size_t num_data_ = 0;
+  const label_t* label_ = nullptr;
+  const label_t* weights_ = nullptr;
+  double sum_weights_ = 0.0;
+  std::vector<std::string> name_;
+};
 /*!
 * \brief Error rate metric for binary classification task.
 */
