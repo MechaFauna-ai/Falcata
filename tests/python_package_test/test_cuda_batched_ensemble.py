@@ -1,0 +1,1270 @@
+"""Tests for batched single-GPU GBDT ensembles, all-folds-at-once GPU CV, and booster merging (#821)."""
+
+import hashlib
+import os
+
+import numpy as np
+import pytest
+
+import falcata as flc
+
+cuda_only = pytest.mark.skipif(
+    os.getenv("TASK", "") != "cuda",
+    reason="requires CUDA-enabled Falcata build (set TASK=cuda)",
+)
+
+
+def _tree_md5(booster: flc.Booster) -> str:
+    txt = booster.model_to_string()
+    start = txt.find("Tree=0")
+    end = txt.find("feature_importances:")
+    assert start >= 0
+    assert end > start
+    return hashlib.md5(txt[start:end].encode("utf-8")).hexdigest()
+
+
+def _make_regression_data(n=4096, f=32, seed=7):
+    rng = np.random.default_rng(seed)
+    X = rng.standard_normal((n, f)).astype(np.float32)
+    w = rng.standard_normal(f).astype(np.float32)
+    y = (X @ w + 0.5 * rng.standard_normal(n)).astype(np.float32)
+    return X, y
+
+
+def _make_binary_data(n=4096, f=32, seed=11, pos_quantile=0.5):
+    rng = np.random.default_rng(seed)
+    X = rng.standard_normal((n, f)).astype(np.float32)
+    w = rng.standard_normal(f).astype(np.float32)
+    logits = X @ w
+    thresh = float(np.quantile(logits, 1.0 - pos_quantile))
+    y = (logits + 0.3 * rng.standard_normal(n) > thresh).astype(np.float32)
+    return X, y
+
+
+# ---------------------------------------------------------------------------
+# CPU-safe tests (run in both CPU and CUDA CI)
+# ---------------------------------------------------------------------------
+
+
+def test_groupkfold_loguniform_bags_validation():
+    """Validate pure-Python helpers GroupKFold, LogUniform, and Bags."""
+    groups = np.repeat(np.arange(10), 20)
+    gkf = flc.GroupKFold(groups=groups, k=5)
+    fids = gkf.fold_ids()
+    assert fids.dtype == np.uint8
+    assert fids.shape == (200,)
+    # Every group stays intact inside one fold and folds are balanced.
+    for g in range(10):
+        assert len(np.unique(fids[groups == g])) == 1
+    assert np.all(np.bincount(fids, minlength=5) == 40)
+
+    splits = list(gkf.split())
+    assert len(splits) == 5
+    for tr, te in splits:
+        assert len(tr) == 160
+        assert len(te) == 40
+        assert len(np.intersect1d(tr, te)) == 0
+
+    lu = flc.LogUniform(0.01, 0.1)
+    vals = lu.sample(16, np.random.default_rng(0))
+    assert len(vals) == 16
+    assert all(0.01 <= v <= 0.1 for v in vals)
+
+    with pytest.raises(ValueError, match="0 < low < high"):
+        flc.LogUniform(0.1, 0.05)
+    with pytest.raises(ValueError, match="Bags.k"):
+        flc.Bags(k=0)
+    with pytest.raises(ValueError, match="Bags.seeds"):
+        flc.Bags(k=2, seeds="invalid")
+    with pytest.raises(ValueError, match="unique groups"):
+        flc.GroupKFold(groups=np.zeros(20, dtype=np.int32), k=3).fold_ids()
+
+    # Canonical parameter name takes deterministic precedence over aliases in Ensemble base params.
+    ens_canon = flc.Ensemble(
+        params={"objective": "regression", "num_iterations": 17, "num_round": 99, "n_estimators": 50},
+        members=2,
+    )
+    assert ens_canon.num_boost_round == 17
+    ens_alias = flc.Ensemble(params={"objective": "regression", "n_estimators": 23}, members=2)
+    assert ens_alias.num_boost_round == 23
+
+
+def test_merge_boosters_cpu_margin_and_strided_roundtrip():
+    """merge_boosters works on CPU-trained boosters for both margin_mean and strided layouts."""
+    X, y = _make_regression_data(n=512, f=12, seed=5)
+    ds = flc.Dataset(X, label=y, params={"device_type": "cpu"}).construct()
+    boosters = [
+        flc.train(
+            {
+                "objective": "regression",
+                "device_type": "cpu",
+                "num_leaves": 15,
+                "learning_rate": 0.1,
+                "feature_fraction": 0.8,
+                "feature_fraction_seed": 10 + i,
+                "verbose": -1,
+            },
+            ds,
+            num_boost_round=5 + 2 * i,
+        )
+        for i in range(3)
+    ]
+
+    preds = np.column_stack([b.predict(X[:64]) for b in boosters])
+    weights = [0.2, 0.3, 0.5]
+
+    merged = flc.merge_boosters(boosters, weights=weights, strided_members=False)
+    np.testing.assert_allclose(merged.predict(X[:64]), preds @ np.asarray(weights), rtol=1e-10, atol=1e-10)
+    reloaded = flc.Booster(model_str=merged.model_to_string())
+    np.testing.assert_allclose(reloaded.predict(X[:64]), preds @ np.asarray(weights), rtol=1e-9, atol=1e-9)
+
+    strided = flc.merge_boosters(boosters, strided_members=True)
+    strided_preds = strided.predict(X[:64], raw_score=True)
+    assert strided_preds.shape == (64, 3)
+    np.testing.assert_allclose(strided_preds, preds, rtol=1e-10, atol=1e-10)
+    # Strided booster must also cleanly serialize/reload without objective num_class mismatch.
+    strided_reloaded = flc.Booster(model_str=strided.model_to_string())
+    np.testing.assert_allclose(strided_reloaded.predict(X[:64], raw_score=True), preds, rtol=1e-9, atol=1e-9)
+
+
+def test_cv_cpu_falls_back_gracefully_and_preserves_generator_folds():
+    """On CPU params, batched='auto' falls back cleanly and does not exhaust generator folds."""
+    X, y = _make_regression_data(n=300, f=8, seed=13)
+    ds = flc.Dataset(X, label=y, params={"device_type": "cpu"}).construct()
+    idx = np.arange(len(y))
+    splits = [(idx[idx % 3 != f], idx[idx % 3 == f]) for f in range(3)]
+    fold_gen = (pair for pair in splits)
+
+    res = flc.cv(
+        {"objective": "regression", "device_type": "cpu", "num_leaves": 7, "verbose": -1},
+        ds,
+        num_boost_round=5,
+        folds=fold_gen,
+        batched="auto",
+    )
+    assert "valid l2-mean" in res
+    assert len(res["valid l2-mean"]) == 5
+
+    with pytest.raises(flc.basic.FalcataError, match="batched=True"):
+        flc.cv(
+            {"objective": "regression", "device_type": "cpu", "num_leaves": 7, "verbose": -1},
+            ds,
+            num_boost_round=5,
+            nfold=3,
+            stratified=False,
+            batched=True,
+        )
+
+
+# ---------------------------------------------------------------------------
+# CUDA tests (run when TASK=cuda)
+# ---------------------------------------------------------------------------
+
+
+@cuda_only
+@pytest.mark.parametrize("objective", ["regression", "binary", "focal"])
+@pytest.mark.parametrize("quant_mode", ["fixedpoint", "stochastic"])
+@pytest.mark.parametrize("bagging", [False, True])
+def test_ensemble_member_parity_with_standalone(objective, quant_mode, bagging):
+    """Every member k of Ensemble must be bit-identical to standalone falcata.train()."""
+    X, y = _make_regression_data() if objective == "regression" else _make_binary_data()
+    ds = flc.Dataset(X, label=y, free_raw_data=False).construct()
+
+    base = {
+        "objective": objective,
+        "device_type": "cuda",
+        "quant_mode": quant_mode,
+        "max_depth": 5,
+        "num_leaves": 31,
+        "feature_fraction": 0.6,
+        "learning_rate": 0.1,
+        "verbose": -1,
+    }
+    if bagging:
+        base["bagging_fraction"] = 0.7
+        base["bagging_freq"] = 1
+
+    overrides = {
+        "learning_rate": [0.05, 0.1, 0.15, 0.08],
+        "lambda_l2": [0.0, 1.0, 10.0, 0.5],
+        "max_depth": [4, 5, 6, 5],
+        "num_leaves": [15, 31, 45, 25],
+    }
+    if objective == "focal":
+        overrides["focal_gamma"] = [0.0, 1.0, 2.0, 3.0]
+        overrides["focal_alpha"] = [-1.0, 0.25, 0.5, 0.75]
+
+    ens = flc.Ensemble(
+        params=base,
+        members=flc.Bags(k=4, rows=None, seeds="per_member", base_seed=100),
+        overrides=overrides,
+        feature_sampling="per_member",
+        num_boost_round=15,
+    ).fit(ds)
+
+    assert len(ens.boosters_) == 4
+    for k in range(4):
+        p = dict(base)
+        for key, vals in overrides.items():
+            p[key] = vals[k]
+        p["bagging_seed"] = 100 + k
+        p["feature_fraction_seed"] = 100 + k
+        p["extra_seed"] = 100 + k
+        ref = flc.train(p, ds, num_boost_round=15)
+
+        pred_ens = ens.boosters_[k].predict(X)
+        pred_ref = ref.predict(X)
+        np.testing.assert_allclose(pred_ens, pred_ref, rtol=1e-12, atol=1e-12)
+        assert _tree_md5(ens.boosters_[k]) == _tree_md5(ref), f"md5 mismatch on member {k}"
+
+
+@cuda_only
+@pytest.mark.parametrize(
+    "row_policy",
+    [
+        flc.Subsample(0.75),
+        flc.Bootstrap(),
+        flc.BalancedRUS(ratio=0.5),
+        flc.BalancedROS(ratio=0.5, stochastic=True),
+        flc.BalancedROS(ratio=0.5, stochastic=False),
+    ],
+)
+def test_ensemble_unified_row_mult_bit_identical_to_standalone_train(row_policy):
+    """Ensemble member k using unified row_mult matches flc.train(..., row_mult=build_row_mult(...)) bit-for-bit."""
+    X, y = _make_binary_data(n=3000, f=16, seed=41, pos_quantile=0.1)
+    base = {
+        "objective": "binary",
+        "device_type": "cuda",
+        "quant_mode": "fixedpoint",
+        "max_depth": 4,
+        "num_leaves": 15,
+        "min_data_in_leaf": 5,
+        "feature_pre_filter": False,
+        "feature_fraction": 0.8,
+        "learning_rate": 0.1,
+        "verbose": -1,
+    }
+    ds = flc.Dataset(X, label=y, params=base, free_raw_data=True).construct()
+
+    ens = flc.Ensemble(
+        params=base,
+        members=flc.Bags(k=3, rows=row_policy, seeds="per_member", base_seed=70),
+        num_boost_round=12,
+    ).fit(ds)
+
+    for k in range(3):
+        seed = 70 + k
+        rm = flc.build_row_mult(y, rows=row_policy, seed=seed, stream_id=0, device="cuda")
+        p = {**base, "bagging_seed": seed, "feature_fraction_seed": seed, "extra_seed": seed}
+        ref = flc.train(p, ds, num_boost_round=12, row_mult=rm)
+        assert _tree_md5(ens.boosters_[k]) == _tree_md5(ref), f"row_mult parity mismatch on member {k}"
+        np.testing.assert_allclose(ens.boosters_[k].predict(X[:200]), ref.predict(X[:200]), rtol=1e-12, atol=1e-12)
+
+
+@cuda_only
+def test_ensemble_k_invariance_and_bucketed_packing():
+    """Member 0 is invariant across K in {2, 4, 8} and pack='bucketed' matches pack='lockstep'."""
+    X, y = _make_regression_data(n=3000, f=24, seed=19)
+    ds = flc.Dataset(X, label=y, free_raw_data=False).construct()
+    base = {
+        "objective": "regression",
+        "device_type": "cuda",
+        "quant_mode": "fixedpoint",
+        "max_depth": 5,
+        "num_leaves": 31,
+        "feature_fraction": 0.5,
+        "learning_rate": 0.1,
+        "verbose": -1,
+    }
+    md5s = []
+    for k in (2, 4, 8):
+        ens = flc.Ensemble(
+            params=base,
+            members=flc.Bags(k=k, seeds="per_member", base_seed=55),
+            feature_sampling="per_member",
+            num_boost_round=12,
+        ).fit(ds)
+        md5s.append(_tree_md5(ens.boosters_[0]))
+    assert md5s[0] == md5s[1] == md5s[2]
+
+    # pack='bucketed' must return members in original order and match pack='lockstep' bit-for-bit.
+    ov = {"num_leaves": [31, 7, 15, 23], "num_iterations": [12, 6, 10, 8]}
+    ens_lock = flc.Ensemble(
+        params=base, members=flc.Bags(k=4, base_seed=55), overrides=ov, pack="lockstep", num_boost_round=12
+    ).fit(ds)
+    ens_buck = flc.Ensemble(
+        params=base, members=flc.Bags(k=4, base_seed=55), overrides=ov, pack="bucketed", num_boost_round=12
+    ).fit(ds)
+    for k in range(4):
+        assert ens_buck.boosters_[k].num_trees() == ov["num_iterations"][k]
+        assert _tree_md5(ens_buck.boosters_[k]) == _tree_md5(ens_lock.boosters_[k])
+
+
+@cuda_only
+@pytest.mark.parametrize(
+    ("objective", "metric"),
+    [("regression", "rmse"), ("binary", "binary_logloss"), ("focal", "binary_focal")],
+)
+@pytest.mark.parametrize("quant_mode", ["none", "fixedpoint"])
+def test_batched_cv_matches_legacy_cv_and_oof(objective, metric, quant_mode):
+    """Batched shared-dataset GPU cv() matches legacy loop cv() metrics and exact OOF predictions."""
+    X, y = (
+        _make_regression_data(n=3000, f=24, seed=23)
+        if objective == "regression"
+        else _make_binary_data(n=3000, f=24, seed=29)
+    )
+    ds = flc.Dataset(X, label=y, free_raw_data=False).construct()
+
+    params = {
+        "objective": objective,
+        "metric": metric,
+        "device_type": "cuda",
+        "quant_mode": quant_mode,
+        "max_depth": 4,
+        "num_leaves": 15,
+        "feature_fraction": 0.7,
+        "learning_rate": 0.1,
+        "feature_fraction_seed": 77,
+        "verbose": -1,
+    }
+    if quant_mode == "none":
+        params["cuda_precision"] = "fp64"
+    res_batched = flc.cv(
+        params,
+        ds,
+        num_boost_round=15,
+        nfold=5,
+        stratified=(objective != "regression"),
+        shuffle=True,
+        seed=42,
+        return_cvbooster=True,
+        return_oof=True,
+        batched=True,
+    )
+    res_legacy = flc.cv(
+        params,
+        ds,
+        num_boost_round=15,
+        nfold=5,
+        stratified=(objective != "regression"),
+        shuffle=True,
+        seed=42,
+        return_cvbooster=True,
+        batched=False,
+    )
+
+    key_mean = f"valid {metric}-mean"
+    key_stdv = f"valid {metric}-stdv"
+    if quant_mode == "none":
+        # Non-quantized CUDA histograms use atomic FP64 adds whose thread scheduling can break near-ties
+        # (~1e-5 drift); metrics match tightly and OOF predictions match each fold booster to 1e-9.
+        np.testing.assert_allclose(res_batched[key_mean], res_legacy[key_mean], rtol=5e-4, atol=5e-4)
+        np.testing.assert_allclose(res_batched[key_stdv], res_legacy[key_stdv], rtol=5e-4, atol=5e-4)
+    else:
+        np.testing.assert_allclose(res_batched[key_mean], res_legacy[key_mean], rtol=5e-3, atol=5e-3)
+
+    # Verify in-pass OOF predictions match predicting each held-out fold with its trained booster.
+    oof = res_batched["oof_predictions"]
+    assert oof.shape == (len(y),)
+    if objective == "regression":
+        randidx = np.random.RandomState(42).permutation(len(y))
+        splits = np.array_split(randidx, 5)
+        for f_idx, te_idx in enumerate(splits):
+            fold_pred = res_batched["cvbooster"].boosters[f_idx].predict(X[te_idx])
+            np.testing.assert_allclose(oof[te_idx], fold_pred, rtol=1e-9, atol=1e-9)
+
+
+@cuda_only
+@pytest.mark.parametrize("es_mode", ["per_fold", "mean"])
+def test_cv_groupkfold_early_stopping_oof_matches_best_iteration(es_mode):
+    """GroupKFold + early stopping snapshots OOF predictions at exact best_iteration (not post-patience)."""
+    rng = np.random.default_rng(31)
+    X = rng.standard_normal((2000, 20)).astype(np.float32)
+    w = rng.standard_normal(20).astype(np.float32)
+    y = (X @ w + 4.0 * rng.standard_normal(2000)).astype(np.float32)
+    groups = np.repeat(np.arange(20), 100)
+    gkf = flc.GroupKFold(groups=groups, k=5)
+    fids = gkf.fold_ids()
+    ds = flc.Dataset(X, label=y, free_raw_data=False).construct()
+    params = {
+        "objective": "regression",
+        "metric": "rmse",
+        "device_type": "cuda",
+        "quant_mode": "fixedpoint",
+        "max_depth": 6,
+        "num_leaves": 31,
+        "learning_rate": 0.5,
+        "verbose": -1,
+    }
+    res = flc.cv(
+        params,
+        ds,
+        num_boost_round=60,
+        folds=gkf,
+        callbacks=[flc.early_stopping(stopping_rounds=5, verbose=False)],
+        early_stopping_mode=es_mode,
+        return_cvbooster=True,
+        return_oof=True,
+        batched=True,
+    )
+    oof = res["oof_predictions"]
+    assert oof.shape == (2000,)
+
+    boosters = res["cvbooster"].boosters
+    if es_mode == "per_fold":
+        assert "best_iterations" in res
+        best_iters = res["best_iterations"]
+        assert len(best_iters) == 5
+        assert all(1 <= bi <= 60 for bi in best_iters)
+        # Ensure at least one fold actually stopped early so snapshot vs post-patience is exercised.
+        assert any(boosters[f].num_trees() > best_iters[f] for f in range(5))
+        for f in range(5):
+            te_idx = np.flatnonzero(fids == f)
+            expected = boosters[f].predict(X[te_idx], num_iteration=best_iters[f])
+            np.testing.assert_allclose(oof[te_idx], expected, rtol=1e-9, atol=1e-9)
+    else:
+        gbest = res["cvbooster"].best_iteration
+        assert 1 <= gbest <= 60
+        assert any(boosters[f].num_trees() > gbest for f in range(5))
+        for f in range(5):
+            te_idx = np.flatnonzero(fids == f)
+            expected = boosters[f].predict(X[te_idx], num_iteration=gbest)
+            np.testing.assert_allclose(oof[te_idx], expected, rtol=1e-9, atol=1e-9)
+
+
+@cuda_only
+def test_inference_modes_and_lightgbm_format_roundtrip():
+    """Verify margin_mean, prob_mean, rank_mean, members=True, unequal lengths, and model_to_string roundtrip."""
+    X, y = _make_binary_data(n=3000, f=20, seed=37)
+    ds = flc.Dataset(X, label=y, free_raw_data=False).construct()
+    base = {
+        "objective": "binary",
+        "device_type": "cuda",
+        "quant_mode": "fixedpoint",
+        "max_depth": 4,
+        "num_leaves": 15,
+        "learning_rate": 0.1,
+        "verbose": -1,
+    }
+    ens = flc.Ensemble(
+        params=base,
+        members=flc.Bags(k=4, rows=flc.Bootstrap(), seeds="per_member", base_seed=123),
+        overrides={"num_iterations": [8, 12, 10, 15], "lambda_l2": [0.0, 1.0, 5.0, 10.0]},
+        num_boost_round=15,
+    ).fit(ds)
+
+    X_te = X[:500]
+    raw_each = np.column_stack([b.predict(X_te, raw_score=True) for b in ens.boosters_])
+    prob_each = np.column_stack([b.predict(X_te, raw_score=False) for b in ens.boosters_])
+
+    np.testing.assert_allclose(ens.predict(X_te, members=True, raw_score=True), raw_each, rtol=1e-10, atol=1e-10)
+    np.testing.assert_allclose(ens.predict(X_te, members=True, raw_score=False), prob_each, rtol=1e-10, atol=1e-10)
+
+    expected_margin_mean = 1.0 / (1.0 + np.exp(-raw_each.mean(axis=1)))
+    np.testing.assert_allclose(ens.predict(X_te, aggregate="margin_mean"), expected_margin_mean, rtol=1e-10, atol=1e-10)
+
+    w = [0.1, 0.2, 0.3, 0.4]
+    expected_w_margin = 1.0 / (1.0 + np.exp(-(raw_each @ np.asarray(w))))
+    np.testing.assert_allclose(
+        ens.predict(X_te, aggregate="margin_mean", weights=w), expected_w_margin, rtol=1e-10, atol=1e-10
+    )
+
+    np.testing.assert_allclose(ens.predict(X_te, aggregate="prob_mean"), prob_each.mean(axis=1), rtol=1e-10, atol=1e-10)
+
+    rk = ens.predict(X_te, aggregate="rank_mean")
+    assert rk.shape == (500,)
+    assert rk.min() >= 0.0
+    assert rk.max() <= 1.0
+
+    merged = ens.to_booster(aggregate="margin_mean")
+    txt = merged.model_to_string()
+    assert "num_class=1" in txt
+    assert "average_output" not in txt
+    reloaded = flc.Booster(model_str=txt)
+    np.testing.assert_allclose(reloaded.predict(X_te), expected_margin_mean, rtol=1e-9, atol=1e-9)
+
+    rep = ens.cost_report()
+    assert rep["num_members"] == 4
+    assert rep["slots_allocated"] >= 1
+    assert rep["total_trees_trained"] == sum([8, 12, 10, 15])
+    assert rep["padding_trees_for_strided_predict"] == (15 - 8) + (15 - 12) + (15 - 10) + (15 - 15)
+    assert rep["override_classes"]["lambda_l2"] == "free"
+    assert rep["override_classes"]["num_iterations"] == "shape"
+
+
+@cuda_only
+@pytest.mark.parametrize("quant_mode", ["stochastic", "fixedpoint"])
+def test_ensemble_multi_wave_exact_parity(quant_mode):
+    """K=20 (> kMaxConcurrentSlots=16) runs in 2 balanced waves of 10 and matches standalone bit-identically."""
+    X_all, y_all = _make_regression_data(n=3400, f=16, seed=77)
+    X_tr, y_tr, X_te = X_all[:3000], y_all[:3000], X_all[3000:]
+    base = {
+        "objective": "regression",
+        "device_type": "cuda",
+        "max_depth": 4,
+        "num_leaves": 15,
+        "learning_rate": 0.1,
+        "feature_fraction": 0.8,
+        "bagging_fraction": 0.75,
+        "bagging_freq": 1,
+        "quant_mode": quant_mode,
+        "verbosity": -1,
+    }
+    dtrain = flc.Dataset(X_tr, label=y_tr, params=base, free_raw_data=False).construct()
+    ens = flc.Ensemble(
+        params=base,
+        members=flc.Bags(k=20, seeds="per_member", base_seed=300),
+        feature_sampling="per_member",
+        num_boost_round=12,
+    ).fit(dtrain)
+    rep = ens.cost_report()
+    assert rep["num_members"] == 20
+    assert rep["slots_allocated"] == 10
+    assert rep["num_waves_initial"] == 2
+
+    for m_idx in (0, 10, 19):
+        s = 300 + m_idx
+        p = {**base, "bagging_seed": s, "feature_fraction_seed": s, "extra_seed": s}
+        ref = flc.train(p, dtrain, num_boost_round=12)
+        assert _tree_md5(ens.boosters_[m_idx]) == _tree_md5(ref)
+        np.testing.assert_allclose(ens.boosters_[m_idx].predict(X_te), ref.predict(X_te), rtol=1e-12, atol=1e-12)
+
+
+@cuda_only
+@pytest.mark.parametrize(
+    "row_spec",
+    [
+        flc.BalancedRUS(ratio=1.0),
+        flc.BalancedRUS(ratio="auto"),
+        flc.BalancedROS(ratio=1.0, stochastic=True),
+    ],
+)
+def test_ensemble_imbalanced_rus_ros_and_prior_recalibration(row_spec):
+    """BalancedRUS/ROS train diverse members on imbalanced binary data and recalibrate_prior shifts mean prob."""
+    X_all, y_all = _make_binary_data(n=8000, f=16, seed=123, pos_quantile=0.03)
+    X_tr, y_tr = X_all[:6000], y_all[:6000]
+    X_te, y_te = X_all[6000:], y_all[6000:]
+
+    base = {
+        "objective": "binary",
+        "device_type": "cuda",
+        "max_depth": 4,
+        "num_leaves": 15,
+        "learning_rate": 0.1,
+        "feature_fraction": 0.8,
+        "quant_mode": "stochastic",
+        "verbosity": -1,
+    }
+    dtrain = flc.Dataset(X_tr, label=y_tr, params=base, free_raw_data=True).construct()
+    ens = flc.Ensemble(
+        params=base,
+        members=flc.Bags(k=6, rows=row_spec, seeds="per_member", base_seed=42),
+        num_boost_round=20,
+    ).fit(dtrain)
+
+    assert len(ens.boosters_) == 6
+    assert ens.true_prior_ == pytest.approx(float(np.mean(y_tr > 0.5)))
+    assert len(ens.train_priors_) == 6
+    assert all(tp > ens.true_prior_ for tp in ens.train_priors_)
+
+    member_mat = ens.predict(X_te, members=True, raw_score=True)
+    assert member_mat.shape == (len(X_te), 6)
+    assert not np.allclose(member_mat[:, 0], member_mat[:, 1])
+
+    probs_raw = ens.predict(X_te, aggregate="margin_mean")
+    probs_cal = ens.predict(X_te, aggregate="margin_mean", recalibrate_prior=True)
+    assert np.all(np.isfinite(probs_raw))
+    assert np.all(np.isfinite(probs_cal))
+    assert probs_raw[y_te == 1].mean() > probs_raw[y_te == 0].mean() + 0.20
+    # Prior recalibration shifts mean predicted probability down toward true_prior (~3%).
+    assert probs_cal.mean() < probs_raw.mean()
+    assert abs(probs_cal.mean() - ens.true_prior_) < abs(probs_raw.mean() - ens.true_prior_)
+
+    # prob_mean recalibration must match manual per-member prior_odds_shift.
+    prob_mean_cal = ens.predict(X_te, aggregate="prob_mean", recalibrate_prior=True)
+    manual = np.mean(
+        [
+            flc.recalibrate_prior(
+                ens.boosters_[j].predict(X_te, raw_score=False),
+                true_prior=ens.true_prior_,
+                train_prior=ens.train_priors_[j],
+                is_raw_score=False,
+            )
+            for j in range(6)
+        ],
+        axis=0,
+    )
+    np.testing.assert_allclose(prob_mean_cal, manual, rtol=1e-10, atol=1e-10)
+
+
+@cuda_only
+def test_ensemble_extra_trees_and_post_prune_parity():
+    """Ensemble members with extra_trees=True and post_prune_gamma match standalone flc.train bit-for-bit."""
+    X, y = _make_regression_data(n=3000, f=20, seed=51)
+    base = {
+        "objective": "regression",
+        "device_type": "cuda",
+        "quant_mode": "fixedpoint",
+        "max_depth": 5,
+        "num_leaves": 31,
+        "learning_rate": 0.1,
+        "extra_trees": True,
+        "verbose": -1,
+    }
+    ds = flc.Dataset(X, label=y, params=base, free_raw_data=True).construct()
+    gammas = [0.0, 0.5, 2.0]
+    ens = flc.Ensemble(
+        params=base,
+        members=flc.Bags(k=3, seeds="per_member", base_seed=88),
+        overrides={"post_prune_gamma": gammas},
+        num_boost_round=10,
+    ).fit(ds)
+    for k in range(3):
+        s = 88 + k
+        p = {
+            **base,
+            "post_prune_gamma": gammas[k],
+            "bagging_seed": s,
+            "feature_fraction_seed": s,
+            "extra_seed": s,
+        }
+        ref = flc.train(p, ds, num_boost_round=10)
+        assert _tree_md5(ens.boosters_[k]) == _tree_md5(ref)
+
+
+@cuda_only
+def test_ensemble_rejects_immutable_override():
+    """Overriding immutable dataset/global params raises FalcataError."""
+    X, y = _make_regression_data(n=512, f=8, seed=61)
+    ens = flc.Ensemble(
+        params={"objective": "regression", "device_type": "cuda", "verbose": -1},
+        members=2,
+        overrides={"objective": ["regression", "binary"]},
+        num_boost_round=3,
+    )
+    with pytest.raises(flc.basic.FalcataError, match="immutable"):
+        ens.fit(X, y)
+
+
+@cuda_only
+def test_ensemble_zero_copy_tomek_links_and_base_row_mult():
+    """tomek_links=True and explicit base_row_mult compose zero-copy with member policies bit-identically."""
+    X, y = _make_binary_data(n=1500, f=12, seed=99, pos_quantile=0.08)
+    base = {
+        "objective": "binary",
+        "device_type": "cuda",
+        "max_depth": 4,
+        "num_leaves": 15,
+        "min_data_in_leaf": 5,
+        "feature_pre_filter": False,
+        "learning_rate": 0.1,
+        "quant_mode": "fixedpoint",
+        "verbosity": -1,
+    }
+
+    # Path A: Bags(..., tomek_links=True) on raw (X, y)
+    ens_a = flc.Ensemble(
+        params=base,
+        members=flc.Bags(k=4, rows=flc.BalancedRUS(0.5), tomek_links=True, base_seed=7),
+        num_boost_round=12,
+    ).fit(X, y)
+    rep = ens_a.cost_report()
+    assert rep["tomek_rows_removed"] > 0
+    assert rep["tomek_ms"] >= 0.0
+
+    # Path B: Precomputed keep_mult passed as base_row_mult on an already-constructed Dataset(free_raw_data=True)
+    keep_mult, _, _ = flc.find_tomek_links(X, y, standardize=True, remove="majority", device="auto")
+    ds = flc.Dataset(X, label=y, params=base, free_raw_data=True).construct()
+    ens_b = flc.Ensemble(
+        params=base,
+        members=flc.Bags(k=4, rows=flc.BalancedRUS(0.5), tomek_links=False, base_seed=7),
+        num_boost_round=12,
+    ).fit(ds, base_row_mult=keep_mult)
+
+    # Zero-copy Path A and Path B must produce identical trees!
+    for k in range(4):
+        assert _tree_md5(ens_a.boosters_[k]) == _tree_md5(ens_b.boosters_[k])
+    np.testing.assert_allclose(ens_a.predict(X[:200]), ens_b.predict(X[:200]), rtol=1e-12, atol=1e-12)
+
+
+def test_merge_boosters_rejects_incompatible_models():
+    """merge_boosters rejects RF average_output boosters and mismatched objectives/sigmoids."""
+    X, y = _make_binary_data(n=400, f=8, seed=101)
+    ds = flc.Dataset(X, label=y, params={"device_type": "cpu"}).construct()
+    b_reg = flc.train({"objective": "regression", "device_type": "cpu", "verbose": -1}, ds, num_boost_round=3)
+    b_bin1 = flc.train(
+        {"objective": "binary", "sigmoid": 1.0, "device_type": "cpu", "verbose": -1}, ds, num_boost_round=3
+    )
+    b_bin2 = flc.train(
+        {"objective": "binary", "sigmoid": 2.0, "device_type": "cpu", "verbose": -1}, ds, num_boost_round=3
+    )
+    b_rf = flc.train(
+        {
+            "boosting": "rf",
+            "bagging_fraction": 0.8,
+            "bagging_freq": 1,
+            "feature_fraction": 0.8,
+            "device_type": "cpu",
+            "verbose": -1,
+        },
+        ds,
+        num_boost_round=3,
+    )
+
+    with pytest.raises(flc.basic.FalcataError, match="average_output"):
+        flc.merge_boosters([b_rf, b_rf])
+    with pytest.raises(flc.basic.FalcataError, match="objective"):
+        flc.merge_boosters([b_reg, b_bin1], strided_members=False)
+    with pytest.raises(flc.basic.FalcataError, match="objective"):
+        flc.merge_boosters([b_bin1, b_bin2], strided_members=False)
+    # Strided merge rejects mismatched objective families, while allowing per-member sigmoid differences.
+    with pytest.raises(flc.basic.FalcataError, match="objective family"):
+        flc.merge_boosters([b_reg, b_bin1], strided_members=True)
+    strided_sig = flc.merge_boosters([b_bin1, b_bin2], strided_members=True)
+    assert strided_sig.predict(X[:16], raw_score=True).shape == (16, 2)
+
+    # merge_boosters defaults to use_best_iteration=True when boosters carry best_iteration > 0.
+    b_es1 = flc.train({"objective": "regression", "device_type": "cpu", "verbose": -1}, ds, num_boost_round=6)
+    b_es2 = flc.train({"objective": "regression", "device_type": "cpu", "verbose": -1}, ds, num_boost_round=6)
+    b_es1.best_iteration = 2
+    b_es2.best_iteration = 4
+    expected_best = 0.5 * (b_es1.predict(X[:32], num_iteration=2) + b_es2.predict(X[:32], num_iteration=4))
+    expected_all = 0.5 * (b_es1.predict(X[:32], num_iteration=-1) + b_es2.predict(X[:32], num_iteration=-1))
+    np.testing.assert_allclose(
+        flc.merge_boosters([b_es1, b_es2]).predict(X[:32]), expected_best, rtol=1e-10, atol=1e-10
+    )
+    np.testing.assert_allclose(
+        flc.merge_boosters([b_es1, b_es2], use_best_iteration=False).predict(X[:32]),
+        expected_all,
+        rtol=1e-10,
+        atol=1e-10,
+    )
+
+
+def test_cv_rejects_batched_only_options_on_cpu_fallback():
+    """Requesting return_oof or per_fold ES on CPU raises FalcataError instead of silently dropping them."""
+    X, y = _make_regression_data(n=200, f=8, seed=105)
+    ds = flc.Dataset(X, label=y, params={"device_type": "cpu"}).construct()
+    with pytest.raises(flc.basic.FalcataError, match="return_oof"):
+        flc.cv(
+            {"objective": "regression", "device_type": "cpu", "verbose": -1},
+            ds,
+            num_boost_round=5,
+            nfold=3,
+            stratified=False,
+            return_oof=True,
+        )
+    with pytest.raises(flc.basic.FalcataError, match="early_stopping_mode"):
+        flc.cv(
+            {"objective": "regression", "device_type": "cpu", "verbose": -1},
+            ds,
+            num_boost_round=5,
+            nfold=3,
+            stratified=False,
+            early_stopping_mode="per_fold",
+        )
+
+
+@cuda_only
+def test_ensemble_predict_respects_best_iteration_and_fold_validation():
+    """Ensemble.predict / to_booster respect best_iteration by default and validate fold_ids / overrides."""
+    rng = np.random.default_rng(111)
+    X = rng.standard_normal((1500, 16)).astype(np.float32)
+    w = rng.standard_normal(16).astype(np.float32)
+    y = (X @ w + 4.0 * rng.standard_normal(1500)).astype(np.float32)
+    fids = (np.arange(len(y)) % 4).astype(np.uint8)
+    base = {
+        "objective": "regression",
+        "metric": "l2",
+        "device_type": "cuda",
+        "quant_mode": "fixedpoint",
+        "max_depth": 6,
+        "num_leaves": 31,
+        "learning_rate": 0.5,
+        "verbose": -1,
+    }
+    ens = flc.Ensemble(params=base, members=flc.Bags(k=4, base_seed=7), num_boost_round=50).fit(
+        X, y, fold_ids=fids, early_stopping_rounds=4, early_stopping_mode="per_fold", return_oof=True
+    )
+    assert any(ens.boosters_[k].num_trees() > ens.best_iterations_[k] for k in range(4))
+
+    X_te = X[:200]
+    expected_best = np.mean(
+        [ens.boosters_[k].predict(X_te, num_iteration=ens.best_iterations_[k]) for k in range(4)],
+        axis=0,
+    )
+    expected_all = np.mean([ens.boosters_[k].predict(X_te, num_iteration=-1) for k in range(4)], axis=0)
+    np.testing.assert_allclose(ens.predict(X_te, use_best_iteration=True), expected_best, rtol=1e-10, atol=1e-10)
+    np.testing.assert_allclose(ens.predict(X_te, use_best_iteration=False), expected_all, rtol=1e-10, atol=1e-10)
+    np.testing.assert_allclose(
+        ens.to_booster(use_best_iteration=True).predict(X_te), expected_best, rtol=1e-10, atol=1e-10
+    )
+
+    # Validation checks: mismatched k, rows + fold_ids, ES without fold_ids, shared_per_iter + feature_fraction override.
+    with pytest.raises(ValueError, match="Bags.k"):
+        flc.Ensemble(params=base, members=3, num_boost_round=5).fit(X, y, fold_ids=fids)
+    with pytest.raises(ValueError, match="Cannot combine fold_ids"):
+        flc.Ensemble(params=base, members=flc.Bags(k=4, rows=flc.Bootstrap()), num_boost_round=5).fit(
+            X, y, fold_ids=fids
+        )
+    with pytest.raises(ValueError, match="early_stopping_rounds"):
+        flc.Ensemble(params=base, members=4, num_boost_round=5).fit(X, y, early_stopping_rounds=3)
+    with pytest.raises(flc.basic.FalcataError, match="shared_per_iter"):
+        flc.Ensemble(
+            params=base,
+            members=2,
+            overrides={"feature_fraction": [0.5, 0.8]},
+            feature_sampling="shared_per_iter",
+            num_boost_round=5,
+        ).fit(X, y)
+
+
+@cuda_only
+def test_cv_strict_fold_complement_and_unsupported_params_rejected():
+    """Batched CV rejects overlapping/non-complement fold splits and unsupported goss/reg_sqrt/init_score."""
+    X, y = _make_regression_data(n=400, f=10, seed=117)
+    ds = flc.Dataset(X, label=y, params={"device_type": "cuda"}).construct()
+    bad_folds = [
+        (np.concatenate([np.arange(0, 199), [0]]), np.arange(200, 400)),  # duplicate in train, missing 199
+        (np.arange(200, 400), np.arange(0, 200)),
+    ]
+    with pytest.raises(flc.basic.FalcataError, match="complement"):
+        flc.cv(
+            {"objective": "regression", "device_type": "cuda", "verbose": -1},
+            ds,
+            num_boost_round=3,
+            folds=bad_folds,
+            batched=True,
+        )
+    with pytest.raises(flc.basic.FalcataError, match="data_sample_strategy"):
+        flc.cv(
+            {"objective": "regression", "device_type": "cuda", "data_sample_strategy": "goss", "verbose": -1},
+            ds,
+            num_boost_round=3,
+            nfold=3,
+            stratified=False,
+            batched=True,
+        )
+    with pytest.raises(flc.basic.FalcataError, match="reg_sqrt"):
+        flc.cv(
+            {"objective": "regression", "device_type": "cuda", "reg_sqrt": True, "verbose": -1},
+            ds,
+            num_boost_round=3,
+            nfold=3,
+            stratified=False,
+            batched=True,
+        )
+
+
+@cuda_only
+def test_ensemble_weighted_true_prior_recalibration():
+    """true_prior_ honors Dataset sample weights consistently with member train_priors_."""
+    X, y = _make_binary_data(n=2000, f=12, seed=121, pos_quantile=0.05)
+    weights = np.where(y > 0, 3.0, 1.0).astype(np.float32)
+    ds = flc.Dataset(X, label=y, weight=weights, params={"device_type": "cuda"}).construct()
+    base = {
+        "objective": "binary",
+        "device_type": "cuda",
+        "max_depth": 4,
+        "num_leaves": 15,
+        "learning_rate": 0.1,
+        "verbose": -1,
+    }
+    ens = flc.Ensemble(
+        params=base, members=flc.Bags(k=3, rows=flc.BalancedRUS(1.0), base_seed=11), num_boost_round=10
+    ).fit(ds)
+    expected_prior = float(np.sum(weights * (y > 0)) / np.sum(weights))
+    assert ens.true_prior_ == pytest.approx(expected_prior, rel=1e-6)
+    preds = ens.predict(X[:100], recalibrate_prior=True)
+    assert np.all(np.isfinite(preds))
+
+
+@cuda_only
+def test_cv_multi_wave_lockstep_mean_early_stopping():
+    """K=18 (> kMaxConcurrentSlots=16) CV with mean early stopping exercises the multi-wave lockstep path."""
+    rng = np.random.default_rng(131)
+    X = rng.standard_normal((1800, 12)).astype(np.float32)
+    w = rng.standard_normal(12).astype(np.float32)
+    y = (X @ w + 4.0 * rng.standard_normal(1800)).astype(np.float32)
+    ds = flc.Dataset(X, label=y, params={"device_type": "cuda"}).construct()
+    res = flc.cv(
+        {
+            "objective": "regression",
+            "metric": "l2",
+            "device_type": "cuda",
+            "quant_mode": "stochastic",
+            "max_depth": 4,
+            "num_leaves": 15,
+            "learning_rate": 0.5,
+            "verbose": -1,
+        },
+        ds,
+        num_boost_round=40,
+        nfold=18,
+        stratified=False,
+        callbacks=[flc.early_stopping(stopping_rounds=4, verbose=False)],
+        early_stopping_mode="mean",
+        return_cvbooster=True,
+        return_oof=True,
+        batched=True,
+    )
+    gbest = res["cvbooster"].best_iteration
+    assert 1 <= gbest <= 40
+    assert len(res["valid l2-mean"]) == gbest
+    assert res["oof_predictions"].shape == (1800,)
+    assert np.all(np.isfinite(res["oof_predictions"]))
+
+
+def test_merge_boosters_preserves_pandas_categorical():
+    """merge_boosters preserves compatible pandas_categorical metadata and rejects mismatches."""
+    pd = pytest.importorskip("pandas")
+    rng = np.random.default_rng(141)
+    n = 300
+    cats = ["alpha", "beta", "gamma"]
+    cat_vals = rng.choice(cats, size=n)
+    x_num = rng.standard_normal(n).astype(np.float32)
+    effects = {"alpha": -2.0, "beta": 0.5, "gamma": 3.0}
+    y = (x_num + np.array([effects[c] for c in cat_vals]) + 0.1 * rng.standard_normal(n)).astype(np.float32)
+    df = pd.DataFrame({"x": x_num, "cat": pd.Categorical(cat_vals, categories=cats)})
+    ds = flc.Dataset(df, label=y, params={"device_type": "cpu"}).construct()
+    params = {"objective": "regression", "device_type": "cpu", "max_depth": 4, "num_leaves": 15, "verbose": -1}
+    b0 = flc.train({**params, "seed": 1}, ds, num_boost_round=10)
+    b1 = flc.train({**params, "seed": 2}, ds, num_boost_round=10)
+
+    merged = flc.merge_boosters([b0, b1])
+    assert merged.pandas_categorical == b0.pandas_categorical == [cats]
+
+    # Reordered / subsetted categories must align to training categories during prediction.
+    df_reordered = pd.DataFrame(
+        {
+            "x": np.array([0.2, -0.5, 1.0, -0.1], dtype=np.float32),
+            "cat": pd.Categorical(["gamma", "alpha", "gamma", "alpha"], categories=["gamma", "alpha"]),
+        }
+    )
+    expected = 0.5 * (b0.predict(df_reordered) + b1.predict(df_reordered))
+    np.testing.assert_allclose(merged.predict(df_reordered), expected, rtol=1e-6, atol=1e-6)
+
+    # Incompatible pandas_categorical metadata must be rejected.
+    df_other = pd.DataFrame({"x": x_num, "cat": pd.Categorical(cat_vals, categories=["gamma", "beta", "alpha"])})
+    b_other = flc.train(
+        {**params, "seed": 3},
+        flc.Dataset(df_other, label=y, params={"device_type": "cpu"}).construct(),
+        num_boost_round=10,
+    )
+    with pytest.raises(ValueError, match="pandas_categorical"):
+        flc.merge_boosters([b0, b_other])
+
+    b_numpy = flc.train(
+        {**params, "seed": 4},
+        flc.Dataset(np.column_stack([x_num, np.zeros(n)]), label=y, params={"device_type": "cpu"}).construct(),
+        num_boost_round=5,
+    )
+    with pytest.raises(ValueError, match="pandas_categorical"):
+        flc.merge_boosters([b0, b_numpy])
+
+
+def test_cv_rejects_early_stopping_min_iterations_when_batched():
+    """batched=True rejects early_stopping(..., min_iterations>0) instead of ignoring warmup."""
+    X, y = _make_regression_data(n=300, f=8, seed=151)
+    ds = flc.Dataset(X, label=y)
+    with pytest.raises(flc.basic.FalcataError, match="min_iterations"):
+        flc.cv(
+            {"objective": "regression", "device_type": "cuda", "verbose": -1},
+            ds,
+            num_boost_round=15,
+            nfold=3,
+            stratified=False,
+            callbacks=[flc.early_stopping(stopping_rounds=2, min_iterations=6, verbose=False)],
+            batched=True,
+        )
+
+
+@cuda_only
+def test_cuda_ensemble_and_cv_preserve_pandas_categorical():
+    """CUDA Ensemble and batched cv() preserve Dataset.pandas_categorical on member and merged boosters."""
+    pd = pytest.importorskip("pandas")
+    rng = np.random.default_rng(161)
+    n = 400
+    cats = ["alpha", "beta", "gamma"]
+    cat_vals = rng.choice(cats, size=n)
+    x_num = rng.standard_normal(n).astype(np.float32)
+    effects = {"alpha": -2.0, "beta": 0.5, "gamma": 3.0}
+    y = (x_num + np.array([effects[c] for c in cat_vals]) + 0.1 * rng.standard_normal(n)).astype(np.float32)
+    df = pd.DataFrame({"x": x_num, "cat": pd.Categorical(cat_vals, categories=cats)})
+    ds = flc.Dataset(df, label=y, params={"device_type": "cuda"}).construct()
+
+    params = {
+        "objective": "regression",
+        "device_type": "cuda",
+        "max_depth": 4,
+        "num_leaves": 15,
+        "learning_rate": 0.1,
+        "verbose": -1,
+    }
+    ens = flc.Ensemble(params=params, members=flc.Bags(k=2, base_seed=5), num_boost_round=10).fit(ds)
+    for b in ens.boosters_:
+        assert b.pandas_categorical == [cats]
+    assert ens.to_booster().pandas_categorical == [cats]
+
+    df_reordered = pd.DataFrame(
+        {
+            "x": np.array([0.2, -0.5, 1.0, -0.1], dtype=np.float32),
+            "cat": pd.Categorical(["gamma", "alpha", "gamma", "alpha"], categories=["gamma", "alpha"]),
+        }
+    )
+    expected = np.mean([b.predict(df_reordered) for b in ens.boosters_], axis=0)
+    np.testing.assert_allclose(ens.predict(df_reordered), expected, rtol=1e-6, atol=1e-6)
+
+    cv_res = flc.cv(params, ds, num_boost_round=8, nfold=3, stratified=False, return_cvbooster=True, batched=True)
+    for b in cv_res["cvbooster"].boosters:
+        assert b.pandas_categorical == [cats]
+
+
+@cuda_only
+def test_cuda_cv_early_stopping_min_iterations_auto_falls_back():
+    """Under batched='auto', early_stopping(..., min_iterations=N) falls back to legacy CV and honors warmup."""
+    rng = np.random.default_rng(171)
+    X = rng.standard_normal((300, 8)).astype(np.float32)
+    y = rng.standard_normal(300).astype(np.float32)
+    ds = flc.Dataset(X, label=y, params={"device_type": "cuda"}).construct()
+    res = flc.cv(
+        {
+            "objective": "regression",
+            "metric": "l2",
+            "device_type": "cuda",
+            "learning_rate": 0.9,
+            "max_depth": 4,
+            "num_leaves": 15,
+            "verbose": -1,
+        },
+        ds,
+        num_boost_round=20,
+        nfold=3,
+        stratified=False,
+        callbacks=[flc.early_stopping(stopping_rounds=2, min_iterations=8, verbose=False)],
+        batched="auto",
+    )
+    # With pure noise and lr=0.9, validation loss degrades immediately; warmup must keep best_iteration >= 8.
+    assert len(res["valid l2-mean"]) >= 8
+
+
+def test_cv_rejects_opencl_gpu_when_batched():
+    """batched=True rejects device_type='gpu' (OpenCL) before touching CUDA."""
+    X, y = _make_regression_data(n=6, f=4, seed=181)
+    ds = flc.Dataset(X, label=y)
+    with pytest.raises(flc.basic.FalcataError, match="not CUDA"):
+        flc.cv(
+            {"objective": "regression", "device_type": "gpu", "verbose": -1},
+            ds,
+            num_boost_round=5,
+            nfold=3,
+            stratified=False,
+            batched=True,
+        )
+
+
+@cuda_only
+def test_cuda_cv_rejects_empty_nfold_and_rearms_early_stopping_callback():
+    """batched=True rejects nfold > num_data and honors reused early_stopping callbacks."""
+    X, y = _make_regression_data(n=6, f=4, seed=182)
+    ds = flc.Dataset(X, label=y, params={"device_type": "cuda"}).construct()
+    with pytest.raises(flc.basic.FalcataError, match="exceeds num_data"):
+        flc.cv(
+            {"objective": "regression", "device_type": "cuda", "verbose": -1},
+            ds,
+            num_boost_round=5,
+            nfold=8,
+            stratified=False,
+            batched=True,
+        )
+
+    # Simulate a callback previously disabled by a run with no validation sets:
+    # batched CV must re-arm it based on stopping_rounds rather than skipping it.
+    reused_cb = flc.early_stopping(stopping_rounds=2, min_iterations=4, verbose=False)
+    reused_cb.enabled = False
+    with pytest.raises(flc.basic.FalcataError, match="min_iterations"):
+        flc.cv(
+            {"objective": "regression", "device_type": "cuda", "verbose": -1},
+            ds,
+            num_boost_round=10,
+            nfold=3,
+            stratified=False,
+            callbacks=[reused_cb],
+            batched=True,
+        )
+
+
+@cuda_only
+def test_ensemble_fold_validation_rejects_unsupported_or_multiple_metrics():
+    """Ensemble.fit(..., fold_ids=...) rejects unsupported or multi-metric configs instead of substituting defaults."""
+    X, y = _make_binary_data(n=120, f=6, seed=191)
+    fids = (np.arange(len(y)) % 3).astype(np.uint8)
+
+    ens_bad = flc.Ensemble(
+        params={"objective": "binary", "metric": "auc", "device_type": "cuda", "verbose": -1},
+        members=3,
+        num_boost_round=5,
+    )
+    with pytest.raises(ValueError, match="does not support metric"):
+        ens_bad.fit(X, y, fold_ids=fids)
+
+    ens_multi = flc.Ensemble(
+        params={
+            "objective": "binary",
+            "metric": ["binary_logloss", "binary_focal"],
+            "device_type": "cuda",
+            "verbose": -1,
+        },
+        members=3,
+        num_boost_round=5,
+    )
+    with pytest.raises(ValueError, match="at most one metric"):
+        ens_multi.fit(X, y, fold_ids=fids)
+
+
+@cuda_only
+def test_ensemble_fit_applies_params_before_constructing_dataset():
+    """Ensemble.fit(Dataset(X, y)) applies self.params (e.g. max_bin) before constructing the Dataset."""
+    X, y = _make_regression_data(n=512, f=8, seed=201)
+    params = {
+        "objective": "regression",
+        "device_type": "cuda",
+        "quant_mode": "fixedpoint",
+        "max_bin": 15,
+        "max_depth": 4,
+        "num_leaves": 15,
+        "learning_rate": 0.1,
+        "verbose": -1,
+    }
+    ds = flc.Dataset(X, label=y)
+    ens_arr = flc.Ensemble(params=params, members=flc.Bags(k=2, base_seed=9), num_boost_round=8).fit(X, y)
+    ens_ds = flc.Ensemble(params=params, members=flc.Bags(k=2, base_seed=9), num_boost_round=8).fit(ds)
+    assert ds.feature_num_bin(0) <= 15
+    for b_arr, b_ds in zip(ens_arr.boosters_, ens_ds.boosters_, strict=True):
+        assert _tree_md5(b_arr) == _tree_md5(b_ds)
+    np.testing.assert_allclose(ens_arr.predict(X[:64]), ens_ds.predict(X[:64]), rtol=1e-12, atol=1e-12)
+
+
+@cuda_only
+def test_cv_multi_wave_lockstep_fixedpoint_matches_standalone():
+    """Multi-wave lockstep CV (K=18 > 16 slots) with mean ES + fixedpoint preserves per-fold error-feedback state."""
+    rng = np.random.default_rng(209)
+    X = rng.standard_normal((1800, 12)).astype(np.float32)
+    w = rng.standard_normal(12).astype(np.float32)
+    y = (X @ w + 0.5 * rng.standard_normal(1800)).astype(np.float32)
+    ds = flc.Dataset(X, label=y, params={"device_type": "cuda"}).construct()
+    params = {
+        "objective": "regression",
+        "metric": "l2",
+        "device_type": "cuda",
+        "quant_mode": "fixedpoint",
+        "max_depth": 4,
+        "num_leaves": 15,
+        "learning_rate": 0.15,
+        "verbose": -1,
+    }
+    res = flc.cv(
+        params,
+        ds,
+        num_boost_round=12,
+        nfold=18,
+        stratified=False,
+        shuffle=False,
+        callbacks=[flc.early_stopping(stopping_rounds=100, verbose=False)],
+        early_stopping_mode="mean",
+        return_cvbooster=True,
+        batched=True,
+    )
+    boosters = res["cvbooster"].boosters
+    assert len(boosters) == 18
+
+    # Check folds from both wave 1 (fold 0, evicted/restored each iter) and wave 2 (fold 17)
+    splits = np.array_split(np.arange(1800), 18)
+    for fold_idx in (0, 1, 16, 17):
+        mask = np.ones(1800, dtype=np.uint8)
+        mask[splits[fold_idx]] = 0
+        ref = flc.train(params, ds, num_boost_round=12, row_mult=mask)
+        assert _tree_md5(boosters[fold_idx]) == _tree_md5(ref), f"fixedpoint EF mismatch on fold {fold_idx}"
+        np.testing.assert_allclose(boosters[fold_idx].predict(X[:64]), ref.predict(X[:64]), rtol=1e-12, atol=1e-12)
+
+
+@cuda_only
+def test_ensemble_multi_wave_stochastic_per_member_seed_and_quant_immutables():
+    """Multi-wave stochastic ensembles update per-member discretizer seeds and reject quant config overrides."""
+    X, y = _make_regression_data(n=1024, f=10, seed=221)
+    ds = flc.Dataset(X, label=y, params={"device_type": "cuda"}).construct()
+    base = {
+        "objective": "regression",
+        "device_type": "cuda",
+        "quant_mode": "stochastic",
+        "max_depth": 4,
+        "num_leaves": 15,
+        "learning_rate": 0.1,
+        "verbose": -1,
+    }
+    # Overriding quantization structure parameters must be rejected as immutable.
+    for key, val in [("num_grad_quant_bins", [4, 8]), ("stochastic_rounding", [True, False])]:
+        ens_bad = flc.Ensemble(params=base, members=2, overrides={key: val}, num_boost_round=4)
+        with pytest.raises(flc.basic.FalcataError, match="immutable"):
+            ens_bad.fit(ds)
+
+    # K=18 > 16 slots with distinct per-member `seed` overrides: wave-2 members must use their own
+    # discretizer random seed rather than inheriting wave-1's seed.
+    seeds = [500 + k * 17 for k in range(18)]
+    ens = flc.Ensemble(
+        params=base,
+        members=flc.Bags(k=18, base_seed=31),
+        overrides={"seed": seeds},
+        num_boost_round=10,
+    ).fit(ds)
+    for k in (0, 16, 17):
+        ref_params = {
+            **base,
+            "seed": seeds[k],
+            "bagging_seed": 31 + k,
+            "extra_seed": 31 + k,
+            "feature_fraction_seed": 31 + k,
+        }
+        ref = flc.train(ref_params, ds, num_boost_round=10)
+        assert _tree_md5(ens.boosters_[k]) == _tree_md5(ref), f"stochastic seed mismatch on member {k}"
+        np.testing.assert_allclose(ens.boosters_[k].predict(X[:64]), ref.predict(X[:64]), rtol=1e-12, atol=1e-12)
+
+
+def test_average_normalized_ranks_handles_ties_and_constants():
+    """Tie-averaged rank normalization assigns equal ranks to equal predictions and 0.5 to constant outputs."""
+    rank_fn = flc.ensemble._average_normalized_ranks
+    np.testing.assert_allclose(rank_fn(np.array([10.0, 20.0, 30.0])), [0.0, 0.5, 1.0])
+    np.testing.assert_allclose(rank_fn(np.array([10.0, 20.0, 20.0, 30.0])), [0.0, 0.5, 0.5, 1.0])
+    np.testing.assert_allclose(rank_fn(np.array([5.0, 5.0, 5.0, 5.0])), [0.5, 0.5, 0.5, 0.5])
+    np.testing.assert_allclose(rank_fn(np.array([42.0])), [0.0])
+
+
+@cuda_only
+def test_ensemble_predict_iteration_range_and_tied_rank_mean():
+    """Ensemble.predict applies num_iteration/start_iteration per member and assigns equal ranks to ties."""
+    X, y = _make_regression_data(n=512, f=8, seed=231)
+    ds = flc.Dataset(X, label=y, params={"device_type": "cuda"}).construct()
+    params = {
+        "objective": "regression",
+        "device_type": "cuda",
+        "max_depth": 4,
+        "num_leaves": 15,
+        "learning_rate": 0.1,
+        "verbose": -1,
+    }
+    ens = flc.Ensemble(params=params, members=flc.Bags(k=3, base_seed=19), num_boost_round=16).fit(ds)
+
+    X_eval = X[:32]
+    # Per-member num_iteration and start_iteration must match mean of individual booster predictions
+    pred_n6 = ens.predict(X_eval, num_iteration=6)
+    expected_n6 = np.mean([b.predict(X_eval, num_iteration=6) for b in ens.boosters_], axis=0)
+    np.testing.assert_allclose(pred_n6, expected_n6, rtol=1e-10, atol=1e-10)
+
+    pred_s4_n5 = ens.predict(X_eval, start_iteration=4, num_iteration=5)
+    expected_s4_n5 = np.mean([b.predict(X_eval, start_iteration=4, num_iteration=5) for b in ens.boosters_], axis=0)
+    np.testing.assert_allclose(pred_s4_n5, expected_s4_n5, rtol=1e-10, atol=1e-10)
+
+    # Duplicate rows must receive identical rank_mean predictions
+    X_dup = np.vstack([X_eval[:4], X_eval[:4]])
+    ranks = ens.predict(X_dup, aggregate="rank_mean")
+    np.testing.assert_allclose(ranks[:4], ranks[4:], rtol=0, atol=1e-15)

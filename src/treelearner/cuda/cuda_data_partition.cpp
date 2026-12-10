@@ -815,7 +815,15 @@ void CUDADataPartition::RestoreBagOrder() {
       CanonicalizeIndexBuffers();
     }
     // we need restore the order of indices in cuda_data_indices_
-    CopyFromCUDADeviceToCUDADevice<data_size_t>(cuda_data_indices_.RawData(), used_indices_, static_cast<size_t>(num_used_indices_), __FILE__, __LINE__);
+    if (exec_stream_ != nullptr) {
+      CopyFromCUDADeviceToCUDADeviceAsync<data_size_t>(
+          cuda_data_indices_.RawData(), used_indices_, static_cast<size_t>(num_used_indices_),
+          exec_stream_, __FILE__, __LINE__);
+    } else {
+      CopyFromCUDADeviceToCUDADevice<data_size_t>(
+          cuda_data_indices_.RawData(), used_indices_, static_cast<size_t>(num_used_indices_),
+          __FILE__, __LINE__);
+    }
   }
 }
 
@@ -892,7 +900,15 @@ void CUDADataPartition::SetUsedDataIndices(const data_size_t* used_indices, cons
   num_used_indices_ = num_used_indices;
   used_indices_ = used_indices;
   CanonicalizeIndexBuffers();  // cuda_plan key index_parity_canonical: the copy below rewrites the main array
-  CopyFromCUDADeviceToCUDADevice<data_size_t>(cuda_data_indices_.RawData(), used_indices, static_cast<size_t>(num_used_indices), __FILE__, __LINE__);
+  if (exec_stream_ != nullptr) {
+    CopyFromCUDADeviceToCUDADeviceAsync<data_size_t>(
+        cuda_data_indices_.RawData(), used_indices, static_cast<size_t>(num_used_indices),
+        exec_stream_, __FILE__, __LINE__);
+  } else {
+    CopyFromCUDADeviceToCUDADevice<data_size_t>(
+        cuda_data_indices_.RawData(), used_indices, static_cast<size_t>(num_used_indices),
+        __FILE__, __LINE__);
+  }
   if (!leaf_map_zero_dead_) {  // cuda_plan key leaf_map_no_zero: see SetLeafMapZeroDead
     LaunchFillDataIndexToLeafIndex();
   }

@@ -140,6 +140,7 @@ class CUDAGradientDiscretizer: public GradientDiscretizer, public NCCLInfo {
    *  follow, as the error-feedback residuals are in units of the old bins */
   void SetNumGradQuantBins(const int num_grad_quant_bins) { num_grad_quant_bins_ = num_grad_quant_bins; }
   void SetIteration(const int iter) { iter_ = iter; }
+  void SetRandomSeed(const int random_seed) { random_seed_ = random_seed; }
 
   // Error-feedback accumulation (fixed-point only). num_slots = trees per
   // boosting iteration: iter_ % num_slots addresses this tree's class, so

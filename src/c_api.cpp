@@ -39,8 +39,12 @@
 #include <Falcata/cuda/cuda_row_mult.hpp>
 #endif  // USE_CUDA
 
+#include "boosting/gbdt.h"
 #include "c_api_booster_internal.hpp"
 #include "c_api_internal.hpp"
+#ifdef USE_CUDA
+#include "treelearner/cuda/cuda_ensemble_trainer.hpp"
+#endif  // USE_CUDA
 
 namespace Falcata {
 
@@ -2476,5 +2480,172 @@ int FLC_BuildRowMult(int32_t policy,
     default:
       Log::Fatal("Unknown RowMultPolicy %d", policy);
   }
+  API_END();
+}
+
+int FLC_EnsembleTrainCUDA(
+    DatasetHandle train_data,
+    const char* base_parameters,
+    int num_members,
+    const char* const* member_param_overrides,
+    const int* member_row_policies,
+    const int* member_fold_ids,
+    const double* member_row_params,
+    const int* member_row_stochastic,
+    const uint32_t* member_seeds,
+    const int* member_max_iterations,
+    const uint8_t* fold_ids,
+    const uint8_t* base_row_mult,
+    int shared_feature_sampling,
+    int num_iterations,
+    int early_stopping_rounds,
+    int early_stopping_mode,
+    int return_oof,
+    int oof_raw_score,
+    int valid_metric_kind,
+    BoosterHandle* out_boosters,
+    int* out_best_iterations,
+    int* out_global_best_iteration,
+    int* out_completed_iterations,
+    double* out_valid_metrics,
+    double* out_oof_preds,
+    double* out_member_train_priors,
+    int* out_stats_ints,
+    double* out_stats_doubles) {
+  API_BEGIN();
+#ifdef USE_CUDA
+  using Falcata::CUDAEnsembleTrainer;
+  using Falcata::EnsembleEarlyStoppingMode;
+  using Falcata::EnsembleMemberSpec;
+  using Falcata::EnsembleTrainResult;
+  using Falcata::EnsembleValidMetricKind;
+  using Falcata::RowMultPolicy;
+  CHECK_NOTNULL(train_data);
+  CHECK_GT(num_members, 0);
+  CHECK_NOTNULL(out_boosters);
+  if (valid_metric_kind < static_cast<int>(EnsembleValidMetricKind::kL2) ||
+      valid_metric_kind > static_cast<int>(EnsembleValidMetricKind::kBinaryFocal)) {
+    Log::Fatal("FLC_EnsembleTrainCUDA invalid valid_metric_kind %d.", valid_metric_kind);
+  }
+  const Dataset* ds = reinterpret_cast<const Dataset*>(train_data);
+  std::vector<EnsembleMemberSpec> specs(static_cast<size_t>(num_members));
+  for (int k = 0; k < num_members; ++k) {
+    EnsembleMemberSpec& sp = specs[static_cast<size_t>(k)];
+    if (member_param_overrides != nullptr && member_param_overrides[k] != nullptr) {
+      sp.param_overrides = member_param_overrides[k];
+    }
+    if (member_row_policies != nullptr) {
+      sp.row_policy = static_cast<RowMultPolicy>(member_row_policies[k]);
+    }
+    if (member_fold_ids != nullptr) {
+      sp.fold_id = member_fold_ids[k];
+    }
+    if (member_row_params != nullptr) {
+      sp.row_param = member_row_params[k];
+    }
+    if (member_row_stochastic != nullptr) {
+      sp.row_stochastic = (member_row_stochastic[k] != 0);
+    }
+    if (member_seeds != nullptr) {
+      sp.member_seed = member_seeds[k];
+    }
+    if (member_max_iterations != nullptr) {
+      sp.max_iterations = member_max_iterations[k];
+    }
+  }
+  CUDAEnsembleTrainer trainer(
+      ds, base_parameters != nullptr ? std::string(base_parameters) : std::string(),
+      specs, fold_ids, base_row_mult, shared_feature_sampling != 0);
+  EnsembleTrainResult res = trainer.Train(
+      num_iterations, early_stopping_rounds,
+      static_cast<EnsembleEarlyStoppingMode>(early_stopping_mode),
+      return_oof != 0, oof_raw_score != 0,
+      static_cast<EnsembleValidMetricKind>(valid_metric_kind));
+
+  // Construct all Booster wrappers before releasing handles into out_boosters so no handle leaks on throw.
+  std::vector<std::unique_ptr<Booster>> wrapped(static_cast<size_t>(num_members));
+  for (int k = 0; k < num_members; ++k) {
+    wrapped[static_cast<size_t>(k)].reset(new Booster(std::move(res.models[static_cast<size_t>(k)])));
+  }
+  for (int k = 0; k < num_members; ++k) {
+    out_boosters[k] = wrapped[static_cast<size_t>(k)].release();
+    if (out_best_iterations != nullptr) {
+      out_best_iterations[k] = res.best_iterations[static_cast<size_t>(k)];
+    }
+    if (out_member_train_priors != nullptr) {
+      out_member_train_priors[k] = res.member_train_priors[static_cast<size_t>(k)];
+    }
+  }
+  if (out_global_best_iteration != nullptr) {
+    *out_global_best_iteration = res.global_best_iteration;
+  }
+  if (out_completed_iterations != nullptr) {
+    *out_completed_iterations = res.stats.completed_iterations;
+  }
+  if (out_valid_metrics != nullptr && !res.valid_metrics.empty()) {
+    std::memcpy(out_valid_metrics, res.valid_metrics.data(), res.valid_metrics.size() * sizeof(double));
+  }
+  if (out_oof_preds != nullptr && !res.oof_predictions.empty()) {
+    std::memcpy(out_oof_preds, res.oof_predictions.data(), res.oof_predictions.size() * sizeof(double));
+  }
+  if (out_stats_ints != nullptr) {
+    out_stats_ints[0] = res.stats.num_members;
+    out_stats_ints[1] = res.stats.slots_allocated;
+    out_stats_ints[2] = res.stats.num_waves_initial;
+    out_stats_ints[3] = res.stats.completed_iterations;
+    out_stats_ints[4] = static_cast<int>(res.stats.total_trees_trained);
+    out_stats_ints[5] = static_cast<int>(res.stats.idle_member_steps);
+    out_stats_ints[6] = res.stats.shared_feature_sampling ? 1 : 0;
+  }
+  if (out_stats_doubles != nullptr) {
+    out_stats_doubles[0] = res.stats.peak_vram_mb;
+    out_stats_doubles[1] = res.stats.slot_init_ms;
+    out_stats_doubles[2] = res.stats.train_ms;
+  }
+#else
+  (void)train_data; (void)base_parameters; (void)num_members; (void)member_param_overrides;
+  (void)member_row_policies; (void)member_fold_ids; (void)member_row_params;
+  (void)member_row_stochastic; (void)member_seeds; (void)member_max_iterations;
+  (void)fold_ids; (void)base_row_mult; (void)shared_feature_sampling; (void)num_iterations;
+  (void)early_stopping_rounds; (void)early_stopping_mode; (void)return_oof; (void)oof_raw_score;
+  (void)valid_metric_kind; (void)out_boosters; (void)out_best_iterations;
+  (void)out_global_best_iteration; (void)out_completed_iterations; (void)out_valid_metrics;
+  (void)out_oof_preds; (void)out_member_train_priors; (void)out_stats_ints; (void)out_stats_doubles;
+  Log::Fatal("FLC_EnsembleTrainCUDA requires a CUDA build.");
+#endif  // USE_CUDA
+  API_END();
+}
+
+int FLC_EnsembleMergeBoosters(
+    const BoosterHandle* member_handles,
+    int num_members,
+    const double* weights,
+    const int* num_iterations,
+    int strided_members,
+    BoosterHandle* out_booster) {
+  API_BEGIN();
+  using Falcata::GBDT;
+  CHECK_NOTNULL(member_handles);
+  CHECK_GT(num_members, 0);
+  CHECK_NOTNULL(out_booster);
+  std::vector<const GBDT*> gbdts(static_cast<size_t>(num_members), nullptr);
+  std::vector<double> w(static_cast<size_t>(num_members), 1.0 / static_cast<double>(num_members));
+  std::vector<int> niters;
+  if (num_iterations != nullptr) {
+    niters.assign(num_iterations, num_iterations + num_members);
+  }
+  for (int k = 0; k < num_members; ++k) {
+    CHECK_NOTNULL(member_handles[k]);
+    const Booster* b = reinterpret_cast<const Booster*>(member_handles[k]);
+    const GBDT* g = dynamic_cast<const GBDT*>(b->GetBoosting());
+    CHECK_NOTNULL(g);
+    gbdts[static_cast<size_t>(k)] = g;
+    if (weights != nullptr) {
+      w[static_cast<size_t>(k)] = weights[k];
+    }
+  }
+  std::unique_ptr<GBDT> merged = GBDT::BuildMergedEnsemble(gbdts, w, strided_members != 0, niters);
+  auto out = std::unique_ptr<Booster>(new Booster(std::move(merged)));
+  *out_booster = out.release();
   API_END();
 }

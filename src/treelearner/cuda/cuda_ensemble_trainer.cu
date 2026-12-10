@@ -1,0 +1,315 @@
+/*!
+ * Copyright (c) 2026 Falcata contributors. All rights reserved.
+ * Licensed under the MIT License. See LICENSE file in the project root for license information.
+ */
+#ifdef USE_CUDA
+
+#include "cuda_ensemble_trainer.hpp"
+
+#include <Falcata/cuda/cuda_utils.hu>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+
+namespace Falcata {
+
+namespace {
+
+constexpr int kEnsembleBlock = 256;
+
+__global__ void EnsembleFillDoubleKernel(double* out, const double val, const data_size_t n) {
+  const data_size_t idx = static_cast<data_size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx < n) {
+    out[idx] = val;
+  }
+}
+
+__global__ void EnsembleGatherDoubleKernel(const double* __restrict__ src,
+                                           const data_size_t* __restrict__ indices,
+                                           const data_size_t n,
+                                           double* __restrict__ out) {
+  const data_size_t pos = static_cast<data_size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (pos < n) {
+    out[pos] = src[indices[pos]];
+  }
+}
+
+template <bool WRITE_HESS>
+__global__ void EnsembleRegressionL2GradKernel(
+    const double* __restrict__ scores,
+    const label_t* __restrict__ labels,
+    const label_t* __restrict__ data_weights,
+    const uint8_t* __restrict__ row_mult,
+    const data_size_t first_active_row,
+    const data_size_t num_data,
+    score_t* __restrict__ out_grads,
+    score_t* __restrict__ out_hess) {
+  const data_size_t idx = static_cast<data_size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx >= num_data) {
+    return;
+  }
+  // For excluded rows (row_mult[idx] == 0), write the exact scaled grad/hess of first_active_row
+  // so CUDAGradientDiscretizer's min/max reduction over [0, num_data) sees zero held-out leakage
+  // and matches standalone GBDT::ApplyRowMultToGradients bit-for-bit.
+  const bool excluded = (row_mult != nullptr && row_mult[idx] == 0u);
+  const data_size_t src = excluded ? first_active_row : idx;
+  const uint8_t mult = (row_mult != nullptr) ? row_mult[src] : 1u;
+  score_t g_val;
+  score_t h_val;
+  if (data_weights != nullptr) {
+    const double dw = static_cast<double>(data_weights[src]);
+    g_val = static_cast<score_t>((scores[src] - static_cast<double>(labels[src])) * dw);
+    h_val = static_cast<score_t>(dw);
+  } else {
+    g_val = static_cast<score_t>(scores[src] - static_cast<double>(labels[src]));
+    h_val = static_cast<score_t>(1.0f);
+  }
+  if (mult > 1u) {
+    const float mf = static_cast<float>(mult);
+    g_val = static_cast<score_t>(g_val * mf);
+    h_val = static_cast<score_t>(h_val * mf);
+  }
+  out_grads[idx] = g_val;
+  if constexpr (WRITE_HESS) {
+    out_hess[idx] = h_val;
+  }
+}
+
+__device__ __forceinline__ void EnsembleFocalGradHess(
+    const double score, const int label, const double sigmoid, const double gamma,
+    double* out_g, double* out_h) {
+  const double x = static_cast<double>(label) * sigmoid * score;
+  double pt, qt, log_pt;
+  if (x >= 0.0) {
+    const double emx = exp(-x);
+    const double inv = 1.0 / (1.0 + emx);
+    pt = inv;
+    qt = emx * inv;
+    log_pt = -log1p(emx);
+  } else {
+    const double ex = exp(x);
+    const double inv = 1.0 / (1.0 + ex);
+    pt = ex * inv;
+    qt = inv;
+    log_pt = x - log1p(ex);
+  }
+  const double qg = (gamma == 1.0) ? qt : (gamma == 2.0 ? qt * qt : pow(qt, gamma));
+  *out_g = static_cast<double>(label) * sigmoid * qg * (gamma * pt * log_pt - qt);
+  const double h_exact = sigmoid * sigmoid * pt * qg *
+      (gamma * (qt - gamma * pt) * log_pt + (2.0 * gamma + 1.0) * qt);
+  const double h_gn = sigmoid * sigmoid * pt * qg * qt;
+  *out_h = (h_exact > h_gn) ? h_exact : h_gn;
+}
+
+template <bool USE_FOCAL>
+__global__ void EnsembleBinaryGradKernel(
+    const double* __restrict__ scores,
+    const label_t* __restrict__ labels,
+    const label_t* __restrict__ data_weights,
+    const uint8_t* __restrict__ row_mult,
+    const data_size_t first_active_row,
+    const double sigmoid,
+    const double label_w_neg,
+    const double label_w_pos,
+    const double focal_gamma,
+    const data_size_t num_data,
+    score_t* __restrict__ out_grads,
+    score_t* __restrict__ out_hess) {
+  const data_size_t idx = static_cast<data_size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx >= num_data) {
+    return;
+  }
+  const bool excluded = (row_mult != nullptr && row_mult[idx] == 0u);
+  const data_size_t src = excluded ? first_active_row : idx;
+  const uint8_t mult = (row_mult != nullptr) ? row_mult[src] : 1u;
+  const int is_pos = (labels[src] > 0) ? 1 : 0;
+  const int label = is_pos ? 1 : -1;
+  const double lw = is_pos ? label_w_pos : label_w_neg;
+  const bool use_lw = (label_w_neg != 1.0 || label_w_pos != 1.0);
+
+  score_t g_val;
+  score_t h_val;
+  if constexpr (USE_FOCAL) {
+    double g = 0.0;
+    double h = 0.0;
+    EnsembleFocalGradHess(scores[src], label, sigmoid, focal_gamma, &g, &h);
+    double w = use_lw ? lw : 1.0;
+    if (data_weights != nullptr) {
+      w *= static_cast<double>(data_weights[src]);
+    }
+    g_val = static_cast<score_t>(g * w);
+    h_val = static_cast<score_t>(h * w);
+  } else {
+    const double response = -label * sigmoid / (1.0f + exp(label * sigmoid * scores[src]));
+    const double abs_response = fabs(response);
+    if (data_weights == nullptr) {
+      if (use_lw) {
+        g_val = static_cast<score_t>(response * lw);
+        h_val = static_cast<score_t>(abs_response * (sigmoid - abs_response) * lw);
+      } else {
+        g_val = static_cast<score_t>(response);
+        h_val = static_cast<score_t>(abs_response * (sigmoid - abs_response));
+      }
+    } else {
+      const double dw = static_cast<double>(data_weights[src]);
+      if (use_lw) {
+        g_val = static_cast<score_t>(response * lw * dw);
+        h_val = static_cast<score_t>(abs_response * (sigmoid - abs_response) * lw * dw);
+      } else {
+        g_val = static_cast<score_t>(response * dw);
+        h_val = static_cast<score_t>(abs_response * (sigmoid - abs_response) * dw);
+      }
+    }
+  }
+  if (mult > 1u) {
+    const float mf = static_cast<float>(mult);
+    g_val = static_cast<score_t>(g_val * mf);
+    h_val = static_cast<score_t>(h_val * mf);
+  }
+  out_grads[idx] = g_val;
+  out_hess[idx] = h_val;
+}
+
+__global__ void EnsembleValidLossSumKernel(
+    const double* __restrict__ scores,
+    const label_t* __restrict__ labels,
+    const label_t* __restrict__ data_weights,
+    const data_size_t* __restrict__ valid_indices,
+    const data_size_t num_valid,
+    const int metric_kind,
+    const double sigmoid,
+    const double focal_gamma,
+    const double focal_alpha,
+    double* __restrict__ out_sum_loss) {
+  __shared__ double s_sum[kEnsembleBlock / 32];
+  double acc = 0.0;
+  for (data_size_t pos = static_cast<data_size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+       pos < num_valid;
+       pos += static_cast<data_size_t>(gridDim.x) * blockDim.x) {
+    const data_size_t row = valid_indices[pos];
+    const double w = (data_weights != nullptr) ? static_cast<double>(data_weights[row]) : 1.0;
+    const double s = scores[row];
+    if (metric_kind == static_cast<int>(EnsembleValidMetricKind::kBinaryLogloss)) {
+      const bool is_pos = (labels[row] > 0);
+      const double prob = 1.0 / (1.0 + exp(-sigmoid * s));
+      const double pt = is_pos ? prob : (1.0 - prob);
+      const double pt_safe = (pt > static_cast<double>(kEpsilon)) ? pt : static_cast<double>(kEpsilon);
+      acc += w * (-log(pt_safe));
+    } else if (metric_kind == static_cast<int>(EnsembleValidMetricKind::kBinaryFocal)) {
+      const bool is_pos = (labels[row] > 0);
+      const double prob = 1.0 / (1.0 + exp(-sigmoid * s));
+      const double pt = is_pos ? prob : (1.0 - prob);
+      const double qt = 1.0 - pt;
+      const double pt_safe = (pt > static_cast<double>(kEpsilon)) ? pt : static_cast<double>(kEpsilon);
+      const double mod = (focal_gamma == 0.0) ? 1.0 :
+                         (focal_gamma == 1.0 ? qt : (focal_gamma == 2.0 ? qt * qt : pow(qt, focal_gamma)));
+      const double alpha_w = (focal_alpha >= 0.0) ? (is_pos ? focal_alpha : (1.0 - focal_alpha)) : 1.0;
+      acc += w * (-alpha_w * mod * log(pt_safe));
+    } else {
+      const double diff = s - static_cast<double>(labels[row]);
+      acc += w * diff * diff;
+    }
+  }
+  const int lane = static_cast<int>(threadIdx.x & 31u);
+  const int warp = static_cast<int>(threadIdx.x >> 5);
+  #pragma unroll
+  for (int off = 16; off > 0; off >>= 1) {
+    acc += __shfl_down_sync(0xffffffffu, acc, off);
+  }
+  if (lane == 0) {
+    s_sum[warp] = acc;
+  }
+  __syncthreads();
+  if (warp == 0) {
+    double v = (lane < (kEnsembleBlock / 32)) ? s_sum[lane] : 0.0;
+    #pragma unroll
+    for (int off = 4; off > 0; off >>= 1) {
+      v += __shfl_down_sync(0xffffffffu, v, off);
+    }
+    if (lane == 0) {
+      atomicAdd(out_sum_loss, v);
+    }
+  }
+}
+
+}  // namespace
+
+void EnsembleLaunchFillDouble(double* out, const double val, const data_size_t n, cudaStream_t stream) {
+  if (n <= 0) {
+    return;
+  }
+  const int blocks = CUDABlockCount(n, kEnsembleBlock);
+  EnsembleFillDoubleKernel<<<blocks, kEnsembleBlock, 0, stream>>>(out, val, n);
+  CUDASUCCESS_OR_FATAL(cudaGetLastError());
+}
+
+void EnsembleLaunchGatherDouble(const double* src, const data_size_t* indices, const data_size_t n,
+                                double* out, cudaStream_t stream) {
+  if (n <= 0) {
+    return;
+  }
+  const int blocks = CUDABlockCount(n, kEnsembleBlock);
+  EnsembleGatherDoubleKernel<<<blocks, kEnsembleBlock, 0, stream>>>(src, indices, n, out);
+  CUDASUCCESS_OR_FATAL(cudaGetLastError());
+}
+
+void EnsembleLaunchRegressionL2Gradients(
+    const double* scores, const label_t* labels, const label_t* data_weights,
+    const uint8_t* row_mult, const data_size_t first_active_row, const data_size_t num_data,
+    score_t* out_grads, score_t* out_hess, const bool write_hess, cudaStream_t stream) {
+  if (num_data <= 0) {
+    return;
+  }
+  const int blocks = CUDABlockCount(num_data, kEnsembleBlock);
+  if (write_hess) {
+    EnsembleRegressionL2GradKernel<true><<<blocks, kEnsembleBlock, 0, stream>>>(
+        scores, labels, data_weights, row_mult, first_active_row, num_data, out_grads, out_hess);
+  } else {
+    EnsembleRegressionL2GradKernel<false><<<blocks, kEnsembleBlock, 0, stream>>>(
+        scores, labels, data_weights, row_mult, first_active_row, num_data, out_grads, out_hess);
+  }
+  CUDASUCCESS_OR_FATAL(cudaGetLastError());
+}
+
+void EnsembleLaunchBinaryGradients(
+    const double* scores, const label_t* labels, const label_t* data_weights,
+    const uint8_t* row_mult, const data_size_t first_active_row,
+    const double sigmoid, const double label_w_neg, const double label_w_pos, const double focal_gamma,
+    const data_size_t num_data, score_t* out_grads, score_t* out_hess, cudaStream_t stream) {
+  if (num_data <= 0) {
+    return;
+  }
+  const int blocks = CUDABlockCount(num_data, kEnsembleBlock);
+  if (focal_gamma > 0.0) {
+    EnsembleBinaryGradKernel<true><<<blocks, kEnsembleBlock, 0, stream>>>(
+        scores, labels, data_weights, row_mult, first_active_row,
+        sigmoid, label_w_neg, label_w_pos, focal_gamma, num_data, out_grads, out_hess);
+  } else {
+    EnsembleBinaryGradKernel<false><<<blocks, kEnsembleBlock, 0, stream>>>(
+        scores, labels, data_weights, row_mult, first_active_row,
+        sigmoid, label_w_neg, label_w_pos, 0.0, num_data, out_grads, out_hess);
+  }
+  CUDASUCCESS_OR_FATAL(cudaGetLastError());
+}
+
+void EnsembleLaunchValidLossSum(
+    const double* scores, const label_t* labels, const label_t* data_weights,
+    const data_size_t* valid_indices, const data_size_t num_valid,
+    const EnsembleValidMetricKind metric_kind, const double sigmoid,
+    const double focal_gamma, const double focal_alpha,
+    double* out_sum_loss, cudaStream_t stream) {
+  CUDASUCCESS_OR_FATAL(cudaMemsetAsync(out_sum_loss, 0, sizeof(double), stream));
+  if (num_valid <= 0) {
+    return;
+  }
+  const int blocks = std::min(512, CUDABlockCount(num_valid, kEnsembleBlock));
+  EnsembleValidLossSumKernel<<<blocks, kEnsembleBlock, 0, stream>>>(
+      scores, labels, data_weights, valid_indices, num_valid,
+      static_cast<int>(metric_kind), sigmoid, focal_gamma, focal_alpha, out_sum_loss);
+  CUDASUCCESS_OR_FATAL(cudaGetLastError());
+}
+
+}  // namespace Falcata
+
+#endif  // USE_CUDA

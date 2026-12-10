@@ -1,0 +1,248 @@
+/*!
+ * Copyright (c) 2026 Falcata contributors. All rights reserved.
+ * Licensed under the MIT License. See LICENSE file in the project root for license information.
+ */
+#ifndef FALCATA_SRC_TREELEARNER_CUDA_CUDA_ENSEMBLE_TRAINER_HPP_
+#define FALCATA_SRC_TREELEARNER_CUDA_CUDA_ENSEMBLE_TRAINER_HPP_
+
+#ifdef USE_CUDA
+
+#include <Falcata/config.h>
+#include <Falcata/cuda/cuda_utils.hu>
+#include <Falcata/dataset.h>
+#include <Falcata/objective_function.h>
+#include <Falcata/tree.h>
+
+#include <cstdint>
+#include <deque>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include <Falcata/utils/row_mult.hpp>
+
+#include "../../boosting/gbdt.h"
+#include "../col_sampler.hpp"
+#include "cuda_single_gpu_tree_learner.hpp"
+
+namespace Falcata {
+
+/*! \brief Specification of one member in a batched GPU ensemble / CV run. */
+struct EnsembleMemberSpec {
+  std::string param_overrides;                     // LightGBM-style param overrides merged onto base_params
+  RowMultPolicy row_policy = RowMultPolicy::kAll;  // unified 1-byte-per-row uint8 multiplicity policy
+  int fold_id = -1;                                // holdout fold when row_policy == kFoldMask (0..255)
+  double row_param = 1.0;                          // fraction (kSubsample) or target ratio (kBalancedRUS/kBalancedROS)
+  bool row_stochastic = true;                      // stochastic Poisson draw when row_policy == kBalancedROS
+  uint32_t member_seed = 0;                        // seed for member-level Philox row_mult generation
+  int max_iterations = -1;                         // <= 0 uses global num_iterations
+};
+
+/*! \brief Early stopping policy for batched CV runs. */
+enum class EnsembleEarlyStoppingMode : int {
+  kNone = 0,
+  kMeanAcrossFolds = 1,  // standard LightGBM falcata.cv() semantics
+  kPerFold = 2,          // each fold stops independently and drops out of subsequent rounds
+};
+
+/*! \brief Validation loss metric computed in-pass on held-out CV folds. */
+enum class EnsembleValidMetricKind : int {
+  kL2 = 0,
+  kRMSE = 1,
+  kBinaryLogloss = 2,
+  kBinaryFocal = 3,
+};
+
+/*! \brief Execution & cost diagnostics returned for Ensemble.cost_report(). */
+struct EnsembleRunStats {
+  int num_members = 0;
+  int slots_allocated = 0;
+  int num_waves_initial = 0;
+  int completed_iterations = 0;
+  int64_t total_trees_trained = 0;
+  int64_t idle_member_steps = 0;  // member-steps skipped after early stopping / max_iterations
+  bool shared_feature_sampling = false;
+  double peak_vram_mb = 0.0;
+  double slot_init_ms = 0.0;
+  double train_ms = 0.0;
+};
+
+/*! \brief Output of CUDAEnsembleTrainer::Train. */
+struct EnsembleTrainResult {
+  std::vector<std::unique_ptr<GBDT>> models;      // length K
+  std::vector<int> best_iterations;               // length K (1-based; 0 if no ES)
+  std::vector<double> valid_metrics;              // [completed_iters * K], row-major by iter
+  std::vector<double> oof_predictions;            // length num_data when CV + return_oof
+  std::vector<double> member_train_priors;        // length K (effective positive rate for binary/focal; 0 otherwise)
+  int global_best_iteration = 0;                  // 1-based when kMeanAcrossFolds
+  EnsembleRunStats stats;
+};
+
+/*!
+ * \brief Batched single-GPU ensemble & all-folds-at-once CV trainer.
+ *
+ * Shares ONE immutable GPU Dataset (CUDARowData + base CUDAColumnData) across K independent
+ * boosting chains, executing active members concurrently on per-slot non-blocking CUDA streams
+ * (following CUDAMulticlassTrainer) with device_tree / device_level_graph preserved, unified
+ * 1-byte-per-row uint8 row_mult policies (shared with cuda_row_mult.cu), per-member Config
+ * overrides, Focal Loss support, leakage-free masked gradients, and in-pass OOF scoring &
+ * validation metrics with exact best-iteration OOF snapshots.
+ */
+class CUDAEnsembleTrainer {
+ public:
+  static constexpr int kMaxConcurrentSlots = 16;
+
+  CUDAEnsembleTrainer(const Dataset* train_data, const std::string& base_params,
+                      const std::vector<EnsembleMemberSpec>& members,
+                      const uint8_t* fold_ids,
+                      const uint8_t* base_row_mult,
+                      bool shared_feature_sampling);
+  ~CUDAEnsembleTrainer();
+
+  /*! \brief Train all K members in lockstep up to num_iterations. */
+  EnsembleTrainResult Train(int num_iterations,
+                            int early_stopping_rounds,
+                            EnsembleEarlyStoppingMode es_mode,
+                            bool return_oof,
+                            bool oof_raw_score,
+                            EnsembleValidMetricKind valid_metric_kind = EnsembleValidMetricKind::kL2);
+
+ private:
+  enum class ObjKind { kRegressionL2, kBinary };
+
+  struct MemberState {
+    Config config;
+    EnsembleMemberSpec spec;
+    std::unique_ptr<ColSampler> col_sampler;
+    double init_score = 0.0;
+    double train_prior = 0.0;
+    double learning_rate = 0.1;
+    double label_w_neg = 1.0;
+    double label_w_pos = 1.0;
+    bool need_train = true;
+    int max_iters = 0;
+    bool finished = false;
+    int best_iter = 0;
+    double best_metric = 1e300;
+    int no_improve = 0;
+    int trained_iters = 0;
+
+    // Unified 1-byte-per-row uint8 multiplicity vector on device (length num_data).
+    // has_member_row_mult is true whenever row_policy != kAll or base_row_mult != nullptr.
+    CUDAVector<uint8_t> d_row_mult;
+    bool has_member_row_mult = false;
+    bool has_mult_gt1 = false;
+
+    // Static member-level compacted indices [active | inactive] on device (when has_member_row_mult).
+    CUDAVector<data_size_t> static_indices;
+    data_size_t static_train_cnt = 0;
+    data_size_t first_active_row = 0;
+
+    // Dedicated held-out fold validation row indices (when row_policy == kFoldMask).
+    CUDAVector<data_size_t> valid_indices;
+    data_size_t valid_cnt = 0;
+
+    // Best-iteration OOF score snapshot (length valid_cnt) when CV + return_oof + early stopping.
+    CUDAVector<double> best_oof_scores;
+    bool best_oof_snapshotted = false;
+
+    // Saved per-member fixed-point quantization error-feedback residuals across lockstep waves.
+    std::vector<int8_t> saved_ef_residuals;
+
+    // Dynamic per-iteration bagging buffers (when config.bagging_fraction < 1.0 && bagging_freq > 0).
+    CUDAVector<uint8_t> d_eff_row_mult;
+    CUDAVector<data_size_t> dyn_bag_indices;
+    data_size_t dyn_bag_cnt = 0;
+    data_size_t dyn_first_active_row = 0;
+    bool has_dyn_bag = false;
+
+    // Per-member training + OOB/OOF score array on device (length num_data).
+    CUDAVector<double> cuda_scores;
+
+    // Member's trained trees.
+    std::vector<std::unique_ptr<Tree>> trees;
+  };
+
+  int EnsureSlots(int wanted);
+  size_t Reserve(size_t total) const;
+  void InitMembers(const uint8_t* fold_ids, const uint8_t* base_row_mult);
+  void ComputeMemberStatsAndInitScore(MemberState* m, const std::vector<uint8_t>& host_row_mult) const;
+  void SampleDynamicBagOnStream(MemberState* m, int iter, int slot_idx, cudaStream_t stream);
+
+  const Dataset* train_data_;
+  data_size_t num_data_ = 0;
+  int gpu_device_id_ = 0;
+  std::string base_params_;
+  Config base_config_;
+  ObjKind obj_kind_ = ObjKind::kRegressionL2;
+  bool is_constant_hessian_ = false;
+  bool shared_feature_sampling_ = false;
+  bool has_fold_masks_ = false;
+  bool has_base_row_mult_ = false;
+  bool has_dataset_weights_ = false;
+
+  std::unique_ptr<ObjectiveFunction> template_objective_;
+
+  // Device copies of dataset labels, optional weights, optional fold_ids, optional base_row_mult.
+  CUDAVector<label_t> cuda_labels_;
+  CUDAVector<label_t> cuda_weights_;
+  CUDAVector<uint8_t> cuda_fold_ids_;
+  CUDAVector<uint8_t> cuda_base_row_mult_;
+
+  std::vector<std::unique_ptr<MemberState>> members_;
+  std::unique_ptr<ColSampler> shared_col_sampler_;
+
+  // Concurrent learner slots (each owns its own CUDASingleGPUTreeLearner with private CUDAColumnData view).
+  std::vector<std::unique_ptr<TreeLearner>> owned_slots_;
+  std::vector<CUDASingleGPUTreeLearner*> slots_;
+  std::vector<int> slot_config_owner_;  // member index whose Config is currently loaded in slot w
+  std::vector<bool> slot_trained_;
+  size_t slot_init_bytes_ = 0;
+  size_t slot_tree_bytes_ = 0;
+  bool memory_bound_ = false;
+
+  // Per-slot gradient/hessian & bagging scratch (std::deque never relocates CUDAVector elements).
+  std::deque<CUDAVector<score_t>> slot_grads_;
+  std::deque<CUDAVector<score_t>> slot_hess_;
+  std::deque<CUDAVector<data_size_t>> slot_bag_scratch_;
+  std::deque<CUDAVector<data_size_t>> slot_bag_block_buf_;
+  // 2 data_size_t entries per slot: [2*w] = active_cnt, [2*w + 1] = first_active.
+  data_size_t* pinned_bag_meta_ = nullptr;
+  data_size_t* mapped_bag_meta_dev_ = nullptr;
+
+  // Per-slot synchronization events.
+  std::vector<cudaEvent_t> slot_tree_done_events_;
+  std::vector<cudaEvent_t> slot_oob_done_events_;
+
+  // Metric reduction buffers (pinned host + device partial buffer).
+  CUDAVector<double> cuda_metric_buf_;
+  double* pinned_metric_sums_ = nullptr;
+};
+
+// CUDA kernel launchers defined in cuda_ensemble_trainer.cu
+void EnsembleLaunchFillDouble(double* out, double val, data_size_t n, cudaStream_t stream);
+
+void EnsembleLaunchGatherDouble(const double* src, const data_size_t* indices, data_size_t n,
+                                double* out, cudaStream_t stream);
+
+void EnsembleLaunchRegressionL2Gradients(
+    const double* scores, const label_t* labels, const label_t* data_weights,
+    const uint8_t* row_mult, data_size_t first_active_row, data_size_t num_data,
+    score_t* out_grads, score_t* out_hess, bool write_hess, cudaStream_t stream);
+
+void EnsembleLaunchBinaryGradients(
+    const double* scores, const label_t* labels, const label_t* data_weights,
+    const uint8_t* row_mult, data_size_t first_active_row,
+    double sigmoid, double label_w_neg, double label_w_pos, double focal_gamma,
+    data_size_t num_data, score_t* out_grads, score_t* out_hess, cudaStream_t stream);
+
+void EnsembleLaunchValidLossSum(
+    const double* scores, const label_t* labels, const label_t* data_weights,
+    const data_size_t* valid_indices, data_size_t num_valid,
+    EnsembleValidMetricKind metric_kind, double sigmoid, double focal_gamma, double focal_alpha,
+    double* out_sum_loss, cudaStream_t stream);
+
+}  // namespace Falcata
+
+#endif  // USE_CUDA
+#endif  // FALCATA_SRC_TREELEARNER_CUDA_CUDA_ENSEMBLE_TRAINER_HPP_

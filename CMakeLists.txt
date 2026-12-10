@@ -832,6 +832,8 @@ set(
       src/objective/cuda/cuda_regression_objective.cu
       src/treelearner/cuda/cuda_best_split_finder.cpp
       src/treelearner/cuda/cuda_data_partition.cpp
+      src/treelearner/cuda/cuda_ensemble_trainer.cpp
+      src/treelearner/cuda/cuda_ensemble_trainer.cu
       src/treelearner/cuda/cuda_forest_trainer.cpp
       src/treelearner/cuda/cuda_multiclass_trainer.cpp
       src/treelearner/cuda/cuda_histogram_constructor.cpp

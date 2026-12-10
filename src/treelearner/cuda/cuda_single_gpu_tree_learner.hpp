@@ -120,6 +120,60 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
     forest_row_data_source_ = source;
     multiclass_ef_source_ = source;
   }
+  /*! \brief Before Init: mark an ensemble slot. Shares immutable CUDARowData from source (when non-null) and uses
+   *  a private CUDAColumnData::InitViewOf, while keeping per-slot quant_ef residuals independent across members. */
+  void EnableEnsembleSlot(bool private_column_view, CUDASingleGPUTreeLearner* source = nullptr) {
+    forest_private_column_view_ = private_column_view;
+    forest_row_data_source_ = source;
+    multiclass_ef_source_ = nullptr;
+  }
+  /*! \brief Zero private error-feedback residuals when reusing an ensemble slot for a new wave member. */
+  void ResetDiscretizerErrorFeedback(cudaStream_t stream = nullptr) {
+    if (cuda_gradient_discretizer_ != nullptr &&
+        cuda_gradient_discretizer_->ef_residuals_data() != nullptr &&
+        cuda_gradient_discretizer_->ef_residuals_size() > 0) {
+      CUDASUCCESS_OR_FATAL(cudaMemsetAsync(
+          cuda_gradient_discretizer_->ef_residuals_data(), 0,
+          cuda_gradient_discretizer_->ef_residuals_size() * sizeof(int8_t), stream));
+    }
+  }
+  /*! \brief Copy private error-feedback residuals from device to host before switching an ensemble slot's owner. */
+  void SaveDiscretizerErrorFeedback(std::vector<int8_t>* out, cudaStream_t stream = nullptr) const {
+    if (cuda_gradient_discretizer_ != nullptr &&
+        cuda_gradient_discretizer_->ef_residuals_data() != nullptr &&
+        cuda_gradient_discretizer_->ef_residuals_size() > 0) {
+      const size_t n = cuda_gradient_discretizer_->ef_residuals_size();
+      out->resize(n);
+      CUDASUCCESS_OR_FATAL(cudaMemcpyAsync(
+          out->data(), cuda_gradient_discretizer_->ef_residuals_data(),
+          n * sizeof(int8_t), cudaMemcpyDeviceToHost, stream));
+      SynchronizeCUDAStream(stream, __FILE__, __LINE__);
+    } else {
+      out->clear();
+    }
+  }
+  /*! \brief Restore private error-feedback residuals from host (or zero if empty) when resuming an ensemble member. */
+  void RestoreDiscretizerErrorFeedback(const std::vector<int8_t>& in, cudaStream_t stream = nullptr) {
+    if (cuda_gradient_discretizer_ != nullptr &&
+        cuda_gradient_discretizer_->ef_residuals_data() != nullptr &&
+        cuda_gradient_discretizer_->ef_residuals_size() > 0) {
+      const size_t n = cuda_gradient_discretizer_->ef_residuals_size();
+      if (in.size() == n) {
+        CUDASUCCESS_OR_FATAL(cudaMemcpyAsync(
+            cuda_gradient_discretizer_->ef_residuals_data(), in.data(),
+            n * sizeof(int8_t), cudaMemcpyHostToDevice, stream));
+        SynchronizeCUDAStream(stream, __FILE__, __LINE__);
+      } else {
+        ResetDiscretizerErrorFeedback(stream);
+      }
+    }
+  }
+  /*! \brief Update the discretizer's stochastic-rounding seed when switching an ensemble slot's owner. */
+  void SetDiscretizerRandomSeed(const int seed) {
+    if (cuda_gradient_discretizer_ != nullptr) {
+      cuda_gradient_discretizer_->SetRandomSeed(seed);
+    }
+  }
   /*! \brief Redirect this learner's subcomponents onto a private non-blocking execution stream and tree stream. */
   void EnableMulticlassStream();
   /*! \brief Restore this learner's subcomponents to their default streams. */

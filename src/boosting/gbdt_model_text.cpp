@@ -1223,6 +1223,184 @@ std::unique_ptr<Boosting> GBDT::Clone(int start_iteration, int num_iteration) co
   return cloned;
 }
 
+std::unique_ptr<GBDT> GBDT::BuildFromTrainedTrees(
+    const Config& config, const Dataset& train_data, const ObjectiveFunction* objective_function,
+    std::vector<std::unique_ptr<Tree>>&& trees, int num_tree_per_iteration) {
+  CHECK_GT(num_tree_per_iteration, 0);
+  std::unique_ptr<GBDT> model(new GBDT());
+  model->num_data_ = 0;
+  model->start_iteration_for_pred_ = 0;
+  model->is_constant_hessian_ = false;
+  model->need_re_bagging_ = false;
+  model->balanced_bagging_ = false;
+
+  model->config_.reset(new Config(config));
+  model->num_class_ = num_tree_per_iteration;
+  model->num_tree_per_iteration_ = num_tree_per_iteration;
+  model->label_idx_ = train_data.label_idx();
+  model->max_feature_idx_ = train_data.num_total_features() - 1;
+  model->average_output_ = false;
+  model->feature_names_ = train_data.feature_names();
+  model->monotone_constraints_ = config.monotone_constraints;
+  model->feature_infos_ = train_data.feature_infos();
+  model->linear_tree_ = config.linear_tree;
+  model->parser_config_str_ = train_data.parser_config_str();
+  model->loaded_parameter_ = model->FormatLoadedParameter();
+
+  if (objective_function != nullptr) {
+    const std::string obj_str = objective_function->ToString();
+    model->loaded_objective_.reset(
+        ObjectiveFunction::CreateObjectiveFunction(ParseObjectiveAlias(obj_str)));
+    model->objective_function_ = model->loaded_objective_.get();
+  }
+
+  model->models_ = std::move(trees);
+  model->leaf_value_dim_ =
+      model->models_.empty() ? 1 : model->models_.front()->leaf_value_dim();
+  model->vector_leaf_mode_ = model->leaf_value_dim_ > 1;
+  model->num_iteration_for_pred_ =
+      static_cast<int>(model->models_.size()) / model->num_tree_per_iteration_;
+  model->num_init_iteration_ = model->num_iteration_for_pred_;
+  model->iter_ = 0;
+  return model;
+}
+
+std::unique_ptr<GBDT> GBDT::BuildMergedEnsemble(
+    const std::vector<const GBDT*>& members, const std::vector<double>& weights, const bool strided_members,
+    const std::vector<int>& num_iterations) {
+  CHECK(!members.empty());
+  const int K = static_cast<int>(members.size());
+  CHECK_EQ(static_cast<int>(weights.size()), K);
+  if (!num_iterations.empty() && static_cast<int>(num_iterations.size()) != K) {
+    Log::Fatal("BuildMergedEnsemble: num_iterations length (%zu) must be 0 or %d.",
+               num_iterations.size(), K);
+  }
+  const GBDT* ref = members[0];
+  CHECK_NOTNULL(ref);
+  const std::string ref_obj_str =
+      (ref->objective_function_ != nullptr) ? ref->objective_function_->ToString() : std::string();
+  const std::string ref_obj_name =
+      (ref->objective_function_ != nullptr) ? std::string(ref->objective_function_->GetName()) : std::string();
+  std::vector<size_t> member_tree_counts(static_cast<size_t>(K), 0);
+  for (int k = 0; k < K; ++k) {
+    CHECK_NOTNULL(members[k]);
+    if (members[k]->num_tree_per_iteration_ != 1 || members[k]->leaf_value_dim_ != 1) {
+      Log::Fatal("BuildMergedEnsemble requires single-output scalar-leaf boosters (member %d has "
+                 "num_tree_per_iteration=%d, leaf_value_dim=%d).",
+                 k, members[k]->num_tree_per_iteration_, members[k]->leaf_value_dim_);
+    }
+    if (members[k]->average_output_) {
+      Log::Fatal("BuildMergedEnsemble does not support average_output (random forest) boosters (member %d).", k);
+    }
+    if (members[k]->max_feature_idx_ != ref->max_feature_idx_) {
+      Log::Fatal("BuildMergedEnsemble: member %d has max_feature_idx=%d, expected %d.",
+                 k, members[k]->max_feature_idx_, ref->max_feature_idx_);
+    }
+    if (members[k]->feature_names_ != ref->feature_names_) {
+      Log::Fatal("BuildMergedEnsemble: member %d has mismatched feature_names.", k);
+    }
+    if (members[k]->linear_tree_ != ref->linear_tree_) {
+      Log::Fatal("BuildMergedEnsemble: cannot mix linear_tree and non-linear_tree boosters (member %d).", k);
+    }
+    if (!strided_members) {
+      const std::string obj_str =
+          (members[k]->objective_function_ != nullptr) ? members[k]->objective_function_->ToString() : std::string();
+      if (obj_str != ref_obj_str) {
+        Log::Fatal("BuildMergedEnsemble (margin_mean): member %d has objective '%s', expected '%s'.",
+                   k, obj_str.c_str(), ref_obj_str.c_str());
+      }
+    } else {
+      const std::string obj_name =
+          (members[k]->objective_function_ != nullptr) ? std::string(members[k]->objective_function_->GetName())
+                                                       : std::string();
+      if (obj_name != ref_obj_name) {
+        Log::Fatal("BuildMergedEnsemble (strided): member %d has objective family '%s', expected '%s'.",
+                   k, obj_name.c_str(), ref_obj_name.c_str());
+      }
+    }
+    if (!std::isfinite(weights[k])) {
+      Log::Fatal("BuildMergedEnsemble: weight[%d] must be finite.", k);
+    }
+    size_t n_trees = members[k]->models_.size();
+    if (!num_iterations.empty() && num_iterations[static_cast<size_t>(k)] > 0) {
+      n_trees = std::min(n_trees, static_cast<size_t>(num_iterations[static_cast<size_t>(k)]));
+    }
+    member_tree_counts[static_cast<size_t>(k)] = n_trees;
+  }
+
+  std::unique_ptr<GBDT> merged(new GBDT());
+  merged->num_data_ = 0;
+  merged->start_iteration_for_pred_ = 0;
+  merged->is_constant_hessian_ = false;
+  merged->need_re_bagging_ = false;
+  merged->balanced_bagging_ = false;
+  merged->label_idx_ = ref->label_idx_;
+  merged->max_feature_idx_ = ref->max_feature_idx_;
+  merged->average_output_ = false;
+  merged->feature_names_ = ref->feature_names_;
+  merged->monotone_constraints_ = ref->monotone_constraints_;
+  merged->feature_infos_ = ref->feature_infos_;
+  merged->linear_tree_ = ref->linear_tree_;
+  merged->parser_config_str_ = ref->parser_config_str_;
+  merged->loaded_parameter_ = ref->FormatLoadedParameter();
+  merged->falb_without_stats_ = ref->falb_without_stats_;
+  merged->falb_without_diagnostics_ = ref->falb_without_diagnostics_;
+  merged->leaf_value_dim_ = 1;
+  merged->vector_leaf_mode_ = false;
+
+  if (!strided_members) {
+    if (ref->objective_function_ != nullptr) {
+      merged->loaded_objective_.reset(
+          ObjectiveFunction::CreateObjectiveFunction(ParseObjectiveAlias(ref_obj_str)));
+      merged->objective_function_ = merged->loaded_objective_.get();
+    }
+    merged->num_class_ = 1;
+    merged->num_tree_per_iteration_ = 1;
+    size_t total_trees = 0;
+    for (int k = 0; k < K; ++k) {
+      total_trees += member_tree_counts[static_cast<size_t>(k)];
+    }
+    merged->models_.reserve(total_trees);
+    for (int k = 0; k < K; ++k) {
+      const double w = weights[k];
+      const size_t n_trees = member_tree_counts[static_cast<size_t>(k)];
+      for (size_t t = 0; t < n_trees; ++t) {
+        std::unique_ptr<Tree> copy = members[k]->models_[t]->Clone();
+        if (w != 1.0) {
+          copy->Shrinkage(w);
+        }
+        merged->models_.push_back(std::move(copy));
+      }
+    }
+  } else {
+    // Strided per-member layout outputs K raw margins per row (no single-class objective conversion).
+    merged->num_class_ = K;
+    merged->num_tree_per_iteration_ = K;
+    size_t max_iters = 0;
+    for (int k = 0; k < K; ++k) {
+      max_iters = std::max(max_iters, member_tree_counts[static_cast<size_t>(k)]);
+    }
+    merged->models_.reserve(max_iters * static_cast<size_t>(K));
+    for (size_t it = 0; it < max_iters; ++it) {
+      for (int k = 0; k < K; ++k) {
+        if (it < member_tree_counts[static_cast<size_t>(k)]) {
+          merged->models_.push_back(members[k]->models_[it]->Clone());
+        } else {
+          std::unique_ptr<Tree> pad(new Tree(2, false, false));
+          pad->AsConstantTree(0.0, 1);
+          merged->models_.push_back(std::move(pad));
+        }
+      }
+    }
+  }
+
+  merged->num_iteration_for_pred_ =
+      static_cast<int>(merged->models_.size()) / merged->num_tree_per_iteration_;
+  merged->num_init_iteration_ = merged->num_iteration_for_pred_;
+  merged->iter_ = 0;
+  return merged;
+}
+
 std::vector<double> GBDT::FeatureImportance(int num_iteration, int importance_type) const {
   int num_used_model = static_cast<int>(models_.size());
   if (num_iteration > 0) {

@@ -1,0 +1,190 @@
+# Batched GPU Ensembles & All-Folds-at-Once CV
+
+Falcata trains **K independent GBDT boosting chains in parallel on a single GPU** while sharing one immutable quantized `Dataset` in VRAM. Because every member reads the same binned matrix and runs concurrently on its own non-blocking CUDA stream (preserving `device_tree` and `device_level_graph`), you avoid K-fold dataset repacking, amortize host launch overhead, and saturate wide GPUs across:
+
+- **Seed / bagging ensembles** (`flc.Ensemble` with `flc.Bags`)
+- **All-folds-at-once GPU cross-validation** (`flc.cv(..., batched="auto")`) with in-pass out-of-fold (OOF) predictions and per-fold or mean-across-folds early stopping
+- **Batched hyperparameter sweeps** (varying free, shape, and work parameters across members in a single GPU run, including Focal Loss `focal_gamma` / `focal_alpha` sweeps)
+- **Imbalanced ensembles** combining zero-copy `uint8` `row_mult` sampling (`BalancedRUS`, `BalancedROS`, `Bootstrap`, `Subsample`) with exact GPU Tomek Links cleaning and Elkan prior recalibration
+
+---
+
+## 1. Unified `uint8` `row_mult` Architecture
+
+`Ensemble` and batched `cv()` are built directly on Falcata's unified 1-byte-per-row [`uint8` sample-multiplicity engine](imbalanced-learning.md):
+
+- **Zero dataset duplication:** the quantized bin matrix is uploaded once and shared read-only across all K members.
+- **1 byte per row per member:** each member generates its own `uint8` multiplicity vector `row_mult[0..N-1]` directly on device using stateless Philox4x32-10 (`0` = excluded / held-out fold / Tomek link / OOB, `1` = active 1×, `2..255` = integer replication for `Bootstrap` and `BalancedROS`).
+- **Standalone parity:** across single-wave, wave-outer, and multi-wave lockstep scheduling (including `early_stopping_mode="mean"` under `quant_mode="fixedpoint"`, where per-member error-feedback residuals are saved and restored across wave switches), each member `k` produces the exact same trees as calling `flc.train()` standalone with the same config, seeds, and `row_mult` (including under `quant_mode="fixedpoint"`, `quant_mode="stochastic"`, `extra_trees=True`, `post_prune_gamma`, and `objective="focal"`). Note:
+  - When `tomek_links=True` (or `base_row_mult`) is combined with `BalancedRUS`/`BalancedROS`, class counts are computed over post-Tomek active rows so the resulting minority-to-majority ratio matches the cleaned dataset; similarly, `is_unbalance=True` computes class weights over each member's active rows so held-out CV folds never leak into class weights.
+- **Zero held-out leakage:** excluded rows (`row_mult[i] == 0`) are filled with an active row's gradient/hessian before quantization min/max reductions, so held-out CV folds never influence gradient quantization scales.
+- **Automatic VRAM wave scheduling:** when K exceeds concurrent slot capacity (up to 16 concurrent slots, bounded by available VRAM), Falcata splits K into balanced waves automatically.
+
+---
+
+## 2. Training a Batched Ensemble
+
+```python
+import falcata as flc
+
+base_params = {
+    "objective": "regression",
+    "device_type": "cuda",
+    "max_depth": 6,
+    "num_leaves": 63,
+    "learning_rate": 0.05,
+    "feature_fraction": 0.7,
+    "bagging_fraction": 0.8,
+    "bagging_freq": 1,
+    "verbose": -1,
+}
+
+ens = flc.Ensemble(
+    params=base_params,
+    members=flc.Bags(
+        k=8,
+        rows=flc.Bootstrap(),        # None | Subsample(0.7) | Bootstrap() | BalancedRUS(...) | BalancedROS(...)
+        seeds="per_member",          # "per_member" (diversity) or "shared"
+        base_seed=42,
+    ),
+    overrides={
+        "learning_rate": flc.LogUniform(0.02, 0.08),
+        "lambda_l2": [0.0, 0.5, 1.0, 2.0, 5.0, 10.0, 20.0, 50.0],
+        "max_depth": [5, 5, 6, 6, 6, 7, 7, 8],
+    },
+    feature_sampling="per_member",   # or "shared_per_iter"
+    pack="lockstep",                 # or "bucketed" (groups members by tree shape across waves)
+    num_boost_round=300,
+)
+ens.fit(X_train, y_train)
+```
+
+### Parameter override classes
+
+Every key in `overrides` is validated and reported in `ens.cost_report()["override_classes"]`:
+
+| Class | Parameters | Behavior |
+| --- | --- | --- |
+| **Free** | `learning_rate`, `lambda_l1`, `lambda_l2`, `min_gain_to_split`, `min_data_in_leaf`, `min_sum_hessian_in_leaf`, `focal_gamma`, `focal_alpha`, `scale_pos_weight`, `post_prune_gamma`, `extra_trees`, seeds | Vary freely across members with zero structural overhead. (`LogUniform` produces continuous floats; pass explicit lists or callables for integer parameters.) |
+| **Shape** | `max_depth`, `num_leaves`, `num_iterations` (and aliases `n_estimators`, `num_trees`, etc.) | Members with smaller round counts drop out when finished; use `pack="bucketed"` to group similar tree shapes into the same wave. |
+| **Work** | `bagging_fraction`, `feature_fraction` | Validated and tracked. Under `feature_sampling="shared_per_iter"`, all members share the base `feature_fraction` mask per iteration (per-member `feature_fraction` overrides are rejected). |
+| **Immutable** | `objective`, `boosting`, `use_quantized_grad`, `quant_mode`, `num_grad_quant_bins`, `stochastic_rounding`, `quant_train_renew_leaf`, `deterministic`, `cuda_precision`, `max_bin`, `device_type`, `linear_tree`, `bagging_by_query`, `data_sample_strategy`, `reg_sqrt`, `num_gpu` | Must be shared across the ensemble (and supported by the single-GPU GBDT engine); overriding raises `FalcataError`. |
+
+### Diagnostics with `cost_report()`
+
+```python
+report = ens.cost_report()
+# Keys include:
+# - num_members, slots_allocated, num_waves_initial
+# - completed_iterations, total_trees_trained, idle_member_steps
+# - peak_vram_mb, slot_init_ms, train_ms
+# - override_classes, feature_fraction, estimated_column_union_fraction
+# - padding_trees_for_strided_predict
+# - tomek_rows_removed, tomek_ms
+```
+
+---
+
+## 3. All-Folds-at-Once GPU Cross-Validation
+
+`flc.cv()` selects the batched shared-dataset GPU engine when `device_type="cuda"` (or `batched=True`) is specified alongside a supported single-GPU GBDT configuration (regression L2 with `l2`/`rmse`, binary with `binary_logloss`, or focal with `binary_focal`, complete disjoint fold partition, no custom `fobj`/`feval`/`fpreproc`/`init_model`/`eval_train_metric`/`init_score`, and optional `early_stopping` with `min_delta=0`).
+
+- When `batched="auto"` and `device_type` is unset (or `"cpu"`), `flc.cv()` stays on the standard CV loop so CPU callers are never moved onto the GPU unexpectedly.
+- When `batched=True`, or when batched-only options (`return_oof=True`, `early_stopping_mode="per_fold"`, or `seeds="per_member"`) are requested on an ineligible configuration, `flc.cv()` raises a `FalcataError` explaining why the batched path could not be used rather than silently discarding requested outputs.
+
+```python
+res = flc.cv(
+    params={
+        "objective": "binary",
+        "metric": "binary_logloss",
+        "device_type": "cuda",
+        "max_depth": 6,
+        "num_leaves": 63,
+        "learning_rate": 0.05,
+        "verbose": -1,
+    },
+    train_set=dtrain,
+    num_boost_round=500,
+    folds=flc.GroupKFold(groups=eras, k=5),
+    callbacks=[flc.early_stopping(stopping_rounds=50, verbose=False)],
+    early_stopping_mode="per_fold",   # "mean" (LightGBM default) or "per_fold"
+    return_cvbooster=True,
+    return_oof=True,
+    seeds="shared",                   # "shared" (common random numbers across folds) or "per_member"
+    batched="auto",                   # "auto" | True | False
+)
+
+oof_preds = res["oof_predictions"]    # exact best-iteration OOF predictions, shape (N,)
+best_iters = res["best_iterations"]   # per-fold best iterations (when early_stopping_mode="per_fold")
+cvbooster = res["cvbooster"]          # standard CVBooster with K standalone Booster objects
+```
+
+!!! tip "Exact best-iteration OOF snapshots"
+    When `return_oof=True` and early stopping is active (`"mean"` or `"per_fold"`), Falcata snapshots each fold's held-out validation scores on GPU whenever the best metric improves (evaluating the exact requested metric: MSE for `l2`, RMSE for `rmse`, clamped logloss for `binary_logloss`, or focal loss for `binary_focal`). The returned `oof_predictions` match each fold booster evaluated at its `best_iteration`.
+
+---
+
+## 4. Imbalanced Ensembles: RUS/ROS + Tomek Links + Focal Loss
+
+Because `Ensemble` composes `base_row_mult` with each member's `uint8` `row_mult` directly on device, you can clean Tomek links once and train K balanced members **without copying or re-binning the dataset**:
+
+```python
+ens = flc.Ensemble(
+    params={
+        "objective": "focal",
+        "focal_gamma": 2.0,
+        "device_type": "cuda",
+        "max_depth": 6,
+        "num_leaves": 31,
+        "learning_rate": 0.05,
+        "verbose": -1,
+    },
+    members=flc.Bags(
+        k=8,
+        rows=flc.BalancedRUS(ratio="auto"),  # or BalancedROS(ratio=1.0, stochastic=True)
+        tomek_links=True,                    # zero-copy GPU Tomek mask composed via base_row_mult
+        tomek_remove="majority",
+        base_seed=42,
+    ),
+    overrides={
+        "focal_gamma": [0.0, 0.5, 1.0, 1.5, 2.0, 2.0, 2.5, 3.0],
+    },
+    num_boost_round=200,
+)
+ens.fit(X_train, y_train)
+
+# Calibrated probabilities mapped back from each member's balanced training prior to true_prior_:
+probs_calibrated = ens.predict(X_test, aggregate="margin_mean", recalibrate_prior=True)
+```
+
+If you already constructed a `Dataset(free_raw_data=True)`, precompute the Tomek mask once and pass it directly via `base_row_mult`:
+
+```python
+keep_mult, num_links, elapsed_ms = flc.find_tomek_links(X_train, y_train)
+dtrain = flc.Dataset(X_train, label=y_train, free_raw_data=True).construct()
+ens.fit(dtrain, base_row_mult=keep_mult)
+```
+
+---
+
+## 5. Inference, Aggregation & Single-Model Export
+
+`Ensemble.predict()` respects per-member `best_iteration` by default (`use_best_iteration=True`) and supports four modes plus optional member weights:
+
+| Call | Output shape | Description |
+| --- | --- | --- |
+| `ens.predict(X, aggregate="margin_mean")` | `(N,)` | Default. Concatenates all K members into one packed `Booster` with member `k` leaves pre-scaled by `weights[k]` (default `1/K`), then applies the link function once. Requires all binary/focal members to share the same `sigmoid`. |
+| `ens.predict(X, aggregate="prob_mean")` | `(N,)` | Evaluates all K members in one strided predictor pass, converts each member's margin with its `sigmoid`, and computes the weighted average. |
+| `ens.predict(X, aggregate="rank_mean")` | `(N,)` | Computes per-member normalized ranks in `[0, 1]` and averages across members (useful for correlation / ranking metrics). |
+| `ens.predict(X, members=True)` | `(N, K)` | Returns individual member predictions in one strided GPU/CPU predictor pass (pass `raw_score=True` for raw margins). |
+
+### Exporting a single model artefact
+
+```python
+# Single-model LightGBM-format Booster (num_class=1, pre-scaled leaves, no average_output):
+merged = ens.to_booster(aggregate="margin_mean")
+merged.save_model("ensemble_margin_mean.txt")
+
+# Or merge any compatible list of single-output GBDT Boosters (CPU or CUDA):
+combined = flc.merge_boosters(ens.boosters_, weights=[0.2, 0.3, 0.5])
+```
