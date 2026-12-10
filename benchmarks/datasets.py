@@ -34,6 +34,9 @@ URLS = {
     "airline.data.bz2": "http://kt.ijs.si/elena_ikonomovska/datasets/airline_14col.data.bz2",
     "year.zip": "https://archive.ics.uci.edu/static/public/203/yearpredictionmsd.zip",
     "covtype.data.gz": "https://archive.ics.uci.edu/ml/machine-learning-databases/covtype/covtype.data.gz",
+    "baf_openml_46646.pq": "https://data.openml.org/datasets/0004/46646/dataset_46646.pq",
+    "porto_seguro_openml_42742.pq": "https://data.openml.org/datasets/0004/42742/dataset_42742.pq",
+    "home_credit_openml_45567.pq": "https://data.openml.org/datasets/0004/45567/dataset_45567.pq",
 }
 
 NUMERAI_TEST_ERAS = 200
@@ -53,6 +56,10 @@ def fetch(filename: str) -> str:
         "--retry",
         "10",
         "--retry-all-errors",
+        "--speed-limit",
+        "10000",
+        "--speed-time",
+        "15",
         "-C",
         "-",
         "--fail",
@@ -243,6 +250,22 @@ def prep_year():
     save("year", x[:463_715], y[:463_715], x[463_715:], y[463_715:])
 
 
+def _encode_dataframe_f32(df):
+    """Convert a pandas DataFrame with mixed numeric/categorical columns to float32 numpy array."""
+    import pandas as pd
+
+    cols = []
+    for c in df.columns:
+        s = df[c]
+        if isinstance(s.dtype, pd.CategoricalDtype) or s.dtype == object or str(s.dtype) == "string":
+            codes = pd.Categorical(s).codes.astype(np.float32)
+            codes[codes < 0] = np.nan
+            cols.append(codes)
+        else:
+            cols.append(pd.to_numeric(s, errors="coerce").to_numpy(dtype=np.float32))
+    return np.column_stack(cols).astype(np.float32, copy=False)
+
+
 def prep_fraud():
     from sklearn.datasets import fetch_openml
 
@@ -251,6 +274,41 @@ def prep_fraud():
     y = ds.target.astype(np.float32)
     x_tr, x_te, y_tr, y_te = random_split(x, y, stratify=True)
     save("fraud", x_tr, y_tr, x_te, y_te)
+
+
+def prep_baf():
+    """Bank Account Fraud (BAF_base, NeurIPS 2022, OpenML 46646): 1M rows, ~1.1% fraud, temporal split."""
+    import pandas as pd
+
+    df = pd.read_parquet(fetch("baf_openml_46646.pq"))
+    y = pd.to_numeric(df["fraud_bool"], errors="raise").to_numpy(dtype=np.float32)
+    month = pd.to_numeric(df["month"], errors="raise").to_numpy(dtype=np.int32)
+    x = _encode_dataframe_f32(df.drop(columns=["fraud_bool", "month"]))
+    train_mask = month < 6
+    test_mask = month >= 6
+    save("baf", x[train_mask], y[train_mask], x[test_mask], y[test_mask])
+
+
+def prep_porto_seguro():
+    """Porto Seguro Safe Driver (OpenML 42742): 595k rows x 57 features, ~3.64% positive."""
+    import pandas as pd
+
+    df = pd.read_parquet(fetch("porto_seguro_openml_42742.pq"))
+    y = pd.to_numeric(df["target"], errors="raise").to_numpy(dtype=np.float32)
+    x = _encode_dataframe_f32(df.drop(columns=["target"]))
+    x_tr, x_te, y_tr, y_te = random_split(x, y, stratify=True)
+    save("porto-seguro", x_tr, y_tr, x_te, y_te)
+
+
+def prep_home_credit():
+    """Home Credit Default Risk main table (OpenML 45567): 307k rows x 120 features, ~8.07% positive."""
+    import pandas as pd
+
+    df = pd.read_parquet(fetch("home_credit_openml_45567.pq"))
+    y = pd.to_numeric(df["TARGET"], errors="raise").to_numpy(dtype=np.float32)
+    x = _encode_dataframe_f32(df.drop(columns=["TARGET", "SK_ID_CURR"], errors="ignore"))
+    x_tr, x_te, y_tr, y_te = random_split(x, y, stratify=True)
+    save("home-credit", x_tr, y_tr, x_te, y_te)
 
 
 def _numerai_roles(f, target_col=None):
@@ -431,6 +489,9 @@ PREPS = {
     "covtype": prep_covtype,
     "year": prep_year,
     "fraud": prep_fraud,
+    "baf": prep_baf,
+    "porto-seguro": prep_porto_seguro,
+    "home-credit": prep_home_credit,
     "numerai": prep_numerai,
     "numerai-int8": prep_numerai_int8,
 }

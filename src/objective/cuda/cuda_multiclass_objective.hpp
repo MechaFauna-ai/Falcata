@@ -64,8 +64,16 @@ class CUDAMulticlassOVA: public CUDAObjectiveInterface<MulticlassOVA> {
     return cuda_binary_loss_[class_id]->BoostFromScore(0);
   }
 
+  double BoostFromScoreWithRowMult(int class_id, const uint8_t* row_mult) const override {
+    return cuda_binary_loss_[class_id]->BoostFromScoreWithRowMult(0, row_mult);
+  }
+
   bool ClassNeedTrain(int class_id) const override {
     return cuda_binary_loss_[class_id]->ClassNeedTrain(0);
+  }
+
+  bool ClassNeedTrainWithRowMult(int class_id, const uint8_t* row_mult) const override {
+    return cuda_binary_loss_[class_id]->ClassNeedTrainWithRowMult(0, row_mult);
   }
 
   ~CUDAMulticlassOVA();

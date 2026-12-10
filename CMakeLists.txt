@@ -771,6 +771,7 @@ set(
       src/io/multi_val_dense_bin.cpp
       src/io/parser.cpp
       src/io/sparse_bin.cpp
+      src/io/tomek_links.cpp
       src/io/train_share_states.cpp
       src/metric/dcg_calculator.cpp
       src/network/linker_topo.cpp
@@ -793,6 +794,7 @@ set(
     FLC_CUDA_SOURCES
       src/boosting/cuda/cuda_score_updater.cpp
       src/boosting/cuda/cuda_bagging.cu
+      src/boosting/cuda/cuda_row_mult.cu
       src/boosting/cuda/cuda_score_updater.cu
       src/boosting/cuda/cuda_predictor.cpp
       src/boosting/cuda/cuda_predictor.cu
@@ -863,6 +865,7 @@ set(
       src/treelearner/cuda/cuda_leaf_splits.cu
       src/treelearner/cuda/cuda_linear_gram_ozaki2.cu
       src/treelearner/cuda/cuda_single_gpu_tree_learner.cu
+      src/treelearner/cuda/cuda_tomek_links.cu
       src/io/cuda/cuda_column_data.cu
       src/io/cuda/cuda_dense_binner.cu
       src/io/cuda/cuda_tree.cu

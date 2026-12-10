@@ -1,6 +1,119 @@
-# Imbalanced Learning & Focal Loss
+# Imbalanced Learning & Unified Row Multiplicities
 
-Falcata provides native CPU and CUDA support for **Focal Loss** (`objective="focal"` / `focal_gamma` / `focal_alpha`) to train high-precision classifiers on heavily skewed binary and one-vs-all tasks without falling back to Python custom objectives.
+Falcata provides a cohesive CPU and CUDA toolkit for imbalanced binary classification and zero-copy resampling:
+
+1. **Unified 1-byte-per-row `uint8` sample multiplicities (`row_mult`)** — one shared representation for Random Undersampling (RUS), Random Oversampling (ROS), Tomek Links cleaning, CV fold masking, subsampling, and bootstrap bagging with zero data copying or re-binning.
+2. **Exact GPU & CPU Tomek Links (`find_tomek_links`)** — a 2-pass minority-seeded exact 1-NN detector ($O(2 N_{\min} N F)$ instead of $O(N^2 F)$) that directly outputs a `uint8` `row_mult` mask.
+3. **Prior-odds probability recalibration (`recalibrate_prior`, `prior_odds_shift`)** — exact Elkan (2001) Bayes log-odds adjustment to recover calibrated probabilities after RUS/ROS.
+4. **Native CPU & CUDA Focal Loss (`objective="focal"`)** — exact gradients, convex-safe Hessians, bisection `boost_from_average`, and fused-sigmoid CUDA metric.
+
+---
+
+## Unified `uint8` `row_mult` Sampling Primitive
+
+Every row-level sampling strategy reduces to a single contiguous `uint8` vector `row_mult[0..N-1]` (1 byte per row, fitting comfortably in L2 cache even for million-row datasets):
+
+| Value | Meaning | Typical Producer |
+|---|---|---|
+| `0` | Excluded row (skipped during histogram construction & split finding; excluded from `boost_from_average` and quantization bounds) | Held-out CV fold, removed Tomek link, RUS dropped majority, OOB bootstrap/subsample |
+| `1` | Active row with multiplicity 1× | Normal row, active CV training row, retained minority/majority row |
+| `2..255` | Active row replicated $m$ times via exact gradient/hessian scaling — **zero row copying or re-binning** | Zero-copy ROS (`BalancedROS`), bootstrap replications (`Bootstrap`) |
+
+Independent policies compose via saturating multiplication (`compose_row_mult`), where each entry is $\min(255, \prod_k m_k[i])$:
+
+```python
+import falcata as flc
+
+# Bin the dataset once
+dtrain = flc.Dataset(X_train, label=y_train, params={"device": "cuda"}).construct()
+
+# 1. Clean noisy boundary majority points with exact GPU/CPU Tomek links (1 = keep, 0 = remove)
+tomek_keep, num_links, elapsed_ms = flc.find_tomek_links(X_train, y_train, remove="majority")
+
+# 2. Compose Tomek links with mild Random Undersampling (or zero-copy ROS / Bootstrap / FoldMask)
+row_mult = flc.build_row_mult(
+    y_train,
+    rows=flc.BalancedRUS(ratio="auto"),
+    base_mask=tomek_keep,
+    seed=42,
+)
+
+# 3. Train directly on the original Dataset with zero re-binning or row copying
+booster = flc.train(
+    {"objective": "binary", "device": "cuda", "learning_rate": 0.05, "num_leaves": 63},
+    dtrain,
+    num_boost_round=300,
+    row_mult=row_mult,
+)
+```
+
+### Supported Row Policies
+
+All policies use Falcata's stateless counter-based Philox4x32-10 RNG (exact CPU/CUDA parity for `Subsample`, `Bootstrap`, `FoldMask`, `BalancedRUS`, deterministic `BalancedROS`, and stochastic `BalancedROS` with target multiplier $\le 21$; larger stochastic ROS multipliers share the same Philox stream using single-precision Box-Muller):
+
+| Policy | Description | Output Range |
+|---|---|---|
+| `flc.Subsample(fraction=0.8)` | Independent Bernoulli(`fraction`) row subsampling | `{0, 1}` |
+| `flc.Bootstrap()` | Poisson(1) bootstrap bagging | `0..255` |
+| `flc.FoldMask(fold_ids, holdout_fold)` | Exclude rows where `fold_ids == holdout_fold` | `{0, 1}` |
+| `flc.BalancedRUS(ratio=1.0)` | Keep all minority rows (`1`), subsample majority rows to target `n_min / n_maj = ratio`. Pass `ratio="auto"` for mild adaptive balancing (`min(0.5, max(0.05, 5 * minority_rate))`). | `{0, 1}` |
+| `flc.BalancedROS(ratio=1.0, stochastic=True)` | Keep all majority rows (`1`), replicate minority rows with integer multiplicities targeting `n_min / n_maj = ratio` (`1 + Poisson(M - 1)` when `stochastic=True`, or floor/ceil when `stochastic=False`). | `1..255` |
+
+You can also set or clear multiplicities dynamically on an existing `Booster`:
+
+```python
+booster.set_row_mult(row_mult)   # activate or replace uint8 row_mult
+booster.set_row_mult(None)       # clear and restore all rows
+```
+
+!!! note "Zero Leakage, Scope & Composing with Per-Iteration Bagging"
+    - Excluded rows (`row_mult[i] == 0`) are omitted from `boost_from_average` and replaced with active-row fill values prior to quantized gradient min/max reduction, so held-out or dropped rows never leak into initial scores or quantization scales.
+    - When `bagging_fraction < 1.0` and `bagging_freq > 0` are also configured alongside `row_mult`, Falcata composes the static `row_mult` with each iteration's bagging draw on the fly (`effective_mult[i] = bag_keep[i] ? row_mult[i] : 0`).
+    - `row_mult` is supported on single-GPU CUDA and CPU learners (`num_gpu <= 1`) with `data_sample_strategy="bagging"`. Objectives that renew leaf outputs from raw residuals (`regression_l1`, `quantile`, `mape`) support `{0, 1}` masks (e.g. CV folds, RUS, Tomek links) and reject multiplicities `> 1`.
+
+---
+
+## Exact GPU & CPU Tomek Links (`find_tomek_links`)
+
+A **Tomek link** is a mutual opposite-class 1-nearest-neighbor pair $(p, q)$ where $p$'s nearest neighbor in the entire dataset is $q$, $q$'s nearest neighbor is $p$, and $y_p \neq y_q$. Removing the majority-class endpoint (`remove="majority"`) cleans overlapping class boundaries without discarding rare positives.
+
+Instead of $O(N^2 F)$ all-pairs search, `find_tomek_links` uses an exact **2-pass minority-seeded algorithm** ($O(2 N_{\min} N F)$):
+
+1. **Pass 1**: Find exact 1-NN across all $N$ rows for the $N_{\min}$ minority rows only.
+2. **Pass 2**: Verify exact 1-NN only for the unique majority rows that appeared as a minority row's 1-NN (at most $N_{\min}$ candidates).
+
+On a 1% minority dataset this cuts FLOPs by **~50×–500×** while remaining an exact mutual 1-NN detector on both CPU and CUDA (near-tied floating-point distances may differ by 1 ULP between CPU sequential summation and GPU tiled FMA summation).
+
+```python
+keep_mult, num_links, elapsed_ms = flc.find_tomek_links(
+    X_train,
+    y_train,
+    standardize=True,    # z-score features before Euclidean distance (ignores NaN/Inf)
+    remove="majority",   # "majority" (default) or "both"
+    device="auto",       # "auto" (CUDA if available, else OpenMP CPU), "cuda", or "cpu"
+)
+```
+
+---
+
+## Prior-Odds Probability Recalibration
+
+Undersampling or oversampling shifts the effective training positive rate $\pi_{\text{train}}$ away from the deployment prevalence $\pi_{\text{true}}$. While ranking metrics (ROC-AUC, PR-AUC, TPR@FPR) are invariant to monotone transforms, probability metrics (log-loss, Brier score, expected value thresholds) benefit from exact Bayes prior-odds recalibration (Elkan, 2001):
+
+$$\operatorname{logit}(p_{\text{cal}}) = \operatorname{logit}(p_{\text{raw}}) + \log\!\left(\frac{\pi_{\text{true}} / (1 - \pi_{\text{true}})}{\pi_{\text{train}} / (1 - \pi_{\text{train}})}\right)$$
+
+```python
+raw_probs = booster.predict(X_test)
+
+true_prior = float((y_train > 0.5).mean())
+train_prior = float(row_mult[y_train > 0.5].sum() / row_mult.sum())
+
+cal_probs = flc.recalibrate_prior(
+    raw_probs,
+    true_prior=true_prior,
+    train_prior=train_prior,
+)
+```
 
 ---
 
@@ -42,15 +155,16 @@ booster = flc.train(
 probs = booster.predict(X_test)
 ```
 
-You can also enable Focal Loss directly on `"objective": "binary"` or `"objective": "multiclassova"` by setting `focal_gamma > 0` (and optionally `focal_alpha`):
+You can combine Focal Loss directly with `row_mult` (for example, Tomek Links cleaning + Focal Loss, or mild `BalancedRUS` + Focal Loss):
 
 ```python
-params = {
-    "objective": "binary",
-    "focal_gamma": 1.5,
-    "metric": "binary_focal",
-    "learning_rate": 0.05,
-}
+tomek_keep, _, _ = flc.find_tomek_links(X_train, y_train)
+booster = flc.train(
+    {"objective": "focal", "focal_gamma": 1.5, "learning_rate": 0.05},
+    dtrain,
+    num_boost_round=300,
+    row_mult=tomek_keep,
+)
 ```
 
 ### Parameters & Aliases
@@ -65,12 +179,12 @@ params = {
 ### Numerical & Training Details
 
 - **Exact gradients & convex-safe Hessians**: Both CPU and CUDA compute exact analytical first derivatives and exact second derivatives everywhere Focal Loss is convex. In the far misclassified tail ($y_\pm s z \ll 0$) where Focal Loss is mildly concave, the Hessian smoothly floors at the focal-weighted binary cross-entropy curvature $s^2 p_t (1 - p_t)^{\gamma + 1} > 0$, preserving strictly positive split denominators and stable Newton steps without arbitrary clipping.
-- **Exact initial score (`boost_from_average=True`)**: Rather than starting from the unweighted log-odds $\log(\bar{p} / (1 - \bar{p}))$, Falcata solves for the exact constant margin minimizing the Focal Loss via dynamically bracketed bisection on both CPU and CUDA (including multi-GPU NCCL).
+- **Exact initial score (`boost_from_average=True`)**: Rather than starting from the unweighted log-odds $\log(\bar{p} / (1 - \bar{p}))$, Falcata solves for the exact constant margin minimizing the Focal Loss via dynamically bracketed bisection on both CPU and CUDA (including multi-GPU NCCL; single-GPU/CPU runs with `row_mult` weight the active rows accordingly).
 - **Fused CUDA execution**: Quantized CUDA training uses a fused 256-thread chunk kernel (`grad_minmax_fuse`) that computes Focal gradients, Hessians, and per-chunk min/max quantization bounds in a single device pass.
 - **Dynamic schedules via `reset_parameter`**: Calling `booster.reset_parameter({"focal_gamma": ...})` or `{"focal_alpha": ...}` rebuilds the active objective and evaluation metrics so you can anneal $\gamma$ during training.
 - **LightGBM compatibility**: Focal-trained models use the standard sigmoid output transform and serialize as standard `objective=binary sigmoid:<s_val>` models, so they load cleanly in both `.falb` and stock LightGBM text tooling.
 
-!!! tip "Tuning `focal_gamma` and `focal_alpha`"
-    - Start with `focal_gamma=1.0` or `2.0` and `focal_alpha` unset (`-1.0`) when evaluating rank-based metrics such as PR-AUC (`average_precision`) or ROC-AUC (`auc`).
-    - Increasing `focal_gamma` shifts focus toward hard examples, while setting `focal_alpha > 0.5` up-weights rare positives (and `focal_alpha < 0.5` down-weights them, as in dense object detection).
-    - Remember that `focal_gamma > 0` or `focal_alpha != 0.5` shifts predicted probabilities away from the empirical class prior; evaluate ranking metrics or calibrate probabilities if calibrated risk estimates are required.
+!!! tip "Tuning Imbalanced Pipelines"
+    - Start with `objective="focal"` (`focal_gamma=1.0` or `2.0`) or `BalancedRUS(ratio="auto")` when optimizing rank-based metrics such as PR-AUC (`average_precision`) or TPR@5%FPR.
+    - Prefer `BalancedRUS` with `ratio="auto"` (or moderate `0.1–0.5`) over extreme 1:1 undersampling on 100:1 datasets so informative majority negatives are not discarded.
+    - When calibrated probabilities are needed after `BalancedRUS` or `BalancedROS`, apply `flc.recalibrate_prior` using the original and effective training priors.

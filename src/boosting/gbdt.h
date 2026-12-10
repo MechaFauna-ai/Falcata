@@ -175,6 +175,8 @@ class GBDT : public GBDTBase {
   */
   void ResetConfig(const Config* gbdt_config) override;
 
+  void SetRowMult(const uint8_t* row_mult, data_size_t num_data) override;
+
   /*!
   * \brief Adding a validation dataset
   * \param valid_data Validation dataset
@@ -694,12 +696,18 @@ class GBDT : public GBDTBase {
   }
 
   virtual bool GetIsConstHessian(const ObjectiveFunction* objective_function) {
-    if (objective_function != nullptr && !data_sample_strategy_->IsHessianChange()) {
+    if (objective_function != nullptr && !data_sample_strategy_->IsHessianChange() &&
+        !data_sample_strategy_->RowMultHasGt1()) {
       return objective_function->IsConstantHessian();
     } else {
       return false;
     }
   }
+
+  /*!
+  * \brief Apply active uint8_t row_mult multiplicities (and inactive-row fill) in-place to gradients and hessians.
+  */
+  void ApplyRowMultToGradients(score_t* gradients, score_t* hessians);
   /*!
   * \brief Print eval result and check early stopping
   */
@@ -872,6 +880,8 @@ class GBDT : public GBDTBase {
   CUDAVector<score_t> cuda_gradients_;
   /*! \brief Hessian vector on GPU */
   CUDAVector<score_t> cuda_hessians_;
+  /*! \brief Reusable 2 * num_classes device scratch for race-free row_mult inactive-row fill */
+  CUDAVector<score_t> cuda_row_mult_fill_scratch_;
   /*! \brief Buffer for scores when boosting is on GPU but evaluation is not, used only with device_type=cuda */
   mutable std::vector<double> host_score_;
   /*! \brief Buffer for scores when boosting is not on GPU but evaluation is, used only with device_type=cuda */

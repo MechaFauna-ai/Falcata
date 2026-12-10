@@ -64,6 +64,14 @@ class FALCATA_EXPORT Boosting {
 
   virtual void ResetConfig(const Config* config) = 0;
 
+  /*!
+  * \brief Set a 1-byte-per-row sample multiplicity vector row_mult[0..num_data-1].
+  *        Pass nullptr to clear.
+  */
+  virtual void SetRowMult(const uint8_t* /*row_mult*/, data_size_t /*num_data*/) {
+    Log::Fatal("SetRowMult is not supported for this boosting type");
+  }
+
 
 
   /*!

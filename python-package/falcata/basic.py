@@ -5867,6 +5867,54 @@ class Booster:
         self.params.update(params)
         return self
 
+    def set_row_mult(self, row_mult: Optional[np.ndarray]) -> "Booster":
+        """Set or clear a 1-byte-per-row ``uint8`` sample multiplicity vector on this Booster.
+
+        Parameters
+        ----------
+        row_mult : numpy 1-D array of uint8/int/bool, or None
+            Per-row integer multiplicities in ``[0, 255]`` matching the training dataset length:
+            ``0`` excludes the row, ``1`` includes it 1x, and ``2..255`` replicates its gradient
+            and hessian with zero data copying. Pass ``None`` to clear.
+
+        Returns
+        -------
+        self : Booster
+            Booster with updated row multiplicities.
+        """
+        if row_mult is None:
+            _safe_call(
+                _LIB.FLC_BoosterSetRowMult(
+                    self._handle,
+                    ctypes.POINTER(ctypes.c_uint8)(),
+                    ctypes.c_int32(0),
+                )
+            )
+            return self
+        arr = np.asarray(row_mult)
+        if arr.ndim != 1:
+            raise ValueError(f"row_mult must be a 1-D array, got shape {arr.shape}")
+        if arr.shape[0] > 0x7FFFFFFF:
+            raise ValueError(f"row_mult length ({arr.shape[0]}) exceeds int32 maximum")
+        if arr.dtype == np.bool_:
+            arr_u8 = np.ascontiguousarray(arr, dtype=np.uint8)
+        elif arr.dtype == np.uint8:
+            arr_u8 = np.ascontiguousarray(arr)
+        elif np.issubdtype(arr.dtype, np.integer):
+            if arr.size > 0 and (int(arr.min()) < 0 or int(arr.max()) > 255):
+                raise ValueError(f"row_mult entries must lie in [0, 255], got [{int(arr.min())}, {int(arr.max())}]")
+            arr_u8 = np.ascontiguousarray(arr, dtype=np.uint8)
+        else:
+            raise ValueError(f"row_mult must have integer or bool dtype, got {arr.dtype}")
+        _safe_call(
+            _LIB.FLC_BoosterSetRowMult(
+                self._handle,
+                arr_u8.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+                ctypes.c_int32(arr_u8.shape[0]),
+            )
+        )
+        return self
+
     def update(
         self,
         train_set: Optional[Dataset] = None,

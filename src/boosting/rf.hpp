@@ -99,6 +99,15 @@ class RF : public GBDT {
     shrinkage_rate_ = 1.0f;
   }
 
+  void SetRowMult(const uint8_t* row_mult, data_size_t num_data) override {
+    if (!models_.empty()) {
+      Log::Fatal("Cannot change row_mult on boosting=rf after trees have already been trained");
+    }
+    GBDT::SetRowMult(row_mult, num_data);
+    ResetForest(true);
+    Boosting();
+  }
+
   void ResetTrainingData(const Dataset* train_data, const ObjectiveFunction* objective_function,
     const std::vector<const Metric*>& training_metrics) override {
     SyncTrainScore();
@@ -142,7 +151,11 @@ class RF : public GBDT {
                                static_cast<size_t>(num_data_));
       }
       SynchronizeCUDADevice(__FILE__, __LINE__);  // as the synchronous upload did: the columns before any stream reads
+      if (data_sample_strategy_ != nullptr && data_sample_strategy_->RowMultHasGt1()) {
+        objective_function_->InvalidateConstHessCache();
+      }
       objective_function_->GetGradients(cuda_scores.RawData(), gradients_pointer_, hessians_pointer_);
+      ApplyRowMultToGradients(gradients_pointer_, hessians_pointer_);
       SynchronizeCUDADevice(__FILE__, __LINE__);
       return;
     }
@@ -157,6 +170,7 @@ class RF : public GBDT {
     }
     objective_function_->
       GetGradients(tmp_scores.data(), gradients_.data(), hessians_.data());
+    ApplyRowMultToGradients(gradients_.data(), hessians_.data());
   }
 
   bool TrainOneIter(const score_t* gradients, const score_t* hessians) override {
@@ -540,6 +554,7 @@ class RF : public GBDT {
       (train_data_->has_cuda_column_data() && train_data_->cuda_column_data()->has_original_column_view());
     return plan.forest_batched && config_->device_type == std::string("cuda") && config_->num_gpu <= 1 && oob_view &&
            boosting_on_gpu_ && config_->data_sample_strategy == std::string("bagging") && !config_->linear_tree &&
+           !(data_sample_strategy_ != nullptr && data_sample_strategy_->HasRowMult()) &&
            config_->forcedsplits_filename.empty() && config_->tree_mode != std::string("vector_leaf") && !cegb &&
            !shared_stream_bynode && keyed_bags && !(plan.compact_prefill && !plan.compact_prefill_dt) &&
            CUDAForestTrainer::Supports(tree_learner_.get());

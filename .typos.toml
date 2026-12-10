@@ -18,6 +18,8 @@ extend-ignore-re = [
 
 [default.extend-words]
 MAPE = "MAPE"
+# false positive rate (ROC curve metric)
+fpr = "fpr"
 # threshold abbreviation (cat_thr, total_cat_thr, FALB array names, ROADMAP
 # debug dumps)
 thr = "thr"

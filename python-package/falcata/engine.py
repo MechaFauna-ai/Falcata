@@ -124,6 +124,7 @@ def train(
     keep_training_booster: bool = False,
     callbacks: Optional[List[Callable]] = None,
     eval_freq: int = 1,
+    row_mult: Optional[np.ndarray] = None,
 ) -> Booster:
     """Perform the training with given parameters.
 
@@ -190,6 +191,10 @@ def train(
         ``eval_freq > 1`` early stopping tolerates ``stopping_rounds``
         EVALUATIONS without improvement, i.e. ``stopping_rounds * eval_freq``
         boosting iterations.
+    row_mult : numpy 1-D array of uint8/int/bool, or None, optional (default=None)
+        Unified 1-byte-per-row sample multiplicity vector ``row_mult[0..N-1]`` in ``[0, 255]``
+        (``0`` = excluded, ``1`` = active 1x, ``2..255`` = zero-copy integer multiplicity).
+        See :func:`build_row_mult` and :func:`find_tomek_links`.
 
     Note
     ----
@@ -320,6 +325,8 @@ def train(
     # construct booster
     try:
         booster = Booster(params=params, train_set=train_set)
+        if row_mult is not None:
+            booster.set_row_mult(row_mult)
         if is_valid_contain_train:
             booster.set_train_data_name(train_data_name)
         for valid_set, name_valid_set in zip(reduced_valid_sets, name_valid_sets, strict=True):

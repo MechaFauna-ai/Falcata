@@ -65,7 +65,25 @@ class ObjectiveFunction {
 
   virtual double BoostFromScore(int /*class_id*/) const { return 0.0; }
 
+  /*!
+  * \brief Initial score computed over the active row_mult[0..num_data-1] multiplicities.
+  *        When row_mult is nullptr, behaves identically to BoostFromScore(class_id).
+  */
+  virtual double BoostFromScoreWithRowMult(int class_id, const uint8_t* /*row_mult*/) const {
+    return BoostFromScore(class_id);
+  }
+
+  /*!
+  * \brief Clear any cached constant-hessian buffer optimization so the next GetGradients
+  *        call always writes fresh unscaled hessians.
+  */
+  virtual void InvalidateConstHessCache() const {}
+
   virtual bool ClassNeedTrain(int /*class_id*/) const { return true; }
+
+  virtual bool ClassNeedTrainWithRowMult(int class_id, const uint8_t* /*row_mult*/) const {
+    return ClassNeedTrain(class_id);
+  }
 
   virtual bool SkipEmptyClass() const { return false; }
 
