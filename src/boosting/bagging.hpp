@@ -242,7 +242,8 @@ class BaggingSampleStrategy : public SampleStrategy {
       double average_bag_rate =
           (static_cast<double>(bag_data_cnt_) / num_data_) / config_->bagging_freq;
       is_use_subset_ = false;
-      if (config_->device_type != std::string("cuda")) {
+      if (config_->device_type != std::string("cuda") &&
+          config_->device_type != std::string("metal")) {
         const int group_threshold_usesubset = 100;
         const double average_bag_rate_threshold = 0.5;
         if (average_bag_rate <= average_bag_rate_threshold

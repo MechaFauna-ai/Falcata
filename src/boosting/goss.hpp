@@ -118,7 +118,8 @@ class GOSSStrategy : public SampleStrategy {
     bagging_runner_.ReSize(num_data_);
     ResetBaggingRands(is_change_dataset);
     is_use_subset_ = false;
-    if (config_->top_rate + config_->other_rate <= 0.5) {
+    if (config_->device_type != std::string("metal") &&
+        config_->top_rate + config_->other_rate <= 0.5) {
       auto bag_data_cnt = static_cast<data_size_t>((config_->top_rate + config_->other_rate) * num_data_);
       bag_data_cnt = std::max(1, bag_data_cnt);
       // Keep an existing subset across a parameter reset, as bagging does: once GOSS has

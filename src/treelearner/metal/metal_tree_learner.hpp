@@ -1,0 +1,273 @@
+/*!
+ * Copyright (c) 2026 Falcata contributors. All rights reserved.
+ * Licensed under the MIT License. See LICENSE file in the project root for license information.
+ */
+#ifndef FALCATA_SRC_TREELEARNER_METAL_METAL_TREE_LEARNER_HPP_
+#define FALCATA_SRC_TREELEARNER_METAL_METAL_TREE_LEARNER_HPP_
+
+#include <Falcata/dataset.h>
+#include <Falcata/tree.h>
+
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <vector>
+
+#include "../serial_tree_learner.h"
+
+namespace Falcata {
+
+class ScoreUpdater;
+
+#ifdef USE_METAL
+
+/*!
+ * \brief Apple Silicon Metal GPU-accelerated tree learner.
+ * Inherits SerialTreeLearner to share col_sampler_, constraints_, cegb_,
+ * SetRefitLeafOutputs, and GetParentOutput while executing histogram
+ * construction, sibling subtraction, and numerical split finding on Metal
+ * unified memory and branchless LUT row partitioning on CPU zero-copy.
+ */
+class MetalTreeLearner : public SerialTreeLearner {
+ public:
+  explicit MetalTreeLearner(const Config* config);
+  ~MetalTreeLearner() override;
+
+  void Init(const Dataset* train_data, bool is_constant_hessian) override;
+
+  void ResetIsConstantHessian(bool is_constant_hessian) override;
+
+  void ResetTrainingData(const Dataset* train_data,
+                         bool is_constant_hessian) override;
+
+  void ResetTrainingDataInner(const Dataset* train_data,
+                              bool is_constant_hessian,
+                              bool reset_multi_val_bin) override;
+
+  void ResetConfig(const Config* config) override;
+
+  Tree* Train(const score_t* gradients, const score_t* hessians, bool is_first_tree) override;
+
+  Tree* FitByExistingTree(const Tree* old_tree, const score_t* gradients,
+                          const score_t* hessians) const override;
+
+  Tree* FitByExistingTree(const Tree* old_tree, const std::vector<int>& leaf_pred,
+                          const score_t* gradients, const score_t* hessians) const override;
+
+  void SetBaggingData(const Dataset* subset, const data_size_t* used_indices,
+                      data_size_t num_data) override;
+
+  void AddPredictionToScore(const Tree* tree, double* out_score) const override;
+
+  void RenewTreeOutput(Tree* tree, const ObjectiveFunction* obj,
+                       std::function<double(const label_t*, int)> residual_getter,
+                       data_size_t total_num_data, const data_size_t* bag_indices,
+                       data_size_t bag_cnt, const double* train_score) const override;
+
+  /*! \brief Async CompleteDeviceTree job handle (pure C++ header; holds retained MTLCommandBuffer). */
+  struct AsyncTreeJob {
+    std::unique_ptr<Tree> tree;
+    std::vector<uint32_t> active_gpu_feats;
+    std::vector<uint32_t> cat_act_indices;
+    void* retained_cb = nullptr;
+
+    AsyncTreeJob() = default;
+    ~AsyncTreeJob();
+    AsyncTreeJob(AsyncTreeJob&& other) noexcept;
+    AsyncTreeJob& operator=(AsyncTreeJob&& other) noexcept;
+    AsyncTreeJob(const AsyncTreeJob&) = delete;
+    AsyncTreeJob& operator=(const AsyncTreeJob&) = delete;
+  };
+
+  /*! \brief Share immutable Metal dataset buffers from slot 0 (zero extra bin RAM). */
+  void EnableSharedDatasetFrom(const MetalTreeLearner* src);
+
+  /*! \brief Pre-allocate device-tree buffers before concurrent multiclass rounds. */
+  void PresizeDeviceTreeBuffers();
+
+  /*! \brief True if CompleteDeviceTree path is usable for concurrent multiclass execution. */
+  bool MulticlassConcurrentSupported() const;
+
+  uint64_t tree_counter() const { return tree_counter_; }
+  void SetTreeCounter(uint64_t tc) { tree_counter_ = tc; }
+  ColSampler* mutable_col_sampler() { return &col_sampler_; }
+
+  /*! \brief Estimate private per-slot Metal buffer memory in bytes (excluding shared dataset bins). */
+  size_t EstimateMulticlassSlotBytes() const;
+
+  /*! \brief Prepare gradients/root and commit CompleteDeviceTree command buffer asynchronously. */
+  AsyncTreeJob StartCompleteDeviceTreeAsync(const score_t* gradients,
+                                            const score_t* hessians,
+                                            const std::vector<int8_t>& is_feat_used);
+
+  /*! \brief Wait for committed command buffer and materialize Tree splits on host. */
+  std::unique_ptr<Tree> FinalizeCompleteDeviceTreeAsync(AsyncTreeJob* job);
+
+ protected:
+  bool IsCUDATreeLearner() const override { return true; }
+
+ private:
+  struct MetalBuffers;
+  std::unique_ptr<MetalBuffers> metal_;
+  const MetalTreeLearner* shared_dataset_src_ = nullptr;
+
+  bool is_constant_hessian_ = false;
+  bool use_i32_hist_ = true;
+  uint32_t gpu_num_features_ = 0;
+  uint32_t f_pad_ = 0;
+  uint32_t fg_count_ = 0;
+  uint32_t n_pad_ = 0;
+  bool has_col_bins_ = false;
+
+  // Per-tree compact column view state (active when feature_fraction < 0.65)
+  bool compact_active_ = false;
+  uint32_t compact_f_pad_ = 0;
+  uint32_t compact_fg_count_ = 0;
+  uint32_t hist_feat_stride_ = 0;
+
+  // Mapping between Dataset inner features [0..num_features_-1] and GPU features [0..gpu_num_features_-1]
+  std::vector<int32_t> feat_to_gpu_;
+  std::vector<int32_t> gpu_to_feat_;
+  std::vector<int32_t> wide_feats_;
+  std::vector<std::vector<uint16_t>> wide_cols_;
+
+  // Host FeatureMetainfo (offset = 0 since Metal histograms populate bin 0 too)
+  std::vector<FeatureMetainfo> host_feat_metas_;
+
+  // Partition state (leaf_begin_, leaf_count_ index into metal_->indices_ptr)
+  mutable std::vector<data_size_t> leaf_begin_;
+  mutable std::vector<data_size_t> leaf_count_;
+  mutable std::vector<data_size_t> scratch_indices_;
+  mutable bool root_implicit_iota_ = false;
+  const data_size_t* used_data_indices_ = nullptr;
+  data_size_t used_data_count_ = 0;
+
+  // Per-leaf exact statistics and histogram slot mapping
+  struct LeafState {
+    double sum_grad = 0.0;
+    double sum_hess = 0.0;
+    double output = 0.0;
+    double parent_output = 0.0;
+    int hist_slot = 0;
+    int depth = 0;
+  };
+  std::vector<LeafState> leaf_states_;
+
+  // Per-tree gradient/hessian fixed-point scaling
+  double scale_g_ = 1.0;
+  double inv_scale_g_ = 1.0;
+  double scale_h_ = 1.0;
+  double inv_scale_h_ = 1.0;
+  bool use_packed16_ = false;
+  int qbins_ = 64;
+  uint32_t packed_flush_iters_ = 1u;
+  uint64_t tree_counter_ = 0;
+
+  // Env-gated phase profiler (FALCATA_METAL_PROFILE=1)
+  struct ProfileStats {
+    bool enabled = false;
+    double init_extract_us = 0.0;
+    double prep_grad_us = 0.0;
+    double gpu_cb_us = 0.0;
+    double cpu_split_reduce_us = 0.0;
+    double partition_us = 0.0;
+    double tree_commit_us = 0.0;
+    double cpu_small_hist_us = 0.0;
+    mutable double add_pred_us = 0.0;
+    uint64_t cb_count = 0;
+  };
+  ProfileStats prof_;
+
+  void ExtractDatasetToMetal();
+  void AttachSharedDatasetFrom(const MetalTreeLearner* src);
+  void AllocateHistBuffers(int num_leaves);
+  void AllocateDeviceTreeBuffers(int max_leaves, data_size_t num_data);
+  void PrepareTreeGradients(const score_t* gradients, const score_t* hessians, bool gh_by_pos);
+  void EnsureRootIndicesMaterialized() const;
+  void PrepareTreeFeatureAndRootState(const std::vector<int8_t>& is_feat_used,
+                                      std::vector<uint32_t>* active_gpu_feats,
+                                      std::vector<uint32_t>* cat_act_indices,
+                                      std::vector<int>* active_wide_feats);
+  std::unique_ptr<Tree> CreateInitializedRootTree();
+  void* EncodeCompleteDeviceTreeCB(const std::vector<uint32_t>& active_gpu_feats,
+                                   const std::vector<uint32_t>& cat_act_indices);
+  void WaitAndReleaseDeviceTreeCB(void* retained_cb);
+  void CommitCompleteDeviceTreeSplits(Tree* tree_ptr, int* out_cur_depth);
+  void RunCompleteDeviceTree(Tree* tree_ptr,
+                             const std::vector<uint32_t>& active_gpu_feats,
+                             const std::vector<uint32_t>& cat_act_indices,
+                             int* out_cur_depth);
+  void RunGpuHistAndSplit(
+      const std::vector<int>& compute_leaves,
+      const std::vector<std::pair<int, int>>& sub_pairs,
+      const std::vector<int>& eval_leaves,
+      const std::vector<uint32_t>& active_gpu_feats,
+      const std::vector<uint32_t>& cat_act_indices,
+      bool gather_compact_first,
+      bool skip_gpu_split,
+      bool use_gpu_argmax);
+  void RunCpuHistAndSub(
+      int smaller_leaf,
+      int parent_slot,
+      bool do_subtract,
+      const std::vector<uint32_t>& active_gpu_feats);
+  void EvaluateCpuAndReduceSplits(
+      const std::vector<int>& eval_leaves,
+      const std::vector<uint32_t>& active_gpu_feats,
+      const std::vector<int>& active_wide_feats,
+      const Tree* tree,
+      bool gpu_split_valid,
+      bool gpu_cat_split_valid,
+      bool gpu_argmax_valid);
+  bool PartitionLeaf(int leaf, int inner_feat, uint32_t threshold,
+                     const std::vector<uint32_t>& cat_bitset_inner,
+                     bool is_numerical, bool default_left,
+                     int right_leaf, data_size_t* out_left_cnt,
+                     data_size_t* out_right_cnt);
+  void PartitionLevelBatch(const std::vector<int>& leaves_to_split,
+                           const std::vector<int>& right_leaves,
+                           std::vector<uint8_t>* split_ok);
+  void ApplySingleLeafSplit(Tree* tree, int best_leaf, int* out_left, int* out_right,
+                            bool* out_did_split);
+};
+
+/*!
+ * \brief Concurrent multiclass GBDT trainer for Apple Silicon Metal.
+ * Pipelines up to kMaxConcurrentQueues independent MetalTreeLearner slots
+ * sharing immutable dataset Metal buffers from slot 0, overlapping CPU gradient
+ * prep, tree split commit, and AddPredictionToScore with GPU command buffers.
+ */
+class MetalMulticlassTrainer {
+ public:
+  static constexpr int kMaxConcurrentQueues = 4;
+
+  MetalMulticlassTrainer(const Config* config, const Dataset* train_data,
+                         bool is_constant_hessian, TreeLearner* main_learner);
+  ~MetalMulticlassTrainer();
+
+  static bool Supports(TreeLearner* learner);
+
+  int EnsureSlots(int wanted);
+  int num_slots() const { return static_cast<int>(slots_.size()); }
+
+  void ResetConfig(const Config* config);
+
+  void TrainRound(const score_t* gradients, const score_t* hessians,
+                  const std::vector<bool>& class_need_train,
+                  double shrinkage_rate, const std::vector<double>& init_scores,
+                  bool apply_bias_in_round, ScoreUpdater* train_score_updater,
+                  std::vector<std::unique_ptr<Tree>>* out_trees);
+
+ private:
+  const Config* config_;
+  const Dataset* train_data_;
+  bool is_constant_hessian_;
+  std::vector<MetalTreeLearner*> slots_;
+  std::vector<std::unique_ptr<TreeLearner>> owned_;
+};
+
+#endif  // USE_METAL
+
+}  // namespace Falcata
+
+#endif  // FALCATA_SRC_TREELEARNER_METAL_METAL_TREE_LEARNER_HPP_

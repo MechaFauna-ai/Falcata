@@ -26,12 +26,19 @@
 #include <utility>
 #include <vector>
 
+#if defined(USE_CUDA) || defined(USE_METAL)
+#include "../treelearner/cost_effective_gradient_boosting.hpp"
+#endif  // USE_CUDA || USE_METAL
+
 #ifdef USE_CUDA
 #include <cuda_runtime.h>
 #include <Falcata/cuda/cuda_tree.hpp>
-#include "../treelearner/cost_effective_gradient_boosting.hpp"
 #include "../treelearner/cuda/cuda_multiclass_trainer.hpp"
 #endif  // USE_CUDA
+
+#ifdef USE_METAL
+#include "../treelearner/metal/metal_tree_learner.hpp"
+#endif  // USE_METAL
 
 namespace Falcata {
 
@@ -220,6 +227,9 @@ GBDT::~GBDT() {
 #ifdef USE_CUDA
   multiclass_trainer_.reset();
 #endif  // USE_CUDA
+#ifdef USE_METAL
+  metal_multiclass_trainer_.reset();
+#endif  // USE_METAL
 }
 
 void GBDT::Init(const Config* config, const Dataset* train_data, const ObjectiveFunction* objective_function,
@@ -227,6 +237,9 @@ void GBDT::Init(const Config* config, const Dataset* train_data, const Objective
 #ifdef USE_CUDA
   multiclass_trainer_.reset();
 #endif  // USE_CUDA
+#ifdef USE_METAL
+  metal_multiclass_trainer_.reset();
+#endif  // USE_METAL
   CHECK_NOTNULL(train_data);
   CheckSingleTargetLabels(objective_function, train_data, "training");
   train_data_ = train_data;
@@ -508,6 +521,9 @@ void GBDT::RefitTree(const int* tree_leaf_prediction, const size_t nrow, const s
 #ifdef USE_CUDA
   multiclass_trainer_.reset();
 #endif  // USE_CUDA
+#ifdef USE_METAL
+  metal_multiclass_trainer_.reset();
+#endif  // USE_METAL
   if (leaf_value_dim_ > 1) {
     Log::Fatal(
         "Refitting vector-leaf models is not supported yet "
@@ -735,9 +751,16 @@ bool GBDT::TrainOneIter(const score_t* gradients, const score_t* hessians) {
   if (multiclass_trainer_ != nullptr) {
     multiclass_trainer_.reset();
   }
+#elif defined(USE_METAL)
+  if (!custom_objective && MetalMulticlassConcurrentUsable()) {
+    return TrainOneIterMetalMulticlassConcurrent(gradients, hessians, &init_scores);
+  }
+  if (metal_multiclass_trainer_ != nullptr) {
+    metal_multiclass_trainer_.reset();
+  }
 #else
   (void)custom_objective;
-#endif  // USE_CUDA
+#endif  // USE_CUDA / USE_METAL
 
   bool should_continue = false;
   for (int cur_tree_id = 0; cur_tree_id < num_tree_per_iteration_; ++cur_tree_id) {
@@ -948,6 +971,114 @@ bool GBDT::TrainOneIterMulticlassConcurrent(const score_t* gradients, const scor
   return false;
 }
 #endif  // USE_CUDA
+
+#ifdef USE_METAL
+bool GBDT::MetalMulticlassConcurrentUsable() const {
+  if (boosting_on_gpu_ || config_ == nullptr || config_->device_type != std::string("metal") ||
+      config_->boosting != std::string("gbdt")) {
+    return false;
+  }
+  if (num_tree_per_iteration_ <= 1 || leaf_value_dim_ != 1 || train_data_ == nullptr ||
+      train_data_->num_features() <= 0) {
+    return false;
+  }
+  if (objective_function_ == nullptr || objective_function_->IsRenewTreeOutput()) {
+    return false;
+  }
+  if (linear_tree_ || config_->linear_tree || !config_->forcedsplits_filename.empty() ||
+      !forced_splits_json_.is_null()) {
+    return false;
+  }
+  if (data_sample_strategy_ == nullptr || data_sample_strategy_->is_use_subset() ||
+      data_sample_strategy_->bag_data_cnt() != num_data_ || config_->bagging_by_query ||
+      config_->bagging_freq != 0) {
+    return false;
+  }
+  if (!config_->interaction_constraints_vector.empty() || !config_->monotone_constraints.empty()) {
+    return false;
+  }
+  if (CostEfficientGradientBoosting::IsEnable(config_.get())) {
+    return false;
+  }
+  if (config_->use_quantized_grad && config_->quant_train_renew_leaf) {
+    return false;
+  }
+  if (!MetalMulticlassTrainer::Supports(tree_learner_.get())) {
+    return false;
+  }
+  int active = 0;
+  for (int c = 0; c < num_tree_per_iteration_; ++c) {
+    if (class_need_train_[c]) {
+      ++active;
+    }
+  }
+  return active >= 2;
+}
+
+bool GBDT::TrainOneIterMetalMulticlassConcurrent(const score_t* gradients, const score_t* hessians,
+                                                 std::vector<double>* init_scores) {
+  if (metal_multiclass_trainer_ == nullptr) {
+    metal_multiclass_trainer_.reset(new MetalMulticlassTrainer(
+        config_.get(), train_data_, is_constant_hessian_, tree_learner_.get()));
+  }
+  const bool is_first_iter = models_.size() < static_cast<size_t>(num_tree_per_iteration_);
+  const bool apply_bias_in_round = valid_score_updater_.empty();
+  std::vector<std::unique_ptr<Tree>> trained_trees;
+  metal_multiclass_trainer_->TrainRound(gradients, hessians, class_need_train_,
+                                        shrinkage_rate_, *init_scores, apply_bias_in_round,
+                                        train_score_updater_.get(), &trained_trees);
+
+  bool should_continue = false;
+  for (int cur_tree_id = 0; cur_tree_id < num_tree_per_iteration_; ++cur_tree_id) {
+    std::unique_ptr<Tree> new_tree = std::move(trained_trees[cur_tree_id]);
+    if (new_tree == nullptr) {
+      new_tree.reset(new Tree(2, false, false));
+    }
+    if (new_tree->num_leaves() > 1) {
+      should_continue = true;
+      if (!valid_score_updater_.empty()) {
+        for (auto& score_updater : valid_score_updater_) {
+          score_updater->AddScore(new_tree.get(), cur_tree_id);
+        }
+        if (std::fabs((*init_scores)[cur_tree_id]) > kEpsilon) {
+          new_tree->AddBias((*init_scores)[cur_tree_id]);
+        }
+      }
+    } else {
+      if (is_first_iter) {
+        if (objective_function_ != nullptr && !config_->boost_from_average && !train_score_updater_->has_init_score()) {
+          (*init_scores)[cur_tree_id] = ObtainAutomaticInitialScore(objective_function_, cur_tree_id);
+          train_score_updater_->AddScore((*init_scores)[cur_tree_id], cur_tree_id);
+          for (auto& score_updater : valid_score_updater_) {
+            score_updater->AddScore((*init_scores)[cur_tree_id], cur_tree_id);
+          }
+        }
+        new_tree->AsConstantTree((*init_scores)[cur_tree_id], num_data_);
+      } else {
+        new_tree->AsConstantTree(0, num_data_);
+      }
+    }
+    CheckLeafOutputsAreFinite(new_tree.get(), iter_, cur_tree_id);
+    models_.push_back(std::move(new_tree));
+  }
+  InvalidateFlatForest();
+
+  if (!should_continue) {
+    Log::Warning("Stopped training because there are no more leaves that meet the split requirements");
+    if (models_.size() > static_cast<size_t>(num_tree_per_iteration_)) {
+      for (int cur_tree_id = 0; cur_tree_id < num_tree_per_iteration_; ++cur_tree_id) {
+        models_.pop_back();
+      }
+    } else {
+      ++iter_;
+    }
+    return true;
+  }
+
+  ++iter_;
+  return false;
+}
+#endif  // USE_METAL
 
 bool GBDT::VectorTrainOneIter() {
   Common::FunctionTimer fun_timer("GBDT::TrainOneIter", global_timer);
@@ -1358,6 +1489,9 @@ void GBDT::ResetTrainingData(const Dataset* train_data, const ObjectiveFunction*
 #ifdef USE_CUDA
   multiclass_trainer_.reset();
 #endif  // USE_CUDA
+#ifdef USE_METAL
+  metal_multiclass_trainer_.reset();
+#endif  // USE_METAL
   if (leaf_value_dim_ > 1) {
     Log::Fatal(
         "Continuing training from a vector-leaf model is not supported by the "
@@ -1543,6 +1677,11 @@ void GBDT::ResetConfig(const Config* config) {
       multiclass_trainer_->ResetConfig(new_config.get());
     }
 #endif  // USE_CUDA
+#ifdef USE_METAL
+    if (metal_multiclass_trainer_ != nullptr) {
+      metal_multiclass_trainer_->ResetConfig(new_config.get());
+    }
+#endif  // USE_METAL
 
     if (train_data_ != nullptr) {
       data_sample_strategy_->ResetSampleConfig(new_config.get(), false);
@@ -1563,6 +1702,11 @@ void GBDT::ResetConfig(const Config* config) {
         multiclass_trainer_->ResetConfig(config_.get());
       }
 #endif  // USE_CUDA
+#ifdef USE_METAL
+      if (metal_multiclass_trainer_ != nullptr) {
+        metal_multiclass_trainer_->ResetConfig(config_.get());
+      }
+#endif  // USE_METAL
       if (train_data_ != nullptr) {
         data_sample_strategy_->ResetSampleConfig(config_.get(), false);
       }
@@ -1581,6 +1725,11 @@ void GBDT::ResetConfig(const Config* config) {
     multiclass_trainer_.reset();
   }
 #endif  // USE_CUDA
+#ifdef USE_METAL
+  if (metal_multiclass_trainer_ != nullptr && !MetalMulticlassConcurrentUsable()) {
+    metal_multiclass_trainer_.reset();
+  }
+#endif  // USE_METAL
 }
 
 void GBDT::ResetGradientBuffers() {

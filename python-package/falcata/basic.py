@@ -4635,6 +4635,19 @@ def _cuda_predictor_usable() -> bool:
     return _CUDA_PREDICTOR_USABLE
 
 
+_METAL_PREDICTOR_USABLE: Optional[bool] = None
+
+
+def _has_metal_predictor() -> bool:
+    """Whether the native Metal predictor can run here: a Metal build and a Metal device (checked once)."""
+    global _METAL_PREDICTOR_USABLE
+    if _METAL_PREDICTOR_USABLE is None:
+        out = ctypes.c_int(0)
+        _safe_call(_LIB.FLC_HasMetalPredictor(ctypes.byref(out)))
+        _METAL_PREDICTOR_USABLE = bool(out.value)
+    return _METAL_PREDICTOR_USABLE
+
+
 def _gpu_device_key(kwargs: Dict[str, Any]) -> int:
     """Return the ``gpu_device_id`` of a prediction's parameters, or -1 (the current device) when none is given."""
     for alias in _ConfigAliases.get("gpu_device_id"):
@@ -6843,6 +6856,16 @@ class Booster:
                 return True
         return False
 
+    def _trained_on_metal(self) -> bool:
+        params = getattr(self, "params", None)
+        if not params:
+            return False
+        aliases = _DEVICE_TYPE_ALIASES_CACHE[0] if _DEVICE_TYPE_ALIASES_CACHE else _get_device_type_aliases()
+        for alias in aliases:
+            if alias in params and str(params[alias]).lower() == "metal":
+                return True
+        return False
+
     def _predict_device(
         self,
         data: Any,
@@ -6853,16 +6876,20 @@ class Booster:
         num_iteration: int = -1,
         predict_type: int = _C_API_PREDICT_NORMAL,
     ) -> str:
-        """Pick the predictor ("cuda" or "cpu") from the documented rules of ``predict(device=...)``.
+        """Pick the predictor ("cuda", "metal", or "cpu") from the documented rules of ``predict(device=...)``.
 
-        The choice never depends on a failure: once the CUDA predictor is chosen, its errors are raised.
+        The choice never depends on a failure: once a device predictor is chosen, its errors are raised.
         """
-        if device is not None and device not in ("cpu", "cuda", "gpu"):
-            raise ValueError(f"device must be None, 'cpu' or 'cuda', got {device!r}")
+        if device is not None and device not in ("cpu", "cuda", "gpu", "metal"):
+            raise ValueError(f"device must be None, 'cpu', 'cuda', or 'metal', got {device!r}")
         if device == "cpu":
             if on_device:
                 raise ValueError("device='cpu' cannot read a device array: copy it to the host first")
             return "cpu"
+        if device == "metal":
+            if on_device:
+                raise ValueError("device='metal' cannot read a CUDA device array: copy it to the host first")
+            return "metal"
         if on_device or device in ("cuda", "gpu"):
             return "cuda"
         # device=None, a host input: a dense 2-D numpy array or eligible pandas DataFrame of a CUDA-configured model
@@ -6885,6 +6912,24 @@ class Booster:
                 nrow, ncol, in_itemsize, start_iteration, num_iteration, predict_type, kwargs
             ):
                 return "cuda"
+        if not early_stop and predict_type != _C_API_PREDICT_CONTRIB and self._trained_on_metal():
+            if isinstance(data, np.ndarray) and data.ndim == 2 and data.shape[0] > 0:
+                metal_itemsize: Optional[int] = 8 if data.dtype == np.float64 else 4
+                metal_nrow, metal_ncol = data.shape
+            elif isinstance(data, pd_DataFrame):
+                metal_itemsize = _pandas_cuda_itemsize(data, self.pandas_categorical)
+                metal_nrow, metal_ncol = data.shape if metal_itemsize is not None else (0, 0)
+            else:
+                metal_itemsize = None
+                metal_nrow, metal_ncol = 0, 0
+            if metal_itemsize is not None and self._auto_predict_on_metal_shape(
+                nrow=metal_nrow,
+                ncol=metal_ncol,
+                in_itemsize=metal_itemsize,
+                start_iteration=start_iteration,
+                num_iteration=num_iteration,
+            ):
+                return "metal"
         return "cpu"
 
     def _predict_output_width(self, predict_type: int, start_iteration: int, num_iteration: int) -> int:
@@ -6978,6 +7023,36 @@ class Booster:
                 )
         self._last_auto_predict = estimate
         return estimate["device"] == "cuda"
+
+    def _auto_predict_on_metal_shape(
+        self,
+        *,
+        nrow: int,
+        ncol: int,
+        in_itemsize: int,
+        start_iteration: int,
+        num_iteration: int,
+    ) -> bool:
+        """Apply the cost rule of ``predict(device=None)`` for Metal from ``(nrow, ncol, in_itemsize)``.
+
+        Balances Metal GPU page-wiring/copy bandwidth against tree traversal work so wide, shallow
+        batches (where CPU FlatForest touches only split columns) stay on CPU.
+        """
+        total = self.current_iteration()
+        remaining = max(0, total - max(start_iteration, 0))
+        n_iter = min(num_iteration, remaining) if num_iteration > 0 else remaining
+        n_trees = self.num_model_per_iteration() * n_iter
+        if nrow <= 0 or ncol <= 0 or n_trees <= 0:
+            return False
+        work = nrow * n_trees
+        if work < 50000:
+            return False
+        input_bytes = float(nrow) * float(ncol) * float(in_itemsize)
+        metal_est_s = 0.0003 + input_bytes / 18e9 + float(work) * 0.25e-9
+        cpu_est_s = float(work) * 1.5e-9
+        if metal_est_s * 1.3 >= cpu_est_s:
+            return False
+        return _has_metal_predictor()
 
     def _cuda_predict(
         self,
@@ -7086,6 +7161,76 @@ class Booster:
             "num_chunks": int(stats[2]),
             "chunk_rows": int(stats[3]),
         }
+        return out
+
+    def _metal_predict(
+        self,
+        *,
+        data: Any,
+        start_iteration: int,
+        num_iteration: int,
+        predict_type: int,
+        kwargs: Dict[str, Any],
+        deterministic: bool = False,
+    ) -> np.ndarray:
+        """Predict a dense 2-D numpy array with the native Apple Silicon Metal predictor."""
+        if not isinstance(data, np.ndarray):
+            raise TypeError(
+                f"The Metal predictor takes a 2-D numpy array or pandas DataFrame, got {type(data).__name__}"
+            )
+        if data.ndim != 2:
+            raise ValueError("Input numpy.ndarray or list must be 2 dimensional")
+        if data.dtype not in (np.float32, np.float64):
+            data = data.astype(np.float32)
+        if not (data.flags["C_CONTIGUOUS"] or data.flags["F_CONTIGUOUS"]):
+            data = np.ascontiguousarray(data)
+        nrow, ncol = data.shape
+        is_row_major = 1 if data.flags["C_CONTIGUOUS"] else 0
+        ptr = data.ctypes.data
+        dtype_code = _C_API_DTYPE_FLOAT32 if data.dtype == np.float32 else _C_API_DTYPE_FLOAT64
+        if predict_type == _C_API_PREDICT_LEAF_INDEX:
+            num_class = self.num_model_per_iteration()
+            total = self.current_iteration()
+            remaining = total - min(max(start_iteration, 0), total)
+            num_iteration = min(num_iteration, remaining) if num_iteration > 0 else remaining
+            width = num_class * num_iteration
+            if num_iteration == 0:
+                return np.empty((nrow, 0), dtype=np.int32)
+        else:
+            width = self._predict_output_width(predict_type, start_iteration, num_iteration)
+        out_shape: Tuple[int, ...] = (
+            (nrow, width) if (width != 1 or predict_type == _C_API_PREDICT_LEAF_INDEX) else (nrow,)
+        )
+        out = np.empty(out_shape, dtype=np.float64)
+        out_len = ctypes.c_int64(0)
+        if deterministic:
+            param_dict = dict(kwargs) if kwargs else {}
+            param_dict.setdefault("deterministic", True)
+            param_cstr = _c_str(_param_dict_to_str(param_dict))
+        elif kwargs:
+            param_cstr = _c_str(_param_dict_to_str(kwargs))
+        else:
+            param_cstr = _EMPTY_C_STR
+        _safe_call(
+            _LIB.FLC_BoosterPredictForMatMetal(
+                self._handle,
+                ctypes.c_void_p(ptr),
+                ctypes.c_int(dtype_code),
+                ctypes.c_int32(nrow),
+                ctypes.c_int32(ncol),
+                ctypes.c_int(is_row_major),
+                ctypes.c_int(predict_type),
+                ctypes.c_int(start_iteration),
+                ctypes.c_int(num_iteration),
+                param_cstr,
+                ctypes.byref(out_len),
+                ctypes.c_void_p(out.ctypes.data),
+            )
+        )
+        if out_len.value != nrow * width:
+            raise FalcataError(f"Metal predictor wrote {out_len.value} values, expected {nrow * width}")
+        if predict_type == _C_API_PREDICT_LEAF_INDEX:
+            return out.astype(np.int32)
         return out
 
     def _create_fast_predict_config(
@@ -7425,8 +7570,8 @@ class Booster:
             If True, ensure that the features used to predict match the ones used to train.
             Used only if data is pandas DataFrame.
         device : str or None, optional (default=None)
-            Which predictor evaluates the trees: ``"cuda"`` (Falcata's native GPU predictor), ``"cpu"``, or
-            ``None`` to choose by these rules:
+            Which predictor evaluates the trees: ``"cuda"`` (Falcata's native GPU predictor), ``"metal"``
+            (Falcata's native Apple Silicon Metal predictor), ``"cpu"``, or ``None`` to choose by these rules:
 
             - a device array (CuPy, PyTorch, or any ``__cuda_array_interface__`` producer) is predicted on
               its GPU, and the result is a device array of the same library (CuPy for other producers);
@@ -7505,7 +7650,7 @@ class Booster:
             cai = None
             if device == "cpu":
                 chosen = "cpu"
-            elif device is None and not self._trained_on_cuda():
+            elif device is None and not self._trained_on_cuda() and not self._trained_on_metal():
                 self._last_auto_predict = None
                 chosen = "cpu"
             else:
@@ -7515,7 +7660,7 @@ class Booster:
             chosen = self._predict_device(
                 data, device, kwargs, cai is not None, start_iteration, num_iteration, predict_type
             )
-        if chosen == "cuda":
+        if chosen in ("cuda", "metal"):
             if cai is None and isinstance(data, pd_DataFrame):
                 if validate_features:
                     _validate_dataframe_feature_names(self._handle, data)
@@ -7529,15 +7674,26 @@ class Booster:
                 # device=None chose the GPU for a host array/DataFrame: the in-order sum, so that the result is the
                 # CPU predictor's bit for bit whichever predictor the cost rule picked
                 deterministic = device is None and cai is None
-            return self._cuda_predict(
-                data=data,
-                start_iteration=start_iteration,
-                num_iteration=num_iteration,
-                predict_type=predict_type,
-                kwargs=kwargs,
-                cai=cai,
-                deterministic=deterministic,
-            )
+            if chosen == "cuda":
+                out: _FALCATA_PredictReturnType = self._cuda_predict(
+                    data=data,
+                    start_iteration=start_iteration,
+                    num_iteration=num_iteration,
+                    predict_type=predict_type,
+                    kwargs=kwargs,
+                    cai=cai,
+                    deterministic=deterministic,
+                )
+            else:
+                out = self._metal_predict(
+                    data=data,
+                    start_iteration=start_iteration,
+                    num_iteration=num_iteration,
+                    predict_type=predict_type,
+                    kwargs=kwargs,
+                    deterministic=deterministic,
+                )
+            return out
         if _LIB is _DEFAULT_LIB:
             if (
                 type(data) is np.ndarray

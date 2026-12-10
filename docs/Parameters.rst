@@ -266,13 +266,15 @@ Core Parameters
 
    -  **Note**: please **don't** change this during training, especially when running multiple jobs simultaneously by external packages, otherwise it may cause undesirable errors
 
--  ``device_type`` :raw-html:`<a id="device_type" title="Permalink to this parameter" href="#device_type">&#x1F517;&#xFE0E;</a>`, default = ``cpu``, type = enum, options: ``cpu``, ``cuda``, aliases: ``device``
+-  ``device_type`` :raw-html:`<a id="device_type" title="Permalink to this parameter" href="#device_type">&#x1F517;&#xFE0E;</a>`, default = ``cpu``, type = enum, options: ``cpu``, ``cuda``, ``metal``, aliases: ``device``
 
    -  device for the tree learning
 
    -  ``cuda`` is Falcata's primary backend: the CUDA-native tree learner. This is where Falcata's speed lives -- see `Features <./Features.rst#the-cuda-native-training-pipeline>`__ and the related parameters ``quant_mode``, ``cuda_precision``, ``cuda_plan``
 
-   -  ``cpu`` is the portable full-precision backend and supports the widest range of operating systems and hardware; quantized training requires ``cuda``
+   -  ``metal`` is Falcata's native Apple Silicon Metal GPU backend (requires macOS build with ``USE_METAL=ON``)
+
+   -  ``cpu`` is the portable full-precision backend and supports the widest range of operating systems and hardware; quantized training requires ``cuda`` or ``metal``
 
    -  ``gpu`` selected the legacy OpenCL backend inherited from LightGBM. That backend has been removed: ``gpu`` now logs a warning and behaves exactly as ``cuda``. It is deprecated and will be removed in a future version; use ``cuda``
 

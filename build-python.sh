@@ -26,6 +26,10 @@
 #                                   Compile 32-bit version.
 #     --cuda
 #                                   Compile CUDA version.
+#     --metal
+#                                   Compile Metal version (Apple Silicon / macOS).
+#     --nometal
+#                                   Compile without Metal support on macOS.
 #     --mingw
 #                                   Compile with MinGW.
 #     --mpi
@@ -87,6 +91,12 @@ while [ $# -gt 0 ]; do
         ;;
     --cuda)
         BUILD_ARGS="${BUILD_ARGS} --config-setting=cmake.define.USE_CUDA=ON"
+        ;;
+    --metal)
+        BUILD_ARGS="${BUILD_ARGS} --config-setting=cmake.define.USE_METAL=ON"
+        ;;
+    --nometal)
+        BUILD_ARGS="${BUILD_ARGS} --config-setting=cmake.define.USE_METAL=OFF"
         ;;
     --mingw)
         # ref: https://stackoverflow.com/a/45104058/3986677

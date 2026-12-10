@@ -18,6 +18,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -57,6 +58,14 @@ struct CUDAPredictorDeleter {
   void operator()(CUDAPredictor* ptr) const;
 };
 #endif  // USE_CUDA
+
+#ifdef USE_METAL
+class MetalPredictor;
+
+struct MetalPredictorDeleter {
+  void operator()(MetalPredictor* ptr) const;
+};
+#endif  // USE_METAL
 
 class Booster {
  public:
@@ -343,6 +352,13 @@ class Booster {
   std::unique_ptr<yamc::shared_lock<yamc::alternate::shared_mutex>> SharedLock() const;
 #endif  // USE_CUDA
 
+#ifdef USE_METAL
+  void PredictMetal(int start_iteration, int num_iteration, int predict_type,
+                    const void* data, int data_type, int32_t nrow, int32_t ncol,
+                    int is_row_major, const Config& config, double* out_result,
+                    int64_t* out_len) const;
+#endif  // USE_METAL
+
  private:
   /*! \brief the model changed: device copies, cached single-row predictors, and external FastConfigs are stale */
   void InvalidateDevicePredictor();
@@ -351,6 +367,11 @@ class Booster {
   /*! \brief the model packed for the CUDA predictor, kept across predictions until the model changes */
   mutable std::unique_ptr<CUDAPredictor, CUDAPredictorDeleter> cuda_predictor_{CreateCUDAPredictor()};
 #endif  // USE_CUDA
+
+#ifdef USE_METAL
+  mutable std::mutex metal_predictor_mutex_;
+  mutable std::unique_ptr<MetalPredictor, MetalPredictorDeleter> metal_predictor_;
+#endif  // USE_METAL
 
   // nullptr for a model-loaded Booster: the filename constructor never
   // attaches training data

@@ -1063,10 +1063,14 @@ void Dataset::Construct(std::vector<std::unique_ptr<BinMapper>>* bin_mappers,
 
   stage_efb_enable_sparse_ = io_config.is_enable_sparse;
   auto is_sparse = io_config.is_enable_sparse;
-  if (io_config.device_type == std::string("cuda")) {
-    FLC_config_::current_device = lgbm_device_cuda;
+  const bool is_device_bins =
+      io_config.device_type == std::string("cuda") || io_config.device_type == std::string("metal");
+  if (is_device_bins) {
+    if (io_config.device_type == std::string("cuda")) {
+      FLC_config_::current_device = lgbm_device_cuda;
+    }
     if (is_sparse) {
-      // The CUDA kernels address dense per-group bins, so sparse bin storage
+      // The GPU kernels address dense bins, so sparse bin storage
       // never engages on this device. That only deserves a mention when the
       // data actually has columns sparse enough to have used it -- for dense
       // data disabling the flag changes nothing.
@@ -1074,20 +1078,20 @@ void Dataset::Construct(std::vector<std::unique_ptr<BinMapper>>* bin_mappers,
       for (const int fidx : used_features) {
         if (ref_bin_mappers[fidx]->sparse_rate() >= kSparseThreshold) {
           Log::Info(
-              "Sparse columns are stored dense on CUDA; memory use may be "
-              "higher than the CPU path for this dataset.");
+              "Sparse columns are stored dense on %s; memory use may be "
+              "higher than the CPU path for this dataset.",
+              io_config.device_type == std::string("cuda") ? "CUDA" : "Metal");
           break;
         }
       }
     }
   }
-  force_dense_efb_output_ =
-      (io_config.device_type == std::string("cuda")) && !is_sparse;
+  force_dense_efb_output_ = is_device_bins && !is_sparse;
 
   std::vector<int8_t> group_is_multi_val(used_features.size(), 0);
   bool stage_efb_verify = false;
   if (io_config.enable_bundle && !used_features.empty()) {
-    bool lgbm_is_gpu_used = io_config.device_type == std::string("cuda");
+    bool lgbm_is_gpu_used = is_device_bins;
     features_in_group = FastFeatureBundling(
         *bin_mappers, sample, static_cast<data_size_t>(total_sample_cnt),
         used_features, num_data_, lgbm_is_gpu_used,

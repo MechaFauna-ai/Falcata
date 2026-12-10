@@ -1914,6 +1914,46 @@ FALCATA_C_EXPORT int FLC_BoosterCUDAPredictCostInputs(BoosterHandle handle,
                                                         double* out_values);
 
 /*!
+ * \brief Check if the native Apple Silicon Metal predictor is available in this build and host.
+ * \param[out] out 1 if Metal predictor is available, 0 otherwise
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_HasMetalPredictor(int* out);
+
+/*!
+ * \brief Make prediction for a new dataset using the native Apple Silicon Metal predictor.
+ * \param handle Handle of booster
+ * \param data Pointer to the data space
+ * \param data_type Type of ``data`` pointer, can be ``C_API_DTYPE_FLOAT32`` or ``C_API_DTYPE_FLOAT64``
+ * \param nrow Number of rows
+ * \param ncol Number of features
+ * \param is_row_major 1 for row-major, 0 for column-major
+ * \param predict_type What should be predicted
+ *   - ``C_API_PREDICT_NORMAL``: normal prediction, with transform (if needed);
+ *   - ``C_API_PREDICT_RAW_SCORE``: raw score;
+ *   - ``C_API_PREDICT_LEAF_INDEX``: leaf index;
+ *   - ``C_API_PREDICT_CONTRIB``: feature contributions (SHAP values)
+ * \param start_iteration Start index of the iteration to predict
+ * \param num_iteration Number of iteration for prediction, <= 0 means no limit
+ * \param parameter Additional parameters for prediction, e.g. ``pred_early_stop=true``
+ * \param[out] out_len Length of output result
+ * \param[out] out_result Pointer to array with predictions
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_BoosterPredictForMatMetal(BoosterHandle handle,
+                                                   const void* data,
+                                                   int data_type,
+                                                   int32_t nrow,
+                                                   int32_t ncol,
+                                                   int is_row_major,
+                                                   int predict_type,
+                                                   int start_iteration,
+                                                   int num_iteration,
+                                                   const char* parameter,
+                                                   int64_t* out_len,
+                                                   double* out_result);
+
+/*!
  * \brief Make prediction for a new dataset.
  * \note
  * You should pre-allocate memory for ``out_result``:

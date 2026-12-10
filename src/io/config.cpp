@@ -21,6 +21,9 @@
 #include <vector>
 
 #include <Falcata/cuda/cuda_driver_shim.hpp>
+#ifdef USE_METAL
+#include "../metal/metal_context.hpp"
+#endif  // USE_METAL
 
 namespace Falcata {
 
@@ -214,6 +217,8 @@ void GetDeviceType(const std::unordered_map<std::string, std::string>& params, s
       *device_type = "cuda";
     } else if (value == std::string("cuda")) {
       *device_type = "cuda";
+    } else if (value == std::string("metal")) {
+      *device_type = "metal";
     } else {
       Log::Fatal("Unknown device type %s", value.c_str());
     }
@@ -376,6 +381,14 @@ void Config::Set(const std::unordered_map<std::string, std::string>& params) {
     }
 #endif
     FLC_config_::current_device = lgbm_device_cuda;
+  } else if (device_type == std::string("metal")) {
+#if defined(USE_METAL)
+    if (!metal::HasMetalDevice()) {
+      Log::Fatal("device_type=metal requested, but no Metal-capable GPU device was found.");
+    }
+#else
+    Log::Fatal("device_type=metal requires a Metal build of Falcata (rebuild on macOS with -DUSE_METAL=ON).");
+#endif  // USE_METAL
   }
   GetTreeLearnerType(params, &tree_learner);
 
@@ -463,13 +476,14 @@ void Config::ResolveFalcataParams() {
                quant_mode.c_str());
   }
   quant_mode = mode;
-  if (mode == std::string("fixedpoint") && device_type != std::string("cuda")) {
-    Log::Fatal("quant_mode=fixedpoint works only with device_type=cuda");
+  if (mode == std::string("fixedpoint") && device_type != std::string("cuda") &&
+      device_type != std::string("metal")) {
+    Log::Fatal("quant_mode=fixedpoint works only with device_type=cuda or device_type=metal");
   }
   if (mode != std::string("none") && device_type == std::string("cpu")) {
     Log::Fatal("Quantized training is not supported with device_type=cpu in Falcata because "
                "the CPU split finder cannot recover exact row counts from quantized hessians. "
-               "Use device_type=cuda, or set quant_mode=none.");
+               "Use device_type=cuda or device_type=metal, or set quant_mode=none.");
   }
   // quant_bins: 0 means auto (the Falcata-historical 4 for stochastic; 64 for
   // fixedpoint, whose deterministic rounding needs the finer scale). The CUDA
@@ -784,6 +798,25 @@ void Config::CheckParamConflict(const std::unordered_map<std::string, std::strin
     if (!cegb_penalty_feature_lazy.empty()) {
       Log::Fatal("cegb_penalty_feature_lazy is not supported with device_type=\"cuda\". "
                  "Use device_type=\"cpu\", or use cegb_penalty_feature_coupled / cegb_penalty_split instead.");
+    }
+  } else if (device_type == std::string("metal")) {
+    // force row-wise for metal version
+    force_col_wise = false;
+    force_row_wise = true;
+    if (!cegb_penalty_feature_lazy.empty()) {
+      Log::Fatal("cegb_penalty_feature_lazy is not supported with device_type=\"metal\". "
+                 "Use device_type=\"cpu\", or use cegb_penalty_feature_coupled / cegb_penalty_split instead.");
+    }
+    if (!monotone_constraints.empty()) {
+      if (monotone_constraints_method != std::string("basic")) {
+        Log::Fatal("Metal only supports the \"basic\" monotone_constraints_method. "
+                   "Got \"%s\". Use device_type=cpu for intermediate/advanced methods.",
+                   monotone_constraints_method.c_str());
+      }
+      if (monotone_penalty > 0.0) {
+        Log::Fatal("monotone_penalty is not supported with device_type=metal. "
+                   "Set monotone_penalty=0 or use device_type=cpu.");
+      }
     }
   }
   // linear tree learner must be serial type and run on CPU or CUDA device

@@ -36,6 +36,12 @@ class CUDAMulticlassTrainer;
 }  // namespace Falcata
 #endif  // USE_CUDA
 
+#ifdef USE_METAL
+namespace Falcata {
+class MetalMulticlassTrainer;
+}  // namespace Falcata
+#endif  // USE_METAL
+
 namespace Falcata {
 
 using json11_internal_lightgbm::Json;
@@ -783,6 +789,14 @@ class GBDT : public GBDTBase {
                                         std::vector<double>* init_scores);
   #endif  // USE_CUDA
 
+  #ifdef USE_METAL
+  /*! \brief Whether this multiclass GBDT iteration can run concurrently across Metal command queues. */
+  bool MetalMulticlassConcurrentUsable() const;
+  /*! \brief Concurrent Metal multiclass body of TrainOneIter. */
+  bool TrainOneIterMetalMulticlassConcurrent(const score_t* gradients, const score_t* hessians,
+                                             std::vector<double>* init_scores);
+  #endif  // USE_METAL
+
   /*! \brief current iteration */
   int iter_;
   /*! \brief Pointer to training data */
@@ -920,6 +934,10 @@ class GBDT : public GBDTBase {
   /*! \brief cuda_plan key multiclass_concurrent: declared after tree_learner_ so it destroys before slot 0 */
   std::unique_ptr<CUDAMulticlassTrainer> multiclass_trainer_;
 #endif  // USE_CUDA
+#ifdef USE_METAL
+  /*! \brief Declared after tree_learner_ so secondary slots destroy before slot 0 */
+  std::unique_ptr<MetalMulticlassTrainer> metal_multiclass_trainer_;
+#endif  // USE_METAL
 };
 
 }  // namespace Falcata
