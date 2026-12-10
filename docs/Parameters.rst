@@ -248,6 +248,34 @@ Core Parameters
 
    -  ``vector_leaf`` with ``objective=multi_regression`` and ``num_class`` targets trains ONE shared-structure tree per iteration whose leaves hold a vector of outputs (CUDA only, L2 loss, up to 16 targets); with ``objective=regression`` it exposes the T=1 model and prediction plumbing
 
+-  ``split_axis`` :raw-html:`<a id="split_axis" title="Permalink to this parameter" href="#split_axis">&#x1F517;&#xFE0E;</a>`, default = ``axis_aligned``, type = enum, options: ``axis_aligned``, ``sparse_oblique``
+
+   -  split axis strategy: ``axis_aligned`` (default single-feature splits) or ``sparse_oblique`` (native per-node sparse random linear projections following TF-DF/YDF ``SPARSE_OBLIQUE`` and Tomita et al., JMLR 2020)
+
+-  ``sparse_oblique_num_projections_exponent`` :raw-html:`<a id="sparse_oblique_num_projections_exponent" title="Permalink to this parameter" href="#sparse_oblique_num_projections_exponent">&#x1F517;&#xFE0E;</a>`, default = ``1.0``, type = double, constraints: ``sparse_oblique_num_projections_exponent > 0.0``
+
+   -  exponent controlling the number of candidate sparse oblique projections evaluated per node: ``ceil(P ** exponent)`` capped by ``sparse_oblique_max_num_projections``
+
+-  ``sparse_oblique_max_num_projections`` :raw-html:`<a id="sparse_oblique_max_num_projections" title="Permalink to this parameter" href="#sparse_oblique_max_num_projections">&#x1F517;&#xFE0E;</a>`, default = ``256``, type = int, constraints: ``sparse_oblique_max_num_projections >= 1``
+
+   -  upper bound on the number of candidate sparse oblique projections evaluated per node
+
+-  ``sparse_oblique_projection_density_factor`` :raw-html:`<a id="sparse_oblique_projection_density_factor" title="Permalink to this parameter" href="#sparse_oblique_projection_density_factor">&#x1F517;&#xFE0E;</a>`, default = ``2.0``, type = double, constraints: ``sparse_oblique_projection_density_factor >= 1.0``
+
+   -  average number of non-zero numerical features per sparse oblique projection (minimum 2 when at least 2 numerical features are available)
+
+-  ``sparse_oblique_normalization`` :raw-html:`<a id="sparse_oblique_normalization" title="Permalink to this parameter" href="#sparse_oblique_normalization">&#x1F517;&#xFE0E;</a>`, default = ``min_max``, type = enum, options: ``min_max``, ``standard_deviation``, ``none``
+
+   -  per-feature normalization applied inside sparse oblique projections before combining features
+
+-  ``sparse_oblique_weights`` :raw-html:`<a id="sparse_oblique_weights" title="Permalink to this parameter" href="#sparse_oblique_weights">&#x1F517;&#xFE0E;</a>`, default = ``continuous``, type = enum, options: ``continuous``, ``binary``
+
+   -  weight distribution for sparse oblique projections: ``continuous`` (uniform in [-1, 1]) or ``binary`` ({-1, +1})
+
+-  ``sparse_oblique_seed`` :raw-html:`<a id="sparse_oblique_seed" title="Permalink to this parameter" href="#sparse_oblique_seed">&#x1F517;&#xFE0E;</a>`, default = ``17``, type = int
+
+   -  random seed for per-node sparse oblique projection generation
+
 -  ``num_threads`` :raw-html:`<a id="num_threads" title="Permalink to this parameter" href="#num_threads">&#x1F517;&#xFE0E;</a>`, default = ``0``, type = int, aliases: ``num_thread``, ``nthread``, ``nthreads``, ``n_jobs``
 
    -  used only in ``train``, ``prediction`` and ``refit`` tasks or in correspondent functions of language-specific packages

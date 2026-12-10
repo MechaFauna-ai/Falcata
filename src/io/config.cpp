@@ -671,6 +671,67 @@ void Config::CheckParamConflict(const std::unordered_map<std::string, std::strin
     }
   }
 
+  // Normalize and validate split_axis (axis_aligned | sparse_oblique).
+  {
+    std::string sa = split_axis;
+    std::transform(sa.begin(), sa.end(), sa.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    if (sa == "axis_aligned" || sa == "axis-aligned") {
+      split_axis = "axis_aligned";
+    } else if (sa == "sparse_oblique" || sa == "sparse-oblique" || sa == "oblique") {
+      split_axis = "sparse_oblique";
+    } else {
+      Log::Fatal("Unknown split_axis=%s (expected \"axis_aligned\" or \"sparse_oblique\").",
+                 split_axis.c_str());
+    }
+  }
+  {
+    std::string sn = sparse_oblique_normalization;
+    std::transform(sn.begin(), sn.end(), sn.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    if (sn == "min_max" || sn == "minmax") {
+      sparse_oblique_normalization = "min_max";
+    } else if (sn == "standard_deviation" || sn == "std" || sn == "zscore") {
+      sparse_oblique_normalization = "standard_deviation";
+    } else if (sn == "none") {
+      sparse_oblique_normalization = "none";
+    } else {
+      Log::Fatal("Unknown sparse_oblique_normalization=%s (expected \"min_max\", \"standard_deviation\", or \"none\").",
+                 sparse_oblique_normalization.c_str());
+    }
+  }
+  {
+    std::string sw = sparse_oblique_weights;
+    std::transform(sw.begin(), sw.end(), sw.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    if (sw == "continuous" || sw == "binary") {
+      sparse_oblique_weights = sw;
+    } else {
+      Log::Fatal("Unknown sparse_oblique_weights=%s (expected \"continuous\" or \"binary\").",
+                 sparse_oblique_weights.c_str());
+    }
+  }
+  if (split_axis == std::string("sparse_oblique")) {
+    if (linear_tree) {
+      Log::Fatal("split_axis=sparse_oblique does not support linear_tree=true.");
+    }
+    if (tree_mode == std::string("vector_leaf")) {
+      Log::Fatal("split_axis=sparse_oblique does not support tree_mode=vector_leaf.");
+    }
+    if (!forcedsplits_filename.empty()) {
+      Log::Fatal("split_axis=sparse_oblique does not support forcedsplits_filename.");
+    }
+    if (!interaction_constraints.empty()) {
+      Log::Fatal("split_axis=sparse_oblique does not support interaction_constraints.");
+    }
+    if (!monotone_constraints.empty()) {
+      Log::Fatal("split_axis=sparse_oblique does not support monotone_constraints.");
+    }
+    if (num_gpu > 1 || num_machines > 1) {
+      Log::Fatal("split_axis=sparse_oblique currently requires single-machine single-GPU or CPU training.");
+    }
+  }
+
   if (num_machines > 1) {
     is_parallel = true;
   } else {

@@ -41,6 +41,7 @@ struct TreeFlatPacker;
 
 #define kCategoricalMask (1)
 #define kDefaultLeftMask (2)
+#define kObliqueMask (16)
 
 /*! \brief Summary flags emitted by Tree/GBDT columnar dataframe export. */
 constexpr uint32_t kTreeDataFrameFlagHasSplit = 1u << 0;
@@ -145,6 +146,17 @@ class Tree {
   int SplitCategorical(int leaf, int feature, int real_feature, const uint32_t* threshold_bin, int num_threshold_bin,
                        const uint32_t* threshold, int num_threshold, double left_value, double right_value,
                        int left_cnt, int right_cnt, double left_weight, double right_weight, float gain, MissingType missing_type);
+
+  /*!
+  * \brief Performing a sparse oblique split on tree leaves:
+  *        sum_k weights[k] * (isnan(x[real_features[k]]) ? imputes[k] : x[real_features[k]]) <= threshold_double.
+  */
+  int SplitOblique(int leaf, int primary_inner_feature, int primary_real_feature,
+                   const std::vector<int>& real_features,
+                   const std::vector<double>& weights,
+                   const std::vector<double>& imputes,
+                   double threshold_double, double left_value, double right_value,
+                   int left_cnt, int right_cnt, double left_weight, double right_weight, float gain);
 
   /*!
   * \brief Bottom-up post-pruning (XGBoost-style min_split_loss) in Falcata's native split_gain units.
@@ -261,6 +273,16 @@ class Tree {
 
   /*! \brief Get Number of categorical split nodes*/
   inline int num_cat() const { return num_cat_; }
+
+  /*! \brief Get Number of sparse oblique split nodes*/
+  inline int num_oblique() const { return num_oblique_; }
+
+  inline bool IsObliqueSplit(int node_idx) const {
+    return GetDecisionType(decision_type_[node_idx], kObliqueMask);
+  }
+
+  /*! \brief Rebuild per-node oblique index map from decision_type_ after loading/mutation. */
+  void RebuildObliqueNodeMap();
 
   /*!
   * \brief The split nodes a row passes on its way to a leaf, on average: the training rows through each split node over
@@ -605,6 +627,37 @@ class Tree {
     return right_child_[node];
   }
 
+  inline int ObliqueDecision(const double* feature_values, int node) const {
+    const int ob_idx = oblique_node_idx_[node];
+    const int start = oblique_boundaries_[ob_idx];
+    const int end = oblique_boundaries_[ob_idx + 1];
+    double acc = 0.0;
+    for (int k = start; k < end; ++k) {
+      double v = feature_values[oblique_features_[k]];
+      if (std::isnan(v)) {
+        v = oblique_imputes_[k];
+      }
+      acc += oblique_weights_[k] * v;
+    }
+    return (acc <= threshold_[node]) ? left_child_[node] : right_child_[node];
+  }
+
+  inline int ObliqueDecisionByMap(const std::unordered_map<int, double>& feature_values, int node) const {
+    const int ob_idx = oblique_node_idx_[node];
+    const int start = oblique_boundaries_[ob_idx];
+    const int end = oblique_boundaries_[ob_idx + 1];
+    double acc = 0.0;
+    for (int k = start; k < end; ++k) {
+      const auto it = feature_values.find(oblique_features_[k]);
+      double v = (it != feature_values.end()) ? it->second : 0.0;
+      if (std::isnan(v)) {
+        v = oblique_imputes_[k];
+      }
+      acc += oblique_weights_[k] * v;
+    }
+    return (acc <= threshold_[node]) ? left_child_[node] : right_child_[node];
+  }
+
   inline int Decision(double fval, int node) const {
     if (GetDecisionType(decision_type_[node], kCategoricalMask)) {
       return CategoricalDecision(fval, node);
@@ -717,6 +770,12 @@ class Tree {
   std::vector<uint32_t> cat_threshold_inner_;
   std::vector<int> cat_boundaries_;
   std::vector<uint32_t> cat_threshold_;
+  int num_oblique_ = 0;
+  std::vector<int> oblique_boundaries_;
+  std::vector<int> oblique_features_;
+  std::vector<double> oblique_weights_;
+  std::vector<double> oblique_imputes_;
+  std::vector<int> oblique_node_idx_;
   /*! \brief Store the information for categorical feature handle and missing value handle. */
   std::vector<int8_t> decision_type_;
   /*! \brief A non-leaf node's split gain */
@@ -998,7 +1057,15 @@ inline void Tree::RecomputeLeafDepths(int node, int depth) {
 
 inline int Tree::GetLeaf(const double* feature_values) const {
   int node = 0;
-  if (num_cat_ > 0) {
+  if (num_oblique_ > 0) {
+    while (node >= 0) {
+      if (GetDecisionType(decision_type_[node], kObliqueMask)) {
+        node = ObliqueDecision(feature_values, node);
+      } else {
+        node = Decision(feature_values[split_feature_[node]], node);
+      }
+    }
+  } else if (num_cat_ > 0) {
     while (node >= 0) {
       node = Decision(feature_values[split_feature_[node]], node);
     }
@@ -1012,7 +1079,16 @@ inline int Tree::GetLeaf(const double* feature_values) const {
 
 inline int Tree::GetLeafByMap(const std::unordered_map<int, double>& feature_values) const {
   int node = 0;
-  if (num_cat_ > 0) {
+  if (num_oblique_ > 0) {
+    while (node >= 0) {
+      if (GetDecisionType(decision_type_[node], kObliqueMask)) {
+        node = ObliqueDecisionByMap(feature_values, node);
+      } else {
+        const auto it = feature_values.find(split_feature_[node]);
+        node = Decision(it != feature_values.end() ? it->second : 0.0, node);
+      }
+    }
+  } else if (num_cat_ > 0) {
     while (node >= 0) {
       const auto it = feature_values.find(split_feature_[node]);
       node = Decision(it != feature_values.end() ? it->second : 0.0, node);

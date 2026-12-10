@@ -502,6 +502,7 @@ class CUDADataPartition: public NCCLInfo {
   const int* cuda_split_info_buffer() const { return cuda_split_info_buffer_.RawDataReadOnly(); }
 
   const int* cuda_data_index_to_leaf_index() const { return cuda_data_index_to_leaf_index_.RawData(); }
+  int* mutable_cuda_data_index_to_leaf_index() { return cuda_data_index_to_leaf_index_.RawData(); }
 
   bool use_bagging() const { return use_bagging_; }
 
