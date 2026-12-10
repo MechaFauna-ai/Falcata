@@ -227,6 +227,17 @@ class Tree {
                             data_size_t num_data, double* score) const;
 
   /*!
+  * \brief Route binned training rows through this tree and write their leaf indices.
+  * \param data The dataset
+  * \param used_data_indices Row indices to route (must be non-null)
+  * \param num_data Number of rows in used_data_indices
+  * \param out_leaf_indices Output array of length num_data (out_leaf_indices[i] = leaf of used_data_indices[i])
+  */
+  void GetLeafIndices(const Dataset* data,
+                      const data_size_t* used_data_indices,
+                      data_size_t num_data, int* out_leaf_indices) const;
+
+  /*!
   * \brief Get upper bound leaf value of this tree model
   */
   double GetUpperBoundValue() const;
@@ -300,6 +311,14 @@ class Tree {
 
   inline int8_t decision_type(int node_idx) const {
     return decision_type_[node_idx];
+  }
+
+  inline int cat_boundaries_inner(int cat_idx) const {
+    return cat_boundaries_inner_[cat_idx];
+  }
+
+  inline uint32_t cat_threshold_inner(int idx) const {
+    return cat_threshold_inner_[idx];
   }
 
   /*! \brief Get the number of data points that fall at or below this node*/

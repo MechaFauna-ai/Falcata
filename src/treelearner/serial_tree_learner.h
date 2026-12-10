@@ -82,7 +82,10 @@ class SerialTreeLearner: public TreeLearner {
                           const score_t* gradients, const score_t* hessians) const override;
 
   void SetBaggingData(const Dataset* subset, const data_size_t* used_indices, data_size_t num_data) override {
+    honest_est_active_ = false;
     if (subset == nullptr) {
+      honest_orig_used_indices_ = used_indices;
+      honest_orig_num_used_ = num_data;
       if (train_data_ != full_train_data_) {
         // the previous bag was a subset dataset (bagging changed by a reset): train on the full data again
         ResetTrainingDataInner(full_train_data_, share_state_->is_constant_hessian, false);
@@ -90,6 +93,8 @@ class SerialTreeLearner: public TreeLearner {
       data_partition_->SetUsedDataIndices(used_indices, num_data);
       share_state_->SetUseSubrow(false);
     } else {
+      honest_orig_used_indices_ = nullptr;
+      honest_orig_num_used_ = 0;
       // the subset holds exactly the bag; drop row indices an earlier index-based bag left behind
       data_partition_->SetUsedDataIndices(nullptr, 0);
       ResetTrainingDataInner(subset, share_state_->is_constant_hessian, false);
@@ -126,6 +131,18 @@ class SerialTreeLearner: public TreeLearner {
         out_score[idx[j]] += output;
       }
     };
+    auto add_honest_est = [&]() {
+      if (!honest_est_active_ || honest_est_indices_.empty()) {
+        return;
+      }
+      const data_size_t n_est = static_cast<data_size_t>(honest_est_indices_.size());
+      const data_size_t* est_idx = honest_est_indices_.data();
+      const int* est_leaf = honest_est_leaf_ids_.data();
+#pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static, 512) if (n_est >= 4096)
+      for (data_size_t i = 0; i < n_est; ++i) {
+        out_score[est_idx[i]] += static_cast<double>(tree->LeafOutput(est_leaf[i]));
+      }
+    };
     const int num_threads = OMP_NUM_THREADS();
     constexpr int64_t kMinParallelRows = 4096;
     if (num_threads <= 1 || total_rows < kMinParallelRows) {
@@ -136,6 +153,7 @@ class SerialTreeLearner: public TreeLearner {
           add_leaf_chunk(tmp_idx, cnt_leaf_data, static_cast<double>(tree->LeafOutput(i)));
         }
       }
+      add_honest_est();
       return;
     }
     const int64_t target_chunks = static_cast<int64_t>(num_threads) * 4;
@@ -191,12 +209,14 @@ class SerialTreeLearner: public TreeLearner {
       for (int64_t c = 0; c < num_chunks; ++c) {
         add_leaf_chunk(chunks[c].idx, chunks[c].cnt, chunks[c].output);
       }
+      add_honest_est();
       return;
     }
 #pragma omp parallel for num_threads(num_threads) schedule(static, 1)
     for (int64_t c = 0; c < num_chunks; ++c) {
       add_leaf_chunk(chunks[c].idx, chunks[c].cnt, chunks[c].output);
     }
+    add_honest_est();
   }
 
   void RenewTreeOutput(Tree* tree, const ObjectiveFunction* obj, std::function<double(const label_t*, int)> residual_getter,
@@ -375,6 +395,15 @@ class SerialTreeLearner: public TreeLearner {
   std::unique_ptr<TrainingShareStates> share_state_;
   std::unique_ptr<CostEfficientGradientBoosting> cegb_;
   std::unique_ptr<GradientDiscretizer> gradient_discretizer_;
+
+  // Honest trees state (Athey & Imbens 2016; TF-DF)
+  const data_size_t* honest_orig_used_indices_ = nullptr;
+  data_size_t honest_orig_num_used_ = 0;
+  std::vector<data_size_t> honest_struct_indices_;
+  std::vector<data_size_t> honest_est_indices_;
+  std::vector<int> honest_est_leaf_ids_;
+  uint64_t honest_tree_counter_ = 0;
+  bool honest_est_active_ = false;
 };
 
 inline data_size_t SerialTreeLearner::GetGlobalDataCountInLeaf(int leaf_idx) const {

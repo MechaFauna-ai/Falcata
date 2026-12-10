@@ -1448,15 +1448,25 @@ void CUDASingleGPUTreeLearner::AddPredictionToScore(const Tree* tree, double* ou
       out_score);
     return;
   }
+  auto add_honest_est = [&]() {
+    if (cuda_honest_est_active_ && cuda_honest_helper_ != nullptr && tree->is_cuda_tree()) {
+      cudaStream_t exec_stream = multiclass_stream_active_ ? multiclass_exec_stream_ : nullptr;
+      const CUDATree* cuda_tree = reinterpret_cast<const CUDATree*>(tree);
+      cuda_honest_helper_->AddEstimationPredictionToScore(
+          cuda_tree->cuda_leaf_value(), out_score, exec_stream);
+    }
+  };
   if (seq_eval_deferred_leaf_map_) {
     if (cuda_data_partition_->UpdateTrainScoreSeqEval(
             tree, cuda_histogram_constructor_->cuda_row_data_internal(),
             train_data_->cuda_column_data(), out_score)) {
+      add_honest_est();
       return;
     }
     EnsureLeafMapMaterialized();
   }
   cuda_data_partition_->UpdateTrainScore(tree, out_score);
+  add_honest_est();
 }
 
 void CUDASingleGPUTreeLearner::RestoreBagOrder() {
@@ -6954,6 +6964,44 @@ void CUDASingleGPUTreeLearner::TrainSelective(CUDATree* tree) {
   global_timer.Stop("CUDASingleGPUTreeLearner::TrainSelective");
 }
 
+bool CUDASingleGPUTreeLearner::PrepareHonestSplitCUDA(cudaStream_t stream) {
+  cuda_honest_est_active_ = false;
+  if (!config_->honest) {
+    return false;
+  }
+  if (cuda_honest_helper_ == nullptr) {
+    cuda_honest_helper_.reset(new CUDAHonestTreeHelper());
+  }
+  const data_size_t active_cnt =
+      (cuda_honest_orig_used_indices_ != nullptr) ? cuda_honest_orig_num_used_ : num_data_;
+  const uint64_t sep_id = config_->honest_fixed_separation ? 0ULL : cuda_honest_tree_counter_;
+  ++cuda_honest_tree_counter_;
+  if (cuda_honest_helper_->SplitActiveIndices(
+          cuda_honest_orig_used_indices_, active_cnt, config_->honest_seed, sep_id,
+          config_->honest_ratio_leaf_examples, config_->honest_fixed_separation, stream)) {
+    cuda_data_partition_->SetUsedDataIndices(
+        cuda_honest_helper_->structure_indices(), cuda_honest_helper_->num_structure());
+    return true;
+  }
+  cuda_data_partition_->SetUsedDataIndices(cuda_honest_orig_used_indices_, cuda_honest_orig_num_used_);
+  return false;
+}
+
+void CUDASingleGPUTreeLearner::ApplyHonestReestimateCUDA(CUDATree* tree, cudaStream_t stream) {
+  if (cuda_honest_helper_ == nullptr || tree == nullptr) {
+    return;
+  }
+  const CUDAColumnData* col_data =
+      multiclass_stream_active_ ? train_data_->cuda_column_data() : cuda_data_partition_->cuda_column_data();
+  if (col_data == nullptr) {
+    col_data = train_data_->cuda_column_data();
+  }
+  cuda_honest_helper_->ReestimateLeaves(
+      tree, train_data_, col_data, config_, gradients_, hessians_,
+      /*is_constant_hessian=*/(hessians_ == nullptr), stream);
+  cuda_honest_est_active_ = true;
+}
+
 Tree* CUDASingleGPUTreeLearner::Train(const score_t* gradients,
   const score_t* hessians, bool is_first_tree) {
   if (train_data_->num_features() == 0) {
@@ -6972,6 +7020,8 @@ Tree* CUDASingleGPUTreeLearner::Train(const score_t* gradients,
   hessians_ = hessians;
   seq_eval_deferred_leaf_map_ = false;
   seq_eval_deferred_num_leaves_ = 0;
+  cudaStream_t honest_stream = multiclass_stream_active_ ? multiclass_exec_stream_ : nullptr;
+  const bool honest_for_this_tree = PrepareHonestSplitCUDA(honest_stream);
   seq_eval_score_active_ = SeqEvalScoreUsable();
   LogSeqEvalScoreDiagOnce();
   // cuda_plan key leaf_map_no_zero: the gate is config-constant, so the bagged subset of the next round (set before
@@ -7527,6 +7577,9 @@ Tree* CUDASingleGPUTreeLearner::Train(const score_t* gradients,
   if (!post_prune_done && config_->post_prune_gamma > 0.0) {
     ApplyPostPruneCUDA(tree.get(), nullptr, /*force_merge_windows=*/config_->linear_tree);
   }
+  if (honest_for_this_tree) {
+    ApplyHonestReestimateCUDA(tree.get(), honest_stream);
+  }
   last_tree_is_linear_ = false;
   if (config_->linear_tree) {
     // gradients_/hessians_ are device pointers after BeforeTrain (the Train args stay on host)
@@ -8055,6 +8108,12 @@ void CUDASingleGPUTreeLearner::ResetTrainingData(
   colmajor_fill_trees_seen_ = 0;
   // colmajor_direct: the old data's view is gone; choose a regime for the new data and build its view
   InitViewRegime("update(train_set=...)");
+  cuda_honest_orig_used_indices_ = nullptr;
+  cuda_honest_orig_num_used_ = 0;
+  cuda_honest_est_active_ = false;
+  if (cuda_honest_helper_ != nullptr) {
+    cuda_honest_helper_->InvalidateCache();
+  }
 }
 
 void CUDASingleGPUTreeLearner::ResetIsConstantHessian(bool is_constant_hessian) {
@@ -8097,6 +8156,10 @@ void CUDASingleGPUTreeLearner::ResetConfig(const Config* config) {
   // cuda_plan key leaf_map_no_zero: the verdict is re-derived by the next Train; a bagged subset set before it zeroes
   if (cuda_data_partition_ != nullptr) {
     cuda_data_partition_->SetLeafMapZeroDead(false);
+    if (!config_->honest && cuda_honest_est_active_) {
+      cuda_honest_est_active_ = false;
+      cuda_data_partition_->SetUsedDataIndices(cuda_honest_orig_used_indices_, cuda_honest_orig_num_used_);
+    }
   }
   if (count_hist_cache_ != nullptr) {
     count_hist_cache_->Clear();  // cuda_plan key forest_count_hist: built again on the next tree
@@ -8172,6 +8235,7 @@ CUDASingleGPUTreeLearner::TreeCounters CUDASingleGPUTreeLearner::tree_counters()
   counters.bynode = bynode_tree_count_;
   counters.discretizer = cuda_gradient_discretizer_ ? cuda_gradient_discretizer_->iteration() : 0;
   counters.extra_trees = cuda_best_split_finder_ ? cuda_best_split_finder_->extra_tree_counter() : 0u;
+  counters.honest = cuda_honest_tree_counter_;
   return counters;
 }
 
@@ -8183,6 +8247,7 @@ void CUDASingleGPUTreeLearner::SetTreeCounters(const TreeCounters& counters) {
   if (cuda_best_split_finder_) {
     cuda_best_split_finder_->SetExtraTreeCounter(counters.extra_trees);
   }
+  cuda_honest_tree_counter_ = counters.honest;
 }
 
 void CUDASingleGPUTreeLearner::EnableMulticlassStream() {
@@ -8510,6 +8575,7 @@ void CUDASingleGPUTreeLearner::StartTrainAsync(const score_t* gradients, const s
   hessians_ = hessians;
   seq_eval_deferred_leaf_map_ = false;
   seq_eval_deferred_num_leaves_ = 0;
+  state->honest_for_this_tree = PrepareHonestSplitCUDA(exec_stream);
   seq_eval_score_active_ = SeqEvalScoreUsable();
   state->seq_eval_score_active = seq_eval_score_active_;
   LogSeqEvalScoreDiagOnce();
@@ -8816,6 +8882,9 @@ void CUDASingleGPUTreeLearner::StartTrainAsync(const score_t* gradients, const s
     if (config_->post_prune_gamma > 0.0) {
       ApplyPostPruneCUDA(tree, exec_stream, /*force_merge_windows=*/false);
     }
+    if (state->honest_for_this_tree) {
+      ApplyHonestReestimateCUDA(tree, exec_stream);
+    }
     tree_in_progress_ = false;
     state->phase = AsyncTrainState::Phase::kDoneSync;
     return;
@@ -8890,6 +8959,9 @@ void CUDASingleGPUTreeLearner::StartTrainAsync(const score_t* gradients, const s
   }
   if (config_->post_prune_gamma > 0.0) {
     ApplyPostPruneCUDA(tree, exec_stream, /*force_merge_windows=*/false);
+  }
+  if (state->honest_for_this_tree) {
+    ApplyHonestReestimateCUDA(tree, exec_stream);
   }
   tree_in_progress_ = false;
   state->phase = AsyncTrainState::Phase::kDoneSync;
@@ -9157,6 +9229,9 @@ Tree* CUDASingleGPUTreeLearner::FinalizeTrainAsync(AsyncTrainState* state) {
     if (config_->post_prune_gamma > 0.0) {
       ApplyPostPruneCUDA(tree, exec_stream, /*force_merge_windows=*/false);
     }
+    if (state->honest_for_this_tree) {
+      ApplyHonestReestimateCUDA(tree, exec_stream);
+    }
     tree_in_progress_ = false;
     state->phase = AsyncTrainState::Phase::kNone;
     return state->tree.release();
@@ -9408,6 +9483,9 @@ Tree* CUDASingleGPUTreeLearner::FinalizeTrainAsync(AsyncTrainState* state) {
   if (config_->post_prune_gamma > 0.0) {
     ApplyPostPruneCUDA(tree, exec_stream, /*force_merge_windows=*/false);
   }
+  if (state->honest_for_this_tree) {
+    ApplyHonestReestimateCUDA(tree, exec_stream);
+  }
   tree_in_progress_ = false;
   state->phase = AsyncTrainState::Phase::kNone;
   return state->tree.release();
@@ -9421,6 +9499,9 @@ void CUDASingleGPUTreeLearner::SetBaggingData(const Dataset* /*subset*/,
   const data_size_t* used_indices, data_size_t num_data) {
   seq_eval_deferred_leaf_map_ = false;
   seq_eval_deferred_num_leaves_ = 0;
+  cuda_honest_orig_used_indices_ = used_indices;
+  cuda_honest_orig_num_used_ = num_data;
+  cuda_honest_est_active_ = false;
   cuda_data_partition_->SetUsedDataIndices(used_indices, num_data);
 }
 

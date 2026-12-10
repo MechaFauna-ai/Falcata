@@ -475,6 +475,21 @@ struct Config {
   // desc = with ``monotone_constraints``, only ``monotone_constraints_method = basic`` is supported
   double post_prune_gamma = 0.0;
 
+  // desc = if ``true``, uses honest trees (Athey & Imbens 2016; TF-DF): partitions active training rows into a disjoint structure split (to choose tree splits) and estimation split (to re-estimate unbiased regularized leaf values)
+  // desc = reduces leaf-value overfitting, improves probability calibration (Brier/ECE), and lowers prediction correlation with standard greedy trees in ensembles
+  bool honest = false;
+
+  // check = >0.0
+  // check = <1.0
+  // desc = fraction of active training rows reserved for unbiased leaf-value estimation when ``honest = true``; the remaining ``1 - honest_ratio_leaf_examples`` rows determine split structure
+  double honest_ratio_leaf_examples = 0.5;
+
+  // desc = if ``true``, reuses the same deterministic structure/estimation row partition across every tree when ``honest = true``; if ``false``, draws a fresh deterministic separation per tree
+  bool honest_fixed_separation = false;
+
+  // desc = random seed for honest tree structure/estimation row separation
+  int honest_seed = 23;
+
   // alias = rate_drop
   // check = >=0.0
   // check = <=1.0
