@@ -1,0 +1,157 @@
+# Pruning, Regularization & Constraints
+
+Falcata exposes the full LightGBM tree-regularization toolkit on both GPU and CPU, plus CUDA-specific optimizations for per-node feature sampling, categorical split finding, and leaf/tree pruning.
+
+---
+
+## Tree Capacity & Leaf Size Controls
+
+| Parameter | Alias | Default | Role |
+| --- | --- | --- | --- |
+| `num_leaves` | `max_leaves` | `31` | Maximum number of leaves per tree (`2 <= num_leaves <= 131072`). Primary capacity knob for leaf-wise growth. |
+| `max_depth` | — | `-1` (unlimited) | Maximum tree depth. Setting `max_depth > 0` with `2^max_depth <= num_leaves + 1` (e.g. `max_depth=7, num_leaves=127`) unlocks Falcata's fastest complete-device-tree CUDA graph path. |
+| `min_data_in_leaf` | `min_child_samples` | `20` | Minimum number of rows required in any leaf. |
+| `min_sum_hessian_in_leaf` | `min_child_weight` | `1e-3` | Minimum sum of hessians required in any leaf. |
+| `max_delta_step` | `max_tree_output`, `max_leaf_output` | `-1.0` (auto) | Limits maximum raw leaf output. Negative values enable **automatic stabilization** for non-quantized `binary`, `multiclass`, and `multiclassova` (GBDT/GOSS/DART) to prevent huge Newton steps when Hessians approach zero; `0.0` disables the constraint (historical unbounded Newton step); positive values cap raw leaf outputs (final step bounded by `learning_rate * max_delta_step`). |
+
+---
+
+## Weight Regularization & Path Smoothing
+
+| Parameter | Alias | Default | Formula / Behavior |
+| --- | --- | --- | --- |
+| `lambda_l1` | `reg_alpha` | `0.0` | L1 penalty on leaf weights (soft-thresholds the leaf gradient sum). |
+| `lambda_l2` | `reg_lambda` | `0.0` | L2 penalty added to the denominator of leaf weights and split gains. |
+| `path_smooth` | — | `0.0` | Hierarchical shrinkage smoothing each child leaf output toward its parent's smoothed output: `w_smooth = (n * w + path_smooth * w_p) / (n + path_smooth)`. Automatically raises `min_data_in_leaf` to `2` if set smaller. |
+
+---
+
+## Split Pruning: Pre-Pruning vs Bottom-Up Post-Pruning
+
+### Pre-Pruning (`min_gain_to_split`)
+
+`min_gain_to_split` (alias `min_split_gain`, default `0.0`) is a **greedy pre-pruning** threshold evaluated during tree growth:
+
+- Before applying a split, the learner checks whether `gain > min_gain_to_split`.
+- If a node's best split falls below the threshold, that node stops splitting immediately — **descendant splits below it are never explored**.
+- Because stopped leaves are never expanded, `min_gain_to_split` also speeds up training.
+
+### Bottom-Up Post-Pruning (`post_prune_gamma`, upcoming — PR #826)
+
+!!! info "Availability"
+    Bottom-up post-pruning (`post_prune_gamma` / `min_split_loss`) is implemented in [PR #826](https://github.com/MechaFauna-ai/Falcata/pull/826) (tracking [Issue #822](https://github.com/MechaFauna-ai/Falcata/issues/822)). Once merged, `post_prune_gamma` will also appear automatically in the [Parameters Reference](../reference/parameters.md).
+
+Unlike pre-pruning, **XGBoost-style bottom-up post-pruning** lets the tree grow first (discovering multi-step interaction splits such as XOR where a shallow split has near-zero immediate gain but unlocks high-gain child splits), and then **recursively collapses leaf-pair subtrees bottom-up at the end of each tree** whenever an internal node's split gain is below the threshold:
+
+- **When it runs**: Automatically inside tree construction (`Train()`), immediately after tree growth finishes and *before* shrinkage, leaf renewal, and score updates — so subsequent boosting iterations train on the exact residuals of the pruned tree.
+- **How it differs from `min_gain_to_split`**:
+  - `min_gain_to_split` prunes **top-down during growth** (cannot look past weak parent splits).
+  - `post_prune_gamma` prunes **bottom-up after growth** (preserves weak parent splits if they lead to strong grandchildren, while collapsing dead branches that never paid off).
+- **Scale note**: `post_prune_gamma` is evaluated in Falcata's native `split_gain` units, matching XGBoost's `gamma` / `min_split_loss` **1:1**.
+
+---
+
+## Feature & Row Sampling
+
+### Feature Sampling
+
+| Parameter | Alias | Default | Behavior |
+| --- | --- | --- | --- |
+| `feature_fraction` | `colsample_bytree` | `1.0` | Fraction of features sampled **once per tree**. On CUDA, activates Falcata's compact column views (`compact_quant`) and code-word packing — strongly accelerating wide datasets. |
+| `feature_fraction_bynode` | `colsample_bynode` | `1.0` | Fraction of features sampled **independently at each node** (effective fraction is `feature_fraction * feature_fraction_bynode`). |
+| `feature_fraction_seed` | — | `2` | Seed controlling feature subsampling. |
+
+!!! note "Keyed `feature_fraction_bynode` RNG on CUDA"
+    On `device_type="cuda"` (without `interaction_constraints`), Falcata draws each node's feature mask from an independent counter-based RNG keyed by `(feature_fraction_seed, tree_index, node_path)` (`level_bynode_masks` / `device_bynode_masks`). This allows `feature_fraction_bynode < 1.0` to stay inside level-batched and complete-device-tree CUDA graphs (5–40× faster than the legacy per-split loop). The masks have the exact same sample size, but differ in draw sequence from the CPU shared-stream RNG; set `cuda_plan="auto,level_bynode_masks:off"` if you specifically need legacy shared-stream draws.
+
+### Row Sampling (Bagging & GOSS)
+
+| Parameter | Alias | Default | Behavior |
+| --- | --- | --- | --- |
+| `bagging_fraction` | `subsample` | `1.0` | Fraction of rows sampled without replacement. Requires `bagging_freq > 0` to take effect. |
+| `bagging_freq` | `subsample_freq` | `0` | Perform bagging every `k` iterations (`0` disables bagging). Required to be non-zero for `boosting="rf"`. |
+| `bagging_seed` | — | `3` | Seed for row bagging. On CUDA, bagging uses a single-pass Philox4x32-10 ballot scan (`bagging_fused_scan`). |
+| `bagging_by_query` | — | `false` | Sample entire query groups together rather than individual rows (for ranking tasks). |
+| `data_sample_strategy` | — | `"bagging"` | `"bagging"` or `"goss"` (Gradient-based One-Side Sampling, configured with `top_rate` and `other_rate`). |
+
+---
+
+## Categorical Features
+
+Falcata supports native optimal multi-way categorical partitioning (Fisher's exact ordering by `Σ g_i / (Σ h_i + cat_smooth)`) on both GPU and CPU without one-hot encoding:
+
+- **Specifying categoricals**:
+  - Pass `categorical_feature=[col_idx_or_name, ...]` to `flc.Dataset(...)` or `estimator.fit(...)`.
+  - Or pass a pandas DataFrame with `category` dtype columns (`categorical_feature="auto"` detects them automatically).
+- **Regularization knobs**:
+  - `cat_smooth` (default `10.0`): Smoothing added to category denominators to reduce noise on low-frequency categories.
+  - `cat_l2` (default `10.0`): L2 regularization applied specifically to categorical splits.
+  - `min_data_per_group` (default `100`): Minimum rows per categorical group.
+  - `max_cat_threshold` (default `32`): Maximum split points considered when partitioning sorted categories.
+  - `max_cat_to_onehot` (default `4`): Categories with cardinality `<=` this value use one-vs-rest splits.
+- **CUDA performance**: Mixed numerical + categorical datasets run numerical features on the warp split finder and categorical features in a compact block launch (`warp_find_mixed_cat`), using ordered integer category sorting and certified FP32 gain-bound pruning.
+
+---
+
+## Monotone & Interaction Constraints
+
+### Monotone Constraints
+
+Enforce monotonic relationships between specific features and model predictions using `monotone_constraints` (`1` = monotonically increasing, `-1` = monotonically decreasing, `0` = unconstrained):
+
+```python
+params = {
+    "objective": "regression",
+    "monotone_constraints": [1, -1, 0, 0],
+    "monotone_constraints_method": "basic",  # CUDA supports "basic" only; CPU also supports "intermediate" / "advanced"
+    "monotone_penalty": 0.0,                 # CPU only (must be 0.0 on CUDA)
+}
+```
+
+!!! note "CUDA constraint limits"
+    On `device_type="cuda"`, `monotone_constraints_method` must be `"basic"`, `monotone_penalty` must be `0.0`, and `cegb_penalty_feature_lazy` is unsupported (use `device_type="cpu"` if you need those options).
+
+### Interaction Constraints
+
+Restrict which features may appear together on the same root-to-leaf decision path:
+
+```python
+params = {
+    "interaction_constraints": [[0, 1], [2, 3, 4]],
+}
+```
+
+Features `0` and `1` may interact with each other, and `2`, `3`, `4` may interact with each other, but splits from group 1 will never appear in the same branch as splits from group 2.
+
+### Feature Cost & Forced Splits
+
+- `feature_contri`: Per-feature split-gain multipliers (default `1.0` per feature).
+- `cegb_tradeoff`, `cegb_penalty_split`, `cegb_penalty_feature_lazy`, `cegb_penalty_feature_coupled`: Cost-Effective Gradient Boosting feature-acquisition penalties.
+- `forcedsplits_filename`: Path to a JSON file prescribing fixed top-of-tree splits.
+
+---
+
+## Early Stopping
+
+Use the `falcata.early_stopping` callback during `train()`, `cv()`, or scikit-learn `fit()`:
+
+```python
+booster = flc.train(
+    params,
+    dtrain,
+    num_boost_round=5000,
+    valid_sets=[dvalid],
+    callbacks=[
+        flc.early_stopping(
+            stopping_rounds=100,
+            first_metric_only=False,
+            min_delta=0.0,       # minimum improvement required to reset patience
+            min_iterations=0,    # do not stop before this iteration
+            verbose=True,
+        ),
+    ],
+)
+print("Best iteration:", booster.best_iteration)
+```
+
+When predicting with a model trained using early stopping, `num_iteration=None` automatically uses `booster.best_iteration` (as long as `start_iteration <= 0`).

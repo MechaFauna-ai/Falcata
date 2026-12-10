@@ -1,0 +1,126 @@
+# Quantized Training & Determinism
+
+Gradient quantization is one of the largest drivers of Falcata's GPU training speed — and also the foundation of its **cross-GPU bit-reproducibility**. Because quantized histograms accumulate exact integers, integer addition commutes regardless of warp or thread-block execution order.
+
+---
+
+## `quant_mode` Options
+
+Control gradient and hessian quantization with `quant_mode` (CUDA only; CPU training requires `quant_mode="none"`):
+
+| `quant_mode` | Default `quant_bins` | Behavior | Speed vs Accuracy | Deterministic? |
+| --- | --- | --- | --- | --- |
+| `"auto"` *(default)* | — | Resolves to `"stochastic"` if `use_quantized_grad=True`, to `"fixedpoint"` if `deterministic=True` (when eligible), otherwise `"none"`. | — | Depends on resolution |
+| `"none"` | — | Full-precision gradients and hessians (no gradient quantization). | Baseline accuracy; slower on wide/deep shapes than quantized. | Opt-in (`deterministic=True` or `nonquant_deterministic:on`) |
+| `"stochastic"` | `4` | Stochastic rounding of gradients and hessians into `quant_bins` integer bins (equivalent to `use_quantized_grad=True`). | Fastest; slight regularization noise at 4 bins (often neutral or helpful on noisy tabular data). | **Yes** — run-to-run and cross-GPU bit-identical (same seed & dataset) |
+| `"fixedpoint"` | `64` | Deterministic fixed-point quantization with **gap-gated outlier-robust scaling** (`robust_scale`) and **per-row error feedback** (`quant_ef`). | Near-lossless (matches full precision on standard benchmarks) while keeping quantized histogram speed. | **Yes** — run-to-run and cross-GPU bit-identical |
+
+!!! note "CPU quantized training"
+    Quantized training (`quant_mode="stochastic"` or `"fixedpoint"`, or `use_quantized_grad=True`) is supported **only on `device_type="cuda"`**. CPU quantized training is rejected because the CPU split finder cannot recover exact row counts from quantized hessians.
+
+---
+
+## Quantization Parameters
+
+| Parameter | Alias | Default | Notes |
+| --- | --- | --- | --- |
+| `quant_mode` | — | `"auto"` | `"auto"`, `"none"`, `"stochastic"`, or `"fixedpoint"`. |
+| `num_grad_quant_bins` | `quant_bins` | `0` (auto) | Number of quantization bins (`[2, 32767]`, the `int16` range of per-row quantized hessians; clamped to `<= 256` for objectives with non-constant hessians). `0` selects `4` for `stochastic` and `64` for `fixedpoint`; `stochastic` automatically promotes to `16` (`64` for constant-hessian objectives) on large datasets with small leaves (`>= 100k` rows and `< 4096` expected rows per leaf, excluding multiclass and `>= 50:1`-imbalanced binary). Training rejects bin counts whose histogram sums could overflow at your row count. |
+| `use_quantized_grad` | — | `false` | Legacy LightGBM toggle. When `quant_mode="auto"`, setting `use_quantized_grad=True` selects `quant_mode="stochastic"`. |
+| `stochastic_rounding` | — | `true` | Applies when `use_quantized_grad=True` / `quant_mode="stochastic"`. Uses deterministic Philox per-row noise so runs are repeatable. |
+| `quant_train_renew_leaf` | — | `false` | Recomputes final leaf values of each tree using the original unquantized gradients and hessians. Especially helpful for **ranking objectives** (`lambdarank`, `rank_xendcg`) and high-skew losses. |
+
+### Example: Comparing Quantization Modes
+
+```python
+import falcata as flc
+
+# 1. Fastest quantized mode (stochastic rounding, 4 bins)
+params_fast = {
+    "objective": "binary",
+    "num_leaves": 127,
+    "max_depth": 7,
+    "quant_mode": "stochastic",
+    "quant_bins": 4,
+}
+
+# 2. Near-lossless deterministic fixed-point quantization (64 bins)
+params_fp = {
+    "objective": "binary",
+    "num_leaves": 127,
+    "max_depth": 7,
+    "quant_mode": "fixedpoint",
+    "quant_bins": 64,
+}
+
+# 3. Ranking with quantized splits + exact leaf renewal
+params_rank = {
+    "objective": "lambdarank",
+    "num_leaves": 63,
+    "max_depth": 6,
+    "quant_mode": "fixedpoint",
+    "quant_train_renew_leaf": True,
+}
+```
+
+---
+
+## How `fixedpoint` Achieves Near-Lossless Accuracy
+
+Two built-in mechanisms distinguish `quant_mode="fixedpoint"` from naive uniform quantization (both are on by default and can be inspected or ablated via `cuda_plan`):
+
+1. **Gap-gated outlier-robust gradient scale (`robust_scale`, default `on`)**:
+   - On heavily skewed objectives or extreme class imbalance, a handful of outlier gradients can blow up `max(|g|)` and starve the remaining 99.9% of rows of quantization resolution.
+   - `robust_scale` runs an asynchronous magnitude histogram and bucket scan (`robust_scale_async`) and clips the quantization scale when a clear outlier gap is detected, preserving dynamic range for the bulk of the data (active for `quant_mode="fixedpoint"` on non-`multiclass` / non-`multiclassova` objectives with `quant_bins <= 256`).
+2. **Error-feedback accumulation (`quant_ef`, default `on`)**:
+   - Each row carries its quantization rounding residual forward into the next boosting iteration, so round-to-nearest bias telescopes away across trees instead of accumulating systematically.
+   - Completely deterministic.
+
+!!! warning "`robust_scale` and `quant_ef` change models"
+    Unlike almost all other `cuda_plan` keys, turning `robust_scale:off` or `quant_ef:off` changes the trained model (they are modeling/numerics choices, not bit-identical kernel rewrites).
+
+---
+
+## Determinism & Reproducibility Rules
+
+Reproducibility in Falcata depends on `device_type`, `quant_mode`, and `deterministic`:
+
+### 1. Quantized CUDA Training (`stochastic` / `fixedpoint`)
+
+- **Single-GPU quantized training is run-to-run deterministic and cross-GPU bit-identical** (for the same Falcata version, dataset, seed, and single-GPU config), because all histogram sums are order-invariant integers and random draws (bagging, stochastic rounding, keyed `feature_fraction_bynode`) use deterministic counter-based RNGs — with two exceptions:
+  - **`lambdarank` with `deterministic=False`**: its default CUDA gradient kernel uses floating-point `atomicAdd_block`; set `deterministic=True` to select its ordered gradient kernel.
+  - **Multi-GPU (`num_gpu > 1`)**: never guaranteed deterministic (NCCL reduction order).
+
+### 2. Non-Quantized CUDA Training (`quant_mode="none"`)
+
+When `quant_mode="none"` and `deterministic=False` (default):
+
+- Falcata chooses between **float-atomic histograms** and **64-bit fixed-point histograms** per training run based on a measured cost heuristic (`cuda_plan` key `nonquant_hist_cost`, comparing histogram footprint vs row work).
+- Float-atomic histograms are fast (especially with `cuda_precision="fp32"`) but their floating-point addition order depends on warp scheduling, so models can vary in the last bits from run to run.
+
+When you set **`deterministic=True`** on CUDA:
+
+- **If `quant_mode` is `"auto"` (unset)** and the configuration supports quantization: Falcata automatically selects **`quant_mode="fixedpoint"`** at the finest safe `quant_bins` for the dataset — giving deterministic, cross-GPU bit-identical models at full-precision quality and high speed.
+- **If `quant_mode="none"` is set explicitly** (or the request uses a feature quantized mode does not serve, such as forced splits, monotone constraints, interaction constraints, or single-target vector-leaf trees): Falcata keeps non-quantized training and enables **`nonquant_deterministic:on`**, which accumulates every histogram in **64-bit fixed point** (exact power-of-two per-tree scaling via `scalbnf` + branchless lo/hi 32-bit integer atomics with carry propagation) so every run produces the exact same bits.
+
+You can also force non-quantized determinism directly without changing `quant_mode="auto"` via:
+
+```python
+params = {
+    "quant_mode": "none",
+    "cuda_plan": "auto,nonquant_deterministic:on",
+}
+```
+
+### 3. Known Exceptions to Run-to-Run Bit Identity
+
+Even with `deterministic=True`, the following modes are **not** guaranteed run-to-run bit-identical on CUDA:
+
+- **Multi-GPU training (`num_gpu > 1`)**: NCCL histogram all-reduce order can differ across runs and from single-GPU models.
+- **Ranking objectives**: `lambdarank` with `deterministic=False` uses floating-point `atomicAdd_block` in its gradient kernel; `deterministic=True` selects its ordered kernel (`rank_xendcg` uses block reductions without float atomics, though `config.h` lists ranking conservatively as an exception).
+- **Multi-target vector-leaf trees (`tree_mode="vector_leaf"`)** without quantization.
+- **Linear trees (`linear_tree=True`)**: `nonquant_deterministic` does not cover `linear_tree=True` histogram accumulation on CUDA (the FP64 linear-tree Gram reduction itself is already a fixed-order deterministic reduction; Ozaki II Tensor Cores are selected purely for speed).
+
+### 4. CPU Determinism
+
+On `device_type="cpu"`, set `deterministic=True` together with `force_col_wise=True` or `force_row_wise=True` to guarantee identical models across different `num_threads` values on the same platform and compiler.

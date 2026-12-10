@@ -215,38 +215,18 @@ def gen_parameter_description(
         heading_sign = lvl_mapper[section_lvl]
         params_to_write.append(f"{section_name}\n{heading_sign * len(section_name)}")
         for param_desc in section_params:
-            name = param_desc["name"][0]
-            default_raw = param_desc["default"][0]
-            default = default_raw.strip('"') if len(default_raw.strip('"')) > 0 else default_raw
-            param_type = param_desc.get("type", param_desc["inner_type"])[0].replace("std::", "")
-            containers = ""
-            while param_type.startswith("vector<") and param_type.endswith(">"):
-                containers += "multi-"
-                param_type = param_type[len("vector<") : -1]
-            param_type = containers + param_type
-            options = param_desc.get("options", [])
-            if len(options) > 0:
-                opts = "``, ``".join([x.strip() for x in options[0].split(",")])
+            name, default, param_type, options, aliases, checks = _format_param_meta(param_desc)
+            if options:
+                opts = "``, ``".join([x.strip() for x in options.split(",")])
                 options_str = f", options: ``{opts}``"
             else:
                 options_str = ""
-            aliases = param_desc.get("alias", [])
-            if len(aliases) > 0:
-                aliases_joined = "``, ``".join([x.strip() for x in aliases[0].split(",")])
+            if aliases:
+                aliases_joined = "``, ``".join([x.strip() for x in aliases.split(",")])
                 aliases_str = f", aliases: ``{aliases_joined}``"
             else:
                 aliases_str = ""
-            checks = sorted(param_desc.get("check", []))
-            checks_len = len(checks)
-            if checks_len > 1:
-                number1, sign1 = parse_check(checks[0])
-                number2, sign2 = parse_check(checks[1], reverse=True)
-                checks_str = f", constraints: ``{number2} {sign2} {name} {sign1} {number1}``"
-            elif checks_len == 1:
-                number, sign = parse_check(checks[0])
-                checks_str = f", constraints: ``{name} {sign} {number}``"
-            else:
-                checks_str = ""
+            checks_str = f", constraints: ``{checks}``" if checks else ""
             main_desc = f'-  ``{name}`` :raw-html:`<a id="{name}" title="Permalink to this parameter" href="#{name}">&#x1F517;&#xFE0E;</a>`, default = ``{default}``, type = {param_type}{options_str}{aliases_str}{checks_str}'
             params_to_write.append(main_desc)
             params_to_write.extend([f"{' ' * 3 * int(desc[0][-1])}-  {desc[1]}" for desc in param_desc["desc"]])
@@ -264,6 +244,118 @@ def gen_parameter_description(
         new_params_file.write("\n\n".join(params_to_write))
         new_params_file.write(end_sep)
         new_params_file.write(after)
+
+
+_RST_LINK_RE = re.compile(r"`([^`<>]+?)\s+<([^<>]+)>`__?")
+_RST_CODE_RE = re.compile(r"``([^`]+)``")
+_RST_LINK_REWRITES = {
+    "./Installation-Guide.rst": "../getting-started/installation.md",
+    "./Features.rst#the-cuda-native-training-pipeline": "../guides/gpu-training.md",
+    "./Features.rst#optimal-split-for-categorical-features": (
+        "../guides/regularization-and-pruning.md#categorical-features"
+    ),
+    "./Parallel-Learning-Guide.rst": "../guides/multi-gpu-and-distributed.md",
+    "./Parallel-Learning-Guide.rst#choose-appropriate-parallel-algorithm": (
+        "../guides/multi-gpu-and-distributed.md#distributed-learning"
+    ),
+}
+
+
+def _rst_inline_to_markdown(text: str) -> str:
+    """Convert inline reStructuredText markup from config.h into Markdown."""
+
+    def _replace_link(match: re.Match[str]) -> str:
+        label = match.group(1).strip()
+        target = match.group(2).strip()
+        if target in _RST_LINK_REWRITES:
+            target = _RST_LINK_REWRITES[target]
+        elif re.match(r"^\./[^#]+\.rst(#.*)?$", target):
+            raise ValueError(f"Unmapped relative .rst link in config.h: {target}")
+        return f"[{label}]({target})"
+
+    converted = _RST_LINK_RE.sub(_replace_link, text)
+    return _RST_CODE_RE.sub(r"`\1`", converted)
+
+
+def _format_param_meta(param_desc: Dict[str, List]) -> Tuple[str, str, str, str, str, str]:
+    """Extract normalized parameter metadata strings for documentation."""
+    name = param_desc["name"][0]
+    default_raw = param_desc["default"][0]
+    default = default_raw.strip('"') if len(default_raw.strip('"')) > 0 else default_raw
+    param_type = param_desc.get("type", param_desc["inner_type"])[0].replace("std::", "")
+    containers = ""
+    while param_type.startswith("vector<") and param_type.endswith(">"):
+        containers += "multi-"
+        param_type = param_type[len("vector<") : -1]
+    param_type = containers + param_type
+    options = param_desc.get("options", [])
+    options_str = ", ".join([x.strip() for x in options[0].split(",")]) if len(options) > 0 else ""
+    aliases = param_desc.get("alias", [])
+    aliases_str = ", ".join([x.strip() for x in aliases[0].split(",")]) if len(aliases) > 0 else ""
+    checks = sorted(param_desc.get("check", []))
+    checks_len = len(checks)
+    if checks_len > 1:
+        number1, sign1 = parse_check(checks[0])
+        number2, sign2 = parse_check(checks[1], reverse=True)
+        checks_str = f"{number2} {sign2} {name} {sign1} {number1}"
+    elif checks_len == 1:
+        number, sign = parse_check(checks[0])
+        checks_str = f"{name} {sign} {number}"
+    else:
+        checks_str = ""
+    return name, default, param_type, options_str, aliases_str, checks_str
+
+
+def gen_parameter_markdown(
+    sections: List[Tuple[str, int]], descriptions: List[List[Dict[str, List]]], params_md: Path
+) -> None:
+    """Write parameter descriptions to the Markdown documentation file.
+
+    Parameters
+    ----------
+    sections : list
+        Names and heading levels of parameter sections.
+    descriptions : list
+        Structured descriptions of parameters.
+    params_md : pathlib.Path
+        Path to the Markdown parameters documentation file.
+    """
+    blocks: List[str] = []
+    lvl_mapper = {1: "##", 2: "###"}
+    for (section_name, section_lvl), section_params in zip(sections, descriptions, strict=True):
+        heading_prefix = lvl_mapper[section_lvl]
+        blocks.append(f"{heading_prefix} {section_name}")
+        for param_desc in section_params:
+            name, default, param_type, options, aliases, checks = _format_param_meta(param_desc)
+            parts = [f"default = `{default}`", f"type = {param_type}"]
+            if options:
+                opts_md = "`, `".join(x.strip() for x in options.split(","))
+                parts.append(f"options: `{opts_md}`")
+            if aliases:
+                aliases_md = "`, `".join(x.strip() for x in aliases.split(","))
+                parts.append(f"aliases: `{aliases_md}`")
+            if checks:
+                parts.append(f"constraints: `{checks}`")
+            header = f"#### {name}\n\n{', '.join(parts)}"
+            lines = [header, ""]
+            for level, raw_desc in param_desc["desc"]:
+                indent = "    " * (int(level[-1]) - 1)
+                lines.append(f"{indent}- {_rst_inline_to_markdown(raw_desc)}")
+            blocks.append("\n".join(lines))
+
+    with open(params_md) as original_md_file:
+        all_lines = original_md_file.read()
+        before, start_sep, _ = all_lines.partition("<!-- start params list -->\n\n")
+        _, end_sep, after = all_lines.partition("\n\n<!-- end params list -->")
+        if not start_sep or not end_sep or all_lines.find("\n\n<!-- end params list -->") < len(before):
+            raise ValueError("Markdown parameter documentation must contain ordered start and end markers")
+
+    with open(params_md, "w") as new_md_file:
+        new_md_file.write(before)
+        new_md_file.write(start_sep)
+        new_md_file.write("\n\n".join(blocks))
+        new_md_file.write(end_sep)
+        new_md_file.write(after)
 
 
 def gen_parameter_code(
@@ -411,5 +503,7 @@ if __name__ == "__main__":
     config_hpp = current_dir.parent / "include" / "Falcata" / "config.h"
     config_out_cpp = current_dir.parent / "src" / "io" / "config_auto.cpp"
     params_rst = current_dir.parent / "docs" / "Parameters.rst"
+    params_md = current_dir.parent / "docs" / "reference" / "parameters.md"
     sections, descriptions = gen_parameter_code(config_hpp, config_out_cpp)
     gen_parameter_description(sections, descriptions, params_rst)
+    gen_parameter_markdown(sections, descriptions, params_md)

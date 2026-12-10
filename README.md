@@ -17,6 +17,9 @@ around batched, level-parallel GPU kernels rather than one split at a time.
 For the story behind the design, see [Falcata: GPU gradient boosting](https://mechafauna.ai/blog/falcata-gpu-gradient-boosting)
 on the MechaFauna blog. [Falcata 1.3.0: four months on, measured again](https://mechafauna.ai/blog/falcata-1.3.0)
 benchmarks 1.3.0 against 1.0.0, XGBoost, LightGBM, CatBoost and cuML.
+Full documentation — covering installation, GPU training & quantized modes, GPU inference,
+`cuda_plan`, parameters, and the Python/C/R/CLI APIs — is hosted at
+[mechafauna-ai.github.io/Falcata](https://mechafauna-ai.github.io/Falcata/).
 What changed in each version is in [CHANGELOG.md](CHANGELOG.md), with the full
 notes on the [releases page](https://github.com/MechaFauna-ai/Falcata/releases).
 
