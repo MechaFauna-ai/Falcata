@@ -1071,6 +1071,30 @@ void CUDATree::SyncLeafOutputFromCUDAToHost() {
   }
 }
 
+void CUDATree::SyncPostPrunedToCUDA(int orig_num_cat, cudaStream_t stream, double* pinned_staging) {
+  if (num_leaves_ > 0 && !leaf_value_.empty()) {
+    const size_t n = static_cast<size_t>(num_leaves_);
+    if (cuda_leaf_value_.Size() < n) {
+      retained_leaf_slab_.reset();
+      cuda_leaf_value_.Resize(n);
+    }
+    const double* src = leaf_value_.data();
+    if (pinned_staging != nullptr) {
+      std::memcpy(pinned_staging, src, n * sizeof(double));
+      src = pinned_staging;
+    }
+    CopyFromHostToCUDADeviceAsync<double>(cuda_leaf_value_.RawData(), src, n, stream, __FILE__, __LINE__);
+  }
+  if (orig_num_cat > 0) {
+    // Clear stale pre-prune device categorical copies; oob_node_table reads compacted host arrays directly
+    // and the legacy traversal fallback re-uploads compacted host arrays when cuda_bitset_inner_.Size() == 0.
+    cuda_bitset_inner_.Clear();
+    cuda_cat_boundaries_inner_.Clear();
+    retained_bitset_inner_slab_.reset();
+    retained_boundaries_inner_slab_.reset();
+  }
+}
+
 void CUDATree::AsConstantTree(double val, int count) {
   if (leaf_value_.empty()) {
     leaf_value_.resize(1);

@@ -130,6 +130,9 @@ CUDASingleGPUTreeLearner::~CUDASingleGPUTreeLearner() {
   if (pinned_multiclass_root_sums_ != nullptr) {
     cudaFreeHost(pinned_multiclass_root_sums_);
   }
+  if (pinned_post_prune_leaf_val_ != nullptr) {
+    cudaFreeHost(pinned_post_prune_leaf_val_);
+  }
 }
 
 void CUDASingleGPUTreeLearner::Init(const Dataset* train_data, bool is_constant_hessian) {
@@ -7422,6 +7425,11 @@ Tree* CUDASingleGPUTreeLearner::Train(const score_t* gradients,
   hybrid_map_early_pending_ = false;
   prefetched_tree_num_leaves_ = 0;
   prefetched_tree_counts_ = false;
+  const int pre_prune_num_leaves = tree->num_leaves();
+  bool to_host_done = selective_handled || early_to_host;
+  bool node_counts_synced = early_to_host;
+  bool gain_offset_done = false;
+  bool post_prune_done = false;
   if (config_->use_quantized_grad && config_->quant_train_renew_leaf &&
       nccl_communicator_ != nullptr) {
     static bool warned_renew = false;
@@ -7432,16 +7440,37 @@ Tree* CUDASingleGPUTreeLearner::Train(const score_t* gradients,
                    "diverge across ranks.");
     }
   } else if (config_->use_quantized_grad && config_->quant_train_renew_leaf) {
-    global_timer.Start("CUDASingleGPUTreeLearner::RenewDiscretizedTreeLeaves");
-    RenewDiscretizedTreeLeaves(tree.get());
-    if (selective_handled) {
-      // the selective path already finalized the host tree (no ToHost below):
-      // pull the renewed device leaf values back explicitly
+    if (config_->post_prune_gamma > 0.0) {
+      if (!to_host_done) {
+        tree_to_host(std::function<void()>(), false);
+        to_host_done = true;
+      }
+      if (!node_counts_synced) {
+        sync_node_counts();
+        node_counts_synced = true;
+      }
+      if (config_->min_gain_to_split != 0.0) {
+        tree->AddSplitGainOffset(config_->min_gain_to_split);
+      }
+      gain_offset_done = true;
+      ApplyPostPruneCUDA(tree.get(), nullptr, /*force_merge_windows=*/true);
+      post_prune_done = true;
+      global_timer.Start("CUDASingleGPUTreeLearner::RenewDiscretizedTreeLeaves");
+      RenewDiscretizedTreeLeaves(tree.get());
       tree->SyncLeafOutputFromCUDAToHost();
+      global_timer.Stop("CUDASingleGPUTreeLearner::RenewDiscretizedTreeLeaves");
+    } else {
+      global_timer.Start("CUDASingleGPUTreeLearner::RenewDiscretizedTreeLeaves");
+      RenewDiscretizedTreeLeaves(tree.get());
+      if (selective_handled) {
+        // the selective path already finalized the host tree (no ToHost below):
+        // pull the renewed device leaf values back explicitly
+        tree->SyncLeafOutputFromCUDAToHost();
+      }
+      global_timer.Stop("CUDASingleGPUTreeLearner::RenewDiscretizedTreeLeaves");
     }
-    global_timer.Stop("CUDASingleGPUTreeLearner::RenewDiscretizedTreeLeaves");
   }
-  if (!selective_handled && !early_to_host) {
+  if (!to_host_done) {
     // the selective path rebuilt the host tree from captured split info and
     // released the device arrays in RebuildFromHostSplits already
     tree_to_host(std::function<void()>(), false);
@@ -7459,7 +7488,7 @@ Tree* CUDASingleGPUTreeLearner::Train(const score_t* gradients,
   //
   // Rank-local under multi-GPU, where the partition holds only this rank's
   // rows, so the estimate stays in force there.
-  if (!early_to_host) {
+  if (!node_counts_synced) {
     sync_node_counts();
   }
   // only the leaf histogram slots this tree used can be dirty; the next
@@ -7472,7 +7501,7 @@ Tree* CUDASingleGPUTreeLearner::Train(const score_t* gradients,
   // existed then (a slot is handed to a leaf at its creation, by its index); the slots the final level handed to
   // its children were never written, so the prefix of the leaves before it is all that can be dirty
   if (nccl_communicator_ == nullptr) {
-    int num_dirty = selective_handled ? sel_last_peak_ : tree->num_leaves();
+    int num_dirty = selective_handled ? sel_last_peak_ : pre_prune_num_leaves;
     if (!selective_handled && tail_known_empty && prefix_final_leaves_before_ > 0 &&
         FalcataPlan::Get().dirty_final_slots) {
       num_dirty = std::min(num_dirty, prefix_final_leaves_before_);
@@ -7490,6 +7519,14 @@ Tree* CUDASingleGPUTreeLearner::Train(const score_t* gradients,
             levels, splits, levels, splits - levels, 2 * splits, levels, tree->cat_record_one_copy() ? 1 : 4,
             tree->cat_overflow_readbacks());
   }
+  // SerialTreeLearner::Split stores a split's gain with min_gain_to_split added back; the CUDA finders report it above
+  // the parent gain plus min_gain_to_split. Same model text and gain importance as the CPU learner.
+  if (!gain_offset_done && config_->min_gain_to_split != 0.0) {
+    tree->AddSplitGainOffset(config_->min_gain_to_split);
+  }
+  if (!post_prune_done && config_->post_prune_gamma > 0.0) {
+    ApplyPostPruneCUDA(tree.get(), nullptr, /*force_merge_windows=*/config_->linear_tree);
+  }
   last_tree_is_linear_ = false;
   if (config_->linear_tree) {
     // gradients_/hessians_ are device pointers after BeforeTrain (the Train args stay on host)
@@ -7504,12 +7541,7 @@ Tree* CUDASingleGPUTreeLearner::Train(const score_t* gradients,
     LogDeviceTreeFallback();
   }
 #endif  // FALCATA_HYBRID_GRAPH_SUPPORTED
-  // SerialTreeLearner::Split stores a split's gain with min_gain_to_split added back; the CUDA finders report it above
-  // the parent gain plus min_gain_to_split. Same model text and gain importance as the CPU learner.
-  if (config_->min_gain_to_split != 0.0) {
-    tree->AddSplitGainOffset(config_->min_gain_to_split);
-  }
-  last_tree_num_leaves_ = tree->num_leaves();
+  last_tree_num_leaves_ = pre_prune_num_leaves;
   tree_in_progress_ = false;
   return tree.release();
 }
@@ -8777,6 +8809,9 @@ void CUDASingleGPUTreeLearner::StartTrainAsync(const score_t* gradients, const s
     if (config_->min_gain_to_split != 0.0) {
       tree->AddSplitGainOffset(config_->min_gain_to_split);
     }
+    if (config_->post_prune_gamma > 0.0) {
+      ApplyPostPruneCUDA(tree, exec_stream, /*force_merge_windows=*/false);
+    }
     tree_in_progress_ = false;
     state->phase = AsyncTrainState::Phase::kDoneSync;
     return;
@@ -8848,6 +8883,9 @@ void CUDASingleGPUTreeLearner::StartTrainAsync(const score_t* gradients, const s
   cuda_histogram_constructor_->ReleaseUnusedFullView();
   if (config_->min_gain_to_split != 0.0) {
     tree->AddSplitGainOffset(config_->min_gain_to_split);
+  }
+  if (config_->post_prune_gamma > 0.0) {
+    ApplyPostPruneCUDA(tree, exec_stream, /*force_merge_windows=*/false);
   }
   tree_in_progress_ = false;
   state->phase = AsyncTrainState::Phase::kDoneSync;
@@ -9112,6 +9150,9 @@ Tree* CUDASingleGPUTreeLearner::FinalizeTrainAsync(AsyncTrainState* state) {
     if (config_->min_gain_to_split != 0.0) {
       tree->AddSplitGainOffset(config_->min_gain_to_split);
     }
+    if (config_->post_prune_gamma > 0.0) {
+      ApplyPostPruneCUDA(tree, exec_stream, /*force_merge_windows=*/false);
+    }
     tree_in_progress_ = false;
     state->phase = AsyncTrainState::Phase::kNone;
     return state->tree.release();
@@ -9359,6 +9400,9 @@ Tree* CUDASingleGPUTreeLearner::FinalizeTrainAsync(AsyncTrainState* state) {
   cuda_histogram_constructor_->ReleaseUnusedFullView();
   if (config_->min_gain_to_split != 0.0) {
     tree->AddSplitGainOffset(config_->min_gain_to_split);
+  }
+  if (config_->post_prune_gamma > 0.0) {
+    ApplyPostPruneCUDA(tree, exec_stream, /*force_merge_windows=*/false);
   }
   tree_in_progress_ = false;
   state->phase = AsyncTrainState::Phase::kNone;
@@ -9795,6 +9839,71 @@ void CUDASingleGPUTreeLearner::RenewDiscretizedTreeLeaves(CUDATree* cuda_tree) {
     cuda_leaf_hessian_stat_buffer_.RawData());
   LaunchCalcLeafValuesGivenGradStat(cuda_tree);
   SynchronizeCUDADevice(__FILE__, __LINE__);
+}
+
+void CUDASingleGPUTreeLearner::ApplyPostPruneCUDA(CUDATree* tree, cudaStream_t stream, bool force_merge_windows) {
+  if (config_->post_prune_gamma <= 0.0 || tree == nullptr || tree->num_leaves() <= 1) {
+    return;
+  }
+  const int orig_num_leaves = tree->num_leaves();
+  const int orig_num_cat = tree->num_cat();
+  std::vector<int> old_to_new_leaf;
+  const int pruned = tree->PostPrune(config_->post_prune_gamma, &old_to_new_leaf);
+  if (pruned <= 0) {
+    return;
+  }
+  const int new_num_leaves = tree->num_leaves();
+  if (pinned_post_prune_leaf_val_cap_ < static_cast<size_t>(new_num_leaves)) {
+    if (pinned_post_prune_leaf_val_ != nullptr) {
+      if (stream != nullptr) {
+        CUDASUCCESS_OR_FATAL(cudaStreamSynchronize(stream));
+      } else {
+        SynchronizeCUDADevice(__FILE__, __LINE__);
+      }
+      CUDASUCCESS_OR_FATAL(cudaFreeHost(pinned_post_prune_leaf_val_));
+      pinned_post_prune_leaf_val_ = nullptr;
+      pinned_post_prune_leaf_val_cap_ = 0;
+    }
+    const size_t cap = std::max<size_t>(static_cast<size_t>(new_num_leaves),
+                                        std::max<size_t>(static_cast<size_t>(config_->num_leaves), 256));
+    CUDASUCCESS_OR_FATAL(cudaHostAlloc(reinterpret_cast<void**>(&pinned_post_prune_leaf_val_),
+                                       cap * sizeof(double), cudaHostAllocDefault));
+    pinned_post_prune_leaf_val_cap_ = cap;
+  }
+  tree->SyncPostPrunedToCUDA(orig_num_cat, stream, pinned_post_prune_leaf_val_);
+  if (seq_eval_deferred_leaf_map_) {
+    seq_eval_deferred_num_leaves_ = new_num_leaves;
+    cuda_data_partition_->RemapPostPrunedLeaves(
+        old_to_new_leaf, new_num_leaves, /*remap_leaf_map=*/false, force_merge_windows, /*eager_remap_leaf_map=*/false);
+  } else {
+    cuda_data_partition_->RemapPostPrunedLeaves(
+        old_to_new_leaf, new_num_leaves, /*remap_leaf_map=*/true, force_merge_windows,
+        /*eager_remap_leaf_map=*/config_->linear_tree);
+  }
+  if (!whole_host_leaf_cache_stale_ &&
+      static_cast<int>(leaf_num_data_.size()) >= orig_num_leaves &&
+      static_cast<int>(leaf_data_start_.size()) >= orig_num_leaves) {
+    std::vector<data_size_t> new_start(static_cast<size_t>(new_num_leaves), std::numeric_limits<data_size_t>::max());
+    std::vector<data_size_t> new_count(static_cast<size_t>(new_num_leaves), 0);
+    for (int old_l = 0; old_l < orig_num_leaves; ++old_l) {
+      const int nl = old_to_new_leaf[old_l];
+      const data_size_t cnt = leaf_num_data_[old_l];
+      if (cnt > 0) {
+        if (leaf_data_start_[old_l] < new_start[nl]) {
+          new_start[nl] = leaf_data_start_[old_l];
+        }
+        new_count[nl] += cnt;
+      }
+    }
+    for (int nl = 0; nl < new_num_leaves; ++nl) {
+      leaf_data_start_[nl] = new_count[nl] > 0 ? new_start[nl] : 0;
+      leaf_num_data_[nl] = new_count[nl];
+    }
+    for (int l = new_num_leaves; l < orig_num_leaves; ++l) {
+      leaf_data_start_[l] = 0;
+      leaf_num_data_[l] = 0;
+    }
+  }
 }
 
 void CUDASingleGPUTreeLearner::SetNCCLInfo(

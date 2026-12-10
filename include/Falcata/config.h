@@ -468,6 +468,12 @@ struct Config {
   // desc = can be used to speed up training
   double min_gain_to_split = 0.0;
 
+  // alias = min_split_loss
+  // check = >=0.0
+  // desc = minimum split gain required to keep an internal node during bottom-up post-pruning (in Falcata's native ``split_gain`` units, matching XGBoost's ``gamma`` / ``min_split_loss`` 1:1)
+  // desc = ``0.0`` disables post-pruning with zero overhead
+  double post_prune_gamma = 0.0;
+
   // alias = rate_drop
   // check = >=0.0
   // check = <=1.0

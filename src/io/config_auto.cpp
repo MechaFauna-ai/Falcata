@@ -96,6 +96,7 @@ const std::unordered_map<std::string, std::string>& Config::alias_table() {
   {"lambda", "lambda_l2"},
   {"l2_regularization", "lambda_l2"},
   {"min_split_gain", "min_gain_to_split"},
+  {"min_split_loss", "post_prune_gamma"},
   {"rate_drop", "drop_rate"},
   {"topk", "top_k"},
   {"mc", "monotone_constraints"},
@@ -231,6 +232,7 @@ const std::unordered_set<std::string>& Config::parameter_set() {
   "lambda_l2",
   "linear_lambda",
   "min_gain_to_split",
+  "post_prune_gamma",
   "drop_rate",
   "max_drop",
   "skip_drop",
@@ -431,6 +433,9 @@ void Config::GetMembersFromString(const std::unordered_map<std::string, std::str
 
   GetDouble(params, "min_gain_to_split", &min_gain_to_split);
   CHECK_GE(min_gain_to_split, 0.0);
+
+  GetDouble(params, "post_prune_gamma", &post_prune_gamma);
+  CHECK_GE(post_prune_gamma, 0.0);
 
   GetDouble(params, "drop_rate", &drop_rate);
   CHECK_GE(drop_rate, 0.0);
@@ -736,6 +741,7 @@ std::string Config::SaveMembersToString() const {
   str_buf << "[lambda_l2: " << lambda_l2 << "]\n";
   str_buf << "[linear_lambda: " << linear_lambda << "]\n";
   str_buf << "[min_gain_to_split: " << min_gain_to_split << "]\n";
+  str_buf << "[post_prune_gamma: " << post_prune_gamma << "]\n";
   str_buf << "[drop_rate: " << drop_rate << "]\n";
   str_buf << "[max_drop: " << max_drop << "]\n";
   str_buf << "[skip_drop: " << skip_drop << "]\n";
@@ -869,6 +875,7 @@ const std::unordered_map<std::string, std::vector<std::string>>& Config::paramet
     {"lambda_l2", {"reg_lambda", "lambda", "l2_regularization"}},
     {"linear_lambda", {}},
     {"min_gain_to_split", {"min_split_gain"}},
+    {"post_prune_gamma", {"min_split_loss"}},
     {"drop_rate", {"rate_drop"}},
     {"max_drop", {}},
     {"skip_drop", {}},
@@ -1021,6 +1028,7 @@ const std::unordered_map<std::string, std::string>& Config::ParameterTypes() {
     {"lambda_l2", "double"},
     {"linear_lambda", "double"},
     {"min_gain_to_split", "double"},
+    {"post_prune_gamma", "double"},
     {"drop_rate", "double"},
     {"max_drop", "int"},
     {"skip_drop", "double"},

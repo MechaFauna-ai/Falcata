@@ -519,6 +519,12 @@ Learning Control Parameters
 
    -  can be used to speed up training
 
+-  ``post_prune_gamma`` :raw-html:`<a id="post_prune_gamma" title="Permalink to this parameter" href="#post_prune_gamma">&#x1F517;&#xFE0E;</a>`, default = ``0.0``, type = double, aliases: ``min_split_loss``, constraints: ``post_prune_gamma >= 0.0``
+
+   -  minimum split gain required to keep an internal node during bottom-up post-pruning (in Falcata's native ``split_gain`` units, matching XGBoost's ``gamma`` / ``min_split_loss`` 1:1)
+
+   -  ``0.0`` disables post-pruning with zero overhead
+
 -  ``drop_rate`` :raw-html:`<a id="drop_rate" title="Permalink to this parameter" href="#drop_rate">&#x1F517;&#xFE0E;</a>`, default = ``0.1``, type = double, aliases: ``rate_drop``, constraints: ``0.0 <= drop_rate <= 1.0``
 
    -  used only in ``dart``

@@ -586,6 +586,9 @@ void Config::CheckParamConflict(const std::unordered_map<std::string, std::strin
     if (linear_tree) {
       Log::Fatal("tree_mode=vector_leaf does not support linear_tree=true.");
     }
+    if (multi_target && post_prune_gamma > 0.0) {
+      Log::Fatal("tree_mode=vector_leaf multi-target training does not yet support post_prune_gamma > 0.");
+    }
     if (multi_target) {
       if (num_class > 16) {
         Log::Fatal("tree_mode=vector_leaf supports at most 16 targets "

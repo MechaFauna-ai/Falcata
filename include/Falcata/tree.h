@@ -146,6 +146,17 @@ class Tree {
                        const uint32_t* threshold, int num_threshold, double left_value, double right_value,
                        int left_cnt, int right_cnt, double left_weight, double right_weight, float gain, MissingType missing_type);
 
+  /*!
+  * \brief Bottom-up post-pruning (XGBoost-style min_split_loss) in Falcata's native split_gain units.
+  *        Collapses any internal node whose children are both leaves and whose split_gain_ < min_gain,
+  *        recursively exposing parents, and compacts surviving nodes/leaves into contiguous arrays.
+  * \param min_gain Threshold in split_gain_ units (<= 0.0 is a no-op).
+  * \param old_to_new_leaf Optional output mapping each original leaf index [0, L_orig) to its surviving
+  *        compacted leaf index [0, L_new).
+  * \return Number of internal splits pruned (0 if unchanged).
+  */
+  int PostPrune(double min_gain, std::vector<int>* old_to_new_leaf = nullptr);
+
   /*! \brief Get the output of one leaf */
   inline double LeafOutput(int leaf) const { return leaf_value_[leaf]; }
 
@@ -247,6 +258,9 @@ class Tree {
 
   /*! \brief Get Number of leaves*/
   inline int num_leaves() const { return num_leaves_; }
+
+  /*! \brief Get Number of categorical split nodes*/
+  inline int num_cat() const { return num_cat_; }
 
   /*!
   * \brief The split nodes a row passes on its way to a leaf, on average: the training rows through each split node over

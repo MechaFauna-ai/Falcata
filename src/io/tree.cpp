@@ -175,6 +175,331 @@ int Tree::SplitCategorical(int leaf, int feature, int real_feature, const uint32
   return num_leaves_ - 1;
 }
 
+int Tree::PostPrune(double min_gain, std::vector<int>* old_to_new_leaf) {
+  const int orig_num_leaves = num_leaves_;
+  if (orig_num_leaves <= 1 || !(min_gain > 0.0)) {
+    if (old_to_new_leaf != nullptr) {
+      old_to_new_leaf->resize(static_cast<size_t>(std::max(orig_num_leaves, 0)));
+      for (int i = 0; i < orig_num_leaves; ++i) {
+        (*old_to_new_leaf)[i] = i;
+      }
+    }
+    return 0;
+  }
+  if (leaf_value_dim_ > 1) {
+    Log::Fatal("post_prune_gamma is not supported for vector-leaf multi-target trees.");
+  }
+
+  const int n_internal = orig_num_leaves - 1;
+
+  // Iterative post-order traversal from root 0 so children are always visited before parents.
+  std::vector<int> post_order;
+  post_order.reserve(static_cast<size_t>(n_internal));
+  {
+    std::vector<int> stack;
+    stack.reserve(static_cast<size_t>(n_internal));
+    stack.push_back(0);
+    while (!stack.empty()) {
+      const int u = stack.back();
+      stack.pop_back();
+      post_order.push_back(u);
+      if (left_child_[u] >= 0) {
+        stack.push_back(left_child_[u]);
+      }
+      if (right_child_[u] >= 0) {
+        stack.push_back(right_child_[u]);
+      }
+    }
+    std::reverse(post_order.begin(), post_order.end());
+  }
+
+  std::vector<uint8_t> pruned(static_cast<size_t>(n_internal), 0);
+  int num_pruned = 0;
+  for (const int u : post_order) {
+    const int lc = left_child_[u];
+    const int rc = right_child_[u];
+    const bool left_is_leaf = (lc < 0) || (pruned[lc] != 0);
+    const bool right_is_leaf = (rc < 0) || (pruned[rc] != 0);
+    if (left_is_leaf && right_is_leaf && !(static_cast<double>(split_gain_[u]) >= min_gain)) {
+      pruned[u] = 1;
+      ++num_pruned;
+    }
+  }
+
+  if (num_pruned == 0) {
+    if (old_to_new_leaf != nullptr) {
+      old_to_new_leaf->resize(static_cast<size_t>(orig_num_leaves));
+      for (int i = 0; i < orig_num_leaves; ++i) {
+        (*old_to_new_leaf)[i] = i;
+      }
+    }
+    return 0;
+  }
+
+  InvalidateShapCache();
+
+  // Case 1: entire tree collapses to root (single leaf).
+  if (pruned[0] != 0) {
+    const double root_val = internal_value_[0];
+    const double root_weight = internal_weight_[0];
+    const int root_count = internal_count_[0];
+
+    num_leaves_ = 1;
+    max_depth_ = 0;
+    left_child_.clear();
+    right_child_.clear();
+    split_feature_inner_.clear();
+    split_feature_.clear();
+    threshold_in_bin_.clear();
+    threshold_.clear();
+    decision_type_.clear();
+    split_gain_.clear();
+    internal_value_.clear();
+    internal_weight_.clear();
+    internal_count_.clear();
+
+    leaf_parent_.assign(1, -1);
+    leaf_value_.assign(1, root_val);
+    leaf_weight_.assign(1, root_weight);
+    leaf_count_.assign(1, root_count);
+    leaf_depth_.assign(1, 0);
+
+    num_cat_ = 0;
+    cat_boundaries_.assign(1, 0);
+    cat_boundaries_inner_.assign(1, 0);
+    cat_threshold_.clear();
+    cat_threshold_inner_.clear();
+
+    if (track_branch_features_) {
+      branch_features_.assign(1, std::vector<int>());
+    }
+    if (is_linear_) {
+      leaf_coeff_.assign(1, std::vector<double>());
+      leaf_const_.assign(1, 0.0);
+      leaf_features_.assign(1, std::vector<int>());
+      leaf_features_inner_.assign(1, std::vector<int>());
+    }
+    if (old_to_new_leaf != nullptr) {
+      old_to_new_leaf->assign(static_cast<size_t>(orig_num_leaves), 0);
+    }
+    return num_pruned;
+  }
+
+  // Case 2: root survives. Assign compacted internal node IDs in pre-order (root stays 0, parent < child).
+  const int new_num_leaves = orig_num_leaves - num_pruned;
+  const int new_n_internal = new_num_leaves - 1;
+
+  std::vector<int> old_to_new_node(static_cast<size_t>(n_internal), -1);
+  std::vector<int> surviving_nodes;
+  surviving_nodes.reserve(static_cast<size_t>(new_n_internal));
+  std::vector<int> node_depth(static_cast<size_t>(n_internal), 0);
+  {
+    std::vector<int> stack;
+    stack.reserve(static_cast<size_t>(new_n_internal));
+    stack.push_back(0);
+    while (!stack.empty()) {
+      const int u = stack.back();
+      stack.pop_back();
+      old_to_new_node[u] = static_cast<int>(surviving_nodes.size());
+      surviving_nodes.push_back(u);
+      const int rc = right_child_[u];
+      const int lc = left_child_[u];
+      if (rc >= 0 && pruned[rc] == 0) {
+        node_depth[rc] = node_depth[u] + 1;
+        stack.push_back(rc);
+      }
+      if (lc >= 0 && pruned[lc] == 0) {
+        node_depth[lc] = node_depth[u] + 1;
+        stack.push_back(lc);
+      }
+    }
+  }
+  CHECK_EQ(static_cast<int>(surviving_nodes.size()), new_n_internal);
+
+  std::vector<int> new_left_child(static_cast<size_t>(new_n_internal));
+  std::vector<int> new_right_child(static_cast<size_t>(new_n_internal));
+  std::vector<int> new_split_feature_inner(static_cast<size_t>(new_n_internal));
+  std::vector<int> new_split_feature(static_cast<size_t>(new_n_internal));
+  std::vector<uint32_t> new_threshold_in_bin(static_cast<size_t>(new_n_internal));
+  std::vector<double> new_threshold(static_cast<size_t>(new_n_internal));
+  std::vector<int8_t> new_decision_type(static_cast<size_t>(new_n_internal));
+  std::vector<float> new_split_gain(static_cast<size_t>(new_n_internal));
+  std::vector<double> new_internal_value(static_cast<size_t>(new_n_internal));
+  std::vector<double> new_internal_weight(static_cast<size_t>(new_n_internal));
+  std::vector<int> new_internal_count(static_cast<size_t>(new_n_internal));
+
+  std::vector<int> new_leaf_parent(static_cast<size_t>(new_num_leaves));
+  std::vector<double> new_leaf_value(static_cast<size_t>(new_num_leaves));
+  std::vector<double> new_leaf_weight(static_cast<size_t>(new_num_leaves));
+  std::vector<int> new_leaf_count(static_cast<size_t>(new_num_leaves));
+  std::vector<int> new_leaf_depth(static_cast<size_t>(new_num_leaves));
+
+  int new_num_cat = 0;
+  std::vector<int> new_cat_boundaries;
+  std::vector<uint32_t> new_cat_threshold;
+  std::vector<int> new_cat_boundaries_inner;
+  std::vector<uint32_t> new_cat_threshold_inner;
+  new_cat_boundaries.push_back(0);
+  new_cat_boundaries_inner.push_back(0);
+
+  if (old_to_new_leaf != nullptr) {
+    old_to_new_leaf->assign(static_cast<size_t>(orig_num_leaves), -1);
+  }
+
+  std::vector<int> subtree_stack;
+  int next_leaf = 0;
+  int max_leaf_depth = 0;
+
+  const auto map_child = [&](const int child_code, const int new_parent, const int parent_depth) -> int {
+    if (child_code >= 0 && pruned[child_code] == 0) {
+      return old_to_new_node[child_code];
+    }
+    const int nl = next_leaf++;
+    const int depth = parent_depth + 1;
+    if (depth > max_leaf_depth) {
+      max_leaf_depth = depth;
+    }
+    new_leaf_parent[nl] = new_parent;
+    new_leaf_depth[nl] = depth;
+    if (child_code < 0) {
+      const int old_leaf = ~child_code;
+      new_leaf_value[nl] = leaf_value_[old_leaf];
+      new_leaf_weight[nl] = leaf_weight_[old_leaf];
+      new_leaf_count[nl] = leaf_count_[old_leaf];
+      if (old_to_new_leaf != nullptr) {
+        (*old_to_new_leaf)[old_leaf] = nl;
+      }
+    } else {
+      // Maximal pruned subtree collapses to this leaf.
+      new_leaf_value[nl] = internal_value_[child_code];
+      new_leaf_weight[nl] = internal_weight_[child_code];
+      new_leaf_count[nl] = internal_count_[child_code];
+      if (old_to_new_leaf != nullptr) {
+        subtree_stack.clear();
+        subtree_stack.push_back(child_code);
+        while (!subtree_stack.empty()) {
+          const int s = subtree_stack.back();
+          subtree_stack.pop_back();
+          const int sl = left_child_[s];
+          const int sr = right_child_[s];
+          if (sl < 0) {
+            (*old_to_new_leaf)[~sl] = nl;
+          } else {
+            subtree_stack.push_back(sl);
+          }
+          if (sr < 0) {
+            (*old_to_new_leaf)[~sr] = nl;
+          } else {
+            subtree_stack.push_back(sr);
+          }
+        }
+      }
+    }
+    return ~nl;
+  };
+
+  for (int new_u = 0; new_u < new_n_internal; ++new_u) {
+    const int old_u = surviving_nodes[new_u];
+    const int u_depth = node_depth[old_u];
+    new_left_child[new_u] = map_child(left_child_[old_u], new_u, u_depth);
+    new_right_child[new_u] = map_child(right_child_[old_u], new_u, u_depth);
+    new_split_feature_inner[new_u] = split_feature_inner_[old_u];
+    new_split_feature[new_u] = split_feature_[old_u];
+    new_decision_type[new_u] = decision_type_[old_u];
+    new_split_gain[new_u] = split_gain_[old_u];
+    new_internal_value[new_u] = internal_value_[old_u];
+    new_internal_weight[new_u] = internal_weight_[old_u];
+    new_internal_count[new_u] = internal_count_[old_u];
+
+    if (GetDecisionType(decision_type_[old_u], kCategoricalMask)) {
+      const int old_cat_idx = static_cast<int>(threshold_in_bin_[old_u]);
+      const int new_cat_idx = new_num_cat++;
+      new_threshold_in_bin[new_u] = static_cast<uint32_t>(new_cat_idx);
+      new_threshold[new_u] = static_cast<double>(new_cat_idx);
+
+      const int real_begin = cat_boundaries_[old_cat_idx];
+      const int real_end = cat_boundaries_[old_cat_idx + 1];
+      new_cat_threshold.insert(new_cat_threshold.end(),
+                               cat_threshold_.begin() + real_begin,
+                               cat_threshold_.begin() + real_end);
+      new_cat_boundaries.push_back(static_cast<int>(new_cat_threshold.size()));
+
+      const int inner_begin = cat_boundaries_inner_[old_cat_idx];
+      const int inner_end = cat_boundaries_inner_[old_cat_idx + 1];
+      new_cat_threshold_inner.insert(new_cat_threshold_inner.end(),
+                                     cat_threshold_inner_.begin() + inner_begin,
+                                     cat_threshold_inner_.begin() + inner_end);
+      new_cat_boundaries_inner.push_back(static_cast<int>(new_cat_threshold_inner.size()));
+    } else {
+      new_threshold_in_bin[new_u] = threshold_in_bin_[old_u];
+      new_threshold[new_u] = threshold_[old_u];
+    }
+  }
+  CHECK_EQ(next_leaf, new_num_leaves);
+
+  if (old_to_new_leaf != nullptr) {
+    for (int i = 0; i < orig_num_leaves; ++i) {
+      CHECK_GE((*old_to_new_leaf)[i], 0);
+      CHECK_LT((*old_to_new_leaf)[i], new_num_leaves);
+    }
+  }
+
+  num_leaves_ = new_num_leaves;
+  max_depth_ = max_leaf_depth;
+  left_child_.swap(new_left_child);
+  right_child_.swap(new_right_child);
+  split_feature_inner_.swap(new_split_feature_inner);
+  split_feature_.swap(new_split_feature);
+  threshold_in_bin_.swap(new_threshold_in_bin);
+  threshold_.swap(new_threshold);
+  decision_type_.swap(new_decision_type);
+  split_gain_.swap(new_split_gain);
+  internal_value_.swap(new_internal_value);
+  internal_weight_.swap(new_internal_weight);
+  internal_count_.swap(new_internal_count);
+
+  leaf_parent_.swap(new_leaf_parent);
+  leaf_value_.swap(new_leaf_value);
+  leaf_weight_.swap(new_leaf_weight);
+  leaf_count_.swap(new_leaf_count);
+  leaf_depth_.swap(new_leaf_depth);
+
+  num_cat_ = new_num_cat;
+  cat_boundaries_.swap(new_cat_boundaries);
+  cat_threshold_.swap(new_cat_threshold);
+  cat_boundaries_inner_.swap(new_cat_boundaries_inner);
+  cat_threshold_inner_.swap(new_cat_threshold_inner);
+
+  if (track_branch_features_) {
+    std::vector<int> new_node_parent(static_cast<size_t>(new_n_internal), -1);
+    for (int u = 0; u < new_n_internal; ++u) {
+      if (left_child_[u] >= 0) {
+        new_node_parent[left_child_[u]] = u;
+      }
+      if (right_child_[u] >= 0) {
+        new_node_parent[right_child_[u]] = u;
+      }
+    }
+    std::vector<std::vector<int>> new_branch_features(static_cast<size_t>(new_num_leaves));
+    for (int nl = 0; nl < new_num_leaves; ++nl) {
+      std::vector<int>& path = new_branch_features[nl];
+      for (int p = leaf_parent_[nl]; p >= 0; p = new_node_parent[p]) {
+        path.push_back(split_feature_[p]);
+      }
+      std::reverse(path.begin(), path.end());
+    }
+    branch_features_.swap(new_branch_features);
+  }
+  if (is_linear_) {
+    leaf_coeff_.assign(static_cast<size_t>(new_num_leaves), std::vector<double>());
+    leaf_const_.assign(static_cast<size_t>(new_num_leaves), 0.0);
+    leaf_features_.assign(static_cast<size_t>(new_num_leaves), std::vector<int>());
+    leaf_features_inner_.assign(static_cast<size_t>(new_num_leaves), std::vector<int>());
+  }
+
+  return num_pruned;
+}
+
 namespace {
 
 constexpr uint8_t kDenseFlagIsCat = 1;

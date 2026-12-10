@@ -526,6 +526,10 @@ class CUDATree : public Tree {
 
   void SyncLeafOutputFromCUDAToHost();
 
+  /*! \brief Re-upload compacted host leaf_value_ after Tree::PostPrune() and drop any stale retained
+   *  device categorical bitsets (oob_node_table reads compacted host arrays directly; fallback re-uploads on demand). */
+  void SyncPostPrunedToCUDA(int orig_num_cat, cudaStream_t stream = nullptr, double* pinned_staging = nullptr);
+
   /*! \brief cuda_plan key tree_end_prealloc: allocate the owned device buffer ToHost keeps the leaf values in, for
    *  a tree expected to end with num_leaves leaves; ToHost uses it only if the tree ends with exactly that many
    *  leaves on the pooled slab (or any <= num_leaves when stream != nullptr), and frees it otherwise */

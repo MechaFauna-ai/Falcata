@@ -204,6 +204,19 @@ Tree* LinearTreeLearner<TREE_LEARNER_TYPE>::Train(const score_t* gradients, cons
     cur_depth = std::max(cur_depth, tree->leaf_depth(left_leaf));
   }
 
+  if (this->config_->post_prune_gamma > 0.0 && tree->num_leaves() > 1) {
+    const int orig_num_leaves = tree->num_leaves();
+    std::vector<int> old_to_new_leaf;
+    const int pruned = tree->PostPrune(this->config_->post_prune_gamma, &old_to_new_leaf);
+    if (pruned > 0) {
+      this->data_partition_->MergeLeaves(orig_num_leaves, tree->num_leaves(), old_to_new_leaf);
+      cur_depth = 0;
+      for (int i = 0; i < tree->num_leaves(); ++i) {
+        cur_depth = std::max(cur_depth, tree->leaf_depth(i));
+      }
+    }
+  }
+
   bool has_nan = false;
   if (any_nan_) {
     for (int i = 0; i < tree->num_leaves() - 1 ; ++i) {

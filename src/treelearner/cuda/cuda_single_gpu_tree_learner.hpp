@@ -724,6 +724,10 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
 
   void LaunchCalcLeafValuesGivenGradStat(CUDATree* cuda_tree);
 
+  /*! \brief Bottom-up post-pruning hook after ToHost/RebuildFromHostSplits and AddSplitGainOffset.
+   *  Zero-cost no-op when config_->post_prune_gamma <= 0.0. */
+  void ApplyPostPruneCUDA(CUDATree* tree, cudaStream_t stream, bool force_merge_windows);
+
   void NCCLReduceHistogram(const int pipeline);
 
   /*! \brief (re)build the compacted list of histogram bins this tree can read,
@@ -935,6 +939,8 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
   cudaEvent_t multiclass_done_event_ = nullptr;
   bool multiclass_stream_active_ = false;
   double* pinned_multiclass_root_sums_ = nullptr;
+  double* pinned_post_prune_leaf_val_ = nullptr;
+  size_t pinned_post_prune_leaf_val_cap_ = 0;
 #ifdef FALCATA_HYBRID_GRAPH_SUPPORTED
   void EnqueueSelectiveDeviceReadback(const CUDADeviceLevelConfig& cfg, int splits, cudaStream_t stream);
   void FinishSelectivePrefixAndStartHostLoop(AsyncTrainState* state);
