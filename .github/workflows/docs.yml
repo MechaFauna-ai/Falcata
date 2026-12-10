@@ -21,11 +21,11 @@ on:
       - '.github/workflows/docs.yml'
   workflow_dispatch:
 
-# Cancel stale PR/branch builds independently; keep Pages deployments serialized
-# on the deploy job below so PR builds never interfere with master deploys.
+# Cancel stale PR/branch builds independently; never cancel in-progress master
+# runs so an active Pages deploy is not interrupted by a subsequent push.
 concurrency:
   group: docs-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.ref != 'refs/heads/master' }}
 
 # Default to zero permissions; each job requests only what it needs.
 permissions: {}

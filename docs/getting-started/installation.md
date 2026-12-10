@@ -137,7 +137,7 @@ This produces the shared library (`lib_falcata.so` / `lib_falcata.dylib` / `lib_
 | `USE_SANITIZER` | `OFF` | Enable AddressSanitizer/UBSan flags. |
 | `USE_WERROR` | `ON` | Treat compiler warnings as errors. |
 | `USE_TIMETAG` | `OFF` | Output internal phase timing tags. |
-| `USE_CCACHE` | `ON` (non-MSVC) / `OFF` (MSVC) | Compile through `ccache` (≥ 4.8) when found. |
+| `USE_CCACHE` | `ON` (CMake) / `OFF` (Python/R package builds) | Compile through `ccache` (≥ 4.8) when found; ignored on MSVC. |
 | `USE_PCH` / `USE_PCH_LIB` | Auto / `OFF` | Precompiled headers for C++ tests / library objects. |
 | `FALCATA_CUDA_LINEINFO` | `ON` | Embed CUDA `-lineinfo` for Nsight profiling. |
 | `FALCATA_USE_FAST_LINKER` | Auto | Use `mold` or `lld` on Linux when available. |

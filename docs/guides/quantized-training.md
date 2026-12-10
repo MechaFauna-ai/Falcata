@@ -71,7 +71,7 @@ Two built-in mechanisms distinguish `quant_mode="fixedpoint"` from naive uniform
 
 1. **Gap-gated outlier-robust gradient scale (`robust_scale`, default `on`)**:
    - On heavily skewed objectives or extreme class imbalance, a handful of outlier gradients can blow up `max(|g|)` and starve the remaining 99.9% of rows of quantization resolution.
-   - `robust_scale` runs an asynchronous magnitude histogram and bucket scan (`robust_scale_async`) and clips the quantization scale when a clear outlier gap is detected, preserving dynamic range for the bulk of the data (active for non-multiclass objectives with `quant_bins <= 256`).
+   - `robust_scale` runs an asynchronous magnitude histogram and bucket scan (`robust_scale_async`) and clips the quantization scale when a clear outlier gap is detected, preserving dynamic range for the bulk of the data (active for `quant_mode="fixedpoint"` on non-`multiclass` / non-`multiclassova` objectives with `quant_bins <= 256`).
 2. **Error-feedback accumulation (`quant_ef`, default `on`)**:
    - Each row carries its quantization rounding residual forward into the next boosting iteration, so round-to-nearest bias telescopes away across trees instead of accumulating systematically.
    - Completely deterministic.
@@ -117,7 +117,7 @@ params = {
 Even with `deterministic=True`, the following modes are **not** guaranteed run-to-run bit-identical on CUDA:
 
 - **Multi-GPU training (`num_gpu > 1`)**: NCCL histogram all-reduce order can differ across runs and from single-GPU models.
-- **Ranking objectives**: `rank_xendcg` (and `lambdarank` when `deterministic=False`) use floating-point atomics in gradient computation (`lambdarank` switches to an ordered gradient kernel when `deterministic=True`, though `config.h` documents ranking objectives conservatively as an exception).
+- **Ranking objectives**: `lambdarank` with `deterministic=False` uses floating-point `atomicAdd_block` in its gradient kernel; `deterministic=True` selects its ordered kernel (`rank_xendcg` uses block reductions without float atomics, though `config.h` lists ranking conservatively as an exception).
 - **Multi-target vector-leaf trees (`tree_mode="vector_leaf"`)** without quantization.
 - **Linear trees (`linear_tree=True`)**: `nonquant_deterministic` does not cover `linear_tree=True` histogram accumulation on CUDA (the FP64 linear-tree Gram reduction itself is already a fixed-order deterministic reduction; Ozaki II Tensor Cores are selected purely for speed).
 

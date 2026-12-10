@@ -30,7 +30,7 @@ booster = flc.train(params, dtrain, num_boost_round=500)
 ```
 
 - **Row-split vs feature-split on a single node**: `tree_learner="serial"` (default) partitions rows across GPUs; `tree_learner="feature"` with `num_gpu > 1` selects Falcata's in-process single-node **feature-parallel** multi-GPU strategy (full rows on each GPU, feature stripes across GPUs, small per-level winner merge).
-- **Boosting types**: Multi-GPU NCCL training applies to `boosting="gbdt"` only (`rf` and `dart` silently train on a single GPU).
+- **Boosting types**: Multi-GPU NCCL training applies to `boosting="gbdt"` without GOSS (`rf`, `dart`, and `data_sample_strategy="goss"` silently train on a single GPU).
 
 ### Installing the NCCL Runtime
 

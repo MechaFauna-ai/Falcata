@@ -40,7 +40,7 @@ When the leaf budget binds before `max_depth` (`2^max_depth > num_leaves + 1`, o
 
 ### 3. Concurrent Multiclass Rounds (`multiclass_concurrent`)
 
-In single-GPU multiclass GBDT training (`objective="multiclass"` or `"multiclassova"` on dense row data without device R3 selective growth), Falcata grows up to `min(num_class, 8)` class trees of each boosting round **concurrently** on separate non-blocking CUDA streams from a single host thread over shared read-only row/column data. Free device memory automatically caps concurrency (reserving `max(1 GiB, total_vram / 8, 2 * per_tree_vram)`). Sparse row data and device R3 selective runs use the serial class loop.
+In single-GPU multiclass GBDT training (`objective="multiclass"` or `"multiclassova"`), Falcata grows up to `min(num_class, 8)` class trees of each boosting round **concurrently** on separate non-blocking CUDA streams from a single host thread over shared read-only row/column data. Free device memory automatically caps concurrency (reserving `max(1 GiB, total_vram / 8, 2 * per_tree_vram)`). Configurations using bagging/GOSS, CEGB, monotone/interaction constraints, forced splits, `linear_tree`, `quant_train_renew_leaf`, vector-leaf, multi-GPU, non-quantized sparse data, or non-quantized categoricals fall back to the serial class loop.
 
 ---
 
@@ -67,7 +67,7 @@ Dataset construction (`flc.Dataset(X, label=y)`) and per-tree feature access are
 | `"fp32"` | Single-precision split-gain math. In quantized training, runs an all-FP32 warp split finder (`warp_find_fp32`). In non-quantized training on supported single-plane dense numeric data using float atomics, also halves histogram memory and bandwidth using FP32 histograms. |
 
 !!! tip "When to use `cuda_precision='fp32'` (and `gpu_use_dp`)"
-    With quantized training (`quant_mode="stochastic"` or `"fixedpoint"`), `cuda_precision="fp64"` is already fast because certified FP32 pruning eliminates >95% of FP64 evaluations while keeping exact FP64 winner selection. `cuda_precision="fp32"` primarily benefits non-quantized float-atomic runs or consumer GPUs with heavy continuous-feature split finding where small last-bit numerical differences are acceptable. Setting `gpu_use_dp=True` forces double-precision histograms on CUDA even when `cuda_precision="fp32"`.
+    With quantized training (`quant_mode="stochastic"` or `"fixedpoint"`), `cuda_precision="fp64"` is already fast because certified FP32 pruning eliminates >95% of FP64 evaluations while keeping exact FP64 winner selection. `cuda_precision="fp32"` primarily benefits non-quantized float-atomic runs or consumer GPUs with heavy continuous-feature split finding where small last-bit numerical differences are acceptable. Setting `gpu_use_dp=True` forces double-precision histograms on CUDA while keeping split-gain math in FP32 when `cuda_precision="fp32"`.
 
 ---
 
