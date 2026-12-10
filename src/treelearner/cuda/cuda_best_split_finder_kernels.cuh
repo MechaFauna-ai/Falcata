@@ -2693,7 +2693,7 @@ __global__ void FindBestSplitsForLeafKernel(
   // Stateless Philox seeding for extra_trees (matching the level-batched finders bit-for-bit across
   // root, leaf-wise tail, forest_batched, multiclass_concurrent, and ResetConfig); cat_random_search
   // keeps the per-task cuda_randoms_ stream.
-  const bool use_stateless_rand = use_rand && (!task->is_categorical || cat_random_search == 0);
+  const bool use_stateless_rand = use_rand || (cat_random_search > 0 && task->is_categorical);
   CUDARandom local_random;
   if constexpr (USE_SPECIAL) {
     if (use_stateless_rand && threadIdx.x == 0) {
@@ -2962,7 +2962,7 @@ __global__ void FindBestSplitsDiscretizedForLeafKernel(
   const data_size_t num_data = global_num_data_in_leaf;
   const double parent_output = leaf_splits->leaf_value;
   CUDASplitInfo* out = cuda_best_split_info + task_index;
-  const bool use_stateless_rand = use_rand && (!task->is_categorical || cat_random_search == 0);
+  const bool use_stateless_rand = use_rand || (cat_random_search > 0 && task->is_categorical);
   CUDARandom local_random;
   if constexpr (USE_SPECIAL) {
     if (use_stateless_rand && threadIdx.x == 0) {
@@ -4220,7 +4220,7 @@ __global__ void FindBestSplitsForLeafKernel_GlobalMemory(
       sum_gradients, sum_hessians, lambda_l1, lambda_l2, path_smooth,
       max_delta_step, num_data, parent_output);
   CUDASplitInfo* out = cuda_best_split_info + task_index;
-  const bool use_stateless_rand = use_rand && (!task->is_categorical || cat_random_search == 0);
+  const bool use_stateless_rand = use_rand || (cat_random_search > 0 && task->is_categorical);
   CUDARandom local_random;
   if constexpr (USE_SPECIAL) {
     if (use_stateless_rand && threadIdx.x == 0) {

@@ -294,17 +294,15 @@ class CUDABestSplitFinder {
    *  body per block). Wide shapes (num_tasks > one sync block) use the
    *  multi-block batched sync mirroring the per-pair two-stage reduction.
    *
-   *  cat_random_search is still excluded: one launch covers every sibling pair
-   *  of the level, so the blocks of a level would share and race on the
-   *  per-task CUDARandom. */
+   *  cat_random_search uses stateless Philox seeding keyed on
+   *  (extra_seed, tree_id, node_leaf, pair_split_id, task_index), matching
+   *  extra_trees so every sibling pair runs race-free on batched levels and
+   *  device_tree. */
   bool SupportsBatchedLevel() const { return BatchedLevelRefusal() == DeviceTreeReason::kNone; }
   /*! \brief why SupportsBatchedLevel() is false (kNone when it is true) */
   DeviceTreeReason BatchedLevelRefusal() const {
     if (use_global_memory_) {
       return DeviceTreeReason::kNonquantGt256Bins;
-    }
-    if (cat_random_search_ != 0) {
-      return DeviceTreeReason::kCatRandomSearch;
     }
     // L1 and path smoothing take the level kernels' own instantiations under quantized training without per-node
     // feature selection. Elsewhere moving them would change their models: non-quantized levels construct in 64-bit
@@ -716,8 +714,11 @@ class CUDABestSplitFinder {
     std::memcpy(&ridge_bits, &hessian_ridge_quanta_, sizeof(ridge_bits));
     key->push_back(reinterpret_cast<const void*>(static_cast<uintptr_t>(ridge_bits)));
     key->push_back(reinterpret_cast<const void*>(static_cast<uintptr_t>(
-      extra_trees_ ? (1ULL << 63) | (static_cast<uint64_t>(static_cast<uint32_t>(extra_seed_)) << 32) |
-                     static_cast<uint64_t>(active_extra_tree_counter_) : 0ULL)));
+      (extra_trees_ || cat_random_search_ > 0)
+        ? (1ULL << 63) | (static_cast<uint64_t>(static_cast<uint32_t>(extra_seed_)) << 32) |
+          static_cast<uint64_t>(active_extra_tree_counter_)
+        : 0ULL)));
+    key->push_back(reinterpret_cast<const void*>(static_cast<intptr_t>(cat_random_search_)));
     key->push_back(reinterpret_cast<const void*>(static_cast<uintptr_t>(num_used_tasks_)));
     key->push_back(reinterpret_cast<const void*>(static_cast<uintptr_t>(warp_find_order_used_ ? 1 : 0)));
     key->push_back(reinterpret_cast<const void*>(static_cast<uintptr_t>(warp_find_num_narrow_used_)));

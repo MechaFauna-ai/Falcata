@@ -725,7 +725,7 @@ void CUDABestSplitFinder::MarkFeatureUsedInSplit(const int inner_feature_index) 
 
 void CUDABestSplitFinder::BeforeTrain(const std::vector<int8_t>& is_feature_used_bytree) {
   active_extra_tree_counter_ = extra_tree_counter_;
-  if (extra_trees_) {
+  if (extra_trees_ || cat_random_search_ > 0) {
     ++extra_tree_counter_;
   }
   // NOTE: CEGB's is_feature_used_in_split_ is intentionally NOT reset here. On the
@@ -1066,7 +1066,7 @@ bool CUDABestSplitFinder::PrecomputeBeforeTrain(
 
 void CUDABestSplitFinder::ApplyPrecomputedBeforeTrain(PrecomputedBeforeTrain* pre) {
   active_extra_tree_counter_ = extra_tree_counter_;
-  if (extra_trees_) {
+  if (extra_trees_ || cat_random_search_ > 0) {
     ++extra_tree_counter_;
   }
   host_used_task_indices_.swap(pre->used_task_indices);
