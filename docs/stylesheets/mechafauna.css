@@ -1,0 +1,498 @@
+/* MechaFauna brand theme for MkDocs Material.
+ * Palette and editorial tokens match mechafauna.ai (landing-page/frontend/src/index.css & blog.css)
+ * and the Falcata botanical mark (docs/logo/falcata-mark.svg, ground #FBFAF6).
+ */
+
+:root {
+  --md-text-font: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+  --md-code-font: ui-monospace, "SF Mono", "Cascadia Mono", Menlo, Consolas, monospace;
+
+  /* MechaFauna extended palette */
+  --mf-terracotta: #8a5a3c;
+  --mf-terracotta-hover: #6f4630;
+  --mf-terracotta-light: #c0885a;
+  --mf-cocoa: #5c3a26;
+  --mf-tan: #ddb994;
+  --mf-teal: #4e8c7d;
+  --mf-teal-light: #8fbcae;
+  --mf-slate: #2c4a5c;
+  --mf-ochre: #b08a2e;
+  --mf-rose: #c98b9b;
+}
+
+/* ---------- Light mode (default — exact mechafauna.ai palette) ---------- */
+
+[data-md-color-scheme="default"] {
+  --mf-bg: #fbfaf6;
+  --mf-panel: #f3f0e8;
+  --mf-panel-deep: #ebe6dc;
+  --mf-rule: #e6e1d8;
+  --mf-fg: #2a2420;
+  --mf-ink-prose: #4a3f36;
+  --mf-ink-strong: #3a3029;
+  --mf-fg-muted: #6b6259;
+  --mf-accent: #8a5a3c;
+  --mf-accent-hover: #6f4630;
+  --mf-info: #2c4a5c;
+  --mf-tip: #4e8c7d;
+  --mf-warn: #b08a2e;
+
+  --md-default-bg-color: var(--mf-bg);
+  --md-default-bg-color--light: rgb(251 250 246 / 0.85);
+  --md-default-bg-color--lighter: rgb(251 250 246 / 0.5);
+  --md-default-bg-color--lightest: rgb(251 250 246 / 0.15);
+
+  --md-default-fg-color: var(--mf-ink-prose);
+  --md-default-fg-color--light: var(--mf-fg-muted);
+  --md-default-fg-color--lighter: #8c8478;
+  --md-default-fg-color--lightest: var(--mf-rule);
+
+  --md-primary-fg-color: var(--mf-bg);
+  --md-primary-fg-color--light: var(--mf-panel);
+  --md-primary-fg-color--dark: var(--mf-panel-deep);
+  --md-primary-bg-color: var(--mf-fg);
+  --md-primary-bg-color--light: var(--mf-fg-muted);
+
+  --md-accent-fg-color: var(--mf-accent);
+  --md-accent-fg-color--transparent: rgb(138 90 60 / 0.1);
+  --md-accent-bg-color: var(--mf-bg);
+  --md-accent-bg-color--light: var(--mf-panel);
+
+  --md-typeset-color: var(--mf-ink-prose);
+  --md-typeset-a-color: var(--mf-accent);
+  --md-typeset-mark-color: rgb(221 185 148 / 0.45);
+  --md-typeset-table-color: var(--mf-rule);
+  --md-typeset-table-color--light: rgb(243 240 232 / 0.55);
+
+  --md-code-bg-color: var(--mf-panel);
+  --md-code-fg-color: var(--mf-fg);
+  --md-code-hl-color: rgb(221 185 148 / 0.3);
+  --md-code-hl-number-color: #8a5a3c;
+  --md-code-hl-special-color: #5c3a26;
+  --md-code-hl-function-color: #2c4a5c;
+  --md-code-hl-constant-color: #8f6a93;
+  --md-code-hl-keyword-color: #6f4630;
+  --md-code-hl-string-color: #3d7365;
+  --md-code-hl-name-color: #2a2420;
+  --md-code-hl-operator-color: #6b6259;
+  --md-code-hl-punctuation-color: #6b6259;
+  --md-code-hl-comment-color: #8c8478;
+  --md-code-hl-generic-color: #4a3f36;
+  --md-code-hl-variable-color: #2a2420;
+
+  --md-admonition-fg-color: var(--mf-ink-prose);
+  --md-admonition-bg-color: var(--mf-panel);
+
+  --md-footer-bg-color: var(--mf-panel);
+  --md-footer-bg-color--dark: var(--mf-panel-deep);
+  --md-footer-fg-color: var(--mf-fg);
+  --md-footer-fg-color--light: var(--mf-fg-muted);
+  --md-footer-fg-color--lighter: var(--mf-fg-muted);
+
+  --md-shadow-z1: 0 1px 3px rgb(42 36 32 / 0.06);
+  --md-shadow-z2: 0 4px 12px rgb(42 36 32 / 0.08);
+  --md-shadow-z3: 0 8px 24px rgb(42 36 32 / 0.12);
+}
+
+/* ---------- Warm dark mode (espresso & terracotta-light) ---------- */
+
+[data-md-color-scheme="slate"] {
+  --mf-bg: #1a1614;
+  --mf-panel: #241f1c;
+  --mf-panel-deep: #2e2824;
+  --mf-rule: #38302b;
+  --mf-fg: #f0eae2;
+  --mf-ink-prose: #e2dad0;
+  --mf-ink-strong: #f5f0e8;
+  --mf-fg-muted: #a89d92;
+  --mf-accent: #c0885a;
+  --mf-accent-hover: #ddb994;
+  --mf-info: #7ca4bc;
+  --mf-tip: #8fbcae;
+  --mf-warn: #d4ae56;
+
+  --md-default-bg-color: var(--mf-bg);
+  --md-default-bg-color--light: rgb(26 22 20 / 0.85);
+  --md-default-bg-color--lighter: rgb(26 22 20 / 0.5);
+  --md-default-bg-color--lightest: rgb(26 22 20 / 0.15);
+
+  --md-default-fg-color: var(--mf-ink-prose);
+  --md-default-fg-color--light: var(--mf-fg-muted);
+  --md-default-fg-color--lighter: #7e746a;
+  --md-default-fg-color--lightest: var(--mf-rule);
+
+  --md-primary-fg-color: var(--mf-bg);
+  --md-primary-fg-color--light: var(--mf-panel);
+  --md-primary-fg-color--dark: var(--mf-panel-deep);
+  --md-primary-bg-color: var(--mf-fg);
+  --md-primary-bg-color--light: var(--mf-fg-muted);
+
+  --md-accent-fg-color: var(--mf-accent);
+  --md-accent-fg-color--transparent: rgb(192 136 90 / 0.14);
+  --md-accent-bg-color: var(--mf-bg);
+  --md-accent-bg-color--light: var(--mf-panel);
+
+  --md-typeset-color: var(--mf-ink-prose);
+  --md-typeset-a-color: var(--mf-accent);
+  --md-typeset-mark-color: rgb(192 136 90 / 0.25);
+  --md-typeset-table-color: var(--mf-rule);
+  --md-typeset-table-color--light: rgb(36 31 28 / 0.7);
+
+  --md-code-bg-color: var(--mf-panel);
+  --md-code-fg-color: var(--mf-fg);
+  --md-code-hl-color: rgb(192 136 90 / 0.18);
+  --md-code-hl-number-color: #ddb994;
+  --md-code-hl-special-color: #d99fac;
+  --md-code-hl-function-color: #8fbcae;
+  --md-code-hl-constant-color: #c7a9cc;
+  --md-code-hl-keyword-color: #d49b6e;
+  --md-code-hl-string-color: #9dc7b7;
+  --md-code-hl-name-color: #f0eae2;
+  --md-code-hl-operator-color: #a89d92;
+  --md-code-hl-punctuation-color: #a89d92;
+  --md-code-hl-comment-color: #857a70;
+  --md-code-hl-generic-color: #e2dad0;
+  --md-code-hl-variable-color: #f0eae2;
+
+  --md-admonition-fg-color: var(--mf-ink-prose);
+  --md-admonition-bg-color: var(--mf-panel);
+
+  --md-footer-bg-color: var(--mf-panel);
+  --md-footer-bg-color--dark: #14110f;
+  --md-footer-fg-color: var(--mf-fg);
+  --md-footer-fg-color--light: var(--mf-fg-muted);
+  --md-footer-fg-color--lighter: var(--mf-fg-muted);
+
+  --md-shadow-z1: 0 1px 3px rgb(0 0 0 / 0.25);
+  --md-shadow-z2: 0 4px 12px rgb(0 0 0 / 0.35);
+  --md-shadow-z3: 0 8px 24px rgb(0 0 0 / 0.45);
+}
+
+/* ---------- Header & navigation tabs (clean cream/espresso editorial bar) ---------- */
+
+.md-header {
+  background-color: var(--mf-bg);
+  color: var(--mf-fg);
+  border-bottom: 1px solid var(--mf-rule);
+  box-shadow: none;
+}
+
+.md-header--shadow {
+  box-shadow: 0 1px 0 var(--mf-rule);
+}
+
+.md-header__title {
+  color: var(--mf-accent);
+  font-weight: 700;
+  letter-spacing: -0.015em;
+}
+
+.md-header__button.md-logo {
+  padding: 0.2rem;
+}
+
+.md-header__button.md-logo img,
+.md-header__button.md-logo svg {
+  height: 1.75rem;
+  width: auto;
+  border-radius: 4px;
+}
+
+.md-header__button,
+.md-header__source,
+.md-source {
+  color: var(--mf-fg-muted);
+}
+
+.md-header__button:hover,
+.md-source:hover {
+  color: var(--mf-accent);
+  opacity: 1;
+}
+
+.md-tabs {
+  background-color: var(--mf-bg);
+  color: var(--mf-fg-muted);
+  border-bottom: 1px solid var(--mf-rule);
+}
+
+.md-tabs__link {
+  color: var(--mf-fg-muted);
+  font-weight: 500;
+  opacity: 1;
+  margin-top: 0.65rem;
+  padding-bottom: 0.65rem;
+  border-bottom: 2px solid transparent;
+}
+
+.md-tabs__link:hover {
+  color: var(--mf-accent);
+}
+
+.md-tabs__link--active {
+  color: var(--mf-accent);
+  font-weight: 600;
+  border-bottom-color: var(--mf-accent);
+}
+
+/* Search bar tuned for the warm light/dark header ground */
+.md-search__form {
+  background-color: var(--mf-panel);
+  border: 1px solid var(--mf-rule);
+  border-radius: 4px;
+}
+
+.md-search__form:hover {
+  background-color: var(--mf-panel-deep);
+}
+
+.md-search__input {
+  color: var(--mf-fg);
+}
+
+.md-search__input::placeholder {
+  color: var(--mf-fg-muted);
+}
+
+.md-search__icon {
+  color: var(--mf-fg-muted);
+}
+
+[data-md-toggle="search"]:checked ~ .md-header .md-search__form {
+  background-color: var(--mf-bg);
+  border-color: var(--mf-accent);
+  color: var(--mf-fg);
+}
+
+/* Mobile drawer header */
+.md-nav--primary .md-nav__title[for="__drawer"] {
+  background-color: var(--mf-panel);
+  color: var(--mf-accent);
+  border-bottom: 1px solid var(--mf-rule);
+}
+
+/* ---------- Sidebars & TOC ---------- */
+
+.md-nav__link {
+  color: var(--mf-fg-muted);
+}
+
+.md-nav__link:hover,
+.md-nav__link:focus {
+  color: var(--mf-accent);
+}
+
+.md-nav__item .md-nav__link--active {
+  color: var(--mf-accent);
+  font-weight: 600;
+}
+
+.md-nav--secondary .md-nav__title {
+  color: var(--mf-fg-muted);
+  font-family: var(--md-code-font);
+  font-size: 0.68rem;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  box-shadow: none;
+}
+
+/* ---------- Editorial typography (matching mechafauna.ai/blog) ---------- */
+
+.md-typeset {
+  color: var(--mf-ink-prose);
+  font-size: 0.86rem;
+  line-height: 1.7;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+.md-typeset h1 {
+  color: var(--mf-accent);
+  font-weight: 700;
+  letter-spacing: -0.025em;
+  line-height: 1.15;
+  margin-bottom: 1rem;
+}
+
+.md-typeset h2 {
+  color: var(--mf-accent);
+  font-weight: 700;
+  letter-spacing: -0.015em;
+  line-height: 1.25;
+  border-bottom: 1px solid var(--mf-rule);
+  padding-bottom: 0.35rem;
+}
+
+.md-typeset h3 {
+  color: var(--mf-accent-hover);
+  font-weight: 700;
+  letter-spacing: -0.01em;
+}
+
+.md-typeset h4 {
+  color: var(--mf-fg);
+  font-family: var(--md-code-font);
+  font-weight: 600;
+}
+
+.md-typeset strong {
+  color: var(--mf-ink-strong);
+}
+
+/* WCAG 1.4.1 underlined inline links matching landing-page/frontend/src/index.css */
+.md-typeset p a,
+.md-typeset li a,
+.md-typeset td a {
+  text-decoration: underline;
+  text-decoration-thickness: 1px;
+  text-underline-offset: 0.16em;
+}
+
+.md-typeset a:hover {
+  color: var(--mf-accent-hover);
+}
+
+.md-typeset hr {
+  border-bottom-color: var(--mf-rule);
+}
+
+.md-typeset blockquote {
+  border-left: 2px solid var(--mf-accent);
+  color: var(--mf-fg-muted);
+}
+
+/* ---------- Code blocks & inline code ---------- */
+
+.md-typeset code {
+  background-color: var(--mf-panel);
+  border-radius: 3px;
+  color: var(--mf-fg);
+}
+
+.md-typeset pre > code {
+  border: 1px solid var(--mf-rule);
+  border-radius: 4px;
+}
+
+.md-typeset .highlighttable .linenos {
+  background-color: var(--mf-panel-deep);
+}
+
+/* ---------- Tables (editorial blog.css style) ---------- */
+
+.md-typeset table:not([class]) {
+  background-color: var(--mf-bg);
+  border: 1px solid var(--mf-rule);
+  border-radius: 4px;
+  box-shadow: none;
+  font-variant-numeric: tabular-nums;
+}
+
+.md-typeset table:not([class]) th {
+  background-color: var(--mf-panel);
+  color: var(--mf-fg-muted);
+  font-family: var(--md-code-font);
+  font-size: 0.68rem;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  border-bottom: 1px solid var(--mf-rule);
+}
+
+.md-typeset table:not([class]) td {
+  border-top: 1px solid var(--mf-rule);
+}
+
+.md-typeset table:not([class]) tbody tr:hover {
+  background-color: var(--mf-panel);
+  box-shadow: none;
+}
+
+/* ---------- Admonitions (MechaFauna extended hues) ---------- */
+
+.md-typeset .admonition,
+.md-typeset details {
+  background-color: var(--mf-panel);
+  border: 1px solid var(--mf-rule);
+  border-left: 3px solid var(--mf-info);
+  border-radius: 4px;
+  box-shadow: none;
+}
+
+.md-typeset .admonition-title,
+.md-typeset summary {
+  background-color: transparent;
+  border-bottom: 1px solid var(--mf-rule);
+  color: var(--mf-fg);
+}
+
+.md-typeset .admonition.note,
+.md-typeset .admonition.info,
+.md-typeset details.note,
+.md-typeset details.info {
+  border-left-color: var(--mf-info);
+}
+
+.md-typeset .note > .admonition-title::before,
+.md-typeset .info > .admonition-title::before {
+  background-color: var(--mf-info);
+}
+
+.md-typeset .admonition.tip,
+.md-typeset details.tip {
+  border-left-color: var(--mf-tip);
+}
+
+.md-typeset .tip > .admonition-title::before {
+  background-color: var(--mf-tip);
+}
+
+.md-typeset .admonition.warning,
+.md-typeset details.warning {
+  border-left-color: var(--mf-warn);
+}
+
+.md-typeset .warning > .admonition-title::before {
+  background-color: var(--mf-warn);
+}
+
+.md-typeset .admonition.danger,
+.md-typeset details.danger {
+  border-left-color: var(--mf-accent);
+}
+
+.md-typeset .danger > .admonition-title::before {
+  background-color: var(--mf-accent);
+}
+
+/* ---------- Hero botanical emblem on Home page ---------- */
+
+.mf-hero-mark {
+  display: block;
+  width: 150px;
+  height: auto;
+  margin: 0.25rem auto 1.25rem;
+  border-radius: 6px;
+}
+
+[data-md-color-scheme="slate"] .mf-hero-mark {
+  border: 1px solid var(--mf-rule);
+}
+
+/* ---------- Footer ---------- */
+
+.md-footer {
+  border-top: 1px solid var(--mf-rule);
+}
+
+.md-footer-meta {
+  border-top: 1px solid var(--mf-rule);
+}
+
+.md-footer__link {
+  color: var(--mf-fg);
+}
+
+.md-footer__link:hover {
+  color: var(--mf-accent);
+}
