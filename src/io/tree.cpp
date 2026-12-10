@@ -2551,8 +2551,8 @@ void Tree::TreeSHAPImpl(const double *feature_values, double *phi,
       cold_zero_fraction = hot_is_left ? right_zero_fraction_[node] : left_zero_fraction_[node];
     } else {
       const double w = data_count(node);
-      hot_zero_fraction = data_count(hot_index) / w;
-      cold_zero_fraction = data_count(cold_index) / w;
+      hot_zero_fraction = w > 0.0 ? (data_count(hot_index) / w) : 0.0;
+      cold_zero_fraction = w > 0.0 ? (data_count(cold_index) / w) : 0.0;
     }
     double incoming_zero_fraction = 1;
     double incoming_one_fraction = 1;
@@ -2570,11 +2570,17 @@ void Tree::TreeSHAPImpl(const double *feature_values, double *phi,
       unique_depth -= 1;
     }
 
-    TreeSHAPImpl<HasCat>(feature_values, phi, hot_index, unique_depth + 1, unique_path,
-                         hot_zero_fraction * incoming_zero_fraction, incoming_one_fraction, split_feat);
+    const double hot_zf = hot_zero_fraction * incoming_zero_fraction;
+    if (hot_zf > 0.0 || incoming_one_fraction > 0.0) {
+      TreeSHAPImpl<HasCat>(feature_values, phi, hot_index, unique_depth + 1, unique_path,
+                           hot_zf, incoming_one_fraction, split_feat);
+    }
 
-    TreeSHAPImpl<HasCat>(feature_values, phi, cold_index, unique_depth + 1, unique_path,
-                         cold_zero_fraction * incoming_zero_fraction, 0, split_feat);
+    const double cold_zf = cold_zero_fraction * incoming_zero_fraction;
+    if (cold_zf > 0.0) {
+      TreeSHAPImpl<HasCat>(feature_values, phi, cold_index, unique_depth + 1, unique_path,
+                           cold_zf, 0, split_feat);
+    }
   }
 }
 
@@ -2632,8 +2638,8 @@ void Tree::TreeSHAPByMapImpl(const std::unordered_map<int, double>& feature_valu
       cold_zero_fraction = hot_is_left ? right_zero_fraction_[node] : left_zero_fraction_[node];
     } else {
       const double w = data_count(node);
-      hot_zero_fraction = data_count(hot_index) / w;
-      cold_zero_fraction = data_count(cold_index) / w;
+      hot_zero_fraction = w > 0.0 ? (data_count(hot_index) / w) : 0.0;
+      cold_zero_fraction = w > 0.0 ? (data_count(cold_index) / w) : 0.0;
     }
     double incoming_zero_fraction = 1;
     double incoming_one_fraction = 1;
@@ -2651,11 +2657,17 @@ void Tree::TreeSHAPByMapImpl(const std::unordered_map<int, double>& feature_valu
       unique_depth -= 1;
     }
 
-    TreeSHAPByMapImpl<HasCat>(feature_values, phi, hot_index, unique_depth + 1, unique_path,
-                              hot_zero_fraction * incoming_zero_fraction, incoming_one_fraction, split_feat);
+    const double hot_zf = hot_zero_fraction * incoming_zero_fraction;
+    if (hot_zf > 0.0 || incoming_one_fraction > 0.0) {
+      TreeSHAPByMapImpl<HasCat>(feature_values, phi, hot_index, unique_depth + 1, unique_path,
+                                hot_zf, incoming_one_fraction, split_feat);
+    }
 
-    TreeSHAPByMapImpl<HasCat>(feature_values, phi, cold_index, unique_depth + 1, unique_path,
-                              cold_zero_fraction * incoming_zero_fraction, 0, split_feat);
+    const double cold_zf = cold_zero_fraction * incoming_zero_fraction;
+    if (cold_zf > 0.0) {
+      TreeSHAPByMapImpl<HasCat>(feature_values, phi, cold_index, unique_depth + 1, unique_path,
+                                cold_zf, 0, split_feat);
+    }
   }
 }
 
@@ -2849,8 +2861,8 @@ void Tree::RecomputeMaxDepth() {
         const int lc = data_count(left_child_[node]);
         const int rc = data_count(right_child_[node]);
         const double w = static_cast<double>(ic);
-        left_zero_fraction_[node] = lc / w;
-        right_zero_fraction_[node] = rc / w;
+        left_zero_fraction_[node] = w > 0.0 ? (lc / w) : 0.0;
+        right_zero_fraction_[node] = w > 0.0 ? (rc / w) : 0.0;
         if (ic <= 0 || lc <= 0 || rc <= 0) {
           zero_cover = true;
         }
@@ -2859,6 +2871,133 @@ void Tree::RecomputeMaxDepth() {
       shap_cache_valid_ = true;
     }
   }
+}
+
+bool Tree::IsOblivious(int* out_depth,
+                       std::vector<int>* out_level_nodes,
+                       std::vector<int>* out_bit_to_leaf) const {
+  if (num_leaves_ < 2 || is_linear_) {
+    return false;
+  }
+  // num_leaves_ must be a power of 2: 2^D with 1 <= D <= 12.
+  if ((num_leaves_ & (num_leaves_ - 1)) != 0) {
+    return false;
+  }
+  int depth = 0;
+  for (int v = num_leaves_; v > 1; v >>= 1) {
+    ++depth;
+  }
+  if (depth < 1 || depth > 12) {
+    return false;
+  }
+  const int num_nodes = num_leaves_ - 1;
+  if (static_cast<int>(left_child_.size()) < num_nodes ||
+      static_cast<int>(right_child_.size()) < num_nodes ||
+      static_cast<int>(split_feature_.size()) < num_nodes ||
+      static_cast<int>(decision_type_.size()) < num_nodes ||
+      static_cast<int>(threshold_.size()) < num_nodes) {
+    return false;
+  }
+
+  // BFS level by level, maintaining bit-path ordering.
+  std::vector<int> cur_nodes(1, 0);
+  std::vector<int> level_rep(static_cast<size_t>(depth), -1);
+  std::vector<int> next_nodes;
+  for (int d = 0; d < depth; ++d) {
+    const int expected_cnt = 1 << d;
+    if (static_cast<int>(cur_nodes.size()) != expected_cnt) {
+      return false;
+    }
+    const int rep = cur_nodes[0];
+    if (rep < 0 || rep >= num_nodes) {
+      return false;
+    }
+    level_rep[static_cast<size_t>(d)] = rep;
+    const int rep_feat = split_feature_[rep];
+    const int8_t rep_dt = decision_type_[rep];
+    const bool rep_is_cat = GetDecisionType(rep_dt, kCategoricalMask);
+    uint64_t rep_thr_bits = 0;
+    int rep_cat_start = 0, rep_cat_end = 0;
+    if (rep_is_cat) {
+      const int rep_ci = static_cast<int>(threshold_[rep]);
+      if (rep_ci < 0 || rep_ci + 1 >= static_cast<int>(cat_boundaries_.size())) {
+        return false;
+      }
+      rep_cat_start = cat_boundaries_[rep_ci];
+      rep_cat_end = cat_boundaries_[rep_ci + 1];
+      if (rep_cat_start < 0 || rep_cat_end < rep_cat_start ||
+          static_cast<size_t>(rep_cat_end) > cat_threshold_.size()) {
+        return false;
+      }
+    } else {
+      std::memcpy(&rep_thr_bits, &threshold_[rep], sizeof(uint64_t));
+    }
+
+    next_nodes.clear();
+    next_nodes.reserve(static_cast<size_t>(expected_cnt) * 2);
+    for (int i = 0; i < expected_cnt; ++i) {
+      const int node = cur_nodes[static_cast<size_t>(i)];
+      if (node < 0 || node >= num_nodes) {
+        return false;
+      }
+      if (split_feature_[node] != rep_feat || decision_type_[node] != rep_dt) {
+        return false;
+      }
+      if (rep_is_cat) {
+        const int ci = static_cast<int>(threshold_[node]);
+        if (ci < 0 || ci + 1 >= static_cast<int>(cat_boundaries_.size())) {
+          return false;
+        }
+        const int cs = cat_boundaries_[ci];
+        const int ce = cat_boundaries_[ci + 1];
+        if (ce - cs != rep_cat_end - rep_cat_start || cs < 0 ||
+            static_cast<size_t>(ce) > cat_threshold_.size()) {
+          return false;
+        }
+        for (int w = 0; w < ce - cs; ++w) {
+          if (cat_threshold_[cs + w] != cat_threshold_[rep_cat_start + w]) {
+            return false;
+          }
+        }
+      } else {
+        uint64_t thr_bits = 0;
+        std::memcpy(&thr_bits, &threshold_[node], sizeof(uint64_t));
+        if (thr_bits != rep_thr_bits) {
+          return false;
+        }
+      }
+      next_nodes.push_back(left_child_[node]);
+      next_nodes.push_back(right_child_[node]);
+    }
+    cur_nodes.swap(next_nodes);
+  }
+
+  // After D levels, all 2^D entries in cur_nodes must be distinct leaves (~leaf_idx < 0).
+  std::vector<int> bit_to_leaf(static_cast<size_t>(num_leaves_), -1);
+  std::vector<uint8_t> seen(static_cast<size_t>(num_leaves_), 0);
+  for (int b = 0; b < num_leaves_; ++b) {
+    const int child = cur_nodes[static_cast<size_t>(b)];
+    if (child >= 0) {
+      return false;
+    }
+    const int leaf = ~child;
+    if (leaf < 0 || leaf >= num_leaves_ || seen[static_cast<size_t>(leaf)]) {
+      return false;
+    }
+    seen[static_cast<size_t>(leaf)] = 1;
+    bit_to_leaf[static_cast<size_t>(b)] = leaf;
+  }
+
+  if (out_depth != nullptr) {
+    *out_depth = depth;
+  }
+  if (out_level_nodes != nullptr) {
+    *out_level_nodes = std::move(level_rep);
+  }
+  if (out_bit_to_leaf != nullptr) {
+    *out_bit_to_leaf = std::move(bit_to_leaf);
+  }
+  return true;
 }
 
 }  // namespace Falcata

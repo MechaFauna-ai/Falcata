@@ -671,6 +671,62 @@ void Config::CheckParamConflict(const std::unordered_map<std::string, std::strin
     }
   }
 
+  // Normalize and validate tree_growth (leaf_wise | oblivious).
+  {
+    std::string tg = tree_growth;
+    std::transform(tg.begin(), tg.end(), tg.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    if (tg == "leaf_wise" || tg == "leafwise" || tg == "best_first" || tg == "best_first_global") {
+      tree_growth = "leaf_wise";
+    } else if (tg == "oblivious" || tg == "symmetric" || tg == "oblivious_trees") {
+      tree_growth = "oblivious";
+    } else {
+      Log::Fatal("Unknown tree_growth=%s (expected \"leaf_wise\" or \"oblivious\").",
+                 tree_growth.c_str());
+    }
+  }
+  if (tree_growth == std::string("oblivious")) {
+    if (linear_tree) {
+      Log::Fatal("tree_growth=oblivious does not support linear_tree=true.");
+    }
+    if (tree_mode == std::string("vector_leaf")) {
+      Log::Fatal("tree_growth=oblivious does not support tree_mode=vector_leaf.");
+    }
+    if (!forcedsplits_filename.empty()) {
+      Log::Fatal("tree_growth=oblivious does not support forcedsplits_filename.");
+    }
+    if (!interaction_constraints.empty()) {
+      Log::Fatal("tree_growth=oblivious does not support interaction_constraints.");
+    }
+    if (!monotone_constraints.empty()) {
+      Log::Fatal("tree_growth=oblivious does not support monotone_constraints.");
+    }
+    if (num_gpu > 1 || num_machines > 1) {
+      Log::Fatal("tree_growth=oblivious currently requires single-machine single-GPU or CPU training.");
+    }
+    constexpr int kMaxObliviousDepth = 12;
+    constexpr int kDefaultObliviousDepth = 6;
+    if (max_depth <= 0) {
+      if (num_leaves == kDefaultNumLeaves) {
+        max_depth = kDefaultObliviousDepth;
+      } else {
+        int d = 1;
+        while ((1 << (d + 1)) <= num_leaves && d < kMaxObliviousDepth) {
+          ++d;
+        }
+        max_depth = d;
+      }
+    }
+    if (max_depth > kMaxObliviousDepth) {
+      Log::Fatal("tree_growth=oblivious supports max_depth <= %d (2^%d = %d leaves); got max_depth=%d.",
+                 kMaxObliviousDepth, kMaxObliviousDepth, 1 << kMaxObliviousDepth, max_depth);
+    }
+    const int needed_leaves = 1 << max_depth;
+    if (num_leaves < needed_leaves) {
+      num_leaves = needed_leaves;
+    }
+  }
+
   if (num_machines > 1) {
     is_parallel = true;
   } else {
