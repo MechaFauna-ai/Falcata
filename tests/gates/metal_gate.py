@@ -45,7 +45,7 @@ def _is_cpu_only() -> bool:
 
 
 def _tree_md5(model_str: str) -> str:
-    return hashlib.md5(model_str.split("\nparameters:")[0].encode("utf-8")).hexdigest()
+    return hashlib.md5(model_str.split("\nparameters:", maxsplit=1)[0].encode("utf-8")).hexdigest()
 
 
 def _roc_auc(y_true: np.ndarray, y_score: np.ndarray) -> float:
@@ -79,6 +79,7 @@ def _eval_metric(objective: str, y_true: np.ndarray, preds: np.ndarray) -> Tuple
 
 
 def _make_synthetic_data(
+    *,
     n: int = 4000,
     m: int = 16,
     objective: str = "regression",
@@ -326,6 +327,7 @@ def run_parity_case(case: CaseSpec, cpu_only: bool = False) -> str:
 
     bst_cpu = _train_model(X_tr, y_tr, case, device="cpu")
     pred_cpu = bst_cpu.predict(X_te, device="cpu")
+    assert isinstance(pred_cpu, np.ndarray)
     _assert_valid_model(bst_cpu, case, pred_cpu)
     mname, val_cpu = _eval_metric(case.objective, y_te, pred_cpu)
 
@@ -340,6 +342,7 @@ def run_parity_case(case: CaseSpec, cpu_only: bool = False) -> str:
 
     bst_metal = _train_model(X_tr, y_tr, case, device="metal")
     pred_metal_on_cpu = bst_metal.predict(X_te, device="cpu")
+    assert isinstance(pred_metal_on_cpu, np.ndarray)
     _assert_valid_model(bst_metal, case, pred_metal_on_cpu)
     _, val_metal = _eval_metric(case.objective, y_te, pred_metal_on_cpu)
 
@@ -457,6 +460,8 @@ def run_prediction_parity(cpu_only: bool = False) -> str:
             for raw in (False, True):
                 p_cpu = bst.predict(X_in, raw_score=raw, device="cpu")
                 p_dev = bst.predict(X_in, raw_score=raw, device=target_device)
+                assert isinstance(p_cpu, np.ndarray)
+                assert isinstance(p_dev, np.ndarray)
                 tol = 1e-5 if dtype_name == "f32" else 1e-4
                 assert np.allclose(p_cpu, p_dev, rtol=tol, atol=tol), (
                     f"{tag}/{dtype_name}/raw={raw}: max diff {np.max(np.abs(p_cpu - p_dev))}"
@@ -466,6 +471,8 @@ def run_prediction_parity(cpu_only: bool = False) -> str:
             # pred_leaf
             leaf_cpu = bst.predict(X_in, pred_leaf=True, device="cpu")
             leaf_dev = bst.predict(X_in, pred_leaf=True, device=target_device)
+            assert isinstance(leaf_cpu, np.ndarray)
+            assert isinstance(leaf_dev, np.ndarray)
             if dtype_name == "f32":
                 assert np.array_equal(leaf_cpu, leaf_dev), f"{tag}/f32 pred_leaf mismatch"
             else:
@@ -479,16 +486,18 @@ def run_prediction_parity(cpu_only: bool = False) -> str:
                 s_dev = bst.predict(
                     X_in, start_iteration=start_it, num_iteration=num_it, raw_score=True, device=target_device
                 )
+                assert isinstance(s_cpu, np.ndarray)
+                assert isinstance(s_dev, np.ndarray)
                 tol = 1e-5 if dtype_name == "f32" else 1e-4
                 assert np.allclose(s_cpu, s_dev, rtol=tol, atol=tol), (
                     f"{tag}/{dtype_name}/slice({start_it},{num_it}) mismatch"
                 )
-                sl_cpu = bst.predict(
-                    X_in, start_iteration=start_it, num_iteration=num_it, pred_leaf=True, device="cpu"
-                )
+                sl_cpu = bst.predict(X_in, start_iteration=start_it, num_iteration=num_it, pred_leaf=True, device="cpu")
                 sl_dev = bst.predict(
                     X_in, start_iteration=start_it, num_iteration=num_it, pred_leaf=True, device=target_device
                 )
+                assert isinstance(sl_cpu, np.ndarray)
+                assert isinstance(sl_dev, np.ndarray)
                 if dtype_name == "f32":
                     assert np.array_equal(sl_cpu, sl_dev), f"{tag}/f32 slice pred_leaf mismatch"
                 checked += 1
@@ -497,10 +506,10 @@ def run_prediction_parity(cpu_only: bool = False) -> str:
             if not cpu_only:
                 d_cpu = bst.predict(X_in, raw_score=True, device="cpu")
                 d_dev = bst.predict(X_in, raw_score=True, device="metal", deterministic=True)
+                assert isinstance(d_cpu, np.ndarray)
+                assert isinstance(d_dev, np.ndarray)
                 tol = 1e-6 if dtype_name == "f32" else 1e-4
-                assert np.allclose(d_cpu, d_dev, rtol=tol, atol=tol), (
-                    f"{tag}/{dtype_name}/deterministic=True mismatch"
-                )
+                assert np.allclose(d_cpu, d_dev, rtol=tol, atol=tol), f"{tag}/{dtype_name}/deterministic=True mismatch"
                 checked += 1
 
     return f"checked {checked} prediction parity assertions ({target_device} vs cpu)"

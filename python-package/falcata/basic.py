@@ -6923,7 +6923,11 @@ class Booster:
                 metal_itemsize = None
                 metal_nrow, metal_ncol = 0, 0
             if metal_itemsize is not None and self._auto_predict_on_metal_shape(
-                metal_nrow, metal_ncol, metal_itemsize, start_iteration, num_iteration
+                nrow=metal_nrow,
+                ncol=metal_ncol,
+                in_itemsize=metal_itemsize,
+                start_iteration=start_iteration,
+                num_iteration=num_iteration,
             ):
                 return "metal"
         return "cpu"
@@ -7022,6 +7026,7 @@ class Booster:
 
     def _auto_predict_on_metal_shape(
         self,
+        *,
         nrow: int,
         ncol: int,
         in_itemsize: int,
@@ -7160,6 +7165,7 @@ class Booster:
 
     def _metal_predict(
         self,
+        *,
         data: Any,
         start_iteration: int,
         num_iteration: int,
@@ -7654,7 +7660,7 @@ class Booster:
             chosen = self._predict_device(
                 data, device, kwargs, cai is not None, start_iteration, num_iteration, predict_type
             )
-        if chosen == "cuda":
+        if chosen in ("cuda", "metal"):
             if cai is None and isinstance(data, pd_DataFrame):
                 if validate_features:
                     _validate_dataframe_feature_names(self._handle, data)
@@ -7668,35 +7674,26 @@ class Booster:
                 # device=None chose the GPU for a host array/DataFrame: the in-order sum, so that the result is the
                 # CPU predictor's bit for bit whichever predictor the cost rule picked
                 deterministic = device is None and cai is None
-            return self._cuda_predict(
-                data=data,
-                start_iteration=start_iteration,
-                num_iteration=num_iteration,
-                predict_type=predict_type,
-                kwargs=kwargs,
-                cai=cai,
-                deterministic=deterministic,
-            )
-        if chosen == "metal":
-            if isinstance(data, pd_DataFrame):
-                if validate_features:
-                    _validate_dataframe_feature_names(self._handle, data)
-                data = _data_from_pandas(
+            if chosen == "cuda":
+                out: _FALCATA_PredictReturnType = self._cuda_predict(
                     data=data,
-                    feature_name=[],
-                    categorical_feature=[],
-                    pandas_categorical=self.pandas_categorical,
-                )[0]
-            if deterministic is None:
-                deterministic = device is None
-            return self._metal_predict(
-                data=data,
-                start_iteration=start_iteration,
-                num_iteration=num_iteration,
-                predict_type=predict_type,
-                kwargs=kwargs,
-                deterministic=deterministic,
-            )
+                    start_iteration=start_iteration,
+                    num_iteration=num_iteration,
+                    predict_type=predict_type,
+                    kwargs=kwargs,
+                    cai=cai,
+                    deterministic=deterministic,
+                )
+            else:
+                out = self._metal_predict(
+                    data=data,
+                    start_iteration=start_iteration,
+                    num_iteration=num_iteration,
+                    predict_type=predict_type,
+                    kwargs=kwargs,
+                    deterministic=deterministic,
+                )
+            return out
         if _LIB is _DEFAULT_LIB:
             if (
                 type(data) is np.ndarray

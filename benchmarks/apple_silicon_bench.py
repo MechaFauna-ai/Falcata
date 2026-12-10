@@ -24,7 +24,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Tuple
 
 import numpy as np
 
@@ -154,7 +154,7 @@ def _peak_rss_mb() -> float:
 
 def _tree_md5(model_str: str) -> str:
     """MD5 over the tree section (excluding trailing parameters block)."""
-    tree_section = model_str.split("\nparameters:")[0]
+    tree_section = model_str.split("\nparameters:", maxsplit=1)[0]
     return hashlib.md5(tree_section.encode("utf-8")).hexdigest()
 
 
@@ -374,6 +374,7 @@ def _build_params(cfg: Dict[str, Any], device: str, threads: int, quant_mode: st
 
 
 def _run_train_regime(
+    *,
     name: str,
     cfg: Dict[str, Any],
     device: str,
@@ -400,6 +401,7 @@ def _run_train_regime(
             construct_times.append(dt)
         dtrain = ds
 
+    assert dtrain is not None
     # 2. Time Booster training (warmup + repeats) on constructed Dataset
     train_times: List[float] = []
     bst = None
@@ -425,7 +427,7 @@ def _run_train_regime(
             predict_times.append(dt)
         preds = out
 
-    assert preds is not None
+    assert isinstance(preds, np.ndarray)
     quality = _compute_quality(cfg["task"], y_test, preds)
     model_md5 = _tree_md5(bst.model_to_string())
 
@@ -489,6 +491,7 @@ def _get_or_train_predict_model(
 
 
 def _run_predict_dense(
+    *,
     cfg: Dict[str, Any],
     device: str,
     threads: int,
@@ -532,6 +535,7 @@ def _run_predict_dense(
 
         # Held-out sanity metric on X_test
         preds_te = bst.predict(X_test, raw_score=False, device=device, num_threads=threads)
+        assert isinstance(preds_te, np.ndarray)
         last_quality = _compute_quality("binary", y_test, preds_te)
 
     return {
@@ -650,11 +654,23 @@ def _worker_main(args: argparse.Namespace) -> int:
     cache_dir = Path(args.cache_dir)
     if name == "predict_dense":
         res = _run_predict_dense(
-            REGIMES["predict_dense"], args.device, args.threads, args.warmup, args.repeats, cache_dir
+            cfg=REGIMES["predict_dense"],
+            device=args.device,
+            threads=args.threads,
+            warmup=args.warmup,
+            repeats=args.repeats,
+            cache_dir=cache_dir,
         )
     else:
         res = _run_train_regime(
-            name, REGIMES[name], args.device, args.threads, args.quant_mode, args.warmup, args.repeats, cache_dir
+            name=name,
+            cfg=REGIMES[name],
+            device=args.device,
+            threads=args.threads,
+            quant_mode=args.quant_mode,
+            warmup=args.warmup,
+            repeats=args.repeats,
+            cache_dir=cache_dir,
         )
     print("BENCH_RESULT_JSON " + json.dumps(res))
     return 0
@@ -733,7 +749,7 @@ def main() -> int:
         ]
         env = dict(os.environ)
         env["PYTHONPATH"] = f"{_PY_PKG}:{env['PYTHONPATH']}" if env.get("PYTHONPATH") else str(_PY_PKG)
-        proc = subprocess.run(cmd, env=env, capture_output=True, text=True)
+        proc = subprocess.run(cmd, check=False, env=env, capture_output=True, text=True)
         if proc.returncode != 0:
             sys.stderr.write(proc.stdout)
             sys.stderr.write(proc.stderr)
