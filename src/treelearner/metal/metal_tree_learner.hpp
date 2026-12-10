@@ -139,16 +139,18 @@ class MetalTreeLearner : public SerialTreeLearner {
   void ExtractDatasetToMetal();
   void AllocateHistBuffers(int num_leaves);
   void AllocateDeviceTreeBuffers(int max_leaves, data_size_t num_data);
-  void PrepareTreeGradients(const score_t* gradients, const score_t* hessians);
+  void PrepareTreeGradients(const score_t* gradients, const score_t* hessians, bool gh_by_pos);
   void EnsureRootIndicesMaterialized() const;
   void RunCompleteDeviceTree(Tree* tree_ptr,
                              const std::vector<uint32_t>& active_gpu_feats,
+                             const std::vector<uint32_t>& cat_act_indices,
                              int* out_cur_depth);
   void RunGpuHistAndSplit(
       const std::vector<int>& compute_leaves,
       const std::vector<std::pair<int, int>>& sub_pairs,
       const std::vector<int>& eval_leaves,
       const std::vector<uint32_t>& active_gpu_feats,
+      const std::vector<uint32_t>& cat_act_indices,
       bool gather_compact_first,
       bool skip_gpu_split,
       bool use_gpu_argmax);
@@ -163,6 +165,7 @@ class MetalTreeLearner : public SerialTreeLearner {
       const std::vector<int>& active_wide_feats,
       const Tree* tree,
       bool gpu_split_valid,
+      bool gpu_cat_split_valid,
       bool gpu_argmax_valid);
   bool PartitionLeaf(int leaf, int inner_feat, uint32_t threshold,
                      const std::vector<uint32_t>& cat_bitset_inner,
