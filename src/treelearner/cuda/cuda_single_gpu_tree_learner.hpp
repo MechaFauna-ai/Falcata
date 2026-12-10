@@ -168,6 +168,12 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
       }
     }
   }
+  /*! \brief Update the discretizer's stochastic-rounding seed when switching an ensemble slot's owner. */
+  void SetDiscretizerRandomSeed(const int seed) {
+    if (cuda_gradient_discretizer_ != nullptr) {
+      cuda_gradient_discretizer_->SetRandomSeed(seed);
+    }
+  }
   /*! \brief Redirect this learner's subcomponents onto a private non-blocking execution stream and tree stream. */
   void EnableMulticlassStream();
   /*! \brief Restore this learner's subcomponents to their default streams. */

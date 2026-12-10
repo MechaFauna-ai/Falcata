@@ -1186,3 +1186,45 @@ def test_cv_multi_wave_lockstep_fixedpoint_matches_standalone():
         ref = flc.train(params, ds, num_boost_round=12, row_mult=mask)
         assert _tree_md5(boosters[fold_idx]) == _tree_md5(ref), f"fixedpoint EF mismatch on fold {fold_idx}"
         np.testing.assert_allclose(boosters[fold_idx].predict(X[:64]), ref.predict(X[:64]), rtol=1e-12, atol=1e-12)
+
+
+@cuda_only
+def test_ensemble_multi_wave_stochastic_per_member_seed_and_quant_immutables():
+    """Multi-wave stochastic ensembles update per-member discretizer seeds and reject quant config overrides."""
+    X, y = _make_regression_data(n=1024, f=10, seed=221)
+    ds = flc.Dataset(X, label=y, params={"device_type": "cuda"}).construct()
+    base = {
+        "objective": "regression",
+        "device_type": "cuda",
+        "quant_mode": "stochastic",
+        "max_depth": 4,
+        "num_leaves": 15,
+        "learning_rate": 0.1,
+        "verbose": -1,
+    }
+    # Overriding quantization structure parameters must be rejected as immutable.
+    for key, val in [("num_grad_quant_bins", [4, 8]), ("stochastic_rounding", [True, False])]:
+        ens_bad = flc.Ensemble(params=base, members=2, overrides={key: val}, num_boost_round=4)
+        with pytest.raises(flc.basic.FalcataError, match="immutable"):
+            ens_bad.fit(ds)
+
+    # K=18 > 16 slots with distinct per-member `seed` overrides: wave-2 members must use their own
+    # discretizer random seed rather than inheriting wave-1's seed.
+    seeds = [500 + k * 17 for k in range(18)]
+    ens = flc.Ensemble(
+        params=base,
+        members=flc.Bags(k=18, base_seed=31),
+        overrides={"seed": seeds},
+        num_boost_round=10,
+    ).fit(ds)
+    for k in (0, 16, 17):
+        ref_params = {
+            **base,
+            "seed": seeds[k],
+            "bagging_seed": 31 + k,
+            "extra_seed": 31 + k,
+            "feature_fraction_seed": 31 + k,
+        }
+        ref = flc.train(ref_params, ds, num_boost_round=10)
+        assert _tree_md5(ens.boosters_[k]) == _tree_md5(ref), f"stochastic seed mismatch on member {k}"
+        np.testing.assert_allclose(ens.boosters_[k].predict(X[:64]), ref.predict(X[:64]), rtol=1e-12, atol=1e-12)

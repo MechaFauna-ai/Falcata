@@ -68,7 +68,7 @@ Every key in `overrides` is validated and reported in `ens.cost_report()["overri
 | **Free** | `learning_rate`, `lambda_l1`, `lambda_l2`, `min_gain_to_split`, `min_data_in_leaf`, `min_sum_hessian_in_leaf`, `focal_gamma`, `focal_alpha`, `scale_pos_weight`, `post_prune_gamma`, `extra_trees`, seeds | Vary freely across members with zero structural overhead. (`LogUniform` produces continuous floats; pass explicit lists or callables for integer parameters.) |
 | **Shape** | `max_depth`, `num_leaves`, `num_iterations` (and aliases `n_estimators`, `num_trees`, etc.) | Members with smaller round counts drop out when finished; use `pack="bucketed"` to group similar tree shapes into the same wave. |
 | **Work** | `bagging_fraction`, `feature_fraction` | Validated and tracked. Under `feature_sampling="shared_per_iter"`, all members share the base `feature_fraction` mask per iteration (per-member `feature_fraction` overrides are rejected). |
-| **Immutable** | `objective`, `boosting`, `use_quantized_grad`, `quant_mode`, `cuda_precision`, `max_bin`, `device_type`, `linear_tree`, `bagging_by_query`, `data_sample_strategy`, `reg_sqrt`, `num_gpu` | Must be shared across the ensemble (and supported by the single-GPU GBDT engine); overriding raises `FalcataError`. |
+| **Immutable** | `objective`, `boosting`, `use_quantized_grad`, `quant_mode`, `num_grad_quant_bins`, `stochastic_rounding`, `quant_train_renew_leaf`, `deterministic`, `cuda_precision`, `max_bin`, `device_type`, `linear_tree`, `bagging_by_query`, `data_sample_strategy`, `reg_sqrt`, `num_gpu` | Must be shared across the ensemble (and supported by the single-GPU GBDT engine); overriding raises `FalcataError`. |
 
 ### Diagnostics with `cost_report()`
 

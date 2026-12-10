@@ -190,11 +190,17 @@ CUDAEnsembleTrainer::CUDAEnsembleTrainer(const Dataset* train_data, const std::s
     ms.config.Set(m_map);
     if (ms.config.use_quantized_grad != base_config_.use_quantized_grad ||
         ms.config.quant_mode != base_config_.quant_mode ||
+        ms.config.num_grad_quant_bins != base_config_.num_grad_quant_bins ||
+        ms.config.stochastic_rounding != base_config_.stochastic_rounding ||
+        ms.config.quant_train_renew_leaf != base_config_.quant_train_renew_leaf ||
+        ms.config.deterministic != base_config_.deterministic ||
         ms.config.cuda_precision != base_config_.cuda_precision ||
         ms.config.objective != base_config_.objective ||
         ms.config.boosting != base_config_.boosting) {
       Log::Fatal("CUDAEnsembleTrainer: member %zu differs from base on immutable parameter "
-                 "(objective/boosting/use_quantized_grad/quant_mode/cuda_precision).", k);
+                 "(objective/boosting/use_quantized_grad/quant_mode/num_grad_quant_bins/"
+                 "stochastic_rounding/quant_train_renew_leaf/deterministic/cuda_precision).",
+                 k);
     }
     if (ms.config.linear_tree || ms.config.bagging_by_query || ms.config.num_gpu > 1 ||
         ms.config.data_sample_strategy != "bagging" || ms.config.reg_sqrt ||
@@ -839,6 +845,7 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
         }
         slot->RestoreDiscretizerErrorFeedback(m.saved_ef_residuals, exec_stream);
         slot->ResetConfig(&m.config);
+        slot->SetDiscretizerRandomSeed(m.config.seed);
         slot_config_owner_[w] = k;
       }
 
