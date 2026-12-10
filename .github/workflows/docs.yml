@@ -60,7 +60,22 @@ jobs:
           && github.ref == 'refs/heads/master'
         uses: actions/configure-pages@983d7736d9b0ae728b81ab479565c72886d7745b  # v5
       - name: Build site with strict validation
-        run: mkdocs build --strict
+        run: |
+          mkdocs build --strict
+          python - <<'PY'
+          import pathlib, re, sys
+          site = pathlib.Path("site")
+          html = (site / "index.html").read_text(encoding="utf-8")
+          assets = sorted(set(re.findall(r'(?:href|src)="(assets/[^"]+)"', html)))
+          assert assets, "No theme assets found in site/index.html"
+          missing = [a for a in assets if not (site / a).is_file()]
+          if not (site / "search/search_index.json").is_file():
+              missing.append("search/search_index.json")
+          if missing:
+              print("Missing built assets:", missing, file=sys.stderr)
+              sys.exit(1)
+          print(f"Verified {len(assets)} theme assets + search_index.json in site/")
+          PY
       - name: Upload Pages artifact
         if: >-
           (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
