@@ -146,6 +146,9 @@ class CUDAEnsembleTrainer {
     CUDAVector<double> best_oof_scores;
     bool best_oof_snapshotted = false;
 
+    // Saved per-member fixed-point quantization error-feedback residuals across lockstep waves.
+    std::vector<int8_t> saved_ef_residuals;
+
     // Dynamic per-iteration bagging buffers (when config.bagging_fraction < 1.0 && bagging_freq > 0).
     CUDAVector<uint8_t> d_eff_row_mult;
     CUDAVector<data_size_t> dyn_bag_indices;

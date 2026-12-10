@@ -1120,3 +1120,69 @@ def test_ensemble_fold_validation_rejects_unsupported_or_multiple_metrics():
     )
     with pytest.raises(ValueError, match="at most one metric"):
         ens_multi.fit(X, y, fold_ids=fids)
+
+
+@cuda_only
+def test_ensemble_fit_applies_params_before_constructing_dataset():
+    """Ensemble.fit(Dataset(X, y)) applies self.params (e.g. max_bin) before constructing the Dataset."""
+    X, y = _make_regression_data(n=512, f=8, seed=201)
+    params = {
+        "objective": "regression",
+        "device_type": "cuda",
+        "quant_mode": "fixedpoint",
+        "max_bin": 15,
+        "max_depth": 4,
+        "num_leaves": 15,
+        "learning_rate": 0.1,
+        "verbose": -1,
+    }
+    ds = flc.Dataset(X, label=y)
+    ens_arr = flc.Ensemble(params=params, members=flc.Bags(k=2, base_seed=9), num_boost_round=8).fit(X, y)
+    ens_ds = flc.Ensemble(params=params, members=flc.Bags(k=2, base_seed=9), num_boost_round=8).fit(ds)
+    assert ds.feature_num_bin(0) <= 15
+    for b_arr, b_ds in zip(ens_arr.boosters_, ens_ds.boosters_, strict=True):
+        assert _tree_md5(b_arr) == _tree_md5(b_ds)
+    np.testing.assert_allclose(ens_arr.predict(X[:64]), ens_ds.predict(X[:64]), rtol=1e-12, atol=1e-12)
+
+
+@cuda_only
+def test_cv_multi_wave_lockstep_fixedpoint_matches_standalone():
+    """Multi-wave lockstep CV (K=18 > 16 slots) with mean ES + fixedpoint preserves per-fold error-feedback state."""
+    rng = np.random.default_rng(209)
+    X = rng.standard_normal((1800, 12)).astype(np.float32)
+    w = rng.standard_normal(12).astype(np.float32)
+    y = (X @ w + 0.5 * rng.standard_normal(1800)).astype(np.float32)
+    ds = flc.Dataset(X, label=y, params={"device_type": "cuda"}).construct()
+    params = {
+        "objective": "regression",
+        "metric": "l2",
+        "device_type": "cuda",
+        "quant_mode": "fixedpoint",
+        "max_depth": 4,
+        "num_leaves": 15,
+        "learning_rate": 0.15,
+        "verbose": -1,
+    }
+    res = flc.cv(
+        params,
+        ds,
+        num_boost_round=12,
+        nfold=18,
+        stratified=False,
+        shuffle=False,
+        callbacks=[flc.early_stopping(stopping_rounds=100, verbose=False)],
+        early_stopping_mode="mean",
+        return_cvbooster=True,
+        batched=True,
+    )
+    boosters = res["cvbooster"].boosters
+    assert len(boosters) == 18
+
+    # Check folds from both wave 1 (fold 0, evicted/restored each iter) and wave 2 (fold 17)
+    splits = np.array_split(np.arange(1800), 18)
+    for fold_idx in (0, 1, 16, 17):
+        mask = np.ones(1800, dtype=np.uint8)
+        mask[splits[fold_idx]] = 0
+        ref = flc.train(params, ds, num_boost_round=12, row_mult=mask)
+        assert _tree_md5(boosters[fold_idx]) == _tree_md5(ref), f"fixedpoint EF mismatch on fold {fold_idx}"
+        np.testing.assert_allclose(boosters[fold_idx].predict(X[:64]), ref.predict(X[:64]), rtol=1e-12, atol=1e-12)

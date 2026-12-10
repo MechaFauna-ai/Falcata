@@ -786,6 +786,42 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
     std::vector<CUDASingleGPUTreeLearner::AsyncTrainState> states(static_cast<size_t>(wave_len));
     std::vector<bool> active_step(static_cast<size_t>(wave_len), false);
 
+    // 0. Before switching any slot owner, save discretizer error-feedback residuals for any slot
+    // whose current owner is being evicted or moved to a different slot so lockstep multi-wave
+    // fixed-point training preserves exact per-member residuals independent of slot count / VRAM.
+    const int num_slots = static_cast<int>(slots_.size());
+    std::vector<int> incoming_slot_for_member(members_.size(), -1);
+    std::vector<int> incoming_member_for_slot(static_cast<size_t>(num_slots), -1);
+    for (int i = 0; i < wave_len; ++i) {
+      if (skip_train[static_cast<size_t>(i)]) {
+        continue;
+      }
+      incoming_slot_for_member[static_cast<size_t>(active_members[i])] = slot_map[i];
+      incoming_member_for_slot[static_cast<size_t>(slot_map[i])] = active_members[i];
+    }
+    for (int s = 0; s < num_slots; ++s) {
+      const int prev_k = slot_config_owner_[s];
+      if (!slot_trained_[s] || prev_k < 0 || prev_k >= static_cast<int>(members_.size())) {
+        continue;
+      }
+      const int next_on_s = incoming_member_for_slot[static_cast<size_t>(s)];
+      const int target_slot_for_prev = incoming_slot_for_member[static_cast<size_t>(prev_k)];
+      const bool evicted = (next_on_s >= 0 && next_on_s != prev_k);
+      const bool moved = (target_slot_for_prev >= 0 && target_slot_for_prev != s);
+      if (!evicted && !moved) {
+        continue;
+      }
+      cudaStream_t prev_stream = slots_[s]->multiclass_exec_stream();
+      SynchronizeCUDAStream(prev_stream, __FILE__, __LINE__);
+      MemberState& prev_m = *members_[prev_k];
+      if (prev_m.need_train && !prev_m.finished && prev_m.trained_iters < prev_m.max_iters) {
+        slots_[s]->SaveDiscretizerErrorFeedback(&prev_m.saved_ef_residuals, prev_stream);
+      } else {
+        prev_m.saved_ef_residuals.clear();
+      }
+      slot_config_owner_[s] = -1;
+    }
+
     // 1. Launch bagging + gradient computation + StartTrainAsync on each slot's stream.
     for (int i = 0; i < wave_len; ++i) {
       const int k = active_members[i];
@@ -800,8 +836,8 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
       if (slot_config_owner_[w] != k) {
         if (slot_trained_[w]) {
           SynchronizeCUDAStream(exec_stream, __FILE__, __LINE__);
-          slot->ResetDiscretizerErrorFeedback(exec_stream);
         }
+        slot->RestoreDiscretizerErrorFeedback(m.saved_ef_residuals, exec_stream);
         slot->ResetConfig(&m.config);
         slot_config_owner_[w] = k;
       }

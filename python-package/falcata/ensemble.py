@@ -601,7 +601,7 @@ class Ensemble:
                     effective_base_mult = (
                         keep_mult if effective_base_mult is None else compose_row_mult(effective_base_mult, keep_mult)
                     )
-            train_set = X.construct()
+            train_set = X._update_params(self.params).construct()
         else:
             if y is None:
                 raise ValueError("y must be provided when X is not a Dataset")
