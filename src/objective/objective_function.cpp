@@ -103,7 +103,7 @@ bool ObjectiveFunction::BoostsOnDevice(const Config& config) {
       !HasCUDAObjective(config.objective)) {
     return false;
   }
-  return config.boosting == std::string("gbdt") || RFBoostsOnDevice(config);
+  return config.boosting == std::string("gbdt") || config.boosting == std::string("dart") || RFBoostsOnDevice(config);
   #else
   (void)config;
   return false;

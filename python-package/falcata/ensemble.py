@@ -67,7 +67,6 @@ def _immutable_params() -> frozenset[str]:
     return frozenset(
         set().union(
             _ConfigAliases.get("objective"),
-            _ConfigAliases.get("boosting"),
             _ConfigAliases.get("use_quantized_grad"),
             _ConfigAliases.get("quant_mode"),
             _ConfigAliases.get("num_grad_quant_bins"),
