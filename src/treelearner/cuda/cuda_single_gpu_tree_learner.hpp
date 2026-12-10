@@ -228,6 +228,7 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
   struct TreeCounters {
     uint64_t bynode = 0;
     int discretizer = 0;
+    uint32_t extra_trees = 0;
   };
   TreeCounters tree_counters() const;
   void SetTreeCounters(const TreeCounters& counters);

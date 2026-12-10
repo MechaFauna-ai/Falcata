@@ -170,9 +170,11 @@ void CUDAMulticlassTrainer::TrainRound(const score_t* gradients, const score_t* 
   const bool need_bytree = sampler->need_reset_bytree();
   std::vector<CUDASingleGPUTreeLearner::TreeCounters> class_counters(num_active);
   std::vector<std::vector<int>> class_samples(need_bytree ? num_active : 0);
+  const uint32_t extra_step = config_->extra_trees ? 1u : 0u;
   for (int idx = 0; idx < num_active; ++idx) {
     class_counters[idx].bynode = base.bynode + static_cast<uint64_t>(idx);
     class_counters[idx].discretizer = base.discretizer + idx;
+    class_counters[idx].extra_trees = base.extra_trees + extra_step * static_cast<uint32_t>(idx);
     if (need_bytree) {
       if (idx == 0 && main->ConsumePredrawnTreeSample(&class_samples[idx])) {
         // Consumed the column sample already drawn by a prior serial tree's compact_prefill.
@@ -330,6 +332,7 @@ void CUDAMulticlassTrainer::TrainRound(const score_t* gradients, const score_t* 
   CUDASingleGPUTreeLearner::TreeCounters next;
   next.bynode = base.bynode + static_cast<uint64_t>(num_active);
   next.discretizer = base.discretizer + num_active;
+  next.extra_trees = base.extra_trees + extra_step * static_cast<uint32_t>(num_active);
   main->SetTreeCounters(next);
 
   // Order stream 0 (next round's GetGradients / validation scoring / metric eval) behind every slot's score update.

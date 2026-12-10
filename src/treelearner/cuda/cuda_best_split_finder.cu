@@ -888,7 +888,8 @@ void CUDABestSplitFinder::FillDeviceTreeGraphParams(CUDADeviceTreeGraphParams* p
   }
   const double cap = static_cast<double>(split_block_cap) * FalcataPlan::Get().find_split_waves;
   params->warp_split_max_blocks = (FalcataPlan::Get().find_split_small && cap >= 4.0) ?
-    static_cast<uint64_t>(std::floor(cap / 4.0)) : 0u;
+    static_cast<uint32_t>(std::floor(cap / 4.0)) : 0u;
+  params->extra_tree_counter = active_extra_tree_counter_;
   params->hessian_ridge_quanta = hessian_ridge_quanta_;
 }
 
@@ -989,9 +990,15 @@ void CUDABestSplitFinder::LaunchFindBestSplitsDiscretizedForLevelKernel(
     const dim3 block_grid(indirect ? BucketBlockTasks(num_block_only_used_, warp_find_num_block_tasks_) :
                                      num_block_only_used_, num_pairs, 2);
     CHECK_GE(static_cast<int>(block_grid.x), num_block_only_used_);
-    LaunchFindBestSplitsDiscretizedForLevelKernelInner<false>(
-      block_grid, cuda_block_only_task_indices_.RawDataReadOnly(), nullptr, pair_descs, grad_scale, hess_scale,
-      /*block_only_list=*/true);
+    if (extra_trees_) {
+      LaunchFindBestSplitsDiscretizedForLevelKernelInner<true>(
+        block_grid, cuda_block_only_task_indices_.RawDataReadOnly(), nullptr, pair_descs, grad_scale, hess_scale,
+        /*block_only_list=*/true);
+    } else {
+      LaunchFindBestSplitsDiscretizedForLevelKernelInner<false>(
+        block_grid, cuda_block_only_task_indices_.RawDataReadOnly(), nullptr, pair_descs, grad_scale, hess_scale,
+        /*block_only_list=*/true);
+    }
     return;
   }
   const int grid_x = LevelNodeTaskLists() != nullptr ? LevelNodeGridX() :
@@ -1001,12 +1008,12 @@ void CUDABestSplitFinder::LaunchFindBestSplitsDiscretizedForLevelKernel(
   if (grid_dim.x == 0) {
     return;  // no leaf of the level has a task: the sync writes every leaf not-found
   }
-  // Default (fast) and regularized (L1 / path-smoothing) variants live in separate modules
+  // Default (fast) and regularized/extra_trees variants live in separate modules
   // (cuda_best_split_finder_level_fast.cu vs cuda_best_split_finder_level_reg.cu), so a run
-  // without L1/smoothing never loads the regularized module.
+  // without L1/smoothing/extra_trees never loads the regularized module.
   const int* task_indices = compact_tasks ? cuda_used_task_indices_.RawDataReadOnly() : nullptr;
   const int* node_tasks = LevelNodeTaskLists();
-  const bool use_reg = !(lambda_l1_ <= 0.0f) || use_smoothing_;
+  const bool use_reg = !(lambda_l1_ <= 0.0f) || use_smoothing_ || extra_trees_;
   if (!use_reg) {
     LaunchFindBestSplitsDiscretizedForLevelKernelInner<false>(
       grid_dim, task_indices, node_tasks, pair_descs, grad_scale, hess_scale, /*block_only_list=*/false);

@@ -208,6 +208,88 @@ __device__ uint32_t ReduceBestGain(GAIN_T gain, bool found, uint32_t thread_inde
   return thread_index;
 }
 
+// Stateless Philox-style 4x32-10 draw for extra_trees threshold selection across level-batched, warp, and per-pair kernels.
+// Keyed purely on (extra_seed, tree_id, node_leaf, pair_split_id, task_index):
+// - (node_leaf, pair_split_id) is globally unique for every leaf creation in a tree even though left children reuse
+//   their parent's leaf_index (pair_split_id = max(smaller_leaf_index, larger_leaf_index) is the split's fresh leaf ID).
+// - Thread-order independent, zero mutable shared RNG state, CUDA-graph capture safe, deterministic across streams.
+__device__ __forceinline__ uint32_t ExtraTreesPhiloxHash(
+    const uint32_t extra_seed,
+    const uint32_t tree_id,
+    const int node_leaf,
+    const int pair_split_id,
+    const uint32_t task_index) {
+  uint32_t c0 = static_cast<uint32_t>(node_leaf);
+  uint32_t c1 = task_index;
+  uint32_t c2 = tree_id;
+  uint32_t c3 = static_cast<uint32_t>(pair_split_id) ^ 0x9E3779B9u;
+  uint32_t k0 = extra_seed ^ 0xA511E9B3u;
+  uint32_t k1 = (extra_seed * 2654435761u) ^ 0x63D83595u;
+  constexpr uint32_t kM0 = 0xD2511F53u;
+  constexpr uint32_t kM1 = 0xCD9E8D57u;
+  constexpr uint32_t kW0 = 0x9E3779B9u;
+  constexpr uint32_t kW1 = 0xBB67AE85u;
+#pragma unroll
+  for (int r = 0; r < 10; ++r) {
+    const uint64_t p0 = static_cast<uint64_t>(kM0) * c0;
+    const uint64_t p1 = static_cast<uint64_t>(kM1) * c2;
+    const uint32_t hi0 = static_cast<uint32_t>(p0 >> 32);
+    const uint32_t lo0 = static_cast<uint32_t>(p0);
+    const uint32_t hi1 = static_cast<uint32_t>(p1 >> 32);
+    const uint32_t lo1 = static_cast<uint32_t>(p1);
+    c0 = hi1 ^ c1 ^ k0;
+    c1 = lo1;
+    c2 = hi0 ^ c3 ^ k1;
+    c3 = lo0;
+    k0 += kW0;
+    k1 += kW1;
+  }
+  return c0;
+}
+
+__device__ __forceinline__ int ExtraTreesDrawThreshold(
+    const uint32_t extra_seed,
+    const uint32_t tree_id,
+    const int node_leaf,
+    const int pair_split_id,
+    const uint32_t task_index,
+    const uint32_t num_bin) {
+  if (num_bin <= 2u) {
+    return 0;
+  }
+  const uint32_t span = num_bin - 2u;
+  // Match CUDARandom::NextInt(0, num_bin - 2) when seeded with ExtraTreesPhiloxHash so warp and block level finders
+  // draw the exact same threshold bit-for-bit (preserving warp_find_mixed_cat:on == warp_find_mixed_cat:off).
+  const uint32_t seed = ExtraTreesPhiloxHash(extra_seed, tree_id, node_leaf, pair_split_id, task_index);
+  const uint32_t draw = (214013u * seed + 2531011u) & 0x7FFFFFFFu;
+  return static_cast<int>(draw % span);
+}
+
+// Map an extra_trees drawn threshold into the warp finder's scan position `t` (0xfffffffeu = out-of-range/no-match;
+// caller uses 0xffffffffu = disabled / exhaustive search).
+__device__ __forceinline__ uint32_t ExtraTreesWarpTargetT(
+    const uint32_t extra_seed,
+    const uint32_t tree_id,
+    const int node_leaf,
+    const int pair_split_id,
+    const uint32_t task_index,
+    const SplitFindTask* task) {
+  constexpr uint32_t kNoMatch = 0xfffffffeu;
+  const int rt = ExtraTreesDrawThreshold(extra_seed, tree_id, node_leaf, pair_split_id, task_index, task->num_bin);
+  if (task->reverse) {
+    if (task->num_bin < 2u || static_cast<uint32_t>(rt) > task->num_bin - 2u) {
+      return kNoMatch;
+    }
+    return task->num_bin - 2u - static_cast<uint32_t>(rt);
+  }
+  const uint32_t shift = (task->na_as_missing && task->mfb_offset == 1) ? 1u : 0u;
+  const uint32_t eff_offset = (shift != 0u) ? 0u : static_cast<uint32_t>(task->mfb_offset);
+  if (static_cast<uint32_t>(rt) < eff_offset) {
+    return kNoMatch;
+  }
+  return static_cast<uint32_t>(rt) - eff_offset;
+}
+
 }  // namespace Falcata
 
 #endif  // USE_CUDA
