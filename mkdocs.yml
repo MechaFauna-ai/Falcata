@@ -11,32 +11,27 @@ docs_dir: docs
 site_dir: site
 
 # Exclude legacy Sphinx .rst sources, raw benchmark data, build scripts, and
-# internal scratch/audit artifacts so MkDocs builds only the site Markdown.
+# internal scratch/audit artifacts. Keep patterns anchored to repo paths so
+# MkDocs never strips Material theme assets (assets/**/*.css, *.js, search/*.json).
 exclude_docs: |
-  *.rst
-  *.json
-  *.jsonl
-  *.csv
-  *.txt
-  *.py
-  *.sh
-  *.yml
-  *.yaml
-  *.html
-  *.css
-  *.js
-  *.toml
-  Makefile
-  .gitignore
-  _static/**
-  _build/**
-  perf-plots/data/**
-  logo/README.md
-  2026-10-10_numerai-six-state-throughput.md
-  blog/**
-  design/**
-  performance.md
-  perf-dead-ends.md
+  /*.rst
+  /*.json
+  /*.txt
+  /*.py
+  /*.sh
+  /*.yml
+  /*.toml
+  /Makefile
+  /performance.md
+  /perf-dead-ends.md
+  /2026-10-10_numerai-six-state-throughput.md
+  /_static/**
+  /_build/**
+  /blog/**
+  /design/**
+  /perf-plots/**
+  /logo/README.md
+  /release-notes/*.csv
 
 theme:
   name: material
