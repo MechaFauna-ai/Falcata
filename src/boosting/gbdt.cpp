@@ -26,8 +26,11 @@
 #include <utility>
 #include <vector>
 
+#include <Falcata/utils/row_mult.hpp>
+
 #ifdef USE_CUDA
 #include <cuda_runtime.h>
+#include <Falcata/cuda/cuda_row_mult.hpp>
 #include <Falcata/cuda/cuda_tree.hpp>
 #include "../treelearner/cost_effective_gradient_boosting.hpp"
 #include "../treelearner/cuda/cuda_multiclass_trainer.hpp"
@@ -469,6 +472,9 @@ void GBDT::Boosting() {
   if (objective_function_ == nullptr) {
     Log::Fatal("No objective function provided");
   }
+  if (data_sample_strategy_ != nullptr && data_sample_strategy_->RowMultHasGt1()) {
+    objective_function_->InvalidateConstHessCache();
+  }
   // objective function will calculate gradients and hessians
   int64_t num_score = 0;
   if (config_->bagging_by_query) {
@@ -479,6 +485,64 @@ void GBDT::Boosting() {
     objective_function_->
       GetGradients(GetTrainingScore(&num_score), gradients_pointer_, hessians_pointer_);
   }
+}
+
+void GBDT::SetRowMult(const uint8_t* row_mult, data_size_t num_data) {
+  if (train_data_ == nullptr || data_sample_strategy_ == nullptr || tree_learner_ == nullptr) {
+    Log::Fatal("Cannot set row_mult on a Booster without training data");
+  }
+  if (config_ != nullptr && config_->num_gpu > 1) {
+    Log::Fatal("row_mult is not supported with multi-GPU training (num_gpu=%d > 1)", config_->num_gpu);
+  }
+  if (vector_leaf_mode_) {
+    Log::Fatal("row_mult is not supported with tree_mode=vector_leaf");
+  }
+  if (row_mult != nullptr && objective_function_ != nullptr && objective_function_->IsRenewTreeOutput()) {
+    bool has_gt1 = false;
+    InspectRowMultCPU(row_mult, num_data, nullptr, nullptr, &has_gt1);
+    if (has_gt1) {
+      Log::Fatal("row_mult entries > 1 are not supported for objective '%s' (leaf outputs are renewed "
+                 "from unweighted residuals); use {0, 1} masks or Dataset weights instead",
+                 objective_function_->GetName());
+    }
+  }
+  #ifdef USE_CUDA
+  multiclass_trainer_.reset();
+  #endif  // USE_CUDA
+  data_sample_strategy_->SetRowMult(row_mult, num_data);
+  if (objective_function_ != nullptr && objective_function_->SkipEmptyClass()) {
+    CHECK_EQ(num_tree_per_iteration_, num_class_);
+    const uint8_t* eff_mult = data_sample_strategy_->host_row_mult();
+    for (int i = 0; i < num_class_; ++i) {
+      class_need_train_[i] = objective_function_->ClassNeedTrainWithRowMult(i, eff_mult);
+    }
+  }
+  const bool new_const_hess = GetIsConstHessian(objective_function_);
+  if (new_const_hess != is_constant_hessian_) {
+    is_constant_hessian_ = new_const_hess;
+    tree_learner_->ResetIsConstantHessian(is_constant_hessian_);
+  }
+}
+
+void GBDT::ApplyRowMultToGradients(score_t* gradients, score_t* hessians) {
+  if (data_sample_strategy_ == nullptr || !data_sample_strategy_->HasRowMult()) {
+    return;
+  }
+  if (data_sample_strategy_->bag_data_cnt() <= 0) {
+    return;
+  }
+  const int num_planes = NumOutputPerIteration();
+  const data_size_t first_active = data_sample_strategy_->effective_first_active();
+  #ifdef USE_CUDA
+  if (boosting_on_gpu_) {
+    CUDAApplyRowMultToGradHess(data_sample_strategy_->effective_cuda_row_mult(), num_data_,
+                               first_active, num_planes, gradients, hessians,
+                               &cuda_row_mult_fill_scratch_);
+    return;
+  }
+  #endif  // USE_CUDA
+  ApplyRowMultToGradHessCPU(data_sample_strategy_->effective_host_row_mult(), num_data_,
+                            first_active, num_planes, gradients, hessians);
 }
 
 void GBDT::Train(int snapshot_freq, const std::string& model_output_path) {
@@ -502,7 +566,8 @@ void GBDT::Train(int snapshot_freq, const std::string& model_output_path) {
   }
 }
 
-double ObtainAutomaticInitialScore(const ObjectiveFunction* fobj, int class_id);
+double ObtainAutomaticInitialScore(const ObjectiveFunction* fobj, int class_id,
+                                   const uint8_t* row_mult = nullptr);
 
 void GBDT::RefitTree(const int* tree_leaf_prediction, const size_t nrow, const size_t ncol) {
 #ifdef USE_CUDA
@@ -625,10 +690,12 @@ void GBDT::RefitTree(const int* tree_leaf_prediction, const size_t nrow, const s
 * (i) and (ii) could be selected as say "auto_init_score" = 0 or 1 etc..
 *
 */
-double ObtainAutomaticInitialScore(const ObjectiveFunction* fobj, int class_id) {
+double ObtainAutomaticInitialScore(const ObjectiveFunction* fobj, int class_id,
+                                   const uint8_t* row_mult) {
   double init_score = 0.0;
   if (fobj != nullptr) {
-    init_score = fobj->BoostFromScore(class_id);
+    init_score = (row_mult != nullptr) ? fobj->BoostFromScoreWithRowMult(class_id, row_mult)
+                                       : fobj->BoostFromScore(class_id);
   }
   if (Network::num_machines() > 1) {
     init_score = Network::GlobalSyncUpByMean(init_score);
@@ -641,7 +708,8 @@ double GBDT::BoostFromAverage(int class_id, bool update_scorer) {
   // boosting from average label; or customized "average" if implemented for the current objective
   if (models_.empty() && !train_score_updater_->has_init_score() && objective_function_ != nullptr) {
     if (config_->boost_from_average || (train_data_ != nullptr && train_data_->num_features() == 0)) {
-      double init_score = ObtainAutomaticInitialScore(objective_function_, class_id);
+      const uint8_t* row_mult = (data_sample_strategy_ != nullptr) ? data_sample_strategy_->host_row_mult() : nullptr;
+      double init_score = ObtainAutomaticInitialScore(objective_function_, class_id, row_mult);
       if (std::fabs(init_score) > kEpsilon) {
         if (update_scorer) {
           train_score_updater_->AddScore(init_score, class_id);
@@ -724,6 +792,26 @@ bool GBDT::TrainOneIter(const score_t* gradients, const score_t* hessians) {
   const data_size_t bag_data_cnt = data_sample_strategy_->bag_data_cnt();
   const std::vector<data_size_t, Common::AlignmentAllocator<data_size_t, kAlignedSize>>& bag_data_indices = data_sample_strategy_->bag_data_indices();
 
+  if (data_sample_strategy_->HasRowMult()) {
+    if (custom_objective && !data_sample_strategy_->IsHessianChange()) {
+      const size_t total_size = static_cast<size_t>(num_data_) * static_cast<size_t>(num_tree_per_iteration_);
+      if (gradients_.size() < total_size) {
+        gradients_.resize(total_size);
+        hessians_.resize(total_size);
+      }
+      #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static)
+      for (int64_t i = 0; i < static_cast<int64_t>(total_size); ++i) {
+        gradients_[i] = gradients[i];
+        hessians_[i] = hessians[i];
+      }
+      gradients_pointer_ = gradients_.data();
+      hessians_pointer_ = hessians_.data();
+      gradients = gradients_pointer_;
+      hessians = hessians_pointer_;
+    }
+    ApplyRowMultToGradients(const_cast<score_t*>(gradients), const_cast<score_t*>(hessians));
+  }
+
   if (objective_function_ == nullptr && is_use_subset && bag_data_cnt < num_data_ && !boosting_on_gpu_ && !data_sample_strategy_->IsHessianChange()) {
     ResetGradientBuffers();
   }
@@ -743,7 +831,8 @@ bool GBDT::TrainOneIter(const score_t* gradients, const score_t* hessians) {
   for (int cur_tree_id = 0; cur_tree_id < num_tree_per_iteration_; ++cur_tree_id) {
     const size_t offset = static_cast<size_t>(cur_tree_id) * num_data_;
     std::unique_ptr<Tree> new_tree;
-    if (class_need_train_[cur_tree_id] && train_data_->num_features() > 0) {
+    if (class_need_train_[cur_tree_id] && train_data_->num_features() > 0 &&
+        (!data_sample_strategy_->HasRowMult() || bag_data_cnt > 0)) {
       auto grad = gradients + offset;
       auto hess = hessians + offset;
       // need to copy gradients for bagging subset.
@@ -759,7 +848,8 @@ bool GBDT::TrainOneIter(const score_t* gradients, const score_t* hessians) {
       #ifdef USE_CUDA
       if (objective_function_ != nullptr) {
         ObjectiveFunction::CUDAPrecomputedGradMinMax mm;
-        if (objective_function_->GetPrecomputedGradMinMax(cur_tree_id, &mm) &&
+        if (!data_sample_strategy_->HasRowMult() &&
+            objective_function_->GetPrecomputedGradMinMax(cur_tree_id, &mm) &&
             mm.for_gradients == grad && mm.for_hessians == hess && mm.num_data == num_data_) {
           tree_learner_->SetPrecomputedGradMinMax(
             mm.grad_min_blocks, mm.grad_max_blocks, mm.hess_min_blocks, mm.hess_max_blocks,
@@ -793,7 +883,8 @@ bool GBDT::TrainOneIter(const score_t* gradients, const score_t* hessians) {
       // only add default score one-time
       if (models_.size() < static_cast<size_t>(num_tree_per_iteration_)) {
         if (objective_function_ != nullptr && !config_->boost_from_average && !train_score_updater_->has_init_score()) {
-          init_scores[cur_tree_id] = ObtainAutomaticInitialScore(objective_function_, cur_tree_id);
+          const uint8_t* row_mult = (data_sample_strategy_ != nullptr) ? data_sample_strategy_->host_row_mult() : nullptr;
+          init_scores[cur_tree_id] = ObtainAutomaticInitialScore(objective_function_, cur_tree_id, row_mult);
           // updates scores
           train_score_updater_->AddScore(init_scores[cur_tree_id], cur_tree_id);
           for (auto& score_updater : valid_score_updater_) {
@@ -853,6 +944,7 @@ bool GBDT::MulticlassConcurrentUsable() const {
     return false;
   }
   if (data_sample_strategy_ == nullptr || data_sample_strategy_->is_use_subset() ||
+      data_sample_strategy_->HasRowMult() ||
       data_sample_strategy_->bag_data_cnt() != num_data_ || config_->bagging_by_query ||
       config_->bagging_freq != 0) {
     return false;
@@ -1389,6 +1481,12 @@ void GBDT::ResetTrainingData(const Dataset* train_data, const ObjectiveFunction*
     if (objective_function->IsRenewTreeOutput() && !config_->monotone_constraints.empty()) {
       Log::Fatal("Cannot use ``monotone_constraints`` in %s objective, please disable it.", objective_function->GetName());
     }
+    if (train_data == train_data_ && objective_function->IsRenewTreeOutput() &&
+        data_sample_strategy_ != nullptr && data_sample_strategy_->RowMultHasGt1()) {
+      Log::Fatal("Cannot switch to objective '%s' while row_mult has entries > 1 (leaf outputs are renewed "
+                 "from unweighted residuals); clear row_mult or use {0, 1} masks first",
+                 objective_function->GetName());
+    }
     if (!models_.empty() && objective_function_ != nullptr &&
         (objective_function_->DescribeOutputTransform().kind == ObjectiveFunction::OutputTransformKind::kNormalize) !=
             (objective_function->DescribeOutputTransform().kind == ObjectiveFunction::OutputTransformKind::kNormalize)) {
@@ -1399,6 +1497,18 @@ void GBDT::ResetTrainingData(const Dataset* train_data, const ObjectiveFunction*
   }
   objective_function_ = objective_function;
   data_sample_strategy_->UpdateObjectiveFunction(objective_function);
+  if (train_data != train_data_) {
+    data_sample_strategy_->ClearRowMult();
+  }
+  if (objective_function_ != nullptr && objective_function_->SkipEmptyClass()) {
+    CHECK_EQ(num_tree_per_iteration_, num_class_);
+    const uint8_t* eff_mult = data_sample_strategy_->host_row_mult();
+    for (int i = 0; i < num_class_; ++i) {
+      class_need_train_[i] = objective_function_->ClassNeedTrainWithRowMult(i, eff_mult);
+    }
+  } else {
+    class_need_train_.assign(static_cast<size_t>(num_tree_per_iteration_), true);
+  }
   is_constant_hessian_ = GetIsConstHessian(objective_function);
 
   // push training metrics

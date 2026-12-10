@@ -1019,6 +1019,19 @@ FALCATA_C_EXPORT int FLC_BoosterResetParameter(BoosterHandle handle,
                                                  const char* parameters);
 
 /*!
+ * \brief Set a unified 1-byte-per-row sample multiplicity vector ``row_mult[0..num_data-1]``
+ *        on a Booster (0 = excluded, 1 = active 1x, 2..255 = integer multiplicity).
+ *        Pass ``row_mult == NULL`` to clear.
+ * \param handle Handle of booster
+ * \param row_mult Array of ``num_data`` uint8 multiplicities, or NULL to clear
+ * \param num_data Number of rows (must match training dataset rows when ``row_mult != NULL``)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_BoosterSetRowMult(BoosterHandle handle,
+                                           const uint8_t* row_mult,
+                                           int32_t num_data);
+
+/*!
  * \brief Get number of classes.
  * \param handle Handle of booster
  * \param[out] out_len Number of classes
@@ -2806,6 +2819,69 @@ FALCATA_C_EXPORT int FLC_ObliqueTransform(const void* data,
                                           int out_dtype,
                                           void* out,
                                           int num_threads);
+
+/*!
+ * \brief Detect exact Tomek links (mutual opposite-class 1-NN pairs) on GPU or CPU.
+ *
+ * Writes a uint8_t ``row_mult`` keep vector ``out_keep_mult[0..num_rows-1]`` where
+ * 1 = keep row and 0 = removed Tomek link, ready to pass to ``FLC_BoosterSetRowMult``.
+ *
+ * \param X Row-major float32 feature matrix (``num_rows * num_features``)
+ * \param y Float32 binary labels (``num_rows``; values > 0.5 are positive)
+ * \param num_rows Number of rows
+ * \param num_features Number of features (> 0)
+ * \param standardize Non-zero to z-score each feature (ignoring non-finite entries)
+ * \param remove_mode 0 = remove majority endpoint only; 1 = remove both endpoints
+ * \param device_type 0 = auto (CUDA if available, else CPU), 1 = CPU, 2 = CUDA
+ * \param[out] out_keep_mult Output uint8_t buffer of length ``num_rows`` (1 = keep, 0 = remove)
+ * \param[out] out_num_links Optional output count of detected Tomek link pairs
+ * \param[out] out_elapsed_ms Optional output wall-clock time in milliseconds
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_FindTomekLinks(const float* X,
+                                        const float* y,
+                                        int32_t num_rows,
+                                        int32_t num_features,
+                                        int standardize,
+                                        int remove_mode,
+                                        int device_type,
+                                        uint8_t* out_keep_mult,
+                                        int32_t* out_num_links,
+                                        double* out_elapsed_ms);
+
+/*!
+ * \brief Generate a unified uint8_t ``row_mult[0..num_data-1]`` vector using Falcata's
+ *        stateless Philox4x32-10 generators (exact CPU/CUDA parity for all policies except
+ *        normal-approximation stochastic ROS with target multiplier > 21, which uses the same
+ *        Philox stream subject to single-precision transcendental rounding).
+ *
+ * \param policy 0 = all ones, 1 = subsample (param = fraction), 2 = bootstrap Poisson(1),
+ *               3 = fold mask (uses ``fold_ids`` & ``holdout_fold``),
+ *               4 = balanced RUS (uses ``labels`` & ``param`` = target min:maj ratio),
+ *               5 = balanced ROS (uses ``labels``, ``param`` = target min:maj ratio, ``stochastic``)
+ * \param num_data Number of rows
+ * \param labels Optional float32 binary labels (required for policies 4 and 5)
+ * \param fold_ids Optional uint8_t fold assignments (required for policy 3)
+ * \param holdout_fold Fold ID to exclude (for policy 3)
+ * \param param Policy parameter (fraction for policy 1, ratio for policies 4 and 5)
+ * \param stochastic Non-zero for stochastic Poisson ROS (policy 5), 0 for deterministic floor/ceil
+ * \param seed RNG seed
+ * \param stream_id Stream/member index for independent draws
+ * \param device_type 0 = auto (CPU), 1 = CPU, 2 = CUDA
+ * \param[out] out_row_mult Output uint8_t buffer of length ``num_data``
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_BuildRowMult(int32_t policy,
+                                      int32_t num_data,
+                                      const float* labels,
+                                      const uint8_t* fold_ids,
+                                      uint8_t holdout_fold,
+                                      double param,
+                                      int stochastic,
+                                      uint32_t seed,
+                                      uint32_t stream_id,
+                                      int device_type,
+                                      uint8_t* out_row_mult);
 
 #if !defined(__cplusplus) && (!defined(__STDC__) || (__STDC_VERSION__ < 199901L))
 /*! \brief Inline specifier no-op in C using standards before C99. */

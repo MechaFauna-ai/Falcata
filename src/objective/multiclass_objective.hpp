@@ -214,6 +214,33 @@ class MulticlassSoftmax: public ObjectiveFunction {
     return std::log(std::max<double>(kEpsilon, class_init_probs_[class_id]));
   }
 
+  double BoostFromScoreWithRowMult(int class_id, const uint8_t* row_mult) const override {
+    if (row_mult == nullptr) {
+      return BoostFromScore(class_id);
+    }
+    double class_w = 0.0;
+    double sum_w = 0.0;
+    for (data_size_t i = 0; i < num_data_; ++i) {
+      const uint8_t m = row_mult[i];
+      if (m == 0u) continue;
+      const double w = (weights_ != nullptr) ? (static_cast<double>(weights_[i]) * static_cast<double>(m))
+                                             : static_cast<double>(m);
+      if (label_int_[i] == class_id) {
+        class_w += w;
+      }
+      sum_w += w;
+    }
+    if (Network::num_machines() > 1) {
+      class_w = Network::GlobalSyncUpBySum(class_w);
+      sum_w = Network::GlobalSyncUpBySum(sum_w);
+    }
+    const double prob = (sum_w > 0.0) ? (class_w / sum_w) : 0.0;
+    if (class_share_) {
+      return std::isfinite(prob) ? prob : 0.0;
+    }
+    return std::log(std::max<double>(kEpsilon, prob));
+  }
+
   bool ClassNeedTrain(int class_id) const override {
     if (std::fabs(class_init_probs_[class_id]) <= kEpsilon
         || std::fabs(class_init_probs_[class_id]) >= 1.0 - kEpsilon) {
@@ -221,6 +248,33 @@ class MulticlassSoftmax: public ObjectiveFunction {
     } else {
       return true;
     }
+  }
+
+  bool ClassNeedTrainWithRowMult(int class_id, const uint8_t* row_mult) const override {
+    if (row_mult == nullptr) {
+      return ClassNeedTrain(class_id);
+    }
+    double class_w = 0.0;
+    double sum_w = 0.0;
+    for (data_size_t i = 0; i < num_data_; ++i) {
+      const uint8_t m = row_mult[i];
+      if (m == 0u) continue;
+      const double w = (weights_ != nullptr) ? (static_cast<double>(weights_[i]) * static_cast<double>(m))
+                                             : static_cast<double>(m);
+      if (label_int_[i] == class_id) {
+        class_w += w;
+      }
+      sum_w += w;
+    }
+    if (Network::num_machines() > 1) {
+      class_w = Network::GlobalSyncUpBySum(class_w);
+      sum_w = Network::GlobalSyncUpBySum(sum_w);
+    }
+    if (sum_w <= 0.0) {
+      return false;
+    }
+    const double prob = class_w / sum_w;
+    return !(std::fabs(prob) <= kEpsilon || std::fabs(prob) >= 1.0 - kEpsilon);
   }
 
  protected:
@@ -492,8 +546,16 @@ class MulticlassOVA: public ObjectiveFunction {
     return binary_loss_[class_id]->BoostFromScore(0);
   }
 
+  double BoostFromScoreWithRowMult(int class_id, const uint8_t* row_mult) const override {
+    return binary_loss_[class_id]->BoostFromScoreWithRowMult(0, row_mult);
+  }
+
   bool ClassNeedTrain(int class_id) const override {
     return binary_loss_[class_id]->ClassNeedTrain(0);
+  }
+
+  bool ClassNeedTrainWithRowMult(int class_id, const uint8_t* row_mult) const override {
+    return binary_loss_[class_id]->ClassNeedTrainWithRowMult(0, row_mult);
   }
 
  protected:

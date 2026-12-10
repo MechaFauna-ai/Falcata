@@ -36,6 +36,11 @@ class SampleStrategy {
       cuda_bag_pinned_cnt_ = nullptr;
       cuda_bag_mapped_cnt_device_ = nullptr;
     }
+    if (cuda_row_mult_pinned_meta_ != nullptr) {
+      (void)cudaFreeHost(cuda_row_mult_pinned_meta_);
+      cuda_row_mult_pinned_meta_ = nullptr;
+      cuda_row_mult_mapped_meta_device_ = nullptr;
+    }
     #endif  // USE_CUDA
   }
 
@@ -71,6 +76,55 @@ class SampleStrategy {
   virtual data_size_t num_sampled_queries() const { return 0; }
 
   virtual const data_size_t* sampled_query_indices() const { return nullptr; }
+
+  /*!
+  * \brief Set a unified 1-byte-per-row sample multiplicity vector row_mult[0..num_data-1].
+  *        Pass nullptr to clear.
+  */
+  virtual void SetRowMult(const uint8_t* /*row_mult*/, data_size_t /*num_data*/) {
+    Log::Fatal("row_mult is only supported with data_sample_strategy=bagging");
+  }
+
+  virtual void ClearRowMult() {}
+
+  bool HasRowMult() const { return row_mult_active_; }
+
+  bool RowMultHasGt1() const { return row_mult_has_gt1_; }
+
+  data_size_t effective_first_active() const { return effective_first_active_; }
+
+  const uint8_t* host_row_mult() const {
+    return row_mult_active_ ? host_row_mult_.data() : nullptr;
+  }
+
+  const uint8_t* effective_host_row_mult() const {
+    if (!row_mult_active_) {
+      return nullptr;
+    }
+    if (!row_mult_using_effective_buf_) {
+      return host_row_mult_.data();
+    }
+    #ifdef USE_CUDA
+    if (cuda_effective_row_mult_dirty_host_) {
+      host_effective_row_mult_.resize(static_cast<size_t>(num_data_));
+      CopyFromCUDADeviceToHost<uint8_t>(host_effective_row_mult_.data(),
+                                        cuda_effective_row_mult_.RawDataReadOnly(),
+                                        static_cast<size_t>(num_data_), __FILE__, __LINE__);
+      cuda_effective_row_mult_dirty_host_ = false;
+    }
+    #endif  // USE_CUDA
+    return host_effective_row_mult_.data();
+  }
+
+  #ifdef USE_CUDA
+  const uint8_t* effective_cuda_row_mult() const {
+    if (!row_mult_active_) {
+      return nullptr;
+    }
+    return row_mult_using_effective_buf_ ? cuda_effective_row_mult_.RawDataReadOnly()
+                                         : cuda_row_mult_.RawDataReadOnly();
+  }
+  #endif  // USE_CUDA
 
  protected:
   /*!
@@ -112,6 +166,13 @@ class SampleStrategy {
   ParallelPartitionRunner<data_size_t, false> bagging_runner_;
   /*! \brief whether need to resize the gradient vectors */
   bool need_resize_gradients_;
+  /*! \brief unified uint8_t row_mult state */
+  bool row_mult_active_ = false;
+  bool row_mult_has_gt1_ = false;
+  bool row_mult_using_effective_buf_ = false;
+  data_size_t effective_first_active_ = 0;
+  std::vector<uint8_t> host_row_mult_;
+  mutable std::vector<uint8_t> host_effective_row_mult_;
 
   #ifdef USE_CUDA
   /*! \brief Buffer for bag_data_indices_ on GPU, used only with cuda */
@@ -122,6 +183,13 @@ class SampleStrategy {
   /*! \brief reusable pinned (and mapped when supported) host scalar for the 4-byte in-bag count readback */
   data_size_t* cuda_bag_pinned_cnt_ = nullptr;
   data_size_t* cuda_bag_mapped_cnt_device_ = nullptr;
+  /*! \brief device buffers for unified uint8_t row_mult */
+  CUDAVector<uint8_t> cuda_row_mult_;
+  CUDAVector<uint8_t> cuda_effective_row_mult_;
+  mutable bool cuda_effective_row_mult_dirty_host_ = false;
+  /*! \brief reusable pinned 2-entry metadata buffer ([0]=active_cnt, [1]=first_active) */
+  data_size_t* cuda_row_mult_pinned_meta_ = nullptr;
+  data_size_t* cuda_row_mult_mapped_meta_device_ = nullptr;
   #endif  // USE_CUDA
 };
 

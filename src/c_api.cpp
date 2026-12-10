@@ -33,6 +33,12 @@
 #include <utility>
 #include <vector>
 
+#include <Falcata/utils/row_mult.hpp>
+#include <Falcata/utils/tomek_links.hpp>
+#ifdef USE_CUDA
+#include <Falcata/cuda/cuda_row_mult.hpp>
+#endif  // USE_CUDA
+
 #include "c_api_booster_internal.hpp"
 #include "c_api_internal.hpp"
 
@@ -1415,6 +1421,18 @@ int FLC_BoosterResetParameter(BoosterHandle handle, const char* parameters) {
   API_END();
 }
 
+void Booster::SetRowMult(const uint8_t* row_mult, int32_t num_data) {
+  UNIQUE_LOCK(mutex_)
+  boosting_->SetRowMult(row_mult, static_cast<data_size_t>(num_data));
+}
+
+int FLC_BoosterSetRowMult(BoosterHandle handle, const uint8_t* row_mult, int32_t num_data) {
+  API_BEGIN();
+  Booster* ref_booster = reinterpret_cast<Booster*>(handle);
+  ref_booster->SetRowMult(row_mult, num_data);
+  API_END();
+}
+
 int FLC_BoosterGetNumClasses(BoosterHandle handle, int* out_len) {
   API_BEGIN();
   Booster* ref_booster = reinterpret_cast<Booster*>(handle);
@@ -2307,5 +2325,156 @@ int FLC_SetMaxThreads(int num_threads) {
 int FLC_GetMaxThreads(int* out) {
   API_BEGIN();
   *out = FLC_MAX_NUM_THREADS;
+  API_END();
+}
+
+int FLC_FindTomekLinks(const float* X,
+                       const float* y,
+                       int32_t num_rows,
+                       int32_t num_features,
+                       int standardize,
+                       int remove_mode,
+                       int device_type,
+                       uint8_t* out_keep_mult,
+                       int32_t* out_num_links,
+                       double* out_elapsed_ms) {
+  API_BEGIN();
+  Falcata::FindTomekLinks(X, y, num_rows, num_features, standardize, remove_mode, device_type,
+                          out_keep_mult, out_num_links, out_elapsed_ms);
+  API_END();
+}
+
+int FLC_BuildRowMult(int32_t policy,
+                     int32_t num_data,
+                     const float* labels,
+                     const uint8_t* fold_ids,
+                     uint8_t holdout_fold,
+                     double param,
+                     int stochastic,
+                     uint32_t seed,
+                     uint32_t stream_id,
+                     int device_type,
+                     uint8_t* out_row_mult) {
+  API_BEGIN();
+  if (num_data < 0) {
+    Log::Fatal("FLC_BuildRowMult requires num_data >= 0, got %d", num_data);
+  }
+  if (device_type != 0 && device_type != 1 && device_type != 2) {
+    Log::Fatal("FLC_BuildRowMult invalid device_type %d (expected 0=auto, 1=cpu, 2=cuda)", device_type);
+  }
+  if (num_data == 0) {
+    return 0;
+  }
+  CHECK_NOTNULL(out_row_mult);
+  const auto p = static_cast<Falcata::RowMultPolicy>(policy);
+  const bool use_cuda = (device_type == 2);
+  if (use_cuda) {
+#ifdef USE_CUDA
+    Falcata::CUDAVector<uint8_t> d_out;
+    d_out.Resize(static_cast<size_t>(num_data));
+    switch (p) {
+      case Falcata::RowMultPolicy::kAll:
+        Falcata::CUDAGenerateRowMultAll(d_out.RawData(), num_data);
+        break;
+      case Falcata::RowMultPolicy::kSubsample:
+        if (!(param > 0.0 && param <= 1.0)) {
+          Log::Fatal("Subsample fraction must be in (0, 1], got %g", param);
+        }
+        Falcata::CUDAGenerateRowMultSubsample(d_out.RawData(), num_data, static_cast<float>(param),
+                                              seed, stream_id);
+        break;
+      case Falcata::RowMultPolicy::kBootstrap:
+        Falcata::CUDAGenerateRowMultBootstrap(d_out.RawData(), num_data, seed, stream_id);
+        break;
+      case Falcata::RowMultPolicy::kFoldMask: {
+        CHECK_NOTNULL(fold_ids);
+        Falcata::CUDAVector<uint8_t> d_folds;
+        d_folds.Resize(static_cast<size_t>(num_data));
+        Falcata::CopyFromHostToCUDADevice<uint8_t>(d_folds.RawData(), fold_ids,
+                                                   static_cast<size_t>(num_data), __FILE__, __LINE__);
+        Falcata::CUDAGenerateRowMultFoldMask(d_out.RawData(), d_folds.RawDataReadOnly(), num_data, holdout_fold);
+        break;
+      }
+      case Falcata::RowMultPolicy::kBalancedRUS:
+      case Falcata::RowMultPolicy::kBalancedROS: {
+        CHECK_NOTNULL(labels);
+        if (!(param > 0.0)) {
+          Log::Fatal("BalancedRUS/ROS ratio must be > 0, got %g", param);
+        }
+        Falcata::data_size_t n_pos = 0;
+        Falcata::data_size_t n_neg = 0;
+        for (int32_t i = 0; i < num_data; ++i) {
+          if (labels[i] > 0.5f) {
+            ++n_pos;
+          } else {
+            ++n_neg;
+          }
+        }
+        if (n_pos == 0 || n_neg == 0) {
+          Falcata::CUDAGenerateRowMultAll(d_out.RawData(), num_data);
+        } else {
+          const bool pos_is_minority = (n_pos <= n_neg);
+          const double n_min = static_cast<double>(pos_is_minority ? n_pos : n_neg);
+          const double n_maj = static_cast<double>(pos_is_minority ? n_neg : n_pos);
+          Falcata::CUDAVector<Falcata::label_t> d_labels;
+          d_labels.Resize(static_cast<size_t>(num_data));
+          Falcata::CopyFromHostToCUDADevice<Falcata::label_t>(d_labels.RawData(), labels,
+                                                              static_cast<size_t>(num_data), __FILE__, __LINE__);
+          if (p == Falcata::RowMultPolicy::kBalancedRUS) {
+            const float p_maj = static_cast<float>(std::min(1.0, (n_min / param) / n_maj));
+            Falcata::CUDAGenerateRowMultBalancedRUS(d_out.RawData(), d_labels.RawDataReadOnly(), num_data,
+                                                    pos_is_minority, p_maj, seed, stream_id);
+          } else {
+            const double target_mult = std::min(255.0, std::max(1.0, (n_maj * param) / n_min));
+            Falcata::CUDAGenerateRowMultBalancedROS(d_out.RawData(), d_labels.RawDataReadOnly(), num_data,
+                                                    pos_is_minority, target_mult, stochastic != 0, seed, stream_id);
+          }
+        }
+        break;
+      }
+      default:
+        Log::Fatal("Unknown RowMultPolicy %d", policy);
+    }
+    Falcata::CopyFromCUDADeviceToHost<uint8_t>(out_row_mult, d_out.RawDataReadOnly(),
+                                               static_cast<size_t>(num_data), __FILE__, __LINE__);
+    return 0;
+#else
+    Log::Fatal("FLC_BuildRowMult requested device='cuda', but Falcata was built without CUDA support.");
+#endif  // USE_CUDA
+  }
+  switch (p) {
+    case Falcata::RowMultPolicy::kAll:
+      Falcata::FillRowMultAllCPU(out_row_mult, num_data);
+      break;
+    case Falcata::RowMultPolicy::kSubsample:
+      if (!(param > 0.0 && param <= 1.0)) {
+        Log::Fatal("Subsample fraction must be in (0, 1], got %g", param);
+      }
+      Falcata::FillRowMultSubsampleCPU(out_row_mult, num_data, static_cast<float>(param), seed, stream_id);
+      break;
+    case Falcata::RowMultPolicy::kBootstrap:
+      Falcata::FillRowMultBootstrapCPU(out_row_mult, num_data, seed, stream_id);
+      break;
+    case Falcata::RowMultPolicy::kFoldMask:
+      CHECK_NOTNULL(fold_ids);
+      Falcata::FillRowMultFoldMaskCPU(out_row_mult, fold_ids, num_data, holdout_fold);
+      break;
+    case Falcata::RowMultPolicy::kBalancedRUS:
+      CHECK_NOTNULL(labels);
+      if (!(param > 0.0)) {
+        Log::Fatal("BalancedRUS ratio must be > 0, got %g", param);
+      }
+      Falcata::FillRowMultBalancedRUSCPU(out_row_mult, labels, num_data, param, seed, stream_id);
+      break;
+    case Falcata::RowMultPolicy::kBalancedROS:
+      CHECK_NOTNULL(labels);
+      if (!(param > 0.0)) {
+        Log::Fatal("BalancedROS ratio must be > 0, got %g", param);
+      }
+      Falcata::FillRowMultBalancedROSCPU(out_row_mult, labels, num_data, param, stochastic != 0, seed, stream_id);
+      break;
+    default:
+      Log::Fatal("Unknown RowMultPolicy %d", policy);
+  }
   API_END();
 }

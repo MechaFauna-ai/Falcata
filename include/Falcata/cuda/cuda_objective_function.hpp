@@ -63,6 +63,25 @@ class CUDAObjectiveInterface: public HOST_OBJECTIVE, public NCCLInfo {
     return LaunchCalcInitScoreKernel(class_id);
   }
 
+  double BoostFromScoreWithRowMult(int class_id, const uint8_t* row_mult) const override {
+    if (row_mult == nullptr) {
+      return BoostFromScore(class_id);
+    }
+    return HOST_OBJECTIVE::BoostFromScoreWithRowMult(class_id, row_mult);
+  }
+
+  bool ClassNeedTrainWithRowMult(int class_id, const uint8_t* row_mult) const override {
+    if (row_mult == nullptr) {
+      return HOST_OBJECTIVE::ClassNeedTrain(class_id);
+    }
+    return HOST_OBJECTIVE::ClassNeedTrainWithRowMult(class_id, row_mult);
+  }
+
+  void InvalidateConstHessCache() const override {
+    const_hess_filled_ptr_ = nullptr;
+    const_hess_filled_count_ = 0;
+  }
+
   bool IsCUDAObjective() const override { return true; }
 
   void GetGradients(const double* scores, score_t* gradients, score_t* hessians) const override {

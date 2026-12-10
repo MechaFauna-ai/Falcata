@@ -183,6 +183,34 @@ class CrossEntropy: public ObjectiveFunction {
     return initscore;
   }
 
+  double BoostFromScoreWithRowMult(int class_id, const uint8_t* row_mult) const override {
+    if (row_mult == nullptr) {
+      return BoostFromScore(class_id);
+    }
+    auto sums = Threading::ParallelSum2<data_size_t>(
+        num_data_, deterministic_, [this, row_mult](data_size_t i, double* sl, double* sw) {
+          const uint8_t m = row_mult[i];
+          if (m == 0u) return;
+          const double w = (weights_ != nullptr) ? (static_cast<double>(weights_[i]) * static_cast<double>(m))
+                                                 : static_cast<double>(m);
+          *sl += static_cast<double>(label_[i]) * w;
+          *sw += w;
+        });
+    double suml = sums.first;
+    double sumw = sums.second;
+    if (Network::num_machines() > 1) {
+      suml = Network::GlobalSyncUpBySum(suml);
+      sumw = Network::GlobalSyncUpBySum(sumw);
+    }
+    if (sumw <= 0.0) {
+      return 0.0;
+    }
+    double pavg = suml / sumw;
+    pavg = std::min(pavg, 1.0 - kEpsilon);
+    pavg = std::max<double>(pavg, kEpsilon);
+    return std::log(pavg / (1.0f - pavg));
+  }
+
  private:
   /*! \brief Number of data points */
   data_size_t num_data_;
@@ -327,6 +355,32 @@ class CrossEntropyLambda: public ObjectiveFunction {
     double initscore = std::log(std::expm1(havg));
     Log::Info("[%s:%s]: havg = %f -> initscore = %f",  GetName(), __func__, havg, initscore);
     return initscore;
+  }
+
+  double BoostFromScoreWithRowMult(int class_id, const uint8_t* row_mult) const override {
+    if (row_mult == nullptr) {
+      return BoostFromScore(class_id);
+    }
+    auto sums = Threading::ParallelSum2<data_size_t>(
+        num_data_, deterministic_, [this, row_mult](data_size_t i, double* sl, double* sw) {
+          const uint8_t m = row_mult[i];
+          if (m == 0u) return;
+          const double w = (weights_ != nullptr) ? (static_cast<double>(weights_[i]) * static_cast<double>(m))
+                                                 : static_cast<double>(m);
+          *sl += static_cast<double>(label_[i]) * w;
+          *sw += w;
+        });
+    double suml = sums.first;
+    double sumw = sums.second;
+    if (Network::num_machines() > 1) {
+      suml = Network::GlobalSyncUpBySum(suml);
+      sumw = Network::GlobalSyncUpBySum(sumw);
+    }
+    if (sumw <= 0.0) {
+      return 0.0;
+    }
+    const double havg = suml / sumw;
+    return std::log(std::expm1(havg));
   }
 
  private:

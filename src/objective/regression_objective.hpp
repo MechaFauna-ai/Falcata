@@ -204,6 +204,28 @@ class RegressionL2loss: public ObjectiveFunction {
     return suml / sumw;
   }
 
+  double BoostFromScoreWithRowMult(int class_id, const uint8_t* row_mult) const override {
+    if (row_mult == nullptr) {
+      return BoostFromScore(class_id);
+    }
+    auto sums = Threading::ParallelSum2<data_size_t>(
+        num_data_, deterministic_, [this, row_mult](data_size_t i, double* sl, double* sw) {
+          const uint8_t m = row_mult[i];
+          if (m == 0u) return;
+          const double w = (weights_ != nullptr) ? (static_cast<double>(weights_[i]) * static_cast<double>(m))
+                                                 : static_cast<double>(m);
+          *sl += static_cast<double>(label_[i]) * w;
+          *sw += w;
+        });
+    double suml = sums.first;
+    double sumw = sums.second;
+    if (Network::num_machines() > 1) {
+      suml = Network::GlobalSyncUpBySum(suml);
+      sumw = Network::GlobalSyncUpBySum(sumw);
+    }
+    return (sumw > 0.0) ? (suml / sumw) : 0.0;
+  }
+
  protected:
   bool sqrt_;
   /*! \brief Number of data */
@@ -260,6 +282,39 @@ class RegressionL1loss: public RegressionL2loss {
       #define data_reader(i) (label_[i])
       PercentileFun(label_t, data_reader, num_data_, alpha);
       #undef data_reader
+    }
+  }
+
+  double BoostFromScoreWithRowMult(int class_id, const uint8_t* row_mult) const override {
+    if (row_mult == nullptr) {
+      return BoostFromScore(class_id);
+    }
+    std::vector<data_size_t> active;
+    active.reserve(static_cast<size_t>(num_data_));
+    bool has_gt1 = false;
+    for (data_size_t i = 0; i < num_data_; ++i) {
+      if (row_mult[i] > 0u) {
+        active.push_back(i);
+        if (row_mult[i] > 1u) {
+          has_gt1 = true;
+        }
+      }
+    }
+    if (active.empty()) {
+      return 0.0;
+    }
+    const double alpha = 0.5;
+    const data_size_t n_active = static_cast<data_size_t>(active.size());
+    if (weights_ == nullptr && !has_gt1) {
+      #define data_reader(k) (label_[active[(k)]])
+      PercentileFun(label_t, data_reader, n_active, alpha);
+      #undef data_reader
+    } else {
+      #define data_reader(k) (label_[active[(k)]])
+      #define weight_reader(k) ((weights_ != nullptr ? static_cast<double>(weights_[active[(k)]]) : 1.0) * static_cast<double>(row_mult[active[(k)]]))
+      WeightedPercentileFun(label_t, data_reader, weight_reader, n_active, alpha);
+      #undef data_reader
+      #undef weight_reader
     }
   }
 
@@ -488,6 +543,13 @@ class RegressionPoissonLoss: public RegressionL2loss {
     return Common::SafeLog(RegressionL2loss::BoostFromScore(0));
   }
 
+  double BoostFromScoreWithRowMult(int class_id, const uint8_t* row_mult) const override {
+    if (row_mult == nullptr) {
+      return BoostFromScore(class_id);
+    }
+    return Common::SafeLog(RegressionL2loss::BoostFromScoreWithRowMult(0, row_mult));
+  }
+
   bool IsConstantHessian() const override {
     return false;
   }
@@ -554,6 +616,38 @@ class RegressionQuantileloss : public RegressionL2loss {
       #define data_reader(i) (label_[i])
       PercentileFun(label_t, data_reader, num_data_, alpha_);
       #undef data_reader
+    }
+  }
+
+  double BoostFromScoreWithRowMult(int class_id, const uint8_t* row_mult) const override {
+    if (row_mult == nullptr) {
+      return BoostFromScore(class_id);
+    }
+    std::vector<data_size_t> active;
+    active.reserve(static_cast<size_t>(num_data_));
+    bool has_gt1 = false;
+    for (data_size_t i = 0; i < num_data_; ++i) {
+      if (row_mult[i] > 0u) {
+        active.push_back(i);
+        if (row_mult[i] > 1u) {
+          has_gt1 = true;
+        }
+      }
+    }
+    if (active.empty()) {
+      return 0.0;
+    }
+    const data_size_t n_active = static_cast<data_size_t>(active.size());
+    if (weights_ == nullptr && !has_gt1) {
+      #define data_reader(k) (label_[active[(k)]])
+      PercentileFun(label_t, data_reader, n_active, alpha_);
+      #undef data_reader
+    } else {
+      #define data_reader(k) (label_[active[(k)]])
+      #define weight_reader(k) ((weights_ != nullptr ? static_cast<double>(weights_[active[(k)]]) : 1.0) * static_cast<double>(row_mult[active[(k)]]))
+      WeightedPercentileFun(label_t, data_reader, weight_reader, n_active, alpha_);
+      #undef data_reader
+      #undef weight_reader
     }
   }
 
@@ -656,6 +750,29 @@ class RegressionMAPELOSS : public RegressionL1loss {
     #define data_reader(i) (label_[i])
     #define weight_reader(i) (label_weight_[i])
     WeightedPercentileFun(label_t, data_reader, weight_reader, num_data_, alpha);
+    #undef data_reader
+    #undef weight_reader
+  }
+
+  double BoostFromScoreWithRowMult(int class_id, const uint8_t* row_mult) const override {
+    if (row_mult == nullptr) {
+      return BoostFromScore(class_id);
+    }
+    std::vector<data_size_t> active;
+    active.reserve(static_cast<size_t>(num_data_));
+    for (data_size_t i = 0; i < num_data_; ++i) {
+      if (row_mult[i] > 0u) {
+        active.push_back(i);
+      }
+    }
+    if (active.empty()) {
+      return 0.0;
+    }
+    const double alpha = 0.5;
+    const data_size_t n_active = static_cast<data_size_t>(active.size());
+    #define data_reader(k) (label_[active[(k)]])
+    #define weight_reader(k) (static_cast<double>(label_weight_[active[(k)]]) * static_cast<double>(row_mult[active[(k)]]))
+    WeightedPercentileFun(label_t, data_reader, weight_reader, n_active, alpha);
     #undef data_reader
     #undef weight_reader
   }

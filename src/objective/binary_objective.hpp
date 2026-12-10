@@ -313,8 +313,61 @@ class BinaryLogloss: public ObjectiveFunction {
     return initscore;
   }
 
+  double BoostFromScoreWithRowMult(int class_id, const uint8_t* row_mult) const override {
+    if (row_mult == nullptr) {
+      return BoostFromScore(class_id);
+    }
+    auto sums = Threading::ParallelSum2<data_size_t>(
+        num_data_, deterministic_, [this, row_mult](data_size_t i, double* sl, double* sw) {
+          const uint8_t m = row_mult[i];
+          if (m == 0u) return;
+          const double w = (weights_ != nullptr) ? (static_cast<double>(weights_[i]) * static_cast<double>(m))
+                                                 : static_cast<double>(m);
+          *sl += static_cast<double>(is_pos_(label_[i])) * w;
+          *sw += w;
+        });
+    double suml = sums.first;
+    double sumw = sums.second;
+    if (Network::num_machines() > 1) {
+      suml = Network::GlobalSyncUpBySum(suml);
+      sumw = Network::GlobalSyncUpBySum(sumw);
+    }
+    if (sumw <= 0.0) {
+      return 0.0;
+    }
+    double pavg = suml / sumw;
+    pavg = std::min(pavg, 1.0 - kEpsilon);
+    pavg = std::max<double>(pavg, kEpsilon);
+    double initscore = (focal_gamma_ > 0.0 || focal_alpha_ >= 0.0) ?
+        SolveFocalInitScore(pavg, 1.0 - pavg, label_weights_[1], label_weights_[0], sigmoid_, focal_gamma_) :
+        std::log(pavg / (1.0f - pavg)) / sigmoid_;
+    Log::Info("[%s:%s]: pavg=%f -> initscore=%f", GetName(), __func__, pavg, initscore);
+    return initscore;
+  }
+
   bool ClassNeedTrain(int /*class_id*/) const override {
     return need_train_;
+  }
+
+  bool ClassNeedTrainWithRowMult(int class_id, const uint8_t* row_mult) const override {
+    if (row_mult == nullptr) {
+      return ClassNeedTrain(class_id);
+    }
+    data_size_t cnt_positive = 0;
+    data_size_t cnt_negative = 0;
+    for (data_size_t i = 0; i < num_data_; ++i) {
+      if (row_mult[i] == 0u) continue;
+      if (is_pos_(label_[i])) {
+        ++cnt_positive;
+      } else {
+        ++cnt_negative;
+      }
+    }
+    if (Network::num_machines() > 1) {
+      cnt_positive = Network::GlobalSyncUpBySum(cnt_positive);
+      cnt_negative = Network::GlobalSyncUpBySum(cnt_negative);
+    }
+    return cnt_positive > 0 && cnt_negative > 0;
   }
 
   const char* GetName() const override {

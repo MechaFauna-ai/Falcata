@@ -15,6 +15,18 @@ from typing import List as _List
 from .basic import Booster, Dataset, Sequence, get_pickle_format, predict_many, register_logger, set_pickle_format
 from .callback import EarlyStopException, early_stopping, log_evaluation, record_evaluation, reset_parameter
 from .engine import CVBooster, cv, train
+from .imbalance import (
+    BalancedROS,
+    BalancedRUS,
+    Bootstrap,
+    FoldMask,
+    Subsample,
+    build_row_mult,
+    compose_row_mult,
+    find_tomek_links,
+    prior_odds_shift,
+    recalibrate_prior,
+)
 from .importers import from_catboost, from_xgboost
 from .oblique import ObliquePool
 
@@ -105,6 +117,16 @@ __all__ = [
     "register_logger",
     "train",
     "cv",
+    "Subsample",
+    "Bootstrap",
+    "FoldMask",
+    "BalancedRUS",
+    "BalancedROS",
+    "build_row_mult",
+    "compose_row_mult",
+    "find_tomek_links",
+    "prior_odds_shift",
+    "recalibrate_prior",
     "FalcataModel",
     "LGBMModel",
     "FalcataRegressor",

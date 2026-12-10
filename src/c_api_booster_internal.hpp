@@ -95,6 +95,8 @@ class Booster {
 
   void ResetConfig(const char* parameters);
 
+  void SetRowMult(const uint8_t* row_mult, int32_t num_data);
+
   void AddValidData(const Dataset* valid_data);
 
   bool TrainOneIter();
