@@ -43,6 +43,7 @@ OBJECTS = \
     io/multi_val_sparse_bin.o \
     io/parser.o \
     io/sparse_bin.o \
+    io/tomek_links.o \
     io/train_share_states.o \
     io/tree.o \
     metric/dcg_calculator.o \
