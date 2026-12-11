@@ -256,6 +256,36 @@ struct Config {
   // desc = ``vector_leaf`` with ``objective=multi_regression`` and ``num_class`` targets trains ONE shared-structure tree per iteration whose leaves hold a vector of outputs (CUDA only, L2 loss, up to 16 targets); with ``objective=regression`` it exposes the T=1 model and prediction plumbing
   std::string tree_mode = "scalar";
 
+  // type = enum
+  // options = axis_aligned, sparse_oblique
+  // desc = split axis strategy: ``axis_aligned`` (default single-feature splits) or ``sparse_oblique`` (native per-node sparse random linear projections following TF-DF/YDF ``SPARSE_OBLIQUE`` and Tomita et al., JMLR 2020)
+  std::string split_axis = "axis_aligned";
+
+  // check = >0.0
+  // desc = exponent controlling the number of candidate sparse oblique projections evaluated per node: ``ceil(P ** exponent)`` capped by ``sparse_oblique_max_num_projections``
+  double sparse_oblique_num_projections_exponent = 1.0;
+
+  // check = >=1
+  // desc = upper bound on the number of candidate sparse oblique projections evaluated per node
+  int sparse_oblique_max_num_projections = 256;
+
+  // check = >=1.0
+  // desc = average number of non-zero numerical features per sparse oblique projection (minimum 2 when at least 2 numerical features are available)
+  double sparse_oblique_projection_density_factor = 2.0;
+
+  // type = enum
+  // options = min_max, standard_deviation, none
+  // desc = per-feature normalization applied inside sparse oblique projections before combining features
+  std::string sparse_oblique_normalization = "min_max";
+
+  // type = enum
+  // options = continuous, binary
+  // desc = weight distribution for sparse oblique projections: ``continuous`` (uniform in [-1, 1]) or ``binary`` ({-1, +1})
+  std::string sparse_oblique_weights = "continuous";
+
+  // desc = random seed for per-node sparse oblique projection generation
+  int sparse_oblique_seed = 17;
+
   // alias = num_thread, nthread, nthreads, n_jobs
   // desc = used only in ``train``, ``prediction`` and ``refit`` tasks or in correspondent functions of language-specific packages
   // desc = number of threads for Falcata

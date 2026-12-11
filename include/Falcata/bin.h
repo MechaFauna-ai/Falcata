@@ -147,6 +147,28 @@ class BinMapper {
     }
   }
 
+  inline double min_val() const { return min_val_; }
+  inline double max_val() const { return max_val_; }
+
+  /*! \brief Finite midpoint representative value for numerical bin \p bin (NaN for the missing bin). */
+  inline double BinRepresentativeValue(uint32_t bin) const {
+    if (bin_type_ != BinType::NumericalBin || num_bin_ <= 0) {
+      return BinToValue(bin);
+    }
+    const int valid_nb = (missing_type_ == MissingType::NaN) ? (num_bin_ - 1) : num_bin_;
+    if (static_cast<int>(bin) >= valid_nb) {
+      return std::numeric_limits<double>::quiet_NaN();
+    }
+    if (valid_nb <= 1) {
+      return min_val_;
+    }
+    const double lo = (bin == 0) ? min_val_ : bin_upper_bound_[bin - 1];
+    const double raw_hi = bin_upper_bound_[bin];
+    const double hi = std::isfinite(raw_hi) ? raw_hi : max_val_;
+    const double flo = std::isfinite(lo) ? lo : min_val_;
+    return 0.5 * (flo + hi);
+  }
+
   /*! \brief Numerical bin upper bounds (empty for categorical bins) */
   inline const std::vector<double>& bin_upper_bound() const {
     return bin_upper_bound_;

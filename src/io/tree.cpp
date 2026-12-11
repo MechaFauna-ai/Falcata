@@ -63,6 +63,8 @@ Tree::Tree(int max_leaves, bool track_branch_features, bool is_linear,
   num_cat_ = 0;
   cat_boundaries_.push_back(0);
   cat_boundaries_inner_.push_back(0);
+  num_oblique_ = 0;
+  oblique_boundaries_.push_back(0);
   max_depth_ = -1;
   is_linear_ = is_linear;
   if (is_linear_) {
@@ -123,6 +125,8 @@ Tree::Tree(int max_leaves, bool track_branch_features, bool is_linear,
   num_cat_ = 0;
   cat_boundaries_.push_back(0);
   cat_boundaries_inner_.push_back(0);
+  num_oblique_ = 0;
+  oblique_boundaries_.push_back(0);
   max_depth_ = -1;
   is_linear_ = is_linear;
   if (is_linear_) {
@@ -175,6 +179,54 @@ int Tree::SplitCategorical(int leaf, int feature, int real_feature, const uint32
   return num_leaves_ - 1;
 }
 
+int Tree::SplitOblique(int leaf, int primary_inner_feature, int primary_real_feature,
+                       const std::vector<int>& real_features,
+                       const std::vector<double>& weights,
+                       const std::vector<double>& imputes,
+                       double threshold_double, double left_value, double right_value,
+                       data_size_t left_cnt, data_size_t right_cnt, double left_weight, double right_weight,
+                       float gain) {
+  CHECK_EQ(real_features.size(), weights.size());
+  CHECK_EQ(real_features.size(), imputes.size());
+  CHECK(!real_features.empty());
+  Split(leaf, primary_inner_feature, primary_real_feature, left_value, right_value,
+        left_cnt, right_cnt, left_weight, right_weight, gain);
+  const int new_node_idx = num_leaves_ - 1;
+  decision_type_[new_node_idx] = 0;
+  SetDecisionType(&decision_type_[new_node_idx], true, kObliqueMask);
+  threshold_in_bin_[new_node_idx] = static_cast<uint32_t>(num_oblique_);
+  threshold_[new_node_idx] = threshold_double;
+  if (static_cast<int>(oblique_node_idx_.size()) <= new_node_idx) {
+    oblique_node_idx_.resize(static_cast<size_t>(new_node_idx) + 1, -1);
+  }
+  oblique_node_idx_[new_node_idx] = num_oblique_;
+  ++num_oblique_;
+  if (oblique_boundaries_.empty()) {
+    oblique_boundaries_.push_back(0);
+  }
+  oblique_boundaries_.push_back(oblique_boundaries_.back() + static_cast<int>(real_features.size()));
+  oblique_features_.insert(oblique_features_.end(), real_features.begin(), real_features.end());
+  oblique_weights_.insert(oblique_weights_.end(), weights.begin(), weights.end());
+  oblique_imputes_.insert(oblique_imputes_.end(), imputes.begin(), imputes.end());
+  ++num_leaves_;
+  return num_leaves_ - 1;
+}
+
+void Tree::RebuildObliqueNodeMap() {
+  const int n_internal = std::max(0, num_leaves_ - 1);
+  if (num_oblique_ <= 0 || n_internal <= 0) {
+    oblique_node_idx_.clear();
+    return;
+  }
+  oblique_node_idx_.assign(static_cast<size_t>(n_internal), -1);
+  int cur = 0;
+  for (int node = 0; node < n_internal; ++node) {
+    if (GetDecisionType(decision_type_[node], kObliqueMask)) {
+      oblique_node_idx_[node] = cur++;
+    }
+  }
+}
+
 int Tree::PostPrune(double min_gain, std::vector<int>* old_to_new_leaf) {
   const int orig_num_leaves = num_leaves_;
   if (orig_num_leaves <= 1 || !(min_gain > 0.0)) {
@@ -185,6 +237,12 @@ int Tree::PostPrune(double min_gain, std::vector<int>* old_to_new_leaf) {
       }
     }
     return 0;
+  }
+  if (num_oblique_ > 0) {
+    // Rebuild oblique map cleanly after any compaction below.
+    if (static_cast<int>(oblique_node_idx_.size()) < orig_num_leaves - 1) {
+      RebuildObliqueNodeMap();
+    }
   }
   if (leaf_value_dim_ > 1) {
     Log::Fatal("post_prune_gamma is not supported for vector-leaf multi-target trees.");
@@ -267,6 +325,12 @@ int Tree::PostPrune(double min_gain, std::vector<int>* old_to_new_leaf) {
     num_cat_ = 0;
     cat_boundaries_.assign(1, 0);
     cat_boundaries_inner_.assign(1, 0);
+    num_oblique_ = 0;
+    oblique_boundaries_.assign(1, 0);
+    oblique_features_.clear();
+    oblique_weights_.clear();
+    oblique_imputes_.clear();
+    oblique_node_idx_.clear();
     cat_threshold_.clear();
     cat_threshold_inner_.clear();
 
@@ -341,6 +405,12 @@ int Tree::PostPrune(double min_gain, std::vector<int>* old_to_new_leaf) {
   std::vector<uint32_t> new_cat_threshold_inner;
   new_cat_boundaries.push_back(0);
   new_cat_boundaries_inner.push_back(0);
+  int new_num_oblique = 0;
+  std::vector<int> new_oblique_boundaries(1, 0);
+  std::vector<int> new_oblique_features;
+  std::vector<double> new_oblique_weights;
+  std::vector<double> new_oblique_imputes;
+  std::vector<int> new_oblique_node_idx(static_cast<size_t>(new_n_internal), -1);
 
   if (old_to_new_leaf != nullptr) {
     old_to_new_leaf->assign(static_cast<size_t>(orig_num_leaves), -1);
@@ -430,6 +500,24 @@ int Tree::PostPrune(double min_gain, std::vector<int>* old_to_new_leaf) {
                                      cat_threshold_inner_.begin() + inner_begin,
                                      cat_threshold_inner_.begin() + inner_end);
       new_cat_boundaries_inner.push_back(static_cast<int>(new_cat_threshold_inner.size()));
+    } else if (GetDecisionType(decision_type_[old_u], kObliqueMask)) {
+      const int old_ob_idx = oblique_node_idx_[old_u];
+      const int new_ob_idx = new_num_oblique++;
+      new_threshold_in_bin[new_u] = static_cast<uint32_t>(new_ob_idx);
+      new_threshold[new_u] = threshold_[old_u];
+      new_oblique_node_idx[new_u] = new_ob_idx;
+      const int ob_begin = oblique_boundaries_[old_ob_idx];
+      const int ob_end = oblique_boundaries_[old_ob_idx + 1];
+      new_oblique_features.insert(new_oblique_features.end(),
+                                  oblique_features_.begin() + ob_begin,
+                                  oblique_features_.begin() + ob_end);
+      new_oblique_weights.insert(new_oblique_weights.end(),
+                                 oblique_weights_.begin() + ob_begin,
+                                 oblique_weights_.begin() + ob_end);
+      new_oblique_imputes.insert(new_oblique_imputes.end(),
+                                 oblique_imputes_.begin() + ob_begin,
+                                 oblique_imputes_.begin() + ob_end);
+      new_oblique_boundaries.push_back(static_cast<int>(new_oblique_features.size()));
     } else {
       new_threshold_in_bin[new_u] = threshold_in_bin_[old_u];
       new_threshold[new_u] = threshold_[old_u];
@@ -469,6 +557,16 @@ int Tree::PostPrune(double min_gain, std::vector<int>* old_to_new_leaf) {
   cat_threshold_.swap(new_cat_threshold);
   cat_boundaries_inner_.swap(new_cat_boundaries_inner);
   cat_threshold_inner_.swap(new_cat_threshold_inner);
+  num_oblique_ = new_num_oblique;
+  oblique_boundaries_.swap(new_oblique_boundaries);
+  oblique_features_.swap(new_oblique_features);
+  oblique_weights_.swap(new_oblique_weights);
+  oblique_imputes_.swap(new_oblique_imputes);
+  if (num_oblique_ > 0) {
+    oblique_node_idx_.swap(new_oblique_node_idx);
+  } else {
+    oblique_node_idx_.clear();
+  }
 
   if (track_branch_features_) {
     std::vector<int> new_node_parent(static_cast<size_t>(new_n_internal), -1);
@@ -981,6 +1079,100 @@ void Tree::AddPredictionToScore(const Dataset* data, data_size_t num_data, doubl
   if (num_data <= 0) {
     return;
   }
+  if (num_oblique_ > 0) {
+    // Score oblique tree over Dataset bins using representative bin values.
+    std::vector<int> used_real_feats;
+    std::unordered_map<int, int> real_to_slot;
+    auto reg_feat = [&](int rf) {
+      if (real_to_slot.find(rf) == real_to_slot.end()) {
+        const int slot = static_cast<int>(used_real_feats.size());
+        real_to_slot[rf] = slot;
+        used_real_feats.push_back(rf);
+      }
+    };
+    const int n_nodes = num_leaves_ - 1;
+    for (int u = 0; u < n_nodes; ++u) {
+      if (!GetDecisionType(decision_type_[u], kObliqueMask)) {
+        reg_feat(split_feature_[u]);
+      }
+    }
+    for (int rf : oblique_features_) {
+      reg_feat(rf);
+    }
+    const size_t n_slots = used_real_feats.size();
+    std::vector<int> slot_inner(n_slots, -1);
+    std::vector<std::vector<double>> slot_bin_val(n_slots);
+    std::vector<uint32_t> slot_default_bin(n_slots, 0);
+    std::vector<uint32_t> slot_max_bin(n_slots, 0);
+    for (size_t s = 0; s < n_slots; ++s) {
+      const int inner = data->InnerFeatureIndex(used_real_feats[s]);
+      slot_inner[s] = inner;
+      if (inner >= 0) {
+        const BinMapper* bm = data->FeatureBinMapper(inner);
+        const int nb = bm->num_bin();
+        slot_default_bin[s] = bm->GetDefaultBin();
+        slot_max_bin[s] = static_cast<uint32_t>(nb - 1);
+        slot_bin_val[s].resize(static_cast<size_t>(nb));
+        for (int b = 0; b < nb; ++b) {
+          if (bm->missing_type() == MissingType::NaN && b == nb - 1) {
+            slot_bin_val[s][static_cast<size_t>(b)] = std::numeric_limits<double>::quiet_NaN();
+          } else {
+            slot_bin_val[s][static_cast<size_t>(b)] = bm->BinRepresentativeValue(static_cast<uint32_t>(b));
+          }
+        }
+      }
+    }
+    std::vector<int> ob_term_slot(oblique_features_.size(), -1);
+    for (size_t k = 0; k < oblique_features_.size(); ++k) {
+      ob_term_slot[k] = real_to_slot[oblique_features_[k]];
+    }
+    std::vector<int> node_slot(static_cast<size_t>(n_nodes), -1);
+    for (int u = 0; u < n_nodes; ++u) {
+      if (!GetDecisionType(decision_type_[u], kObliqueMask)) {
+        node_slot[static_cast<size_t>(u)] = real_to_slot[split_feature_[u]];
+      }
+    }
+    Threading::For<data_size_t>(0, num_data, 512, [&](int, data_size_t start, data_size_t end) {
+      std::vector<std::unique_ptr<BinIterator>> iters(n_slots);
+      for (size_t s = 0; s < n_slots; ++s) {
+        if (slot_inner[s] >= 0) {
+          iters[s].reset(data->FeatureIterator(slot_inner[s]));
+          iters[s]->Reset(start);
+        }
+      }
+      for (data_size_t i = start; i < end; ++i) {
+        int node = 0;
+        while (node >= 0) {
+          if (GetDecisionType(decision_type_[node], kObliqueMask)) {
+            const int ob_idx = oblique_node_idx_[node];
+            const int b0 = oblique_boundaries_[ob_idx];
+            const int b1 = oblique_boundaries_[ob_idx + 1];
+            double acc = 0.0;
+            for (int k = b0; k < b1; ++k) {
+              const int s = ob_term_slot[static_cast<size_t>(k)];
+              double v = oblique_imputes_[static_cast<size_t>(k)];
+              if (iters[static_cast<size_t>(s)] != nullptr) {
+                const uint32_t bin = iters[static_cast<size_t>(s)]->Get(i);
+                const double bv = slot_bin_val[static_cast<size_t>(s)][bin];
+                if (!std::isnan(bv)) v = bv;
+              }
+              acc += oblique_weights_[static_cast<size_t>(k)] * v;
+            }
+            node = (acc <= threshold_[node]) ? left_child_[node] : right_child_[node];
+          } else {
+            const int s = node_slot[static_cast<size_t>(node)];
+            const uint32_t bin = (iters[static_cast<size_t>(s)] != nullptr)
+                                     ? iters[static_cast<size_t>(s)]->Get(i)
+                                     : 0u;
+            node = DecisionInner(bin, node, slot_default_bin[static_cast<size_t>(s)],
+                                 slot_max_bin[static_cast<size_t>(s)]);
+          }
+        }
+        score[i] += leaf_value_[~node];
+      }
+    });
+    return;
+  }
   if (!is_linear_ && leaf_value_dim_ == 1 &&
       TryScoreDense(data, nullptr, num_data, score, num_leaves_,
                     split_feature_inner_, threshold_in_bin_, decision_type_,
@@ -1120,6 +1312,100 @@ void Tree::AddPredictionToScore(const Dataset* data,
     Log::Fatal("Dataset scoring requires a tree with training bin metadata; use raw prediction for loaded models");
   }
   if (num_data <= 0) {
+    return;
+  }
+  if (num_oblique_ > 0) {
+    std::vector<int> used_real_feats;
+    std::unordered_map<int, int> real_to_slot;
+    auto reg_feat = [&](int rf) {
+      if (real_to_slot.find(rf) == real_to_slot.end()) {
+        const int slot = static_cast<int>(used_real_feats.size());
+        real_to_slot[rf] = slot;
+        used_real_feats.push_back(rf);
+      }
+    };
+    const int n_nodes = num_leaves_ - 1;
+    for (int u = 0; u < n_nodes; ++u) {
+      if (!GetDecisionType(decision_type_[u], kObliqueMask)) {
+        reg_feat(split_feature_[u]);
+      }
+    }
+    for (int rf : oblique_features_) {
+      reg_feat(rf);
+    }
+    const size_t n_slots = used_real_feats.size();
+    std::vector<int> slot_inner(n_slots, -1);
+    std::vector<std::vector<double>> slot_bin_val(n_slots);
+    std::vector<uint32_t> slot_default_bin(n_slots, 0);
+    std::vector<uint32_t> slot_max_bin(n_slots, 0);
+    for (size_t s = 0; s < n_slots; ++s) {
+      const int inner = data->InnerFeatureIndex(used_real_feats[s]);
+      slot_inner[s] = inner;
+      if (inner >= 0) {
+        const BinMapper* bm = data->FeatureBinMapper(inner);
+        const int nb = bm->num_bin();
+        slot_default_bin[s] = bm->GetDefaultBin();
+        slot_max_bin[s] = static_cast<uint32_t>(nb - 1);
+        slot_bin_val[s].resize(static_cast<size_t>(nb));
+        for (int b = 0; b < nb; ++b) {
+          if (bm->missing_type() == MissingType::NaN && b == nb - 1) {
+            slot_bin_val[s][static_cast<size_t>(b)] = std::numeric_limits<double>::quiet_NaN();
+          } else {
+            slot_bin_val[s][static_cast<size_t>(b)] = bm->BinRepresentativeValue(static_cast<uint32_t>(b));
+          }
+        }
+      }
+    }
+    std::vector<int> ob_term_slot(oblique_features_.size(), -1);
+    for (size_t k = 0; k < oblique_features_.size(); ++k) {
+      ob_term_slot[k] = real_to_slot[oblique_features_[k]];
+    }
+    std::vector<int> node_slot(static_cast<size_t>(n_nodes), -1);
+    for (int u = 0; u < n_nodes; ++u) {
+      if (!GetDecisionType(decision_type_[u], kObliqueMask)) {
+        node_slot[static_cast<size_t>(u)] = real_to_slot[split_feature_[u]];
+      }
+    }
+    Threading::For<data_size_t>(0, num_data, 512, [&](int, data_size_t start, data_size_t end) {
+      std::vector<std::unique_ptr<BinIterator>> iters(n_slots);
+      for (size_t s = 0; s < n_slots; ++s) {
+        if (slot_inner[s] >= 0) {
+          iters[s].reset(data->FeatureIterator(slot_inner[s]));
+          iters[s]->Reset(used_data_indices[start]);
+        }
+      }
+      for (data_size_t i = start; i < end; ++i) {
+        const data_size_t row = used_data_indices[i];
+        int node = 0;
+        while (node >= 0) {
+          if (GetDecisionType(decision_type_[node], kObliqueMask)) {
+            const int ob_idx = oblique_node_idx_[node];
+            const int b0 = oblique_boundaries_[ob_idx];
+            const int b1 = oblique_boundaries_[ob_idx + 1];
+            double acc = 0.0;
+            for (int k = b0; k < b1; ++k) {
+              const int s = ob_term_slot[static_cast<size_t>(k)];
+              double v = oblique_imputes_[static_cast<size_t>(k)];
+              if (iters[static_cast<size_t>(s)] != nullptr) {
+                const uint32_t bin = iters[static_cast<size_t>(s)]->Get(row);
+                const double bv = slot_bin_val[static_cast<size_t>(s)][bin];
+                if (!std::isnan(bv)) v = bv;
+              }
+              acc += oblique_weights_[static_cast<size_t>(k)] * v;
+            }
+            node = (acc <= threshold_[node]) ? left_child_[node] : right_child_[node];
+          } else {
+            const int s = node_slot[static_cast<size_t>(node)];
+            const uint32_t bin = (iters[static_cast<size_t>(s)] != nullptr)
+                                     ? iters[static_cast<size_t>(s)]->Get(row)
+                                     : 0u;
+            node = DecisionInner(bin, node, slot_default_bin[static_cast<size_t>(s)],
+                                 slot_max_bin[static_cast<size_t>(s)]);
+          }
+        }
+        score[row] += leaf_value_[~node];
+      }
+    });
     return;
   }
   if (!is_linear_ && leaf_value_dim_ == 1 &&
@@ -1321,6 +1607,18 @@ void Tree::AppendToString(std::string* out, const std::string* preformatted_shri
     out->append("\ncat_threshold=");
     AppendArrayToString(cat_threshold_, cat_threshold_.size(), out);
   }
+  if (num_oblique_ > 0) {
+    out->append("\nnum_oblique=");
+    out->append(std::to_string(num_oblique_));
+    out->append("\noblique_boundaries=");
+    AppendArrayToString(oblique_boundaries_, static_cast<size_t>(num_oblique_) + 1, out);
+    out->append("\noblique_features=");
+    AppendArrayToString(oblique_features_, oblique_features_.size(), out);
+    out->append("\noblique_weights=");
+    AppendArrayToString<true>(oblique_weights_, oblique_weights_.size(), out);
+    out->append("\noblique_imputes=");
+    AppendArrayToString<true>(oblique_imputes_, oblique_imputes_.size(), out);
+  }
   out->append(is_linear_ ? "\nis_linear=1\n" : "\nis_linear=0\n");
 
   if (is_linear_) {
@@ -1442,7 +1740,31 @@ std::string Tree::NodeToJSON(int root) const {
     str_buf << "\"split_index\":" << index << "," << '\n';
     str_buf << "\"split_feature\":" << split_feature_[index] << "," << '\n';
     str_buf << "\"split_gain\":" << Common::AvoidInf(split_gain_[index]) << "," << '\n';
-    if (GetDecisionType(decision_type_[index], kCategoricalMask)) {
+    if (GetDecisionType(decision_type_[index], kObliqueMask)) {
+      const int ob_idx = oblique_node_idx_[index];
+      const int b0 = oblique_boundaries_[ob_idx];
+      const int b1 = oblique_boundaries_[ob_idx + 1];
+      str_buf << "\"threshold\":" << Common::AvoidInf(threshold_[index]) << "," << '\n';
+      str_buf << "\"decision_type\":\"oblique\"," << '\n';
+      str_buf << "\"oblique_features\":[";
+      for (int k = b0; k < b1; ++k) {
+        if (k > b0) str_buf << ",";
+        str_buf << oblique_features_[k];
+      }
+      str_buf << "]," << '\n';
+      str_buf << "\"oblique_weights\":[";
+      for (int k = b0; k < b1; ++k) {
+        if (k > b0) str_buf << ",";
+        str_buf << Common::AvoidInf(oblique_weights_[k]);
+      }
+      str_buf << "]," << '\n';
+      str_buf << "\"oblique_imputes\":[";
+      for (int k = b0; k < b1; ++k) {
+        if (k > b0) str_buf << ",";
+        str_buf << Common::AvoidInf(oblique_imputes_[k]);
+      }
+      str_buf << "]," << '\n';
+    } else if (GetDecisionType(decision_type_[index], kCategoricalMask)) {
       int cat_idx = static_cast<int>(threshold_[index]);
       std::vector<int> cats;
       for (int i = cat_boundaries_[cat_idx]; i < cat_boundaries_[cat_idx + 1]; ++i) {
@@ -2307,6 +2629,34 @@ Tree::Tree(const char* str, size_t* used_len) {
       Log::Fatal("Tree model should contain cat_threshold field");
     }
   }
+
+  num_oblique_ = 0;
+  if (key_vals.count("num_oblique")) {
+    Common::Atoi(key_vals["num_oblique"].c_str(), &num_oblique_);
+  }
+  if (num_oblique_ < 0) {
+    Log::Fatal("Tree model has invalid num_oblique=%d", num_oblique_);
+  }
+  if (num_oblique_ > 0) {
+    if (!key_vals.count("oblique_boundaries") || !key_vals.count("oblique_features") ||
+        !key_vals.count("oblique_weights") || !key_vals.count("oblique_imputes")) {
+      Log::Fatal("Tree model with num_oblique=%d is missing oblique split arrays.", num_oblique_);
+    }
+    oblique_boundaries_ = CommonC::StringToArrayFast<int>(key_vals["oblique_boundaries"], num_oblique_ + 1);
+    if (oblique_boundaries_.empty() || oblique_boundaries_.front() != 0) {
+      Log::Fatal("Tree model has invalid oblique_boundaries: must start at 0");
+    }
+    for (size_t i = 1; i < oblique_boundaries_.size(); ++i) {
+      if (oblique_boundaries_[i] < oblique_boundaries_[i - 1]) {
+        Log::Fatal("Tree model has invalid oblique_boundaries: must be non-decreasing");
+      }
+    }
+    const int n_terms = oblique_boundaries_.back();
+    oblique_features_ = CommonC::StringToArrayFast<int>(key_vals["oblique_features"], n_terms);
+    oblique_weights_ = CommonC::StringToArrayFast<double>(key_vals["oblique_weights"], n_terms);
+    oblique_imputes_ = CommonC::StringToArrayFast<double>(key_vals["oblique_imputes"], n_terms);
+    RebuildObliqueNodeMap();
+  }
 }
 
 namespace {
@@ -2393,6 +2743,19 @@ std::unique_ptr<Tree> Tree::Clone() const {
             ? static_cast<size_t>(ret->cat_boundaries_.back())
             : 0;
     ret->cat_threshold_ = CopyPrefixPadded(cat_threshold_, n_thresh);
+  }
+  ret->num_oblique_ = num_oblique_;
+  if (num_oblique_ > 0) {
+    const size_t n_bounds = static_cast<size_t>(num_oblique_) + 1;
+    ret->oblique_boundaries_ = CopyPrefixPadded(oblique_boundaries_, n_bounds);
+    const size_t n_terms =
+        (!ret->oblique_boundaries_.empty() && ret->oblique_boundaries_.back() > 0)
+            ? static_cast<size_t>(ret->oblique_boundaries_.back())
+            : 0;
+    ret->oblique_features_ = CopyPrefixPadded(oblique_features_, n_terms);
+    ret->oblique_weights_ = CopyPrefixPadded(oblique_weights_, n_terms);
+    ret->oblique_imputes_ = CopyPrefixPadded(oblique_imputes_, n_terms);
+    ret->RebuildObliqueNodeMap();
   }
 
   return ret;
@@ -2792,6 +3155,36 @@ void Tree::CheckLoadedStructure(int num_features) const {
       if (cat_boundaries_[i] < cat_boundaries_[i - 1]) {
         Log::Fatal("Tree model has invalid cat_boundaries: must be non-decreasing");
       }
+    }
+  }
+  if (num_oblique_ > 0) {
+    if (oblique_boundaries_.size() != static_cast<size_t>(num_oblique_) + 1 ||
+        oblique_boundaries_.front() != 0 ||
+        static_cast<size_t>(oblique_boundaries_.back()) != oblique_features_.size() ||
+        oblique_weights_.size() != oblique_features_.size() ||
+        oblique_imputes_.size() != oblique_features_.size()) {
+      Log::Fatal("Tree model has inconsistent oblique split arrays");
+    }
+    for (size_t i = 1; i < oblique_boundaries_.size(); ++i) {
+      if (oblique_boundaries_[i] <= oblique_boundaries_[i - 1]) {
+        Log::Fatal("Tree model has invalid oblique_boundaries: each oblique split must have >= 1 term");
+      }
+    }
+    for (const int f : oblique_features_) {
+      if (f < 0 || f >= num_features) {
+        Log::Fatal("Tree model is corrupt: oblique split uses feature %d, model has %d features",
+                   f, num_features);
+      }
+    }
+    int ob_node_cnt = 0;
+    for (int node = 0; node < num_nodes; ++node) {
+      if (GetDecisionType(decision_type_[node], kObliqueMask)) {
+        ++ob_node_cnt;
+      }
+    }
+    if (ob_node_cnt != num_oblique_) {
+      Log::Fatal("Tree model is corrupt: %d oblique nodes in decision_type, num_oblique=%d",
+                 ob_node_cnt, num_oblique_);
     }
   }
   if (is_linear_) {

@@ -149,6 +149,48 @@ default = `scalar`, type = enum, options: `scalar`, `vector_leaf`
 - `scalar` is the production path and remains the default
 - `vector_leaf` with `objective=multi_regression` and `num_class` targets trains ONE shared-structure tree per iteration whose leaves hold a vector of outputs (CUDA only, L2 loss, up to 16 targets); with `objective=regression` it exposes the T=1 model and prediction plumbing
 
+#### split_axis
+
+default = `axis_aligned`, type = enum, options: `axis_aligned`, `sparse_oblique`
+
+- split axis strategy: `axis_aligned` (default single-feature splits) or `sparse_oblique` (native per-node sparse random linear projections following TF-DF/YDF `SPARSE_OBLIQUE` and Tomita et al., JMLR 2020)
+
+#### sparse_oblique_num_projections_exponent
+
+default = `1.0`, type = double, constraints: `sparse_oblique_num_projections_exponent > 0.0`
+
+- exponent controlling the number of candidate sparse oblique projections evaluated per node: `ceil(P ** exponent)` capped by `sparse_oblique_max_num_projections`
+
+#### sparse_oblique_max_num_projections
+
+default = `256`, type = int, constraints: `sparse_oblique_max_num_projections >= 1`
+
+- upper bound on the number of candidate sparse oblique projections evaluated per node
+
+#### sparse_oblique_projection_density_factor
+
+default = `2.0`, type = double, constraints: `sparse_oblique_projection_density_factor >= 1.0`
+
+- average number of non-zero numerical features per sparse oblique projection (minimum 2 when at least 2 numerical features are available)
+
+#### sparse_oblique_normalization
+
+default = `min_max`, type = enum, options: `min_max`, `standard_deviation`, `none`
+
+- per-feature normalization applied inside sparse oblique projections before combining features
+
+#### sparse_oblique_weights
+
+default = `continuous`, type = enum, options: `continuous`, `binary`
+
+- weight distribution for sparse oblique projections: `continuous` (uniform in [-1, 1]) or `binary` ({-1, +1})
+
+#### sparse_oblique_seed
+
+default = `17`, type = int
+
+- random seed for per-node sparse oblique projection generation
+
 #### num_threads
 
 default = `0`, type = int, aliases: `num_thread`, `nthread`, `nthreads`, `n_jobs`

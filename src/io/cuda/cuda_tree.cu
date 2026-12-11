@@ -16,6 +16,7 @@
 #include <cstring>
 #include <limits>
 #include <mutex>
+#include <unordered_map>
 #include <vector>
 
 #include "../../treelearner/cuda/cuda_pdl_launch.hpp"
@@ -1232,6 +1233,125 @@ __global__ void AddConstantLeafToScoreKernel(const data_size_t num_data, const d
   }
 }
 
+struct ObliqueScoreColDesc {
+  uint64_t col_ptr_addr;
+  uint32_t col_stride;
+  uint8_t bit_type;
+  uint8_t col_shift;
+  uint8_t has_nan_bin;
+  uint8_t pad;
+  uint32_t min_bin;
+  uint32_t max_bin;
+  uint32_t delta;
+  uint32_t most_freq_bin;
+  int32_t num_bin;
+  uint32_t lut_offset;
+};
+
+struct ObliqueScoreTerm {
+  int32_t col_slot;
+  int32_t pad;
+  double weight;
+  double impute;
+};
+
+struct ObliqueScoreNode {
+  int32_t is_oblique;  // 1=oblique, 0=numerical, 2=categorical
+  int32_t param_begin;  // oblique term start (or cat word start, or col_slot for numerical)
+  int32_t param_end;    // oblique term end (or cat word count, or missing_bin for numerical)
+  int32_t flags;        // for numerical: bit0=has_missing, bit1=default_left; for cat: col_slot
+  uint32_t thr_bin;
+  int32_t left_child;
+  int32_t right_child;
+  int32_t pad;
+  double threshold;
+};
+
+__device__ __forceinline__ uint32_t ObliqueScoreLoadBin(const ObliqueScoreColDesc& d, const data_size_t row) {
+  const uint8_t* ptr = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(d.col_ptr_addr));
+  uint32_t bin = 0;
+  if (d.bit_type == 8u) {
+    bin = static_cast<uint32_t>(__ldg(ptr + row));
+  } else if (d.bit_type == kNibbleColumnBitType) {
+    const uint8_t packed = __ldg(ptr + (row >> 1));
+    bin = static_cast<uint32_t>((packed >> ((row & 1) << 2)) & 0xfu);
+  } else if (d.bit_type == 4u) {
+    bin = static_cast<uint32_t>((__ldg(ptr + static_cast<size_t>(row) * d.col_stride) >> d.col_shift) & 0xfu);
+  } else if (d.bit_type == kStrided8ColumnBitType) {
+    bin = static_cast<uint32_t>(__ldg(ptr + static_cast<size_t>(row) * d.col_stride));
+  } else if (d.bit_type == 16u) {
+    bin = static_cast<uint32_t>(__ldg(reinterpret_cast<const uint16_t*>(ptr) + row));
+  } else {
+    bin = __ldg(reinterpret_cast<const uint32_t*>(ptr) + row);
+  }
+  bin = (bin >= d.min_bin && bin <= d.max_bin) ? (bin + d.delta) : d.most_freq_bin;
+  if (bin >= static_cast<uint32_t>(d.num_bin)) {
+    bin = d.most_freq_bin < static_cast<uint32_t>(d.num_bin) ? d.most_freq_bin : 0u;
+  }
+  return bin;
+}
+
+template <bool USE_INDICES>
+__global__ void AddPredictionToScoreObliqueKernel(
+    const data_size_t num_data,
+    const data_size_t* __restrict__ used_indices,
+    const ObliqueScoreNode* __restrict__ nodes,
+    const ObliqueScoreTerm* __restrict__ terms,
+    const ObliqueScoreColDesc* __restrict__ cols,
+    const double* __restrict__ bin_lut,
+    const uint32_t* __restrict__ cat_words,
+    const double* __restrict__ leaf_values,
+    double* __restrict__ score,
+    int* __restrict__ leaf_index_out) {
+  const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= static_cast<size_t>(num_data)) {
+    return;
+  }
+  const data_size_t row = USE_INDICES ? __ldg(used_indices + i) : static_cast<data_size_t>(i);
+  int node = 0;
+  while (node >= 0) {
+    const ObliqueScoreNode n = nodes[node];
+    bool go_left = false;
+    if (n.is_oblique == 1) {
+      double acc = 0.0;
+      for (int k = n.param_begin; k < n.param_end; ++k) {
+        const ObliqueScoreTerm t = terms[k];
+        double v = t.impute;
+        if (t.col_slot >= 0) {
+          const ObliqueScoreColDesc cd = cols[t.col_slot];
+          const uint32_t bin = ObliqueScoreLoadBin(cd, row);
+          if (!(cd.has_nan_bin != 0u && bin == static_cast<uint32_t>(cd.num_bin - 1))) {
+            v = __ldg(bin_lut + cd.lut_offset + bin);
+          }
+        }
+        acc += t.weight * v;
+      }
+      go_left = (acc <= n.threshold);
+    } else if (n.is_oblique == 2) {
+      const ObliqueScoreColDesc cd = cols[n.flags];
+      const uint32_t bin = ObliqueScoreLoadBin(cd, row);
+      const uint32_t word_idx = bin >> 5;
+      go_left = (static_cast<int>(word_idx) < n.param_end) &&
+                (((__ldg(cat_words + n.param_begin + word_idx) >> (bin & 31u)) & 1u) != 0u);
+    } else {
+      const ObliqueScoreColDesc cd = cols[n.param_begin];
+      const uint32_t bin = ObliqueScoreLoadBin(cd, row);
+      if ((n.flags & 1) != 0 && bin == static_cast<uint32_t>(n.param_end)) {
+        go_left = ((n.flags & 2) != 0);
+      } else {
+        go_left = (bin <= n.thr_bin);
+      }
+    }
+    node = go_left ? n.left_child : n.right_child;
+  }
+  const int leaf = ~node;
+  if (leaf_index_out != nullptr) {
+    leaf_index_out[row] = leaf;
+  } else {
+    score[row] += __ldg(leaf_values + leaf);
+  }
+}
+
 void CUDATree::LaunchAddPredictionToScoreKernel(
   const Dataset* data,
   const data_size_t* used_data_indices,
@@ -1313,6 +1433,134 @@ void CUDATree::LaunchAddPredictionToScoreKernel(
     }
   }
   const int num_blocks = CUDABlockCount(num_data, num_threads_per_block_add_prediction_to_score_);
+  if (num_oblique_ > 0 && num_leaves_ > 1) {
+    const int num_nodes = num_leaves_ - 1;
+    std::vector<int> used_real_feats;
+    std::unordered_map<int, int> real_to_slot;
+    auto reg_feat = [&](int rf) -> int {
+      auto it = real_to_slot.find(rf);
+      if (it != real_to_slot.end()) return it->second;
+      const int s = static_cast<int>(used_real_feats.size());
+      real_to_slot[rf] = s;
+      used_real_feats.push_back(rf);
+      return s;
+    };
+    for (int u = 0; u < num_nodes; ++u) {
+      if (!GetDecisionType(decision_type_[u], kObliqueMask)) {
+        reg_feat(split_feature_[u]);
+      }
+    }
+    for (int rf : oblique_features_) {
+      reg_feat(rf);
+    }
+
+    std::vector<ObliqueScoreColDesc> h_cols(used_real_feats.size());
+    std::vector<double> h_lut;
+    for (size_t s = 0; s < used_real_feats.size(); ++s) {
+      const int inner = data->InnerFeatureIndex(used_real_feats[s]);
+      ObliqueScoreColDesc cd{};
+      if (inner >= 0) {
+        const int col = cuda_column_data->feature_to_column(inner);
+        const uint8_t* ptr = packed_serves_oob ? cuda_column_data->packed_column_data(col)
+                                               : cuda_column_data->GetColumnData(col);
+        uint8_t bt = packed_serves_oob ? cuda_column_data->packed_column_bit_type(col)
+                                       : cuda_column_data->column_bit_type(col);
+        uint32_t stride = packed_serves_oob ? static_cast<uint32_t>(std::max(0, cuda_column_data->packed_column_stride(col))) : 0u;
+        uint8_t shift = packed_serves_oob ? cuda_column_data->packed_column_shift(col) : 0u;
+        if (ptr == nullptr) {
+          ptr = cuda_column_data->OriginalColumnPointer(col);
+          bt = cuda_column_data->original_column_bit_type(col);
+          stride = 0;
+          shift = 0;
+        }
+        const BinMapper* bm = data->FeatureBinMapper(inner);
+        const int nb = bm->num_bin();
+        cd.col_ptr_addr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(ptr));
+        cd.col_stride = stride;
+        cd.bit_type = bt;
+        cd.col_shift = shift;
+        cd.has_nan_bin = (bm->missing_type() == MissingType::NaN) ? 1u : 0u;
+        cd.min_bin = cuda_column_data->feature_min_bin(inner);
+        cd.max_bin = cuda_column_data->feature_max_bin(inner);
+        cd.delta = cuda_column_data->feature_offset(inner) - cd.min_bin;
+        cd.most_freq_bin = cuda_column_data->feature_most_freq_bin(inner);
+        cd.num_bin = nb;
+        cd.lut_offset = static_cast<uint32_t>(h_lut.size());
+        for (int b = 0; b < nb; ++b) {
+          h_lut.push_back((cd.has_nan_bin && b == nb - 1) ? 0.0 : bm->BinRepresentativeValue(static_cast<uint32_t>(b)));
+        }
+      }
+      h_cols[s] = cd;
+    }
+
+    std::vector<ObliqueScoreTerm> h_terms(oblique_features_.size());
+    for (size_t k = 0; k < oblique_features_.size(); ++k) {
+      const int s = real_to_slot[oblique_features_[k]];
+      h_terms[k] = ObliqueScoreTerm{h_cols[static_cast<size_t>(s)].col_ptr_addr != 0 ? s : -1, 0,
+                                    oblique_weights_[k], oblique_imputes_[k]};
+    }
+    std::vector<ObliqueScoreNode> h_nodes(static_cast<size_t>(num_nodes));
+    std::vector<uint32_t> h_cats;
+    for (int u = 0; u < num_nodes; ++u) {
+      ObliqueScoreNode node_desc{};
+      node_desc.left_child = left_child_[u];
+      node_desc.right_child = right_child_[u];
+      if (GetDecisionType(decision_type_[u], kObliqueMask)) {
+        const int ob_idx = oblique_node_idx_[u];
+        node_desc.is_oblique = 1;
+        node_desc.param_begin = oblique_boundaries_[ob_idx];
+        node_desc.param_end = oblique_boundaries_[ob_idx + 1];
+        node_desc.threshold = threshold_[u];
+      } else if (GetDecisionType(decision_type_[u], kCategoricalMask)) {
+        const int ci = static_cast<int>(threshold_in_bin_[u]);
+        const int b0 = cat_boundaries_inner_[ci];
+        const int b1 = cat_boundaries_inner_[ci + 1];
+        node_desc.is_oblique = 2;
+        node_desc.param_begin = static_cast<int32_t>(h_cats.size());
+        node_desc.param_end = b1 - b0;
+        node_desc.flags = real_to_slot[split_feature_[u]];
+        h_cats.insert(h_cats.end(), cat_threshold_inner_.begin() + b0, cat_threshold_inner_.begin() + b1);
+      } else {
+        const int s = real_to_slot[split_feature_[u]];
+        const int inner = data->InnerFeatureIndex(split_feature_[u]);
+        const BinMapper* bm = data->FeatureBinMapper(inner);
+        node_desc.is_oblique = 0;
+        node_desc.param_begin = s;
+        node_desc.thr_bin = threshold_in_bin_[u];
+        const uint8_t mt = GetMissingType(decision_type_[u]);
+        node_desc.flags = (mt != MissingType::None ? 1 : 0) | (GetDecisionType(decision_type_[u], kDefaultLeftMask) ? 2 : 0);
+        node_desc.param_end = (mt == MissingType::Zero) ? static_cast<int32_t>(bm->GetDefaultBin())
+                       : (mt == MissingType::NaN ? static_cast<int32_t>(bm->num_bin() - 1) : -1);
+      }
+      h_nodes[static_cast<size_t>(u)] = node_desc;
+    }
+
+    CUDAVector<ObliqueScoreNode> d_nodes(h_nodes.size());
+    CUDAVector<ObliqueScoreTerm> d_terms(std::max<size_t>(1, h_terms.size()));
+    CUDAVector<ObliqueScoreColDesc> d_cols(std::max<size_t>(1, h_cols.size()));
+    CUDAVector<double> d_lut(std::max<size_t>(1, h_lut.size()));
+    CUDAVector<uint32_t> d_cats(std::max<size_t>(1, h_cats.size()));
+    CopyFromHostToCUDADevice<ObliqueScoreNode>(d_nodes.RawData(), h_nodes.data(), h_nodes.size(), __FILE__, __LINE__);
+    if (!h_terms.empty()) CopyFromHostToCUDADevice<ObliqueScoreTerm>(d_terms.RawData(), h_terms.data(), h_terms.size(), __FILE__, __LINE__);
+    if (!h_cols.empty()) CopyFromHostToCUDADevice<ObliqueScoreColDesc>(d_cols.RawData(), h_cols.data(), h_cols.size(), __FILE__, __LINE__);
+    if (!h_lut.empty()) CopyFromHostToCUDADevice<double>(d_lut.RawData(), h_lut.data(), h_lut.size(), __FILE__, __LINE__);
+    if (!h_cats.empty()) CopyFromHostToCUDADevice<uint32_t>(d_cats.RawData(), h_cats.data(), h_cats.size(), __FILE__, __LINE__);
+
+    if (used_data_indices != nullptr) {
+      AddPredictionToScoreObliqueKernel<true><<<num_blocks, num_threads_per_block_add_prediction_to_score_>>>(
+          num_data, used_data_indices, d_nodes.RawDataReadOnly(), d_terms.RawDataReadOnly(),
+          d_cols.RawDataReadOnly(), d_lut.RawDataReadOnly(), d_cats.RawDataReadOnly(),
+          cuda_leaf_value_.RawDataReadOnly(), score, leaf_index_out);
+    } else {
+      AddPredictionToScoreObliqueKernel<false><<<num_blocks, num_threads_per_block_add_prediction_to_score_>>>(
+          num_data, nullptr, d_nodes.RawDataReadOnly(), d_terms.RawDataReadOnly(),
+          d_cols.RawDataReadOnly(), d_lut.RawDataReadOnly(), d_cats.RawDataReadOnly(),
+          cuda_leaf_value_.RawDataReadOnly(), score, leaf_index_out);
+    }
+    CUDASUCCESS_OR_FATAL(cudaGetLastError());
+    SynchronizeCUDADevice(__FILE__, __LINE__);
+    return;
+  }
   // ToHost() frees the per-tree GPU tree-structure arrays to bound device memory
   // across many boosting rounds, keeping only cuda_leaf_value_ (and cuda_leaf_values_vec_).
   // Stumps (num_leaves_ <= 1) have no internal nodes and never enter the traversal.

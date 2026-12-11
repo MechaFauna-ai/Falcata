@@ -488,6 +488,7 @@ class CUDADataPartition: public NCCLInfo {
   }
 
   const data_size_t* cuda_data_indices() const { return cuda_data_indices_.RawData(); }
+  data_size_t* mutable_cuda_data_indices() { return cuda_data_indices_.RawData(); }
 
   const data_size_t* cuda_leaf_num_data() const { return cuda_leaf_num_data_.RawData(); }
 
@@ -502,6 +503,7 @@ class CUDADataPartition: public NCCLInfo {
   const int* cuda_split_info_buffer() const { return cuda_split_info_buffer_.RawDataReadOnly(); }
 
   const int* cuda_data_index_to_leaf_index() const { return cuda_data_index_to_leaf_index_.RawData(); }
+  int* mutable_cuda_data_index_to_leaf_index() { return cuda_data_index_to_leaf_index_.RawData(); }
 
   bool use_bagging() const { return use_bagging_; }
 

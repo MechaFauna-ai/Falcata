@@ -135,6 +135,29 @@ class DataPartition {
     leaf_count_[right_leaf] = 0;
   }
 
+  /*! \brief Partition a leaf's indices in-place using a precomputed per-position mask (1=left, 0=right). */
+  void SplitByMask(int leaf, int right_leaf, const uint8_t* go_left_mask) {
+    const data_size_t begin = leaf_begin_[leaf];
+    const data_size_t cnt = leaf_count_[leaf];
+    data_size_t* base = indices_.data() + begin;
+    std::vector<data_size_t> tmp_right;
+    tmp_right.reserve(static_cast<size_t>(cnt));
+    data_size_t left_cnt = 0;
+    for (data_size_t i = 0; i < cnt; ++i) {
+      if (go_left_mask[i] != 0u) {
+        base[left_cnt++] = base[i];
+      } else {
+        tmp_right.push_back(base[i]);
+      }
+    }
+    if (!tmp_right.empty()) {
+      std::copy(tmp_right.begin(), tmp_right.end(), base + left_cnt);
+    }
+    leaf_count_[leaf] = left_cnt;
+    leaf_begin_[right_leaf] = begin + left_cnt;
+    leaf_count_[right_leaf] = cnt - left_cnt;
+  }
+
   /*!
   * \brief Merge leaf partitions after bottom-up post-pruning in O(num_leaves) with zero index copies.
   *        Relies on the invariant that every split partitions [begin, begin + count) in place, so all

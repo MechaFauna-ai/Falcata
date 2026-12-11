@@ -981,6 +981,24 @@ void CUDATree::RebuildFromHostSplits(const std::vector<CUDATreeHostSplit>& split
       for (const uint32_t word : s.cat_bitset_inner) {
         cat_threshold_inner_.push_back(word);
       }
+    } else if (!s.oblique_features.empty()) {
+      int8_t decision_type = 0;
+      SetDecisionType(&decision_type, true, kObliqueMask);
+      decision_type_[new_node_index] = decision_type;
+      threshold_in_bin_[new_node_index] = static_cast<uint32_t>(num_oblique_);
+      threshold_[new_node_index] = s.real_threshold;
+      if (static_cast<int>(oblique_node_idx_.size()) <= new_node_index) {
+        oblique_node_idx_.resize(static_cast<size_t>(new_node_index) + 1, -1);
+      }
+      oblique_node_idx_[new_node_index] = num_oblique_;
+      ++num_oblique_;
+      if (oblique_boundaries_.empty()) {
+        oblique_boundaries_.push_back(0);
+      }
+      oblique_boundaries_.push_back(oblique_boundaries_.back() + static_cast<int>(s.oblique_features.size()));
+      oblique_features_.insert(oblique_features_.end(), s.oblique_features.begin(), s.oblique_features.end());
+      oblique_weights_.insert(oblique_weights_.end(), s.oblique_weights.begin(), s.oblique_weights.end());
+      oblique_imputes_.insert(oblique_imputes_.end(), s.oblique_imputes.begin(), s.oblique_imputes.end());
     } else {
       int8_t decision_type = 0;
       SetDecisionType(&decision_type, false, kCategoricalMask);

@@ -254,7 +254,7 @@ struct TreeFlatPacker {
       meta.kind = kFlatFallback;
 
       const Tree* tree = models[t].get();
-      if (tree == nullptr || tree->num_leaves_ <= 0) {
+      if (tree == nullptr || tree->num_leaves_ <= 0 || tree->num_oblique_ > 0) {
         continue;
       }
       if (tree->leaf_value_dim_ != out->leaf_value_dim) {
@@ -637,7 +637,7 @@ struct TreeFlatPacker {
       if (num_leaves == 1) {
         continue;
       }
-      if (tree->num_cat_ > 0 || num_leaves > kMaxFlatLeaves) {
+      if (tree->num_cat_ > 0 || tree->num_oblique_ > 0 || num_leaves > kMaxFlatLeaves) {
         abort_unsupported();
         return;
       }

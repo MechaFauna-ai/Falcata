@@ -301,8 +301,12 @@ class SerialTreeLearner: public TreeLearner {
   */
   inline virtual data_size_t GetGlobalDataCountInLeaf(int leaf_idx) const;
 
+  /*! \brief Train a leaf-wise tree with native per-node sparse oblique splits (split_axis=sparse_oblique). */
+  void TrainSparseOblique(Tree* tree);
+
   /*! \brief number of data */
   data_size_t num_data_;
+  uint64_t sparse_oblique_tree_counter_ = 0;
   /*! \brief number of features */
   int num_features_;
   /*! \brief training data */

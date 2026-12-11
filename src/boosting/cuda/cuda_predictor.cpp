@@ -31,6 +31,7 @@ namespace Falcata {
 struct TreeDevicePacker {
   static int NumLeaves(const Tree& t) { return t.num_leaves_; }
   static int NumCat(const Tree& t) { return t.num_cat_; }
+  static int NumOblique(const Tree& t) { return t.num_oblique_; }
   static int LeafDim(const Tree& t) { return t.leaf_value_dim_; }
   static bool IsLinear(const Tree& t) { return t.is_linear_; }
   static const std::vector<int>& SplitFeature(const Tree& t) { return t.split_feature_; }
@@ -240,6 +241,9 @@ class CUDAPackedForest {
     bool fast_nan_missing = true;
     for (const Tree* tree : view.trees) {
       const Tree& t = *tree;
+      if (P::NumOblique(t) > 0) {
+        Log::Fatal("CUDA predictor does not yet support sparse oblique trees; pass device='cpu'.");
+      }
       const int num_leaves = P::NumLeaves(t);
       const bool linear = P::IsLinear(t);
       if (P::LeafDim(t) != leaf_dim_) {
@@ -388,7 +392,7 @@ class CUDAPackedForest {
     }
     int max_feature = 0;
     for (const Tree* tree : view.trees) {
-      if (P::IsLinear(*tree)) {
+      if (P::IsLinear(*tree) || P::NumOblique(*tree) > 0) {
         return false;
       }
       const auto& feature = P::SplitFeature(*tree);

@@ -2664,16 +2664,22 @@ void Booster::CUDAPredictCostInputs(int start_iteration, int num_iteration, int 
   out[0] = -1.0;
   out[1] = -1.0;
   out[2] = 0.0;
-  if (what & 1) {
+  bool has_oblique = false;
+  if (what & (1 | 2)) {
     const Boosting::PredictRange range = boosting_->ResolvePredictRange(start_iteration, num_iteration, false);
     double splits = 0.0;
     for (const Tree* tree : boosting_->TreesInRange(range).trees) {
+      if (tree->num_oblique() > 0) {
+        has_oblique = true;
+      }
       splits += tree->MeanSplitsPerRow();
     }
-    out[0] = splits;
+    if (what & 1) {
+      out[0] = has_oblique ? 0.0 : splits;
+    }
   }
 #ifdef USE_CUDA
-  if (what & 2) {
+  if ((what & 2) && !has_oblique) {
     int usable = 0;
     FLC_HasCUDAPredictor(&usable);
     if (usable) {
