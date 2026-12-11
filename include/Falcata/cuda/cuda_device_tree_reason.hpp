@@ -52,7 +52,7 @@ namespace Falcata {
   X(kLinearBudget, "linear_budget", "20")                 /* linear trees, budget-limited */           \
   X(kNumLeavesLe2, "num_leaves_le_2", "21")               /* non-quantized stumps */                   \
   X(kNonquantSelective, "nonquant_selective", "5")        /* quant_mode=none, budget-limited */        \
-  X(kNonquantOnesync, "nonquant_onesync", "4")   /* quant_mode=none, depth > 11 or num_leaves > 2047 */ \
+  X(kNonquantOnesync, "nonquant_onesync", "4")   /* retired: depth-limited quant_mode=none has no depth/leaf cap */ \
   X(kLambdaL1, "lambda_l1", "13")                         /* non-quantized, or per-node masks */       \
   X(kPathSmooth, "path_smooth", "13")                     /* non-quantized, or per-node masks */       \
   X(kCategorical, "categorical", "6")    /* non-quantized; a cap past the inner stride; prefix= */        \

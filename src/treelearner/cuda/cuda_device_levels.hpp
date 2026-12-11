@@ -90,11 +90,6 @@ constexpr int kDeviceLevelMaxPairs = 512;
  *  splits) keep the select's arrays in global scratch (CUDADeviceLevelConfig::select_*) and run the same sort network
  *  block-looped over them. */
 constexpr int kDeviceTreeSharedSplits = 2048;
-/*! \brief the complete device tree's bound under non-quantized training: the shapes the non-quantized graph loop
- *  (removed in 1.2) served, where the device tree's fixed-point levels train its models; deeper or wider shapes keep
- *  the one-sync host flow, whose double-slot deterministic construct equals the fixed-point one only empirically */
-constexpr int kNonquantDeviceTreeMaxDepth = 11;
-constexpr int kNonquantDeviceTreeMaxLeaves = 2047;
 /*! \brief launch columns of a device level's construct that claim block rows dynamically */
 constexpr int kDeviceLevelClaimColumns = 64;
 /*! \brief journal layout (ints): [0] applied levels, [1] total splits, [2] error flags, [3] 1 when a selective tree

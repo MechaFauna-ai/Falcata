@@ -1463,16 +1463,20 @@ def build_cells():
     ]:
         cell(f"route/{cid}", profile, params, rounds=rounds, **extra)
 
-    # nonquant_host_fixed: the host-launched non-quantized levels (selective, one-sync past the device tree's bound)
+    # nonquant_host_fixed: the host-launched non-quantized levels (selective, or one-sync with device_tree:off)
     # construct in fixed point; off, the double-slot deterministic construct, which must train the same model
-    for cid, params in [
-        ("r05-nq-selective", {"quant_mode": "none", "num_leaves": 31, "max_depth": -1}),
-        ("r04b-nq-onesync", {"quant_mode": "none", "num_leaves": 4095, "max_depth": 12, "min_data_in_leaf": 1}),
+    for cid, params, off_plan in [
+        ("r05-nq-selective", {"quant_mode": "none", "num_leaves": 31, "max_depth": -1}, "auto,nonquant_host_fixed:off"),
+        (
+            "r04b-nq-onesync",
+            {"quant_mode": "none", "num_leaves": 4095, "max_depth": 12, "min_data_in_leaf": 1},
+            "auto,device_tree:off,nonquant_host_fixed:off",
+        ),
     ]:
         cell(
             f"dense/flip-nonquant_host_fixed-{cid}",
             "dense",
-            {**params, "cuda_plan": "auto,nonquant_host_fixed:off"},
+            {**params, "cuda_plan": off_plan},
             rounds=25 if cid == "r05-nq-selective" else 5,
             equal_to=f"route/{cid}",
         )

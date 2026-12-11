@@ -1698,10 +1698,9 @@ bool CUDASingleGPUTreeLearner::UseOneSyncPrefix() const {
 }
 
 bool CUDASingleGPUTreeLearner::NonquantDeviceTreeShape() const {
-  // the configurations the non-quantized graph loop (L1.5, removed in 1.2) served: depth-limited (the device select
-  // applies a binding final level's top-K in the host arbitration order), single GPU, scalar leaves, no categorical
-  // features, no per-node masks, no debug hooks, not a forest slot; and its shape bound, where the device levels'
-  // fixed-point construct trains its models (cuda_device_levels.hpp)
+  // depth-limited non-quantized complete device tree: single GPU, scalar leaves, no categorical
+  // features, no per-node masks, no debug hooks, not a forest slot; any depth supported by
+  // DeviceTreeRequested() (global bitonic select past depth 12 and pair chunking under tight VRAM).
   if (config_->use_quantized_grad || nccl_communicator_ != nullptr || fp_merge_state_ != nullptr ||
       select_features_by_node_ || vec_num_targets_ > 1 || has_categorical_feature_ || ForestSlotShared() ||
       forest_slot_ || FalcataDebug().debug || FalcataDebug().dump) {
@@ -1713,9 +1712,8 @@ bool CUDASingleGPUTreeLearner::NonquantDeviceTreeShape() const {
   }
   const FalcataPlan& plan = FalcataPlan::Get();
   const int depth = GrowthMaxDepth();
-  return plan.device_levels && plan.device_tree && depth >= 1 && depth <= kNonquantDeviceTreeMaxDepth &&
-    (1LL << depth) <= static_cast<int64_t>(config_->num_leaves) + 1 &&
-    config_->num_leaves <= kNonquantDeviceTreeMaxLeaves;
+  return plan.device_levels && plan.device_tree && depth >= 1 && depth < 31 &&
+    (1LL << depth) <= static_cast<int64_t>(config_->num_leaves) + 1;
 }
 
 bool CUDASingleGPUTreeLearner::NonquantDeviceTreeUsable() const {
@@ -3142,7 +3140,7 @@ int CUDASingleGPUTreeLearner::TrainLevelWisePrefix(CUDATree* tree) {
   // non-quantized training (the quantized HOST path selects histogram kernels
   // host-side from per-leaf bit widths, which needs the classic readback
   // ordering).
-  // (cuda_plan key device_tree: a non-quantized tree inside the device tree's bound takes the complete device tree)
+  // (cuda_plan key device_tree: depth-limited non-quantized trees take the complete device tree)
   if (UseOneSyncPrefix() && !NonquantDeviceTreeUsable()) {
     growth_route_ = GrowthRoute::kOneSync;
     return TrainLevelWisePrefixOneSync(tree);
@@ -3549,10 +3547,6 @@ DeviceTreeReason CUDASingleGPUTreeLearner::DeviceTreeRefusal() const {
   if (!config_->use_quantized_grad) {
     if (!depth_limited) {
       return R::kNonquantSelective;
-    }
-    // the complete device tree's non-quantized bound (NonquantDeviceTreeShape)
-    if (depth > kNonquantDeviceTreeMaxDepth || config_->num_leaves > kNonquantDeviceTreeMaxLeaves) {
-      return R::kNonquantOnesync;
     }
   }
   if (finder != R::kNone) {
@@ -4032,10 +4026,9 @@ void CUDASingleGPUTreeLearner::PlanDeviceTreeChunks(const CUDATree* tree) {
   }
   const size_t budget = free_bytes / 2;
   int chunk = pairs;
-  // pair chunking serves the quantized device tree; a non-quantized tree (NonquantDeviceTreeShape's bound) keeps the
-  // whole search's scratch or, over the budget, its one-sync host flow (scratch_too_large), as before P4
-  const bool chunkable = config_->use_quantized_grad;
-  if (chunkable && (growth_bytes(pairs) > budget || bynode_cap < pairs)) {
+  // Pair chunking serves both quantized and non-quantized complete device trees so deep/wide levels
+  // fit inside the free-memory budget instead of falling back to the host level loop.
+  if (growth_bytes(pairs) > budget || bynode_cap < pairs) {
     // the most pairs within the budget (growth_bytes rises with the chunk) and the bynode offset cap, at least one
     chunk = 1;
     int lo = 2;
