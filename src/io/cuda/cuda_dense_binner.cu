@@ -15,7 +15,7 @@
 
 namespace Falcata {
 
-// defined in cuda_algorithms.cu
+// defined in cuda_device_probe.cu
 void CheckCUDADeviceSupportsThisBuild(int device_id);
 
 namespace {

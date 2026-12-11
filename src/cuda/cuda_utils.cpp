@@ -10,7 +10,7 @@
 
 namespace Falcata {
 
-// defined in cuda_algorithms.cu (needs nvcc's __CUDA_ARCH_LIST__)
+// defined in cuda_device_probe.cu (needs nvcc's __CUDA_ARCH_LIST__)
 void CheckCUDADeviceSupportsThisBuild(int device_id);
 
 void SynchronizeCUDADevice(const char* file, const int line) {

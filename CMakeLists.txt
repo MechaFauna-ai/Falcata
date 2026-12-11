@@ -878,6 +878,7 @@ set(
       src/io/cuda/cuda_tree.cpp
       src/cuda/cuda_utils.cpp
       src/cuda/cuda_driver_shim.cpp
+      src/cuda/cuda_device_probe.cu
       src/cuda/cuda_algorithms.cu
 )
 
@@ -1080,7 +1081,7 @@ if(USE_CUDA)
   )
   if(_falcata_arch_kinds_known)
     set_property(
-      SOURCE src/cuda/cuda_algorithms.cu
+      SOURCE src/cuda/cuda_device_probe.cu
       APPEND PROPERTY COMPILE_DEFINITIONS
         "FALCATA_CUDA_SASS_ARCHS=${FALCATA_CUDA_SASS_ARCH_LIST}"
         "FALCATA_CUDA_PTX_ARCHS=${FALCATA_CUDA_PTX_ARCH_LIST}"
