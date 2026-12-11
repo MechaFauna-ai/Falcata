@@ -199,7 +199,8 @@ __global__ void ReduceBlockMinMaxKernel(
   score_t* out_grad_min_block_buffer,
   score_t* out_grad_max_block_buffer,
   score_t* out_hess_min_block_buffer,
-  score_t* out_hess_max_block_buffer) {
+  score_t* out_hess_max_block_buffer,
+  score_t* nccl_minmax_buf) {
   PdlWaitForProducer();  // cuda_plan key pdl_level_chain: the kernel before it on the stream is complete and visible
   PdlLaunchDependents();  // cuda_plan key pdl_level_chain: the next kernel of the chain may get resident
   __shared__ score_t shared_mem_buffer[WARPSIZE];
@@ -223,10 +224,35 @@ __global__ void ReduceBlockMinMaxKernel(
   if (threadIdx.x == 0) {
     const score_t grad_abs_max = max(fabs(grad_min_val), fabs(grad_max_val));
     const score_t hess_abs_max = max(fabs(hess_min_val), fabs(hess_max_val));
-    out_grad_min_block_buffer[0] = 1.0f / (grad_abs_max / (grad_discretize_bins / 2));
-    out_grad_max_block_buffer[0] = (grad_abs_max / (grad_discretize_bins / 2));
-    out_hess_min_block_buffer[0] = 1.0f / (hess_abs_max / (grad_discretize_bins));
-    out_hess_max_block_buffer[0] = (hess_abs_max / (grad_discretize_bins));
+    const score_t inv_grad_scale = 1.0f / (grad_abs_max / (grad_discretize_bins / 2));
+    const score_t grad_scale = (grad_abs_max / (grad_discretize_bins / 2));
+    const score_t inv_hess_scale = 1.0f / (hess_abs_max / (grad_discretize_bins));
+    const score_t hess_scale = (hess_abs_max / (grad_discretize_bins));
+    out_grad_min_block_buffer[0] = inv_grad_scale;
+    out_grad_max_block_buffer[0] = grad_scale;
+    out_hess_min_block_buffer[0] = inv_hess_scale;
+    out_hess_max_block_buffer[0] = hess_scale;
+    if (nccl_minmax_buf != nullptr) {
+      nccl_minmax_buf[0] = inv_grad_scale;
+      nccl_minmax_buf[1] = inv_hess_scale;
+      nccl_minmax_buf[2] = grad_scale;
+      nccl_minmax_buf[3] = hess_scale;
+    }
+  }
+}
+
+__global__ void UnpackNCCLMinMaxKernel(
+  const score_t* nccl_minmax_buf,
+  score_t* out_grad_min_block_buffer,
+  score_t* out_hess_min_block_buffer,
+  score_t* out_grad_max_block_buffer,
+  score_t* out_hess_max_block_buffer) {
+  PdlLaunchDependents();  // cuda_plan key pdl_level_chain: the next kernel of the chain may get resident
+  if (threadIdx.x == 0) {
+    out_grad_min_block_buffer[0] = nccl_minmax_buf[0];
+    out_hess_min_block_buffer[0] = nccl_minmax_buf[1];
+    out_grad_max_block_buffer[0] = nccl_minmax_buf[2];
+    out_hess_max_block_buffer[0] = nccl_minmax_buf[3];
   }
 }
 
@@ -947,6 +973,9 @@ void CUDAGradientDiscretizer::DiscretizeGradientsForPlaneImpl(
       SynchronizeCUDADevice(__FILE__, __LINE__);
     }
   }
+  if (nccl_communicator_ != nullptr) {
+    EnsureNCCLResources();
+  }
   LaunchLevelChainKernel(use_precomputed_minmax ? pdl_reduce : pdl,
     ReduceBlockMinMaxKernel, dim3(1), dim3(CUDA_GRADIENT_DISCRETIZER_BLOCK_SIZE), 0, stream_,
     num_reduce_blocks_,
@@ -958,22 +987,31 @@ void CUDAGradientDiscretizer::DiscretizeGradientsForPlaneImpl(
     grad_min_block_buffer_.RawData(),
     grad_max_block_buffer_.RawData(),
     hess_min_block_buffer_.RawData(),
-    hess_max_block_buffer_.RawData());
-  if (device_syncs) {
+    hess_max_block_buffer_.RawData(),
+    nccl_communicator_ != nullptr ? nccl_minmax_buf_.RawData() : nullptr);
+  if (device_syncs && nccl_communicator_ == nullptr) {
     SynchronizeCUDADevice(__FILE__, __LINE__);
   }
 
   if (nccl_communicator_ != nullptr) {
-    SynchronizeCUDADevice(__FILE__, __LINE__);
-    cudaStream_t cuda_stream = CUDAStreamCreate();
+    CUDASUCCESS_OR_FATAL(cudaEventRecord(nccl_ready_event_, stream_));
+    CUDASUCCESS_OR_FATAL(cudaStreamWaitEvent(nccl_stream_, nccl_ready_event_, 0));
+    const ncclDataType_t score_nccl_type =
+        sizeof(score_t) == sizeof(double) ? ncclFloat64 : ncclFloat32;
+    score_t* minmax = nccl_minmax_buf_.RawData();
     NCCLGroupStart();
-    NCCLAllReduce<score_t>(grad_min_block_buffer_.RawDataReadOnly(), grad_min_block_buffer_.RawData(), 1, ncclFloat32, ncclMin, nccl_communicator_, cuda_stream);
-    NCCLAllReduce<score_t>(hess_min_block_buffer_.RawDataReadOnly(), hess_min_block_buffer_.RawData(), 1, ncclFloat32, ncclMin, nccl_communicator_, cuda_stream);
-    NCCLAllReduce<score_t>(grad_max_block_buffer_.RawDataReadOnly(), grad_max_block_buffer_.RawData(), 1, ncclFloat32, ncclMax, nccl_communicator_, cuda_stream);
-    NCCLAllReduce<score_t>(hess_max_block_buffer_.RawDataReadOnly(), hess_max_block_buffer_.RawData(), 1, ncclFloat32, ncclMax, nccl_communicator_, cuda_stream);
+    NCCLAllReduce<score_t>(minmax, minmax, 2, score_nccl_type, ncclMin, nccl_communicator_, nccl_stream_);
+    NCCLAllReduce<score_t>(minmax + 2, minmax + 2, 2, score_nccl_type, ncclMax, nccl_communicator_, nccl_stream_);
     NCCLGroupEnd();
-    SynchronizeCUDAStream(cuda_stream, __FILE__, __LINE__);
-    CUDAStreamDestroy(cuda_stream);
+    CUDASUCCESS_OR_FATAL(cudaEventRecord(nccl_done_event_, nccl_stream_));
+    CUDASUCCESS_OR_FATAL(cudaStreamWaitEvent(stream_, nccl_done_event_, 0));
+    UnpackNCCLMinMaxKernel<<<1, 1, 0, stream_>>>(
+      nccl_minmax_buf_.RawDataReadOnly(),
+      grad_min_block_buffer_.RawData(),
+      hess_min_block_buffer_.RawData(),
+      grad_max_block_buffer_.RawData(),
+      hess_max_block_buffer_.RawData());
+    CUDASUCCESS_OR_FATAL(cudaGetLastError());
   }
 
   if (robust_scale_) {
@@ -1220,6 +1258,33 @@ void CUDAGradientDiscretizer::DiscretizeGradientsForPlaneImpl(
     SynchronizeCUDADevice(__FILE__, __LINE__);
   }
   ++iter_;
+}
+
+CUDAGradientDiscretizer::~CUDAGradientDiscretizer() {
+  if (nccl_ready_event_ != nullptr) {
+    (void)cudaEventDestroy(nccl_ready_event_);
+  }
+  if (nccl_done_event_ != nullptr) {
+    (void)cudaEventDestroy(nccl_done_event_);
+  }
+  if (nccl_stream_ != nullptr) {
+    (void)cudaStreamDestroy(nccl_stream_);
+  }
+}
+
+void CUDAGradientDiscretizer::EnsureNCCLResources() {
+  if (nccl_stream_ == nullptr) {
+    nccl_stream_ = CUDAStreamCreateNonBlocking();
+  }
+  if (nccl_ready_event_ == nullptr) {
+    CUDASUCCESS_OR_FATAL(cudaEventCreateWithFlags(&nccl_ready_event_, cudaEventDisableTiming));
+  }
+  if (nccl_done_event_ == nullptr) {
+    CUDASUCCESS_OR_FATAL(cudaEventCreateWithFlags(&nccl_done_event_, cudaEventDisableTiming));
+  }
+  if (nccl_minmax_buf_.Size() < 4) {
+    nccl_minmax_buf_.Resize(4);
+  }
 }
 
 }  // namespace Falcata
