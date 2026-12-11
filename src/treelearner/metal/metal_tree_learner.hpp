@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <string>
 #include <vector>
 
 #include "../serial_tree_learner.h"
@@ -90,6 +91,8 @@ class MetalTreeLearner : public SerialTreeLearner {
 
   uint64_t tree_counter() const { return tree_counter_; }
   void SetTreeCounter(uint64_t tc) { tree_counter_ = tc; }
+  void SetErrorFeedbackClass(int class_id) { ef_class_override_ = class_id; }
+  void SyncSharedErrorFeedbackFrom(const MetalTreeLearner* src);
   ColSampler* mutable_col_sampler() { return &col_sampler_; }
 
   /*! \brief Estimate private per-slot Metal buffer memory in bytes (excluding shared dataset bins). */
@@ -163,6 +166,18 @@ class MetalTreeLearner : public SerialTreeLearner {
   uint32_t packed_flush_iters_ = 1u;
   uint64_t tree_counter_ = 0;
 
+  // Fixed-point sigma-delta error-feedback state (matching CUDA fixedpoint):
+  // Per-class int8 residuals [2*row] = hess, [2*row+1] = grad in units of 1/128 quantum.
+  // Slot 0 owns ef_residuals_; concurrent multiclass worker slots share a non-owning view.
+  std::vector<int8_t> ef_residuals_;
+  int8_t* ef_residuals_ptr_ = nullptr;
+  size_t ef_residuals_size_ = 0;
+  int ef_num_slots_ = 1;
+  int ef_class_override_ = -1;
+  std::string ef_quant_mode_;
+  int ef_qbins_ = 0;
+  int ef_seed_ = 0;
+
   // Env-gated phase profiler (FALCATA_METAL_PROFILE=1)
   struct ProfileStats {
     bool enabled = false;
@@ -180,6 +195,7 @@ class MetalTreeLearner : public SerialTreeLearner {
 
   void ExtractDatasetToMetal();
   void AttachSharedDatasetFrom(const MetalTreeLearner* src);
+  void ResetErrorFeedbackBuffer();
   void AllocateHistBuffers(int num_leaves);
   void AllocateDeviceTreeBuffers(int max_leaves, data_size_t num_data);
   void PrepareTreeGradients(const score_t* gradients, const score_t* hessians, bool gh_by_pos);

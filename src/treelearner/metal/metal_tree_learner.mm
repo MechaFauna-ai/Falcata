@@ -475,6 +475,7 @@ void MetalTreeLearner::Init(const Dataset* train_data, bool is_constant_hessian)
   } else {
     ExtractDatasetToMetal();
   }
+  ResetErrorFeedbackBuffer();
   AllocateHistBuffers(config_->num_leaves);
 
   if (prof_.enabled) {
@@ -577,8 +578,46 @@ size_t MetalTreeLearner::EstimateMulticlassSlotBytes() const {
   return hist_b + partial_b + row_b + split_b;
 }
 
+void MetalTreeLearner::SyncSharedErrorFeedbackFrom(const MetalTreeLearner* src) {
+  CHECK_NOTNULL(src);
+  ef_residuals_.clear();
+  ef_residuals_ptr_ = src->ef_residuals_ptr_;
+  ef_residuals_size_ = src->ef_residuals_size_;
+  ef_num_slots_ = src->ef_num_slots_;
+  ef_quant_mode_ = src->ef_quant_mode_;
+  ef_qbins_ = src->ef_qbins_;
+  ef_seed_ = src->ef_seed_;
+}
+
+void MetalTreeLearner::ResetErrorFeedbackBuffer() {
+  ef_quant_mode_ = config_->quant_mode;
+  ef_qbins_ = std::max(2, config_->num_grad_quant_bins);
+  ef_seed_ = config_->seed;
+  ef_num_slots_ = std::max(1, config_->num_class);
+  if (shared_dataset_src_ != nullptr) {
+    SyncSharedErrorFeedbackFrom(shared_dataset_src_);
+    return;
+  }
+  const bool need_ef = (ef_quant_mode_ == "fixedpoint") && (ef_qbins_ <= 128) && use_i32_hist_ && (num_data_ > 0);
+  if (need_ef) {
+    const size_t sz = static_cast<size_t>(ef_num_slots_) * static_cast<size_t>(num_data_) * 2ULL;
+    ef_residuals_.assign(sz, 0);
+    ef_residuals_ptr_ = ef_residuals_.data();
+    ef_residuals_size_ = sz;
+  } else {
+    ef_residuals_.clear();
+    ef_residuals_ptr_ = nullptr;
+    ef_residuals_size_ = 0;
+  }
+}
+
 void MetalTreeLearner::ResetIsConstantHessian(bool is_constant_hessian) {
-  is_constant_hessian_ = is_constant_hessian;
+  if (is_constant_hessian_ != is_constant_hessian) {
+    is_constant_hessian_ = is_constant_hessian;
+    if (shared_dataset_src_ == nullptr && !ef_residuals_.empty()) {
+      std::fill(ef_residuals_.begin(), ef_residuals_.end(), static_cast<int8_t>(0));
+    }
+  }
 }
 
 void MetalTreeLearner::ResetTrainingData(const Dataset* train_data, bool is_constant_hessian) {
@@ -602,6 +641,7 @@ void MetalTreeLearner::ResetTrainingDataInner(const Dataset* train_data,
   } else {
     ExtractDatasetToMetal();
   }
+  ResetErrorFeedbackBuffer();
   AllocateHistBuffers(config_->num_leaves);
   if (cegb_ != nullptr) {
     cegb_->Init();
@@ -618,6 +658,12 @@ void MetalTreeLearner::ResetConfig(const Config* config) {
     AllocateHistBuffers(config_->num_leaves);
   } else {
     config_ = config;
+  }
+  if (ef_quant_mode_ != config_->quant_mode ||
+      ef_qbins_ != std::max(2, config_->num_grad_quant_bins) ||
+      ef_seed_ != config_->seed ||
+      ef_num_slots_ != std::max(1, config_->num_class)) {
+    ResetErrorFeedbackBuffer();
   }
   col_sampler_.SetConfig(config_);
   if (num_features_ > 0) {
@@ -1024,10 +1070,13 @@ void MetalTreeLearner::PrepareTreeGradients(const score_t* gradients, const scor
     scale_h_ = 1.0 / h_step;
     inv_scale_h_ = h_step;
     {
-      const uint32_t max_qg = static_cast<uint32_t>(std::ceil(max_abs_g * scale_g_ + (is_stoch ? 1.0 : 0.0)));
+      // With sigma-delta error feedback (|ge| < 1.0) + subtractive dither (|phase| <= 0.5),
+      // quantized magnitudes can exceed max_abs * scale by up to 2 quanta.
+      const double margin = is_stoch ? 1.0 : (is_fixed ? 2.0 : 0.0);
+      const uint32_t max_qg = static_cast<uint32_t>(std::ceil(max_abs_g * scale_g_ + margin));
       const uint32_t max_qh = is_constant_hessian_
                                   ? 1u
-                                  : static_cast<uint32_t>(std::ceil(max_abs_h * scale_h_ + (is_stoch ? 1.0 : 0.0)));
+                                  : static_cast<uint32_t>(std::ceil(max_abs_h * scale_h_ + margin));
       const uint32_t safe_g = 32000u / std::max<uint32_t>(1u, max_qg);
       const uint32_t safe_h = 65000u / std::max<uint32_t>(1u, max_qh);
       const uint32_t safe_rows = std::min(safe_g, safe_h);
@@ -1054,69 +1103,82 @@ void MetalTreeLearner::PrepareTreeGradients(const score_t* gradients, const scor
         dst_pk[dst_i] = static_cast<uint32_t>(qg) + (static_cast<uint32_t>(qh) << 16);
       }
     } else {
+      // Fixed-point quantization with sigma-delta error feedback and fixed per-row
+      // subtractive dither (matching CUDA quant_mode="fixedpoint"). Plain round-to-nearest
+      // deterministically truncates sub-quantum gradients/hessians to zero (e.g. lower-weight
+      // rows under sample weights), causing severe cumulative bias. Out-of-bag rows are skipped
+      // naturally since only in-bag indices [0..n_used) are visited.
+      const int ef_slot_idx =
+          (ef_class_override_ >= 0 && ef_class_override_ < ef_num_slots_)
+              ? ef_class_override_
+              : static_cast<int>((tree_counter_ > 0 ? tree_counter_ - 1 : 0) %
+                                 static_cast<uint64_t>(std::max(1, ef_num_slots_)));
+      const size_t slot_stride = static_cast<size_t>(num_data_) * 2ULL;
+      int8_t* const ef_slot =
+          (ef_residuals_ptr_ != nullptr &&
+           static_cast<size_t>(ef_slot_idx + 1) * slot_stride <= ef_residuals_size_)
+              ? (ef_residuals_ptr_ + static_cast<size_t>(ef_slot_idx) * slot_stride)
+              : nullptr;
+      const uint64_t phase_seed =
+          static_cast<uint64_t>(config_->seed) * 0x9E3779B97F4A7C15ULL ^ 0x243F6A8885A308D3ULL;
       const float sg_f = static_cast<float>(scale_g_);
       if (is_constant_hessian_) {
-        if (!has_bag) {
-          #pragma omp parallel for num_threads(nthreads) schedule(static, 2048) if (n_used >= 4096)
-          for (data_size_t chunk = 0; chunk < n_used; chunk += 2048) {
-            data_size_t end = std::min(chunk + 2048, n_used);
-            data_size_t i = chunk;
-#if defined(__ARM_NEON) || defined(__aarch64__)
-            float32x4_t vsg = vdupq_n_f32(sg_f);
-            uint32x4_t vqh_hi = vdupq_n_u32(1u << 16);
-            for (; i + 4 <= end; i += 4) {
-              int32x4_t qg = vcvtnq_s32_f32(vmulq_f32(vld1q_f32(gradients + i), vsg));
-              vst1q_u32(dst_pk + i, vaddq_u32(vreinterpretq_u32_s32(qg), vqh_hi));
-            }
-#endif
-            for (; i < end; ++i) {
-              int qg = static_cast<int>(std::llrint(static_cast<double>(gradients[i]) * scale_g_));
-              dst_pk[i] = static_cast<uint32_t>(qg) + (1u << 16);
-            }
+        #pragma omp parallel for num_threads(nthreads) schedule(static, 1024) if (n_used >= 2048)
+        for (data_size_t i = 0; i < n_used; ++i) {
+          const data_size_t row = has_bag ? used_data_indices_[i] : i;
+          const data_size_t dst_i = (has_bag && gh_by_pos) ? i : row;
+          const float gv = gradients[row] * sg_f;
+          float ge = 0.0f;
+          float gphase = 0.0f;
+          if (ef_slot != nullptr) {
+            ge = static_cast<float>(ef_slot[2 * row + 1]) * 0.0078125f;
+            gphase = static_cast<float>(
+                SplitMixUnit(phase_seed ^ (static_cast<uint64_t>(row) * 0xD6E8FEB86659FD93ULL))) - 0.5f;
           }
-        } else {
-          #pragma omp parallel for num_threads(nthreads) schedule(static, 1024) if (n_used >= 2048)
-          for (data_size_t i = 0; i < n_used; ++i) {
-            data_size_t row = used_data_indices_[i];
-            data_size_t dst_i = gh_by_pos ? i : row;
-            int qg = static_cast<int>(std::llrint(static_cast<double>(gradients[row]) * scale_g_));
-            dst_pk[dst_i] = static_cast<uint32_t>(qg) + (1u << 16);
+          const float gx = gv + ge + gphase;
+          const int qg = (gx > 0.0f) ? static_cast<int>(static_cast<double>(gx) + 0.5)
+                                     : static_cast<int>(static_cast<double>(gx) - 0.5);
+          if (ef_slot != nullptr) {
+            int rg = static_cast<int>(std::llrint(static_cast<double>((gv + ge) - static_cast<float>(qg)) * 128.0));
+            rg = (rg > 127) ? 127 : ((rg < -127) ? -127 : rg);
+            ef_slot[2 * row + 1] = static_cast<int8_t>(rg);
           }
+          dst_pk[dst_i] = static_cast<uint32_t>(qg) + (1u << 16);
         }
       } else {
         const float sh_f = static_cast<float>(scale_h_);
-        if (!has_bag) {
-          #pragma omp parallel for num_threads(nthreads) schedule(static, 2048) if (n_used >= 4096)
-          for (data_size_t chunk = 0; chunk < n_used; chunk += 2048) {
-            data_size_t end = std::min(chunk + 2048, n_used);
-            data_size_t i = chunk;
-#if defined(__ARM_NEON) || defined(__aarch64__)
-            float32x4_t vsg = vdupq_n_f32(sg_f);
-            float32x4_t vsh = vdupq_n_f32(sh_f);
-            int32x4_t vzero = vdupq_n_s32(0);
-            for (; i + 4 <= end; i += 4) {
-              int32x4_t qg = vcvtnq_s32_f32(vmulq_f32(vld1q_f32(gradients + i), vsg));
-              int32x4_t qh = vmaxq_s32(vzero, vcvtnq_s32_f32(vmulq_f32(vld1q_f32(hessians + i), vsh)));
-              uint32x4_t packed = vaddq_u32(vreinterpretq_u32_s32(qg),
-                                            vshlq_n_u32(vreinterpretq_u32_s32(qh), 16));
-              vst1q_u32(dst_pk + i, packed);
-            }
-#endif
-            for (; i < end; ++i) {
-              int qg = static_cast<int>(std::llrint(static_cast<double>(gradients[i]) * scale_g_));
-              int qh = std::max(0, static_cast<int>(std::llrint(static_cast<double>(hessians[i]) * scale_h_)));
-              dst_pk[i] = static_cast<uint32_t>(qg) + (static_cast<uint32_t>(qh) << 16);
-            }
+        #pragma omp parallel for num_threads(nthreads) schedule(static, 1024) if (n_used >= 2048)
+        for (data_size_t i = 0; i < n_used; ++i) {
+          const data_size_t row = has_bag ? used_data_indices_[i] : i;
+          const data_size_t dst_i = (has_bag && gh_by_pos) ? i : row;
+          const float gv = gradients[row] * sg_f;
+          const float hv = hessians[row] * sh_f;
+          float ge = 0.0f;
+          float he = 0.0f;
+          float gphase = 0.0f;
+          float hphase = 0.0f;
+          if (ef_slot != nullptr) {
+            he = static_cast<float>(ef_slot[2 * row]) * 0.0078125f;
+            ge = static_cast<float>(ef_slot[2 * row + 1]) * 0.0078125f;
+            gphase = static_cast<float>(
+                SplitMixUnit(phase_seed ^ (static_cast<uint64_t>(row) * 0xD6E8FEB86659FD93ULL))) - 0.5f;
+            hphase = static_cast<float>(
+                SplitMixUnit((phase_seed + 1ULL) ^ (static_cast<uint64_t>(row) * 0xA5A3564E27F8862DULL))) - 0.5f;
           }
-        } else {
-          #pragma omp parallel for num_threads(nthreads) schedule(static, 1024) if (n_used >= 2048)
-          for (data_size_t i = 0; i < n_used; ++i) {
-            data_size_t row = used_data_indices_[i];
-            data_size_t dst_i = gh_by_pos ? i : row;
-            int qg = static_cast<int>(std::llrint(static_cast<double>(gradients[row]) * scale_g_));
-            int qh = std::max(0, static_cast<int>(std::llrint(static_cast<double>(hessians[row]) * scale_h_)));
-            dst_pk[dst_i] = static_cast<uint32_t>(qg) + (static_cast<uint32_t>(qh) << 16);
+          const float gx = gv + ge + gphase;
+          const int qg = (gx > 0.0f) ? static_cast<int>(static_cast<double>(gx) + 0.5)
+                                     : static_cast<int>(static_cast<double>(gx) - 0.5);
+          const float hx = hv + he + hphase;
+          const int qh = (hx > 0.0f) ? static_cast<int>(static_cast<double>(hx) + 0.5) : 0;
+          if (ef_slot != nullptr) {
+            int rg = static_cast<int>(std::llrint(static_cast<double>((gv + ge) - static_cast<float>(qg)) * 128.0));
+            rg = (rg > 127) ? 127 : ((rg < -127) ? -127 : rg);
+            int rh = static_cast<int>(std::llrint(static_cast<double>((hv + he) - static_cast<float>(qh)) * 128.0));
+            rh = (rh > 127) ? 127 : ((rh < -127) ? -127 : rh);
+            ef_slot[2 * row] = static_cast<int8_t>(rh);
+            ef_slot[2 * row + 1] = static_cast<int8_t>(rg);
           }
+          dst_pk[dst_i] = static_cast<uint32_t>(qg) + (static_cast<uint32_t>(qh) << 16);
         }
       }
     }
@@ -3746,6 +3808,7 @@ void MetalMulticlassTrainer::ResetConfig(const Config* config) {
   config_ = config;
   for (int slot = 1; slot < num_slots(); ++slot) {
     slots_[slot]->ResetConfig(config);
+    slots_[slot]->SyncSharedErrorFeedbackFrom(slots_[0]);
   }
 }
 
@@ -3809,6 +3872,7 @@ void MetalMulticlassTrainer::TrainRound(
     const int class_id = active_classes[idx];
     const size_t offset = static_cast<size_t>(class_id) * static_cast<size_t>(num_data);
     slots_[w]->SetTreeCounter(base_tc + static_cast<uint64_t>(idx) + 1ULL);
+    slots_[w]->SetErrorFeedbackClass(class_id);
     jobs[w] = slots_[w]->StartCompleteDeviceTreeAsync(
         gradients + offset, hessians + offset, feat_used_per_class[idx]);
     job_class[w] = class_id;
@@ -3819,6 +3883,7 @@ void MetalMulticlassTrainer::TrainRound(
     finalize_slot(idx % S);
   }
 
+  main->SetErrorFeedbackClass(-1);
   main->SetTreeCounter(base_tc + static_cast<uint64_t>(num_active));
 }
 

@@ -256,6 +256,16 @@ PARITY_CASES: List[CaseSpec] = [
         metric_tol=0.025,
     ),
     CaseSpec(
+        "quant_fixedpoint_multiclass",
+        objective="multiclass",
+        num_class=6,
+        rounds=20,
+        nan_frac=0.03,
+        quant_mode="fixedpoint",
+        extra_params={"bagging_fraction": 0.7, "bagging_freq": 1},
+        metric_tol=0.035,
+    ),
+    CaseSpec(
         "quant_stochastic",
         objective="binary",
         rounds=25,
@@ -515,6 +525,80 @@ def run_prediction_parity(cpu_only: bool = False) -> str:
     return f"checked {checked} prediction parity assertions ({target_device} vs cpu)"
 
 
+def run_fixedpoint_error_feedback_check(cpu_only: bool = False) -> str:
+    """Verify fixedpoint sigma-delta error feedback under skewed sample weights + init_score + bagging."""
+    n = 6000
+    m = 20
+    rng = np.random.default_rng(2026)
+    X = rng.standard_normal((n, m)).astype(np.float32)
+    init = (0.8 * rng.standard_normal(n)).astype(np.float64)
+    true_delta = 0.65 * X[:, 0] - 0.55 * X[:, 1] + 0.4 * X[:, 2] * X[:, 3] - 0.35 * np.maximum(X[:, 4], 0.0)
+    probs = 1.0 / (1.0 + np.exp(-np.clip(init + true_delta, -20.0, 20.0)))
+    y = (rng.random(n) < probs).astype(np.float32)
+
+    # Skewed weights (10% rows at 8.0, 90% at 1.0): plain round-to-nearest truncates small
+    # gradients/hessians on weight-1 rows to zero; sigma-delta error feedback stays unbiased.
+    w = np.where(rng.random(n) < 0.10, 8.0, 1.0).astype(np.float32)
+    k = int(n * 0.8)
+    X_tr, y_tr, w_tr, init_tr = X[:k], y[:k], w[:k], init[:k]
+    X_te, y_te, init_te = X[k:], y[k:], init[k:]
+
+    base_params: Dict[str, Any] = {
+        "objective": "binary",
+        "metric": "None",
+        "learning_rate": 0.05,
+        "num_leaves": 31,
+        "max_depth": 6,
+        "min_data_in_leaf": 32,
+        "bagging_fraction": 0.7,
+        "bagging_freq": 1,
+        "feature_fraction": 0.8,
+        "lambda_l2": 5.0,
+        "boost_from_average": False,
+        "num_threads": 4,
+        "seed": 42,
+        "deterministic": True,
+        "verbose": -1,
+    }
+
+    def _fit_ll(device: str, qm: str) -> Tuple[float, str]:
+        p = {**base_params, "device_type": device, "quant_mode": qm}
+        ds = lgb.Dataset(X_tr, label=y_tr, weight=w_tr, init_score=init_tr, params=p)
+        ds.construct()
+        bst = lgb.train(p, ds, num_boost_round=80)
+        raw = bst.predict(X_te, raw_score=True, device="cpu")
+        assert isinstance(raw, np.ndarray)
+        prob = np.clip(1.0 / (1.0 + np.exp(-np.clip(init_te + raw, -20.0, 20.0))), 1e-6, 1.0 - 1e-6)
+        logloss = float(-np.mean(y_te * np.log(prob) + (1.0 - y_te) * np.log(1.0 - prob)))
+        return logloss, _tree_md5(bst.model_to_string())
+
+    ll_cpu, _ = _fit_ll("cpu", "none")
+    if cpu_only:
+        return f"cpu weighted logloss={ll_cpu:.5f}"
+
+    ll_metal_fp, md5_1 = _fit_ll("metal", "fixedpoint")
+    _, md5_2 = _fit_ll("metal", "fixedpoint")
+    assert md5_1 == md5_2, f"Metal fixedpoint weighted determinism failed: {md5_1} != {md5_2}"
+    gap = ll_metal_fp - ll_cpu
+    assert abs(gap) <= 0.012, (
+        f"Metal fixedpoint weighted logloss={ll_metal_fp:.5f} vs cpu={ll_cpu:.5f} (gap={gap:+.5f} > 0.012)"
+    )
+
+    # Exercise reset_parameter on an active fixedpoint Booster on Metal.
+    p_init = {**base_params, "device_type": "metal", "quant_mode": "fixedpoint"}
+    ds_r = lgb.Dataset(X_tr, label=y_tr, weight=w_tr, init_score=init_tr, params=p_init)
+    ds_r.construct()
+    bst_r = lgb.Booster(params=p_init, train_set=ds_r)
+    for lr in (0.05, 0.03):
+        bst_r.reset_parameter({"learning_rate": lr})
+        for _ in range(5):
+            bst_r.update()
+    pred_r = bst_r.predict(X_te, raw_score=True, device="cpu")
+    assert isinstance(pred_r, np.ndarray)
+    assert np.all(np.isfinite(pred_r))
+    return f"cpu ll={ll_cpu:.5f}, metal fp ll={ll_metal_fp:.5f} (gap={gap:+.5f}), md5={md5_1[:10]}"
+
+
 # ---------------------------------------------------------------------------
 # Pytest entrypoints
 # ---------------------------------------------------------------------------
@@ -535,6 +619,10 @@ def test_metal_serialization_interop() -> None:
 
 def test_metal_prediction_parity() -> None:
     run_prediction_parity(cpu_only=_is_cpu_only())
+
+
+def test_metal_fixedpoint_error_feedback() -> None:
+    run_fixedpoint_error_feedback_check(cpu_only=_is_cpu_only())
 
 
 # ---------------------------------------------------------------------------
@@ -563,6 +651,7 @@ def main() -> int:
     tests.append(("determinism", lambda: run_determinism_check(cpu_only=cpu_only)))
     tests.append(("serialization_interop", lambda: run_serialization_interop(cpu_only=cpu_only)))
     tests.append(("prediction_parity", lambda: run_prediction_parity(cpu_only=cpu_only)))
+    tests.append(("fixedpoint_error_feedback", lambda: run_fixedpoint_error_feedback_check(cpu_only=cpu_only)))
 
     passed = 0
     failed = 0
