@@ -1,0 +1,401 @@
+# coding: utf-8
+"""Tests for oblivious (symmetric) trees (tree_growth='oblivious') on CPU, CUDA, FALB, and Batched Ensembles."""
+
+import tempfile
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+import falcata as flc
+
+
+def _assert_tree_is_oblivious(tree_structure, expected_max_depth=None):
+    """Verify every internal node at depth d shares the identical split condition and all leaves share depth D."""
+    if "leaf_value" in tree_structure:
+        return 0
+    level_nodes = [tree_structure]
+    depth = 0
+    while level_nodes:
+        if all("leaf_value" in n for n in level_nodes):
+            break
+        assert all("split_feature" in n for n in level_nodes), f"Mixed leaf and internal nodes at depth {depth}"
+        ref = level_nodes[0]
+        ref_key = (
+            ref["split_feature"],
+            ref["decision_type"],
+            ref["threshold"],
+            ref.get("default_left", True),
+        )
+        next_level = []
+        for node in level_nodes:
+            key = (
+                node["split_feature"],
+                node["decision_type"],
+                node["threshold"],
+                node.get("default_left", True),
+            )
+            assert key == ref_key, f"Depth {depth} mismatch: {key} != {ref_key}"
+            next_level.append(node["left_child"])
+            next_level.append(node["right_child"])
+        level_nodes = next_level
+        depth += 1
+    assert len(level_nodes) == (1 << depth)
+    if expected_max_depth is not None:
+        assert depth <= expected_max_depth
+    return depth
+
+
+def _make_regression(n=2000, p=16, seed=42):
+    rng = np.random.default_rng(seed)
+    X = rng.normal(size=(n, p)).astype(np.float32)
+    y = (
+        2.0 * np.sin(X[:, 0] * 1.5)
+        + 1.5 * X[:, 1] * X[:, 2]
+        - 1.2 * X[:, 3]
+        + 0.8 * (X[:, 4] > 0.2).astype(np.float32) * X[:, 5]
+        + rng.normal(scale=0.3, size=n)
+    ).astype(np.float32)
+    return X, y
+
+
+def _make_binary(n=2000, p=16, seed=7):
+    rng = np.random.default_rng(seed)
+    X = rng.normal(size=(n, p)).astype(np.float32)
+    logits = 1.4 * X[:, 0] - 1.1 * X[:, 1] * X[:, 2] + 0.9 * np.sin(X[:, 3]) - 0.5 * X[:, 4]
+    probs = 1.0 / (1.0 + np.exp(-logits))
+    y = (rng.uniform(size=n) < probs).astype(np.float32)
+    return X, y
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+@pytest.mark.parametrize("depth", [1, 3, 6])
+def test_oblivious_structure_regression(device, depth):
+    X, y = _make_regression(n=1500, p=12, seed=11)
+    dtrain = flc.Dataset(X, label=y)
+    params = {
+        "objective": "regression",
+        "device_type": device,
+        "tree_growth": "oblivious",
+        "max_depth": depth,
+        "learning_rate": 0.1,
+        "min_data_in_leaf": 10,
+        "verbose": -1,
+    }
+    booster = flc.train(params, dtrain, num_boost_round=15)
+    dump = booster.dump_model()
+    assert len(dump["tree_info"]) == 15
+    for info in dump["tree_info"]:
+        d = _assert_tree_is_oblivious(info["tree_structure"], expected_max_depth=depth)
+        assert d == depth
+    preds = booster.predict(X)
+    rmse = float(np.sqrt(np.mean((preds - y) ** 2)))
+    base_rmse = float(np.std(y))
+    threshold = {1: 0.85, 3: 0.72, 6: 0.65}[depth]
+    assert rmse < base_rmse * threshold
+
+
+def test_oblivious_cpu_cuda_parity_regression_and_binary():
+    Xr, yr = _make_regression(n=1600, p=12, seed=101)
+    for obj, X, y in [
+        ("regression", Xr, yr),
+        ("binary", *_make_binary(n=1600, p=12, seed=202)),
+    ]:
+        base_params = {
+            "objective": obj,
+            "tree_growth": "oblivious",
+            "max_depth": 5,
+            "learning_rate": 0.1,
+            "min_data_in_leaf": 15,
+            "lambda_l2": 1.0,
+            "verbose": -1,
+            "seed": 42,
+        }
+        m_cpu = flc.train(
+            {**base_params, "device_type": "cpu"},
+            flc.Dataset(X, label=y),
+            num_boost_round=20,
+        )
+        m_gpu = flc.train(
+            {**base_params, "device_type": "cuda"},
+            flc.Dataset(X, label=y),
+            num_boost_round=20,
+        )
+        p_cpu = m_cpu.predict(X)
+        p_gpu = m_gpu.predict(X)
+        corr = float(np.corrcoef(p_cpu, p_gpu)[0, 1])
+        assert corr > 0.999, f"CPU/CUDA parity corr too low for {obj}: {corr}"
+        max_diff = float(np.max(np.abs(p_cpu - p_gpu)))
+        assert max_diff < 1e-2, f"CPU/CUDA max diff too large for {obj}: {max_diff}"
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+def test_oblivious_multiclass_and_missing_and_categorical(device):
+    rng = np.random.default_rng(33)
+    n = 1800
+    X = rng.normal(size=(n, 10)).astype(np.float32)
+    # Inject NaNs in col 0 and 1, categorical codes in col 8 (4 cats) and col 9 (12 cats).
+    X[rng.uniform(size=n) < 0.15, 0] = np.nan
+    X[rng.uniform(size=n) < 0.10, 1] = np.nan
+    c1 = rng.integers(0, 4, size=n).astype(np.float32)
+    c2 = rng.integers(0, 12, size=n).astype(np.float32)
+    X[:, 8] = c1
+    X[:, 9] = c2
+    scores = np.column_stack(
+        [
+            np.nan_to_num(X[:, 0]) + 0.8 * (c1 == 1) - 0.6 * (c2 >= 6),
+            np.nan_to_num(X[:, 1]) - 0.9 * (c1 == 2) + 0.7 * (c2 < 4),
+            -np.nan_to_num(X[:, 0]) + 0.5 * X[:, 2] + 0.9 * (c1 == 3),
+        ]
+    )
+    y = np.argmax(scores, axis=1).astype(np.float32)
+
+    dtrain = flc.Dataset(X, label=y, categorical_feature=[8, 9])
+    params = {
+        "objective": "multiclass",
+        "num_class": 3,
+        "device_type": device,
+        "growing_strategy": "symmetric",  # alias check
+        "max_depth": 4,
+        "learning_rate": 0.15,
+        "min_data_in_leaf": 15,
+        "verbose": -1,
+    }
+    booster = flc.train(params, dtrain, num_boost_round=12)
+    dump = booster.dump_model()
+    for info in dump["tree_info"]:
+        _assert_tree_is_oblivious(info["tree_structure"], expected_max_depth=4)
+    probs = booster.predict(X)
+    assert probs.shape == (n, 3)
+    acc = float(np.mean(np.argmax(probs, axis=1) == y))
+    assert acc > 0.75
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+def test_oblivious_extra_trees_regularization_and_rf(device):
+    X, y = _make_regression(n=1200, p=14, seed=55)
+    params = {
+        "objective": "regression",
+        "device_type": device,
+        "tree_growth": "oblivious",
+        "max_depth": 4,
+        "extra_trees": True,
+        "lambda_l1": 0.5,
+        "lambda_l2": 2.0,
+        "path_smooth": 1.0,
+        "max_delta_step": 1.5,
+        "feature_fraction": 0.75,
+        "feature_fraction_bynode": 0.75,
+        "bagging_fraction": 0.8,
+        "bagging_freq": 1,
+        "verbose": -1,
+        "seed": 123,
+    }
+    booster = flc.train(params, flc.Dataset(X, label=y), num_boost_round=10)
+    for info in booster.dump_model()["tree_info"]:
+        _assert_tree_is_oblivious(info["tree_structure"], expected_max_depth=4)
+
+    rf_params = {
+        "boosting_type": "rf",
+        "objective": "regression",
+        "device_type": device,
+        "tree_growth": "oblivious",
+        "max_depth": 4,
+        "bagging_fraction": 0.8,
+        "bagging_freq": 1,
+        "feature_fraction": 0.8,
+        "verbose": -1,
+        "seed": 7,
+    }
+    rf = flc.train(rf_params, flc.Dataset(X, label=y), num_boost_round=10)
+    for info in rf.dump_model()["tree_info"]:
+        _assert_tree_is_oblivious(info["tree_structure"], expected_max_depth=4)
+    rf_preds = rf.predict(X)
+    assert float(np.sqrt(np.mean((rf_preds - y) ** 2))) < float(np.std(y)) * 0.8
+
+
+def test_oblivious_falb_text_serialization_and_shap():
+    X, y = _make_regression(n=1000, p=10, seed=99)
+    booster = flc.train(
+        {
+            "objective": "regression",
+            "device_type": "cuda",
+            "tree_growth": "oblivious",
+            "max_depth": 3,
+            "learning_rate": 0.1,
+            "min_data_in_leaf": 20,
+            "verbose": -1,
+        },
+        flc.Dataset(X, label=y),
+        num_boost_round=12,
+    )
+    preds_ref = booster.predict(X)
+    preds_f64 = booster.predict(X.astype(np.float64))
+    np.testing.assert_allclose(preds_ref, preds_f64, rtol=1e-6, atol=1e-6)
+
+    with tempfile.TemporaryDirectory() as tmp:
+        txt_path = str(Path(tmp) / "oblivious.txt")
+        falb_path = str(Path(tmp) / "oblivious.falb")
+        booster.save_model(txt_path, format="txt")
+        booster.save_model(falb_path, format="falb")
+
+        m_txt = flc.Booster(model_file=txt_path)
+        m_falb = flc.Booster(model_file=falb_path)
+        np.testing.assert_allclose(m_txt.predict(X), preds_ref, rtol=1e-12, atol=1e-12)
+        np.testing.assert_allclose(m_falb.predict(X), preds_ref, rtol=1e-12, atol=1e-12)
+
+    # TreeSHAP (pred_contrib) sum == prediction
+    contrib = booster.predict(X[:64], pred_contrib=True)
+    assert contrib.shape == (64, X.shape[1] + 1)
+    np.testing.assert_allclose(contrib.sum(axis=1), preds_ref[:64], rtol=1e-5, atol=1e-5)
+
+    # trees_to_dataframe & feature_importance work cleanly
+    df = booster.trees_to_dataframe()
+    assert len(df) > 0
+    imp = booster.feature_importance(importance_type="gain")
+    assert imp.sum() > 0.0
+
+
+def test_oblivious_in_batched_ensemble_heterogeneous_and_cv():
+    X, y = _make_binary(n=2000, p=14, seed=77)
+    X_tr, y_tr = X[:1600], y[:1600]
+    X_te, y_te = X[1600:], y[1600:]
+    dtrain = flc.Dataset(X_tr, label=y_tr).construct()
+
+    # Heterogeneous GPU Batched Ensemble mixing leaf-wise and oblivious members on one shared Dataset!
+    ens = flc.Ensemble(
+        params={
+            "objective": "binary",
+            "device_type": "cuda",
+            "learning_rate": 0.1,
+            "min_data_in_leaf": 15,
+            "verbose": -1,
+        },
+        members=flc.Bags(k=4, rows=flc.Subsample(0.85), base_seed=13),
+        overrides={
+            "tree_growth": ["leaf_wise", "oblivious", "leaf_wise", "oblivious"],
+            "max_depth": [5, 5, 6, 6],
+        },
+    )
+    ens.fit(dtrain, num_boost_round=40)
+    assert len(ens.boosters_) == 4
+
+    # Verify members 1 and 3 are strictly oblivious while members 0 and 2 are trained leaf-wise.
+    for idx in (1, 3):
+        dump = ens.boosters_[idx].dump_model()
+        for info in dump["tree_info"]:
+            _assert_tree_is_oblivious(info["tree_structure"], expected_max_depth=6)
+
+    preds = ens.predict(X_te)
+    assert preds.shape == (len(X_te),)
+    # Verify held-out predictions beat chance comfortably and leaf-wise vs oblivious members differ
+    acc = float(np.mean((preds >= 0.5) == y_te))
+    assert acc > 0.65
+    p_lw = ens.boosters_[0].predict(X_te)
+    p_ob = ens.boosters_[1].predict(X_te)
+    assert float(np.corrcoef(p_lw, p_ob)[0, 1]) < 0.995
+
+    # Batched GPU CV with tree_growth="oblivious"
+    cv_res = flc.cv(
+        {
+            "objective": "binary",
+            "device_type": "cuda",
+            "tree_growth": "oblivious",
+            "max_depth": 4,
+            "learning_rate": 0.1,
+            "verbose": -1,
+        },
+        dtrain,
+        num_boost_round=15,
+        nfold=3,
+        seed=42,
+    )
+    assert len(cv_res) > 0
+
+
+def test_oblivious_validation_errors():
+    X, y = _make_regression(n=200, p=6, seed=1)
+    dtrain = flc.Dataset(X, label=y)
+    with pytest.raises(flc.basic.FalcataError, match="Unknown tree_growth"):
+        flc.train({"tree_growth": "not_a_strategy", "verbose": -1}, dtrain, num_boost_round=1)
+    with pytest.raises(flc.basic.FalcataError, match="max_depth"):
+        flc.train(
+            {"tree_growth": "oblivious", "max_depth": 13, "verbose": -1},
+            dtrain,
+            num_boost_round=1,
+        )
+    with pytest.raises(flc.basic.FalcataError, match="linear_tree"):
+        flc.train(
+            {"tree_growth": "oblivious", "linear_tree": True, "verbose": -1},
+            dtrain,
+            num_boost_round=1,
+        )
+
+
+def test_oblivious_nonzero_most_freq_bin_cpu_cuda_parity():
+    rng = np.random.default_rng(123)
+    n = 1000
+    # Feature 0 is dominated (~70%) by a nonzero middle value (5.0) so its
+    # GetMostFreqBin() is strictly nonzero and offset == 0 -> requires FixHistogram.
+    x0 = np.full(n, 5.0, dtype=np.float32)
+    mask_low = rng.random(n) < 0.15
+    mask_high = (~mask_low) & (rng.random(n) < 0.18)
+    x0[mask_low] = rng.uniform(0.0, 2.0, size=int(mask_low.sum())).astype(np.float32)
+    x0[mask_high] = rng.uniform(8.0, 10.0, size=int(mask_high.sum())).astype(np.float32)
+    x1 = rng.normal(size=n).astype(np.float32)
+    X = np.column_stack([x0, x1])
+    y = np.where(x0 < 3.0, -2.0, np.where(x0 > 7.0, 2.0, 0.0)) + 0.2 * x1
+
+    common = {
+        "objective": "regression",
+        "tree_growth": "oblivious",
+        "max_depth": 4,
+        "min_data_in_leaf": 10,
+        "learning_rate": 0.2,
+        "verbose": -1,
+    }
+    b_cpu = flc.train({**common, "device_type": "cpu"}, flc.Dataset(X, label=y), num_boost_round=5)
+    b_gpu = flc.train({**common, "device_type": "cuda"}, flc.Dataset(X, label=y), num_boost_round=5)
+    np.testing.assert_allclose(b_cpu.predict(X), b_gpu.predict(X), rtol=1e-6, atol=1e-6)
+
+
+def test_oblivious_bounded_histogram_pool_size_matches_unbounded():
+    # With 80 dense features and max_bin=255, one histogram slot is ~326 KB, so
+    # histogram_pool_size=1.0 MB holds only ~3 slots (< 16 leaves at depth 4).
+    X, y = _make_regression(n=1200, p=80, seed=41)
+    common = {
+        "objective": "regression",
+        "device_type": "cpu",
+        "tree_growth": "oblivious",
+        "max_depth": 5,
+        "min_data_in_leaf": 10,
+        "learning_rate": 0.1,
+        "verbose": -1,
+    }
+    b_unbounded = flc.train({**common, "histogram_pool_size": -1}, flc.Dataset(X, label=y), num_boost_round=4)
+    b_bounded = flc.train({**common, "histogram_pool_size": 1.0}, flc.Dataset(X, label=y), num_boost_round=4)
+    np.testing.assert_allclose(b_bounded.predict(X), b_unbounded.predict(X), rtol=1e-10, atol=1e-10)
+
+
+def test_oblivious_path_smooth_matches_split_gain_math_and_cuda_parity():
+    X, y = _make_binary(n=1200, p=8, seed=99)
+    common = {
+        "objective": "binary",
+        "tree_growth": "oblivious",
+        "max_depth": 4,
+        "min_data_in_leaf": 15,
+        "lambda_l2": 2.0,
+        "max_delta_step": 0.8,
+        "path_smooth": 10.0,
+        "learning_rate": 0.1,
+        "verbose": -1,
+    }
+    b_cpu = flc.train({**common, "device_type": "cpu"}, flc.Dataset(X, label=y), num_boost_round=5)
+    b_gpu = flc.train({**common, "device_type": "cuda"}, flc.Dataset(X, label=y), num_boost_round=5)
+    np.testing.assert_allclose(b_cpu.predict(X), b_gpu.predict(X), rtol=1e-6, atol=1e-6)
+
+    # Also verify depth-1 stump matches standard leaf_wise path_smooth output exactly on CPU!
+    stump = {**common, "device_type": "cpu", "max_depth": 1, "num_leaves": 2}
+    b_ob = flc.train(stump, flc.Dataset(X, label=y), num_boost_round=1)
+    b_lw = flc.train({**stump, "tree_growth": "leaf_wise"}, flc.Dataset(X, label=y), num_boost_round=1)
+    np.testing.assert_allclose(b_ob.predict(X), b_lw.predict(X), rtol=1e-6, atol=1e-6)

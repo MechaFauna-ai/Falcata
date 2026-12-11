@@ -149,6 +149,12 @@ default = `scalar`, type = enum, options: `scalar`, `vector_leaf`
 - `scalar` is the production path and remains the default
 - `vector_leaf` with `objective=multi_regression` and `num_class` targets trains ONE shared-structure tree per iteration whose leaves hold a vector of outputs (CUDA only, L2 loss, up to 16 targets); with `objective=regression` it exposes the T=1 model and prediction plumbing
 
+#### tree_growth
+
+default = `leaf_wise`, type = enum, options: `leaf_wise`, `oblivious`, aliases: `growing_strategy`
+
+- tree growth strategy: `leaf_wise` (default LightGBM best-first) or `oblivious` (symmetric trees where all nodes at the same depth share one split condition, as in TF-DF/YDF `OBLIVIOUS` and CatBoost)
+
 #### num_threads
 
 default = `0`, type = int, aliases: `num_thread`, `nthread`, `nthreads`, `n_jobs`

@@ -106,6 +106,8 @@ class FeatureHistogram {
   }
 
   hist_t* RawData() { return data_; }
+  const hist_t* RawData() const { return data_; }
+  const FeatureMetainfo* meta() const { return meta_; }
 
   /*!
    * \brief Subtract current histograms with other
@@ -1101,6 +1103,8 @@ class HistogramPool {
     last_used_time_[slot] = ++cur_time_;
     inverse_mapper_[slot] = dst_idx;
   }
+
+  int cache_size() const { return cache_size_; }
 
  private:
   std::vector<std::unique_ptr<FeatureHistogram[]>> pool_;

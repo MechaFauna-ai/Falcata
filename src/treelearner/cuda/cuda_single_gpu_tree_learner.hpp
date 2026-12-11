@@ -26,6 +26,7 @@
 #include "cuda_linear_gram_ozaki2.hpp"
 
 #include "cuda_gradient_discretizer.hpp"
+#include "cuda_oblivious_tree.hpp"
 #include "../serial_tree_learner.h"
 
 namespace Falcata {
@@ -1296,6 +1297,9 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
   std::unique_ptr<CUDABestSplitFinder> cuda_best_split_finder_;
   // gradient discretizer for quantized training
   std::unique_ptr<CUDAGradientDiscretizer> cuda_gradient_discretizer_;
+  // native GPU oblivious (symmetric) tree trainer (lazily constructed when tree_growth=oblivious)
+  std::unique_ptr<CUDAObliviousTreeTrainer> cuda_oblivious_trainer_;
+  uint64_t cuda_oblivious_tree_counter_ = 0;
 
   std::vector<int> leaf_best_split_feature_;
   // FALCATA_DEBUG=bynode only: the per-node feature mask each leaf was last searched with

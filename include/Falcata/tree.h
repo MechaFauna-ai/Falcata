@@ -263,6 +263,19 @@ class Tree {
   inline int num_cat() const { return num_cat_; }
 
   /*!
+  * \brief Return true iff this tree is a complete oblivious (symmetric) binary tree of depth D >= 1
+  *        (exactly 2^D leaves all at depth D, and every internal node at depth d shares the identical
+  *        split feature, decision type, and numerical threshold / categorical bitset).
+  * \param out_depth Optional output receiving D.
+  * \param out_level_nodes Optional output receiving length-D representative internal node index per depth.
+  * \param out_bit_to_leaf Optional output receiving length-2^D map from bit-path index
+  *        (updated as idx = (idx << 1) | go_right across d = 0..D-1) to Tree leaf index.
+  */
+  bool IsOblivious(int* out_depth = nullptr,
+                   std::vector<int>* out_level_nodes = nullptr,
+                   std::vector<int>* out_bit_to_leaf = nullptr) const;
+
+  /*!
   * \brief The split nodes a row passes on its way to a leaf, on average: the training rows through each split node over
   *        the rows at the root (each split node's share of the data), or the mean depth of the leaves when the tree
   *        has no row counts (a model saved without them). The cost a predictor pays per row and tree.
