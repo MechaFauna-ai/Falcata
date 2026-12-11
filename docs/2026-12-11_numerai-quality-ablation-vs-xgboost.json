@@ -1,0 +1,305 @@
+{
+    "date": "2026-12-11",
+    "issue": "https://github.com/MechaFauna-ai/Falcata/issues/851",
+    "hardware": {
+        "gpu": "NVIDIA GeForce RTX 5090 (32 GiB, sm_120)",
+        "cuda_toolkit": "13.5.37"
+    },
+    "software": {
+        "falcata_commit": "78338965d",
+        "xgboost_version": "3.4.2"
+    },
+    "dataset": {
+        "source": "numerai v6.0 train+validation",
+        "n_rows": 6922926,
+        "n_features": 1039,
+        "train_rows": 5573322,
+        "test_rows": 1349604,
+        "n_eras": 1234,
+        "test_eras": 200,
+        "embargo_eras": 10,
+        "first_date": "2003-01-03",
+        "last_date": "2026-08-21",
+        "dropped": [
+            "feature_country"
+        ]
+    },
+    "regime": {
+        "objective": "regression / reg:squarederror",
+        "learning_rate": 0.01,
+        "max_depth": 5,
+        "num_leaves": 32,
+        "max_bin": 255,
+        "default_rounds": 2000,
+        "default_colsample": 0.1,
+        "zero_sampling_rounds": 500,
+        "zero_sampling_colsample": 1.0
+    },
+    "dataset_construct_s": {
+        "falcata": 10.77,
+        "xgboost": 354.41
+    },
+    "runs": [
+        {
+            "lib": "falcata",
+            "name": "flc_noquant_def_s42",
+            "train_s": 12.76,
+            "corr_mean": 0.030731,
+            "corr_std": 0.019031,
+            "sharpe": 1.6148,
+            "rmse": 0.223582
+        },
+        {
+            "lib": "falcata",
+            "name": "flc_noquant_def_s43",
+            "train_s": 14.89,
+            "corr_mean": 0.030802,
+            "corr_std": 0.019737,
+            "sharpe": 1.5606,
+            "rmse": 0.223577
+        },
+        {
+            "lib": "falcata",
+            "name": "flc_noquant_def_s44",
+            "train_s": 12.97,
+            "corr_mean": 0.030778,
+            "corr_std": 0.020319,
+            "sharpe": 1.5147,
+            "rmse": 0.223579
+        },
+        {
+            "lib": "falcata",
+            "name": "flc_noquant_l2=1_md=20_s42",
+            "train_s": 11.07,
+            "corr_mean": 0.030756,
+            "corr_std": 0.019257,
+            "sharpe": 1.5972,
+            "rmse": 0.223581
+        },
+        {
+            "lib": "falcata",
+            "name": "flc_noquant_l2=0_md=1_s42",
+            "train_s": 14.97,
+            "corr_mean": 0.030592,
+            "corr_std": 0.019914,
+            "sharpe": 1.5362,
+            "rmse": 0.223584
+        },
+        {
+            "lib": "falcata",
+            "name": "flc_noquant_xgbdef_s42",
+            "train_s": 10.94,
+            "corr_mean": 0.030777,
+            "corr_std": 0.019002,
+            "sharpe": 1.6197,
+            "rmse": 0.223582
+        },
+        {
+            "lib": "falcata",
+            "name": "flc_noquant_xgbdef_s43",
+            "train_s": 12.21,
+            "corr_mean": 0.031153,
+            "corr_std": 0.019281,
+            "sharpe": 1.6157,
+            "rmse": 0.223574
+        },
+        {
+            "lib": "falcata",
+            "name": "flc_noquant_xgbdef_s44",
+            "train_s": 12.48,
+            "corr_mean": 0.03072,
+            "corr_std": 0.020231,
+            "sharpe": 1.5184,
+            "rmse": 0.22358
+        },
+        {
+            "lib": "falcata",
+            "name": "flc_stoch4_def_s42",
+            "train_s": 6.53,
+            "corr_mean": 0.031029,
+            "corr_std": 0.018983,
+            "sharpe": 1.6346,
+            "rmse": 0.223579
+        },
+        {
+            "lib": "falcata",
+            "name": "flc_stoch4_def_s43",
+            "train_s": 6.43,
+            "corr_mean": 0.030676,
+            "corr_std": 0.018755,
+            "sharpe": 1.6356,
+            "rmse": 0.22358
+        },
+        {
+            "lib": "falcata",
+            "name": "flc_stoch4_def_s44",
+            "train_s": 6.38,
+            "corr_mean": 0.031417,
+            "corr_std": 0.020029,
+            "sharpe": 1.5686,
+            "rmse": 0.223573
+        },
+        {
+            "lib": "falcata",
+            "name": "flc_stoch64_def_s42",
+            "train_s": 6.37,
+            "corr_mean": 0.030393,
+            "corr_std": 0.018941,
+            "sharpe": 1.6047,
+            "rmse": 0.223583
+        },
+        {
+            "lib": "falcata",
+            "name": "flc_stoch4_renew_def_s42",
+            "train_s": 15.16,
+            "corr_mean": 0.030663,
+            "corr_std": 0.019552,
+            "sharpe": 1.5683,
+            "rmse": 0.223579
+        },
+        {
+            "lib": "falcata",
+            "name": "flc_stoch4_xgbdef_s42",
+            "train_s": 7.72,
+            "corr_mean": 0.03078,
+            "corr_std": 0.019193,
+            "sharpe": 1.6036,
+            "rmse": 0.22358
+        },
+        {
+            "lib": "falcata",
+            "name": "flc_fixed64_def_s42",
+            "train_s": 6.85,
+            "corr_mean": 0.030534,
+            "corr_std": 0.018912,
+            "sharpe": 1.6145,
+            "rmse": 0.223583
+        },
+        {
+            "lib": "falcata",
+            "name": "flc_fixed64_xgbdef_s42",
+            "train_s": 6.84,
+            "corr_mean": 0.030194,
+            "corr_std": 0.01977,
+            "sharpe": 1.5272,
+            "rmse": 0.223586
+        },
+        {
+            "lib": "falcata",
+            "name": "flc_noquant_cs1_l2=1_md=1_500r",
+            "train_s": 19.21,
+            "corr_mean": 0.023083,
+            "corr_std": 0.019463,
+            "sharpe": 1.186,
+            "rmse": 0.223609
+        },
+        {
+            "lib": "falcata",
+            "name": "flc_stoch4_cs1_l2=1_md=1_500r",
+            "train_s": 9.59,
+            "corr_mean": 0.023468,
+            "corr_std": 0.019083,
+            "sharpe": 1.2298,
+            "rmse": 0.223607
+        },
+        {
+            "lib": "falcata",
+            "name": "flc_fixed64_cs1_l2=1_md=1_500r",
+            "train_s": 9.6,
+            "corr_mean": 0.023167,
+            "corr_std": 0.019631,
+            "sharpe": 1.1801,
+            "rmse": 0.223608
+        },
+        {
+            "lib": "xgboost",
+            "name": "xgb_def_s42",
+            "train_s": 158.47,
+            "corr_mean": 0.030729,
+            "corr_std": 0.019451,
+            "sharpe": 1.5798,
+            "rmse": 0.223578
+        },
+        {
+            "lib": "xgboost",
+            "name": "xgb_def_s43",
+            "train_s": 119.56,
+            "corr_mean": 0.030394,
+            "corr_std": 0.019405,
+            "sharpe": 1.5663,
+            "rmse": 0.223581
+        },
+        {
+            "lib": "xgboost",
+            "name": "xgb_def_s44",
+            "train_s": 119.73,
+            "corr_mean": 0.030729,
+            "corr_std": 0.01888,
+            "sharpe": 1.6276,
+            "rmse": 0.223578
+        },
+        {
+            "lib": "xgboost",
+            "name": "xgb_flcdef_s42",
+            "train_s": 119.7,
+            "corr_mean": 0.030939,
+            "corr_std": 0.019584,
+            "sharpe": 1.5798,
+            "rmse": 0.223576
+        },
+        {
+            "lib": "xgboost",
+            "name": "xgb_flcdef_s43",
+            "train_s": 120.58,
+            "corr_mean": 0.029806,
+            "corr_std": 0.019931,
+            "sharpe": 1.4955,
+            "rmse": 0.223585
+        },
+        {
+            "lib": "xgboost",
+            "name": "xgb_flcdef_s44",
+            "train_s": 119.68,
+            "corr_mean": 0.0301,
+            "corr_std": 0.01867,
+            "sharpe": 1.6122,
+            "rmse": 0.223584
+        },
+        {
+            "lib": "xgboost",
+            "name": "xgb_l2=1_md=20_s42",
+            "train_s": 119.46,
+            "corr_mean": 0.030749,
+            "corr_std": 0.019518,
+            "sharpe": 1.5754,
+            "rmse": 0.223578
+        },
+        {
+            "lib": "xgboost",
+            "name": "xgb_l2=0_md=1_s42",
+            "train_s": 119.69,
+            "corr_mean": 0.030934,
+            "corr_std": 0.020192,
+            "sharpe": 1.532,
+            "rmse": 0.223577
+        },
+        {
+            "lib": "xgboost",
+            "name": "xgb_lossguide_def_s42",
+            "train_s": 121.32,
+            "corr_mean": 0.030729,
+            "corr_std": 0.019451,
+            "sharpe": 1.5798,
+            "rmse": 0.223578
+        },
+        {
+            "lib": "xgboost",
+            "name": "xgb_cs1_l2=1_md=1_500r",
+            "train_s": 30.51,
+            "corr_mean": 0.023186,
+            "corr_std": 0.01918,
+            "sharpe": 1.2089,
+            "rmse": 0.223608
+        }
+    ]
+}

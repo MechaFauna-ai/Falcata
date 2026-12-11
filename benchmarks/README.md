@@ -155,3 +155,20 @@ benchmarks/ablation.py --list                 # show the cells
 benchmarks/ablation.py                        # full sweep (JSONL + tables)
 benchmarks/ablation.py --cells covtype-deep-quant numerai-deep-quant
 ```
+
+## Numerai quality-gap ablation vs. XGBoost
+
+`numerai_quality_ablation.py` runs a controlled multi-seed and zero-sampling
+(`colsample=1.0`) ablation comparing Falcata (`none`, `stochastic` 4-bin /
+64-bin, `quant_train_renew_leaf`, `fixedpoint` 64-bin) against XGBoost
+(`tree_method=hist`, depth-wise and `lossguide`) across aligned and default
+`lambda_l2` / `min_data_in_leaf` settings on the shared float32 Numerai cache:
+
+```bash
+$FALCATA_BENCH_ROOT/env-falcata/bin/python benchmarks/numerai_quality_ablation.py --library falcata
+$FALCATA_BENCH_ROOT/env-competitors/bin/python benchmarks/numerai_quality_ablation.py --library xgboost
+```
+
+See the dated RTX 5090 Numerai v6.0 report and raw records in
+[`docs/2026-12-11_numerai-quality-ablation-vs-xgboost.md`](../docs/2026-12-11_numerai-quality-ablation-vs-xgboost.md)
+and [`docs/2026-12-11_numerai-quality-ablation-vs-xgboost.json`](../docs/2026-12-11_numerai-quality-ablation-vs-xgboost.json).
