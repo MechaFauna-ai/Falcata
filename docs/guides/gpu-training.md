@@ -28,7 +28,7 @@ In the **depth-limited regime** where every level before the depth cap can split
 - A single compact journal readback finishes the tree (`device_tree_lean_end`), with no per-level host-GPU synchronization.
 - On Hopper/Blackwell GPUs (`sm_90`+), producer-consumer kernels on the level chain launch with **Programmatic Dependent Launch (PDL)** (`pdl_level_chain`) to overlap grid setup with producer drain.
 
-For **non-quantized** training (`quant_mode="none"`), depth-limited trees up to `max_depth <= 11` and `num_leaves <= 2047` (single GPU, scalar leaves, no categoricals or per-node masks) also execute as complete device trees.
+For **non-quantized** training (`quant_mode="none"`), depth-limited trees at any depth (`max_depth >= 1` with `2^max_depth <= num_leaves + 1`; single GPU, scalar leaves, no categoricals or per-node masks) also execute as complete device trees, using global bitonic select past depth 12 and pair chunking under tight VRAM.
 
 ### 2. Selective Leaf-Wise Growth on the Device (`selective_r3_device`)
 

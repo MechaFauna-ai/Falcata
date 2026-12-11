@@ -1,13 +1,12 @@
 # coding: utf-8
-"""Non-quantized training on the complete device tree (FULL_DEVICE_PLAN P3).
+"""Non-quantized training on the complete device tree (FULL_DEVICE_PLAN P3 + cap lift).
 
-Depth-limited non-quantized trees inside the bound the removed non-quantized graph loop served (max_depth <= 11,
-num_leaves <= 2047; single GPU, scalar leaves, no categorical features, no per-node masks) grow as the complete device
-tree: its levels construct with the float-atomic kernels (the default) or, with the cuda_plan key
-nonquant_deterministic (opt-in since 1.2), in 64-bit fixed point and convert in place, then run the non-quantized fix /
-subtract and level find on the level's live pairs, the graph loop's kernels. With the key, the models are the graph
-loop's (the lattice's route/r04a and nonquant cells pin their md5s). Shapes outside the bound keep the one-sync
-host flow, budget-limited ones the selective one-sync flow; device_tree:off restores the one-sync flow everywhere.
+Depth-limited non-quantized trees (any max_depth >= 1 with 2^max_depth <= num_leaves + 1; single GPU, scalar leaves,
+no categorical features, no per-node masks) grow as the complete device tree: its levels construct with the
+float-atomic kernels (the default) or, with the cuda_plan key nonquant_deterministic (opt-in since 1.2), in 64-bit
+fixed point and convert in place, then run the non-quantized fix / subtract and level find on the level's live pairs,
+using global bitonic select past depth 12 and pair chunking under tight VRAM. Budget-limited shapes keep the selective
+one-sync flow; device_tree:off restores the one-sync flow everywhere.
 
 With the key the device tree must be run-to-run deterministic (#122) and train the same model with its level graph
 captured or enqueued directly; every bit-for-bit comparison here asks for the key. With or without it, every tree
@@ -47,6 +46,9 @@ _SHAPES = {
     ),
     "compact-255-8": ("regression", 12000, 200, {"num_leaves": 255, "max_depth": 8, "feature_fraction": 0.3}, 10),
     "deep-2047-11": ("regression", 40000, 20, {"num_leaves": 2047, "max_depth": 11, "min_data_in_leaf": 1}, 3),
+    "deep-2048-11": ("regression", 40000, 20, {"num_leaves": 2048, "max_depth": 11, "min_data_in_leaf": 1}, 3),
+    "deep-4095-12": ("regression", 40000, 20, {"num_leaves": 4095, "max_depth": 12, "min_data_in_leaf": 1}, 3),
+    "deep-8191-13": ("regression", 60000, 20, {"num_leaves": 8191, "max_depth": 13, "min_data_in_leaf": 1}, 2),
     "fourbit-l1": ("regression", 20000, 20, {"num_leaves": 127, "max_depth": 7, "max_bin": 15, "objective": "l1"}, 10),
     # no split passes the gain floor: the root's classic search confirms the stump, as in the host flows
     "stump": ("regression", 20000, 30, {"num_leaves": 63, "max_depth": 6, "min_gain_to_split": 1e12}, 2),
@@ -118,7 +120,7 @@ def test_nonquant_device_tree_complete_and_deterministic_cuda(name):
 
 
 @_REQUIRES_CUDA
-@pytest.mark.parametrize("name", ["reg-63-6", "compact-255-8", "multiclass-31-5-bag"])
+@pytest.mark.parametrize("name", ["reg-63-6", "compact-255-8", "multiclass-31-5-bag", "deep-4095-12", "deep-8191-13"])
 def test_nonquant_device_tree_graph_matches_enqueue_cuda(name):
     # the cached level graph (captured on a tree's first key, replayed after) and the direct enqueue: the same model
     assert _md5(name, f"auto,device_level_graph:off,{_DET}") == _md5(name, f"auto,{_DET}")
@@ -166,10 +168,6 @@ def _train_diag(params, rounds, X, y):
 @pytest.mark.parametrize(
     ("extra", "line"),
     [
-        # one level past the bound: the one-sync host flow
-        ({"num_leaves": 4095, "max_depth": 12, "min_data_in_leaf": 1}, "(nonquant_onesync) route=one_sync"),
-        # the bound's edge: depth 11 holds, but 2048 leaves are one past num_leaves <= 2047
-        ({"num_leaves": 2048, "max_depth": 11, "min_data_in_leaf": 1}, "(nonquant_onesync) route=one_sync"),
         # a binding leaf budget: the selective one-sync flow
         ({"num_leaves": 40, "max_depth": 6}, "(nonquant_selective) route=selective_one_sync"),
         # per-node masks are drawn on the host
@@ -185,13 +183,85 @@ def test_nonquant_device_tree_fallback_cuda(extra, line):
 
 @_REQUIRES_CUDA
 @pytest.mark.parametrize(
+    ("extra", "rows", "rounds"),
+    [
+        # formerly past depth 11 / 2047-leaf cap: now complete device_tree, exact match with one_sync
+        ({"num_leaves": 2048, "max_depth": 11, "min_data_in_leaf": 1}, 40000, 3),
+        ({"num_leaves": 4095, "max_depth": 12, "min_data_in_leaf": 1}, 40000, 3),
+        # depth 13 exercises global bitonic select (> kDeviceTreeSharedSplits = 2048)
+        ({"num_leaves": 8191, "max_depth": 13, "min_data_in_leaf": 1}, 60000, 2),
+    ],
+)
+def test_nonquant_device_tree_deep_matches_one_sync_cuda(extra, rows, rounds):
+    X, y = _data("regression", rows, 20)
+    base = {**_params("reg-63-6", f"auto,{_DET}"), **extra}
+    diag_dt, pred_dt = _train_diag(base, rounds, X, y)
+    assert len(re.findall(r"device_tree: complete depth=", diag_dt)) == rounds, diag_dt[-3000:]
+    assert "device_tree: fallback" not in diag_dt, diag_dt[-3000:]
+    diag_off, pred_off = _train_diag({**base, "cuda_plan": f"auto,device_tree:off,{_DET}"}, rounds, X, y)
+    assert "device_tree: complete" not in diag_off
+    np.testing.assert_array_equal(pred_dt, pred_off)
+
+
+@_REQUIRES_CUDA
+def test_nonquant_device_tree_pair_chunking_cuda():
+    """Tight VRAM caps trigger pair chunking on deep non-quantized device_tree with exact parity."""
+    X, y = _data("regression", 40000, 20)
+    params = {
+        **_params("reg-63-6", f"auto,{_DET}"),
+        "num_leaves": 4095,
+        "max_depth": 12,
+        "min_data_in_leaf": 1,
+    }
+    code = (
+        "import json,sys,numpy as np,falcata as flc; p=json.loads(sys.argv[1]); d=np.load(sys.argv[2]);"
+        "b=flc.train(p, flc.Dataset(d['X'], label=d['y'], params=p), num_boost_round=2);"
+        "np.save(sys.argv[3], b.predict(d['X']))"
+    )
+    base_path = os.path.join(os.environ.get("TMPDIR", "/tmp"), f"nq_chunk_{os.getpid()}")
+    np.savez(base_path + ".npz", X=X, y=y)
+    try:
+        r_full = subprocess.run(
+            [sys.executable, "-c", code, json.dumps(params), base_path + ".npz", base_path + ".full.npy"],
+            env=dict(os.environ, FALCATA_DEBUG="diag"),
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        r_chunk = subprocess.run(
+            [sys.executable, "-c", code, json.dumps(params), base_path + ".npz", base_path + ".chunk.npy"],
+            env=dict(os.environ, FALCATA_DEBUG="diag,vramfree=16"),
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        pred_full = np.load(base_path + ".full.npy")
+        pred_chunk = np.load(base_path + ".chunk.npy")
+    finally:
+        for suffix in (".npz", ".full.npy", ".chunk.npy"):
+            p = base_path + suffix
+            if os.path.exists(p):
+                os.remove(p)
+    assert len(re.findall(r"device_tree: complete depth=12 ", r_full.stderr)) == 2, r_full.stderr[-3000:]
+    m_full = re.search(r"device_tree: scratch estimate .*?(\d+) chunks of (\d+) pairs", r_full.stderr)
+    assert m_full is not None, r_full.stderr[-3000:]
+    assert int(m_full.group(1)) == 1, r_full.stderr[-3000:]
+    assert len(re.findall(r"device_tree: complete depth=12 ", r_chunk.stderr)) == 2, r_chunk.stderr[-3000:]
+    m = re.search(r"device_tree: scratch estimate .*?(\d+) chunks of (\d+) pairs", r_chunk.stderr)
+    assert m is not None, r_chunk.stderr[-3000:]
+    assert int(m.group(1)) > 1, r_chunk.stderr[-3000:]
+    np.testing.assert_array_equal(pred_chunk, pred_full)
+
+
+@_REQUIRES_CUDA
+@pytest.mark.parametrize(
     "extra",
     [
         # a binding leaf budget (selective one-sync), depth-limited and unbounded
         {"num_leaves": 40, "max_depth": 6},
         {"num_leaves": 40, "max_depth": -1},
-        # one level past the device tree's bound (one-sync)
-        {"num_leaves": 4095, "max_depth": 12, "min_data_in_leaf": 1},
+        # deep depth-limited shape forced onto one-sync via device_tree:off
+        {"num_leaves": 4095, "max_depth": 12, "min_data_in_leaf": 1, "cuda_plan": "auto,device_tree:off"},
         # the complete device tree switched off (one-sync)
         {"cuda_plan": "auto,device_tree:off"},
     ],

@@ -1059,13 +1059,12 @@ struct FalcataPlan {
   // (<reason>) route=<route>`, see Falcata/cuda/cuda_device_tree_reason.hpp); device_tree:off restores the prefix
   // everywhere. A changing sampled layout can disable graph caching, but never the device controller itself. The same
   // selector, kernels and order: bit-identical.
-  // Non-quantized training (FULL_DEVICE_PLAN P3): depth-limited trees with max_depth <= 11 and num_leaves <= 2047 (the
-  // bound the removed non-quantized graph loop served; single GPU, scalar leaves, no categorical features, no
-  // per-node masks) take the complete device tree too: its levels construct in 64-bit fixed point
-  // (nonquant_deterministic) and run the non-quantized fix / subtract and level find on the device's live pairs, the
-  // graph loop's kernels and models (bit-identical to it). Every other non-quantized shape keeps the one-sync host
-  // flow, whose double-slot deterministic construct equals the fixed-point one only empirically; device_tree:off
-  // restores that flow for every non-quantized tree (graph_loop:off's flow, removed with its key).
+  // Non-quantized training (FULL_DEVICE_PLAN P3 + cap lift): depth-limited trees at any depth (max_depth >= 1 with
+  // 2^max_depth <= num_leaves + 1; single GPU, scalar leaves, no categorical features, no per-node masks) take the
+  // complete device tree too, using global bitonic select past depth 12 and pair chunking under tight VRAM. Its levels
+  // construct with float atomics (default) or 64-bit fixed point (nonquant_deterministic) and run the non-quantized
+  // fix / subtract and level find on the device's live pairs. Budget-limited non-quantized shapes keep the selective
+  // one-sync host flow; device_tree:off restores the one-sync host flow for every non-quantized tree.
   // Selective trees (FULL_DEVICE_PLAN P7; quantized, a binding leaf budget 2^max_depth > num_leaves + 1 or unlimited
   // depth, single GPU, no categorical features, per-node masks or vector leaves): the device levels run every level
   // where applied splits + valid leaves <= num_leaves - 1 (there the host's greedy simulation provably selects every
