@@ -26,21 +26,21 @@ When `device=None`, Falcata decides on the host before initializing CUDA:
 1. **GPU device array input** (CuPy, PyTorch CUDA tensor, or any 2-D `__cuda_array_interface__` array):
    - Always predicted on that array's GPU.
    - Returns a device array of the same library (PyTorch tensor for PyTorch input; CuPy array for CuPy or generic `__cuda_array_interface__` inputs).
-2. **Host 2-D NumPy array or eligible pandas DataFrame** on a model configured with `device_type="cuda"` (without `pred_early_stop` or `pred_contrib`):
+2. **Host 2-D NumPy array or eligible pandas DataFrame** on a model configured with `device_type="cuda"` (without `pred_contrib`):
    - Evaluated by a host-side cost model weighing row count, average split depth, column count, PCIe H2D/D2H copy cost, CPU thread count (respecting `num_threads` / `OMP_NUM_THREADS`), whether the CUDA predictor is already loaded, and whether this model is already packed on the GPU.
    - Routes to the GPU only when:
      - the GPU is predicted to finish faster by a clear margin, **and**
      - the call's input+output buffers fit within `256 MiB` and `10%` of free device VRAM.
    - Returns a NumPy array that is **bit-identical** to `device="cpu"` (because auto-routed host calls default to `deterministic=True`).
    - If the cost model picks CPU, **CUDA is never initialized**.
-3. **Everything else** (sparse matrices, Arrow/Polars tables, text files, CPU-trained models, `pred_early_stop=True`, or `pred_contrib=True` on a host array):
+3. **Everything else** (sparse matrices, Arrow/Polars tables, text files, CPU-trained models, or `pred_contrib=True` on a host array):
    - Uses the CPU predictor.
 
 !!! warning "Forking processes after GPU prediction"
     A call that runs on the GPU initializes a CUDA context in the current process. If your application forks child processes that use CUDA, pass `device="cpu"` for any predictions executed before `fork()`.
 
 !!! note "Errors never silently fall back"
-    If `device="cuda"` or a GPU device array encounters a CUDA failure (or an unsupported option like `pred_early_stop=True`), Falcata raises an error immediately rather than silently falling back to CPU.
+    If `device="cuda"` or a GPU device array encounters a CUDA failure, Falcata raises an error immediately rather than silently falling back to CPU.
 
 ---
 

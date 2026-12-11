@@ -6918,8 +6918,7 @@ class Booster:
         # can run it (see predict). Every check that can say "CPU" runs on the host first: only a request headed for
         # the GPU touches CUDA (_auto_predict_on_cuda), so a process that predicts on the CPU never initializes it
         self._last_auto_predict: Optional[Dict[str, Any]] = None
-        early_stop = bool(kwargs.get("pred_early_stop")) if kwargs else False
-        if not early_stop and predict_type != _C_API_PREDICT_CONTRIB and self._trained_on_cuda():
+        if predict_type != _C_API_PREDICT_CONTRIB and self._trained_on_cuda():
             if isinstance(data, np.ndarray) and data.ndim == 2 and data.shape[0] > 0:
                 in_itemsize: Optional[int] = 8 if data.dtype == np.float64 else 4
                 nrow, ncol = data.shape
@@ -7479,7 +7478,7 @@ class Booster:
             - a device array (CuPy, PyTorch, or any ``__cuda_array_interface__`` producer) is predicted on
               its GPU, and the result is a device array of the same library (CuPy for other producers);
             - a 2-D numpy array or eligible pandas DataFrame of a model configured with ``device_type="cuda"``,
-              without ``pred_early_stop`` or ``pred_contrib``, on a build and machine that can run the CUDA predictor,
+              without ``pred_contrib``, on a build and machine that can run the CUDA predictor,
               is predicted on the GPU only when a cost estimate expects the GPU to finish first by a clear margin and
               the call's device buffers fit (its rows and result, at most 256 MiB and at most a tenth of the free
               device memory; a device whose free memory cannot be read means the CPU). The estimate
@@ -7493,7 +7492,7 @@ class Booster:
               CUDA; a call the estimate sends to the GPU initializes CUDA in this process, like ``device="cuda"``.
               A process that forks children which use the GPU should predict with ``device="cpu"`` before
               forking;
-            - everything else (other inputs, ``pred_early_stop``, ``pred_contrib`` on a host array) uses the CPU
+            - everything else (other inputs, ``pred_contrib`` on a host array) uses the CPU
               predictor.
 
             Both predictors send every row to the same leaves: leaf indices and feature contributions of the
@@ -7502,8 +7501,8 @@ class Booster:
             of ``device="cuda"`` and of device arrays adds the leaf values in another fixed order, which changes
             the last digits (see ``deterministic``). A failure of the CUDA predictor is raised, never retried on
             the CPU.
-            ``pred_early_stop`` is not implemented on the GPU: with ``device="cuda"`` or a device array it is
-            an error. ``Booster.cuda_predict_stats`` reports the device memory of the last CUDA prediction (the
+            ``pred_early_stop`` is supported natively on the GPU with exact CPU-parity gating and in-order
+            accumulation. ``Booster.cuda_predict_stats`` reports the device memory of the last CUDA prediction (the
             cached model and the call's own buffers) and how a host input was split into row chunks.
         deterministic : bool or None, optional (default=None)
             How the CUDA predictor adds each output's leaf values; the CPU predictor always adds them in tree

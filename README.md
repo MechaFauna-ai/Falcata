@@ -165,12 +165,11 @@ outs = falcata.predict_many([m1, m2, m2], [X1, X2, X2], num_iteration=[None, 100
 - Host inputs go to the device in row chunks (any number of rows, 64-bit
   offsets); `Booster.cuda_predict_stats` reports the device memory of the last
   CUDA prediction (the cached model and the call's buffers) and its chunking.
-- Normal and raw-score predictions, leaf indices (`pred_leaf`), feature
+- Normal and raw-score predictions, prediction early stopping
+  (`pred_early_stop`, exact CPU parity), leaf indices (`pred_leaf`), feature
   contributions (`pred_contrib`, TreeSHAP, bit-identical too), iteration
   slices, multiclass, vector leaves, linear trees and categorical splits are
-  served. `pred_early_stop` is not implemented on the GPU: with `device=None`
-  and a numpy array it uses the CPU predictor; on a device array or with
-  `device="cuda"` it is an error.
+  served.
 - Training-time validation metrics (and early stopping) do not go through
   `predict()`: they use the booster's internal evaluation on the attached
   validation set, which is already GPU-resident under `device_type=cuda`.
