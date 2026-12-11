@@ -1,9 +1,9 @@
 # coding: utf-8
-"""Non-quantized training on the complete device tree (FULL_DEVICE_PLAN P3).
+"""Non-quantized training on the complete device tree (FULL_DEVICE_PLAN P3, #851).
 
-Depth-limited non-quantized trees inside the bound the removed non-quantized graph loop served (max_depth <= 11,
-num_leaves <= 2047; single GPU, scalar leaves, no categorical features, no per-node masks) grow as the complete device
-tree: its levels construct with the float-atomic kernels (the default) or, with the cuda_plan key
+Depth-limited non-quantized trees inside the bound (max_depth <= 11, num_leaves <= 2047; single GPU, scalar leaves,
+including categorical features, keyed per-node masks via feature_fraction_bynode, lambda_l1, and path_smooth) grow as
+the complete device tree: its levels construct with the float-atomic kernels (the default) or, with the cuda_plan key
 nonquant_deterministic (opt-in since 1.2), in 64-bit fixed point and convert in place, then run the non-quantized fix /
 subtract and level find on the level's live pairs, the graph loop's kernels. With the key, the models are the graph
 loop's (the lattice's route/r04a and nonquant cells pin their md5s). Shapes outside the bound keep the one-sync
@@ -172,8 +172,8 @@ def _train_diag(params, rounds, X, y):
         ({"num_leaves": 2048, "max_depth": 11, "min_data_in_leaf": 1}, "(nonquant_onesync) route=one_sync"),
         # a binding leaf budget: the selective one-sync flow
         ({"num_leaves": 40, "max_depth": 6}, "(nonquant_selective) route=selective_one_sync"),
-        # per-node masks are drawn on the host
-        ({"feature_fraction_bynode": 0.5}, "(bynode_host_masks) route=one_sync"),
+        # per-node masks forced onto host via plan key
+        ({"feature_fraction_bynode": 0.5, "cuda_plan": "auto,device_bynode_masks:off"}, "(plan_off) route=one_sync"),
     ],
 )
 def test_nonquant_device_tree_fallback_cuda(extra, line):
@@ -249,3 +249,224 @@ def test_nonquant_device_tree_engages_cuda(extra):
         off_diag, off_pred = _train_diag({**params, "cuda_plan": f"auto,device_tree:off,{_DET}"}, rounds, X, y)
         assert "device_tree: complete" not in off_diag
         np.testing.assert_array_equal(pred, off_pred)
+
+
+def _mixed_cat_data(objective, rows=12000, n_num=16, cat_cards=(10, 30, 80), seed=19):
+    rng = np.random.default_rng(seed)
+    cols = [rng.integers(0, c, rows).astype(np.float32) for c in cat_cards]
+    effect = np.zeros(rows, dtype=np.float64)
+    for j, c in enumerate(cols):
+        effect += np.random.default_rng(100 + j).standard_normal(int(c.max()) + 1)[c.astype(int)]
+    if n_num > 0:
+        num = rng.standard_normal((rows, n_num)).astype(np.float32)
+        num[rng.random(num.shape) < 0.04] = np.nan
+        effect += np.nan_to_num(num[:, 0]) - 0.6 * np.nan_to_num(num[:, 1]) + 0.3 * np.nan_to_num(num[:, 2])
+        X = np.column_stack([*cols, num]).astype(np.float32)
+    else:
+        X = np.column_stack(cols).astype(np.float32)
+    t = effect + 0.4 * rng.standard_normal(rows)
+    if objective == "binary":
+        y = (t > 0).astype(np.float32)
+    elif objective == "multiclass":
+        y = np.digitize(t, np.quantile(t, [1 / 3, 2 / 3])).astype(np.float32)
+    else:
+        y = t.astype(np.float32)
+    return X, y, list(range(len(cols)))
+
+
+def _train_diag_cat(params, rounds, X, y, cats):
+    code = (
+        "import hashlib,json,sys,numpy as np,falcata as flc; p=json.loads(sys.argv[1]); d=np.load(sys.argv[2]);"
+        "cats=json.loads(sys.argv[3]);"
+        "ds=flc.Dataset(d['X'], label=d['y'], categorical_feature=cats, params=p);"
+        "b=flc.train(p, ds, num_boost_round=int(sys.argv[4]));"
+        "lines=[l for l in b.model_to_string().splitlines() if 'cuda_plan' not in l];"
+        "print('MD5 ' + hashlib.md5('\\n'.join(lines).encode()).hexdigest());"
+        "np.save(sys.argv[5], b.predict(d['X']))"
+    )
+    base = os.path.join(os.environ.get("TMPDIR", "/tmp"), f"nq_cat_{os.getpid()}")
+    np.savez(base + ".npz", X=X, y=y)
+    try:
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                code,
+                json.dumps(params),
+                base + ".npz",
+                json.dumps(cats),
+                str(rounds),
+                base + ".pred.npy",
+            ],
+            env=dict(os.environ, FALCATA_DEBUG="diag"),
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        pred = np.load(base + ".pred.npy")
+    finally:
+        for path in (base + ".npz", base + ".pred.npy"):
+            if os.path.exists(path):
+                os.remove(path)
+    md5 = next(line[4:] for line in result.stdout.splitlines() if line.startswith("MD5 "))
+    return result.stderr, md5, pred
+
+
+@_REQUIRES_CUDA
+@pytest.mark.parametrize(
+    ("objective", "extra", "use_cats", "n_num"),
+    [
+        ("regression", {"lambda_l1": 1.5}, False, 20),
+        ("binary", {"lambda_l1": 1.5}, False, 20),
+        ("multiclass", {"num_class": 3, "lambda_l1": 1.0}, False, 20),
+        ("regression", {"path_smooth": 8.0}, False, 20),
+        ("binary", {"path_smooth": 8.0}, False, 20),
+        ("multiclass", {"num_class": 3, "path_smooth": 5.0}, False, 20),
+        ("regression", {"lambda_l1": 1.5, "path_smooth": 8.0}, False, 20),
+        ("regression", {"feature_fraction_bynode": 0.5}, False, 24),
+        ("binary", {"feature_fraction_bynode": 0.5}, False, 24),
+        ("multiclass", {"num_class": 3, "feature_fraction_bynode": 0.5}, False, 24),
+        ("regression", {"feature_fraction_bynode": 0.5, "lambda_l1": 1.2}, False, 24),
+        ("regression", {"feature_fraction_bynode": 0.5, "path_smooth": 6.0}, False, 24),
+        ("binary", {"feature_fraction_bynode": 0.5, "lambda_l1": 1.2, "path_smooth": 6.0}, False, 24),
+        ("regression", {}, True, 16),
+        ("binary", {}, True, 16),
+        ("multiclass", {"num_class": 3}, True, 16),
+        ("regression", {"lambda_l1": 1.5}, True, 16),
+        ("binary", {"path_smooth": 8.0}, True, 16),
+        ("regression", {"lambda_l1": 1.5, "path_smooth": 8.0}, True, 16),
+        ("binary", {"feature_fraction_bynode": 0.5}, True, 16),
+        ("regression", {"feature_fraction_bynode": 0.5, "lambda_l1": 1.2, "path_smooth": 6.0}, True, 16),
+        ("binary", {"lambda_l1": 1.0, "path_smooth": 5.0}, True, 0),
+        ("regression", {"extra_trees": True, "lambda_l1": 1.0, "path_smooth": 5.0}, True, 16),
+    ],
+    ids=[
+        "l1-reg",
+        "l1-bin",
+        "l1-mc",
+        "smooth-reg",
+        "smooth-bin",
+        "smooth-mc",
+        "l1-smooth-reg",
+        "bynode-reg",
+        "bynode-bin",
+        "bynode-mc",
+        "bynode-l1",
+        "bynode-smooth",
+        "bynode-l1-smooth",
+        "cat-reg",
+        "cat-bin",
+        "cat-mc",
+        "cat-l1",
+        "cat-smooth",
+        "cat-l1-smooth",
+        "cat-bynode",
+        "cat-bynode-l1-smooth",
+        "pure-cat-l1-smooth",
+        "cat-extra-l1-smooth",
+    ],
+)
+def test_nonquant_device_tree_features_complete_and_parity_cuda(objective, extra, use_cats, n_num):
+    """Issue #851: non-quantized categoricals, lambda_l1, path_smooth, and feature_fraction_bynode run on the
+    complete device tree (graph on and off) and match device_tree:off bit-for-bit under nonquant_deterministic."""
+    if use_cats:
+        X, y, cats = _mixed_cat_data(objective, rows=12000, n_num=n_num)
+    else:
+        X, y = _data(objective, 12000, n_num)
+        cats = []
+    rounds = 5
+    num_trees = rounds * extra.get("num_class", 1)
+    base = {
+        "device_type": "cuda",
+        "objective": objective,
+        "quant_mode": "none",
+        "num_leaves": 63,
+        "max_depth": 6,
+        "learning_rate": 0.1,
+        "min_data_in_leaf": 10,
+        "seed": 7,
+        "verbose": -1,
+        **extra,
+    }
+    diag_on, md5_on, pred_on = _train_diag_cat({**base, "cuda_plan": f"auto,{_DET}"}, rounds, X, y, cats)
+    assert len(re.findall(r"device_tree: complete depth=", diag_on)) == num_trees, diag_on[-3000:]
+    assert not re.search(r"device_tree: fallback", diag_on), diag_on[-3000:]
+
+    diag_nograph, md5_nograph, _ = _train_diag_cat(
+        {**base, "cuda_plan": f"auto,device_level_graph:off,{_DET}"}, rounds, X, y, cats
+    )
+    assert len(re.findall(r"device_tree: complete depth=", diag_nograph)) == num_trees, diag_nograph[-3000:]
+    assert md5_nograph == md5_on
+
+    diag_off, md5_off, pred_off = _train_diag_cat(
+        {**base, "cuda_plan": f"auto,device_tree:off,{_DET}"}, rounds, X, y, cats
+    )
+    assert "device_tree: complete" not in diag_off
+    assert md5_off == md5_on
+    np.testing.assert_array_equal(pred_on, pred_off)
+
+
+@_REQUIRES_CUDA
+@pytest.mark.parametrize(
+    ("objective", "extra", "use_cats"),
+    [
+        ("regression", {"lambda_l1": 1.5}, False),
+        ("regression", {"path_smooth": 10.0}, False),
+        ("regression", {"lambda_l1": 1.5, "path_smooth": 10.0}, False),
+        ("binary", {"lambda_l1": 1.5, "path_smooth": 10.0}, False),
+        ("regression", {}, True),
+        ("binary", {}, True),
+        ("regression", {"lambda_l1": 1.5, "path_smooth": 10.0}, True),
+        ("binary", {"lambda_l1": 1.0, "path_smooth": 5.0}, True),
+    ],
+    ids=[
+        "l1-reg",
+        "smooth-reg",
+        "l1-smooth-reg",
+        "l1-smooth-bin",
+        "cat-reg",
+        "cat-bin",
+        "cat-l1-smooth-reg",
+        "cat-l1-smooth-bin",
+    ],
+)
+def test_nonquant_device_tree_features_match_cpu_cuda(objective, extra, use_cats):
+    """Non-quantized complete device tree with categoricals / L1 / path_smooth matches CPU training."""
+    if use_cats:
+        X, y, cats = _mixed_cat_data(objective, rows=6000, n_num=12, cat_cards=(8, 20))
+    else:
+        X, y = _data(objective, 6000, 14)
+        cats = []
+    base = {
+        "objective": objective,
+        "quant_mode": "none",
+        "num_leaves": 32,
+        "max_depth": 5,
+        "learning_rate": 0.15,
+        "min_data_in_leaf": 15,
+        "lambda_l2": 1.0,
+        "deterministic": True,
+        "seed": 11,
+        "verbose": -1,
+        **extra,
+    }
+    p_cpu = {**base, "device_type": "cpu", "num_threads": 1}
+    p_gpu = {**base, "device_type": "cuda", "cuda_plan": f"auto,{_DET}"}
+    m_cpu = flc.train(p_cpu, flc.Dataset(X, y, categorical_feature=cats, params=p_cpu), num_boost_round=6)
+    diag_gpu, _, pred_gpu = _train_diag_cat(p_gpu, 6, X, y, cats)
+    assert len(re.findall(r"device_tree: complete depth=", diag_gpu)) == 6, diag_gpu[-3000:]
+    pred_cpu = m_cpu.predict(X)
+    assert np.all(np.isfinite(pred_gpu))
+    if objective == "binary":
+        eps = 1e-15
+        ll_cpu = -float(
+            np.mean(y * np.log(np.clip(pred_cpu, eps, 1 - eps)) + (1 - y) * np.log(np.clip(1 - pred_cpu, eps, 1 - eps)))
+        )
+        ll_gpu = -float(
+            np.mean(y * np.log(np.clip(pred_gpu, eps, 1 - eps)) + (1 - y) * np.log(np.clip(1 - pred_gpu, eps, 1 - eps)))
+        )
+        assert abs(ll_gpu - ll_cpu) < 5e-3, f"logloss gpu={ll_gpu} cpu={ll_cpu}"
+    else:
+        mse_cpu = float(np.mean((pred_cpu - y) ** 2))
+        mse_gpu = float(np.mean((pred_gpu - y) ** 2))
+        assert abs(mse_gpu - mse_cpu) < 5e-3, f"mse gpu={mse_gpu} cpu={mse_cpu}"

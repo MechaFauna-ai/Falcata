@@ -1698,13 +1698,12 @@ bool CUDASingleGPUTreeLearner::UseOneSyncPrefix() const {
 }
 
 bool CUDASingleGPUTreeLearner::NonquantDeviceTreeShape() const {
-  // the configurations the non-quantized graph loop (L1.5, removed in 1.2) served: depth-limited (the device select
-  // applies a binding final level's top-K in the host arbitration order), single GPU, scalar leaves, no categorical
-  // features, no per-node masks, no debug hooks, not a forest slot; and its shape bound, where the device levels'
-  // fixed-point construct trains its models (cuda_device_levels.hpp)
+  // depth-limited non-quantized complete device tree (the device select applies a binding final level's top-K in the
+  // host arbitration order): single GPU, scalar leaves, no debug hooks, not a forest slot; categorical features and
+  // keyed per-node masks are gated in DeviceLevelsToRun / PlanDeviceTreeChunks, as for quantized complete trees
   if (config_->use_quantized_grad || nccl_communicator_ != nullptr || fp_merge_state_ != nullptr ||
-      select_features_by_node_ || vec_num_targets_ > 1 || has_categorical_feature_ || ForestSlotShared() ||
-      forest_slot_ || FalcataDebug().debug || FalcataDebug().dump) {
+      vec_num_targets_ > 1 || ForestSlotShared() || forest_slot_ ||
+      FalcataDebug().debug || FalcataDebug().dump) {
     return false;
   }
   // insufficient shared memory for the fixed-point table: the classic loop's deterministic per-pair kernels
@@ -3556,19 +3555,16 @@ DeviceTreeReason CUDASingleGPUTreeLearner::DeviceTreeRefusal() const {
     }
   }
   if (finder != R::kNone) {
-    return finder;  // lambda_l1, path_smooth (non-quantized or per-node masks), bynode_host_masks
+    return finder;  // bynode_host_masks (shared-stream per-node draws)
   }
-  // categorical datasets: quantized training takes the device tree (its record presized per tree, as fixed scratch of
-  // PlanDeviceTreeChunks: over the budget, scratch_too_large); non-quantized training keeps the host level loop
-  // (NonquantDeviceTreeShape), as does a feature whose bin-range cap passes the inner bitset stride
-  if (has_categorical_feature_ && (!config_->use_quantized_grad || device_tree_cat_gate_ == 0)) {
+  // categorical datasets: complete device tree presizes its record per tree as fixed scratch of PlanDeviceTreeChunks
+  // (over the budget: scratch_too_large); a feature whose bin-range cap passes the inner bitset stride keeps the host
+  // level loop
+  if (has_categorical_feature_ && device_tree_cat_gate_ == 0) {
     return R::kCategorical;
   }
   if (!config_->use_quantized_grad) {
-    // NonquantDeviceTreeShape's own refusals: per-node masks (drawn on the host), a forest slot's tree
-    if (select_features_by_node_) {
-      return R::kBynodeHostMasks;
-    }
+    // NonquantDeviceTreeShape's own refusal: a forest slot's tree
     if (forest_slot_) {
       return R::kForestSlots;
     }
@@ -3966,15 +3962,14 @@ void CUDASingleGPUTreeLearner::PlanDeviceTreeChunks(const CUDATree* tree) {
     bynode_per_slot = num_features + static_cast<size_t>(std::max(1, max_tasks)) * sizeof(int);
     bynode_cap = DeviceTreeBynodeChunkCap(static_cast<int64_t>(slots), max_tasks, pairs);
   }
-  // categorical datasets (quantized, complete tree; selective trees refuse them): the tree's record buffers at their
-  // worst case (CUDATree::ReserveCategoricalRecord on the learner's arena) and the per-level slab, list and lengths at
-  // the widest level (SetupDeviceLevels), part of the tree's fixed scratch; each buffer counts in full where it still
-  // has to grow
+  // categorical datasets (complete tree; selective trees refuse them): the tree's record buffers at their worst case
+  // (CUDATree::ReserveCategoricalRecord on the learner's arena) and the per-level slab, list and lengths at the widest
+  // level (SetupDeviceLevels), part of the tree's fixed scratch; each buffer counts in full where it still has to grow
   size_t cat_bytes = 0;
   size_t cat_growth_bytes = 0;
   bool cat_caps_fit = true;
   bool cat_record_fits_int = true;
-  if (whole && has_categorical_feature_ && config_->use_quantized_grad) {
+  if (whole && has_categorical_feature_) {
     // the device select's categorical descriptor reads the split's inner bitset in the slab over the feature's
     // bin-range cap (SplitLevelBatched's region length): the slab's stride has to cover every cap
     std::vector<CUDAHybridGraphFeatureMeta> meta;
@@ -4052,9 +4047,10 @@ void CUDASingleGPUTreeLearner::PlanDeviceTreeChunks(const CUDATree* tree) {
   }
   device_tree_chunk_pairs_ = chunk;
   // even one pair per chunk exceeds the budget (half of the free memory; vramfree caps it), or the bynode task offsets
-  // overflow at one pair, or the categorical record's word offsets would pass int: the host level loop grows this
-  // learner's trees (reason scratch_too_large), no CUDA Fatal
-  device_tree_scratch_refused_ = growth_bytes(chunk) > budget || bynode_cap < 1 || !cat_record_fits_int;
+  // overflow (at one pair, or unchunked when pair chunking is off), or the categorical record's word offsets would
+  // pass int: the host level loop grows this learner's trees (reason scratch_too_large), no CUDA Fatal
+  device_tree_scratch_refused_ = growth_bytes(chunk) > budget || bynode_cap < 1 || chunk > bynode_cap ||
+    !cat_record_fits_int;
   if (device_tree_scratch_refused_ && FalcataDebug().diag) {
     // (selective trees: the capacity levels, ceil(log2 num_leaves), not a depth)
     fprintf(stderr, "[hybrid-diag] device_tree: scratch too large: %s %d needs %.1f MiB at one searched pair "
@@ -4085,7 +4081,7 @@ void CUDASingleGPUTreeLearner::PlanDeviceTreeChunks(const CUDATree* tree) {
             bynode_bytes(chunk) / kMiB, growth_bytes(chunk) / kMiB, whole ? "max_depth" : "capacity levels", num_levels,
             pairs, DeviceTreeChunks(pairs),
             chunk, cuda_best_split_finder_->num_tasks(), num_total_bin_, free_bytes / kMiB, device_bytes / kMiB);
-    if (whole && has_categorical_feature_ && config_->use_quantized_grad) {
+    if (whole && has_categorical_feature_) {
       fprintf(stderr, "[hybrid-diag] device_tree: categorical record estimate %.1f MiB (to allocate %.1f, strides "
               "%zu / %zu words)%s\n", cat_bytes / kMiB, cat_growth_bytes / kMiB, batch_cat_bitset_stride_,
               batch_cat_bitset_inner_stride_, cat_caps_fit ? "" : ": a feature's cap is over the inner stride");
@@ -8266,8 +8262,7 @@ bool CUDASingleGPUTreeLearner::MulticlassConcurrentSupported() const {
   if (select_features_by_node_ && !(DeviceTreeRequested() && DeviceBynodeMasksUsable())) {
     return false;
   }
-  if (has_categorical_feature_ &&
-      (!DeviceTreeRequested() || !config_->use_quantized_grad || device_tree_cat_gate_ == 0)) {
+  if (has_categorical_feature_ && (!DeviceTreeRequested() || device_tree_cat_gate_ == 0)) {
     return false;
   }
   if (!(DeviceTreeRequested() || SelectiveDeviceTree())) {

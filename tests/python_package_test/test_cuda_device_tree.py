@@ -133,6 +133,10 @@ def _case(name):
             params.update(num_leaves=2, max_depth=-1, quant_mode="none")
         elif name == "l1_bynode":
             params.update(lambda_l1=0.7, feature_fraction_bynode=0.5)
+        elif name == "smooth_bynode":
+            params.update(path_smooth=3.0, feature_fraction_bynode=0.5)
+        elif name == "l1_smooth_bynode":
+            params.update(lambda_l1=0.7, path_smooth=3.0, feature_fraction_bynode=0.5)
         elif name not in {"fivebin", "reset", "reset_auto_budget"}:
             raise ValueError(name)
     return X, y, params, rounds
@@ -240,10 +244,15 @@ def _complete_events(data, diag):
         "reset",
         "bynode",
         "nonquant",
-        # P6: the level finder's L1 / path-smoothing instantiations, quantized stumps (depth 1)
+        # P6 / #851: the level finders' L1 / path-smoothing instantiations (quantized, non-quantized, and with
+        # per-node masks) and quantized stumps (depth 1)
         "l1",
         "smooth",
         "l1_smooth",
+        "l1_nonquant",
+        "l1_bynode",
+        "smooth_bynode",
+        "l1_smooth_bynode",
         "two_leaf",
         "two_leaf_unbounded",
     ],
@@ -438,10 +447,7 @@ def test_device_tree_live_grid_cuda(case, extra, live_grid, expect, graph):
         ("unbounded", "auto", "selective_r3_device"),
         # per-node masks drawn on the host: the host flow
         ("bynode", "auto,device_bynode_masks:off", "(plan_off) route=host_two_sync prefix=bynode_host_masks"),
-        # L1 / path smoothing and stumps keep their routes where the level flows would change the model (P6):
-        # non-quantized (fixed-point level histograms), per-node masks (the per-split loop's leaf numbers)
-        ("l1_nonquant", "auto", "(lambda_l1) route=host_two_sync"),
-        ("l1_bynode", "auto", "(lambda_l1) route=classic"),
+        # non-quantized stumps keep the classic loop
         ("two_leaf_nonquant", "auto", "(num_leaves_le_2) route=classic"),
     ],
 )
