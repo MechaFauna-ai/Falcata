@@ -176,3 +176,74 @@ def test_gpu_dart_in_heterogeneous_batched_ensemble_and_standalone_parity():
     assert float(np.corrcoef(p_gbdt, p_dart)[0, 1]) < 0.995
     rmse_ens = float(np.sqrt(np.mean((p_ens - y_te) ** 2)))
     assert rmse_ens < float(np.std(y_te)) * 0.55
+
+
+def test_cuda_dart_reset_training_data_keeps_valid_caches_aligned():
+    """Resetting training data on a CUDA DART booster with validation data must keep caches aligned."""
+    rng = np.random.default_rng(202)
+    X1 = rng.standard_normal((400, 6)).astype(np.float32)
+    y1 = (X1[:, 0] - 0.5 * X1[:, 1] + 0.1 * rng.standard_normal(400)).astype(np.float32)
+    X_v1 = rng.standard_normal((120, 6)).astype(np.float32)
+    y_v1 = (X_v1[:, 0] - 0.5 * X_v1[:, 1]).astype(np.float32)
+    X_v2 = rng.standard_normal((250, 6)).astype(np.float32)
+    y_v2 = (X_v2[:, 0] - 0.5 * X_v2[:, 1]).astype(np.float32)
+
+    params = {
+        "device": "cuda",
+        "boosting": "dart",
+        "objective": "regression",
+        "num_leaves": 8,
+        "learning_rate": 0.1,
+        "drop_rate": 0.2,
+        "drop_seed": 7,
+        "verbosity": -1,
+    }
+    dtrain1 = flc.Dataset(X1, label=y1).construct()
+    dval1 = flc.Dataset(X_v1, label=y_v1, reference=dtrain1).construct()
+    bst = flc.Booster(params, dtrain1)
+    bst.add_valid(dval1, "val1")
+    for _ in range(4):
+        bst.update()
+
+    # Reset training data (preserving val1), then add a differently sized val2 and keep training.
+    dtrain2 = flc.Dataset(X1[:300], label=y1[:300], reference=dtrain1).construct()
+    bst.update(train_set=dtrain2)
+    dval2 = flc.Dataset(X_v2, label=y_v2, reference=dtrain2).construct()
+    bst.add_valid(dval2, "val2")
+    for _ in range(5):
+        bst.update()
+    ev = bst.eval_valid()
+    assert len(ev) == 2
+    assert all(np.isfinite(item[2]) for item in ev)
+
+
+def test_cuda_dart_ensemble_early_stopping_preserves_best_iteration_weights():
+    """DART fold-based early stopping must restore best-iteration tree weights matching saved OOF."""
+    rng = np.random.default_rng(303)
+    n = 1200
+    X = rng.standard_normal((n, 8)).astype(np.float32)
+    y = (1.5 * X[:, 0] - 1.2 * X[:, 1] + 2.0 * rng.standard_normal(n)).astype(np.float32)
+    fold_ids = (np.arange(n) % 3).astype(np.uint8)
+
+    ens = flc.Ensemble(
+        {
+            "device": "cuda",
+            "boosting": "dart",
+            "objective": "regression",
+            "num_leaves": 31,
+            "learning_rate": 0.25,
+            "drop_rate": 0.2,
+            "drop_seed": 11,
+            "quant_mode": "none",
+            "verbosity": -1,
+        },
+        members=flc.Bags(k=3, base_seed=42),
+        num_boost_round=40,
+    ).fit(X, y, fold_ids=fold_ids, early_stopping_rounds=4, return_oof=True)
+
+    assert ens.oof_predictions_ is not None
+    # Each fold booster's predictions on its held-out fold must match the saved best-iteration OOF.
+    for f in range(3):
+        val_mask = fold_ids == f
+        p_fold = ens.boosters_[f].predict(X[val_mask])
+        np.testing.assert_allclose(p_fold, ens.oof_predictions_[val_mask], rtol=1e-4, atol=1e-4)
