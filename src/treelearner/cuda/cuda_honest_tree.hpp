@@ -82,6 +82,21 @@ class CUDAHonestTreeHelper {
       double* out_score,
       cudaStream_t stream) const;
 
+  // Build contiguous per-leaf estimation row buckets for RenewTreeOutput()
+  // (e.g., regression_l1 / quantile), compacted over non-empty estimation leaves.
+  void BuildEstimationRenewalWindows(
+      int num_leaves,
+      cudaStream_t stream,
+      std::vector<data_size_t>* out_host_sorted_indices,
+      std::vector<data_size_t>* out_host_leaf_starts,
+      std::vector<data_size_t>* out_host_leaf_counts,
+      std::vector<int>* out_nonempty_leaves);
+
+  const data_size_t* renewal_sorted_indices() const { return d_renew_sorted_indices_.RawDataReadOnly(); }
+  const data_size_t* renewal_nonempty_starts() const { return d_renew_nonempty_starts_.RawDataReadOnly(); }
+  const data_size_t* renewal_nonempty_counts() const { return d_renew_nonempty_counts_.RawDataReadOnly(); }
+  double* renewal_nonempty_values() { return d_renew_nonempty_values_.RawData(); }
+
   const data_size_t* structure_indices() const { return d_struct_indices_.RawDataReadOnly(); }
   data_size_t num_structure() const { return num_struct_; }
   const data_size_t* estimation_indices() const { return d_est_indices_.RawDataReadOnly(); }
@@ -106,6 +121,10 @@ class CUDAHonestTreeHelper {
   CUDAVector<double> d_leaf_hess_;
   CUDAVector<int32_t> d_leaf_cnt_;
   CUDAVector<int32_t> d_est_leaf_ids_;
+  CUDAVector<data_size_t> d_renew_sorted_indices_;
+  CUDAVector<data_size_t> d_renew_nonempty_starts_;
+  CUDAVector<data_size_t> d_renew_nonempty_counts_;
+  CUDAVector<double> d_renew_nonempty_values_;
 
   data_size_t num_struct_ = 0;
   data_size_t num_est_ = 0;

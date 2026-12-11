@@ -6969,6 +6969,9 @@ bool CUDASingleGPUTreeLearner::PrepareHonestSplitCUDA(cudaStream_t stream) {
   if (!config_->honest) {
     return false;
   }
+  if (nccl_communicator_ != nullptr) {
+    Log::Fatal("honest=true is not yet supported with multi-GPU NCCL training.");
+  }
   if (cuda_honest_helper_ == nullptr) {
     cuda_honest_helper_.reset(new CUDAHonestTreeHelper());
   }
@@ -9511,6 +9514,68 @@ void CUDASingleGPUTreeLearner::RenewTreeOutput(Tree* tree, const ObjectiveFuncti
   CUDATree* cuda_tree = reinterpret_cast<CUDATree*>(tree);
   if (obj != nullptr && obj->IsRenewTreeOutput()) {
     CHECK_LE(cuda_tree->num_leaves(), data_partition_->num_leaves());
+    if (cuda_honest_est_active_ && cuda_honest_helper_ != nullptr && cuda_honest_helper_->num_estimation() > 0) {
+      const int n_leaves = cuda_tree->num_leaves();
+      std::vector<data_size_t> est_sorted;
+      std::vector<data_size_t> est_starts;
+      std::vector<data_size_t> est_counts;
+      std::vector<int> nonempty_leaves;
+      cuda_honest_helper_->BuildEstimationRenewalWindows(
+          n_leaves, nullptr, &est_sorted, &est_starts, &est_counts, &nonempty_leaves);
+      if (boosting_on_cuda_) {
+        if (!nonempty_leaves.empty()) {
+          const int n_ne = static_cast<int>(nonempty_leaves.size());
+          obj->RenewTreeOutputCUDA(
+              train_score,
+              cuda_honest_helper_->renewal_sorted_indices(),
+              cuda_honest_helper_->renewal_nonempty_counts(),
+              cuda_honest_helper_->renewal_nonempty_starts(),
+              n_ne,
+              cuda_honest_helper_->renewal_nonempty_values());
+          std::vector<double> renewed(static_cast<size_t>(n_ne));
+          CopyFromCUDADeviceToHost<double>(
+              renewed.data(), cuda_honest_helper_->renewal_nonempty_values(),
+              static_cast<size_t>(n_ne), __FILE__, __LINE__);
+          for (int k = 0; k < n_ne; ++k) {
+            cuda_tree->SetLeafOutput(nonempty_leaves[static_cast<size_t>(k)], renewed[static_cast<size_t>(k)]);
+          }
+          cuda_tree->SyncLeafOutputFromHostToCUDA();
+        }
+      } else {
+        const data_size_t* bag_mapper = nullptr;
+        if (total_num_data != num_data_) {
+          CHECK_EQ(bag_cnt, num_data_);
+          bag_mapper = bag_indices;
+        }
+        const int num_machines = Network::num_machines();
+        std::vector<int> n_nozeroworker_perleaf(static_cast<size_t>(n_leaves), 0);
+        std::vector<double> renewed_outputs(static_cast<size_t>(n_leaves), 0.0);
+        #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static)
+        for (int i = 0; i < n_leaves; ++i) {
+          const data_size_t cnt_leaf_data = est_counts[static_cast<size_t>(i)];
+          if (cnt_leaf_data > 0) {
+            const double output = static_cast<double>(cuda_tree->LeafOutput(i));
+            const double new_output = obj->RenewTreeOutput(
+                output, residual_getter, est_sorted.data() + est_starts[static_cast<size_t>(i)],
+                bag_mapper, cnt_leaf_data);
+            renewed_outputs[static_cast<size_t>(i)] = new_output;
+            n_nozeroworker_perleaf[static_cast<size_t>(i)] = 1;
+          }
+        }
+        if (num_machines > 1) {
+          renewed_outputs = Network::GlobalSum(&renewed_outputs);
+          n_nozeroworker_perleaf = Network::GlobalSum(&n_nozeroworker_perleaf);
+        }
+        for (int i = 0; i < n_leaves; ++i) {
+          if (n_nozeroworker_perleaf[static_cast<size_t>(i)] > 0) {
+            cuda_tree->SetLeafOutput(
+                i, renewed_outputs[static_cast<size_t>(i)] / n_nozeroworker_perleaf[static_cast<size_t>(i)]);
+          }
+        }
+        cuda_tree->SyncLeafOutputFromHostToCUDA();
+      }
+      return;
+    }
     cuda_data_partition_->EnsureLevelPartitioned();  // cuda_plan key final_map_only: reads the leaf windows
     if (boosting_on_cuda_) {
       obj->RenewTreeOutputCUDA(train_score, cuda_data_partition_->cuda_data_indices(),

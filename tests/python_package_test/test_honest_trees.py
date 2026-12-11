@@ -242,3 +242,73 @@ def test_honest_validation_errors():
             flc.Dataset(X, label=y),
             num_boost_round=1,
         )
+    with pytest.raises(flc.basic.FalcataError, match="monotone_constraints"):
+        flc.train(
+            {"honest": True, "monotone_constraints": [1, 0, 0, 0, 0, 0], "verbose": -1},
+            flc.Dataset(X, label=y),
+            num_boost_round=1,
+        )
+
+
+def test_honest_path_smooth_cpu_cuda_parity_and_count_formula():
+    rng = np.random.default_rng(77)
+    n = 1200
+    X = rng.normal(size=(n, 6)).astype(np.float32)
+    logits = 1.5 * X[:, 0] - 1.2 * X[:, 1]
+    probs = 1.0 / (1.0 + np.exp(-logits))
+    y = (rng.random(n) < probs).astype(np.float32)
+
+    common = {
+        "objective": "binary",
+        "honest": True,
+        "honest_ratio_leaf_examples": 0.4,
+        "honest_seed": 19,
+        "num_leaves": 4,
+        "min_data_in_leaf": 15,
+        "lambda_l2": 2.0,
+        "max_delta_step": 0.7,
+        "path_smooth": 15.0,
+        "learning_rate": 0.1,
+        "quant_mode": "none",
+        "verbose": -1,
+    }
+    b_cpu = flc.train({**common, "device_type": "cpu"}, flc.Dataset(X, label=y), num_boost_round=6)
+    b_gpu = flc.train(
+        {**common, "device_type": "cuda"},
+        flc.Dataset(X, label=y),
+        num_boost_round=6,
+    )
+    np.testing.assert_allclose(b_gpu.predict(X), b_cpu.predict(X), rtol=1e-6, atol=1e-6)
+    # Also verify path_smooth meaningfully blends toward parent output (differs from path_smooth=0).
+    b_unsmoothed = flc.train(
+        {**common, "device_type": "cpu", "path_smooth": 0.0}, flc.Dataset(X, label=y), num_boost_round=6
+    )
+    assert not np.allclose(b_cpu.predict(X), b_unsmoothed.predict(X))
+
+
+def test_honest_cuda_regression_l1_renews_from_estimation_partition():
+    rng = np.random.default_rng(202)
+    n = 1500
+    X = rng.normal(size=(n, 6)).astype(np.float32)
+    y = (2.0 * X[:, 0] - 1.5 * X[:, 1] + rng.normal(scale=0.5, size=n)).astype(np.float32)
+
+    common = {
+        "objective": "regression_l1",
+        "honest": True,
+        "honest_ratio_leaf_examples": 0.5,
+        "honest_seed": 31,
+        "num_leaves": 15,
+        "min_data_in_leaf": 20,
+        "learning_rate": 0.15,
+        "quant_mode": "none",
+        "verbose": -1,
+    }
+    b_cpu = flc.train({**common, "device_type": "cpu"}, flc.Dataset(X, label=y), num_boost_round=6)
+    b_gpu = flc.train(
+        {**common, "device_type": "cuda", "gpu_use_dp": True},
+        flc.Dataset(X, label=y),
+        num_boost_round=6,
+    )
+    # Exact parity proves CUDA RenewTreeOutput uses the estimation partition (matching CPU)
+    # rather than overwriting honest leaves with structure-partition medians.
+    np.testing.assert_allclose(b_gpu.predict(X), b_cpu.predict(X), rtol=1e-5, atol=1e-5)

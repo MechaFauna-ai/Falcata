@@ -35,32 +35,29 @@ inline uint64_t HonestMix64CPU(uint64_t x) {
   return x ^ (x >> 31);
 }
 
-inline double HonestThresholdL1CPU(double sum_g, double l1) {
-  if (l1 <= 0.0) return sum_g;
-  const double a = std::fabs(sum_g);
-  if (a > l1) return (sum_g > 0.0) ? (sum_g - l1) : (sum_g + l1);
-  return 0.0;
-}
-
 inline double HonestLeafOutputCPU(
     double sum_g, double sum_h, data_size_t cnt, double parent_out,
     double l1, double l2, double max_delta, double ps) {
   if (cnt <= 0) return parent_out;
-  double out = 0.0;
-  if (ps > kEpsilon) {
-    const double reg_g = HonestThresholdL1CPU(sum_g - ps * parent_out, l1);
-    const double denom = sum_h + l2 + ps;
-    out = (denom > kEpsilon) ? (-reg_g / denom) : 0.0;
-  } else {
-    const double reg_g = HonestThresholdL1CPU(sum_g, l1);
-    const double denom = sum_h + l2;
-    out = (denom > kEpsilon) ? (-reg_g / denom) : 0.0;
+  if (!(sum_h + l2 > kEpsilon)) {
+    return (ps > kEpsilon) ? SplitGainMath::ApplyPathSmoothing(0.0, ps, cnt, parent_out) : 0.0;
   }
-  if (max_delta > 0.0) {
-    if (out > max_delta) out = max_delta;
-    if (out < -max_delta) out = -max_delta;
+  const bool use_max = (max_delta > 0.0);
+  const bool use_smooth = (ps > kEpsilon);
+  if (use_max) {
+    if (use_smooth) {
+      return SplitGainMath::CalculateLeafOutput<true, true, true>(
+          sum_g, sum_h, l1, l2, max_delta, ps, cnt, parent_out);
+    }
+    return SplitGainMath::CalculateLeafOutput<true, true, false>(
+        sum_g, sum_h, l1, l2, max_delta, ps, cnt, parent_out);
   }
-  return out;
+  if (use_smooth) {
+    return SplitGainMath::CalculateLeafOutput<true, false, true>(
+        sum_g, sum_h, l1, l2, max_delta, ps, cnt, parent_out);
+  }
+  return SplitGainMath::CalculateLeafOutput<true, false, false>(
+      sum_g, sum_h, l1, l2, max_delta, ps, cnt, parent_out);
 }
 
 }  // namespace
@@ -403,6 +400,11 @@ Tree* SerialTreeLearner::Train(const score_t* gradients, const score_t *hessians
       lg[static_cast<size_t>(leaf)] += static_cast<double>(gradients[row]);
       lh[static_cast<size_t>(leaf)] += (hessians != nullptr) ? static_cast<double>(hessians[row]) : 1.0;
       ++lc[static_cast<size_t>(leaf)];
+    }
+    if (Network::num_machines() > 1) {
+      lg = Network::GlobalSum(&lg);
+      lh = Network::GlobalSum(&lh);
+      lc = Network::GlobalSum(&lc);
     }
     const double l1 = config_->lambda_l1;
     const double l2 = config_->lambda_l2;
@@ -1182,6 +1184,9 @@ void SerialTreeLearner::RenewTreeOutput(Tree* tree, const ObjectiveFunction* obj
       for (size_t k = 0; k < honest_est_indices_.size(); ++k) {
         est_by_leaf[static_cast<size_t>(honest_est_leaf_ids_[k])].push_back(honest_est_indices_[k]);
       }
+      const int num_machines = Network::num_machines();
+      std::vector<int> n_nozeroworker_perleaf(static_cast<size_t>(n_leaves), 0);
+      std::vector<double> renewed_outputs(static_cast<size_t>(n_leaves), 0.0);
       #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static)
       for (int i = 0; i < n_leaves; ++i) {
         const auto& rows = est_by_leaf[static_cast<size_t>(i)];
@@ -1189,7 +1194,18 @@ void SerialTreeLearner::RenewTreeOutput(Tree* tree, const ObjectiveFunction* obj
           const double output = static_cast<double>(tree->LeafOutput(i));
           const double new_output = obj->RenewTreeOutput(
               output, residual_getter, rows.data(), bag_mapper, static_cast<data_size_t>(rows.size()));
-          tree->SetLeafOutput(i, new_output);
+          renewed_outputs[static_cast<size_t>(i)] = new_output;
+          n_nozeroworker_perleaf[static_cast<size_t>(i)] = 1;
+        }
+      }
+      if (num_machines > 1) {
+        renewed_outputs = Network::GlobalSum(&renewed_outputs);
+        n_nozeroworker_perleaf = Network::GlobalSum(&n_nozeroworker_perleaf);
+      }
+      for (int i = 0; i < n_leaves; ++i) {
+        if (n_nozeroworker_perleaf[static_cast<size_t>(i)] > 0) {
+          tree->SetLeafOutput(
+              i, renewed_outputs[static_cast<size_t>(i)] / n_nozeroworker_perleaf[static_cast<size_t>(i)]);
         }
       }
       return;
