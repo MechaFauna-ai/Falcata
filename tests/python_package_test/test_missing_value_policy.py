@@ -296,3 +296,114 @@ def test_cuda_batched_ensemble_heterogeneous_missing_policies():
             num_boost_round=12,
         )
         np.testing.assert_allclose(ens_pred, standalone.predict(X), rtol=1e-5, atol=1e-5)
+
+
+@pytest.mark.parametrize("policy", ["local_imputation", "random_local_imputation"])
+def test_advanced_monotone_constraints_cpu_no_crash_and_monotone(policy):
+    X, y = _make_missing_data(n=1000, f=4, missing_rate=0.25, seed=31, task="regression")
+    params = {
+        "device": "cpu",
+        "objective": "regression",
+        "num_leaves": 15,
+        "min_data_in_leaf": 10,
+        "learning_rate": 0.1,
+        "monotone_constraints": [1, -1, 0, 0],
+        "monotone_constraints_method": "advanced",
+        "missing_value_policy": policy,
+        "missing_imputation_seed": 29,
+        "verbosity": -1,
+    }
+    bst = flc.train(params, flc.Dataset(X, label=y), num_boost_round=6)
+    grid = np.zeros((50, 4), dtype=np.float32)
+    grid[:, 0] = np.linspace(-3.0, 3.0, 50)
+    preds = bst.predict(grid)
+    assert np.all(np.diff(preds) >= -1e-9)
+
+
+@cuda_only
+@pytest.mark.parametrize("policy", ["local_imputation", "random_local_imputation"])
+def test_min_gain_to_split_cpu_cuda_gain_parity(policy):
+    X, y = _make_missing_data(n=1200, f=6, missing_rate=0.3, seed=55, task="regression")
+    common = {
+        "objective": "regression",
+        "num_leaves": 15,
+        "min_data_in_leaf": 15,
+        "min_gain_to_split": 2.5,
+        "learning_rate": 0.1,
+        "missing_value_policy": policy,
+        "missing_imputation_seed": 17,
+        "quant_mode": "none",
+        "verbosity": -1,
+    }
+    b_cpu = flc.train({**common, "device": "cpu"}, flc.Dataset(X, label=y), num_boost_round=5)
+    b_gpu = flc.train({**common, "device": "cuda", "gpu_use_dp": True}, flc.Dataset(X, label=y), num_boost_round=5)
+    np.testing.assert_allclose(b_gpu.predict(X), b_cpu.predict(X), rtol=1e-7, atol=1e-7)
+    np.testing.assert_allclose(
+        b_gpu.feature_importance(importance_type="gain"),
+        b_cpu.feature_importance(importance_type="gain"),
+        rtol=1e-6,
+        atol=1e-6,
+    )
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=cuda_only)])
+def test_extra_trees_respects_extra_seed_under_local_imputation(device):
+    X, y = _make_missing_data(n=1200, f=6, missing_rate=0.3, seed=77, task="regression")
+    base = {
+        "device": device,
+        "objective": "regression",
+        "num_leaves": 15,
+        "min_data_in_leaf": 15,
+        "learning_rate": 0.1,
+        "extra_trees": True,
+        "missing_value_policy": "local_imputation",
+        "quant_mode": "none",
+        "verbosity": -1,
+    }
+    p1 = flc.train({**base, "extra_seed": 11}, flc.Dataset(X, label=y), num_boost_round=5).predict(X)
+    p2 = flc.train({**base, "extra_seed": 99}, flc.Dataset(X, label=y), num_boost_round=5).predict(X)
+    p_det = flc.train({**base, "extra_trees": False}, flc.Dataset(X, label=y), num_boost_round=5).predict(X)
+    assert not np.allclose(p1, p2)
+    assert not np.allclose(p1, p_det)
+
+
+@cuda_only
+@pytest.mark.parametrize("policy", ["local_imputation", "random_local_imputation"])
+def test_cuda_global_memory_fallback_over_256_bins(policy):
+    rng = np.random.default_rng(101)
+    n = 2000
+    # Feature 0 has >256 distinct values + NaNs -> triggers CUDA use_global_memory_
+    # when max_bin=300 and quant_mode='none'.
+    x0 = rng.normal(size=n).astype(np.float32)
+    is_na = rng.random(n) < 0.3
+    x0[is_na] = np.nan
+    x1 = rng.normal(size=n).astype(np.float32)
+    # Pure missingness-correlated label on x0 (observed values constant) to verify
+    # global-memory path also enforces imputation policy & blocks pure missingness split.
+    x0_const = np.where(is_na, np.nan, 1.0).astype(np.float32)
+    X_pure = np.column_stack([x0_const, x1])
+    y_pure = is_na.astype(np.float32) * 3.0 + 0.1 * x1
+
+    common = {
+        "objective": "regression",
+        "max_bin": 300,
+        "num_leaves": 15,
+        "min_data_in_leaf": 15,
+        "learning_rate": 0.1,
+        "missing_value_policy": policy,
+        "missing_imputation_seed": 23,
+        "quant_mode": "none",
+        "verbosity": -1,
+    }
+    b_pure = flc.train(
+        {**common, "device": "cuda", "gpu_use_dp": True}, flc.Dataset(X_pure, label=y_pure), num_boost_round=4
+    )
+    assert int(b_pure.feature_importance(importance_type="split")[0]) == 0
+
+    X_full = np.column_stack([x0, x1])
+    y_full = np.where(is_na, 0.0, x0) + 0.5 * x1
+    b_cpu = flc.train({**common, "device": "cpu"}, flc.Dataset(X_full, label=y_full), num_boost_round=4)
+    b_gpu = flc.train(
+        {**common, "device": "cuda", "gpu_use_dp": True}, flc.Dataset(X_full, label=y_full), num_boost_round=4
+    )
+    np.testing.assert_allclose(b_gpu.predict(X_full), b_cpu.predict(X_full), rtol=1e-6, atol=1e-6)

@@ -157,6 +157,7 @@ __global__ void FindBestSplitsForLevelKernel(
         const NumHistReaderF32F64 hist_reader{hist_ptr, fp32_hist};
         FindBestSplitsNumericalLocalImputation<USE_SPECIAL, NumHistReaderF32F64, false>(
             hist_reader, task, missing_value_policy, missing_imputation_seed, active_tree_id, node_leaf,
+            use_rand, cuda_random,
             lambda_l1, lambda_l2, path_smooth, max_delta_step, min_data_in_leaf, min_sum_hessian_in_leaf,
             min_gain_to_split, parent_gain, sum_gradients, sum_hessians, num_data, parent_output,
             /*sum_gradients_hessians_total=*/0, -DBL_MAX, DBL_MAX, out);

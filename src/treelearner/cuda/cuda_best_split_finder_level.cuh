@@ -178,6 +178,7 @@ __global__ void FindBestSplitsDiscretizedForLevelKernel(
               static_cast<double>(*grad_scale), static_cast<double>(*hess_scale)};
           FindBestSplitsNumericalLocalImputation<USE_REG, CatHistReaderQuant16, false>(
               hist_reader, task, missing_value_policy, missing_imputation_seed, active_tree_id, node_leaf,
+              use_rand, cuda_random,
               lambda_l1, lambda_l2, path_smooth, max_delta_step, min_data_in_leaf, min_sum_hessian_in_leaf,
               min_gain_to_split, parent_gain, sum_gradients, sum_hessians, num_data, parent_output,
               sum_gradients_hessians, -DBL_MAX, DBL_MAX, out);
@@ -187,6 +188,7 @@ __global__ void FindBestSplitsDiscretizedForLevelKernel(
               static_cast<double>(*grad_scale), static_cast<double>(*hess_scale)};
           FindBestSplitsNumericalLocalImputation<USE_REG, CatHistReaderQuant32, false>(
               hist_reader, task, missing_value_policy, missing_imputation_seed, active_tree_id, node_leaf,
+              use_rand, cuda_random,
               lambda_l1, lambda_l2, path_smooth, max_delta_step, min_data_in_leaf, min_sum_hessian_in_leaf,
               min_gain_to_split, parent_gain, sum_gradients, sum_hessians, num_data, parent_output,
               sum_gradients_hessians, -DBL_MAX, DBL_MAX, out);
