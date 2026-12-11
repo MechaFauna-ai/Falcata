@@ -60,6 +60,34 @@ data_size_t CUDACompactRowMultWithBagging(const uint8_t* d_base_row_mult,
                                           cudaStream_t stream = nullptr);
 
 /*!
+ * \brief Pre-size scratch buffers for CUDACompactRowMult* so async launches perform zero cudaMalloc.
+ */
+void CUDAPresizeRowMultScratch(data_size_t num_data,
+                               CUDAVector<data_size_t>* scratch,
+                               CUDAVector<data_size_t>* block_buffer);
+
+/*!
+ * \brief Asynchronous launch half of CUDACompactRowMultWithBagging.
+ *
+ * Enqueues the 3-kernel bagging + compaction pipeline on \p stream, writing
+ * [active_cnt, first_active] into \p mapped_meta_device (which must alias \p pinned_meta).
+ * Caller must synchronize \p stream (or an event recorded on \p stream after this call)
+ * before reading pinned_meta[0] (active_cnt) and pinned_meta[1] (first_active).
+ */
+void CUDACompactRowMultWithBaggingAsync(const uint8_t* d_base_row_mult,
+                                        data_size_t num_data,
+                                        double bagging_fraction,
+                                        int iter,
+                                        int seed,
+                                        uint8_t* d_effective_row_mult,
+                                        CUDAVector<data_size_t>* scratch,
+                                        CUDAVector<data_size_t>* block_buffer,
+                                        data_size_t* d_out_indices,
+                                        data_size_t* pinned_meta,
+                                        data_size_t* mapped_meta_device,
+                                        cudaStream_t stream);
+
+/*!
  * \brief Saturating uint8_t elementwise product: d_out[i] = min(255, d_a[i] * d_b[i]).
  */
 void CUDAComposeRowMult(const uint8_t* d_a,

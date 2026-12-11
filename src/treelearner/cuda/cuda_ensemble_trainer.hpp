@@ -19,6 +19,7 @@
 #include <string>
 #include <vector>
 
+#include <Falcata/cuda/cuda_column_data.hpp>
 #include <Falcata/utils/row_mult.hpp>
 
 #include "../../boosting/gbdt.h"
@@ -167,7 +168,7 @@ class CUDAEnsembleTrainer {
   size_t Reserve(size_t total) const;
   void InitMembers(const uint8_t* fold_ids, const uint8_t* base_row_mult);
   void ComputeMemberStatsAndInitScore(MemberState* m, const std::vector<uint8_t>& host_row_mult) const;
-  void SampleDynamicBagOnStream(MemberState* m, int iter, int slot_idx, cudaStream_t stream);
+  void StartDynamicBagOnStreamAsync(MemberState* m, int iter, int slot_idx, cudaStream_t stream);
 
   const Dataset* train_data_;
   data_size_t num_data_ = 0;
@@ -201,21 +202,24 @@ class CUDAEnsembleTrainer {
   size_t slot_tree_bytes_ = 0;
   bool memory_bound_ = false;
 
-  // Per-slot gradient/hessian & bagging scratch (std::deque never relocates CUDAVector elements).
+  // Per-slot gradient/hessian, bagging scratch, and OOB score-node staging
+  // (std::deque never relocates elements).
   std::deque<CUDAVector<score_t>> slot_grads_;
   std::deque<CUDAVector<score_t>> slot_hess_;
   std::deque<CUDAVector<data_size_t>> slot_bag_scratch_;
   std::deque<CUDAVector<data_size_t>> slot_bag_block_buf_;
+  std::deque<CUDAColumnData::ScoreNodeStaging> slot_score_staging_;
   // 2 data_size_t entries per slot: [2*w] = active_cnt, [2*w + 1] = first_active.
   data_size_t* pinned_bag_meta_ = nullptr;
   data_size_t* mapped_bag_meta_dev_ = nullptr;
 
-  // Per-slot synchronization events.
-  std::vector<cudaEvent_t> slot_tree_done_events_;
-  std::vector<cudaEvent_t> slot_oob_done_events_;
+  // Per-slot synchronization events (async dynamic bagging & early-stopping valid-loss D2H).
+  std::vector<cudaEvent_t> slot_bag_done_events_;
+  std::vector<cudaEvent_t> slot_metric_done_events_;
 
-  // Metric reduction buffers (pinned host + device partial buffer).
+  // Metric reduction buffers (pinned host + device partial buffer + deferred valid-loss history).
   CUDAVector<double> cuda_metric_buf_;
+  CUDAVector<double> cuda_valid_loss_history_;
   double* pinned_metric_sums_ = nullptr;
 };
 
@@ -240,7 +244,7 @@ void EnsembleLaunchValidLossSum(
     const double* scores, const label_t* labels, const label_t* data_weights,
     const data_size_t* valid_indices, data_size_t num_valid,
     EnsembleValidMetricKind metric_kind, double sigmoid, double focal_gamma, double focal_alpha,
-    double* out_sum_loss, cudaStream_t stream);
+    double* out_sum_loss, cudaStream_t stream, bool zero_output = true);
 
 }  // namespace Falcata
 

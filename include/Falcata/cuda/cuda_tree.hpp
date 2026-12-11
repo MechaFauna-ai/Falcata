@@ -170,9 +170,9 @@ struct CUDATreeDeviceArena {
   std::shared_ptr<CUDATreeDeviceSlab<T>> current_slab;
   size_t next_slab_elems = kMinSlabElems;
 
-  std::pair<T*, std::shared_ptr<CUDATreeDeviceSlab<T>>> Allocate(const size_t count) {
+  void EnsureCapacity(const size_t count) {
     if (count == 0) {
-      return {nullptr, nullptr};
+      return;
     }
     const size_t aligned = (count + kAlignElems - 1) & ~(kAlignElems - 1);
     if (!current_slab || current_slab->used + aligned > current_slab->capacity) {
@@ -195,6 +195,14 @@ struct CUDATreeDeviceArena {
         next_slab_elems = std::min(kMaxSlabElems, next_slab_elems * 2);
       }
     }
+  }
+
+  std::pair<T*, std::shared_ptr<CUDATreeDeviceSlab<T>>> Allocate(const size_t count) {
+    if (count == 0) {
+      return {nullptr, nullptr};
+    }
+    const size_t aligned = (count + kAlignElems - 1) & ~(kAlignElems - 1);
+    EnsureCapacity(count);
     T* ptr = current_slab->data + current_slab->used;
     current_slab->used += aligned;
     return {ptr, current_slab};
@@ -437,6 +445,22 @@ class CUDATree : public Tree {
                             data_size_t num_data, double* score) const override;
 
   /*!
+  * \brief Asynchronous stream-aware variant of AddPredictionToScore for concurrent multi-stream callers.
+  * \param data The dataset (its cuda_column_data() must remain immutable while the stream executes)
+  * \param used_data_indices Device indices of rows to score, or nullptr for [0, num_data)
+  * \param num_data Number of rows to score
+  * \param score Device score array to update
+  * \param stream CUDA stream to enqueue the H2D node-table copy and scoring kernel on
+  * \param score_staging Optional caller-owned per-stream ScoreNodeStaging (avoids cross-stream contention)
+  */
+  void AddPredictionToScoreOnStream(const Dataset* data,
+                                    const data_size_t* used_data_indices,
+                                    data_size_t num_data,
+                                    double* score,
+                                    cudaStream_t stream,
+                                    CUDAColumnData::ScoreNodeStaging* score_staging = nullptr) const;
+
+  /*!
   * \brief Write the leaf each row of data falls into, on the device: the same traversal as AddPredictionToScore
   *        (the linear-tree scorer evaluates the leaf regressions from it)
   * \param data The dataset
@@ -616,7 +640,9 @@ class CUDATree : public Tree {
   void LaunchAddPredictionToScoreKernel(const Dataset* data,
                                         const data_size_t* used_data_indices,
                                         data_size_t num_data, double* score,
-                                        int* leaf_index_out = nullptr) const;
+                                        int* leaf_index_out = nullptr,
+                                        cudaStream_t stream = nullptr,
+                                        CUDAColumnData::ScoreNodeStaging* score_staging = nullptr) const;
 
   void LaunchShrinkageKernel(const double rate, cudaStream_t stream = nullptr);
 

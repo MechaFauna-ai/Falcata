@@ -537,6 +537,56 @@ data_size_t CUDACompactRowMult(const uint8_t* d_row_mult,
                                  pinned_meta, mapped_meta_device, out_first_active, stream);
 }
 
+void CUDAPresizeRowMultScratch(const data_size_t num_data,
+                               CUDAVector<data_size_t>* scratch,
+                               CUDAVector<data_size_t>* block_buffer) {
+  if (num_data <= 0) {
+    return;
+  }
+  const int fused_blocks = CUDABlockCount(num_data, kRowMultTile);
+  const size_t mask_words = static_cast<size_t>(fused_blocks) * kRowMultWarpsPerTile;
+  if (scratch->Size() < mask_words) {
+    scratch->ResizeDiscard(mask_words);
+  }
+  if (block_buffer->Size() < static_cast<size_t>(fused_blocks) + 1) {
+    block_buffer->ResizeDiscard(static_cast<size_t>(fused_blocks) + 1);
+  }
+}
+
+void CUDACompactRowMultWithBaggingAsync(const uint8_t* d_base_row_mult,
+                                        const data_size_t num_data,
+                                        const double bagging_fraction,
+                                        const int iter,
+                                        const int seed,
+                                        uint8_t* d_effective_row_mult,
+                                        CUDAVector<data_size_t>* scratch,
+                                        CUDAVector<data_size_t>* block_buffer,
+                                        data_size_t* d_out_indices,
+                                        data_size_t* pinned_meta,
+                                        data_size_t* mapped_meta_device,
+                                        cudaStream_t stream) {
+  CHECK_NOTNULL(pinned_meta);
+  CHECK_NOTNULL(mapped_meta_device);
+  pinned_meta[0] = 0;
+  pinned_meta[1] = 0;
+  if (num_data <= 0) {
+    return;
+  }
+  CUDAPresizeRowMultScratch(num_data, scratch, block_buffer);
+  const int fused_blocks = CUDABlockCount(num_data, kRowMultTile);
+  uint32_t* keep_mask = reinterpret_cast<uint32_t*>(scratch->RawData());
+  data_size_t* block_counts = block_buffer->RawData();
+
+  RowMultBagBlockCountKernel<<<fused_blocks, kRowMultThreads, 0, stream>>>(
+      num_data, d_base_row_mult, static_cast<float>(bagging_fraction), iter,
+      static_cast<uint32_t>(seed), d_effective_row_mult, keep_mask, block_counts);
+  RowMultBlockBaseKernel<<<1, kRowMultBaseBlock, 0, stream>>>(
+      fused_blocks, block_counts, mapped_meta_device);
+  RowMultBlockScatterKernel<<<fused_blocks, kRowMultThreads, 0, stream>>>(
+      num_data, keep_mask, block_counts, d_out_indices, mapped_meta_device);
+  CUDASUCCESS_OR_FATAL(cudaGetLastError());
+}
+
 data_size_t CUDACompactRowMultWithBagging(const uint8_t* d_base_row_mult,
                                           const data_size_t num_data,
                                           const double bagging_fraction,
@@ -554,14 +604,8 @@ data_size_t CUDACompactRowMultWithBagging(const uint8_t* d_base_row_mult,
     if (out_first_active != nullptr) *out_first_active = 0;
     return 0;
   }
+  CUDAPresizeRowMultScratch(num_data, scratch, block_buffer);
   const int fused_blocks = CUDABlockCount(num_data, kRowMultTile);
-  const size_t mask_words = static_cast<size_t>(fused_blocks) * kRowMultWarpsPerTile;
-  if (scratch->Size() < mask_words) {
-    scratch->ResizeDiscard(mask_words);
-  }
-  if (block_buffer->Size() < static_cast<size_t>(fused_blocks) + 1) {
-    block_buffer->ResizeDiscard(static_cast<size_t>(fused_blocks) + 1);
-  }
   uint32_t* keep_mask = reinterpret_cast<uint32_t*>(scratch->RawData());
   data_size_t* block_counts = block_buffer->RawData();
 

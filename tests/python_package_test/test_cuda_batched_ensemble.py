@@ -1268,3 +1268,175 @@ def test_ensemble_predict_iteration_range_and_tied_rank_mean():
     X_dup = np.vstack([X_eval[:4], X_eval[:4]])
     ranks = ens.predict(X_dup, aggregate="rank_mean")
     np.testing.assert_allclose(ranks[:4], ranks[4:], rtol=0, atol=1e-15)
+
+
+@cuda_only
+@pytest.mark.parametrize("objective", ["regression", "binary"])
+def test_concurrent_oob_scoring_bit_exact_parity_with_categoricals(objective):
+    """Concurrent per-stream OOB scoring across K=8 slots matches standalone bit-for-bit (numerical + categorical)."""
+    rng = np.random.default_rng(311 if objective == "regression" else 312)
+    n, f_num = 3072, 16
+    X_num = rng.standard_normal((n, f_num)).astype(np.float32)
+    # Include both low-cardinality (<=64 inline bitset) and high-cardinality (>64 external bitset) categoricals.
+    cat_low = rng.integers(0, 12, size=(n, 1)).astype(np.float32)
+    cat_high = rng.integers(0, 90, size=(n, 1)).astype(np.float32)
+    X = np.hstack([X_num, cat_low, cat_high])
+    w = rng.standard_normal(f_num).astype(np.float32)
+    signal = X_num @ w + 0.4 * np.sin(cat_low[:, 0]) + 0.3 * np.cos(cat_high[:, 0] * 0.2)
+    if objective == "regression":
+        y = (signal + 0.5 * rng.standard_normal(n)).astype(np.float32)
+    else:
+        y = (signal + 0.5 * rng.standard_normal(n) > float(np.median(signal))).astype(np.float32)
+
+    base = {
+        "objective": objective,
+        "device_type": "cuda",
+        "quant_mode": "fixedpoint",
+        "max_depth": 5,
+        "num_leaves": 31,
+        "learning_rate": 0.1,
+        "feature_fraction": 0.8,
+        "min_data_in_leaf": 10,
+        "verbose": -1,
+    }
+    ds = flc.Dataset(X, label=y, categorical_feature=[f_num, f_num + 1], params=base, free_raw_data=False).construct()
+
+    ens = flc.Ensemble(
+        params=base,
+        members=flc.Bags(k=8, rows=flc.Subsample(0.75), seeds="per_member", base_seed=410),
+        num_boost_round=16,
+    ).fit(ds)
+
+    assert len(ens.boosters_) == 8
+    for k in range(8):
+        seed = 410 + k
+        rm = flc.build_row_mult(y, rows=flc.Subsample(0.75), seed=seed, stream_id=0, device="cuda")
+        p = {**base, "bagging_seed": seed, "feature_fraction_seed": seed, "extra_seed": seed}
+        ref = flc.train(p, ds, num_boost_round=16, row_mult=rm)
+        assert _tree_md5(ens.boosters_[k]) == _tree_md5(ref), f"concurrent OOB md5 mismatch on member {k}"
+        np.testing.assert_allclose(ens.boosters_[k].predict(X[:256]), ref.predict(X[:256]), rtol=1e-12, atol=1e-12)
+
+
+@cuda_only
+@pytest.mark.parametrize("objective", ["regression", "binary"])
+def test_concurrent_dynamic_bagging_bit_exact_parity_k8(objective):
+    """Async multi-stream dynamic bagging across K=8 slots (including mixed bagging_freq) is bit-identical."""
+    X, y = (
+        _make_regression_data(n=3072, f=20, seed=421)
+        if objective == "regression"
+        else _make_binary_data(n=3072, f=20, seed=422)
+    )
+    base = {
+        "objective": objective,
+        "device_type": "cuda",
+        "quant_mode": "fixedpoint",
+        "max_depth": 5,
+        "num_leaves": 31,
+        "learning_rate": 0.1,
+        "feature_fraction": 0.75,
+        "bagging_fraction": 0.8,
+        "bagging_freq": 1,
+        "verbose": -1,
+    }
+    ds = flc.Dataset(X, label=y, params=base, free_raw_data=False).construct()
+    bag_freqs = [1, 1, 2, 3, 1, 0, 2, 1]
+    ens = flc.Ensemble(
+        params=base,
+        members=flc.Bags(k=8, seeds="per_member", base_seed=520),
+        overrides={"bagging_freq": bag_freqs},
+        num_boost_round=14,
+    ).fit(ds)
+
+    assert len(ens.boosters_) == 8
+    for k in range(8):
+        seed = 520 + k
+        p = {
+            **base,
+            "bagging_freq": bag_freqs[k],
+            "bagging_seed": seed,
+            "feature_fraction_seed": seed,
+            "extra_seed": seed,
+        }
+        ref = flc.train(p, ds, num_boost_round=14)
+        assert _tree_md5(ens.boosters_[k]) == _tree_md5(ref), f"dynamic bagging md5 mismatch on member {k}"
+        np.testing.assert_allclose(ens.boosters_[k].predict(X[:256]), ref.predict(X[:256]), rtol=1e-12, atol=1e-12)
+
+
+@cuda_only
+@pytest.mark.parametrize(("objective", "metric"), [("regression", "rmse"), ("binary", "binary_logloss")])
+def test_deferred_cv_valid_loss_history_matches_es_and_standalone(objective, metric):
+    """Deferred valid-loss D2H (es=0) matches per-iter ES valid-loss path and standalone fold models bit-for-bit."""
+    X, y = (
+        _make_regression_data(n=3200, f=20, seed=601)
+        if objective == "regression"
+        else _make_binary_data(n=3200, f=20, seed=602)
+    )
+    params = {
+        "objective": objective,
+        "metric": metric,
+        "device_type": "cuda",
+        "quant_mode": "fixedpoint",
+        "max_depth": 5,
+        "num_leaves": 31,
+        "learning_rate": 0.1,
+        "feature_fraction": 0.8,
+        "feature_fraction_seed": 91,
+        "verbose": -1,
+    }
+    ds = flc.Dataset(X, label=y, params=params, free_raw_data=False).construct()
+
+    # Path A: early_stopping=0 -> deferred per-iter valid-loss device history + single bulk D2H.
+    res_deferred = flc.cv(
+        params,
+        ds,
+        num_boost_round=16,
+        nfold=8,
+        stratified=(objective == "binary"),
+        shuffle=True,
+        seed=42,
+        return_cvbooster=True,
+        return_oof=True,
+        batched=True,
+    )
+    # Path B: early_stopping(1000) -> per-iter per-stream valid-loss sync path (never triggers early stop).
+    res_per_iter = flc.cv(
+        params,
+        ds,
+        num_boost_round=16,
+        nfold=8,
+        stratified=(objective == "binary"),
+        shuffle=True,
+        seed=42,
+        callbacks=[flc.early_stopping(stopping_rounds=1000, verbose=False)],
+        return_cvbooster=True,
+        return_oof=True,
+        batched=True,
+    )
+
+    key_mean = f"valid {metric}-mean"
+    key_stdv = f"valid {metric}-stdv"
+    np.testing.assert_allclose(res_deferred[key_mean], res_per_iter[key_mean], rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(res_deferred[key_stdv], res_per_iter[key_stdv], rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(res_deferred["oof_predictions"], res_per_iter["oof_predictions"], rtol=1e-12, atol=1e-12)
+
+    for f in range(8):
+        assert _tree_md5(res_deferred["cvbooster"].boosters[f]) == _tree_md5(res_per_iter["cvbooster"].boosters[f])
+
+    # Also verify multi-wave (nfold=18 > 16 slots) deferred valid-loss history matches final fold OOF loss.
+    if objective == "regression":
+        res_mw = flc.cv(
+            params,
+            ds,
+            num_boost_round=10,
+            nfold=18,
+            stratified=False,
+            shuffle=False,
+            return_cvbooster=True,
+            return_oof=True,
+            batched=True,
+        )
+        assert len(res_mw[key_mean]) == 10
+        splits = np.array_split(np.arange(len(y)), 18)
+        fold_rmses = [float(np.sqrt(np.mean((res_mw["oof_predictions"][idx] - y[idx]) ** 2))) for idx in splits]
+        assert res_mw[key_mean][-1] == pytest.approx(float(np.mean(fold_rmses)), rel=1e-10, abs=1e-10)
+        assert res_mw[key_stdv][-1] == pytest.approx(float(np.std(fold_rmses)), rel=1e-10, abs=1e-10)

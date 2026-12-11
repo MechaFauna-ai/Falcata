@@ -298,8 +298,10 @@ void EnsembleLaunchValidLossSum(
     const data_size_t* valid_indices, const data_size_t num_valid,
     const EnsembleValidMetricKind metric_kind, const double sigmoid,
     const double focal_gamma, const double focal_alpha,
-    double* out_sum_loss, cudaStream_t stream) {
-  CUDASUCCESS_OR_FATAL(cudaMemsetAsync(out_sum_loss, 0, sizeof(double), stream));
+    double* out_sum_loss, cudaStream_t stream, const bool zero_output) {
+  if (zero_output) {
+    CUDASUCCESS_OR_FATAL(cudaMemsetAsync(out_sum_loss, 0, sizeof(double), stream));
+  }
   if (num_valid <= 0) {
     return;
   }
