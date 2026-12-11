@@ -289,8 +289,8 @@ class CUDABestSplitFinder {
    *  configuration (shared-memory histograms, per-node masks only as level
    *  masks; extra_trees uses stateless Philox seeding keyed on
    *  (extra_seed, tree_id, node_leaf, pair_split_id, task_index); L1 and path
-   *  smoothing take their own instantiations under quantized training without
-   *  per-node feature selection; categorical tasks run the shared categorical
+   *  smoothing take their own regularized instantiations in both quantized and
+   *  non-quantized level finders; categorical tasks run the shared categorical
    *  body per block). Wide shapes (num_tasks > one sync block) use the
    *  multi-block batched sync mirroring the per-pair two-stage reduction.
    *
@@ -305,17 +305,6 @@ class CUDABestSplitFinder {
     }
     if (cat_random_search_ != 0) {
       return DeviceTreeReason::kCatRandomSearch;
-    }
-    // L1 and path smoothing take the level kernels' own instantiations under quantized training without per-node
-    // feature selection. Elsewhere moving them would change their models: non-quantized levels construct in 64-bit
-    // fixed point where the per-pair search's construct sums in double, and with per-node masks the per-split loop
-    // numbers the leaves (the level flows number them level by level); they keep the per-pair search.
-    const bool l1_smoothing_per_pair = !use_quantized_grad_ || select_features_by_node_;
-    if (!(lambda_l1_ <= 0.0f) && l1_smoothing_per_pair) {
-      return DeviceTreeReason::kLambdaL1;
-    }
-    if (use_smoothing_ && l1_smoothing_per_pair) {
-      return DeviceTreeReason::kPathSmooth;
     }
     if (select_features_by_node_ && !level_node_masks_) {
       return DeviceTreeReason::kBynodeHostMasks;  // shared-stream per-node draws (the per-split loop's)
