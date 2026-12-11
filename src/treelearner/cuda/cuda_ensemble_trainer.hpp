@@ -21,6 +21,7 @@
 
 #include <Falcata/utils/row_mult.hpp>
 
+#include "../../boosting/cuda/cuda_dart.hpp"
 #include "../../boosting/gbdt.h"
 #include "../col_sampler.hpp"
 #include "cuda_single_gpu_tree_learner.hpp"
@@ -161,6 +162,17 @@ class CUDAEnsembleTrainer {
 
     // Member's trained trees.
     std::vector<std::unique_ptr<Tree>> trees;
+
+    // Per-member GPU DART state (active when config.boosting == "dart").
+    bool is_dart = false;
+    Random dart_rng;
+    std::vector<double> dart_tree_weight;
+    std::vector<double> dart_cum_scale;
+    std::vector<double> best_dart_cum_scale;
+    double dart_sum_weight = 0.0;
+    std::vector<int> dart_drop_index;
+    double dart_shrinkage_rate = 0.1;
+    std::unique_ptr<CUDADartLeafCache> dart_cache;
   };
 
   int EnsureSlots(int wanted);
@@ -168,6 +180,9 @@ class CUDAEnsembleTrainer {
   void InitMembers(const uint8_t* fold_ids, const uint8_t* base_row_mult);
   void ComputeMemberStatsAndInitScore(MemberState* m, const std::vector<uint8_t>& host_row_mult) const;
   void SampleDynamicBagOnStream(MemberState* m, int iter, int slot_idx, cudaStream_t stream);
+  void DartDropForMember(MemberState* m, cudaStream_t stream);
+  void DartRestoreDroppedForMember(MemberState* m, cudaStream_t stream);
+  void DartNormalizeForMember(MemberState* m, cudaStream_t stream);
 
   const Dataset* train_data_;
   data_size_t num_data_ = 0;

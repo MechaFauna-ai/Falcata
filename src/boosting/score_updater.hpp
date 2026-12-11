@@ -52,6 +52,10 @@ class ScoreUpdater {
 
   inline bool has_init_score() const { return has_init_score_; }
 
+  inline const Dataset* data() const { return data_; }
+
+  virtual double* mutable_cuda_score() { return nullptr; }
+
   virtual inline void AddScore(double val, int cur_tree_id) {
     Common::FunctionTimer fun_timer("ScoreUpdater::AddScore", global_timer);
     const size_t offset = static_cast<size_t>(num_data_) * cur_tree_id;
