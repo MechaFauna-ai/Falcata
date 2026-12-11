@@ -219,6 +219,34 @@ struct ScalarOutputConversion {
   int kind = Boosting::OutputConversion::kNone;
 };
 
+/*!
+ * \brief Early-stopping configuration for GPU prediction (matches CPU CreatePredictionEarlyStopInstance).
+ *        Active iff mode != kNone && round_period > 0 && round_period <= num_iteration.
+ */
+struct EarlyStopConfig {
+  enum Mode : int { kNone = 0, kBinary = 1, kMulticlass = 2 };
+  Mode mode = kNone;
+  int round_period = 0;
+  double margin_threshold = 0.0;
+
+  __host__ __device__ bool IsActive(int num_iteration) const {
+    return mode != kNone && round_period > 0 && round_period <= num_iteration;
+  }
+};
+
+/*! \brief Launch plan for scalar-tree early-stopping prediction kernels */
+struct EarlyStopPlan {
+  enum Kernel { kTile, kWarpGroup, kWarpRow } kernel = kTile;
+  int tile_rows = 16;        // kTile: rows/block (<= 32); kWarpGroup: rows/warp (<= 8); kWarpRow: warps/block
+  int sub_iters = 10;        // kTile / kWarpGroup: iterations per sub-chunk (sub_trees = sub_iters * K)
+  int block_threads = 128;   // threads per block (multiple of 32)
+  int stage_cols = 0;        // model features to stage when stage_rows is true
+  bool stage_rows = true;
+  bool compact = false;      // walk CompactSlot layout when the model fits it
+  size_t warp_smem_bytes = 0;  // kWarpGroup: per-warp SMEM stride (16-byte aligned)
+  size_t shared_bytes = 0;   // dynamic shared memory bytes for the launch
+};
+
 /*! \brief in-place device-side output conversion for built-in objectives (cuda_predictor.cu) */
 void LaunchConvertOutputKernel(double* out, int64_t num_row, int num_output,
                                const Boosting::OutputConversion& conv, cudaStream_t stream);
@@ -231,9 +259,15 @@ void LaunchPredictRawKernel(const DeviceForestView<TThr>& forest, const DeviceRo
                             cudaStream_t stream);
 
 template <typename TIn, typename TThr>
+void LaunchPredictEarlyStopKernel(const DeviceForestView<TThr>& forest, const DeviceRows<TIn>& rows, int tree_begin,
+                                  int num_iteration, int num_tree_per_iteration, const EarlyStopPlan& plan,
+                                  const EarlyStopConfig& early_stop, const ScalarOutputConversion& conv, double* out,
+                                  cudaStream_t stream);
+
+template <typename TIn, typename TThr>
 void LaunchPredictVectorKernel(const DeviceForestView<TThr>& forest, const DeviceRows<TIn>& rows, int tree_begin,
-                               int num_tree, int num_output, int sms, size_t max_shared, double* out,
-                               cudaStream_t stream);
+                               int num_tree, int num_output, int sms, size_t max_shared,
+                               const EarlyStopConfig& early_stop, double* out, cudaStream_t stream);
 
 /*!
  * \brief One model's prediction in a batched launch (LaunchPredictPairwiseJobs): the default mode on rows of its own,
@@ -339,6 +373,7 @@ struct CUDAPredictJob {
   int32_t num_col = 0;
   int64_t row_stride = 0;
   int64_t col_stride = 0;
+  EarlyStopConfig early_stop;
   void* out = nullptr;                  // doubles [num_row][num_output], where the input is (host or device)
 };
 
@@ -355,6 +390,7 @@ struct CUDAPredictRequest {
   int device_id = -1;           // host inputs: the device to use (-1: the current device)
   cudaStream_t stream = nullptr;  // device inputs: the stream the input was written on
   bool deterministic = false;   // raw scores: sum in tree order (bit-identical to the CPU), else the pairwise sum
+  EarlyStopConfig early_stop;
   void* out = nullptr;          // doubles [num_row][num_output], or int32 [num_row][num_tree] for leaf indices
 };
 

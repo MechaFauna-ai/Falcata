@@ -2690,6 +2690,24 @@ void Booster::CUDAPredictCostInputs(int start_iteration, int num_iteration, int 
 }
 
 #ifdef USE_CUDA
+namespace {
+
+EarlyStopConfig BuildCUDAEarlyStopConfig(const Boosting* boosting, const Config& config, int predict_type) {
+  EarlyStopConfig es;
+  if (config.pred_early_stop && !boosting->NeedAccuratePrediction()) {
+    CHECK_GT(config.pred_early_stop_freq, 0);
+    CHECK_GE(config.pred_early_stop_margin, 0.0);
+    if (predict_type == C_API_PREDICT_NORMAL || predict_type == C_API_PREDICT_RAW_SCORE) {
+      es.mode = boosting->NumberOfClasses() == 1 ? EarlyStopConfig::kBinary : EarlyStopConfig::kMulticlass;
+      es.round_period = config.pred_early_stop_freq;
+      es.margin_threshold = config.pred_early_stop_margin;
+    }
+  }
+  return es;
+}
+
+}  // namespace
+
 /*!
 * \brief Predict dense rows with the native CUDA predictor (normal, raw score or leaf index); the result equals
 *        Predict's on the same rows (see CUDAPredictor)
@@ -2698,9 +2716,6 @@ void Booster::PredictCUDA(int start_iteration, int num_iteration, const Config& 
                  int64_t* out_len, CUDAPredictStats* stats) const {
   SHARED_LOCK(mutex_);
   CheckPredictType(request.predict_type);
-  if (config.pred_early_stop) {
-    Log::Fatal("pred_early_stop is not implemented by the CUDA predictor; predict with device='cpu' to use it");
-  }
   if (!config.predict_disable_shape_check && request.num_col != boosting_->MaxFeatureIdx() + 1) {
     Log::Fatal("The number of features in data (%d) is not the same as it was in training data (%d).\n" \
                "You can set ``predict_disable_shape_check=true`` to discard this error, but please be aware what you are doing.",
@@ -2709,6 +2724,7 @@ void Booster::PredictCUDA(int start_iteration, int num_iteration, const Config& 
   if (request.device_id < 0) {
     request.device_id = config.gpu_device_id;
   }
+  request.early_stop = BuildCUDAEarlyStopConfig(boosting_.get(), config, request.predict_type);
   const bool is_leaf = request.predict_type == C_API_PREDICT_LEAF_INDEX;
   const bool is_contrib = request.predict_type == C_API_PREDICT_CONTRIB;
   // with contributions this also checks the model (vector leaves, a FALB model without counts) and sets every
@@ -2727,9 +2743,6 @@ CUDAPredictJob Booster::CUDAJob(int start_iteration, int num_iteration, const Co
                        const void* data, int64_t nrow, int32_t ncol, int64_t row_stride, int64_t col_stride,
                        void* out, int64_t* out_len) const {
   CheckPredictType(predict_type);
-  if (config.pred_early_stop) {
-    Log::Fatal("pred_early_stop is not implemented by the CUDA predictor; predict with device='cpu' to use it");
-  }
   if (!config.predict_disable_shape_check && ncol != boosting_->MaxFeatureIdx() + 1) {
     Log::Fatal("The number of features in data (%d) is not the same as it was in training data (%d).\n" \
                "You can set ``predict_disable_shape_check=true`` to discard this error, but please be aware what you are doing.",
@@ -2744,6 +2757,7 @@ CUDAPredictJob Booster::CUDAJob(int start_iteration, int num_iteration, const Co
   job.num_col = ncol;
   job.row_stride = row_stride;
   job.col_stride = col_stride;
+  job.early_stop = BuildCUDAEarlyStopConfig(boosting_.get(), config, predict_type);
   job.out = out;
   *out_len = boosting_->NumPredictOneRow(start_iteration, num_iteration, false, false) * nrow;
   return job;
