@@ -30,6 +30,7 @@ from .imbalance import (
 )
 from .importers import from_catboost, from_xgboost
 from .oblique import ObliquePool
+from .stacking import RidgeBlender
 
 try:
     from .plotting import create_tree_digraph, plot_importance, plot_metric, plot_split_value_histogram, plot_tree
@@ -122,6 +123,7 @@ __all__ = [
     "LogUniform",
     "GroupKFold",
     "Ensemble",
+    "RidgeBlender",
     "merge_boosters",
     "Subsample",
     "Bootstrap",

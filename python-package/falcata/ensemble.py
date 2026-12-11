@@ -38,6 +38,7 @@ from .imbalance import (
     find_tomek_links,
     prior_odds_shift,
 )
+from .stacking import RidgeBlender
 
 __all__ = [
     "Bags",
@@ -499,6 +500,12 @@ class Ensemble:
         self._is_focal: bool = obj_str in _FOCAL_OBJECTIVES or float(self.params.get("focal_gamma", 0.0)) > 0.0
         self._sigmoid: float = float(_get_param_by_aliases(self.params, "sigmoid", 1.0))
         self._member_sigmoids: List[float] = []
+        self.member_weights_: Optional[np.ndarray] = None
+        self.weight_intercept_: float = 0.0
+        self.kept_indices_: Optional[np.ndarray] = None
+        self.dropped_indices_: Optional[np.ndarray] = None
+        self.ridge_blender_: Optional[RidgeBlender] = None
+        self._weight_space: Optional[str] = None
 
     def _resolve_overrides(self) -> Tuple[List[Dict[str, Any]], Dict[str, str]]:
         k = self.members_spec.k
@@ -796,6 +803,7 @@ class Ensemble:
         self.oof_predictions_ = res["oof_predictions"]
         self._merged_margin_cache.clear()
         self._merged_strided_cache.clear()
+        self.clear_weights()
 
         ff = float(_get_param_by_aliases(self.params, "feature_fraction", 1.0))
         union_frac = ff if self.feature_sampling == "shared_per_iter" else (1.0 - (1.0 - ff) ** k)
@@ -812,6 +820,120 @@ class Ensemble:
         self._last_stats["tomek_ms"] = float(tomek_ms)
         return self
 
+    def clear_weights(self) -> "Ensemble":
+        """Reset any learned Ridge ensemble weights back to uniform equal-weight averaging."""
+        self.member_weights_ = None
+        self.weight_intercept_ = 0.0
+        self.kept_indices_ = None
+        self.dropped_indices_ = None
+        self.ridge_blender_ = None
+        self._weight_space = None
+        self._merged_margin_cache.clear()
+        return self
+
+    def fit_weights_from_predictions(
+        self,
+        member_predictions: np.ndarray,
+        y: np.ndarray,
+        *,
+        alphas: Optional[Union[float, Sequence[float]]] = None,
+        non_negative: bool = True,
+        min_weight: float = 0.01,
+        fit_intercept: bool = False,
+        normalize_weights: Optional[bool] = None,
+        space: str = "auto",
+        sample_weight: Optional[np.ndarray] = None,
+        cv: int = 5,
+    ) -> "Ensemble":
+        """Fit Ridge weights and prune low-weight members from precomputed ``(N, K)`` predictions.
+
+        Useful for blending out-of-fold or held-out validation predictions produced by diverse
+        ensemble members. Learned weights are automatically used by subsequent :meth:`predict`
+        and :meth:`to_booster` calls (with pruned members omitted from the merged booster).
+        """
+        if not self.boosters_:
+            raise FalcataError("Ensemble has not been fitted yet.")
+        k = len(self.boosters_)
+        P = np.asarray(member_predictions, dtype=np.float64)
+        if P.ndim != 2 or P.shape[1] != k:
+            raise ValueError(f"member_predictions must have shape (N, {k}), got {P.shape}")
+        if space not in ("auto", "margin", "prob"):
+            raise ValueError(f"space must be 'auto', 'margin', or 'prob', got {space!r}")
+        resolved_space = ("prob" if self._is_binary else "margin") if space == "auto" else space
+        if resolved_space == "prob" and not self._is_binary:
+            raise ValueError("space='prob' is only valid for binary/focal ensembles.")
+
+        norm = (
+            (resolved_space == "prob" and not fit_intercept) if normalize_weights is None else bool(normalize_weights)
+        )
+        blender = RidgeBlender(
+            alphas=alphas,
+            non_negative=non_negative,
+            min_weight=min_weight,
+            fit_intercept=fit_intercept,
+            normalize_weights=norm,
+            cv=cv,
+        ).fit(P, y, sample_weight=sample_weight)
+
+        self.ridge_blender_ = blender
+        self.member_weights_ = blender.weights_.copy() if blender.weights_ is not None else None
+        self.weight_intercept_ = float(blender.intercept_)
+        self.kept_indices_ = blender.kept_indices_.copy() if blender.kept_indices_ is not None else None
+        self.dropped_indices_ = blender.dropped_indices_.copy() if blender.dropped_indices_ is not None else None
+        self._weight_space = resolved_space
+        self._merged_margin_cache.clear()
+        return self
+
+    def fit_weights(
+        self,
+        X_val: Any,
+        y_val: np.ndarray,
+        *,
+        alphas: Optional[Union[float, Sequence[float]]] = None,
+        non_negative: bool = True,
+        min_weight: float = 0.01,
+        fit_intercept: bool = False,
+        normalize_weights: Optional[bool] = None,
+        space: str = "auto",
+        sample_weight: Optional[np.ndarray] = None,
+        cv: int = 5,
+        use_best_iteration: bool = True,
+        **predict_kwargs: Any,
+    ) -> "Ensemble":
+        """Fit lightweight Ridge meta-weights on held-out ``(X_val, y_val)`` to weight and prune members.
+
+        Computes all ``(N_val, K)`` member predictions in one strided predictor pass, selects the
+        optimal L2 regularization strength via ``cv``-fold Gram-matrix cross-validation, drops
+        members whose relative weight falls below ``min_weight``, and refits on the kept subset.
+        """
+        if not self.boosters_:
+            raise FalcataError("Ensemble has not been fitted yet.")
+        if space not in ("auto", "margin", "prob"):
+            raise ValueError(f"space must be 'auto', 'margin', or 'prob', got {space!r}")
+        resolved_space = ("prob" if self._is_binary else "margin") if space == "auto" else space
+        if resolved_space == "prob" and not self._is_binary:
+            raise ValueError("space='prob' is only valid for binary/focal ensembles.")
+
+        member_preds = self.predict(
+            X_val,
+            members=True,
+            raw_score=(resolved_space == "margin"),
+            use_best_iteration=use_best_iteration,
+            **predict_kwargs,
+        )
+        return self.fit_weights_from_predictions(
+            member_preds,
+            y_val,
+            alphas=alphas,
+            non_negative=non_negative,
+            min_weight=min_weight,
+            fit_intercept=fit_intercept,
+            normalize_weights=normalize_weights,
+            space=resolved_space,
+            sample_weight=sample_weight,
+            cv=cv,
+        )
+
     def _effective_num_iterations(self, use_best_iteration: bool) -> Optional[List[int]]:
         if not use_best_iteration:
             return None
@@ -825,11 +947,38 @@ class Ensemble:
         weights: Optional[Sequence[float]] = None,
         use_best_iteration: bool = True,
     ) -> Booster:
-        """Export the fitted ensemble as a single merged ``Booster``."""
+        """Export the fitted ensemble as a single merged ``Booster``.
+
+        When Ridge weights have been fitted via :meth:`fit_weights` and ``weights`` is omitted,
+        only the kept (non-zero weight) members are merged with their learned Ridge weights,
+        eliminating pruned members' trees from the exported model.
+        """
         if not self.boosters_:
             raise FalcataError("Ensemble has not been fitted yet.")
         niters = self._effective_num_iterations(use_best_iteration)
         if aggregate == "margin_mean":
+            if weights is None and self.member_weights_ is not None:
+                if abs(self.weight_intercept_) > 1e-12:
+                    raise FalcataError(
+                        "to_booster() cannot represent a nonzero weight_intercept_; refit weights with "
+                        "fit_intercept=False or pass explicit weights."
+                    )
+                kept = (
+                    self.kept_indices_
+                    if self.kept_indices_ is not None
+                    else np.flatnonzero(np.abs(self.member_weights_) > 0.0)
+                )
+                kept_idx = [int(i) for i in kept]
+                kept_boosters = [self.boosters_[i] for i in kept_idx]
+                kept_weights = [float(self.member_weights_[i]) for i in kept_idx]
+                kept_niters = [niters[i] for i in kept_idx] if niters is not None else None
+                return merge_boosters(
+                    kept_boosters,
+                    weights=kept_weights,
+                    num_iterations=kept_niters,
+                    use_best_iteration=use_best_iteration,
+                    strided_members=False,
+                )
             return merge_boosters(
                 self.boosters_,
                 weights=weights,
@@ -865,7 +1014,7 @@ class Ensemble:
         X: Any,
         *,
         members: bool = False,
-        aggregate: str = "margin_mean",
+        aggregate: Optional[str] = None,
         weights: Optional[Sequence[float]] = None,
         raw_score: bool = False,
         recalibrate_prior: bool = False,
@@ -876,8 +1025,23 @@ class Ensemble:
         if not self.boosters_:
             raise FalcataError("Ensemble has not been fitted yet.")
         k = len(self.boosters_)
+        use_learned_weights = weights is None and self.member_weights_ is not None
+        if aggregate is None:
+            resolved_agg = (
+                "prob_mean"
+                if (use_learned_weights and self._weight_space == "prob" and not raw_score)
+                else "margin_mean"
+            )
+        else:
+            resolved_agg = aggregate
+
+        intercept = self.weight_intercept_ if use_learned_weights else 0.0
         if weights is None:
-            w_arr = np.full(k, 1.0 / k, dtype=np.float64)
+            w_arr = (
+                self.member_weights_.copy()
+                if self.member_weights_ is not None
+                else np.full(k, 1.0 / k, dtype=np.float64)
+            )
         else:
             w_arr = np.asarray(weights, dtype=np.float64)
             if w_arr.ndim != 1 or w_arr.shape[0] != k:
@@ -893,14 +1057,14 @@ class Ensemble:
         num_iter = kwargs.get("num_iteration", None)
         has_iter_range = bool(start_iter) or (num_iter is not None and num_iter > 0)
         if (kwargs.get("pred_leaf") or kwargs.get("pred_contrib")) and (
-            has_iter_range or members or aggregate != "margin_mean"
+            has_iter_range or members or resolved_agg != "margin_mean"
         ):
             raise ValueError(
                 "pred_leaf and pred_contrib are not supported with members=True, non-margin aggregation, "
                 "or per-member iteration ranges; use to_booster().predict(...) instead."
             )
 
-        if not members and aggregate == "margin_mean":
+        if not members and resolved_agg == "margin_mean":
             if self._is_binary and len(set(self._member_sigmoids)) > 1:
                 raise FalcataError(
                     "aggregate='margin_mean' requires all binary/focal members to share the same sigmoid; "
@@ -910,13 +1074,28 @@ class Ensemble:
                 if weights is None:
                     bst = self._merged_margin_cache.get(use_best_iteration)
                     if bst is None:
-                        bst = merge_boosters(
-                            self.boosters_,
-                            weights=None,
-                            num_iterations=niters,
-                            use_best_iteration=use_best_iteration,
-                            strided_members=False,
-                        )
+                        if use_learned_weights:
+                            kept = (
+                                self.kept_indices_
+                                if self.kept_indices_ is not None
+                                else np.flatnonzero(np.abs(w_arr) > 0.0)
+                            )
+                            kept_idx = [int(i) for i in kept]
+                            bst = merge_boosters(
+                                [self.boosters_[i] for i in kept_idx],
+                                weights=[float(w_arr[i]) for i in kept_idx],
+                                num_iterations=[niters[i] for i in kept_idx] if niters is not None else None,
+                                use_best_iteration=use_best_iteration,
+                                strided_members=False,
+                            )
+                        else:
+                            bst = merge_boosters(
+                                self.boosters_,
+                                weights=None,
+                                num_iterations=niters,
+                                use_best_iteration=use_best_iteration,
+                                strided_members=False,
+                            )
                         self._merged_margin_cache[use_best_iteration] = bst
                 else:
                     bst = merge_boosters(
@@ -926,10 +1105,11 @@ class Ensemble:
                         use_best_iteration=use_best_iteration,
                         strided_members=False,
                     )
-                if deltas is None:
+                if deltas is None and abs(intercept) <= 1e-15:
                     return np.asarray(bst.predict(X, raw_score=raw_score, **kwargs))
                 raw_margin = np.asarray(bst.predict(X, raw_score=True, **kwargs), dtype=np.float64)
-                shifted = raw_margin + float(np.dot(w_arr, deltas))
+                shift = intercept + (float(np.dot(w_arr, deltas)) if deltas is not None else 0.0)
+                shifted = raw_margin + shift
                 return (
                     shifted
                     if (raw_score or not self._is_binary)
@@ -956,20 +1136,20 @@ class Ensemble:
         if members:
             return _stable_sigmoid(raw_mat * sigmoids[None, :]) if (not raw_score and self._is_binary) else raw_mat
 
-        if aggregate == "margin_mean":
-            margin = raw_mat @ w_arr
+        if resolved_agg == "margin_mean":
+            margin = raw_mat @ w_arr + intercept
             out = margin if (raw_score or not self._is_binary) else _stable_sigmoid(self._member_sigmoids[0] * margin)
-        elif aggregate == "prob_mean":
+        elif resolved_agg == "prob_mean":
             probs = _stable_sigmoid(raw_mat * sigmoids[None, :]) if self._is_binary else raw_mat
-            out = probs @ w_arr
-        elif aggregate == "rank_mean":
+            out = probs @ w_arr + intercept
+        elif resolved_agg == "rank_mean":
             ranks = np.empty_like(raw_mat)
             for j in range(k):
                 ranks[:, j] = _average_normalized_ranks(raw_mat[:, j])
             out = ranks @ w_arr
         else:
             raise ValueError(
-                f"Unsupported aggregate={aggregate!r}; expected 'margin_mean', 'prob_mean', or 'rank_mean'"
+                f"Unsupported aggregate={resolved_agg!r}; expected 'margin_mean', 'prob_mean', or 'rank_mean'"
             )
         return out
 
