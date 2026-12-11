@@ -1336,6 +1336,7 @@ if(BUILD_CPP_TEST)
         tests/cpp_tests/test_cuda_copy_subrow.cpp
         tests/cpp_tests/test_cuda_device_level_budget.cpp
         tests/cpp_tests/test_cuda_gradient_discretizer.cpp
+        tests/cpp_tests/test_cuda_nccl_foundations.cpp
         tests/cpp_tests/test_cuda_selective_r3.cpp
         tests/cpp_tests/test_cuda_lambdarank_cpu_parity.cpp
         tests/cpp_tests/test_cuda_multiclass_convert.cpp

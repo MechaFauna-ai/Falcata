@@ -21,6 +21,7 @@ namespace {
 
 struct Fns {
   decltype(&::ncclAllReduce) all_reduce = nullptr;
+  decltype(&::ncclCommAbort) comm_abort = nullptr;
   decltype(&::ncclCommInitRank) comm_init_rank = nullptr;
   decltype(&::ncclGetUniqueId) get_unique_id = nullptr;
   decltype(&::ncclGroupStart) group_start = nullptr;
@@ -60,6 +61,8 @@ const Fns& Load() {
       return p;
     };
     fns.all_reduce = reinterpret_cast<decltype(fns.all_reduce)>(symbol("ncclAllReduce"));
+    // Optional: used only to unblock peer ranks on worker exception; never fails load on older NCCL.
+    fns.comm_abort = reinterpret_cast<decltype(fns.comm_abort)>(dlsym(h, "ncclCommAbort"));
     fns.comm_init_rank = reinterpret_cast<decltype(fns.comm_init_rank)>(symbol("ncclCommInitRank"));
     fns.get_unique_id = reinterpret_cast<decltype(fns.get_unique_id)>(symbol("ncclGetUniqueId"));
     fns.group_start = reinterpret_cast<decltype(fns.group_start)>(symbol("ncclGroupStart"));
@@ -91,6 +94,17 @@ ncclResult_t AllReduce(const void* sendbuff, void* recvbuff, size_t count,
   const Fns& fns = Load();
   FatalIfMissing(fns);
   return fns.all_reduce(sendbuff, recvbuff, count, datatype, op, comm, stream);
+}
+
+ncclResult_t CommAbort(ncclComm_t comm) {
+  if (comm == nullptr) {
+    return ncclSuccess;
+  }
+  const Fns& fns = Load();
+  if (fns.comm_abort == nullptr) {
+    return ncclInternalError;
+  }
+  return fns.comm_abort(comm);
 }
 
 ncclResult_t CommInitRank(ncclComm_t* comm, int nranks, ncclUniqueId commId, int rank) {

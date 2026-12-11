@@ -37,6 +37,7 @@ inline const char* ncclGetErrorString(ncclResult_t) {
 }
 inline ncclResult_t ncclGroupStart() { return ncclNoNCCLSupport; }
 inline ncclResult_t ncclGroupEnd() { return ncclNoNCCLSupport; }
+inline ncclResult_t ncclCommAbort(ncclComm_t) { return ncclNoNCCLSupport; }
 inline ncclResult_t ncclAllReduce(const void*, void*, size_t, ncclDataType_t, ncclRedOp_t, ncclComm_t, cudaStream_t) {
   return ncclNoNCCLSupport;
 }
@@ -513,6 +514,8 @@ class NCCLInfo {
 
 cudaStream_t CUDAStreamCreate();
 
+cudaStream_t CUDAStreamCreateNonBlocking();
+
 void CUDAStreamDestroy(cudaStream_t cuda_stream);
 
 void NCCLGroupStart();
@@ -526,20 +529,20 @@ void NCCLAllReduce(const T* send_buffer, T* recv_buffer, size_t count, ncclDataT
 
 template <typename T>
 void NCCLAllReduce(const T* send_buffer, T* recv_buffer, size_t count, ncclDataType_t datatype, ncclRedOp_t op, ncclComm_t comm) {
-  cudaStream_t nccl_stream;
-  CUDASUCCESS_OR_FATAL(cudaStreamCreate(&nccl_stream));
+  cudaStream_t nccl_stream = CUDAStreamCreateNonBlocking();
   NCCLCHECK(ncclAllReduce(reinterpret_cast<const void*>(send_buffer), reinterpret_cast<void*>(recv_buffer), count, datatype, op, comm, nccl_stream));
   CUDASUCCESS_OR_FATAL(cudaStreamSynchronize(nccl_stream));
-  CUDASUCCESS_OR_FATAL(cudaStreamDestroy(nccl_stream));
+  CUDAStreamDestroy(nccl_stream);
 }
 
 template <typename T>
 T NCCLAllReduce(T send_value, ncclDataType_t datatype, ncclRedOp_t op, ncclComm_t comm, cudaStream_t stream) {
   CUDAVector<T> send_buffer(1);
-  CopyFromHostToCUDADevice<T>(send_buffer.RawData(), &send_value, 1, __FILE__, __LINE__);
+  CopyFromHostToCUDADeviceAsync<T>(send_buffer.RawData(), &send_value, 1, stream, __FILE__, __LINE__);
   NCCLAllReduce<T>(send_buffer.RawDataReadOnly(), send_buffer.RawData(), 1, datatype, op, comm, stream);
   T recv_value = 0;
-  CopyFromCUDADeviceToHost<T>(&recv_value, send_buffer.RawDataReadOnly(), 1, __FILE__, __LINE__);
+  CopyFromCUDADeviceToHostAsync<T>(&recv_value, send_buffer.RawDataReadOnly(), 1, stream, __FILE__, __LINE__);
+  CUDASUCCESS_OR_FATAL(cudaStreamSynchronize(stream));
   return recv_value;
 }
 

@@ -43,6 +43,12 @@ cudaStream_t CUDAStreamCreate() {
   return cuda_stream;
 }
 
+cudaStream_t CUDAStreamCreateNonBlocking() {
+  cudaStream_t cuda_stream;
+  CUDASUCCESS_OR_FATAL(cudaStreamCreateWithFlags(&cuda_stream, cudaStreamNonBlocking));
+  return cuda_stream;
+}
+
 void CUDAStreamDestroy(cudaStream_t cuda_stream) {
   CUDASUCCESS_OR_FATAL(cudaStreamDestroy(cuda_stream));
 }

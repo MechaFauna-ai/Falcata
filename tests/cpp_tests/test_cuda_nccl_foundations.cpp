@@ -1,0 +1,727 @@
+/*!
+ * Copyright (c) 2026 The Falcata developers. All rights reserved.
+ * Licensed under the MIT License. See LICENSE file in the project root for license information.
+ */
+#include <gtest/gtest.h>
+#include <Falcata/cuda/cuda_utils.hu>
+#ifdef USE_NCCL
+#include <Falcata/cuda/cuda_nccl_topology.hpp>
+#include <Falcata/cuda/nccl_shim.hpp>
+#endif  // USE_NCCL
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <memory>
+#include <stdexcept>
+#include <string>
+#include <thread>
+#include <utility>
+#include <vector>
+
+#include "../../src/treelearner/cuda/cuda_gradient_discretizer.hpp"
+#include "../../src/treelearner/cuda/cuda_leaf_splits.hpp"
+#include "../../src/treelearner/cuda/cuda_single_gpu_tree_learner.hpp"
+
+namespace {
+
+using Falcata::CopyFromCUDADeviceToHost;
+using Falcata::CopyFromHostToCUDADevice;
+using Falcata::CUDAHybridPairDescriptor;
+using Falcata::CUDALeafSplits;
+using Falcata::CUDALeafSplitsStruct;
+using Falcata::CUDASingleGPUTreeLearner;
+using Falcata::CUDAStreamCreateNonBlocking;
+using Falcata::CUDAStreamDestroy;
+using Falcata::CUDAVector;
+using Falcata::data_size_t;
+using Falcata::hist_t;
+using Falcata::score_t;
+
+inline int32_t PackQuant16(int16_t grad, uint16_t hess) {
+  return static_cast<int32_t>((static_cast<uint32_t>(static_cast<uint16_t>(grad)) << 16) |
+                              static_cast<uint32_t>(hess));
+}
+
+inline int64_t PackQuant32(int32_t grad, uint32_t hess) {
+  return static_cast<int64_t>((static_cast<uint64_t>(static_cast<uint32_t>(grad)) << 32) |
+                              static_cast<uint64_t>(hess));
+}
+
+TEST(CUDANCCLFoundations, NonBlockingStreamHasFlag) {
+  cudaStream_t stream = CUDAStreamCreateNonBlocking();
+  ASSERT_NE(stream, nullptr);
+  unsigned int flags = 0;
+  ASSERT_EQ(cudaStreamGetFlags(stream, &flags), cudaSuccess);
+  EXPECT_NE(flags & cudaStreamNonBlocking, 0u);
+  CUDAStreamDestroy(stream);
+}
+
+#ifdef USE_NCCL
+
+TEST(NCCLTopologyWorkerPool, EarlyDestructionWithoutDispatch) {
+  // Construct and destroy without calling InitNCCL or DispatchPerDevice.
+  Falcata::NCCLTopology topology(0, 1, "", 128);
+  EXPECT_EQ(topology.num_gpu(), 1);
+  ASSERT_EQ(topology.gpu_list().size(), 1u);
+}
+
+TEST(NCCLTopologyWorkerPool, PersistentWorkerPoolRepeatedDispatches) {
+  Falcata::NCCLTopology topology(0, 1, "", 128);
+  struct Slot {
+    int count = 0;
+    int last_device = -1;
+    std::thread::id thread_id;
+  };
+  std::vector<std::unique_ptr<Slot>> slots;
+  slots.emplace_back(new Slot());
+
+  const std::thread::id caller_tid = std::this_thread::get_id();
+  std::thread::id first_worker_tid;
+
+  constexpr int kDispatches = 32;
+  for (int iter = 0; iter < kDispatches; ++iter) {
+    topology.DispatchPerDevice<Slot>(&slots, [](Slot* s) {
+      int dev = -1;
+      ASSERT_EQ(cudaGetDevice(&dev), cudaSuccess);
+      s->last_device = dev;
+      s->thread_id = std::this_thread::get_id();
+      ++s->count;
+    });
+    if (iter == 0) {
+      first_worker_tid = slots[0]->thread_id;
+      EXPECT_NE(first_worker_tid, caller_tid);
+    } else {
+      // Persistent worker: same OS thread handles every dispatch.
+      EXPECT_EQ(slots[0]->thread_id, first_worker_tid);
+    }
+    EXPECT_EQ(slots[0]->last_device, topology.gpu_list()[0]);
+  }
+  EXPECT_EQ(slots[0]->count, kDispatches);
+}
+
+TEST(NCCLTopologyWorkerPool, ExceptionPropagationAndRecovery) {
+  Falcata::NCCLTopology topology(0, 1, "", 128);
+  struct Slot {
+    int ok_runs = 0;
+  };
+  std::vector<std::unique_ptr<Slot>> slots;
+  slots.emplace_back(new Slot());
+
+  topology.DispatchPerDevice<Slot>(&slots, [](Slot* s) { ++s->ok_runs; });
+  EXPECT_EQ(slots[0]->ok_runs, 1);
+
+  EXPECT_THROW(
+      {
+        try {
+          topology.DispatchPerDevice<Slot>(&slots, [](Slot*) {
+            throw std::runtime_error("nccl-worker-test-failure");
+          });
+        } catch (const std::runtime_error& e) {
+          EXPECT_STREQ(e.what(), "nccl-worker-test-failure");
+          throw;
+        }
+      },
+      std::runtime_error);
+
+  // Non-NCCL worker pool (no communicators initialized) remains healthy after
+  // an exception and joins cleanly on destruction.
+  EXPECT_FALSE(topology.nccl_aborted());
+  topology.DispatchPerDevice<Slot>(&slots, [](Slot* s) { ++s->ok_runs; });
+  EXPECT_EQ(slots[0]->ok_runs, 2);
+}
+
+TEST(NCCLTopologyWorkerPool, NCCLWorkerExceptionAbortsCommunicatorsAndRejectsReuse) {
+  if (!Falcata::NcclShim::Available()) {
+    GTEST_SKIP() << "libnccl.so.2 is not discoverable on this host";
+  }
+  Falcata::NCCLTopology topology(0, 1, "", 128);
+  topology.InitNCCL();
+  EXPECT_FALSE(topology.nccl_aborted());
+
+  struct Slot {
+    int runs = 0;
+  };
+  std::vector<std::unique_ptr<Slot>> slots;
+  slots.emplace_back(new Slot());
+
+  EXPECT_THROW(
+      {
+        try {
+          topology.DispatchPerDevice<Slot>(&slots, [](Slot*) {
+            throw std::runtime_error("nccl-rank-failure");
+          });
+        } catch (const std::runtime_error& e) {
+          EXPECT_STREQ(e.what(), "nccl-rank-failure");
+          throw;
+        }
+      },
+      std::runtime_error);
+
+  EXPECT_TRUE(topology.nccl_aborted());
+  // Further dispatches must be rejected once NCCL communicators have been aborted.
+  EXPECT_THROW(
+      topology.DispatchPerDevice<Slot>(&slots, [](Slot* s) { ++s->runs; }),
+      std::runtime_error);
+  EXPECT_EQ(slots[0]->runs, 0);
+}
+
+#endif  // USE_NCCL
+
+TEST(CUDANCCLFoundations, LevelGatherScatterFP64CompactedAndBinSubset) {
+  constexpr int kNumPairs = 5;
+  constexpr int kFullBins = 16;
+  const std::vector<int> valid_pairs = {0, 2, 4};
+  const std::vector<int> bin_idx = {1, 4, 7, 11, 15};
+  const int num_valid = static_cast<int>(valid_pairs.size());
+  const int sub_bins = static_cast<int>(bin_idx.size());
+
+  // Allocate per-pair histograms (pair 3 intentionally uses nullptr smaller_struct to verify compaction never derefs it).
+  CUDAVector<hist_t> hists_dev(static_cast<size_t>(kNumPairs) * kFullBins * 2);
+  std::vector<double> hists_host(static_cast<size_t>(kNumPairs) * kFullBins * 2, 0.0);
+  for (int p = 0; p < kNumPairs; ++p) {
+    for (int b = 0; b < kFullBins; ++b) {
+      const size_t off = static_cast<size_t>(p) * kFullBins * 2 + 2 * b;
+      hists_host[off] = (p == 1 || p == 3) ? -999.0 : (10.0 * p + b + 0.25);
+      hists_host[off + 1] = (p == 1 || p == 3) ? -888.0 : (100.0 * p + b + 0.5);
+    }
+  }
+  CopyFromHostToCUDADevice<hist_t>(hists_dev.RawData(), hists_host.data(), hists_host.size(), __FILE__, __LINE__);
+
+  std::vector<CUDALeafSplitsStruct> structs_host(kNumPairs);
+  for (int p = 0; p < kNumPairs; ++p) {
+    structs_host[p] = {};
+    structs_host[p].leaf_index = p;
+    structs_host[p].hist_in_leaf = hists_dev.RawData() + static_cast<size_t>(p) * kFullBins * 2;
+  }
+  CUDAVector<CUDALeafSplitsStruct> structs_dev(kNumPairs);
+  CopyFromHostToCUDADevice<CUDALeafSplitsStruct>(structs_dev.RawData(), structs_host.data(), kNumPairs, __FILE__, __LINE__);
+
+  std::vector<CUDAHybridPairDescriptor> descs_host(kNumPairs);
+  for (int p = 0; p < kNumPairs; ++p) {
+    descs_host[p] = {};
+    descs_host[p].construct_valid = (p == 0 || p == 2 || p == 4) ? 1 : 0;
+    descs_host[p].smaller_struct = (p == 3) ? nullptr : (structs_dev.RawDataReadOnly() + p);
+  }
+  CUDAVector<CUDAHybridPairDescriptor> descs_dev(kNumPairs);
+  CopyFromHostToCUDADevice<CUDAHybridPairDescriptor>(descs_dev.RawData(), descs_host.data(), kNumPairs, __FILE__, __LINE__);
+
+  CUDAVector<int> valid_dev(num_valid);
+  CopyFromHostToCUDADevice<int>(valid_dev.RawData(), valid_pairs.data(), num_valid, __FILE__, __LINE__);
+  CUDAVector<int> idx_dev(sub_bins);
+  CopyFromHostToCUDADevice<int>(idx_dev.RawData(), bin_idx.data(), sub_bins, __FILE__, __LINE__);
+
+  CUDAVector<double> stage_dev(static_cast<size_t>(num_valid) * sub_bins * 2);
+  cudaStream_t stream = CUDAStreamCreateNonBlocking();
+
+  CUDASingleGPUTreeLearner::LaunchNCCLGatherLevel(
+      descs_dev.RawDataReadOnly(), valid_dev.RawDataReadOnly(), idx_dev.RawDataReadOnly(),
+      stage_dev.RawData(), sub_bins, num_valid, stream);
+  ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+
+  std::vector<double> stage_host(stage_dev.Size(), 0.0);
+  CopyFromCUDADeviceToHost<double>(stage_host.data(), stage_dev.RawDataReadOnly(), stage_host.size(), __FILE__, __LINE__);
+
+  // Verify gather compacted only valid pairs and selected bins; simulate 2-rank sum (x2 + offset).
+  for (int slot = 0; slot < num_valid; ++slot) {
+    const int p = valid_pairs[slot];
+    for (int i = 0; i < sub_bins; ++i) {
+      const int b = bin_idx[i];
+      const size_t s_off = static_cast<size_t>(slot) * sub_bins * 2 + 2 * i;
+      EXPECT_DOUBLE_EQ(stage_host[s_off], 10.0 * p + b + 0.25);
+      EXPECT_DOUBLE_EQ(stage_host[s_off + 1], 100.0 * p + b + 0.5);
+      stage_host[s_off] = stage_host[s_off] * 2.0 + 1.0;
+      stage_host[s_off + 1] = stage_host[s_off + 1] * 2.0 + 2.0;
+    }
+  }
+  CopyFromHostToCUDADevice<double>(stage_dev.RawData(), stage_host.data(), stage_host.size(), __FILE__, __LINE__);
+
+  CUDASingleGPUTreeLearner::LaunchNCCLScatterLevel(
+      stage_dev.RawDataReadOnly(), valid_dev.RawDataReadOnly(), idx_dev.RawDataReadOnly(),
+      descs_dev.RawDataReadOnly(), sub_bins, num_valid, stream);
+  ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+
+  std::vector<double> after_host(hists_host.size(), 0.0);
+  CopyFromCUDADeviceToHost<double>(after_host.data(), hists_dev.RawDataReadOnly(), after_host.size(), __FILE__, __LINE__);
+
+  for (int p = 0; p < kNumPairs; ++p) {
+    const bool valid = (p == 0 || p == 2 || p == 4);
+    for (int b = 0; b < kFullBins; ++b) {
+      const size_t off = static_cast<size_t>(p) * kFullBins * 2 + 2 * b;
+      const bool in_sub = std::find(bin_idx.begin(), bin_idx.end(), b) != bin_idx.end();
+      if (valid && in_sub) {
+        EXPECT_DOUBLE_EQ(after_host[off], (10.0 * p + b + 0.25) * 2.0 + 1.0);
+        EXPECT_DOUBLE_EQ(after_host[off + 1], (100.0 * p + b + 0.5) * 2.0 + 2.0);
+      } else {
+        EXPECT_DOUBLE_EQ(after_host[off], hists_host[off]);
+        EXPECT_DOUBLE_EQ(after_host[off + 1], hists_host[off + 1]);
+      }
+    }
+  }
+  CUDAStreamDestroy(stream);
+}
+
+TEST(CUDANCCLFoundations, LevelGatherScatterFP32CompactedAndBinSubset) {
+  constexpr int kNumPairs = 4;
+  constexpr int kFullBins = 12;
+  const std::vector<int> valid_pairs = {1, 3};
+  const std::vector<int> bin_idx = {0, 3, 6, 11};
+  const int num_valid = static_cast<int>(valid_pairs.size());
+  const int sub_bins = static_cast<int>(bin_idx.size());
+
+  // hist_in_leaf slots are double-allocated (2*kFullBins doubles per pair); FP32 uses the first 2*kFullBins floats.
+  CUDAVector<hist_t> hists_dev(static_cast<size_t>(kNumPairs) * kFullBins * 2);
+  std::vector<float> init_f32(static_cast<size_t>(kNumPairs) * kFullBins * 4, -77.0f);
+  for (int p = 0; p < kNumPairs; ++p) {
+    for (int b = 0; b < kFullBins; ++b) {
+      const size_t f_off = static_cast<size_t>(p) * kFullBins * 4 + 2 * b;
+      init_f32[f_off] = static_cast<float>(p * 5 + b) - 3.5f;
+      init_f32[f_off + 1] = static_cast<float>(p * 20 + b) + 0.25f;
+    }
+  }
+  CopyFromHostToCUDADevice<float>(
+      reinterpret_cast<float*>(hists_dev.RawData()), init_f32.data(), init_f32.size(), __FILE__, __LINE__);
+
+  std::vector<CUDALeafSplitsStruct> structs_host(kNumPairs);
+  for (int p = 0; p < kNumPairs; ++p) {
+    structs_host[p] = {};
+    structs_host[p].hist_in_leaf = hists_dev.RawData() + static_cast<size_t>(p) * kFullBins * 2;
+  }
+  CUDAVector<CUDALeafSplitsStruct> structs_dev(kNumPairs);
+  CopyFromHostToCUDADevice<CUDALeafSplitsStruct>(structs_dev.RawData(), structs_host.data(), kNumPairs, __FILE__, __LINE__);
+
+  std::vector<CUDAHybridPairDescriptor> descs_host(kNumPairs);
+  for (int p = 0; p < kNumPairs; ++p) {
+    descs_host[p] = {};
+    descs_host[p].construct_valid = (p == 1 || p == 3) ? 1 : 0;
+    descs_host[p].smaller_struct = (p == 0) ? nullptr : (structs_dev.RawDataReadOnly() + p);
+  }
+  CUDAVector<CUDAHybridPairDescriptor> descs_dev(kNumPairs);
+  CopyFromHostToCUDADevice<CUDAHybridPairDescriptor>(descs_dev.RawData(), descs_host.data(), kNumPairs, __FILE__, __LINE__);
+
+  CUDAVector<int> valid_dev(num_valid);
+  CopyFromHostToCUDADevice<int>(valid_dev.RawData(), valid_pairs.data(), num_valid, __FILE__, __LINE__);
+  CUDAVector<int> idx_dev(sub_bins);
+  CopyFromHostToCUDADevice<int>(idx_dev.RawData(), bin_idx.data(), sub_bins, __FILE__, __LINE__);
+
+  CUDAVector<float> stage_dev(static_cast<size_t>(num_valid) * sub_bins * 2);
+  cudaStream_t stream = CUDAStreamCreateNonBlocking();
+
+  CUDASingleGPUTreeLearner::LaunchNCCLGatherLevelFP32(
+      descs_dev.RawDataReadOnly(), valid_dev.RawDataReadOnly(), idx_dev.RawDataReadOnly(),
+      stage_dev.RawData(), sub_bins, num_valid, stream);
+  ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+
+  std::vector<float> stage_host(stage_dev.Size(), 0.0f);
+  CopyFromCUDADeviceToHost<float>(stage_host.data(), stage_dev.RawDataReadOnly(), stage_host.size(), __FILE__, __LINE__);
+  for (int slot = 0; slot < num_valid; ++slot) {
+    const int p = valid_pairs[slot];
+    for (int i = 0; i < sub_bins; ++i) {
+      const int b = bin_idx[i];
+      const size_t s_off = static_cast<size_t>(slot) * sub_bins * 2 + 2 * i;
+      EXPECT_FLOAT_EQ(stage_host[s_off], static_cast<float>(p * 5 + b) - 3.5f);
+      EXPECT_FLOAT_EQ(stage_host[s_off + 1], static_cast<float>(p * 20 + b) + 0.25f);
+      stage_host[s_off] *= 3.0f;
+      stage_host[s_off + 1] *= 3.0f;
+    }
+  }
+  CopyFromHostToCUDADevice<float>(stage_dev.RawData(), stage_host.data(), stage_host.size(), __FILE__, __LINE__);
+
+  CUDASingleGPUTreeLearner::LaunchNCCLScatterLevelFP32(
+      stage_dev.RawDataReadOnly(), valid_dev.RawDataReadOnly(), idx_dev.RawDataReadOnly(),
+      descs_dev.RawDataReadOnly(), sub_bins, num_valid, stream);
+  ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+
+  std::vector<float> after_f32(init_f32.size(), 0.0f);
+  CopyFromCUDADeviceToHost<float>(
+      after_f32.data(), reinterpret_cast<const float*>(hists_dev.RawDataReadOnly()), after_f32.size(), __FILE__, __LINE__);
+  for (int p = 0; p < kNumPairs; ++p) {
+    const bool valid = (p == 1 || p == 3);
+    for (int b = 0; b < kFullBins; ++b) {
+      const size_t f_off = static_cast<size_t>(p) * kFullBins * 4 + 2 * b;
+      const bool in_sub = std::find(bin_idx.begin(), bin_idx.end(), b) != bin_idx.end();
+      if (valid && in_sub) {
+        EXPECT_FLOAT_EQ(after_f32[f_off], init_f32[f_off] * 3.0f);
+        EXPECT_FLOAT_EQ(after_f32[f_off + 1], init_f32[f_off + 1] * 3.0f);
+      } else {
+        EXPECT_FLOAT_EQ(after_f32[f_off], init_f32[f_off]);
+        EXPECT_FLOAT_EQ(after_f32[f_off + 1], init_f32[f_off + 1]);
+      }
+    }
+  }
+  CUDAStreamDestroy(stream);
+}
+
+TEST(CUDANCCLFoundations, LevelGatherScatterQuant16Int32MatchesInt64BitForBit) {
+  constexpr int kNumPairs = 4;
+  constexpr int kFullBins = 8;
+  const std::vector<int> valid_pairs = {0, 2};
+  const std::vector<int> bin_idx = {0, 2, 5, 7};
+  const int num_valid = static_cast<int>(valid_pairs.size());
+  const int sub_bins = static_cast<int>(bin_idx.size());
+
+  // Construct two ranks of 16-bit packed histograms covering negative/positive grad cancellation,
+  // negative + negative grad sums, and unsigned hessians summing right up to 65535 (bit 15 set, no carry).
+  const std::vector<std::pair<int16_t, uint16_t>> rank0_vals = {
+      {-5000, 12000}, {-10000, 32767}, {16000, 0}, {-32768, 1},
+      {42, 40000}, {-1, 65535}, {32767, 100}, {-12345, 30000},
+  };
+  const std::vector<std::pair<int16_t, uint16_t>> rank1_vals = {
+      {5000, 13000}, {-10000, 32768}, {-16000, 65535}, {32767, 65534},
+      {-42, 25535}, {1, 0}, {-32767, 65435}, {12345, 35535},
+  };
+
+  auto run_rank = [&](const std::vector<std::pair<int16_t, uint16_t>>& vals,
+                      std::vector<int32_t>* out32,
+                      std::vector<int64_t>* out64) {
+    CUDAVector<hist_t> hists_dev(static_cast<size_t>(kNumPairs) * kFullBins);
+    std::vector<int32_t> hists_i32(static_cast<size_t>(kNumPairs) * kFullBins * 2, PackQuant16(77, 88));
+    for (int p : valid_pairs) {
+      for (int b = 0; b < kFullBins; ++b) {
+        const size_t idx = static_cast<size_t>(p) * kFullBins * 2 + b;
+        hists_i32[idx] = PackQuant16(vals[b].first, vals[b].second);
+      }
+    }
+    CopyFromHostToCUDADevice<int32_t>(
+        reinterpret_cast<int32_t*>(hists_dev.RawData()), hists_i32.data(), hists_i32.size(), __FILE__, __LINE__);
+
+    std::vector<CUDALeafSplitsStruct> structs_host(kNumPairs);
+    for (int p = 0; p < kNumPairs; ++p) {
+      structs_host[p] = {};
+      structs_host[p].hist_in_leaf = hists_dev.RawData() + static_cast<size_t>(p) * kFullBins;
+    }
+    CUDAVector<CUDALeafSplitsStruct> structs_dev(kNumPairs);
+    CopyFromHostToCUDADevice<CUDALeafSplitsStruct>(structs_dev.RawData(), structs_host.data(), kNumPairs, __FILE__, __LINE__);
+
+    std::vector<CUDAHybridPairDescriptor> descs_host(kNumPairs);
+    for (int p = 0; p < kNumPairs; ++p) {
+      descs_host[p] = {};
+      descs_host[p].construct_valid = (p == 0 || p == 2) ? 1 : 0;
+      descs_host[p].smaller_num_bits = 16;
+      descs_host[p].smaller_struct = (p == 1) ? nullptr : (structs_dev.RawDataReadOnly() + p);
+    }
+    CUDAVector<CUDAHybridPairDescriptor> descs_dev(kNumPairs);
+    CopyFromHostToCUDADevice<CUDAHybridPairDescriptor>(descs_dev.RawData(), descs_host.data(), kNumPairs, __FILE__, __LINE__);
+
+    CUDAVector<int> valid_dev(num_valid);
+    CopyFromHostToCUDADevice<int>(valid_dev.RawData(), valid_pairs.data(), num_valid, __FILE__, __LINE__);
+    CUDAVector<int> idx_dev(sub_bins);
+    CopyFromHostToCUDADevice<int>(idx_dev.RawData(), bin_idx.data(), sub_bins, __FILE__, __LINE__);
+
+    CUDAVector<int32_t> stage32(static_cast<size_t>(num_valid) * sub_bins);
+    CUDAVector<int64_t> stage64(static_cast<size_t>(num_valid) * sub_bins);
+    cudaStream_t stream = CUDAStreamCreateNonBlocking();
+    CUDASingleGPUTreeLearner::LaunchNCCLGatherLevelQuant16(
+        descs_dev.RawDataReadOnly(), valid_dev.RawDataReadOnly(), idx_dev.RawDataReadOnly(),
+        stage32.RawData(), sub_bins, num_valid, stream);
+    CUDASingleGPUTreeLearner::LaunchNCCLGatherLevelQuant(
+        descs_dev.RawDataReadOnly(), valid_dev.RawDataReadOnly(), idx_dev.RawDataReadOnly(),
+        stage64.RawData(), sub_bins, num_valid, stream);
+    ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+    out32->resize(stage32.Size());
+    out64->resize(stage64.Size());
+    CopyFromCUDADeviceToHost<int32_t>(out32->data(), stage32.RawDataReadOnly(), stage32.Size(), __FILE__, __LINE__);
+    CopyFromCUDADeviceToHost<int64_t>(out64->data(), stage64.RawDataReadOnly(), stage64.Size(), __FILE__, __LINE__);
+    CUDAStreamDestroy(stream);
+  };
+
+  std::vector<int32_t> r0_32, r1_32;
+  std::vector<int64_t> r0_64, r1_64;
+  run_rank(rank0_vals, &r0_32, &r0_64);
+  run_rank(rank1_vals, &r1_32, &r1_64);
+
+  // Sum in two's-complement int32 (simulating ncclInt32 ncclSum) and in int64 (simulating ncclInt64 ncclSum).
+  std::vector<int32_t> sum32(r0_32.size());
+  std::vector<int64_t> sum64(r0_64.size());
+  for (size_t i = 0; i < r0_32.size(); ++i) {
+    sum32[i] = static_cast<int32_t>(static_cast<uint32_t>(r0_32[i]) + static_cast<uint32_t>(r1_32[i]));
+    sum64[i] = r0_64[i] + r1_64[i];
+  }
+
+  // Scatter both back to separate device histograms and assert bit-for-bit identity!
+  auto scatter_and_read = [&](bool use16) {
+    CUDAVector<hist_t> hists_dev(static_cast<size_t>(kNumPairs) * kFullBins);
+    const std::vector<int32_t> sentinel(static_cast<size_t>(kNumPairs) * kFullBins * 2, PackQuant16(-11, 22));
+    CopyFromHostToCUDADevice<int32_t>(
+        reinterpret_cast<int32_t*>(hists_dev.RawData()), sentinel.data(), sentinel.size(), __FILE__, __LINE__);
+
+    std::vector<CUDALeafSplitsStruct> structs_host(kNumPairs);
+    for (int p = 0; p < kNumPairs; ++p) {
+      structs_host[p] = {};
+      structs_host[p].hist_in_leaf = hists_dev.RawData() + static_cast<size_t>(p) * kFullBins;
+    }
+    CUDAVector<CUDALeafSplitsStruct> structs_dev(kNumPairs);
+    CopyFromHostToCUDADevice<CUDALeafSplitsStruct>(structs_dev.RawData(), structs_host.data(), kNumPairs, __FILE__, __LINE__);
+
+    std::vector<CUDAHybridPairDescriptor> descs_host(kNumPairs);
+    for (int p = 0; p < kNumPairs; ++p) {
+      descs_host[p] = {};
+      descs_host[p].construct_valid = (p == 0 || p == 2) ? 1 : 0;
+      descs_host[p].smaller_num_bits = 16;
+      descs_host[p].smaller_struct = (p == 3) ? nullptr : (structs_dev.RawDataReadOnly() + p);
+    }
+    CUDAVector<CUDAHybridPairDescriptor> descs_dev(kNumPairs);
+    CopyFromHostToCUDADevice<CUDAHybridPairDescriptor>(descs_dev.RawData(), descs_host.data(), kNumPairs, __FILE__, __LINE__);
+
+    CUDAVector<int> valid_dev(num_valid);
+    CopyFromHostToCUDADevice<int>(valid_dev.RawData(), valid_pairs.data(), num_valid, __FILE__, __LINE__);
+    CUDAVector<int> idx_dev(sub_bins);
+    CopyFromHostToCUDADevice<int>(idx_dev.RawData(), bin_idx.data(), sub_bins, __FILE__, __LINE__);
+
+    cudaStream_t stream = CUDAStreamCreateNonBlocking();
+    if (use16) {
+      CUDAVector<int32_t> stage_dev(sum32.size());
+      CopyFromHostToCUDADevice<int32_t>(stage_dev.RawData(), sum32.data(), sum32.size(), __FILE__, __LINE__);
+      CUDASingleGPUTreeLearner::LaunchNCCLScatterLevelQuant16(
+          stage_dev.RawDataReadOnly(), valid_dev.RawDataReadOnly(), idx_dev.RawDataReadOnly(),
+          descs_dev.RawDataReadOnly(), sub_bins, num_valid, stream);
+    } else {
+      CUDAVector<int64_t> stage_dev(sum64.size());
+      CopyFromHostToCUDADevice<int64_t>(stage_dev.RawData(), sum64.data(), sum64.size(), __FILE__, __LINE__);
+      CUDASingleGPUTreeLearner::LaunchNCCLScatterLevelQuant(
+          stage_dev.RawDataReadOnly(), valid_dev.RawDataReadOnly(), idx_dev.RawDataReadOnly(),
+          descs_dev.RawDataReadOnly(), sub_bins, num_valid, stream);
+    }
+    EXPECT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+    CUDAStreamDestroy(stream);
+
+    std::vector<int32_t> out(sentinel.size(), 0);
+    CopyFromCUDADeviceToHost<int32_t>(
+        out.data(), reinterpret_cast<const int32_t*>(hists_dev.RawDataReadOnly()), out.size(), __FILE__, __LINE__);
+    return out;
+  };
+
+  const std::vector<int32_t> via_int32 = scatter_and_read(true);
+  const std::vector<int32_t> via_int64 = scatter_and_read(false);
+  EXPECT_EQ(via_int32, via_int64);
+
+  // Also check decoded (grad, hess) sums directly.
+  for (int p : valid_pairs) {
+    for (int b : bin_idx) {
+      const size_t off = static_cast<size_t>(p) * kFullBins * 2 + b;
+      const int32_t packed = via_int32[off];
+      const int16_t got_g = static_cast<int16_t>(packed >> 16);
+      const uint16_t got_h = static_cast<uint16_t>(packed & 0x0000ffff);
+      const int exp_g = static_cast<int>(rank0_vals[b].first) + static_cast<int>(rank1_vals[b].first);
+      const int exp_h = static_cast<int>(rank0_vals[b].second) + static_cast<int>(rank1_vals[b].second);
+      EXPECT_EQ(static_cast<int>(got_g), exp_g);
+      EXPECT_EQ(static_cast<int>(got_h), exp_h);
+    }
+  }
+}
+
+TEST(CUDANCCLFoundations, LevelGatherScatterQuantMixed16And32BitCompacted) {
+  constexpr int kNumPairs = 4;
+  constexpr int kFullBins = 6;
+  const std::vector<int> valid_pairs = {0, 2};  // pair 0 is 16-bit, pair 2 is 32-bit
+  const int num_valid = static_cast<int>(valid_pairs.size());
+
+  CUDAVector<hist_t> hists_dev(static_cast<size_t>(kNumPairs) * kFullBins);
+  std::vector<int64_t> hists_i64(static_cast<size_t>(kNumPairs) * kFullBins, 0);
+  // Pair 0 (16-bit packed int32s in first half of slot)
+  int32_t* p0 = reinterpret_cast<int32_t*>(hists_i64.data());
+  for (int b = 0; b < kFullBins; ++b) {
+    p0[b] = PackQuant16(static_cast<int16_t>(-100 * (b + 1)), static_cast<uint16_t>(200 * (b + 1)));
+  }
+  // Pair 2 (32-bit packed int64s)
+  for (int b = 0; b < kFullBins; ++b) {
+    hists_i64[2 * kFullBins + b] = PackQuant32(-100000 * (b + 1), 200000u * static_cast<uint32_t>(b + 1));
+  }
+  CopyFromHostToCUDADevice<int64_t>(
+      reinterpret_cast<int64_t*>(hists_dev.RawData()), hists_i64.data(), hists_i64.size(), __FILE__, __LINE__);
+
+  std::vector<CUDALeafSplitsStruct> structs_host(kNumPairs);
+  for (int p = 0; p < kNumPairs; ++p) {
+    structs_host[p] = {};
+    structs_host[p].hist_in_leaf = hists_dev.RawData() + static_cast<size_t>(p) * kFullBins;
+  }
+  CUDAVector<CUDALeafSplitsStruct> structs_dev(kNumPairs);
+  CopyFromHostToCUDADevice<CUDALeafSplitsStruct>(structs_dev.RawData(), structs_host.data(), kNumPairs, __FILE__, __LINE__);
+
+  std::vector<CUDAHybridPairDescriptor> descs_host(kNumPairs);
+  for (int p = 0; p < kNumPairs; ++p) {
+    descs_host[p] = {};
+    descs_host[p].construct_valid = (p == 0 || p == 2) ? 1 : 0;
+    descs_host[p].smaller_num_bits = (p == 2) ? 32 : 16;
+    descs_host[p].smaller_struct = (p == 1 || p == 3) ? nullptr : (structs_dev.RawDataReadOnly() + p);
+  }
+  CUDAVector<CUDAHybridPairDescriptor> descs_dev(kNumPairs);
+  CopyFromHostToCUDADevice<CUDAHybridPairDescriptor>(descs_dev.RawData(), descs_host.data(), kNumPairs, __FILE__, __LINE__);
+
+  CUDAVector<int> valid_dev(num_valid);
+  CopyFromHostToCUDADevice<int>(valid_dev.RawData(), valid_pairs.data(), num_valid, __FILE__, __LINE__);
+
+  CUDAVector<int64_t> stage_dev(static_cast<size_t>(num_valid) * kFullBins);
+  cudaStream_t stream = CUDAStreamCreateNonBlocking();
+
+  CUDASingleGPUTreeLearner::LaunchNCCLGatherLevelQuant(
+      descs_dev.RawDataReadOnly(), valid_dev.RawDataReadOnly(), nullptr,
+      stage_dev.RawData(), kFullBins, num_valid, stream);
+  ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+
+  std::vector<int64_t> stage_host(stage_dev.Size(), 0);
+  CopyFromCUDADeviceToHost<int64_t>(stage_host.data(), stage_dev.RawDataReadOnly(), stage_host.size(), __FILE__, __LINE__);
+  for (int64_t& v : stage_host) {
+    v = v + v;  // simulate 2 identical ranks
+  }
+  CopyFromHostToCUDADevice<int64_t>(stage_dev.RawData(), stage_host.data(), stage_host.size(), __FILE__, __LINE__);
+
+  CUDASingleGPUTreeLearner::LaunchNCCLScatterLevelQuant(
+      stage_dev.RawDataReadOnly(), valid_dev.RawDataReadOnly(), nullptr,
+      descs_dev.RawDataReadOnly(), kFullBins, num_valid, stream);
+  ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+  CUDAStreamDestroy(stream);
+
+  std::vector<int64_t> after_i64(hists_i64.size(), 0);
+  CopyFromCUDADeviceToHost<int64_t>(
+      after_i64.data(), reinterpret_cast<const int64_t*>(hists_dev.RawDataReadOnly()), after_i64.size(), __FILE__, __LINE__);
+
+  const int32_t* p0_after = reinterpret_cast<const int32_t*>(after_i64.data());
+  for (int b = 0; b < kFullBins; ++b) {
+    EXPECT_EQ(static_cast<int16_t>(p0_after[b] >> 16), static_cast<int16_t>(-200 * (b + 1)));
+    EXPECT_EQ(static_cast<uint16_t>(p0_after[b] & 0x0000ffff), static_cast<uint16_t>(400 * (b + 1)));
+    const int64_t v32 = after_i64[2 * kFullBins + b];
+    EXPECT_EQ(static_cast<int32_t>(v32 >> 32), -200000 * (b + 1));
+    EXPECT_EQ(static_cast<uint32_t>(v32 & 0xffffffffLL), 400000u * static_cast<uint32_t>(b + 1));
+  }
+}
+
+#ifdef USE_NCCL
+
+TEST(CUDANCCLFoundations, SingleRankNCCLSmokeLeafSplitsAndDiscretizerParity) {
+  if (!Falcata::NcclShim::Available()) {
+    GTEST_SKIP() << "libnccl.so.2 is not discoverable on this host";
+  }
+  constexpr data_size_t kNumData = 4096;
+  Falcata::NCCLTopology topology(0, 1, "", kNumData);
+  topology.InitNCCL();
+  ncclComm_t comm = topology.nccl_communicator(0);
+  ASSERT_NE(comm, nullptr);
+
+  // 1. Direct non-blocking stream NCCLAllReduce smoke across FP64, FP32, Int64, Int32.
+  {
+    cudaStream_t nb = CUDAStreamCreateNonBlocking();
+    CUDAVector<double> d64(4);
+    const std::vector<double> in64 = {1.5, -2.25, 3.75, 4.0};
+    CopyFromHostToCUDADevice<double>(d64.RawData(), in64.data(), in64.size(), __FILE__, __LINE__);
+    Falcata::NCCLAllReduce<double>(d64.RawDataReadOnly(), d64.RawData(), in64.size(), ncclFloat64, ncclSum, comm, nb);
+    ASSERT_EQ(cudaStreamSynchronize(nb), cudaSuccess);
+    std::vector<double> out64(4, 0.0);
+    CopyFromCUDADeviceToHost<double>(out64.data(), d64.RawDataReadOnly(), out64.size(), __FILE__, __LINE__);
+    EXPECT_EQ(out64, in64);
+
+    CUDAVector<int32_t> d32(2);
+    const std::vector<int32_t> in32 = {PackQuant16(-1234, 54321), PackQuant16(789, 100)};
+    CopyFromHostToCUDADevice<int32_t>(d32.RawData(), in32.data(), in32.size(), __FILE__, __LINE__);
+    Falcata::NCCLAllReduce<int32_t>(d32.RawDataReadOnly(), d32.RawData(), in32.size(), ncclInt32, ncclSum, comm, nb);
+    ASSERT_EQ(cudaStreamSynchronize(nb), cudaSuccess);
+    std::vector<int32_t> out32(2, 0);
+    CopyFromCUDADeviceToHost<int32_t>(out32.data(), d32.RawDataReadOnly(), out32.size(), __FILE__, __LINE__);
+    EXPECT_EQ(out32, in32);
+    CUDAStreamDestroy(nb);
+  }
+
+  std::vector<score_t> grads_host(kNumData);
+  std::vector<score_t> hess_host(kNumData);
+  for (data_size_t i = 0; i < kNumData; ++i) {
+    grads_host[i] = static_cast<score_t>(std::sin(static_cast<double>(i) * 0.01) * 5.0);
+    hess_host[i] = static_cast<score_t>(0.25 + (i % 17) * 0.1);
+  }
+  CUDAVector<score_t> grads_dev(kNumData);
+  CUDAVector<score_t> hess_dev(kNumData);
+  CopyFromHostToCUDADevice<score_t>(grads_dev.RawData(), grads_host.data(), kNumData, __FILE__, __LINE__);
+  CopyFromHostToCUDADevice<score_t>(hess_dev.RawData(), hess_host.data(), kNumData, __FILE__, __LINE__);
+
+  // 2. Non-quantized CUDALeafSplits parity (single-GPU vs 1-rank NCCL, on both default and non-blocking streams).
+  for (bool use_nb_stream : {false, true}) {
+    cudaStream_t custom_stream = use_nb_stream ? CUDAStreamCreateNonBlocking() : nullptr;
+
+    CUDALeafSplits ref_splits(kNumData);
+    ref_splits.Init(false);
+    ref_splits.SetStream(custom_stream);
+    double ref_g = 0.0, ref_h = 0.0;
+    ref_splits.InitValues(0.1, 1.0, 0.0, grads_dev.RawDataReadOnly(), hess_dev.RawDataReadOnly(),
+                          nullptr, nullptr, kNumData, nullptr, &ref_g, &ref_h, false);
+
+    CUDALeafSplits nccl_splits(kNumData);
+    nccl_splits.SetNCCLInfo(comm, 0, 0, topology.gpu_list()[0], kNumData);
+    nccl_splits.Init(false);
+    nccl_splits.SetStream(custom_stream);
+    double nccl_g = 0.0, nccl_h = 0.0;
+    nccl_splits.InitValues(0.1, 1.0, 0.0, grads_dev.RawDataReadOnly(), hess_dev.RawDataReadOnly(),
+                           nullptr, nullptr, kNumData, nullptr, &nccl_g, &nccl_h, false);
+
+    EXPECT_DOUBLE_EQ(nccl_g, ref_g);
+    EXPECT_DOUBLE_EQ(nccl_h, ref_h);
+
+    CUDALeafSplitsStruct ref_s{}, nccl_s{};
+    CopyFromCUDADeviceToHost<CUDALeafSplitsStruct>(&ref_s, ref_splits.GetCUDAStruct(), 1, __FILE__, __LINE__);
+    CopyFromCUDADeviceToHost<CUDALeafSplitsStruct>(&nccl_s, nccl_splits.GetCUDAStruct(), 1, __FILE__, __LINE__);
+    EXPECT_DOUBLE_EQ(nccl_s.sum_of_gradients, ref_s.sum_of_gradients);
+    EXPECT_DOUBLE_EQ(nccl_s.sum_of_hessians, ref_s.sum_of_hessians);
+    EXPECT_DOUBLE_EQ(nccl_s.gain, ref_s.gain);
+    EXPECT_DOUBLE_EQ(nccl_s.leaf_value, ref_s.leaf_value);
+
+    if (custom_stream != nullptr) {
+      CUDAStreamDestroy(custom_stream);
+    }
+  }
+
+  // 3. Quantized CUDAGradientDiscretizer + CUDALeafSplits parity (single-GPU vs 1-rank NCCL).
+  {
+    Falcata::CUDAGradientDiscretizer ref_disc(16, 1, 42, false, false);
+    ref_disc.Init(kNumData, 8, 0, nullptr);
+    ref_disc.DiscretizeGradients(kNumData, grads_dev.RawDataReadOnly(), hess_dev.RawDataReadOnly());
+
+    Falcata::CUDAGradientDiscretizer nccl_disc(16, 1, 42, false, false);
+    nccl_disc.SetNCCLInfo(comm, 0, 0, topology.gpu_list()[0], kNumData);
+    nccl_disc.Init(kNumData, 8, 0, nullptr);
+    nccl_disc.DiscretizeGradients(kNumData, grads_dev.RawDataReadOnly(), hess_dev.RawDataReadOnly());
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+    score_t ref_gs = 0.0f, nccl_gs = 0.0f, ref_hs = 0.0f, nccl_hs = 0.0f;
+    CopyFromCUDADeviceToHost<score_t>(&ref_gs, ref_disc.grad_scale_ptr(), 1, __FILE__, __LINE__);
+    CopyFromCUDADeviceToHost<score_t>(&nccl_gs, nccl_disc.grad_scale_ptr(), 1, __FILE__, __LINE__);
+    CopyFromCUDADeviceToHost<score_t>(&ref_hs, ref_disc.hess_scale_ptr(), 1, __FILE__, __LINE__);
+    CopyFromCUDADeviceToHost<score_t>(&nccl_hs, nccl_disc.hess_scale_ptr(), 1, __FILE__, __LINE__);
+    EXPECT_EQ(nccl_gs, ref_gs);
+    EXPECT_EQ(nccl_hs, ref_hs);
+
+    std::vector<int8_t> ref_q(static_cast<size_t>(kNumData) * 4, 0);
+    std::vector<int8_t> nccl_q(static_cast<size_t>(kNumData) * 4, 0);
+    CopyFromCUDADeviceToHost<int8_t>(ref_q.data(), ref_disc.discretized_gradients_and_hessians(), ref_q.size(), __FILE__, __LINE__);
+    CopyFromCUDADeviceToHost<int8_t>(nccl_q.data(), nccl_disc.discretized_gradients_and_hessians(), nccl_q.size(), __FILE__, __LINE__);
+    EXPECT_EQ(nccl_q, ref_q);
+
+    CUDALeafSplits ref_splits(kNumData);
+    ref_splits.Init(true);
+    double ref_g = 0.0, ref_h = 0.0;
+    ref_splits.InitValues(0.0, 1.0, 0.0,
+                          reinterpret_cast<const int16_t*>(ref_disc.discretized_gradients_and_hessians()),
+                          nullptr, nullptr, kNumData, nullptr, &ref_g, &ref_h,
+                          ref_disc.grad_scale_ptr(), ref_disc.hess_scale_ptr(), false, false);
+
+    CUDALeafSplits nccl_splits(kNumData);
+    nccl_splits.SetNCCLInfo(comm, 0, 0, topology.gpu_list()[0], kNumData);
+    nccl_splits.Init(true);
+    double nccl_g = 0.0, nccl_h = 0.0;
+    nccl_splits.InitValues(0.0, 1.0, 0.0,
+                           reinterpret_cast<const int16_t*>(nccl_disc.discretized_gradients_and_hessians()),
+                           nullptr, nullptr, kNumData, nullptr, &nccl_g, &nccl_h,
+                           nccl_disc.grad_scale_ptr(), nccl_disc.hess_scale_ptr(), false, false);
+
+    EXPECT_DOUBLE_EQ(nccl_g, ref_g);
+    EXPECT_DOUBLE_EQ(nccl_h, ref_h);
+    CUDALeafSplitsStruct ref_s{}, nccl_s{};
+    CopyFromCUDADeviceToHost<CUDALeafSplitsStruct>(&ref_s, ref_splits.GetCUDAStruct(), 1, __FILE__, __LINE__);
+    CopyFromCUDADeviceToHost<CUDALeafSplitsStruct>(&nccl_s, nccl_splits.GetCUDAStruct(), 1, __FILE__, __LINE__);
+    EXPECT_EQ(nccl_s.sum_of_gradients_hessians, ref_s.sum_of_gradients_hessians);
+    EXPECT_DOUBLE_EQ(nccl_s.gain, ref_s.gain);
+    EXPECT_DOUBLE_EQ(nccl_s.leaf_value, ref_s.leaf_value);
+  }
+}
+
+#endif  // USE_NCCL
+
+}  // namespace

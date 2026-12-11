@@ -57,8 +57,11 @@ void WholeMapOnlyFaultCheckpoint(CUDASingleGPUTreeLearner* learner, WholeMapOnly
 CUDASingleGPUTreeLearner::CUDASingleGPUTreeLearner(const Config* config, const bool boosting_on_cuda): SerialTreeLearner(config), boosting_on_cuda_(boosting_on_cuda) {}
 
 CUDASingleGPUTreeLearner::~CUDASingleGPUTreeLearner() {
-  if (nccl_communicator_ != nullptr) {
-    CUDAStreamDestroy(nccl_stream_);
+  if (nccl_reduce_done_event_ != nullptr) {
+    (void)cudaEventDestroy(nccl_reduce_done_event_);
+  }
+  if (nccl_stream_ != nullptr) {
+    (void)cudaStreamDestroy(nccl_stream_);
   }
   if (readback_staging_ != nullptr) {
     cudaFreeHost(readback_staging_);
@@ -476,15 +479,36 @@ void CUDASingleGPUTreeLearner::MaybeInitColMajorFill() {
 }
 
 // The fp32 histogram layout does not cover the large-bin global-memory find
-// path, forced splits (their gather kernel reads hist_t) or NCCL histogram
-// reduction: fall back to fp64 there, then hand the resolved mode to the best
-// split finder (whose kernels read the entries).
+// path or forced splits (their gather kernel reads hist_t): fall back to fp64
+// there, take cross-rank consensus under NCCL so every rank uses the same
+// collective element type, then hand the resolved mode to the best split finder.
 void CUDASingleGPUTreeLearner::SyncHistFP32() {
   if (cuda_histogram_constructor_->hist_fp32() &&
       (cuda_best_split_finder_->use_global_memory() ||
-       !config_->forcedsplits_filename.empty() ||
-       nccl_communicator_ != nullptr)) {
+       !config_->forcedsplits_filename.empty())) {
     cuda_histogram_constructor_->DisableHistFP32();
+  }
+  if (nccl_communicator_ != nullptr) {
+    // Ranks compute hist_fp32_ from rank-local dataset properties (num_data_,
+    // dense/sparse layout, large-bin partitions). Take the cross-rank minimum
+    // so FP32 histograms engage iff every rank agrees.
+    int32_t local_fp32 = cuda_histogram_constructor_->hist_fp32() ? 1 : 0;
+    int32_t global_fp32 = local_fp32;
+    if (cuda_nccl_scalar_i32_buf_.Size() < 1) {
+      cuda_nccl_scalar_i32_buf_.Resize(1);
+    }
+    CopyFromHostToCUDADeviceAsync<int32_t>(
+        cuda_nccl_scalar_i32_buf_.RawData(), &local_fp32, 1, nccl_stream_, __FILE__, __LINE__);
+    NCCLAllReduce<int32_t>(
+        cuda_nccl_scalar_i32_buf_.RawDataReadOnly(),
+        cuda_nccl_scalar_i32_buf_.RawData(),
+        1, ncclInt32, ncclMin, nccl_communicator_, nccl_stream_);
+    CopyFromCUDADeviceToHostAsync<int32_t>(
+        &global_fp32, cuda_nccl_scalar_i32_buf_.RawDataReadOnly(), 1, nccl_stream_, __FILE__, __LINE__);
+    SynchronizeCUDAStream(nccl_stream_, __FILE__, __LINE__);
+    if (global_fp32 == 0 && cuda_histogram_constructor_->hist_fp32()) {
+      cuda_histogram_constructor_->DisableHistFP32();
+    }
   }
   cuda_best_split_finder_->SetHistFP32(cuda_histogram_constructor_->hist_fp32());
 }
@@ -2430,7 +2454,9 @@ void CUDASingleGPUTreeLearner::EnqueueLevelBestSplitSearch(const CUDATree* tree,
       // larger-side diagnostics: after the deferred subtract, each pair's
       // larger hist must total (parent - smaller) with GLOBAL sums
       SynchronizeCUDADevice(__FILE__, __LINE__);
-      std::vector<double> hist_host(static_cast<size_t>(num_total_bin_) * 2);
+      const bool hist_fp32 = cuda_histogram_constructor_->hist_fp32();
+      std::vector<double> hist_host(hist_fp32 ? 0 : static_cast<size_t>(num_total_bin_) * 2);
+      std::vector<float> hist_host32(hist_fp32 ? static_cast<size_t>(num_total_bin_) * 2 : 0);
       for (int i = 0; i < num_pairs; ++i) {
         const CUDAHybridPairDescriptor& d = host_hybrid_pair_descs_[i];
         if (d.larger_leaf_index < 0) continue;
@@ -2438,9 +2464,15 @@ void CUDASingleGPUTreeLearner::EnqueueLevelBestSplitSearch(const CUDATree* tree,
         CopyFromCUDADeviceToHost<CUDALeafSplitsStruct>(&s, d.larger_struct, 1, __FILE__, __LINE__);
         double hess_total = 0.0;
         if (s.hist_in_leaf != nullptr) {
-          CopyFromCUDADeviceToHost<double>(hist_host.data(), reinterpret_cast<const double*>(s.hist_in_leaf),
-                                           hist_host.size(), __FILE__, __LINE__);
-          for (int b = 0; b < num_total_bin_; ++b) hess_total += hist_host[2 * b + 1];
+          if (hist_fp32) {
+            CopyFromCUDADeviceToHost<float>(hist_host32.data(), reinterpret_cast<const float*>(s.hist_in_leaf),
+                                            hist_host32.size(), __FILE__, __LINE__);
+            for (int b = 0; b < num_total_bin_; ++b) hess_total += hist_host32[2 * b + 1];
+          } else {
+            CopyFromCUDADeviceToHost<double>(hist_host.data(), reinterpret_cast<const double*>(s.hist_in_leaf),
+                                             hist_host.size(), __FILE__, __LINE__);
+            for (int b = 0; b < num_total_bin_; ++b) hess_total += hist_host[2 * b + 1];
+          }
         }
         Log::Warning("[nccl-lvl-L rank%d] pair%d Lleaf=%d desc_n=%d struct_n=%d struct_hess=%.2f hist_hess=%.2f valid=%d",
                      nccl_gpu_rank_, i, d.larger_leaf_index, d.num_data_in_larger_leaf,
@@ -9931,42 +9963,103 @@ void CUDASingleGPUTreeLearner::SetNCCLInfo(
   NCCLInfo::SetNCCLInfo(nccl_communicator, nccl_gpu_rank, local_gpu_rank, gpu_device_id, global_num_data);
   leaf_to_hist_index_map_.resize(config_->num_leaves - 1);
   global_num_data_in_leaf_.resize(config_->num_leaves, 0);
-  nccl_stream_ = CUDAStreamCreate();
+  nccl_stream_ = CUDAStreamCreateNonBlocking();
   CUDASUCCESS_OR_FATAL(cudaEventCreateWithFlags(&nccl_reduce_done_event_, cudaEventDisableTiming));
 }
 
 void CUDASingleGPUTreeLearner::NCCLReduceLevelHistograms(const int num_pairs) {
   if (num_pairs <= 0) return;
   global_timer.Start("CUDASingleGPUTreeLearner::NCCLReduceLevelHistograms");
+  // Compact only pairs with construct_valid == 1. construct_valid and
+  // smaller_num_bits are derived from global leaf counts / global hessian sums
+  // (see EnqueueLevelBestSplitSearch), so every rank computes the identical
+  // valid_pairs list and quantized lane width.
+  host_nccl_valid_pairs_.clear();
+  bool all_valid_16bit = true;
+  for (int p = 0; p < num_pairs; ++p) {
+    const CUDAHybridPairDescriptor& d = host_hybrid_pair_descs_[p];
+    if (d.construct_valid) {
+      host_nccl_valid_pairs_.push_back(p);
+      if (d.smaller_num_bits > 16) {
+        all_valid_16bit = false;
+      }
+    }
+  }
+  const int valid_pairs = static_cast<int>(host_nccl_valid_pairs_.size());
+  if (valid_pairs == 0) {
+    global_timer.Stop("CUDASingleGPUTreeLearner::NCCLReduceLevelHistograms");
+    return;
+  }
+  // Prepare valid_pair_idx upload and staging-buffer sizing BEFORE waiting on
+  // construct_done_events_[0] so neither the pageable async H2D nor rare
+  // high-water buffer resizes can stall the host on the current level's
+  // ConstructHistogramsForLevel kernels.
+  const int* valid_pair_idx = nullptr;
+  if (valid_pairs < num_pairs) {
+    if (cuda_nccl_valid_pairs_.Size() < static_cast<size_t>(valid_pairs)) {
+      SynchronizeCUDAStream(nccl_stream_, __FILE__, __LINE__);
+      cuda_nccl_valid_pairs_.Resize(static_cast<size_t>(
+          std::max(valid_pairs, config_->num_leaves / 2 + 2)));
+    }
+    // Pageable async H2D stages host_nccl_valid_pairs_ before returning, so
+    // reusing it on the next level is race-free; runs in parallel with
+    // ConstructHistogramsForLevel on hist_stream().
+    CopyFromHostToCUDADeviceAsync<int>(
+        cuda_nccl_valid_pairs_.RawData(), host_nccl_valid_pairs_.data(),
+        static_cast<size_t>(valid_pairs), nccl_stream_, __FILE__, __LINE__);
+    valid_pair_idx = cuda_nccl_valid_pairs_.RawDataReadOnly();
+  }
+  const int num_bins = nccl_reduce_num_bins_ > 0 ? nccl_reduce_num_bins_ : num_total_bin_;
+  const int* idx = nccl_reduce_num_bins_ > 0 ? cuda_nccl_reduce_bin_idx_.RawDataReadOnly() : nullptr;
+  const bool hist_fp32 = !config_->use_quantized_grad && cuda_histogram_constructor_->hist_fp32();
+  const size_t total_bins = static_cast<size_t>(valid_pairs) * static_cast<size_t>(num_bins);
+  const size_t required_doubles =
+      config_->use_quantized_grad
+          ? (all_valid_16bit ? (total_bins + 1) / 2 : total_bins)
+          : (hist_fp32 ? total_bins : total_bins * 2);
+  if (cuda_nccl_reduce_buf_.Size() < required_doubles) {
+    // growth frees the old buffer: the previous level's scatter must be done
+    // reading it. Rare (monotonic high-water growth), so a sync here is cheap.
+    SynchronizeCUDAStream(nccl_stream_, __FILE__, __LINE__);
+    cuda_nccl_reduce_buf_.Resize(required_doubles);
+  }
   // ConstructHistogramsForLevel(defer_subtract=true) recorded this event on
   // its stream right after the batched construct launch
   CUDASUCCESS_OR_FATAL(cudaStreamWaitEvent(
       nccl_stream_, cuda_histogram_constructor_->construct_done_events()[0], 0));
-  const int num_bins = nccl_reduce_num_bins_ > 0 ? nccl_reduce_num_bins_ : num_total_bin_;
-  const int* idx = nccl_reduce_num_bins_ > 0 ? cuda_nccl_reduce_bin_idx_.RawDataReadOnly() : nullptr;
-  const size_t elems = static_cast<size_t>(num_pairs) * num_bins * 2;
-  if (cuda_nccl_reduce_buf_.Size() < elems) {
-    // growth frees the old buffer: the previous level's scatter must be done
-    // reading it. Rare (monotonic high-water growth), so a sync here is cheap.
-    SynchronizeCUDAStream(nccl_stream_, __FILE__, __LINE__);
-    cuda_nccl_reduce_buf_.Resize(elems);
-  }
   const CUDAHybridPairDescriptor* descs = cuda_hybrid_pair_descs_.RawDataReadOnly();
   if (config_->use_quantized_grad) {
-    // integer lanes: one int64 per bin (half the fp64-pair payload), exact sums
-    int64_t* ibuf = reinterpret_cast<int64_t*>(cuda_nccl_reduce_buf_.RawData());
-    LaunchNCCLGatherLevelQuant(descs, idx, ibuf, num_bins, num_pairs, nccl_stream_);
-    NCCLAllReduce<int64_t>(ibuf, ibuf,
-                           static_cast<size_t>(num_pairs) * num_bins,
-                           ncclInt64, ncclSum, nccl_communicator_, nccl_stream_);
-    LaunchNCCLScatterLevelQuant(ibuf, idx, descs, num_bins, num_pairs, nccl_stream_);
+    if (all_valid_16bit) {
+      // All valid pairs use 16-bit packed (int16 grad << 16 | uint16 hess)
+      // under global N * bins < 65536 sizing: two's-complement ncclInt32 sum
+      // matches single-GPU packed 32-bit atomicAdd bit-for-bit at half the
+      // bandwidth of ncclInt64.
+      int32_t* ibuf32 = reinterpret_cast<int32_t*>(cuda_nccl_reduce_buf_.RawData());
+      LaunchNCCLGatherLevelQuant16(descs, valid_pair_idx, idx, ibuf32, num_bins, valid_pairs, nccl_stream_);
+      NCCLAllReduce<int32_t>(ibuf32, ibuf32, total_bins,
+                             ncclInt32, ncclSum, nccl_communicator_, nccl_stream_);
+      LaunchNCCLScatterLevelQuant16(ibuf32, valid_pair_idx, idx, descs, num_bins, valid_pairs, nccl_stream_);
+    } else {
+      // Mixed 16/32-bit or 32-bit pairs: widen to uniform int64 lanes (8 B/bin).
+      int64_t* ibuf = reinterpret_cast<int64_t*>(cuda_nccl_reduce_buf_.RawData());
+      LaunchNCCLGatherLevelQuant(descs, valid_pair_idx, idx, ibuf, num_bins, valid_pairs, nccl_stream_);
+      NCCLAllReduce<int64_t>(ibuf, ibuf, total_bins,
+                             ncclInt64, ncclSum, nccl_communicator_, nccl_stream_);
+      LaunchNCCLScatterLevelQuant(ibuf, valid_pair_idx, idx, descs, num_bins, valid_pairs, nccl_stream_);
+    }
+  } else if (hist_fp32) {
+    float* fbuf = reinterpret_cast<float*>(cuda_nccl_reduce_buf_.RawData());
+    LaunchNCCLGatherLevelFP32(descs, valid_pair_idx, idx, fbuf, num_bins, valid_pairs, nccl_stream_);
+    NCCLAllReduce<float>(fbuf, fbuf, total_bins * 2,
+                         ncclFloat32, ncclSum, nccl_communicator_, nccl_stream_);
+    LaunchNCCLScatterLevelFP32(fbuf, valid_pair_idx, idx, descs, num_bins, valid_pairs, nccl_stream_);
   } else {
-    LaunchNCCLGatherLevel(descs, idx, cuda_nccl_reduce_buf_.RawData(),
-                          num_bins, num_pairs, nccl_stream_);
+    LaunchNCCLGatherLevel(descs, valid_pair_idx, idx, cuda_nccl_reduce_buf_.RawData(),
+                          num_bins, valid_pairs, nccl_stream_);
     NCCLAllReduce<double>(cuda_nccl_reduce_buf_.RawData(), cuda_nccl_reduce_buf_.RawData(),
-                          elems, ncclFloat64, ncclSum, nccl_communicator_, nccl_stream_);
-    LaunchNCCLScatterLevel(cuda_nccl_reduce_buf_.RawDataReadOnly(), idx, descs,
-                           num_bins, num_pairs, nccl_stream_);
+                          total_bins * 2, ncclFloat64, ncclSum, nccl_communicator_, nccl_stream_);
+    LaunchNCCLScatterLevel(cuda_nccl_reduce_buf_.RawDataReadOnly(), valid_pair_idx, idx, descs,
+                           num_bins, valid_pairs, nccl_stream_);
   }
   // The deferred SubtractHistogramsForLevel launches next on the histogram
   // stream and must see the globally reduced smaller histograms: order it
@@ -9975,22 +10068,32 @@ void CUDASingleGPUTreeLearner::NCCLReduceLevelHistograms(const int num_pairs) {
   CUDASUCCESS_OR_FATAL(cudaEventRecord(nccl_reduce_done_event_, nccl_stream_));
   CUDASUCCESS_OR_FATAL(cudaStreamWaitEvent(
       cuda_histogram_constructor_->hist_stream(), nccl_reduce_done_event_, 0));
-  if (FalcataDebug().dump) {
+  if (FalcataDebug().dump && !config_->use_quantized_grad) {
     // per-pair reduce diagnostics: the hessian total of the reduced smaller
     // histogram must match the (global) struct sum the finder will gate on
-    std::vector<double> buf(static_cast<size_t>(num_pairs) * num_bins * 2);
-    CopyFromCUDADeviceToHost<double>(buf.data(), cuda_nccl_reduce_buf_.RawDataReadOnly(),
-                                     buf.size(), __FILE__, __LINE__);
-    for (int i = 0; i < num_pairs; ++i) {
+    SynchronizeCUDAStream(nccl_stream_, __FILE__, __LINE__);
+    std::vector<double> buf(hist_fp32 ? 0 : total_bins * 2);
+    std::vector<float> buf32(hist_fp32 ? total_bins * 2 : 0);
+    if (hist_fp32) {
+      CopyFromCUDADeviceToHost<float>(buf32.data(),
+                                      reinterpret_cast<const float*>(cuda_nccl_reduce_buf_.RawDataReadOnly()),
+                                      buf32.size(), __FILE__, __LINE__);
+    } else {
+      CopyFromCUDADeviceToHost<double>(buf.data(), cuda_nccl_reduce_buf_.RawDataReadOnly(),
+                                       buf.size(), __FILE__, __LINE__);
+    }
+    for (int slot = 0; slot < valid_pairs; ++slot) {
+      const int p = host_nccl_valid_pairs_[slot];
       double hess_total = 0.0;
       for (int b = 0; b < num_bins; ++b) {
-        hess_total += buf[static_cast<size_t>(i) * num_bins * 2 + 2 * b + 1];
+        const size_t pos = static_cast<size_t>(slot) * num_bins * 2 + 2 * b + 1;
+        hess_total += hist_fp32 ? static_cast<double>(buf32[pos]) : buf[pos];
       }
-      const CUDAHybridPairDescriptor& d = host_hybrid_pair_descs_[i];
+      const CUDAHybridPairDescriptor& d = host_hybrid_pair_descs_[p];
       CUDALeafSplitsStruct s{};
       CopyFromCUDADeviceToHost<CUDALeafSplitsStruct>(&s, d.smaller_struct, 1, __FILE__, __LINE__);
       Log::Warning("[nccl-lvl rank%d] pair%d leaf=%d desc_n=%d struct_n=%d struct_hess=%.2f hist_hess=%.2f cvalid=%d",
-                   nccl_gpu_rank_, i, d.smaller_leaf_index, d.num_data_in_smaller_leaf,
+                   nccl_gpu_rank_, p, d.smaller_leaf_index, d.num_data_in_smaller_leaf,
                    s.num_data_in_leaf, s.sum_of_hessians, hess_total,
                    static_cast<int>(d.construct_valid));
     }
@@ -10060,6 +10163,34 @@ void CUDASingleGPUTreeLearner::NCCLReduceHistogram(const int pipeline) {
         reinterpret_cast<int32_t*>(smaller_leaf_hist_pointer),
         static_cast<size_t>(num_total_bin_),
         ncclInt32,
+        ncclSum,
+        nccl_communicator_,
+        nccl_stream_);
+    }
+  } else if (cuda_histogram_constructor_->hist_fp32()) {
+    float* smaller_leaf_hist_pointer = reinterpret_cast<float*>(
+        cuda_histogram_constructor_->cuda_hist_pointer() +
+        leaf_to_hist_index_map_[smaller_leaf_index_] * num_total_bin_ * 2);
+    if (nccl_reduce_num_bins_ > 0) {
+      float* fbuf = reinterpret_cast<float*>(cuda_nccl_reduce_buf_.RawData());
+      LaunchNCCLGatherBinsFP32(smaller_leaf_hist_pointer, fbuf,
+                               nccl_reduce_num_bins_, nccl_stream_);
+      NCCLAllReduce<float>(
+        fbuf,
+        fbuf,
+        static_cast<size_t>(nccl_reduce_num_bins_) * 2,
+        ncclFloat32,
+        ncclSum,
+        nccl_communicator_,
+        nccl_stream_);
+      LaunchNCCLScatterBinsFP32(fbuf, smaller_leaf_hist_pointer,
+                                nccl_reduce_num_bins_, nccl_stream_);
+    } else {
+      NCCLAllReduce<float>(
+        smaller_leaf_hist_pointer,
+        smaller_leaf_hist_pointer,
+        static_cast<size_t>(num_total_bin_) * 2,
+        ncclFloat32,
         ncclSum,
         nccl_communicator_,
         nccl_stream_);

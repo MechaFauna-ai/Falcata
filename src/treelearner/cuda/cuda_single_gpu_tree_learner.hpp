@@ -192,6 +192,43 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
   }
   cudaEvent_t multiclass_done_event() const { return multiclass_done_event_; }
 
+  /*! \brief Level-batched NCCL histogram gather/scatter launchers (exposed as
+   *  public static for direct GPU unit testing). valid_pairs (optional) maps
+   *  compact slot [0..num_valid_pairs) to pair index in descs; idx (optional)
+   *  maps compact bin [0..num_bins) to full histogram bin index. */
+  static void LaunchNCCLGatherLevel(const CUDAHybridPairDescriptor* descs,
+                                    const int* valid_pairs, const int* idx,
+                                    double* out, int num_bins, int num_valid_pairs,
+                                    cudaStream_t stream);
+  static void LaunchNCCLScatterLevel(const double* in, const int* valid_pairs,
+                                     const int* idx, const CUDAHybridPairDescriptor* descs,
+                                     int num_bins, int num_valid_pairs,
+                                     cudaStream_t stream);
+  static void LaunchNCCLGatherLevelFP32(const CUDAHybridPairDescriptor* descs,
+                                        const int* valid_pairs, const int* idx,
+                                        float* out, int num_bins, int num_valid_pairs,
+                                        cudaStream_t stream);
+  static void LaunchNCCLScatterLevelFP32(const float* in, const int* valid_pairs,
+                                         const int* idx, const CUDAHybridPairDescriptor* descs,
+                                         int num_bins, int num_valid_pairs,
+                                         cudaStream_t stream);
+  static void LaunchNCCLGatherLevelQuant(const CUDAHybridPairDescriptor* descs,
+                                         const int* valid_pairs, const int* idx,
+                                         int64_t* out, int num_bins, int num_valid_pairs,
+                                         cudaStream_t stream);
+  static void LaunchNCCLScatterLevelQuant(const int64_t* in, const int* valid_pairs,
+                                          const int* idx, const CUDAHybridPairDescriptor* descs,
+                                          int num_bins, int num_valid_pairs,
+                                          cudaStream_t stream);
+  static void LaunchNCCLGatherLevelQuant16(const CUDAHybridPairDescriptor* descs,
+                                           const int* valid_pairs, const int* idx,
+                                           int32_t* out, int num_bins, int num_valid_pairs,
+                                           cudaStream_t stream);
+  static void LaunchNCCLScatterLevelQuant16(const int32_t* in, const int* valid_pairs,
+                                            const int* idx, const CUDAHybridPairDescriptor* descs,
+                                            int num_bins, int num_valid_pairs,
+                                            cudaStream_t stream);
+
   struct HybridPendingPair {
     int smaller;
     int larger;
@@ -791,11 +828,13 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
   bool BuildNCCLReduceBinIndex();
 
   /*! \brief gather the used bins of `hist` into `cuda_nccl_reduce_buf_`
-   *  (2 doubles per bin), and the inverse. */
+   *  (2 doubles per bin, or 2 floats in hist_fp32 mode), and the inverse. */
   void LaunchNCCLGatherBins(const hist_t* hist, double* out, int num_bins, cudaStream_t stream);
   void LaunchNCCLScatterBins(const double* in, hist_t* hist, int num_bins, cudaStream_t stream);
+  void LaunchNCCLGatherBinsFP32(const float* hist, float* out, int num_bins, cudaStream_t stream);
+  void LaunchNCCLScatterBinsFP32(const float* in, float* hist, int num_bins, cudaStream_t stream);
 
-  /*! \brief one grouped all-reduce for a whole level's smaller-leaf
+  /*! \brief one grouped all-reduce for a whole level's valid smaller-leaf
    *  histograms (replaces one collective per split; the level path is
    *  latency-bound, so this is the dominant multi-GPU optimization).
    *  Histogram locations are read on-device from the pair descriptors'
@@ -803,24 +842,15 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
    *  wrote through -- because the level flow does not maintain the host-side
    *  leaf_to_hist_index_map_. */
   void NCCLReduceLevelHistograms(const int num_pairs);
-  void LaunchNCCLGatherLevel(const CUDAHybridPairDescriptor* descs, const int* idx,
-                             double* out, int num_bins, int num_pairs, cudaStream_t stream);
-  void LaunchNCCLScatterLevel(const double* in, const int* idx,
-                              const CUDAHybridPairDescriptor* descs,
-                              int num_bins, int num_pairs, cudaStream_t stream);
-  /*! \brief integer (quantized) variants: per-pair 16/32-bit histograms are
-   *  widened into uniform int64 (grad32,hess32) lanes so one ncclInt64 sum
-   *  serves the level; half the payload of the fp64-pair reduce, exact sums */
-  void LaunchNCCLGatherLevelQuant(const CUDAHybridPairDescriptor* descs, const int* idx,
-                                  int64_t* out, int num_bins, int num_pairs,
-                                  cudaStream_t stream);
-  void LaunchNCCLScatterLevelQuant(const int64_t* in, const int* idx,
-                                   const CUDAHybridPairDescriptor* descs,
-                                   int num_bins, int num_pairs, cudaStream_t stream);
 
   /*! \brief compacted bin indices this tree reads (empty = reduce everything) */
   CUDAVector<int> cuda_nccl_reduce_bin_idx_;
-  /*! \brief staging buffer for the compacted all-reduce (2 doubles per bin) */
+  /*! \brief compacted valid pair indices for level all-reduce (construct_valid == 1) */
+  std::vector<int> host_nccl_valid_pairs_;
+  CUDAVector<int> cuda_nccl_valid_pairs_;
+  /*! \brief persistent 1-int device staging buffer for scalar cross-rank NCCL consensus (e.g. hist_fp32) */
+  CUDAVector<int32_t> cuda_nccl_scalar_i32_buf_;
+  /*! \brief staging buffer for the compacted all-reduce (up to 2 doubles per bin) */
   CUDAVector<double> cuda_nccl_reduce_buf_;
   int nccl_reduce_num_bins_ = 0;
 
@@ -1387,7 +1417,7 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
 
   // members used in multi-GPU training
   /*! \brief cuda stream for nccl operations */
-  cudaStream_t nccl_stream_;
+  cudaStream_t nccl_stream_ = nullptr;
   // ---- feature-parallel multi-GPU (tree_learner=feature) ----
   /*! \brief rank of this learner's feature stripe; -1 = feature parallel off */
   int fp_rank_ = -1;

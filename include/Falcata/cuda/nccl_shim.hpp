@@ -25,6 +25,7 @@ bool Available();
 ncclResult_t AllReduce(const void* sendbuff, void* recvbuff, size_t count,
                        ncclDataType_t datatype, ncclRedOp_t op, ncclComm_t comm,
                        cudaStream_t stream);
+ncclResult_t CommAbort(ncclComm_t comm);
 ncclResult_t CommInitRank(ncclComm_t* comm, int nranks, ncclUniqueId commId, int rank);
 ncclResult_t GetUniqueId(ncclUniqueId* uniqueId);
 ncclResult_t GroupStart();
@@ -39,6 +40,7 @@ const char* GetErrorString(ncclResult_t result);
 // FALCATA_NCCL_SHIM_IMPL defined and therefore skips these macros.
 #ifndef FALCATA_NCCL_SHIM_IMPL
 #define ncclAllReduce Falcata::NcclShim::AllReduce
+#define ncclCommAbort Falcata::NcclShim::CommAbort
 #define ncclCommInitRank Falcata::NcclShim::CommInitRank
 #define ncclGetUniqueId Falcata::NcclShim::GetUniqueId
 #define ncclGroupStart Falcata::NcclShim::GroupStart
