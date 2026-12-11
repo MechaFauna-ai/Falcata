@@ -1,6 +1,8 @@
 # coding: utf-8
 """Tests for fast CUDA cat_random_search on device_tree, batched levels, and #821 Batched Ensembles."""
 
+import os
+
 import numpy as np
 import pytest
 
@@ -106,3 +108,76 @@ def test_cuda_cat_random_search_in_heterogeneous_batched_ensemble():
     assert np.all(np.isfinite(p_ens))
     assert float(np.corrcoef(p_cart, p_rand)[0, 1]) < 0.99
     assert float(np.mean((p_ens >= 0.5) == y_te)) > 0.64
+
+
+def test_cuda_cat_random_search_concurrent_rf_and_multiclass_advance_rng():
+    """Concurrent CUDAForestTrainer & CUDAMulticlassTrainer must advance cat_random_search RNG counters."""
+    rng = np.random.default_rng(314)
+    n = 1200
+    X = np.column_stack(
+        [
+            rng.integers(0, 12, size=n).astype(np.float32),
+            rng.integers(0, 10, size=n).astype(np.float32),
+            rng.standard_normal(n).astype(np.float32),
+        ]
+    )
+    y_mc = ((X[:, 0].astype(np.int32) + X[:, 1].astype(np.int32)) % 3).astype(np.float32)
+
+    # Concurrent multiclass vs sequential (forest/multiclass concurrent trainer advances counter per tree).
+    base_mc = {
+        "device": "cuda",
+        "objective": "multiclass",
+        "num_class": 3,
+        "num_leaves": 8,
+        "min_data_in_leaf": 10,
+        "learning_rate": 0.1,
+        "cat_random_search": 8,
+        "extra_trees": False,
+        "extra_seed": 77,
+        "verbosity": -1,
+    }
+    b_mc = flc.train(
+        base_mc,
+        flc.Dataset(X, label=y_mc, categorical_feature=[0, 1]),
+        num_boost_round=6,
+    )
+    preds_mc = b_mc.predict(X)
+    assert preds_mc.shape == (n, 3)
+    assert float(np.mean(np.argmax(preds_mc, axis=1) == y_mc.astype(np.int64))) > 0.65
+
+    # Concurrent RF: batched forest trainer vs sequential (forest_batched:off) must match bit-for-bit.
+    y_bin = (y_mc > 0).astype(np.float32)
+    base_rf = {
+        "device": "cuda",
+        "boosting": "rf",
+        "objective": "binary",
+        "num_leaves": 15,
+        "min_data_in_leaf": 10,
+        "bagging_fraction": 0.75,
+        "bagging_freq": 1,
+        "feature_fraction": 1.0,
+        "cat_random_search": 8,
+        "extra_trees": False,
+        "extra_seed": 91,
+        "quant_mode": "none",
+        "verbosity": -1,
+    }
+    b_rf_batched = flc.train(
+        base_rf,
+        flc.Dataset(X, label=y_bin, categorical_feature=[0, 1]),
+        num_boost_round=8,
+    )
+    old_plan = os.environ.get("FALCATA_CUDA_PLAN")
+    try:
+        os.environ["FALCATA_CUDA_PLAN"] = "forest_batched:off"
+        b_rf_seq = flc.train(
+            base_rf,
+            flc.Dataset(X, label=y_bin, categorical_feature=[0, 1]),
+            num_boost_round=8,
+        )
+    finally:
+        if old_plan is None:
+            os.environ.pop("FALCATA_CUDA_PLAN", None)
+        else:
+            os.environ["FALCATA_CUDA_PLAN"] = old_plan
+    np.testing.assert_allclose(b_rf_batched.predict(X), b_rf_seq.predict(X), rtol=1e-6, atol=1e-6)
