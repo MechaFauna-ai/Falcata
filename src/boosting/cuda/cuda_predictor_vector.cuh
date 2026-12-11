@@ -627,6 +627,7 @@ __global__ void PredictVectorTileEarlyStopKernel(const DeviceForestView<TThr> fo
             for (int k = lane; k < num_output; k += 32) {
               UpdateTop2(row_out[k], &top1, &top2);
             }
+            __syncwarp();
             if (lane == 0) {
               p0 = row_out[0];
               p1 = row_out[1];
