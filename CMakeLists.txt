@@ -851,6 +851,7 @@ set(
       src/treelearner/cuda/cuda_best_split_finder_level_reg.cu
       src/treelearner/cuda/cuda_best_split_finder_level_nonquant.cu
       src/treelearner/cuda/cuda_data_partition.cu
+      src/treelearner/cuda/cuda_honest_tree.cu
       src/treelearner/cuda/cuda_gradient_discretizer.cu
       src/treelearner/cuda/cuda_histogram_constructor.cu
       src/treelearner/cuda/cuda_histogram_constructor_pair_joint.cu

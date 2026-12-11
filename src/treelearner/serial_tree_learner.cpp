@@ -26,6 +26,42 @@
 
 namespace Falcata {
 
+namespace {
+
+inline uint64_t HonestMix64CPU(uint64_t x) {
+  x += 0x9e3779b97f4a7c15ULL;
+  x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+  x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+  return x ^ (x >> 31);
+}
+
+inline double HonestLeafOutputCPU(
+    double sum_g, double sum_h, data_size_t cnt, double parent_out,
+    double l1, double l2, double max_delta, double ps) {
+  if (cnt <= 0) return parent_out;
+  if (!(sum_h + l2 > kEpsilon)) {
+    return (ps > kEpsilon) ? SplitGainMath::ApplyPathSmoothing(0.0, ps, cnt, parent_out) : 0.0;
+  }
+  const bool use_max = (max_delta > 0.0);
+  const bool use_smooth = (ps > kEpsilon);
+  if (use_max) {
+    if (use_smooth) {
+      return SplitGainMath::CalculateLeafOutput<true, true, true>(
+          sum_g, sum_h, l1, l2, max_delta, ps, cnt, parent_out);
+    }
+    return SplitGainMath::CalculateLeafOutput<true, true, false>(
+        sum_g, sum_h, l1, l2, max_delta, ps, cnt, parent_out);
+  }
+  if (use_smooth) {
+    return SplitGainMath::CalculateLeafOutput<true, false, true>(
+        sum_g, sum_h, l1, l2, max_delta, ps, cnt, parent_out);
+  }
+  return SplitGainMath::CalculateLeafOutput<true, false, false>(
+      sum_g, sum_h, l1, l2, max_delta, ps, cnt, parent_out);
+}
+
+}  // namespace
+
 SerialTreeLearner::SerialTreeLearner(const Config* config)
     : config_(config), col_sampler_(config) {
   gradient_discretizer_ = nullptr;
@@ -215,6 +251,12 @@ void SerialTreeLearner::ResetConfig(const Config* config) {
     cegb_.reset();
   }
   constraints_.reset(LeafConstraintsBase::Create(config_, config_->num_leaves, train_data_->num_features()));
+  if (!config_->honest && honest_est_active_) {
+    honest_est_active_ = false;
+    if (data_partition_ != nullptr) {
+      data_partition_->SetUsedDataIndices(honest_orig_used_indices_, honest_orig_num_used_);
+    }
+  }
 }
 
 Tree* SerialTreeLearner::Train(const score_t* gradients, const score_t *hessians, bool /*is_first_tree*/) {
@@ -229,6 +271,44 @@ Tree* SerialTreeLearner::Train(const score_t* gradients, const score_t *hessians
         share_state_->num_threads, num_threads);
   }
   share_state_->num_threads = num_threads;
+
+  honest_est_active_ = false;
+  bool honest_for_this_tree = false;
+  if (config_->honest) {
+    const data_size_t active_cnt = (honest_orig_used_indices_ != nullptr) ? honest_orig_num_used_ : num_data_;
+    const uint64_t sep_id = config_->honest_fixed_separation ? 0ULL : honest_tree_counter_;
+    ++honest_tree_counter_;
+    if (active_cnt >= 2) {
+      const uint64_t key_base = HonestMix64CPU(
+          (static_cast<uint64_t>(static_cast<uint32_t>(config_->honest_seed)) << 32) ^
+          (sep_id * 0x517cc1b727220a95ULL) ^ 0x243f6a8885a308d3ULL);
+      const long double scaled =
+          static_cast<long double>(config_->honest_ratio_leaf_examples) * 18446744073709551616.0L;
+      const uint64_t est_thresh = (scaled >= 18446744073709551615.0L)
+                                      ? UINT64_MAX
+                                      : static_cast<uint64_t>(scaled);
+      honest_struct_indices_.clear();
+      honest_est_indices_.clear();
+      honest_struct_indices_.reserve(static_cast<size_t>(active_cnt));
+      honest_est_indices_.reserve(static_cast<size_t>(active_cnt));
+      for (data_size_t i = 0; i < active_cnt; ++i) {
+        const data_size_t row = (honest_orig_used_indices_ != nullptr) ? honest_orig_used_indices_[i] : i;
+        const uint64_t h = HonestMix64CPU(key_base ^ (static_cast<uint64_t>(row) * 0x9e3779b97f4a7c15ULL));
+        if (h < est_thresh) {
+          honest_est_indices_.push_back(row);
+        } else {
+          honest_struct_indices_.push_back(row);
+        }
+      }
+      if (!honest_struct_indices_.empty() && !honest_est_indices_.empty()) {
+        data_partition_->SetUsedDataIndices(
+            honest_struct_indices_.data(), static_cast<data_size_t>(honest_struct_indices_.size()));
+        honest_for_this_tree = true;
+      } else {
+        data_partition_->SetUsedDataIndices(honest_orig_used_indices_, honest_orig_num_used_);
+      }
+    }
+  }
 
   // some initial works before training
   BeforeTrain();
@@ -304,6 +384,100 @@ Tree* SerialTreeLearner::Train(const score_t* gradients, const score_t *hessians
         cur_depth = std::max(cur_depth, tree->leaf_depth(i));
       }
     }
+  }
+
+  if (honest_for_this_tree) {
+    const data_size_t n_est = static_cast<data_size_t>(honest_est_indices_.size());
+    honest_est_leaf_ids_.resize(static_cast<size_t>(n_est));
+    tree->GetLeafIndices(train_data_, honest_est_indices_.data(), n_est, honest_est_leaf_ids_.data());
+    const int n_leaves = tree->num_leaves();
+    std::vector<double> lg(static_cast<size_t>(n_leaves), 0.0);
+    std::vector<double> lh(static_cast<size_t>(n_leaves), 0.0);
+    std::vector<data_size_t> lc(static_cast<size_t>(n_leaves), 0);
+    for (data_size_t i = 0; i < n_est; ++i) {
+      const data_size_t row = honest_est_indices_[static_cast<size_t>(i)];
+      const int leaf = honest_est_leaf_ids_[static_cast<size_t>(i)];
+      lg[static_cast<size_t>(leaf)] += static_cast<double>(gradients[row]);
+      lh[static_cast<size_t>(leaf)] += (hessians != nullptr) ? static_cast<double>(hessians[row]) : 1.0;
+      ++lc[static_cast<size_t>(leaf)];
+    }
+    if (Network::num_machines() > 1) {
+      lg = Network::GlobalSum(&lg);
+      lh = Network::GlobalSum(&lh);
+      lc = Network::GlobalSum(&lc);
+    }
+    const double l1 = config_->lambda_l1;
+    const double l2 = config_->lambda_l2;
+    const double max_delta = config_->max_delta_step;
+    const double ps = config_->path_smooth;
+    if (n_leaves == 1) {
+      if (lc[0] > 0) {
+        tree->SetLeafOutput(0, HonestLeafOutputCPU(lg[0], lh[0], lc[0], 0.0, l1, l2, max_delta, 0.0));
+      }
+    } else {
+      const int n_nodes = n_leaves - 1;
+      std::vector<int> topo;
+      topo.reserve(static_cast<size_t>(n_nodes));
+      topo.push_back(0);
+      for (size_t idx = 0; idx < topo.size(); ++idx) {
+        const int u = topo[idx];
+        const int left_c = tree->left_child(u);
+        const int right_c = tree->right_child(u);
+        if (left_c >= 0) topo.push_back(left_c);
+        if (right_c >= 0) topo.push_back(right_c);
+      }
+      std::vector<double> node_g(static_cast<size_t>(n_nodes), 0.0);
+      std::vector<double> node_h(static_cast<size_t>(n_nodes), 0.0);
+      std::vector<data_size_t> node_c(static_cast<size_t>(n_nodes), 0);
+      for (int idx = static_cast<int>(topo.size()) - 1; idx >= 0; --idx) {
+        const int u = topo[static_cast<size_t>(idx)];
+        const int left_c = tree->left_child(u);
+        const int right_c = tree->right_child(u);
+        const double l_g = (left_c < 0) ? lg[static_cast<size_t>(~left_c)] : node_g[static_cast<size_t>(left_c)];
+        const double l_h = (left_c < 0) ? lh[static_cast<size_t>(~left_c)] : node_h[static_cast<size_t>(left_c)];
+        const data_size_t l_n = (left_c < 0) ? lc[static_cast<size_t>(~left_c)] : node_c[static_cast<size_t>(left_c)];
+        const double r_g = (right_c < 0) ? lg[static_cast<size_t>(~right_c)] : node_g[static_cast<size_t>(right_c)];
+        const double r_h = (right_c < 0) ? lh[static_cast<size_t>(~right_c)] : node_h[static_cast<size_t>(right_c)];
+        const data_size_t r_n = (right_c < 0) ? lc[static_cast<size_t>(~right_c)] : node_c[static_cast<size_t>(right_c)];
+        node_g[static_cast<size_t>(u)] = l_g + r_g;
+        node_h[static_cast<size_t>(u)] = l_h + r_h;
+        node_c[static_cast<size_t>(u)] = l_n + r_n;
+      }
+      std::vector<double> node_out(static_cast<size_t>(n_nodes), 0.0);
+      for (size_t idx = 0; idx < topo.size(); ++idx) {
+        const int u = topo[idx];
+        const double parent_out = (u == 0) ? 0.0 : node_out[static_cast<size_t>(u)];
+        const double cur_out = (node_c[static_cast<size_t>(u)] > 0)
+            ? HonestLeafOutputCPU(node_g[static_cast<size_t>(u)], node_h[static_cast<size_t>(u)],
+                                  node_c[static_cast<size_t>(u)], parent_out, l1, l2, max_delta,
+                                  (u == 0) ? 0.0 : ps)
+            : parent_out;
+        node_out[static_cast<size_t>(u)] = cur_out;
+        const int left_c = tree->left_child(u);
+        const int right_c = tree->right_child(u);
+        if (left_c >= 0) {
+          node_out[static_cast<size_t>(left_c)] = cur_out;
+        } else {
+          const int leaf = ~left_c;
+          const double out = (lc[static_cast<size_t>(leaf)] > 0)
+              ? HonestLeafOutputCPU(lg[static_cast<size_t>(leaf)], lh[static_cast<size_t>(leaf)],
+                                    lc[static_cast<size_t>(leaf)], cur_out, l1, l2, max_delta, ps)
+              : cur_out;
+          tree->SetLeafOutput(leaf, out);
+        }
+        if (right_c >= 0) {
+          node_out[static_cast<size_t>(right_c)] = cur_out;
+        } else {
+          const int leaf = ~right_c;
+          const double out = (lc[static_cast<size_t>(leaf)] > 0)
+              ? HonestLeafOutputCPU(lg[static_cast<size_t>(leaf)], lh[static_cast<size_t>(leaf)],
+                                    lc[static_cast<size_t>(leaf)], cur_out, l1, l2, max_delta, ps)
+              : cur_out;
+          tree->SetLeafOutput(leaf, out);
+        }
+      }
+    }
+    honest_est_active_ = true;
   }
 
   Log::Debug("Trained a tree with leaves = %d and depth = %d", tree->num_leaves(), cur_depth);
@@ -1003,6 +1177,38 @@ void SerialTreeLearner::RenewTreeOutput(Tree* tree, const ObjectiveFunction* obj
     if (total_num_data != num_data_) {
       CHECK_EQ(bag_cnt, num_data_);
       bag_mapper = bag_indices;
+    }
+    if (honest_est_active_ && !honest_est_indices_.empty()) {
+      const int n_leaves = tree->num_leaves();
+      std::vector<std::vector<data_size_t>> est_by_leaf(static_cast<size_t>(n_leaves));
+      for (size_t k = 0; k < honest_est_indices_.size(); ++k) {
+        est_by_leaf[static_cast<size_t>(honest_est_leaf_ids_[k])].push_back(honest_est_indices_[k]);
+      }
+      const int num_machines = Network::num_machines();
+      std::vector<int> n_nozeroworker_perleaf(static_cast<size_t>(n_leaves), 0);
+      std::vector<double> renewed_outputs(static_cast<size_t>(n_leaves), 0.0);
+      #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static)
+      for (int i = 0; i < n_leaves; ++i) {
+        const auto& rows = est_by_leaf[static_cast<size_t>(i)];
+        if (!rows.empty()) {
+          const double output = static_cast<double>(tree->LeafOutput(i));
+          const double new_output = obj->RenewTreeOutput(
+              output, residual_getter, rows.data(), bag_mapper, static_cast<data_size_t>(rows.size()));
+          renewed_outputs[static_cast<size_t>(i)] = new_output;
+          n_nozeroworker_perleaf[static_cast<size_t>(i)] = 1;
+        }
+      }
+      if (num_machines > 1) {
+        renewed_outputs = Network::GlobalSum(&renewed_outputs);
+        n_nozeroworker_perleaf = Network::GlobalSum(&n_nozeroworker_perleaf);
+      }
+      for (int i = 0; i < n_leaves; ++i) {
+        if (n_nozeroworker_perleaf[static_cast<size_t>(i)] > 0) {
+          tree->SetLeafOutput(
+              i, renewed_outputs[static_cast<size_t>(i)] / n_nozeroworker_perleaf[static_cast<size_t>(i)]);
+        }
+      }
+      return;
     }
     std::vector<int> n_nozeroworker_perleaf(tree->num_leaves(), 1);
     int num_machines = Network::num_machines();

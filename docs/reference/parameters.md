@@ -409,6 +409,31 @@ default = `0.0`, type = double, aliases: `min_split_loss`, constraints: `post_pr
 - `0.0` disables post-pruning with zero overhead
 - with `monotone_constraints`, only `monotone_constraints_method = basic` is supported
 
+#### honest
+
+default = `false`, type = bool
+
+- if `true`, uses honest trees (Athey & Imbens 2016; TF-DF): partitions active training rows into a disjoint structure split (to choose tree splits) and estimation split (to re-estimate unbiased regularized leaf values)
+- reduces leaf-value overfitting, improves probability calibration (Brier/ECE), and lowers prediction correlation with standard greedy trees in ensembles
+
+#### honest_ratio_leaf_examples
+
+default = `0.5`, type = double, constraints: `0.0 < honest_ratio_leaf_examples < 1.0`
+
+- fraction of active training rows reserved for unbiased leaf-value estimation when `honest = true`; the remaining `1 - honest_ratio_leaf_examples` rows determine split structure
+
+#### honest_fixed_separation
+
+default = `false`, type = bool
+
+- if `true`, reuses the same deterministic structure/estimation row partition across every tree when `honest = true`; if `false`, draws a fresh deterministic separation per tree
+
+#### honest_seed
+
+default = `23`, type = int
+
+- random seed for honest tree structure/estimation row separation
+
 #### drop_rate
 
 default = `0.1`, type = double, aliases: `rate_drop`, constraints: `0.0 <= drop_rate <= 1.0`

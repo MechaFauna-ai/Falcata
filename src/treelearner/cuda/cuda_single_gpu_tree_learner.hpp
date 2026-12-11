@@ -23,6 +23,7 @@
 #include "cuda_data_partition.hpp"
 #include "cuda_best_split_finder.hpp"
 #include "cuda_device_levels.hpp"
+#include "cuda_honest_tree.hpp"
 #include "cuda_linear_gram_ozaki2.hpp"
 
 #include "cuda_gradient_discretizer.hpp"
@@ -248,6 +249,7 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
     std::vector<HybridPendingPair> sel_pairs;
     std::vector<HybridAppliedSplit> sel_applied;
     HybridPendingPair sel_root_pair{};
+    bool honest_for_this_tree = false;
   };
 
   /*! \brief Launch one tree asynchronously on this learner's multiclass_exec_stream_.
@@ -283,6 +285,7 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
     uint64_t bynode = 0;
     int discretizer = 0;
     uint32_t extra_trees = 0;
+    uint64_t honest = 0;
   };
   TreeCounters tree_counters() const;
   void SetTreeCounters(const TreeCounters& counters);
@@ -1468,6 +1471,15 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
   bool seq_eval_score_diag_logged_ = false;
   mutable bool seq_eval_deferred_leaf_map_ = false;
   mutable int seq_eval_deferred_num_leaves_ = 0;
+
+  // Honest trees state on GPU
+  bool PrepareHonestSplitCUDA(cudaStream_t stream);
+  void ApplyHonestReestimateCUDA(CUDATree* tree, cudaStream_t stream);
+  std::unique_ptr<CUDAHonestTreeHelper> cuda_honest_helper_;
+  const data_size_t* cuda_honest_orig_used_indices_ = nullptr;
+  data_size_t cuda_honest_orig_num_used_ = 0;
+  uint64_t cuda_honest_tree_counter_ = 0;
+  bool cuda_honest_est_active_ = false;
 };
 
 }  // namespace Falcata

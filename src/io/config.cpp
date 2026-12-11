@@ -864,6 +864,28 @@ void Config::CheckParamConflict(const std::unordered_map<std::string, std::strin
     Log::Fatal("post_prune_gamma > 0 only supports the \"basic\" monotone_constraints_method. Got \"%s\".",
                monotone_constraints_method.c_str());
   }
+  if (honest) {
+    if (linear_tree) {
+      Log::Fatal("honest=true is not yet supported with linear_tree=true.");
+    }
+    if (tree_mode == std::string("vector_leaf")) {
+      Log::Fatal("honest=true is not yet supported with tree_mode=vector_leaf.");
+    }
+    bool has_monotone = false;
+    for (int8_t mc : monotone_constraints) {
+      if (mc != 0) {
+        has_monotone = true;
+        break;
+      }
+    }
+    if (has_monotone) {
+      Log::Fatal("honest=true is not supported with monotone_constraints.");
+    }
+    if (honest_ratio_leaf_examples <= 0.0 || honest_ratio_leaf_examples >= 1.0) {
+      Log::Fatal("honest_ratio_leaf_examples must be strictly between 0 and 1, got %g.",
+                 honest_ratio_leaf_examples);
+    }
+  }
   if (max_depth > 0 && monotone_penalty >= max_depth) {
     Log::Warning("Monotone penalty greater than tree depth. Monotone features won't be used.");
   }

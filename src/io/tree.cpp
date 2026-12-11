@@ -1232,6 +1232,49 @@ void Tree::AddPredictionToScore(const Dataset* data,
 #undef PredictionFunVec
 #undef PredictionFunLinear
 
+void Tree::GetLeafIndices(const Dataset* data,
+                          const data_size_t* used_data_indices,
+                          data_size_t num_data, int* out_leaf_indices) const {
+  if (num_data <= 0) {
+    return;
+  }
+  if (num_leaves_ <= 1) {
+    std::fill(out_leaf_indices, out_leaf_indices + num_data, 0);
+    return;
+  }
+  CHECK_NOTNULL(data);
+  CHECK_NOTNULL(used_data_indices);
+  CHECK_NOTNULL(out_leaf_indices);
+  const int num_nodes = num_leaves_ - 1;
+  std::vector<uint32_t> default_bins(static_cast<size_t>(num_nodes));
+  std::vector<uint32_t> max_bins(static_cast<size_t>(num_nodes));
+  for (int i = 0; i < num_nodes; ++i) {
+    const int fidx = split_feature_inner_[i];
+    const BinMapper* bm = data->FeatureBinMapper(fidx);
+    default_bins[static_cast<size_t>(i)] = bm->GetDefaultBin();
+    max_bins[static_cast<size_t>(i)] = bm->num_bin() - 1;
+  }
+  Threading::For<data_size_t>(0, num_data, 512,
+      [this, data, used_data_indices, out_leaf_indices, num_nodes, &default_bins, &max_bins]
+      (int, data_size_t start, data_size_t end) {
+    std::vector<std::unique_ptr<BinIterator>> iter(static_cast<size_t>(num_nodes));
+    for (int i = 0; i < num_nodes; ++i) {
+      iter[static_cast<size_t>(i)].reset(data->FeatureIterator(split_feature_inner_[i]));
+      iter[static_cast<size_t>(i)]->Reset(used_data_indices[start]);
+    }
+    for (data_size_t i = start; i < end; ++i) {
+      const data_size_t row = used_data_indices[i];
+      int node = 0;
+      while (node >= 0) {
+        const uint32_t fval = iter[static_cast<size_t>(node)]->Get(row);
+        node = DecisionInner(fval, node, default_bins[static_cast<size_t>(node)],
+                             max_bins[static_cast<size_t>(node)]);
+      }
+      out_leaf_indices[i] = ~node;
+    }
+  });
+}
+
 double Tree::GetUpperBoundValue() const {
   double upper_bound = leaf_value_[0];
   for (int i = 1; i < num_leaves_; ++i) {

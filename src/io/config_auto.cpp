@@ -233,6 +233,10 @@ const std::unordered_set<std::string>& Config::parameter_set() {
   "linear_lambda",
   "min_gain_to_split",
   "post_prune_gamma",
+  "honest",
+  "honest_ratio_leaf_examples",
+  "honest_fixed_separation",
+  "honest_seed",
   "drop_rate",
   "max_drop",
   "skip_drop",
@@ -438,6 +442,16 @@ void Config::GetMembersFromString(const std::unordered_map<std::string, std::str
 
   GetDouble(params, "post_prune_gamma", &post_prune_gamma);
   CHECK_GE(post_prune_gamma, 0.0);
+
+  GetBool(params, "honest", &honest);
+
+  GetDouble(params, "honest_ratio_leaf_examples", &honest_ratio_leaf_examples);
+  CHECK_GT(honest_ratio_leaf_examples, 0.0);
+  CHECK_LT(honest_ratio_leaf_examples, 1.0);
+
+  GetBool(params, "honest_fixed_separation", &honest_fixed_separation);
+
+  GetInt(params, "honest_seed", &honest_seed);
 
   GetDouble(params, "drop_rate", &drop_rate);
   CHECK_GE(drop_rate, 0.0);
@@ -750,6 +764,10 @@ std::string Config::SaveMembersToString() const {
   str_buf << "[linear_lambda: " << linear_lambda << "]\n";
   str_buf << "[min_gain_to_split: " << min_gain_to_split << "]\n";
   str_buf << "[post_prune_gamma: " << post_prune_gamma << "]\n";
+  str_buf << "[honest: " << honest << "]\n";
+  str_buf << "[honest_ratio_leaf_examples: " << honest_ratio_leaf_examples << "]\n";
+  str_buf << "[honest_fixed_separation: " << honest_fixed_separation << "]\n";
+  str_buf << "[honest_seed: " << honest_seed << "]\n";
   str_buf << "[drop_rate: " << drop_rate << "]\n";
   str_buf << "[max_drop: " << max_drop << "]\n";
   str_buf << "[skip_drop: " << skip_drop << "]\n";
@@ -886,6 +904,10 @@ const std::unordered_map<std::string, std::vector<std::string>>& Config::paramet
     {"linear_lambda", {}},
     {"min_gain_to_split", {"min_split_gain"}},
     {"post_prune_gamma", {"min_split_loss"}},
+    {"honest", {}},
+    {"honest_ratio_leaf_examples", {}},
+    {"honest_fixed_separation", {}},
+    {"honest_seed", {}},
     {"drop_rate", {"rate_drop"}},
     {"max_drop", {}},
     {"skip_drop", {}},
@@ -1041,6 +1063,10 @@ const std::unordered_map<std::string, std::string>& Config::ParameterTypes() {
     {"linear_lambda", "double"},
     {"min_gain_to_split", "double"},
     {"post_prune_gamma", "double"},
+    {"honest", "bool"},
+    {"honest_ratio_leaf_examples", "double"},
+    {"honest_fixed_separation", "bool"},
+    {"honest_seed", "int"},
     {"drop_rate", "double"},
     {"max_drop", "int"},
     {"skip_drop", "double"},
