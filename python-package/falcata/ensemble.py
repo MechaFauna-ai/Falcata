@@ -500,6 +500,46 @@ class Ensemble:
         self._sigmoid: float = float(_get_param_by_aliases(self.params, "sigmoid", 1.0))
         self._member_sigmoids: List[float] = []
 
+    @classmethod
+    def from_template(
+        cls,
+        name: str = "diverse_ensemble@v1",
+        *,
+        task: str = "binary",
+        k: Optional[int] = None,
+        device: str = "cuda",
+        base_seed: int = 42,
+        subsample: Optional[float] = None,
+        num_boost_round: Optional[int] = None,
+        params: Optional[Dict[str, Any]] = None,
+        overrides: Optional[Dict[str, Sequence[Any]]] = None,
+        feature_sampling: str = "per_member",
+        pack: str = "bucketed",
+    ) -> "Ensemble":
+        """Construct an :class:`Ensemble` from a versioned heterogeneous ensemble recipe."""
+        from .templates import get_ensemble_recipe  # noqa: PLC0415
+
+        recipe = get_ensemble_recipe(
+            name=name,
+            task=task,
+            k=k,
+            device=device,
+            base_seed=base_seed,
+            subsample=subsample,
+            num_boost_round=num_boost_round,
+            params=params,
+            overrides=overrides,
+            pack=pack,
+        )
+        return cls(
+            params=recipe.params,
+            members=recipe.members,
+            overrides=recipe.overrides,
+            feature_sampling=feature_sampling,
+            pack=recipe.pack,
+            num_boost_round=recipe.num_boost_round,
+        )
+
     def _resolve_overrides(self) -> Tuple[List[Dict[str, Any]], Dict[str, str]]:
         k = self.members_spec.k
         rng = np.random.default_rng(self.members_spec.base_seed)
