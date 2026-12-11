@@ -40,20 +40,6 @@ bool IsBinaryObjective(const std::string& obj) {
   return obj == "binary" || obj == "binary_logloss";
 }
 
-struct RetainedBufGuard {
-  std::vector<double*> ptrs;
-  explicit RetainedBufGuard(size_t n) : ptrs(n, nullptr) {}
-  ~RetainedBufGuard() {
-    for (double* p : ptrs) {
-      if (p != nullptr) {
-        DeallocateCUDAMemory<double>(&p, __FILE__, __LINE__);
-      }
-    }
-  }
-  RetainedBufGuard(const RetainedBufGuard&) = delete;
-  RetainedBufGuard& operator=(const RetainedBufGuard&) = delete;
-};
-
 struct CUDAEventGuard {
   cudaEvent_t ev = nullptr;
   ~CUDAEventGuard() {
@@ -293,17 +279,20 @@ CUDAEnsembleTrainer::CUDAEnsembleTrainer(const Dataset* train_data, const std::s
 CUDAEnsembleTrainer::~CUDAEnsembleTrainer() {
   SetCUDADevice(gpu_device_id_, __FILE__, __LINE__);
   cudaDeviceSynchronize();
+  for (auto& staging : slot_score_staging_) {
+    staging.Release();
+  }
   for (CUDASingleGPUTreeLearner* slot : slots_) {
     if (slot != nullptr) {
       slot->DisableMulticlassStream();
     }
   }
-  for (cudaEvent_t ev : slot_tree_done_events_) {
+  for (cudaEvent_t ev : slot_bag_done_events_) {
     if (ev != nullptr) {
       cudaEventDestroy(ev);
     }
   }
-  for (cudaEvent_t ev : slot_oob_done_events_) {
+  for (cudaEvent_t ev : slot_metric_done_events_) {
     if (ev != nullptr) {
       cudaEventDestroy(ev);
     }
@@ -549,7 +538,7 @@ int CUDAEnsembleTrainer::EnsureSlots(const int wanted) {
   SetCUDADevice(gpu_device_id_, __FILE__, __LINE__);
 
   // Always create slot 0 first (owns shared CUDARowData, uses private CUDAColumnData view so
-  // train_data_->cuda_column_data() stays 100% immutable for stream-0 OOB/OOF scoring).
+  // train_data_->cuda_column_data() stays 100% immutable for concurrent per-stream OOB/OOF scoring).
   if (slots_.empty()) {
     std::unique_ptr<TreeLearner> created(
         TreeLearner::CreateTreeLearner(members_[0]->config.tree_learner, members_[0]->config.device_type,
@@ -576,12 +565,13 @@ int CUDAEnsembleTrainer::EnsureSlots(const int wanted) {
     }
     slot_bag_scratch_.emplace_back();
     slot_bag_block_buf_.emplace_back();
+    slot_score_staging_.emplace_back();
 
-    cudaEvent_t ev_t = nullptr, ev_o = nullptr;
-    CUDASUCCESS_OR_FATAL(cudaEventCreateWithFlags(&ev_t, cudaEventDisableTiming));
-    CUDASUCCESS_OR_FATAL(cudaEventCreateWithFlags(&ev_o, cudaEventDisableTiming));
-    slot_tree_done_events_.push_back(ev_t);
-    slot_oob_done_events_.push_back(ev_o);
+    cudaEvent_t ev_bag = nullptr, ev_metric = nullptr;
+    CUDASUCCESS_OR_FATAL(cudaEventCreateWithFlags(&ev_bag, cudaEventDisableTiming));
+    CUDASUCCESS_OR_FATAL(cudaEventCreateWithFlags(&ev_metric, cudaEventDisableTiming));
+    slot_bag_done_events_.push_back(ev_bag);
+    slot_metric_done_events_.push_back(ev_metric);
   }
 
   const size_t est_slot_bytes = slots_[0]->EstimateMulticlassSlotBytes();
@@ -624,10 +614,10 @@ int CUDAEnsembleTrainer::EnsureSlots(const int wanted) {
                                                 static_cast<size_t>(num_data_), __FILE__, __LINE__);
       }
 
-      CUDAEventGuard ev_t;
-      CUDAEventGuard ev_o;
-      CUDASUCCESS_OR_FATAL(cudaEventCreateWithFlags(&ev_t.ev, cudaEventDisableTiming));
-      CUDASUCCESS_OR_FATAL(cudaEventCreateWithFlags(&ev_o.ev, cudaEventDisableTiming));
+      CUDAEventGuard ev_bag;
+      CUDAEventGuard ev_metric;
+      CUDASUCCESS_OR_FATAL(cudaEventCreateWithFlags(&ev_bag.ev, cudaEventDisableTiming));
+      CUDASUCCESS_OR_FATAL(cudaEventCreateWithFlags(&ev_metric.ev, cudaEventDisableTiming));
 
       size_t free_after = 0;
       CUDASUCCESS_OR_FATAL(cudaMemGetInfo(&free_after, &total));
@@ -645,8 +635,9 @@ int CUDAEnsembleTrainer::EnsureSlots(const int wanted) {
       slot_hess_.back().Swap(&hess);
       slot_bag_scratch_.emplace_back();
       slot_bag_block_buf_.emplace_back();
-      slot_tree_done_events_.push_back(ev_t.release());
-      slot_oob_done_events_.push_back(ev_o.release());
+      slot_score_staging_.emplace_back();
+      slot_bag_done_events_.push_back(ev_bag.release());
+      slot_metric_done_events_.push_back(ev_metric.release());
     } catch (const std::exception& ex) {
       const cudaError_t last_err = cudaGetLastError();
       if (last_err == cudaErrorMemoryAllocation || IsLikelyCUDAMemoryExhaustion(ex)) {
@@ -659,16 +650,15 @@ int CUDAEnsembleTrainer::EnsureSlots(const int wanted) {
   return static_cast<int>(slots_.size());
 }
 
-void CUDAEnsembleTrainer::SampleDynamicBagOnStream(MemberState* m, const int iter, const int slot_idx,
-                                                   cudaStream_t stream) {
-  m->dyn_bag_cnt = CUDACompactRowMultWithBagging(
+void CUDAEnsembleTrainer::StartDynamicBagOnStreamAsync(MemberState* m, const int iter, const int slot_idx,
+                                                       cudaStream_t stream) {
+  CUDACompactRowMultWithBaggingAsync(
       m->d_row_mult.RawDataReadOnly(), num_data_, m->config.bagging_fraction, iter,
       m->config.bagging_seed, m->d_eff_row_mult.RawData(),
       &slot_bag_scratch_[slot_idx], &slot_bag_block_buf_[slot_idx],
       m->dyn_bag_indices.RawData(),
       pinned_bag_meta_ + 2 * slot_idx, mapped_bag_meta_dev_ + 2 * slot_idx,
-      &m->dyn_first_active_row, stream);
-  m->has_dyn_bag = true;
+      stream);
 }
 
 EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
@@ -752,15 +742,26 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
   CUDASUCCESS_OR_FATAL(cudaMemGetInfo(&free_now, &total_vram));
   size_t min_free_vram = free_now;
 
+  // Defer per-iteration valid-loss D2H & host sync when early stopping is disabled:
+  // each slot appends its per-iter valid-loss sum into a device history grid on its own
+  // exec_stream and we perform ONE bulk D2H readback at the end of training.
+  const bool defer_valid_loss_d2h =
+      has_fold_masks_ && (early_stopping_rounds == 0 || es_mode == EnsembleEarlyStoppingMode::kNone);
+  if (defer_valid_loss_d2h) {
+    const size_t hist_elems = static_cast<size_t>(max_global_iters) * static_cast<size_t>(K);
+    cuda_valid_loss_history_.Resize(hist_elems);
+    SetCUDAMemory<double>(cuda_valid_loss_history_.RawData(), 0, hist_elems, __FILE__, __LINE__);
+  }
+
   // Mean-across-folds early stopping state.
   double global_best_metric = 1e300;
   int global_best_iter = 0;
   int global_no_improve = 0;
 
-  const auto snapshot_member_oof = [&](MemberState& m) {
+  const auto snapshot_member_oof = [&](MemberState& m, cudaStream_t stream) {
     if (track_best_oof && m.spec.row_policy == RowMultPolicy::kFoldMask && m.valid_cnt > 0) {
       EnsembleLaunchGatherDouble(m.cuda_scores.RawDataReadOnly(), m.valid_indices.RawDataReadOnly(),
-                                 m.valid_cnt, m.best_oof_scores.RawData(), nullptr);
+                                 m.valid_cnt, m.best_oof_scores.RawData(), stream);
       m.best_oof_snapshotted = true;
     }
   };
@@ -772,21 +773,28 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
                                   const int it,
                                   const bool has_shared_sample,
                                   const std::vector<int>& shared_sample,
-                                  const std::vector<std::vector<int>>& per_member_samples) {
+                                  const std::vector<std::vector<int>>& per_member_samples,
+                                  std::vector<bool>* slot_has_metric_event) {
     const int wave_len = static_cast<int>(active_members.size());
-    RetainedBufGuard retained_bufs(static_cast<size_t>(wave_len));
-    std::vector<size_t> retained_sizes(static_cast<size_t>(wave_len), 0);
     std::vector<bool> skip_train(static_cast<size_t>(wave_len), false);
+    std::vector<bool> need_dyn_bag_vec(static_cast<size_t>(wave_len), false);
 
     for (int i = 0; i < wave_len; ++i) {
       const int k = active_members[i];
-      if (!members_[k]->need_train) {
+      const int w = slot_map[i];
+      MemberState& m = *members_[k];
+      if (!m.need_train) {
         skip_train[static_cast<size_t>(i)] = true;
         continue;
       }
-      retained_sizes[static_cast<size_t>(i)] = static_cast<size_t>(std::max(1, members_[k]->config.num_leaves));
-      AllocateCUDAMemory<double>(&retained_bufs.ptrs[static_cast<size_t>(i)],
-                                 retained_sizes[static_cast<size_t>(i)], __FILE__, __LINE__);
+      // Pre-ensure chunked leaf-value arena capacity & bagging scratch before launching streams
+      // so StartTrainAsync / FinalizeTrainAsync perform zero cudaMalloc calls during the wave.
+      slots_[w]->EnsureLeafArenaCapacity(static_cast<size_t>(std::max(1, m.config.num_leaves)));
+      const bool need_dyn_bag = (m.config.bagging_fraction < 1.0 - kEpsilon && m.config.bagging_freq > 0);
+      need_dyn_bag_vec[static_cast<size_t>(i)] = need_dyn_bag;
+      if (need_dyn_bag && (it % m.config.bagging_freq == 0 || !m.has_dyn_bag)) {
+        CUDAPresizeRowMultScratch(num_data_, &slot_bag_scratch_[w], &slot_bag_block_buf_[w]);
+      }
     }
 
     std::vector<CUDASingleGPUTreeLearner::AsyncTrainState> states(static_cast<size_t>(wave_len));
@@ -828,14 +836,17 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
       slot_config_owner_[s] = -1;
     }
 
-    // 1. Launch bagging + gradient computation + StartTrainAsync on each slot's stream.
+    // 1a. Switch slot configs (if needed) and enqueue dynamic bagging kernels concurrently across
+    // all wave slots BEFORE waiting on any slot's bagging metadata readback.
+    std::vector<bool> launched_dyn_bag(static_cast<size_t>(wave_len), false);
+    bool any_dyn_bag = false;
     for (int i = 0; i < wave_len; ++i) {
-      const int k = active_members[i];
-      const int w = slot_map[i];
-      MemberState& m = *members_[k];
       if (skip_train[static_cast<size_t>(i)]) {
         continue;
       }
+      const int k = active_members[i];
+      const int w = slot_map[i];
+      MemberState& m = *members_[k];
       CUDASingleGPUTreeLearner* const slot = slots_[w];
       cudaStream_t exec_stream = slot->multiclass_exec_stream();
 
@@ -849,15 +860,34 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
         slot_config_owner_[w] = k;
       }
 
-      // Bagging / unified row_mult setup on slot's stream.
-      const bool need_dyn_bag = (m.config.bagging_fraction < 1.0 - kEpsilon && m.config.bagging_freq > 0);
+      if (need_dyn_bag_vec[static_cast<size_t>(i)] && (it % m.config.bagging_freq == 0 || !m.has_dyn_bag)) {
+        StartDynamicBagOnStreamAsync(&m, it, w, exec_stream);
+        CUDASUCCESS_OR_FATAL(cudaEventRecord(slot_bag_done_events_[w], exec_stream));
+        launched_dyn_bag[static_cast<size_t>(i)] = true;
+        any_dyn_bag = true;
+      }
+    }
+
+    // 1b. Launch gradient computation + StartTrainAsync on each slot's stream as soon as its
+    // bagging metadata (if any) is ready.
+    const auto launch_train_one = [&](const int i) {
+      const int k = active_members[i];
+      const int w = slot_map[i];
+      MemberState& m = *members_[k];
+      CUDASingleGPUTreeLearner* const slot = slots_[w];
+      cudaStream_t exec_stream = slot->multiclass_exec_stream();
+      const bool need_dyn_bag = need_dyn_bag_vec[static_cast<size_t>(i)];
+
       if (need_dyn_bag) {
-        if (it % m.config.bagging_freq == 0 || !m.has_dyn_bag) {
-          SampleDynamicBagOnStream(&m, it, w, exec_stream);
+        if (launched_dyn_bag[static_cast<size_t>(i)]) {
+          CUDASUCCESS_OR_FATAL(cudaEventSynchronize(slot_bag_done_events_[w]));
+          m.dyn_bag_cnt = pinned_bag_meta_[2 * w];
+          m.dyn_first_active_row = (m.dyn_bag_cnt > 0) ? pinned_bag_meta_[2 * w + 1] : 0;
+          m.has_dyn_bag = true;
         }
         if (m.dyn_bag_cnt <= 0) {
           skip_train[static_cast<size_t>(i)] = true;
-          continue;
+          return;
         }
         slot->SetBaggingData(nullptr, m.dyn_bag_indices.RawDataReadOnly(), m.dyn_bag_cnt);
       } else if (m.has_member_row_mult && m.static_train_cnt < num_data_) {
@@ -905,17 +935,63 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
         slot->SetNextTreeSample(per_member_samples[i]);
       }
 
-      double* buf = retained_bufs.ptrs[static_cast<size_t>(i)];
-      retained_bufs.ptrs[static_cast<size_t>(i)] = nullptr;
       const bool is_first_tree = m.trees.empty();
       slot->StartTrainAsync(slot_grads_[w].RawDataReadOnly(), slot_hess_[w].RawDataReadOnly(),
-                            is_first_tree, buf, retained_sizes[static_cast<size_t>(i)],
+                            is_first_tree, /*retained_leaf_buf=*/nullptr, /*retained_leaf_size=*/0,
                             &states[static_cast<size_t>(i)]);
       active_step[static_cast<size_t>(i)] =
           (states[static_cast<size_t>(i)].phase != CUDASingleGPUTreeLearner::AsyncTrainState::Phase::kWholeDeviceTree &&
            states[static_cast<size_t>(i)].phase != CUDASingleGPUTreeLearner::AsyncTrainState::Phase::kDoneSync &&
            states[static_cast<size_t>(i)].phase !=
                CUDASingleGPUTreeLearner::AsyncTrainState::Phase::kSelectiveReadyFinalize);
+    };
+
+    if (!any_dyn_bag) {
+      for (int i = 0; i < wave_len; ++i) {
+        if (!skip_train[static_cast<size_t>(i)]) {
+          launch_train_one(i);
+        }
+      }
+    } else {
+      std::vector<bool> launched_train(static_cast<size_t>(wave_len), false);
+      int to_launch = 0;
+      for (int i = 0; i < wave_len; ++i) {
+        if (skip_train[static_cast<size_t>(i)]) {
+          launched_train[static_cast<size_t>(i)] = true;
+        } else if (!launched_dyn_bag[static_cast<size_t>(i)]) {
+          launch_train_one(i);
+          launched_train[static_cast<size_t>(i)] = true;
+        } else {
+          ++to_launch;
+        }
+      }
+      while (to_launch > 0) {
+        bool progressed = false;
+        for (int i = 0; i < wave_len; ++i) {
+          if (launched_train[static_cast<size_t>(i)]) {
+            continue;
+          }
+          const cudaError_t q = cudaEventQuery(slot_bag_done_events_[slot_map[i]]);
+          if (q == cudaSuccess) {
+            launch_train_one(i);
+            launched_train[static_cast<size_t>(i)] = true;
+            --to_launch;
+            progressed = true;
+          } else if (q != cudaErrorNotReady) {
+            CUDASUCCESS_OR_FATAL(q);
+          }
+        }
+        if (!progressed) {
+          for (int i = 0; i < wave_len; ++i) {
+            if (!launched_train[static_cast<size_t>(i)]) {
+              launch_train_one(i);
+              launched_train[static_cast<size_t>(i)] = true;
+              --to_launch;
+              break;
+            }
+          }
+        }
+      }
     }
 
     // 2. Step any selective trees in lockstep across the wave.
@@ -934,7 +1010,8 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
       }
     }
 
-    // 3. Finalize finished trees, shrink, update in-bag & OOB/OOF scores, apply iter-0 bias.
+    // 3. Finalize finished trees, shrink, update in-bag & OOB/OOF scores, apply iter-0 bias,
+    //    and enqueue held-out CV validation loss directly on each slot's own exec_stream.
     std::vector<bool> finalized(static_cast<size_t>(wave_len), false);
     int remaining = wave_len;
     const auto finalize_one = [&](const int i) {
@@ -955,30 +1032,23 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
         cuda_tree->ShrinkageOnStream(m.learning_rate, exec_stream);
         // Score in-bag / active rows on exec_stream via the slot's partition leaf map.
         slot->AddPredictionToScore(cuda_tree, m.cuda_scores.RawData());
-        CUDASUCCESS_OR_FATAL(cudaEventRecord(slot_tree_done_events_[w], exec_stream));
 
-        // Score out-of-bag and/or statically excluded rows (including held-out CV rows) on stream 0
-        // (reading immutable train_data_ columns). Both dyn_bag_indices and static_indices are complete
-        // permutations partitioned as [active | inactive], so every row in [0, num_data) is scored once.
-        bool scored_on_stream0 = false;
+        // Score out-of-bag and/or statically excluded rows (including held-out CV rows) concurrently
+        // on exec_stream (reading immutable train_data_ columns with per-slot staging). Both
+        // dyn_bag_indices and static_indices are complete permutations partitioned as [active | inactive],
+        // so every row in [0, num_data) is scored once.
         if (m.has_dyn_bag) {
           if (m.dyn_bag_cnt < num_data_) {
-            CUDASUCCESS_OR_FATAL(cudaStreamWaitEvent(nullptr, slot_tree_done_events_[w], 0));
             const data_size_t inactive_cnt = num_data_ - m.dyn_bag_cnt;
-            cuda_tree->AddPredictionToScore(train_data_, m.dyn_bag_indices.RawDataReadOnly() + m.dyn_bag_cnt,
-                                            inactive_cnt, m.cuda_scores.RawData());
-            scored_on_stream0 = true;
+            cuda_tree->AddPredictionToScoreOnStream(
+                train_data_, m.dyn_bag_indices.RawDataReadOnly() + m.dyn_bag_cnt,
+                inactive_cnt, m.cuda_scores.RawData(), exec_stream, &slot_score_staging_[w]);
           }
         } else if (m.has_member_row_mult && m.static_train_cnt < num_data_) {
-          CUDASUCCESS_OR_FATAL(cudaStreamWaitEvent(nullptr, slot_tree_done_events_[w], 0));
           const data_size_t inactive_cnt = num_data_ - m.static_train_cnt;
-          cuda_tree->AddPredictionToScore(train_data_, m.static_indices.RawDataReadOnly() + m.static_train_cnt,
-                                          inactive_cnt, m.cuda_scores.RawData());
-          scored_on_stream0 = true;
-        }
-        if (scored_on_stream0) {
-          CUDASUCCESS_OR_FATAL(cudaEventRecord(slot_oob_done_events_[w], nullptr));
-          CUDASUCCESS_OR_FATAL(cudaStreamWaitEvent(exec_stream, slot_oob_done_events_[w], 0));
+          cuda_tree->AddPredictionToScoreOnStream(
+              train_data_, m.static_indices.RawDataReadOnly() + m.static_train_cnt,
+              inactive_cnt, m.cuda_scores.RawData(), exec_stream, &slot_score_staging_[w]);
         }
 
         if (is_first_tree && std::fabs(m.init_score) > kEpsilon) {
@@ -988,11 +1058,41 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
       } else {
         if (tree == nullptr) {
           tree.reset(new Tree(2, false, false));
+        } else if (tree->is_cuda_tree()) {
+          // Ensure ShrinkHostVectorsAndReleaseDevice's async D2D finishes before AsConstantTree writes leaf 0.
+          SynchronizeCUDAStream(exec_stream, __FILE__, __LINE__);
         }
         tree->AsConstantTree(is_first_tree ? m.init_score : 0.0, num_data_);
-        CUDASUCCESS_OR_FATAL(cudaEventRecord(slot_tree_done_events_[w], exec_stream));
         if (!skip_train[static_cast<size_t>(i)]) {
           slot_trained_[w] = true;
+        }
+      }
+
+      if (has_fold_masks_ && m.spec.row_policy == RowMultPolicy::kFoldMask && m.valid_cnt > 0) {
+        const label_t* d_w = has_dataset_weights_ ? cuda_weights_.RawDataReadOnly() : nullptr;
+        if (defer_valid_loss_d2h) {
+          double* out_slot = cuda_valid_loss_history_.RawData() +
+                             static_cast<size_t>(it) * static_cast<size_t>(K) + static_cast<size_t>(k);
+          EnsembleLaunchValidLossSum(
+              m.cuda_scores.RawDataReadOnly(), cuda_labels_.RawDataReadOnly(), d_w,
+              m.valid_indices.RawDataReadOnly(), m.valid_cnt,
+              valid_metric_kind, static_cast<double>(m.config.sigmoid),
+              static_cast<double>(m.config.focal_gamma), static_cast<double>(m.config.focal_alpha),
+              out_slot, exec_stream, /*zero_output=*/false);
+        } else {
+          EnsembleLaunchValidLossSum(
+              m.cuda_scores.RawDataReadOnly(), cuda_labels_.RawDataReadOnly(), d_w,
+              m.valid_indices.RawDataReadOnly(), m.valid_cnt,
+              valid_metric_kind, static_cast<double>(m.config.sigmoid),
+              static_cast<double>(m.config.focal_gamma), static_cast<double>(m.config.focal_alpha),
+              cuda_metric_buf_.RawData() + k, exec_stream, /*zero_output=*/true);
+          CopyFromCUDADeviceToHostAsync<double>(
+              pinned_metric_sums_ + k, cuda_metric_buf_.RawDataReadOnly() + k,
+              1, exec_stream, __FILE__, __LINE__);
+          CUDASUCCESS_OR_FATAL(cudaEventRecord(slot_metric_done_events_[w], exec_stream));
+          if (slot_has_metric_event != nullptr) {
+            (*slot_has_metric_event)[static_cast<size_t>(w)] = true;
+          }
         }
       }
 
@@ -1129,38 +1229,37 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
           }
         }
 
+        std::vector<bool> slot_has_metric_event(static_cast<size_t>(S), false);
         run_batch_step(active_members, slot_map, it, use_shared_col,
                        use_shared_col ? shared_samples_all[static_cast<size_t>(it)] : empty_shared,
-                       per_member_samples);
+                       per_member_samples,
+                       (has_fold_masks_ && !defer_valid_loss_d2h) ? &slot_has_metric_event : nullptr);
 
-        if (has_fold_masks_) {
-          const label_t* d_w = has_dataset_weights_ ? cuda_weights_.RawDataReadOnly() : nullptr;
-          for (int k = w_begin; k < w_end; ++k) {
-            MemberState& m = *members_[k];
-            if (m.spec.row_policy != RowMultPolicy::kFoldMask || m.valid_cnt <= 0) {
-              continue;
-            }
-            EnsembleLaunchValidLossSum(
-                m.cuda_scores.RawDataReadOnly(), cuda_labels_.RawDataReadOnly(), d_w,
-                m.valid_indices.RawDataReadOnly(), m.valid_cnt,
-                valid_metric_kind, static_cast<double>(m.config.sigmoid),
-                static_cast<double>(m.config.focal_gamma), static_cast<double>(m.config.focal_alpha),
-                cuda_metric_buf_.RawData() + k, nullptr);
+        if (defer_valid_loss_d2h) {
+          for (const int k : active_members) {
+            member_last_eval_iter[static_cast<size_t>(k)] = it + 1;
           }
-          CopyFromCUDADeviceToHostAsync<double>(pinned_metric_sums_ + w_begin,
-                                                cuda_metric_buf_.RawDataReadOnly() + w_begin,
-                                                static_cast<size_t>(wave_size), nullptr, __FILE__, __LINE__);
-          SynchronizeCUDAStream(nullptr, __FILE__, __LINE__);
+        } else if (has_fold_masks_) {
+          for (int w = 0; w < wave_size; ++w) {
+            if (slot_has_metric_event[static_cast<size_t>(w)]) {
+              CUDASUCCESS_OR_FATAL(cudaEventSynchronize(slot_metric_done_events_[w]));
+            }
+          }
 
           double sum_fold_metrics = 0.0;
           int n_fold_metrics = 0;
-          for (int k = w_begin; k < w_end; ++k) {
+          for (int w = 0; w < wave_size; ++w) {
+            const int k = w_begin + w;
             double metric_val = 0.0;
             if (fold_valid_wsum[k] > 0.0) {
-              const double mean_loss = pinned_metric_sums_[k] / fold_valid_wsum[k];
-              metric_val = (valid_metric_kind == EnsembleValidMetricKind::kRMSE)
-                               ? std::sqrt(std::max(0.0, mean_loss))
-                               : mean_loss;
+              if (slot_has_metric_event[static_cast<size_t>(w)]) {
+                const double mean_loss = pinned_metric_sums_[k] / fold_valid_wsum[k];
+                metric_val = (valid_metric_kind == EnsembleValidMetricKind::kRMSE)
+                                 ? std::sqrt(std::max(0.0, mean_loss))
+                                 : mean_loss;
+              } else {
+                metric_val = last_member_metric[static_cast<size_t>(k)];
+              }
               sum_fold_metrics += metric_val;
               ++n_fold_metrics;
             }
@@ -1173,7 +1272,7 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
                 members_[k]->best_metric = metric_val;
                 members_[k]->best_iter = it + 1;
                 members_[k]->no_improve = 0;
-                snapshot_member_oof(*members_[k]);
+                snapshot_member_oof(*members_[k], slots_[w]->multiclass_exec_stream());
               } else {
                 ++members_[k]->no_improve;
                 if (members_[k]->no_improve >= early_stopping_rounds) {
@@ -1192,7 +1291,7 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
               global_best_iter = it + 1;
               global_no_improve = 0;
               for (int k = 0; k < K; ++k) {
-                snapshot_member_oof(*members_[k]);
+                snapshot_member_oof(*members_[k], slots_[k]->multiclass_exec_stream());
               }
             } else {
               ++global_no_improve;
@@ -1212,8 +1311,36 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
       }
     }
 
+    if (defer_valid_loss_d2h && completed_iters > 0) {
+      for (int w = 0; w < S; ++w) {
+        SynchronizeCUDAStream(slots_[w]->multiclass_exec_stream(), __FILE__, __LINE__);
+      }
+      const size_t total_evals = static_cast<size_t>(completed_iters) * static_cast<size_t>(K);
+      std::vector<double> host_loss_sums(total_evals, 0.0);
+      CopyFromCUDADeviceToHost<double>(host_loss_sums.data(),
+                                       cuda_valid_loss_history_.RawDataReadOnly(),
+                                       total_evals, __FILE__, __LINE__);
+      for (int k = 0; k < K; ++k) {
+        const int last_it = std::min(member_last_eval_iter[static_cast<size_t>(k)], completed_iters);
+        double last_val = 0.0;
+        for (int it = 0; it < last_it; ++it) {
+          const size_t idx = static_cast<size_t>(it) * static_cast<size_t>(K) + static_cast<size_t>(k);
+          double metric_val = 0.0;
+          if (fold_valid_wsum[k] > 0.0) {
+            const double mean_loss = host_loss_sums[idx] / fold_valid_wsum[k];
+            metric_val = (valid_metric_kind == EnsembleValidMetricKind::kRMSE)
+                             ? std::sqrt(std::max(0.0, mean_loss))
+                             : mean_loss;
+          }
+          valid_metrics_grid[idx] = metric_val;
+          last_val = metric_val;
+        }
+        last_member_metric[static_cast<size_t>(k)] = last_val;
+      }
+    }
+
     if (has_fold_masks_ && completed_iters > 0) {
-      // Back-fill frozen metrics for any wave that finished early under per-fold ES.
+      // Back-fill frozen metrics for any wave/member that finished early.
       for (int k = 0; k < K; ++k) {
         for (int it = member_last_eval_iter[static_cast<size_t>(k)]; it < completed_iters; ++it) {
           valid_metrics_grid[static_cast<size_t>(it) * static_cast<size_t>(K) + static_cast<size_t>(k)] =
@@ -1226,6 +1353,7 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
     }
   } else {
     // Multi-wave lockstep path: only needed when K > S AND mean-across-folds early stopping is enabled.
+    std::vector<double> last_member_metric(static_cast<size_t>(K), 0.0);
     if (has_fold_masks_) {
       result.valid_metrics.reserve(static_cast<size_t>(max_global_iters) * static_cast<size_t>(K));
     }
@@ -1252,6 +1380,8 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
         has_shared_sample = true;
       }
 
+      std::vector<bool> slot_has_metric_event(static_cast<size_t>(S), false);
+      std::vector<bool> member_evaluated(static_cast<size_t>(K), false);
       for (int wave_start = 0; wave_start < num_active; wave_start += S) {
         const int wave_len = std::min(S, num_active - wave_start);
         std::vector<int> wave_members(active.begin() + wave_start, active.begin() + wave_start + wave_len);
@@ -1259,6 +1389,7 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
         std::vector<std::vector<int>> per_member_samples(static_cast<size_t>(wave_len));
         for (int w = 0; w < wave_len; ++w) {
           slot_map[static_cast<size_t>(w)] = w;
+          member_evaluated[static_cast<size_t>(wave_members[w])] = true;
           if (!shared_feature_sampling_) {
             MemberState& m = *members_[wave_members[w]];
             if (m.col_sampler->need_reset_bytree()) {
@@ -1267,39 +1398,34 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
             }
           }
         }
-        run_batch_step(wave_members, slot_map, it, has_shared_sample, shared_sample, per_member_samples);
+        run_batch_step(wave_members, slot_map, it, has_shared_sample, shared_sample, per_member_samples,
+                       has_fold_masks_ ? &slot_has_metric_event : nullptr);
       }
 
       if (has_fold_masks_) {
-        const label_t* d_w = has_dataset_weights_ ? cuda_weights_.RawDataReadOnly() : nullptr;
-        for (int k = 0; k < K; ++k) {
-          MemberState& m = *members_[k];
-          if (m.spec.row_policy != RowMultPolicy::kFoldMask || m.valid_cnt <= 0) {
-            continue;
+        for (int w = 0; w < S; ++w) {
+          if (slot_has_metric_event[static_cast<size_t>(w)]) {
+            CUDASUCCESS_OR_FATAL(cudaEventSynchronize(slot_metric_done_events_[w]));
           }
-          EnsembleLaunchValidLossSum(
-              m.cuda_scores.RawDataReadOnly(), cuda_labels_.RawDataReadOnly(), d_w,
-              m.valid_indices.RawDataReadOnly(), m.valid_cnt,
-              valid_metric_kind, static_cast<double>(m.config.sigmoid),
-              static_cast<double>(m.config.focal_gamma), static_cast<double>(m.config.focal_alpha),
-              cuda_metric_buf_.RawData() + k, nullptr);
         }
-        CopyFromCUDADeviceToHostAsync<double>(pinned_metric_sums_, cuda_metric_buf_.RawDataReadOnly(),
-                                              static_cast<size_t>(K), nullptr, __FILE__, __LINE__);
-        SynchronizeCUDAStream(nullptr, __FILE__, __LINE__);
 
         double sum_fold_metrics = 0.0;
         int n_fold_metrics = 0;
         for (int k = 0; k < K; ++k) {
           double metric_val = 0.0;
           if (fold_valid_wsum[k] > 0.0) {
-            const double mean_loss = pinned_metric_sums_[k] / fold_valid_wsum[k];
-            metric_val = (valid_metric_kind == EnsembleValidMetricKind::kRMSE)
-                             ? std::sqrt(std::max(0.0, mean_loss))
-                             : mean_loss;
+            if (member_evaluated[static_cast<size_t>(k)]) {
+              const double mean_loss = pinned_metric_sums_[k] / fold_valid_wsum[k];
+              metric_val = (valid_metric_kind == EnsembleValidMetricKind::kRMSE)
+                               ? std::sqrt(std::max(0.0, mean_loss))
+                               : mean_loss;
+            } else {
+              metric_val = last_member_metric[static_cast<size_t>(k)];
+            }
             sum_fold_metrics += metric_val;
             ++n_fold_metrics;
           }
+          last_member_metric[static_cast<size_t>(k)] = metric_val;
           result.valid_metrics.push_back(metric_val);
         }
 
@@ -1310,7 +1436,12 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
             global_best_iter = it + 1;
             global_no_improve = 0;
             for (int k = 0; k < K; ++k) {
-              snapshot_member_oof(*members_[k]);
+              snapshot_member_oof(*members_[k], slots_[k % S]->multiclass_exec_stream());
+            }
+            if (track_best_oof) {
+              for (int w = 0; w < S; ++w) {
+                SynchronizeCUDAStream(slots_[w]->multiclass_exec_stream(), __FILE__, __LINE__);
+              }
             }
           } else {
             ++global_no_improve;

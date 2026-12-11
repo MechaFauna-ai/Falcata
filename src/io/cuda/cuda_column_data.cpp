@@ -98,9 +98,15 @@ uint8_t* CUDAColumnData::ScoreNodeStaging::AcquireHostSlot(
 }
 
 uint8_t* CUDAColumnData::ScoreNodeStaging::UploadSlotToDevice(
-    const int slot_idx, const size_t bytes, const bool pinned) {
+    const int slot_idx, const size_t bytes, const bool pinned, cudaStream_t stream) {
   CHECK_GT(bytes, static_cast<size_t>(0));
+  if (stream != nullptr) {
+    used_custom_stream = true;
+  }
   if (device_scratch.Size() < bytes) {
+    if (stream != nullptr && device_scratch.Size() > 0) {
+      CUDASUCCESS_OR_FATAL(cudaStreamSynchronize(stream));
+    }
     const size_t new_cap = bytes > (size_t{1} << 20)
         ? bytes
         : std::max<size_t>(bytes, std::max<size_t>(4096, device_scratch.Size() * 2));
@@ -115,9 +121,13 @@ uint8_t* CUDAColumnData::ScoreNodeStaging::UploadSlotToDevice(
   }
   if (pinned && events[slot_idx] != nullptr) {
     CopyFromHostToCUDADeviceAsync<uint8_t>(
-        device_scratch.RawData(), host_slots[slot_idx], bytes, nullptr, __FILE__, __LINE__);
-    CUDASUCCESS_OR_FATAL(cudaEventRecord(events[slot_idx], nullptr));
+        device_scratch.RawData(), host_slots[slot_idx], bytes, stream, __FILE__, __LINE__);
+    CUDASUCCESS_OR_FATAL(cudaEventRecord(events[slot_idx], stream));
     event_pending[slot_idx] = true;
+  } else if (stream != nullptr) {
+    CopyFromHostToCUDADeviceAsync<uint8_t>(
+        device_scratch.RawData(), host_slots[slot_idx], bytes, stream, __FILE__, __LINE__);
+    CUDASUCCESS_OR_FATAL(cudaStreamSynchronize(stream));
   } else {
     CopyFromHostToCUDADevice<uint8_t>(
         device_scratch.RawData(), host_slots[slot_idx], bytes, __FILE__, __LINE__);
@@ -140,13 +150,18 @@ void CUDAColumnData::ScoreNodeStaging::Release() {
   }
   bool had_pending = false;
   for (int i = 0; i < kNumSlots; ++i) {
-    if (event_pending[i]) {
+    if (event_pending[i] && events[i] != nullptr) {
       had_pending = true;
-      break;
+      (void)cudaEventSynchronize(events[i]);
+      event_pending[i] = false;
     }
   }
-  if (had_pending || device_scratch.Size() > 0) {
-    (void)cudaStreamSynchronize(nullptr);
+  if (device_scratch.Size() > 0 || had_pending) {
+    if (used_custom_stream) {
+      (void)cudaDeviceSynchronize();
+    } else {
+      (void)cudaStreamSynchronize(nullptr);
+    }
   }
   for (int i = 0; i < kNumSlots; ++i) {
     event_pending[i] = false;
@@ -167,6 +182,7 @@ void CUDAColumnData::ScoreNodeStaging::Release() {
   }
   device_scratch.Clear();
   any_allocated = false;
+  used_custom_stream = false;
   next_slot = 0;
   if (switched_device) {
     (void)cudaSetDevice(prev_device);

@@ -446,6 +446,15 @@ void CUDATree::AddPredictionToScore(const Dataset* data,
   }
 }
 
+void CUDATree::AddPredictionToScoreOnStream(const Dataset* data,
+                                            const data_size_t* used_data_indices,
+                                            data_size_t num_data,
+                                            double* score,
+                                            cudaStream_t stream,
+                                            CUDAColumnData::ScoreNodeStaging* score_staging) const {
+  LaunchAddPredictionToScoreKernel(data, used_data_indices, num_data, score, nullptr, stream, score_staging);
+}
+
 void CUDATree::LeafIndexOnDevice(const Dataset* data, const data_size_t* used_data_indices,
                                  data_size_t num_data, int* leaf_index) const {
   if (num_leaves_ <= 1) {
@@ -780,7 +789,7 @@ void CUDATree::ShrinkHostVectorsAndReleaseDevice(cudaStream_t stream) {
     cuda_leaf_value_.SetView(alloc.first, n_leaves);
   }
   leaf_arena_ = nullptr;
-  if (stream != nullptr && cuda_leaf_value_.IsView() && num_leaves_ > 0) {
+  if (retained_leaf_slab_ == nullptr && stream != nullptr && cuda_leaf_value_.IsView() && num_leaves_ > 0) {
     // materialize on `stream` without touching stream 0
     double* owned = nullptr;
     AllocateCUDAMemory<double>(&owned, static_cast<size_t>(num_leaves_), __FILE__, __LINE__);

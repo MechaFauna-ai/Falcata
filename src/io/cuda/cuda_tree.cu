@@ -1163,46 +1163,47 @@ void LaunchScoreNodeTableDispatch(
     const int leaf_value_dim,
     const data_size_t score_plane_stride,
     double* score,
-    int* leaf_index_out) {
+    int* leaf_index_out,
+    cudaStream_t stream) {
   const int key = (use_indices ? 4 : 0) | (has_cat_node ? 2 : 0) | (is_vec_leaf ? 1 : 0);
   switch (key) {
     case 0:
-      AddPredictionToScoreNodeTableKernel<false, false, false><<<num_blocks, block_size>>>(
+      AddPredictionToScoreNodeTableKernel<false, false, false><<<num_blocks, block_size, 0, stream>>>(
           num_data, nullptr, nodes, cat_bitsets, cuda_leaf_value, cuda_leaf_values_vec,
           leaf_value_dim, score_plane_stride, score, leaf_index_out);
       break;
     case 1:
-      AddPredictionToScoreNodeTableKernel<false, false, true><<<num_blocks, block_size>>>(
+      AddPredictionToScoreNodeTableKernel<false, false, true><<<num_blocks, block_size, 0, stream>>>(
           num_data, nullptr, nodes, cat_bitsets, cuda_leaf_value, cuda_leaf_values_vec,
           leaf_value_dim, score_plane_stride, score, leaf_index_out);
       break;
     case 2:
-      AddPredictionToScoreNodeTableKernel<false, true, false><<<num_blocks, block_size>>>(
+      AddPredictionToScoreNodeTableKernel<false, true, false><<<num_blocks, block_size, 0, stream>>>(
           num_data, nullptr, nodes, cat_bitsets, cuda_leaf_value, cuda_leaf_values_vec,
           leaf_value_dim, score_plane_stride, score, leaf_index_out);
       break;
     case 3:
-      AddPredictionToScoreNodeTableKernel<false, true, true><<<num_blocks, block_size>>>(
+      AddPredictionToScoreNodeTableKernel<false, true, true><<<num_blocks, block_size, 0, stream>>>(
           num_data, nullptr, nodes, cat_bitsets, cuda_leaf_value, cuda_leaf_values_vec,
           leaf_value_dim, score_plane_stride, score, leaf_index_out);
       break;
     case 4:
-      AddPredictionToScoreNodeTableKernel<true, false, false><<<num_blocks, block_size>>>(
+      AddPredictionToScoreNodeTableKernel<true, false, false><<<num_blocks, block_size, 0, stream>>>(
           num_data, used_data_indices, nodes, cat_bitsets, cuda_leaf_value, cuda_leaf_values_vec,
           leaf_value_dim, score_plane_stride, score, leaf_index_out);
       break;
     case 5:
-      AddPredictionToScoreNodeTableKernel<true, false, true><<<num_blocks, block_size>>>(
+      AddPredictionToScoreNodeTableKernel<true, false, true><<<num_blocks, block_size, 0, stream>>>(
           num_data, used_data_indices, nodes, cat_bitsets, cuda_leaf_value, cuda_leaf_values_vec,
           leaf_value_dim, score_plane_stride, score, leaf_index_out);
       break;
     case 6:
-      AddPredictionToScoreNodeTableKernel<true, true, false><<<num_blocks, block_size>>>(
+      AddPredictionToScoreNodeTableKernel<true, true, false><<<num_blocks, block_size, 0, stream>>>(
           num_data, used_data_indices, nodes, cat_bitsets, cuda_leaf_value, cuda_leaf_values_vec,
           leaf_value_dim, score_plane_stride, score, leaf_index_out);
       break;
     default:
-      AddPredictionToScoreNodeTableKernel<true, true, true><<<num_blocks, block_size>>>(
+      AddPredictionToScoreNodeTableKernel<true, true, true><<<num_blocks, block_size, 0, stream>>>(
           num_data, used_data_indices, nodes, cat_bitsets, cuda_leaf_value, cuda_leaf_values_vec,
           leaf_value_dim, score_plane_stride, score, leaf_index_out);
       break;
@@ -1242,7 +1243,9 @@ void CUDATree::LaunchAddPredictionToScoreKernel(
   const data_size_t* used_data_indices,
   data_size_t num_data,
   double* score,
-  int* leaf_index_out) const {
+  int* leaf_index_out,
+  cudaStream_t stream,
+  CUDAColumnData::ScoreNodeStaging* score_staging) const {
   if (num_data <= 0) {
     return;
   }
@@ -1259,10 +1262,10 @@ void CUDATree::LaunchAddPredictionToScoreKernel(
       }
       double* plane = score + static_cast<size_t>(target) * static_cast<size_t>(data->num_data());
       if (used_data_indices == nullptr) {
-        AddConstantLeafToScoreKernel<false><<<num_blocks, num_threads_per_block_add_prediction_to_score_>>>(
+        AddConstantLeafToScoreKernel<false><<<num_blocks, num_threads_per_block_add_prediction_to_score_, 0, stream>>>(
           num_data, nullptr, value, plane);
       } else {
-        AddConstantLeafToScoreKernel<true><<<num_blocks, num_threads_per_block_add_prediction_to_score_>>>(
+        AddConstantLeafToScoreKernel<true><<<num_blocks, num_threads_per_block_add_prediction_to_score_, 0, stream>>>(
           num_data, used_data_indices, value, plane);
       }
     }
@@ -1378,8 +1381,13 @@ void CUDATree::LaunchAddPredictionToScoreKernel(
     if (can_use_node_table) {
       const size_t nodes_bytes = num_nodes_u * sizeof(CUDAScoreNode);
       const size_t total_bytes = nodes_bytes + ext_cat_words * sizeof(uint32_t);
-      CUDAColumnData::ScoreNodeStaging* staging = cuda_column_data->score_node_staging();
-      std::lock_guard<std::mutex> lock(staging->mutex);
+      const bool using_shared_staging = (score_staging == nullptr);
+      CUDAColumnData::ScoreNodeStaging* staging =
+          using_shared_staging ? cuda_column_data->score_node_staging() : score_staging;
+      std::unique_lock<std::mutex> lock(staging->mutex, std::defer_lock);
+      if (using_shared_staging) {
+        lock.lock();
+      }
       ScopedCUDADeviceGuard device_guard(cuda_column_data->gpu_device_id());
       int slot_idx = 0;
       bool slot_pinned = false;
@@ -1484,7 +1492,7 @@ void CUDATree::LaunchAddPredictionToScoreKernel(
         rec.right_child = right_child_[node];
       }
       if (build_ok) {
-        uint8_t* dev_buf = staging->UploadSlotToDevice(slot_idx, total_bytes, slot_pinned);
+        uint8_t* dev_buf = staging->UploadSlotToDevice(slot_idx, total_bytes, slot_pinned, stream);
         const CUDAScoreNode* dev_nodes = reinterpret_cast<const CUDAScoreNode*>(dev_buf);
         const uint32_t* dev_cat_bitsets =
             ext_cat_words > 0 ? reinterpret_cast<const uint32_t*>(dev_buf + nodes_bytes) : nullptr;
@@ -1496,8 +1504,12 @@ void CUDATree::LaunchAddPredictionToScoreKernel(
         LaunchScoreNodeTableDispatch(
             used_data_indices != nullptr, has_cat_node, is_vec_leaf,
             node_table_blocks, kNodeTableBlockSize, num_data, used_data_indices, dev_nodes, dev_cat_bitsets,
-            leaf_val, leaf_vec, leaf_value_dim_, score_plane_stride, score, leaf_index_out);
+            leaf_val, leaf_vec, leaf_value_dim_, score_plane_stride, score, leaf_index_out, stream);
         CUDASUCCESS_OR_FATAL(cudaGetLastError());
+        if (using_shared_staging && stream != nullptr) {
+          // Shared device_scratch must not be overwritten by another stream before this kernel finishes reading it.
+          SynchronizeCUDAStream(stream, __FILE__, __LINE__);
+        }
         return;
       }
     }
@@ -1524,13 +1536,18 @@ void CUDATree::LaunchAddPredictionToScoreKernel(
     self->cuda_bitset_inner_.InitFromHostVector(cat_threshold_inner_);
     self->cuda_cat_boundaries_inner_.InitFromHostVector(cat_boundaries_inner_);
   }
+  if (stream != nullptr && (restore_tree_structure || restore_cat_arrays)) {
+    // InitFromHostVector copies on the legacy default stream, which does not
+    // synchronize with non-blocking caller streams; drain before launching on stream.
+    SynchronizeCUDAStream(nullptr, __FILE__, __LINE__);
+  }
   // vector-leaf outputs (retained through ToHost) and the score plane stride:
   // score planes are laid out [target][row] over the DATASET's full row count
   const double* score_leaf_values_vec =
     leaf_value_dim_ > 1 ? cuda_leaf_values_vec_.RawData() : nullptr;
   const data_size_t score_plane_stride = data->num_data();
   if (packed_serves_oob) {
-    AddPredictionToScoreKernel<true, true><<<num_blocks, num_threads_per_block_add_prediction_to_score_>>>(
+    AddPredictionToScoreKernel<true, true><<<num_blocks, num_threads_per_block_add_prediction_to_score_, 0, stream>>>(
       // dataset information
       num_data,
       cuda_column_data->cuda_data_by_column(),
@@ -1562,7 +1579,7 @@ void CUDATree::LaunchAddPredictionToScoreKernel(
       score,
       leaf_index_out);
   } else if (used_data_indices == nullptr) {
-    AddPredictionToScoreKernel<false, false><<<num_blocks, num_threads_per_block_add_prediction_to_score_>>>(
+    AddPredictionToScoreKernel<false, false><<<num_blocks, num_threads_per_block_add_prediction_to_score_, 0, stream>>>(
       // dataset information
       num_data,
       cuda_column_data->cuda_data_by_column(),
@@ -1594,7 +1611,7 @@ void CUDATree::LaunchAddPredictionToScoreKernel(
       score,
       leaf_index_out);
   } else {
-    AddPredictionToScoreKernel<true, false><<<num_blocks, num_threads_per_block_add_prediction_to_score_>>>(
+    AddPredictionToScoreKernel<true, false><<<num_blocks, num_threads_per_block_add_prediction_to_score_, 0, stream>>>(
       // dataset information
       num_data,
       cuda_column_data->cuda_data_by_column(),
@@ -1628,8 +1645,8 @@ void CUDATree::LaunchAddPredictionToScoreKernel(
   }
   CUDASUCCESS_OR_FATAL(cudaGetLastError());
   if (restore_tree_structure || restore_cat_arrays) {
-    // Wait for stream 0 before freeing temporary structure/categorical buffers.
-    SynchronizeCUDAStream(nullptr, __FILE__, __LINE__);
+    // Wait for stream before freeing temporary structure/categorical buffers.
+    SynchronizeCUDAStream(stream, __FILE__, __LINE__);
   }
   if (restore_tree_structure) {
     CUDATree* self = const_cast<CUDATree*>(this);

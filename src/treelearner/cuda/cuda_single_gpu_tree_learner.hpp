@@ -250,9 +250,14 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
     HybridPendingPair sel_root_pair{};
   };
 
+  /*! \brief Pre-ensure chunked leaf-value arena slab capacity before launching a concurrent wave
+   *  so StartTrainAsync(..., nullptr, 0, ...) + FinalizeTrainAsync perform zero cudaMalloc calls during the wave. */
+  void EnsureLeafArenaCapacity(size_t num_leaves) {
+    cuda_tree_leaf_arena_.EnsureCapacity(num_leaves);
+  }
   /*! \brief Launch one tree asynchronously on this learner's multiclass_exec_stream_.
-   *  retained_leaf_buf (optional) is a pre-allocated device buffer of retained_leaf_size doubles adopted by the tree
-   *  so FinalizeTrainAsync performs zero cudaMalloc calls during concurrent wave execution. */
+   *  retained_leaf_buf (optional) is a pre-allocated device buffer of retained_leaf_size doubles adopted by the tree;
+   *  when nullptr, the tree sub-allocates from this learner's chunked cuda_tree_leaf_arena_. */
   void StartTrainAsync(const score_t* gradients, const score_t* hessians, bool is_first_tree,
                        double* retained_leaf_buf, size_t retained_leaf_size, AsyncTrainState* state);
   /*! \brief Advance an in-flight async tree by one wave step (used by selective trees).

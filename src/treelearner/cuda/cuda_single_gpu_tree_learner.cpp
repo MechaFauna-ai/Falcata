@@ -8562,10 +8562,11 @@ void CUDASingleGPUTreeLearner::StartTrainAsync(const score_t* gradients, const s
     SetCUDAMemory<uint8_t>(cuda_tree_pool_buffer_.RawData(), 0, tree_pool_bytes, __FILE__, __LINE__);
   }
   const int host_reserve_leaves = std::max(1, config_->num_leaves);
+  CUDATreeLeafArena* leaf_arena = (retained_leaf_buf == nullptr) ? &cuda_tree_leaf_arena_ : nullptr;
   state->tree.reset(new CUDATree(config_->num_leaves, track_branch_features,
     config_->linear_tree, gpu_device_id_, has_categorical_feature_,
     cuda_tree_pool_buffer_.RawData(), std::max(1, vec_num_targets_), &cuda_tree_cat_arena_,
-    multiclass_tree_stream_, /*leaf_arena=*/nullptr, host_reserve_leaves,
+    multiclass_tree_stream_, leaf_arena, host_reserve_leaves,
     /*defer_root_init=*/false, exec_stream));
   if (retained_leaf_buf != nullptr && retained_leaf_size > 0) {
     state->tree->AdoptPreparedRetainedLeafValues(retained_leaf_buf, retained_leaf_size);

@@ -137,7 +137,7 @@ class CUDAColumnData {
     ~ScoreNodeStaging() { Release(); }
 
     uint8_t* AcquireHostSlot(size_t bytes, int gpu_device_id, int* out_slot, bool* out_pinned);
-    uint8_t* UploadSlotToDevice(int slot_idx, size_t bytes, bool pinned);
+    uint8_t* UploadSlotToDevice(int slot_idx, size_t bytes, bool pinned, cudaStream_t stream = nullptr);
     void Release();
 
     uint8_t* host_slots[kNumSlots] = {nullptr, nullptr, nullptr, nullptr};
@@ -150,6 +150,7 @@ class CUDAColumnData {
     std::mutex mutex;
     int device_id = -1;
     bool any_allocated = false;
+    bool used_custom_stream = false;
   };
 
   ScoreNodeStaging* score_node_staging() const { return &score_node_staging_; }
