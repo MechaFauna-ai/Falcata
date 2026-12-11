@@ -25,6 +25,7 @@ exclude_docs: |
   /performance.md
   /perf-dead-ends.md
   /2026-10-10_numerai-six-state-throughput.md
+  /2026-12-11_numerai-quality-ablation-vs-xgboost.md
   /_static/**
   /_build/**
   /blog/**
