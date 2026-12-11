@@ -921,6 +921,20 @@ Dataset Parameters
 
    -  set this to ``false`` to disable the special handle of missing value
 
+-  ``missing_value_policy`` :raw-html:`<a id="missing_value_policy" title="Permalink to this parameter" href="#missing_value_policy">&#x1F517;&#xFE0E;</a>`, default = ``default_direction``, type = string, options: ``default_direction``, ``local_imputation``, ``random_local_imputation``
+
+   -  policy for routing missing values at numerical splits (inspired by TF-DF ``missing_value_policy``)
+
+   -  ``default_direction`` learns the gradient-optimal direction (left or right) for missing values at each split
+
+   -  ``local_imputation`` imputes missing values using the node's local observed mean bin (deterministic, robust to missingness shift)
+
+   -  ``random_local_imputation`` imputes missing values by sampling from the node's local observed bin distribution (adds diversity across trees/ensembles)
+
+-  ``missing_imputation_seed`` :raw-html:`<a id="missing_imputation_seed" title="Permalink to this parameter" href="#missing_imputation_seed">&#x1F517;&#xFE0E;</a>`, default = ``29``, type = int
+
+   -  random seed used for ``missing_value_policy = random_local_imputation``
+
 -  ``zero_as_missing`` :raw-html:`<a id="zero_as_missing" title="Permalink to this parameter" href="#zero_as_missing">&#x1F517;&#xFE0E;</a>`, default = ``false``, type = bool
 
    -  set this to ``true`` to treat all zero as missing values (including the unshown values in LibSVM / sparse matrices)

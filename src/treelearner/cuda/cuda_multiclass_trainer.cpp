@@ -170,7 +170,8 @@ void CUDAMulticlassTrainer::TrainRound(const score_t* gradients, const score_t* 
   const bool need_bytree = sampler->need_reset_bytree();
   std::vector<CUDASingleGPUTreeLearner::TreeCounters> class_counters(num_active);
   std::vector<std::vector<int>> class_samples(need_bytree ? num_active : 0);
-  const uint32_t extra_step = config_->extra_trees ? 1u : 0u;
+  const uint32_t extra_step =
+      (config_->extra_trees || config_->missing_value_policy == "random_local_imputation") ? 1u : 0u;
   for (int idx = 0; idx < num_active; ++idx) {
     class_counters[idx].bynode = base.bynode + static_cast<uint64_t>(idx);
     class_counters[idx].discretizer = base.discretizer + idx;
