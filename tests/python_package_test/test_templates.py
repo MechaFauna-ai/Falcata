@@ -176,3 +176,21 @@ def test_ensemble_from_template_cuda_diversity_and_parity(task):
     else:
         rmse = float(np.sqrt(np.mean((p_ens - y_te) ** 2)))
         assert rmse < float(np.std(y_te)) * 0.80
+
+
+@cuda_only
+def test_ensemble_from_template_shared_per_iter_feature_sampling():
+    X, y = _make_binary(n=1000, p=10, seed=55)
+    ens = flc.Ensemble.from_template(
+        "diverse_ensemble@v1",
+        task="binary",
+        k=4,
+        feature_sampling="shared_per_iter",
+        num_boost_round=15,
+    ).fit(X[:800], y[:800])
+    assert len(ens.boosters_) == 4
+    assert "feature_fraction" in ens.params
+    assert "feature_fraction" not in ens.overrides
+    preds = ens.predict(X[800:])
+    assert preds.shape == (200,)
+    assert np.all(np.isfinite(preds))

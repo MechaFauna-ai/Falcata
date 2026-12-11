@@ -531,10 +531,20 @@ class Ensemble:
             overrides=overrides,
             pack=pack,
         )
+        resolved_params = dict(recipe.params)
+        resolved_overrides: Dict[str, Any] = dict(recipe.overrides)
+        if feature_sampling == "shared_per_iter":
+            ff_aliases = _ConfigAliases.get("feature_fraction")
+            removed_ff: Optional[Sequence[Any]] = None
+            for alias in list(resolved_overrides.keys()):
+                if alias in ff_aliases:
+                    removed_ff = resolved_overrides.pop(alias)
+            if _get_param_by_aliases(resolved_params, "feature_fraction", None) is None and removed_ff is not None:
+                resolved_params["feature_fraction"] = float(np.mean([float(v) for v in removed_ff]))
         return cls(
-            params=recipe.params,
+            params=resolved_params,
             members=recipe.members,
-            overrides=recipe.overrides,
+            overrides=resolved_overrides,
             feature_sampling=feature_sampling,
             pack=recipe.pack,
             num_boost_round=recipe.num_boost_round,
