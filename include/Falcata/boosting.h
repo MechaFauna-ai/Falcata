@@ -580,6 +580,22 @@ class FALCATA_EXPORT Boosting {
 
   virtual bool IsLinear() const { return false; }
 
+  virtual bool IsRFWinnerTakeAll() const { return false; }
+
+  virtual bool HasOOBPredictions() const { return false; }
+
+  virtual int64_t GetOOBNumData() const { return 0; }
+
+  virtual int GetOOBNumIterations() const { return 0; }
+
+  virtual void GetOOBPredictions(bool /*raw_score*/, double* /*out_preds*/, int32_t* /*out_counts*/) const {
+    Log::Fatal("OOB predictions are only available when boosting=rf and compute_oob=true.");
+  }
+
+  virtual void GetOOBMask(uint8_t* /*out_bits*/) const {
+    Log::Fatal("OOB mask is only available when boosting=rf and compute_oob=true.");
+  }
+
   /*!
   * \brief Number of values stored per leaf; > 1 marks a vector-leaf model
   */

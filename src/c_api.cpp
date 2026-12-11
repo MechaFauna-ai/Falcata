@@ -1713,6 +1713,43 @@ int FLC_BoosterGetEval(BoosterHandle handle,
   API_END();
 }
 
+int FLC_BoosterGetOOBInfo(BoosterHandle handle,
+                          int64_t* out_num_data,
+                          int* out_num_class,
+                          int* out_num_iters) {
+  API_BEGIN();
+  Booster* ref_booster = reinterpret_cast<Booster*>(handle);
+  auto boosting = ref_booster->GetBoosting();
+  if (boosting->HasOOBPredictions()) {
+    *out_num_data = boosting->GetOOBNumData();
+    *out_num_class = boosting->NumberOfClasses();
+    *out_num_iters = boosting->GetOOBNumIterations();
+  } else {
+    *out_num_data = 0;
+    *out_num_class = boosting->NumberOfClasses();
+    *out_num_iters = 0;
+  }
+  API_END();
+}
+
+int FLC_BoosterGetOOBPredictions(BoosterHandle handle,
+                                 int raw_score,
+                                 double* out_preds,
+                                 int32_t* out_counts) {
+  API_BEGIN();
+  Booster* ref_booster = reinterpret_cast<Booster*>(handle);
+  ref_booster->GetBoosting()->GetOOBPredictions(raw_score != 0, out_preds, out_counts);
+  API_END();
+}
+
+int FLC_BoosterGetOOBMask(BoosterHandle handle,
+                          uint8_t* out_bits) {
+  API_BEGIN();
+  Booster* ref_booster = reinterpret_cast<Booster*>(handle);
+  ref_booster->GetBoosting()->GetOOBMask(out_bits);
+  API_END();
+}
+
 int FLC_BoosterGetNumPredict(BoosterHandle handle,
                               int data_idx,
                               int64_t* out_len) {

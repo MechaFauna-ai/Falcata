@@ -18,7 +18,9 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdio>
+#include <cstring>
 #include <fstream>
+#include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -694,6 +696,57 @@ class GBDT : public GBDTBase {
 
   bool IsLinear() const override { return linear_tree_; }
 
+  bool IsRFWinnerTakeAll() const override { return rf_winner_take_all_ && average_output_ && num_class_ > 1; }
+
+  bool HasOOBPredictions() const override { return oob_enabled_ && oob_num_iters_ > 0; }
+
+  int64_t GetOOBNumData() const override { return oob_enabled_ ? static_cast<int64_t>(oob_num_data_) : 0; }
+
+  int GetOOBNumIterations() const override { return oob_enabled_ ? oob_num_iters_ : 0; }
+
+  void GetOOBPredictions(bool raw_score, double* out_preds, int32_t* out_counts) const override {
+    if (!oob_enabled_) {
+      Log::Fatal("OOB predictions are only available when compute_oob=true.");
+    }
+    const int K = num_tree_per_iteration_;
+    const bool wta = IsRFWinnerTakeAll();
+    const double nan_val = std::numeric_limits<double>::quiet_NaN();
+    std::vector<double> row_buf(static_cast<size_t>(K));
+    for (data_size_t r = 0; r < oob_num_data_; ++r) {
+      const int32_t cnt = oob_count_[static_cast<size_t>(r)];
+      if (out_counts != nullptr) {
+        out_counts[r] = cnt;
+      }
+      double* dst = out_preds + static_cast<size_t>(r) * static_cast<size_t>(K);
+      if (cnt <= 0) {
+        for (int c = 0; c < K; ++c) {
+          dst[c] = nan_val;
+        }
+      } else {
+        const double inv_cnt = 1.0 / static_cast<double>(cnt);
+        for (int c = 0; c < K; ++c) {
+          row_buf[static_cast<size_t>(c)] =
+              oob_sum_[static_cast<size_t>(c) * static_cast<size_t>(oob_num_data_) + static_cast<size_t>(r)] * inv_cnt;
+        }
+        if (!wta && !raw_score && objective_function_ != nullptr) {
+          objective_function_->ConvertOutput(row_buf.data(), row_buf.data());
+        }
+        for (int c = 0; c < K; ++c) {
+          dst[c] = row_buf[static_cast<size_t>(c)];
+        }
+      }
+    }
+  }
+
+  void GetOOBMask(uint8_t* out_bits) const override {
+    if (!oob_enabled_) {
+      Log::Fatal("OOB mask is only available when compute_oob=true.");
+    }
+    if (!oob_bits_.empty()) {
+      std::memcpy(out_bits, oob_bits_.data(), oob_bits_.size());
+    }
+  }
+
   int LeafValueDim() const override { return leaf_value_dim_; }
 
   inline std::string ParserConfigStr() const override {return parser_config_str_;}
@@ -933,6 +986,13 @@ class GBDT : public GBDTBase {
   bool is_constant_hessian_;
   std::unique_ptr<ObjectiveFunction> loaded_objective_;
   bool average_output_;
+  bool rf_winner_take_all_ = false;
+  bool oob_enabled_ = false;
+  data_size_t oob_num_data_ = 0;
+  int oob_num_iters_ = 0;
+  std::vector<double> oob_sum_;
+  std::vector<int32_t> oob_count_;
+  std::vector<uint8_t> oob_bits_;
   bool need_re_bagging_;
   bool balanced_bagging_;
   std::string loaded_parameter_;

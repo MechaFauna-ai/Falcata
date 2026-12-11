@@ -211,6 +211,7 @@ GBDT::GBDT()
       shrinkage_rate_(0.1f),
       num_init_iteration_(0) {
   average_output_ = false;
+  rf_winner_take_all_ = false;
   tree_learner_ = nullptr;
   linear_tree_ = false;
   data_sample_strategy_.reset(nullptr);
@@ -245,6 +246,7 @@ void GBDT::Init(const Config* config, const Dataset* train_data, const Objective
   early_stopping_min_delta_ = config->early_stopping_min_delta;
   es_first_metric_only_ = config_->first_metric_only;
   shrinkage_rate_ = config_->learning_rate;
+  rf_winner_take_all_ = average_output_ && config_->rf_winner_take_all;
 
   if (config_->device_type == std::string("cuda")) {
     FLC_config_::current_learner = use_cuda_learner;
@@ -1627,6 +1629,7 @@ void GBDT::ResetConfig(const Config* config) {
   }
   early_stopping_round_ = new_config->early_stopping_round;
   shrinkage_rate_ = new_config->learning_rate;
+  rf_winner_take_all_ = average_output_ && new_config->rf_winner_take_all;
   if (leaf_value_dim_ == 1) {
     if (new_config->tree_mode == std::string("vector_leaf") &&
         num_tree_per_iteration_ != 1) {
@@ -1665,6 +1668,7 @@ void GBDT::ResetConfig(const Config* config) {
     if (config_ != nullptr) {
       early_stopping_round_ = config_->early_stopping_round;
       shrinkage_rate_ = config_->learning_rate;
+      rf_winner_take_all_ = average_output_ && config_->rf_winner_take_all;
       if (tree_learner_ != nullptr) {
         tree_learner_->ResetConfig(config_.get());
       }

@@ -16,8 +16,10 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <deque>
 #include <fstream>
+#include <limits>
 #include <memory>
 #include <utility>
 #include <vector>
@@ -64,6 +66,7 @@ class RF : public GBDT {
       tmp_grad_.resize(num_data_);
       tmp_hess_.resize(num_data_);
     }
+    ResetOOB();
   }
 
   /*! \brief A random forest needs each tree to see a different sample of rows or features */
@@ -125,6 +128,7 @@ class RF : public GBDT {
       tmp_grad_.resize(num_data_);
       tmp_hess_.resize(num_data_);
     }
+    ResetOOB();
   }
 
   void Boosting() override {
@@ -298,6 +302,35 @@ class RF : public GBDT {
       }
       // add model
       models_.push_back(std::move(new_tree));
+    }
+    if (config_->compute_oob) {
+      const data_size_t oob_cnt = num_data_ - bag_data_cnt;
+      const int iter_tree_start = static_cast<int>(models_.size()) - num_tree_per_iteration_;
+      #ifdef USE_CUDA
+      if (boosting_on_gpu_) {
+        const data_size_t* dev_oob_ptr = nullptr;
+        if (oob_cnt > 0) {
+          if (data_sample_strategy_->cuda_bag_data_indices().Size() >= static_cast<size_t>(num_data_)) {
+            dev_oob_ptr = data_sample_strategy_->cuda_bag_data_indices().RawData() + bag_data_cnt;
+          } else {
+            if (cuda_oob_idx_tmp_.Size() < static_cast<size_t>(oob_cnt)) {
+              cuda_oob_idx_tmp_.Resize(static_cast<size_t>(oob_cnt));
+            }
+            CopyFromHostToCUDADevice<data_size_t>(
+                cuda_oob_idx_tmp_.RawData(), bag_data_indices.data() + bag_data_cnt,
+                static_cast<size_t>(oob_cnt), __FILE__, __LINE__);
+            dev_oob_ptr = cuda_oob_idx_tmp_.RawData();
+          }
+        }
+        AccumulateOOBIter(iter_tree_start, nullptr, dev_oob_ptr, oob_cnt);
+      } else {
+        const data_size_t* host_oob_ptr = (oob_cnt > 0) ? (bag_data_indices.data() + bag_data_cnt) : nullptr;
+        AccumulateOOBIter(iter_tree_start, host_oob_ptr, nullptr, oob_cnt);
+      }
+      #else
+      const data_size_t* host_oob_ptr = (oob_cnt > 0) ? (bag_data_indices.data() + bag_data_cnt) : nullptr;
+      AccumulateOOBIter(iter_tree_start, host_oob_ptr, nullptr, oob_cnt);
+      #endif  // USE_CUDA
     }
     InvalidateFlatForest();
     ++iter_;
@@ -647,6 +680,12 @@ class RF : public GBDT {
       }
       models_.push_back(std::move(new_tree));
     }
+    if (config_->compute_oob) {
+      const data_size_t oob_cnt = num_data_ - round.bag_cnt;
+      const data_size_t* dev_oob_ptr = (round.bag != nullptr && oob_cnt > 0) ? (round.bag + round.bag_cnt) : nullptr;
+      const int iter_tree_start = static_cast<int>(models_.size()) - num_tree_per_iteration_;
+      AccumulateOOBIter(iter_tree_start, nullptr, dev_oob_ptr, oob_cnt);
+    }
     InvalidateFlatForest();
     ++iter_;
     if (iter_ == config_->num_iterations && forest_rounds_.empty()) {
@@ -862,9 +901,136 @@ class RF : public GBDT {
   std::vector<std::unique_ptr<CUDAVector<data_size_t>>> forest_bags_;
   #endif  // USE_CUDA
 
+  void ResetOOB() {
+    oob_enabled_ = (config_ != nullptr && config_->compute_oob);
+    oob_num_data_ = oob_enabled_ ? num_data_ : 0;
+    oob_num_iters_ = 0;
+    oob_bits_.clear();
+    if (oob_enabled_ && num_data_ > 0 && num_tree_per_iteration_ > 0) {
+      oob_sum_.assign(static_cast<size_t>(num_data_) * static_cast<size_t>(num_tree_per_iteration_), 0.0);
+      oob_count_.assign(static_cast<size_t>(num_data_), 0);
+    } else {
+      oob_sum_.clear();
+      oob_count_.clear();
+    }
+  }
+
+  void AccumulateOOBIter(int iter_tree_start, const data_size_t* host_oob_idx,
+                         const data_size_t* device_oob_idx, data_size_t oob_cnt) {
+    if (!oob_enabled_) {
+      return;
+    }
+    const size_t row_bytes = (static_cast<size_t>(num_data_) + 7u) / 8u;
+    const size_t bit_offset = oob_bits_.size();
+    oob_bits_.resize(bit_offset + row_bytes, 0u);
+    ++oob_num_iters_;
+    if (oob_cnt <= 0) {
+      return;
+    }
+    const int K = num_tree_per_iteration_;
+    const size_t total_buf = static_cast<size_t>(num_data_) * static_cast<size_t>(K);
+    if (oob_iter_buf_.size() < total_buf) {
+      oob_iter_buf_.assign(total_buf, 0.0);
+    }
+    const data_size_t* oob_rows = host_oob_idx;
+    bool scored_on_gpu = false;
+    #ifdef USE_CUDA
+    if (device_oob_idx != nullptr) {
+      scored_on_gpu = true;
+      host_oob_idx_.resize(static_cast<size_t>(oob_cnt));
+      CopyFromCUDADeviceToHost<data_size_t>(host_oob_idx_.data(), device_oob_idx,
+                                            static_cast<size_t>(oob_cnt), __FILE__, __LINE__);
+      oob_rows = host_oob_idx_.data();
+      if (cuda_oob_iter_buf_.Size() < total_buf) {
+        cuda_oob_iter_buf_.Resize(total_buf);
+      }
+      SetCUDAMemory<double>(cuda_oob_iter_buf_.RawData(), 0, total_buf, __FILE__, __LINE__);
+      RestoreTrainOriginalColumnView();
+      bool any_cuda_tree = false;
+      for (int c = 0; c < K; ++c) {
+        const Tree* tree = models_[static_cast<size_t>(iter_tree_start + c)].get();
+        if (dynamic_cast<const CUDATree*>(tree) != nullptr) {
+          tree->AddPredictionToScore(train_data_, device_oob_idx, oob_cnt,
+                                     cuda_oob_iter_buf_.RawData() + static_cast<size_t>(c) * static_cast<size_t>(num_data_));
+          any_cuda_tree = true;
+        }
+      }
+      if (any_cuda_tree) {
+        SynchronizeCUDADevice(__FILE__, __LINE__);
+        CopyFromCUDADeviceToHost<double>(oob_iter_buf_.data(), cuda_oob_iter_buf_.RawData(),
+                                         total_buf, __FILE__, __LINE__);
+      }
+      for (int c = 0; c < K; ++c) {
+        const Tree* tree = models_[static_cast<size_t>(iter_tree_start + c)].get();
+        if (dynamic_cast<const CUDATree*>(tree) == nullptr) {
+          double* col = oob_iter_buf_.data() + static_cast<size_t>(c) * static_cast<size_t>(num_data_);
+          if (tree->num_leaves() <= 1 && !tree->HasLinearMetadata()) {
+            const double val = tree->LeafOutput(0);
+            for (data_size_t i = 0; i < oob_cnt; ++i) {
+              col[oob_rows[i]] = val;
+            }
+          } else {
+            for (data_size_t i = 0; i < oob_cnt; ++i) {
+              col[oob_rows[i]] = 0.0;
+            }
+            tree->AddPredictionToScore(train_data_, oob_rows, oob_cnt, col);
+          }
+        }
+      }
+    }
+    #else
+    (void)device_oob_idx;
+    #endif  // USE_CUDA
+    if (!scored_on_gpu) {
+      for (int c = 0; c < K; ++c) {
+        double* col = oob_iter_buf_.data() + static_cast<size_t>(c) * static_cast<size_t>(num_data_);
+        for (data_size_t i = 0; i < oob_cnt; ++i) {
+          col[oob_rows[i]] = 0.0;
+        }
+        const Tree* tree = models_[static_cast<size_t>(iter_tree_start + c)].get();
+        if (tree->num_leaves() <= 1 && !tree->HasLinearMetadata()) {
+          const double val = tree->LeafOutput(0);
+          for (data_size_t i = 0; i < oob_cnt; ++i) {
+            col[oob_rows[i]] = val;
+          }
+        } else {
+          tree->AddPredictionToScore(train_data_, oob_rows, oob_cnt, col);
+        }
+      }
+    }
+
+    uint8_t* iter_bits = oob_bits_.data() + bit_offset;
+    const bool wta = IsRFWinnerTakeAll();
+    for (data_size_t i = 0; i < oob_cnt; ++i) {
+      const data_size_t r = oob_rows[i];
+      iter_bits[static_cast<size_t>(r) >> 3u] |= static_cast<uint8_t>(1u << (static_cast<unsigned>(r) & 7u));
+      ++oob_count_[static_cast<size_t>(r)];
+      if (wta) {
+        int best_c = 0;
+        double best_v = oob_iter_buf_[static_cast<size_t>(r)];
+        for (int c = 1; c < K; ++c) {
+          const double v = oob_iter_buf_[static_cast<size_t>(c) * static_cast<size_t>(num_data_) +
+                                         static_cast<size_t>(r)];
+          if (v > best_v) {
+            best_v = v;
+            best_c = c;
+          }
+        }
+        oob_sum_[static_cast<size_t>(best_c) * static_cast<size_t>(num_data_) + static_cast<size_t>(r)] += 1.0;
+      } else {
+        for (int c = 0; c < K; ++c) {
+          const size_t idx = static_cast<size_t>(c) * static_cast<size_t>(num_data_) + static_cast<size_t>(r);
+          oob_sum_[idx] += oob_iter_buf_[idx];
+        }
+      }
+    }
+  }
+
   std::vector<score_t> tmp_grad_;
   std::vector<score_t> tmp_hess_;
   std::vector<double> init_scores_;
+  std::vector<double> oob_iter_buf_;
+  std::vector<data_size_t> host_oob_idx_;
   /*! \brief Trees not yet added to the train score, oldest first (rf_lazy_train_score) */
   mutable std::vector<DeferredTrainTree> deferred_train_trees_;
   /*! \brief Whether the train score was read during training (rf_lazy_train_score: then no more deferral) */
@@ -873,6 +1039,8 @@ class RF : public GBDT {
   /*! \brief The init score of every row and class on the device: the residual base of leaf renewal with the
    * device objective (rf_device_objective), only for the objectives that renew */
   CUDAVector<double> cuda_init_score_;
+  CUDAVector<double> cuda_oob_iter_buf_;
+  CUDAVector<data_size_t> cuda_oob_idx_tmp_;
   #endif  // USE_CUDA
 };
 

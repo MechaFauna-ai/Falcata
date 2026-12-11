@@ -1428,6 +1428,41 @@ FALCATA_C_EXPORT int FLC_BoosterGetEval(BoosterHandle handle,
                                           double* out_results);
 
 /*!
+ * \brief Query out-of-bag (OOB) prediction dimensions for a Random Forest trained with ``compute_oob=true``.
+ * \param handle Handle of booster
+ * \param[out] out_num_data Number of training rows (0 if OOB is unavailable)
+ * \param[out] out_num_class Number of outputs per row
+ * \param[out] out_num_iters Number of RF iterations recorded in OOB state
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_BoosterGetOOBInfo(BoosterHandle handle,
+                                           int64_t* out_num_data,
+                                           int* out_num_class,
+                                           int* out_num_iters);
+
+/*!
+ * \brief Copy accumulated out-of-bag (OOB) predictions and per-row OOB tree counts.
+ * \param handle Handle of booster
+ * \param raw_score Non-zero to return raw averaged margins instead of converted predictions
+ * \param[out] out_preds Pre-allocated buffer of length ``num_data * num_class`` (row-major; NaN where ``out_counts[r] == 0``)
+ * \param[out] out_counts Pre-allocated buffer of length ``num_data`` (nullable)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_BoosterGetOOBPredictions(BoosterHandle handle,
+                                                  int raw_score,
+                                                  double* out_preds,
+                                                  int32_t* out_counts);
+
+/*!
+ * \brief Copy packed per-iteration OOB row membership bitset (``num_iters * ((num_data + 7) / 8)`` bytes).
+ * \param handle Handle of booster
+ * \param[out] out_bits Pre-allocated byte buffer
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_BoosterGetOOBMask(BoosterHandle handle,
+                                           uint8_t* out_bits);
+
+/*!
  * \brief Get number of predictions for training data and validation data
  *        (this can be used to support customized evaluation functions).
  * \param handle Handle of booster
