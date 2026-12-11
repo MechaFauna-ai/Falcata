@@ -340,38 +340,31 @@ class RidgeBlender:
         w_init, intercept, best_alpha, cv_scores = self._fit_subset(P, y_arr, sw)
 
         # Prune members below min_weight (relative L1 weight share) and refit on the kept subset.
+        # Preserve legitimate all-zero solutions (e.g., constant targets with intercept, or
+        # non-negative fits when all members are negatively correlated with the target).
         total_abs = float(np.sum(np.abs(w_init)))
-        if self.min_weight > 0.0 and total_abs > 0.0:
-            rel = np.abs(w_init) / total_abs
-            kept = np.flatnonzero(rel >= self.min_weight)
-            if kept.size == 0:
-                kept = np.array([int(np.argmax(np.abs(w_init)))], dtype=np.int64)
-        elif total_abs > 0.0:
-            kept = np.flatnonzero(np.abs(w_init) > 0.0)
-            if kept.size == 0:
-                kept = np.arange(k, dtype=np.int64)
-        else:
-            # Degenerate constant target / zero signal: fall back to uniform weights.
-            kept = np.arange(k, dtype=np.int64)
-            w_init = np.full(k, 1.0 / k, dtype=np.float64)
-
-        if kept.size < k:
-            w_kept, intercept, best_alpha, cv_scores = self._fit_subset(P[:, kept], y_arr, sw)
-            # Guard against degenerate zeroing on refit.
-            if float(np.sum(np.abs(w_kept))) <= 0.0:
-                w_kept = w_init[kept]
+        if total_abs <= 0.0:
             w_full = np.zeros(k, dtype=np.float64)
-            w_full[kept] = w_kept
+            active_mask = np.zeros(k, dtype=bool)
         else:
-            w_full = w_init.copy()
+            if self.min_weight > 0.0:
+                rel = np.abs(w_init) / total_abs
+                kept = np.flatnonzero(rel >= self.min_weight)
+                if kept.size == 0:
+                    kept = np.array([int(np.argmax(np.abs(w_init)))], dtype=np.int64)
+            else:
+                kept = np.flatnonzero(np.abs(w_init) > 0.0)
 
-        # Recompute kept/dropped after refit (in case non-negative refit zeroed another member).
-        active_mask = np.abs(w_full) > 0.0
-        if not np.any(active_mask):
-            w_full[:] = 1.0 / k
-            active_mask[:] = True
+            if 0 < kept.size < k:
+                w_kept, intercept, best_alpha, cv_scores = self._fit_subset(P[:, kept], y_arr, sw)
+                w_full = np.zeros(k, dtype=np.float64)
+                w_full[kept] = w_kept
+            else:
+                w_full = w_init.copy()
 
-        if self.normalize_weights:
+            active_mask = np.abs(w_full) > 0.0
+
+        if self.normalize_weights and np.any(active_mask):
             w_sum = float(np.sum(w_full))
             if abs(w_sum) > 1e-12:
                 w_full = w_full / w_sum

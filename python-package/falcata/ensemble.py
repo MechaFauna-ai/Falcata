@@ -958,6 +958,13 @@ class Ensemble:
         niters = self._effective_num_iterations(use_best_iteration)
         if aggregate == "margin_mean":
             if weights is None and self.member_weights_ is not None:
+                if self._weight_space == "prob":
+                    raise FalcataError(
+                        "to_booster(aggregate='margin_mean') cannot export probability-space weights "
+                        "fitted with space='prob' because a merged Booster combines raw margins "
+                        "(sigmoid(sum(w * margin)) != sum(w * sigmoid(margin))). Refit weights with "
+                        "space='margin' or pass explicit weights."
+                    )
                 if abs(self.weight_intercept_) > 1e-12:
                     raise FalcataError(
                         "to_booster() cannot represent a nonzero weight_intercept_; refit weights with "
@@ -968,6 +975,8 @@ class Ensemble:
                     if self.kept_indices_ is not None
                     else np.flatnonzero(np.abs(self.member_weights_) > 0.0)
                 )
+                if kept.size == 0:
+                    raise FalcataError("to_booster() cannot export an ensemble with zero kept members.")
                 kept_idx = [int(i) for i in kept]
                 kept_boosters = [self.boosters_[i] for i in kept_idx]
                 kept_weights = [float(self.member_weights_[i]) for i in kept_idx]
@@ -1070,7 +1079,8 @@ class Ensemble:
                     "aggregate='margin_mean' requires all binary/focal members to share the same sigmoid; "
                     "use aggregate='prob_mean' or members=True instead."
                 )
-            if not has_iter_range:
+            has_nonzero_weights = bool(np.any(np.abs(w_arr) > 0.0))
+            if not has_iter_range and has_nonzero_weights:
                 if weights is None:
                     bst = self._merged_margin_cache.get(use_best_iteration)
                     if bst is None:

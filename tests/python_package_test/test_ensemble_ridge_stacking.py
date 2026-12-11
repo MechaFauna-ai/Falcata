@@ -80,10 +80,15 @@ def test_ridge_blender_collinear_unconstrained_weights_and_edge_cases():
     assert abs(b_unc.intercept_ - 1.5) < 0.1
     assert abs(float(np.sum(b_unc.weights_)) - 2.0) < 0.1
 
-    # Constant target should never crash or produce NaNs
-    y_const = np.full(200, 3.0)
-    b_const = flc.RidgeBlender().fit(P[:200], y_const)
-    assert np.all(np.isfinite(b_const.predict(P[:200])))
+    # Constant target with intercept must preserve exact zero-weight / intercept-only solution
+    P_small = np.array([[1.0, 2.0], [2.0, 1.0], [3.0, 4.0], [4.0, 3.0]], dtype=np.float64)
+    y_const = np.full(4, 3.0)
+    b_const = flc.RidgeBlender(non_negative=True, fit_intercept=True).fit(P_small, y_const)
+    assert b_const.weights_ is not None
+    assert b_const.kept_indices_ is not None
+    np.testing.assert_allclose(b_const.weights_, 0.0, atol=1e-12)
+    assert b_const.kept_indices_.size == 0
+    np.testing.assert_allclose(b_const.predict(P_small), y_const, atol=1e-12)
 
     P_nan = P.copy()
     P_nan[0, 0] = np.nan
@@ -194,8 +199,17 @@ def test_ensemble_fit_weights_binary_prob_and_intercept_guard():
     brier_ridge = float(np.mean((p_ridge - y_te) ** 2))
     assert brier_ridge < brier_eq
 
+    # Probability-space weights must not be silently exported as a margin-mean merged Booster
+    with pytest.raises(flc.basic.FalcataError, match="space='prob'"):
+        ens.to_booster()
+
+    # Refitting in margin space enables exact pruned Booster export
+    ens.fit_weights(X_va, y_va, non_negative=True, min_weight=0.05, fit_intercept=False, space="margin")
+    merged = ens.to_booster()
+    np.testing.assert_allclose(merged.predict(X_te), ens.predict(X_te), rtol=1e-6, atol=1e-6)
+
     # Nonzero intercept cannot be baked into to_booster() silently
-    ens.fit_weights(X_va, y_va, non_negative=True, min_weight=0.0, fit_intercept=True, space="prob")
+    ens.fit_weights(X_va, y_va, non_negative=True, min_weight=0.0, fit_intercept=True, space="margin")
     if abs(ens.weight_intercept_) > 1e-12:
         with pytest.raises(flc.basic.FalcataError, match="weight_intercept_"):
             ens.to_booster()
