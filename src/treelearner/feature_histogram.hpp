@@ -328,14 +328,45 @@ class FeatureHistogram {
     data_size_t best_lc = 0, best_rc = 0;
     double best_lout = 0.0, best_rout = 0.0;
 
-    double obs_lg = 0.0;
-    double obs_lh = 0.0;
     const int last_thr = (meta_->missing_type == MissingType::NaN) ? (num_bin - 3) : (num_bin - 2);
+    if (last_thr < 0) {
+      return;
+    }
+    const bool use_rand = meta_->config->extra_trees;
+    int rand_thr = 0;
+    if (use_rand && last_thr > 0) {
+      rand_thr = meta_->rand.NextInt(0, last_thr + 1);
+    }
+
+    // Precompute forward prefix sums so FP accumulation matches the CUDA
+    // forward sweep while letting us iterate thresholds in descending order
+    // (required by AdvancedFeatureConstraints / CumulativeFeatureConstraint).
+    std::vector<double> prefix_obs_g(static_cast<size_t>(last_thr + 1), 0.0);
+    std::vector<double> prefix_obs_h(static_cast<size_t>(last_thr + 1), 0.0);
+    double run_g = 0.0;
+    double run_h = 0.0;
     for (int t = 0; t <= last_thr; ++t) {
       if (t != mbin) {
-        obs_lg += bin_g[static_cast<size_t>(t)];
-        obs_lh += bin_h[static_cast<size_t>(t)];
+        run_g += bin_g[static_cast<size_t>(t)];
+        run_h += bin_h[static_cast<size_t>(t)];
       }
+      prefix_obs_g[static_cast<size_t>(t)] = run_g;
+      prefix_obs_h[static_cast<size_t>(t)] = run_h;
+    }
+
+    const bool use_mc =
+        (constraints != nullptr && (meta_->monotone_type != 0 || !meta_->config->monotone_constraints.empty()));
+    const bool constraint_update_necessary = use_mc && constraints->ConstraintDifferentDependingOnThreshold();
+    if (use_mc) {
+      constraints->InitCumulativeConstraints(true);
+    }
+
+    for (int t = last_thr; t >= 0; --t) {
+      if (use_rand && t != rand_thr) {
+        continue;
+      }
+      const double obs_lg = prefix_obs_g[static_cast<size_t>(t)];
+      const double obs_lh = prefix_obs_h[static_cast<size_t>(t)];
       const double obs_rh = obs_h - obs_lh;
       if (!(obs_lh > kEpsilon) || !(obs_rh > kEpsilon)) {
         continue;
@@ -350,12 +381,17 @@ class FeatureHistogram {
       if (lc < min_data || rc < min_data || lh < min_hess || rh < min_hess) {
         continue;
       }
-      const bool use_mc = (constraints != nullptr && (meta_->monotone_type != 0 || !meta_->config->monotone_constraints.empty()));
+      if (constraint_update_necessary) {
+        constraints->Update(t + 1);
+      }
       double lout = calc_output(lg, lh, lc);
       double rout = calc_output(rg, rh, rc);
       if (use_mc) {
         const BasicConstraint lcons = constraints->LeftToBasicConstraint();
         const BasicConstraint rcons = constraints->RightToBasicConstraint();
+        if (lcons.min > lcons.max || rcons.min > rcons.max) {
+          continue;
+        }
         if (lout < lcons.min) lout = lcons.min;
         if (lout > lcons.max) lout = lcons.max;
         if (rout < rcons.min) rout = rcons.min;
@@ -366,7 +402,7 @@ class FeatureHistogram {
       }
       const double gain = GetLeafGainGivenOutput<true>(lg, lh, l1, l2, lout) +
                           GetLeafGainGivenOutput<true>(rg, rh, l1, l2, rout);
-      if (gain > best_gain) {
+      if (gain > best_gain || (best_thr >= 0 && gain == best_gain && t < best_thr)) {
         best_gain = gain;
         best_thr = t;
         best_default_left = go_left;
@@ -384,7 +420,7 @@ class FeatureHistogram {
       is_splittable_ = true;
       output->threshold = static_cast<uint32_t>(best_thr);
       output->default_left = best_default_left;
-      output->gain = (best_gain - parent_gain) * meta_->penalty;
+      output->gain = (best_gain - min_gain_shift) * meta_->penalty;
       output->left_sum_gradient = best_lg;
       output->left_sum_hessian = best_lh - kEpsilon;
       output->left_count = best_lc;
