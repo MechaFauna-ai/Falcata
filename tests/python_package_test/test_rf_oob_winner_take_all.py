@@ -240,3 +240,157 @@ def test_rf_oob_score_and_permutation_importance(device, task):
     assert imp.shape == (6,)
     # Features 0 and 1 carry all true signal; features 2..5 are pure Gaussian noise.
     assert min(imp[0], imp[1]) > max(imp[2:]) + 0.02
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=cuda_only)])
+def test_rf_winner_take_all_validation_eval_and_custom_feval_match_predict(device):
+    X, y = _make_multiclass_data(n=900, num_class=4, seed=88)
+    X_tr, y_tr = X[:600], y[:600]
+    X_va, y_va = X[600:], y[600:]
+    dtr = flc.Dataset(X_tr, label=y_tr)
+    dva = flc.Dataset(X_va, label=y_va, reference=dtr)
+
+    feval_last_preds = {}
+
+    def custom_eval(preds, dataset):
+        feval_last_preds["preds"] = np.asarray(preds, dtype=np.float64)
+        err = float(np.mean(np.argmax(feval_last_preds["preds"], axis=1) != dataset.get_label()))
+        return "custom_err", err, False
+
+    evals_result = {}
+    bst = flc.train(
+        {
+            "boosting": "rf",
+            "device": device,
+            "objective": "multiclass",
+            "num_class": 4,
+            "metric": ["multi_error", "multi_logloss"],
+            "num_leaves": 31,
+            "min_data_in_leaf": 10,
+            "bagging_freq": 1,
+            "bagging_fraction": 0.7,
+            "feature_fraction": 0.8,
+            "rf_winner_take_all": True,
+            "bagging_seed": 21,
+            "feature_fraction_seed": 22,
+            "verbosity": -1,
+        },
+        dtr,
+        num_boost_round=15,
+        valid_sets=[dva],
+        valid_names=["valid"],
+        feval=custom_eval,
+        callbacks=[flc.record_evaluation(evals_result)],
+    )
+    preds = bst.predict(X_va)
+    # Custom feval (backed by GetPredictAt) must receive exact hard-vote probabilities.
+    np.testing.assert_allclose(feval_last_preds["preds"], preds, rtol=1e-12, atol=1e-12)
+    # Built-in validation multi_error (counts ties against true class) and multi_logloss must match hard-vote predict().
+    true_probs = preds[np.arange(len(y_va)), y_va.astype(int)]
+    expected_err = float(np.mean(np.sum(preds >= true_probs[:, None], axis=1) > 1))
+    eps = 1e-15
+    expected_ll = float(-np.mean(np.log(np.clip(true_probs, eps, 1.0))))
+    np.testing.assert_allclose(evals_result["valid"]["multi_error"][-1], expected_err, rtol=1e-10, atol=1e-10)
+    np.testing.assert_allclose(evals_result["valid"]["multi_logloss"][-1], expected_ll, rtol=1e-6, atol=1e-6)
+
+
+def test_oob_feature_importance_handles_single_leaf_trees():
+    rng = np.random.default_rng(12)
+    X = rng.normal(size=(120, 4)).astype(np.float32)
+    y = rng.normal(size=120).astype(np.float32)
+    bst = flc.train(
+        {
+            "boosting": "rf",
+            "device": "cpu",
+            "objective": "regression",
+            "num_leaves": 15,
+            "min_data_in_leaf": 200,  # forces every tree to be a single-leaf root
+            "bagging_freq": 1,
+            "bagging_fraction": 0.65,
+            "compute_oob": True,
+            "verbosity": -1,
+        },
+        flc.Dataset(X, label=y),
+        num_boost_round=10,
+    )
+    imp = bst.oob_feature_importance(X, y, n_repeats=1, seed=3)
+    assert imp.shape == (4,)
+    np.testing.assert_allclose(imp, 0.0, atol=1e-12)
+
+
+@pytest.mark.parametrize(
+    "obj_params",
+    [
+        {"objective": "poisson"},
+        {"objective": "regression", "reg_sqrt": True},
+    ],
+)
+def test_oob_feature_importance_preserves_non_identity_output_transform(obj_params):
+    rng = np.random.default_rng(45)
+    n = 600
+    X = rng.normal(size=(n, 4)).astype(np.float32)
+    # Feature 0 is pure signal, features 1..3 are unused/noise; labels strictly positive.
+    y = np.exp(0.8 * X[:, 0] + 1.0 + rng.normal(scale=0.1, size=n)).astype(np.float32)
+    bst = flc.train(
+        {
+            "boosting": "rf",
+            "device": "cpu",
+            **obj_params,
+            "num_leaves": 15,
+            "min_data_in_leaf": 15,
+            "bagging_freq": 1,
+            "bagging_fraction": 0.65,
+            "compute_oob": True,
+            "bagging_seed": 11,
+            "verbosity": -1,
+        },
+        flc.Dataset(X, label=y),
+        num_boost_round=25,
+    )
+    # Permuting an unused/independent noise column must not yield a fake transform-mismatch delta.
+    imp = bst.oob_feature_importance(X, y, n_repeats=2, seed=5)
+    assert imp[0] > max(imp[1:]) + 0.1
+    assert abs(imp[3]) < 0.25 * imp[0]
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=cuda_only)])
+@pytest.mark.parametrize("wta", [False, True])
+def test_rf_oob_rollback_one_iter_reverses_oob_state(device, wta):
+    X, y = _make_multiclass_data(n=500, num_class=3, seed=64)
+    params = {
+        "boosting": "rf",
+        "device": device,
+        "objective": "multiclass",
+        "num_class": 3,
+        "num_leaves": 15,
+        "min_data_in_leaf": 10,
+        "bagging_freq": 1,
+        "bagging_fraction": 0.65,
+        "feature_fraction": 0.8,
+        "compute_oob": True,
+        "rf_winner_take_all": wta,
+        "bagging_seed": 31,
+        "feature_fraction_seed": 32,
+        "verbosity": -1,
+    }
+    # Train 9 rounds and compare against 10 rounds rolled back by 1.
+    d9 = flc.Dataset(X, label=y)
+    b9 = flc.Booster(params, d9)
+    for _ in range(9):
+        b9.update()
+    p9, m9 = b9.oob_predictions(raw_score=False)
+
+    d10 = flc.Dataset(X, label=y)
+    b10 = flc.Booster(params, d10)
+    for _ in range(10):
+        b10.update()
+    b10.rollback_one_iter()
+    p10_rb, m10_rb = b10.oob_predictions(raw_score=False)
+
+    assert m10_rb.shape == m9.shape
+    np.testing.assert_array_equal(m10_rb, m9)
+    valid = ~np.isnan(p9[:, 0])
+    np.testing.assert_allclose(p10_rb[valid], p9[valid], rtol=1e-10, atol=1e-10)
+    # Also verify oob_feature_importance works cleanly after rollback (tree count matches mask rows).
+    imp = b10.oob_feature_importance(X, y, n_repeats=1, seed=9)
+    assert imp.shape == (6,)

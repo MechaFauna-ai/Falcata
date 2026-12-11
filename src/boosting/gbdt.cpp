@@ -1239,6 +1239,57 @@ std::vector<double> GBDT::EvalOneMetric(const Metric* metric, const double* scor
   #endif  // USE_CUDA
 }
 
+const double* GBDT::GetEvalScoreForDataset(
+    int data_idx, bool* score_is_probabilities, bool* score_on_host) const {
+  *score_is_probabilities = false;
+  *score_on_host = !boosting_on_gpu_;
+  if (data_idx == 0) {
+    return train_score_updater_->score();
+  }
+  return valid_score_updater_[data_idx - 1]->score();
+}
+
+std::vector<double> GBDT::EvalOneMetricForDataset(const Metric* metric, int data_idx) const {
+  bool score_is_probabilities = false;
+  bool score_on_host = !boosting_on_gpu_;
+  const double* score = GetEvalScoreForDataset(data_idx, &score_is_probabilities, &score_on_host);
+  const data_size_t num_data =
+      (data_idx == 0) ? train_score_updater_->num_data() : valid_score_updater_[data_idx - 1]->num_data();
+  if (!score_is_probabilities && score_on_host == !boosting_on_gpu_) {
+    return EvalOneMetric(metric, score, num_data);
+  }
+  const ObjectiveFunction* eval_obj = score_is_probabilities ? nullptr : objective_function_;
+  #ifdef USE_CUDA
+  const bool evaluation_on_cuda = metric->IsCUDAMetric();
+  if (!score_on_host && !evaluation_on_cuda) {
+    const size_t total_size = static_cast<size_t>(num_data) * static_cast<size_t>(NumOutputPerIteration());
+    if (total_size > host_score_.size()) {
+      host_score_.resize(total_size, 0.0f);
+    }
+    if (!metric_transfer_scope_active_ || metric_transferred_source_ != score ||
+        metric_transferred_size_ != total_size) {
+      CopyFromCUDADeviceToHost<double>(host_score_.data(), score, total_size, __FILE__, __LINE__);
+      metric_transferred_source_ = score;
+      metric_transferred_size_ = total_size;
+    }
+    return metric->Eval(host_score_.data(), eval_obj);
+  } else if (score_on_host && evaluation_on_cuda) {
+    const size_t total_size = static_cast<size_t>(num_data) * static_cast<size_t>(NumOutputPerIteration());
+    if (total_size > cuda_score_.Size()) {
+      cuda_score_.Resize(total_size);
+    }
+    if (!metric_transfer_scope_active_ || metric_transferred_source_ != score ||
+        metric_transferred_size_ != total_size) {
+      CopyFromHostToCUDADevice<double>(cuda_score_.RawData(), score, total_size, __FILE__, __LINE__);
+      metric_transferred_source_ = score;
+      metric_transferred_size_ = total_size;
+    }
+    return metric->Eval(cuda_score_.RawData(), eval_obj);
+  }
+  #endif  // USE_CUDA
+  return metric->Eval(score, eval_obj);
+}
+
 std::string GBDT::OutputMetric(int iter) {
 #ifdef USE_CUDA
   MetricScoreTransferScope transfer_scope(this);
@@ -1251,7 +1302,7 @@ std::string GBDT::OutputMetric(int iter) {
   if (need_output) {
     for (auto& sub_metric : training_metrics_) {
       auto name = sub_metric->GetName();
-      auto scores = EvalOneMetric(sub_metric, train_score_updater_->score(), train_score_updater_->num_data());
+      auto scores = EvalOneMetricForDataset(sub_metric, 0);
       for (size_t k = 0; k < name.size(); ++k) {
         std::stringstream tmp_buf;
         tmp_buf << "Iteration:" << iter
@@ -1268,7 +1319,7 @@ std::string GBDT::OutputMetric(int iter) {
   if (need_output || early_stopping_round_ > 0) {
     for (size_t i = 0; i < valid_metrics_.size(); ++i) {
       for (size_t j = 0; j < valid_metrics_[i].size(); ++j) {
-        auto test_scores = EvalOneMetric(valid_metrics_[i][j], valid_score_updater_[i]->score(), valid_score_updater_[i]->num_data());
+        auto test_scores = EvalOneMetricForDataset(valid_metrics_[i][j], static_cast<int>(i) + 1);
         auto name = valid_metrics_[i][j]->GetName();
         for (size_t k = 0; k < name.size(); ++k) {
           std::stringstream tmp_buf;
@@ -1315,7 +1366,7 @@ std::vector<double> GBDT::GetEvalAt(int data_idx) const {
   std::vector<double> ret;
   if (data_idx == 0) {
     for (auto& sub_metric : training_metrics_) {
-      auto scores = EvalOneMetric(sub_metric, train_score_updater_->score(), train_score_updater_->num_data());
+      auto scores = EvalOneMetricForDataset(sub_metric, 0);
       for (auto score : scores) {
         ret.push_back(score);
       }
@@ -1323,7 +1374,7 @@ std::vector<double> GBDT::GetEvalAt(int data_idx) const {
   } else {
     auto used_idx = data_idx - 1;
     for (size_t j = 0; j < valid_metrics_[used_idx].size(); ++j) {
-      auto test_scores = EvalOneMetric(valid_metrics_[used_idx][j], valid_score_updater_[used_idx]->score(), valid_score_updater_[used_idx]->num_data());
+      auto test_scores = EvalOneMetricForDataset(valid_metrics_[used_idx][j], data_idx);
       for (auto score : test_scores) {
         ret.push_back(score);
       }
@@ -1381,6 +1432,19 @@ void GBDT::PredictContribByMapInRange(const std::unordered_map<int, double>& fea
 
 void GBDT::GetPredictAt(int data_idx, double* out_result, int64_t* out_len) {
   CHECK(data_idx >= 0 && data_idx <= static_cast<int>(valid_score_updater_.size()));
+
+  if (IsRFWinnerTakeAll()) {
+    bool score_is_probabilities = false;
+    bool score_on_host = true;
+    const double* probs = GetEvalScoreForDataset(data_idx, &score_is_probabilities, &score_on_host);
+    if (score_is_probabilities) {
+      const data_size_t num_data =
+          (data_idx == 0) ? train_score_updater_->num_data() : valid_score_updater_[data_idx - 1]->num_data();
+      *out_len = static_cast<int64_t>(num_data) * num_class_;
+      std::memcpy(out_result, probs, static_cast<size_t>(*out_len) * sizeof(double));
+      return;
+    }
+  }
 
   const double* raw_scores = nullptr;
   data_size_t num_data = 0;

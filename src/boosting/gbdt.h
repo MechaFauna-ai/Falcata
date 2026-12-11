@@ -803,9 +803,18 @@ class GBDT : public GBDTBase {
 
   /*!
   * \brief eval results for one metric
-
   */
   virtual std::vector<double> EvalOneMetric(const Metric* metric, const double* score, const data_size_t num_data) const;
+
+  /*!
+  * \brief Return the score buffer used to evaluate or predict on data_idx (0=train, >0=valid).
+  *        Subclasses (e.g., RF with rf_winner_take_all) may override to supply already-converted
+  *        hard-vote probabilities on host.
+  */
+  virtual const double* GetEvalScoreForDataset(
+      int data_idx, bool* score_is_probabilities, bool* score_on_host) const;
+
+  std::vector<double> EvalOneMetricForDataset(const Metric* metric, int data_idx) const;
 
 #ifdef USE_CUDA
   // Transfer reuse is valid only while evaluating an unchanged set of scores.

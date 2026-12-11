@@ -8277,15 +8277,65 @@ class Booster:
 
         dump = self.dump_model()
         objective = str(dump.get("objective", ""))
+        obj_tokens = objective.split()
+        obj_name = obj_tokens[0] if obj_tokens else ""
         num_class = int(dump.get("num_class", 1))
         is_wta = bool(dump.get("rf_winner_take_all", False)) and num_class > 1
-        is_binary = num_class == 1 and (objective.startswith("binary") or objective.startswith("cross_entropy"))
         sigmoid = 1.0
-        if is_binary and "sigmoid:" in objective:
-            try:
-                sigmoid = float(objective.split("sigmoid:", maxsplit=1)[1].split(maxsplit=1)[0])
-            except (IndexError, ValueError):
-                sigmoid = 1.0
+        for tok in obj_tokens[1:]:
+            if tok.startswith("sigmoid:"):
+                try:
+                    sigmoid = float(tok.split(":", maxsplit=1)[1])
+                except ValueError:
+                    sigmoid = 1.0
+
+        def _stable_sigmoid(z: np.ndarray) -> np.ndarray:
+            zc = np.clip(z, -500.0, 500.0)
+            return np.where(zc >= 0.0, 1.0 / (1.0 + np.exp(-zc)), np.exp(zc) / (1.0 + np.exp(zc)))
+
+        def _convert_output(raw: np.ndarray) -> np.ndarray:
+            converted: Optional[np.ndarray] = None
+            if num_class == 1:
+                if obj_name in ("binary", "binary_focal", "cross_entropy", "xentropy"):
+                    converted = _stable_sigmoid(raw * sigmoid)
+                elif obj_name in ("cross_entropy_lambda", "xentlambda"):
+                    converted = np.where(
+                        raw > 0.0,
+                        raw + np.log1p(np.exp(-np.clip(raw, 0.0, 500.0))),
+                        np.log1p(np.exp(np.clip(raw, -500.0, 0.0))),
+                    )
+                elif obj_name in ("poisson", "gamma", "tweedie"):
+                    converted = np.exp(np.clip(raw, -500.0, 500.0))
+                elif obj_name in (
+                    "regression",
+                    "regression_l2",
+                    "regression_l1",
+                    "huber",
+                    "fair",
+                    "quantile",
+                    "mape",
+                    "l2",
+                    "l1",
+                ):
+                    converted = np.copysign(raw * raw, raw) if "sqrt" in obj_tokens else raw
+                elif obj_name in ("", "none", "lambdarank", "rank_xendcg", "xe_ndcg_mart"):
+                    converted = raw
+            elif is_wta or obj_name in ("multiregression", "multi_rmse"):
+                converted = raw
+            elif obj_name in ("multiclassova", "ova", "ovr"):
+                converted = _stable_sigmoid(raw * sigmoid)
+            elif obj_name in ("multiclass", "softmax"):
+                if "class_share" in obj_tokens:
+                    pos_mc = np.maximum(raw, 0.0)
+                    denom = np.sum(pos_mc, axis=1, keepdims=True)
+                    converted = np.where(denom > 0.0, pos_mc / np.where(denom > 0.0, denom, 1.0), 1.0 / num_class)
+                else:
+                    shifted = raw - np.max(raw, axis=1, keepdims=True)
+                    exp_s = np.exp(shifted)
+                    converted = exp_s / np.sum(exp_s, axis=1, keepdims=True)
+            if converted is None:
+                raise FalcataError(f"oob_feature_importance does not support objective '{objective}'.")
+            return converted
 
         tree_infos = dump.get("tree_info", [])
         num_trees = t_iters * num_class
@@ -8295,6 +8345,8 @@ class Booster:
         def _extract_leaf_table(node: Dict[str, Any], out: Dict[int, float]) -> None:
             if "leaf_index" in node:
                 out[int(node["leaf_index"])] = float(node["leaf_value"])
+            elif "leaf_value" in node:
+                out[0] = float(node["leaf_value"])
             else:
                 _extract_leaf_table(node["left_child"], out)
                 _extract_leaf_table(node["right_child"], out)
@@ -8322,14 +8374,7 @@ class Booster:
                 for t_idx in range(t_iters):
                     acc += leaf_tables[t_idx][leaves[:, t_idx]] * mask_f[t_idx]
                 out = np.full(n_rows, np.nan, dtype=np.float64)
-                out[has_oob] = acc[has_oob] / oob_counts[has_oob]
-                if is_binary:
-                    z = out[has_oob] * sigmoid
-                    out[has_oob] = np.where(
-                        z >= 0.0,
-                        1.0 / (1.0 + np.exp(-np.clip(z, -500.0, 500.0))),
-                        np.exp(np.clip(z, -500.0, 500.0)) / (1.0 + np.exp(np.clip(z, -500.0, 500.0))),
-                    )
+                out[has_oob] = _convert_output(acc[has_oob] / oob_counts[has_oob])
                 return out
 
             acc_mc = np.zeros((n_rows, num_class), dtype=np.float64)
@@ -8345,16 +8390,7 @@ class Booster:
                 else:
                     acc_mc += iter_scores * mask_f[t_idx][:, None]
             out_mc = np.full((n_rows, num_class), np.nan, dtype=np.float64)
-            out_mc[has_oob] = acc_mc[has_oob] / oob_counts[has_oob, None]
-            if not is_wta:
-                if "class_share" in objective:
-                    pos_mc = np.maximum(out_mc[has_oob], 0.0)
-                    denom = np.sum(pos_mc, axis=1, keepdims=True)
-                    out_mc[has_oob] = np.where(denom > 0.0, pos_mc / np.where(denom > 0.0, denom, 1.0), 1.0 / num_class)
-                else:
-                    shifted = out_mc[has_oob] - np.max(out_mc[has_oob], axis=1, keepdims=True)
-                    exp_s = np.exp(shifted)
-                    out_mc[has_oob] = exp_s / np.sum(exp_s, axis=1, keepdims=True)
+            out_mc[has_oob] = _convert_output(acc_mc[has_oob] / oob_counts[has_oob, None])
             return out_mc
 
         base_preds, _ = self.oob_predictions(raw_score=False)
