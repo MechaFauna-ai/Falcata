@@ -96,6 +96,9 @@ void GBDT::WriteModelJsonHeader(std::ostream* str_buf) const {
   }
 
   *str_buf << "\"average_output\":" << (average_output_ ? "true" : "false") << ",\n";
+  if (rf_winner_take_all_) {
+    *str_buf << "\"rf_winner_take_all\":true,\n";
+  }
 
   *str_buf << "\"feature_names\":[";
   for (size_t i = 0; i < feature_names_.size(); ++i) {
@@ -654,6 +657,9 @@ std::string GBDT::SaveModelToString(int start_iteration, int num_iteration, int 
   if (average_output_) {
     header.append("average_output\n");
   }
+  if (rf_winner_take_all_) {
+    header.append("rf_winner_take_all\n");
+  }
 
   header.append("feature_names=");
   append_joined_strings(feature_names_, &header);
@@ -969,6 +975,7 @@ bool GBDT::LoadModelFromString(const char* buffer, size_t len) {
   if (key_vals.count("average_output")) {
     average_output_ = true;
   }
+  rf_winner_take_all_ = (key_vals.count("rf_winner_take_all") > 0);
 
   // get feature names
   if (key_vals.count("feature_names")) {
@@ -1174,6 +1181,15 @@ std::unique_ptr<Boosting> GBDT::Clone(int start_iteration, int num_iteration) co
   cloned->label_idx_ = label_idx_;
   cloned->max_feature_idx_ = max_feature_idx_;
   cloned->average_output_ = average_output_;
+  cloned->rf_winner_take_all_ = rf_winner_take_all_;
+  if (oob_enabled_ && start_iteration == 0 && (num_iteration <= 0 || num_iteration >= oob_num_iters_)) {
+    cloned->oob_enabled_ = oob_enabled_;
+    cloned->oob_num_data_ = oob_num_data_;
+    cloned->oob_num_iters_ = oob_num_iters_;
+    cloned->oob_sum_ = oob_sum_;
+    cloned->oob_count_ = oob_count_;
+    cloned->oob_bits_ = oob_bits_;
+  }
   cloned->feature_names_ = feature_names_;
   cloned->monotone_constraints_ = monotone_constraints_;
   cloned->feature_infos_ = feature_infos_;

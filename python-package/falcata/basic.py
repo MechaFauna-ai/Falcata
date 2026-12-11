@@ -5087,6 +5087,9 @@ class Booster:
         except Exception:
             _LIB.FLC_BoosterFree(new_handle)
             raise
+        train_set = self.__dict__.get("train_set")
+        if train_set is not None and self.params.get("compute_oob") and train_set.get_label() is not None:
+            self._oob_labels = np.array(train_set.get_label(), dtype=np.float64, copy=True)
         self._replace_model_handle(new_handle)
         self.__num_class = out_num_class.value
         self.pandas_categorical = deepcopy(self.pandas_categorical)
@@ -5214,6 +5217,9 @@ class Booster:
             Booster without Datasets.
         """
         if self.__dict__.get("train_set") is not None:
+            # Preserve training labels for zero-arg Booster.oob_score() when compute_oob=True.
+            if self.params.get("compute_oob") and self.train_set.get_label() is not None:
+                self._oob_labels = np.array(self.train_set.get_label(), dtype=np.float64, copy=True)
             # The native training booster keeps pointers to its Datasets, which are freed with them: detach it
             # first by cloning the model in memory (as ``train()`` does with ``keep_training_booster=False``), so a
             # later update(), reset_parameter() or eval_train() fails cleanly instead of reading the freed Datasets.
@@ -8033,6 +8039,378 @@ class Booster:
             return result.astype(np.int32)
         else:
             return result
+
+    def oob_predictions(self, raw_score: bool = False) -> Tuple[np.ndarray, np.ndarray]:
+        """Return accumulated out-of-bag (OOB) predictions and per-row OOB tree counts.
+
+        Requires a Random Forest model trained with ``boosting='rf'`` and ``compute_oob=True``.
+
+        Parameters
+        ----------
+        raw_score : bool, optional (default=False)
+            If True, return raw averaged tree outputs instead of converted predictions
+            (for ``rf_winner_take_all=True``, vote frequencies are always returned).
+
+        Returns
+        -------
+        preds : numpy.ndarray
+            OOB predictions of shape ``(num_data,)`` (regression/binary) or ``(num_data, num_class)``
+            (multiclass). Rows that were never out-of-bag contain ``NaN``.
+        oob_counts : numpy.ndarray
+            1-D ``int32`` array of length ``num_data`` giving the number of RF iterations
+            in which each row was out-of-bag.
+        """
+        num_data = ctypes.c_int64(0)
+        num_class = ctypes.c_int(0)
+        num_iters = ctypes.c_int(0)
+        _safe_call(
+            _LIB.FLC_BoosterGetOOBInfo(
+                self._handle,
+                ctypes.byref(num_data),
+                ctypes.byref(num_class),
+                ctypes.byref(num_iters),
+            )
+        )
+        n = int(num_data.value)
+        c = int(num_class.value)
+        if n <= 0 or int(num_iters.value) <= 0:
+            raise FalcataError("OOB predictions are not available. Train with boosting='rf' and compute_oob=True.")
+        preds: np.ndarray = np.empty(n * c, dtype=np.float64)
+        counts = np.empty(n, dtype=np.int32)
+        _safe_call(
+            _LIB.FLC_BoosterGetOOBPredictions(
+                self._handle,
+                ctypes.c_int(1 if raw_score else 0),
+                preds.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                counts.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+            )
+        )
+        if c > 1:
+            preds = preds.reshape(n, c)
+        return preds, counts
+
+    def oob_mask(self) -> np.ndarray:
+        """Return boolean OOB membership matrix of shape ``(num_iterations, num_data)``.
+
+        Entry ``[t, r]`` is ``True`` iff training row ``r`` was out-of-bag during RF iteration ``t``.
+        """
+        num_data = ctypes.c_int64(0)
+        num_class = ctypes.c_int(0)
+        num_iters = ctypes.c_int(0)
+        _safe_call(
+            _LIB.FLC_BoosterGetOOBInfo(
+                self._handle,
+                ctypes.byref(num_data),
+                ctypes.byref(num_class),
+                ctypes.byref(num_iters),
+            )
+        )
+        n = int(num_data.value)
+        t = int(num_iters.value)
+        if n <= 0 or t <= 0:
+            raise FalcataError("OOB mask is not available. Train with boosting='rf' and compute_oob=True.")
+        row_bytes = (n + 7) // 8
+        bits = np.empty(t * row_bytes, dtype=np.uint8)
+        _safe_call(
+            _LIB.FLC_BoosterGetOOBMask(
+                self._handle,
+                bits.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+            )
+        )
+        unpacked = np.unpackbits(bits.reshape(t, row_bytes), axis=1, bitorder="little")
+        return unpacked[:, :n].astype(np.bool_)
+
+    @staticmethod
+    def _eval_oob_metric(
+        y: np.ndarray,
+        preds: np.ndarray,
+        metric: str,
+        objective: str,
+    ) -> Tuple[float, bool]:
+        y_arr = np.asarray(y, dtype=np.float64).ravel()
+        is_multiclass = preds.ndim == 2 and preds.shape[1] > 1
+        is_binary = (not is_multiclass) and (objective.startswith("binary") or objective.startswith("cross_entropy"))
+        m = metric.lower()
+        if m == "auto":
+            if is_multiclass:
+                m = "accuracy"
+            elif is_binary:
+                m = "auc"
+            else:
+                m = "rmse"
+
+        valid = np.all(np.isfinite(preds), axis=1) if is_multiclass else np.isfinite(preds)
+        if not np.any(valid):
+            return float("nan"), m in ("auc", "accuracy")
+        yv = y_arr[valid]
+        pv = preds[valid]
+
+        higher_is_better = m in ("auc", "accuracy")
+        if m == "rmse":
+            val = float(np.sqrt(np.mean((pv - yv) ** 2)))
+        elif m == "mae":
+            val = float(np.mean(np.abs(pv - yv)))
+        elif m == "binary_logloss":
+            pc = np.clip(pv, 1e-15, 1.0 - 1e-15)
+            val = float(-np.mean(yv * np.log(pc) + (1.0 - yv) * np.log(1.0 - pc)))
+        elif m == "auc":
+            pos = yv > 0.5
+            n_pos = int(np.sum(pos))
+            n_neg = int(yv.size - n_pos)
+            if n_pos == 0 or n_neg == 0:
+                val = float("nan")
+            else:
+                order = np.argsort(pv, kind="mergesort")
+                sp = pv[order]
+                diff = np.empty(sp.size, dtype=np.bool_)
+                diff[0] = True
+                diff[1:] = sp[1:] != sp[:-1]
+                starts = np.flatnonzero(diff)
+                ends = np.empty_like(starts)
+                ends[:-1] = starts[1:]
+                ends[-1] = sp.size
+                avg_ranks = 0.5 * (starts + ends - 1) + 1.0
+                ranks_sorted = np.repeat(avg_ranks, ends - starts)
+                ranks = np.empty(sp.size, dtype=np.float64)
+                ranks[order] = ranks_sorted
+                val = float((float(np.sum(ranks[pos])) - n_pos * (n_pos + 1) * 0.5) / float(n_pos * n_neg))
+        elif m == "accuracy":
+            if is_multiclass:
+                val = float(np.mean(np.argmax(pv, axis=1) == yv.astype(np.int64)))
+            else:
+                val = float(np.mean((pv >= 0.5) == (yv > 0.5)))
+        elif m == "multi_logloss":
+            if not is_multiclass:
+                raise ValueError("metric='multi_logloss' requires multiclass predictions")
+            pc = np.clip(pv, 1e-15, 1.0 - 1e-15)
+            idx = yv.astype(np.int64)
+            val = float(-np.mean(np.log(pc[np.arange(idx.size), idx])))
+        else:
+            raise ValueError(
+                f"Unsupported OOB metric={metric!r}. Expected one of: "
+                "'auto', 'rmse', 'mae', 'auc', 'binary_logloss', 'accuracy', 'multi_logloss'."
+            )
+        return val, higher_is_better
+
+    def oob_score(
+        self,
+        y: Optional[np.ndarray] = None,
+        metric: str = "auto",
+    ) -> float:
+        """Compute out-of-bag evaluation score over all rows with ``oob_count > 0``.
+
+        Parameters
+        ----------
+        y : numpy.ndarray or None, optional (default=None)
+            Target labels for the training data. When None, reads labels from ``self.train_set``.
+        metric : str, optional (default="auto")
+            Metric to evaluate: ``"auto"`` (``"rmse"`` for regression, ``"auc"`` for binary,
+            ``"accuracy"`` for multiclass), ``"rmse"``, ``"mae"``, ``"auc"``,
+            ``"binary_logloss"``, ``"accuracy"``, or ``"multi_logloss"``.
+        """
+        preds, _ = self.oob_predictions(raw_score=False)
+        if y is None:
+            train_set = getattr(self, "train_set", None)
+            if train_set is not None and train_set.get_label() is not None:
+                y = np.asarray(train_set.get_label(), dtype=np.float64)
+            elif getattr(self, "_oob_labels", None) is not None:
+                y = self._oob_labels
+            else:
+                raise ValueError("y must be provided when Booster has no attached training labels.")
+        dump = self.dump_model()
+        objective = str(dump.get("objective", ""))
+        score, _ = self._eval_oob_metric(y, preds, metric, objective)
+        return score
+
+    def oob_feature_importance(
+        self,
+        X: np.ndarray,
+        y: Optional[np.ndarray] = None,
+        *,
+        metric: str = "auto",
+        n_repeats: int = 1,
+        seed: int = 42,
+    ) -> np.ndarray:
+        """Compute Breiman / TF-DF out-of-bag permutation variable importance.
+
+        For each feature ``j``, permutes column ``j`` of ``X``, re-evaluates every row using
+        only the trees for which that row was out-of-bag, and measures the resulting drop in
+        OOB score (or increase in OOB loss). Higher values indicate more important features.
+
+        Parameters
+        ----------
+        X : numpy.ndarray
+            2-D training feature matrix matching the training Dataset row order.
+        y : numpy.ndarray or None, optional (default=None)
+            Training labels (defaults to ``self.train_set.get_label()``).
+        metric : str, optional (default="auto")
+            OOB metric name (see :meth:`oob_score`).
+        n_repeats : int, optional (default=1)
+            Number of random permutation repeats per feature to average.
+        seed : int, optional (default=42)
+            Random seed for feature column permutations.
+
+        Returns
+        -------
+        importances : numpy.ndarray
+            1-D ``float64`` array of length ``X.shape[1]`` (higher = more important).
+        """
+        if int(n_repeats) < 1:
+            raise ValueError(f"n_repeats must be >= 1, got {n_repeats}")
+        X_arr = np.asarray(X)
+        if X_arr.ndim != 2:
+            raise ValueError(f"X must be 2-D, got shape {X_arr.shape}")
+        mask = self.oob_mask()
+        t_iters, n_rows = mask.shape
+        if X_arr.shape[0] != n_rows:
+            raise ValueError(f"X has {X_arr.shape[0]} rows, expected {n_rows} to match OOB state.")
+        if y is None:
+            train_set = getattr(self, "train_set", None)
+            if train_set is not None and train_set.get_label() is not None:
+                y_arr = np.asarray(train_set.get_label(), dtype=np.float64)
+            elif getattr(self, "_oob_labels", None) is not None:
+                y_arr = np.asarray(self._oob_labels, dtype=np.float64)
+            else:
+                raise ValueError("y must be provided when Booster has no attached training labels.")
+        else:
+            y_arr = np.asarray(y, dtype=np.float64)
+
+        dump = self.dump_model()
+        objective = str(dump.get("objective", ""))
+        obj_tokens = objective.split()
+        obj_name = obj_tokens[0] if obj_tokens else ""
+        num_class = int(dump.get("num_class", 1))
+        is_wta = bool(dump.get("rf_winner_take_all", False)) and num_class > 1
+        sigmoid = 1.0
+        for tok in obj_tokens[1:]:
+            if tok.startswith("sigmoid:"):
+                try:
+                    sigmoid = float(tok.split(":", maxsplit=1)[1])
+                except ValueError:
+                    sigmoid = 1.0
+
+        def _stable_sigmoid(z: np.ndarray) -> np.ndarray:
+            zc = np.clip(z, -500.0, 500.0)
+            return np.where(zc >= 0.0, 1.0 / (1.0 + np.exp(-zc)), np.exp(zc) / (1.0 + np.exp(zc)))
+
+        def _convert_output(raw: np.ndarray) -> np.ndarray:
+            converted: Optional[np.ndarray] = None
+            if num_class == 1:
+                if obj_name in ("binary", "binary_focal", "cross_entropy", "xentropy"):
+                    converted = _stable_sigmoid(raw * sigmoid)
+                elif obj_name in ("cross_entropy_lambda", "xentlambda"):
+                    converted = np.where(
+                        raw > 0.0,
+                        raw + np.log1p(np.exp(-np.clip(raw, 0.0, 500.0))),
+                        np.log1p(np.exp(np.clip(raw, -500.0, 0.0))),
+                    )
+                elif obj_name in ("poisson", "gamma", "tweedie"):
+                    converted = np.exp(np.clip(raw, -500.0, 500.0))
+                elif obj_name in (
+                    "regression",
+                    "regression_l2",
+                    "regression_l1",
+                    "huber",
+                    "fair",
+                    "quantile",
+                    "mape",
+                    "l2",
+                    "l1",
+                ):
+                    converted = np.copysign(raw * raw, raw) if "sqrt" in obj_tokens else raw
+                elif obj_name in ("", "none", "lambdarank", "rank_xendcg", "xe_ndcg_mart"):
+                    converted = raw
+            elif is_wta or obj_name in ("multiregression", "multi_rmse"):
+                converted = raw
+            elif obj_name in ("multiclassova", "ova", "ovr"):
+                converted = _stable_sigmoid(raw * sigmoid)
+            elif obj_name in ("multiclass", "softmax"):
+                if "class_share" in obj_tokens:
+                    pos_mc = np.maximum(raw, 0.0)
+                    denom = np.sum(pos_mc, axis=1, keepdims=True)
+                    converted = np.where(denom > 0.0, pos_mc / np.where(denom > 0.0, denom, 1.0), 1.0 / num_class)
+                else:
+                    shifted = raw - np.max(raw, axis=1, keepdims=True)
+                    exp_s = np.exp(shifted)
+                    converted = exp_s / np.sum(exp_s, axis=1, keepdims=True)
+            if converted is None:
+                raise FalcataError(f"oob_feature_importance does not support objective '{objective}'.")
+            return converted
+
+        tree_infos = dump.get("tree_info", [])
+        num_trees = t_iters * num_class
+        if len(tree_infos) < num_trees:
+            raise FalcataError(f"Expected at least {num_trees} trees in model, found {len(tree_infos)}.")
+
+        def _extract_leaf_table(node: Dict[str, Any], out: Dict[int, float]) -> None:
+            if "leaf_index" in node:
+                out[int(node["leaf_index"])] = float(node["leaf_value"])
+            elif "leaf_value" in node:
+                out[0] = float(node["leaf_value"])
+            else:
+                _extract_leaf_table(node["left_child"], out)
+                _extract_leaf_table(node["right_child"], out)
+
+        leaf_tables: List[np.ndarray] = []
+        for idx in range(num_trees):
+            mapping: Dict[int, float] = {}
+            _extract_leaf_table(tree_infos[idx]["tree_structure"], mapping)
+            size = (max(mapping.keys()) + 1) if mapping else 1
+            table = np.zeros(size, dtype=np.float64)
+            for k_leaf, v_leaf in mapping.items():
+                table[k_leaf] = v_leaf
+            leaf_tables.append(table)
+
+        oob_counts = mask.sum(axis=0).astype(np.float64)
+        has_oob = oob_counts > 0
+        mask_f = mask.astype(np.float64)
+
+        def _oob_predict_from_X(X_mat: np.ndarray) -> np.ndarray:
+            leaves = np.asarray(self.predict(X_mat, pred_leaf=True), dtype=np.int64)
+            if leaves.ndim == 1:
+                leaves = leaves.reshape(n_rows, 1)
+            if num_class == 1:
+                acc = np.zeros(n_rows, dtype=np.float64)
+                for t_idx in range(t_iters):
+                    acc += leaf_tables[t_idx][leaves[:, t_idx]] * mask_f[t_idx]
+                out = np.full(n_rows, np.nan, dtype=np.float64)
+                out[has_oob] = _convert_output(acc[has_oob] / oob_counts[has_oob])
+                return out
+
+            acc_mc = np.zeros((n_rows, num_class), dtype=np.float64)
+            iter_scores = np.empty((n_rows, num_class), dtype=np.float64)
+            row_idx = np.arange(n_rows)
+            for t_idx in range(t_iters):
+                base = t_idx * num_class
+                for c_idx in range(num_class):
+                    iter_scores[:, c_idx] = leaf_tables[base + c_idx][leaves[:, base + c_idx]]
+                if is_wta:
+                    winners = np.argmax(iter_scores, axis=1)
+                    acc_mc[row_idx, winners] += mask_f[t_idx]
+                else:
+                    acc_mc += iter_scores * mask_f[t_idx][:, None]
+            out_mc = np.full((n_rows, num_class), np.nan, dtype=np.float64)
+            out_mc[has_oob] = _convert_output(acc_mc[has_oob] / oob_counts[has_oob, None])
+            return out_mc
+
+        base_preds, _ = self.oob_predictions(raw_score=False)
+        base_score, higher_is_better = self._eval_oob_metric(y_arr, base_preds, metric, objective)
+
+        rng = np.random.default_rng(seed)
+        n_features = X_arr.shape[1]
+        importances = np.zeros(n_features, dtype=np.float64)
+        X_work = np.array(X_arr, copy=True)
+        for j in range(n_features):
+            orig_col = X_arr[:, j]
+            delta_sum = 0.0
+            for _ in range(int(n_repeats)):
+                X_work[:, j] = orig_col[rng.permutation(n_rows)]
+                perm_preds = _oob_predict_from_X(X_work)
+                perm_score, _ = self._eval_oob_metric(y_arr, perm_preds, metric, objective)
+                delta_sum += (base_score - perm_score) if higher_is_better else (perm_score - base_score)
+            X_work[:, j] = orig_col
+            importances[j] = delta_sum / float(n_repeats)
+        return importances
 
     def _get_split_thresholds(self, feature_idx: int, num_iteration: int) -> np.ndarray:
         """Collect all numeric split thresholds for ``feature_idx`` via the C++ scan API."""

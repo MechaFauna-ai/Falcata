@@ -109,6 +109,7 @@ class ScoreUpdater {
   virtual inline const double* score() const { return score_.data(); }
 
   inline data_size_t num_data() const { return num_data_; }
+  inline const Dataset* data() const { return data_; }
 
   /*! \brief Disable copy */
   ScoreUpdater& operator=(const ScoreUpdater&) = delete;

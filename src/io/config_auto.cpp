@@ -80,6 +80,7 @@ const std::unordered_map<std::string, std::string>& Config::alias_table() {
   {"neg_bagging", "neg_bagging_fraction"},
   {"subsample_freq", "bagging_freq"},
   {"bagging_fraction_seed", "bagging_seed"},
+  {"winner_take_all", "rf_winner_take_all"},
   {"sub_feature", "feature_fraction"},
   {"colsample_bytree", "feature_fraction"},
   {"sub_feature_bynode", "feature_fraction_bynode"},
@@ -219,6 +220,8 @@ const std::unordered_set<std::string>& Config::parameter_set() {
   "bagging_freq",
   "bagging_seed",
   "bagging_by_query",
+  "compute_oob",
+  "rf_winner_take_all",
   "feature_fraction",
   "feature_fraction_bynode",
   "feature_fraction_seed",
@@ -400,6 +403,10 @@ void Config::GetMembersFromString(const std::unordered_map<std::string, std::str
   GetInt(params, "bagging_seed", &bagging_seed);
 
   GetBool(params, "bagging_by_query", &bagging_by_query);
+
+  GetBool(params, "compute_oob", &compute_oob);
+
+  GetBool(params, "rf_winner_take_all", &rf_winner_take_all);
 
   GetDouble(params, "feature_fraction", &feature_fraction);
   CHECK_GT(feature_fraction, 0.0);
@@ -736,6 +743,8 @@ std::string Config::SaveMembersToString() const {
   str_buf << "[bagging_freq: " << bagging_freq << "]\n";
   str_buf << "[bagging_seed: " << bagging_seed << "]\n";
   str_buf << "[bagging_by_query: " << bagging_by_query << "]\n";
+  str_buf << "[compute_oob: " << compute_oob << "]\n";
+  str_buf << "[rf_winner_take_all: " << rf_winner_take_all << "]\n";
   str_buf << "[feature_fraction: " << feature_fraction << "]\n";
   str_buf << "[feature_fraction_bynode: " << feature_fraction_bynode << "]\n";
   str_buf << "[feature_fraction_seed: " << feature_fraction_seed << "]\n";
@@ -872,6 +881,8 @@ const std::unordered_map<std::string, std::vector<std::string>>& Config::paramet
     {"bagging_freq", {"subsample_freq"}},
     {"bagging_seed", {"bagging_fraction_seed"}},
     {"bagging_by_query", {}},
+    {"compute_oob", {}},
+    {"rf_winner_take_all", {"winner_take_all"}},
     {"feature_fraction", {"sub_feature", "colsample_bytree"}},
     {"feature_fraction_bynode", {"sub_feature_bynode", "colsample_bynode"}},
     {"feature_fraction_seed", {}},
@@ -1027,6 +1038,8 @@ const std::unordered_map<std::string, std::string>& Config::ParameterTypes() {
     {"bagging_freq", "int"},
     {"bagging_seed", "int"},
     {"bagging_by_query", "bool"},
+    {"compute_oob", "bool"},
+    {"rf_winner_take_all", "bool"},
     {"feature_fraction", "double"},
     {"feature_fraction_bynode", "double"},
     {"feature_fraction_seed", "int"},

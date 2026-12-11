@@ -670,7 +670,7 @@ void GBDT::PredictDenseBatchInRange(const double* const* rows, int num_rows, dou
   const int num_output = NumOutputPerIteration();
   const bool use_early_stop =
       (early_stop != nullptr && early_stop->round_period > 0 && early_stop->round_period <= range.num_iteration);
-  if (use_early_stop || num_rows < 4 || range.num_iteration <= 0) {
+  if (use_early_stop || num_rows < 4 || range.num_iteration <= 0 || (!is_raw_score && IsRFWinnerTakeAll())) {
     for (int r = 0; r < num_rows; ++r) {
       double* out_row = output + static_cast<size_t>(r) * static_cast<size_t>(num_output);
       if (is_raw_score) {
@@ -1173,6 +1173,33 @@ void GBDT::PredictRawFloatInRange(const float* features, double* output, const P
 }
 
 void GBDT::PredictFloatInRange(const float* features, double* output, const PredictRange& range) const {
+  if (IsRFWinnerTakeAll()) {
+    const int K = num_tree_per_iteration_;
+    std::memset(output, 0, sizeof(double) * static_cast<size_t>(K));
+    if (range.num_iteration <= 0) {
+      return;
+    }
+    const FlatForestF32* ff = EnsureFlatForestF32();
+    const int end_iter = range.start_iteration + range.num_iteration;
+    for (int i = range.start_iteration; i < end_iter; ++i) {
+      const int base = i * K;
+      int best_k = 0;
+      double best_score = FlatForestEval::EvalScalarTreeF32(*ff, base, features);
+      for (int k = 1; k < K; ++k) {
+        const double score = FlatForestEval::EvalScalarTreeF32(*ff, base + k, features);
+        if (score > best_score) {
+          best_score = score;
+          best_k = k;
+        }
+      }
+      output[best_k] += 1.0;
+    }
+    const double inv_n = 1.0 / static_cast<double>(range.num_iteration);
+    for (int k = 0; k < K; ++k) {
+      output[k] *= inv_n;
+    }
+    return;
+  }
   PredictRawFloatInRange(features, output, range);
   ConvertRawToPrediction(output, range);
 }
@@ -1183,7 +1210,7 @@ void GBDT::PredictDenseBatchFloatInRange(const float* const* rows, int num_rows,
     return;
   }
   const int num_output = NumOutputPerIteration();
-  if (num_rows < 4 || range.num_iteration <= 0) {
+  if (num_rows < 4 || range.num_iteration <= 0 || (!is_raw_score && IsRFWinnerTakeAll())) {
     for (int r = 0; r < num_rows; ++r) {
       double* out_row = output + static_cast<size_t>(r) * static_cast<size_t>(num_output);
       if (is_raw_score) {
@@ -1417,6 +1444,10 @@ void GBDT::ConvertRawToPrediction(double* output, const PredictRange& range) con
 
 Boosting::OutputConversion GBDT::DescribeOutputConversion(const PredictRange& range) const {
   OutputConversion conv;
+  if (IsRFWinnerTakeAll()) {
+    conv.kind = OutputConversion::kHostOnly;
+    return conv;
+  }
   conv.average_divisor = (average_output_ && range.num_iteration > 1) ? range.num_iteration : 0;
   if (objective_function_ == nullptr) {
     conv.kind = OutputConversion::kNone;
@@ -1479,12 +1510,65 @@ Boosting::TreeRangeView GBDT::TreesInRange(const PredictRange& range) const {
 
 void GBDT::PredictInRange(const double* features, double* output, const PredictionEarlyStopInstance* early_stop,
                           const PredictRange& range) const {
+  if (IsRFWinnerTakeAll()) {
+    const int K = num_tree_per_iteration_;
+    std::memset(output, 0, sizeof(double) * static_cast<size_t>(K));
+    if (range.num_iteration <= 0) {
+      return;
+    }
+    const FlatForest* ff = EnsureFlatForest();
+    const int end_iter = range.start_iteration + range.num_iteration;
+    for (int i = range.start_iteration; i < end_iter; ++i) {
+      const int base = i * K;
+      int best_k = 0;
+      double best_score = FlatForestEval::EvalScalarTree(*ff, models_, base, features);
+      for (int k = 1; k < K; ++k) {
+        const double score = FlatForestEval::EvalScalarTree(*ff, models_, base + k, features);
+        if (score > best_score) {
+          best_score = score;
+          best_k = k;
+        }
+      }
+      output[best_k] += 1.0;
+    }
+    const double inv_n = 1.0 / static_cast<double>(range.num_iteration);
+    for (int k = 0; k < K; ++k) {
+      output[k] *= inv_n;
+    }
+    return;
+  }
   PredictRawInRange(features, output, early_stop, range);
   ConvertRawToPrediction(output, range);
 }
 
 void GBDT::PredictByMapInRange(const std::unordered_map<int, double>& features, double* output,
                                const PredictionEarlyStopInstance* early_stop, const PredictRange& range) const {
+  if (IsRFWinnerTakeAll()) {
+    const int K = num_tree_per_iteration_;
+    std::memset(output, 0, sizeof(double) * static_cast<size_t>(K));
+    if (range.num_iteration <= 0) {
+      return;
+    }
+    const int end_iter = range.start_iteration + range.num_iteration;
+    for (int i = range.start_iteration; i < end_iter; ++i) {
+      const int base = i * K;
+      int best_k = 0;
+      double best_score = models_[base]->PredictByMap(features);
+      for (int k = 1; k < K; ++k) {
+        const double score = models_[base + k]->PredictByMap(features);
+        if (score > best_score) {
+          best_score = score;
+          best_k = k;
+        }
+      }
+      output[best_k] += 1.0;
+    }
+    const double inv_n = 1.0 / static_cast<double>(range.num_iteration);
+    for (int k = 0; k < K; ++k) {
+      output[k] *= inv_n;
+    }
+    return;
+  }
   PredictRawByMapInRange(features, output, early_stop, range);
   ConvertRawToPrediction(output, range);
 }
