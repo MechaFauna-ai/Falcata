@@ -47,7 +47,9 @@ __global__ void FindBestSplitsForLevelKernel(
   const bool block_only_list = false,
   const bool extra_trees = false,
   const uint32_t extra_seed = 0,
-  const uint32_t extra_tree_counter = 0) {
+  const uint32_t extra_tree_counter = 0,
+  const int missing_value_policy = 0,
+  const uint32_t missing_imputation_seed = 29) {
   PdlLaunchDependents();  // cuda_plan key pdl_level_chain: the next level-chain kernel may get resident
   // cuda_plan key device_levels: a worst-case launch's pair past the level's live pairs exits before any read
   // (stale descriptors)
@@ -146,6 +148,19 @@ __global__ void FindBestSplitsForLevelKernel(
         /*cat_random_search=*/0,
         parent_gain, sum_gradients, sum_hessians, num_data, parent_output,
         /*sum_gradients_hessians_total=*/0, out, CatMonotoneBounds{-DBL_MAX, DBL_MAX}, cat_prefix_fast);
+    } else if (USE_SPECIAL && missing_value_policy > 0 && (task->skip_default_bin || task->na_as_missing)) {
+      if (task->reverse) {
+        if (threadIdx.x == 0) out->is_valid = false;
+      } else {
+        const uint32_t active_tree_id = (graph_params != nullptr) ? graph_params->extra_tree_counter : extra_tree_counter;
+        const int node_leaf = is_larger ? desc->larger_leaf_index : desc->smaller_leaf_index;
+        const NumHistReaderF32F64 hist_reader{hist_ptr, fp32_hist};
+        FindBestSplitsNumericalLocalImputation<USE_SPECIAL, NumHistReaderF32F64, false>(
+            hist_reader, task, missing_value_policy, missing_imputation_seed, active_tree_id, node_leaf,
+            lambda_l1, lambda_l2, path_smooth, max_delta_step, min_data_in_leaf, min_sum_hessian_in_leaf,
+            min_gain_to_split, parent_gain, sum_gradients, sum_hessians, num_data, parent_output,
+            /*sum_gradients_hessians_total=*/0, -DBL_MAX, DBL_MAX, out);
+      }
     } else if (!task->reverse) {
       FindBestSplitsForLeafKernelInner<USE_SPECIAL, false, GAIN_T, /*USE_MC=*/false>(
         hist_ptr, fp32_hist, task, cuda_random, use_rand,
@@ -284,7 +299,7 @@ void CUDABestSplitFinder::LaunchFindBestSplitsForLevelKernel(
     return;  // no leaf of the level has a task: the sync writes every leaf not-found
   }
   const bool cat_prefix_fast = FalcataPlan::Get().warp_find_mixed_cat;
-  if (!extra_trees_ && FalcataPlan::Get().find_nonquant_thread && !FalcataFP32GainEnabled()) {
+  if (!extra_trees_ && missing_value_policy_ == 0 && FalcataPlan::Get().find_nonquant_thread && !FalcataFP32GainEnabled()) {
     constexpr int kThreadFindBlockSize = WARPSIZE;
     const int min_blocks = NonquantThreadMinBlocks();
     if (!has_categorical_feature_) {
@@ -440,8 +455,10 @@ void CUDABestSplitFinder::LaunchFindBestSplitsForLevelKernel(
       false, \
       extra_trees_, \
       static_cast<uint32_t>(extra_seed_), \
-      indirect ? 0u : active_extra_tree_counter_
-  if (extra_trees_) {
+      indirect ? 0u : active_extra_tree_counter_, \
+      missing_value_policy_, \
+      static_cast<uint32_t>(missing_imputation_seed_)
+  if (extra_trees_ || missing_value_policy_ != 0) {
     if (FalcataFP32GainEnabled()) {
       FindBestSplitsForLevelKernel<true, float>
         <<<grid_dim, NUM_THREADS_PER_BLOCK_BEST_SPLIT_FINDER, 0, cuda_streams_[0]>>>(

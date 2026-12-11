@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <functional>
 #include <cstring>
+#include <string>
 #include <vector>
 
 #include "cuda_best_split_finder.hpp"
@@ -39,6 +40,10 @@ CUDABestSplitFinder::CUDABestSplitFinder(
   min_data_per_group_(config->min_data_per_group),
   max_cat_to_onehot_(config->max_cat_to_onehot),
   cat_random_search_(config->cat_random_search),
+  missing_value_policy_(
+      config->missing_value_policy == std::string("local_imputation") ? 1 :
+      (config->missing_value_policy == std::string("random_local_imputation") ? 2 : 0)),
+  missing_imputation_seed_(config->missing_imputation_seed),
   extra_trees_(config->extra_trees),
   extra_seed_(config->extra_seed),
   use_smoothing_(config->path_smooth > 0),
@@ -301,7 +306,7 @@ void CUDABestSplitFinder::UpdateWarpFindEligibility() {
   // the entire dataset to the block kernel (legacy all-or-nothing gate).
   const bool mixed_cat = FalcataPlan::Get().warp_find_mixed_cat;
   const bool config_ok = FalcataPlan::Get().warp_find && !split_find_tasks_.empty() && lambda_l1_ <= 0.0f &&
-    !use_smoothing_;
+    !use_smoothing_ && missing_value_policy_ == 0;
   warp_find_task_eligible_.assign(split_find_tasks_.size(), 0);
   warp_find_task_narrow_.assign(split_find_tasks_.size(), 0);
   warp_find_max_positions_ = 0;
@@ -468,6 +473,9 @@ void CUDABestSplitFinder::InitCUDAFeatureMetaInfo() {
     }
   }
   CHECK_EQ(cur_task_index, static_cast<int>(split_find_tasks_.size()));
+  for (auto& task : split_find_tasks_) {
+    task.real_feature_index = real_feature_index_[task.inner_feature_index];
+  }
 
   // Task order IS the tie-break order: every best-split reduction breaks exact
   // gain ties to the lower task index. The CUDA dataset's inner feature order
@@ -580,9 +588,14 @@ void CUDABestSplitFinder::ResetConfig(const Config* config, const hist_t* cuda_h
   min_data_per_group_ = config->min_data_per_group;
   max_cat_to_onehot_ = config->max_cat_to_onehot;
   cat_random_search_ = config->cat_random_search;
+  missing_value_policy_ =
+      config->missing_value_policy == std::string("local_imputation") ? 1 :
+      (config->missing_value_policy == std::string("random_local_imputation") ? 2 : 0);
+  const bool imp_seed_changed = (missing_imputation_seed_ != config->missing_imputation_seed);
+  missing_imputation_seed_ = config->missing_imputation_seed;
   extra_trees_ = config->extra_trees;
   const bool extra_seed_changed = (extra_seed_ != config->extra_seed);
-  if (extra_seed_changed) {
+  if (extra_seed_changed || imp_seed_changed) {
     extra_tree_counter_ = 0;
   }
   extra_seed_ = config->extra_seed;
@@ -725,7 +738,7 @@ void CUDABestSplitFinder::MarkFeatureUsedInSplit(const int inner_feature_index) 
 
 void CUDABestSplitFinder::BeforeTrain(const std::vector<int8_t>& is_feature_used_bytree) {
   active_extra_tree_counter_ = extra_tree_counter_;
-  if (extra_trees_) {
+  if (extra_trees_ || missing_value_policy_ == 2) {
     ++extra_tree_counter_;
   }
   // NOTE: CEGB's is_feature_used_in_split_ is intentionally NOT reset here. On the
@@ -1066,7 +1079,7 @@ bool CUDABestSplitFinder::PrecomputeBeforeTrain(
 
 void CUDABestSplitFinder::ApplyPrecomputedBeforeTrain(PrecomputedBeforeTrain* pre) {
   active_extra_tree_counter_ = extra_tree_counter_;
-  if (extra_trees_) {
+  if (extra_trees_ || missing_value_policy_ == 2) {
     ++extra_tree_counter_;
   }
   host_used_task_indices_.swap(pre->used_task_indices);

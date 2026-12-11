@@ -49,7 +49,9 @@ __global__ void FindBestSplitsDiscretizedForLevelKernel(
   const bool block_only_list = false,
   const bool extra_trees = false,
   const uint32_t extra_seed = 0,
-  const uint32_t extra_tree_counter = 0) {
+  const uint32_t extra_tree_counter = 0,
+  const int missing_value_policy = 0,
+  const uint32_t missing_imputation_seed = 29) {
   // cuda_plan key device_levels: a worst-case launch's pair past the level's live pairs exits before any read
   // (stale descriptors)
   if (DeviceLevelBeyondLivePairs(dls, blockIdx.y)) {
@@ -159,6 +161,37 @@ __global__ void FindBestSplitsDiscretizedForLevelKernel(
           parent_gain, sum_gradients, sum_hessians, num_data, parent_output,
           sum_gradients_hessians, out, CatMonotoneBounds{-DBL_MAX, DBL_MAX}, cat_prefix_fast);
       }
+    } else if (USE_REG && missing_value_policy > 0 && (task->skip_default_bin || task->na_as_missing)) {
+      if (task->reverse) {
+        if (threadIdx.x == 0) out->is_valid = false;
+      } else {
+        const uint32_t active_tree_id = (graph_params != nullptr) ? graph_params->extra_tree_counter : extra_tree_counter;
+        const int node_leaf = is_larger ? desc->larger_leaf_index : desc->smaller_leaf_index;
+        const double sum_gradients = static_cast<double>(
+            static_cast<int32_t>((sum_gradients_hessians & 0xffffffff00000000) >> 32)) * (*grad_scale);
+        const double sum_hessians = static_cast<double>(
+            static_cast<int32_t>(sum_gradients_hessians & 0x00000000ffffffff)) * (*hess_scale) + 2 * kEpsilon;
+        const int8_t* hist_base = reinterpret_cast<const int8_t*>(leaf_splits->hist_in_leaf);
+        if (use_16bit_bin) {
+          const CatHistReaderQuant16 hist_reader{
+              reinterpret_cast<const int32_t*>(hist_base) + task->hist_offset,
+              static_cast<double>(*grad_scale), static_cast<double>(*hess_scale)};
+          FindBestSplitsNumericalLocalImputation<USE_REG, CatHistReaderQuant16, false>(
+              hist_reader, task, missing_value_policy, missing_imputation_seed, active_tree_id, node_leaf,
+              lambda_l1, lambda_l2, path_smooth, max_delta_step, min_data_in_leaf, min_sum_hessian_in_leaf,
+              min_gain_to_split, parent_gain, sum_gradients, sum_hessians, num_data, parent_output,
+              sum_gradients_hessians, -DBL_MAX, DBL_MAX, out);
+        } else {
+          const CatHistReaderQuant32 hist_reader{
+              reinterpret_cast<const int64_t*>(hist_base) + task->hist_offset,
+              static_cast<double>(*grad_scale), static_cast<double>(*hess_scale)};
+          FindBestSplitsNumericalLocalImputation<USE_REG, CatHistReaderQuant32, false>(
+              hist_reader, task, missing_value_policy, missing_imputation_seed, active_tree_id, node_leaf,
+              lambda_l1, lambda_l2, path_smooth, max_delta_step, min_data_in_leaf, min_sum_hessian_in_leaf,
+              min_gain_to_split, parent_gain, sum_gradients, sum_hessians, num_data, parent_output,
+              sum_gradients_hessians, -DBL_MAX, DBL_MAX, out);
+        }
+      }
     } else if (!task->reverse) {
       if (use_16bit_bin) {
         const int32_t* hist_ptr =
@@ -244,7 +277,9 @@ void CUDABestSplitFinder::LaunchFindBestSplitsDiscretizedForLevelKernelInner(
       block_only_list, \
       extra_trees_, \
       static_cast<uint32_t>(extra_seed_), \
-      indirect ? 0u : active_extra_tree_counter_
+      indirect ? 0u : active_extra_tree_counter_, \
+      missing_value_policy_, \
+      static_cast<uint32_t>(missing_imputation_seed_)
   if (FalcataFP32GainEnabled()) {
     FindBestSplitsDiscretizedForLevelKernel<USE_REG, float>
       <<<grid_dim, NUM_THREADS_PER_BLOCK_BEST_SPLIT_FINDER, 0, cuda_streams_[0]>>>(
