@@ -330,3 +330,72 @@ def test_oblivious_validation_errors():
             dtrain,
             num_boost_round=1,
         )
+
+
+def test_oblivious_nonzero_most_freq_bin_cpu_cuda_parity():
+    rng = np.random.default_rng(123)
+    n = 1000
+    # Feature 0 is dominated (~70%) by a nonzero middle value (5.0) so its
+    # GetMostFreqBin() is strictly nonzero and offset == 0 -> requires FixHistogram.
+    x0 = np.full(n, 5.0, dtype=np.float32)
+    mask_low = rng.random(n) < 0.15
+    mask_high = (~mask_low) & (rng.random(n) < 0.18)
+    x0[mask_low] = rng.uniform(0.0, 2.0, size=int(mask_low.sum())).astype(np.float32)
+    x0[mask_high] = rng.uniform(8.0, 10.0, size=int(mask_high.sum())).astype(np.float32)
+    x1 = rng.normal(size=n).astype(np.float32)
+    X = np.column_stack([x0, x1])
+    y = np.where(x0 < 3.0, -2.0, np.where(x0 > 7.0, 2.0, 0.0)) + 0.2 * x1
+
+    common = {
+        "objective": "regression",
+        "tree_growth": "oblivious",
+        "max_depth": 4,
+        "min_data_in_leaf": 10,
+        "learning_rate": 0.2,
+        "verbose": -1,
+    }
+    b_cpu = flc.train({**common, "device_type": "cpu"}, flc.Dataset(X, label=y), num_boost_round=5)
+    b_gpu = flc.train({**common, "device_type": "cuda"}, flc.Dataset(X, label=y), num_boost_round=5)
+    np.testing.assert_allclose(b_cpu.predict(X), b_gpu.predict(X), rtol=1e-6, atol=1e-6)
+
+
+def test_oblivious_bounded_histogram_pool_size_matches_unbounded():
+    # With 80 dense features and max_bin=255, one histogram slot is ~326 KB, so
+    # histogram_pool_size=1.0 MB holds only ~3 slots (< 16 leaves at depth 4).
+    X, y = _make_regression(n=1200, p=80, seed=41)
+    common = {
+        "objective": "regression",
+        "device_type": "cpu",
+        "tree_growth": "oblivious",
+        "max_depth": 5,
+        "min_data_in_leaf": 10,
+        "learning_rate": 0.1,
+        "verbose": -1,
+    }
+    b_unbounded = flc.train({**common, "histogram_pool_size": -1}, flc.Dataset(X, label=y), num_boost_round=4)
+    b_bounded = flc.train({**common, "histogram_pool_size": 1.0}, flc.Dataset(X, label=y), num_boost_round=4)
+    np.testing.assert_allclose(b_bounded.predict(X), b_unbounded.predict(X), rtol=1e-10, atol=1e-10)
+
+
+def test_oblivious_path_smooth_matches_split_gain_math_and_cuda_parity():
+    X, y = _make_binary(n=1200, p=8, seed=99)
+    common = {
+        "objective": "binary",
+        "tree_growth": "oblivious",
+        "max_depth": 4,
+        "min_data_in_leaf": 15,
+        "lambda_l2": 2.0,
+        "max_delta_step": 0.8,
+        "path_smooth": 10.0,
+        "learning_rate": 0.1,
+        "verbose": -1,
+    }
+    b_cpu = flc.train({**common, "device_type": "cpu"}, flc.Dataset(X, label=y), num_boost_round=5)
+    b_gpu = flc.train({**common, "device_type": "cuda"}, flc.Dataset(X, label=y), num_boost_round=5)
+    np.testing.assert_allclose(b_cpu.predict(X), b_gpu.predict(X), rtol=1e-6, atol=1e-6)
+
+    # Also verify depth-1 stump matches standard leaf_wise path_smooth output exactly on CPU!
+    stump = {**common, "device_type": "cpu", "max_depth": 1, "num_leaves": 2}
+    b_ob = flc.train(stump, flc.Dataset(X, label=y), num_boost_round=1)
+    b_lw = flc.train({**stump, "tree_growth": "leaf_wise"}, flc.Dataset(X, label=y), num_boost_round=1)
+    np.testing.assert_allclose(b_ob.predict(X), b_lw.predict(X), rtol=1e-6, atol=1e-6)

@@ -1167,15 +1167,6 @@ inline uint64_t ObliviousSplitMix64(uint64_t x) {
   return x ^ (x >> 31);
 }
 
-inline double ObliviousThresholdL1CPU(double sum_g, double l1) {
-  if (l1 <= 0.0) return sum_g;
-  const double abs_g = std::fabs(sum_g);
-  if (abs_g > l1) {
-    return (sum_g > 0.0) ? (sum_g - l1) : (sum_g + l1);
-  }
-  return 0.0;
-}
-
 inline double ObliviousCalcLeafOutput(double sum_g, double sum_h, data_size_t cnt,
                                       double parent_output, const Config* cfg) {
   if (cnt <= 0) {
@@ -1185,22 +1176,25 @@ inline double ObliviousCalcLeafOutput(double sum_g, double sum_h, data_size_t cn
   const double l2 = cfg->lambda_l2;
   const double max_delta = cfg->max_delta_step;
   const double ps = cfg->path_smooth;
-  double out = 0.0;
-  if (ps > kEpsilon) {
-    const double eff_g = sum_g - ps * parent_output;
-    const double reg_g = ObliviousThresholdL1CPU(eff_g, l1);
-    const double denom = sum_h + l2 + ps;
-    out = (denom > kEpsilon) ? (-reg_g / denom) : 0.0;
-  } else {
-    const double reg_g = ObliviousThresholdL1CPU(sum_g, l1);
-    const double denom = sum_h + l2;
-    out = (denom > kEpsilon) ? (-reg_g / denom) : 0.0;
+  if (!(sum_h + l2 > kEpsilon)) {
+    return (ps > kEpsilon) ? SplitGainMath::ApplyPathSmoothing(0.0, ps, cnt, parent_output) : 0.0;
   }
-  if (max_delta > 0.0) {
-    if (out > max_delta) out = max_delta;
-    if (out < -max_delta) out = -max_delta;
+  const bool use_max = (max_delta > 0.0);
+  const bool use_smooth = (ps > kEpsilon);
+  if (use_max) {
+    if (use_smooth) {
+      return SplitGainMath::CalculateLeafOutput<true, true, true>(
+          sum_g, sum_h, l1, l2, max_delta, ps, cnt, parent_output);
+    }
+    return SplitGainMath::CalculateLeafOutput<true, true, false>(
+        sum_g, sum_h, l1, l2, max_delta, ps, cnt, parent_output);
   }
-  return out;
+  if (use_smooth) {
+    return SplitGainMath::CalculateLeafOutput<true, false, true>(
+        sum_g, sum_h, l1, l2, max_delta, ps, cnt, parent_output);
+  }
+  return SplitGainMath::CalculateLeafOutput<true, false, false>(
+      sum_g, sum_h, l1, l2, max_delta, ps, cnt, parent_output);
 }
 
 inline double ObliviousCalcLeafGain(double sum_g, double sum_h, data_size_t cnt,
@@ -1212,20 +1206,25 @@ inline double ObliviousCalcLeafGain(double sum_g, double sum_h, data_size_t cnt,
   const double l2 = cfg->lambda_l2;
   const double max_delta = cfg->max_delta_step;
   const double ps = cfg->path_smooth;
-  const double out = ObliviousCalcLeafOutput(sum_g, sum_h, cnt, parent_output, cfg);
-  if (max_delta <= 0.0 && ps <= kEpsilon) {
-    const double reg_g = ObliviousThresholdL1CPU(sum_g, l1);
-    const double denom = sum_h + l2;
-    return (denom > kEpsilon) ? ((reg_g * reg_g) / denom) : 0.0;
+  if (!(sum_h + l2 > kEpsilon)) {
+    return 0.0;
   }
-  double eff_g = sum_g;
-  double eff_h = sum_h + l2;
-  if (ps > kEpsilon) {
-    eff_g -= ps * parent_output;
-    eff_h += ps;
+  const bool use_max = (max_delta > 0.0);
+  const bool use_smooth = (ps > kEpsilon);
+  if (use_max) {
+    if (use_smooth) {
+      return SplitGainMath::LeafGain<true, true, true>(
+          sum_g, sum_h, l1, l2, max_delta, ps, cnt, parent_output);
+    }
+    return SplitGainMath::LeafGain<true, true, false>(
+        sum_g, sum_h, l1, l2, max_delta, ps, cnt, parent_output);
   }
-  const double reg_g = ObliviousThresholdL1CPU(eff_g, l1);
-  return -2.0 * reg_g * out - eff_h * out * out;
+  if (use_smooth) {
+    return SplitGainMath::LeafGain<true, false, true>(
+        sum_g, sum_h, l1, l2, max_delta, ps, cnt, parent_output);
+  }
+  return SplitGainMath::LeafGain<true, false, false>(
+      sum_g, sum_h, l1, l2, max_delta, ps, cnt, parent_output);
 }
 
 struct ObliviousCandidate {
@@ -1284,6 +1283,13 @@ void SerialTreeLearner::TrainOblivious(Tree* tree) {
       train_data_->ConstructHistograms<false, 0>(
           feat_mask, indices, cnt, gradients_, hessians_,
           ordered_gradients_.data(), ordered_hessians_.data(), share_state_.get(), ptr);
+      const double sg = leaf_sum_g[static_cast<size_t>(leaf_id)];
+      const double sh = leaf_sum_h[static_cast<size_t>(leaf_id)];
+      for (int f = 0; f < num_features_; ++f) {
+        if (feat_mask[f]) {
+          train_data_->FixHistogram(f, sg, sh, hist_arr[f].RawData());
+        }
+      }
     } else {
       for (int f = 0; f < num_features_; ++f) {
         if (feat_mask[f]) {
@@ -1310,8 +1316,15 @@ void SerialTreeLearner::TrainOblivious(Tree* tree) {
 
   for (int d = 0; d < target_depth; ++d) {
     const int num_level_leaves = static_cast<int>(level_leaves.size());
-    // Ensure every active leaf has its histogram resident in histogram_pool_.
+    // Ensure every active leaf has its histogram available without pool eviction
+    // aliasing pointers when histogram_pool_size bounds cache_size() below
+    // num_level_leaves.
+    const bool pool_bounded = (histogram_pool_.cache_size() < num_level_leaves);
     std::vector<FeatureHistogram*> level_hists(static_cast<size_t>(num_level_leaves), nullptr);
+    std::vector<const FeatureMetainfo*> feat_metas(static_cast<size_t>(num_features_), nullptr);
+    std::vector<size_t> feat_hist_offsets(static_cast<size_t>(num_features_ + 1), 0);
+    std::vector<hist_t> level_hist_buf;
+    size_t per_leaf_hist_len = 0;
     bool any_splittable_leaf = false;
     for (int u = 0; u < num_level_leaves; ++u) {
       const int lid = level_leaves[static_cast<size_t>(u)];
@@ -1324,7 +1337,33 @@ void SerialTreeLearner::TrainOblivious(Tree* tree) {
         h_ptr = build_leaf_hist(lid, all_used_bytree);
         hist_valid[static_cast<size_t>(lid)] = 1;
       }
-      level_hists[static_cast<size_t>(u)] = h_ptr;
+      if (u == 0) {
+        for (int f = 0; f < num_features_; ++f) {
+          feat_metas[static_cast<size_t>(f)] = h_ptr[f].meta();
+          const FeatureMetainfo* m = feat_metas[static_cast<size_t>(f)];
+          const size_t n = static_cast<size_t>(std::max(0, (m->num_bin - m->offset) * 2));
+          feat_hist_offsets[static_cast<size_t>(f)] = per_leaf_hist_len;
+          per_leaf_hist_len += n;
+        }
+        feat_hist_offsets[static_cast<size_t>(num_features_)] = per_leaf_hist_len;
+        if (pool_bounded) {
+          level_hist_buf.resize(static_cast<size_t>(num_level_leaves) * per_leaf_hist_len);
+        }
+      }
+      if (pool_bounded) {
+        hist_t* dst_leaf = level_hist_buf.data() + static_cast<size_t>(u) * per_leaf_hist_len;
+        for (int f = 0; f < num_features_; ++f) {
+          if (all_used_bytree[static_cast<size_t>(f)]) {
+            const size_t off = feat_hist_offsets[static_cast<size_t>(f)];
+            const size_t len = feat_hist_offsets[static_cast<size_t>(f + 1)] - off;
+            if (len > 0) {
+              std::memcpy(dst_leaf + off, h_ptr[f].RawData(), len * sizeof(hist_t));
+            }
+          }
+        }
+      } else {
+        level_hists[static_cast<size_t>(u)] = h_ptr;
+      }
     }
     if (!any_splittable_leaf) {
       break;
@@ -1344,7 +1383,7 @@ void SerialTreeLearner::TrainOblivious(Tree* tree) {
       if (!all_used_bytree[static_cast<size_t>(f)] || !level_feat_mask[static_cast<size_t>(f)]) {
         continue;
       }
-      const FeatureMetainfo* meta = level_hists[0][f].meta();
+      const FeatureMetainfo* meta = feat_metas[static_cast<size_t>(f)];
       const int num_bin = meta->num_bin;
       if (num_bin <= 1) {
         continue;
@@ -1369,7 +1408,10 @@ void SerialTreeLearner::TrainOblivious(Tree* tree) {
         const double sg = leaf_sum_g[static_cast<size_t>(lid)];
         const double sh = leaf_sum_h[static_cast<size_t>(lid)];
         const double cnt_factor = (sh > kEpsilon) ? (static_cast<double>(lcnt) / sh) : 0.0;
-        const hist_t* hdata = level_hists[static_cast<size_t>(u)][f].RawData();
+        const hist_t* hdata = pool_bounded
+                                  ? (level_hist_buf.data() + static_cast<size_t>(u) * per_leaf_hist_len +
+                                     feat_hist_offsets[static_cast<size_t>(f)])
+                                  : level_hists[static_cast<size_t>(u)][f].RawData();
         const size_t base = static_cast<size_t>(u) * static_cast<size_t>(num_bin);
         double rest_g = sg;
         double rest_h = sh;

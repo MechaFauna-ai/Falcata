@@ -1104,6 +1104,8 @@ class HistogramPool {
     inverse_mapper_[slot] = dst_idx;
   }
 
+  int cache_size() const { return cache_size_; }
+
  private:
   std::vector<std::unique_ptr<FeatureHistogram[]>> pool_;
   std::vector<

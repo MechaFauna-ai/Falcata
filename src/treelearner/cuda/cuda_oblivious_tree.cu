@@ -34,37 +34,34 @@ __host__ __device__ inline uint64_t ObliviousSplitMix64CUDA(uint64_t x) {
   return x ^ (x >> 31);
 }
 
-__host__ __device__ inline double ObliviousThresholdL1(double sum_g, double l1) {
-  if (l1 <= 0.0) return sum_g;
-  const double abs_g = fabs(sum_g);
-  if (abs_g > l1) {
-    return (sum_g > 0.0) ? (sum_g - l1) : (sum_g + l1);
-  }
-  return 0.0;
-}
-
 __host__ __device__ inline double ObliviousLeafOutputDevice(
     double sum_g, double sum_h, int32_t cnt, double parent_out,
     double l1, double l2, double max_delta_step, double path_smooth) {
   if (cnt <= 0) {
     return parent_out;
   }
-  double out = 0.0;
-  if (path_smooth > kEpsilon) {
-    const double eff_g = sum_g - path_smooth * parent_out;
-    const double reg_g = ObliviousThresholdL1(eff_g, l1);
-    const double denom = sum_h + l2 + path_smooth;
-    out = (denom > kEpsilon) ? (-reg_g / denom) : 0.0;
-  } else {
-    const double reg_g = ObliviousThresholdL1(sum_g, l1);
-    const double denom = sum_h + l2;
-    out = (denom > kEpsilon) ? (-reg_g / denom) : 0.0;
+  const data_size_t num_data = static_cast<data_size_t>(cnt);
+  if (!(sum_h + l2 > kEpsilon)) {
+    return (path_smooth > kEpsilon)
+               ? SplitGainMath::ApplyPathSmoothing(0.0, path_smooth, num_data, parent_out)
+               : 0.0;
   }
-  if (max_delta_step > 0.0) {
-    if (out > max_delta_step) out = max_delta_step;
-    if (out < -max_delta_step) out = -max_delta_step;
+  const bool use_max = (max_delta_step > 0.0);
+  const bool use_smooth = (path_smooth > kEpsilon);
+  if (use_max) {
+    if (use_smooth) {
+      return SplitGainMath::CalculateLeafOutput<true, true, true>(
+          sum_g, sum_h, l1, l2, max_delta_step, path_smooth, num_data, parent_out);
+    }
+    return SplitGainMath::CalculateLeafOutput<true, true, false>(
+        sum_g, sum_h, l1, l2, max_delta_step, path_smooth, num_data, parent_out);
   }
-  return out;
+  if (use_smooth) {
+    return SplitGainMath::CalculateLeafOutput<true, false, true>(
+        sum_g, sum_h, l1, l2, max_delta_step, path_smooth, num_data, parent_out);
+  }
+  return SplitGainMath::CalculateLeafOutput<true, false, false>(
+      sum_g, sum_h, l1, l2, max_delta_step, path_smooth, num_data, parent_out);
 }
 
 __host__ __device__ inline double ObliviousLeafGainDevice(
@@ -73,23 +70,26 @@ __host__ __device__ inline double ObliviousLeafGainDevice(
   if (cnt <= 0) {
     return 0.0;
   }
-  const double out = ObliviousLeafOutputDevice(
-      sum_g, sum_h, cnt, parent_out, l1, l2, max_delta_step, path_smooth);
-  if (max_delta_step <= 0.0 && path_smooth <= kEpsilon) {
-    const double reg_g = ObliviousThresholdL1(sum_g, l1);
-    const double denom = sum_h + l2;
-    return (denom > kEpsilon) ? ((reg_g * reg_g) / denom) : 0.0;
+  if (!(sum_h + l2 > kEpsilon)) {
+    return 0.0;
   }
-  // Exact general gain matching FeatureHistogram::GetLeafSplitGain:
-  // -2 * sum_g * out - (sum_h + l2) * out^2 - 2 * l1 * |out| (with path smoothing offset).
-  double eff_g = sum_g;
-  double eff_h = sum_h + l2;
-  if (path_smooth > kEpsilon) {
-    eff_g -= path_smooth * parent_out;
-    eff_h += path_smooth;
+  const data_size_t num_data = static_cast<data_size_t>(cnt);
+  const bool use_max = (max_delta_step > 0.0);
+  const bool use_smooth = (path_smooth > kEpsilon);
+  if (use_max) {
+    if (use_smooth) {
+      return SplitGainMath::LeafGain<true, true, true>(
+          sum_g, sum_h, l1, l2, max_delta_step, path_smooth, num_data, parent_out);
+    }
+    return SplitGainMath::LeafGain<true, true, false>(
+        sum_g, sum_h, l1, l2, max_delta_step, path_smooth, num_data, parent_out);
   }
-  const double reg_g = ObliviousThresholdL1(eff_g, l1);
-  return -2.0 * reg_g * out - eff_h * out * out;
+  if (use_smooth) {
+    return SplitGainMath::LeafGain<true, false, true>(
+        sum_g, sum_h, l1, l2, max_delta_step, path_smooth, num_data, parent_out);
+  }
+  return SplitGainMath::LeafGain<true, false, false>(
+      sum_g, sum_h, l1, l2, max_delta_step, path_smooth, num_data, parent_out);
 }
 
 __device__ __forceinline__ uint32_t ObliviousLoadBin(const ObliviousFeatureDesc& d,
