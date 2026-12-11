@@ -232,6 +232,8 @@ Tree* SerialTreeLearner::Train(const score_t* gradients, const score_t *hessians
 
   // some initial works before training
   BeforeTrain();
+  const uint64_t cur_missing_tree_id = missing_policy_tree_counter_++;
+  (void)cur_missing_tree_id;
 
   bool track_branch_features = !(config_->interaction_constraints_vector.empty());
   auto tree = std::unique_ptr<Tree>(new Tree(config_->num_leaves, track_branch_features, false));
@@ -1049,9 +1051,17 @@ void SerialTreeLearner::ComputeBestSplitForFeatureWithScratch(
         train_data_->FeatureNumBin(feature_index));
   }
   scratch_split->ResetAll();
-  histogram_array_[feature_index].FindBestThreshold(
-      leaf_splits->sum_gradients(), leaf_splits->sum_hessians(), num_data,
-      constraints_->GetFeatureConstraint(leaf_splits->leaf_index(), feature_index), parent_output, scratch_split);
+  if (is_feature_numerical && config_->missing_value_policy != std::string("default_direction")) {
+    const uint64_t tree_id = missing_policy_tree_counter_ > 0 ? (missing_policy_tree_counter_ - 1) : 0ULL;
+    histogram_array_[feature_index].FindBestThresholdLocalImputation(
+        leaf_splits->sum_gradients(), leaf_splits->sum_hessians(), num_data,
+        constraints_->GetFeatureConstraint(leaf_splits->leaf_index(), feature_index), parent_output,
+        tree_id, leaf_splits->leaf_index(), real_fidx, scratch_split);
+  } else {
+    histogram_array_[feature_index].FindBestThreshold(
+        leaf_splits->sum_gradients(), leaf_splits->sum_hessians(), num_data,
+        constraints_->GetFeatureConstraint(leaf_splits->leaf_index(), feature_index), parent_output, scratch_split);
+  }
   scratch_split->feature = real_fidx;
   if (cegb_ != nullptr) {
     scratch_split->gain -=

@@ -791,6 +791,21 @@ default = `true`, type = bool
 
 - set this to `false` to disable the special handle of missing value
 
+#### missing_value_policy
+
+default = `default_direction`, type = string, options: `default_direction`, `local_imputation`, `random_local_imputation`
+
+- policy for routing missing values at numerical splits (inspired by TF-DF `missing_value_policy`)
+- `default_direction` learns the gradient-optimal direction (left or right) for missing values at each split
+- `local_imputation` imputes missing values using the node's local observed mean bin (deterministic, robust to missingness shift)
+- `random_local_imputation` imputes missing values by sampling from the node's local observed bin distribution (adds diversity across trees/ensembles)
+
+#### missing_imputation_seed
+
+default = `29`, type = int
+
+- random seed used for `missing_value_policy = random_local_imputation`
+
 #### zero_as_missing
 
 default = `false`, type = bool

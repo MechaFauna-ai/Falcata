@@ -864,6 +864,12 @@ void Config::CheckParamConflict(const std::unordered_map<std::string, std::strin
     Log::Fatal("post_prune_gamma > 0 only supports the \"basic\" monotone_constraints_method. Got \"%s\".",
                monotone_constraints_method.c_str());
   }
+  if (missing_value_policy != std::string("default_direction") &&
+      missing_value_policy != std::string("local_imputation") &&
+      missing_value_policy != std::string("random_local_imputation")) {
+    Log::Fatal("Unknown missing_value_policy '%s'; expected 'default_direction', 'local_imputation', or 'random_local_imputation'.",
+               missing_value_policy.c_str());
+  }
   if (max_depth > 0 && monotone_penalty >= max_depth) {
     Log::Warning("Monotone penalty greater than tree depth. Monotone features won't be used.");
   }

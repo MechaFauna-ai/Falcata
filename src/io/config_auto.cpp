@@ -279,6 +279,8 @@ const std::unordered_set<std::string>& Config::parameter_set() {
   "is_enable_sparse",
   "enable_bundle",
   "use_missing",
+  "missing_value_policy",
+  "missing_imputation_seed",
   "zero_as_missing",
   "missing_sentinel",
   "feature_pre_filter",
@@ -566,6 +568,10 @@ void Config::GetMembersFromString(const std::unordered_map<std::string, std::str
 
   GetBool(params, "use_missing", &use_missing);
 
+  GetString(params, "missing_value_policy", &missing_value_policy);
+
+  GetInt(params, "missing_imputation_seed", &missing_imputation_seed);
+
   GetBool(params, "zero_as_missing", &zero_as_missing);
 
   GetString(params, "missing_sentinel", &missing_sentinel);
@@ -793,6 +799,8 @@ std::string Config::SaveMembersToString() const {
   str_buf << "[is_enable_sparse: " << is_enable_sparse << "]\n";
   str_buf << "[enable_bundle: " << enable_bundle << "]\n";
   str_buf << "[use_missing: " << use_missing << "]\n";
+  str_buf << "[missing_value_policy: " << missing_value_policy << "]\n";
+  str_buf << "[missing_imputation_seed: " << missing_imputation_seed << "]\n";
   str_buf << "[zero_as_missing: " << zero_as_missing << "]\n";
   str_buf << "[missing_sentinel: " << missing_sentinel << "]\n";
   str_buf << "[feature_pre_filter: " << feature_pre_filter << "]\n";
@@ -932,6 +940,8 @@ const std::unordered_map<std::string, std::vector<std::string>>& Config::paramet
     {"is_enable_sparse", {"is_sparse", "enable_sparse", "sparse"}},
     {"enable_bundle", {"is_enable_bundle", "bundle"}},
     {"use_missing", {}},
+    {"missing_value_policy", {}},
+    {"missing_imputation_seed", {}},
     {"zero_as_missing", {}},
     {"missing_sentinel", {}},
     {"feature_pre_filter", {}},
@@ -1087,6 +1097,8 @@ const std::unordered_map<std::string, std::string>& Config::ParameterTypes() {
     {"is_enable_sparse", "bool"},
     {"enable_bundle", "bool"},
     {"use_missing", "bool"},
+    {"missing_value_policy", "string"},
+    {"missing_imputation_seed", "int"},
     {"zero_as_missing", "bool"},
     {"missing_sentinel", "string"},
     {"feature_pre_filter", "bool"},

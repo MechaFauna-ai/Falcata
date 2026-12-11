@@ -782,6 +782,16 @@ struct Config {
   // desc = set this to ``false`` to disable the special handle of missing value
   bool use_missing = true;
 
+  // options = default_direction, local_imputation, random_local_imputation
+  // desc = policy for routing missing values at numerical splits (inspired by TF-DF ``missing_value_policy``)
+  // desc = ``default_direction`` learns the gradient-optimal direction (left or right) for missing values at each split
+  // desc = ``local_imputation`` imputes missing values using the node's local observed mean bin (deterministic, robust to missingness shift)
+  // desc = ``random_local_imputation`` imputes missing values by sampling from the node's local observed bin distribution (adds diversity across trees/ensembles)
+  std::string missing_value_policy = "default_direction";
+
+  // desc = random seed used for ``missing_value_policy = random_local_imputation``
+  int missing_imputation_seed = 29;
+
   // desc = set this to ``true`` to treat all zero as missing values (including the unshown values in LibSVM / sparse matrices)
   // desc = set this to ``false`` to use ``na`` for representing missing values
   bool zero_as_missing = false;
