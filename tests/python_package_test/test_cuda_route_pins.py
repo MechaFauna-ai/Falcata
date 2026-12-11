@@ -80,9 +80,9 @@ ROUTES_EXPECTED = {
     # trees finish on the device levels (no valid leaf left: complete)
     "route/r03a-budget": [_DEVICE_R3, (_HANDOFF, "complete")],
     "route/r03b-unbounded": [_DEVICE_R3],
-    # the non-quantized L1.5 graph's shapes take the complete device tree (P3; same md5)
+    # non-quantized depth-limited shapes take the complete device tree at any depth (depth-11 / 2047-leaf cap lifted)
     "route/r04a-nq-l15": [_COMPLETE],
-    "route/r04b-nq-onesync": [("nonquant_onesync", "one_sync")],
+    "route/r04b-nq-onesync": [_COMPLETE],
     "route/r05-nq-selective": [("nonquant_selective", "selective_one_sync")],
     # quantized categorical datasets take the complete device tree (P5; same md5); the selective shapes keep the host
     # selective loop, whose device prefix refuses categorical splits
