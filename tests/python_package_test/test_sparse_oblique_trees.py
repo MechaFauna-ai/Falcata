@@ -6,6 +6,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+from scipy import sparse
 
 import falcata as flc
 
@@ -242,3 +243,86 @@ def test_sparse_oblique_validation_errors():
             flc.Dataset(X, label=y),
             num_boost_round=1,
         )
+
+
+def test_sparse_oblique_cuda_regression_l1_renews_leaves():
+    rng = np.random.default_rng(314)
+    n = 1200
+    X = rng.normal(size=(n, 4)).astype(np.float32)
+    y = (2.5 * (X[:, 0] + X[:, 1]) > 0.0).astype(np.float32) * 4.0 - 2.0
+    common = {
+        "objective": "regression_l1",
+        "split_axis": "sparse_oblique",
+        "num_leaves": 8,
+        "min_data_in_leaf": 20,
+        "learning_rate": 0.2,
+        "sparse_oblique_num_projections_exponent": 1.0,
+        "verbose": -1,
+    }
+    b_cpu = flc.train({**common, "device_type": "cpu"}, flc.Dataset(X, label=y), num_boost_round=8)
+    b_gpu = flc.train({**common, "device_type": "cuda"}, flc.Dataset(X, label=y), num_boost_round=8)
+    p_cpu = b_cpu.predict(X)
+    p_gpu = b_gpu.predict(X)
+    # Verify CUDA L1 renewal learns the bimodal target rather than collapsing non-root leaves.
+    mae_gpu = float(np.mean(np.abs(p_gpu - y)))
+    mae_const = float(np.mean(np.abs(np.median(y) - y)))
+    assert mae_gpu < 0.35 * mae_const
+    assert float(np.corrcoef(p_cpu, p_gpu)[0, 1]) > 0.95
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+def test_sparse_oblique_histogram_boundary_split_exact(device):
+    # Exact boundary regression from PR #845 review:
+    # projections [0.0, 0.006, 1.0, 1.0] place the first two points in bin 0 of a 128-bin histogram.
+    # A bin-midpoint threshold (~0.00394) split bin 0 in half and dropped the split under min_data_in_leaf=2.
+    X = np.array(
+        [
+            [0.0, 0.0],
+            [0.006, 0.0],
+            [1.0, 1.0],
+            [1.0, 1.0],
+        ],
+        dtype=np.float32,
+    )
+    y = np.array([-1.0, -1.0, 1.0, 1.0], dtype=np.float32)
+    bst = flc.train(
+        {
+            "device_type": device,
+            "objective": "regression",
+            "split_axis": "sparse_oblique",
+            "num_leaves": 2,
+            "min_data_in_leaf": 2,
+            "min_data_in_bin": 1,
+            "learning_rate": 1.0,
+            "verbose": -1,
+        },
+        flc.Dataset(X, label=y),
+        num_boost_round=1,
+    )
+    preds = bst.predict(X)
+    assert preds[0] < 0.0
+    assert preds[1] < 0.0
+    assert preds[2] > 0.0
+    assert preds[3] > 0.0
+
+
+def test_sparse_oblique_pred_contrib_rejected():
+    rng = np.random.default_rng(7)
+    X = rng.normal(size=(300, 4)).astype(np.float32)
+    y = (X[:, 0] + X[:, 1] > 0.0).astype(np.float32)
+    bst = flc.train(
+        {
+            "device_type": "cpu",
+            "objective": "regression",
+            "split_axis": "sparse_oblique",
+            "num_leaves": 8,
+            "min_data_in_leaf": 10,
+            "verbose": -1,
+        },
+        flc.Dataset(X, label=y),
+        num_boost_round=3,
+    )
+    with pytest.raises(flc.basic.FalcataError, match="oblique"):
+        bst.predict(X[:10], pred_contrib=True)
+    with pytest.raises(flc.basic.FalcataError, match="oblique"):
+        bst.predict(sparse.csr_matrix(X[:10]), pred_contrib=True)

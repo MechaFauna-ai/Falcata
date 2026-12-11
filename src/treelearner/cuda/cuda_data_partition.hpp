@@ -488,6 +488,7 @@ class CUDADataPartition: public NCCLInfo {
   }
 
   const data_size_t* cuda_data_indices() const { return cuda_data_indices_.RawData(); }
+  data_size_t* mutable_cuda_data_indices() { return cuda_data_indices_.RawData(); }
 
   const data_size_t* cuda_leaf_num_data() const { return cuda_leaf_num_data_.RawData(); }
 

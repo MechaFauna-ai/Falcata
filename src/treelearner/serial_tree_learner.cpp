@@ -1443,14 +1443,23 @@ void SerialTreeLearner::TrainSparseOblique(Tree* tree) {
       double hg[kHistBins] = {};
       double hh[kHistBins] = {};
       data_size_t hc[kHistBins] = {};
+      double bin_max[kHistBins];
+      double bin_min[kHistBins];
+      for (int b = 0; b < kHistBins; ++b) {
+        bin_max[b] = -std::numeric_limits<double>::infinity();
+        bin_min[b] = std::numeric_limits<double>::infinity();
+      }
       for (data_size_t i = 0; i < cnt; ++i) {
-        int b = static_cast<int>((zvals[static_cast<size_t>(i)] - z_min) * inv_span);
+        const double z = zvals[static_cast<size_t>(i)];
+        int b = static_cast<int>((z - z_min) * inv_span);
         if (b < 0) b = 0;
         if (b >= kHistBins) b = kHistBins - 1;
         const data_size_t row = idx_ptr[i];
         hg[b] += static_cast<double>(gradients_[row]);
         hh[b] += static_cast<double>(hessians_[row]);
         ++hc[b];
+        if (z > bin_max[b]) bin_max[b] = z;
+        if (z < bin_min[b]) bin_min[b] = z;
       }
       double lg = 0.0, lh = 0.0;
       data_size_t lc = 0;
@@ -1477,9 +1486,24 @@ void SerialTreeLearner::TrainSparseOblique(Tree* tree) {
         }
       }
       if (bb >= 0) {
+        double left_max = -std::numeric_limits<double>::infinity();
+        for (int b = 0; b <= bb; ++b) {
+          if (hc[b] > 0 && bin_max[b] > left_max) {
+            left_max = bin_max[b];
+          }
+        }
+        double right_min = std::numeric_limits<double>::infinity();
+        for (int b = bb + 1; b < kHistBins; ++b) {
+          if (hc[b] > 0 && bin_min[b] < right_min) {
+            right_min = bin_min[b];
+          }
+        }
+        double thr = 0.5 * (left_max + right_min);
+        if (!(thr < right_min)) {
+          thr = left_max;
+        }
         best_gains[static_cast<size_t>(p)] = bg;
-        best_thrs[static_cast<size_t>(p)] =
-            z_min + (static_cast<double>(bb) + 0.5) * (span / static_cast<double>(kHistBins - 1));
+        best_thrs[static_cast<size_t>(p)] = thr;
       }
     }
 

@@ -151,6 +151,16 @@ __global__ void ObInitIndicesAndRootKernel(
   }
 }
 
+__device__ __forceinline__ uint64_t ObDoubleToOrderedU64(double val) {
+  const uint64_t bits = static_cast<uint64_t>(__double_as_longlong(val));
+  return (bits & 0x8000000000000000ULL) ? ~bits : (bits | 0x8000000000000000ULL);
+}
+
+__device__ __forceinline__ double ObOrderedU64ToDouble(uint64_t u) {
+  const uint64_t bits = (u & 0x8000000000000000ULL) ? (u & ~0x8000000000000000ULL) : ~u;
+  return __longlong_as_double(static_cast<int64_t>(bits));
+}
+
 // Fused 1-block-per-projection kernel: computes z_min/z_max, builds 128-bin shared-memory
 // histogram over the leaf's rows, and scans for the best threshold split.
 template <bool CONST_HESS>
@@ -222,11 +232,16 @@ __global__ void ObFindBestProjKernel(
   }
   const double inv_span = static_cast<double>(kObHistBins - 1) / span;
 
-  // Pass 2: build 128-bin shared-memory histogram.
+  // Pass 2: build 128-bin shared-memory histogram plus exact per-bin min/max z.
+  using CudaU64 = unsigned long long;  // NOLINT(runtime/int)
+  __shared__ CudaU64 s_bin_max_u64[kObHistBins];
+  __shared__ CudaU64 s_bin_min_u64[kObHistBins];
   if (threadIdx.x < kObHistBins) {
     s_g[threadIdx.x] = 0.0;
     s_h[threadIdx.x] = 0.0;
     s_c[threadIdx.x] = 0;
+    s_bin_max_u64[threadIdx.x] = 0ULL;
+    s_bin_min_u64[threadIdx.x] = 0xffffffffffffffffULL;
   }
   __syncthreads();
 
@@ -246,6 +261,9 @@ __global__ void ObFindBestProjKernel(
     atomicAdd(&s_g[b], g);
     atomicAdd(&s_h[b], h);
     atomicAdd(&s_c[b], 1);
+    const CudaU64 zu = static_cast<CudaU64>(ObDoubleToOrderedU64(z));
+    atomicMax(&s_bin_max_u64[b], zu);
+    atomicMin(&s_bin_min_u64[b], zu);
   }
   __syncthreads();
 
@@ -281,7 +299,24 @@ __global__ void ObFindBestProjKernel(
       }
     }
     if (best_b >= 0) {
-      const double thr_norm = z_min + (static_cast<double>(best_b) + 0.5) * (span / static_cast<double>(kObHistBins - 1));
+      uint64_t left_max_u = 0ULL;
+      for (int b = 0; b <= best_b; ++b) {
+        if (s_c[b] > 0 && static_cast<uint64_t>(s_bin_max_u64[b]) > left_max_u) {
+          left_max_u = static_cast<uint64_t>(s_bin_max_u64[b]);
+        }
+      }
+      uint64_t right_min_u = 0xffffffffffffffffULL;
+      for (int b = best_b + 1; b < kObHistBins; ++b) {
+        if (s_c[b] > 0 && static_cast<uint64_t>(s_bin_min_u64[b]) < right_min_u) {
+          right_min_u = static_cast<uint64_t>(s_bin_min_u64[b]);
+        }
+      }
+      const double left_max = ObOrderedU64ToDouble(left_max_u);
+      const double right_min = ObOrderedU64ToDouble(right_min_u);
+      double thr_norm = 0.5 * (left_max + right_min);
+      if (!(thr_norm < right_min)) {
+        thr_norm = left_max;
+      }
       out_best[p_idx] = ObliqueProjBest{best_gain, thr_norm, best_lg, best_lh, best_lc, 1};
     } else {
       out_best[p_idx] = ObliqueProjBest{kMinScore, 0.0, 0.0, 0.0, 0, 0};
@@ -443,6 +478,12 @@ void CUDASparseObliqueTrainer::Train(
     const uint64_t tree_counter,
     CUDATree* tree,
     int* cuda_data_index_to_leaf_index,
+    data_size_t* out_cuda_data_indices,
+    data_size_t* out_cuda_leaf_data_start,
+    data_size_t* out_cuda_leaf_data_end,
+    data_size_t* out_cuda_leaf_num_data,
+    std::vector<data_size_t>* out_host_leaf_data_start,
+    std::vector<data_size_t>* out_host_leaf_num_data,
     cudaStream_t stream) {
   CHECK_NOTNULL(train_data);
   CHECK_NOTNULL(column_data);
@@ -934,15 +975,57 @@ void CUDASparseObliqueTrainer::Train(
   tree->RebuildFromHostSplits(host_splits, stream);
 
   // Write final per-row leaf map into cuda_data_index_to_leaf_index for GPU UpdateTrainScore.
-  for (int l = 0; l < static_cast<int>(leaves.size()); ++l) {
+  const int final_num_leaves = static_cast<int>(leaves.size());
+  std::vector<data_size_t> h_starts(static_cast<size_t>(final_num_leaves), 0);
+  std::vector<data_size_t> h_ends(static_cast<size_t>(final_num_leaves), 0);
+  std::vector<data_size_t> h_counts(static_cast<size_t>(final_num_leaves), 0);
+  for (int l = 0; l < final_num_leaves; ++l) {
+    const data_size_t beg = leaves[static_cast<size_t>(l)].begin;
     const data_size_t cnt = leaves[static_cast<size_t>(l)].count;
+    h_starts[static_cast<size_t>(l)] = beg;
+    h_ends[static_cast<size_t>(l)] = beg + cnt;
+    h_counts[static_cast<size_t>(l)] = cnt;
     if (cnt <= 0) continue;
     const int nb = std::max<int>(1, (cnt + kObBlockSize - 1) / kObBlockSize);
     ObWriteLeafMapRangeKernel<<<nb, kObBlockSize, 0, stream>>>(
-        d_indices_.RawDataReadOnly() + leaves[static_cast<size_t>(l)].begin,
+        d_indices_.RawDataReadOnly() + beg,
         cnt, l, cuda_data_index_to_leaf_index);
   }
   CUDASUCCESS_OR_FATAL(cudaGetLastError());
+
+  // Publish partitioned indices and leaf windows into CUDADataPartition (and host cache)
+  // so RenewTreeOutput() (e.g., regression_l1 / quantile) sees each leaf's true rows.
+  if (out_cuda_data_indices != nullptr && num_used_data > 0) {
+    CUDASUCCESS_OR_FATAL(cudaMemcpyAsync(
+        out_cuda_data_indices, d_indices_.RawDataReadOnly(),
+        sizeof(data_size_t) * static_cast<size_t>(num_used_data),
+        cudaMemcpyDeviceToDevice, stream));
+  }
+  if (out_cuda_leaf_data_start != nullptr && final_num_leaves > 0) {
+    CopyFromHostToCUDADeviceAsync<data_size_t>(
+        out_cuda_leaf_data_start, h_starts.data(), static_cast<size_t>(final_num_leaves),
+        stream, __FILE__, __LINE__);
+  }
+  if (out_cuda_leaf_data_end != nullptr && final_num_leaves > 0) {
+    CopyFromHostToCUDADeviceAsync<data_size_t>(
+        out_cuda_leaf_data_end, h_ends.data(), static_cast<size_t>(final_num_leaves),
+        stream, __FILE__, __LINE__);
+  }
+  if (out_cuda_leaf_num_data != nullptr && final_num_leaves > 0) {
+    CopyFromHostToCUDADeviceAsync<data_size_t>(
+        out_cuda_leaf_num_data, h_counts.data(), static_cast<size_t>(final_num_leaves),
+        stream, __FILE__, __LINE__);
+  }
+  if (out_cuda_leaf_data_start != nullptr || out_cuda_leaf_data_end != nullptr ||
+      out_cuda_leaf_num_data != nullptr) {
+    SynchronizeCUDAStream(stream, __FILE__, __LINE__);
+  }
+  if (out_host_leaf_data_start != nullptr) {
+    *out_host_leaf_data_start = std::move(h_starts);
+  }
+  if (out_host_leaf_num_data != nullptr) {
+    *out_host_leaf_num_data = std::move(h_counts);
+  }
 }
 
 }  // namespace Falcata

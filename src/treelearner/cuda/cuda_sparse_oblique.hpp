@@ -86,6 +86,12 @@ class CUDASparseObliqueTrainer {
              uint64_t tree_counter,
              CUDATree* tree,
              int* cuda_data_index_to_leaf_index,
+             data_size_t* out_cuda_data_indices,
+             data_size_t* out_cuda_leaf_data_start,
+             data_size_t* out_cuda_leaf_data_end,
+             data_size_t* out_cuda_leaf_num_data,
+             std::vector<data_size_t>* out_host_leaf_data_start,
+             std::vector<data_size_t>* out_host_leaf_num_data,
              cudaStream_t stream);
 
  private:

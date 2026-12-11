@@ -1017,6 +1017,9 @@ inline int Tree::PredictLeafIndexByMap(const std::unordered_map<int, double>& fe
 }
 
 inline void Tree::PredictContrib(const double* feature_values, int num_features, double* output) {
+  if (num_oblique_ > 0) {
+    Log::Fatal("Predicting SHAP feature contributions is not implemented for oblique trees.");
+  }
   output[num_features] += ExpectedValue();
   // Run the recursion with stack scratch for typical depths (<=30) or bounded TLS scratch for deep trees
   if (num_leaves_ > 1) {
@@ -1029,6 +1032,9 @@ inline void Tree::PredictContrib(const double* feature_values, int num_features,
 
 inline void Tree::PredictContribByMap(const std::unordered_map<int, double>& feature_values,
                                       int num_features, std::unordered_map<int, double>* output) {
+  if (num_oblique_ > 0) {
+    Log::Fatal("Predicting SHAP feature contributions is not implemented for oblique trees.");
+  }
   (*output)[num_features] += ExpectedValue();
   // Run the recursion with stack scratch for typical depths (<=30) or bounded TLS scratch for deep trees
   if (num_leaves_ > 1) {

@@ -7074,13 +7074,29 @@ Tree* CUDASingleGPUTreeLearner::Train(const score_t* gradients,
     const data_size_t* used_idx =
         cuda_data_partition_->use_bagging() ? cuda_data_partition_->cuda_data_indices() : nullptr;
     const data_size_t num_used = cuda_data_partition_->root_num_data();
+    std::vector<data_size_t> ob_leaf_starts;
+    std::vector<data_size_t> ob_leaf_counts;
     cuda_sparse_oblique_trainer_->Train(
         train_data_, col_data, config_, &col_sampler_,
         gradients_, hessians_, /*is_constant_hessian=*/(hessians_ == nullptr),
         used_idx, num_used, cuda_sparse_oblique_tree_counter_++,
-        tree.get(), cuda_data_partition_->mutable_cuda_data_index_to_leaf_index(), exec_stream);
+        tree.get(), cuda_data_partition_->mutable_cuda_data_index_to_leaf_index(),
+        cuda_data_partition_->mutable_cuda_data_indices(),
+        cuda_data_partition_->cuda_leaf_data_start_mut(),
+        cuda_data_partition_->cuda_leaf_data_end_mut(),
+        cuda_data_partition_->cuda_leaf_num_data_mut(),
+        &ob_leaf_starts, &ob_leaf_counts, exec_stream);
+    if (static_cast<int>(leaf_data_start_.size()) < static_cast<int>(ob_leaf_starts.size())) {
+      leaf_data_start_.resize(ob_leaf_starts.size(), 0);
+      leaf_num_data_.resize(ob_leaf_counts.size(), 0);
+    }
+    for (size_t l = 0; l < ob_leaf_starts.size(); ++l) {
+      leaf_data_start_[l] = ob_leaf_starts[l];
+      leaf_num_data_[l] = ob_leaf_counts[l];
+    }
+    whole_host_leaf_cache_stale_ = false;
     if (config_->post_prune_gamma > 0.0 && tree->num_leaves() > 1) {
-      ApplyPostPruneCUDA(tree.get(), exec_stream, /*force_merge_windows=*/false);
+      ApplyPostPruneCUDA(tree.get(), exec_stream, /*force_merge_windows=*/true);
     }
     last_tree_num_leaves_ = tree->num_leaves();
     tree_in_progress_ = false;
