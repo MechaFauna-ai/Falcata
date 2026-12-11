@@ -774,6 +774,9 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
                                  m.valid_cnt, m.best_oof_scores.RawData(), nullptr);
       m.best_oof_snapshotted = true;
     }
+    if (m.is_dart) {
+      m.best_dart_cum_scale = m.dart_cum_scale;
+    }
   };
 
   // Helper: execute one iteration for a batch of active (slot_idx, member_idx) pairs.
@@ -1451,6 +1454,19 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
       custom_obj.reset(ObjectiveFunction::CreateObjectiveFunction(m.config.objective, m.config));
       member_obj = custom_obj.get();
     }
+    if (m.is_dart && early_stopping_rounds > 0 && m.best_iter > 0 && !m.best_dart_cum_scale.empty()) {
+      const size_t n_restore = std::min<size_t>(
+          static_cast<size_t>(m.best_iter), std::min(m.best_dart_cum_scale.size(), m.trees.size()));
+      for (size_t idx = 0; idx < n_restore; ++idx) {
+        if (idx < m.dart_cum_scale.size() && m.dart_cum_scale[idx] > 0.0) {
+          const double ratio = m.best_dart_cum_scale[idx] / m.dart_cum_scale[idx];
+          if (std::fabs(ratio - 1.0) > 1e-15) {
+            m.trees[idx]->Shrinkage(ratio);
+          }
+        }
+      }
+      m.trees.resize(n_restore);
+    }
     result.models[static_cast<size_t>(k)] = GBDT::BuildFromTrainedTrees(
         m.config, *train_data_, member_obj, std::move(m.trees), /*num_tree_per_iteration=*/1);
   }
@@ -1589,11 +1605,13 @@ void CUDAEnsembleTrainer::DartNormalizeForMember(MemberState* m, cudaStream_t st
         m->dart_sum_weight -= m->dart_tree_weight[static_cast<size_t>(idx)] / wt_drop_denom;
         m->dart_tree_weight[static_cast<size_t>(idx)] *= (k / wt_drop_denom);
       }
+      m->dart_cum_scale[static_cast<size_t>(idx)] *= (k / wt_drop_denom);
     }
     if (!cached_idx.empty()) {
       m->dart_cache->ApplyFusedScoreDelta(cached_idx, cached_trees, m->cuda_scores.RawData(), stream);
     }
   }
+  m->dart_cum_scale.push_back(1.0);
   if (!m->config.uniform_drop) {
     m->dart_tree_weight.push_back(m->dart_shrinkage_rate);
     m->dart_sum_weight += m->dart_shrinkage_rate;

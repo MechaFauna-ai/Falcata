@@ -395,6 +395,12 @@ class DART: public GBDT {
         !config_->linear_tree && leaf_value_dim_ == 1) {
       cuda_train_cache_.reset(new CUDADartLeafCache());
       cuda_train_cache_->Init(num_data_, 1ULL << 30);
+      cuda_valid_caches_.reserve(valid_score_updater_.size());
+      for (const auto& valid_updater : valid_score_updater_) {
+        std::unique_ptr<CUDADartLeafCache> cache(new CUDADartLeafCache());
+        cache->Init(valid_updater->num_data(), 256ULL << 20);
+        cuda_valid_caches_.push_back(std::move(cache));
+      }
     } else {
       cuda_train_cache_.reset();
     }
