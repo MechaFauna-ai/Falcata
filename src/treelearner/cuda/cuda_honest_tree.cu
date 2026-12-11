@@ -6,6 +6,8 @@
 
 #include "cuda_honest_tree.hpp"
 
+#include <Falcata/network.h>
+#include <Falcata/tree_split_math.h>
 #include <Falcata/utils/common.h>
 #include <Falcata/utils/log.h>
 
@@ -30,32 +32,30 @@ __host__ __device__ __forceinline__ uint64_t HonestMix64(uint64_t x) {
   return x ^ (x >> 31);
 }
 
-__host__ __device__ __forceinline__ double HonestThresholdL1(double sum_g, double l1) {
-  if (l1 <= 0.0) return sum_g;
-  const double a = fabs(sum_g);
-  if (a > l1) return (sum_g > 0.0) ? (sum_g - l1) : (sum_g + l1);
-  return 0.0;
-}
-
 inline double HonestLeafOutput(
     double sum_g, double sum_h, int32_t cnt, double parent_out,
     double l1, double l2, double max_delta, double ps) {
   if (cnt <= 0) return parent_out;
-  double out = 0.0;
-  if (ps > kEpsilon) {
-    const double reg_g = HonestThresholdL1(sum_g - ps * parent_out, l1);
-    const double denom = sum_h + l2 + ps;
-    out = (denom > kEpsilon) ? (-reg_g / denom) : 0.0;
-  } else {
-    const double reg_g = HonestThresholdL1(sum_g, l1);
-    const double denom = sum_h + l2;
-    out = (denom > kEpsilon) ? (-reg_g / denom) : 0.0;
+  const data_size_t num_data = static_cast<data_size_t>(cnt);
+  if (!(sum_h + l2 > kEpsilon)) {
+    return (ps > kEpsilon) ? SplitGainMath::ApplyPathSmoothing(0.0, ps, num_data, parent_out) : 0.0;
   }
-  if (max_delta > 0.0) {
-    if (out > max_delta) out = max_delta;
-    if (out < -max_delta) out = -max_delta;
+  const bool use_max = (max_delta > 0.0);
+  const bool use_smooth = (ps > kEpsilon);
+  if (use_max) {
+    if (use_smooth) {
+      return SplitGainMath::CalculateLeafOutput<true, true, true>(
+          sum_g, sum_h, l1, l2, max_delta, ps, num_data, parent_out);
+    }
+    return SplitGainMath::CalculateLeafOutput<true, true, false>(
+        sum_g, sum_h, l1, l2, max_delta, ps, num_data, parent_out);
   }
-  return out;
+  if (use_smooth) {
+    return SplitGainMath::CalculateLeafOutput<true, false, true>(
+        sum_g, sum_h, l1, l2, max_delta, ps, num_data, parent_out);
+  }
+  return SplitGainMath::CalculateLeafOutput<true, false, false>(
+      sum_g, sum_h, l1, l2, max_delta, ps, num_data, parent_out);
 }
 
 template <bool USE_INDICES>
@@ -452,6 +452,11 @@ void CUDAHonestTreeHelper::ReestimateLeaves(
   CopyFromCUDADeviceToHostAsync<int32_t>(h_lc.data(), d_leaf_cnt_.RawDataReadOnly(),
                                          static_cast<size_t>(num_leaves), stream, __FILE__, __LINE__);
   SynchronizeCUDAStream(stream, __FILE__, __LINE__);
+  if (Network::num_machines() > 1) {
+    h_lg = Network::GlobalSum(&h_lg);
+    h_lh = Network::GlobalSum(&h_lh);
+    h_lc = Network::GlobalSum(&h_lc);
+  }
 
   const double l1 = config->lambda_l1;
   const double l2 = config->lambda_l2;
@@ -545,6 +550,78 @@ void CUDAHonestTreeHelper::AddEstimationPredictionToScore(
       cuda_leaf_value,
       out_score);
   CUDASUCCESS_OR_FATAL(cudaGetLastError());
+}
+
+void CUDAHonestTreeHelper::BuildEstimationRenewalWindows(
+    const int num_leaves,
+    cudaStream_t stream,
+    std::vector<data_size_t>* out_host_sorted_indices,
+    std::vector<data_size_t>* out_host_leaf_starts,
+    std::vector<data_size_t>* out_host_leaf_counts,
+    std::vector<int>* out_nonempty_leaves) {
+  out_host_sorted_indices->clear();
+  out_host_leaf_starts->assign(static_cast<size_t>(num_leaves), 0);
+  out_host_leaf_counts->assign(static_cast<size_t>(num_leaves), 0);
+  out_nonempty_leaves->clear();
+  if (num_est_ <= 0 || num_leaves <= 0) {
+    return;
+  }
+  std::vector<data_size_t> h_est_idx(static_cast<size_t>(num_est_));
+  std::vector<int32_t> h_est_leaf(static_cast<size_t>(num_est_));
+  CopyFromCUDADeviceToHostAsync<data_size_t>(
+      h_est_idx.data(), d_est_indices_.RawDataReadOnly(), static_cast<size_t>(num_est_), stream, __FILE__, __LINE__);
+  CopyFromCUDADeviceToHostAsync<int32_t>(
+      h_est_leaf.data(), d_est_leaf_ids_.RawDataReadOnly(), static_cast<size_t>(num_est_), stream, __FILE__, __LINE__);
+  SynchronizeCUDAStream(stream, __FILE__, __LINE__);
+
+  for (data_size_t i = 0; i < num_est_; ++i) {
+    const int leaf = h_est_leaf[static_cast<size_t>(i)];
+    if (leaf >= 0 && leaf < num_leaves) {
+      ++(*out_host_leaf_counts)[static_cast<size_t>(leaf)];
+    }
+  }
+  data_size_t offset = 0;
+  std::vector<data_size_t> cursor(static_cast<size_t>(num_leaves), 0);
+  std::vector<data_size_t> nonempty_starts;
+  std::vector<data_size_t> nonempty_counts;
+  for (int l = 0; l < num_leaves; ++l) {
+    (*out_host_leaf_starts)[static_cast<size_t>(l)] = offset;
+    cursor[static_cast<size_t>(l)] = offset;
+    const data_size_t cnt = (*out_host_leaf_counts)[static_cast<size_t>(l)];
+    if (cnt > 0) {
+      out_nonempty_leaves->push_back(l);
+      nonempty_starts.push_back(offset);
+      nonempty_counts.push_back(cnt);
+    }
+    offset += cnt;
+  }
+  out_host_sorted_indices->resize(static_cast<size_t>(offset));
+  for (data_size_t i = 0; i < num_est_; ++i) {
+    const int leaf = h_est_leaf[static_cast<size_t>(i)];
+    if (leaf >= 0 && leaf < num_leaves) {
+      (*out_host_sorted_indices)[static_cast<size_t>(cursor[static_cast<size_t>(leaf)]++)] =
+          h_est_idx[static_cast<size_t>(i)];
+    }
+  }
+  if (!out_nonempty_leaves->empty()) {
+    const size_t n_ne = out_nonempty_leaves->size();
+    if (d_renew_sorted_indices_.Size() < out_host_sorted_indices->size()) {
+      d_renew_sorted_indices_.Resize(out_host_sorted_indices->size());
+    }
+    if (d_renew_nonempty_starts_.Size() < n_ne) {
+      d_renew_nonempty_starts_.Resize(n_ne);
+      d_renew_nonempty_counts_.Resize(n_ne);
+      d_renew_nonempty_values_.Resize(n_ne);
+    }
+    CopyFromHostToCUDADeviceAsync<data_size_t>(
+        d_renew_sorted_indices_.RawData(), out_host_sorted_indices->data(),
+        out_host_sorted_indices->size(), stream, __FILE__, __LINE__);
+    CopyFromHostToCUDADeviceAsync<data_size_t>(
+        d_renew_nonempty_starts_.RawData(), nonempty_starts.data(), n_ne, stream, __FILE__, __LINE__);
+    CopyFromHostToCUDADeviceAsync<data_size_t>(
+        d_renew_nonempty_counts_.RawData(), nonempty_counts.data(), n_ne, stream, __FILE__, __LINE__);
+    SynchronizeCUDAStream(stream, __FILE__, __LINE__);
+  }
 }
 
 }  // namespace Falcata
