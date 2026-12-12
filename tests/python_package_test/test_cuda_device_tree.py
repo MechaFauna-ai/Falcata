@@ -57,8 +57,7 @@ def _case(name):
         rounds = 2
     elif name in {"fivebin_wide", "fivebin_wide_l1"}:
         # five-bin features whose most frequent value (3, in 70% of the rows) is not the zero bin: the level
-        # fix/subtract needs its most-frequent-bin fix (the masked kernel); every feature in every tree, so the fused
-        # used-feature fix/subtract does not take it
+        # fix/subtract needs its most-frequent-bin fix. Every tree uses all 400 features.
         rng_wide = np.random.default_rng(7)
         X = np.where(rng_wide.random((30011, 400)) < 0.7, 3.0, np.floor(rng_wide.random((30011, 400)) * 5))
         X = X.astype(np.float32)
@@ -388,8 +387,8 @@ def test_device_tree_deep_live_grid_cuda(case, graph):
         ("full", "", 1, {"live-subtract", "copy-live"}),
         # the bit-change copy applies at the 256-pair level, which runs live
         ("fullbig", "", 1, {"live-subtract", "copy-live-at-256"}),
-        # need-fix features and every feature sampled: the masked fix/subtract, live on every level
-        ("fivebin_wide", "", 1, {"live-masked", "copy-live"}),
+        # need-fix features and every feature sampled: warp fix/subtract uses a live grid above the budget
+        ("fivebin_wide", "", 1, {"warp-live", "copy-live"}),
         ("fivebin_wide", ",fix_subtract_masked:off", 1, {"live-subtract", "copy-live"}),
         # under the budget everywhere, or the key off: the batched kernels only
         ("fivebin_wide", "", 4096, {"no-live"}),
@@ -403,8 +402,8 @@ def test_device_tree_live_grid_cuda(case, extra, live_grid, expect, graph):
     # device_tree_live_grid blocks per SM runs the fix/subtract and the bit-change copy over its live pairs. The diag
     # line of every enqueued level (direct or captured) names the route; the probe compares the complete tree's model
     # bytes with the host flow's.
-    # Disable final_level_sub_in_find and hist_subtract_vec4 so every searched level runs the 1-bin-per-thread
-    # subtract/copy kernels whose live-grid routing this test asserts.
+    # Disable final_level_sub_in_find and hist_subtract_vec4 so every searched level has separate fix/subtract and
+    # bit-change copy routing to check, except when the used-feature kernel fuses both.
     data, diag = _run(
         case,
         graph,
@@ -419,7 +418,8 @@ def test_device_tree_live_grid_cuda(case, extra, live_grid, expect, graph):
         pairs, budget, grid_x, copy_grid_x = int(pairs), int(budget), int(grid_x), int(copy_grid_x)
         assert (budget == 0) == (live_grid == 0)
         if fix != "fused":
-            assert fix.startswith("live") == (budget > 0 and grid_x * pairs > budget), (pairs, budget, fix, grid_x)
+            live_fix = fix in {"live-masked", "live-subtract", "warp-live"}
+            assert live_fix == (budget > 0 and grid_x * pairs > budget), (pairs, budget, fix, grid_x)
         if copy != "fused":
             assert (copy == "live") == (budget > 0 and copy_grid_x * pairs > budget), (pairs, budget, copy)
         routes.add(fix)
