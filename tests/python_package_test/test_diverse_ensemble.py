@@ -911,12 +911,62 @@ def test_diverse_ensemble_unified_dataset_and_single_booster_with_oblique(batch_
     p_bst = unified_bst.predict(ens.transform_features(X_val))
     np.testing.assert_allclose(p_ens, p_bst, rtol=1e-12, atol=1e-12)
 
-    # If selection drops oblique families (force raw-only selection), predict() skips oblique transform cleanly.
+    # Force a raw-only selection by replacing the oblique OOF with noise so best/prob paths unconditionally
+    # exercise the raw-only predict_disable_shape_check=True optimization and width validation!
+    assert ens.oof_raw_ is not None
+    ens.oof_raw_[:, 1] = 0.0
     ens.select(method="best")
-    if not ens.selected_uses_oblique_:
-        p_raw_only = ens.predict(X_val)
-        p_bst_raw = ens.to_booster().predict(ens.transform_features(X_val))
-        np.testing.assert_allclose(p_raw_only, p_bst_raw, rtol=1e-12, atol=1e-12)
+    assert ens.selected_uses_oblique_ is False
+    p_raw_only = ens.predict(X_val)
+    p_bst_raw = ens.to_booster().predict(ens.transform_features(X_val))
+    np.testing.assert_allclose(p_raw_only, p_bst_raw, rtol=1e-12, atol=1e-12)
+    with pytest.raises(ValueError, match="number of features in data"):
+        ens.predict(X_val.iloc[:, 1:])
+
+    # Also test probability-space raw-only path + width validation (nn_ridge uses prob space on binary).
+    ens.select(method="nn_ridge")
+    assert ens.selected_uses_oblique_ is False
+    p_prob = ens.predict(X_val)
+    assert p_prob.shape == (len(X_val),)
+    with pytest.raises(ValueError, match="number of features in data"):
+        ens.predict(X_val.iloc[:, 1:])
+
+
+@cuda_only
+def test_ensemble_all_ones_mask_matches_unmasked_rng_and_mixed_shared_sampling():
+    """All-ones mask preserves bit-identical feature_fraction<1 sampling vs no mask, and mixed masks degrade shared_per_iter cleanly."""
+    X, y = _make_synthetic(n=1000, f=10, task="binary", seed=616)
+    base = {
+        "objective": "binary",
+        "device_type": "cuda",
+        "cuda_plan": "auto,nonquant_deterministic:on",
+        "num_leaves": 31,
+        "max_depth": 5,
+        "learning_rate": 0.08,
+        "feature_fraction": 0.7,
+        "feature_fraction_seed": 99,
+        "min_data_in_leaf": 15,
+        "verbose": -1,
+    }
+    ens_none = flc.Ensemble(params=base, members=flc.Bags(3, base_seed=7), num_boost_round=15).fit(X, y)
+    ones = np.ones((3, X.shape[1]), dtype=np.uint8)
+    ens_ones = flc.Ensemble(params=base, members=flc.Bags(3, base_seed=7), num_boost_round=15).fit(
+        X, y, member_feature_masks=ones
+    )
+    for b0, b1 in zip(ens_none.boosters_, ens_ones.boosters_, strict=True):
+        np.testing.assert_allclose(b0.predict(X[:128]), b1.predict(X[:128]), rtol=1e-12, atol=1e-12)
+
+    # Heterogeneous masks with feature_sampling="shared_per_iter" fall back cleanly to per-member sampling.
+    mixed = np.ones((3, X.shape[1]), dtype=np.uint8)
+    mixed[0, 5:] = 0
+    ens_mixed = flc.Ensemble(
+        params=base,
+        members=flc.Bags(3, base_seed=7),
+        feature_sampling="shared_per_iter",
+        num_boost_round=10,
+    ).fit(X, y, member_feature_masks=mixed)
+    assert ens_mixed.cost_report()["shared_feature_sampling"] is False
+    assert ens_mixed.boosters_[0].feature_importance(importance_type="split")[5:].sum() == 0
 
 
 def test_diverse_ensemble_preserves_float64_raw_precision_and_rejects_masked_forced_splits(tmp_path):

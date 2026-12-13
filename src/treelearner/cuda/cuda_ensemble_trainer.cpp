@@ -286,6 +286,7 @@ CUDAEnsembleTrainer::CUDAEnsembleTrainer(const Dataset* train_data, const std::s
       }
     }
     if (!same_allowed_mask) {
+      Log::Warning("CUDAEnsembleTrainer: disabling shared_feature_sampling because members use heterogeneous feature masks.");
       shared_feature_sampling_ = false;
     } else {
       shared_col_sampler_.reset(new ColSampler(&base_config_));

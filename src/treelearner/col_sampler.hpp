@@ -55,7 +55,13 @@ class ColSampler {
     if (train_data_ != nullptr) {
       is_feature_used_.resize(train_data_->num_features(), 1);
       RebuildValidFeatures();
-      ResetByTree();
+      // Do not call ResetByTree() here: drawing a per-tree sample would advance random_
+      // and perturb sampling even for an all-ones mask. BeforeTrain() draws each tree's sample.
+      if (!need_reset_bytree_) {
+        is_feature_used_ = all_features_used_;
+      } else {
+        used_feature_indices_.clear();
+      }
     }
   }
 

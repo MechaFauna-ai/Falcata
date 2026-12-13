@@ -949,6 +949,7 @@ class DiverseEnsemble:
         self.selection_: Optional[SelectionResult] = None
         self.oblique_pool_: Optional[ObliquePool] = None
         self._oblique_num_cols: Optional[List[Any]] = None
+        self._n_raw_features: Optional[int] = None
         self._is_dataframe: bool = False
         self.unified_booster_: Optional[Booster] = None
         self.selected_uses_oblique_: bool = False
@@ -1291,6 +1292,7 @@ class DiverseEnsemble:
         self.family_stats_ = [{} for _ in range(m_total)]
         self.oblique_pool_ = None
         self._oblique_num_cols = None
+        self._n_raw_features = int(X.shape[1]) if hasattr(X, "shape") and len(X.shape) == 2 else None
 
         # Fit optional multi-scale ObliquePool once and build ONE unified Dataset shared by BOTH raw
         # (masked to raw columns only) and oblique families via per-member feature masks.
@@ -1483,6 +1485,17 @@ class DiverseEnsemble:
         self.timings_["compile_s"] = float(time.perf_counter() - t_comp)
         return res
 
+    def _validate_raw_input_width(self, X: Any) -> None:
+        expected = getattr(self, "_n_raw_features", None)
+        if expected is None:
+            return
+        if hasattr(X, "shape") and len(X.shape) == 2:
+            got = int(X.shape[1])
+            if got != expected:
+                raise ValueError(
+                    f"The number of features in data ({got}) is not the same as it was in training data ({expected})."
+                )
+
     def to_booster(self) -> Booster:
         """Return the single compiled pruned native ``Booster`` (unified across raw and oblique families).
 
@@ -1497,9 +1510,12 @@ class DiverseEnsemble:
                 "space and cannot be collapsed into a single additive Booster; use nn_ridge (regression) or "
                 "nn_logistic / caruana / best / mean / top_k (binary) for single-Booster export."
             )
-        if self.unified_booster_ is None:
+        unified = getattr(self, "unified_booster_", None)
+        if unified is None:
+            unified = self.raw_booster_ if self.oblique_booster_ is None else self.oblique_booster_
+        if unified is None:
             raise FalcataError("No models were selected.")
-        return self.unified_booster_
+        return unified
 
     def predict(self, X: Any, *, raw_score: bool = False, **kwargs: Any) -> np.ndarray:
         """Predict using the compiled, pruned native Booster(s)."""
@@ -1508,17 +1524,23 @@ class DiverseEnsemble:
         res = self.selection_
         sig_scale = float(self.base_params.get("sigmoid", 1.0)) if self.task == "binary" else 1.0
         if res.prediction_space == "raw":
-            if self.unified_booster_ is None:
+            unified = getattr(self, "unified_booster_", None)
+            if unified is None:
+                if self.raw_booster_ is not None and self.oblique_booster_ is None:
+                    return np.asarray(self.raw_booster_.predict(X, raw_score=raw_score, **kwargs), dtype=np.float64)
                 margin = np.full(len(X), res.intercept / sig_scale, dtype=np.float64)
                 return _stable_sigmoid(sig_scale * margin) if (self.task == "binary" and not raw_score) else margin
-            if self.selected_uses_oblique_:
+            if getattr(self, "selected_uses_oblique_", False):
                 X_in = self._transform_oblique(X)
-                return np.asarray(self.unified_booster_.predict(X_in, raw_score=raw_score, **kwargs), dtype=np.float64)
-            # Only axis-aligned trees survived: skip ObliquePool transform completely!
-            pred_kwargs = dict(kwargs)
-            if self.oblique_pool_ is not None:
-                pred_kwargs.setdefault("predict_disable_shape_check", True)
-            return np.asarray(self.unified_booster_.predict(X, raw_score=raw_score, **pred_kwargs), dtype=np.float64)
+                pred_kwargs = kwargs
+            else:
+                # Only axis-aligned trees survived: validate original raw width before skipping ObliquePool transform!
+                X_in = X
+                pred_kwargs = dict(kwargs)
+                if self.oblique_pool_ is not None:
+                    self._validate_raw_input_width(X)
+                    pred_kwargs.setdefault("predict_disable_shape_check", True)
+            return np.asarray(unified.predict(X_in, raw_score=raw_score, **pred_kwargs), dtype=np.float64)
 
         # Probability or rank space
         cols: List[np.ndarray] = []
@@ -1526,6 +1548,7 @@ class DiverseEnsemble:
         X_ob: Any = self._transform_oblique(X) if self.oblique_prob_boosters_ else None
         raw_pred_kwargs = dict(kwargs)
         if self.oblique_pool_ is not None and X_ob is None:
+            self._validate_raw_input_width(X)
             raw_pred_kwargs.setdefault("predict_disable_shape_check", True)
         for bst, w in self.raw_prob_boosters_:
             X_use = X_ob if X_ob is not None else X

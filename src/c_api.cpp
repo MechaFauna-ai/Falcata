@@ -2645,7 +2645,7 @@ int FLC_EnsembleTrainCUDAEx(
   CHECK_NOTNULL(out_boosters);
   if (valid_metric_kind < static_cast<int>(EnsembleValidMetricKind::kL2) ||
       valid_metric_kind > static_cast<int>(EnsembleValidMetricKind::kBinaryFocal)) {
-    Log::Fatal("FLC_EnsembleTrainCUDA invalid valid_metric_kind %d.", valid_metric_kind);
+    Log::Fatal("FLC_EnsembleTrainCUDAEx invalid valid_metric_kind %d.", valid_metric_kind);
   }
   const Dataset* ds = reinterpret_cast<const Dataset*>(train_data);
   const int num_total_features = ds->num_total_features();
@@ -2737,7 +2737,7 @@ int FLC_EnsembleTrainCUDAEx(
   (void)valid_metric_kind; (void)out_boosters; (void)out_best_iterations;
   (void)out_global_best_iteration; (void)out_completed_iterations; (void)out_valid_metrics;
   (void)out_oof_preds; (void)out_member_train_priors; (void)out_stats_ints; (void)out_stats_doubles;
-  Log::Fatal("FLC_EnsembleTrainCUDA requires a CUDA build.");
+  Log::Fatal("FLC_EnsembleTrainCUDAEx requires a CUDA build.");
 #endif  // USE_CUDA
   API_END();
 }
