@@ -497,3 +497,96 @@ def test_oblivious_enforces_min_data_in_leaf_across_every_leaf():
             _check_counts(info["tree_structure"])
     if "cuda" in preds:
         np.testing.assert_allclose(preds["cpu"], preds["cuda"], rtol=1e-6, atol=1e-6)
+
+
+def test_oblivious_categorical_suffix_scan_random_search_and_cat_l2():
+    # 1. Suffix scan: 80 equally frequent categories (each 1.25% > 1% rare-bin tail); 79 have y=0,
+    #    1 has y=-1 -> its positive gradient puts it at the high end of the Fisher ordering, requiring
+    #    the descending suffix scan when capped by max_cat_threshold=20.
+    cats = np.repeat(np.arange(80, dtype=np.float32), 20)
+    X_suf = cats[:, None]
+    y_suf = np.where(cats == 75, -1.0, 0.0).astype(np.float32)
+    devices = ["cpu", "cuda"] if _CUDA_AVAILABLE else ["cpu"]
+    suf_preds = {}
+    for dev in devices:
+        bst = flc.train(
+            {
+                "device_type": dev,
+                "objective": "regression",
+                "boost_from_average": False,
+                "tree_growth": "oblivious",
+                "max_depth": 1,
+                "max_cat_threshold": 20,
+                "min_data_in_leaf": 5,
+                "cat_l2": 0.0,
+                "learning_rate": 1.0,
+                "verbose": -1,
+            },
+            flc.Dataset(X_suf, label=y_suf, categorical_feature=[0]),
+            num_boost_round=1,
+        )
+        p = bst.predict(X_suf)
+        suf_preds[dev] = p
+        # Category 75 must be cleanly isolated near -1.0 and all others near 0.0.
+        assert float(np.mean(p[cats == 75])) < -0.9
+        assert abs(float(np.mean(p[cats != 75]))) < 0.05
+    if "cuda" in suf_preds:
+        np.testing.assert_allclose(suf_preds["cpu"], suf_preds["cuda"], rtol=1e-6, atol=1e-6)
+
+    # 2. cat_random_search without bin-order truncation: signal sits on category 75 out of 80 with
+    #    max_cat_threshold=8 (bin-order prefix truncation with p=0.5 almost never reaches index 75).
+    y_hi = np.where(cats == 75, 5.0, 0.0).astype(np.float32)
+    rnd_preds = {}
+    for dev in devices:
+        bst = flc.train(
+            {
+                "device_type": dev,
+                "objective": "regression",
+                "boost_from_average": False,
+                "tree_growth": "oblivious",
+                "max_depth": 1,
+                "max_cat_threshold": 8,
+                "cat_random_search": 64,
+                "extra_seed": 7,
+                "min_data_in_leaf": 5,
+                "cat_l2": 0.0,
+                "learning_rate": 1.0,
+                "verbose": -1,
+            },
+            flc.Dataset(X_suf, label=y_hi, categorical_feature=[0]),
+            num_boost_round=1,
+        )
+        p = bst.predict(X_suf)
+        rnd_preds[dev] = p
+        assert float(np.mean(p[cats == 75])) > float(np.mean(p[cats != 75])) + 0.5
+    if "cuda" in rnd_preds:
+        np.testing.assert_allclose(rnd_preds["cpu"], rnd_preds["cuda"], rtol=1e-6, atol=1e-6)
+
+    # 3. cat_l2 shrinks grouped categorical split outputs (and matches between CPU & CUDA).
+    l2_preds = {}
+    for dev in devices:
+        base = {
+            "device_type": dev,
+            "objective": "regression",
+            "boost_from_average": False,
+            "tree_growth": "oblivious",
+            "max_depth": 1,
+            "max_cat_to_onehot": 4,
+            "min_data_in_leaf": 5,
+            "learning_rate": 1.0,
+            "verbose": -1,
+        }
+        p_small = flc.train(
+            {**base, "cat_l2": 0.0},
+            flc.Dataset(X_suf, label=y_suf, categorical_feature=[0]),
+            num_boost_round=1,
+        ).predict(X_suf)
+        p_big = flc.train(
+            {**base, "cat_l2": 1000.0},
+            flc.Dataset(X_suf, label=y_suf, categorical_feature=[0]),
+            num_boost_round=1,
+        ).predict(X_suf)
+        assert float(np.max(np.abs(p_big))) < float(np.max(np.abs(p_small))) * 0.1
+        l2_preds[dev] = p_big
+    if "cuda" in l2_preds:
+        np.testing.assert_allclose(l2_preds["cpu"], l2_preds["cuda"], rtol=1e-6, atol=1e-6)

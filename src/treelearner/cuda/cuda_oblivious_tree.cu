@@ -516,6 +516,7 @@ void ScoreHostFeatureFromHist(
     int* best_inner_f,
     int* best_real_f,
     bool* best_is_cat,
+    bool* best_use_cat_l2,
     uint32_t* best_thr,
     bool* best_def_left,
     std::vector<uint32_t>* best_cat_bins) {
@@ -603,6 +604,7 @@ void ScoreHostFeatureFromHist(
           *best_inner_f = d.inner_feature;
           *best_real_f = d.real_feature;
           *best_is_cat = false;
+          *best_use_cat_l2 = false;
           *best_thr = static_cast<uint32_t>(thr);
           *best_def_left = def_left;
           best_cat_bins->clear();
@@ -628,6 +630,9 @@ void ScoreHostFeatureFromHist(
     }
     if (active_cats.size() < 2) return;
 
+    const bool use_onehot = (static_cast<int>(active_cats.size()) <= config->max_cat_to_onehot);
+    const double cat_l2_eff = l2 + (use_onehot ? 0.0 : config->cat_l2);
+
     auto eval_subset = [&](const std::vector<uint32_t>& sub) {
       if (sub.empty() || sub.size() >= active_cats.size()) return;
       double total_g = 0.0;
@@ -650,8 +655,8 @@ void ScoreHostFeatureFromHist(
         const double rg = leaf_g[static_cast<size_t>(u)] - lg;
         const double pout = leaf_out[static_cast<size_t>(u)];
         const double delta =
-            ObliviousLeafGainDevice(lg, lh, lc, pout, l1, l2, max_delta, ps) +
-            ObliviousLeafGainDevice(rg, rh, rc, pout, l1, l2, max_delta, ps) -
+            ObliviousLeafGainDevice(lg, lh, lc, pout, l1, cat_l2_eff, max_delta, ps) +
+            ObliviousLeafGainDevice(rg, rh, rc, pout, l1, cat_l2_eff, max_delta, ps) -
             leaf_gain[static_cast<size_t>(u)];
         total_g += delta;
         any_v = true;
@@ -661,32 +666,37 @@ void ScoreHostFeatureFromHist(
         *best_inner_f = d.inner_feature;
         *best_real_f = d.real_feature;
         *best_is_cat = true;
+        *best_use_cat_l2 = !use_onehot;
         *best_thr = 0;
         *best_def_left = false;
         *best_cat_bins = sub;
       }
     };
 
-    if (static_cast<int>(active_cats.size()) <= config->max_cat_to_onehot) {
+    if (use_onehot) {
       for (int b : active_cats) {
         eval_subset({static_cast<uint32_t>(b)});
       }
     } else if (config->cat_random_search > 0) {
-      const int max_sub = std::min<int>(static_cast<int>(active_cats.size()) - 1, config->max_cat_threshold);
-      for (int tr = 0; tr < config->cat_random_search; ++tr) {
-        std::vector<uint32_t> sub;
-        for (size_t i = 0; i < active_cats.size(); ++i) {
-          const uint64_t h = ObliviousSplitMix64CUDA(
-              (static_cast<uint64_t>(config->extra_seed) << 32) ^
-              (tree_counter * 0x9e3779b97f4a7c15ULL) ^
-              (static_cast<uint64_t>(depth) << 24) ^
-              (static_cast<uint64_t>(d.real_feature) << 12) ^
-              (static_cast<uint64_t>(tr) << 6) ^ static_cast<uint64_t>(i));
-          if ((h & 1ULL) != 0ULL && static_cast<int>(sub.size()) < max_sub) {
-            sub.push_back(static_cast<uint32_t>(active_cats[i]));
-          }
+      const int n_cand = static_cast<int>(active_cats.size());
+      const int max_sub = std::min<int>(config->max_cat_threshold, (n_cand + 1) / 2);
+      std::vector<int> pool(active_cats.begin(), active_cats.end());
+      uint64_t rng = ObliviousSplitMix64CUDA(
+          (static_cast<uint64_t>(config->extra_seed) << 32) ^
+          (tree_counter * 0x9e3779b97f4a7c15ULL) ^
+          (static_cast<uint64_t>(depth) << 24) ^
+          static_cast<uint64_t>(d.real_feature));
+      for (int tr = 0; tr < config->cat_random_search && max_sub > 0; ++tr) {
+        const int sub_sz = 1 + static_cast<int>(ObliviousSplitMix64CUDA(++rng) % static_cast<uint64_t>(max_sub));
+        for (int j = 0; j < sub_sz; ++j) {
+          const int swap_i = j + static_cast<int>(ObliviousSplitMix64CUDA(++rng) % static_cast<uint64_t>(n_cand - j));
+          std::swap(pool[static_cast<size_t>(j)], pool[static_cast<size_t>(swap_i)]);
         }
-        if (sub.empty()) sub.push_back(static_cast<uint32_t>(active_cats[0]));
+        std::vector<uint32_t> sub(static_cast<size_t>(sub_sz));
+        for (int j = 0; j < sub_sz; ++j) {
+          sub[static_cast<size_t>(j)] = static_cast<uint32_t>(pool[static_cast<size_t>(j)]);
+        }
+        std::sort(sub.begin(), sub.end());
         eval_subset(sub);
       }
     } else {
@@ -696,12 +706,18 @@ void ScoreHostFeatureFromHist(
         if (va != vb) return va < vb;
         return a < b;
       });
-      const int max_prefix = std::min<int>(static_cast<int>(active_cats.size()) - 1, config->max_cat_threshold);
-      std::vector<uint32_t> prefix;
-      prefix.reserve(static_cast<size_t>(max_prefix));
-      for (int k = 0; k < max_prefix; ++k) {
-        prefix.push_back(static_cast<uint32_t>(active_cats[static_cast<size_t>(k)]));
-        eval_subset(prefix);
+      const int n_active = static_cast<int>(active_cats.size());
+      const int max_scan = std::min<int>(n_active - 1, config->max_cat_threshold);
+      std::vector<uint32_t> subset;
+      subset.reserve(static_cast<size_t>(max_scan));
+      for (int k = 0; k < max_scan; ++k) {
+        subset.push_back(static_cast<uint32_t>(active_cats[static_cast<size_t>(k)]));
+        eval_subset(subset);
+      }
+      subset.clear();
+      for (int k = 0; k < max_scan; ++k) {
+        subset.push_back(static_cast<uint32_t>(active_cats[static_cast<size_t>(n_active - 1 - k)]));
+        eval_subset(subset);
       }
     }
   }
@@ -924,6 +940,7 @@ void CUDAObliviousTreeTrainer::Train(
     int best_inner_f = -1;
     int best_real_f = -1;
     bool best_is_cat = false;
+    bool best_use_cat_l2 = false;
     uint32_t best_thr = 0;
     bool best_def_left = true;
     std::vector<uint32_t> best_cat_bins;
@@ -932,7 +949,7 @@ void CUDAObliviousTreeTrainer::Train(
     // Process features in bounded-VRAM chunks.
     const size_t bytes_per_bin_per_leaf = sizeof(double) + sizeof(double) + sizeof(int32_t);
     const uint64_t max_chunk_bins = std::max<uint64_t>(
-        65536ULL,
+        1ULL,
         kMaxHistChunkBytes / (static_cast<uint64_t>(num_level_leaves) * bytes_per_bin_per_leaf));
 
     size_t cursor = 0;
@@ -1034,7 +1051,8 @@ void CUDAObliviousTreeTrainer::Train(
           ScoreHostFeatureFromHist(
               fd, num_level_leaves, fg, fh, fc, h_leaf_g, h_leaf_h, h_leaf_c, h_leaf_out, h_leaf_gain,
               config, tree_counter, d,
-              &best_gain, &best_inner_f, &best_real_f, &best_is_cat, &best_thr, &best_def_left, &best_cat_bins);
+              &best_gain, &best_inner_f, &best_real_f, &best_is_cat, &best_use_cat_l2,
+              &best_thr, &best_def_left, &best_cat_bins);
           if (best_inner_f == fd.inner_feature && (prev_f != fd.inner_feature || best_is_cat || fd.num_bin > kMaxSmemBins)) {
             best_desc = fd;
           }
@@ -1048,6 +1066,7 @@ void CUDAObliviousTreeTrainer::Train(
             best_inner_f = c.inner_feature;
             best_real_f = c.real_feature;
             best_is_cat = false;
+            best_use_cat_l2 = false;
             best_thr = c.threshold;
             best_def_left = (c.default_left != 0u);
             best_cat_bins.clear();
@@ -1172,11 +1191,14 @@ void CUDAObliviousTreeTrainer::Train(
 
       const double pout = h_leaf_out[static_cast<size_t>(u)];
       const double pgain = h_leaf_gain[static_cast<size_t>(u)];
-      const double lout = ObliviousLeafOutputDevice(lg, lh, lc, pout, l1, l2, max_delta, ps);
-      const double rout = ObliviousLeafOutputDevice(rg, rh, rc, pout, l1, l2, max_delta, ps);
+      const double split_l2 = (best_is_cat && best_use_cat_l2) ? (l2 + config->cat_l2) : l2;
+      const double lout = ObliviousLeafOutputDevice(lg, lh, lc, pout, l1, split_l2, max_delta, ps);
+      const double rout = ObliviousLeafOutputDevice(rg, rh, rc, pout, l1, split_l2, max_delta, ps);
+      const double lgain_split = ObliviousLeafGainDevice(lg, lh, lc, pout, l1, split_l2, max_delta, ps);
+      const double rgain_split = ObliviousLeafGainDevice(rg, rh, rc, pout, l1, split_l2, max_delta, ps);
       const double lgain_val = ObliviousLeafGainDevice(lg, lh, lc, pout, l1, l2, max_delta, ps);
       const double rgain_val = ObliviousLeafGainDevice(rg, rh, rc, pout, l1, l2, max_delta, ps);
-      const double node_gain = (lc > 0 && rc > 0) ? std::max(0.0, lgain_val + rgain_val - pgain) : 0.0;
+      const double node_gain = (lc > 0 && rc > 0) ? std::max(0.0, lgain_split + rgain_split - pgain) : 0.0;
 
       const int32_t tree_leaf_l = bit_to_tree_leaf[static_cast<size_t>(u)];
       const int32_t tree_leaf_r = next_tree_leaf_id++;

@@ -1172,12 +1172,13 @@ inline uint64_t ObliviousSplitMix64(uint64_t x) {
 }
 
 inline double ObliviousCalcLeafOutput(double sum_g, double sum_h, data_size_t cnt,
-                                      double parent_output, const Config* cfg) {
+                                      double parent_output, const Config* cfg,
+                                      double extra_l2 = 0.0) {
   if (cnt <= 0) {
     return parent_output;
   }
   const double l1 = cfg->lambda_l1;
-  const double l2 = cfg->lambda_l2;
+  const double l2 = cfg->lambda_l2 + extra_l2;
   const double max_delta = cfg->max_delta_step;
   const double ps = cfg->path_smooth;
   if (!(sum_h + l2 > kEpsilon)) {
@@ -1202,12 +1203,13 @@ inline double ObliviousCalcLeafOutput(double sum_g, double sum_h, data_size_t cn
 }
 
 inline double ObliviousCalcLeafGain(double sum_g, double sum_h, data_size_t cnt,
-                                    double parent_output, const Config* cfg) {
+                                    double parent_output, const Config* cfg,
+                                    double extra_l2 = 0.0) {
   if (cnt <= 0) {
     return 0.0;
   }
   const double l1 = cfg->lambda_l1;
-  const double l2 = cfg->lambda_l2;
+  const double l2 = cfg->lambda_l2 + extra_l2;
   const double max_delta = cfg->max_delta_step;
   const double ps = cfg->path_smooth;
   if (!(sum_h + l2 > kEpsilon)) {
@@ -1235,6 +1237,7 @@ struct ObliviousCandidate {
   int inner_feature = -1;
   int real_feature = -1;
   bool is_categorical = false;
+  bool use_cat_l2 = false;
   uint32_t threshold = 0;
   bool default_left = true;
   std::vector<uint32_t> cat_bins;
@@ -1568,6 +1571,9 @@ void SerialTreeLearner::TrainOblivious(Tree* tree) {
           continue;
         }
 
+        const bool use_onehot = (static_cast<int>(active_cats.size()) <= config_->max_cat_to_onehot);
+        const double cat_extra_l2 = use_onehot ? 0.0 : config_->cat_l2;
+
         auto eval_cat_subset = [&](const std::vector<uint32_t>& subset_bins) {
           if (subset_bins.empty() || subset_bins.size() >= active_cats.size()) {
             return;
@@ -1600,8 +1606,8 @@ void SerialTreeLearner::TrainOblivious(Tree* tree) {
             const double rg = leaf_sum_g[static_cast<size_t>(lid)] - lg;
             const double pout = leaf_out[static_cast<size_t>(lid)];
             const double delta_gain =
-                ObliviousCalcLeafGain(lg, lh, lc, pout, config_) +
-                ObliviousCalcLeafGain(rg, rh, rc, pout, config_) -
+                ObliviousCalcLeafGain(lg, lh, lc, pout, config_, cat_extra_l2) +
+                ObliviousCalcLeafGain(rg, rh, rc, pout, config_, cat_extra_l2) -
                 leaf_gain[static_cast<size_t>(lid)];
             total_g += delta_gain;
             any_v = true;
@@ -1611,6 +1617,7 @@ void SerialTreeLearner::TrainOblivious(Tree* tree) {
             cand.inner_feature = f;
             cand.real_feature = real_f;
             cand.is_categorical = true;
+            cand.use_cat_l2 = !use_onehot;
             cand.default_left = false;
             cand.cat_bins = subset_bins;
             cand.total_gain = total_g;
@@ -1620,45 +1627,53 @@ void SerialTreeLearner::TrainOblivious(Tree* tree) {
           }
         };
 
-        if (static_cast<int>(active_cats.size()) <= config_->max_cat_to_onehot) {
+        if (use_onehot) {
           for (int b : active_cats) {
             eval_cat_subset({static_cast<uint32_t>(b)});
           }
         } else if (config_->cat_random_search > 0) {
           const int trials = config_->cat_random_search;
-          const int max_sub = std::min<int>(static_cast<int>(active_cats.size()) - 1, config_->max_cat_threshold);
-          for (int tr = 0; tr < trials; ++tr) {
-            std::vector<uint32_t> sub;
-            for (size_t i = 0; i < active_cats.size(); ++i) {
-              const uint64_t h = ObliviousSplitMix64(
-                  (static_cast<uint64_t>(config_->extra_seed) << 32) ^
-                  (tree_idx * 0x9e3779b97f4a7c15ULL) ^
-                  (static_cast<uint64_t>(d) << 24) ^
-                  (static_cast<uint64_t>(real_f) << 12) ^
-                  (static_cast<uint64_t>(tr) << 6) ^ static_cast<uint64_t>(i));
-              if ((h & 1ULL) != 0ULL && static_cast<int>(sub.size()) < max_sub) {
-                sub.push_back(static_cast<uint32_t>(active_cats[i]));
-              }
+          const int n_cand = static_cast<int>(active_cats.size());
+          const int max_sub = std::min<int>(config_->max_cat_threshold, (n_cand + 1) / 2);
+          std::vector<int> pool(active_cats.begin(), active_cats.end());
+          uint64_t rng = ObliviousSplitMix64(
+              (static_cast<uint64_t>(config_->extra_seed) << 32) ^
+              (tree_idx * 0x9e3779b97f4a7c15ULL) ^
+              (static_cast<uint64_t>(d) << 24) ^
+              static_cast<uint64_t>(real_f));
+          for (int tr = 0; tr < trials && max_sub > 0; ++tr) {
+            const int sub_sz = 1 + static_cast<int>(ObliviousSplitMix64(++rng) % static_cast<uint64_t>(max_sub));
+            for (int j = 0; j < sub_sz; ++j) {
+              const int swap_i = j + static_cast<int>(ObliviousSplitMix64(++rng) % static_cast<uint64_t>(n_cand - j));
+              std::swap(pool[static_cast<size_t>(j)], pool[static_cast<size_t>(swap_i)]);
             }
-            if (sub.empty()) {
-              sub.push_back(static_cast<uint32_t>(active_cats[0]));
+            std::vector<uint32_t> sub(static_cast<size_t>(sub_sz));
+            for (int j = 0; j < sub_sz; ++j) {
+              sub[static_cast<size_t>(j)] = static_cast<uint32_t>(pool[static_cast<size_t>(j)]);
             }
+            std::sort(sub.begin(), sub.end());
             eval_cat_subset(sub);
           }
         } else {
-          // Sort active categories by regularized mean gradient (Fisher ordering).
+          // Sort active categories by regularized mean gradient (Fisher ordering) and scan both ends.
           std::sort(active_cats.begin(), active_cats.end(), [&](int a, int b) {
             const double va = glob_g[static_cast<size_t>(a)] / (glob_h[static_cast<size_t>(a)] + config_->cat_smooth);
             const double vb = glob_g[static_cast<size_t>(b)] / (glob_h[static_cast<size_t>(b)] + config_->cat_smooth);
             if (va != vb) return va < vb;
             return a < b;
           });
-          const int max_prefix = std::min<int>(static_cast<int>(active_cats.size()) - 1, config_->max_cat_threshold);
-          std::vector<uint32_t> prefix;
-          prefix.reserve(static_cast<size_t>(max_prefix));
-          for (int k = 0; k < max_prefix; ++k) {
-            prefix.push_back(static_cast<uint32_t>(active_cats[static_cast<size_t>(k)]));
-            eval_cat_subset(prefix);
+          const int n_active = static_cast<int>(active_cats.size());
+          const int max_scan = std::min<int>(n_active - 1, config_->max_cat_threshold);
+          std::vector<uint32_t> subset;
+          subset.reserve(static_cast<size_t>(max_scan));
+          for (int k = 0; k < max_scan; ++k) {
+            subset.push_back(static_cast<uint32_t>(active_cats[static_cast<size_t>(k)]));
+            eval_cat_subset(subset);
+          }
+          subset.clear();
+          for (int k = 0; k < max_scan; ++k) {
+            subset.push_back(static_cast<uint32_t>(active_cats[static_cast<size_t>(n_active - 1 - k)]));
+            eval_cat_subset(subset);
           }
         }
       }
@@ -1734,11 +1749,14 @@ void SerialTreeLearner::TrainOblivious(Tree* tree) {
 
       const double pout = leaf_out[static_cast<size_t>(left_leaf)];
       const double pgain = leaf_gain[static_cast<size_t>(left_leaf)];
-      const double lout = ObliviousCalcLeafOutput(lg, lh, lc, pout, config_);
-      const double rout = ObliviousCalcLeafOutput(rg, rh, rc, pout, config_);
+      const double split_extra_l2 = (best.is_categorical && best.use_cat_l2) ? config_->cat_l2 : 0.0;
+      const double lout = ObliviousCalcLeafOutput(lg, lh, lc, pout, config_, split_extra_l2);
+      const double rout = ObliviousCalcLeafOutput(rg, rh, rc, pout, config_, split_extra_l2);
+      const double lgain_split = ObliviousCalcLeafGain(lg, lh, lc, pout, config_, split_extra_l2);
+      const double rgain_split = ObliviousCalcLeafGain(rg, rh, rc, pout, config_, split_extra_l2);
       const double lgain_val = ObliviousCalcLeafGain(lg, lh, lc, pout, config_);
       const double rgain_val = ObliviousCalcLeafGain(rg, rh, rc, pout, config_);
-      const float node_gain = static_cast<float>((lc > 0 && rc > 0) ? std::max(0.0, lgain_val + rgain_val - pgain) : 0.0);
+      const float node_gain = static_cast<float>((lc > 0 && rc > 0) ? std::max(0.0, lgain_split + rgain_split - pgain) : 0.0);
 
       int right_leaf = -1;
       if (!best.is_categorical) {
