@@ -614,6 +614,8 @@ class FalcataModel(_FalcataModelBase):
         random_state: Optional[Union[int, np.random.RandomState, np.random.Generator]] = None,
         n_jobs: Optional[int] = None,
         importance_type: str = "split",
+        compression: Optional[str] = None,
+        compression_kwargs: Optional[Dict[str, Any]] = None,
         **kwargs: Any,
     ):
         r"""Construct a gradient boosting model.
@@ -756,7 +758,10 @@ class FalcataModel(_FalcataModelBase):
         self.random_state = random_state
         self.n_jobs = n_jobs
         self.importance_type = importance_type
+        self.compression = compression
+        self.compression_kwargs = compression_kwargs
         self._Booster: Optional[Booster] = None
+        self._compressed_model: Optional[Any] = None
         self._evals_result: _EvalResultDict = {}
         self._best_score: _FALCATA_BoosterBestScoreType = {}
         self._best_iteration: int = -1
@@ -968,6 +973,8 @@ class FalcataModel(_FalcataModelBase):
         params.pop("importance_type", None)
         params.pop("n_estimators", None)
         params.pop("class_weight", None)
+        params.pop("compression", None)
+        params.pop("compression_kwargs", None)
 
         if isinstance(params["random_state"], np.random.RandomState):
             params["random_state"] = params["random_state"].randint(np.iinfo(np.int32).max)
@@ -1216,7 +1223,25 @@ class FalcataModel(_FalcataModelBase):
         # free dataset
         self._Booster.free_dataset()
         del train_set, valid_sets
+        self._compressed_model = None
+        if self.compression is not None:
+            from .compressor import compress as _compress  # noqa: PLC0415
+
+            self._compressed_model = _compress(
+                self._Booster,
+                method=self.compression,
+                **(self.compression_kwargs or {}),
+            )
         return self
+
+    def compress(self, method: str, **kwargs: Any) -> Any:
+        """Losslessly compress the fitted Booster of this estimator."""
+        if not self.__sklearn_is_fitted__():
+            raise FalcataNotFittedError("Estimator not fitted, call fit before compressing the model.")
+        from .compressor import compress as _compress  # noqa: PLC0415
+
+        self._compressed_model = _compress(self.booster_, method=method, **kwargs)
+        return self._compressed_model
 
     fit.__doc__ = (
         _lgbmmodel_doc_fit.format(
@@ -1341,6 +1366,14 @@ class FalcataModel(_FalcataModelBase):
         predict_params = _choose_param_value("num_threads", predict_params, self.n_jobs)
         predict_params["num_threads"] = self._process_n_jobs(predict_params["num_threads"])
 
+        if (
+            self._compressed_model is not None
+            and not pred_leaf
+            and not pred_contrib
+            and start_iteration == 0
+            and num_iteration is None
+        ):
+            return self._compressed_model.predict(X, raw_score=raw_score)
         return self._Booster.predict(  # type: ignore[union-attr]
             X,
             raw_score=raw_score,

@@ -3747,6 +3747,58 @@ FALCATA_C_EXPORT int FLC_BuildRowMult(int32_t policy,
 #define THREAD_LOCAL thread_local
 #endif
 
+typedef void* FilModelHandle;
+
+FALCATA_C_EXPORT int FLC_CompilerEmitCSourceOwned(BoosterHandle handle,
+                                                  int64_t* out_len,
+                                                  char** out_buf,
+                                                  int64_t* out_stats_i64,
+                                                  double* out_emit_time_s);
+
+FALCATA_C_EXPORT int FLC_CompilerEmitLlvmIrOwned(BoosterHandle handle,
+                                                 int64_t* out_len,
+                                                 char** out_buf,
+                                                 int64_t* out_stats_i64,
+                                                 double* out_emit_time_s);
+
+FALCATA_C_EXPORT int FLC_CompilerRunLlvmRangeParallel(void* fn_ptr,
+                                                      const float* data,
+                                                      int64_t num_rows,
+                                                      int num_cols,
+                                                      int raw_score,
+                                                      int num_threads,
+                                                      double* out);
+
+FALCATA_C_EXPORT int FLC_CompilerExtractHummingbirdOwned(BoosterHandle handle,
+                                                         int max_leaves_per_block,
+                                                         int64_t* out_len,
+                                                         char** out_buf,
+                                                         int64_t* out_stats_i64,
+                                                         double* out_emit_time_s);
+
+FALCATA_C_EXPORT int FLC_CompileFilGpu(BoosterHandle handle,
+                                       FilModelHandle* out_fil,
+                                       int64_t* out_stats_i64,
+                                       double* out_compress_time_s);
+
+FALCATA_C_EXPORT int FLC_FilGpuFree(FilModelHandle handle);
+
+FALCATA_C_EXPORT int FLC_FilGpuPredictFloat32(FilModelHandle handle,
+                                              const float* data,
+                                              int64_t num_rows,
+                                              int num_cols,
+                                              int raw_score,
+                                              double* out);
+
+FALCATA_C_EXPORT int FLC_FilGpuBenchmarkDeviceMs(FilModelHandle handle,
+                                                 const float* data,
+                                                 int64_t num_rows,
+                                                 int num_cols,
+                                                 int raw_score,
+                                                 int repeats,
+                                                 double* out,
+                                                 double* out_kernel_ms);
+
 /*!
  * \brief Set string message of the last error, as returned by ``FLC_GetLastError`` on the same thread.
  * \note

@@ -761,6 +761,7 @@ set(
       src/boosting/gbdt.cpp
       src/boosting/prediction_early_stop.cpp
       src/boosting/sample_strategy.cpp
+      src/compressor/compilers.cpp
       src/io/bin.cpp
       src/io/config_auto.cpp
       src/io/config.cpp
@@ -817,6 +818,7 @@ set(
       src/boosting/cuda/cuda_predictor_pairwise_double_cat.cu
       src/boosting/cuda/cuda_predictor_pairwise_jobs_float.cu
       src/boosting/cuda/cuda_predictor_pairwise_jobs_double.cu
+      src/compressor/fil_cuda.cu
       src/metric/cuda/cuda_binary_metric.cpp
       src/metric/cuda/cuda_multiclass_metric.cpp
       src/metric/cuda/cuda_pointwise_metric.cpp

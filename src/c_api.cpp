@@ -47,6 +47,7 @@
 #include "boosting/gbdt.h"
 #include "c_api_booster_internal.hpp"
 #include "c_api_internal.hpp"
+#include "compressor/compilers.hpp"
 #include "io/cv_folds.hpp"
 #ifdef USE_CUDA
 #include "treelearner/cuda/cuda_ensemble_trainer.hpp"
@@ -3145,5 +3146,208 @@ int FLC_FitCaruanaGreedy(
   Falcata::FitCaruanaGreedy(
       X, y, sample_weight, n_rows, n_models, metric_kind, max_steps, init_top_k,
       num_threads, out_weights, out_best_loss);
+  API_END();
+}
+
+int FLC_CompilerEmitCSourceOwned(BoosterHandle handle,
+                                 int64_t* out_len,
+                                 char** out_buf,
+                                 int64_t* out_stats_i64,
+                                 double* out_emit_time_s) {
+  API_BEGIN();
+  CHECK_NOTNULL(handle);
+  CHECK_NOTNULL(out_len);
+  CHECK_NOTNULL(out_buf);
+  const Falcata::Booster* ref = reinterpret_cast<const Falcata::Booster*>(handle);
+  const Falcata::GBDT* gbdt = dynamic_cast<const Falcata::GBDT*>(ref->GetBoosting());
+  CHECK_NOTNULL(gbdt);
+  Falcata::Compressor::CodegenStats st;
+  std::string src = Falcata::Compressor::EmitTreeliteCSource(*gbdt, &st);
+  std::unique_ptr<char[]> owned(new char[src.size()]);
+  if (!src.empty()) std::memcpy(owned.get(), src.data(), src.size());
+  *out_len = static_cast<int64_t>(src.size());
+  *out_buf = owned.release();
+  if (out_stats_i64 != nullptr) {
+    out_stats_i64[0] = st.original_num_trees;
+    out_stats_i64[1] = st.original_num_nodes;
+    out_stats_i64[2] = st.original_num_leaves;
+    out_stats_i64[3] = st.original_max_depth;
+    out_stats_i64[4] = st.num_features;
+    out_stats_i64[5] = st.source_bytes;
+  }
+  if (out_emit_time_s != nullptr) *out_emit_time_s = st.emit_time_s;
+  API_END();
+}
+
+int FLC_CompilerEmitLlvmIrOwned(BoosterHandle handle,
+                                int64_t* out_len,
+                                char** out_buf,
+                                int64_t* out_stats_i64,
+                                double* out_emit_time_s) {
+  API_BEGIN();
+  CHECK_NOTNULL(handle);
+  CHECK_NOTNULL(out_len);
+  CHECK_NOTNULL(out_buf);
+  const Falcata::Booster* ref = reinterpret_cast<const Falcata::Booster*>(handle);
+  const Falcata::GBDT* gbdt = dynamic_cast<const Falcata::GBDT*>(ref->GetBoosting());
+  CHECK_NOTNULL(gbdt);
+  Falcata::Compressor::CodegenStats st;
+  std::string ir = Falcata::Compressor::EmitLleavesLlvmIr(*gbdt, &st);
+  std::unique_ptr<char[]> owned(new char[ir.size()]);
+  if (!ir.empty()) std::memcpy(owned.get(), ir.data(), ir.size());
+  *out_len = static_cast<int64_t>(ir.size());
+  *out_buf = owned.release();
+  if (out_stats_i64 != nullptr) {
+    out_stats_i64[0] = st.original_num_trees;
+    out_stats_i64[1] = st.original_num_nodes;
+    out_stats_i64[2] = st.original_num_leaves;
+    out_stats_i64[3] = st.original_max_depth;
+    out_stats_i64[4] = st.num_features;
+    out_stats_i64[5] = st.source_bytes;
+  }
+  if (out_emit_time_s != nullptr) *out_emit_time_s = st.emit_time_s;
+  API_END();
+}
+
+int FLC_CompilerRunLlvmRangeParallel(void* fn_ptr,
+                                     const float* data,
+                                     int64_t num_rows,
+                                     int num_cols,
+                                     int raw_score,
+                                     int num_threads,
+                                     double* out) {
+  API_BEGIN();
+  CHECK_NOTNULL(fn_ptr);
+  Falcata::Compressor::RunLlvmRangeParallel(
+      fn_ptr, data, num_rows, num_cols, raw_score, num_threads, out);
+  API_END();
+}
+
+int FLC_CompilerExtractHummingbirdOwned(BoosterHandle handle,
+                                        int max_leaves_per_block,
+                                        int64_t* out_len,
+                                        char** out_buf,
+                                        int64_t* out_stats_i64,
+                                        double* out_emit_time_s) {
+  API_BEGIN();
+  CHECK_NOTNULL(handle);
+  CHECK_NOTNULL(out_len);
+  CHECK_NOTNULL(out_buf);
+  const Falcata::Booster* ref = reinterpret_cast<const Falcata::Booster*>(handle);
+  const Falcata::GBDT* gbdt = dynamic_cast<const Falcata::GBDT*>(ref->GetBoosting());
+  CHECK_NOTNULL(gbdt);
+  auto hb = Falcata::Compressor::ExtractHummingbirdGemm(*gbdt, max_leaves_per_block);
+
+  // Pack compact binary payload for zero-overhead Python/NumPy unpacking.
+  std::string buf;
+  auto write_pod = [&](const auto& v) {
+    buf.append(reinterpret_cast<const char*>(&v), sizeof(v));
+  };
+  const int32_t nf = hb.num_features;
+  const int32_t nb = static_cast<int32_t>(hb.blocks.size());
+  write_pod(nf);
+  write_pod(nb);
+  write_pod(hb.average_divisor);
+  write_pod(hb.constant_bias);
+  write_pod(hb.sigmoid_scale);
+  for (const auto& blk : hb.blocks) {
+    const int32_t nt = blk.num_trees;
+    const int32_t ni = blk.num_internal;
+    const int32_t nl = blk.num_leaves;
+    write_pod(nt);
+    write_pod(ni);
+    write_pod(nl);
+    if (ni > 0) {
+      buf.append(reinterpret_cast<const char*>(blk.feat_idx.data()),
+                 static_cast<size_t>(ni) * sizeof(int32_t));
+      buf.append(reinterpret_cast<const char*>(blk.thresholds.data()),
+                 static_cast<size_t>(ni) * sizeof(float));
+      buf.append(reinterpret_cast<const char*>(blk.default_left.data()),
+                 static_cast<size_t>(ni) * sizeof(uint8_t));
+      buf.append(reinterpret_cast<const char*>(blk.c_matrix.data()),
+                 blk.c_matrix.size() * sizeof(float));
+    }
+    if (nl > 0) {
+      buf.append(reinterpret_cast<const char*>(blk.d_bias.data()),
+                 static_cast<size_t>(nl) * sizeof(float));
+      buf.append(reinterpret_cast<const char*>(blk.leaf_values.data()),
+                 static_cast<size_t>(nl) * sizeof(double));
+    }
+  }
+
+  std::unique_ptr<char[]> owned(new char[buf.size()]);
+  if (!buf.empty()) std::memcpy(owned.get(), buf.data(), buf.size());
+  *out_len = static_cast<int64_t>(buf.size());
+  *out_buf = owned.release();
+  if (out_stats_i64 != nullptr) {
+    out_stats_i64[0] = hb.stats.original_num_trees;
+    out_stats_i64[1] = hb.stats.original_num_nodes;
+    out_stats_i64[2] = hb.stats.original_num_leaves;
+    out_stats_i64[3] = hb.stats.original_max_depth;
+    out_stats_i64[4] = hb.stats.num_features;
+    out_stats_i64[5] = static_cast<int64_t>(buf.size());
+  }
+  if (out_emit_time_s != nullptr) *out_emit_time_s = hb.stats.emit_time_s;
+  API_END();
+}
+
+int FLC_CompileFilGpu(BoosterHandle handle,
+                      FilModelHandle* out_fil,
+                      int64_t* out_stats_i64,
+                      double* out_compress_time_s) {
+  API_BEGIN();
+  CHECK_NOTNULL(handle);
+  CHECK_NOTNULL(out_fil);
+  const Falcata::Booster* ref = reinterpret_cast<const Falcata::Booster*>(handle);
+  const Falcata::GBDT* gbdt = dynamic_cast<const Falcata::GBDT*>(ref->GetBoosting());
+  CHECK_NOTNULL(gbdt);
+  Falcata::Compressor::FilStats st;
+  auto model = Falcata::Compressor::CompileFilGpu(*gbdt, &st);
+  *out_fil = model.release();
+  if (out_stats_i64 != nullptr) {
+    out_stats_i64[0] = st.original_num_trees;
+    out_stats_i64[1] = st.original_num_nodes;
+    out_stats_i64[2] = st.original_num_leaves;
+    out_stats_i64[3] = st.original_max_depth;
+    out_stats_i64[4] = st.num_features;
+    out_stats_i64[5] = st.gpu_bytes;
+  }
+  if (out_compress_time_s != nullptr) *out_compress_time_s = st.compress_time_s;
+  API_END();
+}
+
+int FLC_FilGpuFree(FilModelHandle handle) {
+  API_BEGIN();
+  delete reinterpret_cast<Falcata::Compressor::FilGpuModel*>(handle);
+  API_END();
+}
+
+int FLC_FilGpuPredictFloat32(FilModelHandle handle,
+                             const float* data,
+                             int64_t num_rows,
+                             int num_cols,
+                             int raw_score,
+                             double* out) {
+  API_BEGIN();
+  CHECK_NOTNULL(handle);
+  reinterpret_cast<const Falcata::Compressor::FilGpuModel*>(handle)->PredictFloat32(
+      data, num_rows, num_cols, raw_score != 0, out);
+  API_END();
+}
+
+int FLC_FilGpuBenchmarkDeviceMs(FilModelHandle handle,
+                                const float* data,
+                                int64_t num_rows,
+                                int num_cols,
+                                int raw_score,
+                                int repeats,
+                                double* out,
+                                double* out_kernel_ms) {
+  API_BEGIN();
+  CHECK_NOTNULL(handle);
+  CHECK_NOTNULL(out_kernel_ms);
+  *out_kernel_ms =
+      reinterpret_cast<const Falcata::Compressor::FilGpuModel*>(handle)->BenchmarkDeviceKernelMs(
+          data, num_rows, num_cols, raw_score != 0, repeats, out);
   API_END();
 }
