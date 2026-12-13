@@ -2903,10 +2903,11 @@ FALCATA_C_EXPORT int FLC_ObliqueTransform(const void* data,
 /*!
  * \brief Apply a sparse oblique projection pool to a 2-D GPU matrix natively in CUDA.
  *
- * ``data`` and ``out`` are CUDA device (or managed) pointers; the projection metadata
- * (``proj_offsets``, ``proj_cols``, ``proj_weights``, ``center``, ``scale``) are host
+ * ``data`` and ``out`` are non-overlapping CUDA device (or managed) pointers; the projection
+ * metadata (``proj_offsets``, ``proj_cols``, ``proj_weights``, ``center``, ``scale``) are host
  * pointers uploaded in a single packed transfer. Writes ``[X, Z]`` (when ``copy_orig=1``)
  * or ``Z`` (when ``copy_orig=0``) in one fused GPU pass with no CuPy or NVRTC dependency.
+ * Stream-ordered on ``cuda_stream``; fails cleanly if ``cuda_stream`` is actively capturing a CUDA graph.
  *
  * \param data Pointer to element (0, 0) of the 2-D input matrix on the CUDA device
  * \param data_type Input element type (same 9 dtypes supported by ``FLC_ObliqueTransform``)

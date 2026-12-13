@@ -10,10 +10,12 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <memory>
 #include <mutex>
 #include <unordered_map>
 
@@ -70,6 +72,8 @@ struct ScopedDeviceBuffer {
   ScopedDeviceBuffer& operator=(const ScopedDeviceBuffer&) = delete;
 };
 
+constexpr int kMetaRingSlots = 4;
+
 struct ObliqueDeviceMetaSlot {
   uint8_t* h_pinned = nullptr;
   size_t h_cap = 0;
@@ -105,9 +109,24 @@ struct ObliqueDeviceMetaSlot {
   }
 };
 
-struct ObliqueMetaCache {
+struct ObliqueDeviceMetaRing {
   std::mutex mu;
-  std::unordered_map<int, ObliqueDeviceMetaSlot> slots;
+  std::array<ObliqueDeviceMetaSlot, kMetaRingSlots> ring;
+  int next_slot = 0;
+};
+
+struct ObliqueMetaCache {
+  std::mutex map_mu;
+  std::unordered_map<int, std::shared_ptr<ObliqueDeviceMetaRing>> devices;
+
+  std::shared_ptr<ObliqueDeviceMetaRing> GetDeviceRing(int device_id) {
+    std::lock_guard<std::mutex> lock(map_mu);
+    auto& ptr = devices[device_id];
+    if (!ptr) {
+      ptr = std::make_shared<ObliqueDeviceMetaRing>();
+    }
+    return ptr;
+  }
 };
 
 ObliqueMetaCache& GetObliqueMetaCache() {
@@ -473,6 +492,14 @@ void ObliqueTransformCUDA(const void* data,
   CheckCUDADeviceSupportsThisBuild(resolved_device);
   cudaStream_t stream = reinterpret_cast<cudaStream_t>(cuda_stream);
 
+  cudaStreamCaptureStatus capture_status = cudaStreamCaptureStatusNone;
+  const cudaError_t cap_err = cudaStreamIsCapturing(stream, &capture_status);
+  if (cap_err == cudaSuccess && capture_status != cudaStreamCaptureStatusNone) {
+    Log::Fatal("FLC_ObliqueTransformCUDA: cannot run while cuda_stream is capturing a CUDA graph");
+  } else if (cap_err != cudaSuccess) {
+    (void)cudaGetLastError();
+  }
+
   // Zero-term & copy_orig==0 fast path: just zero the output buffer on device.
   if (orig_cols == 0 && total_terms == 0) {
     const size_t elem_bytes = (out_dtype == C_API_DTYPE_FLOAT64) ? sizeof(double) : sizeof(float);
@@ -494,9 +521,10 @@ void ObliqueTransformCUDA(const void* data,
   const size_t scl_pos = AlignUp8(ctr_pos + stat_bytes);
   const size_t packed_bytes = AlignUp8(scl_pos + stat_bytes);
 
-  ObliqueMetaCache& cache = GetObliqueMetaCache();
-  std::lock_guard<std::mutex> lock(cache.mu);
-  ObliqueDeviceMetaSlot& slot = cache.slots[resolved_device];
+  auto device_ring = GetObliqueMetaCache().GetDeviceRing(resolved_device);
+  std::lock_guard<std::mutex> lock(device_ring->mu);
+  ObliqueDeviceMetaSlot& slot = device_ring->ring[device_ring->next_slot];
+  device_ring->next_slot = (device_ring->next_slot + 1) % kMetaRingSlots;
 
   const int64_t* d_offsets = nullptr;
   const int32_t* d_cols = nullptr;
@@ -504,9 +532,28 @@ void ObliqueTransformCUDA(const void* data,
   const float* d_center = nullptr;
   const float* d_scale = nullptr;
 
+  // Guard ensures done_event is recorded even if kernel launch throws after H2D copy is enqueued.
+  struct PendingEventGuard {
+    ObliqueDeviceMetaSlot* slot = nullptr;
+    cudaStream_t stream = nullptr;
+    bool armed = false;
+    ~PendingEventGuard() {
+      if (armed && slot != nullptr && slot->done_event != nullptr) {
+        if (cudaEventRecord(slot->done_event, stream) == cudaSuccess) {
+          slot->has_pending = true;
+        }
+      }
+    }
+  } pending_guard{&slot, stream, false};
+
   if (packed_bytes > 0) {
     if (slot.has_pending) {
-      CUDASUCCESS_OR_FATAL(cudaEventSynchronize(slot.done_event));
+      const cudaError_t query = cudaEventQuery(slot.done_event);
+      if (query == cudaErrorNotReady) {
+        CUDASUCCESS_OR_FATAL(cudaEventSynchronize(slot.done_event));
+      } else if (query != cudaSuccess) {
+        CUDASUCCESS_OR_FATAL(query);
+      }
       slot.has_pending = false;
     }
     slot.EnsureCapacity(packed_bytes);
@@ -524,6 +571,7 @@ void ObliqueTransformCUDA(const void* data,
       std::memcpy(slot.h_pinned + scl_pos, scale, stat_bytes);
     }
     CUDASUCCESS_OR_FATAL(cudaMemcpyAsync(slot.d_buf, slot.h_pinned, packed_bytes, cudaMemcpyHostToDevice, stream));
+    pending_guard.armed = true;
     if (off_bytes > 0) {
       d_offsets = reinterpret_cast<const int64_t*>(slot.d_buf + off_pos);
     }
@@ -554,6 +602,7 @@ void ObliqueTransformCUDA(const void* data,
   if (packed_bytes > 0) {
     CUDASUCCESS_OR_FATAL(cudaEventRecord(slot.done_event, stream));
     slot.has_pending = true;
+    pending_guard.armed = false;
   }
 }
 

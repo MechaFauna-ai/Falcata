@@ -298,6 +298,100 @@ TEST(CUDAObliqueTransform, EmptyBatchAndInvalidPointersRejected) {
             0);
 }
 
+TEST(CUDAObliqueTransform, DirectKernelNegativeColStrideWideColsAndGraphCaptureRejection) {
+  if (!HasUsableCudaDevice()) {
+    GTEST_SKIP() << "No CUDA device available";
+  }
+
+  // 1. Negative row_stride AND negative col_stride (forces DirectKernel).
+  constexpr int64_t kRows = 15;
+  constexpr int32_t kCols = 6;
+  constexpr int32_t kProj = 4;
+  std::mt19937 rng(321);
+  std::uniform_real_distribution<float> dist(-3.0f, 3.0f);
+  std::vector<float> host(kRows * kCols);
+  for (float& v : host) {
+    v = dist(rng);
+  }
+  host[0] = std::numeric_limits<float>::quiet_NaN();
+  std::vector<int64_t> offsets = {0, 2, 4, 6, 8};
+  std::vector<int32_t> cols = {0, 5, 1, 4, 2, 3, 0, 3};
+  std::vector<float> weights = {0.7f, -0.3f, 0.2f, 0.9f, -0.5f, 0.4f, -0.8f, 0.1f};
+  std::vector<float> center = {0.1f, -0.2f, 0.3f, -0.4f, 0.5f, -0.6f};
+  std::vector<float> scale = {1.5f, 2.0f, 0.5f, 1.0f, 3.0f, 0.8f};
+
+  float* d_in = nullptr;
+  float* d_out = nullptr;
+  ASSERT_EQ(cudaMalloc(&d_in, host.size() * sizeof(float)), cudaSuccess);
+  ASSERT_EQ(cudaMemcpy(d_in, host.data(), host.size() * sizeof(float), cudaMemcpyHostToDevice), cudaSuccess);
+  const int64_t out_cols = kCols + kProj;
+  ASSERT_EQ(cudaMalloc(&d_out, static_cast<size_t>(kRows * out_cols) * sizeof(float)), cudaSuccess);
+
+  const float* h_rev_both = host.data() + (kRows - 1) * kCols + (kCols - 1);
+  const float* d_rev_both = d_in + (kRows - 1) * kCols + (kCols - 1);
+  std::vector<float> cpu_out(static_cast<size_t>(kRows * out_cols));
+  ASSERT_EQ(FLC_ObliqueTransform(h_rev_both, C_API_DTYPE_FLOAT32, kRows, kCols, -kCols, -1,
+                                 kProj, offsets.data(), cols.data(), weights.data(),
+                                 center.data(), scale.data(), 1, C_API_DTYPE_FLOAT32, cpu_out.data(), 0),
+            0);
+  ASSERT_EQ(FLC_ObliqueTransformCUDA(d_rev_both, C_API_DTYPE_FLOAT32, kRows, kCols, -kCols, -1,
+                                     kProj, offsets.data(), cols.data(), weights.data(),
+                                     center.data(), scale.data(), 1, C_API_DTYPE_FLOAT32, d_out, -1, nullptr),
+            0);
+  std::vector<float> gpu_out(cpu_out.size());
+  ASSERT_EQ(cudaMemcpy(gpu_out.data(), d_out, cpu_out.size() * sizeof(float), cudaMemcpyDeviceToHost), cudaSuccess);
+  ExpectNearWithNaN(gpu_out, cpu_out, 1e-5, 1e-5);
+
+  // 2. Active CUDA graph capture must fail cleanly without corrupting the stream.
+  cudaStream_t cap_stream = nullptr;
+  ASSERT_EQ(cudaStreamCreateWithFlags(&cap_stream, cudaStreamNonBlocking), cudaSuccess);
+  ASSERT_EQ(cudaStreamBeginCapture(cap_stream, cudaStreamCaptureModeThreadLocal), cudaSuccess);
+  EXPECT_NE(FLC_ObliqueTransformCUDA(d_in, C_API_DTYPE_FLOAT32, kRows, kCols, kCols, 1,
+                                     kProj, offsets.data(), cols.data(), weights.data(),
+                                     center.data(), scale.data(), 1, C_API_DTYPE_FLOAT32, d_out, -1, cap_stream),
+            0);
+  cudaGraph_t graph = nullptr;
+  ASSERT_EQ(cudaStreamEndCapture(cap_stream, &graph), cudaSuccess);
+  if (graph != nullptr) {
+    ASSERT_EQ(cudaGraphDestroy(graph), cudaSuccess);
+  }
+  ASSERT_EQ(cudaStreamDestroy(cap_stream), cudaSuccess);
+  ASSERT_EQ(cudaFree(d_out), cudaSuccess);
+  ASSERT_EQ(cudaFree(d_in), cudaSuccess);
+
+  // 3. Wide matrix (ncol = 2100 > kMaxSharedNormCols = 2048) exercises DirectKernel on C-contiguous.
+  constexpr int64_t kWideRows = 8;
+  constexpr int32_t kWideCols = 2100;
+  constexpr int32_t kWideProj = 4;
+  std::vector<float> wide_host(static_cast<size_t>(kWideRows * kWideCols), 1.25f);
+  wide_host[0] = std::numeric_limits<float>::quiet_NaN();
+  wide_host[2099] = -2.5f;
+  std::vector<int64_t> wide_off = {0, 2, 4, 6, 8};
+  std::vector<int32_t> wide_cols = {0, 2099, 10, 2050, 500, 1500, 1, 2098};
+  std::vector<float> wide_w = {0.5f, -0.5f, 1.0f, -0.25f, 0.3f, 0.7f, -0.1f, 0.9f};
+  std::vector<float> wide_ctr(kWideCols, 0.25f);
+  std::vector<float> wide_scl(kWideCols, 2.0f);
+
+  std::vector<float> wide_cpu(static_cast<size_t>(kWideRows * (kWideCols + kWideProj)));
+  ASSERT_EQ(FLC_ObliqueTransform(wide_host.data(), C_API_DTYPE_FLOAT32, kWideRows, kWideCols, kWideCols, 1,
+                                 kWideProj, wide_off.data(), wide_cols.data(), wide_w.data(),
+                                 wide_ctr.data(), wide_scl.data(), 1, C_API_DTYPE_FLOAT32, wide_cpu.data(), 0),
+            0);
+  float *d_wide_in = nullptr, *d_wide_out = nullptr;
+  ASSERT_EQ(cudaMalloc(&d_wide_in, wide_host.size() * sizeof(float)), cudaSuccess);
+  ASSERT_EQ(cudaMalloc(&d_wide_out, wide_cpu.size() * sizeof(float)), cudaSuccess);
+  ASSERT_EQ(cudaMemcpy(d_wide_in, wide_host.data(), wide_host.size() * sizeof(float), cudaMemcpyHostToDevice), cudaSuccess);
+  ASSERT_EQ(FLC_ObliqueTransformCUDA(d_wide_in, C_API_DTYPE_FLOAT32, kWideRows, kWideCols, kWideCols, 1,
+                                     kWideProj, wide_off.data(), wide_cols.data(), wide_w.data(),
+                                     wide_ctr.data(), wide_scl.data(), 1, C_API_DTYPE_FLOAT32, d_wide_out, -1, nullptr),
+            0);
+  std::vector<float> wide_gpu(wide_cpu.size());
+  ASSERT_EQ(cudaMemcpy(wide_gpu.data(), d_wide_out, wide_cpu.size() * sizeof(float), cudaMemcpyDeviceToHost), cudaSuccess);
+  ExpectNearWithNaN(wide_gpu, wide_cpu, 1e-5, 1e-5);
+  ASSERT_EQ(cudaFree(d_wide_out), cudaSuccess);
+  ASSERT_EQ(cudaFree(d_wide_in), cudaSuccess);
+}
+
 }  // namespace
 
 #endif  // USE_CUDA

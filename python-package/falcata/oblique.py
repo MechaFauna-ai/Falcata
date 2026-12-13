@@ -227,6 +227,8 @@ def _build_packed_projection_views(
 
 def _is_cuda_array(mat: Any) -> bool:
     """Return whether mat exposes a CUDA device buffer via ``__cuda_array_interface__``."""
+    if _is_torch_tensor(mat):
+        return bool(mat.is_cuda)
     return hasattr(mat, "__cuda_array_interface__")
 
 
@@ -253,7 +255,12 @@ def _cuda_stream_and_device(mat: Any) -> Tuple[int, int]:
         return device_id, stream_ptr
     cai = mat.__cuda_array_interface__
     stream = cai.get("stream")
-    stream_ptr = 0 if stream in (None, 1, 2) else int(stream)
+    if stream in (None, 1):
+        stream_ptr = 0
+    elif stream == 2:
+        stream_ptr = 2  # cudaStreamPerThread
+    else:
+        stream_ptr = int(stream)
     return -1, stream_ptr
 
 
@@ -262,6 +269,8 @@ def _prepare_cuda_input(mat: Any) -> Tuple[Any, int, int, int, int, int, int, in
 
     Returns ``(kept_ref, ptr, dtype_code, nrow, ncol, row_stride, col_stride, device_id, stream_ptr)``.
     """
+    if _is_torch_tensor(mat) and getattr(mat, "requires_grad", False):
+        raise ValueError("ObliquePool does not support PyTorch tensors with requires_grad=True; call .detach() first")
     cai = mat.__cuda_array_interface__
     shape = cai["shape"]
     if len(shape) != 2:
@@ -270,7 +279,8 @@ def _prepare_cuda_input(mat: Any) -> Tuple[Any, int, int, int, int, int, int, in
     mat_in = mat
     if dt == np.bool_:
         if _is_cupy_array(mat_in):
-            mat_in = mat_in.astype(_cupy.uint8)
+            with mat_in.device:
+                mat_in = mat_in.astype(_cupy.uint8)
         elif _is_torch_tensor(mat_in):
             import torch  # noqa: PLC0415
 
@@ -281,14 +291,16 @@ def _prepare_cuda_input(mat: Any) -> Tuple[Any, int, int, int, int, int, int, in
         dt = np.dtype(cai["typestr"])
     elif dt == np.uint32:
         if _is_cupy_array(mat_in):
-            mat_in = mat_in.astype(_cupy.int64)
+            with mat_in.device:
+                mat_in = mat_in.astype(_cupy.int64)
         else:
             raise ValueError("Unsupported uint32 CUDA array")
         cai = mat_in.__cuda_array_interface__
         dt = np.dtype(cai["typestr"])
     elif dt == np.uint64:
         if _is_cupy_array(mat_in):
-            mat_in = mat_in.astype(_cupy.float64)
+            with mat_in.device:
+                mat_in = mat_in.astype(_cupy.float64)
         else:
             raise ValueError("Unsupported uint64 CUDA array")
         cai = mat_in.__cuda_array_interface__
@@ -300,10 +312,12 @@ def _prepare_cuda_input(mat: Any) -> Tuple[Any, int, int, int, int, int, int, in
         dtype_code = _NUMPY_TO_C_API_DTYPE.get(native_dt)
         if dtype_code is None:
             raise ValueError(f"Unsupported CUDA array dtype: {dt}")
-        if _is_cupy_array(mat_in):
+        if not _is_cupy_array(mat_in):
+            raise ValueError(f"Byte-swapped CUDA array dtype {dt} is only supported for CuPy arrays")
+        with mat_in.device:
             mat_in = _cupy.ascontiguousarray(mat_in, dtype=native_dt)
-            cai = mat_in.__cuda_array_interface__
-            dt = np.dtype(cai["typestr"])
+        cai = mat_in.__cuda_array_interface__
+        dt = np.dtype(cai["typestr"])
 
     nrow, ncol = int(cai["shape"][0]), int(cai["shape"][1])
     itemsize = int(dt.itemsize)
@@ -313,7 +327,8 @@ def _prepare_cuda_input(mat: Any) -> Tuple[Any, int, int, int, int, int, int, in
     else:
         if strides[0] % itemsize != 0 or strides[1] % itemsize != 0:
             if _is_cupy_array(mat_in):
-                mat_in = _cupy.ascontiguousarray(mat_in)
+                with mat_in.device:
+                    mat_in = _cupy.ascontiguousarray(mat_in)
             elif _is_torch_tensor(mat_in):
                 mat_in = mat_in.contiguous()
             else:
@@ -346,23 +361,57 @@ def _allocate_cuda_output(template: Any, shape: Tuple[int, int], out_dtype: np.d
     )
 
 
-def _resolve_out_dtype_for_cuda(mat: Any, dtype: Any) -> np.dtype:
-    if dtype is not None:
-        if _is_torch_tensor(mat):
-            import torch  # noqa: PLC0415
+def _cast_cuda_output(arr: Any, requested_dtype: Any) -> Any:
+    """Cast a CUDA output array to a caller-requested non-float32/float64 dtype (e.g. float16)."""
+    if _is_cupy_array(arr):
+        with arr.device:
+            return arr.astype(requested_dtype)
+    if _is_torch_tensor(arr):
+        import torch  # noqa: PLC0415
 
-            if dtype is torch.float64:
-                return np.dtype(np.float64)
-            if dtype is torch.float32:
-                return np.dtype(np.float32)
-        return np.dtype(dtype)
-    in_dt = np.dtype(mat.__cuda_array_interface__["typestr"])
-    if in_dt in (np.dtype(np.float32), np.dtype(np.float64)):
-        return in_dt
-    return np.dtype(np.float32)
+        if isinstance(requested_dtype, torch.dtype):
+            return arr.to(requested_dtype)
+        np_dt = np.dtype(requested_dtype)
+        torch_map = {
+            np.dtype(np.float16): torch.float16,
+            np.dtype(np.float32): torch.float32,
+            np.dtype(np.float64): torch.float64,
+            np.dtype(np.int8): torch.int8,
+            np.dtype(np.int16): torch.int16,
+            np.dtype(np.int32): torch.int32,
+            np.dtype(np.int64): torch.int64,
+            np.dtype(np.uint8): torch.uint8,
+            np.dtype(np.bool_): torch.bool,
+        }
+        if np_dt in torch_map:
+            return arr.to(torch_map[np_dt])
+        raise ValueError(f"Unsupported output dtype for PyTorch CUDA oblique transform: {requested_dtype}")
+    raise ValueError(f"Unsupported output dtype for CUDA oblique transform: {requested_dtype}")
 
 
-def _prepare_host_input_for_c(matrix: np.ndarray) -> Tuple[np.ndarray, int, int, int]:
+def _resolve_out_dtype_for_cuda(mat: Any, dtype: Any) -> Tuple[np.dtype, Any]:
+    """Return ``(native_out_dtype, final_cast_dtype_or_None)`` for CUDA oblique transforms."""
+    if dtype is None:
+        in_dt = np.dtype(mat.__cuda_array_interface__["typestr"])
+        return (in_dt if in_dt in (np.dtype(np.float32), np.dtype(np.float64)) else np.dtype(np.float32)), None
+    if _is_torch_tensor(mat):
+        import torch  # noqa: PLC0415
+
+        if dtype is torch.float64:
+            return np.dtype(np.float64), None
+        if dtype is torch.float32:
+            return np.dtype(np.float32), None
+        if isinstance(dtype, torch.dtype):
+            return np.dtype(np.float32), dtype
+    req_np = np.dtype(dtype)
+    if req_np in (np.dtype(np.float32), np.dtype(np.float64)):
+        return req_np, None
+    return np.dtype(np.float32), dtype
+
+
+def _prepare_host_input_for_c(
+    matrix: np.ndarray, *, allow_float32_fallback: bool = False
+) -> Tuple[np.ndarray, int, int, int]:
     """Normalize a 2-D host NumPy array for native FLC_Oblique* C API calls.
 
     Returns ``(mat_in, in_dtype_code, row_stride, col_stride)``.
@@ -380,6 +429,9 @@ def _prepare_host_input_for_c(matrix: np.ndarray) -> Tuple[np.ndarray, int, int,
         if native_dt in _NUMPY_TO_C_API_DTYPE:
             mat_in = np.ascontiguousarray(mat_in, dtype=native_dt)
             in_dtype_code = _NUMPY_TO_C_API_DTYPE[native_dt]
+        elif allow_float32_fallback:
+            mat_in = np.ascontiguousarray(np.asarray(mat_in, dtype=np.float32))
+            in_dtype_code = _C_API_DTYPE_FLOAT32
         else:
             raise ValueError(f"Unsupported input dtype for oblique operation: {mat_in.dtype}")
     itemsize = mat_in.itemsize
@@ -554,7 +606,9 @@ class ObliquePool:
             ) = _prepare_cuda_input(matrix)
             is_device_data = 1
         else:
-            kept_ref, in_dtype_code, row_stride, col_stride = _prepare_host_input_for_c(matrix)
+            kept_ref, in_dtype_code, row_stride, col_stride = _prepare_host_input_for_c(
+                matrix, allow_float32_fallback=True
+            )
             data_ptr = int(kept_ref.ctypes.data)
             is_device_data = 0
             device_id = -1
@@ -813,13 +867,21 @@ class ObliquePool:
                 raise ValueError("pandas DataFrame columns must match the fitted columns in the same order")
         matrix = _dataframe_to_numpy(X) if is_dataframe else X
         if _is_cuda_array(matrix):
-            out_dtype = _resolve_out_dtype_for_cuda(matrix, dtype)
-            return self._transform_cuda_native(matrix, out_dtype)
+            native_out_dtype, cast_dtype = _resolve_out_dtype_for_cuda(matrix, dtype)
+            out_arr = self._transform_cuda_native(matrix, native_out_dtype)
+            if cast_dtype is not None:
+                out_arr = _cast_cuda_output(out_arr, cast_dtype)
+            return out_arr
 
         if not isinstance(matrix, np.ndarray):
             matrix = np.asarray(matrix)
         n = matrix.shape[0]
-        out_dtype = np.dtype(dtype or (matrix.dtype if matrix.dtype in (np.float32, np.float64) else np.float32))
+        if dtype is not None:
+            out_dtype = np.dtype(dtype)
+        elif matrix.dtype in (np.float32, np.float64):
+            out_dtype = matrix.dtype
+        else:
+            out_dtype = np.dtype(np.float32)
         augmented: Any = self._transform_cpu_native(matrix, out_dtype)
         if augmented is None:
             Z = np.empty((n, self.num_projections), dtype=np.float32)

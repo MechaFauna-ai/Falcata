@@ -115,3 +115,15 @@ def test_cupy_transform_uses_native_cuda_without_cupy_jit():
         dev_out = pool.transform(dev_in)
     stream.synchronize()
     np.testing.assert_allclose(cp.asnumpy(dev_out), pool.transform(host), rtol=2e-5, atol=2e-6, equal_nan=True)
+
+
+def test_cupy_explicit_float16_output_dtype():
+    rng = np.random.default_rng(33)
+    host = rng.normal(size=(64, 12)).astype(np.float32)
+    host[0, 3] = np.nan
+    pool = flc.ObliquePool(num_projections=16, density=3.0, seed=7).fit(host)
+    dev_out = pool.transform(cp.asarray(host), dtype=cp.float16)
+    cpu_out = pool.transform(host, dtype=np.float16)
+    assert dev_out.dtype == cp.float16
+    assert dev_out.shape == (64, 28)
+    np.testing.assert_allclose(cp.asnumpy(dev_out), cpu_out, rtol=2e-3, atol=2e-3, equal_nan=True)

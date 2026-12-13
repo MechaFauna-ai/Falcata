@@ -13,6 +13,9 @@
 %ignore FLC_BoosterPredictForColumnArraysFastInit;
 %ignore FLC_BoosterPredictForColumnArraysFast;
 %ignore FLC_ObliqueTransform;
+%ignore FLC_ObliqueTransformCUDA;
+%ignore FLC_ObliquePoolFit;
+%ignore FLC_ObliquePoolFitFree;
 %{
 /* Includes the header in the wrapper code */
 #include "../include/Falcata/export.h"
