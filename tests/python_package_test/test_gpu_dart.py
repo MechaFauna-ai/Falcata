@@ -289,3 +289,38 @@ def test_gpu_dart_ensemble_constant_trees_keep_cum_scale_aligned():
         val_mask = fold_ids == f
         p_fold = ens.boosters_[f].predict(X[val_mask])
         np.testing.assert_allclose(p_fold, ens.oof_predictions_[val_mask], rtol=1e-4, atol=1e-4)
+
+
+def test_gpu_dart_rollback_invalidates_leaf_cache():
+    """Rolling back a DART iteration and continuing with a constant tree must not read stale cached leaf IDs."""
+    rng = np.random.default_rng(555)
+    X = rng.normal(size=(300, 6)).astype(np.float32)
+    y = (1.5 * X[:, 0] - X[:, 1] + rng.normal(scale=0.3, size=300)).astype(np.float32)
+    dtrain = flc.Dataset(X, label=y, params={"device_type": "cuda"}).construct()
+    booster = flc.Booster(
+        params={
+            "device_type": "cuda",
+            "boosting_type": "dart",
+            "objective": "regression",
+            "num_leaves": 15,
+            "min_data_in_leaf": 10,
+            "learning_rate": 0.1,
+            "drop_rate": 0.5,
+            "skip_drop": 0.0,
+            "drop_seed": 3,
+            "quant_mode": "none",
+            "verbose": -1,
+        },
+        train_set=dtrain,
+    )
+    for _ in range(5):
+        booster.update()
+    booster.rollback_one_iter()
+    # Force a stump on the next iteration at the rolled-back slot, then continue training and dropping.
+    booster.reset_parameter({"min_gain_to_split": 1e9})
+    booster.update()
+    booster.reset_parameter({"min_gain_to_split": 0.0})
+    for _ in range(5):
+        booster.update()
+    preds = booster.predict(X)
+    assert np.all(np.isfinite(preds))

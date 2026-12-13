@@ -70,15 +70,33 @@ void CUDADartLeafCache::Init(const data_size_t num_data, const size_t max_cache_
     max_cached_trees_ = 0;
     return;
   }
+  size_t budget = max_cache_bytes;
+  size_t free_mem = 0;
+  size_t total_mem = 0;
+  if (cudaMemGetInfo(&free_mem, &total_mem) == cudaSuccess) {
+    // Keep leaf-ID caching bounded to at most 25% of currently free VRAM so
+    // large datasets or multi-member ensembles never OOM on cache growth.
+    budget = std::min(budget, free_mem / 4);
+  }
   const size_t bytes_per_tree = static_cast<size_t>(num_data_) * sizeof(uint16_t);
-  max_cached_trees_ = max_cache_bytes / bytes_per_tree;
+  max_cached_trees_ = budget / bytes_per_tree;
 }
 
 void CUDADartLeafCache::Reset() {
   cached_.clear();
+  cached_num_leaves_.clear();
   allocated_trees_ = 0;
   d_leaf_ids_.reset();
   d_tmp_leaf_ids_.Clear();
+}
+
+void CUDADartLeafCache::InvalidateFrom(const size_t from_tree_idx) {
+  if (from_tree_idx < cached_.size()) {
+    std::fill(cached_.begin() + static_cast<std::ptrdiff_t>(from_tree_idx), cached_.end(), 0u);
+  }
+  if (from_tree_idx < cached_num_leaves_.size()) {
+    std::fill(cached_num_leaves_.begin() + static_cast<std::ptrdiff_t>(from_tree_idx), cached_num_leaves_.end(), 0);
+  }
 }
 
 bool CUDADartLeafCache::EnsureTreeCapacity(const int tree_idx, cudaStream_t stream) {
@@ -88,13 +106,18 @@ bool CUDADartLeafCache::EnsureTreeCapacity(const int tree_idx, cudaStream_t stre
   const size_t need = static_cast<size_t>(tree_idx) + 1;
   if (cached_.size() < need) {
     cached_.resize(need, 0u);
+    cached_num_leaves_.resize(need, 0);
   }
   if (need <= allocated_trees_) {
     return true;
   }
-  size_t new_cap = std::max<size_t>(allocated_trees_ * 2, 64);
+  const size_t bytes_per_tree = std::max<size_t>(1, static_cast<size_t>(num_data_) * sizeof(uint16_t));
+  // Start with a modest increment (<= 16 MiB and <= 16 trees) so short fits on large datasets
+  // do not eagerly reserve a 64-tree slab, then double geometrically as training progresses.
+  const size_t init_cap = std::max<size_t>(1, std::min<size_t>(16, (16ULL << 20) / bytes_per_tree));
+  size_t new_cap = (allocated_trees_ == 0) ? init_cap : (allocated_trees_ * 2);
   if (new_cap < need) {
-    new_cap = ((need + 63) / 64) * 64;
+    new_cap = need;
   }
   if (new_cap > max_cached_trees_) {
     new_cap = max_cached_trees_;
@@ -134,6 +157,7 @@ bool CUDADartLeafCache::CaptureFromTrainingTree(
   if (cuda_tree->num_leaves() <= 1) {
     CUDASUCCESS_OR_FATAL(cudaMemsetAsync(dst, 0, static_cast<size_t>(num_data_) * sizeof(uint16_t), stream));
     cached_[static_cast<size_t>(tree_idx)] = 1u;
+    cached_num_leaves_[static_cast<size_t>(tree_idx)] = cuda_tree->num_leaves();
     return true;
   }
   if (in_bag_leaf_map != nullptr && (bag_indices == nullptr || bag_cnt == num_data_)) {
@@ -141,6 +165,7 @@ bool CUDADartLeafCache::CaptureFromTrainingTree(
     DartPackFullLeafIdsKernel<<<blocks, kDartBlockSize, 0, stream>>>(in_bag_leaf_map, dst, num_data_);
     CUDASUCCESS_OR_FATAL(cudaGetLastError());
     cached_[static_cast<size_t>(tree_idx)] = 1u;
+    cached_num_leaves_[static_cast<size_t>(tree_idx)] = cuda_tree->num_leaves();
     return true;
   }
   if (in_bag_leaf_map != nullptr && bag_indices != nullptr && bag_cnt > 0) {
@@ -166,6 +191,7 @@ bool CUDADartLeafCache::CaptureFromTrainingTree(
       CUDASUCCESS_OR_FATAL(cudaGetLastError());
     }
     cached_[static_cast<size_t>(tree_idx)] = 1u;
+    cached_num_leaves_[static_cast<size_t>(tree_idx)] = cuda_tree->num_leaves();
     return true;
   }
   return CaptureFromTree(tree_idx, cuda_tree, data, stream);
@@ -186,6 +212,7 @@ bool CUDADartLeafCache::CaptureFromTree(
   if (cuda_tree->num_leaves() <= 1) {
     CUDASUCCESS_OR_FATAL(cudaMemsetAsync(dst, 0, static_cast<size_t>(num_data_) * sizeof(uint16_t), stream));
     cached_[static_cast<size_t>(tree_idx)] = 1u;
+    cached_num_leaves_[static_cast<size_t>(tree_idx)] = cuda_tree->num_leaves();
     return true;
   }
   if (d_tmp_leaf_ids_.Size() < static_cast<size_t>(num_data_)) {
@@ -203,6 +230,7 @@ bool CUDADartLeafCache::CaptureFromTree(
       d_tmp_leaf_ids_.RawDataReadOnly(), dst, num_data_);
   CUDASUCCESS_OR_FATAL(cudaGetLastError());
   cached_[static_cast<size_t>(tree_idx)] = 1u;
+  cached_num_leaves_[static_cast<size_t>(tree_idx)] = cuda_tree->num_leaves();
   return true;
 }
 
@@ -224,10 +252,12 @@ void CUDADartLeafCache::ApplyFusedScoreDelta(
   }
   h_vals.reserve(total_leaves);
   for (int j = 0; j < k; ++j) {
-    h_slots[static_cast<size_t>(j)] = static_cast<int32_t>(tree_indices[static_cast<size_t>(j)]);
-    h_offsets[static_cast<size_t>(j)] = static_cast<int32_t>(h_vals.size());
+    const int slot = tree_indices[static_cast<size_t>(j)];
     const Tree* t = trees[static_cast<size_t>(j)];
     const int nl = t->num_leaves();
+    CHECK(IsCached(slot, nl));
+    h_slots[static_cast<size_t>(j)] = static_cast<int32_t>(slot);
+    h_offsets[static_cast<size_t>(j)] = static_cast<int32_t>(h_vals.size());
     for (int l = 0; l < nl; ++l) {
       h_vals.push_back(t->LeafOutput(l));
     }

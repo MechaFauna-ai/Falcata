@@ -240,6 +240,7 @@ class CUDAEnsembleTrainer {
 
 // CUDA kernel launchers defined in cuda_ensemble_trainer.cu
 void EnsembleLaunchFillDouble(double* out, double val, data_size_t n, cudaStream_t stream);
+void EnsembleLaunchAddScalarDouble(double* out, double delta, data_size_t n, cudaStream_t stream);
 
 void EnsembleLaunchGatherDouble(const double* src, const data_size_t* indices, data_size_t n,
                                 double* out, cudaStream_t stream);

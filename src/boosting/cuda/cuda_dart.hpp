@@ -37,9 +37,17 @@ class CUDADartLeafCache {
 
   void Reset();
 
+  void InvalidateFrom(size_t from_tree_idx);
+
   bool IsCached(int tree_idx) const {
     return tree_idx >= 0 && static_cast<size_t>(tree_idx) < cached_.size() &&
            cached_[static_cast<size_t>(tree_idx)] != 0u;
+  }
+
+  bool IsCached(int tree_idx, int expected_num_leaves) const {
+    return IsCached(tree_idx) &&
+           static_cast<size_t>(tree_idx) < cached_num_leaves_.size() &&
+           cached_num_leaves_[static_cast<size_t>(tree_idx)] == expected_num_leaves;
   }
 
   bool CanCache(int tree_idx, int num_leaves) const {
@@ -83,6 +91,7 @@ class CUDADartLeafCache {
   size_t max_cached_trees_ = 0;
   size_t allocated_trees_ = 0;
   std::vector<uint8_t> cached_;
+  std::vector<int> cached_num_leaves_;
 
   // Contiguous [allocated_trees_ x num_data_] leaf IDs.
   std::unique_ptr<CUDAVector<uint16_t>> d_leaf_ids_;

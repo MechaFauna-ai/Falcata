@@ -91,6 +91,9 @@ class DART: public GBDT {
   * \brief one training iteration
   */
   bool TrainOneIter(const score_t* gradient, const score_t* hessian) override {
+#ifdef USE_CUDA
+    InvalidateCUDADartCachesFrom(models_.size());
+#endif  // USE_CUDA
     is_update_score_cur_iter_ = false;
     bool ret = GBDT::TrainOneIter(gradient, hessian);
     if (ret) {
@@ -133,6 +136,36 @@ class DART: public GBDT {
   bool EvalAndCheckEarlyStopping() override {
     GBDT::OutputMetric(iter_);
     return false;
+  }
+
+  void RollbackOneIter() override {
+    GBDT::RollbackOneIter();
+    if (!config_->uniform_drop && tree_weight_.size() > static_cast<size_t>(iter_)) {
+      while (tree_weight_.size() > static_cast<size_t>(iter_)) {
+        sum_weight_ -= tree_weight_.back();
+        tree_weight_.pop_back();
+      }
+      if (sum_weight_ < 0.0) {
+        sum_weight_ = 0.0;
+      }
+    }
+#ifdef USE_CUDA
+    InvalidateCUDADartCachesFrom(models_.size());
+#endif  // USE_CUDA
+  }
+
+  void ShuffleModels(int start_iter, int end_iter) override {
+    GBDT::ShuffleModels(start_iter, end_iter);
+#ifdef USE_CUDA
+    ResetCUDADartCaches();
+#endif  // USE_CUDA
+  }
+
+  void MergeFrom(const Falcata::Boosting* other) override {
+    GBDT::MergeFrom(other);
+#ifdef USE_CUDA
+    ResetCUDADartCaches();
+#endif  // USE_CUDA
   }
 
  private:
@@ -303,7 +336,7 @@ class DART: public GBDT {
         cached_trees.clear();
         for (auto i : drop_index_) {
           const int curr_tree = i * num_tree_per_iteration_ + cur_tree_id;
-          if (cuda_train_cache_->IsCached(curr_tree)) {
+          if (cuda_train_cache_->IsCached(curr_tree, models_[curr_tree]->num_leaves())) {
             cached_idx.push_back(curr_tree);
             cached_trees.push_back(models_[curr_tree].get());
           } else {
@@ -346,7 +379,7 @@ class DART: public GBDT {
             cached_trees.clear();
             for (auto i : drop_index_) {
               const int curr_tree = i * num_tree_per_iteration_ + cur_tree_id;
-              if (vcache->IsCached(curr_tree)) {
+              if (vcache->IsCached(curr_tree, models_[curr_tree]->num_leaves())) {
                 cached_idx.push_back(curr_tree);
                 cached_trees.push_back(models_[curr_tree].get());
               } else {
@@ -386,6 +419,21 @@ class DART: public GBDT {
            config_->device_type == std::string("cuda") &&
            !config_->linear_tree && leaf_value_dim_ == 1 &&
            cuda_train_cache_ != nullptr;
+  }
+
+  void InvalidateCUDADartCachesFrom(const size_t from_tree_idx) {
+    if (cuda_train_cache_ != nullptr) {
+      cuda_train_cache_->InvalidateFrom(from_tree_idx);
+    }
+    for (auto& vcache : cuda_valid_caches_) {
+      if (vcache != nullptr) {
+        vcache->InvalidateFrom(from_tree_idx);
+      }
+    }
+  }
+
+  void ResetCUDADartCaches() {
+    InvalidateCUDADartCachesFrom(0);
   }
 
   void InitCUDADartCaches() {

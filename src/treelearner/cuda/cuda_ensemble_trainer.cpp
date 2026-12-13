@@ -197,7 +197,9 @@ CUDAEnsembleTrainer::CUDAEnsembleTrainer(const Dataset* train_data, const std::s
       ms.dart_sum_weight = 0.0;
       ms.dart_shrinkage_rate = ms.config.learning_rate;
       ms.dart_cache.reset(new CUDADartLeafCache());
-      ms.dart_cache->Init(num_data_, 256ULL << 20);
+      const size_t member_budget =
+          std::min<size_t>(256ULL << 20, (512ULL << 20) / std::max<size_t>(1, members_.size()));
+      ms.dart_cache->Init(num_data_, member_budget);
     }
     if (ms.config.linear_tree || ms.config.bagging_by_query || ms.config.num_gpu > 1 ||
         ms.config.data_sample_strategy != "bagging" || ms.config.reg_sqrt ||
@@ -1650,13 +1652,15 @@ void CUDAEnsembleTrainer::DartDropForMember(MemberState* m, cudaStream_t stream)
       } else {
         t->Shrinkage(-1.0);
       }
-      if (m->dart_cache != nullptr && m->dart_cache->IsCached(idx)) {
+      if (m->dart_cache != nullptr && m->dart_cache->IsCached(idx, t->num_leaves())) {
         cached_idx.push_back(idx);
         cached_trees.push_back(t);
       } else if (t->is_cuda_tree()) {
         SynchronizeCUDAStream(stream, __FILE__, __LINE__);
         static_cast<CUDATree*>(t)->AddPredictionToScore(train_data_, num_data_, m->cuda_scores.RawData());
         SynchronizeCUDADevice(__FILE__, __LINE__);
+      } else if (t->num_leaves() <= 1) {
+        EnsembleLaunchAddScalarDouble(m->cuda_scores.RawData(), t->LeafOutput(0), num_data_, stream);
       }
     }
     if (!cached_idx.empty()) {
@@ -1689,13 +1693,15 @@ void CUDAEnsembleTrainer::DartRestoreDroppedForMember(MemberState* m, cudaStream
     } else {
       t->Shrinkage(-1.0);
     }
-    if (m->dart_cache != nullptr && m->dart_cache->IsCached(idx)) {
+    if (m->dart_cache != nullptr && m->dart_cache->IsCached(idx, t->num_leaves())) {
       cached_idx.push_back(idx);
       cached_trees.push_back(t);
     } else if (t->is_cuda_tree()) {
       SynchronizeCUDAStream(stream, __FILE__, __LINE__);
       static_cast<CUDATree*>(t)->AddPredictionToScore(train_data_, num_data_, m->cuda_scores.RawData());
       SynchronizeCUDADevice(__FILE__, __LINE__);
+    } else if (t->num_leaves() <= 1) {
+      EnsembleLaunchAddScalarDouble(m->cuda_scores.RawData(), t->LeafOutput(0), num_data_, stream);
     }
   }
   if (!cached_idx.empty()) {
@@ -1724,13 +1730,15 @@ void CUDAEnsembleTrainer::DartNormalizeForMember(MemberState* m, cudaStream_t st
       } else {
         t->Shrinkage(shrink_factor);
       }
-      if (m->dart_cache != nullptr && m->dart_cache->IsCached(idx)) {
+      if (m->dart_cache != nullptr && m->dart_cache->IsCached(idx, t->num_leaves())) {
         cached_idx.push_back(idx);
         cached_trees.push_back(t);
       } else if (t->is_cuda_tree()) {
         SynchronizeCUDAStream(stream, __FILE__, __LINE__);
         static_cast<CUDATree*>(t)->AddPredictionToScore(train_data_, num_data_, m->cuda_scores.RawData());
         SynchronizeCUDADevice(__FILE__, __LINE__);
+      } else if (t->num_leaves() <= 1) {
+        EnsembleLaunchAddScalarDouble(m->cuda_scores.RawData(), t->LeafOutput(0), num_data_, stream);
       }
       if (!m->config.uniform_drop) {
         m->dart_sum_weight -= m->dart_tree_weight[static_cast<size_t>(idx)] / wt_drop_denom;
