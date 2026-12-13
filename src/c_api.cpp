@@ -47,6 +47,7 @@
 #include "boosting/gbdt.h"
 #include "c_api_booster_internal.hpp"
 #include "c_api_internal.hpp"
+#include "compressor/born_again.hpp"
 #include "io/cv_folds.hpp"
 #ifdef USE_CUDA
 #include "treelearner/cuda/cuda_ensemble_trainer.hpp"
@@ -3145,5 +3146,70 @@ int FLC_FitCaruanaGreedy(
   Falcata::FitCaruanaGreedy(
       X, y, sample_weight, n_rows, n_models, metric_kind, max_steps, init_top_k,
       num_threads, out_weights, out_best_loss);
+  API_END();
+}
+
+int FLC_CompressBornAgain(BoosterHandle handle,
+                          int mode,
+                          int objective,
+                          double decision_threshold,
+                          double tolerance,
+                          int64_t max_dp_states,
+                          int64_t max_leaves,
+                          double time_limit_s,
+                          int fallback_to_heuristic,
+                          int post_prune,
+                          BoosterHandle* out_booster,
+                          int64_t* out_stats_i64,
+                          double* out_compress_time_s) {
+  API_BEGIN();
+  CHECK_NOTNULL(handle);
+  CHECK_NOTNULL(out_booster);
+  const Falcata::Booster* ref = reinterpret_cast<const Falcata::Booster*>(handle);
+  const Falcata::GBDT* gbdt = dynamic_cast<const Falcata::GBDT*>(ref->GetBoosting());
+  CHECK_NOTNULL(gbdt);
+  Falcata::Compressor::BornAgainConfig cfg;
+  cfg.mode = (mode == 1)
+                 ? Falcata::Compressor::BornAgainMode::kExact
+                 : Falcata::Compressor::BornAgainMode::kSign;
+  if (objective == 1) {
+    cfg.objective = Falcata::Compressor::BornAgainObjective::kLeavesDepth;
+  } else if (objective == 2) {
+    cfg.objective = Falcata::Compressor::BornAgainObjective::kHeuristic;
+  } else {
+    cfg.objective = Falcata::Compressor::BornAgainObjective::kDepthLeaves;
+  }
+  cfg.decision_threshold = decision_threshold;
+  cfg.tolerance = tolerance;
+  cfg.max_dp_states = max_dp_states;
+  cfg.max_leaves = max_leaves;
+  cfg.time_limit_s = time_limit_s;
+  cfg.fallback_to_heuristic = (fallback_to_heuristic != 0);
+  cfg.post_prune = (post_prune != 0);
+
+  Falcata::Compressor::BornAgainStats st;
+  std::unique_ptr<Falcata::GBDT> compressed = Falcata::Compressor::CompressBornAgain(*gbdt, cfg, &st);
+  auto out = std::unique_ptr<Falcata::Booster>(new Falcata::Booster(std::move(compressed)));
+  *out_booster = out.release();
+  if (out_stats_i64 != nullptr) {
+    out_stats_i64[0] = st.original_num_trees;
+    out_stats_i64[1] = st.original_num_nodes;
+    out_stats_i64[2] = st.original_num_leaves;
+    out_stats_i64[3] = st.original_max_depth;
+    out_stats_i64[4] = st.compressed_num_nodes;
+    out_stats_i64[5] = st.compressed_num_leaves;
+    out_stats_i64[6] = st.compressed_max_depth;
+    out_stats_i64[7] = st.active_features;
+    out_stats_i64[8] = st.total_unique_thresholds;
+    out_stats_i64[9] = st.dp_states_visited;
+    out_stats_i64[10] = st.dp_cache_hits;
+    out_stats_i64[11] = st.pruned_merges;
+    out_stats_i64[12] = (st.exact_optimal ? 1 : 0) |
+                        (st.lossless ? 2 : 0) |
+                        (st.hit_budget ? 4 : 0);
+  }
+  if (out_compress_time_s != nullptr) {
+    *out_compress_time_s = st.compress_time_s;
+  }
   API_END();
 }

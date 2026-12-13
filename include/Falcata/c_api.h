@@ -3748,6 +3748,38 @@ FALCATA_C_EXPORT int FLC_BuildRowMult(int32_t policy,
 #endif
 
 /*!
+ * \brief Compress a single-output axis-aligned Booster into a functionally identical
+ *        single-tree Born-Again Booster (Vidal & Schiffer, ICML 2020).
+ * \param handle Source Booster handle
+ * \param mode 0 = sign (exact binary decision boundary), 1 = exact (regression / raw margin within tolerance)
+ * \param objective 0 = depth_leaves (DL), 1 = leaves_depth (LD), 2 = heuristic (fast lossless)
+ * \param decision_threshold Decision boundary for mode=0 (typically 0.0)
+ * \param tolerance Tolerance for mode=1 leaf uniformity
+ * \param max_dp_states Safety cap on DP memoized states
+ * \param max_leaves Safety cap on emitted leaves
+ * \param time_limit_s Wall-clock time budget in seconds
+ * \param fallback_to_heuristic Non-zero to complete remaining subregions greedily if budget hit
+ * \param post_prune Non-zero to merge redundant sibling leaves bottom-up
+ * \param[out] out_booster Resulting single-tree Booster handle
+ * \param[out] out_stats_i64 Optional length-13 int64 buffer receiving structural & DP statistics
+ * \param[out] out_compress_time_s Optional wall-clock compression time in seconds
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_CompressBornAgain(BoosterHandle handle,
+                                           int mode,
+                                           int objective,
+                                           double decision_threshold,
+                                           double tolerance,
+                                           int64_t max_dp_states,
+                                           int64_t max_leaves,
+                                           double time_limit_s,
+                                           int fallback_to_heuristic,
+                                           int post_prune,
+                                           BoosterHandle* out_booster,
+                                           int64_t* out_stats_i64,
+                                           double* out_compress_time_s);
+
+/*!
  * \brief Set string message of the last error, as returned by ``FLC_GetLastError`` on the same thread.
  * \note
  * The message is kept per thread and truncated to 511 characters.
