@@ -63,11 +63,30 @@ Structural caveat: the LightGBM family grows leaf-wise (`num_leaves` +
 `max_depth` cap), XGBoost depth-wise (`max_depth`), CatBoost symmetric
 (`depth`) — the regimes align the tree budget, not the tree shape.
 
-**On L2 regularization.** The engines ship different default L2 leaf penalties
-(XGBoost `lambda=1`, LightGBM `lambda_l2=0`, CatBoost `l2_leaf_reg=3`) and the
-gbm-bench convention does not align them, so every published number is measured
-on each engine's own default. `bench.py --align-l2` sets all three to 1.0 for
-the stricter comparison; results from it will **not** match `docs/performance.md`.
+**Check every engine's defaults before comparing engines.** Any parameter a
+benchmark leaves unset takes that engine's own default, and the engines disagree
+on settings that change model quality:
+
+| setting | Falcata | LightGBM | XGBoost | CatBoost |
+|---|---|---|---|---|
+| L2 leaf penalty | `lambda_l2=0` | `lambda_l2=0` | `lambda=1` | `l2_leaf_reg=3` |
+| minimum leaf size | `min_data_in_leaf=20`, `min_sum_hessian_in_leaf=1e-3` | same as Falcata | `min_child_weight=1` | `min_data_in_leaf=1` |
+
+These are not small. In the
+[Numerai ablation](../docs/2026-12-11_numerai-quality-ablation-vs-xgboost.md),
+aligning just these two moved XGBoost's 3-seed mean correlation by 0.0003, the
+same size as the Falcata vs. XGBoost differences being measured. So before any
+cross-library comparison, set both explicitly for every engine (or dump each
+engine's resolved config, e.g. XGBoost's `Booster.save_config()`), diff the
+configs, and record them with the results. A quality gap is not a finding until
+the configs have been compared.
+
+The gbm-bench convention this suite follows does not align L2, so every number
+in `docs/performance.md` is measured on each engine's own default.
+`bench.py --align-l2` sets the L2 penalty to 1.0 for Falcata, LightGBM, XGBoost
+and CatBoost alike for the stricter comparison. It does not touch minimum leaf
+size: add `--set min_data=1` (or the value you want) to align that too. Results
+from it will **not** match `docs/performance.md`.
 
 Each cell runs 1 discarded warmup + 3 timed repeats (median reported) + 1
 `curve` run that evaluates the held-out set periodically for time-to-quality
