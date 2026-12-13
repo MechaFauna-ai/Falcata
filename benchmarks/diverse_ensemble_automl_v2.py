@@ -17,8 +17,9 @@ plus an optional apples-to-apples matched 500-round speedup probe on categorical
 import argparse
 import json
 import time
+import urllib.request
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 import pandas as pd
@@ -34,6 +35,56 @@ MATCHED_500R_DATASETS = [
     ("bank-marketing", 1461, "binary"),
     ("airlines", 1169, "binary"),
 ]
+
+# Official OpenML AMLB 2023Q2 task IDs (10-fold CV, 90:10 splits) matching our datasets.
+AMLB_TASKS: Dict[str, Tuple[int, int, str]] = {
+    "house_16H": (574, 359952, "regression"),
+    "airlines": (1169, 189354, "binary"),
+    "MiniBooNE": (41150, 359990, "binary"),
+    "diamonds": (42225, 233211, "regression"),
+    "adult": (1590, 359983, "binary"),
+    "bank-marketing": (1461, 359982, "binary"),
+}
+
+
+def load_amlb_split_indices(
+    task_id: int,
+    fold: int,
+    cache_dir: Path,
+    *,
+    repeat: int = 0,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Download/cache official OpenML task splits ARFF and return exact (train_idx, test_idx) for a fold."""
+    splits_dir = cache_dir / "amlb_splits"
+    splits_dir.mkdir(parents=True, exist_ok=True)
+    arff_path = splits_dir / f"Task_{task_id}_splits.arff"
+    if not arff_path.exists():
+        url = f"https://openml.org/api_splits/get/{task_id}/Task_{task_id}_splits.arff"
+        urllib.request.urlretrieve(url, arff_path)
+
+    tr_idx: List[int] = []
+    te_idx: List[int] = []
+    rep_target = str(repeat)
+    fold_target = str(fold)
+    in_data = False
+    with arff_path.open("r", encoding="utf-8") as fh:
+        for line in fh:
+            s = line.strip()
+            if not s or s.startswith("%"):
+                continue
+            if not in_data:
+                if s.lower() == "@data":
+                    in_data = True
+                continue
+            kind, rowid_s, rep_s, fold_s = s.split(",")
+            if rep_s == rep_target and fold_s == fold_target:
+                if kind == "TRAIN":
+                    tr_idx.append(int(rowid_s))
+                elif kind == "TEST":
+                    te_idx.append(int(rowid_s))
+    if not tr_idx or not te_idx:
+        raise ValueError(f"Empty OpenML split for task_id={task_id}, repeat={repeat}, fold={fold}")
+    return np.asarray(tr_idx, dtype=np.int64), np.asarray(te_idx, dtype=np.int64)
 
 
 def _round_json(obj: Any) -> Any:
@@ -70,18 +121,35 @@ def run_dataset_v2(
     include_neural: bool = True,
     layer2_holdout_frac: float = 0.0,
     seed: int = 42,
+    amlb_task_id: Optional[int] = None,
+    amlb_fold: Optional[int] = None,
 ) -> Dict[str, Any]:
     """Run full v2 DiverseEnsemble benchmark + ablation breakdown on one OpenML dataset."""
-    print(f"\n{'=' * 78}\n[v2] Dataset: {name} (OpenML {data_id}, task={task})\n{'=' * 78}", flush=True)
+    split_tag = (
+        f"AMLB task {amlb_task_id} fold {amlb_fold} (90:10)" if amlb_task_id is not None else "80:20 random_state=42"
+    )
+    print(f"\n{'=' * 78}\n[v2] Dataset: {name} (OpenML {data_id}, task={task}, {split_tag})\n{'=' * 78}", flush=True)
     X, y = load_openml_dataset(name, data_id, task, cache_dir)
     n_rows, n_cols = X.shape
     n_cats = sum(1 for c in X.columns if isinstance(X[c].dtype, pd.CategoricalDtype))
     print(f"Shape: {n_rows:,} rows x {n_cols} features ({n_cats} categorical)", flush=True)
 
-    stratify_labels = y if task == "binary" else None
-    X_tr, X_te, y_tr, y_te = train_test_split(X, y, test_size=0.2, random_state=seed, stratify=stratify_labels)
-    X_tr = X_tr.reset_index(drop=True)
-    X_te = X_te.reset_index(drop=True)
+    if amlb_task_id is not None and amlb_fold is not None:
+        tr_idx, te_idx = load_amlb_split_indices(amlb_task_id, amlb_fold, cache_dir)
+        if len(tr_idx) + len(te_idx) != n_rows or int(max(tr_idx.max(), te_idx.max())) >= n_rows:
+            raise ValueError(
+                f"OpenML split row count mismatch for {name} (task {amlb_task_id}): "
+                f"n_rows={n_rows}, train={len(tr_idx)}, test={len(te_idx)}"
+            )
+        X_tr = X.iloc[tr_idx].reset_index(drop=True)
+        X_te = X.iloc[te_idx].reset_index(drop=True)
+        y_tr = y[tr_idx]
+        y_te = y[te_idx]
+    else:
+        stratify_labels = y if task == "binary" else None
+        X_tr, X_te, y_tr, y_te = train_test_split(X, y, test_size=0.2, random_state=seed, stratify=stratify_labels)
+        X_tr = X_tr.reset_index(drop=True)
+        X_te = X_te.reset_index(drop=True)
 
     default_sel = "nn_logistic" if task == "binary" else "nn_ridge"
     tabm_epochs = 25 if len(X_tr) >= 150_000 else (40 if len(X_tr) >= 50_000 else 60)
@@ -157,6 +225,34 @@ def run_dataset_v2(
         if sel_trees.weights[i] > 0.0
     ]
 
+    # Compile and time pure-tree single pruned native Booster (end-to-end including oblique feature transform).
+    trees_bsts: List[Any] = []
+    trees_ws: List[float] = []
+    for idx, _sp in enumerate(ens.specs_):
+        w = float(sel_trees.weights[idx])
+        if w == 0.0:
+            continue
+        fold_bsts = ens.family_boosters_[idx]
+        per_fold_w = w / float(len(fold_bsts))
+        for b in fold_bsts:
+            trees_bsts.append(b)
+            trees_ws.append(per_fold_w)
+    trees_only_selected_trees = 0
+    trees_only_predict_ms = 0.0
+    if trees_bsts:
+        trees_only_booster = flc.merge_boosters(
+            trees_bsts,
+            weights=trees_ws,
+            use_best_iteration=True,
+            strided_members=False,
+            intercept=float(sel_trees.intercept) / sig_scale,
+        )
+        trees_only_selected_trees = int(trees_only_booster.num_trees())
+        t_tp = time.perf_counter()
+        X_te_trees = ens.transform_features(X_te) if ens.oblique_pool_ is not None else X_te
+        _ = trees_only_booster.predict(X_te_trees, raw_score=(task != "binary"))
+        trees_only_predict_ms = (time.perf_counter() - t_tp) * 1000.0
+
     sel_trees_caruana = flc.select_ensemble_weights(
         oof_trees * sig_scale, y_fit_src, task=task, method="caruana", fold_ids=ens.fold_ids_, caruana_steps=60
     )
@@ -164,7 +260,9 @@ def run_dataset_v2(
     trees_caruana_metrics = eval_metrics(y_te, _stable_sigmoid(tc_scaled) if task == "binary" else tc_scaled, task)
 
     assert ens.selection_ is not None
+    t_l1p = time.perf_counter()
     l1_all_pred_te = ens._predict_layer1(X_te)
+    l1_all_predict_ms = (time.perf_counter() - t_l1p) * 1000.0
     l1_all_metrics = eval_metrics(y_te, l1_all_pred_te, task)
     all_names = [sp.name for sp in ens.specs_] + list(ens._external_names_)
     l1_all_selected = [
@@ -278,6 +376,8 @@ def run_dataset_v2(
     result: Dict[str, Any] = {
         "dataset": name,
         "openml_id": data_id,
+        "amlb_task_id": amlb_task_id,
+        "amlb_fold": amlb_fold,
         "task": task,
         "n_rows": n_rows,
         "n_cols": n_cols,
@@ -286,6 +386,7 @@ def run_dataset_v2(
         "n_test": len(X_te),
         "total_trees_trained": int(total_trees),
         "total_effective_trees": int(total_eff_trees),
+        "trees_only_selected_trees": int(trees_only_selected_trees),
         "trees_per_sec": float(agg_tps),
         "peak_vram_mb": float(peak_vram),
         "timings": {
@@ -293,6 +394,8 @@ def run_dataset_v2(
             "trees_only_wall_s": float(trees_wall_s),
             "trees_only_train_s": float(tree_train_s),
             "trees_only_l2_s": float(l2_trees_s),
+            "trees_only_predict_ms": float(trees_only_predict_ms),
+            "l1_all_predict_ms": float(l1_all_predict_ms),
             "predict_ms": float(pred_ms),
         },
         "trees_only_l1": {
@@ -417,17 +520,37 @@ def main() -> None:
         action="store_true",
         help="Skip the matched 500-round categorical speedup probe on adult/bank-marketing/airlines.",
     )
+    parser.add_argument(
+        "--amlb-fold",
+        type=int,
+        default=None,
+        help="Evaluate on exact OpenML AMLB 10-fold CV (90:10) split for this fold index (0..9) across the 6 AMLB tasks.",
+    )
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args()
 
-    valid_names = {d[0] for d in DATASETS}
-    if args.datasets:
-        unknown = sorted(set(args.datasets) - valid_names)
-        if unknown:
-            raise ValueError(f"Unknown dataset name(s): {unknown}; valid choices: {sorted(valid_names)}")
-        selected = [d for d in DATASETS if d[0] in set(args.datasets)]
+    if args.amlb_fold is not None:
+        if not (0 <= args.amlb_fold <= 9):
+            raise ValueError(f"--amlb-fold must be in 0..9, got {args.amlb_fold}")
+        valid_names = set(AMLB_TASKS.keys())
+        if args.datasets:
+            unknown = sorted(set(args.datasets) - valid_names)
+            if unknown:
+                raise ValueError(f"Unknown AMLB dataset name(s): {unknown}; valid choices: {sorted(valid_names)}")
+            selected_amlb = [(n, AMLB_TASKS[n][0], AMLB_TASKS[n][1], AMLB_TASKS[n][2]) for n in args.datasets]
+        else:
+            selected_amlb = [(n, did, tid, t) for n, (did, tid, t) in AMLB_TASKS.items()]
+        selected_runs = selected_amlb
     else:
-        selected = list(DATASETS)
+        valid_names = {d[0] for d in DATASETS}
+        if args.datasets:
+            unknown = sorted(set(args.datasets) - valid_names)
+            if unknown:
+                raise ValueError(f"Unknown dataset name(s): {unknown}; valid choices: {sorted(valid_names)}")
+            selected = [d for d in DATASETS if d[0] in set(args.datasets)]
+        else:
+            selected = list(DATASETS)
+        selected_runs = [(n, did, None, t) for n, did, t in selected]
 
     v1_by_name: Dict[str, Any] = {}
     if args.v1_json.exists():
@@ -446,20 +569,31 @@ def main() -> None:
             include_neural=not args.no_neural,
             layer2_holdout_frac=args.layer2_holdout_frac,
             seed=args.seed,
+            amlb_task_id=amlb_tid,
+            amlb_fold=args.amlb_fold,
         )
-        for name, data_id, task in selected
+        for name, data_id, amlb_tid, task in selected_runs
     ]
     total_wall_s = float(time.perf_counter() - t_all)
 
     matched_500r: Dict[str, Any] = {}
-    if not args.skip_matched_500r:
+    if not args.skip_matched_500r and args.amlb_fold is None:
         matched_500r = run_matched_500r_speedup_probe(args.cache_dir, v1_by_name, seed=args.seed)
 
     payload = _round_json(
         {
-            "benchmark": "diverse_ensemble_v2_vs_v1",
+            "benchmark": (
+                f"diverse_ensemble_v2_amlb_fold{args.amlb_fold}"
+                if args.amlb_fold is not None
+                else "diverse_ensemble_v2_vs_v1"
+            ),
             "hardware": _detect_hardware_str(),
             "config": {
+                "split": (
+                    {"type": "openml_amlb_cv10", "repeat": 0, "fold": int(args.amlb_fold)}
+                    if args.amlb_fold is not None
+                    else {"type": "train_test_split_80_20", "seed": int(args.seed)}
+                ),
                 "preset": "automl",
                 "nfold": 5,
                 "num_boost_round": 2500,

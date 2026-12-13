@@ -152,42 +152,52 @@ Notice how inexpensive the neural and Layer-2 additions are relative to tree tra
 
 ---
 
-## 4. Comparison vs. Published AutoML SOTA (Official AMLB 2023Q2 & Modern TabArena Context)
+## 4. Exact Matched 90:10 AMLB Fold-0 SOTA Comparison (Trees-Only vs. Trees + TabM + L2)
 
-Six of our ten OpenML datasets appear verbatim as official tasks in the **AutoML Benchmark (AMLB 2023Q2; Gijsbers et al., JMLR 2024; `PGijsbers/amlb-results`, `data/amlb_2023Q2.csv`, deduplicated 10-fold means)**. (`electricity`, `california`, and `superconduct` are not in `amlb_2023Q2.csv`, and AMLB's `Higgs` task `360114` uses 1M rows rather than OpenML `23512`'s 98K subset, so it is excluded below.)
+To eliminate split-size and fold-variance bias, we evaluated Falcata v2 on the **exact official OpenML AMLB 10-fold CV `repeat=0, fold=0` (90:10) train/test row indices** (`Task_<tid>_splits.arff`, verified 100% row-for-row against our cached OpenML datasets) for all six matching tasks in **AMLB 2023Q2** (Gijsbers et al., JMLR 2024; `PGijsbers/amlb-results/data/amlb_2023Q2.csv`, deduplicated exact `fold=0` rows; verbatim script output in [`2026-12-13_diverse-tree-ensemble-v2-amlb-fold0-results.json`](2026-12-13_diverse-tree-ensemble-v2-amlb-fold0-results.json)). (`electricity`, `california`, and `superconduct` are not in `amlb_2023Q2.csv`, and AMLB's `Higgs` task uses 1M rows vs. our 98K subset so it is excluded.)
 
-> **Protocol Caveats (Directional Comparison, Not Controlled Hardware Head-to-Head):**
-> - **Split:** AMLB evaluates **10-fold CV** (90% train / 10% test per fold), whereas Falcata v2 uses a single **80/20** split (11% fewer training rows, 2× larger test fold per predict call).
-> - **Hardware & Time-Budget Protocol:** Official AMLB runs on **8 vCPU AWS `m5.2xlarge`** under fixed **`1h8c_gp3` and `4h8c_gp3` wall-time budgets** — time-budgeted frameworks like AutoGluon, FLAML, and H2O are designed to fill their allotted budget (51–62 min in 1h runs), whereas Falcata v2 stops upon convergence on **1× RTX 5090 GPU** (1.7–5.7 min). Training speed ratios below therefore compare GPU time-to-convergence against fixed 1h/4h CPU AutoML budgets rather than matched-compute convergence. Similarly, AMLB's `predict_duration` measures end-to-end test prediction on 8 vCPU and may include framework-specific preprocessing or model-loading overhead.
+> **Protocol Notes:**
+> - **Exact Matched Split:** Both Falcata v2 and every AMLB baseline below are scored on the **exact same 90% train / 10% test rows** (`repeat=0, fold=0`).
+> - **Hardware & Time Budgets:** AMLB runs on **8 vCPU AWS `m5.2xlarge`** under fixed **`1h8c_gp3` and `4h8c_gp3` wall-time budgets** (time-budgeted systems like AutoGluon, FLAML, and H2O fill their allotted budget, e.g., AutoGluon `best` uses 38–62 min in 1h runs), whereas Falcata v2 stops upon convergence on **1× RTX 5090 GPU** (1.5–4.8 min pure trees; 1.7–6.1 min full stack). AMLB `predict_duration` measures end-to-end 8-vCPU prediction on the 10% fold-0 test set and may include framework preprocessing or model-loading overhead.
 > - **AutoGluon presets:** `AutoGluon_benchmark` is AutoGluon's `best_quality` multi-layer bagged stacker (LightGBM + CatBoost + XGBoost + neural nets + RF/XT); `AutoGluon_hq` is `high_quality`.
 
-### 4.1 Predictive Performance vs. Official Published AMLB 2023Q2
+### 4.1 Matched Fold-0 Predictive Performance: Trees-Only vs. Trees + TabM vs. AMLB 2023Q2
 
-| Dataset (OpenML Task) | Metric | **Falcata v2 Full** *(1.7–5.7 min, 1 GPU)* | AutoGluon `best` *(1h, 8 CPU)* | AutoGluon `best` *(4h, 8 CPU)* | AutoGluon `high` *(1h, 8 CPU)* | LightAutoML *(1h, 8 CPU)* | FLAML *(1h, 8 CPU)* | H2OAutoML *(1h, 8 CPU)* |
-|---|---|---:|---:|---:|---:|---:|---:|---:|
-| **`house_16H`** (`359952`) | RMSE ↓ / R² ↑ | **27,966 / 0.72158** | 28,053 / 0.71702 | 28,012 / 0.71786 | 28,363 / 0.71078 | 29,410 / 0.68919 | 29,402 / 0.68920 | 29,479 / 0.68750 |
-| **`airlines`** (`189354`, 539K) | AUC ↑ / LL ↓ | **0.73294 / 0.59712** | 0.73250 / 0.59789 | **0.73346** / 0.59715 | 0.73233 / 0.59799 | 0.72679 / 0.60210 | 0.73116 / 0.59906 | 0.73116 / 0.59909 |
-| **`MiniBooNE`** (`359990`, 130K) | AUC ↑ / LL ↓ | 0.98776 / 0.12498 | 0.98860 / 0.12097 | **0.98863 / 0.12085** | 0.98841 / 0.12210 | 0.98759 / 0.13443 | 0.98742 / 0.17261 | 0.98703 / 0.12973 |
-| **`diamonds`** (`233211`, 54K) | RMSE ↓ / R² ↑ | 518.05 / 0.98312 | **504.05 / 0.98402** | 504.54 / 0.98399 | 528.87 / 0.98234 | 522.14 / 0.98285 | 518.85 / 0.98307 | 515.99 / 0.98326 |
-| **`adult`** (`359983`, 49K) | AUC ↑ / LL ↓ | 0.92984 / 0.27430 | 0.93165 / 0.27049 | 0.93165 / 0.27051 | 0.93152 / 0.27068 | **0.93194 / 0.26980** | 0.93168 / 0.27022 | 0.93111 / 0.27182 |
-| **`bank-marketing`** (`359982`, 45K) | AUC ↑ / LL ↓ | 0.93654 / 0.19284 | **0.94085** / 0.18865 | 0.94084 / **0.18864** | 0.94059 / 0.18881 | 0.94033 / 0.18998 | 0.93740 / 0.19451 | 0.93848 / 0.19990 |
+| Dataset (AMLB Task, Fold 0) | Metric | **Falcata Trees L1** *(pure C++ Booster)* | **Falcata Trees + L2** *(zero PyTorch)* | **Falcata Trees + TabM L1** | **Falcata Full (T+TabM+L2)** | AG `best` *(1h)* | AG `best` *(4h)* | AG `high` *(1h)* | LightAutoML *(1h)* | FLAML *(1h)* | H2O *(1h)* |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **`airlines`** (`189354`, 539K) | AUC ↑ | 0.73312 | 0.73327 | 0.73370 | **0.73393** | 0.73258 | 0.73371 | 0.73245 | 0.72792 | 0.73176 | 0.73241 |
+| | LL ↓ | 0.59756 | 0.59743 | 0.59719 | **0.59697** | 0.59813 | 0.59718 | 0.59811 | 0.60145 | 0.59876 | 0.59816 |
+| **`MiniBooNE`** (`359990`, 130K) | AUC ↑ | 0.98581 | 0.98591 | 0.98707 | 0.98713 | 0.98718 | **0.98723** | 0.98705 | 0.98576 | 0.98576 | 0.98491 |
+| | LL ↓ | 0.13581 | 0.13511 | 0.12961 | 0.12914 | 0.12902 | **0.12884** | 0.12959 | 0.14659 | 0.27349 | 0.14064 |
+| **`diamonds`** (`233211`, 54K) | RMSE ↓ | 490.06 | 488.18 | 479.85 | 479.06 | **466.90** | 468.01 | 623.42 | 487.55 | 484.52 | 480.19 |
+| | R² ↑ | 0.98450 | 0.98462 | 0.98513 | 0.98518 | **0.98593** | 0.98586 | 0.97491 | 0.98465 | 0.98484 | 0.98511 |
+| **`house_16H`** (`359952`, 23K) | RMSE ↓ | 28,682 | 28,447 | 28,268 | 28,049 | 27,366 | 27,229 | **27,164** | 28,882 | 29,046 | 29,006 |
+| | R² ↑ | 0.68221 | 0.68740 | 0.69132 | 0.69607 | 0.71070 | 0.71359 | **0.71496** | 0.67777 | 0.67410 | 0.67500 |
+| **`adult`** (`359983`, 49K) | AUC ↑ | 0.93176 | 0.93176 | 0.93177 | 0.93179 | **0.93286** | 0.93283 | 0.93274 | 0.93269 | 0.93223 | 0.93211 |
+| | LL ↓ | 0.27135 | 0.27114 | 0.27137 | 0.27108 | **0.26942** | 0.26944 | 0.26951 | 0.26943 | 0.27070 | 0.27074 |
+| **`bank-marketing`** (`359982`, 45K) | AUC ↑ | 0.93568 | 0.93725 | 0.93741 | 0.93794 | 0.94092 | **0.94098** | 0.94031 | 0.93930 | 0.93661 | 0.93921 |
+| | LL ↓ | 0.19445 | 0.19292 | 0.19252 | 0.19199 | 0.18807 | **0.18800** | 0.18852 | 0.19143 | 0.19354 | 0.19070 |
 
-### 4.2 Training & Test Inference Speed vs. AutoGluon `best_quality` (AMLB 2023Q2)
+### 4.2 Matched Fold-0 Training & Test Prediction Speed (Exact 10% Test Set)
 
-| Dataset | Falcata v2 Train *(1 GPU, to convergence)* | AG `best` 1h Train *(8 CPU budget, Ratio)* | AG `best` 4h Train *(8 CPU budget, Ratio)* | Falcata v2 Predict *(20% test)* | AG `best` 1h Predict *(10% test)* | AG `best` 4h Predict *(10% test)* |
+| Dataset *(10% test rows)* | Falcata Trees Train | Falcata Full Train | AG `best` 1h / 4h Train *(8 CPU budget)* | **Falcata Trees L1 Predict** *(1 C++ Booster)* | **Falcata Full Predict** *(T+TabM+L2)* | AG `best` 1h / 4h Predict *(8 CPU)* |
 |---|---:|---:|---:|---:|---:|---:|
-| **`house_16H`** | **2.26 min** (135s) | 58.5 min (**25.9×**) | 136.4 min (**60.4×**) | **0.17 s** (4,557 rows) | 23.13 s (**139×** wall / **279×** rows/s) | 55.75 s (**336×** wall) |
-| **`airlines`** | **5.71 min** (343s) | 61.8 min (**10.8×**) | 238.8 min (**41.8×**) | **1.77 s** (107,877 rows) | 32.07 s (**18×** wall / **36×** rows/s) | 34.26 s (**19×** wall) |
-| **`MiniBooNE`** | **3.91 min** (235s) | 50.9 min (**13.0×**) | 228.2 min (**58.3×**) | **0.58 s** (26,013 rows) | 25.84 s (**44×** wall / **88×** rows/s) | 99.40 s (**170×** wall) |
-| **`diamonds`** | **2.75 min** (165s) | 56.9 min (**20.7×**) | 225.3 min (**82.1×**) | **0.22 s** (10,788 rows) | 33.96 s (**152×** wall / **303×** rows/s) | 148.22 s (**662×** wall) |
-| **`adult`** | **1.80 min** (108s) | 53.9 min (**30.0×**) | 146.7 min (**81.5×**) | **0.30 s** (9,769 rows) | 5.55 s (**18×** wall / **36×** rows/s) | 14.12 s (**46×** wall) |
-| **`bank-marketing`** | **1.69 min** (101s) | 55.9 min (**33.2×**) | 114.0 min (**67.6×**) | **0.20 s** (9,043 rows) | 15.16 s (**76×** wall / **152×** rows/s) | 30.17 s (**152×** wall) |
+| **`airlines`** *(53,939)* | **4.80 min** | 6.10 min | 61.8m (**10.1×**) / 239.6m (**39.3×**) | **0.376 s** (**97×** vs AG 1h) | **0.604 s** (**60×**) | 36.50 s / 33.50 s |
+| **`MiniBooNE`** *(13,007)* | **3.84 min** | 4.16 min | 38.1m (**9.2×**) / 230.0m (**55.3×**) | **0.082 s** (**224×** vs AG 1h) | **0.183 s** (**101×**) | 18.50 s / 92.50 s |
+| **`diamonds`** *(5,394)* | **2.03 min** | 2.70 min | 57.7m (**21.3×**) / 222.8m (**82.4×**) | **0.071 s** (**464×** vs AG 1h) | **0.147 s** (**224×**) | 33.00 s / 143.80 s |
+| **`house_16H`** *(2,279)* | **2.11 min** | 2.50 min | 57.5m (**23.0×**) / 137.0m (**54.7×**) | **0.082 s** (**275×** vs AG 1h) | **0.240 s** (**94×**) | 22.60 s / 56.50 s |
+| **`adult`** *(4,885)* | **1.56 min** | 1.79 min | 56.5m (**31.6×**) / 146.0m (**81.7×**) | **0.094 s** (**59×** vs AG 1h) | **0.126 s** (**44×**) | 5.50 s / 14.60 s |
+| **`bank-marketing`** *(4,522)* | **1.52 min** | 1.74 min | 56.4m (**32.4×**) / 108.1m (**62.2×**) | **0.047 s** (**362×** vs AG 1h) | **0.146 s** (**118×**) | 17.10 s / 28.20 s |
 
-### 4.3 Where Falcata v2 Sits on the 2025–2026 SOTA Frontier
+### 4.3 Key Takeaways from the Matched 90:10 Fold-0 Comparison
 
-- **Where Falcata v2 matches or beats 1h–4h AMLB SOTA:** On **`house_16H`**, Falcata v2 beats both 1h and 4h AutoGluon `best_quality` on RMSE and R² while converging in **2.26 min** (vs 58.5–136.4 min CPU budgets) and serving test predictions in **0.17 s** (vs 23.1–55.8 s). On 539K-row **`airlines`**, Falcata v2 beats 1h AutoGluon `best_quality`, AutoGluon `high_quality`, LightAutoML, FLAML, and H2OAutoML while matching 4h AutoGluon `best_quality` logloss (`0.59712` vs `0.59715`) in **5.71 min**.
-- **Mid-pack / competitive vs. 1h AMLB:** On **`MiniBooNE`**, Falcata v2 beats 1h LightAutoML, FLAML, and H2OAutoML on both AUC and logloss in **3.91 min**, while trailing all three AutoGluon configurations (`-0.00084` AUC / `+3.3%` logloss vs 1h `best_quality`). On **`diamonds`**, Falcata v2 beats 1h AutoGluon `high_quality`, LightAutoML, and FLAML in **2.75 min**, while trailing H2OAutoML (`515.99`) and AutoGluon `best_quality` (`504.05`, +2.8% RMSE gap).
-- **Where a gap remains (categorical-heavy classification):** On **`adult`** and **`bank-marketing`** ROC-AUC, Falcata v2 trails all six 1h AMLB baselines — not just AutoGluon `best_quality` (`-0.0018` / `-0.0043` AUC), though on `bank-marketing` logloss (`0.19284`) it still outperforms 1h FLAML (`0.19451`) and 1h H2OAutoML (`0.19990`). These gaps are likely driven by (a) CatBoost ordered target statistics and categorical interactions, (b) 8-fold bagging + multi-layer (L2/L3) stacking with raw-feature `passthrough`, and (c) AMLB's larger 90% vs 80% training fold.
+- **Pure Trees (`Trees L1` / `Trees + L2`, zero PyTorch) are already competitive and serve in 47–376 ms:** On 539K-row **`airlines`**, pure `Trees L1` (`0.73312 / 0.59756`, 4.8 min, **376 ms** predict) beats 1h AutoGluon `best`, AutoGluon `high`, LightAutoML, FLAML, and H2O. Pure `Trees L1` also beats 1h LightAutoML, FLAML, and H2O on **`MiniBooNE`** (82 ms predict) and **`house_16H`** (82 ms predict), while pure `Trees + L2` beats 1h FLAML on **`bank-marketing`** (`0.93725 / 0.19292` vs `0.93661 / 0.19354`).
+- **Adding GPU `TabularTabM` + Layer-2 closes the gap on neural-friendly & large tabular tasks:**
+  - **`airlines`:** `0.73393 / 0.59697` in 6.1 min — **beats even 4h AutoGluon `best`** (`0.73371 / 0.59718`, 239.6 min) on both AUC and logloss.
+  - **`MiniBooNE`:** jumps from `0.98581 / 0.13581` (Trees L1) to `0.98713 / 0.12914` — **beats 1h AutoGluon `high`** (`0.98705 / 0.12959`) and **effectively ties 1h AutoGluon `best`** (`0.98718 / 0.12902`, Δ `0.00005` AUC).
+  - **`diamonds`:** jumps from `490.06` (Trees L1) to `479.06` — **beats 1h AutoGluon `high`, LightAutoML, FLAML, and H2O**, trailing only AutoGluon `best` (`466.90`).
+  - **`house_16H`:** improves `-633` RMSE over pure trees (`28,682 → 28,049`), beating LightAutoML/FLAML/H2O by `830–1,000` RMSE, while AutoGluon `best`/`high` (`27,366 / 27,164`) lead on exact fold 0.
+- **Where a gap remains:** On **`adult`** (`0.93179` vs `0.93211–0.93286` AUC) and **`bank-marketing`** (`0.93794` vs `0.93921–0.94098` AUC; beating 1h FLAML `0.93661`), moving to the exact 90:10 split roughly halved the `adult` AUC gap (from `-0.0018` to `-0.00107` vs AutoGluon `best`), with remaining differences likely attributable to CatBoost ordered target statistics and multi-layer `passthrough` stacking.
 - **2025–2026 TabArena landscape:** Recent living benchmarks such as **TabArena** (Erickson et al., 2025, `arXiv:2506.16791`) show that tabular foundation models (`TabPFN-v2`, `TabICL`) and `AutoGluon 1.4–1.5 extreme` ensembles (combining GBDTs + `TabM` [Gorishniy et al., ICLR 2025, `arXiv:2410.24210`] + `RealMLP` + `TabPFN`) lead Elo rankings on small-to-medium IID datasets (≤10K–50K rows). On larger datasets (`50K–540K+` rows) and latency-sensitive serving, GPU GBDT + `TabM` stacking (as implemented in PRs `#870`–`#874`) offers a strong accuracy-vs-latency trade-off, and `ExternalModelSpec` leaves the door open to plugging in `TabPFN` or `RealMLP` as additional candidates when desired.
 
 ---
