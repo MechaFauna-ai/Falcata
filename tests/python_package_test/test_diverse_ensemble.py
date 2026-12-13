@@ -1240,3 +1240,96 @@ def test_ensemble_2d_oof_early_stopping_matches_independent_booster_predict(devi
             if is_rf and num_it > 0:
                 ref_raw = ref_raw / float(num_it)
             np.testing.assert_allclose(ens.oof_predictions_[g, mask], ref_raw, rtol=1e-7, atol=1e-7)
+
+
+@pytest.mark.parametrize("device_type", ["cpu", pytest.param("cuda", marks=cuda_only)])
+def test_rf_breiman_leaves_calibration_and_parity(device_type):
+    """Breiman log-odds RF leaves escape +-2 Newton saturation, beat Newton logloss, and match standalone vs Ensemble."""
+    rng = np.random.default_rng(2026)
+    n = 3000
+    X = rng.standard_normal((n, 10)).astype(np.float32)
+    # Cleanly separable signal where pure leaves should predict probability >> 0.88 (logit >> 2.0).
+    signal = 2.5 * X[:, 0] - 2.0 * X[:, 1] + 1.5 * X[:, 2] * X[:, 3]
+    y = (signal + 0.25 * rng.standard_normal(n) > 0.0).astype(np.float32)
+    X_tr, y_tr, X_te, y_te = X[:2400], y[:2400], X[2400:], y[2400:]
+
+    common = {
+        "objective": "binary",
+        "boosting": "rf",
+        "device_type": device_type,
+        "num_leaves": 127,
+        "max_depth": -1,
+        "bagging_fraction": 0.8,
+        "bagging_freq": 1,
+        "feature_fraction": 0.8,
+        "min_data_in_leaf": 5,
+        "bagging_seed": 7,
+        "feature_fraction_seed": 7,
+        "verbose": -1,
+    }
+    p_newton = {**common, "rf_breiman_leaves": False}
+    p_breiman = {**common, "rf_breiman_leaves": True, "rf_leaf_smoothing": 1.0}
+
+    bst_newton = flc.train(p_newton, flc.Dataset(X_tr, label=y_tr, params=p_newton).construct(), num_boost_round=30)
+    bst_breiman = flc.train(p_breiman, flc.Dataset(X_tr, label=y_tr, params=p_breiman).construct(), num_boost_round=30)
+
+    raw_newton = bst_newton.predict(X_te, raw_score=True)
+    raw_breiman = bst_breiman.predict(X_te, raw_score=True)
+    # Standard Newton RF saturates near +-2.0 on balanced data; Breiman log-odds reach much sharper calibrated margins.
+    assert float(np.max(np.abs(raw_breiman))) > float(np.max(np.abs(raw_newton))) + 0.5
+
+    p_n = np.clip(bst_newton.predict(X_te), 1e-12, 1.0 - 1e-12)
+    p_b = np.clip(bst_breiman.predict(X_te), 1e-12, 1.0 - 1e-12)
+    ll_newton = float(-np.mean(y_te * np.log(p_n) + (1.0 - y_te) * np.log(1.0 - p_n)))
+    ll_breiman = float(-np.mean(y_te * np.log(p_b) + (1.0 - y_te) * np.log(1.0 - p_b)))
+    assert ll_breiman < ll_newton - 0.05
+
+    # Verify Ensemble with rf_breiman_leaves=True matches its own Booster predictions on held-out folds.
+    fids = (np.arange(len(y_tr)) % 3).astype(np.uint8)
+    ens = flc.Ensemble(params=p_breiman, members=flc.Bags(3, base_seed=11), num_boost_round=25).fit(
+        X_tr, y_tr, fold_ids=fids, return_oof=True, oof_raw_score=True
+    )
+    assert ens.oof_predictions_ is not None
+    for f in range(3):
+        mask = fids == f
+        ref_raw = ens.boosters_[f].predict(X_tr[mask], raw_score=True) / float(ens.boosters_[f].num_trees())
+        np.testing.assert_allclose(ens.oof_predictions_[mask], ref_raw, rtol=1e-7, atol=1e-7)
+
+
+@cuda_only
+def test_cuda_deep_unconstrained_breiman_rf_and_ert():
+    """Deep unconstrained GPU RF/ERT (num_leaves=1024, max_depth=-1) with Breiman leaves trains cleanly."""
+    rng = np.random.default_rng(777)
+    n = 8000
+    X = rng.standard_normal((n, 14)).astype(np.float32)
+    y = (1.5 * X[:, 0] - 1.2 * X[:, 1] + 1.0 * X[:, 2] * X[:, 3] > 0.0).astype(np.float32)
+    fids = (np.arange(n) % 3).astype(np.uint8)
+    params = {
+        "objective": "binary",
+        "boosting": "rf",
+        "extra_trees": True,
+        "device_type": "cuda",
+        "num_leaves": 1024,
+        "max_depth": -1,
+        "bagging_fraction": 0.85,
+        "bagging_freq": 1,
+        "feature_fraction": 0.8,
+        "feature_fraction_bynode": 0.6,
+        "min_data_in_leaf": 3,
+        "rf_breiman_leaves": True,
+        "rf_leaf_smoothing": 2.0,
+        "verbose": -1,
+    }
+    ens = flc.Ensemble(params=params, members=flc.Bags(3, base_seed=5), num_boost_round=20).fit(
+        X, y, fold_ids=fids, return_oof=True, oof_raw_score=False
+    )
+    assert ens.oof_predictions_ is not None
+    # Verify trees actually grow deep (> 255 leaves).
+    assert ens.boosters_[0].dump_model()["tree_info"][0]["num_leaves"] > 255
+    ll = float(
+        -np.mean(
+            y * np.log(np.clip(ens.oof_predictions_, 1e-12, 1.0 - 1e-12))
+            + (1.0 - y) * np.log(np.clip(1.0 - ens.oof_predictions_, 1e-12, 1.0 - 1e-12))
+        )
+    )
+    assert ll < 0.35

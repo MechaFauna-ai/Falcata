@@ -226,6 +226,19 @@ class SerialTreeLearner: public TreeLearner {
   void RenewTreeOutput(Tree* tree, const ObjectiveFunction* obj, std::function<double(const label_t*, int)> residual_getter,
                        data_size_t total_num_data, const data_size_t* bag_indices, data_size_t bag_cnt, const double* train_score) const override;
 
+  void RenewTreeOutputBreimanBinary(Tree* tree,
+                                    const label_t* labels,
+                                    const label_t* weights,
+                                    const uint8_t* row_mult,
+                                    double prior,
+                                    double alpha,
+                                    double sigmoid,
+                                    double label_w_neg,
+                                    double label_w_pos,
+                                    data_size_t total_num_data,
+                                    const data_size_t* bag_indices,
+                                    data_size_t bag_cnt) const override;
+
   /*! \brief Get output of parent node, used for path smoothing */
   double GetParentOutput(const Tree* tree, const LeafSplits* leaf_splits) const;
 

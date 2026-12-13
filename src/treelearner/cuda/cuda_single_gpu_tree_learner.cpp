@@ -9803,6 +9803,85 @@ void CUDASingleGPUTreeLearner::RenewTreeOutput(Tree* tree, const ObjectiveFuncti
   }
 }
 
+void CUDASingleGPUTreeLearner::RenewTreeOutputBreimanBinary(Tree* tree,
+                                                            const label_t* labels,
+                                                            const label_t* weights,
+                                                            const uint8_t* row_mult,
+                                                            const double prior,
+                                                            const double alpha,
+                                                            const double sigmoid,
+                                                            const double label_w_neg,
+                                                            const double label_w_pos,
+                                                            const data_size_t total_num_data,
+                                                            const data_size_t* bag_indices,
+                                                            const data_size_t bag_cnt) const {
+  if (tree == nullptr || labels == nullptr || tree->num_leaves() <= 0) {
+    return;
+  }
+  CHECK(tree->is_cuda_tree());
+  CUDATree* cuda_tree = reinterpret_cast<CUDATree*>(tree);
+  const int n_leaves = cuda_tree->num_leaves();
+  const double safe_prior = std::min(1.0 - 1e-6, std::max(1e-6, prior));
+  const double safe_alpha = std::max(0.0, alpha);
+  const double inv_sig = (std::fabs(sigmoid) > kEpsilon) ? (1.0 / sigmoid) : 1.0;
+
+  cuda_data_partition_->EnsureLevelPartitioned();
+  std::vector<data_size_t> h_starts(static_cast<size_t>(n_leaves), 0);
+  std::vector<data_size_t> h_counts(static_cast<size_t>(n_leaves), 0);
+  CopyFromCUDADeviceToHost<data_size_t>(h_starts.data(), cuda_data_partition_->cuda_leaf_data_start(),
+                                        static_cast<size_t>(n_leaves), __FILE__, __LINE__);
+  CopyFromCUDADeviceToHost<data_size_t>(h_counts.data(), cuda_data_partition_->cuda_leaf_num_data(),
+                                        static_cast<size_t>(n_leaves), __FILE__, __LINE__);
+  data_size_t part_cnt = 0;
+  for (int l = 0; l < n_leaves; ++l) {
+    part_cnt = std::max(part_cnt, h_starts[static_cast<size_t>(l)] + h_counts[static_cast<size_t>(l)]);
+  }
+  std::vector<data_size_t> h_indices(static_cast<size_t>(std::max<data_size_t>(0, part_cnt)));
+  if (part_cnt > 0) {
+    CopyFromCUDADeviceToHost<data_size_t>(h_indices.data(), cuda_data_partition_->cuda_data_indices(),
+                                          h_indices.size(), __FILE__, __LINE__);
+  }
+
+  const data_size_t* bag_mapper = nullptr;
+  if (total_num_data != num_data_ && bag_indices != nullptr) {
+    CHECK_EQ(bag_cnt, num_data_);
+    bag_mapper = bag_indices;
+  }
+
+  for (int l = 0; l < n_leaves; ++l) {
+    const data_size_t start = h_starts[static_cast<size_t>(l)];
+    const data_size_t cnt = h_counts[static_cast<size_t>(l)];
+    double sum_wy = 0.0;
+    double sum_w = 0.0;
+    for (data_size_t j = 0; j < cnt; ++j) {
+      const data_size_t raw_idx = h_indices[static_cast<size_t>(start + j)];
+      const data_size_t r = (bag_mapper != nullptr) ? bag_mapper[raw_idx] : raw_idx;
+      const uint8_t rm = (row_mult != nullptr) ? row_mult[r] : 1u;
+      if (rm == 0u) {
+        continue;
+      }
+      const bool is_pos = (labels[r] > 0);
+      double w = (weights != nullptr) ? static_cast<double>(weights[r]) : 1.0;
+      if (rm > 1u) {
+        w *= static_cast<double>(rm);
+      }
+      w *= is_pos ? label_w_pos : label_w_neg;
+      if (w <= 0.0) {
+        continue;
+      }
+      sum_w += w;
+      if (is_pos) {
+        sum_wy += w;
+      }
+    }
+    const double denom = sum_w + safe_alpha;
+    const double p_hat = (denom > 0.0) ? ((sum_wy + safe_alpha * safe_prior) / denom) : safe_prior;
+    const double p_clamped = std::min(1.0 - 1e-6, std::max(1e-6, p_hat));
+    cuda_tree->SetLeafOutput(l, std::log(p_clamped / (1.0 - p_clamped)) * inv_sig);
+  }
+  cuda_tree->SyncLeafOutputFromHostToCUDA();
+}
+
 Tree* CUDASingleGPUTreeLearner::FitByExistingTree(const Tree* old_tree, const score_t* gradients, const score_t* hessians) const {
   std::unique_ptr<CUDATree> cuda_tree(new CUDATree(old_tree));
   const int num_leaves = cuda_tree->num_leaves();

@@ -255,12 +255,18 @@ class RF : public GBDT {
           renew_score = cuda_init_score_.RawData() + offset;
         }
         #endif  // USE_CUDA
-        if (grown) {
-          tree_learner_->RenewTreeOutput(new_tree.get(), objective_function_, residual_getter,
-            num_data_, bag_data_indices.data(), bag_data_cnt, renew_score);
-        }
-        if (std::fabs(init_scores_[cur_tree_id]) > kEpsilon) {
-          new_tree->AddBias(init_scores_[cur_tree_id]);
+        const bool use_breiman = IsBreimanBinaryRF();
+        if (use_breiman && grown) {
+          ApplyBreimanBinaryRFLeaves(tree_learner_.get(), new_tree.get(), cur_tree_id,
+                                     bag_data_indices.data(), bag_data_cnt);
+        } else {
+          if (grown) {
+            tree_learner_->RenewTreeOutput(new_tree.get(), objective_function_, residual_getter,
+              num_data_, bag_data_indices.data(), bag_data_cnt, renew_score);
+          }
+          if (std::fabs(init_scores_[cur_tree_id]) > kEpsilon) {
+            new_tree->AddBias(init_scores_[cur_tree_id]);
+          }
         }
         // update score
         // as GBDT: a non-finite leaf (e.g. every in-bag weight 0, so 0/0) stops training with
@@ -600,12 +606,17 @@ class RF : public GBDT {
           renew_score = cuda_init_score_.RawData() + offset;
         }
         // the slot's partition still holds this tree's leaves: no slot grows a second tree before its group is used up
-        if (round.bag_cnt > 0 && train_data_->num_features() > 0) {
-          learner->RenewTreeOutput(new_tree.get(), objective_function_, residual_getter,
-            num_data_, nullptr, round.bag_cnt, renew_score);
-        }
-        if (std::fabs(init_scores_[cur_tree_id]) > kEpsilon) {
-          new_tree->AddBias(init_scores_[cur_tree_id]);
+        const bool use_breiman = IsBreimanBinaryRF();
+        if (use_breiman && round.bag_cnt > 0 && train_data_->num_features() > 0) {
+          ApplyBreimanBinaryRFLeaves(learner, new_tree.get(), cur_tree_id, nullptr, round.bag_cnt);
+        } else {
+          if (round.bag_cnt > 0 && train_data_->num_features() > 0) {
+            learner->RenewTreeOutput(new_tree.get(), objective_function_, residual_getter,
+              num_data_, nullptr, round.bag_cnt, renew_score);
+          }
+          if (std::fabs(init_scores_[cur_tree_id]) > kEpsilon) {
+            new_tree->AddBias(init_scores_[cur_tree_id]);
+          }
         }
         CheckTreeOutputsAreFinite(new_tree.get(), iter_, cur_tree_id);
         const int num_averaged = iter_ + num_init_iteration_;
@@ -864,6 +875,59 @@ class RF : public GBDT {
 
   std::vector<score_t> tmp_grad_;
   std::vector<score_t> tmp_hess_;
+  bool IsBreimanBinaryRF() const {
+    return config_->rf_breiman_leaves && num_tree_per_iteration_ == 1 &&
+           (config_->objective == std::string("binary") || config_->objective == std::string("binary_logloss")) &&
+           config_->focal_gamma <= 0.0 && config_->focal_alpha < 0.0;
+  }
+
+  void ApplyBreimanBinaryRFLeaves(TreeLearner* learner, Tree* tree, int cur_tree_id,
+                                  const data_size_t* bag_indices, data_size_t bag_cnt) const {
+    if (tree == nullptr || tree->num_leaves() <= 0) {
+      return;
+    }
+    const label_t* labels = train_data_->metadata().label();
+    const label_t* weights = train_data_->metadata().weights();
+    const uint8_t* row_mult = (data_sample_strategy_ != nullptr) ? data_sample_strategy_->effective_host_row_mult() : nullptr;
+    double label_w_neg = 1.0;
+    double label_w_pos = 1.0;
+    if (config_->is_unbalance && labels != nullptr) {
+      data_size_t cnt_pos = 0;
+      data_size_t cnt_neg = 0;
+      for (data_size_t i = 0; i < num_data_; ++i) {
+        if (row_mult != nullptr && row_mult[i] == 0u) continue;
+        if (labels[i] > 0) {
+          ++cnt_pos;
+        } else {
+          ++cnt_neg;
+        }
+      }
+      if (cnt_pos > 0 && cnt_neg > 0) {
+        if (cnt_pos > cnt_neg) {
+          label_w_neg = static_cast<double>(cnt_pos) / static_cast<double>(cnt_neg);
+        } else {
+          label_w_pos = static_cast<double>(cnt_neg) / static_cast<double>(cnt_pos);
+        }
+      }
+    }
+    label_w_pos *= static_cast<double>(config_->scale_pos_weight);
+    const double sig = static_cast<double>(config_->sigmoid);
+    const double z0 = sig * init_scores_[cur_tree_id];
+    const double prior = 1.0 / (1.0 + std::exp(-z0));
+    if (tree->num_leaves() <= 1) {
+      tree->SetLeafOutput(0, init_scores_[cur_tree_id]);
+      #ifdef USE_CUDA
+      if (tree->is_cuda_tree()) {
+        static_cast<CUDATree*>(tree)->SyncLeafOutputFromHostToCUDA();
+      }
+      #endif  // USE_CUDA
+      return;
+    }
+    learner->RenewTreeOutputBreimanBinary(
+        tree, labels, weights, row_mult, prior, config_->rf_leaf_smoothing,
+        sig, label_w_neg, label_w_pos, num_data_, bag_indices, bag_cnt);
+  }
+
   std::vector<double> init_scores_;
   /*! \brief Trees not yet added to the train score, oldest first (rf_lazy_train_score) */
   mutable std::vector<DeferredTrainTree> deferred_train_trees_;

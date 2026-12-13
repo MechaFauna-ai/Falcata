@@ -499,6 +499,14 @@ void CUDATree::AddBiasOnStream(double val, cudaStream_t stream) {
   LaunchAddBiasKernel(val, stream);
 }
 
+void CUDATree::SyncLeafValuesToHostOnStream(cudaStream_t stream) {
+  InvalidateShapCache();
+  if (num_leaves_ > 0 && cuda_leaf_value_.Size() >= static_cast<size_t>(num_leaves_)) {
+    CopyFromCUDADeviceToHostAsync<double>(leaf_value_.data(), cuda_leaf_value_.RawDataReadOnly(),
+                                          static_cast<size_t>(num_leaves_), stream, __FILE__, __LINE__);
+  }
+}
+
 bool CUDATree::LaunchSlabReadback(void* readback_staging_device, size_t readback_staging_bytes) const {
   const size_t slab_bytes = PooledDeviceBufferSize(max_leaves_);
   if (!pooled_ || readback_staging_device == nullptr || readback_staging_bytes < slab_bytes) {

@@ -526,6 +526,14 @@ struct Config {
   // desc = random seed for honest tree structure/estimation row separation
   int honest_seed = 23;
 
+  // desc = if ``true`` with ``boosting = rf`` and ``objective = binary``, replaces 1-step Newton RF leaf values with prior-smoothed Breiman empirical log-odds ``log(p_hat / (1 - p_hat)) / sigmoid``
+  // desc = removes the ``+-2`` logit saturation of standard Newton binary RF leaves and improves probability calibration
+  bool rf_breiman_leaves = false;
+
+  // check = >=0.0
+  // desc = prior-centered Beta smoothing pseudo-count used when ``rf_breiman_leaves = true`` (shrinks small leaves smoothly toward the training positive rate)
+  double rf_leaf_smoothing = 1.0;
+
   // alias = rate_drop
   // check = >=0.0
   // check = <=1.0
