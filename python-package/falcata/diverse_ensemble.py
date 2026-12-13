@@ -112,17 +112,43 @@ def _eval_oof_loss(pred: np.ndarray, y: np.ndarray, *, task: str, space: str) ->
 
 
 def _rank_normalize_cols(mat: np.ndarray) -> np.ndarray:
+    """Tie-aware average-rank normalization to [0, 1] per column (batch ranking; not calibrated probabilities)."""
     n, m = mat.shape
     if n <= 1:
         return np.full_like(mat, 0.5, dtype=np.float64)
     out = np.empty_like(mat, dtype=np.float64)
     denom = float(n - 1)
     for j in range(m):
-        order = np.argsort(mat[:, j], kind="mergesort")
+        col = mat[:, j]
+        order = np.argsort(col, kind="mergesort")
+        sorted_vals = col[order]
+        change = np.empty(n + 1, dtype=bool)
+        change[0] = True
+        change[-1] = True
+        change[1:-1] = sorted_vals[1:] != sorted_vals[:-1]
+        bounds = np.flatnonzero(change)
+        starts = bounds[:-1]
+        ends = bounds[1:]
+        avg_ranks = 0.5 * (starts + ends - 1) / denom
+        sorted_ranks = np.repeat(avg_ranks, ends - starts)
         ranks = np.empty(n, dtype=np.float64)
-        ranks[order] = np.arange(n, dtype=np.float64) / denom
+        ranks[order] = sorted_ranks
         out[:, j] = ranks
     return out
+
+
+def _neg_roc_auc(scores: np.ndarray, y: np.ndarray) -> float:
+    """Tie-aware 1 - ROC-AUC for ranking diagnostics."""
+    yb = (np.asarray(y, dtype=np.float64) > 0.0).astype(np.float64)
+    n_pos = float(np.sum(yb))
+    n_neg = float(len(yb) - n_pos)
+    if n_pos <= 0.0 or n_neg <= 0.0:
+        return 0.5
+    ranks = _rank_normalize_cols(np.asarray(scores, dtype=np.float64).reshape(-1, 1)).ravel()
+    n = float(len(yb))
+    mw_ranks = ranks * (n - 1.0) + 1.0
+    auc = (float(np.sum(mw_ranks[yb > 0.5])) - 0.5 * n_pos * (n_pos + 1.0)) / (n_pos * n_neg)
+    return float(1.0 - auc)
 
 
 def default_diverse_specs(
@@ -577,7 +603,8 @@ def select_ensemble_weights(
     - ``"best"``: keep single best candidate by OOF metric
     - ``"mean"``: uniform mean across all M candidates (margin space)
     - ``"prob_mean"``: uniform mean in probability space (binary only)
-    - ``"rank_mean"``: uniform mean of normalized ranks (binary only)
+    - ``"rank_mean"``: uniform mean of tie-aware batch-normalized ranks (binary ranking diagnostic;
+      batch-dependent, not calibrated probabilities and not suitable for single-row inference)
     - ``"top_k"``: uniform margin mean of top-K candidates by OOF metric
     - ``"caruana"``: Caruana et al. (2004) greedy forward selection (MSE / binary logloss)
     - ``"caruana_auc"``: Caruana greedy optimizing ROC-AUC (binary only)
@@ -747,7 +774,7 @@ def select_ensemble_weights(
         oof_metric = _binary_logloss_prob(oof_comb, y_arr)
     elif pred_space == "rank":
         oof_comb = _rank_normalize_cols(X_raw) @ weights
-        oof_metric = _binary_logloss_prob(oof_comb, y_arr)
+        oof_metric = _neg_roc_auc(oof_comb, y_arr)
     else:
         oof_comb = X_raw @ weights + intercept
         oof_metric = _eval_oof_loss(oof_comb, y_arr, task=task, space="raw")
@@ -948,19 +975,24 @@ class DiverseEnsemble:
                 )
             return boosters_grp, oof_grp, stats_grp
 
-        # batch_mode == "all_at_once": pack all families x nfold into ONE batched GPU Ensemble call.
-        # Split into ES-enabled GBDTs and non-ES (RF/DART) waves so early stopping applies only to GBDTs.
-        es_pos = []
+        # batch_mode == "all_at_once": pack compatible families x nfold into batched GPU Ensemble calls.
+        # Group by exact effective early_stopping_rounds (with RF/DART always in patience=0) so per-spec
+        # patience matches by_family mode identically.
+        waves_by_es: Dict[int, List[int]] = {}
         for pos, si in enumerate(group_indices):
-            sp_es = self.specs_[si].early_stopping_rounds
-            eff_es = sp_es if sp_es is not None else self.early_stopping_rounds
-            if eff_es > 0 and str(self.specs_[si].params.get("boosting", "gbdt")).lower() not in ("rf", "dart"):
-                es_pos.append(pos)
-        no_es_pos = [pos for pos in range(n_grp) if pos not in es_pos]
+            sp = self.specs_[si]
+            boosting_kind = str(sp.params.get("boosting", "gbdt")).lower()
+            if boosting_kind in ("rf", "dart"):
+                eff_es = 0
+            else:
+                sp_es = sp.early_stopping_rounds
+                eff_es = int(sp_es if sp_es is not None else self.early_stopping_rounds)
+                eff_es = max(0, eff_es)
+            waves_by_es.setdefault(eff_es, []).append(pos)
         boosters_grp = [[] for _ in range(n_grp)]
         stats_grp = [{} for _ in range(n_grp)]
 
-        for sub_positions, use_es in [(es_pos, True), (no_es_pos, False)]:
+        for wave_es, sub_positions in waves_by_es.items():
             if not sub_positions:
                 continue
             member_dicts: List[Dict[str, Any]] = []
@@ -990,7 +1022,7 @@ class DiverseEnsemble:
                 ds,
                 fold_ids=fold_ids,
                 member_fold_ids=member_fids,
-                early_stopping_rounds=self.early_stopping_rounds if use_es else 0,
+                early_stopping_rounds=wave_es,
                 early_stopping_mode="per_fold",
                 return_oof=False,
             )
@@ -1060,6 +1092,8 @@ class DiverseEnsemble:
 
         # Build deterministic stratified (binary) or KFold (regression) fold_ids natively in C++.
         if fold_ids is None:
+            if self.nfold > 255:
+                raise ValueError(f"nfold must be <= 255 for uint8 fold_ids, got {self.nfold}")
             mode = 1 if self.task == "binary" else 0
             fids = _build_fold_ids_native(
                 n_rows,
@@ -1070,7 +1104,14 @@ class DiverseEnsemble:
                 labels=y_arr.astype(np.float64) if self.task == "binary" else None,
             ).astype(np.uint8)
         else:
-            fids = np.asarray(fold_ids, dtype=np.uint8).ravel()
+            fids_i64 = np.asarray(fold_ids).ravel()
+            if fids_i64.shape[0] != n_rows:
+                raise ValueError(f"fold_ids length ({fids_i64.shape[0]}) != n_rows ({n_rows})")
+            if not np.issubdtype(fids_i64.dtype, np.integer):
+                raise ValueError(f"fold_ids must have an integer dtype, got {fids_i64.dtype}")
+            if fids_i64.size > 0 and (int(fids_i64.min()) < 0 or int(fids_i64.max()) > 255):
+                raise ValueError("fold_ids values must lie in [0, 255]")
+            fids = fids_i64.astype(np.uint8)
         self.fold_ids_ = fids
         self.y_train_ = y_arr.astype(np.float64)
 
@@ -1290,11 +1331,8 @@ class DiverseEnsemble:
                 ob_margin = np.asarray(self.oblique_booster_.predict(X_ob, raw_score=True, **kwargs), dtype=np.float64)
                 margin = ob_margin if margin is None else (margin + ob_margin)
             if margin is None:
-                n = len(X)
-                margin = np.full(n, res.intercept, dtype=np.float64)
-            if self.task == "binary" and not raw_score:
-                return _stable_sigmoid(margin)
-            return margin
+                margin = np.full(len(X), res.intercept, dtype=np.float64)
+            return _stable_sigmoid(margin) if (self.task == "binary" and not raw_score) else margin
 
         # Probability or rank space
         cols: List[np.ndarray] = []
@@ -1313,14 +1351,17 @@ class DiverseEnsemble:
                     )
                 )
                 ws.append(w)
-        mat = np.column_stack(cols)
-        w_vec = np.asarray(ws, dtype=np.float64)
-        if res.prediction_space == "rank":
-            return _rank_normalize_cols(mat) @ w_vec
-        probs = np.clip(mat @ w_vec + res.intercept, 1e-15, 1.0 - 1e-15)
-        if raw_score:
-            return np.log(probs / (1.0 - probs))
-        return probs
+        if not cols:
+            if res.prediction_space == "rank":
+                return np.full(len(X), 0.5, dtype=np.float64)
+            probs = np.full(len(X), float(np.clip(res.intercept, 1e-15, 1.0 - 1e-15)), dtype=np.float64)
+        elif res.prediction_space == "rank":
+            return _rank_normalize_cols(np.column_stack(cols)) @ np.asarray(ws, dtype=np.float64)
+        else:
+            probs = np.clip(
+                np.column_stack(cols) @ np.asarray(ws, dtype=np.float64) + res.intercept, 1e-15, 1.0 - 1e-15
+            )
+        return np.log(probs / (1.0 - probs)) if raw_score else probs
 
     def selected_summary(self) -> List[Dict[str, Any]]:
         """Return per-family OOF metrics, weights, tree counts, and training timings sorted by weight."""

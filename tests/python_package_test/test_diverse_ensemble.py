@@ -7,6 +7,7 @@ import numpy as np
 import pytest
 
 import falcata as flc
+from falcata.diverse_ensemble import _rank_normalize_cols
 
 cuda_only = pytest.mark.skipif(
     os.getenv("TASK", "") != "cuda",
@@ -161,6 +162,14 @@ def test_cuda_ensemble_heterogeneous_gbdt_dart_rf_ert_in_one_call():
         num_boost_round=15,
     ).fit(X, y)
     assert len(ens.boosters_) == 5
+    # Verify RF/ERT members inside a mixed GBDT-base ensemble have average_output_=True (not unaveraged sum).
+    for rf_idx in (3, 4):
+        rf_bst = ens.boosters_[rf_idx]
+        rf_pred = rf_bst.predict(X[:64])
+        rf_raw_avg = rf_bst.predict(X[:64], raw_score=True) / rf_bst.num_trees()
+        np.testing.assert_allclose(rf_pred, rf_raw_avg, rtol=1e-10, atol=1e-10)
+        assert float(np.max(np.abs(rf_pred))) < 20.0
+
     w = [0.25, 0.25, 0.0, 0.2, 0.3]
     merged = ens.to_booster(weights=w, intercept=0.5)
     # Member 2 (DART, 15 trees) had weight 0 -> pruned!
@@ -280,3 +289,138 @@ def test_cuda_ensemble_categorical_high_leaves_bynode_async():
     oof_p = np.clip(ens.oof_predictions_, 1e-12, 1.0 - 1e-12)
     logloss = float(-np.mean(y * np.log(oof_p) + (1.0 - y) * np.log(1.0 - oof_p)))
     assert logloss < 0.60
+
+
+def test_rank_mean_tie_handling_and_intercept_only_prob_ensemble():
+    """rank_mean assigns equal average ranks to ties, and intercept-only prob ensembles predict cleanly."""
+    # Tied values must receive identical normalized ranks regardless of row order.
+    mat = np.array([[1.0, 5.0], [2.0, 5.0], [2.0, 5.0], [3.0, 5.0]], dtype=np.float64)
+    ranked = _rank_normalize_cols(mat)
+    np.testing.assert_allclose(ranked[:, 0], [0.0, 0.5, 0.5, 1.0], atol=1e-12)
+    np.testing.assert_allclose(ranked[:, 1], [0.5, 0.5, 0.5, 0.5], atol=1e-12)
+    # Reversing rows produces exact reversed scores (permutation invariance).
+    np.testing.assert_allclose(_rank_normalize_cols(mat[::-1])[::-1], ranked, atol=1e-12)
+
+    # Anti-correlated OOF logits -> binary nn_ridge produces all-zero weights + intercept 0.5.
+    oof = np.array([[1.1], [-1.1], [1.1], [-1.1]], dtype=np.float64)
+    y = np.array([0.0, 1.0, 0.0, 1.0], dtype=np.float64)
+    sel = flc.select_ensemble_weights(oof, y, task="binary", method="nn_ridge", alphas=[0.0])
+    assert sel.n_selected == 0
+    assert np.isclose(sel.intercept, 0.5, atol=1e-5)
+
+    # Intercept-only probability prediction must not crash on empty booster lists.
+    ens = flc.DiverseEnsemble(task="binary", nfold=2, num_boost_round=5, include_oblique=False)
+    ens.selection_ = sel
+    ens.raw_prob_boosters_ = []
+    ens.oblique_prob_boosters_ = []
+    X_dummy = np.zeros((5, 3), dtype=np.float32)
+    probs = ens.predict(X_dummy)
+    np.testing.assert_allclose(probs, np.full(5, 0.5), atol=1e-5)
+    raw = ens.predict(X_dummy, raw_score=True)
+    np.testing.assert_allclose(raw, np.zeros(5), atol=1e-4)
+
+
+def test_ensemble_member_fold_ids_without_fold_ids_raises():
+    """Passing member_fold_ids without fold_ids must raise ValueError instead of being ignored."""
+    X, y = _make_synthetic(n=100, f=6, task="regression", seed=5)
+    with pytest.raises(ValueError, match="member_fold_ids requires fold_ids"):
+        flc.Ensemble(
+            params={"objective": "regression", "device_type": "cpu", "verbose": -1},
+            members=flc.Bags(2),
+            num_boost_round=5,
+        ).fit(X, y, member_fold_ids=[0, 1])
+
+
+@cuda_only
+def test_diverse_ensemble_oblique_dataframe_and_all_at_once_per_spec_patience():
+    """Oblique + mixed categorical DataFrame path and per-spec early_stopping_rounds in all_at_once mode."""
+    pd = pytest.importorskip("pandas")
+    rng = np.random.default_rng(404)
+    n = 900
+    df = pd.DataFrame(
+        {
+            "num0": rng.standard_normal(n).astype(np.float32),
+            "num1": rng.standard_normal(n).astype(np.float32),
+            "num2": rng.standard_normal(n).astype(np.float32),
+            "num3": rng.standard_normal(n).astype(np.float32),
+            "cat0": pd.Categorical(rng.choice(["a", "b", "c", "d"], size=n)),
+        }
+    )
+    diag = 1.4 * (df["num0"] + df["num1"]) - 1.1 * (df["num2"] - df["num3"]) + (df["cat0"] == "a").astype(np.float32)
+    y = (diag + 0.4 * rng.standard_normal(n) > 0.0).astype(np.float32)
+    df_tr, df_te = df.iloc[:700].reset_index(drop=True), df.iloc[700:].reset_index(drop=True)
+    y_tr = y[:700]
+
+    specs = [
+        flc.ModelSpec(
+            name="raw_gbdt_es5",
+            params={"boosting": "gbdt", "num_leaves": 15, "learning_rate": 0.1},
+            early_stopping_rounds=5,
+        ),
+        flc.ModelSpec(
+            name="raw_gbdt_no_es",
+            params={"boosting": "gbdt", "num_leaves": 15, "learning_rate": 0.1},
+            early_stopping_rounds=0,
+        ),
+        flc.ModelSpec(
+            name="oblique_gbdt",
+            params={"boosting": "gbdt", "num_leaves": 15, "learning_rate": 0.1},
+            oblique=True,
+            early_stopping_rounds=10,
+        ),
+    ]
+    # Set ensemble-wide early_stopping_rounds=0 so only per-spec overrides trigger early stopping!
+    ens_all = flc.DiverseEnsemble(
+        task="binary",
+        specs=specs,
+        nfold=3,
+        num_boost_round=40,
+        early_stopping_rounds=0,
+        selector="nn_logistic",
+        include_oblique=True,
+        oblique_projections=12,
+        batch_mode="all_at_once",
+        device_type="cuda",
+        seed=42,
+    ).fit(df_tr, y_tr)
+
+    ens_fam = flc.DiverseEnsemble(
+        task="binary",
+        specs=specs,
+        nfold=3,
+        num_boost_round=40,
+        early_stopping_rounds=0,
+        selector="nn_logistic",
+        include_oblique=True,
+        oblique_projections=12,
+        batch_mode="by_family",
+        device_type="cuda",
+        seed=42,
+    ).fit(df_tr, y_tr)
+
+    # Per-spec patience must produce identical OOF and test predictions across all_at_once and by_family!
+    assert ens_all.oblique_pool_ is not None
+    np.testing.assert_allclose(ens_all.oof_raw_, ens_fam.oof_raw_, rtol=1e-6, atol=1e-6)
+    p_all = ens_all.predict(df_te)
+    p_fam = ens_fam.predict(df_te)
+    np.testing.assert_allclose(p_all, p_fam, rtol=1e-6, atol=1e-6)
+    assert np.all((p_all > 0.0) & (p_all < 1.0))
+
+    # Also exercise oblique-only selection (intercept routed to oblique_booster_ when raw_booster_ is None).
+    ens_ob_only = flc.DiverseEnsemble(
+        task="binary",
+        specs=[specs[2]],
+        nfold=3,
+        num_boost_round=20,
+        early_stopping_rounds=5,
+        selector="nn_logistic",
+        include_oblique=True,
+        oblique_projections=12,
+        device_type="cuda",
+        seed=42,
+    ).fit(df_tr, y_tr)
+    assert ens_ob_only.raw_booster_ is None
+    assert ens_ob_only.oblique_booster_ is not None
+    p_ob = ens_ob_only.predict(df_te)
+    assert p_ob.shape == (len(df_te),)
+    assert np.all(np.isfinite(p_ob))

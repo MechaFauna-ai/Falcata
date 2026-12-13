@@ -8247,10 +8247,6 @@ void CUDASingleGPUTreeLearner::EnableMulticlassStream() {
     CUDASUCCESS_OR_FATAL(cudaEventCreateWithFlags(&multiclass_done_event_, cudaEventDisableTiming));
   }
   InvalidatePrefillMeta();
-  // Multi-stream ensemble / multiclass slots overwrite their shared device gradient buffers on
-  // every tree (different members and/or dynamic bagging masks), so pointer-keyed RF count-hist
-  // caching is unsafe even if StartTrainAsync temporarily falls back to synchronous Train().
-  count_hist_cache_.reset();
   cuda_smaller_leaf_splits_->SetStream(multiclass_exec_stream_);
   cuda_larger_leaf_splits_->SetStream(multiclass_exec_stream_);
   cuda_histogram_constructor_->SetExecStream(multiclass_exec_stream_);
@@ -8547,7 +8543,13 @@ void CUDASingleGPUTreeLearner::StartTrainAsync(const score_t* gradients, const s
     DisableMulticlassStream();
     struct RestoreMulticlassStreamGuard {
       CUDASingleGPUTreeLearner* self;
-      ~RestoreMulticlassStreamGuard() { self->EnableMulticlassStream(); }
+      ~RestoreMulticlassStreamGuard() noexcept {
+        try {
+          self->EnableMulticlassStream();
+        } catch (...) {
+          // Never throw during stack unwinding.
+        }
+      }
     } restore_guard{this};
     Tree* t = Train(gradients, hessians, is_first_tree);
     SynchronizeCUDAStream(nullptr, __FILE__, __LINE__);
@@ -9734,7 +9736,7 @@ const CUDACountHistCodes* CUDASingleGPUTreeLearner::CountHistCodesForTree() {
   // cuda_plan key forest_count_hist (docs/design/forest-count-histograms.md): a random forest's constant gradient
   // array of a qualifying objective, on the deterministic construct's path, whose values pass the exactness check
   if (!FalcataPlan::Get().forest_count_hist || count_hist_cache_ == nullptr ||
-      config_->boosting != std::string("rf") || multiclass_stream_active_) {
+      config_->boosting != std::string("rf")) {
     return nullptr;
   }
   const std::string& objective = config_->objective;

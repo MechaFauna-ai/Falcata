@@ -453,7 +453,9 @@ def merge_boosters(
 
     In margin_mean mode (``strided_members=False``), members with ``weight == 0.0`` are pruned
     (zero trees cloned), RF/``average_output`` members fold ``1 / n_trees`` automatically into
-    their leaf weights, and ``intercept`` is folded into tree 0's leaves.
+    their leaf weights, and ``intercept`` is folded into tree 0's leaf values (note: slicing with
+    ``start_iteration > 0`` excludes tree 0 and therefore drops the folded intercept, and per-tree
+    SHAP/contrib output attributes the intercept to tree 0).
 
     When ``num_iterations`` is omitted and ``use_best_iteration=True`` (the default), any member with
     ``best_iteration > 0`` is truncated to its ``best_iteration`` trees so merged predictions match
@@ -901,6 +903,8 @@ class Ensemble:
 
         fold_arr: Optional[np.ndarray] = None
         resolved_member_fids: Optional[List[int]] = None
+        if fold_ids is None and member_fold_ids is not None:
+            raise ValueError("member_fold_ids requires fold_ids to be provided")
         if fold_ids is not None:
             fold_arr = _as_uint8_mult(fold_ids, name="fold_ids")
             if fold_arr.shape[0] != num_data:

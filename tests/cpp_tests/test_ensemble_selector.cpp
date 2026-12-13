@@ -8,6 +8,7 @@
 
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <vector>
 
 TEST(EnsembleSelector, NonNegativeRidgeRecoversSparseWeightsAndIntercept) {
@@ -113,4 +114,43 @@ TEST(EnsembleSelector, CaruanaGreedySelectsBestSubset) {
   EXPECT_NEAR(w[2], 0.0, 1e-9);
   EXPECT_NEAR(w[3], 0.0, 1e-9);
   EXPECT_LT(best_loss, 1e-6);
+
+  // Caruana with logloss, ROC-AUC, sample_weight, and init_top_k.
+  std::vector<double> y_bin(static_cast<size_t>(kRows));
+  std::vector<double> sw(static_cast<size_t>(kRows), 1.0);
+  for (int64_t i = 0; i < kRows; ++i) {
+    y_bin[static_cast<size_t>(i)] = (y[static_cast<size_t>(i)] > 0.0) ? 1.0 : 0.0;
+    sw[static_cast<size_t>(i)] = (i % 2 == 0) ? 2.0 : 0.5;
+  }
+  double w_ll[kModels] = {};
+  double loss_ll = 1e9;
+  ASSERT_EQ(FLC_FitCaruanaGreedy(X.data(), y_bin.data(), sw.data(), kRows, kModels, 1, 20, 2, 2, w_ll, &loss_ll), 0);
+  EXPECT_GT(w_ll[0] + w_ll[1], 0.8);
+  EXPECT_NEAR(w_ll[3], 0.0, 1e-9);
+
+  double w_auc[kModels] = {};
+  double loss_auc = 1e9;
+  ASSERT_EQ(FLC_FitCaruanaGreedy(X.data(), y_bin.data(), sw.data(), kRows, kModels, 2, 20, 1, 2, w_auc, &loss_auc), 0);
+  EXPECT_GT(w_auc[0] + w_auc[1], 0.8);
+  EXPECT_LT(loss_auc, 0.05);
+}
+
+TEST(EnsembleSelector, SimplexRidgeConvergesOnAntiCorrelatedColumnsAndRejectsNonFinite) {
+  // Anti-correlated columns where uniform power-iteration seed [1,1]/sqrt(2) is orthogonal
+  // to the dominant eigenvector [1,-1]/sqrt(2). Exact optimum is w = [0.75, 0.25], b = 0.
+  const double X[4] = {-1.0, 1.0, 1.0, -1.0};
+  const double y[2] = {-0.5, 0.5};
+  double w[2] = {};
+  double b = 0.0;
+  ASSERT_EQ(FLC_FitNonNegativeRidge(X, y, nullptr, 2, 2, 0.0, 1, 1, 2000, 1e-12, 1, w, &b), 0);
+  EXPECT_NEAR(w[0], 0.75, 1e-5);
+  EXPECT_NEAR(w[1], 0.25, 1e-5);
+  EXPECT_NEAR(b, 0.0, 1e-5);
+
+  // Non-finite X must be rejected by all three selectors instead of propagating NaNs.
+  const double X_nan[4] = {1.0, std::numeric_limits<double>::quiet_NaN(), 0.5, -0.5};
+  double loss = 0.0;
+  EXPECT_NE(FLC_FitNonNegativeRidge(X_nan, y, nullptr, 2, 2, 0.0, 1, 0, 100, 1e-8, 1, w, &b), 0);
+  EXPECT_NE(FLC_FitNonNegativeLogistic(X_nan, y, nullptr, 2, 2, 0.01, 1, 0, 100, 1e-8, 1, w, &b), 0);
+  EXPECT_NE(FLC_FitCaruanaGreedy(X_nan, y, nullptr, 2, 2, 0, 10, 0, 1, w, &loss), 0);
 }

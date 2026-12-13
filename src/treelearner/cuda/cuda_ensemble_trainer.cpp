@@ -566,6 +566,7 @@ int CUDAEnsembleTrainer::EnsureSlots(const int wanted) {
     slot0->Init(train_data_, is_constant_hessian_);
     slot0->PresizeLevelBuffers();
     slot0->EnableMulticlassStream();
+    slot0->DisableCountHistCache();
 
     slots_.push_back(slot0);
     owned_slots_.push_back(std::move(created));
@@ -621,6 +622,7 @@ int CUDAEnsembleTrainer::EnsureSlots(const int wanted) {
       slot->Init(train_data_, is_constant_hessian_);
       slot->PresizeLevelBuffers();
       slot->EnableMulticlassStream();
+      slot->DisableCountHistCache();
 
       CUDAVector<score_t> grads;
       grads.Resize(static_cast<size_t>(num_data_));

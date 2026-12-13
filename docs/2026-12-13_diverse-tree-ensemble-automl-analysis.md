@@ -1,12 +1,12 @@
 # Diverse-Tree GPU Ensembling & Sparse Non-Negative Selection for Tabular AutoML
 
 > **Dated benchmark & engineering report, 13 December 2026**
-> **Reproducible benchmark script:** [`benchmarks/diverse_ensemble_automl.py`](../benchmarks/diverse_ensemble_automl.py)
+> **Reproducible benchmark script:** `benchmarks/diverse_ensemble_automl.py`
 > **Raw benchmark records (all 10 datasets + batch-mode comparison + 107k-tree showcase):** [`docs/2026-12-13_diverse-tree-ensemble-automl-results.json`](2026-12-13_diverse-tree-ensemble-automl-results.json)
 
 ## Executive Summary
 
-Falcata recently ported several high-value tree variants from TensorFlow Decision Forests (TFDF) — including GPU `extra_trees`, `path_smoothing`, `post_prune_gamma`, `cat_random_search`, GPU `dart`, and CUDA-accelerated `ObliquePool` sparse oblique projections — alongside its single-GPU batched `CUDAEnsembleTrainer`. This work integrates **Random Forests (`rf`)**, **Extremely Randomized Forests (`rf + extra_trees`)**, **GPU DART**, **Extra-Trees GBDT**, **Categorical Random Search**, **Path-Smoothed / Post-Pruned GBDT**, and **Oblique Trees** into one unified ensembling + native C++ selection pipeline (`DiverseEnsemble`), where a sparse selector (Non-Negative Ridge, Non-Negative Logistic, or Caruana Greedy) picks the winning subset on leak-free OOF predictions and compiles only the surviving non-zero-weight trees directly into a pruned native `Booster`.
+Falcata recently ported several high-value tree variants from TensorFlow Decision Forests (TFDF) — including GPU `extra_trees`, `path_smoothing`, `post_prune_gamma`, `cat_random_search`, GPU `dart`, and CUDA-accelerated `ObliquePool` sparse oblique projections — alongside its single-GPU batched `CUDAEnsembleTrainer`. This work integrates **Random Forests (`rf`)**, **Extremely Randomized Forests (`rf + extra_trees`)**, **GPU DART**, **Extra-Trees GBDT**, **Categorical Random Search**, **Path-Smoothed / Post-Pruned GBDT**, and **Oblique Trees** into one unified ensembling + native C++ selection pipeline (`DiverseEnsemble`), where a sparse selector (Non-Negative Ridge, Non-Negative Logistic, or Caruana Greedy) picks the winning subset on out-of-fold (OOF) predictions and compiles only the surviving non-zero-weight trees directly into a pruned native `Booster`.
 
 Across **10 real OpenML AutoML tabular benchmarks** (6 binary classification + 4 regression, spanning `20k` to `539k` rows and `0` to `9` categorical columns) on a single **NVIDIA RTX 5090**:
 
@@ -36,7 +36,7 @@ All performance-critical computation lives in C++/CUDA behind the C ABI, with Py
    - `FLC_FitCaruanaGreedy`: Caruana et al. (2004) greedy forward selection with replacement supporting MSE, Binary Logloss, and tie-aware negative ROC-AUC.
 4. **High-Level `DiverseEnsemble` API** (`python-package/falcata/diverse_ensemble.py`, `python-package/falcata/ensemble.py`):
    - `default_diverse_specs(task, has_categoricals, include_oblique, preset)` with `fast` (7–8 families), `standard` (11–14 families), and `automl` (23–25 families).
-   - Leak-free stratified/K-fold native `FLC_BuildFoldIds` CV + inner-CV L2 `alpha` grid selection.
+   - Stratified/K-fold native `FLC_BuildFoldIds` CV + inner-CV L2 `alpha` grid selection.
    - `select(method=...)` switches selectors instantaneously on cached OOF predictions without retraining and recompiles the pruned `Booster`s.
    - Supports both `batch_mode="by_family"` (lower VRAM, native per-family OOF & early stopping) and `batch_mode="all_at_once"` (packs all compatible families into single `CUDAEnsembleTrainer` calls).
 
@@ -45,8 +45,8 @@ All performance-critical computation lives in C++/CUDA behind the C ABI, with Py
 ## 2. Experimental Setup
 
 - **Hardware:** NVIDIA GeForce RTX 5090 (`32 GiB`, `sm_120`, driver `595.99.02`), Intel Core Ultra 9 285K (24 threads).
-- **Software:** Falcata `origin/master` @ `c920a321e` + this branch, CUDA 12.0.140, `-DUSE_WERROR=ON`.
-- **Protocol:** Strict 80/20 train/test split (`seed=42`, stratified for binary). Baseline is a single default GPU GBDT (`num_leaves=31, lr=0.05`, 15% internal early-stopping split). `DiverseEnsemble` uses `preset="automl"`, `nfold=5`, `num_boost_round=500`, `early_stopping_rounds=50`, `include_oblique=True` (`oblique_projections=64`), `batch_mode="by_family"`, with all selector hyperparameters (`alpha`) tuned strictly via leak-free inner 5-fold CV on OOF predictions.
+- **Software:** Falcata `origin/master` @ `c920a321e` + this branch, CUDA 13.5.37 (`/usr/local/cuda/bin/nvcc`), `-DUSE_WERROR=ON`.
+- **Protocol:** Strict 80/20 train/test split (`seed=42`, stratified for binary). Baseline is a single default GPU GBDT (`num_leaves=31, lr=0.05`, 15% internal early-stopping split). `DiverseEnsemble` uses `preset="automl"`, `nfold=5`, `num_boost_round=500`, `early_stopping_rounds=50`, `include_oblique=True` (`oblique_projections=64`), `batch_mode="by_family"`, with selector L2 `alpha` tuned via inner 5-fold CV on OOF predictions. *(Note on early stopping: `early_stopping_mode="per_fold"` picks each fold's `best_iteration` on that fold's held-out rows — standard LightGBM CV practice — which can give early-stopped GBDTs a slight optimistic OOF bias relative to fixed-round RF/ERT/DART; all reported test metrics are evaluated strictly on the untouched 20% holdout split.)*
 - **Datasets (10 OpenML benchmarks):**
   - **Binary (6):** `adult` (48.8k × 14, 8 cats), `electricity` (45.3k × 8, 1 cat), `bank-marketing` (45.2k × 16, 9 cats), `higgs` (98.1k × 28, 0 cats), `MiniBooNE` (130.1k × 50, 0 cats), `airlines` (539.4k × 7, 4 cats).
   - **Regression (4):** `california` (20.6k × 8, 0 cats), `diamonds` (53.9k × 9, 3 cats), `house_16H` (22.8k × 16, 0 cats), `superconduct` (21.3k × 79, 0 cats).
@@ -154,7 +154,7 @@ No single tree family dominated across datasets — confirming why training a di
 2. **Stale `forest_count_hist` Cache Across Overwritten Ensemble Slot Gradient Buffers** (`src/treelearner/cuda/cuda_single_gpu_tree_learner.cpp`):
    - *Symptom:* Binary RF/ERT with `bagging_fraction < 1.0` + `fold_ids` inside `CUDAEnsembleTrainer` produced corrupted leaf values down to `-2,140` (`higgs` `rf_deep` logloss `0.76055` vs `0.58016`; `electricity` `0.56073` vs `0.43603`; `MiniBooNE` `0.34461` vs `0.23349`).
    - *Root Cause:* `CUDACountHistCache::Get()` keys solely on `(gradients_, hessians_)` device pointer addresses (valid for standalone RF where gradients are immutable). Inside `CUDAEnsembleTrainer`, `slot_grads_[w]` is reused and overwritten in-place on every tree with member-specific `d_eff_row_mult`, AND `StartTrainAsync`'s sync fallback temporarily cleared `multiclass_stream_active_`.
-   - *Fix:* Permanently `count_hist_cache_.reset()` inside `EnableMulticlassStream()` (and guard `CountHistCodesForTree()` with `|| multiclass_stream_active_`), plus added a dedicated regression test (`test_cuda_ensemble_rf_bagging_fold_ids_no_stale_grad_cache`).
+   - *Fix:* Added `CUDASingleGPUTreeLearner::DisableCountHistCache()` and called it on `CUDAEnsembleTrainer` slots inside `EnsureSlots()` (leaving `CUDAMulticlassTrainer` RF's `forest_count_hist` optimization intact), plus added a dedicated regression test (`test_cuda_ensemble_rf_bagging_fold_ids_no_stale_grad_cache`).
 
 ### 6.2 Selector Solver Bottleneck: SPG → 2nd-Order Projected Newton (14×–47× Speedup)
 Our initial `FLC_FitNonNegativeLogistic` used first-order Barzilai-Borwein SPG. Because OOF logits from 25 correlated tree families have condition numbers $\kappa > 10^4$, SPG needed hundreds of full $N \times M$ passes per CV fold (`5 folds × 7 alphas = 36 fits`), taking **15–48 seconds**. Replacing it with **2nd-order Projected Newton** (exact $D \times D$ IRLS Hessian accumulated in OpenMP + cyclic CD / Schur-complement FISTA subproblem, converging in 6–15 outer passes) delivered massive speedups with exact 8-digit parity against SciPy SLSQP:
@@ -199,4 +199,4 @@ Ranked by expected impact on AutoML throughput, accuracy, and deployment simplic
 3. **P1 — Per-Member Column Masks in `CUDAEnsembleTrainer`:** Allow raw members to mask out `Z_oblique` columns on a single shared `[X, Z_oblique]` `Dataset` so axis-aligned and oblique families train in ONE GPU pass and compile into ONE unified native `Booster` (single-pass inference, zero duplicate feature binning).
 4. **P1 — Multi-Family 2-D OOF Output & Dynamic Wave Scheduling in `FLC_EnsembleTrainCUDA`:** Return an `(n_families, n_rows)` OOF matrix directly from a single heterogeneous `CUDAEnsembleTrainer` call (removing the post-hoc fold predict pass in `all_at_once`) and allow fast shallow/RF slots to advance without waiting on 255-leaf GBDT stragglers.
 5. **P2 — Breiman Probability-Averaged Leaves & Deeper Unconstrained GPU RF/ERT:** Add a `rf_leaf_mode=breiman_prob` option (leaf probability / log-odds calibration + `num_leaves=2048–4096`) so RF/ERT closes the bias gap on binary/tabular benchmarks and contributes positive weight on noisy/small datasets.
-6. **P2 — Multiclass `DiverseEnsemble` Support:** Extend `CUDAEnsembleTrainer` and `FLC_FitNonNegativeLogistic` (multinomial cross-entropy / Dirichlet simplex weights per class) to native $K$-class tabular AutoML benchmarks.
+6. **P2 — Multiclass `DiverseEnsemble` Support & Nested Inner-Validation Early Stopping:** Extend `CUDAEnsembleTrainer` and `FLC_FitNonNegativeLogistic` (multinomial cross-entropy / Dirichlet simplex weights per class) to native $K$-class tabular AutoML benchmarks, and add an optional nested inner-validation early-stopping split per fold so OOF predictions used by the meta-selector have zero `best_iteration` selection bias.

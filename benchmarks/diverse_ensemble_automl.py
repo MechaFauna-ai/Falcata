@@ -206,8 +206,6 @@ def benchmark_dataset(
     # Evaluate each individual 5-fold CV family on test set for apples-to-apples family comparison
     family_test_results: List[Dict[str, Any]] = []
     for idx, st in enumerate(ens.family_stats_):
-        w_one = np.zeros(len(ens.specs_), dtype=np.float64)
-        w_one[idx] = 1.0
         # Build single-family merged booster directly
         sp = ens.specs_[idx]
         fbsts = ens.family_boosters_[idx]
@@ -277,9 +275,13 @@ def benchmark_dataset(
             "selected_families": selected_families,
         }
         primary = "logloss" if task == "binary" else "rmse"
-        extra = f" auc={m_te['roc_auc']:.5f}" if task == "binary" else f" r2={m_te['r2']:.5f}"
+        if meth == "rank_mean":
+            metric_str = f"auc={m_te['roc_auc']:.5f} (rank-only)"
+        else:
+            extra = f" auc={m_te['roc_auc']:.5f}" if task == "binary" else f" r2={m_te['r2']:.5f}"
+            metric_str = f"{primary}={m_te[primary]:.5f}{extra}"
         print(
-            f"    {meth:20s}: {primary}={m_te[primary]:.5f}{extra} | "
+            f"    {meth:20s}: {metric_str} | "
             f"fam={sel.n_selected:2d}/{len(ens.specs_):2d} | trees={ens.selected_trees_:6,d} "
             f"(-{pruned_pct:4.1f}%) | sel={sel.fit_time_s * 1000:5.1f}ms | pred={pred_ms:5.1f}ms",
             flush=True,

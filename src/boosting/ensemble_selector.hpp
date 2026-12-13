@@ -9,6 +9,7 @@
 #include <Falcata/utils/openmp_wrapper.h>
 
 #include <algorithm>
+#include <cinttypes>
 #include <cmath>
 #include <cstdint>
 #include <limits>
@@ -196,6 +197,12 @@ inline void FitNonNegativeRidge(const double* X,
     if (!std::isfinite(y[i])) {
       Log::Fatal("FLC_FitNonNegativeRidge: y[%" PRId64 "] must be finite", i);
     }
+    const double* row = X + static_cast<size_t>(i) * M;
+    for (size_t j = 0; j < M; ++j) {
+      if (!std::isfinite(row[j])) {
+        Log::Fatal("FLC_FitNonNegativeRidge: X[%" PRId64 ", %zu] must be finite", i, j);
+      }
+    }
     sum_w += wi;
   }
   if (!(sum_w > 0.0)) {
@@ -322,30 +329,22 @@ inline void FitNonNegativeRidge(const double* X,
       }
     }
   } else {
-    // 3b. FISTA on simplex {w >= 0, sum(w) = 1} with power-iteration Lipschitz constant L = lambda_max(G).
-    std::vector<double> v(M, 1.0 / std::sqrt(static_cast<double>(M)));
-    std::vector<double> Gv(M, 0.0);
-    double L = 1e-12;
-    for (int p = 0; p < 30; ++p) {
-      double norm2 = 0.0;
-      for (size_t j = 0; j < M; ++j) {
-        double acc = 0.0;
-        const double* Gj = G.data() + j * M;
-        for (size_t k = 0; k < M; ++k) {
-          acc += Gj[k] * v[k];
-        }
-        Gv[j] = acc;
-        norm2 += acc * acc;
+    // 3b. FISTA on simplex {w >= 0, sum(w) = 1} with a guaranteed upper bound on lambda_max(G):
+    // both the Frobenius norm and Gershgorin max absolute row sum upper-bound lambda_max(G) for any
+    // symmetric PSD matrix, avoiding power-iteration seed orthogonality issues.
+    double frob2 = 0.0;
+    double max_row_sum = 0.0;
+    for (size_t j = 0; j < M; ++j) {
+      double row_sum = 0.0;
+      const double* Gj = G.data() + j * M;
+      for (size_t k = 0; k < M; ++k) {
+        const double v_jk = Gj[k];
+        frob2 += v_jk * v_jk;
+        row_sum += std::fabs(v_jk);
       }
-      const double norm = std::sqrt(norm2);
-      if (!(norm > 1e-15)) {
-        break;
-      }
-      L = norm;
-      for (size_t j = 0; j < M; ++j) {
-        v[j] = Gv[j] / norm;
-      }
+      max_row_sum = std::max(max_row_sum, row_sum);
     }
+    const double L = std::min(std::sqrt(frob2), max_row_sum);
     const double step = 1.0 / std::max(L, 1e-12);
     std::vector<double> y_acc = w;
     std::vector<double> w_next(M);
@@ -422,7 +421,8 @@ inline void FitNonNegativeRidge(const double* X,
  *        min_{w >= 0, b} (1/W) sum_i w_i [softplus(z_i) - y_i z_i] + (alpha/2) ||w||_2^2
  *        where z_i = X_i . w + b, with optional simplex constraint (sum(w) == 1, w >= 0).
  *
- * Uses Spectral Projected Gradient (Barzilai-Borwein + Armijo backtracking) with OpenMP.
+ * Uses 2nd-order Projected Newton (OpenMP exact IRLS Hessian + cyclic coordinate descent or
+ * Schur-complement adaptive-restart FISTA subproblem + Armijo backtracking).
  */
 inline void FitNonNegativeLogistic(const double* X,
                                    const double* y,
@@ -465,6 +465,15 @@ inline void FitNonNegativeLogistic(const double* X,
     if (!std::isfinite(wi) || wi < 0.0) {
       Log::Fatal("FLC_FitNonNegativeLogistic: sample_weight[%" PRId64 "] must be finite and >= 0", i);
     }
+    if (!std::isfinite(y[i])) {
+      Log::Fatal("FLC_FitNonNegativeLogistic: y[%" PRId64 "] must be finite", i);
+    }
+    const double* row = X + static_cast<size_t>(i) * M;
+    for (size_t j = 0; j < M; ++j) {
+      if (!std::isfinite(row[j])) {
+        Log::Fatal("FLC_FitNonNegativeLogistic: X[%" PRId64 ", %zu] must be finite", i, j);
+      }
+    }
     sum_w += wi;
   }
   if (!(sum_w > 0.0)) {
@@ -481,6 +490,7 @@ inline void FitNonNegativeLogistic(const double* X,
   std::vector<std::vector<double>> t_H(static_cast<size_t>(nthreads), std::vector<double>(D * D, 0.0));
 
   const auto eval_loss_only = [&](const std::vector<double>& cur_w, double cur_b) -> double {
+    std::fill(t_loss.begin(), t_loss.end(), 0.0);
     #pragma omp parallel num_threads(nthreads)
     {
       const int tid = omp_get_thread_num();
@@ -523,6 +533,11 @@ inline void FitNonNegativeLogistic(const double* X,
   std::vector<double> w_cand(M);
 
   for (int it = 0; it < newton_iters; ++it) {
+    std::fill(t_loss.begin(), t_loss.end(), 0.0);
+    for (int t = 0; t < nthreads; ++t) {
+      std::fill(t_g[static_cast<size_t>(t)].begin(), t_g[static_cast<size_t>(t)].end(), 0.0);
+      std::fill(t_H[static_cast<size_t>(t)].begin(), t_H[static_cast<size_t>(t)].end(), 0.0);
+    }
     #pragma omp parallel num_threads(nthreads)
     {
       const int tid = omp_get_thread_num();
@@ -652,29 +667,19 @@ inline void FitNonNegativeLogistic(const double* X,
           H_eff[j * M + k] = H[j * D + k] - (fit_intercept ? (H[j * D + M] * inv_hbb * H[k * D + M]) : 0.0);
         }
       }
-      // Power-iteration top eigenvalue of H_eff.
-      std::vector<double> pv(M, 1.0 / std::sqrt(static_cast<double>(M)));
-      std::vector<double> Hpv(M, 0.0);
-      double L = 1e-8;
-      for (int p_it = 0; p_it < 20; ++p_it) {
-        double n2 = 0.0;
-        for (size_t j = 0; j < M; ++j) {
-          double acc = 0.0;
-          for (size_t k = 0; k < M; ++k) {
-            acc += H_eff[j * M + k] * pv[k];
-          }
-          Hpv[j] = acc;
-          n2 += acc * acc;
+      // Guaranteed Lipschitz upper bound on lambda_max(H_eff): min(Frobenius, Gershgorin row sum).
+      double frob2 = 0.0;
+      double max_row_sum = 0.0;
+      for (size_t j = 0; j < M; ++j) {
+        double row_sum = 0.0;
+        for (size_t k = 0; k < M; ++k) {
+          const double v_jk = H_eff[j * M + k];
+          frob2 += v_jk * v_jk;
+          row_sum += std::fabs(v_jk);
         }
-        const double nrm = std::sqrt(n2);
-        if (!(nrm > 1e-15)) {
-          break;
-        }
-        L = nrm;
-        for (size_t j = 0; j < M; ++j) {
-          pv[j] = Hpv[j] / nrm;
-        }
+        max_row_sum = std::max(max_row_sum, row_sum);
       }
+      const double L = std::min(std::sqrt(frob2), max_row_sum);
       const double step_f = 1.0 / std::max(L, 1e-8);
       w_target = w;
       std::vector<double> y_acc = w;
@@ -827,6 +832,27 @@ inline void FitCaruanaGreedy(const double* X,
   const int nthreads = detail::EffectiveSelectorThreads(num_threads);
   const size_t M = static_cast<size_t>(n_models);
   const size_t N = static_cast<size_t>(n_rows);
+
+  double sum_w = 0.0;
+  for (int64_t i = 0; i < n_rows; ++i) {
+    const double wi = (sample_weight != nullptr) ? sample_weight[i] : 1.0;
+    if (!std::isfinite(wi) || wi < 0.0) {
+      Log::Fatal("FLC_FitCaruanaGreedy: sample_weight[%" PRId64 "] must be finite and >= 0", i);
+    }
+    if (!std::isfinite(y[i])) {
+      Log::Fatal("FLC_FitCaruanaGreedy: y[%" PRId64 "] must be finite", i);
+    }
+    const double* row = X + static_cast<size_t>(i) * M;
+    for (size_t j = 0; j < M; ++j) {
+      if (!std::isfinite(row[j])) {
+        Log::Fatal("FLC_FitCaruanaGreedy: X[%" PRId64 ", %zu] must be finite", i, j);
+      }
+    }
+    sum_w += wi;
+  }
+  if (!(sum_w > 0.0)) {
+    Log::Fatal("FLC_FitCaruanaGreedy: sum of sample weights must be > 0");
+  }
 
   // Transpose X into column-major [M x N] once for contiguous vectorizable column scoring.
   std::vector<double> X_col(M * N);
