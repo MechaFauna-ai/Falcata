@@ -869,3 +869,26 @@ def test_sparse_oblique_rejects_infinite_values(device, inf_val):
     }
     with pytest.raises(flc.basic.FalcataError, match="infinite feature values"):
         flc.train(params, flc.Dataset(X, label=y), num_boost_round=1)
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=_skip_if_no_cuda)])
+def test_sparse_oblique_large_negative_values_threshold_no_overflow(device):
+    X = np.array([[-1.3e308], [-1.2e308], [-1.1e308], [-1.0e308]], dtype=np.float64)
+    y = np.array([0.0, 0.0, 1.0, 1.0], dtype=np.float32)
+    params = {
+        "objective": "regression",
+        "device_type": device,
+        "split_axis": "sparse_oblique",
+        "sparse_oblique_normalization": "none",
+        "sparse_oblique_weights": "binary",
+        "min_data_in_leaf": 1,
+        "min_data_in_bin": 1,
+        "min_gain_to_split": 0.0,
+        "lambda_l2": 0.0,
+        "learning_rate": 1.0,
+        "num_leaves": 2,
+        "verbose": -1,
+    }
+    bst = flc.train(params, flc.Dataset(X, label=y), num_boost_round=1)
+    preds = bst.predict(X)
+    np.testing.assert_allclose(preds, y, rtol=1e-6, atol=1e-6)

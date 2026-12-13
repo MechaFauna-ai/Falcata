@@ -2589,8 +2589,8 @@ void SerialTreeLearner::TrainSparseOblique(Tree* tree) {
             right_min = bin_min[b];
           }
         }
-        double thr = 0.5 * (left_max + right_min);
-        if (!(thr < right_min)) {
+        double thr = 0.5 * left_max + 0.5 * right_min;
+        if (!std::isfinite(thr) || !(thr >= left_max && thr < right_min)) {
           thr = left_max;
         }
         best_gains[static_cast<size_t>(p)] = bg;

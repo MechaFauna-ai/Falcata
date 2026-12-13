@@ -292,8 +292,8 @@ __global__ void ObFindBestProjKernel(
       }
       const double left_max = ObOrderedU64ToDouble(left_max_u);
       const double right_min = ObOrderedU64ToDouble(right_min_u);
-      double thr = 0.5 * (left_max + right_min);
-      if (!(thr < right_min)) {
+      double thr = 0.5 * left_max + 0.5 * right_min;
+      if (!isfinite(thr) || !(thr >= left_max && thr < right_min)) {
         thr = left_max;
       }
       out_best[p_idx] = ObliqueProjBest{best_gain, thr, best_lg, best_lh, best_lc, 1};
