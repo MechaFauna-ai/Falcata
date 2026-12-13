@@ -1549,7 +1549,10 @@ class DiverseEnsemble:
             unified = getattr(self, "unified_booster_", None)
             if unified is None:
                 return self._predict_legacy_raw(X, raw_score=raw_score, sig_scale=sig_scale, **kwargs)
-            if getattr(self, "selected_uses_oblique_", False):
+            need_ob_input = getattr(self, "selected_uses_oblique_", False) or (
+                self.oblique_pool_ is not None and bool(kwargs.get("validate_features", False))
+            )
+            if need_ob_input:
                 X_in = self._transform_oblique(X)
                 pred_kwargs = kwargs
             else:
@@ -1565,15 +1568,19 @@ class DiverseEnsemble:
         cols: List[np.ndarray] = []
         ws: List[float] = []
         unified_space = getattr(self, "_unified_feature_space_", False)
-        X_ob: Any = self._transform_oblique(X) if self.oblique_prob_boosters_ else None
+        need_ob_for_raw = (
+            unified_space
+            and self.oblique_pool_ is not None
+            and (bool(self.oblique_prob_boosters_) or bool(kwargs.get("validate_features", False)))
+        )
+        X_ob: Any = self._transform_oblique(X) if (self.oblique_prob_boosters_ or need_ob_for_raw) else None
         raw_pred_kwargs = dict(kwargs)
-        if unified_space and self.oblique_pool_ is not None and X_ob is None:
+        if unified_space and self.oblique_pool_ is not None and not need_ob_for_raw:
             self._validate_raw_input_width(X)
             raw_pred_kwargs.setdefault("predict_disable_shape_check", True)
         for bst, w in self.raw_prob_boosters_:
-            use_ob = unified_space and X_ob is not None
-            X_use = X_ob if use_ob else X
-            kw_use = kwargs if use_ob else raw_pred_kwargs
+            X_use = X_ob if need_ob_for_raw else X
+            kw_use = kwargs if need_ob_for_raw else raw_pred_kwargs
             cols.append(
                 np.asarray(bst.predict(X_use, raw_score=(res.prediction_space == "rank"), **kw_use), dtype=np.float64)
             )

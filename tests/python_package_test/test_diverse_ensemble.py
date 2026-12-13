@@ -928,14 +928,16 @@ def test_diverse_ensemble_unified_dataset_and_single_booster_with_oblique(batch_
     p_raw_only = ens.predict(X_val)
     p_bst_raw = ens.to_booster().predict(ens.transform_features(X_val))
     np.testing.assert_allclose(p_raw_only, p_bst_raw, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(ens.predict(X_val, validate_features=True), p_raw_only, rtol=1e-12, atol=1e-12)
     with pytest.raises(ValueError, match="number of features in data"):
         ens.predict(X_val.iloc[:, 1:])
 
-    # Also test probability-space raw-only path + width validation (nn_ridge uses prob space on binary).
+    # Also test probability-space raw-only path + width validation + validate_features=True (nn_ridge uses prob space on binary).
     ens.select(method="nn_ridge")
     assert ens.selected_uses_oblique_ is False
     p_prob = ens.predict(X_val)
     assert p_prob.shape == (len(X_val),)
+    np.testing.assert_allclose(ens.predict(X_val, validate_features=True), p_prob, rtol=1e-12, atol=1e-12)
     with pytest.raises(ValueError, match="number of features in data"):
         ens.predict(X_val.iloc[:, 1:])
 
