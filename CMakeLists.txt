@@ -789,6 +789,12 @@ set(
       src/utils/common.cpp
       src/utils/falcata_plan.cpp
       src/utils/openmp_wrapper.cpp
+      src/compressor/add.cpp
+      src/compressor/born_again.cpp
+      src/compressor/compilers.cpp
+      src/compressor/inspect.cpp
+      src/compressor/lossless_encoding.cpp
+      src/compressor/quickscorer.cpp
 )
 set(
     FLC_CUDA_SOURCES
@@ -888,6 +894,7 @@ set(
       src/cuda/cuda_driver_shim.cpp
       src/cuda/cuda_device_probe.cu
       src/cuda/cuda_algorithms.cu
+      src/compressor/fil_cuda.cu
 )
 
 if(USE_NCCL)
@@ -942,6 +949,7 @@ set(
     src/c_api_predict.cpp
     src/c_api_oblique.cpp
     src/c_api.cpp
+    src/compressor/auto_compressor.cpp
 )
 # Only build the R part of the library if building for
 # use with the R-package

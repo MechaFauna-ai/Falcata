@@ -127,7 +127,9 @@ def train(
     callbacks: Optional[List[Callable]] = None,
     eval_freq: int = 1,
     row_mult: Optional[np.ndarray] = None,
-) -> Booster:
+    compression: Optional[str] = None,
+    compression_kwargs: Optional[Dict[str, Any]] = None,
+) -> Any:
     """Perform the training with given parameters.
 
     Parameters
@@ -226,6 +228,17 @@ def train(
     """
     if not isinstance(train_set, Dataset):
         raise TypeError(f"train() only accepts Dataset object, train_set has type '{type(train_set).__name__}'.")
+
+    _dynamic_x_sample: Any = None
+    if compression is not None:
+        _canon_comp = compression.strip().lower().replace("_", "-")
+        if _canon_comp in ("dynamic", "auto") and "X_sample" not in (compression_kwargs or {}):
+            _raw_data = getattr(train_set, "data", None)
+            if _raw_data is not None and not isinstance(_raw_data, (str, Path, bytes)):
+                try:
+                    _dynamic_x_sample = _raw_data[:16384] if hasattr(_raw_data, "__getitem__") else _raw_data
+                except Exception:
+                    _dynamic_x_sample = _raw_data
 
     if isinstance(valid_sets, list):
         for i, valid_item in enumerate(valid_sets):
@@ -414,6 +427,14 @@ def train(
         booster.best_score[dataset_name][metric_name] = metric_value
     if not keep_training_booster:
         booster._clone_in_place(start_iteration=0, num_iteration=booster.best_iteration).free_dataset()
+    if compression is not None:
+        from .compressor import compress as _compress  # noqa: PLC0415
+
+        comp_kw = dict(compression_kwargs or {})
+        canon = compression.strip().lower().replace("_", "-")
+        if canon in ("dynamic", "auto") and "X_sample" not in comp_kw and _dynamic_x_sample is not None:
+            comp_kw["X_sample"] = _dynamic_x_sample
+        return _compress(booster, method=compression, **comp_kw)
     return booster
 
 

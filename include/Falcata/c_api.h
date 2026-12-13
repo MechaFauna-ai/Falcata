@@ -3803,4 +3803,228 @@ FALCATA_C_EXPORT int FLC_BuildRowMult(int32_t policy,
  */
 FALCATA_C_EXPORT void FLC_SetLastError(const char* msg);
 
+/* ===== Model Compression APIs ===== */
+
+typedef void* AddModelHandle;
+typedef void* QuickScorerHandle;
+typedef void* FilModelHandle;
+typedef void* AutoModelHandle;
+
+FALCATA_C_EXPORT int FLC_CompressAuto(BoosterHandle handle,
+                                      int mode,
+                                      int goal,
+                                      int device_policy,
+                                      int sign_only,
+                                      int target_threads,
+                                      int allow_aot,
+                                      int hybrid_leaf_cutoff,
+                                      int gpu_backend,
+                                      int eager_gpu,
+                                      double time_budget_s,
+                                      double parity_atol,
+                                      const float* cal_data,
+                                      int64_t cal_rows,
+                                      int32_t cal_cols,
+                                      AutoModelHandle* out_auto,
+                                      double* out_compress_time_s);
+
+FALCATA_C_EXPORT int FLC_AutoFree(AutoModelHandle handle);
+
+FALCATA_C_EXPORT int FLC_AutoPredictFloat32(AutoModelHandle handle,
+                                            const float* data,
+                                            int64_t num_rows,
+                                            int32_t num_cols,
+                                            int raw_score,
+                                            int num_threads,
+                                            int device_override,
+                                            int data_on_device,
+                                            int* out_used_device,
+                                            int64_t* out_len,
+                                            double* out);
+
+FALCATA_C_EXPORT int FLC_AutoPredictFloat64(AutoModelHandle handle,
+                                            const double* data,
+                                            int64_t num_rows,
+                                            int32_t num_cols,
+                                            int raw_score,
+                                            int num_threads,
+                                            int device_override,
+                                            int data_on_device,
+                                            int* out_used_device,
+                                            int64_t* out_len,
+                                            double* out);
+
+FALCATA_C_EXPORT int FLC_AutoGetPlanJsonOwned(AutoModelHandle handle,
+                                              int64_t* out_len,
+                                              char** out_buf);
+
+FALCATA_C_EXPORT int FLC_AutoGetBooster(AutoModelHandle handle,
+                                        BoosterHandle* out_booster);
+
+FALCATA_C_EXPORT int FLC_AutoSerializeOwned(AutoModelHandle handle,
+                                            int64_t* out_len,
+                                            char** out_buf);
+
+FALCATA_C_EXPORT int FLC_AutoDeserialize(const char* data,
+                                         int64_t len,
+                                         int eager_gpu,
+                                         AutoModelHandle* out_auto);
+
+FALCATA_C_EXPORT int FLC_BoosterInspectStructure(BoosterHandle handle,
+                                                 int64_t* out_summary,
+                                                 int32_t* out_per_tree_leaves,
+                                                 int32_t max_trees);
+
+FALCATA_C_EXPORT int FLC_BoosterExtractTreeSubset(BoosterHandle handle,
+                                                  const int32_t* tree_indices,
+                                                  int32_t num_indices,
+                                                  int average_output,
+                                                  BoosterHandle* out_booster);
+
+FALCATA_C_EXPORT int FLC_BoosterConvertRawScores(BoosterHandle handle,
+                                                 const double* raw_scores,
+                                                 int64_t nrow,
+                                                 int64_t num_iteration,
+                                                 int num_threads,
+                                                 double* out_scores);
+
+FALCATA_C_EXPORT int FLC_CompressBornAgain(BoosterHandle handle,
+                                           int mode,
+                                           int objective,
+                                           double decision_threshold,
+                                           double tolerance,
+                                           int64_t max_dp_states,
+                                           int64_t max_leaves,
+                                           double time_limit_s,
+                                           int fallback_to_heuristic,
+                                           int post_prune,
+                                           BoosterHandle* out_booster,
+                                           int64_t* out_stats_i64,
+                                           double* out_compress_time_s);
+
+FALCATA_C_EXPORT int FLC_CompressAdd(BoosterHandle handle,
+                                     int mode,
+                                     int var_order,
+                                     double decision_threshold,
+                                     double leaf_precision,
+                                     int64_t max_nodes,
+                                     int eliminate_infeasible,
+                                     AddModelHandle* out_add,
+                                     int64_t* out_stats_i64,
+                                     double* out_compress_time_s);
+
+FALCATA_C_EXPORT int FLC_AddFree(AddModelHandle handle);
+
+FALCATA_C_EXPORT int FLC_AddPredictFloat32(AddModelHandle handle,
+                                           const float* data,
+                                           int64_t num_rows,
+                                           int num_cols,
+                                           int raw_score,
+                                           int num_threads,
+                                           double* out);
+
+FALCATA_C_EXPORT int FLC_AddPredictFloat64(AddModelHandle handle,
+                                           const double* data,
+                                           int64_t num_rows,
+                                           int num_cols,
+                                           int raw_score,
+                                           int num_threads,
+                                           double* out);
+
+FALCATA_C_EXPORT int FLC_AddSerializeOwned(AddModelHandle handle,
+                                           int64_t* out_len,
+                                           char** out_buf);
+
+FALCATA_C_EXPORT int FLC_AddDeserialize(const char* data,
+                                        int64_t len,
+                                        AddModelHandle* out_add);
+
+FALCATA_C_EXPORT int FLC_CompressQuickScorer(BoosterHandle handle,
+                                             int variant,
+                                             int block_size,
+                                             QuickScorerHandle* out_qs,
+                                             int64_t* out_stats_i64,
+                                             double* out_compress_time_s);
+
+FALCATA_C_EXPORT int FLC_QuickScorerFree(QuickScorerHandle handle);
+
+FALCATA_C_EXPORT int FLC_QuickScorerPredictFloat32(QuickScorerHandle handle,
+                                                   const float* data,
+                                                   int64_t num_rows,
+                                                   int num_cols,
+                                                   int raw_score,
+                                                   int num_threads,
+                                                   double* out);
+
+FALCATA_C_EXPORT int FLC_QuickScorerPredictFloat64(QuickScorerHandle handle,
+                                                   const double* data,
+                                                   int64_t num_rows,
+                                                   int num_cols,
+                                                   int raw_score,
+                                                   int num_threads,
+                                                   double* out);
+
+FALCATA_C_EXPORT int FLC_CompilerEmitCSourceOwned(BoosterHandle handle,
+                                                  int64_t* out_len,
+                                                  char** out_buf,
+                                                  int64_t* out_stats_i64,
+                                                  double* out_emit_time_s);
+
+FALCATA_C_EXPORT int FLC_CompilerEmitLlvmIrOwned(BoosterHandle handle,
+                                                 int64_t* out_len,
+                                                 char** out_buf,
+                                                 int64_t* out_stats_i64,
+                                                 double* out_emit_time_s);
+
+FALCATA_C_EXPORT int FLC_CompilerRunLlvmRangeParallel(void* fn_ptr,
+                                                      const float* data,
+                                                      int64_t num_rows,
+                                                      int num_cols,
+                                                      int raw_score,
+                                                      int num_threads,
+                                                      double* out);
+
+FALCATA_C_EXPORT int FLC_CompilerExtractHummingbirdOwned(BoosterHandle handle,
+                                                         int max_leaves_per_block,
+                                                         int64_t* out_len,
+                                                         char** out_buf,
+                                                         int64_t* out_stats_i64,
+                                                         double* out_emit_time_s);
+
+FALCATA_C_EXPORT int FLC_CompileFilGpu(BoosterHandle handle,
+                                       FilModelHandle* out_fil,
+                                       int64_t* out_stats_i64,
+                                       double* out_compress_time_s);
+
+FALCATA_C_EXPORT int FLC_FilGpuFree(FilModelHandle handle);
+
+FALCATA_C_EXPORT int FLC_FilGpuPredictFloat32(FilModelHandle handle,
+                                              const float* data,
+                                              int64_t num_rows,
+                                              int num_cols,
+                                              int raw_score,
+                                              double* out);
+
+FALCATA_C_EXPORT int FLC_FilGpuBenchmarkDeviceMs(FilModelHandle handle,
+                                                 const float* data,
+                                                 int64_t num_rows,
+                                                 int num_cols,
+                                                 int raw_score,
+                                                 int repeats,
+                                                 double* out,
+                                                 double* out_kernel_ms);
+
+FALCATA_C_EXPORT int FLC_CompressLosslessEncodingOwned(BoosterHandle handle,
+                                                       int use_interval_narrowing,
+                                                       int use_depth_conditioning,
+                                                       int64_t* out_len,
+                                                       char** out_buf,
+                                                       int64_t* out_stats_i64,
+                                                       double* out_compress_time_s);
+
+FALCATA_C_EXPORT int FLC_DecompressLosslessEncoding(const char* data,
+                                                    int64_t len,
+                                                    BoosterHandle* out_booster,
+                                                    double* out_decompress_time_s);
+
 #endif  /* FALCATA_INCLUDE_FALCATA_C_API_H_ */

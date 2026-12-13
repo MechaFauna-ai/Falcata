@@ -39,6 +39,10 @@ struct TreeBuilder;
 struct TreeDevicePacker;
 struct TreeFlatPacker;
 
+namespace Compressor {
+struct TreeAccess;
+}  // namespace Compressor
+
 #define kCategoricalMask (1)
 #define kDefaultLeftMask (2)
 #define kObliqueMask (16)
@@ -590,6 +594,7 @@ class Tree {
   friend struct ModelImport::TreeBuilder;
   friend struct TreeDevicePacker;
   friend struct TreeFlatPacker;
+  friend struct Compressor::TreeAccess;
 
  protected:
   std::string NumericalDecisionIfElse(int node) const;
