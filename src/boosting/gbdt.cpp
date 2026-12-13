@@ -848,6 +848,8 @@ bool GBDT::TrainOneIter(const score_t* gradients, const score_t* hessians) {
   if (config_->trees_per_gradient > 1 && !custom_objective && gradient_batch_left_ > 0 &&
       models_.size() >= static_cast<size_t>(num_tree_per_iteration_) && train_data_->num_features() > 0 &&
       !(config_->ResolvedQuantMode() == QuantMode::kFixedPoint && FalcataPlan::Get().quant_ef) &&
+      // extra_trees with stochastic rounding: a slot's tree can differ from the sequential one
+      !(config_->extra_trees && config_->ResolvedQuantMode() == QuantMode::kStochastic) &&
       Network::num_machines() == 1 && ForestGrowthUsable()) {
     const int rounds = std::min(gradient_batch_left_ + 1, config_->num_iterations - iter_);
     if (rounds >= 2 && GrowBatchRounds(rounds)) {
