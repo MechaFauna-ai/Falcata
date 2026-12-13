@@ -437,3 +437,21 @@ def test_two_bin_zero_and_nan_blocks_pure_missingness_split_cuda(policy, quant_m
     }
     bst = flc.train(params, flc.Dataset(X, label=y), num_boost_round=5)
     assert int(bst.feature_importance(importance_type="split")[0]) == 0
+
+
+@pytest.mark.parametrize("policy", ["local_imputation", "random_local_imputation"])
+def test_vector_leaf_multi_target_rejects_imputation_policy(policy):
+    rng = np.random.default_rng(707)
+    X = rng.standard_normal((128, 4)).astype(np.float32)
+    y = rng.standard_normal((128, 2)).astype(np.float32)
+    params = {
+        "device": "cuda",
+        "tree_mode": "vector_leaf",
+        "objective": "multi_regression",
+        "num_class": 2,
+        "missing_value_policy": policy,
+        "quant_mode": "none",
+        "verbosity": -1,
+    }
+    with pytest.raises(flc.basic.FalcataError, match="missing_value_policy"):
+        flc.train(params, flc.Dataset(X, label=y), num_boost_round=1)

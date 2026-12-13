@@ -641,6 +641,11 @@ void Config::CheckParamConflict(const std::unordered_map<std::string, std::strin
                    "support lambda_l1, path_smooth, max_delta_step or "
                    "extra_trees yet.");
       }
+      if (missing_value_policy != std::string("default_direction")) {
+        Log::Fatal("tree_mode=vector_leaf multi-target training does not "
+                   "support missing_value_policy=%s yet.",
+                   missing_value_policy.c_str());
+      }
       if (!monotone_constraints.empty() || !interaction_constraints.empty() ||
           !forcedsplits_filename.empty() || feature_fraction_bynode < 1.0) {
         Log::Fatal("tree_mode=vector_leaf multi-target training does not "
