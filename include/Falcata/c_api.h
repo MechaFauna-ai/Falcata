@@ -1976,6 +1976,99 @@ FALCATA_C_EXPORT int FLC_BoostersPredictForMatCUDA(int num_jobs,
                                                      int64_t* out_len);
 
 /*!
+ * \brief Aggregate a ``(nrow, num_members)`` float64 raw-margin matrix natively on CPU or CUDA.
+ *
+ * Supports ``agg_mode``:
+ * - ``0`` (``margin_mean``): weighted sum of shifted margins, then optional binary sigmoid (``sigmoids[0]``).
+ * - ``1`` (``prob_mean``): weighted sum of per-member probabilities (or shifted margins when ``is_binary == 0``).
+ * - ``2`` (``rank_mean``): weighted sum of per-member tie-averaged normalized ranks in ``[0, 1]``.
+ * - ``3`` (``members``): per-member shifted margins or probabilities, output shape ``(nrow, num_members)``.
+ *
+ * ``raw_margins`` and ``out`` must be non-overlapping; both reside on host when ``is_device == 0``
+ * or on CUDA device when ``is_device == 1``. Metadata arrays (``weights``, ``prior_deltas``,
+ * ``sigmoids``) are always host pointers (NULL uses uniform ``1/K``, ``0.0``, ``1.0`` respectively).
+ *
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_EnsembleAggregatePredictions(const double* raw_margins,
+                                                      int64_t nrow,
+                                                      int32_t num_members,
+                                                      int agg_mode,
+                                                      int is_binary,
+                                                      int raw_score,
+                                                      const double* weights,
+                                                      const double* prior_deltas,
+                                                      const double* sigmoids,
+                                                      int is_device,
+                                                      int device_id,
+                                                      void* cuda_stream,
+                                                      int num_threads,
+                                                      double* out);
+
+/*!
+ * \brief Predict with a strided ensemble Booster on CUDA and fuse aggregation on device.
+ *
+ * Runs ``PredictCUDA`` for the strided ``K``-class booster into an on-device ``(nrow, K)``
+ * buffer, executes ``EnsembleAggregatePredictionsCUDA`` on the same stream, and copies only
+ * the reduced ``(nrow,)`` result (or ``(nrow, K)`` for ``agg_mode == 3``) back to host when
+ * ``out_on_device == 0`` — avoiding any ``(nrow, K)`` PCIe transfer for aggregated predictions.
+ *
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_BoosterPredictEnsembleAggCUDA(BoosterHandle handle,
+                                                       const void* data,
+                                                       int data_type,
+                                                       int64_t nrow,
+                                                       int32_t ncol,
+                                                       int64_t row_stride,
+                                                       int64_t col_stride,
+                                                       int data_on_device,
+                                                       void* stream,
+                                                       int start_iteration,
+                                                       int num_iteration,
+                                                       const char* parameter,
+                                                       int deterministic,
+                                                       int agg_mode,
+                                                       int is_binary,
+                                                       int raw_score,
+                                                       const double* weights,
+                                                       const double* prior_deltas,
+                                                       const double* sigmoids,
+                                                       int out_on_device,
+                                                       double* out_result,
+                                                       int64_t* out_len);
+
+/*!
+ * \brief Compose ``num_arrays`` uint8 row-multiplicity vectors via saturating multiplication.
+ *
+ * Computes ``out[i] = min(255, prod_k arrays[k][i])`` in a single OpenMP pass.
+ *
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_ComposeRowMult(int num_arrays,
+                                        const uint8_t* const* arrays,
+                                        int64_t num_data,
+                                        uint8_t* out,
+                                        int num_threads);
+
+/*!
+ * \brief Recalibrate binary predictions trained under a resampled prior back to ``true_prior``.
+ *
+ * Implements Elkan (2001): ``delta = log(odds(true_prior) / odds(train_prior))``.
+ * When ``is_raw_score != 0``, writes ``preds[i] + delta``; otherwise clips probabilities to
+ * ``[1e-15, 1 - 1e-15]``, shifts log-odds by ``delta``, and applies a numerically stable sigmoid.
+ *
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_RecalibratePrior(const double* preds,
+                                          int64_t n,
+                                          double true_prior,
+                                          double train_prior,
+                                          int is_raw_score,
+                                          double* out,
+                                          int num_threads);
+
+/*!
  * \brief Whether the native CUDA predictor can run here.
  * \param[out] out 1 for a CUDA build on a machine with the NVIDIA driver and at least one CUDA device, else 0
  * \return 0 when succeed, -1 when failure happens

@@ -61,6 +61,18 @@ _VALID_METRIC_BINARY_FOCAL = 3
 _BINARY_OBJECTIVES = frozenset({"binary", "binary_logloss", "focal", "binary_focal", "focal_loss"})
 _FOCAL_OBJECTIVES = frozenset({"focal", "binary_focal", "focal_loss"})
 
+# Aggregation mode constants matching C++ Falcata::kEnsembleAgg*
+_AGG_MARGIN_MEAN = 0
+_AGG_PROB_MEAN = 1
+_AGG_RANK_MEAN = 2
+_AGG_MEMBERS = 3
+
+_AGG_MODE_MAP = {
+    "margin_mean": _AGG_MARGIN_MEAN,
+    "prob_mean": _AGG_PROB_MEAN,
+    "rank_mean": _AGG_RANK_MEAN,
+}
+
 
 @functools.lru_cache(maxsize=1)
 def _immutable_params() -> frozenset[str]:
@@ -199,26 +211,58 @@ def _stable_sigmoid(x: np.ndarray) -> np.ndarray:
     return out
 
 
+def _aggregate_predictions_cpu(
+    raw_mat: np.ndarray,
+    *,
+    agg_mode: int,
+    is_binary: bool,
+    raw_score: bool,
+    weights: Optional[np.ndarray] = None,
+    prior_deltas: Optional[np.ndarray] = None,
+    sigmoids: Optional[np.ndarray] = None,
+) -> np.ndarray:
+    """Aggregate a host ``(N, K)`` float64 raw-margin array via ``FLC_EnsembleAggregatePredictions``."""
+    mat = np.ascontiguousarray(raw_mat, dtype=np.float64)
+    if mat.ndim != 2:
+        raise ValueError(f"Expected 2-D raw_margins array, got shape {mat.shape}")
+    nrow, k = int(mat.shape[0]), int(mat.shape[1])
+    out_shape: Tuple[int, ...] = (nrow, k) if agg_mode == _AGG_MEMBERS else (nrow,)
+    out = np.empty(out_shape, dtype=np.float64)
+    w_c = np.ascontiguousarray(weights, dtype=np.float64) if weights is not None else None
+    d_c = np.ascontiguousarray(prior_deltas, dtype=np.float64) if prior_deltas is not None else None
+    s_c = np.ascontiguousarray(sigmoids, dtype=np.float64) if sigmoids is not None else None
+    _safe_call(
+        _LIB.FLC_EnsembleAggregatePredictions(
+            mat.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+            ctypes.c_int64(nrow),
+            ctypes.c_int32(k),
+            ctypes.c_int(agg_mode),
+            ctypes.c_int(1 if is_binary else 0),
+            ctypes.c_int(1 if raw_score else 0),
+            w_c.ctypes.data_as(ctypes.POINTER(ctypes.c_double)) if w_c is not None else None,
+            d_c.ctypes.data_as(ctypes.POINTER(ctypes.c_double)) if d_c is not None else None,
+            s_c.ctypes.data_as(ctypes.POINTER(ctypes.c_double)) if s_c is not None else None,
+            ctypes.c_int(0),
+            ctypes.c_int(-1),
+            ctypes.c_void_p(0),
+            ctypes.c_int(0),
+            out.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+        )
+    )
+    return out
+
+
 def _average_normalized_ranks(vals: np.ndarray) -> np.ndarray:
-    """Compute tie-averaged ranks normalized to [0, 1] without external dependencies."""
-    n = vals.shape[0]
-    if n <= 1:
-        return np.zeros(n, dtype=np.float64)
-    order = np.argsort(vals, kind="mergesort")
-    sorted_vals = vals[order]
-    diff = np.empty(n, dtype=np.bool_)
-    diff[0] = True
-    diff[1:] = sorted_vals[1:] != sorted_vals[:-1]
-    run_starts = np.flatnonzero(diff)
-    run_ends = np.empty_like(run_starts)
-    run_ends[:-1] = run_starts[1:]
-    run_ends[-1] = n
-    avg_pos = 0.5 * (run_starts + run_ends - 1)
-    run_lengths = run_ends - run_starts
-    sorted_ranks = np.repeat(avg_pos, run_lengths) / float(n - 1)
-    r = np.empty(n, dtype=np.float64)
-    r[order] = sorted_ranks
-    return r
+    """Compute tie-averaged ranks normalized to [0, 1] via native C++ ``FLC_EnsembleAggregatePredictions``."""
+    arr = np.ascontiguousarray(vals, dtype=np.float64)
+    if arr.ndim != 1:
+        raise ValueError(f"Expected 1-D array, got shape {arr.shape}")
+    return _aggregate_predictions_cpu(
+        arr.reshape(-1, 1),
+        agg_mode=_AGG_RANK_MEAN,
+        is_binary=False,
+        raw_score=True,
+    )
 
 
 def _get_param_by_aliases(params: Dict[str, Any], main_param_name: str, default: Any = None) -> Any:
@@ -935,7 +979,13 @@ class Ensemble:
                     else _stable_sigmoid(self._member_sigmoids[0] * shifted)
                 )
 
-        # Per-member raw margins in one single strided predictor pass -> shape (N, K)
+        # Per-member raw margins in one single strided predictor pass -> fused CUDA or native CPU aggregation
+        if not members and aggregate not in _AGG_MODE_MAP:
+            raise ValueError(
+                f"Unsupported aggregate={aggregate!r}; expected 'margin_mean', 'prob_mean', or 'rank_mean'"
+            )
+        agg_mode = _AGG_MEMBERS if members else _AGG_MODE_MAP[aggregate]
+
         strided_bst = self._merged_strided_cache.get(use_best_iteration)
         if strided_bst is None:
             strided_bst = merge_boosters(
@@ -946,30 +996,135 @@ class Ensemble:
                 strided_members=True,
             )
             self._merged_strided_cache[use_best_iteration] = strided_bst
+
+        fused = self._try_fused_cuda_predict_agg(
+            strided_bst=strided_bst,
+            X=X,
+            num_members=k,
+            agg_mode=agg_mode,
+            raw_score=raw_score,
+            weights=w_arr,
+            deltas=deltas,
+            sigmoids=sigmoids,
+            kwargs=kwargs,
+        )
+        if fused is not None:
+            return fused
+
         raw_mat = np.asarray(strided_bst.predict(X, raw_score=True, **kwargs), dtype=np.float64)
         if raw_mat.ndim == 1:
             raw_mat = raw_mat.reshape(-1, k)
-        if deltas is not None:
-            raw_mat = raw_mat + deltas[None, :]
+        return _aggregate_predictions_cpu(
+            raw_mat,
+            agg_mode=agg_mode,
+            is_binary=self._is_binary,
+            raw_score=raw_score,
+            weights=w_arr,
+            prior_deltas=deltas,
+            sigmoids=sigmoids,
+        )
 
-        if members:
-            return _stable_sigmoid(raw_mat * sigmoids[None, :]) if (not raw_score and self._is_binary) else raw_mat
+    def _try_fused_cuda_predict_agg(
+        self,
+        *,
+        strided_bst: Booster,
+        X: Any,
+        num_members: int,
+        agg_mode: int,
+        raw_score: bool,
+        weights: np.ndarray,
+        deltas: Optional[np.ndarray],
+        sigmoids: np.ndarray,
+        kwargs: Dict[str, Any],
+    ) -> Optional[np.ndarray]:
+        """Run fused CUDA strided prediction + on-device aggregation when eligible, avoiding (N, K) D2H copy."""
+        from .basic import _C_API_DTYPE_FLOAT32, _C_API_DTYPE_FLOAT64, _C_API_PREDICT_RAW_SCORE  # noqa: PLC0415
 
-        if aggregate == "margin_mean":
-            margin = raw_mat @ w_arr
-            out = margin if (raw_score or not self._is_binary) else _stable_sigmoid(self._member_sigmoids[0] * margin)
-        elif aggregate == "prob_mean":
-            probs = _stable_sigmoid(raw_mat * sigmoids[None, :]) if self._is_binary else raw_mat
-            out = probs @ w_arr
-        elif aggregate == "rank_mean":
-            ranks = np.empty_like(raw_mat)
-            for j in range(k):
-                ranks[:, j] = _average_normalized_ranks(raw_mat[:, j])
-            out = ranks @ w_arr
-        else:
-            raise ValueError(
-                f"Unsupported aggregate={aggregate!r}; expected 'margin_mean', 'prob_mean', or 'rank_mean'"
+        if kwargs.get("validate_features", False) or kwargs.get("pred_early_stop", False):
+            return None
+        if not isinstance(X, np.ndarray) or X.ndim != 2:
+            return None
+        if X.dtype not in (np.float32, np.float64):
+            return None
+        if not (X.flags["C_CONTIGUOUS"] or X.flags["F_CONTIGUOUS"]):
+            return None
+
+        start_iter = int(kwargs.get("start_iteration", 0) or 0)
+        raw_num_iter = kwargs.get("num_iteration", None)
+        num_iter = -1 if raw_num_iter is None else int(raw_num_iter)
+        device_arg = kwargs.get("device", None)
+        pred_kwargs = {
+            k: v
+            for k, v in kwargs.items()
+            if k
+            not in {
+                "device",
+                "start_iteration",
+                "num_iteration",
+                "num_threads",
+                "validate_features",
+                "pred_leaf",
+                "pred_contrib",
+                "pred_early_stop",
+                "pred_early_stop_freq",
+                "pred_early_stop_margin",
+                "deterministic",
+            }
+        }
+        if kwargs.get("num_threads", None) is not None:
+            pred_kwargs["num_threads"] = kwargs["num_threads"]
+        chosen_device = strided_bst._predict_device(
+            X,
+            device_arg,
+            pred_kwargs,
+            False,
+            start_iteration=start_iter,
+            num_iteration=num_iter,
+            predict_type=_C_API_PREDICT_RAW_SCORE,
+        )
+        if chosen_device != "cuda":
+            return None
+
+        nrow, ncol = int(X.shape[0]), int(X.shape[1])
+        itemsize = X.itemsize
+        row_stride = X.strides[0] // itemsize
+        col_stride = X.strides[1] // itemsize
+        dtype_code = _C_API_DTYPE_FLOAT64 if X.dtype == np.float64 else _C_API_DTYPE_FLOAT32
+        deterministic = 1 if bool(kwargs.get("deterministic", False)) else 0
+        param_str = _param_dict_to_str(pred_kwargs)
+
+        w_c = np.ascontiguousarray(weights, dtype=np.float64)
+        d_c = np.ascontiguousarray(deltas, dtype=np.float64) if deltas is not None else None
+        s_c = np.ascontiguousarray(sigmoids, dtype=np.float64)
+        out_shape: Tuple[int, ...] = (nrow, num_members) if agg_mode == _AGG_MEMBERS else (nrow,)
+        out = np.empty(out_shape, dtype=np.float64)
+        out_len = ctypes.c_int64(0)
+        _safe_call(
+            _LIB.FLC_BoosterPredictEnsembleAggCUDA(
+                strided_bst._handle,
+                X.ctypes.data_as(ctypes.c_void_p),
+                ctypes.c_int(dtype_code),
+                ctypes.c_int64(nrow),
+                ctypes.c_int32(ncol),
+                ctypes.c_int64(row_stride),
+                ctypes.c_int64(col_stride),
+                ctypes.c_int(0),
+                ctypes.c_void_p(0),
+                ctypes.c_int(start_iter),
+                ctypes.c_int(num_iter),
+                _c_str(param_str),
+                ctypes.c_int(deterministic),
+                ctypes.c_int(agg_mode),
+                ctypes.c_int(1 if self._is_binary else 0),
+                ctypes.c_int(1 if raw_score else 0),
+                w_c.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                d_c.ctypes.data_as(ctypes.POINTER(ctypes.c_double)) if d_c is not None else None,
+                s_c.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                ctypes.c_int(0),
+                out.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                ctypes.byref(out_len),
             )
+        )
         return out
 
     def cost_report(self) -> Dict[str, Any]:

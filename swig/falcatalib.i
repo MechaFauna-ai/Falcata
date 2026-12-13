@@ -16,6 +16,10 @@
 %ignore FLC_ObliqueTransformCUDA;
 %ignore FLC_ObliquePoolFit;
 %ignore FLC_ObliquePoolFitFree;
+%ignore FLC_EnsembleAggregatePredictions;
+%ignore FLC_BoosterPredictEnsembleAggCUDA;
+%ignore FLC_ComposeRowMult;
+%ignore FLC_RecalibratePrior;
 %{
 /* Includes the header in the wrapper code */
 #include "../include/Falcata/export.h"

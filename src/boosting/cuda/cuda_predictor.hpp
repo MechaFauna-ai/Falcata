@@ -386,6 +386,7 @@ struct CUDAPredictRequest {
   int64_t row_stride = 0;       // in elements; host inputs must be C or F contiguous
   int64_t col_stride = 0;
   bool on_device = false;       // data and out are device pointers (else host pointers)
+  bool out_on_device = false;   // when !on_device, write raw/normal output directly to a device pointer (no D2H copy)
   int predict_type = 0;         // C_API_PREDICT_NORMAL, _RAW_SCORE or _LEAF_INDEX
   int device_id = -1;           // host inputs: the device to use (-1: the current device)
   cudaStream_t stream = nullptr;  // device inputs: the stream the input was written on

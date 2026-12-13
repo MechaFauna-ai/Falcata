@@ -797,6 +797,7 @@ set(
       src/boosting/cuda/cuda_row_mult.cu
       src/boosting/cuda/cuda_dart.cu
       src/boosting/cuda/cuda_score_updater.cu
+      src/boosting/cuda/cuda_ensemble_aggregate.cu
       src/boosting/cuda/cuda_predictor.cpp
       src/boosting/cuda/cuda_predictor.cu
       src/boosting/cuda/cuda_predictor_leaf.cu
@@ -1241,6 +1242,7 @@ if(BUILD_CPP_TEST)
       tests/cpp_tests/test_csr_csc_bounds_and_empty.cpp
       tests/cpp_tests/test_dataset_constructor_init.cpp
       tests/cpp_tests/test_dataset_subset.cpp
+      tests/cpp_tests/test_ensemble_aggregate.cpp
       tests/cpp_tests/test_dense_bin.cpp
       tests/cpp_tests/test_device_check_once.cpp
       tests/cpp_tests/test_discretizer_zero_scale.cpp
@@ -1364,6 +1366,7 @@ if(BUILD_CPP_TEST)
         tests/cpp_tests/test_cuda_interleave_grad_hess.cpp
         tests/cpp_tests/test_cuda_split_packed_read8_cost.cpp
         tests/cpp_tests/test_cuda_bagging_parity.cpp
+        tests/cpp_tests/test_cuda_ensemble_aggregate.cpp
         tests/cpp_tests/test_cuda_linear_gram_ozaki2.cu
         tests/cpp_tests/test_cuda_oblique_transform.cpp
         tests/cpp_tests/test_cuda_pack_radix32.cu

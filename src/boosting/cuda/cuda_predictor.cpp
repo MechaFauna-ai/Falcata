@@ -1749,13 +1749,17 @@ void CUDAPredictor::Predict(const Boosting* boosting, const Boosting::PredictRan
   char* in_buf[2] = {};
   char* out_buf[2] = {};
   cudaStream_t streams[2] = {};
+  const bool out_on_device = req.out_on_device;
   for (int l = 0; l < lanes; ++l) {
     streams[l] = scratch.Stream(l);
     const size_t in_bytes = static_cast<size_t>(chunk_rows) * req.num_col * elem + 1;
-    const size_t out_bytes = static_cast<size_t>(chunk_rows) * num_output * out_elem + 1;
     in_buf[l] = reinterpret_cast<char*>(scratch.Get(in_bytes, l, streams[l], 1));
-    out_buf[l] = reinterpret_cast<char*>(scratch.Get(out_bytes, l, streams[l], 2));
-    stats->scratch_bytes += static_cast<int64_t>(in_bytes + out_bytes);
+    stats->scratch_bytes += static_cast<int64_t>(in_bytes);
+    if (!out_on_device) {
+      const size_t out_bytes = static_cast<size_t>(chunk_rows) * num_output * out_elem + 1;
+      out_buf[l] = reinterpret_cast<char*>(scratch.Get(out_bytes, l, streams[l], 2));
+      stats->scratch_bytes += static_cast<int64_t>(out_bytes);
+    }
   }
   // each lane keeps its own persistent TreeSHAP scratch buffer when global scratch is needed
   if (contrib) {
@@ -1782,6 +1786,9 @@ void CUDAPredictor::Predict(const Boosting* boosting, const Boosting::PredictRan
   const char* src = reinterpret_cast<const char*>(req.data);
   char* dst = reinterpret_cast<char*>(req.out);
   auto copy_out = [&](int64_t c) {
+    if (out_on_device) {
+      return;
+    }
     const int l = static_cast<int>(c % lanes);
     const int64_t r0 = c * chunk_rows;
     const int64_t nr = std::min<int64_t>(chunk_rows, req.num_row - r0);
@@ -1810,17 +1817,18 @@ void CUDAPredictor::Predict(const Boosting* boosting, const Boosting::PredictRan
     }
     const int64_t rs = row_major ? req.num_col : 1;
     const int64_t cs = row_major ? 1 : nr;
+    char* chunk_out = out_on_device ? (dst + r0 * num_output * out_elem) : out_buf[l];
     if (is_double) {
       DeviceRows<double> rows{reinterpret_cast<const double*>(in_buf[l]), nr, req.num_col, rs, cs};
-      RunRows(*forest, view, tree_begin, range.num_iteration, req.predict_type, rows, out_buf[l], stream,
+      RunRows(*forest, view, tree_begin, range.num_iteration, req.predict_type, rows, chunk_out, stream,
               lane_ctx[l]);
     } else {
       DeviceRows<float> rows{reinterpret_cast<const float*>(in_buf[l]), nr, req.num_col, rs, cs};
-      RunRows(*forest, view, tree_begin, range.num_iteration, req.predict_type, rows, out_buf[l], stream,
+      RunRows(*forest, view, tree_begin, range.num_iteration, req.predict_type, rows, chunk_out, stream,
               lane_ctx[l]);
     }
     if (post_device_convert) {
-      LaunchConvertOutputKernel(reinterpret_cast<double*>(out_buf[l]), nr, num_output, conv, stream);
+      LaunchConvertOutputKernel(reinterpret_cast<double*>(chunk_out), nr, num_output, conv, stream);
     }
     // the previous chunk's result is read back only now, so its kernel overlapped this chunk's copy
     if (c > 0) {
@@ -1830,7 +1838,15 @@ void CUDAPredictor::Predict(const Boosting* boosting, const Boosting::PredictRan
   copy_out(num_chunks - 1);
   scratch.SynchronizeStreams();
   if (host_convert) {
-    ConvertOnHost(boosting, range, reinterpret_cast<double*>(req.out), req.num_row, num_output);
+    if (out_on_device) {
+      const size_t n = static_cast<size_t>(req.num_row) * num_output;
+      std::vector<double> host(n);
+      CUDASUCCESS_OR_FATAL(cudaMemcpy(host.data(), req.out, n * sizeof(double), cudaMemcpyDeviceToHost));
+      ConvertOnHost(boosting, range, host.data(), req.num_row, num_output);
+      CUDASUCCESS_OR_FATAL(cudaMemcpy(req.out, host.data(), n * sizeof(double), cudaMemcpyHostToDevice));
+    } else {
+      ConvertOnHost(boosting, range, reinterpret_cast<double*>(req.out), req.num_row, num_output);
+    }
   }
 }
 
