@@ -1070,11 +1070,12 @@ class Ensemble:
         num_iter = kwargs.get("num_iteration", None)
         has_iter_range = bool(start_iter) or (num_iter is not None and num_iter > 0)
         if (kwargs.get("pred_leaf") or kwargs.get("pred_contrib")) and (
-            has_iter_range or members or resolved_agg != "margin_mean"
+            has_iter_range or members or resolved_agg != "margin_mean" or abs(intercept) > 1e-15 or recalibrate_prior
         ):
             raise ValueError(
                 "pred_leaf and pred_contrib are not supported with members=True, non-margin aggregation, "
-                "or per-member iteration ranges; use to_booster().predict(...) instead."
+                "per-member iteration ranges, nonzero weight_intercept_, or recalibrate_prior=True; "
+                "use to_booster().predict(...) instead."
             )
 
         if not members and resolved_agg == "margin_mean":

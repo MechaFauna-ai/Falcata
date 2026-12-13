@@ -315,8 +315,12 @@ def test_ensemble_fit_weights_binary_prob_and_intercept_guard():
     merged = ens.to_booster()
     np.testing.assert_allclose(merged.predict(X_te), ens.predict(X_te), rtol=1e-6, atol=1e-6)
 
-    # Nonzero intercept cannot be baked into to_booster() silently
+    # Nonzero intercept cannot be baked into to_booster() silently or corrupted onto pred_leaf/pred_contrib
     ens.fit_weights(X_va, y_va, non_negative=True, min_weight=0.0, fit_intercept=True, space="margin")
     if abs(ens.weight_intercept_) > 1e-12:
         with pytest.raises(flc.basic.FalcataError, match="weight_intercept_"):
             ens.to_booster()
+        with pytest.raises(ValueError, match="weight_intercept_"):
+            ens.predict(X_te, pred_leaf=True)
+        with pytest.raises(ValueError, match="weight_intercept_"):
+            ens.predict(X_te, pred_contrib=True)
