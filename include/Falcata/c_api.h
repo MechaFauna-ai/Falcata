@@ -3747,6 +3747,43 @@ FALCATA_C_EXPORT int FLC_BuildRowMult(int32_t policy,
 #define THREAD_LOCAL thread_local
 #endif
 
+typedef void* QuickScorerHandle;
+
+/*!
+ * \brief Compile a single-output axis-aligned Booster into QuickScorer / v-QuickScorer / RapidScorer.
+ * \param handle Source Booster handle
+ * \param variant 0 = quickscorer (scalar), 1 = v-quickscorer (AVX2), 2 = rapidscorer (merged + epitome + AVX2)
+ * \param block_size Number of trees per L1-cache-resident bitvector block
+ * \param[out] out_qs Resulting QuickScorerHandle
+ * \param[out] out_stats_i64 Optional length-13 int64 buffer receiving structural & deduplication metrics
+ * \param[out] out_compress_time_s Optional wall-clock compilation time in seconds
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_CompressQuickScorer(BoosterHandle handle,
+                                             int variant,
+                                             int block_size,
+                                             QuickScorerHandle* out_qs,
+                                             int64_t* out_stats_i64,
+                                             double* out_compress_time_s);
+
+FALCATA_C_EXPORT int FLC_QuickScorerFree(QuickScorerHandle handle);
+
+FALCATA_C_EXPORT int FLC_QuickScorerPredictFloat32(QuickScorerHandle handle,
+                                                   const float* data,
+                                                   int64_t num_rows,
+                                                   int num_cols,
+                                                   int raw_score,
+                                                   int num_threads,
+                                                   double* out);
+
+FALCATA_C_EXPORT int FLC_QuickScorerPredictFloat64(QuickScorerHandle handle,
+                                                   const double* data,
+                                                   int64_t num_rows,
+                                                   int num_cols,
+                                                   int raw_score,
+                                                   int num_threads,
+                                                   double* out);
+
 /*!
  * \brief Set string message of the last error, as returned by ``FLC_GetLastError`` on the same thread.
  * \note

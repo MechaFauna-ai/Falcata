@@ -14,6 +14,7 @@ from typing import List as _List
 # and its dependencies as early as possible
 from .basic import Booster, Dataset, Sequence, get_pickle_format, predict_many, register_logger, set_pickle_format
 from .callback import EarlyStopException, early_stopping, log_evaluation, record_evaluation, reset_parameter
+from .compressor import CompressedModel, CompressorStats, QuickScorerModel, available_compressors, compress
 from .diverse_ensemble import (
     DiverseEnsemble,
     ModelSpec,
@@ -128,6 +129,11 @@ __all__ = [
     "set_pickle_format",
     "Dataset",
     "Booster",
+    "CompressedModel",
+    "CompressorStats",
+    "QuickScorerModel",
+    "compress",
+    "available_compressors",
     "predict_many",
     "CVBooster",
     "Sequence",

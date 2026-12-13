@@ -761,6 +761,7 @@ set(
       src/boosting/gbdt.cpp
       src/boosting/prediction_early_stop.cpp
       src/boosting/sample_strategy.cpp
+      src/compressor/quickscorer.cpp
       src/io/bin.cpp
       src/io/config_auto.cpp
       src/io/config.cpp

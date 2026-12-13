@@ -917,6 +917,8 @@ class DiverseEnsemble:
         batch_mode: str = "by_family",
         device_type: str = "cuda",
         seed: int = 42,
+        compression: Optional[str] = None,
+        compression_kwargs: Optional[Dict[str, Any]] = None,
     ):
         if task not in ("binary", "regression"):
             raise ValueError(f"task must be 'binary' or 'regression', got {task!r}")
@@ -945,6 +947,8 @@ class DiverseEnsemble:
         self.batch_mode = batch_mode
         self.device_type = device_type
         self.seed = int(seed)
+        self.compression = compression
+        self.compression_kwargs = dict(compression_kwargs) if compression_kwargs is not None else {}
 
         self.specs_: List[ModelSpec] = []
         self.family_boosters_: List[List[Booster]] = []
@@ -966,6 +970,7 @@ class DiverseEnsemble:
         self.family_stats_: List[Dict[str, Any]] = []
         self.total_trees_trained_: int = 0
         self.selected_trees_: int = 0
+        self.compressed_model_: Optional[Any] = None
 
     def _resolved_oblique_density(self, n_num_cols: int) -> Union[float, Tuple[float, ...]]:
         cap = float(n_num_cols)
@@ -1484,7 +1489,36 @@ class DiverseEnsemble:
 
         self.selected_trees_ = int(selected_trees)
         self.timings_["compile_s"] = float(time.perf_counter() - t_comp)
+        self.compressed_model_ = None
+        if self.compression is not None:
+            if res.prediction_space != "raw" or self.unified_booster_ is None:
+                raise FalcataError(
+                    f"DiverseEnsemble compression={self.compression!r} requires a single unified raw-space Booster "
+                    f"(got prediction_space={res.prediction_space!r})."
+                )
+            from .compressor import compress as _compress  # noqa: PLC0415
+
+            t_cmp = time.perf_counter()
+            self.compressed_model_ = _compress(
+                self.unified_booster_,
+                method=self.compression,
+                **self.compression_kwargs,
+            )
+            self.timings_["compress_s"] = float(time.perf_counter() - t_cmp)
         return res
+
+    def compress(self, method: str, **kwargs: Any) -> Any:
+        """Losslessly compress the selected unified Booster of this fitted DiverseEnsemble."""
+        from .compressor import compress as _compress  # noqa: PLC0415
+
+        bst = self.to_booster()
+        t_cmp = time.perf_counter()
+        compressed = _compress(bst, method=method, **kwargs)
+        self.timings_["compress_s"] = float(time.perf_counter() - t_cmp)
+        self.compressed_model_ = compressed
+        if self.selected_uses_oblique_ and self.oblique_pool_ is not None:
+            compressed._pre_transform = self.transform_features
+        return compressed
 
     def _validate_raw_input_width(self, X: Any) -> None:
         expected = getattr(self, "_n_raw_features", None)
@@ -1562,6 +1596,16 @@ class DiverseEnsemble:
                 if self.oblique_pool_ is not None:
                     self._validate_raw_input_width(X)
                     pred_kwargs.setdefault("predict_disable_shape_check", True)
+            if self.compressed_model_ is not None:
+                # Avoid double-applying ObliquePool transform if compressed_model_ carries _pre_transform.
+                saved_pt = self.compressed_model_._pre_transform
+                self.compressed_model_._pre_transform = None
+                try:
+                    return np.asarray(
+                        self.compressed_model_.predict(X_in, raw_score=raw_score, **pred_kwargs), dtype=np.float64
+                    )
+                finally:
+                    self.compressed_model_._pre_transform = saved_pt
             return np.asarray(unified.predict(X_in, raw_score=raw_score, **pred_kwargs), dtype=np.float64)
 
         # Probability or rank space
