@@ -229,6 +229,7 @@ bool CUDAHonestTreeHelper::SplitActiveIndices(
     const bool fixed_separation,
     cudaStream_t stream) {
   if (num_active < 2) {
+    fixed_cache_valid_ = false;
     num_struct_ = num_active;
     num_est_ = 0;
     return false;
@@ -238,6 +239,8 @@ bool CUDAHonestTreeHelper::SplitActiveIndices(
       cached_ratio_ == est_ratio) {
     return (num_struct_ > 0 && num_est_ > 0);
   }
+  // Invalidate cached fixed separation before overwriting the shared partition buffers.
+  fixed_cache_valid_ = false;
 
   const size_t n_u = static_cast<size_t>(num_active);
   if (d_struct_indices_.Size() < n_u) {

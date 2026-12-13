@@ -416,3 +416,90 @@ def test_honest_data_and_voting_parallel_agreement_and_coordinated_fallback(tree
             results[rank] = pred
         assert np.all(np.isfinite(results[0]))
         np.testing.assert_allclose(results[0], results[1], rtol=1e-12, atol=1e-12)
+
+
+@_skip_if_no_cuda
+def test_honest_concurrent_rf_multiclass_and_ensemble_advance_counter():
+    """Batched RF, concurrent multiclass, and batched Ensemble must advance TreeCounters::honest per tree."""
+    rng = np.random.default_rng(818)
+    n = 1200
+    X = rng.normal(size=(n, 6)).astype(np.float32)
+    y_reg = (1.5 * X[:, 0] - 1.0 * X[:, 1] + 0.5 * X[:, 2] + rng.normal(scale=0.4, size=n)).astype(np.float32)
+    y_bin = (y_reg > 0.0).astype(np.float32)
+    y_mc = np.digitize(y_reg, [-0.5, 0.5]).astype(np.float32)
+
+    # 1. Batched RF vs sequential (forest_batched:off) with honest_fixed_separation=False.
+    base_rf = {
+        "device_type": "cuda",
+        "boosting_type": "rf",
+        "objective": "binary",
+        "honest": True,
+        "honest_fixed_separation": False,
+        "honest_ratio_leaf_examples": 0.45,
+        "honest_seed": 17,
+        "bagging_fraction": 0.8,
+        "bagging_freq": 1,
+        "num_leaves": 15,
+        "min_data_in_leaf": 10,
+        "quant_mode": "none",
+        "deterministic": True,
+        "verbose": -1,
+    }
+    p_rf_batched = flc.train(base_rf, flc.Dataset(X, label=y_bin), num_boost_round=8).predict(X)
+    p_rf_seq = flc.train(
+        {**base_rf, "cuda_plan": "auto,forest_batched:off"}, flc.Dataset(X, label=y_bin), num_boost_round=8
+    ).predict(X)
+    p_rf_fixed = flc.train(
+        {**base_rf, "honest_fixed_separation": True}, flc.Dataset(X, label=y_bin), num_boost_round=8
+    ).predict(X)
+    np.testing.assert_allclose(p_rf_batched, p_rf_seq, rtol=1e-6, atol=1e-6)
+    assert not np.allclose(p_rf_batched, p_rf_fixed, atol=1e-4)
+
+    # 2. Concurrent multiclass vs sequential (multiclass_concurrent:off) with honest_fixed_separation=False.
+    base_mc = {
+        "device_type": "cuda",
+        "objective": "multiclass",
+        "num_class": 3,
+        "honest": True,
+        "honest_fixed_separation": False,
+        "honest_ratio_leaf_examples": 0.45,
+        "honest_seed": 29,
+        "num_leaves": 8,
+        "min_data_in_leaf": 10,
+        "learning_rate": 0.1,
+        "quant_mode": "none",
+        "deterministic": True,
+        "verbose": -1,
+    }
+    p_mc_conc = flc.train(base_mc, flc.Dataset(X, label=y_mc), num_boost_round=5).predict(X)
+    p_mc_seq = flc.train(
+        {**base_mc, "cuda_plan": "auto,multiclass_concurrent:off"}, flc.Dataset(X, label=y_mc), num_boost_round=5
+    ).predict(X)
+    p_mc_fixed = flc.train(
+        {**base_mc, "honest_fixed_separation": True}, flc.Dataset(X, label=y_mc), num_boost_round=5
+    ).predict(X)
+    np.testing.assert_allclose(p_mc_conc, p_mc_seq, rtol=1e-6, atol=1e-6)
+    assert not np.allclose(p_mc_conc, p_mc_fixed, atol=1e-4)
+
+    # 3. Batched Ensemble member vs standalone booster with honest_fixed_separation=False.
+    base_ens = {
+        "device_type": "cuda",
+        "objective": "regression",
+        "honest": True,
+        "honest_fixed_separation": False,
+        "honest_ratio_leaf_examples": 0.45,
+        "honest_seed": 41,
+        "num_leaves": 15,
+        "min_data_in_leaf": 10,
+        "learning_rate": 0.1,
+        "quant_mode": "none",
+        "deterministic": True,
+        "verbose": -1,
+    }
+    dtrain = flc.Dataset(X, label=y_reg, params={"device_type": "cuda", "min_data_in_leaf": 10}).construct()
+    ens = flc.Ensemble(params=base_ens, members=flc.Bags(k=2))
+    ens.fit(dtrain, num_boost_round=6)
+    p_standalone = flc.train(base_ens, dtrain, num_boost_round=6).predict(X)
+    p_fixed = flc.train({**base_ens, "honest_fixed_separation": True}, dtrain, num_boost_round=6).predict(X)
+    np.testing.assert_allclose(ens.boosters_[0].predict(X), p_standalone, rtol=1e-6, atol=1e-6)
+    assert not np.allclose(ens.boosters_[0].predict(X), p_fixed, atol=1e-4)

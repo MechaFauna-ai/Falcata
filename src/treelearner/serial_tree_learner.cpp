@@ -183,6 +183,9 @@ void SerialTreeLearner::ResetTrainingDataInner(const Dataset* train_data,
   // initialize data partition
   data_partition_->ResetNumData(num_data_);
   if (reset_multi_val_bin) {
+    honest_orig_used_indices_ = nullptr;
+    honest_orig_num_used_ = 0;
+    honest_est_active_ = false;
     col_sampler_.SetTrainingData(train_data_);
     const int old_num_hist_total_bin = share_state_->num_hist_total_bin();
     const std::vector<uint32_t> old_feature_hist_offsets = share_state_->feature_hist_offsets();
@@ -291,9 +294,15 @@ Tree* SerialTreeLearner::Train(const score_t* gradients, const score_t *hessians
                                       : static_cast<uint64_t>(scaled);
       honest_struct_indices_.reserve(static_cast<size_t>(active_cnt));
       honest_est_indices_.reserve(static_cast<size_t>(active_cnt));
+      const data_size_t* subset_global_ids =
+          (honest_orig_used_indices_ == nullptr && train_data_ != full_train_data_ &&
+           share_state_->bagging_use_indices != nullptr && share_state_->bagging_indices_cnt == active_cnt)
+              ? share_state_->bagging_use_indices
+              : nullptr;
       for (data_size_t i = 0; i < active_cnt; ++i) {
         const data_size_t row = (honest_orig_used_indices_ != nullptr) ? honest_orig_used_indices_[i] : i;
-        const uint64_t h = HonestMix64CPU(key_base ^ (static_cast<uint64_t>(row) * 0x9e3779b97f4a7c15ULL));
+        const data_size_t hash_row = (subset_global_ids != nullptr) ? subset_global_ids[i] : row;
+        const uint64_t h = HonestMix64CPU(key_base ^ (static_cast<uint64_t>(hash_row) * 0x9e3779b97f4a7c15ULL));
         if (h < est_thresh) {
           honest_est_indices_.push_back(row);
         } else {
