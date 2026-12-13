@@ -215,6 +215,9 @@ class NCCLTopology {
     if (num_gpu_ <= 0) {
       return;
     }
+    if (ActiveWorkerTopology() == this) {
+      Log::Fatal("NCCLTopology::DispatchPerDevice cannot be called reentrantly from a worker thread.");
+    }
     if (nccl_aborted_) {
       Log::Fatal("NCCLTopology: communicators were aborted after a prior worker error; cannot dispatch further work.");
     }
@@ -287,6 +290,11 @@ class NCCLTopology {
   bool nccl_aborted() const { return nccl_aborted_; }
 
  private:
+  static const NCCLTopology*& ActiveWorkerTopology() {
+    thread_local const NCCLTopology* active = nullptr;
+    return active;
+  }
+
   void AbortCommunicatorsOnce() noexcept {
     std::call_once(nccl_abort_once_, [this]() {
       for (ncclComm_t comm : nccl_communicators_) {
@@ -362,6 +370,13 @@ class NCCLTopology {
         if (cur_device != device_id) {
           CUDASUCCESS_OR_FATAL(cudaSetDevice(device_id));
         }
+        struct ActiveTopologyGuard {
+          const NCCLTopology* prev;
+          explicit ActiveTopologyGuard(const NCCLTopology* cur) : prev(ActiveWorkerTopology()) {
+            ActiveWorkerTopology() = cur;
+          }
+          ~ActiveTopologyGuard() { ActiveWorkerTopology() = prev; }
+        } active_guard(this);
         task_fn(task_ctx, rank_idx);
       } catch (...) {
         ex = std::current_exception();

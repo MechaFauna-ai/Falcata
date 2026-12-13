@@ -247,7 +247,6 @@ __global__ void UnpackNCCLMinMaxKernel(
   score_t* out_hess_min_block_buffer,
   score_t* out_grad_max_block_buffer,
   score_t* out_hess_max_block_buffer) {
-  PdlLaunchDependents();  // cuda_plan key pdl_level_chain: the next kernel of the chain may get resident
   if (threadIdx.x == 0) {
     out_grad_min_block_buffer[0] = nccl_minmax_buf[0];
     out_hess_min_block_buffer[0] = nccl_minmax_buf[1];

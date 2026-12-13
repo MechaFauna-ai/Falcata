@@ -530,8 +530,15 @@ void NCCLAllReduce(const T* send_buffer, T* recv_buffer, size_t count, ncclDataT
 template <typename T>
 void NCCLAllReduce(const T* send_buffer, T* recv_buffer, size_t count, ncclDataType_t datatype, ncclRedOp_t op, ncclComm_t comm) {
   cudaStream_t nccl_stream = CUDAStreamCreateNonBlocking();
+  // Establish ordering after any prior work queued on the legacy default stream
+  // (stream 0) before launching the collective on the non-blocking NCCL stream.
+  cudaEvent_t default_stream_done = nullptr;
+  CUDASUCCESS_OR_FATAL(cudaEventCreateWithFlags(&default_stream_done, cudaEventDisableTiming));
+  CUDASUCCESS_OR_FATAL(cudaEventRecord(default_stream_done, nullptr));
+  CUDASUCCESS_OR_FATAL(cudaStreamWaitEvent(nccl_stream, default_stream_done, 0));
   NCCLCHECK(ncclAllReduce(reinterpret_cast<const void*>(send_buffer), reinterpret_cast<void*>(recv_buffer), count, datatype, op, comm, nccl_stream));
   CUDASUCCESS_OR_FATAL(cudaStreamSynchronize(nccl_stream));
+  CUDASUCCESS_OR_FATAL(cudaEventDestroy(default_stream_done));
   CUDAStreamDestroy(nccl_stream);
 }
 
@@ -548,11 +555,9 @@ T NCCLAllReduce(T send_value, ncclDataType_t datatype, ncclRedOp_t op, ncclComm_
 
 template <typename T>
 T NCCLAllReduce(T send_value, ncclDataType_t datatype, ncclRedOp_t op, ncclComm_t comm) {
-  CUDAVector<T> send_buffer(1);
-  CopyFromHostToCUDADevice<T>(send_buffer.RawData(), &send_value, 1, __FILE__, __LINE__);
-  NCCLAllReduce<T>(send_buffer.RawDataReadOnly(), send_buffer.RawData(), 1, datatype, op, comm);
-  T recv_value = 0;
-  CopyFromCUDADeviceToHost<T>(&recv_value, send_buffer.RawDataReadOnly(), 1, __FILE__, __LINE__);
+  cudaStream_t nccl_stream = CUDAStreamCreateNonBlocking();
+  const T recv_value = NCCLAllReduce<T>(send_value, datatype, op, comm, nccl_stream);
+  CUDAStreamDestroy(nccl_stream);
   return recv_value;
 }
 

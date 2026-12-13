@@ -132,6 +132,24 @@ TEST(NCCLTopologyWorkerPool, ExceptionPropagationAndRecovery) {
   EXPECT_EQ(slots[0]->ok_runs, 2);
 }
 
+TEST(NCCLTopologyWorkerPool, ReentrantDispatchThrowsWithoutDeadlock) {
+  Falcata::NCCLTopology topology(0, 1, "", 128);
+  struct Slot {
+    int ok_runs = 0;
+  };
+  std::vector<std::unique_ptr<Slot>> slots;
+  slots.emplace_back(new Slot());
+
+  EXPECT_THROW(
+      topology.DispatchPerDevice<Slot>(&slots, [&topology, &slots](Slot*) {
+        topology.DispatchPerDevice<Slot>(&slots, [](Slot*) {});
+      }),
+      std::runtime_error);
+  EXPECT_FALSE(topology.nccl_aborted());
+  topology.DispatchPerDevice<Slot>(&slots, [](Slot* s) { ++s->ok_runs; });
+  EXPECT_EQ(slots[0]->ok_runs, 1);
+}
+
 TEST(NCCLTopologyWorkerPool, NCCLWorkerExceptionAbortsCommunicatorsAndRejectsReuse) {
   if (!Falcata::NcclShim::Available()) {
     GTEST_SKIP() << "libnccl.so.2 is not discoverable on this host";
@@ -620,6 +638,19 @@ TEST(CUDANCCLFoundations, SingleRankNCCLSmokeLeafSplitsAndDiscretizerParity) {
     CopyFromCUDADeviceToHost<int32_t>(out32.data(), d32.RawDataReadOnly(), out32.size(), __FILE__, __LINE__);
     EXPECT_EQ(out32, in32);
     CUDAStreamDestroy(nb);
+
+    // Streamless scalar and pointer NCCLAllReduce overloads (ordered with stream 0 / non-blocking stream).
+    const int32_t scalar_out = Falcata::NCCLAllReduce<int32_t>(42, ncclInt32, ncclSum, comm);
+    EXPECT_EQ(scalar_out, 42);
+    const double scalar_f64 = Falcata::NCCLAllReduce<double>(-3.5, ncclFloat64, ncclSum, comm);
+    EXPECT_DOUBLE_EQ(scalar_f64, -3.5);
+    CUDAVector<double> d_def(2);
+    const std::vector<double> in_def = {7.25, -1.5};
+    CopyFromHostToCUDADevice<double>(d_def.RawData(), in_def.data(), in_def.size(), __FILE__, __LINE__);
+    Falcata::NCCLAllReduce<double>(d_def.RawDataReadOnly(), d_def.RawData(), in_def.size(), ncclFloat64, ncclSum, comm);
+    std::vector<double> out_def(2, 0.0);
+    CopyFromCUDADeviceToHost<double>(out_def.data(), d_def.RawDataReadOnly(), out_def.size(), __FILE__, __LINE__);
+    EXPECT_EQ(out_def, in_def);
   }
 
   std::vector<score_t> grads_host(kNumData);
@@ -719,6 +750,23 @@ TEST(CUDANCCLFoundations, SingleRankNCCLSmokeLeafSplitsAndDiscretizerParity) {
     EXPECT_EQ(nccl_s.sum_of_gradients_hessians, ref_s.sum_of_gradients_hessians);
     EXPECT_DOUBLE_EQ(nccl_s.gain, ref_s.gain);
     EXPECT_DOUBLE_EQ(nccl_s.leaf_value, ref_s.leaf_value);
+  }
+
+  // 4. Reentrant DispatchPerDevice fails loudly instead of deadlocking, and aborted comms are rejected by shim.
+  {
+    std::vector<std::unique_ptr<int>> items;
+    items.emplace_back(new int(0));
+    EXPECT_THROW(
+        topology.DispatchPerDevice<int>(&items, [&topology, &items](int*) {
+          topology.DispatchPerDevice<int>(&items, [](int*) {});
+        }),
+        std::runtime_error);
+    EXPECT_TRUE(topology.nccl_aborted());
+    // Subsequent shim AllReduce on the aborted communicator must fail without dereferencing it.
+    CUDAVector<int32_t> dummy(1);
+    EXPECT_EQ(Falcata::NcclShim::AllReduce(dummy.RawDataReadOnly(), dummy.RawData(), 1,
+                                           ncclInt32, ncclSum, comm, nullptr),
+              ncclInternalError);
   }
 }
 

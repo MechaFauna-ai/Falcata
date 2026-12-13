@@ -489,10 +489,14 @@ void CUDASingleGPUTreeLearner::SyncHistFP32() {
     cuda_histogram_constructor_->DisableHistFP32();
   }
   if (nccl_communicator_ != nullptr) {
-    // Ranks compute hist_fp32_ from rank-local dataset properties (num_data_,
-    // dense/sparse layout, large-bin partitions). Take the cross-rank minimum
-    // so FP32 histograms engage iff every rank agrees.
-    int32_t local_fp32 = cuda_histogram_constructor_->hist_fp32() ? 1 : 0;
+    // Keep fp32 histograms under NCCL opt-in (FALCATA_NCCL_FP32_HIST=1) until
+    // 2xGPU hardware parity verification completes; default stays on verified fp64.
+    // Always run the cross-rank ncclMin consensus so mismatched per-node env vars
+    // cannot diverge or hang in multi-machine runs.
+    const char* nccl_fp32_env = std::getenv("FALCATA_NCCL_FP32_HIST");
+    const bool allow_nccl_fp32 =
+        nccl_fp32_env != nullptr && nccl_fp32_env[0] == '1' && nccl_fp32_env[1] == '\0';
+    int32_t local_fp32 = (allow_nccl_fp32 && cuda_histogram_constructor_->hist_fp32()) ? 1 : 0;
     int32_t global_fp32 = local_fp32;
     if (cuda_nccl_scalar_i32_buf_.Size() < 1) {
       cuda_nccl_scalar_i32_buf_.Resize(1);
@@ -9986,6 +9990,32 @@ void CUDASingleGPUTreeLearner::NCCLReduceLevelHistograms(const int num_pairs) {
     }
   }
   const int valid_pairs = static_cast<int>(host_nccl_valid_pairs_.size());
+  if (FalcataDebug().diag) {
+    int32_t local_meta[4] = {valid_pairs, all_valid_16bit ? 1 : 0, valid_pairs, all_valid_16bit ? 1 : 0};
+    int32_t global_meta[4] = {0, 0, 0, 0};
+    if (cuda_nccl_scalar_i32_buf_.Size() < 4) {
+      SynchronizeCUDAStream(nccl_stream_, __FILE__, __LINE__);
+      cuda_nccl_scalar_i32_buf_.Resize(4);
+    }
+    CopyFromHostToCUDADeviceAsync<int32_t>(
+        cuda_nccl_scalar_i32_buf_.RawData(), local_meta, 4, nccl_stream_, __FILE__, __LINE__);
+    NCCLGroupStart();
+    NCCLAllReduce<int32_t>(
+        cuda_nccl_scalar_i32_buf_.RawDataReadOnly(), cuda_nccl_scalar_i32_buf_.RawData(),
+        2, ncclInt32, ncclMin, nccl_communicator_, nccl_stream_);
+    NCCLAllReduce<int32_t>(
+        cuda_nccl_scalar_i32_buf_.RawDataReadOnly() + 2, cuda_nccl_scalar_i32_buf_.RawData() + 2,
+        2, ncclInt32, ncclMax, nccl_communicator_, nccl_stream_);
+    NCCLGroupEnd();
+    CopyFromCUDADeviceToHostAsync<int32_t>(
+        global_meta, cuda_nccl_scalar_i32_buf_.RawDataReadOnly(), 4, nccl_stream_, __FILE__, __LINE__);
+    SynchronizeCUDAStream(nccl_stream_, __FILE__, __LINE__);
+    if (global_meta[0] != global_meta[2] || global_meta[1] != global_meta[3]) {
+      Log::Fatal("NCCLReduceLevelHistograms: cross-rank compaction mismatch "
+                 "(valid_pairs min=%d max=%d, all_valid_16bit min=%d max=%d)",
+                 global_meta[0], global_meta[2], global_meta[1], global_meta[3]);
+    }
+  }
   if (valid_pairs == 0) {
     global_timer.Stop("CUDASingleGPUTreeLearner::NCCLReduceLevelHistograms");
     return;
