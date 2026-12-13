@@ -22,6 +22,12 @@ def test_compilers_registered() -> None:
         assert name in avail
 
 
+def _skip_if_no_cuda_fil(exc: Exception) -> None:
+    if "USE_CUDA=ON" in str(exc) or "CUDA" in str(exc):
+        pytest.skip(f"CUDA FIL unavailable in this build: {exc}")
+    raise exc
+
+
 @pytest.mark.parametrize("backend", ["compiler-c", "compiler-llvm", "compiler-tensor", "compiler-fil"])
 def test_compilers_exact_parity_binary_and_rf_and_nans(backend: str) -> None:
     rng = np.random.default_rng(42)
@@ -47,7 +53,12 @@ def test_compilers_exact_parity_binary_and_rf_and_nans(backend: str) -> None:
             params.update({"learning_rate": 0.1})
         bst = flc.train(params, flc.Dataset(X_tr, label=y_tr), num_boost_round=25)
 
-        comp = bst.compress(backend)
+        try:
+            comp = bst.compress(backend)
+        except flc.basic.FalcataError as exc:
+            if backend == "compiler-fil":
+                _skip_if_no_cuda_fil(exc)
+            raise
         expected_cls = {
             "compiler-c": CompiledCModel,
             "compiler-llvm": CompiledLlvmModel,
@@ -73,7 +84,12 @@ def test_compilers_regression_exact_parity(backend: str) -> None:
         flc.Dataset(X, label=y),
         num_boost_round=20,
     )
-    comp = flc.compress(bst, backend)
+    try:
+        comp = flc.compress(bst, backend)
+    except flc.basic.FalcataError as exc:
+        if backend == "compiler-fil":
+            _skip_if_no_cuda_fil(exc)
+        raise
     ref = bst.predict(X, device="cpu", num_threads=1)
     np.testing.assert_allclose(comp.predict(X), ref, rtol=1e-6, atol=1e-6)
 
@@ -122,10 +138,17 @@ def test_compilers_train_diverse_ensemble_and_sklearn() -> None:
         seed=42,
     ).fit(X_tr, y_tr)
     orig = ens.predict(X_te)
-    fil = ens.compress("compiler-fil")
-    assert isinstance(fil, CompiledFilGpuModel)
-    np.testing.assert_allclose(fil.predict(X_te), orig, rtol=1e-6, atol=1e-6)
-    np.testing.assert_allclose(ens.predict(X_te), orig, rtol=1e-6, atol=1e-6)
+    try:
+        fil = ens.compress("compiler-fil")
+    except flc.basic.FalcataError as exc:
+        if "USE_CUDA=ON" in str(exc):
+            fil = None
+        else:
+            raise
+    if fil is not None:
+        assert isinstance(fil, CompiledFilGpuModel)
+        np.testing.assert_allclose(fil.predict(X_te), orig, rtol=1e-6, atol=1e-6)
+        np.testing.assert_allclose(ens.predict(X_te), orig, rtol=1e-6, atol=1e-6)
 
     clf = flc.FalcataClassifier(
         max_depth=4,

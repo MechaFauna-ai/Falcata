@@ -8,7 +8,7 @@
 #include <Falcata/utils/log.h>
 #include <Falcata/utils/openmp_wrapper.h>
 
-#if !defined(_WIN32)
+#if !defined(_WIN32) && !defined(LGB_R_BUILD)
 #include <dlfcn.h>
 #include <sys/stat.h>
 #include <sys/types.h>
@@ -209,7 +209,7 @@ bool HasCudaRuntime() {
 }
 
 bool HasGccCompiler() {
-#if defined(_WIN32)
+#if defined(_WIN32) || defined(LGB_R_BUILD)
   return false;
 #else
   const char* path_env = std::getenv("PATH");
@@ -392,7 +392,7 @@ bool ReadPod(const std::string& buf, size_t* off, T* out) {
 }  // namespace
 
 struct AotCCompiledHandle {
-#if !defined(_WIN32)
+#if !defined(_WIN32) && !defined(LGB_R_BUILD)
   void* dl_handle = nullptr;
   PredictBatchF32Fn fn = nullptr;
   std::string temp_dir;
@@ -750,7 +750,7 @@ void AutoCompressorModel::PredictCpuFloat32(const float* data,
       return;
     }
     case CpuBackendKind::kCompilerC:
-#if !defined(_WIN32)
+#if !defined(_WIN32) && !defined(LGB_R_BUILD)
       if (aot_c_ != nullptr && aot_c_->fn != nullptr) {
         aot_c_->fn(data, num_rows, num_cols, raw_score ? 1 : 0, eff_threads, out);
         return;

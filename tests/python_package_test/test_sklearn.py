@@ -565,6 +565,8 @@ def test_subclassing_get_params_works():
         "boosting_type": "gbdt",
         "class_weight": None,
         "colsample_bytree": 1.0,
+        "compression": None,
+        "compression_kwargs": None,
         "importance_type": "split",
         "learning_rate": 0.1,
         "max_depth": -1,

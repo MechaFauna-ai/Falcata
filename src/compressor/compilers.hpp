@@ -113,6 +113,9 @@ class FilGpuModel {
  private:
   friend std::unique_ptr<FilGpuModel> CompileFilGpu(const GBDT& gbdt, FilStats* out_stats);
 
+  FilStats stats_;
+
+#ifdef USE_CUDA
   int num_features_ = 0;
   int num_trees_ = 0;
   double average_divisor_ = 1.0;
@@ -120,7 +123,6 @@ class FilGpuModel {
   double sigmoid_scale_ = 0.0;  // > 0 for binary sigmoid
   std::string objective_str_;
   std::unique_ptr<ObjectiveFunction> objective_;
-  FilStats stats_;
 
   // Opaque device buffers (managed in fil_cuda.cu when USE_CUDA is defined).
   FilNode16* d_nodes_ = nullptr;
@@ -131,6 +133,7 @@ class FilGpuModel {
   mutable size_t d_in_cap_ = 0;
   mutable double* d_out_ = nullptr;
   mutable size_t d_out_cap_ = 0;
+#endif
 };
 
 std::unique_ptr<FilGpuModel> CompileFilGpu(const GBDT& gbdt, FilStats* out_stats = nullptr);

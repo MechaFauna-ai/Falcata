@@ -31,6 +31,13 @@ OBJECTS = \
     boosting/gbdt_prediction.o \
     boosting/prediction_early_stop.o \
     boosting/sample_strategy.o \
+    compressor/add.o \
+    compressor/auto_compressor.o \
+    compressor/born_again.o \
+    compressor/compilers.o \
+    compressor/inspect.o \
+    compressor/lossless_encoding.o \
+    compressor/quickscorer.o \
     io/bin.o \
     io/config.o \
     io/config_auto.o \

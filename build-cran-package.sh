@@ -153,6 +153,7 @@ if ${BUILD_VIGNETTES} ; then
         # For background, see https://github.com/lightgbm-org/LightGBM/pull/3946#pullrequestreview-799415812.
         rm -f ./falcata/src/*.o
         rm -f ./falcata/src/boosting/*.o
+        rm -f ./falcata/src/compressor/*.o
         rm -f ./falcata/src/io/*.o
         rm -f ./falcata/src/metric/*.o
         rm -f ./falcata/src/network/*.o
