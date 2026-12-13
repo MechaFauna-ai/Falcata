@@ -616,9 +616,10 @@ void ScoreHostFeatureFromHist(
       }
     }
   } else {
-    const int cat_start = (d.missing_type == 2u) ? 1 : 0;
+    // Bin 0 is always the unknown/missing categorical bin regardless of missing_type.
+    const int cat_start = 1;
     bool has_missing_cat = false;
-    if (cat_start > 0) {
+    {
       int32_t miss_c = 0;
       for (int u = 0; u < num_level_leaves; ++u) {
         miss_c += hist_c[static_cast<size_t>(u) * static_cast<size_t>(num_bin)];
@@ -644,6 +645,8 @@ void ScoreHostFeatureFromHist(
 
     const bool use_onehot = (static_cast<int>(active_cats.size()) <= config->max_cat_to_onehot);
     const double cat_l2_eff = l2 + (use_onehot ? 0.0 : config->cat_l2);
+    const int32_t min_cat_child =
+        use_onehot ? min_data : std::max<int32_t>(min_data, config->min_data_per_group);
 
     auto eval_subset = [&](const std::vector<uint32_t>& sub) {
       if (sub.empty() || (!has_missing_cat && sub.size() >= active_cats.size())) return;
@@ -663,7 +666,7 @@ void ScoreHostFeatureFromHist(
         const int32_t rc = pcnt - lc;
         if (lc == 0 || rc == 0) continue;
         const double rh = leaf_h[static_cast<size_t>(u)] - lh;
-        if (lc < min_data || rc < min_data || lh < min_hess || rh < min_hess) return;
+        if (lc < min_cat_child || rc < min_cat_child || lh < min_hess || rh < min_hess) return;
         const double rg = leaf_g[static_cast<size_t>(u)] - lg;
         const double pout = leaf_out[static_cast<size_t>(u)];
         const double delta =
@@ -722,14 +725,26 @@ void ScoreHostFeatureFromHist(
       const int max_scan = std::min<int>(has_missing_cat ? n_active : (n_active - 1), config->max_cat_threshold);
       std::vector<uint32_t> subset;
       subset.reserve(static_cast<size_t>(max_scan));
+      int32_t cur_group_cnt = 0;
       for (int k = 0; k < max_scan; ++k) {
-        subset.push_back(static_cast<uint32_t>(active_cats[static_cast<size_t>(k)]));
-        eval_subset(subset);
+        const int cat_bin = active_cats[static_cast<size_t>(k)];
+        subset.push_back(static_cast<uint32_t>(cat_bin));
+        cur_group_cnt += glob_c[static_cast<size_t>(cat_bin)];
+        if (cur_group_cnt >= config->min_data_per_group) {
+          cur_group_cnt = 0;
+          eval_subset(subset);
+        }
       }
       subset.clear();
+      cur_group_cnt = 0;
       for (int k = 0; k < max_scan; ++k) {
-        subset.push_back(static_cast<uint32_t>(active_cats[static_cast<size_t>(n_active - 1 - k)]));
-        eval_subset(subset);
+        const int cat_bin = active_cats[static_cast<size_t>(n_active - 1 - k)];
+        subset.push_back(static_cast<uint32_t>(cat_bin));
+        cur_group_cnt += glob_c[static_cast<size_t>(cat_bin)];
+        if (cur_group_cnt >= config->min_data_per_group) {
+          cur_group_cnt = 0;
+          eval_subset(subset);
+        }
       }
     }
   }

@@ -1552,10 +1552,10 @@ void SerialTreeLearner::TrainOblivious(Tree* tree) {
           }
         }
       } else {
-        // Categorical oblivious split: aggregate category stats globally across level leaves.
-        const int cat_start = (missing_type == MissingType::NaN) ? 1 : 0;
+        // Categorical oblivious split: bin 0 is always the unknown/missing bin regardless of missing_type.
+        const int cat_start = 1;
         bool has_missing_cat = false;
-        if (cat_start > 0) {
+        {
           data_size_t miss_c = 0;
           for (int u = 0; u < num_level_leaves; ++u) {
             miss_c += bin_c[static_cast<size_t>(u) * static_cast<size_t>(num_bin)];
@@ -1583,6 +1583,8 @@ void SerialTreeLearner::TrainOblivious(Tree* tree) {
 
         const bool use_onehot = (static_cast<int>(active_cats.size()) <= config_->max_cat_to_onehot);
         const double cat_extra_l2 = use_onehot ? 0.0 : config_->cat_l2;
+        const data_size_t min_cat_child =
+            use_onehot ? min_data_in_leaf : std::max<data_size_t>(min_data_in_leaf, config_->min_data_per_group);
 
         auto eval_cat_subset = [&](const std::vector<uint32_t>& subset_bins) {
           if (subset_bins.empty() || (!has_missing_cat && subset_bins.size() >= active_cats.size())) {
@@ -1609,7 +1611,7 @@ void SerialTreeLearner::TrainOblivious(Tree* tree) {
               continue;
             }
             const double rh = leaf_sum_h[static_cast<size_t>(lid)] - lh;
-            if (lc < min_data_in_leaf || rc < min_data_in_leaf ||
+            if (lc < min_cat_child || rc < min_cat_child ||
                 lh < min_sum_hess || rh < min_sum_hess) {
               return;
             }
@@ -1676,14 +1678,26 @@ void SerialTreeLearner::TrainOblivious(Tree* tree) {
           const int max_scan = std::min<int>(has_missing_cat ? n_active : (n_active - 1), config_->max_cat_threshold);
           std::vector<uint32_t> subset;
           subset.reserve(static_cast<size_t>(max_scan));
+          data_size_t cur_group_cnt = 0;
           for (int k = 0; k < max_scan; ++k) {
-            subset.push_back(static_cast<uint32_t>(active_cats[static_cast<size_t>(k)]));
-            eval_cat_subset(subset);
+            const int cat_bin = active_cats[static_cast<size_t>(k)];
+            subset.push_back(static_cast<uint32_t>(cat_bin));
+            cur_group_cnt += glob_c[static_cast<size_t>(cat_bin)];
+            if (cur_group_cnt >= config_->min_data_per_group) {
+              cur_group_cnt = 0;
+              eval_cat_subset(subset);
+            }
           }
           subset.clear();
+          cur_group_cnt = 0;
           for (int k = 0; k < max_scan; ++k) {
-            subset.push_back(static_cast<uint32_t>(active_cats[static_cast<size_t>(n_active - 1 - k)]));
-            eval_cat_subset(subset);
+            const int cat_bin = active_cats[static_cast<size_t>(n_active - 1 - k)];
+            subset.push_back(static_cast<uint32_t>(cat_bin));
+            cur_group_cnt += glob_c[static_cast<size_t>(cat_bin)];
+            if (cur_group_cnt >= config_->min_data_per_group) {
+              cur_group_cnt = 0;
+              eval_cat_subset(subset);
+            }
           }
         }
       }

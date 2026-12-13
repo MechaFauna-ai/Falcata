@@ -518,6 +518,7 @@ def test_oblivious_categorical_suffix_scan_random_search_and_cat_l2():
                 "max_depth": 1,
                 "max_cat_threshold": 20,
                 "min_data_in_leaf": 5,
+                "min_data_per_group": 5,
                 "cat_l2": 0.0,
                 "learning_rate": 1.0,
                 "verbose": -1,
@@ -549,6 +550,7 @@ def test_oblivious_categorical_suffix_scan_random_search_and_cat_l2():
                 "cat_random_search": 64,
                 "extra_seed": 7,
                 "min_data_in_leaf": 5,
+                "min_data_per_group": 5,
                 "cat_l2": 0.0,
                 "learning_rate": 1.0,
                 "verbose": -1,
@@ -573,6 +575,7 @@ def test_oblivious_categorical_suffix_scan_random_search_and_cat_l2():
             "max_depth": 1,
             "max_cat_to_onehot": 4,
             "min_data_in_leaf": 5,
+            "min_data_per_group": 5,
             "learning_rate": 1.0,
             "verbose": -1,
         }
@@ -690,3 +693,85 @@ def test_oblivious_single_category_vs_missing_and_bagging_root_count():
         assert float(np.mean(p[X_z[:, 0] > 0.0])) < 0.1
     if "cuda" in z_preds:
         np.testing.assert_allclose(z_preds["cpu"], z_preds["cuda"], rtol=1e-6, atol=1e-6)
+
+    # 4. Categorical bin 0 (unseen/missing) must never enter left subset even when reference
+    #    dataset had no missing values (missing_type == None), and min_data_per_group must be
+    #    enforced on non-one-hot categorical splits.
+    X_ref = np.repeat(np.arange(3, dtype=np.float32), 40)[:, None]
+    y_ref = np.zeros(len(X_ref), dtype=np.float32)
+    dref = flc.Dataset(X_ref, label=y_ref, categorical_feature=[0]).construct()
+    X_unseen = np.concatenate([X_ref, np.full((40, 1), np.nan, dtype=np.float32)], axis=0)
+    y_unseen = np.concatenate([np.zeros(len(X_ref), dtype=np.float32), np.full(40, -10.0, dtype=np.float32)])
+    for dev in devices:
+        # With default max_cat_to_onehot=4, one-hot never emits bin 0 into the threshold bitset,
+        # so eval predictions agree with cached training predictions (no empty bitset mismatch).
+        dtr_oh = flc.Dataset(X_unseen, label=y_unseen, reference=dref, categorical_feature=[0])
+        ev: dict = {}
+        bst_oh = flc.train(
+            {
+                "device_type": dev,
+                "objective": "regression",
+                "metric": "l2",
+                "boost_from_average": False,
+                "tree_growth": "oblivious",
+                "max_depth": 1,
+                "min_data_in_leaf": 5,
+                "learning_rate": 1.0,
+                "verbose": -1,
+            },
+            dtr_oh,
+            num_boost_round=1,
+            valid_sets=[dtr_oh],
+            valid_names=["train"],
+            callbacks=[flc.record_evaluation(ev)],
+        )
+        p_oh = bst_oh.predict(X_unseen)
+        np.testing.assert_allclose(float(np.mean((p_oh - y_unseen) ** 2)), ev["train"]["l2"][-1], rtol=1e-5, atol=1e-5)
+        assert float(np.mean(p_oh[-40:])) < -3.0
+
+        # With grouped search (max_cat_to_onehot=1), the full {0, 1, 2} subset isolates missing rows at -10.
+        dtr = flc.Dataset(X_unseen, label=y_unseen, reference=dref, categorical_feature=[0])
+        bst = flc.train(
+            {
+                "device_type": dev,
+                "objective": "regression",
+                "boost_from_average": False,
+                "tree_growth": "oblivious",
+                "max_depth": 1,
+                "max_cat_to_onehot": 1,
+                "min_data_in_leaf": 5,
+                "min_data_per_group": 5,
+                "cat_l2": 0.0,
+                "learning_rate": 1.0,
+                "verbose": -1,
+            },
+            dtr,
+            num_boost_round=1,
+        )
+        p = bst.predict(X_unseen)
+        assert float(np.mean(p[-40:])) < -9.0
+        assert abs(float(np.mean(p[:-40]))) < 0.5
+
+    cats_grp = np.repeat(np.arange(10, dtype=np.float32), 20)[:, None]
+    y_grp = np.where(cats_grp[:, 0] == 0, 5.0, 0.0).astype(np.float32)
+    for dev in devices:
+        for rnd_trials in (0, 100):
+            bst = flc.train(
+                {
+                    "device_type": dev,
+                    "objective": "regression",
+                    "boost_from_average": False,
+                    "tree_growth": "oblivious",
+                    "max_depth": 1,
+                    "max_cat_to_onehot": 4,
+                    "cat_random_search": rnd_trials,
+                    "min_data_in_leaf": 5,
+                    "min_data_per_group": 1000,
+                    "learning_rate": 1.0,
+                    "verbose": -1,
+                },
+                flc.Dataset(cats_grp, label=y_grp, categorical_feature=[0]),
+                num_boost_round=1,
+            )
+            # With only 200 rows and min_data_per_group=1000, non-onehot split must not occur.
+            assert "leaf_value" in bst.dump_model()["tree_info"][0]["tree_structure"]
