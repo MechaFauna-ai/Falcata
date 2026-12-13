@@ -2,6 +2,7 @@
  * Copyright (c) 2026 Falcata contributors. All rights reserved.
  * Licensed under the MIT License. See LICENSE file in the project root for license information.
  */
+#include <Falcata/boosting.h>
 #include <Falcata/c_api.h>
 #include <gtest/gtest.h>
 
@@ -13,6 +14,7 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <memory>
 #include <random>
 #include <string>
 #include <vector>
@@ -343,6 +345,163 @@ TEST(EmbeddedObliqueBooster, CPUDenseFastColumnarSerializationAndMergeParity) {
       EXPECT_NEAR(b_out0[static_cast<size_t>(r)], expected[static_cast<size_t>(r)], 1e-12);
       EXPECT_NEAR(b_out1[static_cast<size_t>(r)], expected[static_cast<size_t>(r)], 1e-12);
     }
+
+    // 9) Pool replacement & clear-then-set invalidation on CUDA device cache
+    std::vector<double> alt_weights = pool.weights;
+    for (double& vw : alt_weights) {
+      vw = -vw * 1.5;
+    }
+    ASSERT_EQ(FLC_BoosterSetObliquePool(emb_bst.handle, p_raw, k_proj, pool.offsets.data(), pool.cols.data(),
+                                        alt_weights.data(), pool.center.data(), pool.scale.data()),
+              0)
+        << FLC_GetLastError();
+    std::vector<double> cpu_alt(static_cast<size_t>(n_te)), cuda_alt(static_cast<size_t>(n_te));
+    ASSERT_EQ(FLC_BoosterPredictForMat(emb_bst.handle, X_te.data(), C_API_DTYPE_FLOAT32, n_te, p_raw, 1,
+                                       C_API_PREDICT_NORMAL, 0, 0, "", &out_len, cpu_alt.data()),
+              0);
+    ASSERT_EQ(FLC_BoosterPredictForMatCUDA(emb_bst.handle, X_te.data(), C_API_DTYPE_FLOAT32, n_te, p_raw, p_raw, 1,
+                                           0, nullptr, C_API_PREDICT_NORMAL, 0, 0, "", 1,
+                                           &out_len, cuda_alt.data(), nullptr),
+              0)
+        << FLC_GetLastError();
+    for (int32_t r = 0; r < n_te; ++r) {
+      EXPECT_DOUBLE_EQ(cuda_alt[static_cast<size_t>(r)], cpu_alt[static_cast<size_t>(r)]) << "CUDA replaced pool row " << r;
+    }
+    ASSERT_EQ(FLC_BoosterClearObliquePool(emb_bst.handle), 0);
+    ASSERT_EQ(FLC_BoosterSetObliquePool(emb_bst.handle, p_raw, k_proj, pool.offsets.data(), pool.cols.data(),
+                                        pool.weights.data(), pool.center.data(), pool.scale.data()),
+              0);
+    ASSERT_EQ(FLC_BoosterPredictForMatCUDA(emb_bst.handle, X_te.data(), C_API_DTYPE_FLOAT32, n_te, p_raw, p_raw, 1,
+                                           0, nullptr, C_API_PREDICT_NORMAL, 0, 0, "", 1,
+                                           &out_len, cuda_preds.data(), nullptr),
+              0);
+    for (int32_t r = 0; r < n_te; ++r) {
+      EXPECT_DOUBLE_EQ(cuda_preds[static_cast<size_t>(r)], expected[static_cast<size_t>(r)]) << "CUDA re-set pool row " << r;
+    }
   }
 #endif  // USE_CUDA
+
+  // 10) Clone preserves embedded oblique pool
+  BoosterGuard cloned;
+  ASSERT_EQ(FLC_BoosterClone(reloaded.handle, 0, -1, &cloned.handle), 0) << FLC_GetLastError();
+  int cloned_has = 0, cloned_raw = 0, cloned_proj = 0;
+  ASSERT_EQ(FLC_BoosterHasObliquePool(cloned.handle, &cloned_has, &cloned_raw, &cloned_proj), 0);
+  EXPECT_EQ(cloned_has, 1);
+  EXPECT_EQ(cloned_raw, p_raw);
+  EXPECT_EQ(cloned_proj, k_proj);
+  std::vector<double> cloned_preds(static_cast<size_t>(n_te));
+  ASSERT_EQ(FLC_BoosterPredictForMat(cloned.handle, X_te.data(), C_API_DTYPE_FLOAT32, n_te, p_raw, 1,
+                                     C_API_PREDICT_NORMAL, 0, 0, "", &out_len, cloned_preds.data()),
+            0);
+  for (int32_t r = 0; r < n_te; ++r) {
+    EXPECT_DOUBLE_EQ(cloned_preds[static_cast<size_t>(r)], expected[static_cast<size_t>(r)]);
+  }
+
+  // 11) If-else export refuses embedded oblique pool
+  {
+    std::unique_ptr<Falcata::Boosting> raw_boost(Falcata::Boosting::CreateBoosting("gbdt", nullptr, "cpu", 0));
+    ASSERT_TRUE(raw_boost->LoadModelFromString(emb_str.c_str(), emb_str.size()));
+    EXPECT_THROW(raw_boost->ModelToIfElse(-1), std::exception);
+  }
+}
+
+TEST(EmbeddedObliqueBooster, MalformedSerializationAndSetValidationErrors) {
+  const int32_t n_tr = 120;
+  const int32_t p_raw = 4;
+  const int32_t k_proj = 3;
+  const int32_t p_aug = p_raw + k_proj;
+  std::mt19937 rng(91);
+  std::normal_distribution<float> dist(0.0f, 1.0f);
+  std::vector<float> X(static_cast<size_t>(n_tr) * static_cast<size_t>(p_aug));
+  std::vector<float> y(static_cast<size_t>(n_tr));
+  for (int32_t r = 0; r < n_tr; ++r) {
+    for (int32_t c = 0; c < p_aug; ++c) {
+      X[static_cast<size_t>(r) * static_cast<size_t>(p_aug) + static_cast<size_t>(c)] = dist(rng);
+    }
+    y[static_cast<size_t>(r)] = X[static_cast<size_t>(r) * static_cast<size_t>(p_aug)];
+  }
+  DatasetHandle ds = nullptr;
+  ASSERT_EQ(FLC_DatasetCreateFromMat(X.data(), C_API_DTYPE_FLOAT32, n_tr, p_aug, 1,
+                                     "verbose=-1 min_data_in_leaf=5", nullptr, &ds),
+            0);
+  ASSERT_EQ(FLC_DatasetSetField(ds, "label", y.data(), n_tr, C_API_DTYPE_FLOAT32), 0);
+  BoosterGuard bst;
+  ASSERT_EQ(FLC_BoosterCreate(ds, "objective=regression device_type=cpu num_leaves=7 verbose=-1", &bst.handle), 0);
+  int finished = 0;
+  for (int it = 0; it < 4; ++it) {
+    ASSERT_EQ(FLC_BoosterUpdateOneIter(bst.handle, &finished), 0);
+  }
+  FLC_DatasetFree(ds);
+
+  // Bad offsets rejected before reading proj_cols/proj_weights
+  std::vector<double> center(static_cast<size_t>(p_raw), 0.0);
+  std::vector<double> scale(static_cast<size_t>(p_raw), 1.0);
+  int64_t bad_nonzero_start[4] = {1, 2, 3, 4};
+  EXPECT_NE(FLC_BoosterSetObliquePool(bst.handle, p_raw, k_proj, bad_nonzero_start, nullptr, nullptr,
+                                      center.data(), scale.data()),
+            0);
+  int64_t bad_decreasing[4] = {0, 3, 2, 4};
+  EXPECT_NE(FLC_BoosterSetObliquePool(bst.handle, p_raw, k_proj, bad_decreasing, nullptr, nullptr,
+                                      center.data(), scale.data()),
+            0);
+
+  // Attach valid pool and serialize
+  int64_t ok_offsets[4] = {0, 2, 3, 4};
+  int32_t ok_cols[4] = {0, 1, 2, 3};
+  double ok_weights[4] = {1.0, -1.0, 0.5, 0.25};
+  ASSERT_EQ(FLC_BoosterSetObliquePool(bst.handle, p_raw, k_proj, ok_offsets, ok_cols, ok_weights,
+                                      center.data(), scale.data()),
+            0);
+  int64_t buf_len = 0;
+  ASSERT_EQ(FLC_BoosterSaveModelToString(bst.handle, 0, 0, 0, 0, &buf_len, nullptr), 0);
+  std::string valid_str(static_cast<size_t>(buf_len), '\0');
+  ASSERT_EQ(FLC_BoosterSaveModelToString(bst.handle, 0, 0, 0, buf_len, &buf_len, &valid_str[0]), 0);
+  valid_str.resize(static_cast<size_t>(buf_len - 1));
+
+  auto expect_load_fails = [](const std::string& bad_model) {
+    BoosterHandle h = nullptr;
+    int iters = 0;
+    EXPECT_NE(FLC_BoosterLoadModelFromString(bad_model.c_str(), &iters, &h), 0);
+    if (h != nullptr) FLC_BoosterFree(h);
+  };
+
+  // Bad version
+  {
+    std::string s = valid_str;
+    auto pos = s.find("version=1\n");
+    ASSERT_NE(pos, std::string::npos);
+    s.replace(pos, 10, "version=99\n");
+    expect_load_fails(s);
+  }
+  // Unknown key
+  {
+    std::string s = valid_str;
+    auto pos = s.find("version=1\n");
+    ASSERT_NE(pos, std::string::npos);
+    s.insert(pos + 10, "unknown_key=123\n");
+    expect_load_fails(s);
+  }
+  // Unterminated oblique_pool section
+  {
+    std::string s = valid_str;
+    auto pos = s.find("end of oblique_pool");
+    ASSERT_NE(pos, std::string::npos);
+    s.erase(pos);
+    expect_load_fails(s);
+  }
+  // Length mismatch in center
+  {
+    std::string s = valid_str;
+    auto pos = s.find("center=0 0 0 0\n");
+    ASSERT_NE(pos, std::string::npos);
+    s.replace(pos, 15, "center=0 0\n");
+    expect_load_fails(s);
+  }
+  // Duplicate oblique_pool section
+  {
+    auto pos = valid_str.find("\noblique_pool:\n");
+    ASSERT_NE(pos, std::string::npos);
+    std::string s = valid_str + valid_str.substr(pos);
+    expect_load_fails(s);
+  }
 }

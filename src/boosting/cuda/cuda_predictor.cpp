@@ -589,9 +589,6 @@ class CUDAPredictor::Scratch {
       CUDASUCCESS_OR_FATAL(cudaStreamSynchronize(stream));
       buf->ResizeDiscard(bytes);
     }
-    if (use == 4) {
-      RecordContribStream(stream);
-    }
     return buf->RawData();
   }
 
@@ -695,13 +692,14 @@ class CUDAPredictor::Scratch {
         }
         synced_contrib = true;
       }
-      // Cap persistently retained TreeSHAP global scratch (use == 3) and oblique augmented scratch (use == 4)
-      // at 128 MiB per lane so a one-off huge call does not pin device memory across unrelated predictions.
-      constexpr size_t kMaxRetainedScratchBytes = size_t(128) << 20;
+      // Cap persistently retained TreeSHAP global scratch (use == 3) at 128 MiB per lane so a one-off huge
+      // deep-tree call does not pin up to 2 GiB of device memory across unrelated predictions.
+      // Oblique augmented input scratch (use == 4) is bounded by chunk budget like in_buf (use == 1) and
+      // released in Invalidate() / ~CUDAPredictor().
+      constexpr size_t kMaxRetainedContribBytes = size_t(128) << 20;
       for (auto& kv : owner_->scratch_) {
-        const int use = std::get<2>(kv.first);
-        if (std::get<0>(kv.first) == device_ && (use == 3 || use == 4) && kv.second != nullptr &&
-            kv.second->Size() > kMaxRetainedScratchBytes) {
+        if (std::get<0>(kv.first) == device_ && std::get<2>(kv.first) == 3 && kv.second != nullptr &&
+            kv.second->Size() > kMaxRetainedContribBytes) {
           if (!synced_contrib) {
             for (cudaStream_t st : contrib_streams_) {
               cudaStreamSynchronize(st);
@@ -1718,8 +1716,11 @@ void CUDAPredictor::Predict(const Boosting* boosting, const Boosting::PredictRan
     if (dev_oblique != nullptr) {
       const size_t aug_row_bytes = std::max<size_t>(1, static_cast<size_t>(aug_cols)) * elem;
       constexpr size_t kMaxDeviceObliqueChunkBytes = size_t(128) << 20;
-      const int64_t dev_chunk_rows = std::max<int64_t>(
-          1, std::min<int64_t>(req.num_row, static_cast<int64_t>(kMaxDeviceObliqueChunkBytes / aug_row_bytes)));
+      int64_t dev_chunk_rows = std::max<int64_t>(
+          1, std::min<int64_t>(req.num_row, static_cast<int64_t>((kMaxDeviceObliqueChunkBytes - 1) / aug_row_bytes)));
+      if (FalcataDebug().predict_chunk_rows > 0) {
+        dev_chunk_rows = std::min<int64_t>(req.num_row, FalcataDebug().predict_chunk_rows);
+      }
       const size_t aug_bytes = static_cast<size_t>(dev_chunk_rows) * aug_row_bytes + 1;
       char* aug_buf = reinterpret_cast<char*>(scratch.Get(aug_bytes, 0, stream, 4));
       stats->scratch_bytes += static_cast<int64_t>(aug_bytes);

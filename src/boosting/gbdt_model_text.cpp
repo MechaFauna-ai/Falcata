@@ -391,6 +391,10 @@ void GBDT::GetSplitThresholds(int start_iteration,
 }
 
 std::string GBDT::ModelToIfElse(int num_iteration) const {
+  if (oblique_pool_ != nullptr) {
+    Log::Fatal("if-else model export does not support embedded oblique pools. "
+               "Use native Falcata prediction instead.");
+  }
   if (leaf_value_dim_ > 1) {
     Log::Fatal(
         "if-else model export does not support vector leaves "

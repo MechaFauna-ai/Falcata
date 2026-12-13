@@ -7,6 +7,7 @@
 #include <Falcata/c_api.h>
 #include <Falcata/oblique_pool.h>
 
+#include <cinttypes>
 #include <memory>
 #include <utility>
 
@@ -118,10 +119,17 @@ int FLC_BoosterSetObliquePool(BoosterHandle handle,
   if (proj_offsets == nullptr || center == nullptr || scale == nullptr) {
     Falcata::Log::Fatal("FLC_BoosterSetObliquePool: proj_offsets, center, and scale must not be null");
   }
-  const int64_t total_terms = proj_offsets[num_proj];
-  if (total_terms < 0) {
-    Falcata::Log::Fatal("FLC_BoosterSetObliquePool: negative total terms");
+  if (proj_offsets[0] != 0) {
+    Falcata::Log::Fatal("FLC_BoosterSetObliquePool: proj_offsets[0] (%" PRId64 ") must be 0", proj_offsets[0]);
   }
+  constexpr int64_t kMaxTotalTerms = static_cast<int64_t>(1) << 30;
+  for (int32_t k = 0; k < num_proj; ++k) {
+    if (proj_offsets[k + 1] < proj_offsets[k] || proj_offsets[k + 1] > kMaxTotalTerms) {
+      Falcata::Log::Fatal("FLC_BoosterSetObliquePool: invalid proj_offsets[%d]=%" PRId64 " (prev=%" PRId64 ")",
+                          k + 1, proj_offsets[k + 1], proj_offsets[k]);
+    }
+  }
+  const int64_t total_terms = proj_offsets[num_proj];
   if (total_terms > 0 && (proj_cols == nullptr || proj_weights == nullptr)) {
     Falcata::Log::Fatal("FLC_BoosterSetObliquePool: proj_cols and proj_weights must not be null when total_terms > 0");
   }

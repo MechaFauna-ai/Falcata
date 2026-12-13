@@ -690,5 +690,159 @@ def test_embedded_oblique_booster_cuda_host_and_device_parity():
             out_dev = emb_bst.predict(t_f32, device="cuda", deterministic=True)
             out_np = out_dev.cpu().numpy() if hasattr(out_dev, "cpu") else np.asarray(out_dev)
             np.testing.assert_array_equal(out_np, cpu_f32)
+            out_contrib_dev = emb_bst.predict(t_f32, pred_contrib=True, device="cuda")
+            out_contrib_np = (
+                out_contrib_dev.cpu().numpy() if hasattr(out_contrib_dev, "cpu") else np.asarray(out_contrib_dev)
+            )
+            np.testing.assert_allclose(out_contrib_np, cpu_contrib, rtol=1e-12, atol=1e-12)
     except ImportError:
         pass
+
+    # Multi-chunk CUDA (both host lanes and on-device chunks, including pred_contrib)
+    import os  # noqa: PLC0415
+    import subprocess  # noqa: PLC0415
+    import sys  # noqa: PLC0415
+
+    script = "\n".join(
+        [
+            "import numpy as np, falcata as lgb",
+            "from falcata.oblique import ObliquePool",
+            "rng = np.random.default_rng(131)",
+            "X_tr = rng.normal(size=(300, 10)).astype(np.float32)",
+            "X_te = rng.normal(size=(130, 10)).astype(np.float32)",
+            "y = (X_tr[:, 0] - X_tr[:, 1] > 0).astype(np.float32)",
+            "pool = ObliquePool(num_projections=12, density=3.0, seed=5).fit(X_tr)",
+            "bst = lgb.train({'objective': 'binary', 'device_type': 'cuda', 'num_leaves': 15, 'verbose': -1}, lgb.Dataset(pool.transform(X_tr), label=y), num_boost_round=10)",
+            "emb = lgb.Booster(model_str=bst.model_to_string()).set_oblique_pool(pool)",
+            "cpu_p = emb.predict(X_te, device='cpu')",
+            "cpu_c = emb.predict(X_te, pred_contrib=True, device='cpu')",
+            "np.testing.assert_array_equal(emb.predict(X_te, device='cuda', deterministic=True), cpu_p)",
+            "assert emb.cuda_predict_stats['num_chunks'] >= 4",
+            "np.testing.assert_allclose(emb.predict(X_te, pred_contrib=True, device='cuda'), cpu_c, rtol=1e-12, atol=1e-12)",
+            "assert emb.cuda_predict_stats['num_chunks'] >= 4",
+            "try:",
+            "    import torch",
+            "    if torch.cuda.is_available():",
+            "        t = torch.from_numpy(X_te).cuda()",
+            "        np.testing.assert_array_equal(emb.predict(t, device='cuda', deterministic=True).cpu().numpy(), cpu_p)",
+            "        assert emb.cuda_predict_stats['num_chunks'] >= 4",
+            "        np.testing.assert_allclose(emb.predict(t, pred_contrib=True, device='cuda').cpu().numpy(), cpu_c, rtol=1e-12, atol=1e-12)",
+            "        assert emb.cuda_predict_stats['num_chunks'] >= 4",
+            "except ImportError:",
+            "    pass",
+        ]
+    )
+    env = dict(os.environ, FALCATA_DEBUG="predict_chunk_rows=32")
+    proc = subprocess.run([sys.executable, "-c", script], env=env, capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, f"Multi-chunk CUDA failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+
+
+def test_embedded_oblique_booster_edge_cases_and_formats(tmp_path):
+    """Covers CSC, float16/int16, wide >1024 raw features, file predict, zero_terms, init_model/refit, and sklearn."""
+    from scipy import sparse  # noqa: PLC0415
+
+    rng = np.random.default_rng(203)
+    n_tr, n_te, p_raw, k_proj = 240, 48, 8, 10
+    X_tr = rng.normal(size=(n_tr, p_raw)).astype(np.float32)
+    X_te = rng.normal(size=(n_te, p_raw)).astype(np.float32)
+    y_tr = (X_tr[:, 0] - 0.6 * X_tr[:, 2] + 0.3 * X_tr[:, 5] > 0.0).astype(np.float32)
+
+    pool = ObliquePool(num_projections=k_proj, density=3.0, seed=19).fit(X_tr)
+    X_tr_aug = pool.transform(X_tr)
+    ref_bst = lgb.train(
+        {"objective": "binary", "device_type": "cpu", "num_leaves": 15, "verbose": -1},
+        lgb.Dataset(X_tr_aug, label=y_tr),
+        num_boost_round=12,
+    )
+    emb_bst = lgb.Booster(model_str=ref_bst.model_to_string()).set_oblique_pool(pool)
+    expected_f32 = ref_bst.predict(pool.transform(X_te), device="cpu")
+
+    # CSC sparse input
+    np.testing.assert_allclose(
+        emb_bst.predict(sparse.csc_matrix(X_te), device="cpu"), expected_f32, rtol=1e-12, atol=1e-12
+    )
+
+    # float16 and int16 inputs on CPU
+    X_te_f16 = X_te.astype(np.float16)
+    expected_f16 = ref_bst.predict(pool.transform(X_te_f16.astype(np.float32)), device="cpu")
+    np.testing.assert_allclose(emb_bst.predict(X_te_f16, device="cpu"), expected_f16, rtol=1e-12, atol=1e-12)
+    X_te_i16 = np.round(X_te * 10.0).astype(np.int16)
+    expected_i16 = ref_bst.predict(pool.transform(X_te_i16.astype(np.float32)), device="cpu")
+    np.testing.assert_allclose(emb_bst.predict(X_te_i16, device="cpu"), expected_i16, rtol=1e-12, atol=1e-12)
+
+    # Duplicate raw_col_indices rejected; zero_terms rejected when trees split on oblique columns
+    with pytest.raises(ValueError, match="duplicate column indices"):
+        emb_bst.set_oblique_pool(pool, num_raw_features=p_raw, raw_col_indices=[0, 0, 2, 3, 4, 5, 6, 7])
+    with pytest.raises(ValueError, match="zero_terms=True cannot be used"):
+        emb_bst.set_oblique_pool(pool, zero_terms=True)
+
+    # init_model and refit raise clear actionable errors
+    with pytest.raises(lgb.basic.FalcataError, match="init_model is not supported directly"):
+        lgb.train(
+            {"objective": "binary", "device_type": "cpu", "verbose": -1},
+            lgb.Dataset(X_tr_aug, label=y_tr),
+            num_boost_round=2,
+            init_model=emb_bst,
+        )
+    with pytest.raises(lgb.basic.FalcataError, match="refit\\(\\) is not supported directly"):
+        emb_bst.refit(X_te, (y_tr[:n_te] > 0.5).astype(np.float32))
+
+    # zero_terms=True succeeds when trees only split on raw features (CPU and CUDA)
+    ref_raw_only = lgb.train(
+        {
+            "objective": "binary",
+            "device_type": "cpu",
+            "num_leaves": 7,
+            "interaction_constraints": [[0, 1, 2, 3, 4, 5, 6, 7]],
+            "feature_contri": [1.0] * p_raw + [0.0] * k_proj,
+            "verbose": -1,
+        },
+        lgb.Dataset(X_tr_aug, label=y_tr),
+        num_boost_round=5,
+    )
+    if int(np.sum(ref_raw_only.feature_importance(importance_type="split")[p_raw:])) == 0:
+        zt_bst = lgb.Booster(model_str=ref_raw_only.model_to_string()).set_oblique_pool(pool, zero_terms=True)
+        zt_expected = ref_raw_only.predict(pool.transform(X_te), device="cpu")
+        np.testing.assert_array_equal(zt_bst.predict(X_te, device="cpu"), zt_expected)
+        if lgb.basic._cuda_predictor_usable():
+            np.testing.assert_array_equal(zt_bst.predict(X_te, device="cuda", deterministic=True), zt_expected)
+
+    # File predict (no header, with header, and missing raw feature in header rejected)
+    no_hdr_file = tmp_path / "raw_no_hdr.csv"
+    np.savetxt(no_hdr_file, X_te, delimiter=",", fmt="%.8g")
+    np.testing.assert_allclose(
+        emb_bst.predict(str(no_hdr_file), data_has_header=False), expected_f32, rtol=1e-6, atol=1e-6
+    )
+    hdr_file = tmp_path / "raw_hdr.csv"
+    hdr_cols = [f"Column_{i}" for i in range(p_raw)]
+    np.savetxt(hdr_file, X_te, delimiter=",", header=",".join(hdr_cols), comments="", fmt="%.8g")
+    np.testing.assert_allclose(emb_bst.predict(str(hdr_file), data_has_header=True), expected_f32, rtol=1e-6, atol=1e-6)
+    bad_hdr_file = tmp_path / "raw_bad_hdr.csv"
+    np.savetxt(bad_hdr_file, X_te[:, :-1], delimiter=",", header=",".join(hdr_cols[:-1]), comments="", fmt="%.8g")
+    with pytest.raises(lgb.basic.FalcataError, match="missing from data file header"):
+        emb_bst.predict(str(bad_hdr_file), data_has_header=True)
+
+    # Wide raw feature count (> kMaxStackNormCols = 1024 -> exercises non-stack path)
+    p_wide = 1100
+    X_w_tr = rng.normal(size=(80, p_wide)).astype(np.float32)
+    X_w_te = rng.normal(size=(16, p_wide)).astype(np.float32)
+    y_w = (X_w_tr[:, 0] + X_w_tr[:, 1050] > 0.0).astype(np.float32)
+    pool_w = ObliquePool(num_projections=8, density=4.0, seed=31).fit(X_w_tr)
+    ref_w = lgb.train(
+        {"objective": "binary", "device_type": "cpu", "num_leaves": 7, "verbose": -1},
+        lgb.Dataset(pool_w.transform(X_w_tr), label=y_w),
+        num_boost_round=6,
+    )
+    emb_w = lgb.Booster(model_str=ref_w.model_to_string()).set_oblique_pool(pool_w)
+    np.testing.assert_array_equal(
+        emb_w.predict(X_w_te, device="cpu"), ref_w.predict(pool_w.transform(X_w_te), device="cpu")
+    )
+
+    # sklearn wrapper respects raw feature count once oblique pool is embedded
+    clf = lgb.LGBMClassifier(n_estimators=8, num_leaves=7, verbose=-1)
+    clf.fit(X_tr_aug, (y_tr > 0.5).astype(int))
+    clf_expected = clf.predict_proba(pool.transform(X_te))
+    clf.booster_.set_oblique_pool(pool)
+    assert clf.n_features_ == p_raw
+    assert clf.n_features_in_ == p_raw
+    np.testing.assert_array_equal(clf.predict_proba(X_te), clf_expected)

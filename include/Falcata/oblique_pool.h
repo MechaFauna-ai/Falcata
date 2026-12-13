@@ -35,7 +35,7 @@ namespace Falcata {
  */
 struct EmbeddedObliquePool {
   static constexpr int kFormatVersion = 1;
-  static constexpr int32_t kMaxStackNormCols = 4096;
+  static constexpr int32_t kMaxStackNormCols = 1024;
 
   int32_t num_raw_features = 0;
   int32_t num_proj = 0;
@@ -180,7 +180,7 @@ struct EmbeddedObliquePool {
     const float* scl = scale_f32.data();
 
     if (num_raw_features <= kMaxStackNormCols &&
-        static_cast<int64_t>(referenced_cols.size()) <= static_cast<int64_t>(proj_cols.size())) {
+        static_cast<int64_t>(referenced_cols.size()) < static_cast<int64_t>(proj_cols.size())) {
       float norm_buf[kMaxStackNormCols];
       for (int32_t c : referenced_cols) {
         norm_buf[c] = NormalizeScalar(raw_row[c], ctr[c], scl[c]);

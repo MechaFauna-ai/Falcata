@@ -2565,6 +2565,13 @@ class _InnerPredictor:
         )
         return out_cur_iter.value
 
+    @property
+    def has_oblique_pool(self) -> bool:
+        """Return True if this predictor has an embedded oblique projection pool."""
+        out_has = ctypes.c_int(0)
+        _safe_call(_LIB.FLC_BoosterHasObliquePool(self._handle, ctypes.byref(out_has), None, None))
+        return out_has.value != 0
+
 
 class Dataset:
     """
@@ -7844,6 +7851,11 @@ class Booster:
             # below would otherwise fail with an opaque metadata-inconsistency
             # error
             raise FalcataError("refit() is unsupported for vector-leaf models.")
+        if self.has_oblique_pool:
+            raise FalcataError(
+                "refit() is not supported directly on a Booster with an embedded oblique pool; "
+                "call clear_oblique_pool(), refit on the transformed features, and re-attach with set_oblique_pool()."
+            )
         if self.__set_objective_to_none:
             raise FalcataError("Cannot refit due to null objective function.")
         if dataset_params is None:
@@ -8086,6 +8098,8 @@ class Booster:
                 )
             if np.any(col_map < 0) or np.any(col_map >= n_raw):
                 raise ValueError(f"raw_col_indices entries must lie in [0, {n_raw})")
+            if len(np.unique(col_map)) != pool_n_feat:
+                raise ValueError("raw_col_indices must not contain duplicate column indices")
         elif n_raw != pool_n_feat:
             raise ValueError(
                 f"raw_col_indices is required when num_raw_features ({n_raw}) != pool.num_features_ ({pool_n_feat})"
@@ -8096,16 +8110,26 @@ class Booster:
         center = np.zeros(n_raw, dtype=np.float64)
         scale = np.ones(n_raw, dtype=np.float64)
         if zero_terms:
+            split_imp = self.feature_importance(importance_type="split")
+            if n_raw + n_proj <= len(split_imp) and int(np.sum(split_imp[n_raw : n_raw + n_proj])) > 0:
+                raise ValueError("zero_terms=True cannot be used when trees still split on oblique projection columns.")
             offsets = np.zeros(n_proj + 1, dtype=np.int64)
             cols = np.empty(0, dtype=np.int32)
             weights = np.empty(0, dtype=np.float64)
         else:
+            pool_center = np.asarray(pool.center_, dtype=np.float64)
+            pool_scale = np.asarray(pool.scale_, dtype=np.float64)
+            if pool_center.shape != (pool_n_feat,) or pool_scale.shape != (pool_n_feat,):
+                raise ValueError(
+                    f"pool.center_ {pool_center.shape} and pool.scale_ {pool_scale.shape} "
+                    f"must have shape ({pool_n_feat},)"
+                )
             if col_map is None:
-                center[:] = np.asarray(pool.center_, dtype=np.float64)
-                scale[:] = np.asarray(pool.scale_, dtype=np.float64)
+                center[:] = pool_center
+                scale[:] = pool_scale
             else:
-                center[col_map] = np.asarray(pool.center_, dtype=np.float64)
-                scale[col_map] = np.asarray(pool.scale_, dtype=np.float64)
+                center[col_map] = pool_center
+                scale[col_map] = pool_scale
             lengths = [len(idx) for idx in pool.feature_idx_]
             offsets = np.zeros(n_proj + 1, dtype=np.int64)
             np.cumsum(lengths, out=offsets[1:])

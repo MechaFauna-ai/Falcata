@@ -249,7 +249,8 @@ class Predictor {
       Log::Fatal("The number of features in data (%d) is not the same as it was in training data (%d).\n" \
                  "You can set ``predict_disable_shape_check=true`` to discard this error, but please be aware what you are doing.", parser->NumFeatures(), expected_cols);
     }
-    if (oblique_pool_ != nullptr && !header && parser->NumFeatures() < oblique_pool_->num_raw_features) {
+    if (oblique_pool_ != nullptr && (!header || !boosting_->ParserConfigStr().empty()) &&
+        parser->NumFeatures() < oblique_pool_->num_raw_features) {
       Log::Fatal("The number of features in data (%d) is fewer than the model's embedded oblique pool raw features (%d).",
                  parser->NumFeatures(), oblique_pool_->num_raw_features);
     }
@@ -269,6 +270,10 @@ class Predictor {
       }
       const auto& fnames = boosting_->FeatureNames();
       const int map_limit = std::min<int>(static_cast<int>(fnames.size()), expected_cols);
+      std::vector<uint8_t> mapped_raw;
+      if (oblique_pool_ != nullptr) {
+        mapped_raw.assign(static_cast<size_t>(oblique_pool_->num_raw_features), 0);
+      }
       for (int i = 0; i < map_limit; ++i) {
         // a header naming more columns than the data lines hold cannot place the extra names
         if (header_mapper.count(fnames[i]) > 0 &&
@@ -279,6 +284,25 @@ class Predictor {
           Log::Warning("Feature (%s) is missed in data file. If it is weight/query/group/ignore_column, you can ignore this warning.", fnames[i].c_str());
         } else {
           feature_remapper[header_mapper.at(fnames[i])] = i;
+          if (oblique_pool_ != nullptr && i < oblique_pool_->num_raw_features) {
+            mapped_raw[static_cast<size_t>(i)] = 1;
+          }
+        }
+      }
+      if (oblique_pool_ != nullptr) {
+        for (int32_t c : oblique_pool_->referenced_cols) {
+          if (!mapped_raw[static_cast<size_t>(c)]) {
+            Log::Fatal("Embedded oblique pool raw feature index %d (%s) is missing from data file header.",
+                       c, (c < static_cast<int32_t>(fnames.size())) ? fnames[c].c_str() : "");
+          }
+        }
+        if (!disable_shape_check) {
+          for (int32_t c = 0; c < oblique_pool_->num_raw_features; ++c) {
+            if (!mapped_raw[static_cast<size_t>(c)]) {
+              Log::Fatal("Embedded oblique pool raw feature index %d (%s) is missing from data file header.",
+                         c, (c < static_cast<int32_t>(fnames.size())) ? fnames[c].c_str() : "");
+            }
+          }
         }
       }
       for (int i = 0; i < static_cast<int>(feature_remapper.size()); ++i) {

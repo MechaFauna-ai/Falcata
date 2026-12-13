@@ -214,7 +214,7 @@ __device__ __forceinline__ float NormalizeDev(InT raw, float ctr, float scl) {
       v = ctr;
     }
   }
-  return (v - ctr) / scl;
+  return __fdiv_rn(__fsub_rn(v, ctr), scl);
 }
 
 // Fast path: 1 block per row, cooperatively normalize row into shared memory once,
@@ -255,7 +255,7 @@ __global__ void ObliqueTransformSharedKernel(const InT* __restrict__ src,
       const int64_t t_end = proj_offsets[j + 1];
       float acc = 0.0f;
       for (int64_t t = t_start; t < t_end; ++t) {
-        acc += smem_norm[proj_cols[t]] * proj_weights[t];
+        acc = __fadd_rn(acc, __fmul_rn(smem_norm[proj_cols[t]], proj_weights[t]));
       }
       out_proj[j] = static_cast<OutT>(acc);
     }
@@ -300,7 +300,7 @@ __global__ void ObliqueTransformDirectKernel(const InT* __restrict__ src,
         for (int64_t t = t_start; t < t_end; ++t) {
           const int32_t feat = proj_cols[t];
           const InT raw = in_row[static_cast<int64_t>(feat) * col_stride];
-          acc += NormalizeDev<InT, kIsFloat16>(raw, center[feat], scale[feat]) * proj_weights[t];
+          acc = __fadd_rn(acc, __fmul_rn(NormalizeDev<InT, kIsFloat16>(raw, center[feat], scale[feat]), proj_weights[t]));
         }
         out_row[col] = static_cast<OutT>(acc);
       }

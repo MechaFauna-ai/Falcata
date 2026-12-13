@@ -269,6 +269,12 @@ def train(
         predictor = _InnerPredictor.from_booster(booster=init_model, pred_parameter=dict(init_model.params, **params))
 
     if predictor is not None:
+        if predictor.has_oblique_pool:
+            raise FalcataError(
+                "Continuing training via init_model is not supported directly on a Booster with an embedded oblique "
+                "pool; call clear_oblique_pool() on a copy, train on the transformed features, and re-attach with "
+                "set_oblique_pool()."
+            )
         init_iteration = predictor.current_iteration()
     else:
         init_iteration = 0
