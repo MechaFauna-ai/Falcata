@@ -2690,10 +2690,10 @@ __global__ void FindBestSplitsForLeafKernel(
       sum_gradients, sum_hessians, lambda_l1, lambda_l2, path_smooth,
       max_delta_step, num_data, parent_output);
   CUDASplitInfo* out = cuda_best_split_info + task_index;
-  // Stateless Philox seeding for extra_trees (matching the level-batched finders bit-for-bit across
-  // root, leaf-wise tail, forest_batched, multiclass_concurrent, and ResetConfig); cat_random_search
-  // keeps the per-task cuda_randoms_ stream.
-  const bool use_stateless_rand = use_rand && (!task->is_categorical || cat_random_search == 0);
+  // Stateless Philox seeding for extra_trees and cat_random_search (matching the level-batched
+  // finders bit-for-bit across root, leaf-wise tail, forest_batched, multiclass_concurrent, and
+  // ResetConfig).
+  const bool use_stateless_rand = use_rand || (cat_random_search > 0 && task->is_categorical);
   CUDARandom local_random;
   if constexpr (USE_SPECIAL) {
     if (use_stateless_rand && threadIdx.x == 0) {
@@ -2962,7 +2962,7 @@ __global__ void FindBestSplitsDiscretizedForLeafKernel(
   const data_size_t num_data = global_num_data_in_leaf;
   const double parent_output = leaf_splits->leaf_value;
   CUDASplitInfo* out = cuda_best_split_info + task_index;
-  const bool use_stateless_rand = use_rand && (!task->is_categorical || cat_random_search == 0);
+  const bool use_stateless_rand = use_rand || (cat_random_search > 0 && task->is_categorical);
   CUDARandom local_random;
   if constexpr (USE_SPECIAL) {
     if (use_stateless_rand && threadIdx.x == 0) {
@@ -4220,7 +4220,7 @@ __global__ void FindBestSplitsForLeafKernel_GlobalMemory(
       sum_gradients, sum_hessians, lambda_l1, lambda_l2, path_smooth,
       max_delta_step, num_data, parent_output);
   CUDASplitInfo* out = cuda_best_split_info + task_index;
-  const bool use_stateless_rand = use_rand && (!task->is_categorical || cat_random_search == 0);
+  const bool use_stateless_rand = use_rand || (cat_random_search > 0 && task->is_categorical);
   CUDARandom local_random;
   if constexpr (USE_SPECIAL) {
     if (use_stateless_rand && threadIdx.x == 0) {
@@ -4461,6 +4461,7 @@ void CUDABestSplitFinder::LaunchFindBestSplitsForLeafKernelInner(LaunchFindBestS
   CUDASplitInfo* larger_out = cuda_best_split_info_.RawData() + num_tasks_;
   if (!use_global_memory_) {
     const bool cat_prefix_fast = FalcataPlan::Get().warp_find_mixed_cat;
+    const int pair_split_id = std::max(smaller_leaf_index, larger_leaf_index);
     if constexpr (std::is_same<GAIN_T, double>::value) {
       if (!use_rand) {
         const bool use_split_order = has_categorical_feature_ || nonquant_has_mixed_direction_;
@@ -4497,7 +4498,8 @@ void CUDABestSplitFinder::LaunchFindBestSplitsForLeafKernelInner(LaunchFindBestS
                   is_feature_used_by_smaller_node, hist_fp32_,
                   FindBestSplitsForLeafKernel_ARGS(smaller_leaf_splits, smaller_out, global_num_data_in_smaller_leaf,
                                                    0, false, smaller_leaf_constraint_min, smaller_leaf_constraint_max),
-                  cat_prefix_fast, cat_task_indices);
+                  cat_prefix_fast, cat_task_indices, static_cast<uint32_t>(extra_seed_), active_extra_tree_counter_,
+                  smaller_leaf_index, pair_split_id);
             }
           }
           if (is_larger_leaf_valid) {
@@ -4516,14 +4518,14 @@ void CUDABestSplitFinder::LaunchFindBestSplitsForLeafKernelInner(LaunchFindBestS
                   is_feature_used_by_larger_node, hist_fp32_,
                   FindBestSplitsForLeafKernel_ARGS(larger_leaf_splits, larger_out, global_num_data_in_larger_leaf,
                                                    1, false, larger_leaf_constraint_min, larger_leaf_constraint_max),
-                  cat_prefix_fast, cat_task_indices);
+                  cat_prefix_fast, cat_task_indices, static_cast<uint32_t>(extra_seed_), active_extra_tree_counter_,
+                  larger_leaf_index, pair_split_id);
             }
           }
           return;
         }
       }
     }
-    const int pair_split_id = std::max(smaller_leaf_index, larger_leaf_index);
     if (is_smaller_leaf_valid) {
       if (use_monotone_constraints_) {
         FindBestSplitsForLeafKernel<USE_SPECIAL, GAIN_T, true>

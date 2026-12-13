@@ -116,7 +116,7 @@ void CUDABestSplitFinder::LaunchFindBestSplitsForLeafKernel(LaunchFindBestSplits
   if (!is_smaller_leaf_valid && !is_larger_leaf_valid) {
     return;
   }
-  const bool use_special = extra_trees_ || !(lambda_l1_ <= 0.0f) || use_smoothing_;
+  const bool use_special = extra_trees_ || cat_random_search_ > 0 || !(lambda_l1_ <= 0.0f) || use_smoothing_;
   // Global-memory fallback stays fp64 even when cuda_precision=fp32, so route it to GAIN_T=double.
   const bool fp32_gain = !use_global_memory_ && FalcataFP32GainEnabled();
   if (!use_special) {
@@ -139,7 +139,7 @@ void CUDABestSplitFinder::LaunchFindBestSplitsDiscretizedForLeafKernel(
   if (!is_smaller_leaf_valid && !is_larger_leaf_valid) {
     return;
   }
-  const bool use_special = extra_trees_ || !(lambda_l1_ <= 0.0f) || use_smoothing_;
+  const bool use_special = extra_trees_ || cat_random_search_ > 0 || !(lambda_l1_ <= 0.0f) || use_smoothing_;
   if (!use_special) {
     LaunchFindBestSplitsDiscretizedForLeafKernelInner<false>(LaunchFindBestSplitsDiscretizedForLeafKernel_ARGS);
   } else {
@@ -990,7 +990,7 @@ void CUDABestSplitFinder::LaunchFindBestSplitsDiscretizedForLevelKernel(
     const dim3 block_grid(indirect ? BucketBlockTasks(num_block_only_used_, warp_find_num_block_tasks_) :
                                      num_block_only_used_, num_pairs, 2);
     CHECK_GE(static_cast<int>(block_grid.x), num_block_only_used_);
-    if (extra_trees_) {
+    if (extra_trees_ || cat_random_search_ > 0) {
       LaunchFindBestSplitsDiscretizedForLevelKernelInner<true>(
         block_grid, cuda_block_only_task_indices_.RawDataReadOnly(), nullptr, pair_descs, grad_scale, hess_scale,
         /*block_only_list=*/true);
@@ -1013,7 +1013,7 @@ void CUDABestSplitFinder::LaunchFindBestSplitsDiscretizedForLevelKernel(
   // without L1/smoothing/extra_trees never loads the regularized module.
   const int* task_indices = compact_tasks ? cuda_used_task_indices_.RawDataReadOnly() : nullptr;
   const int* node_tasks = LevelNodeTaskLists();
-  const bool use_reg = !(lambda_l1_ <= 0.0f) || use_smoothing_ || extra_trees_;
+  const bool use_reg = !(lambda_l1_ <= 0.0f) || use_smoothing_ || extra_trees_ || cat_random_search_ > 0;
   if (!use_reg) {
     LaunchFindBestSplitsDiscretizedForLevelKernelInner<false>(
       grid_dim, task_indices, node_tasks, pair_descs, grad_scale, hess_scale, /*block_only_list=*/false);

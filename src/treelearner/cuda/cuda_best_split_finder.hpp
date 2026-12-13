@@ -294,17 +294,15 @@ class CUDABestSplitFinder {
    *  body per block). Wide shapes (num_tasks > one sync block) use the
    *  multi-block batched sync mirroring the per-pair two-stage reduction.
    *
-   *  cat_random_search is still excluded: one launch covers every sibling pair
-   *  of the level, so the blocks of a level would share and race on the
-   *  per-task CUDARandom. */
+   *  cat_random_search uses stateless Philox seeding keyed on
+   *  (extra_seed, tree_id, node_leaf, pair_split_id, task_index), matching
+   *  extra_trees so every sibling pair runs race-free on batched levels and
+   *  device_tree. */
   bool SupportsBatchedLevel() const { return BatchedLevelRefusal() == DeviceTreeReason::kNone; }
   /*! \brief why SupportsBatchedLevel() is false (kNone when it is true) */
   DeviceTreeReason BatchedLevelRefusal() const {
     if (use_global_memory_) {
       return DeviceTreeReason::kNonquantGt256Bins;
-    }
-    if (cat_random_search_ != 0) {
-      return DeviceTreeReason::kCatRandomSearch;
     }
     if (select_features_by_node_ && !level_node_masks_) {
       return DeviceTreeReason::kBynodeHostMasks;  // shared-stream per-node draws (the per-split loop's)
@@ -536,7 +534,7 @@ class CUDABestSplitFinder {
     if (!FalcataPlan::Get().device_graph_indirect) {
       return false;
     }
-    if (hessian_ridge_quanta_ > 0.0 || extra_trees_) {
+    if (hessian_ridge_quanta_ > 0.0 || extra_trees_ || cat_random_search_ > 0) {
       return true;
     }
     const bool compact_tasks = num_used_tasks_ > 0 && num_used_tasks_ < num_tasks_;
@@ -665,7 +663,8 @@ class CUDABestSplitFinder {
         (warp_find_eligible_ ? 1u : 0u) | (warp_find_has_block_tasks_ ? 2u : 0u) | (use_warp ? 4u : 0u) |
         (FalcataFP32GainEnabled() ? 8u : 0u) | (extra_trees_ ? 16u : 0u))));
       key->push_back(reinterpret_cast<const void*>(static_cast<uintptr_t>(
-        extra_trees_ ? static_cast<uint32_t>(extra_seed_) : 0u)));
+        (extra_trees_ || cat_random_search_ > 0) ? static_cast<uint32_t>(extra_seed_) : 0u)));
+      key->push_back(reinterpret_cast<const void*>(static_cast<intptr_t>(cat_random_search_)));
       key->push_back(reinterpret_cast<const void*>(static_cast<uintptr_t>(
         BucketBlockTasks(MixedBlockOnlyTasks(), warp_find_num_block_tasks_))));
       key->push_back(static_cast<const void*>(cuda_block_only_task_indices_.RawDataReadOnly()));
@@ -705,8 +704,11 @@ class CUDABestSplitFinder {
     std::memcpy(&ridge_bits, &hessian_ridge_quanta_, sizeof(ridge_bits));
     key->push_back(reinterpret_cast<const void*>(static_cast<uintptr_t>(ridge_bits)));
     key->push_back(reinterpret_cast<const void*>(static_cast<uintptr_t>(
-      extra_trees_ ? (1ULL << 63) | (static_cast<uint64_t>(static_cast<uint32_t>(extra_seed_)) << 32) |
-                     static_cast<uint64_t>(active_extra_tree_counter_) : 0ULL)));
+      (extra_trees_ || cat_random_search_ > 0)
+        ? (1ULL << 63) | (static_cast<uint64_t>(static_cast<uint32_t>(extra_seed_)) << 32) |
+          static_cast<uint64_t>(active_extra_tree_counter_)
+        : 0ULL)));
+    key->push_back(reinterpret_cast<const void*>(static_cast<intptr_t>(cat_random_search_)));
     key->push_back(reinterpret_cast<const void*>(static_cast<uintptr_t>(num_used_tasks_)));
     key->push_back(reinterpret_cast<const void*>(static_cast<uintptr_t>(warp_find_order_used_ ? 1 : 0)));
     key->push_back(reinterpret_cast<const void*>(static_cast<uintptr_t>(warp_find_num_narrow_used_)));
