@@ -354,6 +354,18 @@ def test_oblivious_validation_errors():
             flc.Dataset(X, label=y),
             num_boost_round=1,
         )
+    with pytest.raises(flc.basic.FalcataError, match="deterministic"):
+        flc.train(
+            {"device_type": "cuda", "tree_growth": "oblivious", "deterministic": True, "verbose": -1},
+            flc.Dataset(X, label=y),
+            num_boost_round=1,
+        )
+    with pytest.raises(flc.basic.FalcataError, match="quant"):
+        flc.train(
+            {"device_type": "cuda", "tree_growth": "oblivious", "quant_mode": "fixedpoint", "verbose": -1},
+            flc.Dataset(X, label=y),
+            num_boost_round=1,
+        )
 
 
 @_skip_if_no_cuda
@@ -420,11 +432,37 @@ def test_oblivious_path_smooth_matches_split_gain_math_and_cuda_parity():
         b_gpu = flc.train({**common, "device_type": "cuda"}, flc.Dataset(X, label=y), num_boost_round=5)
         np.testing.assert_allclose(b_cpu.predict(X), b_gpu.predict(X), rtol=1e-6, atol=1e-6)
 
-    # Also verify depth-1 stump matches standard leaf_wise path_smooth output exactly on CPU!
+    # Also verify depth-1 stump matches standard leaf_wise path_smooth output exactly on CPU
+    # (including boost_from_average=False with nonzero root mean, where root must remain unsmoothed).
     stump = {**common, "device_type": "cpu", "max_depth": 1, "num_leaves": 2}
     b_ob = flc.train(stump, flc.Dataset(X, label=y), num_boost_round=1)
     b_lw = flc.train({**stump, "tree_growth": "leaf_wise"}, flc.Dataset(X, label=y), num_boost_round=1)
     np.testing.assert_allclose(b_ob.predict(X), b_lw.predict(X), rtol=1e-6, atol=1e-6)
+
+    X_nz = np.concatenate([np.zeros((50, 1), dtype=np.float32), np.ones((50, 1), dtype=np.float32)], axis=0)
+    y_nz = np.concatenate([np.full(50, 20.0, dtype=np.float32), np.full(50, 22.0, dtype=np.float32)], axis=0)
+    nz_params = {
+        "objective": "regression",
+        "boost_from_average": False,
+        "max_depth": 1,
+        "num_leaves": 2,
+        "min_data_in_leaf": 10,
+        "path_smooth": 100.0,
+        "learning_rate": 1.0,
+        "verbose": -1,
+    }
+    p_lw_nz = flc.train(
+        {**nz_params, "device_type": "cpu", "tree_growth": "leaf_wise"},
+        flc.Dataset(X_nz, label=y_nz),
+        num_boost_round=1,
+    ).predict(X_nz)
+    for dev in ["cpu", "cuda"] if _CUDA_AVAILABLE else ["cpu"]:
+        p_ob_nz = flc.train(
+            {**nz_params, "device_type": dev, "tree_growth": "oblivious"},
+            flc.Dataset(X_nz, label=y_nz),
+            num_boost_round=1,
+        ).predict(X_nz)
+        np.testing.assert_allclose(p_ob_nz, p_lw_nz, rtol=1e-6, atol=1e-6)
 
 
 @pytest.mark.parametrize("objective", ["regression_l1", "quantile"])

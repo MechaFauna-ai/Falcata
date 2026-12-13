@@ -1173,14 +1173,14 @@ inline uint64_t ObliviousSplitMix64(uint64_t x) {
 
 inline double ObliviousCalcLeafOutput(double sum_g, double sum_h, data_size_t cnt,
                                       double parent_output, const Config* cfg,
-                                      double extra_l2 = 0.0) {
+                                      double extra_l2 = 0.0, bool use_smoothing = true) {
   if (cnt <= 0) {
     return parent_output;
   }
   const double l1 = cfg->lambda_l1;
   const double l2 = cfg->lambda_l2 + extra_l2;
   const double max_delta = cfg->max_delta_step;
-  const double ps = cfg->path_smooth;
+  const double ps = use_smoothing ? cfg->path_smooth : 0.0;
   if (!(sum_h + l2 > kEpsilon)) {
     return (ps > kEpsilon) ? SplitGainMath::ApplyPathSmoothing(0.0, ps, cnt, parent_output) : 0.0;
   }
@@ -1204,14 +1204,14 @@ inline double ObliviousCalcLeafOutput(double sum_g, double sum_h, data_size_t cn
 
 inline double ObliviousCalcLeafGain(double sum_g, double sum_h, data_size_t cnt,
                                     double parent_output, const Config* cfg,
-                                    double extra_l2 = 0.0) {
+                                    double extra_l2 = 0.0, bool use_smoothing = true) {
   if (cnt <= 0) {
     return 0.0;
   }
   const double l1 = cfg->lambda_l1;
   const double l2 = cfg->lambda_l2 + extra_l2;
   const double max_delta = cfg->max_delta_step;
-  const double ps = cfg->path_smooth;
+  const double ps = use_smoothing ? cfg->path_smooth : 0.0;
   if (!(sum_h + l2 > kEpsilon)) {
     return 0.0;
   }
@@ -1274,8 +1274,9 @@ void SerialTreeLearner::TrainOblivious(Tree* tree) {
   leaf_sum_g[0] = root_splits->sum_gradients();
   leaf_sum_h[0] = root_splits->sum_hessians();
   leaf_cnt[0] = root_cnt;
-  leaf_out[0] = ObliviousCalcLeafOutput(leaf_sum_g[0], leaf_sum_h[0], leaf_cnt[0], 0.0, config_);
-  leaf_gain[0] = ObliviousCalcLeafGain(leaf_sum_g[0], leaf_sum_h[0], leaf_cnt[0], 0.0, config_);
+  // Root node is never path-smoothed (matches standard leaf-wise learner).
+  leaf_out[0] = ObliviousCalcLeafOutput(leaf_sum_g[0], leaf_sum_h[0], leaf_cnt[0], 0.0, config_, 0.0, false);
+  leaf_gain[0] = ObliviousCalcLeafGain(leaf_sum_g[0], leaf_sum_h[0], leaf_cnt[0], 0.0, config_, 0.0, false);
   tree->SetLeafOutput(0, leaf_out[0]);
 
   const std::vector<int8_t>& used_bytree = col_sampler_.is_feature_used_bytree();

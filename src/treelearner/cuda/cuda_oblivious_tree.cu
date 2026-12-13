@@ -839,8 +839,9 @@ void CUDAObliviousTreeTrainer::Train(
   const double max_delta = config->max_delta_step;
   const double ps = config->path_smooth;
 
-  h_leaf_out[0] = ObliviousLeafOutputDevice(h_leaf_g[0], h_leaf_h[0], h_leaf_c[0], 0.0, l1, l2, max_delta, ps);
-  h_leaf_gain[0] = ObliviousLeafGainDevice(h_leaf_g[0], h_leaf_h[0], h_leaf_c[0], 0.0, l1, l2, max_delta, ps);
+  // Root node is never path-smoothed (matches standard leaf-wise learner).
+  h_leaf_out[0] = ObliviousLeafOutputDevice(h_leaf_g[0], h_leaf_h[0], h_leaf_c[0], 0.0, l1, l2, max_delta, 0.0);
+  h_leaf_gain[0] = ObliviousLeafGainDevice(h_leaf_g[0], h_leaf_h[0], h_leaf_c[0], 0.0, l1, l2, max_delta, 0.0);
   tree->SetLeafOutput(0, h_leaf_out[0]);
 
   if (h_leaf_c[0] < 2 * config->min_data_in_leaf) {

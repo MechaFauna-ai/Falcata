@@ -714,6 +714,14 @@ void Config::CheckParamConflict(const std::unordered_map<std::string, std::strin
         !cegb_penalty_feature_coupled.empty() || !cegb_penalty_feature_lazy.empty()) {
       Log::Fatal("tree_growth=oblivious does not support CEGB feature penalties.");
     }
+    if (device_type == std::string("cuda") && deterministic) {
+      Log::Fatal("tree_growth=oblivious with device_type=cuda does not support deterministic=true yet.");
+    }
+    if (device_type == std::string("cuda") && (use_quantized_grad || quant_mode != std::string("none"))) {
+      Log::Fatal("tree_growth=oblivious with device_type=cuda does not support quantized gradient training "
+                 "(quant_mode=%s). Set quant_mode=none.",
+                 quant_mode.c_str());
+    }
     constexpr int kMaxObliviousDepth = 12;
     constexpr int kDefaultObliviousDepth = 6;
     if (max_depth <= 0) {
