@@ -6942,3 +6942,130 @@ def test_cpp_cv_loop_edge_cases_and_fallbacks_parity(monkeypatch):
 
     res_f, res_p = _run_cv_fast_and_py(monkeypatch, _run_heterogeneous_fpreproc, expect_fast_calls=False)
     _assert_cv_results_equal(res_f, res_p)
+
+
+def test_native_cv_folds_without_sklearn(monkeypatch):
+    """Stratified CV, ranking CV, and GroupKFold run natively in C++ without scikit-learn."""
+    from falcata import compat  # noqa: PLC0415
+
+    monkeypatch.setattr(compat, "SKLEARN_INSTALLED", False)
+
+    rng = np.random.default_rng(77)
+    X = rng.normal(size=(180, 6)).astype(np.float32)
+    y_bin = (X[:, 0] + 0.5 * X[:, 1] > 0).astype(np.float32)
+    res_stratified = lgb.cv(
+        {"objective": "binary", "verbose": -1, "num_leaves": 7},
+        lgb.Dataset(X, label=y_bin),
+        num_boost_round=5,
+        nfold=4,
+        stratified=True,
+        shuffle=True,
+        seed=11,
+    )
+    assert len(res_stratified["valid binary_logloss-mean"]) == 5
+
+    q_counts = np.full(18, 10, dtype=np.int32)
+    y_rank = rng.integers(0, 4, size=180).astype(np.float32)
+    res_rank = lgb.cv(
+        {"objective": "lambdarank", "verbose": -1, "eval_at": 3},
+        lgb.Dataset(X, label=y_rank, group=q_counts),
+        num_boost_round=5,
+        nfold=3,
+    )
+    assert len(res_rank["valid ndcg@3-mean"]) == 5
+
+    # String/non-integer groups in GroupKFold still route through native FLC_BuildFoldIds cleanly.
+    str_groups = np.repeat([f"g{i}" for i in range(12)], 5)
+    fids = lgb.GroupKFold(groups=str_groups, k=4).fold_ids()
+    assert fids.dtype == np.uint8
+    assert fids.shape == (60,)
+    assert np.all(np.bincount(fids, minlength=4) == 15)
+
+    # Continuous regression targets must be rejected when stratified=True.
+    y_cont = rng.normal(size=180).astype(np.float32)
+    with pytest.raises(lgb.basic.FalcataError, match="discrete integer class labels"):
+        lgb.cv(
+            {"objective": "regression", "verbose": -1},
+            lgb.Dataset(X, label=y_cont),
+            num_boost_round=3,
+            nfold=3,
+            stratified=True,
+        )
+
+
+def test_native_cv_folds_exact_parity_with_numpy_and_sklearn():
+    """Verify FLC_BuildFoldIds matches NumPy RandomState KFold, sklearn StratifiedKFold, and sklearn GroupKFold."""
+    import ctypes  # noqa: PLC0415
+
+    sklearn_ms = pytest.importorskip("sklearn.model_selection")
+    from falcata.basic import _LIB, _safe_call  # noqa: PLC0415
+
+    rng = np.random.default_rng(1234)
+    # 1. KFold shuffled bit-exact match with np.random.RandomState(seed).permutation
+    for n, k, seed in ((103, 5, 0), (257, 7, 42), (500, 3, 999)):
+        out = np.empty(n, dtype=np.int32)
+        _safe_call(
+            _LIB.FLC_BuildFoldIds(
+                ctypes.c_int64(n),
+                ctypes.c_int32(k),
+                ctypes.c_int(0),
+                ctypes.c_int(1),
+                ctypes.c_uint64(seed),
+                ctypes.c_void_p(0),
+                ctypes.c_void_p(0),
+                out.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+            )
+        )
+        expected = np.empty(n, dtype=np.int32)
+        for f, te in enumerate(np.array_split(np.random.RandomState(seed).permutation(n), k)):
+            expected[te] = f
+        np.testing.assert_array_equal(out, expected)
+
+    # 2. StratifiedKFold bit-exact match with sklearn (including non-sorted first-appearance class order)
+    for y_int in (
+        np.array([1, 0, 1, 2, 0, 1, 2, 0, 1, 1, 2, 0, 0, 1, 2, 1, 0] * 5, dtype=np.int64),
+        rng.choice([2, 0, 1], size=211, p=[0.15, 0.55, 0.30]),
+    ):
+        y_f64 = np.ascontiguousarray(y_int, dtype=np.float64)
+        for shuffle in (False, True):
+            for seed in (0, 42):
+                out = np.empty(len(y_f64), dtype=np.int32)
+                _safe_call(
+                    _LIB.FLC_BuildFoldIds(
+                        ctypes.c_int64(len(y_f64)),
+                        ctypes.c_int32(5),
+                        ctypes.c_int(1),
+                        ctypes.c_int(1 if shuffle else 0),
+                        ctypes.c_uint64(seed),
+                        y_f64.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                        ctypes.c_void_p(0),
+                        out.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                    )
+                )
+                skf = sklearn_ms.StratifiedKFold(n_splits=5, shuffle=shuffle, random_state=seed if shuffle else None)
+                expected = np.empty(len(y_f64), dtype=np.int32)
+                for f, (_, te) in enumerate(skf.split(np.empty(len(y_f64)), y_int)):
+                    expected[te] = f
+                np.testing.assert_array_equal(out, expected)
+
+    # 3. GroupKFold unshuffled bit-exact match with sklearn.model_selection.GroupKFold on distinct group sizes
+    # (tie-break order on equal-sized groups depends on sklearn/NumPy sort stability across versions).
+    groups = np.concatenate([np.full(sz, g, dtype=np.int64) for g, sz in enumerate(range(5, 25))])
+    rng.shuffle(groups)
+    out = np.empty(len(groups), dtype=np.int32)
+    _safe_call(
+        _LIB.FLC_BuildFoldIds(
+            ctypes.c_int64(len(groups)),
+            ctypes.c_int32(5),
+            ctypes.c_int(2),
+            ctypes.c_int(0),
+            ctypes.c_uint64(0),
+            ctypes.c_void_p(0),
+            groups.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
+            out.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+        )
+    )
+    expected = np.empty(len(groups), dtype=np.int32)
+    for f, (_, te) in enumerate(sklearn_ms.GroupKFold(n_splits=5).split(np.empty(len(groups)), groups=groups)):
+        expected[te] = f
+    np.testing.assert_array_equal(out, expected)

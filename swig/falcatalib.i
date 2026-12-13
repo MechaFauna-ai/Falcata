@@ -22,6 +22,8 @@
 %ignore FLC_RecalibratePrior;
 %ignore FLC_BoosterChoosePredictDevice;
 %ignore FLC_BoosterPredictForMatAuto;
+%ignore FLC_BuildFoldIds;
+%ignore FLC_BuildFoldIdsFromDataset;
 %{
 /* Includes the header in the wrapper code */
 #include "../include/Falcata/export.h"

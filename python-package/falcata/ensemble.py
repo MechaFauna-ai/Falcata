@@ -171,17 +171,32 @@ class GroupKFold:
 
     def fold_ids(self) -> np.ndarray:
         """Return a 1-D ``uint8`` array mapping each row to its assigned fold in ``0..k-1``."""
-        uniq, inv, counts = np.unique(self.groups, return_inverse=True, return_counts=True)
-        if len(uniq) < self.k:
-            raise ValueError(f"Number of unique groups ({len(uniq)}) must be >= k ({self.k})")
-        order = np.argsort(-counts, kind="mergesort")
-        fold_sizes = np.zeros(self.k, dtype=np.int64)
-        group_to_fold = np.empty(len(uniq), dtype=np.uint8)
-        for g_idx in order:
-            f = int(np.argmin(fold_sizes))
-            group_to_fold[g_idx] = f
-            fold_sizes[f] += counts[g_idx]
-        return group_to_fold[inv]
+        groups_1d = self.groups.ravel()
+        num_data = int(groups_1d.shape[0])
+        if np.issubdtype(groups_1d.dtype, np.integer) and groups_1d.dtype != np.uint64:
+            g64 = np.ascontiguousarray(groups_1d, dtype=np.int64)
+        else:
+            _, inv = np.unique(groups_1d, return_inverse=True)
+            g64 = np.ascontiguousarray(inv, dtype=np.int64)
+        out_i32 = np.empty(num_data, dtype=np.int32)
+        try:
+            _safe_call(
+                _LIB.FLC_BuildFoldIds(
+                    ctypes.c_int64(num_data),
+                    ctypes.c_int32(self.k),
+                    ctypes.c_int(2),  # C_API_CV_FOLD_GROUP
+                    ctypes.c_int(0),
+                    ctypes.c_uint64(0),
+                    ctypes.c_void_p(0),
+                    g64.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
+                    out_i32.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                )
+            )
+        except FalcataError as exc:
+            if "unique groups" in str(exc):
+                raise ValueError(str(exc)) from exc
+            raise
+        return out_i32.astype(np.uint8, copy=False)
 
     def split(self, X: Any = None, y: Any = None, groups: Any = None) -> Iterable[Tuple[np.ndarray, np.ndarray]]:
         """Yield ``(train_indices, valid_indices)`` tuples for each of the ``k`` group folds."""
