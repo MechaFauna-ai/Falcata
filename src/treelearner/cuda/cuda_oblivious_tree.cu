@@ -613,6 +613,14 @@ void ScoreHostFeatureFromHist(
     }
   } else {
     const int cat_start = (d.missing_type == 2u) ? 1 : 0;
+    bool has_missing_cat = false;
+    if (cat_start > 0) {
+      int32_t miss_c = 0;
+      for (int u = 0; u < num_level_leaves; ++u) {
+        miss_c += hist_c[static_cast<size_t>(u) * static_cast<size_t>(num_bin)];
+      }
+      has_missing_cat = (miss_c > 0);
+    }
     std::vector<int> active_cats;
     std::vector<double> glob_g(static_cast<size_t>(num_bin), 0.0);
     std::vector<double> glob_h(static_cast<size_t>(num_bin), 0.0);
@@ -628,13 +636,13 @@ void ScoreHostFeatureFromHist(
         active_cats.push_back(b);
       }
     }
-    if (active_cats.size() < 2) return;
+    if (active_cats.empty() || (!has_missing_cat && active_cats.size() < 2)) return;
 
     const bool use_onehot = (static_cast<int>(active_cats.size()) <= config->max_cat_to_onehot);
     const double cat_l2_eff = l2 + (use_onehot ? 0.0 : config->cat_l2);
 
     auto eval_subset = [&](const std::vector<uint32_t>& sub) {
-      if (sub.empty() || sub.size() >= active_cats.size()) return;
+      if (sub.empty() || (!has_missing_cat && sub.size() >= active_cats.size())) return;
       double total_g = 0.0;
       bool any_v = false;
       for (int u = 0; u < num_level_leaves; ++u) {
@@ -707,7 +715,7 @@ void ScoreHostFeatureFromHist(
         return a < b;
       });
       const int n_active = static_cast<int>(active_cats.size());
-      const int max_scan = std::min<int>(n_active - 1, config->max_cat_threshold);
+      const int max_scan = std::min<int>(has_missing_cat ? n_active : (n_active - 1), config->max_cat_threshold);
       std::vector<uint32_t> subset;
       subset.reserve(static_cast<size_t>(max_scan));
       for (int k = 0; k < max_scan; ++k) {

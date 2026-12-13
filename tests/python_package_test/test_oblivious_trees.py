@@ -590,3 +590,74 @@ def test_oblivious_categorical_suffix_scan_random_search_and_cat_l2():
         l2_preds[dev] = p_big
     if "cuda" in l2_preds:
         np.testing.assert_allclose(l2_preds["cpu"], l2_preds["cuda"], rtol=1e-6, atol=1e-6)
+
+
+def test_oblivious_single_category_vs_missing_and_bagging_root_count():
+    # 1. Categorical feature with 1 non-missing category + NaNs must still split on category vs missing.
+    rng = np.random.default_rng(303)
+    n = 400
+    is_miss = rng.random(n) < 0.5
+    cat_col = np.where(is_miss, np.nan, 0.0).astype(np.float32)
+    X_miss = cat_col[:, None]
+    y_miss = np.where(is_miss, 3.0, -3.0).astype(np.float32)
+    devices = ["cpu", "cuda"] if _CUDA_AVAILABLE else ["cpu"]
+    miss_preds = {}
+    for dev in devices:
+        bst = flc.train(
+            {
+                "device_type": dev,
+                "objective": "regression",
+                "boost_from_average": False,
+                "tree_growth": "oblivious",
+                "max_depth": 1,
+                "min_data_in_leaf": 10,
+                "learning_rate": 1.0,
+                "verbose": -1,
+            },
+            flc.Dataset(X_miss, label=y_miss, categorical_feature=[0]),
+            num_boost_round=1,
+        )
+        p = bst.predict(X_miss)
+        miss_preds[dev] = p
+        assert float(np.mean(p[is_miss])) > 2.5
+        assert float(np.mean(p[~is_miss])) < -2.5
+    if "cuda" in miss_preds:
+        np.testing.assert_allclose(miss_preds["cpu"], miss_preds["cuda"], rtol=1e-6, atol=1e-6)
+
+    # 2. Bagging with bagging_fraction > 0.5 (full dataset with sampled indices) must use sampled
+    #    root count so min_data_in_leaf and path_smooth are accurate and match CUDA.
+    X_bag, y_bag = _make_regression(n=200, p=6, seed=91)
+    bag_preds = {}
+    min_leaf = 45
+    for dev in devices:
+        bst = flc.train(
+            {
+                "device_type": dev,
+                "objective": "regression",
+                "tree_growth": "oblivious",
+                "max_depth": 3,
+                "min_data_in_leaf": min_leaf,
+                "path_smooth": 5.0,
+                "bagging_fraction": 0.6,
+                "bagging_freq": 1,
+                "bagging_seed": 19,
+                "learning_rate": 0.1,
+                "verbose": -1,
+            },
+            flc.Dataset(X_bag, label=y_bag),
+            num_boost_round=4,
+        )
+        bag_preds[dev] = bst.predict(X_bag)
+        for info in bst.dump_model()["tree_info"]:
+
+            def _check(node, device_name=dev):
+                if "leaf_value" in node:
+                    cnt = int(node["leaf_count"])
+                    assert cnt == 0 or cnt >= min_leaf, f"{device_name}: {cnt} < {min_leaf}"
+                else:
+                    _check(node["left_child"], device_name)
+                    _check(node["right_child"], device_name)
+
+            _check(info["tree_structure"])
+    if "cuda" in bag_preds:
+        np.testing.assert_allclose(bag_preds["cpu"], bag_preds["cuda"], rtol=1e-6, atol=1e-6)

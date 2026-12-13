@@ -1259,7 +1259,8 @@ void SerialTreeLearner::TrainOblivious(Tree* tree) {
   const int max_leaves = 1 << target_depth;
   const uint64_t tree_idx = oblivious_tree_counter_++;
 
-  if (num_features_ <= 0 || RootLeafCount() < 2 * config_->min_data_in_leaf) {
+  const data_size_t root_cnt = data_partition_->leaf_count(0);
+  if (num_features_ <= 0 || root_cnt < 2 * config_->min_data_in_leaf) {
     return;
   }
 
@@ -1272,7 +1273,7 @@ void SerialTreeLearner::TrainOblivious(Tree* tree) {
   const LeafSplits* root_splits = RootLeafSplits();
   leaf_sum_g[0] = root_splits->sum_gradients();
   leaf_sum_h[0] = root_splits->sum_hessians();
-  leaf_cnt[0] = RootLeafCount();
+  leaf_cnt[0] = root_cnt;
   leaf_out[0] = ObliviousCalcLeafOutput(leaf_sum_g[0], leaf_sum_h[0], leaf_cnt[0], 0.0, config_);
   leaf_gain[0] = ObliviousCalcLeafGain(leaf_sum_g[0], leaf_sum_h[0], leaf_cnt[0], 0.0, config_);
   tree->SetLeafOutput(0, leaf_out[0]);
@@ -1552,6 +1553,14 @@ void SerialTreeLearner::TrainOblivious(Tree* tree) {
       } else {
         // Categorical oblivious split: aggregate category stats globally across level leaves.
         const int cat_start = (missing_type == MissingType::NaN) ? 1 : 0;
+        bool has_missing_cat = false;
+        if (cat_start > 0) {
+          data_size_t miss_c = 0;
+          for (int u = 0; u < num_level_leaves; ++u) {
+            miss_c += bin_c[static_cast<size_t>(u) * static_cast<size_t>(num_bin)];
+          }
+          has_missing_cat = (miss_c > 0);
+        }
         std::vector<int> active_cats;
         std::vector<double> glob_g(static_cast<size_t>(num_bin), 0.0);
         std::vector<double> glob_h(static_cast<size_t>(num_bin), 0.0);
@@ -1567,7 +1576,7 @@ void SerialTreeLearner::TrainOblivious(Tree* tree) {
             active_cats.push_back(b);
           }
         }
-        if (active_cats.size() < 2) {
+        if (active_cats.empty() || (!has_missing_cat && active_cats.size() < 2)) {
           continue;
         }
 
@@ -1575,7 +1584,7 @@ void SerialTreeLearner::TrainOblivious(Tree* tree) {
         const double cat_extra_l2 = use_onehot ? 0.0 : config_->cat_l2;
 
         auto eval_cat_subset = [&](const std::vector<uint32_t>& subset_bins) {
-          if (subset_bins.empty() || subset_bins.size() >= active_cats.size()) {
+          if (subset_bins.empty() || (!has_missing_cat && subset_bins.size() >= active_cats.size())) {
             return;
           }
           double total_g = 0.0;
@@ -1663,7 +1672,7 @@ void SerialTreeLearner::TrainOblivious(Tree* tree) {
             return a < b;
           });
           const int n_active = static_cast<int>(active_cats.size());
-          const int max_scan = std::min<int>(n_active - 1, config_->max_cat_threshold);
+          const int max_scan = std::min<int>(has_missing_cat ? n_active : (n_active - 1), config_->max_cat_threshold);
           std::vector<uint32_t> subset;
           subset.reserve(static_cast<size_t>(max_scan));
           for (int k = 0; k < max_scan; ++k) {
