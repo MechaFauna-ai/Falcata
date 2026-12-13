@@ -1,17 +1,20 @@
 # coding: utf-8
-"""Empirically validated hyperparameter templates and heterogeneous ensemble recipes.
+"""Thin Python wrapper for Falcata's C++ hyperparameter template & ensemble recipe registry.
 
-Inspired by TF-DF / YDF versioned hyperparameter templates (``better_default@v1``,
-``benchmark_rank1@v1``) and tailored for Falcata's GPU-native GBDT and Batched
-Ensembles (``diverse_ensemble@v1``).
+All canonical template definitions (``better_default@v1``, ``benchmark_rank1@v1``,
+``diverse_ensemble@v1``), task/parameter validation, and per-member profile resolution
+live natively in ``lib_falcata`` behind ``FLC_ListTemplates``, ``FLC_GetTemplateParams``,
+and ``FLC_GetEnsembleRecipe``.
 """
 
 from __future__ import annotations
 
-from copy import deepcopy
+import ctypes
+import json
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence
 
+from .basic import _LIB, FalcataError, _c_str, _safe_call
 from .ensemble import Bags
 from .imbalance import Subsample
 
@@ -21,138 +24,6 @@ __all__ = [
     "get_template",
     "get_ensemble_recipe",
 ]
-
-_VALID_TASKS = frozenset({"binary", "regression", "multiclass", "focal"})
-
-# Versioned single-model hyperparameter templates (never mutated in place).
-_SINGLE_TEMPLATES: Dict[str, Dict[str, Any]] = {
-    "better_default@v1": {
-        "num_leaves": 63,
-        "max_depth": -1,
-        "min_data_in_leaf": 20,
-        "learning_rate": 0.05,
-        "num_iterations": 300,
-        "feature_fraction": 0.8,
-        "bagging_fraction": 0.8,
-        "bagging_freq": 1,
-        "lambda_l2": 1.0,
-        "cat_smooth": 10.0,
-        "cat_l2": 10.0,
-    },
-    "benchmark_rank1@v1": {
-        "num_leaves": 127,
-        "max_depth": -1,
-        "min_data_in_leaf": 20,
-        "learning_rate": 0.03,
-        "num_iterations": 600,
-        "feature_fraction": 0.7,
-        "feature_fraction_bynode": 0.8,
-        "bagging_fraction": 0.8,
-        "bagging_freq": 1,
-        "lambda_l1": 0.1,
-        "lambda_l2": 5.0,
-        "path_smooth": 10.0,
-        "cat_smooth": 20.0,
-        "cat_l2": 10.0,
-    },
-}
-
-# Curated 8-member diversity schedule spanning shallow/deep trees, greedy vs extra_trees,
-# light vs strong L2 regularization, and narrow vs wide feature subsampling.
-_DIVERSE_ENSEMBLE_V1_BASE: Dict[str, Any] = {
-    "learning_rate": 0.05,
-    "num_iterations": 300,
-    "cat_smooth": 15.0,
-    "cat_l2": 10.0,
-    "verbosity": -1,
-}
-
-_DIVERSE_ENSEMBLE_V1_PROFILES: Tuple[Dict[str, Any], ...] = (
-    # 0: Balanced standard GBDT (medium capacity, light regularization)
-    {
-        "num_leaves": 31,
-        "max_depth": 6,
-        "min_data_in_leaf": 20,
-        "feature_fraction": 0.85,
-        "lambda_l2": 1.0,
-        "extra_trees": False,
-        "learning_rate": 0.05,
-    },
-    # 1: Extremely randomized medium tree (strong split-threshold decorrelation)
-    {
-        "num_leaves": 63,
-        "max_depth": 8,
-        "min_data_in_leaf": 15,
-        "feature_fraction": 0.70,
-        "lambda_l2": 1.0,
-        "extra_trees": True,
-        "learning_rate": 0.06,
-    },
-    # 2: Deep high-capacity standard GBDT with strong L2 regularization
-    {
-        "num_leaves": 127,
-        "max_depth": -1,
-        "min_data_in_leaf": 30,
-        "feature_fraction": 0.75,
-        "lambda_l2": 5.0,
-        "extra_trees": False,
-        "learning_rate": 0.04,
-    },
-    # 3: Deep extremely randomized tree with narrow feature subsampling
-    {
-        "num_leaves": 127,
-        "max_depth": 10,
-        "min_data_in_leaf": 25,
-        "feature_fraction": 0.55,
-        "lambda_l2": 3.0,
-        "extra_trees": True,
-        "learning_rate": 0.05,
-    },
-    # 4: Shallow high-bias / low-variance compact GBDT
-    {
-        "num_leaves": 15,
-        "max_depth": 5,
-        "min_data_in_leaf": 40,
-        "feature_fraction": 0.90,
-        "lambda_l2": 2.0,
-        "extra_trees": False,
-        "learning_rate": 0.07,
-    },
-    # 5: Heavily L2-regularized smooth GBDT
-    {
-        "num_leaves": 63,
-        "max_depth": 7,
-        "min_data_in_leaf": 50,
-        "feature_fraction": 0.65,
-        "lambda_l2": 15.0,
-        "extra_trees": False,
-        "learning_rate": 0.04,
-    },
-    # 6: High-capacity extra_trees with strong regularization
-    {
-        "num_leaves": 255,
-        "max_depth": -1,
-        "min_data_in_leaf": 40,
-        "feature_fraction": 0.60,
-        "lambda_l2": 10.0,
-        "extra_trees": True,
-        "learning_rate": 0.05,
-    },
-    # 7: Medium standard GBDT with narrow column subsampling
-    {
-        "num_leaves": 63,
-        "max_depth": 8,
-        "min_data_in_leaf": 20,
-        "feature_fraction": 0.50,
-        "lambda_l2": 5.0,
-        "extra_trees": False,
-        "learning_rate": 0.05,
-    },
-)
-
-_ENSEMBLE_TEMPLATES: Dict[str, Tuple[Dict[str, Any], Tuple[Dict[str, Any], ...], float]] = {
-    "diverse_ensemble@v1": (_DIVERSE_ENSEMBLE_V1_BASE, _DIVERSE_ENSEMBLE_V1_PROFILES, 0.8),
-}
 
 
 @dataclass(frozen=True)
@@ -165,45 +36,30 @@ class EnsembleRecipe:
     overrides: Dict[str, List[Any]]
     num_boost_round: int
     pack: str = "bucketed"
+    feature_sampling: str = "per_member"
 
 
-def _task_params(task: str, num_class: Optional[int]) -> Dict[str, Any]:
-    t = str(task).lower()
-    if t not in _VALID_TASKS:
-        raise ValueError(f"Unsupported task={task!r}; expected one of {sorted(_VALID_TASKS)}")
-    if t == "binary":
-        if num_class is not None and int(num_class) != 1:
-            raise ValueError(f"task='binary' expects num_class=None or 1, got {num_class}")
-        return {"objective": "binary"}
-    if t == "focal":
-        if num_class is not None and int(num_class) != 1:
-            raise ValueError(f"task='focal' expects num_class=None or 1, got {num_class}")
-        return {"objective": "binary_focal"}
-    if t == "regression":
-        if num_class is not None and int(num_class) != 1:
-            raise ValueError(f"task='regression' expects num_class=None or 1, got {num_class}")
-        return {"objective": "regression"}
-    # multiclass
-    if num_class is None or int(num_class) < 2:
-        raise ValueError(f"task='multiclass' requires num_class >= 2, got {num_class!r}")
-    return {"objective": "multiclass", "num_class": int(num_class)}
+def _call_json_api(invoker: Callable[[int, Any, Any], int]) -> Any:
+    """Call a Falcata two-step JSON string C API function and parse the returned UTF-8 payload."""
+    buf_len = 4096
+    out_len = ctypes.c_int64(0)
+    buf = ctypes.create_string_buffer(buf_len)
+    try:
+        _safe_call(invoker(buf_len, ctypes.byref(out_len), buf))
+        needed = int(out_len.value)
+        if needed > buf_len:
+            buf = ctypes.create_string_buffer(needed)
+            _safe_call(invoker(needed, ctypes.byref(out_len), buf))
+    except FalcataError as exc:
+        raise ValueError(str(exc)) from None
+    return json.loads(buf.value.decode("utf-8"))
 
 
 def list_templates(*, kind: str = "all") -> List[str]:
-    """Return sorted names of available versioned hyperparameter templates.
-
-    Parameters
-    ----------
-    kind : {"all", "single", "ensemble"}, default="all"
-        Filter templates by whether they target single boosters or ``flc.Ensemble``.
-    """
-    if kind == "single":
-        return sorted(_SINGLE_TEMPLATES.keys())
-    if kind == "ensemble":
-        return sorted(_ENSEMBLE_TEMPLATES.keys())
-    if kind == "all":
-        return sorted(list(_SINGLE_TEMPLATES.keys()) + list(_ENSEMBLE_TEMPLATES.keys()))
-    raise ValueError(f"kind must be 'all', 'single', or 'ensemble', got {kind!r}")
+    """Return sorted names of available versioned hyperparameter templates from C++."""
+    kind_c = _c_str(str(kind))
+    names = _call_json_api(lambda blen, olen, buf: _LIB.FLC_ListTemplates(kind_c, ctypes.c_int64(blen), olen, buf))
+    return [str(x) for x in names]
 
 
 def get_template(
@@ -214,33 +70,22 @@ def get_template(
     device: Optional[str] = None,
     **overrides: Any,
 ) -> Dict[str, Any]:
-    """Return a validated parameter dictionary for a versioned single-model template.
-
-    Parameters
-    ----------
-    name : str
-        Template identifier, e.g. ``"better_default@v1"`` or ``"benchmark_rank1@v1"``.
-    task : {"binary", "regression", "multiclass", "focal"}, default="binary"
-        Learning task used to set ``objective`` (and ``num_class`` for multiclass).
-    num_class : int or None, default=None
-        Number of classes when ``task="multiclass"``.
-    device : str or None, default=None
-        Optional ``device_type`` override (e.g. ``"cuda"`` or ``"cpu"``).
-    **overrides : Any
-        Additional Falcata parameters merged on top of the template defaults.
-    """
-    if name in _ENSEMBLE_TEMPLATES:
-        raise ValueError(
-            f"Template {name!r} is an ensemble recipe; call get_ensemble_recipe({name!r}, ...) "
-            f"or Ensemble.from_template({name!r}, ...) instead."
+    """Return a validated parameter dictionary for a versioned single-model template from C++."""
+    name_c = _c_str(str(name))
+    task_c = _c_str(str(task))
+    nc = 0 if num_class is None else int(num_class)
+    dev_c = _c_str(str(device)) if device is not None else None
+    params: Dict[str, Any] = _call_json_api(
+        lambda blen, olen, buf: _LIB.FLC_GetTemplateParams(
+            name_c,
+            task_c,
+            ctypes.c_int(nc),
+            dev_c,
+            ctypes.c_int64(blen),
+            olen,
+            buf,
         )
-    if name not in _SINGLE_TEMPLATES:
-        raise ValueError(f"Unknown template {name!r}; available single templates: {list_templates(kind='single')}")
-
-    params = deepcopy(_SINGLE_TEMPLATES[name])
-    params.update(_task_params(task, num_class))
-    if device is not None:
-        params["device_type"] = str(device)
+    )
     params.update(overrides)
     return params
 
@@ -257,84 +102,70 @@ def get_ensemble_recipe(
     num_boost_round: Optional[int] = None,
     params: Optional[Dict[str, Any]] = None,
     overrides: Optional[Dict[str, Sequence[Any]]] = None,
+    feature_sampling: str = "per_member",
     pack: str = "bucketed",
 ) -> EnsembleRecipe:
-    """Build a heterogeneous :class:`EnsembleRecipe` for :class:`falcata.Ensemble`.
+    """Build a heterogeneous :class:`EnsembleRecipe` resolved in C++ for :class:`falcata.Ensemble`."""
+    name_c = _c_str(str(name))
+    task_c = _c_str(str(task))
+    nc = 0 if num_class is None else int(num_class)
+    k_val = -1 if k is None else int(k)
+    dev_c = _c_str(str(device))
+    sub_val = -1.0 if subsample is None else float(subsample)
+    rounds_val = -1 if num_boost_round is None else int(num_boost_round)
+    fs_c = _c_str(str(feature_sampling))
+    pack_c = _c_str(str(pack))
 
-    Parameters
-    ----------
-    name : str, default="diverse_ensemble@v1"
-        Ensemble recipe identifier (see :func:`list_templates(kind="ensemble")`).
-    task : {"binary", "regression", "focal"}, default="binary"
-        Task for the ensemble (note: GPU ``flc.Ensemble`` supports single-output
-        objectives: ``"binary"``, ``"regression"``, and ``"focal"``).
-    num_class : int or None, default=None
-        Optional class count validation.
-    k : int or None, default=None
-        Number of ensemble members. Defaults to the recipe's curated member count (8).
-        Values other than the default deterministically slice or cycle the profile table.
-    device : str, default="cuda"
-        ``device_type`` for the ensemble base parameters.
-    base_seed : int, default=42
-        Base RNG seed passed to :class:`falcata.Bags`.
-    subsample : float or None, default=None
-        Row subsampling fraction per member (defaults to the recipe's 0.8). Pass ``1.0``
-        to disable row subsampling (e.g., when supplying ``fold_ids`` to ``fit()``).
-    num_boost_round : int or None, default=None
-        Boosting iterations per member (defaults to the recipe's ``num_iterations``).
-    params : dict or None, default=None
-        Extra base parameters merged into the recipe's ``params``.
-    overrides : dict or None, default=None
-        Extra per-member override lists merged on top of the recipe's ``overrides``.
-    pack : {"bucketed", "lockstep"}, default="bucketed"
-        Packing mode for :class:`falcata.Ensemble`.
-    """
-    if name not in _ENSEMBLE_TEMPLATES:
-        raise ValueError(
-            f"Unknown ensemble recipe {name!r}; available ensemble recipes: {list_templates(kind='ensemble')}"
+    spec: Dict[str, Any] = _call_json_api(
+        lambda blen, olen, buf: _LIB.FLC_GetEnsembleRecipe(
+            name_c,
+            task_c,
+            ctypes.c_int(nc),
+            ctypes.c_int(k_val),
+            dev_c,
+            ctypes.c_int(int(base_seed)),
+            ctypes.c_double(sub_val),
+            ctypes.c_int(rounds_val),
+            fs_c,
+            pack_c,
+            ctypes.c_int64(blen),
+            olen,
+            buf,
         )
-    if str(task).lower() == "multiclass":
-        raise ValueError(
-            "flc.Ensemble currently supports single-output tasks ('binary', 'regression', 'focal'); "
-            "for multiclass use get_template('better_default@v1', task='multiclass', num_class=...)."
-        )
+    )
 
-    base_template, profiles, default_sub = _ENSEMBLE_TEMPLATES[name]
-    n_members = len(profiles) if k is None else int(k)
-    if n_members < 1:
-        raise ValueError(f"k must be >= 1, got {n_members}")
-
-    base_params = deepcopy(base_template)
-    base_params.update(_task_params(task, num_class))
-    base_params["device_type"] = str(device)
+    base_params: Dict[str, Any] = dict(spec["params"])
     if params is not None:
         base_params.update(params)
 
-    rounds = int(base_params.pop("num_iterations", 300)) if num_boost_round is None else int(num_boost_round)
-    if rounds <= 0:
-        raise ValueError(f"num_boost_round must be > 0, got {rounds}")
+    rounds = int(spec["num_boost_round"])
+    if num_boost_round is None and "num_iterations" in base_params:
+        rounds = int(base_params.pop("num_iterations"))
+        if rounds <= 0:
+            raise ValueError(f"num_boost_round must be > 0, got {rounds}")
+    else:
+        base_params.pop("num_iterations", None)
 
-    keys = sorted(profiles[0].keys())
-    member_overrides: Dict[str, List[Any]] = {key: [] for key in keys}
-    for i in range(n_members):
-        prof = profiles[i % len(profiles)]
-        for key in keys:
-            member_overrides[key].append(prof[key])
+    member_overrides: Dict[str, List[Any]] = {key: list(vals) for key, vals in spec["overrides"].items()}
     if overrides is not None:
         for key, vals in overrides.items():
             member_overrides[key] = list(vals)
 
-    sub_frac = default_sub if subsample is None else float(subsample)
-    if not (0.0 < sub_frac <= 1.0):
-        raise ValueError(f"subsample must be in (0, 1], got {sub_frac}")
+    sub_frac = float(spec["subsample"])
     rows_spec = Subsample(sub_frac) if sub_frac < 1.0 else None
-    members = Bags(k=n_members, rows=rows_spec, seeds="per_member", base_seed=int(base_seed))
+    members = Bags(
+        k=int(spec["k"]),
+        rows=rows_spec,
+        seeds="per_member",
+        base_seed=int(spec["base_seed"]),
+    )
 
     return EnsembleRecipe(
-        name=name,
+        name=str(spec["name"]),
         params=base_params,
         members=members,
         overrides=member_overrides,
         num_boost_round=rounds,
-        pack=pack,
+        pack=str(spec["pack"]),
+        feature_sampling=str(spec["feature_sampling"]),
     )

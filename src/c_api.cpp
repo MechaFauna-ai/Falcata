@@ -34,6 +34,7 @@
 #include <vector>
 
 #include <Falcata/utils/row_mult.hpp>
+#include <Falcata/utils/templates.hpp>
 #include <Falcata/utils/tomek_links.hpp>
 #ifdef USE_CUDA
 #include <Falcata/cuda/cuda_row_mult.hpp>
@@ -2345,6 +2346,64 @@ int FLC_FindTomekLinks(const float* X,
   API_BEGIN();
   Falcata::FindTomekLinks(X, y, num_rows, num_features, standardize, remove_mode, device_type,
                           out_keep_mult, out_num_links, out_elapsed_ms);
+  API_END();
+}
+
+int FLC_ListTemplates(const char* kind,
+                      int64_t buffer_len,
+                      int64_t* out_len,
+                      char* out_str) {
+  API_BEGIN();
+  CHECK_NOTNULL(out_len);
+  const std::string json_str = Falcata::ListTemplatesJson(kind);
+  const int64_t needed = static_cast<int64_t>(json_str.size()) + 1;
+  *out_len = needed;
+  if (out_str != nullptr && buffer_len >= needed) {
+    std::memcpy(out_str, json_str.c_str(), static_cast<size_t>(needed));
+  }
+  API_END();
+}
+
+int FLC_GetTemplateParams(const char* name,
+                          const char* task,
+                          int num_class,
+                          const char* device,
+                          int64_t buffer_len,
+                          int64_t* out_len,
+                          char* out_str) {
+  API_BEGIN();
+  CHECK_NOTNULL(out_len);
+  const std::string json_str = Falcata::GetTemplateParamsJson(name, task, num_class, device);
+  const int64_t needed = static_cast<int64_t>(json_str.size()) + 1;
+  *out_len = needed;
+  if (out_str != nullptr && buffer_len >= needed) {
+    std::memcpy(out_str, json_str.c_str(), static_cast<size_t>(needed));
+  }
+  API_END();
+}
+
+int FLC_GetEnsembleRecipe(const char* name,
+                          const char* task,
+                          int num_class,
+                          int k,
+                          const char* device,
+                          int base_seed,
+                          double subsample,
+                          int num_boost_round,
+                          const char* feature_sampling,
+                          const char* pack,
+                          int64_t buffer_len,
+                          int64_t* out_len,
+                          char* out_str) {
+  API_BEGIN();
+  CHECK_NOTNULL(out_len);
+  const std::string json_str = Falcata::GetEnsembleRecipeJson(
+      name, task, num_class, k, device, base_seed, subsample, num_boost_round, feature_sampling, pack);
+  const int64_t needed = static_cast<int64_t>(json_str.size()) + 1;
+  *out_len = needed;
+  if (out_str != nullptr && buffer_len >= needed) {
+    std::memcpy(out_str, json_str.c_str(), static_cast<size_t>(needed));
+  }
   API_END();
 }
 
