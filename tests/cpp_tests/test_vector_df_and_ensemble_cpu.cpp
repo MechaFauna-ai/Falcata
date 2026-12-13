@@ -11,6 +11,8 @@
 #include <string>
 #include <vector>
 
+#include <Falcata/utils/row_mult.hpp>
+
 TEST(EnsembleOverridePolicy, ClassifiesCanonicalAndAliases) {
   int cls = -1;
   ASSERT_EQ(FLC_EnsembleClassifyOverride("objective", &cls), 0);
@@ -59,7 +61,8 @@ TEST(EnsembleTrainCPU, FoldCVEarlyStoppingOOFAndBootstrap) {
     fold_ids[i] = static_cast<uint8_t>(i % kMembers);
   }
   const char* ovs[kMembers] = {"seed=1", "seed=2", "seed=3", "seed=4"};
-  int policies[kMembers] = {3, 3, 3, 3};  // kFoldMask
+  const int kFoldPolicy = static_cast<int>(Falcata::RowMultPolicy::kFoldMask);
+  int policies[kMembers] = {kFoldPolicy, kFoldPolicy, kFoldPolicy, kFoldPolicy};
   int m_fids[kMembers] = {0, 1, 2, 3};
   double rparams[kMembers] = {1.0, 1.0, 1.0, 1.0};
   int rstoch[kMembers] = {1, 1, 1, 1};
@@ -76,10 +79,11 @@ TEST(EnsembleTrainCPU, FoldCVEarlyStoppingOOFAndBootstrap) {
   int stats_i[7] = {};
   double stats_d[3] = {};
 
+  // mode=2 is kPerFold early stopping.
   ASSERT_EQ(FLC_EnsembleTrainCPU(
                 ds, "objective=binary num_leaves=7 learning_rate=0.1 verbose=-1 num_threads=2",
                 kMembers, ovs, policies, m_fids, rparams, rstoch, seeds, miters,
-                fold_ids.data(), nullptr, 12, 3, 1, 1, 0, 2,
+                fold_ids.data(), nullptr, 12, 3, 2, 1, 0, 2,
                 boosters, best_iters, &global_best, &completed,
                 valid_metrics.data(), oof.data(), train_priors, stats_i, stats_d),
             0);
@@ -92,11 +96,66 @@ TEST(EnsembleTrainCPU, FoldCVEarlyStoppingOOFAndBootstrap) {
     EXPECT_GT(train_priors[m], 0.1);
     EXPECT_LT(train_priors[m], 0.9);
   }
-  for (int32_t i = 0; i < kRows; ++i) {
-    EXPECT_TRUE(std::isfinite(oof[i]));
-    EXPECT_GE(oof[i], 0.0);
-    EXPECT_LE(oof[i], 1.0);
+
+  // Verify binary OOF probabilities match each member booster's direct predict(X_valid, raw_score=False)
+  // to 1e-11 (guards against double-sigmoid and verifies returned boosters have no dangling pointers).
+  std::vector<double> pred_buf(kRows, 0.0);
+  for (int m = 0; m < kMembers; ++m) {
+    int64_t out_len = 0;
+    ASSERT_EQ(FLC_BoosterPredictForMat(boosters[m], X.data(), C_API_DTYPE_FLOAT32, kRows, kCols, 1,
+                                       C_API_PREDICT_NORMAL, 0, best_iters[m], "", &out_len, pred_buf.data()),
+              0);
+    ASSERT_EQ(out_len, kRows);
+    for (int32_t i = 0; i < kRows; ++i) {
+      if (static_cast<int>(fold_ids[i]) == m) {
+        EXPECT_NEAR(oof[i], pred_buf[i], 1e-11) << "row=" << i << " member=" << m;
+      }
+    }
+    int64_t n_nodes = 0, n_nb = 0, n_cb = 0;
+    ASSERT_EQ(FLC_BoosterGetTreesToDataFrameSizes(boosters[m], 0, best_iters[m], &n_nodes, &n_nb, &n_cb), 0);
+    EXPECT_GT(n_nodes, 0);
   }
+
+  // Verify raw-score OOF (oof_raw_score=1) with mode=1 (kMeanAcrossFolds) matches C_API_PREDICT_RAW_SCORE.
+  BoosterHandle boosters_raw[kMembers] = {};
+  int best_iters_raw[kMembers] = {};
+  std::vector<double> oof_raw(kRows, 0.0);
+  ASSERT_EQ(FLC_EnsembleTrainCPU(
+                ds, "objective=binary num_leaves=7 learning_rate=0.1 verbose=-1 num_threads=2",
+                kMembers, ovs, policies, m_fids, rparams, rstoch, seeds, miters,
+                fold_ids.data(), nullptr, 12, 3, 1, 1, 1, 2,
+                boosters_raw, best_iters_raw, &global_best, &completed,
+                valid_metrics.data(), oof_raw.data(), train_priors, stats_i, stats_d),
+            0);
+  EXPECT_GE(global_best, 1);
+  for (int m = 0; m < kMembers; ++m) {
+    int64_t out_len = 0;
+    ASSERT_EQ(FLC_BoosterPredictForMat(boosters_raw[m], X.data(), C_API_DTYPE_FLOAT32, kRows, kCols, 1,
+                                       C_API_PREDICT_RAW_SCORE, 0, best_iters_raw[m], "", &out_len, pred_buf.data()),
+              0);
+    for (int32_t i = 0; i < kRows; ++i) {
+      if (static_cast<int>(fold_ids[i]) == m) {
+        EXPECT_NEAR(oof_raw[i], pred_buf[i], 1e-11) << "row=" << i << " member=" << m;
+      }
+    }
+    ASSERT_EQ(FLC_BoosterFree(boosters_raw[m]), 0);
+  }
+
+  // Reject multi-output objectives and immutable overrides cleanly.
+  BoosterHandle bad_boosters[kMembers] = {};
+  EXPECT_EQ(FLC_EnsembleTrainCPU(
+                ds, "objective=multiclass num_class=3 verbose=-1",
+                kMembers, ovs, policies, m_fids, rparams, rstoch, seeds, miters,
+                fold_ids.data(), nullptr, 4, 0, 0, 1, 0, 2,
+                bad_boosters, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr),
+            -1);
+  const char* bad_ovs[kMembers] = {"objective=regression", "seed=2", "seed=3", "seed=4"};
+  EXPECT_EQ(FLC_EnsembleTrainCPU(
+                ds, "objective=binary verbose=-1",
+                kMembers, bad_ovs, policies, m_fids, rparams, rstoch, seeds, miters,
+                fold_ids.data(), nullptr, 4, 0, 0, 0, 0, 2,
+                bad_boosters, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr),
+            -1);
 
   for (int m = 0; m < kMembers; ++m) {
     ASSERT_EQ(FLC_BoosterFree(boosters[m]), 0);

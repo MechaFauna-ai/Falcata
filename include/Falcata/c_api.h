@@ -1329,7 +1329,13 @@ FALCATA_C_EXPORT int FLC_BuildFoldIdsFromDataset(DatasetHandle handle,
                                                  int shuffle,
                                                  uint64_t seed,
                                                  int32_t* out_fold_ids);
+
+/*!
  * \brief Classify a single ensemble member parameter override key (resolving all Falcata aliases).
+ *
+ * The ``C_API_ENSEMBLE_OVERRIDE_*`` policy implemented in ``ensemble_override_policy.hpp`` is
+ * the single source of truth shared across C++ and Python bindings.
+ *
  * \param param_name Parameter name or alias
  * \param[out] out_class Receives ``C_API_ENSEMBLE_OVERRIDE_{FREE,WORK,SHAPE,IMMUTABLE}``
  * \return 0 when succeed, -1 when failure happens
@@ -1348,11 +1354,39 @@ FALCATA_C_EXPORT int FLC_EnsembleClassifyOverrides(int num_keys,
                                                    int* out_classes);
 
 /*!
- * \brief Train K GBDT ensemble members natively on CPU sharing one constructed Dataset.
+ * \brief Train K single-output GBDT/RF/DART ensemble members natively on CPU sharing one Dataset.
  *
- * Uses the exact same row-multiplicity policies, early stopping, OOF snapshotting, and
- * output contract as ``FLC_EnsembleTrainCUDA`` so CPU and CUDA ensembles share a unified C ABI.
+ * Uses the same row-multiplicity policies, early stopping modes (0=none, 1=mean across folds,
+ * 2=per fold), OOF snapshotting, and output contract as ``FLC_EnsembleTrainCUDA`` so CPU and
+ * CUDA ensembles share a unified C ABI. Supports regression (L2), binary, and focal objectives.
  *
+ * \param train_data Constructed training Dataset handle
+ * \param base_parameters LightGBM-style base parameter string
+ * \param num_members Number of ensemble members K (> 0)
+ * \param member_param_overrides Optional length-K array of per-member parameter override strings
+ * \param member_row_policies Optional length-K array of ``RowMultPolicy`` codes
+ * \param member_fold_ids Optional length-K holdout fold indices (for ``kFoldMask``)
+ * \param member_row_params Optional length-K policy parameters (subsample fraction or target ratio)
+ * \param member_row_stochastic Optional length-K flags for stochastic ROS
+ * \param member_seeds Optional length-K RNG seeds for member row multiplicity generation
+ * \param member_max_iterations Optional length-K per-member iteration caps (<= 0 uses ``num_iterations``)
+ * \param fold_ids Optional length-N uint8 fold assignments for CV holdout & OOF
+ * \param base_row_mult Optional length-N uint8 base row multiplicities composed with member policies
+ * \param num_iterations Maximum boosting iterations (> 0)
+ * \param early_stopping_rounds Early stopping patience (0 disables early stopping)
+ * \param early_stopping_mode 0 = none, 1 = mean across folds, 2 = per fold
+ * \param return_oof Non-zero to write OOF predictions into ``out_oof_preds``
+ * \param oof_raw_score Non-zero to write raw margins instead of probabilities for binary/focal
+ * \param valid_metric_kind 0 = L2, 1 = RMSE, 2 = binary logloss, 3 = binary focal
+ * \param[out] out_boosters Pre-allocated length-K array receiving trained Booster handles
+ * \param[out] out_best_iterations Optional length-K array receiving 1-based best iterations (0 if no ES)
+ * \param[out] out_global_best_iteration Optional 1-based best iteration when ``early_stopping_mode == 1``
+ * \param[out] out_completed_iterations Optional number of completed iterations
+ * \param[out] out_valid_metrics Optional row-major ``[completed_iterations * K]`` validation metric grid
+ * \param[out] out_oof_preds Optional length-N out-of-fold prediction buffer
+ * \param[out] out_member_train_priors Optional length-K effective positive training priors
+ * \param[out] out_stats_ints Optional length-7 integer run statistics array
+ * \param[out] out_stats_doubles Optional length-3 floating-point run statistics array
  * \return 0 when succeed, -1 when failure happens
  */
 FALCATA_C_EXPORT int FLC_EnsembleTrainCPU(
@@ -3008,10 +3042,33 @@ FALCATA_C_EXPORT int FLC_BoosterTreesToDataFrame(BoosterHandle handle,
                                                  uint32_t* out_flags);
 
 /*!
+ * \brief Query exact buffer sizes required by ``FLC_BoosterTreesToDataFrameVector`` (supports both
+ *        scalar and vector-leaf models).
+ * \param handle Handle of booster
+ * \param start_iteration Start index of the iteration to export
+ * \param num_iteration Number of iterations to export; <= 0 means all remaining iterations
+ * \param[out] out_num_nodes Total number of nodes (rows in the exported dataframe)
+ * \param[out] out_node_index_buf_len Total bytes required for ``out_node_index_buf``
+ * \param[out] out_cat_threshold_buf_len Total bytes required for ``out_cat_threshold_buf``
+ * \param[out] out_leaf_value_dim Leaf value dimension of the booster (1 for scalar, > 1 for vector leaves)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_BoosterGetTreesToDataFrameVectorSizes(BoosterHandle handle,
+                                                               int start_iteration,
+                                                               int num_iteration,
+                                                               int64_t* out_num_nodes,
+                                                               int64_t* out_node_index_buf_len,
+                                                               int64_t* out_cat_threshold_buf_len,
+                                                               int32_t* out_leaf_value_dim);
+
+/*!
  * \brief Export scalar or vector-leaf booster trees directly into pre-allocated columnar arrays.
  *
  * Extends ``FLC_BoosterTreesToDataFrame`` with ``leaf_value_dim`` and ``out_vector_leaf_values``
- * (row-major ``num_nodes x leaf_value_dim``) so vector-leaf models export directly in C++ without JSON dumps.
+ * so vector-leaf models export directly in C++ without JSON dumps.
+ *
+ * \note Caller must allocate ``out_vector_leaf_values`` with at least
+ *       ``num_nodes * leaf_value_dim`` doubles (row-major) when ``leaf_value_dim > 1``.
  *
  * \return 0 when succeed, -1 when failure happens
  */

@@ -29,6 +29,7 @@
 
 #include <Falcata/utils/row_mult.hpp>
 
+#include "ensemble_override_policy.hpp"
 #include "gbdt.h"
 
 namespace Falcata {
@@ -121,6 +122,12 @@ inline double ComputeValidMetricCpu(const double* raw_preds,
   return (valid_metric_kind == 1) ? std::sqrt(std::max(0.0, mean_loss)) : mean_loss;
 }
 
+inline bool IsRegressionL2ObjectiveName(const std::string& obj) {
+  return obj == "regression" || obj == "regression_l2" || obj == "l2" ||
+         obj == "mean_squared_error" || obj == "mse" ||
+         obj == "l2_root" || obj == "root_mean_squared_error" || obj == "rmse";
+}
+
 inline bool IsBinaryObjectiveName(const std::string& obj) {
   return obj == "binary" || obj == "binary_logloss" || obj == "focal" ||
          obj == "binary_focal" || obj == "focal_loss";
@@ -128,6 +135,12 @@ inline bool IsBinaryObjectiveName(const std::string& obj) {
 
 }  // namespace detail
 
+/*!
+ * \brief Train K single-output ensemble members natively on CPU sharing one parent Dataset.
+ *
+ * Note: each member materializes its own active-row training/validation Dataset subset
+ * via CopySubrow, so peak host memory scales as O(K * N_active) for K concurrent members.
+ */
 inline CpuEnsembleTrainResult TrainEnsembleCPU(
     const Dataset* train_data,
     const std::string& base_parameters,
@@ -161,12 +174,29 @@ inline CpuEnsembleTrainResult TrainEnsembleCPU(
   if (train_data->metadata().init_score() != nullptr) {
     Log::Fatal("FLC_EnsembleTrainCPU: Dataset init_score is not supported");
   }
+  if (train_data->metadata().query_boundaries() != nullptr) {
+    Log::Fatal("FLC_EnsembleTrainCPU: ranking/query datasets are not supported");
+  }
 
   const auto t_init_start = std::chrono::steady_clock::now();
 
   auto base_map = Config::Str2Map(base_parameters.c_str());
   ParameterAlias::KeyAliasTransform(&base_map);
   base_map["device_type"] = "cpu";
+  Config base_config;
+  base_config.Set(base_map);
+  const bool base_is_reg = detail::IsRegressionL2ObjectiveName(base_config.objective);
+  const bool base_is_bin = detail::IsBinaryObjectiveName(base_config.objective);
+  if (!base_is_reg && !base_is_bin) {
+    Log::Fatal(
+        "FLC_EnsembleTrainCPU: only regression (L2), binary, and focal objectives are supported; got '%s'",
+        base_config.objective.c_str());
+  }
+  if (base_config.num_class != 1) {
+    Log::Fatal("FLC_EnsembleTrainCPU: only single-output objectives (num_class == 1) are supported; got num_class=%d",
+               base_config.num_class);
+  }
+  OMP_SET_NUM_THREADS(base_config.num_threads);
 
   struct MemberState {
     Config config;
@@ -174,11 +204,13 @@ inline CpuEnsembleTrainResult TrainEnsembleCPU(
     std::unique_ptr<Dataset> valid_ds;
     std::unique_ptr<ObjectiveFunction> objective;
     std::unique_ptr<Boosting> boosting;
+    GBDT* gbdt_ptr = nullptr;
     std::vector<data_size_t> valid_rows;
     std::vector<double> best_valid_preds;
     int max_iters = 0;
     int best_iter = 0;
     double best_score = std::numeric_limits<double>::infinity();
+    double last_metric = 0.0;
     bool stopped = false;
     bool has_valid = false;
     bool is_binary = false;
@@ -196,12 +228,16 @@ inline CpuEnsembleTrainResult TrainEnsembleCPU(
     st.max_iters = (sp.max_iterations > 0) ? std::min(sp.max_iterations, num_iterations) : num_iterations;
     max_overall_iters = std::max(max_overall_iters, st.max_iters);
 
-    // Merge base parameters + member override, forcing CPU execution.
+    // Merge base parameters + member override, rejecting immutable keys and forcing CPU execution.
     auto merged_map = base_map;
     if (!sp.param_override.empty()) {
       auto ov_map = Config::Str2Map(sp.param_override.c_str());
       ParameterAlias::KeyAliasTransform(&ov_map);
       for (const auto& kv : ov_map) {
+        if (ClassifyEnsembleOverrideKey(kv.first) == C_API_ENSEMBLE_OVERRIDE_IMMUTABLE) {
+          Log::Fatal("FLC_EnsembleTrainCPU: member %d attempts to override immutable parameter '%s'",
+                     m, kv.first.c_str());
+        }
         merged_map[kv.first] = kv.second;
       }
     }
@@ -210,8 +246,13 @@ inline CpuEnsembleTrainResult TrainEnsembleCPU(
     if (st.config.tree_learner != std::string("serial")) {
       st.config.tree_learner = "serial";
     }
+    if (st.config.num_class != 1 ||
+        (!detail::IsRegressionL2ObjectiveName(st.config.objective) &&
+         !detail::IsBinaryObjectiveName(st.config.objective))) {
+      Log::Fatal("FLC_EnsembleTrainCPU: member %d resolved to unsupported objective '%s' (num_class=%d)",
+                 m, st.config.objective.c_str(), st.config.num_class);
+    }
     st.is_binary = detail::IsBinaryObjectiveName(st.config.objective);
-    OMP_SET_NUM_THREADS(st.config.num_threads);
 
     // Build uint8_t row_mult using the exact same CPU policies as CUDA.
     const uint32_t stream_id = static_cast<uint32_t>(m);
@@ -312,6 +353,11 @@ inline CpuEnsembleTrainResult TrainEnsembleCPU(
     st.boosting.reset(Boosting::CreateBoosting(st.config.boosting, nullptr, "cpu", 1));
     std::vector<const Metric*> empty_metrics;
     st.boosting->Init(&st.config, st.train_ds.get(), st.objective.get(), empty_metrics);
+    st.gbdt_ptr = dynamic_cast<GBDT*>(st.boosting.get());
+    if (st.gbdt_ptr == nullptr || st.boosting->NumberOfClasses() != 1 ||
+        st.boosting->NumModelPerIteration() != 1 || st.boosting->LeafValueDim() != 1) {
+      Log::Fatal("FLC_EnsembleTrainCPU: member %d must be a single-output GBDT/RF/DART model", m);
+    }
     if (st.has_valid) {
       st.boosting->AddValidDataset(st.valid_ds.get(), empty_metrics);
     }
@@ -327,18 +373,17 @@ inline CpuEnsembleTrainResult TrainEnsembleCPU(
     result.member_train_priors[static_cast<size_t>(m)] = members[static_cast<size_t>(m)].train_prior;
   }
   if (any_valid) {
-    result.valid_metrics.assign(static_cast<size_t>(max_overall_iters) * static_cast<size_t>(num_members),
-                                std::numeric_limits<double>::quiet_NaN());
+    result.valid_metrics.assign(static_cast<size_t>(max_overall_iters) * static_cast<size_t>(num_members), 0.0);
   }
 
-  const bool use_es_per_fold = (early_stopping_rounds > 0 && early_stopping_mode == 1 && any_valid);
-  const bool use_es_mean = (early_stopping_rounds > 0 && early_stopping_mode == 2 && any_valid);
+  // Matches EnsembleEarlyStoppingMode: 0 = kNone, 1 = kMeanAcrossFolds, 2 = kPerFold.
+  const bool use_es_mean = (early_stopping_rounds > 0 && early_stopping_mode == 1 && any_valid);
+  const bool use_es_per_fold = (early_stopping_rounds > 0 && early_stopping_mode == 2 && any_valid);
   double global_best_mean = std::numeric_limits<double>::infinity();
   int global_best_iter = 0;
   int completed_iters = 0;
   int64_t total_trees = 0;
   int64_t idle_steps = 0;
-  std::vector<double> valid_pred_buf;
 
   for (int iter = 1; iter <= max_overall_iters; ++iter) {
     bool any_trained = false;
@@ -349,19 +394,28 @@ inline CpuEnsembleTrainResult TrainEnsembleCPU(
       auto& st = members[static_cast<size_t>(m)];
       if (st.stopped || iter > st.max_iters) {
         ++idle_steps;
+        if (st.has_valid) {
+          result.valid_metrics[static_cast<size_t>(iter - 1) * static_cast<size_t>(num_members) +
+                               static_cast<size_t>(m)] = st.last_metric;
+          iter_metric_sum += st.last_metric;
+          ++iter_metric_cnt;
+        }
         continue;
       }
       any_trained = true;
       const bool finished = st.boosting->TrainOneIter(nullptr, nullptr);
-      ++total_trees;
+      if (!finished) {
+        ++total_trees;
+      }
 
       if (st.has_valid) {
-        valid_pred_buf.resize(st.valid_rows.size());
         int64_t pred_len = 0;
-        st.boosting->GetPredictAt(1, valid_pred_buf.data(), &pred_len);
+        const double* raw_preds = st.gbdt_ptr->GetValidRawScore(0, &pred_len);
+        CHECK_EQ(pred_len, static_cast<int64_t>(st.valid_rows.size()));
         const double score = detail::ComputeValidMetricCpu(
-            valid_pred_buf.data(), labels, orig_weights, st.valid_rows,
+            raw_preds, labels, orig_weights, st.valid_rows,
             valid_metric_kind, st.config.sigmoid, st.config.focal_gamma, st.config.focal_alpha);
+        st.last_metric = score;
         result.valid_metrics[static_cast<size_t>(iter - 1) * static_cast<size_t>(num_members) +
                              static_cast<size_t>(m)] = score;
         iter_metric_sum += score;
@@ -370,11 +424,9 @@ inline CpuEnsembleTrainResult TrainEnsembleCPU(
         if (score < st.best_score) {
           st.best_score = score;
           st.best_iter = iter;
-          if (return_oof && !use_es_mean) {
-            st.best_valid_preds = valid_pred_buf;
+          if (return_oof && use_es_per_fold) {
+            st.best_valid_preds.assign(raw_preds, raw_preds + pred_len);
           }
-        } else if (return_oof && !use_es_per_fold && !use_es_mean && iter == st.max_iters) {
-          st.best_valid_preds = valid_pred_buf;
         }
         if (use_es_per_fold && (iter - st.best_iter) >= early_stopping_rounds) {
           st.stopped = true;
@@ -399,9 +451,10 @@ inline CpuEnsembleTrainResult TrainEnsembleCPU(
           for (int m = 0; m < num_members; ++m) {
             auto& st = members[static_cast<size_t>(m)];
             if (st.has_valid) {
-              st.best_valid_preds.resize(st.valid_rows.size());
               int64_t pred_len = 0;
-              st.boosting->GetPredictAt(1, st.best_valid_preds.data(), &pred_len);
+              const double* raw_preds = st.gbdt_ptr->GetValidRawScore(0, &pred_len);
+              CHECK_EQ(pred_len, static_cast<int64_t>(st.valid_rows.size()));
+              st.best_valid_preds.assign(raw_preds, raw_preds + pred_len);
             }
           }
         }
@@ -416,9 +469,9 @@ inline CpuEnsembleTrainResult TrainEnsembleCPU(
     result.valid_metrics.resize(static_cast<size_t>(completed_iters) * static_cast<size_t>(num_members));
   }
 
-  // Finalize best_iterations and OOF predictions.
+  // Finalize best_iterations and OOF predictions (matching CUDAEnsembleTrainer contract).
   if (return_oof && any_valid) {
-    result.oof_predictions.assign(static_cast<size_t>(num_data), std::numeric_limits<double>::quiet_NaN());
+    result.oof_predictions.assign(static_cast<size_t>(num_data), 0.0);
   }
 
   result.models.reserve(static_cast<size_t>(num_members));
@@ -433,13 +486,16 @@ inline CpuEnsembleTrainResult TrainEnsembleCPU(
     result.best_iterations[static_cast<size_t>(m)] = bi;
 
     if (return_oof && st.has_valid) {
-      if (st.best_valid_preds.empty()) {
-        st.best_valid_preds.resize(st.valid_rows.size());
+      const double* oof_src = nullptr;
+      if ((use_es_per_fold || use_es_mean) && !st.best_valid_preds.empty()) {
+        oof_src = st.best_valid_preds.data();
+      } else {
         int64_t pred_len = 0;
-        st.boosting->GetPredictAt(1, st.best_valid_preds.data(), &pred_len);
+        oof_src = st.gbdt_ptr->GetValidRawScore(0, &pred_len);
+        CHECK_EQ(pred_len, static_cast<int64_t>(st.valid_rows.size()));
       }
       for (size_t idx = 0; idx < st.valid_rows.size(); ++idx) {
-        double val = st.best_valid_preds[idx];
+        double val = oof_src[idx];
         if (st.is_binary && !oof_raw_score) {
           val = detail::StableSigmoidCpu(st.config.sigmoid * val);
         }

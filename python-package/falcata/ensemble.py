@@ -326,6 +326,8 @@ def _run_ensemble_train_cuda(
     stats_doubles = (ctypes.c_double * 3)()
 
     if use_cpu:
+        if shared_feature_sampling:
+            raise ValueError("shared_feature_sampling=True is only supported with device_type='cuda'")
         _safe_call(
             _LIB.FLC_EnsembleTrainCPU(
                 train_set._handle,

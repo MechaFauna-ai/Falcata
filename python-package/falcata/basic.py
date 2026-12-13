@@ -5516,16 +5516,31 @@ class Booster:
         out_num_nodes = ctypes.c_int64(0)
         out_node_index_buf_len = ctypes.c_int64(0)
         out_cat_threshold_buf_len = ctypes.c_int64(0)
-        _safe_call(
-            _LIB.FLC_BoosterGetTreesToDataFrameSizes(
-                self._handle,
-                ctypes.c_int(0),
-                ctypes.c_int(num_iteration),
-                ctypes.byref(out_num_nodes),
-                ctypes.byref(out_node_index_buf_len),
-                ctypes.byref(out_cat_threshold_buf_len),
+        if leaf_dim > 1:
+            out_leaf_dim = ctypes.c_int32(0)
+            _safe_call(
+                _LIB.FLC_BoosterGetTreesToDataFrameVectorSizes(
+                    self._handle,
+                    ctypes.c_int(0),
+                    ctypes.c_int(num_iteration),
+                    ctypes.byref(out_num_nodes),
+                    ctypes.byref(out_node_index_buf_len),
+                    ctypes.byref(out_cat_threshold_buf_len),
+                    ctypes.byref(out_leaf_dim),
+                )
             )
-        )
+            leaf_dim = int(out_leaf_dim.value)
+        else:
+            _safe_call(
+                _LIB.FLC_BoosterGetTreesToDataFrameSizes(
+                    self._handle,
+                    ctypes.c_int(0),
+                    ctypes.c_int(num_iteration),
+                    ctypes.byref(out_num_nodes),
+                    ctypes.byref(out_node_index_buf_len),
+                    ctypes.byref(out_cat_threshold_buf_len),
+                )
+            )
         num_nodes = out_num_nodes.value
         node_index_buf_len = out_node_index_buf_len.value
         cat_threshold_buf_len = out_cat_threshold_buf_len.value

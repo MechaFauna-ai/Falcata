@@ -2138,9 +2138,36 @@ int FLC_BoosterGetTreesToDataFrameSizes(BoosterHandle handle,
   CHECK_NOTNULL(out_node_index_buf_len);
   CHECK_NOTNULL(out_cat_threshold_buf_len);
   Booster* ref_booster = reinterpret_cast<Booster*>(handle);
+  if (ref_booster->GetBoosting()->LeafValueDim() > 1) {
+    Log::Fatal(
+        "FLC_BoosterGetTreesToDataFrameSizes does not support vector-leaf models (leaf_value_dim=%d); "
+        "use FLC_BoosterGetTreesToDataFrameVectorSizes and FLC_BoosterTreesToDataFrameVector.",
+        ref_booster->GetBoosting()->LeafValueDim());
+  }
   ref_booster->GetTreesToDataFrameSizes(
       start_iteration, num_iteration,
       out_num_nodes, out_node_index_buf_len, out_cat_threshold_buf_len);
+  API_END();
+}
+
+int FLC_BoosterGetTreesToDataFrameVectorSizes(BoosterHandle handle,
+                                              int start_iteration,
+                                              int num_iteration,
+                                              int64_t* out_num_nodes,
+                                              int64_t* out_node_index_buf_len,
+                                              int64_t* out_cat_threshold_buf_len,
+                                              int32_t* out_leaf_value_dim) {
+  API_BEGIN();
+  CHECK_NOTNULL(handle);
+  CHECK_NOTNULL(out_num_nodes);
+  CHECK_NOTNULL(out_node_index_buf_len);
+  CHECK_NOTNULL(out_cat_threshold_buf_len);
+  CHECK_NOTNULL(out_leaf_value_dim);
+  Booster* ref_booster = reinterpret_cast<Booster*>(handle);
+  ref_booster->GetTreesToDataFrameSizes(
+      start_iteration, num_iteration,
+      out_num_nodes, out_node_index_buf_len, out_cat_threshold_buf_len);
+  *out_leaf_value_dim = static_cast<int32_t>(ref_booster->GetBoosting()->LeafValueDim());
   API_END();
 }
 
@@ -2793,6 +2820,10 @@ int FLC_BuildFoldIdsFromDataset(DatasetHandle handle,
     Falcata::BuildFoldIds(num_data, nfold, mode, shuffle, seed, nullptr, groups.data(), out_fold_ids);
   } else {
     Falcata::BuildFoldIds(num_data, nfold, mode, shuffle, seed, nullptr, nullptr, out_fold_ids);
+  }
+  API_END();
+}
+
 int FLC_EnsembleClassifyOverride(const char* param_name, int* out_class) {
   API_BEGIN();
   CHECK_NOTNULL(param_name);

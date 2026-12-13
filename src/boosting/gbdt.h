@@ -342,6 +342,19 @@ class GBDT : public GBDTBase {
   void GetPredictAt(int data_idx, double* out_result, int64_t* out_len) override;
 
   /*!
+  * \brief Get raw (pre-ConvertOutput) score pointer for a validation dataset
+  * \param valid_idx 0-based validation dataset index
+  * \param out_len length of returned score array
+  * \return pointer to raw validation scores (host memory for CPU boosting)
+  */
+  const double* GetValidRawScore(int valid_idx, int64_t* out_len) const {
+    CHECK(valid_idx >= 0 && valid_idx < static_cast<int>(valid_score_updater_.size()));
+    const data_size_t num_data = valid_score_updater_[valid_idx]->num_data();
+    *out_len = static_cast<int64_t>(num_data) * NumOutputPerIteration();
+    return valid_score_updater_[valid_idx]->score();
+  }
+
+  /*!
   * \brief Get number of prediction for one data
   * \param start_iteration Start index of the iteration to predict
   * \param num_iteration number of used iterations

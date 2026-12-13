@@ -1513,11 +1513,38 @@ def test_cpu_ensemble_train_and_override_classification():
     assert ens_cv.oof_predictions_ is not None
     assert ens_cv.oof_predictions_.shape == (len(y),)
     assert np.all(np.isfinite(ens_cv.oof_predictions_))
+    # Verify exact binary OOF parity against each member booster's direct predict(X_valid) (no double sigmoid).
+    for fold_idx, bst in enumerate(ens_cv.boosters_):
+        mask = fids == fold_idx
+        expected_oof = bst.predict(X[mask])
+        np.testing.assert_allclose(ens_cv.oof_predictions_[mask], expected_oof, rtol=1e-11, atol=1e-11)
+        # Returned boosters must be self-contained for save_model/model_to_string and trees_to_dataframe.
+        assert len(bst.model_to_string()) > 0
+        assert len(bst.trees_to_dataframe()) > 0
     assert ens_cv._last_stats["override_classes"] == {"colsample_bytree": "work", "min_child_samples": "free"}
     preds_prob = ens_cv.predict(X, aggregate="prob_mean", device="cpu")
     preds_rank = ens_cv.predict(X, aggregate="rank_mean", device="cpu")
     assert preds_prob.shape == (len(y),)
     assert preds_rank.shape == (len(y),)
+
+    # 1b. Verify raw_score OOF parity with early_stopping_mode="mean".
+    ens_raw = flc.Ensemble(
+        params={"objective": "binary", "device_type": "cpu", "num_leaves": 7, "learning_rate": 0.1, "verbose": -1},
+        members=flc.Bags(4),
+    ).fit(
+        X,
+        y,
+        num_boost_round=15,
+        fold_ids=fids,
+        early_stopping_rounds=4,
+        early_stopping_mode="mean",
+        return_oof=True,
+        oof_raw_score=True,
+    )
+    for fold_idx, bst in enumerate(ens_raw.boosters_):
+        mask = fids == fold_idx
+        expected_raw = bst.predict(X[mask], raw_score=True)
+        np.testing.assert_allclose(ens_raw.oof_predictions_[mask], expected_raw, rtol=1e-11, atol=1e-11)
 
     # 2. Bootstrap + BalancedROS on CPU (exercises row_mult > 1 weight scaling)
     ens_boot = flc.Ensemble(
@@ -1533,4 +1560,12 @@ def test_cpu_ensemble_train_and_override_classification():
             params={"objective": "binary", "device_type": "cpu", "verbose": -1},
             members=2,
             overrides={"device": ["cpu", "cpu"]},
+        ).fit(X, y, num_boost_round=3)
+
+    # 4. feature_sampling="shared_per_iter" on CPU raises ValueError explicitly
+    with pytest.raises(ValueError, match="shared_feature_sampling"):
+        flc.Ensemble(
+            params={"objective": "binary", "device_type": "cpu", "verbose": -1},
+            members=2,
+            feature_sampling="shared_per_iter",
         ).fit(X, y, num_boost_round=3)
