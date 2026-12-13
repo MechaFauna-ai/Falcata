@@ -7192,6 +7192,9 @@ Tree* CUDASingleGPUTreeLearner::Train(const score_t* gradients,
     // trained oblivious leaves rather than the unsplit root window.
     cuda_data_partition_->PartitionFromLeafMap(
         tree->num_leaves(), exec_stream, &leaf_num_data_, &leaf_data_start_);
+    if (honest_for_this_tree) {
+      ApplyHonestReestimateCUDA(tree.get(), exec_stream);
+    }
     whole_host_leaf_cache_stale_ = false;
     last_tree_num_leaves_ = tree->num_leaves();
     tree_in_progress_ = false;
