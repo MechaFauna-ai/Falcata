@@ -8,7 +8,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
-from .basic import Booster, Dataset, FalcataError, _safe_call
+from .basic import Booster, Dataset, FalcataError, _ConfigAliases, _safe_call
 from .compat import PANDAS_INSTALLED, pd_DataFrame
 from .ensemble import (
     Bags,
@@ -127,15 +127,33 @@ def _eval_oof_loss(
     return _binary_logloss_raw(pred, y, sample_weight=sample_weight)
 
 
+def _canonicalize_params(params: Dict[str, Any]) -> Dict[str, Any]:
+    """Rewrite known Falcata/LightGBM parameter aliases to canonical keys (canonical key wins within a dict)."""
+    if not params:
+        return {}
+    if _ConfigAliases.aliases is None:
+        _ConfigAliases.aliases = _ConfigAliases._get_all_param_aliases()
+    alias_to_canon: Dict[str, str] = {}
+    for canon, alias_list in _ConfigAliases.aliases.items():
+        for alias in alias_list:
+            alias_to_canon[alias] = canon
+    out: Dict[str, Any] = {}
+    for k, v in params.items():
+        canon = alias_to_canon.get(k, k)
+        if k != canon:
+            out[canon] = v
+    for k, v in params.items():
+        canon = alias_to_canon.get(k, k)
+        if k == canon:
+            out[canon] = v
+    return out
+
+
 def _resolve_boosting_kind(base_params: Dict[str, Any], spec_params: Dict[str, Any]) -> str:
-    """Resolve canonical boosting type from merged base and spec params (handling aliases)."""
-    aliases = ("boosting", "boosting_type", "boost")
-    raw_val: Any = "gbdt"
-    for src in (base_params, spec_params):
-        for key in aliases:
-            if key in src and src[key] is not None:
-                raw_val = src[key]
-    kind = str(raw_val).strip().lower()
+    """Resolve canonical boosting type from canonicalized base and spec params."""
+    merged = _canonicalize_params(base_params)
+    merged.update(_canonicalize_params(spec_params))
+    kind = str(merged.get("boosting", "gbdt")).strip().lower()
     if kind == "random_forest":
         return "rf"
     return kind
@@ -1000,10 +1018,10 @@ class DiverseEnsemble:
                 sp = self.specs_[spec_idx]
                 t0 = time.perf_counter()
                 fam_params = dict(base_params)
-                fam_params.update(sp.params)
+                fam_params.update(_canonicalize_params(sp.params))
                 rounds = sp.num_boost_round if sp.num_boost_round is not None else self.num_boost_round
                 es = sp.early_stopping_rounds if sp.early_stopping_rounds is not None else self.early_stopping_rounds
-                if str(fam_params.get("boosting", "gbdt")).lower() in ("rf", "dart"):
+                if _resolve_boosting_kind(base_params, sp.params) in ("rf", "dart"):
                     es = 0
                 ens = Ensemble(
                     params=fam_params,
@@ -1068,7 +1086,7 @@ class DiverseEnsemble:
                 r_sp = sp.num_boost_round if sp.num_boost_round is not None else self.num_boost_round
                 max_rounds = max(max_rounds, r_sp)
                 for f in range(self.nfold):
-                    ov = dict(sp.params)
+                    ov = _canonicalize_params(sp.params)
                     ov["num_iterations"] = r_sp
                     ov.setdefault("bagging_seed", self.seed + si * 100 + f)
                     ov.setdefault("extra_seed", self.seed + si * 100 + f)
@@ -1188,7 +1206,7 @@ class DiverseEnsemble:
         self.fold_ids_ = fids
         self.y_train_ = y_arr.astype(np.float64)
 
-        base_params = dict(self.base_params)
+        base_params = _canonicalize_params(dict(self.base_params))
         base_params.setdefault("objective", "binary" if self.task == "binary" else "regression")
         base_params.setdefault("device_type", self.device_type)
         base_params.setdefault("feature_pre_filter", False)
@@ -1196,10 +1214,11 @@ class DiverseEnsemble:
 
         base_sigmoid = float(base_params.get("sigmoid", 1.0))
         for sp in self.specs_:
-            if "sigmoid" in sp.params and sp.params["sigmoid"] is not None:
-                if float(sp.params["sigmoid"]) != base_sigmoid:
+            canon_sp = _canonicalize_params(sp.params)
+            if "sigmoid" in canon_sp and canon_sp["sigmoid"] is not None:
+                if float(canon_sp["sigmoid"]) != base_sigmoid:
                     raise ValueError(
-                        f"Spec {sp.name!r} sets sigmoid={sp.params['sigmoid']!r}, differing from "
+                        f"Spec {sp.name!r} sets sigmoid={canon_sp['sigmoid']!r}, differing from "
                         f"base_params sigmoid={base_sigmoid!r}; configure a shared 'sigmoid' in base_params instead."
                     )
 

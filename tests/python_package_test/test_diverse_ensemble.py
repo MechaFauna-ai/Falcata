@@ -462,11 +462,22 @@ def test_diverse_ensemble_base_params_rf_and_custom_sigmoid():
     X_tr, X_te = X[:450], X[450:]
     y_tr = y[:450]
 
-    # 1. Custom specs inheriting boosting='rf' from base_params must normalize RF OOF identically in all_at_once vs by_family.
+    # 1. Custom specs inheriting boosting='rf' from base_params (or overriding via alias 'boosting_type')
+    # must normalize RF OOF identically in all_at_once vs by_family.
     rf_specs = [
         flc.ModelSpec(
             name="rf_inherited",
             params={"num_leaves": 15, "bagging_fraction": 0.8, "bagging_freq": 1, "feature_fraction": 0.7},
+        ),
+        flc.ModelSpec(
+            name="rf_via_alias",
+            params={
+                "boosting_type": "rf",
+                "num_leaves": 15,
+                "bagging_fraction": 0.8,
+                "bagging_freq": 1,
+                "feature_fraction": 0.7,
+            },
         ),
     ]
     base_rf = {"boosting": "rf", "min_data_in_leaf": 5}
@@ -498,6 +509,52 @@ def test_diverse_ensemble_base_params_rf_and_custom_sigmoid():
     ).fit(X_tr, y_tr)
     np.testing.assert_allclose(ens_all.oof_raw_, ens_fam.oof_raw_, rtol=1e-6, atol=1e-6)
     assert float(np.max(np.abs(ens_all.oof_raw_))) < 10.0
+
+    # Alias override (boosting_type='rf') must also override canonical base_params boosting='gbdt' in BOTH modes!
+    alias_specs = [
+        flc.ModelSpec(
+            name="gbdt_base",
+            params={"num_leaves": 15, "learning_rate": 0.05},
+        ),
+        flc.ModelSpec(
+            name="rf_alias_override",
+            params={
+                "boosting_type": "rf",
+                "num_leaves": 15,
+                "bagging_fraction": 0.8,
+                "bagging_freq": 1,
+                "feature_fraction": 0.7,
+            },
+        ),
+    ]
+    ens_alias_fam = flc.DiverseEnsemble(
+        task="binary",
+        specs=alias_specs,
+        nfold=3,
+        num_boost_round=10,
+        early_stopping_rounds=5,
+        selector="mean",
+        include_oblique=False,
+        batch_mode="by_family",
+        base_params={"boosting": "gbdt"},
+        device_type="cuda",
+        seed=31,
+    ).fit(X_tr, y_tr)
+    ens_alias_all = flc.DiverseEnsemble(
+        task="binary",
+        specs=alias_specs,
+        nfold=3,
+        num_boost_round=10,
+        early_stopping_rounds=5,
+        selector="mean",
+        include_oblique=False,
+        batch_mode="all_at_once",
+        base_params={"boosting": "gbdt"},
+        device_type="cuda",
+        seed=31,
+    ).fit(X_tr, y_tr)
+    np.testing.assert_allclose(ens_alias_all.oof_raw_, ens_alias_fam.oof_raw_, rtol=1e-6, atol=1e-6)
+    assert ens_alias_fam.family_stats_[1]["boosting"] == "rf"
 
     # 2. Non-default sigmoid multiplier must be preserved when combining raw and oblique Booster margins.
     sig_specs = [
