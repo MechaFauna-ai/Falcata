@@ -4,6 +4,9 @@
  * Licensed under the MIT License. See LICENSE file in the project root for license information.
  */
 #include "gbdt.h"
+#ifdef USE_CUDA
+#include "../treelearner/cuda/cuda_forest_trainer.hpp"
+#endif  // USE_CUDA
 
 #include <Falcata/falcata_plan.h>
 #include <Falcata/metric.h>
@@ -836,6 +839,23 @@ bool GBDT::TrainOneIter(const score_t* gradients, const score_t* hessians) {
     }
   }
 
+#ifdef USE_CUDA
+  // trees_per_gradient > 1: the batch's next trees share these gradients, so grow several at once. The first
+  // iteration of the model stays sequential (it carries the initial score)
+  if (!grown_rounds_.empty()) {
+    return AddGrownRound();
+  }
+  if (config_->trees_per_gradient > 1 && !custom_objective && gradient_batch_left_ > 0 &&
+      models_.size() >= static_cast<size_t>(num_tree_per_iteration_) && train_data_->num_features() > 0 &&
+      !(config_->ResolvedQuantMode() == QuantMode::kFixedPoint && FalcataPlan::Get().quant_ef) &&
+      Network::num_machines() == 1 && ForestGrowthUsable()) {
+    const int rounds = std::min(gradient_batch_left_ + 1, config_->num_iterations - iter_);
+    if (rounds >= 2 && GrowBatchRounds(rounds)) {
+      return AddGrownRound();
+    }
+  }
+#endif  // USE_CUDA
+
   // bagging logic
   if (!config_->bagging_by_query) {
     data_sample_strategy_->Bagging(iter_, tree_learner_.get(), gradients_.data(), hessians_.data());
@@ -992,6 +1012,170 @@ bool GBDT::TrainOneIter(const score_t* gradients, const score_t* hessians) {
 }
 
 #ifdef USE_CUDA
+bool GBDT::ForestGrowthUsable() const {
+  const FalcataPlan& plan = FalcataPlan::Get();
+  const bool cegb = !(config_->cegb_tradeoff >= 1.0f && config_->cegb_penalty_split <= 0.0f &&
+                      config_->cegb_penalty_feature_coupled.empty() && config_->cegb_penalty_feature_lazy.empty());
+  const bool shared_stream_bynode = config_->feature_fraction_bynode < 1.0 &&
+      (!plan.level_bynode_masks || !config_->interaction_constraints_vector.empty());
+  // the device sampler keyed by the round (no state carried from one round's bag to the next): every round
+  // re-bags, or no round does; not by query, not balanced (the host sampler's stream)
+  const bool bagging = config_->bagging_freq > 0 && config_->bagging_fraction < 1.0;
+  const bool keyed_bags = !config_->bagging_by_query && config_->pos_bagging_fraction >= 1.0 &&
+      config_->neg_bagging_fraction >= 1.0 && (!bagging || config_->bagging_freq == 1);
+  // a round's out-of-bag rows are scored after the group is grown, against the original columns (see
+  // RestoreTrainOriginalColumnView); with every column in each tree's view any slot's view serves as well
+  const bool oob_view = config_->feature_fraction >= 1.0 ||
+      (train_data_->has_cuda_column_data() && train_data_->cuda_column_data()->has_original_column_view());
+  return plan.forest_batched && config_->device_type == std::string("cuda") && config_->num_gpu <= 1 && oob_view &&
+         boosting_on_gpu_ && config_->data_sample_strategy == std::string("bagging") && !config_->linear_tree &&
+         !(data_sample_strategy_ != nullptr && data_sample_strategy_->HasRowMult()) &&
+         config_->forcedsplits_filename.empty() && config_->tree_mode != std::string("vector_leaf") && !cegb &&
+         !shared_stream_bynode && keyed_bags && !(plan.compact_prefill && !plan.compact_prefill_dt) &&
+         CUDAForestTrainer::Supports(tree_learner_.get());
+}
+
+void GBDT::RestoreTrainOriginalColumnView() const {
+  if (!train_data_->has_cuda_column_data()) {
+    return;
+  }
+  CUDAColumnData* columns = const_cast<CUDAColumnData*>(train_data_->cuda_column_data());
+  if (columns->packed_column_view_active() && columns->has_original_column_view()) {
+    columns->RestoreOriginalColumnView();
+  }
+}
+
+void GBDT::DropGrownRounds() {
+  if (!grown_rounds_.empty()) {
+    batch_trainer_->RewindTo(grown_rounds_.front().first_job);
+    grown_rounds_.clear();
+  }
+}
+
+bool GBDT::GrowBatchRounds(int rounds) {
+  std::vector<int> trained;
+  for (int c = 0; c < num_tree_per_iteration_; ++c) {
+    if (class_need_train_[c]) {
+      trained.push_back(c);
+    }
+  }
+  const int per_round = static_cast<int>(trained.size());
+  // the trees grown together: cuda_plan key forest_group, by default 8 (more gains little and costs slot memory)
+  const int group = FalcataPlan::Get().forest_group > 0 ? FalcataPlan::Get().forest_group : 8;
+  if (per_round == 0) {
+    return false;
+  }
+  rounds = std::min(rounds, std::max(2, group / per_round));
+  if (batch_trainer_ == nullptr) {
+    batch_trainer_.reset(new CUDAForestTrainer(config_.get(), train_data_, is_constant_hessian_, boosting_on_gpu_,
+                                               tree_learner_.get()));
+  }
+  if (batch_trainer_->memory_low()) {
+    batch_trainer_->DropSlots(std::max(per_round, batch_trainer_->num_slots() / 2));
+  }
+  rounds = std::min(rounds, batch_trainer_->EnsureSlots(rounds * per_round) / per_round);
+  if (rounds < 2) {
+    return false;
+  }
+  // the learner may hold the first tree's gradient range: the slots compute their own
+  static_cast<CUDASingleGPUTreeLearner*>(tree_learner_.get())->SetPrecomputedGradMinMax(
+      nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, 0, 0, 0);
+  while (batch_bags_.size() < static_cast<size_t>(rounds)) {
+    batch_bags_.emplace_back(new CUDAVector<data_size_t>());
+  }
+  std::vector<CUDAForestTrainer::Job> jobs;
+  for (int r = 0; r < rounds; ++r) {
+    GrownRound round;
+    // the bag of iteration iter_ + r as sequential training draws it, copied (every row, in-bag first)
+    data_sample_strategy_->Bagging(iter_ + r, tree_learner_.get(), gradients_.data(), hessians_.data());
+    round.bag_cnt = data_sample_strategy_->bag_data_cnt();
+    if (round.bag_cnt < num_data_) {
+      CUDAVector<data_size_t>& copy = *batch_bags_[r];
+      if (copy.Size() < static_cast<size_t>(num_data_)) {
+        copy.Resize(static_cast<size_t>(num_data_));
+      }
+      CopyFromCUDADeviceToCUDADevice<data_size_t>(copy.RawData(),
+          data_sample_strategy_->cuda_bag_data_indices().RawData(), static_cast<size_t>(num_data_), __FILE__, __LINE__);
+      round.bag = copy.RawData();
+    }
+    round.trees.resize(num_tree_per_iteration_);
+    round.slots.assign(num_tree_per_iteration_, -1);
+    round.first_job = static_cast<int>(jobs.size());
+    for (int k = 0; k < per_round; ++k) {
+      const size_t offset = static_cast<size_t>(trained[k]) * num_data_;
+      round.slots[trained[k]] = r * per_round + k;
+      jobs.push_back({r * per_round + k, round.bag, round.bag_cnt, gradients_pointer_ + offset,
+                      hessians_pointer_ + offset});
+    }
+    grown_rounds_.push_back(std::move(round));
+  }
+  std::vector<std::unique_ptr<Tree>> trees;
+  try {
+    batch_trainer_->Train(jobs, &trees);
+  } catch (...) {
+    DropGrownRounds();  // no iteration of a failed group may be added
+    throw;
+  }
+  size_t next = 0;
+  for (GrownRound& round : grown_rounds_) {
+    for (const int c : trained) {
+      round.trees[c] = std::move(trees[next++]);
+    }
+  }
+  return true;
+}
+
+bool GBDT::AddGrownRound() {
+  GrownRound round = std::move(grown_rounds_.front());
+  grown_rounds_.pop_front();
+  bool should_continue = false;
+  for (int cur_tree_id = 0; cur_tree_id < num_tree_per_iteration_; ++cur_tree_id) {
+    std::unique_ptr<Tree> new_tree = std::move(round.trees[cur_tree_id]);
+    if (new_tree == nullptr) {
+      new_tree.reset(new Tree(2, false, false));
+    }
+    if (new_tree->num_leaves() > 1) {
+      should_continue = true;
+      // as TrainOneIter, with the tree's own learner and bag: the slot's partition still holds its leaves
+      TreeLearner* const learner = batch_trainer_->learner(round.slots[cur_tree_id]);
+      const size_t offset = static_cast<size_t>(cur_tree_id) * num_data_;
+      auto score_ptr = train_score_updater_->score() + offset;
+      auto residual_getter = [score_ptr](const label_t* label, int i) {return static_cast<double>(label[i]) - score_ptr[i]; };
+      learner->RenewTreeOutput(new_tree.get(), objective_function_, residual_getter, num_data_, nullptr,
+                               round.bag_cnt, train_score_updater_->score());
+      new_tree->Shrinkage(TreeShrinkage());
+      train_score_updater_->AddScore(learner, new_tree.get(), cur_tree_id);
+      if (round.bag != nullptr && num_data_ - round.bag_cnt > 0) {
+        // the view in force is the last grown tree's: the out-of-bag walk needs every column
+        RestoreTrainOriginalColumnView();
+        train_score_updater_->AddScore(new_tree.get(), round.bag + round.bag_cnt, num_data_ - round.bag_cnt,
+                                       cur_tree_id);
+      }
+      for (auto& score_updater : valid_score_updater_) {
+        score_updater->AddScore(new_tree.get(), cur_tree_id);
+      }
+    } else {
+      new_tree->AsConstantTree(0, num_data_);
+    }
+    CheckLeafOutputsAreFinite(new_tree.get(), iter_, cur_tree_id);
+    models_.push_back(std::move(new_tree));
+  }
+  InvalidateFlatForest();
+  if (!should_continue) {
+    InvalidateGradientBatch();
+    Log::Warning("Stopped training because there are no more leaves that meet the split requirements");
+    for (int cur_tree_id = 0; cur_tree_id < num_tree_per_iteration_; ++cur_tree_id) {
+      models_.pop_back();
+    }
+    return true;
+  }
+  ++iter_;
+  if (iter_ >= config_->num_iterations && grown_rounds_.empty()) {
+    batch_trainer_.reset();  // the planned iterations are trained: the slots' device memory back
+  }
+  return false;
+}
+
 bool GBDT::MulticlassConcurrentUsable() const {
   if (!FalcataPlan::Get().multiclass_concurrent) {
     return false;

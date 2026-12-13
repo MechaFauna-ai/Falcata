@@ -223,6 +223,65 @@ def test_cpu_ensemble_refuses_row_multiplicities(policy):
 
 
 @pytest.mark.skipif("cuda" not in DEVICES, reason="requires CUDA-enabled Falcata build (set TASK=cuda)")
+@pytest.mark.parametrize("quant_mode", ["none", "stochastic", "fixedpoint"])
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {},
+        {"bagging_fraction": 0.7, "bagging_freq": 1},
+        {"objective": "multiclass", "num_class": 3, "bagging_fraction": 0.8, "bagging_freq": 1},
+        {"objective": "regression_l1"},
+        {"extra_trees": True},
+    ],
+)
+def test_trees_grown_together_are_the_trees_grown_one_at_a_time(extra, quant_mode):
+    X, y = _data()
+    if extra.get("objective") == "multiclass":
+        y = np.digitize(y, [-0.5, 0.5]).astype(np.float32)
+    params = _params("cuda", trees_per_gradient=4, quant_mode=quant_mode, **extra)
+    X_valid, y_valid = _data(seed=8)
+    if extra.get("objective") == "multiclass":
+        y_valid = np.digitize(y_valid, [-0.5, 0.5]).astype(np.float32)
+
+    def train(plan):
+        train_set = flc.Dataset(X, label=y, params=dict(params))
+        scores = {}
+        booster = flc.train(
+            dict(params, cuda_plan=plan),
+            train_set,
+            23,
+            valid_sets=[flc.Dataset(X_valid, label=y_valid, reference=train_set)],
+            callbacks=[flc.record_evaluation(scores)],
+        )
+        return _trees(booster), scores
+
+    together = train("auto")
+    one_at_a_time = train("auto,forest_batched:0")
+    assert together == one_at_a_time
+
+
+@pytest.mark.skipif("cuda" not in DEVICES, reason="requires CUDA-enabled Falcata build (set TASK=cuda)")
+def test_rollback_and_reset_inside_a_group():
+    X, y = _data()
+
+    def train(plan):
+        params = _params("cuda", trees_per_gradient=8, bagging_fraction=0.7, bagging_freq=1, cuda_plan=plan)
+        booster = flc.Booster(params=params, train_set=flc.Dataset(X, label=y))
+        for _ in range(4):
+            booster.update()
+        booster.rollback_one_iter()
+        booster.update()
+        booster.reset_parameter({"learning_rate": 0.05})
+        booster.update()
+        booster.reset_parameter({"num_leaves": 7})
+        for _ in range(12):
+            booster.update()
+        return _trees(booster)
+
+    assert train("auto") == train("auto,forest_batched:0")
+
+
+@pytest.mark.skipif("cuda" not in DEVICES, reason="requires CUDA-enabled Falcata build (set TASK=cuda)")
 @pytest.mark.parametrize("objective", ["regression", "binary"])
 def test_batched_ensemble_member_is_the_standalone_model(objective):
     X, y = _data()

@@ -18,6 +18,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdio>
+#include <deque>
 #include <fstream>
 #include <map>
 #include <memory>
@@ -32,6 +33,7 @@
 
 #ifdef USE_CUDA
 namespace Falcata {
+class CUDAForestTrainer;
 class CUDAMulticlassTrainer;
 }  // namespace Falcata
 #endif  // USE_CUDA
@@ -780,7 +782,34 @@ class GBDT : public GBDTBase {
   virtual void UpdateScore(const Tree* tree, const int cur_tree_id);
 
   /*! \brief The scores or the gradient buffers changed: the next iteration computes new gradients */
-  void InvalidateGradientBatch() { gradient_batch_left_ = 0; }
+  void InvalidateGradientBatch() {
+    gradient_batch_left_ = 0;
+#ifdef USE_CUDA
+    DropGrownRounds();
+#endif  // USE_CUDA
+  }
+
+#ifdef USE_CUDA
+  /*! \brief Whether this training's trees can be grown several at a time (CUDAForestTrainer): one CUDA device and the
+   *  single-GPU learner, the device objective, bagging by round (or no row sampling), and nothing that couples a tree to
+   *  the trees grown before it on the same learner or to a sampler's shared stream (CEGB, per-node draws from the shared
+   *  stream, compact prefill), no linear trees, forced splits or vector leaves. cuda_plan key forest_batched */
+  bool ForestGrowthUsable() const;
+
+  /*! \brief Put the train data's original per-column view back when a packed per-tree view is in force */
+  void RestoreTrainOriginalColumnView() const;
+
+  /*! \brief Forget the trees grown ahead on the current gradients; the booster learner's tree counters and feature
+   *  sampler go back to the first of them */
+  void DropGrownRounds();
+
+  /*! \brief trees_per_gradient > 1: grow the trees of the next \p rounds iterations together. False when device memory
+   *  holds less than two iterations' trees */
+  bool GrowBatchRounds(int rounds);
+
+  /*! \brief trees_per_gradient > 1: add the next grown iteration to the model; true when training cannot continue */
+  bool AddGrownRound();
+#endif  // USE_CUDA
 
   /*! \brief Shrinkage of a new tree: the learning rate, under trees_per_gradient = K > 1 at most 1 / K */
   double TreeShrinkage() const { return BatchedShrinkage(shrinkage_rate_, config_->trees_per_gradient); }
@@ -991,6 +1020,22 @@ class GBDT : public GBDTBase {
 #ifdef USE_CUDA
   /*! \brief cuda_plan key multiclass_concurrent: declared after tree_learner_ so it destroys before slot 0 */
   std::unique_ptr<CUDAMulticlassTrainer> multiclass_trainer_;
+
+  /*! \brief One iteration grown ahead: its trees by class (null: class not trained), the slot that grew each and its
+   *  bag (nullptr: every row) */
+  struct GrownRound {
+    std::vector<std::unique_ptr<Tree>> trees;
+    std::vector<int> slots;
+    const data_size_t* bag = nullptr;
+    data_size_t bag_cnt = 0;
+    /*! \brief the group's job of its first tree, for CUDAForestTrainer::RewindTo */
+    int first_job = 0;
+  };
+  /*! \brief trees_per_gradient > 1: the slots that grow a batch's trees together; declared after tree_learner_ so it
+   *  destroys before slot 0 */
+  std::unique_ptr<CUDAForestTrainer> batch_trainer_;
+  std::deque<GrownRound> grown_rounds_;
+  std::vector<std::unique_ptr<CUDAVector<data_size_t>>> batch_bags_;
 #endif  // USE_CUDA
 };
 
