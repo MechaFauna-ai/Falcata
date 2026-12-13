@@ -319,6 +319,16 @@ def test_rank_mean_tie_handling_and_intercept_only_prob_ensemble():
     raw = ens.predict(X_dummy, raw_score=True)
     np.testing.assert_allclose(raw, np.zeros(5), atol=1e-4)
 
+    # Weighted best/top_k selection must honor sample_weight (ignoring zero-weight rows).
+    X_w = np.array([[0.0, 1.0], [10.0, 0.0]], dtype=np.float64)
+    y_w = np.array([0.0, 0.0], dtype=np.float64)
+    sw = np.array([1.0, 0.0], dtype=np.float64)
+    sel_best = flc.select_ensemble_weights(X_w, y_w, task="regression", method="best", sample_weight=sw)
+    np.testing.assert_allclose(sel_best.weights, [1.0, 0.0], atol=1e-12)
+    assert sel_best.oof_metric == 0.0
+    sel_top1 = flc.select_ensemble_weights(X_w, y_w, task="regression", method="top_k", top_k=1, sample_weight=sw)
+    np.testing.assert_allclose(sel_top1.weights, [1.0, 0.0], atol=1e-12)
+
 
 def test_ensemble_member_fold_ids_without_fold_ids_raises():
     """Passing member_fold_ids without fold_ids or mismatched fold_ids vs nfold must raise ValueError."""

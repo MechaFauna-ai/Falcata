@@ -85,30 +85,46 @@ def _build_fold_ids_native(
     return out_i32
 
 
-def _binary_logloss_raw(raw: np.ndarray, y: np.ndarray) -> float:
+def _weighted_mean(values: np.ndarray, sample_weight: Optional[np.ndarray]) -> float:
+    if sample_weight is None:
+        return float(np.mean(values))
+    w_sum = float(np.sum(sample_weight))
+    if not (w_sum > 0.0):
+        raise ValueError("sample_weight must have positive sum")
+    return float(np.sum(values * sample_weight) / w_sum)
+
+
+def _binary_logloss_raw(raw: np.ndarray, y: np.ndarray, sample_weight: Optional[np.ndarray] = None) -> float:
     z = np.asarray(raw, dtype=np.float64)
     yb = (np.asarray(y, dtype=np.float64) > 0.0).astype(np.float64)
     sp = np.where(z >= 0.0, z + np.log1p(np.exp(-np.abs(z))), np.log1p(np.exp(-np.abs(z))))
-    return float(np.mean(sp - yb * z))
+    return _weighted_mean(sp - yb * z, sample_weight)
 
 
-def _binary_logloss_prob(prob: np.ndarray, y: np.ndarray) -> float:
+def _binary_logloss_prob(prob: np.ndarray, y: np.ndarray, sample_weight: Optional[np.ndarray] = None) -> float:
     p = np.clip(np.asarray(prob, dtype=np.float64), 1e-15, 1.0 - 1e-15)
     yb = (np.asarray(y, dtype=np.float64) > 0.0).astype(np.float64)
-    return float(-np.mean(yb * np.log(p) + (1.0 - yb) * np.log(1.0 - p)))
+    return _weighted_mean(-(yb * np.log(p) + (1.0 - yb) * np.log(1.0 - p)), sample_weight)
 
 
-def _rmse(pred: np.ndarray, y: np.ndarray) -> float:
+def _rmse(pred: np.ndarray, y: np.ndarray, sample_weight: Optional[np.ndarray] = None) -> float:
     diff = np.asarray(pred, dtype=np.float64) - np.asarray(y, dtype=np.float64)
-    return float(np.sqrt(np.mean(diff * diff)))
+    return float(np.sqrt(_weighted_mean(diff * diff, sample_weight)))
 
 
-def _eval_oof_loss(pred: np.ndarray, y: np.ndarray, *, task: str, space: str) -> float:
+def _eval_oof_loss(
+    pred: np.ndarray,
+    y: np.ndarray,
+    *,
+    task: str,
+    space: str,
+    sample_weight: Optional[np.ndarray] = None,
+) -> float:
     if task == "regression":
-        return _rmse(pred, y)
+        return _rmse(pred, y, sample_weight=sample_weight)
     if space == "prob":
-        return _binary_logloss_prob(pred, y)
-    return _binary_logloss_raw(pred, y)
+        return _binary_logloss_prob(pred, y, sample_weight=sample_weight)
+    return _binary_logloss_raw(pred, y, sample_weight=sample_weight)
 
 
 def _resolve_boosting_kind(base_params: Dict[str, Any], spec_params: Dict[str, Any]) -> str:
@@ -151,18 +167,44 @@ def _rank_normalize_cols(mat: np.ndarray) -> np.ndarray:
     return out
 
 
-def _neg_roc_auc(scores: np.ndarray, y: np.ndarray) -> float:
-    """Tie-aware 1 - ROC-AUC for ranking diagnostics."""
-    yb = (np.asarray(y, dtype=np.float64) > 0.0).astype(np.float64)
-    n_pos = float(np.sum(yb))
-    n_neg = float(len(yb) - n_pos)
-    if n_pos <= 0.0 or n_neg <= 0.0:
+def _neg_roc_auc(scores: np.ndarray, y: np.ndarray, sample_weight: Optional[np.ndarray] = None) -> float:
+    """Tie-aware (optionally weighted) 1 - ROC-AUC for ranking diagnostics."""
+    sc = np.asarray(scores, dtype=np.float64).ravel()
+    yb = (np.asarray(y, dtype=np.float64).ravel() > 0.0).astype(np.float64)
+    sw = (
+        np.ones_like(yb, dtype=np.float64)
+        if sample_weight is None
+        else np.asarray(sample_weight, dtype=np.float64).ravel()
+    )
+    pos_w = float(np.sum(sw * yb))
+    neg_w = float(np.sum(sw * (1.0 - yb)))
+    if pos_w <= 0.0 or neg_w <= 0.0:
         return 0.5
-    ranks = _rank_normalize_cols(np.asarray(scores, dtype=np.float64).reshape(-1, 1)).ravel()
-    n = float(len(yb))
-    mw_ranks = ranks * (n - 1.0) + 1.0
-    auc = (float(np.sum(mw_ranks[yb > 0.5])) - 0.5 * n_pos * (n_pos + 1.0)) / (n_pos * n_neg)
-    return float(1.0 - auc)
+    order = np.argsort(-sc, kind="mergesort")
+    sorted_sc = sc[order]
+    sorted_y = yb[order]
+    sorted_w = sw[order]
+    n = len(sc)
+    change = np.empty(n + 1, dtype=bool)
+    change[0] = True
+    change[-1] = True
+    change[1:-1] = sorted_sc[1:] != sorted_sc[:-1]
+    bounds = np.flatnonzero(change)
+    starts = bounds[:-1]
+    ends = bounds[1:]
+    # Trapezoidal integration over equal-score tie groups (matches C++ ComputeNegROCAUC).
+    tp_prev = 0.0
+    fp_prev = 0.0
+    area = 0.0
+    for s, e in zip(starts, ends, strict=True):
+        w_grp = sorted_w[s:e]
+        y_grp = sorted_y[s:e]
+        tp_cur = tp_prev + float(np.sum(w_grp * y_grp))
+        fp_cur = fp_prev + float(np.sum(w_grp * (1.0 - y_grp)))
+        area += (fp_cur - fp_prev) * 0.5 * (tp_cur + tp_prev)
+        tp_prev = tp_cur
+        fp_prev = fp_cur
+    return float(1.0 - area / (pos_w * neg_w))
 
 
 def default_diverse_specs(
@@ -638,6 +680,14 @@ def select_ensemble_weights(
     if task not in ("binary", "regression"):
         raise ValueError(f"task must be 'binary' or 'regression', got {task!r}")
 
+    sw_arr: Optional[np.ndarray] = None
+    if sample_weight is not None:
+        sw_arr = np.ascontiguousarray(sample_weight, dtype=np.float64).ravel()
+        if sw_arr.shape[0] != y_arr.shape[0]:
+            raise ValueError(f"sample_weight length ({sw_arr.shape[0]}) != n_rows ({y_arr.shape[0]})")
+        if not np.all(np.isfinite(sw_arr)) or np.any(sw_arr < 0.0) or not (float(np.sum(sw_arr)) > 0.0):
+            raise ValueError("sample_weight must be finite, non-negative, and have positive sum")
+
     fids = np.asarray(fold_ids, dtype=np.int32).ravel() if fold_ids is not None else None
     alpha_grid = (
         [float(a) for a in alphas]
@@ -650,7 +700,7 @@ def select_ensemble_weights(
     )
 
     single_losses = np.array(
-        [_eval_oof_loss(X_raw[:, j], y_arr, task=task, space="raw") for j in range(m)],
+        [_eval_oof_loss(X_raw[:, j], y_arr, task=task, space="raw", sample_weight=sw_arr) for j in range(m)],
         dtype=np.float64,
     )
 
@@ -712,7 +762,7 @@ def select_ensemble_weights(
                 for f in uniq_folds:
                     val_mask = fids == f
                     tr_mask = ~val_mask
-                    sw_tr = sample_weight[tr_mask] if sample_weight is not None else None
+                    sw_tr = sw_arr[tr_mask] if sw_arr is not None else None
                     w_f, b_f = fit_non_negative_ridge(
                         X_fit[tr_mask],
                         y_fit[tr_mask],
@@ -723,7 +773,7 @@ def select_ensemble_weights(
                         num_threads=num_threads,
                     )
                     cv_preds[val_mask] = X_fit[val_mask] @ w_f + b_f
-                loss_a = _eval_oof_loss(cv_preds, y_arr, task=task, space=pred_space)
+                loss_a = _eval_oof_loss(cv_preds, y_arr, task=task, space=pred_space, sample_weight=sw_arr)
                 if loss_a < best_cv:
                     best_cv = loss_a
                     best_a = a
@@ -753,7 +803,7 @@ def select_ensemble_weights(
                 for f in uniq_folds:
                     val_mask = fids == f
                     tr_mask = ~val_mask
-                    sw_tr = sample_weight[tr_mask] if sample_weight is not None else None
+                    sw_tr = sw_arr[tr_mask] if sw_arr is not None else None
                     w_f, b_f = fit_non_negative_logistic(
                         X_raw[tr_mask],
                         y_arr[tr_mask],
@@ -764,7 +814,7 @@ def select_ensemble_weights(
                         num_threads=num_threads,
                     )
                     cv_preds[val_mask] = X_raw[val_mask] @ w_f + b_f
-                loss_a = _binary_logloss_raw(cv_preds, y_arr)
+                loss_a = _binary_logloss_raw(cv_preds, y_arr, sample_weight=sw_arr)
                 if loss_a < best_cv:
                     best_cv = loss_a
                     best_a = a
@@ -785,13 +835,13 @@ def select_ensemble_weights(
 
     if pred_space == "prob":
         oof_comb = _stable_sigmoid(X_raw) @ weights + intercept
-        oof_metric = _binary_logloss_prob(oof_comb, y_arr)
+        oof_metric = _binary_logloss_prob(oof_comb, y_arr, sample_weight=sw_arr)
     elif pred_space == "rank":
         oof_comb = _rank_normalize_cols(X_raw) @ weights
-        oof_metric = _neg_roc_auc(oof_comb, y_arr)
+        oof_metric = _neg_roc_auc(oof_comb, y_arr, sample_weight=sw_arr)
     else:
         oof_comb = X_raw @ weights + intercept
-        oof_metric = _eval_oof_loss(oof_comb, y_arr, task=task, space="raw")
+        oof_metric = _eval_oof_loss(oof_comb, y_arr, task=task, space="raw", sample_weight=sw_arr)
 
     return SelectionResult(
         method=method,
