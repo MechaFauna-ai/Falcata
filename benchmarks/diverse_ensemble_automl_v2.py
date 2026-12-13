@@ -6,11 +6,12 @@ Evaluates the full v2 stack (PRs #870-#874):
 - Non-quantized sparse batched GPU histograms (#870)
 - Per-member column masks, multi-scale ObliquePool(128, (2, 3, 5)), and unified single-Dataset (#871)
 - Native 2-D multi-family OOF output & dynamic slot work-stealing (#872)
-- Breiman probability-averaged RF/ERT leaves & unconstrained deep GPU RF/ERT (#873)
+- Breiman log-odds binary RF/ERT leaves & unconstrained deep GPU RF/ERT (#873)
 - Uncapped preset rounds (2500/4000 w/ early stopping), Layer-2 GBDT stacker, and optional GPU TabM (#874)
 
 Compares Trees-only Layer-1, Trees-only + Layer-2 blend, Trees + GPU TabM Layer-1, and
-Trees + GPU TabM + Layer-2 blend against the PR #869 v1 baseline on identical 80/20 splits.
+Trees + GPU TabM + Layer-2 blend against the PR #869 v1 baseline on identical 80/20 splits,
+plus an optional apples-to-apples matched 500-round speedup probe on categorical-heavy datasets.
 """
 
 import argparse
@@ -25,7 +26,35 @@ from diverse_ensemble_automl import DATASETS, eval_metrics, load_openml_dataset
 from sklearn.model_selection import train_test_split
 
 import falcata as flc
+from falcata.diverse_ensemble import _build_fold_ids_native
 from falcata.ensemble import _stable_sigmoid
+
+MATCHED_500R_DATASETS = [
+    ("adult", 1590, "binary"),
+    ("bank-marketing", 1461, "binary"),
+    ("airlines", 1169, "binary"),
+]
+
+
+def _round_json(obj: Any) -> Any:
+    if isinstance(obj, float):
+        return round(obj, 6)
+    if isinstance(obj, dict):
+        return {k: _round_json(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_round_json(v) for v in obj]
+    return obj
+
+
+def _detect_hardware_str() -> str:
+    try:
+        import torch  # noqa: PLC0415
+
+        if torch.cuda.is_available():
+            return f"{torch.cuda.get_device_name(0)}, PyTorch {torch.__version__}"
+    except ImportError:
+        pass
+    return "CUDA GPU (PyTorch not installed)"
 
 
 def run_dataset_v2(
@@ -75,6 +104,7 @@ def run_dataset_v2(
 
     m_tree = len(ens.specs_)
     m_ext = len(ens.external_specs_)
+    nfold = ens.nfold
     total_trees = ens.total_trees_trained_
     total_eff_trees = sum(int(st.get("effective_trees", 0)) for st in ens.family_stats_)
     trees_wall_s = (
@@ -105,15 +135,18 @@ def run_dataset_v2(
     assert ens.oof_raw_ is not None
     assert ens.y_train_ is not None
     base_mask = getattr(ens, "_l1_fit_mask_", None)
+    eval_mask = getattr(ens, "layer2_eval_mask_", None)
     oof_fit_src = ens.oof_raw_[base_mask] if base_mask is not None else ens.oof_raw_
     y_fit_src = ens.y_train_[base_mask] if base_mask is not None else ens.y_train_
     oof_trees = oof_fit_src[:, :m_tree]
     Z_te_trees = Z_te_raw[:, :m_tree]
 
-    sel_trees = flc.select_ensemble_weights(oof_trees, y_fit_src, task=task, method=default_sel, fold_ids=ens.fold_ids_)
-    trees_raw_te = Z_te_trees @ sel_trees.weights + sel_trees.intercept
+    sel_trees = flc.select_ensemble_weights(
+        oof_trees * sig_scale, y_fit_src, task=task, method=default_sel, fold_ids=ens.fold_ids_
+    )
+    trees_scaled_te = (Z_te_trees * sig_scale) @ sel_trees.weights + sel_trees.intercept
     trees_only_metrics = eval_metrics(
-        y_te, _stable_sigmoid(sig_scale * trees_raw_te) if task == "binary" else trees_raw_te, task
+        y_te, _stable_sigmoid(trees_scaled_te) if task == "binary" else trees_scaled_te, task
     )
     trees_selected_fams = [
         {"name": ens.specs_[i].name, "weight": float(sel_trees.weights[i])}
@@ -122,12 +155,10 @@ def run_dataset_v2(
     ]
 
     sel_trees_caruana = flc.select_ensemble_weights(
-        oof_trees, y_fit_src, task=task, method="caruana", fold_ids=ens.fold_ids_, caruana_steps=60
+        oof_trees * sig_scale, y_fit_src, task=task, method="caruana", fold_ids=ens.fold_ids_, caruana_steps=60
     )
-    tc_raw = Z_te_trees @ sel_trees_caruana.weights + sel_trees_caruana.intercept
-    trees_caruana_metrics = eval_metrics(
-        y_te, _stable_sigmoid(sig_scale * tc_raw) if task == "binary" else tc_raw, task
-    )
+    tc_scaled = (Z_te_trees * sig_scale) @ sel_trees_caruana.weights + sel_trees_caruana.intercept
+    trees_caruana_metrics = eval_metrics(y_te, _stable_sigmoid(tc_scaled) if task == "binary" else tc_scaled, task)
 
     assert ens.selection_ is not None
     l1_all_pred_te = ens._predict_layer1(X_te)
@@ -150,7 +181,7 @@ def run_dataset_v2(
     pred_ms = (time.perf_counter() - t_p) * 1000.0
     l2_blend_metrics = eval_metrics(y_te, l2_blend_pred_te, task)
 
-    # Independent trees-only Layer-2 GBDT blend ablation (excluding neural/external columns).
+    # Independent trees-only Layer-2 GBDT blend ablation using the EXACT same holdout protocol as DiverseEnsemble.
     t_l2t = time.perf_counter()
     l2_tree_params = {
         "objective": "binary" if task == "binary" else "regression",
@@ -164,13 +195,13 @@ def run_dataset_v2(
         "bagging_freq": 1,
         "min_data_in_leaf": max(15, min(50, len(y_fit_src) // 50)),
         "lambda_l2": 10.0,
-        "verbose": -1,
+        "verbosity": -1,
     }
     ds_l2t = flc.Dataset(
         oof_trees, label=y_fit_src.astype(np.float32), params=l2_tree_params, free_raw_data=True
     ).construct()
     ens_l2t = flc.Ensemble(
-        params=l2_tree_params, members=flc.Bags(k=5, base_seed=seed + 7777), num_boost_round=400
+        params=l2_tree_params, members=flc.Bags(k=nfold, base_seed=seed + 7777), num_boost_round=400
     ).fit(
         ds_l2t,
         fold_ids=ens.fold_ids_,
@@ -179,23 +210,44 @@ def run_dataset_v2(
         return_oof=True,
         oof_raw_score=True,
     )
-    l2t_bst = flc.merge_boosters(ens_l2t.boosters_, weights=[0.2] * 5, use_best_iteration=True)
-    l2t_oof = np.asarray(ens_l2t.oof_predictions_, dtype=np.float64)
-    l1t_oof = oof_trees @ sel_trees.weights + sel_trees.intercept
-    l2t_blend_sel = flc.select_ensemble_weights(
-        np.column_stack([l1t_oof, l2t_oof]),
-        y_fit_src,
-        task=task,
-        method=default_sel,
-        fold_ids=ens.fold_ids_,
-    )
+    l2t_bst = flc.merge_boosters(ens_l2t.boosters_, weights=[1.0 / nfold] * nfold, use_best_iteration=True)
+    if eval_mask is not None:
+        oof_trees_ev = ens.oof_raw_[eval_mask, :m_tree]
+        y_ev = ens.y_train_[eval_mask]
+        l1t_ev = (oof_trees_ev * sig_scale) @ sel_trees.weights + sel_trees.intercept
+        l2t_ev = np.asarray(l2t_bst.predict(oof_trees_ev, raw_score=True), dtype=np.float64) * sig_scale
+        n_ev = int(y_ev.shape[0])
+        ev_folds = min(nfold, max(2, n_ev // 4)) if n_ev >= 4 else 0
+        fids_ev: Optional[np.ndarray] = None
+        if ev_folds >= 2:
+            if task == "binary":
+                pos_cnt = int(np.sum(y_ev > 0.5))
+                ev_folds = min(ev_folds, pos_cnt, n_ev - pos_cnt)
+            if ev_folds >= 2:
+                fids_ev = _build_fold_ids_native(
+                    n_ev,
+                    ev_folds,
+                    mode=(1 if task == "binary" else 0),
+                    shuffle=True,
+                    seed=seed + 8888,
+                    labels=y_ev.astype(np.float64) if task == "binary" else None,
+                )
+        l2t_blend_sel = flc.select_ensemble_weights(
+            np.column_stack([l1t_ev, l2t_ev]), y_ev, task=task, method=default_sel, fold_ids=fids_ev
+        )
+    else:
+        l2t_oof = np.asarray(ens_l2t.oof_predictions_, dtype=np.float64) * sig_scale
+        l1t_oof = (oof_trees * sig_scale) @ sel_trees.weights + sel_trees.intercept
+        l2t_blend_sel = flc.select_ensemble_weights(
+            np.column_stack([l1t_oof, l2t_oof]), y_fit_src, task=task, method=default_sel, fold_ids=ens.fold_ids_
+        )
     l2t_raw_te = np.asarray(l2t_bst.predict(Z_te_trees, raw_score=True), dtype=np.float64)
     l2t_comb_te = (
-        l2t_blend_sel.weights[0] * trees_raw_te + l2t_blend_sel.weights[1] * l2t_raw_te + l2t_blend_sel.intercept
+        l2t_blend_sel.weights[0] * trees_scaled_te
+        + l2t_blend_sel.weights[1] * (l2t_raw_te * sig_scale)
+        + l2t_blend_sel.intercept
     )
-    trees_l2_metrics = eval_metrics(
-        y_te, _stable_sigmoid(sig_scale * l2t_comb_te) if task == "binary" else l2t_comb_te, task
-    )
+    trees_l2_metrics = eval_metrics(y_te, _stable_sigmoid(l2t_comb_te) if task == "binary" else l2t_comb_te, task)
     l2_trees_s = time.perf_counter() - t_l2t
 
     def _fmt(m: Dict[str, float]) -> str:
@@ -216,7 +268,7 @@ def run_dataset_v2(
         )
         print(f"  [Trees + TabM v2 + L2]    {_fmt(l2_blend_metrics)}", flush=True)
 
-    return {
+    result: Dict[str, Any] = {
         "dataset": name,
         "openml_id": data_id,
         "task": task,
@@ -252,27 +304,86 @@ def run_dataset_v2(
             "test_metrics": trees_l2_metrics,
             "blend_weights": [float(x) for x in l2t_blend_sel.weights],
         },
-        "trees_plus_tabm_l1": {
+        "families": family_results,
+    }
+    if include_neural:
+        result["trees_plus_tabm_l1"] = {
             "method": default_sel,
             "oof_metric": float(ens.selection_.oof_metric),
             "test_metrics": l1_all_metrics,
             "n_selected": int(ens.selection_.n_selected),
-            "tabm_weight": float(ens.selection_.weights[-1]) if include_neural else 0.0,
+            "tabm_weight": float(ens.selection_.weights[-1]),
             "selected_families": l1_all_selected,
-        },
-        "trees_plus_tabm_l2_pure": {
+        }
+        result["trees_plus_tabm_l2_pure"] = {
             "oof_metric": float(ens.layer2_oof_metric_ or 0.0),
             "test_metrics": l2_pure_metrics,
-        },
-        "trees_plus_tabm_l2_blend": {
+        }
+        result["trees_plus_tabm_l2_blend"] = {
             "oof_metric": float(ens.layer2_blend_oof_metric_ or 0.0),
             "test_metrics": l2_blend_metrics,
             "blend_weights": [float(x) for x in ens.layer2_blend_selection_.weights]
             if ens.layer2_blend_selection_ is not None
             else [],
-        },
-        "families": family_results,
-    }
+        }
+    return result
+
+
+def run_matched_500r_speedup_probe(
+    cache_dir: Path,
+    v1_by_name: Dict[str, Any],
+    *,
+    seed: int = 42,
+) -> Dict[str, Any]:
+    """Run apples-to-apples 500-round capped probe against v1 on categorical-heavy binary datasets."""
+    out: Dict[str, Any] = {}
+    for name, did, task in MATCHED_500R_DATASETS:
+        X, y = load_openml_dataset(name, did, task, cache_dir)
+        X_tr, _, y_tr, _ = train_test_split(X, y, test_size=0.2, random_state=seed, stratify=y)
+        X_tr = X_tr.reset_index(drop=True)
+        has_cats = any(isinstance(X_tr[c].dtype, pd.CategoricalDtype) for c in X_tr.columns)
+        specs500 = [
+            flc.ModelSpec(
+                name=sp.name,
+                params=sp.params,
+                num_boost_round=min(500, sp.num_boost_round) if sp.num_boost_round is not None else 500,
+                oblique=sp.oblique,
+                early_stopping_rounds=min(50, sp.early_stopping_rounds) if sp.early_stopping_rounds is not None else 50,
+            )
+            for sp in flc.default_diverse_specs(
+                task=task, has_categoricals=has_cats, include_oblique=True, preset="automl"
+            )
+            if sp.name not in ("gbdt_slow_lr015", "oblique_dart")
+        ]
+        t0 = time.perf_counter()
+        ens500 = flc.DiverseEnsemble(
+            task=task,
+            specs=specs500,
+            nfold=5,
+            num_boost_round=500,
+            early_stopping_rounds=50,
+            selector="nn_logistic",
+            include_oblique=True,
+            oblique_projections=64,
+            oblique_density=3.0,
+            batch_mode="all_at_once",
+            device_type="cuda",
+            seed=seed,
+        ).fit(X_tr, y_tr)
+        dt = time.perf_counter() - t0
+        v1_entry = v1_by_name.get(name)
+        v1_s = float(v1_entry["timings"]["total_s"]) if v1_entry is not None else 0.0
+        out[name] = {
+            "v1_total_s": v1_s,
+            "v2_500r_total_s": float(dt),
+            "speedup_x": float(v1_s / dt) if v1_s > 0.0 else 0.0,
+            "v1_trees": int(v1_entry["total_trees_trained"]) if v1_entry is not None else 0,
+            "v2_500r_trees": int(ens500.total_trees_trained_),
+            "v1_tps": float(v1_entry["trees_per_sec"]) if v1_entry is not None else 0.0,
+            "v2_500r_tps": float(ens500.total_trees_trained_ / max(ens500.timings_["train_total_s"], 1e-9)),
+            "oof_predict_s": float(sum(float(st.get("oof_predict_s", 0.0)) for st in ens500.family_stats_)),
+        }
+    return out
 
 
 def main() -> None:
@@ -288,9 +399,28 @@ def main() -> None:
     parser.add_argument("--out-json", type=Path, default=Path("diverse_ensemble_v2_results.json"))
     parser.add_argument("--datasets", nargs="*", default=None, help="Optional subset of dataset names to run.")
     parser.add_argument("--no-neural", action="store_true", help="Disable GPU TabularTabM candidate.")
-    parser.add_argument("--layer2-holdout-frac", type=float, default=0.15)
+    parser.add_argument(
+        "--layer2-holdout-frac",
+        type=float,
+        default=0.0,
+        help="Outer meta-holdout fraction for Layer-2 (0.0 = AutoGluon-style same-fold K-fold stacking; 0.15 = disjoint holdout).",
+    )
+    parser.add_argument(
+        "--skip-matched-500r",
+        action="store_true",
+        help="Skip the matched 500-round categorical speedup probe on adult/bank-marketing/airlines.",
+    )
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args()
+
+    valid_names = {d[0] for d in DATASETS}
+    if args.datasets:
+        unknown = sorted(set(args.datasets) - valid_names)
+        if unknown:
+            raise ValueError(f"Unknown dataset name(s): {unknown}; valid choices: {sorted(valid_names)}")
+        selected = [d for d in DATASETS if d[0] in set(args.datasets)]
+    else:
+        selected = list(DATASETS)
 
     v1_by_name: Dict[str, Any] = {}
     if args.v1_json.exists():
@@ -298,7 +428,6 @@ def main() -> None:
         for d in v1_data.get("runs", []):
             v1_by_name[d["dataset"]] = d
 
-    selected = DATASETS if not args.datasets else [d for d in DATASETS if d[0] in set(args.datasets)]
     t_all = time.perf_counter()
     results = [
         run_dataset_v2(
@@ -313,13 +442,41 @@ def main() -> None:
         )
         for name, data_id, task in selected
     ]
-    payload = {
-        "benchmark": "diverse_ensemble_v2_vs_v1",
-        "total_wall_s": float(time.perf_counter() - t_all),
-        "datasets": results,
-    }
+    total_wall_s = float(time.perf_counter() - t_all)
+
+    matched_500r: Dict[str, Any] = {}
+    if not args.skip_matched_500r:
+        matched_500r = run_matched_500r_speedup_probe(args.cache_dir, v1_by_name, seed=args.seed)
+
+    payload = _round_json(
+        {
+            "benchmark": "diverse_ensemble_v2_vs_v1",
+            "hardware": _detect_hardware_str(),
+            "config": {
+                "preset": "automl",
+                "nfold": 5,
+                "num_boost_round": 2500,
+                "gbdt_slow_lr015_rounds": 4000,
+                "early_stopping_rounds": 100,
+                "batch_mode": "all_at_once",
+                "include_oblique": True,
+                "oblique_projections": 128,
+                "oblique_density": [2.0, 3.0, 5.0],
+                "include_neural": not args.no_neural,
+                "neural_model": "TabularTabM(k=16, d_block=256, n_blocks=3)" if not args.no_neural else None,
+                "stack_layer2": True,
+                "layer2_model": "gbdt",
+                "layer2_blend": True,
+                "layer2_holdout_frac": float(args.layer2_holdout_frac),
+                "seed": int(args.seed),
+            },
+            "total_wall_s": total_wall_s,
+            "matched_500r_speedups": matched_500r,
+            "datasets": results,
+        }
+    )
     args.out_json.write_text(json.dumps(payload, indent=4) + "\n")
-    print(f"\nCompleted {len(results)} datasets in {payload['total_wall_s']:.1f}s -> {args.out_json}", flush=True)
+    print(f"\nCompleted {len(results)} datasets in {total_wall_s:.1f}s -> {args.out_json}", flush=True)
 
 
 if __name__ == "__main__":

@@ -19,7 +19,9 @@
         "neural_model": "TabularTabM(k=16, d_block=256, n_blocks=3)",
         "stack_layer2": true,
         "layer2_model": "gbdt",
-        "layer2_blend": true
+        "layer2_blend": true,
+        "layer2_holdout_frac": 0.0,
+        "seed": 42
     },
     "total_wall_s": 2007.54984,
     "matched_500r_speedups": {
