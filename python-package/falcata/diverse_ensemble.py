@@ -1512,10 +1512,31 @@ class DiverseEnsemble:
             )
         unified = getattr(self, "unified_booster_", None)
         if unified is None:
-            unified = self.raw_booster_ if self.oblique_booster_ is None else self.oblique_booster_
+            if self.oblique_booster_ is not None:
+                raise FalcataError(
+                    "Legacy DiverseEnsemble includes oblique models (which require ObliquePool transform); "
+                    "use DiverseEnsemble.predict(X) or refit to export a single unified Booster."
+                )
+            unified = self.raw_booster_
         if unified is None:
             raise FalcataError("No models were selected.")
         return unified
+
+    def _predict_legacy_raw(self, X: Any, *, raw_score: bool, sig_scale: float, **kwargs: Any) -> np.ndarray:
+        """Predict for older pickled DiverseEnsemble instances lacking unified_booster_."""
+        if self.raw_booster_ is not None and self.oblique_booster_ is None:
+            return np.asarray(self.raw_booster_.predict(X, raw_score=raw_score, **kwargs), dtype=np.float64)
+        margin: Optional[np.ndarray] = None
+        if self.raw_booster_ is not None:
+            margin = np.asarray(self.raw_booster_.predict(X, raw_score=True, **kwargs), dtype=np.float64)
+        if self.oblique_booster_ is not None:
+            X_ob = self._transform_oblique(X)
+            ob_margin = np.asarray(self.oblique_booster_.predict(X_ob, raw_score=True, **kwargs), dtype=np.float64)
+            margin = ob_margin if margin is None else (margin + ob_margin)
+        if margin is None:
+            assert self.selection_ is not None
+            margin = np.full(len(X), self.selection_.intercept / sig_scale, dtype=np.float64)
+        return _stable_sigmoid(sig_scale * margin) if (self.task == "binary" and not raw_score) else margin
 
     def predict(self, X: Any, *, raw_score: bool = False, **kwargs: Any) -> np.ndarray:
         """Predict using the compiled, pruned native Booster(s)."""
@@ -1526,10 +1547,7 @@ class DiverseEnsemble:
         if res.prediction_space == "raw":
             unified = getattr(self, "unified_booster_", None)
             if unified is None:
-                if self.raw_booster_ is not None and self.oblique_booster_ is None:
-                    return np.asarray(self.raw_booster_.predict(X, raw_score=raw_score, **kwargs), dtype=np.float64)
-                margin = np.full(len(X), res.intercept / sig_scale, dtype=np.float64)
-                return _stable_sigmoid(sig_scale * margin) if (self.task == "binary" and not raw_score) else margin
+                return self._predict_legacy_raw(X, raw_score=raw_score, sig_scale=sig_scale, **kwargs)
             if getattr(self, "selected_uses_oblique_", False):
                 X_in = self._transform_oblique(X)
                 pred_kwargs = kwargs

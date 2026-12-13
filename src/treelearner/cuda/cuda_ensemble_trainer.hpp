@@ -198,6 +198,7 @@ class CUDAEnsembleTrainer {
   bool has_fold_masks_ = false;
   bool has_base_row_mult_ = false;
   bool has_dataset_weights_ = false;
+  bool any_member_has_mask_ = false;
 
   std::unique_ptr<ObjectiveFunction> template_objective_;
 

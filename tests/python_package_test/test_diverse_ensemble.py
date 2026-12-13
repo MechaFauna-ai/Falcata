@@ -911,6 +911,14 @@ def test_diverse_ensemble_unified_dataset_and_single_booster_with_oblique(batch_
     p_bst = unified_bst.predict(ens.transform_features(X_val))
     np.testing.assert_allclose(p_ens, p_bst, rtol=1e-12, atol=1e-12)
 
+    # Verify legacy pickled DiverseEnsemble objects (missing unified_booster_) still predict identically.
+    saved_unified = ens.unified_booster_
+    del ens.unified_booster_
+    np.testing.assert_allclose(ens.predict(X_val), p_ens, rtol=1e-12, atol=1e-12)
+    with pytest.raises(flc.basic.FalcataError, match="Legacy DiverseEnsemble"):
+        ens.to_booster()
+    ens.unified_booster_ = saved_unified
+
     # Force a raw-only selection by replacing the oblique OOF with noise so best/prob paths unconditionally
     # exercise the raw-only predict_disable_shape_check=True optimization and width validation!
     assert ens.oof_raw_ is not None

@@ -276,6 +276,12 @@ CUDAEnsembleTrainer::CUDAEnsembleTrainer(const Dataset* train_data, const std::s
   }
   is_constant_hessian_ = (obj_kind_ == ObjKind::kRegressionL2) && !has_dataset_weights_ && !any_mult_gt1;
 
+  for (size_t k = 0; k < members_.size(); ++k) {
+    if (!members_[k]->spec.allowed_features.empty()) {
+      any_member_has_mask_ = true;
+      break;
+    }
+  }
   if (shared_feature_sampling_) {
     bool same_allowed_mask = true;
     const auto& first_mask = members_[0]->spec.allowed_features;
@@ -911,7 +917,9 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
         }
         slot->RestoreDiscretizerErrorFeedback(m.saved_ef_residuals, exec_stream);
         slot->ResetConfig(&m.config);
-        slot->SetAllowedFeatures(m.spec.allowed_features);
+        if (any_member_has_mask_) {
+          slot->SetAllowedFeatures(m.spec.allowed_features);
+        }
         slot->SetDiscretizerRandomSeed(m.config.seed);
         slot_config_owner_[w] = k;
       }
