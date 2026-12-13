@@ -40,11 +40,20 @@ namespace Falcata {
 
 using json11_internal_lightgbm::Json;
 
+/*! \brief Shrinkage of a tree: the learning rate, under trees_per_gradient = K > 1 at most 1 / K (a batch of K trees
+ *  then moves at most one full step along its average tree) */
+inline double BatchedShrinkage(double learning_rate, int trees_per_gradient) {
+  return trees_per_gradient > 1 ? std::min(learning_rate, 1.0 / trees_per_gradient) : learning_rate;
+}
+
 /*!
 * \brief GBDT algorithm implementation. including Training, prediction, bagging.
 */
 class GBDT : public GBDTBase {
  public:
+  /*! \brief trees_per_gradient > 1: refuse the settings that cannot reuse a batch's gradients or grow identical trees */
+  static void CheckTreesPerGradient(const Config& config);
+
   /*!
   * \brief Constructor
   */
@@ -768,6 +777,19 @@ class GBDT : public GBDTBase {
   * \param cur_tree_id Current tree for multiclass training
   */
   virtual void UpdateScore(const Tree* tree, const int cur_tree_id);
+
+  /*! \brief The scores or the gradient buffers changed: the next iteration computes new gradients */
+  void InvalidateGradientBatch() { gradient_batch_left_ = 0; }
+
+  /*! \brief Shrinkage of a new tree: the learning rate, under trees_per_gradient = K > 1 at most 1 / K */
+  double TreeShrinkage() const { return BatchedShrinkage(shrinkage_rate_, config_->trees_per_gradient); }
+
+  /*! \brief Iterations still to grow on the gradients in gradients_pointer_ (0: the next one computes them) */
+  int gradient_batch_left_ = 0;
+  /*! \brief trees_per_gradient > 1 with a bagging subset: the in-bag gradients of the tree being grown (the batch's
+   *  later trees need the whole buffers) */
+  std::vector<score_t, Common::AlignmentAllocator<score_t, kAlignedSize>> subset_gradients_;
+  std::vector<score_t, Common::AlignmentAllocator<score_t, kAlignedSize>> subset_hessians_;
 
   /*!
   * \brief eval results for one metric
