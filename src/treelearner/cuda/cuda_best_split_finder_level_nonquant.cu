@@ -3,10 +3,10 @@
  * Licensed under the MIT License. See LICENSE file in the project root for license information.
  */
 // Batched per-level non-quantized split finders (block and 1-thread-per-task) and launcher.
-// cat_random_search is excluded by SupportsBatchedLevel. L1 and path smoothing dispatch
-// USE_REG=true on the 1-thread-per-task finder and USE_SPECIAL=true on the block finder;
-// extra_trees also takes USE_SPECIAL=true (stateless Philox seeding) on the block finder,
-// while default non-quantized runs stay on USE_REG=false / USE_SPECIAL=false.
+// L1 and path smoothing dispatch USE_REG=true on the 1-thread-per-task finder and USE_SPECIAL=true
+// on the block finder; extra_trees and cat_random_search also take USE_SPECIAL=true (stateless
+// Philox seeding) on the block finder, while default non-quantized runs stay on USE_REG=false /
+// USE_SPECIAL=false.
 #ifdef USE_CUDA
 
 #include "cuda_best_split_finder_kernels.cuh"

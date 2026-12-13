@@ -534,7 +534,7 @@ class CUDABestSplitFinder {
     if (!FalcataPlan::Get().device_graph_indirect) {
       return false;
     }
-    if (hessian_ridge_quanta_ > 0.0 || extra_trees_) {
+    if (hessian_ridge_quanta_ > 0.0 || extra_trees_ || cat_random_search_ > 0) {
       return true;
     }
     const bool compact_tasks = num_used_tasks_ > 0 && num_used_tasks_ < num_tasks_;
@@ -663,7 +663,8 @@ class CUDABestSplitFinder {
         (warp_find_eligible_ ? 1u : 0u) | (warp_find_has_block_tasks_ ? 2u : 0u) | (use_warp ? 4u : 0u) |
         (FalcataFP32GainEnabled() ? 8u : 0u) | (extra_trees_ ? 16u : 0u))));
       key->push_back(reinterpret_cast<const void*>(static_cast<uintptr_t>(
-        extra_trees_ ? static_cast<uint32_t>(extra_seed_) : 0u)));
+        (extra_trees_ || cat_random_search_ > 0) ? static_cast<uint32_t>(extra_seed_) : 0u)));
+      key->push_back(reinterpret_cast<const void*>(static_cast<intptr_t>(cat_random_search_)));
       key->push_back(reinterpret_cast<const void*>(static_cast<uintptr_t>(
         BucketBlockTasks(MixedBlockOnlyTasks(), warp_find_num_block_tasks_))));
       key->push_back(static_cast<const void*>(cuda_block_only_task_indices_.RawDataReadOnly()));
