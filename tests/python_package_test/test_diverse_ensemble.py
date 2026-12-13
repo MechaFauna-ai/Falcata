@@ -1308,6 +1308,12 @@ def test_rf_breiman_leaves_calibration_and_parity(device_type):
             flc.Dataset(X_tr, label=y_tr, params=p_breiman).construct(),
             num_boost_round=2,
         )
+    with pytest.raises(flc.basic.FalcataError, match="linear_tree"):
+        flc.train(
+            {**p_breiman, "linear_tree": True},
+            flc.Dataset(X_tr, label=y_tr, params={**p_breiman, "linear_tree": True}).construct(),
+            num_boost_round=2,
+        )
 
 
 @cuda_only
@@ -1438,8 +1444,7 @@ def test_rf_breiman_leaves_exact_analytical_cross_backend_parity(boost_from_aver
             rtol=1e-10,
             atol=1e-10,
         )
-        # Also verify unsplit 1-leaf tree with subsampling (bagging_fraction=0.6) diverges from full-data prior
-        # and matches the exact bag empirical rate (tested via post_prune_gamma collapsing splits).
+        # Verify post_prune_gamma collapsing a tree to 1 leaf still yields the exact in-bag Breiman empirical rate.
         p_prune_gpu = {
             **base,
             "device_type": "cuda",

@@ -40,19 +40,30 @@ class RF : public GBDT {
 
   ~RF() {}
 
+  static void CheckBreimanConfig(const Config& config) {
+    if (!config.rf_breiman_leaves) {
+      return;
+    }
+    if (config.honest) {
+      Log::Fatal("rf_breiman_leaves=true is not supported with honest=true.");
+    }
+    if (config.linear_tree) {
+      Log::Fatal("rf_breiman_leaves=true is not supported with linear_tree=true.");
+    }
+    if (config.device_type == std::string("cuda") && config.num_gpu > 1) {
+      Log::Fatal("rf_breiman_leaves=true is not supported with multi-GPU (num_gpu > 1).");
+    }
+    for (const int8_t mc : config.monotone_constraints) {
+      if (mc != 0) {
+        Log::Fatal("rf_breiman_leaves=true is not supported with monotone_constraints.");
+      }
+    }
+  }
+
   void Init(const Config* config, const Dataset* train_data, const ObjectiveFunction* objective_function,
     const std::vector<const Metric*>& training_metrics) override {
     CheckSamplingConfig(*config);
-    if (config->rf_breiman_leaves) {
-      if (config->honest) {
-        Log::Fatal("rf_breiman_leaves=true is not supported with honest=true.");
-      }
-      for (const int8_t mc : config->monotone_constraints) {
-        if (mc != 0) {
-          Log::Fatal("rf_breiman_leaves=true is not supported with monotone_constraints.");
-        }
-      }
-    }
+    CheckBreimanConfig(*config);
     GBDT::Init(config, train_data, objective_function, training_metrics);
 
     if (num_init_iteration_ > 0) {
@@ -93,6 +104,7 @@ class RF : public GBDT {
 
   void ResetConfig(const Config* config) override {
     CheckSamplingConfig(*config);
+    CheckBreimanConfig(*config);
     // the rounds grown ahead were grown under the old config: dropped (and the slots take the new one below)
     ResetForest(true);
     GBDT::ResetConfig(config);

@@ -9848,11 +9848,13 @@ void CUDASingleGPUTreeLearner::RenewTreeOutputBreimanBinary(Tree* tree,
     bag_mapper = bag_indices;
   }
 
+  std::vector<double> sum_wy(static_cast<size_t>(n_leaves), 0.0);
+  std::vector<double> sum_w(static_cast<size_t>(n_leaves), 0.0);
   for (int l = 0; l < n_leaves; ++l) {
     const data_size_t start = h_starts[static_cast<size_t>(l)];
     const data_size_t cnt = h_counts[static_cast<size_t>(l)];
-    double sum_wy = 0.0;
-    double sum_w = 0.0;
+    double l_wy = 0.0;
+    double l_w = 0.0;
     for (data_size_t j = 0; j < cnt; ++j) {
       const data_size_t raw_idx = h_indices[static_cast<size_t>(start + j)];
       const data_size_t r = (bag_mapper != nullptr) ? bag_mapper[raw_idx] : raw_idx;
@@ -9869,13 +9871,21 @@ void CUDASingleGPUTreeLearner::RenewTreeOutputBreimanBinary(Tree* tree,
       if (w <= 0.0) {
         continue;
       }
-      sum_w += w;
+      l_w += w;
       if (is_pos) {
-        sum_wy += w;
+        l_wy += w;
       }
     }
-    const double denom = sum_w + safe_alpha;
-    const double p_hat = (denom > 0.0) ? ((sum_wy + safe_alpha * safe_prior) / denom) : safe_prior;
+    sum_wy[static_cast<size_t>(l)] = l_wy;
+    sum_w[static_cast<size_t>(l)] = l_w;
+  }
+  if (Network::num_machines() > 1) {
+    sum_wy = Network::GlobalSum(&sum_wy);
+    sum_w = Network::GlobalSum(&sum_w);
+  }
+  for (int l = 0; l < n_leaves; ++l) {
+    const double denom = sum_w[static_cast<size_t>(l)] + safe_alpha;
+    const double p_hat = (denom > 0.0) ? ((sum_wy[static_cast<size_t>(l)] + safe_alpha * safe_prior) / denom) : safe_prior;
     const double p_clamped = std::min(1.0 - 1e-6, std::max(1e-6, p_hat));
     cuda_tree->SetLeafOutput(l, std::log(p_clamped / (1.0 - p_clamped)) * inv_sig);
   }
