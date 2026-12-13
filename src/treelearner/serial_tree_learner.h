@@ -305,6 +305,9 @@ class SerialTreeLearner: public TreeLearner {
   /*! \brief Rows of the root for its (path-smoothed) output: the parallel learners use the global count */
   virtual data_size_t RootLeafCount() const { return num_data_; }
 
+  /*! \brief True when rows are partitioned across workers (data/voting parallel), false for serial/feature-parallel. */
+  virtual bool IsDataParallel() const { return false; }
+
   /* Force splits with forced_split_json dict and then return num splits forced.*/
   int32_t ForceSplits(Tree* tree, int* left_leaf, int* right_leaf,
                       int* cur_depth);

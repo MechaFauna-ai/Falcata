@@ -278,6 +278,8 @@ Tree* SerialTreeLearner::Train(const score_t* gradients, const score_t *hessians
     const data_size_t active_cnt = (honest_orig_used_indices_ != nullptr) ? honest_orig_num_used_ : num_data_;
     const uint64_t sep_id = config_->honest_fixed_separation ? 0ULL : honest_tree_counter_;
     ++honest_tree_counter_;
+    honest_struct_indices_.clear();
+    honest_est_indices_.clear();
     if (active_cnt >= 2) {
       const uint64_t key_base = HonestMix64CPU(
           (static_cast<uint64_t>(static_cast<uint32_t>(config_->honest_seed)) << 32) ^
@@ -287,8 +289,6 @@ Tree* SerialTreeLearner::Train(const score_t* gradients, const score_t *hessians
       const uint64_t est_thresh = (scaled >= 18446744073709551615.0L)
                                       ? UINT64_MAX
                                       : static_cast<uint64_t>(scaled);
-      honest_struct_indices_.clear();
-      honest_est_indices_.clear();
       honest_struct_indices_.reserve(static_cast<size_t>(active_cnt));
       honest_est_indices_.reserve(static_cast<size_t>(active_cnt));
       for (data_size_t i = 0; i < active_cnt; ++i) {
@@ -300,13 +300,19 @@ Tree* SerialTreeLearner::Train(const score_t* gradients, const score_t *hessians
           honest_struct_indices_.push_back(row);
         }
       }
-      if (!honest_struct_indices_.empty() && !honest_est_indices_.empty()) {
-        data_partition_->SetUsedDataIndices(
-            honest_struct_indices_.data(), static_cast<data_size_t>(honest_struct_indices_.size()));
-        honest_for_this_tree = true;
-      } else {
-        data_partition_->SetUsedDataIndices(honest_orig_used_indices_, honest_orig_num_used_);
-      }
+    }
+    int can_use_honest = (!honest_struct_indices_.empty() && !honest_est_indices_.empty()) ? 1 : 0;
+    if (IsDataParallel() && Network::num_machines() > 1) {
+      // Coordinate fallback collectively across all data-parallel workers so every rank agrees
+      // on honest_for_this_tree and enters/skips the post-tree estimation GlobalSum together.
+      can_use_honest = Network::GlobalSyncUpByMin(can_use_honest);
+    }
+    if (can_use_honest > 0) {
+      data_partition_->SetUsedDataIndices(
+          honest_struct_indices_.data(), static_cast<data_size_t>(honest_struct_indices_.size()));
+      honest_for_this_tree = true;
+    } else {
+      data_partition_->SetUsedDataIndices(honest_orig_used_indices_, honest_orig_num_used_);
     }
   }
 
@@ -411,7 +417,9 @@ Tree* SerialTreeLearner::Train(const score_t* gradients, const score_t *hessians
       lh[static_cast<size_t>(leaf)] += (hessians != nullptr) ? static_cast<double>(hessians[row]) : 1.0;
       ++lc[static_cast<size_t>(leaf)];
     }
-    if (Network::num_machines() > 1) {
+    // Only sum estimation statistics across workers when rows are partitioned (data/voting parallel).
+    // Feature-parallel workers each hold the full dataset, so summing would multiply counts/sums by num_machines.
+    if (IsDataParallel() && Network::num_machines() > 1) {
       lg = Network::GlobalSum(&lg);
       lh = Network::GlobalSum(&lh);
       lc = Network::GlobalSum(&lc);

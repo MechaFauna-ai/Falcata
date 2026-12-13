@@ -1,10 +1,17 @@
 # coding: utf-8
 """Tests for Honest Trees (honest=True) on CPU, CUDA, RF, post-pruning, and Batched Ensembles."""
 
+import multiprocessing as mp
+import os
+import socket
+
 import numpy as np
 import pytest
 
 import falcata as flc
+
+_CUDA_AVAILABLE = os.environ.get("TASK", "") == "cuda"
+_skip_if_no_cuda = pytest.mark.skipif(not _CUDA_AVAILABLE, reason="CUDA-only test")
 
 
 def _make_noisy_binary(n=3000, p=16, seed=42):
@@ -29,6 +36,7 @@ def _make_regression(n=2500, p=12, seed=7):
     return X, y
 
 
+@_skip_if_no_cuda
 @pytest.mark.parametrize("fixed_sep", [False, True])
 @pytest.mark.parametrize("bagging_fraction", [1.0, 0.8])
 def test_honest_cpu_cuda_parity_binary_and_regression(fixed_sep, bagging_fraction):
@@ -88,7 +96,7 @@ def test_honest_cpu_cuda_parity_binary_and_regression(fixed_sep, bagging_fractio
         np.testing.assert_allclose(e_cpu.predict(X_te), e_gpu.predict(X_te), rtol=1e-10, atol=1e-10)
 
 
-@pytest.mark.parametrize("device", ["cpu", "cuda"])
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=_skip_if_no_cuda)])
 def test_honest_differs_from_greedy_and_reduces_leaf_overfitting(device):
     X, y = _make_noisy_binary(n=3200, p=16, seed=99)
     X_tr, y_tr = X[:1600], y[:1600]
@@ -138,7 +146,7 @@ def test_honest_with_categorical_post_prune_and_rf():
     X[:, 0] = cat
     y = (0.7 * (cat >= 4) + 0.9 * X[:, 1] - 0.6 * X[:, 2] + rng.normal(scale=0.5, size=n) > 0.3).astype(np.float32)
 
-    for dev in ["cpu", "cuda"]:
+    for dev in ["cpu", "cuda"] if _CUDA_AVAILABLE else ["cpu"]:
         dtrain = flc.Dataset(
             X,
             label=y,
@@ -185,6 +193,7 @@ def test_honest_with_categorical_post_prune_and_rf():
         assert float(np.mean((p_rf >= 0.5) == y)) > 0.70
 
 
+@_skip_if_no_cuda
 def test_honest_in_heterogeneous_batched_ensemble_and_standalone_parity():
     X, y = _make_regression(n=2400, p=10, seed=55)
     X_tr, y_tr = X[:1800], y[:1800]
@@ -250,6 +259,7 @@ def test_honest_validation_errors():
         )
 
 
+@_skip_if_no_cuda
 def test_honest_path_smooth_cpu_cuda_parity_and_count_formula():
     rng = np.random.default_rng(77)
     n = 1200
@@ -286,6 +296,7 @@ def test_honest_path_smooth_cpu_cuda_parity_and_count_formula():
     assert not np.allclose(b_cpu.predict(X), b_unsmoothed.predict(X))
 
 
+@_skip_if_no_cuda
 def test_honest_cuda_regression_l1_renews_from_estimation_partition():
     rng = np.random.default_rng(202)
     n = 1500
@@ -312,3 +323,96 @@ def test_honest_cuda_regression_l1_renews_from_estimation_partition():
     # Exact parity proves CUDA RenewTreeOutput uses the estimation partition (matching CPU)
     # rather than overwriting honest leaves with structure-partition medians.
     np.testing.assert_allclose(b_gpu.predict(X), b_cpu.predict(X), rtol=1e-5, atol=1e-5)
+
+
+def _free_ports(n):
+    socks = [socket.socket(socket.AF_INET, socket.SOCK_STREAM) for _ in range(n)]
+    for s in socks:
+        s.bind(("127.0.0.1", 0))
+    ports = [s.getsockname()[1] for s in socks]
+    for s in socks:
+        s.close()
+    return ports
+
+
+def _honest_parallel_worker(rank, ports, tree_learner, X_local, y_local, X_eval, base_params, queue):
+    try:
+        params = {
+            **base_params,
+            "tree_learner": tree_learner,
+            "num_machines": 2,
+            "machines": ",".join(f"127.0.0.1:{p}" for p in ports),
+            "local_listen_port": ports[rank],
+            "pre_partition": True,
+        }
+        booster = flc.train(params, flc.Dataset(X_local, label=y_local, params=params), num_boost_round=6)
+        queue.put((rank, None, booster.predict(X_eval)))
+    except Exception as exc:  # pragma: no cover - surfaced in parent
+        queue.put((rank, repr(exc), None))
+
+
+@pytest.mark.parametrize("tree_learner", ["data", "voting"])
+def test_honest_data_and_voting_parallel_agreement_and_coordinated_fallback(tree_learner):
+    """Data/voting parallel workers must agree on honest estimation sums and fall back collectively."""
+    rng = np.random.default_rng(702)
+    X = rng.integers(0, 8, size=(400, 6)).astype(np.float32)
+    y = (1.2 * X[:, 0] - 0.8 * X[:, 1] + 0.5 * X[:, 2] + rng.normal(scale=0.2, size=400)).astype(np.float32)
+
+    # Case 1: Balanced split where both workers have non-empty structure & estimation partitions.
+    base_balanced = {
+        "device_type": "cpu",
+        "objective": "regression",
+        "honest": True,
+        "honest_ratio_leaf_examples": 0.45,
+        "honest_seed": 23,
+        "num_leaves": 15,
+        "min_data_in_leaf": 10,
+        "lambda_l1": 0.5,
+        "lambda_l2": 5.0,
+        "path_smooth": 10.0,
+        "learning_rate": 0.1,
+        "num_threads": 1,
+        "deterministic": True,
+        "force_row_wise": True,
+        "verbose": -1,
+    }
+    # Case 2: Rank 0 has only 3 rows with honest_ratio_leaf_examples=0.05 (empty est partition)
+    # while rank 1 has 397 rows (both partitions non-empty) -> collective fallback must not hang.
+    base_fallback = {
+        **base_balanced,
+        "honest_ratio_leaf_examples": 0.05,
+        "honest_seed": 7,
+        "num_leaves": 7,
+        "min_data_in_leaf": 5,
+    }
+    for splits, base in [
+        ([(X[::2], y[::2]), (X[1::2], y[1::2])], base_balanced),
+        ([(X[:3], y[:3]), (X[3:], y[3:])], base_fallback),
+    ]:
+        ctx = mp.get_context("spawn")
+        queue = ctx.Queue()
+        ports = _free_ports(2)
+        procs = [
+            ctx.Process(
+                target=_honest_parallel_worker,
+                args=(r, ports, tree_learner, splits[r][0], splits[r][1], X, base, queue),
+            )
+            for r in range(2)
+        ]
+        for p in procs:
+            p.start()
+        try:
+            raw = [queue.get(timeout=30) for _ in procs]
+        finally:
+            for p in procs:
+                p.join(timeout=30)
+                if p.is_alive():
+                    p.terminate()
+        for p in procs:
+            assert p.exitcode == 0
+        results = {}
+        for rank, err, pred in raw:
+            assert err is None, f"rank {rank} failed: {err}"
+            results[rank] = pred
+        assert np.all(np.isfinite(results[0]))
+        np.testing.assert_allclose(results[0], results[1], rtol=1e-12, atol=1e-12)
