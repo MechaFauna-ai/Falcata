@@ -198,7 +198,55 @@ TEST(PredictAutoRoute, PredictForMatAutoParityCPUAndCUDA) {
     for (size_t i = 0; i < ref_leaf.size(); ++i) {
       EXPECT_DOUBLE_EQ(out_leaf[i], ref_leaf[i]);
     }
+
+    // After CUDA prediction, the process-wide warm tracker should remove gpu_load_s (0.07s) on default device (-1).
+    double diag_cold[6] = {}, diag_warm[6] = {};
+    int uc_cold = 0, uc_warm = 0;
+    auto inf_cost = DefaultCostOverrides();
+    inf_cost[7] = std::numeric_limits<double>::infinity();
+    ASSERT_EQ(FLC_BoosterChoosePredictDevice(booster, 600, kCols, 4, C_API_PREDICT_NORMAL, 0, -1, "", 2, 0,
+                                             inf_cost.data(), &uc_cold, diag_cold),
+              0);
+    ASSERT_EQ(FLC_BoosterChoosePredictDevice(booster, 600, kCols, 4, C_API_PREDICT_NORMAL, 0, -1, "", 2, -1,
+                                             inf_cost.data(), &uc_warm, diag_warm),
+              0);
+    EXPECT_NEAR(diag_cold[1] - diag_warm[1], 0.07, 1e-12);
   }
+
+  // Forced CPU with out_diagnostics sets probe_stage = -1.0 and NaN for unused estimates.
+  double forced_diag[6] = {1.0, 1.0, 1.0, 1.0, 1.0, 2.0};
+  ASSERT_EQ(FLC_BoosterPredictForMatAuto(booster, X.data(), C_API_DTYPE_FLOAT32, kRows, kCols, 1,
+                                         C_API_PREDICT_NORMAL, 0, -1, "", 1, 1, nullptr,
+                                         &used_cuda, forced_diag, &out_len, out.data()),
+            0);
+  EXPECT_EQ(used_cuda, 0);
+  EXPECT_TRUE(std::isnan(forced_diag[0]));
+  EXPECT_EQ(forced_diag[5], -1.0);
+
+  // Invalid cost_overrides (zero throughput, NaN, negative margin) are rejected cleanly.
+  int bad_uc = 0;
+  auto bad_cost = DefaultCostOverrides();
+  bad_cost[5] = 0.0;  // gpu_copy_bytes_per_s == 0
+  EXPECT_EQ(FLC_BoosterChoosePredictDevice(booster, 600, kCols, 4, C_API_PREDICT_NORMAL, 0, -1, "", 2, -1,
+                                           bad_cost.data(), &bad_uc, nullptr),
+            -1);
+  bad_cost = DefaultCostOverrides();
+  bad_cost[7] = -0.1;  // margin < 0
+  EXPECT_EQ(FLC_BoosterChoosePredictDevice(booster, 600, kCols, 4, C_API_PREDICT_NORMAL, 0, -1, "", 2, -1,
+                                           bad_cost.data(), &bad_uc, nullptr),
+            -1);
+
+  // Thread count with num_threads=0 reflects OpenMP default (not polluted by a prior single-threaded call).
+  double diag_1t[6] = {}, diag_def[6] = {};
+  auto thr_cost = DefaultCostOverrides();
+  thr_cost[7] = std::numeric_limits<double>::infinity();
+  ASSERT_EQ(FLC_BoosterChoosePredictDevice(booster, 600, kCols, 4, C_API_PREDICT_NORMAL, 0, -1, "", 1, 0,
+                                           thr_cost.data(), &bad_uc, diag_1t),
+            0);
+  ASSERT_EQ(FLC_BoosterChoosePredictDevice(booster, 600, kCols, 4, C_API_PREDICT_NORMAL, 0, -1, "", 0, 0,
+                                           thr_cost.data(), &bad_uc, diag_def),
+            0);
+  EXPECT_LE(diag_def[0], diag_1t[0]);
 
   EXPECT_EQ(FLC_BoosterFree(booster), 0);
 }

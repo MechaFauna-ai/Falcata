@@ -4596,9 +4596,6 @@ class Dataset:
 
 
 _CUDA_PREDICTOR_USABLE: Optional[bool] = None
-# the devices (gpu_device_id, -1 for the current one) a CUDA prediction has run on in this process: the first one on
-# a device loads the predictor's kernels there
-_CUDA_PREDICTOR_LOADED: Set[int] = set()
 
 # The cost model by which ``Booster.predict(device=None)`` chooses the predictor for a host numpy array of a
 # ``device_type="cuda"`` model (``_auto_predict_on_cuda``). The constants were measured on ONE machine -- an RTX 5090
@@ -7142,7 +7139,6 @@ class Booster:
         )
         if out_len.value != nrow * width:
             raise FalcataError(f"CUDA predictor wrote {out_len.value} values, expected {nrow * width}")
-        _CUDA_PREDICTOR_LOADED.add(_gpu_device_key(kwargs))
         self.cuda_predict_stats = {
             "model_device_bytes": int(stats[0]),
             "buffer_device_bytes": int(stats[1]),
@@ -8441,7 +8437,6 @@ def predict_many(
     for i in range(n):
         if c_len[i] != parts[i][3] * widths[i]:
             raise FalcataError(f"predict_many: job {i} wrote {c_len[i]} values, expected {parts[i][3] * widths[i]}")
-    _CUDA_PREDICTOR_LOADED.add(_gpu_device_key(kwargs))
     return outs
 
 

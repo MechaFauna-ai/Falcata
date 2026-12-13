@@ -2158,8 +2158,9 @@ FALCATA_C_EXPORT int FLC_BoosterChoosePredictDevice(BoosterHandle handle,
  * \param cost_overrides Optional 10-double cost override array (NULL uses canonical defaults)
  * \param[out] out_used_cuda Optional output receiving 1 if CUDA executed, else 0
  * \param[out] out_diagnostics Optional 6-double diagnostic array populated when ``device_mode == 0``
- * \param[out] out_len Number of output elements written
- * \param[out] out_result Pre-allocated output buffer of ``double``
+ *                             (filled with ``[NaN, NaN, NaN, NaN, NaN, -1]`` when ``device_mode != 0``)
+ * \param[out] out_len Required non-null output receiving number of output elements written
+ * \param[out] out_result Pre-allocated output buffer of ``double`` (required non-null when ``nrow > 0``)
  * \return 0 when succeed, -1 when failure happens
  */
 FALCATA_C_EXPORT int FLC_BoosterPredictForMatAuto(BoosterHandle handle,

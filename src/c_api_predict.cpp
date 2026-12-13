@@ -2660,6 +2660,17 @@ int64_t Booster::CalcNumPredict(int num_row, int predict_type, int start_iterati
     predict_type == C_API_PREDICT_LEAF_INDEX, predict_type == C_API_PREDICT_CONTRIB);
 }
 
+namespace {
+double ComputeMeanSplitsPerRow(const Boosting* boosting, int start_iteration, int num_iteration) {
+  const Boosting::PredictRange range = boosting->ResolvePredictRange(start_iteration, num_iteration, false);
+  double splits = 0.0;
+  for (const Tree* tree : boosting->TreesInRange(range).trees) {
+    splits += tree->MeanSplitsPerRow();
+  }
+  return splits;
+}
+}  // namespace
+
 /*! \brief what FLC_BoosterCUDAPredictCostInputs reports (`what`: 1 the split nodes, 2 the device state) */
 void Booster::CUDAPredictCostInputs(int start_iteration, int num_iteration, int gpu_device_id, int what, double* out) const {
   SHARED_LOCK(mutex_);
@@ -2667,12 +2678,7 @@ void Booster::CUDAPredictCostInputs(int start_iteration, int num_iteration, int 
   out[1] = -1.0;
   out[2] = 0.0;
   if (what & 1) {
-    const Boosting::PredictRange range = boosting_->ResolvePredictRange(start_iteration, num_iteration, false);
-    double splits = 0.0;
-    for (const Tree* tree : boosting_->TreesInRange(range).trees) {
-      splits += tree->MeanSplitsPerRow();
-    }
-    out[0] = splits;
+    out[0] = ComputeMeanSplitsPerRow(boosting_.get(), start_iteration, num_iteration);
   }
 #ifdef USE_CUDA
   if (what & 2) {
@@ -2706,7 +2712,7 @@ void Booster::ChoosePredictDevice(int64_t nrow, int32_t ncol, int in_itemsize, i
   CHECK_NOTNULL(out_use_cuda);
 
   const Falcata::AutoCudaCostParams cost = Falcata::AutoCudaCostParams::FromArrayOrDefault(cost_overrides);
-  const int threads = (num_threads > 0) ? num_threads : std::max(1, OMP_NUM_THREADS());
+  const int threads = Falcata::ResolveEffectiveCpuPredictThreads(num_threads);
   const bool loaded = (gpu_loaded_override >= 0)
                           ? (gpu_loaded_override != 0)
                           : Falcata::CudaPredictorLoadedTracker::Instance().IsLoaded(gpu_device_id);
@@ -2735,11 +2741,7 @@ void Booster::ChoosePredictDevice(int64_t nrow, int32_t ncol, int in_itemsize, i
       est.probe_stage = 0;
     } else {
       // Stage 1: compute host split count and check best-case GPU (free=+inf, packed=true).
-      const Boosting::PredictRange range = boosting_->ResolvePredictRange(start_iteration, num_iteration, false);
-      double splits = 0.0;
-      for (const Tree* tree : boosting_->TreesInRange(range).trees) {
-        splits += tree->MeanSplitsPerRow();
-      }
+      const double splits = ComputeMeanSplitsPerRow(boosting_.get(), start_iteration, num_iteration);
       est = Falcata::EvaluateAutoCudaCost(nrow, ncol, in_itemsize, out_bytes_per_row, splits,
                                           std::numeric_limits<double>::infinity(), num_trees, true,
                                           loaded, threads, cost);
@@ -2824,7 +2826,12 @@ void Booster::PredictCUDA(int start_iteration, int num_iteration, const Config& 
   const Boosting::PredictRange range = boosting_->ResolvePredictRange(start_iteration, num_iteration, is_contrib);
   const int64_t per_row = boosting_->NumPredictOneRow(start_iteration, num_iteration, is_leaf, is_contrib);
   cuda_predictor_->Predict(boosting_.get(), range, request, stats);
-  Falcata::CudaPredictorLoadedTracker::Instance().MarkLoaded(request.device_id);
+  int active_dev = -1;
+  if (cudaGetDevice(&active_dev) != cudaSuccess) {
+    cudaGetLastError();
+    active_dev = -1;
+  }
+  Falcata::CudaPredictorLoadedTracker::Instance().MarkLoaded(request.device_id, active_dev);
   *out_len = per_row * request.num_row;
 }
 
@@ -3463,7 +3470,12 @@ int FLC_BoostersPredictForMatCUDA(int num_jobs,
   common.deterministic = deterministic != 0;
   Falcata::CUDAPredictStats stats;
   Falcata::CUDAPredictor::PredictMany(jobs, common, &stats);
-  Falcata::CudaPredictorLoadedTracker::Instance().MarkLoaded(common.device_id);
+  int active_dev = -1;
+  if (cudaGetDevice(&active_dev) != cudaSuccess) {
+    cudaGetLastError();
+    active_dev = -1;
+  }
+  Falcata::CudaPredictorLoadedTracker::Instance().MarkLoaded(common.device_id, active_dev);
 #endif  // USE_CUDA
   API_END();
 }
@@ -3758,6 +3770,10 @@ int FLC_BoosterPredictForMatAuto(BoosterHandle handle,
   if (nrow < 0 || ncol < 0) {
     Log::Fatal("FLC_BoosterPredictForMatAuto: negative shape (%" PRId64 " rows, %d columns)", nrow, ncol);
   }
+  CHECK_NOTNULL(out_len);
+  if (nrow > 0) {
+    CHECK_NOTNULL(out_result);
+  }
   const int in_itemsize = (data_type == C_API_DTYPE_FLOAT64) ? 8 : 4;
   int use_cuda = 0;
   if (device_mode == 2) {
@@ -3775,9 +3791,17 @@ int FLC_BoosterPredictForMatAuto(BoosterHandle handle,
         nrow, ncol, in_itemsize, predict_type, start_iteration, num_iteration,
         gpu_device_id, param_threads, -1, cost_overrides, &use_cuda, out_diagnostics);
   }
+  if (device_mode != 0 && out_diagnostics != nullptr) {
+    const double nan_val = std::numeric_limits<double>::quiet_NaN();
+    for (int i = 0; i < 5; ++i) {
+      out_diagnostics[i] = nan_val;
+    }
+    out_diagnostics[5] = -1.0;
+  }
   if (out_used_cuda != nullptr) {
     *out_used_cuda = use_cuda;
   }
+  int ret = 0;
   if (use_cuda != 0) {
 #ifndef USE_CUDA
     Log::Fatal("FLC_BoosterPredictForMatAuto: CUDA prediction requested, but Falcata was not built with CUDA support");
@@ -3786,47 +3810,42 @@ int FLC_BoosterPredictForMatAuto(BoosterHandle handle,
     const int64_t col_stride = (is_row_major != 0) ? 1 : nrow;
     if (predict_type == C_API_PREDICT_LEAF_INDEX) {
       int64_t per_row = 0;
-      if (FLC_BoosterCalcNumPredict(handle, 1, predict_type, start_iteration, num_iteration,
-                                    &per_row) != 0) {
-        return -1;
+      ret = FLC_BoosterCalcNumPredict(handle, 1, predict_type, start_iteration, num_iteration, &per_row);
+      if (ret == 0) {
+        if (per_row > 0 && nrow > std::numeric_limits<int64_t>::max() / per_row) {
+          Log::Fatal("FLC_BoosterPredictForMatAuto: leaf output size overflows int64");
+        }
+        const int64_t expected_len = per_row * nrow;
+        std::vector<int32_t> leaf_i32(static_cast<size_t>(expected_len));
+        int64_t written = 0;
+        ret = FLC_BoosterPredictForMatCUDA(
+            handle, data, data_type, nrow, ncol, row_stride, col_stride, 0, nullptr,
+            predict_type, start_iteration, num_iteration, parameter, deterministic,
+            &written, leaf_i32.data(), nullptr);
+        if (ret == 0) {
+          *out_len = written;
+          const int64_t n_copy = std::min(written, expected_len);
+          for (int64_t i = 0; i < n_copy; ++i) {
+            out_result[i] = static_cast<double>(leaf_i32[static_cast<size_t>(i)]);
+          }
+        }
       }
-      if (per_row > 0 && nrow > std::numeric_limits<int64_t>::max() / per_row) {
-        Log::Fatal("FLC_BoosterPredictForMatAuto: leaf output size overflows int64");
-      }
-      const int64_t expected_len = per_row * nrow;
-      std::vector<int32_t> leaf_i32(static_cast<size_t>(expected_len));
-      int64_t written = 0;
-      int ret = FLC_BoosterPredictForMatCUDA(
+    } else {
+      ret = FLC_BoosterPredictForMatCUDA(
           handle, data, data_type, nrow, ncol, row_stride, col_stride, 0, nullptr,
           predict_type, start_iteration, num_iteration, parameter, deterministic,
-          &written, leaf_i32.data(), nullptr);
-      if (ret != 0) {
-        return ret;
-      }
-      if (out_len != nullptr) {
-        *out_len = written;
-      }
-      if (written > 0) {
-        CHECK_NOTNULL(out_result);
-      }
-      const int64_t n_copy = std::min(written, expected_len);
-      for (int64_t i = 0; i < n_copy; ++i) {
-        out_result[i] = static_cast<double>(leaf_i32[static_cast<size_t>(i)]);
-      }
-      return 0;
+          out_len, out_result, nullptr);
     }
-    return FLC_BoosterPredictForMatCUDA(
-        handle, data, data_type, nrow, ncol, row_stride, col_stride, 0, nullptr,
-        predict_type, start_iteration, num_iteration, parameter, deterministic,
-        out_len, out_result, nullptr);
 #endif  // USE_CUDA
+  } else {
+    if (nrow > static_cast<int64_t>(std::numeric_limits<int32_t>::max())) {
+      Log::Fatal("FLC_BoosterPredictForMatAuto: CPU prediction nrow (%" PRId64 ") exceeds int32 maximum", nrow);
+    }
+    ret = FLC_BoosterPredictForMat(
+        handle, data, data_type, static_cast<int32_t>(nrow), ncol, is_row_major,
+        predict_type, start_iteration, num_iteration, parameter, out_len, out_result);
   }
-  if (nrow > static_cast<int64_t>(std::numeric_limits<int32_t>::max())) {
-    Log::Fatal("FLC_BoosterPredictForMatAuto: CPU prediction nrow (%" PRId64 ") exceeds int32 maximum", nrow);
-  }
-  return FLC_BoosterPredictForMat(
-      handle, data, data_type, static_cast<int32_t>(nrow), ncol, is_row_major,
-      predict_type, start_iteration, num_iteration, parameter, out_len, out_result);
+  return ret;
   API_END();
 }
 

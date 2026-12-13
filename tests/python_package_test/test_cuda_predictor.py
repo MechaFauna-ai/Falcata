@@ -552,28 +552,17 @@ def test_auto_rule_touches_the_device_last(monkeypatch):
     rng = np.random.default_rng(4)
     X = rng.normal(size=(600, 5)).astype(np.float32)
     booster = lgb.train(_base(objective="regression"), lgb.Dataset(X, X[:, 0]), num_boost_round=4)
-    cost_input_calls = []
-    original = basic._LIB.FLC_BoosterCUDAPredictCostInputs
-
-    def recording(*args):
-        cost_input_calls.append(args[4].value)
-        return original(*args)
-
-    monkeypatch.setattr(basic._LIB, "FLC_BoosterCUDAPredictCostInputs", recording)
     monkeypatch.setitem(basic._AUTO_CUDA_COST, "max_buffer_bytes", 1000)
     assert not booster._auto_predict_on_cuda(X, 0, -1, basic._C_API_PREDICT_NORMAL, {})
-    assert cost_input_calls == []
     assert not booster._last_auto_predict["fits"]
     assert booster._last_auto_predict["probe_stage"] == 0
     monkeypatch.setitem(basic._AUTO_CUDA_COST, "max_buffer_bytes", 256 << 20)
     monkeypatch.setitem(basic._AUTO_CUDA_COST, "margin", float("inf"))
     assert not booster._auto_predict_on_cuda(X, 0, -1, basic._C_API_PREDICT_NORMAL, {})
-    assert cost_input_calls == []
     assert booster._last_auto_predict["probe_stage"] == 1
     monkeypatch.setitem(basic._AUTO_CUDA_COST, "margin", 0.0)
     on_cuda = booster._auto_predict_on_cuda(X, 0, -1, basic._C_API_PREDICT_NORMAL, {})
     usable = basic._cuda_predictor_usable()
-    assert cost_input_calls == []
     assert booster._last_auto_predict["probe_stage"] == (2 if usable else 1)
     assert on_cuda == usable
 

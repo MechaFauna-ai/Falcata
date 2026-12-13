@@ -33,6 +33,11 @@ struct AutoCudaCostParams {
   static AutoCudaCostParams FromArrayOrDefault(const double* overrides) {
     AutoCudaCostParams p;
     if (overrides != nullptr) {
+      for (int i = 0; i < 10; ++i) {
+        if (std::isnan(overrides[i])) {
+          Log::Fatal("FLC_BoosterChoosePredictDevice: cost_overrides[%d] must not be NaN", i);
+        }
+      }
       p.cpu_s_per_split = overrides[0];
       p.cpu_s_per_value = overrides[1];
       p.gpu_load_s = overrides[2];
@@ -43,10 +48,41 @@ struct AutoCudaCostParams {
       p.margin = overrides[7];
       p.max_buffer_bytes = overrides[8];
       p.max_free_fraction = overrides[9];
+      if (!std::isfinite(p.cpu_s_per_split) || p.cpu_s_per_split < 0.0 ||
+          !std::isfinite(p.cpu_s_per_value) || p.cpu_s_per_value < 0.0 ||
+          !std::isfinite(p.gpu_load_s) || p.gpu_load_s < 0.0 ||
+          !std::isfinite(p.gpu_pack_s_per_tree) || p.gpu_pack_s_per_tree < 0.0 ||
+          !std::isfinite(p.gpu_call_s) || p.gpu_call_s < 0.0) {
+        Log::Fatal("FLC_BoosterChoosePredictDevice: cost time constants must be finite and >= 0");
+      }
+      if (!std::isfinite(p.gpu_copy_bytes_per_s) || p.gpu_copy_bytes_per_s <= 0.0 ||
+          !std::isfinite(p.gpu_splits_per_s) || p.gpu_splits_per_s <= 0.0) {
+        Log::Fatal("FLC_BoosterChoosePredictDevice: GPU throughput constants must be finite and > 0");
+      }
+      if (p.margin < 0.0 || p.max_buffer_bytes < 0.0 || p.max_free_fraction < 0.0) {
+        Log::Fatal("FLC_BoosterChoosePredictDevice: margin, max_buffer_bytes, and max_free_fraction must be >= 0");
+      }
     }
     return p;
   }
 };
+
+inline int ResolveEffectiveCpuPredictThreads(int requested_threads) {
+  int threads = 1;
+  if (requested_threads > 0) {
+    threads = requested_threads;
+  } else {
+#ifdef _OPENMP
+    threads = omp_get_max_threads();
+#else
+    threads = 1;
+#endif
+  }
+  if (FLC_MAX_NUM_THREADS > 0 && threads > FLC_MAX_NUM_THREADS) {
+    threads = FLC_MAX_NUM_THREADS;
+  }
+  return std::max(1, threads);
+}
 
 struct AutoCudaEstimate {
   bool use_cuda = false;
@@ -102,9 +138,15 @@ class CudaPredictorLoadedTracker {
     return loaded_.find(gpu_device_id) != loaded_.end();
   }
 
-  void MarkLoaded(int gpu_device_id) {
+  void MarkLoaded(int raw_device_id, int active_device_id = -1) {
     std::lock_guard<std::mutex> lock(mu_);
-    loaded_.insert(gpu_device_id);
+    loaded_.insert(raw_device_id);
+    if (active_device_id >= 0) {
+      loaded_.insert(active_device_id);
+      if (raw_device_id < 0 || raw_device_id == active_device_id) {
+        loaded_.insert(-1);
+      }
+    }
   }
 
  private:
