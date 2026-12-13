@@ -68,6 +68,10 @@ typedef void* DatasetBuilderHandle; /*!< \brief Handle of a chunked device datas
 #define C_API_TREES_DF_FLAG_ALL_WEIGHTS_INT       (1U << 4)  /*!< \brief All non-null node weights are exact JSON integers. */
 #define C_API_TREES_DF_FLAG_ALL_VALUES_INT        (1U << 5)  /*!< \brief All node values are exact JSON integers. */
 
+#define C_API_CV_FOLD_KFOLD (0)       /*!< \brief Standard K-Fold split. */
+#define C_API_CV_FOLD_STRATIFIED (1)  /*!< \brief Stratified K-Fold split preserving class proportions. */
+#define C_API_CV_FOLD_GROUP (2)       /*!< \brief Group K-Fold split keeping groups intact and balanced. */
+
 #if defined(_MSC_VER)
 #  define FALCATA_DEPRECATED(msg) __declspec(deprecated(msg))  /*!< \brief Deprecated function. */
 #elif defined(__GNUC__) || defined(__clang__)
@@ -1275,6 +1279,53 @@ FALCATA_C_EXPORT int FLC_EnsembleMergeBoosters(
     const int* num_iterations,
     int strided_members,
     BoosterHandle* out_booster);
+
+/*!
+ * \brief Assign each row to a cross-validation fold in ``[0, nfold - 1]`` natively in C++.
+ *
+ * Supports K-Fold (``C_API_CV_FOLD_KFOLD``), Stratified K-Fold (``C_API_CV_FOLD_STRATIFIED``),
+ * and Group K-Fold (``C_API_CV_FOLD_GROUP``) with deterministic cross-platform MT19937 shuffling
+ * matching NumPy's ``RandomState(seed).permutation`` bit-for-bit.
+ *
+ * \param num_data Number of rows (>= 2)
+ * \param nfold Number of folds in ``[2, num_data]``
+ * \param mode Fold strategy: ``C_API_CV_FOLD_KFOLD``, ``C_API_CV_FOLD_STRATIFIED``, or ``C_API_CV_FOLD_GROUP``
+ * \param shuffle Non-zero to shuffle deterministically with ``seed``
+ * \param seed 64-bit random seed used when ``shuffle != 0``
+ * \param labels Optional array of ``num_data`` finite class labels (required for ``C_API_CV_FOLD_STRATIFIED``)
+ * \param groups Optional array of ``num_data`` int64 group IDs (required for ``C_API_CV_FOLD_GROUP``)
+ * \param[out] out_fold_ids Pre-allocated array of ``num_data`` int32 fold indices in ``[0, nfold - 1]``
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_BuildFoldIds(int64_t num_data,
+                                      int32_t nfold,
+                                      int mode,
+                                      int shuffle,
+                                      uint64_t seed,
+                                      const double* labels,
+                                      const int64_t* groups,
+                                      int32_t* out_fold_ids);
+
+/*!
+ * \brief Build cross-validation fold IDs directly from a constructed Dataset handle.
+ *
+ * Reads labels (for ``C_API_CV_FOLD_STRATIFIED``) or query group boundaries (for ``C_API_CV_FOLD_GROUP``)
+ * directly from the Dataset metadata without host-side copies or external dependencies.
+ *
+ * \param handle Handle of Dataset
+ * \param nfold Number of folds in ``[2, num_data]``
+ * \param mode Fold strategy: ``C_API_CV_FOLD_KFOLD``, ``C_API_CV_FOLD_STRATIFIED``, or ``C_API_CV_FOLD_GROUP``
+ * \param shuffle Non-zero to shuffle deterministically with ``seed``
+ * \param seed 64-bit random seed used when ``shuffle != 0``
+ * \param[out] out_fold_ids Pre-allocated array of ``num_data`` int32 fold indices in ``[0, nfold - 1]``
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_BuildFoldIdsFromDataset(DatasetHandle handle,
+                                                 int32_t nfold,
+                                                 int mode,
+                                                 int shuffle,
+                                                 uint64_t seed,
+                                                 int32_t* out_fold_ids);
 
 /*!
  * \brief Refit the tree model using the new data (online learning).

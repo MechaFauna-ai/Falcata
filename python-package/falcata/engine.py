@@ -15,6 +15,7 @@ import numpy as np
 
 from . import callback
 from .basic import (
+    _LIB,
     Booster,
     Dataset,
     FalcataError,
@@ -28,6 +29,7 @@ from .basic import (
     _InnerPredictor,
     _log_info,
     _log_warning,
+    _safe_call,
 )
 
 if TYPE_CHECKING:
@@ -1047,6 +1049,34 @@ class CVBooster:
         return self
 
 
+_C_API_CV_FOLD_KFOLD = 0
+_C_API_CV_FOLD_STRATIFIED = 1
+_C_API_CV_FOLD_GROUP = 2
+
+
+def _build_fold_ids_from_dataset(
+    full_data: Dataset,
+    nfold: int,
+    mode: int,
+    shuffle: bool,
+    seed: int,
+) -> np.ndarray:
+    """Build deterministic fold IDs in ``[0, nfold - 1]`` natively in C++ from a constructed Dataset."""
+    num_data = full_data.num_data()
+    out = np.empty(num_data, dtype=np.int32)
+    _safe_call(
+        _LIB.FLC_BuildFoldIdsFromDataset(
+            full_data._handle,
+            ctypes.c_int32(int(nfold)),
+            ctypes.c_int(int(mode)),
+            ctypes.c_int(1 if shuffle else 0),
+            ctypes.c_uint64(int(seed) & 0xFFFFFFFFFFFFFFFF),
+            out.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+        )
+    )
+    return out
+
+
 def _make_n_folds(
     *,
     full_data: Dataset,
@@ -1062,6 +1092,7 @@ def _make_n_folds(
     """Make a n-fold list of Booster from random indices."""
     full_data = full_data.construct()
     num_data = full_data.num_data()
+    native_sorted = False
     if folds is not None:
         if not hasattr(folds, "__iter__") and not hasattr(folds, "split"):
             raise AttributeError(
@@ -1082,36 +1113,39 @@ def _make_n_folds(
             in {"lambdarank", "rank_xendcg", "xendcg", "xe_ndcg", "xe_ndcg_mart", "xendcg_mart"}
             for obj_alias in _ConfigAliases.get("objective")
         ):
-            # imported here, not at module level, so that 'import falcata' does not import scikit-learn
-            from .compat import SKLEARN_INSTALLED, _FalcataGroupKFold  # noqa: PLC0415
-
-            if not SKLEARN_INSTALLED:
-                raise FalcataError("scikit-learn is required for ranking cv")
-            # ranking task, split according to groups
-            group_info = np.asarray(full_data.get_group(), dtype=np.int32)
-            flatted_group = np.repeat(range(len(group_info)), repeats=group_info)
-            group_kfold = _FalcataGroupKFold(n_splits=nfold)
-            folds = group_kfold.split(X=np.empty(num_data), groups=flatted_group)
+            fold_ids = _build_fold_ids_from_dataset(
+                full_data=full_data,
+                nfold=nfold,
+                mode=_C_API_CV_FOLD_GROUP,
+                shuffle=False,
+                seed=seed,
+            )
         elif stratified:
-            from .compat import SKLEARN_INSTALLED, _FalcataStratifiedKFold  # noqa: PLC0415
-
-            if not SKLEARN_INSTALLED:
-                raise FalcataError("scikit-learn is required for stratified cv")
-            skf = _FalcataStratifiedKFold(n_splits=nfold, shuffle=shuffle, random_state=seed)
-            folds = skf.split(X=np.empty(num_data), y=full_data.get_label())
+            fold_ids = _build_fold_ids_from_dataset(
+                full_data=full_data,
+                nfold=nfold,
+                mode=_C_API_CV_FOLD_STRATIFIED,
+                shuffle=shuffle,
+                seed=seed,
+            )
         else:
-            if shuffle:
-                randidx = np.random.RandomState(seed).permutation(num_data)
-            else:
-                randidx = np.arange(num_data)
-            test_id = np.array_split(randidx, nfold)
-            train_id = [np.concatenate([test_id[i] for i in range(nfold) if k != i]) for k in range(nfold)]
-            folds = zip(train_id, test_id, strict=True)
+            fold_ids = _build_fold_ids_from_dataset(
+                full_data=full_data,
+                nfold=nfold,
+                mode=_C_API_CV_FOLD_KFOLD,
+                shuffle=shuffle,
+                seed=seed,
+            )
+        idx = np.arange(num_data, dtype=np.int32)
+        folds = [(idx[fold_ids != f], idx[fold_ids == f]) for f in range(nfold)]
+        native_sorted = True
 
     ret = CVBooster()
     for train_idx, test_idx in folds:
-        train_set = full_data.subset(sorted(train_idx))
-        valid_set = full_data.subset(sorted(test_idx))
+        tr_indices: Any = train_idx if native_sorted else sorted(train_idx)
+        va_indices: Any = test_idx if native_sorted else sorted(test_idx)
+        train_set = full_data.subset(tr_indices)
+        valid_set = full_data.subset(va_indices)
         # run preprocessing on the data set if needed
         if fpreproc is not None:
             train_set, valid_set, tparam = fpreproc(train_set, valid_set, params.copy())
@@ -1726,26 +1760,14 @@ def _try_batched_cuda_cv(
                 _reject(f"nfold={nfold} outside [2, 255]")
             if nfold > num_data:
                 _reject(f"nfold={nfold} exceeds num_data={num_data}")
-            if stratified:
-                from .compat import SKLEARN_INSTALLED, _FalcataStratifiedKFold  # noqa: PLC0415
-
-                if not SKLEARN_INSTALLED:
-                    _reject("stratified=True requires scikit-learn")
-                skf = _FalcataStratifiedKFold(n_splits=nfold, shuffle=shuffle, random_state=seed)
-                fids = np.empty(num_data, dtype=np.uint8)
-                for f_idx, (_, te_idx) in enumerate(skf.split(X=np.empty(num_data), y=full_data.get_label())):
-                    fids[te_idx] = f_idx
-                fold_ids = fids
-            else:
-                if shuffle:
-                    randidx = np.random.RandomState(seed).permutation(num_data)
-                else:
-                    randidx = np.arange(num_data)
-                test_splits = np.array_split(randidx, nfold)
-                fids = np.empty(num_data, dtype=np.uint8)
-                for f_idx, te_idx in enumerate(test_splits):
-                    fids[te_idx] = f_idx
-                fold_ids = fids
+            mode = _C_API_CV_FOLD_STRATIFIED if stratified else _C_API_CV_FOLD_KFOLD
+            fold_ids = _build_fold_ids_from_dataset(
+                full_data=full_data,
+                nfold=nfold,
+                mode=mode,
+                shuffle=shuffle,
+                seed=seed,
+            ).astype(np.uint8, copy=False)
     except _BatchedCVIneligible as exc:
         return None, str(exc)
 

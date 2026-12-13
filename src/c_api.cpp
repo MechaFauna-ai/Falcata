@@ -21,6 +21,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cinttypes>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -43,6 +44,7 @@
 #include "c_api_booster_internal.hpp"
 #include "boosting/ensemble_aggregate.hpp"
 #include "c_api_internal.hpp"
+#include "io/cv_folds.hpp"
 #ifdef USE_CUDA
 #include "treelearner/cuda/cuda_ensemble_trainer.hpp"
 #endif  // USE_CUDA
@@ -2670,5 +2672,63 @@ int FLC_EnsembleMergeBoosters(
   std::unique_ptr<GBDT> merged = GBDT::BuildMergedEnsemble(gbdts, w, strided_members != 0, niters);
   auto out = std::unique_ptr<Booster>(new Booster(std::move(merged)));
   *out_booster = out.release();
+  API_END();
+}
+
+int FLC_BuildFoldIds(int64_t num_data,
+                     int32_t nfold,
+                     int mode,
+                     int shuffle,
+                     uint64_t seed,
+                     const double* labels,
+                     const int64_t* groups,
+                     int32_t* out_fold_ids) {
+  API_BEGIN();
+  Falcata::BuildFoldIds(num_data, nfold, mode, shuffle, seed, labels, groups, out_fold_ids);
+  API_END();
+}
+
+int FLC_BuildFoldIdsFromDataset(DatasetHandle handle,
+                                int32_t nfold,
+                                int mode,
+                                int shuffle,
+                                uint64_t seed,
+                                int32_t* out_fold_ids) {
+  API_BEGIN();
+  CHECK_NOTNULL(handle);
+  const Dataset* ds = reinterpret_cast<const Dataset*>(handle);
+  const int64_t num_data = static_cast<int64_t>(ds->num_data());
+  if (mode == C_API_CV_FOLD_STRATIFIED) {
+    const Falcata::label_t* raw_labels = ds->metadata().label();
+    if (raw_labels == nullptr) {
+      Log::Fatal("FLC_BuildFoldIdsFromDataset: dataset has no label for stratified CV");
+    }
+    std::vector<double> labels_d(static_cast<size_t>(num_data));
+    for (int64_t i = 0; i < num_data; ++i) {
+      labels_d[static_cast<size_t>(i)] = static_cast<double>(raw_labels[i]);
+    }
+    Falcata::BuildFoldIds(num_data, nfold, mode, shuffle, seed, labels_d.data(), nullptr, out_fold_ids);
+  } else if (mode == C_API_CV_FOLD_GROUP) {
+    const Falcata::data_size_t* boundaries = ds->metadata().query_boundaries();
+    const Falcata::data_size_t num_queries = ds->metadata().num_queries();
+    if (boundaries == nullptr || num_queries <= 0) {
+      Log::Fatal("FLC_BuildFoldIdsFromDataset: dataset has no query group metadata for group CV");
+    }
+    std::vector<int64_t> groups(static_cast<size_t>(num_data), 0);
+    for (Falcata::data_size_t q = 0; q < num_queries; ++q) {
+      const Falcata::data_size_t begin = boundaries[q];
+      const Falcata::data_size_t end = boundaries[q + 1];
+      if (begin < 0 || end < begin || static_cast<int64_t>(end) > num_data) {
+        Log::Fatal("FLC_BuildFoldIdsFromDataset: invalid query boundaries [%d, %d) for num_data=%" PRId64,
+                   begin, end, num_data);
+      }
+      for (Falcata::data_size_t i = begin; i < end; ++i) {
+        groups[static_cast<size_t>(i)] = static_cast<int64_t>(q);
+      }
+    }
+    Falcata::BuildFoldIds(num_data, nfold, mode, shuffle, seed, nullptr, groups.data(), out_fold_ids);
+  } else {
+    Falcata::BuildFoldIds(num_data, nfold, mode, shuffle, seed, nullptr, nullptr, out_fold_ids);
+  }
   API_END();
 }

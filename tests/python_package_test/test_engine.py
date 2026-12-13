@@ -6942,3 +6942,41 @@ def test_cpp_cv_loop_edge_cases_and_fallbacks_parity(monkeypatch):
 
     res_f, res_p = _run_cv_fast_and_py(monkeypatch, _run_heterogeneous_fpreproc, expect_fast_calls=False)
     _assert_cv_results_equal(res_f, res_p)
+
+
+def test_native_cv_folds_without_sklearn(monkeypatch):
+    """Stratified CV, ranking CV, and GroupKFold run natively in C++ without scikit-learn."""
+    from falcata import compat  # noqa: PLC0415
+
+    monkeypatch.setattr(compat, "SKLEARN_INSTALLED", False)
+
+    rng = np.random.default_rng(77)
+    X = rng.normal(size=(180, 6)).astype(np.float32)
+    y_bin = (X[:, 0] + 0.5 * X[:, 1] > 0).astype(np.float32)
+    res_stratified = lgb.cv(
+        {"objective": "binary", "verbose": -1, "num_leaves": 7},
+        lgb.Dataset(X, label=y_bin),
+        num_boost_round=5,
+        nfold=4,
+        stratified=True,
+        shuffle=True,
+        seed=11,
+    )
+    assert len(res_stratified["valid binary_logloss-mean"]) == 5
+
+    q_counts = np.full(18, 10, dtype=np.int32)
+    y_rank = rng.integers(0, 4, size=180).astype(np.float32)
+    res_rank = lgb.cv(
+        {"objective": "lambdarank", "verbose": -1, "eval_at": 3},
+        lgb.Dataset(X, label=y_rank, group=q_counts),
+        num_boost_round=5,
+        nfold=3,
+    )
+    assert len(res_rank["valid ndcg@3-mean"]) == 5
+
+    # String/non-integer groups in GroupKFold still route through native FLC_BuildFoldIds cleanly.
+    str_groups = np.repeat([f"g{i}" for i in range(12)], 5)
+    fids = lgb.GroupKFold(groups=str_groups, k=4).fold_ids()
+    assert fids.dtype == np.uint8
+    assert fids.shape == (60,)
+    assert np.all(np.bincount(fids, minlength=4) == 15)

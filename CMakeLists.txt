@@ -1282,6 +1282,7 @@ if(BUILD_CPP_TEST)
       tests/cpp_tests/test_nccl_row_split.cpp
       tests/cpp_tests/test_ndcg_reinitialization.cpp
       tests/cpp_tests/test_nonquant_hist_cost.cpp
+      tests/cpp_tests/test_cv_folds.cpp
       tests/cpp_tests/test_oblique_transform.cpp
       tests/cpp_tests/test_partition_leaf_predictions.cpp
       tests/cpp_tests/test_predict_batch_leaf_index.cpp
