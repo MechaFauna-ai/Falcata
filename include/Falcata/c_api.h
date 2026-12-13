@@ -3747,6 +3747,59 @@ FALCATA_C_EXPORT int FLC_BuildRowMult(int32_t policy,
 #define THREAD_LOCAL thread_local
 #endif
 
+typedef void* AddModelHandle;
+
+/*!
+ * \brief Compress a single-output axis-aligned Booster into an Algebraic Decision Diagram (ADD).
+ * \param handle Source Booster handle
+ * \param mode 0 = exact algebraic sum, 1 = sign (binary early-decision collapse)
+ * \param var_order 0 = frequency, 1 = top_down, 2 = index
+ * \param decision_threshold Decision boundary for mode=1
+ * \param leaf_precision Optional leaf quantization step (0.0 = exact lossless)
+ * \param max_nodes Max live nodes per ADD block before flushing a new block
+ * \param eliminate_infeasible Non-zero to eliminate infeasible same-feature paths
+ * \param[out] out_add Resulting AddModelHandle
+ * \param[out] out_stats_i64 Optional length-15 int64 buffer receiving ADD metrics
+ * \param[out] out_compress_time_s Optional wall-clock compression time in seconds
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_CompressAdd(BoosterHandle handle,
+                                     int mode,
+                                     int var_order,
+                                     double decision_threshold,
+                                     double leaf_precision,
+                                     int64_t max_nodes,
+                                     int eliminate_infeasible,
+                                     AddModelHandle* out_add,
+                                     int64_t* out_stats_i64,
+                                     double* out_compress_time_s);
+
+FALCATA_C_EXPORT int FLC_AddFree(AddModelHandle handle);
+
+FALCATA_C_EXPORT int FLC_AddPredictFloat32(AddModelHandle handle,
+                                           const float* data,
+                                           int64_t num_rows,
+                                           int num_cols,
+                                           int raw_score,
+                                           int num_threads,
+                                           double* out);
+
+FALCATA_C_EXPORT int FLC_AddPredictFloat64(AddModelHandle handle,
+                                           const double* data,
+                                           int64_t num_rows,
+                                           int num_cols,
+                                           int raw_score,
+                                           int num_threads,
+                                           double* out);
+
+FALCATA_C_EXPORT int FLC_AddSerializeOwned(AddModelHandle handle,
+                                           int64_t* out_len,
+                                           char** out_buf);
+
+FALCATA_C_EXPORT int FLC_AddDeserialize(const char* data,
+                                        int64_t len,
+                                        AddModelHandle* out_add);
+
 /*!
  * \brief Set string message of the last error, as returned by ``FLC_GetLastError`` on the same thread.
  * \note

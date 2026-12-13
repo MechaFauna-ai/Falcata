@@ -38,6 +38,10 @@ class CUDAMulticlassTrainer;
 
 namespace Falcata {
 
+namespace Compressor {
+struct GBDTAccess;
+}  // namespace Compressor
+
 using json11_internal_lightgbm::Json;
 
 /*!
@@ -54,6 +58,8 @@ class GBDT : public GBDTBase {
   * \brief Destructor
   */
   ~GBDT();
+
+  friend struct Compressor::GBDTAccess;
 
 
   /*!

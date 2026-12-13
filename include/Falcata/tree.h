@@ -33,6 +33,12 @@ namespace ModelImport {
 struct TreeBuilder;
 }  // namespace ModelImport
 
+namespace Compressor {
+// Lossless forest compressors read and construct Tree instances directly
+// without text serialization overhead.
+struct TreeAccess;
+}  // namespace Compressor
+
 // The CUDA predictor packs the tree arrays into its device layout; a friend
 // for the same reason as FALB::TreeIO: read-only access to the raw arrays
 // without widening the public interface.
@@ -588,6 +594,7 @@ class Tree {
 
   friend struct FALB::TreeIO;
   friend struct ModelImport::TreeBuilder;
+  friend struct Compressor::TreeAccess;
   friend struct TreeDevicePacker;
   friend struct TreeFlatPacker;
 

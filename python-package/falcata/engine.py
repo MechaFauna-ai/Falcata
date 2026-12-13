@@ -9,7 +9,7 @@ import time
 from collections import OrderedDict, defaultdict
 from operator import attrgetter
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable, Dict, Iterable, List, Optional, Tuple, Union
+from typing import TYPE_CHECKING, Any, Callable, Dict, Iterable, List, Optional, Tuple, Union, overload
 
 import numpy as np
 
@@ -34,6 +34,7 @@ from .basic import (
 
 if TYPE_CHECKING:
     from .compat import _FalcataBaseCrossValidator
+    from .compressor import CompressedModel
 
 __all__ = [
     "cv",
@@ -115,6 +116,7 @@ def _choose_num_iterations(*, num_boost_round_kwarg: int, params: Dict[str, Any]
     return params
 
 
+@overload
 def train(
     params: Dict[str, Any],
     train_set: Dataset,
@@ -127,7 +129,47 @@ def train(
     callbacks: Optional[List[Callable]] = None,
     eval_freq: int = 1,
     row_mult: Optional[np.ndarray] = None,
-) -> Booster:
+    *,
+    compression: None = None,
+    compression_kwargs: Optional[Dict[str, Any]] = None,
+) -> Booster: ...
+
+
+@overload
+def train(
+    params: Dict[str, Any],
+    train_set: Dataset,
+    num_boost_round: int = 100,
+    valid_sets: Optional[List[Dataset]] = None,
+    valid_names: Optional[List[str]] = None,
+    feval: Optional[Union[_FALCATA_CustomMetricFunction, List[_FALCATA_CustomMetricFunction]]] = None,
+    init_model: Optional[Union[str, Path, Booster]] = None,
+    keep_training_booster: bool = False,
+    callbacks: Optional[List[Callable]] = None,
+    eval_freq: int = 1,
+    row_mult: Optional[np.ndarray] = None,
+    *,
+    compression: str,
+    compression_kwargs: Optional[Dict[str, Any]] = None,
+) -> "CompressedModel": ...
+
+
+def train(
+    params: Dict[str, Any],
+    train_set: Dataset,
+    num_boost_round: int = 100,
+    valid_sets: Optional[List[Dataset]] = None,
+    valid_names: Optional[List[str]] = None,
+    feval: Optional[Union[_FALCATA_CustomMetricFunction, List[_FALCATA_CustomMetricFunction]]] = None,
+    init_model: Optional[Union[str, Path, Booster]] = None,
+    keep_training_booster: bool = False,
+    callbacks: Optional[List[Callable]] = None,
+    eval_freq: int = 1,
+    row_mult: Optional[np.ndarray] = None,
+    *,
+    compression: Optional[str] = None,
+    compression_kwargs: Optional[Dict[str, Any]] = None,
+) -> Union[Booster, "CompressedModel"]:
     """Perform the training with given parameters.
 
     Parameters
@@ -408,6 +450,10 @@ def train(
         booster.best_score[dataset_name][metric_name] = metric_value
     if not keep_training_booster:
         booster._clone_in_place(start_iteration=0, num_iteration=booster.best_iteration).free_dataset()
+    if compression is not None:
+        from .compressor import compress as _compress  # noqa: PLC0415
+
+        return _compress(booster, method=compression, **(compression_kwargs or {}))
     return booster
 
 

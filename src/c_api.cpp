@@ -47,6 +47,7 @@
 #include "boosting/gbdt.h"
 #include "c_api_booster_internal.hpp"
 #include "c_api_internal.hpp"
+#include "compressor/add.hpp"
 #include "io/cv_folds.hpp"
 #ifdef USE_CUDA
 #include "treelearner/cuda/cuda_ensemble_trainer.hpp"
@@ -3145,5 +3146,127 @@ int FLC_FitCaruanaGreedy(
   Falcata::FitCaruanaGreedy(
       X, y, sample_weight, n_rows, n_models, metric_kind, max_steps, init_top_k,
       num_threads, out_weights, out_best_loss);
+  API_END();
+}
+
+int FLC_CompressAdd(BoosterHandle handle,
+                    int mode,
+                    int var_order,
+                    double decision_threshold,
+                    double leaf_precision,
+                    int64_t max_nodes,
+                    int eliminate_infeasible,
+                    AddModelHandle* out_add,
+                    int64_t* out_stats_i64,
+                    double* out_compress_time_s) {
+  API_BEGIN();
+  CHECK_NOTNULL(handle);
+  CHECK_NOTNULL(out_add);
+  const Falcata::Booster* ref = reinterpret_cast<const Falcata::Booster*>(handle);
+  const Falcata::GBDT* gbdt = dynamic_cast<const Falcata::GBDT*>(ref->GetBoosting());
+  CHECK_NOTNULL(gbdt);
+  Falcata::Compressor::AddConfig cfg;
+  cfg.mode = (mode == 1)
+                 ? Falcata::Compressor::AddMode::kSign
+                 : Falcata::Compressor::AddMode::kExact;
+  if (var_order == 1) {
+    cfg.var_order = Falcata::Compressor::AddVarOrder::kTopDown;
+  } else if (var_order == 2) {
+    cfg.var_order = Falcata::Compressor::AddVarOrder::kIndex;
+  } else {
+    cfg.var_order = Falcata::Compressor::AddVarOrder::kFrequency;
+  }
+  cfg.decision_threshold = decision_threshold;
+  cfg.leaf_precision = leaf_precision;
+  cfg.max_nodes = max_nodes;
+  cfg.eliminate_infeasible = (eliminate_infeasible != 0);
+
+  Falcata::Compressor::AddStats st;
+  auto model = Falcata::Compressor::CompressAdd(*gbdt, cfg, &st);
+  *out_add = model.release();
+  if (out_stats_i64 != nullptr) {
+    out_stats_i64[0] = st.original_num_trees;
+    out_stats_i64[1] = st.original_num_nodes;
+    out_stats_i64[2] = st.original_num_leaves;
+    out_stats_i64[3] = st.original_max_depth;
+    out_stats_i64[4] = st.num_dags;
+    out_stats_i64[5] = st.dag_internal_nodes;
+    out_stats_i64[6] = st.dag_terminal_nodes;
+    out_stats_i64[7] = st.dag_max_depth;
+    out_stats_i64[8] = st.active_features;
+    out_stats_i64[9] = st.total_unique_predicates;
+    out_stats_i64[10] = st.isomorphic_shares;
+    out_stats_i64[11] = st.redundant_eliminated;
+    out_stats_i64[12] = st.infeasible_eliminated;
+    out_stats_i64[13] = st.early_sign_collapses;
+    out_stats_i64[14] = st.memory_bytes;
+  }
+  if (out_compress_time_s != nullptr) {
+    *out_compress_time_s = st.compress_time_s;
+  }
+  API_END();
+}
+
+int FLC_AddFree(AddModelHandle handle) {
+  API_BEGIN();
+  delete reinterpret_cast<Falcata::Compressor::AddModel*>(handle);
+  API_END();
+}
+
+int FLC_AddPredictFloat32(AddModelHandle handle,
+                          const float* data,
+                          int64_t num_rows,
+                          int num_cols,
+                          int raw_score,
+                          int num_threads,
+                          double* out) {
+  API_BEGIN();
+  CHECK_NOTNULL(handle);
+  reinterpret_cast<const Falcata::Compressor::AddModel*>(handle)->PredictFloat32(
+      data, num_rows, num_cols, raw_score != 0, num_threads, out);
+  API_END();
+}
+
+int FLC_AddPredictFloat64(AddModelHandle handle,
+                          const double* data,
+                          int64_t num_rows,
+                          int num_cols,
+                          int raw_score,
+                          int num_threads,
+                          double* out) {
+  API_BEGIN();
+  CHECK_NOTNULL(handle);
+  reinterpret_cast<const Falcata::Compressor::AddModel*>(handle)->PredictFloat64(
+      data, num_rows, num_cols, raw_score != 0, num_threads, out);
+  API_END();
+}
+
+int FLC_AddSerializeOwned(AddModelHandle handle,
+                          int64_t* out_len,
+                          char** out_buf) {
+  API_BEGIN();
+  CHECK_NOTNULL(handle);
+  CHECK_NOTNULL(out_len);
+  CHECK_NOTNULL(out_buf);
+  std::string bytes =
+      reinterpret_cast<const Falcata::Compressor::AddModel*>(handle)->Serialize();
+  std::unique_ptr<char[]> owned(new char[bytes.size()]);
+  if (!bytes.empty()) {
+    std::memcpy(owned.get(), bytes.data(), bytes.size());
+  }
+  *out_len = static_cast<int64_t>(bytes.size());
+  *out_buf = owned.release();
+  API_END();
+}
+
+int FLC_AddDeserialize(const char* data,
+                       int64_t len,
+                       AddModelHandle* out_add) {
+  API_BEGIN();
+  CHECK_NOTNULL(data);
+  CHECK_NOTNULL(out_add);
+  std::string bytes(data, static_cast<size_t>(len));
+  auto model = Falcata::Compressor::AddModel::Deserialize(bytes);
+  *out_add = model.release();
   API_END();
 }
