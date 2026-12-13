@@ -85,6 +85,11 @@ TEST(CVFolds, StratifiedKFoldBalanceAndNaNRejection) {
     check_balanced(kv.second);
   }
 
+  // Continuous (non-integer) labels must fail cleanly for stratified CV.
+  std::vector<double> cont_labels = {0.1, 0.2, 0.3, 0.4, 0.5, 0.6};
+  std::vector<int32_t> cont_fids(6);
+  EXPECT_EQ(FLC_BuildFoldIds(6, 3, C_API_CV_FOLD_STRATIFIED, 1, 7, cont_labels.data(), nullptr, cont_fids.data()), -1);
+
   // NaN label must fail cleanly.
   labels[10] = std::numeric_limits<double>::quiet_NaN();
   EXPECT_EQ(FLC_BuildFoldIds(kN, kFolds, C_API_CV_FOLD_STRATIFIED, 0, 0, labels.data(), nullptr, fids.data()), -1);

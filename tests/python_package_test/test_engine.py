@@ -6980,3 +6980,90 @@ def test_native_cv_folds_without_sklearn(monkeypatch):
     assert fids.dtype == np.uint8
     assert fids.shape == (60,)
     assert np.all(np.bincount(fids, minlength=4) == 15)
+
+    # Continuous regression targets must be rejected when stratified=True.
+    y_cont = rng.normal(size=180).astype(np.float32)
+    with pytest.raises(lgb.basic.FalcataError, match="discrete integer class labels"):
+        lgb.cv(
+            {"objective": "regression", "verbose": -1},
+            lgb.Dataset(X, label=y_cont),
+            num_boost_round=3,
+            nfold=3,
+            stratified=True,
+        )
+
+
+def test_native_cv_folds_exact_parity_with_numpy_and_sklearn():
+    """Verify FLC_BuildFoldIds matches NumPy RandomState KFold, sklearn StratifiedKFold, and sklearn GroupKFold."""
+    import ctypes  # noqa: PLC0415
+
+    sklearn_ms = pytest.importorskip("sklearn.model_selection")
+    from falcata.basic import _LIB, _safe_call  # noqa: PLC0415
+
+    rng = np.random.default_rng(1234)
+    # 1. KFold shuffled bit-exact match with np.random.RandomState(seed).permutation
+    for n, k, seed in ((103, 5, 0), (257, 7, 42), (500, 3, 999)):
+        out = np.empty(n, dtype=np.int32)
+        _safe_call(
+            _LIB.FLC_BuildFoldIds(
+                ctypes.c_int64(n),
+                ctypes.c_int32(k),
+                ctypes.c_int(0),
+                ctypes.c_int(1),
+                ctypes.c_uint64(seed),
+                ctypes.c_void_p(0),
+                ctypes.c_void_p(0),
+                out.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+            )
+        )
+        expected = np.empty(n, dtype=np.int32)
+        for f, te in enumerate(np.array_split(np.random.RandomState(seed).permutation(n), k)):
+            expected[te] = f
+        np.testing.assert_array_equal(out, expected)
+
+    # 2. StratifiedKFold bit-exact match with sklearn (including non-sorted first-appearance class order)
+    for y_int in (
+        np.array([1, 0, 1, 2, 0, 1, 2, 0, 1, 1, 2, 0, 0, 1, 2, 1, 0] * 5, dtype=np.int64),
+        rng.choice([2, 0, 1], size=211, p=[0.15, 0.55, 0.30]),
+    ):
+        y_f64 = np.ascontiguousarray(y_int, dtype=np.float64)
+        for shuffle in (False, True):
+            for seed in (0, 42):
+                out = np.empty(len(y_f64), dtype=np.int32)
+                _safe_call(
+                    _LIB.FLC_BuildFoldIds(
+                        ctypes.c_int64(len(y_f64)),
+                        ctypes.c_int32(5),
+                        ctypes.c_int(1),
+                        ctypes.c_int(1 if shuffle else 0),
+                        ctypes.c_uint64(seed),
+                        y_f64.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                        ctypes.c_void_p(0),
+                        out.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                    )
+                )
+                skf = sklearn_ms.StratifiedKFold(n_splits=5, shuffle=shuffle, random_state=seed if shuffle else None)
+                expected = np.empty(len(y_f64), dtype=np.int32)
+                for f, (_, te) in enumerate(skf.split(np.empty(len(y_f64)), y_int)):
+                    expected[te] = f
+                np.testing.assert_array_equal(out, expected)
+
+    # 3. GroupKFold unshuffled bit-exact match with sklearn.model_selection.GroupKFold
+    groups = rng.integers(0, 37, size=400, dtype=np.int64)
+    out = np.empty(len(groups), dtype=np.int32)
+    _safe_call(
+        _LIB.FLC_BuildFoldIds(
+            ctypes.c_int64(len(groups)),
+            ctypes.c_int32(5),
+            ctypes.c_int(2),
+            ctypes.c_int(0),
+            ctypes.c_uint64(0),
+            ctypes.c_void_p(0),
+            groups.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
+            out.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+        )
+    )
+    expected = np.empty(len(groups), dtype=np.int32)
+    for f, (_, te) in enumerate(sklearn_ms.GroupKFold(n_splits=5).split(np.empty(len(groups)), groups=groups)):
+        expected[te] = f
+    np.testing.assert_array_equal(out, expected)

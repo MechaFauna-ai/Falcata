@@ -13,6 +13,7 @@
 #include <cmath>
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <numeric>
 #include <queue>
 #include <random>
@@ -117,24 +118,29 @@ inline void BuildFoldIds(int64_t num_data,
     if (labels == nullptr) {
       Log::Fatal("FLC_BuildFoldIds: labels must be non-null for C_API_CV_FOLD_STRATIFIED");
     }
-    // Collect row indices per distinct finite class value (normalizing -0.0 to +0.0).
+    // Collect row indices per distinct integer class label in first-appearance order
+    // (matching sklearn.model_selection.StratifiedKFold >= 0.24).
     std::unordered_map<double, size_t> class_to_idx;
-    std::vector<double> class_keys;
     std::vector<std::vector<int64_t>> class_rows;
     class_to_idx.reserve(64);
     for (int64_t i = 0; i < num_data; ++i) {
       double v = labels[i];
-      if (std::isnan(v)) {
-        Log::Fatal("FLC_BuildFoldIds: label contains NaN at row %" PRId64, i);
+      if (!std::isfinite(v)) {
+        Log::Fatal("FLC_BuildFoldIds: label must be finite for stratified CV (got non-finite at row %" PRId64 ")", i);
+      }
+      if (std::trunc(v) != v) {
+        Log::Fatal(
+            "FLC_BuildFoldIds: StratifiedKFold requires discrete integer class labels; got non-integer value %.17g "
+            "at row %" PRId64 " (pass stratified=False for continuous regression targets)",
+            v, i);
       }
       if (v == 0.0) {
         v = 0.0;
       }
       auto it = class_to_idx.find(v);
       if (it == class_to_idx.end()) {
-        const size_t cid = class_keys.size();
+        const size_t cid = class_rows.size();
         class_to_idx.emplace(v, cid);
-        class_keys.push_back(v);
         class_rows.emplace_back();
         class_rows.back().push_back(i);
       } else {
@@ -142,21 +148,23 @@ inline void BuildFoldIds(int64_t num_data,
       }
     }
 
-    // Deterministic sorted class-key order.
-    std::vector<size_t> class_order(class_keys.size());
-    std::iota(class_order.begin(), class_order.end(), size_t{0});
-    std::sort(class_order.begin(), class_order.end(),
-              [&](size_t a, size_t b) { return class_keys[a] < class_keys[b]; });
+    int64_t min_class_count = num_data;
+    for (const auto& rows : class_rows) {
+      min_class_count = std::min<int64_t>(min_class_count, static_cast<int64_t>(rows.size()));
+    }
+    if (min_class_count < static_cast<int64_t>(nfold)) {
+      Log::Warning("The least populated class in y has only %" PRId64 " members, which is less than nfold=%d.",
+                   min_class_count, nfold);
+    }
 
-    // Maintain balanced fold sizes: each class gives floor(n_c / K) to every fold
+    // Maintain balanced fold sizes: each class (in first-appearance order) gives floor(n_c / K) to every fold
     // plus +1 to the (n_c % K) folds with currently smallest total count (tie-break smallest fold index).
+    // When shuffle != 0, shuffle the per-class fold labels (matching sklearn StratifiedKFold bit-for-bit).
     std::vector<int64_t> fold_sizes(static_cast<size_t>(nfold), 0);
     std::vector<int32_t> fold_order(static_cast<size_t>(nfold));
-    for (size_t cid : class_order) {
-      auto& rows = class_rows[cid];
-      if (shuffle != 0) {
-        detail::ShuffleInPlace(&rows, &rng);
-      }
+    std::vector<int64_t> per_fold(static_cast<size_t>(nfold));
+    std::vector<int32_t> fold_lbl;
+    for (const auto& rows : class_rows) {
       const int64_t nc = static_cast<int64_t>(rows.size());
       const int64_t base = nc / nfold;
       const int64_t rem = nc % nfold;
@@ -166,19 +174,32 @@ inline void BuildFoldIds(int64_t num_data,
         std::stable_sort(fold_order.begin(), fold_order.end(),
                          [&](int32_t a, int32_t b) { return fold_sizes[a] < fold_sizes[b]; });
       }
-      std::vector<int64_t> per_fold(static_cast<size_t>(nfold), base);
+      std::fill(per_fold.begin(), per_fold.end(), base);
       for (int64_t r = 0; r < rem; ++r) {
         per_fold[static_cast<size_t>(fold_order[static_cast<size_t>(r)])] += 1;
       }
 
-      int64_t pos = 0;
-      for (int32_t f = 0; f < nfold; ++f) {
-        const int64_t take = per_fold[static_cast<size_t>(f)];
-        for (int64_t j = 0; j < take; ++j) {
-          out_fold_ids[rows[static_cast<size_t>(pos + j)]] = f;
+      if (shuffle != 0) {
+        fold_lbl.clear();
+        fold_lbl.reserve(static_cast<size_t>(nc));
+        for (int32_t f = 0; f < nfold; ++f) {
+          fold_lbl.insert(fold_lbl.end(), static_cast<size_t>(per_fold[static_cast<size_t>(f)]), f);
+          fold_sizes[static_cast<size_t>(f)] += per_fold[static_cast<size_t>(f)];
         }
-        pos += take;
-        fold_sizes[static_cast<size_t>(f)] += take;
+        detail::ShuffleInPlace(&fold_lbl, &rng);
+        for (int64_t j = 0; j < nc; ++j) {
+          out_fold_ids[rows[static_cast<size_t>(j)]] = fold_lbl[static_cast<size_t>(j)];
+        }
+      } else {
+        int64_t pos = 0;
+        for (int32_t f = 0; f < nfold; ++f) {
+          const int64_t take = per_fold[static_cast<size_t>(f)];
+          for (int64_t j = 0; j < take; ++j) {
+            out_fold_ids[rows[static_cast<size_t>(pos + j)]] = f;
+          }
+          pos += take;
+          fold_sizes[static_cast<size_t>(f)] += take;
+        }
       }
     }
     return;
@@ -198,6 +219,9 @@ inline void BuildFoldIds(int64_t num_data,
       const int64_t g = groups[i];
       auto it = gid_to_compact.find(g);
       if (it == gid_to_compact.end()) {
+        if (unique_gids.size() >= static_cast<size_t>(std::numeric_limits<int32_t>::max())) {
+          Log::Fatal("FLC_BuildFoldIds: number of unique groups exceeds int32 maximum");
+        }
         const int32_t cid = static_cast<int32_t>(unique_gids.size());
         gid_to_compact.emplace(g, cid);
         unique_gids.push_back(g);

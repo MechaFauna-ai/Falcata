@@ -1292,7 +1292,7 @@ FALCATA_C_EXPORT int FLC_EnsembleMergeBoosters(
  * \param mode Fold strategy: ``C_API_CV_FOLD_KFOLD``, ``C_API_CV_FOLD_STRATIFIED``, or ``C_API_CV_FOLD_GROUP``
  * \param shuffle Non-zero to shuffle deterministically with ``seed``
  * \param seed 64-bit random seed used when ``shuffle != 0``
- * \param labels Optional array of ``num_data`` finite class labels (required for ``C_API_CV_FOLD_STRATIFIED``)
+ * \param labels Optional array of ``num_data`` finite discrete integer class labels (required for ``C_API_CV_FOLD_STRATIFIED``)
  * \param groups Optional array of ``num_data`` int64 group IDs (required for ``C_API_CV_FOLD_GROUP``)
  * \param[out] out_fold_ids Pre-allocated array of ``num_data`` int32 fold indices in ``[0, nfold - 1]``
  * \return 0 when succeed, -1 when failure happens
@@ -1310,7 +1310,7 @@ FALCATA_C_EXPORT int FLC_BuildFoldIds(int64_t num_data,
  * \brief Build cross-validation fold IDs directly from a constructed Dataset handle.
  *
  * Reads labels (for ``C_API_CV_FOLD_STRATIFIED``) or query group boundaries (for ``C_API_CV_FOLD_GROUP``)
- * directly from the Dataset metadata without host-side copies or external dependencies.
+ * directly from the Dataset metadata natively in C++ without external dependencies.
  *
  * \param handle Handle of Dataset
  * \param nfold Number of folds in ``[2, num_data]``
