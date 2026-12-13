@@ -336,6 +336,25 @@ def test_rank_mean_tie_handling_and_intercept_only_prob_ensemble():
     sel_top1 = flc.select_ensemble_weights(X_w, y_w, task="regression", method="top_k", top_k=1, sample_weight=sw)
     np.testing.assert_allclose(sel_top1.weights, [1.0, 0.0], atol=1e-12)
 
+    # All-zero raw-space weights must compile an intercept-only constant Booster so to_booster() works cleanly.
+    X_reg, y_reg = _make_synthetic(n=120, f=6, task="regression", seed=91)
+    ens_zero = flc.DiverseEnsemble(
+        task="regression",
+        specs=[flc.ModelSpec(name="gbdt_small", params={"boosting": "gbdt", "num_leaves": 7})],
+        nfold=2,
+        num_boost_round=5,
+        include_oblique=False,
+        device_type="cpu",
+    ).fit(X_reg, y_reg)
+    # Negate OOF column so non-negative ridge sets weight=0 and fits only the intercept (mean of y_reg).
+    ens_zero.oof_raw_ = -ens_zero.oof_raw_
+    sel_z = ens_zero.select(method="nn_ridge", alphas=[0.0])
+    assert sel_z.n_selected == 0
+    bst_z = ens_zero.to_booster()
+    assert bst_z.num_trees() == 1
+    np.testing.assert_allclose(bst_z.predict(X_reg[:16]), np.full(16, sel_z.intercept), rtol=1e-10, atol=1e-10)
+    np.testing.assert_allclose(ens_zero.predict(X_reg[:16]), bst_z.predict(X_reg[:16]), rtol=1e-12, atol=1e-12)
+
 
 def test_ensemble_member_fold_ids_without_fold_ids_raises():
     """Passing member_fold_ids without fold_ids or mismatched fold_ids vs nfold must raise ValueError."""

@@ -1381,6 +1381,36 @@ class DiverseEnsemble:
                     intercept=ob_intercept,
                 )
                 selected_trees += self.oblique_booster_.num_trees()
+            if not raw_bsts and not ob_bsts:
+                # All weights are zero: compile an intercept-only 1-tree constant Booster so to_booster() succeeds.
+                raw_template = next(
+                    (
+                        self.family_boosters_[idx][0]
+                        for idx, sp in enumerate(self.specs_)
+                        if not sp.oblique and self.family_boosters_[idx]
+                    ),
+                    None,
+                )
+                if raw_template is not None:
+                    self.raw_booster_ = merge_boosters(
+                        [raw_template],
+                        weights=[0.0],
+                        use_best_iteration=False,
+                        strided_members=False,
+                        intercept=folded_intercept,
+                    )
+                    selected_trees += self.raw_booster_.num_trees()
+                else:
+                    ob_template = next((bsts[0] for bsts in self.family_boosters_ if bsts), None)
+                    if ob_template is not None:
+                        self.oblique_booster_ = merge_boosters(
+                            [ob_template],
+                            weights=[0.0],
+                            use_best_iteration=False,
+                            strided_members=False,
+                            intercept=folded_intercept,
+                        )
+                        selected_trees += self.oblique_booster_.num_trees()
         else:
             # Probability/rank space: merge each surviving family's K folds into 1 family Booster.
             for idx, sp in enumerate(self.specs_):
