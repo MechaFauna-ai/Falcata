@@ -222,6 +222,7 @@ def test_a_bag_that_can_take_every_row():
             bagging_freq=1,
             bagging_seed=1,
             min_data_in_leaf=1,
+            quant_mode="none",
             cuda_plan=plan,
         )
         return _trees(_train(params, rounds=8, X=X, y=y))
@@ -238,7 +239,7 @@ rng = np.random.default_rng(7)
 X = rng.standard_normal((3000, 8)).astype(np.float32)
 y = X[:, 0] + X[:, 1] * X[:, 2]
 params = dict(objective="regression", device_type="cuda", num_leaves=15, feature_fraction=0.6, verbosity=-1,
-              deterministic=True, trees_per_gradient=4)
+              deterministic=True, quant_mode="none", trees_per_gradient=4)
 booster = flc.Booster(params=params, train_set=flc.Dataset(X, label=y))
 failures = 0
 while booster.current_iteration() < 9:
@@ -303,6 +304,8 @@ def test_trees_grown_together_are_the_trees_grown_one_at_a_time(extra, quant_mod
     if extra.get("objective") == "multiclass":
         y = np.digitize(y, [-0.5, 0.5]).astype(np.float32)
     params = _params("cuda", trees_per_gradient=4, quant_mode=quant_mode, **extra)
+    # fixed-point error feedback carries a residual from tree to tree, which keeps growth one at a time
+    plan_of_all = "auto,quant_ef:0" if quant_mode == "fixedpoint" else "auto"
     X_valid, y_valid = _data(seed=8)
     if extra.get("objective") == "multiclass":
         y_valid = np.digitize(y_valid, [-0.5, 0.5]).astype(np.float32)
@@ -319,9 +322,30 @@ def test_trees_grown_together_are_the_trees_grown_one_at_a_time(extra, quant_mod
         )
         return _trees(booster), scores
 
-    together = train("auto")
-    one_at_a_time = train("auto,forest_batched:0")
+    together = train(plan_of_all)
+    one_at_a_time = train(plan_of_all + ",forest_batched:0")
     assert together == one_at_a_time
+
+
+@pytest.mark.skipif("cuda" not in DEVICES, reason="requires CUDA-enabled Falcata build (set TASK=cuda)")
+def test_a_batch_grows_on_several_slots():
+    """The comparisons with cuda_plan=forest_batched:0 mean nothing unless the default plan groups the trees."""
+    code = """
+import numpy as np, falcata as flc
+rng = np.random.default_rng(7)
+X = rng.standard_normal((3000, 8)).astype(np.float32)
+params = dict(objective="regression", device_type="cuda", feature_fraction=0.6, verbosity=-1, quant_mode="none",
+              trees_per_gradient=4)
+flc.train(params, flc.Dataset(X, label=X[:, 0]), 9)
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", code],
+        env=dict(os.environ, FALCATA_DEBUG="diag"),
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "[forest-diag] slot 1 init" in result.stderr
 
 
 @pytest.mark.skipif("cuda" not in DEVICES, reason="requires CUDA-enabled Falcata build (set TASK=cuda)")
@@ -329,7 +353,9 @@ def test_rollback_and_reset_inside_a_group():
     X, y = _data()
 
     def train(plan):
-        params = _params("cuda", trees_per_gradient=8, bagging_fraction=0.7, bagging_freq=1, cuda_plan=plan)
+        params = _params(
+            "cuda", trees_per_gradient=8, bagging_fraction=0.7, bagging_freq=1, quant_mode="none", cuda_plan=plan
+        )
         booster = flc.Booster(params=params, train_set=flc.Dataset(X, label=y))
         for _ in range(4):
             booster.update()
@@ -361,7 +387,9 @@ def test_parameter_reset_and_new_training_data_inside_a_group(reset):
     X_other, y_other = _data(seed=9)
 
     def train(plan):
-        params = _params("cuda", trees_per_gradient=8, bagging_fraction=0.7, bagging_freq=1, cuda_plan=plan)
+        params = _params(
+            "cuda", trees_per_gradient=8, bagging_fraction=0.7, bagging_freq=1, quant_mode="none", cuda_plan=plan
+        )
         train_set = flc.Dataset(X, label=y, params=dict(params))
         booster = flc.Booster(params=params, train_set=train_set)
         for _ in range(4):

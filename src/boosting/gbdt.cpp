@@ -2001,7 +2001,13 @@ void GBDT::ResetConfig(const Config* config) {
   config_.reset(new_config.release());
 #ifdef USE_CUDA
   if (batch_trainer_ != nullptr) {
-    batch_trainer_->ResetConfig(config_.get());
+    try {
+      batch_trainer_->ResetConfig(config_.get());
+    } catch (...) {
+      // a slot left on the old config would outlive it
+      ReleaseGrowthSlots();
+      throw;
+    }
   }
   if (multiclass_trainer_ != nullptr && !MulticlassConcurrentUsable()) {
     multiclass_trainer_.reset();
