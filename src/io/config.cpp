@@ -25,7 +25,7 @@
 namespace Falcata {
 
 #ifdef USE_CUDA
-// Defined in src/cuda/cuda_algorithms.cu, i.e. compiled by nvcc. Declared here
+// Defined in src/cuda/cuda_device_probe.cu, i.e. compiled by nvcc. Declared here
 // rather than pulled in from a header because cuda_algorithms.hpp is device
 // code and will not compile in a host TU.
 size_t CUDASideSizeOfConfig();

@@ -20,6 +20,10 @@
 #include <unordered_map>
 #include <vector>
 
+#ifdef USE_CUDA
+#include <Falcata/cuda/cuda_driver_shim.hpp>
+#endif  // USE_CUDA
+
 namespace Falcata {
 
 namespace {
@@ -235,6 +239,9 @@ void FindTomekLinks(const float* X,
   }
   if (device_type == 2) {
 #ifdef USE_CUDA
+    if (const char* missing_driver = CudaDriverShim::MissingDriverMessage()) {
+      Log::Fatal("%s", missing_driver);
+    }
     FindTomekLinksCUDA(X, y, num_rows, num_features, standardize, remove_mode,
                        out_keep_mult, out_num_links, out_elapsed_ms);
     return;
@@ -248,7 +255,8 @@ void FindTomekLinks(const float* X,
   // device_type == 0 (auto): use CUDA when compiled with CUDA and at least one GPU is present.
 #ifdef USE_CUDA
   int device_count = 0;
-  if (cudaGetDeviceCount(&device_count) == cudaSuccess && device_count > 0) {
+  if (CudaDriverShim::MissingDriverMessage() == nullptr &&
+      cudaGetDeviceCount(&device_count) == cudaSuccess && device_count > 0) {
     FindTomekLinksCUDA(X, y, num_rows, num_features, standardize, remove_mode,
                        out_keep_mult, out_num_links, out_elapsed_ms);
     return;

@@ -7,16 +7,10 @@
 
 #ifdef USE_CUDA
 
-#include <Falcata/config.h>
-
 #include <algorithm>
-#include <atomic>
 #include <cstdint>
-#include <string>
 
 #include <Falcata/cuda/cuda_algorithms.hpp>
-
-#include "device_check_once.hpp"
 
 namespace Falcata {
 
@@ -469,196 +463,6 @@ void BitonicArgSortGlobal<data_size_t, int, true>(const data_size_t* values, int
   BitonicArgSortGlobalHelper<data_size_t, int, true>(values, indices, len);
 }
 
-}  // namespace Falcata
-
-#endif  // USE_CUDA
-
-namespace Falcata {
-
-// Layout tripwire for the nvcc/host-compiler boundary.
-//
-// Config is held BY VALUE by Metric, ObjectiveFunction and friends, and those
-// classes are touched from both .cu and .cpp translation units. If the two
-// compilers ever disagree about sizeof(Config) -- as they did when a member was
-// declared inside the `#ifndef __NVCC__` region, invisible to nvcc -- then every
-// member of every such class silently shifts between TUs. The symptom is a wild
-// pointer read in a CUDA kernel, arbitrarily far from the cause.
-//
-// This function is compiled by nvcc; the host side compares it against its own
-// sizeof at startup. Cheap, and it turns a day of debugging into one message.
-size_t CUDASideSizeOfConfig() {
-  return sizeof(Config);
-}
-
-// Device support for the GPU code compiled into this binary. A cubin (SASS)
-// runs on a device iff the majors match and the cubin's minor is <= the
-// device's; PTX runs on any device of the same or a newer architecture, after
-// the driver JIT-compiles it. (__CUDA_ARCH_LIST__ is nvcc >= 11.5; older
-// toolkits skip these checks and keep the raw CUDA errors.)
-#ifdef __CUDA_ARCH_LIST__
-namespace {
-
-// The one kernel the support check asks the runtime about: it lives in this
-// module, so it has exactly the images (cubins and PTX) every kernel here has.
-__global__ void DeviceSupportProbeKernel() {}
-
-bool CubinRunsOn(const int arch, const cudaDeviceProp& prop) {
-  return arch / 100 == prop.major && (arch / 10) % 10 <= prop.minor;
-}
-
-bool PtxRunsOn(const int arch, const cudaDeviceProp& prop) {
-  return arch > 0 && arch <= prop.major * 100 + prop.minor * 10;
-}
-
-// __CUDA_ARCH_LIST__ lists real and virtual targets alike; CMake passes the
-// split (see CUDA_ARCHS in CMakeLists.txt). Without it, every entry counts as
-// a possible cubin and none as PTX: the explicit check below still probes the
-// runtime, it only cannot tell a JIT apart, and the auto-resolution stays
-// conservative.
-#define FALCATA_CUDA_ARCH(a) a,
-#ifdef FALCATA_CUDA_SASS_ARCHS
-constexpr int kSassArchs[] = {FALCATA_CUDA_SASS_ARCHS 0};
-constexpr int kPtxArchs[] = {FALCATA_CUDA_PTX_ARCHS 0};
-#else
-constexpr int kSassArchs[] = {__CUDA_ARCH_LIST__};
-constexpr int kPtxArchs[] = {0};
-#endif
-#undef FALCATA_CUDA_ARCH
-
-bool HasCubinFor(const cudaDeviceProp& prop) {
-  for (const int a : kSassArchs) {
-    if (a > 0 && CubinRunsOn(a, prop)) {
-      return true;
-    }
-  }
-  return false;
-}
-
-bool HasPtxFor(const cudaDeviceProp& prop) {
-  for (const int a : kPtxArchs) {
-    if (PtxRunsOn(a, prop)) {
-      return true;
-    }
-  }
-  return false;
-}
-
-std::string CompiledArchNames() {
-  static const int kCompiledArchs[] = {__CUDA_ARCH_LIST__};
-  std::string archs;
-  for (size_t i = 0; i < sizeof(kCompiledArchs) / sizeof(kCompiledArchs[0]); ++i) {
-    const int a = kCompiledArchs[i];
-    if (std::find(kCompiledArchs, kCompiledArchs + i, a) != kCompiledArchs + i) {
-      continue;  // "120-real;120-virtual" lists 1200 twice
-    }
-    if (!archs.empty()) {
-      archs += ", ";
-    }
-    archs += "sm_" + std::to_string(a / 10);
-  }
-  return archs;
-}
-
-}  // namespace
-#endif  // __CUDA_ARCH_LIST__
-
-// Whether an unset device_type may resolve to CUDA: a device must exist and,
-// when the compiled arch list is known, be runnable by this binary through a
-// cubin or PTX. Host-side only -- no CUDA context is created while a config is
-// parsed. Never fatal itself -- auto-resolution falls back to the CPU when
-// nothing could run. A device accepted on PTX alone can still fail in
-// CheckCUDADeviceSupportsThisBuild (driver too old for the PTX, JIT disabled),
-// whose message names device_type=cpu as the way out.
-bool CUDADeviceUsableByDefault(const int device_id) {
-  int count = 0;
-  if (cudaGetDeviceCount(&count) != cudaSuccess || count < 1) {
-    return false;
-  }
-  // judge the GPU training will run on: gpu_device_id, or device 0 when it is negative (the tree learner's
-  // resolution in CUDASingleGPUTreeLearner::Init); a device that does not exist cannot run anything
-  const int device = device_id >= 0 ? device_id : 0;
-  if (device >= count) {
-    return false;
-  }
-#ifdef __CUDA_ARCH_LIST__
-  cudaDeviceProp prop{};
-  if (cudaGetDeviceProperties(&prop, device) != cudaSuccess) {
-    return false;
-  }
-  return HasCubinFor(prop) || HasPtxFor(prop);
-#else
-  return true;
-#endif
-}
-
-// Verify the device can run the GPU code compiled into this binary BEFORE any
-// kernel launches: without it, an uncovered architecture surfaces as a cryptic
-// "no kernel image is available" somewhere inside the first launch. The
-// runtime decides, not the arch list: cudaFuncGetAttributes loads this
-// module's image for the current device -- a matching cubin, or the PTX after
-// a JIT compile (driver-cached) -- and returns cudaErrorNoKernelImageForDevice
-// when neither exists. device_id < 0 means the current device.
-void CheckCUDADeviceSupportsThisBuild(const int device_id) {
-#ifdef __CUDA_ARCH_LIST__
-  int current = 0;
-  if (cudaGetDevice(&current) != cudaSuccess) {
-    return;  // let the real launch produce its own error
-  }
-  const int device = device_id < 0 ? current : device_id;
-  // one-shot per device: SetCUDADevice calls this on every CUDA entry path
-  static DeviceCheckOnce checked;
-  if (!checked.Claim(device)) {
-    return;
-  }
-  cudaDeviceProp prop{};
-  if (cudaGetDeviceProperties(&prop, device) != cudaSuccess) {
-    return;
-  }
-  if (device != current && cudaSetDevice(device) != cudaSuccess) {
-    cudaGetLastError();
-    return;
-  }
-  cudaFuncAttributes attr{};
-  const cudaError_t probe = cudaFuncGetAttributes(&attr, DeviceSupportProbeKernel);
-  // not a sticky error: clear it so the next CUDA call does not report it
-  cudaGetLastError();
-  if (device != current) {
-    cudaSetDevice(current);
-  }
-  if (probe == cudaErrorNoKernelImageForDevice) {
-    Log::Fatal(
-        "This falcata binary contains GPU code for [%s] but the selected device "
-        "(%s) is sm_%d%d. Install from source so the build targets your GPU: "
-        "pip install --no-binary falcata falcata (or train on the CPU with "
-        "device_type=cpu)",
-        CompiledArchNames().c_str(), prop.name, prop.major, prop.minor);
-  }
-  if (probe == cudaErrorUnsupportedPtxVersion) {
-    Log::Fatal(
-        "This falcata binary has no GPU code for the selected device (%s, "
-        "sm_%d%d) except PTX, and the installed NVIDIA driver is too old to "
-        "compile that PTX. Update the driver, install from source so the "
-        "build targets your GPU (pip install --no-binary falcata falcata), or "
-        "train on the CPU with device_type=cpu",
-        prop.name, prop.major, prop.minor);
-  }
-  if (probe != cudaSuccess) {
-    return;  // let the real launch produce its own error
-  }
-  if (!HasCubinFor(prop)) {
-    Log::Warning(
-        "This falcata binary contains GPU code for [%s] but no cubin for the "
-        "selected device (%s, sm_%d%d): its kernels run through the driver's "
-        "PTX JIT, which compiles them on first use (slow once, then cached by "
-        "the driver). Build with a CUDA toolkit that supports sm_%d%d to avoid "
-        "it: pip install --no-binary falcata falcata",
-        CompiledArchNames().c_str(), prop.name, prop.major, prop.minor, prop.major, prop.minor);
-  }
-#else
-  (void)device_id;
-#endif
-}
-
 // cuda_plan key readback_kernel (see CopyFromCUDADeviceToMappedHost): 16-byte body plus byte tail
 __global__ void CopyToMappedHostKernel(const int4* __restrict__ src16, int4* __restrict__ dst16, const size_t num16,
                                        const uint8_t* __restrict__ src_tail, uint8_t* __restrict__ dst_tail,
@@ -721,3 +525,5 @@ void AllocatePinnedMappedHost(void** host_ptr, size_t size_in_bytes, const char*
 }
 
 }  // namespace Falcata
+
+#endif  // USE_CUDA
