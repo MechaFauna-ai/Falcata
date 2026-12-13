@@ -476,7 +476,7 @@ void CUDASparseObliqueTrainer::Train(
   const int num_features = train_data->num_features();
   const data_size_t total_num_data = train_data->num_data();
   const int max_leaves = std::max(2, config->num_leaves);
-  const int max_depth = config->max_depth > 0 ? config->max_depth : 64;
+  const int max_depth = config->max_depth > 0 ? config->max_depth : max_leaves;
 
   if (num_features <= 0 || num_used_data <= 0) {
     return;

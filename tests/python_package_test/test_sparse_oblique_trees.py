@@ -815,3 +815,40 @@ def test_sparse_oblique_save_binary_rejected(tmp_path):
     ).construct()
     with pytest.raises(flc.basic.FalcataError, match="SaveBinaryFile"):
         ds.save_binary(str(tmp_path / "oblique.bin"))
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=_skip_if_no_cuda)])
+def test_sparse_oblique_unlimited_depth_past_64(device):
+    n = 68
+    X = np.column_stack([np.arange(n, dtype=np.float64), np.zeros(n, dtype=np.float64)])
+    # With r > 1 + sqrt(2) and boost_from_average=False, greedy leaf-wise splitting peels off
+    # the single largest remaining point at every step, producing a depth (n - 1) = 67 > 64 chain.
+    y = (2.6 ** np.arange(n, dtype=np.float64)).astype(np.float32)
+    params = {
+        "objective": "regression",
+        "device_type": device,
+        "boost_from_average": False,
+        "split_axis": "sparse_oblique",
+        "sparse_oblique_normalization": "none",
+        "sparse_oblique_weights": "binary",
+        "sparse_oblique_num_projections_exponent": 2.0,
+        "sparse_oblique_seed": 7,
+        "num_leaves": n,
+        "max_depth": -1,
+        "min_data_in_leaf": 1,
+        "min_data_in_bin": 1,
+        "min_gain_to_split": 0.0,
+        "lambda_l2": 0.0,
+        "learning_rate": 1.0,
+        "verbose": -1,
+        "num_threads": 2,
+    }
+    bst = flc.train(params, flc.Dataset(X, label=y), num_boost_round=1)
+    root = bst.dump_model()["tree_info"][0]["tree_structure"]
+
+    def _depth(node):
+        if "leaf_index" in node:
+            return 0
+        return 1 + max(_depth(node["left_child"]), _depth(node["right_child"]))
+
+    assert _depth(root) > 64

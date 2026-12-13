@@ -2296,7 +2296,7 @@ void SerialTreeLearner::TrainSparseOblique(Tree* tree) {
   }
   const uint64_t tree_counter = sparse_oblique_tree_counter_++;
   const int max_leaves = std::max(2, config_->num_leaves);
-  const int max_depth = config_->max_depth > 0 ? config_->max_depth : 64;
+  const int max_depth = config_->max_depth > 0 ? config_->max_depth : max_leaves;
   const int eval_threads = std::max(1, share_state_->num_threads);
 
   const LeafSplits* root_splits = RootLeafSplits();
