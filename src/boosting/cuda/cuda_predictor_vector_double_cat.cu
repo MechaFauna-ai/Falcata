@@ -12,7 +12,7 @@ namespace cuda_predictor_detail {
 
 template void LaunchPredictVectorByCat<double, double, true>(const DeviceForestView<double>&,
                                                              const DeviceRows<double>&, int, int, int, int, size_t,
-                                                             double*, cudaStream_t);
+                                                             const EarlyStopConfig&, double*, cudaStream_t);
 
 }  // namespace cuda_predictor_detail
 

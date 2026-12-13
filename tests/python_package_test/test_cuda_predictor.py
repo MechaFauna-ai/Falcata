@@ -340,10 +340,23 @@ def test_non_contiguous_and_empty_inputs(zoo):
 
 
 @requires_cuda
-def test_early_stop_is_an_error_on_the_device(zoo):
-    booster, X = zoo["regression"]
-    with pytest.raises(lgb.basic.FalcataError, match="pred_early_stop"):
-        booster.predict(X, device="cuda", pred_early_stop=True)
+def test_early_stop_on_device_matches_cpu(zoo):
+    """pred_early_stop on device='cuda' matches CPU gating: no-op on regression, active on binary/multiclass."""
+    booster_reg, X_reg = zoo["regression"]
+    _assert_same(booster_reg, X_reg, pred_early_stop=True)
+    for name in ("binary", "multiclass"):
+        booster, X = zoo[name]
+        _assert_same(
+            booster, X, raw_score=True, pred_early_stop=True, pred_early_stop_freq=3, pred_early_stop_margin=0.5
+        )
+        _assert_same(booster, X, pred_early_stop=True, pred_early_stop_freq=3, pred_early_stop_margin=0.5)
+        for bad_kw in (
+            {"pred_early_stop": True, "pred_early_stop_freq": 0},
+            {"pred_early_stop": True, "pred_early_stop_margin": -1.0},
+        ):
+            for device in ("cpu", "cuda"):
+                with pytest.raises(lgb.basic.FalcataError, match="Check failed"):
+                    booster.predict(X[:10], device=device, **bad_kw)
 
 
 @requires_cuda
@@ -589,14 +602,17 @@ ref = trained.predict(X, device="cpu")
 ok = {}
 # a small request: the CPU wins even against a warm GPU with the model packed
 ok["small"] = bool(np.array_equal(loaded.predict(X), ref)) and loaded._last_auto_predict["device"] == "cpu"
+ok["small_es"] = (
+    bool(np.array_equal(loaded.predict(X, pred_early_stop=True), ref))
+    and loaded._last_auto_predict["device"] == "cpu"
+)
 # over the buffer cap, with a margin that would otherwise always choose the GPU
 basic._AUTO_CUDA_COST["margin"] = 0.0
 basic._AUTO_CUDA_COST["max_buffer_bytes"] = 1000
 ok["cap"] = bool(np.array_equal(loaded.predict(X), ref)) and not loaded._last_auto_predict["fits"]
 basic._AUTO_CUDA_COST["max_buffer_bytes"] = 256 << 20
-# contributions, early stopping and non-numpy inputs never reach the estimate
+# contributions and non-numpy inputs never reach the estimate
 loaded.predict(X[:20], pred_contrib=True)
-loaded.predict(X, pred_early_stop=True)
 loaded.predict(X[:20].tolist())
 # the CPU predictor itself, explicitly and for a CPU-configured model: no GPU probe of an unset device_type
 ok["cpu"] = bool(np.array_equal(loaded.predict(X, device="cpu"), ref)) and bool(np.array_equal(trained.predict(X), ref))
@@ -657,6 +673,7 @@ def test_cpu_routed_auto_predict_does_not_initialize_cuda():
     state = json.loads(lines[-1].removeprefix("PREDICT_STATE "))
     assert state["ok"] == {
         "small": True,
+        "small_es": True,
         "cap": True,
         "cpu": True,
         "gpu_device_id": True,
@@ -780,10 +797,12 @@ def test_auto_routing_follows_the_rules(zoo, monkeypatch):
         assert booster.cuda_predict_stats is None
         assert not booster._last_auto_predict["fits"]
         monkeypatch.setitem(basic._AUTO_CUDA_COST, "max_buffer_bytes", 256 << 20)
-        # early stopping stays on the CPU predictor
+        # early stopping uses the cost rule and runs on the GPU when margin allows
         booster.cuda_predict_stats = None
-        booster.predict(X, pred_early_stop=True)
-        assert booster.cuda_predict_stats is None
+        np.testing.assert_array_equal(
+            booster.predict(X, pred_early_stop=True), booster.predict(X, device="cpu", pred_early_stop=True)
+        )
+        assert booster.cuda_predict_stats is not None
         # other inputs (lists, 1-D, sparse) stay on the CPU predictor
         booster.cuda_predict_stats = None
         booster.predict(X[:5].tolist())
@@ -1259,17 +1278,17 @@ def test_dataframe_cuda_and_auto_routing(monkeypatch):
     reg = lgb.FalcataRegressor(n_estimators=10, device_type="cuda", verbose=-1, random_state=3).fit(df_f32, y)
     np.testing.assert_array_equal(reg.predict(df_f32), reg.predict(df_f32, device="cpu"))
 
-    # 6. Extra predict types (raw_score, pred_leaf, multiclass) on CUDA & pred_contrib/early_stop staying on CPU
-    for kw in ({"raw_score": True}, {"pred_leaf": True}):
+    # 6. Extra predict types (raw_score, pred_leaf, pred_early_stop, multiclass) on CUDA & pred_contrib staying on CPU
+    for kw in ({"raw_score": True}, {"pred_leaf": True}, {"pred_early_stop": True}):
         booster.cuda_predict_stats = None
         np.testing.assert_array_equal(booster.predict(df_f32, **kw), booster.predict(df_f32, device="cpu", **kw))
         assert booster.cuda_predict_stats is not None
-    for kw in ({"pred_contrib": True}, {"pred_early_stop": True}):
-        booster.cuda_predict_stats = None
-        np.testing.assert_array_equal(
-            booster.predict(df_f32.iloc[:32], **kw), booster.predict(df_f32.iloc[:32], device="cpu", **kw)
-        )
-        assert booster.cuda_predict_stats is None
+    booster.cuda_predict_stats = None
+    np.testing.assert_array_equal(
+        booster.predict(df_f32.iloc[:32], pred_contrib=True),
+        booster.predict(df_f32.iloc[:32], device="cpu", pred_contrib=True),
+    )
+    assert booster.cuda_predict_stats is None
 
     y_mc = np.digitize(X[:, 0], [-0.5, 0.5]).astype(np.int32)
     bst_mc = lgb.train(_base("cuda", objective="multiclass", num_class=3), lgb.Dataset(df_f32, y_mc), num_boost_round=8)

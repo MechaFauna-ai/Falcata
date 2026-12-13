@@ -449,6 +449,285 @@ __global__ void PredictVectorSmallBatchKernel(const DeviceForestView<TThr> fores
   }
 }
 
+template <typename TIn, typename TThr, bool HAS_CAT, bool FAST_NAN, bool STAGE, int PER_LANE>
+__global__ void PredictVectorTileEarlyStopKernel(const DeviceForestView<TThr> forest, const DeviceRows<TIn> rows,
+                                                 int tree_begin, int num_tree, int num_output, int stage_cols,
+                                                 const EarlyStopConfig early_stop, double* out) {
+  static_assert(PER_LANE >= 0, "PER_LANE must be non-negative");
+  constexpr int kTileRows = 8;
+  constexpr int kMaxWaveTrees = 64;
+  constexpr int kLeafStride = kMaxWaveTrees + 1;
+  constexpr int kIlp = 2;
+  constexpr size_t kLeavesBytes = AlignUp16(static_cast<size_t>(kTileRows) * kLeafStride * sizeof(int32_t));
+
+  __shared__ int32_t s_active_rows[kTileRows];
+  __shared__ uint8_t s_stop[kTileRows];
+  __shared__ int32_t s_num_active;
+  __shared__ uint32_t s_active_mask;
+  __shared__ uint32_t s_div_mul;
+  __shared__ uint8_t s_div_shift;
+
+  extern __shared__ __align__(16) unsigned char smem[];
+  int32_t* s_leaves = reinterpret_cast<int32_t*>(smem);
+  TIn* xs = reinterpret_cast<TIn*>(smem + kLeavesBytes);
+  const int x_stride = stage_cols | 1;
+  const int64_t row0 = static_cast<int64_t>(blockIdx.x) * kTileRows;
+  const int valid_rows = static_cast<int>(min(static_cast<int64_t>(kTileRows), rows.num_row - row0));
+  const int tid = static_cast<int>(threadIdx.x);
+  const int bdim = static_cast<int>(blockDim.x);
+
+  if constexpr (STAGE) {
+    StageVectorTileRows<TIn>(rows, row0, valid_rows, stage_cols, x_stride, xs);
+  }
+  if (tid < kTileRows) {
+    s_active_rows[tid] = tid;
+    s_stop[tid] = tid < valid_rows ? 0 : 1;
+  }
+  if (tid == 0) {
+    s_num_active = valid_rows;
+    s_active_mask = (1u << valid_rows) - 1u;
+    ComputeFastDiv32(valid_rows, &s_div_mul, &s_div_shift);
+  }
+  __syncthreads();
+
+  const int acc_r = tid >> 5;
+  const int lane = tid & 31;
+  const bool acc_row_valid = acc_r < valid_rows;
+  const int32_t* acc_leaves = acc_row_valid ? (s_leaves + acc_r * kLeafStride) : nullptr;
+  const int64_t leaf_dim = forest.leaf_dim;
+  const double* const leaf_values = forest.leaf_values;
+  double* row_out = acc_row_valid ? (out + (row0 + acc_r) * num_output) : nullptr;
+
+  constexpr int kAccRegs = PER_LANE > 0 ? PER_LANE : 1;
+  double acc[kAccRegs];
+  if constexpr (PER_LANE > 0) {
+    #pragma unroll
+    for (int i = 0; i < PER_LANE; ++i) {
+      acc[i] = 0.0;
+    }
+  } else if (acc_row_valid) {
+    for (int k = lane; k < num_output; k += 32) {
+      row_out[k] = 0.0;
+    }
+  }
+
+  int num_active = s_num_active;
+  uint32_t active_mask = s_active_mask;
+  const int round_period = early_stop.round_period;
+  const double margin_threshold = early_stop.margin_threshold;
+  const int num_col = rows.num_col;
+
+  for (int t0 = 0; t0 < num_tree && num_active > 0; t0 += round_period) {
+    const int period_trees = min(round_period, num_tree - t0);
+    const uint32_t div_mul = s_div_mul;
+    const uint8_t div_shift = s_div_shift;
+
+    for (int sub = 0; sub < period_trees; sub += kMaxWaveTrees) {
+      const int sub_count = min(kMaxWaveTrees, period_trees - sub);
+      const int pairs = num_active * sub_count;
+      const int wave_base = tree_begin + t0 + sub;
+
+      // Phase 1: walk only active rows for this sub-wave
+      for (int p0 = tid; p0 < pairs; p0 += bdim * kIlp) {
+        int rr[kIlp];
+        int cc[kIlp];
+        int node[kIlp];
+        bool active_walk = false;
+        #pragma unroll
+        for (int u = 0; u < kIlp; ++u) {
+          const int p = p0 + u * bdim;
+          if (p < pairs) {
+            int c, a;
+            if (num_active == 1) {
+              c = p;
+              a = 0;
+            } else {
+              c = static_cast<int>(__umulhi(static_cast<uint32_t>(p), div_mul) >> div_shift);
+              a = p - c * num_active;
+            }
+            rr[u] = s_active_rows[a];
+            cc[u] = c;
+            node[u] = __ldg(forest.tree_root + wave_base + c);
+            active_walk |= (node[u] >= 0);
+          } else {
+            rr[u] = -1;
+            cc[u] = 0;
+            node[u] = -1;
+          }
+        }
+        while (active_walk) {
+          active_walk = false;
+          #pragma unroll
+          for (int u = 0; u < kIlp; ++u) {
+            if (node[u] >= 0) {
+              if constexpr (STAGE) {
+                const StagedRow<TIn> row{xs + static_cast<size_t>(rr[u]) * x_stride};
+                node[u] = Step<TIn, TThr, HAS_CAT, FAST_NAN>(forest, row, node[u]);
+              } else {
+                const GlobalRow<TIn> row{rows.data + (row0 + rr[u]) * rows.row_stride, num_col, rows.col_stride};
+                node[u] = Step<TIn, TThr, HAS_CAT, FAST_NAN>(forest, row, node[u]);
+              }
+              active_walk |= (node[u] >= 0);
+            }
+          }
+        }
+        #pragma unroll
+        for (int u = 0; u < kIlp; ++u) {
+          if (rr[u] >= 0) {
+            s_leaves[rr[u] * kLeafStride + cc[u]] = ~node[u];
+          }
+        }
+      }
+      __syncthreads();
+
+      // Phase 2: 1 warp per active row accumulates leaves in exact ascending tree order
+      if (acc_row_valid && ((active_mask >> acc_r) & 1u)) {
+        if constexpr (PER_LANE == 0) {
+          for (int k = lane; k < num_output; k += 32) {
+            row_out[k] = AccumulateLeaves1(leaf_values, leaf_dim, acc_leaves, sub_count, k, row_out[k]);
+          }
+        } else if constexpr (PER_LANE == 1) {
+          if (lane < num_output) {
+            acc[0] = AccumulateLeaves1(leaf_values, leaf_dim, acc_leaves, sub_count, lane, acc[0]);
+          }
+        } else {
+          for (int u = 0; u < sub_count; ++u) {
+            const double* vals = leaf_values + static_cast<int64_t>(acc_leaves[u]) * leaf_dim;
+            #pragma unroll
+            for (int i = 0; i < PER_LANE; ++i) {
+              const int k = lane + i * 32;
+              if (k < num_output) {
+                acc[i] = __dadd_rn(acc[i], __ldg(vals + k));
+              }
+            }
+          }
+        }
+      }
+      if (sub + kMaxWaveTrees < period_trees) {
+        __syncthreads();
+      }
+    }
+
+    // Period boundary: check early stop for each active row and compact active_rows
+    if (t0 + period_trees < num_tree) {
+      if (acc_row_valid && ((active_mask >> acc_r) & 1u)) {
+        if (early_stop.mode == EarlyStopConfig::kBinary) {
+          if (lane == 0) {
+            const double v0 = (PER_LANE == 0) ? row_out[0] : acc[0];
+            if (__dmul_rn(2.0, fabs(v0)) > margin_threshold) {
+              s_stop[acc_r] = 1;
+            }
+          }
+        } else {
+          double top1 = -static_cast<double>(INFINITY);
+          double top2 = -static_cast<double>(INFINITY);
+          double p0 = 0.0;
+          double p1 = 0.0;
+          if constexpr (PER_LANE == 0) {
+            for (int k = lane; k < num_output; k += 32) {
+              UpdateTop2(row_out[k], &top1, &top2);
+            }
+            __syncwarp();
+            if (lane == 0) {
+              p0 = row_out[0];
+              p1 = row_out[1];
+            }
+          } else {
+            #pragma unroll
+            for (int i = 0; i < PER_LANE; ++i) {
+              const int k = lane + i * 32;
+              if (k < num_output) {
+                UpdateTop2(acc[i], &top1, &top2);
+              }
+            }
+            p0 = acc[0];
+            p1 = __shfl_sync(0xffffffffu, acc[0], 1);
+          }
+          double g1, g2;
+          WarpTop2Reduce(top1, top2, &g1, &g2);
+          if (lane == 0 && MulticlassWarpShouldStop(g1, g2, p0, p1, margin_threshold)) {
+            s_stop[acc_r] = 1;
+          }
+        }
+      }
+      __syncthreads();
+      if (tid == 0) {
+        int next_n = 0;
+        uint32_t next_mask = 0u;
+        for (int r = 0; r < valid_rows; ++r) {
+          if (!s_stop[r]) {
+            s_active_rows[next_n++] = r;
+            next_mask |= (1u << r);
+          }
+        }
+        s_num_active = next_n;
+        s_active_mask = next_mask;
+        ComputeFastDiv32(next_n, &s_div_mul, &s_div_shift);
+      }
+      __syncthreads();
+      num_active = s_num_active;
+      active_mask = s_active_mask;
+    }
+  }
+
+  if constexpr (PER_LANE > 0) {
+    if (acc_row_valid) {
+      #pragma unroll
+      for (int i = 0; i < PER_LANE; ++i) {
+        const int k = lane + i * 32;
+        if (k < num_output) {
+          row_out[k] = acc[i];
+        }
+      }
+    }
+  }
+}
+
+template <typename TIn, typename TThr, bool HAS_CAT, bool FAST_NAN, int PER_LANE>
+static void LaunchVectorTileEarlyStop(const DeviceForestView<TThr>& forest, const DeviceRows<TIn>& rows, int tree_begin,
+                                      int num_tree, int num_output, int stage_cols, size_t max_shared,
+                                      const EarlyStopConfig& early_stop, double* out, cudaStream_t stream) {
+  constexpr int kTileRows = 8;
+  constexpr size_t kLeavesBytes = AlignUp16(static_cast<size_t>(kTileRows) * (64 + 1) * sizeof(int32_t));
+  const size_t row_smem = static_cast<size_t>(kTileRows) * (stage_cols | 1) * sizeof(TIn);
+  const size_t stage_budget = std::min<size_t>(max_shared, size_t(32) << 10);
+  const bool stage = stage_cols > 0 && static_cast<int64_t>(num_tree) * 6 >= stage_cols &&
+                     kLeavesBytes + row_smem <= stage_budget;
+  const size_t smem_bytes = kLeavesBytes + (stage ? row_smem : 0);
+  const dim3 grid(Blocks(rows.num_row, kTileRows));
+  if (stage) {
+    PredictVectorTileEarlyStopKernel<TIn, TThr, HAS_CAT, FAST_NAN, true, PER_LANE><<<grid, 256, smem_bytes, stream>>>(
+        forest, rows, tree_begin, num_tree, num_output, stage_cols, early_stop, out);
+  } else {
+    PredictVectorTileEarlyStopKernel<TIn, TThr, HAS_CAT, FAST_NAN, false, PER_LANE><<<grid, 256, smem_bytes, stream>>>(
+        forest, rows, tree_begin, num_tree, num_output, stage_cols, early_stop, out);
+  }
+}
+
+template <typename TIn, typename TThr, bool HAS_CAT, bool FAST_NAN>
+static void LaunchPredictVectorEarlyStop(const DeviceForestView<TThr>& forest, const DeviceRows<TIn>& rows,
+                                         int tree_begin, int num_tree, int num_output, size_t max_shared,
+                                         const EarlyStopConfig& early_stop, double* out, cudaStream_t stream) {
+  const size_t dev_shared = max_shared > 0 ? max_shared : (size_t(48) << 10);
+  const int stage_cols = forest.num_split_features;
+  if (num_output <= 32) {
+    LaunchVectorTileEarlyStop<TIn, TThr, HAS_CAT, FAST_NAN, 1>(forest, rows, tree_begin, num_tree, num_output,
+                                                               stage_cols, dev_shared, early_stop, out, stream);
+  } else if (num_output <= 64) {
+    LaunchVectorTileEarlyStop<TIn, TThr, HAS_CAT, FAST_NAN, 2>(forest, rows, tree_begin, num_tree, num_output,
+                                                               stage_cols, dev_shared, early_stop, out, stream);
+  } else if (num_output <= 128) {
+    LaunchVectorTileEarlyStop<TIn, TThr, HAS_CAT, FAST_NAN, 4>(forest, rows, tree_begin, num_tree, num_output,
+                                                               stage_cols, dev_shared, early_stop, out, stream);
+  } else if (num_output <= 256) {
+    LaunchVectorTileEarlyStop<TIn, TThr, HAS_CAT, FAST_NAN, 8>(forest, rows, tree_begin, num_tree, num_output,
+                                                               stage_cols, dev_shared, early_stop, out, stream);
+  } else {
+    LaunchVectorTileEarlyStop<TIn, TThr, HAS_CAT, FAST_NAN, 0>(forest, rows, tree_begin, num_tree, num_output,
+                                                               stage_cols, dev_shared, early_stop, out, stream);
+  }
+}
+
 template <typename TIn, typename TThr, bool HAS_CAT, bool FAST_NAN, int PER_LANE>
 static void LaunchVectorTile8(const DeviceForestView<TThr>& forest, const DeviceRows<TIn>& rows, int tree_begin,
                               int num_tree, int num_output, int stage_cols, size_t max_shared, double* out,
@@ -537,8 +816,18 @@ static void LaunchPredictVector(const DeviceForestView<TThr>& forest, const Devi
 
 template <typename TIn, typename TThr, bool HAS_CAT>
 void LaunchPredictVectorByCat(const DeviceForestView<TThr>& forest, const DeviceRows<TIn>& rows, int tree_begin,
-                              int num_tree, int num_output, int sms, size_t max_shared, double* out,
-                              cudaStream_t stream) {
+                              int num_tree, int num_output, int sms, size_t max_shared,
+                              const EarlyStopConfig& early_stop, double* out, cudaStream_t stream) {
+  if (early_stop.IsActive(num_tree)) {
+    if (forest.fast_nan_missing) {
+      LaunchPredictVectorEarlyStop<TIn, TThr, HAS_CAT, true>(forest, rows, tree_begin, num_tree, num_output, max_shared,
+                                                             early_stop, out, stream);
+    } else {
+      LaunchPredictVectorEarlyStop<TIn, TThr, HAS_CAT, false>(forest, rows, tree_begin, num_tree, num_output,
+                                                              max_shared, early_stop, out, stream);
+    }
+    return;
+  }
   if (forest.fast_nan_missing) {
     LaunchPredictVector<TIn, TThr, HAS_CAT, true>(forest, rows, tree_begin, num_tree, num_output, sms, max_shared, out,
                                                   stream);

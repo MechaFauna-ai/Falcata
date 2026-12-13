@@ -803,6 +803,8 @@ set(
       src/boosting/cuda/cuda_predictor_contrib_double.cu
       src/boosting/cuda/cuda_predictor_raw_float.cu
       src/boosting/cuda/cuda_predictor_raw_double.cu
+      src/boosting/cuda/cuda_predictor_early_stop_float.cu
+      src/boosting/cuda/cuda_predictor_early_stop_double.cu
       src/boosting/cuda/cuda_predictor_vector_float.cu
       src/boosting/cuda/cuda_predictor_vector_float_cat.cu
       src/boosting/cuda/cuda_predictor_vector_double.cu
@@ -1360,6 +1362,7 @@ if(BUILD_CPP_TEST)
         tests/cpp_tests/test_cuda_bagging_parity.cpp
         tests/cpp_tests/test_cuda_linear_gram_ozaki2.cu
         tests/cpp_tests/test_cuda_pack_radix32.cu
+        tests/cpp_tests/test_cuda_pred_early_stop.cpp
     )
     set_target_properties(
       testfalcata

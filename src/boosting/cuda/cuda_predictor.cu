@@ -378,17 +378,17 @@ size_t ContribScratchWarpBytes(int max_depth) {
 
 template <typename TIn, typename TThr>
 void LaunchPredictVectorKernel(const DeviceForestView<TThr>& forest, const DeviceRows<TIn>& rows, int tree_begin,
-                               int num_tree, int num_output, int sms, size_t max_shared, double* out,
-                               cudaStream_t stream) {
+                               int num_tree, int num_output, int sms, size_t max_shared,
+                               const EarlyStopConfig& early_stop, double* out, cudaStream_t stream) {
   if (rows.num_row == 0) {
     return;
   }
   if (forest.has_categorical) {
     cuda_predictor_detail::LaunchPredictVectorByCat<TIn, TThr, true>(
-        forest, rows, tree_begin, num_tree, num_output, sms, max_shared, out, stream);
+        forest, rows, tree_begin, num_tree, num_output, sms, max_shared, early_stop, out, stream);
   } else {
     cuda_predictor_detail::LaunchPredictVectorByCat<TIn, TThr, false>(
-        forest, rows, tree_begin, num_tree, num_output, sms, max_shared, out, stream);
+        forest, rows, tree_begin, num_tree, num_output, sms, max_shared, early_stop, out, stream);
   }
   CUDASUCCESS_OR_FATAL(cudaGetLastError());
 }
@@ -416,9 +416,11 @@ void LaunchPredictPairwiseKernel(const DeviceForestView<TThr>& forest, const Dev
 }
 
 template void LaunchPredictVectorKernel<float, float>(const DeviceForestView<float>&, const DeviceRows<float>&, int,
-                                                      int, int, int, size_t, double*, cudaStream_t);
+                                                      int, int, int, size_t, const EarlyStopConfig&, double*,
+                                                      cudaStream_t);
 template void LaunchPredictVectorKernel<double, double>(const DeviceForestView<double>&, const DeviceRows<double>&, int,
-                                                        int, int, int, size_t, double*, cudaStream_t);
+                                                        int, int, int, size_t, const EarlyStopConfig&, double*,
+                                                        cudaStream_t);
 template void LaunchPredictPairwiseKernel<float, float>(const DeviceForestView<float>&, const DeviceRows<float>&, int,
                                                         int, int, const PairwisePlan&, const ScalarOutputConversion&,
                                                         double*, double*, cudaStream_t);

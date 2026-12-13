@@ -1302,6 +1302,7 @@ struct RunContext {
   int device = 0;
   int max_depth = 0;
   bool deterministic = false;
+  EarlyStopConfig early_stop;
   ContribPlan contrib_plan;
   ScalarOutputConversion scalar_conv;   // fused into the raw-score kernels' epilogues (kind kNone: none)
   void* contrib_scratch = nullptr;
@@ -1309,6 +1310,198 @@ struct RunContext {
   CUDAPredictor::Scratch* scratch = nullptr;   // the default mode's span sums
   int lane = 0;                                 // the stream lane of a chunked host input
 };
+
+EarlyStopPlan ChooseEarlyStopPlan(int device, int64_t num_row, int num_feature, int num_tree_per_iteration,
+                                  int num_iteration, int round_period, size_t elem) {
+  const DeviceLimits& limits = LimitsOf(device);
+  const FalcataDebugOptions& debug = FalcataDebug();
+  const int K = num_tree_per_iteration;
+  const int stage_cols = std::max(0, num_feature);
+  const size_t stage_budget = std::min<size_t>(limits.max_shared, size_t(48) << 10);
+  auto align16 = [](size_t n) -> size_t { return (n + 15u) & ~size_t(15u); };
+
+  auto make_warp_row_plan = [&]() {
+    EarlyStopPlan p;
+    p.kernel = EarlyStopPlan::kWarpRow;
+    const int warps = num_row <= static_cast<int64_t>(limits.sms) * 4 ? 4 : 8;
+    p.tile_rows = warps;
+    p.block_threads = warps * 32;
+    p.stage_cols = stage_cols;
+    const size_t x_bytes = static_cast<size_t>(warps) * (stage_cols | 1) * elem;
+    bool want_stage = stage_cols > 0 && x_bytes <= stage_budget &&
+                      static_cast<int64_t>(num_iteration) * K * 4 >= stage_cols;
+    if (debug.predict_stage == 0) {
+      want_stage = false;
+    } else if (debug.predict_stage == 1) {
+      want_stage = stage_cols > 0 && x_bytes <= limits.max_shared;
+    }
+    p.stage_rows = want_stage;
+    p.shared_bytes = want_stage ? x_bytes : 0;
+    return p;
+  };
+
+  if (K > 32) {
+    return make_warp_row_plan();
+  }
+
+  // Medium/large batches with K <= 32: independent warps owning w_rows <= 8 rows with class-outer loop so
+  // CompactSlot accesses stay physically contiguous per class, 4 lanes share every tree, SMEM-staged features,
+  // warp-local compaction, and zero __syncthreads().
+  if (num_row > static_cast<int64_t>(limits.sms) * 2) {
+    int w_rows = std::min(round_period, num_iteration) < 6 ? 8 : 4;
+    int sub_iters = std::max(1, std::min(std::min(round_period, num_iteration), 64 / w_rows));
+    auto warp_bytes_fn = [&](int wr, int si, bool stage) -> size_t {
+      const size_t vals_stride = static_cast<size_t>(si) | 1u;
+      const size_t vals_accs = static_cast<size_t>(wr) * (vals_stride + K) * sizeof(double);
+      const size_t xb = stage && stage_cols > 0 ? static_cast<size_t>(wr) * (stage_cols | 1) * elem : 0;
+      return align16(align16(vals_accs) + xb);
+    };
+    int warps = 4;
+    bool want_stage = stage_cols > 0 &&
+                      (static_cast<int64_t>(num_iteration) * K * 4 >= stage_cols ||
+                       static_cast<size_t>(stage_cols) * elem <= 512);
+    if (debug.predict_stage == 0) {
+      want_stage = false;
+    } else if (debug.predict_stage == 1) {
+      want_stage = stage_cols > 0;
+    }
+    bool use_stage = false;
+    if (want_stage) {
+      const size_t budget = debug.predict_stage == 1 ? limits.max_shared : stage_budget;
+      while (sub_iters > 1 && static_cast<size_t>(warps) * warp_bytes_fn(w_rows, sub_iters, true) > budget) {
+        sub_iters = std::max(1, sub_iters / 2);
+      }
+      while (warps > 1 && static_cast<size_t>(warps) * warp_bytes_fn(w_rows, sub_iters, true) > budget) {
+        warps /= 2;
+      }
+      while (w_rows > 1 && static_cast<size_t>(warps) * warp_bytes_fn(w_rows, sub_iters, true) > budget) {
+        w_rows /= 2;
+      }
+      if (static_cast<size_t>(warps) * warp_bytes_fn(w_rows, sub_iters, true) <= budget) {
+        use_stage = true;
+      } else {
+        warps = 4;
+        w_rows = std::min(round_period, num_iteration) < 6 ? 8 : 4;
+        sub_iters = std::max(1, std::min(std::min(round_period, num_iteration), 64 / w_rows));
+      }
+    }
+    if (!use_stage) {
+      while (sub_iters > 1 &&
+             static_cast<size_t>(warps) * warp_bytes_fn(w_rows, sub_iters, false) > limits.max_shared) {
+        sub_iters = std::max(1, sub_iters / 2);
+      }
+      while (warps > 1 && static_cast<size_t>(warps) * warp_bytes_fn(w_rows, sub_iters, false) > limits.max_shared) {
+        warps /= 2;
+      }
+    }
+    const size_t wb = warp_bytes_fn(w_rows, sub_iters, use_stage);
+    if (static_cast<size_t>(warps) * wb <= limits.max_shared) {
+      EarlyStopPlan p;
+      p.kernel = EarlyStopPlan::kWarpGroup;
+      p.tile_rows = w_rows;
+      p.sub_iters = sub_iters;
+      p.block_threads = warps * 32;
+      p.stage_cols = stage_cols;
+      p.stage_rows = use_stage;
+      p.warp_smem_bytes = wb;
+      p.shared_bytes = static_cast<size_t>(warps) * wb;
+      return p;
+    }
+  }
+
+  auto tile_shared = [&](int tr, int si, bool stage) -> size_t {
+    const size_t vals_elems = static_cast<size_t>(tr) * (static_cast<size_t>(si) * K + 1);
+    const size_t accs_elems = static_cast<size_t>(tr) * K;
+    size_t bytes = align16((vals_elems + accs_elems) * sizeof(double));
+    if (stage && stage_cols > 0) {
+      bytes += static_cast<size_t>(tr) * (stage_cols | 1) * elem;
+    }
+    return bytes;
+  };
+
+  EarlyStopPlan plan;
+  plan.kernel = EarlyStopPlan::kTile;
+  plan.stage_cols = stage_cols;
+
+  int tile_rows = K == 1 ? 32 : (K <= 8 ? 16 : 8);
+  tile_rows = std::max(1, std::min(tile_rows, CeilPow2(std::max<int64_t>(num_row, 1))));
+  while (tile_rows > 4 && (num_row + tile_rows - 1) / tile_rows < static_cast<int64_t>(2) * limits.sms) {
+    tile_rows /= 2;
+  }
+  if (num_row == 1) {
+    tile_rows = 1;
+  }
+
+  const int max_sub_trees = K == 1 ? 64 : std::max(K, 128);
+  const int base_sub_iters = std::max(1, std::min(std::min(round_period, num_iteration), max_sub_trees / K));
+
+  plan.tile_rows = tile_rows;
+  plan.sub_iters = base_sub_iters;
+
+  bool want_stage = stage_cols > 0 &&
+                    (static_cast<int64_t>(num_iteration) * K * 4 >= stage_cols ||
+                     static_cast<size_t>(stage_cols) * elem <= 512);
+  if (debug.predict_stage == 0) {
+    want_stage = false;
+  } else if (debug.predict_stage == 1) {
+    want_stage = stage_cols > 0;
+  }
+
+  // PredictTileEarlyStopKernel declares ~137 B of static __shared__ memory (s_active_rows + metadata);
+  // reserve 256 B so dynamic + static shared memory stays within the 48 KiB default budget (and device max).
+  constexpr size_t kTileStaticSmemBytes = 256;
+  const size_t tile_max_shared =
+      limits.max_shared > kTileStaticSmemBytes ? limits.max_shared - kTileStaticSmemBytes : 0;
+  const size_t tile_stage_budget =
+      stage_budget > kTileStaticSmemBytes ? stage_budget - kTileStaticSmemBytes : 0;
+
+  if (want_stage) {
+    const size_t budget = debug.predict_stage == 1 ? tile_max_shared : tile_stage_budget;
+    while (plan.sub_iters > 1 && tile_shared(plan.tile_rows, plan.sub_iters, true) > budget) {
+      plan.sub_iters = std::max(1, plan.sub_iters / 2);
+    }
+    while (plan.tile_rows > 1 && tile_shared(plan.tile_rows, plan.sub_iters, true) > budget) {
+      plan.tile_rows /= 2;
+    }
+    if (tile_shared(plan.tile_rows, plan.sub_iters, true) <= budget) {
+      plan.stage_rows = true;
+    } else {
+      plan.stage_rows = false;
+      plan.tile_rows = tile_rows;
+      plan.sub_iters = base_sub_iters;
+    }
+  } else {
+    plan.stage_rows = false;
+  }
+
+  if (!plan.stage_rows) {
+    while (plan.sub_iters > 1 && tile_shared(plan.tile_rows, plan.sub_iters, false) > tile_max_shared) {
+      plan.sub_iters = std::max(1, plan.sub_iters / 2);
+    }
+    while (plan.tile_rows > 1 && tile_shared(plan.tile_rows, plan.sub_iters, false) > tile_max_shared) {
+      plan.tile_rows /= 2;
+    }
+    if (tile_shared(plan.tile_rows, plan.sub_iters, false) > tile_max_shared) {
+      return make_warp_row_plan();
+    }
+  }
+
+  const int initial_pairs = plan.tile_rows * plan.sub_iters * K;
+  if (initial_pairs <= 64) {
+    plan.block_threads = 32;
+  } else if (initial_pairs <= 192) {
+    plan.block_threads = 64;
+  } else if (initial_pairs <= 512) {
+    plan.block_threads = 128;
+  } else {
+    plan.block_threads = 256;
+  }
+  if (plan.stage_rows && plan.tile_rows * stage_cols >= 512 && plan.block_threads < 128) {
+    plan.block_threads = 128;
+  }
+  plan.shared_bytes = tile_shared(plan.tile_rows, plan.sub_iters, plan.stage_rows);
+  return plan;
+}
 
 template <typename T>
 void RunRows(const CUDAPackedForest& forest, const Boosting::TreeRangeView& view, int tree_begin,
@@ -1334,7 +1527,14 @@ void RunRows(const CUDAPackedForest& forest, const Boosting::TreeRangeView& view
     // vector leaves always add in exact ascending tree order
     const DeviceLimits& limits = LimitsOf(ctx.device);
     LaunchPredictVectorKernel<T, T>(fv, rows, tree_begin, num_iteration, view.num_output, limits.sms,
-                                    limits.max_shared, reinterpret_cast<double*>(out), stream);
+                                    limits.max_shared, ctx.early_stop, reinterpret_cast<double*>(out), stream);
+  } else if (ctx.early_stop.IsActive(num_iteration)) {
+    EarlyStopPlan plan = ChooseEarlyStopPlan(ctx.device, rows.num_row, view.num_feature,
+                                             view.num_tree_per_iteration, num_iteration,
+                                             ctx.early_stop.round_period, sizeof(T));
+    plan.compact = forest.compact();
+    LaunchPredictEarlyStopKernel<T, T>(fv, rows, tree_begin, num_iteration, view.num_tree_per_iteration, plan,
+                                       ctx.early_stop, ctx.scalar_conv, reinterpret_cast<double*>(out), stream);
   } else if (ctx.deterministic) {
     PredictPlan plan = ChoosePlan(ctx.device, rows.num_row, rows.num_col, view.num_feature,
                                   view.num_tree_per_iteration, sizeof(T),
@@ -1465,6 +1665,16 @@ void CUDAPredictor::Predict(const Boosting* boosting, const Boosting::PredictRan
   ctx.device = device_id;
   ctx.max_depth = forest->max_depth();
   ctx.deterministic = req.deterministic;
+  if ((req.predict_type == C_API_PREDICT_NORMAL || req.predict_type == C_API_PREDICT_RAW_SCORE) &&
+      req.early_stop.IsActive(range.num_iteration)) {
+    if (req.early_stop.mode == EarlyStopConfig::kBinary && view.num_output != 1) {
+      Log::Fatal("Binary early stopping needs predictions to be of length one");
+    }
+    if (req.early_stop.mode == EarlyStopConfig::kMulticlass && view.num_output < 2) {
+      Log::Fatal("Multiclass early stopping needs predictions to be of length two or larger");
+    }
+    ctx.early_stop = req.early_stop;
+  }
   if (fuse_convert) {
     ctx.scalar_conv = MakeScalarOutputConversion(conv);
   }
@@ -1833,7 +2043,8 @@ void CUDAPredictor::PredictMany(const std::vector<CUDAPredictJob>& jobs, const C
     if (job.num_row == 0) {
       continue;
     }
-    if (common.deterministic || view.vector_leaf || job.range.num_iteration == 0) {
+    if (common.deterministic || view.vector_leaf || job.range.num_iteration == 0 ||
+        job.early_stop.IsActive(job.range.num_iteration)) {
       solo.push_back(i);
       continue;
     }
@@ -2047,6 +2258,7 @@ void CUDAPredictor::PredictMany(const std::vector<CUDAPredictJob>& jobs, const C
     r.col_stride = job.col_stride;
     r.out = job.out;
     r.device_id = device_id;
+    r.early_stop = job.early_stop;
     CUDAPredictStats s;
     job.predictor->Predict(job.boosting, job.range, r, &s);
     stats->scratch_bytes = std::max(stats->scratch_bytes, s.scratch_bytes);
