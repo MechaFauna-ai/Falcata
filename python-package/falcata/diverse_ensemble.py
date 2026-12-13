@@ -1098,11 +1098,12 @@ _L2_SAFE_BASE_PARAMS = (
     "objective",
     "sigmoid",
     "device_type",
+    "gpu_device_id",
+    "gpu_platform_id",
+    "num_gpu",
     "num_threads",
-    "n_jobs",
-    "verbose",
+    "verbosity",
     "seed",
-    "random_state",
     "deterministic",
     "cuda_plan",
 )
@@ -1521,6 +1522,12 @@ class DiverseEnsemble:
 
         # Build external/neural candidate specs (validated up front before training).
         ext_specs: List[ExternalModelSpec] = list(self.external_models_input)
+        prev_custom_names = [n for n in getattr(self, "_external_names_", []) if n != "tabm_neural"]
+        if prev_custom_names and not ext_specs:
+            raise FalcataError(
+                f"Cannot refit an unpickled DiverseEnsemble that previously used custom external models "
+                f"({prev_custom_names}); pass external_models=[...] to a new DiverseEnsemble instance."
+            )
         if self.include_neural:
             if any(sp.name == "tabm_neural" for sp in ext_specs):
                 raise ValueError(
@@ -1719,6 +1726,11 @@ class DiverseEnsemble:
                     tr_indices = np.flatnonzero(~val_mask)
                     fold_seed = self.seed + 5000 + ext_i * seed_stride + f
                     model = ext_sp.factory(task=self.task, seed=fold_seed)
+                    if not isinstance(model, ExternalEstimator):
+                        raise TypeError(
+                            f"External model factory for {ext_sp.name!r} returned {type(model).__name__}, "
+                            "which does not implement ExternalEstimator (fit + predict_raw)."
+                        )
                     # Carve an internal 10% early-stopping split strictly from tr_indices (never val_mask).
                     y_tr_fold = y_base[tr_indices]
                     if tr_indices.size >= 20:
@@ -1956,7 +1968,7 @@ class DiverseEnsemble:
             )
             l2_params.update(_canonicalize_params(self.layer2_params))
             l2_rounds = int(l2_params.pop("num_iterations", 400))
-            l2_es = int(l2_params.pop("early_stopping_rounds", 40))
+            l2_es = int(l2_params.pop("early_stopping_round", 40))
             ds_l2 = Dataset(X_l2_fit, label=y_fit32, params=l2_params, free_raw_data=True).construct()
             ens_l2 = Ensemble(
                 params=l2_params,

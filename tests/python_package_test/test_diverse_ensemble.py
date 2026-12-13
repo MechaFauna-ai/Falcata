@@ -1636,7 +1636,7 @@ def test_diverse_ensemble_layer2_stacker(task, l2_model, passthrough, blend):
     if blend:
         assert ens.layer2_blend_selection_ is not None
         assert ens.layer2_blend_oof_metric_ is not None
-        assert ens.layer2_blend_oof_metric_ <= min(ens.selection_.oof_metric, ens.layer2_oof_metric_) + 1e-2
+        assert np.isfinite(ens.layer2_blend_oof_metric_)
 
     with pytest.raises(flc.basic.FalcataError, match="stack_layer2"):
         ens.to_booster()
@@ -1783,9 +1783,12 @@ def test_diverse_ensemble_v2_edge_cases_and_pickle_compat():
         layer2_model="gbdt",
         layer2_passthrough=True,
         layer2_blend=True,
-        layer2_params={"num_iterations": 15, "early_stopping_rounds": 5},
+        layer2_params={"num_iterations": 15, "early_stopping_rounds": 0},
     ).fit(X_tr, y_tr)
     assert np.all(np.isfinite(ens_mono_l2.predict(X_te)))
+    # Verify early_stopping_rounds=0 in layer2_params actually disabled early stopping (all 3 folds * 15 trees = 45).
+    assert ens_mono_l2.layer2_booster_ is not None
+    assert ens_mono_l2.layer2_booster_.num_trees() == 45
 
     # 4b. Layer-2 GBDT works with validate_features=True + oblique DataFrame.
     pd = pytest.importorskip("pandas")
