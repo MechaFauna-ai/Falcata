@@ -1502,6 +1502,9 @@ const int* CUDASingleGPUTreeLearner::CUDATrainingLeafMap() const {
 }
 
 bool CUDASingleGPUTreeLearner::HybridGrowthUsable() const {
+  if (config_->tree_growth == std::string("oblivious")) {
+    return false;
+  }
   // Insufficient fixed shared memory: the existing classic per-pair kernels are deterministic for every layout.
   if (cuda_histogram_constructor_ != nullptr && cuda_histogram_constructor_->NonquantClassicFallback()) {
     return false;
@@ -1674,6 +1677,9 @@ void CUDASingleGPUTreeLearner::RefreshSeqEvalRowDataCompatible() {
 }
 
 bool CUDASingleGPUTreeLearner::SeqEvalScoreUsable() const {
+  if (config_->tree_growth == std::string("oblivious")) {
+    return false;
+  }
   if (!FalcataPlan::Get().seq_eval_score || !seq_eval_row_data_compatible_ || num_data_ <= 0) {
     return false;
   }
@@ -7108,6 +7114,33 @@ Tree* CUDASingleGPUTreeLearner::Train(const score_t* gradients,
       static_cast<data_size_t>(num_data_), 0.0));
     tree->SyncLeafOutputFromHostToCUDA();
   }
+  if (config_->tree_growth == std::string("oblivious")) {
+    if (cuda_oblivious_trainer_ == nullptr) {
+      cuda_oblivious_trainer_.reset(new CUDAObliviousTreeTrainer());
+    }
+    cudaStream_t exec_stream = multiclass_stream_active_ ? multiclass_exec_stream_ : nullptr;
+    const CUDAColumnData* col_data = cuda_data_partition_->cuda_column_data();
+    if (col_data == nullptr) {
+      col_data = train_data_->cuda_column_data();
+    }
+    const data_size_t* used_idx =
+        cuda_data_partition_->use_bagging() ? cuda_data_partition_->cuda_data_indices() : nullptr;
+    const data_size_t num_used = cuda_data_partition_->root_num_data();
+    cuda_oblivious_trainer_->Train(
+        train_data_, col_data, config_, &col_sampler_,
+        gradients_, hessians_, /*is_constant_hessian=*/(hessians_ == nullptr),
+        used_idx, num_used, cuda_oblivious_tree_counter_++,
+        tree.get(), cuda_data_partition_->mutable_cuda_data_index_to_leaf_index(), exec_stream);
+    // Materialize contiguous per-leaf index windows and sync host leaf_num_data_/leaf_data_start_
+    // so downstream RenewTreeOutput (e.g. regression_l1, quantile) and FitByExistingTree see the
+    // trained oblivious leaves rather than the unsplit root window.
+    cuda_data_partition_->PartitionFromLeafMap(
+        tree->num_leaves(), exec_stream, &leaf_num_data_, &leaf_data_start_);
+    whole_host_leaf_cache_stale_ = false;
+    last_tree_num_leaves_ = tree->num_leaves();
+    tree_in_progress_ = false;
+    return tree.release();
+  }
   int num_splits_done = 0;
   ForceSplitsCUDA(tree.get(), &num_splits_done);
   bool pair_search_cached = false;
@@ -8235,6 +8268,7 @@ void CUDASingleGPUTreeLearner::SetTreeCounters(const TreeCounters& counters) {
   if (cuda_best_split_finder_) {
     cuda_best_split_finder_->SetExtraTreeCounter(counters.extra_trees);
   }
+  cuda_oblivious_tree_counter_ = static_cast<uint64_t>(counters.extra_trees);
 }
 
 void CUDASingleGPUTreeLearner::EnableMulticlassStream() {
@@ -9504,13 +9538,16 @@ void CUDASingleGPUTreeLearner::RenewTreeOutput(Tree* tree, const ObjectiveFuncti
       for (int i = 0; i < cuda_tree->num_leaves(); ++i) {
         const double output = static_cast<double>(cuda_tree->LeafOutput(i));
         data_size_t cnt_leaf_data = leaf_num_data_[i];
-        std::vector<data_size_t> index_mapper(cnt_leaf_data, -1);
-        CopyFromCUDADeviceToHost<data_size_t>(index_mapper.data(),
-          cuda_data_partition_->cuda_data_indices() + leaf_data_start_[i],
-          static_cast<size_t>(cnt_leaf_data), __FILE__, __LINE__);
         if (cnt_leaf_data > 0) {
+          std::vector<data_size_t> index_mapper(cnt_leaf_data, -1);
+          CopyFromCUDADeviceToHost<data_size_t>(index_mapper.data(),
+            cuda_data_partition_->cuda_data_indices() + leaf_data_start_[i],
+            static_cast<size_t>(cnt_leaf_data), __FILE__, __LINE__);
           const double new_output = obj->RenewTreeOutput(output, residual_getter, index_mapper.data(), bag_mapper, cnt_leaf_data);
           cuda_tree->SetLeafOutput(i, new_output);
+        } else if (config_->tree_growth == std::string("oblivious")) {
+          // Symmetric oblivious splits can intentionally create empty leaves; preserve inherited output.
+          n_nozeroworker_perleaf[i] = 0;
         } else {
           CHECK_GT(num_machines, 1);
           cuda_tree->SetLeafOutput(i, 0.0);

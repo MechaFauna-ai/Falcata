@@ -301,8 +301,13 @@ class SerialTreeLearner: public TreeLearner {
   */
   inline virtual data_size_t GetGlobalDataCountInLeaf(int leaf_idx) const;
 
+  /*! \brief Train an oblivious (symmetric) tree where every node at depth d shares one split condition. */
+  void TrainOblivious(Tree* tree);
+
   /*! \brief number of data */
   data_size_t num_data_;
+  /*! \brief monotonic oblivious tree counter for stateless deterministic RNG (extra_trees / cat_random_search) */
+  uint64_t oblivious_tree_counter_ = 0;
   /*! \brief number of features */
   int num_features_;
   /*! \brief training data */

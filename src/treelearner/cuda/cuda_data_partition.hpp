@@ -475,6 +475,13 @@ class CUDADataPartition: public NCCLInfo {
 
   void ResetByLeafPred(const std::vector<int>& leaf_pred, int num_leaves);
 
+  // Materialize contiguous per-leaf row index windows (cuda_data_indices_, cuda_leaf_num_data_,
+  // cuda_leaf_data_start_, cuda_leaf_data_end_) from cuda_data_index_to_leaf_index_ on GPU,
+  // and populate the host leaf_num_data / leaf_data_start vectors (for RenewTreeOutput / oblivious trees).
+  void PartitionFromLeafMap(int num_leaves, cudaStream_t stream,
+                            std::vector<data_size_t>* host_leaf_num_data,
+                            std::vector<data_size_t>* host_leaf_data_start);
+
   void ReduceLeafGradStat(
     const score_t* gradients, const score_t* hessians,
     CUDATree* tree, double* leaf_grad_stat_buffer, double* leaf_hess_state_buffer) const;
@@ -502,6 +509,7 @@ class CUDADataPartition: public NCCLInfo {
   const int* cuda_split_info_buffer() const { return cuda_split_info_buffer_.RawDataReadOnly(); }
 
   const int* cuda_data_index_to_leaf_index() const { return cuda_data_index_to_leaf_index_.RawData(); }
+  int* mutable_cuda_data_index_to_leaf_index() { return cuda_data_index_to_leaf_index_.RawData(); }
 
   bool use_bagging() const { return use_bagging_; }
 

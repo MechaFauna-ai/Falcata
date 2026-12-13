@@ -871,6 +871,9 @@ __global__ void RenewTreeOutputCUDAKernel_RegressionL1(
   const int leaf_index = static_cast<int>(blockIdx.x);
   const data_size_t data_start = data_start_in_leaf[leaf_index];
   const data_size_t num_data = num_data_in_leaf[leaf_index];
+  if (num_data <= 0) {
+    return;
+  }
   data_size_t* data_indices_buffer_pointer = data_indices_buffer + data_start;
   const label_t* weight_by_leaf_pointer = weight_by_leaf + data_start;
   double* weight_prefix_sum_buffer_pointer = weight_prefix_sum_buffer + data_start;
@@ -1574,6 +1577,9 @@ __global__ void RenewTreeOutputCUDAKernel_RegressionQuantile(
   const int leaf_index = static_cast<int>(blockIdx.x);
   const data_size_t data_start = data_start_in_leaf[leaf_index];
   const data_size_t num_data = num_data_in_leaf[leaf_index];
+  if (num_data <= 0) {
+    return;
+  }
   data_size_t* data_indices_buffer_pointer = data_indices_buffer + data_start;
   const label_t* weight_by_leaf_pointer = weight_by_leaf + data_start;
   double* weight_prefix_sum_buffer_pointer = weight_prefix_sum_buffer + data_start;

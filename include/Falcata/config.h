@@ -256,6 +256,12 @@ struct Config {
   // desc = ``vector_leaf`` with ``objective=multi_regression`` and ``num_class`` targets trains ONE shared-structure tree per iteration whose leaves hold a vector of outputs (CUDA only, L2 loss, up to 16 targets); with ``objective=regression`` it exposes the T=1 model and prediction plumbing
   std::string tree_mode = "scalar";
 
+  // alias = growing_strategy
+  // type = enum
+  // options = leaf_wise, oblivious
+  // desc = tree growth strategy: ``leaf_wise`` (default LightGBM best-first) or ``oblivious`` (symmetric trees where all nodes at the same depth share one split condition, as in TF-DF/YDF ``OBLIVIOUS`` and CatBoost)
+  std::string tree_growth = "leaf_wise";
+
   // alias = num_thread, nthread, nthreads, n_jobs
   // desc = used only in ``train``, ``prediction`` and ``refit`` tasks or in correspondent functions of language-specific packages
   // desc = number of threads for Falcata
