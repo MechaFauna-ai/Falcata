@@ -8357,6 +8357,16 @@ void CUDASingleGPUTreeLearner::ResetConfig(const Config* config) {
   }
 }
 
+void CUDASingleGPUTreeLearner::SetAllowedFeatures(const std::vector<uint8_t>& allowed_raw_mask) {
+  InvalidatePrefillMeta();
+  static_packed_view_active_ = false;
+  compact_col_signature_ = 0;
+  col_sampler_.SetAllowedFeatures(allowed_raw_mask);
+#ifdef FALCATA_HYBRID_GRAPH_SUPPORTED
+  ReleaseDeviceLevelGraphs();
+#endif  // FALCATA_HYBRID_GRAPH_SUPPORTED
+}
+
 void CUDASingleGPUTreeLearner::PresizeLevelBuffers() {
   size_t free_bytes = 0, total_bytes = 0;
   CUDASUCCESS_OR_FATAL(cudaMemGetInfo(&free_bytes, &total_bytes));

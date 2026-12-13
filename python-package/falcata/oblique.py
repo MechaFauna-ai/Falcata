@@ -53,7 +53,7 @@ import ctypes
 import json
 from os import environ
 from pathlib import Path
-from typing import Any, List, Optional, Tuple
+from typing import Any, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
 
@@ -497,8 +497,10 @@ class ObliquePool:
     ----------
     num_projections : int
         K, the number of z-columns appended.
-    density : float
-        Average number of features per projection (>= 2 enforced per draw).
+    density : float or sequence of float
+        Average number of features per projection (>= 2 enforced per draw). Passing a
+        sequence (e.g. ``(2.0, 3.0, 5.0)``) builds a multi-scale pool by partitioning
+        ``num_projections`` evenly across the specified sparsity scales.
     seed : int
         Generator seed; the pool is fully determined by (shape, params, seed).
     sample_rows : int
@@ -511,18 +513,36 @@ class ObliquePool:
     def __init__(
         self,
         num_projections: int = 256,
-        density: float = 3.0,
+        density: Union[float, Sequence[float]] = 3.0,
         seed: int = 0,
         sample_rows: int = 100_000,
     ) -> None:
         if num_projections <= 0:
             raise ValueError("num_projections must be positive")
-        if density < 1:
-            raise ValueError("density must be >= 1")
+        if isinstance(density, (int, float)) and not isinstance(density, bool):
+            d_val = float(density)
+            if not np.isfinite(d_val) or d_val < 1.0:
+                raise ValueError("density must be finite and >= 1")
+            self.density: Union[float, Tuple[float, ...]] = d_val
+            self._densities: Tuple[float, ...] = (d_val,)
+        elif isinstance(density, Sequence) and not isinstance(density, (str, bytes)):
+            if len(density) == 0:
+                raise ValueError("density sequence must be non-empty")
+            d_list: List[float] = []
+            for d_item in density:
+                if isinstance(d_item, bool) or not isinstance(d_item, (int, float)):
+                    raise ValueError(f"density entries must be numeric, got {d_item!r}")
+                d_f = float(d_item)
+                if not np.isfinite(d_f) or d_f < 1.0:
+                    raise ValueError("density entries must be finite and >= 1")
+                d_list.append(d_f)
+            self.density = d_list[0] if len(d_list) == 1 else tuple(d_list)
+            self._densities = tuple(d_list)
+        else:
+            raise ValueError("density must be a number >= 1 or a non-empty sequence of numbers >= 1")
         if sample_rows <= 0:
             raise ValueError("sample_rows must be positive")
         self.num_projections = int(num_projections)
-        self.density = float(density)
         self.seed = int(seed)
         self.sample_rows = int(sample_rows)
         # set by fit(): parallel lists, one entry per projection
@@ -616,48 +636,77 @@ class ObliquePool:
 
         center = np.empty(p, dtype=np.float64)
         scale = np.empty(p, dtype=np.float64)
-        packed_offsets = np.empty(self.num_projections + 1, dtype=np.int64)
-        out_cols_ptr = ctypes.POINTER(ctypes.c_int32)()
-        out_weights_ptr = ctypes.POINTER(ctypes.c_double)()
-        out_total_terms = ctypes.c_int64(0)
+
+        densities = getattr(
+            self,
+            "_densities",
+            (float(self.density),) if isinstance(self.density, (int, float)) else tuple(self.density),
+        )
+        n_scales = len(densities)
+        base_k = self.num_projections // n_scales
+        rem_k = self.num_projections % n_scales
+        scale_chunks = [(densities[s], base_k + (1 if s < rem_k else 0), s) for s in range(n_scales)]
+        scale_chunks = [c for c in scale_chunks if c[1] > 0]
+
+        offset_parts: List[np.ndarray] = [np.zeros(1, dtype=np.int64)]
+        idx_parts: List[np.ndarray] = []
+        w_parts: List[np.ndarray] = []
+        running_terms = 0
 
         try:
-            ret = _FLC_OBLIQUE_POOL_FIT(
-                ctypes.c_void_p(data_ptr),
-                in_dtype_code,
-                n,
-                p,
-                row_stride,
-                col_stride,
-                is_device_data,
-                device_id,
-                ctypes.c_void_p(stream_ptr),
-                self.num_projections,
-                self.density,
-                ctypes.c_uint64(self.seed & 0xFFFFFFFFFFFFFFFF),
-                self.sample_rows,
-                0,
-                center.ctypes.data,
-                scale.ctypes.data,
-                packed_offsets.ctypes.data,
-                ctypes.byref(out_cols_ptr),
-                ctypes.byref(out_weights_ptr),
-                ctypes.byref(out_total_terms),
-            )
-            if ret != 0:
-                msg = _decode_native_text(_LIB.FLC_GetLastError())
-                raise FalcataError(msg)
-            total_terms = int(out_total_terms.value)
-            if total_terms > 0:
-                packed_indices = np.ctypeslib.as_array(out_cols_ptr, shape=(total_terms,)).copy()
-                packed_weights = np.ctypeslib.as_array(out_weights_ptr, shape=(total_terms,)).copy()
-            else:
-                packed_indices = np.empty(0, dtype=np.int32)
-                packed_weights = np.empty(0, dtype=np.float64)
+            for chunk_density, chunk_k, scale_idx in scale_chunks:
+                chunk_offsets = np.empty(chunk_k + 1, dtype=np.int64)
+                out_cols_ptr = ctypes.POINTER(ctypes.c_int32)()
+                out_weights_ptr = ctypes.POINTER(ctypes.c_double)()
+                out_total_terms = ctypes.c_int64(0)
+                chunk_center = center if scale_idx == 0 else np.empty(p, dtype=np.float64)
+                chunk_scale = scale if scale_idx == 0 else np.empty(p, dtype=np.float64)
+                chunk_seed = (self.seed + scale_idx * 1_000_003) & 0xFFFFFFFFFFFFFFFF
+                try:
+                    ret = _FLC_OBLIQUE_POOL_FIT(
+                        ctypes.c_void_p(data_ptr),
+                        in_dtype_code,
+                        n,
+                        p,
+                        row_stride,
+                        col_stride,
+                        is_device_data,
+                        device_id,
+                        ctypes.c_void_p(stream_ptr),
+                        chunk_k,
+                        float(chunk_density),
+                        ctypes.c_uint64(chunk_seed),
+                        self.sample_rows,
+                        0,
+                        chunk_center.ctypes.data,
+                        chunk_scale.ctypes.data,
+                        chunk_offsets.ctypes.data,
+                        ctypes.byref(out_cols_ptr),
+                        ctypes.byref(out_weights_ptr),
+                        ctypes.byref(out_total_terms),
+                    )
+                    if ret != 0:
+                        msg = _decode_native_text(_LIB.FLC_GetLastError())
+                        raise FalcataError(msg)
+                    chunk_terms = int(out_total_terms.value)
+                    if chunk_terms > 0:
+                        idx_parts.append(np.ctypeslib.as_array(out_cols_ptr, shape=(chunk_terms,)).copy())
+                        w_parts.append(np.ctypeslib.as_array(out_weights_ptr, shape=(chunk_terms,)).copy())
+                    offset_parts.append(chunk_offsets[1:] + running_terms)
+                    running_terms += chunk_terms
+                finally:
+                    if out_cols_ptr or out_weights_ptr:
+                        _FLC_OBLIQUE_POOL_FIT_FREE(out_cols_ptr, out_weights_ptr)
         finally:
-            if out_cols_ptr or out_weights_ptr:
-                _FLC_OBLIQUE_POOL_FIT_FREE(out_cols_ptr, out_weights_ptr)
             del kept_ref
+
+        packed_offsets = np.concatenate(offset_parts)
+        if idx_parts:
+            packed_indices = np.concatenate(idx_parts)
+            packed_weights = np.concatenate(w_parts)
+        else:
+            packed_indices = np.empty(0, dtype=np.int32)
+            packed_weights = np.empty(0, dtype=np.float64)
 
         idx_views = [
             packed_indices[int(packed_offsets[j]) : int(packed_offsets[j + 1])] for j in range(self.num_projections)
@@ -940,7 +989,7 @@ class ObliquePool:
         blob = {
             "format_version": format_version,
             "num_projections": self.num_projections,
-            "density": self.density,
+            "density": list(self.density) if isinstance(self.density, tuple) else self.density,
             "seed": self.seed,
             "num_features": self.num_features_,
             "center": self.center_.tolist(),

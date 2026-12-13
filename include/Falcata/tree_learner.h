@@ -72,6 +72,12 @@ class TreeLearner {
   virtual void SetForcedSplit(const Json* forced_split_json) = 0;
 
   /*!
+   * \brief Restrict split search to a subset of raw features (length num_total_features, non-zero = allowed).
+   *        Passing an empty vector clears the restriction.
+   */
+  virtual void SetAllowedFeatures(const std::vector<uint8_t>& /*allowed_raw_mask*/) {}
+
+  /*!
   * \brief training tree model on dataset
   * \param gradients The first order gradients
   * \param hessians The second order gradients

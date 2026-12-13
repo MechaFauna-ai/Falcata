@@ -1269,6 +1269,44 @@ FALCATA_C_EXPORT int FLC_EnsembleTrainCUDA(
     double* out_stats_doubles);
 
 /*!
+ * \brief Extended ``FLC_EnsembleTrainCUDA`` adding optional per-member raw-feature masks.
+ *
+ * \param member_feature_masks Optional row-major uint8 array of shape ``(num_members, num_total_features)``
+ *                             where non-zero allows a raw feature for member ``k`` and 0 excludes it.
+ *                             Pass ``nullptr`` to allow all features for every member.
+ */
+FALCATA_C_EXPORT int FLC_EnsembleTrainCUDAEx(
+    DatasetHandle train_data,
+    const char* base_parameters,
+    int num_members,
+    const char* const* member_param_overrides,
+    const int* member_row_policies,
+    const int* member_fold_ids,
+    const double* member_row_params,
+    const int* member_row_stochastic,
+    const uint32_t* member_seeds,
+    const int* member_max_iterations,
+    const uint8_t* member_feature_masks,
+    const uint8_t* fold_ids,
+    const uint8_t* base_row_mult,
+    int shared_feature_sampling,
+    int num_iterations,
+    int early_stopping_rounds,
+    int early_stopping_mode,
+    int return_oof,
+    int oof_raw_score,
+    int valid_metric_kind,
+    BoosterHandle* out_boosters,
+    int* out_best_iterations,
+    int* out_global_best_iteration,
+    int* out_completed_iterations,
+    double* out_valid_metrics,
+    double* out_oof_preds,
+    double* out_member_train_priors,
+    int* out_stats_ints,
+    double* out_stats_doubles);
+
+/*!
  * \brief Merge K single-output boosters into one booster:
  *        strided_members == 0: margin_mean (concatenated trees with member k leaves scaled by weights[k]).
  *        strided_members == 1: per-member raw outputs (num_tree_per_iteration = K, zero-stump padded).
@@ -1403,6 +1441,43 @@ FALCATA_C_EXPORT int FLC_EnsembleTrainCPU(
     const int* member_row_stochastic,
     const uint32_t* member_seeds,
     const int* member_max_iterations,
+    const uint8_t* fold_ids,
+    const uint8_t* base_row_mult,
+    int num_iterations,
+    int early_stopping_rounds,
+    int early_stopping_mode,
+    int return_oof,
+    int oof_raw_score,
+    int valid_metric_kind,
+    BoosterHandle* out_boosters,
+    int* out_best_iterations,
+    int* out_global_best_iteration,
+    int* out_completed_iterations,
+    double* out_valid_metrics,
+    double* out_oof_preds,
+    double* out_member_train_priors,
+    int* out_stats_ints,
+    double* out_stats_doubles);
+
+/*!
+ * \brief Extended ``FLC_EnsembleTrainCPU`` adding optional per-member raw-feature masks.
+ *
+ * \param member_feature_masks Optional row-major uint8 array of shape ``(num_members, num_total_features)``
+ *                             where non-zero allows a raw feature for member ``k`` and 0 excludes it.
+ *                             Pass ``nullptr`` to allow all features for every member.
+ */
+FALCATA_C_EXPORT int FLC_EnsembleTrainCPUEx(
+    DatasetHandle train_data,
+    const char* base_parameters,
+    int num_members,
+    const char* const* member_param_overrides,
+    const int* member_row_policies,
+    const int* member_fold_ids,
+    const double* member_row_params,
+    const int* member_row_stochastic,
+    const uint32_t* member_seeds,
+    const int* member_max_iterations,
+    const uint8_t* member_feature_masks,
     const uint8_t* fold_ids,
     const uint8_t* base_row_mult,
     int num_iterations,

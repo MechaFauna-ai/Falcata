@@ -2602,7 +2602,7 @@ int FLC_RecalibratePrior(const double* preds,
   API_END();
 }
 
-int FLC_EnsembleTrainCUDA(
+int FLC_EnsembleTrainCUDAEx(
     DatasetHandle train_data,
     const char* base_parameters,
     int num_members,
@@ -2613,6 +2613,7 @@ int FLC_EnsembleTrainCUDA(
     const int* member_row_stochastic,
     const uint32_t* member_seeds,
     const int* member_max_iterations,
+    const uint8_t* member_feature_masks,
     const uint8_t* fold_ids,
     const uint8_t* base_row_mult,
     int shared_feature_sampling,
@@ -2647,6 +2648,7 @@ int FLC_EnsembleTrainCUDA(
     Log::Fatal("FLC_EnsembleTrainCUDA invalid valid_metric_kind %d.", valid_metric_kind);
   }
   const Dataset* ds = reinterpret_cast<const Dataset*>(train_data);
+  const int num_total_features = ds->num_total_features();
   std::vector<EnsembleMemberSpec> specs(static_cast<size_t>(num_members));
   for (int k = 0; k < num_members; ++k) {
     EnsembleMemberSpec& sp = specs[static_cast<size_t>(k)];
@@ -2670,6 +2672,10 @@ int FLC_EnsembleTrainCUDA(
     }
     if (member_max_iterations != nullptr) {
       sp.max_iterations = member_max_iterations[k];
+    }
+    if (member_feature_masks != nullptr && num_total_features > 0) {
+      const uint8_t* row = member_feature_masks + static_cast<size_t>(k) * static_cast<size_t>(num_total_features);
+      sp.allowed_features.assign(row, row + num_total_features);
     }
   }
   CUDAEnsembleTrainer trainer(
@@ -2725,7 +2731,8 @@ int FLC_EnsembleTrainCUDA(
   (void)train_data; (void)base_parameters; (void)num_members; (void)member_param_overrides;
   (void)member_row_policies; (void)member_fold_ids; (void)member_row_params;
   (void)member_row_stochastic; (void)member_seeds; (void)member_max_iterations;
-  (void)fold_ids; (void)base_row_mult; (void)shared_feature_sampling; (void)num_iterations;
+  (void)member_feature_masks; (void)fold_ids; (void)base_row_mult;
+  (void)shared_feature_sampling; (void)num_iterations;
   (void)early_stopping_rounds; (void)early_stopping_mode; (void)return_oof; (void)oof_raw_score;
   (void)valid_metric_kind; (void)out_boosters; (void)out_best_iterations;
   (void)out_global_best_iteration; (void)out_completed_iterations; (void)out_valid_metrics;
@@ -2733,6 +2740,45 @@ int FLC_EnsembleTrainCUDA(
   Log::Fatal("FLC_EnsembleTrainCUDA requires a CUDA build.");
 #endif  // USE_CUDA
   API_END();
+}
+
+int FLC_EnsembleTrainCUDA(
+    DatasetHandle train_data,
+    const char* base_parameters,
+    int num_members,
+    const char* const* member_param_overrides,
+    const int* member_row_policies,
+    const int* member_fold_ids,
+    const double* member_row_params,
+    const int* member_row_stochastic,
+    const uint32_t* member_seeds,
+    const int* member_max_iterations,
+    const uint8_t* fold_ids,
+    const uint8_t* base_row_mult,
+    int shared_feature_sampling,
+    int num_iterations,
+    int early_stopping_rounds,
+    int early_stopping_mode,
+    int return_oof,
+    int oof_raw_score,
+    int valid_metric_kind,
+    BoosterHandle* out_boosters,
+    int* out_best_iterations,
+    int* out_global_best_iteration,
+    int* out_completed_iterations,
+    double* out_valid_metrics,
+    double* out_oof_preds,
+    double* out_member_train_priors,
+    int* out_stats_ints,
+    double* out_stats_doubles) {
+  return FLC_EnsembleTrainCUDAEx(
+      train_data, base_parameters, num_members, member_param_overrides, member_row_policies,
+      member_fold_ids, member_row_params, member_row_stochastic, member_seeds,
+      member_max_iterations, nullptr, fold_ids, base_row_mult, shared_feature_sampling,
+      num_iterations, early_stopping_rounds, early_stopping_mode, return_oof, oof_raw_score,
+      valid_metric_kind, out_boosters, out_best_iterations, out_global_best_iteration,
+      out_completed_iterations, out_valid_metrics, out_oof_preds, out_member_train_priors,
+      out_stats_ints, out_stats_doubles);
 }
 
 int FLC_EnsembleMergeBoostersWithIntercept(
@@ -2872,7 +2918,7 @@ int FLC_EnsembleClassifyOverrides(int num_keys,
   API_END();
 }
 
-int FLC_EnsembleTrainCPU(
+int FLC_EnsembleTrainCPUEx(
     DatasetHandle train_data,
     const char* base_parameters,
     int num_members,
@@ -2883,6 +2929,7 @@ int FLC_EnsembleTrainCPU(
     const int* member_row_stochastic,
     const uint32_t* member_seeds,
     const int* member_max_iterations,
+    const uint8_t* member_feature_masks,
     const uint8_t* fold_ids,
     const uint8_t* base_row_mult,
     int num_iterations,
@@ -2908,6 +2955,7 @@ int FLC_EnsembleTrainCPU(
   CHECK_GT(num_members, 0);
   CHECK_NOTNULL(out_boosters);
   const Dataset* ds = reinterpret_cast<const Dataset*>(train_data);
+  const int num_total_features = ds->num_total_features();
   std::vector<CpuEnsembleMemberSpec> specs(static_cast<size_t>(num_members));
   for (int k = 0; k < num_members; ++k) {
     auto& sp = specs[static_cast<size_t>(k)];
@@ -2931,6 +2979,10 @@ int FLC_EnsembleTrainCPU(
     }
     if (member_max_iterations != nullptr) {
       sp.max_iterations = member_max_iterations[k];
+    }
+    if (member_feature_masks != nullptr && num_total_features > 0) {
+      const uint8_t* row = member_feature_masks + static_cast<size_t>(k) * static_cast<size_t>(num_total_features);
+      sp.allowed_features.assign(row, row + num_total_features);
     }
   }
   CpuEnsembleTrainResult res = Falcata::TrainEnsembleCPU(
@@ -2978,6 +3030,44 @@ int FLC_EnsembleTrainCPU(
     out_stats_doubles[2] = res.stats.train_ms;
   }
   API_END();
+}
+
+int FLC_EnsembleTrainCPU(
+    DatasetHandle train_data,
+    const char* base_parameters,
+    int num_members,
+    const char* const* member_param_overrides,
+    const int* member_row_policies,
+    const int* member_fold_ids,
+    const double* member_row_params,
+    const int* member_row_stochastic,
+    const uint32_t* member_seeds,
+    const int* member_max_iterations,
+    const uint8_t* fold_ids,
+    const uint8_t* base_row_mult,
+    int num_iterations,
+    int early_stopping_rounds,
+    int early_stopping_mode,
+    int return_oof,
+    int oof_raw_score,
+    int valid_metric_kind,
+    BoosterHandle* out_boosters,
+    int* out_best_iterations,
+    int* out_global_best_iteration,
+    int* out_completed_iterations,
+    double* out_valid_metrics,
+    double* out_oof_preds,
+    double* out_member_train_priors,
+    int* out_stats_ints,
+    double* out_stats_doubles) {
+  return FLC_EnsembleTrainCPUEx(
+      train_data, base_parameters, num_members, member_param_overrides, member_row_policies,
+      member_fold_ids, member_row_params, member_row_stochastic, member_seeds,
+      member_max_iterations, nullptr, fold_ids, base_row_mult, num_iterations,
+      early_stopping_rounds, early_stopping_mode, return_oof, oof_raw_score,
+      valid_metric_kind, out_boosters, out_best_iterations, out_global_best_iteration,
+      out_completed_iterations, out_valid_metrics, out_oof_preds, out_member_train_priors,
+      out_stats_ints, out_stats_doubles);
 }
 
 int FLC_FitNonNegativeRidge(

@@ -355,6 +355,13 @@ class GBDT : public GBDTBase {
     return valid_score_updater_[valid_idx]->score();
   }
 
+  /*! \brief Restrict the underlying tree learner to a subset of raw features (empty clears restriction). */
+  void SetAllowedFeatures(const std::vector<uint8_t>& allowed_raw_mask) {
+    if (tree_learner_ != nullptr) {
+      tree_learner_->SetAllowedFeatures(allowed_raw_mask);
+    }
+  }
+
   /*!
   * \brief Get number of prediction for one data
   * \param start_iteration Start index of the iteration to predict
