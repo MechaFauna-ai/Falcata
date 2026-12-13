@@ -1,7 +1,7 @@
 site_name: Falcata
 site_description: >-
   CUDA-native gradient boosted decision trees and random forests for NVIDIA GPUs
-site_url: https://mechafauna-ai.github.io/Falcata/
+site_url: https://docs.mechafauna.ai/Falcata/
 repo_name: MechaFauna-ai/Falcata
 repo_url: https://github.com/MechaFauna-ai/Falcata
 edit_uri: edit/master/docs/
