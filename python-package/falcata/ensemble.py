@@ -728,6 +728,7 @@ class Ensemble:
         self._is_focal: bool = obj_str in _FOCAL_OBJECTIVES or float(self.params.get("focal_gamma", 0.0)) > 0.0
         self._sigmoid: float = float(_get_param_by_aliases(self.params, "sigmoid", 1.0))
         self._member_sigmoids: List[float] = []
+        self._member_is_rf: List[bool] = []
 
     def _resolve_overrides(self) -> Tuple[List[Dict[str, Any]], Dict[str, str]]:
         k = self.members_spec.k
@@ -1053,11 +1054,18 @@ class Ensemble:
         for pos, orig_idx in enumerate(order):
             inv_order[orig_idx] = pos
 
+        base_boost_all = str(_get_param_by_aliases(self.params, "boosting", "gbdt")).strip().lower()
+        member_is_rf: List[bool] = [
+            str(_get_param_by_aliases(per_member_ov[i], "boosting", base_boost_all)).strip().lower()
+            in ("rf", "random_forest")
+            for i in range(k)
+        ]
         self.boosters_ = [res["boosters"][inv_order[i]] for i in range(k)]
         self.member_overrides_ = per_member_ov
         self.best_iterations_ = [res["best_iterations"][inv_order[i]] for i in range(k)]
         self.train_priors_ = [res["member_train_priors"][inv_order[i]] for i in range(k)]
         self._member_sigmoids = member_sigmoids
+        self._member_is_rf = member_is_rf
         self.global_best_iteration_ = res["global_best_iteration"]
         if res["valid_metrics"] is not None:
             self.valid_metrics_ = res["valid_metrics"][:, inv_order]
@@ -1226,23 +1234,38 @@ class Ensemble:
             )
             self._merged_strided_cache[use_best_iteration] = strided_bst
 
-        fused = self._try_fused_cuda_predict_agg(
-            strided_bst=strided_bst,
-            X=X,
-            num_members=k,
-            agg_mode=agg_mode,
-            raw_score=raw_score,
-            weights=w_arr,
-            deltas=deltas,
-            sigmoids=sigmoids,
-            kwargs=kwargs,
-        )
-        if fused is not None:
-            return fused
+        rf_iter_range = has_iter_range and any(self._member_is_rf)
+        if not rf_iter_range:
+            fused = self._try_fused_cuda_predict_agg(
+                strided_bst=strided_bst,
+                X=X,
+                num_members=k,
+                agg_mode=agg_mode,
+                raw_score=raw_score,
+                weights=w_arr,
+                deltas=deltas,
+                sigmoids=sigmoids,
+                kwargs=kwargs,
+            )
+            if fused is not None:
+                return fused
 
         raw_mat = np.asarray(strided_bst.predict(X, raw_score=True, **kwargs), dtype=np.float64)
         if raw_mat.ndim == 1:
             raw_mat = raw_mat.reshape(-1, k)
+        if rf_iter_range:
+            # Strided RF members pre-scale every tree by 1 / total_j; rescale to average over the requested slice.
+            raw_mat = raw_mat.copy()
+            s_idx = max(0, int(start_iter or 0))
+            n_req = int(num_iter) if (num_iter is not None and int(num_iter) > 0) else None
+            for j in range(k):
+                if not self._member_is_rf[j]:
+                    continue
+                total_j = niters[j] if (niters is not None and niters[j] > 0) else self.boosters_[j].num_trees()
+                end_j = min(total_j, s_idx + n_req) if n_req is not None else total_j
+                used_j = max(0, end_j - s_idx)
+                if used_j > 0 and used_j != total_j:
+                    raw_mat[:, j] *= float(total_j) / float(used_j)
         return _aggregate_predictions_cpu(
             raw_mat,
             agg_mode=agg_mode,

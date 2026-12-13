@@ -135,6 +135,13 @@ def test_cuda_ensemble_rf_and_ert_exact_oof_parity(objective, extra_trees):
     if objective == "regression":
         expected_pred = np.mean([b.predict(X[:64]) for b in ens.boosters_], axis=0)
         np.testing.assert_allclose(merged.predict(X[:64]), expected_pred, rtol=1e-10, atol=1e-10)
+        # Iteration-range predict on RF Ensemble must average over the requested slice, not full num_trees.
+        p_1 = ens.predict(X[:64], num_iteration=1)
+        exp_1 = np.mean([b.predict(X[:64], num_iteration=1) for b in ens.boosters_], axis=0)
+        np.testing.assert_allclose(p_1, exp_1, rtol=1e-10, atol=1e-10)
+        p_slice = ens.predict(X[:64], start_iteration=2, num_iteration=3, members=True)
+        exp_slice = np.column_stack([b.predict(X[:64], start_iteration=2, num_iteration=3) for b in ens.boosters_])
+        np.testing.assert_allclose(p_slice, exp_slice, rtol=1e-10, atol=1e-10)
 
 
 @cuda_only
