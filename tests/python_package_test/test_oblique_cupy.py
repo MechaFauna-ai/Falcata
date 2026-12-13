@@ -127,3 +127,12 @@ def test_cupy_explicit_float16_output_dtype():
     assert dev_out.dtype == cp.float16
     assert dev_out.shape == (64, 28)
     np.testing.assert_allclose(cp.asnumpy(dev_out), cpu_out, rtol=2e-3, atol=2e-3, equal_nan=True)
+
+
+def test_cupy_explicit_int64_output_preserves_original_precision():
+    host = np.array([[16_777_217, 33_554_433, 5], [16_777_219, -16_777_217, 10]], dtype=np.int64)
+    pool = flc.ObliquePool(num_projections=4, density=2.0, seed=5).fit(host)
+    dev_out = pool.transform(cp.asarray(host), dtype=cp.int64)
+    assert dev_out.dtype == cp.int64
+    assert dev_out.shape == (2, 7)
+    np.testing.assert_array_equal(cp.asnumpy(dev_out)[:, :3], host)

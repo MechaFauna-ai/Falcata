@@ -628,6 +628,13 @@ void ObliqueGatherSampleRowsCUDA(const void* data,
   ScopedCudaDevice dev_guard(resolved_device);
   CheckCUDADeviceSupportsThisBuild(resolved_device);
   cudaStream_t stream = reinterpret_cast<cudaStream_t>(cuda_stream);
+  cudaStreamCaptureStatus capture_status = cudaStreamCaptureStatusNone;
+  const cudaError_t cap_err = cudaStreamIsCapturing(stream, &capture_status);
+  if (cap_err == cudaSuccess && capture_status != cudaStreamCaptureStatusNone) {
+    Log::Fatal("FLC_ObliquePoolFit: cannot run while cuda_stream is capturing a CUDA graph");
+  } else if (cap_err != cudaSuccess) {
+    (void)cudaGetLastError();
+  }
 
   ScopedDeviceBuffer d_indices;
   const int64_t* d_indices_ptr = nullptr;

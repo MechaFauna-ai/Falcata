@@ -783,7 +783,7 @@ class ObliquePool:
             raise FalcataError(msg)
         return augmented
 
-    def _transform_cuda_native(self, matrix: Any, out_dtype: np.dtype) -> Any:
+    def _transform_cuda_native(self, matrix: Any, out_dtype: np.dtype, *, copy_orig: int = 1) -> Any:
         if _FLC_OBLIQUE_TRANSFORM_CUDA is None:
             raise RuntimeError("FLC_ObliqueTransformCUDA native symbol is unavailable")
         if out_dtype == np.dtype(np.float32):
@@ -806,7 +806,8 @@ class ObliquePool:
         ) = _prepare_cuda_input(matrix)
 
         offsets, indices, weights_f32, center_f32, scale_f32 = self._get_cpu_packed_metadata(p)
-        out_arr, out_ptr = _allocate_cuda_output(matrix, (n, p + self.num_projections), out_dtype)
+        out_cols = (p if copy_orig else 0) + self.num_projections
+        out_arr, out_ptr = _allocate_cuda_output(matrix, (n, out_cols), out_dtype)
 
         ret = _FLC_OBLIQUE_TRANSFORM_CUDA(
             ctypes.c_void_p(data_ptr),
@@ -821,7 +822,7 @@ class ObliquePool:
             weights_f32.ctypes.data,
             center_f32.ctypes.data,
             scale_f32.ctypes.data,
-            1,
+            copy_orig,
             out_dtype_code,
             ctypes.c_void_p(out_ptr),
             device_id,
@@ -868,10 +869,23 @@ class ObliquePool:
         matrix = _dataframe_to_numpy(X) if is_dataframe else X
         if _is_cuda_array(matrix):
             native_out_dtype, cast_dtype = _resolve_out_dtype_for_cuda(matrix, dtype)
-            out_arr = self._transform_cuda_native(matrix, native_out_dtype)
-            if cast_dtype is not None:
-                out_arr = _cast_cuda_output(out_arr, cast_dtype)
-            return out_arr
+            if cast_dtype is None:
+                return self._transform_cuda_native(matrix, native_out_dtype, copy_orig=1)
+            # Explicit non-float32/float64 output dtype (e.g. float16, int64):
+            # compute projections natively on device (copy_orig=0) and cast original columns directly
+            # so wide integer values (e.g. int64 > 2^24) do not lose precision via float32.
+            z_dev = self._transform_cuda_native(matrix, np.dtype(np.float32), copy_orig=0)
+            orig_cast = _cast_cuda_output(matrix, cast_dtype)
+            z_cast = _cast_cuda_output(z_dev, cast_dtype)
+            if _is_cupy_array(matrix):
+                cupy_dev: Any = matrix.device
+                with cupy_dev:
+                    return _cupy.concatenate([orig_cast, z_cast], axis=1)
+            if _is_torch_tensor(matrix):
+                import torch  # noqa: PLC0415
+
+                return torch.cat([orig_cast, z_cast], dim=1)
+            raise TypeError(f"Unsupported CUDA array type for explicit cast concatenation: {type(matrix).__name__}")
 
         if not isinstance(matrix, np.ndarray):
             matrix = np.asarray(matrix)
