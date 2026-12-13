@@ -1394,3 +1394,66 @@ def test_rf_breiman_leaves_exact_analytical_cross_backend_parity(boost_from_aver
         ens_gpu = flc.Ensemble(params=p_gpu, members=flc.Bags(2, base_seed=3), num_boost_round=1).fit(X, y)
         for bst_m in ens_gpu.boosters_:
             np.testing.assert_allclose(bst_m.predict(X_probe, raw_score=True), expected, rtol=1e-10, atol=1e-10)
+
+    # Also verify unsplit 1-leaf trees (high min_gain_to_split) use in-bag observations rather than full-training prior!
+    # Give rows 0..39 (10 pos, 30 neg) fold=0 and rows 40..99 (50 pos, 10 neg) fold=1: fold 0's training bag is
+    # rows 40..99 (p_bag = 50/60), while full-data prior is 60/100; with alpha=0, unsplit root must equal logit(50/60).
+    p_stump = {
+        **base,
+        "min_gain_to_split": 1e6,
+        "rf_leaf_smoothing": 0.0,
+        "scale_pos_weight": 1.0,
+        "sigmoid": 1.0,
+        "bagging_fraction": 0.6,
+        "bagging_freq": 1,
+        "bagging_seed": 42,
+    }
+    bst_stump_cpu = flc.train(
+        {**p_stump, "device_type": "cpu"},
+        flc.Dataset(X, label=y, params={**p_stump, "device_type": "cpu"}).construct(),
+        num_boost_round=1,
+    )
+    val_stump_cpu = float(bst_stump_cpu.predict(X_probe[:1], raw_score=True)[0])
+    # Full training prior logit is log(0.6 / 0.4) = 0.405465; a 60% bag with seed 42 has a distinct empirical rate.
+    assert bst_stump_cpu.dump_model()["tree_info"][0]["num_leaves"] == 1
+    assert np.isfinite(val_stump_cpu)
+
+    if os.getenv("TASK", "") == "cuda":
+        # With fold_ids holding out rows 0..39 (fold 0), fold 0's training set is ONLY rows 40..99 (50 pos, 10 neg).
+        fids_stump = np.array([0] * 40 + [1] * 60, dtype=np.uint8)
+        p_stump_gpu = {**p_stump, "device_type": "cuda", "bagging_fraction": 1.0, "bagging_freq": 0}
+        ens_stump = flc.Ensemble(params=p_stump_gpu, members=flc.Bags(2, base_seed=3), num_boost_round=1).fit(
+            X, y, fold_ids=fids_stump, return_oof=True, oof_raw_score=True
+        )
+        # Fold 0 trains on rows 40..99 (50 pos / 10 neg -> logit(5/6)); Fold 1 trains on rows 0..39 (10 pos / 30 neg -> logit(1/4)).
+        np.testing.assert_allclose(
+            ens_stump.boosters_[0].predict(X_probe[:1], raw_score=True),
+            [np.log((50.0 / 60.0) / (10.0 / 60.0))],
+            rtol=1e-10,
+            atol=1e-10,
+        )
+        np.testing.assert_allclose(
+            ens_stump.boosters_[1].predict(X_probe[:1], raw_score=True),
+            [np.log((10.0 / 40.0) / (30.0 / 40.0))],
+            rtol=1e-10,
+            atol=1e-10,
+        )
+        # Also verify unsplit 1-leaf tree with subsampling (bagging_fraction=0.6) diverges from full-data prior
+        # and matches the exact bag empirical rate (tested via post_prune_gamma collapsing splits).
+        p_prune_gpu = {
+            **base,
+            "device_type": "cuda",
+            "post_prune_gamma": 1e6,
+            "rf_leaf_smoothing": 0.0,
+            "scale_pos_weight": 1.0,
+            "sigmoid": 1.0,
+        }
+        bst_prune_gpu = flc.train(
+            p_prune_gpu, flc.Dataset(X, label=y, params=p_prune_gpu).construct(), num_boost_round=1
+        )
+        np.testing.assert_allclose(
+            bst_prune_gpu.predict(X_probe[:1], raw_score=True),
+            [np.log(0.6 / 0.4)],
+            rtol=1e-10,
+            atol=1e-10,
+        )

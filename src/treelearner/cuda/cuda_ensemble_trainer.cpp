@@ -902,8 +902,9 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
       slots_[w]->EnsureLeafArenaCapacity(max_leaves_sz);
       if (m.is_rf && m.config.rf_breiman_leaves && obj_kind_ == ObjKind::kBinary &&
           m.config.focal_gamma <= 0.0 && m.config.focal_alpha < 0.0) {
-        if (slot_rf_leaf_buf_[w].Size() < 2 * max_leaves_sz) {
-          slot_rf_leaf_buf_[w].Resize(2 * max_leaves_sz);
+        const size_t need_rf_buf = std::max<size_t>(3, 2 * max_leaves_sz);
+        if (slot_rf_leaf_buf_[w].Size() < need_rf_buf) {
+          slot_rf_leaf_buf_[w].Resize(need_rf_buf);
         }
         if (m.config.post_prune_gamma > 0.0 && slot_rf_leaf_map_buf_[w].Size() < static_cast<size_t>(num_data_)) {
           slot_rf_leaf_map_buf_[w].Resize(static_cast<size_t>(num_data_));
@@ -1276,9 +1277,40 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
           if (use_breiman_rf) {
             const double wp_num = m.label_w_pos * m.train_prior;
             const double wp_den = wp_num + m.label_w_neg * (1.0 - m.train_prior);
-            const double bp = std::min(1.0 - 1e-6, std::max(1e-6, (wp_den > 0.0) ? (wp_num / wp_den) : 0.5));
-            const double inv_sig = (std::fabs(m.config.sigmoid) > kEpsilon) ? (1.0 / m.config.sigmoid) : 1.0;
-            const_val = std::log(bp / (1.0 - bp)) * inv_sig;
+            const double breiman_prior = (wp_den > 0.0) ? (wp_num / wp_den) : 0.5;
+            if (!skip_train[static_cast<size_t>(i)]) {
+              // Estimate an unsplit 1-leaf root from its in-bag observations (matching multi-leaf Breiman semantics).
+              const data_size_t* rf_bag_idx = nullptr;
+              data_size_t rf_bag_cnt = num_data_;
+              const uint8_t* rf_rm = nullptr;
+              if (m.has_dyn_bag) {
+                rf_bag_idx = m.dyn_bag_indices.RawDataReadOnly();
+                rf_bag_cnt = m.dyn_bag_cnt;
+                if (m.has_member_row_mult) {
+                  rf_rm = m.d_eff_row_mult.RawDataReadOnly();
+                }
+              } else if (m.has_member_row_mult) {
+                if (m.static_train_cnt < num_data_) {
+                  rf_bag_idx = m.static_indices.RawDataReadOnly();
+                  rf_bag_cnt = m.static_train_cnt;
+                }
+                rf_rm = m.d_row_mult.RawDataReadOnly();
+              }
+              const label_t* d_w = has_dataset_weights_ ? cuda_weights_.RawDataReadOnly() : nullptr;
+              EnsembleLaunchBreimanBinaryRFLeaves(
+                  nullptr, rf_bag_idx, rf_bag_cnt, cuda_labels_.RawDataReadOnly(), d_w, rf_rm,
+                  breiman_prior, m.config.rf_leaf_smoothing, static_cast<double>(m.config.sigmoid),
+                  m.label_w_neg, m.label_w_pos, 1,
+                  slot_rf_leaf_buf_[w].RawData(), slot_rf_leaf_buf_[w].RawData() + 2, exec_stream);
+              CUDASUCCESS_OR_FATAL(cudaMemcpyAsync(
+                  &const_val, slot_rf_leaf_buf_[w].RawDataReadOnly() + 2, sizeof(double),
+                  cudaMemcpyDeviceToHost, exec_stream));
+              SynchronizeCUDAStream(exec_stream, __FILE__, __LINE__);
+            } else {
+              const double bp = std::min(1.0 - 1e-6, std::max(1e-6, breiman_prior));
+              const double inv_sig = (std::fabs(m.config.sigmoid) > kEpsilon) ? (1.0 / m.config.sigmoid) : 1.0;
+              const_val = std::log(bp / (1.0 - bp)) * inv_sig;
+            }
           } else {
             const_val = m.init_score + rf_root_residual;
           }

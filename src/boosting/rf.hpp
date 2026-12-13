@@ -107,6 +107,7 @@ class RF : public GBDT {
     #endif  // USE_CUDA
     // not shrinkage rate for the RF
     shrinkage_rate_ = 1.0f;
+    breiman_stats_cached_ = false;
   }
 
   void SetRowMult(const uint8_t* row_mult, data_size_t num_data) override {
@@ -114,6 +115,7 @@ class RF : public GBDT {
       Log::Fatal("Cannot change row_mult on boosting=rf after trees have already been trained");
     }
     GBDT::SetRowMult(row_mult, num_data);
+    breiman_stats_cached_ = false;
     ResetForest(true);
     Boosting();
   }
@@ -122,6 +124,7 @@ class RF : public GBDT {
     const std::vector<const Metric*>& training_metrics) override {
     SyncTrainScore();
     ResetForest();
+    breiman_stats_cached_ = false;
     GBDT::ResetTrainingData(train_data, objective_function, training_metrics);
     if (iter_ + num_init_iteration_ > 0) {
       for (int cur_tree_id = 0; cur_tree_id < num_tree_per_iteration_; ++cur_tree_id) {
@@ -266,9 +269,9 @@ class RF : public GBDT {
         }
         #endif  // USE_CUDA
         const bool use_breiman = IsBreimanBinaryRF();
-        if (use_breiman && grown) {
+        if (use_breiman) {
           ApplyBreimanBinaryRFLeaves(tree_learner_.get(), new_tree.get(), cur_tree_id,
-                                     bag_data_indices.data(), bag_data_cnt);
+                                     bag_data_indices.data(), bag_data_cnt, grown);
         } else {
           if (grown) {
             tree_learner_->RenewTreeOutput(new_tree.get(), objective_function_, residual_getter,
@@ -617,8 +620,9 @@ class RF : public GBDT {
         }
         // the slot's partition still holds this tree's leaves: no slot grows a second tree before its group is used up
         const bool use_breiman = IsBreimanBinaryRF();
-        if (use_breiman && round.bag_cnt > 0 && train_data_->num_features() > 0) {
-          ApplyBreimanBinaryRFLeaves(learner, new_tree.get(), cur_tree_id, nullptr, round.bag_cnt);
+        const bool grown_slot = round.bag_cnt > 0 && train_data_->num_features() > 0;
+        if (use_breiman) {
+          ApplyBreimanBinaryRFLeaves(learner, new_tree.get(), cur_tree_id, nullptr, round.bag_cnt, grown_slot);
         } else {
           if (round.bag_cnt > 0 && train_data_->num_features() > 0) {
             learner->RenewTreeOutput(new_tree.get(), objective_function_, residual_getter,
@@ -892,7 +896,7 @@ class RF : public GBDT {
   }
 
   void ApplyBreimanBinaryRFLeaves(TreeLearner* learner, Tree* tree, int /*cur_tree_id*/,
-                                  const data_size_t* bag_indices, data_size_t bag_cnt) const {
+                                  const data_size_t* bag_indices, data_size_t bag_cnt, bool grown) const {
     if (tree == nullptr || tree->num_leaves() <= 0) {
       return;
     }
@@ -909,8 +913,8 @@ class RF : public GBDT {
       double w_pos = 1.0;
       double sum_pos = 0.0;
       double sum_neg = 0.0;
-      data_size_t cnt_pos = 0;
-      data_size_t cnt_neg = 0;
+      double cnt_pos = 0.0;
+      double cnt_neg = 0.0;
       if (labels != nullptr) {
         for (data_size_t i = 0; i < num_data_; ++i) {
           const uint8_t rm = (base_rm != nullptr) ? base_rm[i] : 1u;
@@ -918,19 +922,27 @@ class RF : public GBDT {
           double w = (weights != nullptr) ? static_cast<double>(weights[i]) : 1.0;
           if (rm > 1u) w *= static_cast<double>(rm);
           if (labels[i] > 0) {
-            ++cnt_pos;
+            cnt_pos += 1.0;
             sum_pos += w;
           } else {
-            ++cnt_neg;
+            cnt_neg += 1.0;
             sum_neg += w;
           }
         }
       }
-      if (config_->is_unbalance && cnt_pos > 0 && cnt_neg > 0) {
+      if (Network::num_machines() > 1) {
+        std::vector<double> global_stats = {sum_pos, sum_neg, cnt_pos, cnt_neg};
+        global_stats = Network::GlobalSum(&global_stats);
+        sum_pos = global_stats[0];
+        sum_neg = global_stats[1];
+        cnt_pos = global_stats[2];
+        cnt_neg = global_stats[3];
+      }
+      if (config_->is_unbalance && cnt_pos > 0.0 && cnt_neg > 0.0) {
         if (cnt_pos > cnt_neg) {
-          w_neg = static_cast<double>(cnt_pos) / static_cast<double>(cnt_neg);
+          w_neg = cnt_pos / cnt_neg;
         } else {
-          w_pos = static_cast<double>(cnt_neg) / static_cast<double>(cnt_pos);
+          w_pos = cnt_neg / cnt_pos;
         }
       }
       w_pos *= static_cast<double>(config_->scale_pos_weight);
@@ -946,7 +958,7 @@ class RF : public GBDT {
       breiman_stats_cached_ = true;
     }
     const double sig = static_cast<double>(config_->sigmoid);
-    if (tree->num_leaves() <= 1) {
+    if (!grown) {
       const double bp = std::min(1.0 - 1e-6, std::max(1e-6, breiman_prior_));
       const double inv_sig = (std::fabs(sig) > kEpsilon) ? (1.0 / sig) : 1.0;
       tree->SetLeafOutput(0, std::log(bp / (1.0 - bp)) * inv_sig);

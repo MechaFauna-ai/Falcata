@@ -373,7 +373,7 @@ __global__ void EnsembleBreimanAccumLeafKernel(
   if (rm == 0u) {
     return;
   }
-  const int leaf = __ldg(row_to_leaf + row);
+  const int leaf = (num_leaves == 1) ? 0 : __ldg(row_to_leaf + row);
   if (leaf < 0 || leaf >= num_leaves) {
     return;
   }
@@ -424,7 +424,7 @@ void EnsembleLaunchBreimanBinaryRFLeaves(
   CUDASUCCESS_OR_FATAL(cudaMemsetAsync(scratch_2l, 0, sizeof(double) * 2 * static_cast<size_t>(num_leaves), stream));
   double* sum_wy = scratch_2l;
   double* sum_w = scratch_2l + num_leaves;
-  if (bag_cnt > 0 && row_to_leaf != nullptr) {
+  if (bag_cnt > 0 && (num_leaves == 1 || row_to_leaf != nullptr)) {
     const int blocks = CUDABlockCount(bag_cnt, kEnsembleBlock);
     EnsembleBreimanAccumLeafKernel<<<blocks, kEnsembleBlock, 0, stream>>>(
         row_to_leaf, bag_indices, bag_cnt, labels, data_weights, row_mult,
