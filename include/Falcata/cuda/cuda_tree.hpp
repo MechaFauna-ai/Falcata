@@ -130,6 +130,10 @@ struct CUDATreeHostSplit {
   int num_cat_threshold = 0;
   std::vector<uint32_t> cat_bitset;
   std::vector<uint32_t> cat_bitset_inner;
+  /*! \brief sparse oblique split payload: non-empty selects oblique split replay. */
+  std::vector<int> oblique_features;
+  std::vector<double> oblique_weights;
+  std::vector<double> oblique_imputes;
 };
 
 /*! \brief Refcounted device memory slab for sub-allocating retained per-tree arrays

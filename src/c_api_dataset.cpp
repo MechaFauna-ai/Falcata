@@ -424,15 +424,30 @@ static inline void PushColumnRangeTyped(const ColumnArrayDesc& col, const Datase
 
       if (handle.raw_data != nullptr) {
         float* raw = handle.raw_data + cur;
+        double* raw_d = (handle.raw_data_double != nullptr) ? (handle.raw_data_double + cur) : nullptr;
+        const double kNaN64 = std::numeric_limits<double>::quiet_NaN();
         if (mask == nullptr) {
           for (data_size_t k = 0; k < cnt; ++k) {
-            raw[k] = static_cast<float>(ConvertColumnVal<T, IsHalf, IsBool>(get_elem(cur + k), neg_is_na));
+            const double dv = ConvertColumnVal<T, IsHalf, IsBool>(get_elem(cur + k), neg_is_na);
+            raw[k] = static_cast<float>(dv);
+            if (raw_d != nullptr) {
+              raw_d[k] = dv;
+            }
           }
         } else {
           for (data_size_t k = 0; k < cnt; ++k) {
-            raw[k] = (mask[k] != 0)
-                         ? kNaNF
-                         : static_cast<float>(ConvertColumnVal<T, IsHalf, IsBool>(get_elem(cur + k), neg_is_na));
+            if (mask[k] != 0) {
+              raw[k] = kNaNF;
+              if (raw_d != nullptr) {
+                raw_d[k] = kNaN64;
+              }
+            } else {
+              const double dv = ConvertColumnVal<T, IsHalf, IsBool>(get_elem(cur + k), neg_is_na);
+              raw[k] = static_cast<float>(dv);
+              if (raw_d != nullptr) {
+                raw_d[k] = dv;
+              }
+            }
           }
         }
       }
@@ -966,6 +981,9 @@ static void PushCSCDirect(Dataset* dataset, const void* col_ptr, const int32_t* 
         if (handle.raw_data != nullptr) {
           handle.raw_data[row_idx] = static_cast<float>(val);
         }
+        if (handle.raw_data_double != nullptr) {
+          handle.raw_data_double[row_idx] = val;
+        }
       }
       if (buf_cnt > 0) {
         handle.target->PushIndexedBlock(tid, buf_cnt, row_buf, bin_buf);
@@ -982,12 +1000,18 @@ static void PushCSCDirect(Dataset* dataset, const void* col_ptr, const int32_t* 
         if (handle.raw_data != nullptr) {
           std::fill_n(handle.raw_data + r0, cnt, 0.0f);
         }
+        if (handle.raw_data_double != nullptr) {
+          std::fill_n(handle.raw_data_double + r0, cnt, 0.0);
+        }
         while (k < end && indices[k] < r1) {
           const data_size_t r = indices[k];
           const double val = static_cast<double>(data_typed[k]);
           bins[r - r0] = handle.EncodeValue(val);
           if (handle.raw_data != nullptr) {
             handle.raw_data[r] = static_cast<float>(val);
+          }
+          if (handle.raw_data_double != nullptr) {
+            handle.raw_data_double[r] = val;
           }
           ++k;
         }
@@ -2918,10 +2942,15 @@ void DatasetCreateFromArrowChunkedArray(ArrowChunkedArray& chunked_array,
               }
               if (handle.raw_data != nullptr) {
                 float* raw = handle.raw_data + cur;
+                double* raw_d = (handle.raw_data_double != nullptr) ? (handle.raw_data_double + cur) : nullptr;
                 for (data_size_t k = 0; k < cnt; ++k) {
-                  raw[k] = (!has_nulls || ArrowBitGet(validity, bit_off + local0 + k))
-                               ? static_cast<float>(ArrowBitGet(bits, bit_off + local0 + k))
-                               : static_cast<float>(kNaN);
+                  const double dv = (!has_nulls || ArrowBitGet(validity, bit_off + local0 + k))
+                                        ? static_cast<double>(ArrowBitGet(bits, bit_off + local0 + k))
+                                        : kNaN;
+                  raw[k] = static_cast<float>(dv);
+                  if (raw_d != nullptr) {
+                    raw_d[k] = dv;
+                  }
                 }
               }
             } else {
@@ -2964,16 +2993,25 @@ void DatasetCreateFromArrowChunkedArray(ArrowChunkedArray& chunked_array,
               }
               if (handle.raw_data != nullptr) {
                 float* raw = handle.raw_data + cur;
+                double* raw_d = (handle.raw_data_double != nullptr) ? (handle.raw_data_double + cur) : nullptr;
                 // Cast via double to match PushOneValue's ArrowT->double->float rounding for 64-bit ints.
                 if (!has_nulls) {
                   for (data_size_t k = 0; k < cnt; ++k) {
-                    raw[k] = static_cast<float>(static_cast<double>(ptr[k]));
+                    const double dv = static_cast<double>(ptr[k]);
+                    raw[k] = static_cast<float>(dv);
+                    if (raw_d != nullptr) {
+                      raw_d[k] = dv;
+                    }
                   }
                 } else {
                   for (data_size_t k = 0; k < cnt; ++k) {
-                    raw[k] = ArrowBitGet(validity, bit_off + local0 + k)
-                                 ? static_cast<float>(static_cast<double>(ptr[k]))
-                                 : static_cast<float>(kNaN);
+                    const double dv = ArrowBitGet(validity, bit_off + local0 + k)
+                                          ? static_cast<double>(ptr[k])
+                                          : kNaN;
+                    raw[k] = static_cast<float>(dv);
+                    if (raw_d != nullptr) {
+                      raw_d[k] = dv;
+                    }
                   }
                 }
               }

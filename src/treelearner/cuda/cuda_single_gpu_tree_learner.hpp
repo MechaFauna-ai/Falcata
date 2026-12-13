@@ -28,6 +28,7 @@
 
 #include "cuda_gradient_discretizer.hpp"
 #include "cuda_oblivious_tree.hpp"
+#include "cuda_sparse_oblique.hpp"
 #include "../serial_tree_learner.h"
 
 namespace Falcata {
@@ -331,6 +332,7 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
     int discretizer = 0;
     uint32_t extra_trees = 0;
     uint64_t honest = 0;
+    uint64_t sparse_oblique = 0;
   };
   TreeCounters tree_counters() const;
   void SetTreeCounters(const TreeCounters& counters);
@@ -360,9 +362,10 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
 
   void BeforeTrain() override;
 
-  // ---- linear tree support ----
+  // ---- linear tree & sparse oblique raw-feature support ----
   // Upload raw (un-binned) numerical feature columns to the GPU (feature-major).
-  // Only done when config_->linear_tree is set; mirrors the host Dataset::raw_data_.
+  // Used when config_->linear_tree or config_->split_axis=="sparse_oblique"; mirrors host Dataset::raw_data_.
+  void InitRawDataCUDA(const Dataset* train_data);
   void InitLinearTreeCUDA(const Dataset* train_data);
   // Fit a linear model (const + sum coeff*rawfeat) at each leaf of the just-built
   // tree, matching the CPU LinearTreeLearner. Heavy XtHX/Xtg accumulation runs on
@@ -1340,6 +1343,9 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
   // native GPU oblivious (symmetric) tree trainer (lazily constructed when tree_growth=oblivious)
   std::unique_ptr<CUDAObliviousTreeTrainer> cuda_oblivious_trainer_;
   uint64_t cuda_oblivious_tree_counter_ = 0;
+  // native GPU per-node sparse oblique tree trainer (lazily constructed when split_axis=sparse_oblique)
+  std::unique_ptr<CUDASparseObliqueTrainer> cuda_sparse_oblique_trainer_;
+  uint64_t cuda_sparse_oblique_tree_counter_ = 0;
 
   std::vector<int> leaf_best_split_feature_;
   // FALCATA_DEBUG=bynode only: the per-node feature mask each leaf was last searched with
@@ -1477,6 +1483,7 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
   // cuda_raw_data_[col * num_data_ + row]. col indexes numerical features in
   // dataset feature order (== host Dataset::numeric_feature_map_ order).
   CUDAVector<float> cuda_raw_data_;
+  CUDAVector<double> cuda_raw_data_double_;
   int num_numeric_features_ = 0;
   // inner feature index -> numeric column in cuda_raw_data_ (-1 if categorical)
   std::vector<int> inner_feature_to_numeric_col_;

@@ -404,6 +404,10 @@ std::string GBDT::ModelToIfElse(int num_iteration) const {
       Log::Fatal("if-else model export does not support linear trees (linear_tree=true). "
                  "Use native Falcata prediction instead.");
     }
+    if (tree->num_oblique() > 0) {
+      Log::Fatal("if-else model export does not support sparse oblique trees (split_axis=sparse_oblique). "
+                 "Use native Falcata prediction instead.");
+    }
   }
   std::stringstream str_buf;
   Common::C_stringstream(str_buf);

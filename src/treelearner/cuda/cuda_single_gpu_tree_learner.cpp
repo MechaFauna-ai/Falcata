@@ -395,6 +395,8 @@ void CUDASingleGPUTreeLearner::Init(const Dataset* train_data, bool is_constant_
 
   if (config_->linear_tree) {
     InitLinearTreeCUDA(train_data_);
+  } else if (config_->split_axis == std::string("sparse_oblique")) {
+    InitRawDataCUDA(train_data_);
   }
   colmajor_fill_pending_ = cuda_histogram_constructor_->ColMajorFillApplicable();
   colmajor_fill_trees_seen_ = 0;
@@ -1515,7 +1517,8 @@ const int* CUDASingleGPUTreeLearner::CUDATrainingLeafMap() const {
 }
 
 bool CUDASingleGPUTreeLearner::HybridGrowthUsable() const {
-  if (config_->tree_growth == std::string("oblivious")) {
+  if (config_->tree_growth == std::string("oblivious") ||
+      config_->split_axis == std::string("sparse_oblique")) {
     return false;
   }
   // Insufficient fixed shared memory: the existing classic per-pair kernels are deterministic for every layout.
@@ -1690,7 +1693,8 @@ void CUDASingleGPUTreeLearner::RefreshSeqEvalRowDataCompatible() {
 }
 
 bool CUDASingleGPUTreeLearner::SeqEvalScoreUsable() const {
-  if (config_->tree_growth == std::string("oblivious")) {
+  if (config_->tree_growth == std::string("oblivious") ||
+      config_->split_axis == std::string("sparse_oblique")) {
     return false;
   }
   if (!FalcataPlan::Get().seq_eval_score || !seq_eval_row_data_compatible_ || num_data_ <= 0) {
@@ -7200,6 +7204,49 @@ Tree* CUDASingleGPUTreeLearner::Train(const score_t* gradients,
     tree_in_progress_ = false;
     return tree.release();
   }
+  if (config_->split_axis == std::string("sparse_oblique")) {
+    if (!train_data_->has_raw()) {
+      Log::Fatal("split_axis=sparse_oblique needs a Dataset constructed with split_axis=sparse_oblique "
+                 "(it keeps the raw feature values that oblique projections are evaluated on).");
+    }
+    if (cuda_raw_data_double_.Size() < static_cast<size_t>(train_data_->num_numeric_features()) * static_cast<size_t>(num_data_)) {
+      InitRawDataCUDA(train_data_);
+    }
+    if (cuda_sparse_oblique_trainer_ == nullptr) {
+      cuda_sparse_oblique_trainer_.reset(new CUDASparseObliqueTrainer());
+    }
+    cudaStream_t exec_stream = multiclass_stream_active_ ? multiclass_exec_stream_ : nullptr;
+    const data_size_t* used_idx =
+        cuda_data_partition_->use_bagging() ? cuda_data_partition_->cuda_data_indices() : nullptr;
+    const data_size_t num_used = cuda_data_partition_->root_num_data();
+    std::vector<data_size_t> ob_leaf_starts;
+    std::vector<data_size_t> ob_leaf_counts;
+    cuda_sparse_oblique_trainer_->Train(
+        train_data_, cuda_raw_data_double_.RawDataReadOnly(), inner_feature_to_numeric_col_, config_, &col_sampler_,
+        gradients_, hessians_, /*is_constant_hessian=*/(hessians_ == nullptr),
+        used_idx, num_used, cuda_sparse_oblique_tree_counter_++,
+        tree.get(), cuda_data_partition_->mutable_cuda_data_index_to_leaf_index(),
+        cuda_data_partition_->mutable_cuda_data_indices(),
+        cuda_data_partition_->cuda_leaf_data_start_mut(),
+        cuda_data_partition_->cuda_leaf_data_end_mut(),
+        cuda_data_partition_->cuda_leaf_num_data_mut(),
+        &ob_leaf_starts, &ob_leaf_counts, exec_stream);
+    if (static_cast<int>(leaf_data_start_.size()) < static_cast<int>(ob_leaf_starts.size())) {
+      leaf_data_start_.resize(ob_leaf_starts.size(), 0);
+      leaf_num_data_.resize(ob_leaf_counts.size(), 0);
+    }
+    for (size_t l = 0; l < ob_leaf_starts.size(); ++l) {
+      leaf_data_start_[l] = ob_leaf_starts[l];
+      leaf_num_data_[l] = ob_leaf_counts[l];
+    }
+    whole_host_leaf_cache_stale_ = false;
+    if (config_->post_prune_gamma > 0.0 && tree->num_leaves() > 1) {
+      ApplyPostPruneCUDA(tree.get(), exec_stream, /*force_merge_windows=*/true);
+    }
+    last_tree_num_leaves_ = tree->num_leaves();
+    tree_in_progress_ = false;
+    return tree.release();
+  }
   int num_splits_done = 0;
   ForceSplitsCUDA(tree.get(), &num_splits_done);
   bool pair_search_cached = false;
@@ -8176,6 +8223,8 @@ void CUDASingleGPUTreeLearner::ResetTrainingData(
   if (config_->linear_tree) {
     // the leaf models fit the new rows' raw values, whose NaN flags pick the complete-row rule
     InitLinearTreeCUDA(train_data_);
+  } else if (config_->split_axis == std::string("sparse_oblique")) {
+    InitRawDataCUDA(train_data_);
   }
   CHECK_EQ(is_constant_hessian, share_state_->is_constant_hessian);
   if (!boosting_on_cuda_) {
@@ -8330,6 +8379,7 @@ CUDASingleGPUTreeLearner::TreeCounters CUDASingleGPUTreeLearner::tree_counters()
   counters.discretizer = cuda_gradient_discretizer_ ? cuda_gradient_discretizer_->iteration() : 0;
   counters.extra_trees = cuda_best_split_finder_ ? cuda_best_split_finder_->extra_tree_counter() : 0u;
   counters.honest = cuda_honest_tree_counter_;
+  counters.sparse_oblique = cuda_sparse_oblique_tree_counter_;
   return counters;
 }
 
@@ -8343,6 +8393,7 @@ void CUDASingleGPUTreeLearner::SetTreeCounters(const TreeCounters& counters) {
   }
   cuda_oblivious_tree_counter_ = static_cast<uint64_t>(counters.extra_trees);
   cuda_honest_tree_counter_ = counters.honest;
+  cuda_sparse_oblique_tree_counter_ = counters.sparse_oblique;
 }
 
 void CUDASingleGPUTreeLearner::EnableMulticlassStream() {
@@ -10456,6 +10507,48 @@ void CUDASingleGPUTreeLearner::NCCLReduceHistogram(const int pipeline) {
     }
   }
   SynchronizeCUDAStream(nccl_stream_, __FILE__, __LINE__);
+}
+
+void CUDASingleGPUTreeLearner::InitRawDataCUDA(const Dataset* train_data) {
+  if (!train_data->has_raw()) {
+    Log::Fatal("split_axis=sparse_oblique needs a Dataset constructed with split_axis=sparse_oblique "
+               "(it keeps the raw feature values that oblique projections are evaluated on).");
+  }
+  num_numeric_features_ = train_data->num_numeric_features();
+  const int num_features = train_data->num_features();
+  inner_feature_to_numeric_col_.assign(num_features, -1);
+  int col = 0;
+  for (int feat = 0; feat < num_features; ++feat) {
+    if (train_data->FeatureBinMapper(feat)->bin_type() == BinType::NumericalBin) {
+      inner_feature_to_numeric_col_[feat] = col;
+      ++col;
+    }
+  }
+  CHECK_EQ(col, num_numeric_features_);
+  if (num_numeric_features_ == 0) {
+    return;
+  }
+  const size_t total = static_cast<size_t>(num_numeric_features_) * static_cast<size_t>(num_data_);
+  cuda_raw_data_double_.Resize(total);
+  std::vector<double> widen_buf;
+  for (int feat = 0; feat < num_features; ++feat) {
+    const int c = inner_feature_to_numeric_col_[feat];
+    if (c < 0) {
+      continue;
+    }
+    double* dst = cuda_raw_data_double_.RawData() + static_cast<size_t>(c) * static_cast<size_t>(num_data_);
+    const double* src_d = train_data->raw_index_double(feat);
+    if (src_d != nullptr) {
+      CopyFromHostToCUDADevice<double>(dst, src_d, static_cast<size_t>(num_data_), __FILE__, __LINE__);
+    } else {
+      widen_buf.resize(static_cast<size_t>(num_data_));
+      const float* src_f = train_data->raw_index(feat);
+      for (data_size_t r = 0; r < num_data_; ++r) {
+        widen_buf[static_cast<size_t>(r)] = static_cast<double>(src_f[r]);
+      }
+      CopyFromHostToCUDADevice<double>(dst, widen_buf.data(), static_cast<size_t>(num_data_), __FILE__, __LINE__);
+    }
+  }
 }
 
 void CUDASingleGPUTreeLearner::InitLinearTreeCUDA(const Dataset* train_data) {

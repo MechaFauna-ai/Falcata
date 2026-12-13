@@ -122,6 +122,7 @@ void CUDAForestTrainer::Train(const std::vector<Job>& jobs, std::vector<std::uni
       (config_->extra_trees || config_->cat_random_search > 0 ||
        config_->missing_value_policy == "random_local_imputation") ? 1u : 0u;
   const uint64_t honest_step = config_->honest ? 1ULL : 0ULL;
+  const uint64_t oblique_step = (config_->split_axis == "sparse_oblique") ? 1ULL : 0ULL;
   for (int k = 0; k < num_jobs; ++k) {
     const Job& job = jobs[k];
     CHECK(job.slot >= 0 && job.slot < num_slots());
@@ -133,6 +134,7 @@ void CUDAForestTrainer::Train(const std::vector<Job>& jobs, std::vector<std::uni
     counters.discretizer = base.discretizer + k;
     counters.extra_trees = base.extra_trees + extra_step * static_cast<uint32_t>(k);
     counters.honest = base.honest + honest_step * static_cast<uint64_t>(k);
+    counters.sparse_oblique = base.sparse_oblique + oblique_step * static_cast<uint64_t>(k);
     job_counters_[k] = counters;
     slot->SetTreeCounters(counters);
     if (sampler->need_reset_bytree()) {
@@ -207,6 +209,7 @@ void CUDAForestTrainer::Train(const std::vector<Job>& jobs, std::vector<std::uni
   next.discretizer = base.discretizer + num_jobs;
   next.extra_trees = base.extra_trees + extra_step * static_cast<uint32_t>(num_jobs);
   next.honest = base.honest + honest_step * static_cast<uint64_t>(num_jobs);
+  next.sparse_oblique = base.sparse_oblique + oblique_step * static_cast<uint64_t>(num_jobs);
   main->SetTreeCounters(next);
   SetCUDADevice(main->gpu_device_id(), __FILE__, __LINE__);
   last_first_trees_ = first_trees;

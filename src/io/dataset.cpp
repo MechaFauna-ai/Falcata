@@ -51,6 +51,7 @@ Dataset::Dataset() {
   is_finish_load_ = false;
   wait_for_manual_finish_ = false;
   has_raw_ = false;
+  has_raw_double_ = false;
 }
 
 Dataset::Dataset(data_size_t num_data) {
@@ -62,6 +63,7 @@ Dataset::Dataset(data_size_t num_data) {
   wait_for_manual_finish_ = false;
   group_bin_boundaries_.push_back(0);
   has_raw_ = false;
+  has_raw_double_ = false;
 }
 
 Dataset::~Dataset() {}
@@ -1105,7 +1107,8 @@ void Dataset::Construct(std::vector<std::unique_ptr<BinMapper>>* bin_mappers,
       optimistic_gpu_efb &&
       io_config.device_type == std::string("cuda") &&
       FalcataPlan::Get().gpu_construct &&
-      !io_config.linear_tree;
+      !io_config.linear_tree &&
+      io_config.split_axis != std::string("sparse_oblique");
 #else
   (void)optimistic_gpu_efb;
   const bool use_optimistic_gpu_efb = false;
@@ -1201,8 +1204,12 @@ void Dataset::Construct(std::vector<std::unique_ptr<BinMapper>>* bin_mappers,
   use_missing_ = io_config.use_missing;
   zero_as_missing_ = io_config.zero_as_missing;
   has_raw_ = false;
-  if (io_config.linear_tree) {
+  has_raw_double_ = false;
+  if (io_config.linear_tree || io_config.split_axis == std::string("sparse_oblique")) {
     has_raw_ = true;
+  }
+  if (io_config.split_axis == std::string("sparse_oblique")) {
+    has_raw_double_ = true;
   }
   numeric_feature_map_ = std::vector<int>(num_features_, -1);
   num_numeric_features_ = 0;
@@ -1309,12 +1316,18 @@ void Dataset::PushDenseSmallIntRows(const T* data, int32_t nrow, int32_t ncol,
         if (feature_idx < 0 || numeric_feature_map_[feature_idx] < 0) {
           continue;
         }
-        float* raw = raw_data_[numeric_feature_map_[feature_idx]].data();
+        const int num_idx = numeric_feature_map_[feature_idx];
+        float* raw = raw_data_[num_idx].data();
+        double* raw_d = has_raw_double_ ? raw_data_double_[num_idx].data() : nullptr;
         for (int32_t r = r0; r < r1; ++r) {
           const T value = is_row_major ? data[static_cast<size_t>(r) * ncol + col]
                                        : data[static_cast<size_t>(nrow) * col + r];
-          raw[start_row + r] = IS_FLOAT16 ? Common::HalfBitsToFloat(static_cast<uint16_t>(value))
-                                          : static_cast<float>(value);
+          const double dv = IS_FLOAT16 ? static_cast<double>(Common::HalfBitsToFloat(static_cast<uint16_t>(value)))
+                                       : static_cast<double>(value);
+          raw[start_row + r] = static_cast<float>(dv);
+          if (raw_d != nullptr) {
+            raw_d[start_row + r] = dv;
+          }
         }
       }
     }
@@ -1432,6 +1445,12 @@ void Dataset::PushDenseFloatRows(const T* data, int32_t nrow, int32_t ncol,
             for (int32_t r = 0; r < rb; ++r) {
               raw[r] = static_cast<float>(vals[r]);
             }
+            if (has_raw_double_) {
+              double* raw_d = raw_data_double_[info.raw_feat_idx].data() + start_row + r0;
+              for (int32_t r = 0; r < rb; ++r) {
+                raw_d[r] = static_cast<double>(vals[r]);
+              }
+            }
           }
         }
       }
@@ -1471,6 +1490,12 @@ void Dataset::PushDenseFloatRows(const T* data, int32_t nrow, int32_t ncol,
           for (int32_t r = 0; r < rb; ++r) {
             raw[r] = static_cast<float>(vals[r]);
           }
+          if (has_raw_double_) {
+            double* raw_d = raw_data_double_[info.raw_feat_idx].data() + start_row + r0;
+            for (int32_t r = 0; r < rb; ++r) {
+              raw_d[r] = static_cast<double>(vals[r]);
+            }
+          }
         }
       }
       OMP_LOOP_EX_END();
@@ -1504,8 +1529,12 @@ void Dataset::PushCSRRows(const IndPtrT* indptr, const int32_t* indices, const D
 
   std::vector<CSRColInfo> col_info(static_cast<size_t>(num_total_features_));
   std::vector<float*> col_raw_ptrs;
+  std::vector<double*> col_raw_double_ptrs;
   if (has_raw_) {
     col_raw_ptrs.assign(static_cast<size_t>(num_total_features_), nullptr);
+    if (has_raw_double_) {
+      col_raw_double_ptrs.assign(static_cast<size_t>(num_total_features_), nullptr);
+    }
   }
   for (int col = 0; col < num_total_features_; ++col) {
     const ColumnPushHandle h = GetColumnPushHandle(col);
@@ -1515,6 +1544,9 @@ void Dataset::PushCSRRows(const IndPtrT* indptr, const int32_t* indices, const D
     col_info[static_cast<size_t>(col)] = {h.target, h.mapper, h.most_freq_bin, h.bin_add_offset};
     if (has_raw_) {
       col_raw_ptrs[static_cast<size_t>(col)] = h.raw_data;
+      if (has_raw_double_) {
+        col_raw_double_ptrs[static_cast<size_t>(col)] = h.raw_data_double;
+      }
     }
   }
 
@@ -1538,6 +1570,7 @@ void Dataset::PushCSRRows(const IndPtrT* indptr, const int32_t* indices, const D
   const CSRColInfo* col_info_ptr = col_info.data();
   const int* used_map_ptr = used_feature_map_.data();
   float* const* raw_ptrs = col_raw_ptrs.empty() ? nullptr : col_raw_ptrs.data();
+  double* const* raw_double_ptrs = col_raw_double_ptrs.empty() ? nullptr : col_raw_double_ptrs.data();
   const int num_feat = num_features_;
   const bool need_zeros = !zero_push_entries.empty();
 
@@ -1583,6 +1616,12 @@ void Dataset::PushCSRRows(const IndPtrT* indptr, const int32_t* indices, const D
             float* raw = raw_ptrs[col];
             if (raw != nullptr) {
               raw[row_idx] = static_cast<float>(val);
+            }
+            if (raw_double_ptrs != nullptr) {
+              double* raw_d = raw_double_ptrs[col];
+              if (raw_d != nullptr) {
+                raw_d[row_idx] = val;
+              }
             }
           }
         }
@@ -1806,6 +1845,11 @@ void Dataset::FinishLoad() {
           old_raw_data = std::move(raw_data_);
           raw_data_.resize(old_raw_data.size());
         }
+        std::vector<std::vector<double>> old_raw_data_double;
+        if (has_raw_double_ && !raw_data_double_.empty()) {
+          old_raw_data_double = std::move(raw_data_double_);
+          raw_data_double_.resize(old_raw_data_double.size());
+        }
         num_groups_ = static_cast<int>(feature_groups_.size());
         group_feature_start_.resize(num_groups_);
         group_feature_cnt_.resize(num_groups_);
@@ -1839,6 +1883,12 @@ void Dataset::FinishLoad() {
                 CHECK_GE(old_num_idx, 0);
                 raw_data_[static_cast<size_t>(num_numeric_features_)] =
                     std::move(old_raw_data[static_cast<size_t>(old_num_idx)]);
+              }
+              if (!old_raw_data_double.empty()) {
+                const int old_num_idx = old_numeric_feature_map[static_cast<size_t>(old_fidx)];
+                CHECK_GE(old_num_idx, 0);
+                raw_data_double_[static_cast<size_t>(num_numeric_features_)] =
+                    std::move(old_raw_data_double[static_cast<size_t>(old_num_idx)]);
               }
               numeric_feature_map_[cur_fidx] = num_numeric_features_;
               ++num_numeric_features_;
@@ -2327,6 +2377,7 @@ void Dataset::CopyFeatureMapperFrom(const Dataset* dataset) {
   num_features_ = dataset->num_features_;
   num_groups_ = dataset->num_groups_;
   has_raw_ = dataset->has_raw();
+  has_raw_double_ = dataset->has_raw_double();
   // numeric_feature_map_ is not copied here: CopySubrow/CopySubrowToDevice,
   // which every caller runs next, copy it with the rows.
   // copy feature bin mapper data (CopySubrow/CopySubrowToDevice overwrites all dense bins next)
@@ -2388,6 +2439,7 @@ void Dataset::CreateValid(const Dataset* dataset) {
   feature2group_.clear();
   feature2subfeature_.clear();
   has_raw_ = dataset->has_raw();
+  has_raw_double_ = dataset->has_raw_double();
   numeric_feature_map_ = dataset->numeric_feature_map_;
   num_numeric_features_ = dataset->num_numeric_features_;
   // copy feature bin mapper data
@@ -2505,6 +2557,7 @@ void Dataset::CopySubrowHostPart(const Dataset* fullset, const data_size_t* used
   numeric_feature_map_ = fullset->numeric_feature_map_;
   num_numeric_features_ = fullset->num_numeric_features_;
   if (has_raw_) {
+    has_raw_double_ = fullset->has_raw_double_;
     ResizeRaw(num_used_indices);
     // feature-major: each thread writes a contiguous stretch of one column
     // and gathers from the matching (sorted-index) source column; one team
@@ -2513,9 +2566,14 @@ void Dataset::CopySubrowHostPart(const Dataset* fullset, const data_size_t* used
     for (int j = 0; j < num_numeric_features_; ++j) {
       float* dst = raw_data_[j].data();
       const float* src = fullset->raw_data_[j].data();
+      double* dst_d = (has_raw_double_ && fullset->has_raw_double_) ? raw_data_double_[j].data() : nullptr;
+      const double* src_d = (has_raw_double_ && fullset->has_raw_double_) ? fullset->raw_data_double_[j].data() : nullptr;
 #pragma omp for schedule(static) nowait
       for (int i = 0; i < num_used_indices; ++i) {
         dst[i] = src[used_indices[i]];
+        if (dst_d != nullptr) {
+          dst_d[i] = src_d[used_indices[i]];
+        }
       }
     }
   }
@@ -2724,6 +2782,10 @@ bool Dataset::GetIntField(const char* field_name, data_size_t* out_len,
 }
 
 void Dataset::SaveBinaryFile(const char* bin_filename) {
+  if (has_raw_double_) {
+    Log::Fatal("Dataset::SaveBinaryFile does not support split_axis=sparse_oblique "
+               "(double-precision raw feature columns).");
+  }
   if (bin_filename != nullptr && std::string(bin_filename) == data_filename_) {
     Log::Warning("Binary file %s already exists", bin_filename);
     return;
@@ -3557,6 +3619,21 @@ void Dataset::AddFeaturesFrom(Dataset* other) {
   if (has_raw_) {
     for (int i = 0; i < other->num_numeric_features_; ++i) {
       raw_data_.push_back(other->raw_data_[i]);
+    }
+    if (has_raw_double_) {
+      if (other->has_raw_double_) {
+        for (int i = 0; i < other->num_numeric_features_; ++i) {
+          raw_data_double_.push_back(other->raw_data_double_[i]);
+        }
+      } else {
+        for (int i = 0; i < other->num_numeric_features_; ++i) {
+          std::vector<double> col_d(other->raw_data_[i].size());
+          for (size_t r = 0; r < other->raw_data_[i].size(); ++r) {
+            col_d[r] = static_cast<double>(other->raw_data_[i][r]);
+          }
+          raw_data_double_.push_back(std::move(col_d));
+        }
+      }
     }
   }
   #ifdef USE_CUDA
