@@ -61,6 +61,14 @@ class ColSampler {
 
   bool has_allowed_features() const { return !allowed_raw_mask_.empty(); }
 
+  bool IsRawFeatureAllowed(int raw_feat) const {
+    if (allowed_raw_mask_.empty()) {
+      return true;
+    }
+    return raw_feat >= 0 && static_cast<size_t>(raw_feat) < allowed_raw_mask_.size() &&
+           allowed_raw_mask_[static_cast<size_t>(raw_feat)] != 0;
+  }
+
   const std::vector<int>& valid_feature_indices() const { return valid_feature_indices_; }
 
   void SetConfig(const Config* config) {
@@ -289,14 +297,6 @@ class ColSampler {
   std::vector<uint8_t> allowed_raw_mask_;
   /*! \brief interaction constraints index in original (raw data) features */
   std::vector<std::unordered_set<int>> interaction_constraints_;
-
-  bool IsRawFeatureAllowed(int raw_feat) const {
-    if (allowed_raw_mask_.empty()) {
-      return true;
-    }
-    return raw_feat >= 0 && static_cast<size_t>(raw_feat) < allowed_raw_mask_.size() &&
-           allowed_raw_mask_[static_cast<size_t>(raw_feat)] != 0;
-  }
 
   void RebuildValidFeatures() {
     const std::vector<int> all_valid = train_data_->ValidFeatureIndices();

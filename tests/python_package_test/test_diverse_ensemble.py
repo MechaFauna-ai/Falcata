@@ -917,3 +917,48 @@ def test_diverse_ensemble_unified_dataset_and_single_booster_with_oblique(batch_
         p_raw_only = ens.predict(X_val)
         p_bst_raw = ens.to_booster().predict(ens.transform_features(X_val))
         np.testing.assert_allclose(p_raw_only, p_bst_raw, rtol=1e-12, atol=1e-12)
+
+
+def test_diverse_ensemble_preserves_float64_raw_precision_and_rejects_masked_forced_splits(tmp_path):
+    """Unified oblique dataset preserves float64 raw precision and rejects forced splits on excluded columns."""
+    rng = np.random.default_rng(909)
+    n = 400
+    # Values 1e9 vs 1e9+1 collapse to identical float32 values; preserving float64 keeps exact separability.
+    flag = (rng.random(n) > 0.5).astype(np.float64)
+    X = np.column_stack(
+        [
+            1_000_000_000.0 + flag,
+            rng.standard_normal(n),
+            rng.standard_normal(n),
+        ]
+    ).astype(np.float64)
+    y = flag.astype(np.float32)
+    specs = [
+        flc.ModelSpec(name="raw", params={"num_leaves": 7, "learning_rate": 0.2}, oblique=False),
+        flc.ModelSpec(name="ob", params={"num_leaves": 7, "learning_rate": 0.2}, oblique=True),
+    ]
+    ens = flc.DiverseEnsemble(
+        task="binary",
+        specs=specs,
+        nfold=3,
+        num_boost_round=15,
+        early_stopping_rounds=0,
+        include_oblique=True,
+        oblique_projections=6,
+        device_type="cpu",
+        seed=7,
+    ).fit(X, y)
+    preds = ens.predict(X)
+    acc = float(np.mean((preds > 0.5) == (y > 0.5)))
+    assert acc > 0.99
+
+    # CPU forcedsplits_filename targeting an excluded feature must be rejected cleanly.
+    fs_path = tmp_path / "forced.json"
+    fs_path.write_text('{"feature": 2, "threshold": 0.0}')
+    masks = np.array([[1, 1, 0], [1, 1, 1]], dtype=np.uint8)
+    with pytest.raises(flc.basic.FalcataError, match="excluded by member feature mask"):
+        flc.Ensemble(
+            params={"objective": "binary", "device_type": "cpu", "forcedsplits_filename": str(fs_path), "verbose": -1},
+            members=[{"num_leaves": 7}, {"num_leaves": 7}],
+            num_boost_round=3,
+        ).fit(X, y, member_feature_masks=masks)

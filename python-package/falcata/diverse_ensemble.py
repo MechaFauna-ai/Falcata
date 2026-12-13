@@ -1001,15 +1001,17 @@ class DiverseEnsemble:
             import pandas as pd  # noqa: PLC0415
 
             return pd.concat([X, z_df], axis=1), pool, num_cols
-        X_arr = np.ascontiguousarray(X, dtype=np.float32)
-        if X_arr.ndim != 2 or X_arr.shape[1] < 2:
-            return X_arr, None, None
+        raw_arr = np.asarray(X)
+        if raw_arr.ndim != 2 or raw_arr.shape[1] < 2:
+            return np.ascontiguousarray(raw_arr), None, None
+        out_dtype = np.float64 if raw_arr.dtype in (np.float64, np.int64, np.uint64) else np.float32
+        X_arr = np.ascontiguousarray(raw_arr, dtype=out_dtype)
         pool = ObliquePool(
             num_projections=self.oblique_projections,
             density=self._resolved_oblique_density(X_arr.shape[1]),
             seed=self.seed,
         )
-        return pool.fit_transform(X_arr), pool, None
+        return pool.fit_transform(X_arr, dtype=out_dtype), pool, None
 
     def transform_features(self, X: Any) -> Any:
         """Transform raw input ``X`` into the unified feature space expected by :meth:`to_booster`."""
@@ -1033,8 +1035,10 @@ class DiverseEnsemble:
             import pandas as pd  # noqa: PLC0415
 
             return pd.concat([X, z_df], axis=1)
-        X_arr = np.ascontiguousarray(X, dtype=np.float32)
-        return self.oblique_pool_.transform(X_arr)
+        raw_arr = np.asarray(X)
+        out_dtype = np.float64 if raw_arr.dtype in (np.float64, np.int64, np.uint64) else np.float32
+        X_arr = np.ascontiguousarray(raw_arr, dtype=out_dtype)
+        return self.oblique_pool_.transform(X_arr, dtype=out_dtype)
 
     def _train_group(
         self,
