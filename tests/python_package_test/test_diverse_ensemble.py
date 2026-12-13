@@ -631,3 +631,77 @@ def test_diverse_ensemble_base_params_rf_and_custom_sigmoid():
     preds_unsplit = ens_unsplit.predict(X_te[:8], members=True)
     assert np.all(np.isfinite(preds_unsplit))
     assert not np.allclose(preds_unsplit, global_mean, atol=1e-4)
+
+
+@cuda_only
+@pytest.mark.parametrize(
+    ("num_leaves", "max_depth", "bynode", "extra_plan", "exact"),
+    [
+        (255, 10, 1.0, ",nonquant_deterministic:on", True),
+        (255, 10, 0.7, ",nonquant_deterministic:on", True),
+        (63, 6, 0.7, ",nonquant_deterministic:on", True),  # device_levels / device_tree on sparse non-quantized
+        (63, 6, 1.0, ",nonquant_deterministic:on,nonquant_fixed_prescale:off", True),
+        (63, 6, 1.0, ",nonquant_deterministic:off", False),  # float-atomic sparse batched
+    ],
+)
+def test_cuda_sparse_batched_nonquant_exact_parity(num_leaves, max_depth, bynode, extra_plan, exact):
+    """Non-quantized sparse batched level kernel matches sparse_batched_level:off across device_tree, bynode, and Ensemble."""
+    rng = np.random.default_rng(2027)
+    n = 2000
+    # Create a mixed sparse + categorical dataset (>85% zeros on several columns triggers sparse EFB bundles).
+    X = rng.standard_normal((n, 14)).astype(np.float32)
+    for col in (2, 3, 4, 5, 6, 7):
+        mask = rng.random(n) < 0.90
+        X[mask, col] = 0.0
+    for col in (10, 11, 12, 13):
+        X[:, col] = rng.integers(0, 15, size=n).astype(np.float32)
+    cat_cols = [10, 11, 12, 13]
+    signal = 1.3 * X[:, 0] - 0.9 * X[:, 2] + 1.1 * X[:, 5] + (X[:, 10] > 7) * 0.8
+    y = (signal + 0.5 * rng.standard_normal(n) > 0.0).astype(np.float32)
+
+    base = {
+        "objective": "binary",
+        "device_type": "cuda",
+        "num_leaves": num_leaves,
+        "max_depth": max_depth,
+        "learning_rate": 0.08,
+        "feature_fraction": 0.8,
+        "feature_fraction_bynode": bynode,
+        "min_data_in_leaf": 15,
+        "verbose": -1,
+    }
+    p_on = {**base, "cuda_plan": f"auto{extra_plan}"}
+    p_off = {**base, "cuda_plan": f"auto{extra_plan},sparse_batched_level:off"}
+    ds_on = flc.Dataset(X, label=y, categorical_feature=cat_cols, params=p_on).construct()
+    ds_off = flc.Dataset(X, label=y, categorical_feature=cat_cols, params=p_off).construct()
+    bst_on = flc.train(p_on, ds_on, num_boost_round=20)
+    bst_off = flc.train(p_off, ds_off, num_boost_round=20)
+    pred_on = bst_on.predict(X[:256])
+    pred_off = bst_off.predict(X[:256])
+    if exact:
+        np.testing.assert_allclose(pred_on, pred_off, rtol=1e-12, atol=1e-12)
+    else:
+        ll_on = float(
+            -np.mean(
+                y[:256] * np.log(np.clip(pred_on, 1e-12, 1.0 - 1e-12))
+                + (1.0 - y[:256]) * np.log(np.clip(1.0 - pred_on, 1e-12, 1.0 - 1e-12))
+            )
+        )
+        ll_off = float(
+            -np.mean(
+                y[:256] * np.log(np.clip(pred_off, 1e-12, 1.0 - 1e-12))
+                + (1.0 - y[:256]) * np.log(np.clip(1.0 - pred_off, 1e-12, 1.0 - 1e-12))
+            )
+        )
+        assert abs(ll_on - ll_off) < 1e-3
+
+    # Verify concurrent multi-stream CUDAEnsembleTrainer parity on sparse data as well.
+    if exact and num_leaves == 63 and bynode == 0.7:
+        fids = (np.arange(n) % 4).astype(np.uint8)
+        ens_on = flc.Ensemble(params=p_on, members=flc.Bags(4, base_seed=5), num_boost_round=15).fit(
+            ds_on, fold_ids=fids, return_oof=True
+        )
+        ens_off = flc.Ensemble(params=p_off, members=flc.Bags(4, base_seed=5), num_boost_round=15).fit(
+            ds_off, fold_ids=fids, return_oof=True
+        )
+        np.testing.assert_allclose(ens_on.oof_predictions_, ens_off.oof_predictions_, rtol=1e-12, atol=1e-12)

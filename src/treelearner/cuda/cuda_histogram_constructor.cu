@@ -2729,7 +2729,8 @@ void CUDAHistogramConstructor::LaunchConstructHistogramDenseDeterministic(
 }
 
 bool CUDAHistogramConstructor::DetDenseBatchedEligible(const int num_pairs) const {
-  if (use_quantized_grad_ || det_dense_dy_ <= 0 || hist_fp32_ || use_compact_view_) {
+  if (use_quantized_grad_ || det_dense_dy_ <= 0 || hist_fp32_ || use_compact_view_ ||
+      cuda_row_data_ == nullptr || cuda_row_data_->is_sparse()) {
     return false;
   }
   if (!det_batched_allowed_) {
@@ -2947,7 +2948,7 @@ bool CUDAHistogramConstructor::CountBatchedEligible() const {
   // needs one row per pair and the launcher chunks the level by the rows the slab holds
   // (the compact view too: the per-leaf deterministic arm serves it, the batched one leaves it to the float atomics)
   return count_codes_ != nullptr && !use_quantized_grad_ && det_dense_dy_ > 0 && !hist_fp32_ &&
-         det_batched_allowed_;
+         det_batched_allowed_ && cuda_row_data_ != nullptr && !cuda_row_data_->is_sparse();
 }
 
 template <typename BIN_TYPE>

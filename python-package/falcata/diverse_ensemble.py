@@ -250,13 +250,6 @@ def default_diverse_specs(
     if preset not in ("fast", "standard", "automl"):
         raise ValueError(f"preset must be 'fast', 'standard', or 'automl', got {preset!r}")
 
-    # Note: feature_fraction_bynode < 1.0 stays on the fast device_tree CUDA Graph path for
-    # numerical datasets (0% overhead), but currently falls back to classic leaf-by-leaf GPU
-    # training (~25x slower) on datasets with categorical columns; use per-tree feature_fraction
-    # when categoricals are present.
-    def _maybe_bynode(val: float) -> Dict[str, Any]:
-        return {} if has_categoricals else {"feature_fraction_bynode": val}
-
     specs: List[ModelSpec] = [
         # 1. Core GBDT spectrum (shallow -> balanced -> deep)
         ModelSpec(
@@ -304,8 +297,8 @@ def default_diverse_specs(
                 "max_depth": 7,
                 "num_leaves": 63,
                 "learning_rate": 0.05,
-                "feature_fraction": 0.75 if has_categoricals else 0.8,
-                **_maybe_bynode(0.7),
+                "feature_fraction": 0.8,
+                "feature_fraction_bynode": 0.7,
                 "min_data_in_leaf": 15,
                 "lambda_l2": 1.0,
             },
@@ -335,8 +328,8 @@ def default_diverse_specs(
                 "num_leaves": 255,
                 "bagging_fraction": 0.75,
                 "bagging_freq": 1,
-                "feature_fraction": 0.55 if has_categoricals else 0.7,
-                **_maybe_bynode(0.5),
+                "feature_fraction": 0.7,
+                "feature_fraction_bynode": 0.5,
                 "min_data_in_leaf": 5,
                 "lambda_l2": 0.1,
             },
@@ -353,8 +346,8 @@ def default_diverse_specs(
                 "num_leaves": 255,
                 "bagging_fraction": 0.85,
                 "bagging_freq": 1,
-                "feature_fraction": 0.65 if has_categoricals else 0.8,
-                **_maybe_bynode(0.6),
+                "feature_fraction": 0.8,
+                "feature_fraction_bynode": 0.6,
                 "min_data_in_leaf": 3,
                 "lambda_l2": 0.1,
             },
@@ -373,8 +366,8 @@ def default_diverse_specs(
                         "max_depth": 8,
                         "num_leaves": 127,
                         "learning_rate": 0.04,
-                        "feature_fraction": 0.65 if has_categoricals else 0.7,
-                        **_maybe_bynode(0.7),
+                        "feature_fraction": 0.7,
+                        "feature_fraction_bynode": 0.7,
                         "path_smoothing": 10.0,
                         "post_prune_gamma": 0.5,
                         "min_data_in_leaf": 15,
@@ -404,8 +397,8 @@ def default_diverse_specs(
                         "max_depth": 10,
                         "num_leaves": 255,
                         "learning_rate": 0.04,
-                        "feature_fraction": 0.65 if has_categoricals else 0.75,
-                        **_maybe_bynode(0.6),
+                        "feature_fraction": 0.75,
+                        "feature_fraction_bynode": 0.6,
                         "min_data_in_leaf": 10,
                         "lambda_l2": 2.0,
                     },
@@ -470,7 +463,7 @@ def default_diverse_specs(
                         "num_leaves": 255,
                         "learning_rate": 0.025,
                         "feature_fraction": 0.55,
-                        **_maybe_bynode(0.7),
+                        "feature_fraction_bynode": 0.7,
                         "min_data_in_leaf": 25,
                         "lambda_l2": 8.0,
                     },
@@ -540,7 +533,7 @@ def default_diverse_specs(
                         "bagging_fraction": 0.7,
                         "bagging_freq": 1,
                         "feature_fraction": 0.5,
-                        **_maybe_bynode(0.4),
+                        "feature_fraction_bynode": 0.4,
                         "min_data_in_leaf": 3,
                         "lambda_l2": 0.05,
                     },
@@ -556,8 +549,8 @@ def default_diverse_specs(
                         "num_leaves": 127,
                         "bagging_fraction": 0.8,
                         "bagging_freq": 1,
-                        "feature_fraction": 0.65 if has_categoricals else 0.75,
-                        **_maybe_bynode(0.5),
+                        "feature_fraction": 0.75,
+                        "feature_fraction_bynode": 0.5,
                         "min_data_in_leaf": 5,
                         "lambda_l2": 0.2,
                     },
@@ -626,8 +619,8 @@ def default_diverse_specs(
                             "num_leaves": 255,
                             "bagging_fraction": 0.85,
                             "bagging_freq": 1,
-                            "feature_fraction": 0.6 if has_categoricals else 0.7,
-                            **_maybe_bynode(0.5),
+                            "feature_fraction": 0.7,
+                            "feature_fraction_bynode": 0.5,
                             "min_data_in_leaf": 5,
                             "lambda_l2": 0.1,
                         },

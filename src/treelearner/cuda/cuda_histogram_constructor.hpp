@@ -486,8 +486,7 @@ class CUDAHistogramConstructor {
     if (cuda_row_data_ == nullptr) {
       return DeviceTreeReason::kEmptyTaskList;  // no row data was built: no feature to search
     }
-    if (cuda_row_data_->is_sparse() &&
-        (!use_quantized_grad_ || !FalcataPlan::Get().sparse_batched_level)) {
+    if (cuda_row_data_->is_sparse() && !FalcataPlan::Get().sparse_batched_level) {
       return DeviceTreeReason::kSparseLayout;
     }
     if (cuda_row_data_->NumLargeBinPartition() != 0) {
@@ -553,7 +552,7 @@ class CUDAHistogramConstructor {
              "bit_type=%d",
              static_cast<int>(cuda_row_data_ != nullptr),
              cuda_row_data_ != nullptr ? static_cast<int>(cuda_row_data_->is_sparse()) : -1,
-             static_cast<int>(use_quantized_grad_ && FalcataPlan::Get().sparse_batched_level),
+             static_cast<int>(FalcataPlan::Get().sparse_batched_level),
              cuda_row_data_ != nullptr ? cuda_row_data_->NumLargeBinPartition() : -1,
              static_cast<int>(use_compact_view_),
              cuda_row_data_ != nullptr ? cuda_row_data_->bit_type() : -1);
