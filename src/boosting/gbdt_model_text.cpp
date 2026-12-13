@@ -391,6 +391,10 @@ void GBDT::GetSplitThresholds(int start_iteration,
 }
 
 std::string GBDT::ModelToIfElse(int num_iteration) const {
+  if (oblique_pool_ != nullptr) {
+    Log::Fatal("if-else model export does not support embedded oblique pools. "
+               "Use native Falcata prediction instead.");
+  }
   if (leaf_value_dim_ > 1) {
     Log::Fatal(
         "if-else model export does not support vector leaves "
@@ -765,6 +769,9 @@ std::string GBDT::SaveModelToString(int start_iteration, int num_iteration, int 
     footer.append(parser_config_str_);
     footer.append("\nend of parser\n");
   }
+  if (oblique_pool_ != nullptr) {
+    oblique_pool_->AppendToModelString(&footer);
+  }
 
   size_t total_size = header.size() + footer.size();
   for (size_t sz : tree_sizes) {
@@ -872,6 +879,7 @@ void GBDT::ValidateLeafValueDimensions() {
 bool GBDT::LoadModelFromString(const char* buffer, size_t len) {
   // use serialized string to restore this object
   models_.clear();
+  oblique_pool_.reset();
   InvalidateFlatForest();
   falb_without_diagnostics_ = false;
   // A serialized model is text and never contains a NUL byte. The line
@@ -1102,54 +1110,70 @@ bool GBDT::LoadModelFromString(const char* buffer, size_t len) {
   num_iteration_for_pred_ = static_cast<int>(models_.size()) / num_tree_per_iteration_;
   num_init_iteration_ = num_iteration_for_pred_;
   iter_ = 0;
-  bool is_inparameter = false, is_inparser = false;
-  std::stringstream ss;
-  Common::C_stringstream(ss);
+  enum FooterSection { kFooterNone, kFooterParameters, kFooterParser, kFooterOblique };
+  FooterSection section = kFooterNone;
+  bool saw_oblique = false;
+  bool closed_oblique = false;
+  std::vector<std::string> oblique_lines;
+  std::stringstream param_ss;
+  std::stringstream parser_ss;
+  Common::C_stringstream(param_ss);
+  Common::C_stringstream(parser_ss);
   while (p < end) {
     auto line_len = Common::GetLine(p);
     if (line_len > 0) {
       std::string cur_line(p, line_len);
-      if (cur_line == std::string("parameters:")) {
-        is_inparameter = true;
-      } else if (cur_line == std::string("end of parameters")) {
-        break;
-      } else if (is_inparameter) {
-        ss << cur_line << "\n";
-        if (Common::StartsWith(cur_line, "[linear_tree: ")) {
-          int is_linear = 0;
-          Common::Atoi(cur_line.substr(14, 1).c_str(), &is_linear);
-          linear_tree_ = static_cast<bool>(is_linear);
+      if (section == kFooterNone) {
+        if (cur_line == std::string("parameters:")) {
+          section = kFooterParameters;
+        } else if (cur_line == std::string("parser:")) {
+          section = kFooterParser;
+        } else if (cur_line == std::string("oblique_pool:")) {
+          if (saw_oblique) {
+            Log::Fatal("Model format error: duplicate oblique_pool section");
+          }
+          section = kFooterOblique;
+          saw_oblique = true;
+        }
+      } else if (section == kFooterParameters) {
+        if (cur_line == std::string("end of parameters")) {
+          section = kFooterNone;
+        } else {
+          param_ss << cur_line << "\n";
+          if (Common::StartsWith(cur_line, "[linear_tree: ")) {
+            int is_linear = 0;
+            Common::Atoi(cur_line.substr(14, 1).c_str(), &is_linear);
+            linear_tree_ = static_cast<bool>(is_linear);
+          }
+        }
+      } else if (section == kFooterParser) {
+        if (cur_line == std::string("end of parser")) {
+          section = kFooterNone;
+        } else {
+          parser_ss << cur_line << "\n";
+        }
+      } else if (section == kFooterOblique) {
+        if (cur_line == std::string("end of oblique_pool")) {
+          section = kFooterNone;
+          closed_oblique = true;
+        } else {
+          oblique_lines.push_back(std::move(cur_line));
         }
       }
     }
     p += line_len;
     p = Common::SkipNewLine(p);
   }
-  if (!ss.str().empty()) {
-    loaded_parameter_ = ss.str();
+  if (!param_ss.str().empty()) {
+    loaded_parameter_ = param_ss.str();
   }
-  ss.clear();
-  ss.str("");
-  while (p < end) {
-    auto line_len = Common::GetLine(p);
-    if (line_len > 0) {
-      std::string cur_line(p, line_len);
-      if (cur_line == std::string("parser:")) {
-        is_inparser = true;
-      } else if (cur_line == std::string("end of parser")) {
-        p += line_len;
-        p = Common::SkipNewLine(p);
-        break;
-      } else if (is_inparser) {
-        ss << cur_line << "\n";
-      }
+  parser_config_str_ = parser_ss.str();
+  if (saw_oblique) {
+    if (!closed_oblique) {
+      Log::Fatal("Model format error: unterminated oblique_pool section");
     }
-    p += line_len;
-    p = Common::SkipNewLine(p);
+    oblique_pool_ = EmbeddedObliquePool::ParseFromLines(oblique_lines, max_feature_idx_ + 1);
   }
-  parser_config_str_ = ss.str();
-  ss.clear();
-  ss.str("");
   return true;
 }
 
@@ -1190,6 +1214,9 @@ std::unique_ptr<Boosting> GBDT::Clone(int start_iteration, int num_iteration) co
   cloned->linear_tree_ = linear_tree_;
   cloned->loaded_parameter_ = FormatLoadedParameter();
   cloned->parser_config_str_ = parser_config_str_;
+  if (oblique_pool_ != nullptr) {
+    cloned->oblique_pool_ = oblique_pool_->Clone();
+  }
   // Preserve FALB provenance flags so clones of models loaded without stats or
   // diagnostics keep the TreeSHAP guard and split-importance fallback.
   cloned->falb_without_stats_ = falb_without_stats_;
@@ -1312,6 +1339,10 @@ std::unique_ptr<GBDT> GBDT::BuildMergedEnsemble(
     if (members[k]->linear_tree_ != ref->linear_tree_) {
       Log::Fatal("BuildMergedEnsemble: cannot mix linear_tree and non-linear_tree boosters (member %d).", k);
     }
+    if ((members[k]->oblique_pool_ == nullptr) != (ref->oblique_pool_ == nullptr) ||
+        (ref->oblique_pool_ != nullptr && *members[k]->oblique_pool_ != *ref->oblique_pool_)) {
+      Log::Fatal("BuildMergedEnsemble: member %d has incompatible embedded oblique pool.", k);
+    }
     if (!strided_members) {
       const std::string obj_str =
           (members[k]->objective_function_ != nullptr) ? members[k]->objective_function_->ToString() : std::string();
@@ -1352,6 +1383,9 @@ std::unique_ptr<GBDT> GBDT::BuildMergedEnsemble(
   merged->feature_infos_ = ref->feature_infos_;
   merged->linear_tree_ = ref->linear_tree_;
   merged->parser_config_str_ = ref->parser_config_str_;
+  if (ref->oblique_pool_ != nullptr) {
+    merged->oblique_pool_ = ref->oblique_pool_->Clone();
+  }
   merged->loaded_parameter_ = ref->FormatLoadedParameter();
   merged->falb_without_stats_ = ref->falb_without_stats_;
   merged->falb_without_diagnostics_ = ref->falb_without_diagnostics_;

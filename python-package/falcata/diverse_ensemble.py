@@ -954,6 +954,7 @@ class DiverseEnsemble:
         self.selection_: Optional[SelectionResult] = None
         self.oblique_pool_: Optional[ObliquePool] = None
         self._oblique_num_cols: Optional[List[Any]] = None
+        self._oblique_raw_col_indices: Optional[List[int]] = None
         self._n_raw_features: Optional[int] = None
         self._is_dataframe: bool = False
         self.unified_booster_: Optional[Booster] = None
@@ -1292,6 +1293,7 @@ class DiverseEnsemble:
         self.family_stats_ = [{} for _ in range(m_total)]
         self.oblique_pool_ = None
         self._oblique_num_cols = None
+        self._oblique_raw_col_indices = None
         self._n_raw_features = int(X.shape[1]) if hasattr(X, "shape") and len(X.shape) == 2 else None
         self._unified_feature_space_ = True
 
@@ -1308,6 +1310,9 @@ class DiverseEnsemble:
             oblique_fit_s = time.perf_counter() - t_ob
             self.oblique_pool_ = pool
             self._oblique_num_cols = num_cols
+            if pool is not None and num_cols is not None and PANDAS_INSTALLED and isinstance(X, pd_DataFrame):
+                col_pos = {c: idx for idx, c in enumerate(X.columns)}
+                self._oblique_raw_col_indices = [col_pos[c] for c in num_cols]
             if pool is not None:
                 X_train_unified = X_ob
             else:
@@ -1457,6 +1462,13 @@ class DiverseEnsemble:
                         intercept=folded_intercept,
                     )
                     selected_trees += self.unified_booster_.num_trees()
+            if self.unified_booster_ is not None and self.oblique_pool_ is not None:
+                self.unified_booster_.set_oblique_pool(
+                    self.oblique_pool_,
+                    num_raw_features=self._n_raw_features,
+                    raw_col_indices=getattr(self, "_oblique_raw_col_indices", None),
+                    zero_terms=not self.selected_uses_oblique_,
+                )
             if self.selected_uses_oblique_:
                 self.oblique_booster_ = self.unified_booster_
             else:
@@ -1500,8 +1512,10 @@ class DiverseEnsemble:
     def to_booster(self) -> Booster:
         """Return the single compiled pruned native ``Booster`` (unified across raw and oblique families).
 
-        When oblique features were enabled during training (``self.oblique_pool_ is not None``), pass
-        ``ens.transform_features(X)`` to ``booster.predict(...)`` (or call ``ens.predict(X)`` directly).
+        When oblique features were enabled during training, the ``ObliquePool`` is embedded
+        natively inside the returned C++ ``Booster`` (with zero-term overhead when all oblique
+        families were pruned), so ``booster.predict(X_raw)`` works directly on raw inputs across
+        CPU and CUDA and persists through ``save_model()`` (text and ``.falb``) without sidecars.
         """
         if self.selection_ is None:
             raise FalcataError("DiverseEnsemble has not been fitted yet.")
@@ -1531,7 +1545,7 @@ class DiverseEnsemble:
         if self.raw_booster_ is not None:
             margin = np.asarray(self.raw_booster_.predict(X, raw_score=True, **kwargs), dtype=np.float64)
         if self.oblique_booster_ is not None:
-            X_ob = self._transform_oblique(X)
+            X_ob = X if self.oblique_booster_.has_oblique_pool else self._transform_oblique(X)
             ob_margin = np.asarray(self.oblique_booster_.predict(X_ob, raw_score=True, **kwargs), dtype=np.float64)
             margin = ob_margin if margin is None else (margin + ob_margin)
         if margin is None:
@@ -1549,6 +1563,8 @@ class DiverseEnsemble:
             unified = getattr(self, "unified_booster_", None)
             if unified is None:
                 return self._predict_legacy_raw(X, raw_score=raw_score, sig_scale=sig_scale, **kwargs)
+            if unified.has_oblique_pool:
+                return np.asarray(unified.predict(X, raw_score=raw_score, **kwargs), dtype=np.float64)
             need_ob_input = getattr(self, "selected_uses_oblique_", False) or (
                 self.oblique_pool_ is not None and bool(kwargs.get("validate_features", False))
             )

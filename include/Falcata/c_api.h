@@ -3663,6 +3663,54 @@ FALCATA_C_EXPORT int FLC_ObliquePoolFitFree(int32_t* proj_cols,
                                             double* proj_weights);
 
 /*!
+ * \brief Attach an embedded sparse oblique projection pool directly to a Booster.
+ *
+ * Once attached, CPU and CUDA prediction APIs accept ``num_raw_features`` raw input columns
+ * and compute the ``num_proj`` oblique projection columns natively inside C++/CUDA without
+ * external transforms or sidecar files. The pool is persisted automatically in both text
+ * and ``.falb`` binary model serialization, as well as ``Clone`` and compatible merges.
+ *
+ * \param handle Booster handle
+ * \param num_raw_features Number of raw input columns expected at predict time (>= 2)
+ * \param num_proj Number of oblique projection columns appended by the model (>= 1;
+ *        ``num_raw_features + num_proj`` must equal the booster's feature count)
+ * \param proj_offsets CSR offsets of length ``num_proj + 1`` (monotonic, starting at 0)
+ * \param proj_cols Raw input column indices of length ``proj_offsets[num_proj]`` in ``[0, num_raw_features)``
+ * \param proj_weights Projection weights of length ``proj_offsets[num_proj]``
+ * \param center Per-raw-feature robust center of length ``num_raw_features`` (finite)
+ * \param scale Per-raw-feature robust scale of length ``num_raw_features`` (finite, > 0)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_BoosterSetObliquePool(BoosterHandle handle,
+                                               int32_t num_raw_features,
+                                               int32_t num_proj,
+                                               const int64_t* proj_offsets,
+                                               const int32_t* proj_cols,
+                                               const double* proj_weights,
+                                               const double* center,
+                                               const double* scale);
+
+/*!
+ * \brief Detach any embedded sparse oblique projection pool from a Booster.
+ * \param handle Booster handle
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_BoosterClearObliquePool(BoosterHandle handle);
+
+/*!
+ * \brief Query whether a Booster has an embedded sparse oblique projection pool.
+ * \param handle Booster handle
+ * \param[out] out_has_pool Set to 1 if a pool is attached, else 0 (may be NULL)
+ * \param[out] out_num_raw_features Set to raw input feature count when attached, else 0 (may be NULL)
+ * \param[out] out_num_proj Set to projection count when attached, else 0 (may be NULL)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_BoosterHasObliquePool(BoosterHandle handle,
+                                               int* out_has_pool,
+                                               int32_t* out_num_raw_features,
+                                               int32_t* out_num_proj);
+
+/*!
  * \brief Detect exact Tomek links (mutual opposite-class 1-NN pairs) on GPU or CPU.
  *
  * Writes a uint8_t ``row_mult`` keep vector ``out_keep_mult[0..num_rows-1]`` where

@@ -18,10 +18,12 @@
 #include <memory>
 #include <mutex>
 #include <unordered_map>
+#include <vector>
 
 #include <Falcata/cuda/cuda_driver_shim.hpp>
 
 #include "../oblique_transform.hpp"
+#include "cuda_oblique_device.hpp"
 
 namespace Falcata {
 void CheckCUDADeviceSupportsThisBuild(int device_id);
@@ -212,7 +214,7 @@ __device__ __forceinline__ float NormalizeDev(InT raw, float ctr, float scl) {
       v = ctr;
     }
   }
-  return (v - ctr) / scl;
+  return __fdiv_rn(__fsub_rn(v, ctr), scl);
 }
 
 // Fast path: 1 block per row, cooperatively normalize row into shared memory once,
@@ -253,7 +255,7 @@ __global__ void ObliqueTransformSharedKernel(const InT* __restrict__ src,
       const int64_t t_end = proj_offsets[j + 1];
       float acc = 0.0f;
       for (int64_t t = t_start; t < t_end; ++t) {
-        acc += smem_norm[proj_cols[t]] * proj_weights[t];
+        acc = __fadd_rn(acc, __fmul_rn(smem_norm[proj_cols[t]], proj_weights[t]));
       }
       out_proj[j] = static_cast<OutT>(acc);
     }
@@ -298,7 +300,7 @@ __global__ void ObliqueTransformDirectKernel(const InT* __restrict__ src,
         for (int64_t t = t_start; t < t_end; ++t) {
           const int32_t feat = proj_cols[t];
           const InT raw = in_row[static_cast<int64_t>(feat) * col_stride];
-          acc += NormalizeDev<InT, kIsFloat16>(raw, center[feat], scale[feat]) * proj_weights[t];
+          acc = __fadd_rn(acc, __fmul_rn(NormalizeDev<InT, kIsFloat16>(raw, center[feat], scale[feat]), proj_weights[t]));
         }
         out_row[col] = static_cast<OutT>(acc);
       }
@@ -684,6 +686,75 @@ void ObliqueGatherSampleRowsCUDA(const void* data,
 
   CUDASUCCESS_OR_FATAL(cudaMemcpyAsync(out_host_sample, d_out_ptr, out_bytes, cudaMemcpyDeviceToHost, stream));
   CUDASUCCESS_OR_FATAL(cudaStreamSynchronize(stream));
+}
+
+CUDADeviceObliquePool::CUDADeviceObliquePool(const EmbeddedObliquePool& host_pool, int device_id)
+    : device_id_(device_id),
+      num_raw_features_(host_pool.num_raw_features),
+      num_proj_(host_pool.num_proj),
+      total_terms_(host_pool.TotalTerms()) {
+  ScopedCudaDevice dev_guard(device_id_);
+  const size_t offsets_bytes = static_cast<size_t>(num_proj_ + 1) * sizeof(int64_t);
+  const size_t cols_bytes = static_cast<size_t>(total_terms_) * sizeof(int32_t);
+  const size_t weights_bytes = static_cast<size_t>(total_terms_) * sizeof(float);
+  const size_t center_bytes = static_cast<size_t>(num_raw_features_) * sizeof(float);
+  const size_t scale_bytes = static_cast<size_t>(num_raw_features_) * sizeof(float);
+
+  const size_t off_offsets = 0;
+  const size_t off_cols = AlignUp8(off_offsets + offsets_bytes);
+  const size_t off_weights = AlignUp8(off_cols + cols_bytes);
+  const size_t off_center = AlignUp8(off_weights + weights_bytes);
+  const size_t off_scale = AlignUp8(off_center + center_bytes);
+  const size_t total_bytes = AlignUp8(off_scale + scale_bytes);
+
+  std::vector<uint8_t> host_packed(total_bytes, 0);
+  std::memcpy(host_packed.data() + off_offsets, host_pool.proj_offsets.data(), offsets_bytes);
+  if (cols_bytes > 0) {
+    std::memcpy(host_packed.data() + off_cols, host_pool.proj_cols.data(), cols_bytes);
+    std::memcpy(host_packed.data() + off_weights, host_pool.proj_weights_f32.data(), weights_bytes);
+  }
+  std::memcpy(host_packed.data() + off_center, host_pool.center_f32.data(), center_bytes);
+  std::memcpy(host_packed.data() + off_scale, host_pool.scale_f32.data(), scale_bytes);
+
+  device_buf_.Resize(total_bytes);
+  CopyFromHostToCUDADevice<uint8_t>(device_buf_.RawData(), host_packed.data(), total_bytes, __FILE__, __LINE__);
+
+  uint8_t* base = device_buf_.RawData();
+  d_offsets_ = reinterpret_cast<const int64_t*>(base + off_offsets);
+  d_cols_ = reinterpret_cast<const int32_t*>(base + off_cols);
+  d_weights_ = reinterpret_cast<const float*>(base + off_weights);
+  d_center_ = reinterpret_cast<const float*>(base + off_center);
+  d_scale_ = reinterpret_cast<const float*>(base + off_scale);
+}
+
+void LaunchEmbeddedObliqueTransformCUDA(const CUDADeviceObliquePool& dev_pool,
+                                        const void* d_src,
+                                        int data_type,
+                                        int64_t nrow,
+                                        int64_t row_stride,
+                                        int64_t col_stride,
+                                        void* d_dst,
+                                        cudaStream_t stream) {
+  if (nrow <= 0) {
+    return;
+  }
+  if (data_type == C_API_DTYPE_FLOAT32) {
+    DispatchObliqueTransformCUDAIn<float>(
+        d_src, data_type, nrow, dev_pool.num_raw_features(), row_stride, col_stride,
+        dev_pool.num_proj(), dev_pool.total_terms(),
+        dev_pool.d_offsets(), dev_pool.d_cols(), dev_pool.d_weights(),
+        dev_pool.d_center(), dev_pool.d_scale(), /*copy_orig=*/1,
+        reinterpret_cast<float*>(d_dst), stream);
+  } else if (data_type == C_API_DTYPE_FLOAT64) {
+    DispatchObliqueTransformCUDAIn<double>(
+        d_src, data_type, nrow, dev_pool.num_raw_features(), row_stride, col_stride,
+        dev_pool.num_proj(), dev_pool.total_terms(),
+        dev_pool.d_offsets(), dev_pool.d_cols(), dev_pool.d_weights(),
+        dev_pool.d_center(), dev_pool.d_scale(), /*copy_orig=*/1,
+        reinterpret_cast<double*>(d_dst), stream);
+  } else {
+    Log::Fatal("LaunchEmbeddedObliqueTransformCUDA: unsupported data_type %d", data_type);
+  }
 }
 
 }  // namespace Falcata

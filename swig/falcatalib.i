@@ -16,6 +16,9 @@
 %ignore FLC_ObliqueTransformCUDA;
 %ignore FLC_ObliquePoolFit;
 %ignore FLC_ObliquePoolFitFree;
+%ignore FLC_BoosterSetObliquePool;
+%ignore FLC_BoosterClearObliquePool;
+%ignore FLC_BoosterHasObliquePool;
 %ignore FLC_EnsembleAggregatePredictions;
 %ignore FLC_BoosterPredictEnsembleAggCUDA;
 %ignore FLC_ComposeRowMult;

@@ -1366,14 +1366,16 @@ class FalcataModel(_FalcataModelBase):
         """:obj:`int`: The number of features of fitted model."""
         if not self.__sklearn_is_fitted__():
             raise FalcataNotFittedError("No n_features found. Need to call fit beforehand.")
-        return self._n_features
+        pool_info = self._Booster.oblique_pool_info() if self._Booster is not None else None
+        return pool_info[0] if pool_info is not None else self._n_features
 
     @property
     def n_features_in_(self) -> int:
         """:obj:`int`: The number of features of fitted model."""
         if not self.__sklearn_is_fitted__():
             raise FalcataNotFittedError("No n_features_in found. Need to call fit beforehand.")
-        return self._n_features_in
+        pool_info = self._Booster.oblique_pool_info() if self._Booster is not None else None
+        return pool_info[0] if pool_info is not None else self._n_features_in
 
     @n_features_in_.setter
     def n_features_in_(self, value: int) -> None:

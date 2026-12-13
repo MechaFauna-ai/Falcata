@@ -3,6 +3,7 @@
  * See LICENSE file in the project root for license information.
  */
 #include "cuda_predictor.hpp"
+#include "../../io/cuda/cuda_oblique_device.hpp"
 
 #ifdef USE_CUDA
 
@@ -693,6 +694,8 @@ class CUDAPredictor::Scratch {
       }
       // Cap persistently retained TreeSHAP global scratch (use == 3) at 128 MiB per lane so a one-off huge
       // deep-tree call does not pin up to 2 GiB of device memory across unrelated predictions.
+      // Oblique augmented input scratch (use == 4) is bounded by chunk budget like in_buf (use == 1) and
+      // released in Invalidate() / ~CUDAPredictor().
       constexpr size_t kMaxRetainedContribBytes = size_t(128) << 20;
       for (auto& kv : owner_->scratch_) {
         if (std::get<0>(kv.first) == device_ && std::get<2>(kv.first) == 3 && kv.second != nullptr &&
@@ -766,11 +769,13 @@ void CUDAPredictor::Invalidate() {
   {
     std::lock_guard<std::mutex> lock(mutex_);
     forests_.clear();
+    oblique_pools_.clear();
   }
-  // Release cached global TreeSHAP scratch when the model changes so stale deep-tree buffers are not kept.
+  // Release cached global TreeSHAP / oblique scratch when the model changes.
   std::lock_guard<std::mutex> scratch_lock(scratch_mutex_);
   for (auto& kv : scratch_) {
-    if (std::get<2>(kv.first) == 3 && kv.second != nullptr) {
+    const int use = std::get<2>(kv.first);
+    if ((use == 3 || use == 4) && kv.second != nullptr) {
       kv.second->Clear();
     }
   }
@@ -826,6 +831,19 @@ std::shared_ptr<const CUDAPackedForest> CUDAPredictor::GetForest(const Boosting*
   auto& slot = forests_[std::make_tuple(device_id, double_thresholds, compact)];
   if (slot == nullptr) {
     slot = std::make_shared<const CUDAPackedForest>(boosting, double_thresholds, compact);
+  }
+  return slot;
+}
+
+std::shared_ptr<const CUDADeviceObliquePool> CUDAPredictor::GetObliquePool(const Boosting* boosting, int device_id) {
+  const EmbeddedObliquePool* host_pool = boosting->GetObliquePool();
+  if (host_pool == nullptr) {
+    return nullptr;
+  }
+  std::lock_guard<std::mutex> lock(mutex_);
+  auto& slot = oblique_pools_[device_id];
+  if (slot == nullptr) {
+    slot = std::make_shared<const CUDADeviceObliquePool>(*host_pool, device_id);
   }
   return slot;
 }
@@ -1656,6 +1674,13 @@ void CUDAPredictor::Predict(const Boosting* boosting, const Boosting::PredictRan
     forest = GetForest(boosting, device_id, is_double, false);
   }
   stats->forest_bytes = forest->Bytes();
+  std::shared_ptr<const CUDADeviceObliquePool> dev_oblique = GetObliquePool(boosting, device_id);
+  const int32_t aug_cols = (dev_oblique != nullptr)
+                               ? (dev_oblique->num_raw_features() + dev_oblique->num_proj())
+                               : req.num_col;
+  if (dev_oblique != nullptr) {
+    stats->forest_bytes += dev_oblique->Bytes();
+  }
   const int range_trees = range.num_iteration * view.num_tree_per_iteration;
   if (forest->num_trees() < tree_begin + range_trees) {
     Log::Fatal("CUDA predictor: the packed model has %d trees, the prediction needs %d", forest->num_trees(),
@@ -1688,6 +1713,61 @@ void CUDAPredictor::Predict(const Boosting* boosting, const Boosting::PredictRan
 
   if (req.on_device) {
     cudaStream_t stream = req.stream;
+    if (dev_oblique != nullptr) {
+      const size_t aug_row_bytes = std::max<size_t>(1, static_cast<size_t>(aug_cols)) * elem;
+      constexpr size_t kMaxDeviceObliqueChunkBytes = size_t(128) << 20;
+      int64_t dev_chunk_rows = std::max<int64_t>(
+          1, std::min<int64_t>(req.num_row, static_cast<int64_t>((kMaxDeviceObliqueChunkBytes - 1) / aug_row_bytes)));
+      if (FalcataDebug().predict_chunk_rows > 0) {
+        dev_chunk_rows = std::min<int64_t>(req.num_row, FalcataDebug().predict_chunk_rows);
+      }
+      const size_t aug_bytes = static_cast<size_t>(dev_chunk_rows) * aug_row_bytes + 1;
+      char* aug_buf = reinterpret_cast<char*>(scratch.Get(aug_bytes, 0, stream, 4));
+      stats->scratch_bytes += static_cast<int64_t>(aug_bytes);
+      if (contrib) {
+        ctx.contrib_plan = ChooseContribPlan(device_id, forest->max_depth(), dev_chunk_rows, view.num_feature,
+                                             view.num_tree_per_iteration, elem);
+        if (ctx.contrib_plan.smem_path) {
+          ctx.contrib_rows = dev_chunk_rows;
+        } else {
+          size_t contrib_bytes = 0;
+          ctx.contrib_scratch = scratch.GetContrib(dev_chunk_rows, view.num_tree_per_iteration,
+                                                   ContribScratchWarpBytes(forest->max_depth()), 0, stream,
+                                                   &ctx.contrib_rows, &contrib_bytes);
+          stats->scratch_bytes += static_cast<int64_t>(contrib_bytes);
+        }
+      }
+      int64_t n_dev_chunks = 0;
+      for (int64_t r0 = 0; r0 < req.num_row; r0 += dev_chunk_rows) {
+        const int64_t nr = std::min<int64_t>(dev_chunk_rows, req.num_row - r0);
+        const char* src_part = reinterpret_cast<const char*>(req.data) + r0 * req.row_stride * static_cast<int64_t>(elem);
+        char* out_part = reinterpret_cast<char*>(req.out) + r0 * num_output * static_cast<int64_t>(out_elem);
+        LaunchEmbeddedObliqueTransformCUDA(*dev_oblique, src_part, req.data_type, nr, req.row_stride, req.col_stride,
+                                           aug_buf, stream);
+        if (is_double) {
+          DeviceRows<double> rows{reinterpret_cast<const double*>(aug_buf), nr, aug_cols, aug_cols, 1};
+          RunRows(*forest, view, tree_begin, range.num_iteration, req.predict_type, rows, out_part, stream, ctx);
+        } else {
+          DeviceRows<float> rows{reinterpret_cast<const float*>(aug_buf), nr, aug_cols, aug_cols, 1};
+          RunRows(*forest, view, tree_begin, range.num_iteration, req.predict_type, rows, out_part, stream, ctx);
+        }
+        ++n_dev_chunks;
+      }
+      if (post_device_convert) {
+        LaunchConvertOutputKernel(reinterpret_cast<double*>(req.out), req.num_row, num_output, conv, stream);
+      } else if (host_convert) {
+        const size_t n = static_cast<size_t>(req.num_row) * num_output;
+        std::vector<double> host(n);
+        CUDASUCCESS_OR_FATAL(cudaMemcpyAsync(host.data(), req.out, n * sizeof(double), cudaMemcpyDeviceToHost, stream));
+        CUDASUCCESS_OR_FATAL(cudaStreamSynchronize(stream));
+        ConvertOnHost(boosting, range, host.data(), req.num_row, num_output);
+        CUDASUCCESS_OR_FATAL(cudaMemcpyAsync(req.out, host.data(), n * sizeof(double), cudaMemcpyHostToDevice, stream));
+      }
+      CUDASUCCESS_OR_FATAL(cudaStreamSynchronize(stream));
+      stats->num_chunks = n_dev_chunks;
+      stats->chunk_rows = dev_chunk_rows;
+      return;
+    }
     if (contrib) {
       ctx.contrib_plan = ChooseContribPlan(device_id, forest->max_depth(), req.num_row, view.num_feature,
                                            view.num_tree_per_iteration, elem);
@@ -1734,7 +1814,10 @@ void CUDAPredictor::Predict(const Boosting* boosting, const Boosting::PredictRan
   if (!row_major && !col_major) {
     Log::Fatal("CUDA predictor: a host input must be C- or F-contiguous");
   }
-  const size_t row_bytes = std::max<size_t>(1, static_cast<size_t>(req.num_col)) * elem + num_output * out_elem;
+  const size_t raw_in_row_bytes = std::max<size_t>(1, static_cast<size_t>(req.num_col)) * elem;
+  const size_t aug_in_row_bytes =
+      (dev_oblique != nullptr) ? (static_cast<size_t>(aug_cols) * elem) : size_t(0);
+  const size_t row_bytes = raw_in_row_bytes + aug_in_row_bytes + num_output * out_elem;
   // two chunks in flight: the next chunk is copied while the kernel runs on the current one; an input of at most
   // 32 MiB is one chunk without asking the device for its free memory
   size_t budget = size_t(32) << 20;
@@ -1751,6 +1834,7 @@ void CUDAPredictor::Predict(const Boosting* boosting, const Boosting::PredictRan
   const int lanes = num_chunks > 1 ? 2 : 1;
   // the chunk buffers and streams are the predictor's, kept across calls (no allocation per call)
   char* in_buf[2] = {};
+  char* aug_buf[2] = {};
   char* out_buf[2] = {};
   cudaStream_t streams[2] = {};
   const bool out_on_device = req.out_on_device;
@@ -1767,6 +1851,11 @@ void CUDAPredictor::Predict(const Boosting* boosting, const Boosting::PredictRan
     const size_t in_bytes = static_cast<size_t>(chunk_rows) * req.num_col * elem + 1;
     in_buf[l] = reinterpret_cast<char*>(scratch.Get(in_bytes, l, streams[l], 1));
     stats->scratch_bytes += static_cast<int64_t>(in_bytes);
+    if (dev_oblique != nullptr) {
+      const size_t aug_bytes = static_cast<size_t>(chunk_rows) * static_cast<size_t>(aug_cols) * elem + 1;
+      aug_buf[l] = reinterpret_cast<char*>(scratch.Get(aug_bytes, l, streams[l], 4));
+      stats->scratch_bytes += static_cast<int64_t>(aug_bytes);
+    }
     if (!out_on_device) {
       const size_t out_bytes = static_cast<size_t>(chunk_rows) * num_output * out_elem + 1;
       out_buf[l] = reinterpret_cast<char*>(scratch.Get(out_bytes, l, streams[l], 2));
@@ -1830,12 +1919,23 @@ void CUDAPredictor::Predict(const Boosting* boosting, const Boosting::PredictRan
     const int64_t rs = row_major ? req.num_col : 1;
     const int64_t cs = row_major ? 1 : nr;
     char* chunk_out = out_on_device ? (dst + r0 * num_output * out_elem) : out_buf[l];
+    const void* score_in = in_buf[l];
+    int32_t score_cols = req.num_col;
+    int64_t score_rs = rs;
+    int64_t score_cs = cs;
+    if (dev_oblique != nullptr) {
+      LaunchEmbeddedObliqueTransformCUDA(*dev_oblique, in_buf[l], req.data_type, nr, rs, cs, aug_buf[l], stream);
+      score_in = aug_buf[l];
+      score_cols = aug_cols;
+      score_rs = aug_cols;
+      score_cs = 1;
+    }
     if (is_double) {
-      DeviceRows<double> rows{reinterpret_cast<const double*>(in_buf[l]), nr, req.num_col, rs, cs};
+      DeviceRows<double> rows{reinterpret_cast<const double*>(score_in), nr, score_cols, score_rs, score_cs};
       RunRows(*forest, view, tree_begin, range.num_iteration, req.predict_type, rows, chunk_out, stream,
               lane_ctx[l]);
     } else {
-      DeviceRows<float> rows{reinterpret_cast<const float*>(in_buf[l]), nr, req.num_col, rs, cs};
+      DeviceRows<float> rows{reinterpret_cast<const float*>(score_in), nr, score_cols, score_rs, score_cs};
       RunRows(*forest, view, tree_begin, range.num_iteration, req.predict_type, rows, chunk_out, stream,
               lane_ctx[l]);
     }
@@ -2072,6 +2172,7 @@ void CUDAPredictor::PredictMany(const std::vector<CUDAPredictJob>& jobs, const C
       continue;
     }
     if (common.deterministic || view.vector_leaf || job.range.num_iteration == 0 ||
+        job.boosting->GetObliquePool() != nullptr ||
         job.early_stop.IsActive(job.range.num_iteration)) {
       solo.push_back(i);
       continue;

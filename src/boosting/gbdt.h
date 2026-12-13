@@ -101,6 +101,10 @@ class GBDT : public GBDTBase {
       Log::Fatal("Cannot merge a model with %d features into one with %d",
                  other_gbdt->max_feature_idx_ + 1, max_feature_idx_ + 1);
     }
+    if ((other_gbdt->oblique_pool_ == nullptr) != (oblique_pool_ == nullptr) ||
+        (oblique_pool_ != nullptr && *other_gbdt->oblique_pool_ != *oblique_pool_)) {
+      Log::Fatal("Cannot merge models with incompatible embedded oblique pools");
+    }
     if (!other_gbdt->models_.empty() && other_gbdt->objective_function_ != nullptr && objective_function_ != nullptr &&
         (other_gbdt->objective_function_->DescribeOutputTransform().kind ==
          ObjectiveFunction::OutputTransformKind::kNormalize) !=
@@ -719,6 +723,15 @@ class GBDT : public GBDTBase {
 
   inline std::string ParserConfigStr() const override {return parser_config_str_;}
 
+  const EmbeddedObliquePool* GetObliquePool() const override { return oblique_pool_.get(); }
+
+  void SetObliquePool(std::unique_ptr<EmbeddedObliquePool> pool) override {
+    if (pool != nullptr) {
+      pool->ValidateAndPrepare(max_feature_idx_ + 1);
+    }
+    oblique_pool_ = std::move(pool);
+  }
+
  protected:
   /*! \brief Stop training on a non-finite leaf output (a diverged or degenerate tree), as TrainOneIter does */
   static void CheckTreeOutputsAreFinite(const Tree* tree, int iter, int tree_id);
@@ -964,6 +977,7 @@ class GBDT : public GBDTBase {
   std::vector<int8_t> monotone_constraints_;
   Json forced_splits_json_;
   bool linear_tree_;
+  std::unique_ptr<EmbeddedObliquePool> oblique_pool_;
   std::unique_ptr<SampleStrategy> data_sample_strategy_;
 #ifdef USE_CUDA
   /*! \brief cuda_plan key multiclass_concurrent: declared after tree_learner_ so it destroys before slot 0 */

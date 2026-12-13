@@ -332,6 +332,10 @@ class Booster {
 
   const Boosting* GetBoosting() const { return boosting_.get(); }
 
+  void SetObliquePool(std::unique_ptr<EmbeddedObliquePool> pool);
+
+  bool GetObliquePoolInfo(int32_t* out_num_raw_features, int32_t* out_num_proj) const;
+
   void CUDAPredictCostInputs(int start_iteration, int num_iteration, int gpu_device_id, int what, double* out) const;
 
   void ChoosePredictDevice(int64_t nrow, int32_t ncol, int in_itemsize, int predict_type,
