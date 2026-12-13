@@ -1502,7 +1502,10 @@ void CUDASingleGPUTreeLearner::RestoreBagOrder() {
 }
 
 const int* CUDASingleGPUTreeLearner::CUDATrainingLeafMap() const {
-  if (config_->post_prune_gamma > 0.0) {
+  // Post-pruning merges leaves after partition; honest mode only partitions
+  // structure rows in cuda_data_partition_ (estimation rows are routed
+  // separately), so DART's training leaf cache must route all rows via the tree.
+  if (config_->post_prune_gamma > 0.0 || config_->honest) {
     return nullptr;
   }
   if (seq_eval_deferred_leaf_map_) {

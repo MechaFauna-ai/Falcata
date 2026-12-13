@@ -623,3 +623,35 @@ def test_honest_cpu_subset_bagging_fixed_separation():
     np.testing.assert_allclose(p1, p2, rtol=1e-12, atol=1e-12)
     rmse = float(np.sqrt(np.mean((p1 - y) ** 2)))
     assert rmse < float(np.std(y)) * 0.85
+
+
+@_skip_if_no_cuda
+def test_honest_cuda_dart_parity_with_cpu():
+    # CUDA DART caches per-tree training leaf IDs; with honest=True, estimation rows are not in
+    # cuda_data_partition_'s structure-only leaf map so CUDATrainingLeafMap() must return nullptr
+    # and route all rows through the tree instead of corrupting estimation-row DART scores.
+    rng = np.random.default_rng(4242)
+    n = 800
+    X = rng.normal(size=(n, 6)).astype(np.float32)
+    y = (2.0 * X[:, 0] - 1.5 * X[:, 1] + 0.8 * X[:, 2] + rng.normal(scale=0.3, size=n)).astype(np.float32)
+    common = {
+        "boosting_type": "dart",
+        "objective": "regression",
+        "honest": True,
+        "honest_fixed_separation": True,
+        "honest_ratio_leaf_examples": 0.5,
+        "honest_seed": 23,
+        "drop_rate": 0.5,
+        "drop_seed": 17,
+        "num_leaves": 12,
+        "min_data_in_leaf": 10,
+        "learning_rate": 0.1,
+        "quant_mode": "none",
+        "deterministic": True,
+        "verbose": -1,
+    }
+    p_cpu = flc.train({**common, "device_type": "cpu"}, flc.Dataset(X, label=y), num_boost_round=10).predict(X)
+    p_gpu = flc.train(
+        {**common, "device_type": "cuda", "gpu_use_dp": True}, flc.Dataset(X, label=y), num_boost_round=10
+    ).predict(X)
+    np.testing.assert_allclose(p_gpu, p_cpu, rtol=1e-6, atol=1e-6)
