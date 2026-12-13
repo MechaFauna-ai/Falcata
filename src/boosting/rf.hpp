@@ -931,9 +931,19 @@ class RF : public GBDT {
     if (oob_enabled_ && num_data_ > 0 && num_tree_per_iteration_ > 0) {
       oob_sum_.assign(static_cast<size_t>(num_data_) * static_cast<size_t>(num_tree_per_iteration_), 0.0);
       oob_count_.assign(static_cast<size_t>(num_data_), 0);
+      if (train_data_ != nullptr && train_data_->metadata().label() != nullptr) {
+        const label_t* lbl = train_data_->metadata().label();
+        oob_labels_.resize(static_cast<size_t>(num_data_));
+        for (data_size_t i = 0; i < num_data_; ++i) {
+          oob_labels_[static_cast<size_t>(i)] = static_cast<double>(lbl[i]);
+        }
+      } else {
+        oob_labels_.clear();
+      }
     } else {
       oob_sum_.clear();
       oob_count_.clear();
+      oob_labels_.clear();
     }
   }
 

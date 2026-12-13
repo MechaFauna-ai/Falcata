@@ -747,6 +747,20 @@ class GBDT : public GBDTBase {
     }
   }
 
+  double EvalOOBScore(const double* labels,
+                      int64_t num_labels,
+                      const char* metric) const override;
+
+  void OOBFeatureImportance(const double* X,
+                            int64_t num_rows,
+                            int32_t num_features,
+                            const double* labels,
+                            int64_t num_labels,
+                            const char* metric,
+                            int n_repeats,
+                            uint64_t seed,
+                            double* out_importances) const override;
+
   int LeafValueDim() const override { return leaf_value_dim_; }
 
   inline std::string ParserConfigStr() const override {return parser_config_str_;}
@@ -1002,6 +1016,7 @@ class GBDT : public GBDTBase {
   std::vector<double> oob_sum_;
   std::vector<int32_t> oob_count_;
   std::vector<uint8_t> oob_bits_;
+  std::vector<double> oob_labels_;
   bool need_re_bagging_;
   bool balanced_bagging_;
   std::string loaded_parameter_;

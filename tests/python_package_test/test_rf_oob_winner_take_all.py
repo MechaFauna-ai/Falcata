@@ -231,12 +231,27 @@ def test_rf_oob_score_and_permutation_importance(device, task):
     )
 
     oob_val = b.oob_score()
-    test_preds = b.predict(X_te)
-    test_val, _ = flc.Booster._eval_oob_metric(y_te, test_preds, "auto", str(b.dump_model().get("objective", "")))
+    test_preds = np.asarray(b.predict(X_te), dtype=np.float64)
+    if task == "regression":
+        test_val = float(np.sqrt(np.mean((test_preds - y_te) ** 2)))
+    elif task == "binary":
+        pos = y_te > 0.5
+        order = np.argsort(test_preds)
+        ranks = np.empty_like(order, dtype=np.float64)
+        ranks[order] = np.arange(1, len(order) + 1, dtype=np.float64)
+        n_pos = int(np.sum(pos))
+        test_val = float((np.sum(ranks[pos]) - n_pos * (n_pos + 1) * 0.5) / (n_pos * (len(y_te) - n_pos)))
+    else:
+        test_val = float(np.mean(np.argmax(test_preds, axis=1) == y_te.astype(np.int64)))
     assert np.isfinite(oob_val)
     assert abs(oob_val - test_val) < 0.15
 
-    imp = b.oob_feature_importance(X_tr, y_tr, n_repeats=2, seed=7)
+    # Zero-arg oob_score() and oob_feature_importance() work directly from C++ stored oob_labels_ even after free_dataset().
+    b.free_dataset()
+    assert b.oob_score() == pytest.approx(oob_val, rel=1e-12)
+    imp = b.oob_feature_importance(X_tr, n_repeats=2, seed=7)
+    imp_explicit = b.oob_feature_importance(X_tr, y_tr, n_repeats=2, seed=7)
+    np.testing.assert_allclose(imp, imp_explicit, rtol=1e-12, atol=1e-12)
     assert imp.shape == (6,)
     # Features 0 and 1 carry all true signal; features 2..5 are pure Gaussian noise.
     assert min(imp[0], imp[1]) > max(imp[2:]) + 0.02

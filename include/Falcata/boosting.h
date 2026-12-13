@@ -596,6 +596,25 @@ class FALCATA_EXPORT Boosting {
     Log::Fatal("OOB mask is only available when boosting=rf and compute_oob=true.");
   }
 
+  virtual double EvalOOBScore(const double* /*labels*/,
+                              int64_t /*num_labels*/,
+                              const char* /*metric*/) const {
+    Log::Fatal("OOB evaluation is only available when boosting=rf and compute_oob=true.");
+    return 0.0;
+  }
+
+  virtual void OOBFeatureImportance(const double* /*X*/,
+                                    int64_t /*num_rows*/,
+                                    int32_t /*num_features*/,
+                                    const double* /*labels*/,
+                                    int64_t /*num_labels*/,
+                                    const char* /*metric*/,
+                                    int /*n_repeats*/,
+                                    uint64_t /*seed*/,
+                                    double* /*out_importances*/) const {
+    Log::Fatal("OOB feature importance is only available when boosting=rf and compute_oob=true.");
+  }
+
   /*!
   * \brief Number of values stored per leaf; > 1 marks a vector-leaf model
   */

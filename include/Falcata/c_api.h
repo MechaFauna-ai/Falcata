@@ -1463,6 +1463,46 @@ FALCATA_C_EXPORT int FLC_BoosterGetOOBMask(BoosterHandle handle,
                                            uint8_t* out_bits);
 
 /*!
+ * \brief Evaluate out-of-bag (OOB) score in C++ over all rows with ``oob_count > 0``.
+ * \param handle Handle of booster
+ * \param labels Optional target label array of length ``num_data`` (NULL to use training labels stored at fit time)
+ * \param num_labels Length of ``labels`` (ignored when ``labels == NULL``)
+ * \param metric Metric name: ``"auto"``, ``"rmse"``, ``"mae"``, ``"auc"``, ``"binary_logloss"``, ``"accuracy"``, or ``"multi_logloss"``
+ * \param[out] out_score Evaluated OOB metric value
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_BoosterEvalOOBScore(BoosterHandle handle,
+                                             const double* labels,
+                                             int64_t num_labels,
+                                             const char* metric,
+                                             double* out_score);
+
+/*!
+ * \brief Compute Breiman / TF-DF out-of-bag permutation feature importance in C++ (OpenMP).
+ * \param handle Handle of booster
+ * \param X Row-major FP64 training feature matrix of shape ``(num_rows, num_features)``
+ * \param num_rows Number of rows (must match OOB training row count)
+ * \param num_features Number of feature columns
+ * \param labels Optional target label array of length ``num_rows`` (NULL to use stored training labels)
+ * \param num_labels Length of ``labels`` (ignored when ``labels == NULL``)
+ * \param metric Metric name (same options as ``FLC_BoosterEvalOOBScore``)
+ * \param n_repeats Number of random permutation repeats per feature (>= 1)
+ * \param seed RNG seed for column permutations
+ * \param[out] out_importances Output array of length ``num_features`` (higher = more important)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_BoosterOOBFeatureImportance(BoosterHandle handle,
+                                                     const double* X,
+                                                     int64_t num_rows,
+                                                     int32_t num_features,
+                                                     const double* labels,
+                                                     int64_t num_labels,
+                                                     const char* metric,
+                                                     int n_repeats,
+                                                     uint64_t seed,
+                                                     double* out_importances);
+
+/*!
  * \brief Get number of predictions for training data and validation data
  *        (this can be used to support customized evaluation functions).
  * \param handle Handle of booster

@@ -1189,6 +1189,7 @@ std::unique_ptr<Boosting> GBDT::Clone(int start_iteration, int num_iteration) co
     cloned->oob_sum_ = oob_sum_;
     cloned->oob_count_ = oob_count_;
     cloned->oob_bits_ = oob_bits_;
+    cloned->oob_labels_ = oob_labels_;
   }
   cloned->feature_names_ = feature_names_;
   cloned->monotone_constraints_ = monotone_constraints_;
