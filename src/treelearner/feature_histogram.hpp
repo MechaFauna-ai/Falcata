@@ -18,6 +18,7 @@
 #include <cstring>
 #include <limits>
 #include <memory>
+#include <string>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -192,6 +193,243 @@ class FeatureHistogram {
     find_best_threshold_fun_(this, sum_gradient, sum_hessian + 2 * kEpsilon,
                              num_data, constraints, parent_output, output);
     output->gain *= meta_->penalty;
+  }
+
+  void FindBestThresholdLocalImputation(double sum_gradient, double sum_hessian,
+                                        data_size_t num_data,
+                                        const FeatureConstraint* constraints,
+                                        double parent_output,
+                                        uint64_t tree_id,
+                                        int leaf_id,
+                                        int feature_id,
+                                        SplitInfo* output) {
+    if (meta_->missing_type == MissingType::None ||
+        meta_->bin_type != BinType::NumericalBin) {
+      FindBestThreshold(sum_gradient, sum_hessian, num_data, constraints, parent_output, output);
+      return;
+    }
+    output->default_left = true;
+    output->gain = kMinScore;
+    output->monotone_type = meta_->monotone_type;
+    is_splittable_ = false;
+    if (meta_->num_bin <= 2) {
+      return;
+    }
+
+    const int num_bin = meta_->num_bin;
+    const int offset = meta_->offset;
+    const int mbin = (meta_->missing_type == MissingType::Zero)
+                         ? static_cast<int>(meta_->default_bin)
+                         : (num_bin - 1);
+    const double total_g = sum_gradient;
+    const double total_h_raw = sum_hessian;
+    const double total_h = sum_hessian + 2 * kEpsilon;
+
+    // Reconstruct per-bin (g, h) accounting for omitted bin 0 when offset == 1.
+    std::vector<double> bin_g(static_cast<size_t>(num_bin), 0.0);
+    std::vector<double> bin_h(static_cast<size_t>(num_bin), 0.0);
+    double stored_g = 0.0;
+    double stored_h = 0.0;
+    for (int b = offset; b < num_bin; ++b) {
+      const double g = GET_GRAD(data_, b - offset);
+      const double h = GET_HESS(data_, b - offset);
+      bin_g[static_cast<size_t>(b)] = g;
+      bin_h[static_cast<size_t>(b)] = h;
+      stored_g += g;
+      stored_h += h;
+    }
+    if (offset == 1) {
+      bin_g[0] = total_g - stored_g;
+      bin_h[0] = std::max(0.0, total_h_raw - stored_h);
+    }
+
+    const double mg = bin_g[static_cast<size_t>(mbin)];
+    const double mh = bin_h[static_cast<size_t>(mbin)];
+    double obs_h = 0.0;
+    double weighted_bin_sum = 0.0;
+    int first_obs_bin = -1;
+    int last_obs_bin = -1;
+    for (int b = 0; b < num_bin; ++b) {
+      if (b == mbin) continue;
+      const double hb = bin_h[static_cast<size_t>(b)];
+      if (hb > kEpsilon) {
+        if (first_obs_bin < 0) first_obs_bin = b;
+        last_obs_bin = b;
+      }
+      obs_h += hb;
+      weighted_bin_sum += static_cast<double>(b) * hb;
+    }
+    if (!(obs_h > kEpsilon)) {
+      return;
+    }
+
+    double imp_bin = 0.0;
+    const bool is_random = (meta_->config->missing_value_policy == std::string("random_local_imputation"));
+    if (!is_random) {
+      imp_bin = weighted_bin_sum / obs_h;
+    } else {
+      (void)leaf_id;
+      const uint64_t node_sig =
+          (static_cast<uint64_t>(static_cast<uint32_t>(num_data)) << 20) ^
+          (static_cast<uint64_t>(static_cast<uint32_t>(first_obs_bin + 1)) << 10) ^
+          static_cast<uint64_t>(static_cast<uint32_t>(last_obs_bin + 1));
+      uint64_t x = (static_cast<uint64_t>(static_cast<uint32_t>(meta_->config->missing_imputation_seed)) << 32) ^
+                   (tree_id * 0x9e3779b97f4a7c15ULL) ^
+                   (node_sig * 0x517cc1b727220a95ULL) ^
+                   static_cast<uint64_t>(static_cast<uint32_t>(feature_id));
+      x += 0x9e3779b97f4a7c15ULL;
+      x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+      x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+      x ^= (x >> 31);
+      const double u = static_cast<double>((x >> 11) & ((1ULL << 53) - 1)) * (1.0 / static_cast<double>(1ULL << 53));
+      const double target = u * obs_h;
+      double cdf = 0.0;
+      int chosen = (mbin == 0) ? 1 : 0;
+      for (int b = 0; b < num_bin; ++b) {
+        if (b == mbin) continue;
+        cdf += bin_h[static_cast<size_t>(b)];
+        chosen = b;
+        if (cdf >= target) {
+          break;
+        }
+      }
+      imp_bin = static_cast<double>(chosen);
+    }
+
+    const double l1 = meta_->config->lambda_l1;
+    const double l2 = meta_->config->lambda_l2;
+    const double max_delta = meta_->config->max_delta_step;
+    const double ps = meta_->config->path_smooth;
+    const bool use_max_out = (max_delta > 0.0);
+    const bool use_smooth = (ps > kEpsilon);
+    auto calc_output = [&](double g, double h, data_size_t cnt) -> double {
+      if (use_max_out) {
+        if (use_smooth) {
+          return CalculateSplittedLeafOutput<true, true, true>(g, h, l1, l2, max_delta, ps, cnt, parent_output);
+        }
+        return CalculateSplittedLeafOutput<true, true, false>(g, h, l1, l2, max_delta, ps, cnt, parent_output);
+      }
+      if (use_smooth) {
+        return CalculateSplittedLeafOutput<true, false, true>(g, h, l1, l2, max_delta, ps, cnt, parent_output);
+      }
+      return CalculateSplittedLeafOutput<true, false, false>(g, h, l1, l2, max_delta, ps, cnt, parent_output);
+    };
+    const double min_hess = meta_->config->min_sum_hessian_in_leaf;
+    const data_size_t min_data = meta_->config->min_data_in_leaf;
+    const double cnt_factor = num_data / total_h;
+    const double parent_out_eval = calc_output(total_g, total_h, num_data);
+    const double parent_gain = GetLeafGainGivenOutput<true>(total_g, total_h, l1, l2, parent_out_eval);
+    const double min_gain_shift = parent_gain + meta_->config->min_gain_to_split;
+
+    double best_gain = min_gain_shift;
+    int best_thr = -1;
+    bool best_default_left = true;
+    double best_lg = 0.0, best_lh = 0.0, best_rg = 0.0, best_rh = 0.0;
+    data_size_t best_lc = 0, best_rc = 0;
+    double best_lout = 0.0, best_rout = 0.0;
+
+    const int last_thr = (meta_->missing_type == MissingType::NaN) ? (num_bin - 3) : (num_bin - 2);
+    if (last_thr < 0) {
+      return;
+    }
+    const bool use_rand = meta_->config->extra_trees;
+    int rand_thr = 0;
+    if (use_rand && last_thr > 0) {
+      rand_thr = meta_->rand.NextInt(0, last_thr + 1);
+    }
+
+    // Precompute forward prefix sums so FP accumulation matches the CUDA
+    // forward sweep while letting us iterate thresholds in descending order
+    // (required by AdvancedFeatureConstraints / CumulativeFeatureConstraint).
+    std::vector<double> prefix_obs_g(static_cast<size_t>(last_thr + 1), 0.0);
+    std::vector<double> prefix_obs_h(static_cast<size_t>(last_thr + 1), 0.0);
+    double run_g = 0.0;
+    double run_h = 0.0;
+    for (int t = 0; t <= last_thr; ++t) {
+      if (t != mbin) {
+        run_g += bin_g[static_cast<size_t>(t)];
+        run_h += bin_h[static_cast<size_t>(t)];
+      }
+      prefix_obs_g[static_cast<size_t>(t)] = run_g;
+      prefix_obs_h[static_cast<size_t>(t)] = run_h;
+    }
+
+    const bool use_mc =
+        (constraints != nullptr && (meta_->monotone_type != 0 || !meta_->config->monotone_constraints.empty()));
+    const bool constraint_update_necessary = use_mc && constraints->ConstraintDifferentDependingOnThreshold();
+    if (use_mc) {
+      constraints->InitCumulativeConstraints(true);
+    }
+
+    for (int t = last_thr; t >= 0; --t) {
+      if (use_rand && t != rand_thr) {
+        continue;
+      }
+      const double obs_lg = prefix_obs_g[static_cast<size_t>(t)];
+      const double obs_lh = prefix_obs_h[static_cast<size_t>(t)];
+      const double obs_rh = obs_h - obs_lh;
+      if (!(obs_lh > kEpsilon) || !(obs_rh > kEpsilon)) {
+        continue;
+      }
+      const bool go_left = (static_cast<double>(t) >= imp_bin);
+      const double lg = go_left ? (obs_lg + mg) : obs_lg;
+      const double lh = (go_left ? (obs_lh + mh) : obs_lh) + kEpsilon;
+      const double rg = total_g - lg;
+      const double rh = total_h - lh;
+      const data_size_t lc = static_cast<data_size_t>(Common::RoundInt(lh * cnt_factor));
+      const data_size_t rc = num_data - lc;
+      if (lc < min_data || rc < min_data || lh < min_hess || rh < min_hess) {
+        continue;
+      }
+      if (constraint_update_necessary) {
+        constraints->Update(t + 1);
+      }
+      double lout = calc_output(lg, lh, lc);
+      double rout = calc_output(rg, rh, rc);
+      if (use_mc) {
+        const BasicConstraint lcons = constraints->LeftToBasicConstraint();
+        const BasicConstraint rcons = constraints->RightToBasicConstraint();
+        if (lcons.min > lcons.max || rcons.min > rcons.max) {
+          continue;
+        }
+        if (lout < lcons.min) lout = lcons.min;
+        if (lout > lcons.max) lout = lcons.max;
+        if (rout < rcons.min) rout = rcons.min;
+        if (rout > rcons.max) rout = rcons.max;
+        if ((meta_->monotone_type > 0 && lout > rout) || (meta_->monotone_type < 0 && lout < rout)) {
+          continue;
+        }
+      }
+      const double gain = GetLeafGainGivenOutput<true>(lg, lh, l1, l2, lout) +
+                          GetLeafGainGivenOutput<true>(rg, rh, l1, l2, rout);
+      if (gain > best_gain || (best_thr >= 0 && gain == best_gain && t < best_thr)) {
+        best_gain = gain;
+        best_thr = t;
+        best_default_left = go_left;
+        best_lg = lg;
+        best_lh = lh;
+        best_rg = rg;
+        best_rh = rh;
+        best_lc = lc;
+        best_rc = rc;
+        best_lout = lout;
+        best_rout = rout;
+      }
+    }
+    if (best_thr >= 0) {
+      is_splittable_ = true;
+      output->threshold = static_cast<uint32_t>(best_thr);
+      output->default_left = best_default_left;
+      output->gain = (best_gain - min_gain_shift) * meta_->penalty;
+      output->left_sum_gradient = best_lg;
+      output->left_sum_hessian = best_lh - kEpsilon;
+      output->left_count = best_lc;
+      output->left_output = best_lout;
+      output->right_sum_gradient = best_rg;
+      output->right_sum_hessian = best_rh - kEpsilon;
+      output->right_count = best_rc;
+      output->right_output = best_rout;
+    }
   }
 
   template <bool USE_RAND, bool USE_L1, bool USE_MAX_OUTPUT, bool USE_SMOOTHING>

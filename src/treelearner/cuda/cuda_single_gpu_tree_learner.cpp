@@ -1942,6 +1942,11 @@ void CUDASingleGPUTreeLearner::CheckVectorLeafSupported() const {
     Log::Fatal("tree_mode=vector_leaf multi-target training does not support "
                "cat_random_search yet.");
   }
+  if (config_->missing_value_policy != std::string("default_direction")) {
+    Log::Fatal("tree_mode=vector_leaf multi-target training does not support "
+               "missing_value_policy=%s yet.",
+               config_->missing_value_policy.c_str());
+  }
   if (has_categorical_feature_ && config_->use_quantized_grad) {
     Log::Fatal("tree_mode=vector_leaf multi-target training does not support "
                "categorical features under quantized training yet (the "

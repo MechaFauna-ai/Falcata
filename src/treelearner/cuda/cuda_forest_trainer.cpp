@@ -118,7 +118,9 @@ void CUDAForestTrainer::Train(const std::vector<Job>& jobs, std::vector<std::uni
   job_counters_.assign(num_jobs, base);
   job_samplers_.clear();
   job_samplers_.resize(num_jobs);
-  const uint32_t extra_step = (config_->extra_trees || config_->cat_random_search > 0) ? 1u : 0u;
+  const uint32_t extra_step =
+      (config_->extra_trees || config_->cat_random_search > 0 ||
+       config_->missing_value_policy == "random_local_imputation") ? 1u : 0u;
   for (int k = 0; k < num_jobs; ++k) {
     const Job& job = jobs[k];
     CHECK(job.slot >= 0 && job.slot < num_slots());
