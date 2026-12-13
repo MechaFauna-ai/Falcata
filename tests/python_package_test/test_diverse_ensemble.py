@@ -637,16 +637,18 @@ def test_diverse_ensemble_base_params_rf_and_custom_sigmoid():
 
 @cuda_only
 @pytest.mark.parametrize(
-    ("num_leaves", "max_depth", "bynode", "extra_plan", "exact"),
+    ("num_leaves", "max_depth", "bynode", "extra_plan", "extra_params", "exact"),
     [
-        (255, 10, 1.0, ",nonquant_deterministic:on", True),
-        (255, 10, 0.7, ",nonquant_deterministic:on", True),
-        (63, 6, 0.7, ",nonquant_deterministic:on", True),  # device_levels / device_tree on sparse non-quantized
-        (63, 6, 1.0, ",nonquant_deterministic:on,nonquant_fixed_prescale:off", True),
-        (63, 6, 1.0, ",nonquant_deterministic:off", False),  # float-atomic sparse batched
+        (255, 10, 1.0, ",nonquant_deterministic:on", {}, True),
+        (255, 10, 0.7, ",nonquant_deterministic:on", {}, True),
+        (63, 6, 0.7, ",nonquant_deterministic:on", {}, True),  # device_levels / device_tree on sparse non-quantized
+        (63, 6, 1.0, ",nonquant_deterministic:on,nonquant_fixed_prescale:off", {}, True),
+        (63, 6, 1.0, ",nonquant_deterministic:on", {"max_bin": 511}, True),  # 16-bit bin type
+        (63, 6, 1.0, ",nonquant_deterministic:on", {"gpu_use_dp": True}, True),  # double-precision hist table
+        (63, 6, 1.0, ",nonquant_deterministic:off", {}, False),  # float-atomic sparse batched
     ],
 )
-def test_cuda_sparse_batched_nonquant_exact_parity(num_leaves, max_depth, bynode, extra_plan, exact):
+def test_cuda_sparse_batched_nonquant_exact_parity(num_leaves, max_depth, bynode, extra_plan, extra_params, exact):
     """Non-quantized sparse batched level kernel matches sparse_batched_level:off across device_tree, bynode, and Ensemble."""
     rng = np.random.default_rng(2027)
     n = 8000  # large enough to launch multiple y-blocks per partition/leaf
@@ -671,6 +673,7 @@ def test_cuda_sparse_batched_nonquant_exact_parity(num_leaves, max_depth, bynode
         "feature_fraction_bynode": bynode,
         "min_data_in_leaf": 15,
         "verbose": -1,
+        **extra_params,
     }
     p_on = {**base, "cuda_plan": f"auto{extra_plan}"}
     p_off = {**base, "cuda_plan": f"auto{extra_plan},sparse_batched_level:off"}
@@ -700,7 +703,7 @@ def test_cuda_sparse_batched_nonquant_exact_parity(num_leaves, max_depth, bynode
         assert abs(ll_on - ll_off) < 1e-3
 
     # Verify concurrent multi-stream CUDAEnsembleTrainer parity on sparse data as well.
-    if exact and num_leaves == 63 and bynode == 0.7:
+    if exact and not extra_params and num_leaves == 63 and bynode == 0.7:
         fids = (np.arange(n) % 4).astype(np.uint8)
         ens_on = flc.Ensemble(params=p_on, members=flc.Bags(4, base_seed=5), num_boost_round=15).fit(
             ds_on, fold_ids=fids, return_oof=True
@@ -715,7 +718,7 @@ def test_cuda_sparse_batched_nonquant_exact_parity(num_leaves, max_depth, bynode
 def test_cuda_sparse_batched_nonquant_route_pin():
     """Confirm sparse non-quantized CUDA training activates sparse_batched_level and device_levels (fresh process for FALCATA_DEBUG)."""
     probe = r"""
-import numpy as np, falcata as flc
+import sys, numpy as np, falcata as flc
 rng = np.random.default_rng(2027)
 n = 8000
 X = rng.standard_normal((n, 14)).astype(np.float32)
@@ -738,12 +741,16 @@ base = dict(
 p_on = {**base, "cuda_plan": "auto"}
 p_off = {**base, "cuda_plan": "auto,sparse_batched_level:off"}
 flc.train(p_on, flc.Dataset(X, label=y, categorical_feature=[10, 11, 12, 13], params=p_on).construct(), num_boost_round=3)
-print("===SPLIT===", flush=True)
+sys.stderr.write("\n===SPLIT===\n")
+sys.stderr.flush()
 flc.train(p_off, flc.Dataset(X, label=y, categorical_feature=[10, 11, 12, 13], params=p_off).construct(), num_boost_round=3)
 """
     env = {**os.environ, "FALCATA_DEBUG": "diag"}
     proc = subprocess.run([sys.executable, "-c", probe], env=env, capture_output=True, text=True, check=True)
-    combined = proc.stderr + "\n" + proc.stdout
-    assert "sparse=1 sparse_batched=1" in combined, combined
-    assert "device_levels: 6 device-driven levels per tree" in combined, combined
-    assert "device_tree: fallback (sparse_layout)" in combined, combined
+    parts = proc.stderr.split("===SPLIT===")
+    assert len(parts) == 2, proc.stderr
+    out_on, out_off = parts
+    assert "sparse=1 sparse_batched=1" in out_on, out_on
+    assert "device_levels: 6 device-driven levels per tree" in out_on, out_on
+    assert "fallback (sparse_layout)" not in out_on, out_on
+    assert "device_tree: fallback (sparse_layout)" in out_off, out_off
