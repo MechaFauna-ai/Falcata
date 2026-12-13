@@ -42,6 +42,7 @@
 
 #include "boosting/ensemble_aggregate.hpp"
 #include "boosting/ensemble_override_policy.hpp"
+#include "boosting/ensemble_selector.hpp"
 #include "boosting/ensemble_train_cpu.hpp"
 #include "boosting/gbdt.h"
 #include "c_api_booster_internal.hpp"
@@ -2734,18 +2735,22 @@ int FLC_EnsembleTrainCUDA(
   API_END();
 }
 
-int FLC_EnsembleMergeBoosters(
+int FLC_EnsembleMergeBoostersWithIntercept(
     const BoosterHandle* member_handles,
     int num_members,
     const double* weights,
     const int* num_iterations,
     int strided_members,
+    double intercept,
     BoosterHandle* out_booster) {
   API_BEGIN();
   using Falcata::GBDT;
   CHECK_NOTNULL(member_handles);
   CHECK_GT(num_members, 0);
   CHECK_NOTNULL(out_booster);
+  if (strided_members != 0 && intercept != 0.0) {
+    Log::Fatal("FLC_EnsembleMergeBoostersWithIntercept: non-zero intercept is only supported when strided_members == 0.");
+  }
   std::vector<const GBDT*> gbdts(static_cast<size_t>(num_members), nullptr);
   std::vector<double> w(static_cast<size_t>(num_members), 1.0 / static_cast<double>(num_members));
   std::vector<int> niters;
@@ -2762,10 +2767,21 @@ int FLC_EnsembleMergeBoosters(
       w[static_cast<size_t>(k)] = weights[k];
     }
   }
-  std::unique_ptr<GBDT> merged = GBDT::BuildMergedEnsemble(gbdts, w, strided_members != 0, niters);
+  std::unique_ptr<GBDT> merged = GBDT::BuildMergedEnsemble(gbdts, w, strided_members != 0, niters, intercept);
   auto out = std::unique_ptr<Booster>(new Booster(std::move(merged)));
   *out_booster = out.release();
   API_END();
+}
+
+int FLC_EnsembleMergeBoosters(
+    const BoosterHandle* member_handles,
+    int num_members,
+    const double* weights,
+    const int* num_iterations,
+    int strided_members,
+    BoosterHandle* out_booster) {
+  return FLC_EnsembleMergeBoostersWithIntercept(
+      member_handles, num_members, weights, num_iterations, strided_members, 0.0, out_booster);
 }
 
 int FLC_BuildFoldIds(int64_t num_data,
@@ -2959,6 +2975,70 @@ int FLC_EnsembleTrainCPU(
   if (out_stats_doubles != nullptr) {
     out_stats_doubles[0] = res.stats.peak_vram_mb;
     out_stats_doubles[1] = res.stats.slot_init_ms;
-    out_stats_doubles[2] = res.stats.train_ms;  }
+    out_stats_doubles[2] = res.stats.train_ms;
+  }
+  API_END();
+}
+
+int FLC_FitNonNegativeRidge(
+    const double* X,
+    const double* y,
+    const double* sample_weight,
+    int64_t n_rows,
+    int n_models,
+    double alpha,
+    int fit_intercept,
+    int simplex,
+    int max_iter,
+    double tol,
+    int num_threads,
+    double* out_weights,
+    double* out_intercept) {
+  API_BEGIN();
+  Falcata::FitNonNegativeRidge(
+      X, y, sample_weight, n_rows, n_models, alpha,
+      fit_intercept != 0, simplex != 0, max_iter, tol, num_threads,
+      out_weights, out_intercept);
+  API_END();
+}
+
+int FLC_FitNonNegativeLogistic(
+    const double* X,
+    const double* y,
+    const double* sample_weight,
+    int64_t n_rows,
+    int n_models,
+    double alpha,
+    int fit_intercept,
+    int simplex,
+    int max_iter,
+    double tol,
+    int num_threads,
+    double* out_weights,
+    double* out_intercept) {
+  API_BEGIN();
+  Falcata::FitNonNegativeLogistic(
+      X, y, sample_weight, n_rows, n_models, alpha,
+      fit_intercept != 0, simplex != 0, max_iter, tol, num_threads,
+      out_weights, out_intercept);
+  API_END();
+}
+
+int FLC_FitCaruanaGreedy(
+    const double* X,
+    const double* y,
+    const double* sample_weight,
+    int64_t n_rows,
+    int n_models,
+    int metric_kind,
+    int max_steps,
+    int init_top_k,
+    int num_threads,
+    double* out_weights,
+    double* out_best_loss) {
+  API_BEGIN();
+  Falcata::FitCaruanaGreedy(
+      X, y, sample_weight, n_rows, n_models, metric_kind, max_steps, init_top_k,
+      num_threads, out_weights, out_best_loss);
   API_END();
 }

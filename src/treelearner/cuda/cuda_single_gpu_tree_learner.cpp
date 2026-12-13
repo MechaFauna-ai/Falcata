@@ -8688,11 +8688,10 @@ void CUDASingleGPUTreeLearner::StartTrainAsync(const score_t* gradients, const s
   CHECK(multiclass_stream_active_);
   *state = AsyncTrainState{};
   state->is_first_tree = is_first_tree;
-  cudaStream_t exec_stream = multiclass_exec_stream_;
-  TreeStartStreamScope stream_scope(exec_stream);
 
   // Fast check before BeforeTrain: if neither whole-device-tree nor selective-device-tree can apply,
-  // delegate cleanly to synchronous Train() on this slot.
+  // delegate cleanly to synchronous Train() on this slot with multiclass stream routing temporarily
+  // disabled so legacy stream-0 kernels inside Train() never race against multiclass_exec_stream_.
   const bool candidate_async =
 #ifdef FALCATA_HYBRID_GRAPH_SUPPORTED
     train_data_->num_features() > 0 && HybridGrowthUsable() &&
@@ -8705,11 +8704,26 @@ void CUDASingleGPUTreeLearner::StartTrainAsync(const score_t* gradients, const s
     if (retained_leaf_buf != nullptr) {
       DeallocateCUDAMemory<double>(&retained_leaf_buf, __FILE__, __LINE__);
     }
+    DisableMulticlassStream();
+    struct RestoreMulticlassStreamGuard {
+      CUDASingleGPUTreeLearner* self;
+      ~RestoreMulticlassStreamGuard() noexcept {
+        try {
+          self->EnableMulticlassStream();
+        } catch (...) {
+          // Never throw during stack unwinding.
+        }
+      }
+    } restore_guard{this};
     Tree* t = Train(gradients, hessians, is_first_tree);
+    SynchronizeCUDAStream(nullptr, __FILE__, __LINE__);
     state->tree.reset(static_cast<CUDATree*>(t));
     state->phase = AsyncTrainState::Phase::kDoneSync;
     return;
   }
+
+  cudaStream_t exec_stream = multiclass_exec_stream_;
+  TreeStartStreamScope stream_scope(exec_stream);
 
   if (construct_saturation_floor_ > 0 &&
       FalcataPlan::Get().batch_construct_saturation_floor != construct_saturation_floor_) {

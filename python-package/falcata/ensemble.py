@@ -447,8 +447,15 @@ def merge_boosters(
     num_iterations: Optional[Sequence[int]] = None,
     use_best_iteration: bool = True,
     strided_members: bool = False,
+    intercept: float = 0.0,
 ) -> Booster:
-    """Merge K single-output GBDT boosters into one Booster (margin_mean or strided per-member).
+    """Merge K single-output boosters (GBDT, DART, RF/ERT) into one Booster.
+
+    In margin_mean mode (``strided_members=False``), members with ``weight == 0.0`` are pruned
+    (zero trees cloned), RF/``average_output`` members fold ``1 / n_trees`` automatically into
+    their leaf weights, and ``intercept`` is folded into tree 0's leaf values (note: slicing with
+    ``start_iteration > 0`` excludes tree 0 and therefore drops the folded intercept, and per-tree
+    SHAP/contrib output attributes the intercept to tree 0).
 
     When ``num_iterations`` is omitted and ``use_best_iteration=True`` (the default), any member with
     ``best_iteration > 0`` is truncated to its ``best_iteration`` trees so merged predictions match
@@ -457,6 +464,8 @@ def merge_boosters(
     k = len(boosters)
     if k == 0:
         raise ValueError("boosters must be non-empty")
+    if strided_members and intercept != 0.0:
+        raise ValueError("Non-zero intercept is only supported when strided_members=False")
     non_empty_cats = [b.pandas_categorical for b in boosters if b.pandas_categorical]
     merged_pandas_categorical: Optional[List[List[Any]]] = None
     if non_empty_cats:
@@ -490,12 +499,13 @@ def merge_boosters(
 
     out_handle = ctypes.c_void_p()
     _safe_call(
-        _LIB.FLC_EnsembleMergeBoosters(
+        _LIB.FLC_EnsembleMergeBoostersWithIntercept(
             handles,
             ctypes.c_int(k),
             w_arr,
             niters_ptr,
             ctypes.c_int(1 if strided_members else 0),
+            ctypes.c_double(float(intercept)),
             ctypes.byref(out_handle),
         )
     )
@@ -505,13 +515,168 @@ def merge_boosters(
     return merged
 
 
+def fit_non_negative_ridge(
+    X: Any,
+    y: Any,
+    *,
+    alpha: float = 1.0,
+    fit_intercept: bool = True,
+    simplex: bool = False,
+    sample_weight: Optional[Any] = None,
+    max_iter: int = 2000,
+    tol: float = 1e-10,
+    num_threads: int = 0,
+) -> Tuple[np.ndarray, float]:
+    """Fit Non-Negative Ridge Regression natively in C++ on an ``(N, M)`` OOF matrix.
+
+    Solves ``min_{w >= 0, b} (1/(2W)) sum_i w_i (X_i . w + b - y_i)^2 + (alpha/2) ||w||_2^2``
+    with optional simplex constraint ``sum(w) == 1``.
+    """
+    X_arr = np.ascontiguousarray(X, dtype=np.float64)
+    if X_arr.ndim != 2 or X_arr.shape[0] <= 0 or X_arr.shape[1] <= 0:
+        raise ValueError(f"X must be a non-empty 2-D array, got shape {X_arr.shape}")
+    y_arr = np.ascontiguousarray(y, dtype=np.float64).ravel()
+    if y_arr.shape[0] != X_arr.shape[0]:
+        raise ValueError(f"y length ({y_arr.shape[0]}) != X rows ({X_arr.shape[0]})")
+    sw_ptr: Any = None
+    if sample_weight is not None:
+        sw_arr = np.ascontiguousarray(sample_weight, dtype=np.float64).ravel()
+        if sw_arr.shape[0] != X_arr.shape[0]:
+            raise ValueError(f"sample_weight length ({sw_arr.shape[0]}) != X rows ({X_arr.shape[0]})")
+        sw_ptr = sw_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
+    out_w = np.empty(X_arr.shape[1], dtype=np.float64)
+    out_b = ctypes.c_double(0.0)
+    _safe_call(
+        _LIB.FLC_FitNonNegativeRidge(
+            X_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+            y_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+            sw_ptr,
+            ctypes.c_int64(X_arr.shape[0]),
+            ctypes.c_int(X_arr.shape[1]),
+            ctypes.c_double(float(alpha)),
+            ctypes.c_int(1 if fit_intercept else 0),
+            ctypes.c_int(1 if simplex else 0),
+            ctypes.c_int(int(max_iter)),
+            ctypes.c_double(float(tol)),
+            ctypes.c_int(int(num_threads)),
+            out_w.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+            ctypes.byref(out_b),
+        )
+    )
+    return out_w, float(out_b.value)
+
+
+def fit_non_negative_logistic(
+    X: Any,
+    y: Any,
+    *,
+    alpha: float = 1e-2,
+    fit_intercept: bool = True,
+    simplex: bool = False,
+    sample_weight: Optional[Any] = None,
+    max_iter: int = 500,
+    tol: float = 1e-8,
+    num_threads: int = 0,
+) -> Tuple[np.ndarray, float]:
+    """Fit Non-Negative L2 Logistic Regression natively in C++ on raw-margin ``(N, M)`` OOF predictions."""
+    X_arr = np.ascontiguousarray(X, dtype=np.float64)
+    if X_arr.ndim != 2 or X_arr.shape[0] <= 0 or X_arr.shape[1] <= 0:
+        raise ValueError(f"X must be a non-empty 2-D array, got shape {X_arr.shape}")
+    y_arr = np.ascontiguousarray(y, dtype=np.float64).ravel()
+    if y_arr.shape[0] != X_arr.shape[0]:
+        raise ValueError(f"y length ({y_arr.shape[0]}) != X rows ({X_arr.shape[0]})")
+    sw_ptr: Any = None
+    if sample_weight is not None:
+        sw_arr = np.ascontiguousarray(sample_weight, dtype=np.float64).ravel()
+        if sw_arr.shape[0] != X_arr.shape[0]:
+            raise ValueError(f"sample_weight length ({sw_arr.shape[0]}) != X rows ({X_arr.shape[0]})")
+        sw_ptr = sw_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
+    out_w = np.empty(X_arr.shape[1], dtype=np.float64)
+    out_b = ctypes.c_double(0.0)
+    _safe_call(
+        _LIB.FLC_FitNonNegativeLogistic(
+            X_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+            y_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+            sw_ptr,
+            ctypes.c_int64(X_arr.shape[0]),
+            ctypes.c_int(X_arr.shape[1]),
+            ctypes.c_double(float(alpha)),
+            ctypes.c_int(1 if fit_intercept else 0),
+            ctypes.c_int(1 if simplex else 0),
+            ctypes.c_int(int(max_iter)),
+            ctypes.c_double(float(tol)),
+            ctypes.c_int(int(num_threads)),
+            out_w.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+            ctypes.byref(out_b),
+        )
+    )
+    return out_w, float(out_b.value)
+
+
+_CARUANA_METRIC_MAP = {
+    "mse": 0,
+    "l2": 0,
+    "rmse": 0,
+    "logloss": 1,
+    "binary_logloss": 1,
+    "roc_auc": 2,
+    "auc": 2,
+}
+
+
+def fit_caruana_greedy(
+    X: Any,
+    y: Any,
+    *,
+    metric: str = "mse",
+    max_steps: int = 50,
+    init_top_k: int = 0,
+    sample_weight: Optional[Any] = None,
+    num_threads: int = 0,
+) -> Tuple[np.ndarray, float]:
+    """Run Caruana et al. (2004) greedy forward ensemble selection with replacement natively in C++."""
+    metric_key = metric.lower()
+    if metric_key not in _CARUANA_METRIC_MAP:
+        raise ValueError(f"Unsupported metric={metric!r}; expected one of {sorted(_CARUANA_METRIC_MAP)}")
+    X_arr = np.ascontiguousarray(X, dtype=np.float64)
+    if X_arr.ndim != 2 or X_arr.shape[0] <= 0 or X_arr.shape[1] <= 0:
+        raise ValueError(f"X must be a non-empty 2-D array, got shape {X_arr.shape}")
+    y_arr = np.ascontiguousarray(y, dtype=np.float64).ravel()
+    if y_arr.shape[0] != X_arr.shape[0]:
+        raise ValueError(f"y length ({y_arr.shape[0]}) != X rows ({X_arr.shape[0]})")
+    sw_ptr: Any = None
+    if sample_weight is not None:
+        sw_arr = np.ascontiguousarray(sample_weight, dtype=np.float64).ravel()
+        if sw_arr.shape[0] != X_arr.shape[0]:
+            raise ValueError(f"sample_weight length ({sw_arr.shape[0]}) != X rows ({X_arr.shape[0]})")
+        sw_ptr = sw_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
+    out_w = np.empty(X_arr.shape[1], dtype=np.float64)
+    out_loss = ctypes.c_double(0.0)
+    _safe_call(
+        _LIB.FLC_FitCaruanaGreedy(
+            X_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+            y_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+            sw_ptr,
+            ctypes.c_int64(X_arr.shape[0]),
+            ctypes.c_int(X_arr.shape[1]),
+            ctypes.c_int(_CARUANA_METRIC_MAP[metric_key]),
+            ctypes.c_int(int(max_steps)),
+            ctypes.c_int(int(init_top_k)),
+            ctypes.c_int(int(num_threads)),
+            out_w.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+            ctypes.byref(out_loss),
+        )
+    )
+    return out_w, float(out_loss.value)
+
+
 class Ensemble:
     """Batched single-GPU GBDT ensemble trainer & predictor sharing one immutable Dataset."""
 
     def __init__(
         self,
         params: Dict[str, Any],
-        members: Union[Bags, int] = 4,
+        members: Union[Bags, int, Sequence[Dict[str, Any]]] = 4,
         overrides: Optional[Dict[str, Any]] = None,
         feature_sampling: str = "per_member",
         pack: str = "lockstep",
@@ -530,7 +695,17 @@ class Ensemble:
             resolved_rounds = int(num_boost_round)
         if resolved_rounds <= 0:
             raise ValueError(f"num_boost_round must be > 0, got {resolved_rounds}")
-        self.members_spec = Bags(k=members) if isinstance(members, int) else members
+        self._explicit_member_dicts: Optional[List[Dict[str, Any]]] = None
+        if isinstance(members, int):
+            self.members_spec = Bags(k=members)
+        elif isinstance(members, Bags):
+            self.members_spec = members
+        else:
+            member_list = [dict(m) for m in members]
+            if not member_list:
+                raise ValueError("members sequence must be non-empty")
+            self._explicit_member_dicts = member_list
+            self.members_spec = Bags(k=len(member_list))
         self.overrides = dict(overrides) if overrides is not None else {}
         self.feature_sampling = feature_sampling
         self.pack = pack
@@ -553,12 +728,28 @@ class Ensemble:
         self._is_focal: bool = obj_str in _FOCAL_OBJECTIVES or float(self.params.get("focal_gamma", 0.0)) > 0.0
         self._sigmoid: float = float(_get_param_by_aliases(self.params, "sigmoid", 1.0))
         self._member_sigmoids: List[float] = []
+        self._member_is_rf: List[bool] = []
 
     def _resolve_overrides(self) -> Tuple[List[Dict[str, Any]], Dict[str, str]]:
         k = self.members_spec.k
         rng = np.random.default_rng(self.members_spec.base_seed)
         per_member: List[Dict[str, Any]] = [{} for _ in range(k)]
         classes: Dict[str, str] = {}
+
+        if self._explicit_member_dicts is not None:
+            for i, m_dict in enumerate(self._explicit_member_dicts):
+                for key, val in m_dict.items():
+                    cls = _classify_override(key)
+                    if cls == "immutable":
+                        raise FalcataError(
+                            f"Parameter '{key}' is dataset/global-immutable and cannot vary across members."
+                        )
+                    if self.feature_sampling == "shared_per_iter" and key in _ConfigAliases.get("feature_fraction"):
+                        raise FalcataError(
+                            f"Parameter '{key}' cannot vary across members when feature_sampling='shared_per_iter'."
+                        )
+                    classes[key] = cls
+                    per_member[i][key] = val
 
         for key, spec in self.overrides.items():
             cls = _classify_override(key)
@@ -636,6 +827,7 @@ class Ensemble:
         *,
         num_boost_round: Optional[int] = None,
         fold_ids: Optional[np.ndarray] = None,
+        member_fold_ids: Optional[Sequence[int]] = None,
         base_row_mult: Optional[np.ndarray] = None,
         early_stopping_rounds: int = 0,
         early_stopping_mode: str = "per_fold",
@@ -718,14 +910,25 @@ class Ensemble:
         num_data = train_set.num_data()
 
         fold_arr: Optional[np.ndarray] = None
+        resolved_member_fids: Optional[List[int]] = None
+        if fold_ids is None and member_fold_ids is not None:
+            raise ValueError("member_fold_ids requires fold_ids to be provided")
         if fold_ids is not None:
             fold_arr = _as_uint8_mult(fold_ids, name="fold_ids")
             if fold_arr.shape[0] != num_data:
                 raise ValueError(f"fold_ids length ({fold_arr.shape[0]}) != num_data ({num_data})")
             n_folds = int(fold_arr.max()) + 1 if fold_arr.size > 0 else 0
-            if n_folds != k:
-                raise ValueError(f"fold_ids defines {n_folds} folds (0..{n_folds - 1}), but Bags.k={k}")
-            counts = np.bincount(fold_arr, minlength=k)
+            if member_fold_ids is not None:
+                resolved_member_fids = [int(f) for f in member_fold_ids]
+                if len(resolved_member_fids) != k:
+                    raise ValueError(f"member_fold_ids length ({len(resolved_member_fids)}) != number of members ({k})")
+                if any(f < 0 or f >= n_folds for f in resolved_member_fids):
+                    raise ValueError(f"member_fold_ids values must lie in [0, {n_folds - 1}]")
+            else:
+                if n_folds != k:
+                    raise ValueError(f"fold_ids defines {n_folds} folds (0..{n_folds - 1}), but Bags.k={k}")
+                resolved_member_fids = list(range(k))
+            counts = np.bincount(fold_arr, minlength=n_folds)
             if np.any(counts <= 0) or np.any(counts >= num_data):
                 raise ValueError("Every fold in fold_ids must have at least one validation and one training row.")
 
@@ -758,7 +961,7 @@ class Ensemble:
         for i in range(k):
             if fold_arr is not None:
                 row_policies.append(_POLICY_FOLD_MASK)
-                m_fold_ids.append(i)
+                m_fold_ids.append(resolved_member_fids[i] if resolved_member_fids is not None else i)
                 row_params.append(1.0)
                 row_stoch.append(1)
             elif isinstance(self.members_spec.rows, Bootstrap):
@@ -797,14 +1000,25 @@ class Ensemble:
             m_max_iters.append(int(mi_val))
             member_sigmoids.append(float(_get_param_by_aliases(per_member_ov[i], "sigmoid", self._sigmoid)))
 
-        # Optional cost-bucketed packing: order members by (max_iters, num_leaves, max_depth)
+        # Optional cost-bucketed packing: order members by (boosting_kind, max_iters, num_leaves, max_depth)
         # so concurrent waves have homogeneous tree shapes, then un-permute results to original order.
         order = list(range(k))
         if self.pack == "bucketed" and k > 1:
             base_leaves = int(self.params.get("num_leaves", 31))
             base_depth = int(self.params.get("max_depth", -1))
+            base_boost = str(_get_param_by_aliases(self.params, "boosting", "gbdt")).lower()
+
+            def _boost_rank(idx: int) -> int:
+                b = str(_get_param_by_aliases(per_member_ov[idx], "boosting", base_boost)).lower()
+                if b == "rf":
+                    return 0
+                if b == "gbdt":
+                    return 1
+                return 2
+
             order.sort(
                 key=lambda idx: (
+                    _boost_rank(idx),
                     m_max_iters[idx] if m_max_iters[idx] > 0 else rounds,
                     int(per_member_ov[idx].get("num_leaves", base_leaves)),
                     int(per_member_ov[idx].get("max_depth", base_depth)),
@@ -847,11 +1061,18 @@ class Ensemble:
         for pos, orig_idx in enumerate(order):
             inv_order[orig_idx] = pos
 
+        base_boost_all = str(_get_param_by_aliases(self.params, "boosting", "gbdt")).strip().lower()
+        member_is_rf: List[bool] = [
+            str(_get_param_by_aliases(per_member_ov[i], "boosting", base_boost_all)).strip().lower()
+            in ("rf", "random_forest")
+            for i in range(k)
+        ]
         self.boosters_ = [res["boosters"][inv_order[i]] for i in range(k)]
         self.member_overrides_ = per_member_ov
         self.best_iterations_ = [res["best_iterations"][inv_order[i]] for i in range(k)]
         self.train_priors_ = [res["member_train_priors"][inv_order[i]] for i in range(k)]
         self._member_sigmoids = member_sigmoids
+        self._member_is_rf = member_is_rf
         self.global_best_iteration_ = res["global_best_iteration"]
         if res["valid_metrics"] is not None:
             self.valid_metrics_ = res["valid_metrics"][:, inv_order]
@@ -888,6 +1109,7 @@ class Ensemble:
         aggregate: str = "margin_mean",
         weights: Optional[Sequence[float]] = None,
         use_best_iteration: bool = True,
+        intercept: float = 0.0,
     ) -> Booster:
         """Export the fitted ensemble as a single merged ``Booster``."""
         if not self.boosters_:
@@ -900,6 +1122,7 @@ class Ensemble:
                 num_iterations=niters,
                 use_best_iteration=use_best_iteration,
                 strided_members=False,
+                intercept=intercept,
             )
         if aggregate == "strided":
             return merge_boosters(
@@ -1018,23 +1241,38 @@ class Ensemble:
             )
             self._merged_strided_cache[use_best_iteration] = strided_bst
 
-        fused = self._try_fused_cuda_predict_agg(
-            strided_bst=strided_bst,
-            X=X,
-            num_members=k,
-            agg_mode=agg_mode,
-            raw_score=raw_score,
-            weights=w_arr,
-            deltas=deltas,
-            sigmoids=sigmoids,
-            kwargs=kwargs,
-        )
-        if fused is not None:
-            return fused
+        rf_iter_range = has_iter_range and any(self._member_is_rf)
+        if not rf_iter_range:
+            fused = self._try_fused_cuda_predict_agg(
+                strided_bst=strided_bst,
+                X=X,
+                num_members=k,
+                agg_mode=agg_mode,
+                raw_score=raw_score,
+                weights=w_arr,
+                deltas=deltas,
+                sigmoids=sigmoids,
+                kwargs=kwargs,
+            )
+            if fused is not None:
+                return fused
 
         raw_mat = np.asarray(strided_bst.predict(X, raw_score=True, **kwargs), dtype=np.float64)
         if raw_mat.ndim == 1:
             raw_mat = raw_mat.reshape(-1, k)
+        if rf_iter_range:
+            # Strided RF members pre-scale every tree by 1 / total_j; rescale to average over the requested slice.
+            raw_mat = raw_mat.copy()
+            s_idx = max(0, int(start_iter or 0))
+            n_req = int(num_iter) if (num_iter is not None and int(num_iter) > 0) else None
+            for j in range(k):
+                if not self._member_is_rf[j]:
+                    continue
+                total_j = niters[j] if (niters is not None and niters[j] > 0) else self.boosters_[j].num_trees()
+                end_j = min(total_j, s_idx + n_req) if n_req is not None else total_j
+                used_j = max(0, end_j - s_idx)
+                if used_j > 0 and used_j != total_j:
+                    raw_mat[:, j] *= float(total_j) / float(used_j)
         return _aggregate_predictions_cpu(
             raw_mat,
             agg_mode=agg_mode,

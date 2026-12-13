@@ -1249,7 +1249,7 @@ std::unique_ptr<GBDT> GBDT::BuildFromTrainedTrees(
   model->num_tree_per_iteration_ = num_tree_per_iteration;
   model->label_idx_ = train_data.label_idx();
   model->max_feature_idx_ = train_data.num_total_features() - 1;
-  model->average_output_ = false;
+  model->average_output_ = (config.boosting == "rf");
   model->feature_names_ = train_data.feature_names();
   model->monotone_constraints_ = config.monotone_constraints;
   model->feature_infos_ = train_data.feature_infos();
@@ -1277,10 +1277,13 @@ std::unique_ptr<GBDT> GBDT::BuildFromTrainedTrees(
 
 std::unique_ptr<GBDT> GBDT::BuildMergedEnsemble(
     const std::vector<const GBDT*>& members, const std::vector<double>& weights, const bool strided_members,
-    const std::vector<int>& num_iterations) {
+    const std::vector<int>& num_iterations, const double intercept) {
   CHECK(!members.empty());
   const int K = static_cast<int>(members.size());
   CHECK_EQ(static_cast<int>(weights.size()), K);
+  if (!std::isfinite(intercept)) {
+    Log::Fatal("BuildMergedEnsemble: intercept must be finite.");
+  }
   if (!num_iterations.empty() && static_cast<int>(num_iterations.size()) != K) {
     Log::Fatal("BuildMergedEnsemble: num_iterations length (%zu) must be 0 or %d.",
                num_iterations.size(), K);
@@ -1298,9 +1301,6 @@ std::unique_ptr<GBDT> GBDT::BuildMergedEnsemble(
       Log::Fatal("BuildMergedEnsemble requires single-output scalar-leaf boosters (member %d has "
                  "num_tree_per_iteration=%d, leaf_value_dim=%d).",
                  k, members[k]->num_tree_per_iteration_, members[k]->leaf_value_dim_);
-    }
-    if (members[k]->average_output_) {
-      Log::Fatal("BuildMergedEnsemble does not support average_output (random forest) boosters (member %d).", k);
     }
     if (members[k]->max_feature_idx_ != ref->max_feature_idx_) {
       Log::Fatal("BuildMergedEnsemble: member %d has max_feature_idx=%d, expected %d.",
@@ -1368,19 +1368,34 @@ std::unique_ptr<GBDT> GBDT::BuildMergedEnsemble(
     merged->num_tree_per_iteration_ = 1;
     size_t total_trees = 0;
     for (int k = 0; k < K; ++k) {
-      total_trees += member_tree_counts[static_cast<size_t>(k)];
+      if (weights[k] != 0.0) {
+        total_trees += member_tree_counts[static_cast<size_t>(k)];
+      }
     }
-    merged->models_.reserve(total_trees);
+    merged->models_.reserve(std::max<size_t>(1, total_trees));
     for (int k = 0; k < K; ++k) {
       const double w = weights[k];
       const size_t n_trees = member_tree_counts[static_cast<size_t>(k)];
+      if (w == 0.0 || n_trees == 0) {
+        // Prune zero-weight members so selected ensembles carry zero dead trees.
+        continue;
+      }
+      // Fold 1/n_trees directly into RF/average_output members so RF/ERT + GBDT/DART merge seamlessly.
+      const double eff_w = members[k]->average_output_ ? (w / static_cast<double>(n_trees)) : w;
       for (size_t t = 0; t < n_trees; ++t) {
         std::unique_ptr<Tree> copy = members[k]->models_[t]->Clone();
-        if (w != 1.0) {
-          copy->Shrinkage(w);
+        if (eff_w != 1.0) {
+          copy->Shrinkage(eff_w);
         }
         merged->models_.push_back(std::move(copy));
       }
+    }
+    if (merged->models_.empty()) {
+      std::unique_ptr<Tree> bias_tree(new Tree(2, false, false));
+      bias_tree->AsConstantTree(intercept, 1);
+      merged->models_.push_back(std::move(bias_tree));
+    } else if (intercept != 0.0) {
+      merged->models_[0]->AddBias(intercept);
     }
   } else {
     // Strided per-member layout outputs K raw margins per row (no single-class objective conversion).
@@ -1393,8 +1408,13 @@ std::unique_ptr<GBDT> GBDT::BuildMergedEnsemble(
     merged->models_.reserve(max_iters * static_cast<size_t>(K));
     for (size_t it = 0; it < max_iters; ++it) {
       for (int k = 0; k < K; ++k) {
-        if (it < member_tree_counts[static_cast<size_t>(k)]) {
-          merged->models_.push_back(members[k]->models_[it]->Clone());
+        const size_t n_trees = member_tree_counts[static_cast<size_t>(k)];
+        if (it < n_trees) {
+          std::unique_ptr<Tree> copy = members[k]->models_[it]->Clone();
+          if (members[k]->average_output_ && n_trees > 0) {
+            copy->Shrinkage(1.0 / static_cast<double>(n_trees));
+          }
+          merged->models_.push_back(std::move(copy));
         } else {
           std::unique_ptr<Tree> pad(new Tree(2, false, false));
           pad->AsConstantTree(0.0, 1);

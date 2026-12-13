@@ -95,8 +95,8 @@ CUDAEnsembleTrainer::CUDAEnsembleTrainer(const Dataset* train_data, const std::s
   if (base_config_.bagging_by_query) {
     Log::Fatal("CUDAEnsembleTrainer does not support bagging_by_query=true.");
   }
-  if (base_config_.boosting != "gbdt" && base_config_.boosting != "dart") {
-    Log::Fatal("CUDAEnsembleTrainer requires boosting=gbdt or boosting=dart; got '%s'.", base_config_.boosting.c_str());
+  if (base_config_.boosting != "gbdt" && base_config_.boosting != "dart" && base_config_.boosting != "rf") {
+    Log::Fatal("CUDAEnsembleTrainer requires boosting=gbdt, dart, or rf; got '%s'.", base_config_.boosting.c_str());
   }
   if (base_config_.data_sample_strategy != "bagging") {
     Log::Fatal("CUDAEnsembleTrainer requires data_sample_strategy=bagging; got '%s'.",
@@ -187,9 +187,12 @@ CUDAEnsembleTrainer::CUDAEnsembleTrainer(const Dataset* train_data, const std::s
                  "stochastic_rounding/quant_train_renew_leaf/deterministic/cuda_precision).",
                  k);
     }
-    if (ms.config.boosting != "gbdt" && ms.config.boosting != "dart") {
-      Log::Fatal("CUDAEnsembleTrainer: member %zu requires boosting=gbdt or boosting=dart; got '%s'.",
+    if (ms.config.boosting != "gbdt" && ms.config.boosting != "dart" && ms.config.boosting != "rf") {
+      Log::Fatal("CUDAEnsembleTrainer: member %zu requires boosting=gbdt, dart, or rf; got '%s'.",
                  k, ms.config.boosting.c_str());
+    }
+    if (ms.config.boosting == "rf") {
+      ms.is_rf = true;
     }
     if (ms.config.boosting == "dart") {
       ms.is_dart = true;
@@ -258,7 +261,7 @@ CUDAEnsembleTrainer::CUDAEnsembleTrainer(const Dataset* train_data, const std::s
         Log::Fatal("CUDAEnsembleTrainer: unknown RowMultPolicy %d for member %zu.",
                    static_cast<int>(members[k].row_policy), k);
     }
-    ms.learning_rate = ms.config.learning_rate;
+    ms.learning_rate = ms.is_rf ? 1.0 : ms.config.learning_rate;
     members_.push_back(std::move(m_ptr));
   }
 
@@ -290,8 +293,9 @@ CUDAEnsembleTrainer::CUDAEnsembleTrainer(const Dataset* train_data, const std::s
 }
 
 CUDAEnsembleTrainer::~CUDAEnsembleTrainer() {
-  SetCUDADevice(gpu_device_id_, __FILE__, __LINE__);
-  cudaDeviceSynchronize();
+  // Never throw from a destructor: stack unwinding after an earlier CUDA error must not terminate.
+  (void)cudaSetDevice(gpu_device_id_);
+  (void)cudaDeviceSynchronize();
   for (auto& staging : slot_score_staging_) {
     staging.Release();
   }
@@ -302,19 +306,19 @@ CUDAEnsembleTrainer::~CUDAEnsembleTrainer() {
   }
   for (cudaEvent_t ev : slot_bag_done_events_) {
     if (ev != nullptr) {
-      cudaEventDestroy(ev);
+      (void)cudaEventDestroy(ev);
     }
   }
   for (cudaEvent_t ev : slot_metric_done_events_) {
     if (ev != nullptr) {
-      cudaEventDestroy(ev);
+      (void)cudaEventDestroy(ev);
     }
   }
   if (pinned_bag_meta_ != nullptr) {
-    cudaFreeHost(pinned_bag_meta_);
+    (void)cudaFreeHost(pinned_bag_meta_);
   }
   if (pinned_metric_sums_ != nullptr) {
-    cudaFreeHost(pinned_metric_sums_);
+    (void)cudaFreeHost(pinned_metric_sums_);
   }
 }
 
@@ -562,6 +566,7 @@ int CUDAEnsembleTrainer::EnsureSlots(const int wanted) {
     slot0->Init(train_data_, is_constant_hessian_);
     slot0->PresizeLevelBuffers();
     slot0->EnableMulticlassStream();
+    slot0->DisableCountHistCache();
 
     slots_.push_back(slot0);
     owned_slots_.push_back(std::move(created));
@@ -617,6 +622,7 @@ int CUDAEnsembleTrainer::EnsureSlots(const int wanted) {
       slot->Init(train_data_, is_constant_hessian_);
       slot->PresizeLevelBuffers();
       slot->EnableMulticlassStream();
+      slot->DisableCountHistCache();
 
       CUDAVector<score_t> grads;
       grads.Resize(static_cast<size_t>(num_data_));
@@ -929,17 +935,18 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
         DartDropForMember(&m, exec_stream);
       }
 
+      const double* grad_scores = m.is_rf ? nullptr : m.cuda_scores.RawDataReadOnly();
       if (obj_kind_ == ObjKind::kRegressionL2) {
         EnsembleLaunchRegressionL2Gradients(
-            m.cuda_scores.RawDataReadOnly(), cuda_labels_.RawDataReadOnly(), d_w, d_rm,
+            grad_scores, cuda_labels_.RawDataReadOnly(), d_w, d_rm,
             first_active, num_data_, slot_grads_[w].RawData(), slot_hess_[w].RawData(),
-            !is_constant_hessian_, exec_stream);
+            !is_constant_hessian_, exec_stream, m.init_score);
       } else {
         EnsembleLaunchBinaryGradients(
-            m.cuda_scores.RawDataReadOnly(), cuda_labels_.RawDataReadOnly(), d_w, d_rm,
+            grad_scores, cuda_labels_.RawDataReadOnly(), d_w, d_rm,
             first_active, static_cast<double>(m.config.sigmoid), m.label_w_neg, m.label_w_pos,
             static_cast<double>(m.config.focal_gamma), num_data_,
-            slot_grads_[w].RawData(), slot_hess_[w].RawData(), exec_stream);
+            slot_grads_[w].RawData(), slot_hess_[w].RawData(), exec_stream, m.init_score);
       }
 
       // Set exact standalone per-member TreeCounters & column sample.
@@ -1049,10 +1056,20 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
         tree.reset(slot->FinalizeTrainAsync(&states[static_cast<size_t>(i)]));
       }
 
+      const int prev_trees = static_cast<int>(m.trees.size());
       if (tree != nullptr && tree->num_leaves() > 1 && tree->is_cuda_tree()) {
         CUDATree* cuda_tree = static_cast<CUDATree*>(tree.get());
-        const double lr_use = m.is_dart ? m.dart_shrinkage_rate : m.learning_rate;
-        cuda_tree->ShrinkageOnStream(lr_use, exec_stream);
+        if (m.is_rf) {
+          // Random Forest: no learning_rate shrinkage; add init_score bias to EVERY tree BEFORE
+          // scoring, and maintain cuda_scores as the exact running average across trees 0..t.
+          if (std::fabs(m.init_score) > kEpsilon) {
+            cuda_tree->AddBiasOnStream(m.init_score, exec_stream);
+          }
+          EnsembleLaunchScaleDouble(m.cuda_scores.RawData(), static_cast<double>(prev_trees), num_data_, exec_stream);
+        } else {
+          const double lr_use = m.is_dart ? m.dart_shrinkage_rate : m.learning_rate;
+          cuda_tree->ShrinkageOnStream(lr_use, exec_stream);
+        }
         // Score in-bag / active rows on exec_stream via the slot's partition leaf map.
         slot->AddPredictionToScore(cuda_tree, m.cuda_scores.RawData());
 
@@ -1079,6 +1096,10 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
               train_data_, m.static_indices.RawDataReadOnly() + m.static_train_cnt,
               inactive_cnt, m.cuda_scores.RawData(), exec_stream, &slot_score_staging_[w]);
         }
+        if (m.is_rf) {
+          EnsembleLaunchScaleDouble(
+              m.cuda_scores.RawData(), 1.0 / static_cast<double>(prev_trees + 1), num_data_, exec_stream);
+        }
         if (m.is_dart && m.dart_cache != nullptr) {
           const int new_tree_idx = static_cast<int>(m.trees.size());
           const int* in_bag_map = slot->CUDATrainingLeafMap();
@@ -1086,7 +1107,7 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
               new_tree_idx, cuda_tree, train_data_, in_bag_map, dart_bag_idx, dart_bag_cnt, exec_stream);
         }
 
-        if (is_first_tree && std::fabs(m.init_score) > kEpsilon) {
+        if (!m.is_rf && is_first_tree && std::fabs(m.init_score) > kEpsilon) {
           cuda_tree->AddBiasOnStream(m.init_score, exec_stream);
         }
         slot_trained_[w] = true;
@@ -1095,13 +1116,29 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
           DartNormalizeForMember(&m, exec_stream);
         }
       } else {
+        double rf_root_residual = 0.0;
         if (tree == nullptr) {
           tree.reset(new Tree(2, false, false));
-        } else if (tree->is_cuda_tree()) {
-          // Ensure ShrinkHostVectorsAndReleaseDevice's async D2D finishes before AsConstantTree writes leaf 0.
-          SynchronizeCUDAStream(exec_stream, __FILE__, __LINE__);
+        } else {
+          if (tree->is_cuda_tree()) {
+            // Ensure ShrinkHostVectorsAndReleaseDevice's async D2D finishes before reading/writing leaf 0.
+            SynchronizeCUDAStream(exec_stream, __FILE__, __LINE__);
+          }
+          if (m.is_rf && !skip_train[static_cast<size_t>(i)] && tree->num_leaves() >= 1) {
+            const double leaf0 = tree->LeafOutput(0);
+            if (std::isfinite(leaf0)) {
+              rf_root_residual = leaf0;
+            }
+          }
         }
-        tree->AsConstantTree(is_first_tree ? m.init_score : 0.0, num_data_);
+        const double const_val = m.is_rf ? (m.init_score + rf_root_residual) : (is_first_tree ? m.init_score : 0.0);
+        tree->AsConstantTree(const_val, num_data_);
+        if (m.is_rf) {
+          EnsembleLaunchScaleDouble(m.cuda_scores.RawData(), static_cast<double>(prev_trees), num_data_, exec_stream);
+          EnsembleLaunchAddScalarDouble(m.cuda_scores.RawData(), const_val, num_data_, exec_stream);
+          EnsembleLaunchScaleDouble(
+              m.cuda_scores.RawData(), 1.0 / static_cast<double>(prev_trees + 1), num_data_, exec_stream);
+        }
         if (!skip_train[static_cast<size_t>(i)]) {
           slot_trained_[w] = true;
         }

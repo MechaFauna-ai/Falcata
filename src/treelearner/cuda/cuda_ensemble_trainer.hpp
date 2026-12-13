@@ -166,6 +166,7 @@ class CUDAEnsembleTrainer {
 
     // Per-member GPU DART state (active when config.boosting == "dart").
     bool is_dart = false;
+    bool is_rf = false;
     Random dart_rng;
     std::vector<double> dart_tree_weight;
     std::vector<double> dart_cum_scale;
@@ -241,6 +242,7 @@ class CUDAEnsembleTrainer {
 // CUDA kernel launchers defined in cuda_ensemble_trainer.cu
 void EnsembleLaunchFillDouble(double* out, double val, data_size_t n, cudaStream_t stream);
 void EnsembleLaunchAddScalarDouble(double* out, double delta, data_size_t n, cudaStream_t stream);
+void EnsembleLaunchScaleDouble(double* out, double scale, data_size_t n, cudaStream_t stream);
 
 void EnsembleLaunchGatherDouble(const double* src, const data_size_t* indices, data_size_t n,
                                 double* out, cudaStream_t stream);
@@ -248,13 +250,15 @@ void EnsembleLaunchGatherDouble(const double* src, const data_size_t* indices, d
 void EnsembleLaunchRegressionL2Gradients(
     const double* scores, const label_t* labels, const label_t* data_weights,
     const uint8_t* row_mult, data_size_t first_active_row, data_size_t num_data,
-    score_t* out_grads, score_t* out_hess, bool write_hess, cudaStream_t stream);
+    score_t* out_grads, score_t* out_hess, bool write_hess, cudaStream_t stream,
+    double const_score = 0.0);
 
 void EnsembleLaunchBinaryGradients(
     const double* scores, const label_t* labels, const label_t* data_weights,
     const uint8_t* row_mult, data_size_t first_active_row,
     double sigmoid, double label_w_neg, double label_w_pos, double focal_gamma,
-    data_size_t num_data, score_t* out_grads, score_t* out_hess, cudaStream_t stream);
+    data_size_t num_data, score_t* out_grads, score_t* out_hess, cudaStream_t stream,
+    double const_score = 0.0);
 
 void EnsembleLaunchValidLossSum(
     const double* scores, const label_t* labels, const label_t* data_weights,

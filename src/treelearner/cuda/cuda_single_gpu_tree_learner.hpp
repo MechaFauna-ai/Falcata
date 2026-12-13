@@ -183,6 +183,9 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
   void EnableMulticlassStream();
   /*! \brief Restore this learner's subcomponents to their default streams. */
   void DisableMulticlassStream();
+  /*! \brief Permanently disable pointer-keyed RF count-hist caching on slots whose gradient buffers
+   *  are overwritten across members or dynamic bags (e.g. CUDAEnsembleTrainer). */
+  void DisableCountHistCache() { count_hist_cache_.reset(); }
   /*! \brief Whether this learner's data layout and config support async multi-stream multiclass execution
    *  (batched level kernels + whole-device-tree or selective-device-tree route). */
   bool MulticlassConcurrentSupported() const;

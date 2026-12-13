@@ -1,0 +1,633 @@
+# coding: utf-8
+"""Tests for RF/ERT in CUDAEnsembleTrainer, heterogeneous pruning/intercept merge, C++ selectors, and DiverseEnsemble."""
+
+import os
+
+import numpy as np
+import pytest
+
+import falcata as flc
+from falcata.diverse_ensemble import _rank_normalize_cols
+
+cuda_only = pytest.mark.skipif(
+    os.getenv("TASK", "") != "cuda",
+    reason="requires CUDA-enabled Falcata build (set TASK=cuda)",
+)
+
+
+def _make_synthetic(n: int = 800, f: int = 12, *, task: str = "binary", seed: int = 42):
+    rng = np.random.default_rng(seed)
+    X = rng.standard_normal((n, f)).astype(np.float32)
+    signal = 1.5 * X[:, 0] - 1.2 * X[:, 1] + 0.8 * (X[:, 2] * X[:, 3]) + 0.6 * np.sin(X[:, 4] * 2.0)
+    if task == "regression":
+        y = (signal + 0.3 * rng.standard_normal(n)).astype(np.float32)
+    else:
+        y = (signal + 0.4 * rng.standard_normal(n) > 0.0).astype(np.float32)
+    return X, y
+
+
+def test_merge_boosters_prunes_zero_weights_and_folds_intercept():
+    """Zero-weight members contribute zero trees and intercept folds cleanly into the single merged Booster."""
+    X, y = _make_synthetic(n=300, f=8, task="regression", seed=17)
+    ds = flc.Dataset(X, label=y, params={"device_type": "cpu"}).construct()
+    b0 = flc.train(
+        {"objective": "regression", "num_leaves": 7, "device_type": "cpu", "verbose": -1}, ds, num_boost_round=5
+    )
+    b1 = flc.train(
+        {
+            "objective": "regression",
+            "boosting": "rf",
+            "extra_trees": True,
+            "bagging_fraction": 0.8,
+            "bagging_freq": 1,
+            "feature_fraction": 0.8,
+            "num_leaves": 15,
+            "device_type": "cpu",
+            "verbose": -1,
+        },
+        ds,
+        num_boost_round=7,
+    )
+    b2 = flc.train(
+        {"objective": "regression", "num_leaves": 15, "device_type": "cpu", "verbose": -1}, ds, num_boost_round=9
+    )
+
+    merged = flc.merge_boosters([b0, b1, b2], weights=[0.3, 0.7, 0.0], intercept=-1.25)
+    assert merged.num_trees() == 5 + 7  # b2 (9 trees) was pruned completely
+    expected = 0.3 * b0.predict(X[:64]) + 0.7 * b1.predict(X[:64]) - 1.25
+    np.testing.assert_allclose(merged.predict(X[:64]), expected, rtol=1e-11, atol=1e-11)
+
+    # All-zero weights produce a single constant tree equal to intercept.
+    const_bst = flc.merge_boosters([b0, b1], weights=[0.0, 0.0], intercept=3.5)
+    assert const_bst.num_trees() == 1
+    np.testing.assert_allclose(const_bst.predict(X[:32]), np.full(32, 3.5), rtol=1e-12, atol=1e-12)
+
+
+def test_native_selectors_ridge_logistic_caruana():
+    """Native C++ Non-Negative Ridge, Non-Negative Logistic, and Caruana Greedy recover sparse ground truth."""
+    rng = np.random.default_rng(99)
+    n = 600
+    a = rng.standard_normal(n)
+    b = rng.standard_normal(n)
+    c = rng.standard_normal(n)
+    X_oof = np.column_stack([a, -a + 0.1 * c, b, 2.0 * c])
+    y_reg = 0.4 * a + 0.6 * b + 2.0
+
+    w_r, b_r = flc.fit_non_negative_ridge(X_oof, y_reg, alpha=0.0, fit_intercept=True, simplex=False)
+    np.testing.assert_allclose(w_r, [0.4, 0.0, 0.6, 0.0], atol=1e-5)
+    assert abs(b_r - 2.0) < 1e-5
+
+    w_rs, b_rs = flc.fit_non_negative_ridge(X_oof, y_reg, alpha=0.0, fit_intercept=True, simplex=True)
+    assert np.isclose(np.sum(w_rs), 1.0, atol=1e-9)
+    assert np.all(w_rs >= 0.0)
+    np.testing.assert_allclose(w_rs, [0.4, 0.0, 0.6, 0.0], atol=1e-4)
+    assert abs(b_rs - 2.0) < 1e-4
+
+    y_bin = (1.2 * a + 0.8 * b - 0.5 > 0.0).astype(np.float64)
+    w_l, b_l = flc.fit_non_negative_logistic(X_oof, y_bin, alpha=1e-2, fit_intercept=True)
+    assert w_l[0] > 0.5
+    assert w_l[2] > 0.3
+    assert w_l[1] == 0.0
+    assert b_l < 0.0
+
+    w_c, loss_c = flc.fit_caruana_greedy(np.column_stack([a + 0.2 * c, a - 0.2 * c, -a]), a, metric="mse", max_steps=20)
+    assert np.isclose(w_c[0] + w_c[1], 1.0, atol=1e-9)
+    assert w_c[2] == 0.0
+    assert loss_c < 1e-6
+
+
+@cuda_only
+@pytest.mark.parametrize("objective", ["regression", "binary"])
+@pytest.mark.parametrize("extra_trees", [False, True])
+def test_cuda_ensemble_rf_and_ert_exact_oof_parity(objective, extra_trees):
+    """CUDAEnsembleTrainer supports boosting='rf' (RF & ERT) with exact OOF and valid_metrics parity."""
+    task = "binary" if objective == "binary" else "regression"
+    X, y = _make_synthetic(n=600, f=10, task=task, seed=71)
+    fids = (np.arange(len(y)) % 4).astype(np.uint8)
+    params = {
+        "objective": objective,
+        "boosting": "rf",
+        "extra_trees": extra_trees,
+        "device_type": "cuda",
+        "max_depth": 6,
+        "num_leaves": 31,
+        "bagging_fraction": 0.8,
+        "bagging_freq": 1,
+        "feature_fraction": 0.75,
+        "min_data_in_leaf": 5,
+        "verbose": -1,
+    }
+    ens = flc.Ensemble(params=params, members=flc.Bags(4, base_seed=12), num_boost_round=12).fit(
+        X, y, fold_ids=fids, return_oof=True, oof_raw_score=False
+    )
+    assert len(ens.boosters_) == 4
+    assert ens.oof_predictions_ is not None
+    for fold_idx, bst in enumerate(ens.boosters_):
+        mask = fids == fold_idx
+        expected = bst.predict(X[mask])
+        np.testing.assert_allclose(ens.oof_predictions_[mask], expected, rtol=1e-10, atol=1e-10)
+
+    # Merged booster matches uniform mean of RF/ERT members (note: RF raw_score=True is unaveraged sum,
+    # whereas ConvertRawToPrediction divides by num_trees before ConvertOutput).
+    merged = ens.to_booster()
+    expected_test = np.mean([b.predict(X[:64], raw_score=True) / b.num_trees() for b in ens.boosters_], axis=0)
+    np.testing.assert_allclose(merged.predict(X[:64], raw_score=True), expected_test, rtol=1e-10, atol=1e-10)
+    if objective == "regression":
+        expected_pred = np.mean([b.predict(X[:64]) for b in ens.boosters_], axis=0)
+        np.testing.assert_allclose(merged.predict(X[:64]), expected_pred, rtol=1e-10, atol=1e-10)
+        # Iteration-range predict on RF Ensemble must average over the requested slice, not full num_trees.
+        p_1 = ens.predict(X[:64], num_iteration=1)
+        exp_1 = np.mean([b.predict(X[:64], num_iteration=1) for b in ens.boosters_], axis=0)
+        np.testing.assert_allclose(p_1, exp_1, rtol=1e-10, atol=1e-10)
+        p_slice = ens.predict(X[:64], start_iteration=2, num_iteration=3, members=True)
+        exp_slice = np.column_stack([b.predict(X[:64], start_iteration=2, num_iteration=3) for b in ens.boosters_])
+        np.testing.assert_allclose(p_slice, exp_slice, rtol=1e-10, atol=1e-10)
+
+
+@cuda_only
+def test_cuda_ensemble_heterogeneous_gbdt_dart_rf_ert_in_one_call():
+    """One CUDAEnsembleTrainer call trains GBDT + Extra-Trees GBDT + DART + RF + ERT concurrently and merges them."""
+    X, y = _make_synthetic(n=600, f=10, task="regression", seed=123)
+    members = [
+        {"boosting": "gbdt", "num_leaves": 15, "learning_rate": 0.1},
+        {"boosting": "gbdt", "extra_trees": True, "num_leaves": 31, "learning_rate": 0.08},
+        {"boosting": "dart", "num_leaves": 15, "learning_rate": 0.1, "drop_rate": 0.1},
+        {"boosting": "rf", "num_leaves": 31, "bagging_fraction": 0.8, "bagging_freq": 1, "feature_fraction": 0.7},
+        {
+            "boosting": "rf",
+            "extra_trees": True,
+            "num_leaves": 63,
+            "bagging_fraction": 0.85,
+            "bagging_freq": 1,
+            "feature_fraction": 0.8,
+        },
+    ]
+    ens = flc.Ensemble(
+        params={"objective": "regression", "device_type": "cuda", "verbose": -1},
+        members=members,
+        pack="bucketed",
+        num_boost_round=15,
+    ).fit(X, y)
+    assert len(ens.boosters_) == 5
+    # Verify RF/ERT members inside a mixed GBDT-base ensemble have average_output_=True (not unaveraged sum).
+    for rf_idx in (3, 4):
+        rf_bst = ens.boosters_[rf_idx]
+        rf_pred = rf_bst.predict(X[:64])
+        rf_raw_avg = rf_bst.predict(X[:64], raw_score=True) / rf_bst.num_trees()
+        np.testing.assert_allclose(rf_pred, rf_raw_avg, rtol=1e-10, atol=1e-10)
+        assert float(np.max(np.abs(rf_pred))) < 20.0
+
+    w = [0.25, 0.25, 0.0, 0.2, 0.3]
+    merged = ens.to_booster(weights=w, intercept=0.5)
+    # Member 2 (DART, 15 trees) had weight 0 -> pruned!
+    assert merged.num_trees() == 4 * 15
+    expected = 0.5 + sum(wi * bi.predict(X[:64]) for wi, bi in zip(w, ens.boosters_, strict=True))
+    np.testing.assert_allclose(merged.predict(X[:64]), expected, rtol=1e-10, atol=1e-10)
+
+
+@cuda_only
+@pytest.mark.parametrize(("task", "selector"), [("regression", "nn_ridge"), ("binary", "nn_logistic")])
+@pytest.mark.parametrize("batch_mode", ["by_family", "all_at_once"])
+def test_diverse_ensemble_end_to_end_and_single_booster_export(task, selector, batch_mode):
+    """DiverseEnsemble fits GBDT/ET/DART/RF/ERT, selects a sparse subset, and compiles to one native Booster."""
+    X, y = _make_synthetic(n=800, f=10, task=task, seed=2026)
+    X_tr, X_te = X[:600], X[600:]
+    y_tr = y[:600]
+
+    ens = flc.DiverseEnsemble(
+        task=task,
+        preset="fast",
+        nfold=3,
+        num_boost_round=30,
+        early_stopping_rounds=10,
+        selector=selector,
+        include_oblique=False,
+        batch_mode=batch_mode,
+        device_type="cuda",
+        seed=42,
+    ).fit(X_tr, y_tr)
+
+    assert ens.selection_ is not None
+    assert ens.selection_.n_selected >= 1
+    assert ens.total_trees_trained_ > 0
+    assert ens.selected_trees_ <= ens.total_trees_trained_
+
+    bst = ens.to_booster()
+    preds_ens = ens.predict(X_te)
+    preds_bst = bst.predict(X_te)
+    np.testing.assert_allclose(preds_ens, preds_bst, rtol=1e-11, atol=1e-11)
+
+    # Switching selectors on cached OOF works cleanly without retraining.
+    for alt in (
+        ["best", "mean", "top_k", "caruana", "nn_ridge_simplex"]
+        if task == "regression"
+        else ["best", "mean", "prob_mean", "rank_mean", "caruana", "nn_ridge", "nn_logistic_simplex"]
+    ):
+        sel = ens.select(method=alt)
+        assert sel.n_selected >= 1
+        p = ens.predict(X_te)
+        assert p.shape == (len(X_te),)
+        assert np.all(np.isfinite(p))
+
+
+@cuda_only
+@pytest.mark.parametrize("extra_trees", [False, True])
+def test_cuda_ensemble_rf_bagging_fold_ids_no_stale_grad_cache(extra_trees):
+    """Regression test: RF/ERT with bagging_fraction < 1 and fold_ids must not reuse stale forest_count_hist codes."""
+    X, y = _make_synthetic(n=1200, f=12, task="binary", seed=314)
+    fids = (np.arange(len(y)) % 4).astype(np.uint8)
+    params = {
+        "objective": "binary",
+        "boosting": "rf",
+        "extra_trees": extra_trees,
+        "device_type": "cuda",
+        "max_depth": 8,
+        "num_leaves": 63,
+        "bagging_fraction": 0.75,
+        "bagging_freq": 1,
+        "feature_fraction": 0.7,
+        "min_data_in_leaf": 10,
+        "verbose": -1,
+    }
+    ens = flc.Ensemble(params=params, members=flc.Bags(4, base_seed=7), num_boost_round=30).fit(
+        X, y, fold_ids=fids, return_oof=True, oof_raw_score=False
+    )
+    oof_p = np.clip(ens.oof_predictions_, 1e-12, 1.0 - 1e-12)
+    logloss = float(-np.mean(y * np.log(oof_p) + (1.0 - y) * np.log(1.0 - oof_p)))
+    # Before the forest_count_hist fix, stale gradient cache corrupted binary RF leaves to ~-2140 and logloss > 0.75.
+    assert logloss < 0.55, f"RF/ERT binary logloss too high ({logloss:.4f}); possible stale gradient cache"
+    for bst in ens.boosters_:
+        raw_avg = bst.predict(X[:64], raw_score=True) / bst.num_trees()
+        assert np.all(np.isfinite(raw_avg))
+        assert float(np.max(np.abs(raw_avg))) < 10.0
+
+
+@cuda_only
+def test_cuda_ensemble_categorical_high_leaves_bynode_async():
+    """Regression test: categorical bitsets + StartTrainAsync sync fallback must not race across non-blocking streams."""
+    rng = np.random.default_rng(777)
+    n = 1500
+    x_num = rng.standard_normal((n, 6)).astype(np.float32)
+    x_cat = np.column_stack([rng.integers(0, k, size=n) for k in (5, 12, 20, 8)]).astype(np.float32)
+    X = np.hstack([x_num, x_cat])
+    cat_cols = [6, 7, 8, 9]
+    signal = 1.2 * x_num[:, 0] - 0.9 * x_num[:, 1] + (x_cat[:, 0] > 2) * 0.8 - (x_cat[:, 1] % 3 == 0) * 0.7
+    y = (signal + 0.5 * rng.standard_normal(n) > 0.0).astype(np.float32)
+    fids = (np.arange(n) % 4).astype(np.uint8)
+
+    # Exercises both categorical bitset kernels on multiclass_exec_stream and high-leaf / bynode sync fallback.
+    params = {
+        "objective": "binary",
+        "device_type": "cuda",
+        "num_leaves": 511,
+        "max_depth": -1,
+        "min_data_in_leaf": 5,
+        "feature_fraction_bynode": 0.7,
+        "cat_random_search": 8,
+        "learning_rate": 0.05,
+        "verbose": -1,
+    }
+    ds = flc.Dataset(X, label=y, categorical_feature=cat_cols, params=params).construct()
+    ens = flc.Ensemble(params=params, members=flc.Bags(4, base_seed=19), num_boost_round=15).fit(
+        ds, fold_ids=fids, return_oof=True, oof_raw_score=False
+    )
+    assert ens.oof_predictions_ is not None
+    assert np.all(np.isfinite(ens.oof_predictions_))
+    oof_p = np.clip(ens.oof_predictions_, 1e-12, 1.0 - 1e-12)
+    logloss = float(-np.mean(y * np.log(oof_p) + (1.0 - y) * np.log(1.0 - oof_p)))
+    assert logloss < 0.60
+
+
+def test_rank_mean_tie_handling_and_intercept_only_prob_ensemble():
+    """rank_mean assigns equal average ranks to ties, and intercept-only prob ensembles predict cleanly."""
+    # Tied values must receive identical normalized ranks regardless of row order.
+    mat = np.array([[1.0, 5.0], [2.0, 5.0], [2.0, 5.0], [3.0, 5.0]], dtype=np.float64)
+    ranked = _rank_normalize_cols(mat)
+    np.testing.assert_allclose(ranked[:, 0], [0.0, 0.5, 0.5, 1.0], atol=1e-12)
+    np.testing.assert_allclose(ranked[:, 1], [0.5, 0.5, 0.5, 0.5], atol=1e-12)
+    # Reversing rows produces exact reversed scores (permutation invariance).
+    np.testing.assert_allclose(_rank_normalize_cols(mat[::-1])[::-1], ranked, atol=1e-12)
+
+    # Anti-correlated OOF logits -> binary nn_ridge produces all-zero weights + intercept 0.5.
+    oof = np.array([[1.1], [-1.1], [1.1], [-1.1]], dtype=np.float64)
+    y = np.array([0.0, 1.0, 0.0, 1.0], dtype=np.float64)
+    sel = flc.select_ensemble_weights(oof, y, task="binary", method="nn_ridge", alphas=[0.0])
+    assert sel.n_selected == 0
+    assert np.isclose(sel.intercept, 0.5, atol=1e-5)
+
+    # Intercept-only probability prediction must not crash on empty booster lists.
+    ens = flc.DiverseEnsemble(task="binary", nfold=2, num_boost_round=5, include_oblique=False)
+    ens.selection_ = sel
+    ens.raw_prob_boosters_ = []
+    ens.oblique_prob_boosters_ = []
+    X_dummy = np.zeros((5, 3), dtype=np.float32)
+    probs = ens.predict(X_dummy)
+    np.testing.assert_allclose(probs, np.full(5, 0.5), atol=1e-5)
+    raw = ens.predict(X_dummy, raw_score=True)
+    np.testing.assert_allclose(raw, np.zeros(5), atol=1e-4)
+
+    # Weighted best/top_k selection must honor sample_weight (ignoring zero-weight rows).
+    X_w = np.array([[0.0, 1.0], [10.0, 0.0]], dtype=np.float64)
+    y_w = np.array([0.0, 0.0], dtype=np.float64)
+    sw = np.array([1.0, 0.0], dtype=np.float64)
+    sel_best = flc.select_ensemble_weights(X_w, y_w, task="regression", method="best", sample_weight=sw)
+    np.testing.assert_allclose(sel_best.weights, [1.0, 0.0], atol=1e-12)
+    assert sel_best.oof_metric == 0.0
+    sel_top1 = flc.select_ensemble_weights(X_w, y_w, task="regression", method="top_k", top_k=1, sample_weight=sw)
+    np.testing.assert_allclose(sel_top1.weights, [1.0, 0.0], atol=1e-12)
+
+    # All-zero raw-space weights must compile an intercept-only constant Booster so to_booster() works cleanly.
+    X_reg, y_reg = _make_synthetic(n=120, f=6, task="regression", seed=91)
+    ens_zero = flc.DiverseEnsemble(
+        task="regression",
+        specs=[flc.ModelSpec(name="gbdt_small", params={"boosting": "gbdt", "num_leaves": 7})],
+        nfold=2,
+        num_boost_round=5,
+        include_oblique=False,
+        device_type="cpu",
+    ).fit(X_reg, y_reg)
+    # Negate OOF column so non-negative ridge sets weight=0 and fits only the intercept (mean of y_reg).
+    ens_zero.oof_raw_ = -ens_zero.oof_raw_
+    sel_z = ens_zero.select(method="nn_ridge", alphas=[0.0])
+    assert sel_z.n_selected == 0
+    bst_z = ens_zero.to_booster()
+    assert bst_z.num_trees() == 1
+    np.testing.assert_allclose(bst_z.predict(X_reg[:16]), np.full(16, sel_z.intercept), rtol=1e-10, atol=1e-10)
+    np.testing.assert_allclose(ens_zero.predict(X_reg[:16]), bst_z.predict(X_reg[:16]), rtol=1e-12, atol=1e-12)
+
+
+def test_ensemble_member_fold_ids_without_fold_ids_raises():
+    """Passing member_fold_ids without fold_ids or mismatched fold_ids vs nfold must raise ValueError."""
+    X, y = _make_synthetic(n=100, f=6, task="regression", seed=5)
+    with pytest.raises(ValueError, match="member_fold_ids requires fold_ids"):
+        flc.Ensemble(
+            params={"objective": "regression", "device_type": "cpu", "verbose": -1},
+            members=flc.Bags(2),
+            num_boost_round=5,
+        ).fit(X, y, member_fold_ids=[0, 1])
+
+    fids_4 = (np.arange(len(y)) % 4).astype(np.int32)
+    with pytest.raises(ValueError, match="expected nfold=3"):
+        flc.DiverseEnsemble(
+            task="regression",
+            preset="fast",
+            nfold=3,
+            num_boost_round=5,
+            include_oblique=False,
+            batch_mode="all_at_once",
+            device_type="cpu",
+        ).fit(X, y, fold_ids=fids_4)
+
+
+@cuda_only
+def test_diverse_ensemble_oblique_dataframe_and_all_at_once_per_spec_patience():
+    """Oblique + mixed categorical DataFrame path and per-spec early_stopping_rounds in all_at_once mode."""
+    pd = pytest.importorskip("pandas")
+    rng = np.random.default_rng(404)
+    n = 900
+    df = pd.DataFrame(
+        {
+            "num0": rng.standard_normal(n).astype(np.float32),
+            "num1": rng.standard_normal(n).astype(np.float32),
+            "num2": rng.standard_normal(n).astype(np.float32),
+            "num3": rng.standard_normal(n).astype(np.float32),
+            "cat0": pd.Categorical(rng.choice(["a", "b", "c", "d"], size=n)),
+        }
+    )
+    diag = 1.4 * (df["num0"] + df["num1"]) - 1.1 * (df["num2"] - df["num3"]) + (df["cat0"] == "a").astype(np.float32)
+    y = (diag + 0.4 * rng.standard_normal(n) > 0.0).astype(np.float32)
+    df_tr, df_te = df.iloc[:700].reset_index(drop=True), df.iloc[700:].reset_index(drop=True)
+    y_tr = y[:700]
+
+    specs = [
+        flc.ModelSpec(
+            name="raw_gbdt_es5",
+            params={"boosting": "gbdt", "num_leaves": 15, "learning_rate": 0.1},
+            early_stopping_rounds=5,
+        ),
+        flc.ModelSpec(
+            name="raw_gbdt_no_es",
+            params={"boosting": "gbdt", "num_leaves": 15, "learning_rate": 0.1},
+            early_stopping_rounds=0,
+        ),
+        flc.ModelSpec(
+            name="oblique_gbdt",
+            params={"boosting": "gbdt", "num_leaves": 15, "learning_rate": 0.1},
+            oblique=True,
+            early_stopping_rounds=10,
+        ),
+    ]
+    # Set ensemble-wide early_stopping_rounds=0 so only per-spec overrides trigger early stopping!
+    ens_all = flc.DiverseEnsemble(
+        task="binary",
+        specs=specs,
+        nfold=3,
+        num_boost_round=40,
+        early_stopping_rounds=0,
+        selector="nn_logistic",
+        include_oblique=True,
+        oblique_projections=12,
+        batch_mode="all_at_once",
+        device_type="cuda",
+        seed=42,
+    ).fit(df_tr, y_tr)
+
+    ens_fam = flc.DiverseEnsemble(
+        task="binary",
+        specs=specs,
+        nfold=3,
+        num_boost_round=40,
+        early_stopping_rounds=0,
+        selector="nn_logistic",
+        include_oblique=True,
+        oblique_projections=12,
+        batch_mode="by_family",
+        device_type="cuda",
+        seed=42,
+    ).fit(df_tr, y_tr)
+
+    # Per-spec patience must produce identical OOF and test predictions across all_at_once and by_family!
+    assert ens_all.oblique_pool_ is not None
+    np.testing.assert_allclose(ens_all.oof_raw_, ens_fam.oof_raw_, rtol=1e-6, atol=1e-6)
+    p_all = ens_all.predict(df_te)
+    p_fam = ens_fam.predict(df_te)
+    np.testing.assert_allclose(p_all, p_fam, rtol=1e-6, atol=1e-6)
+    assert np.all((p_all > 0.0) & (p_all < 1.0))
+
+    # Also exercise oblique-only selection (intercept routed to oblique_booster_ when raw_booster_ is None).
+    ens_ob_only = flc.DiverseEnsemble(
+        task="binary",
+        specs=[specs[2]],
+        nfold=3,
+        num_boost_round=20,
+        early_stopping_rounds=5,
+        selector="nn_logistic",
+        include_oblique=True,
+        oblique_projections=12,
+        device_type="cuda",
+        seed=42,
+    ).fit(df_tr, y_tr)
+    assert ens_ob_only.raw_booster_ is None
+    assert ens_ob_only.oblique_booster_ is not None
+    p_ob = ens_ob_only.predict(df_te)
+    assert p_ob.shape == (len(df_te),)
+    assert np.all(np.isfinite(p_ob))
+
+
+@cuda_only
+def test_diverse_ensemble_base_params_rf_and_custom_sigmoid():
+    """Verify inherited base_params boosting='rf' in all_at_once and non-default sigmoid with oblique margins."""
+    X, y = _make_synthetic(n=600, f=8, task="binary", seed=515)
+    X_tr, X_te = X[:450], X[450:]
+    y_tr = y[:450]
+
+    # 1. Custom specs inheriting boosting='rf' from base_params (or overriding via alias 'boosting_type')
+    # must normalize RF OOF identically in all_at_once vs by_family.
+    rf_specs = [
+        flc.ModelSpec(
+            name="rf_inherited",
+            params={"num_leaves": 15, "bagging_fraction": 0.8, "bagging_freq": 1, "feature_fraction": 0.7},
+        ),
+        flc.ModelSpec(
+            name="rf_via_alias",
+            params={
+                "boosting_type": "rf",
+                "num_leaves": 15,
+                "bagging_fraction": 0.8,
+                "bagging_freq": 1,
+                "feature_fraction": 0.7,
+            },
+        ),
+    ]
+    base_rf = {"boosting": "rf", "min_data_in_leaf": 5}
+    ens_all = flc.DiverseEnsemble(
+        task="binary",
+        specs=rf_specs,
+        nfold=3,
+        num_boost_round=12,
+        early_stopping_rounds=5,
+        selector="mean",
+        include_oblique=False,
+        batch_mode="all_at_once",
+        base_params=base_rf,
+        device_type="cuda",
+        seed=17,
+    ).fit(X_tr, y_tr)
+    ens_fam = flc.DiverseEnsemble(
+        task="binary",
+        specs=rf_specs,
+        nfold=3,
+        num_boost_round=12,
+        early_stopping_rounds=5,
+        selector="mean",
+        include_oblique=False,
+        batch_mode="by_family",
+        base_params=base_rf,
+        device_type="cuda",
+        seed=17,
+    ).fit(X_tr, y_tr)
+    np.testing.assert_allclose(ens_all.oof_raw_, ens_fam.oof_raw_, rtol=1e-6, atol=1e-6)
+    assert float(np.max(np.abs(ens_all.oof_raw_))) < 10.0
+
+    # Alias override (boosting_type='rf') must also override canonical base_params boosting='gbdt' in BOTH modes!
+    alias_specs = [
+        flc.ModelSpec(
+            name="gbdt_base",
+            params={"num_leaves": 15, "learning_rate": 0.05},
+        ),
+        flc.ModelSpec(
+            name="rf_alias_override",
+            params={
+                "boosting_type": "rf",
+                "num_leaves": 15,
+                "bagging_fraction": 0.8,
+                "bagging_freq": 1,
+                "feature_fraction": 0.7,
+            },
+        ),
+    ]
+    ens_alias_fam = flc.DiverseEnsemble(
+        task="binary",
+        specs=alias_specs,
+        nfold=3,
+        num_boost_round=10,
+        early_stopping_rounds=5,
+        selector="mean",
+        include_oblique=False,
+        batch_mode="by_family",
+        base_params={"boosting": "gbdt"},
+        device_type="cuda",
+        seed=31,
+    ).fit(X_tr, y_tr)
+    ens_alias_all = flc.DiverseEnsemble(
+        task="binary",
+        specs=alias_specs,
+        nfold=3,
+        num_boost_round=10,
+        early_stopping_rounds=5,
+        selector="mean",
+        include_oblique=False,
+        batch_mode="all_at_once",
+        base_params={"boosting": "gbdt"},
+        device_type="cuda",
+        seed=31,
+    ).fit(X_tr, y_tr)
+    np.testing.assert_allclose(ens_alias_all.oof_raw_, ens_alias_fam.oof_raw_, rtol=1e-6, atol=1e-6)
+    assert ens_alias_fam.family_stats_[1]["boosting"] == "rf"
+
+    # 2. Non-default sigmoid multiplier must be preserved when combining raw and oblique Booster margins.
+    sig_specs = [
+        flc.ModelSpec(name="raw_gbdt", params={"boosting": "gbdt", "num_leaves": 15, "learning_rate": 0.08}),
+        flc.ModelSpec(
+            name="ob_gbdt", params={"boosting": "gbdt", "num_leaves": 15, "learning_rate": 0.08}, oblique=True
+        ),
+    ]
+    ens_sig = flc.DiverseEnsemble(
+        task="binary",
+        specs=sig_specs,
+        nfold=3,
+        num_boost_round=15,
+        early_stopping_rounds=0,
+        selector="mean",
+        include_oblique=True,
+        oblique_projections=8,
+        base_params={"sigmoid": 2.0},
+        device_type="cuda",
+        seed=23,
+    ).fit(X_tr, y_tr)
+    raw_margin = ens_sig.predict(X_te, raw_score=True)
+    probs = ens_sig.predict(X_te, raw_score=False)
+    expected_probs = 1.0 / (1.0 + np.exp(-2.0 * raw_margin))
+    np.testing.assert_allclose(probs, expected_probs, rtol=1e-11, atol=1e-11)
+
+    # 3. Conflicting per-spec sigmoid overrides must raise ValueError cleanly.
+    with pytest.raises(ValueError, match="configure a shared 'sigmoid' in base_params"):
+        flc.DiverseEnsemble(
+            task="binary",
+            specs=[flc.ModelSpec(name="bad_sig", params={"boosting": "gbdt", "sigmoid": 2.0})],
+            nfold=2,
+            num_boost_round=5,
+            include_oblique=False,
+            device_type="cuda",
+        ).fit(X_tr, y_tr)
+
+    # 4. Unsplit 1-leaf RF trees (large min_gain_to_split) with bagging must preserve learned root residuals.
+    y_reg = (X_tr[:, 0] * 2.0 + 5.0).astype(np.float32)
+    ens_unsplit = flc.Ensemble(
+        params={
+            "objective": "regression",
+            "boosting": "rf",
+            "device_type": "cuda",
+            "bagging_fraction": 0.5,
+            "bagging_freq": 1,
+            "min_gain_to_split": 1e9,
+            "verbose": -1,
+        },
+        members=flc.Bags(2, base_seed=3),
+        num_boost_round=6,
+    ).fit(X_tr, y_reg)
+    # Because each bag's mean differs from the global init_score, preserved 1-leaf residuals differ from constant init_score.
+    global_mean = float(np.mean(y_reg))
+    preds_unsplit = ens_unsplit.predict(X_te[:8], members=True)
+    assert np.all(np.isfinite(preds_unsplit))
+    assert not np.allclose(preds_unsplit, global_mean, atol=1e-4)

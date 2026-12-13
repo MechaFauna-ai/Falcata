@@ -14,8 +14,24 @@ from typing import List as _List
 # and its dependencies as early as possible
 from .basic import Booster, Dataset, Sequence, get_pickle_format, predict_many, register_logger, set_pickle_format
 from .callback import EarlyStopException, early_stopping, log_evaluation, record_evaluation, reset_parameter
+from .diverse_ensemble import (
+    DiverseEnsemble,
+    ModelSpec,
+    SelectionResult,
+    default_diverse_specs,
+    select_ensemble_weights,
+)
 from .engine import CVBooster, cv, train
-from .ensemble import Bags, Ensemble, GroupKFold, LogUniform, merge_boosters
+from .ensemble import (
+    Bags,
+    Ensemble,
+    GroupKFold,
+    LogUniform,
+    fit_caruana_greedy,
+    fit_non_negative_logistic,
+    fit_non_negative_ridge,
+    merge_boosters,
+)
 from .imbalance import (
     BalancedROS,
     BalancedRUS,
@@ -123,6 +139,14 @@ __all__ = [
     "GroupKFold",
     "Ensemble",
     "merge_boosters",
+    "fit_non_negative_ridge",
+    "fit_non_negative_logistic",
+    "fit_caruana_greedy",
+    "ModelSpec",
+    "SelectionResult",
+    "DiverseEnsemble",
+    "default_diverse_specs",
+    "select_ensemble_weights",
     "Subsample",
     "Bootstrap",
     "FoldMask",
