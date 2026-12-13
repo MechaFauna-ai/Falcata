@@ -266,6 +266,11 @@ class SerialTreeLearner: public TreeLearner {
    *  (lets Dataset::GetShareStates skip the host multi-val bin build). */
   virtual bool IsCUDATreeLearner() const { return false; }
 
+  /*! \brief Whether the host-side growth state (row partition, ordered gradients, histogram cache) goes unused: a
+   *  learner that grows every tree on the device and never falls back to the host loop. Init then sizes it minimally
+   *  (no rows, no ordered gradients, a two-histogram cache); ResetTrainingData sizes it in full as before. */
+  virtual bool HostGrowthStateUnused() const { return false; }
+
   void RecomputeBestSplitForLeaf(Tree* tree, int leaf, SplitInfo* split);
 
   /*!

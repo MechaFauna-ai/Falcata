@@ -94,6 +94,10 @@ void SerialTreeLearner::Init(const Dataset* train_data, bool is_constant_hessian
   // at least need 2 leaves
   max_cache_size = std::max(2, max_cache_size);
   max_cache_size = std::min(max_cache_size, config_->num_leaves);
+  const bool host_state_unused = HostGrowthStateUnused();
+  if (host_state_unused) {
+    max_cache_size = std::min(max_cache_size, 2);
+  }
 
   // push split information for all leaves
   best_split_per_leaf_.resize(config_->num_leaves);
@@ -104,11 +108,13 @@ void SerialTreeLearner::Init(const Dataset* train_data, bool is_constant_hessian
   larger_leaf_splits_.reset(new LeafSplits(train_data_->num_data(), config_));
 
   // initialize data partition
-  data_partition_.reset(new DataPartition(num_data_, config_->num_leaves));
+  data_partition_.reset(new DataPartition(host_state_unused ? 0 : num_data_, config_->num_leaves));
   col_sampler_.SetTrainingData(train_data_);
   // initialize ordered gradients and hessians
-  ordered_gradients_.resize(num_data_);
-  ordered_hessians_.resize(num_data_);
+  if (!host_state_unused) {
+    ordered_gradients_.resize(num_data_);
+    ordered_hessians_.resize(num_data_);
+  }
 
   if (config_->use_quantized_grad && !IsCUDATreeLearner()) {
     gradient_discretizer_.reset(new GradientDiscretizer(config_->num_grad_quant_bins, config_->num_iterations, config_->seed, is_constant_hessian, config_->stochastic_rounding));

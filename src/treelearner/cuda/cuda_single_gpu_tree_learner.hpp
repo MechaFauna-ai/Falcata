@@ -131,6 +131,9 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
     forest_private_column_view_ = private_column_view;
     forest_row_data_source_ = row_data_source;
   }
+  /*! \brief A forest slot beside the booster's learner grows every tree on the device (Train never takes the host
+   *  loop): its Init skips the host rows, ordered gradients and histogram cache (SerialTreeLearner::Init) */
+  bool HostGrowthStateUnused() const override { return forest_slot_ && forest_row_data_source_ != nullptr; }
   // ---- cuda_plan key multiclass_concurrent: single-host-thread multi-stream concurrent multiclass rounds ----
   /*! \brief Before Init: mark a secondary multiclass slot. Shares immutable CUDARowData and slot 0's quant_ef
    *  residual buffer, and uses a private CUDAColumnData::InitViewOf, without disabling device_tree or
