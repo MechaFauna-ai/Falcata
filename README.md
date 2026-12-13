@@ -19,7 +19,7 @@ on the MechaFauna blog. [Falcata 1.3.0: four months on, measured again](https://
 benchmarks 1.3.0 against 1.0.0, XGBoost, LightGBM, CatBoost and cuML.
 Full documentation — covering installation, GPU training & quantized modes, GPU inference,
 `cuda_plan`, parameters, and the Python/C/R/CLI APIs — is hosted at
-[mechafauna-ai.github.io/Falcata](https://mechafauna-ai.github.io/Falcata/).
+[docs.mechafauna.ai/Falcata](https://docs.mechafauna.ai/Falcata/).
 What changed in each version is in [CHANGELOG.md](CHANGELOG.md), with the full
 notes on the [releases page](https://github.com/MechaFauna-ai/Falcata/releases).
 
