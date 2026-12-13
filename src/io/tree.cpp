@@ -1627,11 +1627,6 @@ void Tree::GetDataFrameExportSizes(int tree_idx,
                                    int64_t* out_node_index_buf_len,
                                    int64_t* out_cat_threshold_buf_len) const {
   CHECK_GE(tree_idx, 0);
-  if (leaf_value_dim_ > 1) {
-    Log::Fatal(
-        "TreesToDataFrame does not support vector leaves (leaf_value_dim=%d).",
-        leaf_value_dim_);
-  }
   const int tree_digits = UintDigits(static_cast<uint64_t>(tree_idx));
   if (num_leaves_ <= 1) {
     *out_num_nodes = 1;
@@ -1668,7 +1663,16 @@ uint32_t Tree::ExportToDataFrameColumns(int tree_idx,
                                         int64_t node_index_byte_offset,
                                         int64_t cat_threshold_byte_offset,
                                         const TreeDataFrameBuffers& bufs) const {
+  if (leaf_value_dim_ > 1) {
+    if (bufs.vector_leaf_values == nullptr || bufs.leaf_value_dim != leaf_value_dim_) {
+      Log::Fatal(
+          "TreesToDataFrame: vector-leaf model (leaf_value_dim=%d) requires FLC_BoosterTreesToDataFrameVector "
+          "with matching leaf_value_dim (got %d).",
+          leaf_value_dim_, bufs.leaf_value_dim);
+    }
+  }
   const double kNaN = std::numeric_limits<double>::quiet_NaN();
+  const int32_t vec_dim = bufs.leaf_value_dim;
   char prefix_buf[24];
   char* prefix_end = WriteUint(static_cast<uint64_t>(tree_idx), prefix_buf);
   *prefix_end++ = '-';
@@ -1698,6 +1702,17 @@ uint32_t Tree::ExportToDataFrameColumns(int tree_idx,
     bufs.missing_type[r] = 0;
     const double val = leaf_value_[0];
     bufs.value[r] = val;
+    if (bufs.vector_leaf_values != nullptr) {
+      double* vdst = bufs.vector_leaf_values + r * static_cast<int64_t>(vec_dim);
+      if (leaf_value_dim_ > 1) {
+        std::memcpy(vdst, leaf_values_vec_.data(), static_cast<size_t>(leaf_value_dim_) * sizeof(double));
+      } else {
+        vdst[0] = val;
+        for (int32_t t = 1; t < vec_dim; ++t) {
+          vdst[t] = kNaN;
+        }
+      }
+    }
     bufs.weight[r] = kNaN;
     bufs.count[r] = -1;
     return kTreeDataFrameFlagHasSingleNodeTree |
@@ -1781,6 +1796,12 @@ uint32_t Tree::ExportToDataFrameColumns(int tree_idx,
       const double val = internal_value_[s];
       const double wgt = internal_weight_[s];
       bufs.value[r] = val;
+      if (bufs.vector_leaf_values != nullptr) {
+        double* vdst = bufs.vector_leaf_values + r * static_cast<int64_t>(vec_dim);
+        for (int32_t t = 0; t < vec_dim; ++t) {
+          vdst[t] = kNaN;
+        }
+      }
       bufs.weight[r] = wgt;
       bufs.count[r] = static_cast<int64_t>(internal_count_[s]);
       if (all_values_int && !IsJsonIntegerDouble(val)) {
@@ -1812,6 +1833,18 @@ uint32_t Tree::ExportToDataFrameColumns(int tree_idx,
       const double val = leaf_value_[leaf];
       const double wgt = leaf_weight_[leaf];
       bufs.value[r] = val;
+      if (bufs.vector_leaf_values != nullptr) {
+        double* vdst = bufs.vector_leaf_values + r * static_cast<int64_t>(vec_dim);
+        if (leaf_value_dim_ > 1) {
+          std::memcpy(vdst, leaf_values_vec_.data() + static_cast<size_t>(leaf) * static_cast<size_t>(leaf_value_dim_),
+                      static_cast<size_t>(leaf_value_dim_) * sizeof(double));
+        } else {
+          vdst[0] = val;
+          for (int32_t t = 1; t < vec_dim; ++t) {
+            vdst[t] = kNaN;
+          }
+        }
+      }
       bufs.weight[r] = wgt;
       bufs.count[r] = static_cast<int64_t>(leaf_count_[leaf]);
       if (all_values_int && !IsJsonIntegerDouble(val)) {

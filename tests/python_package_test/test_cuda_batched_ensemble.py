@@ -1486,3 +1486,147 @@ def test_fused_cuda_ensemble_predict_multichunk_and_scalar_recalibrate():
     scalar_out = flc.recalibrate_prior(0.5, true_prior=0.05, train_prior=0.5)
     assert scalar_out.ndim == 0
     assert np.isclose(float(scalar_out), 0.05, atol=1e-12)
+
+
+def test_cpu_ensemble_train_and_override_classification():
+    """Native FLC_EnsembleTrainCPU supports CPU-only Ensemble.fit(), fold OOF, early stopping, and override policy."""
+    rng = np.random.default_rng(2026)
+    X = rng.normal(size=(240, 8)).astype(np.float32)
+    y = (X[:, 0] - 0.7 * X[:, 1] + 0.2 * rng.normal(size=240) > 0).astype(np.float32)
+    fids = np.arange(len(y), dtype=np.uint8) % 4
+
+    # 1. Fold CV + per_fold early stopping + OOF on CPU
+    ens_cv = flc.Ensemble(
+        params={"objective": "binary", "device_type": "cpu", "num_leaves": 7, "learning_rate": 0.1, "verbose": -1},
+        members=flc.Bags(4),
+        overrides={"colsample_bytree": [0.7, 0.8, 0.9, 1.0], "min_child_samples": [5, 8, 10, 12]},
+    ).fit(
+        X,
+        y,
+        num_boost_round=15,
+        fold_ids=fids,
+        early_stopping_rounds=4,
+        early_stopping_mode="per_fold",
+        return_oof=True,
+    )
+    assert len(ens_cv.boosters_) == 4
+    assert ens_cv.oof_predictions_ is not None
+    assert ens_cv.oof_predictions_.shape == (len(y),)
+    assert np.all(np.isfinite(ens_cv.oof_predictions_))
+    # Verify exact binary OOF parity against each member booster's direct predict(X_valid) (no double sigmoid).
+    for fold_idx, bst in enumerate(ens_cv.boosters_):
+        mask = fids == fold_idx
+        expected_oof = bst.predict(X[mask])
+        np.testing.assert_allclose(ens_cv.oof_predictions_[mask], expected_oof, rtol=1e-11, atol=1e-11)
+        # Returned boosters must be self-contained for save_model/model_to_string and trees_to_dataframe.
+        assert len(bst.model_to_string()) > 0
+        assert len(bst.trees_to_dataframe()) > 0
+    assert ens_cv._last_stats["override_classes"] == {"colsample_bytree": "work", "min_child_samples": "free"}
+    preds_prob = ens_cv.predict(X, aggregate="prob_mean", device="cpu")
+    preds_rank = ens_cv.predict(X, aggregate="rank_mean", device="cpu")
+    assert preds_prob.shape == (len(y),)
+    assert preds_rank.shape == (len(y),)
+
+    # 1b. Verify raw_score OOF parity with early_stopping_mode="mean".
+    ens_raw = flc.Ensemble(
+        params={"objective": "binary", "device_type": "cpu", "num_leaves": 7, "learning_rate": 0.1, "verbose": -1},
+        members=flc.Bags(4),
+    ).fit(
+        X,
+        y,
+        num_boost_round=15,
+        fold_ids=fids,
+        early_stopping_rounds=4,
+        early_stopping_mode="mean",
+        return_oof=True,
+        oof_raw_score=True,
+    )
+    for fold_idx, bst in enumerate(ens_raw.boosters_):
+        mask = fids == fold_idx
+        expected_raw = bst.predict(X[mask], raw_score=True)
+        np.testing.assert_allclose(ens_raw.oof_predictions_[mask], expected_raw, rtol=1e-11, atol=1e-11)
+
+    # 2. Bootstrap + BalancedROS on CPU (exercises row_mult > 1 weight scaling)
+    ens_boot = flc.Ensemble(
+        params={"objective": "binary", "device_type": "cpu", "num_leaves": 7, "verbose": -1},
+        members=flc.Bags(3, rows=flc.Bootstrap()),
+    ).fit(X, y, num_boost_round=8)
+    assert len(ens_boot.boosters_) == 3
+    assert ens_boot.predict(X, device="cpu").shape == (len(y),)
+
+    # 3. Immutable override alias is rejected by C++ FLC_EnsembleClassifyOverride
+    with pytest.raises(flc.basic.FalcataError, match="immutable"):
+        flc.Ensemble(
+            params={"objective": "binary", "device_type": "cpu", "verbose": -1},
+            members=2,
+            overrides={"device": ["cpu", "cpu"]},
+        ).fit(X, y, num_boost_round=3)
+
+    # 4. feature_sampling="shared_per_iter" on CPU raises ValueError explicitly
+    with pytest.raises(ValueError, match="shared_feature_sampling"):
+        flc.Ensemble(
+            params={"objective": "binary", "device_type": "cpu", "verbose": -1},
+            members=2,
+            feature_sampling="shared_per_iter",
+        ).fit(X, y, num_boost_round=3)
+
+    # 5. Focal loss and Regression L2 OOF parity to 1e-11 on CPU
+    ens_focal = flc.Ensemble(
+        params={
+            "objective": "binary",
+            "focal_gamma": 2.0,
+            "device_type": "cpu",
+            "num_leaves": 7,
+            "learning_rate": 0.1,
+            "verbose": -1,
+        },
+        members=flc.Bags(4),
+    ).fit(
+        X,
+        y,
+        num_boost_round=10,
+        fold_ids=fids,
+        early_stopping_rounds=4,
+        early_stopping_mode="per_fold",
+        return_oof=True,
+    )
+    for fold_idx, bst in enumerate(ens_focal.boosters_):
+        mask = fids == fold_idx
+        np.testing.assert_allclose(ens_focal.oof_predictions_[mask], bst.predict(X[mask]), rtol=1e-11, atol=1e-11)
+
+    y_reg = (X[:, 0] - 0.7 * X[:, 1] + 0.1 * rng.normal(size=240)).astype(np.float32)
+    ens_reg = flc.Ensemble(
+        params={"objective": "regression", "device_type": "cpu", "num_leaves": 7, "learning_rate": 0.1, "verbose": -1},
+        members=flc.Bags(4),
+    ).fit(
+        X,
+        y_reg,
+        num_boost_round=10,
+        fold_ids=fids,
+        early_stopping_rounds=4,
+        early_stopping_mode="per_fold",
+        return_oof=True,
+    )
+    for fold_idx, bst in enumerate(ens_reg.boosters_):
+        mask = fids == fold_idx
+        np.testing.assert_allclose(ens_reg.oof_predictions_[mask], bst.predict(X[mask]), rtol=1e-11, atol=1e-11)
+
+    # 6. reg_sqrt=True and DART+early_stopping are rejected cleanly on CPU
+    with pytest.raises(flc.basic.FalcataError, match="reg_sqrt"):
+        flc.Ensemble(
+            params={"objective": "regression", "reg_sqrt": True, "device_type": "cpu", "verbose": -1},
+            members=2,
+        ).fit(X, y_reg, num_boost_round=4)
+
+    with pytest.raises(flc.basic.FalcataError, match="dart"):
+        flc.Ensemble(
+            params={"objective": "binary", "boosting": "dart", "device_type": "cpu", "verbose": -1},
+            members=flc.Bags(4),
+        ).fit(
+            X,
+            y,
+            num_boost_round=6,
+            fold_ids=fids,
+            early_stopping_rounds=2,
+            early_stopping_mode="per_fold",
+        )

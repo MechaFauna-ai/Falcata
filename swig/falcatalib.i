@@ -24,6 +24,11 @@
 %ignore FLC_BoosterPredictForMatAuto;
 %ignore FLC_BuildFoldIds;
 %ignore FLC_BuildFoldIdsFromDataset;
+%ignore FLC_BoosterGetTreesToDataFrameVectorSizes;
+%ignore FLC_BoosterTreesToDataFrameVector;
+%ignore FLC_EnsembleClassifyOverride;
+%ignore FLC_EnsembleClassifyOverrides;
+%ignore FLC_EnsembleTrainCPU;
 %{
 /* Includes the header in the wrapper code */
 #include "../include/Falcata/export.h"
