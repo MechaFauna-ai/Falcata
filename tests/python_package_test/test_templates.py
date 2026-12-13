@@ -93,6 +93,7 @@ def test_get_ensemble_recipe_k_scaling_and_validation():
     r8 = flc.get_ensemble_recipe("diverse_ensemble@v1", task="binary")
     assert r8.members.k == 8
     assert r8.num_boost_round == 300
+    assert r8.params["feature_pre_filter"] is False
     assert "extra_trees" in r8.overrides
     assert any(r8.overrides["extra_trees"])
     assert not all(r8.overrides["extra_trees"])

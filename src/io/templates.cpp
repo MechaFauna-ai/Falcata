@@ -101,6 +101,7 @@ const std::map<std::string, EnsembleTemplateSpec>& EnsembleTemplates() {
                {"learning_rate", Json(0.05)},
                {"cat_smooth", Json(15.0)},
                {"cat_l2", Json(10.0)},
+               {"feature_pre_filter", Json(false)},
                {"verbosity", Json(-1)},
            },
            {
