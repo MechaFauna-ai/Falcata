@@ -771,6 +771,7 @@ set(
       src/io/multi_val_dense_bin.cpp
       src/io/parser.cpp
       src/io/sparse_bin.cpp
+      src/io/templates.cpp
       src/io/tomek_links.cpp
       src/io/train_share_states.cpp
       src/metric/dcg_calculator.cpp
