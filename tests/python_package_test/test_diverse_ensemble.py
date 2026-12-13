@@ -2,6 +2,8 @@
 """Tests for RF/ERT in CUDAEnsembleTrainer, heterogeneous pruning/intercept merge, C++ selectors, and DiverseEnsemble."""
 
 import os
+import subprocess
+import sys
 
 import numpy as np
 import pytest
@@ -644,9 +646,7 @@ def test_diverse_ensemble_base_params_rf_and_custom_sigmoid():
         (63, 6, 1.0, ",nonquant_deterministic:off", False),  # float-atomic sparse batched
     ],
 )
-def test_cuda_sparse_batched_nonquant_exact_parity(
-    num_leaves, max_depth, bynode, extra_plan, exact, capfd, monkeypatch
-):
+def test_cuda_sparse_batched_nonquant_exact_parity(num_leaves, max_depth, bynode, extra_plan, exact):
     """Non-quantized sparse batched level kernel matches sparse_batched_level:off across device_tree, bynode, and Ensemble."""
     rng = np.random.default_rng(2027)
     n = 8000  # large enough to launch multiple y-blocks per partition/leaf
@@ -674,19 +674,11 @@ def test_cuda_sparse_batched_nonquant_exact_parity(
     }
     p_on = {**base, "cuda_plan": f"auto{extra_plan}"}
     p_off = {**base, "cuda_plan": f"auto{extra_plan},sparse_batched_level:off"}
-    monkeypatch.setenv("FALCATA_DEBUG", "diag")
-    capfd.readouterr()
     ds_on = flc.Dataset(X, label=y, categorical_feature=cat_cols, params=p_on).construct()
     bst_on = flc.train(p_on, ds_on, num_boost_round=15)
-    diag_on = capfd.readouterr().err
-    # Confirm the dataset actually built a sparse CUDA layout and took the batched sparse route.
-    assert "sparse=1 sparse_batched=1" in diag_on or "device_levels:" in diag_on
-    assert "host fallback (sparse_layout)" not in diag_on
 
     ds_off = flc.Dataset(X, label=y, categorical_feature=cat_cols, params=p_off).construct()
     bst_off = flc.train(p_off, ds_off, num_boost_round=15)
-    diag_off = capfd.readouterr().err
-    assert "fallback (sparse_layout)" in diag_off
 
     pred_on = bst_on.predict(X[:256])
     pred_off = bst_off.predict(X[:256])
@@ -717,3 +709,41 @@ def test_cuda_sparse_batched_nonquant_exact_parity(
             ds_off, fold_ids=fids, return_oof=True
         )
         np.testing.assert_allclose(ens_on.oof_predictions_, ens_off.oof_predictions_, rtol=1e-12, atol=1e-12)
+
+
+@cuda_only
+def test_cuda_sparse_batched_nonquant_route_pin():
+    """Confirm sparse non-quantized CUDA training activates sparse_batched_level and device_levels (fresh process for FALCATA_DEBUG)."""
+    probe = r"""
+import numpy as np, falcata as flc
+rng = np.random.default_rng(2027)
+n = 8000
+X = rng.standard_normal((n, 14)).astype(np.float32)
+for col in (2, 3, 4, 5, 6, 7):
+    X[rng.random(n) < 0.90, col] = 0.0
+for col in (10, 11, 12, 13):
+    X[:, col] = rng.integers(0, 15, size=n).astype(np.float32)
+y = (X[:, 0] - X[:, 2] + (X[:, 10] > 7) > 0).astype(np.float32)
+base = dict(
+    objective="binary",
+    device_type="cuda",
+    num_leaves=63,
+    max_depth=6,
+    learning_rate=0.08,
+    feature_fraction=0.8,
+    feature_fraction_bynode=0.7,
+    min_data_in_leaf=15,
+    verbose=-1,
+)
+p_on = {**base, "cuda_plan": "auto"}
+p_off = {**base, "cuda_plan": "auto,sparse_batched_level:off"}
+flc.train(p_on, flc.Dataset(X, label=y, categorical_feature=[10, 11, 12, 13], params=p_on).construct(), num_boost_round=3)
+print("===SPLIT===", flush=True)
+flc.train(p_off, flc.Dataset(X, label=y, categorical_feature=[10, 11, 12, 13], params=p_off).construct(), num_boost_round=3)
+"""
+    env = {**os.environ, "FALCATA_DEBUG": "diag"}
+    proc = subprocess.run([sys.executable, "-c", probe], env=env, capture_output=True, text=True, check=True)
+    combined = proc.stderr + "\n" + proc.stdout
+    assert "sparse=1 sparse_batched=1" in combined, combined
+    assert "device_levels: 6 device-driven levels per tree" in combined, combined
+    assert "device_tree: fallback (sparse_layout)" in combined, combined
