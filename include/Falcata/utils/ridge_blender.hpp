@@ -22,16 +22,23 @@ struct RidgeFoldStats {
   std::vector<double> rhs;     // [num_folds * K]
 };
 
+/*! \brief Return the number of candidate alphas in the default C++ regularization grid. */
+int RidgeBlendDefaultNumAlphas();
+
 /*!
  * \brief Compute per-fold weighted sufficient statistics on CPU (OpenMP).
  *
  * Uses deterministic strided fold assignment ``fold = row % num_folds``.
  * Validates finiteness of ``member_preds``, ``y``, and non-negativity/finiteness
- * of ``sample_weight`` (if non-null).
+ * of ``sample_weight`` (if non-null). When ``p_ref`` is non-null, accumulates
+ * shifted coordinates ``(P[r, j] - p_ref[j], y[r] - y_ref)`` for full FP64 stability
+ * on large-offset targets and predictions.
  */
 void RidgeBlendComputeFoldStatsCPU(const double* member_preds,
                                    const double* y,
                                    const double* sample_weight,
+                                   const double* p_ref,
+                                   double y_ref,
                                    int64_t num_rows,
                                    int num_members,
                                    int num_folds,
@@ -47,6 +54,8 @@ void RidgeBlendComputeFoldStatsCPU(const double* member_preds,
 void RidgeBlendComputeFoldStatsCUDA(const double* member_preds,
                                     const double* y,
                                     const double* sample_weight,
+                                    const double* p_ref,
+                                    double y_ref,
                                     int64_t num_rows,
                                     int num_members,
                                     int num_folds,
@@ -117,7 +126,9 @@ void RidgeBlendPredict(const double* member_preds,
  * \param out_kept_indices   optional output array of length num_members receiving kept member indices
  * \param out_num_kept       optional output count of kept members
  * \param out_best_alpha     optional output selected alpha
- * \param out_cv_scores      optional output array of length num_alphas (or 25 if alphas == nullptr) receiving CV MSEs
+ * \param out_cv_scores_len  capacity of ``out_cv_scores`` and ``out_alphas`` buffers (must be >= effective num_alphas if either is non-null)
+ * \param out_alphas         optional output array receiving the exact candidate alpha grid evaluated
+ * \param out_cv_scores      optional output array receiving CV MSEs aligned with ``out_alphas``
  * \param out_elapsed_ms     optional output wall-clock milliseconds
  */
 void RidgeBlendFit(const double* member_preds,
@@ -140,6 +151,8 @@ void RidgeBlendFit(const double* member_preds,
                    int* out_kept_indices,
                    int* out_num_kept,
                    double* out_best_alpha,
+                   int out_cv_scores_len,
+                   double* out_alphas,
                    double* out_cv_scores,
                    double* out_elapsed_ms);
 

@@ -48,6 +48,8 @@ inline __device__ double WarpReduceSum(double val) {
 __global__ void RidgeFoldStatsSmemKernel(const double* __restrict__ member_preds,
                                          const double* __restrict__ y,
                                          const double* __restrict__ sample_weight,
+                                         const double* __restrict__ p_ref,
+                                         const double y_ref,
                                          const int64_t num_rows,
                                          const int k,
                                          const int n_folds,
@@ -127,6 +129,7 @@ __global__ void RidgeFoldStatsSmemKernel(const double* __restrict__ member_preds
       yr = 0.0;
       valid = false;
     } else {
+      yr -= y_ref;
       l_ws += wr;
       const double wyr = wr * yr;
       l_ys += wyr;
@@ -135,7 +138,8 @@ __global__ void RidgeFoldStatsSmemKernel(const double* __restrict__ member_preds
 
     int pair_idx = 0;
     for (int i = 0; i < k; ++i) {
-      const double pi = valid ? __ldg(row + i) : 0.0;
+      const double pri = (p_ref != nullptr) ? __ldg(p_ref + i) : 0.0;
+      const double pi = valid ? (__ldg(row + i) - pri) : 0.0;
       const double wpi = wr * pi;
       const double sum_ps = WarpReduceSum(wpi);
       const double sum_rhs = WarpReduceSum(wpi * yr);
@@ -144,7 +148,7 @@ __global__ void RidgeFoldStatsSmemKernel(const double* __restrict__ member_preds
         if (sum_rhs != 0.0) atomicAdd(&s_rhs[i], sum_rhs);
       }
       for (int j = i; j < k; ++j) {
-        const double pj = (j == i) ? pi : (valid ? __ldg(row + j) : 0.0);
+        const double pj = (j == i) ? pi : (valid ? (__ldg(row + j) - ((p_ref != nullptr) ? __ldg(p_ref + j) : 0.0)) : 0.0);
         const double sum_g = WarpReduceSum(wpi * pj);
         if (lane == 0 && sum_g != 0.0) {
           atomicAdd(&s_tri[pair_idx], sum_g);
@@ -205,6 +209,8 @@ __global__ void RidgeFoldStatsSmemKernel(const double* __restrict__ member_preds
 __global__ void RidgeFoldLinearStatsKernel(const double* __restrict__ member_preds,
                                            const double* __restrict__ y,
                                            const double* __restrict__ sample_weight,
+                                           const double* __restrict__ p_ref,
+                                           const double y_ref,
                                            const int64_t num_rows,
                                            const int k,
                                            const int n_folds,
@@ -234,8 +240,8 @@ __global__ void RidgeFoldLinearStatsKernel(const double* __restrict__ member_pre
     if (r >= num_rows) {
       break;
     }
-    const double yr = __ldg(y + r);
-    if (!isfinite(yr)) {
+    const double yr_raw = __ldg(y + r);
+    if (!isfinite(yr_raw)) {
       l_err |= 2;
       continue;
     }
@@ -259,12 +265,13 @@ __global__ void RidgeFoldLinearStatsKernel(const double* __restrict__ member_pre
     if (wr == 0.0) {
       continue;
     }
+    const double yr = yr_raw - y_ref;
     l_ws += wr;
     const double wyr = wr * yr;
     l_ys += wyr;
     l_ysq += wyr * yr;
     for (int j = 0; j < k; ++j) {
-      const double pj = __ldg(row + j);
+      const double pj = __ldg(row + j) - ((p_ref != nullptr) ? __ldg(p_ref + j) : 0.0);
       atomicAdd(&g_ps[j], wr * pj);
       atomicAdd(&g_rhs[j], wyr * pj);
     }
@@ -294,6 +301,7 @@ __global__ void RidgeFoldLinearStatsKernel(const double* __restrict__ member_pre
 // Pass B for K > kRidgeSmemMaxK: one block per upper-triangle pair (i, j) and fold f.
 __global__ void RidgeFoldGramPairKernel(const double* __restrict__ member_preds,
                                         const double* __restrict__ sample_weight,
+                                        const double* __restrict__ p_ref,
                                         const int64_t num_rows,
                                         const int k,
                                         const int n_folds,
@@ -313,6 +321,8 @@ __global__ void RidgeFoldGramPairKernel(const double* __restrict__ member_preds,
   const int row_start = (i * (2 * k - i + 1)) / 2;
   const int j = i + (pair_idx - row_start);
 
+  const double pri = (p_ref != nullptr) ? __ldg(p_ref + i) : 0.0;
+  const double prj = (p_ref != nullptr) ? __ldg(p_ref + j) : 0.0;
   double acc = 0.0;
   for (int64_t idx = tid;; idx += kRidgeBlockSize) {
     const int64_t r = static_cast<int64_t>(f) + idx * static_cast<int64_t>(n_folds);
@@ -324,7 +334,7 @@ __global__ void RidgeFoldGramPairKernel(const double* __restrict__ member_preds,
       continue;
     }
     const double* row = member_preds + static_cast<size_t>(r) * static_cast<size_t>(k);
-    acc += wr * __ldg(row + i) * __ldg(row + j);
+    acc += wr * (__ldg(row + i) - pri) * (__ldg(row + j) - prj);
   }
   s_acc[tid] = acc;
   __syncthreads();
@@ -362,6 +372,8 @@ __global__ void RidgeBlendPredictKernel(const double* __restrict__ member_preds,
 void RidgeBlendComputeFoldStatsCUDA(const double* member_preds,
                                     const double* y,
                                     const double* sample_weight,
+                                    const double* p_ref,
+                                    const double y_ref,
                                     const int64_t num_rows,
                                     const int num_members,
                                     const int num_folds,
@@ -380,9 +392,11 @@ void RidgeBlendComputeFoldStatsCUDA(const double* member_preds,
   CUDAVector<double> d_preds_buf;
   CUDAVector<double> d_y_buf;
   CUDAVector<double> d_sw_buf;
+  CUDAVector<double> d_pref_buf;
   const double* d_preds = member_preds;
   const double* d_y = y;
   const double* d_sw = sample_weight;
+  const double* d_pref = nullptr;
 
   if (!IsDevicePointer(member_preds)) {
     d_preds_buf.Resize(total_p);
@@ -398,6 +412,15 @@ void RidgeBlendComputeFoldStatsCUDA(const double* member_preds,
     d_sw_buf.Resize(static_cast<size_t>(num_rows));
     CopyFromHostToCUDADevice<double>(d_sw_buf.RawData(), sample_weight, static_cast<size_t>(num_rows), __FILE__, __LINE__);
     d_sw = d_sw_buf.RawDataReadOnly();
+  }
+  if (p_ref != nullptr) {
+    if (!IsDevicePointer(p_ref)) {
+      d_pref_buf.Resize(static_cast<size_t>(k));
+      CopyFromHostToCUDADevice<double>(d_pref_buf.RawData(), p_ref, static_cast<size_t>(k), __FILE__, __LINE__);
+      d_pref = d_pref_buf.RawDataReadOnly();
+    } else {
+      d_pref = p_ref;
+    }
   }
 
   CUDAVector<double> d_ws(static_cast<size_t>(num_folds));
@@ -425,20 +448,20 @@ void RidgeBlendComputeFoldStatsCUDA(const double* member_preds,
     const size_t smem_bytes =
         (static_cast<size_t>(2 * k + num_pairs) + 3u * static_cast<size_t>(kRidgeBlockSize)) * sizeof(double);
     RidgeFoldStatsSmemKernel<<<grid, kRidgeBlockSize, smem_bytes>>>(
-        d_preds, d_y, d_sw, num_rows, k, num_folds,
+        d_preds, d_y, d_sw, d_pref, y_ref, num_rows, k, num_folds,
         d_ws.RawData(), d_ys.RawData(), d_ysq.RawData(),
         d_ps.RawData(), d_rhs.RawData(), d_gram.RawData(), d_err.RawData());
     CUDASUCCESS_OR_FATAL(cudaGetLastError());
   } else {
     RidgeFoldLinearStatsKernel<<<grid, kRidgeBlockSize>>>(
-        d_preds, d_y, d_sw, num_rows, k, num_folds,
+        d_preds, d_y, d_sw, d_pref, y_ref, num_rows, k, num_folds,
         d_ws.RawData(), d_ys.RawData(), d_ysq.RawData(),
         d_ps.RawData(), d_rhs.RawData(), d_err.RawData());
     CUDASUCCESS_OR_FATAL(cudaGetLastError());
     const int num_pairs = (k * (k + 1)) / 2;
     const dim3 pair_grid(static_cast<unsigned int>(num_pairs), static_cast<unsigned int>(num_folds), 1u);
     RidgeFoldGramPairKernel<<<pair_grid, kRidgeBlockSize>>>(
-        d_preds, d_sw, num_rows, k, num_folds, d_gram.RawData());
+        d_preds, d_sw, d_pref, num_rows, k, num_folds, d_gram.RawData());
     CUDASUCCESS_OR_FATAL(cudaGetLastError());
   }
 

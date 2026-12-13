@@ -2,9 +2,9 @@
 """Thin Python wrapper for Falcata's C++ / CUDA Ridge ensemble blender.
 
 All numerical computation — per-fold FP64 Gram sufficient statistics (CUDA or OpenMP CPU),
-K-fold cross-validation over L2 regularization strengths, exact non-negative coordinate
-descent / linear solving, member pruning + zero-rescan subset refitting, and linear blend
-prediction — runs natively in ``lib_falcata`` via ``FLC_RidgeBlendFit`` and
+default regularization grid construction, K-fold cross-validation, exact non-negative
+coordinate descent / linear solving, member pruning + zero-rescan subset refitting, and
+linear blend prediction — runs natively in ``lib_falcata`` via ``FLC_RidgeBlendFit`` and
 ``FLC_RidgeBlendPredict``.
 """
 
@@ -21,13 +21,40 @@ __all__ = [
     "RidgeBlender",
 ]
 
-_DEFAULT_NUM_ALPHAS = 25
-_DEFAULT_ALPHAS: Tuple[float, ...] = tuple(float(a) for a in np.logspace(-3.0, 5.0, _DEFAULT_NUM_ALPHAS))
 _DEVICE_MAP: Dict[str, int] = {
     "auto": 0,
     "cpu": 1,
     "cuda": 2,
 }
+
+
+def _ridge_blend_predict(
+    member_predictions: np.ndarray,
+    weights: np.ndarray,
+    intercept: float,
+    device: str = "auto",
+) -> np.ndarray:
+    """Thin C ABI dispatch for ``P @ weights + intercept`` via ``FLC_RidgeBlendPredict``."""
+    P = np.ascontiguousarray(member_predictions, dtype=np.float64)
+    if P.ndim == 1:
+        P = P.reshape(-1, 1)
+    n, k = int(P.shape[0]), int(P.shape[1])
+    out = np.empty(n, dtype=np.float64)
+    if n == 0:
+        return out
+    w_arr = np.ascontiguousarray(weights, dtype=np.float64)
+    _safe_call(
+        _LIB.FLC_RidgeBlendPredict(
+            P.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+            ctypes.c_int64(n),
+            ctypes.c_int(k),
+            w_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+            ctypes.c_double(float(intercept)),
+            ctypes.c_int(_DEVICE_MAP[str(device).lower()]),
+            out.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+        )
+    )
+    return out
 
 
 class RidgeBlender:
@@ -37,7 +64,7 @@ class RidgeBlender:
     ----------
     alphas : float or sequence of float or None, default=None
         Candidate L2 regularization strengths evaluated via ``cv``-fold Gram-matrix
-        cross-validation. Defaults to 25 log-spaced values in ``[1e-3, 1e5]``.
+        cross-validation. When None, uses Falcata's native C++ default log-spaced grid.
         Pass a single float to skip CV alpha selection.
     non_negative : bool, default=True
         If True, constrain all member weights to be ``>= 0`` via exact coordinate descent
@@ -50,7 +77,8 @@ class RidgeBlender:
     fit_intercept : bool, default=True
         Whether to fit an unpenalized intercept term.
     normalize_weights : bool, default=False
-        If True, rescale final active weights so ``sum(weights_) == 1.0``.
+        If True, rescale final active weights so ``sum(weights_) == 1.0`` (requires a
+        strictly positive sum of active weights).
     cv : int, default=5
         Number of internal cross-validation folds used to pick the best ``alpha``.
         Ignored when ``alphas`` contains a single value.
@@ -60,8 +88,6 @@ class RidgeBlender:
         Coordinate descent convergence tolerance.
     device : {'auto', 'cpu', 'cuda'}, default='auto'
         Execution backend for sufficient statistics and blend prediction.
-        ``'auto'`` dispatches to CUDA when available and problem size exceeds the GPU
-        launch threshold, otherwise OpenMP CPU.
     """
 
     def __init__(
@@ -78,16 +104,17 @@ class RidgeBlender:
         device: str = "auto",
     ):
         if alphas is None:
-            alpha_list = list(_DEFAULT_ALPHAS)
-            self._use_default_alphas = True
+            self.alphas: Optional[Tuple[float, ...]] = None
         elif isinstance(alphas, (int, float, np.floating, np.integer)):
-            alpha_list = [float(alphas)]
-            self._use_default_alphas = False
+            a_val = float(alphas)
+            if not np.isfinite(a_val) or a_val < 0.0:
+                raise ValueError(f"alphas must be finite values >= 0, got {alphas!r}")
+            self.alphas = (a_val,)
         else:
             alpha_list = [float(a) for a in alphas]
-            self._use_default_alphas = False
-        if not alpha_list or any((not np.isfinite(a)) or a < 0.0 for a in alpha_list):
-            raise ValueError(f"alphas must be non-empty finite values >= 0, got {alphas!r}")
+            if not alpha_list or any((not np.isfinite(a)) or a < 0.0 for a in alpha_list):
+                raise ValueError(f"alphas must be non-empty finite values >= 0, got {alphas!r}")
+            self.alphas = tuple(alpha_list)
         if not (0.0 <= float(min_weight) < 1.0):
             raise ValueError(f"min_weight must be in [0, 1), got {min_weight}")
         if int(cv) < 2:
@@ -100,7 +127,6 @@ class RidgeBlender:
         if dev_key not in _DEVICE_MAP:
             raise ValueError(f"device must be 'auto', 'cpu', or 'cuda', got {device!r}")
 
-        self.alphas: Tuple[float, ...] = tuple(alpha_list)
         self.non_negative: bool = bool(non_negative)
         self.min_weight: float = float(min_weight)
         self.fit_intercept: bool = bool(fit_intercept)
@@ -146,18 +172,26 @@ class RidgeBlender:
                 raise ValueError(f"sample_weight length ({sw_arr.shape[0]}) != rows ({n})")
             sw_ptr = sw_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
 
-        alpha_arr = np.ascontiguousarray(self.alphas, dtype=np.float64)
-        num_alphas = int(alpha_arr.shape[0])
-        alphas_ptr: Any = (
-            None if self._use_default_alphas else alpha_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
-        )
+        alpha_arr: Optional[np.ndarray] = None
+        if self.alphas is None:
+            default_n = ctypes.c_int(0)
+            _safe_call(_LIB.FLC_RidgeBlendDefaultNumAlphas(ctypes.byref(default_n)))
+            eff_num_alphas = int(default_n.value)
+            alphas_ptr: Any = None
+            in_num_alphas = 0
+        else:
+            alpha_arr = np.ascontiguousarray(self.alphas, dtype=np.float64)
+            eff_num_alphas = int(alpha_arr.shape[0])
+            alphas_ptr = alpha_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
+            in_num_alphas = eff_num_alphas
 
         out_weights = np.zeros(k, dtype=np.float64)
         out_intercept = ctypes.c_double(0.0)
         out_kept = np.zeros(k, dtype=np.int32)
         out_num_kept = ctypes.c_int(0)
         out_best_alpha = ctypes.c_double(0.0)
-        out_cv_scores = np.full(num_alphas, np.nan, dtype=np.float64)
+        out_alphas = np.empty(eff_num_alphas, dtype=np.float64)
+        out_cv_scores = np.full(eff_num_alphas, np.nan, dtype=np.float64)
         out_elapsed_ms = ctypes.c_double(0.0)
 
         _safe_call(
@@ -168,7 +202,7 @@ class RidgeBlender:
                 ctypes.c_int64(n),
                 ctypes.c_int(k),
                 alphas_ptr,
-                ctypes.c_int(0 if self._use_default_alphas else num_alphas),
+                ctypes.c_int(in_num_alphas),
                 ctypes.c_int(1 if self.non_negative else 0),
                 ctypes.c_double(self.min_weight),
                 ctypes.c_int(1 if self.fit_intercept else 0),
@@ -182,6 +216,8 @@ class RidgeBlender:
                 out_kept.ctypes.data_as(ctypes.POINTER(ctypes.c_int)),
                 ctypes.byref(out_num_kept),
                 ctypes.byref(out_best_alpha),
+                ctypes.c_int(eff_num_alphas),
+                out_alphas.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
                 out_cv_scores.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
                 ctypes.byref(out_elapsed_ms),
             )
@@ -198,9 +234,7 @@ class RidgeBlender:
         self.kept_indices_ = kept_idx
         self.dropped_indices_ = np.flatnonzero(~kept_mask).astype(np.int64)
         self.alpha_ = float(out_best_alpha.value)
-        self.cv_scores_ = {
-            float(a): float(s) for a, s in zip(self.alphas, out_cv_scores, strict=True) if np.isfinite(s)
-        }
+        self.cv_scores_ = {float(a): float(s) for a, s in zip(out_alphas, out_cv_scores, strict=True) if np.isfinite(s)}
         self.elapsed_ms_ = float(out_elapsed_ms.value)
         self.n_members_ = k
         return self
@@ -214,23 +248,7 @@ class RidgeBlender:
             P = P.reshape(-1, 1)
         if P.ndim != 2 or P.shape[1] != self.n_members_:
             raise ValueError(f"Expected member_predictions with {self.n_members_} columns, got shape {P.shape}")
-        n = int(P.shape[0])
-        out = np.empty(n, dtype=np.float64)
-        if n == 0:
-            return out
-        w_arr = np.ascontiguousarray(self.weights_, dtype=np.float64)
-        _safe_call(
-            _LIB.FLC_RidgeBlendPredict(
-                P.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
-                ctypes.c_int64(n),
-                ctypes.c_int(self.n_members_),
-                w_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
-                ctypes.c_double(self.intercept_),
-                ctypes.c_int(_DEVICE_MAP[self.device]),
-                out.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
-            )
-        )
-        return out
+        return _ridge_blend_predict(P, self.weights_, self.intercept_, device=self.device)
 
     def summary(self) -> Dict[str, Any]:
         """Return a concise dictionary summarizing learned weights and pruning decisions."""

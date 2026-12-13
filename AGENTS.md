@@ -11,5 +11,6 @@ Falcata is a **C++ and CUDA** library. **Python is strictly a thin wrapper** for
 ## Build & Verification
 
 - Build native C++/CUDA changes with `-DUSE_CUDA=ON -DUSE_WERROR=ON`.
+- When adding new `.cpp` translation units under `src/`, register them in both `CMakeLists.txt` and `R-package/src/Makevars.in` / `R-package/src/Makevars.win.in`.
 - Keep all `#pragma omp parallel` directives annotated with explicit `num_threads(...)`.
 - Run `pre-commit` hooks (`cpplint`, `cmakelint`, `ruff`, `mypy`, `typos`, `check-omp-pragmas`) and unit tests (including CPU vs CUDA parity tests where applicable) before pushing.

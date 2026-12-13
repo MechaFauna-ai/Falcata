@@ -256,7 +256,6 @@ std::vector<double> SolveRidgeGram(const std::vector<double>& gram,
 void CenterStats(double ws,
                  const std::vector<double>& ps,
                  double ys,
-                 double ysq,
                  const std::vector<double>& gram,
                  const std::vector<double>& rhs,
                  int k,
@@ -278,21 +277,11 @@ void CenterStats(double ws,
   }
   const double ym = ys / ws;
   *out_y_mean = ym;
-  const double y_var = std::max(0.0, ysq - ws * ym * ym);
-  const bool y_near_const = (y_var <= 1e-12 * std::max(1.0, ysq));
   out_gram_c->resize(static_cast<size_t>(k) * static_cast<size_t>(k));
   out_rhs_c->resize(static_cast<size_t>(k));
   for (int i = 0; i < k; ++i) {
     const double pmi = (*out_p_mean)[static_cast<size_t>(i)];
-    double rci = rhs[static_cast<size_t>(i)] - ws * ym * pmi;
-    if (y_near_const) {
-      const double gii = std::max(0.0, gram[static_cast<size_t>(i) * k + i]);
-      const double noise_bound = 1e-12 * std::sqrt(ws * gii) * std::max(1.0, std::fabs(ym));
-      if (std::fabs(rci) <= noise_bound) {
-        rci = 0.0;
-      }
-    }
-    (*out_rhs_c)[static_cast<size_t>(i)] = rci;
+    (*out_rhs_c)[static_cast<size_t>(i)] = rhs[static_cast<size_t>(i)] - ws * ym * pmi;
     for (int j = i; j < k; ++j) {
       const double pmj = (*out_p_mean)[static_cast<size_t>(j)];
       const double gij = 0.5 * (gram[static_cast<size_t>(i) * k + j] + gram[static_cast<size_t>(j) * k + i]) -
@@ -382,14 +371,12 @@ SubsetFitResult FitFromFoldStats(const RidgeFoldStats& stats,
 
   double w_tot = 0.0;
   double y_tot = 0.0;
-  double ysq_tot = 0.0;
   std::vector<double> p_tot(static_cast<size_t>(k), 0.0);
   std::vector<double> g_tot(kk, 0.0);
   std::vector<double> r_tot(static_cast<size_t>(k), 0.0);
   for (int f = 0; f < n_folds; ++f) {
     w_tot += stats.w_sum[static_cast<size_t>(f)];
     y_tot += stats.y_sum[static_cast<size_t>(f)];
-    ysq_tot += stats.y_sq[static_cast<size_t>(f)];
     const double* pf = stats.p_sum.data() + static_cast<size_t>(f) * k;
     const double* rf = stats.rhs.data() + static_cast<size_t>(f) * k;
     const double* gf = stats.gram.data() + static_cast<size_t>(f) * kk;
@@ -442,8 +429,7 @@ SubsetFitResult FitFromFoldStats(const RidgeFoldStats& stats,
       TrainSplit ts;
       ts.fold = f;
       ts.wt = wt;
-      CenterStats(wt, p_tr, y_tot - stats.y_sum[static_cast<size_t>(f)],
-                  ysq_tot - stats.y_sq[static_cast<size_t>(f)], g_tr, r_tr,
+      CenterStats(wt, p_tr, y_tot - stats.y_sum[static_cast<size_t>(f)], g_tr, r_tr,
                   k, fit_intercept, &ts.gc, &ts.rc, &ts.pm, &ts.ym);
       splits.push_back(std::move(ts));
     }
@@ -487,7 +473,7 @@ SubsetFitResult FitFromFoldStats(const RidgeFoldStats& stats,
 
   std::vector<double> gc, rc, pm;
   double ym = 0.0;
-  CenterStats(w_tot, p_tot, y_tot, ysq_tot, g_tot, r_tot, k, fit_intercept, &gc, &rc, &pm, &ym);
+  CenterStats(w_tot, p_tot, y_tot, g_tot, r_tot, k, fit_intercept, &gc, &rc, &pm, &ym);
   res.weights = SolveRidgeGram(gc, rc, k, best_alpha, non_negative, max_iter, tol);
   if (fit_intercept) {
     double dot_pm = 0.0;
@@ -504,9 +490,15 @@ SubsetFitResult FitFromFoldStats(const RidgeFoldStats& stats,
 
 }  // namespace
 
+int RidgeBlendDefaultNumAlphas() {
+  return kDefaultNumAlphas;
+}
+
 void RidgeBlendComputeFoldStatsCPU(const double* member_preds,
                                    const double* y,
                                    const double* sample_weight,
+                                   const double* p_ref,
+                                   const double y_ref,
                                    const int64_t num_rows,
                                    const int num_members,
                                    const int num_folds,
@@ -529,7 +521,13 @@ void RidgeBlendComputeFoldStatsCPU(const double* member_preds,
   out_stats->gram.assign(static_cast<size_t>(num_folds) * kk, 0.0);
   out_stats->rhs.assign(static_cast<size_t>(num_folds) * static_cast<size_t>(k), 0.0);
 
-  const int num_threads = std::max(1, OMP_NUM_THREADS());
+  // Bound per-thread Gram workspace to <= 64 MiB for large K.
+  const size_t per_thread_bytes =
+      static_cast<size_t>(num_folds) * (kk + 2u * static_cast<size_t>(k) + 3u) * sizeof(double);
+  constexpr size_t kMaxWorkspaceBytes = 64u * 1024u * 1024u;
+  const int max_mem_threads =
+      (per_thread_bytes > 0) ? static_cast<int>(std::max<size_t>(1, kMaxWorkspaceBytes / per_thread_bytes)) : 1;
+  const int num_threads = std::max(1, std::min(OMP_NUM_THREADS(), max_mem_threads));
   std::vector<std::vector<double>> t_ws(static_cast<size_t>(num_threads),
                                         std::vector<double>(static_cast<size_t>(num_folds), 0.0));
   std::vector<std::vector<double>> t_ys(static_cast<size_t>(num_threads),
@@ -560,8 +558,8 @@ void RidgeBlendComputeFoldStatsCPU(const double* member_preds,
       if (err != 0) {
         continue;
       }
-      const double yr = y[r];
-      if (!std::isfinite(yr)) {
+      const double yr_raw = y[r];
+      if (!std::isfinite(yr_raw)) {
         err |= 2;
         continue;
       }
@@ -580,6 +578,7 @@ void RidgeBlendComputeFoldStatsCPU(const double* member_preds,
       if (err != 0 || wr == 0.0) {
         continue;
       }
+      const double yr = yr_raw - y_ref;
       const int f = static_cast<int>(r % num_folds);
       l_ws[f] += wr;
       const double wyr = wr * yr;
@@ -589,13 +588,14 @@ void RidgeBlendComputeFoldStatsCPU(const double* member_preds,
       double* rhs_f = l_rhs + static_cast<size_t>(f) * k;
       double* g_f = l_gram + static_cast<size_t>(f) * kk;
       for (int i = 0; i < k; ++i) {
-        const double pi = row[i];
+        const double pi = row[i] - ((p_ref != nullptr) ? p_ref[i] : 0.0);
         const double wpi = wr * pi;
         ps_f[i] += wpi;
         rhs_f[i] += wpi * yr;
         double* g_row = g_f + static_cast<size_t>(i) * k;
         for (int j = i; j < k; ++j) {
-          g_row[j] += wpi * row[j];
+          const double pj = row[j] - ((p_ref != nullptr) ? p_ref[j] : 0.0);
+          g_row[j] += wpi * pj;
         }
       }
     }
@@ -688,13 +688,15 @@ void RidgeBlendPredict(const double* member_preds,
     Log::Fatal("RidgeBlendPredict invalid device_type %d (expected 0=auto, 1=cpu, 2=cuda)", device_type);
   }
 #ifdef USE_CUDA
-  if (num_rows * static_cast<int64_t>(num_members) >= 65536) {
-    int device_count = 0;
-    if (cudaGetDeviceCount(&device_count) == cudaSuccess && device_count > 0) {
-      RidgeBlendPredictCUDA(member_preds, num_rows, num_members, weights, intercept, out_preds);
-      return;
-    }
+  // For auto mode, only use CUDA for predict when inputs are already on device;
+  // host-pointer matvec is memory-bound and faster on OpenMP CPU than PCIe H2D+D2H.
+  cudaPointerAttributes attr{};
+  if (cudaPointerGetAttributes(&attr, member_preds) == cudaSuccess &&
+      (attr.type == cudaMemoryTypeDevice || attr.type == cudaMemoryTypeManaged)) {
+    RidgeBlendPredictCUDA(member_preds, num_rows, num_members, weights, intercept, out_preds);
+    return;
   }
+  cudaGetLastError();
 #endif  // USE_CUDA
   RidgeBlendPredictCPU(member_preds, num_rows, num_members, weights, intercept, out_preds);
 }
@@ -719,6 +721,8 @@ void RidgeBlendFit(const double* member_preds,
                    int* out_kept_indices,
                    int* out_num_kept,
                    double* out_best_alpha,
+                   const int out_cv_scores_len,
+                   double* out_alphas,
                    double* out_cv_scores,
                    double* out_elapsed_ms) {
   const auto t0 = std::chrono::steady_clock::now();
@@ -733,8 +737,8 @@ void RidgeBlendFit(const double* member_preds,
   if (!std::isfinite(min_weight) || min_weight < 0.0 || min_weight >= 1.0) {
     Log::Fatal("RidgeBlendFit: min_weight must be in [0, 1), got %g.", min_weight);
   }
-  if (cv_folds < 2) {
-    Log::Fatal("RidgeBlendFit: cv_folds must be >= 2, got %d.", cv_folds);
+  if (cv_folds < 2 || cv_folds > 65535) {
+    Log::Fatal("RidgeBlendFit: cv_folds must be in [2, 65535], got %d.", cv_folds);
   }
   if (max_iter <= 0 || !std::isfinite(tol) || tol < 0.0) {
     Log::Fatal("RidgeBlendFit: invalid max_iter (%d) or tol (%g).", max_iter, tol);
@@ -744,9 +748,12 @@ void RidgeBlendFit(const double* member_preds,
   }
 
   std::vector<double> alpha_grid;
-  if (alphas == nullptr || num_alphas <= 0) {
+  if (alphas == nullptr) {
     alpha_grid = DefaultAlphaGrid();
   } else {
+    if (num_alphas <= 0) {
+      Log::Fatal("RidgeBlendFit: num_alphas must be > 0 when alphas is non-null, got %d.", num_alphas);
+    }
     alpha_grid.assign(alphas, alphas + num_alphas);
     for (double a : alpha_grid) {
       if (!std::isfinite(a) || a < 0.0) {
@@ -754,9 +761,17 @@ void RidgeBlendFit(const double* member_preds,
       }
     }
   }
+  if ((out_cv_scores != nullptr || out_alphas != nullptr) &&
+      out_cv_scores_len < static_cast<int>(alpha_grid.size())) {
+    Log::Fatal("RidgeBlendFit: out_cv_scores_len (%d) < effective num_alphas (%zu).",
+               out_cv_scores_len, alpha_grid.size());
+  }
 
   const int n_folds = static_cast<int>(std::min<int64_t>(cv_folds, num_rows));
-  RidgeFoldStats stats;
+  const bool nn = (non_negative != 0);
+  const bool fi = (fit_intercept != 0);
+  const bool nw = (normalize_weights != 0);
+
   bool use_cuda = false;
   if (device_type == 2) {
 #ifdef USE_CUDA
@@ -766,7 +781,7 @@ void RidgeBlendFit(const double* member_preds,
 #endif  // USE_CUDA
   } else if (device_type == 0) {
 #ifdef USE_CUDA
-    if (num_rows * static_cast<int64_t>(num_members) >= 4096) {
+    if (num_rows * static_cast<int64_t>(num_members) >= 65536) {
       int device_count = 0;
       if (cudaGetDeviceCount(&device_count) == cudaSuccess && device_count > 0) {
         use_cuda = true;
@@ -775,17 +790,83 @@ void RidgeBlendFit(const double* member_preds,
 #endif  // USE_CUDA
   }
 
-  if (use_cuda) {
+  // Shift by a finite reference row when fit_intercept is enabled to eliminate catastrophic
+  // cancellation on large-offset targets/predictions (e.g., y = 1e7 + signal) and make constant
+  // targets yield bitwise-zero centered RHS on both CPU and CUDA.
+  std::vector<double> p_ref_vec;
+  const double* p_ref = nullptr;
+  double y_ref = 0.0;
+  if (fi) {
+    bool host_readable = true;
 #ifdef USE_CUDA
-    RidgeBlendComputeFoldStatsCUDA(member_preds, y, sample_weight, num_rows, num_members, n_folds, &stats);
+    auto is_dev = [](const void* ptr) {
+      if (ptr == nullptr) return false;
+      cudaPointerAttributes a{};
+      if (cudaPointerGetAttributes(&a, ptr) != cudaSuccess) {
+        cudaGetLastError();
+        return false;
+      }
+      return a.type == cudaMemoryTypeDevice || a.type == cudaMemoryTypeManaged;
+    };
+    host_readable = !is_dev(member_preds) && !is_dev(y) && !is_dev(sample_weight);
 #endif  // USE_CUDA
-  } else {
-    RidgeBlendComputeFoldStatsCPU(member_preds, y, sample_weight, num_rows, num_members, n_folds, &stats);
+    if (host_readable) {
+      for (int64_t r = 0; r < num_rows; ++r) {
+        const double wr = (sample_weight != nullptr) ? sample_weight[r] : 1.0;
+        if (!std::isfinite(wr) || wr <= 0.0) continue;
+        const double yr = y[r];
+        if (!std::isfinite(yr)) continue;
+        const double* row = member_preds + static_cast<size_t>(r) * static_cast<size_t>(num_members);
+        bool ok = true;
+        for (int j = 0; j < num_members; ++j) {
+          if (!std::isfinite(row[j])) {
+            ok = false;
+            break;
+          }
+        }
+        if (ok) {
+          p_ref_vec.assign(row, row + num_members);
+          p_ref = p_ref_vec.data();
+          y_ref = yr;
+          break;
+        }
+      }
+    }
+#ifdef USE_CUDA
+    if (!host_readable) {
+      // Device-resident inputs: sample row 0 as reference if finite.
+      p_ref_vec.resize(static_cast<size_t>(num_members));
+      double y0 = 0.0;
+      if (cudaMemcpy(p_ref_vec.data(), member_preds, static_cast<size_t>(num_members) * sizeof(double),
+                     cudaMemcpyDeviceToHost) == cudaSuccess &&
+          cudaMemcpy(&y0, y, sizeof(double), cudaMemcpyDeviceToHost) == cudaSuccess &&
+          std::isfinite(y0)) {
+        bool ok = true;
+        for (int j = 0; j < num_members; ++j) {
+          if (!std::isfinite(p_ref_vec[static_cast<size_t>(j)])) {
+            ok = false;
+            break;
+          }
+        }
+        if (ok) {
+          p_ref = p_ref_vec.data();
+          y_ref = y0;
+        }
+      }
+    }
+#endif  // USE_CUDA
   }
 
-  const bool nn = (non_negative != 0);
-  const bool fi = (fit_intercept != 0);
-  const bool nw = (normalize_weights != 0);
+  RidgeFoldStats stats;
+  if (use_cuda) {
+#ifdef USE_CUDA
+    RidgeBlendComputeFoldStatsCUDA(member_preds, y, sample_weight, p_ref, y_ref,
+                                   num_rows, num_members, n_folds, &stats);
+#endif  // USE_CUDA
+  } else {
+    RidgeBlendComputeFoldStatsCPU(member_preds, y, sample_weight, p_ref, y_ref,
+                                  num_rows, num_members, n_folds, &stats);
+  }
 
   SubsetFitResult fit_res = FitFromFoldStats(stats, alpha_grid, nn, fi, max_iter, tol);
 
@@ -796,7 +877,7 @@ void RidgeBlendFit(const double* member_preds,
   }
 
   std::vector<double> w_full(static_cast<size_t>(k), 0.0);
-  double intercept = fit_res.intercept;
+  double intercept_shifted = fit_res.intercept;
   double best_alpha = fit_res.best_alpha;
   std::vector<double> cv_scores = fit_res.cv_scores;
 
@@ -834,7 +915,7 @@ void RidgeBlendFit(const double* member_preds,
       for (size_t i = 0; i < kept.size(); ++i) {
         w_full[static_cast<size_t>(kept[i])] = sub_res.weights[i];
       }
-      intercept = sub_res.intercept;
+      intercept_shifted = sub_res.intercept;
       best_alpha = sub_res.best_alpha;
       cv_scores = sub_res.cv_scores;
     } else {
@@ -845,21 +926,28 @@ void RidgeBlendFit(const double* member_preds,
   std::vector<int> final_kept;
   final_kept.reserve(static_cast<size_t>(k));
   double w_sum = 0.0;
+  double w_abs_sum = 0.0;
   for (int j = 0; j < k; ++j) {
-    if (std::fabs(w_full[static_cast<size_t>(j)]) > 0.0) {
+    const double wj = w_full[static_cast<size_t>(j)];
+    if (std::fabs(wj) > 0.0) {
       final_kept.push_back(j);
-      w_sum += w_full[static_cast<size_t>(j)];
+      w_sum += wj;
+      w_abs_sum += std::fabs(wj);
     } else {
       w_full[static_cast<size_t>(j)] = 0.0;
     }
   }
 
-  if (nw && !final_kept.empty() && std::fabs(w_sum) > 1e-12) {
+  if (nw && !final_kept.empty()) {
+    if (!(w_sum > 1e-12 * std::max(1.0, w_abs_sum))) {
+      Log::Fatal("RidgeBlendFit: normalize_weights requires a strictly positive sum of active weights, got %g.",
+                 w_sum);
+    }
     for (int j = 0; j < k; ++j) {
       w_full[static_cast<size_t>(j)] /= w_sum;
     }
     if (fi) {
-      // Recompute exact optimal intercept from sufficient statistics (zero row scan).
+      // Recompute exact optimal shifted intercept from sufficient statistics (zero row scan).
       double total_w = 0.0;
       double total_y = 0.0;
       std::vector<double> total_p(static_cast<size_t>(k), 0.0);
@@ -875,8 +963,19 @@ void RidgeBlendFit(const double* member_preds,
       for (int j = 0; j < k; ++j) {
         dot_pw += total_p[static_cast<size_t>(j)] * w_full[static_cast<size_t>(j)];
       }
-      intercept = (total_y - dot_pw) / total_w;
+      intercept_shifted = (total_y - dot_pw) / total_w;
     }
+  }
+
+  // Map intercept back from shifted coordinates: y = y_ref + b_shifted + (P - p_ref) w
+  //                                                = (y_ref + b_shifted - dot(p_ref, w)) + P w.
+  double intercept = intercept_shifted;
+  if (fi && p_ref != nullptr) {
+    double dot_pref_w = 0.0;
+    for (int j = 0; j < k; ++j) {
+      dot_pref_w += p_ref[j] * w_full[static_cast<size_t>(j)];
+    }
+    intercept = (y_ref - dot_pref_w) + intercept_shifted;
   }
 
   for (int j = 0; j < k; ++j) {
@@ -895,6 +994,11 @@ void RidgeBlendFit(const double* member_preds,
   }
   if (out_best_alpha != nullptr) {
     *out_best_alpha = best_alpha;
+  }
+  if (out_alphas != nullptr) {
+    for (size_t i = 0; i < alpha_grid.size(); ++i) {
+      out_alphas[i] = alpha_grid[i];
+    }
   }
   if (out_cv_scores != nullptr) {
     for (size_t i = 0; i < cv_scores.size(); ++i) {

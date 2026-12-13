@@ -38,7 +38,7 @@ from .imbalance import (
     find_tomek_links,
     prior_odds_shift,
 )
-from .stacking import RidgeBlender
+from .stacking import RidgeBlender, _ridge_blend_predict
 
 __all__ = [
     "Bags",
@@ -1048,6 +1048,18 @@ class Ensemble:
         else:
             resolved_agg = aggregate
 
+        if use_learned_weights and not members:
+            if self._weight_space == "prob" and (raw_score or resolved_agg != "prob_mean"):
+                raise ValueError(
+                    "Learned weights were fitted in space='prob' and cannot be applied to margin/raw_score "
+                    "aggregation; refit with space='margin', pass explicit weights, or call clear_weights()."
+                )
+            if self._weight_space == "margin" and resolved_agg == "prob_mean":
+                raise ValueError(
+                    "Learned weights were fitted in space='margin' and cannot be applied to aggregate='prob_mean'; "
+                    "refit with space='prob', pass explicit weights, or call clear_weights()."
+                )
+
         intercept = self.weight_intercept_ if use_learned_weights else 0.0
         if weights is None:
             w_arr = (
@@ -1070,7 +1082,7 @@ class Ensemble:
         num_iter = kwargs.get("num_iteration", None)
         has_iter_range = bool(start_iter) or (num_iter is not None and num_iter > 0)
         if (kwargs.get("pred_leaf") or kwargs.get("pred_contrib")) and (
-            has_iter_range or members or resolved_agg != "margin_mean" or abs(intercept) > 1e-15 or recalibrate_prior
+            has_iter_range or members or resolved_agg != "margin_mean" or abs(intercept) > 1e-12 or recalibrate_prior
         ):
             raise ValueError(
                 "pred_leaf and pred_contrib are not supported with members=True, non-margin aggregation, "
@@ -1120,7 +1132,7 @@ class Ensemble:
                         use_best_iteration=use_best_iteration,
                         strided_members=False,
                     )
-                if deltas is None and abs(intercept) <= 1e-15:
+                if deltas is None and abs(intercept) <= 1e-12:
                     return np.asarray(bst.predict(X, raw_score=raw_score, **kwargs))
                 raw_margin = np.asarray(bst.predict(X, raw_score=True, **kwargs), dtype=np.float64)
                 shift = intercept + (float(np.dot(w_arr, deltas)) if deltas is not None else 0.0)
@@ -1152,16 +1164,16 @@ class Ensemble:
             return _stable_sigmoid(raw_mat * sigmoids[None, :]) if (not raw_score and self._is_binary) else raw_mat
 
         if resolved_agg == "margin_mean":
-            margin = raw_mat @ w_arr + intercept
+            margin = _ridge_blend_predict(raw_mat, w_arr, intercept)
             out = margin if (raw_score or not self._is_binary) else _stable_sigmoid(self._member_sigmoids[0] * margin)
         elif resolved_agg == "prob_mean":
             probs = _stable_sigmoid(raw_mat * sigmoids[None, :]) if self._is_binary else raw_mat
-            out = probs @ w_arr + intercept
+            out = _ridge_blend_predict(probs, w_arr, intercept)
         elif resolved_agg == "rank_mean":
             ranks = np.empty_like(raw_mat)
             for j in range(k):
                 ranks[:, j] = _average_normalized_ranks(raw_mat[:, j])
-            out = ranks @ w_arr
+            out = _ridge_blend_predict(ranks, w_arr, 0.0)
         else:
             raise ValueError(
                 f"Unsupported aggregate={resolved_agg!r}; expected 'margin_mean', 'prob_mean', or 'rank_mean'"

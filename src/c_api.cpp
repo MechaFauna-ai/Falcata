@@ -2349,6 +2349,13 @@ int FLC_FindTomekLinks(const float* X,
   API_END();
 }
 
+int FLC_RidgeBlendDefaultNumAlphas(int* out_num_alphas) {
+  API_BEGIN();
+  CHECK_NOTNULL(out_num_alphas);
+  *out_num_alphas = Falcata::RidgeBlendDefaultNumAlphas();
+  API_END();
+}
+
 int FLC_RidgeBlendFit(const double* member_preds,
                       const double* y,
                       const double* sample_weight,
@@ -2369,6 +2376,8 @@ int FLC_RidgeBlendFit(const double* member_preds,
                       int* out_kept_indices,
                       int* out_num_kept,
                       double* out_best_alpha,
+                      int out_cv_scores_len,
+                      double* out_alphas,
                       double* out_cv_scores,
                       double* out_elapsed_ms) {
   API_BEGIN();
@@ -2376,7 +2385,8 @@ int FLC_RidgeBlendFit(const double* member_preds,
                          alphas, num_alphas, non_negative, min_weight, fit_intercept,
                          normalize_weights, cv_folds, max_iter, tol, device_type,
                          out_weights, out_intercept, out_kept_indices, out_num_kept,
-                         out_best_alpha, out_cv_scores, out_elapsed_ms);
+                         out_best_alpha, out_cv_scores_len, out_alphas, out_cv_scores,
+                         out_elapsed_ms);
   API_END();
 }
 

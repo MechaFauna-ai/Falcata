@@ -39,6 +39,7 @@ def test_ridge_blender_prunes_noisy_members_and_beats_equal_weights():
     assert blender.kept_indices_ is not None
     assert blender.dropped_indices_ is not None
     assert blender.weights_ is not None
+    assert blender.alpha_ in blender.cv_scores_
     assert list(blender.kept_indices_) == [0, 1, 2]
     assert list(blender.dropped_indices_) == [3, 4, 5]
     assert np.all(blender.weights_[3:] == 0.0)
@@ -89,6 +90,40 @@ def test_ridge_blender_collinear_unconstrained_weights_and_edge_cases():
     np.testing.assert_allclose(b_const.weights_, 0.0, atol=1e-12)
     assert b_const.kept_indices_.size == 0
     np.testing.assert_allclose(b_const.predict(P_small), y_const, atol=1e-12)
+
+    # Large common offset must preserve full FP64 covariance (no false zeroing or cancellation).
+    y_off = 1e7 + np.arange(8, dtype=np.float64)
+    P_off = y_off[:, None]
+    b_off = flc.RidgeBlender(
+        alphas=0.0,
+        non_negative=False,
+        min_weight=0.0,
+        fit_intercept=True,
+        device="cpu",
+    ).fit(P_off, y_off)
+    assert b_off.weights_ is not None
+    np.testing.assert_allclose(b_off.weights_, [1.0], rtol=1e-10, atol=1e-10)
+    np.testing.assert_allclose(b_off.intercept_, 0.0, atol=1e-6)
+    np.testing.assert_allclose(b_off.predict(P_off), y_off, rtol=1e-12, atol=1e-6)
+
+    # K=1, n_rows < cv, and single alpha
+    b_tiny = flc.RidgeBlender(alphas=1.0, cv=5, fit_intercept=True, device="cpu").fit(
+        np.array([[1.0], [2.0], [3.0]]),
+        np.array([2.0, 4.0, 6.0]),
+    )
+    assert b_tiny.weights_ is not None
+    assert b_tiny.weights_.shape == (1,)
+    assert b_tiny.cv_scores_ == {}
+
+    # normalize_weights with non_negative=False must reject negative weight sum rather than flipping signs.
+    with pytest.raises(flc.basic.FalcataError, match="strictly positive"):
+        flc.RidgeBlender(
+            alphas=0.0,
+            non_negative=False,
+            normalize_weights=True,
+            fit_intercept=True,
+            device="cpu",
+        ).fit(np.array([[1.0], [2.0], [3.0], [4.0]]), np.array([-1.0, -2.0, -3.0, -4.0]))
 
     P_nan = P.copy()
     P_nan[0, 0] = np.nan
@@ -188,6 +223,19 @@ def test_ridge_blender_cuda_large_k_fallback_and_validation():
     np.testing.assert_allclose(b_const.weights_, 0.0, atol=1e-12)
     assert b_const.kept_indices_.size == 0
     np.testing.assert_allclose(b_const.predict(P[:, :8]), y_const, atol=1e-12)
+
+    # Large common offset on CUDA preserves exact FP64 covariance (no cancellation)
+    y_off = 1e7 + np.arange(8, dtype=np.float64)
+    b_off_gpu = flc.RidgeBlender(
+        alphas=0.0,
+        non_negative=False,
+        min_weight=0.0,
+        fit_intercept=True,
+        device="cuda",
+    ).fit(y_off[:, None], y_off)
+    assert b_off_gpu.weights_ is not None
+    np.testing.assert_allclose(b_off_gpu.weights_, [1.0], rtol=1e-10, atol=1e-10)
+    np.testing.assert_allclose(b_off_gpu.intercept_, 0.0, atol=1e-6)
 
     # CUDA fused finiteness and sample_weight checks (both smem K<=48 and fallback K>48)
     for cols in (8, 60):
@@ -307,20 +355,27 @@ def test_ensemble_fit_weights_binary_prob_and_intercept_guard():
     assert brier_ridge < brier_eq
 
     # Probability-space weights must not be silently exported as a margin-mean merged Booster
+    # or applied in margin/raw_score prediction space.
     with pytest.raises(flc.basic.FalcataError, match="space='prob'"):
         ens.to_booster()
+    with pytest.raises(ValueError, match="space='prob'"):
+        ens.predict(X_te, raw_score=True)
+    with pytest.raises(ValueError, match="space='prob'"):
+        ens.predict(X_te, aggregate="margin_mean")
 
-    # Refitting in margin space enables exact pruned Booster export
+    # Refitting in margin space enables exact pruned Booster export and blocks prob_mean misuse
     ens.fit_weights(X_va, y_va, non_negative=True, min_weight=0.05, fit_intercept=False, space="margin")
+    with pytest.raises(ValueError, match="space='margin'"):
+        ens.predict(X_te, aggregate="prob_mean")
     merged = ens.to_booster()
     np.testing.assert_allclose(merged.predict(X_te), ens.predict(X_te), rtol=1e-6, atol=1e-6)
 
-    # Nonzero intercept cannot be baked into to_booster() silently or corrupted onto pred_leaf/pred_contrib
-    ens.fit_weights(X_va, y_va, non_negative=True, min_weight=0.0, fit_intercept=True, space="margin")
-    if abs(ens.weight_intercept_) > 1e-12:
-        with pytest.raises(flc.basic.FalcataError, match="weight_intercept_"):
-            ens.to_booster()
-        with pytest.raises(ValueError, match="weight_intercept_"):
-            ens.predict(X_te, pred_leaf=True)
-        with pytest.raises(ValueError, match="weight_intercept_"):
-            ens.predict(X_te, pred_contrib=True)
+    # Unconditional nonzero intercept cannot be baked into to_booster() or corrupted onto pred_leaf/pred_contrib
+    ens.fit_weights(X_va, y_va + 5.0, non_negative=True, min_weight=0.0, fit_intercept=True, space="margin")
+    assert abs(ens.weight_intercept_) > 1.0
+    with pytest.raises(flc.basic.FalcataError, match="weight_intercept_"):
+        ens.to_booster()
+    with pytest.raises(ValueError, match="weight_intercept_"):
+        ens.predict(X_te, pred_leaf=True)
+    with pytest.raises(ValueError, match="weight_intercept_"):
+        ens.predict(X_te, pred_contrib=True)
