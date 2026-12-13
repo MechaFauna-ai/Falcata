@@ -523,3 +523,35 @@ def test_diverse_ensemble_base_params_rf_and_custom_sigmoid():
     probs = ens_sig.predict(X_te, raw_score=False)
     expected_probs = 1.0 / (1.0 + np.exp(-2.0 * raw_margin))
     np.testing.assert_allclose(probs, expected_probs, rtol=1e-11, atol=1e-11)
+
+    # 3. Conflicting per-spec sigmoid overrides must raise ValueError cleanly.
+    with pytest.raises(ValueError, match="configure a shared 'sigmoid' in base_params"):
+        flc.DiverseEnsemble(
+            task="binary",
+            specs=[flc.ModelSpec(name="bad_sig", params={"boosting": "gbdt", "sigmoid": 2.0})],
+            nfold=2,
+            num_boost_round=5,
+            include_oblique=False,
+            device_type="cuda",
+        ).fit(X_tr, y_tr)
+
+    # 4. Unsplit 1-leaf RF trees (large min_gain_to_split) with bagging must preserve learned root residuals.
+    y_reg = (X_tr[:, 0] * 2.0 + 5.0).astype(np.float32)
+    ens_unsplit = flc.Ensemble(
+        params={
+            "objective": "regression",
+            "boosting": "rf",
+            "device_type": "cuda",
+            "bagging_fraction": 0.5,
+            "bagging_freq": 1,
+            "min_gain_to_split": 1e9,
+            "verbose": -1,
+        },
+        members=flc.Bags(2, base_seed=3),
+        num_boost_round=6,
+    ).fit(X_tr, y_reg)
+    # Because each bag's mean differs from the global init_score, preserved 1-leaf residuals differ from constant init_score.
+    global_mean = float(np.mean(y_reg))
+    preds_unsplit = ens_unsplit.predict(X_te[:8], members=True)
+    assert np.all(np.isfinite(preds_unsplit))
+    assert not np.allclose(preds_unsplit, global_mean, atol=1e-4)

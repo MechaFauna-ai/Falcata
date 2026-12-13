@@ -1114,17 +1114,26 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
           DartNormalizeForMember(&m, exec_stream);
         }
       } else {
+        double rf_root_residual = 0.0;
         if (tree == nullptr) {
           tree.reset(new Tree(2, false, false));
-        } else if (tree->is_cuda_tree()) {
-          // Ensure ShrinkHostVectorsAndReleaseDevice's async D2D finishes before AsConstantTree writes leaf 0.
-          SynchronizeCUDAStream(exec_stream, __FILE__, __LINE__);
+        } else {
+          if (tree->is_cuda_tree()) {
+            // Ensure ShrinkHostVectorsAndReleaseDevice's async D2D finishes before reading/writing leaf 0.
+            SynchronizeCUDAStream(exec_stream, __FILE__, __LINE__);
+          }
+          if (m.is_rf && !skip_train[static_cast<size_t>(i)] && tree->num_leaves() >= 1) {
+            const double leaf0 = tree->LeafOutput(0);
+            if (std::isfinite(leaf0)) {
+              rf_root_residual = leaf0;
+            }
+          }
         }
-        const double const_val = m.is_rf ? m.init_score : (is_first_tree ? m.init_score : 0.0);
+        const double const_val = m.is_rf ? (m.init_score + rf_root_residual) : (is_first_tree ? m.init_score : 0.0);
         tree->AsConstantTree(const_val, num_data_);
         if (m.is_rf) {
           EnsembleLaunchScaleDouble(m.cuda_scores.RawData(), static_cast<double>(prev_trees), num_data_, exec_stream);
-          EnsembleLaunchAddScalarDouble(m.cuda_scores.RawData(), m.init_score, num_data_, exec_stream);
+          EnsembleLaunchAddScalarDouble(m.cuda_scores.RawData(), const_val, num_data_, exec_stream);
           EnsembleLaunchScaleDouble(
               m.cuda_scores.RawData(), 1.0 / static_cast<double>(prev_trees + 1), num_data_, exec_stream);
         }

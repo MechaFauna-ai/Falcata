@@ -1194,6 +1194,15 @@ class DiverseEnsemble:
         base_params.setdefault("feature_pre_filter", False)
         base_params.setdefault("verbose", -1)
 
+        base_sigmoid = float(base_params.get("sigmoid", 1.0))
+        for sp in self.specs_:
+            if "sigmoid" in sp.params and sp.params["sigmoid"] is not None:
+                if float(sp.params["sigmoid"]) != base_sigmoid:
+                    raise ValueError(
+                        f"Spec {sp.name!r} sets sigmoid={sp.params['sigmoid']!r}, differing from "
+                        f"base_params sigmoid={base_sigmoid!r}; configure a shared 'sigmoid' in base_params instead."
+                    )
+
         raw_indices = [i for i, sp in enumerate(self.specs_) if not sp.oblique]
         oblique_indices = [i for i, sp in enumerate(self.specs_) if sp.oblique]
 
