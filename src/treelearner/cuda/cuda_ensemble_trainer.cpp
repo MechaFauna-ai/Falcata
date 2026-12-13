@@ -947,6 +947,7 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
       tc.bynode = static_cast<uint64_t>(m.trained_iters);
       tc.discretizer = m.trained_iters;
       tc.extra_trees = static_cast<uint32_t>(m.trained_iters);
+      tc.honest = static_cast<uint64_t>(m.trained_iters);
       slot->SetTreeCounters(tc);
 
       if (has_shared_sample) {
