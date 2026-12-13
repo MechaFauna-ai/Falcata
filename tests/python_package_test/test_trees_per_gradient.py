@@ -282,6 +282,38 @@ def test_rollback_and_reset_inside_a_group():
 
 
 @pytest.mark.skipif("cuda" not in DEVICES, reason="requires CUDA-enabled Falcata build (set TASK=cuda)")
+@pytest.mark.parametrize(
+    "reset",
+    [
+        {"learning_rate": 0.05},
+        {"num_leaves": 31},
+        {"feature_fraction": 0.9},
+        {"lambda_l2": 5.0},
+        {"trees_per_gradient": 3},
+    ],
+)
+def test_parameter_reset_and_new_training_data_inside_a_group(reset):
+    X, y = _data()
+    X_other, y_other = _data(seed=9)
+
+    def train(plan):
+        params = _params("cuda", trees_per_gradient=8, bagging_fraction=0.7, bagging_freq=1, cuda_plan=plan)
+        train_set = flc.Dataset(X, label=y, params=dict(params))
+        booster = flc.Booster(params=params, train_set=train_set)
+        for _ in range(4):
+            booster.update()
+        booster.reset_parameter(reset)
+        for _ in range(6):
+            booster.update()
+        booster.update(train_set=flc.Dataset(X_other, label=y_other, reference=train_set))
+        for _ in range(5):
+            booster.update()
+        return _trees(booster)
+
+    assert train("auto") == train("auto,forest_batched:0")
+
+
+@pytest.mark.skipif("cuda" not in DEVICES, reason="requires CUDA-enabled Falcata build (set TASK=cuda)")
 @pytest.mark.parametrize("objective", ["regression", "binary"])
 def test_batched_ensemble_member_is_the_standalone_model(objective):
     X, y = _data()

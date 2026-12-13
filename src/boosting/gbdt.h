@@ -803,6 +803,12 @@ class GBDT : public GBDTBase {
    *  sampler go back to the first of them */
   void DropGrownRounds();
 
+  /*! \brief Whether two configs differ in nothing but the learning rate */
+  static bool SameButLearningRate(const Config& a, const Config& b);
+
+  /*! \brief DropGrownRounds, and free the slots that grew them (the booster learner leaves slot mode) */
+  void ReleaseGrowthSlots();
+
   /*! \brief trees_per_gradient > 1: grow the trees of the next \p rounds iterations together. False when device memory
    *  holds less than two iterations' trees */
   bool GrowBatchRounds(int rounds);

@@ -1047,6 +1047,24 @@ void GBDT::RestoreTrainOriginalColumnView() const {
   }
 }
 
+bool GBDT::SameButLearningRate(const Config& a, const Config& b) {
+  const auto without = [](const Config& config) {
+    std::string dump = config.ToString();
+    const size_t begin = dump.find("[learning_rate: ");
+    if (begin != std::string::npos) {
+      dump.erase(begin, dump.find('\n', begin) - begin);
+    }
+    return dump;
+  };
+  // trees_per_gradient is not part of ToString
+  return a.trees_per_gradient == b.trees_per_gradient && without(a) == without(b);
+}
+
+void GBDT::ReleaseGrowthSlots() {
+  DropGrownRounds();
+  batch_trainer_.reset();
+}
+
 void GBDT::DropGrownRounds() {
   if (!grown_rounds_.empty()) {
     batch_trainer_->RewindTo(grown_rounds_.front().first_job);
@@ -1707,6 +1725,7 @@ void GBDT::ResetTrainingData(const Dataset* train_data, const ObjectiveFunction*
                              const std::vector<const Metric*>& training_metrics) {
 #ifdef USE_CUDA
   multiclass_trainer_.reset();
+  ReleaseGrowthSlots();
 #endif  // USE_CUDA
   InvalidateGradientBatch();
   if (leaf_value_dim_ > 1) {
@@ -1910,6 +1929,16 @@ void GBDT::ResetConfig(const Config* config) {
   // with. If a later step fails (e.g. "Cannot use bagging in GOSS" from ResetSampleConfig),
   // new_config is freed while they still point at it: re-point them at the config the
   // booster keeps (config_) before the error propagates.
+#ifdef USE_CUDA
+  // trees grown ahead stand under a change of the learning rate alone (their shrinkage is applied as each iteration is
+  // added, and a learning rate schedule resets it every iteration); any other change drops them and their slots, before
+  // the booster learner takes the new config
+  const bool keep_grown = batch_trainer_ != nullptr && config_ != nullptr &&
+                          SameButLearningRate(*config_, *new_config);
+  if (!keep_grown) {
+    ReleaseGrowthSlots();
+  }
+#endif  // USE_CUDA
   try {
     if (tree_learner_ != nullptr) {
       tree_learner_->ResetConfig(new_config.get());
@@ -1956,6 +1985,9 @@ void GBDT::ResetConfig(const Config* config) {
   }
   config_.reset(new_config.release());
 #ifdef USE_CUDA
+  if (batch_trainer_ != nullptr) {
+    batch_trainer_->ResetConfig(config_.get());
+  }
   if (multiclass_trainer_ != nullptr && !MulticlassConcurrentUsable()) {
     multiclass_trainer_.reset();
   }
