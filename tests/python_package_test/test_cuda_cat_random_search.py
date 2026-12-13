@@ -8,6 +8,8 @@ import pytest
 
 import falcata as flc
 
+pytestmark = pytest.mark.skipif(os.environ.get("TASK", "") != "cuda", reason="CUDA-only test")
+
 
 def _make_high_card_cat(n=3000, n_cats=64, seed=42):
     rng = np.random.default_rng(seed)
@@ -41,6 +43,7 @@ def test_cuda_cat_random_search_deterministic_and_accurate(quant_mode, max_depth
         "learning_rate": 0.1,
         "min_data_in_leaf": 15,
         "quant_mode": quant_mode,
+        "deterministic": True,
         "verbose": -1,
         "seed": 42,
     }
@@ -181,3 +184,51 @@ def test_cuda_cat_random_search_concurrent_rf_and_multiclass_advance_rng():
         else:
             os.environ["FALCATA_CUDA_PLAN"] = old_plan
     np.testing.assert_allclose(b_rf_batched.predict(X), b_rf_seq.predict(X), rtol=1e-6, atol=1e-6)
+
+
+@pytest.mark.skipif(os.environ.get("TASK", "") != "cuda", reason="CUDA-only test")
+def test_cuda_cat_random_search_mixed_per_leaf_forwards_rng_keys():
+    """Mixed per-leaf path (find_nonquant_thread + categoricals) must forward extra_seed/tree/leaf keys."""
+    rng = np.random.default_rng(77)
+    n = 1500
+    # Enough numerical features so find_nonquant_thread engages alongside categorical features
+    # on the per-leaf fallback (device_levels:off, extra_trees=False, quant_mode=none).
+    x_num = rng.normal(0.0, 0.05, size=(n, 200)).astype(np.float32)
+    c0 = rng.integers(0, 24, size=n).astype(np.float32)
+    c1 = rng.integers(0, 20, size=n).astype(np.float32)
+    X = np.column_stack([c0, c1, x_num])
+    y = ((c0 % 5 == 0) ^ (c1 % 4 == 1)).astype(np.float32)
+
+    old_plan = os.environ.get("FALCATA_CUDA_PLAN")
+    try:
+        os.environ["FALCATA_CUDA_PLAN"] = "device_levels:off,find_nonquant_thread:on"
+        preds = []
+        for seed in (11, 29):
+            params = {
+                "device": "cuda",
+                "objective": "binary",
+                "num_leaves": 15,
+                "max_depth": 4,
+                "min_data_in_leaf": 10,
+                "learning_rate": 0.2,
+                "cat_random_search": 2,
+                "extra_trees": False,
+                "extra_seed": seed,
+                "quant_mode": "none",
+                "verbosity": -1,
+            }
+            booster = flc.train(
+                params,
+                flc.Dataset(X, label=y, categorical_feature=[0, 1]),
+                num_boost_round=5,
+            )
+            preds.append(booster.predict(X))
+    finally:
+        if old_plan is None:
+            os.environ.pop("FALCATA_CUDA_PLAN", None)
+        else:
+            os.environ["FALCATA_CUDA_PLAN"] = old_plan
+
+    assert not np.allclose(preds[0], preds[1], atol=1e-12), (
+        "Different extra_seed values produced identical predictions on the mixed per-leaf categorical path"
+    )
