@@ -261,6 +261,7 @@ def _run_ensemble_train_cuda(
     member_row_stochastic: List[int],
     member_seeds: List[int],
     member_max_iterations: List[int],
+    member_feature_masks: Optional[np.ndarray] = None,
     fold_ids: Optional[np.ndarray],
     base_row_mult: Optional[np.ndarray],
     shared_feature_sampling: bool,
@@ -286,6 +287,16 @@ def _run_ensemble_train_cuda(
     rs_arr = (ctypes.c_int * k)(*member_row_stochastic)
     sd_arr = (ctypes.c_uint32 * k)(*[int(s) & 0xFFFFFFFF for s in member_seeds])
     mi_arr = (ctypes.c_int * k)(*member_max_iterations)
+
+    feat_mask_ptr: Any = None
+    feat_mask_arr: Optional[np.ndarray] = None
+    if member_feature_masks is not None:
+        num_features = train_set.num_feature()
+        fm = np.asarray(member_feature_masks)
+        if fm.ndim != 2 or fm.shape != (k, num_features):
+            raise ValueError(f"member_feature_masks must have shape ({k}, {num_features}), got {fm.shape}")
+        feat_mask_arr = np.ascontiguousarray(fm != 0, dtype=np.uint8)
+        feat_mask_ptr = feat_mask_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8))
 
     fold_ptr: Any = None
     fold_arr: Optional[np.ndarray] = None
@@ -329,7 +340,7 @@ def _run_ensemble_train_cuda(
         if shared_feature_sampling:
             raise ValueError("shared_feature_sampling=True is only supported with device_type='cuda'")
         _safe_call(
-            _LIB.FLC_EnsembleTrainCPU(
+            _LIB.FLC_EnsembleTrainCPUEx(
                 train_set._handle,
                 _c_str(base_str),
                 ctypes.c_int(k),
@@ -340,6 +351,7 @@ def _run_ensemble_train_cuda(
                 rs_arr,
                 sd_arr,
                 mi_arr,
+                feat_mask_ptr,
                 fold_ptr,
                 base_rm_ptr,
                 ctypes.c_int(num_boost_round),
@@ -361,7 +373,7 @@ def _run_ensemble_train_cuda(
         )
     else:
         _safe_call(
-            _LIB.FLC_EnsembleTrainCUDA(
+            _LIB.FLC_EnsembleTrainCUDAEx(
                 train_set._handle,
                 _c_str(base_str),
                 ctypes.c_int(k),
@@ -372,6 +384,7 @@ def _run_ensemble_train_cuda(
                 rs_arr,
                 sd_arr,
                 mi_arr,
+                feat_mask_ptr,
                 fold_ptr,
                 base_rm_ptr,
                 ctypes.c_int(1 if shared_feature_sampling else 0),
@@ -828,6 +841,7 @@ class Ensemble:
         num_boost_round: Optional[int] = None,
         fold_ids: Optional[np.ndarray] = None,
         member_fold_ids: Optional[Sequence[int]] = None,
+        member_feature_masks: Optional[np.ndarray] = None,
         base_row_mult: Optional[np.ndarray] = None,
         early_stopping_rounds: int = 0,
         early_stopping_mode: str = "per_fold",
@@ -1034,6 +1048,14 @@ class Ensemble:
         dev_str = str(_get_param_by_aliases(self.params, "device_type", "cuda")).lower()
         use_cpu_trainer = dev_str == "cpu"
 
+        ordered_feature_masks: Optional[np.ndarray] = None
+        if member_feature_masks is not None:
+            num_features = train_set.num_feature()
+            fm_arr = np.asarray(member_feature_masks)
+            if fm_arr.ndim != 2 or fm_arr.shape != (k, num_features):
+                raise ValueError(f"member_feature_masks must have shape ({k}, {num_features}), got {fm_arr.shape}")
+            ordered_feature_masks = np.ascontiguousarray(fm_arr[order] != 0, dtype=np.uint8)
+
         res = _run_ensemble_train_cuda(
             train_set=train_set,
             base_params=self.params,
@@ -1044,6 +1066,7 @@ class Ensemble:
             member_row_stochastic=[row_stoch[i] for i in order],
             member_seeds=[m_seeds[i] for i in order],
             member_max_iterations=[m_max_iters[i] for i in order],
+            member_feature_masks=ordered_feature_masks,
             fold_ids=fold_arr,
             base_row_mult=effective_base_mult,
             shared_feature_sampling=(self.feature_sampling == "shared_per_iter"),

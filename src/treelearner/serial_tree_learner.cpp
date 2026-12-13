@@ -656,6 +656,13 @@ void SerialTreeLearner::BeforeTrain() {
     std::vector<int8_t> is_feature_used = col_sampler_.is_feature_used_bytree();
     for (const int inner_feature : FindAllForceFeatures(*forced_split_json_)) {
       if (inner_feature >= 0) {
+        if (col_sampler_.has_allowed_features()) {
+          const int raw_feat = train_data_->RealFeatureIndex(inner_feature);
+          if (!col_sampler_.IsRawFeatureAllowed(raw_feat)) {
+            Log::Fatal("forcedsplits_filename references feature %d which is excluded by member feature mask.",
+                       raw_feat);
+          }
+        }
         is_feature_used[inner_feature] = 1;
       }
     }

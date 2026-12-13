@@ -420,9 +420,11 @@ def test_diverse_ensemble_oblique_dataframe_and_all_at_once_per_spec_patience():
         ),
     ]
     # Set ensemble-wide early_stopping_rounds=0 so only per-spec overrides trigger early stopping!
+    det_params = {"cuda_plan": "auto,nonquant_deterministic:on"}
     ens_all = flc.DiverseEnsemble(
         task="binary",
         specs=specs,
+        base_params=det_params,
         nfold=3,
         num_boost_round=40,
         early_stopping_rounds=0,
@@ -437,6 +439,7 @@ def test_diverse_ensemble_oblique_dataframe_and_all_at_once_per_spec_patience():
     ens_fam = flc.DiverseEnsemble(
         task="binary",
         specs=specs,
+        base_params=det_params,
         nfold=3,
         num_boost_round=40,
         early_stopping_rounds=0,
@@ -754,3 +757,295 @@ flc.train(p_off, flc.Dataset(X, label=y, categorical_feature=[10, 11, 12, 13], p
     assert "device_levels: 6 device-driven levels per tree" in out_on, out_on
     assert "fallback (sparse_layout)" not in out_on, out_on
     assert "device_tree: fallback (sparse_layout)" in out_off, out_off
+
+
+@pytest.mark.parametrize("device_type", ["cpu", pytest.param("cuda", marks=cuda_only)])
+@pytest.mark.parametrize(("ff", "ff_bynode"), [(1.0, 1.0), (0.75, 0.6)])
+def test_ensemble_member_feature_masks_isolation_and_parity(device_type, ff, ff_bynode):
+    """Per-member feature masks strictly isolate split features on CPU and GPU across ff=1.0 and bynode<1.0."""
+    rng = np.random.default_rng(1337)
+    n, n_raw, n_extra = 1200, 6, 6
+    X_raw = rng.standard_normal((n, n_raw)).astype(np.float32)
+    # Extra columns carry a much stronger linear signal so any leak would immediately split on them.
+    X_extra = rng.standard_normal((n, n_extra)).astype(np.float32)
+    y = (1.0 * X_raw[:, 0] - 0.8 * X_raw[:, 1] + 5.0 * X_extra[:, 0] - 4.0 * X_extra[:, 1] > 0.0).astype(np.float32)
+    X_all = np.hstack([X_raw, X_extra])
+
+    masks = np.zeros((4, n_raw + n_extra), dtype=np.uint8)
+    masks[0, :n_raw] = 1  # raw only
+    masks[1, n_raw:] = 1  # extra only
+    masks[2, :] = 1  # all features
+    masks[3, :n_raw] = 1  # raw only (different tree shape to test pack='bucketed' permutation)
+
+    base = {
+        "objective": "binary",
+        "device_type": device_type,
+        "learning_rate": 0.08,
+        "feature_fraction": ff,
+        "feature_fraction_bynode": ff_bynode,
+        "min_data_in_leaf": 15,
+        "verbose": -1,
+    }
+    member_specs = [
+        {"num_leaves": 31, "max_depth": 6, "feature_fraction_seed": 11},
+        {"num_leaves": 15, "max_depth": 4, "feature_fraction_seed": 22},
+        {"num_leaves": 63, "max_depth": 7, "feature_fraction_seed": 33},
+        {"num_leaves": 15, "max_depth": 5, "feature_fraction_seed": 44},
+    ]
+    ens = flc.Ensemble(params=base, members=member_specs, pack="bucketed", num_boost_round=15).fit(
+        X_all, y, member_feature_masks=masks
+    )
+    imp0 = ens.boosters_[0].feature_importance(importance_type="split")
+    imp1 = ens.boosters_[1].feature_importance(importance_type="split")
+    imp2 = ens.boosters_[2].feature_importance(importance_type="split")
+    imp3 = ens.boosters_[3].feature_importance(importance_type="split")
+
+    assert imp0[n_raw:].sum() == 0
+    assert imp0[:n_raw].sum() > 0
+    assert imp1[:n_raw].sum() == 0
+    assert imp1[n_raw:].sum() > 0
+    assert imp2[n_raw:].sum() > 0
+    assert imp3[n_raw:].sum() == 0
+    assert imp3[:n_raw].sum() > 0
+
+    # Exact parity against standalone Dataset built with only X_raw when ff == 1.0 and ff_bynode == 1.0.
+    if ff == 1.0 and ff_bynode == 1.0:
+        p_standalone = {**base, **member_specs[0]}
+        ds_raw_only = flc.Dataset(X_raw, label=y, params=p_standalone).construct()
+        bst_ref = flc.train(p_standalone, ds_raw_only, num_boost_round=15)
+        pred_masked = ens.boosters_[0].predict(X_all[:200])
+        pred_ref = bst_ref.predict(X_raw[:200])
+        np.testing.assert_allclose(pred_masked, pred_ref, rtol=1e-6, atol=1e-6)
+
+    # Reject wrong mask shape and all-zero masks cleanly.
+    with pytest.raises(ValueError, match="member_feature_masks must have shape"):
+        flc.Ensemble(params=base, members=member_specs, num_boost_round=2).fit(
+            X_all, y, member_feature_masks=np.ones((4, n_raw), dtype=np.uint8)
+        )
+    bad_masks = masks.copy()
+    bad_masks[0, :] = 0
+    with pytest.raises(flc.basic.FalcataError, match="excludes all valid dataset features"):
+        flc.Ensemble(params=base, members=member_specs, num_boost_round=2).fit(X_all, y, member_feature_masks=bad_masks)
+
+
+def test_oblique_pool_multiscale_densities_and_roundtrip(tmp_path):
+    """ObliquePool supports multi-scale density tuples with deterministic save/load parity."""
+    rng = np.random.default_rng(77)
+    X = rng.standard_normal((500, 12)).astype(np.float32)
+    pool = flc.ObliquePool(num_projections=90, density=(2.0, 3.0, 5.0), seed=123)
+    X_aug = pool.fit_transform(X)
+    assert X_aug.shape == (500, 12 + 90)
+    assert pool.density == (2.0, 3.0, 5.0)
+    assert pool.feature_idx_ is not None
+    # Higher density chunk (last 30 projections) should average more terms per projection than density=2 chunk.
+    mean_d2 = float(np.mean([len(idx) for idx in pool.feature_idx_[:30]]))
+    mean_d5 = float(np.mean([len(idx) for idx in pool.feature_idx_[60:]]))
+    assert mean_d5 > mean_d2
+
+    path = tmp_path / "multiscale_pool.json"
+    pool.save(path)
+    loaded = flc.ObliquePool.load(path)
+    assert loaded.density == (2.0, 3.0, 5.0)
+    np.testing.assert_allclose(loaded.transform(X[:64]), X_aug[:64], rtol=1e-12, atol=1e-12)
+
+
+@cuda_only
+@pytest.mark.parametrize("batch_mode", ["by_family", "all_at_once"])
+def test_diverse_ensemble_unified_dataset_and_single_booster_with_oblique(batch_mode):
+    """Raw and oblique families share ONE GPU Dataset via feature masks and compile into ONE unified Booster."""
+    pd = pytest.importorskip("pandas")
+    rng = np.random.default_rng(314)
+    n = 1200
+    X_num = rng.standard_normal((n, 6)).astype(np.float32)
+    cat_col = pd.Categorical(rng.integers(0, 6, size=n))
+    df = pd.DataFrame(X_num, columns=[f"f{i}" for i in range(6)])
+    df["cat0"] = cat_col
+    # Mix an oblique linear signal and a categorical signal so both raw and oblique families contribute.
+    z = 1.4 * (X_num[:, 0] + X_num[:, 1] - X_num[:, 2]) + (cat_col.codes >= 3) * 1.2
+    y = (z + 0.5 * rng.standard_normal(n) > 0.0).astype(np.float32)
+
+    specs = [
+        flc.ModelSpec(
+            name="raw_gbdt",
+            params={"boosting": "gbdt", "num_leaves": 31, "max_depth": 5, "learning_rate": 0.08},
+            oblique=False,
+        ),
+        flc.ModelSpec(
+            name="ob_gbdt",
+            params={"boosting": "gbdt", "num_leaves": 31, "max_depth": 5, "learning_rate": 0.08},
+            oblique=True,
+        ),
+    ]
+    ens = flc.DiverseEnsemble(
+        task="binary",
+        specs=specs,
+        nfold=3,
+        num_boost_round=25,
+        early_stopping_rounds=10,
+        selector="mean",
+        include_oblique=True,
+        oblique_projections=24,
+        oblique_density=(2.0, 4.0),
+        batch_mode=batch_mode,
+        device_type="cuda",
+        seed=9,
+    ).fit(df.iloc[:1000], y[:1000])
+
+    # Single unified Dataset (no separate oblique Dataset build).
+    assert ens.timings_["oblique_dataset_build_s"] == 0.0
+    assert ens.oblique_pool_ is not None
+    n_raw = df.shape[1]
+    # Raw family boosters must NEVER split on oblique columns (>= n_raw).
+    for bst in ens.family_boosters_[0]:
+        imp = bst.feature_importance(importance_type="split")
+        assert imp[n_raw:].sum() == 0
+        assert imp[:n_raw].sum() > 0
+    # Oblique family boosters should use oblique columns.
+    assert sum(bst.feature_importance(importance_type="split")[n_raw:].sum() for bst in ens.family_boosters_[1]) > 0
+
+    # Both raw + oblique selected -> still compiles into ONE unified native Booster!
+    assert ens.selected_uses_oblique_ is True
+    unified_bst = ens.to_booster()
+    X_val = df.iloc[1000:]
+    p_ens = ens.predict(X_val)
+    p_bst = unified_bst.predict(ens.transform_features(X_val))
+    np.testing.assert_allclose(p_ens, p_bst, rtol=1e-12, atol=1e-12)
+
+    # Verify legacy pickled DiverseEnsemble objects (missing unified_booster_) still predict identically.
+    saved_unified = ens.unified_booster_
+    del ens.unified_booster_
+    np.testing.assert_allclose(ens.predict(X_val), p_ens, rtol=1e-12, atol=1e-12)
+    with pytest.raises(flc.basic.FalcataError, match="Legacy DiverseEnsemble"):
+        ens.to_booster()
+    ens.unified_booster_ = saved_unified
+
+    # Force a raw-only selection by replacing the oblique OOF with noise so best/prob paths unconditionally
+    # exercise the raw-only predict_disable_shape_check=True optimization and width validation!
+    assert ens.oof_raw_ is not None
+    ens.oof_raw_[:, 1] = 0.0
+    ens.select(method="best")
+    assert ens.selected_uses_oblique_ is False
+    p_raw_only = ens.predict(X_val)
+    p_bst_raw = ens.to_booster().predict(ens.transform_features(X_val))
+    np.testing.assert_allclose(p_raw_only, p_bst_raw, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(ens.predict(X_val, validate_features=True), p_raw_only, rtol=1e-12, atol=1e-12)
+    with pytest.raises(ValueError, match="number of features in data"):
+        ens.predict(X_val.iloc[:, 1:])
+
+    # Also test probability-space raw-only path + width validation + validate_features=True (nn_ridge uses prob space on binary).
+    ens.select(method="nn_ridge")
+    assert ens.selected_uses_oblique_ is False
+    p_prob = ens.predict(X_val)
+    assert p_prob.shape == (len(X_val),)
+    np.testing.assert_allclose(ens.predict(X_val, validate_features=True), p_prob, rtol=1e-12, atol=1e-12)
+    with pytest.raises(ValueError, match="number of features in data"):
+        ens.predict(X_val.iloc[:, 1:])
+
+    # Verify legacy pickled DiverseEnsemble in probability space (raw boosters trained on raw-width X,
+    # oblique boosters trained on augmented X_ob, without _unified_feature_space_).
+    raw_only_bst = flc.train(
+        {"objective": "binary", "device_type": "cpu", "num_leaves": 7, "verbose": -1},
+        flc.Dataset(df.iloc[:1000], label=y[:1000]),
+        num_boost_round=5,
+    )
+    ob_bst = ens.family_boosters_[1][0]
+    saved_flag = ens._unified_feature_space_
+    saved_raw_prob = ens.raw_prob_boosters_
+    saved_ob_prob = ens.oblique_prob_boosters_
+    del ens._unified_feature_space_
+    ens.raw_prob_boosters_ = [(raw_only_bst, 0.4)]
+    ens.oblique_prob_boosters_ = [(ob_bst, 0.6)]
+    p_legacy_prob = ens.predict(X_val)
+    expected_legacy = np.clip(
+        0.4 * raw_only_bst.predict(X_val)
+        + 0.6 * ob_bst.predict(ens.transform_features(X_val))
+        + ens.selection_.intercept,
+        1e-15,
+        1.0 - 1e-15,
+    )
+    np.testing.assert_allclose(p_legacy_prob, expected_legacy, rtol=1e-12, atol=1e-12)
+    ens._unified_feature_space_ = saved_flag
+    ens.raw_prob_boosters_ = saved_raw_prob
+    ens.oblique_prob_boosters_ = saved_ob_prob
+
+
+@cuda_only
+def test_ensemble_all_ones_mask_matches_unmasked_rng_and_mixed_shared_sampling():
+    """All-ones mask preserves bit-identical feature_fraction<1 sampling vs no mask, and mixed masks degrade shared_per_iter cleanly."""
+    X, y = _make_synthetic(n=1000, f=10, task="binary", seed=616)
+    base = {
+        "objective": "binary",
+        "device_type": "cuda",
+        "cuda_plan": "auto,nonquant_deterministic:on",
+        "num_leaves": 31,
+        "max_depth": 5,
+        "learning_rate": 0.08,
+        "feature_fraction": 0.7,
+        "feature_fraction_seed": 99,
+        "min_data_in_leaf": 15,
+        "verbose": -1,
+    }
+    ens_none = flc.Ensemble(params=base, members=flc.Bags(3, base_seed=7), num_boost_round=15).fit(X, y)
+    ones = np.ones((3, X.shape[1]), dtype=np.uint8)
+    ens_ones = flc.Ensemble(params=base, members=flc.Bags(3, base_seed=7), num_boost_round=15).fit(
+        X, y, member_feature_masks=ones
+    )
+    for b0, b1 in zip(ens_none.boosters_, ens_ones.boosters_, strict=True):
+        np.testing.assert_allclose(b0.predict(X[:128]), b1.predict(X[:128]), rtol=1e-12, atol=1e-12)
+
+    # Heterogeneous masks with feature_sampling="shared_per_iter" fall back cleanly to per-member sampling.
+    mixed = np.ones((3, X.shape[1]), dtype=np.uint8)
+    mixed[0, 5:] = 0
+    ens_mixed = flc.Ensemble(
+        params=base,
+        members=flc.Bags(3, base_seed=7),
+        feature_sampling="shared_per_iter",
+        num_boost_round=10,
+    ).fit(X, y, member_feature_masks=mixed)
+    assert ens_mixed.cost_report()["shared_feature_sampling"] is False
+    assert ens_mixed.boosters_[0].feature_importance(importance_type="split")[5:].sum() == 0
+
+
+def test_diverse_ensemble_preserves_float64_raw_precision_and_rejects_masked_forced_splits(tmp_path):
+    """Unified oblique dataset preserves float64 raw precision and rejects forced splits on excluded columns."""
+    rng = np.random.default_rng(909)
+    n = 400
+    # Values 1e9 vs 1e9+1 collapse to identical float32 values; preserving float64 keeps exact separability.
+    flag = (rng.random(n) > 0.5).astype(np.float64)
+    X = np.column_stack(
+        [
+            1_000_000_000.0 + flag,
+            rng.standard_normal(n),
+            rng.standard_normal(n),
+        ]
+    ).astype(np.float64)
+    y = flag.astype(np.float32)
+    specs = [
+        flc.ModelSpec(name="raw", params={"num_leaves": 7, "learning_rate": 0.2}, oblique=False),
+        flc.ModelSpec(name="ob", params={"num_leaves": 7, "learning_rate": 0.2}, oblique=True),
+    ]
+    ens = flc.DiverseEnsemble(
+        task="binary",
+        specs=specs,
+        nfold=3,
+        num_boost_round=15,
+        early_stopping_rounds=0,
+        include_oblique=True,
+        oblique_projections=6,
+        device_type="cpu",
+        seed=7,
+    ).fit(X, y)
+    preds = ens.predict(X)
+    acc = float(np.mean((preds > 0.5) == (y > 0.5)))
+    assert acc > 0.99
+
+    # CPU forcedsplits_filename targeting an excluded feature must be rejected cleanly.
+    fs_path = tmp_path / "forced.json"
+    fs_path.write_text('{"feature": 2, "threshold": 0.0}')
+    masks = np.array([[1, 1, 0], [1, 1, 1]], dtype=np.uint8)
+    with pytest.raises(flc.basic.FalcataError, match="excluded by member feature mask"):
+        flc.Ensemble(
+            params={"objective": "binary", "device_type": "cpu", "forcedsplits_filename": str(fs_path), "verbose": -1},
+            members=[{"num_leaves": 7}, {"num_leaves": 7}],
+            num_boost_round=3,
+        ).fit(X, y, member_feature_masks=masks)

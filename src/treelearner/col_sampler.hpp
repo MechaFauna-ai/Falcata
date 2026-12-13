@@ -41,18 +41,41 @@ class ColSampler {
     InvalidatePeek();
     train_data_ = train_data;
     is_feature_used_.resize(train_data_->num_features(), 1);
-    all_features_used_.assign(train_data_->num_features(), 1);
-    valid_feature_indices_ = train_data->ValidFeatureIndices();
-    if (fraction_bytree_ >= 1.0f) {
-      need_reset_bytree_ = false;
-      used_cnt_bytree_ = static_cast<int>(valid_feature_indices_.size());
-    } else {
-      need_reset_bytree_ = true;
-      used_cnt_bytree_ =
-          GetCnt(valid_feature_indices_.size(), fraction_bytree_);
-    }
+    RebuildValidFeatures();
     ResetByTree();
   }
+
+  /*!
+   * \brief Restrict this sampler to a subset of raw features (length num_total_features, non-zero = allowed).
+   *        Passing an empty vector clears the restriction and restores all valid dataset features.
+   */
+  void SetAllowedFeatures(const std::vector<uint8_t>& allowed_raw_mask) {
+    InvalidatePeek();
+    allowed_raw_mask_ = allowed_raw_mask;
+    if (train_data_ != nullptr) {
+      is_feature_used_.resize(train_data_->num_features(), 1);
+      RebuildValidFeatures();
+      // Do not call ResetByTree() here: drawing a per-tree sample would advance random_
+      // and perturb sampling even for an all-ones mask. BeforeTrain() draws each tree's sample.
+      if (!need_reset_bytree_) {
+        is_feature_used_ = all_features_used_;
+      } else {
+        used_feature_indices_.clear();
+      }
+    }
+  }
+
+  bool has_allowed_features() const { return !allowed_raw_mask_.empty(); }
+
+  bool IsRawFeatureAllowed(int raw_feat) const {
+    if (allowed_raw_mask_.empty()) {
+      return true;
+    }
+    return raw_feat >= 0 && static_cast<size_t>(raw_feat) < allowed_raw_mask_.size() &&
+           allowed_raw_mask_[static_cast<size_t>(raw_feat)] != 0;
+  }
+
+  const std::vector<int>& valid_feature_indices() const { return valid_feature_indices_; }
 
   void SetConfig(const Config* config) {
     InvalidatePeek();
@@ -61,20 +84,12 @@ class ColSampler {
     // reset_parameter can change interaction_constraints too; a copy made only at construction kept the old ones
     SetInteractionConstraints(config);
     is_feature_used_.resize(train_data_->num_features(), 1);
-    all_features_used_.assign(train_data_->num_features(), 1);
     // seed is changed
     if (seed_ != config->feature_fraction_seed) {
       seed_ = config->feature_fraction_seed;
       random_ = Random(seed_);
     }
-    if (fraction_bytree_ >= 1.0f) {
-      need_reset_bytree_ = false;
-      used_cnt_bytree_ = static_cast<int>(valid_feature_indices_.size());
-    } else {
-      need_reset_bytree_ = true;
-      used_cnt_bytree_ =
-          GetCnt(valid_feature_indices_.size(), fraction_bytree_);
-    }
+    RebuildValidFeatures();
     // no ResetByTree() here: every tree draws its sample in BeforeTrain, and an extra draw at a parameter reset
     // advanced the feature_fraction stream, so even a reset that changes nothing gave later trees other features
   }
@@ -105,7 +120,7 @@ class ColSampler {
       }
     } else {
       peeked_valid_ = false;
-      std::fill(is_feature_used_.begin(), is_feature_used_.end(), 1);
+      is_feature_used_ = all_features_used_;
     }
   }
 
@@ -285,8 +300,37 @@ class ColSampler {
   std::vector<int8_t> all_features_used_;
   std::vector<int> used_feature_indices_;
   std::vector<int> valid_feature_indices_;
+  std::vector<uint8_t> allowed_raw_mask_;
   /*! \brief interaction constraints index in original (raw data) features */
   std::vector<std::unordered_set<int>> interaction_constraints_;
+
+  void RebuildValidFeatures() {
+    const std::vector<int> all_valid = train_data_->ValidFeatureIndices();
+    if (allowed_raw_mask_.empty()) {
+      valid_feature_indices_ = all_valid;
+      all_features_used_.assign(train_data_->num_features(), 1);
+    } else {
+      valid_feature_indices_.clear();
+      valid_feature_indices_.reserve(all_valid.size());
+      all_features_used_.assign(train_data_->num_features(), 0);
+      for (const int feat : all_valid) {
+        if (IsRawFeatureAllowed(feat)) {
+          valid_feature_indices_.push_back(feat);
+          const int inner = train_data_->InnerFeatureIndex(feat);
+          if (inner >= 0) {
+            all_features_used_[inner] = 1;
+          }
+        }
+      }
+    }
+    if (fraction_bytree_ >= 1.0f) {
+      need_reset_bytree_ = false;
+      used_cnt_bytree_ = static_cast<int>(valid_feature_indices_.size());
+    } else {
+      need_reset_bytree_ = true;
+      used_cnt_bytree_ = GetCnt(valid_feature_indices_.size(), fraction_bytree_);
+    }
+  }
 
   void GetByNodeSlow(const Tree* tree, int leaf, std::vector<int8_t>* out) {
     std::unordered_set<int> allowed_features;
@@ -315,6 +359,9 @@ class ColSampler {
     ret.assign(train_data_->num_features(), 0);
     if (fraction_bynode_ >= 1.0f) {
       for (int feat : allowed_features) {
+        if (!IsRawFeatureAllowed(feat)) {
+          continue;
+        }
         int inner_feat = train_data_->InnerFeatureIndex(feat);
         if (inner_feat >= 0) {
           ret[inner_feat] = 1;

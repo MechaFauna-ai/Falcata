@@ -276,9 +276,31 @@ CUDAEnsembleTrainer::CUDAEnsembleTrainer(const Dataset* train_data, const std::s
   }
   is_constant_hessian_ = (obj_kind_ == ObjKind::kRegressionL2) && !has_dataset_weights_ && !any_mult_gt1;
 
+  for (size_t k = 0; k < members_.size(); ++k) {
+    if (!members_[k]->spec.allowed_features.empty()) {
+      any_member_has_mask_ = true;
+      break;
+    }
+  }
   if (shared_feature_sampling_) {
-    shared_col_sampler_.reset(new ColSampler(&base_config_));
-    shared_col_sampler_->SetTrainingData(train_data_);
+    bool same_allowed_mask = true;
+    const auto& first_mask = members_[0]->spec.allowed_features;
+    for (size_t k = 1; k < members_.size(); ++k) {
+      if (members_[k]->spec.allowed_features != first_mask) {
+        same_allowed_mask = false;
+        break;
+      }
+    }
+    if (!same_allowed_mask) {
+      Log::Warning("CUDAEnsembleTrainer: disabling shared_feature_sampling because members use heterogeneous feature masks.");
+      shared_feature_sampling_ = false;
+    } else {
+      shared_col_sampler_.reset(new ColSampler(&base_config_));
+      shared_col_sampler_->SetTrainingData(train_data_);
+      if (!first_mask.empty()) {
+        shared_col_sampler_->SetAllowedFeatures(first_mask);
+      }
+    }
   }
 
   // Pinned buffers for bag metadata ([2*w] = active_cnt, [2*w+1] = first_active) and metric reductions.
@@ -456,6 +478,17 @@ void CUDAEnsembleTrainer::InitMembers(const uint8_t* fold_ids, const uint8_t* ba
     MemberState& m = *members_[k];
     m.col_sampler.reset(new ColSampler(&m.config));
     m.col_sampler->SetTrainingData(train_data_);
+    if (!m.spec.allowed_features.empty()) {
+      const size_t expected_feats = static_cast<size_t>(train_data_->num_total_features());
+      if (m.spec.allowed_features.size() != expected_feats) {
+        Log::Fatal("CUDAEnsembleTrainer: member %zu allowed_features length (%zu) != num_total_features (%zu).",
+                   k, m.spec.allowed_features.size(), expected_feats);
+      }
+      m.col_sampler->SetAllowedFeatures(m.spec.allowed_features);
+      if (m.col_sampler->valid_feature_indices().empty()) {
+        Log::Fatal("CUDAEnsembleTrainer: member %zu allowed_features excludes all valid dataset features.", k);
+      }
+    }
 
     m.d_row_mult.Resize(static_cast<size_t>(num_data_));
     switch (m.spec.row_policy) {
@@ -567,6 +600,9 @@ int CUDAEnsembleTrainer::EnsureSlots(const int wanted) {
     slot0->PresizeLevelBuffers();
     slot0->EnableMulticlassStream();
     slot0->DisableCountHistCache();
+    if (!members_[0]->spec.allowed_features.empty()) {
+      slot0->SetAllowedFeatures(members_[0]->spec.allowed_features);
+    }
 
     slots_.push_back(slot0);
     owned_slots_.push_back(std::move(created));
@@ -623,6 +659,9 @@ int CUDAEnsembleTrainer::EnsureSlots(const int wanted) {
       slot->PresizeLevelBuffers();
       slot->EnableMulticlassStream();
       slot->DisableCountHistCache();
+      if (!members_[owner]->spec.allowed_features.empty()) {
+        slot->SetAllowedFeatures(members_[owner]->spec.allowed_features);
+      }
 
       CUDAVector<score_t> grads;
       grads.Resize(static_cast<size_t>(num_data_));
@@ -878,6 +917,9 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
         }
         slot->RestoreDiscretizerErrorFeedback(m.saved_ef_residuals, exec_stream);
         slot->ResetConfig(&m.config);
+        if (any_member_has_mask_) {
+          slot->SetAllowedFeatures(m.spec.allowed_features);
+        }
         slot->SetDiscretizerRandomSeed(m.config.seed);
         slot_config_owner_[w] = k;
       }

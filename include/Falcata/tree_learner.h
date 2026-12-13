@@ -117,6 +117,12 @@ class TreeLearner {
   virtual void RenewTreeOutput(Tree* tree, const ObjectiveFunction* obj, std::function<double(const label_t*, int)> residual_getter,
                                data_size_t total_num_data, const data_size_t* bag_indices, data_size_t bag_cnt, const double* train_score) const = 0;
 
+  /*!
+   * \brief Restrict split search to a subset of raw features (length num_total_features, non-zero = allowed).
+   *        Passing an empty vector clears the restriction.
+   */
+  virtual void SetAllowedFeatures(const std::vector<uint8_t>& /*allowed_raw_mask*/) {}
+
   TreeLearner() = default;
   /*! \brief Disable copy */
   TreeLearner& operator=(const TreeLearner&) = delete;

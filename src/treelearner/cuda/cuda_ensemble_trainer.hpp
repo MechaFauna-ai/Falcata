@@ -38,6 +38,7 @@ struct EnsembleMemberSpec {
   bool row_stochastic = true;                      // stochastic Poisson draw when row_policy == kBalancedROS
   uint32_t member_seed = 0;                        // seed for member-level Philox row_mult generation
   int max_iterations = -1;                         // <= 0 uses global num_iterations
+  std::vector<uint8_t> allowed_features;           // optional length num_total_features (1 = allowed, 0 = excluded)
 };
 
 /*! \brief Early stopping policy for batched CV runs. */
@@ -197,6 +198,7 @@ class CUDAEnsembleTrainer {
   bool has_fold_masks_ = false;
   bool has_base_row_mult_ = false;
   bool has_dataset_weights_ = false;
+  bool any_member_has_mask_ = false;
 
   std::unique_ptr<ObjectiveFunction> template_objective_;
 

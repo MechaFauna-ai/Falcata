@@ -42,6 +42,7 @@ struct CpuEnsembleMemberSpec {
   bool row_stochastic = true;
   uint32_t member_seed = 42u;
   int max_iterations = -1;
+  std::vector<uint8_t> allowed_features;
 };
 
 struct CpuEnsembleStats {
@@ -392,6 +393,25 @@ inline CpuEnsembleTrainResult TrainEnsembleCPU(
     if (st.gbdt_ptr == nullptr || st.boosting->NumberOfClasses() != 1 ||
         st.boosting->NumModelPerIteration() != 1 || st.boosting->LeafValueDim() != 1) {
       Log::Fatal("FLC_EnsembleTrainCPU: member %d must be a single-output GBDT/RF/DART model", m);
+    }
+    if (!sp.allowed_features.empty()) {
+      const size_t expected_feats = static_cast<size_t>(train_data->num_total_features());
+      if (sp.allowed_features.size() != expected_feats) {
+        Log::Fatal("FLC_EnsembleTrainCPU: member %d allowed_features length (%zu) != num_total_features (%zu)",
+                   m, sp.allowed_features.size(), expected_feats);
+      }
+      bool any_valid_allowed = false;
+      for (const int feat : st.train_ds->ValidFeatureIndices()) {
+        if (feat >= 0 && static_cast<size_t>(feat) < sp.allowed_features.size() &&
+            sp.allowed_features[static_cast<size_t>(feat)] != 0) {
+          any_valid_allowed = true;
+          break;
+        }
+      }
+      if (!any_valid_allowed) {
+        Log::Fatal("FLC_EnsembleTrainCPU: member %d allowed_features excludes all valid dataset features", m);
+      }
+      st.gbdt_ptr->SetAllowedFeatures(sp.allowed_features);
     }
     if (st.has_valid) {
       st.boosting->AddValidDataset(st.valid_ds.get(), empty_metrics);

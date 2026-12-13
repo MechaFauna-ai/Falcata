@@ -4,7 +4,7 @@
 import ctypes
 import time
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
 
@@ -631,20 +631,38 @@ def default_diverse_specs(
                 ]
             )
         if preset == "automl":
-            specs.append(
-                ModelSpec(
-                    name="oblique_gbdt_deep",
-                    params={
-                        "boosting": "gbdt",
-                        "max_depth": 9,
-                        "num_leaves": 255,
-                        "learning_rate": 0.03,
-                        "feature_fraction": 0.55,
-                        "min_data_in_leaf": 25,
-                        "lambda_l2": 5.0,
-                    },
-                    oblique=True,
-                )
+            specs.extend(
+                [
+                    ModelSpec(
+                        name="oblique_gbdt_deep",
+                        params={
+                            "boosting": "gbdt",
+                            "max_depth": 9,
+                            "num_leaves": 255,
+                            "learning_rate": 0.03,
+                            "feature_fraction": 0.55,
+                            "min_data_in_leaf": 25,
+                            "lambda_l2": 5.0,
+                        },
+                        oblique=True,
+                    ),
+                    ModelSpec(
+                        name="oblique_dart",
+                        params={
+                            "boosting": "dart",
+                            "max_depth": 7,
+                            "num_leaves": 63,
+                            "learning_rate": 0.1,
+                            "drop_rate": 0.1,
+                            "feature_fraction": 0.65,
+                            "min_data_in_leaf": 20,
+                            "lambda_l2": 2.0,
+                        },
+                        num_boost_round=250,
+                        oblique=True,
+                        early_stopping_rounds=0,
+                    ),
+                ]
             )
 
     return specs
@@ -889,8 +907,8 @@ class DiverseEnsemble:
         early_stopping_rounds: int = 50,
         selector: str = "nn_logistic",
         include_oblique: bool = True,
-        oblique_projections: int = 64,
-        oblique_density: int = 3,
+        oblique_projections: int = 128,
+        oblique_density: Union[float, Sequence[float]] = (2.0, 3.0, 5.0),
         batch_mode: str = "by_family",
         device_type: str = "cuda",
         seed: int = 42,
@@ -911,7 +929,14 @@ class DiverseEnsemble:
         self.selector = selector
         self.include_oblique = bool(include_oblique)
         self.oblique_projections = int(oblique_projections)
-        self.oblique_density = int(oblique_density)
+        if isinstance(oblique_density, (int, float)) and not isinstance(oblique_density, bool):
+            self.oblique_density: Union[float, Tuple[float, ...]] = float(oblique_density)
+        elif isinstance(oblique_density, Sequence) and not isinstance(oblique_density, (str, bytes)):
+            if len(oblique_density) == 0:
+                raise ValueError("oblique_density sequence must be non-empty")
+            self.oblique_density = tuple(float(d) for d in oblique_density)
+        else:
+            raise ValueError("oblique_density must be a number or a non-empty sequence of numbers")
         self.batch_mode = batch_mode
         self.device_type = device_type
         self.seed = int(seed)
@@ -924,7 +949,10 @@ class DiverseEnsemble:
         self.selection_: Optional[SelectionResult] = None
         self.oblique_pool_: Optional[ObliquePool] = None
         self._oblique_num_cols: Optional[List[Any]] = None
+        self._n_raw_features: Optional[int] = None
         self._is_dataframe: bool = False
+        self.unified_booster_: Optional[Booster] = None
+        self.selected_uses_oblique_: bool = False
         self.raw_booster_: Optional[Booster] = None
         self.oblique_booster_: Optional[Booster] = None
         self.raw_prob_boosters_: List[Tuple[Booster, float]] = []
@@ -933,6 +961,18 @@ class DiverseEnsemble:
         self.family_stats_: List[Dict[str, Any]] = []
         self.total_trees_trained_: int = 0
         self.selected_trees_: int = 0
+
+    def _resolved_oblique_density(self, n_num_cols: int) -> Union[float, Tuple[float, ...]]:
+        cap = float(n_num_cols)
+        if isinstance(self.oblique_density, tuple):
+            clamped = tuple(max(1.0, min(d, cap)) for d in self.oblique_density)
+            # Collapse duplicates if n_num_cols is tiny (e.g. 2 numeric columns).
+            dedup: List[float] = []
+            for d in clamped:
+                if d not in dedup:
+                    dedup.append(d)
+            return dedup[0] if len(dedup) == 1 else tuple(dedup)
+        return max(1.0, min(float(self.oblique_density), cap))
 
     def _detect_categoricals(self, X: Any) -> Tuple[bool, Optional[List[Any]]]:
         if PANDAS_INSTALLED and isinstance(X, pd_DataFrame):
@@ -949,7 +989,7 @@ class DiverseEnsemble:
             X_num = np.ascontiguousarray(X[num_cols].to_numpy(dtype=np.float32, copy=False))
             pool = ObliquePool(
                 num_projections=self.oblique_projections,
-                density=min(self.oblique_density, len(num_cols)),
+                density=self._resolved_oblique_density(len(num_cols)),
                 seed=self.seed,
             )
             X_aug_num = pool.fit_transform(X_num)
@@ -962,15 +1002,23 @@ class DiverseEnsemble:
             import pandas as pd  # noqa: PLC0415
 
             return pd.concat([X, z_df], axis=1), pool, num_cols
-        X_arr = np.ascontiguousarray(X, dtype=np.float32)
-        if X_arr.ndim != 2 or X_arr.shape[1] < 2:
-            return X_arr, None, None
+        raw_arr = np.asarray(X)
+        if raw_arr.ndim != 2 or raw_arr.shape[1] < 2:
+            return np.ascontiguousarray(raw_arr), None, None
+        out_dtype = np.float64 if raw_arr.dtype in (np.float64, np.int64, np.uint64) else np.float32
+        X_arr = np.ascontiguousarray(raw_arr, dtype=out_dtype)
         pool = ObliquePool(
             num_projections=self.oblique_projections,
-            density=min(self.oblique_density, X_arr.shape[1]),
+            density=self._resolved_oblique_density(X_arr.shape[1]),
             seed=self.seed,
         )
-        return pool.fit_transform(X_arr), pool, None
+        return pool.fit_transform(X_arr, dtype=out_dtype), pool, None
+
+    def transform_features(self, X: Any) -> Any:
+        """Transform raw input ``X`` into the unified feature space expected by :meth:`to_booster`."""
+        if self.oblique_pool_ is None:
+            return X
+        return self._transform_oblique(X)
 
     def _transform_oblique(self, X: Any) -> Any:
         if self.oblique_pool_ is None:
@@ -988,8 +1036,10 @@ class DiverseEnsemble:
             import pandas as pd  # noqa: PLC0415
 
             return pd.concat([X, z_df], axis=1)
-        X_arr = np.ascontiguousarray(X, dtype=np.float32)
-        return self.oblique_pool_.transform(X_arr)
+        raw_arr = np.asarray(X)
+        out_dtype = np.float64 if raw_arr.dtype in (np.float64, np.int64, np.uint64) else np.float32
+        X_arr = np.ascontiguousarray(raw_arr, dtype=out_dtype)
+        return self.oblique_pool_.transform(X_arr, dtype=out_dtype)
 
     def _train_group(
         self,
@@ -998,6 +1048,7 @@ class DiverseEnsemble:
         X_raw_data: Any,
         fold_ids: np.ndarray,
         base_params: Dict[str, Any],
+        spec_feature_masks: Optional[Dict[int, np.ndarray]] = None,
     ) -> Tuple[List[List[Booster]], np.ndarray, List[Dict[str, Any]]]:
         """Train a group of ModelSpecs sharing one constructed Dataset."""
         n_rows = ds.num_data()
@@ -1016,6 +1067,12 @@ class DiverseEnsemble:
                 es = sp.early_stopping_rounds if sp.early_stopping_rounds is not None else self.early_stopping_rounds
                 if _resolve_boosting_kind(base_params, sp.params) in ("rf", "dart"):
                     es = 0
+                fam_masks: Optional[np.ndarray] = None
+                if spec_feature_masks is not None and spec_idx in spec_feature_masks:
+                    fam_masks = np.broadcast_to(
+                        spec_feature_masks[spec_idx][None, :],
+                        (self.nfold, spec_feature_masks[spec_idx].shape[0]),
+                    )
                 ens = Ensemble(
                     params=fam_params,
                     members=Bags(k=self.nfold, base_seed=self.seed + spec_idx * 100),
@@ -1023,6 +1080,7 @@ class DiverseEnsemble:
                 ).fit(
                     ds,
                     fold_ids=fold_ids,
+                    member_feature_masks=fam_masks,
                     early_stopping_rounds=es,
                     early_stopping_mode="per_fold",
                     return_oof=True,
@@ -1072,6 +1130,7 @@ class DiverseEnsemble:
                 continue
             member_dicts: List[Dict[str, Any]] = []
             member_fids: List[int] = []
+            member_masks_list: List[np.ndarray] = []
             max_rounds = 1
             for pos in sub_positions:
                 si = group_indices[pos]
@@ -1087,6 +1146,14 @@ class DiverseEnsemble:
                     ov.setdefault("drop_seed", self.seed + si * 100 + f)
                     member_dicts.append(ov)
                     member_fids.append(f)
+                    if spec_feature_masks is not None and si in spec_feature_masks:
+                        member_masks_list.append(spec_feature_masks[si])
+
+            wave_feature_masks = (
+                np.ascontiguousarray(np.vstack(member_masks_list), dtype=np.uint8)
+                if member_masks_list and len(member_masks_list) == len(member_dicts)
+                else None
+            )
 
             t0 = time.perf_counter()
             ens = Ensemble(
@@ -1098,6 +1165,7 @@ class DiverseEnsemble:
                 ds,
                 fold_ids=fold_ids,
                 member_fold_ids=member_fids,
+                member_feature_masks=wave_feature_masks,
                 early_stopping_rounds=wave_es,
                 early_stopping_mode="per_fold",
                 return_oof=False,
@@ -1222,25 +1290,18 @@ class DiverseEnsemble:
         oof_raw = np.empty((n_rows, m_total), dtype=np.float64)
         self.family_boosters_ = [[] for _ in range(m_total)]
         self.family_stats_ = [{} for _ in range(m_total)]
+        self.oblique_pool_ = None
+        self._oblique_num_cols = None
+        self._n_raw_features = int(X.shape[1]) if hasattr(X, "shape") and len(X.shape) == 2 else None
+        self._unified_feature_space_ = True
 
-        # 1. Build ONE shared GPU Dataset for all axis-aligned families and train them.
-        t_ds = time.perf_counter()
-        ds_raw = Dataset(X, label=y_arr, params=base_params, free_raw_data=True).construct()
-        ds_raw_s = time.perf_counter() - t_ds
-
-        t_train_raw = time.perf_counter()
-        if raw_indices:
-            bst_r, oof_r, st_r = self._train_group(raw_indices, ds_raw, X, fids, base_params)
-            for pos, si in enumerate(raw_indices):
-                self.family_boosters_[si] = bst_r[pos]
-                oof_raw[:, si] = oof_r[:, pos]
-                self.family_stats_[si] = st_r[pos]
-        train_raw_s = time.perf_counter() - t_train_raw
-
-        # 2. Optionally fit ObliquePool once, build ONE shared oblique Dataset, and train oblique families.
+        # Fit optional multi-scale ObliquePool once and build ONE unified Dataset shared by BOTH raw
+        # (masked to raw columns only) and oblique families via per-member feature masks.
         oblique_fit_s = 0.0
         ds_oblique_s = 0.0
-        train_oblique_s = 0.0
+        X_train_unified: Any = X
+        spec_feature_masks: Optional[Dict[int, np.ndarray]] = None
+
         if oblique_indices:
             t_ob = time.perf_counter()
             X_ob, pool, num_cols = self._fit_transform_oblique(X)
@@ -1248,18 +1309,9 @@ class DiverseEnsemble:
             self.oblique_pool_ = pool
             self._oblique_num_cols = num_cols
             if pool is not None:
-                t_dso = time.perf_counter()
-                ds_ob = Dataset(X_ob, label=y_arr, params=base_params, free_raw_data=True).construct()
-                ds_oblique_s = time.perf_counter() - t_dso
-                t_to = time.perf_counter()
-                bst_o, oof_o, st_o = self._train_group(oblique_indices, ds_ob, X_ob, fids, base_params)
-                train_oblique_s = time.perf_counter() - t_to
-                for pos, si in enumerate(oblique_indices):
-                    self.family_boosters_[si] = bst_o[pos]
-                    oof_raw[:, si] = oof_o[:, pos]
-                    self.family_stats_[si] = st_o[pos]
+                X_train_unified = X_ob
             else:
-                # Dataset had < 2 numeric columns; fall back to axis-aligned dataset.
+                # Dataset had < 2 numeric columns; fall back to axis-aligned features for all specs.
                 for si in oblique_indices:
                     self.specs_[si] = ModelSpec(
                         name=self.specs_[si].name,
@@ -1268,11 +1320,39 @@ class DiverseEnsemble:
                         oblique=False,
                         early_stopping_rounds=self.specs_[si].early_stopping_rounds,
                     )
-                bst_o, oof_o, st_o = self._train_group(oblique_indices, ds_raw, X, fids, base_params)
-                for pos, si in enumerate(oblique_indices):
-                    self.family_boosters_[si] = bst_o[pos]
-                    oof_raw[:, si] = oof_o[:, pos]
-                    self.family_stats_[si] = st_o[pos]
+                oblique_indices = []
+                raw_indices = list(range(m_total))
+
+        t_ds = time.perf_counter()
+        ds_unified = Dataset(X_train_unified, label=y_arr, params=base_params, free_raw_data=True).construct()
+        ds_raw_s = time.perf_counter() - t_ds
+
+        if self.oblique_pool_ is not None and raw_indices:
+            n_total_feats = ds_unified.num_feature()
+            n_raw_feats = n_total_feats - self.oblique_pool_.num_projections
+            raw_mask = np.zeros(n_total_feats, dtype=np.uint8)
+            raw_mask[:n_raw_feats] = 1
+            ob_mask = np.ones(n_total_feats, dtype=np.uint8)
+            spec_feature_masks = {i: (ob_mask if sp.oblique else raw_mask) for i, sp in enumerate(self.specs_)}
+
+        t_train_all = time.perf_counter()
+        all_indices = list(range(m_total))
+        if all_indices:
+            bst_all, oof_all, st_all = self._train_group(
+                all_indices,
+                ds_unified,
+                X_train_unified,
+                fids,
+                base_params,
+                spec_feature_masks=spec_feature_masks,
+            )
+            for pos, si in enumerate(all_indices):
+                self.family_boosters_[si] = bst_all[pos]
+                oof_raw[:, si] = oof_all[:, pos]
+                self.family_stats_[si] = st_all[pos]
+        train_total_s = time.perf_counter() - t_train_all
+        train_raw_s = sum(float(self.family_stats_[si].get("train_s", 0.0)) for si in raw_indices)
+        train_oblique_s = sum(float(self.family_stats_[si].get("train_s", 0.0)) for si in oblique_indices)
 
         self.oof_raw_ = oof_raw
         sig_scale = float(self.base_params.get("sigmoid", 1.0)) if self.task == "binary" else 1.0
@@ -1282,7 +1362,7 @@ class DiverseEnsemble:
             )
         self.total_trees_trained_ = sum(int(st.get("trees_trained", 0)) for st in self.family_stats_)
 
-        # 3. Fit selector & compile winning sparse subset into pruned native Booster(s).
+        # 3. Fit selector & compile winning sparse subset into ONE pruned native Booster.
         sel_method = self.selector
         if self.task == "regression" and sel_method in ("nn_logistic", "nn_logistic_simplex"):
             sel_method = "nn_ridge"
@@ -1294,7 +1374,7 @@ class DiverseEnsemble:
             "oblique_dataset_build_s": float(ds_oblique_s),
             "train_raw_s": float(train_raw_s),
             "train_oblique_s": float(train_oblique_s),
-            "train_total_s": float(train_raw_s + train_oblique_s),
+            "train_total_s": float(train_total_s),
             "selector_s": float(self.selection_.fit_time_s) if self.selection_ is not None else 0.0,
             "compile_s": float(self.timings_.get("compile_s", 0.0)),
             "total_s": float(time.perf_counter() - t_total),
@@ -1330,6 +1410,8 @@ class DiverseEnsemble:
         )
 
         t_comp = time.perf_counter()
+        self.unified_booster_ = None
+        self.selected_uses_oblique_ = False
         self.raw_booster_ = None
         self.oblique_booster_ = None
         self.raw_prob_boosters_ = []
@@ -1337,75 +1419,51 @@ class DiverseEnsemble:
         selected_trees = 0
 
         if res.prediction_space == "raw":
-            raw_bsts: List[Booster] = []
-            raw_ws: List[float] = []
-            ob_bsts: List[Booster] = []
-            ob_ws: List[float] = []
+            # Because raw and oblique families share ONE unified Dataset schema, all surviving
+            # families compile into ONE unified pruned native Booster.
+            all_bsts: List[Booster] = []
+            all_ws: List[float] = []
+            any_oblique = False
             for idx, sp in enumerate(self.specs_):
                 w = float(res.weights[idx])
                 if w == 0.0:
                     continue
+                if sp.oblique:
+                    any_oblique = True
                 fold_bsts = self.family_boosters_[idx]
                 per_fold_w = w / float(len(fold_bsts))
                 for b in fold_bsts:
-                    if sp.oblique:
-                        ob_bsts.append(b)
-                        ob_ws.append(per_fold_w)
-                    else:
-                        raw_bsts.append(b)
-                        raw_ws.append(per_fold_w)
-            if raw_bsts:
-                self.raw_booster_ = merge_boosters(
-                    raw_bsts,
-                    weights=raw_ws,
+                    all_bsts.append(b)
+                    all_ws.append(per_fold_w)
+            self.selected_uses_oblique_ = any_oblique and self.oblique_pool_ is not None
+            if all_bsts:
+                self.unified_booster_ = merge_boosters(
+                    all_bsts,
+                    weights=all_ws,
                     use_best_iteration=True,
                     strided_members=False,
                     intercept=folded_intercept,
                 )
-                selected_trees += self.raw_booster_.num_trees()
-            if ob_bsts:
-                # Fold intercept into oblique_booster_ only if no raw_booster_ exists.
-                ob_intercept = 0.0 if raw_bsts else folded_intercept
-                self.oblique_booster_ = merge_boosters(
-                    ob_bsts,
-                    weights=ob_ws,
-                    use_best_iteration=True,
-                    strided_members=False,
-                    intercept=ob_intercept,
-                )
-                selected_trees += self.oblique_booster_.num_trees()
-            if not raw_bsts and not ob_bsts:
+                selected_trees += self.unified_booster_.num_trees()
+            else:
                 # All weights are zero: compile an intercept-only 1-tree constant Booster so to_booster() succeeds.
-                raw_template = next(
-                    (
-                        self.family_boosters_[idx][0]
-                        for idx, sp in enumerate(self.specs_)
-                        if not sp.oblique and self.family_boosters_[idx]
-                    ),
-                    None,
-                )
-                if raw_template is not None:
-                    self.raw_booster_ = merge_boosters(
-                        [raw_template],
+                template = next((bsts[0] for bsts in self.family_boosters_ if bsts), None)
+                if template is not None:
+                    self.unified_booster_ = merge_boosters(
+                        [template],
                         weights=[0.0],
                         use_best_iteration=False,
                         strided_members=False,
                         intercept=folded_intercept,
                     )
-                    selected_trees += self.raw_booster_.num_trees()
-                else:
-                    ob_template = next((bsts[0] for bsts in self.family_boosters_ if bsts), None)
-                    if ob_template is not None:
-                        self.oblique_booster_ = merge_boosters(
-                            [ob_template],
-                            weights=[0.0],
-                            use_best_iteration=False,
-                            strided_members=False,
-                            intercept=folded_intercept,
-                        )
-                        selected_trees += self.oblique_booster_.num_trees()
+                    selected_trees += self.unified_booster_.num_trees()
+            if self.selected_uses_oblique_:
+                self.oblique_booster_ = self.unified_booster_
+            else:
+                self.raw_booster_ = self.unified_booster_
         else:
             # Probability/rank space: merge each surviving family's K folds into 1 family Booster.
+            any_oblique = False
             for idx, sp in enumerate(self.specs_):
                 w = float(res.weights[idx])
                 if w == 0.0:
@@ -1418,16 +1476,33 @@ class DiverseEnsemble:
                 )
                 selected_trees += fam_merged.num_trees()
                 if sp.oblique:
+                    any_oblique = True
                     self.oblique_prob_boosters_.append((fam_merged, w))
                 else:
                     self.raw_prob_boosters_.append((fam_merged, w))
+            self.selected_uses_oblique_ = any_oblique and self.oblique_pool_ is not None
 
         self.selected_trees_ = int(selected_trees)
         self.timings_["compile_s"] = float(time.perf_counter() - t_comp)
         return res
 
+    def _validate_raw_input_width(self, X: Any) -> None:
+        expected = getattr(self, "_n_raw_features", None)
+        if expected is None:
+            return
+        if hasattr(X, "shape") and len(X.shape) == 2:
+            got = int(X.shape[1])
+            if got != expected:
+                raise ValueError(
+                    f"The number of features in data ({got}) is not the same as it was in training data ({expected})."
+                )
+
     def to_booster(self) -> Booster:
-        """Return the single compiled pruned native ``Booster`` when all selected families share raw feature space."""
+        """Return the single compiled pruned native ``Booster`` (unified across raw and oblique families).
+
+        When oblique features were enabled during training (``self.oblique_pool_ is not None``), pass
+        ``ens.transform_features(X)`` to ``booster.predict(...)`` (or call ``ens.predict(X)`` directly).
+        """
         if self.selection_ is None:
             raise FalcataError("DiverseEnsemble has not been fitted yet.")
         if self.selection_.prediction_space != "raw":
@@ -1436,14 +1511,33 @@ class DiverseEnsemble:
                 "space and cannot be collapsed into a single additive Booster; use nn_ridge (regression) or "
                 "nn_logistic / caruana / best / mean / top_k (binary) for single-Booster export."
             )
-        if self.oblique_booster_ is not None:
-            raise FalcataError(
-                "Selected ensemble includes oblique models (which require ObliquePool transform at predict time); "
-                "use DiverseEnsemble.predict(X) or fit with include_oblique=False for a single raw-feature Booster."
-            )
-        if self.raw_booster_ is None:
+        unified = getattr(self, "unified_booster_", None)
+        if unified is None:
+            if self.oblique_booster_ is not None:
+                raise FalcataError(
+                    "Legacy DiverseEnsemble includes oblique models (which require ObliquePool transform); "
+                    "use DiverseEnsemble.predict(X) or refit to export a single unified Booster."
+                )
+            unified = self.raw_booster_
+        if unified is None:
             raise FalcataError("No models were selected.")
-        return self.raw_booster_
+        return unified
+
+    def _predict_legacy_raw(self, X: Any, *, raw_score: bool, sig_scale: float, **kwargs: Any) -> np.ndarray:
+        """Predict for older pickled DiverseEnsemble instances lacking unified_booster_."""
+        if self.raw_booster_ is not None and self.oblique_booster_ is None:
+            return np.asarray(self.raw_booster_.predict(X, raw_score=raw_score, **kwargs), dtype=np.float64)
+        margin: Optional[np.ndarray] = None
+        if self.raw_booster_ is not None:
+            margin = np.asarray(self.raw_booster_.predict(X, raw_score=True, **kwargs), dtype=np.float64)
+        if self.oblique_booster_ is not None:
+            X_ob = self._transform_oblique(X)
+            ob_margin = np.asarray(self.oblique_booster_.predict(X_ob, raw_score=True, **kwargs), dtype=np.float64)
+            margin = ob_margin if margin is None else (margin + ob_margin)
+        if margin is None:
+            assert self.selection_ is not None
+            margin = np.full(len(X), self.selection_.intercept / sig_scale, dtype=np.float64)
+        return _stable_sigmoid(sig_scale * margin) if (self.task == "binary" and not raw_score) else margin
 
     def predict(self, X: Any, *, raw_score: bool = False, **kwargs: Any) -> np.ndarray:
         """Predict using the compiled, pruned native Booster(s)."""
@@ -1452,29 +1546,46 @@ class DiverseEnsemble:
         res = self.selection_
         sig_scale = float(self.base_params.get("sigmoid", 1.0)) if self.task == "binary" else 1.0
         if res.prediction_space == "raw":
-            if self.raw_booster_ is not None and self.oblique_booster_ is None:
-                return np.asarray(self.raw_booster_.predict(X, raw_score=raw_score, **kwargs), dtype=np.float64)
-            margin: Optional[np.ndarray] = None
-            if self.raw_booster_ is not None:
-                margin = np.asarray(self.raw_booster_.predict(X, raw_score=True, **kwargs), dtype=np.float64)
-            if self.oblique_booster_ is not None:
-                X_ob = self._transform_oblique(X)
-                ob_margin = np.asarray(self.oblique_booster_.predict(X_ob, raw_score=True, **kwargs), dtype=np.float64)
-                margin = ob_margin if margin is None else (margin + ob_margin)
-            if margin is None:
-                margin = np.full(len(X), res.intercept / sig_scale, dtype=np.float64)
-            return _stable_sigmoid(sig_scale * margin) if (self.task == "binary" and not raw_score) else margin
+            unified = getattr(self, "unified_booster_", None)
+            if unified is None:
+                return self._predict_legacy_raw(X, raw_score=raw_score, sig_scale=sig_scale, **kwargs)
+            need_ob_input = getattr(self, "selected_uses_oblique_", False) or (
+                self.oblique_pool_ is not None and bool(kwargs.get("validate_features", False))
+            )
+            if need_ob_input:
+                X_in = self._transform_oblique(X)
+                pred_kwargs = kwargs
+            else:
+                # Only axis-aligned trees survived: validate original raw width before skipping ObliquePool transform!
+                X_in = X
+                pred_kwargs = dict(kwargs)
+                if self.oblique_pool_ is not None:
+                    self._validate_raw_input_width(X)
+                    pred_kwargs.setdefault("predict_disable_shape_check", True)
+            return np.asarray(unified.predict(X_in, raw_score=raw_score, **pred_kwargs), dtype=np.float64)
 
         # Probability or rank space
         cols: List[np.ndarray] = []
         ws: List[float] = []
+        unified_space = getattr(self, "_unified_feature_space_", False)
+        need_ob_for_raw = (
+            unified_space
+            and self.oblique_pool_ is not None
+            and (bool(self.oblique_prob_boosters_) or bool(kwargs.get("validate_features", False)))
+        )
+        X_ob: Any = self._transform_oblique(X) if (self.oblique_prob_boosters_ or need_ob_for_raw) else None
+        raw_pred_kwargs = dict(kwargs)
+        if unified_space and self.oblique_pool_ is not None and not need_ob_for_raw:
+            self._validate_raw_input_width(X)
+            raw_pred_kwargs.setdefault("predict_disable_shape_check", True)
         for bst, w in self.raw_prob_boosters_:
+            X_use = X_ob if need_ob_for_raw else X
+            kw_use = kwargs if need_ob_for_raw else raw_pred_kwargs
             cols.append(
-                np.asarray(bst.predict(X, raw_score=(res.prediction_space == "rank"), **kwargs), dtype=np.float64)
+                np.asarray(bst.predict(X_use, raw_score=(res.prediction_space == "rank"), **kw_use), dtype=np.float64)
             )
             ws.append(w)
         if self.oblique_prob_boosters_:
-            X_ob = self._transform_oblique(X)
             for bst, w in self.oblique_prob_boosters_:
                 cols.append(
                     np.asarray(

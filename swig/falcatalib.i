@@ -29,6 +29,8 @@
 %ignore FLC_EnsembleClassifyOverride;
 %ignore FLC_EnsembleClassifyOverrides;
 %ignore FLC_EnsembleTrainCPU;
+%ignore FLC_EnsembleTrainCUDAEx;
+%ignore FLC_EnsembleTrainCPUEx;
 %ignore FLC_EnsembleMergeBoostersWithIntercept;
 %ignore FLC_FitNonNegativeRidge;
 %ignore FLC_FitNonNegativeLogistic;

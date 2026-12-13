@@ -69,6 +69,8 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
 
   void ResetConfig(const Config* config) override;
 
+  void SetAllowedFeatures(const std::vector<uint8_t>& allowed_raw_mask) override;
+
   Tree* FitByExistingTree(const Tree* old_tree, const score_t* gradients, const score_t* hessians) const override;
 
   Tree* FitByExistingTree(const Tree* old_tree, const std::vector<int>& leaf_pred,

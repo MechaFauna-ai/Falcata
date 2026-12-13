@@ -66,6 +66,10 @@ class SerialTreeLearner: public TreeLearner {
 
   void ResetConfig(const Config* config) override;
 
+  void SetAllowedFeatures(const std::vector<uint8_t>& allowed_raw_mask) override {
+    col_sampler_.SetAllowedFeatures(allowed_raw_mask);
+  }
+
   inline void SetForcedSplit(const Json* forced_split_json) override {
     if (forced_split_json != nullptr && !forced_split_json->is_null()) {
       forced_split_json_ = forced_split_json;
