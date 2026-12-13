@@ -2,6 +2,8 @@
 """trees_per_gradient: K boosting iterations grown on the same gradients (gradient-batched boosting)."""
 
 import os
+import subprocess
+import sys
 from pathlib import Path
 
 import numpy as np
@@ -196,6 +198,68 @@ def test_a_refused_call_leaves_the_booster_as_it_was():
     booster.update()
     assert "objective=regression\n" in booster.model_to_string()
     assert booster.current_iteration() == 2
+
+
+def test_a_reset_refused_for_row_mult_keeps_the_objective():
+    X, y = _data()
+    booster = flc.Booster(params=_params("cpu"), train_set=flc.Dataset(X, label=y))
+    booster.set_row_mult((np.arange(len(y)) % 3 > 0).astype(np.uint8))
+    with pytest.raises(flc.basic.FalcataError, match="row_mult"):
+        booster.reset_parameter({"objective": "huber", "trees_per_gradient": 4})
+    booster.update()
+    assert "objective=regression\n" in booster.model_to_string()
+
+
+@pytest.mark.skipif("cuda" not in DEVICES, reason="requires CUDA-enabled Falcata build (set TASK=cuda)")
+def test_a_bag_that_can_take_every_row():
+    X, y = _data(rows=100)
+
+    def train(plan):
+        params = _params(
+            "cuda",
+            trees_per_gradient=4,
+            bagging_fraction=0.98,
+            bagging_freq=1,
+            bagging_seed=1,
+            min_data_in_leaf=1,
+            cuda_plan=plan,
+        )
+        return _trees(_train(params, rounds=8, X=X, y=y))
+
+    assert train("auto") == train("auto,forest_batched:0")
+
+
+@pytest.mark.skipif("cuda" not in DEVICES, reason="requires CUDA-enabled Falcata build (set TASK=cuda)")
+def test_a_failed_group_is_grown_again_on_the_same_gradients():
+    """FALCATA_TEST_FOREST_OOM_GROUP counts the groups of a process: run in its own."""
+    code = """
+import numpy as np, falcata as flc
+rng = np.random.default_rng(7)
+X = rng.standard_normal((3000, 8)).astype(np.float32)
+y = X[:, 0] + X[:, 1] * X[:, 2]
+params = dict(objective="regression", device_type="cuda", num_leaves=15, feature_fraction=0.6, verbosity=-1,
+              deterministic=True, trees_per_gradient=4)
+booster = flc.Booster(params=params, train_set=flc.Dataset(X, label=y))
+failures = 0
+while booster.current_iteration() < 9:
+    try:
+        booster.update()
+    except flc.basic.FalcataError:
+        failures += 1
+print(failures, booster.model_to_string().split("\\nparameters:")[0].replace("\\n", "|"))
+"""
+
+    def run(**env):
+        result = subprocess.run(
+            [sys.executable, "-c", code], env=dict(os.environ, **env), capture_output=True, text=True, check=True
+        )
+        return result.stdout.strip().split(" ", 1)
+
+    clean = run()
+    failed = run(FALCATA_TEST_FOREST_OOM_GROUP="0")
+    assert clean[0] == "0"
+    assert failed[0] == "1"
+    assert failed[1] == clean[1]
 
 
 @pytest.mark.parametrize("device", DEVICES)

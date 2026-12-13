@@ -402,7 +402,10 @@ void Booster::ResetConfig(const char* parameters) {
         rebuild_objective || (train_data_ != nullptr && ResetsAnyOf(param, kMetricParameters));
     if (train_data_ != nullptr) {
       // refuse before the new objective replaces the old one
-      GBDT::CheckTreesPerGradient(config_);
+      const GBDT* gbdt = dynamic_cast<const GBDT*>(boosting_.get());
+      if (gbdt != nullptr) {
+        gbdt->CheckTreesPerGradientForTraining(config_);
+      }
     }
     if (rebuild_metrics) {
       // recreating the objective requires training data to initialize

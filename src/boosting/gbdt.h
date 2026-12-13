@@ -56,6 +56,9 @@ class GBDT : public GBDTBase {
   /*! \brief trees_per_gradient > 1: refuse the settings that cannot reuse a batch's gradients or grow identical trees */
   static void CheckTreesPerGradient(const Config& config);
 
+  /*! \brief CheckTreesPerGradient, and what this training holds (row_mult): before a parameter reset commits anything */
+  void CheckTreesPerGradientForTraining(const Config& config) const;
+
   /*!
   * \brief Constructor
   */
@@ -780,6 +783,13 @@ class GBDT : public GBDTBase {
   * \param cur_tree_id Current tree for multiclass training
   */
   virtual void UpdateScore(const Tree* tree, const int cur_tree_id);
+
+  /*! \brief An iteration on the current gradients was added to the model */
+  void CountBatchIteration() {
+    if (gradient_batch_left_ > 0) {
+      --gradient_batch_left_;
+    }
+  }
 
   /*! \brief The scores or the gradient buffers changed: the next iteration computes new gradients */
   void InvalidateGradientBatch() {
