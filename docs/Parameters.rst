@@ -427,6 +427,18 @@ Learning Control Parameters
 
    -  *New in version 4.6.0*
 
+-  ``compute_oob`` :raw-html:`<a id="compute_oob" title="Permalink to this parameter" href="#compute_oob">&#x1F517;&#xFE0E;</a>`, default = ``false``, type = bool
+
+   -  used only in ``rf``
+
+   -  if ``true``, accumulate out-of-bag (OOB) predictions and per-iteration OOB row membership during Random Forest training for OOB evaluation and OOB permutation variable importance
+
+-  ``rf_winner_take_all`` :raw-html:`<a id="rf_winner_take_all" title="Permalink to this parameter" href="#rf_winner_take_all">&#x1F517;&#xFE0E;</a>`, default = ``false``, type = bool, aliases: ``winner_take_all``
+
+   -  used only in ``rf`` for multi-class classification
+
+   -  if ``true``, each Random Forest tree ensemble casts a hard ``argmax`` vote for one class and predictions return the normalized vote frequencies across trees (TF-DF ``winner_take_all=True``), instead of averaging raw class logits before softmax
+
 -  ``feature_fraction`` :raw-html:`<a id="feature_fraction" title="Permalink to this parameter" href="#feature_fraction">&#x1F517;&#xFE0E;</a>`, default = ``1.0``, type = double, aliases: ``sub_feature``, ``colsample_bytree``, constraints: ``0.0 < feature_fraction <= 1.0``
 
    -  Falcata will randomly select a subset of features on each iteration (tree) if ``feature_fraction`` is smaller than ``1.0``. For example, if you set it to ``0.8``, Falcata will select 80% of features before training each tree

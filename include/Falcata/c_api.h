@@ -1428,6 +1428,81 @@ FALCATA_C_EXPORT int FLC_BoosterGetEval(BoosterHandle handle,
                                           double* out_results);
 
 /*!
+ * \brief Query out-of-bag (OOB) prediction dimensions for a Random Forest trained with ``compute_oob=true``.
+ * \param handle Handle of booster
+ * \param[out] out_num_data Number of training rows (0 if OOB is unavailable)
+ * \param[out] out_num_class Number of outputs per row
+ * \param[out] out_num_iters Number of RF iterations recorded in OOB state
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_BoosterGetOOBInfo(BoosterHandle handle,
+                                           int64_t* out_num_data,
+                                           int* out_num_class,
+                                           int* out_num_iters);
+
+/*!
+ * \brief Copy accumulated out-of-bag (OOB) predictions and per-row OOB tree counts.
+ * \param handle Handle of booster
+ * \param raw_score Non-zero to return raw averaged margins instead of converted predictions
+ * \param[out] out_preds Pre-allocated buffer of length ``num_data * num_class`` (row-major; NaN where ``out_counts[r] == 0``)
+ * \param[out] out_counts Pre-allocated buffer of length ``num_data`` (nullable)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_BoosterGetOOBPredictions(BoosterHandle handle,
+                                                  int raw_score,
+                                                  double* out_preds,
+                                                  int32_t* out_counts);
+
+/*!
+ * \brief Copy packed per-iteration OOB row membership bitset (``num_iters * ((num_data + 7) / 8)`` bytes).
+ * \param handle Handle of booster
+ * \param[out] out_bits Pre-allocated byte buffer
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_BoosterGetOOBMask(BoosterHandle handle,
+                                           uint8_t* out_bits);
+
+/*!
+ * \brief Evaluate out-of-bag (OOB) score in C++ over all rows with ``oob_count > 0``.
+ * \param handle Handle of booster
+ * \param labels Optional target label array of length ``num_data`` (NULL to use training labels stored at fit time)
+ * \param num_labels Length of ``labels`` (ignored when ``labels == NULL``)
+ * \param metric Metric name: ``"auto"``, ``"rmse"``, ``"mae"``, ``"auc"``, ``"binary_logloss"``, ``"accuracy"``, or ``"multi_logloss"``
+ * \param[out] out_score Evaluated OOB metric value
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_BoosterEvalOOBScore(BoosterHandle handle,
+                                             const double* labels,
+                                             int64_t num_labels,
+                                             const char* metric,
+                                             double* out_score);
+
+/*!
+ * \brief Compute Breiman / TF-DF out-of-bag permutation feature importance in C++ (OpenMP).
+ * \param handle Handle of booster
+ * \param X Row-major FP64 training feature matrix of shape ``(num_rows, num_features)``
+ * \param num_rows Number of rows (must match OOB training row count)
+ * \param num_features Number of feature columns
+ * \param labels Optional target label array of length ``num_rows`` (NULL to use stored training labels)
+ * \param num_labels Length of ``labels`` (ignored when ``labels == NULL``)
+ * \param metric Metric name (same options as ``FLC_BoosterEvalOOBScore``)
+ * \param n_repeats Number of random permutation repeats per feature (>= 1)
+ * \param seed RNG seed for column permutations
+ * \param[out] out_importances Output array of length ``num_features`` (higher = more important)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_BoosterOOBFeatureImportance(BoosterHandle handle,
+                                                     const double* X,
+                                                     int64_t num_rows,
+                                                     int32_t num_features,
+                                                     const double* labels,
+                                                     int64_t num_labels,
+                                                     const char* metric,
+                                                     int n_repeats,
+                                                     uint64_t seed,
+                                                     double* out_importances);
+
+/*!
  * \brief Get number of predictions for training data and validation data
  *        (this can be used to support customized evaluation functions).
  * \param handle Handle of booster

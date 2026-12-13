@@ -2665,6 +2665,9 @@ void Booster::CUDAPredictCostInputs(int start_iteration, int num_iteration, int 
   out[1] = -1.0;
   out[2] = 0.0;
   if (what & 1) {
+    if (boosting_->IsRFWinnerTakeAll()) {
+      return;
+    }
     const Boosting::PredictRange range = boosting_->ResolvePredictRange(start_iteration, num_iteration, false);
     double splits = 0.0;
     for (const Tree* tree : boosting_->TreesInRange(range).trees) {
@@ -2701,6 +2704,9 @@ void Booster::PredictCUDA(int start_iteration, int num_iteration, const Config& 
   if (config.pred_early_stop) {
     Log::Fatal("pred_early_stop is not implemented by the CUDA predictor; predict with device='cpu' to use it");
   }
+  if (request.predict_type == C_API_PREDICT_NORMAL && boosting_->IsRFWinnerTakeAll()) {
+    Log::Fatal("rf_winner_take_all is not implemented by the CUDA predictor; predict with device='cpu' or device='auto'");
+  }
   if (!config.predict_disable_shape_check && request.num_col != boosting_->MaxFeatureIdx() + 1) {
     Log::Fatal("The number of features in data (%d) is not the same as it was in training data (%d).\n" \
                "You can set ``predict_disable_shape_check=true`` to discard this error, but please be aware what you are doing.",
@@ -2729,6 +2735,9 @@ CUDAPredictJob Booster::CUDAJob(int start_iteration, int num_iteration, const Co
   CheckPredictType(predict_type);
   if (config.pred_early_stop) {
     Log::Fatal("pred_early_stop is not implemented by the CUDA predictor; predict with device='cpu' to use it");
+  }
+  if (predict_type == C_API_PREDICT_NORMAL && boosting_->IsRFWinnerTakeAll()) {
+    Log::Fatal("rf_winner_take_all is not implemented by the CUDA predictor; predict with device='cpu' or device='auto'");
   }
   if (!config.predict_disable_shape_check && ncol != boosting_->MaxFeatureIdx() + 1) {
     Log::Fatal("The number of features in data (%d) is not the same as it was in training data (%d).\n" \

@@ -391,6 +391,15 @@ struct Config {
   // desc = *New in version 4.6.0*
   bool bagging_by_query = false;
 
+  // desc = used only in ``rf``
+  // desc = if ``true``, accumulate out-of-bag (OOB) predictions and per-iteration OOB row membership during Random Forest training for OOB evaluation and OOB permutation variable importance
+  bool compute_oob = false;
+
+  // alias = winner_take_all
+  // desc = used only in ``rf`` for multi-class classification
+  // desc = if ``true``, each Random Forest tree ensemble casts a hard ``argmax`` vote for one class and predictions return the normalized vote frequencies across trees (TF-DF ``winner_take_all=True``), instead of averaging raw class logits before softmax
+  bool rf_winner_take_all = false;
+
   // alias = sub_feature, colsample_bytree
   // check = >0.0
   // check = <=1.0

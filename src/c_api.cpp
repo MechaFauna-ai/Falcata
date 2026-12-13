@@ -1713,6 +1713,77 @@ int FLC_BoosterGetEval(BoosterHandle handle,
   API_END();
 }
 
+int FLC_BoosterGetOOBInfo(BoosterHandle handle,
+                          int64_t* out_num_data,
+                          int* out_num_class,
+                          int* out_num_iters) {
+  API_BEGIN();
+  CHECK_NOTNULL(out_num_data);
+  CHECK_NOTNULL(out_num_class);
+  CHECK_NOTNULL(out_num_iters);
+  Booster* ref_booster = reinterpret_cast<Booster*>(handle);
+  auto boosting = ref_booster->GetBoosting();
+  if (boosting->HasOOBPredictions()) {
+    *out_num_data = boosting->GetOOBNumData();
+    *out_num_class = boosting->NumberOfClasses();
+    *out_num_iters = boosting->GetOOBNumIterations();
+  } else {
+    *out_num_data = 0;
+    *out_num_class = boosting->NumberOfClasses();
+    *out_num_iters = 0;
+  }
+  API_END();
+}
+
+int FLC_BoosterGetOOBPredictions(BoosterHandle handle,
+                                 int raw_score,
+                                 double* out_preds,
+                                 int32_t* out_counts) {
+  API_BEGIN();
+  CHECK_NOTNULL(out_preds);
+  Booster* ref_booster = reinterpret_cast<Booster*>(handle);
+  ref_booster->GetBoosting()->GetOOBPredictions(raw_score != 0, out_preds, out_counts);
+  API_END();
+}
+
+int FLC_BoosterGetOOBMask(BoosterHandle handle,
+                          uint8_t* out_bits) {
+  API_BEGIN();
+  CHECK_NOTNULL(out_bits);
+  Booster* ref_booster = reinterpret_cast<Booster*>(handle);
+  ref_booster->GetBoosting()->GetOOBMask(out_bits);
+  API_END();
+}
+
+int FLC_BoosterEvalOOBScore(BoosterHandle handle,
+                            const double* labels,
+                            int64_t num_labels,
+                            const char* metric,
+                            double* out_score) {
+  API_BEGIN();
+  CHECK_NOTNULL(out_score);
+  Booster* ref_booster = reinterpret_cast<Booster*>(handle);
+  *out_score = ref_booster->GetBoosting()->EvalOOBScore(labels, num_labels, metric);
+  API_END();
+}
+
+int FLC_BoosterOOBFeatureImportance(BoosterHandle handle,
+                                    const double* X,
+                                    int64_t num_rows,
+                                    int32_t num_features,
+                                    const double* labels,
+                                    int64_t num_labels,
+                                    const char* metric,
+                                    int n_repeats,
+                                    uint64_t seed,
+                                    double* out_importances) {
+  API_BEGIN();
+  Booster* ref_booster = reinterpret_cast<Booster*>(handle);
+  ref_booster->GetBoosting()->OOBFeatureImportance(
+      X, num_rows, num_features, labels, num_labels, metric, n_repeats, seed, out_importances);
+  API_END();
+}
+
 int FLC_BoosterGetNumPredict(BoosterHandle handle,
                               int data_idx,
                               int64_t* out_len) {

@@ -303,6 +303,20 @@ default = `false`, type = bool
 - whether to do bagging sample by query
 - *New in version 4.6.0*
 
+#### compute_oob
+
+default = `false`, type = bool
+
+- used only in `rf`
+- if `true`, accumulate out-of-bag (OOB) predictions and per-iteration OOB row membership during Random Forest training for OOB evaluation and OOB permutation variable importance
+
+#### rf_winner_take_all
+
+default = `false`, type = bool, aliases: `winner_take_all`
+
+- used only in `rf` for multi-class classification
+- if `true`, each Random Forest tree ensemble casts a hard `argmax` vote for one class and predictions return the normalized vote frequencies across trees (TF-DF `winner_take_all=True`), instead of averaging raw class logits before softmax
+
 #### feature_fraction
 
 default = `1.0`, type = double, aliases: `sub_feature`, `colsample_bytree`, constraints: `0.0 < feature_fraction <= 1.0`

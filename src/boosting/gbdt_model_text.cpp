@@ -96,6 +96,9 @@ void GBDT::WriteModelJsonHeader(std::ostream* str_buf) const {
   }
 
   *str_buf << "\"average_output\":" << (average_output_ ? "true" : "false") << ",\n";
+  if (rf_winner_take_all_) {
+    *str_buf << "\"rf_winner_take_all\":true,\n";
+  }
 
   *str_buf << "\"feature_names\":[";
   for (size_t i = 0; i < feature_names_.size(); ++i) {
@@ -654,6 +657,9 @@ std::string GBDT::SaveModelToString(int start_iteration, int num_iteration, int 
   if (average_output_) {
     header.append("average_output\n");
   }
+  if (rf_winner_take_all_) {
+    header.append("rf_winner_take_all\n");
+  }
 
   header.append("feature_names=");
   append_joined_strings(feature_names_, &header);
@@ -969,6 +975,7 @@ bool GBDT::LoadModelFromString(const char* buffer, size_t len) {
   if (key_vals.count("average_output")) {
     average_output_ = true;
   }
+  rf_winner_take_all_ = (key_vals.count("rf_winner_take_all") > 0);
 
   // get feature names
   if (key_vals.count("feature_names")) {
@@ -1174,6 +1181,96 @@ std::unique_ptr<Boosting> GBDT::Clone(int start_iteration, int num_iteration) co
   cloned->label_idx_ = label_idx_;
   cloned->max_feature_idx_ = max_feature_idx_;
   cloned->average_output_ = average_output_;
+  cloned->rf_winner_take_all_ = rf_winner_take_all_;
+  if (oob_enabled_ && num_tree_per_iteration_ > 0 && start_iteration <= oob_start_iter_) {
+    const int K = num_tree_per_iteration_;
+    const int total_model_iters = static_cast<int>(models_.size()) / K;
+    const int keep_end_iter = (num_iteration <= 0)
+                                  ? total_model_iters
+                                  : std::min(total_model_iters, start_iteration + num_iteration);
+    const int oob_keep = std::min(oob_num_iters_, std::max(0, keep_end_iter - oob_start_iter_));
+    if (oob_keep == oob_num_iters_ && oob_num_iters_ > 0) {
+      cloned->oob_enabled_ = oob_enabled_;
+      cloned->oob_num_data_ = oob_num_data_;
+      cloned->oob_num_iters_ = oob_num_iters_;
+      cloned->oob_start_iter_ = oob_start_iter_ - start_iteration;
+      cloned->oob_sum_ = oob_sum_;
+      cloned->oob_count_ = oob_count_;
+      cloned->oob_bits_ = oob_bits_;
+      cloned->oob_labels_ = oob_labels_;
+    } else if (oob_keep > 0 && train_data_ != nullptr && oob_num_data_ == train_data_->num_data() &&
+               static_cast<size_t>(oob_start_iter_ + oob_keep) * static_cast<size_t>(K) <= models_.size()) {
+      // Early stopping truncated the forest to [start_iteration, keep_end_iter): reconstruct OOB
+      // accumulators for the retained OOB iterations from the recorded per-iteration bitmask.
+      const size_t row_bytes = (static_cast<size_t>(oob_num_data_) + 7u) / 8u;
+      cloned->oob_enabled_ = true;
+      cloned->oob_num_data_ = oob_num_data_;
+      cloned->oob_num_iters_ = oob_keep;
+      cloned->oob_start_iter_ = oob_start_iter_ - start_iteration;
+      cloned->oob_labels_ = oob_labels_;
+      cloned->oob_bits_.assign(oob_bits_.begin(),
+                               oob_bits_.begin() + static_cast<std::ptrdiff_t>(static_cast<size_t>(oob_keep) * row_bytes));
+      cloned->oob_sum_.assign(static_cast<size_t>(oob_num_data_) * static_cast<size_t>(K), 0.0);
+      cloned->oob_count_.assign(static_cast<size_t>(oob_num_data_), 0);
+      std::vector<double> iter_buf(static_cast<size_t>(oob_num_data_) * static_cast<size_t>(K), 0.0);
+      std::vector<data_size_t> oob_rows;
+      oob_rows.reserve(static_cast<size_t>(oob_num_data_));
+      const bool wta = IsRFWinnerTakeAll();
+      for (int t = 0; t < oob_keep; ++t) {
+        const uint8_t* iter_bits = cloned->oob_bits_.data() + static_cast<size_t>(t) * row_bytes;
+        oob_rows.clear();
+        for (data_size_t r = 0; r < oob_num_data_; ++r) {
+          if ((iter_bits[static_cast<size_t>(r) >> 3u] >> (static_cast<unsigned>(r) & 7u)) & 1u) {
+            oob_rows.push_back(r);
+          }
+        }
+        if (oob_rows.empty()) {
+          continue;
+        }
+        const data_size_t oob_cnt = static_cast<data_size_t>(oob_rows.size());
+        const int base = (oob_start_iter_ + t) * K;
+        for (int c = 0; c < K; ++c) {
+          double* col = iter_buf.data() + static_cast<size_t>(c) * static_cast<size_t>(oob_num_data_);
+          for (data_size_t i = 0; i < oob_cnt; ++i) {
+            col[oob_rows[static_cast<size_t>(i)]] = 0.0;
+          }
+          const Tree* tree = models_[static_cast<size_t>(base + c)].get();
+          if (tree->num_leaves() <= 1 && !tree->HasLinearMetadata()) {
+            const double val = tree->LeafOutput(0);
+            for (data_size_t i = 0; i < oob_cnt; ++i) {
+              col[oob_rows[static_cast<size_t>(i)]] = val;
+            }
+          } else {
+            tree->Tree::AddPredictionToScore(train_data_, oob_rows.data(), oob_cnt, col);
+          }
+        }
+        for (data_size_t i = 0; i < oob_cnt; ++i) {
+          const data_size_t r = oob_rows[static_cast<size_t>(i)];
+          ++cloned->oob_count_[static_cast<size_t>(r)];
+          if (wta) {
+            int best_c = 0;
+            double best_v = iter_buf[static_cast<size_t>(r)];
+            for (int c = 1; c < K; ++c) {
+              const double v = iter_buf[static_cast<size_t>(c) * static_cast<size_t>(oob_num_data_) +
+                                        static_cast<size_t>(r)];
+              if (v > best_v) {
+                best_v = v;
+                best_c = c;
+              }
+            }
+            cloned->oob_sum_[static_cast<size_t>(best_c) * static_cast<size_t>(oob_num_data_) +
+                             static_cast<size_t>(r)] += 1.0;
+          } else {
+            for (int c = 0; c < K; ++c) {
+              const size_t idx = static_cast<size_t>(c) * static_cast<size_t>(oob_num_data_) +
+                                 static_cast<size_t>(r);
+              cloned->oob_sum_[idx] += iter_buf[idx];
+            }
+          }
+        }
+      }
+    }
+  }
   cloned->feature_names_ = feature_names_;
   cloned->monotone_constraints_ = monotone_constraints_;
   cloned->feature_infos_ = feature_infos_;

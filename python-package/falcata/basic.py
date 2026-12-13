@@ -8034,6 +8034,187 @@ class Booster:
         else:
             return result
 
+    def oob_predictions(self, raw_score: bool = False) -> Tuple[np.ndarray, np.ndarray]:
+        """Return accumulated out-of-bag (OOB) predictions and per-row OOB tree counts.
+
+        Requires a Random Forest model trained with ``boosting='rf'`` and ``compute_oob=True``.
+
+        Parameters
+        ----------
+        raw_score : bool, optional (default=False)
+            If True, return raw averaged tree outputs instead of converted predictions
+            (for ``rf_winner_take_all=True``, vote frequencies are always returned).
+
+        Returns
+        -------
+        preds : numpy.ndarray
+            OOB predictions of shape ``(num_data,)`` (regression/binary) or ``(num_data, num_class)``
+            (multiclass). Rows that were never out-of-bag contain ``NaN``.
+        oob_counts : numpy.ndarray
+            1-D ``int32`` array of length ``num_data`` giving the number of RF iterations
+            in which each row was out-of-bag.
+        """
+        num_data = ctypes.c_int64(0)
+        num_class = ctypes.c_int(0)
+        num_iters = ctypes.c_int(0)
+        _safe_call(
+            _LIB.FLC_BoosterGetOOBInfo(
+                self._handle,
+                ctypes.byref(num_data),
+                ctypes.byref(num_class),
+                ctypes.byref(num_iters),
+            )
+        )
+        n = int(num_data.value)
+        c = int(num_class.value)
+        if n <= 0 or int(num_iters.value) <= 0:
+            raise FalcataError("OOB predictions are not available. Train with boosting='rf' and compute_oob=True.")
+        preds: np.ndarray = np.empty(n * c, dtype=np.float64)
+        counts = np.empty(n, dtype=np.int32)
+        _safe_call(
+            _LIB.FLC_BoosterGetOOBPredictions(
+                self._handle,
+                ctypes.c_int(1 if raw_score else 0),
+                preds.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                counts.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+            )
+        )
+        if c > 1:
+            preds = preds.reshape(n, c)
+        return preds, counts
+
+    def oob_mask(self) -> np.ndarray:
+        """Return boolean OOB membership matrix of shape ``(num_iterations, num_data)``.
+
+        Entry ``[t, r]`` is ``True`` iff training row ``r`` was out-of-bag during RF iteration ``t``.
+        """
+        num_data = ctypes.c_int64(0)
+        num_class = ctypes.c_int(0)
+        num_iters = ctypes.c_int(0)
+        _safe_call(
+            _LIB.FLC_BoosterGetOOBInfo(
+                self._handle,
+                ctypes.byref(num_data),
+                ctypes.byref(num_class),
+                ctypes.byref(num_iters),
+            )
+        )
+        n = int(num_data.value)
+        t = int(num_iters.value)
+        if n <= 0 or t <= 0:
+            raise FalcataError("OOB mask is not available. Train with boosting='rf' and compute_oob=True.")
+        row_bytes = (n + 7) // 8
+        bits = np.empty(t * row_bytes, dtype=np.uint8)
+        _safe_call(
+            _LIB.FLC_BoosterGetOOBMask(
+                self._handle,
+                bits.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+            )
+        )
+        unpacked = np.unpackbits(bits.reshape(t, row_bytes), axis=1, bitorder="little")
+        return unpacked[:, :n].astype(np.bool_)
+
+    def oob_score(
+        self,
+        y: Optional[np.ndarray] = None,
+        metric: str = "auto",
+    ) -> float:
+        """Compute out-of-bag evaluation score in C++ over all rows with ``oob_count > 0``.
+
+        Parameters
+        ----------
+        y : numpy.ndarray or None, optional (default=None)
+            Target labels for the training data. When None, uses the training labels stored
+            in the native C++ booster at fit time.
+        metric : str, optional (default="auto")
+            Metric to evaluate: ``"auto"`` (``"rmse"`` for regression, ``"auc"`` for binary,
+            ``"accuracy"`` for multiclass), ``"rmse"``, ``"mae"``, ``"auc"``,
+            ``"binary_logloss"``, ``"accuracy"``, or ``"multi_logloss"``.
+        """
+        y_ptr: Any = None
+        num_labels = 0
+        y_arr: Optional[np.ndarray] = None
+        if y is not None:
+            y_arr = np.ascontiguousarray(np.asarray(y, dtype=np.float64).ravel())
+            num_labels = int(y_arr.shape[0])
+            y_ptr = y_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
+        out_score = ctypes.c_double(0.0)
+        _safe_call(
+            _LIB.FLC_BoosterEvalOOBScore(
+                self._handle,
+                y_ptr,
+                ctypes.c_int64(num_labels),
+                _c_str(str(metric)),
+                ctypes.byref(out_score),
+            )
+        )
+        return float(out_score.value)
+
+    def oob_feature_importance(
+        self,
+        X: np.ndarray,
+        y: Optional[np.ndarray] = None,
+        *,
+        metric: str = "auto",
+        n_repeats: int = 1,
+        seed: int = 42,
+    ) -> np.ndarray:
+        """Compute Breiman / TF-DF out-of-bag permutation variable importance in C++ (OpenMP).
+
+        For each feature ``j``, permutes column ``j`` of ``X``, re-evaluates every row using
+        only the trees for which that row was out-of-bag, and measures the resulting drop in
+        OOB score (or increase in OOB loss). Higher values indicate more important features.
+
+        Parameters
+        ----------
+        X : numpy.ndarray
+            2-D training feature matrix matching the training Dataset row order.
+        y : numpy.ndarray or None, optional (default=None)
+            Training labels (defaults to the training labels stored in C++ at fit time).
+        metric : str, optional (default="auto")
+            OOB metric name (see :meth:`oob_score`).
+        n_repeats : int, optional (default=1)
+            Number of random permutation repeats per feature to average.
+        seed : int, optional (default=42)
+            Random seed for feature column permutations.
+
+        Returns
+        -------
+        importances : numpy.ndarray
+            1-D ``float64`` array of length ``X.shape[1]`` (higher = more important).
+        """
+        if int(n_repeats) < 1:
+            raise ValueError(f"n_repeats must be >= 1, got {n_repeats}")
+        X_arr = np.ascontiguousarray(X, dtype=np.float64)
+        if X_arr.ndim != 2:
+            raise ValueError(f"X must be 2-D, got shape {X_arr.shape}")
+        n_rows, n_features = int(X_arr.shape[0]), int(X_arr.shape[1])
+
+        y_ptr: Any = None
+        num_labels = 0
+        y_arr: Optional[np.ndarray] = None
+        if y is not None:
+            y_arr = np.ascontiguousarray(np.asarray(y, dtype=np.float64).ravel())
+            num_labels = int(y_arr.shape[0])
+            y_ptr = y_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
+
+        importances = np.zeros(n_features, dtype=np.float64)
+        _safe_call(
+            _LIB.FLC_BoosterOOBFeatureImportance(
+                self._handle,
+                X_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                ctypes.c_int64(n_rows),
+                ctypes.c_int32(n_features),
+                y_ptr,
+                ctypes.c_int64(num_labels),
+                _c_str(str(metric)),
+                ctypes.c_int(int(n_repeats)),
+                ctypes.c_uint64(int(seed)),
+                importances.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+            )
+        )
+        return importances
+
     def _get_split_thresholds(self, feature_idx: int, num_iteration: int) -> np.ndarray:
         """Collect all numeric split thresholds for ``feature_idx`` via the C++ scan API."""
         out_len = ctypes.c_int64(0)
