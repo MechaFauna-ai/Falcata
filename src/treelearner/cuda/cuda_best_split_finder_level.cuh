@@ -163,7 +163,7 @@ __global__ void FindBestSplitsDiscretizedForLevelKernel(
           parent_gain, sum_gradients, sum_hessians, num_data, parent_output,
           sum_gradients_hessians, out, CatMonotoneBounds{-DBL_MAX, DBL_MAX}, cat_prefix_fast);
       }
-    } else if (USE_REG && missing_value_policy > 0 && (task->skip_default_bin || task->na_as_missing)) {
+    } else if (USE_REG && missing_value_policy > 0 && (task->skip_default_bin || task->na_as_missing || task->has_missing)) {
       if (task->reverse) {
         if (threadIdx.x == 0) out->is_valid = false;
       } else {

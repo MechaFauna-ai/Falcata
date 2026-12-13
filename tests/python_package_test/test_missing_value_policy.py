@@ -407,3 +407,33 @@ def test_cuda_global_memory_fallback_over_256_bins(policy):
         {**common, "device": "cuda", "gpu_use_dp": True}, flc.Dataset(X_full, label=y_full), num_boost_round=4
     )
     np.testing.assert_allclose(b_gpu.predict(X_full), b_cpu.predict(X_full), rtol=1e-6, atol=1e-6)
+
+
+@cuda_only
+@pytest.mark.parametrize("policy", ["local_imputation", "random_local_imputation"])
+@pytest.mark.parametrize("quant_mode", ["none", "fixedpoint"])
+@pytest.mark.parametrize("max_depth", [-1, 4])
+def test_two_bin_zero_and_nan_blocks_pure_missingness_split_cuda(policy, quant_mode, max_depth):
+    """Two-bin numerical feature (only observed 0.0 and NaN) must not split on missingness under imputation."""
+    rng = np.random.default_rng(313)
+    n = 1200
+    is_na = rng.random(n) < 0.4
+    x0 = np.where(is_na, np.nan, 0.0).astype(np.float32)
+    x1 = rng.standard_normal(n).astype(np.float32)
+    X = np.column_stack([x0, x1])
+    y = (is_na.astype(np.float32) * 5.0 + 0.1 * x1).astype(np.float32)
+
+    params = {
+        "device": "cuda",
+        "objective": "regression",
+        "num_leaves": 15,
+        "max_depth": max_depth,
+        "min_data_in_leaf": 15,
+        "learning_rate": 0.1,
+        "missing_value_policy": policy,
+        "missing_imputation_seed": 29,
+        "quant_mode": quant_mode,
+        "verbosity": -1,
+    }
+    bst = flc.train(params, flc.Dataset(X, label=y), num_boost_round=5)
+    assert int(bst.feature_importance(importance_type="split")[0]) == 0

@@ -377,6 +377,7 @@ void CUDABestSplitFinder::InitCUDAFeatureMetaInfo() {
         new_task->reverse = true;
         new_task->skip_default_bin = true;
         new_task->na_as_missing = false;
+        new_task->has_missing = true;
         new_task->inner_feature_index = inner_feature_index;
         new_task->assume_out_default_left = true;
         new_task->is_categorical = false;
@@ -394,6 +395,7 @@ void CUDABestSplitFinder::InitCUDAFeatureMetaInfo() {
         new_task->reverse = false;
         new_task->skip_default_bin = true;
         new_task->na_as_missing = false;
+        new_task->has_missing = true;
         new_task->inner_feature_index = inner_feature_index;
         new_task->assume_out_default_left = false;
         new_task->is_categorical = false;
@@ -412,6 +414,7 @@ void CUDABestSplitFinder::InitCUDAFeatureMetaInfo() {
         new_task->reverse = true;
         new_task->skip_default_bin = false;
         new_task->na_as_missing = true;
+        new_task->has_missing = true;
         new_task->inner_feature_index = inner_feature_index;
         new_task->assume_out_default_left = true;
         new_task->is_categorical = false;
@@ -429,6 +432,7 @@ void CUDABestSplitFinder::InitCUDAFeatureMetaInfo() {
         new_task->reverse = false;
         new_task->skip_default_bin = false;
         new_task->na_as_missing = true;
+        new_task->has_missing = true;
         new_task->inner_feature_index = inner_feature_index;
         new_task->assume_out_default_left = false;
         new_task->is_categorical = false;
@@ -456,6 +460,7 @@ void CUDABestSplitFinder::InitCUDAFeatureMetaInfo() {
       }
       new_task.skip_default_bin = false;
       new_task.na_as_missing = false;
+      new_task.has_missing = (missing_type != MissingType::None && !is_categorical_[inner_feature_index]);
       new_task.inner_feature_index = inner_feature_index;
       if (missing_type != MissingType::NaN && !is_categorical_[inner_feature_index]) {
         new_task.assume_out_default_left = true;

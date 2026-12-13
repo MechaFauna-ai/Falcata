@@ -785,8 +785,8 @@ struct Config {
   // options = default_direction, local_imputation, random_local_imputation
   // desc = policy for routing missing values at numerical splits (inspired by TF-DF ``missing_value_policy``)
   // desc = ``default_direction`` learns the gradient-optimal direction (left or right) for missing values at each split
-  // desc = ``local_imputation`` imputes missing values using the node's local observed mean bin (deterministic, robust to missingness shift)
-  // desc = ``random_local_imputation`` imputes missing values by sampling from the node's local observed bin distribution (adds diversity across trees/ensembles)
+  // desc = ``local_imputation`` imputes missing values using the node's Hessian-weighted observed mean bin (deterministic, robust to missingness shift; equals row frequency for unweighted L2)
+  // desc = ``random_local_imputation`` imputes missing values by sampling from the node's Hessian-weighted observed bin distribution (adds diversity across trees/ensembles)
   std::string missing_value_policy = "default_direction";
 
   // desc = random seed used for ``missing_value_policy = random_local_imputation``

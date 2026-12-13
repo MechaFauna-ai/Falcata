@@ -2996,7 +2996,7 @@ __global__ void FindBestSplitsForLeafKernel(
         out,
         CatMonotoneBounds{leaf_constraint_min, leaf_constraint_max},
         cat_prefix_fast);
-    } else if (USE_SPECIAL && missing_value_policy > 0 && (task->skip_default_bin || task->na_as_missing)) {
+    } else if (USE_SPECIAL && missing_value_policy > 0 && (task->skip_default_bin || task->na_as_missing || task->has_missing)) {
       if (task->reverse) {
         if (threadIdx.x == 0) out->is_valid = false;
       } else {
@@ -3278,7 +3278,7 @@ __global__ void FindBestSplitsDiscretizedForLeafKernel(
           parent_gain, sum_gradients, sum_hessians, num_data, parent_output,
           sum_gradients_hessians, out, CatMonotoneBounds{-DBL_MAX, DBL_MAX}, cat_prefix_fast);
       }
-    } else if (USE_SPECIAL && missing_value_policy > 0 && (task->skip_default_bin || task->na_as_missing)) {
+    } else if (USE_SPECIAL && missing_value_policy > 0 && (task->skip_default_bin || task->na_as_missing || task->has_missing)) {
       if (task->reverse) {
         if (threadIdx.x == 0) out->is_valid = false;
       } else {
@@ -4591,7 +4591,7 @@ __global__ void FindBestSplitsForLeafKernel_GlobalMemory(
         // output parameters
         out,
         CatMonotoneBounds{leaf_constraint_min, leaf_constraint_max});
-    } else if (USE_SPECIAL && missing_value_policy > 0 && (task->skip_default_bin || task->na_as_missing)) {
+    } else if (USE_SPECIAL && missing_value_policy > 0 && (task->skip_default_bin || task->na_as_missing || task->has_missing)) {
       if (task->reverse) {
         if (threadIdx.x == 0) out->is_valid = false;
       } else {

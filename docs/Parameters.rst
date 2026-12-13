@@ -927,9 +927,9 @@ Dataset Parameters
 
    -  ``default_direction`` learns the gradient-optimal direction (left or right) for missing values at each split
 
-   -  ``local_imputation`` imputes missing values using the node's local observed mean bin (deterministic, robust to missingness shift)
+   -  ``local_imputation`` imputes missing values using the node's Hessian-weighted observed mean bin (deterministic, robust to missingness shift; equals row frequency for unweighted L2)
 
-   -  ``random_local_imputation`` imputes missing values by sampling from the node's local observed bin distribution (adds diversity across trees/ensembles)
+   -  ``random_local_imputation`` imputes missing values by sampling from the node's Hessian-weighted observed bin distribution (adds diversity across trees/ensembles)
 
 -  ``missing_imputation_seed`` :raw-html:`<a id="missing_imputation_seed" title="Permalink to this parameter" href="#missing_imputation_seed">&#x1F517;&#xFE0E;</a>`, default = ``29``, type = int
 

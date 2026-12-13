@@ -58,6 +58,9 @@ struct SplitFindTask {
   bool assume_out_default_left;
   bool is_categorical;
   bool is_one_hot;
+  // True when feature_missing_type_ != MissingType::None (preserved even for <= 2-bin numerical
+  // features where skip_default_bin and na_as_missing are cleared).
+  bool has_missing;
   uint32_t hist_offset;
   uint8_t mfb_offset;
   uint32_t num_bin;
@@ -535,7 +538,7 @@ class CUDABestSplitFinder {
     if (!FalcataPlan::Get().device_graph_indirect) {
       return false;
     }
-    if (hessian_ridge_quanta_ > 0.0 || extra_trees_ || cat_random_search_ > 0) {
+    if (hessian_ridge_quanta_ > 0.0 || extra_trees_ || cat_random_search_ > 0 || missing_value_policy_ == 2) {
       return true;
     }
     const bool compact_tasks = num_used_tasks_ > 0 && num_used_tasks_ < num_tasks_;
@@ -664,8 +667,11 @@ class CUDABestSplitFinder {
         (warp_find_eligible_ ? 1u : 0u) | (warp_find_has_block_tasks_ ? 2u : 0u) | (use_warp ? 4u : 0u) |
         (FalcataFP32GainEnabled() ? 8u : 0u) | (extra_trees_ ? 16u : 0u))));
       key->push_back(reinterpret_cast<const void*>(static_cast<uintptr_t>(
-        (extra_trees_ || cat_random_search_ > 0) ? static_cast<uint32_t>(extra_seed_) : 0u)));
+        (extra_trees_ || cat_random_search_ > 0 || missing_value_policy_ == 2) ? static_cast<uint32_t>(extra_seed_) : 0u)));
       key->push_back(reinterpret_cast<const void*>(static_cast<intptr_t>(cat_random_search_)));
+      key->push_back(reinterpret_cast<const void*>(static_cast<uintptr_t>(
+        (static_cast<uint64_t>(static_cast<uint32_t>(missing_value_policy_)) << 32) |
+        static_cast<uint64_t>(static_cast<uint32_t>(missing_imputation_seed_)))));
       key->push_back(reinterpret_cast<const void*>(static_cast<uintptr_t>(
         BucketBlockTasks(MixedBlockOnlyTasks(), warp_find_num_block_tasks_))));
       key->push_back(static_cast<const void*>(cuda_block_only_task_indices_.RawDataReadOnly()));
