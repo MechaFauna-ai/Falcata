@@ -644,10 +644,12 @@ def test_diverse_ensemble_base_params_rf_and_custom_sigmoid():
         (63, 6, 1.0, ",nonquant_deterministic:off", False),  # float-atomic sparse batched
     ],
 )
-def test_cuda_sparse_batched_nonquant_exact_parity(num_leaves, max_depth, bynode, extra_plan, exact):
+def test_cuda_sparse_batched_nonquant_exact_parity(
+    num_leaves, max_depth, bynode, extra_plan, exact, capfd, monkeypatch
+):
     """Non-quantized sparse batched level kernel matches sparse_batched_level:off across device_tree, bynode, and Ensemble."""
     rng = np.random.default_rng(2027)
-    n = 2000
+    n = 8000  # large enough to launch multiple y-blocks per partition/leaf
     # Create a mixed sparse + categorical dataset (>85% zeros on several columns triggers sparse EFB bundles).
     X = rng.standard_normal((n, 14)).astype(np.float32)
     for col in (2, 3, 4, 5, 6, 7):
@@ -672,10 +674,20 @@ def test_cuda_sparse_batched_nonquant_exact_parity(num_leaves, max_depth, bynode
     }
     p_on = {**base, "cuda_plan": f"auto{extra_plan}"}
     p_off = {**base, "cuda_plan": f"auto{extra_plan},sparse_batched_level:off"}
+    monkeypatch.setenv("FALCATA_DEBUG", "diag")
+    capfd.readouterr()
     ds_on = flc.Dataset(X, label=y, categorical_feature=cat_cols, params=p_on).construct()
+    bst_on = flc.train(p_on, ds_on, num_boost_round=15)
+    diag_on = capfd.readouterr().err
+    # Confirm the dataset actually built a sparse CUDA layout and took the batched sparse route.
+    assert "sparse=1 sparse_batched=1" in diag_on or "device_levels:" in diag_on
+    assert "host fallback (sparse_layout)" not in diag_on
+
     ds_off = flc.Dataset(X, label=y, categorical_feature=cat_cols, params=p_off).construct()
-    bst_on = flc.train(p_on, ds_on, num_boost_round=20)
-    bst_off = flc.train(p_off, ds_off, num_boost_round=20)
+    bst_off = flc.train(p_off, ds_off, num_boost_round=15)
+    diag_off = capfd.readouterr().err
+    assert "fallback (sparse_layout)" in diag_off
+
     pred_on = bst_on.predict(X[:256])
     pred_off = bst_off.predict(X[:256])
     if exact:

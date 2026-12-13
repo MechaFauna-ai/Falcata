@@ -1819,18 +1819,22 @@ __device__ __forceinline__ void ConstructHistogramSparseInner(
     inner_data_index += by;
   }
   __syncthreads();
-  if (hist_fp32) {
-    float* feature_histogram_ptr =
-      reinterpret_cast<float*>(smaller_leaf_splits->hist_in_leaf) + (partition_hist_start << 1);
-    for (unsigned int b = thread_idx; b < num_items_in_partition; b += num_threads_per_block) {
-      if (bin_used == nullptr || bin_used[partition_hist_start + (b >> 1)]) {
-        const float v = static_cast<float>(shared_hist[b]);
-        if (v != 0.0f) {
-          atomicAdd(feature_histogram_ptr + b, v);
+  if constexpr (!std::is_same<HIST_TYPE, nq_fixed_t>::value) {
+    if (hist_fp32) {
+      float* feature_histogram_ptr =
+        reinterpret_cast<float*>(smaller_leaf_splits->hist_in_leaf) + (partition_hist_start << 1);
+      for (unsigned int b = thread_idx; b < num_items_in_partition; b += num_threads_per_block) {
+        if (bin_used == nullptr || bin_used[partition_hist_start + (b >> 1)]) {
+          const float v = static_cast<float>(shared_hist[b]);
+          if (v != 0.0f) {
+            atomicAdd(feature_histogram_ptr + b, v);
+          }
         }
       }
+      return;
     }
-  } else {
+  }
+  {
     hist_t* feature_histogram_ptr = smaller_leaf_splits->hist_in_leaf + (partition_hist_start << 1);
     for (unsigned int b = thread_idx; b < num_items_in_partition; b += num_threads_per_block) {
       if (bin_used == nullptr || bin_used[partition_hist_start + (b >> 1)]) {
