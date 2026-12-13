@@ -907,7 +907,7 @@ def test_diverse_ensemble_unified_dataset_and_single_booster_with_oblique(batch_
     assert ens.selected_uses_oblique_ is True
     unified_bst = ens.to_booster()
     assert unified_bst.has_oblique_pool is True
-    assert unified_bst.oblique_pool_info() == (n_raw, 16)
+    assert unified_bst.oblique_pool_info() == (n_raw, 24)
     X_val = df.iloc[1000:]
     p_ens = ens.predict(X_val)
     p_bst = unified_bst.predict(X_val)
