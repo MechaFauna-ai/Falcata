@@ -6862,6 +6862,27 @@ class Booster:
         ret += _dump_pandas_categorical(self.pandas_categorical)
         return ret
 
+    def compress(self, method: str, **kwargs: Any) -> Any:
+        """Losslessly compress this trained Booster using the specified compressor.
+
+        Parameters
+        ----------
+        method : str
+            Compression method name (e.g. ``"optimal"``, ``"dynamic"``,
+            ``"v-quickscorer"``, ``"rapidscorer"``, ``"compiler-fil"``,
+            ``"lossless-encoding"``, ``"born-again"``, ``"add"``).
+        **kwargs : Any
+            Compressor-specific keyword arguments.
+
+        Returns
+        -------
+        compressed : CompressedModel
+            Compressed representation exposing ``.predict(...)`` and ``.stats``.
+        """
+        from .compressor import compress as _compress  # noqa: PLC0415
+
+        return _compress(self, method=method, **kwargs)
+
     def dump_model(
         self,
         num_iteration: Optional[int] = None,

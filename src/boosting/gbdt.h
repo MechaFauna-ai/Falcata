@@ -38,6 +38,10 @@ class CUDAMulticlassTrainer;
 
 namespace Falcata {
 
+namespace Compressor {
+struct GBDTAccess;
+}  // namespace Compressor
+
 using json11_internal_lightgbm::Json;
 
 /*!
@@ -978,6 +982,7 @@ class GBDT : public GBDTBase {
   Json forced_splits_json_;
   bool linear_tree_;
   std::unique_ptr<EmbeddedObliquePool> oblique_pool_;
+  friend struct Compressor::GBDTAccess;
   std::unique_ptr<SampleStrategy> data_sample_strategy_;
 #ifdef USE_CUDA
   /*! \brief cuda_plan key multiclass_concurrent: declared after tree_learner_ so it destroys before slot 0 */

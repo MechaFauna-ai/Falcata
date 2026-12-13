@@ -917,6 +917,8 @@ class DiverseEnsemble:
         batch_mode: str = "by_family",
         device_type: str = "cuda",
         seed: int = 42,
+        compression: Optional[str] = None,
+        compression_kwargs: Optional[Dict[str, Any]] = None,
     ):
         if task not in ("binary", "regression"):
             raise ValueError(f"task must be 'binary' or 'regression', got {task!r}")
@@ -945,6 +947,9 @@ class DiverseEnsemble:
         self.batch_mode = batch_mode
         self.device_type = device_type
         self.seed = int(seed)
+        self.compression = compression
+        self.compression_kwargs = dict(compression_kwargs) if compression_kwargs is not None else None
+        self.compressed_model_: Optional[Any] = None
 
         self.specs_: List[ModelSpec] = []
         self.family_boosters_: List[List[Booster]] = []
@@ -1373,6 +1378,14 @@ class DiverseEnsemble:
             sel_method = "nn_ridge"
         self.select(method=sel_method, alphas=alphas)
 
+        self.compressed_model_ = None
+        if self.compression is not None:
+            comp_kw = dict(self.compression_kwargs or {})
+            canon = self.compression.strip().lower().replace("_", "-")
+            if canon in ("dynamic", "auto") and "X_sample" not in comp_kw:
+                comp_kw["X_sample"] = X
+            self.compress(self.compression, **comp_kw)
+
         self.timings_ = {
             "dataset_build_s": float(ds_raw_s),
             "oblique_fit_s": float(oblique_fit_s),
@@ -1537,6 +1550,13 @@ class DiverseEnsemble:
             raise FalcataError("No models were selected.")
         return unified
 
+    def compress(self, method: str, **kwargs: Any) -> Any:
+        """Losslessly compress the compiled ensemble Booster using the specified compressor."""
+        from .compressor import compress as _compress  # noqa: PLC0415
+
+        self.compressed_model_ = _compress(self, method=method, **kwargs)
+        return self.compressed_model_
+
     def _predict_legacy_raw(self, X: Any, *, raw_score: bool, sig_scale: float, **kwargs: Any) -> np.ndarray:
         """Predict for older pickled DiverseEnsemble instances lacking unified_booster_."""
         if self.raw_booster_ is not None and self.oblique_booster_ is None:
@@ -1553,10 +1573,12 @@ class DiverseEnsemble:
             margin = np.full(len(X), self.selection_.intercept / sig_scale, dtype=np.float64)
         return _stable_sigmoid(sig_scale * margin) if (self.task == "binary" and not raw_score) else margin
 
-    def predict(self, X: Any, *, raw_score: bool = False, **kwargs: Any) -> np.ndarray:
+    def predict(self, X: Any, *, raw_score: bool = False, **kwargs: Any) -> np.ndarray:  # noqa: PLR0911
         """Predict using the compiled, pruned native Booster(s)."""
         if self.selection_ is None:
             raise FalcataError("DiverseEnsemble has not been fitted yet.")
+        if self.compressed_model_ is not None:
+            return np.asarray(self.compressed_model_.predict(X, raw_score=raw_score, **kwargs), dtype=np.float64)
         res = self.selection_
         sig_scale = float(self.base_params.get("sigmoid", 1.0)) if self.task == "binary" else 1.0
         if res.prediction_space == "raw":
