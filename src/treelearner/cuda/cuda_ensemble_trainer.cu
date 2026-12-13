@@ -235,12 +235,28 @@ __global__ void EnsembleValidLossSumKernel(
 
 }  // namespace
 
+__global__ void EnsembleAddScalarDoubleKernel(double* out, double delta, data_size_t n) {
+  const data_size_t i = static_cast<data_size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i < n) {
+    out[i] += delta;
+  }
+}
+
 void EnsembleLaunchFillDouble(double* out, const double val, const data_size_t n, cudaStream_t stream) {
   if (n <= 0) {
     return;
   }
   const int blocks = CUDABlockCount(n, kEnsembleBlock);
   EnsembleFillDoubleKernel<<<blocks, kEnsembleBlock, 0, stream>>>(out, val, n);
+  CUDASUCCESS_OR_FATAL(cudaGetLastError());
+}
+
+void EnsembleLaunchAddScalarDouble(double* out, const double delta, const data_size_t n, cudaStream_t stream) {
+  if (n <= 0 || delta == 0.0) {
+    return;
+  }
+  const int blocks = CUDABlockCount(n, kEnsembleBlock);
+  EnsembleAddScalarDoubleKernel<<<blocks, kEnsembleBlock, 0, stream>>>(out, delta, n);
   CUDASUCCESS_OR_FATAL(cudaGetLastError());
 }
 
