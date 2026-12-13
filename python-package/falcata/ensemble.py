@@ -844,6 +844,7 @@ class Ensemble:
         space: str = "auto",
         sample_weight: Optional[np.ndarray] = None,
         cv: int = 5,
+        device: str = "auto",
     ) -> "Ensemble":
         """Fit Ridge weights and prune low-weight members from precomputed ``(N, K)`` predictions.
 
@@ -873,6 +874,7 @@ class Ensemble:
             fit_intercept=fit_intercept,
             normalize_weights=norm,
             cv=cv,
+            device=device,
         ).fit(P, y, sample_weight=sample_weight)
 
         self.ridge_blender_ = blender
@@ -897,14 +899,15 @@ class Ensemble:
         space: str = "auto",
         sample_weight: Optional[np.ndarray] = None,
         cv: int = 5,
+        device: str = "auto",
         use_best_iteration: bool = True,
         **predict_kwargs: Any,
     ) -> "Ensemble":
         """Fit lightweight Ridge meta-weights on held-out ``(X_val, y_val)`` to weight and prune members.
 
         Computes all ``(N_val, K)`` member predictions in one strided predictor pass, selects the
-        optimal L2 regularization strength via ``cv``-fold Gram-matrix cross-validation, drops
-        members whose relative weight falls below ``min_weight``, and refits on the kept subset.
+        optimal L2 regularization strength via ``cv``-fold Gram-matrix cross-validation in C++ / CUDA,
+        drops members whose relative weight falls below ``min_weight``, and refits on the kept subset.
         """
         if not self.boosters_:
             raise FalcataError("Ensemble has not been fitted yet.")
@@ -932,6 +935,7 @@ class Ensemble:
             space=resolved_space,
             sample_weight=sample_weight,
             cv=cv,
+            device=device,
         )
 
     def _effective_num_iterations(self, use_best_iteration: bool) -> Optional[List[int]]:

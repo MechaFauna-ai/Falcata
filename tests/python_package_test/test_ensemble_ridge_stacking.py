@@ -92,12 +92,119 @@ def test_ridge_blender_collinear_unconstrained_weights_and_edge_cases():
 
     P_nan = P.copy()
     P_nan[0, 0] = np.nan
-    with pytest.raises(ValueError, match="finite"):
-        flc.RidgeBlender().fit(P_nan, y)
+    with pytest.raises(flc.basic.FalcataError, match="finite"):
+        flc.RidgeBlender(device="cpu").fit(P_nan, y)
     with pytest.raises(ValueError, match="min_weight"):
         flc.RidgeBlender(min_weight=1.0)
+    with pytest.raises(ValueError, match="device"):
+        flc.RidgeBlender(device="tpu")
     with pytest.raises(ValueError, match="fitted"):
         flc.RidgeBlender().predict(P)
+
+
+@cuda_only
+@pytest.mark.parametrize("non_negative", [True, False])
+@pytest.mark.parametrize("fit_intercept", [True, False])
+@pytest.mark.parametrize("normalize_weights", [False, True])
+def test_ridge_blender_cpu_cuda_exact_parity(non_negative: bool, fit_intercept: bool, normalize_weights: bool):
+    rng = np.random.default_rng(2026)
+    n, k = 6000, 12
+    latents = rng.standard_normal((n, 4))
+    y = 0.6 * latents[:, 0] + 0.3 * latents[:, 1] - 0.25 * latents[:, 2] + 0.7 + 0.15 * rng.standard_normal(n)
+    cols = [
+        latents[:, 0] + 0.08 * rng.standard_normal(n),
+        latents[:, 1] + 0.08 * rng.standard_normal(n),
+        latents[:, 2] + 0.08 * rng.standard_normal(n),
+        latents[:, 0] + 0.5 * latents[:, 1] + 0.1 * rng.standard_normal(n),
+    ]
+    for _ in range(k - len(cols)):
+        cols.append(rng.standard_normal(n) * 1.5)
+    P = np.column_stack(cols)
+    sw = rng.uniform(0.2, 2.5, size=n)
+    sw[::17] = 0.0  # exercise zero-weight rows on both CPU and CUDA
+
+    b_cpu = flc.RidgeBlender(
+        non_negative=non_negative,
+        min_weight=0.05,
+        fit_intercept=fit_intercept,
+        normalize_weights=normalize_weights,
+        cv=5,
+        device="cpu",
+    ).fit(P, y, sample_weight=sw)
+    b_gpu = flc.RidgeBlender(
+        non_negative=non_negative,
+        min_weight=0.05,
+        fit_intercept=fit_intercept,
+        normalize_weights=normalize_weights,
+        cv=5,
+        device="cuda",
+    ).fit(P, y, sample_weight=sw)
+
+    assert b_cpu.weights_ is not None
+    assert b_gpu.weights_ is not None
+    assert b_cpu.kept_indices_ is not None
+    assert b_gpu.kept_indices_ is not None
+    assert b_cpu.alpha_ == pytest.approx(b_gpu.alpha_, rel=1e-12)
+    np.testing.assert_array_equal(b_cpu.kept_indices_, b_gpu.kept_indices_)
+    np.testing.assert_allclose(b_cpu.weights_, b_gpu.weights_, rtol=1e-9, atol=1e-9)
+    assert b_cpu.intercept_ == pytest.approx(b_gpu.intercept_, rel=1e-9, abs=1e-9)
+    assert b_cpu.elapsed_ms_ >= 0.0
+    assert b_gpu.elapsed_ms_ >= 0.0
+
+    pred_cpu = b_cpu.predict(P)
+    pred_gpu = b_gpu.predict(P)
+    np.testing.assert_allclose(pred_cpu, pred_gpu, rtol=1e-9, atol=1e-9)
+    np.testing.assert_allclose(pred_gpu, P @ b_gpu.weights_ + b_gpu.intercept_, rtol=1e-11, atol=1e-11)
+
+
+@cuda_only
+def test_ridge_blender_cuda_large_k_fallback_and_validation():
+    rng = np.random.default_rng(314)
+    # K = 60 exceeds kRidgeSmemMaxK (48), exercising the arbitrary-K two-pass CUDA path.
+    n, k = 4500, 60
+    z = rng.standard_normal((n, 5))
+    y = 0.8 * z[:, 0] + 0.5 * z[:, 1] + 0.3 * z[:, 2] + 0.2 * rng.standard_normal(n)
+    P = rng.standard_normal((n, k))
+    P[:, 0] = z[:, 0] + 0.05 * rng.standard_normal(n)
+    P[:, 17] = z[:, 1] + 0.05 * rng.standard_normal(n)
+    P[:, 55] = z[:, 2] + 0.05 * rng.standard_normal(n)
+
+    b_cpu = flc.RidgeBlender(non_negative=True, min_weight=0.05, fit_intercept=True, device="cpu").fit(P, y)
+    b_gpu = flc.RidgeBlender(non_negative=True, min_weight=0.05, fit_intercept=True, device="cuda").fit(P, y)
+    assert b_cpu.weights_ is not None
+    assert b_gpu.weights_ is not None
+    assert b_cpu.kept_indices_ is not None
+    assert b_gpu.kept_indices_ is not None
+    assert list(b_gpu.kept_indices_) == [0, 17, 55]
+    np.testing.assert_array_equal(b_cpu.kept_indices_, b_gpu.kept_indices_)
+    np.testing.assert_allclose(b_cpu.weights_, b_gpu.weights_, rtol=1e-9, atol=1e-9)
+    np.testing.assert_allclose(b_cpu.predict(P), b_gpu.predict(P), rtol=1e-9, atol=1e-9)
+
+    # Constant target on CUDA preserves all-zero weights + exact intercept
+    y_const = np.full(n, -2.5)
+    b_const = flc.RidgeBlender(non_negative=True, fit_intercept=True, device="cuda").fit(P[:, :8], y_const)
+    assert b_const.weights_ is not None
+    assert b_const.kept_indices_ is not None
+    np.testing.assert_allclose(b_const.weights_, 0.0, atol=1e-12)
+    assert b_const.kept_indices_.size == 0
+    np.testing.assert_allclose(b_const.predict(P[:, :8]), y_const, atol=1e-12)
+
+    # CUDA fused finiteness and sample_weight checks (both smem K<=48 and fallback K>48)
+    for cols in (8, 60):
+        P_bad = P[:, :cols].copy()
+        P_bad[123, cols - 1] = np.inf
+        with pytest.raises(flc.basic.FalcataError, match="finite"):
+            flc.RidgeBlender(device="cuda").fit(P_bad, y)
+
+        y_bad = y.copy()
+        y_bad[45] = np.nan
+        with pytest.raises(flc.basic.FalcataError, match="finite"):
+            flc.RidgeBlender(device="cuda").fit(P[:, :cols], y_bad)
+
+        sw_bad = np.ones(n, dtype=np.float64)
+        sw_bad[99] = -0.1
+        with pytest.raises(flc.basic.FalcataError, match="sample_weight"):
+            flc.RidgeBlender(device="cuda").fit(P[:, :cols], y, sample_weight=sw_bad)
 
 
 @cuda_only
