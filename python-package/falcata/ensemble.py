@@ -662,6 +662,17 @@ class Ensemble:
             _as_uint8_mult(base_row_mult, name="base_row_mult") if base_row_mult is not None else None
         )
 
+        rounds = self.num_boost_round if num_boost_round is None else int(num_boost_round)
+        if rounds <= 0:
+            raise ValueError(f"num_boost_round must be > 0, got {rounds}")
+        per_member_ov, override_classes = self._resolve_overrides()
+        needs_raw_oblique = any(
+            str(m.get("split_axis", self.params.get("split_axis", ""))).strip().lower()
+            in ("sparse_oblique", "sparse-oblique", "oblique")
+            for m in per_member_ov
+        )
+        ds_params = {**self.params, "split_axis": "sparse_oblique"} if needs_raw_oblique else self.params
+
         if isinstance(X, Dataset):
             if self.members_spec.tomek_links:
                 if X.data is None or X.label is None:
@@ -681,7 +692,7 @@ class Ensemble:
                     effective_base_mult = (
                         keep_mult if effective_base_mult is None else compose_row_mult(effective_base_mult, keep_mult)
                     )
-            train_set = X._update_params(self.params).construct()
+            train_set = X._update_params(ds_params).construct()
         else:
             if y is None:
                 raise ValueError("y must be provided when X is not a Dataset")
@@ -698,15 +709,11 @@ class Ensemble:
                     effective_base_mult = (
                         keep_mult if effective_base_mult is None else compose_row_mult(effective_base_mult, keep_mult)
                     )
-            train_set = Dataset(X, label=y, params=self.params, free_raw_data=True).construct()
+            train_set = Dataset(X, label=y, params=ds_params, free_raw_data=True).construct()
 
         if train_set.get_init_score() is not None:
             raise FalcataError("Ensemble.fit does not support Dataset init_score.")
 
-        rounds = self.num_boost_round if num_boost_round is None else int(num_boost_round)
-        if rounds <= 0:
-            raise ValueError(f"num_boost_round must be > 0, got {rounds}")
-        per_member_ov, override_classes = self._resolve_overrides()
         k = self.members_spec.k
         num_data = train_set.num_data()
 

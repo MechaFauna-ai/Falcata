@@ -2850,6 +2850,7 @@ class Dataset:
                 "min_data_in_bin",
                 "pre_partition",
                 "precise_float_parser",
+                "split_axis",
                 "two_round",
                 "use_missing",
                 "weight_column",

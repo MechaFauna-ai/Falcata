@@ -298,6 +298,12 @@ void Booster::CheckDatasetResetConfig(
   if (new_param.count("linear_tree") && new_config.linear_tree != old_config.linear_tree) {
     Log::Fatal("Cannot change linear_tree after constructed Dataset handle.");
   }
+  if (new_param.count("split_axis") &&
+      new_config.split_axis == std::string("sparse_oblique") &&
+      old_config.split_axis != std::string("sparse_oblique") &&
+      !old_config.linear_tree) {
+    Log::Fatal("Cannot enable split_axis=sparse_oblique after constructed Dataset handle.");
+  }
   if (new_param.count("precise_float_parser") &&
       new_config.precise_float_parser != old_config.precise_float_parser) {
     Log::Fatal("Cannot change precise_float_parser after constructed Dataset handle.");

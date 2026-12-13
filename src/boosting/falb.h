@@ -52,8 +52,9 @@ enum Flags : uint64_t {
   kFlagHasCategorical = 1ULL << 2,
   kFlagHasLinearTrees = 1ULL << 3,  // RESERVED: v1 writes never set it, v1
                                     // readers reject it (roadmap item)
+  kFlagHasOblique = 1ULL << 4,      // sparse oblique split sections present
   // every bit this build understands; anything else is "required unknown"
-  kFlagKnownMask = kFlagHasStats | kFlagHasDiagnostics | kFlagHasCategorical,
+  kFlagKnownMask = kFlagHasStats | kFlagHasDiagnostics | kFlagHasCategorical | kFlagHasOblique,
 };
 
 enum SectionId : uint32_t {
@@ -71,6 +72,11 @@ enum SectionId : uint32_t {
   kSecCatThreshold = 12,
   kSecStats = 13,
   kSecDiagnostics = 14,
+  kSecObliqueTreeCounts = 15,
+  kSecObliqueBoundaries = 16,
+  kSecObliqueFeatures = 17,
+  kSecObliqueWeights = 18,
+  kSecObliqueImputes = 19,
 };
 
 enum DType : uint32_t {

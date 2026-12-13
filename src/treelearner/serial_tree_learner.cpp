@@ -7,6 +7,7 @@
 
 #include <Falcata/network.h>
 #include <Falcata/objective_function.h>
+#include <Falcata/tree_split_math.h>
 #include <Falcata/utils/array_args.h>
 #include <Falcata/utils/common.h>
 
@@ -14,6 +15,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <queue>
 #include <set>
@@ -350,6 +352,12 @@ Tree* SerialTreeLearner::Train(const score_t* gradients, const score_t *hessians
 
   if (config_->tree_growth == std::string("oblivious")) {
     TrainOblivious(tree_ptr);
+    cur_depth = 0;
+    for (int i = 0; i < tree->num_leaves(); ++i) {
+      cur_depth = std::max(cur_depth, tree->leaf_depth(i));
+    }
+  } else if (config_->split_axis == std::string("sparse_oblique")) {
+    TrainSparseOblique(tree_ptr);
     cur_depth = 0;
     for (int i = 0; i < tree->num_leaves(); ++i) {
       cur_depth = std::max(cur_depth, tree->leaf_depth(i));
@@ -2222,6 +2230,482 @@ void SerialTreeLearner::TrainOblivious(Tree* tree) {
     }
 
     level_leaves.swap(next_level_leaves);
+  }
+}
+
+
+namespace {
+
+inline uint64_t CpuObMix64(uint64_t x) {
+  x += 0x9e3779b97f4a7c15ULL;
+  x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+  x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+  return x ^ (x >> 31);
+}
+
+inline double CpuObRandUniform(uint64_t* state) {
+  *state = CpuObMix64(*state);
+  return static_cast<double>((*state >> 11) & ((1ULL << 53) - 1)) * (1.0 / static_cast<double>(1ULL << 53));
+}
+
+inline double CpuObLeafOutput(double sum_g, double sum_h, data_size_t cnt, double parent_out,
+                              bool use_smoothing, const Config* cfg) {
+  if (cnt <= 0) return parent_out;
+  const double l1 = cfg->lambda_l1;
+  const double l2 = cfg->lambda_l2;
+  const double max_delta = cfg->max_delta_step;
+  const double ps = use_smoothing ? cfg->path_smooth : 0.0;
+  if (!(sum_h + l2 > kEpsilon)) {
+    return (ps > kEpsilon) ? SplitGainMath::ApplyPathSmoothing(0.0, ps, cnt, parent_out) : 0.0;
+  }
+  if (ps > kEpsilon) {
+    return SplitGainMath::CalculateLeafOutput<true, true, true>(
+        sum_g, sum_h, l1, l2, max_delta, ps, cnt, parent_out);
+  }
+  return SplitGainMath::CalculateLeafOutput<true, true, false>(
+      sum_g, sum_h, l1, l2, max_delta, 0.0, cnt, parent_out);
+}
+
+inline double CpuObLeafGain(double sum_g, double sum_h, data_size_t cnt, double parent_out,
+                            bool use_smoothing, const Config* cfg) {
+  if (cnt <= 0) return 0.0;
+  const double l1 = cfg->lambda_l1;
+  const double l2 = cfg->lambda_l2;
+  const double max_delta = cfg->max_delta_step;
+  const double ps = use_smoothing ? cfg->path_smooth : 0.0;
+  if (!(sum_h + l2 > kEpsilon)) return 0.0;
+  if (ps > kEpsilon) {
+    return SplitGainMath::LeafGain<true, true, true>(
+        sum_g, sum_h, l1, l2, max_delta, ps, cnt, parent_out);
+  }
+  if (max_delta > 0.0) {
+    return SplitGainMath::LeafGain<true, true, false>(
+        sum_g, sum_h, l1, l2, max_delta, 0.0, cnt, parent_out);
+  }
+  return SplitGainMath::LeafGain<true, false, false>(
+      sum_g, sum_h, l1, l2, 0.0, 0.0, cnt, parent_out);
+}
+
+}  // namespace
+
+void SerialTreeLearner::TrainSparseOblique(Tree* tree) {
+  Common::FunctionTimer fun_timer("SerialTreeLearner::TrainSparseOblique", global_timer);
+  if (!train_data_->has_raw()) {
+    Log::Fatal("split_axis=sparse_oblique needs a Dataset constructed with split_axis=sparse_oblique "
+               "(it keeps the raw feature values that oblique projections are evaluated on).");
+  }
+  const uint64_t tree_counter = sparse_oblique_tree_counter_++;
+  const int max_leaves = std::max(2, config_->num_leaves);
+  const int max_depth = config_->max_depth > 0 ? config_->max_depth : max_leaves;
+  const int eval_threads = std::max(1, share_state_->num_threads);
+
+  const LeafSplits* root_splits = RootLeafSplits();
+  const data_size_t root_cnt = data_partition_->leaf_count(0);
+  const double root_g = root_splits->sum_gradients();
+  const double root_h = root_splits->sum_hessians();
+  // Root node is never path-smoothed (matches FeatureHistogram / SerialTreeLearner::GetParentOutput).
+  const double root_out = CpuObLeafOutput(root_g, root_h, root_cnt, 0.0, /*use_smoothing=*/false, config_);
+  const double root_gain = CpuObLeafGain(root_g, root_h, root_cnt, 0.0, /*use_smoothing=*/false, config_);
+  tree->SetLeafOutput(0, root_out);
+
+  if (num_features_ <= 0 || root_cnt < 2 * config_->min_data_in_leaf) {
+    return;
+  }
+
+  // Resolve raw numerical feature columns and normalization statistics directly from Dataset::raw_data_
+  // so projection evaluation, training partitions, and Tree::ObliqueDecision() inference agree exactly.
+  struct NumColInfo {
+    int inner_feature = -1;
+    int real_feature = -1;
+    double center = 0.0;
+    double scale = 1.0;
+    const double* raw_col_d = nullptr;
+    const float* raw_col_f = nullptr;
+
+    inline double ValueAt(data_size_t row) const {
+      return (raw_col_d != nullptr) ? raw_col_d[row] : static_cast<double>(raw_col_f[row]);
+    }
+  };
+  const std::vector<int8_t>& used_bytree = col_sampler_.is_feature_used_bytree();
+  std::vector<NumColInfo> num_cols;
+  for (int f = 0; f < num_features_; ++f) {
+    const BinMapper* bm = train_data_->FeatureBinMapper(f);
+    if (bm->bin_type() == BinType::CategoricalBin) {
+      Log::Fatal("split_axis=sparse_oblique does not support categorical features.");
+    }
+    if (!used_bytree[static_cast<size_t>(f)]) continue;
+    if (bm->bin_type() != BinType::NumericalBin || bm->num_bin() <= 1) continue;
+    const double* raw_col_d = train_data_->raw_index_double(f);
+    const float* raw_col_f = train_data_->raw_index(f);
+    if (raw_col_d == nullptr && raw_col_f == nullptr) continue;
+
+    double vmin = std::numeric_limits<double>::infinity();
+    double vmax = -std::numeric_limits<double>::infinity();
+    double mean = 0.0;
+    double m2 = 0.0;
+    data_size_t finite_cnt = 0;
+    for (data_size_t r = 0; r < num_data_; ++r) {
+      const double v = (raw_col_d != nullptr) ? raw_col_d[r] : static_cast<double>(raw_col_f[r]);
+      if (std::isinf(v)) {
+        Log::Fatal("split_axis=sparse_oblique does not support infinite feature values "
+                   "(found +/-inf in feature %d). Replace infinities or use split_axis=axis_aligned.",
+                   train_data_->RealFeatureIndex(f));
+      }
+      if (std::isnan(v)) continue;
+      if (v < vmin) vmin = v;
+      if (v > vmax) vmax = v;
+      ++finite_cnt;
+      const double delta = v - mean;
+      mean += delta / static_cast<double>(finite_cnt);
+      m2 += delta * (v - mean);
+    }
+    if (finite_cnt <= 1 || !(vmax > vmin)) continue;
+
+    double center = 0.0;
+    double scale = 1.0;
+    if (config_->sparse_oblique_normalization == "min_max") {
+      center = vmin;
+      scale = std::max(vmax - vmin, 1e-300);
+    } else if (config_->sparse_oblique_normalization == "standard_deviation") {
+      const double var = std::max(0.0, m2 / static_cast<double>(finite_cnt));
+      center = mean;
+      scale = std::max(std::sqrt(var), 1e-300);
+    }
+
+    NumColInfo ci;
+    ci.inner_feature = f;
+    ci.real_feature = train_data_->RealFeatureIndex(f);
+    ci.center = center;
+    ci.scale = scale;
+    ci.raw_col_d = raw_col_d;
+    ci.raw_col_f = raw_col_f;
+    num_cols.push_back(ci);
+  }
+
+  const int num_num_cols = static_cast<int>(num_cols.size());
+  if (num_num_cols == 0) {
+    return;
+  }
+
+  struct CpuLeafState {
+    int depth = 0;
+    double sum_g = 0.0;
+    double sum_h = 0.0;
+    data_size_t count = 0;
+    double output = 0.0;
+    double gain = 0.0;
+    bool has_split = false;
+    double split_gain = kMinScore;
+    double threshold = 0.0;
+    std::vector<int> split_col_slots;
+    std::vector<double> split_weights_eff;
+    std::vector<double> split_weights_norm;
+  };
+
+  std::vector<CpuLeafState> leaves(1);
+  leaves[0].depth = 0;
+  leaves[0].sum_g = root_g;
+  leaves[0].sum_h = root_h;
+  leaves[0].count = root_cnt;
+  leaves[0].output = root_out;
+  leaves[0].gain = root_gain;
+
+  const bool binary_weights = (config_->sparse_oblique_weights == "binary");
+  const double density = std::max(1.0, config_->sparse_oblique_projection_density_factor);
+
+  auto eval_leaf = [&](int leaf_id) {
+    CpuLeafState& ls = leaves[static_cast<size_t>(leaf_id)];
+    ls.has_split = false;
+    ls.split_gain = kMinScore;
+    if (ls.depth >= max_depth || ls.count < 2 * config_->min_data_in_leaf) {
+      return;
+    }
+    std::vector<int> active_slots;
+    if (config_->feature_fraction_bynode < 1.0 - kEpsilon) {
+      const std::vector<int8_t>& mask = col_sampler_.GetByNode(tree, leaf_id, &smaller_node_used_features_scratch_);
+      for (int s = 0; s < num_num_cols; ++s) {
+        if (mask[static_cast<size_t>(num_cols[static_cast<size_t>(s)].inner_feature)]) {
+          active_slots.push_back(s);
+        }
+      }
+    } else {
+      active_slots.resize(static_cast<size_t>(num_num_cols));
+      for (int s = 0; s < num_num_cols; ++s) active_slots[static_cast<size_t>(s)] = s;
+    }
+    const int P = static_cast<int>(active_slots.size());
+    if (P == 0) return;
+
+    const int max_ob_proj = std::max(1, config_->sparse_oblique_max_num_projections);
+    const double raw_ob_proj = std::pow(static_cast<double>(P), config_->sparse_oblique_num_projections_exponent);
+    const int n_ob_proj = (!std::isfinite(raw_ob_proj) || raw_ob_proj >= static_cast<double>(max_ob_proj))
+                              ? max_ob_proj
+                              : std::max(1, static_cast<int>(std::ceil(raw_ob_proj)));
+    const int n_axis_proj = std::min<int>(P, 64);
+
+    struct ProjDef {
+      std::vector<int> cols;
+      std::vector<double> wts_eff;
+      std::vector<double> wts_norm;
+    };
+    std::vector<ProjDef> projs;
+    projs.reserve(static_cast<size_t>(n_axis_proj + n_ob_proj));
+
+    uint64_t rng = CpuObMix64(
+        (static_cast<uint64_t>(config_->sparse_oblique_seed) << 32) ^
+        (tree_counter * 0x9e3779b97f4a7c15ULL) ^
+        (static_cast<uint64_t>(leaf_id) << 16) ^
+        static_cast<uint64_t>(ls.depth));
+
+    for (int a = 0; a < n_axis_proj; ++a) {
+      const int idx = (n_axis_proj == P) ? a : static_cast<int>(CpuObMix64(++rng) % static_cast<uint64_t>(P));
+      const int slot = active_slots[static_cast<size_t>(idx)];
+      projs.push_back(ProjDef{{slot}, {1.0}, {1.0}});
+    }
+    std::vector<int> perm = active_slots;
+    const int max_k = std::min<int>(P, std::max<int>(2, static_cast<int>(std::ceil(density * 2.0))));
+    const int min_k = std::min<int>(P, 2);
+    for (int m = 0; m < n_ob_proj; ++m) {
+      int k = min_k;
+      if (max_k > min_k) {
+        const double u = CpuObRandUniform(&rng);
+        k = min_k + static_cast<int>(u * static_cast<double>(max_k - min_k + 1));
+        if (k > max_k) k = max_k;
+      }
+      ProjDef pd;
+      pd.cols.reserve(static_cast<size_t>(k));
+      pd.wts_eff.reserve(static_cast<size_t>(k));
+      pd.wts_norm.reserve(static_cast<size_t>(k));
+      for (int j = 0; j < k; ++j) {
+        const int swap_i = j + static_cast<int>(CpuObMix64(++rng) % static_cast<uint64_t>(P - j));
+        std::swap(perm[static_cast<size_t>(j)], perm[static_cast<size_t>(swap_i)]);
+        const int slot = perm[static_cast<size_t>(j)];
+        pd.cols.push_back(slot);
+        double w = 1.0;
+        if (binary_weights) {
+          w = ((CpuObMix64(++rng) & 1ULL) != 0ULL) ? 1.0 : -1.0;
+        } else {
+          const double mag = 0.05 + 0.95 * CpuObRandUniform(&rng);
+          w = ((CpuObMix64(++rng) & 1ULL) != 0ULL) ? mag : -mag;
+        }
+        pd.wts_norm.push_back(w);
+        pd.wts_eff.push_back(k == 1 ? 1.0 : (w / num_cols[static_cast<size_t>(slot)].scale));
+      }
+      projs.push_back(std::move(pd));
+    }
+
+    data_size_t cnt = 0;
+    const data_size_t* idx_ptr = data_partition_->GetIndexOnLeaf(leaf_id, &cnt);
+    const int n_total = static_cast<int>(projs.size());
+    std::vector<double> best_gains(static_cast<size_t>(n_total), kMinScore);
+    std::vector<double> best_thrs(static_cast<size_t>(n_total), 0.0);
+
+    const int omp_threads = eval_threads;
+    #pragma omp parallel for num_threads(omp_threads) schedule(dynamic, 1)
+    for (int p = 0; p < n_total; ++p) {
+      constexpr int kHistBinsLocal = 128;
+      const ProjDef& pd = projs[static_cast<size_t>(p)];
+      const size_t k = pd.cols.size();
+      std::vector<double> zvals(static_cast<size_t>(cnt));
+      double z_min = std::numeric_limits<double>::infinity();
+      double z_max = -std::numeric_limits<double>::infinity();
+      bool all_finite = true;
+      for (data_size_t i = 0; i < cnt; ++i) {
+        const data_size_t row = idx_ptr[i];
+        double z = 0.0;
+        for (size_t j = 0; j < k; ++j) {
+          const NumColInfo& ci = num_cols[static_cast<size_t>(pd.cols[j])];
+          double v = ci.ValueAt(row);
+          if (std::isnan(v)) v = ci.center;
+          z += pd.wts_eff[j] * v;
+        }
+        zvals[static_cast<size_t>(i)] = z;
+        if (!std::isfinite(z)) {
+          all_finite = false;
+          break;
+        }
+        if (z < z_min) z_min = z;
+        if (z > z_max) z_max = z;
+      }
+      if (!all_finite) continue;
+      const double span = z_max - z_min;
+      if (!std::isfinite(span) || !(span > 0.0)) continue;
+      const double inv_span = static_cast<double>(kHistBinsLocal - 1) / span;
+      if (!std::isfinite(inv_span)) continue;
+      double hg[kHistBinsLocal] = {};
+      double hh[kHistBinsLocal] = {};
+      data_size_t hc[kHistBinsLocal] = {};
+      double bin_max[kHistBinsLocal];
+      double bin_min[kHistBinsLocal];
+      for (int b = 0; b < kHistBinsLocal; ++b) {
+        bin_max[b] = -std::numeric_limits<double>::infinity();
+        bin_min[b] = std::numeric_limits<double>::infinity();
+      }
+      for (data_size_t i = 0; i < cnt; ++i) {
+        const double z = zvals[static_cast<size_t>(i)];
+        int b = static_cast<int>((z - z_min) * inv_span);
+        if (b < 0) b = 0;
+        if (b >= kHistBinsLocal) b = kHistBinsLocal - 1;
+        const data_size_t row = idx_ptr[i];
+        hg[b] += static_cast<double>(gradients_[row]);
+        hh[b] += static_cast<double>(hessians_[row]);
+        ++hc[b];
+        if (z > bin_max[b]) bin_max[b] = z;
+        if (z < bin_min[b]) bin_min[b] = z;
+      }
+      double lg = 0.0, lh = 0.0;
+      data_size_t lc = 0;
+      double bg = kMinScore;
+      int bb = -1;
+      for (int b = 0; b < kHistBinsLocal - 1; ++b) {
+        lg += hg[b];
+        lh += hh[b];
+        lc += hc[b];
+        const data_size_t rc = cnt - lc;
+        const double rh = ls.sum_h - lh;
+        if (lc < config_->min_data_in_leaf || rc < config_->min_data_in_leaf ||
+            lh < config_->min_sum_hessian_in_leaf || rh < config_->min_sum_hessian_in_leaf) {
+          continue;
+        }
+        const double rg = ls.sum_g - lg;
+        const double delta =
+            CpuObLeafGain(lg, lh, lc, ls.output, /*use_smoothing=*/true, config_) +
+            CpuObLeafGain(rg, rh, rc, ls.output, /*use_smoothing=*/true, config_) -
+            ls.gain;
+        if (delta > config_->min_gain_to_split && delta > bg) {
+          bg = delta;
+          bb = b;
+        }
+      }
+      if (bb >= 0) {
+        double left_max = -std::numeric_limits<double>::infinity();
+        for (int b = 0; b <= bb; ++b) {
+          if (hc[b] > 0 && bin_max[b] > left_max) {
+            left_max = bin_max[b];
+          }
+        }
+        double right_min = std::numeric_limits<double>::infinity();
+        for (int b = bb + 1; b < kHistBinsLocal; ++b) {
+          if (hc[b] > 0 && bin_min[b] < right_min) {
+            right_min = bin_min[b];
+          }
+        }
+        double thr = 0.5 * left_max + 0.5 * right_min;
+        if (!std::isfinite(thr) || !(thr >= left_max && thr < right_min)) {
+          thr = left_max;
+        }
+        best_gains[static_cast<size_t>(p)] = bg;
+        best_thrs[static_cast<size_t>(p)] = thr;
+      }
+    }
+
+    int win_p = -1;
+    double win_g = kMinScore;
+    for (int p = 0; p < n_total; ++p) {
+      if (best_gains[static_cast<size_t>(p)] > win_g) {
+        win_g = best_gains[static_cast<size_t>(p)];
+        win_p = p;
+      }
+    }
+    if (win_p >= 0 && win_g > config_->min_gain_to_split) {
+      ls.has_split = true;
+      ls.split_gain = win_g;
+      ls.threshold = best_thrs[static_cast<size_t>(win_p)];
+      ls.split_col_slots = projs[static_cast<size_t>(win_p)].cols;
+      ls.split_weights_eff = projs[static_cast<size_t>(win_p)].wts_eff;
+      ls.split_weights_norm = projs[static_cast<size_t>(win_p)].wts_norm;
+    }
+  };
+
+  eval_leaf(0);
+
+  for (int split_idx = 0; split_idx < max_leaves - 1; ++split_idx) {
+    int best_leaf = -1;
+    double best_gain = kMinScore;
+    for (int l = 0; l < static_cast<int>(leaves.size()); ++l) {
+      if (leaves[static_cast<size_t>(l)].has_split && leaves[static_cast<size_t>(l)].split_gain > best_gain) {
+        best_gain = leaves[static_cast<size_t>(l)].split_gain;
+        best_leaf = l;
+      }
+    }
+    if (best_leaf < 0 || !(best_gain > config_->min_gain_to_split)) {
+      break;
+    }
+
+    CpuLeafState cur = leaves[static_cast<size_t>(best_leaf)];
+    data_size_t cnt = 0;
+    const data_size_t* idx_ptr = data_partition_->GetIndexOnLeaf(best_leaf, &cnt);
+    std::vector<uint8_t> go_left(static_cast<size_t>(cnt), 0);
+    double lg = 0.0, lh = 0.0, rg = 0.0, rh = 0.0;
+    data_size_t lc = 0, rc = 0;
+    const size_t n_terms = cur.split_col_slots.size();
+    for (data_size_t i = 0; i < cnt; ++i) {
+      const data_size_t row = idx_ptr[i];
+      double z = 0.0;
+      for (size_t t = 0; t < n_terms; ++t) {
+        const NumColInfo& ci = num_cols[static_cast<size_t>(cur.split_col_slots[t])];
+        double v = ci.ValueAt(row);
+        if (std::isnan(v)) v = ci.center;
+        z += cur.split_weights_eff[t] * v;
+      }
+      if (z <= cur.threshold) {
+        go_left[static_cast<size_t>(i)] = 1u;
+        lg += static_cast<double>(gradients_[row]);
+        lh += static_cast<double>(hessians_[row]);
+        ++lc;
+      } else {
+        rg += static_cast<double>(gradients_[row]);
+        rh += static_cast<double>(hessians_[row]);
+        ++rc;
+      }
+    }
+    if (lc < config_->min_data_in_leaf || rc < config_->min_data_in_leaf ||
+        lh < config_->min_sum_hessian_in_leaf || rh < config_->min_sum_hessian_in_leaf) {
+      leaves[static_cast<size_t>(best_leaf)].has_split = false;
+      continue;
+    }
+
+    const int next_leaf_id = tree->NextLeafId();
+    data_partition_->SplitByMask(best_leaf, next_leaf_id, go_left.data());
+
+    std::vector<int> ob_real_feats(n_terms);
+    std::vector<double> ob_eff_weights(n_terms);
+    std::vector<double> ob_imputes(n_terms);
+    int primary_slot = cur.split_col_slots[0];
+    double max_abs_w = -1.0;
+    for (size_t t = 0; t < n_terms; ++t) {
+      const NumColInfo& ci = num_cols[static_cast<size_t>(cur.split_col_slots[t])];
+      const double w_norm = cur.split_weights_norm[t];
+      ob_real_feats[t] = ci.real_feature;
+      ob_eff_weights[t] = cur.split_weights_eff[t];
+      ob_imputes[t] = ci.center;
+      if (std::fabs(w_norm) > max_abs_w) {
+        max_abs_w = std::fabs(w_norm);
+        primary_slot = cur.split_col_slots[t];
+      }
+    }
+
+    const double lout = CpuObLeafOutput(lg, lh, lc, cur.output, /*use_smoothing=*/true, config_);
+    const double rout = CpuObLeafOutput(rg, rh, rc, cur.output, /*use_smoothing=*/true, config_);
+    const double lgain = CpuObLeafGain(lg, lh, lc, cur.output, /*use_smoothing=*/true, config_);
+    const double rgain = CpuObLeafGain(rg, rh, rc, cur.output, /*use_smoothing=*/true, config_);
+    const float node_gain = static_cast<float>(std::max(0.0, lgain + rgain - cur.gain));
+
+    const int right_leaf = tree->SplitOblique(
+        best_leaf, num_cols[static_cast<size_t>(primary_slot)].inner_feature,
+        num_cols[static_cast<size_t>(primary_slot)].real_feature,
+        ob_real_feats, ob_eff_weights, ob_imputes, cur.threshold,
+        lout, rout, lc, rc, lh, rh, node_gain);
+    CHECK_EQ(right_leaf, next_leaf_id);
+
+    leaves[static_cast<size_t>(best_leaf)] = CpuLeafState{
+        cur.depth + 1, lg, lh, lc, lout, lgain, false, kMinScore, 0.0, {}, {}, {}};
+    leaves.push_back(CpuLeafState{
+        cur.depth + 1, rg, rh, rc, rout, rgain, false, kMinScore, 0.0, {}, {}, {}});
+
+    if (static_cast<int>(leaves.size()) < max_leaves) {
+      eval_leaf(best_leaf);
+      eval_leaf(right_leaf);
+    }
   }
 }
 

@@ -750,6 +750,102 @@ void Config::CheckParamConflict(const std::unordered_map<std::string, std::strin
     }
   }
 
+  // Normalize and validate split_axis (axis_aligned | sparse_oblique).
+  {
+    std::string sa = split_axis;
+    std::transform(sa.begin(), sa.end(), sa.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    if (sa == "axis_aligned" || sa == "axis-aligned") {
+      split_axis = "axis_aligned";
+    } else if (sa == "sparse_oblique" || sa == "sparse-oblique" || sa == "oblique") {
+      split_axis = "sparse_oblique";
+    } else {
+      Log::Fatal("Unknown split_axis=%s (expected \"axis_aligned\" or \"sparse_oblique\").",
+                 split_axis.c_str());
+    }
+  }
+  {
+    std::string sn = sparse_oblique_normalization;
+    std::transform(sn.begin(), sn.end(), sn.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    if (sn == "min_max" || sn == "minmax") {
+      sparse_oblique_normalization = "min_max";
+    } else if (sn == "standard_deviation" || sn == "std" || sn == "zscore") {
+      sparse_oblique_normalization = "standard_deviation";
+    } else if (sn == "none") {
+      sparse_oblique_normalization = "none";
+    } else {
+      Log::Fatal("Unknown sparse_oblique_normalization=%s (expected \"min_max\", \"standard_deviation\", or \"none\").",
+                 sparse_oblique_normalization.c_str());
+    }
+  }
+  {
+    std::string sw = sparse_oblique_weights;
+    std::transform(sw.begin(), sw.end(), sw.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    if (sw == "continuous" || sw == "binary") {
+      sparse_oblique_weights = sw;
+    } else {
+      Log::Fatal("Unknown sparse_oblique_weights=%s (expected \"continuous\" or \"binary\").",
+                 sparse_oblique_weights.c_str());
+    }
+  }
+  if (split_axis == std::string("sparse_oblique")) {
+    if (linear_tree) {
+      Log::Fatal("split_axis=sparse_oblique does not support linear_tree=true.");
+    }
+    if (tree_mode == std::string("vector_leaf")) {
+      Log::Fatal("split_axis=sparse_oblique does not support tree_mode=vector_leaf.");
+    }
+    if (!forcedsplits_filename.empty()) {
+      Log::Fatal("split_axis=sparse_oblique does not support forcedsplits_filename.");
+    }
+    if (!interaction_constraints.empty()) {
+      Log::Fatal("split_axis=sparse_oblique does not support interaction_constraints.");
+    }
+    if (!monotone_constraints.empty()) {
+      Log::Fatal("split_axis=sparse_oblique does not support monotone_constraints.");
+    }
+    if (num_gpu > 1 || num_machines > 1) {
+      Log::Fatal("split_axis=sparse_oblique currently requires single-machine single-GPU or CPU training.");
+    }
+    if (zero_as_missing) {
+      Log::Fatal("split_axis=sparse_oblique does not support zero_as_missing=true.");
+    }
+    if (!missing_sentinel.empty()) {
+      Log::Fatal("split_axis=sparse_oblique does not support missing_sentinel.");
+    }
+    if (!feature_contri.empty()) {
+      Log::Fatal("split_axis=sparse_oblique does not support feature_contri.");
+    }
+    if (cegb_penalty_split > 0.0 ||
+        !cegb_penalty_feature_coupled.empty() || !cegb_penalty_feature_lazy.empty()) {
+      Log::Fatal("split_axis=sparse_oblique does not support CEGB feature penalties.");
+    }
+    if (extra_trees) {
+      Log::Fatal("split_axis=sparse_oblique does not support extra_trees=true.");
+    }
+    if (deterministic && device_type == std::string("cuda")) {
+      Log::Fatal("split_axis=sparse_oblique with device_type=cuda does not support deterministic=true yet.");
+    }
+    if (use_quantized_grad || quant_mode != std::string("none")) {
+      Log::Fatal("split_axis=sparse_oblique does not support quantized gradient training "
+                 "(quant_mode=%s). Set quant_mode=none.",
+                 quant_mode.c_str());
+    }
+    if (tree_growth == std::string("oblivious")) {
+      Log::Fatal("split_axis=sparse_oblique does not support tree_growth=oblivious.");
+    }
+    if (missing_value_policy != std::string("default_direction")) {
+      Log::Fatal("split_axis=sparse_oblique does not support missing_value_policy=%s "
+                 "(only default_direction is supported).",
+                 missing_value_policy.c_str());
+    }
+    if (honest) {
+      Log::Fatal("split_axis=sparse_oblique does not support honest=true yet.");
+    }
+  }
+
   if (num_machines > 1) {
     is_parallel = true;
   } else {

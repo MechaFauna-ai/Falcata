@@ -43,6 +43,11 @@ namespace FALB {
 struct TreeIO {
   static int NumLeaves(const Tree& t) { return t.num_leaves_; }
   static int NumCat(const Tree& t) { return t.num_cat_; }
+  static int NumOblique(const Tree& t) { return t.num_oblique_; }
+  static const std::vector<int>& ObliqueBoundaries(const Tree& t) { return t.oblique_boundaries_; }
+  static const std::vector<int>& ObliqueFeatures(const Tree& t) { return t.oblique_features_; }
+  static const std::vector<double>& ObliqueWeights(const Tree& t) { return t.oblique_weights_; }
+  static const std::vector<double>& ObliqueImputes(const Tree& t) { return t.oblique_imputes_; }
   static bool IsLinear(const Tree& t) { return t.is_linear_; }
   static double Shrinkage(const Tree& t) { return t.shrinkage_; }
   static int MaxDepth(const Tree& t) { return t.max_depth_; }
@@ -115,6 +120,19 @@ struct TreeIO {
     // the text loader leaves them.
     t->cat_boundaries_inner_ = t->cat_boundaries_;
     t->cat_threshold_inner_ = t->cat_threshold_;
+  }
+
+  static void SetOblique(Tree* t, int num_oblique,
+                         std::vector<int>&& oblique_boundaries,
+                         std::vector<int>&& oblique_features,
+                         std::vector<double>&& oblique_weights,
+                         std::vector<double>&& oblique_imputes) {
+    t->num_oblique_ = num_oblique;
+    t->oblique_boundaries_ = std::move(oblique_boundaries);
+    t->oblique_features_ = std::move(oblique_features);
+    t->oblique_weights_ = std::move(oblique_weights);
+    t->oblique_imputes_ = std::move(oblique_imputes);
+    t->RebuildObliqueNodeMap();
   }
 
   static void SetStats(Tree* t, std::vector<double>&& leaf_weight,
@@ -809,6 +827,41 @@ std::string GBDT::SaveModelToBinary(int start_iteration, int num_iteration,
     add_section(kSecCatBoundaries, kDTypeU32, std::move(cb_w), 4);
     add_section(kSecCatThreshold, kDTypeU32, std::move(ct_w), 4);
   }
+  bool has_oblique = false;
+  for (int i = start_model; i < num_used_model; ++i) {
+    if (TreeIO::NumOblique(*models_[i]) > 0) {
+      has_oblique = true;
+      break;
+    }
+  }
+  if (has_oblique) {
+    ByteWriter oc_w, ob_w, of_w, ow_w, oi_w;
+    for (int i = start_model; i < num_used_model; ++i) {
+      const Tree& t = *models_[i];
+      const uint32_t nob = static_cast<uint32_t>(std::max(0, TreeIO::NumOblique(t)));
+      oc_w.Write(nob);
+      if (nob > 0) {
+        const auto& bnd = TreeIO::ObliqueBoundaries(t);
+        const auto& feats = TreeIO::ObliqueFeatures(t);
+        const auto& wts = TreeIO::ObliqueWeights(t);
+        const auto& imps = TreeIO::ObliqueImputes(t);
+        RequireWidth(bnd.size(), static_cast<size_t>(nob) + 1, "oblique_boundaries", i);
+        const size_t n_terms = static_cast<size_t>(bnd[nob]);
+        RequireWidth(feats.size(), n_terms, "oblique_features", i);
+        RequireWidth(wts.size(), n_terms, "oblique_weights", i);
+        RequireWidth(imps.size(), n_terms, "oblique_imputes", i);
+        WriteNarrowed(&ob_w, bnd.data(), static_cast<size_t>(nob) + 1, kDTypeU32);
+        WriteNarrowed(&of_w, feats.data(), n_terms, kDTypeU32);
+        ow_w.WriteArray(wts.data(), n_terms);
+        oi_w.WriteArray(imps.data(), n_terms);
+      }
+    }
+    add_section(kSecObliqueTreeCounts, kDTypeU32, std::move(oc_w), 4);
+    add_section(kSecObliqueBoundaries, kDTypeU32, std::move(ob_w), 4);
+    add_section(kSecObliqueFeatures, kDTypeU32, std::move(of_w), 4);
+    add_section(kSecObliqueWeights, kDTypeF64, std::move(ow_w), 8);
+    add_section(kSecObliqueImputes, kDTypeF64, std::move(oi_w), 8);
+  }
   if (with_stats) {
     ByteWriter w;
     w.Reserve(total_leaves * (sizeof(double) + sizeof(int32_t)) +
@@ -908,6 +961,7 @@ std::string GBDT::SaveModelToBinary(int start_iteration, int num_iteration,
   if (with_stats) flags |= kFlagHasStats;
   if (with_diagnostics) flags |= kFlagHasDiagnostics;
   if (has_cat) flags |= kFlagHasCategorical;
+  if (has_oblique) flags |= kFlagHasOblique;
 
   // Pre-compute section offsets and exact final size so the container writes
   // directly into the returned std::string with zero reallocations or copies.
@@ -1086,6 +1140,7 @@ bool GBDT::LoadModelFromBinary(const char* buffer, size_t len) {
   }
 
   const bool has_cat = (flags & kFlagHasCategorical) != 0;
+  const bool has_oblique = (flags & kFlagHasOblique) != 0;
   const bool has_stats = (flags & kFlagHasStats) != 0;
   const bool has_diag = (flags & kFlagHasDiagnostics) != 0;
 
@@ -1140,6 +1195,13 @@ bool GBDT::LoadModelFromBinary(const char* buffer, size_t len) {
     if (any_cat_tree) {
       section_ids.push_back(kSecCatBoundaries);
       section_ids.push_back(kSecCatThreshold);
+    }
+    if (has_oblique) {
+      section_ids.push_back(kSecObliqueTreeCounts);
+      section_ids.push_back(kSecObliqueBoundaries);
+      section_ids.push_back(kSecObliqueFeatures);
+      section_ids.push_back(kSecObliqueWeights);
+      section_ids.push_back(kSecObliqueImputes);
     }
     if (has_stats) {
       section_ids.push_back(kSecStats);
@@ -1248,6 +1310,35 @@ bool GBDT::LoadModelFromBinary(const char* buffer, size_t len) {
     cb_dtype = need(kSecCatBoundaries).dtype;
     cb_r = section_reader(kSecCatBoundaries);
     ct_r = section_reader(kSecCatThreshold);
+  }
+  std::vector<uint32_t> ob_counts;
+  std::vector<size_t> ob_bnd_offsets;
+  std::vector<size_t> ob_term_offsets;
+  ByteReader ob_bnd_r(nullptr, 0), ob_feat_r(nullptr, 0), ob_wt_r(nullptr, 0), ob_imp_r(nullptr, 0);
+  if (has_oblique) {
+    ByteReader oc_r = section_reader(kSecObliqueTreeCounts);
+    const auto oc_view = oc_r.View<uint32_t>(0, num_trees, "oblique_tree_counts");
+    ob_counts.resize(num_trees);
+    oc_view.CopyTo(ob_counts.data());
+    ob_bnd_r = section_reader(kSecObliqueBoundaries);
+    ob_feat_r = section_reader(kSecObliqueFeatures);
+    ob_wt_r = section_reader(kSecObliqueWeights);
+    ob_imp_r = section_reader(kSecObliqueImputes);
+    ob_bnd_offsets.assign(num_trees, 0);
+    ob_term_offsets.assign(num_trees, 0);
+    size_t bnd_cur = 0;
+    size_t term_cur = 0;
+    for (uint64_t ti = 0; ti < num_trees; ++ti) {
+      ob_bnd_offsets[ti] = bnd_cur;
+      ob_term_offsets[ti] = term_cur;
+      const uint32_t nob = ob_counts[ti];
+      if (nob > 0) {
+        const size_t n_bound = static_cast<size_t>(nob) + 1;
+        const auto last_b = ob_bnd_r.View<uint32_t>((bnd_cur + nob) * sizeof(uint32_t), 1, "oblique_boundaries");
+        bnd_cur += n_bound;
+        term_cur += static_cast<size_t>(last_b[0]);
+      }
+    }
   }
   ByteReader st_r = has_stats ? section_reader(kSecStats) : ByteReader(nullptr, 0);
   ByteReader dg_r = has_diag ? section_reader(kSecDiagnostics) : ByteReader(nullptr, 0);
@@ -1385,6 +1476,29 @@ bool GBDT::LoadModelFromBinary(const char* buffer, size_t len) {
       std::vector<uint32_t> cat_threshold(n_thr);
       p.CopyTo(cat_threshold.data());
       TreeIO::SetCategorical(tree.get(), std::move(cat_boundaries), std::move(cat_threshold));
+    }
+
+    if (has_oblique && ob_counts[i] > 0) {
+      const uint32_t nob = ob_counts[i];
+      const size_t n_bound = static_cast<size_t>(nob) + 1;
+      std::vector<int> ob_bnd;
+      ReadWidened(ob_bnd_r, ob_bnd_offsets[i] * sizeof(uint32_t), n_bound, kDTypeU32, "oblique_boundaries", &ob_bnd);
+      if (ob_bnd.empty() || ob_bnd.front() != 0) {
+        Log::Fatal("FALB: corrupt model -- oblique_boundaries must start at 0");
+      }
+      for (size_t b = 1; b < ob_bnd.size(); ++b) {
+        if (ob_bnd[b] <= ob_bnd[b - 1]) {
+          Log::Fatal("FALB: corrupt model -- oblique_boundaries must be strictly increasing");
+        }
+      }
+      const size_t n_terms = static_cast<size_t>(ob_bnd.back());
+      std::vector<int> ob_feats;
+      ReadWidened(ob_feat_r, ob_term_offsets[i] * sizeof(uint32_t), n_terms, kDTypeU32, "oblique_features", &ob_feats);
+      std::vector<double> ob_wts(n_terms), ob_imps(n_terms);
+      ob_wt_r.View<double>(ob_term_offsets[i] * sizeof(double), n_terms, "oblique_weights").CopyTo(ob_wts.data());
+      ob_imp_r.View<double>(ob_term_offsets[i] * sizeof(double), n_terms, "oblique_imputes").CopyTo(ob_imps.data());
+      TreeIO::SetOblique(tree.get(), static_cast<int>(nob),
+                         std::move(ob_bnd), std::move(ob_feats), std::move(ob_wts), std::move(ob_imps));
     }
 
     if (has_stats) {

@@ -2661,13 +2661,21 @@ int64_t Booster::CalcNumPredict(int num_row, int predict_type, int start_iterati
 }
 
 namespace {
-double ComputeMeanSplitsPerRow(const Boosting* boosting, int start_iteration, int num_iteration) {
+double ComputeMeanSplitsPerRow(const Boosting* boosting, int start_iteration, int num_iteration,
+                               bool* out_has_oblique = nullptr) {
   const Boosting::PredictRange range = boosting->ResolvePredictRange(start_iteration, num_iteration, false);
   double splits = 0.0;
+  bool has_oblique = false;
   for (const Tree* tree : boosting->TreesInRange(range).trees) {
+    if (tree->num_oblique() > 0) {
+      has_oblique = true;
+    }
     splits += tree->MeanSplitsPerRow();
   }
-  return splits;
+  if (out_has_oblique != nullptr) {
+    *out_has_oblique = has_oblique;
+  }
+  return has_oblique ? 0.0 : splits;
 }
 }  // namespace
 
@@ -2677,11 +2685,15 @@ void Booster::CUDAPredictCostInputs(int start_iteration, int num_iteration, int 
   out[0] = -1.0;
   out[1] = -1.0;
   out[2] = 0.0;
-  if (what & 1) {
-    out[0] = ComputeMeanSplitsPerRow(boosting_.get(), start_iteration, num_iteration);
+  bool has_oblique = false;
+  if (what & (1 | 2)) {
+    const double splits = ComputeMeanSplitsPerRow(boosting_.get(), start_iteration, num_iteration, &has_oblique);
+    if (what & 1) {
+      out[0] = splits;
+    }
   }
 #ifdef USE_CUDA
-  if (what & 2) {
+  if ((what & 2) && !has_oblique) {
     int usable = 0;
     FLC_HasCUDAPredictor(&usable);
     if (usable) {
@@ -2741,12 +2753,15 @@ void Booster::ChoosePredictDevice(int64_t nrow, int32_t ncol, int in_itemsize, i
       est.probe_stage = 0;
     } else {
       // Stage 1: compute host split count and check best-case GPU (free=+inf, packed=true).
-      const double splits = ComputeMeanSplitsPerRow(boosting_.get(), start_iteration, num_iteration);
+      bool has_oblique = false;
+      const double splits = ComputeMeanSplitsPerRow(boosting_.get(), start_iteration, num_iteration, &has_oblique);
       est = Falcata::EvaluateAutoCudaCost(nrow, ncol, in_itemsize, out_bytes_per_row, splits,
                                           std::numeric_limits<double>::infinity(), num_trees, true,
                                           loaded, threads, cost);
       est.probe_stage = 1;
-      if (est.use_cuda) {
+      if (has_oblique) {
+        est.use_cuda = false;
+      } else if (est.use_cuda) {
         int usable = 0;
         FLC_HasCUDAPredictor(&usable);
         if (!usable) {

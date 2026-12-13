@@ -216,7 +216,7 @@ DatasetLoader::DatasetLoader(const Config& io_config, const PredictFunction& pre
   group_idx_ = NO_SPECIFIC;
   SetHeader(filename);
   store_raw_ = false;
-  if (io_config.linear_tree) {
+  if (io_config.linear_tree || io_config.split_axis == std::string("sparse_oblique")) {
     store_raw_ = true;
   }
 }
@@ -435,6 +435,9 @@ Dataset* DatasetLoader::LoadFromFile(const char* filename, int rank, int num_mac
   auto dataset = std::unique_ptr<Dataset>(new Dataset());
   if (store_raw_) {
     dataset->SetHasRaw(true);
+    if (config_.split_axis == std::string("sparse_oblique")) {
+      dataset->SetHasRawDouble(true);
+    }
   }
   data_size_t num_global_data = 0;
   std::vector<data_size_t> used_data_indices;
@@ -562,6 +565,9 @@ Dataset* DatasetLoader::LoadFromFileAlignWithOtherDataset(const char* filename, 
   auto dataset = std::unique_ptr<Dataset>(new Dataset());
   if (store_raw_) {
     dataset->SetHasRaw(true);
+    if (config_.split_axis == std::string("sparse_oblique")) {
+      dataset->SetHasRawDouble(true);
+    }
   }
   auto bin_filename = CheckCanLoadFromBin(filename);
   if (bin_filename.size() == 0) {
@@ -2241,7 +2247,8 @@ void DatasetLoader::ExtractFeaturesFromMemory(std::vector<std::string>* text_dat
     std::vector<std::pair<int, double>> oneline_features;
     Dataset::RowPushScratch scratch;
     std::vector<double> oneline_init_score(predict_fun_ ? static_cast<size_t>(num_class_) : 0);
-    std::vector<float> feature_row(has_raw ? static_cast<size_t>(num_features) : 0);
+    std::vector<double> feature_row(has_raw ? static_cast<size_t>(num_features) : 0);
+    const bool has_raw_double = dataset->has_raw_double();
     double tmp_label = 0.0;
 
     #pragma omp for schedule(static)
@@ -2266,7 +2273,7 @@ void DatasetLoader::ExtractFeaturesFromMemory(std::vector<std::string>* text_dat
         scratch.Prepare(num_features);
       }
       if (has_raw) {
-        std::fill(feature_row.begin(), feature_row.end(), 0.0f);
+        std::fill(feature_row.begin(), feature_row.end(), 0.0);
       }
       // push data
       for (const auto& inner_data : oneline_features) {
@@ -2283,7 +2290,7 @@ void DatasetLoader::ExtractFeaturesFromMemory(std::vector<std::string>* text_dat
             ci.target->Push(tid, i, b + ci.bin_add_offset);
           }
           if (has_raw) {
-            feature_row[static_cast<size_t>(ci.feature_idx)] = static_cast<float>(inner_data.second);
+            feature_row[static_cast<size_t>(ci.feature_idx)] = inner_data.second;
           }
         } else {
           if (inner_data.first == weight_idx_) {
@@ -2297,7 +2304,10 @@ void DatasetLoader::ExtractFeaturesFromMemory(std::vector<std::string>* text_dat
         for (size_t j = 0; j < feature_row.size(); ++j) {
           int feat_ind = dataset->numeric_feature_map_[j];
           if (feat_ind >= 0) {
-            dataset->raw_data_[feat_ind][i] = feature_row[j];
+            dataset->raw_data_[feat_ind][i] = static_cast<float>(feature_row[j]);
+            if (has_raw_double) {
+              dataset->raw_data_double_[feat_ind][i] = feature_row[j];
+            }
           }
         }
       }
@@ -2347,7 +2357,8 @@ void DatasetLoader::ExtractFeaturesFromFile(const char* filename, const Parser* 
       std::vector<std::pair<int, double>> oneline_features;
       Dataset::RowPushScratch scratch;
       std::vector<double> oneline_init_score(!init_score.empty() ? static_cast<size_t>(num_class_) : 0);
-      std::vector<float> feature_row(has_raw ? static_cast<size_t>(num_features) : 0);
+      std::vector<double> feature_row(has_raw ? static_cast<size_t>(num_features) : 0);
+      const bool has_raw_double = dataset->has_raw_double();
       double tmp_label = 0.0;
 
       #pragma omp for schedule(static)
@@ -2370,7 +2381,7 @@ void DatasetLoader::ExtractFeaturesFromFile(const char* filename, const Parser* 
           scratch.Prepare(num_features);
         }
         if (has_raw) {
-          std::fill(feature_row.begin(), feature_row.end(), 0.0f);
+          std::fill(feature_row.begin(), feature_row.end(), 0.0);
         }
         // push data
         for (const auto& inner_data : oneline_features) {
@@ -2387,7 +2398,7 @@ void DatasetLoader::ExtractFeaturesFromFile(const char* filename, const Parser* 
               ci.target->Push(tid, row_idx, b + ci.bin_add_offset);
             }
             if (has_raw) {
-              feature_row[static_cast<size_t>(ci.feature_idx)] = static_cast<float>(inner_data.second);
+              feature_row[static_cast<size_t>(ci.feature_idx)] = inner_data.second;
             }
           } else {
             if (inner_data.first == weight_idx_) {
@@ -2401,7 +2412,10 @@ void DatasetLoader::ExtractFeaturesFromFile(const char* filename, const Parser* 
           for (size_t j = 0; j < feature_row.size(); ++j) {
             int feat_ind = dataset->numeric_feature_map_[j];
             if (feat_ind >= 0) {
-              dataset->raw_data_[feat_ind][row_idx] = feature_row[j];
+              dataset->raw_data_[feat_ind][row_idx] = static_cast<float>(feature_row[j]);
+              if (has_raw_double) {
+                dataset->raw_data_double_[feat_ind][row_idx] = feature_row[j];
+              }
             }
           }
         }
