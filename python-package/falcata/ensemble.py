@@ -262,6 +262,8 @@ def _run_ensemble_train_cuda(
     member_seeds: List[int],
     member_max_iterations: List[int],
     member_feature_masks: Optional[np.ndarray] = None,
+    member_oof_groups: Optional[List[int]] = None,
+    num_oof_groups: int = 1,
     fold_ids: Optional[np.ndarray],
     base_row_mult: Optional[np.ndarray],
     shared_feature_sampling: bool,
@@ -298,6 +300,18 @@ def _run_ensemble_train_cuda(
         feat_mask_arr = np.ascontiguousarray(fm != 0, dtype=np.uint8)
         feat_mask_ptr = feat_mask_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8))
 
+    oof_grp_ptr: Any = None
+    oof_grp_arr: Any = None
+    eff_oof_groups = 1
+    if member_oof_groups is not None:
+        if len(member_oof_groups) != k:
+            raise ValueError(f"member_oof_groups length ({len(member_oof_groups)}) != number of members ({k})")
+        eff_oof_groups = max(1, int(num_oof_groups))
+        if any(g < 0 or g >= eff_oof_groups for g in member_oof_groups):
+            raise ValueError(f"member_oof_groups values must lie in [0, {eff_oof_groups - 1}]")
+        oof_grp_arr = (ctypes.c_int * k)(*[int(g) for g in member_oof_groups])
+        oof_grp_ptr = oof_grp_arr
+
     fold_ptr: Any = None
     fold_arr: Optional[np.ndarray] = None
     if fold_ids is not None:
@@ -330,7 +344,10 @@ def _run_ensemble_train_cuda(
     oof_buf: Optional[np.ndarray] = None
     oof_ptr: Any = None
     if fold_ids is not None and return_oof:
-        oof_buf = np.empty(num_data, dtype=np.float64)
+        if member_oof_groups is not None:
+            oof_buf = np.empty((eff_oof_groups, num_data), dtype=np.float64)
+        else:
+            oof_buf = np.empty(num_data, dtype=np.float64)
         oof_ptr = oof_buf.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
 
     stats_ints = (ctypes.c_int * 7)()
@@ -352,6 +369,8 @@ def _run_ensemble_train_cuda(
                 sd_arr,
                 mi_arr,
                 feat_mask_ptr,
+                oof_grp_ptr,
+                ctypes.c_int(eff_oof_groups),
                 fold_ptr,
                 base_rm_ptr,
                 ctypes.c_int(num_boost_round),
@@ -385,6 +404,8 @@ def _run_ensemble_train_cuda(
                 sd_arr,
                 mi_arr,
                 feat_mask_ptr,
+                oof_grp_ptr,
+                ctypes.c_int(eff_oof_groups),
                 fold_ptr,
                 base_rm_ptr,
                 ctypes.c_int(1 if shared_feature_sampling else 0),
@@ -842,6 +863,7 @@ class Ensemble:
         fold_ids: Optional[np.ndarray] = None,
         member_fold_ids: Optional[Sequence[int]] = None,
         member_feature_masks: Optional[np.ndarray] = None,
+        member_oof_groups: Optional[Sequence[int]] = None,
         base_row_mult: Optional[np.ndarray] = None,
         early_stopping_rounds: int = 0,
         early_stopping_mode: str = "per_fold",
@@ -1056,6 +1078,19 @@ class Ensemble:
                 raise ValueError(f"member_feature_masks must have shape ({k}, {num_features}), got {fm_arr.shape}")
             ordered_feature_masks = np.ascontiguousarray(fm_arr[order] != 0, dtype=np.uint8)
 
+        ordered_oof_groups: Optional[List[int]] = None
+        num_oof_groups = 1
+        if member_oof_groups is not None:
+            if fold_arr is None:
+                raise ValueError("member_oof_groups requires fold_ids to be provided")
+            raw_groups = [int(g) for g in member_oof_groups]
+            if len(raw_groups) != k:
+                raise ValueError(f"member_oof_groups length ({len(raw_groups)}) != number of members ({k})")
+            if any(g < 0 for g in raw_groups):
+                raise ValueError("member_oof_groups values must be >= 0")
+            num_oof_groups = max(raw_groups) + 1 if raw_groups else 1
+            ordered_oof_groups = [raw_groups[i] for i in order]
+
         res = _run_ensemble_train_cuda(
             train_set=train_set,
             base_params=self.params,
@@ -1067,6 +1102,8 @@ class Ensemble:
             member_seeds=[m_seeds[i] for i in order],
             member_max_iterations=[m_max_iters[i] for i in order],
             member_feature_masks=ordered_feature_masks,
+            member_oof_groups=ordered_oof_groups,
+            num_oof_groups=num_oof_groups,
             fold_ids=fold_arr,
             base_row_mult=effective_base_mult,
             shared_feature_sampling=(self.feature_sampling == "shared_per_iter"),

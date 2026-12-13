@@ -43,6 +43,7 @@ struct CpuEnsembleMemberSpec {
   uint32_t member_seed = 42u;
   int max_iterations = -1;
   std::vector<uint8_t> allowed_features;
+  int oof_group = 0;
 };
 
 struct CpuEnsembleStats {
@@ -153,10 +154,12 @@ inline CpuEnsembleTrainResult TrainEnsembleCPU(
     int early_stopping_mode,
     bool return_oof,
     bool oof_raw_score,
-    int valid_metric_kind) {
+    int valid_metric_kind,
+    int num_oof_groups = 1) {
   CHECK_NOTNULL(train_data);
   const int num_members = static_cast<int>(specs.size());
   CHECK_GT(num_members, 0);
+  const int eff_oof_groups = std::max(1, num_oof_groups);
   if (num_iterations <= 0) {
     Log::Fatal("FLC_EnsembleTrainCPU: num_iterations (%d) must be > 0", num_iterations);
   }
@@ -524,9 +527,17 @@ inline CpuEnsembleTrainResult TrainEnsembleCPU(
     result.valid_metrics.resize(static_cast<size_t>(completed_iters) * static_cast<size_t>(num_members));
   }
 
-  // Finalize best_iterations and OOF predictions (matching CUDAEnsembleTrainer contract).
+  // Finalize best_iterations and 1-D or 2-D row-major (num_oof_groups, num_data) OOF predictions.
   if (return_oof && any_valid) {
-    result.oof_predictions.assign(static_cast<size_t>(num_data), 0.0);
+    for (int m = 0; m < num_members; ++m) {
+      if (members[static_cast<size_t>(m)].has_valid) {
+        const int g = specs[static_cast<size_t>(m)].oof_group;
+        if (g < 0 || g >= eff_oof_groups) {
+          Log::Fatal("FLC_EnsembleTrainCPU: member %d oof_group (%d) out of range [0, %d)", m, g, eff_oof_groups);
+        }
+      }
+    }
+    result.oof_predictions.assign(static_cast<size_t>(eff_oof_groups) * static_cast<size_t>(num_data), 0.0);
   }
 
   result.models.reserve(static_cast<size_t>(num_members));
@@ -541,6 +552,8 @@ inline CpuEnsembleTrainResult TrainEnsembleCPU(
     result.best_iterations[static_cast<size_t>(m)] = bi;
 
     if (return_oof && st.has_valid) {
+      const size_t group_offset =
+          static_cast<size_t>(specs[static_cast<size_t>(m)].oof_group) * static_cast<size_t>(num_data);
       const double* oof_src = nullptr;
       if ((use_es_per_fold || use_es_mean) && !st.best_valid_preds.empty()) {
         oof_src = st.best_valid_preds.data();
@@ -554,7 +567,7 @@ inline CpuEnsembleTrainResult TrainEnsembleCPU(
         if (st.is_binary && !oof_raw_score) {
           val = detail::StableSigmoidCpu(st.config.sigmoid * val);
         }
-        result.oof_predictions[static_cast<size_t>(st.valid_rows[idx])] = val;
+        result.oof_predictions[group_offset + static_cast<size_t>(st.valid_rows[idx])] = val;
       }
     }
 

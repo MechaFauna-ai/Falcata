@@ -1269,7 +1269,7 @@ FALCATA_C_EXPORT int FLC_EnsembleTrainCUDA(
     double* out_stats_doubles);
 
 /*!
- * \brief Extended ``FLC_EnsembleTrainCUDA`` adding optional per-member raw-feature masks.
+ * \brief Extended ``FLC_EnsembleTrainCUDA`` adding optional per-member raw-feature masks and 2-D multi-family OOF output.
  *
  * \param train_data Constructed training Dataset handle
  * \param base_parameters LightGBM-style base parameter string
@@ -1284,6 +1284,10 @@ FALCATA_C_EXPORT int FLC_EnsembleTrainCUDA(
  * \param member_feature_masks Optional row-major uint8 array of shape ``(num_members, num_total_features)``
  *                             where non-zero allows a raw feature for member ``k`` and 0 excludes it.
  *                             Pass ``nullptr`` to allow all features for every member.
+ * \param member_oof_groups Optional length-``num_members`` array of group indices in ``[0, num_oof_groups)``.
+ *                          When non-null and ``num_oof_groups > 1``, ``out_oof_preds`` receives a row-major
+ *                          ``(num_oof_groups, num_data)`` OOF matrix.
+ * \param num_oof_groups Number of OOF output rows (``<= 1`` for legacy 1-D ``num_data`` output).
  * \param fold_ids Optional uint8 array of length num_data assigning each row to a CV fold (nullable)
  * \param base_row_mult Optional uint8 array of length num_data composed into every member's row_mult
  *        (e.g. Tomek Links keep mask from FLC_FindTomekLinks; nullable)
@@ -1298,8 +1302,8 @@ FALCATA_C_EXPORT int FLC_EnsembleTrainCUDA(
  * \param[out] out_best_iterations Optional array of K ints receiving 1-based best iteration per member
  * \param[out] out_global_best_iteration Optional output receiving 1-based global best iteration
  * \param[out] out_completed_iterations Optional output receiving completed iterations count
- * \param[out] out_valid_metrics Optional buffer of size max_iters * K receiving row-major valid metrics
- * \param[out] out_oof_preds Optional buffer of size num_data receiving OOF predictions
+ * \param[out] out_valid_metrics Optional buffer of size num_iterations * K receiving row-major valid metrics
+ * \param[out] out_oof_preds Optional buffer receiving OOF predictions (``num_data`` or ``num_oof_groups * num_data``)
  * \param[out] out_member_train_priors Optional buffer of size K receiving effective positive training priors
  * \param[out] out_stats_ints Optional buffer of 7 ints receiving run diagnostics
  * \param[out] out_stats_doubles Optional buffer of 3 doubles receiving VRAM/timing diagnostics
@@ -1317,6 +1321,8 @@ FALCATA_C_EXPORT int FLC_EnsembleTrainCUDAEx(
     const uint32_t* member_seeds,
     const int* member_max_iterations,
     const uint8_t* member_feature_masks,
+    const int* member_oof_groups,
+    int num_oof_groups,
     const uint8_t* fold_ids,
     const uint8_t* base_row_mult,
     int shared_feature_sampling,
@@ -1490,7 +1496,7 @@ FALCATA_C_EXPORT int FLC_EnsembleTrainCPU(
     double* out_stats_doubles);
 
 /*!
- * \brief Extended ``FLC_EnsembleTrainCPU`` adding optional per-member raw-feature masks.
+ * \brief Extended ``FLC_EnsembleTrainCPU`` adding optional per-member raw-feature masks and 2-D multi-family OOF output.
  *
  * \param train_data Constructed training Dataset handle
  * \param base_parameters LightGBM-style base parameter string
@@ -1505,6 +1511,10 @@ FALCATA_C_EXPORT int FLC_EnsembleTrainCPU(
  * \param member_feature_masks Optional row-major uint8 array of shape ``(num_members, num_total_features)``
  *                             where non-zero allows a raw feature for member ``k`` and 0 excludes it.
  *                             Pass ``nullptr`` to allow all features for every member.
+ * \param member_oof_groups Optional length-``num_members`` array of group indices in ``[0, num_oof_groups)``.
+ *                          When non-null and ``num_oof_groups > 1``, ``out_oof_preds`` receives a row-major
+ *                          ``(num_oof_groups, num_data)`` OOF matrix.
+ * \param num_oof_groups Number of OOF output rows (``<= 1`` for legacy 1-D ``num_data`` output).
  * \param fold_ids Optional length-N uint8 fold assignments for CV holdout & OOF
  * \param base_row_mult Optional length-N uint8 base row multiplicities composed with member policies
  * \param num_iterations Maximum boosting iterations (> 0)
@@ -1520,8 +1530,7 @@ FALCATA_C_EXPORT int FLC_EnsembleTrainCPU(
  * \param[out] out_valid_metrics Optional row-major validation metric grid; caller must allocate
  *                               ``num_iterations * K`` doubles (only the first
  *                               ``completed_iterations * K`` entries are written)
- * \param[out] out_oof_preds Optional length-N out-of-fold prediction buffer (rows outside every
- *                           validation fold are zero-initialized)
+ * \param[out] out_oof_preds Optional out-of-fold prediction buffer (``num_data`` or ``num_oof_groups * num_data``)
  * \param[out] out_member_train_priors Optional length-K effective positive training priors
  * \param[out] out_stats_ints Optional length-7 integer run statistics array
  * \param[out] out_stats_doubles Optional length-3 floating-point run statistics array
@@ -1539,6 +1548,8 @@ FALCATA_C_EXPORT int FLC_EnsembleTrainCPUEx(
     const uint32_t* member_seeds,
     const int* member_max_iterations,
     const uint8_t* member_feature_masks,
+    const int* member_oof_groups,
+    int num_oof_groups,
     const uint8_t* fold_ids,
     const uint8_t* base_row_mult,
     int num_iterations,

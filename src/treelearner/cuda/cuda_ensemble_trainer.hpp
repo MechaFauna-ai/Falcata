@@ -39,6 +39,7 @@ struct EnsembleMemberSpec {
   uint32_t member_seed = 0;                        // seed for member-level Philox row_mult generation
   int max_iterations = -1;                         // <= 0 uses global num_iterations
   std::vector<uint8_t> allowed_features;           // optional length num_total_features (1 = allowed, 0 = excluded)
+  int oof_group = 0;                               // row index in 2-D OOF output [0..num_oof_groups-1]
 };
 
 /*! \brief Early stopping policy for batched CV runs. */
@@ -102,13 +103,14 @@ class CUDAEnsembleTrainer {
                       bool shared_feature_sampling);
   ~CUDAEnsembleTrainer();
 
-  /*! \brief Train all K members in lockstep up to num_iterations. */
+  /*! \brief Train all K members concurrently up to num_iterations (with dynamic slot work-stealing when K > S). */
   EnsembleTrainResult Train(int num_iterations,
                             int early_stopping_rounds,
                             EnsembleEarlyStoppingMode es_mode,
                             bool return_oof,
                             bool oof_raw_score,
-                            EnsembleValidMetricKind valid_metric_kind = EnsembleValidMetricKind::kL2);
+                            EnsembleValidMetricKind valid_metric_kind = EnsembleValidMetricKind::kL2,
+                            int num_oof_groups = 1);
 
  private:
   enum class ObjKind { kRegressionL2, kBinary };

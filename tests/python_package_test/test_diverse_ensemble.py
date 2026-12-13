@@ -1049,3 +1049,194 @@ def test_diverse_ensemble_preserves_float64_raw_precision_and_rejects_masked_for
             members=[{"num_leaves": 7}, {"num_leaves": 7}],
             num_boost_round=3,
         ).fit(X, y, member_feature_masks=masks)
+
+
+@pytest.mark.parametrize("device_type", ["cpu", pytest.param("cuda", marks=cuda_only)])
+def test_ensemble_2d_oof_groups_parity(device_type):
+    """member_oof_groups produces an exact (G, N) 2-D OOF matrix matching separate single-family CV runs."""
+    X, y = _make_synthetic(n=600, f=10, task="binary", seed=515)
+    nfold = 4
+    fids = (np.arange(len(y)) % nfold).astype(np.uint8)
+    base = {
+        "objective": "binary",
+        "device_type": device_type,
+        "learning_rate": 0.08,
+        "min_data_in_leaf": 15,
+        "verbose": -1,
+    }
+    if device_type == "cuda":
+        base["cuda_plan"] = "auto,nonquant_deterministic:on"
+
+    fam_specs = [
+        {"boosting": "gbdt", "num_leaves": 15, "max_depth": 4, "num_iterations": 20},
+        {"boosting": "gbdt", "num_leaves": 31, "max_depth": 6, "num_iterations": 25},
+        {
+            "boosting": "rf",
+            "num_leaves": 31,
+            "max_depth": 6,
+            "bagging_fraction": 0.8,
+            "bagging_freq": 1,
+            "num_iterations": 15,
+        },
+    ]
+    members = []
+    m_fids = []
+    m_grps = []
+    for g, sp in enumerate(fam_specs):
+        for f in range(nfold):
+            ov = dict(sp)
+            ov["bagging_seed"] = 100 + g * 20 + f
+            ov["feature_fraction_seed"] = 100 + g * 20 + f
+            members.append(ov)
+            m_fids.append(f)
+            m_grps.append(g)
+
+    ens_multi = flc.Ensemble(params=base, members=members, pack="bucketed", num_boost_round=25).fit(
+        X,
+        y,
+        fold_ids=fids,
+        member_fold_ids=m_fids,
+        member_oof_groups=m_grps,
+        early_stopping_rounds=0,
+        return_oof=True,
+        oof_raw_score=True,
+    )
+    assert ens_multi.oof_predictions_ is not None
+    assert ens_multi.oof_predictions_.shape == (len(fam_specs), len(y))
+
+    for g in range(len(fam_specs)):
+        sub_members = members[g * nfold : (g + 1) * nfold]
+        ens_ref = flc.Ensemble(params=base, members=sub_members, num_boost_round=25).fit(
+            X,
+            y,
+            fold_ids=fids,
+            member_fold_ids=list(range(nfold)),
+            early_stopping_rounds=0,
+            return_oof=True,
+            oof_raw_score=True,
+        )
+        assert ens_ref.oof_predictions_ is not None
+        np.testing.assert_allclose(ens_multi.oof_predictions_[g], ens_ref.oof_predictions_, rtol=1e-10, atol=1e-10)
+
+    # Validation error checks.
+    with pytest.raises(ValueError, match="member_oof_groups length"):
+        flc.Ensemble(params=base, members=members, num_boost_round=2).fit(
+            X, y, fold_ids=fids, member_fold_ids=m_fids, member_oof_groups=[0, 1], return_oof=True
+        )
+    with pytest.raises(ValueError, match="member_oof_groups requires fold_ids"):
+        flc.Ensemble(params=base, members=members, num_boost_round=2).fit(X, y, member_oof_groups=m_grps)
+
+
+@cuda_only
+def test_cuda_ensemble_dynamic_slot_work_stealing_and_2d_oof():
+    """Heterogeneous K=24 (>16 slots) dynamic work-stealing produces bit-exact 2-D OOF and eliminates post-hoc OOF predict."""
+    X, y = _make_synthetic(n=800, f=10, task="binary", seed=808)
+    nfold = 4
+    fids = (np.arange(len(y)) % nfold).astype(np.uint8)
+    base = {
+        "objective": "binary",
+        "device_type": "cuda",
+        "cuda_plan": "auto,nonquant_deterministic:on",
+        "learning_rate": 0.1,
+        "min_data_in_leaf": 15,
+        "verbose": -1,
+    }
+    # 6 heterogeneous families x 4 folds = 24 members (> 16 concurrent GPU slots) with varied max_iters & shapes.
+    specs = [
+        flc.ModelSpec(name="short_d3_a", params={"num_leaves": 7, "max_depth": 3}, num_boost_round=8),
+        flc.ModelSpec(
+            name="short_d3_b", params={"num_leaves": 7, "max_depth": 3, "feature_fraction": 0.8}, num_boost_round=10
+        ),
+        flc.ModelSpec(name="med_d5_a", params={"num_leaves": 31, "max_depth": 5}, num_boost_round=20),
+        flc.ModelSpec(
+            name="med_d5_b", params={"num_leaves": 31, "max_depth": 5, "extra_trees": True}, num_boost_round=25
+        ),
+        flc.ModelSpec(name="deep_d7_a", params={"num_leaves": 63, "max_depth": 7}, num_boost_round=35),
+        flc.ModelSpec(
+            name="deep_d7_b", params={"num_leaves": 63, "max_depth": 7, "feature_fraction": 0.7}, num_boost_round=35
+        ),
+    ]
+    ens_all = flc.DiverseEnsemble(
+        task="binary",
+        specs=specs,
+        base_params=base,
+        nfold=nfold,
+        early_stopping_rounds=10,
+        include_oblique=False,
+        batch_mode="all_at_once",
+        device_type="cuda",
+        seed=19,
+    ).fit(X, y, fold_ids=fids)
+
+    ens_fam = flc.DiverseEnsemble(
+        task="binary",
+        specs=specs,
+        base_params=base,
+        nfold=nfold,
+        early_stopping_rounds=10,
+        include_oblique=False,
+        batch_mode="by_family",
+        device_type="cuda",
+        seed=19,
+    ).fit(X, y, fold_ids=fids)
+
+    assert ens_all.oof_raw_ is not None
+    assert ens_fam.oof_raw_ is not None
+    assert all(st["oof_predict_s"] == 0.0 for st in ens_all.family_stats_)
+    np.testing.assert_allclose(ens_all.oof_raw_, ens_fam.oof_raw_, rtol=1e-12, atol=1e-12)
+
+
+@pytest.mark.parametrize("device_type", ["cpu", pytest.param("cuda", marks=cuda_only)])
+def test_ensemble_2d_oof_early_stopping_matches_independent_booster_predict(device_type):
+    """Native 2-D OOF with per-fold early stopping, RF, and bagging matches independent booster.predict ground truth."""
+    X, y = _make_synthetic(n=800, f=10, task="binary", seed=919)
+    nfold = 3
+    fids = (np.arange(len(y)) % nfold).astype(np.uint8)
+    base = {
+        "objective": "binary",
+        "device_type": device_type,
+        "learning_rate": 0.15,
+        "min_data_in_leaf": 15,
+        "verbose": -1,
+    }
+    fam_specs = [
+        {"boosting": "gbdt", "num_leaves": 15, "max_depth": 4, "bagging_fraction": 0.8, "bagging_freq": 1},
+        {"boosting": "rf", "num_leaves": 31, "max_depth": 6, "bagging_fraction": 0.8, "bagging_freq": 1},
+    ]
+    members, m_fids, m_grps = [], [], []
+    for g, sp in enumerate(fam_specs):
+        for f in range(nfold):
+            ov = dict(sp)
+            ov["bagging_seed"] = 300 + g * 10 + f
+            ov["feature_fraction_seed"] = 300 + g * 10 + f
+            members.append(ov)
+            m_fids.append(f)
+            m_grps.append(g)
+
+    ens = flc.Ensemble(params=base, members=members, pack="bucketed", num_boost_round=40).fit(
+        X,
+        y,
+        fold_ids=fids,
+        member_fold_ids=m_fids,
+        member_oof_groups=m_grps,
+        early_stopping_rounds=5,
+        early_stopping_mode="per_fold",
+        return_oof=True,
+        oof_raw_score=True,
+    )
+    assert ens.oof_predictions_ is not None
+    assert ens.oof_predictions_.shape == (2, len(y))
+    # Verify per-fold early stopping actually stopped at least one GBDT fold before round 40.
+    assert any(0 < ens.best_iterations_[f] < 40 for f in range(nfold))
+
+    # Compare every group and fold directly against independent Booster.predict() ground truth.
+    for g, sp in enumerate(fam_specs):
+        is_rf = sp["boosting"] == "rf"
+        for f in range(nfold):
+            mask = fids == f
+            bst = ens.boosters_[g * nfold + f]
+            num_it = bst.best_iteration if bst.best_iteration > 0 else bst.num_trees()
+            ref_raw = np.asarray(bst.predict(X[mask], raw_score=True, num_iteration=num_it), dtype=np.float64)
+            if is_rf and num_it > 0:
+                ref_raw = ref_raw / float(num_it)
+            np.testing.assert_allclose(ens.oof_predictions_[g, mask], ref_raw, rtol=1e-7, atol=1e-7)
