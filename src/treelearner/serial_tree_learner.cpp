@@ -1424,7 +1424,7 @@ void SerialTreeLearner::RenewTreeOutputBreimanBinary(Tree* tree,
   }
   const int n_leaves = tree->num_leaves();
   const data_size_t* bag_mapper = nullptr;
-  if (total_num_data != num_data_) {
+  if (total_num_data != num_data_ && bag_indices != nullptr) {
     CHECK_EQ(bag_cnt, num_data_);
     bag_mapper = bag_indices;
   }

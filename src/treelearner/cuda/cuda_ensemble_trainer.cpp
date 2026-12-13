@@ -905,6 +905,9 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
         if (slot_rf_leaf_buf_[w].Size() < 2 * max_leaves_sz) {
           slot_rf_leaf_buf_[w].Resize(2 * max_leaves_sz);
         }
+        if (m.config.post_prune_gamma > 0.0 && slot_rf_leaf_map_buf_[w].Size() < static_cast<size_t>(num_data_)) {
+          slot_rf_leaf_map_buf_[w].Resize(static_cast<size_t>(num_data_));
+        }
       }
       const bool need_dyn_bag = (m.config.bagging_fraction < 1.0 - kEpsilon && m.config.bagging_freq > 0);
       need_dyn_bag_vec[static_cast<size_t>(i)] = need_dyn_bag;
@@ -1189,9 +1192,12 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
               leaf_map = slot_rf_leaf_map_buf_[w].RawDataReadOnly();
             }
             const label_t* d_w = has_dataset_weights_ ? cuda_weights_.RawDataReadOnly() : nullptr;
+            const double wp_num = m.label_w_pos * m.train_prior;
+            const double wp_den = wp_num + m.label_w_neg * (1.0 - m.train_prior);
+            const double breiman_prior = (wp_den > 0.0) ? (wp_num / wp_den) : 0.5;
             EnsembleLaunchBreimanBinaryRFLeaves(
                 leaf_map, rf_bag_idx, rf_bag_cnt, cuda_labels_.RawDataReadOnly(), d_w, rf_rm,
-                m.train_prior, m.config.rf_leaf_smoothing, static_cast<double>(m.config.sigmoid),
+                breiman_prior, m.config.rf_leaf_smoothing, static_cast<double>(m.config.sigmoid),
                 m.label_w_neg, m.label_w_pos, cuda_tree->num_leaves(),
                 slot_rf_leaf_buf_[w].RawData(), cuda_tree->cuda_leaf_value_ref(), exec_stream);
             cuda_tree->SyncLeafValuesToHostOnStream(exec_stream);
@@ -1265,7 +1271,18 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
             }
           }
         }
-        const double const_val = m.is_rf ? (m.init_score + rf_root_residual) : (is_first_tree ? m.init_score : 0.0);
+        double const_val = is_first_tree ? m.init_score : 0.0;
+        if (m.is_rf) {
+          if (use_breiman_rf) {
+            const double wp_num = m.label_w_pos * m.train_prior;
+            const double wp_den = wp_num + m.label_w_neg * (1.0 - m.train_prior);
+            const double bp = std::min(1.0 - 1e-6, std::max(1e-6, (wp_den > 0.0) ? (wp_num / wp_den) : 0.5));
+            const double inv_sig = (std::fabs(m.config.sigmoid) > kEpsilon) ? (1.0 / m.config.sigmoid) : 1.0;
+            const_val = std::log(bp / (1.0 - bp)) * inv_sig;
+          } else {
+            const_val = m.init_score + rf_root_residual;
+          }
+        }
         tree->AsConstantTree(const_val, num_data_);
         if (m.is_rf) {
           EnsembleLaunchScaleDouble(m.cuda_scores.RawData(), static_cast<double>(prev_trees), num_data_, exec_stream);

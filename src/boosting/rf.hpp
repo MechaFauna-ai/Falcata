@@ -891,41 +891,65 @@ class RF : public GBDT {
            config_->focal_gamma <= 0.0 && config_->focal_alpha < 0.0;
   }
 
-  void ApplyBreimanBinaryRFLeaves(TreeLearner* learner, Tree* tree, int cur_tree_id,
+  void ApplyBreimanBinaryRFLeaves(TreeLearner* learner, Tree* tree, int /*cur_tree_id*/,
                                   const data_size_t* bag_indices, data_size_t bag_cnt) const {
     if (tree == nullptr || tree->num_leaves() <= 0) {
       return;
     }
     const label_t* labels = train_data_->metadata().label();
     const label_t* weights = train_data_->metadata().weights();
-    const uint8_t* row_mult = (data_sample_strategy_ != nullptr) ? data_sample_strategy_->effective_host_row_mult() : nullptr;
-    double label_w_neg = 1.0;
-    double label_w_pos = 1.0;
-    if (config_->is_unbalance && labels != nullptr) {
+    const uint8_t* base_rm = (data_sample_strategy_ != nullptr) ? data_sample_strategy_->host_row_mult() : nullptr;
+    const uint8_t* eff_rm =
+        (data_sample_strategy_ != nullptr) ? data_sample_strategy_->effective_host_row_mult() : nullptr;
+    // Cache class weights and weighted training positive rate once per (train_data_, base_rm, is_unbalance, scale_pos_weight)
+    // so we neither recount all n rows per tree nor depend on boost_from_average / init_scores_.
+    if (!breiman_stats_cached_ || breiman_stats_rm_ptr_ != base_rm || breiman_stats_data_ != train_data_ ||
+        breiman_stats_unbal_ != config_->is_unbalance || breiman_stats_spw_ != config_->scale_pos_weight) {
+      double w_neg = 1.0;
+      double w_pos = 1.0;
+      double sum_pos = 0.0;
+      double sum_neg = 0.0;
       data_size_t cnt_pos = 0;
       data_size_t cnt_neg = 0;
-      for (data_size_t i = 0; i < num_data_; ++i) {
-        if (row_mult != nullptr && row_mult[i] == 0u) continue;
-        if (labels[i] > 0) {
-          ++cnt_pos;
-        } else {
-          ++cnt_neg;
+      if (labels != nullptr) {
+        for (data_size_t i = 0; i < num_data_; ++i) {
+          const uint8_t rm = (base_rm != nullptr) ? base_rm[i] : 1u;
+          if (rm == 0u) continue;
+          double w = (weights != nullptr) ? static_cast<double>(weights[i]) : 1.0;
+          if (rm > 1u) w *= static_cast<double>(rm);
+          if (labels[i] > 0) {
+            ++cnt_pos;
+            sum_pos += w;
+          } else {
+            ++cnt_neg;
+            sum_neg += w;
+          }
         }
       }
-      if (cnt_pos > 0 && cnt_neg > 0) {
+      if (config_->is_unbalance && cnt_pos > 0 && cnt_neg > 0) {
         if (cnt_pos > cnt_neg) {
-          label_w_neg = static_cast<double>(cnt_pos) / static_cast<double>(cnt_neg);
+          w_neg = static_cast<double>(cnt_pos) / static_cast<double>(cnt_neg);
         } else {
-          label_w_pos = static_cast<double>(cnt_neg) / static_cast<double>(cnt_pos);
+          w_pos = static_cast<double>(cnt_neg) / static_cast<double>(cnt_pos);
         }
       }
+      w_pos *= static_cast<double>(config_->scale_pos_weight);
+      const double wp_num = w_pos * sum_pos;
+      const double wp_den = wp_num + w_neg * sum_neg;
+      breiman_w_neg_ = w_neg;
+      breiman_w_pos_ = w_pos;
+      breiman_prior_ = (wp_den > 0.0) ? (wp_num / wp_den) : 0.5;
+      breiman_stats_rm_ptr_ = base_rm;
+      breiman_stats_data_ = train_data_;
+      breiman_stats_unbal_ = config_->is_unbalance;
+      breiman_stats_spw_ = config_->scale_pos_weight;
+      breiman_stats_cached_ = true;
     }
-    label_w_pos *= static_cast<double>(config_->scale_pos_weight);
     const double sig = static_cast<double>(config_->sigmoid);
-    const double z0 = sig * init_scores_[cur_tree_id];
-    const double prior = 1.0 / (1.0 + std::exp(-z0));
     if (tree->num_leaves() <= 1) {
-      tree->SetLeafOutput(0, init_scores_[cur_tree_id]);
+      const double bp = std::min(1.0 - 1e-6, std::max(1e-6, breiman_prior_));
+      const double inv_sig = (std::fabs(sig) > kEpsilon) ? (1.0 / sig) : 1.0;
+      tree->SetLeafOutput(0, std::log(bp / (1.0 - bp)) * inv_sig);
       #ifdef USE_CUDA
       if (tree->is_cuda_tree()) {
         static_cast<CUDATree*>(tree)->SyncLeafOutputFromHostToCUDA();
@@ -934,10 +958,18 @@ class RF : public GBDT {
       return;
     }
     learner->RenewTreeOutputBreimanBinary(
-        tree, labels, weights, row_mult, prior, config_->rf_leaf_smoothing,
-        sig, label_w_neg, label_w_pos, num_data_, bag_indices, bag_cnt);
+        tree, labels, weights, eff_rm, breiman_prior_, config_->rf_leaf_smoothing,
+        sig, breiman_w_neg_, breiman_w_pos_, num_data_, bag_indices, bag_cnt);
   }
 
+  mutable bool breiman_stats_cached_ = false;
+  mutable const uint8_t* breiman_stats_rm_ptr_ = nullptr;
+  mutable const Dataset* breiman_stats_data_ = nullptr;
+  mutable bool breiman_stats_unbal_ = false;
+  mutable double breiman_stats_spw_ = 1.0;
+  mutable double breiman_w_neg_ = 1.0;
+  mutable double breiman_w_pos_ = 1.0;
+  mutable double breiman_prior_ = 0.5;
   std::vector<double> init_scores_;
   /*! \brief Trees not yet added to the train score, oldest first (rf_lazy_train_score) */
   mutable std::vector<DeferredTrainTree> deferred_train_trees_;

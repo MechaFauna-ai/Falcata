@@ -1347,3 +1347,50 @@ def test_cuda_deep_unconstrained_breiman_rf_and_ert():
         )
     )
     assert ll < 0.35
+
+
+@pytest.mark.parametrize("boost_from_average", [True, False])
+def test_rf_breiman_leaves_exact_analytical_cross_backend_parity(boost_from_average):
+    """Hand-computed weighted Breiman log-odds match CPU flc.train, CUDA flc.train, and CUDA Ensemble identically."""
+    # Two clean groups on feature 0: x=0 has 10 pos / 30 neg; x=1 has 50 pos / 10 neg (total 60 pos, 40 neg).
+    X = np.array([[0.0]] * 40 + [[1.0]] * 60, dtype=np.float32)
+    y = np.array([1.0] * 10 + [0.0] * 30 + [1.0] * 50 + [0.0] * 10, dtype=np.float32)
+    alpha = 4.0
+    spw = 3.0
+    sig = 1.5
+
+    # Weighted prior = (spw * 60) / (spw * 60 + 1.0 * 40) = 180 / 220.
+    prior = (spw * 60.0) / (spw * 60.0 + 40.0)
+    p_left = (spw * 10.0 + alpha * prior) / (spw * 10.0 + 30.0 + alpha)
+    p_right = (spw * 50.0 + alpha * prior) / (spw * 50.0 + 10.0 + alpha)
+    expected = np.array([np.log(p_left / (1.0 - p_left)) / sig, np.log(p_right / (1.0 - p_right)) / sig])
+    X_probe = np.array([[0.0], [1.0]], dtype=np.float32)
+
+    base = {
+        "objective": "binary",
+        "boosting": "rf",
+        "num_leaves": 2,
+        "max_depth": 1,
+        "bagging_fraction": 1.0,
+        "bagging_freq": 0,
+        "feature_fraction": 0.9,
+        "min_data_in_leaf": 1,
+        "scale_pos_weight": spw,
+        "sigmoid": sig,
+        "boost_from_average": boost_from_average,
+        "rf_breiman_leaves": True,
+        "rf_leaf_smoothing": alpha,
+        "verbose": -1,
+    }
+    p_cpu = {**base, "device_type": "cpu"}
+    bst_cpu = flc.train(p_cpu, flc.Dataset(X, label=y, params=p_cpu).construct(), num_boost_round=1)
+    np.testing.assert_allclose(bst_cpu.predict(X_probe, raw_score=True), expected, rtol=1e-10, atol=1e-10)
+
+    if os.getenv("TASK", "") == "cuda":
+        p_gpu = {**base, "device_type": "cuda"}
+        bst_gpu = flc.train(p_gpu, flc.Dataset(X, label=y, params=p_gpu).construct(), num_boost_round=1)
+        np.testing.assert_allclose(bst_gpu.predict(X_probe, raw_score=True), expected, rtol=1e-10, atol=1e-10)
+
+        ens_gpu = flc.Ensemble(params=p_gpu, members=flc.Bags(2, base_seed=3), num_boost_round=1).fit(X, y)
+        for bst_m in ens_gpu.boosters_:
+            np.testing.assert_allclose(bst_m.predict(X_probe, raw_score=True), expected, rtol=1e-10, atol=1e-10)

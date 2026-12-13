@@ -501,7 +501,8 @@ void CUDATree::AddBiasOnStream(double val, cudaStream_t stream) {
 
 void CUDATree::SyncLeafValuesToHostOnStream(cudaStream_t stream) {
   InvalidateShapCache();
-  if (num_leaves_ > 0 && cuda_leaf_value_.Size() >= static_cast<size_t>(num_leaves_)) {
+  if (num_leaves_ > 0 && cuda_leaf_value_.Size() >= static_cast<size_t>(num_leaves_) &&
+      leaf_value_.size() >= static_cast<size_t>(num_leaves_)) {
     CopyFromCUDADeviceToHostAsync<double>(leaf_value_.data(), cuda_leaf_value_.RawDataReadOnly(),
                                           static_cast<size_t>(num_leaves_), stream, __FILE__, __LINE__);
   }
