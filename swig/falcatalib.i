@@ -20,6 +20,8 @@
 %ignore FLC_BoosterPredictEnsembleAggCUDA;
 %ignore FLC_ComposeRowMult;
 %ignore FLC_RecalibratePrior;
+%ignore FLC_BoosterChoosePredictDevice;
+%ignore FLC_BoosterPredictForMatAuto;
 %{
 /* Includes the header in the wrapper code */
 #include "../include/Falcata/export.h"

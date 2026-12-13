@@ -547,32 +547,23 @@ def test_cost_inputs_report_the_split_nodes_per_row(tmp_path):
 
 
 def test_auto_rule_touches_the_device_last(monkeypatch):
-    """A request over the buffer cap makes no cost-input call; one the CPU wins even against a warm GPU asks only for
-    the split nodes (no CUDA call); only a request the GPU could win reads the device."""
+    """A request over the buffer cap stops at Stage 0 (no tree walk, no CUDA); one the CPU wins even against a warm
+    GPU stops at Stage 1 (host splits only, no CUDA); only a request the GPU could win reaches Stage 2 (CUDA query)."""
     rng = np.random.default_rng(4)
     X = rng.normal(size=(600, 5)).astype(np.float32)
     booster = lgb.train(_base(objective="regression"), lgb.Dataset(X, X[:, 0]), num_boost_round=4)
-    calls = []
-    original = basic._LIB.FLC_BoosterCUDAPredictCostInputs
-
-    def recording(*args):
-        calls.append(args[4].value)
-        return original(*args)
-
-    monkeypatch.setattr(basic._LIB, "FLC_BoosterCUDAPredictCostInputs", recording)
     monkeypatch.setitem(basic._AUTO_CUDA_COST, "max_buffer_bytes", 1000)
     assert not booster._auto_predict_on_cuda(X, 0, -1, basic._C_API_PREDICT_NORMAL, {})
-    assert calls == []
     assert not booster._last_auto_predict["fits"]
+    assert booster._last_auto_predict["probe_stage"] == 0
     monkeypatch.setitem(basic._AUTO_CUDA_COST, "max_buffer_bytes", 256 << 20)
     monkeypatch.setitem(basic._AUTO_CUDA_COST, "margin", float("inf"))
     assert not booster._auto_predict_on_cuda(X, 0, -1, basic._C_API_PREDICT_NORMAL, {})
-    assert calls == [1]
-    calls.clear()
+    assert booster._last_auto_predict["probe_stage"] == 1
     monkeypatch.setitem(basic._AUTO_CUDA_COST, "margin", 0.0)
     on_cuda = booster._auto_predict_on_cuda(X, 0, -1, basic._C_API_PREDICT_NORMAL, {})
     usable = basic._cuda_predictor_usable()
-    assert calls == ([1, 2] if usable else [1])  # without a usable CUDA predictor, no device query
+    assert booster._last_auto_predict["probe_stage"] == (2 if usable else 1)
     assert on_cuda == usable
 
 
