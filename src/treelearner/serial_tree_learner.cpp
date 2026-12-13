@@ -2346,7 +2346,12 @@ void SerialTreeLearner::TrainSparseOblique(Tree* tree) {
     data_size_t finite_cnt = 0;
     for (data_size_t r = 0; r < num_data_; ++r) {
       const double v = (raw_col_d != nullptr) ? raw_col_d[r] : static_cast<double>(raw_col_f[r]);
-      if (!std::isfinite(v)) continue;
+      if (std::isinf(v)) {
+        Log::Fatal("split_axis=sparse_oblique does not support infinite feature values "
+                   "(found +/-inf in feature %d). Replace infinities or use split_axis=axis_aligned.",
+                   train_data_->RealFeatureIndex(f));
+      }
+      if (std::isnan(v)) continue;
       if (v < vmin) vmin = v;
       if (v > vmax) vmax = v;
       ++finite_cnt;

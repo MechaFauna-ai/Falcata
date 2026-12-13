@@ -852,3 +852,20 @@ def test_sparse_oblique_unlimited_depth_past_64(device):
         return 1 + max(_depth(node["left_child"]), _depth(node["right_child"]))
 
     assert _depth(root) > 64
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=_skip_if_no_cuda)])
+@pytest.mark.parametrize("inf_val", [np.inf, -np.inf])
+def test_sparse_oblique_rejects_infinite_values(device, inf_val):
+    X = np.array([[0.0, 1.0], [1.0, 2.0], [2.0, 3.0], [inf_val, 4.0]], dtype=np.float64)
+    y = np.array([0.0, 0.0, 1.0, 1.0], dtype=np.float32)
+    params = {
+        "objective": "regression",
+        "device_type": device,
+        "split_axis": "sparse_oblique",
+        "min_data_in_leaf": 1,
+        "min_data_in_bin": 1,
+        "verbose": -1,
+    }
+    with pytest.raises(flc.basic.FalcataError, match="infinite feature values"):
+        flc.train(params, flc.Dataset(X, label=y), num_boost_round=1)
