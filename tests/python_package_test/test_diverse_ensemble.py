@@ -321,7 +321,7 @@ def test_rank_mean_tie_handling_and_intercept_only_prob_ensemble():
 
 
 def test_ensemble_member_fold_ids_without_fold_ids_raises():
-    """Passing member_fold_ids without fold_ids must raise ValueError instead of being ignored."""
+    """Passing member_fold_ids without fold_ids or mismatched fold_ids vs nfold must raise ValueError."""
     X, y = _make_synthetic(n=100, f=6, task="regression", seed=5)
     with pytest.raises(ValueError, match="member_fold_ids requires fold_ids"):
         flc.Ensemble(
@@ -329,6 +329,18 @@ def test_ensemble_member_fold_ids_without_fold_ids_raises():
             members=flc.Bags(2),
             num_boost_round=5,
         ).fit(X, y, member_fold_ids=[0, 1])
+
+    fids_4 = (np.arange(len(y)) % 4).astype(np.int32)
+    with pytest.raises(ValueError, match="expected nfold=3"):
+        flc.DiverseEnsemble(
+            task="regression",
+            preset="fast",
+            nfold=3,
+            num_boost_round=5,
+            include_oblique=False,
+            batch_mode="all_at_once",
+            device_type="cpu",
+        ).fit(X, y, fold_ids=fids_4)
 
 
 @cuda_only

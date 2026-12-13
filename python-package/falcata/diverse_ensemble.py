@@ -1127,6 +1127,14 @@ class DiverseEnsemble:
             if fids_i64.size > 0 and (int(fids_i64.min()) < 0 or int(fids_i64.max()) > 255):
                 raise ValueError("fold_ids values must lie in [0, 255]")
             fids = fids_i64.astype(np.uint8)
+            n_supplied = int(fids.max()) + 1 if fids.size > 0 else 0
+            if n_supplied != self.nfold:
+                raise ValueError(
+                    f"fold_ids defines {n_supplied} folds (0..{n_supplied - 1}), expected nfold={self.nfold}"
+                )
+            counts = np.bincount(fids, minlength=self.nfold)
+            if np.any(counts <= 0) or np.any(counts >= n_rows):
+                raise ValueError("Every fold in fold_ids must have at least one validation and one training row.")
         self.fold_ids_ = fids
         self.y_train_ = y_arr.astype(np.float64)
 
