@@ -2100,6 +2100,87 @@ FALCATA_C_EXPORT int FLC_BoosterCUDAPredictCostInputs(BoosterHandle handle,
                                                         double* out_values);
 
 /*!
+ * \brief Choose CPU vs CUDA predictor for a host dense matrix using Falcata's canonical cost model.
+ *
+ * Implements the 3-stage lazy rule without touching CUDA when CPU wins:
+ * - Stage 0: checks fixed buffer cap from shape + output width alone.
+ * - Stage 1: computes mean splits/row on host and evaluates best-case GPU time.
+ * - Stage 2: only if GPU could win, checks driver/device availability, free memory, and packed state.
+ *
+ * \param handle Handle of booster
+ * \param nrow Number of rows (>= 0)
+ * \param ncol Number of columns (>= 0)
+ * \param in_itemsize Input element size in bytes (4 for float32, 8 for float64)
+ * \param predict_type Prediction type (C_API_PREDICT_NORMAL, _RAW_SCORE, _LEAF_INDEX, _CONTRIB)
+ * \param start_iteration Start iteration
+ * \param num_iteration Number of iterations (<= 0 means all)
+ * \param parameter Optional prediction parameters (reads ``gpu_device_id`` and ``num_threads``)
+ * \param num_threads Explicit CPU thread count (<= 0 uses ``parameter`` or ``OMP_NUM_THREADS()``)
+ * \param gpu_loaded_override -1 to use process tracker, 0 to assume cold GPU kernels, 1 to assume warm
+ * \param cost_overrides Optional array of 10 doubles overriding cost constants (NULL uses canonical defaults):
+ *                       ``[cpu_s_per_split, cpu_s_per_value, gpu_load_s, gpu_pack_s_per_tree, gpu_call_s,
+ *                       gpu_copy_bytes_per_s, gpu_splits_per_s, margin, max_buffer_bytes, max_free_fraction]``
+ * \param[out] out_use_cuda Receives 1 if CUDA predictor is chosen, else 0
+ * \param[out] out_diagnostics Optional array of 6 doubles receiving
+ *                             ``[cpu_s, cuda_s, buffer_bytes, free_device_bytes, fits (0/1), probe_stage (0/1/2)]``
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_BoosterChoosePredictDevice(BoosterHandle handle,
+                                                    int64_t nrow,
+                                                    int32_t ncol,
+                                                    int in_itemsize,
+                                                    int predict_type,
+                                                    int start_iteration,
+                                                    int num_iteration,
+                                                    const char* parameter,
+                                                    int num_threads,
+                                                    int gpu_loaded_override,
+                                                    const double* cost_overrides,
+                                                    int* out_use_cuda,
+                                                    double* out_diagnostics);
+
+/*!
+ * \brief Predict a dense host matrix with native C-ABI device routing (auto, CPU, or CUDA) in one call.
+ *
+ * \param handle Handle of booster
+ * \param data Pointer to dense 2-D float32 or float64 host matrix
+ * \param data_type C_API_DTYPE_FLOAT32 or C_API_DTYPE_FLOAT64
+ * \param nrow Number of rows (>= 0)
+ * \param ncol Number of columns (>= 0)
+ * \param is_row_major 1 for C-contiguous, 0 for Fortran-contiguous
+ * \param predict_type C_API_PREDICT_NORMAL, _RAW_SCORE, _LEAF_INDEX, or _CONTRIB
+ * \param start_iteration Start iteration
+ * \param num_iteration Number of iterations (<= 0 means all)
+ * \param parameter Optional prediction parameter string
+ * \param device_mode 0 = auto (cost-model routed; CUDA only for non-contrib when faster and fits),
+ *                    1 = force CPU, 2 = force CUDA
+ * \param deterministic Non-zero for bit-exact CPU parity on CUDA
+ * \param cost_overrides Optional 10-double cost override array (NULL uses canonical defaults)
+ * \param[out] out_used_cuda Optional output receiving 1 if CUDA executed, else 0
+ * \param[out] out_diagnostics Optional 6-double diagnostic array populated when ``device_mode == 0``
+ * \param[out] out_len Number of output elements written
+ * \param[out] out_result Pre-allocated output buffer of ``double``
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_BoosterPredictForMatAuto(BoosterHandle handle,
+                                                  const void* data,
+                                                  int data_type,
+                                                  int64_t nrow,
+                                                  int32_t ncol,
+                                                  int is_row_major,
+                                                  int predict_type,
+                                                  int start_iteration,
+                                                  int num_iteration,
+                                                  const char* parameter,
+                                                  int device_mode,
+                                                  int deterministic,
+                                                  const double* cost_overrides,
+                                                  int* out_used_cuda,
+                                                  double* out_diagnostics,
+                                                  int64_t* out_len,
+                                                  double* out_result);
+
+/*!
  * \brief Make prediction for a new dataset.
  * \note
  * You should pre-allocate memory for ``out_result``:

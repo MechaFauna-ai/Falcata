@@ -4624,6 +4624,19 @@ _AUTO_CUDA_COST = {
     "max_free_fraction": 0.1,
 }
 
+_AUTO_CUDA_COST_KEYS = (
+    "cpu_s_per_split",
+    "cpu_s_per_value",
+    "gpu_load_s",
+    "gpu_pack_s_per_tree",
+    "gpu_call_s",
+    "gpu_copy_bytes_per_s",
+    "gpu_splits_per_s",
+    "margin",
+    "max_buffer_bytes",
+    "max_free_fraction",
+)
+
 
 def _cuda_predictor_usable() -> bool:
     """Whether the native CUDA predictor can run here: a CUDA build, the NVIDIA driver and a device (checked once)."""
@@ -6990,41 +7003,44 @@ class Booster:
     ) -> bool:
         """Apply the cost rule of ``predict(device=None)`` from ``(nrow, ncol, in_itemsize)``.
 
-        Constants live in ``_AUTO_CUDA_COST``. Estimates both predictors' time for this call and the CUDA predictor's
-        device buffers, and picks the GPU only
-        when it is faster by the margin and its buffers fit. CUDA is touched last: a request over the fixed buffer cap,
-        or one the CPU wins even against a warm GPU with the model packed, is decided from the model and the array alone,
-        without any CUDA call (not even the device probe of ``_cuda_predictor_usable``); only then are the build and
-        device probed and the free memory read. A device whose free memory cannot be read (an invalid
-        ``gpu_device_id``, an exclusive-mode device in use) means the CPU. The estimate is kept in
-        ``self._last_auto_predict``.
+        Delegates the entire 3-stage lazy cost rule to native ``FLC_BoosterChoosePredictDevice`` in a single C-ABI
+        call. Constants live in ``_AUTO_CUDA_COST`` and are passed through as overrides so tests and callers can
+        tune them. CUDA is touched last (Stage 2): requests over the fixed buffer cap (Stage 0) or won by the CPU
+        even against a warm GPU with the model packed (Stage 1) never probe CUDA. The estimate and ``probe_stage``
+        are stored in ``self._last_auto_predict``.
         """
-        out_itemsize = 4 if predict_type == _C_API_PREDICT_LEAF_INDEX else 8
-        out_bytes_per_row = self._predict_output_width(predict_type, start_iteration, num_iteration) * out_itemsize
-        common: Dict[str, Any] = {
-            "nrow": nrow,
-            "ncol": ncol,
-            "in_itemsize": in_itemsize,
-            "out_bytes_per_row": out_bytes_per_row,
-            "num_trees": self.num_trees(),
-            "loaded": _gpu_device_key(kwargs) in _CUDA_PREDICTOR_LOADED,
-            "threads": _cpu_predict_threads(kwargs),
+        cost_arr = (ctypes.c_double * 10)(*(float(_AUTO_CUDA_COST[k]) for k in _AUTO_CUDA_COST_KEYS))
+        device_params = {k: v for k, v in kwargs.items() if k in _ConfigAliases.get("gpu_device_id")}
+        param_cstr = _c_str(_param_dict_to_str(device_params)) if device_params else _EMPTY_C_STR
+        use_cuda = ctypes.c_int(0)
+        diag = (ctypes.c_double * 6)()
+        _safe_call(
+            _LIB.FLC_BoosterChoosePredictDevice(
+                self._handle,
+                ctypes.c_int64(nrow),
+                ctypes.c_int32(ncol),
+                ctypes.c_int(in_itemsize),
+                ctypes.c_int(predict_type),
+                ctypes.c_int(start_iteration),
+                ctypes.c_int(num_iteration),
+                param_cstr,
+                ctypes.c_int(_cpu_predict_threads(kwargs)),
+                ctypes.c_int(-1),
+                cost_arr,
+                ctypes.byref(use_cuda),
+                diag,
+            )
+        )
+        self._last_auto_predict = {
+            "device": "cuda" if use_cuda.value != 0 else "cpu",
+            "cpu_s": float(diag[0]),
+            "cuda_s": float(diag[1]),
+            "buffer_bytes": float(diag[2]),
+            "free_device_bytes": float(diag[3]),
+            "fits": bool(diag[4] != 0.0),
+            "probe_stage": int(diag[5]),
         }
-        if float(nrow) * (ncol * in_itemsize + out_bytes_per_row) > _AUTO_CUDA_COST["max_buffer_bytes"]:
-            estimate = _auto_cuda_estimate(splits_per_row=0.0, free_device_bytes=-1.0, packed=False, **common)
-        else:
-            splits = self._cost_inputs(start_iteration, num_iteration, 1, kwargs)[0]
-            # the best case for the GPU (enough memory, the model packed): when the CPU still wins, no CUDA call
-            estimate = _auto_cuda_estimate(splits_per_row=splits, free_device_bytes=float("inf"), packed=True, **common)
-            if estimate["device"] == "cuda" and not _cuda_predictor_usable():
-                estimate = _auto_cuda_estimate(splits_per_row=splits, free_device_bytes=-1.0, packed=False, **common)
-            elif estimate["device"] == "cuda":
-                _, free, packed = self._cost_inputs(start_iteration, num_iteration, 2, kwargs)
-                estimate = _auto_cuda_estimate(
-                    splits_per_row=splits, free_device_bytes=free, packed=packed != 0, **common
-                )
-        self._last_auto_predict = estimate
-        return estimate["device"] == "cuda"
+        return use_cuda.value != 0
 
     def _cuda_predict(
         self,
