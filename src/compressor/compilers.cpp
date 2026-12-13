@@ -539,7 +539,11 @@ void RunLlvmRangeParallel(void* fn_ptr,
   #pragma omp parallel num_threads(nthreads)
   {
     const int tid = omp_get_thread_num();
+#ifdef _OPENMP
     const int nt = omp_get_num_threads();
+#else
+    const int nt = 1;
+#endif
     const int64_t chunk = (num_rows + nt - 1) / nt;
     const int64_t r0 = std::min(num_rows, static_cast<int64_t>(tid) * chunk);
     const int64_t r1 = std::min(num_rows, r0 + chunk);
