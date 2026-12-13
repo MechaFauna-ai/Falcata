@@ -468,3 +468,37 @@ def test_rf_oob_preserved_after_early_stopping_and_linear_tree():
     )
     imp_lin = bst_lin.oob_feature_importance(X_tr, y_tr, n_repeats=2, seed=5)
     assert min(imp_lin[0], imp_lin[1]) > max(imp_lin[2:]) + 0.2
+
+
+def test_rf_oob_init_model_offset_voting_freeze_and_scalar_metric_guard():
+    X, y = _make_multiclass_data(n=600, num_class=3, seed=131)
+    base_params = {
+        "boosting": "rf",
+        "device": "cpu",
+        "objective": "multiclass",
+        "num_class": 3,
+        "num_leaves": 15,
+        "min_data_in_leaf": 10,
+        "bagging_freq": 1,
+        "bagging_fraction": 0.65,
+        "compute_oob": True,
+        "bagging_seed": 17,
+        "verbosity": -1,
+    }
+    b_init = flc.train(base_params, flc.Dataset(X, label=y), num_boost_round=6, keep_training_booster=True)
+    # Toggling rf_winner_take_all after OOB iterations have accumulated must be rejected.
+    with pytest.raises(flc.basic.FalcataError, match="rf_winner_take_all"):
+        b_init.reset_parameter({"rf_winner_take_all": True})
+    # Scalar metrics must be rejected on multiclass OOB predictions.
+    with pytest.raises(flc.basic.FalcataError, match="single-output"):
+        b_init.oob_score(metric="rmse")
+
+    # Resetting training data via update(train_set=...) clears OOB accumulators while keeping prior trees;
+    # oob_start_iter_ must align OOB permutation importance with the newly appended trees.
+    new_ds = flc.Dataset(X, label=y)
+    b_init.update(train_set=new_ds)
+    for _ in range(7):
+        b_init.update()
+    assert b_init.oob_mask().shape == (8, X.shape[0])
+    imp_cont = b_init.oob_feature_importance(X, y, n_repeats=1, seed=5)
+    assert min(imp_cont[0], imp_cont[1]) > max(imp_cont[2:]) + 0.02

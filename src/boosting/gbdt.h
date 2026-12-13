@@ -687,6 +687,7 @@ class GBDT : public GBDTBase {
     }
     models_[tree_idx]->SetLeafOutput(leaf_idx, val);
     InvalidateFlatForest();
+    InvalidateWTACache();
   }
 
   /*!
@@ -696,7 +697,18 @@ class GBDT : public GBDTBase {
 
   bool IsLinear() const override { return linear_tree_; }
 
-  bool IsRFWinnerTakeAll() const override { return rf_winner_take_all_ && average_output_ && num_class_ > 1; }
+  bool IsRFWinnerTakeAll() const override {
+    if (!rf_winner_take_all_ || !average_output_ || num_class_ <= 1) {
+      return false;
+    }
+    if (objective_function_ != nullptr) {
+      const std::string obj_name = objective_function_->GetName();
+      if (obj_name == "multiregression" || obj_name == "multi_rmse") {
+        return false;
+      }
+    }
+    return true;
+  }
 
   bool HasOOBPredictions() const override { return oob_enabled_ && oob_num_iters_ > 0; }
 
@@ -819,6 +831,8 @@ class GBDT : public GBDTBase {
   * \brief eval results for one metric
   */
   virtual std::vector<double> EvalOneMetric(const Metric* metric, const double* score, const data_size_t num_data) const;
+
+  virtual void InvalidateWTACache() const {}
 
   /*!
   * \brief Return the score buffer used to evaluate or predict on data_idx (0=train, >0=valid).
@@ -1013,6 +1027,7 @@ class GBDT : public GBDTBase {
   bool oob_enabled_ = false;
   data_size_t oob_num_data_ = 0;
   int oob_num_iters_ = 0;
+  int oob_start_iter_ = 0;
   std::vector<double> oob_sum_;
   std::vector<int32_t> oob_count_;
   std::vector<uint8_t> oob_bits_;

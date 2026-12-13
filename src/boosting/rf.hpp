@@ -439,8 +439,11 @@ class RF : public GBDT {
 
   void RefitTree(const int* tree_leaf_prediction, const size_t nrow, const size_t ncol) override {
     SyncTrainScore();
+    ResetWTACache();
     GBDT::RefitTree(tree_leaf_prediction, nrow, ncol);
   }
+
+  void InvalidateWTACache() const override { ResetWTACache(); }
 
   // these replace the trees a deferred addition points to
 
@@ -927,6 +930,9 @@ class RF : public GBDT {
     oob_enabled_ = (config_ != nullptr && config_->compute_oob);
     oob_num_data_ = oob_enabled_ ? num_data_ : 0;
     oob_num_iters_ = 0;
+    oob_start_iter_ = (num_tree_per_iteration_ > 0)
+                          ? (static_cast<int>(models_.size()) / num_tree_per_iteration_)
+                          : 0;
     oob_bits_.clear();
     if (oob_enabled_ && num_data_ > 0 && num_tree_per_iteration_ > 0) {
       oob_sum_.assign(static_cast<size_t>(num_data_) * static_cast<size_t>(num_tree_per_iteration_), 0.0);
@@ -1200,9 +1206,10 @@ class RF : public GBDT {
     }
     if (total_iters > 0) {
       const double inv = 1.0 / static_cast<double>(total_iters);
+      const int64_t total_i64 = static_cast<int64_t>(total);
       #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static)
-      for (size_t idx = 0; idx < total; ++idx) {
-        probs[idx] = votes[idx] * inv;
+      for (int64_t idx = 0; idx < total_i64; ++idx) {
+        probs[static_cast<size_t>(idx)] = votes[static_cast<size_t>(idx)] * inv;
       }
     } else if (K > 0) {
       std::fill_n(probs.data(), total, 1.0 / static_cast<double>(K));

@@ -1874,6 +1874,9 @@ double EvalOOBMetricArray(const double* labels,
   if (m == "multi_logloss" && !is_multiclass) {
     Log::Fatal("metric='multi_logloss' requires multiclass predictions.");
   }
+  if (is_multiclass && (m == "rmse" || m == "mae" || m == "binary_logloss" || m == "auc")) {
+    Log::Fatal("metric='%s' is only supported for single-output models (num_class == 1).", m.c_str());
+  }
 
   std::vector<data_size_t> valid_rows;
   valid_rows.reserve(static_cast<size_t>(num_data));
@@ -2065,25 +2068,88 @@ void GBDT::OOBFeatureImportance(const double* X,
 
   const int K = num_tree_per_iteration_;
   const int t_iters = oob_num_iters_;
-  const size_t need_trees = static_cast<size_t>(t_iters) * static_cast<size_t>(K);
-  if (models_.size() < need_trees) {
-    Log::Fatal("OOBFeatureImportance: expected at least %zu trees in model, found %zu.",
-               need_trees, models_.size());
+  const size_t need_trees = static_cast<size_t>(oob_start_iter_ + t_iters) * static_cast<size_t>(K);
+  if (oob_start_iter_ < 0 || models_.size() < need_trees) {
+    Log::Fatal("OOBFeatureImportance: expected at least %zu trees in model (oob_start_iter=%d, t_iters=%d), found %zu.",
+               need_trees, oob_start_iter_, t_iters, models_.size());
   }
 
   const std::string resolved_metric = ResolveOOBMetricName(metric, K, objective_function_);
-  std::vector<double> base_preds(static_cast<size_t>(oob_num_data_) * static_cast<size_t>(K));
-  GetOOBPredictions(false, base_preds.data(), nullptr);
-  bool higher_is_better = false;
-  const double base_score =
-      EvalOOBMetricArray(y_ptr, base_preds.data(), oob_num_data_, K, resolved_metric, &higher_is_better);
-
   const bool wta = IsRFWinnerTakeAll();
   const size_t row_bytes = (static_cast<size_t>(oob_num_data_) + 7u) / 8u;
   const double nan_val = std::numeric_limits<double>::quiet_NaN();
   const int num_threads = std::max(1, OMP_NUM_THREADS());
 
-  std::vector<double> perm_preds(static_cast<size_t>(oob_num_data_) * static_cast<size_t>(K));
+  std::vector<double> pred_buf(static_cast<size_t>(oob_num_data_) * static_cast<size_t>(K));
+  auto eval_oob_from_X = [&](int32_t perm_feat, const data_size_t* perm_idx) {
+    #pragma omp parallel num_threads(num_threads)
+    {
+      std::vector<double> row_buf(static_cast<size_t>(num_features));
+      std::vector<double> acc(static_cast<size_t>(K));
+      #pragma omp for schedule(static)
+      for (data_size_t r = 0; r < oob_num_data_; ++r) {
+        const int32_t cnt = oob_count_[static_cast<size_t>(r)];
+        double* dst = pred_buf.data() + static_cast<size_t>(r) * static_cast<size_t>(K);
+        if (cnt <= 0) {
+          for (int c = 0; c < K; ++c) {
+            dst[c] = nan_val;
+          }
+          continue;
+        }
+        const double* src_row = X + static_cast<size_t>(r) * static_cast<size_t>(num_features);
+        const double* eval_row = src_row;
+        if (perm_feat >= 0 && perm_idx != nullptr) {
+          std::memcpy(row_buf.data(), src_row, static_cast<size_t>(num_features) * sizeof(double));
+          const data_size_t pr = perm_idx[static_cast<size_t>(r)];
+          row_buf[static_cast<size_t>(perm_feat)] =
+              X[static_cast<size_t>(pr) * static_cast<size_t>(num_features) + static_cast<size_t>(perm_feat)];
+          eval_row = row_buf.data();
+        }
+        std::fill(acc.begin(), acc.end(), 0.0);
+        const size_t byte_idx = static_cast<size_t>(r) >> 3u;
+        const uint8_t bit_mask = static_cast<uint8_t>(1u << (static_cast<unsigned>(r) & 7u));
+        for (int t = 0; t < t_iters; ++t) {
+          if ((oob_bits_[static_cast<size_t>(t) * row_bytes + byte_idx] & bit_mask) == 0u) {
+            continue;
+          }
+          const int base = (oob_start_iter_ + t) * K;
+          if (wta) {
+            int best_c = 0;
+            double best_v = models_[static_cast<size_t>(base)]->Predict(eval_row);
+            for (int c = 1; c < K; ++c) {
+              const double v = models_[static_cast<size_t>(base + c)]->Predict(eval_row);
+              if (v > best_v) {
+                best_v = v;
+                best_c = c;
+              }
+            }
+            acc[static_cast<size_t>(best_c)] += 1.0;
+          } else {
+            for (int c = 0; c < K; ++c) {
+              acc[static_cast<size_t>(c)] += models_[static_cast<size_t>(base + c)]->Predict(eval_row);
+            }
+          }
+        }
+        const double inv_cnt = 1.0 / static_cast<double>(cnt);
+        for (int c = 0; c < K; ++c) {
+          acc[static_cast<size_t>(c)] *= inv_cnt;
+        }
+        if (!wta && objective_function_ != nullptr) {
+          objective_function_->ConvertOutput(acc.data(), acc.data());
+        }
+        for (int c = 0; c < K; ++c) {
+          dst[c] = acc[static_cast<size_t>(c)];
+        }
+      }
+    }
+  };
+
+  // Compute baseline through the exact same raw-X OOB traversal so unused features yield exact 0.0.
+  eval_oob_from_X(-1, nullptr);
+  bool higher_is_better = false;
+  const double base_score =
+      EvalOOBMetricArray(y_ptr, pred_buf.data(), oob_num_data_, K, resolved_metric, &higher_is_better);
+
   std::vector<data_size_t> perm(static_cast<size_t>(oob_num_data_));
   std::iota(perm.begin(), perm.end(), 0);
   std::mt19937_64 rng(seed);
@@ -2092,64 +2158,9 @@ void GBDT::OOBFeatureImportance(const double* X,
     double delta_sum = 0.0;
     for (int rep = 0; rep < n_repeats; ++rep) {
       std::shuffle(perm.begin(), perm.end(), rng);
-      #pragma omp parallel num_threads(num_threads)
-      {
-        std::vector<double> row_buf(static_cast<size_t>(num_features));
-        std::vector<double> acc(static_cast<size_t>(K));
-        #pragma omp for schedule(static)
-        for (data_size_t r = 0; r < oob_num_data_; ++r) {
-          const int32_t cnt = oob_count_[static_cast<size_t>(r)];
-          double* dst = perm_preds.data() + static_cast<size_t>(r) * static_cast<size_t>(K);
-          if (cnt <= 0) {
-            for (int c = 0; c < K; ++c) {
-              dst[c] = nan_val;
-            }
-            continue;
-          }
-          const double* src_row = X + static_cast<size_t>(r) * static_cast<size_t>(num_features);
-          std::memcpy(row_buf.data(), src_row, static_cast<size_t>(num_features) * sizeof(double));
-          const data_size_t pr = perm[static_cast<size_t>(r)];
-          row_buf[static_cast<size_t>(feat_j)] =
-              X[static_cast<size_t>(pr) * static_cast<size_t>(num_features) + static_cast<size_t>(feat_j)];
-          std::fill(acc.begin(), acc.end(), 0.0);
-          const size_t byte_idx = static_cast<size_t>(r) >> 3u;
-          const uint8_t bit_mask = static_cast<uint8_t>(1u << (static_cast<unsigned>(r) & 7u));
-          for (int t = 0; t < t_iters; ++t) {
-            if ((oob_bits_[static_cast<size_t>(t) * row_bytes + byte_idx] & bit_mask) == 0u) {
-              continue;
-            }
-            const int base = t * K;
-            if (wta) {
-              int best_c = 0;
-              double best_v = models_[static_cast<size_t>(base)]->Predict(row_buf.data());
-              for (int c = 1; c < K; ++c) {
-                const double v = models_[static_cast<size_t>(base + c)]->Predict(row_buf.data());
-                if (v > best_v) {
-                  best_v = v;
-                  best_c = c;
-                }
-              }
-              acc[static_cast<size_t>(best_c)] += 1.0;
-            } else {
-              for (int c = 0; c < K; ++c) {
-                acc[static_cast<size_t>(c)] += models_[static_cast<size_t>(base + c)]->Predict(row_buf.data());
-              }
-            }
-          }
-          const double inv_cnt = 1.0 / static_cast<double>(cnt);
-          for (int c = 0; c < K; ++c) {
-            acc[static_cast<size_t>(c)] *= inv_cnt;
-          }
-          if (!wta && objective_function_ != nullptr) {
-            objective_function_->ConvertOutput(acc.data(), acc.data());
-          }
-          for (int c = 0; c < K; ++c) {
-            dst[c] = acc[static_cast<size_t>(c)];
-          }
-        }
-      }
+      eval_oob_from_X(feat_j, perm.data());
       const double perm_score =
-          EvalOOBMetricArray(y_ptr, perm_preds.data(), oob_num_data_, K, resolved_metric, nullptr);
+          EvalOOBMetricArray(y_ptr, pred_buf.data(), oob_num_data_, K, resolved_metric, nullptr);
       delta_sum += higher_is_better ? (base_score - perm_score) : (perm_score - base_score);
     }
     out_importances[feat_j] = delta_sum / static_cast<double>(n_repeats);

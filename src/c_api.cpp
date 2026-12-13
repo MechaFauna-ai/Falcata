@@ -1718,6 +1718,9 @@ int FLC_BoosterGetOOBInfo(BoosterHandle handle,
                           int* out_num_class,
                           int* out_num_iters) {
   API_BEGIN();
+  CHECK_NOTNULL(out_num_data);
+  CHECK_NOTNULL(out_num_class);
+  CHECK_NOTNULL(out_num_iters);
   Booster* ref_booster = reinterpret_cast<Booster*>(handle);
   auto boosting = ref_booster->GetBoosting();
   if (boosting->HasOOBPredictions()) {
@@ -1737,6 +1740,7 @@ int FLC_BoosterGetOOBPredictions(BoosterHandle handle,
                                  double* out_preds,
                                  int32_t* out_counts) {
   API_BEGIN();
+  CHECK_NOTNULL(out_preds);
   Booster* ref_booster = reinterpret_cast<Booster*>(handle);
   ref_booster->GetBoosting()->GetOOBPredictions(raw_score != 0, out_preds, out_counts);
   API_END();
@@ -1745,6 +1749,7 @@ int FLC_BoosterGetOOBPredictions(BoosterHandle handle,
 int FLC_BoosterGetOOBMask(BoosterHandle handle,
                           uint8_t* out_bits) {
   API_BEGIN();
+  CHECK_NOTNULL(out_bits);
   Booster* ref_booster = reinterpret_cast<Booster*>(handle);
   ref_booster->GetBoosting()->GetOOBMask(out_bits);
   API_END();

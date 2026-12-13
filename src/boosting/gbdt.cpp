@@ -1691,9 +1691,20 @@ void GBDT::ResetConfig(const Config* config) {
   if (objective_function_ != nullptr && objective_function_->IsRenewTreeOutput() && !config->monotone_constraints.empty()) {
     Log::Fatal("Cannot use ``monotone_constraints`` in %s objective, please disable it.", objective_function_->GetName());
   }
+  const bool new_rf_wta = average_output_ && new_config->rf_winner_take_all;
+  if (oob_enabled_ && oob_num_iters_ > 0) {
+    if (new_rf_wta != rf_winner_take_all_) {
+      Log::Fatal("Cannot change rf_winner_take_all after OOB iterations have been accumulated.");
+    }
+    if (!new_config->compute_oob) {
+      Log::Fatal("Cannot disable compute_oob after OOB iterations have been accumulated.");
+    }
+  } else if (!oob_enabled_ && new_config->compute_oob && iter_ > 0) {
+    Log::Fatal("Cannot enable compute_oob mid-training after iterations have already been trained.");
+  }
   early_stopping_round_ = new_config->early_stopping_round;
   shrinkage_rate_ = new_config->learning_rate;
-  rf_winner_take_all_ = average_output_ && new_config->rf_winner_take_all;
+  rf_winner_take_all_ = new_rf_wta;
   if (leaf_value_dim_ == 1) {
     if (new_config->tree_mode == std::string("vector_leaf") &&
         num_tree_per_iteration_ != 1) {
