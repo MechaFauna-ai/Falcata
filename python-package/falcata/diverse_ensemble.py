@@ -1175,7 +1175,8 @@ class DiverseEnsemble:
                 oof_raw_score=True,
             )
             dt_train = time.perf_counter() - t0
-            assert ens.oof_predictions_ is not None
+            if ens.oof_predictions_ is None:
+                raise FalcataError("Expected native 2-D OOF predictions from Ensemble.fit(return_oof=True).")
             oof_2d = ens.oof_predictions_
             for local_idx, pos in enumerate(sub_positions):
                 si = group_indices[pos]

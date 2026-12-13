@@ -1184,3 +1184,59 @@ def test_cuda_ensemble_dynamic_slot_work_stealing_and_2d_oof():
     assert ens_fam.oof_raw_ is not None
     assert all(st["oof_predict_s"] == 0.0 for st in ens_all.family_stats_)
     np.testing.assert_allclose(ens_all.oof_raw_, ens_fam.oof_raw_, rtol=1e-12, atol=1e-12)
+
+
+@pytest.mark.parametrize("device_type", ["cpu", pytest.param("cuda", marks=cuda_only)])
+def test_ensemble_2d_oof_early_stopping_matches_independent_booster_predict(device_type):
+    """Native 2-D OOF with per-fold early stopping, RF, and bagging matches independent booster.predict ground truth."""
+    X, y = _make_synthetic(n=800, f=10, task="binary", seed=919)
+    nfold = 3
+    fids = (np.arange(len(y)) % nfold).astype(np.uint8)
+    base = {
+        "objective": "binary",
+        "device_type": device_type,
+        "learning_rate": 0.15,
+        "min_data_in_leaf": 15,
+        "verbose": -1,
+    }
+    fam_specs = [
+        {"boosting": "gbdt", "num_leaves": 15, "max_depth": 4, "bagging_fraction": 0.8, "bagging_freq": 1},
+        {"boosting": "rf", "num_leaves": 31, "max_depth": 6, "bagging_fraction": 0.8, "bagging_freq": 1},
+    ]
+    members, m_fids, m_grps = [], [], []
+    for g, sp in enumerate(fam_specs):
+        for f in range(nfold):
+            ov = dict(sp)
+            ov["bagging_seed"] = 300 + g * 10 + f
+            ov["feature_fraction_seed"] = 300 + g * 10 + f
+            members.append(ov)
+            m_fids.append(f)
+            m_grps.append(g)
+
+    ens = flc.Ensemble(params=base, members=members, pack="bucketed", num_boost_round=40).fit(
+        X,
+        y,
+        fold_ids=fids,
+        member_fold_ids=m_fids,
+        member_oof_groups=m_grps,
+        early_stopping_rounds=5,
+        early_stopping_mode="per_fold",
+        return_oof=True,
+        oof_raw_score=True,
+    )
+    assert ens.oof_predictions_ is not None
+    assert ens.oof_predictions_.shape == (2, len(y))
+    # Verify per-fold early stopping actually stopped at least one GBDT fold before round 40.
+    assert any(0 < ens.best_iterations_[f] < 40 for f in range(nfold))
+
+    # Compare every group and fold directly against independent Booster.predict() ground truth.
+    for g, sp in enumerate(fam_specs):
+        is_rf = sp["boosting"] == "rf"
+        for f in range(nfold):
+            mask = fids == f
+            bst = ens.boosters_[g * nfold + f]
+            num_it = bst.best_iteration if bst.best_iteration > 0 else bst.num_trees()
+            ref_raw = np.asarray(bst.predict(X[mask], raw_score=True, num_iteration=num_it), dtype=np.float64)
+            if is_rf and num_it > 0:
+                ref_raw = ref_raw / float(num_it)
+            np.testing.assert_allclose(ens.oof_predictions_[g, mask], ref_raw, rtol=1e-7, atol=1e-7)

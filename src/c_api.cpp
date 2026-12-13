@@ -2686,12 +2686,13 @@ int FLC_EnsembleTrainCUDAEx(
   CUDAEnsembleTrainer trainer(
       ds, base_parameters != nullptr ? std::string(base_parameters) : std::string(),
       specs, fold_ids, base_row_mult, shared_feature_sampling != 0);
+  const int eff_oof_groups = (member_oof_groups != nullptr && num_oof_groups > 0) ? num_oof_groups : 1;
   EnsembleTrainResult res = trainer.Train(
       num_iterations, early_stopping_rounds,
       static_cast<EnsembleEarlyStoppingMode>(early_stopping_mode),
       return_oof != 0, oof_raw_score != 0,
       static_cast<EnsembleValidMetricKind>(valid_metric_kind),
-      num_oof_groups > 0 ? num_oof_groups : 1);
+      eff_oof_groups);
 
   // Construct all Booster wrappers before releasing handles into out_boosters so no handle leaks on throw.
   std::vector<std::unique_ptr<Booster>> wrapped(static_cast<size_t>(num_members));
@@ -2997,11 +2998,12 @@ int FLC_EnsembleTrainCPUEx(
       sp.oof_group = member_oof_groups[k];
     }
   }
+  const int eff_oof_groups = (member_oof_groups != nullptr && num_oof_groups > 0) ? num_oof_groups : 1;
   CpuEnsembleTrainResult res = Falcata::TrainEnsembleCPU(
       ds, base_parameters != nullptr ? std::string(base_parameters) : std::string(),
       specs, fold_ids, base_row_mult, num_iterations, early_stopping_rounds,
       early_stopping_mode, return_oof != 0, oof_raw_score != 0, valid_metric_kind,
-      num_oof_groups > 0 ? num_oof_groups : 1);
+      eff_oof_groups);
 
   std::vector<std::unique_ptr<Booster>> wrapped(static_cast<size_t>(num_members));
   for (int k = 0; k < num_members; ++k) {
