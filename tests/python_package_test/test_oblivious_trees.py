@@ -661,3 +661,32 @@ def test_oblivious_single_category_vs_missing_and_bagging_root_count():
             _check(info["tree_structure"])
     if "cuda" in bag_preds:
         np.testing.assert_allclose(bag_preds["cpu"], bag_preds["cuda"], rtol=1e-6, atol=1e-6)
+
+    # 3. zero_as_missing=True with values {0, 1, 2} (default_bin == 0) must evaluate threshold 0
+    #    under default_left=True so zeros can be isolated from positive values on CPU and CUDA.
+    X_z = np.array([[0.0], [1.0], [2.0]] * 20, dtype=np.float32)
+    y_z = np.array([1.0, 0.0, 0.0] * 20, dtype=np.float32)
+    z_preds = {}
+    for dev in devices:
+        bst = flc.train(
+            {
+                "device_type": dev,
+                "objective": "regression",
+                "boost_from_average": False,
+                "zero_as_missing": True,
+                "tree_growth": "oblivious",
+                "max_depth": 1,
+                "min_data_in_leaf": 5,
+                "min_data_in_bin": 1,
+                "learning_rate": 1.0,
+                "verbose": -1,
+            },
+            flc.Dataset(X_z, label=y_z),
+            num_boost_round=1,
+        )
+        p = bst.predict(X_z)
+        z_preds[dev] = p
+        assert float(np.mean(p[X_z[:, 0] == 0.0])) > 0.9
+        assert float(np.mean(p[X_z[:, 0] > 0.0])) < 0.1
+    if "cuda" in z_preds:
+        np.testing.assert_allclose(z_preds["cpu"], z_preds["cuda"], rtol=1e-6, atol=1e-6)

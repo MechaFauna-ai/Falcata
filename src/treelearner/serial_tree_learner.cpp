@@ -1508,7 +1508,8 @@ void SerialTreeLearner::TrainOblivious(Tree* tree) {
               if (forced_thr >= 0 && thr != forced_thr) {
                 continue;
               }
-              if (is_zero_missing && static_cast<uint32_t>(thr) == default_bin) {
+              if (is_zero_missing && static_cast<uint32_t>(thr) == default_bin &&
+                  !(def_left && default_bin == 0u)) {
                 continue;
               }
               const data_size_t rc = std::max<data_size_t>(0, pcnt - lc);

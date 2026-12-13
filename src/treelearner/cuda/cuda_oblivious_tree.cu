@@ -350,7 +350,8 @@ __global__ void ObliviousFindBestNumericalChunkKernel(
         if (forced_thr >= 0 && thr != forced_thr) {
           continue;
         }
-        if (is_zero_missing && static_cast<uint32_t>(thr) == d.default_bin) {
+        if (is_zero_missing && static_cast<uint32_t>(thr) == d.default_bin &&
+            !(def_left && d.default_bin == 0u)) {
           continue;
         }
         const int32_t rc = pcnt - lc;
@@ -580,7 +581,10 @@ void ScoreHostFeatureFromHist(
             lc += hist_c[u_base + static_cast<size_t>(thr)];
           }
           if (forced_thr >= 0 && thr != forced_thr) continue;
-          if (is_zero_missing && static_cast<uint32_t>(thr) == d.default_bin) continue;
+          if (is_zero_missing && static_cast<uint32_t>(thr) == d.default_bin &&
+              !(def_left && d.default_bin == 0u)) {
+            continue;
+          }
           const int32_t rc = pcnt - lc;
           if (lc == 0 || rc == 0) continue;
           const double rh = leaf_h[static_cast<size_t>(u)] - lh;
