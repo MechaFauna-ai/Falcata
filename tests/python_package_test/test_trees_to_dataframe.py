@@ -251,6 +251,20 @@ def test_trees_to_dataframe_vector_leaf_fallback():
     assert vec_bst._leaf_value_dim() == 2
     _assert_matches_json_reference(vec_bst)
 
+    # Confirm vector-leaf trees_to_dataframe() uses native C ABI without calling dump_model().
+    def _fail_dump(*args, **kwargs):
+        raise AssertionError("vector-leaf trees_to_dataframe() must not fall back to dump_model()")
+
+    orig_dump = vec_bst.dump_model
+    vec_bst.dump_model = _fail_dump  # type: ignore[method-assign]
+    try:
+        df_native = vec_bst.trees_to_dataframe()
+        assert len(df_native) > 0
+        leaf_rows = df_native[df_native["left_child"].isna()]
+        assert all(isinstance(v, list) and len(v) == 2 for v in leaf_rows["value"])
+    finally:
+        vec_bst.dump_model = orig_dump  # type: ignore[method-assign]
+
 
 def test_trees_to_dataframe_python_string_storage_fallback():
     rng = np.random.default_rng(55)

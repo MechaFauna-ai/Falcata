@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import ctypes
-import functools
 import math
 from copy import deepcopy
 from dataclasses import dataclass
@@ -73,53 +72,12 @@ _AGG_MODE_MAP = {
     "rank_mean": _AGG_RANK_MEAN,
 }
 
-
-@functools.lru_cache(maxsize=1)
-def _immutable_params() -> frozenset[str]:
-    return frozenset(
-        set().union(
-            _ConfigAliases.get("objective"),
-            _ConfigAliases.get("use_quantized_grad"),
-            _ConfigAliases.get("quant_mode"),
-            _ConfigAliases.get("num_grad_quant_bins"),
-            _ConfigAliases.get("stochastic_rounding"),
-            _ConfigAliases.get("quant_train_renew_leaf"),
-            _ConfigAliases.get("deterministic"),
-            _ConfigAliases.get("cuda_precision"),
-            _ConfigAliases.get("max_bin"),
-            _ConfigAliases.get("device_type"),
-            _ConfigAliases.get("data_random_seed"),
-            _ConfigAliases.get("linear_tree"),
-            _ConfigAliases.get("bagging_by_query"),
-            _ConfigAliases.get("num_gpu"),
-            _ConfigAliases.get("data_sample_strategy"),
-            _ConfigAliases.get("reg_sqrt"),
-            _ConfigAliases.get("pos_bagging_fraction"),
-            _ConfigAliases.get("neg_bagging_fraction"),
-            _ConfigAliases.get("forcedsplits_filename"),
-        )
-    )
-
-
-@functools.lru_cache(maxsize=1)
-def _shape_params() -> frozenset[str]:
-    return frozenset(
-        set().union(
-            _ConfigAliases.get("max_depth"),
-            _ConfigAliases.get("num_leaves"),
-            _ConfigAliases.get("num_iterations"),
-        )
-    )
-
-
-@functools.lru_cache(maxsize=1)
-def _work_params() -> frozenset[str]:
-    return frozenset(
-        set().union(
-            _ConfigAliases.get("bagging_fraction"),
-            _ConfigAliases.get("feature_fraction"),
-        )
-    )
+_OVERRIDE_CLASS_NAMES = {
+    0: "free",
+    1: "work",
+    2: "shape",
+    3: "immutable",
+}
 
 
 @dataclass(frozen=True)
@@ -208,13 +166,9 @@ class GroupKFold:
 
 
 def _classify_override(key: str) -> str:
-    if key in _immutable_params():
-        return "immutable"
-    if key in _shape_params():
-        return "shape"
-    if key in _work_params():
-        return "work"
-    return "free"
+    out_cls = ctypes.c_int(0)
+    _safe_call(_LIB.FLC_EnsembleClassifyOverride(_c_str(key), ctypes.byref(out_cls)))
+    return _OVERRIDE_CLASS_NAMES.get(int(out_cls.value), "free")
 
 
 def _stable_sigmoid(x: np.ndarray) -> np.ndarray:
@@ -316,8 +270,9 @@ def _run_ensemble_train_cuda(
     return_oof: bool,
     oof_raw_score: bool,
     valid_metric_kind: int,
+    use_cpu: bool = False,
 ) -> Dict[str, Any]:
-    """Invoke FLC_EnsembleTrainCUDA and wrap outputs as Python objects."""
+    """Invoke FLC_EnsembleTrainCUDA or FLC_EnsembleTrainCPU and wrap outputs as Python objects."""
     train_set = train_set.construct()
     k = len(member_overrides)
     num_data = train_set.num_data()
@@ -370,38 +325,71 @@ def _run_ensemble_train_cuda(
     stats_ints = (ctypes.c_int * 7)()
     stats_doubles = (ctypes.c_double * 3)()
 
-    _safe_call(
-        _LIB.FLC_EnsembleTrainCUDA(
-            train_set._handle,
-            _c_str(base_str),
-            ctypes.c_int(k),
-            ov_arr,
-            rp_arr,
-            fi_arr,
-            rv_arr,
-            rs_arr,
-            sd_arr,
-            mi_arr,
-            fold_ptr,
-            base_rm_ptr,
-            ctypes.c_int(1 if shared_feature_sampling else 0),
-            ctypes.c_int(num_boost_round),
-            ctypes.c_int(early_stopping_rounds),
-            ctypes.c_int(early_stopping_mode),
-            ctypes.c_int(1 if return_oof else 0),
-            ctypes.c_int(1 if oof_raw_score else 0),
-            ctypes.c_int(valid_metric_kind),
-            out_handles,
-            out_best_iters,
-            ctypes.byref(out_global_best),
-            ctypes.byref(out_completed),
-            valid_metrics_ptr,
-            oof_ptr,
-            out_train_priors,
-            stats_ints,
-            stats_doubles,
+    if use_cpu:
+        _safe_call(
+            _LIB.FLC_EnsembleTrainCPU(
+                train_set._handle,
+                _c_str(base_str),
+                ctypes.c_int(k),
+                ov_arr,
+                rp_arr,
+                fi_arr,
+                rv_arr,
+                rs_arr,
+                sd_arr,
+                mi_arr,
+                fold_ptr,
+                base_rm_ptr,
+                ctypes.c_int(num_boost_round),
+                ctypes.c_int(early_stopping_rounds),
+                ctypes.c_int(early_stopping_mode),
+                ctypes.c_int(1 if return_oof else 0),
+                ctypes.c_int(1 if oof_raw_score else 0),
+                ctypes.c_int(valid_metric_kind),
+                out_handles,
+                out_best_iters,
+                ctypes.byref(out_global_best),
+                ctypes.byref(out_completed),
+                valid_metrics_ptr,
+                oof_ptr,
+                out_train_priors,
+                stats_ints,
+                stats_doubles,
+            )
         )
-    )
+    else:
+        _safe_call(
+            _LIB.FLC_EnsembleTrainCUDA(
+                train_set._handle,
+                _c_str(base_str),
+                ctypes.c_int(k),
+                ov_arr,
+                rp_arr,
+                fi_arr,
+                rv_arr,
+                rs_arr,
+                sd_arr,
+                mi_arr,
+                fold_ptr,
+                base_rm_ptr,
+                ctypes.c_int(1 if shared_feature_sampling else 0),
+                ctypes.c_int(num_boost_round),
+                ctypes.c_int(early_stopping_rounds),
+                ctypes.c_int(early_stopping_mode),
+                ctypes.c_int(1 if return_oof else 0),
+                ctypes.c_int(1 if oof_raw_score else 0),
+                ctypes.c_int(valid_metric_kind),
+                out_handles,
+                out_best_iters,
+                ctypes.byref(out_global_best),
+                ctypes.byref(out_completed),
+                valid_metrics_ptr,
+                oof_ptr,
+                out_train_priors,
+                stats_ints,
+                stats_doubles,
+            )
+        )
 
     pandas_categorical = getattr(train_set, "pandas_categorical", None)
     boosters: List[Booster] = []
@@ -820,6 +808,8 @@ class Ensemble:
             es_mode_int = _ES_MEAN if early_stopping_mode == "mean" else _ES_PER_FOLD
 
         valid_metric_kind = self._resolve_valid_metric_kind(require_supported=fold_arr is not None)
+        dev_str = str(_get_param_by_aliases(self.params, "device_type", "cuda")).lower()
+        use_cpu_trainer = dev_str == "cpu"
 
         res = _run_ensemble_train_cuda(
             train_set=train_set,
@@ -840,6 +830,7 @@ class Ensemble:
             return_oof=return_oof,
             oof_raw_score=oof_raw_score,
             valid_metric_kind=valid_metric_kind,
+            use_cpu=use_cpu_trainer,
         )
 
         # Un-permute outputs back to original member order 0..k-1.

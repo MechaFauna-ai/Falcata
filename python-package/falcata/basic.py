@@ -5511,9 +5511,7 @@ class Booster:
         if self.num_trees() == 0:
             raise FalcataError("There are no trees in this Booster and thus nothing to parse")
 
-        if self._leaf_value_dim() > 1:
-            return self._trees_to_dataframe_from_dump()
-
+        leaf_dim = self._leaf_value_dim()
         num_iteration = self.best_iteration
         out_num_nodes = ctypes.c_int64(0)
         out_node_index_buf_len = ctypes.c_int64(0)
@@ -5560,39 +5558,73 @@ class Booster:
         missing_direction_code = np.empty(num_nodes, dtype=np.int8)
         missing_type_code = np.empty(num_nodes, dtype=np.int8)
         value = np.empty(num_nodes, dtype=np.float64)
+        vec_values: Optional[np.ndarray] = np.empty((num_nodes, leaf_dim), dtype=np.float64) if leaf_dim > 1 else None
         weight = np.empty(num_nodes, dtype=np.float64)
         count = np.empty(num_nodes, dtype=np.int64)
         flags = ctypes.c_uint32(0)
 
-        _safe_call(
-            _LIB.FLC_BoosterTreesToDataFrame(
-                self._handle,
-                ctypes.c_int(0),
-                ctypes.c_int(num_iteration),
-                ctypes.c_int64(num_nodes),
-                ctypes.c_int64(node_index_buf_len),
-                ctypes.c_int64(cat_threshold_buf_len),
-                tree_index.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
-                node_depth.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
-                node_index_offsets.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
-                node_index_buf.ctypes.data_as(ctypes.c_char_p),
-                left_child_row.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
-                right_child_row.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
-                parent_row.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
-                split_feature_idx.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
-                split_gain.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
-                threshold.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
-                cat_offsets_ptr,
-                cat_buf_ptr,
-                decision_type_code.ctypes.data_as(ctypes.POINTER(ctypes.c_int8)),
-                missing_direction_code.ctypes.data_as(ctypes.POINTER(ctypes.c_int8)),
-                missing_type_code.ctypes.data_as(ctypes.POINTER(ctypes.c_int8)),
-                value.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
-                weight.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
-                count.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
-                ctypes.byref(flags),
+        if vec_values is not None:
+            _safe_call(
+                _LIB.FLC_BoosterTreesToDataFrameVector(
+                    self._handle,
+                    ctypes.c_int(0),
+                    ctypes.c_int(num_iteration),
+                    ctypes.c_int64(num_nodes),
+                    ctypes.c_int64(node_index_buf_len),
+                    ctypes.c_int64(cat_threshold_buf_len),
+                    ctypes.c_int32(leaf_dim),
+                    tree_index.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
+                    node_depth.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
+                    node_index_offsets.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
+                    node_index_buf.ctypes.data_as(ctypes.c_char_p),
+                    left_child_row.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                    right_child_row.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                    parent_row.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                    split_feature_idx.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                    split_gain.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                    threshold.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                    cat_offsets_ptr,
+                    cat_buf_ptr,
+                    decision_type_code.ctypes.data_as(ctypes.POINTER(ctypes.c_int8)),
+                    missing_direction_code.ctypes.data_as(ctypes.POINTER(ctypes.c_int8)),
+                    missing_type_code.ctypes.data_as(ctypes.POINTER(ctypes.c_int8)),
+                    value.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                    vec_values.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                    weight.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                    count.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
+                    ctypes.byref(flags),
+                )
             )
-        )
+        else:
+            _safe_call(
+                _LIB.FLC_BoosterTreesToDataFrame(
+                    self._handle,
+                    ctypes.c_int(0),
+                    ctypes.c_int(num_iteration),
+                    ctypes.c_int64(num_nodes),
+                    ctypes.c_int64(node_index_buf_len),
+                    ctypes.c_int64(cat_threshold_buf_len),
+                    tree_index.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
+                    node_depth.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
+                    node_index_offsets.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
+                    node_index_buf.ctypes.data_as(ctypes.c_char_p),
+                    left_child_row.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                    right_child_row.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                    parent_row.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                    split_feature_idx.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                    split_gain.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                    threshold.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                    cat_offsets_ptr,
+                    cat_buf_ptr,
+                    decision_type_code.ctypes.data_as(ctypes.POINTER(ctypes.c_int8)),
+                    missing_direction_code.ctypes.data_as(ctypes.POINTER(ctypes.c_int8)),
+                    missing_type_code.ctypes.data_as(ctypes.POINTER(ctypes.c_int8)),
+                    value.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                    weight.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                    count.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
+                    ctypes.byref(flags),
+                )
+            )
 
         flag_bits = flags.value
         has_split = bool(flag_bits & _C_API_TREES_DF_FLAG_HAS_SPLIT)
@@ -5615,7 +5647,16 @@ class Booster:
             except ImportError:
                 use_arrow_str = False
 
-        value_col: np.ndarray = value.astype(np.int64) if all_values_int else value
+        if vec_values is not None:
+            vec_lists = vec_values.tolist()
+            if not has_split:
+                value_col: Any = vec_lists
+            else:
+                val_list = value.tolist()
+                lc_list = left_child_row.tolist()
+                value_col = [vec_lists[i] if lc_list[i] < 0 else val_list[i] for i in range(num_nodes)]
+        else:
+            value_col = value.astype(np.int64) if all_values_int else value
 
         if not has_split:
             if use_arrow_str:

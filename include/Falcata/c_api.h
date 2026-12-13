@@ -71,7 +71,10 @@ typedef void* DatasetBuilderHandle; /*!< \brief Handle of a chunked device datas
 #define C_API_CV_FOLD_KFOLD (0)       /*!< \brief Standard K-Fold split. */
 #define C_API_CV_FOLD_STRATIFIED (1)  /*!< \brief Stratified K-Fold split preserving class proportions. */
 #define C_API_CV_FOLD_GROUP (2)       /*!< \brief Group K-Fold split keeping groups intact and balanced. */
-
+#define C_API_ENSEMBLE_OVERRIDE_FREE      (0)  /*!< \brief Ensemble override parameter varies freely across members. */
+#define C_API_ENSEMBLE_OVERRIDE_WORK      (1)  /*!< \brief Ensemble override parameter affects per-member compute work. */
+#define C_API_ENSEMBLE_OVERRIDE_SHAPE     (2)  /*!< \brief Ensemble override parameter affects tree shape or iteration count. */
+#define C_API_ENSEMBLE_OVERRIDE_IMMUTABLE (3)  /*!< \brief Ensemble override parameter is dataset/global-immutable. */
 #if defined(_MSC_VER)
 #  define FALCATA_DEPRECATED(msg) __declspec(deprecated(msg))  /*!< \brief Deprecated function. */
 #elif defined(__GNUC__) || defined(__clang__)
@@ -1326,7 +1329,60 @@ FALCATA_C_EXPORT int FLC_BuildFoldIdsFromDataset(DatasetHandle handle,
                                                  int shuffle,
                                                  uint64_t seed,
                                                  int32_t* out_fold_ids);
+ * \brief Classify a single ensemble member parameter override key (resolving all Falcata aliases).
+ * \param param_name Parameter name or alias
+ * \param[out] out_class Receives ``C_API_ENSEMBLE_OVERRIDE_{FREE,WORK,SHAPE,IMMUTABLE}``
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_EnsembleClassifyOverride(const char* param_name, int* out_class);
 
+/*!
+ * \brief Classify multiple ensemble member parameter override keys in a single call.
+ * \param num_keys Number of keys (>= 0)
+ * \param keys Array of ``num_keys`` parameter names/aliases
+ * \param[out] out_classes Array of ``num_keys`` ints receiving ``C_API_ENSEMBLE_OVERRIDE_*`` codes
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_EnsembleClassifyOverrides(int num_keys,
+                                                   const char* const* keys,
+                                                   int* out_classes);
+
+/*!
+ * \brief Train K GBDT ensemble members natively on CPU sharing one constructed Dataset.
+ *
+ * Uses the exact same row-multiplicity policies, early stopping, OOF snapshotting, and
+ * output contract as ``FLC_EnsembleTrainCUDA`` so CPU and CUDA ensembles share a unified C ABI.
+ *
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_EnsembleTrainCPU(
+    DatasetHandle train_data,
+    const char* base_parameters,
+    int num_members,
+    const char* const* member_param_overrides,
+    const int* member_row_policies,
+    const int* member_fold_ids,
+    const double* member_row_params,
+    const int* member_row_stochastic,
+    const uint32_t* member_seeds,
+    const int* member_max_iterations,
+    const uint8_t* fold_ids,
+    const uint8_t* base_row_mult,
+    int num_iterations,
+    int early_stopping_rounds,
+    int early_stopping_mode,
+    int return_oof,
+    int oof_raw_score,
+    int valid_metric_kind,
+    BoosterHandle* out_boosters,
+    int* out_best_iterations,
+    int* out_global_best_iteration,
+    int* out_completed_iterations,
+    double* out_valid_metrics,
+    double* out_oof_preds,
+    double* out_member_train_priors,
+    int* out_stats_ints,
+    double* out_stats_doubles);
 /*!
  * \brief Refit the tree model using the new data (online learning).
  * \param handle Handle of booster
@@ -2950,6 +3006,42 @@ FALCATA_C_EXPORT int FLC_BoosterTreesToDataFrame(BoosterHandle handle,
                                                  double* out_weight,
                                                  int64_t* out_count,
                                                  uint32_t* out_flags);
+
+/*!
+ * \brief Export scalar or vector-leaf booster trees directly into pre-allocated columnar arrays.
+ *
+ * Extends ``FLC_BoosterTreesToDataFrame`` with ``leaf_value_dim`` and ``out_vector_leaf_values``
+ * (row-major ``num_nodes x leaf_value_dim``) so vector-leaf models export directly in C++ without JSON dumps.
+ *
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_BoosterTreesToDataFrameVector(BoosterHandle handle,
+                                                       int start_iteration,
+                                                       int num_iteration,
+                                                       int64_t num_nodes,
+                                                       int64_t node_index_buf_len,
+                                                       int64_t cat_threshold_buf_len,
+                                                       int32_t leaf_value_dim,
+                                                       int64_t* out_tree_index,
+                                                       int64_t* out_node_depth,
+                                                       int64_t* out_node_index_offsets,
+                                                       char* out_node_index_buf,
+                                                       int32_t* out_left_child_row,
+                                                       int32_t* out_right_child_row,
+                                                       int32_t* out_parent_row,
+                                                       int32_t* out_split_feature,
+                                                       double* out_split_gain,
+                                                       double* out_threshold,
+                                                       int64_t* out_cat_threshold_offsets,
+                                                       char* out_cat_threshold_buf,
+                                                       int8_t* out_decision_type,
+                                                       int8_t* out_missing_direction,
+                                                       int8_t* out_missing_type,
+                                                       double* out_value,
+                                                       double* out_vector_leaf_values,
+                                                       double* out_weight,
+                                                       int64_t* out_count,
+                                                       uint32_t* out_flags);
 
 /*!
  * \brief Collect all numeric split thresholds for a feature into a newly allocated buffer.

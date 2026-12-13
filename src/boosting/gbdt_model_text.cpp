@@ -333,6 +333,12 @@ void GBDT::TreesToDataFrame(int start_iteration,
     CHECK_NOTNULL(bufs.cat_threshold_offsets);
     CHECK_NOTNULL(bufs.cat_threshold_buf);
   }
+  if (bufs.leaf_value_dim < 1) {
+    Log::Fatal("TreesToDataFrame: leaf_value_dim (%d) must be >= 1", bufs.leaf_value_dim);
+  }
+  if (bufs.leaf_value_dim > 1) {
+    CHECK_NOTNULL(bufs.vector_leaf_values);
+  }
 
   std::vector<uint32_t> tree_flags(static_cast<size_t>(num_trees), 0);
   OMP_INIT_EX();

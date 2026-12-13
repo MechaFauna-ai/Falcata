@@ -70,6 +70,8 @@ struct TreeDataFrameBuffers {
   double* value = nullptr;
   double* weight = nullptr;
   int64_t* count = nullptr;
+  int32_t leaf_value_dim = 1;
+  double* vector_leaf_values = nullptr;
 };
 
 /*!

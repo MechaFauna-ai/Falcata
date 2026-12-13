@@ -40,9 +40,11 @@
 #include <Falcata/cuda/cuda_row_mult.hpp>
 #endif  // USE_CUDA
 
+#include "boosting/ensemble_aggregate.hpp"
+#include "boosting/ensemble_override_policy.hpp"
+#include "boosting/ensemble_train_cpu.hpp"
 #include "boosting/gbdt.h"
 #include "c_api_booster_internal.hpp"
-#include "boosting/ensemble_aggregate.hpp"
 #include "c_api_internal.hpp"
 #include "io/cv_folds.hpp"
 #ifdef USE_CUDA
@@ -2208,6 +2210,64 @@ int FLC_BoosterTreesToDataFrame(BoosterHandle handle,
   API_END();
 }
 
+int FLC_BoosterTreesToDataFrameVector(BoosterHandle handle,
+                                      int start_iteration,
+                                      int num_iteration,
+                                      int64_t num_nodes,
+                                      int64_t node_index_buf_len,
+                                      int64_t cat_threshold_buf_len,
+                                      int32_t leaf_value_dim,
+                                      int64_t* out_tree_index,
+                                      int64_t* out_node_depth,
+                                      int64_t* out_node_index_offsets,
+                                      char* out_node_index_buf,
+                                      int32_t* out_left_child_row,
+                                      int32_t* out_right_child_row,
+                                      int32_t* out_parent_row,
+                                      int32_t* out_split_feature,
+                                      double* out_split_gain,
+                                      double* out_threshold,
+                                      int64_t* out_cat_threshold_offsets,
+                                      char* out_cat_threshold_buf,
+                                      int8_t* out_decision_type,
+                                      int8_t* out_missing_direction,
+                                      int8_t* out_missing_type,
+                                      double* out_value,
+                                      double* out_vector_leaf_values,
+                                      double* out_weight,
+                                      int64_t* out_count,
+                                      uint32_t* out_flags) {
+  API_BEGIN();
+  CHECK_NOTNULL(handle);
+  Falcata::TreeDataFrameBuffers bufs;
+  bufs.tree_index = out_tree_index;
+  bufs.node_depth = out_node_depth;
+  bufs.node_index_offsets = out_node_index_offsets;
+  bufs.node_index_buf = out_node_index_buf;
+  bufs.left_child_row = out_left_child_row;
+  bufs.right_child_row = out_right_child_row;
+  bufs.parent_row = out_parent_row;
+  bufs.split_feature = out_split_feature;
+  bufs.split_gain = out_split_gain;
+  bufs.threshold = out_threshold;
+  bufs.cat_threshold_offsets = out_cat_threshold_offsets;
+  bufs.cat_threshold_buf = out_cat_threshold_buf;
+  bufs.decision_type = out_decision_type;
+  bufs.missing_direction = out_missing_direction;
+  bufs.missing_type = out_missing_type;
+  bufs.value = out_value;
+  bufs.weight = out_weight;
+  bufs.count = out_count;
+  bufs.leaf_value_dim = leaf_value_dim;
+  bufs.vector_leaf_values = out_vector_leaf_values;
+  Booster* ref_booster = reinterpret_cast<Booster*>(handle);
+  ref_booster->TreesToDataFrame(
+      start_iteration, num_iteration,
+      num_nodes, node_index_buf_len, cat_threshold_buf_len,
+      bufs, out_flags);
+  API_END();
+}
+
 int FLC_BoosterGetSplitThresholdsOwned(BoosterHandle handle,
                                        int start_iteration,
                                        int num_iteration,
@@ -2733,6 +2793,135 @@ int FLC_BuildFoldIdsFromDataset(DatasetHandle handle,
     Falcata::BuildFoldIds(num_data, nfold, mode, shuffle, seed, nullptr, groups.data(), out_fold_ids);
   } else {
     Falcata::BuildFoldIds(num_data, nfold, mode, shuffle, seed, nullptr, nullptr, out_fold_ids);
+int FLC_EnsembleClassifyOverride(const char* param_name, int* out_class) {
+  API_BEGIN();
+  CHECK_NOTNULL(param_name);
+  CHECK_NOTNULL(out_class);
+  *out_class = Falcata::ClassifyEnsembleOverrideKey(std::string(param_name));
+  API_END();
+}
+
+int FLC_EnsembleClassifyOverrides(int num_keys,
+                                  const char* const* keys,
+                                  int* out_classes) {
+  API_BEGIN();
+  if (num_keys < 0) {
+    Log::Fatal("FLC_EnsembleClassifyOverrides: num_keys (%d) must be >= 0", num_keys);
   }
+  if (num_keys > 0) {
+    CHECK_NOTNULL(keys);
+    CHECK_NOTNULL(out_classes);
+  }
+  for (int i = 0; i < num_keys; ++i) {
+    CHECK_NOTNULL(keys[i]);
+    out_classes[i] = Falcata::ClassifyEnsembleOverrideKey(std::string(keys[i]));
+  }
+  API_END();
+}
+
+int FLC_EnsembleTrainCPU(
+    DatasetHandle train_data,
+    const char* base_parameters,
+    int num_members,
+    const char* const* member_param_overrides,
+    const int* member_row_policies,
+    const int* member_fold_ids,
+    const double* member_row_params,
+    const int* member_row_stochastic,
+    const uint32_t* member_seeds,
+    const int* member_max_iterations,
+    const uint8_t* fold_ids,
+    const uint8_t* base_row_mult,
+    int num_iterations,
+    int early_stopping_rounds,
+    int early_stopping_mode,
+    int return_oof,
+    int oof_raw_score,
+    int valid_metric_kind,
+    BoosterHandle* out_boosters,
+    int* out_best_iterations,
+    int* out_global_best_iteration,
+    int* out_completed_iterations,
+    double* out_valid_metrics,
+    double* out_oof_preds,
+    double* out_member_train_priors,
+    int* out_stats_ints,
+    double* out_stats_doubles) {
+  API_BEGIN();
+  using Falcata::CpuEnsembleMemberSpec;
+  using Falcata::CpuEnsembleTrainResult;
+  using Falcata::RowMultPolicy;
+  CHECK_NOTNULL(train_data);
+  CHECK_GT(num_members, 0);
+  CHECK_NOTNULL(out_boosters);
+  const Dataset* ds = reinterpret_cast<const Dataset*>(train_data);
+  std::vector<CpuEnsembleMemberSpec> specs(static_cast<size_t>(num_members));
+  for (int k = 0; k < num_members; ++k) {
+    auto& sp = specs[static_cast<size_t>(k)];
+    if (member_param_overrides != nullptr && member_param_overrides[k] != nullptr) {
+      sp.param_override = std::string(member_param_overrides[k]);
+    }
+    if (member_row_policies != nullptr) {
+      sp.row_policy = static_cast<RowMultPolicy>(member_row_policies[k]);
+    }
+    if (member_fold_ids != nullptr) {
+      sp.fold_id = member_fold_ids[k];
+    }
+    if (member_row_params != nullptr) {
+      sp.row_param = member_row_params[k];
+    }
+    if (member_row_stochastic != nullptr) {
+      sp.row_stochastic = (member_row_stochastic[k] != 0);
+    }
+    if (member_seeds != nullptr) {
+      sp.member_seed = member_seeds[k];
+    }
+    if (member_max_iterations != nullptr) {
+      sp.max_iterations = member_max_iterations[k];
+    }
+  }
+  CpuEnsembleTrainResult res = Falcata::TrainEnsembleCPU(
+      ds, base_parameters != nullptr ? std::string(base_parameters) : std::string(),
+      specs, fold_ids, base_row_mult, num_iterations, early_stopping_rounds,
+      early_stopping_mode, return_oof != 0, oof_raw_score != 0, valid_metric_kind);
+
+  std::vector<std::unique_ptr<Booster>> wrapped(static_cast<size_t>(num_members));
+  for (int k = 0; k < num_members; ++k) {
+    wrapped[static_cast<size_t>(k)].reset(new Booster(std::move(res.models[static_cast<size_t>(k)])));
+  }
+  for (int k = 0; k < num_members; ++k) {
+    out_boosters[k] = wrapped[static_cast<size_t>(k)].release();
+    if (out_best_iterations != nullptr) {
+      out_best_iterations[k] = res.best_iterations[static_cast<size_t>(k)];
+    }
+    if (out_member_train_priors != nullptr) {
+      out_member_train_priors[k] = res.member_train_priors[static_cast<size_t>(k)];
+    }
+  }
+  if (out_global_best_iteration != nullptr) {
+    *out_global_best_iteration = res.global_best_iteration;
+  }
+  if (out_completed_iterations != nullptr) {
+    *out_completed_iterations = res.stats.completed_iterations;
+  }
+  if (out_valid_metrics != nullptr && !res.valid_metrics.empty()) {
+    std::memcpy(out_valid_metrics, res.valid_metrics.data(), res.valid_metrics.size() * sizeof(double));
+  }
+  if (out_oof_preds != nullptr && !res.oof_predictions.empty()) {
+    std::memcpy(out_oof_preds, res.oof_predictions.data(), res.oof_predictions.size() * sizeof(double));
+  }
+  if (out_stats_ints != nullptr) {
+    out_stats_ints[0] = res.stats.num_members;
+    out_stats_ints[1] = res.stats.slots_allocated;
+    out_stats_ints[2] = res.stats.num_waves_initial;
+    out_stats_ints[3] = res.stats.completed_iterations;
+    out_stats_ints[4] = static_cast<int>(res.stats.total_trees_trained);
+    out_stats_ints[5] = static_cast<int>(res.stats.idle_member_steps);
+    out_stats_ints[6] = res.stats.shared_feature_sampling ? 1 : 0;
+  }
+  if (out_stats_doubles != nullptr) {
+    out_stats_doubles[0] = res.stats.peak_vram_mb;
+    out_stats_doubles[1] = res.stats.slot_init_ms;
+    out_stats_doubles[2] = res.stats.train_ms;  }
   API_END();
 }
