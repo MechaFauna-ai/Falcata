@@ -1130,9 +1130,10 @@ class DiverseEnsemble:
                 continue
             member_dicts: List[Dict[str, Any]] = []
             member_fids: List[int] = []
+            member_oof_grps: List[int] = []
             member_masks_list: List[np.ndarray] = []
             max_rounds = 1
-            for pos in sub_positions:
+            for local_idx, pos in enumerate(sub_positions):
                 si = group_indices[pos]
                 sp = self.specs_[si]
                 r_sp = sp.num_boost_round if sp.num_boost_round is not None else self.num_boost_round
@@ -1146,6 +1147,7 @@ class DiverseEnsemble:
                     ov.setdefault("drop_seed", self.seed + si * 100 + f)
                     member_dicts.append(ov)
                     member_fids.append(f)
+                    member_oof_grps.append(local_idx)
                     if spec_feature_masks is not None and si in spec_feature_masks:
                         member_masks_list.append(spec_feature_masks[si])
 
@@ -1166,29 +1168,21 @@ class DiverseEnsemble:
                 fold_ids=fold_ids,
                 member_fold_ids=member_fids,
                 member_feature_masks=wave_feature_masks,
+                member_oof_groups=member_oof_grps,
                 early_stopping_rounds=wave_es,
                 early_stopping_mode="per_fold",
-                return_oof=False,
+                return_oof=True,
+                oof_raw_score=True,
             )
             dt_train = time.perf_counter() - t0
-            t_oof = time.perf_counter()
-            # Compute exact per-family OOF predictions from each fold's trained booster.
-            fold_masks = [fold_ids == f for f in range(self.nfold)]
-            fold_X = [
-                X_raw_data.iloc[m] if (PANDAS_INSTALLED and isinstance(X_raw_data, pd_DataFrame)) else X_raw_data[m]
-                for m in fold_masks
-            ]
+            assert ens.oof_predictions_ is not None
+            oof_2d = ens.oof_predictions_
             for local_idx, pos in enumerate(sub_positions):
                 si = group_indices[pos]
                 sp = self.specs_[si]
                 fam_bsts = ens.boosters_[local_idx * self.nfold : (local_idx + 1) * self.nfold]
                 boosters_grp[pos] = fam_bsts
-                is_rf = _resolve_boosting_kind(base_params, sp.params) == "rf"
-                for f, bst in enumerate(fam_bsts):
-                    raw_p = np.asarray(bst.predict(fold_X[f], raw_score=True), dtype=np.float64)
-                    if is_rf and bst.num_trees() > 0:
-                        raw_p = raw_p / float(bst.num_trees())
-                    oof_grp[fold_masks[f], pos] = raw_p
+                oof_grp[:, pos] = oof_2d[local_idx]
                 n_trees_eff = sum(b.best_iteration if b.best_iteration > 0 else b.num_trees() for b in fam_bsts)
                 n_trees_all = sum(b.num_trees() for b in fam_bsts)
                 stats_grp[pos] = {
@@ -1198,7 +1192,7 @@ class DiverseEnsemble:
                     "oblique": sp.oblique,
                     "train_s": float(dt_train / len(sub_positions)),
                     "batch_wall_s": float(dt_train),
-                    "oof_predict_s": float((time.perf_counter() - t_oof) / len(sub_positions)),
+                    "oof_predict_s": 0.0,
                     "trees_trained": int(n_trees_all),
                     "effective_trees": int(n_trees_eff),
                     "trees_per_sec": float(

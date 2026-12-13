@@ -2614,6 +2614,8 @@ int FLC_EnsembleTrainCUDAEx(
     const uint32_t* member_seeds,
     const int* member_max_iterations,
     const uint8_t* member_feature_masks,
+    const int* member_oof_groups,
+    int num_oof_groups,
     const uint8_t* fold_ids,
     const uint8_t* base_row_mult,
     int shared_feature_sampling,
@@ -2677,6 +2679,9 @@ int FLC_EnsembleTrainCUDAEx(
       const uint8_t* row = member_feature_masks + static_cast<size_t>(k) * static_cast<size_t>(num_total_features);
       sp.allowed_features.assign(row, row + num_total_features);
     }
+    if (member_oof_groups != nullptr) {
+      sp.oof_group = member_oof_groups[k];
+    }
   }
   CUDAEnsembleTrainer trainer(
       ds, base_parameters != nullptr ? std::string(base_parameters) : std::string(),
@@ -2685,7 +2690,8 @@ int FLC_EnsembleTrainCUDAEx(
       num_iterations, early_stopping_rounds,
       static_cast<EnsembleEarlyStoppingMode>(early_stopping_mode),
       return_oof != 0, oof_raw_score != 0,
-      static_cast<EnsembleValidMetricKind>(valid_metric_kind));
+      static_cast<EnsembleValidMetricKind>(valid_metric_kind),
+      num_oof_groups > 0 ? num_oof_groups : 1);
 
   // Construct all Booster wrappers before releasing handles into out_boosters so no handle leaks on throw.
   std::vector<std::unique_ptr<Booster>> wrapped(static_cast<size_t>(num_members));
@@ -2731,7 +2737,8 @@ int FLC_EnsembleTrainCUDAEx(
   (void)train_data; (void)base_parameters; (void)num_members; (void)member_param_overrides;
   (void)member_row_policies; (void)member_fold_ids; (void)member_row_params;
   (void)member_row_stochastic; (void)member_seeds; (void)member_max_iterations;
-  (void)member_feature_masks; (void)fold_ids; (void)base_row_mult;
+  (void)member_feature_masks; (void)member_oof_groups; (void)num_oof_groups;
+  (void)fold_ids; (void)base_row_mult;
   (void)shared_feature_sampling; (void)num_iterations;
   (void)early_stopping_rounds; (void)early_stopping_mode; (void)return_oof; (void)oof_raw_score;
   (void)valid_metric_kind; (void)out_boosters; (void)out_best_iterations;
@@ -2774,7 +2781,7 @@ int FLC_EnsembleTrainCUDA(
   return FLC_EnsembleTrainCUDAEx(
       train_data, base_parameters, num_members, member_param_overrides, member_row_policies,
       member_fold_ids, member_row_params, member_row_stochastic, member_seeds,
-      member_max_iterations, nullptr, fold_ids, base_row_mult, shared_feature_sampling,
+      member_max_iterations, nullptr, nullptr, 1, fold_ids, base_row_mult, shared_feature_sampling,
       num_iterations, early_stopping_rounds, early_stopping_mode, return_oof, oof_raw_score,
       valid_metric_kind, out_boosters, out_best_iterations, out_global_best_iteration,
       out_completed_iterations, out_valid_metrics, out_oof_preds, out_member_train_priors,
@@ -2930,6 +2937,8 @@ int FLC_EnsembleTrainCPUEx(
     const uint32_t* member_seeds,
     const int* member_max_iterations,
     const uint8_t* member_feature_masks,
+    const int* member_oof_groups,
+    int num_oof_groups,
     const uint8_t* fold_ids,
     const uint8_t* base_row_mult,
     int num_iterations,
@@ -2984,11 +2993,15 @@ int FLC_EnsembleTrainCPUEx(
       const uint8_t* row = member_feature_masks + static_cast<size_t>(k) * static_cast<size_t>(num_total_features);
       sp.allowed_features.assign(row, row + num_total_features);
     }
+    if (member_oof_groups != nullptr) {
+      sp.oof_group = member_oof_groups[k];
+    }
   }
   CpuEnsembleTrainResult res = Falcata::TrainEnsembleCPU(
       ds, base_parameters != nullptr ? std::string(base_parameters) : std::string(),
       specs, fold_ids, base_row_mult, num_iterations, early_stopping_rounds,
-      early_stopping_mode, return_oof != 0, oof_raw_score != 0, valid_metric_kind);
+      early_stopping_mode, return_oof != 0, oof_raw_score != 0, valid_metric_kind,
+      num_oof_groups > 0 ? num_oof_groups : 1);
 
   std::vector<std::unique_ptr<Booster>> wrapped(static_cast<size_t>(num_members));
   for (int k = 0; k < num_members; ++k) {
@@ -3063,7 +3076,7 @@ int FLC_EnsembleTrainCPU(
   return FLC_EnsembleTrainCPUEx(
       train_data, base_parameters, num_members, member_param_overrides, member_row_policies,
       member_fold_ids, member_row_params, member_row_stochastic, member_seeds,
-      member_max_iterations, nullptr, fold_ids, base_row_mult, num_iterations,
+      member_max_iterations, nullptr, nullptr, 1, fold_ids, base_row_mult, num_iterations,
       early_stopping_rounds, early_stopping_mode, return_oof, oof_raw_score,
       valid_metric_kind, out_boosters, out_best_iterations, out_global_best_iteration,
       out_completed_iterations, out_valid_metrics, out_oof_preds, out_member_train_priors,
