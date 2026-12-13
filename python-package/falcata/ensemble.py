@@ -231,6 +231,12 @@ def _aggregate_predictions_cpu(
     w_c = np.ascontiguousarray(weights, dtype=np.float64) if weights is not None else None
     d_c = np.ascontiguousarray(prior_deltas, dtype=np.float64) if prior_deltas is not None else None
     s_c = np.ascontiguousarray(sigmoids, dtype=np.float64) if sigmoids is not None else None
+    if w_c is not None and (w_c.ndim != 1 or w_c.shape[0] != k):
+        raise ValueError(f"weights must have shape ({k},), got {w_c.shape}")
+    if d_c is not None and (d_c.ndim != 1 or d_c.shape[0] != k):
+        raise ValueError(f"prior_deltas must have shape ({k},), got {d_c.shape}")
+    if s_c is not None and (s_c.ndim != 1 or s_c.shape[0] != k):
+        raise ValueError(f"sigmoids must have shape ({k},), got {s_c.shape}")
     _safe_call(
         _LIB.FLC_EnsembleAggregatePredictions(
             mat.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
@@ -1040,18 +1046,30 @@ class Ensemble:
         """Run fused CUDA strided prediction + on-device aggregation when eligible, avoiding (N, K) D2H copy."""
         from .basic import _C_API_DTYPE_FLOAT32, _C_API_DTYPE_FLOAT64, _C_API_PREDICT_RAW_SCORE  # noqa: PLC0415
 
-        if kwargs.get("validate_features", False) or kwargs.get("pred_early_stop", False):
+        if (
+            kwargs.get("validate_features", False)
+            or kwargs.get("pred_early_stop", False)
+            or kwargs.get("pred_leaf", False)
+            or kwargs.get("pred_contrib", False)
+            or not isinstance(X, np.ndarray)
+            or X.ndim != 2
+            or X.dtype not in (np.float32, np.float64)
+            or not (X.flags["C_CONTIGUOUS"] or X.flags["F_CONTIGUOUS"])
+        ):
             return None
-        if not isinstance(X, np.ndarray) or X.ndim != 2:
-            return None
-        if X.dtype not in (np.float32, np.float64):
-            return None
-        if not (X.flags["C_CONTIGUOUS"] or X.flags["F_CONTIGUOUS"]):
+
+        nrow, ncol = int(X.shape[0]), int(X.shape[1])
+        total_elems = nrow * num_members
+        # Guard against INT32 overflow on GPU rank_mean or excessive VRAM pressure for full (N, K) buffers.
+        if agg_mode == _AGG_RANK_MEAN and total_elems > 2_147_483_647:
             return None
 
         start_iter = int(kwargs.get("start_iteration", 0) or 0)
         raw_num_iter = kwargs.get("num_iteration", None)
-        num_iter = -1 if raw_num_iter is None else int(raw_num_iter)
+        if raw_num_iter is None:
+            num_iter = strided_bst.best_iteration if strided_bst.best_iteration > 0 else -1
+        else:
+            num_iter = int(raw_num_iter)
         device_arg = kwargs.get("device", None)
         pred_kwargs = {
             k: v
@@ -1085,12 +1103,22 @@ class Ensemble:
         if chosen_device != "cuda":
             return None
 
-        nrow, ncol = int(X.shape[0]), int(X.shape[1])
+        # Verify free VRAM can hold the full (N, K) device buffer (plus CUB sort scratch for rank_mean);
+        # otherwise fall back cleanly to chunked predict + CPU aggregation instead of OOMing.
+        if nrow > 0:
+            bytes_per_elem = 72 if agg_mode == _AGG_RANK_MEAN else 16
+            required_bytes = total_elems * bytes_per_elem
+            _, free_bytes, _ = strided_bst._cost_inputs(start_iter, num_iter, 2, pred_kwargs)
+            if free_bytes <= 0.0 or required_bytes > 0.5 * free_bytes:
+                return None
+
         itemsize = X.itemsize
         row_stride = X.strides[0] // itemsize
         col_stride = X.strides[1] // itemsize
         dtype_code = _C_API_DTYPE_FLOAT64 if X.dtype == np.float64 else _C_API_DTYPE_FLOAT32
-        deterministic = 1 if bool(kwargs.get("deterministic", False)) else 0
+        det_arg = kwargs.get("deterministic", None)
+        # Preserve Booster._cuda_predict's default: deterministic=True when device=None auto-routed, else False.
+        deterministic = 1 if ((device_arg is None) if det_arg is None else bool(det_arg)) else 0
         param_str = _param_dict_to_str(pred_kwargs)
 
         w_c = np.ascontiguousarray(weights, dtype=np.float64)

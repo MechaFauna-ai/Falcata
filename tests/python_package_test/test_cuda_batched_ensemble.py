@@ -1440,3 +1440,24 @@ def test_deferred_cv_valid_loss_history_matches_es_and_standalone(objective, met
         fold_rmses = [float(np.sqrt(np.mean((res_mw["oof_predictions"][idx] - y[idx]) ** 2))) for idx in splits]
         assert res_mw[key_mean][-1] == pytest.approx(float(np.mean(fold_rmses)), rel=1e-10, abs=1e-10)
         assert res_mw[key_stdv][-1] == pytest.approx(float(np.std(fold_rmses)), rel=1e-10, abs=1e-10)
+
+
+@pytest.mark.skipif(os.environ.get("TASK", "") != "cuda", reason="requires CUDA GPU")
+def test_fused_cuda_ensemble_predict_multichunk_and_scalar_recalibrate(monkeypatch):
+    rng = np.random.default_rng(123)
+    X = rng.normal(size=(300, 12)).astype(np.float32)
+    y = (X[:, 0] - 0.5 * X[:, 1] > 0).astype(np.float32)
+    ens = flc.Ensemble(
+        params={"objective": "binary", "device_type": "cuda", "num_leaves": 15, "verbosity": -1},
+        members=flc.Bags(4),
+    ).fit(X, y, num_boost_round=10)
+    # Force multi-chunk out_on_device execution (300 rows / 64 = 5 chunks across 2 lanes).
+    monkeypatch.setenv("FALCATA_DEBUG", "predict_chunk_rows=64")
+    for mode in ("prob_mean", "rank_mean"):
+        p_cuda = ens.predict(X, aggregate=mode, device="cuda", deterministic=True)
+        p_cpu = ens.predict(X, aggregate=mode, device="cpu")
+        np.testing.assert_allclose(p_cuda, p_cpu, rtol=1e-11, atol=1e-11)
+    # Scalar 0-d input to recalibrate_prior preserves 0-d shape.
+    scalar_out = flc.recalibrate_prior(0.5, true_prior=0.05, train_prior=0.5)
+    assert scalar_out.ndim == 0
+    assert np.isclose(float(scalar_out), 0.05, atol=1e-12)

@@ -1750,6 +1750,14 @@ void CUDAPredictor::Predict(const Boosting* boosting, const Boosting::PredictRan
   char* out_buf[2] = {};
   cudaStream_t streams[2] = {};
   const bool out_on_device = req.out_on_device;
+  if (out_on_device) {
+    if (req.predict_type != C_API_PREDICT_RAW_SCORE) {
+      Log::Fatal("CUDA predictor: out_on_device with host input only supports C_API_PREDICT_RAW_SCORE");
+    }
+    if (out_elem != sizeof(double)) {
+      Log::Fatal("CUDA predictor: out_on_device requires double output elements");
+    }
+  }
   for (int l = 0; l < lanes; ++l) {
     streams[l] = scratch.Stream(l);
     const size_t in_bytes = static_cast<size_t>(chunk_rows) * req.num_col * elem + 1;

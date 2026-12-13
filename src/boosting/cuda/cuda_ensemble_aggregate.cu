@@ -6,6 +6,7 @@
 #ifdef USE_CUDA
 
 #include <Falcata/cuda/cuda_utils.hu>
+#include <cub/device/device_radix_sort.cuh>
 #include <cub/device/device_scan.cuh>
 #include <cub/device/device_segmented_radix_sort.cuh>
 #include <cuda_runtime.h>
@@ -182,7 +183,11 @@ __global__ void TransposeToRankKeysKernel(const double* __restrict__ raw_margins
     const int32_t k = static_cast<int32_t>(idx / nrow);
     const int64_t r = idx - static_cast<int64_t>(k) * nrow;
     double v = raw_margins[r * static_cast<int64_t>(K) + static_cast<int64_t>(k)] + deltas[k];
-    if (v == 0.0) {
+    if (isnan(v)) {
+      // Canonicalize all NaNs (including negative x86 qNaN 0xFFF8...) to positive quiet NaN
+      // so CUB IEEE radix sort places every NaN strictly after +Inf, matching CPU/NumPy.
+      v = __longlong_as_double(0x7ff8000000000000LL);
+    } else if (v == 0.0) {
       v = 0.0;  // eliminate -0.0 sign bit for IEEE radix sort parity
     }
     keys_kn[idx] = v;
@@ -371,18 +376,31 @@ void EnsembleAggregatePredictionsCUDA(const double* raw_margins,
       reinterpret_cast<int32_t*>(d_rows_in.ptr));
   CUDASUCCESS_OR_FATAL(cudaGetLastError());
 
-  // 1. Segmented radix sort across all K members simultaneously.
+  // 1. Radix sort across all K members:
+  //    - For large nrow (>= 16384), launch DeviceRadixSort per member so all SMs participate in each sort.
+  //    - For small nrow, use a single DeviceSegmentedRadixSort across all K segments to minimize launch overhead.
+  const bool use_per_member_sort = (nrow >= 16384);
   size_t sort_temp_bytes = 0;
-  CUDASUCCESS_OR_FATAL(cub::DeviceSegmentedRadixSort::SortPairs(
-      nullptr, sort_temp_bytes,
-      reinterpret_cast<const double*>(d_keys_in.ptr),
-      reinterpret_cast<double*>(d_keys_out.ptr),
-      reinterpret_cast<const int32_t*>(d_rows_in.ptr),
-      reinterpret_cast<int32_t*>(d_rows_out.ptr),
-      num_items, K,
-      reinterpret_cast<const int32_t*>(d_offsets.ptr),
-      reinterpret_cast<const int32_t*>(d_offsets.ptr) + 1,
-      0, static_cast<int>(sizeof(double) * 8), stream));
+  if (use_per_member_sort) {
+    CUDASUCCESS_OR_FATAL(cub::DeviceRadixSort::SortPairs(
+        nullptr, sort_temp_bytes,
+        reinterpret_cast<const double*>(d_keys_in.ptr),
+        reinterpret_cast<double*>(d_keys_out.ptr),
+        reinterpret_cast<const int32_t*>(d_rows_in.ptr),
+        reinterpret_cast<int32_t*>(d_rows_out.ptr),
+        static_cast<int>(nrow), 0, static_cast<int>(sizeof(double) * 8), stream));
+  } else {
+    CUDASUCCESS_OR_FATAL(cub::DeviceSegmentedRadixSort::SortPairs(
+        nullptr, sort_temp_bytes,
+        reinterpret_cast<const double*>(d_keys_in.ptr),
+        reinterpret_cast<double*>(d_keys_out.ptr),
+        reinterpret_cast<const int32_t*>(d_rows_in.ptr),
+        reinterpret_cast<int32_t*>(d_rows_out.ptr),
+        num_items, K,
+        reinterpret_cast<const int32_t*>(d_offsets.ptr),
+        reinterpret_cast<const int32_t*>(d_offsets.ptr) + 1,
+        0, static_cast<int>(sizeof(double) * 8), stream));
+  }
 
   // 2. Query scan temp storage for tie-start & tie-end segmented scans.
   ScopedDeviceBuf d_start_in, d_start_out, d_rev_end_in, d_rev_end_out;
@@ -408,16 +426,31 @@ void EnsembleAggregatePredictionsCUDA(const double* raw_margins,
   const size_t temp_bytes = std::max({sort_temp_bytes, scan1_bytes, scan2_bytes, size_t{1}});
   d_temp.Allocate(temp_bytes);
 
-  CUDASUCCESS_OR_FATAL(cub::DeviceSegmentedRadixSort::SortPairs(
-      d_temp.ptr, sort_temp_bytes,
-      reinterpret_cast<const double*>(d_keys_in.ptr),
-      reinterpret_cast<double*>(d_keys_out.ptr),
-      reinterpret_cast<const int32_t*>(d_rows_in.ptr),
-      reinterpret_cast<int32_t*>(d_rows_out.ptr),
-      num_items, K,
-      reinterpret_cast<const int32_t*>(d_offsets.ptr),
-      reinterpret_cast<const int32_t*>(d_offsets.ptr) + 1,
-      0, static_cast<int>(sizeof(double) * 8), stream));
+  if (use_per_member_sort) {
+    const double* keys_in_base = reinterpret_cast<const double*>(d_keys_in.ptr);
+    double* keys_out_base = reinterpret_cast<double*>(d_keys_out.ptr);
+    const int32_t* rows_in_base = reinterpret_cast<const int32_t*>(d_rows_in.ptr);
+    int32_t* rows_out_base = reinterpret_cast<int32_t*>(d_rows_out.ptr);
+    for (int32_t k = 0; k < K; ++k) {
+      const int64_t off = static_cast<int64_t>(k) * nrow;
+      CUDASUCCESS_OR_FATAL(cub::DeviceRadixSort::SortPairs(
+          d_temp.ptr, sort_temp_bytes,
+          keys_in_base + off, keys_out_base + off,
+          rows_in_base + off, rows_out_base + off,
+          static_cast<int>(nrow), 0, static_cast<int>(sizeof(double) * 8), stream));
+    }
+  } else {
+    CUDASUCCESS_OR_FATAL(cub::DeviceSegmentedRadixSort::SortPairs(
+        d_temp.ptr, sort_temp_bytes,
+        reinterpret_cast<const double*>(d_keys_in.ptr),
+        reinterpret_cast<double*>(d_keys_out.ptr),
+        reinterpret_cast<const int32_t*>(d_rows_in.ptr),
+        reinterpret_cast<int32_t*>(d_rows_out.ptr),
+        num_items, K,
+        reinterpret_cast<const int32_t*>(d_offsets.ptr),
+        reinterpret_cast<const int32_t*>(d_offsets.ptr) + 1,
+        0, static_cast<int>(sizeof(double) * 8), stream));
+  }
 
   BuildTieMarkersKernel<<<grid_total, kAggBlockThreads, 0, stream>>>(
       reinterpret_cast<const double*>(d_keys_out.ptr), nrow, K,

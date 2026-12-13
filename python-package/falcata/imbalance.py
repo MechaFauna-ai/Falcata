@@ -179,7 +179,7 @@ def compose_row_mult(*mults: np.ndarray) -> np.ndarray:
     """
     if len(mults) == 0:
         raise ValueError("compose_row_mult requires at least one array")
-    arrays = [_as_uint8_mult(m, name=f"mults[{idx}]") for idx, m in enumerate(mults)]
+    arrays = [np.ascontiguousarray(_as_uint8_mult(m, name=f"mults[{idx}]")) for idx, m in enumerate(mults)]
     n = arrays[0].shape[0]
     for idx, a in enumerate(arrays[1:], start=1):
         if a.shape[0] != n:
@@ -505,14 +505,16 @@ def recalibrate_prior(
         Recalibrated probabilities (if ``is_raw_score=False``) or recalibrated raw margins
         (if ``is_raw_score=True``).
     """
-    arr = np.ascontiguousarray(preds, dtype=np.float64)
+    arr = np.asarray(preds, dtype=np.float64)
+    orig_shape = arr.shape
+    flat = np.ascontiguousarray(arr.ravel(), dtype=np.float64)
     # Validate priors up front so ValueError matches prior_odds_shift contract even for empty arrays.
     prior_odds_shift(true_prior=true_prior, train_prior=train_prior)
-    out = np.empty(arr.shape, dtype=np.float64)
+    out = np.empty(flat.shape, dtype=np.float64)
     _safe_call(
         _LIB.FLC_RecalibratePrior(
-            arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
-            ctypes.c_int64(arr.size),
+            flat.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+            ctypes.c_int64(flat.size),
             ctypes.c_double(float(true_prior)),
             ctypes.c_double(float(train_prior)),
             ctypes.c_int(1 if is_raw_score else 0),
@@ -520,4 +522,4 @@ def recalibrate_prior(
             ctypes.c_int(0),
         )
     )
-    return out
+    return out.reshape(orig_shape)
