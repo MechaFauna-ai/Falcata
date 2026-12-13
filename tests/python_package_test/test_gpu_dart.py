@@ -1,10 +1,14 @@
 # coding: utf-8
 """Tests for GPU-Native Fast DART (cached leaf-ID score updates, CUDA metrics, and #821 Batched Ensembles)."""
 
+import os
+
 import numpy as np
 import pytest
 
 import falcata as flc
+
+pytestmark = pytest.mark.skipif(os.environ.get("TASK", "") != "cuda", reason="CUDA-only test")
 
 
 def _make_binary(n=3000, p=16, seed=42):
@@ -244,6 +248,44 @@ def test_cuda_dart_ensemble_early_stopping_preserves_best_iteration_weights():
     assert ens.oof_predictions_ is not None
     # Each fold booster's predictions on its held-out fold must match the saved best-iteration OOF.
     for f in range(3):
+        val_mask = fold_ids == f
+        p_fold = ens.boosters_[f].predict(X[val_mask])
+        np.testing.assert_allclose(p_fold, ens.oof_predictions_[val_mask], rtol=1e-4, atol=1e-4)
+
+
+def test_gpu_dart_ensemble_constant_trees_keep_cum_scale_aligned():
+    """Interspersed constant trees (stumps) under DART must keep dart_cum_scale aligned with trees."""
+    rng = np.random.default_rng(123)
+    n = 200
+    X = rng.normal(size=(n, 4)).astype(np.float32)
+    y = (0.3 * X[:, 0] + rng.normal(scale=1.0, size=n)).astype(np.float32)
+    fold_ids = (np.arange(n) % 2).astype(np.uint8)
+
+    # Dynamic bagging + high min_gain_to_split produces interspersed constant trees alongside normal trees.
+    ens = flc.Ensemble(
+        params={
+            "device": "cuda",
+            "boosting": "dart",
+            "objective": "regression",
+            "num_leaves": 7,
+            "min_data_in_leaf": 20,
+            "min_gain_to_split": 2.0,
+            "bagging_fraction": 0.6,
+            "bagging_freq": 1,
+            "learning_rate": 0.2,
+            "drop_rate": 0.35,
+            "skip_drop": 0.0,
+            "drop_seed": 7,
+            "quant_mode": "none",
+            "verbosity": -1,
+        },
+        members=flc.Bags(k=2, base_seed=5),
+        num_boost_round=25,
+    ).fit(X, y, fold_ids=fold_ids, early_stopping_rounds=5, return_oof=True)
+
+    assert ens.oof_predictions_ is not None
+    assert np.all(np.isfinite(ens.oof_predictions_))
+    for f in range(2):
         val_mask = fold_ids == f
         p_fold = ens.boosters_[f].predict(X[val_mask])
         np.testing.assert_allclose(p_fold, ens.oof_predictions_[val_mask], rtol=1e-4, atol=1e-4)

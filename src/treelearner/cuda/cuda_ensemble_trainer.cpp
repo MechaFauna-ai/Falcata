@@ -1104,6 +1104,7 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
         m.trees.push_back(std::move(tree));
         if (m.is_dart) {
           DartRestoreDroppedForMember(&m, exec_stream);
+          m.dart_cum_scale.push_back(1.0);
           if (!m.config.uniform_drop && static_cast<int>(m.dart_tree_weight.size()) < static_cast<int>(m.trees.size())) {
             m.dart_tree_weight.push_back(m.dart_shrinkage_rate);
             m.dart_sum_weight += m.dart_shrinkage_rate;
