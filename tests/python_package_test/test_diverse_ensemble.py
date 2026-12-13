@@ -424,3 +424,73 @@ def test_diverse_ensemble_oblique_dataframe_and_all_at_once_per_spec_patience():
     p_ob = ens_ob_only.predict(df_te)
     assert p_ob.shape == (len(df_te),)
     assert np.all(np.isfinite(p_ob))
+
+
+@cuda_only
+def test_diverse_ensemble_base_params_rf_and_custom_sigmoid():
+    """Verify inherited base_params boosting='rf' in all_at_once and non-default sigmoid with oblique margins."""
+    X, y = _make_synthetic(n=600, f=8, task="binary", seed=515)
+    X_tr, X_te = X[:450], X[450:]
+    y_tr = y[:450]
+
+    # 1. Custom specs inheriting boosting='rf' from base_params must normalize RF OOF identically in all_at_once vs by_family.
+    rf_specs = [
+        flc.ModelSpec(
+            name="rf_inherited",
+            params={"num_leaves": 15, "bagging_fraction": 0.8, "bagging_freq": 1, "feature_fraction": 0.7},
+        ),
+    ]
+    base_rf = {"boosting": "rf", "min_data_in_leaf": 5}
+    ens_all = flc.DiverseEnsemble(
+        task="binary",
+        specs=rf_specs,
+        nfold=3,
+        num_boost_round=12,
+        early_stopping_rounds=5,
+        selector="mean",
+        include_oblique=False,
+        batch_mode="all_at_once",
+        base_params=base_rf,
+        device_type="cuda",
+        seed=17,
+    ).fit(X_tr, y_tr)
+    ens_fam = flc.DiverseEnsemble(
+        task="binary",
+        specs=rf_specs,
+        nfold=3,
+        num_boost_round=12,
+        early_stopping_rounds=5,
+        selector="mean",
+        include_oblique=False,
+        batch_mode="by_family",
+        base_params=base_rf,
+        device_type="cuda",
+        seed=17,
+    ).fit(X_tr, y_tr)
+    np.testing.assert_allclose(ens_all.oof_raw_, ens_fam.oof_raw_, rtol=1e-6, atol=1e-6)
+    assert float(np.max(np.abs(ens_all.oof_raw_))) < 10.0
+
+    # 2. Non-default sigmoid multiplier must be preserved when combining raw and oblique Booster margins.
+    sig_specs = [
+        flc.ModelSpec(name="raw_gbdt", params={"boosting": "gbdt", "num_leaves": 15, "learning_rate": 0.08}),
+        flc.ModelSpec(
+            name="ob_gbdt", params={"boosting": "gbdt", "num_leaves": 15, "learning_rate": 0.08}, oblique=True
+        ),
+    ]
+    ens_sig = flc.DiverseEnsemble(
+        task="binary",
+        specs=sig_specs,
+        nfold=3,
+        num_boost_round=15,
+        early_stopping_rounds=0,
+        selector="mean",
+        include_oblique=True,
+        oblique_projections=8,
+        base_params={"sigmoid": 2.0},
+        device_type="cuda",
+        seed=23,
+    ).fit(X_tr, y_tr)
+    raw_margin = ens_sig.predict(X_te, raw_score=True)
+    probs = ens_sig.predict(X_te, raw_score=False)
+    expected_probs = 1.0 / (1.0 + np.exp(-2.0 * raw_margin))
+    np.testing.assert_allclose(probs, expected_probs, rtol=1e-11, atol=1e-11)

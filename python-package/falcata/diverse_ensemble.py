@@ -111,6 +111,20 @@ def _eval_oof_loss(pred: np.ndarray, y: np.ndarray, *, task: str, space: str) ->
     return _binary_logloss_raw(pred, y)
 
 
+def _resolve_boosting_kind(base_params: Dict[str, Any], spec_params: Dict[str, Any]) -> str:
+    """Resolve canonical boosting type from merged base and spec params (handling aliases)."""
+    aliases = ("boosting", "boosting_type", "boost")
+    raw_val: Any = "gbdt"
+    for src in (base_params, spec_params):
+        for key in aliases:
+            if key in src and src[key] is not None:
+                raw_val = src[key]
+    kind = str(raw_val).strip().lower()
+    if kind == "random_forest":
+        return "rf"
+    return kind
+
+
 def _rank_normalize_cols(mat: np.ndarray) -> np.ndarray:
     """Tie-aware average-rank normalization to [0, 1] per column (batch ranking; not calibrated probabilities)."""
     n, m = mat.shape
@@ -981,7 +995,7 @@ class DiverseEnsemble:
         waves_by_es: Dict[int, List[int]] = {}
         for pos, si in enumerate(group_indices):
             sp = self.specs_[si]
-            boosting_kind = str(sp.params.get("boosting", "gbdt")).lower()
+            boosting_kind = _resolve_boosting_kind(base_params, sp.params)
             if boosting_kind in ("rf", "dart"):
                 eff_es = 0
             else:
@@ -1009,6 +1023,7 @@ class DiverseEnsemble:
                     ov.setdefault("bagging_seed", self.seed + si * 100 + f)
                     ov.setdefault("extra_seed", self.seed + si * 100 + f)
                     ov.setdefault("feature_fraction_seed", self.seed + si * 100 + f)
+                    ov.setdefault("drop_seed", self.seed + si * 100 + f)
                     member_dicts.append(ov)
                     member_fids.append(f)
 
@@ -1039,7 +1054,7 @@ class DiverseEnsemble:
                 sp = self.specs_[si]
                 fam_bsts = ens.boosters_[local_idx * self.nfold : (local_idx + 1) * self.nfold]
                 boosters_grp[pos] = fam_bsts
-                is_rf = str(sp.params.get("boosting", "gbdt")).lower() == "rf"
+                is_rf = _resolve_boosting_kind(base_params, sp.params) == "rf"
                 for f, bst in enumerate(fam_bsts):
                     raw_p = np.asarray(bst.predict(fold_X[f], raw_score=True), dtype=np.float64)
                     if is_rf and bst.num_trees() > 0:
@@ -1181,9 +1196,10 @@ class DiverseEnsemble:
                     self.family_stats_[si] = st_o[pos]
 
         self.oof_raw_ = oof_raw
+        sig_scale = float(self.base_params.get("sigmoid", 1.0)) if self.task == "binary" else 1.0
         for si in range(m_total):
             self.family_stats_[si]["oof_metric"] = _eval_oof_loss(
-                oof_raw[:, si], self.y_train_, task=self.task, space="raw"
+                oof_raw[:, si] * sig_scale, self.y_train_, task=self.task, space="raw"
             )
         self.total_trees_trained_ = sum(int(st.get("trees_trained", 0)) for st in self.family_stats_)
 
@@ -1217,8 +1233,10 @@ class DiverseEnsemble:
         """Select weights with ``method`` on the cached OOF matrix and recompile pruned Booster(s)."""
         if self.oof_raw_ is None or self.y_train_ is None:
             raise FalcataError("DiverseEnsemble must be fitted before calling select().")
+        sig_scale = float(self.base_params.get("sigmoid", 1.0)) if self.task == "binary" else 1.0
+        oof_for_sel = self.oof_raw_ * sig_scale if sig_scale != 1.0 else self.oof_raw_
         res = select_ensemble_weights(
-            self.oof_raw_,
+            oof_for_sel,
             self.y_train_,
             task=self.task,
             method=method,
@@ -1228,6 +1246,9 @@ class DiverseEnsemble:
             caruana_steps=caruana_steps,
         )
         self.selection_ = res
+        folded_intercept = (
+            (res.intercept / sig_scale) if (sig_scale != 1.0 and res.prediction_space == "raw") else res.intercept
+        )
 
         t_comp = time.perf_counter()
         self.raw_booster_ = None
@@ -1260,12 +1281,12 @@ class DiverseEnsemble:
                     weights=raw_ws,
                     use_best_iteration=True,
                     strided_members=False,
-                    intercept=res.intercept,
+                    intercept=folded_intercept,
                 )
                 selected_trees += self.raw_booster_.num_trees()
             if ob_bsts:
                 # Fold intercept into oblique_booster_ only if no raw_booster_ exists.
-                ob_intercept = 0.0 if raw_bsts else res.intercept
+                ob_intercept = 0.0 if raw_bsts else folded_intercept
                 self.oblique_booster_ = merge_boosters(
                     ob_bsts,
                     weights=ob_ws,
@@ -1320,6 +1341,7 @@ class DiverseEnsemble:
         if self.selection_ is None:
             raise FalcataError("DiverseEnsemble has not been fitted yet.")
         res = self.selection_
+        sig_scale = float(self.base_params.get("sigmoid", 1.0)) if self.task == "binary" else 1.0
         if res.prediction_space == "raw":
             if self.raw_booster_ is not None and self.oblique_booster_ is None:
                 return np.asarray(self.raw_booster_.predict(X, raw_score=raw_score, **kwargs), dtype=np.float64)
@@ -1331,8 +1353,8 @@ class DiverseEnsemble:
                 ob_margin = np.asarray(self.oblique_booster_.predict(X_ob, raw_score=True, **kwargs), dtype=np.float64)
                 margin = ob_margin if margin is None else (margin + ob_margin)
             if margin is None:
-                margin = np.full(len(X), res.intercept, dtype=np.float64)
-            return _stable_sigmoid(margin) if (self.task == "binary" and not raw_score) else margin
+                margin = np.full(len(X), res.intercept / sig_scale, dtype=np.float64)
+            return _stable_sigmoid(sig_scale * margin) if (self.task == "binary" and not raw_score) else margin
 
         # Probability or rank space
         cols: List[np.ndarray] = []
@@ -1361,7 +1383,7 @@ class DiverseEnsemble:
             probs = np.clip(
                 np.column_stack(cols) @ np.asarray(ws, dtype=np.float64) + res.intercept, 1e-15, 1.0 - 1e-15
             )
-        return np.log(probs / (1.0 - probs)) if raw_score else probs
+        return (np.log(probs / (1.0 - probs)) / sig_scale) if raw_score else probs
 
     def selected_summary(self) -> List[Dict[str, Any]]:
         """Return per-family OOF metrics, weights, tree counts, and training timings sorted by weight."""

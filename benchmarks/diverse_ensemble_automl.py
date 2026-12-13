@@ -140,7 +140,7 @@ def benchmark_dataset(
     X_tr = X_tr.reset_index(drop=True)
     X_te = X_te.reset_index(drop=True)
 
-    # 1. Single default GPU GBDT baseline (no ensembling, 10% internal early-stopping val split)
+    # 1. Single default GPU GBDT baseline (no ensembling, 15% internal early-stopping val split)
     t_base = time.perf_counter()
     X_btr, X_bval, y_btr, y_bval = train_test_split(
         X_tr, y_tr, test_size=0.15, random_state=seed, stratify=(y_tr if task == "binary" else None)

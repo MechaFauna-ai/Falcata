@@ -1497,7 +1497,7 @@ FALCATA_C_EXPORT int FLC_FitNonNegativeRidge(
  * \param alpha L2 regularization strength (>= 0)
  * \param fit_intercept Non-zero to fit an unconstrained logit intercept ``b``
  * \param simplex Non-zero to constrain weights onto the probability simplex ``{w >= 0, sum(w) = 1}``
- * \param max_iter Maximum solver iterations (<= 0 uses default 500)
+ * \param max_iter Maximum outer Newton iterations (<= 0 uses default, capped internally at 60)
  * \param tol Convergence tolerance (<= 0 uses default 1e-8)
  * \param num_threads Number of OpenMP threads (<= 0 uses default)
  * \param[out] out_weights Pre-allocated length-``n_models`` output weights
