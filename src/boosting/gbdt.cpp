@@ -1701,6 +1701,8 @@ void GBDT::ResetConfig(const Config* config) {
     }
   } else if (!oob_enabled_ && new_config->compute_oob && iter_ > 0) {
     Log::Fatal("Cannot enable compute_oob mid-training after iterations have already been trained.");
+  } else if (iter_ == 0 && new_config->compute_oob != oob_enabled_) {
+    SyncOOBConfigBeforeTraining(new_config->compute_oob);
   }
   early_stopping_round_ = new_config->early_stopping_round;
   shrinkage_rate_ = new_config->learning_rate;

@@ -703,7 +703,7 @@ class GBDT : public GBDTBase {
     }
     if (objective_function_ != nullptr) {
       const std::string obj_name = objective_function_->GetName();
-      if (obj_name == "multiregression" || obj_name == "multi_rmse") {
+      if (obj_name == "multi_regression" || obj_name == "multiregression" || obj_name == "multi_rmse") {
         return false;
       }
     }
@@ -833,6 +833,8 @@ class GBDT : public GBDTBase {
   virtual std::vector<double> EvalOneMetric(const Metric* metric, const double* score, const data_size_t num_data) const;
 
   virtual void InvalidateWTACache() const {}
+
+  virtual void SyncOOBConfigBeforeTraining(bool /*enable_oob*/) {}
 
   /*!
   * \brief Return the score buffer used to evaluate or predict on data_idx (0=train, >0=valid).

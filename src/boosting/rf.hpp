@@ -445,6 +445,35 @@ class RF : public GBDT {
 
   void InvalidateWTACache() const override { ResetWTACache(); }
 
+  void SyncOOBConfigBeforeTraining(bool enable_oob) override {
+    if (iter_ == 0 && enable_oob != oob_enabled_) {
+      oob_enabled_ = enable_oob;
+      oob_num_data_ = oob_enabled_ ? num_data_ : 0;
+      oob_num_iters_ = 0;
+      oob_start_iter_ = (num_tree_per_iteration_ > 0)
+                            ? (static_cast<int>(models_.size()) / num_tree_per_iteration_)
+                            : 0;
+      oob_bits_.clear();
+      if (oob_enabled_ && num_data_ > 0 && num_tree_per_iteration_ > 0) {
+        oob_sum_.assign(static_cast<size_t>(num_data_) * static_cast<size_t>(num_tree_per_iteration_), 0.0);
+        oob_count_.assign(static_cast<size_t>(num_data_), 0);
+        if (train_data_ != nullptr && train_data_->metadata().label() != nullptr) {
+          const label_t* lbl = train_data_->metadata().label();
+          oob_labels_.resize(static_cast<size_t>(num_data_));
+          for (data_size_t i = 0; i < num_data_; ++i) {
+            oob_labels_[static_cast<size_t>(i)] = static_cast<double>(lbl[i]);
+          }
+        } else {
+          oob_labels_.clear();
+        }
+      } else {
+        oob_sum_.clear();
+        oob_count_.clear();
+        oob_labels_.clear();
+      }
+    }
+  }
+
   // these replace the trees a deferred addition points to
 
   void MergeFrom(const Falcata::Boosting* other) override {
@@ -458,6 +487,17 @@ class RF : public GBDT {
     FlushDeferredTrainTrees();
     ResetForest(true);
     ResetWTACache();
+    if (oob_enabled_ && oob_num_iters_ > 0) {
+      // Shuffling reorders models_ so per-iteration OOB bitmasks no longer match tree indices.
+      oob_enabled_ = false;
+      oob_num_data_ = 0;
+      oob_num_iters_ = 0;
+      oob_start_iter_ = 0;
+      oob_bits_.clear();
+      oob_sum_.clear();
+      oob_count_.clear();
+      oob_labels_.clear();
+    }
     GBDT::ShuffleModels(start_iter, end_iter);
   }
 

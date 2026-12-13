@@ -502,3 +502,18 @@ def test_rf_oob_init_model_offset_voting_freeze_and_scalar_metric_guard():
     assert b_init.oob_mask().shape == (8, X.shape[0])
     imp_cont = b_init.oob_feature_importance(X, y, n_repeats=1, seed=5)
     assert min(imp_cont[0], imp_cont[1]) > max(imp_cont[2:]) + 0.02
+
+    # Enabling compute_oob via reset_parameter before the first update() must initialize OOB state.
+    no_oob_params = dict(base_params)
+    no_oob_params["compute_oob"] = False
+    b_late = flc.Booster(no_oob_params, flc.Dataset(X, label=y))
+    b_late.reset_parameter({"compute_oob": True})
+    for _ in range(5):
+        b_late.update()
+    assert b_late.oob_mask().shape == (5, X.shape[0])
+    assert np.isfinite(b_late.oob_score())
+
+    # Shuffling models invalidates OOB state so stale masks are never paired with reordered trees.
+    b_late.shuffle_models(0, 5)
+    with pytest.raises(flc.basic.FalcataError, match="OOB"):
+        b_late.oob_predictions()
