@@ -3804,6 +3804,7 @@ int FLC_BoosterPredictForMatAuto(BoosterHandle handle,
   int ret = 0;
   if (use_cuda != 0) {
 #ifndef USE_CUDA
+    (void)deterministic;
     Log::Fatal("FLC_BoosterPredictForMatAuto: CUDA prediction requested, but Falcata was not built with CUDA support");
 #else
     const int64_t row_stride = (is_row_major != 0) ? static_cast<int64_t>(ncol) : 1;
