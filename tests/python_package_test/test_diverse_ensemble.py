@@ -939,6 +939,33 @@ def test_diverse_ensemble_unified_dataset_and_single_booster_with_oblique(batch_
     with pytest.raises(ValueError, match="number of features in data"):
         ens.predict(X_val.iloc[:, 1:])
 
+    # Verify legacy pickled DiverseEnsemble in probability space (raw boosters trained on raw-width X,
+    # oblique boosters trained on augmented X_ob, without _unified_feature_space_).
+    raw_only_bst = flc.train(
+        {"objective": "binary", "device_type": "cpu", "num_leaves": 7, "verbose": -1},
+        flc.Dataset(df.iloc[:1000], label=y[:1000]),
+        num_boost_round=5,
+    )
+    ob_bst = ens.family_boosters_[1][0]
+    saved_flag = ens._unified_feature_space_
+    saved_raw_prob = ens.raw_prob_boosters_
+    saved_ob_prob = ens.oblique_prob_boosters_
+    del ens._unified_feature_space_
+    ens.raw_prob_boosters_ = [(raw_only_bst, 0.4)]
+    ens.oblique_prob_boosters_ = [(ob_bst, 0.6)]
+    p_legacy_prob = ens.predict(X_val)
+    expected_legacy = np.clip(
+        0.4 * raw_only_bst.predict(X_val)
+        + 0.6 * ob_bst.predict(ens.transform_features(X_val))
+        + ens.selection_.intercept,
+        1e-15,
+        1.0 - 1e-15,
+    )
+    np.testing.assert_allclose(p_legacy_prob, expected_legacy, rtol=1e-12, atol=1e-12)
+    ens._unified_feature_space_ = saved_flag
+    ens.raw_prob_boosters_ = saved_raw_prob
+    ens.oblique_prob_boosters_ = saved_ob_prob
+
 
 @cuda_only
 def test_ensemble_all_ones_mask_matches_unmasked_rng_and_mixed_shared_sampling():

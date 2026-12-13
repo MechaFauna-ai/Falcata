@@ -1293,6 +1293,7 @@ class DiverseEnsemble:
         self.oblique_pool_ = None
         self._oblique_num_cols = None
         self._n_raw_features = int(X.shape[1]) if hasattr(X, "shape") and len(X.shape) == 2 else None
+        self._unified_feature_space_ = True
 
         # Fit optional multi-scale ObliquePool once and build ONE unified Dataset shared by BOTH raw
         # (masked to raw columns only) and oblique families via per-member feature masks.
@@ -1563,14 +1564,16 @@ class DiverseEnsemble:
         # Probability or rank space
         cols: List[np.ndarray] = []
         ws: List[float] = []
+        unified_space = getattr(self, "_unified_feature_space_", False)
         X_ob: Any = self._transform_oblique(X) if self.oblique_prob_boosters_ else None
         raw_pred_kwargs = dict(kwargs)
-        if self.oblique_pool_ is not None and X_ob is None:
+        if unified_space and self.oblique_pool_ is not None and X_ob is None:
             self._validate_raw_input_width(X)
             raw_pred_kwargs.setdefault("predict_disable_shape_check", True)
         for bst, w in self.raw_prob_boosters_:
-            X_use = X_ob if X_ob is not None else X
-            kw_use = kwargs if X_ob is not None else raw_pred_kwargs
+            use_ob = unified_space and X_ob is not None
+            X_use = X_ob if use_ob else X
+            kw_use = kwargs if use_ob else raw_pred_kwargs
             cols.append(
                 np.asarray(bst.predict(X_use, raw_score=(res.prediction_space == "rank"), **kw_use), dtype=np.float64)
             )
