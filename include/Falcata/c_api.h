@@ -3748,6 +3748,33 @@ FALCATA_C_EXPORT int FLC_BuildRowMult(int32_t policy,
 #endif
 
 /*!
+ * \brief Compress an axis-aligned Booster losslessly using Painsky & Rosset entropy coding.
+ * \param handle Source Booster handle
+ * \param use_interval_narrowing Non-zero to use path-constrained threshold interval coding
+ * \param use_depth_conditioning Non-zero to condition topology and feature probabilities on depth
+ * \param[out] out_len Byte length of compressed payload
+ * \param[out] out_buf Owned buffer containing compressed bytes (free via FLC_FreeOwnedBuffer)
+ * \param[out] out_stats_i64 Optional length-14 int64 buffer receiving per-stream byte breakdown
+ * \param[out] out_compress_time_s Optional wall-clock compression time in seconds
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_CompressLosslessEncodingOwned(BoosterHandle handle,
+                                                       int use_interval_narrowing,
+                                                       int use_depth_conditioning,
+                                                       int64_t* out_len,
+                                                       char** out_buf,
+                                                       int64_t* out_stats_i64,
+                                                       double* out_compress_time_s);
+
+/*!
+ * \brief Losslessly decompress an entropy-coded payload back into a bit-identical Booster.
+ */
+FALCATA_C_EXPORT int FLC_DecompressLosslessEncoding(const char* data,
+                                                    int64_t len,
+                                                    BoosterHandle* out_booster,
+                                                    double* out_decompress_time_s);
+
+/*!
  * \brief Set string message of the last error, as returned by ``FLC_GetLastError`` on the same thread.
  * \note
  * The message is kept per thread and truncated to 511 characters.

@@ -47,6 +47,7 @@
 #include "boosting/gbdt.h"
 #include "c_api_booster_internal.hpp"
 #include "c_api_internal.hpp"
+#include "compressor/lossless_encoding.hpp"
 #include "io/cv_folds.hpp"
 #ifdef USE_CUDA
 #include "treelearner/cuda/cuda_ensemble_trainer.hpp"
@@ -3145,5 +3146,72 @@ int FLC_FitCaruanaGreedy(
   Falcata::FitCaruanaGreedy(
       X, y, sample_weight, n_rows, n_models, metric_kind, max_steps, init_top_k,
       num_threads, out_weights, out_best_loss);
+  API_END();
+}
+
+int FLC_CompressLosslessEncodingOwned(BoosterHandle handle,
+                                      int use_interval_narrowing,
+                                      int use_depth_conditioning,
+                                      int64_t* out_len,
+                                      char** out_buf,
+                                      int64_t* out_stats_i64,
+                                      double* out_compress_time_s) {
+  API_BEGIN();
+  CHECK_NOTNULL(handle);
+  CHECK_NOTNULL(out_len);
+  CHECK_NOTNULL(out_buf);
+  const Falcata::Booster* ref = reinterpret_cast<const Falcata::Booster*>(handle);
+  const Falcata::GBDT* gbdt = dynamic_cast<const Falcata::GBDT*>(ref->GetBoosting());
+  CHECK_NOTNULL(gbdt);
+  Falcata::Compressor::LosslessEncodingConfig cfg;
+  cfg.use_interval_narrowing = (use_interval_narrowing != 0);
+  cfg.use_depth_conditioning = (use_depth_conditioning != 0);
+
+  Falcata::Compressor::LosslessEncodingStats st;
+  std::string payload = Falcata::Compressor::CompressLosslessEncoding(*gbdt, cfg, &st);
+  std::unique_ptr<char[]> owned(new char[payload.size()]);
+  if (!payload.empty()) {
+    std::memcpy(owned.get(), payload.data(), payload.size());
+  }
+  *out_len = static_cast<int64_t>(payload.size());
+  *out_buf = owned.release();
+  if (out_stats_i64 != nullptr) {
+    out_stats_i64[0] = st.original_num_trees;
+    out_stats_i64[1] = st.original_num_nodes;
+    out_stats_i64[2] = st.original_num_leaves;
+    out_stats_i64[3] = st.original_max_depth;
+    out_stats_i64[4] = st.meta_bytes;
+    out_stats_i64[5] = st.topology_bytes;
+    out_stats_i64[6] = st.feature_bytes;
+    out_stats_i64[7] = st.decision_bytes;
+    out_stats_i64[8] = st.threshold_dict_bytes;
+    out_stats_i64[9] = st.threshold_idx_bytes;
+    out_stats_i64[10] = st.leaf_bytes;
+    out_stats_i64[11] = st.total_compressed_bytes;
+    out_stats_i64[12] = st.unique_thresholds;
+    out_stats_i64[13] = (st.unique_leaves << 1) | (st.used_leaf_dict ? 1 : 0);
+  }
+  if (out_compress_time_s != nullptr) {
+    *out_compress_time_s = st.compress_time_s;
+  }
+  API_END();
+}
+
+int FLC_DecompressLosslessEncoding(const char* data,
+                                   int64_t len,
+                                   BoosterHandle* out_booster,
+                                   double* out_decompress_time_s) {
+  API_BEGIN();
+  CHECK_NOTNULL(data);
+  CHECK_NOTNULL(out_booster);
+  std::string payload(data, static_cast<size_t>(len));
+  double dt = 0.0;
+  std::unique_ptr<Falcata::GBDT> gbdt =
+      Falcata::Compressor::DecompressLosslessEncoding(payload, &dt);
+  auto out = std::unique_ptr<Falcata::Booster>(new Falcata::Booster(std::move(gbdt)));
+  *out_booster = out.release();
+  if (out_decompress_time_s != nullptr) {
+    *out_decompress_time_s = dt;
+  }
   API_END();
 }
