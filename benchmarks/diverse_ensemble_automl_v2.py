@@ -1,0 +1,326 @@
+#!/usr/bin/env python3
+# coding: utf-8
+"""Reproducible v2 AutoML benchmark for Falcata's DiverseEnsemble across 10 OpenML datasets.
+
+Evaluates the full v2 stack (PRs #870-#874):
+- Non-quantized sparse batched GPU histograms (#870)
+- Per-member column masks, multi-scale ObliquePool(128, (2, 3, 5)), and unified single-Dataset (#871)
+- Native 2-D multi-family OOF output & dynamic slot work-stealing (#872)
+- Breiman probability-averaged RF/ERT leaves & unconstrained deep GPU RF/ERT (#873)
+- Uncapped preset rounds (2500/4000 w/ early stopping), Layer-2 GBDT stacker, and optional GPU TabM (#874)
+
+Compares Trees-only Layer-1, Trees-only + Layer-2 blend, Trees + GPU TabM Layer-1, and
+Trees + GPU TabM + Layer-2 blend against the PR #869 v1 baseline on identical 80/20 splits.
+"""
+
+import argparse
+import json
+import time
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+import numpy as np
+import pandas as pd
+from diverse_ensemble_automl import DATASETS, eval_metrics, load_openml_dataset
+from sklearn.model_selection import train_test_split
+
+import falcata as flc
+from falcata.ensemble import _stable_sigmoid
+
+
+def run_dataset_v2(
+    name: str,
+    data_id: int,
+    task: str,
+    cache_dir: Path,
+    v1_entry: Optional[Dict[str, Any]],
+    *,
+    include_neural: bool = True,
+    layer2_holdout_frac: float = 0.0,
+    seed: int = 42,
+) -> Dict[str, Any]:
+    """Run full v2 DiverseEnsemble benchmark + ablation breakdown on one OpenML dataset."""
+    print(f"\n{'=' * 78}\n[v2] Dataset: {name} (OpenML {data_id}, task={task})\n{'=' * 78}", flush=True)
+    X, y = load_openml_dataset(name, data_id, task, cache_dir)
+    n_rows, n_cols = X.shape
+    n_cats = sum(1 for c in X.columns if isinstance(X[c].dtype, pd.CategoricalDtype))
+    print(f"Shape: {n_rows:,} rows x {n_cols} features ({n_cats} categorical)", flush=True)
+
+    stratify_labels = y if task == "binary" else None
+    X_tr, X_te, y_tr, y_te = train_test_split(X, y, test_size=0.2, random_state=seed, stratify=stratify_labels)
+    X_tr = X_tr.reset_index(drop=True)
+    X_te = X_te.reset_index(drop=True)
+
+    default_sel = "nn_logistic" if task == "binary" else "nn_ridge"
+    tabm_epochs = 25 if len(X_tr) >= 150_000 else (40 if len(X_tr) >= 50_000 else 60)
+    ens = flc.DiverseEnsemble(
+        task=task,
+        preset="automl",
+        nfold=5,
+        selector=default_sel,
+        include_oblique=True,
+        oblique_projections=128,
+        oblique_density=(2.0, 3.0, 5.0),
+        batch_mode="all_at_once",
+        device_type="cuda",
+        seed=seed,
+        include_neural=include_neural,
+        neural_params={"k": 16, "d_block": 256, "n_blocks": 3, "max_epochs": tabm_epochs, "patience": 10},
+        stack_layer2=True,
+        layer2_model="gbdt",
+        layer2_passthrough=False,
+        layer2_blend=True,
+        layer2_holdout_frac=layer2_holdout_frac,
+    ).fit(X_tr, y_tr)
+
+    m_tree = len(ens.specs_)
+    m_ext = len(ens.external_specs_)
+    total_trees = ens.total_trees_trained_
+    total_eff_trees = sum(int(st.get("effective_trees", 0)) for st in ens.family_stats_)
+    trees_wall_s = (
+        ens.timings_["total_s"] - ens.timings_.get("train_external_s", 0.0) - ens.timings_.get("layer2_s", 0.0)
+    )
+    tree_train_s = ens.timings_["train_total_s"] - ens.timings_.get("train_external_s", 0.0)
+    agg_tps = total_trees / max(tree_train_s, 1e-9)
+    peak_vram = max((float(st.get("peak_vram_mb", 0.0)) for st in ens.family_stats_), default=0.0)
+
+    print(
+        f"  [Fit] tree_fams={m_tree}, ext_fams={m_ext}, trees_trained={total_trees:,} (eff={total_eff_trees:,}), "
+        f"trees_wall={trees_wall_s:.2f}s (train={tree_train_s:.2f}s, {agg_tps:,.0f} trees/s), "
+        f"tabm={ens.timings_['train_external_s']:.2f}s, l2={ens.timings_['layer2_s']:.2f}s, "
+        f"total={ens.timings_['total_s']:.2f}s, peak_vram={peak_vram:.0f} MB",
+        flush=True,
+    )
+
+    sig_scale = float(ens.base_params.get("sigmoid", 1.0)) if task == "binary" else 1.0
+    Z_te_raw = ens._predict_layer1_matrix(X_te, sig_scale)
+    family_results: List[Dict[str, Any]] = []
+    for idx, st in enumerate(ens.family_stats_):
+        col_raw = Z_te_raw[:, idx]
+        col_pred = _stable_sigmoid(sig_scale * col_raw) if task == "binary" else col_raw
+        row = dict(st)
+        row["test_metrics"] = eval_metrics(y_te, col_pred, task)
+        family_results.append(row)
+
+    assert ens.oof_raw_ is not None
+    assert ens.y_train_ is not None
+    base_mask = getattr(ens, "_l1_fit_mask_", None)
+    oof_fit_src = ens.oof_raw_[base_mask] if base_mask is not None else ens.oof_raw_
+    y_fit_src = ens.y_train_[base_mask] if base_mask is not None else ens.y_train_
+    oof_trees = oof_fit_src[:, :m_tree]
+    Z_te_trees = Z_te_raw[:, :m_tree]
+
+    sel_trees = flc.select_ensemble_weights(oof_trees, y_fit_src, task=task, method=default_sel, fold_ids=ens.fold_ids_)
+    trees_raw_te = Z_te_trees @ sel_trees.weights + sel_trees.intercept
+    trees_only_metrics = eval_metrics(
+        y_te, _stable_sigmoid(sig_scale * trees_raw_te) if task == "binary" else trees_raw_te, task
+    )
+    trees_selected_fams = [
+        {"name": ens.specs_[i].name, "weight": float(sel_trees.weights[i])}
+        for i in np.argsort(-sel_trees.weights)
+        if sel_trees.weights[i] > 0.0
+    ]
+
+    sel_trees_caruana = flc.select_ensemble_weights(
+        oof_trees, y_fit_src, task=task, method="caruana", fold_ids=ens.fold_ids_, caruana_steps=60
+    )
+    tc_raw = Z_te_trees @ sel_trees_caruana.weights + sel_trees_caruana.intercept
+    trees_caruana_metrics = eval_metrics(
+        y_te, _stable_sigmoid(sig_scale * tc_raw) if task == "binary" else tc_raw, task
+    )
+
+    assert ens.selection_ is not None
+    l1_all_pred_te = ens._predict_layer1(X_te)
+    l1_all_metrics = eval_metrics(y_te, l1_all_pred_te, task)
+    all_names = [sp.name for sp in ens.specs_] + list(ens._external_names_)
+    l1_all_selected = [
+        {"name": all_names[i], "weight": float(ens.selection_.weights[i])}
+        for i in np.argsort(-ens.selection_.weights)
+        if ens.selection_.weights[i] > 0.0
+    ]
+
+    assert ens.layer2_booster_ is not None
+    l2_raw_te = np.asarray(ens.layer2_booster_.predict(Z_te_raw, raw_score=True), dtype=np.float64)
+    l2_pure_metrics = eval_metrics(
+        y_te, _stable_sigmoid(sig_scale * l2_raw_te) if task == "binary" else l2_raw_te, task
+    )
+
+    t_p = time.perf_counter()
+    l2_blend_pred_te = ens.predict(X_te)
+    pred_ms = (time.perf_counter() - t_p) * 1000.0
+    l2_blend_metrics = eval_metrics(y_te, l2_blend_pred_te, task)
+
+    # Independent trees-only Layer-2 GBDT blend ablation (excluding neural/external columns).
+    t_l2t = time.perf_counter()
+    l2_tree_params = {
+        "objective": "binary" if task == "binary" else "regression",
+        "device_type": "cuda",
+        "boosting": "gbdt",
+        "max_depth": 3,
+        "num_leaves": 7,
+        "learning_rate": 0.03,
+        "feature_fraction": 0.85,
+        "bagging_fraction": 0.85,
+        "bagging_freq": 1,
+        "min_data_in_leaf": max(15, min(50, len(y_fit_src) // 50)),
+        "lambda_l2": 10.0,
+        "verbose": -1,
+    }
+    ds_l2t = flc.Dataset(
+        oof_trees, label=y_fit_src.astype(np.float32), params=l2_tree_params, free_raw_data=True
+    ).construct()
+    ens_l2t = flc.Ensemble(
+        params=l2_tree_params, members=flc.Bags(k=5, base_seed=seed + 7777), num_boost_round=400
+    ).fit(
+        ds_l2t,
+        fold_ids=ens.fold_ids_,
+        early_stopping_rounds=40,
+        early_stopping_mode="per_fold",
+        return_oof=True,
+        oof_raw_score=True,
+    )
+    l2t_bst = flc.merge_boosters(ens_l2t.boosters_, weights=[0.2] * 5, use_best_iteration=True)
+    l2t_oof = np.asarray(ens_l2t.oof_predictions_, dtype=np.float64)
+    l1t_oof = oof_trees @ sel_trees.weights + sel_trees.intercept
+    l2t_blend_sel = flc.select_ensemble_weights(
+        np.column_stack([l1t_oof, l2t_oof]),
+        y_fit_src,
+        task=task,
+        method=default_sel,
+        fold_ids=ens.fold_ids_,
+    )
+    l2t_raw_te = np.asarray(l2t_bst.predict(Z_te_trees, raw_score=True), dtype=np.float64)
+    l2t_comb_te = (
+        l2t_blend_sel.weights[0] * trees_raw_te + l2t_blend_sel.weights[1] * l2t_raw_te + l2t_blend_sel.intercept
+    )
+    trees_l2_metrics = eval_metrics(
+        y_te, _stable_sigmoid(sig_scale * l2t_comb_te) if task == "binary" else l2t_comb_te, task
+    )
+    l2_trees_s = time.perf_counter() - t_l2t
+
+    def _fmt(m: Dict[str, float]) -> str:
+        if task == "binary":
+            return f"ll={m['logloss']:.5f} auc={m['roc_auc']:.5f}"
+        return f"rmse={m['rmse']:.5f} r2={m['r2']:.5f}"
+
+    v1_str = ""
+    if v1_entry is not None:
+        v1_m = v1_entry["selectors"][default_sel]["test_metrics"]
+        v1_str = f" | v1: {_fmt(v1_m)} wall={v1_entry['timings']['total_s']:.2f}s"
+    print(f"  [Trees-only v2 L1]        {_fmt(trees_only_metrics)} | wall={trees_wall_s:.2f}s{v1_str}", flush=True)
+    print(f"  [Trees-only v2 + L2]      {_fmt(trees_l2_metrics)}", flush=True)
+    if include_neural:
+        print(
+            f"  [Trees + TabM v2 L1]      {_fmt(l1_all_metrics)} | tabm_w={float(ens.selection_.weights[-1]):.3f}",
+            flush=True,
+        )
+        print(f"  [Trees + TabM v2 + L2]    {_fmt(l2_blend_metrics)}", flush=True)
+
+    return {
+        "dataset": name,
+        "openml_id": data_id,
+        "task": task,
+        "n_rows": n_rows,
+        "n_cols": n_cols,
+        "n_cats": n_cats,
+        "n_train": len(X_tr),
+        "n_test": len(X_te),
+        "total_trees_trained": int(total_trees),
+        "total_effective_trees": int(total_eff_trees),
+        "trees_per_sec": float(agg_tps),
+        "peak_vram_mb": float(peak_vram),
+        "timings": {
+            **ens.timings_,
+            "trees_only_wall_s": float(trees_wall_s),
+            "trees_only_train_s": float(tree_train_s),
+            "trees_only_l2_s": float(l2_trees_s),
+            "predict_ms": float(pred_ms),
+        },
+        "trees_only_l1": {
+            "method": default_sel,
+            "oof_metric": float(sel_trees.oof_metric),
+            "test_metrics": trees_only_metrics,
+            "n_selected": int(sel_trees.n_selected),
+            "selected_families": trees_selected_fams,
+        },
+        "trees_only_caruana": {
+            "oof_metric": float(sel_trees_caruana.oof_metric),
+            "test_metrics": trees_caruana_metrics,
+        },
+        "trees_only_l2_blend": {
+            "oof_metric": float(l2t_blend_sel.oof_metric),
+            "test_metrics": trees_l2_metrics,
+            "blend_weights": [float(x) for x in l2t_blend_sel.weights],
+        },
+        "trees_plus_tabm_l1": {
+            "method": default_sel,
+            "oof_metric": float(ens.selection_.oof_metric),
+            "test_metrics": l1_all_metrics,
+            "n_selected": int(ens.selection_.n_selected),
+            "tabm_weight": float(ens.selection_.weights[-1]) if include_neural else 0.0,
+            "selected_families": l1_all_selected,
+        },
+        "trees_plus_tabm_l2_pure": {
+            "oof_metric": float(ens.layer2_oof_metric_ or 0.0),
+            "test_metrics": l2_pure_metrics,
+        },
+        "trees_plus_tabm_l2_blend": {
+            "oof_metric": float(ens.layer2_blend_oof_metric_ or 0.0),
+            "test_metrics": l2_blend_metrics,
+            "blend_weights": [float(x) for x in ens.layer2_blend_selection_.weights]
+            if ens.layer2_blend_selection_ is not None
+            else [],
+        },
+        "families": family_results,
+    }
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        description="Run Falcata DiverseEnsemble v2 AutoML benchmark across 10 OpenML datasets."
+    )
+    parser.add_argument("--cache-dir", type=Path, default=Path("/tmp/falcata-automl-datasets"))
+    parser.add_argument(
+        "--v1-json",
+        type=Path,
+        default=Path(__file__).resolve().parent.parent / "docs/2026-12-13_diverse-tree-ensemble-automl-results.json",
+    )
+    parser.add_argument("--out-json", type=Path, default=Path("diverse_ensemble_v2_results.json"))
+    parser.add_argument("--datasets", nargs="*", default=None, help="Optional subset of dataset names to run.")
+    parser.add_argument("--no-neural", action="store_true", help="Disable GPU TabularTabM candidate.")
+    parser.add_argument("--layer2-holdout-frac", type=float, default=0.15)
+    parser.add_argument("--seed", type=int, default=42)
+    args = parser.parse_args()
+
+    v1_by_name: Dict[str, Any] = {}
+    if args.v1_json.exists():
+        v1_data = json.loads(args.v1_json.read_text())
+        for d in v1_data.get("runs", []):
+            v1_by_name[d["dataset"]] = d
+
+    selected = DATASETS if not args.datasets else [d for d in DATASETS if d[0] in set(args.datasets)]
+    t_all = time.perf_counter()
+    results = [
+        run_dataset_v2(
+            name,
+            data_id,
+            task,
+            args.cache_dir,
+            v1_by_name.get(name),
+            include_neural=not args.no_neural,
+            layer2_holdout_frac=args.layer2_holdout_frac,
+            seed=args.seed,
+        )
+        for name, data_id, task in selected
+    ]
+    payload = {
+        "benchmark": "diverse_ensemble_v2_vs_v1",
+        "total_wall_s": float(time.perf_counter() - t_all),
+        "datasets": results,
+    }
+    args.out_json.write_text(json.dumps(payload, indent=4) + "\n")
+    print(f"\nCompleted {len(results)} datasets in {payload['total_wall_s']:.1f}s -> {args.out_json}", flush=True)
+
+
+if __name__ == "__main__":
+    main()
