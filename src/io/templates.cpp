@@ -4,6 +4,7 @@
  */
 #include <Falcata/utils/templates.hpp>
 
+#include <Falcata/config.h>
 #include <Falcata/utils/json11.h>
 #include <Falcata/utils/log.h>
 
@@ -169,6 +170,26 @@ std::string JoinNames(const std::vector<std::string>& names) {
   return out;
 }
 
+std::string CanonicalizeParamKey(const std::string& key) {
+  const auto& aliases = Config::alias_table();
+  const auto it = aliases.find(key);
+  return (it != aliases.end()) ? it->second : key;
+}
+
+void MergeJsonObjectCanonical(const char* json_str, const char* label, Json::object* target) {
+  if (json_str == nullptr || json_str[0] == '\0') {
+    return;
+  }
+  std::string err;
+  const Json parsed = Json::parse(json_str, &err);
+  if (!err.empty() || !parsed.is_object()) {
+    Log::Fatal("%s must be a valid JSON object: %s", label, err.c_str());
+  }
+  for (const auto& kv : parsed.object_items()) {
+    (*target)[CanonicalizeParamKey(kv.first)] = kv.second;
+  }
+}
+
 }  // namespace
 
 std::string ListTemplatesJson(const char* kind) {
@@ -204,7 +225,8 @@ std::string ListTemplatesJson(const char* kind) {
 std::string GetTemplateParamsJson(const char* name,
                                   const char* task,
                                   int num_class,
-                                  const char* device) {
+                                  const char* device,
+                                  const char* extra_params_json) {
   const std::string nm = (name != nullptr) ? std::string(name) : std::string();
   if (EnsembleTemplates().count(nm) > 0) {
     Log::Fatal("Template '%s' is an ensemble recipe; call get_ensemble_recipe('%s', ...) "
@@ -225,6 +247,7 @@ std::string GetTemplateParamsJson(const char* name,
   if (device != nullptr && device[0] != '\0') {
     params["device_type"] = Json(std::string(device));
   }
+  MergeJsonObjectCanonical(extra_params_json, "extra_params_json", &params);
   return Json(params).dump();
 }
 
@@ -237,7 +260,9 @@ std::string GetEnsembleRecipeJson(const char* name,
                                   double subsample,
                                   int num_boost_round,
                                   const char* feature_sampling,
-                                  const char* pack) {
+                                  const char* pack,
+                                  const char* extra_params_json,
+                                  const char* extra_overrides_json) {
   const std::string nm = (name != nullptr && name[0] != '\0') ? std::string(name) : std::string("diverse_ensemble@v1");
   const auto it = EnsembleTemplates().find(nm);
   if (it == EnsembleTemplates().end()) {
@@ -258,10 +283,6 @@ std::string GetEnsembleRecipeJson(const char* name,
   if (n_members < 1) {
     Log::Fatal("k must be >= 1, got %d", n_members);
   }
-  const int rounds = (num_boost_round == -1) ? spec.default_num_iterations : num_boost_round;
-  if (rounds <= 0) {
-    Log::Fatal("num_boost_round must be > 0, got %d", rounds);
-  }
   const double sub_frac = (subsample < 0.0) ? spec.default_subsample : subsample;
   if (!std::isfinite(sub_frac) || !(sub_frac > 0.0 && sub_frac <= 1.0)) {
     Log::Fatal("subsample must be in (0, 1], got %g", sub_frac);
@@ -280,6 +301,19 @@ std::string GetEnsembleRecipeJson(const char* name,
   Json::object base_params = spec.base_params;
   ApplyTaskParams(t.c_str(), num_class, &base_params);
   base_params["device_type"] = Json((device != nullptr && device[0] != '\0') ? std::string(device) : std::string("cuda"));
+  MergeJsonObjectCanonical(extra_params_json, "extra_params_json", &base_params);
+
+  int rounds = (num_boost_round == -1) ? spec.default_num_iterations : num_boost_round;
+  const auto it_niter = base_params.find("num_iterations");
+  if (it_niter != base_params.end()) {
+    if (num_boost_round == -1 && it_niter->second.is_number()) {
+      rounds = it_niter->second.int_value();
+    }
+    base_params.erase(it_niter);
+  }
+  if (rounds <= 0) {
+    Log::Fatal("num_boost_round must be > 0, got %d", rounds);
+  }
 
   Json::array ov_num_leaves;
   Json::array ov_max_depth;
@@ -310,10 +344,13 @@ std::string GetEnsembleRecipeJson(const char* name,
       {"num_leaves", Json(ov_num_leaves)},
   };
   if (fs == "shared_per_iter") {
-    base_params["feature_fraction"] = Json(ff_sum / static_cast<double>(n_members));
+    if (base_params.find("feature_fraction") == base_params.end()) {
+      base_params["feature_fraction"] = Json(ff_sum / static_cast<double>(n_members));
+    }
   } else {
     member_overrides["feature_fraction"] = Json(ov_feat_frac);
   }
+  MergeJsonObjectCanonical(extra_overrides_json, "extra_overrides_json", &member_overrides);
 
   Json::object result{
       {"name", Json(spec.name)},

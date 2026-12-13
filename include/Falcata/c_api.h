@@ -1306,6 +1306,7 @@ FALCATA_C_EXPORT int FLC_GetTemplateParams(
     const char* task,
     int num_class,
     const char* device,
+    const char* extra_params_json,
     int64_t buffer_len,
     int64_t* out_len,
     char* out_str);
@@ -1322,6 +1323,8 @@ FALCATA_C_EXPORT int FLC_GetTemplateParams(
  * \param num_boost_round Boosting rounds per member (-1 for recipe default)
  * \param feature_sampling ``"per_member"`` (default) or ``"shared_per_iter"``
  * \param pack ``"bucketed"`` (default) or ``"lockstep"``
+ * \param extra_params_json Optional JSON object of extra base parameters (keys canonicalized via alias table)
+ * \param extra_overrides_json Optional JSON object of extra per-member overrides (keys canonicalized via alias table)
  * \param buffer_len Length of caller-allocated ``out_str`` buffer
  * \param[out] out_len Required buffer length including null terminator
  * \param[out] out_str Buffer receiving UTF-8 JSON object when ``buffer_len >= *out_len``
@@ -1338,6 +1341,8 @@ FALCATA_C_EXPORT int FLC_GetEnsembleRecipe(
     int num_boost_round,
     const char* feature_sampling,
     const char* pack,
+    const char* extra_params_json,
+    const char* extra_overrides_json,
     int64_t buffer_len,
     int64_t* out_len,
     char* out_str);

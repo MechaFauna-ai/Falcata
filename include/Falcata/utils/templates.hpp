@@ -29,21 +29,24 @@ std::string ListTemplatesJson(const char* kind);
 std::string GetTemplateParamsJson(const char* name,
                                   const char* task,
                                   int num_class,
-                                  const char* device);
+                                  const char* device,
+                                  const char* extra_params_json = nullptr);
 
 /*!
  * \brief Resolve a versioned heterogeneous ensemble recipe as a JSON object string.
  *
- * \param name             Ensemble recipe identifier (e.g. ``"diverse_ensemble@v1"``).
- * \param task             Single-output task: ``"binary"``, ``"regression"``, or ``"focal"``.
- * \param num_class        Optional class count validation (pass <= 0 when unset).
- * \param k                Number of members (pass -1 for recipe default; values <= 0 other than -1 fail).
- * \param device           ``device_type`` for ensemble base params (nullptr/empty defaults to ``"cuda"``).
- * \param base_seed        Base RNG seed for member bags.
- * \param subsample        Row subsample fraction in (0, 1] (pass < 0.0 for recipe default).
- * \param num_boost_round  Boosting iterations per member (pass -1 for recipe default).
- * \param feature_sampling ``"per_member"`` (default when nullptr/empty) or ``"shared_per_iter"``.
- * \param pack             ``"bucketed"`` (default when nullptr/empty) or ``"lockstep"``.
+ * \param name                 Ensemble recipe identifier (e.g. ``"diverse_ensemble@v1"``).
+ * \param task                 Single-output task: ``"binary"``, ``"regression"``, or ``"focal"``.
+ * \param num_class            Optional class count validation (pass <= 0 when unset).
+ * \param k                    Number of members (pass -1 for recipe default; values <= 0 other than -1 fail).
+ * \param device               ``device_type`` for ensemble base params (nullptr/empty defaults to ``"cuda"``).
+ * \param base_seed            Base RNG seed for member bags.
+ * \param subsample            Row subsample fraction in (0, 1] (pass < 0.0 for recipe default).
+ * \param num_boost_round      Boosting iterations per member (pass -1 for recipe default).
+ * \param feature_sampling     ``"per_member"`` (default when nullptr/empty) or ``"shared_per_iter"``.
+ * \param pack                 ``"bucketed"`` (default when nullptr/empty) or ``"lockstep"``.
+ * \param extra_params_json    Optional JSON object of extra base parameters (keys canonicalized via alias table).
+ * \param extra_overrides_json Optional JSON object of extra per-member override arrays (keys canonicalized).
  * \return Canonical JSON object containing ``name``, ``k``, ``base_seed``, ``subsample``,
  *         ``num_boost_round``, ``feature_sampling``, ``pack``, ``params``, and ``overrides``.
  */
@@ -56,7 +59,9 @@ std::string GetEnsembleRecipeJson(const char* name,
                                   double subsample,
                                   int num_boost_round,
                                   const char* feature_sampling,
-                                  const char* pack);
+                                  const char* pack,
+                                  const char* extra_params_json = nullptr,
+                                  const char* extra_overrides_json = nullptr);
 
 }  // namespace Falcata
 

@@ -2368,12 +2368,14 @@ int FLC_GetTemplateParams(const char* name,
                           const char* task,
                           int num_class,
                           const char* device,
+                          const char* extra_params_json,
                           int64_t buffer_len,
                           int64_t* out_len,
                           char* out_str) {
   API_BEGIN();
   CHECK_NOTNULL(out_len);
-  const std::string json_str = Falcata::GetTemplateParamsJson(name, task, num_class, device);
+  const std::string json_str =
+      Falcata::GetTemplateParamsJson(name, task, num_class, device, extra_params_json);
   const int64_t needed = static_cast<int64_t>(json_str.size()) + 1;
   *out_len = needed;
   if (out_str != nullptr && buffer_len >= needed) {
@@ -2392,13 +2394,16 @@ int FLC_GetEnsembleRecipe(const char* name,
                           int num_boost_round,
                           const char* feature_sampling,
                           const char* pack,
+                          const char* extra_params_json,
+                          const char* extra_overrides_json,
                           int64_t buffer_len,
                           int64_t* out_len,
                           char* out_str) {
   API_BEGIN();
   CHECK_NOTNULL(out_len);
   const std::string json_str = Falcata::GetEnsembleRecipeJson(
-      name, task, num_class, k, device, base_seed, subsample, num_boost_round, feature_sampling, pack);
+      name, task, num_class, k, device, base_seed, subsample, num_boost_round,
+      feature_sampling, pack, extra_params_json, extra_overrides_json);
   const int64_t needed = static_cast<int64_t>(json_str.size()) + 1;
   *out_len = needed;
   if (out_str != nullptr && buffer_len >= needed) {

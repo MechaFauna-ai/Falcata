@@ -75,18 +75,19 @@ def get_template(
     task_c = _c_str(str(task))
     nc = 0 if num_class is None else int(num_class)
     dev_c = _c_str(str(device)) if device is not None else None
+    extra_c = _c_str(json.dumps(overrides)) if overrides else None
     params: Dict[str, Any] = _call_json_api(
         lambda blen, olen, buf: _LIB.FLC_GetTemplateParams(
             name_c,
             task_c,
             ctypes.c_int(nc),
             dev_c,
+            extra_c,
             ctypes.c_int64(blen),
             olen,
             buf,
         )
     )
-    params.update(overrides)
     return params
 
 
@@ -115,6 +116,8 @@ def get_ensemble_recipe(
     rounds_val = -1 if num_boost_round is None else int(num_boost_round)
     fs_c = _c_str(str(feature_sampling))
     pack_c = _c_str(str(pack))
+    extra_params_c = _c_str(json.dumps(params)) if params else None
+    extra_ov_c = _c_str(json.dumps({key: list(vals) for key, vals in overrides.items()})) if overrides else None
 
     spec: Dict[str, Any] = _call_json_api(
         lambda blen, olen, buf: _LIB.FLC_GetEnsembleRecipe(
@@ -128,28 +131,13 @@ def get_ensemble_recipe(
             ctypes.c_int(rounds_val),
             fs_c,
             pack_c,
+            extra_params_c,
+            extra_ov_c,
             ctypes.c_int64(blen),
             olen,
             buf,
         )
     )
-
-    base_params: Dict[str, Any] = dict(spec["params"])
-    if params is not None:
-        base_params.update(params)
-
-    rounds = int(spec["num_boost_round"])
-    if num_boost_round is None and "num_iterations" in base_params:
-        rounds = int(base_params.pop("num_iterations"))
-        if rounds <= 0:
-            raise ValueError(f"num_boost_round must be > 0, got {rounds}")
-    else:
-        base_params.pop("num_iterations", None)
-
-    member_overrides: Dict[str, List[Any]] = {key: list(vals) for key, vals in spec["overrides"].items()}
-    if overrides is not None:
-        for key, vals in overrides.items():
-            member_overrides[key] = list(vals)
 
     sub_frac = float(spec["subsample"])
     rows_spec = Subsample(sub_frac) if sub_frac < 1.0 else None
@@ -162,10 +150,10 @@ def get_ensemble_recipe(
 
     return EnsembleRecipe(
         name=str(spec["name"]),
-        params=base_params,
+        params=dict(spec["params"]),
         members=members,
-        overrides=member_overrides,
-        num_boost_round=rounds,
+        overrides={key: list(vals) for key, vals in spec["overrides"].items()},
+        num_boost_round=int(spec["num_boost_round"]),
         pack=str(spec["pack"]),
         feature_sampling=str(spec["feature_sampling"]),
     )

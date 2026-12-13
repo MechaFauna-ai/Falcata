@@ -63,6 +63,23 @@ def test_get_template_tasks_immutability_and_validation():
     assert p_reg["objective"] == "regression"
     assert p_reg["learning_rate"] == 0.02
 
+    # Aliases supplied by callers must canonicalize in C++ and override template defaults.
+    p_alias = flc.get_template("better_default@v1", task="binary", eta=0.01, colsample_bytree=0.5)
+    assert p_alias["learning_rate"] == 0.01
+    assert "eta" not in p_alias
+    assert p_alias["feature_fraction"] == 0.5
+    assert "colsample_bytree" not in p_alias
+
+    r_alias = flc.get_ensemble_recipe(
+        "diverse_ensemble@v1",
+        k=2,
+        params={"n_estimators": 25},
+        overrides={"colsample_bytree": [0.4, 0.9]},
+    )
+    assert r_alias.num_boost_round == 25
+    assert r_alias.overrides["feature_fraction"] == [0.4, 0.9]
+    assert "colsample_bytree" not in r_alias.overrides
+
     p_mc = flc.get_template("better_default@v1", task="multiclass", num_class=5)
     assert p_mc["objective"] == "multiclass"
     assert p_mc["num_class"] == 5
