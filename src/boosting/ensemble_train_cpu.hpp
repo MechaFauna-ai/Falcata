@@ -196,6 +196,17 @@ inline CpuEnsembleTrainResult TrainEnsembleCPU(
     Log::Fatal("FLC_EnsembleTrainCPU: only single-output objectives (num_class == 1) are supported; got num_class=%d",
                base_config.num_class);
   }
+  if (base_config.reg_sqrt) {
+    Log::Fatal("FLC_EnsembleTrainCPU: reg_sqrt=true is not supported");
+  }
+  if ((valid_metric_kind == 0 || valid_metric_kind == 1) && !base_is_reg) {
+    Log::Fatal("FLC_EnsembleTrainCPU: valid_metric_kind=%d (L2/RMSE) requires a regression L2 objective; got '%s'",
+               valid_metric_kind, base_config.objective.c_str());
+  }
+  if ((valid_metric_kind == 2 || valid_metric_kind == 3) && !base_is_bin) {
+    Log::Fatal("FLC_EnsembleTrainCPU: valid_metric_kind=%d (logloss/focal) requires a binary/focal objective; got '%s'",
+               valid_metric_kind, base_config.objective.c_str());
+  }
   OMP_SET_NUM_THREADS(base_config.num_threads);
 
   struct MemberState {
@@ -246,6 +257,12 @@ inline CpuEnsembleTrainResult TrainEnsembleCPU(
     if (st.config.tree_learner != std::string("serial")) {
       st.config.tree_learner = "serial";
     }
+    if (st.config.reg_sqrt) {
+      Log::Fatal("FLC_EnsembleTrainCPU: member %d sets unsupported reg_sqrt=true", m);
+    }
+    if (st.config.boosting == std::string("dart") && early_stopping_rounds > 0 && early_stopping_mode != 0) {
+      Log::Fatal("FLC_EnsembleTrainCPU: member %d uses boosting=dart which does not support early stopping on CPU", m);
+    }
     if (st.config.num_class != 1 ||
         (!detail::IsRegressionL2ObjectiveName(st.config.objective) &&
          !detail::IsBinaryObjectiveName(st.config.objective))) {
@@ -261,6 +278,9 @@ inline CpuEnsembleTrainResult TrainEnsembleCPU(
         FillRowMultAllCPU(row_mult.data(), num_data);
         break;
       case RowMultPolicy::kSubsample:
+        if (!(sp.row_param > 0.0 && sp.row_param <= 1.0)) {
+          Log::Fatal("FLC_EnsembleTrainCPU: member %d Subsample fraction must be in (0, 1], got %g", m, sp.row_param);
+        }
         FillRowMultSubsampleCPU(row_mult.data(), num_data, static_cast<float>(sp.row_param),
                                 sp.member_seed, stream_id);
         break;
@@ -274,9 +294,23 @@ inline CpuEnsembleTrainResult TrainEnsembleCPU(
         FillRowMultFoldMaskCPU(row_mult.data(), fold_ids, num_data, static_cast<uint8_t>(sp.fold_id));
         break;
       case RowMultPolicy::kBalancedRUS:
+        if (!st.is_binary) {
+          Log::Fatal("FLC_EnsembleTrainCPU: member %d BalancedRUS requires a binary/focal objective", m);
+        }
+        if (!(sp.row_param > 0.0 && std::isfinite(sp.row_param))) {
+          Log::Fatal("FLC_EnsembleTrainCPU: member %d BalancedRUS ratio must be finite and > 0, got %g",
+                     m, sp.row_param);
+        }
         FillRowMultBalancedRUSCPU(row_mult.data(), labels, num_data, sp.row_param, sp.member_seed, stream_id);
         break;
       case RowMultPolicy::kBalancedROS:
+        if (!st.is_binary) {
+          Log::Fatal("FLC_EnsembleTrainCPU: member %d BalancedROS requires a binary/focal objective", m);
+        }
+        if (!(sp.row_param > 0.0 && std::isfinite(sp.row_param))) {
+          Log::Fatal("FLC_EnsembleTrainCPU: member %d BalancedROS ratio must be finite and > 0, got %g",
+                     m, sp.row_param);
+        }
         FillRowMultBalancedROSCPU(row_mult.data(), labels, num_data, sp.row_param, sp.row_stochastic,
                                   sp.member_seed, stream_id);
         break;
@@ -328,8 +362,9 @@ inline CpuEnsembleTrainResult TrainEnsembleCPU(
       st.train_ds->SetFloatField("weight", scaled_weights.data(), static_cast<int32_t>(scaled_weights.size()));
     }
 
-    // Build held-out validation Dataset when fold_ids and member fold_id are specified.
-    if (fold_ids != nullptr && sp.fold_id >= 0) {
+    // Build held-out validation Dataset only for kFoldMask members (matching CUDAEnsembleTrainer so
+    // non-fold policies never validate on rows included in training).
+    if (sp.row_policy == RowMultPolicy::kFoldMask && fold_ids != nullptr && sp.fold_id >= 0) {
       st.valid_rows.reserve(static_cast<size_t>(num_data) / static_cast<size_t>(std::max(1, num_members)));
       for (data_size_t i = 0; i < num_data; ++i) {
         if (static_cast<int>(fold_ids[i]) == sp.fold_id) {
@@ -421,14 +456,14 @@ inline CpuEnsembleTrainResult TrainEnsembleCPU(
         iter_metric_sum += score;
         ++iter_metric_cnt;
 
-        if (score < st.best_score) {
+        if (std::isfinite(score) && score < st.best_score) {
           st.best_score = score;
           st.best_iter = iter;
           if (return_oof && use_es_per_fold) {
             st.best_valid_preds.assign(raw_preds, raw_preds + pred_len);
           }
         }
-        if (use_es_per_fold && (iter - st.best_iter) >= early_stopping_rounds) {
+        if (use_es_per_fold && st.best_iter > 0 && (iter - st.best_iter) >= early_stopping_rounds) {
           st.stopped = true;
         }
       }

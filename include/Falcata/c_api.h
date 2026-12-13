@@ -1382,8 +1382,11 @@ FALCATA_C_EXPORT int FLC_EnsembleClassifyOverrides(int num_keys,
  * \param[out] out_best_iterations Optional length-K array receiving 1-based best iterations (0 if no ES)
  * \param[out] out_global_best_iteration Optional 1-based best iteration when ``early_stopping_mode == 1``
  * \param[out] out_completed_iterations Optional number of completed iterations
- * \param[out] out_valid_metrics Optional row-major ``[completed_iterations * K]`` validation metric grid
- * \param[out] out_oof_preds Optional length-N out-of-fold prediction buffer
+ * \param[out] out_valid_metrics Optional row-major validation metric grid; caller must allocate
+ *                               ``num_iterations * K`` doubles (only the first
+ *                               ``completed_iterations * K`` entries are written)
+ * \param[out] out_oof_preds Optional length-N out-of-fold prediction buffer (rows outside every
+ *                           validation fold are zero-initialized)
  * \param[out] out_member_train_priors Optional length-K effective positive training priors
  * \param[out] out_stats_ints Optional length-7 integer run statistics array
  * \param[out] out_stats_doubles Optional length-3 floating-point run statistics array

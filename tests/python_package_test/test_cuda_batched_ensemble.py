@@ -1569,3 +1569,64 @@ def test_cpu_ensemble_train_and_override_classification():
             members=2,
             feature_sampling="shared_per_iter",
         ).fit(X, y, num_boost_round=3)
+
+    # 5. Focal loss and Regression L2 OOF parity to 1e-11 on CPU
+    ens_focal = flc.Ensemble(
+        params={
+            "objective": "binary",
+            "focal_gamma": 2.0,
+            "device_type": "cpu",
+            "num_leaves": 7,
+            "learning_rate": 0.1,
+            "verbose": -1,
+        },
+        members=flc.Bags(4),
+    ).fit(
+        X,
+        y,
+        num_boost_round=10,
+        fold_ids=fids,
+        early_stopping_rounds=4,
+        early_stopping_mode="per_fold",
+        return_oof=True,
+    )
+    for fold_idx, bst in enumerate(ens_focal.boosters_):
+        mask = fids == fold_idx
+        np.testing.assert_allclose(ens_focal.oof_predictions_[mask], bst.predict(X[mask]), rtol=1e-11, atol=1e-11)
+
+    y_reg = (X[:, 0] - 0.7 * X[:, 1] + 0.1 * rng.normal(size=240)).astype(np.float32)
+    ens_reg = flc.Ensemble(
+        params={"objective": "regression", "device_type": "cpu", "num_leaves": 7, "learning_rate": 0.1, "verbose": -1},
+        members=flc.Bags(4),
+    ).fit(
+        X,
+        y_reg,
+        num_boost_round=10,
+        fold_ids=fids,
+        early_stopping_rounds=4,
+        early_stopping_mode="per_fold",
+        return_oof=True,
+    )
+    for fold_idx, bst in enumerate(ens_reg.boosters_):
+        mask = fids == fold_idx
+        np.testing.assert_allclose(ens_reg.oof_predictions_[mask], bst.predict(X[mask]), rtol=1e-11, atol=1e-11)
+
+    # 6. reg_sqrt=True and DART+early_stopping are rejected cleanly on CPU
+    with pytest.raises(flc.basic.FalcataError, match="reg_sqrt"):
+        flc.Ensemble(
+            params={"objective": "regression", "reg_sqrt": True, "device_type": "cpu", "verbose": -1},
+            members=2,
+        ).fit(X, y_reg, num_boost_round=4)
+
+    with pytest.raises(flc.basic.FalcataError, match="dart"):
+        flc.Ensemble(
+            params={"objective": "binary", "boosting": "dart", "device_type": "cpu", "verbose": -1},
+            members=flc.Bags(4),
+        ).fit(
+            X,
+            y,
+            num_boost_round=6,
+            fold_ids=fids,
+            early_stopping_rounds=2,
+            early_stopping_mode="per_fold",
+        )

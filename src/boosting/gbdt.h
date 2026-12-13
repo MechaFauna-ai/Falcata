@@ -348,6 +348,7 @@ class GBDT : public GBDTBase {
   * \return pointer to raw validation scores (host memory for CPU boosting)
   */
   const double* GetValidRawScore(int valid_idx, int64_t* out_len) const {
+    CHECK(!boosting_on_gpu_);
     CHECK(valid_idx >= 0 && valid_idx < static_cast<int>(valid_score_updater_.size()));
     const data_size_t num_data = valid_score_updater_[valid_idx]->num_data();
     *out_len = static_cast<int64_t>(num_data) * NumOutputPerIteration();
