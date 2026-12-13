@@ -142,8 +142,10 @@ class CudaPredictorLoadedTracker {
     std::lock_guard<std::mutex> lock(mu_);
     loaded_.insert(raw_device_id);
     if (active_device_id >= 0) {
-      loaded_.insert(active_device_id);
-      if (raw_device_id < 0 || raw_device_id == active_device_id) {
+      if (raw_device_id < 0) {
+        loaded_.insert(active_device_id);
+        loaded_.insert(-1);
+      } else if (raw_device_id == active_device_id) {
         loaded_.insert(-1);
       }
     }

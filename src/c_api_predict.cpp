@@ -3823,9 +3823,12 @@ int FLC_BoosterPredictForMatAuto(BoosterHandle handle,
             predict_type, start_iteration, num_iteration, parameter, deterministic,
             &written, leaf_i32.data(), nullptr);
         if (ret == 0) {
+          if (written != expected_len) {
+            Log::Fatal("FLC_BoosterPredictForMatAuto: CUDA leaf predictor wrote %" PRId64 " values, expected %" PRId64,
+                       written, expected_len);
+          }
           *out_len = written;
-          const int64_t n_copy = std::min(written, expected_len);
-          for (int64_t i = 0; i < n_copy; ++i) {
+          for (int64_t i = 0; i < written; ++i) {
             out_result[i] = static_cast<double>(leaf_i32[static_cast<size_t>(i)]);
           }
         }

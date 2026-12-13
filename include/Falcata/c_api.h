@@ -2115,7 +2115,7 @@ FALCATA_C_EXPORT int FLC_BoosterCUDAPredictCostInputs(BoosterHandle handle,
  * \param start_iteration Start iteration
  * \param num_iteration Number of iterations (<= 0 means all)
  * \param parameter Optional prediction parameters (reads ``gpu_device_id`` and ``num_threads``)
- * \param num_threads Explicit CPU thread count (<= 0 uses ``parameter`` or ``OMP_NUM_THREADS()``)
+ * \param num_threads Explicit CPU thread count (<= 0 uses ``parameter`` or OpenMP's ``omp_get_max_threads()`` capped by ``FLC_SetMaxThreads``)
  * \param gpu_loaded_override -1 to use process tracker, 0 to assume cold GPU kernels, 1 to assume warm
  * \param cost_overrides Optional array of 10 doubles overriding cost constants (NULL uses canonical defaults):
  *                       ``[cpu_s_per_split, cpu_s_per_value, gpu_load_s, gpu_pack_s_per_tree, gpu_call_s,
