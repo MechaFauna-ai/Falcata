@@ -153,7 +153,7 @@ def test_cuda_cat_random_search_concurrent_rf_and_multiclass_advance_rng():
     preds_mc = b_mc.predict(X)
     assert preds_mc.shape == (n, 3)
     assert float(np.mean(np.argmax(preds_mc, axis=1) == y_mc.astype(np.int64))) > 0.65
-    np.testing.assert_allclose(preds_mc, b_mc_seq.predict(X), rtol=1e-12, atol=1e-12)
+    np.testing.assert_array_equal(preds_mc, b_mc_seq.predict(X))
 
     # Concurrent RF: batched forest trainer vs sequential (forest_batched:off) must match bit-for-bit.
     y_bin = (y_mc > 0).astype(np.float32)
@@ -183,7 +183,7 @@ def test_cuda_cat_random_search_concurrent_rf_and_multiclass_advance_rng():
         flc.Dataset(X, label=y_bin, categorical_feature=[0, 1]),
         num_boost_round=8,
     )
-    np.testing.assert_allclose(b_rf_batched.predict(X), b_rf_seq.predict(X), rtol=1e-12, atol=1e-12)
+    np.testing.assert_array_equal(b_rf_batched.predict(X), b_rf_seq.predict(X))
 
 
 def test_cuda_cat_random_search_mixed_per_leaf_forwards_rng_keys():
