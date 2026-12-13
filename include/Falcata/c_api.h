@@ -1277,6 +1277,87 @@ FALCATA_C_EXPORT int FLC_EnsembleMergeBoosters(
     BoosterHandle* out_booster);
 
 /*!
+ * \brief Query the number of candidate alphas in the default C++ Ridge regularization grid.
+ * \param[out] out_num_alphas Number of default alpha candidates
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_RidgeBlendDefaultNumAlphas(int* out_num_alphas);
+
+/*!
+ * \brief Fit lightweight Ridge ensemble weights and prune weak members in C++ / CUDA.
+ * \param member_preds Row-major FP64 prediction matrix (num_rows x num_members)
+ * \param y Target vector of length num_rows
+ * \param sample_weight Optional non-negative sample weights of length num_rows (NULL for uniform)
+ * \param num_rows Number of validation/OOF rows (>= 1)
+ * \param num_members Number of ensemble members K (>= 1)
+ * \param alphas Candidate L2 regularization grid (NULL for default C++ logspace grid)
+ * \param num_alphas Length of alphas (must be > 0 when alphas != NULL; ignored when alphas == NULL)
+ * \param non_negative Non-zero to constrain weights >= 0 via exact Gram coordinate descent
+ * \param min_weight Pruning threshold in [0, 1) on relative L1 share |w_j| / sum(|w|)
+ * \param fit_intercept Non-zero to fit an unpenalized intercept
+ * \param normalize_weights Non-zero to normalize active weights to sum to 1.0 (requires positive weight sum)
+ * \param cv_folds Number of internal CV folds in [2, 65535]
+ * \param max_iter Maximum coordinate descent sweeps when non_negative != 0
+ * \param tol Coordinate descent convergence tolerance
+ * \param device_type 0 = auto (CUDA if available, else CPU), 1 = CPU, 2 = CUDA
+ * \param[out] out_weights Output array of length num_members (0.0 for pruned members)
+ * \param[out] out_intercept Optional output intercept
+ * \param[out] out_kept_indices Optional output array of length num_members receiving kept indices
+ * \param[out] out_num_kept Optional output count of kept members
+ * \param[out] out_best_alpha Optional output selected alpha
+ * \param out_cv_scores_len Capacity of ``out_alphas`` / ``out_cv_scores`` buffers
+ * \param[out] out_alphas Optional output array receiving the exact candidate alpha grid evaluated
+ * \param[out] out_cv_scores Optional output array receiving CV MSEs aligned with ``out_alphas``
+ * \param[out] out_elapsed_ms Optional output wall-clock time in milliseconds
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_RidgeBlendFit(
+    const double* member_preds,
+    const double* y,
+    const double* sample_weight,
+    int64_t num_rows,
+    int num_members,
+    const double* alphas,
+    int num_alphas,
+    int non_negative,
+    double min_weight,
+    int fit_intercept,
+    int normalize_weights,
+    int cv_folds,
+    int max_iter,
+    double tol,
+    int device_type,
+    double* out_weights,
+    double* out_intercept,
+    int* out_kept_indices,
+    int* out_num_kept,
+    double* out_best_alpha,
+    int out_cv_scores_len,
+    double* out_alphas,
+    double* out_cv_scores,
+    double* out_elapsed_ms);
+
+/*!
+ * \brief Compute weighted linear ensemble blend ``out_preds[r] = dot(member_preds[r], weights) + intercept``.
+ * \param member_preds Row-major FP64 prediction matrix (num_rows x num_members)
+ * \param num_rows Number of rows
+ * \param num_members Number of ensemble members K
+ * \param weights Member weights of length num_members
+ * \param intercept Additive intercept
+ * \param device_type 0 = auto, 1 = CPU, 2 = CUDA
+ * \param[out] out_preds Output array of length num_rows
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_RidgeBlendPredict(
+    const double* member_preds,
+    int64_t num_rows,
+    int num_members,
+    const double* weights,
+    double intercept,
+    int device_type,
+    double* out_preds);
+
+/*!
  * \brief List available versioned hyperparameter templates and ensemble recipes as a JSON array string.
  * \param kind Filter: ``"all"`` (or NULL), ``"single"``, or ``"ensemble"``
  * \param buffer_len Length of caller-allocated ``out_str`` buffer

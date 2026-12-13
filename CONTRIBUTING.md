@@ -5,6 +5,14 @@ its tests and its reasoning, not by who or what wrote it — AI-assisted patches
 held to exactly the same bar as any other, and disclosing that assistance is
 appreciated but never required.
 
+## Architecture: C++ / CUDA Core and C ABI
+
+Falcata's core is **C++ and CUDA** (`include/Falcata/`, `src/`), exposed through the **C ABI** (`include/Falcata/c_api.h`). All language bindings — including the Python package (`python-package/falcata/`) — are thin wrappers over the C ABI.
+
+- Implement all core algorithms, numerical routines, evaluation/OOB metrics, ensemble stacking, and canonical registries in C++ and/or CUDA.
+- Expose new capabilities through `FLC_*` C API functions so every wrapper shares one implementation.
+- Keep Python strictly as a thin wrapper (ctypes marshaling and Pythonic APIs, no core math or business logic).
+
 ## How to contribute
 
 - **Bug reports / feature requests:** open an issue with a minimal reproducer.

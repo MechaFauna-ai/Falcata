@@ -33,6 +33,7 @@
 #include <utility>
 #include <vector>
 
+#include <Falcata/utils/ridge_blender.hpp>
 #include <Falcata/utils/row_mult.hpp>
 #include <Falcata/utils/templates.hpp>
 #include <Falcata/utils/tomek_links.hpp>
@@ -2417,6 +2418,60 @@ int FLC_FindTomekLinks(const float* X,
   API_BEGIN();
   Falcata::FindTomekLinks(X, y, num_rows, num_features, standardize, remove_mode, device_type,
                           out_keep_mult, out_num_links, out_elapsed_ms);
+  API_END();
+}
+
+int FLC_RidgeBlendDefaultNumAlphas(int* out_num_alphas) {
+  API_BEGIN();
+  CHECK_NOTNULL(out_num_alphas);
+  *out_num_alphas = Falcata::RidgeBlendDefaultNumAlphas();
+  API_END();
+}
+
+int FLC_RidgeBlendFit(const double* member_preds,
+                      const double* y,
+                      const double* sample_weight,
+                      int64_t num_rows,
+                      int num_members,
+                      const double* alphas,
+                      int num_alphas,
+                      int non_negative,
+                      double min_weight,
+                      int fit_intercept,
+                      int normalize_weights,
+                      int cv_folds,
+                      int max_iter,
+                      double tol,
+                      int device_type,
+                      double* out_weights,
+                      double* out_intercept,
+                      int* out_kept_indices,
+                      int* out_num_kept,
+                      double* out_best_alpha,
+                      int out_cv_scores_len,
+                      double* out_alphas,
+                      double* out_cv_scores,
+                      double* out_elapsed_ms) {
+  API_BEGIN();
+  Falcata::RidgeBlendFit(member_preds, y, sample_weight, num_rows, num_members,
+                         alphas, num_alphas, non_negative, min_weight, fit_intercept,
+                         normalize_weights, cv_folds, max_iter, tol, device_type,
+                         out_weights, out_intercept, out_kept_indices, out_num_kept,
+                         out_best_alpha, out_cv_scores_len, out_alphas, out_cv_scores,
+                         out_elapsed_ms);
+  API_END();
+}
+
+int FLC_RidgeBlendPredict(const double* member_preds,
+                          int64_t num_rows,
+                          int num_members,
+                          const double* weights,
+                          double intercept,
+                          int device_type,
+                          double* out_preds) {
+  API_BEGIN();
+  Falcata::RidgeBlendPredict(member_preds, num_rows, num_members, weights, intercept,
+                             device_type, out_preds);
   API_END();
 }
 

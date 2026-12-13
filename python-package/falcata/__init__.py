@@ -30,6 +30,7 @@ from .imbalance import (
 )
 from .importers import from_catboost, from_xgboost
 from .oblique import ObliquePool
+from .stacking import RidgeBlender
 from .templates import EnsembleRecipe, get_ensemble_recipe, get_template, list_templates
 
 try:
@@ -123,6 +124,7 @@ __all__ = [
     "LogUniform",
     "GroupKFold",
     "Ensemble",
+    "RidgeBlender",
     "EnsembleRecipe",
     "list_templates",
     "get_template",

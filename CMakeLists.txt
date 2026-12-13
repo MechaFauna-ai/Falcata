@@ -770,6 +770,7 @@ set(
       src/io/metadata.cpp
       src/io/multi_val_dense_bin.cpp
       src/io/parser.cpp
+      src/io/ridge_blender.cpp
       src/io/sparse_bin.cpp
       src/io/templates.cpp
       src/io/tomek_links.cpp
@@ -867,6 +868,7 @@ set(
       src/treelearner/cuda/cuda_selective_r3.cu
       src/treelearner/cuda/cuda_leaf_splits.cu
       src/treelearner/cuda/cuda_linear_gram_ozaki2.cu
+      src/treelearner/cuda/cuda_ridge_blender.cu
       src/treelearner/cuda/cuda_single_gpu_tree_learner.cu
       src/treelearner/cuda/cuda_tomek_links.cu
       src/io/cuda/cuda_column_data.cu
