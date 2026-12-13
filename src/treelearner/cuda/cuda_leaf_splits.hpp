@@ -391,6 +391,8 @@ class CUDALeafSplits: public NCCLInfo {
     const score_t* hess_scale,
     const bool precomputed_chunk_sums);
 
+  void EnsureNCCLResources();
+
   // Host memory
   data_size_t num_data_;
   int num_blocks_init_from_gradients_;
@@ -400,11 +402,15 @@ class CUDALeafSplits: public NCCLInfo {
   CUDAVector<double> cuda_sum_of_gradients_buffer_;
   CUDAVector<double> cuda_sum_of_hessians_buffer_;
   CUDAVector<int64_t> cuda_sum_of_gradients_hessians_buffer_;
+  CUDAVector<double> cuda_nccl_sum_buf_;
 
   // CUDA memory, held by other object
   const score_t* cuda_gradients_;
   const score_t* cuda_hessians_;
   cudaStream_t stream_ = nullptr;
+  cudaStream_t nccl_stream_ = nullptr;
+  cudaEvent_t nccl_ready_event_ = nullptr;
+  cudaEvent_t nccl_done_event_ = nullptr;
 };
 
 }  // namespace Falcata

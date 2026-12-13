@@ -32,7 +32,7 @@ class CUDAGradientDiscretizer: public GradientDiscretizer, public NCCLInfo {
     GradientDiscretizer(num_grad_quant_bins, num_trees, random_seed, is_constant_hessian, stochastic_roudning) {
   }
 
-  ~CUDAGradientDiscretizer() {}
+  ~CUDAGradientDiscretizer();
 
   void DiscretizeGradients(
     const data_size_t num_data,
@@ -257,6 +257,12 @@ class CUDAGradientDiscretizer: public GradientDiscretizer, public NCCLInfo {
     double* out_block_sum_grad,
     double* out_block_sum_hess,
     int64_t* out_block_sum_grad_hess);
+
+  void EnsureNCCLResources();
+  CUDAVector<score_t> nccl_minmax_buf_;
+  cudaStream_t nccl_stream_ = nullptr;
+  cudaEvent_t nccl_ready_event_ = nullptr;
+  cudaEvent_t nccl_done_event_ = nullptr;
 
   int num_reduce_blocks_;
   int num_planes_ = 1;

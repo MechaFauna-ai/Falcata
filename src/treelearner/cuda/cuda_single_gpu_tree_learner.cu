@@ -1035,6 +1035,28 @@ __global__ void NCCLScatterBinsKernel(const double* __restrict__ in,
   hist[2 * bin + 1] = in[2 * i + 1];
 }
 
+__global__ void NCCLGatherBinsFP32Kernel(const float* __restrict__ hist,
+                                         const int* __restrict__ idx,
+                                         float* __restrict__ out,
+                                         const int num_bins) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= num_bins) return;
+  const int bin = idx[i];
+  out[2 * i] = hist[2 * bin];
+  out[2 * i + 1] = hist[2 * bin + 1];
+}
+
+__global__ void NCCLScatterBinsFP32Kernel(const float* __restrict__ in,
+                                          const int* __restrict__ idx,
+                                          float* __restrict__ hist,
+                                          const int num_bins) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= num_bins) return;
+  const int bin = idx[i];
+  hist[2 * bin] = in[2 * i];
+  hist[2 * bin + 1] = in[2 * i + 1];
+}
+
 void CUDASingleGPUTreeLearner::LaunchNCCLGatherBins(const hist_t* hist, double* out,
                                                     int num_bins, cudaStream_t stream) {
   const int block = 256;
@@ -1051,6 +1073,22 @@ void CUDASingleGPUTreeLearner::LaunchNCCLScatterBins(const double* in, hist_t* h
       in, cuda_nccl_reduce_bin_idx_.RawData(), hist, num_bins);
 }
 
+void CUDASingleGPUTreeLearner::LaunchNCCLGatherBinsFP32(const float* hist, float* out,
+                                                        int num_bins, cudaStream_t stream) {
+  const int block = 256;
+  const int grid = (num_bins + block - 1) / block;
+  NCCLGatherBinsFP32Kernel<<<grid, block, 0, stream>>>(
+      hist, cuda_nccl_reduce_bin_idx_.RawData(), out, num_bins);
+}
+
+void CUDASingleGPUTreeLearner::LaunchNCCLScatterBinsFP32(const float* in, float* hist,
+                                                         int num_bins, cudaStream_t stream) {
+  const int block = 256;
+  const int grid = (num_bins + block - 1) / block;
+  NCCLScatterBinsFP32Kernel<<<grid, block, 0, stream>>>(
+      in, cuda_nccl_reduce_bin_idx_.RawData(), hist, num_bins);
+}
+
 }  // namespace Falcata
 
 namespace Falcata {
@@ -1062,24 +1100,25 @@ namespace Falcata {
 // colsample-aware compaction) removed only ~20 ms of ~68 ms. Reducing a whole
 // LEVEL in one collective attacks the term that actually binds.
 //
-// Every pair's smaller-leaf histogram is gathered into one contiguous buffer
-// (optionally through the per-tree used-bin index), reduced once, scattered
-// back. Grid is (bins, pairs). Histogram locations come from the pair
-// descriptors' smaller_struct->hist_in_leaf -- written by the batched apply,
-// and the same pointer the construct kernel writes through -- because the
-// level flow does not maintain the host leaf_to_hist_index_map_. A pair
-// invalid for construct (construct_valid == 0) has a stale hist pointer, so
-// it is skipped on both sides; its buffer region still participates in the
-// collective (ranks must stay symmetric), so the gather zero-fills it.
+// Valid pairs (construct_valid == 1, which is identical across all ranks since
+// it is gated on global leaf counts and global hessian sums) are compacted via
+// valid_pairs (nullptr when every pair is valid) into a contiguous staging
+// buffer (optionally through the per-tree used-bin index), reduced once, and
+// scattered back. Grid is (bins, valid_pairs). Histogram locations come from
+// the pair descriptors' smaller_struct->hist_in_leaf -- written by the batched
+// apply, and the same pointer the construct kernel writes through -- because
+// the level flow does not maintain the host leaf_to_hist_index_map_.
 
 __global__ void NCCLGatherLevelKernel(const CUDAHybridPairDescriptor* __restrict__ descs,
+                                      const int* __restrict__ valid_pairs,
                                       const int* __restrict__ idx,
                                       double* __restrict__ out,
                                       const int num_bins) {
   const int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= num_bins) return;
-  const int pair = blockIdx.y;
-  double* dst = out + static_cast<size_t>(pair) * num_bins * 2;
+  const int slot = blockIdx.y;
+  const int pair = (valid_pairs == nullptr) ? slot : valid_pairs[slot];
+  double* dst = out + static_cast<size_t>(slot) * num_bins * 2;
   if (!descs[pair].construct_valid) {
     dst[2 * i] = 0.0;
     dst[2 * i + 1] = 0.0;
@@ -1092,58 +1131,132 @@ __global__ void NCCLGatherLevelKernel(const CUDAHybridPairDescriptor* __restrict
 }
 
 __global__ void NCCLScatterLevelKernel(const double* __restrict__ in,
+                                       const int* __restrict__ valid_pairs,
                                        const int* __restrict__ idx,
                                        const CUDAHybridPairDescriptor* __restrict__ descs,
                                        const int num_bins) {
   const int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= num_bins) return;
-  const int pair = blockIdx.y;
+  const int slot = blockIdx.y;
+  const int pair = (valid_pairs == nullptr) ? slot : valid_pairs[slot];
   if (!descs[pair].construct_valid) return;
   hist_t* hist = descs[pair].smaller_struct->hist_in_leaf;
   const int bin = (idx == nullptr) ? i : idx[i];
-  const double* src = in + static_cast<size_t>(pair) * num_bins * 2;
+  const double* src = in + static_cast<size_t>(slot) * num_bins * 2;
+  hist[2 * bin] = src[2 * i];
+  hist[2 * bin + 1] = src[2 * i + 1];
+}
+
+__global__ void NCCLGatherLevelFP32Kernel(const CUDAHybridPairDescriptor* __restrict__ descs,
+                                          const int* __restrict__ valid_pairs,
+                                          const int* __restrict__ idx,
+                                          float* __restrict__ out,
+                                          const int num_bins) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= num_bins) return;
+  const int slot = blockIdx.y;
+  const int pair = (valid_pairs == nullptr) ? slot : valid_pairs[slot];
+  float* dst = out + static_cast<size_t>(slot) * num_bins * 2;
+  if (!descs[pair].construct_valid) {
+    dst[2 * i] = 0.0f;
+    dst[2 * i + 1] = 0.0f;
+    return;
+  }
+  const float* hist = reinterpret_cast<const float*>(descs[pair].smaller_struct->hist_in_leaf);
+  const int bin = (idx == nullptr) ? i : idx[i];
+  dst[2 * i] = hist[2 * bin];
+  dst[2 * i + 1] = hist[2 * bin + 1];
+}
+
+__global__ void NCCLScatterLevelFP32Kernel(const float* __restrict__ in,
+                                           const int* __restrict__ valid_pairs,
+                                           const int* __restrict__ idx,
+                                           const CUDAHybridPairDescriptor* __restrict__ descs,
+                                           const int num_bins) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= num_bins) return;
+  const int slot = blockIdx.y;
+  const int pair = (valid_pairs == nullptr) ? slot : valid_pairs[slot];
+  if (!descs[pair].construct_valid) return;
+  float* hist = reinterpret_cast<float*>(descs[pair].smaller_struct->hist_in_leaf);
+  const int bin = (idx == nullptr) ? i : idx[i];
+  const float* src = in + static_cast<size_t>(slot) * num_bins * 2;
   hist[2 * bin] = src[2 * i];
   hist[2 * bin + 1] = src[2 * i + 1];
 }
 
 void CUDASingleGPUTreeLearner::LaunchNCCLGatherLevel(const CUDAHybridPairDescriptor* descs,
+                                                     const int* valid_pairs,
                                                      const int* idx,
-                                                     double* out, int num_bins, int num_pairs,
+                                                     double* out, int num_bins, int num_valid_pairs,
                                                      cudaStream_t stream) {
+  if (num_bins <= 0 || num_valid_pairs <= 0) return;
   const int block = 256;
-  dim3 grid((num_bins + block - 1) / block, num_pairs);
-  NCCLGatherLevelKernel<<<grid, block, 0, stream>>>(descs, idx, out, num_bins);
+  dim3 grid((num_bins + block - 1) / block, num_valid_pairs);
+  NCCLGatherLevelKernel<<<grid, block, 0, stream>>>(descs, valid_pairs, idx, out, num_bins);
 }
 
-void CUDASingleGPUTreeLearner::LaunchNCCLScatterLevel(const double* in, const int* idx,
+void CUDASingleGPUTreeLearner::LaunchNCCLScatterLevel(const double* in, const int* valid_pairs,
+                                                      const int* idx,
                                                       const CUDAHybridPairDescriptor* descs,
                                                       int num_bins,
-                                                      int num_pairs, cudaStream_t stream) {
+                                                      int num_valid_pairs, cudaStream_t stream) {
+  if (num_bins <= 0 || num_valid_pairs <= 0) return;
   const int block = 256;
-  dim3 grid((num_bins + block - 1) / block, num_pairs);
-  NCCLScatterLevelKernel<<<grid, block, 0, stream>>>(in, idx, descs, num_bins);
+  dim3 grid((num_bins + block - 1) / block, num_valid_pairs);
+  NCCLScatterLevelKernel<<<grid, block, 0, stream>>>(in, valid_pairs, idx, descs, num_bins);
+}
+
+void CUDASingleGPUTreeLearner::LaunchNCCLGatherLevelFP32(const CUDAHybridPairDescriptor* descs,
+                                                         const int* valid_pairs,
+                                                         const int* idx,
+                                                         float* out, int num_bins, int num_valid_pairs,
+                                                         cudaStream_t stream) {
+  if (num_bins <= 0 || num_valid_pairs <= 0) return;
+  const int block = 256;
+  dim3 grid((num_bins + block - 1) / block, num_valid_pairs);
+  NCCLGatherLevelFP32Kernel<<<grid, block, 0, stream>>>(descs, valid_pairs, idx, out, num_bins);
+}
+
+void CUDASingleGPUTreeLearner::LaunchNCCLScatterLevelFP32(const float* in, const int* valid_pairs,
+                                                          const int* idx,
+                                                          const CUDAHybridPairDescriptor* descs,
+                                                          int num_bins,
+                                                          int num_valid_pairs, cudaStream_t stream) {
+  if (num_bins <= 0 || num_valid_pairs <= 0) return;
+  const int block = 256;
+  dim3 grid((num_bins + block - 1) / block, num_valid_pairs);
+  NCCLScatterLevelFP32Kernel<<<grid, block, 0, stream>>>(in, valid_pairs, idx, descs, num_bins);
 }
 
 // ---- quantized level reduce ------------------------------------------------
-// Integer histograms: 16-bit mode packs (grad16,hess16) into one int32 per
-// bin, 32-bit mode packs (grad32,hess32) into one int64 per bin; the per-pair
-// width is desc->smaller_num_bits (the GLOBAL table under NCCL, so every rank
-// picks the same lane format AND the summed histogram is guaranteed to fit
-// the width). The gather widens 16-bit fields to the int64 (grad32,hess32)
-// lane so a single ncclInt64 sum serves every pair regardless of width --
-// field carries are impossible because the final sums fit the ORIGINAL
-// width (16/32 bits) with the widened lane giving 16 spare bits per field.
-// Payload: one int64 per bin, HALF the fp64-pair layout of the non-quantized
-// reduce, and the sums are exact integers (bit-stable across topologies).
+// Integer histograms: 16-bit mode packs (int16 grad << 16 | uint16 hess) into
+// one int32 per bin, 32-bit mode packs (int32 grad << 32 | uint32 hess) into
+// one int64 per bin; the per-pair width is desc->smaller_num_bits (from the
+// GLOBAL count table under NCCL, so every rank picks the same lane format AND
+// the summed global histogram fits the width).
+//
+// When ALL valid pairs in the level have smaller_num_bits <= 16 (chosen under
+// global N * bins < 65536 sizing):
+//   - Two's-complement int32 addition across ranks is associative and
+//     commutative mod 2^32, so ncclInt32 ncclSum over packed
+//     (grad16 << 16) | hess16 matches single-GPU packed 32-bit atomicAdd
+//     accumulation bit-for-bit (4 bytes/bin, 2x less bandwidth than ncclInt64).
+//
+// When any valid pair has smaller_num_bits == 32:
+//   - Gather widens 16-bit pairs into int64 (grad32, hess32) lanes so one ncclInt64
+//     collective serves the entire level (8 bytes/bin, exact sums).
 
 __global__ void NCCLGatherLevelQuantKernel(const CUDAHybridPairDescriptor* __restrict__ descs,
+                                           const int* __restrict__ valid_pairs,
                                            const int* __restrict__ idx,
                                            int64_t* __restrict__ out,
                                            const int num_bins) {
   const int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= num_bins) return;
-  const int pair = blockIdx.y;
-  int64_t* dst = out + static_cast<size_t>(pair) * num_bins;
+  const int slot = blockIdx.y;
+  const int pair = (valid_pairs == nullptr) ? slot : valid_pairs[slot];
+  int64_t* dst = out + static_cast<size_t>(slot) * num_bins;
   if (!descs[pair].construct_valid) {
     dst[i] = 0;
     return;
@@ -1160,16 +1273,18 @@ __global__ void NCCLGatherLevelQuantKernel(const CUDAHybridPairDescriptor* __res
 }
 
 __global__ void NCCLScatterLevelQuantKernel(const int64_t* __restrict__ in,
+                                            const int* __restrict__ valid_pairs,
                                             const int* __restrict__ idx,
                                             const CUDAHybridPairDescriptor* __restrict__ descs,
                                             const int num_bins) {
   const int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= num_bins) return;
-  const int pair = blockIdx.y;
+  const int slot = blockIdx.y;
+  const int pair = (valid_pairs == nullptr) ? slot : valid_pairs[slot];
   if (!descs[pair].construct_valid) return;
   const int bin = (idx == nullptr) ? i : idx[i];
   hist_t* hist = descs[pair].smaller_struct->hist_in_leaf;
-  const int64_t lane = in[static_cast<size_t>(pair) * num_bins + i];
+  const int64_t lane = in[static_cast<size_t>(slot) * num_bins + i];
   if (descs[pair].smaller_num_bits <= 16) {
     const int32_t grad = static_cast<int32_t>(lane >> 32);
     const int32_t hess = static_cast<int32_t>(lane & 0x00000000ffffffff);
@@ -1181,22 +1296,84 @@ __global__ void NCCLScatterLevelQuantKernel(const int64_t* __restrict__ in,
   }
 }
 
-void CUDASingleGPUTreeLearner::LaunchNCCLGatherLevelQuant(const CUDAHybridPairDescriptor* descs,
-                                                          const int* idx, int64_t* out,
-                                                          int num_bins, int num_pairs,
-                                                          cudaStream_t stream) {
-  const int block = 256;
-  dim3 grid((num_bins + block - 1) / block, num_pairs);
-  NCCLGatherLevelQuantKernel<<<grid, block, 0, stream>>>(descs, idx, out, num_bins);
+__global__ void NCCLGatherLevelQuant16Kernel(const CUDAHybridPairDescriptor* __restrict__ descs,
+                                             const int* __restrict__ valid_pairs,
+                                             const int* __restrict__ idx,
+                                             int32_t* __restrict__ out,
+                                             const int num_bins) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= num_bins) return;
+  const int slot = blockIdx.y;
+  const int pair = (valid_pairs == nullptr) ? slot : valid_pairs[slot];
+  int32_t* dst = out + static_cast<size_t>(slot) * num_bins;
+  if (!descs[pair].construct_valid) {
+    dst[i] = 0;
+    return;
+  }
+  const int bin = (idx == nullptr) ? i : idx[i];
+  const int32_t* hist = reinterpret_cast<const int32_t*>(descs[pair].smaller_struct->hist_in_leaf);
+  dst[i] = hist[bin];
 }
 
-void CUDASingleGPUTreeLearner::LaunchNCCLScatterLevelQuant(const int64_t* in, const int* idx,
-                                                           const CUDAHybridPairDescriptor* descs,
-                                                           int num_bins, int num_pairs,
-                                                           cudaStream_t stream) {
+__global__ void NCCLScatterLevelQuant16Kernel(const int32_t* __restrict__ in,
+                                              const int* __restrict__ valid_pairs,
+                                              const int* __restrict__ idx,
+                                              const CUDAHybridPairDescriptor* __restrict__ descs,
+                                              const int num_bins) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= num_bins) return;
+  const int slot = blockIdx.y;
+  const int pair = (valid_pairs == nullptr) ? slot : valid_pairs[slot];
+  if (!descs[pair].construct_valid) return;
+  const int bin = (idx == nullptr) ? i : idx[i];
+  int32_t* hist = reinterpret_cast<int32_t*>(descs[pair].smaller_struct->hist_in_leaf);
+  hist[bin] = in[static_cast<size_t>(slot) * num_bins + i];
+}
+
+void CUDASingleGPUTreeLearner::LaunchNCCLGatherLevelQuant(const CUDAHybridPairDescriptor* descs,
+                                                          const int* valid_pairs,
+                                                          const int* idx, int64_t* out,
+                                                          int num_bins, int num_valid_pairs,
+                                                          cudaStream_t stream) {
+  if (num_bins <= 0 || num_valid_pairs <= 0) return;
   const int block = 256;
-  dim3 grid((num_bins + block - 1) / block, num_pairs);
-  NCCLScatterLevelQuantKernel<<<grid, block, 0, stream>>>(in, idx, descs, num_bins);
+  dim3 grid((num_bins + block - 1) / block, num_valid_pairs);
+  NCCLGatherLevelQuantKernel<<<grid, block, 0, stream>>>(descs, valid_pairs, idx, out, num_bins);
+}
+
+void CUDASingleGPUTreeLearner::LaunchNCCLScatterLevelQuant(const int64_t* in,
+                                                           const int* valid_pairs,
+                                                           const int* idx,
+                                                           const CUDAHybridPairDescriptor* descs,
+                                                           int num_bins, int num_valid_pairs,
+                                                           cudaStream_t stream) {
+  if (num_bins <= 0 || num_valid_pairs <= 0) return;
+  const int block = 256;
+  dim3 grid((num_bins + block - 1) / block, num_valid_pairs);
+  NCCLScatterLevelQuantKernel<<<grid, block, 0, stream>>>(in, valid_pairs, idx, descs, num_bins);
+}
+
+void CUDASingleGPUTreeLearner::LaunchNCCLGatherLevelQuant16(const CUDAHybridPairDescriptor* descs,
+                                                            const int* valid_pairs,
+                                                            const int* idx, int32_t* out,
+                                                            int num_bins, int num_valid_pairs,
+                                                            cudaStream_t stream) {
+  if (num_bins <= 0 || num_valid_pairs <= 0) return;
+  const int block = 256;
+  dim3 grid((num_bins + block - 1) / block, num_valid_pairs);
+  NCCLGatherLevelQuant16Kernel<<<grid, block, 0, stream>>>(descs, valid_pairs, idx, out, num_bins);
+}
+
+void CUDASingleGPUTreeLearner::LaunchNCCLScatterLevelQuant16(const int32_t* in,
+                                                             const int* valid_pairs,
+                                                             const int* idx,
+                                                             const CUDAHybridPairDescriptor* descs,
+                                                             int num_bins, int num_valid_pairs,
+                                                             cudaStream_t stream) {
+  if (num_bins <= 0 || num_valid_pairs <= 0) return;
+  const int block = 256;
+  dim3 grid((num_bins + block - 1) / block, num_valid_pairs);
+  NCCLScatterLevelQuant16Kernel<<<grid, block, 0, stream>>>(in, valid_pairs, idx, descs, num_bins);
 }
 
 }  // namespace Falcata

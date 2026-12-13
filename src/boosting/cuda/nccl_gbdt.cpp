@@ -86,14 +86,17 @@ void NCCLGBDT<GBDT_T>::Init(
              dense_rowdata_fits ? "fits" : "does not fit");
 
   nccl_topology_->InitPerDevice<NCCLGBDTComponent>(&nccl_gbdt_components_);
-  nccl_topology_->RunPerDevice<NCCLGBDTComponent, void>(nccl_gbdt_components_, [this, gbdt_config, train_data,
+  // Dispatch Init on the dedicated 1-thread-per-GPU worker pool (not OpenMP
+  // RunPerDevice) so rank-local NCCL collectives such as SyncHistFP32 cannot
+  // deadlock if OpenMP supplies fewer threads than num_gpu.
+  nccl_topology_->DispatchPerDevice<NCCLGBDTComponent>(&nccl_gbdt_components_, [this, gbdt_config, train_data,
                                                                                 dense_rowdata_fits]
     (NCCLGBDTComponent* nccl_gbdt_component) { nccl_gbdt_component->Init(
       gbdt_config, train_data, this->num_tree_per_iteration_, this->boosting_on_gpu_, this->is_constant_hessian_,
       dense_rowdata_fits, nccl_topology_->num_gpu(), this->fp_merge_state_.get());
   });
-  // the flow requirements the rank learners' Train enforces, checked here on the caller's thread: Train runs on one
-  // std::thread per rank (DispatchPerDevice), where a Log::Fatal cannot reach the caller and terminates the process
+  // the flow requirements the rank learners' Train enforces, checked up front on the caller's thread before entering
+  // per-rank collectives (otherwise a failing rank aborts the NCCL communicators and propagates its exception back)
   for (const auto& nccl_gbdt_component : nccl_gbdt_components_) {
     nccl_gbdt_component->tree_learner()->CheckMultiGPUFlowUsable(0);
   }

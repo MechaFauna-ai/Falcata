@@ -17,7 +17,32 @@ namespace Falcata {
 CUDALeafSplits::CUDALeafSplits(const data_size_t num_data):
 num_data_(num_data) {}
 
-CUDALeafSplits::~CUDALeafSplits() {}
+CUDALeafSplits::~CUDALeafSplits() {
+  if (nccl_ready_event_ != nullptr) {
+    (void)cudaEventDestroy(nccl_ready_event_);
+  }
+  if (nccl_done_event_ != nullptr) {
+    (void)cudaEventDestroy(nccl_done_event_);
+  }
+  if (nccl_stream_ != nullptr) {
+    (void)cudaStreamDestroy(nccl_stream_);
+  }
+}
+
+void CUDALeafSplits::EnsureNCCLResources() {
+  if (nccl_stream_ == nullptr) {
+    nccl_stream_ = CUDAStreamCreateNonBlocking();
+  }
+  if (nccl_ready_event_ == nullptr) {
+    CUDASUCCESS_OR_FATAL(cudaEventCreateWithFlags(&nccl_ready_event_, cudaEventDisableTiming));
+  }
+  if (nccl_done_event_ == nullptr) {
+    CUDASUCCESS_OR_FATAL(cudaEventCreateWithFlags(&nccl_done_event_, cudaEventDisableTiming));
+  }
+  if (cuda_nccl_sum_buf_.Size() < 2) {
+    cuda_nccl_sum_buf_.Resize(2);
+  }
+}
 
 void CUDALeafSplits::Init(const bool use_quantized_grad) {
   num_blocks_init_from_gradients_ = (num_data_ + NUM_THREADS_PER_BLOCK_LEAF_SPLITS - 1) / NUM_THREADS_PER_BLOCK_LEAF_SPLITS;
