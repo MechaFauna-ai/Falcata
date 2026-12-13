@@ -409,3 +409,62 @@ def test_rf_oob_rollback_one_iter_reverses_oob_state(device, wta):
     # Also verify oob_feature_importance works cleanly after rollback (tree count matches mask rows).
     imp = b10.oob_feature_importance(X, y, n_repeats=1, seed=9)
     assert imp.shape == (6,)
+
+
+def test_rf_oob_preserved_after_early_stopping_and_linear_tree():
+    X, y = _make_regression_data(n=800, seed=105)
+    X_tr, y_tr = X[:600], y[:600]
+    X_va, y_va = X[600:], y[600:]
+    dtr = flc.Dataset(X_tr, label=y_tr)
+    dva = flc.Dataset(X_va, label=y_va, reference=dtr)
+
+    # Early stopping truncates model to best_iteration < num_boost_round when keep_training_booster=False.
+    bst_es = flc.train(
+        {
+            "boosting": "rf",
+            "device": "cpu",
+            "objective": "regression",
+            "num_leaves": 15,
+            "min_data_in_leaf": 10,
+            "bagging_freq": 1,
+            "bagging_fraction": 0.65,
+            "compute_oob": True,
+            "bagging_seed": 7,
+            "verbosity": -1,
+        },
+        dtr,
+        num_boost_round=25,
+        valid_sets=[dva],
+        callbacks=[flc.early_stopping(stopping_rounds=2, verbose=False)],
+        keep_training_booster=False,
+    )
+    preds_es, counts_es = bst_es.oob_predictions()
+    mask_es = bst_es.oob_mask()
+    expected_iters = bst_es.best_iteration if bst_es.best_iteration > 0 else bst_es.num_trees()
+    assert mask_es.shape == (expected_iters, X_tr.shape[0])
+    np.testing.assert_array_equal(counts_es, mask_es.sum(axis=0))
+    assert np.isfinite(bst_es.oob_score())
+    imp_es = bst_es.oob_feature_importance(X_tr, n_repeats=1, seed=3)
+    assert imp_es.shape == (6,)
+    assert min(imp_es[0], imp_es[1]) > max(imp_es[2:]) + 0.05
+
+    # Linear-tree RF OOB permutation importance evaluates exact linear leaf models in C++.
+    bst_lin = flc.train(
+        {
+            "boosting": "rf",
+            "device": "cpu",
+            "objective": "regression",
+            "linear_tree": True,
+            "num_leaves": 8,
+            "min_data_in_leaf": 20,
+            "bagging_freq": 1,
+            "bagging_fraction": 0.65,
+            "compute_oob": True,
+            "bagging_seed": 13,
+            "verbosity": -1,
+        },
+        flc.Dataset(X_tr, label=y_tr),
+        num_boost_round=12,
+    )
+    imp_lin = bst_lin.oob_feature_importance(X_tr, y_tr, n_repeats=2, seed=5)
+    assert min(imp_lin[0], imp_lin[1]) > max(imp_lin[2:]) + 0.2
