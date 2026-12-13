@@ -11,7 +11,7 @@
 - **Stack 3/6 (PR #872, merged):** Native 2-D `(num_oof_groups, num_data)` OOF output (`oof_predict_s == 0.0`) and dynamic slot-level work-stealing in `CUDAEnsembleTrainer`.
 - **Stack 4/6 (PR #873, merged):** Breiman log-odds binary RF leaves (`rf_breiman_leaves=true`) and unconstrained deep GPU RF/ERT (`num_leaves=1024..2048, max_depth=-1`).
 - **Stack 5/6 (PR #874, open for review):** Uncapped preset rounds (`automl`: 2,500 rounds / 100 ES + `gbdt_slow_lr015` 4,000 rounds / 120 ES), Layer-2 GBDT/linear stacker with L1+L2 blend, pluggable `ExternalModelSpec` protocol, and optional lazy-imported GPU `TabularTabM` (`k=16` BatchEnsemble MLP).
-- **Stack 6/6 (this PR, open for review):** Reproducible v2 benchmark script (`benchmarks/diverse_ensemble_automl_v2.py`), full 10-dataset JSON results ([`2026-12-13_diverse-tree-ensemble-v2-results.json`](2026-12-13_diverse-tree-ensemble-v2-results.json)), and before-vs-after analysis.
+- **Stack 6/6 (this PR, open for review):** Reproducible v2 benchmark script (`benchmarks/diverse_ensemble_automl_v2.py`), full 10-dataset JSON results ([`2026-12-13_diverse-tree-ensemble-v2-results.json`](2026-12-13_diverse-tree-ensemble-v2-results.json) — recorded from the RTX 5090 run + matched-500r probe and packaged with run metadata), before-vs-after analysis, and official AMLB 2023Q2 SOTA comparison.
 
 ---
 
@@ -25,7 +25,7 @@ Across **all 10 real OpenML AutoML benchmarks** (6 binary classification + 4 reg
   - **`MiniBooNE`:** Logloss **`0.13218 → 0.12498` (-5.44%)**, ROC-AUC **`0.98650 → 0.98776` (+0.00126)**
   - **`house_16H`:** RMSE **`29,096 → 27,966` (-3.88%)**, R² **`0.69863 → 0.72158` (+0.02295)**
   - **`superconduct`:** RMSE **`8.8536 → 8.5855` (-3.03%)**, R² **`0.93190 → 0.93596` (+0.00406)**
-  - **`california`:** RMSE **`0.12937 → 0.12607` (-2.55%)**, R² **`0.86719 → 0.87390` (+0.00671)**
+  - **`california`:** RMSE **`0.12938 → 0.12607` (-2.56%)**, R² **`0.86719 → 0.87390` (+0.00671)**
   - **`bank-marketing`:** Logloss **`0.19610 → 0.19284` (-1.66%)**, ROC-AUC **`0.93477 → 0.93654` (+0.00176)**
   - **`higgs`:** Logloss **`0.52395 → 0.52023` (-0.71%)**, ROC-AUC **`0.81316 → 0.81606` (+0.00290)**
   - **`airlines` (539K rows):** Logloss **`0.60074 → 0.59712` (-0.60%)**, ROC-AUC **`0.72865 → 0.73294` (+0.00429)**
@@ -34,7 +34,7 @@ Across **all 10 real OpenML AutoML benchmarks** (6 binary classification + 4 reg
 - **Matched 500-round categorical GPU speedups:**
   - **`bank-marketing` (9 categoricals):** **`180.35s → 58.20s` (3.10× faster wall time; 218 → 807 trees/s = 3.70× throughput)**
   - **`adult` (8 categoricals):** **`133.09s → 59.04s` (2.25× faster wall time; 319 → 855 trees/s = 2.68× throughput)**
-  - **`airlines` (539K rows, 4 categoricals):** `50.23s → 97.09s` (0.52× — see §2.1 & §4 for hypotheses and next-pass fixes).
+  - **`airlines` (539K rows, 4 categoricals):** `50.23s → 97.09s` (0.52× — see §2.1 & §5 for hypotheses and next-pass fixes).
   - **`oof_predict_s`:** **`0.000s`** on all datasets (native GPU 2-D OOF completely eliminated post-training CPU OOF prediction).
 - **Component contributions:**
   - **Multi-scale `ObliquePool(128, (2, 3, 5))`** won non-zero selector weight on **10/10 datasets** (simple mean **26.6%** weight in trees-only ensembles, up to **65.5%** on `house_16H` and **47.6%** on `california`).
@@ -75,7 +75,7 @@ All numbers are strictly evaluated on the **identical 20% held-out test set** (`
 
 | Dataset | Rows × Cols (Cats) | Metric | v1 (`#869`) | v2 Trees L1 | v2 Trees + L2 | v2 Trees + TabM L1 | v2 Full (T+TabM+L2) | Full Delta vs v1 |
 |---|---:|---|---:|---:|---:|---:|---:|---:|
-| **`california`** | 20,640 × 8 (0) | RMSE | 0.12937 | 0.12692 | 0.12599 | 0.12692 | **0.12607** | **-2.55%** |
+| **`california`** | 20,640 × 8 (0) | RMSE | 0.12938 | 0.12692 | 0.12599 | 0.12692 | **0.12607** | **-2.56%** |
 | | | R² | 0.86719 | 0.87220 | 0.87407 | 0.87220 | **0.87390** | **+0.00671** |
 | **`diamonds`** | 53,940 × 9 (3) | RMSE | 520.41 | 523.35 | 522.11 | 518.58 | **518.05** | **-0.45%** |
 | | | R² | 0.98296 | 0.98277 | 0.98285 | 0.98308 | **0.98312** | **+0.00015** |
@@ -118,9 +118,9 @@ Because full v2 uncaps `num_boost_round` from 500 to 2,500–4,000 (training **2
 | `diamonds` | 52,392 | 116,239 | 117.41 | 993 | 46.27 | 1.04 | 164.72 | 15,109 |
 | `house_16H` | 47,186 | 97,210 | 115.02 | 847 | 19.33 | 1.14 | 135.49 | 16,023 |
 | `superconduct` | 48,500 | 186,543 | 215.20 | 868 | 37.90 | 0.58 | 253.68 | 18,965 |
-| **Total (Agg. Rate)** | **481,879** | **1,314,640** | **1,654.2s** | **795** *(agg.)* | **299.4s** | **14.8s** | **1,968.4s** | **19,201 max** |
+| **Total (Agg. Rate)** | **481,879** | **1,314,640** | **1,654.2s** | **800** *(agg.)* | **299.4s** | **14.8s** | **1,968.4s** | **19,201 max** |
 
-*(Note: `795 trees/s` is aggregate throughput `1,314,640 / 1,654.2s`; the unweighted mean across the 10 datasets is `809 trees/s`. The total script wall time of `2,007.5s` / 33.5 min also includes test-set evaluation and independent trees-only Layer-2 ablation runs.)*
+*(Note: Per-row `Trees/s` divides `v2 Trees Trained` by `trees_only_train_s`; on that same definition, aggregate throughput is `1,314,640 / 1,643.1s = 800 trees/s` (`795 trees/s` against `1,654.2s` trees wall time, and `809 trees/s` unweighted mean across the 10 datasets). The total script wall time of `2,007.5s` / 33.5 min also includes test-set evaluation and independent trees-only Layer-2 ablation runs.)*
 
 Notice how inexpensive the neural and Layer-2 additions are relative to tree training:
 - **5-fold GPU `TabularTabM` (`k=16` BatchEnsemble MLP):** **13.8s–46.3s** on 20K–130K rows (`75.8s` on 539K `airlines`) — **15.2% of total fit time**.
@@ -133,26 +133,65 @@ Notice how inexpensive the neural and Layer-2 additions are relative to tree tra
 | Dataset | Oblique Weight (Trees-only) | Oblique Weight (Trees+TabM) | `tabm_neural` Weight | RF/ERT Weight | `rf_wide` Logloss (v1 → v2) | `ert_deep` Logloss (v1 → v2) | Top 3 Families (Trees+TabM L1) |
 |---|---:|---:|---:|---:|---:|---:|---|
 | `adult` | 0.087 | 0.072 | 0.035 | 0.000 | 0.33530 → **0.30301** | 0.34509 → **0.30860** | `gbdt_shallow` (0.287), `gbdt_deep` (0.184), `gbdt_stumps_d3` (0.174) |
-| `electricity` | 0.130 | 0.099 | 0.054 | 0.000 | 0.43386 → **0.34030** | 0.47134 → **0.41361** | `gbdt_cat_rand` (0.506), `gbdt_deep` (0.236), `gbdt_path_smooth` (0.166) |
+| `electricity` | 0.130 | 0.099 | 0.054 | 0.000 | 0.43386 → **0.34030** | 0.47134 → **0.41361** | `gbdt_cat_rand` (0.506), `gbdt_deep` (0.236), `gbdt_path_smooth_pruned` (0.166) |
 | `bank-marketing` | 0.085 | 0.066 | **0.301** | 0.000 | 0.23863 → 0.25767 | 0.24306 → **0.23150** | **`tabm_neural` (0.301)**, `gbdt_slow_lr015` (0.282), `gbdt_deep` (0.192) |
-| `higgs` | 0.312 | 0.217 | **0.214** | 0.000 | 0.59923 → **0.57379** | 0.59244 → **0.57040** | **`tabm_neural` (0.214)**, `et_gbdt_deep` (0.166), `gbdt_wide_255` (0.152) |
+| `higgs` | 0.312 | 0.217 | **0.214** | 0.000 | 0.59923 → **0.57379** | 0.59244 → **0.57040** | **`tabm_neural` (0.214)**, `et_gbdt_deep` (0.166), `gbdt_wide_leaves255` (0.152) |
 | `MiniBooNE` | 0.236 | 0.109 | **0.373** | 0.000 | 0.24227 → **0.17636** | 0.24579 → **0.18076** | **`tabm_neural` (0.373)**, `et_gbdt_med` (0.196), `et_gbdt_bagged` (0.130) |
-| `airlines` | 0.320 | 0.349 | **0.209** | 0.000 | 0.62811 → **0.61348** | 0.64151 → **0.63443** | `gbdt_wide_255` (0.362), **`tabm_neural` (0.209)**, `oblique_gbdt_deep` (0.198) |
-| `california` | **0.476** | **0.476** | 0.000 | 0.000 | — | — | **`oblique_gbdt` (0.287)**, `gbdt_wide_255` (0.259), `gbdt_deep` (0.199) |
+| `airlines` | 0.320 | 0.349 | **0.209** | 0.000 | 0.62811 → **0.61348** | 0.64151 → **0.63443** | `gbdt_wide_leaves255` (0.362), **`tabm_neural` (0.209)**, `oblique_gbdt_deep` (0.198) |
+| `california` | **0.476** | **0.476** | 0.000 | 0.000 | — | — | **`oblique_gbdt` (0.287)**, `gbdt_wide_leaves255` (0.259), `gbdt_deep` (0.199) |
 | `diamonds` | 0.222 | 0.202 | **0.325** | 0.000 | — | — | **`tabm_neural` (0.325)**, `gbdt_balanced` (0.184), `oblique_gbdt` (0.107) |
 | `house_16H` | **0.655** | **0.389** | **0.368** | 0.000 | — | — | **`tabm_neural` (0.368)**, `oblique_gbdt_deep` (0.204), `oblique_et_gbdt` (0.161) |
-| `superconduct` | 0.134 | 0.123 | 0.102 | **0.034** | — | — | `et_gbdt_deep` (0.263), `et_gbdt_bagged` (0.225), `gbdt_wide_255` (0.182) |
+| `superconduct` | 0.134 | 0.123 | 0.102 | **0.034** | — | — | `et_gbdt_deep` (0.263), `et_gbdt_bagged` (0.225), `gbdt_wide_leaves255` (0.182) |
 
 ### Key Takeaways from Family Diagnostics
 
-1. **Multi-scale `ObliquePool(128, (2, 3, 5))` is a consistent winner (10/10 datasets):** Unlike v1's single-scale 64-projection pool, multi-scale sparse linear projections captured 8.5%–65.5% of total ensemble weight in trees-only mode (simple mean **26.6%**) and even on categorical-heavy `airlines` won **34.9%** weight.
+1. **Multi-scale `ObliquePool(128, (2, 3, 5))` is a consistent winner (10/10 datasets):** Unlike v1's single-scale 64-projection pool, multi-scale sparse linear projections captured 8.5%–65.5% of total ensemble weight in trees-only mode (simple mean **26.6%**, including **32.0%** on categorical-heavy `airlines`, rising to **34.9%** alongside TabM).
 2. **Heterogeneous tree + neural diversity (`TabularTabM`) unlocks gains trees alone did not reach:** Comparing pure `Trees L1` directly against `Trees + TabM L1` (isolating `TabM` without Layer-2), adding a single 16-head GPU `TabularTabM` (14–46s) delivered substantial further error reductions on **`MiniBooNE` (-4.12% logloss)**, **`house_16H` (-2.80% RMSE)**, **`bank-marketing` (-1.15% logloss)**, **`diamonds` (-0.91% RMSE)**, and **`higgs` (-0.22% logloss)** — while native C++ non-negative selection automatically pruned it to `0.000` on `california`.
 3. **Breiman log-odds leaves + deeper unconstrained RF/ERT improved most standalone forests, but uncapped GBDT + TabM still dominate ensemble weight:** Combining Breiman log-odds leaves with unconstrained `num_leaves=1024..2048` cut standalone `rf_wide` / `ert_deep` logloss by **9.6%–27.2%** on `adult`, `electricity`, and `MiniBooNE`, and by **1.1%–4.2%** on `higgs` and `airlines`. On `bank-marketing`, `ert_deep` improved (`0.24306 → 0.23150`) while `rf_wide` regressed (`0.23863 → 0.25767`, +8.0%), indicating that `num_leaves=2048, min_data_in_leaf=3` overfits that dataset's sparse categoricals. Note that v2 changed both leaf estimation and tree depth/leaf limits together; isolated leaf-formula ablation is reported in PR `#873`. Against 2,500–4,000-round GBDTs + TabM, RF/ERT won weight only on `superconduct` (`0.034`).
-4. **End-to-end AutoML profile:** All 10 datasets completed in **1.7–5.7 minutes** on 1 GPU, while pure-tree ensembles (`Trees L1`) still compile into a single pruned native C++ `Booster` with zero Python/PyTorch inference dependency. (Direct head-to-head runs against AutoGluon/FLAML/TabArena on identical hardware/splits are left as a dedicated external-comparison benchmark.)
+4. **End-to-end AutoML profile:** All 10 datasets completed in **1.7–5.7 minutes** on 1 GPU, while pure-tree ensembles (`Trees L1`) still compile into a single pruned native C++ `Booster` with zero Python/PyTorch inference dependency.
 
 ---
 
-## 4. Next-Pass Engineering Opportunities Identified
+## 4. Comparison vs. Published AutoML SOTA (Official AMLB 2023Q2 & Modern TabArena Context)
+
+Six of our ten OpenML datasets appear verbatim as official tasks in the **AutoML Benchmark (AMLB 2023Q2; Gijsbers et al., JMLR 2024; `PGijsbers/amlb-results`, `data/amlb_2023Q2.csv`, deduplicated 10-fold means)**. (`electricity`, `california`, and `superconduct` are not in `amlb_2023Q2.csv`, and AMLB's `Higgs` task `360114` uses 1M rows rather than OpenML `23512`'s 98K subset, so it is excluded below.)
+
+> **Protocol Caveats (Directional Comparison, Not Controlled Hardware Head-to-Head):**
+> - **Split:** AMLB evaluates **10-fold CV** (90% train / 10% test per fold), whereas Falcata v2 uses a single **80/20** split (11% fewer training rows, 2× larger test fold per predict call).
+> - **Hardware:** Official AMLB runs on **8 vCPU AWS `m5.2xlarge`** (`1h8c_gp3` and `4h8c_gp3` wall-time budgets); Falcata v2 runs on **1× RTX 5090 GPU**.
+> - **AutoGluon presets:** `AutoGluon_benchmark` is AutoGluon's `best_quality` multi-layer bagged stacker (LightGBM + CatBoost + XGBoost + neural nets + RF/XT); `AutoGluon_hq` is `high_quality`.
+
+### 4.1 Predictive Performance vs. Official Published AMLB 2023Q2
+
+| Dataset (OpenML Task) | Metric | **Falcata v2 Full** *(1.7–5.7 min, 1 GPU)* | AutoGluon `best` *(1h, 8 CPU)* | AutoGluon `best` *(4h, 8 CPU)* | AutoGluon `high` *(1h, 8 CPU)* | LightAutoML *(1h, 8 CPU)* | FLAML *(1h, 8 CPU)* | H2OAutoML *(1h, 8 CPU)* |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| **`house_16H`** (`359952`) | RMSE ↓ / R² ↑ | **27,966 / 0.72158** | 28,053 / 0.71702 | 28,012 / 0.71786 | 28,363 / 0.71078 | 29,410 / 0.68919 | 29,402 / 0.68920 | 29,479 / 0.68750 |
+| **`airlines`** (`189354`, 539K) | AUC ↑ / LL ↓ | **0.73294 / 0.59712** | 0.73250 / 0.59789 | **0.73346** / 0.59715 | 0.73233 / 0.59799 | 0.72679 / 0.60210 | 0.73116 / 0.59906 | 0.73116 / 0.59909 |
+| **`MiniBooNE`** (`359990`, 130K) | AUC ↑ / LL ↓ | 0.98776 / 0.12498 | 0.98860 / 0.12097 | **0.98863 / 0.12085** | 0.98841 / 0.12210 | 0.98759 / 0.13443 | 0.98742 / 0.17261 | 0.98703 / 0.12973 |
+| **`diamonds`** (`233211`, 54K) | RMSE ↓ / R² ↑ | 518.05 / 0.98312 | **504.05 / 0.98402** | 504.54 / 0.98399 | 528.87 / 0.98234 | 522.14 / 0.98285 | 518.85 / 0.98307 | 515.99 / 0.98326 |
+| **`adult`** (`359983`, 49K) | AUC ↑ / LL ↓ | 0.92984 / 0.27430 | 0.93165 / 0.27049 | 0.93165 / 0.27051 | 0.93152 / 0.27068 | **0.93194 / 0.26980** | 0.93168 / 0.27022 | 0.93111 / 0.27182 |
+| **`bank-marketing`** (`359982`, 45K) | AUC ↑ / LL ↓ | 0.93654 / 0.19284 | **0.94085** / 0.18865 | 0.94084 / **0.18864** | 0.94059 / 0.18881 | 0.94033 / 0.18998 | 0.93740 / 0.19451 | 0.93848 / 0.19990 |
+
+### 4.2 Training & Test Inference Speed vs. AutoGluon `best_quality` (AMLB 2023Q2)
+
+| Dataset | Falcata v2 Train | AG `best` 1h Train (Ratio) | AG `best` 4h Train (Ratio) | Falcata v2 Predict *(20% test)* | AG `best` 1h Predict *(10% test)* | AG `best` 4h Predict *(10% test)* |
+|---|---:|---:|---:|---:|---:|---:|
+| **`house_16H`** | **2.26 min** (135s) | 58.5 min (**25.9×**) | 136.4 min (**60.4×**) | **0.17 s** (4,557 rows) | 23.13 s (**139×** wall / **279×** rows/s) | 55.75 s (**336×** wall) |
+| **`airlines`** | **5.71 min** (343s) | 61.8 min (**10.8×**) | 238.8 min (**41.8×**) | **1.77 s** (107,877 rows) | 32.07 s (**18×** wall / **36×** rows/s) | 34.26 s (**19×** wall) |
+| **`MiniBooNE`** | **3.91 min** (235s) | 50.9 min (**13.0×**) | 228.2 min (**58.3×**) | **0.58 s** (26,013 rows) | 25.84 s (**44×** wall / **88×** rows/s) | 99.40 s (**170×** wall) |
+| **`diamonds`** | **2.75 min** (165s) | 56.9 min (**20.7×**) | 225.3 min (**82.1×**) | **0.22 s** (10,788 rows) | 33.96 s (**152×** wall / **303×** rows/s) | 148.22 s (**662×** wall) |
+| **`adult`** | **1.80 min** (108s) | 53.9 min (**30.0×**) | 146.7 min (**81.5×**) | **0.30 s** (9,769 rows) | 5.55 s (**18×** wall / **36×** rows/s) | 14.12 s (**46×** wall) |
+| **`bank-marketing`** | **1.69 min** (101s) | 55.9 min (**33.2×**) | 114.0 min (**67.6×**) | **0.20 s** (9,043 rows) | 15.16 s (**76×** wall / **152×** rows/s) | 30.17 s (**152×** wall) |
+
+### 4.3 Where Falcata v2 Sits on the 2025–2026 SOTA Frontier
+
+- **Where Falcata v2 already matches or beats 1h–4h AMLB SOTA:** On **`house_16H`** (beating both 1h and 4h AutoGluon `best_quality` on RMSE and R² at **26×–60× faster training** and **139×–336× faster prediction**) and **`airlines`** (beating 1h AutoGluon `best_quality`, LightAutoML, FLAML 1h/4h, and H2O 1h/4h while matching 4h AutoGluon `best_quality` logloss in **5.7 min** — **11×–42× faster**). On **`MiniBooNE`**, Falcata v2 beats 1h and 4h LightAutoML, FLAML, and H2OAutoML and lands within `0.00084` AUC of 1h AutoGluon `best_quality` at **13× faster training** and **44× faster prediction**.
+- **Where a gap remains vs. AutoGluon `best_quality`:** On categorical-rich datasets (`diamonds`, `bank-marketing`, `adult`), AutoGluon `best_quality` still leads by ~`0.0018–0.0043` AUC or ~`2.8%` RMSE, driven by (a) CatBoost ordered target statistics + categorical feature interactions, (b) 8-fold bagging + multi-layer (L2/L3) stacking with `passthrough` raw features, and (c) 90% vs 80% training split size.
+- **2025–2026 TabArena landscape (`TabPFN-v2` / `TabICL` / `AutoGluon 1.4–1.5 extreme` / `TabM` / `RealMLP`):** On small-to-medium IID datasets (≤10K–50K rows), tabular foundation models (`TabPFN-v2`/`v3`, `TabICL`) and AutoGluon `extreme` ensembles (which stack GBDTs + `TabM` + `RealMLP` + `TabPFN`) define the top Elo tier on TabArena. On larger datasets (`50K–540K+` rows) and latency-constrained serving, GPU GBDT + `TabM` stacking — the exact architecture implemented in PRs `#870`–`#874` — remains the dominant accuracy-per-second frontier, and `ExternalModelSpec` leaves the door open to plugging in `TabPFN` or `RealMLP` as additional candidates when desired.
+
+---
+
+## 5. Next-Pass Engineering Opportunities Identified
 
 1. **Profile & fix the `airlines` 539K-row `all_at_once` regression:** Profile `SetAllowedFeatures` slot-switch overhead vs unconstrained 2048-leaf RF/ERT cost on 539K rows. Candidate fixes: (a) skip `SetAllowedFeatures` when the incoming member mask matches the slot's cached mask, (b) group raw-masked vs unmasked oblique members into contiguous queue order to minimize mask transitions, and (c) tune/cap RF/ERT `num_leaves` on large datasets (or expose `include_rf=False` in `automl` for users optimizing pure GBDT+TabM speed).
 2. **Layer-2 passthrough & multi-model Layer-2 zoo:** This benchmark evaluated `layer2_passthrough=False` with a single Layer-2 GBDT. Testing `layer2_passthrough=True` (passing top-importance raw features alongside Layer-1 OOFs) plus combining Layer-2 GBDT + Layer-2 TabM is a promising next step for datasets like `electricity` and `higgs`.

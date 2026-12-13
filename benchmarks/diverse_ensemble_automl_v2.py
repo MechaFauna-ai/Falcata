@@ -26,7 +26,7 @@ from diverse_ensemble_automl import DATASETS, eval_metrics, load_openml_dataset
 from sklearn.model_selection import train_test_split
 
 import falcata as flc
-from falcata.diverse_ensemble import _build_fold_ids_native
+from falcata.diverse_ensemble import _L2_SAFE_BASE_PARAMS, _build_fold_ids_native
 from falcata.ensemble import _stable_sigmoid
 
 MATCHED_500R_DATASETS = [
@@ -51,7 +51,10 @@ def _detect_hardware_str() -> str:
         import torch  # noqa: PLC0415
 
         if torch.cuda.is_available():
-            return f"{torch.cuda.get_device_name(0)}, PyTorch {torch.__version__}"
+            props = torch.cuda.get_device_properties(0)
+            vram_gb = int(round(props.total_memory / (1024**3)))
+            cuda_ver = torch.version.cuda or "unknown"
+            return f"{props.name} ({vram_gb} GB VRAM), CUDA {cuda_ver}, PyTorch {torch.__version__}"
     except ImportError:
         pass
     return "CUDA GPU (PyTorch not installed)"
@@ -181,9 +184,9 @@ def run_dataset_v2(
     pred_ms = (time.perf_counter() - t_p) * 1000.0
     l2_blend_metrics = eval_metrics(y_te, l2_blend_pred_te, task)
 
-    # Independent trees-only Layer-2 GBDT blend ablation using the EXACT same holdout protocol as DiverseEnsemble.
+    # Independent trees-only Layer-2 GBDT blend ablation mirroring DiverseEnsemble._fit_layer2.
     t_l2t = time.perf_counter()
-    l2_tree_params = {
+    l2_tree_params: Dict[str, Any] = {
         "objective": "binary" if task == "binary" else "regression",
         "device_type": "cuda",
         "boosting": "gbdt",
@@ -195,8 +198,12 @@ def run_dataset_v2(
         "bagging_freq": 1,
         "min_data_in_leaf": max(15, min(50, len(y_fit_src) // 50)),
         "lambda_l2": 10.0,
+        "feature_pre_filter": False,
         "verbosity": -1,
     }
+    for key in _L2_SAFE_BASE_PARAMS:
+        if key in ens.base_params and key not in l2_tree_params:
+            l2_tree_params[key] = ens.base_params[key]
     ds_l2t = flc.Dataset(
         oof_trees, label=y_fit_src.astype(np.float32), params=l2_tree_params, free_raw_data=True
     ).construct()
