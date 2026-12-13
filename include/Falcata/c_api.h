@@ -1420,6 +1420,134 @@ FALCATA_C_EXPORT int FLC_EnsembleTrainCPU(
     double* out_member_train_priors,
     int* out_stats_ints,
     double* out_stats_doubles);
+
+/*!
+ * \brief Merge K single-output boosters (GBDT, DART, RF/ERT) into one booster with optional
+ *        intercept folding and automatic zero-weight member pruning.
+ *
+ * In margin_mean mode (``strided_members == 0``), members with ``weights[k] == 0.0`` are pruned
+ * (zero trees cloned), RF/``average_output`` members automatically fold ``1 / n_trees`` into
+ * their leaf weights, and ``intercept`` is added to tree 0's leaves.
+ *
+ * \param member_handles Array of K Booster handles
+ * \param num_members Number of members K (> 0)
+ * \param weights Optional length-K array of member weights (NULL uses uniform ``1 / K``)
+ * \param num_iterations Optional length-K iteration caps (<= 0 uses all trees of member k)
+ * \param strided_members 0 = margin_mean (concatenated single-output), 1 = strided per-member raw outputs
+ * \param intercept Scalar bias folded into the merged booster (must be 0.0 when ``strided_members != 0``)
+ * \param[out] out_booster Receives the newly allocated merged Booster handle
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_EnsembleMergeBoostersWithIntercept(
+    const BoosterHandle* member_handles,
+    int num_members,
+    const double* weights,
+    const int* num_iterations,
+    int strided_members,
+    double intercept,
+    BoosterHandle* out_booster);
+
+/*!
+ * \brief Fit Non-Negative Ridge Regression natively in C++ on an ``(n_rows x n_models)`` OOF matrix.
+ *
+ * Minimizes ``(1/(2W)) sum_i w_i (X_i . w + b - y_i)^2 + (alpha/2) ||w||_2^2`` subject to
+ * ``w >= 0`` (and optionally ``sum(w) == 1`` when ``simplex != 0``).
+ *
+ * \param X Row-major ``n_rows * n_models`` OOF prediction matrix
+ * \param y Length-``n_rows`` target vector
+ * \param sample_weight Optional length-``n_rows`` non-negative sample weights (may be NULL)
+ * \param n_rows Number of rows (> 0)
+ * \param n_models Number of candidate models (> 0)
+ * \param alpha L2 regularization strength (>= 0)
+ * \param fit_intercept Non-zero to fit an unconstrained intercept ``b``
+ * \param simplex Non-zero to constrain weights onto the probability simplex ``{w >= 0, sum(w) = 1}``
+ * \param max_iter Maximum solver iterations (<= 0 uses default 2000)
+ * \param tol Convergence tolerance (<= 0 uses default 1e-10)
+ * \param num_threads Number of OpenMP threads (<= 0 uses default)
+ * \param[out] out_weights Pre-allocated length-``n_models`` output weights
+ * \param[out] out_intercept Optional scalar output intercept (0.0 when ``fit_intercept == 0``)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_FitNonNegativeRidge(
+    const double* X,
+    const double* y,
+    const double* sample_weight,
+    int64_t n_rows,
+    int n_models,
+    double alpha,
+    int fit_intercept,
+    int simplex,
+    int max_iter,
+    double tol,
+    int num_threads,
+    double* out_weights,
+    double* out_intercept);
+
+/*!
+ * \brief Fit Non-Negative L2 Logistic Regression natively in C++ on raw-margin OOF predictions.
+ *
+ * Minimizes ``(1/W) sum_i w_i [softplus(z_i) - y_i z_i] + (alpha/2) ||w||_2^2`` with
+ * ``z_i = X_i . w + b`` subject to ``w >= 0`` (and optionally ``sum(w) == 1``).
+ *
+ * \param X Row-major ``n_rows * n_models`` raw-margin OOF matrix
+ * \param y Length-``n_rows`` binary labels (> 0 is positive)
+ * \param sample_weight Optional length-``n_rows`` non-negative sample weights (may be NULL)
+ * \param n_rows Number of rows (> 0)
+ * \param n_models Number of candidate models (> 0)
+ * \param alpha L2 regularization strength (>= 0)
+ * \param fit_intercept Non-zero to fit an unconstrained logit intercept ``b``
+ * \param simplex Non-zero to constrain weights onto the probability simplex ``{w >= 0, sum(w) = 1}``
+ * \param max_iter Maximum solver iterations (<= 0 uses default 500)
+ * \param tol Convergence tolerance (<= 0 uses default 1e-8)
+ * \param num_threads Number of OpenMP threads (<= 0 uses default)
+ * \param[out] out_weights Pre-allocated length-``n_models`` output weights
+ * \param[out] out_intercept Optional scalar output intercept (0.0 when ``fit_intercept == 0``)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_FitNonNegativeLogistic(
+    const double* X,
+    const double* y,
+    const double* sample_weight,
+    int64_t n_rows,
+    int n_models,
+    double alpha,
+    int fit_intercept,
+    int simplex,
+    int max_iter,
+    double tol,
+    int num_threads,
+    double* out_weights,
+    double* out_intercept);
+
+/*!
+ * \brief Caruana et al. (2004) greedy forward ensemble selection with replacement.
+ *
+ * \param X Row-major ``n_rows * n_models`` OOF prediction matrix
+ * \param y Length-``n_rows`` target vector
+ * \param sample_weight Optional length-``n_rows`` non-negative sample weights (may be NULL)
+ * \param n_rows Number of rows (> 0)
+ * \param n_models Number of candidate models (> 0)
+ * \param metric_kind 0 = MSE, 1 = BinaryLogloss (raw margins), 2 = NegROCAUC (1 - AUC)
+ * \param max_steps Maximum greedy additions with replacement (<= 0 uses default 50)
+ * \param init_top_k Warm-start with the top-K single models (0 disables warm-start)
+ * \param num_threads Number of OpenMP threads (<= 0 uses default)
+ * \param[out] out_weights Pre-allocated length-``n_models`` simplex weights
+ * \param[out] out_best_loss Optional best OOF loss achieved across steps ``1..max_steps``
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_FitCaruanaGreedy(
+    const double* X,
+    const double* y,
+    const double* sample_weight,
+    int64_t n_rows,
+    int n_models,
+    int metric_kind,
+    int max_steps,
+    int init_top_k,
+    int num_threads,
+    double* out_weights,
+    double* out_best_loss);
+
 /*!
  * \brief Refit the tree model using the new data (online learning).
  * \param handle Handle of booster

@@ -29,6 +29,10 @@
 %ignore FLC_EnsembleClassifyOverride;
 %ignore FLC_EnsembleClassifyOverrides;
 %ignore FLC_EnsembleTrainCPU;
+%ignore FLC_EnsembleMergeBoostersWithIntercept;
+%ignore FLC_FitNonNegativeRidge;
+%ignore FLC_FitNonNegativeLogistic;
+%ignore FLC_FitCaruanaGreedy;
 %{
 /* Includes the header in the wrapper code */
 #include "../include/Falcata/export.h"

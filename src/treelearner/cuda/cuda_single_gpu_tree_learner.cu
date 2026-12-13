@@ -337,20 +337,25 @@ __global__ void SetRealThresholdKernel(
 }
 
 template <typename T, bool IS_INNER>
-void CUDAConstructBitset(const CUDASplitInfo* best_split_info, const int num_cat_threshold, uint32_t* out, size_t bitset_len) {
+void CUDAConstructBitset(const CUDASplitInfo* best_split_info, const int num_cat_threshold,
+                         uint32_t* out, size_t bitset_len, cudaStream_t stream) {
   const int num_blocks = (num_cat_threshold + CUDA_SINGLE_GPU_TREE_LEARNER_BLOCK_SIZE - 1) / CUDA_SINGLE_GPU_TREE_LEARNER_BLOCK_SIZE;
-  // clear the bitset vector first
-  SetCUDAMemory<uint32_t>(out, 0, bitset_len, __FILE__, __LINE__);
-  CUDAConstructBitsetKernel<T, IS_INNER><<<num_blocks, CUDA_SINGLE_GPU_TREE_LEARNER_BLOCK_SIZE>>>(best_split_info, out, bitset_len);
+  // clear the bitset vector first on the active execution stream
+  CUDASUCCESS_OR_FATAL(cudaMemsetAsync(out, 0, bitset_len * sizeof(uint32_t), stream));
+  CUDAConstructBitsetKernel<T, IS_INNER><<<num_blocks, CUDA_SINGLE_GPU_TREE_LEARNER_BLOCK_SIZE, 0, stream>>>(
+      best_split_info, out, bitset_len);
 }
 
 template <typename T, bool IS_INNER>
-size_t CUDABitsetLen(const CUDASplitInfo* best_split_info, const int num_cat_threshold, size_t* out_len_buffer) {
+size_t CUDABitsetLen(const CUDASplitInfo* best_split_info, const int num_cat_threshold,
+                     size_t* out_len_buffer, cudaStream_t stream) {
   const int num_blocks = (num_cat_threshold + CUDA_SINGLE_GPU_TREE_LEARNER_BLOCK_SIZE - 1) / CUDA_SINGLE_GPU_TREE_LEARNER_BLOCK_SIZE;
-  CalcBitsetLenKernel<T, IS_INNER><<<num_blocks, CUDA_SINGLE_GPU_TREE_LEARNER_BLOCK_SIZE>>>(best_split_info, out_len_buffer);
-  ReduceBlockMaxLen<<<1, CUDA_SINGLE_GPU_TREE_LEARNER_BLOCK_SIZE>>>(out_len_buffer, num_blocks);
+  CalcBitsetLenKernel<T, IS_INNER><<<num_blocks, CUDA_SINGLE_GPU_TREE_LEARNER_BLOCK_SIZE, 0, stream>>>(
+      best_split_info, out_len_buffer);
+  ReduceBlockMaxLen<<<1, CUDA_SINGLE_GPU_TREE_LEARNER_BLOCK_SIZE, 0, stream>>>(out_len_buffer, num_blocks);
   size_t host_max_len = 0;
-  CopyFromCUDADeviceToHost<size_t>(&host_max_len, out_len_buffer, 1, __FILE__, __LINE__);
+  CopyFromCUDADeviceToHostAsync<size_t>(&host_max_len, out_len_buffer, 1, stream, __FILE__, __LINE__);
+  SynchronizeCUDAStream(stream, __FILE__, __LINE__);
   return host_max_len;
 }
 
@@ -466,7 +471,8 @@ void LaunchDeviceLevelCatBitsets(const CUDADeviceLevelConfig& config, const int 
 }
 
 void CUDASingleGPUTreeLearner::LaunchBatchConstructCatBitsetsKernel(const int num_cat_splits) {
-  BatchConstructCatBitsetsKernel<<<num_cat_splits, 128>>>(
+  const cudaStream_t stream = multiclass_exec_stream();
+  BatchConstructCatBitsetsKernel<<<num_cat_splits, 128, 0, stream>>>(
     cuda_batch_cat_infos_.RawDataReadOnly(),
     cuda_batch_cat_feats_.RawDataReadOnly(),
     cuda_categorical_bin_to_value_,
@@ -478,13 +484,14 @@ void CUDASingleGPUTreeLearner::LaunchBatchConstructCatBitsetsKernel(const int nu
 
 void CUDASingleGPUTreeLearner::LaunchConstructBitsetForCategoricalSplitKernel(
   const CUDASplitInfo* best_split_info) {
+  const cudaStream_t stream = multiclass_exec_stream();
   const int num_blocks = (num_cat_threshold_ + CUDA_SINGLE_GPU_TREE_LEARNER_BLOCK_SIZE - 1) / CUDA_SINGLE_GPU_TREE_LEARNER_BLOCK_SIZE;
-  SetRealThresholdKernel<<<num_blocks, CUDA_SINGLE_GPU_TREE_LEARNER_BLOCK_SIZE>>>
+  SetRealThresholdKernel<<<num_blocks, CUDA_SINGLE_GPU_TREE_LEARNER_BLOCK_SIZE, 0, stream>>>
     (best_split_info, cuda_categorical_bin_to_value_, cuda_categorical_bin_offsets_);
-  cuda_bitset_inner_len_ = CUDABitsetLen<uint32_t, true>(best_split_info, num_cat_threshold_, cuda_block_bitset_len_buffer_);
-  CUDAConstructBitset<uint32_t, true>(best_split_info, num_cat_threshold_, cuda_bitset_inner_, cuda_bitset_inner_len_);
-  cuda_bitset_len_ = CUDABitsetLen<int, false>(best_split_info, num_cat_threshold_, cuda_block_bitset_len_buffer_);
-  CUDAConstructBitset<int, false>(best_split_info, num_cat_threshold_, cuda_bitset_, cuda_bitset_len_);
+  cuda_bitset_inner_len_ = CUDABitsetLen<uint32_t, true>(best_split_info, num_cat_threshold_, cuda_block_bitset_len_buffer_, stream);
+  CUDAConstructBitset<uint32_t, true>(best_split_info, num_cat_threshold_, cuda_bitset_inner_, cuda_bitset_inner_len_, stream);
+  cuda_bitset_len_ = CUDABitsetLen<int, false>(best_split_info, num_cat_threshold_, cuda_block_bitset_len_buffer_, stream);
+  CUDAConstructBitset<int, false>(best_split_info, num_cat_threshold_, cuda_bitset_, cuda_bitset_len_, stream);
 }
 
 // quant_train_renew_leaf: each leaf's output from the full-precision gradient sums of its rows, as the CPU

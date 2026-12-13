@@ -1284,7 +1284,8 @@ if(BUILD_CPP_TEST)
       tests/cpp_tests/test_nonquant_hist_cost.cpp
       tests/cpp_tests/test_cv_folds.cpp
       tests/cpp_tests/test_oblique_transform.cpp
-      tests/cpp_tests/test_vector_df_and_ensemble_cpu.cpp
+      tests/cpp_tests/test_ensemble_selector.cpp
+    tests/cpp_tests/test_vector_df_and_ensemble_cpu.cpp
       tests/cpp_tests/test_partition_leaf_predictions.cpp
       tests/cpp_tests/test_predict_batch_leaf_index.cpp
       tests/cpp_tests/test_predict_colmajor_arrow_batch.cpp

@@ -713,8 +713,17 @@ def test_merge_boosters_rejects_incompatible_models():
         num_boost_round=3,
     )
 
-    with pytest.raises(flc.basic.FalcataError, match="average_output"):
-        flc.merge_boosters([b_rf, b_rf])
+    # merge_boosters supports RF (average_output) boosters combined with GBDT via 1/n_trees leaf scaling.
+    merged_rf_gbdt = flc.merge_boosters([b_rf, b_reg], weights=[0.4, 0.6], intercept=0.25)
+    expected_rf_gbdt = 0.4 * b_rf.predict(X[:32]) + 0.6 * b_reg.predict(X[:32]) + 0.25
+    np.testing.assert_allclose(merged_rf_gbdt.predict(X[:32]), expected_rf_gbdt, rtol=1e-11, atol=1e-11)
+    strided_rf_gbdt = flc.merge_boosters([b_rf, b_reg], strided_members=True)
+    np.testing.assert_allclose(
+        strided_rf_gbdt.predict(X[:32], raw_score=True)[:, 0], b_rf.predict(X[:32]), rtol=1e-11, atol=1e-11
+    )
+    np.testing.assert_allclose(
+        strided_rf_gbdt.predict(X[:32], raw_score=True)[:, 1], b_reg.predict(X[:32]), rtol=1e-11, atol=1e-11
+    )
     with pytest.raises(flc.basic.FalcataError, match="objective"):
         flc.merge_boosters([b_reg, b_bin1], strided_members=False)
     with pytest.raises(flc.basic.FalcataError, match="objective"):
