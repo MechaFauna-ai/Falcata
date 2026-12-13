@@ -1106,15 +1106,16 @@ class Ensemble:
         # Verify free VRAM can hold the full (N, K) device buffer (plus CUB sort scratch for rank_mean);
         # otherwise fall back cleanly to chunked predict + CPU aggregation instead of OOMing.
         if nrow > 0:
-            bytes_per_elem = 72 if agg_mode == _AGG_RANK_MEAN else 16
+            bytes_per_elem = 80 if agg_mode == _AGG_RANK_MEAN else 16
             required_bytes = total_elems * bytes_per_elem
             _, free_bytes, _ = strided_bst._cost_inputs(start_iter, num_iter, 2, pred_kwargs)
             if free_bytes <= 0.0 or required_bytes > 0.5 * free_bytes:
                 return None
 
-        itemsize = X.itemsize
-        row_stride = X.strides[0] // itemsize
-        col_stride = X.strides[1] // itemsize
+        if X.flags["C_CONTIGUOUS"]:
+            row_stride, col_stride = ncol, 1
+        else:
+            row_stride, col_stride = 1, nrow
         dtype_code = _C_API_DTYPE_FLOAT64 if X.dtype == np.float64 else _C_API_DTYPE_FLOAT32
         det_arg = kwargs.get("deterministic", None)
         # Preserve Booster._cuda_predict's default: deterministic=True when device=None auto-routed, else False.

@@ -2,6 +2,8 @@
 
 import hashlib
 import os
+import subprocess
+import sys
 
 import numpy as np
 import pytest
@@ -1443,7 +1445,7 @@ def test_deferred_cv_valid_loss_history_matches_es_and_standalone(objective, met
 
 
 @pytest.mark.skipif(os.environ.get("TASK", "") != "cuda", reason="requires CUDA GPU")
-def test_fused_cuda_ensemble_predict_multichunk_and_scalar_recalibrate(monkeypatch):
+def test_fused_cuda_ensemble_predict_multichunk_and_scalar_recalibrate():
     rng = np.random.default_rng(123)
     X = rng.normal(size=(300, 12)).astype(np.float32)
     y = (X[:, 0] - 0.5 * X[:, 1] > 0).astype(np.float32)
@@ -1451,12 +1453,35 @@ def test_fused_cuda_ensemble_predict_multichunk_and_scalar_recalibrate(monkeypat
         params={"objective": "binary", "device_type": "cuda", "num_leaves": 15, "verbosity": -1},
         members=flc.Bags(4),
     ).fit(X, y, num_boost_round=10)
-    # Force multi-chunk out_on_device execution (300 rows / 64 = 5 chunks across 2 lanes).
-    monkeypatch.setenv("FALCATA_DEBUG", "predict_chunk_rows=64")
+    # Singleton-axis views (e.g. features[None, :]) have 0 stride on the singleton axis despite being contiguous.
+    single_row = X[0][None, :]
+    assert single_row.strides[0] == 0
     for mode in ("prob_mean", "rank_mean"):
-        p_cuda = ens.predict(X, aggregate=mode, device="cuda", deterministic=True)
-        p_cpu = ens.predict(X, aggregate=mode, device="cpu")
+        p_cuda = ens.predict(single_row, aggregate=mode, device="cuda", deterministic=True)
+        p_cpu = ens.predict(single_row, aggregate=mode, device="cpu")
         np.testing.assert_allclose(p_cuda, p_cpu, rtol=1e-11, atol=1e-11)
+    m_cuda = ens.predict(single_row, members=True, device="cuda", deterministic=True)
+    m_cpu = ens.predict(single_row, members=True, device="cpu")
+    np.testing.assert_allclose(m_cuda, m_cpu, rtol=1e-11, atol=1e-11)
+
+    # Verify multi-chunk out_on_device execution in a fresh subprocess so FalcataDebug() reads predict_chunk_rows=64.
+    sub_code = (
+        "import numpy as np, falcata as flc; "
+        "rng = np.random.default_rng(123); "
+        "X = rng.normal(size=(300, 12)).astype(np.float32); "
+        "y = (X[:, 0] - 0.5 * X[:, 1] > 0).astype(np.float32); "
+        "ens = flc.Ensemble(params={'objective': 'binary', 'device_type': 'cuda', 'num_leaves': 15, 'verbosity': -1}, "
+        "members=flc.Bags(4)).fit(X, y, num_boost_round=10); "
+        "[np.testing.assert_allclose("
+        "ens.predict(X, aggregate=m, device='cuda', deterministic=True), "
+        "ens.predict(X, aggregate=m, device='cpu'), rtol=1e-11, atol=1e-11) "
+        "for m in ('prob_mean', 'rank_mean')]"
+    )
+    env = dict(os.environ)
+    env["FALCATA_DEBUG"] = "predict_chunk_rows=64"
+    proc = subprocess.run([sys.executable, "-c", sub_code], env=env, capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+
     # Scalar 0-d input to recalibrate_prior preserves 0-d shape.
     scalar_out = flc.recalibrate_prior(0.5, true_prior=0.05, train_prior=0.5)
     assert scalar_out.ndim == 0
