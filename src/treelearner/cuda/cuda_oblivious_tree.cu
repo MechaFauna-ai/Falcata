@@ -316,7 +316,7 @@ __global__ void ObliviousFindBestNumericalChunkKernel(
 
     for (int u = threadIdx.x; u < num_level_leaves; u += blockDim.x) {
       const int32_t pcnt = leaf_c[u];
-      if (pcnt < 2 * min_data_in_leaf) {
+      if (pcnt <= 0) {
         continue;
       }
       const double pg = leaf_g[u];
@@ -354,9 +354,13 @@ __global__ void ObliviousFindBestNumericalChunkKernel(
           continue;
         }
         const int32_t rc = pcnt - lc;
+        if (lc == 0 || rc == 0) {
+          continue;
+        }
         const double rh = ph - lh;
         if (lc < min_data_in_leaf || rc < min_data_in_leaf ||
             lh < min_sum_hess || rh < min_sum_hess) {
+          atomicOr(&s_valid[thr], 2);
           continue;
         }
         const double rg = pg - lg;
@@ -364,17 +368,15 @@ __global__ void ObliviousFindBestNumericalChunkKernel(
             ObliviousLeafGainDevice(lg, lh, lc, pout, lambda_l1, lambda_l2, max_delta_step, path_smooth) +
             ObliviousLeafGainDevice(rg, rh, rc, pout, lambda_l1, lambda_l2, max_delta_step, path_smooth) -
             pgain;
-        if (delta > 0.0) {
-          atomicAdd(&s_gain[thr], delta);
-          atomicOr(&s_valid[thr], 1);
-        }
+        atomicAdd(&s_gain[thr], delta);
+        atomicOr(&s_valid[thr], 1);
       }
     }
     __syncthreads();
 
     if (threadIdx.x == 0) {
       for (int thr = 0; thr <= max_thr; ++thr) {
-        if (s_valid[thr] != 0) {
+        if (s_valid[thr] == 1) {
           const double g = s_gain[thr];
           if (g > min_gain_to_split && (!best_valid || g > best_gain)) {
             best_gain = g;
@@ -557,7 +559,7 @@ void ScoreHostFeatureFromHist(
       std::fill(has_valid.begin(), has_valid.begin() + max_thr + 1, 0);
       for (int u = 0; u < num_level_leaves; ++u) {
         const int32_t pcnt = leaf_c[static_cast<size_t>(u)];
-        if (pcnt < 2 * min_data) continue;
+        if (pcnt <= 0) continue;
         const size_t u_base = static_cast<size_t>(u) * static_cast<size_t>(num_bin);
         double lg = 0.0, lh = 0.0;
         int32_t lc = 0;
@@ -579,22 +581,24 @@ void ScoreHostFeatureFromHist(
           if (forced_thr >= 0 && thr != forced_thr) continue;
           if (is_zero_missing && static_cast<uint32_t>(thr) == d.default_bin) continue;
           const int32_t rc = pcnt - lc;
+          if (lc == 0 || rc == 0) continue;
           const double rh = leaf_h[static_cast<size_t>(u)] - lh;
-          if (lc < min_data || rc < min_data || lh < min_hess || rh < min_hess) continue;
+          if (lc < min_data || rc < min_data || lh < min_hess || rh < min_hess) {
+            has_valid[static_cast<size_t>(thr)] |= 2u;
+            continue;
+          }
           const double rg = leaf_g[static_cast<size_t>(u)] - lg;
           const double pout = leaf_out[static_cast<size_t>(u)];
           const double delta =
               ObliviousLeafGainDevice(lg, lh, lc, pout, l1, l2, max_delta, ps) +
               ObliviousLeafGainDevice(rg, rh, rc, pout, l1, l2, max_delta, ps) -
               leaf_gain[static_cast<size_t>(u)];
-          if (delta > 0.0) {
-            gain_sum[static_cast<size_t>(thr)] += delta;
-            has_valid[static_cast<size_t>(thr)] = 1;
-          }
+          gain_sum[static_cast<size_t>(thr)] += delta;
+          has_valid[static_cast<size_t>(thr)] |= 1u;
         }
       }
       for (int thr = 0; thr <= max_thr; ++thr) {
-        if (has_valid[static_cast<size_t>(thr)] && is_better(gain_sum[static_cast<size_t>(thr)])) {
+        if (has_valid[static_cast<size_t>(thr)] == 1u && is_better(gain_sum[static_cast<size_t>(thr)])) {
           *best_gain = gain_sum[static_cast<size_t>(thr)];
           *best_inner_f = d.inner_feature;
           *best_real_f = d.real_feature;
@@ -630,7 +634,7 @@ void ScoreHostFeatureFromHist(
       bool any_v = false;
       for (int u = 0; u < num_level_leaves; ++u) {
         const int32_t pcnt = leaf_c[static_cast<size_t>(u)];
-        if (pcnt < 2 * min_data) continue;
+        if (pcnt <= 0) continue;
         const size_t u_base = static_cast<size_t>(u) * static_cast<size_t>(num_bin);
         double lg = 0.0, lh = 0.0;
         int32_t lc = 0;
@@ -640,18 +644,17 @@ void ScoreHostFeatureFromHist(
           lc += hist_c[u_base + static_cast<size_t>(b)];
         }
         const int32_t rc = pcnt - lc;
+        if (lc == 0 || rc == 0) continue;
         const double rh = leaf_h[static_cast<size_t>(u)] - lh;
-        if (lc < min_data || rc < min_data || lh < min_hess || rh < min_hess) continue;
+        if (lc < min_data || rc < min_data || lh < min_hess || rh < min_hess) return;
         const double rg = leaf_g[static_cast<size_t>(u)] - lg;
         const double pout = leaf_out[static_cast<size_t>(u)];
         const double delta =
             ObliviousLeafGainDevice(lg, lh, lc, pout, l1, l2, max_delta, ps) +
             ObliviousLeafGainDevice(rg, rh, rc, pout, l1, l2, max_delta, ps) -
             leaf_gain[static_cast<size_t>(u)];
-        if (delta > 0.0) {
-          total_g += delta;
-          any_v = true;
-        }
+        total_g += delta;
+        any_v = true;
       }
       if (any_v && is_better(total_g)) {
         *best_gain = total_g;

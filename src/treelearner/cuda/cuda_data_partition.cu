@@ -3626,6 +3626,130 @@ void CUDADataPartition::LaunchReduceLeafGradStat(
     tree->cuda_leaf_value_ref());
 }
 
+namespace {
+
+__global__ void CountRowsPerLeafFromMapKernel(
+    const data_size_t* used_indices,
+    const int* row_to_leaf,
+    const data_size_t num_used,
+    const int num_leaves,
+    data_size_t* leaf_num_data) {
+  const data_size_t idx = static_cast<data_size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx >= num_used) {
+    return;
+  }
+  const data_size_t row = (used_indices != nullptr) ? used_indices[idx] : idx;
+  const int leaf = row_to_leaf[row];
+  if (leaf >= 0 && leaf < num_leaves) {
+    atomicAdd(leaf_num_data + leaf, static_cast<data_size_t>(1));
+  }
+}
+
+__global__ void ScatterRowsPerLeafFromMapKernel(
+    const data_size_t* used_indices,
+    const int* row_to_leaf,
+    const data_size_t num_used,
+    const int num_leaves,
+    data_size_t* leaf_write_cursor,
+    data_size_t* out_indices) {
+  const data_size_t idx = static_cast<data_size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx >= num_used) {
+    return;
+  }
+  const data_size_t row = (used_indices != nullptr) ? used_indices[idx] : idx;
+  const int leaf = row_to_leaf[row];
+  if (leaf >= 0 && leaf < num_leaves) {
+    const data_size_t pos = atomicAdd(leaf_write_cursor + leaf, static_cast<data_size_t>(1));
+    out_indices[pos] = row;
+  }
+}
+
+}  // namespace
+
+void CUDADataPartition::PartitionFromLeafMap(
+    const int num_leaves,
+    cudaStream_t stream,
+    std::vector<data_size_t>* host_leaf_num_data,
+    std::vector<data_size_t>* host_leaf_data_start) {
+  CHECK_GT(num_leaves, 0);
+  CHECK(!post_prune_leaf_map_active_);
+  const data_size_t num_used = use_bagging_ ? num_used_indices_ : num_data_;
+  const size_t n_leaves = static_cast<size_t>(num_leaves);
+  if (cuda_leaf_num_data_.Size() < n_leaves) {
+    cuda_leaf_num_data_.Resize(n_leaves);
+  }
+  if (cuda_leaf_data_start_.Size() < n_leaves) {
+    cuda_leaf_data_start_.Resize(n_leaves);
+  }
+  if (cuda_leaf_data_end_.Size() < n_leaves) {
+    cuda_leaf_data_end_.Resize(n_leaves);
+  }
+  if (cuda_out_data_indices_in_leaf_.Size() < static_cast<size_t>(num_used)) {
+    cuda_out_data_indices_in_leaf_.Resize(static_cast<size_t>(num_used));
+  }
+  if (cuda_data_indices_.Size() < static_cast<size_t>(num_used)) {
+    cuda_data_indices_.Resize(static_cast<size_t>(num_used));
+  }
+  CUDASUCCESS_OR_FATAL(cudaMemsetAsync(
+      cuda_leaf_num_data_.RawData(), 0, n_leaves * sizeof(data_size_t), stream));
+  const data_size_t* used_ptr = use_bagging_ ? cuda_data_indices_.RawDataReadOnly() : nullptr;
+  constexpr int kBlock = 256;
+  if (num_used > 0) {
+    const int blocks = static_cast<int>((num_used + kBlock - 1) / kBlock);
+    CountRowsPerLeafFromMapKernel<<<blocks, kBlock, 0, stream>>>(
+        used_ptr, cuda_data_index_to_leaf_index_.RawDataReadOnly(),
+        num_used, num_leaves, cuda_leaf_num_data_.RawData());
+    CUDASUCCESS_OR_FATAL(cudaGetLastError());
+  }
+  std::vector<data_size_t> counts(n_leaves, 0);
+  CopyFromCUDADeviceToHostAsync<data_size_t>(
+      counts.data(), cuda_leaf_num_data_.RawDataReadOnly(), n_leaves, stream, __FILE__, __LINE__);
+  SynchronizeCUDAStream(stream, __FILE__, __LINE__);
+  std::vector<data_size_t> starts(n_leaves, 0);
+  data_size_t offset = 0;
+  for (size_t l = 0; l < n_leaves; ++l) {
+    starts[l] = offset;
+    offset += counts[l];
+  }
+  CHECK_EQ(offset, num_used);
+  CopyFromHostToCUDADeviceAsync<data_size_t>(
+      cuda_leaf_data_start_.RawData(), starts.data(), n_leaves, stream, __FILE__, __LINE__);
+  // Initialize cuda_leaf_data_end_ to starts; scatter increments each entry to starts[l] + counts[l].
+  CopyFromHostToCUDADeviceAsync<data_size_t>(
+      cuda_leaf_data_end_.RawData(), starts.data(), n_leaves, stream, __FILE__, __LINE__);
+  if (num_used > 0) {
+    const int blocks = static_cast<int>((num_used + kBlock - 1) / kBlock);
+    ScatterRowsPerLeafFromMapKernel<<<blocks, kBlock, 0, stream>>>(
+        used_ptr, cuda_data_index_to_leaf_index_.RawDataReadOnly(),
+        num_used, num_leaves, cuda_leaf_data_end_.RawData(),
+        cuda_out_data_indices_in_leaf_.RawData());
+    CUDASUCCESS_OR_FATAL(cudaGetLastError());
+    CUDASUCCESS_OR_FATAL(cudaMemcpyAsync(
+        cuda_data_indices_.RawData(), cuda_out_data_indices_in_leaf_.RawDataReadOnly(),
+        static_cast<size_t>(num_used) * sizeof(data_size_t), cudaMemcpyDeviceToDevice, stream));
+  }
+  SynchronizeCUDAStream(stream, __FILE__, __LINE__);
+  cur_num_leaves_ = num_leaves;
+  level_partition_pending_ = false;
+  pending_device_level_role_undo_ = false;
+  level_shared_gaps_valid_ = false;
+  leaf_gh_valid_ = false;
+  if (host_leaf_num_data != nullptr) {
+    if (host_leaf_num_data->size() < n_leaves) {
+      host_leaf_num_data->resize(n_leaves, 0);
+    }
+    std::fill(host_leaf_num_data->begin(), host_leaf_num_data->end(), 0);
+    std::copy(counts.begin(), counts.end(), host_leaf_num_data->begin());
+  }
+  if (host_leaf_data_start != nullptr) {
+    if (host_leaf_data_start->size() < n_leaves) {
+      host_leaf_data_start->resize(n_leaves, 0);
+    }
+    std::fill(host_leaf_data_start->begin(), host_leaf_data_start->end(), 0);
+    std::copy(starts.begin(), starts.end(), host_leaf_data_start->begin());
+  }
+}
+
 }  // namespace Falcata
 
 #endif  // USE_CUDA

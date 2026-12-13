@@ -1023,6 +1023,10 @@ void SerialTreeLearner::RenewTreeOutput(Tree* tree, const ObjectiveFunction* obj
         // bag_mapper[index_mapper[i]]
         const double new_output = obj->RenewTreeOutput(output, residual_getter, index_mapper, bag_mapper, cnt_leaf_data);
         tree->SetLeafOutput(i, new_output);
+      } else if (config_->tree_growth == std::string("oblivious")) {
+        // Symmetric oblivious splits can intentionally create empty leaves (e.g., splitting the same
+        // feature at successive depths); preserve inherited leaf output rather than failing single-machine check.
+        n_nozeroworker_perleaf[i] = 0;
       } else {
         CHECK_GT(num_machines, 1);
         tree->SetLeafOutput(i, 0.0);
@@ -1469,7 +1473,7 @@ void SerialTreeLearner::TrainOblivious(Tree* tree) {
           for (int u = 0; u < num_level_leaves; ++u) {
             const int lid = level_leaves[static_cast<size_t>(u)];
             const data_size_t pcnt = leaf_cnt[static_cast<size_t>(lid)];
-            if (pcnt < 2 * min_data_in_leaf) {
+            if (pcnt <= 0) {
               continue;
             }
             const double pg = leaf_sum_g[static_cast<size_t>(lid)];
@@ -1504,9 +1508,13 @@ void SerialTreeLearner::TrainOblivious(Tree* tree) {
                 continue;
               }
               const data_size_t rc = std::max<data_size_t>(0, pcnt - lc);
+              if (lc == 0 || rc == 0) {
+                continue;
+              }
               const double rh = ph - lh;
               if (lc < min_data_in_leaf || rc < min_data_in_leaf ||
                   lh < min_sum_hess || rh < min_sum_hess) {
+                has_valid[static_cast<size_t>(thr)] |= 2u;
                 continue;
               }
               const double rg = pg - lg;
@@ -1514,15 +1522,13 @@ void SerialTreeLearner::TrainOblivious(Tree* tree) {
                   ObliviousCalcLeafGain(lg, lh, lc, pout, config_) +
                   ObliviousCalcLeafGain(rg, rh, rc, pout, config_);
               const double delta_gain = child_gain - pgain;
-              if (delta_gain > 0.0) {
-                gain_sum[static_cast<size_t>(thr)] += delta_gain;
-                has_valid[static_cast<size_t>(thr)] = 1;
-              }
+              gain_sum[static_cast<size_t>(thr)] += delta_gain;
+              has_valid[static_cast<size_t>(thr)] |= 1u;
             }
           }
 
           for (int thr = 0; thr <= max_thr; ++thr) {
-            if (!has_valid[static_cast<size_t>(thr)]) {
+            if (has_valid[static_cast<size_t>(thr)] != 1u) {
               continue;
             }
             const double total_g = gain_sum[static_cast<size_t>(thr)];
@@ -1571,7 +1577,7 @@ void SerialTreeLearner::TrainOblivious(Tree* tree) {
           for (int u = 0; u < num_level_leaves; ++u) {
             const int lid = level_leaves[static_cast<size_t>(u)];
             const data_size_t pcnt = leaf_cnt[static_cast<size_t>(lid)];
-            if (pcnt < 2 * min_data_in_leaf) {
+            if (pcnt <= 0) {
               continue;
             }
             const size_t base = static_cast<size_t>(u) * static_cast<size_t>(num_bin);
@@ -1583,10 +1589,13 @@ void SerialTreeLearner::TrainOblivious(Tree* tree) {
               lc += bin_c[base + static_cast<size_t>(b)];
             }
             const data_size_t rc = std::max<data_size_t>(0, pcnt - lc);
+            if (lc == 0 || rc == 0) {
+              continue;
+            }
             const double rh = leaf_sum_h[static_cast<size_t>(lid)] - lh;
             if (lc < min_data_in_leaf || rc < min_data_in_leaf ||
                 lh < min_sum_hess || rh < min_sum_hess) {
-              continue;
+              return;
             }
             const double rg = leaf_sum_g[static_cast<size_t>(lid)] - lg;
             const double pout = leaf_out[static_cast<size_t>(lid)];
@@ -1594,10 +1603,8 @@ void SerialTreeLearner::TrainOblivious(Tree* tree) {
                 ObliviousCalcLeafGain(lg, lh, lc, pout, config_) +
                 ObliviousCalcLeafGain(rg, rh, rc, pout, config_) -
                 leaf_gain[static_cast<size_t>(lid)];
-            if (delta_gain > 0.0) {
-              total_g += delta_gain;
-              any_v = true;
-            }
+            total_g += delta_gain;
+            any_v = true;
           }
           if (any_v && total_g > config_->min_gain_to_split) {
             ObliviousCandidate cand;

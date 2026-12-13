@@ -704,6 +704,16 @@ void Config::CheckParamConflict(const std::unordered_map<std::string, std::strin
     if (num_gpu > 1 || num_machines > 1) {
       Log::Fatal("tree_growth=oblivious currently requires single-machine single-GPU or CPU training.");
     }
+    if (post_prune_gamma > 0.0) {
+      Log::Fatal("tree_growth=oblivious does not support post_prune_gamma > 0 (node-wise pruning breaks symmetric tree structure).");
+    }
+    if (!feature_contri.empty()) {
+      Log::Fatal("tree_growth=oblivious does not support feature_contri.");
+    }
+    if (cegb_penalty_split > 0.0 ||
+        !cegb_penalty_feature_coupled.empty() || !cegb_penalty_feature_lazy.empty()) {
+      Log::Fatal("tree_growth=oblivious does not support CEGB feature penalties.");
+    }
     constexpr int kMaxObliviousDepth = 12;
     constexpr int kDefaultObliviousDepth = 6;
     if (max_depth <= 0) {
