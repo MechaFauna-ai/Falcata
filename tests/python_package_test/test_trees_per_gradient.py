@@ -242,19 +242,25 @@ params = dict(objective="regression", device_type="cuda", num_leaves=15, feature
               deterministic=True, quant_mode="none", trees_per_gradient=4)
 booster = flc.Booster(params=params, train_set=flc.Dataset(X, label=y))
 failures = 0
-while booster.current_iteration() < 9:
+while booster.current_iteration() < 9 and failures < 5:
     try:
         booster.update()
     except flc.basic.FalcataError:
         failures += 1
-print(failures, booster.model_to_string().split("\\nparameters:")[0].replace("\\n", "|"))
+print("RESULT", failures, booster.model_to_string().split("\\nparameters:")[0].replace("\\n", "|"))
 """
 
     def run(**env):
         result = subprocess.run(
-            [sys.executable, "-c", code], env=dict(os.environ, **env), capture_output=True, text=True, check=True
+            [sys.executable, "-c", code],
+            env=dict(os.environ, **env),
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=300,
         )
-        return result.stdout.strip().split(" ", 1)
+        line = next(line for line in result.stdout.splitlines() if line.startswith("RESULT "))
+        return line.split(" ", 2)[1:]
 
     clean = run()
     failed = run(FALCATA_TEST_FOREST_OOM_GROUP="0")
