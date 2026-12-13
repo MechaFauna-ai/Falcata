@@ -16,6 +16,7 @@ from .basic import Booster, Dataset, Sequence, get_pickle_format, predict_many, 
 from .callback import EarlyStopException, early_stopping, log_evaluation, record_evaluation, reset_parameter
 from .diverse_ensemble import (
     DiverseEnsemble,
+    ExternalModelSpec,
     ModelSpec,
     SelectionResult,
     default_diverse_specs,
@@ -76,12 +77,14 @@ _LAZY_ATTRS = {
     "DaskLGBMRegressor": ("dask", "DaskFalcataRegressor"),
     "DaskLGBMClassifier": ("dask", "DaskFalcataClassifier"),
     "DaskLGBMRanker": ("dask", "DaskFalcataRanker"),
+    "TabularTabM": ("neural_tabular", "TabularTabM"),
 }
-_LAZY_SUBMODULES = frozenset({"sklearn", "dask"})
+_LAZY_SUBMODULES = frozenset({"sklearn", "dask", "neural_tabular"})
 
 if _TYPE_CHECKING:
     # let type checkers see the real classes
     from .dask import DaskFalcataClassifier, DaskFalcataRanker, DaskFalcataRegressor
+    from .neural_tabular import TabularTabM
     from .sklearn import FalcataClassifier, FalcataModel, FalcataRanker, FalcataRegressor
 
     LGBMModel = FalcataModel
@@ -143,8 +146,10 @@ __all__ = [
     "fit_non_negative_logistic",
     "fit_caruana_greedy",
     "ModelSpec",
+    "ExternalModelSpec",
     "SelectionResult",
     "DiverseEnsemble",
+    "TabularTabM",
     "default_diverse_specs",
     "select_ensemble_weights",
     "Subsample",

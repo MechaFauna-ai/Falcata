@@ -1462,3 +1462,228 @@ def test_rf_breiman_leaves_exact_analytical_cross_backend_parity(boost_from_aver
             rtol=1e-10,
             atol=1e-10,
         )
+
+
+def test_diverse_ensemble_uncapped_preset_defaults():
+    """Preset defaults uncap num_boost_round to 1500/2500 with early stopping while honoring explicit overrides."""
+    ens_fast = flc.DiverseEnsemble(preset="fast")
+    assert ens_fast.num_boost_round == 500
+    assert ens_fast.early_stopping_rounds == 50
+
+    ens_std = flc.DiverseEnsemble(preset="standard")
+    assert ens_std.num_boost_round == 1500
+    assert ens_std.early_stopping_rounds == 75
+
+    ens_auto = flc.DiverseEnsemble(preset="automl")
+    assert ens_auto.num_boost_round == 2500
+    assert ens_auto.early_stopping_rounds == 100
+
+    ens_custom = flc.DiverseEnsemble(preset="automl", num_boost_round=123, early_stopping_rounds=17)
+    assert ens_custom.num_boost_round == 123
+    assert ens_custom.early_stopping_rounds == 17
+
+    auto_specs = flc.default_diverse_specs(task="binary", preset="automl")
+    slow_specs = [sp for sp in auto_specs if sp.name == "gbdt_slow_lr015"]
+    assert len(slow_specs) == 1
+    assert slow_specs[0].num_boost_round == 4000
+    assert slow_specs[0].early_stopping_rounds == 120
+
+
+class _DummyRidgeExternal:
+    """Deterministic zero-dependency external model implementing the ExternalModelSpec protocol."""
+
+    def __init__(self, *, task: str, seed: int, alpha: float = 1.0) -> None:
+        self.task = task
+        self.seed = seed
+        self.alpha = alpha
+        self.w_: np.ndarray = np.empty(0, dtype=np.float64)
+        self.b_: float = 0.0
+
+    def fit(self, X_train, y_train, *, X_val=None, y_val=None):
+        X64 = np.asarray(X_train, dtype=np.float64)
+        y64 = np.asarray(y_train, dtype=np.float64).ravel()
+        xm = X64.mean(axis=0)
+        ym = float(y64.mean())
+        Xc = X64 - xm
+        gram = Xc.T @ Xc + self.alpha * np.eye(X64.shape[1])
+        self.w_ = np.linalg.solve(gram, Xc.T @ (y64 - ym))
+        self.b_ = ym - float(xm @ self.w_)
+        return self
+
+    def predict_raw(self, X):
+        raw = np.asarray(X, dtype=np.float64) @ self.w_ + self.b_
+        if self.task == "binary":
+            p = np.clip(raw, 1e-4, 1.0 - 1e-4)
+            return np.log(p / (1.0 - p))
+        return raw
+
+
+@pytest.mark.parametrize("task", ["binary", "regression"])
+def test_diverse_ensemble_external_model_spec_integration(task):
+    """ExternalModelSpec candidates train on the exact same K folds, participate in selection, and predict cleanly."""
+    X, y = _make_synthetic(n=600, f=8, task=task, seed=321)
+    if task == "regression":
+        y = (2.0 * X[:, 0] - 1.5 * X[:, 1] + 0.8 * X[:, 2] + 0.2 * np.sin(X[:, 3]) + 0.1 * y).astype(np.float32)
+    else:
+        y = (2.0 * X[:, 0] - 1.5 * X[:, 1] + 0.8 * X[:, 2] > 0.0).astype(np.float32)
+
+    specs = [
+        flc.ModelSpec(name="shallow_gbdt", params={"num_leaves": 7, "learning_rate": 0.08}),
+    ]
+    ext = [
+        flc.ExternalModelSpec(
+            name="linear_ext",
+            factory=lambda *, task, seed: _DummyRidgeExternal(task=task, seed=seed, alpha=0.5),
+            family_type="linear",
+        )
+    ]
+    ens = flc.DiverseEnsemble(
+        task=task,
+        specs=specs,
+        external_models=ext,
+        nfold=3,
+        num_boost_round=20,
+        early_stopping_rounds=0,
+        selector="mean",
+        include_oblique=False,
+        device_type="cpu",
+        seed=11,
+    ).fit(X[:500], y[:500])
+
+    assert ens.oof_raw_ is not None
+    assert ens.oof_raw_.shape == (500, 2)
+    assert len(ens.family_stats_) == 2
+    assert ens.family_stats_[1]["name"] == "linear_ext"
+    assert ens.family_stats_[1]["boosting"] == "linear"
+    assert len(ens.selected_external_models_) == 1
+
+    with pytest.raises(flc.basic.FalcataError, match="external/neural"):
+        ens.to_booster()
+
+    preds = ens.predict(X[500:])
+    assert preds.shape == (100,)
+    assert np.all(np.isfinite(preds))
+    if task == "binary":
+        assert float(np.mean((preds > 0.5) == (y[500:] > 0.5))) > 0.85
+        ens.select(method="nn_ridge")
+        p_prob = ens.predict(X[500:])
+        assert np.all((p_prob > 0.0) & (p_prob < 1.0))
+        ens.select(method="rank_mean")
+        p_rank = ens.predict(X[500:])
+        assert p_rank.shape == (100,)
+    else:
+        rmse = float(np.sqrt(np.mean((preds - y[500:]) ** 2)))
+        assert rmse < 1.0
+
+    # If external column gets zero weight, single native Booster export still succeeds!
+    ens.oof_raw_[:, 1] = 0.0
+    ens.select(method="best")
+    assert len(ens.selected_external_models_) == 0
+    bst = ens.to_booster()
+    np.testing.assert_allclose(ens.predict(X[500:]), bst.predict(X[500:]), rtol=1e-12, atol=1e-12)
+
+
+@pytest.mark.parametrize(
+    ("task", "l2_model", "passthrough", "blend"),
+    [
+        ("binary", "gbdt", False, True),
+        ("binary", "gbdt", True, False),
+        ("binary", "logistic", False, True),
+        ("regression", "gbdt", True, True),
+        ("regression", "ridge", False, False),
+    ],
+)
+def test_diverse_ensemble_layer2_stacker(task, l2_model, passthrough, blend):
+    """Leak-free Layer-2 stacker (gbdt/logistic/ridge, with/without passthrough and L1+L2 blend) works end-to-end."""
+    X, y = _make_synthetic(n=800, f=8, task=task, seed=404)
+    if passthrough and l2_model == "gbdt":
+        pd = pytest.importorskip("pandas")
+        df = pd.DataFrame(X, columns=[f"f{i}" for i in range(X.shape[1])])
+        df["cat0"] = pd.Categorical((X[:, 0] > 0.0).astype(int))
+        X_tr, X_te = df.iloc[:640], df.iloc[640:]
+    else:
+        X_tr, X_te = X[:640], X[640:]
+    y_tr, y_te = y[:640], y[640:]
+
+    specs = [
+        flc.ModelSpec(name="gbdt_a", params={"num_leaves": 15, "learning_rate": 0.08}),
+        flc.ModelSpec(name="et_b", params={"extra_trees": True, "num_leaves": 31, "learning_rate": 0.08}),
+    ]
+    ens = flc.DiverseEnsemble(
+        task=task,
+        specs=specs,
+        nfold=3,
+        num_boost_round=25,
+        early_stopping_rounds=10,
+        selector="nn_logistic" if task == "binary" else "nn_ridge",
+        include_oblique=False,
+        device_type="cpu",
+        seed=23,
+        stack_layer2=True,
+        layer2_model=l2_model,
+        layer2_passthrough=passthrough,
+        layer2_blend=blend,
+        layer2_params={"num_iterations": 30, "early_stopping_rounds": 10} if l2_model == "gbdt" else None,
+    ).fit(X_tr, y_tr)
+
+    assert ens._layer2_fitted_ is True
+    assert ens.layer2_oof_ is not None
+    assert ens.layer2_oof_.shape == (len(y_tr),)
+    assert np.all(np.isfinite(ens.layer2_oof_))
+    assert ens.layer2_oof_metric_ is not None
+    assert np.isfinite(ens.layer2_oof_metric_)
+    assert ens.timings_["layer2_s"] >= 0.0
+    if blend:
+        assert ens.layer2_blend_selection_ is not None
+        assert ens.layer2_blend_oof_metric_ is not None
+        assert ens.layer2_blend_oof_metric_ <= min(ens.selection_.oof_metric, ens.layer2_oof_metric_) + 1e-2
+
+    with pytest.raises(flc.basic.FalcataError, match="stack_layer2"):
+        ens.to_booster()
+
+    preds = ens.predict(X_te)
+    raw_preds = ens.predict(X_te, raw_score=True)
+    assert preds.shape == (len(y_te),)
+    assert np.all(np.isfinite(preds))
+    assert np.all(np.isfinite(raw_preds))
+    if task == "binary":
+        assert np.all((preds >= 0.0) & (preds <= 1.0))
+        np.testing.assert_allclose(preds, 1.0 / (1.0 + np.exp(-raw_preds)), rtol=1e-10, atol=1e-10)
+        assert float(np.mean((preds > 0.5) == (y_te > 0.5))) > 0.78
+    else:
+        np.testing.assert_allclose(preds, raw_preds, rtol=1e-12, atol=1e-12)
+        assert float(np.sqrt(np.mean((preds - y_te) ** 2))) < 1.5
+
+
+def test_diverse_ensemble_neural_tabm_optional_torch():
+    """TabularTabM integrates seamlessly when PyTorch is installed and raises a clear ImportError when absent."""
+    from falcata.neural_tabular import is_torch_available  # noqa: PLC0415
+
+    X, y = _make_synthetic(n=500, f=6, task="binary", seed=808)
+    specs = [flc.ModelSpec(name="gbdt_a", params={"num_leaves": 15, "learning_rate": 0.1})]
+    ens = flc.DiverseEnsemble(
+        task="binary",
+        specs=specs,
+        nfold=3,
+        num_boost_round=15,
+        early_stopping_rounds=0,
+        include_oblique=False,
+        include_neural=True,
+        neural_params={"k": 4, "d_block": 32, "n_blocks": 1, "max_epochs": 6, "patience": 3, "device": "cpu"},
+        device_type="cpu",
+        seed=5,
+    )
+    if not is_torch_available():
+        with pytest.raises(ImportError, match="PyTorch"):
+            ens.fit(X[:400], y[:400])
+        return
+
+    ens.fit(X[:400], y[:400])
+    assert ens.oof_raw_ is not None
+    assert ens.oof_raw_.shape == (400, 2)
+    assert ens.family_stats_[1]["name"] == "tabm_neural"
+    assert ens.family_stats_[1]["boosting"] == "neural"
+    preds = ens.predict(X[400:])
+    assert preds.shape == (100,)
+    assert np.all((preds > 0.0) & (preds < 1.0))
+    assert float(np.mean((preds > 0.5) == (y[400:] > 0.5))) > 0.75

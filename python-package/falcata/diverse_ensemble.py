@@ -4,7 +4,7 @@
 import ctypes
 import time
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
 
@@ -24,6 +24,7 @@ from .oblique import ObliquePool
 
 __all__ = [
     "ModelSpec",
+    "ExternalModelSpec",
     "SelectionResult",
     "DiverseEnsemble",
     "default_diverse_specs",
@@ -40,6 +41,20 @@ class ModelSpec:
     num_boost_round: Optional[int] = None
     oblique: bool = False
     early_stopping_rounds: Optional[int] = None
+
+
+@dataclass
+class ExternalModelSpec:
+    """Configuration for a pluggable non-tree candidate (e.g., TabM neural net or custom estimator).
+
+    ``factory`` is invoked once per CV fold as ``factory(task=task, seed=fold_seed)`` and must return
+    an estimator implementing ``fit(X_train, y_train, X_val=..., y_val=...)`` and
+    ``predict_raw(X) -> np.ndarray`` (raw log-odds margins for binary, target scale for regression).
+    """
+
+    name: str
+    factory: Callable[..., Any]
+    family_type: str = "external"
 
 
 @dataclass
@@ -471,6 +486,22 @@ def default_diverse_specs(
                     },
                 ),
                 ModelSpec(
+                    name="gbdt_slow_lr015",
+                    params={
+                        "boosting": "gbdt",
+                        "max_depth": 8,
+                        "num_leaves": 63,
+                        "learning_rate": 0.015,
+                        "feature_fraction": 0.7,
+                        "bagging_fraction": 0.85,
+                        "bagging_freq": 1,
+                        "min_data_in_leaf": 20,
+                        "lambda_l2": 3.0,
+                    },
+                    num_boost_round=4000,
+                    early_stopping_rounds=120,
+                ),
+                ModelSpec(
                     name="gbdt_stumps_d3",
                     params={
                         "boosting": "gbdt",
@@ -889,15 +920,116 @@ def select_ensemble_weights(
     )
 
 
+def _fit_l2_ridge_linear(
+    X: np.ndarray,
+    y: np.ndarray,
+    alpha: float,
+) -> Tuple[np.ndarray, float]:
+    """Closed-form L2 ridge regression with unpenalized intercept in pure NumPy."""
+    X64 = np.asarray(X, dtype=np.float64)
+    y64 = np.asarray(y, dtype=np.float64).ravel()
+    n, d = X64.shape
+    x_mean = np.mean(X64, axis=0)
+    y_mean = float(np.mean(y64))
+    Xc = X64 - x_mean[None, :]
+    yc = y64 - y_mean
+    gram = Xc.T @ Xc
+    gram[np.diag_indices(d)] += max(float(alpha) * float(n), 1e-10)
+    rhs = Xc.T @ yc
+    w = np.linalg.solve(gram, rhs)
+    b = y_mean - float(x_mean @ w)
+    return w, b
+
+
+def _fit_l2_logistic_linear(
+    X: np.ndarray,
+    y: np.ndarray,
+    alpha: float,
+    *,
+    max_iter: int = 50,
+    tol: float = 1e-7,
+) -> Tuple[np.ndarray, float]:
+    """Damped Newton / IRLS L2-regularized logistic regression with unpenalized intercept in pure NumPy."""
+    X64 = np.asarray(X, dtype=np.float64)
+    y64 = (np.asarray(y, dtype=np.float64).ravel() > 0.0).astype(np.float64)
+    n, d = X64.shape
+    x_mean = np.mean(X64, axis=0)
+    x_std = np.std(X64, axis=0)
+    x_std = np.where(x_std > 1e-8, x_std, 1.0)
+    Xs = (X64 - x_mean[None, :]) / x_std[None, :]
+    Xa = np.column_stack([Xs, np.ones(n, dtype=np.float64)])
+
+    p0 = float(np.clip(np.mean(y64), 1e-6, 1.0 - 1e-6))
+    theta = np.zeros(d + 1, dtype=np.float64)
+    theta[d] = float(np.log(p0 / (1.0 - p0)))
+    lam = max(float(alpha), 1e-10)
+
+    def _obj(th: np.ndarray) -> float:
+        z = Xa @ th
+        sp = np.where(z >= 0.0, z + np.log1p(np.exp(-np.abs(z))), np.log1p(np.exp(-np.abs(z))))
+        return float(np.mean(sp - y64 * z) + 0.5 * lam * np.sum(th[:d] ** 2))
+
+    cur_loss = _obj(theta)
+    reg = np.full(d + 1, lam, dtype=np.float64)
+    reg[d] = 1e-10
+    for _ in range(max_iter):
+        z = Xa @ theta
+        p = _stable_sigmoid(z)
+        grad = (Xa.T @ (p - y64)) / float(n)
+        grad[:d] += lam * theta[:d]
+        if float(np.max(np.abs(grad))) < tol:
+            break
+        w_diag = np.maximum(p * (1.0 - p), 1e-7)
+        H = (Xa.T * w_diag[None, :]) @ Xa / float(n)
+        H[np.diag_indices(d + 1)] += reg
+        try:
+            step = np.linalg.solve(H, grad)
+        except np.linalg.LinAlgError:
+            break
+        # Backtracking line search for guaranteed descent.
+        eta = 1.0
+        for _ in range(15):
+            cand = theta - eta * step
+            cand_loss = _obj(cand)
+            if cand_loss <= cur_loss + 1e-12:
+                theta = cand
+                cur_loss = cand_loss
+                break
+            eta *= 0.5
+        else:
+            break
+        if float(np.max(np.abs(eta * step))) < tol:
+            break
+
+    w = theta[:d] / x_std
+    b = float(theta[d] - np.dot(x_mean, w))
+    return w, b
+
+
+def _slice_rows(X: Any, mask: np.ndarray) -> Any:
+    if PANDAS_INSTALLED and isinstance(X, pd_DataFrame):
+        return X.iloc[mask]
+    return X[mask]
+
+
+def _default_rounds_for_preset(preset: str) -> Tuple[int, int]:
+    if preset == "automl":
+        return 2500, 100
+    if preset == "standard":
+        return 1500, 75
+    return 500, 50
+
+
 class DiverseEnsemble:
-    """Fit a diverse zoo of GPU tree families, select an optimal sparse subset, and compile into a native Booster.
+    """Fit a diverse zoo of GPU tree families (plus optional neural/external models and Layer-2 stacker).
 
     Trains GBDT, Extra-Trees GBDT, DART, Random Forest (RF), Extremely Randomized Forest (ERT),
     ``cat_random_search``, and optional ``ObliquePool`` sparse oblique tree families across K CV folds
-    sharing a single GPU Dataset per feature space. Out-of-fold predictions feed native C++ selectors
-    (Non-Negative Ridge, Non-Negative L2 Logistic, Caruana Greedy, Top-K, Best, Mean), and surviving
-    non-zero-weight families compile into pruned native ``Booster`` object(s) with zero-weight models
-    dropped completely.
+    sharing a single GPU Dataset. Optionally fits pluggable non-tree candidates (``external_models`` or
+    the built-in GPU ``TabularTabM`` via ``include_neural=True``) on the exact same K folds, selects
+    an optimal sparse subset via native C++ selectors (Non-Negative Ridge, Non-Negative L2 Logistic,
+    Caruana Greedy, Top-K, Best, Mean), and optionally trains a leak-free Layer-2 stacker
+    (``stack_layer2=True``).
     """
 
     def __init__(
@@ -908,8 +1040,8 @@ class DiverseEnsemble:
         preset: str = "standard",
         base_params: Optional[Dict[str, Any]] = None,
         nfold: int = 5,
-        num_boost_round: int = 500,
-        early_stopping_rounds: int = 50,
+        num_boost_round: Optional[int] = None,
+        early_stopping_rounds: Optional[int] = None,
         selector: str = "nn_logistic",
         include_oblique: bool = True,
         oblique_projections: int = 128,
@@ -917,6 +1049,14 @@ class DiverseEnsemble:
         batch_mode: str = "by_family",
         device_type: str = "cuda",
         seed: int = 42,
+        external_models: Optional[Sequence[ExternalModelSpec]] = None,
+        include_neural: bool = False,
+        neural_params: Optional[Dict[str, Any]] = None,
+        stack_layer2: bool = False,
+        layer2_model: str = "gbdt",
+        layer2_passthrough: bool = False,
+        layer2_blend: bool = True,
+        layer2_params: Optional[Dict[str, Any]] = None,
     ):
         if task not in ("binary", "regression"):
             raise ValueError(f"task must be 'binary' or 'regression', got {task!r}")
@@ -924,13 +1064,18 @@ class DiverseEnsemble:
             raise ValueError(f"batch_mode must be 'by_family' or 'all_at_once', got {batch_mode!r}")
         if nfold < 2:
             raise ValueError(f"nfold must be >= 2, got {nfold}")
+        if layer2_model not in ("gbdt", "logistic", "ridge"):
+            raise ValueError(f"layer2_model must be 'gbdt', 'logistic', or 'ridge', got {layer2_model!r}")
+        if task == "regression" and layer2_model == "logistic":
+            raise ValueError("layer2_model='logistic' is only valid for task='binary'; use 'gbdt' or 'ridge'.")
+        def_rounds, def_es = _default_rounds_for_preset(preset)
         self.task = task
         self.specs_input = list(specs) if specs is not None else None
         self.preset = preset
         self.base_params = dict(base_params) if base_params is not None else {}
         self.nfold = int(nfold)
-        self.num_boost_round = int(num_boost_round)
-        self.early_stopping_rounds = int(early_stopping_rounds)
+        self.num_boost_round = int(num_boost_round) if num_boost_round is not None else def_rounds
+        self.early_stopping_rounds = int(early_stopping_rounds) if early_stopping_rounds is not None else def_es
         self.selector = selector
         self.include_oblique = bool(include_oblique)
         self.oblique_projections = int(oblique_projections)
@@ -945,9 +1090,23 @@ class DiverseEnsemble:
         self.batch_mode = batch_mode
         self.device_type = device_type
         self.seed = int(seed)
+        self.external_models_input: List[ExternalModelSpec] = (
+            list(external_models) if external_models is not None else []
+        )
+        self.include_neural = bool(include_neural)
+        self.neural_params: Dict[str, Any] = dict(neural_params) if neural_params is not None else {}
+        self.stack_layer2 = bool(stack_layer2)
+        self.layer2_model = layer2_model
+        self.layer2_passthrough = bool(layer2_passthrough)
+        self.layer2_blend = bool(layer2_blend)
+        self.layer2_params: Dict[str, Any] = dict(layer2_params) if layer2_params is not None else {}
 
         self.specs_: List[ModelSpec] = []
+        self.external_specs_: List[ExternalModelSpec] = []
         self.family_boosters_: List[List[Booster]] = []
+        self.external_models_: List[List[Any]] = []
+        self.selected_external_models_: List[Tuple[List[Any], float]] = []
+        self._external_only_intercept_: float = 0.0
         self.oof_raw_: Optional[np.ndarray] = None
         self.fold_ids_: Optional[np.ndarray] = None
         self.y_train_: Optional[np.ndarray] = None
@@ -956,12 +1115,21 @@ class DiverseEnsemble:
         self._oblique_num_cols: Optional[List[Any]] = None
         self._n_raw_features: Optional[int] = None
         self._is_dataframe: bool = False
+        self._unified_feature_space_: bool = False
         self.unified_booster_: Optional[Booster] = None
         self.selected_uses_oblique_: bool = False
         self.raw_booster_: Optional[Booster] = None
         self.oblique_booster_: Optional[Booster] = None
         self.raw_prob_boosters_: List[Tuple[Booster, float]] = []
         self.oblique_prob_boosters_: List[Tuple[Booster, float]] = []
+        self._l1_family_boosters_: List[Booster] = []
+        self._layer2_fitted_: bool = False
+        self.layer2_booster_: Optional[Booster] = None
+        self.layer2_linear_: Optional[Tuple[np.ndarray, float]] = None
+        self.layer2_oof_: Optional[np.ndarray] = None
+        self.layer2_oof_metric_: Optional[float] = None
+        self.layer2_blend_selection_: Optional[SelectionResult] = None
+        self.layer2_blend_oof_metric_: Optional[float] = None
         self.timings_: Dict[str, Any] = {}
         self.family_stats_: List[Dict[str, Any]] = []
         self.total_trees_trained_: int = 0
@@ -1286,14 +1454,39 @@ class DiverseEnsemble:
         raw_indices = [i for i, sp in enumerate(self.specs_) if not sp.oblique]
         oblique_indices = [i for i, sp in enumerate(self.specs_) if sp.oblique]
 
-        m_total = len(self.specs_)
+        # Build external/neural candidate specs (trained on the exact same K folds after tree families).
+        ext_specs: List[ExternalModelSpec] = list(self.external_models_input)
+        if self.include_neural:
+            neural_cfg = dict(self.neural_params)
+            neural_cfg.setdefault("device", "cuda" if self.device_type == "cuda" else "cpu")
+
+            def _make_tabm(*, task: str, seed: int, _cfg: Dict[str, Any] = neural_cfg) -> Any:
+                from .neural_tabular import TabularTabM  # noqa: PLC0415
+
+                return TabularTabM(task=task, seed=seed, **_cfg)
+
+            ext_specs.append(ExternalModelSpec(name="tabm_neural", factory=_make_tabm, family_type="neural"))
+        self.external_specs_ = ext_specs
+
+        m_tree = len(self.specs_)
+        m_ext = len(self.external_specs_)
+        m_total = m_tree + m_ext
         oof_raw = np.empty((n_rows, m_total), dtype=np.float64)
-        self.family_boosters_ = [[] for _ in range(m_total)]
+        self.family_boosters_ = [[] for _ in range(m_tree)]
+        self.external_models_ = [[] for _ in range(m_ext)]
         self.family_stats_ = [{} for _ in range(m_total)]
         self.oblique_pool_ = None
         self._oblique_num_cols = None
         self._n_raw_features = int(X.shape[1]) if hasattr(X, "shape") and len(X.shape) == 2 else None
         self._unified_feature_space_ = True
+        self._l1_family_boosters_ = []
+        self._layer2_fitted_ = False
+        self.layer2_booster_ = None
+        self.layer2_linear_ = None
+        self.layer2_oof_ = None
+        self.layer2_oof_metric_ = None
+        self.layer2_blend_selection_ = None
+        self.layer2_blend_oof_metric_ = None
 
         # Fit optional multi-scale ObliquePool once and build ONE unified Dataset shared by BOTH raw
         # (masked to raw columns only) and oblique families via per-member feature masks.
@@ -1321,23 +1514,25 @@ class DiverseEnsemble:
                         early_stopping_rounds=self.specs_[si].early_stopping_rounds,
                     )
                 oblique_indices = []
-                raw_indices = list(range(m_total))
+                raw_indices = list(range(m_tree))
 
-        t_ds = time.perf_counter()
-        ds_unified = Dataset(X_train_unified, label=y_arr, params=base_params, free_raw_data=True).construct()
-        ds_raw_s = time.perf_counter() - t_ds
+        ds_raw_s = 0.0
+        train_total_s = 0.0
+        if m_tree > 0:
+            t_ds = time.perf_counter()
+            ds_unified = Dataset(X_train_unified, label=y_arr, params=base_params, free_raw_data=True).construct()
+            ds_raw_s = time.perf_counter() - t_ds
 
-        if self.oblique_pool_ is not None and raw_indices:
-            n_total_feats = ds_unified.num_feature()
-            n_raw_feats = n_total_feats - self.oblique_pool_.num_projections
-            raw_mask = np.zeros(n_total_feats, dtype=np.uint8)
-            raw_mask[:n_raw_feats] = 1
-            ob_mask = np.ones(n_total_feats, dtype=np.uint8)
-            spec_feature_masks = {i: (ob_mask if sp.oblique else raw_mask) for i, sp in enumerate(self.specs_)}
+            if self.oblique_pool_ is not None and raw_indices:
+                n_total_feats = ds_unified.num_feature()
+                n_raw_feats = n_total_feats - self.oblique_pool_.num_projections
+                raw_mask = np.zeros(n_total_feats, dtype=np.uint8)
+                raw_mask[:n_raw_feats] = 1
+                ob_mask = np.ones(n_total_feats, dtype=np.uint8)
+                spec_feature_masks = {i: (ob_mask if sp.oblique else raw_mask) for i, sp in enumerate(self.specs_)}
 
-        t_train_all = time.perf_counter()
-        all_indices = list(range(m_total))
-        if all_indices:
+            t_train_all = time.perf_counter()
+            all_indices = list(range(m_tree))
             bst_all, oof_all, st_all = self._train_group(
                 all_indices,
                 ds_unified,
@@ -1350,7 +1545,55 @@ class DiverseEnsemble:
                 self.family_boosters_[si] = bst_all[pos]
                 oof_raw[:, si] = oof_all[:, pos]
                 self.family_stats_[si] = st_all[pos]
-        train_total_s = time.perf_counter() - t_train_all
+            train_total_s = time.perf_counter() - t_train_all
+
+        # 2. Train optional external / neural candidates on the exact same K CV folds.
+        train_external_s = 0.0
+        if m_ext > 0:
+            t_ext_all = time.perf_counter()
+            fold_masks = [fids == f for f in range(self.nfold)]
+            for ext_i, ext_sp in enumerate(self.external_specs_):
+                t_e = time.perf_counter()
+                ext_oof = np.empty(n_rows, dtype=np.float64)
+                fold_models: List[Any] = []
+                for f in range(self.nfold):
+                    val_mask = fold_masks[f]
+                    tr_mask = ~val_mask
+                    model = ext_sp.factory(task=self.task, seed=self.seed + 5000 + ext_i * 100 + f)
+                    model.fit(
+                        _slice_rows(X, tr_mask),
+                        y_arr[tr_mask],
+                        X_val=_slice_rows(X, val_mask),
+                        y_val=y_arr[val_mask],
+                    )
+                    pred_val = np.asarray(model.predict_raw(_slice_rows(X, val_mask)), dtype=np.float64).ravel()
+                    if pred_val.shape[0] != int(np.sum(val_mask)):
+                        raise ValueError(
+                            f"External model {ext_sp.name!r} returned {pred_val.shape[0]} predictions "
+                            f"for validation fold {f} with {int(np.sum(val_mask))} rows."
+                        )
+                    # Convert standard logit margin to base_sigmoid scale if base_params customized sigmoid.
+                    if self.task == "binary" and base_sigmoid != 1.0:
+                        pred_val = pred_val / base_sigmoid
+                    ext_oof[val_mask] = pred_val
+                    fold_models.append(model)
+                dt_e = time.perf_counter() - t_e
+                col_idx = m_tree + ext_i
+                self.external_models_[ext_i] = fold_models
+                oof_raw[:, col_idx] = ext_oof
+                self.family_stats_[col_idx] = {
+                    "name": ext_sp.name,
+                    "boosting": ext_sp.family_type,
+                    "extra_trees": False,
+                    "oblique": False,
+                    "train_s": float(dt_e),
+                    "trees_trained": 0,
+                    "effective_trees": 0,
+                    "trees_per_sec": 0.0,
+                    "peak_vram_mb": 0.0,
+                }
+            train_external_s = time.perf_counter() - t_ext_all
+
         train_raw_s = sum(float(self.family_stats_[si].get("train_s", 0.0)) for si in raw_indices)
         train_oblique_s = sum(float(self.family_stats_[si].get("train_s", 0.0)) for si in oblique_indices)
 
@@ -1362,11 +1605,18 @@ class DiverseEnsemble:
             )
         self.total_trees_trained_ = sum(int(st.get("trees_trained", 0)) for st in self.family_stats_)
 
-        # 3. Fit selector & compile winning sparse subset into ONE pruned native Booster.
+        # 3. Fit Layer-1 selector & compile winning sparse subset into pruned native Booster(s).
         sel_method = self.selector
         if self.task == "regression" and sel_method in ("nn_logistic", "nn_logistic_simplex"):
             sel_method = "nn_ridge"
         self.select(method=sel_method, alphas=alphas)
+
+        # 4. Optional leak-free K-fold Layer-2 stacker over Layer-1 OOF (+ optional raw feature passthrough).
+        layer2_s = 0.0
+        if self.stack_layer2:
+            t_l2 = time.perf_counter()
+            self._fit_layer2(X, fids, base_params, alphas=alphas)
+            layer2_s = time.perf_counter() - t_l2
 
         self.timings_ = {
             "dataset_build_s": float(ds_raw_s),
@@ -1374,12 +1624,180 @@ class DiverseEnsemble:
             "oblique_dataset_build_s": float(ds_oblique_s),
             "train_raw_s": float(train_raw_s),
             "train_oblique_s": float(train_oblique_s),
-            "train_total_s": float(train_total_s),
+            "train_external_s": float(train_external_s),
+            "train_total_s": float(train_total_s + train_external_s),
             "selector_s": float(self.selection_.fit_time_s) if self.selection_ is not None else 0.0,
+            "layer2_s": float(layer2_s),
             "compile_s": float(self.timings_.get("compile_s", 0.0)),
             "total_s": float(time.perf_counter() - t_total),
         }
         return self
+
+    def _compute_l1_oof_raw(self) -> np.ndarray:
+        """Compute Layer-1 selected OOF predictions in raw margin (or target) space."""
+        assert self.oof_raw_ is not None
+        assert self.selection_ is not None
+        sig_scale = float(self.base_params.get("sigmoid", 1.0)) if self.task == "binary" else 1.0
+        res = self.selection_
+        if res.prediction_space == "raw":
+            return (self.oof_raw_ * sig_scale) @ res.weights + res.intercept
+        if res.prediction_space == "prob":
+            probs = np.clip(_stable_sigmoid(self.oof_raw_ * sig_scale) @ res.weights + res.intercept, 1e-7, 1.0 - 1e-7)
+            return np.log(probs / (1.0 - probs))
+        ranks = _rank_normalize_cols(self.oof_raw_) @ res.weights
+        p_r = np.clip(ranks, 1e-6, 1.0 - 1e-6)
+        return np.log(p_r / (1.0 - p_r))
+
+    def _build_layer2_features(self, Z_l1: np.ndarray, X_raw: Any) -> Any:
+        Z64 = np.ascontiguousarray(Z_l1, dtype=np.float64)
+        if not self.layer2_passthrough:
+            return Z64
+        if PANDAS_INSTALLED and isinstance(X_raw, pd_DataFrame):
+            if self.layer2_model in ("logistic", "ridge"):
+                cat_cols = [c for c in X_raw.columns if str(X_raw[c].dtype) in ("category", "object", "string")]
+                if cat_cols:
+                    raise ValueError(
+                        f"layer2_model={self.layer2_model!r} with layer2_passthrough=True does not support "
+                        f"categorical columns ({cat_cols[:3]}); use layer2_model='gbdt' instead."
+                    )
+                return np.hstack([Z64, X_raw.to_numpy(dtype=np.float64, copy=False)])
+            import pandas as pd  # noqa: PLC0415
+
+            l1_cols = [f"__l1_oof_{j}" for j in range(Z64.shape[1])]
+            z_df = pd_DataFrame(Z64, index=X_raw.index, columns=l1_cols)
+            return pd.concat([z_df, X_raw], axis=1)
+        return np.hstack([Z64, np.asarray(X_raw, dtype=np.float64)])
+
+    def _fit_layer2_blend(self, *, alphas: Optional[Sequence[float]] = None) -> None:
+        assert self.layer2_oof_ is not None
+        assert self.y_train_ is not None
+        l1_oof = self._compute_l1_oof_raw()
+        sig_scale = float(self.base_params.get("sigmoid", 1.0)) if self.task == "binary" else 1.0
+        l2_oof = self.layer2_oof_ * sig_scale if self.task == "binary" else self.layer2_oof_
+        blend_mat = np.column_stack([l1_oof, l2_oof])
+        blend_method = "nn_logistic" if self.task == "binary" else "nn_ridge"
+        self.layer2_blend_selection_ = select_ensemble_weights(
+            blend_mat,
+            self.y_train_,
+            task=self.task,
+            method=blend_method,
+            fold_ids=self.fold_ids_,
+            alphas=alphas,
+        )
+        self.layer2_blend_oof_metric_ = float(self.layer2_blend_selection_.oof_metric)
+
+    def _fit_layer2(
+        self,
+        X_raw: Any,
+        fids: np.ndarray,
+        base_params: Dict[str, Any],
+        *,
+        alphas: Optional[Sequence[float]] = None,
+    ) -> None:
+        assert self.oof_raw_ is not None
+        assert self.y_train_ is not None
+        sig_scale = float(self.base_params.get("sigmoid", 1.0)) if self.task == "binary" else 1.0
+
+        # Compile 1 merged K-fold Booster per tree family for fast Layer-1 test-time feature generation.
+        self._l1_family_boosters_ = [
+            merge_boosters(
+                bsts,
+                weights=[1.0 / len(bsts)] * len(bsts),
+                use_best_iteration=True,
+                strided_members=False,
+            )
+            for bsts in self.family_boosters_
+        ]
+
+        X_l2 = self._build_layer2_features(self.oof_raw_, X_raw)
+        y_arr = self.y_train_.astype(np.float32)
+
+        if self.layer2_model == "gbdt":
+            l2_params = dict(base_params)
+            l2_params.update(
+                {
+                    "boosting": "gbdt",
+                    "max_depth": 3,
+                    "num_leaves": 7,
+                    "learning_rate": 0.03,
+                    "feature_fraction": 0.85,
+                    "bagging_fraction": 0.85,
+                    "bagging_freq": 1,
+                    "min_data_in_leaf": max(15, min(50, len(y_arr) // 50)),
+                    "lambda_l2": 10.0,
+                    "verbose": -1,
+                }
+            )
+            l2_params.update(_canonicalize_params(self.layer2_params))
+            l2_rounds = int(l2_params.pop("num_iterations", 400))
+            l2_es = int(l2_params.pop("early_stopping_rounds", 40))
+            ds_l2 = Dataset(X_l2, label=y_arr, params=l2_params, free_raw_data=True).construct()
+            ens_l2 = Ensemble(
+                params=l2_params,
+                members=Bags(k=self.nfold, base_seed=self.seed + 7777),
+                num_boost_round=l2_rounds,
+            ).fit(
+                ds_l2,
+                fold_ids=fids,
+                early_stopping_rounds=l2_es,
+                early_stopping_mode="per_fold",
+                return_oof=True,
+                oof_raw_score=True,
+            )
+            assert ens_l2.oof_predictions_ is not None
+            self.layer2_oof_ = np.asarray(ens_l2.oof_predictions_, dtype=np.float64)
+            self.layer2_booster_ = merge_boosters(
+                ens_l2.boosters_,
+                weights=[1.0 / len(ens_l2.boosters_)] * len(ens_l2.boosters_),
+                use_best_iteration=True,
+                strided_members=False,
+            )
+            self.layer2_linear_ = None
+        else:
+            X_l2_mat = np.asarray(X_l2, dtype=np.float64)
+            alpha_grid = (
+                [float(a) for a in alphas] if alphas is not None else [1e-4, 1e-3, 1e-2, 1e-1, 1.0, 10.0, 100.0]
+            )
+            best_loss = float("inf")
+            best_oof: Optional[np.ndarray] = None
+            best_wb: Optional[Tuple[np.ndarray, float]] = None
+            y64 = self.y_train_
+            for a in alpha_grid:
+                oof_a = np.empty(len(y64), dtype=np.float64)
+                fold_ws: List[np.ndarray] = []
+                fold_bs: List[float] = []
+                for f in range(self.nfold):
+                    va = fids == f
+                    tr = ~va
+                    if self.layer2_model == "logistic":
+                        wf, bf = _fit_l2_logistic_linear(X_l2_mat[tr], y64[tr], alpha=a)
+                    else:
+                        wf, bf = _fit_l2_ridge_linear(X_l2_mat[tr], y64[tr], alpha=a)
+                    oof_a[va] = X_l2_mat[va] @ wf + bf
+                    fold_ws.append(wf)
+                    fold_bs.append(bf)
+                loss_a = _eval_oof_loss(oof_a, y64, task=self.task, space="raw")
+                if loss_a < best_loss:
+                    best_loss = loss_a
+                    best_oof = oof_a
+                    best_wb = (np.mean(fold_ws, axis=0), float(np.mean(fold_bs)))
+            assert best_oof is not None
+            assert best_wb is not None
+            # Store in unscaled raw-margin convention when binary sigmoid != 1.0.
+            if self.task == "binary" and sig_scale != 1.0:
+                self.layer2_oof_ = best_oof / sig_scale
+                self.layer2_linear_ = (best_wb[0] / sig_scale, best_wb[1] / sig_scale)
+            else:
+                self.layer2_oof_ = best_oof
+                self.layer2_linear_ = best_wb
+            self.layer2_booster_ = None
+
+        self.layer2_oof_metric_ = _eval_oof_loss(
+            self.layer2_oof_ * sig_scale, self.y_train_, task=self.task, space="raw"
+        )
+        self._layer2_fitted_ = True
+        if self.layer2_blend:
+            self._fit_layer2_blend(alphas=alphas)
 
     def select(
         self,
@@ -1416,11 +1834,14 @@ class DiverseEnsemble:
         self.oblique_booster_ = None
         self.raw_prob_boosters_ = []
         self.oblique_prob_boosters_ = []
+        self.selected_external_models_ = []
+        self._external_only_intercept_ = 0.0
         selected_trees = 0
+        m_tree = len(self.specs_)
 
         if res.prediction_space == "raw":
             # Because raw and oblique families share ONE unified Dataset schema, all surviving
-            # families compile into ONE unified pruned native Booster.
+            # tree families compile into ONE unified pruned native Booster.
             all_bsts: List[Booster] = []
             all_ws: List[float] = []
             any_oblique = False
@@ -1435,6 +1856,11 @@ class DiverseEnsemble:
                 for b in fold_bsts:
                     all_bsts.append(b)
                     all_ws.append(per_fold_w)
+            for ext_i in range(len(self.external_specs_)):
+                w = float(res.weights[m_tree + ext_i])
+                if w != 0.0:
+                    self.selected_external_models_.append((self.external_models_[ext_i], w))
+
             self.selected_uses_oblique_ = any_oblique and self.oblique_pool_ is not None
             if all_bsts:
                 self.unified_booster_ = merge_boosters(
@@ -1445,7 +1871,7 @@ class DiverseEnsemble:
                     intercept=folded_intercept,
                 )
                 selected_trees += self.unified_booster_.num_trees()
-            else:
+            elif not self.selected_external_models_:
                 # All weights are zero: compile an intercept-only 1-tree constant Booster so to_booster() succeeds.
                 template = next((bsts[0] for bsts in self.family_boosters_ if bsts), None)
                 if template is not None:
@@ -1457,6 +1883,11 @@ class DiverseEnsemble:
                         intercept=folded_intercept,
                     )
                     selected_trees += self.unified_booster_.num_trees()
+                else:
+                    self._external_only_intercept_ = folded_intercept
+            else:
+                self._external_only_intercept_ = folded_intercept
+
             if self.selected_uses_oblique_:
                 self.oblique_booster_ = self.unified_booster_
             else:
@@ -1480,10 +1911,16 @@ class DiverseEnsemble:
                     self.oblique_prob_boosters_.append((fam_merged, w))
                 else:
                     self.raw_prob_boosters_.append((fam_merged, w))
+            for ext_i in range(len(self.external_specs_)):
+                w = float(res.weights[m_tree + ext_i])
+                if w != 0.0:
+                    self.selected_external_models_.append((self.external_models_[ext_i], w))
             self.selected_uses_oblique_ = any_oblique and self.oblique_pool_ is not None
 
         self.selected_trees_ = int(selected_trees)
         self.timings_["compile_s"] = float(time.perf_counter() - t_comp)
+        if getattr(self, "_layer2_fitted_", False) and self.layer2_blend:
+            self._fit_layer2_blend(alphas=alphas)
         return res
 
     def _validate_raw_input_width(self, X: Any) -> None:
@@ -1505,6 +1942,16 @@ class DiverseEnsemble:
         """
         if self.selection_ is None:
             raise FalcataError("DiverseEnsemble has not been fitted yet.")
+        if getattr(self, "_layer2_fitted_", False):
+            raise FalcataError(
+                "DiverseEnsemble with stack_layer2=True uses two-stage stacking and cannot be collapsed into "
+                "a single additive Booster; call DiverseEnsemble.predict(X) instead."
+            )
+        if getattr(self, "selected_external_models_", []):
+            raise FalcataError(
+                "Selected ensemble includes non-tree external/neural models with non-zero weight and cannot "
+                "be collapsed into a single native Booster; call DiverseEnsemble.predict(X) instead."
+            )
         if self.selection_.prediction_space != "raw":
             raise FalcataError(
                 f"Selection method {self.selection_.method!r} operates in {self.selection_.prediction_space!r} "
@@ -1539,16 +1986,40 @@ class DiverseEnsemble:
             margin = np.full(len(X), self.selection_.intercept / sig_scale, dtype=np.float64)
         return _stable_sigmoid(sig_scale * margin) if (self.task == "binary" and not raw_score) else margin
 
-    def predict(self, X: Any, *, raw_score: bool = False, **kwargs: Any) -> np.ndarray:
-        """Predict using the compiled, pruned native Booster(s)."""
-        if self.selection_ is None:
-            raise FalcataError("DiverseEnsemble has not been fitted yet.")
-        res = self.selection_
-        sig_scale = float(self.base_params.get("sigmoid", 1.0)) if self.task == "binary" else 1.0
-        if res.prediction_space == "raw":
-            unified = getattr(self, "unified_booster_", None)
-            if unified is None:
+    def _predict_external_family_raw(self, fold_models: List[Any], X: Any, sig_scale: float) -> np.ndarray:
+        preds = [np.asarray(m.predict_raw(X), dtype=np.float64).ravel() for m in fold_models]
+        mean_raw = np.mean(preds, axis=0)
+        if self.task == "binary" and sig_scale != 1.0:
+            mean_raw = mean_raw / sig_scale
+        return mean_raw
+
+    def _predict_layer1_matrix(self, X: Any, sig_scale: float, **kwargs: Any) -> np.ndarray:
+        """Predict raw margins for every Layer-1 family (tree + external) to feed the Layer-2 stacker."""
+        cols: List[np.ndarray] = []
+        any_oblique = any(sp.oblique for sp in self.specs_) and self.oblique_pool_ is not None
+        need_ob_input = any_oblique or (self.oblique_pool_ is not None and bool(kwargs.get("validate_features", False)))
+        X_tree = self._transform_oblique(X) if need_ob_input else X
+        tree_kwargs = kwargs
+        if not need_ob_input and self.oblique_pool_ is not None:
+            self._validate_raw_input_width(X)
+            tree_kwargs = dict(kwargs)
+            tree_kwargs.setdefault("predict_disable_shape_check", True)
+        for bst in self._l1_family_boosters_:
+            cols.append(np.asarray(bst.predict(X_tree, raw_score=True, **tree_kwargs), dtype=np.float64))
+        for fold_models in self.external_models_:
+            cols.append(self._predict_external_family_raw(fold_models, X, sig_scale))
+        return np.column_stack(cols)
+
+    def _predict_layer1_raw(
+        self, X: Any, *, raw_score: bool, sig_scale: float, sel_ext: List[Tuple[List[Any], float]], **kwargs: Any
+    ) -> np.ndarray:
+        unified = getattr(self, "unified_booster_", None)
+        if unified is None and not sel_ext:
+            if self.raw_booster_ is not None or self.oblique_booster_ is not None:
                 return self._predict_legacy_raw(X, raw_score=raw_score, sig_scale=sig_scale, **kwargs)
+            margin = np.full(len(X), getattr(self, "_external_only_intercept_", 0.0), dtype=np.float64)
+            return _stable_sigmoid(sig_scale * margin) if (self.task == "binary" and not raw_score) else margin
+        if unified is not None:
             need_ob_input = getattr(self, "selected_uses_oblique_", False) or (
                 self.oblique_pool_ is not None and bool(kwargs.get("validate_features", False))
             )
@@ -1556,13 +2027,29 @@ class DiverseEnsemble:
                 X_in = self._transform_oblique(X)
                 pred_kwargs = kwargs
             else:
-                # Only axis-aligned trees survived: validate original raw width before skipping ObliquePool transform!
                 X_in = X
                 pred_kwargs = dict(kwargs)
                 if self.oblique_pool_ is not None:
                     self._validate_raw_input_width(X)
                     pred_kwargs.setdefault("predict_disable_shape_check", True)
-            return np.asarray(unified.predict(X_in, raw_score=raw_score, **pred_kwargs), dtype=np.float64)
+            if not sel_ext:
+                return np.asarray(unified.predict(X_in, raw_score=raw_score, **pred_kwargs), dtype=np.float64)
+            margin = np.asarray(unified.predict(X_in, raw_score=True, **pred_kwargs), dtype=np.float64)
+        else:
+            margin = np.full(len(X), getattr(self, "_external_only_intercept_", 0.0), dtype=np.float64)
+
+        for fold_models, w in sel_ext:
+            margin = margin + w * self._predict_external_family_raw(fold_models, X, sig_scale)
+        return _stable_sigmoid(sig_scale * margin) if (self.task == "binary" and not raw_score) else margin
+
+    def _predict_layer1(self, X: Any, *, raw_score: bool = False, **kwargs: Any) -> np.ndarray:
+        assert self.selection_ is not None
+        res = self.selection_
+        sig_scale = float(self.base_params.get("sigmoid", 1.0)) if self.task == "binary" else 1.0
+        sel_ext = getattr(self, "selected_external_models_", [])
+
+        if res.prediction_space == "raw":
+            return self._predict_layer1_raw(X, raw_score=raw_score, sig_scale=sig_scale, sel_ext=sel_ext, **kwargs)
 
         # Probability or rank space
         cols: List[np.ndarray] = []
@@ -1593,6 +2080,10 @@ class DiverseEnsemble:
                     )
                 )
                 ws.append(w)
+        for fold_models, w in sel_ext:
+            ext_raw = self._predict_external_family_raw(fold_models, X, sig_scale)
+            cols.append(ext_raw if res.prediction_space == "rank" else _stable_sigmoid(sig_scale * ext_raw))
+            ws.append(w)
         if not cols:
             if res.prediction_space == "rank":
                 return np.full(len(X), 0.5, dtype=np.float64)
@@ -1604,6 +2095,38 @@ class DiverseEnsemble:
                 np.column_stack(cols) @ np.asarray(ws, dtype=np.float64) + res.intercept, 1e-15, 1.0 - 1e-15
             )
         return (np.log(probs / (1.0 - probs)) / sig_scale) if raw_score else probs
+
+    def predict(self, X: Any, *, raw_score: bool = False, **kwargs: Any) -> np.ndarray:
+        """Predict using the compiled pruned native Booster(s), external models, and optional Layer-2 stacker."""
+        if self.selection_ is None:
+            raise FalcataError("DiverseEnsemble has not been fitted yet.")
+        if not getattr(self, "_layer2_fitted_", False):
+            return self._predict_layer1(X, raw_score=raw_score, **kwargs)
+
+        sig_scale = float(self.base_params.get("sigmoid", 1.0)) if self.task == "binary" else 1.0
+        Z_l1 = self._predict_layer1_matrix(X, sig_scale, **kwargs)
+        X_l2 = self._build_layer2_features(Z_l1, X)
+        if self.layer2_booster_ is not None:
+            l2_raw = np.asarray(self.layer2_booster_.predict(X_l2, raw_score=True), dtype=np.float64)
+        else:
+            assert self.layer2_linear_ is not None
+            w_l2, b_l2 = self.layer2_linear_
+            l2_raw = np.asarray(X_l2, dtype=np.float64) @ w_l2 + b_l2
+
+        if self.layer2_blend and self.layer2_blend_selection_ is not None:
+            l1_raw = self._predict_layer1(X, raw_score=True, **kwargs)
+            b_res = self.layer2_blend_selection_
+            # Blend weights were fit on sig_scale-scaled margins for binary.
+            comb_scaled = (
+                b_res.weights[0] * (l1_raw * sig_scale) + b_res.weights[1] * (l2_raw * sig_scale) + b_res.intercept
+            )
+            if self.task == "binary":
+                return (comb_scaled / sig_scale) if raw_score else _stable_sigmoid(comb_scaled)
+            return comb_scaled
+
+        if self.task == "binary" and not raw_score:
+            return _stable_sigmoid(sig_scale * l2_raw)
+        return l2_raw
 
     def selected_summary(self) -> List[Dict[str, Any]]:
         """Return per-family OOF metrics, weights, tree counts, and training timings sorted by weight."""
