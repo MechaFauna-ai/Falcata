@@ -149,8 +149,17 @@ inline void BuildFoldIds(int64_t num_data,
     }
 
     int64_t min_class_count = num_data;
+    int64_t max_class_count = 0;
     for (const auto& rows : class_rows) {
-      min_class_count = std::min<int64_t>(min_class_count, static_cast<int64_t>(rows.size()));
+      const int64_t sz = static_cast<int64_t>(rows.size());
+      min_class_count = std::min<int64_t>(min_class_count, sz);
+      max_class_count = std::max<int64_t>(max_class_count, sz);
+    }
+    if (max_class_count < static_cast<int64_t>(nfold)) {
+      Log::Fatal(
+          "FLC_BuildFoldIds: nfold=%d cannot be greater than the number of members in each class "
+          "(largest class has only %" PRId64 " members; pass stratified=False for regression)",
+          nfold, max_class_count);
     }
     if (min_class_count < static_cast<int64_t>(nfold)) {
       Log::Warning("The least populated class in y has only %" PRId64 " members, which is less than nfold=%d.",

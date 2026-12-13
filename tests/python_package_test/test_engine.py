@@ -7048,8 +7048,10 @@ def test_native_cv_folds_exact_parity_with_numpy_and_sklearn():
                     expected[te] = f
                 np.testing.assert_array_equal(out, expected)
 
-    # 3. GroupKFold unshuffled bit-exact match with sklearn.model_selection.GroupKFold
-    groups = rng.integers(0, 37, size=400, dtype=np.int64)
+    # 3. GroupKFold unshuffled bit-exact match with sklearn.model_selection.GroupKFold on distinct group sizes
+    # (tie-break order on equal-sized groups depends on sklearn/NumPy sort stability across versions).
+    groups = np.concatenate([np.full(sz, g, dtype=np.int64) for g, sz in enumerate(range(5, 25))])
+    rng.shuffle(groups)
     out = np.empty(len(groups), dtype=np.int32)
     _safe_call(
         _LIB.FLC_BuildFoldIds(

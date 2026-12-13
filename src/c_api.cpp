@@ -2714,9 +2714,9 @@ int FLC_BuildFoldIdsFromDataset(DatasetHandle handle,
     if (boundaries == nullptr || num_queries <= 0) {
       Log::Fatal("FLC_BuildFoldIdsFromDataset: dataset has no query group metadata for group CV");
     }
-    if (static_cast<int64_t>(boundaries[num_queries]) != num_data) {
-      Log::Fatal("FLC_BuildFoldIdsFromDataset: query boundaries end (%d) != num_data (%" PRId64 ")",
-                 boundaries[num_queries], num_data);
+    if (boundaries[0] != 0 || static_cast<int64_t>(boundaries[num_queries]) != num_data) {
+      Log::Fatal("FLC_BuildFoldIdsFromDataset: query boundaries [%d..%d] do not span [0..%" PRId64 "]",
+                 boundaries[0], boundaries[num_queries], num_data);
     }
     std::vector<int64_t> groups(static_cast<size_t>(num_data), 0);
     for (Falcata::data_size_t q = 0; q < num_queries; ++q) {
