@@ -35,6 +35,7 @@
 
 #include <Falcata/utils/ridge_blender.hpp>
 #include <Falcata/utils/row_mult.hpp>
+#include <Falcata/utils/templates.hpp>
 #include <Falcata/utils/tomek_links.hpp>
 #ifdef USE_CUDA
 #include <Falcata/cuda/cuda_row_mult.hpp>
@@ -1714,6 +1715,77 @@ int FLC_BoosterGetEval(BoosterHandle handle,
   API_END();
 }
 
+int FLC_BoosterGetOOBInfo(BoosterHandle handle,
+                          int64_t* out_num_data,
+                          int* out_num_class,
+                          int* out_num_iters) {
+  API_BEGIN();
+  CHECK_NOTNULL(out_num_data);
+  CHECK_NOTNULL(out_num_class);
+  CHECK_NOTNULL(out_num_iters);
+  Booster* ref_booster = reinterpret_cast<Booster*>(handle);
+  auto boosting = ref_booster->GetBoosting();
+  if (boosting->HasOOBPredictions()) {
+    *out_num_data = boosting->GetOOBNumData();
+    *out_num_class = boosting->NumberOfClasses();
+    *out_num_iters = boosting->GetOOBNumIterations();
+  } else {
+    *out_num_data = 0;
+    *out_num_class = boosting->NumberOfClasses();
+    *out_num_iters = 0;
+  }
+  API_END();
+}
+
+int FLC_BoosterGetOOBPredictions(BoosterHandle handle,
+                                 int raw_score,
+                                 double* out_preds,
+                                 int32_t* out_counts) {
+  API_BEGIN();
+  CHECK_NOTNULL(out_preds);
+  Booster* ref_booster = reinterpret_cast<Booster*>(handle);
+  ref_booster->GetBoosting()->GetOOBPredictions(raw_score != 0, out_preds, out_counts);
+  API_END();
+}
+
+int FLC_BoosterGetOOBMask(BoosterHandle handle,
+                          uint8_t* out_bits) {
+  API_BEGIN();
+  CHECK_NOTNULL(out_bits);
+  Booster* ref_booster = reinterpret_cast<Booster*>(handle);
+  ref_booster->GetBoosting()->GetOOBMask(out_bits);
+  API_END();
+}
+
+int FLC_BoosterEvalOOBScore(BoosterHandle handle,
+                            const double* labels,
+                            int64_t num_labels,
+                            const char* metric,
+                            double* out_score) {
+  API_BEGIN();
+  CHECK_NOTNULL(out_score);
+  Booster* ref_booster = reinterpret_cast<Booster*>(handle);
+  *out_score = ref_booster->GetBoosting()->EvalOOBScore(labels, num_labels, metric);
+  API_END();
+}
+
+int FLC_BoosterOOBFeatureImportance(BoosterHandle handle,
+                                    const double* X,
+                                    int64_t num_rows,
+                                    int32_t num_features,
+                                    const double* labels,
+                                    int64_t num_labels,
+                                    const char* metric,
+                                    int n_repeats,
+                                    uint64_t seed,
+                                    double* out_importances) {
+  API_BEGIN();
+  Booster* ref_booster = reinterpret_cast<Booster*>(handle);
+  ref_booster->GetBoosting()->OOBFeatureImportance(
+      X, num_rows, num_features, labels, num_labels, metric, n_repeats, seed, out_importances);
+  API_END();
+}
+
 int FLC_BoosterGetNumPredict(BoosterHandle handle,
                               int data_idx,
                               int64_t* out_len) {
@@ -2400,6 +2472,69 @@ int FLC_RidgeBlendPredict(const double* member_preds,
   API_BEGIN();
   Falcata::RidgeBlendPredict(member_preds, num_rows, num_members, weights, intercept,
                              device_type, out_preds);
+  API_END();
+}
+
+int FLC_ListTemplates(const char* kind,
+                      int64_t buffer_len,
+                      int64_t* out_len,
+                      char* out_str) {
+  API_BEGIN();
+  CHECK_NOTNULL(out_len);
+  const std::string json_str = Falcata::ListTemplatesJson(kind);
+  const int64_t needed = static_cast<int64_t>(json_str.size()) + 1;
+  *out_len = needed;
+  if (out_str != nullptr && buffer_len >= needed) {
+    std::memcpy(out_str, json_str.c_str(), static_cast<size_t>(needed));
+  }
+  API_END();
+}
+
+int FLC_GetTemplateParams(const char* name,
+                          const char* task,
+                          int num_class,
+                          const char* device,
+                          const char* extra_params_json,
+                          int64_t buffer_len,
+                          int64_t* out_len,
+                          char* out_str) {
+  API_BEGIN();
+  CHECK_NOTNULL(out_len);
+  const std::string json_str =
+      Falcata::GetTemplateParamsJson(name, task, num_class, device, extra_params_json);
+  const int64_t needed = static_cast<int64_t>(json_str.size()) + 1;
+  *out_len = needed;
+  if (out_str != nullptr && buffer_len >= needed) {
+    std::memcpy(out_str, json_str.c_str(), static_cast<size_t>(needed));
+  }
+  API_END();
+}
+
+int FLC_GetEnsembleRecipe(const char* name,
+                          const char* task,
+                          int num_class,
+                          int k,
+                          const char* device,
+                          int base_seed,
+                          double subsample,
+                          int num_boost_round,
+                          const char* feature_sampling,
+                          const char* pack,
+                          const char* extra_params_json,
+                          const char* extra_overrides_json,
+                          int64_t buffer_len,
+                          int64_t* out_len,
+                          char* out_str) {
+  API_BEGIN();
+  CHECK_NOTNULL(out_len);
+  const std::string json_str = Falcata::GetEnsembleRecipeJson(
+      name, task, num_class, k, device, base_seed, subsample, num_boost_round,
+      feature_sampling, pack, extra_params_json, extra_overrides_json);
+  const int64_t needed = static_cast<int64_t>(json_str.size()) + 1;
+  *out_len = needed;
+  if (out_str != nullptr && buffer_len >= needed) {
+    std::memcpy(out_str, json_str.c_str(), static_cast<size_t>(needed));
+  }
   API_END();
 }
 

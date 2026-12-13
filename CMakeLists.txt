@@ -772,6 +772,7 @@ set(
       src/io/parser.cpp
       src/io/ridge_blender.cpp
       src/io/sparse_bin.cpp
+      src/io/templates.cpp
       src/io/tomek_links.cpp
       src/io/train_share_states.cpp
       src/metric/dcg_calculator.cpp

@@ -1358,6 +1358,78 @@ FALCATA_C_EXPORT int FLC_RidgeBlendPredict(
     double* out_preds);
 
 /*!
+ * \brief List available versioned hyperparameter templates and ensemble recipes as a JSON array string.
+ * \param kind Filter: ``"all"`` (or NULL), ``"single"``, or ``"ensemble"``
+ * \param buffer_len Length of caller-allocated ``out_str`` buffer
+ * \param[out] out_len Required buffer length including null terminator
+ * \param[out] out_str Buffer receiving UTF-8 JSON array when ``buffer_len >= *out_len``
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_ListTemplates(
+    const char* kind,
+    int64_t buffer_len,
+    int64_t* out_len,
+    char* out_str);
+
+/*!
+ * \brief Resolve a versioned single-model hyperparameter template as a JSON object string.
+ * \param name Template identifier (e.g. ``"better_default@v1"``, ``"benchmark_rank1@v1"``)
+ * \param task Task name: ``"binary"``, ``"regression"``, ``"multiclass"``, or ``"focal"``
+ * \param num_class Class count (<= 0 when unset; >= 2 required for ``"multiclass"``)
+ * \param device Optional ``device_type`` override (NULL or empty to omit)
+ * \param extra_params_json Optional JSON object of extra parameters (keys canonicalized via alias table)
+ * \param buffer_len Length of caller-allocated ``out_str`` buffer
+ * \param[out] out_len Required buffer length including null terminator
+ * \param[out] out_str Buffer receiving UTF-8 JSON object when ``buffer_len >= *out_len``
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_GetTemplateParams(
+    const char* name,
+    const char* task,
+    int num_class,
+    const char* device,
+    const char* extra_params_json,
+    int64_t buffer_len,
+    int64_t* out_len,
+    char* out_str);
+
+/*!
+ * \brief Resolve a versioned heterogeneous ensemble recipe as a JSON object string.
+ * \param name Ensemble recipe identifier (e.g. ``"diverse_ensemble@v1"``)
+ * \param task Single-output task: ``"binary"``, ``"regression"``, or ``"focal"``
+ * \param num_class Optional class count validation (<= 0 when unset)
+ * \param k Number of members in [1, 4096] (-1 for recipe default)
+ * \param device ``device_type`` for ensemble base params (NULL/empty defaults to ``"cuda"``)
+ * \param base_seed Base RNG seed
+ * \param subsample Row subsample fraction in (0, 1] (NaN for recipe default)
+ * \param num_boost_round Boosting rounds per member (-1 for recipe default)
+ * \param feature_sampling ``"per_member"`` (default) or ``"shared_per_iter"``
+ * \param pack ``"bucketed"`` (default) or ``"lockstep"``
+ * \param extra_params_json Optional JSON object of extra base parameters (keys canonicalized via alias table)
+ * \param extra_overrides_json Optional JSON object of extra per-member overrides (keys canonicalized via alias table)
+ * \param buffer_len Length of caller-allocated ``out_str`` buffer
+ * \param[out] out_len Required buffer length including null terminator
+ * \param[out] out_str Buffer receiving UTF-8 JSON object when ``buffer_len >= *out_len``
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_GetEnsembleRecipe(
+    const char* name,
+    const char* task,
+    int num_class,
+    int k,
+    const char* device,
+    int base_seed,
+    double subsample,
+    int num_boost_round,
+    const char* feature_sampling,
+    const char* pack,
+    const char* extra_params_json,
+    const char* extra_overrides_json,
+    int64_t buffer_len,
+    int64_t* out_len,
+    char* out_str);
+
+/*!
  * \brief Refit the tree model using the new data (online learning).
  * \param handle Handle of booster
  * \param leaf_preds Pointer to predicted leaf indices
@@ -1507,6 +1579,81 @@ FALCATA_C_EXPORT int FLC_BoosterGetEval(BoosterHandle handle,
                                           int data_idx,
                                           int* out_len,
                                           double* out_results);
+
+/*!
+ * \brief Query out-of-bag (OOB) prediction dimensions for a Random Forest trained with ``compute_oob=true``.
+ * \param handle Handle of booster
+ * \param[out] out_num_data Number of training rows (0 if OOB is unavailable)
+ * \param[out] out_num_class Number of outputs per row
+ * \param[out] out_num_iters Number of RF iterations recorded in OOB state
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_BoosterGetOOBInfo(BoosterHandle handle,
+                                           int64_t* out_num_data,
+                                           int* out_num_class,
+                                           int* out_num_iters);
+
+/*!
+ * \brief Copy accumulated out-of-bag (OOB) predictions and per-row OOB tree counts.
+ * \param handle Handle of booster
+ * \param raw_score Non-zero to return raw averaged margins instead of converted predictions
+ * \param[out] out_preds Pre-allocated buffer of length ``num_data * num_class`` (row-major; NaN where ``out_counts[r] == 0``)
+ * \param[out] out_counts Pre-allocated buffer of length ``num_data`` (nullable)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_BoosterGetOOBPredictions(BoosterHandle handle,
+                                                  int raw_score,
+                                                  double* out_preds,
+                                                  int32_t* out_counts);
+
+/*!
+ * \brief Copy packed per-iteration OOB row membership bitset (``num_iters * ((num_data + 7) / 8)`` bytes).
+ * \param handle Handle of booster
+ * \param[out] out_bits Pre-allocated byte buffer
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_BoosterGetOOBMask(BoosterHandle handle,
+                                           uint8_t* out_bits);
+
+/*!
+ * \brief Evaluate out-of-bag (OOB) score in C++ over all rows with ``oob_count > 0``.
+ * \param handle Handle of booster
+ * \param labels Optional target label array of length ``num_data`` (NULL to use training labels stored at fit time)
+ * \param num_labels Length of ``labels`` (ignored when ``labels == NULL``)
+ * \param metric Metric name: ``"auto"``, ``"rmse"``, ``"mae"``, ``"auc"``, ``"binary_logloss"``, ``"accuracy"``, or ``"multi_logloss"``
+ * \param[out] out_score Evaluated OOB metric value
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_BoosterEvalOOBScore(BoosterHandle handle,
+                                             const double* labels,
+                                             int64_t num_labels,
+                                             const char* metric,
+                                             double* out_score);
+
+/*!
+ * \brief Compute Breiman / TF-DF out-of-bag permutation feature importance in C++ (OpenMP).
+ * \param handle Handle of booster
+ * \param X Row-major FP64 training feature matrix of shape ``(num_rows, num_features)``
+ * \param num_rows Number of rows (must match OOB training row count)
+ * \param num_features Number of feature columns
+ * \param labels Optional target label array of length ``num_rows`` (NULL to use stored training labels)
+ * \param num_labels Length of ``labels`` (ignored when ``labels == NULL``)
+ * \param metric Metric name (same options as ``FLC_BoosterEvalOOBScore``)
+ * \param n_repeats Number of random permutation repeats per feature (>= 1)
+ * \param seed RNG seed for column permutations
+ * \param[out] out_importances Output array of length ``num_features`` (higher = more important)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_BoosterOOBFeatureImportance(BoosterHandle handle,
+                                                     const double* X,
+                                                     int64_t num_rows,
+                                                     int32_t num_features,
+                                                     const double* labels,
+                                                     int64_t num_labels,
+                                                     const char* metric,
+                                                     int n_repeats,
+                                                     uint64_t seed,
+                                                     double* out_importances);
 
 /*!
  * \brief Get number of predictions for training data and validation data

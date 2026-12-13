@@ -31,6 +31,7 @@ from .imbalance import (
 from .importers import from_catboost, from_xgboost
 from .oblique import ObliquePool
 from .stacking import RidgeBlender
+from .templates import EnsembleRecipe, get_ensemble_recipe, get_template, list_templates
 
 try:
     from .plotting import create_tree_digraph, plot_importance, plot_metric, plot_split_value_histogram, plot_tree
@@ -124,6 +125,10 @@ __all__ = [
     "GroupKFold",
     "Ensemble",
     "RidgeBlender",
+    "EnsembleRecipe",
+    "list_templates",
+    "get_template",
+    "get_ensemble_recipe",
     "merge_boosters",
     "Subsample",
     "Bootstrap",
