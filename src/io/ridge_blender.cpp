@@ -47,6 +47,15 @@ bool SolveSymmetricPseudoinverse(const std::vector<double>& A_in,
     return true;
   }
   std::vector<double> A = A_in;
+  double mat_scale = 0.0;
+  for (double v : A) {
+    mat_scale = std::max(mat_scale, std::fabs(v));
+  }
+  if (!(mat_scale > 0.0)) {
+    return true;
+  }
+  const double rot_cutoff = 1e-15 * mat_scale;
+  const double sweep_tol = 1e-14 * mat_scale;
   std::vector<double> V(static_cast<size_t>(k) * static_cast<size_t>(k), 0.0);
   for (int i = 0; i < k; ++i) {
     V[static_cast<size_t>(i) * k + i] = 1.0;
@@ -61,7 +70,7 @@ bool SolveSymmetricPseudoinverse(const std::vector<double>& A_in,
         if (abs_apq > max_off) {
           max_off = abs_apq;
         }
-        if (abs_apq <= 1e-15) {
+        if (abs_apq <= rot_cutoff) {
           continue;
         }
         const double app = A[static_cast<size_t>(p) * k + p];
@@ -97,7 +106,7 @@ bool SolveSymmetricPseudoinverse(const std::vector<double>& A_in,
         }
       }
     }
-    if (max_off <= 1e-14) {
+    if (max_off <= sweep_tol) {
       break;
     }
   }

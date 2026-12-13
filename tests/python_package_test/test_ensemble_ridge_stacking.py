@@ -106,6 +106,19 @@ def test_ridge_blender_collinear_unconstrained_weights_and_edge_cases():
     np.testing.assert_allclose(b_off.intercept_, 0.0, atol=1e-6)
     np.testing.assert_allclose(b_off.predict(P_off), y_off, rtol=1e-12, atol=1e-6)
 
+    # Small-scale collinear Gram matrix must diagonalize cleanly via scaled Jacobi tolerances.
+    x_tiny = 1e-9 * np.array([1.0, 2.0, 3.0, 4.0], dtype=np.float64)
+    P_tiny = np.column_stack([x_tiny, x_tiny])
+    b_small_scale = flc.RidgeBlender(
+        alphas=0.0,
+        non_negative=False,
+        min_weight=0.0,
+        fit_intercept=False,
+        device="cpu",
+    ).fit(P_tiny, 2.0 * x_tiny)
+    assert b_small_scale.weights_ is not None
+    np.testing.assert_allclose(b_small_scale.weights_, [1.0, 1.0], rtol=1e-10, atol=1e-10)
+
     # K=1, n_rows < cv, and single alpha
     b_tiny = flc.RidgeBlender(alphas=1.0, cv=5, fit_intercept=True, device="cpu").fit(
         np.array([[1.0], [2.0], [3.0]]),
