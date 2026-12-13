@@ -20,10 +20,11 @@ std::string ListTemplatesJson(const char* kind);
 /*!
  * \brief Resolve a versioned single-model hyperparameter template as a JSON object string.
  *
- * \param name       Template identifier (e.g. ``"better_default@v1"``, ``"benchmark_rank1@v1"``).
- * \param task       Learning task: ``"binary"``, ``"regression"``, ``"multiclass"``, or ``"focal"``.
- * \param num_class  Class count (pass <= 0 when unset; required >= 2 for ``"multiclass"``).
- * \param device     Optional ``device_type`` override (nullptr/empty to omit).
+ * \param name              Template identifier (e.g. ``"better_default@v1"``, ``"benchmark_rank1@v1"``).
+ * \param task              Learning task: ``"binary"``, ``"regression"``, ``"multiclass"``, or ``"focal"``.
+ * \param num_class         Class count (pass <= 0 when unset; required >= 2 for ``"multiclass"``).
+ * \param device            Optional ``device_type`` override (nullptr/empty to omit).
+ * \param extra_params_json Optional JSON object of extra parameters (keys canonicalized via alias table).
  * \return Canonical JSON object string of Falcata parameters.
  */
 std::string GetTemplateParamsJson(const char* name,
@@ -38,10 +39,10 @@ std::string GetTemplateParamsJson(const char* name,
  * \param name                 Ensemble recipe identifier (e.g. ``"diverse_ensemble@v1"``).
  * \param task                 Single-output task: ``"binary"``, ``"regression"``, or ``"focal"``.
  * \param num_class            Optional class count validation (pass <= 0 when unset).
- * \param k                    Number of members (pass -1 for recipe default; values <= 0 other than -1 fail).
+ * \param k                    Number of members in [1, 4096] (pass -1 for recipe default).
  * \param device               ``device_type`` for ensemble base params (nullptr/empty defaults to ``"cuda"``).
  * \param base_seed            Base RNG seed for member bags.
- * \param subsample            Row subsample fraction in (0, 1] (pass < 0.0 for recipe default).
+ * \param subsample            Row subsample fraction in (0, 1] (pass NaN for recipe default).
  * \param num_boost_round      Boosting iterations per member (pass -1 for recipe default).
  * \param feature_sampling     ``"per_member"`` (default when nullptr/empty) or ``"shared_per_iter"``.
  * \param pack                 ``"bucketed"`` (default when nullptr/empty) or ``"lockstep"``.

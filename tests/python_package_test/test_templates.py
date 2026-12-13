@@ -70,16 +70,6 @@ def test_get_template_tasks_immutability_and_validation():
     assert p_alias["feature_fraction"] == 0.5
     assert "colsample_bytree" not in p_alias
 
-    r_alias = flc.get_ensemble_recipe(
-        "diverse_ensemble@v1",
-        k=2,
-        params={"n_estimators": 25},
-        overrides={"colsample_bytree": [0.4, 0.9]},
-    )
-    assert r_alias.num_boost_round == 25
-    assert r_alias.overrides["feature_fraction"] == [0.4, 0.9]
-    assert "colsample_bytree" not in r_alias.overrides
-
     p_mc = flc.get_template("better_default@v1", task="multiclass", num_class=5)
     assert p_mc["objective"] == "multiclass"
     assert p_mc["num_class"] == 5
@@ -118,14 +108,42 @@ def test_get_ensemble_recipe_k_scaling_and_validation():
     assert r12.members.rows is None
     assert all(len(v) == 12 for v in r12.overrides.values())
 
+    # Caller base params override recipe per-member schedule, aliases canonicalize, numpy arrays serialize,
+    # and large k exercises the >4096-byte JSON C ABI buffer reallocation retry path.
+    r_alias = flc.get_ensemble_recipe(
+        "diverse_ensemble@v1",
+        k=2,
+        params={"n_estimators": 25, "eta": 0.1},
+        overrides={"colsample_bytree": np.array([0.4, 0.9])},
+    )
+    assert r_alias.num_boost_round == 25
+    assert r_alias.params["learning_rate"] == 0.1
+    assert "learning_rate" not in r_alias.overrides
+    assert r_alias.overrides["feature_fraction"] == [0.4, 0.9]
+    assert "colsample_bytree" not in r_alias.overrides
+
+    r_large = flc.get_ensemble_recipe("diverse_ensemble@v1", k=300)
+    assert r_large.members.k == 300
+    assert len(r_large.overrides["num_leaves"]) == 300
+
     with pytest.raises(ValueError, match="Unknown ensemble recipe"):
         flc.get_ensemble_recipe("unknown_ensemble@v1")
     with pytest.raises(ValueError, match="single-output"):
         flc.get_ensemble_recipe("diverse_ensemble@v1", task="multiclass", num_class=3)
+    with pytest.raises(ValueError, match="single-output"):
+        flc.get_ensemble_recipe("diverse_ensemble@v1", params={"objective": "multiclass"})
     with pytest.raises(ValueError, match="k must be >= 1"):
         flc.get_ensemble_recipe("diverse_ensemble@v1", k=0)
+    with pytest.raises(ValueError, match="k must be >= 1"):
+        flc.get_ensemble_recipe("diverse_ensemble@v1", k=-1)
     with pytest.raises(ValueError, match="subsample"):
         flc.get_ensemble_recipe("diverse_ensemble@v1", subsample=0.0)
+    with pytest.raises(ValueError, match="subsample"):
+        flc.get_ensemble_recipe("diverse_ensemble@v1", subsample=-0.5)
+    with pytest.raises(ValueError, match="integer"):
+        flc.get_ensemble_recipe("diverse_ensemble@v1", params={"n_estimators": "25"})
+    with pytest.raises(ValueError, match="length 4"):
+        flc.get_ensemble_recipe("diverse_ensemble@v1", k=4, overrides={"num_leaves": [15, 31]})
 
 
 @pytest.mark.parametrize("name", ["better_default@v1", "benchmark_rank1@v1"])

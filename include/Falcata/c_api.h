@@ -1296,6 +1296,7 @@ FALCATA_C_EXPORT int FLC_ListTemplates(
  * \param task Task name: ``"binary"``, ``"regression"``, ``"multiclass"``, or ``"focal"``
  * \param num_class Class count (<= 0 when unset; >= 2 required for ``"multiclass"``)
  * \param device Optional ``device_type`` override (NULL or empty to omit)
+ * \param extra_params_json Optional JSON object of extra parameters (keys canonicalized via alias table)
  * \param buffer_len Length of caller-allocated ``out_str`` buffer
  * \param[out] out_len Required buffer length including null terminator
  * \param[out] out_str Buffer receiving UTF-8 JSON object when ``buffer_len >= *out_len``
@@ -1316,10 +1317,10 @@ FALCATA_C_EXPORT int FLC_GetTemplateParams(
  * \param name Ensemble recipe identifier (e.g. ``"diverse_ensemble@v1"``)
  * \param task Single-output task: ``"binary"``, ``"regression"``, or ``"focal"``
  * \param num_class Optional class count validation (<= 0 when unset)
- * \param k Number of members (-1 for recipe default)
+ * \param k Number of members in [1, 4096] (-1 for recipe default)
  * \param device ``device_type`` for ensemble base params (NULL/empty defaults to ``"cuda"``)
  * \param base_seed Base RNG seed
- * \param subsample Row subsample fraction in (0, 1] (< 0.0 for recipe default)
+ * \param subsample Row subsample fraction in (0, 1] (NaN for recipe default)
  * \param num_boost_round Boosting rounds per member (-1 for recipe default)
  * \param feature_sampling ``"per_member"`` (default) or ``"shared_per_iter"``
  * \param pack ``"bucketed"`` (default) or ``"lockstep"``

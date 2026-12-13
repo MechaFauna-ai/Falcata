@@ -12,6 +12,7 @@
 #include <cctype>
 #include <cmath>
 #include <map>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -20,6 +21,8 @@ namespace Falcata {
 namespace {
 
 using json11_internal_lightgbm::Json;
+
+constexpr int kMaxEnsembleRecipeMembers = 4096;
 
 std::string ToLower(const char* s) {
   if (s == nullptr) {
@@ -176,18 +179,49 @@ std::string CanonicalizeParamKey(const std::string& key) {
   return (it != aliases.end()) ? it->second : key;
 }
 
-void MergeJsonObjectCanonical(const char* json_str, const char* label, Json::object* target) {
+// Parse a JSON object and merge into `target` with canonical parameter names.
+// When multiple aliases for the same canonical parameter appear in one JSON object,
+// the canonical name takes precedence (otherwise Config::SortAlias priority) with a warning.
+// Returns the set of canonical keys supplied by the caller.
+std::set<std::string> MergeJsonObjectCanonical(const char* json_str,
+                                               const char* label,
+                                               Json::object* target) {
+  std::set<std::string> caller_keys;
   if (json_str == nullptr || json_str[0] == '\0') {
-    return;
+    return caller_keys;
   }
   std::string err;
   const Json parsed = Json::parse(json_str, &err);
   if (!err.empty() || !parsed.is_object()) {
     Log::Fatal("%s must be a valid JSON object: %s", label, err.c_str());
   }
+  std::map<std::string, std::string> winner_raw_key;
   for (const auto& kv : parsed.object_items()) {
-    (*target)[CanonicalizeParamKey(kv.first)] = kv.second;
+    const std::string canon = CanonicalizeParamKey(kv.first);
+    auto prev = winner_raw_key.find(canon);
+    if (prev != winner_raw_key.end()) {
+      const bool prev_is_canon = (prev->second == canon);
+      const bool cur_is_canon = (kv.first == canon);
+      const bool keep_prev = prev_is_canon || (!cur_is_canon && Config::SortAlias(prev->second, kv.first));
+      if (keep_prev) {
+        Log::Warning("Template override specifies both '%s' and '%s' for '%s'; keeping '%s'.",
+                     prev->second.c_str(), kv.first.c_str(), canon.c_str(), prev->second.c_str());
+        continue;
+      }
+      Log::Warning("Template override specifies both '%s' and '%s' for '%s'; keeping '%s'.",
+                   prev->second.c_str(), kv.first.c_str(), canon.c_str(), kv.first.c_str());
+    }
+    winner_raw_key[canon] = kv.first;
+    (*target)[canon] = kv.second;
+    caller_keys.insert(canon);
   }
+  return caller_keys;
+}
+
+bool IsMulticlassObjectiveName(const std::string& obj_lower) {
+  return obj_lower == "multiclass" || obj_lower == "softmax" ||
+         obj_lower == "multiclassova" || obj_lower == "multiclass_ova" ||
+         obj_lower == "ova" || obj_lower == "ovr";
 }
 
 }  // namespace
@@ -247,7 +281,16 @@ std::string GetTemplateParamsJson(const char* name,
   if (device != nullptr && device[0] != '\0') {
     params["device_type"] = Json(std::string(device));
   }
-  MergeJsonObjectCanonical(extra_params_json, "extra_params_json", &params);
+  const std::set<std::string> caller_keys =
+      MergeJsonObjectCanonical(extra_params_json, "extra_params_json", &params);
+  // Keep objective / num_class consistent when caller explicitly overrides objective.
+  if (caller_keys.count("objective") > 0 && caller_keys.count("num_class") == 0) {
+    const auto it_obj = params.find("objective");
+    if (it_obj != params.end() && it_obj->second.is_string() &&
+        !IsMulticlassObjectiveName(ToLower(it_obj->second.string_value().c_str()))) {
+      params.erase("num_class");
+    }
+  }
   return Json(params).dump();
 }
 
@@ -280,33 +323,49 @@ std::string GetEnsembleRecipeJson(const char* name,
   }
   const EnsembleTemplateSpec& spec = it->second;
   const int n_members = (k == -1) ? static_cast<int>(spec.profiles.size()) : k;
-  if (n_members < 1) {
-    Log::Fatal("k must be >= 1, got %d", n_members);
+  if (n_members < 1 || n_members > kMaxEnsembleRecipeMembers) {
+    Log::Fatal("k must be >= 1 and <= %d, got %d", kMaxEnsembleRecipeMembers, n_members);
   }
-  const double sub_frac = (subsample < 0.0) ? spec.default_subsample : subsample;
+  const double sub_frac = std::isnan(subsample) ? spec.default_subsample : subsample;
   if (!std::isfinite(sub_frac) || !(sub_frac > 0.0 && sub_frac <= 1.0)) {
     Log::Fatal("subsample must be in (0, 1], got %g", sub_frac);
   }
   const std::string fs = (feature_sampling != nullptr && feature_sampling[0] != '\0')
-                             ? std::string(feature_sampling)
+                             ? ToLower(feature_sampling)
                              : std::string("per_member");
   if (fs != "per_member" && fs != "shared_per_iter") {
-    Log::Fatal("feature_sampling must be 'per_member' or 'shared_per_iter', got '%s'", fs.c_str());
+    Log::Fatal("feature_sampling must be 'per_member' or 'shared_per_iter', got '%s'",
+               feature_sampling != nullptr ? feature_sampling : "");
   }
-  const std::string pk = (pack != nullptr && pack[0] != '\0') ? std::string(pack) : std::string("bucketed");
+  const std::string pk =
+      (pack != nullptr && pack[0] != '\0') ? ToLower(pack) : std::string("bucketed");
   if (pk != "bucketed" && pk != "lockstep") {
-    Log::Fatal("pack must be 'bucketed' or 'lockstep', got '%s'", pk.c_str());
+    Log::Fatal("pack must be 'bucketed' or 'lockstep', got '%s'", pack != nullptr ? pack : "");
   }
 
   Json::object base_params = spec.base_params;
   ApplyTaskParams(t.c_str(), num_class, &base_params);
-  base_params["device_type"] = Json((device != nullptr && device[0] != '\0') ? std::string(device) : std::string("cuda"));
-  MergeJsonObjectCanonical(extra_params_json, "extra_params_json", &base_params);
+  base_params["device_type"] =
+      Json((device != nullptr && device[0] != '\0') ? std::string(device) : std::string("cuda"));
+  const std::set<std::string> caller_param_keys =
+      MergeJsonObjectCanonical(extra_params_json, "extra_params_json", &base_params);
+
+  const auto it_obj = base_params.find("objective");
+  if (it_obj != base_params.end() && it_obj->second.is_string() &&
+      IsMulticlassObjectiveName(ToLower(it_obj->second.string_value().c_str()))) {
+    Log::Fatal("flc.Ensemble currently supports single-output tasks ('binary', 'regression', 'focal'); "
+               "got multiclass objective '%s'.",
+               it_obj->second.string_value().c_str());
+  }
 
   int rounds = (num_boost_round == -1) ? spec.default_num_iterations : num_boost_round;
   const auto it_niter = base_params.find("num_iterations");
   if (it_niter != base_params.end()) {
-    if (num_boost_round == -1 && it_niter->second.is_number()) {
+    if (!it_niter->second.is_number() ||
+        std::floor(it_niter->second.number_value()) != it_niter->second.number_value()) {
+      Log::Fatal("num_iterations in extra_params_json must be an integer.");
+    }
+    if (num_boost_round == -1) {
       rounds = it_niter->second.int_value();
     }
     base_params.erase(it_niter);
@@ -350,7 +409,28 @@ std::string GetEnsembleRecipeJson(const char* name,
   } else {
     member_overrides["feature_fraction"] = Json(ov_feat_frac);
   }
-  MergeJsonObjectCanonical(extra_overrides_json, "extra_overrides_json", &member_overrides);
+
+  // Caller-supplied base params override the recipe's per-member default schedule for those keys.
+  for (const std::string& pkey : caller_param_keys) {
+    member_overrides.erase(pkey);
+  }
+
+  // Merge and validate caller-supplied per-member overrides in C++.
+  if (extra_overrides_json != nullptr && extra_overrides_json[0] != '\0') {
+    Json::object parsed_ov;
+    const std::set<std::string> ov_keys =
+        MergeJsonObjectCanonical(extra_overrides_json, "extra_overrides_json", &parsed_ov);
+    for (const std::string& okey : ov_keys) {
+      const Json& val = parsed_ov.at(okey);
+      if (!val.is_array() || static_cast<int>(val.array_items().size()) != n_members) {
+        Log::Fatal("Override '%s' must be a JSON array of length %d.", okey.c_str(), n_members);
+      }
+      if (fs == "shared_per_iter" && okey == "feature_fraction") {
+        Log::Fatal("Override 'feature_fraction' cannot vary across members when feature_sampling='shared_per_iter'.");
+      }
+      member_overrides[okey] = val;
+    }
+  }
 
   Json::object result{
       {"name", Json(spec.name)},

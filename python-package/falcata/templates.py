@@ -2,17 +2,20 @@
 """Thin Python wrapper for Falcata's C++ hyperparameter template & ensemble recipe registry.
 
 All canonical template definitions (``better_default@v1``, ``benchmark_rank1@v1``,
-``diverse_ensemble@v1``), task/parameter validation, and per-member profile resolution
-live natively in ``lib_falcata`` behind ``FLC_ListTemplates``, ``FLC_GetTemplateParams``,
-and ``FLC_GetEnsembleRecipe``.
+``diverse_ensemble@v1``), task/parameter validation, alias canonicalization, and per-member
+profile resolution live natively in ``lib_falcata`` behind ``FLC_ListTemplates``,
+``FLC_GetTemplateParams``, and ``FLC_GetEnsembleRecipe``.
 """
 
 from __future__ import annotations
 
 import ctypes
 import json
+import math
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional, Sequence
+
+import numpy as np
 
 from .basic import _LIB, FalcataError, _c_str, _safe_call
 from .ensemble import Bags
@@ -37,6 +40,22 @@ class EnsembleRecipe:
     num_boost_round: int
     pack: str = "bucketed"
     feature_sampling: str = "per_member"
+
+
+def _to_json_scalar(val: Any) -> Any:
+    if isinstance(val, np.generic):
+        return val.item()
+    return val
+
+
+def _serialize_override_sequences(overrides: Dict[str, Sequence[Any]]) -> str:
+    payload: Dict[str, List[Any]] = {}
+    for key, vals in overrides.items():
+        if isinstance(vals, (str, bytes)) or not isinstance(vals, (Sequence, np.ndarray)):
+            raise ValueError(f"Override '{key}' must be a sequence of per-member values, got {type(vals).__name__}")
+        seq = vals.tolist() if isinstance(vals, np.ndarray) else [_to_json_scalar(v) for v in vals]
+        payload[str(key)] = seq
+    return json.dumps(payload)
 
 
 def _call_json_api(invoker: Callable[[int, Any, Any], int]) -> Any:
@@ -75,7 +94,9 @@ def get_template(
     task_c = _c_str(str(task))
     nc = 0 if num_class is None else int(num_class)
     dev_c = _c_str(str(device)) if device is not None else None
-    extra_c = _c_str(json.dumps(overrides)) if overrides else None
+    extra_c = (
+        _c_str(json.dumps({str(key): _to_json_scalar(val) for key, val in overrides.items()})) if overrides else None
+    )
     params: Dict[str, Any] = _call_json_api(
         lambda blen, olen, buf: _LIB.FLC_GetTemplateParams(
             name_c,
@@ -107,17 +128,26 @@ def get_ensemble_recipe(
     pack: str = "bucketed",
 ) -> EnsembleRecipe:
     """Build a heterogeneous :class:`EnsembleRecipe` resolved in C++ for :class:`falcata.Ensemble`."""
+    if k is not None and int(k) < 1:
+        raise ValueError(f"k must be >= 1, got {k}")
+    if num_boost_round is not None and int(num_boost_round) <= 0:
+        raise ValueError(f"num_boost_round must be > 0, got {num_boost_round}")
+    if subsample is not None and (not math.isfinite(float(subsample)) or not (0.0 < float(subsample) <= 1.0)):
+        raise ValueError(f"subsample must be in (0, 1], got {subsample}")
+
     name_c = _c_str(str(name))
     task_c = _c_str(str(task))
     nc = 0 if num_class is None else int(num_class)
     k_val = -1 if k is None else int(k)
     dev_c = _c_str(str(device))
-    sub_val = -1.0 if subsample is None else float(subsample)
+    sub_val = math.nan if subsample is None else float(subsample)
     rounds_val = -1 if num_boost_round is None else int(num_boost_round)
     fs_c = _c_str(str(feature_sampling))
     pack_c = _c_str(str(pack))
-    extra_params_c = _c_str(json.dumps(params)) if params else None
-    extra_ov_c = _c_str(json.dumps({key: list(vals) for key, vals in overrides.items()})) if overrides else None
+    extra_params_c = (
+        _c_str(json.dumps({str(key): _to_json_scalar(val) for key, val in params.items()})) if params else None
+    )
+    extra_ov_c = _c_str(_serialize_override_sequences(overrides)) if overrides else None
 
     spec: Dict[str, Any] = _call_json_api(
         lambda blen, olen, buf: _LIB.FLC_GetEnsembleRecipe(
