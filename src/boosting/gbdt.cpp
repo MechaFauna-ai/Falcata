@@ -2004,9 +2004,9 @@ void GBDT::ResetConfig(const Config* config) {
     try {
       batch_trainer_->ResetConfig(config_.get());
     } catch (...) {
-      // a slot left on the old config would outlive it
+      // The reset itself holds: the slots are rebuilt by the next group. One left on the old config would outlive it.
+      Log::Warning("The growth slots of trees_per_gradient could not take the new parameters and were released");
       ReleaseGrowthSlots();
-      throw;
     }
   }
   if (multiclass_trainer_ != nullptr && !MulticlassConcurrentUsable()) {
