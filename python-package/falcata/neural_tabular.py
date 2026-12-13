@@ -66,7 +66,7 @@ class _TabularPreprocessor:
             ]
             self.num_cols_ = [c for c in X.columns if c not in set(self.cat_cols_)]
             if self.num_cols_:
-                X_num = X[self.num_cols_].to_numpy(dtype=np.float64, copy=True)
+                X_num = X[self.num_cols_].to_numpy(dtype=np.float64, copy=True, na_value=np.nan)
             else:
                 X_num = np.empty((len(X), 0), dtype=np.float64)
             self.cat_maps_ = []
@@ -126,7 +126,7 @@ class _TabularPreprocessor:
             if not (PANDAS_INSTALLED and isinstance(X, pd_DataFrame)):
                 raise ValueError("TabularTabM was fitted on a pandas DataFrame; pass a DataFrame to predict().")
             if self.num_cols_:
-                X_num_raw = X[self.num_cols_].to_numpy(dtype=np.float64, copy=True)
+                X_num_raw = X[self.num_cols_].to_numpy(dtype=np.float64, copy=True, na_value=np.nan)
             else:
                 X_num_raw = np.empty((len(X), 0), dtype=np.float64)
             cat_arrays: List[np.ndarray] = []
@@ -422,7 +422,7 @@ class TabularTabM:
                             bl = torch.nn.functional.mse_loss(v_pred, t_y_va[start:end], reduction="sum")
                         val_loss_sum += float(bl.item())
                 val_loss = val_loss_sum / float(n_va)
-                if val_loss < best_loss - 1e-6:
+                if math.isfinite(val_loss) and val_loss < best_loss - 1e-6:
                     best_loss = val_loss
                     best_epoch = epoch
                     best_state = copy.deepcopy({kk: vv.detach().cpu() for kk, vv in model.state_dict().items()})
@@ -470,3 +470,33 @@ class TabularTabM:
                     pred = raw_k.mean(dim=1).detach().cpu().numpy().astype(np.float64) * self.y_std_ + self.y_mean_
                     out_chunks.append(pred)
         return np.concatenate(out_chunks, axis=0)
+
+    def __getstate__(self) -> Dict[str, Any]:
+        state = dict(self.__dict__)
+        model = state.pop("model_", None)
+        if model is not None:
+            state["_model_state_dict_"] = {kk: vv.detach().cpu() for kk, vv in model.state_dict().items()}
+        else:
+            state["_model_state_dict_"] = None
+        return state
+
+    def __setstate__(self, state: Dict[str, Any]) -> None:
+        sd = state.pop("_model_state_dict_", None)
+        self.__dict__.update(state)
+        self.model_ = None
+        if sd is not None and self.preprocessor_ is not None:
+            torch = _require_torch()
+            dev = self._resolve_device(torch)
+            self.resolved_device_ = dev
+            model = _build_tabm_module(
+                torch,
+                n_num=self.preprocessor_.n_num_,
+                cat_cardinalities=self.preprocessor_.cat_cardinalities_,
+                k=self.k,
+                d_block=self.d_block,
+                n_blocks=self.n_blocks,
+                dropout=self.dropout,
+            ).to(dev)
+            model.load_state_dict({kk: vv.to(dev) for kk, vv in sd.items()})
+            model.eval()
+            self.model_ = model

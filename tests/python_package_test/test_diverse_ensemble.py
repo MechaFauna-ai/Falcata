@@ -1687,3 +1687,136 @@ def test_diverse_ensemble_neural_tabm_optional_torch():
     assert preds.shape == (100,)
     assert np.all((preds > 0.0) & (preds < 1.0))
     assert float(np.mean((preds > 0.5) == (y[400:] > 0.5))) > 0.75
+
+    # Verify TabularTabM + DiverseEnsemble pickle round-trip cleanly.
+    import pickle  # noqa: PLC0415
+
+    restored = pickle.loads(pickle.dumps(ens))
+    np.testing.assert_allclose(restored.predict(X[400:]), preds, rtol=1e-6, atol=1e-6)
+
+
+def test_diverse_ensemble_v2_edge_cases_and_pickle_compat():
+    """Cover binary+ridge rejection, pickle round-trip, legacy select, NaN passthrough, external-only, sigmoid!=1, and L2 base_params isolation."""
+    import pickle  # noqa: PLC0415
+
+    # 1. Invalid combinations rejected up front.
+    with pytest.raises(ValueError, match="layer2_model='ridge'"):
+        flc.DiverseEnsemble(task="binary", stack_layer2=True, layer2_model="ridge")
+    with pytest.raises(ValueError, match="layer2_model='logistic'"):
+        flc.DiverseEnsemble(task="regression", stack_layer2=True, layer2_model="logistic")
+    with pytest.raises(ValueError, match="Unknown preset"):
+        flc.DiverseEnsemble(preset="nonexistent")
+
+    X, y = _make_synthetic(n=600, f=6, task="binary", seed=919)
+    X_tr, y_tr, X_te = X[:480].copy(), y[:480], X[480:].copy()
+
+    # 2. External-only ensemble (specs=[]) with non-unit sigmoid=2.5 + pickle round-trip of lambda factory!
+    ext_only = flc.DiverseEnsemble(
+        task="binary",
+        specs=[],
+        external_models=[
+            flc.ExternalModelSpec(
+                name="ridge_only",
+                factory=lambda *, task, seed: _DummyRidgeExternal(task=task, seed=seed, alpha=0.5),
+            )
+        ],
+        base_params={"sigmoid": 2.5},
+        nfold=3,
+        include_oblique=True,
+        device_type="cpu",
+        seed=7,
+    ).fit(X_tr, y_tr)
+    assert ext_only.oblique_pool_ is None
+    p_ext = ext_only.predict(X_te)
+    r_ext = ext_only.predict(X_te, raw_score=True)
+    np.testing.assert_allclose(p_ext, 1.0 / (1.0 + np.exp(-2.5 * r_ext)), rtol=1e-10, atol=1e-10)
+    ext_unpickled = pickle.loads(pickle.dumps(ext_only))
+    np.testing.assert_allclose(ext_unpickled.predict(X_te), p_ext, rtol=1e-12, atol=1e-12)
+
+    # 3. Linear Layer-2 (logistic) with passthrough + NaNs in BOTH train and test + rank_mean blend + non-unit sigmoid.
+    X_nan_tr = X_tr.copy()
+    X_nan_te = X_te.copy()
+    X_nan_tr[::15, 0] = np.nan
+    X_nan_te[::10, 0] = np.nan
+    X_nan_tr[::20, 2] = np.nan
+    specs = [
+        flc.ModelSpec(name="gbdt_a", params={"num_leaves": 15, "learning_rate": 0.1}),
+        flc.ModelSpec(name="et_b", params={"extra_trees": True, "num_leaves": 15, "learning_rate": 0.1}),
+    ]
+    ens_nan = flc.DiverseEnsemble(
+        task="binary",
+        specs=specs,
+        base_params={"sigmoid": 2.0, "monotone_constraints": [1, 0, 0, 0, 0, 0]},
+        nfold=3,
+        num_boost_round=20,
+        early_stopping_rounds=0,
+        selector="rank_mean",
+        include_oblique=False,
+        device_type="cpu",
+        seed=13,
+        stack_layer2=True,
+        layer2_model="logistic",
+        layer2_passthrough=True,
+        layer2_blend=True,
+        layer2_holdout_frac=0.2,
+    ).fit(X_nan_tr, y_tr)
+    assert ens_nan.layer2_eval_mask_ is not None
+    assert ens_nan.layer2_imputer_medians_ is not None
+    p_nan = ens_nan.predict(X_nan_te)
+    r_nan = ens_nan.predict(X_nan_te, raw_score=True)
+    assert np.all(np.isfinite(p_nan))
+    assert np.all(np.isfinite(r_nan))
+    np.testing.assert_allclose(p_nan, 1.0 / (1.0 + np.exp(-2.0 * r_nan)), rtol=1e-10, atol=1e-10)
+
+    # 4a. Layer-2 GBDT strips feature-indexed monotone_constraints & num_iterations from base_params cleanly!
+    ens_mono_l2 = flc.DiverseEnsemble(
+        task="binary",
+        specs=specs,
+        base_params={"monotone_constraints": [1, 0, 0, 0, 0, 0], "num_iterations": 12},
+        nfold=3,
+        num_boost_round=12,
+        early_stopping_rounds=0,
+        include_oblique=False,
+        device_type="cpu",
+        seed=17,
+        stack_layer2=True,
+        layer2_model="gbdt",
+        layer2_passthrough=True,
+        layer2_blend=True,
+        layer2_params={"num_iterations": 15, "early_stopping_rounds": 5},
+    ).fit(X_tr, y_tr)
+    assert np.all(np.isfinite(ens_mono_l2.predict(X_te)))
+
+    # 4b. Layer-2 GBDT works with validate_features=True + oblique DataFrame.
+    pd = pytest.importorskip("pandas")
+    df_tr = pd.DataFrame(X_tr, columns=[f"c{i}" for i in range(X_tr.shape[1])])
+    df_te = pd.DataFrame(X_te, columns=[f"c{i}" for i in range(X_te.shape[1])])
+    ens_gbdt_l2 = flc.DiverseEnsemble(
+        task="binary",
+        specs=[
+            flc.ModelSpec(name="raw_g", params={"num_leaves": 15, "learning_rate": 0.1}, oblique=False),
+            flc.ModelSpec(name="ob_g", params={"num_leaves": 15, "learning_rate": 0.1}, oblique=True),
+        ],
+        nfold=3,
+        num_boost_round=15,
+        early_stopping_rounds=0,
+        include_oblique=True,
+        oblique_projections=8,
+        oblique_density=2.0,
+        device_type="cpu",
+        seed=19,
+        stack_layer2=True,
+        layer2_model="gbdt",
+        layer2_passthrough=True,
+        layer2_blend=True,
+        layer2_params={"num_iterations": 15, "early_stopping_rounds": 5},
+    ).fit(df_tr, y_tr)
+    p_l2 = ens_gbdt_l2.predict(df_te)
+    p_l2_vf = ens_gbdt_l2.predict(df_te, validate_features=True)
+    np.testing.assert_allclose(p_l2_vf, p_l2, rtol=1e-12, atol=1e-12)
+
+    # 5. Legacy pickled object missing external_models_/external_specs_ still supports select().
+    del ens_gbdt_l2.external_models_
+    del ens_gbdt_l2.external_specs_
+    ens_gbdt_l2.select(method="best")
+    assert np.all(np.isfinite(ens_gbdt_l2.predict(df_te)))

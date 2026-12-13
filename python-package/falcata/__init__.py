@@ -16,6 +16,7 @@ from .basic import Booster, Dataset, Sequence, get_pickle_format, predict_many, 
 from .callback import EarlyStopException, early_stopping, log_evaluation, record_evaluation, reset_parameter
 from .diverse_ensemble import (
     DiverseEnsemble,
+    ExternalEstimator,
     ExternalModelSpec,
     ModelSpec,
     SelectionResult,
@@ -146,6 +147,7 @@ __all__ = [
     "fit_non_negative_logistic",
     "fit_caruana_greedy",
     "ModelSpec",
+    "ExternalEstimator",
     "ExternalModelSpec",
     "SelectionResult",
     "DiverseEnsemble",
