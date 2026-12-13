@@ -160,6 +160,9 @@ def test_early_stopping_and_rollback_start_a_new_batch(device):
         ({"data_sample_strategy": "goss"}, "data_sample_strategy"),
         ({"feature_fraction": 1.0}, "same tree"),
         ({"feature_fraction": 1.0, "bagging_fraction": 0.7, "bagging_freq": 2}, "same tree"),
+        ({"feature_fraction": 1.0, "honest": True, "honest_fixed_separation": True}, "same tree"),
+        ({"feature_fraction": 1.0, "pos_bagging_fraction": 0.5, "bagging_freq": 1}, "same tree"),
+        ({"feature_fraction": 1.0, "cat_random_search": 10}, "same tree"),
     ],
 )
 def test_refused_settings(extra, message):
@@ -180,6 +183,43 @@ def test_row_mult_is_refused():
     booster = flc.Booster(params=_params("cpu", trees_per_gradient=2), train_set=flc.Dataset(X, label=y))
     with pytest.raises(flc.basic.FalcataError, match="row_mult"):
         booster.set_row_mult(np.ones(len(y), dtype=np.uint8))
+
+
+def test_a_refused_call_leaves_the_booster_as_it_was():
+    X, y = _data()
+    booster = flc.Booster(params=_params("cpu", trees_per_gradient=4), train_set=flc.Dataset(X, label=y))
+    booster.update()
+    with pytest.raises(flc.basic.FalcataError, match="custom objective"):
+        booster.update(fobj=lambda preds, train_data: (preds, np.ones_like(preds)))
+    with pytest.raises(flc.basic.FalcataError, match="same tree"):
+        booster.reset_parameter({"objective": "regression_l1", "feature_fraction": 1.0})
+    booster.update()
+    assert "objective=regression\n" in booster.model_to_string()
+    assert booster.current_iteration() == 2
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_reloaded_batched_model_refits_like_the_original(device):
+    X, y = _data()
+    booster = _train(_params(device, trees_per_gradient=4, learning_rate=0.5), rounds=9)
+    reloaded = flc.Booster(model_str=booster.model_to_string())
+    assert reloaded.params["trees_per_gradient"] == 4
+    np.testing.assert_array_equal(
+        reloaded.refit(X, y, decay_rate=0.0).predict(X), booster.refit(X, y, decay_rate=0.0).predict(X)
+    )
+
+
+@pytest.mark.parametrize("policy", ["fold_ids", "base_row_mult"])
+def test_cpu_ensemble_refuses_row_multiplicities(policy):
+    X, y = _data()
+    rows = {"fold_ids": np.arange(len(y)) % 2, "base_row_mult": np.ones(len(y), dtype=np.uint8)}[policy]
+    ensemble = flc.Ensemble(
+        params=_params("cpu", trees_per_gradient=4),
+        members=flc.Bags(k=2, rows=None),
+        num_boost_round=4,
+    )
+    with pytest.raises(flc.basic.FalcataError, match="trees_per_gradient"):
+        ensemble.fit(X, y, **{policy: rows})
 
 
 @pytest.mark.skipif("cuda" not in DEVICES, reason="requires CUDA-enabled Falcata build (set TASK=cuda)")

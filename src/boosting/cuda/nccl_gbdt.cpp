@@ -44,6 +44,9 @@ void NCCLGBDT<GBDT_T>::Init(
         "hybrid level flow; report divergence against a single-GPU run.");
   }
   GBDT_T::Init(gbdt_config, train_data, objective_function, training_metrics);
+  if (gbdt_config->trees_per_gradient > 1) {
+    Log::Fatal("trees_per_gradient > 1 is not supported with num_gpu > 1");
+  }
 
   this->tree_learner_.reset();
 

@@ -232,9 +232,11 @@ Core Parameters
 
    -  each tree is shrunk by ``min(learning_rate, 1 / K)``, so a batch moves at most one full step along its average tree
 
-   -  the trees of a batch must differ: needs ``bagging_freq=1`` with a bagging fraction, ``feature_fraction``, ``feature_fraction_bynode``, ``extra_trees``, ``honest``, ``split_axis=sparse_oblique``, ``cat_random_search`` or ``missing_value_policy=random_local_imputation``
+   -  the trees of a batch must differ: needs ``bagging_freq=1`` with a bagging fraction, ``feature_fraction``, ``feature_fraction_bynode``, ``extra_trees``, ``honest`` without ``honest_fixed_separation`` or ``split_axis=sparse_oblique`` (binary objectives: also ``pos_bagging_fraction`` / ``neg_bagging_fraction``)
 
-   -  only with ``boosting=gbdt``; not with a custom objective, GOSS, ``bagging_by_query``, ``row_mult`` or ``tree_mode=vector_leaf``
+   -  only with ``boosting=gbdt``; not with a custom objective, GOSS, ``bagging_by_query``, ``row_mult``, ``tree_mode=vector_leaf`` or ``num_gpu>1``
+
+   -  a parameter reset keeps the current batch unless it changes the objective or ``trees_per_gradient``; the value is written to model files only when above ``1``
 
 -  ``num_leaves`` :raw-html:`<a id="num_leaves" title="Permalink to this parameter" href="#num_leaves">&#x1F517;&#xFE0E;</a>`, default = ``31``, type = int, aliases: ``num_leaf``, ``max_leaves``, ``max_leaf``, ``max_leaf_nodes``, constraints: ``1 < num_leaves <= 131072``
 

@@ -239,7 +239,8 @@ class GBDT : public GBDTBase {
     if (loaded_parameter_.empty()) {
       return std::string("{}");
     }
-    const auto param_types = Config::ParameterTypes();
+    auto param_types = Config::ParameterTypes();
+    param_types.emplace("trees_per_gradient", "int");  // [no-save], written only when above 1
     const auto lines = Common::Split(loaded_parameter_.c_str(), "\n");
     bool first = true;
     std::stringstream str_buf;

@@ -487,11 +487,13 @@ void GBDT::CheckTreesPerGradient(const Config& config) {
   if (config.tree_mode == std::string("vector_leaf")) {
     Log::Fatal("trees_per_gradient > 1 is not supported with tree_mode=vector_leaf");
   }
-  const bool bagged = config.bagging_freq == 1 && (config.bagging_fraction < 1.0 ||
-      config.pos_bagging_fraction < 1.0 || config.neg_bagging_fraction < 1.0);
+  // only what draws anew for every tree whatever the data holds counts: the class-wise bagging fractions act on
+  // binary labels alone, and a fixed honest separation is the same for every tree
+  const bool class_bagged = config.objective == std::string("binary") &&
+      (config.pos_bagging_fraction < 1.0 || config.neg_bagging_fraction < 1.0);
+  const bool bagged = config.bagging_freq == 1 && (config.bagging_fraction < 1.0 || class_bagged);
   if (!bagged && config.feature_fraction >= 1.0 && config.feature_fraction_bynode >= 1.0 && !config.extra_trees &&
-      !config.honest && config.split_axis != std::string("sparse_oblique") && config.cat_random_search <= 0 &&
-      config.missing_value_policy != std::string("random_local_imputation")) {
+      !(config.honest && !config.honest_fixed_separation) && config.split_axis != std::string("sparse_oblique")) {
     Log::Fatal("trees_per_gradient=%d would grow the same tree %d times: set feature_fraction < 1, "
                "bagging_freq=1 with bagging_fraction < 1, or extra_trees=true",
                config.trees_per_gradient, config.trees_per_gradient);

@@ -400,6 +400,10 @@ void Booster::ResetConfig(const char* parameters) {
         param.count("objective") > 0 || (train_data_ != nullptr && ResetsAnyOf(param, kObjectiveParameters));
     const bool rebuild_metrics =
         rebuild_objective || (train_data_ != nullptr && ResetsAnyOf(param, kMetricParameters));
+    if (train_data_ != nullptr) {
+      // refuse before the new objective replaces the old one
+      GBDT::CheckTreesPerGradient(config_);
+    }
     if (rebuild_metrics) {
       // recreating the objective requires training data to initialize
       // against; a model-loaded booster has none
