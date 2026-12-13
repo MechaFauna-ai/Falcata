@@ -14,6 +14,9 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <string>
+#include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace Falcata {
@@ -456,6 +459,9 @@ void CUDAHonestTreeHelper::ReestimateLeaves(
                                          static_cast<size_t>(num_leaves), stream, __FILE__, __LINE__);
   SynchronizeCUDAStream(stream, __FILE__, __LINE__);
   if (Network::num_machines() > 1) {
+    // Honest CUDA training currently rejects multi-machine/multi-GPU modes up front; guard
+    // against future feature-parallel enablement summing replicated rows across workers.
+    CHECK_NE(config->tree_learner, std::string("feature"));
     h_lg = Network::GlobalSum(&h_lg);
     h_lh = Network::GlobalSum(&h_lh);
     h_lc = Network::GlobalSum(&h_lc);
@@ -556,16 +562,19 @@ void CUDAHonestTreeHelper::AddEstimationPredictionToScore(
 }
 
 void CUDAHonestTreeHelper::BuildEstimationRenewalWindows(
-    const int num_leaves,
+    const Tree* tree,
     cudaStream_t stream,
     std::vector<data_size_t>* out_host_sorted_indices,
-    std::vector<data_size_t>* out_host_leaf_starts,
-    std::vector<data_size_t>* out_host_leaf_counts,
-    std::vector<int>* out_nonempty_leaves) {
+    std::vector<data_size_t>* out_bucket_starts,
+    std::vector<data_size_t>* out_bucket_counts,
+    std::vector<int>* out_leaf_to_bucket,
+    std::vector<std::vector<int>>* out_disjoint_batches) {
+  const int num_leaves = (tree != nullptr) ? tree->num_leaves() : 0;
   out_host_sorted_indices->clear();
-  out_host_leaf_starts->assign(static_cast<size_t>(num_leaves), 0);
-  out_host_leaf_counts->assign(static_cast<size_t>(num_leaves), 0);
-  out_nonempty_leaves->clear();
+  out_bucket_starts->clear();
+  out_bucket_counts->clear();
+  out_leaf_to_bucket->assign(static_cast<size_t>(std::max(0, num_leaves)), -1);
+  out_disjoint_batches->clear();
   if (num_est_ <= 0 || num_leaves <= 0) {
     return;
   }
@@ -577,24 +586,79 @@ void CUDAHonestTreeHelper::BuildEstimationRenewalWindows(
       h_est_leaf.data(), d_est_leaf_ids_.RawDataReadOnly(), static_cast<size_t>(num_est_), stream, __FILE__, __LINE__);
   SynchronizeCUDAStream(stream, __FILE__, __LINE__);
 
+  std::vector<data_size_t> leaf_counts(static_cast<size_t>(num_leaves), 0);
   for (data_size_t i = 0; i < num_est_; ++i) {
     const int leaf = h_est_leaf[static_cast<size_t>(i)];
     if (leaf >= 0 && leaf < num_leaves) {
-      ++(*out_host_leaf_counts)[static_cast<size_t>(leaf)];
+      ++leaf_counts[static_cast<size_t>(leaf)];
     }
   }
-  data_size_t offset = 0;
+
+  // Compute DFS leaf order, parent links, and node depths so every internal subtree is one
+  // contiguous range inside [0, num_est_) with zero row duplication.
+  const int n_nodes = std::max(0, num_leaves - 1);
+  std::vector<int> dfs_leaves;
+  dfs_leaves.reserve(static_cast<size_t>(num_leaves));
+  std::vector<int> node_parent(static_cast<size_t>(n_nodes), -1);
+  std::vector<int> node_depth(static_cast<size_t>(n_nodes), 0);
+  std::vector<int> leaf_parent_arr(static_cast<size_t>(num_leaves), -1);
+  std::vector<int> bfs;
+  if (num_leaves == 1) {
+    dfs_leaves.push_back(0);
+  } else {
+    bfs.reserve(static_cast<size_t>(n_nodes));
+    bfs.push_back(0);
+    for (size_t q = 0; q < bfs.size(); ++q) {
+      const int u = bfs[q];
+      const int lc = tree->left_child(u);
+      const int rc = tree->right_child(u);
+      if (lc >= 0) {
+        node_parent[static_cast<size_t>(lc)] = u;
+        node_depth[static_cast<size_t>(lc)] = node_depth[static_cast<size_t>(u)] + 1;
+        bfs.push_back(lc);
+      } else {
+        leaf_parent_arr[static_cast<size_t>(~lc)] = u;
+      }
+      if (rc >= 0) {
+        node_parent[static_cast<size_t>(rc)] = u;
+        node_depth[static_cast<size_t>(rc)] = node_depth[static_cast<size_t>(u)] + 1;
+        bfs.push_back(rc);
+      } else {
+        leaf_parent_arr[static_cast<size_t>(~rc)] = u;
+      }
+    }
+    std::vector<int> stack;
+    stack.reserve(static_cast<size_t>(num_leaves));
+    stack.push_back(0);
+    while (!stack.empty()) {
+      const int u = stack.back();
+      stack.pop_back();
+      if (u < 0) {
+        dfs_leaves.push_back(~u);
+      } else {
+        stack.push_back(tree->right_child(u));
+        stack.push_back(tree->left_child(u));
+      }
+    }
+  }
+
+  std::vector<data_size_t> leaf_starts(static_cast<size_t>(num_leaves), 0);
   std::vector<data_size_t> cursor(static_cast<size_t>(num_leaves), 0);
-  std::vector<data_size_t> nonempty_starts;
-  std::vector<data_size_t> nonempty_counts;
-  for (int l = 0; l < num_leaves; ++l) {
-    (*out_host_leaf_starts)[static_cast<size_t>(l)] = offset;
+  std::vector<int> leaf_batch;
+  data_size_t offset = 0;
+  bool has_empty_leaf = false;
+  for (int l : dfs_leaves) {
+    leaf_starts[static_cast<size_t>(l)] = offset;
     cursor[static_cast<size_t>(l)] = offset;
-    const data_size_t cnt = (*out_host_leaf_counts)[static_cast<size_t>(l)];
+    const data_size_t cnt = leaf_counts[static_cast<size_t>(l)];
     if (cnt > 0) {
-      out_nonempty_leaves->push_back(l);
-      nonempty_starts.push_back(offset);
-      nonempty_counts.push_back(cnt);
+      const int bucket_id = static_cast<int>(out_bucket_starts->size());
+      (*out_leaf_to_bucket)[static_cast<size_t>(l)] = bucket_id;
+      out_bucket_starts->push_back(offset);
+      out_bucket_counts->push_back(cnt);
+      leaf_batch.push_back(bucket_id);
+    } else {
+      has_empty_leaf = true;
     }
     offset += cnt;
   }
@@ -606,25 +670,93 @@ void CUDAHonestTreeHelper::BuildEstimationRenewalWindows(
           h_est_idx[static_cast<size_t>(i)];
     }
   }
-  if (!out_nonempty_leaves->empty()) {
-    const size_t n_ne = out_nonempty_leaves->size();
+  if (!leaf_batch.empty()) {
+    out_disjoint_batches->push_back(std::move(leaf_batch));
+  }
+
+  // For empty estimation leaves, register their nearest-nonempty ancestor subtrees.
+  // Each ancestor subtree is an exact contiguous slice [node_start[u], node_start[u] + node_cnt[u])
+  // inside out_host_sorted_indices, and ancestors at the same depth are pairwise disjoint.
+  if (has_empty_leaf && num_leaves > 1 && offset > 0) {
+    std::vector<data_size_t> node_start(static_cast<size_t>(n_nodes), 0);
+    std::vector<data_size_t> node_cnt(static_cast<size_t>(n_nodes), 0);
+    for (auto it = bfs.rbegin(); it != bfs.rend(); ++it) {
+      const int u = *it;
+      const int lc = tree->left_child(u);
+      const int rc = tree->right_child(u);
+      const data_size_t l_start = (lc >= 0) ? node_start[static_cast<size_t>(lc)] : leaf_starts[static_cast<size_t>(~lc)];
+      const data_size_t l_cnt = (lc >= 0) ? node_cnt[static_cast<size_t>(lc)] : leaf_counts[static_cast<size_t>(~lc)];
+      const data_size_t r_start = (rc >= 0) ? node_start[static_cast<size_t>(rc)] : leaf_starts[static_cast<size_t>(~rc)];
+      const data_size_t r_cnt = (rc >= 0) ? node_cnt[static_cast<size_t>(rc)] : leaf_counts[static_cast<size_t>(~rc)];
+      node_start[static_cast<size_t>(u)] = (l_cnt > 0) ? l_start : r_start;
+      node_cnt[static_cast<size_t>(u)] = l_cnt + r_cnt;
+    }
+    std::unordered_map<int, int> ancestor_to_bucket;
+    std::unordered_map<int, std::vector<int>> depth_to_buckets;
+    int max_ancestor_depth = -1;
+    for (int l = 0; l < num_leaves; ++l) {
+      if ((*out_leaf_to_bucket)[static_cast<size_t>(l)] >= 0) continue;
+      int u = leaf_parent_arr[static_cast<size_t>(l)];
+      while (u >= 0 && node_cnt[static_cast<size_t>(u)] == 0) {
+        u = node_parent[static_cast<size_t>(u)];
+      }
+      if (u < 0) continue;
+      auto it = ancestor_to_bucket.find(u);
+      if (it != ancestor_to_bucket.end()) {
+        (*out_leaf_to_bucket)[static_cast<size_t>(l)] = it->second;
+        continue;
+      }
+      const int bucket_id = static_cast<int>(out_bucket_starts->size());
+      ancestor_to_bucket[u] = bucket_id;
+      (*out_leaf_to_bucket)[static_cast<size_t>(l)] = bucket_id;
+      out_bucket_starts->push_back(node_start[static_cast<size_t>(u)]);
+      out_bucket_counts->push_back(node_cnt[static_cast<size_t>(u)]);
+      const int d = node_depth[static_cast<size_t>(u)];
+      depth_to_buckets[d].push_back(bucket_id);
+      if (d > max_ancestor_depth) max_ancestor_depth = d;
+    }
+    for (int d = 0; d <= max_ancestor_depth; ++d) {
+      auto it = depth_to_buckets.find(d);
+      if (it != depth_to_buckets.end() && !it->second.empty()) {
+        out_disjoint_batches->push_back(std::move(it->second));
+      }
+    }
+  }
+  if (!out_host_sorted_indices->empty()) {
     if (d_renew_sorted_indices_.Size() < out_host_sorted_indices->size()) {
       d_renew_sorted_indices_.Resize(out_host_sorted_indices->size());
-    }
-    if (d_renew_nonempty_starts_.Size() < n_ne) {
-      d_renew_nonempty_starts_.Resize(n_ne);
-      d_renew_nonempty_counts_.Resize(n_ne);
-      d_renew_nonempty_values_.Resize(n_ne);
     }
     CopyFromHostToCUDADeviceAsync<data_size_t>(
         d_renew_sorted_indices_.RawData(), out_host_sorted_indices->data(),
         out_host_sorted_indices->size(), stream, __FILE__, __LINE__);
-    CopyFromHostToCUDADeviceAsync<data_size_t>(
-        d_renew_nonempty_starts_.RawData(), nonempty_starts.data(), n_ne, stream, __FILE__, __LINE__);
-    CopyFromHostToCUDADeviceAsync<data_size_t>(
-        d_renew_nonempty_counts_.RawData(), nonempty_counts.data(), n_ne, stream, __FILE__, __LINE__);
     SynchronizeCUDAStream(stream, __FILE__, __LINE__);
   }
+}
+
+void CUDAHonestTreeHelper::UploadRenewalBatch(
+    const std::vector<int>& batch_buckets,
+    const std::vector<data_size_t>& bucket_starts,
+    const std::vector<data_size_t>& bucket_counts,
+    cudaStream_t stream) {
+  const size_t n = batch_buckets.size();
+  if (n == 0) return;
+  std::vector<data_size_t> starts(n);
+  std::vector<data_size_t> counts(n);
+  for (size_t i = 0; i < n; ++i) {
+    const int b = batch_buckets[i];
+    starts[i] = bucket_starts[static_cast<size_t>(b)];
+    counts[i] = bucket_counts[static_cast<size_t>(b)];
+  }
+  if (d_renew_nonempty_starts_.Size() < n) {
+    d_renew_nonempty_starts_.Resize(n);
+    d_renew_nonempty_counts_.Resize(n);
+    d_renew_nonempty_values_.Resize(n);
+  }
+  CopyFromHostToCUDADeviceAsync<data_size_t>(
+      d_renew_nonempty_starts_.RawData(), starts.data(), n, stream, __FILE__, __LINE__);
+  CopyFromHostToCUDADeviceAsync<data_size_t>(
+      d_renew_nonempty_counts_.RawData(), counts.data(), n, stream, __FILE__, __LINE__);
+  SynchronizeCUDAStream(stream, __FILE__, __LINE__);
 }
 
 }  // namespace Falcata

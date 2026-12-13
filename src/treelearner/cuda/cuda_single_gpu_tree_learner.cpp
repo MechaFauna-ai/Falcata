@@ -9606,27 +9606,42 @@ void CUDASingleGPUTreeLearner::RenewTreeOutput(Tree* tree, const ObjectiveFuncti
     if (cuda_honest_est_active_ && cuda_honest_helper_ != nullptr && cuda_honest_helper_->num_estimation() > 0) {
       const int n_leaves = cuda_tree->num_leaves();
       std::vector<data_size_t> est_sorted;
-      std::vector<data_size_t> est_starts;
-      std::vector<data_size_t> est_counts;
-      std::vector<int> nonempty_leaves;
+      std::vector<data_size_t> bucket_starts;
+      std::vector<data_size_t> bucket_counts;
+      std::vector<int> leaf_to_bucket;
+      std::vector<std::vector<int>> disjoint_batches;
       cuda_honest_helper_->BuildEstimationRenewalWindows(
-          n_leaves, nullptr, &est_sorted, &est_starts, &est_counts, &nonempty_leaves);
+          cuda_tree, nullptr, &est_sorted, &bucket_starts, &bucket_counts, &leaf_to_bucket, &disjoint_batches);
+      const int n_buckets = static_cast<int>(bucket_starts.size());
       if (boosting_on_cuda_) {
-        if (!nonempty_leaves.empty()) {
-          const int n_ne = static_cast<int>(nonempty_leaves.size());
-          obj->RenewTreeOutputCUDA(
-              train_score,
-              cuda_honest_helper_->renewal_sorted_indices(),
-              cuda_honest_helper_->renewal_nonempty_counts(),
-              cuda_honest_helper_->renewal_nonempty_starts(),
-              n_ne,
-              cuda_honest_helper_->renewal_nonempty_values());
-          std::vector<double> renewed(static_cast<size_t>(n_ne));
-          CopyFromCUDADeviceToHost<double>(
-              renewed.data(), cuda_honest_helper_->renewal_nonempty_values(),
-              static_cast<size_t>(n_ne), __FILE__, __LINE__);
-          for (int k = 0; k < n_ne; ++k) {
-            cuda_tree->SetLeafOutput(nonempty_leaves[static_cast<size_t>(k)], renewed[static_cast<size_t>(k)]);
+        if (n_buckets > 0) {
+          std::vector<double> bucket_outputs(static_cast<size_t>(n_buckets), 0.0);
+          std::vector<double> batch_renewed;
+          for (const auto& batch : disjoint_batches) {
+            const int nb = static_cast<int>(batch.size());
+            if (nb <= 0) continue;
+            cuda_honest_helper_->UploadRenewalBatch(batch, bucket_starts, bucket_counts, nullptr);
+            obj->RenewTreeOutputCUDA(
+                train_score,
+                cuda_honest_helper_->renewal_sorted_indices(),
+                cuda_honest_helper_->renewal_nonempty_counts(),
+                cuda_honest_helper_->renewal_nonempty_starts(),
+                nb,
+                cuda_honest_helper_->renewal_nonempty_values());
+            batch_renewed.resize(static_cast<size_t>(nb));
+            CopyFromCUDADeviceToHost<double>(
+                batch_renewed.data(), cuda_honest_helper_->renewal_nonempty_values(),
+                static_cast<size_t>(nb), __FILE__, __LINE__);
+            for (int i = 0; i < nb; ++i) {
+              bucket_outputs[static_cast<size_t>(batch[static_cast<size_t>(i)])] =
+                  batch_renewed[static_cast<size_t>(i)];
+            }
+          }
+          for (int l = 0; l < n_leaves; ++l) {
+            const int b = leaf_to_bucket[static_cast<size_t>(l)];
+            if (b >= 0) {
+              cuda_tree->SetLeafOutput(l, bucket_outputs[static_cast<size_t>(b)]);
+            }
           }
           cuda_tree->SyncLeafOutputFromHostToCUDA();
         }
@@ -9636,29 +9651,20 @@ void CUDASingleGPUTreeLearner::RenewTreeOutput(Tree* tree, const ObjectiveFuncti
           CHECK_EQ(bag_cnt, num_data_);
           bag_mapper = bag_indices;
         }
-        const int num_machines = Network::num_machines();
-        std::vector<int> n_nozeroworker_perleaf(static_cast<size_t>(n_leaves), 0);
-        std::vector<double> renewed_outputs(static_cast<size_t>(n_leaves), 0.0);
+        std::vector<double> bucket_outputs(static_cast<size_t>(n_buckets), 0.0);
         #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static)
-        for (int i = 0; i < n_leaves; ++i) {
-          const data_size_t cnt_leaf_data = est_counts[static_cast<size_t>(i)];
-          if (cnt_leaf_data > 0) {
-            const double output = static_cast<double>(cuda_tree->LeafOutput(i));
-            const double new_output = obj->RenewTreeOutput(
-                output, residual_getter, est_sorted.data() + est_starts[static_cast<size_t>(i)],
-                bag_mapper, cnt_leaf_data);
-            renewed_outputs[static_cast<size_t>(i)] = new_output;
-            n_nozeroworker_perleaf[static_cast<size_t>(i)] = 1;
+        for (int b = 0; b < n_buckets; ++b) {
+          const data_size_t cnt_bucket = bucket_counts[static_cast<size_t>(b)];
+          if (cnt_bucket > 0) {
+            bucket_outputs[static_cast<size_t>(b)] = obj->RenewTreeOutput(
+                0.0, residual_getter, est_sorted.data() + bucket_starts[static_cast<size_t>(b)],
+                bag_mapper, cnt_bucket);
           }
         }
-        if (num_machines > 1) {
-          renewed_outputs = Network::GlobalSum(&renewed_outputs);
-          n_nozeroworker_perleaf = Network::GlobalSum(&n_nozeroworker_perleaf);
-        }
-        for (int i = 0; i < n_leaves; ++i) {
-          if (n_nozeroworker_perleaf[static_cast<size_t>(i)] > 0) {
-            cuda_tree->SetLeafOutput(
-                i, renewed_outputs[static_cast<size_t>(i)] / n_nozeroworker_perleaf[static_cast<size_t>(i)]);
+        for (int l = 0; l < n_leaves; ++l) {
+          const int b = leaf_to_bucket[static_cast<size_t>(l)];
+          if (b >= 0) {
+            cuda_tree->SetLeafOutput(l, bucket_outputs[static_cast<size_t>(b)]);
           }
         }
         cuda_tree->SyncLeafOutputFromHostToCUDA();

@@ -503,3 +503,123 @@ def test_honest_concurrent_rf_multiclass_and_ensemble_advance_counter():
     p_fixed = flc.train({**base_ens, "honest_fixed_separation": True}, dtrain, num_boost_round=6).predict(X)
     np.testing.assert_allclose(ens.boosters_[0].predict(X), p_standalone, rtol=1e-6, atol=1e-6)
     assert not np.allclose(ens.boosters_[0].predict(X), p_fixed, atol=1e-4)
+
+
+@pytest.mark.parametrize(
+    "device",
+    ["cpu", pytest.param("cuda", marks=_skip_if_no_cuda)],
+)
+def test_honest_l1_empty_estimation_leaf_renews_from_ancestor(device):
+    # Regression test for PR #846 review: with honest=true + regression_l1, any leaf receiving
+    # zero estimation rows must renew its output from the nearest ancestor with estimation rows
+    # (on the ~1000 residual scale), rather than retaining the Newton fallback (~1.0).
+    rng = np.random.default_rng(77)
+    n = 400
+    X = rng.uniform(0.0, 1.0, size=(n, 4)).astype(np.float32)
+    # Residuals are strictly +1000 (where mask is True) or -3000 (where mask is False),
+    # so EVERY possible median of any nonempty subset of estimation rows has |median| >= 1000
+    # (+1000, -3000, or their exact midpoint -1000), whereas a Newton fallback has |v| <= 1.0.
+    # With >= 30 leaves and ~20 estimation rows (pigeonhole guarantees >= 10 empty estimation leaves),
+    # every leaf output must satisfy |leaf_value| >= 500.0.
+    mask = (X[:, 0] > 0.5) ^ (X[:, 1] > 0.5) ^ (X[:, 2] > 0.5) ^ (X[:, 3] > 0.5)
+    y = np.where(mask, 3000.0, -1000.0).astype(np.float32)
+    init_score = np.full(n, 2000.0, dtype=np.float64)
+    bst = flc.train(
+        {
+            "device_type": device,
+            "objective": "regression_l1",
+            "boost_from_average": False,
+            "honest": True,
+            "honest_ratio_leaf_examples": 0.05,
+            "honest_fixed_separation": True,
+            "honest_seed": 7,
+            "num_leaves": 48,
+            "min_data_in_leaf": 2,
+            "learning_rate": 1.0,
+            "verbose": -1,
+        },
+        flc.Dataset(X, label=y, init_score=init_score),
+        num_boost_round=1,
+    )
+    dump = bst.dump_model()
+    leaves = []
+
+    def _collect(node):
+        if "leaf_value" in node:
+            leaves.append(float(node["leaf_value"]))
+        else:
+            _collect(node["left_child"])
+            _collect(node["right_child"])
+
+    _collect(dump["tree_info"][0]["tree_structure"])
+    assert len(leaves) >= 30, f"Expected >= 30 leaves to guarantee empty estimation leaves, got {len(leaves)}"
+    min_abs_leaf = min(abs(v) for v in leaves)
+    assert min_abs_leaf > 500.0, f"Empty estimation leaf kept Newton fallback scale: min|leaf|={min_abs_leaf}"
+    preds = bst.predict(X)
+    assert np.all(np.abs(preds) > 500.0)
+
+
+@pytest.mark.parametrize("objective", ["regression_l1", "quantile"])
+@pytest.mark.parametrize(
+    "device",
+    ["cpu", pytest.param("cuda", marks=_skip_if_no_cuda)],
+)
+def test_honest_high_est_ratio_ancestor_renewal_no_oob(objective, device):
+    # Regression test for PR #846 review: with honest_ratio_leaf_examples=0.8 and deep leaves,
+    # DFS-ordered contiguous subtree ranges allow RenewTreeOutputCUDA to renew empty leaves
+    # from ancestors without exceeding num_data_ scratch buffers.
+    rng = np.random.default_rng(313)
+    n = 300
+    X = rng.uniform(0.0, 1.0, size=(n, 5)).astype(np.float32)
+    mask = (X[:, 0] > 0.5) ^ (X[:, 1] > 0.5) ^ (X[:, 2] > 0.5)
+    y = np.where(mask, 3000.0, -1000.0).astype(np.float32)
+    init_score = np.full(n, 2000.0, dtype=np.float64)
+    params = {
+        "device_type": device,
+        "objective": objective,
+        "boost_from_average": False,
+        "honest": True,
+        "honest_ratio_leaf_examples": 0.8,
+        "honest_fixed_separation": True,
+        "honest_seed": 19,
+        "num_leaves": 48,
+        "min_data_in_leaf": 1,
+        "learning_rate": 1.0,
+        "verbose": -1,
+    }
+    if objective == "quantile":
+        params["alpha"] = 0.5
+    bst = flc.train(params, flc.Dataset(X, label=y, init_score=init_score), num_boost_round=2)
+    preds = bst.predict(X)
+    assert np.all(np.isfinite(preds))
+    assert np.all(np.abs(preds) > 500.0)
+
+
+def test_honest_cpu_subset_bagging_fixed_separation():
+    # Exercises SerialTreeLearner's subset-bagging path (bagging_fraction <= 0.5, bagging_freq >= 1)
+    # where train_data_ != full_train_data_ and global row IDs come from share_state_->bagging_use_indices.
+    rng = np.random.default_rng(109)
+    n = 600
+    X = rng.normal(size=(n, 6)).astype(np.float32)
+    y = (2.0 * X[:, 0] - 1.5 * X[:, 1] + rng.normal(scale=0.3, size=n)).astype(np.float32)
+    params = {
+        "device_type": "cpu",
+        "objective": "regression",
+        "honest": True,
+        "honest_fixed_separation": True,
+        "honest_ratio_leaf_examples": 0.4,
+        "honest_seed": 17,
+        "bagging_fraction": 0.4,
+        "bagging_freq": 1,
+        "bagging_seed": 31,
+        "num_leaves": 12,
+        "min_data_in_leaf": 10,
+        "learning_rate": 0.1,
+        "verbose": -1,
+    }
+    p1 = flc.train(params, flc.Dataset(X, label=y), num_boost_round=10).predict(X)
+    p2 = flc.train(params, flc.Dataset(X, label=y), num_boost_round=10).predict(X)
+    assert np.all(np.isfinite(p1))
+    np.testing.assert_allclose(p1, p2, rtol=1e-12, atol=1e-12)
+    rmse = float(np.sqrt(np.mean((p1 - y) ** 2)))
+    assert rmse < float(np.std(y)) * 0.85

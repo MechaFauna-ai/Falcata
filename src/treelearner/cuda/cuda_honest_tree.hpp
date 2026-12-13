@@ -82,15 +82,27 @@ class CUDAHonestTreeHelper {
       double* out_score,
       cudaStream_t stream) const;
 
-  // Build contiguous per-leaf estimation row buckets for RenewTreeOutput()
-  // (e.g., regression_l1 / quantile), compacted over non-empty estimation leaves.
+  // Build DFS-ordered contiguous per-leaf estimation row windows for RenewTreeOutput()
+  // (e.g., regression_l1 / quantile). Because leaves are ordered by tree DFS, every
+  // internal ancestor subtree is also a single contiguous range within [0, num_est_) with
+  // zero row duplication, and ancestors at the same depth have pairwise-disjoint ranges
+  // so RenewTreeOutputCUDA can evaluate each depth safely within num_data_ scratch bounds.
   void BuildEstimationRenewalWindows(
-      int num_leaves,
+      const Tree* tree,
       cudaStream_t stream,
       std::vector<data_size_t>* out_host_sorted_indices,
-      std::vector<data_size_t>* out_host_leaf_starts,
-      std::vector<data_size_t>* out_host_leaf_counts,
-      std::vector<int>* out_nonempty_leaves);
+      std::vector<data_size_t>* out_bucket_starts,
+      std::vector<data_size_t>* out_bucket_counts,
+      std::vector<int>* out_leaf_to_bucket,
+      std::vector<std::vector<int>>* out_disjoint_batches);
+
+  // Upload one pairwise-disjoint batch of renewal buckets (indices into out_bucket_starts/counts)
+  // to device buffers for RenewTreeOutputCUDA.
+  void UploadRenewalBatch(
+      const std::vector<int>& batch_buckets,
+      const std::vector<data_size_t>& bucket_starts,
+      const std::vector<data_size_t>& bucket_counts,
+      cudaStream_t stream);
 
   const data_size_t* renewal_sorted_indices() const { return d_renew_sorted_indices_.RawDataReadOnly(); }
   const data_size_t* renewal_nonempty_starts() const { return d_renew_nonempty_starts_.RawDataReadOnly(); }

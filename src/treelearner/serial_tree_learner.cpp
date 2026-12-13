@@ -1211,7 +1211,15 @@ void SerialTreeLearner::RenewTreeOutput(Tree* tree, const ObjectiveFunction* obj
       for (size_t k = 0; k < honest_est_indices_.size(); ++k) {
         est_by_leaf[static_cast<size_t>(honest_est_leaf_ids_[k])].push_back(honest_est_indices_[k]);
       }
-      const int num_machines = Network::num_machines();
+      const bool sync_workers = IsDataParallel() && Network::num_machines() > 1;
+      std::vector<data_size_t> global_leaf_cnt(static_cast<size_t>(n_leaves), 0);
+      for (int i = 0; i < n_leaves; ++i) {
+        global_leaf_cnt[static_cast<size_t>(i)] = static_cast<data_size_t>(est_by_leaf[static_cast<size_t>(i)].size());
+      }
+      if (sync_workers) {
+        global_leaf_cnt = Network::GlobalSum(&global_leaf_cnt);
+      }
+
       std::vector<int> n_nozeroworker_perleaf(static_cast<size_t>(n_leaves), 0);
       std::vector<double> renewed_outputs(static_cast<size_t>(n_leaves), 0.0);
       #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static)
@@ -1225,14 +1233,124 @@ void SerialTreeLearner::RenewTreeOutput(Tree* tree, const ObjectiveFunction* obj
           n_nozeroworker_perleaf[static_cast<size_t>(i)] = 1;
         }
       }
-      if (num_machines > 1) {
+      if (sync_workers) {
         renewed_outputs = Network::GlobalSum(&renewed_outputs);
         n_nozeroworker_perleaf = Network::GlobalSum(&n_nozeroworker_perleaf);
       }
+      bool has_empty_leaf = false;
       for (int i = 0; i < n_leaves; ++i) {
         if (n_nozeroworker_perleaf[static_cast<size_t>(i)] > 0) {
           tree->SetLeafOutput(
               i, renewed_outputs[static_cast<size_t>(i)] / n_nozeroworker_perleaf[static_cast<size_t>(i)]);
+        } else {
+          has_empty_leaf = true;
+        }
+      }
+      // For any estimation leaf that received zero rows globally, renew its output from the
+      // nearest ancestor subtree containing estimation rows so objective-specific scaling
+      // (e.g., regression_l1 / quantile) is preserved instead of keeping the Newton fallback.
+      if (has_empty_leaf && n_leaves > 1) {
+        const int n_nodes = n_leaves - 1;
+        std::vector<int> node_parent(static_cast<size_t>(n_nodes), -1);
+        std::vector<int> leaf_parent_arr(static_cast<size_t>(n_leaves), -1);
+        std::vector<int> bfs;
+        bfs.reserve(static_cast<size_t>(n_nodes));
+        bfs.push_back(0);
+        for (size_t q = 0; q < bfs.size(); ++q) {
+          const int u = bfs[q];
+          const int lc = tree->left_child(u);
+          const int rc = tree->right_child(u);
+          if (lc >= 0) {
+            node_parent[static_cast<size_t>(lc)] = u;
+            bfs.push_back(lc);
+          } else {
+            leaf_parent_arr[static_cast<size_t>(~lc)] = u;
+          }
+          if (rc >= 0) {
+            node_parent[static_cast<size_t>(rc)] = u;
+            bfs.push_back(rc);
+          } else {
+            leaf_parent_arr[static_cast<size_t>(~rc)] = u;
+          }
+        }
+        std::vector<data_size_t> node_cnt(static_cast<size_t>(n_nodes), 0);
+        for (auto it = bfs.rbegin(); it != bfs.rend(); ++it) {
+          const int u = *it;
+          const int lc = tree->left_child(u);
+          const int rc = tree->right_child(u);
+          const data_size_t l_cnt = (lc >= 0) ? node_cnt[static_cast<size_t>(lc)]
+                                              : global_leaf_cnt[static_cast<size_t>(~lc)];
+          const data_size_t r_cnt = (rc >= 0) ? node_cnt[static_cast<size_t>(rc)]
+                                              : global_leaf_cnt[static_cast<size_t>(~rc)];
+          node_cnt[static_cast<size_t>(u)] = l_cnt + r_cnt;
+        }
+        std::vector<int> leaf_ancestor_slot(static_cast<size_t>(n_leaves), -1);
+        std::vector<int> unique_ancestors;
+        std::unordered_map<int, int> ancestor_to_slot;
+        for (int i = 0; i < n_leaves; ++i) {
+          if (n_nozeroworker_perleaf[static_cast<size_t>(i)] > 0) continue;
+          int u = leaf_parent_arr[static_cast<size_t>(i)];
+          while (u >= 0 && node_cnt[static_cast<size_t>(u)] == 0) {
+            u = node_parent[static_cast<size_t>(u)];
+          }
+          if (u >= 0) {
+            auto it = ancestor_to_slot.find(u);
+            int slot = -1;
+            if (it == ancestor_to_slot.end()) {
+              slot = static_cast<int>(unique_ancestors.size());
+              ancestor_to_slot[u] = slot;
+              unique_ancestors.push_back(u);
+            } else {
+              slot = it->second;
+            }
+            leaf_ancestor_slot[static_cast<size_t>(i)] = slot;
+          }
+        }
+        const int n_ancestors = static_cast<int>(unique_ancestors.size());
+        if (n_ancestors > 0) {
+          std::vector<double> ancestor_outputs(static_cast<size_t>(n_ancestors), 0.0);
+          std::vector<int> ancestor_workers(static_cast<size_t>(n_ancestors), 0);
+          std::vector<int> stack;
+          std::vector<data_size_t> ancestor_rows;
+          for (int a = 0; a < n_ancestors; ++a) {
+            ancestor_rows.clear();
+            stack.clear();
+            stack.push_back(unique_ancestors[static_cast<size_t>(a)]);
+            while (!stack.empty()) {
+              const int u = stack.back();
+              stack.pop_back();
+              const int lc = tree->left_child(u);
+              const int rc = tree->right_child(u);
+              if (lc >= 0) {
+                stack.push_back(lc);
+              } else {
+                const auto& r = est_by_leaf[static_cast<size_t>(~lc)];
+                ancestor_rows.insert(ancestor_rows.end(), r.begin(), r.end());
+              }
+              if (rc >= 0) {
+                stack.push_back(rc);
+              } else {
+                const auto& r = est_by_leaf[static_cast<size_t>(~rc)];
+                ancestor_rows.insert(ancestor_rows.end(), r.begin(), r.end());
+              }
+            }
+            if (!ancestor_rows.empty()) {
+              ancestor_outputs[static_cast<size_t>(a)] = obj->RenewTreeOutput(
+                  0.0, residual_getter, ancestor_rows.data(), bag_mapper, static_cast<data_size_t>(ancestor_rows.size()));
+              ancestor_workers[static_cast<size_t>(a)] = 1;
+            }
+          }
+          if (sync_workers) {
+            ancestor_outputs = Network::GlobalSum(&ancestor_outputs);
+            ancestor_workers = Network::GlobalSum(&ancestor_workers);
+          }
+          for (int i = 0; i < n_leaves; ++i) {
+            const int slot = leaf_ancestor_slot[static_cast<size_t>(i)];
+            if (slot >= 0 && ancestor_workers[static_cast<size_t>(slot)] > 0) {
+              tree->SetLeafOutput(
+                  i, ancestor_outputs[static_cast<size_t>(slot)] / ancestor_workers[static_cast<size_t>(slot)]);
+            }
+          }
         }
       }
       return;
