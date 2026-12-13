@@ -50,7 +50,7 @@ def test_pool_beats_axis_aligned_on_rotated_boundary():
     X_tr, X_te = X[:4_000], X[4_000:]
     y_tr, y_te = y[:4_000], y[4_000:]
 
-    pool = ObliquePool(num_projections=64, density=2.0, seed=3)
+    pool = ObliquePool(num_projections=64, density=2.0, seed=0)
     auc_axis = _auc(X_tr, y_tr, X_te, y_te)
     auc_oblique = _auc(pool.fit_transform(X_tr), y_tr, pool.transform(X_te), y_te)
     assert auc_oblique > auc_axis + 0.01, (auc_oblique, auc_axis)

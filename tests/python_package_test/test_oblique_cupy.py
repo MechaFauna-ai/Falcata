@@ -96,3 +96,22 @@ def test_cupy_fit_draws_the_numpy_pool(sample_rows):
     np.testing.assert_allclose(
         cp.asnumpy(actual.transform(cp.asarray(host))), expected.transform(host), rtol=2e-5, atol=2e-6, equal_nan=True
     )
+
+
+def test_cupy_transform_uses_native_cuda_without_cupy_jit():
+    # Ensure the Python CuPy ElementwiseKernel fallback is gone and native CUDA handles transforms.
+    import falcata.oblique as oblique_mod  # noqa: PLC0415
+
+    assert not hasattr(oblique_mod, "_cupy_projection_kernel")
+    assert not hasattr(oblique_mod, "_fill_cupy_projections")
+
+    rng = np.random.default_rng(21)
+    host = rng.normal(size=(128, 32)).astype(np.float32)
+    host[0, 5] = np.nan
+    pool = flc.ObliquePool(num_projections=64, density=3.0, seed=13).fit(host)
+    stream = cp.cuda.Stream(non_blocking=True)
+    with stream:
+        dev_in = cp.asarray(host)
+        dev_out = pool.transform(dev_in)
+    stream.synchronize()
+    np.testing.assert_allclose(cp.asnumpy(dev_out), pool.transform(host), rtol=2e-5, atol=2e-6, equal_nan=True)

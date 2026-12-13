@@ -51,7 +51,6 @@ Numerical design choices (documented because they differ from the papers):
 
 import ctypes
 import json
-from functools import lru_cache
 from os import environ
 from pathlib import Path
 from typing import Any, List, Optional, Tuple
@@ -74,7 +73,7 @@ from .basic import (
 from .compat import PANDAS_INSTALLED, pd_DataFrame
 from .libpath import _LIB
 
-try:  # optional: only needed when the caller passes device matrices
+try:  # optional: only needed when the caller passes CuPy device matrices
     import cupy as _cupy
 except ImportError:
     _cupy = None
@@ -94,6 +93,9 @@ _NUMPY_TO_C_API_DTYPE = {
 }
 
 _FLC_OBLIQUE_TRANSFORM: Any = None
+_FLC_OBLIQUE_TRANSFORM_CUDA: Any = None
+_FLC_OBLIQUE_POOL_FIT: Any = None
+_FLC_OBLIQUE_POOL_FIT_FREE: Any = None
 if environ.get("FALCATA_BUILD_DOC", "False") != "True":
     _FLC_OBLIQUE_TRANSFORM = ctypes.CFUNCTYPE(
         ctypes.c_int,
@@ -114,6 +116,54 @@ if environ.get("FALCATA_BUILD_DOC", "False") != "True":
         ctypes.c_void_p,
         ctypes.c_int,
     )(("FLC_ObliqueTransform", _LIB))
+    _FLC_OBLIQUE_TRANSFORM_CUDA = ctypes.CFUNCTYPE(
+        ctypes.c_int,
+        ctypes.c_void_p,
+        ctypes.c_int,
+        ctypes.c_int64,
+        ctypes.c_int32,
+        ctypes.c_int64,
+        ctypes.c_int64,
+        ctypes.c_int32,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_void_p,
+        ctypes.c_int,
+        ctypes.c_void_p,
+    )(("FLC_ObliqueTransformCUDA", _LIB))
+    _FLC_OBLIQUE_POOL_FIT = ctypes.CFUNCTYPE(
+        ctypes.c_int,
+        ctypes.c_void_p,
+        ctypes.c_int,
+        ctypes.c_int64,
+        ctypes.c_int32,
+        ctypes.c_int64,
+        ctypes.c_int64,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_void_p,
+        ctypes.c_int32,
+        ctypes.c_double,
+        ctypes.c_uint64,
+        ctypes.c_int64,
+        ctypes.c_int,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.POINTER(ctypes.c_int32)),
+        ctypes.POINTER(ctypes.POINTER(ctypes.c_double)),
+        ctypes.POINTER(ctypes.c_int64),
+    )(("FLC_ObliquePoolFit", _LIB))
+    _FLC_OBLIQUE_POOL_FIT_FREE = ctypes.CFUNCTYPE(
+        ctypes.c_int,
+        ctypes.POINTER(ctypes.c_int32),
+        ctypes.POINTER(ctypes.c_double),
+    )(("FLC_ObliquePoolFitFree", _LIB))
 
 
 def _pack_projection_metadata(
@@ -175,11 +225,171 @@ def _build_packed_projection_views(
     return offsets, packed_indices, packed_weights, idx_views, w_views, cache_key
 
 
-def _xp(mat: Any) -> Any:
-    """Return numpy or cupy, matching where the matrix lives."""
-    if _cupy is not None and type(mat).__module__.startswith("cupy"):
-        return _cupy
-    return np
+def _is_cuda_array(mat: Any) -> bool:
+    """Return whether mat exposes a CUDA device buffer via ``__cuda_array_interface__``."""
+    return hasattr(mat, "__cuda_array_interface__")
+
+
+def _is_cupy_array(mat: Any) -> bool:
+    return _cupy is not None and type(mat).__module__.startswith("cupy")
+
+
+def _is_torch_tensor(mat: Any) -> bool:
+    return type(mat).__module__.startswith("torch")
+
+
+def _cuda_stream_and_device(mat: Any) -> Tuple[int, int]:
+    """Return (device_id, cuda_stream_ptr) for a CUDA device array."""
+    if _is_cupy_array(mat):
+        device_id = int(mat.device.id)
+        with mat.device:
+            stream_ptr = int(_cupy.cuda.get_current_stream().ptr)
+        return device_id, stream_ptr
+    if _is_torch_tensor(mat):
+        import torch  # noqa: PLC0415
+
+        device_id = int(mat.device.index) if mat.device.index is not None else int(torch.cuda.current_device())
+        stream_ptr = int(torch.cuda.current_stream(device_id).cuda_stream)
+        return device_id, stream_ptr
+    cai = mat.__cuda_array_interface__
+    stream = cai.get("stream")
+    stream_ptr = 0 if stream in (None, 1, 2) else int(stream)
+    return -1, stream_ptr
+
+
+def _prepare_cuda_input(mat: Any) -> Tuple[Any, int, int, int, int, int, int, int, int]:
+    """Normalize a 2-D CUDA device array for native FLC_Oblique*CUDA calls.
+
+    Returns ``(kept_ref, ptr, dtype_code, nrow, ncol, row_stride, col_stride, device_id, stream_ptr)``.
+    """
+    cai = mat.__cuda_array_interface__
+    shape = cai["shape"]
+    if len(shape) != 2:
+        raise ValueError(f"Expected 2-D CUDA array, got shape {shape}")
+    dt = np.dtype(cai["typestr"])
+    mat_in = mat
+    if dt == np.bool_:
+        if _is_cupy_array(mat_in):
+            mat_in = mat_in.astype(_cupy.uint8)
+        elif _is_torch_tensor(mat_in):
+            import torch  # noqa: PLC0415
+
+            mat_in = mat_in.to(torch.uint8)
+        else:
+            raise ValueError("Unsupported boolean CUDA array without CuPy or PyTorch cast support")
+        cai = mat_in.__cuda_array_interface__
+        dt = np.dtype(cai["typestr"])
+    elif dt == np.uint32:
+        if _is_cupy_array(mat_in):
+            mat_in = mat_in.astype(_cupy.int64)
+        else:
+            raise ValueError("Unsupported uint32 CUDA array")
+        cai = mat_in.__cuda_array_interface__
+        dt = np.dtype(cai["typestr"])
+    elif dt == np.uint64:
+        if _is_cupy_array(mat_in):
+            mat_in = mat_in.astype(_cupy.float64)
+        else:
+            raise ValueError("Unsupported uint64 CUDA array")
+        cai = mat_in.__cuda_array_interface__
+        dt = np.dtype(cai["typestr"])
+
+    dtype_code = _NUMPY_TO_C_API_DTYPE.get(dt)
+    if dtype_code is None:
+        native_dt = dt.newbyteorder("=")
+        dtype_code = _NUMPY_TO_C_API_DTYPE.get(native_dt)
+        if dtype_code is None:
+            raise ValueError(f"Unsupported CUDA array dtype: {dt}")
+        if _is_cupy_array(mat_in):
+            mat_in = _cupy.ascontiguousarray(mat_in, dtype=native_dt)
+            cai = mat_in.__cuda_array_interface__
+            dt = np.dtype(cai["typestr"])
+
+    nrow, ncol = int(cai["shape"][0]), int(cai["shape"][1])
+    itemsize = int(dt.itemsize)
+    strides = cai.get("strides")
+    if strides is None:
+        row_stride, col_stride = ncol, 1
+    else:
+        if strides[0] % itemsize != 0 or strides[1] % itemsize != 0:
+            if _is_cupy_array(mat_in):
+                mat_in = _cupy.ascontiguousarray(mat_in)
+            elif _is_torch_tensor(mat_in):
+                mat_in = mat_in.contiguous()
+            else:
+                raise ValueError("CUDA array strides must be multiples of itemsize")
+            cai = mat_in.__cuda_array_interface__
+            row_stride, col_stride = ncol, 1
+        else:
+            row_stride = int(strides[0]) // itemsize
+            col_stride = int(strides[1]) // itemsize
+
+    ptr = int(cai["data"][0])
+    device_id, stream_ptr = _cuda_stream_and_device(mat_in)
+    return mat_in, ptr, dtype_code, nrow, ncol, row_stride, col_stride, device_id, stream_ptr
+
+
+def _allocate_cuda_output(template: Any, shape: Tuple[int, int], out_dtype: np.dtype) -> Tuple[Any, int]:
+    """Allocate a C-contiguous CUDA output array matching ``template``'s array library and device."""
+    if _is_cupy_array(template):
+        with template.device:
+            out = _cupy.empty(shape, dtype=out_dtype)
+        return out, int(out.__cuda_array_interface__["data"][0])
+    if _is_torch_tensor(template):
+        import torch  # noqa: PLC0415
+
+        t_dtype = torch.float64 if out_dtype == np.dtype(np.float64) else torch.float32
+        out = torch.empty(shape, dtype=t_dtype, device=template.device)
+        return out, int(out.data_ptr())
+    raise TypeError(
+        f"Cannot allocate CUDA output for {type(template).__name__}; pass a CuPy array or PyTorch CUDA tensor"
+    )
+
+
+def _resolve_out_dtype_for_cuda(mat: Any, dtype: Any) -> np.dtype:
+    if dtype is not None:
+        if _is_torch_tensor(mat):
+            import torch  # noqa: PLC0415
+
+            if dtype is torch.float64:
+                return np.dtype(np.float64)
+            if dtype is torch.float32:
+                return np.dtype(np.float32)
+        return np.dtype(dtype)
+    in_dt = np.dtype(mat.__cuda_array_interface__["typestr"])
+    if in_dt in (np.dtype(np.float32), np.dtype(np.float64)):
+        return in_dt
+    return np.dtype(np.float32)
+
+
+def _prepare_host_input_for_c(matrix: np.ndarray) -> Tuple[np.ndarray, int, int, int]:
+    """Normalize a 2-D host NumPy array for native FLC_Oblique* C API calls.
+
+    Returns ``(mat_in, in_dtype_code, row_stride, col_stride)``.
+    """
+    mat_in = matrix
+    if mat_in.dtype == np.bool_:
+        mat_in = np.asarray(mat_in, dtype=np.uint8)
+    elif mat_in.dtype == np.uint32:
+        mat_in = np.ascontiguousarray(mat_in, dtype=np.int64)
+    elif mat_in.dtype == np.uint64:
+        mat_in = np.ascontiguousarray(mat_in, dtype=np.float64)
+    in_dtype_code = _NUMPY_TO_C_API_DTYPE.get(mat_in.dtype)
+    if in_dtype_code is None:
+        native_dt = mat_in.dtype.newbyteorder("=")
+        if native_dt in _NUMPY_TO_C_API_DTYPE:
+            mat_in = np.ascontiguousarray(mat_in, dtype=native_dt)
+            in_dtype_code = _NUMPY_TO_C_API_DTYPE[native_dt]
+        else:
+            raise ValueError(f"Unsupported input dtype for oblique operation: {mat_in.dtype}")
+    itemsize = mat_in.itemsize
+    if not mat_in.flags["ALIGNED"]:
+        mat_in = np.array(mat_in, copy=True, order="C")
+    elif mat_in.strides[0] % itemsize != 0 or mat_in.strides[1] % itemsize != 0:
+        mat_in = np.ascontiguousarray(mat_in)
+    row_stride = mat_in.strides[0] // itemsize
+    col_stride = mat_in.strides[1] // itemsize
+    return mat_in, in_dtype_code, row_stride, col_stride
 
 
 def _is_pandas_dataframe(mat: Any) -> bool:
@@ -228,77 +438,6 @@ def _validate_dataframe_columns(frame: Any, num_projections: int) -> tuple[List[
     return feature_names, [_column_schema_key(column) for column in frame.columns]
 
 
-@lru_cache(maxsize=1)
-def _cupy_projection_kernel(xp: Any) -> Any:
-    return xp.ElementwiseKernel(
-        "raw T data, raw int32 indices, raw int64 offsets, raw float32 weights, "
-        "raw float32 center, raw float32 scale, int64 projections",
-        "float32 projected",
-        """
-        const long long row = i / projections;
-        const long long projection = i % projections;
-        float total = 0.0f;
-        for (long long term = offsets[projection]; term < offsets[projection + 1]; ++term) {
-            const int feature = indices[term];
-            const long long position[2] = {row, static_cast<long long>(feature)};
-            float value = static_cast<float>(data[position]);
-            if (isnan(value)) value = center[feature];
-            const float normalized = (value - center[feature]) / scale[feature];
-            total += normalized * weights[term];
-        }
-        projected = total;
-        """,
-        "falcata_oblique_projection",
-        reduce_dims=False,
-    )
-
-
-def _fill_cupy_projections(
-    xp: Any,
-    matrix: Any,
-    *,
-    feature_indices: List[np.ndarray],
-    weights: List[np.ndarray],
-    center: Any,
-    scale: Any,
-    output: Any,
-) -> None:
-    if output.size == 0:
-        return
-    if (
-        len(feature_indices) != output.shape[1]
-        or len(weights) != len(feature_indices)
-        or any(np.ndim(indices) != 1 for indices in feature_indices)
-        or any(np.ndim(weight) != 1 for weight in weights)
-        or any(len(indices) != len(weight) for indices, weight in zip(feature_indices, weights, strict=True))
-        or center.shape != (matrix.shape[1],)
-        or scale.shape != (matrix.shape[1],)
-    ):
-        raise ValueError("projection metadata have inconsistent shapes")
-    # Ragged metadata avoids padding and keeps uploads constant in the number
-    # of projections. No device arrays are retained in the serialized pool.
-    offsets = np.zeros(len(feature_indices) + 1, dtype=np.int64)
-    np.cumsum([len(indices) for indices in feature_indices], out=offsets[1:])
-    indices = np.concatenate(feature_indices)
-    if indices.dtype.kind not in "iu" or np.any(indices < 0) or np.any(indices >= matrix.shape[1]):
-        raise ValueError("projection metadata contain invalid feature indices")
-    if np.any(indices > np.iinfo(np.int32).max):
-        raise ValueError("projection metadata exceed the int32 feature index limit")
-    indices = indices.astype(np.int32, copy=False)
-    packed_weights = np.concatenate(weights).astype(np.float32)
-    matrix = xp.asarray(matrix)
-    _cupy_projection_kernel(xp)(
-        matrix,
-        xp.asarray(indices),
-        xp.asarray(offsets),
-        xp.asarray(packed_weights),
-        center,
-        scale,
-        output.shape[1],
-        output.ravel(),
-    )
-
-
 class ObliquePool:
     """A fixed pool of sparse random linear projections over numerical columns.
 
@@ -328,6 +467,8 @@ class ObliquePool:
             raise ValueError("num_projections must be positive")
         if density < 1:
             raise ValueError("density must be >= 1")
+        if sample_rows <= 0:
+            raise ValueError("sample_rows must be positive")
         self.num_projections = int(num_projections)
         self.density = float(density)
         self.seed = int(seed)
@@ -376,12 +517,18 @@ class ObliquePool:
     def fit(self, X: Any) -> "ObliquePool":
         """Draw the pool for a raw numerical feature matrix (rows x features).
 
+        Uses the native C++ (and CUDA sample-gather for device arrays) ``FLC_ObliquePoolFit``
+        engine so host and CUDA matrices with identical values produce bit-identical pools.
         Pandas column names are retained as the fitted feature schema.
         """
         is_dataframe = _is_pandas_dataframe(X)
         matrix = _dataframe_to_numpy(X) if is_dataframe else X
-        xp = _xp(matrix)
-        n, p = matrix.shape
+        is_cuda = _is_cuda_array(matrix)
+        if not is_cuda and not isinstance(matrix, np.ndarray):
+            matrix = np.asarray(matrix)
+        if len(matrix.shape) != 2:
+            raise ValueError(f"Expected 2-D feature matrix, got shape {matrix.shape}")
+        n, p = int(matrix.shape[0]), int(matrix.shape[1])
         if p < 2:
             raise ValueError("need at least 2 features to form projections")
 
@@ -390,43 +537,81 @@ class ObliquePool:
         if is_dataframe:
             feature_names, feature_schema = _validate_dataframe_columns(X, self.num_projections)
 
-        rng = np.random.default_rng(self.seed)
-        sample = matrix
-        if n > self.sample_rows:
-            take = np.sort(rng.choice(n, size=self.sample_rows, replace=False))
-            sample = matrix[xp.asarray(take)] if xp is not np else matrix[take]
-        sample = xp.asarray(sample, dtype=xp.float32)
-        # The statistics are computed on the host: CuPy has no nanpercentile, the sample is at most sample_rows
-        # rows, and the pool definition is host data regardless of device. It also makes a CuPy fit draw exactly
-        # the pool a NumPy fit of the same values draws.
-        if xp is not np:
-            sample = sample.get()
-        med = np.nanmedian(sample, axis=0)
-        med = np.nan_to_num(med, nan=0.0)  # all-NaN column: center 0
-        q75 = np.nanpercentile(sample, 75, axis=0)
-        q25 = np.nanpercentile(sample, 25, axis=0)
-        iqr = np.nan_to_num(q75 - q25, nan=0.0)
-        scale = np.where(iqr > 0, iqr, 1.0)
-        center = np.asarray(med, dtype=np.float64)
-        scale = np.asarray(scale, dtype=np.float64)
+        if _FLC_OBLIQUE_POOL_FIT is None or _FLC_OBLIQUE_POOL_FIT_FREE is None:
+            raise RuntimeError("FLC_ObliquePoolFit native symbol is unavailable")
 
-        feature_idx = []
-        weights = []
-        for _ in range(self.num_projections):
-            # geometric around `density`, floored at 2 (1-feature projections
-            # are just rescaled originals and waste a slot)
-            k = max(2, int(rng.geometric(1.0 / self.density)))
-            k = min(k, p)
-            idx = rng.choice(p, size=k, replace=False)
-            w = rng.uniform(-1.0, 1.0, size=k)
-            feature_idx.append(np.sort(idx).astype(np.int32))
-            # keep weights aligned with the sorted index order
-            order = np.argsort(idx)
-            weights.append(w[order].astype(np.float64))
+        if is_cuda:
+            (
+                kept_ref,
+                data_ptr,
+                in_dtype_code,
+                n,
+                p,
+                row_stride,
+                col_stride,
+                device_id,
+                stream_ptr,
+            ) = _prepare_cuda_input(matrix)
+            is_device_data = 1
+        else:
+            kept_ref, in_dtype_code, row_stride, col_stride = _prepare_host_input_for_c(matrix)
+            data_ptr = int(kept_ref.ctypes.data)
+            is_device_data = 0
+            device_id = -1
+            stream_ptr = 0
 
-        packed_offsets, packed_indices, packed_weights, idx_views, w_views, cache_key = _build_packed_projection_views(
-            feature_idx, weights, self.num_projections, int(p)
-        )
+        center = np.empty(p, dtype=np.float64)
+        scale = np.empty(p, dtype=np.float64)
+        packed_offsets = np.empty(self.num_projections + 1, dtype=np.int64)
+        out_cols_ptr = ctypes.POINTER(ctypes.c_int32)()
+        out_weights_ptr = ctypes.POINTER(ctypes.c_double)()
+        out_total_terms = ctypes.c_int64(0)
+
+        try:
+            ret = _FLC_OBLIQUE_POOL_FIT(
+                ctypes.c_void_p(data_ptr),
+                in_dtype_code,
+                n,
+                p,
+                row_stride,
+                col_stride,
+                is_device_data,
+                device_id,
+                ctypes.c_void_p(stream_ptr),
+                self.num_projections,
+                self.density,
+                ctypes.c_uint64(self.seed & 0xFFFFFFFFFFFFFFFF),
+                self.sample_rows,
+                0,
+                center.ctypes.data,
+                scale.ctypes.data,
+                packed_offsets.ctypes.data,
+                ctypes.byref(out_cols_ptr),
+                ctypes.byref(out_weights_ptr),
+                ctypes.byref(out_total_terms),
+            )
+            if ret != 0:
+                msg = _decode_native_text(_LIB.FLC_GetLastError())
+                raise FalcataError(msg)
+            total_terms = int(out_total_terms.value)
+            if total_terms > 0:
+                packed_indices = np.ctypeslib.as_array(out_cols_ptr, shape=(total_terms,)).copy()
+                packed_weights = np.ctypeslib.as_array(out_weights_ptr, shape=(total_terms,)).copy()
+            else:
+                packed_indices = np.empty(0, dtype=np.int32)
+                packed_weights = np.empty(0, dtype=np.float64)
+        finally:
+            if out_cols_ptr or out_weights_ptr:
+                _FLC_OBLIQUE_POOL_FIT_FREE(out_cols_ptr, out_weights_ptr)
+            del kept_ref
+
+        idx_views = [
+            packed_indices[int(packed_offsets[j]) : int(packed_offsets[j + 1])] for j in range(self.num_projections)
+        ]
+        w_views = [
+            packed_weights[int(packed_offsets[j]) : int(packed_offsets[j + 1])] for j in range(self.num_projections)
+        ]
+        cache_key: _PackedCacheKey = (idx_views, w_views, tuple(idx_views), tuple(w_views))
 
         # Commit the fitted state only after every validation and calculation
         # succeeds, so a rejected refit leaves the previous pool usable.
@@ -544,6 +729,58 @@ class ObliquePool:
             raise FalcataError(msg)
         return augmented
 
+    def _transform_cuda_native(self, matrix: Any, out_dtype: np.dtype) -> Any:
+        if _FLC_OBLIQUE_TRANSFORM_CUDA is None:
+            raise RuntimeError("FLC_ObliqueTransformCUDA native symbol is unavailable")
+        if out_dtype == np.dtype(np.float32):
+            out_dtype_code = _C_API_DTYPE_FLOAT32
+        elif out_dtype == np.dtype(np.float64):
+            out_dtype_code = _C_API_DTYPE_FLOAT64
+        else:
+            raise ValueError(f"Unsupported output dtype for CUDA oblique transform: {out_dtype}")
+
+        (
+            kept_ref,
+            data_ptr,
+            in_dtype_code,
+            n,
+            p,
+            row_stride,
+            col_stride,
+            device_id,
+            stream_ptr,
+        ) = _prepare_cuda_input(matrix)
+
+        offsets, indices, weights_f32, center_f32, scale_f32 = self._get_cpu_packed_metadata(p)
+        out_arr, out_ptr = _allocate_cuda_output(matrix, (n, p + self.num_projections), out_dtype)
+
+        ret = _FLC_OBLIQUE_TRANSFORM_CUDA(
+            ctypes.c_void_p(data_ptr),
+            in_dtype_code,
+            n,
+            p,
+            row_stride,
+            col_stride,
+            self.num_projections,
+            offsets.ctypes.data,
+            indices.ctypes.data,
+            weights_f32.ctypes.data,
+            center_f32.ctypes.data,
+            scale_f32.ctypes.data,
+            1,
+            out_dtype_code,
+            ctypes.c_void_p(out_ptr),
+            device_id,
+            ctypes.c_void_p(stream_ptr),
+        )
+        del kept_ref
+        if ret != 0:
+            msg = _decode_native_text(_LIB.FLC_GetLastError())
+            if "projection metadata" in msg:
+                raise ValueError(msg)
+            raise FalcataError(msg)
+        return out_arr
+
     # ---- applying ----
 
     def transform(self, X: Any, dtype: Any = None, *, check_schema: bool = True) -> Any:
@@ -575,35 +812,25 @@ class ObliquePool:
             if feature_schema != self.feature_schema_:
                 raise ValueError("pandas DataFrame columns must match the fitted columns in the same order")
         matrix = _dataframe_to_numpy(X) if is_dataframe else X
-        xp = _xp(matrix)
+        if _is_cuda_array(matrix):
+            out_dtype = _resolve_out_dtype_for_cuda(matrix, dtype)
+            return self._transform_cuda_native(matrix, out_dtype)
+
+        if not isinstance(matrix, np.ndarray):
+            matrix = np.asarray(matrix)
         n = matrix.shape[0]
-        out_dtype = dtype or (matrix.dtype if matrix.dtype in (xp.float32, xp.float64) else xp.float32)
-        augmented: Any = None
-        if xp is np and isinstance(matrix, np.ndarray):
-            augmented = self._transform_cpu_native(matrix, np.dtype(out_dtype))
+        out_dtype = np.dtype(dtype or (matrix.dtype if matrix.dtype in (np.float32, np.float64) else np.float32))
+        augmented: Any = self._transform_cpu_native(matrix, out_dtype)
         if augmented is None:
-            Z = xp.empty((n, self.num_projections), dtype=xp.float32)
-            center = xp.asarray(self.center_, dtype=xp.float32)
-            scale = xp.asarray(self.scale_, dtype=xp.float32)
-            if xp is not np and matrix.dtype.kind != "c":
-                _fill_cupy_projections(
-                    xp,
-                    matrix,
-                    feature_indices=self.feature_idx_,
-                    weights=self.weights_,
-                    center=center,
-                    scale=scale,
-                    output=Z,
-                )
-            else:
-                for j, (idx_h, w_h) in enumerate(zip(self.feature_idx_, self.weights_, strict=True)):
-                    idx = xp.asarray(idx_h)
-                    w = xp.asarray(w_h, dtype=xp.float32)
-                    cols = xp.asarray(matrix[:, idx], dtype=xp.float32)
-                    cols = xp.where(xp.isnan(cols), center[idx], cols)
-                    cols = (cols - center[idx]) / scale[idx]
-                    Z[:, j] = cols @ w
-            augmented = xp.concatenate([xp.asarray(matrix, dtype=out_dtype), Z.astype(out_dtype)], axis=1)
+            Z = np.empty((n, self.num_projections), dtype=np.float32)
+            center = np.asarray(self.center_, dtype=np.float32)
+            scale = np.asarray(self.scale_, dtype=np.float32)
+            for j, (idx_h, w_h) in enumerate(zip(self.feature_idx_, self.weights_, strict=True)):
+                cols = np.asarray(matrix[:, idx_h], dtype=np.float32)
+                cols = np.where(np.isnan(cols), center[idx_h], cols)
+                cols = (cols - center[idx_h]) / scale[idx_h]
+                Z[:, j] = cols @ np.asarray(w_h, dtype=np.float32)
+            augmented = np.concatenate([np.asarray(matrix, dtype=out_dtype), Z.astype(out_dtype)], axis=1)
         if is_dataframe:
             assert feature_names is not None
             columns = feature_names + [f"oblique_{j}" for j in range(self.num_projections)]
