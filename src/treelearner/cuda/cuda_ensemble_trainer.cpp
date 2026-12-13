@@ -1053,6 +1053,11 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
       if (batch_size > 1 && m.batch_grads.Size() < static_cast<size_t>(num_data_)) {
         m.batch_grads.Resize(static_cast<size_t>(num_data_));
         m.batch_hess.Resize(static_cast<size_t>(num_data_));
+        if (is_constant_hessian_) {
+          // the gradient kernel leaves a constant hessian alone: the slot's buffer of ones
+          CopyFromCUDADeviceToCUDADevice<score_t>(m.batch_hess.RawData(), slot_hess_[w].RawData(),
+                                                  static_cast<size_t>(num_data_), __FILE__, __LINE__);
+        }
       }
       CUDAVector<score_t>& grads = batch_size > 1 ? m.batch_grads : slot_grads_[w];
       CUDAVector<score_t>& hess = batch_size > 1 ? m.batch_hess : slot_hess_[w];

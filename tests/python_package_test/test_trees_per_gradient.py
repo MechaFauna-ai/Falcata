@@ -76,7 +76,7 @@ def test_batch_reuses_the_gradients_of_its_first_iteration(extra):
             if state["calls"] % k == 0:
                 state["grad"] = (preds - train_data.get_label()).astype(np.float32)
             state["calls"] += 1
-            return state["grad"], train_data.get_weight()
+            return state["grad"], np.ones_like(state["grad"])
 
         return objective
 
