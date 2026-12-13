@@ -95,9 +95,6 @@ void SerialTreeLearner::Init(const Dataset* train_data, bool is_constant_hessian
   max_cache_size = std::max(2, max_cache_size);
   max_cache_size = std::min(max_cache_size, config_->num_leaves);
   const bool host_state_unused = HostGrowthStateUnused();
-  if (host_state_unused) {
-    max_cache_size = std::min(max_cache_size, 2);
-  }
 
   // push split information for all leaves
   best_split_per_leaf_.resize(config_->num_leaves);
@@ -122,10 +119,12 @@ void SerialTreeLearner::Init(const Dataset* train_data, bool is_constant_hessian
   }
 
   GetShareStates(train_data_, is_constant_hessian, true);
-  histogram_pool_.DynamicChangeSize(train_data_,
-  share_state_->num_hist_total_bin(),
-  share_state_->feature_hist_offsets(),
-  config_, max_cache_size, config_->num_leaves);
+  if (!host_state_unused) {
+    histogram_pool_.DynamicChangeSize(train_data_,
+    share_state_->num_hist_total_bin(),
+    share_state_->feature_hist_offsets(),
+    config_, max_cache_size, config_->num_leaves);
+  }
   Log::Info("Number of data points in the train set: %d, number of used features: %d", num_data_, num_features_);
   if (CostEfficientGradientBoosting::IsEnable(config_)) {
     cegb_.reset(new CostEfficientGradientBoosting(this));
@@ -237,10 +236,12 @@ void SerialTreeLearner::ResetConfig(const Config* config) {
     // at least need 2 leaves
     max_cache_size = std::max(2, max_cache_size);
     max_cache_size = std::min(max_cache_size, config_->num_leaves);
-    histogram_pool_.DynamicChangeSize(train_data_,
-    share_state_->num_hist_total_bin(),
-    share_state_->feature_hist_offsets(),
-    config_, max_cache_size, config_->num_leaves);
+    if (!HostGrowthStateUnused()) {
+      histogram_pool_.DynamicChangeSize(train_data_,
+      share_state_->num_hist_total_bin(),
+      share_state_->feature_hist_offsets(),
+      config_, max_cache_size, config_->num_leaves);
+    }
 
     // push split information for all leaves
     best_split_per_leaf_.resize(config_->num_leaves);
