@@ -43,6 +43,16 @@ class RF : public GBDT {
   void Init(const Config* config, const Dataset* train_data, const ObjectiveFunction* objective_function,
     const std::vector<const Metric*>& training_metrics) override {
     CheckSamplingConfig(*config);
+    if (config->rf_breiman_leaves) {
+      if (config->honest) {
+        Log::Fatal("rf_breiman_leaves=true is not supported with honest=true.");
+      }
+      for (const int8_t mc : config->monotone_constraints) {
+        if (mc != 0) {
+          Log::Fatal("rf_breiman_leaves=true is not supported with monotone_constraints.");
+        }
+      }
+    }
     GBDT::Init(config, train_data, objective_function, training_metrics);
 
     if (num_init_iteration_ > 0) {

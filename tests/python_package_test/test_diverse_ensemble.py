@@ -1295,6 +1295,20 @@ def test_rf_breiman_leaves_calibration_and_parity(device_type):
         ref_raw = ens.boosters_[f].predict(X_tr[mask], raw_score=True) / float(ens.boosters_[f].num_trees())
         np.testing.assert_allclose(ens.oof_predictions_[mask], ref_raw, rtol=1e-7, atol=1e-7)
 
+    # Incompatible combinations (honest=True or non-zero monotone_constraints) must be rejected cleanly.
+    with pytest.raises(flc.basic.FalcataError, match="honest"):
+        flc.train(
+            {**p_breiman, "honest": True},
+            flc.Dataset(X_tr, label=y_tr, params=p_breiman).construct(),
+            num_boost_round=2,
+        )
+    with pytest.raises(flc.basic.FalcataError, match="monotone_constraints"):
+        flc.train(
+            {**p_breiman, "monotone_constraints": [1] + [0] * (X_tr.shape[1] - 1)},
+            flc.Dataset(X_tr, label=y_tr, params=p_breiman).construct(),
+            num_boost_round=2,
+        )
+
 
 @cuda_only
 def test_cuda_deep_unconstrained_breiman_rf_and_ert():

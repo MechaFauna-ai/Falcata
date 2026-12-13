@@ -1432,10 +1432,16 @@ void SerialTreeLearner::RenewTreeOutputBreimanBinary(Tree* tree,
   const double safe_alpha = std::max(0.0, alpha);
   const double inv_sig = (std::fabs(sigmoid) > kEpsilon) ? (1.0 / sigmoid) : 1.0;
 
-  auto compute_leaf_val = [&](const data_size_t* rows, data_size_t cnt) -> double {
-    double sum_wy = 0.0;
-    double sum_w = 0.0;
-    for (data_size_t j = 0; j < cnt; ++j) {
+  CHECK_LE(n_leaves, data_partition_->num_leaves());
+  std::vector<double> sum_wy(static_cast<size_t>(n_leaves), 0.0);
+  std::vector<double> sum_w(static_cast<size_t>(n_leaves), 0.0);
+  #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static)
+  for (int i = 0; i < n_leaves; ++i) {
+    data_size_t cnt_leaf_data = 0;
+    const data_size_t* rows = data_partition_->GetIndexOnLeaf(i, &cnt_leaf_data);
+    double l_wy = 0.0;
+    double l_w = 0.0;
+    for (data_size_t j = 0; j < cnt_leaf_data; ++j) {
       const data_size_t r = (bag_mapper != nullptr) ? bag_mapper[rows[j]] : rows[j];
       const uint8_t rm = (row_mult != nullptr) ? row_mult[r] : 1u;
       if (rm == 0u) {
@@ -1450,39 +1456,23 @@ void SerialTreeLearner::RenewTreeOutputBreimanBinary(Tree* tree,
       if (w <= 0.0) {
         continue;
       }
-      sum_w += w;
+      l_w += w;
       if (is_pos) {
-        sum_wy += w;
+        l_wy += w;
       }
     }
-    const double denom = sum_w + safe_alpha;
-    const double p_hat = (denom > 0.0) ? ((sum_wy + safe_alpha * safe_prior) / denom) : safe_prior;
+    sum_wy[static_cast<size_t>(i)] = l_wy;
+    sum_w[static_cast<size_t>(i)] = l_w;
+  }
+  if (IsDataParallel() && Network::num_machines() > 1) {
+    sum_wy = Network::GlobalSum(&sum_wy);
+    sum_w = Network::GlobalSum(&sum_w);
+  }
+  for (int i = 0; i < n_leaves; ++i) {
+    const double denom = sum_w[static_cast<size_t>(i)] + safe_alpha;
+    const double p_hat = (denom > 0.0) ? ((sum_wy[static_cast<size_t>(i)] + safe_alpha * safe_prior) / denom) : safe_prior;
     const double p_clamped = std::min(1.0 - 1e-6, std::max(1e-6, p_hat));
-    return std::log(p_clamped / (1.0 - p_clamped)) * inv_sig;
-  };
-
-  if (honest_est_active_ && !honest_est_indices_.empty()) {
-    std::vector<std::vector<data_size_t>> est_by_leaf(static_cast<size_t>(n_leaves));
-    for (size_t k = 0; k < honest_est_indices_.size(); ++k) {
-      est_by_leaf[static_cast<size_t>(honest_est_leaf_ids_[k])].push_back(honest_est_indices_[k]);
-    }
-    for (int i = 0; i < n_leaves; ++i) {
-      const auto& rows = est_by_leaf[static_cast<size_t>(i)];
-      tree->SetLeafOutput(i, compute_leaf_val(rows.data(), static_cast<data_size_t>(rows.size())));
-    }
-    return;
-  }
-
-  CHECK_LE(n_leaves, data_partition_->num_leaves());
-  std::vector<double> new_outputs(static_cast<size_t>(n_leaves), 0.0);
-  #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static)
-  for (int i = 0; i < n_leaves; ++i) {
-    data_size_t cnt_leaf_data = 0;
-    const data_size_t* index_mapper = data_partition_->GetIndexOnLeaf(i, &cnt_leaf_data);
-    new_outputs[static_cast<size_t>(i)] = compute_leaf_val(index_mapper, cnt_leaf_data);
-  }
-  for (int i = 0; i < n_leaves; ++i) {
-    tree->SetLeafOutput(i, new_outputs[static_cast<size_t>(i)]);
+    tree->SetLeafOutput(i, std::log(p_clamped / (1.0 - p_clamped)) * inv_sig);
   }
 }
 

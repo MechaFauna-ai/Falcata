@@ -193,6 +193,17 @@ CUDAEnsembleTrainer::CUDAEnsembleTrainer(const Dataset* train_data, const std::s
     }
     if (ms.config.boosting == "rf") {
       ms.is_rf = true;
+      if (ms.config.rf_breiman_leaves) {
+        if (ms.config.honest) {
+          Log::Fatal("CUDAEnsembleTrainer: member %zu sets rf_breiman_leaves=true with unsupported honest=true.", k);
+        }
+        for (const int8_t mc : ms.config.monotone_constraints) {
+          if (mc != 0) {
+            Log::Fatal(
+                "CUDAEnsembleTrainer: member %zu sets rf_breiman_leaves=true with unsupported monotone_constraints.", k);
+          }
+        }
+      }
     }
     if (ms.config.boosting == "dart") {
       ms.is_dart = true;
