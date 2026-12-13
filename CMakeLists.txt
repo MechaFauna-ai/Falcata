@@ -873,6 +873,7 @@ set(
       src/treelearner/cuda/cuda_tomek_links.cu
       src/io/cuda/cuda_column_data.cu
       src/io/cuda/cuda_dense_binner.cu
+      src/io/cuda/cuda_oblique_transform.cu
       src/io/cuda/cuda_tree.cu
       src/io/cuda/cuda_column_data.cpp
       src/io/cuda/cuda_dense_binner.cpp
@@ -1364,6 +1365,7 @@ if(BUILD_CPP_TEST)
         tests/cpp_tests/test_cuda_split_packed_read8_cost.cpp
         tests/cpp_tests/test_cuda_bagging_parity.cpp
         tests/cpp_tests/test_cuda_linear_gram_ozaki2.cu
+        tests/cpp_tests/test_cuda_oblique_transform.cpp
         tests/cpp_tests/test_cuda_pack_radix32.cu
         tests/cpp_tests/test_cuda_pred_early_stop.cpp
     )

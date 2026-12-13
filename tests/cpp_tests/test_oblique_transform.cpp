@@ -477,3 +477,110 @@ TEST(ObliqueTransform, EdgeCasesAndValidationErrors) {
                                  weights.data(), center.data(), scale.data(), 1, C_API_DTYPE_FLOAT32, nullptr, 0),
             0);
 }
+
+TEST(ObliquePoolFit, DeterministicStatsAndProjections) {
+  constexpr int64_t kRows = 5;
+  constexpr int32_t kCols = 4;
+  constexpr int32_t kProj = 12;
+  // Col 0: [1, 2, 3, 4, 5] -> med=3.0, q25=2.0, q75=4.0, scale=2.0
+  // Col 1: [10, NaN, 20, NaN, 30] -> non-NaN [10,20,30] -> med=20.0, q25=15.0, q75=25.0, scale=10.0
+  // Col 2: constant 7.5 -> med=7.5, scale=1.0
+  // Col 3: all NaN -> med=0.0, scale=1.0
+  const float qnan = std::numeric_limits<float>::quiet_NaN();
+  std::vector<float> x = {
+      1.0f, 10.0f, 7.5f, qnan,
+      2.0f, qnan,  7.5f, qnan,
+      3.0f, 20.0f, 7.5f, qnan,
+      4.0f, qnan,  7.5f, qnan,
+      5.0f, 30.0f, 7.5f, qnan,
+  };
+
+  std::vector<double> center1(kCols), scale1(kCols), center2(kCols), scale2(kCols);
+  std::vector<int64_t> off1(kProj + 1), off2(kProj + 1);
+  int32_t *cols1 = nullptr, *cols2 = nullptr;
+  double *w1 = nullptr, *w2 = nullptr;
+  int64_t terms1 = 0, terms2 = 0;
+
+  ASSERT_EQ(FLC_ObliquePoolFit(x.data(), C_API_DTYPE_FLOAT32, kRows, kCols, kCols, 1,
+                               0, -1, nullptr, kProj, 2.5, 17ULL, 100, 0,
+                               center1.data(), scale1.data(), off1.data(),
+                               &cols1, &w1, &terms1),
+            0);
+  ASSERT_EQ(FLC_ObliquePoolFit(x.data(), C_API_DTYPE_FLOAT32, kRows, kCols, kCols, 1,
+                               0, -1, nullptr, kProj, 2.5, 17ULL, 100, 1,
+                               center2.data(), scale2.data(), off2.data(),
+                               &cols2, &w2, &terms2),
+            0);
+
+  EXPECT_DOUBLE_EQ(center1[0], 3.0);
+  EXPECT_DOUBLE_EQ(scale1[0], 2.0);
+  EXPECT_DOUBLE_EQ(center1[1], 20.0);
+  EXPECT_DOUBLE_EQ(scale1[1], 10.0);
+  EXPECT_DOUBLE_EQ(center1[2], 7.5);
+  EXPECT_DOUBLE_EQ(scale1[2], 1.0);
+  EXPECT_DOUBLE_EQ(center1[3], 0.0);
+  EXPECT_DOUBLE_EQ(scale1[3], 1.0);
+
+  EXPECT_EQ(center1, center2);
+  EXPECT_EQ(scale1, scale2);
+  EXPECT_EQ(off1, off2);
+  ASSERT_EQ(terms1, terms2);
+  EXPECT_EQ(off1[0], 0);
+  EXPECT_EQ(off1[kProj], terms1);
+  for (int32_t j = 0; j < kProj; ++j) {
+    const int64_t len = off1[j + 1] - off1[j];
+    EXPECT_GE(len, 2);
+    EXPECT_LE(len, kCols);
+    for (int64_t t = off1[j]; t < off1[j + 1]; ++t) {
+      EXPECT_GE(cols1[t], 0);
+      EXPECT_LT(cols1[t], kCols);
+      EXPECT_GE(w1[t], -1.0);
+      EXPECT_LE(w1[t], 1.0);
+      if (t > off1[j]) {
+        EXPECT_GT(cols1[t], cols1[t - 1]);  // strictly sorted distinct indices
+      }
+      EXPECT_EQ(cols1[t], cols2[t]);
+      EXPECT_EQ(w1[t], w2[t]);
+    }
+  }
+  ASSERT_EQ(FLC_ObliquePoolFitFree(cols1, w1), 0);
+  ASSERT_EQ(FLC_ObliquePoolFitFree(cols2, w2), 0);
+}
+
+TEST(ObliquePoolFit, EmptyRowsAndValidation) {
+  std::vector<double> center(3), scale(3);
+  std::vector<int64_t> off(5);
+  int32_t* cols = nullptr;
+  double* w = nullptr;
+  int64_t terms = 0;
+
+  // Empty rows allowed: center=0, scale=1, still draws valid projections
+  ASSERT_EQ(FLC_ObliquePoolFit(nullptr, C_API_DTYPE_FLOAT32, 0, 3, 3, 1,
+                               0, -1, nullptr, 4, 2.0, 5ULL, 100, 0,
+                               center.data(), scale.data(), off.data(),
+                               &cols, &w, &terms),
+            0);
+  for (int i = 0; i < 3; ++i) {
+    EXPECT_DOUBLE_EQ(center[i], 0.0);
+    EXPECT_DOUBLE_EQ(scale[i], 1.0);
+  }
+  EXPECT_GE(terms, 8);
+  ASSERT_EQ(FLC_ObliquePoolFitFree(cols, w), 0);
+
+  // Invalid args
+  EXPECT_NE(FLC_ObliquePoolFit(nullptr, C_API_DTYPE_FLOAT32, 0, 1, 1, 1,
+                               0, -1, nullptr, 4, 2.0, 5ULL, 100, 0,
+                               center.data(), scale.data(), off.data(),
+                               &cols, &w, &terms),
+            0);
+  EXPECT_NE(FLC_ObliquePoolFit(nullptr, C_API_DTYPE_FLOAT32, 0, 3, 3, 1,
+                               0, -1, nullptr, 0, 2.0, 5ULL, 100, 0,
+                               center.data(), scale.data(), off.data(),
+                               &cols, &w, &terms),
+            0);
+  EXPECT_NE(FLC_ObliquePoolFit(nullptr, C_API_DTYPE_FLOAT32, 0, 3, 3, 1,
+                               0, -1, nullptr, 4, 0.5, 5ULL, 100, 0,
+                               center.data(), scale.data(), off.data(),
+                               &cols, &w, &terms),
+            0);
+}

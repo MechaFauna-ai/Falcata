@@ -96,3 +96,43 @@ def test_cupy_fit_draws_the_numpy_pool(sample_rows):
     np.testing.assert_allclose(
         cp.asnumpy(actual.transform(cp.asarray(host))), expected.transform(host), rtol=2e-5, atol=2e-6, equal_nan=True
     )
+
+
+def test_cupy_transform_uses_native_cuda_without_cupy_jit():
+    # Ensure the Python CuPy ElementwiseKernel fallback is gone and native CUDA handles transforms.
+    import falcata.oblique as oblique_mod  # noqa: PLC0415
+
+    assert not hasattr(oblique_mod, "_cupy_projection_kernel")
+    assert not hasattr(oblique_mod, "_fill_cupy_projections")
+
+    rng = np.random.default_rng(21)
+    host = rng.normal(size=(128, 32)).astype(np.float32)
+    host[0, 5] = np.nan
+    pool = flc.ObliquePool(num_projections=64, density=3.0, seed=13).fit(host)
+    stream = cp.cuda.Stream(non_blocking=True)
+    with stream:
+        dev_in = cp.asarray(host)
+        dev_out = pool.transform(dev_in)
+    stream.synchronize()
+    np.testing.assert_allclose(cp.asnumpy(dev_out), pool.transform(host), rtol=2e-5, atol=2e-6, equal_nan=True)
+
+
+def test_cupy_explicit_float16_output_dtype():
+    rng = np.random.default_rng(33)
+    host = rng.normal(size=(64, 12)).astype(np.float32)
+    host[0, 3] = np.nan
+    pool = flc.ObliquePool(num_projections=16, density=3.0, seed=7).fit(host)
+    dev_out = pool.transform(cp.asarray(host), dtype=cp.float16)
+    cpu_out = pool.transform(host, dtype=np.float16)
+    assert dev_out.dtype == cp.float16
+    assert dev_out.shape == (64, 28)
+    np.testing.assert_allclose(cp.asnumpy(dev_out), cpu_out, rtol=2e-3, atol=2e-3, equal_nan=True)
+
+
+def test_cupy_explicit_int64_output_preserves_original_precision():
+    host = np.array([[16_777_217, 33_554_433, 5], [16_777_219, -16_777_217, 10]], dtype=np.int64)
+    pool = flc.ObliquePool(num_projections=4, density=2.0, seed=5).fit(host)
+    dev_out = pool.transform(cp.asarray(host), dtype=cp.int64)
+    assert dev_out.dtype == cp.int64
+    assert dev_out.shape == (2, 7)
+    np.testing.assert_array_equal(cp.asnumpy(dev_out)[:, :3], host)

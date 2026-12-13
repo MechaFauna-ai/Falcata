@@ -2901,6 +2901,115 @@ FALCATA_C_EXPORT int FLC_ObliqueTransform(const void* data,
                                           int num_threads);
 
 /*!
+ * \brief Apply a sparse oblique projection pool to a 2-D GPU matrix natively in CUDA.
+ *
+ * ``data`` and ``out`` are non-overlapping CUDA device (or managed) pointers; the projection
+ * metadata (``proj_offsets``, ``proj_cols``, ``proj_weights``, ``center``, ``scale``) are host
+ * pointers uploaded in a single packed transfer. Writes ``[X, Z]`` (when ``copy_orig=1``)
+ * or ``Z`` (when ``copy_orig=0``) in one fused GPU pass with no CuPy or NVRTC dependency.
+ * Stream-ordered on ``cuda_stream``; fails cleanly if ``cuda_stream`` is actively capturing a CUDA graph.
+ *
+ * \param data Pointer to element (0, 0) of the 2-D input matrix on the CUDA device
+ * \param data_type Input element type (same 9 dtypes supported by ``FLC_ObliqueTransform``)
+ * \param nrow Number of rows (>= 0)
+ * \param ncol Number of original feature columns (>= 0)
+ * \param row_stride Stride between consecutive rows in elements (may be negative)
+ * \param col_stride Stride between consecutive columns in elements (may be negative)
+ * \param num_proj Number of oblique projections (>= 0)
+ * \param proj_offsets Host monotonic offset array of length ``num_proj + 1`` with ``proj_offsets[0] == 0``
+ * \param proj_cols Host flattened feature indices of length ``proj_offsets[num_proj]``, each in ``[0, ncol)``
+ * \param proj_weights Host flattened float32 projection weights of length ``proj_offsets[num_proj]``
+ * \param center Host per-feature float32 medians of length ``ncol``
+ * \param scale Host per-feature float32 robust scales of length ``ncol``
+ * \param copy_orig 1 to write ``[X, Z]`` of width ``ncol + num_proj``, 0 to write only ``Z`` of width ``num_proj``
+ * \param out_dtype Output element type (``C_API_DTYPE_FLOAT32`` or ``C_API_DTYPE_FLOAT64``)
+ * \param[out] out Pre-allocated C-contiguous CUDA device output buffer
+ * \param device_id CUDA device ordinal (< 0 infers from ``data``/``out`` or current device)
+ * \param cuda_stream Optional ``cudaStream_t`` cast to ``void*`` (NULL uses the default stream)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_ObliqueTransformCUDA(const void* data,
+                                              int data_type,
+                                              int64_t nrow,
+                                              int32_t ncol,
+                                              int64_t row_stride,
+                                              int64_t col_stride,
+                                              int32_t num_proj,
+                                              const int64_t* proj_offsets,
+                                              const int32_t* proj_cols,
+                                              const float* proj_weights,
+                                              const float* center,
+                                              const float* scale,
+                                              int copy_orig,
+                                              int out_dtype,
+                                              void* out,
+                                              int device_id,
+                                              void* cuda_stream);
+
+/*!
+ * \brief Fit a sparse oblique projection pool natively in C++ (with optional CUDA sample gather).
+ *
+ * Samples up to ``sample_rows`` distinct rows without replacement, computes per-feature
+ * robust ``center`` (nanmedian) and ``scale`` (IQR, falling back to 1.0 when <= 0 or non-finite),
+ * and draws ``num_proj`` deterministic sparse projections (geometric around ``density``, floored
+ * at 2, capped at ``ncol``, sorted distinct feature indices, uniform weights in ``[-1, 1]``).
+ * Host and CUDA device inputs with the same values produce bit-identical pools.
+ *
+ * Call ``FLC_ObliquePoolFitFree`` to release ``*out_proj_cols`` and ``*out_proj_weights``.
+ *
+ * \param data Pointer to element (0, 0) of the 2-D input matrix (host or CUDA device)
+ * \param data_type Input element type (same 9 dtypes supported by ``FLC_ObliqueTransform``)
+ * \param nrow Number of rows (>= 0)
+ * \param ncol Number of original feature columns (>= 2)
+ * \param row_stride Stride between consecutive rows in elements (may be negative)
+ * \param col_stride Stride between consecutive columns in elements (may be negative)
+ * \param is_device_data 0 if ``data`` is host memory, 1 if ``data`` is CUDA device memory
+ * \param device_id CUDA device ordinal when ``is_device_data == 1`` (< 0 infers from ``data``)
+ * \param cuda_stream Optional ``cudaStream_t`` cast to ``void*`` when ``is_device_data == 1``
+ * \param num_proj Number of oblique projections (> 0)
+ * \param density Average number of features per projection (>= 1.0)
+ * \param seed Deterministic 64-bit PRNG seed
+ * \param sample_rows Maximum number of rows sampled to estimate median/IQR (> 0)
+ * \param num_threads Maximum OpenMP threads to use (<= 0 uses ``OMP_NUM_THREADS()``)
+ * \param[out] out_center Pre-allocated host float64 array of length ``ncol``
+ * \param[out] out_scale Pre-allocated host float64 array of length ``ncol``
+ * \param[out] out_proj_offsets Pre-allocated host int64 array of length ``num_proj + 1``
+ * \param[out] out_proj_cols Receives heap-allocated int32 array of length ``*out_total_terms``
+ * \param[out] out_proj_weights Receives heap-allocated float64 array of length ``*out_total_terms``
+ * \param[out] out_total_terms Receives total number of projection terms (``out_proj_offsets[num_proj]``)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_ObliquePoolFit(const void* data,
+                                        int data_type,
+                                        int64_t nrow,
+                                        int32_t ncol,
+                                        int64_t row_stride,
+                                        int64_t col_stride,
+                                        int is_device_data,
+                                        int device_id,
+                                        void* cuda_stream,
+                                        int32_t num_proj,
+                                        double density,
+                                        uint64_t seed,
+                                        int64_t sample_rows,
+                                        int num_threads,
+                                        double* out_center,
+                                        double* out_scale,
+                                        int64_t* out_proj_offsets,
+                                        int32_t** out_proj_cols,
+                                        double** out_proj_weights,
+                                        int64_t* out_total_terms);
+
+/*!
+ * \brief Free buffers allocated by ``FLC_ObliquePoolFit``.
+ * \param proj_cols Pointer returned via ``out_proj_cols`` (may be NULL)
+ * \param proj_weights Pointer returned via ``out_proj_weights`` (may be NULL)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_ObliquePoolFitFree(int32_t* proj_cols,
+                                            double* proj_weights);
+
+/*!
  * \brief Detect exact Tomek links (mutual opposite-class 1-NN pairs) on GPU or CPU.
  *
  * Writes a uint8_t ``row_mult`` keep vector ``out_keep_mult[0..num_rows-1]`` where
