@@ -360,6 +360,7 @@ size_t ContribScratchWarpBytes(int max_depth);
 size_t TileWsSharedBytes(const PredictPlan& plan, int num_col, size_t input_elem, int num_tree_per_iteration);
 size_t MaxSharedBytesPerBlock();
 
+class CUDADeviceObliquePool;
 class CUDAPackedForest;
 class CUDAPredictor;
 
@@ -431,11 +432,15 @@ class CUDAPredictor {
  private:
   std::shared_ptr<const CUDAPackedForest> GetForest(const Boosting* boosting, int device_id, bool double_thresholds,
                                                     bool compact);
+  std::shared_ptr<const CUDADeviceObliquePool> GetObliquePool(const Boosting* boosting, int device_id);
   std::mutex mutex_;
   // (device, double thresholds, compact layout)
   std::map<std::tuple<int, bool, bool>, std::shared_ptr<const CUDAPackedForest>> forests_;
+  // device -> cached device-resident copy of boosting's EmbeddedObliquePool
+  std::map<int, std::shared_ptr<const CUDADeviceObliquePool>> oblique_pools_;
   std::mutex scratch_mutex_;
-  // (device, stream lane, use): 0=pairwise span sums, 1=host input chunk, 2=host output chunk, 3=TreeSHAP scratch
+  // (device, stream lane, use): 0=pairwise span sums, 1=host input chunk, 2=host output chunk,
+  // 3=TreeSHAP scratch, 4=augmented oblique input chunk
   std::map<std::tuple<int, int, int>, std::unique_ptr<CUDAVector<char>>> scratch_;
   std::map<std::pair<int, int>, cudaStream_t> streams_;   // (device, lane): the chunk streams of host inputs
 };

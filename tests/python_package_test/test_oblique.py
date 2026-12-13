@@ -489,3 +489,206 @@ def test_unaligned_c_contiguous_input_buffer(dtype):
     np.testing.assert_allclose(
         actual[:, src.shape[1] :], expected[:, src.shape[1] :], rtol=2e-6, atol=2e-6, equal_nan=True
     )
+
+
+def test_embedded_oblique_booster_cpu_all_paths_and_serialization(tmp_path):
+    """Embedded ObliquePool inside C++ Booster matches external transform bit-for-bit across all CPU paths & formats."""
+    rng = np.random.default_rng(101)
+    n_tr, n_te, p_raw, k_proj = 320, 64, 8, 12
+    X_tr = rng.normal(size=(n_tr, p_raw)).astype(np.float32)
+    X_te = rng.normal(size=(n_te, p_raw)).astype(np.float32)
+    X_tr[3, 1] = np.nan
+    X_te[0, 2] = np.nan
+    X_te[5, 4] = 1e-40  # sub-kZeroThreshold raw value: must NOT be zeroed before projection!
+    y_tr = (X_tr[:, 0] * 1.5 - X_tr[:, 1] + 0.7 * X_tr[:, 2] > 0.0).astype(np.float32)
+
+    pool = ObliquePool(num_projections=k_proj, density=3.0, seed=19).fit(X_tr)
+    X_tr_aug = pool.transform(X_tr)
+    X_te_aug_f32 = pool.transform(X_te)
+    X_te_f64 = X_te.astype(np.float64)
+    X_te_aug_f64 = pool.transform(X_te_f64)
+
+    params = {"objective": "binary", "device_type": "cpu", "num_leaves": 15, "learning_rate": 0.1, "verbose": -1}
+    ref_bst = lgb.train(params, lgb.Dataset(X_tr_aug, label=y_tr), num_boost_round=15)
+    assert not ref_bst.has_oblique_pool
+    assert ref_bst.oblique_pool_info() is None
+
+    expected_f32 = ref_bst.predict(X_te_aug_f32, device="cpu")
+    expected_f64 = ref_bst.predict(X_te_aug_f64, device="cpu")
+    expected_raw = ref_bst.predict(X_te_aug_f32, raw_score=True, device="cpu")
+    expected_leaf = ref_bst.predict(X_te_aug_f32, pred_leaf=True, device="cpu")
+    expected_contrib = ref_bst.predict(X_te_aug_f32, pred_contrib=True, device="cpu")
+
+    # Attach ObliquePool natively into a clone of the Booster
+    emb_bst = lgb.Booster(model_str=ref_bst.model_to_string())
+    emb_bst.set_oblique_pool(pool)
+    assert emb_bst.has_oblique_pool
+    assert emb_bst.oblique_pool_info() == (p_raw, k_proj)
+
+    # Batch C-contiguous float32 & float64, F-contiguous float32 & float64, single-row (1, p_raw), small batch (2, p_raw)
+    np.testing.assert_array_equal(emb_bst.predict(X_te, device="cpu"), expected_f32)
+    np.testing.assert_array_equal(emb_bst.predict(X_te_f64, device="cpu"), expected_f64)
+    np.testing.assert_array_equal(emb_bst.predict(np.asfortranarray(X_te), device="cpu"), expected_f32)
+    np.testing.assert_array_equal(emb_bst.predict(np.asfortranarray(X_te_f64), device="cpu"), expected_f64)
+    np.testing.assert_array_equal(emb_bst.predict(X_te[:1], device="cpu"), expected_f32[:1])
+    np.testing.assert_array_equal(emb_bst.predict(X_te_f64[:1], device="cpu"), expected_f64[:1])
+    np.testing.assert_array_equal(emb_bst.predict(X_te[:2], device="cpu"), expected_f32[:2])
+    np.testing.assert_array_equal(emb_bst.predict(X_te, raw_score=True, device="cpu"), expected_raw)
+    np.testing.assert_array_equal(emb_bst.predict(X_te, pred_leaf=True, device="cpu"), expected_leaf)
+    np.testing.assert_allclose(
+        emb_bst.predict(X_te, pred_contrib=True, device="cpu"), expected_contrib, rtol=1e-12, atol=1e-12
+    )
+
+    # CSR sparse input
+    scipy_sparse = pytest.importorskip("scipy.sparse")
+    X_te_no_nan = np.nan_to_num(X_te_f64, nan=0.0)
+    expected_csr = ref_bst.predict(pool.transform(X_te_no_nan), device="cpu")
+    np.testing.assert_allclose(
+        emb_bst.predict(scipy_sparse.csr_matrix(X_te_no_nan), device="cpu"), expected_csr, rtol=1e-12, atol=1e-12
+    )
+
+    # Text model save/load round-trip (zero sidecar)
+    txt_path = tmp_path / "embedded_oblique.txt"
+    emb_bst.save_model(txt_path)
+    reloaded_txt = lgb.Booster(model_file=txt_path)
+    assert reloaded_txt.has_oblique_pool
+    assert reloaded_txt.oblique_pool_info() == (p_raw, k_proj)
+    np.testing.assert_array_equal(reloaded_txt.predict(X_te, device="cpu"), expected_f32)
+
+    # Binary .falb save/load round-trip (zero sidecar)
+    falb_path = tmp_path / "embedded_oblique.falb"
+    emb_bst.save_model(falb_path)
+    reloaded_falb = lgb.Booster(model_file=falb_path)
+    assert reloaded_falb.has_oblique_pool
+    assert reloaded_falb.oblique_pool_info() == (p_raw, k_proj)
+    np.testing.assert_array_equal(reloaded_falb.predict(X_te, device="cpu"), expected_f32)
+
+    # Pickle round-trip
+    unpickled = pickle.loads(pickle.dumps(emb_bst))
+    assert unpickled.has_oblique_pool
+    np.testing.assert_array_equal(unpickled.predict(X_te, device="cpu"), expected_f32)
+
+    # Wrong width rejected even with predict_disable_shape_check=True when < num_raw_features
+    with pytest.raises(lgb.basic.FalcataError, match="expected raw input features"):
+        emb_bst.predict(X_te[:, :-1], device="cpu")
+    with pytest.raises(lgb.basic.FalcataError, match="fewer than the model's embedded oblique pool"):
+        emb_bst.predict(X_te[:, :-1], device="cpu", predict_disable_shape_check=True)
+    with pytest.raises(lgb.basic.FalcataError, match="expected raw input features"):
+        emb_bst.predict(X_te_aug_f32, device="cpu")
+
+    # clear_oblique_pool restores augmented-width input behavior
+    emb_bst.clear_oblique_pool()
+    assert not emb_bst.has_oblique_pool
+    np.testing.assert_array_equal(emb_bst.predict(X_te_aug_f32, device="cpu"), expected_f32)
+
+
+def test_embedded_oblique_booster_mixed_dataframe_with_categoricals(tmp_path):
+    """Mixed numeric+categorical pandas DataFrame predicts straight through C++ columnar path without pd.concat."""
+    pd = pytest.importorskip("pandas")
+    rng = np.random.default_rng(107)
+    n = 360
+    df = pd.DataFrame(
+        {
+            "num_a": rng.normal(size=n).astype(np.float32),
+            "cat_0": pd.Categorical(rng.choice(["red", "green", "blue"], size=n)),
+            "num_b": rng.normal(size=n).astype(np.float32),
+            "cat_1": pd.Categorical(rng.choice(["x", "y", "z", "w"], size=n)),
+            "num_c": rng.normal(size=n).astype(np.float32),
+        }
+    )
+    df.loc[4, "num_a"] = np.nan
+    df.loc[310, "num_b"] = np.nan
+    y = (df["num_a"].fillna(0.0) - 0.8 * df["num_b"].fillna(0.0) + (df["cat_0"] == "red").astype(float) > 0.2).astype(
+        np.float32
+    )
+
+    num_cols = ["num_a", "num_b", "num_c"]
+    raw_col_indices = [0, 2, 4]
+    df_tr, df_te = df.iloc[:300].reset_index(drop=True), df.iloc[300:].reset_index(drop=True)
+    pool = ObliquePool(num_projections=10, density=2.5, seed=7).fit(df_tr[num_cols].to_numpy(dtype=np.float32))
+
+    def augment_df(frame):
+        z = pool.transform(frame[num_cols].to_numpy(dtype=np.float32))[:, len(num_cols) :]
+        z_df = pd.DataFrame(z, index=frame.index, columns=[f"__oblique_{j}" for j in range(z.shape[1])])
+        return pd.concat([frame, z_df], axis=1)
+
+    df_tr_aug = augment_df(df_tr)
+    df_te_aug = augment_df(df_te)
+    ref_bst = lgb.train(
+        {"objective": "binary", "device_type": "cpu", "num_leaves": 15, "verbose": -1},
+        lgb.Dataset(df_tr_aug, label=y[:300]),
+        num_boost_round=15,
+    )
+    expected = ref_bst.predict(df_te_aug, device="cpu")
+
+    emb_bst = lgb.Booster(model_str=ref_bst.model_to_string())
+    emb_bst.set_oblique_pool(pool, num_raw_features=df.shape[1], raw_col_indices=raw_col_indices)
+    assert emb_bst.oblique_pool_info() == (df.shape[1], 10)
+
+    # Direct raw DataFrame prediction (hits FLC_BoosterPredictForColumnArraysFast with zero pd.concat!)
+    actual = emb_bst.predict(df_te, device="cpu")
+    np.testing.assert_allclose(actual, expected, rtol=1e-12, atol=1e-12)
+    actual_val = emb_bst.predict(df_te, device="cpu", validate_features=True)
+    np.testing.assert_allclose(actual_val, expected, rtol=1e-12, atol=1e-12)
+
+    # Wrong DataFrame column name rejected by validate_features=True
+    df_bad = df_te.rename(columns={"num_b": "wrong_name"})
+    with pytest.raises(lgb.basic.FalcataError, match="Expected 'num_b' at position 2"):
+        emb_bst.predict(df_bad, device="cpu", validate_features=True)
+
+    # Reload from .falb and predict raw DataFrame directly
+    falb_path = tmp_path / "mixed_cat_oblique.falb"
+    emb_bst.save_model(falb_path)
+    reloaded = lgb.Booster(model_file=falb_path)
+    np.testing.assert_allclose(reloaded.predict(df_te, device="cpu"), expected, rtol=1e-12, atol=1e-12)
+
+
+def test_embedded_oblique_booster_cuda_host_and_device_parity():
+    """CUDA fused predict (host float32/float64 + on-device PyTorch CUDA tensor) matches CPU bit-for-bit."""
+    if not lgb.basic._cuda_predictor_usable():
+        pytest.skip("CUDA predictor not available")
+    rng = np.random.default_rng(131)
+    n_tr, n_te, p_raw, k_proj = 400, 128, 10, 16
+    X_tr = rng.normal(size=(n_tr, p_raw)).astype(np.float32)
+    X_te = rng.normal(size=(n_te, p_raw)).astype(np.float32)
+    X_te[1, 3] = np.nan
+    y_tr = (X_tr[:, 0] + 0.5 * X_tr[:, 2] - X_tr[:, 4] > 0.0).astype(np.float32)
+
+    pool = ObliquePool(num_projections=k_proj, density=3.0, seed=23).fit(X_tr)
+    X_tr_aug = pool.transform(X_tr)
+    ref_bst = lgb.train(
+        {"objective": "binary", "device_type": "cuda", "num_leaves": 15, "verbose": -1},
+        lgb.Dataset(X_tr_aug, label=y_tr),
+        num_boost_round=20,
+    )
+    emb_bst = lgb.Booster(model_str=ref_bst.model_to_string())
+    emb_bst.set_oblique_pool(pool)
+
+    cpu_f32 = emb_bst.predict(X_te, device="cpu")
+    cpu_f64 = emb_bst.predict(X_te.astype(np.float64), device="cpu")
+    cpu_leaf = emb_bst.predict(X_te, pred_leaf=True, device="cpu")
+    cpu_contrib = emb_bst.predict(X_te, pred_contrib=True, device="cpu")
+
+    # Host float32 (C-order & F-order), host float64, deterministic bit-identity, leaf, contrib
+    np.testing.assert_array_equal(emb_bst.predict(X_te, device="cuda", deterministic=True), cpu_f32)
+    np.testing.assert_array_equal(emb_bst.predict(np.asfortranarray(X_te), device="cuda", deterministic=True), cpu_f32)
+    np.testing.assert_array_equal(emb_bst.predict(X_te.astype(np.float64), device="cuda", deterministic=True), cpu_f64)
+    np.testing.assert_allclose(
+        emb_bst.predict(X_te, device="cuda", deterministic=False), cpu_f32, rtol=1e-12, atol=1e-12
+    )
+    np.testing.assert_array_equal(emb_bst.predict(X_te, pred_leaf=True, device="cuda"), cpu_leaf)
+    np.testing.assert_allclose(
+        emb_bst.predict(X_te, pred_contrib=True, device="cuda"), cpu_contrib, rtol=1e-12, atol=1e-12
+    )
+
+    # On-device CUDA tensor (zero H2D input transfer!)
+    try:
+        import torch  # noqa: PLC0415
+
+        if torch.cuda.is_available():
+            t_f32 = torch.from_numpy(X_te).cuda()
+            out_dev = emb_bst.predict(t_f32, device="cuda", deterministic=True)
+            out_np = out_dev.cpu().numpy() if hasattr(out_dev, "cpu") else np.asarray(out_dev)
+            np.testing.assert_array_equal(out_np, cpu_f32)
+    except ImportError:
+        pass

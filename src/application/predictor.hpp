@@ -13,13 +13,14 @@
 #include <Falcata/utils/openmp_wrapper.h>
 #include <Falcata/utils/text_reader.h>
 
-#include <string>
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <string>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -75,6 +76,7 @@ class Predictor {
     num_pred_one_row_ = boosting_->NumPredictOneRow(start_iteration,
         num_iteration, predict_leaf_index, predict_contrib);
     num_feature_ = boosting_->MaxFeatureIdx() + 1;
+    oblique_pool_ = boosting_->GetObliquePool();
   }
 
   Predictor(const Predictor&) = delete;
@@ -113,6 +115,8 @@ class Predictor {
   }
 
   inline bool is_predict_contrib() const { return predict_contrib_; }
+
+  inline const EmbeddedObliquePool* oblique_pool() const { return oblique_pool_; }
 
   /*!
   * \brief Thread-safe direct prediction from a dense num_feature_-length row buffer
@@ -234,15 +238,20 @@ class Predictor {
   void PredictFileInBatches(const char* data_filename, bool header, bool disable_shape_check, bool precise_float_parser,
                             const std::function<void(data_size_t, const double*)>& sink) {
     auto label_idx = header ? -1 : boosting_->LabelIdx();
-    auto parser = std::unique_ptr<Parser>(Parser::CreateParser(data_filename, header, boosting_->MaxFeatureIdx() + 1, label_idx,
+    const int expected_cols = boosting_->ExpectedInputNumFeatures();
+    auto parser = std::unique_ptr<Parser>(Parser::CreateParser(data_filename, header, expected_cols, label_idx,
                                                                precise_float_parser, boosting_->ParserConfigStr()));
 
     if (parser == nullptr) {
       Log::Fatal("Could not recognize the data format of data file %s", data_filename);
     }
-    if (!header && !disable_shape_check && parser->NumFeatures() != boosting_->MaxFeatureIdx() + 1) {
+    if (!header && !disable_shape_check && parser->NumFeatures() != expected_cols) {
       Log::Fatal("The number of features in data (%d) is not the same as it was in training data (%d).\n" \
-                 "You can set ``predict_disable_shape_check=true`` to discard this error, but please be aware what you are doing.", parser->NumFeatures(), boosting_->MaxFeatureIdx() + 1);
+                 "You can set ``predict_disable_shape_check=true`` to discard this error, but please be aware what you are doing.", parser->NumFeatures(), expected_cols);
+    }
+    if (oblique_pool_ != nullptr && !header && parser->NumFeatures() < oblique_pool_->num_raw_features) {
+      Log::Fatal("The number of features in data (%d) is fewer than the model's embedded oblique pool raw features (%d).",
+                 parser->NumFeatures(), oblique_pool_->num_raw_features);
     }
     TextReader<data_size_t> predict_data_reader(data_filename, header);
     std::vector<int> feature_remapper(parser->NumFeatures(), -1);
@@ -259,7 +268,8 @@ class Predictor {
         header_mapper[header_words[i]] = i;
       }
       const auto& fnames = boosting_->FeatureNames();
-      for (int i = 0; i < static_cast<int>(fnames.size()); ++i) {
+      const int map_limit = std::min<int>(static_cast<int>(fnames.size()), expected_cols);
+      for (int i = 0; i < map_limit; ++i) {
         // a header naming more columns than the data lines hold cannot place the extra names
         if (header_mapper.count(fnames[i]) > 0 &&
             header_mapper.at(fnames[i]) >= static_cast<int>(feature_remapper.size())) {
@@ -347,7 +357,7 @@ class Predictor {
         predict_fun_ = [this, KSparseThreshold](
                            const std::vector<std::pair<int, double>>& features,
                            double* output) {
-          if (num_feature_ > kSparseFeatureThreshold &&
+          if (oblique_pool_ == nullptr && num_feature_ > kSparseFeatureThreshold &&
               features.size() < KSparseThreshold) {
             auto buf = CopyToPredictMap(features);
             boosting_->PredictLeafIndexByMapInRange(buf, output, range_);
@@ -376,7 +386,7 @@ class Predictor {
         predict_fun_ = [this, KSparseThreshold](
                            const std::vector<std::pair<int, double>>& features,
                            double* output) {
-          if (num_feature_ > kSparseFeatureThreshold &&
+          if (oblique_pool_ == nullptr && num_feature_ > kSparseFeatureThreshold &&
               features.size() < KSparseThreshold) {
             auto buf = CopyToPredictMap(features);
             boosting_->PredictRawByMapInRange(buf, output, early_stop_ptr_, range_);
@@ -390,7 +400,7 @@ class Predictor {
         predict_fun_ = [this, KSparseThreshold](
                            const std::vector<std::pair<int, double>>& features,
                            double* output) {
-          if (num_feature_ > kSparseFeatureThreshold &&
+          if (oblique_pool_ == nullptr && num_feature_ > kSparseFeatureThreshold &&
               features.size() < KSparseThreshold) {
             auto buf = CopyToPredictMap(features);
             boosting_->PredictByMapInRange(buf, output, early_stop_ptr_, range_);
@@ -442,6 +452,16 @@ class Predictor {
   }
 
   void CopyToPredictBuffer(double* pred_buf, const std::vector<std::pair<int, double>>& features) const {
+    if (oblique_pool_ != nullptr) {
+      const int raw_limit = oblique_pool_->num_raw_features;
+      for (const auto& feature : features) {
+        if (feature.first >= 0 && feature.first < raw_limit) {
+          pred_buf[feature.first] = feature.second;
+        }
+      }
+      oblique_pool_->ComputeProjectionsRow(pred_buf, pred_buf + raw_limit);
+      return;
+    }
     for (const auto &feature : features) {
       if (feature.first >= 0 && feature.first < num_feature_) {
         pred_buf[feature.first] = feature.second;
@@ -450,6 +470,20 @@ class Predictor {
   }
 
   void ClearPredictBuffer(double* pred_buf, size_t buf_size, const std::vector<std::pair<int, double>>& features) const {
+    if (oblique_pool_ != nullptr) {
+      const int raw_limit = oblique_pool_->num_raw_features;
+      if (features.size() > static_cast<size_t>(raw_limit / 2)) {
+        std::memset(pred_buf, 0, sizeof(double) * static_cast<size_t>(raw_limit));
+      } else {
+        for (const auto& feature : features) {
+          if (feature.first >= 0 && feature.first < raw_limit) {
+            pred_buf[feature.first] = 0.0;
+          }
+        }
+      }
+      std::memset(pred_buf + raw_limit, 0, sizeof(double) * static_cast<size_t>(oblique_pool_->num_proj));
+      return;
+    }
     if (features.size() > static_cast<size_t>(buf_size / 2)) {
       std::memset(pred_buf, 0, sizeof(double)*(buf_size));
     } else {
@@ -463,6 +497,24 @@ class Predictor {
 
   std::unordered_map<int, double> CopyToPredictMap(const std::vector<std::pair<int, double>>& features) const {
     std::unordered_map<int, double> buf;
+    if (oblique_pool_ != nullptr) {
+      const int raw_limit = oblique_pool_->num_raw_features;
+      std::vector<double> raw(static_cast<size_t>(raw_limit), 0.0);
+      for (const auto& feature : features) {
+        if (feature.first >= 0 && feature.first < raw_limit) {
+          raw[static_cast<size_t>(feature.first)] = feature.second;
+          buf[feature.first] = feature.second;
+        }
+      }
+      std::vector<double> proj(static_cast<size_t>(oblique_pool_->num_proj), 0.0);
+      oblique_pool_->ComputeProjectionsRow(raw.data(), proj.data());
+      for (int j = 0; j < oblique_pool_->num_proj; ++j) {
+        if (proj[static_cast<size_t>(j)] != 0.0) {
+          buf[raw_limit + j] = proj[static_cast<size_t>(j)];
+        }
+      }
+      return buf;
+    }
     for (const auto &feature : features) {
       if (feature.first < num_feature_) {
         buf[feature.first] = feature.second;
@@ -486,6 +538,7 @@ class Predictor {
   bool predict_contrib_ = false;
   int num_feature_;
   int num_pred_one_row_;
+  const EmbeddedObliquePool* oblique_pool_ = nullptr;
   mutable std::vector<std::vector<double, Common::AlignmentAllocator<double, kAlignedSize>>> predict_buf_;
 };
 

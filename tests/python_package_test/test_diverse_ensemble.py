@@ -903,13 +903,20 @@ def test_diverse_ensemble_unified_dataset_and_single_booster_with_oblique(batch_
     # Oblique family boosters should use oblique columns.
     assert sum(bst.feature_importance(importance_type="split")[n_raw:].sum() for bst in ens.family_boosters_[1]) > 0
 
-    # Both raw + oblique selected -> still compiles into ONE unified native Booster!
+    # Both raw + oblique selected -> still compiles into ONE unified native Booster with embedded ObliquePool!
     assert ens.selected_uses_oblique_ is True
     unified_bst = ens.to_booster()
+    assert unified_bst.has_oblique_pool is True
+    assert unified_bst.oblique_pool_info() == (n_raw, 16)
     X_val = df.iloc[1000:]
     p_ens = ens.predict(X_val)
-    p_bst = unified_bst.predict(ens.transform_features(X_val))
+    p_bst = unified_bst.predict(X_val)
     np.testing.assert_allclose(p_ens, p_bst, rtol=1e-12, atol=1e-12)
+    # Single-file serialization round-trip (text model -> reload -> raw X_val predict, zero sidecar!)
+    reloaded_bst = flc.Booster(model_str=unified_bst.model_to_string())
+    assert reloaded_bst.has_oblique_pool is True
+    np.testing.assert_allclose(reloaded_bst.predict(X_val), p_ens, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(reloaded_bst.predict(X_val, validate_features=True), p_ens, rtol=1e-12, atol=1e-12)
 
     # Verify legacy pickled DiverseEnsemble objects (missing unified_booster_) still predict identically.
     saved_unified = ens.unified_booster_
@@ -920,16 +927,16 @@ def test_diverse_ensemble_unified_dataset_and_single_booster_with_oblique(batch_
     ens.unified_booster_ = saved_unified
 
     # Force a raw-only selection by replacing the oblique OOF with noise so best/prob paths unconditionally
-    # exercise the raw-only predict_disable_shape_check=True optimization and width validation!
+    # exercise the raw-only zero-term embedded pool optimization and width validation!
     assert ens.oof_raw_ is not None
     ens.oof_raw_[:, 1] = 0.0
     ens.select(method="best")
     assert ens.selected_uses_oblique_ is False
     p_raw_only = ens.predict(X_val)
-    p_bst_raw = ens.to_booster().predict(ens.transform_features(X_val))
+    p_bst_raw = ens.to_booster().predict(X_val)
     np.testing.assert_allclose(p_raw_only, p_bst_raw, rtol=1e-12, atol=1e-12)
     np.testing.assert_allclose(ens.predict(X_val, validate_features=True), p_raw_only, rtol=1e-12, atol=1e-12)
-    with pytest.raises(ValueError, match="number of features in data"):
+    with pytest.raises((ValueError, flc.basic.FalcataError), match="number of features in data"):
         ens.predict(X_val.iloc[:, 1:])
 
     # Also test probability-space raw-only path + width validation + validate_features=True (nn_ridge uses prob space on binary).

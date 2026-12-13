@@ -1747,22 +1747,28 @@ int FLC_BoosterValidateFeatureNames(BoosterHandle handle,
                                      const char** data_names,
                                      int data_num_features) {
   API_BEGIN();
+  Booster* ref_booster = reinterpret_cast<Booster*>(handle);
+  CHECK_NOTNULL(ref_booster);
+  int32_t oblique_raw = 0;
+  int32_t oblique_proj = 0;
+  const bool has_oblique = ref_booster->GetObliquePoolInfo(&oblique_raw, &oblique_proj);
   int booster_num_features = 0;
   size_t out_buffer_len = 0;
   // the nested calls record their own error message; pass the failure on
   if (FLC_BoosterGetFeatureNames(handle, 0, &booster_num_features, 0, &out_buffer_len, nullptr) != 0) {
     return -1;
   }
-  if (booster_num_features != data_num_features) {
-    Log::Fatal("Model was trained on %d features, but got %d input features to predict.", booster_num_features, data_num_features);
+  const int expected_num_features = has_oblique ? oblique_raw : booster_num_features;
+  if (expected_num_features != data_num_features) {
+    Log::Fatal("Model was trained on %d features, but got %d input features to predict.", expected_num_features, data_num_features);
   }
   std::vector<std::vector<char>> tmp_names(booster_num_features, std::vector<char>(out_buffer_len));
   std::vector<char*> booster_names = Vector2Ptr(&tmp_names);
-  if (FLC_BoosterGetFeatureNames(handle, data_num_features, &booster_num_features, out_buffer_len, &out_buffer_len,
+  if (FLC_BoosterGetFeatureNames(handle, booster_num_features, &booster_num_features, out_buffer_len, &out_buffer_len,
                                  booster_names.data()) != 0) {
     return -1;
   }
-  for (int i = 0; i < booster_num_features; ++i) {
+  for (int i = 0; i < expected_num_features; ++i) {
     // training stored "a b" as "a_b" (Dataset::set_feature_names): the frame it was trained on must still validate
     if (Dataset::StoredFeatureName(data_names[i]) != booster_names[i]) {
       Log::Fatal("Expected '%s' at position %d but found '%s'", booster_names[i], i, data_names[i]);

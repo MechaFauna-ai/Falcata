@@ -8,6 +8,7 @@
 
 #include <Falcata/config.h>
 #include <Falcata/meta.h>
+#include <Falcata/oblique_pool.h>
 #include <Falcata/utils/log.h>
 
 #include <map>
@@ -586,6 +587,20 @@ class FALCATA_EXPORT Boosting {
   virtual int LeafValueDim() const { return 1; }
 
   virtual std::string ParserConfigStr() const = 0;
+
+  /*! \brief Return the embedded sparse oblique projection pool, or nullptr if none is attached. */
+  virtual const EmbeddedObliquePool* GetObliquePool() const { return nullptr; }
+
+  /*! \brief Attach (or clear when nullptr) an embedded sparse oblique projection pool. */
+  virtual void SetObliquePool(std::unique_ptr<EmbeddedObliquePool> /*pool*/) {
+    Log::Fatal("SetObliquePool is not implemented for this boosting type");
+  }
+
+  /*! \brief Expected raw input column count at predict time (raw features if an oblique pool is embedded). */
+  inline int ExpectedInputNumFeatures() const {
+    const EmbeddedObliquePool* pool = GetObliquePool();
+    return (pool != nullptr) ? pool->num_raw_features : (MaxFeatureIdx() + 1);
+  }
 
   /*!
   * \brief Dump a single tree and minimal model metadata to json format string
