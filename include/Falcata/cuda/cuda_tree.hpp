@@ -534,6 +534,9 @@ class CUDATree : public Tree {
   inline void AddBias(double val) override;
   void AddBiasOnStream(double val, cudaStream_t stream);
 
+  /*! \brief Async copy device cuda_leaf_value_ back into host leaf_value_ on stream (after in-place GPU leaf renewal). */
+  void SyncLeafValuesToHostOnStream(cudaStream_t stream);
+
   void ToHost(void* readback_staging_host = nullptr, void* readback_staging_device = nullptr,
               size_t readback_staging_bytes = 0,
               const std::function<void()>& after_device_copy = std::function<void()>(),

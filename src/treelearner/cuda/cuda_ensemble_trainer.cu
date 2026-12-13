@@ -350,6 +350,96 @@ void EnsembleLaunchValidLossSum(
   CUDASUCCESS_OR_FATAL(cudaGetLastError());
 }
 
+namespace {
+
+__global__ void EnsembleBreimanAccumLeafKernel(
+    const int* __restrict__ row_to_leaf,
+    const data_size_t* __restrict__ bag_indices,
+    const data_size_t bag_cnt,
+    const label_t* __restrict__ labels,
+    const label_t* __restrict__ data_weights,
+    const uint8_t* __restrict__ row_mult,
+    const double label_w_neg,
+    const double label_w_pos,
+    const int num_leaves,
+    double* __restrict__ sum_wy,
+    double* __restrict__ sum_w) {
+  const data_size_t i = static_cast<data_size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= bag_cnt) {
+    return;
+  }
+  const data_size_t row = (bag_indices != nullptr) ? __ldg(bag_indices + i) : i;
+  const uint8_t rm = (row_mult != nullptr) ? __ldg(row_mult + row) : 1u;
+  if (rm == 0u) {
+    return;
+  }
+  const int leaf = (num_leaves == 1) ? 0 : __ldg(row_to_leaf + row);
+  if (leaf < 0 || leaf >= num_leaves) {
+    return;
+  }
+  const bool is_pos = (__ldg(labels + row) > 0);
+  double w = (data_weights != nullptr) ? static_cast<double>(__ldg(data_weights + row)) : 1.0;
+  if (rm > 1u) {
+    w *= static_cast<double>(rm);
+  }
+  w *= is_pos ? label_w_pos : label_w_neg;
+  if (w <= 0.0) {
+    return;
+  }
+  atomicAdd(sum_w + leaf, w);
+  if (is_pos) {
+    atomicAdd(sum_wy + leaf, w);
+  }
+}
+
+__global__ void EnsembleBreimanFinalizeLeafKernel(
+    const double* __restrict__ sum_wy,
+    const double* __restrict__ sum_w,
+    const double safe_prior,
+    const double safe_alpha,
+    const double inv_sig,
+    const int num_leaves,
+    double* __restrict__ out_leaf_values) {
+  const int leaf = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (leaf >= num_leaves) {
+    return;
+  }
+  const double denom = sum_w[leaf] + safe_alpha;
+  const double p_hat = (denom > 0.0) ? ((sum_wy[leaf] + safe_alpha * safe_prior) / denom) : safe_prior;
+  const double pc = fmin(1.0 - 1e-6, fmax(1e-6, p_hat));
+  out_leaf_values[leaf] = log(pc / (1.0 - pc)) * inv_sig;
+}
+
+}  // namespace
+
+void EnsembleLaunchBreimanBinaryRFLeaves(
+    const int* row_to_leaf, const data_size_t* bag_indices, const data_size_t bag_cnt,
+    const label_t* labels, const label_t* data_weights, const uint8_t* row_mult,
+    const double prior, const double alpha, const double sigmoid,
+    const double label_w_neg, const double label_w_pos,
+    const int num_leaves, double* scratch_2l, double* out_leaf_values, cudaStream_t stream) {
+  if (num_leaves <= 0 || out_leaf_values == nullptr) {
+    return;
+  }
+  CUDASUCCESS_OR_FATAL(cudaMemsetAsync(scratch_2l, 0, sizeof(double) * 2 * static_cast<size_t>(num_leaves), stream));
+  double* sum_wy = scratch_2l;
+  double* sum_w = scratch_2l + num_leaves;
+  if (bag_cnt > 0 && (num_leaves == 1 || row_to_leaf != nullptr)) {
+    const int blocks = CUDABlockCount(bag_cnt, kEnsembleBlock);
+    EnsembleBreimanAccumLeafKernel<<<blocks, kEnsembleBlock, 0, stream>>>(
+        row_to_leaf, bag_indices, bag_cnt, labels, data_weights, row_mult,
+        label_w_neg, label_w_pos, num_leaves, sum_wy, sum_w);
+    CUDASUCCESS_OR_FATAL(cudaGetLastError());
+  }
+  const double safe_prior = std::min(1.0 - 1e-6, std::max(1e-6, prior));
+  const double safe_alpha = std::max(0.0, alpha);
+  const double inv_sig = (std::fabs(sigmoid) > kEpsilon) ? (1.0 / sigmoid) : 1.0;
+  const int leaf_blocks = CUDABlockCount(num_leaves, kEnsembleBlock);
+  EnsembleBreimanFinalizeLeafKernel<<<leaf_blocks, kEnsembleBlock, 0, stream>>>(
+      sum_wy, sum_w, safe_prior, safe_alpha, inv_sig, num_leaves, out_leaf_values);
+  CUDASUCCESS_OR_FATAL(cudaGetLastError());
+}
+
 }  // namespace Falcata
 
 #endif  // USE_CUDA

@@ -123,6 +123,23 @@ class TreeLearner {
    */
   virtual void SetAllowedFeatures(const std::vector<uint8_t>& /*allowed_raw_mask*/) {}
 
+  /*!
+   * \brief Replace binary RF leaf outputs with prior-smoothed Breiman empirical log-odds:
+   *        p_hat = (sum_wy + alpha * prior) / (sum_w + alpha), output = log(p_hat / (1 - p_hat)) / sigmoid.
+   */
+  virtual void RenewTreeOutputBreimanBinary(Tree* /*tree*/,
+                                            const label_t* /*labels*/,
+                                            const label_t* /*weights*/,
+                                            const uint8_t* /*row_mult*/,
+                                            double /*prior*/,
+                                            double /*alpha*/,
+                                            double /*sigmoid*/,
+                                            double /*label_w_neg*/,
+                                            double /*label_w_pos*/,
+                                            data_size_t /*total_num_data*/,
+                                            const data_size_t* /*bag_indices*/,
+                                            data_size_t /*bag_cnt*/) const {}
+
   TreeLearner() = default;
   /*! \brief Disable copy */
   TreeLearner& operator=(const TreeLearner&) = delete;

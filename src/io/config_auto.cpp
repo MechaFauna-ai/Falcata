@@ -246,6 +246,8 @@ const std::unordered_set<std::string>& Config::parameter_set() {
   "honest_ratio_leaf_examples",
   "honest_fixed_separation",
   "honest_seed",
+  "rf_breiman_leaves",
+  "rf_leaf_smoothing",
   "drop_rate",
   "max_drop",
   "skip_drop",
@@ -482,6 +484,11 @@ void Config::GetMembersFromString(const std::unordered_map<std::string, std::str
   GetBool(params, "honest_fixed_separation", &honest_fixed_separation);
 
   GetInt(params, "honest_seed", &honest_seed);
+
+  GetBool(params, "rf_breiman_leaves", &rf_breiman_leaves);
+
+  GetDouble(params, "rf_leaf_smoothing", &rf_leaf_smoothing);
+  CHECK_GE(rf_leaf_smoothing, 0.0);
 
   GetDouble(params, "drop_rate", &drop_rate);
   CHECK_GE(drop_rate, 0.0);
@@ -810,6 +817,8 @@ std::string Config::SaveMembersToString() const {
   str_buf << "[honest_ratio_leaf_examples: " << honest_ratio_leaf_examples << "]\n";
   str_buf << "[honest_fixed_separation: " << honest_fixed_separation << "]\n";
   str_buf << "[honest_seed: " << honest_seed << "]\n";
+  str_buf << "[rf_breiman_leaves: " << rf_breiman_leaves << "]\n";
+  str_buf << "[rf_leaf_smoothing: " << rf_leaf_smoothing << "]\n";
   str_buf << "[drop_rate: " << drop_rate << "]\n";
   str_buf << "[max_drop: " << max_drop << "]\n";
   str_buf << "[skip_drop: " << skip_drop << "]\n";
@@ -960,6 +969,8 @@ const std::unordered_map<std::string, std::vector<std::string>>& Config::paramet
     {"honest_ratio_leaf_examples", {}},
     {"honest_fixed_separation", {}},
     {"honest_seed", {}},
+    {"rf_breiman_leaves", {}},
+    {"rf_leaf_smoothing", {}},
     {"drop_rate", {"rate_drop"}},
     {"max_drop", {}},
     {"skip_drop", {}},
@@ -1129,6 +1140,8 @@ const std::unordered_map<std::string, std::string>& Config::ParameterTypes() {
     {"honest_ratio_leaf_examples", "double"},
     {"honest_fixed_separation", "bool"},
     {"honest_seed", "int"},
+    {"rf_breiman_leaves", "bool"},
+    {"rf_leaf_smoothing", "double"},
     {"drop_rate", "double"},
     {"max_drop", "int"},
     {"skip_drop", "double"},

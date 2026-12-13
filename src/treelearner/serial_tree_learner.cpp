@@ -1407,6 +1407,75 @@ void SerialTreeLearner::RenewTreeOutput(Tree* tree, const ObjectiveFunction* obj
   }
 }
 
+void SerialTreeLearner::RenewTreeOutputBreimanBinary(Tree* tree,
+                                                     const label_t* labels,
+                                                     const label_t* weights,
+                                                     const uint8_t* row_mult,
+                                                     const double prior,
+                                                     const double alpha,
+                                                     const double sigmoid,
+                                                     const double label_w_neg,
+                                                     const double label_w_pos,
+                                                     const data_size_t total_num_data,
+                                                     const data_size_t* bag_indices,
+                                                     const data_size_t bag_cnt) const {
+  if (tree == nullptr || labels == nullptr || tree->num_leaves() <= 0) {
+    return;
+  }
+  const int n_leaves = tree->num_leaves();
+  const data_size_t* bag_mapper = nullptr;
+  if (total_num_data != num_data_ && bag_indices != nullptr) {
+    CHECK_EQ(bag_cnt, num_data_);
+    bag_mapper = bag_indices;
+  }
+  const double safe_prior = std::min(1.0 - 1e-6, std::max(1e-6, prior));
+  const double safe_alpha = std::max(0.0, alpha);
+  const double inv_sig = (std::fabs(sigmoid) > kEpsilon) ? (1.0 / sigmoid) : 1.0;
+
+  CHECK_LE(n_leaves, data_partition_->num_leaves());
+  std::vector<double> sum_wy(static_cast<size_t>(n_leaves), 0.0);
+  std::vector<double> sum_w(static_cast<size_t>(n_leaves), 0.0);
+  #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static)
+  for (int i = 0; i < n_leaves; ++i) {
+    data_size_t cnt_leaf_data = 0;
+    const data_size_t* rows = data_partition_->GetIndexOnLeaf(i, &cnt_leaf_data);
+    double l_wy = 0.0;
+    double l_w = 0.0;
+    for (data_size_t j = 0; j < cnt_leaf_data; ++j) {
+      const data_size_t r = (bag_mapper != nullptr) ? bag_mapper[rows[j]] : rows[j];
+      const uint8_t rm = (row_mult != nullptr) ? row_mult[r] : 1u;
+      if (rm == 0u) {
+        continue;
+      }
+      const bool is_pos = (labels[r] > 0);
+      double w = (weights != nullptr) ? static_cast<double>(weights[r]) : 1.0;
+      if (rm > 1u) {
+        w *= static_cast<double>(rm);
+      }
+      w *= is_pos ? label_w_pos : label_w_neg;
+      if (w <= 0.0) {
+        continue;
+      }
+      l_w += w;
+      if (is_pos) {
+        l_wy += w;
+      }
+    }
+    sum_wy[static_cast<size_t>(i)] = l_wy;
+    sum_w[static_cast<size_t>(i)] = l_w;
+  }
+  if (IsDataParallel() && Network::num_machines() > 1) {
+    sum_wy = Network::GlobalSum(&sum_wy);
+    sum_w = Network::GlobalSum(&sum_w);
+  }
+  for (int i = 0; i < n_leaves; ++i) {
+    const double denom = sum_w[static_cast<size_t>(i)] + safe_alpha;
+    const double p_hat = (denom > 0.0) ? ((sum_wy[static_cast<size_t>(i)] + safe_alpha * safe_prior) / denom) : safe_prior;
+    const double p_clamped = std::min(1.0 - 1e-6, std::max(1e-6, p_hat));
+    tree->SetLeafOutput(i, std::log(p_clamped / (1.0 - p_clamped)) * inv_sig);
+  }
+}
+
 void SerialTreeLearner::ComputeBestSplitForFeatureWithScratch(
     FeatureHistogram* histogram_array_, int feature_index, int real_fidx,
     int8_t is_feature_used, int num_data, const LeafSplits* leaf_splits,

@@ -193,6 +193,21 @@ CUDAEnsembleTrainer::CUDAEnsembleTrainer(const Dataset* train_data, const std::s
     }
     if (ms.config.boosting == "rf") {
       ms.is_rf = true;
+      if (ms.config.rf_breiman_leaves) {
+        if (ms.config.honest) {
+          Log::Fatal("CUDAEnsembleTrainer: member %zu sets rf_breiman_leaves=true with unsupported honest=true.", k);
+        }
+        if (ms.config.linear_tree) {
+          Log::Fatal(
+              "CUDAEnsembleTrainer: member %zu sets rf_breiman_leaves=true with unsupported linear_tree=true.", k);
+        }
+        for (const int8_t mc : ms.config.monotone_constraints) {
+          if (mc != 0) {
+            Log::Fatal(
+                "CUDAEnsembleTrainer: member %zu sets rf_breiman_leaves=true with unsupported monotone_constraints.", k);
+          }
+        }
+      }
     }
     if (ms.config.boosting == "dart") {
       ms.is_dart = true;
@@ -620,6 +635,8 @@ int CUDAEnsembleTrainer::EnsureSlots(const int wanted) {
     slot_bag_scratch_.emplace_back();
     slot_bag_block_buf_.emplace_back();
     slot_score_staging_.emplace_back();
+    slot_rf_leaf_buf_.emplace_back();
+    slot_rf_leaf_map_buf_.emplace_back();
 
     cudaEvent_t ev_bag = nullptr, ev_metric = nullptr;
     CUDASUCCESS_OR_FATAL(cudaEventCreateWithFlags(&ev_bag, cudaEventDisableTiming));
@@ -694,6 +711,8 @@ int CUDAEnsembleTrainer::EnsureSlots(const int wanted) {
       slot_bag_scratch_.emplace_back();
       slot_bag_block_buf_.emplace_back();
       slot_score_staging_.emplace_back();
+      slot_rf_leaf_buf_.emplace_back();
+      slot_rf_leaf_map_buf_.emplace_back();
       slot_bag_done_events_.push_back(ev_bag.release());
       slot_metric_done_events_.push_back(ev_metric.release());
     } catch (const std::exception& ex) {
@@ -883,7 +902,18 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
       }
       // Pre-ensure chunked leaf-value arena capacity & bagging scratch before launching streams
       // so StartTrainAsync / FinalizeTrainAsync perform zero cudaMalloc calls during the wave.
-      slots_[w]->EnsureLeafArenaCapacity(static_cast<size_t>(std::max(1, m.config.num_leaves)));
+      const size_t max_leaves_sz = static_cast<size_t>(std::max(1, m.config.num_leaves));
+      slots_[w]->EnsureLeafArenaCapacity(max_leaves_sz);
+      if (m.is_rf && m.config.rf_breiman_leaves && obj_kind_ == ObjKind::kBinary &&
+          m.config.focal_gamma <= 0.0 && m.config.focal_alpha < 0.0) {
+        const size_t need_rf_buf = std::max<size_t>(3, 2 * max_leaves_sz);
+        if (slot_rf_leaf_buf_[w].Size() < need_rf_buf) {
+          slot_rf_leaf_buf_[w].Resize(need_rf_buf);
+        }
+        if (m.config.post_prune_gamma > 0.0 && slot_rf_leaf_map_buf_[w].Size() < static_cast<size_t>(num_data_)) {
+          slot_rf_leaf_map_buf_[w].Resize(static_cast<size_t>(num_data_));
+        }
+      }
       const bool need_dyn_bag = (m.config.bagging_fraction < 1.0 - kEpsilon && m.config.bagging_freq > 0);
       need_dyn_bag_vec[static_cast<size_t>(i)] = need_dyn_bag;
       const int m_it = m.trained_iters;
@@ -1132,12 +1162,52 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
       }
 
       const int prev_trees = static_cast<int>(m.trees.size());
+      const bool use_breiman_rf = m.is_rf && m.config.rf_breiman_leaves && obj_kind_ == ObjKind::kBinary &&
+                                  m.config.focal_gamma <= 0.0 && m.config.focal_alpha < 0.0;
       if (tree != nullptr && tree->num_leaves() > 1 && tree->is_cuda_tree()) {
         CUDATree* cuda_tree = static_cast<CUDATree*>(tree.get());
         if (m.is_rf) {
-          // Random Forest: no learning_rate shrinkage; add init_score bias to EVERY tree BEFORE
-          // scoring, and maintain cuda_scores as the exact running average across trees 0..t.
-          if (std::fabs(m.init_score) > kEpsilon) {
+          if (use_breiman_rf) {
+            // Prior-smoothed Breiman empirical log-odds directly replace the 1-step Newton RF leaves
+            // (and already incorporate the class prior, so no AddBiasOnStream is needed).
+            const data_size_t* rf_bag_idx = nullptr;
+            data_size_t rf_bag_cnt = num_data_;
+            const uint8_t* rf_rm = nullptr;
+            if (m.has_dyn_bag) {
+              rf_bag_idx = m.dyn_bag_indices.RawDataReadOnly();
+              rf_bag_cnt = m.dyn_bag_cnt;
+              if (m.has_member_row_mult) {
+                rf_rm = m.d_eff_row_mult.RawDataReadOnly();
+              }
+            } else if (m.has_member_row_mult) {
+              if (m.static_train_cnt < num_data_) {
+                rf_bag_idx = m.static_indices.RawDataReadOnly();
+                rf_bag_cnt = m.static_train_cnt;
+              }
+              rf_rm = m.d_row_mult.RawDataReadOnly();
+            }
+            const int* leaf_map = slot->CUDATrainingLeafMap();
+            if (leaf_map == nullptr && rf_bag_cnt > 0) {
+              if (slot_rf_leaf_map_buf_[w].Size() < static_cast<size_t>(num_data_)) {
+                slot_rf_leaf_map_buf_[w].Resize(static_cast<size_t>(num_data_));
+              }
+              SynchronizeCUDAStream(exec_stream, __FILE__, __LINE__);
+              cuda_tree->LeafIndexOnDevice(train_data_, nullptr, num_data_, slot_rf_leaf_map_buf_[w].RawData());
+              SynchronizeCUDADevice(__FILE__, __LINE__);
+              leaf_map = slot_rf_leaf_map_buf_[w].RawDataReadOnly();
+            }
+            const label_t* d_w = has_dataset_weights_ ? cuda_weights_.RawDataReadOnly() : nullptr;
+            const double wp_num = m.label_w_pos * m.train_prior;
+            const double wp_den = wp_num + m.label_w_neg * (1.0 - m.train_prior);
+            const double breiman_prior = (wp_den > 0.0) ? (wp_num / wp_den) : 0.5;
+            EnsembleLaunchBreimanBinaryRFLeaves(
+                leaf_map, rf_bag_idx, rf_bag_cnt, cuda_labels_.RawDataReadOnly(), d_w, rf_rm,
+                breiman_prior, m.config.rf_leaf_smoothing, static_cast<double>(m.config.sigmoid),
+                m.label_w_neg, m.label_w_pos, cuda_tree->num_leaves(),
+                slot_rf_leaf_buf_[w].RawData(), cuda_tree->cuda_leaf_value_ref(), exec_stream);
+            cuda_tree->SyncLeafValuesToHostOnStream(exec_stream);
+          } else if (std::fabs(m.init_score) > kEpsilon) {
+            // Standard Newton RF: add init_score bias to EVERY tree BEFORE scoring.
             cuda_tree->AddBiasOnStream(m.init_score, exec_stream);
           }
           EnsembleLaunchScaleDouble(m.cuda_scores.RawData(), static_cast<double>(prev_trees), num_data_, exec_stream);
@@ -1199,14 +1269,56 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
             // Ensure ShrinkHostVectorsAndReleaseDevice's async D2D finishes before reading/writing leaf 0.
             SynchronizeCUDAStream(exec_stream, __FILE__, __LINE__);
           }
-          if (m.is_rf && !skip_train[static_cast<size_t>(i)] && tree->num_leaves() >= 1) {
+          if (m.is_rf && !use_breiman_rf && !skip_train[static_cast<size_t>(i)] && tree->num_leaves() >= 1) {
             const double leaf0 = tree->LeafOutput(0);
             if (std::isfinite(leaf0)) {
               rf_root_residual = leaf0;
             }
           }
         }
-        const double const_val = m.is_rf ? (m.init_score + rf_root_residual) : (is_first_tree ? m.init_score : 0.0);
+        double const_val = is_first_tree ? m.init_score : 0.0;
+        if (m.is_rf) {
+          if (use_breiman_rf) {
+            const double wp_num = m.label_w_pos * m.train_prior;
+            const double wp_den = wp_num + m.label_w_neg * (1.0 - m.train_prior);
+            const double breiman_prior = (wp_den > 0.0) ? (wp_num / wp_den) : 0.5;
+            if (!skip_train[static_cast<size_t>(i)]) {
+              // Estimate an unsplit 1-leaf root from its in-bag observations (matching multi-leaf Breiman semantics).
+              const data_size_t* rf_bag_idx = nullptr;
+              data_size_t rf_bag_cnt = num_data_;
+              const uint8_t* rf_rm = nullptr;
+              if (m.has_dyn_bag) {
+                rf_bag_idx = m.dyn_bag_indices.RawDataReadOnly();
+                rf_bag_cnt = m.dyn_bag_cnt;
+                if (m.has_member_row_mult) {
+                  rf_rm = m.d_eff_row_mult.RawDataReadOnly();
+                }
+              } else if (m.has_member_row_mult) {
+                if (m.static_train_cnt < num_data_) {
+                  rf_bag_idx = m.static_indices.RawDataReadOnly();
+                  rf_bag_cnt = m.static_train_cnt;
+                }
+                rf_rm = m.d_row_mult.RawDataReadOnly();
+              }
+              const label_t* d_w = has_dataset_weights_ ? cuda_weights_.RawDataReadOnly() : nullptr;
+              EnsembleLaunchBreimanBinaryRFLeaves(
+                  nullptr, rf_bag_idx, rf_bag_cnt, cuda_labels_.RawDataReadOnly(), d_w, rf_rm,
+                  breiman_prior, m.config.rf_leaf_smoothing, static_cast<double>(m.config.sigmoid),
+                  m.label_w_neg, m.label_w_pos, 1,
+                  slot_rf_leaf_buf_[w].RawData(), slot_rf_leaf_buf_[w].RawData() + 2, exec_stream);
+              CUDASUCCESS_OR_FATAL(cudaMemcpyAsync(
+                  &const_val, slot_rf_leaf_buf_[w].RawDataReadOnly() + 2, sizeof(double),
+                  cudaMemcpyDeviceToHost, exec_stream));
+              SynchronizeCUDAStream(exec_stream, __FILE__, __LINE__);
+            } else {
+              const double bp = std::min(1.0 - 1e-6, std::max(1e-6, breiman_prior));
+              const double inv_sig = (std::fabs(m.config.sigmoid) > kEpsilon) ? (1.0 / m.config.sigmoid) : 1.0;
+              const_val = std::log(bp / (1.0 - bp)) * inv_sig;
+            }
+          } else {
+            const_val = m.init_score + rf_root_residual;
+          }
+        }
         tree->AsConstantTree(const_val, num_data_);
         if (m.is_rf) {
           EnsembleLaunchScaleDouble(m.cuda_scores.RawData(), static_cast<double>(prev_trees), num_data_, exec_stream);

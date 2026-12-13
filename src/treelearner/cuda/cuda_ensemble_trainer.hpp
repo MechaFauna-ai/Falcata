@@ -229,6 +229,8 @@ class CUDAEnsembleTrainer {
   std::deque<CUDAVector<data_size_t>> slot_bag_scratch_;
   std::deque<CUDAVector<data_size_t>> slot_bag_block_buf_;
   std::deque<CUDAColumnData::ScoreNodeStaging> slot_score_staging_;
+  std::deque<CUDAVector<double>> slot_rf_leaf_buf_;
+  std::deque<CUDAVector<int>> slot_rf_leaf_map_buf_;
   // 2 data_size_t entries per slot: [2*w] = active_cnt, [2*w + 1] = first_active.
   data_size_t* pinned_bag_meta_ = nullptr;
   data_size_t* mapped_bag_meta_dev_ = nullptr;
@@ -269,6 +271,12 @@ void EnsembleLaunchValidLossSum(
     const data_size_t* valid_indices, data_size_t num_valid,
     EnsembleValidMetricKind metric_kind, double sigmoid, double focal_gamma, double focal_alpha,
     double* out_sum_loss, cudaStream_t stream, bool zero_output = true);
+
+void EnsembleLaunchBreimanBinaryRFLeaves(
+    const int* row_to_leaf, const data_size_t* bag_indices, data_size_t bag_cnt,
+    const label_t* labels, const label_t* data_weights, const uint8_t* row_mult,
+    double prior, double alpha, double sigmoid, double label_w_neg, double label_w_pos,
+    int num_leaves, double* scratch_2l, double* out_leaf_values, cudaStream_t stream);
 
 }  // namespace Falcata
 

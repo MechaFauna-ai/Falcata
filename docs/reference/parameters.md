@@ -482,6 +482,19 @@ default = `23`, type = int
 
 - random seed for honest tree structure/estimation row separation
 
+#### rf_breiman_leaves
+
+default = `false`, type = bool
+
+- if `true` with `boosting = rf` and `objective = binary`, replaces 1-step Newton RF leaf values with prior-smoothed Breiman empirical log-odds `log(p_hat / (1 - p_hat)) / sigmoid`
+- removes the `+-2` logit saturation of standard Newton binary RF leaves and improves probability calibration
+
+#### rf_leaf_smoothing
+
+default = `1.0`, type = double, constraints: `rf_leaf_smoothing >= 0.0`
+
+- prior-centered Beta smoothing pseudo-count used when `rf_breiman_leaves = true` (shrinks small leaves smoothly toward the training positive rate)
+
 #### drop_rate
 
 default = `0.1`, type = double, aliases: `rate_drop`, constraints: `0.0 <= drop_rate <= 1.0`
