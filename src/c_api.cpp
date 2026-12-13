@@ -41,6 +41,7 @@
 
 #include "boosting/gbdt.h"
 #include "c_api_booster_internal.hpp"
+#include "boosting/ensemble_aggregate.hpp"
 #include "c_api_internal.hpp"
 #ifdef USE_CUDA
 #include "treelearner/cuda/cuda_ensemble_trainer.hpp"
@@ -2480,6 +2481,28 @@ int FLC_BuildRowMult(int32_t policy,
     default:
       Log::Fatal("Unknown RowMultPolicy %d", policy);
   }
+  API_END();
+}
+
+int FLC_ComposeRowMult(int num_arrays,
+                       const uint8_t* const* arrays,
+                       int64_t num_data,
+                       uint8_t* out,
+                       int num_threads) {
+  API_BEGIN();
+  Falcata::ComposeRowMult(num_arrays, arrays, num_data, out, num_threads);
+  API_END();
+}
+
+int FLC_RecalibratePrior(const double* preds,
+                         int64_t n,
+                         double true_prior,
+                         double train_prior,
+                         int is_raw_score,
+                         double* out,
+                         int num_threads) {
+  API_BEGIN();
+  Falcata::RecalibratePrior(preds, n, true_prior, train_prior, is_raw_score, out, num_threads);
   API_END();
 }
 

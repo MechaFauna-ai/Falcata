@@ -175,20 +175,29 @@ def _as_uint8_mult(arr: Any, name: str = "row_mult") -> np.ndarray:
 def compose_row_mult(*mults: np.ndarray) -> np.ndarray:
     """Compose one or more ``uint8`` row multiplicity vectors via saturating multiplication.
 
-    Each element is computed as ``min(255, prod_k mults[k][i])``.
+    Each element is computed natively in C++ as ``min(255, prod_k mults[k][i])``.
     """
     if len(mults) == 0:
         raise ValueError("compose_row_mult requires at least one array")
-    arrays = [_as_uint8_mult(m, name=f"mults[{idx}]") for idx, m in enumerate(mults)]
+    arrays = [np.ascontiguousarray(_as_uint8_mult(m, name=f"mults[{idx}]")) for idx, m in enumerate(mults)]
     n = arrays[0].shape[0]
     for idx, a in enumerate(arrays[1:], start=1):
         if a.shape[0] != n:
             raise ValueError(f"All row_mult arrays must have the same length ({n}), got {a.shape[0]} at index {idx}")
-    acc = arrays[0].astype(np.uint32, copy=True)
-    for a in arrays[1:]:
-        acc *= a.astype(np.uint32, copy=False)
-        np.minimum(acc, 255, out=acc)
-    return acc.astype(np.uint8)
+    out = np.empty(n, dtype=np.uint8)
+    ptr_arr = (ctypes.POINTER(ctypes.c_uint8) * len(arrays))(
+        *(a.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)) for a in arrays)
+    )
+    _safe_call(
+        _LIB.FLC_ComposeRowMult(
+            ctypes.c_int(len(arrays)),
+            ptr_arr,
+            ctypes.c_int64(n),
+            out.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+            ctypes.c_int(0),
+        )
+    )
+    return out
 
 
 def _call_build_row_mult(
@@ -497,16 +506,20 @@ def recalibrate_prior(
         (if ``is_raw_score=True``).
     """
     arr = np.asarray(preds, dtype=np.float64)
-    delta = prior_odds_shift(true_prior=true_prior, train_prior=train_prior)
-    if is_raw_score:
-        return arr + delta
-    eps = 1e-15
-    clipped = np.clip(arr, eps, 1.0 - eps)
-    logits = np.log(clipped / (1.0 - clipped)) + delta
-    # Numerically stable sigmoid
-    pos = logits >= 0.0
-    out = np.empty_like(logits)
-    out[pos] = 1.0 / (1.0 + np.exp(-logits[pos]))
-    exp_neg = np.exp(logits[~pos])
-    out[~pos] = exp_neg / (1.0 + exp_neg)
-    return out
+    orig_shape = arr.shape
+    flat = np.ascontiguousarray(arr.ravel(), dtype=np.float64)
+    # Validate priors up front so ValueError matches prior_odds_shift contract even for empty arrays.
+    prior_odds_shift(true_prior=true_prior, train_prior=train_prior)
+    out = np.empty(flat.shape, dtype=np.float64)
+    _safe_call(
+        _LIB.FLC_RecalibratePrior(
+            flat.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+            ctypes.c_int64(flat.size),
+            ctypes.c_double(float(true_prior)),
+            ctypes.c_double(float(train_prior)),
+            ctypes.c_int(1 if is_raw_score else 0),
+            out.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+            ctypes.c_int(0),
+        )
+    )
+    return out.reshape(orig_shape)
