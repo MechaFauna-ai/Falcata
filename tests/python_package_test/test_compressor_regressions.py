@@ -575,3 +575,26 @@ def test_sklearn_dynamic_coo_sparse_and_manual_compress_pickle() -> None:
     clf_restored = pickle.loads(pickle.dumps(clf_manual))
     pred_after = clf_restored.predict_proba(X[:20])
     np.testing.assert_allclose(pred_after, pred_before, atol=1e-12, rtol=1e-12)
+
+    # Direct pickle of AutoCompressedModel and AddModel with _pre_transform must preserve the transform.
+    from types import SimpleNamespace  # noqa: PLC0415
+
+    from falcata.diverse_ensemble import DiverseEnsemble, ObliquePool  # noqa: PLC0415
+
+    ens = DiverseEnsemble()
+    ens.selection_ = SimpleNamespace(prediction_space="raw")  # type: ignore[assignment]
+    ens._n_raw_features = 5
+    ens.oblique_pool_ = ObliquePool(8).fit(X)
+    ens.selected_uses_oblique_ = True
+    Z = ens.transform_features(X)
+    ens.unified_booster_ = (
+        flc.FalcataClassifier(n_estimators=5, num_leaves=4, max_depth=2, verbose=-1, n_jobs=2)
+        .fit(Z, (Z[:, 6] > np.median(Z[:, 6])).astype(int))
+        .booster_
+    )
+    for m, kw in (("dynamic", {"X_sample": Z, "device": "cpu"}), ("algebraic-decision-diagram", {"mode": "exact"})):
+        cm = ens.compress(m, **kw)
+        cm_loaded = pickle.loads(pickle.dumps(cm))
+        np.testing.assert_allclose(cm_loaded.predict(X[:20]), cm.predict(X[:20]), atol=1e-12, rtol=1e-12)
+        ens_loaded = pickle.loads(pickle.dumps(ens))
+        np.testing.assert_allclose(ens_loaded.predict(X[:20]), ens.predict(X[:20]), atol=1e-12, rtol=1e-12)

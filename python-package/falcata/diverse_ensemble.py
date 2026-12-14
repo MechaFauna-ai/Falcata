@@ -1571,10 +1571,7 @@ class DiverseEnsemble:
             from .compressor.born_again import BornAgainModel  # noqa: PLC0415
             from .compressor.lossless_encoding import LosslessEncodedModel  # noqa: PLC0415
 
-            natively_picklable = (
-                isinstance(cm, (AutoCompressedModel, AddModel, LosslessEncodedModel, BornAgainModel))
-                and getattr(cm, "_pre_transform", None) is None
-            )
+            natively_picklable = isinstance(cm, (AutoCompressedModel, AddModel, LosslessEncodedModel, BornAgainModel))
             if not natively_picklable:
                 state["compressed_model_"] = None
         return state

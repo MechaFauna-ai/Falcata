@@ -402,11 +402,12 @@ class AutoCompressedModel(CompressedModel):
         return cls.from_bytes(Path(path).read_bytes(), eager_gpu=eager_gpu)
 
     def __getstate__(self) -> Dict[str, Any]:
-        return {"payload": self.to_bytes()}
+        return {"payload": self.to_bytes(), "pre_transform": self._pre_transform}
 
     def __setstate__(self, state: Dict[str, Any]) -> None:
         restored = type(self).from_bytes(state["payload"])
         self.__dict__.update(restored.__dict__)
+        self._pre_transform = state.get("pre_transform")
         restored._handle = None
 
 

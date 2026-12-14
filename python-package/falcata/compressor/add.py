@@ -160,6 +160,7 @@ class AddModel(CompressedModel):
             "payload": self.to_bytes(),
             "mode": self.mode,
             "stats": self.stats,
+            "pre_transform": self._pre_transform,
         }
 
     def __setstate__(self, state: Dict[str, Any]) -> None:
@@ -167,6 +168,7 @@ class AddModel(CompressedModel):
         self.__dict__.update(restored.__dict__)
         self.mode = state["mode"]
         self.stats = state["stats"]
+        self._pre_transform = state.get("pre_transform")
         restored._handle = None
 
 
