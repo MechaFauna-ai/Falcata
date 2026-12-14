@@ -3585,9 +3585,10 @@ int FLC_CompilerExtractHummingbirdOwned(BoosterHandle handle,
   const int32_t nb = static_cast<int32_t>(hb.blocks.size());
   write_pod(nf);
   write_pod(nb);
+  write_pod(hb.output_transform_kind);
   write_pod(hb.average_divisor);
   write_pod(hb.constant_bias);
-  write_pod(hb.sigmoid_scale);
+  write_pod(hb.output_transform_param);
   for (const auto& blk : hb.blocks) {
     const int32_t nt = blk.num_trees;
     const int32_t ni = blk.num_internal;

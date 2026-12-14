@@ -2,6 +2,7 @@
 """Lossless Entropy Encoding of Tree Ensembles (Painsky & Rosset, IEEE TPAMI 2019)."""
 
 import ctypes
+from copy import deepcopy
 from pathlib import Path
 from typing import Any, Callable, Dict, Optional, Union
 
@@ -60,7 +61,10 @@ class LosslessEncodedModel(CompressedModel):
             )
         )
         self.last_decompress_time_s = float(dt.value)
-        return Booster._from_handle(out_handle)
+        bst = Booster._from_handle(out_handle)
+        if self._pandas_categorical:
+            bst.pandas_categorical = deepcopy(self._pandas_categorical)
+        return bst
 
     def clear_cache(self) -> None:
         """Drop the cached decompressed Booster so only the compressed bytes stay in RAM."""

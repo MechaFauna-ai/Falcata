@@ -202,12 +202,28 @@ class BornAgainCompiler {
 
       const auto& sf = TreeAccess::SplitFeature(tree);
       const auto& thr = TreeAccess::Threshold(tree);
+      const auto& dt = TreeAccess::DecisionType(tree);
       for (int i = 0; i < ni; ++i) {
         const int f = sf[static_cast<size_t>(i)];
         if (f < 0 || f >= num_features) {
           Log::Fatal("Born-Again compressor: split feature %d out of range [0, %d).", f, num_features);
         }
-        raw_thresholds[static_cast<size_t>(f)].push_back(thr[static_cast<size_t>(i)]);
+        const uint8_t mt = Tree::GetMissingType(dt[static_cast<size_t>(i)]);
+        const bool dl = (dt[static_cast<size_t>(i)] & kDefaultLeftMask) != 0;
+        const double tval = thr[static_cast<size_t>(i)];
+        if (mt == MissingType::Zero) {
+          Log::Fatal(
+              "Born-Again compressor does not support zero_as_missing splits (tree %d, node %d); "
+              "use native Booster or QuickScorer/ADD instead.",
+              t, i);
+        }
+        if (mt == MissingType::NaN && (dl != (0.0 <= tval))) {
+          Log::Fatal(
+              "Born-Again compressor cannot losslessly represent NaN routing that differs from "
+              "0.0 <= threshold (tree %d, node %d); use QuickScorer/ADD/native instead.",
+              t, i);
+        }
+        raw_thresholds[static_cast<size_t>(f)].push_back(tval);
       }
     }
 

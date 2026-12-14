@@ -178,6 +178,12 @@ void ConvertRawScores(const GBDT& gbdt,
                       double* out_scores) {
   CHECK_NOTNULL(raw_scores);
   CHECK_NOTNULL(out_scores);
+  if (GBDTAccess::NumClass(gbdt) != 1 || GBDTAccess::NumTreePerIteration(gbdt) != 1) {
+    Log::Fatal(
+        "ConvertRawScores only supports single-output models, got num_class=%d, "
+        "num_tree_per_iteration=%d.",
+        GBDTAccess::NumClass(gbdt), GBDTAccess::NumTreePerIteration(gbdt));
+  }
   if (nrow <= 0) {
     return;
   }

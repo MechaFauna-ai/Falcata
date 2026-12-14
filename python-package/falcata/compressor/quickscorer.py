@@ -7,8 +7,7 @@ from typing import Any, Callable, Optional
 import numpy as np
 
 from ..basic import _LIB, Booster, FalcataError, _safe_call
-from ..compat import PANDAS_INSTALLED, pd_DataFrame
-from .base import CompressedModel, CompressorStats, register_compressor
+from .base import CompressedModel, CompressorStats, _to_dense_host_matrix, register_compressor
 
 __all__ = [
     "QuickScorerModel",
@@ -23,20 +22,6 @@ _VARIANT_MAP = {
     "v_quickscorer": (1, "v-quickscorer"),
     "rapidscorer": (2, "rapidscorer"),
 }
-
-
-def _to_dense_matrix(data: Any) -> np.ndarray:
-    if PANDAS_INSTALLED and isinstance(data, pd_DataFrame):
-        arr = data.to_numpy(copy=False)
-    else:
-        arr = np.asarray(data)
-    if arr.ndim == 1:
-        arr = arr.reshape(1, -1)
-    if arr.ndim != 2:
-        raise ValueError(f"Expected 2D input array, got shape {arr.shape}")
-    if arr.dtype == np.float32:
-        return np.ascontiguousarray(arr, dtype=np.float32)
-    return np.ascontiguousarray(arr, dtype=np.float64)
 
 
 class QuickScorerModel(CompressedModel):
@@ -74,7 +59,11 @@ class QuickScorerModel(CompressedModel):
         """Evaluate the threshold-sorted bitvector representation on ``data``."""
         if self._handle is None:
             raise FalcataError("QuickScorerModel handle has been freed.")
-        X = _to_dense_matrix(self._prepare_input(data))
+        X = _to_dense_host_matrix(
+            self._prepare_input(data),
+            pandas_categorical=self._pandas_categorical,
+            dtype_policy="f64_or_f32",
+        )
         n_rows, n_cols = X.shape
         out = np.empty(n_rows, dtype=np.float64)
         nthreads = -1 if num_threads is None else int(num_threads)

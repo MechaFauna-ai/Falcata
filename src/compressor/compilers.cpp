@@ -86,14 +86,24 @@ void ValidateSingleOutputNumerical(const GBDT& gbdt, const char* name, CodegenSt
   }
 }
 
-double ExtractSigmoidScale(const GBDT& gbdt) {
+ObjectiveFunction::OutputTransform ExtractScalarOutputTransform(const GBDT& gbdt, const char* name) {
   const ObjectiveFunction* obj = GBDTAccess::Objective(gbdt);
-  if (obj == nullptr) return 0.0;
-  const auto desc = obj->DescribeOutputTransform();
-  if (desc.kind == ObjectiveFunction::OutputTransformKind::kSigmoid) {
-    return desc.param;
+  if (obj == nullptr) {
+    return ObjectiveFunction::OutputTransform{ObjectiveFunction::OutputTransformKind::kNone, 1.0};
   }
-  return 0.0;
+  const auto desc = obj->DescribeOutputTransform();
+  switch (desc.kind) {
+    case ObjectiveFunction::OutputTransformKind::kNone:
+    case ObjectiveFunction::OutputTransformKind::kSigmoid:
+    case ObjectiveFunction::OutputTransformKind::kExp:
+    case ObjectiveFunction::OutputTransformKind::kRegSqrt:
+    case ObjectiveFunction::OutputTransformKind::kSoftplus:
+      return desc;
+    default:
+      Log::Fatal("%s compiler does not support output transform for objective '%s'.",
+                 name, obj->ToString().c_str());
+      return desc;
+  }
 }
 
 void EmitCTreeNode(const Tree& tree, int node, int indent, std::string* out) {
@@ -107,22 +117,39 @@ void EmitCTreeNode(const Tree& tree, int node, int indent, std::string* out) {
     return;
   }
   const int f = TreeAccess::SplitFeature(tree)[static_cast<size_t>(node)];
-  const float thr = FloatThresholdBelow(TreeAccess::Threshold(tree)[static_cast<size_t>(node)]);
-  const bool def_left =
-      (TreeAccess::DecisionType(tree)[static_cast<size_t>(node)] & kDefaultLeftMask) != 0;
+  const double thr_f64 = TreeAccess::Threshold(tree)[static_cast<size_t>(node)];
+  const float thr = FloatThresholdBelow(thr_f64);
+  const int8_t dt = TreeAccess::DecisionType(tree)[static_cast<size_t>(node)];
+  const uint8_t mt = Tree::GetMissingType(dt);
+  const bool def_left = (dt & kDefaultLeftMask) != 0;
   char thr_lit[64];
   if (std::isinf(thr)) {
     std::snprintf(thr_lit, sizeof(thr_lit), "%sINFINITY", thr < 0 ? "-" : "");
   } else {
     std::snprintf(thr_lit, sizeof(thr_lit), "%af", static_cast<double>(thr));
   }
-  char hdr[160];
-  if (def_left) {
-    // IEEE-754: !(v > thr) is true for both v <= thr AND NaN in a single comparison!
-    std::snprintf(hdr, sizeof(hdr), "if (!(row[%d] > %s)) {\n", f, thr_lit);
+  char hdr[256];
+  if (mt == MissingType::Zero) {
+    // MissingType::Zero: NaN or |v| <= kZeroThreshold routes to default_left.
+    if (def_left) {
+      std::snprintf(hdr, sizeof(hdr),
+                    "if ((!(row[%d] == row[%d]) || (row[%d] >= -1e-35f && row[%d] <= 1e-35f)) ? 1 : (row[%d] <= %s)) {\n",
+                    f, f, f, f, f, thr_lit);
+    } else {
+      std::snprintf(hdr, sizeof(hdr),
+                    "if ((!(row[%d] == row[%d]) || (row[%d] >= -1e-35f && row[%d] <= 1e-35f)) ? 0 : (row[%d] <= %s)) {\n",
+                    f, f, f, f, f, thr_lit);
+    }
   } else {
-    // IEEE-754: (v <= thr) is true iff v <= thr, false for v > thr AND false for NaN!
-    std::snprintf(hdr, sizeof(hdr), "if (row[%d] <= %s) {\n", f, thr_lit);
+    // MissingType::None maps NaN -> 0.0, equivalent to NaN-default-left = (0.0 <= thr_f64).
+    const bool eff_def_left = (mt == MissingType::None) ? (0.0 <= thr_f64) : def_left;
+    if (eff_def_left) {
+      // IEEE-754: !(v > thr) is true for both v <= thr AND NaN in a single comparison!
+      std::snprintf(hdr, sizeof(hdr), "if (!(row[%d] > %s)) {\n", f, thr_lit);
+    } else {
+      // IEEE-754: (v <= thr) is true iff v <= thr, false for v > thr AND false for NaN!
+      std::snprintf(hdr, sizeof(hdr), "if (row[%d] <= %s) {\n", f, thr_lit);
+    }
   }
   pad(indent);
   out->append(hdr);
@@ -144,20 +171,48 @@ void EmitLlvmTreeNode(const Tree& tree, int node, int* reg_counter, std::string*
   }
   const int id = (*reg_counter)++;
   const int f = TreeAccess::SplitFeature(tree)[static_cast<size_t>(node)];
-  const float thr = FloatThresholdBelow(TreeAccess::Threshold(tree)[static_cast<size_t>(node)]);
-  const bool def_left =
-      (TreeAccess::DecisionType(tree)[static_cast<size_t>(node)] & kDefaultLeftMask) != 0;
+  const double thr_f64 = TreeAccess::Threshold(tree)[static_cast<size_t>(node)];
+  const float thr = FloatThresholdBelow(thr_f64);
+  const int8_t dt = TreeAccess::DecisionType(tree)[static_cast<size_t>(node)];
+  const uint8_t mt = Tree::GetMissingType(dt);
+  const bool def_left = (dt & kDefaultLeftMask) != 0;
   const int lc = TreeAccess::LeftChild(tree)[static_cast<size_t>(node)];
   const int rc = TreeAccess::RightChild(tree)[static_cast<size_t>(node)];
 
-  char buf[256];
-  std::snprintf(buf, sizeof(buf),
-                "  %%p%d = getelementptr inbounds float, ptr %%row, i64 %d\n"
-                "  %%v%d = load float, ptr %%p%d, align 4\n"
-                "  %%c%d = fcmp %s float %%v%d, %s\n"
-                "  br i1 %%c%d, label %%L%d, label %%R%d\n",
-                id, f, id, id, id, def_left ? "ule" : "ole", id,
-                FormatLlvmFloat(thr).c_str(), id, id, id);
+  char buf[512];
+  if (mt == MissingType::Zero) {
+    const std::string z_neg = FormatLlvmFloat(-static_cast<float>(kZeroThreshold));
+    const std::string z_pos = FormatLlvmFloat(static_cast<float>(kZeroThreshold));
+    std::snprintf(buf, sizeof(buf),
+                  "  %%p%d = getelementptr inbounds float, ptr %%row, i64 %d\n"
+                  "  %%v%d = load float, ptr %%p%d, align 4\n"
+                  "  %%u%d = fcmp uno float %%v%d, %%v%d\n"
+                  "  %%zg%d = fcmp oge float %%v%d, %s\n"
+                  "  %%zl%d = fcmp ole float %%v%d, %s\n"
+                  "  %%z%d = and i1 %%zg%d, %%zl%d\n"
+                  "  %%m%d = or i1 %%u%d, %%z%d\n"
+                  "  %%le%d = fcmp ole float %%v%d, %s\n"
+                  "  %%c%d = select i1 %%m%d, i1 %s, i1 %%le%d\n"
+                  "  br i1 %%c%d, label %%L%d, label %%R%d\n",
+                  id, f, id, id,
+                  id, id, id,
+                  id, id, z_neg.c_str(),
+                  id, id, z_pos.c_str(),
+                  id, id, id,
+                  id, id, id,
+                  id, id, FormatLlvmFloat(thr).c_str(),
+                  id, id, def_left ? "true" : "false", id,
+                  id, id, id);
+  } else {
+    const bool eff_def_left = (mt == MissingType::None) ? (0.0 <= thr_f64) : def_left;
+    std::snprintf(buf, sizeof(buf),
+                  "  %%p%d = getelementptr inbounds float, ptr %%row, i64 %d\n"
+                  "  %%v%d = load float, ptr %%p%d, align 4\n"
+                  "  %%c%d = fcmp %s float %%v%d, %s\n"
+                  "  br i1 %%c%d, label %%L%d, label %%R%d\n",
+                  id, f, id, id, id, eff_def_left ? "ule" : "ole", id,
+                  FormatLlvmFloat(thr).c_str(), id, id, id);
+  }
   out->append(buf);
 
   std::snprintf(buf, sizeof(buf), "L%d:\n", id);
@@ -191,12 +246,19 @@ void FillHummingbirdTree(const Tree& tree,
     return;
   }
   const int global_n = node_offset + node;
+  const double thr_f64 = TreeAccess::Threshold(tree)[static_cast<size_t>(node)];
+  const int8_t dt = TreeAccess::DecisionType(tree)[static_cast<size_t>(node)];
+  const uint8_t mt = Tree::GetMissingType(dt);
+  const bool def_left = (dt & kDefaultLeftMask) != 0;
+  // Pack bits [2:1] = missing_type (1=Zero, 2=NaN; None folded into NaN with eff_dl), bit 0 = eff_dl.
+  const uint8_t packed_mt = (mt == MissingType::Zero) ? 1u : 2u;
+  const uint8_t eff_dl =
+      ((mt == MissingType::None) ? (0.0 <= thr_f64) : def_left) ? 1u : 0u;
   blk->feat_idx[static_cast<size_t>(global_n)] =
       TreeAccess::SplitFeature(tree)[static_cast<size_t>(node)];
-  blk->thresholds[static_cast<size_t>(global_n)] =
-      FloatThresholdBelow(TreeAccess::Threshold(tree)[static_cast<size_t>(node)]);
+  blk->thresholds[static_cast<size_t>(global_n)] = FloatThresholdBelow(thr_f64);
   blk->default_left[static_cast<size_t>(global_n)] =
-      (TreeAccess::DecisionType(tree)[static_cast<size_t>(node)] & kDefaultLeftMask) ? 1u : 0u;
+      static_cast<uint8_t>((packed_mt << 1) | eff_dl);
 
   path->emplace_back(node, 1);
   FillHummingbirdTree(tree, TreeAccess::LeftChild(tree)[static_cast<size_t>(node)],
@@ -217,7 +279,7 @@ std::string EmitTreeliteCSource(const GBDT& gbdt, CodegenStats* out_stats) {
   const auto& models = GBDTAccess::Models(gbdt);
   const int T = static_cast<int>(models.size());
   const double avg_div = (GBDTAccess::AverageOutput(gbdt) && T > 0) ? static_cast<double>(T) : 1.0;
-  const double sig_scale = ExtractSigmoidScale(gbdt);
+  const auto xform = ExtractScalarOutputTransform(gbdt, "Treelite-C");
 
   std::string src;
   src.reserve(static_cast<size_t>(stats.original_num_nodes) * 48 + 4096);
@@ -227,6 +289,30 @@ std::string EmitTreeliteCSource(const GBDT& gbdt, CodegenStats* out_stats) {
       "#ifdef _OPENMP\n"
       "#include <omp.h>\n"
       "#endif\n\n");
+
+  src.append("static inline double apply_output_transform(double s) {\n");
+  switch (xform.kind) {
+    case ObjectiveFunction::OutputTransformKind::kSigmoid: {
+      char buf[128];
+      std::snprintf(buf, sizeof(buf), "  return 1.0 / (1.0 + exp(-(%.17g) * s));\n", xform.param);
+      src.append(buf);
+      break;
+    }
+    case ObjectiveFunction::OutputTransformKind::kExp:
+      src.append("  return exp(s);\n");
+      break;
+    case ObjectiveFunction::OutputTransformKind::kRegSqrt:
+      src.append("  return copysign(s * s, s);\n");
+      break;
+    case ObjectiveFunction::OutputTransformKind::kSoftplus:
+      src.append("  return (s > 0.0 ? s : 0.0) + log1p(exp(-fabs(s)));\n");
+      break;
+    case ObjectiveFunction::OutputTransformKind::kNone:
+    default:
+      src.append("  return s;\n");
+      break;
+  }
+  src.append("}\n\n");
 
   for (int t = 0; t < T; ++t) {
     const Tree& tree = *models[static_cast<size_t>(t)];
@@ -268,9 +354,9 @@ std::string EmitTreeliteCSource(const GBDT& gbdt, CodegenStats* out_stats) {
       "int raw_score, int nthreads, double* __restrict__ out) {\n");
   char consts[256];
   std::snprintf(consts, sizeof(consts),
-                "  const double inv_avg = (raw_score == 0) ? %.17g : 1.0;\n"
-                "  const double sig_scale = %.17g;\n",
-                1.0 / avg_div, sig_scale);
+                "  if (n_rows <= 0 || n_cols < %d) return;\n"
+                "  const double inv_avg = (raw_score == 0) ? %.17g : 1.0;\n",
+                stats.num_features, 1.0 / avg_div);
   src.append(consts);
   src.append(
       "  if (nthreads <= 1 || n_rows < 256) {\n"
@@ -284,8 +370,8 @@ std::string EmitTreeliteCSource(const GBDT& gbdt, CodegenStats* out_stats) {
   }
   src.append(
       "      s *= inv_avg;\n"
-      "      if (!raw_score && sig_scale > 0.0) {\n"
-      "        s = 1.0 / (1.0 + exp(-sig_scale * s));\n"
+      "      if (!raw_score) {\n"
+      "        s = apply_output_transform(s);\n"
       "      }\n"
       "      out[r] = s;\n"
       "    }\n"
@@ -304,8 +390,8 @@ std::string EmitTreeliteCSource(const GBDT& gbdt, CodegenStats* out_stats) {
   }
   src.append(
       "    s *= inv_avg;\n"
-      "    if (!raw_score && sig_scale > 0.0) {\n"
-      "      s = 1.0 / (1.0 + exp(-sig_scale * s));\n"
+      "    if (!raw_score) {\n"
+      "      s = apply_output_transform(s);\n"
       "    }\n"
       "    out[r] = s;\n"
       "  }\n"
@@ -326,14 +412,24 @@ std::string EmitLleavesLlvmIr(const GBDT& gbdt, CodegenStats* out_stats) {
   const auto& models = GBDTAccess::Models(gbdt);
   const int T = static_cast<int>(models.size());
   const double avg_div = (GBDTAccess::AverageOutput(gbdt) && T > 0) ? static_cast<double>(T) : 1.0;
-  const double sig_scale = ExtractSigmoidScale(gbdt);
+  const auto xform = ExtractScalarOutputTransform(gbdt, "LLVM-IR (lleaves)");
 
   std::string ir;
   ir.reserve(static_cast<size_t>(stats.original_num_nodes) * 96 + 4096);
   ir.append("; Falcata lleaves-style direct SSA LLVM IR\n");
-  if (sig_scale > 0.0) {
-    ir.append("declare double @exp(double) nounwind readnone\n\n");
+  if (xform.kind == ObjectiveFunction::OutputTransformKind::kSigmoid ||
+      xform.kind == ObjectiveFunction::OutputTransformKind::kExp ||
+      xform.kind == ObjectiveFunction::OutputTransformKind::kSoftplus) {
+    ir.append("declare double @exp(double) nounwind readnone\n");
   }
+  if (xform.kind == ObjectiveFunction::OutputTransformKind::kSoftplus) {
+    ir.append("declare double @log1p(double) nounwind readnone\n");
+    ir.append("declare double @llvm.fabs.f64(double) nounwind readnone\n");
+  }
+  if (xform.kind == ObjectiveFunction::OutputTransformKind::kRegSqrt) {
+    ir.append("declare double @llvm.copysign.f64(double, double) nounwind readnone\n");
+  }
+  ir.append("\n");
 
   for (int t = 0; t < T; ++t) {
     const Tree& tree = *models[static_cast<size_t>(t)];
@@ -408,8 +504,8 @@ std::string EmitLleavesLlvmIr(const GBDT& gbdt, CodegenStats* out_stats) {
     prev = np;
   }
 
-  char post[1024];
-  if (sig_scale > 0.0) {
+  char post[1536];
+  if (xform.kind == ObjectiveFunction::OutputTransformKind::kSigmoid) {
     std::snprintf(post, sizeof(post),
                   "  br i1 %%is_raw, label %%store_raw, label %%apply_obj\n"
                   "apply_obj:\n"
@@ -417,12 +513,12 @@ std::string EmitLleavesLlvmIr(const GBDT& gbdt, CodegenStats* out_stats) {
                   "  %%neg_z = fmul double %%s_avg, %s\n"
                   "  %%e_val = call double @exp(double %%neg_z)\n"
                   "  %%denom = fadd double 1.0, %%e_val\n"
-                  "  %%prob = fdiv double 1.0, %%denom\n"
+                  "  %%conv = fdiv double 1.0, %%denom\n"
                   "  br label %%loop_end\n"
                   "store_raw:\n"
                   "  br label %%loop_end\n"
                   "loop_end:\n"
-                  "  %%final_val = phi double [ %s, %%store_raw ], [ %%prob, %%apply_obj ]\n"
+                  "  %%final_val = phi double [ %s, %%store_raw ], [ %%conv, %%apply_obj ]\n"
                   "  %%out_p = getelementptr inbounds double, ptr %%out, i64 %%r\n"
                   "  store double %%final_val, ptr %%out_p, align 8\n"
                   "  %%r_next = add i64 %%r, 1\n"
@@ -431,7 +527,71 @@ std::string EmitLleavesLlvmIr(const GBDT& gbdt, CodegenStats* out_stats) {
                   "done:\n"
                   "  ret void\n}\n",
                   prev.c_str(), FormatLlvmDouble(1.0 / avg_div).c_str(),
-                  FormatLlvmDouble(-sig_scale).c_str(), prev.c_str());
+                  FormatLlvmDouble(-xform.param).c_str(), prev.c_str());
+  } else if (xform.kind == ObjectiveFunction::OutputTransformKind::kExp) {
+    std::snprintf(post, sizeof(post),
+                  "  br i1 %%is_raw, label %%store_raw, label %%apply_obj\n"
+                  "apply_obj:\n"
+                  "  %%s_avg = fmul double %s, %s\n"
+                  "  %%conv = call double @exp(double %%s_avg)\n"
+                  "  br label %%loop_end\n"
+                  "store_raw:\n"
+                  "  br label %%loop_end\n"
+                  "loop_end:\n"
+                  "  %%final_val = phi double [ %s, %%store_raw ], [ %%conv, %%apply_obj ]\n"
+                  "  %%out_p = getelementptr inbounds double, ptr %%out, i64 %%r\n"
+                  "  store double %%final_val, ptr %%out_p, align 8\n"
+                  "  %%r_next = add i64 %%r, 1\n"
+                  "  %%cont = icmp slt i64 %%r_next, %%r_end\n"
+                  "  br i1 %%cont, label %%loop, label %%done\n"
+                  "done:\n"
+                  "  ret void\n}\n",
+                  prev.c_str(), FormatLlvmDouble(1.0 / avg_div).c_str(), prev.c_str());
+  } else if (xform.kind == ObjectiveFunction::OutputTransformKind::kRegSqrt) {
+    std::snprintf(post, sizeof(post),
+                  "  br i1 %%is_raw, label %%store_raw, label %%apply_obj\n"
+                  "apply_obj:\n"
+                  "  %%s_avg = fmul double %s, %s\n"
+                  "  %%sq = fmul double %%s_avg, %%s_avg\n"
+                  "  %%conv = call double @llvm.copysign.f64(double %%sq, double %%s_avg)\n"
+                  "  br label %%loop_end\n"
+                  "store_raw:\n"
+                  "  br label %%loop_end\n"
+                  "loop_end:\n"
+                  "  %%final_val = phi double [ %s, %%store_raw ], [ %%conv, %%apply_obj ]\n"
+                  "  %%out_p = getelementptr inbounds double, ptr %%out, i64 %%r\n"
+                  "  store double %%final_val, ptr %%out_p, align 8\n"
+                  "  %%r_next = add i64 %%r, 1\n"
+                  "  %%cont = icmp slt i64 %%r_next, %%r_end\n"
+                  "  br i1 %%cont, label %%loop, label %%done\n"
+                  "done:\n"
+                  "  ret void\n}\n",
+                  prev.c_str(), FormatLlvmDouble(1.0 / avg_div).c_str(), prev.c_str());
+  } else if (xform.kind == ObjectiveFunction::OutputTransformKind::kSoftplus) {
+    std::snprintf(post, sizeof(post),
+                  "  br i1 %%is_raw, label %%store_raw, label %%apply_obj\n"
+                  "apply_obj:\n"
+                  "  %%s_avg = fmul double %s, %s\n"
+                  "  %%pos = fcmp ogt double %%s_avg, 0.0\n"
+                  "  %%max0 = select i1 %%pos, double %%s_avg, double 0.0\n"
+                  "  %%abs_s = call double @llvm.fabs.f64(double %%s_avg)\n"
+                  "  %%neg_abs = fsub double 0.0, %%abs_s\n"
+                  "  %%e_neg = call double @exp(double %%neg_abs)\n"
+                  "  %%lp = call double @log1p(double %%e_neg)\n"
+                  "  %%conv = fadd double %%max0, %%lp\n"
+                  "  br label %%loop_end\n"
+                  "store_raw:\n"
+                  "  br label %%loop_end\n"
+                  "loop_end:\n"
+                  "  %%final_val = phi double [ %s, %%store_raw ], [ %%conv, %%apply_obj ]\n"
+                  "  %%out_p = getelementptr inbounds double, ptr %%out, i64 %%r\n"
+                  "  store double %%final_val, ptr %%out_p, align 8\n"
+                  "  %%r_next = add i64 %%r, 1\n"
+                  "  %%cont = icmp slt i64 %%r_next, %%r_end\n"
+                  "  br i1 %%cont, label %%loop, label %%done\n"
+                  "done:\n"
+                  "  ret void\n}\n",
+                  prev.c_str(), FormatLlvmDouble(1.0 / avg_div).c_str(), prev.c_str());
   } else {
     std::snprintf(post, sizeof(post),
                   "  %%s_avg = fmul double %s, %s\n"
@@ -463,9 +623,11 @@ HummingbirdModelData ExtractHummingbirdGemm(const GBDT& gbdt, int max_leaves_per
 
   const auto& models = GBDTAccess::Models(gbdt);
   const int T = static_cast<int>(models.size());
+  const auto xform = ExtractScalarOutputTransform(gbdt, "Hummingbird-GEMM");
   data.num_features = data.stats.num_features;
   data.average_divisor = (GBDTAccess::AverageOutput(gbdt) && T > 0) ? static_cast<double>(T) : 1.0;
-  data.sigmoid_scale = ExtractSigmoidScale(gbdt);
+  data.output_transform_kind = static_cast<int32_t>(xform.kind);
+  data.output_transform_param = xform.param;
   if (GBDTAccess::Objective(gbdt) != nullptr) {
     data.objective_str = GBDTAccess::Objective(gbdt)->ToString();
   }

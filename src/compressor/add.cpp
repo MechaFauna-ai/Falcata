@@ -33,7 +33,7 @@ namespace {
 
 constexpr uint32_t kAddTerminalMarker = 0xFFFFFFFFu;
 constexpr uint32_t kAddMagic = 0x44444146u;  // "FADD"
-constexpr uint32_t kAddVersion = 1u;
+constexpr uint32_t kAddVersion = 2u;
 
 // Largest float32 f such that (double)f <= t, matching double comparison bit-for-bit on float32 inputs.
 inline float FloatThresholdBelow(double t) {
@@ -65,8 +65,32 @@ inline uint64_t DoubleBits(double v) {
 struct Predicate {
   int32_t feature = 0;
   double threshold = 0.0;
+  // Packed flags: bits [2:1] = MissingType (0=None, 1=Zero, 2=NaN), bit 0 = default_left.
   uint8_t default_left = 1;
 };
+
+inline uint8_t PackSplitFlags(int8_t decision_type) {
+  const uint8_t mt = Tree::GetMissingType(decision_type) & 3u;
+  const uint8_t dl = (decision_type & kDefaultLeftMask) ? 1u : 0u;
+  return static_cast<uint8_t>((mt << 1) | dl);
+}
+
+template <typename T>
+inline int EvalAddSplitDecision(T v, T threshold, uint32_t feat_and_flags) {
+  const uint32_t mt = (feat_and_flags >> 1) & 3u;
+  const int dl = static_cast<int>(feat_and_flags & 1u);
+  if (std::isnan(v)) {
+    if (mt == static_cast<uint32_t>(MissingType::NaN)) {
+      return dl;
+    }
+    v = static_cast<T>(0.0);
+  }
+  if (mt == static_cast<uint32_t>(MissingType::Zero) &&
+      v >= static_cast<T>(-kZeroThreshold) && v <= static_cast<T>(kZeroThreshold)) {
+    return dl;
+  }
+  return static_cast<int>(v <= threshold);
+}
 
 struct InternalKey {
   int32_t pred_id;
@@ -314,7 +338,8 @@ class AddManager {
     if (it != sign_collapse_cache_.end()) {
       return it->second;
     }
-    const RawAddNode& n = nodes_[static_cast<size_t>(u)];
+    // Copy node by value before recursive calls that may grow & reallocate nodes_.
+    const RawAddNode n = nodes_[static_cast<size_t>(u)];
     if (n.is_terminal) {
       int32_t out = u;
       if (is_final) {
@@ -373,6 +398,9 @@ struct CompactTreeInfo {
 };
 
 int32_t ConvertTreeToAdd(const CompactTreeInfo& ct, int node, AddManager* mgr) {
+  if (ct.num_internal == 0) {
+    return mgr->MakeTerminal(ct.leaf_val.empty() ? 0.0 : ct.leaf_val[0]);
+  }
   if (node < 0) {
     return mgr->MakeTerminal(ct.leaf_val[static_cast<size_t>(~node)]);
   }
@@ -442,14 +470,14 @@ int32_t AppendLiveDag(
       ++(*out_terminal_cnt);
       const int32_t leaf_idx = static_cast<int32_t>(out_leaves->size());
       out_leaves->push_back(rn.value);
-      EvalAddNodeF32 n32;
+      EvalAddNodeF32 n32{};
       n32.threshold = static_cast<float>(rn.value);
       n32.feat_and_dl = kAddTerminalMarker;
       n32.child[0] = leaf_idx;
       n32.child[1] = leaf_idx;
       (*out_f32)[flat_idx] = n32;
 
-      EvalAddNodeF64 n64;
+      EvalAddNodeF64 n64{};
       n64.threshold = rn.value;
       n64.feat_and_dl = kAddTerminalMarker;
       n64.child[0] = leaf_idx;
@@ -458,19 +486,19 @@ int32_t AppendLiveDag(
     } else {
       ++(*out_internal_cnt);
       const Predicate& p = preds[static_cast<size_t>(rn.pred_id)];
-      const uint32_t fd = (static_cast<uint32_t>(p.feature) << 1) |
-                          static_cast<uint32_t>(p.default_left & 1u);
+      const uint32_t fd = (static_cast<uint32_t>(p.feature) << 3) |
+                          static_cast<uint32_t>(p.default_left & 7u);
       const int32_t flat_lo = raw_to_flat[rn.lo];
       const int32_t flat_hi = raw_to_flat[rn.hi];
 
-      EvalAddNodeF32 n32;
+      EvalAddNodeF32 n32{};
       n32.threshold = FloatThresholdBelow(p.threshold);
       n32.feat_and_dl = fd;
       n32.child[0] = flat_hi;
       n32.child[1] = flat_lo;
       (*out_f32)[flat_idx] = n32;
 
-      EvalAddNodeF64 n64;
+      EvalAddNodeF64 n64{};
       n64.threshold = p.threshold;
       n64.feat_and_dl = fd;
       n64.child[0] = flat_hi;
@@ -589,7 +617,7 @@ std::unique_ptr<AddModel> CompressAdd(
       if (f < 0 || f >= num_features) {
         Log::Fatal("ADD compressor: feature %d out of range [0, %d).", f, num_features);
       }
-      const uint8_t dl = (dt[static_cast<size_t>(idx)] & kDefaultLeftMask) ? 1u : 0u;
+      const uint8_t dl = PackSplitFlags(dt[static_cast<size_t>(idx)]);
       ++feat_freq[static_cast<size_t>(f)];
       feat_depth_sum[static_cast<size_t>(f)] += static_cast<double>(d);
       feat_preds[static_cast<size_t>(f)].emplace_back(thr[static_cast<size_t>(idx)], dl);
@@ -682,7 +710,7 @@ std::unique_ptr<AddModel> CompressAdd(
       ct.right.resize(static_cast<size_t>(ct.num_internal));
       for (int i = 0; i < ct.num_internal; ++i) {
         const int f = sf[static_cast<size_t>(i)];
-        const uint8_t dl = (dt[static_cast<size_t>(i)] & kDefaultLeftMask) ? 1u : 0u;
+        const uint8_t dl = PackSplitFlags(dt[static_cast<size_t>(i)]);
         const uint64_t key =
             DoubleBits(thr[static_cast<size_t>(i)]) ^ (static_cast<uint64_t>(dl) * 0x9e3779b97f4a7c15ULL);
         ct.pred_id[static_cast<size_t>(i)] = feat_pred_lookup[static_cast<size_t>(f)].at(key);
@@ -866,9 +894,8 @@ void AddModel::PredictFloat32(const float* data,
             sum += leaves[n.child[0]];
             break;
           }
-          const float v = row[n.feat_and_dl >> 1];
-          const int go_left = std::isnan(v) ? static_cast<int>(n.feat_and_dl & 1u)
-                                            : static_cast<int>(v <= n.threshold);
+          const float v = row[n.feat_and_dl >> 3];
+          const int go_left = EvalAddSplitDecision(v, n.threshold, n.feat_and_dl);
           idx = n.child[go_left];
         }
       }
@@ -896,9 +923,8 @@ void AddModel::PredictFloat32(const float* data,
           sum += leaves[n.child[0]];
           break;
         }
-        const float v = row[n.feat_and_dl >> 1];
-        const int go_left = std::isnan(v) ? static_cast<int>(n.feat_and_dl & 1u)
-                                          : static_cast<int>(v <= n.threshold);
+        const float v = row[n.feat_and_dl >> 3];
+        const int go_left = EvalAddSplitDecision(v, n.threshold, n.feat_and_dl);
         idx = n.child[go_left];
       }
     }
@@ -943,9 +969,8 @@ void AddModel::PredictFloat64(const double* data,
             sum += leaves[n.child[0]];
             break;
           }
-          const double v = row[n.feat_and_dl >> 1];
-          const int go_left = std::isnan(v) ? static_cast<int>(n.feat_and_dl & 1u)
-                                            : static_cast<int>(v <= n.threshold);
+          const double v = row[n.feat_and_dl >> 3];
+          const int go_left = EvalAddSplitDecision(v, n.threshold, n.feat_and_dl);
           idx = n.child[go_left];
         }
       }
@@ -973,9 +998,8 @@ void AddModel::PredictFloat64(const double* data,
           sum += leaves[n.child[0]];
           break;
         }
-        const double v = row[n.feat_and_dl >> 1];
-        const int go_left = std::isnan(v) ? static_cast<int>(n.feat_and_dl & 1u)
-                                          : static_cast<int>(v <= n.threshold);
+        const double v = row[n.feat_and_dl >> 3];
+        const int go_left = EvalAddSplitDecision(v, n.threshold, n.feat_and_dl);
         idx = n.child[go_left];
       }
     }
@@ -1078,6 +1102,34 @@ std::unique_ptr<AddModel> AddModel::Deserialize(const std::string& bytes) {
   }
   if (n_leaves > 0) {
     std::memcpy(model->leaf_values_.data(), p + pos, n_leaves * sizeof(double));
+  }
+  if (num_features < 0) {
+    Log::Fatal("ADD Deserialize: negative num_features %d.", num_features);
+  }
+  const int64_t n_nodes_i = static_cast<int64_t>(n_nodes);
+  const int64_t n_leaves_i = static_cast<int64_t>(n_leaves);
+  for (int32_t root : model->dag_roots_) {
+    if (root < 0 || static_cast<int64_t>(root) >= n_nodes_i) {
+      Log::Fatal("ADD Deserialize: root index %d out of range [0, %" PRId64 ").", root, n_nodes_i);
+    }
+  }
+  for (size_t i = 0; i < static_cast<size_t>(n_nodes); ++i) {
+    const EvalAddNodeF64& n64 = model->nodes_f64_[i];
+    if (n64.feat_and_dl == kAddTerminalMarker) {
+      if (n64.child[0] < 0 || static_cast<int64_t>(n64.child[0]) >= n_leaves_i) {
+        Log::Fatal("ADD Deserialize: leaf index %d out of range.", n64.child[0]);
+      }
+    } else {
+      const int feat = static_cast<int>(n64.feat_and_dl >> 3);
+      if (feat < 0 || feat >= num_features) {
+        Log::Fatal("ADD Deserialize: feature index %d out of range [0, %d).", feat, num_features);
+      }
+      for (int c = 0; c < 2; ++c) {
+        if (n64.child[c] < 0 || static_cast<int64_t>(n64.child[c]) >= n_nodes_i) {
+          Log::Fatal("ADD Deserialize: child index %d out of range.", n64.child[c]);
+        }
+      }
+    }
   }
   model->stats_.num_dags = static_cast<int>(n_dags);
   model->stats_.memory_bytes = model->MemoryBytes();

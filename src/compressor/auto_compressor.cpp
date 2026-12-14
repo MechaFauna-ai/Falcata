@@ -257,6 +257,9 @@ void PredictBoosterNativeCpu(const Booster& booster,
                              int num_threads,
                              int64_t* out_len,
                              double* out) {
+  if (nrow > static_cast<int64_t>(std::numeric_limits<int32_t>::max())) {
+    Log::Fatal("AutoCompressorModel native CPU predict: nrow (%" PRId64 ") exceeds INT32_MAX.", nrow);
+  }
   char param[64];
   std::snprintf(param, sizeof(param), "num_threads=%d", num_threads);
   const int predict_type = raw_score ? C_API_PREDICT_RAW_SCORE : C_API_PREDICT_NORMAL;
@@ -685,13 +688,13 @@ void AutoCompressorModel::BuildCpuBackendLocked() {
 }
 
 bool AutoCompressorModel::EnsureGpuBackend() const {
+  std::lock_guard<std::mutex> lock(gpu_mu_);
   if (gpu_kind_ == GpuBackendKind::kNone) {
     return false;
   }
   if (gpu_kind_ == GpuBackendKind::kNativeCuda) {
     return HasCudaRuntime();
   }
-  std::lock_guard<std::mutex> lock(gpu_mu_);
   if (fil_gpu_ != nullptr) {
     return true;
   }
@@ -708,7 +711,11 @@ bool AutoCompressorModel::EnsureGpuBackend() const {
     CHECK_NOTNULL(gbdt);
     FilStats fst;
     fil_gpu_ = CompileFilGpu(*gbdt, &fst);
-    return fil_gpu_ != nullptr;
+    if (fil_gpu_ != nullptr) {
+      return true;
+    }
+    gpu_kind_ = GpuBackendKind::kNativeCuda;
+    return true;
   } catch (...) {
     // Fall back gracefully to native CUDA predictor if FIL compilation fails.
     gpu_kind_ = GpuBackendKind::kNativeCuda;
@@ -750,6 +757,10 @@ void AutoCompressorModel::PredictCpuFloat32(const float* data,
       return;
     }
     case CpuBackendKind::kCompilerC:
+      if (num_cols < num_features_) {
+        Log::Fatal("AutoCompressorModel predict: input has %d columns, expected at least %d.",
+                   num_cols, num_features_);
+      }
 #if !defined(_WIN32) && !defined(LGB_R_BUILD)
       if (aot_c_ != nullptr && aot_c_->fn != nullptr) {
         aot_c_->fn(data, num_rows, num_cols, raw_score ? 1 : 0, eff_threads, out);
@@ -808,14 +819,12 @@ void AutoCompressorModel::PredictCpuFloat64(const double* data,
       }
       return;
     }
-    case CpuBackendKind::kCompilerC: {
-      std::vector<float> f32(static_cast<size_t>(num_rows) * static_cast<size_t>(num_cols));
-      for (size_t i = 0; i < f32.size(); ++i) {
-        f32[i] = static_cast<float>(data[i]);
-      }
-      PredictCpuFloat32(f32.data(), num_rows, num_cols, raw_score, eff_threads, out_len, out);
+    case CpuBackendKind::kCompilerC:
+      // Compiled C codegen uses float32 thresholds; preserve exact float64 threshold semantics
+      // by delegating float64 inputs to the native float64 booster predictor.
+      PredictBoosterNativeCpu(*source_booster_, data, C_API_DTYPE_FLOAT64, num_rows, num_cols,
+                              raw_score, eff_threads, out_len, out);
       return;
-    }
     case CpuBackendKind::kBornAgain:
       PredictBoosterNativeCpu(*born_again_booster_, data, C_API_DTYPE_FLOAT64, num_rows, num_cols,
                               raw_score, eff_threads, out_len, out);
@@ -845,8 +854,15 @@ void AutoCompressorModel::PredictGpuFloat32(const float* data,
   if (num_rows <= 0) {
     return;
   }
-  if (!data_on_device && gpu_kind_ == GpuBackendKind::kCompilerFil && fil_gpu_ != nullptr) {
-    fil_gpu_->PredictFloat32(data, num_rows, num_cols, raw_score, out);
+  const FilGpuModel* fil_ptr = nullptr;
+  {
+    std::lock_guard<std::mutex> lock(gpu_mu_);
+    if (!data_on_device && gpu_kind_ == GpuBackendKind::kCompilerFil) {
+      fil_ptr = fil_gpu_.get();
+    }
+  }
+  if (fil_ptr != nullptr) {
+    fil_ptr->PredictFloat32(data, num_rows, num_cols, raw_score, out);
     return;
   }
   PredictBoosterNativeCuda(*source_booster_, data, C_API_DTYPE_FLOAT32, num_rows, num_cols,
@@ -866,14 +882,7 @@ void AutoCompressorModel::PredictGpuFloat64(const double* data,
   if (num_rows <= 0) {
     return;
   }
-  if (!data_on_device && gpu_kind_ == GpuBackendKind::kCompilerFil && fil_gpu_ != nullptr) {
-    std::vector<float> f32(static_cast<size_t>(num_rows) * static_cast<size_t>(num_cols));
-    for (size_t i = 0; i < f32.size(); ++i) {
-      f32[i] = static_cast<float>(data[i]);
-    }
-    fil_gpu_->PredictFloat32(f32.data(), num_rows, num_cols, raw_score, out);
-    return;
-  }
+  // FIL GPU uses float32 thresholds; preserve exact float64 threshold semantics via native CUDA.
   PredictBoosterNativeCuda(*source_booster_, data, C_API_DTYPE_FLOAT64, num_rows, num_cols,
                            raw_score, data_on_device, out_len, out);
 }
@@ -904,7 +913,12 @@ void AutoCompressorModel::PredictFloat32(const float* data,
     use_cuda = true;
   } else {
     // Auto per-call cost-model routing (< 5 ns in C++).
-    if (gpu_kind_ != GpuBackendKind::kNone &&
+    bool has_gpu = false;
+    {
+      std::lock_guard<std::mutex> lock(gpu_mu_);
+      has_gpu = (gpu_kind_ != GpuBackendKind::kNone);
+    }
+    if (has_gpu &&
         cost_model_.ShouldUseCuda(num_rows, num_cols, 4, eff_threads)) {
       use_cuda = EnsureGpuBackend();
     }
@@ -948,7 +962,12 @@ void AutoCompressorModel::PredictFloat64(const double* data,
     }
     use_cuda = true;
   } else {
-    if (gpu_kind_ != GpuBackendKind::kNone &&
+    bool has_gpu = false;
+    {
+      std::lock_guard<std::mutex> lock(gpu_mu_);
+      has_gpu = (gpu_kind_ != GpuBackendKind::kNone);
+    }
+    if (has_gpu &&
         cost_model_.ShouldUseCuda(num_rows, num_cols, 8, eff_threads)) {
       use_cuda = EnsureGpuBackend();
     }

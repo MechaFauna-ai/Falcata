@@ -14,8 +14,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 import numpy as np
 
 from ..basic import _LIB, Booster, FalcataError, _safe_call
-from ..compat import PANDAS_INSTALLED, pd_DataFrame
-from .base import CompressedModel, CompressorStats, register_compressor
+from .base import CompressedModel, CompressorStats, _to_dense_host_matrix, register_compressor
 
 __all__ = [
     "CompiledCModel",
@@ -30,16 +29,18 @@ __all__ = [
 ]
 
 
-def _to_f32_matrix(data: Any) -> np.ndarray:
-    if PANDAS_INSTALLED and isinstance(data, pd_DataFrame):
-        arr = data.to_numpy(copy=False)
-    else:
-        arr = np.asarray(data)
-    if arr.ndim == 1:
-        arr = arr.reshape(1, -1)
-    if arr.ndim != 2:
-        raise ValueError(f"Expected 2D input array, got shape {arr.shape}")
-    return np.ascontiguousarray(arr, dtype=np.float32)
+def _apply_scalar_output_transform(out: np.ndarray, kind: int, param: float) -> np.ndarray:
+    """Apply Falcata ObjectiveFunction::OutputTransformKind to a 1-D raw-score array."""
+    if kind == 1:  # kSigmoid
+        z = np.clip(-param * out, -500.0, 500.0)
+        return 1.0 / (1.0 + np.exp(z))
+    if kind == 3:  # kExp
+        return np.exp(out)
+    if kind == 4:  # kRegSqrt
+        return np.copysign(out * out, out)
+    if kind == 5:  # kSoftplus
+        return np.maximum(out, 0.0) + np.log1p(np.exp(-np.abs(out)))
+    return out
 
 
 def _find_compiler(preferred: Tuple[str, ...]) -> str:
@@ -59,11 +60,13 @@ class CompiledCModel(CompressedModel):
         tmpdir: tempfile.TemporaryDirectory[str],
         stats: CompressorStats,
         *,
+        num_features: int = 0,
         pre_transform: Optional[Callable[[Any], Any]] = None,
     ) -> None:
         super().__init__(method="compiler-c", stats=stats, pre_transform=pre_transform)
         self._tmpdir = tmpdir
         self._so_path = so_path
+        self._num_features = int(num_features)
         self._lib = ctypes.CDLL(str(so_path))
         self._fn = self._lib.predict_batch_f32
         self._fn.argtypes = [
@@ -85,8 +88,16 @@ class CompiledCModel(CompressedModel):
         **kwargs: Any,
     ) -> np.ndarray:
         """Predict using the GCC/Clang-compiled native tree shared library."""
-        X = _to_f32_matrix(self._prepare_input(data))
+        X = _to_dense_host_matrix(
+            self._prepare_input(data),
+            pandas_categorical=self._pandas_categorical,
+            dtype_policy="f32",
+        )
         n_rows, n_cols = X.shape
+        if n_cols < self._num_features:
+            raise FalcataError(
+                f"CompiledCModel predict: input has {n_cols} columns, expected at least {self._num_features}."
+            )
         out = np.empty(n_rows, dtype=np.float64)
         nthreads = (os.cpu_count() or 1) if num_threads is None else int(num_threads)
         self._fn(
@@ -109,11 +120,13 @@ class CompiledLlvmModel(CompressedModel):
         tmpdir: tempfile.TemporaryDirectory[str],
         stats: CompressorStats,
         *,
+        num_features: int = 0,
         pre_transform: Optional[Callable[[Any], Any]] = None,
     ) -> None:
         super().__init__(method="compiler-llvm", stats=stats, pre_transform=pre_transform)
         self._tmpdir = tmpdir
         self._so_path = so_path
+        self._num_features = int(num_features)
         self._lib = ctypes.CDLL(str(so_path))
         self._fn_addr = ctypes.cast(self._lib.predict_range_f32, ctypes.c_void_p)
 
@@ -126,8 +139,16 @@ class CompiledLlvmModel(CompressedModel):
         **kwargs: Any,
     ) -> np.ndarray:
         """Predict using the LLVM-compiled native range kernel via OpenMP dispatch."""
-        X = _to_f32_matrix(self._prepare_input(data))
+        X = _to_dense_host_matrix(
+            self._prepare_input(data),
+            pandas_categorical=self._pandas_categorical,
+            dtype_policy="f32",
+        )
         n_rows, n_cols = X.shape
+        if n_cols < self._num_features:
+            raise FalcataError(
+                f"CompiledLlvmModel predict: input has {n_cols} columns, expected at least {self._num_features}."
+            )
         out = np.empty(n_rows, dtype=np.float64)
         nthreads = -1 if num_threads is None else int(num_threads)
         _safe_call(
@@ -151,18 +172,22 @@ class CompiledTensorModel(CompressedModel):
         self,
         blocks: List[Dict[str, np.ndarray]],
         *,
+        num_features: int,
         average_divisor: float,
         constant_bias: float,
-        sigmoid_scale: float,
+        output_transform_kind: int,
+        output_transform_param: float,
         batch_size: int,
         stats: CompressorStats,
         pre_transform: Optional[Callable[[Any], Any]] = None,
     ) -> None:
         super().__init__(method="compiler-tensor", stats=stats, pre_transform=pre_transform)
         self._blocks = blocks
+        self._num_features = int(num_features)
         self._average_divisor = average_divisor
         self._constant_bias = constant_bias
-        self._sigmoid_scale = sigmoid_scale
+        self._output_transform_kind = int(output_transform_kind)
+        self._output_transform_param = float(output_transform_param)
         self._batch_size = max(1, int(batch_size))
 
     def predict(
@@ -174,8 +199,16 @@ class CompiledTensorModel(CompressedModel):
         **kwargs: Any,
     ) -> np.ndarray:
         """Evaluate the ensemble via BLAS matrix multiplications (Hummingbird GEMM)."""
-        X = _to_f32_matrix(self._prepare_input(data))
-        n_rows = X.shape[0]
+        X = _to_dense_host_matrix(
+            self._prepare_input(data),
+            pandas_categorical=self._pandas_categorical,
+            dtype_policy="f32",
+        )
+        n_rows, n_cols = X.shape
+        if n_cols < self._num_features:
+            raise FalcataError(
+                f"CompiledTensorModel predict: input has {n_cols} columns, expected at least {self._num_features}."
+            )
         out = np.full(n_rows, self._constant_bias, dtype=np.float64)
         bs = self._batch_size
 
@@ -185,11 +218,12 @@ class CompiledTensorModel(CompressedModel):
             acc = np.zeros(end - start, dtype=np.float64)
             for blk in self._blocks:
                 vals = Xb[:, blk["feat_idx"]]
-                # Exact IEEE-754 left-branch indicator matching Falcata default_left semantics:
-                # default_left == 1 => !(v > thr); default_left == 0 => v <= thr
-                ind = np.where(blk["def_left"], ~(vals > blk["thresholds"]), vals <= blk["thresholds"]).astype(
-                    np.float32
-                )
+                def_left = blk["def_left"]
+                base_ind = np.where(def_left, ~(vals > blk["thresholds"]), vals <= blk["thresholds"])
+                if blk["has_zero_missing"]:
+                    is_zero_missing = blk["zero_missing"] & (np.isnan(vals) | ((vals >= -1e-35) & (vals <= 1e-35)))
+                    base_ind = np.where(is_zero_missing, def_left, base_ind)
+                ind = base_ind.astype(np.float32)
                 # Core Hummingbird GEMM: (B, N_int) @ (N_int, N_leaf) == D_bias
                 matches = (ind @ blk["c_matrix"]) >= (blk["d_bias"] - 0.5)
                 acc += matches.astype(np.float64) @ blk["leaf_values"]
@@ -198,9 +232,7 @@ class CompiledTensorModel(CompressedModel):
         if not raw_score:
             if self._average_divisor > 1.0:
                 out /= self._average_divisor
-            if self._sigmoid_scale > 0.0:
-                z = np.clip(-self._sigmoid_scale * out, -500.0, 500.0)
-                out = 1.0 / (1.0 + np.exp(z))
+            out = _apply_scalar_output_transform(out, self._output_transform_kind, self._output_transform_param)
         return out
 
 
@@ -237,7 +269,11 @@ class CompiledFilGpuModel(CompressedModel):
         """Run end-to-end GPU FIL inference (H2D + CUDA kernel + D2H)."""
         if self._handle is None:
             raise FalcataError("CompiledFilGpuModel handle has been freed.")
-        X = _to_f32_matrix(self._prepare_input(data))
+        X = _to_dense_host_matrix(
+            self._prepare_input(data),
+            pandas_categorical=self._pandas_categorical,
+            dtype_policy="f32",
+        )
         n_rows, n_cols = X.shape
         out = np.empty(n_rows, dtype=np.float64)
         _safe_call(
@@ -262,7 +298,11 @@ class CompiledFilGpuModel(CompressedModel):
         """Measure pure GPU kernel latency (ms) excluding PCIe H2D/D2H transfers."""
         if self._handle is None:
             raise FalcataError("CompiledFilGpuModel handle has been freed.")
-        X = _to_f32_matrix(self._prepare_input(data))
+        X = _to_dense_host_matrix(
+            self._prepare_input(data),
+            pandas_categorical=self._pandas_categorical,
+            dtype_policy="f32",
+        )
         n_rows, n_cols = X.shape
         out = np.empty(n_rows, dtype=np.float64)
         kernel_ms = ctypes.c_double(0.0)
@@ -356,7 +396,7 @@ def compile_c(
             "so_bytes": so_size,
         },
     )
-    return CompiledCModel(so_path=so_path, tmpdir=tmpdir, stats=stats)
+    return CompiledCModel(so_path=so_path, tmpdir=tmpdir, stats=stats, num_features=int(stats_buf[4]))
 
 
 def compile_llvm(
@@ -436,7 +476,7 @@ def compile_llvm(
             "so_bytes": so_size,
         },
     )
-    return CompiledLlvmModel(so_path=so_path, tmpdir=tmpdir, stats=stats)
+    return CompiledLlvmModel(so_path=so_path, tmpdir=tmpdir, stats=stats, num_features=int(stats_buf[4]))
 
 
 def compile_tensor(
@@ -471,9 +511,9 @@ def compile_tensor(
         _LIB.FLC_FreeOwnedBuffer(out_buf)
 
     pos = 0
-    _nf, nb, avg_div, const_bias, sig_scale = struct.unpack_from("<iiddd", raw, pos)
-    pos += struct.calcsize("<iiddd")
-    blocks: List[Dict[str, np.ndarray]] = []
+    nf, nb, xform_kind, avg_div, const_bias, xform_param = struct.unpack_from("<iiiddd", raw, pos)
+    pos += struct.calcsize("<iiiddd")
+    blocks: List[Dict[str, Any]] = []
     mem_bytes = 0
     for _ in range(nb):
         _nt, ni, nl = struct.unpack_from("<iii", raw, pos)
@@ -482,7 +522,9 @@ def compile_tensor(
         pos += ni * 4
         thresholds = np.frombuffer(raw, dtype=np.float32, count=ni, offset=pos).copy()
         pos += ni * 4
-        def_left = np.frombuffer(raw, dtype=np.uint8, count=ni, offset=pos).astype(bool)
+        packed_flags = np.frombuffer(raw, dtype=np.uint8, count=ni, offset=pos).copy()
+        def_left = (packed_flags & 1) != 0
+        zero_missing = ((packed_flags >> 1) & 3) == 1
         pos += ni
         c_matrix = np.frombuffer(raw, dtype=np.float32, count=ni * nl, offset=pos).reshape(ni, nl).copy()
         pos += ni * nl * 4
@@ -496,6 +538,8 @@ def compile_tensor(
                 "feat_idx": feat_idx,
                 "thresholds": thresholds,
                 "def_left": def_left,
+                "zero_missing": zero_missing,
+                "has_zero_missing": bool(np.any(zero_missing)),
                 "c_matrix": c_matrix,
                 "d_bias": d_bias,
                 "leaf_values": leaf_values,
@@ -521,9 +565,11 @@ def compile_tensor(
     )
     return CompiledTensorModel(
         blocks=blocks,
+        num_features=nf,
         average_divisor=avg_div,
         constant_bias=const_bias,
-        sigmoid_scale=sig_scale,
+        output_transform_kind=xform_kind,
+        output_transform_param=xform_param,
         batch_size=batch_size,
         stats=stats,
     )

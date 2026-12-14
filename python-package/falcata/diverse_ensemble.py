@@ -1428,6 +1428,7 @@ class DiverseEnsemble:
         )
 
         t_comp = time.perf_counter()
+        self.compressed_model_ = None
         self.unified_booster_ = None
         self.selected_uses_oblique_ = False
         self.raw_booster_ = None
@@ -1556,6 +1557,18 @@ class DiverseEnsemble:
 
         self.compressed_model_ = _compress(self, method=method, **kwargs)
         return self.compressed_model_
+
+    def __getstate__(self) -> Dict[str, Any]:
+        state = self.__dict__.copy()
+        state["compressed_model_"] = None
+        return state
+
+    def __setstate__(self, state: Dict[str, Any]) -> None:
+        self.__dict__.update(state)
+        self.compressed_model_ = None
+        if self.compression is not None and self.selection_ is not None:
+            comp_kw = dict(self.compression_kwargs or {})
+            self.compress(self.compression, **comp_kw)
 
     def _predict_legacy_raw(self, X: Any, *, raw_score: bool, sig_scale: float, **kwargs: Any) -> np.ndarray:
         """Predict for older pickled DiverseEnsemble instances lacking unified_booster_."""
