@@ -2,13 +2,20 @@
 """Lossless Entropy Encoding of Tree Ensembles (Painsky & Rosset, IEEE TPAMI 2019)."""
 
 import ctypes
+from copy import deepcopy
 from pathlib import Path
-from typing import Any, Callable, Dict, Optional, Union
+from typing import Any, Callable, Dict, List, Optional, Union
 
 import numpy as np
 
 from ..basic import _LIB, Booster, FalcataError, _safe_call
-from .base import CompressedModel, CompressorStats, register_compressor
+from .base import (
+    CompressedModel,
+    CompressorStats,
+    _pack_pandas_categorical_footer,
+    _unpack_pandas_categorical_footer,
+    register_compressor,
+)
 
 __all__ = [
     "LosslessEncodedModel",
@@ -31,8 +38,14 @@ class LosslessEncodedModel(CompressedModel):
         *,
         cache_booster: bool = True,
         pre_transform: Optional[Callable[[Any], Any]] = None,
+        pandas_categorical: Optional[List[List[Any]]] = None,
     ) -> None:
-        super().__init__(method="lossless-encoding", stats=stats, pre_transform=pre_transform)
+        super().__init__(
+            method="lossless-encoding",
+            stats=stats,
+            pre_transform=pre_transform,
+            pandas_categorical=pandas_categorical,
+        )
         self._payload = payload
         self._cache_booster = cache_booster
         self._cached_booster: Optional[Booster] = None
@@ -45,7 +58,7 @@ class LosslessEncodedModel(CompressedModel):
 
     def to_bytes(self) -> bytes:
         """Return the compressed binary bytes."""
-        return self._payload
+        return _pack_pandas_categorical_footer(self._payload, self._pandas_categorical)
 
     def to_booster(self) -> Booster:
         """Decompress the entropy-coded payload into a bit-identical Falcata ``Booster``."""
@@ -60,7 +73,10 @@ class LosslessEncodedModel(CompressedModel):
             )
         )
         self.last_decompress_time_s = float(dt.value)
-        return Booster._from_handle(out_handle)
+        bst = Booster._from_handle(out_handle)
+        if self._pandas_categorical:
+            bst.pandas_categorical = deepcopy(self._pandas_categorical)
+        return bst
 
     def clear_cache(self) -> None:
         """Drop the cached decompressed Booster so only the compressed bytes stay in RAM."""
@@ -88,11 +104,12 @@ class LosslessEncodedModel(CompressedModel):
 
     def save(self, path: Union[str, Path]) -> None:
         """Write the entropy-coded binary artifact directly to disk."""
-        Path(path).write_bytes(self._payload)
+        Path(path).write_bytes(self.to_bytes())
 
     @classmethod
     def from_bytes(cls, payload: bytes, *, cache_booster: bool = True) -> "LosslessEncodedModel":
         """Wrap raw compressed bytes as a :class:`LosslessEncodedModel`."""
+        raw, pd_cat = _unpack_pandas_categorical_footer(payload)
         stats = CompressorStats(
             method="lossless-encoding",
             compress_time_s=0.0,
@@ -102,12 +119,17 @@ class LosslessEncodedModel(CompressedModel):
             original_size_bytes=len(payload),
             compressed_size_bytes=len(payload),
         )
-        return cls(payload=payload, stats=stats, cache_booster=cache_booster)
+        return cls(payload=raw, stats=stats, cache_booster=cache_booster, pandas_categorical=pd_cat)
 
     @classmethod
     def load(cls, path: Union[str, Path], *, cache_booster: bool = True) -> "LosslessEncodedModel":
         """Load a persisted entropy-coded model file from disk."""
         return cls.from_bytes(Path(path).read_bytes(), cache_booster=cache_booster)
+
+    def __getstate__(self) -> Dict[str, Any]:
+        state = self.__dict__.copy()
+        state["_cached_booster"] = None
+        return state
 
 
 def compress_lossless_encoding(
@@ -197,7 +219,12 @@ def compress_lossless_encoding(
             "use_depth_conditioning": use_depth_conditioning,
         },
     )
-    return LosslessEncodedModel(payload=payload, stats=stats, cache_booster=cache_booster)
+    return LosslessEncodedModel(
+        payload=payload,
+        stats=stats,
+        cache_booster=cache_booster,
+        pandas_categorical=getattr(booster, "pandas_categorical", None),
+    )
 
 
 register_compressor(["lossless-encoding", "lossless_encoding", "entropy", "painsky-rosset"], compress_lossless_encoding)

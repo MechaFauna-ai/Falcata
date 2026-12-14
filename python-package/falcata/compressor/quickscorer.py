@@ -2,13 +2,12 @@
 """QuickScorer, v-QuickScorer (AVX2), and RapidScorer compressors."""
 
 import ctypes
-from typing import Any, Callable, Optional
+from typing import Any, Callable, List, Optional
 
 import numpy as np
 
 from ..basic import _LIB, Booster, FalcataError, _safe_call
-from ..compat import PANDAS_INSTALLED, pd_DataFrame
-from .base import CompressedModel, CompressorStats, register_compressor
+from .base import CompressedModel, CompressorStats, _to_dense_host_matrix, register_compressor
 
 __all__ = [
     "QuickScorerModel",
@@ -25,20 +24,6 @@ _VARIANT_MAP = {
 }
 
 
-def _to_dense_matrix(data: Any) -> np.ndarray:
-    if PANDAS_INSTALLED and isinstance(data, pd_DataFrame):
-        arr = data.to_numpy(copy=False)
-    else:
-        arr = np.asarray(data)
-    if arr.ndim == 1:
-        arr = arr.reshape(1, -1)
-    if arr.ndim != 2:
-        raise ValueError(f"Expected 2D input array, got shape {arr.shape}")
-    if arr.dtype == np.float32:
-        return np.ascontiguousarray(arr, dtype=np.float32)
-    return np.ascontiguousarray(arr, dtype=np.float64)
-
-
 class QuickScorerModel(CompressedModel):
     """Compiled QuickScorer / v-QuickScorer / RapidScorer model with AVX2 SIMD inference."""
 
@@ -49,8 +34,14 @@ class QuickScorerModel(CompressedModel):
         *,
         variant: str,
         pre_transform: Optional[Callable[[Any], Any]] = None,
+        pandas_categorical: Optional[List[List[Any]]] = None,
     ) -> None:
-        super().__init__(method=variant, stats=stats, pre_transform=pre_transform)
+        super().__init__(
+            method=variant,
+            stats=stats,
+            pre_transform=pre_transform,
+            pandas_categorical=pandas_categorical,
+        )
         self._handle: Optional[ctypes.c_void_p] = handle
         self.variant = variant
 
@@ -74,7 +65,11 @@ class QuickScorerModel(CompressedModel):
         """Evaluate the threshold-sorted bitvector representation on ``data``."""
         if self._handle is None:
             raise FalcataError("QuickScorerModel handle has been freed.")
-        X = _to_dense_matrix(self._prepare_input(data))
+        X = _to_dense_host_matrix(
+            self._prepare_input(data),
+            pandas_categorical=self._pandas_categorical,
+            dtype_policy="f64_or_f32",
+        )
         n_rows, n_cols = X.shape
         out = np.empty(n_rows, dtype=np.float64)
         nthreads = -1 if num_threads is None else int(num_threads)
@@ -159,7 +154,12 @@ def _compress_variant(
             "used_avx2": bool(stats_buf[12]),
         },
     )
-    return QuickScorerModel(handle=out_handle, stats=stats, variant=canon)
+    return QuickScorerModel(
+        handle=out_handle,
+        stats=stats,
+        variant=canon,
+        pandas_categorical=getattr(booster, "pandas_categorical", None),
+    )
 
 
 def compress_quickscorer(booster: Booster, *, block_size: int = 64) -> QuickScorerModel:

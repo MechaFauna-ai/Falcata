@@ -762,6 +762,7 @@ class FalcataModel(_FalcataModelBase):
         self.compression_kwargs = compression_kwargs
         self._Booster: Optional[Booster] = None
         self._compressed_model: Optional[Any] = None
+        self._compression_spec: Optional[Tuple[str, Dict[str, Any]]] = None
         self._evals_result: _EvalResultDict = {}
         self._best_score: _FALCATA_BoosterBestScoreType = {}
         self._best_iteration: int = -1
@@ -1224,18 +1225,28 @@ class FalcataModel(_FalcataModelBase):
         self._Booster.free_dataset()
         del train_set, valid_sets
         self._compressed_model = None
+        self._compression_spec = None
         if self.compression is not None:
             from .compressor import compress as _compress  # noqa: PLC0415
 
             comp_kw = dict(self.compression_kwargs or {})
             canon = self.compression.strip().lower().replace("_", "-")
             if canon in ("dynamic", "auto") and "X_sample" not in comp_kw:
-                comp_kw["X_sample"] = X
+                import scipy.sparse  # noqa: PLC0415
+
+                if scipy.sparse.issparse(X):
+                    x_any: Any = X
+                    x_sparse = x_any.tocsr()
+                    comp_kw["X_sample"] = x_sparse[: min(x_sparse.shape[0], 4096)].toarray()
+                elif not _is_arrow_dataframe(X):
+                    comp_kw["X_sample"] = X
             self._compressed_model = _compress(
                 self._Booster,
                 method=self.compression,
                 **comp_kw,
             )
+            saved_kw = {k: v for k, v in comp_kw.items() if k != "X_sample"}
+            self._compression_spec = (self.compression, saved_kw)
         return self
 
     def compress(self, method: str, **kwargs: Any) -> Any:
@@ -1245,7 +1256,39 @@ class FalcataModel(_FalcataModelBase):
         from .compressor import compress as _compress  # noqa: PLC0415
 
         self._compressed_model = _compress(self.booster_, method=method, **kwargs)
+        saved_kw = {k: v for k, v in kwargs.items() if k != "X_sample"}
+        self._compression_spec = (method, saved_kw)
         return self._compressed_model
+
+    def __getstate__(self) -> Dict[str, Any]:
+        state = self.__dict__.copy()
+        cm = state.get("_compressed_model")
+        if cm is not None:
+            from .compressor.add import AddModel  # noqa: PLC0415
+            from .compressor.auto import AutoCompressedModel  # noqa: PLC0415
+            from .compressor.born_again import BornAgainModel  # noqa: PLC0415
+            from .compressor.lossless_encoding import LosslessEncodedModel  # noqa: PLC0415
+
+            natively_picklable = (
+                isinstance(cm, (AutoCompressedModel, AddModel, LosslessEncodedModel, BornAgainModel))
+                and getattr(cm, "_pre_transform", None) is None
+            )
+            if not natively_picklable:
+                state["_compressed_model"] = None
+        return state
+
+    def __setstate__(self, state: Dict[str, Any]) -> None:
+        self.__dict__.update(state)
+        if self._compressed_model is None and self._Booster is not None:
+            from .compressor import compress as _compress  # noqa: PLC0415
+
+            spec = getattr(self, "_compression_spec", None)
+            if spec is not None:
+                method, comp_kw = spec
+                self._compressed_model = _compress(self._Booster, method=method, **dict(comp_kw))
+            elif self.compression is not None:
+                comp_kw = {k: v for k, v in (self.compression_kwargs or {}).items() if k != "X_sample"}
+                self._compressed_model = _compress(self._Booster, method=self.compression, **comp_kw)
 
     fit.__doc__ = (
         _lgbmmodel_doc_fit.format(
@@ -1374,13 +1417,22 @@ class FalcataModel(_FalcataModelBase):
             self._compressed_model is not None
             and not pred_leaf
             and not pred_contrib
+            and not validate_features
             and start_iteration == 0
             and num_iteration is None
+            and not _is_arrow_dataframe(X)
         ):
-            comp_pred_kw: Dict[str, Any] = {"raw_score": raw_score}
-            if "device" in kwargs:
-                comp_pred_kw["device"] = kwargs["device"]
-            return self._compressed_model.predict(X, **comp_pred_kw)
+            import scipy.sparse  # noqa: PLC0415
+
+            has_early_stop = any(bool(predict_params.get(a)) for a in _ConfigAliases.get("pred_early_stop"))
+            if not scipy.sparse.issparse(X) and not has_early_stop:
+                comp_pred_kw: Dict[str, Any] = {"raw_score": raw_score}
+                n_thr = predict_params.get("num_threads", 0)
+                if isinstance(n_thr, int) and n_thr > 0:
+                    comp_pred_kw["num_threads"] = n_thr
+                if "device" in kwargs:
+                    comp_pred_kw["device"] = kwargs["device"]
+                return self._compressed_model.predict(X, **comp_pred_kw)
         return self._Booster.predict(  # type: ignore[union-attr]
             X,
             raw_score=raw_score,

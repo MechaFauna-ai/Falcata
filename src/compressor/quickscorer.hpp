@@ -89,11 +89,19 @@ struct QuickScorerBlock {
   std::vector<uint16_t> merged_upd_f64_wid;
   std::vector<uint64_t> merged_upd_f64_mask;
 
-  // Pre-combined NaN-goes-right masks per active feature (exact default_left == 0 semantics).
+  // Pre-combined NaN-goes-right masks per active feature (respecting exact MissingType).
   std::vector<int32_t> feat_nan_begin;
   std::vector<int32_t> feat_nan_end;
   std::vector<uint16_t> nan_wid;
   std::vector<uint64_t> nan_mask;
+
+  // Pre-combined Zero-goes-right masks per active feature (used only when has_zero_missing).
+  bool has_zero_missing = false;
+  std::vector<uint8_t> feat_has_zero_missing;
+  std::vector<int32_t> feat_zero_begin;
+  std::vector<int32_t> feat_zero_end;
+  std::vector<uint16_t> zero_wid;
+  std::vector<uint64_t> zero_mask;
 };
 
 class QuickScorerModel {

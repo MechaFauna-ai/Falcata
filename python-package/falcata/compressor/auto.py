@@ -9,15 +9,22 @@ cost-model routing, and Painsky & Rosset lossless persistence live in C++
 
 import ctypes
 import json
+from copy import deepcopy
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Dict, Optional, Tuple, Union
+from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
 import numpy as np
 
 from ..basic import _LIB, Booster, FalcataError, _safe_call
-from ..compat import PANDAS_INSTALLED, pd_DataFrame
-from .base import CompressedModel, CompressorStats, register_compressor
+from .base import (
+    CompressedModel,
+    CompressorStats,
+    _pack_pandas_categorical_footer,
+    _to_dense_host_matrix,
+    _unpack_pandas_categorical_footer,
+    register_compressor,
+)
 
 __all__ = [
     "AutoCompressedModel",
@@ -146,18 +153,6 @@ def _read_plan_json(handle: ctypes.c_void_p) -> Dict[str, Any]:
     return dict(json.loads(raw.decode("utf-8")))
 
 
-def _as_host_matrix(data: Any) -> np.ndarray:
-    if PANDAS_INSTALLED and isinstance(data, pd_DataFrame):
-        arr = data.to_numpy(copy=False)
-    else:
-        arr = np.asarray(data)
-    if arr.ndim == 1:
-        arr = arr.reshape(1, -1)
-    if arr.dtype == np.float64:
-        return np.ascontiguousarray(arr, dtype=np.float64)
-    return np.ascontiguousarray(arr, dtype=np.float32)
-
-
 def _extract_cuda_array(data: Any) -> Optional[Tuple[int, int, int, bool]]:
     """Return ``(dev_ptr, nrow, ncol, is_f64)`` for contiguous 2-D CUDA arrays, else None."""
     cai = getattr(data, "__cuda_array_interface__", None)
@@ -190,6 +185,7 @@ class AutoCompressedModel(CompressedModel):
         *,
         plan: Optional[Dict[str, Any]] = None,
         pre_transform: Optional[Callable[[Any], Any]] = None,
+        pandas_categorical: Optional[List[List[Any]]] = None,
     ) -> None:
         self._handle: Optional[ctypes.c_void_p] = handle
         self.plan: Dict[str, Any] = plan if plan is not None else _read_plan_json(handle)
@@ -205,7 +201,12 @@ class AutoCompressedModel(CompressedModel):
             compressed_size_bytes=int(self.plan.get("compressed_size_bytes", 0)),
             extra={"plan": self.plan},
         )
-        super().__init__(method=stats.method, stats=stats, pre_transform=pre_transform)
+        super().__init__(
+            method=stats.method,
+            stats=stats,
+            pre_transform=pre_transform,
+            pandas_categorical=pandas_categorical,
+        )
 
     def __del__(self) -> None:
         handle = getattr(self, "_handle", None)
@@ -294,7 +295,11 @@ class AutoCompressedModel(CompressedModel):
                     )
                 )
         else:
-            arr = _as_host_matrix(x)
+            arr = _to_dense_host_matrix(
+                x,
+                pandas_categorical=self._pandas_categorical,
+                dtype_policy="f32_or_f64",
+            )
             nrow, ncol = int(arr.shape[0]), int(arr.shape[1])
             out = np.empty(nrow * self._num_output_per_row, dtype=np.float64)
             if arr.dtype == np.float64:
@@ -341,9 +346,12 @@ class AutoCompressedModel(CompressedModel):
             raise FalcataError("AutoCompressedModel has been freed.")
         out_bst = ctypes.c_void_p()
         _safe_call(_LIB.FLC_AutoGetBooster(self._handle, ctypes.byref(out_bst)))
-        return Booster._from_handle(out_bst)
+        bst = Booster._from_handle(out_bst)
+        if self._pandas_categorical:
+            bst.pandas_categorical = deepcopy(self._pandas_categorical)
+        return bst
 
-    def save(self, path: Union[str, Path]) -> None:
+    def to_bytes(self) -> bytes:
         """Serialize via C++ ``FLC_AutoSerializeOwned`` (Painsky & Rosset + plan header)."""
         if self._handle is None or not self._handle.value:
             raise FalcataError("AutoCompressedModel has been freed.")
@@ -355,19 +363,23 @@ class AutoCompressedModel(CompressedModel):
         finally:
             if out_buf.value is not None:
                 _LIB.FLC_FreeOwnedBuffer(out_buf)
+        return _pack_pandas_categorical_footer(payload, self._pandas_categorical)
+
+    def save(self, path: Union[str, Path]) -> None:
+        """Serialize via C++ ``FLC_AutoSerializeOwned`` (Painsky & Rosset + plan header)."""
         out_path = Path(path)
         out_path.parent.mkdir(parents=True, exist_ok=True)
-        out_path.write_bytes(payload)
+        out_path.write_bytes(self.to_bytes())
 
     @classmethod
-    def load(
+    def from_bytes(
         cls,
-        path: Union[str, Path],
+        payload: bytes,
         *,
         eager_gpu: bool = False,
     ) -> "AutoCompressedModel":
         """Deserialize via C++ ``FLC_AutoDeserialize`` and rebuild runtime engines in C++."""
-        raw = Path(path).read_bytes()
+        raw, pd_cat = _unpack_pandas_categorical_footer(payload)
         out_handle = ctypes.c_void_p()
         _safe_call(
             _LIB.FLC_AutoDeserialize(
@@ -377,7 +389,26 @@ class AutoCompressedModel(CompressedModel):
                 ctypes.byref(out_handle),
             )
         )
-        return cls(out_handle)
+        return cls(out_handle, pandas_categorical=pd_cat)
+
+    @classmethod
+    def load(
+        cls,
+        path: Union[str, Path],
+        *,
+        eager_gpu: bool = False,
+    ) -> "AutoCompressedModel":
+        """Deserialize via C++ ``FLC_AutoDeserialize`` and rebuild runtime engines in C++."""
+        return cls.from_bytes(Path(path).read_bytes(), eager_gpu=eager_gpu)
+
+    def __getstate__(self) -> Dict[str, Any]:
+        return {"payload": self.to_bytes(), "pre_transform": self._pre_transform}
+
+    def __setstate__(self, state: Dict[str, Any]) -> None:
+        restored = type(self).from_bytes(state["payload"])
+        self.__dict__.update(restored.__dict__)
+        self._pre_transform = state.get("pre_transform")
+        restored._handle = None
 
 
 def _compress_auto_impl(
@@ -414,7 +445,11 @@ def _compress_auto_impl(
     cal_rows = 0
     cal_cols = 0
     if X_sample is not None:
-        arr = _as_host_matrix(X_sample)
+        arr = _to_dense_host_matrix(
+            X_sample,
+            pandas_categorical=getattr(booster, "pandas_categorical", None),
+            dtype_policy="f32",
+        )
         cal_arr = np.ascontiguousarray(arr[:16384], dtype=np.float32)
         cal_ptr = cal_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
         cal_rows = int(cal_arr.shape[0])
@@ -445,7 +480,7 @@ def _compress_auto_impl(
         )
     )
     del cal_arr
-    return AutoCompressedModel(out_handle)
+    return AutoCompressedModel(out_handle, pandas_categorical=getattr(booster, "pandas_categorical", None))
 
 
 def compress_optimal(

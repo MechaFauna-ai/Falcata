@@ -56,6 +56,38 @@ inline void CudaCheck(cudaError_t err, const char* msg) {
   }
 }
 
+struct ScopedCudaDevice {
+  int prev_device = -1;
+  bool switched = false;
+
+  ScopedCudaDevice(int target_device, bool fatal_on_err) {
+    const cudaError_t gerr = cudaGetDevice(&prev_device);
+    if (gerr != cudaSuccess) {
+      prev_device = -1;
+      if (fatal_on_err) {
+        CudaCheck(gerr, "cudaGetDevice");
+      }
+      return;
+    }
+    if (prev_device != target_device) {
+      const cudaError_t serr = cudaSetDevice(target_device);
+      if (serr != cudaSuccess) {
+        if (fatal_on_err) {
+          CudaCheck(serr, "cudaSetDevice");
+        }
+        return;
+      }
+      switched = true;
+    }
+  }
+
+  ~ScopedCudaDevice() {
+    if (switched && prev_device >= 0) {
+      cudaSetDevice(prev_device);
+    }
+  }
+};
+
 __device__ __forceinline__ double TraverseFilTree(const FilNode16* __restrict__ nodes,
                                                   const double* __restrict__ leaves,
                                                   int32_t idx,
@@ -67,9 +99,25 @@ __device__ __forceinline__ double TraverseFilTree(const FilNode16* __restrict__ 
       return __ldg(leaves + static_cast<int32_t>(raw.z));
     }
     const float threshold = __uint_as_float(raw.x);
-    const uint32_t feat = (feat_and_fl & ~kFilLeafFlag) >> 1;
+    const uint32_t feat = (feat_and_fl & ~kFilLeafFlag) >> 3;
+    const uint32_t mt = (feat_and_fl >> 1) & 3u;
+    const uint32_t dl = feat_and_fl & 1u;
     const float v = row[feat];
-    const int go_left = (feat_and_fl & 1u) ? (!(v > threshold)) : (v <= threshold);
+    int go_left;
+    if (mt == 1u) {
+      // MissingType::Zero: NaN or |v| <= kZeroThreshold (meta.h: kZeroThreshold = 1e-35f, exact in float32).
+      constexpr float kZeroThresholdF32 = static_cast<float>(kZeroThreshold);
+      static_assert(static_cast<double>(kZeroThresholdF32) == kZeroThreshold,
+                    "kZeroThreshold must be exactly representable in float32");
+      if (isnan(v) || (v >= -kZeroThresholdF32 && v <= kZeroThresholdF32)) {
+        go_left = static_cast<int>(dl);
+      } else {
+        go_left = (v <= threshold) ? 1 : 0;
+      }
+    } else {
+      // MissingType::NaN (and MissingType::None with effective dl folded at compile time).
+      go_left = dl ? (!(v > threshold)) : (v <= threshold);
+    }
     idx = go_left ? static_cast<int32_t>(raw.w) : static_cast<int32_t>(raw.z);
   }
 }
@@ -211,11 +259,15 @@ void LaunchFilKernel(const FilNode16* d_nodes,
 FilGpuModel::FilGpuModel() = default;
 
 FilGpuModel::~FilGpuModel() {
-  if (d_nodes_ != nullptr) cudaFree(d_nodes_);
-  if (d_roots_ != nullptr) cudaFree(d_roots_);
-  if (d_leaves_ != nullptr) cudaFree(d_leaves_);
-  if (d_in_ != nullptr) cudaFree(d_in_);
-  if (d_out_ != nullptr) cudaFree(d_out_);
+  if (d_nodes_ != nullptr || d_roots_ != nullptr || d_leaves_ != nullptr ||
+      d_in_ != nullptr || d_out_ != nullptr) {
+    ScopedCudaDevice dev_guard(device_id_, false);
+    if (d_nodes_ != nullptr) cudaFree(d_nodes_);
+    if (d_roots_ != nullptr) cudaFree(d_roots_);
+    if (d_leaves_ != nullptr) cudaFree(d_leaves_);
+    if (d_in_ != nullptr) cudaFree(d_in_);
+    if (d_out_ != nullptr) cudaFree(d_out_);
+  }
 }
 
 std::unique_ptr<FilGpuModel> CompileFilGpu(const GBDT& gbdt, FilStats* out_stats) {
@@ -232,6 +284,7 @@ std::unique_ptr<FilGpuModel> CompileFilGpu(const GBDT& gbdt, FilStats* out_stats
   const int num_features = std::max(0, GBDTAccess::MaxFeatureIdx(gbdt) + 1);
 
   auto model = std::unique_ptr<FilGpuModel>(new FilGpuModel());
+  CudaCheck(cudaGetDevice(&model->device_id_), "cudaGetDevice");
   model->num_features_ = num_features;
   model->average_divisor_ = (GBDTAccess::AverageOutput(gbdt) && T > 0) ? static_cast<double>(T) : 1.0;
   if (GBDTAccess::Objective(gbdt) != nullptr) {
@@ -284,10 +337,18 @@ std::unique_ptr<FilGpuModel> CompileFilGpu(const GBDT& gbdt, FilStats* out_stats
         fn.child[1] = lidx;
       } else {
         const int f = TreeAccess::SplitFeature(tree)[static_cast<size_t>(nid)];
-        const uint32_t dl =
-            (TreeAccess::DecisionType(tree)[static_cast<size_t>(nid)] & kDefaultLeftMask) ? 1u : 0u;
-        fn.threshold = FloatThresholdBelowHost(TreeAccess::Threshold(tree)[static_cast<size_t>(nid)]);
-        fn.feat_and_fl = (static_cast<uint32_t>(f) << 1) | dl;
+        if (f < 0 || f >= (1 << 28)) {
+          Log::Fatal("FIL GPU compiler: feature index %d out of range.", f);
+        }
+        const double thr_f64 = TreeAccess::Threshold(tree)[static_cast<size_t>(nid)];
+        const int8_t dt = TreeAccess::DecisionType(tree)[static_cast<size_t>(nid)];
+        const uint8_t mt = Tree::GetMissingType(dt);
+        const bool def_left = (dt & kDefaultLeftMask) != 0;
+        const uint32_t packed_mt = (mt == MissingType::Zero) ? 1u : 2u;
+        const uint32_t eff_dl =
+            ((mt == MissingType::None) ? (0.0 <= thr_f64) : def_left) ? 1u : 0u;
+        fn.threshold = FloatThresholdBelowHost(thr_f64);
+        fn.feat_and_fl = (static_cast<uint32_t>(f) << 3) | (packed_mt << 1) | eff_dl;
         const int32_t lc_pos = base_node + static_cast<int32_t>(queue.size());
         queue.push_back(TreeAccess::LeftChild(tree)[static_cast<size_t>(nid)]);
         const int32_t rc_pos = base_node + static_cast<int32_t>(queue.size());
@@ -340,14 +401,24 @@ void FilGpuModel::PredictFloat32(const float* host_data,
   if (num_cols < num_features_) {
     Log::Fatal("FIL GPU predict: input has %d columns, expected at least %d.", num_cols, num_features_);
   }
+  std::lock_guard<std::mutex> lock(predict_mu_);
+  ScopedCudaDevice dev_guard(device_id_, true);
   const size_t in_elems = static_cast<size_t>(num_rows) * static_cast<size_t>(num_cols);
   if (in_elems > d_in_cap_) {
-    if (d_in_ != nullptr) cudaFree(d_in_);
+    if (d_in_ != nullptr) {
+      cudaFree(d_in_);
+      d_in_ = nullptr;
+      d_in_cap_ = 0;
+    }
     CudaCheck(cudaMalloc(&d_in_, in_elems * sizeof(float)), "malloc d_in");
     d_in_cap_ = in_elems;
   }
   if (static_cast<size_t>(num_rows) > d_out_cap_) {
-    if (d_out_ != nullptr) cudaFree(d_out_);
+    if (d_out_ != nullptr) {
+      cudaFree(d_out_);
+      d_out_ = nullptr;
+      d_out_cap_ = 0;
+    }
     CudaCheck(cudaMalloc(&d_out_, static_cast<size_t>(num_rows) * sizeof(double)), "malloc d_out");
     d_out_cap_ = static_cast<size_t>(num_rows);
   }
@@ -379,23 +450,39 @@ double FilGpuModel::BenchmarkDeviceKernelMs(const float* host_data,
                                             int repeats,
                                             double* host_out) const {
   if (num_rows <= 0) return 0.0;
+  if (num_cols < num_features_) {
+    Log::Fatal("FIL GPU benchmark: input has %d columns, expected at least %d.", num_cols, num_features_);
+  }
+  std::lock_guard<std::mutex> lock(predict_mu_);
+  ScopedCudaDevice dev_guard(device_id_, true);
   const size_t in_elems = static_cast<size_t>(num_rows) * static_cast<size_t>(num_cols);
   if (in_elems > d_in_cap_) {
-    if (d_in_ != nullptr) cudaFree(d_in_);
+    if (d_in_ != nullptr) {
+      cudaFree(d_in_);
+      d_in_ = nullptr;
+      d_in_cap_ = 0;
+    }
     CudaCheck(cudaMalloc(&d_in_, in_elems * sizeof(float)), "malloc d_in");
     d_in_cap_ = in_elems;
   }
   if (static_cast<size_t>(num_rows) > d_out_cap_) {
-    if (d_out_ != nullptr) cudaFree(d_out_);
+    if (d_out_ != nullptr) {
+      cudaFree(d_out_);
+      d_out_ = nullptr;
+      d_out_cap_ = 0;
+    }
     CudaCheck(cudaMalloc(&d_out_, static_cast<size_t>(num_rows) * sizeof(double)), "malloc d_out");
     d_out_cap_ = static_cast<size_t>(num_rows);
   }
   CudaCheck(cudaMemcpy(d_in_, host_data, in_elems * sizeof(float), cudaMemcpyHostToDevice), "H2D X");
+  const bool need_host_obj =
+      (!raw_score && objective_ != nullptr && sigmoid_scale_ == 0.0);
+  const int kernel_raw = (raw_score || need_host_obj) ? 1 : 0;
   // Warmup
   for (int w = 0; w < 3; ++w) {
     LaunchFilKernel(d_nodes_, d_roots_, d_leaves_, num_trees_, d_in_, num_rows, num_cols,
                     num_features_, constant_bias_, 1.0 / average_divisor_, sigmoid_scale_,
-                    raw_score ? 1 : 0, d_out_);
+                    kernel_raw, d_out_);
   }
   CudaCheck(cudaDeviceSynchronize(), "warmup sync");
 
@@ -407,7 +494,7 @@ double FilGpuModel::BenchmarkDeviceKernelMs(const float* host_data,
   for (int i = 0; i < nrep; ++i) {
     LaunchFilKernel(d_nodes_, d_roots_, d_leaves_, num_trees_, d_in_, num_rows, num_cols,
                     num_features_, constant_bias_, 1.0 / average_divisor_, sigmoid_scale_,
-                    raw_score ? 1 : 0, d_out_);
+                    kernel_raw, d_out_);
   }
   cudaEventRecord(ev1);
   cudaEventSynchronize(ev1);
@@ -420,6 +507,15 @@ double FilGpuModel::BenchmarkDeviceKernelMs(const float* host_data,
     CudaCheck(cudaMemcpy(host_out, d_out_, static_cast<size_t>(num_rows) * sizeof(double),
                          cudaMemcpyDeviceToHost),
               "D2H out");
+    if (need_host_obj) {
+      const double inv_avg = 1.0 / average_divisor_;
+      for (int64_t r = 0; r < num_rows; ++r) {
+        double s = host_out[r] * inv_avg;
+        double c = 0.0;
+        objective_->ConvertOutput(&s, &c);
+        host_out[r] = c;
+      }
+    }
   }
   return static_cast<double>(total_ms) / static_cast<double>(nrep);
 }

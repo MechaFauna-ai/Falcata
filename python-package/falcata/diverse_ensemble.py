@@ -950,6 +950,7 @@ class DiverseEnsemble:
         self.compression = compression
         self.compression_kwargs = dict(compression_kwargs) if compression_kwargs is not None else None
         self.compressed_model_: Optional[Any] = None
+        self._compression_spec: Optional[Tuple[str, Dict[str, Any]]] = None
 
         self.specs_: List[ModelSpec] = []
         self.family_boosters_: List[List[Booster]] = []
@@ -1428,6 +1429,8 @@ class DiverseEnsemble:
         )
 
         t_comp = time.perf_counter()
+        self.compressed_model_ = None
+        self._compression_spec = None
         self.unified_booster_ = None
         self.selected_uses_oblique_ = False
         self.raw_booster_ = None
@@ -1555,7 +1558,34 @@ class DiverseEnsemble:
         from .compressor import compress as _compress  # noqa: PLC0415
 
         self.compressed_model_ = _compress(self, method=method, **kwargs)
+        saved_kw = {k: v for k, v in kwargs.items() if k != "X_sample"}
+        self._compression_spec = (method, saved_kw)
         return self.compressed_model_
+
+    def __getstate__(self) -> Dict[str, Any]:
+        state = self.__dict__.copy()
+        cm = state.get("compressed_model_")
+        if cm is not None:
+            from .compressor.add import AddModel  # noqa: PLC0415
+            from .compressor.auto import AutoCompressedModel  # noqa: PLC0415
+            from .compressor.born_again import BornAgainModel  # noqa: PLC0415
+            from .compressor.lossless_encoding import LosslessEncodedModel  # noqa: PLC0415
+
+            natively_picklable = isinstance(cm, (AutoCompressedModel, AddModel, LosslessEncodedModel, BornAgainModel))
+            if not natively_picklable:
+                state["compressed_model_"] = None
+        return state
+
+    def __setstate__(self, state: Dict[str, Any]) -> None:
+        self.__dict__.update(state)
+        if self.compressed_model_ is None and self.selection_ is not None:
+            spec = getattr(self, "_compression_spec", None)
+            if spec is not None:
+                method, comp_kw = spec
+                self.compress(method, **dict(comp_kw))
+            elif self.compression is not None:
+                comp_kw = {k: v for k, v in (self.compression_kwargs or {}).items() if k != "X_sample"}
+                self.compress(self.compression, **comp_kw)
 
     def _predict_legacy_raw(self, X: Any, *, raw_score: bool, sig_scale: float, **kwargs: Any) -> np.ndarray:
         """Predict for older pickled DiverseEnsemble instances lacking unified_booster_."""

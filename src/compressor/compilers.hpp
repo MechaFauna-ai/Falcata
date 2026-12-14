@@ -13,6 +13,9 @@
 
 #include <cstdint>
 #include <memory>
+#ifdef USE_CUDA
+#include <mutex>
+#endif
 #include <string>
 #include <vector>
 
@@ -63,7 +66,8 @@ struct HummingbirdModelData {
   int num_features = 0;
   double average_divisor = 1.0;
   double constant_bias = 0.0;
-  double sigmoid_scale = 0.0;  // > 0 if binary sigmoid
+  int32_t output_transform_kind = 0;  // ObjectiveFunction::OutputTransformKind
+  double output_transform_param = 1.0;
   std::string objective_str;
   std::vector<HummingbirdBlock> blocks;
   CodegenStats stats;
@@ -74,7 +78,7 @@ HummingbirdModelData ExtractHummingbirdGemm(const GBDT& gbdt, int max_leaves_per
 // Compact 16-byte GPU FIL node (4 nodes per 64-byte cache line, BFS-ordered).
 struct alignas(16) FilNode16 {
   float threshold;       // FloatThresholdBelow(double) for internal node
-  uint32_t feat_and_fl;  // bit 31 = is_leaf, bit 0 = default_left, bits [30:1] = feature
+  uint32_t feat_and_fl;  // bit 31 = is_leaf, bit 0 = default_left, bits [2:1] = missing_type, bits [30:3] = feature
   int32_t child[2];      // internal: child[0]=right, child[1]=left; leaf: child[0]=leaf_idx
 };
 static_assert(sizeof(FilNode16) == 16, "FilNode16 must be 16 bytes");
@@ -116,6 +120,7 @@ class FilGpuModel {
   FilStats stats_;
 
 #ifdef USE_CUDA
+  int device_id_ = 0;
   int num_features_ = 0;
   int num_trees_ = 0;
   double average_divisor_ = 1.0;
@@ -128,7 +133,8 @@ class FilGpuModel {
   FilNode16* d_nodes_ = nullptr;
   int32_t* d_roots_ = nullptr;
   double* d_leaves_ = nullptr;
-  // Reusable scratch device buffers for zero-malloc repeated inference.
+  // Reusable scratch device buffers guarded by predict_mu_ for thread-safe inference.
+  mutable std::mutex predict_mu_;
   mutable float* d_in_ = nullptr;
   mutable size_t d_in_cap_ = 0;
   mutable double* d_out_ = nullptr;

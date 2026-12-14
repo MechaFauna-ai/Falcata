@@ -3,13 +3,19 @@
 
 import ctypes
 from pathlib import Path
-from typing import Any, Callable, Optional, Union
+from typing import Any, Callable, Dict, List, Optional, Union
 
 import numpy as np
 
 from ..basic import _LIB, Booster, FalcataError, _safe_call
-from ..compat import PANDAS_INSTALLED, pd_DataFrame
-from .base import CompressedModel, CompressorStats, register_compressor
+from .base import (
+    CompressedModel,
+    CompressorStats,
+    _pack_pandas_categorical_footer,
+    _to_dense_host_matrix,
+    _unpack_pandas_categorical_footer,
+    register_compressor,
+)
 
 __all__ = [
     "AddModel",
@@ -32,20 +38,6 @@ _VAR_ORDER_MAP = {
 }
 
 
-def _to_dense_matrix(data: Any) -> np.ndarray:
-    if PANDAS_INSTALLED and isinstance(data, pd_DataFrame):
-        arr = data.to_numpy(copy=False)
-    else:
-        arr = np.asarray(data)
-    if arr.ndim == 1:
-        arr = arr.reshape(1, -1)
-    if arr.ndim != 2:
-        raise ValueError(f"Expected 2D input array, got shape {arr.shape}")
-    if arr.dtype == np.float32:
-        return np.ascontiguousarray(arr, dtype=np.float32)
-    return np.ascontiguousarray(arr, dtype=np.float64)
-
-
 class AddModel(CompressedModel):
     """Compiled Algebraic Decision Diagram (ADD) DAG model with native C++ inference."""
 
@@ -56,8 +48,14 @@ class AddModel(CompressedModel):
         *,
         mode: str,
         pre_transform: Optional[Callable[[Any], Any]] = None,
+        pandas_categorical: Optional[List[List[Any]]] = None,
     ) -> None:
-        super().__init__(method="algebraic-decision-diagram", stats=stats, pre_transform=pre_transform)
+        super().__init__(
+            method="algebraic-decision-diagram",
+            stats=stats,
+            pre_transform=pre_transform,
+            pandas_categorical=pandas_categorical,
+        )
         self._handle: Optional[ctypes.c_void_p] = handle
         self.mode = mode
 
@@ -81,7 +79,11 @@ class AddModel(CompressedModel):
         """Evaluate the reduced ADD DAG(s) on ``data``."""
         if self._handle is None:
             raise FalcataError("AddModel handle has been freed.")
-        X = _to_dense_matrix(self._prepare_input(data))
+        X = _to_dense_host_matrix(
+            self._prepare_input(data),
+            pandas_categorical=self._pandas_categorical,
+            dtype_policy="f64_or_f32",
+        )
         n_rows, n_cols = X.shape
         out = np.empty(n_rows, dtype=np.float64)
         nthreads = -1 if num_threads is None else int(num_threads)
@@ -120,10 +122,12 @@ class AddModel(CompressedModel):
         _safe_call(_LIB.FLC_AddSerializeOwned(self._handle, ctypes.byref(out_len), ctypes.byref(out_buf)))
         try:
             if out_len.value > 0 and out_buf.value is not None:
-                return ctypes.string_at(out_buf.value, out_len.value)
-            return b""
+                raw = ctypes.string_at(out_buf.value, out_len.value)
+            else:
+                raw = b""
         finally:
             _LIB.FLC_FreeOwnedBuffer(out_buf)
+        return _pack_pandas_categorical_footer(raw, self._pandas_categorical)
 
     def save(self, path: Union[str, Path]) -> None:
         """Persist the compiled ADD binary artifact to disk."""
@@ -132,8 +136,9 @@ class AddModel(CompressedModel):
     @classmethod
     def from_bytes(cls, payload: bytes) -> "AddModel":
         """Deserialize an :class:`AddModel` from binary bytes."""
+        raw, pd_cat = _unpack_pandas_categorical_footer(payload)
         out_handle = ctypes.c_void_p()
-        _safe_call(_LIB.FLC_AddDeserialize(payload, ctypes.c_int64(len(payload)), ctypes.byref(out_handle)))
+        _safe_call(_LIB.FLC_AddDeserialize(raw, ctypes.c_int64(len(raw)), ctypes.byref(out_handle)))
         stats = CompressorStats(
             method="algebraic-decision-diagram",
             compress_time_s=0.0,
@@ -143,12 +148,28 @@ class AddModel(CompressedModel):
             original_size_bytes=len(payload),
             compressed_size_bytes=len(payload),
         )
-        return cls(handle=out_handle, stats=stats, mode="exact")
+        return cls(handle=out_handle, stats=stats, mode="exact", pandas_categorical=pd_cat)
 
     @classmethod
     def load(cls, path: Union[str, Path]) -> "AddModel":
         """Load a persisted :class:`AddModel` from disk."""
         return cls.from_bytes(Path(path).read_bytes())
+
+    def __getstate__(self) -> Dict[str, Any]:
+        return {
+            "payload": self.to_bytes(),
+            "mode": self.mode,
+            "stats": self.stats,
+            "pre_transform": self._pre_transform,
+        }
+
+    def __setstate__(self, state: Dict[str, Any]) -> None:
+        restored = type(self).from_bytes(state["payload"])
+        self.__dict__.update(restored.__dict__)
+        self.mode = state["mode"]
+        self.stats = state["stats"]
+        self._pre_transform = state.get("pre_transform")
+        restored._handle = None
 
 
 def compress_add(
@@ -248,7 +269,12 @@ def compress_add(
             "memory_bytes": int(stats_buf[14]),
         },
     )
-    return AddModel(handle=out_handle, stats=stats, mode=mode_key)
+    return AddModel(
+        handle=out_handle,
+        stats=stats,
+        mode=mode_key,
+        pandas_categorical=getattr(booster, "pandas_categorical", None),
+    )
 
 
 register_compressor(["algebraic-decision-diagram", "add", "add-lib"], compress_add)

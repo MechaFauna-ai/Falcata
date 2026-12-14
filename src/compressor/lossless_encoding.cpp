@@ -108,7 +108,13 @@ class RangeDecoder {
   }
 
   uint32_t GetFreq(uint32_t total) {
+    if (total == 0) {
+      Log::Fatal("LosslessEncoding decompress: zero frequency total.");
+    }
     range_ /= total;
+    if (range_ == 0) {
+      Log::Fatal("LosslessEncoding decompress: corrupted range coder state.");
+    }
     uint32_t v = (code_ - low_) / range_;
     return (v >= total) ? (total - 1u) : v;
   }
@@ -221,9 +227,18 @@ struct FreqModel {
   }
 
   uint32_t DecodeSymbol(RangeDecoder* dec) const {
+    if (total == 0 || freq.empty()) {
+      Log::Fatal("LosslessEncoding decompress: empty frequency model.");
+    }
     const uint32_t target = dec->GetFreq(total);
     auto it = std::upper_bound(cum.begin(), cum.end(), target);
+    if (it == cum.begin()) {
+      Log::Fatal("LosslessEncoding decompress: invalid symbol lookup.");
+    }
     const uint32_t sym = static_cast<uint32_t>((it - cum.begin()) - 1);
+    if (sym >= freq.size() || freq[sym] == 0) {
+      Log::Fatal("LosslessEncoding decompress: decoded out-of-range or zero-freq symbol.");
+    }
     dec->Advance(cum[sym], freq[sym]);
     return sym;
   }
@@ -240,13 +255,25 @@ struct FreqModel {
   }
 
   uint32_t DecodeInRange(RangeDecoder* dec, uint32_t lo, uint32_t hi) const {
+    if (lo > hi) {
+      Log::Fatal("LosslessEncoding decompress: invalid decode range.");
+    }
     if (lo == hi) return lo;
+    if (total > 0 && static_cast<size_t>(hi) + 1 >= cum.size()) {
+      Log::Fatal("LosslessEncoding decompress: decode range exceeds frequency table.");
+    }
     const uint32_t sub_total = (total > 0) ? (cum[hi + 1] - cum[lo]) : 0u;
     if (sub_total > 0 && sub_total <= 32768u) {
       const uint32_t target = dec->GetFreq(sub_total) + cum[lo];
       auto it = std::upper_bound(cum.begin() + static_cast<ptrdiff_t>(lo),
                                  cum.begin() + static_cast<ptrdiff_t>(hi + 2), target);
+      if (it == cum.begin()) {
+        Log::Fatal("LosslessEncoding decompress: invalid range symbol lookup.");
+      }
       const uint32_t sym = static_cast<uint32_t>((it - cum.begin()) - 1);
+      if (sym >= freq.size() || freq[sym] == 0) {
+        Log::Fatal("LosslessEncoding decompress: decoded invalid range symbol.");
+      }
       dec->Advance(cum[sym] - cum[lo], freq[sym]);
       return sym;
     }
@@ -338,11 +365,13 @@ void WriteFreqModel(std::string* out, const FreqModel& fm) {
 bool ReadFreqModel(const char* p, size_t len, size_t* pos, FreqModel* fm) {
   uint64_t k = 0, nz = 0;
   if (!ReadVarUint(p, len, pos, &k) || !ReadVarUint(p, len, pos, &nz)) return false;
+  if (k > (1ULL << 26) || nz > k) return false;
   std::vector<uint16_t> f(static_cast<size_t>(k), 0);
   uint64_t idx = 0;
   for (uint64_t i = 0; i < nz; ++i) {
     uint64_t delta = 0, val = 0;
     if (!ReadVarUint(p, len, pos, &delta) || !ReadVarUint(p, len, pos, &val)) return false;
+    if (val == 0 || val > 65535ULL || delta > k - idx) return false;
     idx += delta;
     if (idx >= k) return false;
     f[static_cast<size_t>(idx)] = static_cast<uint16_t>(val);
@@ -454,19 +483,35 @@ int DecodeTreePreorder(
     const std::vector<double>& all_leaves,
     size_t* leaf_cursor,
     ReconstructedTree* out) {
+  if (depth > 4096) {
+    Log::Fatal("LosslessEncoding decompress: tree depth exceeds maximum safe limit (4096).");
+  }
   const int d_idx = use_depth_cond ? std::min(depth, kMaxDepthBuckets - 1) : 0;
+  if (static_cast<size_t>(d_idx) >= topo_models.size()) {
+    Log::Fatal("LosslessEncoding decompress: depth bucket out of range.");
+  }
   const uint32_t is_int = topo_models[static_cast<size_t>(d_idx)].DecodeSymbol(topo_dec);
   if (is_int == 0) {
+    if (*leaf_cursor >= all_leaves.size()) {
+      Log::Fatal("LosslessEncoding decompress: decoded more leaves than header count.");
+    }
     const int lidx = static_cast<int>(out->leaf_value.size());
     out->leaf_value.push_back(all_leaves[(*leaf_cursor)++]);
     return ~lidx;
   }
 
   const int fb = FeatDepthBucket(depth, use_depth_cond);
+  if (static_cast<size_t>(fb) >= feat_models.size() || thr_dicts.empty()) {
+    Log::Fatal("LosslessEncoding decompress: feature model out of range.");
+  }
   const FreqModel& ffm = feat_models[static_cast<size_t>(fb)];
   const int f = static_cast<int>(
       (ffm.total > 0) ? ffm.DecodeSymbol(feat_dec)
                       : feat_dec->DecodeUniform(static_cast<uint32_t>(thr_dicts.size())));
+  if (f < 0 || static_cast<size_t>(f) >= thr_dicts.size() ||
+      static_cast<size_t>(f) >= thr_models.size() || thr_dicts[static_cast<size_t>(f)].empty()) {
+    Log::Fatal("LosslessEncoding decompress: decoded invalid split feature %d.", f);
+  }
   const int8_t dt = static_cast<int8_t>(dt_model.DecodeSymbol(dt_dec));
 
   uint32_t q = 0;
@@ -475,12 +520,15 @@ int DecodeTreePreorder(
     const uint32_t in_rng = use_interval_narrowing ? escape_model.DecodeSymbol(thr_dec) : 0u;
     const int64_t cur_lo = (*lo_bound)[static_cast<size_t>(f)];
     const int64_t cur_hi = (*hi_bound)[static_cast<size_t>(f)];
-    if (in_rng == 1 && cur_lo <= cur_hi) {
+    if (in_rng == 1 && cur_lo >= 0 && cur_lo <= cur_hi && cur_hi < static_cast<int64_t>(m_f)) {
       q = thr_models[static_cast<size_t>(f)].DecodeInRange(
           thr_dec, static_cast<uint32_t>(cur_lo), static_cast<uint32_t>(cur_hi));
     } else {
       q = thr_models[static_cast<size_t>(f)].DecodeInRange(thr_dec, 0u, m_f - 1u);
     }
+  }
+  if (q >= m_f) {
+    Log::Fatal("LosslessEncoding decompress: decoded threshold index out of range.");
   }
 
   const int node_idx = static_cast<int>(out->split_feature.size());
@@ -1046,6 +1094,9 @@ std::unique_ptr<GBDT> DecompressLosslessEncoding(
       Log::Fatal("LosslessEncoding decompress: corrupted thr freq model.");
     }
   }
+  if (n_thr_m != num_features) {
+    Log::Fatal("LosslessEncoding decompress: thr_models size mismatch.");
+  }
 
   // Parse threshold dictionaries.
   size_t dpos = 0;
@@ -1121,7 +1172,11 @@ std::unique_ptr<GBDT> DecompressLosslessEncoding(
     }
     RangeDecoder ldec(leaf_ptr + lpos, static_cast<size_t>(lstream_sz));
     for (uint64_t i = 0; i < total_leaves; ++i) {
-      all_leaves[static_cast<size_t>(i)] = uniq_leaves[lfm.DecodeSymbol(&ldec)];
+      const uint32_t sym = lfm.DecodeSymbol(&ldec);
+      if (sym >= uniq_leaves.size()) {
+        Log::Fatal("LosslessEncoding decompress: leaf symbol out of range.");
+      }
+      all_leaves[static_cast<size_t>(i)] = uniq_leaves[sym];
     }
   } else {
     if (lpos >= leaf_len) {
@@ -1153,9 +1208,17 @@ std::unique_ptr<GBDT> DecompressLosslessEncoding(
     std::string mant = ZlibDecompress(leaf_ptr + lpos, static_cast<size_t>(mant_z_sz),
                                       static_cast<size_t>(mant_raw_sz));
     const size_t N = static_cast<size_t>(total_leaves);
+    const size_t expected_mant = is_f32 ? (N * 3) : (N * 7);
+    if (mant.size() != expected_mant) {
+      Log::Fatal("LosslessEncoding decompress: mantissa buffer size mismatch (got %zu, expected %zu).",
+                 mant.size(), expected_mant);
+    }
     if (is_f32) {
       for (size_t i = 0; i < N; ++i) {
         const uint32_t se = se_fm.DecodeSymbol(&se_dec);
+        if (se >= 512u) {
+          Log::Fatal("LosslessEncoding decompress: f32 sign/exponent symbol out of range.");
+        }
         const uint32_t m =
             (static_cast<uint32_t>(static_cast<uint8_t>(mant[i])) << 16) |
             (static_cast<uint32_t>(static_cast<uint8_t>(mant[N + i])) << 8) |

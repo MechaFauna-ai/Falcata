@@ -73,6 +73,7 @@ struct SplitEntry {
   uint16_t word_id;
   uint64_t mask;
   uint8_t default_left;
+  uint8_t missing_type;
 };
 
 // Recursively traverse tree in left-to-right DFS order so every internal node's left subtree
@@ -102,13 +103,17 @@ void ExtractTreeDfs(const Tree& tree,
   const int feat = TreeAccess::SplitFeature(tree)[static_cast<size_t>(node)];
   const double thr64 = TreeAccess::Threshold(tree)[static_cast<size_t>(node)];
   const float thr32 = FloatThresholdBelow(thr64);
-  const uint8_t dl =
-      (TreeAccess::DecisionType(tree)[static_cast<size_t>(node)] & kDefaultLeftMask) ? 1u : 0u;
+  const int8_t dt = TreeAccess::DecisionType(tree)[static_cast<size_t>(node)];
+  const uint8_t dl = (dt & kDefaultLeftMask) ? 1u : 0u;
+  const uint8_t mt = Tree::GetMissingType(dt);
 
   // Emit epitome bitmasks only for the 64-bit words spanned by [lmin, lmax].
   const int w_begin = lmin >> 6;
   const int w_end = lmax >> 6;
   for (int w = w_begin; w <= w_end; ++w) {
+    if (word_offset + w >= 65536) {
+      Log::Fatal("QuickScorer block exceeds 65535 bitvector words; use a smaller block_size.");
+    }
     const int bit_lo = (w == w_begin) ? (lmin & 63) : 0;
     const int bit_hi = (w == w_end) ? (lmax & 63) : 63;
     const int count = bit_hi - bit_lo + 1;
@@ -121,6 +126,7 @@ void ExtractTreeDfs(const Tree& tree,
         static_cast<uint16_t>(word_offset + w),
         mask,
         dl,
+        mt,
     });
   }
 }
@@ -261,17 +267,30 @@ void BuildBlock(const std::vector<const Tree*>& block_trees,
     blk->merged_thr_f64.push_back(std::numeric_limits<double>::infinity());
     blk->merged_upd_f64_begin.push_back(static_cast<int32_t>(blk->merged_upd_f64_wid.size()));
 
-    // 4. Pre-combined NaN-goes-right masks for feature f.
+    // 4. Pre-combined NaN-goes-right masks for feature f (exact Tree::NumericalDecision semantics).
     blk->feat_nan_begin.push_back(static_cast<int32_t>(blk->nan_wid.size()));
     std::unordered_map<uint16_t, uint64_t> nan_comb;
+    bool feat_has_zero = false;
     for (size_t u = i; u < j; ++u) {
-      if (raw_splits[u].default_left == 0) {
-        const uint16_t wid = raw_splits[u].word_id;
+      const SplitEntry& se = raw_splits[u];
+      if (se.missing_type == MissingType::Zero) {
+        feat_has_zero = true;
+        blk->has_zero_missing = true;
+      }
+      bool nan_goes_right = false;
+      if (se.missing_type == MissingType::NaN || se.missing_type == MissingType::Zero) {
+        nan_goes_right = (se.default_left == 0);
+      } else {
+        // MissingType::None: NaN is mapped to 0.0 and compared against threshold.
+        nan_goes_right = (0.0 > se.thr_f64);
+      }
+      if (nan_goes_right) {
+        const uint16_t wid = se.word_id;
         auto it = nan_comb.find(wid);
         if (it == nan_comb.end()) {
-          nan_comb[wid] = raw_splits[u].mask;
+          nan_comb[wid] = se.mask;
         } else {
-          it->second &= raw_splits[u].mask;
+          it->second &= se.mask;
         }
       }
     }
@@ -280,6 +299,32 @@ void BuildBlock(const std::vector<const Tree*>& block_trees,
       blk->nan_mask.push_back(kv.second);
     }
     blk->feat_nan_end.push_back(static_cast<int32_t>(blk->nan_wid.size()));
+
+    // 5. Pre-combined Zero-goes-right masks for feature f (active when any split uses MissingType::Zero).
+    blk->feat_has_zero_missing.push_back(feat_has_zero ? 1u : 0u);
+    blk->feat_zero_begin.push_back(static_cast<int32_t>(blk->zero_wid.size()));
+    if (feat_has_zero) {
+      std::unordered_map<uint16_t, uint64_t> zero_comb;
+      for (size_t u = i; u < j; ++u) {
+        const SplitEntry& se = raw_splits[u];
+        const bool zero_goes_right =
+            (se.missing_type == MissingType::Zero) ? (se.default_left == 0) : (0.0 > se.thr_f64);
+        if (zero_goes_right) {
+          const uint16_t wid = se.word_id;
+          auto it = zero_comb.find(wid);
+          if (it == zero_comb.end()) {
+            zero_comb[wid] = se.mask;
+          } else {
+            it->second &= se.mask;
+          }
+        }
+      }
+      for (const auto& kv : zero_comb) {
+        blk->zero_wid.push_back(kv.first);
+        blk->zero_mask.push_back(kv.second);
+      }
+    }
+    blk->feat_zero_end.push_back(static_cast<int32_t>(blk->zero_wid.size()));
 
     i = j;
   }
@@ -312,6 +357,16 @@ inline double EvalBlockScalarF32(const QuickScorerBlock& blk,
         }
         continue;
       }
+      if (blk.has_zero_missing && blk.feat_has_zero_missing[static_cast<size_t>(fi)] != 0 &&
+          static_cast<double>(v) >= -kZeroThreshold &&
+          static_cast<double>(v) <= kZeroThreshold) {
+        const int32_t zb = blk.feat_zero_begin[static_cast<size_t>(fi)];
+        const int32_t ze = blk.feat_zero_end[static_cast<size_t>(fi)];
+        for (int32_t u = zb; u < ze; ++u) {
+          bv[blk.zero_wid[static_cast<size_t>(u)]] &= blk.zero_mask[static_cast<size_t>(u)];
+        }
+        continue;
+      }
       int32_t idx = fbeg[fi];
       while (v > thrs[idx]) {
         bv[wids[idx]] &= masks[idx];
@@ -331,6 +386,16 @@ inline double EvalBlockScalarF32(const QuickScorerBlock& blk,
         const int32_t ne = blk.feat_nan_end[static_cast<size_t>(fi)];
         for (int32_t u = nb; u < ne; ++u) {
           bv[blk.nan_wid[static_cast<size_t>(u)]] &= blk.nan_mask[static_cast<size_t>(u)];
+        }
+        continue;
+      }
+      if (blk.has_zero_missing && blk.feat_has_zero_missing[static_cast<size_t>(fi)] != 0 &&
+          static_cast<double>(v) >= -kZeroThreshold &&
+          static_cast<double>(v) <= kZeroThreshold) {
+        const int32_t zb = blk.feat_zero_begin[static_cast<size_t>(fi)];
+        const int32_t ze = blk.feat_zero_end[static_cast<size_t>(fi)];
+        for (int32_t u = zb; u < ze; ++u) {
+          bv[blk.zero_wid[static_cast<size_t>(u)]] &= blk.zero_mask[static_cast<size_t>(u)];
         }
         continue;
       }
@@ -398,6 +463,15 @@ inline double EvalBlockScalarF64(const QuickScorerBlock& blk,
         }
         continue;
       }
+      if (blk.has_zero_missing && blk.feat_has_zero_missing[static_cast<size_t>(fi)] != 0 &&
+          v >= -kZeroThreshold && v <= kZeroThreshold) {
+        const int32_t zb = blk.feat_zero_begin[static_cast<size_t>(fi)];
+        const int32_t ze = blk.feat_zero_end[static_cast<size_t>(fi)];
+        for (int32_t u = zb; u < ze; ++u) {
+          bv[blk.zero_wid[static_cast<size_t>(u)]] &= blk.zero_mask[static_cast<size_t>(u)];
+        }
+        continue;
+      }
       int32_t idx = fbeg[fi];
       while (v > thrs[idx]) {
         bv[wids[idx]] &= masks[idx];
@@ -417,6 +491,15 @@ inline double EvalBlockScalarF64(const QuickScorerBlock& blk,
         const int32_t ne = blk.feat_nan_end[static_cast<size_t>(fi)];
         for (int32_t u = nb; u < ne; ++u) {
           bv[blk.nan_wid[static_cast<size_t>(u)]] &= blk.nan_mask[static_cast<size_t>(u)];
+        }
+        continue;
+      }
+      if (blk.has_zero_missing && blk.feat_has_zero_missing[static_cast<size_t>(fi)] != 0 &&
+          v >= -kZeroThreshold && v <= kZeroThreshold) {
+        const int32_t zb = blk.feat_zero_begin[static_cast<size_t>(fi)];
+        const int32_t ze = blk.feat_zero_end[static_cast<size_t>(fi)];
+        for (int32_t u = zb; u < ze; ++u) {
+          bv[blk.zero_wid[static_cast<size_t>(u)]] &= blk.zero_mask[static_cast<size_t>(u)];
         }
         continue;
       }
@@ -519,7 +602,8 @@ void EvalBlockAvx2Batch8F32(const QuickScorerBlock& blk,
     const uint64_t* masks = blk.entry_mask.data();
     for (int fi = 0; fi < n_af; ++fi) {
       const int32_t f = afs[fi];
-      const __m256 xv = _mm256_set_ps(r7[f], r6[f], r5[f], r4[f], r3[f], r2[f], r1[f], r0[f]);
+      const __m256 xv_raw = _mm256_set_ps(r7[f], r6[f], r5[f], r4[f], r3[f], r2[f], r1[f], r0[f]);
+      __m256 xv = xv_raw;
       const int nan_mask = _mm256_movemask_ps(_mm256_cmp_ps(xv, xv, _CMP_UNORD_Q));
       if (nan_mask != 0) {
         const __m256i klo = _mm256_load_si256(reinterpret_cast<const __m256i*>(kt.lo[nan_mask]));
@@ -537,6 +621,38 @@ void EvalBlockAvx2Batch8F32(const QuickScorerBlock& blk,
               reinterpret_cast<__m256i*>(dst + 4),
               _mm256_and_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(dst + 4)),
                                _mm256_or_si256(mv, khi)));
+        }
+      }
+      if (blk.has_zero_missing && blk.feat_has_zero_missing[static_cast<size_t>(fi)] != 0) {
+        // meta.h defines kZeroThreshold = 1e-35f, which is exact in float32.
+        static_assert(static_cast<double>(static_cast<float>(kZeroThreshold)) == kZeroThreshold,
+                      "kZeroThreshold must be exactly representable in float32");
+        const float z_lim = static_cast<float>(kZeroThreshold);
+        const __m256 zt_pos = _mm256_set1_ps(z_lim);
+        const __m256 zt_neg = _mm256_set1_ps(-z_lim);
+        const __m256 is_zero = _mm256_and_ps(
+            _mm256_cmp_ps(xv, zt_neg, _CMP_GE_OQ),
+            _mm256_cmp_ps(xv, zt_pos, _CMP_LE_OQ));
+        const int zero_mask = _mm256_movemask_ps(is_zero);
+        if (zero_mask != 0) {
+          const __m256i klo = _mm256_load_si256(reinterpret_cast<const __m256i*>(kt.lo[zero_mask]));
+          const __m256i khi = _mm256_load_si256(reinterpret_cast<const __m256i*>(kt.hi[zero_mask]));
+          const int32_t zb = blk.feat_zero_begin[static_cast<size_t>(fi)];
+          const int32_t ze = blk.feat_zero_end[static_cast<size_t>(fi)];
+          for (int32_t u = zb; u < ze; ++u) {
+            const __m256i mv = _mm256_set1_epi64x(static_cast<int64_t>(blk.zero_mask[static_cast<size_t>(u)]));
+            uint64_t* dst = bv8 + static_cast<size_t>(blk.zero_wid[static_cast<size_t>(u)]) * 8;
+            _mm256_storeu_si256(
+                reinterpret_cast<__m256i*>(dst),
+                _mm256_and_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(dst)),
+                                 _mm256_or_si256(mv, klo)));
+            _mm256_storeu_si256(
+                reinterpret_cast<__m256i*>(dst + 4),
+                _mm256_and_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(dst + 4)),
+                                 _mm256_or_si256(mv, khi)));
+          }
+          // Mask zero lanes to -INF so they do not re-trigger the threshold scan below.
+          xv = _mm256_blendv_ps(xv, _mm256_set1_ps(-std::numeric_limits<float>::infinity()), is_zero);
         }
       }
 
@@ -580,7 +696,8 @@ void EvalBlockAvx2Batch8F32(const QuickScorerBlock& blk,
     const uint64_t* umasks = blk.merged_upd_f32_mask.data();
     for (int fi = 0; fi < n_af; ++fi) {
       const int32_t f = afs[fi];
-      const __m256 xv = _mm256_set_ps(r7[f], r6[f], r5[f], r4[f], r3[f], r2[f], r1[f], r0[f]);
+      const __m256 xv_raw = _mm256_set_ps(r7[f], r6[f], r5[f], r4[f], r3[f], r2[f], r1[f], r0[f]);
+      __m256 xv = xv_raw;
       const int nan_mask = _mm256_movemask_ps(_mm256_cmp_ps(xv, xv, _CMP_UNORD_Q));
       if (nan_mask != 0) {
         const __m256i klo = _mm256_load_si256(reinterpret_cast<const __m256i*>(kt.lo[nan_mask]));
@@ -598,6 +715,38 @@ void EvalBlockAvx2Batch8F32(const QuickScorerBlock& blk,
               reinterpret_cast<__m256i*>(dst + 4),
               _mm256_and_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(dst + 4)),
                                _mm256_or_si256(mv, khi)));
+        }
+      }
+      if (blk.has_zero_missing && blk.feat_has_zero_missing[static_cast<size_t>(fi)] != 0) {
+        // meta.h defines kZeroThreshold = 1e-35f, which is exact in float32.
+        static_assert(static_cast<double>(static_cast<float>(kZeroThreshold)) == kZeroThreshold,
+                      "kZeroThreshold must be exactly representable in float32");
+        const float z_lim = static_cast<float>(kZeroThreshold);
+        const __m256 zt_pos = _mm256_set1_ps(z_lim);
+        const __m256 zt_neg = _mm256_set1_ps(-z_lim);
+        const __m256 is_zero = _mm256_and_ps(
+            _mm256_cmp_ps(xv, zt_neg, _CMP_GE_OQ),
+            _mm256_cmp_ps(xv, zt_pos, _CMP_LE_OQ));
+        const int zero_mask = _mm256_movemask_ps(is_zero);
+        if (zero_mask != 0) {
+          const __m256i klo = _mm256_load_si256(reinterpret_cast<const __m256i*>(kt.lo[zero_mask]));
+          const __m256i khi = _mm256_load_si256(reinterpret_cast<const __m256i*>(kt.hi[zero_mask]));
+          const int32_t zb = blk.feat_zero_begin[static_cast<size_t>(fi)];
+          const int32_t ze = blk.feat_zero_end[static_cast<size_t>(fi)];
+          for (int32_t u = zb; u < ze; ++u) {
+            const __m256i mv = _mm256_set1_epi64x(static_cast<int64_t>(blk.zero_mask[static_cast<size_t>(u)]));
+            uint64_t* dst = bv8 + static_cast<size_t>(blk.zero_wid[static_cast<size_t>(u)]) * 8;
+            _mm256_storeu_si256(
+                reinterpret_cast<__m256i*>(dst),
+                _mm256_and_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(dst)),
+                                 _mm256_or_si256(mv, klo)));
+            _mm256_storeu_si256(
+                reinterpret_cast<__m256i*>(dst + 4),
+                _mm256_and_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(dst + 4)),
+                                 _mm256_or_si256(mv, khi)));
+          }
+          // Mask zero lanes to -INF so they do not re-trigger the threshold scan below.
+          xv = _mm256_blendv_ps(xv, _mm256_set1_ps(-std::numeric_limits<float>::infinity()), is_zero);
         }
       }
 

@@ -93,7 +93,15 @@ def test_quickscorer_train_diverse_ensemble_and_sklearn() -> None:
     y = y.astype(np.float32)
     X_tr, X_te, y_tr, _ = train_test_split(X, y, test_size=0.25, random_state=42, stratify=y)
 
-    params = {"objective": "binary", "max_depth": 5, "num_leaves": 31, "verbosity": -1, "seed": 42}
+    params = {
+        "objective": "binary",
+        "max_depth": 5,
+        "num_leaves": 31,
+        "verbosity": -1,
+        "seed": 42,
+        "deterministic": True,
+        "num_threads": 2,
+    }
     dtrain = flc.Dataset(X_tr, label=y_tr)
     bst = flc.train(params, dtrain, num_boost_round=40, compression=None)
     comp = flc.train(params, dtrain, num_boost_round=40, compression="rapidscorer")
