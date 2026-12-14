@@ -706,8 +706,6 @@ def run_autogluon_dataset(
     cache_compatible = (
         isinstance(existing, dict)
         and existing.get("seed", 42) == seed
-        and existing.get("cpu_threads", 24) == cpu_threads
-        and existing.get("ag_num_gpus", 0) == ag_num_gpus
         and existing.get("split") == split_tag
         and existing.get("n_train") == int(len(X_tr))
         and existing.get("n_test") == int(n_te)
@@ -719,8 +717,6 @@ def run_autogluon_dataset(
         "task": task,
         "split": split_tag,
         "seed": int(seed),
-        "cpu_threads": int(cpu_threads),
-        "ag_num_gpus": int(ag_num_gpus),
         "n_train": int(len(X_tr)),
         "n_test": int(n_te),
         "baselines": dict(existing["baselines"]) if (cache_compatible and "baselines" in existing) else {},
@@ -744,7 +740,12 @@ def run_autogluon_dataset(
         ("autogluon_best", "best_quality", ag_best_limit),
     ]:
         cached_entry = out["baselines"].get(preset_key)
-        if isinstance(cached_entry, dict) and cached_entry.get("time_limit_s") == time_limit:
+        if (
+            isinstance(cached_entry, dict)
+            and cached_entry.get("time_limit_s") == time_limit
+            and cached_entry.get("cpu_threads", 24) == cpu_threads
+            and cached_entry.get("ag_num_gpus", 0) == ag_num_gpus
+        ):
             print(f"  [{preset_key:18s}] (cached, skipping)", flush=True)
             continue
         work_dir = Path(
@@ -794,6 +795,8 @@ def run_autogluon_dataset(
             out["baselines"][preset_key] = {
                 "preset": preset_name,
                 "time_limit_s": time_limit,
+                "cpu_threads": int(cpu_threads),
+                "ag_num_gpus": int(ag_num_gpus),
                 "fit_wall_s": fit_wall_s,
                 "ensemble_fit_s": ens_fit_s,
                 "models_trained": int(len(lb)),
@@ -852,7 +855,6 @@ def run_flaml_dataset(
     cache_compatible = (
         isinstance(existing, dict)
         and existing.get("seed", 42) == seed
-        and existing.get("cpu_threads", 24) == cpu_threads
         and existing.get("split") == split_tag
         and existing.get("n_train") == int(len(X_tr))
         and existing.get("n_test") == int(n_te)
@@ -864,13 +866,16 @@ def run_flaml_dataset(
         "task": task,
         "split": split_tag,
         "seed": int(seed),
-        "cpu_threads": int(cpu_threads),
         "n_train": int(len(X_tr)),
         "n_test": int(n_te),
         "baselines": dict(existing["baselines"]) if (cache_compatible and "baselines" in existing) else {},
     }
     cached_flaml = out["baselines"].get("flaml")
-    if isinstance(cached_flaml, dict) and cached_flaml.get("time_limit_s") == flaml_limit:
+    if (
+        isinstance(cached_flaml, dict)
+        and cached_flaml.get("time_limit_s") == flaml_limit
+        and cached_flaml.get("cpu_threads", 24) == cpu_threads
+    ):
         print("  [flaml             ] (cached, skipping)", flush=True)
         return out
 
@@ -913,6 +918,7 @@ def run_flaml_dataset(
     f_metrics = eval_metrics(y_te, f_full_pred, task)
     out["baselines"]["flaml"] = {
         "time_limit_s": flaml_limit,
+        "cpu_threads": int(cpu_threads),
         "fit_wall_s": flaml_fit_s,
         "best_estimator": str(automl.best_estimator),
         "best_config_train_time_s": float(getattr(automl, "best_config_train_time", 0.0) or 0.0),
