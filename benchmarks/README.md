@@ -64,29 +64,39 @@ Structural caveat: the LightGBM family grows leaf-wise (`num_leaves` +
 (`depth`) — the regimes align the tree budget, not the tree shape.
 
 **Check every engine's defaults before comparing engines.** Any parameter a
-benchmark leaves unset takes that engine's own default, and the engines disagree
+regime leaves unset takes that engine's own default, and the engines disagree
 on settings that change model quality:
 
 | setting | Falcata | LightGBM | XGBoost | CatBoost |
 |---|---|---|---|---|
 | L2 leaf penalty | `lambda_l2=0` | `lambda_l2=0` | `lambda=1` | `l2_leaf_reg=3` |
-| minimum leaf size | `min_data_in_leaf=20`, `min_sum_hessian_in_leaf=1e-3` | same as Falcata | `min_child_weight=1` | `min_data_in_leaf=1` |
+| minimum leaf size | `min_data_in_leaf=20`, `min_sum_hessian_in_leaf=1e-3` | same as Falcata | `min_child_weight=1` (Hessian sum; equals a row count only for squared error) | `min_data_in_leaf=1` (Depthwise/Lossguide only; ignored by default `SymmetricTree`) |
 
 These are not small. In the
 [Numerai ablation](../docs/2026-12-11_numerai-quality-ablation-vs-xgboost.md),
-aligning just these two moved XGBoost's 3-seed mean correlation by 0.0003, the
-same size as the Falcata vs. XGBoost differences being measured. So before any
-cross-library comparison, set both explicitly for every engine (or dump each
-engine's resolved config, e.g. XGBoost's `Booster.save_config()`), diff the
-configs, and record them with the results. A quality gap is not a finding until
-the configs have been compared.
+the Falcata `noquant` vs. XGBoost 3-seed mean gap is 0.00049 on Falcata's
+defaults but 0.00027 on XGBoost's — aligning just these two shifts the measured
+gap by ~0.0002, on the same order as the cross-library differences being
+studied. So before any cross-library comparison, set both explicitly for every
+engine (or dump each engine's resolved config — the `parameters:` section of
+`Booster.model_to_string()` for Falcata/LightGBM, `Booster.save_config()` for
+XGBoost, and `get_all_params()` for CatBoost), diff the configs, and record
+them with the results. A quality gap is not a finding until the configs have
+been compared.
 
 The gbm-bench convention this suite follows does not align L2, so every number
 in `docs/performance.md` is measured on each engine's own default.
 `bench.py --align-l2` sets the L2 penalty to 1.0 for Falcata, LightGBM, XGBoost
 and CatBoost alike for the stricter comparison. It does not touch minimum leaf
-size: add `--set min_data=1` (or the value you want) to align that too. Results
-from it will **not** match `docs/performance.md`.
+size: `numerai-deep` (`min_data: 10000`) and `numerai-leaf` (`min_data: 1000`)
+already set leaf size explicitly, while `shallow`, `deep`, and `numerai` leave
+it unset. On those unset regimes, you can pass `--set min_data=N` to align
+squared-error regression/Numerai leaf sizes across Falcata, LightGBM, and
+XGBoost (note that for binary/multiclass log loss XGBoost's `min_child_weight`
+is a Hessian sum with $p(1-p) \le 0.25$ rather than a row count, and CatBoost
+ignores `min_data_in_leaf` under its default `SymmetricTree` growth policy).
+Results from `--align-l2` or `--set` runs (which are stamped with an
+`overrides` field) will **not** match `docs/performance.md`.
 
 Each cell runs 1 discarded warmup + 3 timed repeats (median reported) + 1
 `curve` run that evaluates the held-out set periodically for time-to-quality
