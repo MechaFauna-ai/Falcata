@@ -105,8 +105,11 @@ __device__ __forceinline__ double TraverseFilTree(const FilNode16* __restrict__ 
     const float v = row[feat];
     int go_left;
     if (mt == 1u) {
-      // MissingType::Zero: NaN or |v| <= kZeroThreshold routes to default_left.
-      if (isnan(v) || (v >= -1e-35f && v <= 1e-35f)) {
+      // MissingType::Zero: NaN or |v| <= kZeroThreshold (meta.h: kZeroThreshold = 1e-35f, exact in float32).
+      constexpr float kZeroThresholdF32 = static_cast<float>(kZeroThreshold);
+      static_assert(static_cast<double>(kZeroThresholdF32) == kZeroThreshold,
+                    "kZeroThreshold must be exactly representable in float32");
+      if (isnan(v) || (v >= -kZeroThresholdF32 && v <= kZeroThresholdF32)) {
         go_left = static_cast<int>(dl);
       } else {
         go_left = (v <= threshold) ? 1 : 0;

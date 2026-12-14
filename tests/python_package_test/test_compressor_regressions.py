@@ -55,9 +55,12 @@ def _inject_nans_and_zeros(X: np.ndarray, seed: int = 19) -> np.ndarray:
     mask_zero = (~mask_nan) & (rng.random(X_mod.shape) < 0.25)
     X_mod[mask_nan] = np.nan
     X_mod[mask_zero] = 0.0
-    # Ensure entire rows of NaNs and entire rows of zeros exist (tests AVX2 all-lanes + scalar tails).
+    # Ensure entire rows of NaNs, zeros, and exact kZeroThreshold=1e-35f boundary values exist.
     X_mod[0, :] = np.nan
     X_mod[1, :] = 0.0
+    X_mod[2, :] = np.float32(1e-35)
+    X_mod[3, :] = np.nextafter(np.float32(1e-35), np.float32(np.inf))
+    X_mod[4, :] = np.nextafter(np.float32(-1e-35), np.float32(-np.inf))
     X_mod[8:16, 0] = 0.0
     X_mod[16:24, 1] = np.nan
     return X_mod

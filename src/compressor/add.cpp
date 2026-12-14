@@ -86,7 +86,7 @@ inline int EvalAddSplitDecision(T v, T threshold, uint32_t feat_and_flags) {
     v = static_cast<T>(0.0);
   }
   if (mt == static_cast<uint32_t>(MissingType::Zero) &&
-      v >= static_cast<T>(-kZeroThreshold) && v <= static_cast<T>(kZeroThreshold)) {
+      static_cast<double>(v) >= -kZeroThreshold && static_cast<double>(v) <= kZeroThreshold) {
     return dl;
   }
   return static_cast<int>(v <= threshold);

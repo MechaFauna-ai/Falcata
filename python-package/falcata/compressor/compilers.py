@@ -239,7 +239,9 @@ class CompiledTensorModel(CompressedModel):
                 def_left = blk["def_left"]
                 base_ind = np.where(def_left, ~(vals > blk["thresholds"]), vals <= blk["thresholds"])
                 if blk["has_zero_missing"]:
-                    is_zero_missing = blk["zero_missing"] & (np.isnan(vals) | ((vals >= -1e-35) & (vals <= 1e-35)))
+                    # include/Falcata/meta.h defines kZeroThreshold = 1e-35f (exact float32).
+                    z_lim = np.float32(1e-35)
+                    is_zero_missing = blk["zero_missing"] & (np.isnan(vals) | ((vals >= -z_lim) & (vals <= z_lim)))
                     base_ind = np.where(is_zero_missing, def_left, base_ind)
                 ind = base_ind.astype(np.float32)
                 # Core Hummingbird GEMM: (B, N_int) @ (N_int, N_leaf) == D_bias

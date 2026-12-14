@@ -128,17 +128,22 @@ void EmitCTreeNode(const Tree& tree, int node, int indent, std::string* out) {
   } else {
     std::snprintf(thr_lit, sizeof(thr_lit), "%af", static_cast<double>(thr));
   }
-  char hdr[256];
+  char hdr[512];
   if (mt == MissingType::Zero) {
-    // MissingType::Zero: NaN or |v| <= kZeroThreshold routes to default_left.
+    // MissingType::Zero: NaN or |v| <= kZeroThreshold (1e-35f, exact in float32) routes to default_left.
+    static_assert(static_cast<double>(static_cast<float>(kZeroThreshold)) == kZeroThreshold,
+                  "kZeroThreshold must be exactly representable in float32");
+    const float z_lim = static_cast<float>(kZeroThreshold);
+    char z_lit[64];
+    std::snprintf(z_lit, sizeof(z_lit), "%af", static_cast<double>(z_lim));
     if (def_left) {
       std::snprintf(hdr, sizeof(hdr),
-                    "if ((!(row[%d] == row[%d]) || (row[%d] >= -1e-35f && row[%d] <= 1e-35f)) ? 1 : (row[%d] <= %s)) {\n",
-                    f, f, f, f, f, thr_lit);
+                    "if ((!(row[%d] == row[%d]) || (row[%d] >= -%s && row[%d] <= %s)) ? 1 : (row[%d] <= %s)) {\n",
+                    f, f, f, z_lit, f, z_lit, f, thr_lit);
     } else {
       std::snprintf(hdr, sizeof(hdr),
-                    "if ((!(row[%d] == row[%d]) || (row[%d] >= -1e-35f && row[%d] <= 1e-35f)) ? 0 : (row[%d] <= %s)) {\n",
-                    f, f, f, f, f, thr_lit);
+                    "if ((!(row[%d] == row[%d]) || (row[%d] >= -%s && row[%d] <= %s)) ? 0 : (row[%d] <= %s)) {\n",
+                    f, f, f, z_lit, f, z_lit, f, thr_lit);
     }
   } else {
     // MissingType::None maps NaN -> 0.0, equivalent to NaN-default-left = (0.0 <= thr_f64).
@@ -181,8 +186,9 @@ void EmitLlvmTreeNode(const Tree& tree, int node, int* reg_counter, std::string*
 
   char buf[512];
   if (mt == MissingType::Zero) {
-    const std::string z_neg = FormatLlvmFloat(-static_cast<float>(kZeroThreshold));
-    const std::string z_pos = FormatLlvmFloat(static_cast<float>(kZeroThreshold));
+    const float z_lim = static_cast<float>(kZeroThreshold);
+    const std::string z_neg = FormatLlvmFloat(-z_lim);
+    const std::string z_pos = FormatLlvmFloat(z_lim);
     std::snprintf(buf, sizeof(buf),
                   "  %%p%d = getelementptr inbounds float, ptr %%row, i64 %d\n"
                   "  %%v%d = load float, ptr %%p%d, align 4\n"

@@ -358,8 +358,8 @@ inline double EvalBlockScalarF32(const QuickScorerBlock& blk,
         continue;
       }
       if (blk.has_zero_missing && blk.feat_has_zero_missing[static_cast<size_t>(fi)] != 0 &&
-          v >= -static_cast<float>(kZeroThreshold) &&
-          v <= static_cast<float>(kZeroThreshold)) {
+          static_cast<double>(v) >= -kZeroThreshold &&
+          static_cast<double>(v) <= kZeroThreshold) {
         const int32_t zb = blk.feat_zero_begin[static_cast<size_t>(fi)];
         const int32_t ze = blk.feat_zero_end[static_cast<size_t>(fi)];
         for (int32_t u = zb; u < ze; ++u) {
@@ -390,8 +390,8 @@ inline double EvalBlockScalarF32(const QuickScorerBlock& blk,
         continue;
       }
       if (blk.has_zero_missing && blk.feat_has_zero_missing[static_cast<size_t>(fi)] != 0 &&
-          v >= -static_cast<float>(kZeroThreshold) &&
-          v <= static_cast<float>(kZeroThreshold)) {
+          static_cast<double>(v) >= -kZeroThreshold &&
+          static_cast<double>(v) <= kZeroThreshold) {
         const int32_t zb = blk.feat_zero_begin[static_cast<size_t>(fi)];
         const int32_t ze = blk.feat_zero_end[static_cast<size_t>(fi)];
         for (int32_t u = zb; u < ze; ++u) {
@@ -624,8 +624,12 @@ void EvalBlockAvx2Batch8F32(const QuickScorerBlock& blk,
         }
       }
       if (blk.has_zero_missing && blk.feat_has_zero_missing[static_cast<size_t>(fi)] != 0) {
-        const __m256 zt_pos = _mm256_set1_ps(static_cast<float>(kZeroThreshold));
-        const __m256 zt_neg = _mm256_set1_ps(-static_cast<float>(kZeroThreshold));
+        // meta.h defines kZeroThreshold = 1e-35f, which is exact in float32.
+        static_assert(static_cast<double>(static_cast<float>(kZeroThreshold)) == kZeroThreshold,
+                      "kZeroThreshold must be exactly representable in float32");
+        const float z_lim = static_cast<float>(kZeroThreshold);
+        const __m256 zt_pos = _mm256_set1_ps(z_lim);
+        const __m256 zt_neg = _mm256_set1_ps(-z_lim);
         const __m256 is_zero = _mm256_and_ps(
             _mm256_cmp_ps(xv, zt_neg, _CMP_GE_OQ),
             _mm256_cmp_ps(xv, zt_pos, _CMP_LE_OQ));
@@ -714,8 +718,12 @@ void EvalBlockAvx2Batch8F32(const QuickScorerBlock& blk,
         }
       }
       if (blk.has_zero_missing && blk.feat_has_zero_missing[static_cast<size_t>(fi)] != 0) {
-        const __m256 zt_pos = _mm256_set1_ps(static_cast<float>(kZeroThreshold));
-        const __m256 zt_neg = _mm256_set1_ps(-static_cast<float>(kZeroThreshold));
+        // meta.h defines kZeroThreshold = 1e-35f, which is exact in float32.
+        static_assert(static_cast<double>(static_cast<float>(kZeroThreshold)) == kZeroThreshold,
+                      "kZeroThreshold must be exactly representable in float32");
+        const float z_lim = static_cast<float>(kZeroThreshold);
+        const __m256 zt_pos = _mm256_set1_ps(z_lim);
+        const __m256 zt_neg = _mm256_set1_ps(-z_lim);
         const __m256 is_zero = _mm256_and_ps(
             _mm256_cmp_ps(xv, zt_neg, _CMP_GE_OQ),
             _mm256_cmp_ps(xv, zt_pos, _CMP_LE_OQ));
