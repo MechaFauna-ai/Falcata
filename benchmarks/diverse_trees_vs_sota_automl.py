@@ -494,6 +494,7 @@ def run_falcata_dataset(
     cache_compatible = (
         isinstance(existing, dict)
         and existing.get("seed", 42) == seed
+        and existing.get("cpu_threads", 24) == cpu_threads
         and existing.get("split") == split_tag
         and existing.get("n_train") == int(len(X_tr))
         and existing.get("n_test") == int(len(X_te))
@@ -505,6 +506,7 @@ def run_falcata_dataset(
         "task": task,
         "split": split_tag,
         "seed": int(seed),
+        "cpu_threads": int(cpu_threads),
         "n_train": int(len(X_tr)),
         "n_test": int(len(X_te)),
         "n_cols": int(X_tr.shape[1]),
@@ -704,6 +706,8 @@ def run_autogluon_dataset(
     cache_compatible = (
         isinstance(existing, dict)
         and existing.get("seed", 42) == seed
+        and existing.get("cpu_threads", 24) == cpu_threads
+        and existing.get("ag_num_gpus", 0) == ag_num_gpus
         and existing.get("split") == split_tag
         and existing.get("n_train") == int(len(X_tr))
         and existing.get("n_test") == int(n_te)
@@ -715,6 +719,8 @@ def run_autogluon_dataset(
         "task": task,
         "split": split_tag,
         "seed": int(seed),
+        "cpu_threads": int(cpu_threads),
+        "ag_num_gpus": int(ag_num_gpus),
         "n_train": int(len(X_tr)),
         "n_test": int(n_te),
         "baselines": dict(existing["baselines"]) if (cache_compatible and "baselines" in existing) else {},
@@ -846,6 +852,7 @@ def run_flaml_dataset(
     cache_compatible = (
         isinstance(existing, dict)
         and existing.get("seed", 42) == seed
+        and existing.get("cpu_threads", 24) == cpu_threads
         and existing.get("split") == split_tag
         and existing.get("n_train") == int(len(X_tr))
         and existing.get("n_test") == int(n_te)
@@ -857,6 +864,7 @@ def run_flaml_dataset(
         "task": task,
         "split": split_tag,
         "seed": int(seed),
+        "cpu_threads": int(cpu_threads),
         "n_train": int(len(X_tr)),
         "n_test": int(n_te),
         "baselines": dict(existing["baselines"]) if (cache_compatible and "baselines" in existing) else {},
