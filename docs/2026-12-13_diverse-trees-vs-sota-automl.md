@@ -3,8 +3,8 @@
 > **Evaluation Report — 13 December 2026**
 > **Evaluated Commit:** `master` @ `789e721ff` (includes unified C++ lossless compression & CPU/CUDA auto-routing from PR #884, embedded C++ `ObliquePool` from PR #880, and diverse-tree GPU ensembling from PRs #869–#873)
 > **Hardware:** 1× NVIDIA GeForce RTX 5090 (32 GB VRAM, SM 120, CUDA 13.5) + Intel Core Ultra 9 285K (24 cores, AVX2)
-> **Reproducible Benchmark CLI:** [`benchmarks/diverse_trees_vs_sota_automl.py`](../benchmarks/diverse_trees_vs_sota_automl.py)
-> **Verbatim Raw Results JSON:** [`docs/2026-12-13_diverse-trees-vs-sota-automl-results.json`](2026-12-13_diverse-trees-vs-sota-automl-results.json)
+> **Reproducible Benchmark CLI:** [`benchmarks/diverse_trees_vs_sota_automl.py`](https://github.com/MechaFauna-ai/Falcata/blob/master/benchmarks/diverse_trees_vs_sota_automl.py)
+> **Verbatim Raw Results JSON:** [`docs/2026-12-13_diverse-trees-vs-sota-automl-results.json`](https://github.com/MechaFauna-ai/Falcata/blob/master/docs/2026-12-13_diverse-trees-vs-sota-automl-results.json)
 
 ---
 
@@ -14,19 +14,21 @@ Falcata introduces **pure-tree, single-GPU diverse ensembling (`DiverseEnsemble`
 
 We benchmarked **Falcata Diverse Trees Only** (zero neural networks, zero PyTorch) against **live same-hardware SOTA AutoML** (**AutoGluon 1.6.3** `medium_quality` & `best_quality` with Ray parallel bagging across 24 cores, and **FLAML 2.8.0** across 24 cores) plus the **official AMLB 2023Q2 1-hour and 4-hour leaderboards** on **10 real OpenML tabular datasets** (6 binary classification + 4 regression, `20.6K` to `539K` rows, `0` to `9` categorical features) using **identical 90:10 splits** (exact row-for-row official OpenML AMLB Fold-0 indices on all 6 AMLB tasks).
 
-### Headline Comparison (Geometric Mean Across All 10 Datasets, Exact 90:10 Splits)
+### Headline Comparison Across All 10 Datasets (Exact 90:10 Splits; Speedups & Disk Ratios Are Geometric Means)
 
-| Falcata Pure-Tree Tier vs. Baseline | Primary Loss Wins | Median Loss Gap *(neg = Falcata better)* | Training Speedup | `N=1` Online Latency Speedup | `N=64` Batch Speedup | Full 10% Test Speedup (`auto`/CUDA) | Full 10% Test Speedup (CPU 24T Only) | Disk Footprint Reduction |
+| Falcata Pure-Tree Tier vs. Baseline | Primary Loss Wins | Median Loss Gap *(neg = Falcata better)* | Training Speedup *(GPU vs 24c CPU)* | `N=1` Online Latency Speedup | `N=64` Batch Speedup | Full 10% Test Speedup (`auto`/CUDA) | Full 10% Test Speedup (CPU 24T Only) | Disk Footprint Ratio |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
 | **`Diverse-Trees Full`** *(84–255s)* vs. **Single Tuned GBDT** | **10 / 10** | **-1.46%** | — | — | — | — | — | — |
-| **`Diverse-Trees Full`** vs. **FLAML 2.8.0** *(120s, 24c)* | **8 / 10** | **-1.64%** | `0.91×` | **18.2×** | **44.2×** | **2.5×** | `0.07×` | `0.1×` *(single tree)* |
-| **`Diverse-Trees Full`** vs. **AutoGluon 1.6.3 `medium`** *(120s, 24c)* | **3 / 10** | `+1.13%` | `0.77×` | **261×** | **623×** | **34.6×** | `0.95×` | **39.0×** |
-| **`Diverse-Trees Full`** vs. **AutoGluon 1.6.3 `best`** *(240s, 24c+Ray)* | **1 / 10** | `+2.09%` | **1.66×** | **6,705×** | **14,338×** | **779×** | **21.5×** | **52.6×** |
+| **`Diverse-Trees Full`** vs. **FLAML 2.8.0** *(120s, 24c)* | **8 / 10** | **-1.64%** | `0.91×` | **18.2×** | **44.2×** | **2.5×** | `0.07×` | `0.1×` *(best pickled model)* |
+| **`Diverse-Trees Full`** vs. **AutoGluon 1.6.3 `medium`** *(120s, 24c)* | **3 / 10** | `+1.13%` | `0.77×` | **261×** | **623×** | **34.6×** | `0.95×` | **39.0×** *(full AG dir)* |
+| **`Diverse-Trees Full`** vs. **AutoGluon 1.6.3 `best`** *(240s, 24c+Ray)* | **1 / 10** | `+2.09%` | **1.66×** | **6,705×** | **14,338×** | **779×** | **21.5×** | **52.6×** *(full AG dir)* |
 | **`Diverse-Trees Fast`** *(17–45s)* vs. **FLAML 2.8.0** *(120s, 24c)* | **6 / 10** | **-1.02%** | **5.03×** | **16.2×** | **66.8×** | **7.4×** | `0.21×` | `0.2×` |
 | **`Diverse-Trees Fast`** vs. **AutoGluon 1.6.3 `medium`** *(120s, 24c)* | **2 / 10** | `+1.63%` | **4.25×** | **232×** | **941×** | **103×** | **2.98×** | **128×** |
 | **`Diverse-Trees Fast`** vs. **AutoGluon 1.6.3 `best`** *(240s, 24c+Ray)* | **1 / 10** | `+3.24%` | **9.20×** | **5,965×** | **21,669×** | **2,318×** | **67.2×** | **172×** |
-| **`Diverse-Trees Full`** vs. **AMLB 1h AutoGluon `best`** *(6 tasks)* | **1 / 6** | `+1.74%` | **25.2×** | **3,129×** | — | **4,847×** | — | — |
-| **`Diverse-Trees Full`** vs. **AMLB 1h LightAutoML / FLAML / H2O** *(6 tasks)* | **3 / 6** each | **-0.1% to -2.1%** | **24.7×–28.5×** | **37×–779×** | — | **147×–1,055×** | — | — |
+| **`Diverse-Trees Full`** vs. **AMLB 1h AutoGluon `best`** *(6 tasks, ref.)* | **1 / 6** | `+4.06%` | `25.2×` *(vs 1h cap)* | `3,129×` *(cross-hw)* | — | `4,847×` *(cross-hw)* | — | — |
+| **`Diverse-Trees Full`** vs. **AMLB 1h LightAutoML / FLAML / H2O** *(6 tasks, ref.)* | **3 / 6** each | `-0.02%` to `+0.10%` | `24.7×–28.5×` *(vs 1h cap)* | `37×–779×` *(LAML/FLAML; H2O N/A)* | — | `147×–1,055×` *(cross-hw)* | — | — |
+
+*(Methodology note: Live training compares Falcata on 1× RTX 5090 GPU against AutoGluon/FLAML on 24-core CPU; headline Falcata latencies use contiguous `float32` arrays while AutoGluon/FLAML include DataFrame preprocessing; AutoGluon disk sizes reflect full training directories rather than `clone_for_deployment`/`save_space`; AMLB rows are cross-hardware 8-vCPU `m5.2xlarge` 1h-budget references. See Section 2 for full protocol details.)*
 
 ### Key Takeaways
 
@@ -37,10 +39,10 @@ We benchmarked **Falcata Diverse Trees Only** (zero neural networks, zero PyTorc
 2. **Three to Four Orders of Magnitude Faster Inference & 40×–170× Smaller Artifacts:**
    - Multi-layer AutoML stacks pay an enormous production tax: on our 24-core Intel Core Ultra 9 285K, AutoGluon 1.6.3 `best_quality` requires **`147 ms` to `4,879 ms` per single-row (`N=1`) prediction**, **`437 ms` to `7,614 ms`** for the 10% test batch, and **`188 MB` to `5,020 MB` (`5.0 GB`!)** on disk.
    - Falcata compiles every surviving diverse tree family into **one native C++ `Booster`** (`9–88 MB` `.flca`, **52.6× smaller** than `best_quality`), delivering **`0.039–0.815 ms` single-row (`N=1`) latency (`6,705×` faster)**, **`0.071–0.162 ms` `N=64` latency (`14,338×` faster)**, and **`1.18–45.4 ms` full test-set inference (`779×` faster on `auto`/CUDA and `21.5×` faster even on pure 24-thread CPU)**.
-3. **Sub-Second Optimization & Compilation with Exact `0.00e+00` Parity:**
-   - Native C++ sparse selection (`nn_logistic` / `nn_ridge`) takes **`0.07–3.47 s`** (< 1.4% of wall time) and prunes **52.1%–80.9%** of trained trees (mean **67.3% pruned**).
-   - Single-`Booster` compilation takes **`0.03–0.58 s`** (< 0.2% of wall time).
-   - PR #884's unified C++ compressor (`optimal` / `dynamic`) verifies **`0.00e+00` max abs diff** on every dataset and variant, accelerating pure-CPU inference by up to **`2.36×`** via AVX2 `v-QuickScorer` (shallow GBDTs) and **`1.26×`** via per-tree **`Hybrid` CPU partitioning** (mixed shallow GBDT + deep RF/ERT ensembles), while shrinking `.txt → .flca` by **`8.9×–13.6×`** via Painsky & Rosset lossless entropy coding.
+3. **Sub-Second Optimization & Compilation with Lossless Runtime Parity:**
+   - Native C++ sparse selection (`nn_logistic` / `nn_ridge`) takes **`0.085–3.47 s`** on `Full` (`0.07–0.49 s` on `Fast`, `< 1.4%` of wall time) and prunes **52.1%–80.9%** of trained trees (mean **68.3% pruned**).
+   - Single-`Booster` compilation takes **`0.049–0.58 s`** on `Full` (`< 0.25%` of wall time; `airlines` `0.23%`).
+   - PR #884's empirical C++ micro-tuner (`compression="dynamic"`) verified **`< 5e-7` max abs diff** (rounded to `0.000000` in the JSON) on every dataset and variant, accelerating pure-CPU inference by up to **`2.36×`** via AVX2 `v-QuickScorer` (shallow GBDTs) and **`1.26×`** via per-tree **`Hybrid` CPU partitioning** (on `california` and `house_16H` axis-aligned ensembles), while shrinking `.txt → .flca` by **`8.5×–13.6×`** (mostly text-to-binary; Painsky & Rosset entropy coding adds a further **1.09×–1.26×** over `.falb` on axis-aligned models, whereas oblique/categorical models fall back to `.falb` inside `.flca`). *(Caveat: static `compression="optimal"` can underperform native CUDA/CPU on some regimes — e.g., when selecting `compiler-fil` on small-batch GPU or `rapidscorer` — so `compression="dynamic"` is recommended whenever a calibration sample is available.)*
 
 ---
 
@@ -55,8 +57,8 @@ flowchart LR
     A["Raw Tabular Data (X, y)"] --> B["1 Shared GPU Dataset + Multi-Scale ObliquePool (128 proj, density 2/3/5)"]
     B --> C["CUDAEnsembleTrainer: 24-26 Diverse Tree Families x 5 Folds (GBDT, ET-GBDT, DART, Breiman RF/ERT, CatRandomSearch, PathSmooth+Prune, Oblique)"]
     C --> D["Native 2-D In-Pass OOF Matrix (N x M) Zero Separate OOF Predict Pass"]
-    D --> E["Native C++ Sparse Selector: Projected-Newton nn_logistic / nn_ridge / Caruana (0.07-3.5s, Prunes 52%-81% Trees)"]
-    E --> F["Single-Booster Compilation: Leaf Weight & Intercept Folding + Embedded C++ ObliquePool (0.03-0.58s)"]
+    D --> E["Native C++ Sparse Selector: Projected-Newton nn_logistic / nn_ridge / Caruana (0.085-3.47s Full, Prunes 52%-81% Trees)"]
+    E --> F["Single-Booster Compilation: Leaf Weight & Intercept Folding + Embedded C++ ObliquePool (0.049-0.58s Full)"]
     F --> G["PR #884 Unified C++ AutoCompressor: v-QuickScorer / RapidScorer / Hybrid CPU / Native CUDA + 5ns Device Router + .flca Entropy Coding"]
 ```
 
@@ -82,7 +84,7 @@ flowchart LR
    - Inspects tree structure (`FLC_BoosterInspectStructure`) in `< 1 ms`.
    - Selects **AVX2 `v-QuickScorer` / `RapidScorer`** for shallow/medium forests (`L <= 64`), **per-tree `Hybrid` CPU partitioning** (AVX2 QuickScorer on shallow trees + branchless `FlatForestF32` on deep RF/ERT trees) for heterogeneous axis-aligned ensembles, and fused **`FlatForestF32` / `CUDAPackedForest`** for oblique/categorical ensembles.
    - Calibrates a ~5 ns per-call `DeviceCostModel` to route small batches to CPU and large batches (or very large ensembles where even `N=1` beats 1-thread CPU) to CUDA automatically.
-   - Persists via **Painsky & Rosset Lossless Entropy Encoding** (`.flca`), shrinking disk footprints **8.9×–13.6×** vs `.txt` with exact lossless round-trip parity.
+   - Persists in `.flca` format using **Painsky & Rosset Lossless Entropy Encoding** on axis-aligned models (**1.09×–1.26×** smaller than `.falb`, **8.5×–13.6×** smaller than `.txt`) with automatic `.falb` fallback for oblique/categorical models. *(Prefer `compression="dynamic"` over static `"optimal"` in production so the C++ micro-tuner empirically verifies both CPU and GPU backends on your hardware.)*
 
 ### Minimal API Usage
 
@@ -116,13 +118,16 @@ ens.compressed_model_.save("model.flca")
   - `diverse_trees_fast`: `DiverseEnsemble(preset="fast", 8 families × 5 folds, 1000r, ES=50, include_oblique=True)`.
   - `diverse_trees_full_2500r`: `DiverseEnsemble(preset="automl", 24–26 families × 5 folds, 2500r, ES=75, include_oblique=True)`.
   - `diverse_trees_axis_2500r` (all 5 pure-numeric datasets): `DiverseEnsemble(preset="automl", 2500r, ES=75, include_oblique=False)` — isolates the accuracy vs. AVX2 QuickScorer/`Hybrid` CPU speed trade-off.
-- **Live Same-Hardware SOTA AutoML Baselines (Exact Same Machine & 90:10 Splits):**
+- **Live SOTA AutoML Baselines (Same Host Machine & Identical 90:10 Splits; GPU vs. 24-Core CPU):**
   - **AutoGluon 1.6.3 `medium_quality`** (`time_limit=120s`, `num_cpus=24, num_gpus=0`, optimizing `log_loss` / `root_mean_squared_error`). Trains 6–11 models (`LightGBM`, `LightGBMXT`, `LightGBMLarge`, `CatBoost`, `XGBoost`, `RF`, `XT`, `NeuralNetTorch`, `WeightedEnsemble_L2`).
-  - **AutoGluon 1.6.3 `best_quality`** (`time_limit=240s`, `num_cpus=24, num_gpus=0`, **`ray 2.58.2` parallel fold bagging**). Trains 9–27 bagged & stacked L2/L3 models (`WeightedEnsemble_L2/L3`).
+  - **AutoGluon 1.6.3 `best_quality`** (`time_limit=240s`, `num_cpus=24, num_gpus=0`, **`ray 2.58.2` parallel fold bagging**). Trains 9–27 bagged & stacked L2/L3 models (`WeightedEnsemble_L2/L3`). *(Note: on 485K-row `airlines`, the 240s CPU cap allowed only 9 bagged models to finish, so live `best` scored below live `medium` and below the 1h AMLB `best` reference.)*
   - **FLAML 2.8.0** (`time_budget=120s`, `n_jobs=24`, estimators: `lgbm`, `xgboost`, `catboost`, `rf`, `extra_tree`).
-  - *Important methodology note:* During pre-flight verification we detected two pitfalls that would have unfairly crippled AutoGluon: (1) passing `num_gpus=1` caused experimental CatBoost/LightGBM GPU paths to stall on Blackwell `sm_120`, and (2) importing `flaml` in the same Python process as AutoGluon triggered an OpenMP thread-pool contention slowing `LightGBMXT` >10×. We fixed both by running **AutoGluon and FLAML in completely separate isolated processes**, installing **`ray 2.58.2`**, and running AutoGluon on its fast default 24-core CPU path (`num_gpus=0`), where `medium_quality` and `best_quality` trained full 8–27 model ensembles. (`NeuralNetFastAI` was skipped because optional `fastai` was not installed; `NeuralNetTorch` ran in all presets.)
+  - *Important methodology & fairness notes:*
+    1. **Hardware asymmetry:** Falcata trains on 1× RTX 5090 GPU (`device_type="cuda"`), whereas AutoGluon and FLAML ran on 24-core CPU (`num_gpus=0`) because passing `num_gpus=1` caused experimental CatBoost/LightGBM GPU paths in AutoGluon to stall on Blackwell `sm_120`. Importing `flaml` in the same Python process as AutoGluon also caused OpenMP thread-pool contention slowing `LightGBMXT` >10×, so **AutoGluon and FLAML were executed in isolated subprocesses** with **`ray 2.58.2`** installed (`NeuralNetFastAI` was skipped because optional `fastai` was not installed; `NeuralNetTorch` ran in all presets).
+    2. **Input format & artifact scope:** Headline Falcata latencies measure pre-encoded contiguous `float32` arrays (end-to-end native `pandas.DataFrame` timings are also recorded in the JSON under `native_ms.df_*`, adding ~0.1–0.6 ms of pandas marshaling overhead), whereas AutoGluon/FLAML timings include DataFrame preprocessing. Falcata `Fit Time` excludes the optional `compress("dynamic")` step (`0.55–3.31 s`, reported separately in Section 4.2). AutoGluon `Disk Size` measures the full predictor working directory (`dir_size_bytes`, not `clone_for_deployment`/`save_space`), while FLAML measures the pickled best estimator (`pickle.dumps(automl.model)`).
+    3. **Single-split precision:** Each dataset is evaluated on one 90:10 split (official AMLB Fold-0 where available), so sub-0.0005 differences (e.g., `0.73303` vs. 4h H2O `0.73295` on `airlines`, or `0.27153` vs. `0.27159` on `adult`) are within single-split variance.
 - **Official AMLB 2023Q2 Fold-0 Reference:** Verbatim fold-0 records from `PGijsbers/amlb-results/data/amlb_2023Q2.csv` (1h and 4h budgets on 8-vCPU AWS `m5.2xlarge`) on the exact same 6 Fold-0 90:10 splits.
-- **Latency Measurement:** All inference timings report the warmed 25th-percentile wall latency across repeated calls (`N=1`, `N=16`, `N=64`, and full 10% test set). Falcata inference is measured on contiguous `float32` (and also verified end-to-end on raw `pandas.DataFrame`, with `0.00e+00` max diff).
+- **Latency Measurement:** All inference timings report the warmed 25th-percentile wall latency across repeated calls (`N=1`, `N=16`, `N=64`, and full 10% test set). Falcata `float32` vs. `pandas.DataFrame` prediction parity was verified at `< 5e-7` max abs diff (`0.000000` rounded to 6 decimals in the JSON).
 
 ---
 
@@ -139,18 +144,18 @@ ens.compressed_model_.save("model.flca")
 | **`electricity`** *(40.8K / 4.5K)* | AUC / LL / Acc | 0.98356 / 0.16431 / 93.60% | 0.97955 / 0.18086 / 93.05% | 0.98432 / 0.15795 / 93.76% | 0.98840 / 0.13451 / 94.90% | **0.98937 / 0.13025 / 95.04%** | 0.98487 / 0.15507 / 94.09% |
 | **`bank-marketing`** *(40.7K / 4.5K)* | AUC / LL / Acc | 0.93300 / 0.19783 / 91.02% | 0.93503 / 0.19532 / 91.00% | 0.93570 / 0.19449 / 91.11% | 0.94012 / 0.18938 / 91.09% | **0.94224 / 0.18555 / 91.31%** | 0.93676 / 0.19354 / 91.00% |
 
-*(Note: With the `caruana` selector on the exact same OOF matrix, Falcata Full improves further to `0.73312 / 0.59760` on `airlines` with 29.0K trees, `0.81271 / 0.52408` on `higgs`, and `0.93175 / 0.27152` on `adult` with 13.2K trees.)*
+*(Note: Switching the selector to `caruana` on the exact same OOF matrix improves `airlines` (`0.73312 / 0.59760`, 29.0K trees), `higgs` (`0.81271 / 0.52408`), and `adult` (`0.93175 / 0.27152`, 13.2K trees), but is slightly worse than `nn_logistic` on `bank-marketing` and `electricity`.)*
 
 ### 3.2 Regression (4 Datasets — RMSE ↓ / MAE ↓ / R² ↑)
 
 | Dataset *(train / test)* | Metric | Falcata Single GBDT | **Falcata Fast** *(8 fam)* | **Falcata Full** *(24–26 fam)* | AutoGluon 1.6 `medium` *(120s)* | AutoGluon 1.6 `best` *(240s)* | FLAML 2.8 *(120s)* |
 |---|---|---:|---:|---:|---:|---:|---:|
 | **`diamonds`** *(48.5K / 5.4K)* | RMSE / MAE / R² | 496.53 / 253.07 / 0.98408 | 491.22 / 250.60 / 0.98442 | 490.48 / 249.81 / 0.98447 | 476.46 / 242.52 / 0.98534 | **467.22 / 238.31 / 0.98591** | 496.06 / 256.23 / 0.98411 |
-| **`house_16H`** *(20.5K / 2.3K)* | RMSE / MAE / R² | 29,438 / 14,724 / 0.66524 | 28,866 / 14,358 / 0.67812 | 28,657 / 14,173 / 0.68276 | 28,938 / 14,193 / 0.67651 | **27,377 / 13,074 / 0.71047** | 29,176 / 14,602 / 0.67118 |
+| **`house_16H`** *(20.5K / 2.3K)* | RMSE / MAE / R² | 29,438 / 14,741 / 0.66524 | 28,866 / 14,366 / 0.67812 | 28,657 / 14,124 / 0.68276 | 28,938 / 13,946 / 0.67651 | **27,377 / 13,074 / 0.71047** | 29,176 / 14,602 / 0.67118 |
 | **`superconduct`** *(19.1K / 2.1K)* | RMSE / MAE / R² | 8.708 / 5.168 / 0.93388 | 8.696 / 5.188 / 0.93407 | 8.467 / 4.923 / 0.93748 | 8.535 / 4.993 / 0.93648 | **8.452 / 4.750 / 0.93771** | 8.659 / 5.325 / 0.93463 |
 | **`california`** *(18.6K / 2.1K)* | RMSE / MAE / R² | 0.1273 / 0.0863 / 0.87329 | 0.1268 / 0.0860 / 0.87434 | 0.1264 / 0.0855 / 0.87507 | 0.1252 / 0.0852 / 0.87747 | **0.1224 / 0.0813 / 0.88292** | 0.1321 / 0.0910 / 0.86370 |
 
-*(Note: With `caruana` on the same OOF matrix, Falcata Full improves `diamonds` to `RMSE=489.00 / R²=0.98456` with 25.0K trees and `superconduct` to `RMSE=8.4669 / R²=0.93749`.)*
+*(Note: Switching to `caruana` on the same OOF matrix improves `diamonds` (`RMSE=489.00 / R²=0.98456`, 25.0K trees) and `superconduct` (`RMSE=8.4669 / R²=0.93749`), but is slightly worse than `nn_ridge` on `california` and `house_16H`.)*
 
 ### 3.3 Exact Matched 90:10 Official AMLB 2023Q2 Fold-0 Comparison (1h & 4h Budgets)
 
@@ -208,8 +213,8 @@ All 6 datasets below use the **exact row-for-row OpenML AMLB `repeat=0, fold=0` 
 | | AutoGluon `medium` | 120.4 s | 1,249 MB | 704.6 ms | 1,105.3 ms | 1,198.5 ms | 4.5K /s |
 | | AutoGluon `best` | 240.7 s | 1,497 MB | 1,755.1 ms | 1,767.0 ms | 2,481.3 ms | 2.2K /s |
 | | FLAML 2.8 | 121.4 s | 3.9 MB | 3.49 ms | 4.50 ms | 10.8 ms | 499K /s |
-| **`house_16H`** *(2,279)* | **Falcata Fast** | **21.4 s** | 12.1 MB | **0.175 ms** | **0.052 ms** | **0.44 ms** *(CUDA)* | **5.18M /s** |
-| | **Falcata Full** | 104.2 s | 22.0 MB | 0.498 ms | 0.088 ms | 1.29 ms *(CUDA)* | 1.77M /s |
+| **`house_16H`** *(2,279)* | **Falcata Fast** | **21.4 s** | 6.2 MB | **0.175 ms** | **0.076 ms** | **0.44 ms** *(CUDA)* | **5.18M /s** |
+| | **Falcata Full** | 104.2 s | 25.5 MB | 0.498 ms | 0.076 ms | 1.29 ms *(CUDA)* | 1.77M /s |
 | | AutoGluon `medium` | 120.3 s | 885.3 MB | 15.37 ms | 17.30 ms | 31.5 ms | 72.3K /s |
 | | AutoGluon `best` | 240.1 s | 2,204 MB | 1,892.0 ms | 2,052.9 ms | 3,408.3 ms | 0.7K /s |
 | | FLAML 2.8 | 129.9 s | 24.1 MB | 2.48 ms | 7.74 ms | 18.6 ms | 123K /s |
@@ -245,7 +250,7 @@ Over **98%** of Falcata's wall time goes straight into GPU tree learning — dat
 
 ### 4.3 Impact of PR #884 Lossless Compression & Auto-Routing
 
-Every compressed model verified **`0.00e+00` max abs diff** against the uncompressed native C++ `Booster` across CPU and CUDA:
+Every compressed model verified **`< 5e-7` max abs diff** (`0.000000` rounded to 6 decimals in the JSON) against the uncompressed native C++ `Booster` across CPU and CUDA (table below reports `compression="dynamic"` speedups; static `"optimal"` can occasionally regress on small-batch GPU when choosing `compiler-fil`, so `"dynamic"` is recommended when calibration data is available):
 
 | Model Regime | Dataset | Trees (`L≤64` / `L>64`) | `optimal` / `dynamic` CPU Backend | CPU 1T Speedup | CPU 24T Speedup | `N=1` Latency *(auto)* | Full Test *(auto)* | `.txt → .flca` Ratio |
 |---|---|---:|---|---:|---:|---:|---:|---:|
@@ -261,8 +266,8 @@ Every compressed model verified **`0.00e+00` max abs diff** against the uncompre
 | **Mixed Diverse Zoo** *(+ ObliquePool)* | `airlines` | 9,906 / 27,088 | `native-cpu` / `native-cpu` | `1.00×` | `1.01×` | **`0.041 ms`** | `45.44 ms` *(CUDA)* | **10.6×** |
 
 **Two insightful empirical findings from PR #884's empirical micro-tuner:**
-1. **Self-Calibrated `N=1` GPU Routing on Massive Ensembles:** When an ensemble exceeds ~30K–50K trees (`airlines` 37K, `higgs` 39K, `electricity` 49K, `superconduct` 56K, `california` axis-aligned 40K), single-thread CPU evaluation takes `0.8–5.2 ms` per row, whereas RTX 5090 CUDA kernel launch + execution takes only **`37–52 µs`**. PR #884's C++ `DeviceCostModel` discovered this crossover empirically and routed even `N=1` requests to CUDA — cutting online single-row latency by **15×–100×** automatically!
-2. **Axis-Aligned vs. Embedded `ObliquePool` Trade-Off:** On the 5 numeric datasets, disabling `ObliquePool` (`diverse_trees_axis_2500r`) trains **1.5×–1.6× faster** (`64–145 s` vs `104–210 s`), unlocks **`Hybrid` AVX2 QuickScorer CPU acceleration** (`1.09×–1.26×`) and **10.4×–12.6×** Painsky & Rosset entropy compression, and cuts GPU full-test latency up to **2.0×** (`higgs`: `8.55 ms → 4.27 ms`, `MiniBooNE`: `8.10 ms → 4.55 ms`) at a tiny quality cost (`MiniBooNE`: `-0.00003` AUC, `higgs`: `-0.00019` AUC, `superconduct`: `+0.0029` RMSE, `california`: `+0.0006` RMSE; larger on `house_16H`: `+342` RMSE where oblique splits carry major signal).
+1. **Self-Calibrated `N=1` GPU Routing on Massive Ensembles:** When an ensemble exceeds ~30K–50K trees (`airlines` 37K, `higgs` 39K, `electricity` 49K, `superconduct` 56K, `california` axis-aligned 40K), single-thread CPU evaluation takes **`0.84–2.62 ms`** per row, whereas RTX 5090 CUDA kernel launch + execution takes only **`37–52 µs`**. PR #884's C++ `DeviceCostModel` discovered this crossover empirically and routed even `N=1` requests to CUDA — cutting online single-row latency by **`23×–50×`** automatically!
+2. **Axis-Aligned vs. Embedded `ObliquePool` Trade-Off:** On the 5 numeric datasets, disabling `ObliquePool` (`diverse_trees_axis_2500r`) trains **1.5×–1.6× faster** (`64–145 s` vs `104–210 s`), unlocks **`Hybrid` AVX2 QuickScorer CPU acceleration** on `california` (`1.26×` 1T / `1.20×` 24T) and `house_16H` (`1.23×` 1T / `1.09×` 24T; while `dynamic` safely kept `native-cpu` on `MiniBooNE`, `higgs`, and `superconduct`), enables **10.5×–12.6×** `.txt → .flca` (**1.09×–1.26×** vs. `.falb`) Painsky & Rosset entropy compression, and cuts GPU full-test latency up to **2.0×** (`higgs`: `8.55 ms → 4.27 ms`, `MiniBooNE`: `8.10 ms → 4.55 ms`) at a small quality cost (`MiniBooNE`: `-0.00003` AUC, `higgs`: `-0.00019` AUC, `superconduct`: `+0.0029` RMSE, `california`: `+0.0006` RMSE; larger on `house_16H`: `+342` RMSE where oblique splits carry major signal).
 
 ---
 
@@ -281,7 +286,7 @@ Across all 10 datasets, **no single tree family dominated**, validating why trai
   - `diamonds`: **`gbdt_deep`**
   - `adult`: **`gbdt_balanced`**
 
-On **6 of 10 datasets**, the single highest-weighted family in the winning ensemble was one of Falcata's newly ported TFDF/Oblique tree variants (`oblique_et_gbdt`, `oblique_gbdt`, `et_gbdt_deep`, `gbdt_cat_rand`) rather than vanilla GBDT — and `ObliquePool` families survived selection on **9 of 10 datasets** (`airlines`, `MiniBooNE`, `higgs`, `electricity`, `bank-marketing`, `diamonds`, `house_16H`, `superconduct`, `california`).
+On **6 of 10 datasets**, the single highest-weighted family in the winning ensemble was one of Falcata's newly ported TFDF/Oblique tree variants (`oblique_et_gbdt`, `oblique_gbdt`, `et_gbdt_deep`, `gbdt_cat_rand`) rather than vanilla GBDT — and `ObliquePool` families survived selection on **all 10 of 10 datasets** (including `adult`, which retained `oblique_dart`).
 
 ---
 
@@ -289,14 +294,14 @@ On **6 of 10 datasets**, the single highest-weighted family in the winning ensem
 
 ### Where Falcata Diverse-Trees Only Shines
 - **Production Serving SLA & Deployment Simplicity:** Single compiled native C++ `Booster` (`9–88 MB` `.flca`, zero PyTorch/Python runtime, `0.04–0.82 ms` `N=1`, `0.5–45 ms` full test batch, up to **7.1M rows/sec**). Compared to AutoGluon `best_quality`'s `0.2–5.0 GB` multi-framework directories and `147–4,879 ms` single-row latency, Falcata is **three to four orders of magnitude faster to serve** while landing within `~1–2%` median loss.
-- **Large Tabular Datasets (`>100K` rows):** On 539K-row `airlines`, Falcata's pure-tree ensemble beats live AutoGluon `medium`/`best`, live FLAML, and 1h AMLB AutoGluon `best` while serving **800×–3,900× faster**.
+- **Large Tabular Datasets (`>100K` rows):** On 539K-row `airlines`, Falcata's pure-tree ensemble (`255 s` GPU) beats live AutoGluon `medium` (`120 s` CPU), live AutoGluon `best` (`240 s` CPU, 9 models), live FLAML (`120 s` CPU), and 1h AMLB AutoGluon `best`, while serving **`3,912×` faster at `N=1` and `65×` faster on the full test set** vs. live AutoGluon `best` (`15,800×` at `N=1` and `21×` full test vs. live `medium`).
 - **Rapid Iteration (`preset="fast"`):** 16.7–45.3 seconds end-to-end training across all 10 datasets — beating 120s FLAML on 6/10 datasets in **5× less time**.
 
 ### Where Multi-Layer AutoML (`AutoGluon best_quality`) Still Leads
-- On `electricity` (`AUC 0.9894` vs `0.9843`), `house_16H` (`RMSE 27,377` vs `28,657`), `diamonds` (`RMSE 467.2` vs `490.5`), and `bank-marketing` (`AUC 0.9422` vs `0.9357`), AutoGluon `best_quality` gains an extra **1–4%** from:
-  1. **Multi-layer stacking (L2/L3)** over OOF predictions (trading a `2,600×–6,700×` inference slowdown and `50×` larger disk footprint for that final accuracy edge).
-  2. **CatBoost ordered target encoding** on high-cardinality categoricals (`diamonds`, `bank-marketing`) and **PyTorch MLP (`NeuralNetTorch`)** smooth decision boundaries (`house_16H`, `electricity`).
+- On `electricity` (`LogLoss 0.13025` vs `0.15795`, `-17.5%`), `diamonds` (`RMSE 467.2` vs `490.5`, `-4.7%`), `house_16H` (`RMSE 27,377` vs `28,657`, `-4.5%`), and `bank-marketing` (`LogLoss 0.18555` vs `0.19449`, `-4.6%`), AutoGluon `best_quality` gains an extra **4.5%–17.5%** on primary loss from:
+  1. **Multi-layer stacking (L2/L3)** over out-of-fold predictions (`WeightedEnsemble_L2/L3`), trading a multi-order-of-magnitude inference slowdown and much larger training directories for that final accuracy edge.
+  2. **Cross-framework model diversity** (blending LightGBM, CatBoost, XGBoost, RF/XT, and neural models under fold bagging).
 
 ### High-Value Next Engineering Steps
-1. **Fused `ObliquePool` + QuickScorer / `Hybrid` CPU Execution:** Right now `auto_compressor` falls back to `native-cpu` (`FlatForestF32`) whenever an embedded `ObliquePool` is present (9/10 datasets). Projecting the batch through the embedded `ObliquePool` once into a contiguous buffer and then dispatching AVX2 `v-QuickScorer` / `Hybrid` on the projected features will unlock the full `1.3×–2.3×` CPU speedup on oblique diverse ensembles too.
+1. **Fused `ObliquePool` + QuickScorer / `Hybrid` CPU Execution:** Right now `auto_compressor` falls back to `native-cpu` (`FlatForestF32`) whenever an embedded `ObliquePool` is present (all 10/10 Full ensembles). Projecting the batch through the embedded `ObliquePool` once into a contiguous buffer and then dispatching AVX2 `v-QuickScorer` / `Hybrid` on the projected features will unlock the full `1.3×–2.3×` CPU speedup on oblique diverse ensembles too.
 2. **Native C++ Target/Ordered Categorical Encoding + Optional Pure-Tree L2 Stacker:** Adding native out-of-fold target encoding and an optional lightweight native C++ L2 tree stacker would close much of the remaining gap on `diamonds`, `bank-marketing`, and `house_16H` while keeping everything 100% pure C++/CUDA with zero PyTorch dependency.

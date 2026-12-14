@@ -80,7 +80,10 @@ def load_openml_dataset(name: str, data_id: int, task: str, cache_dir: Path) -> 
 
     df = pd.read_parquet(pq_path)
     if target_col not in df.columns:
-        target_col = df.columns[-1]
+        raise ValueError(
+            f"Expected target column {target_col!r} for OpenML dataset {name} (id={data_id}), "
+            f"but columns are {list(df.columns)}"
+        )
 
     y_series = df[target_col]
     X = df.drop(columns=[target_col]).copy()
@@ -244,13 +247,25 @@ def dir_size_bytes(path: Path) -> int:
     return total
 
 
-def _round_json(obj: Any) -> Any:
+_PRESERVE_EXACT_FLOAT_KEYS = frozenset(
+    {
+        "df_vs_f32_max_diff",
+        "parity_cpu_max_diff",
+        "parity_auto_max_diff",
+        "flca_reload_max_diff",
+    }
+)
+
+
+def _round_json(obj: Any, *, key: Optional[str] = None) -> Any:
     if isinstance(obj, (np.floating, float)):
+        if key in _PRESERVE_EXACT_FLOAT_KEYS:
+            return float(obj)
         return round(float(obj), 6)
     if isinstance(obj, (np.integer,)):
         return int(obj)
     if isinstance(obj, dict):
-        return {k: _round_json(v) for k, v in obj.items()}
+        return {k: _round_json(v, key=str(k)) for k, v in obj.items()}
     if isinstance(obj, list):
         return [_round_json(v) for v in obj]
     return obj
@@ -264,11 +279,10 @@ def _benchmark_falcata_booster_inference(
     y_te: np.ndarray,
     task: str,
     *,
-    has_cats: bool,
     cpu_threads: int = 24,
 ) -> Dict[str, Any]:
     """Benchmark native + PR #884 optimal/dynamic compression, disk size, and multi-batch latency."""
-    from falcata.compressor import inspect_booster_structure  # noqa: PLC0415
+    from falcata.compressor import AutoCompressedModel, inspect_booster_structure  # noqa: PLC0415
 
     n_te = len(X_te_f32)
     X_te_1 = np.ascontiguousarray(X_te_f32[:1], dtype=np.float32)
@@ -358,6 +372,11 @@ def _benchmark_falcata_booster_inference(
         t_save = time.perf_counter()
         dyn_model.save(str(flca_p))
         flca_save_ms = (time.perf_counter() - t_save) * 1000.0
+        t_load = time.perf_counter()
+        reloaded = AutoCompressedModel.load(str(flca_p))
+        flca_load_ms = (time.perf_counter() - t_load) * 1000.0
+        reload_pred = reloaded.predict(X_te_f32[: min(256, n_te)], device="cpu", num_threads=cpu_threads)
+        flca_reload_max_diff = float(np.max(np.abs(np.asarray(reload_pred) - ref_f32[: min(256, n_te)])))
         txt_kb = txt_p.stat().st_size / 1024.0
         falb_kb = falb_p.stat().st_size / 1024.0
         flca_kb = flca_p.stat().st_size / 1024.0
@@ -393,6 +412,8 @@ def _benchmark_falcata_booster_inference(
             "falb_kb": falb_kb,
             "flca_kb": flca_kb,
             "flca_save_ms": flca_save_ms,
+            "flca_load_ms": flca_load_ms,
+            "flca_reload_max_diff": flca_reload_max_diff,
         },
         "native_ms": {
             "n1_cpu1": nat_n1_cpu1_ms,
@@ -411,7 +432,7 @@ def _benchmark_falcata_booster_inference(
             "compress_s": opt_compress_s,
             "cpu_method": opt_model.cpu_method,
             "gpu_method": opt_model.gpu_method,
-            "crossover_rows": opt_model.plan.get("cost_model", {}).get("crossover_rows"),
+            "crossover_rows": opt_model.crossover_rows,
             "n1_auto_ms": opt_n1_ms,
             "n1_device": opt_n1_dev,
             "n16_auto_ms": opt_n16_ms,
@@ -428,7 +449,7 @@ def _benchmark_falcata_booster_inference(
             "compress_s": dyn_compress_s,
             "cpu_method": dyn_model.cpu_method,
             "gpu_method": dyn_model.gpu_method,
-            "crossover_rows": dyn_model.plan.get("cost_model", {}).get("crossover_rows"),
+            "crossover_rows": dyn_model.crossover_rows,
             "n1_auto_ms": dyn_n1_ms,
             "n1_device": dyn_n1_dev,
             "n16_auto_ms": dyn_n16_ms,
@@ -470,17 +491,25 @@ def run_falcata_dataset(
         flush=True,
     )
 
+    cache_compatible = (
+        isinstance(existing, dict)
+        and existing.get("seed", 42) == seed
+        and existing.get("split") == split_tag
+        and existing.get("n_train") == int(len(X_tr))
+        and existing.get("n_test") == int(len(X_te))
+    )
     out: Dict[str, Any] = {
         "dataset": name,
         "openml_id": data_id,
         "amlb_task_id": amlb_task_id,
         "task": task,
         "split": split_tag,
+        "seed": int(seed),
         "n_train": int(len(X_tr)),
         "n_test": int(len(X_te)),
         "n_cols": int(X_tr.shape[1]),
         "n_cats": int(n_cats),
-        "variants": dict(existing["variants"]) if existing and "variants" in existing else {},
+        "variants": dict(existing["variants"]) if (cache_compatible and "variants" in existing) else {},
     }
 
     # 1. Single 5-fold CV GPU GBDT baseline
@@ -563,6 +592,10 @@ def run_falcata_dataset(
         fit_wall_s = time.perf_counter() - t0
 
         bst = ens.to_booster()
+        primary_timings = dict(ens.timings_)
+        primary_selected_trees = int(ens.selected_trees_)
+        primary_n_selected = int(ens.selection_.n_selected) if ens.selection_ is not None else 0
+        primary_summary_rows = list(ens.selected_summary())
         inf = _benchmark_falcata_booster_inference(
             bst,
             X_tr_f32,
@@ -570,7 +603,6 @@ def run_falcata_dataset(
             X_te,
             y_te,
             task,
-            has_cats=(n_cats > 0),
             cpu_threads=cpu_threads,
         )
 
@@ -591,10 +623,9 @@ def run_falcata_dataset(
             ens.select(default_sel)
 
         tot_trees = int(ens.total_trees_trained_)
-        sel_trees = int(ens.selected_trees_)
+        sel_trees = primary_selected_trees
         pruned_pct = 100.0 * (1.0 - (sel_trees / max(1, tot_trees)))
-        train_s = float(ens.timings_.get("train_total_s", fit_wall_s))
-        summary_rows = ens.selected_summary()
+        train_s = float(primary_timings.get("train_total_s", fit_wall_s))
         selected_families = [
             {
                 "name": r["name"],
@@ -602,20 +633,24 @@ def run_falcata_dataset(
                 "oof_metric": float(r.get("oof_metric", 0.0)),
                 "effective_trees": int(r.get("effective_trees", 0)),
             }
-            for r in summary_rows
+            for r in primary_summary_rows
             if float(r["weight"]) > 0.0
         ]
+        fam_vram = [
+            float(st.get("peak_vram_mb", 0.0)) for st in getattr(ens, "family_stats_", []) if isinstance(st, dict)
+        ]
+        peak_vram_mb = max(fam_vram) if fam_vram else float(getattr(ens, "peak_vram_mb_", 0.0))
 
         out["variants"][vname] = {
             "fit_wall_s": fit_wall_s,
-            "timings": dict(ens.timings_),
+            "timings": primary_timings,
             "num_families": len(ens.specs_),
-            "n_selected_families": int(ens.selection_.n_selected) if ens.selection_ is not None else 0,
+            "n_selected_families": primary_n_selected,
             "total_trees_trained": tot_trees,
             "selected_trees": sel_trees,
             "pruned_pct": pruned_pct,
             "trees_per_sec": (tot_trees / train_s) if train_s > 0 else 0.0,
-            "peak_vram_mb": float(getattr(ens, "peak_vram_mb_", 0.0)),
+            "peak_vram_mb": peak_vram_mb,
             "selected_families": selected_families,
             "alt_caruana": alt_caruana,
             "inference": inf,
@@ -653,8 +688,9 @@ def run_autogluon_dataset(
     existing: Optional[Dict[str, Any]] = None,
     seed: int = 42,
     cpu_threads: int = 24,
+    work_parent: Optional[Path] = None,
 ) -> Dict[str, Any]:
-    """Run live same-hardware AutoGluon 1.6.3 (medium & best) in isolation (no flaml OpenMP conflict)."""
+    """Run live AutoGluon 1.6.3 (medium & best) in isolation (no flaml OpenMP conflict)."""
     from autogluon.tabular import TabularPredictor  # noqa: PLC0415
 
     X_tr, X_te, y_tr, y_te, split_tag = get_split_90_10(name, data_id, task, amlb_task_id, cache_dir, seed=seed)
@@ -665,15 +701,23 @@ def run_autogluon_dataset(
         flush=True,
     )
 
+    cache_compatible = (
+        isinstance(existing, dict)
+        and existing.get("seed", 42) == seed
+        and existing.get("split") == split_tag
+        and existing.get("n_train") == int(len(X_tr))
+        and existing.get("n_test") == int(n_te)
+    )
     out: Dict[str, Any] = {
         "dataset": name,
         "openml_id": data_id,
         "amlb_task_id": amlb_task_id,
         "task": task,
         "split": split_tag,
+        "seed": int(seed),
         "n_train": int(len(X_tr)),
         "n_test": int(n_te),
-        "baselines": dict(existing["baselines"]) if existing and "baselines" in existing else {},
+        "baselines": dict(existing["baselines"]) if (cache_compatible and "baselines" in existing) else {},
     }
 
     target_col = "__target__"
@@ -687,11 +731,22 @@ def run_autogluon_dataset(
     ag_metric = "log_loss" if task == "binary" else "root_mean_squared_error"
     ag_problem = "binary" if task == "binary" else "regression"
 
+    if work_parent is not None:
+        work_parent.mkdir(parents=True, exist_ok=True)
     for preset_key, preset_name, time_limit in [
         ("autogluon_medium", "medium_quality", ag_med_limit),
         ("autogluon_best", "best_quality", ag_best_limit),
     ]:
-        work_dir = Path(tempfile.mkdtemp(prefix=f"ag_{name}_{preset_key}_", dir="/mnt/drive2/falcata-automl-eval"))
+        cached_entry = out["baselines"].get(preset_key)
+        if isinstance(cached_entry, dict) and cached_entry.get("time_limit_s") == time_limit:
+            print(f"  [{preset_key:18s}] (cached, skipping)", flush=True)
+            continue
+        work_dir = Path(
+            tempfile.mkdtemp(
+                prefix=f"ag_{name}_{preset_key}_",
+                dir=str(work_parent) if work_parent is not None else None,
+            )
+        )
         try:
             t0 = time.perf_counter()
             predictor = TabularPredictor(
@@ -788,16 +843,28 @@ def run_flaml_dataset(
         flush=True,
     )
 
+    cache_compatible = (
+        isinstance(existing, dict)
+        and existing.get("seed", 42) == seed
+        and existing.get("split") == split_tag
+        and existing.get("n_train") == int(len(X_tr))
+        and existing.get("n_test") == int(n_te)
+    )
     out: Dict[str, Any] = {
         "dataset": name,
         "openml_id": data_id,
         "amlb_task_id": amlb_task_id,
         "task": task,
         "split": split_tag,
+        "seed": int(seed),
         "n_train": int(len(X_tr)),
         "n_test": int(n_te),
-        "baselines": dict(existing["baselines"]) if existing and "baselines" in existing else {},
+        "baselines": dict(existing["baselines"]) if (cache_compatible and "baselines" in existing) else {},
     }
+    cached_flaml = out["baselines"].get("flaml")
+    if isinstance(cached_flaml, dict) and cached_flaml.get("time_limit_s") == flaml_limit:
+        print("  [flaml             ] (cached, skipping)", flush=True)
+        return out
 
     X_te_1 = X_te.iloc[:1].copy()
     X_te_16 = X_te.iloc[: min(16, n_te)].copy()
@@ -917,11 +984,11 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Falcata Diverse-Trees Only vs SOTA AutoML (90:10 splits)")
     parser.add_argument("--phase", choices=["falcata", "autogluon", "flaml", "merge"], required=True)
     parser.add_argument("--cache-dir", type=Path, default=Path("/tmp/falcata-automl-datasets"))
-    parser.add_argument("--out-dir", type=Path, default=Path("/mnt/drive2/falcata-automl-eval/results"))
+    parser.add_argument("--out-dir", type=Path, default=Path("./results/diverse_trees_vs_sota_automl"))
     parser.add_argument("--datasets", nargs="*", default=None, help="Optional subset of dataset names")
-    parser.add_argument("--ag-med-limit", type=int, default=180)
-    parser.add_argument("--ag-best-limit", type=int, default=300)
-    parser.add_argument("--flaml-limit", type=int, default=180)
+    parser.add_argument("--ag-med-limit", type=int, default=120)
+    parser.add_argument("--ag-best-limit", type=int, default=240)
+    parser.add_argument("--flaml-limit", type=int, default=120)
     parser.add_argument("--ag-num-gpus", type=int, default=0)
     parser.add_argument("--skip-flaml", action="store_true")
     parser.add_argument("--cpu-threads", type=int, default=24)
@@ -967,6 +1034,7 @@ def main() -> None:
                 existing=data["datasets"].get(name),
                 seed=args.seed,
                 cpu_threads=args.cpu_threads,
+                work_parent=args.out_dir / "_ag_tmp",
             )
             data["datasets"][name] = res
             out_path.write_text(json.dumps(_round_json(data), indent=2))
@@ -994,6 +1062,21 @@ def main() -> None:
     elif args.phase == "merge":
         flc_data = json.loads((args.out_dir / "falcata_results.json").read_text())
         aml_data = json.loads((args.out_dir / "automl_results.json").read_text())
+        for ds_name, flc_rec in flc_data["datasets"].items():
+            aml_rec = aml_data["datasets"].get(ds_name)
+            if aml_rec is None:
+                continue
+            for field in ("split", "n_train", "n_test"):
+                if flc_rec.get(field) != aml_rec.get(field):
+                    raise ValueError(
+                        f"Merge mismatch for {ds_name!r} on {field}: "
+                        f"falcata={flc_rec.get(field)!r} vs automl={aml_rec.get(field)!r}"
+                    )
+            if flc_rec.get("seed", 42) != aml_rec.get("seed", 42):
+                raise ValueError(
+                    f"Merge seed mismatch for {ds_name!r}: "
+                    f"falcata={flc_rec.get('seed', 42)!r} vs automl={aml_rec.get('seed', 42)!r}"
+                )
         amlb_csv = args.cache_dir / "amlb_ref" / "amlb_2023Q2.csv"
         amlb_ref = extract_amlb_reference(amlb_csv) if amlb_csv.exists() else {}
         merged = {
