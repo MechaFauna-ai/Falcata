@@ -493,8 +493,8 @@ def run_falcata_dataset(
 
     cache_compatible = (
         isinstance(existing, dict)
-        and existing.get("seed", 42) == seed
-        and existing.get("cpu_threads", 24) == cpu_threads
+        and existing.get("seed") == seed
+        and existing.get("cpu_threads") == cpu_threads
         and existing.get("split") == split_tag
         and existing.get("n_train") == int(len(X_tr))
         and existing.get("n_test") == int(len(X_te))
@@ -705,7 +705,7 @@ def run_autogluon_dataset(
 
     cache_compatible = (
         isinstance(existing, dict)
-        and existing.get("seed", 42) == seed
+        and existing.get("seed") == seed
         and existing.get("split") == split_tag
         and existing.get("n_train") == int(len(X_tr))
         and existing.get("n_test") == int(n_te)
@@ -743,8 +743,8 @@ def run_autogluon_dataset(
         if (
             isinstance(cached_entry, dict)
             and cached_entry.get("time_limit_s") == time_limit
-            and cached_entry.get("cpu_threads", 24) == cpu_threads
-            and cached_entry.get("ag_num_gpus", 0) == ag_num_gpus
+            and cached_entry.get("cpu_threads") == cpu_threads
+            and cached_entry.get("ag_num_gpus") == ag_num_gpus
         ):
             print(f"  [{preset_key:18s}] (cached, skipping)", flush=True)
             continue
@@ -854,7 +854,7 @@ def run_flaml_dataset(
 
     cache_compatible = (
         isinstance(existing, dict)
-        and existing.get("seed", 42) == seed
+        and existing.get("seed") == seed
         and existing.get("split") == split_tag
         and existing.get("n_train") == int(len(X_tr))
         and existing.get("n_test") == int(n_te)
@@ -874,7 +874,7 @@ def run_flaml_dataset(
     if (
         isinstance(cached_flaml, dict)
         and cached_flaml.get("time_limit_s") == flaml_limit
-        and cached_flaml.get("cpu_threads", 24) == cpu_threads
+        and cached_flaml.get("cpu_threads") == cpu_threads
     ):
         print("  [flaml             ] (cached, skipping)", flush=True)
         return out
