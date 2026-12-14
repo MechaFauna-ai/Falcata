@@ -1,6 +1,8 @@
 # coding: utf-8
 """Base classes and registry for lossless Falcata forest compressors."""
 
+import json
+import struct
 from copy import deepcopy
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -8,7 +10,7 @@ from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple, Union
 
 import numpy as np
 
-from ..basic import Booster, FalcataError, _data_from_pandas
+from ..basic import Booster, FalcataError, _data_from_pandas, _json_default_with_numpy
 from ..compat import PANDAS_INSTALLED, pd_DataFrame
 
 __all__ = [
@@ -18,6 +20,34 @@ __all__ = [
     "compress",
     "register_compressor",
 ]
+
+_PANDAS_CAT_FOOTER_MAGIC = b"FLCPDCAT"
+
+
+def _pack_pandas_categorical_footer(
+    payload: bytes,
+    pandas_categorical: Optional[List[List[Any]]],
+) -> bytes:
+    """Append a length-prefixed JSON footer storing ``pandas_categorical`` when non-empty."""
+    if not pandas_categorical:
+        return payload
+    meta = json.dumps(pandas_categorical, default=_json_default_with_numpy).encode("utf-8")
+    return payload + meta + struct.pack("<I8s", len(meta), _PANDAS_CAT_FOOTER_MAGIC)
+
+
+def _unpack_pandas_categorical_footer(raw: bytes) -> Tuple[bytes, Optional[List[List[Any]]]]:
+    """Strip and decode the optional ``pandas_categorical`` footer if present."""
+    if len(raw) >= 12 and raw.endswith(_PANDAS_CAT_FOOTER_MAGIC):
+        meta_len = struct.unpack_from("<I", raw, len(raw) - 12)[0]
+        if meta_len <= len(raw) - 12:
+            meta_start = len(raw) - 12 - meta_len
+            try:
+                parsed = json.loads(raw[meta_start : len(raw) - 12].decode("utf-8"))
+                if isinstance(parsed, list):
+                    return raw[:meta_start], parsed
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                pass
+    return raw, None
 
 
 def _to_dense_host_matrix(

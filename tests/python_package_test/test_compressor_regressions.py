@@ -3,6 +3,7 @@
 
 import pickle
 import shutil
+import struct
 from pathlib import Path
 
 import numpy as np
@@ -11,8 +12,9 @@ import pytest
 import falcata as flc
 from falcata.basic import FalcataError
 from falcata.compressor import compress
-from falcata.compressor.add import AddModel
-from falcata.compressor.lossless_encoding import LosslessEncodedModel
+from falcata.compressor.add import AddModel, compress_add
+from falcata.compressor.auto import AutoCompressedModel, compress_optimal
+from falcata.compressor.lossless_encoding import LosslessEncodedModel, compress_lossless_encoding
 
 try:
     import pandas as pd
@@ -421,3 +423,149 @@ def test_corrupt_serialized_payloads_raise_cleanly() -> None:
         AddModel.from_bytes(b"FADD\x02\x00\x00\x00" + b"\xff" * 24)
     with pytest.raises(FalcataError, match="LosslessEncoding|truncated|corrupt|zlib|invalid"):
         LosslessEncodedModel.from_bytes(b"FENC\x01\x00\x00\x00" + b"\x00" * 16).to_booster()
+
+
+def test_optimal_falls_back_cleanly_from_born_again_on_zero_as_missing() -> None:
+    """Static optimal planner must fall back cleanly when Born-Again rejects zero_as_missing splits."""
+    X, y_bin, _ = _make_neg_threshold_data(n=180, d=4, seed=41)
+    X_z = _inject_nans_and_zeros(X, seed=42)
+    ds = flc.Dataset(X_z, label=y_bin, params={"zero_as_missing": True})
+    bst = flc.train(
+        {
+            "objective": "binary",
+            "zero_as_missing": True,
+            "num_leaves": 7,
+            "max_depth": 3,
+            "learning_rate": 0.15,
+            "min_data_in_leaf": 5,
+            "verbose": -1,
+            "num_threads": 2,
+        },
+        ds,
+        num_boost_round=5,
+    )
+    X_te = _inject_nans_and_zeros(X[:40], seed=43)
+    ref = bst.predict(X_te)
+
+    cm_interp = compress(bst, "optimal", goal="interpretability", device="cpu")
+    np.testing.assert_allclose(cm_interp.predict(X_te), ref, atol=1e-6, rtol=1e-6)
+
+    cm_sign = compress(bst, "optimal", goal="speed", sign_only=True, device="cpu")
+    assert np.array_equal(cm_sign.predict(X_te) > 0.5, ref > 0.5)
+
+
+def test_add_v1_backward_compatible_deserialization() -> None:
+    """AddModel.from_bytes must remain backward-compatible with legacy v1 ADD payloads."""
+    rng = np.random.default_rng(88)
+    X = rng.normal(size=(150, 4)).astype(np.float32)
+    X[::5, 0] = np.nan
+    y = (X[:, 1] > 0.0).astype(np.float32)
+    bst = flc.train(
+        {"objective": "binary", "num_leaves": 8, "max_depth": 3, "learning_rate": 0.1, "verbose": -1},
+        flc.Dataset(X, label=y),
+        num_boost_round=4,
+    )
+    add_v2 = compress_add(bst)
+    raw = bytearray(add_v2.to_bytes())
+
+    # Rewrite header version from 2 -> 1 and re-pack internal nodes from v2 (feat<<3|mt<<1|dl) to v1 (feat<<1|dl).
+    magic, version, nf, avg_div, obj_len = struct.unpack_from("<IIidI", raw, 0)
+    assert magic == 0x44444146
+    assert version == 2
+    struct.pack_into("<I", raw, 4, 1)
+    pos = struct.calcsize("<IIidI") + obj_len
+    n_dags, n_nodes, _n_leaves = struct.unpack_from("<QQQ", raw, pos)
+    pos += struct.calcsize("<QQQ") + n_dags * 4
+    # EvalAddNodeF64 layout: double threshold (8B), uint32 feat_and_dl (4B), int32 child[2] (8B), 4B tail pad = 24B.
+    node_sz = 24
+    for i in range(n_nodes):
+        off = pos + i * node_sz
+        fdl = struct.unpack_from("<I", raw, off + 8)[0]
+        if fdl != 0xFFFFFFFF:
+            feat = fdl >> 3
+            dl = fdl & 1
+            struct.pack_into("<I", raw, off + 8, (feat << 1) | dl)
+
+    add_v1 = AddModel.from_bytes(bytes(raw))
+    np.testing.assert_allclose(add_v1.predict(X[:30]), bst.predict(X[:30]), atol=1e-5, rtol=1e-5)
+
+
+@pytest.mark.skipif(not PANDAS_AVAILABLE, reason="pandas required")
+def test_direct_compress_and_serialization_preserve_reordered_pandas_categoricals(tmp_path: Path) -> None:
+    """Direct compress_*() calls and save/load roundtrips must preserve pandas category ordering."""
+    rng = np.random.default_rng(13)
+    n = 160
+    x0 = rng.normal(size=n).astype(np.float32)
+    cat_vals = np.where(x0 > 0.0, "high", "low")
+    df_tr = pd.DataFrame(
+        {
+            "x0": x0,
+            "cat": pd.Categorical(cat_vals, categories=["low", "high"]),
+        }
+    )
+    y = (x0 + np.where(cat_vals == "high", 1.5, -1.5) > 0.0).astype(np.float32)
+    # Train numerical-split model (cat column encoded as codes 0/1 via pandas_categorical).
+    ds = flc.Dataset(df_tr, label=y, categorical_feature=[])
+    bst = flc.train(
+        {"objective": "binary", "num_leaves": 7, "max_depth": 3, "learning_rate": 0.15, "verbose": -1},
+        ds,
+        num_boost_round=6,
+    )
+
+    # Reverse the category order at inference time.
+    df_te = pd.DataFrame(
+        {
+            "x0": np.array([0.0, 0.0], dtype=np.float32),
+            "cat": pd.Categorical(["high", "low"], categories=["high", "low"]),
+        }
+    )
+    ref = bst.predict(df_te)
+
+    # Direct compress_optimal + save/load
+    cm_opt = compress_optimal(bst, device="cpu")
+    np.testing.assert_allclose(cm_opt.predict(df_te), ref, atol=1e-6)
+    opt_path = tmp_path / "cat.flca"
+    cm_opt.save(opt_path)
+    cm_opt_reloaded = AutoCompressedModel.load(opt_path)
+    np.testing.assert_allclose(cm_opt_reloaded.predict(df_te), ref, atol=1e-6)
+
+    # Direct compress_add + to_bytes/from_bytes
+    cm_add = compress_add(bst)
+    np.testing.assert_allclose(cm_add.predict(df_te), ref, atol=1e-6)
+    cm_add_reloaded = AddModel.from_bytes(cm_add.to_bytes())
+    np.testing.assert_allclose(cm_add_reloaded.predict(df_te), ref, atol=1e-6)
+
+    # Direct compress_lossless_encoding + to_bytes/from_bytes
+    cm_le = compress_lossless_encoding(bst)
+    np.testing.assert_allclose(cm_le.predict(df_te), ref, atol=1e-6)
+    cm_le_reloaded = LosslessEncodedModel.from_bytes(cm_le.to_bytes())
+    np.testing.assert_allclose(cm_le_reloaded.predict(df_te), ref, atol=1e-6)
+
+
+@pytest.mark.skipif(not SCIPY_AVAILABLE, reason="scipy required")
+def test_sklearn_dynamic_coo_sparse_and_manual_compress_pickle() -> None:
+    """FalcataClassifier(compression='dynamic') must accept COO sparse matrices, and pickle preserves manual .compress()."""
+    rng = np.random.default_rng(71)
+    X = rng.normal(size=(160, 5)).astype(np.float32)
+    y = (X[:, 0] - 0.5 * X[:, 1] > 0.0).astype(np.int32)
+
+    X_coo = sp.coo_matrix(X)
+    clf_dyn = flc.FalcataClassifier(
+        n_estimators=10,
+        num_leaves=8,
+        learning_rate=0.1,
+        verbose=-1,
+        n_jobs=2,
+        compression="dynamic",
+    )
+    clf_dyn.fit(X_coo, y)
+    np.testing.assert_allclose(clf_dyn.predict_proba(X[:20])[:, 1], clf_dyn.booster_.predict(X[:20]), atol=1e-5)
+
+    # Manual .compress("add", mode="sign") must survive pickle round-trip with identical predictions.
+    clf_manual = flc.FalcataClassifier(n_estimators=6, num_leaves=4, max_depth=2, learning_rate=0.2, verbose=-1)
+    clf_manual.fit(X, y)
+    clf_manual.compress("algebraic-decision-diagram", mode="sign")
+    pred_before = clf_manual.predict_proba(X[:20])
+    clf_restored = pickle.loads(pickle.dumps(clf_manual))
+    pred_after = clf_restored.predict_proba(X[:20])
+    np.testing.assert_allclose(pred_after, pred_before, atol=1e-12, rtol=1e-12)

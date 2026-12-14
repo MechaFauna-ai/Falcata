@@ -62,8 +62,14 @@ class CompiledCModel(CompressedModel):
         *,
         num_features: int = 0,
         pre_transform: Optional[Callable[[Any], Any]] = None,
+        pandas_categorical: Optional[List[List[Any]]] = None,
     ) -> None:
-        super().__init__(method="compiler-c", stats=stats, pre_transform=pre_transform)
+        super().__init__(
+            method="compiler-c",
+            stats=stats,
+            pre_transform=pre_transform,
+            pandas_categorical=pandas_categorical,
+        )
         self._tmpdir = tmpdir
         self._so_path = so_path
         self._num_features = int(num_features)
@@ -122,8 +128,14 @@ class CompiledLlvmModel(CompressedModel):
         *,
         num_features: int = 0,
         pre_transform: Optional[Callable[[Any], Any]] = None,
+        pandas_categorical: Optional[List[List[Any]]] = None,
     ) -> None:
-        super().__init__(method="compiler-llvm", stats=stats, pre_transform=pre_transform)
+        super().__init__(
+            method="compiler-llvm",
+            stats=stats,
+            pre_transform=pre_transform,
+            pandas_categorical=pandas_categorical,
+        )
         self._tmpdir = tmpdir
         self._so_path = so_path
         self._num_features = int(num_features)
@@ -180,8 +192,14 @@ class CompiledTensorModel(CompressedModel):
         batch_size: int,
         stats: CompressorStats,
         pre_transform: Optional[Callable[[Any], Any]] = None,
+        pandas_categorical: Optional[List[List[Any]]] = None,
     ) -> None:
-        super().__init__(method="compiler-tensor", stats=stats, pre_transform=pre_transform)
+        super().__init__(
+            method="compiler-tensor",
+            stats=stats,
+            pre_transform=pre_transform,
+            pandas_categorical=pandas_categorical,
+        )
         self._blocks = blocks
         self._num_features = int(num_features)
         self._average_divisor = average_divisor
@@ -245,8 +263,14 @@ class CompiledFilGpuModel(CompressedModel):
         stats: CompressorStats,
         *,
         pre_transform: Optional[Callable[[Any], Any]] = None,
+        pandas_categorical: Optional[List[List[Any]]] = None,
     ) -> None:
-        super().__init__(method="compiler-fil", stats=stats, pre_transform=pre_transform)
+        super().__init__(
+            method="compiler-fil",
+            stats=stats,
+            pre_transform=pre_transform,
+            pandas_categorical=pandas_categorical,
+        )
         self._handle: Optional[ctypes.c_void_p] = handle
 
     def __del__(self) -> None:
@@ -396,7 +420,13 @@ def compile_c(
             "so_bytes": so_size,
         },
     )
-    return CompiledCModel(so_path=so_path, tmpdir=tmpdir, stats=stats, num_features=int(stats_buf[4]))
+    return CompiledCModel(
+        so_path=so_path,
+        tmpdir=tmpdir,
+        stats=stats,
+        num_features=int(stats_buf[4]),
+        pandas_categorical=getattr(booster, "pandas_categorical", None),
+    )
 
 
 def compile_llvm(
@@ -476,7 +506,13 @@ def compile_llvm(
             "so_bytes": so_size,
         },
     )
-    return CompiledLlvmModel(so_path=so_path, tmpdir=tmpdir, stats=stats, num_features=int(stats_buf[4]))
+    return CompiledLlvmModel(
+        so_path=so_path,
+        tmpdir=tmpdir,
+        stats=stats,
+        num_features=int(stats_buf[4]),
+        pandas_categorical=getattr(booster, "pandas_categorical", None),
+    )
 
 
 def compile_tensor(
@@ -572,6 +608,7 @@ def compile_tensor(
         output_transform_param=xform_param,
         batch_size=batch_size,
         stats=stats,
+        pandas_categorical=getattr(booster, "pandas_categorical", None),
     )
 
 
@@ -606,7 +643,11 @@ def compile_fil(booster: Booster) -> CompiledFilGpuModel:
             "gpu_bytes": int(stats_buf[5]),
         },
     )
-    return CompiledFilGpuModel(handle=out_handle, stats=stats)
+    return CompiledFilGpuModel(
+        handle=out_handle,
+        stats=stats,
+        pandas_categorical=getattr(booster, "pandas_categorical", None),
+    )
 
 
 def compile_model(booster: Booster, *, backend: str = "c", **kwargs: Any) -> CompressedModel:

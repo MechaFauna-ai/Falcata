@@ -2,7 +2,7 @@
 """QuickScorer, v-QuickScorer (AVX2), and RapidScorer compressors."""
 
 import ctypes
-from typing import Any, Callable, Optional
+from typing import Any, Callable, List, Optional
 
 import numpy as np
 
@@ -34,8 +34,14 @@ class QuickScorerModel(CompressedModel):
         *,
         variant: str,
         pre_transform: Optional[Callable[[Any], Any]] = None,
+        pandas_categorical: Optional[List[List[Any]]] = None,
     ) -> None:
-        super().__init__(method=variant, stats=stats, pre_transform=pre_transform)
+        super().__init__(
+            method=variant,
+            stats=stats,
+            pre_transform=pre_transform,
+            pandas_categorical=pandas_categorical,
+        )
         self._handle: Optional[ctypes.c_void_p] = handle
         self.variant = variant
 
@@ -148,7 +154,12 @@ def _compress_variant(
             "used_avx2": bool(stats_buf[12]),
         },
     )
-    return QuickScorerModel(handle=out_handle, stats=stats, variant=canon)
+    return QuickScorerModel(
+        handle=out_handle,
+        stats=stats,
+        variant=canon,
+        pandas_categorical=getattr(booster, "pandas_categorical", None),
+    )
 
 
 def compress_quickscorer(booster: Booster, *, block_size: int = 64) -> QuickScorerModel:

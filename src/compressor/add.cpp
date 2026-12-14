@@ -1051,7 +1051,7 @@ std::unique_ptr<AddModel> AddModel::Deserialize(const std::string& bytes) {
   if (!ReadPod(p, len, &pos, &magic) || magic != kAddMagic) {
     Log::Fatal("ADD Deserialize: invalid magic header.");
   }
-  if (!ReadPod(p, len, &pos, &version) || version != kAddVersion) {
+  if (!ReadPod(p, len, &pos, &version) || (version != 1u && version != kAddVersion)) {
     Log::Fatal("ADD Deserialize: unsupported version %u.", version);
   }
   if (!ReadPod(p, len, &pos, &num_features) || !ReadPod(p, len, &pos, &avg_div) ||
@@ -1089,8 +1089,15 @@ std::unique_ptr<AddModel> AddModel::Deserialize(const std::string& bytes) {
     std::memcpy(model->nodes_f64_.data(), p + pos, n_nodes * sizeof(EvalAddNodeF64));
     pos += n_nodes * sizeof(EvalAddNodeF64);
     for (size_t i = 0; i < static_cast<size_t>(n_nodes); ++i) {
-      const EvalAddNodeF64& n64 = model->nodes_f64_[i];
-      EvalAddNodeF32 n32;
+      EvalAddNodeF64& n64 = model->nodes_f64_[i];
+      if (version == 1u && n64.feat_and_dl != kAddTerminalMarker) {
+        // Legacy v1 packed (feature << 1) | default_left with MissingType::NaN semantics.
+        const uint32_t feat = n64.feat_and_dl >> 1;
+        const uint32_t dl = n64.feat_and_dl & 1u;
+        n64.feat_and_dl =
+            (feat << 3) | (static_cast<uint32_t>(MissingType::NaN) << 1) | dl;
+      }
+      EvalAddNodeF32 n32{};
       n32.threshold = (n64.feat_and_dl == kAddTerminalMarker)
                           ? static_cast<float>(n64.threshold)
                           : FloatThresholdBelow(n64.threshold);

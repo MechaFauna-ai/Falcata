@@ -762,6 +762,7 @@ class FalcataModel(_FalcataModelBase):
         self.compression_kwargs = compression_kwargs
         self._Booster: Optional[Booster] = None
         self._compressed_model: Optional[Any] = None
+        self._compression_spec: Optional[Tuple[str, Dict[str, Any]]] = None
         self._evals_result: _EvalResultDict = {}
         self._best_score: _FALCATA_BoosterBestScoreType = {}
         self._best_iteration: int = -1
@@ -1224,6 +1225,7 @@ class FalcataModel(_FalcataModelBase):
         self._Booster.free_dataset()
         del train_set, valid_sets
         self._compressed_model = None
+        self._compression_spec = None
         if self.compression is not None:
             from .compressor import compress as _compress  # noqa: PLC0415
 
@@ -1233,7 +1235,8 @@ class FalcataModel(_FalcataModelBase):
                 import scipy.sparse  # noqa: PLC0415
 
                 if scipy.sparse.issparse(X):
-                    x_sparse: Any = X
+                    x_any: Any = X
+                    x_sparse = x_any.tocsr()
                     comp_kw["X_sample"] = x_sparse[: min(x_sparse.shape[0], 4096)].toarray()
                 elif not _is_arrow_dataframe(X):
                     comp_kw["X_sample"] = X
@@ -1242,6 +1245,8 @@ class FalcataModel(_FalcataModelBase):
                 method=self.compression,
                 **comp_kw,
             )
+            saved_kw = {k: v for k, v in comp_kw.items() if k != "X_sample"}
+            self._compression_spec = (self.compression, saved_kw)
         return self
 
     def compress(self, method: str, **kwargs: Any) -> Any:
@@ -1251,6 +1256,8 @@ class FalcataModel(_FalcataModelBase):
         from .compressor import compress as _compress  # noqa: PLC0415
 
         self._compressed_model = _compress(self.booster_, method=method, **kwargs)
+        saved_kw = {k: v for k, v in kwargs.items() if k != "X_sample"}
+        self._compression_spec = (method, saved_kw)
         return self._compressed_model
 
     def __getstate__(self) -> Dict[str, Any]:
@@ -1261,11 +1268,16 @@ class FalcataModel(_FalcataModelBase):
     def __setstate__(self, state: Dict[str, Any]) -> None:
         self.__dict__.update(state)
         self._compressed_model = None
-        if self.compression is not None and self._Booster is not None:
+        if self._Booster is not None:
             from .compressor import compress as _compress  # noqa: PLC0415
 
-            comp_kw = dict(self.compression_kwargs or {})
-            self._compressed_model = _compress(self._Booster, method=self.compression, **comp_kw)
+            spec = getattr(self, "_compression_spec", None)
+            if spec is not None:
+                method, comp_kw = spec
+                self._compressed_model = _compress(self._Booster, method=method, **dict(comp_kw))
+            elif self.compression is not None:
+                comp_kw = {k: v for k, v in (self.compression_kwargs or {}).items() if k != "X_sample"}
+                self._compressed_model = _compress(self._Booster, method=self.compression, **comp_kw)
 
     fit.__doc__ = (
         _lgbmmodel_doc_fit.format(

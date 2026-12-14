@@ -56,6 +56,38 @@ inline void CudaCheck(cudaError_t err, const char* msg) {
   }
 }
 
+struct ScopedCudaDevice {
+  int prev_device = -1;
+  bool switched = false;
+
+  ScopedCudaDevice(int target_device, bool fatal_on_err) {
+    const cudaError_t gerr = cudaGetDevice(&prev_device);
+    if (gerr != cudaSuccess) {
+      prev_device = -1;
+      if (fatal_on_err) {
+        CudaCheck(gerr, "cudaGetDevice");
+      }
+      return;
+    }
+    if (prev_device != target_device) {
+      const cudaError_t serr = cudaSetDevice(target_device);
+      if (serr != cudaSuccess) {
+        if (fatal_on_err) {
+          CudaCheck(serr, "cudaSetDevice");
+        }
+        return;
+      }
+      switched = true;
+    }
+  }
+
+  ~ScopedCudaDevice() {
+    if (switched && prev_device >= 0) {
+      cudaSetDevice(prev_device);
+    }
+  }
+};
+
 __device__ __forceinline__ double TraverseFilTree(const FilNode16* __restrict__ nodes,
                                                   const double* __restrict__ leaves,
                                                   int32_t idx,
@@ -226,13 +258,13 @@ FilGpuModel::FilGpuModel() = default;
 FilGpuModel::~FilGpuModel() {
   if (d_nodes_ != nullptr || d_roots_ != nullptr || d_leaves_ != nullptr ||
       d_in_ != nullptr || d_out_ != nullptr) {
-    cudaSetDevice(device_id_);
+    ScopedCudaDevice dev_guard(device_id_, false);
+    if (d_nodes_ != nullptr) cudaFree(d_nodes_);
+    if (d_roots_ != nullptr) cudaFree(d_roots_);
+    if (d_leaves_ != nullptr) cudaFree(d_leaves_);
+    if (d_in_ != nullptr) cudaFree(d_in_);
+    if (d_out_ != nullptr) cudaFree(d_out_);
   }
-  if (d_nodes_ != nullptr) cudaFree(d_nodes_);
-  if (d_roots_ != nullptr) cudaFree(d_roots_);
-  if (d_leaves_ != nullptr) cudaFree(d_leaves_);
-  if (d_in_ != nullptr) cudaFree(d_in_);
-  if (d_out_ != nullptr) cudaFree(d_out_);
 }
 
 std::unique_ptr<FilGpuModel> CompileFilGpu(const GBDT& gbdt, FilStats* out_stats) {
@@ -367,7 +399,7 @@ void FilGpuModel::PredictFloat32(const float* host_data,
     Log::Fatal("FIL GPU predict: input has %d columns, expected at least %d.", num_cols, num_features_);
   }
   std::lock_guard<std::mutex> lock(predict_mu_);
-  CudaCheck(cudaSetDevice(device_id_), "cudaSetDevice");
+  ScopedCudaDevice dev_guard(device_id_, true);
   const size_t in_elems = static_cast<size_t>(num_rows) * static_cast<size_t>(num_cols);
   if (in_elems > d_in_cap_) {
     if (d_in_ != nullptr) {
@@ -419,7 +451,7 @@ double FilGpuModel::BenchmarkDeviceKernelMs(const float* host_data,
     Log::Fatal("FIL GPU benchmark: input has %d columns, expected at least %d.", num_cols, num_features_);
   }
   std::lock_guard<std::mutex> lock(predict_mu_);
-  CudaCheck(cudaSetDevice(device_id_), "cudaSetDevice");
+  ScopedCudaDevice dev_guard(device_id_, true);
   const size_t in_elems = static_cast<size_t>(num_rows) * static_cast<size_t>(num_cols);
   if (in_elems > d_in_cap_) {
     if (d_in_ != nullptr) {

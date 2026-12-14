@@ -663,12 +663,34 @@ void AutoCompressorModel::BuildCpuBackendLocked() {
     bcfg.objective = (prof.num_trees <= 15 && prof.max_depth <= 4)
                          ? BornAgainObjective::kDepthLeaves
                          : BornAgainObjective::kHeuristic;
-    BornAgainStats bst;
-    auto born_again_gbdt = CompressBornAgain(*gbdt, bcfg, &bst);
-    born_again_booster_.reset(new Booster(std::move(born_again_gbdt)));
-    compressed_size_bytes_ = static_cast<int64_t>(
-        born_again_booster_->SaveModelToBinary(0, -1, 0, false, false, false, 6).size());
-    return;
+    try {
+      BornAgainStats bst;
+      auto born_again_gbdt = CompressBornAgain(*gbdt, bcfg, &bst);
+      born_again_booster_.reset(new Booster(std::move(born_again_gbdt)));
+      compressed_size_bytes_ = static_cast<int64_t>(
+          born_again_booster_->SaveModelToBinary(0, -1, 0, false, false, false, 6).size());
+      return;
+    } catch (...) {
+      // Born-Again rejects models with zero_as_missing or incompatible NaN default_left splits.
+      // Fall back cleanly to sign-mode ADD (when applicable) or native CPU.
+      born_again_booster_.reset();
+      if (sign_only_ && prof.is_binary) {
+        try {
+          AddConfig acfg;
+          acfg.mode = AddMode::kSign;
+          AddStats ast;
+          add_model_ = CompressAdd(*gbdt, acfg, &ast);
+          cpu_kind_ = CpuBackendKind::kAdd;
+          compressed_size_bytes_ = ast.memory_bytes;
+          return;
+        } catch (...) {
+          add_model_.reset();
+        }
+      }
+      cpu_kind_ = CpuBackendKind::kNativeCpu;
+      compressed_size_bytes_ = original_size_bytes_;
+      return;
+    }
   }
   if (cpu_kind_ == CpuBackendKind::kAdd) {
     AddConfig acfg;
@@ -1007,6 +1029,12 @@ std::string AutoCompressorModel::Serialize() const {
     storage_kind = kStorageFalb;
   }
 
+  GpuBackendKind gpu_kind_snap = GpuBackendKind::kNone;
+  {
+    std::lock_guard<std::mutex> lock(gpu_mu_);
+    gpu_kind_snap = gpu_kind_;
+  }
+
   std::string out;
   out.reserve(256 + plan_json_.size() + payload.size());
   out.append(kAutoFileMagic, 8);
@@ -1014,7 +1042,7 @@ std::string AutoCompressorModel::Serialize() const {
   AppendPod(&out, static_cast<int32_t>(goal_));
   AppendPod(&out, static_cast<int32_t>(device_policy_));
   AppendPod(&out, static_cast<int32_t>(cpu_kind_));
-  AppendPod(&out, static_cast<int32_t>(gpu_kind_));
+  AppendPod(&out, static_cast<int32_t>(gpu_kind_snap));
   AppendPod(&out, static_cast<uint8_t>(sign_only_ ? 1 : 0));
   AppendPod(&out, static_cast<int32_t>(hybrid_leaf_cutoff_));
   AppendPod(&out, static_cast<int32_t>(hybrid_shallow_variant_));

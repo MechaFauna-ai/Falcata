@@ -950,6 +950,7 @@ class DiverseEnsemble:
         self.compression = compression
         self.compression_kwargs = dict(compression_kwargs) if compression_kwargs is not None else None
         self.compressed_model_: Optional[Any] = None
+        self._compression_spec: Optional[Tuple[str, Dict[str, Any]]] = None
 
         self.specs_: List[ModelSpec] = []
         self.family_boosters_: List[List[Booster]] = []
@@ -1429,6 +1430,7 @@ class DiverseEnsemble:
 
         t_comp = time.perf_counter()
         self.compressed_model_ = None
+        self._compression_spec = None
         self.unified_booster_ = None
         self.selected_uses_oblique_ = False
         self.raw_booster_ = None
@@ -1556,6 +1558,8 @@ class DiverseEnsemble:
         from .compressor import compress as _compress  # noqa: PLC0415
 
         self.compressed_model_ = _compress(self, method=method, **kwargs)
+        saved_kw = {k: v for k, v in kwargs.items() if k != "X_sample"}
+        self._compression_spec = (method, saved_kw)
         return self.compressed_model_
 
     def __getstate__(self) -> Dict[str, Any]:
@@ -1566,9 +1570,14 @@ class DiverseEnsemble:
     def __setstate__(self, state: Dict[str, Any]) -> None:
         self.__dict__.update(state)
         self.compressed_model_ = None
-        if self.compression is not None and self.selection_ is not None:
-            comp_kw = dict(self.compression_kwargs or {})
-            self.compress(self.compression, **comp_kw)
+        if self.selection_ is not None:
+            spec = getattr(self, "_compression_spec", None)
+            if spec is not None:
+                method, comp_kw = spec
+                self.compress(method, **dict(comp_kw))
+            elif self.compression is not None:
+                comp_kw = {k: v for k, v in (self.compression_kwargs or {}).items() if k != "X_sample"}
+                self.compress(self.compression, **comp_kw)
 
     def _predict_legacy_raw(self, X: Any, *, raw_score: bool, sig_scale: float, **kwargs: Any) -> np.ndarray:
         """Predict for older pickled DiverseEnsemble instances lacking unified_booster_."""
