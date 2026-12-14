@@ -560,6 +560,12 @@ def test_sklearn_dynamic_coo_sparse_and_manual_compress_pickle() -> None:
     )
     clf_dyn.fit(X_coo, y)
     np.testing.assert_allclose(clf_dyn.predict_proba(X[:20])[:, 1], clf_dyn.booster_.predict(X[:20]), atol=1e-5)
+    # Calibrated dynamic plan must survive pickle round-trip without falling back to optimal.
+    clf_dyn_restored = pickle.loads(pickle.dumps(clf_dyn))
+    assert clf_dyn_restored._compressed_model is not None
+    assert clf_dyn_restored._compressed_model.method == "dynamic"
+    assert clf_dyn_restored._compressed_model.cpu_method == clf_dyn._compressed_model.cpu_method
+    np.testing.assert_allclose(clf_dyn_restored.predict_proba(X[:20]), clf_dyn.predict_proba(X[:20]), atol=1e-6)
 
     # Manual .compress("add", mode="sign") must survive pickle round-trip with identical predictions.
     clf_manual = flc.FalcataClassifier(n_estimators=6, num_leaves=4, max_depth=2, learning_rate=0.2, verbose=-1)

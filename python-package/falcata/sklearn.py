@@ -1262,13 +1262,24 @@ class FalcataModel(_FalcataModelBase):
 
     def __getstate__(self) -> Dict[str, Any]:
         state = self.__dict__.copy()
-        state["_compressed_model"] = None
+        cm = state.get("_compressed_model")
+        if cm is not None:
+            from .compressor.add import AddModel  # noqa: PLC0415
+            from .compressor.auto import AutoCompressedModel  # noqa: PLC0415
+            from .compressor.born_again import BornAgainModel  # noqa: PLC0415
+            from .compressor.lossless_encoding import LosslessEncodedModel  # noqa: PLC0415
+
+            natively_picklable = (
+                isinstance(cm, (AutoCompressedModel, AddModel, LosslessEncodedModel, BornAgainModel))
+                and getattr(cm, "_pre_transform", None) is None
+            )
+            if not natively_picklable:
+                state["_compressed_model"] = None
         return state
 
     def __setstate__(self, state: Dict[str, Any]) -> None:
         self.__dict__.update(state)
-        self._compressed_model = None
-        if self._Booster is not None:
+        if self._compressed_model is None and self._Booster is not None:
             from .compressor import compress as _compress  # noqa: PLC0415
 
             spec = getattr(self, "_compression_spec", None)

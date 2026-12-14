@@ -3,7 +3,7 @@
 
 import ctypes
 from pathlib import Path
-from typing import Any, Callable, List, Optional, Union
+from typing import Any, Callable, Dict, List, Optional, Union
 
 import numpy as np
 
@@ -154,6 +154,20 @@ class AddModel(CompressedModel):
     def load(cls, path: Union[str, Path]) -> "AddModel":
         """Load a persisted :class:`AddModel` from disk."""
         return cls.from_bytes(Path(path).read_bytes())
+
+    def __getstate__(self) -> Dict[str, Any]:
+        return {
+            "payload": self.to_bytes(),
+            "mode": self.mode,
+            "stats": self.stats,
+        }
+
+    def __setstate__(self, state: Dict[str, Any]) -> None:
+        restored = type(self).from_bytes(state["payload"])
+        self.__dict__.update(restored.__dict__)
+        self.mode = state["mode"]
+        self.stats = state["stats"]
+        restored._handle = None
 
 
 def compress_add(

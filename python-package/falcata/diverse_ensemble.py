@@ -1564,13 +1564,24 @@ class DiverseEnsemble:
 
     def __getstate__(self) -> Dict[str, Any]:
         state = self.__dict__.copy()
-        state["compressed_model_"] = None
+        cm = state.get("compressed_model_")
+        if cm is not None:
+            from .compressor.add import AddModel  # noqa: PLC0415
+            from .compressor.auto import AutoCompressedModel  # noqa: PLC0415
+            from .compressor.born_again import BornAgainModel  # noqa: PLC0415
+            from .compressor.lossless_encoding import LosslessEncodedModel  # noqa: PLC0415
+
+            natively_picklable = (
+                isinstance(cm, (AutoCompressedModel, AddModel, LosslessEncodedModel, BornAgainModel))
+                and getattr(cm, "_pre_transform", None) is None
+            )
+            if not natively_picklable:
+                state["compressed_model_"] = None
         return state
 
     def __setstate__(self, state: Dict[str, Any]) -> None:
         self.__dict__.update(state)
-        self.compressed_model_ = None
-        if self.selection_ is not None:
+        if self.compressed_model_ is None and self.selection_ is not None:
             spec = getattr(self, "_compression_spec", None)
             if spec is not None:
                 method, comp_kw = spec

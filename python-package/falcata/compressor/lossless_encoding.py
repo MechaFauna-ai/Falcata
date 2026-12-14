@@ -126,6 +126,11 @@ class LosslessEncodedModel(CompressedModel):
         """Load a persisted entropy-coded model file from disk."""
         return cls.from_bytes(Path(path).read_bytes(), cache_booster=cache_booster)
 
+    def __getstate__(self) -> Dict[str, Any]:
+        state = self.__dict__.copy()
+        state["_cached_booster"] = None
+        return state
+
 
 def compress_lossless_encoding(
     booster: Booster,

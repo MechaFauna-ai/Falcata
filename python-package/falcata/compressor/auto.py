@@ -351,7 +351,7 @@ class AutoCompressedModel(CompressedModel):
             bst.pandas_categorical = deepcopy(self._pandas_categorical)
         return bst
 
-    def save(self, path: Union[str, Path]) -> None:
+    def to_bytes(self) -> bytes:
         """Serialize via C++ ``FLC_AutoSerializeOwned`` (Painsky & Rosset + plan header)."""
         if self._handle is None or not self._handle.value:
             raise FalcataError("AutoCompressedModel has been freed.")
@@ -363,19 +363,23 @@ class AutoCompressedModel(CompressedModel):
         finally:
             if out_buf.value is not None:
                 _LIB.FLC_FreeOwnedBuffer(out_buf)
+        return _pack_pandas_categorical_footer(payload, self._pandas_categorical)
+
+    def save(self, path: Union[str, Path]) -> None:
+        """Serialize via C++ ``FLC_AutoSerializeOwned`` (Painsky & Rosset + plan header)."""
         out_path = Path(path)
         out_path.parent.mkdir(parents=True, exist_ok=True)
-        out_path.write_bytes(_pack_pandas_categorical_footer(payload, self._pandas_categorical))
+        out_path.write_bytes(self.to_bytes())
 
     @classmethod
-    def load(
+    def from_bytes(
         cls,
-        path: Union[str, Path],
+        payload: bytes,
         *,
         eager_gpu: bool = False,
     ) -> "AutoCompressedModel":
         """Deserialize via C++ ``FLC_AutoDeserialize`` and rebuild runtime engines in C++."""
-        raw, pd_cat = _unpack_pandas_categorical_footer(Path(path).read_bytes())
+        raw, pd_cat = _unpack_pandas_categorical_footer(payload)
         out_handle = ctypes.c_void_p()
         _safe_call(
             _LIB.FLC_AutoDeserialize(
@@ -386,6 +390,24 @@ class AutoCompressedModel(CompressedModel):
             )
         )
         return cls(out_handle, pandas_categorical=pd_cat)
+
+    @classmethod
+    def load(
+        cls,
+        path: Union[str, Path],
+        *,
+        eager_gpu: bool = False,
+    ) -> "AutoCompressedModel":
+        """Deserialize via C++ ``FLC_AutoDeserialize`` and rebuild runtime engines in C++."""
+        return cls.from_bytes(Path(path).read_bytes(), eager_gpu=eager_gpu)
+
+    def __getstate__(self) -> Dict[str, Any]:
+        return {"payload": self.to_bytes()}
+
+    def __setstate__(self, state: Dict[str, Any]) -> None:
+        restored = type(self).from_bytes(state["payload"])
+        self.__dict__.update(restored.__dict__)
+        restored._handle = None
 
 
 def _compress_auto_impl(
