@@ -1676,15 +1676,21 @@ class DiverseEnsemble:
         for k in range(self.nfold):
             tr_idx = np.flatnonzero(fold_ids != k)
             va = fold_ids == k
-            # Early-stop on an inner 15% holdout of tr_idx so outer fold va stays 100% untouched for the CV gate.
+            # Early-stop on an inner 15% holdout of tr_idx (stratified for binary) so outer fold va stays untouched.
             inner_rng = np.random.default_rng(self.seed + 7919 + k * 97)
-            perm = tr_idx[inner_rng.permutation(len(tr_idx))]
-            n_es = max(16, int(0.15 * len(perm)))
-            if len(perm) > n_es + 32:
-                es_idx = perm[:n_es]
-                fit_idx = perm[n_es:]
+            if self.task == "binary":
+                pos_tr = tr_idx[y_arr[tr_idx] > 0.5]
+                neg_tr = tr_idx[y_arr[tr_idx] <= 0.5]
+                pos_p = pos_tr[inner_rng.permutation(len(pos_tr))]
+                neg_p = neg_tr[inner_rng.permutation(len(neg_tr))]
+                n_pos_es = max(1, int(0.15 * len(pos_p))) if len(pos_p) >= 2 else 0
+                n_neg_es = max(1, int(0.15 * len(neg_p))) if len(neg_p) >= 2 else 0
+                es_idx = np.concatenate([pos_p[:n_pos_es], neg_p[:n_neg_es]])
+                fit_idx = np.concatenate([pos_p[n_pos_es:], neg_p[n_neg_es:]])
             else:
-                split_pt = max(1, len(perm) // 5)
+                perm = tr_idx[inner_rng.permutation(len(tr_idx))]
+                n_es = max(16, int(0.15 * len(perm)))
+                split_pt = n_es if len(perm) > n_es + 32 else max(1, len(perm) // 5)
                 es_idx = perm[:split_pt]
                 fit_idx = perm[split_pt:]
             dtr = Dataset(

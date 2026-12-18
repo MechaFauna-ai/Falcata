@@ -84,9 +84,13 @@ TEST(EnsembleImbalance, FamilyCatalogPresets) {
   EXPECT_EQ(FLC_EnsembleDiverseFamilies("binary", "fast", 0, 1, 1, 0, &len, nullptr), 0);
   std::string unified(static_cast<size_t>(len), '\0');
   ASSERT_EQ(FLC_EnsembleDiverseFamilies("binary", "fast", 0, 1, 1, len, &len, unified.data()), 0);
-  EXPECT_EQ(Count(unified, "\"name\""), 14u);  // 8 standard + 1 oblique + 5 imbalanced
-  EXPECT_NE(unified.find("\"oblivious_d6\""), std::string::npos);
+  EXPECT_EQ(Count(unified, "\"name\""), 13u);  // 7 standard + 1 oblique + 5 imbalanced
   EXPECT_NE(unified.find("\"row_policy\":6"), std::string::npos);  // dynamic per-tree RUS for rf_rus
+
+  EXPECT_EQ(FLC_EnsembleDiverseFamilies("binary", "standard", 0, 1, 1, 0, &len, nullptr), 0);
+  std::string std_cat(static_cast<size_t>(len), '\0');
+  ASSERT_EQ(FLC_EnsembleDiverseFamilies("binary", "standard", 0, 1, 1, len, &len, std_cat.data()), 0);
+  EXPECT_NE(std_cat.find("\"oblivious_d6\""), std::string::npos);
 }
 
 TEST(EnsembleImbalance, BuildRowMultNonPositiveRatioIsAuto) {
