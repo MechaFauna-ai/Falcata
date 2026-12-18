@@ -139,6 +139,7 @@ class CUDAEnsembleTrainer {
 
   struct MemberState {
     Config config;
+    std::string tree_learner_config_key;
     EnsembleMemberSpec spec;
     std::unique_ptr<ColSampler> col_sampler;
     double init_score = 0.0;
@@ -159,8 +160,10 @@ class CUDAEnsembleTrainer {
     int trained_iters = 0;
 
     // Unified 1-byte-per-row uint8 multiplicity vector on device (length num_data).
+    // row_mult_ptr points either into a shared per-fold buffer or into this member's private d_row_mult.
     // has_member_row_mult is true whenever row_policy != kAll, CV fold is active, or base_row_mult applies.
     CUDAVector<uint8_t> d_row_mult;
+    const uint8_t* row_mult_ptr = nullptr;
     bool has_member_row_mult = false;
     bool has_mult_gt1 = false;
 
@@ -171,7 +174,9 @@ class CUDAEnsembleTrainer {
     double rus_expected_prior = 0.5;
 
     // Static member-level compacted indices [active | inactive] on device (when has_member_row_mult).
+    // static_indices_ptr points either into a shared per-fold buffer or into this member's private static_indices.
     CUDAVector<data_size_t> static_indices;
+    const data_size_t* static_indices_ptr = nullptr;
     data_size_t static_train_cnt = 0;
     data_size_t first_active_row = 0;
 
@@ -196,6 +201,7 @@ class CUDAEnsembleTrainer {
     data_size_t dyn_bag_cnt = 0;
     data_size_t dyn_first_active_row = 0;
     bool has_dyn_bag = false;
+    int prefetched_bag_iter = -1;
 
     // Per-member training + OOB/OOF score array on device (length num_data).
     CUDAVector<double> cuda_scores;
@@ -222,6 +228,7 @@ class CUDAEnsembleTrainer {
   /*! \brief True for CV members (fold_ids given and spec.fold_id in [0, 255]), whatever their row policy. */
   bool IsCVMember(const MemberState& m) const { return has_fold_masks_ && m.spec.fold_id >= 0; }
   void FinalizeMemberStatsAndInitScore(MemberState* m, const EnsembleMemberInitStats& st) const;
+  void ConfigureSlotForMember(int slot_idx, int member_idx, cudaStream_t stream);
   void StartDynamicBagOnStreamAsync(MemberState* m, int iter, int slot_idx, cudaStream_t stream);
   void DartDropForMember(MemberState* m, cudaStream_t stream);
   void DartRestoreDroppedForMember(MemberState* m, cudaStream_t stream);
@@ -250,10 +257,15 @@ class CUDAEnsembleTrainer {
   CUDAVector<uint8_t> cuda_base_row_mult_;
   CUDAVector<uint8_t> cuda_base_exempt_fold_;
 
-  // Deduplicated per-fold held-out validation rows & weight sums (indexed by fold_id in [0..255]).
+  // Deduplicated per-fold held-out validation rows, weight sums, and static fold masks (indexed by fold_id).
   std::vector<std::vector<data_size_t>> host_fold_valid_rows_;
   std::deque<CUDAVector<data_size_t>> cuda_fold_valid_indices_;
   std::vector<double> fold_valid_wsums_;
+  std::deque<CUDAVector<uint8_t>> fold_row_mult_;
+  std::deque<CUDAVector<data_size_t>> fold_static_indices_;
+  std::deque<CUDAVector<uint8_t>> fold_base_row_mult_;
+  std::deque<CUDAVector<data_size_t>> fold_base_static_indices_;
+  CUDAVector<data_size_t> base_all_static_indices_;
 
   std::vector<std::unique_ptr<MemberState>> members_;
   std::unique_ptr<ColSampler> shared_col_sampler_;
@@ -292,11 +304,16 @@ class CUDAEnsembleTrainer {
 
 // CUDA kernel launchers defined in cuda_ensemble_trainer.cu
 void EnsembleLaunchFillDouble(double* out, double val, data_size_t n, cudaStream_t stream);
+void EnsembleLaunchFillScore(score_t* out, score_t val, data_size_t n, cudaStream_t stream);
 void EnsembleLaunchAddScalarDouble(double* out, double delta, data_size_t n, cudaStream_t stream);
 void EnsembleLaunchScaleDouble(double* out, double scale, data_size_t n, cudaStream_t stream);
 
 void EnsembleLaunchGatherDouble(const double* src, const data_size_t* indices, data_size_t n,
                                 double* out, cudaStream_t stream);
+
+void EnsembleLaunchScatterOOF(const double* src, const data_size_t* indices, data_size_t n,
+                              bool src_is_packed, bool apply_sigmoid, double sigmoid,
+                              double* dst_group, cudaStream_t stream);
 
 void EnsembleLaunchRegressionL2Gradients(
     const double* scores, const label_t* labels, const label_t* data_weights,

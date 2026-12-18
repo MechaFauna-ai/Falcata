@@ -172,7 +172,7 @@ __global__ void RowMultBagBlockCountKernel(const data_size_t num_data,
   for (int item = 0; item < kRowMultItemsPerThread; ++item) {
     const int64_t i64 = base + static_cast<int64_t>(item) * kRowMultThreads;
     if (i64 < num_data) {
-      const uint8_t bm = base_row_mult[i64];
+      const uint8_t bm = (base_row_mult != nullptr) ? base_row_mult[i64] : 1u;
       uint8_t eff = 0u;
       if (bm > 0u) {
         const uint4 r = RowMultPhilox10Dev(
@@ -625,6 +625,32 @@ data_size_t CUDACompactRowMult(const uint8_t* d_row_mult,
       num_data, d_row_mult, keep_mask, block_counts);
   return FinishRowMultCompaction(num_data, fused_blocks, keep_mask, block_counts, d_out_indices,
                                  pinned_meta, mapped_meta_device, out_first_active, stream);
+}
+
+void CUDACompactRowMultAsync(const uint8_t* d_row_mult,
+                             const data_size_t num_data,
+                             CUDAVector<data_size_t>* scratch,
+                             CUDAVector<data_size_t>* block_buffer,
+                             data_size_t* d_out_indices,
+                             data_size_t* d_meta_out,
+                             cudaStream_t stream) {
+  CHECK_NOTNULL(d_meta_out);
+  CUDASUCCESS_OR_FATAL(cudaMemsetAsync(d_meta_out, 0, sizeof(data_size_t) * 2, stream));
+  if (num_data <= 0) {
+    return;
+  }
+  CUDAPresizeRowMultScratch(num_data, scratch, block_buffer);
+  const int fused_blocks = CUDABlockCount(num_data, kRowMultTile);
+  uint32_t* keep_mask = reinterpret_cast<uint32_t*>(scratch->RawData());
+  data_size_t* block_counts = block_buffer->RawData();
+
+  RowMultBlockCountKernel<<<fused_blocks, kRowMultThreads, 0, stream>>>(
+      num_data, d_row_mult, keep_mask, block_counts);
+  RowMultBlockBaseKernel<<<1, kRowMultBaseBlock, 0, stream>>>(
+      fused_blocks, block_counts, d_meta_out);
+  RowMultBlockScatterKernel<<<fused_blocks, kRowMultThreads, 0, stream>>>(
+      num_data, keep_mask, block_counts, d_out_indices, d_meta_out);
+  CUDASUCCESS_OR_FATAL(cudaGetLastError());
 }
 
 void CUDAPresizeRowMultScratch(const data_size_t num_data,

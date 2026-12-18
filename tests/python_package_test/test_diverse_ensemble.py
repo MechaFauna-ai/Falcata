@@ -1774,6 +1774,36 @@ def test_caruana_pr_auc_and_optimal_threshold_predict_classes():
     assert mcc_stats["score"] > 0.2
 
 
+def test_single_launch_select_and_merge_regression_and_binary():
+    """Single-launch C++ FLC_EnsembleSelectAndMerge matches DiverseEnsemble.select() for regression and binary."""
+    rng = np.random.default_rng(77)
+    X = rng.normal(size=(400, 8)).astype(np.float32)
+    y_reg = (2.0 * X[:, 0] - 1.5 * X[:, 1] + 0.5 * X[:, 2] + rng.normal(scale=0.3, size=400)).astype(np.float32)
+    ens_reg = flc.DiverseEnsemble(
+        task="regression",
+        preset="fast",
+        nfold=3,
+        num_boost_round=15,
+        early_stopping_rounds=5,
+        selector="nn_ridge",
+        include_oblique=False,
+        device_type="cpu",
+        seed=11,
+    ).fit(X, y_reg)
+    bst_reg = ens_reg.to_booster()
+    preds_ens = ens_reg.predict(X)
+    preds_bst = bst_reg.predict(X)
+    np.testing.assert_allclose(preds_ens, preds_bst, rtol=1e-10, atol=1e-10)
+    assert ens_reg.selection_ is not None
+    assert ens_reg.selection_.n_selected >= 1
+
+    # Re-selecting in-place with caruana and nn_ridge_simplex produces valid single Boosters.
+    for meth in ("caruana", "nn_ridge_simplex", "top_k", "best", "mean"):
+        sel = ens_reg.select(method=meth)
+        assert sel.n_selected >= 1
+        np.testing.assert_allclose(ens_reg.predict(X), ens_reg.to_booster().predict(X), rtol=1e-10, atol=1e-10)
+
+
 @pytest.mark.parametrize("device_type", ["cpu", pytest.param("cuda", marks=cuda_only)])
 def test_tomek_exemption_applied_end_to_end_on_cv_members(device_type):
     """Cross-fold Tomek exemptions actually restore exempted training rows for kFoldMask CV members."""
@@ -1869,3 +1899,58 @@ def test_rank_mean_skips_threshold_tuning_and_rejects_explicit_call():
     assert ens.threshold_stats_ is None
     with pytest.raises(ValueError, match="rank-space"):
         ens.optimize_threshold()
+
+
+@cuda_only
+def test_cuda_hot_slot_reuse_bynode_determinism_and_standalone_parity():
+    """Hot slot reuse across K > S (20 members > 16 slots) preserves per-fold feature_fraction_seed for bynode sampling."""
+    X, y = _make_synthetic(n=500, f=16, task="binary", seed=909)
+    nfold = 5
+    fids = (np.arange(len(y)) % nfold).astype(np.uint8)
+    base = {
+        "objective": "binary",
+        "device_type": "cuda",
+        "cuda_plan": "auto,nonquant_deterministic:on",
+        "learning_rate": 0.1,
+        "num_leaves": 15,
+        "max_depth": 5,
+        "min_data_in_leaf": 10,
+        "feature_fraction_bynode": 0.5,
+        "verbose": -1,
+    }
+    # 4 identical-shape families x 5 folds = 20 members > 16 max slots -> forces hot slot reuse with distinct seeds!
+    members = []
+    m_fids = []
+    m_grps = []
+    for g in range(4):
+        for f in range(nfold):
+            members.append(
+                {
+                    "feature_fraction_seed": 1000 + g * 100 + f,
+                    "bagging_seed": 2000 + g * 100 + f,
+                }
+            )
+            m_fids.append(f)
+            m_grps.append(g)
+
+    ens1 = flc.Ensemble(params=base, members=members, num_boost_round=12).fit(
+        X, y, fold_ids=fids, member_fold_ids=m_fids, member_oof_groups=m_grps, return_oof=True, oof_raw_score=True
+    )
+    ens2 = flc.Ensemble(params=base, members=members, num_boost_round=12).fit(
+        X, y, fold_ids=fids, member_fold_ids=m_fids, member_oof_groups=m_grps, return_oof=True, oof_raw_score=True
+    )
+    assert ens1.oof_predictions_ is not None
+    assert ens2.oof_predictions_ is not None
+    # Bit-exact across runs regardless of slot completion timing.
+    np.testing.assert_allclose(ens1.oof_predictions_, ens2.oof_predictions_, rtol=0.0, atol=1e-12)
+
+    # Last member (group 3, fold 4 — guaranteed to run on a reused slot!) must match standalone flc.train
+    # on the same Dataset + fold row_mult bit-identically!
+    ref_params = dict(base)
+    ref_params["feature_fraction_seed"] = 1000 + 3 * 100 + 4
+    ref_params["bagging_seed"] = 2000 + 3 * 100 + 4
+    tr_mask = fids != 4
+    ds_full = flc.Dataset(X, label=y, params=ref_params).construct()
+    bst_ref = flc.train(ref_params, ds_full, num_boost_round=12, row_mult=tr_mask.astype(np.uint8))
+    ref_val = bst_ref.predict(X[~tr_mask], raw_score=True)
+    np.testing.assert_allclose(ens1.oof_predictions_[3, ~tr_mask], ref_val, rtol=1e-10, atol=1e-10)

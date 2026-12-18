@@ -1801,6 +1801,75 @@ FALCATA_C_EXPORT int FLC_OptimizeBinaryThreshold(
     double* out_recall);
 
 /*!
+ * \brief Single-launch native C++ ensemble meta-selection, binary threshold optimization, and pruned Booster merge.
+ *
+ * Fits ensemble weights on the ``(n_rows, n_families)`` raw-margin OOF matrix, optionally optimizes the
+ * binary decision threshold on calibrated OOF predictions, and (when ``member_handles != nullptr`` and the
+ * selector operates in raw/additive space) compiles surviving non-zero-weight boosters into ONE pruned
+ * native ``BoosterHandle`` with OpenMP-parallel tree cloning.
+ *
+ * \param oof_raw Row-major ``(n_rows, n_families)`` raw-margin OOF matrix
+ * \param y Length-``n_rows`` target vector
+ * \param sample_weight Optional length-``n_rows`` non-negative sample weights (nullable)
+ * \param fold_ids Optional length-``n_rows`` uint8 CV fold IDs for alpha selection (nullable)
+ * \param n_rows Number of rows (> 0)
+ * \param n_families Number of candidate families (> 0)
+ * \param is_binary Non-zero for binary classification, 0 for regression
+ * \param sigmoid Binary sigmoid scaling factor (> 0; defaults to 1.0)
+ * \param method_kind 0=best, 1=mean, 2=prob_mean, 3=top_k, 4=caruana, 5=caruana_auc, 6=caruana_pr_auc,
+ *                    7=nn_ridge, 8=nn_ridge_simplex, 9=nn_logistic, 10=nn_logistic_simplex
+ * \param alphas Optional length-``num_alphas`` regularization grid (nullable for default grid)
+ * \param num_alphas Number of alpha candidates (0 uses default grid)
+ * \param top_k Number of top families for ``method_kind == 3``
+ * \param caruana_steps Greedy selection steps for ``method_kind`` in ``[4, 6]``
+ * \param fit_intercept Non-zero to fit an additive intercept term
+ * \param threshold_metric -1=skip, 0=F1, 1=F-beta, 2=Youden-J, 3=MCC (binary only)
+ * \param threshold_beta Positive beta parameter for F-beta threshold optimization
+ * \param member_handles Optional length-``num_members`` array of trained Booster handles to merge
+ * \param member_family_ids Optional length-``num_members`` family index ``[0, n_families)`` per member
+ * \param member_num_iterations Optional length-``num_members`` tree caps (<= 0 uses all trees; nullable)
+ * \param num_members Number of trained member boosters (0 skips merge)
+ * \param num_threads Number of OpenMP threads (<= 0 uses default)
+ * \param[out] out_weights Pre-allocated length-``n_families`` array receiving fitted family weights
+ * \param[out] out_intercept Optional output receiving fitted intercept
+ * \param[out] out_best_alpha Optional output receiving selected alpha (NaN if non-CV method)
+ * \param[out] out_oof_loss Optional output receiving combined OOF metric (RMSE or binary logloss)
+ * \param[out] out_pred_space Optional output: 0=raw (additive margin/regression), 1=prob (probability space)
+ * \param[out] out_threshold_stats Optional 4-double buffer ``[threshold, score, precision, recall]``
+ * \param[out] out_merged_booster Optional output merged Booster handle (set to nullptr when not raw space)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_EnsembleSelectAndMerge(
+    const double* oof_raw,
+    const double* y,
+    const double* sample_weight,
+    const uint8_t* fold_ids,
+    int64_t n_rows,
+    int n_families,
+    int is_binary,
+    double sigmoid,
+    int method_kind,
+    const double* alphas,
+    int num_alphas,
+    int top_k,
+    int caruana_steps,
+    int fit_intercept,
+    int threshold_metric,
+    double threshold_beta,
+    const BoosterHandle* member_handles,
+    const int* member_family_ids,
+    const int* member_num_iterations,
+    int num_members,
+    int num_threads,
+    double* out_weights,
+    double* out_intercept,
+    double* out_best_alpha,
+    double* out_oof_loss,
+    int* out_pred_space,
+    double* out_threshold_stats,
+    BoosterHandle* out_merged_booster);
+
+/*!
  * \brief Refit the tree model using the new data (online learning).
  * \param handle Handle of booster
  * \param leaf_preds Pointer to predicted leaf indices
