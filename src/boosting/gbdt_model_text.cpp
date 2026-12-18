@@ -8,6 +8,7 @@
 #include <Falcata/objective_function.h>
 #include <Falcata/utils/array_args.h>
 #include <Falcata/utils/common.h>
+#include <Falcata/utils/openmp_wrapper.h>
 
 #include <algorithm>
 #include <cinttypes>
@@ -1408,35 +1409,54 @@ std::unique_ptr<GBDT> GBDT::BuildMergedEnsemble(
     merged->num_class_ = 1;
     merged->num_tree_per_iteration_ = 1;
     size_t total_trees = 0;
+    struct MergeJob {
+      int member_idx;
+      size_t tree_idx;
+      double eff_w;
+    };
     for (int k = 0; k < K; ++k) {
       if (weights[k] != 0.0) {
         total_trees += member_tree_counts[static_cast<size_t>(k)];
       }
     }
-    merged->models_.reserve(std::max<size_t>(1, total_trees));
-    for (int k = 0; k < K; ++k) {
-      const double w = weights[k];
-      const size_t n_trees = member_tree_counts[static_cast<size_t>(k)];
-      if (w == 0.0 || n_trees == 0) {
-        // Prune zero-weight members so selected ensembles carry zero dead trees.
-        continue;
-      }
-      // Fold 1/n_trees directly into RF/average_output members so RF/ERT + GBDT/DART merge seamlessly.
-      const double eff_w = members[k]->average_output_ ? (w / static_cast<double>(n_trees)) : w;
-      for (size_t t = 0; t < n_trees; ++t) {
-        std::unique_ptr<Tree> copy = members[k]->models_[t]->Clone();
-        if (eff_w != 1.0) {
-          copy->Shrinkage(eff_w);
-        }
-        merged->models_.push_back(std::move(copy));
-      }
-    }
-    if (merged->models_.empty()) {
+    if (total_trees == 0) {
       std::unique_ptr<Tree> bias_tree(new Tree(2, false, false));
       bias_tree->AsConstantTree(intercept, 1);
       merged->models_.push_back(std::move(bias_tree));
-    } else if (intercept != 0.0) {
-      merged->models_[0]->AddBias(intercept);
+    } else {
+      std::vector<MergeJob> jobs;
+      jobs.reserve(total_trees);
+      for (int k = 0; k < K; ++k) {
+        const double w = weights[k];
+        const size_t n_trees = member_tree_counts[static_cast<size_t>(k)];
+        if (w == 0.0 || n_trees == 0) {
+          // Prune zero-weight members so selected ensembles carry zero dead trees.
+          continue;
+        }
+        // Fold 1/n_trees directly into RF/average_output members so RF/ERT + GBDT/DART merge seamlessly.
+        const double eff_w = members[k]->average_output_ ? (w / static_cast<double>(n_trees)) : w;
+        for (size_t t = 0; t < n_trees; ++t) {
+          jobs.push_back(MergeJob{k, t, eff_w});
+        }
+      }
+      merged->models_.resize(jobs.size());
+      const int nthreads = (jobs.size() >= 256) ? OMP_NUM_THREADS() : 1;
+      OMP_INIT_EX();
+      #pragma omp parallel for num_threads(nthreads) schedule(static)
+      for (int64_t idx = 0; idx < static_cast<int64_t>(jobs.size()); ++idx) {
+        OMP_LOOP_EX_BEGIN();
+        const MergeJob& job = jobs[static_cast<size_t>(idx)];
+        std::unique_ptr<Tree> copy = members[job.member_idx]->models_[job.tree_idx]->Clone();
+        if (job.eff_w != 1.0) {
+          copy->Shrinkage(job.eff_w);
+        }
+        merged->models_[static_cast<size_t>(idx)] = std::move(copy);
+        OMP_LOOP_EX_END();
+      }
+      OMP_THROW_EX();
+      if (intercept != 0.0) {
+        merged->models_[0]->AddBias(intercept);
+      }
     }
   } else {
     // Strided per-member layout outputs K raw margins per row (no single-class objective conversion).
@@ -1446,23 +1466,30 @@ std::unique_ptr<GBDT> GBDT::BuildMergedEnsemble(
     for (int k = 0; k < K; ++k) {
       max_iters = std::max(max_iters, member_tree_counts[static_cast<size_t>(k)]);
     }
-    merged->models_.reserve(max_iters * static_cast<size_t>(K));
-    for (size_t it = 0; it < max_iters; ++it) {
-      for (int k = 0; k < K; ++k) {
-        const size_t n_trees = member_tree_counts[static_cast<size_t>(k)];
-        if (it < n_trees) {
-          std::unique_ptr<Tree> copy = members[k]->models_[it]->Clone();
-          if (members[k]->average_output_ && n_trees > 0) {
-            copy->Shrinkage(1.0 / static_cast<double>(n_trees));
-          }
-          merged->models_.push_back(std::move(copy));
-        } else {
-          std::unique_ptr<Tree> pad(new Tree(2, false, false));
-          pad->AsConstantTree(0.0, 1);
-          merged->models_.push_back(std::move(pad));
+    const size_t total_strided = max_iters * static_cast<size_t>(K);
+    merged->models_.resize(total_strided);
+    const int nthreads = (total_strided >= 256) ? OMP_NUM_THREADS() : 1;
+    OMP_INIT_EX();
+    #pragma omp parallel for num_threads(nthreads) schedule(static)
+    for (int64_t pos = 0; pos < static_cast<int64_t>(total_strided); ++pos) {
+      OMP_LOOP_EX_BEGIN();
+      const size_t it = static_cast<size_t>(pos) / static_cast<size_t>(K);
+      const int k = static_cast<int>(static_cast<size_t>(pos) % static_cast<size_t>(K));
+      const size_t n_trees = member_tree_counts[static_cast<size_t>(k)];
+      if (it < n_trees) {
+        std::unique_ptr<Tree> copy = members[k]->models_[it]->Clone();
+        if (members[k]->average_output_ && n_trees > 0) {
+          copy->Shrinkage(1.0 / static_cast<double>(n_trees));
         }
+        merged->models_[static_cast<size_t>(pos)] = std::move(copy);
+      } else {
+        std::unique_ptr<Tree> pad(new Tree(2, false, false));
+        pad->AsConstantTree(0.0, 1);
+        merged->models_[static_cast<size_t>(pos)] = std::move(pad);
       }
+      OMP_LOOP_EX_END();
     }
+    OMP_THROW_EX();
   }
 
   merged->num_iteration_for_pred_ =

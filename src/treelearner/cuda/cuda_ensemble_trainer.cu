@@ -25,6 +25,13 @@ __global__ void EnsembleFillDoubleKernel(double* out, const double val, const da
   }
 }
 
+__global__ void EnsembleFillScoreKernel(score_t* out, const score_t val, const data_size_t n) {
+  const data_size_t idx = static_cast<data_size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx < n) {
+    out[idx] = val;
+  }
+}
+
 __global__ void EnsembleGatherDoubleKernel(const double* __restrict__ src,
                                            const data_size_t* __restrict__ indices,
                                            const data_size_t n,
@@ -32,6 +39,24 @@ __global__ void EnsembleGatherDoubleKernel(const double* __restrict__ src,
   const data_size_t pos = static_cast<data_size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (pos < n) {
     out[pos] = src[indices[pos]];
+  }
+}
+
+__global__ void EnsembleScatterOOFKernel(const double* __restrict__ src,
+                                         const data_size_t* __restrict__ indices,
+                                         const data_size_t n,
+                                         const int src_is_packed,
+                                         const int apply_sigmoid,
+                                         const double sigmoid,
+                                         double* __restrict__ dst_group) {
+  const data_size_t pos = static_cast<data_size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (pos < n) {
+    const data_size_t row = indices[pos];
+    double s = (src_is_packed != 0) ? src[pos] : src[row];
+    if (apply_sigmoid != 0) {
+      s = 1.0 / (1.0 + exp(-sigmoid * s));
+    }
+    dst_group[row] = s;
   }
 }
 
@@ -269,6 +294,15 @@ void EnsembleLaunchFillDouble(double* out, const double val, const data_size_t n
   CUDASUCCESS_OR_FATAL(cudaGetLastError());
 }
 
+void EnsembleLaunchFillScore(score_t* out, const score_t val, const data_size_t n, cudaStream_t stream) {
+  if (n <= 0) {
+    return;
+  }
+  const int blocks = CUDABlockCount(n, kEnsembleBlock);
+  EnsembleFillScoreKernel<<<blocks, kEnsembleBlock, 0, stream>>>(out, val, n);
+  CUDASUCCESS_OR_FATAL(cudaGetLastError());
+}
+
 void EnsembleLaunchAddScalarDouble(double* out, const double delta, const data_size_t n, cudaStream_t stream) {
   if (n <= 0 || delta == 0.0) {
     return;
@@ -294,6 +328,18 @@ void EnsembleLaunchGatherDouble(const double* src, const data_size_t* indices, c
   }
   const int blocks = CUDABlockCount(n, kEnsembleBlock);
   EnsembleGatherDoubleKernel<<<blocks, kEnsembleBlock, 0, stream>>>(src, indices, n, out);
+  CUDASUCCESS_OR_FATAL(cudaGetLastError());
+}
+
+void EnsembleLaunchScatterOOF(const double* src, const data_size_t* indices, const data_size_t n,
+                              const bool src_is_packed, const bool apply_sigmoid, const double sigmoid,
+                              double* dst_group, cudaStream_t stream) {
+  if (n <= 0) {
+    return;
+  }
+  const int blocks = CUDABlockCount(n, kEnsembleBlock);
+  EnsembleScatterOOFKernel<<<blocks, kEnsembleBlock, 0, stream>>>(
+      src, indices, n, src_is_packed ? 1 : 0, apply_sigmoid ? 1 : 0, sigmoid, dst_group);
   CUDASUCCESS_OR_FATAL(cudaGetLastError());
 }
 

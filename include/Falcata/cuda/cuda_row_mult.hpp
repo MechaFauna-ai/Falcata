@@ -67,6 +67,18 @@ void CUDAPresizeRowMultScratch(data_size_t num_data,
                                CUDAVector<data_size_t>* block_buffer);
 
 /*!
+ * \brief Asynchronous static row_mult compaction writing [active_cnt, first_active] to device memory
+ *        \p d_meta_out (2 data_size_t elements) with zero host synchronization.
+ */
+void CUDACompactRowMultAsync(const uint8_t* d_row_mult,
+                             data_size_t num_data,
+                             CUDAVector<data_size_t>* scratch,
+                             CUDAVector<data_size_t>* block_buffer,
+                             data_size_t* d_out_indices,
+                             data_size_t* d_meta_out,
+                             cudaStream_t stream = nullptr);
+
+/*!
  * \brief Asynchronous launch half of CUDACompactRowMultWithBagging.
  *
  * Enqueues the 3-kernel bagging + compaction pipeline on \p stream, writing

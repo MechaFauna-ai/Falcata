@@ -26,6 +26,7 @@ from .ensemble import (
     fit_caruana_greedy,
     merge_boosters,
     optimize_binary_threshold,
+    select_and_merge_ensemble,
     select_ensemble_weights_cv,
 )
 from .imbalance import (
@@ -177,16 +178,21 @@ def _eval_oof_loss(
     return _binary_logloss_raw(pred, y, sample_weight=sample_weight)
 
 
+_ALIAS_TO_CANON_CACHE: Optional[Dict[str, str]] = None
+
+
 def _canonicalize_params(params: Dict[str, Any]) -> Dict[str, Any]:
     """Rewrite known Falcata/LightGBM parameter aliases to canonical keys (canonical key wins within a dict)."""
+    global _ALIAS_TO_CANON_CACHE  # noqa: PLW0603
     if not params:
         return {}
-    if _ConfigAliases.aliases is None:
-        _ConfigAliases.aliases = _ConfigAliases._get_all_param_aliases()
-    alias_to_canon: Dict[str, str] = {}
-    for canon, alias_list in _ConfigAliases.aliases.items():
-        for alias in alias_list:
-            alias_to_canon[alias] = canon
+    if _ALIAS_TO_CANON_CACHE is None:
+        if _ConfigAliases.aliases is None:
+            _ConfigAliases.aliases = _ConfigAliases._get_all_param_aliases()
+        _ALIAS_TO_CANON_CACHE = {
+            alias: canon for canon, alias_list in _ConfigAliases.aliases.items() for alias in alias_list
+        }
+    alias_to_canon = _ALIAS_TO_CANON_CACHE
     out: Dict[str, Any] = {}
     for k, v in params.items():
         canon = alias_to_canon.get(k, k)
@@ -494,10 +500,12 @@ def select_ensemble_weights(
         )
     )
 
-    single_losses = np.array(
-        [_eval_oof_loss(X_raw[:, j], y_arr, task=task, space="raw", sample_weight=sw_arr) for j in range(m)],
-        dtype=np.float64,
-    )
+    single_losses: Optional[np.ndarray] = None
+    if method in ("best", "top_k"):
+        single_losses = np.array(
+            [_eval_oof_loss(X_raw[:, j], y_arr, task=task, space="raw", sample_weight=sw_arr) for j in range(m)],
+            dtype=np.float64,
+        )
 
     weights = np.zeros(m, dtype=np.float64)
     intercept = 0.0
@@ -505,6 +513,7 @@ def select_ensemble_weights(
     pred_space = "raw"
 
     if method == "best":
+        assert single_losses is not None
         best_j = int(np.argmin(single_losses))
         weights[best_j] = 1.0
     elif method == "mean":
@@ -520,6 +529,7 @@ def select_ensemble_weights(
         weights[:] = 1.0 / m
         pred_space = "rank"
     elif method == "top_k":
+        assert single_losses is not None
         k_use = max(1, min(int(top_k), m))
         top_idx = np.argsort(single_losses)[:k_use]
         weights[top_idx] = 1.0 / k_use
@@ -1261,23 +1271,7 @@ class DiverseEnsemble:
         if self.oof_raw_ is None or self.y_train_ is None:
             raise FalcataError("DiverseEnsemble must be fitted before calling select().")
         sig_scale = float(self.base_params.get("sigmoid", 1.0)) if self.task == "binary" else 1.0
-        oof_for_sel = self.oof_raw_ * sig_scale if sig_scale != 1.0 else self.oof_raw_
-        res = select_ensemble_weights(
-            oof_for_sel,
-            self.y_train_,
-            task=self.task,
-            method=method,
-            fold_ids=self.fold_ids_,
-            alphas=alphas,
-            top_k=top_k,
-            caruana_steps=caruana_steps,
-        )
-        self.selection_ = res
-        folded_intercept = (
-            (res.intercept / sig_scale) if (sig_scale != 1.0 and res.prediction_space == "raw") else res.intercept
-        )
 
-        t_comp = time.perf_counter()
         self.compressed_model_ = None
         self._compression_spec = None
         self.unified_booster_ = None
@@ -1288,58 +1282,70 @@ class DiverseEnsemble:
         self.oblique_prob_boosters_ = []
         selected_trees = 0
 
-        if res.prediction_space == "raw":
-            # Because raw and oblique families share ONE unified Dataset schema, all surviving
-            # families compile into ONE unified pruned native Booster.
-            all_bsts: List[Booster] = []
-            all_ws: List[float] = []
-            any_oblique = False
-            for idx, sp in enumerate(self.specs_):
-                w = float(res.weights[idx])
-                if w == 0.0:
-                    continue
-                if sp.oblique:
-                    any_oblique = True
-                fold_bsts = self.family_boosters_[idx]
-                per_fold_w = w / float(len(fold_bsts))
+        if method != "rank_mean":
+            # Single-launch native C++ selection + binary threshold optimization + pruned Booster merge!
+            t0 = time.perf_counter()
+            flat_bsts: List[Booster] = []
+            flat_fids: List[int] = []
+            for fam_idx, fold_bsts in enumerate(self.family_boosters_):
                 for b in fold_bsts:
-                    all_bsts.append(b)
-                    all_ws.append(per_fold_w)
-            self.selected_uses_oblique_ = any_oblique and self.oblique_pool_ is not None
-            if all_bsts:
-                self.unified_booster_ = merge_boosters(
-                    all_bsts,
-                    weights=all_ws,
-                    use_best_iteration=True,
-                    strided_members=False,
-                    intercept=folded_intercept,
-                )
-                selected_trees += self.unified_booster_.num_trees()
-            else:
-                # All weights are zero: compile an intercept-only 1-tree constant Booster so to_booster() succeeds.
-                template = next((bsts[0] for bsts in self.family_boosters_ if bsts), None)
-                if template is not None:
-                    self.unified_booster_ = merge_boosters(
-                        [template],
-                        weights=[0.0],
-                        use_best_iteration=False,
-                        strided_members=False,
-                        intercept=folded_intercept,
-                    )
+                    flat_bsts.append(b)
+                    flat_fids.append(fam_idx)
+            native = select_and_merge_ensemble(
+                self.oof_raw_,
+                self.y_train_,
+                task=self.task,
+                method=method,
+                sigmoid=sig_scale,
+                fold_ids=self.fold_ids_,
+                alphas=alphas,
+                top_k=top_k,
+                caruana_steps=caruana_steps,
+                fit_intercept=True,
+                threshold_metric=self.threshold_metric if (self.task == "binary" and self.y_train_.size > 0) else None,
+                threshold_beta=self.threshold_beta,
+                member_boosters=flat_bsts,
+                member_family_ids=flat_fids,
+                use_best_iteration=True,
+            )
+            dt_all = float(time.perf_counter() - t0)
+            res = SelectionResult(
+                method=method,
+                weights=native["weights"],
+                intercept=native["intercept"],
+                alpha=native["alpha"],
+                oof_metric=native["oof_metric"],
+                prediction_space=native["prediction_space"],
+                n_selected=int(np.sum(native["weights"] > 0.0)),
+                fit_time_s=dt_all,
+            )
+            self.selection_ = res
+            if native["threshold_stats"] is not None:
+                self.optimal_threshold_ = float(native["threshold_stats"]["threshold"])
+                self.threshold_stats_ = dict(native["threshold_stats"])
+
+            t_comp = time.perf_counter()
+            if res.prediction_space == "raw":
+                any_oblique = any(sp.oblique and float(res.weights[idx]) != 0.0 for idx, sp in enumerate(self.specs_))
+                self.selected_uses_oblique_ = any_oblique and self.oblique_pool_ is not None
+                self.unified_booster_ = native["merged_booster"]
+                if self.unified_booster_ is not None:
                     selected_trees += self.unified_booster_.num_trees()
-            if self.unified_booster_ is not None and self.oblique_pool_ is not None:
-                self.unified_booster_.set_oblique_pool(
-                    self.oblique_pool_,
-                    num_raw_features=self._n_raw_features,
-                    raw_col_indices=getattr(self, "_oblique_raw_col_indices", None),
-                    zero_terms=not self.selected_uses_oblique_,
-                )
-            if self.selected_uses_oblique_:
-                self.oblique_booster_ = self.unified_booster_
-            else:
-                self.raw_booster_ = self.unified_booster_
-        else:
-            # Probability/rank space: merge each surviving family's K folds into 1 family Booster.
+                    if self.oblique_pool_ is not None:
+                        self.unified_booster_.set_oblique_pool(
+                            self.oblique_pool_,
+                            num_raw_features=self._n_raw_features,
+                            raw_col_indices=getattr(self, "_oblique_raw_col_indices", None),
+                            zero_terms=not self.selected_uses_oblique_,
+                        )
+                if self.selected_uses_oblique_:
+                    self.oblique_booster_ = self.unified_booster_
+                else:
+                    self.raw_booster_ = self.unified_booster_
+                self.selected_trees_ = int(selected_trees)
+                self.timings_["compile_s"] = float(time.perf_counter() - t_comp)
+                return res
+            # Probability space: merge each surviving family's K folds into 1 family Booster.
             any_oblique = False
             for idx, sp in enumerate(self.specs_):
                 w = float(res.weights[idx])
@@ -1358,7 +1364,42 @@ class DiverseEnsemble:
                 else:
                     self.raw_prob_boosters_.append((fam_merged, w))
             self.selected_uses_oblique_ = any_oblique and self.oblique_pool_ is not None
+            self.selected_trees_ = int(selected_trees)
+            self.timings_["compile_s"] = float(time.perf_counter() - t_comp)
+            return res
 
+        # rank_mean diagnostic path
+        oof_for_sel = self.oof_raw_ * sig_scale if sig_scale != 1.0 else self.oof_raw_
+        res = select_ensemble_weights(
+            oof_for_sel,
+            self.y_train_,
+            task=self.task,
+            method=method,
+            fold_ids=self.fold_ids_,
+            alphas=alphas,
+            top_k=top_k,
+            caruana_steps=caruana_steps,
+        )
+        self.selection_ = res
+        t_comp = time.perf_counter()
+        any_oblique = False
+        for idx, sp in enumerate(self.specs_):
+            w = float(res.weights[idx])
+            if w == 0.0:
+                continue
+            fam_merged = merge_boosters(
+                self.family_boosters_[idx],
+                weights=[1.0 / len(self.family_boosters_[idx])] * len(self.family_boosters_[idx]),
+                use_best_iteration=True,
+                strided_members=False,
+            )
+            selected_trees += fam_merged.num_trees()
+            if sp.oblique:
+                any_oblique = True
+                self.oblique_prob_boosters_.append((fam_merged, w))
+            else:
+                self.raw_prob_boosters_.append((fam_merged, w))
+        self.selected_uses_oblique_ = any_oblique and self.oblique_pool_ is not None
         self.selected_trees_ = int(selected_trees)
         self.timings_["compile_s"] = float(time.perf_counter() - t_comp)
         if self.task == "binary" and self.y_train_.size > 0 and res.prediction_space != "rank":
