@@ -252,11 +252,12 @@ void FitCatCTRPoolAndTransform(const void* data,
       std::vector<double> col_var_1way(static_cast<size_t>(C), 0.0);
       {
         const int v1_threads = std::min<int>(nthreads, static_cast<int>(active_cats.size()));
+        const int64_t n_active = static_cast<int64_t>(active_cats.size());
         OMP_INIT_EX();
         #pragma omp parallel for num_threads(v1_threads) schedule(static)
-        for (size_t ai = 0; ai < active_cats.size(); ++ai) {
+        for (int64_t ai = 0; ai < n_active; ++ai) {
           OMP_LOOP_EX_BEGIN();
-          const int32_t ci = active_cats[ai];
+          const int32_t ci = active_cats[static_cast<size_t>(ai)];
           const uint32_t* col_ptr = encoded_cols[static_cast<size_t>(ci)].data();
           std::vector<KeyRow> kr(static_cast<size_t>(n_sub));
           int64_t idx = 0;
@@ -325,12 +326,13 @@ void FitCatCTRPoolAndTransform(const void* data,
         }
       }
       const int p_threads = std::min<int>(nthreads, static_cast<int>(cands.size()));
+      const int64_t n_cands = static_cast<int64_t>(cands.size());
       OMP_INIT_EX();
       #pragma omp parallel for num_threads(p_threads) schedule(dynamic, 1)
-      for (size_t pi = 0; pi < cands.size(); ++pi) {
+      for (int64_t pi = 0; pi < n_cands; ++pi) {
         OMP_LOOP_EX_BEGIN();
-        const int32_t a = cands[pi].a;
-        const int32_t b = cands[pi].b;
+        const int32_t a = cands[static_cast<size_t>(pi)].a;
+        const int32_t b = cands[static_cast<size_t>(pi)].b;
         const uint32_t* col_a = encoded_cols[static_cast<size_t>(a)].data();
         const uint32_t* col_b = encoded_cols[static_cast<size_t>(b)].data();
         std::vector<KeyRow> pkr(static_cast<size_t>(n_sub));
@@ -368,7 +370,7 @@ void FitCatCTRPoolAndTransform(const void* data,
         const double pen_b =
             (static_cast<double>(col_cards[static_cast<size_t>(b)]) > 0.35 * static_cast<double>(nrow)) ? 0.5 : 1.0;
         // Prefer strong 2-way interaction gain above single-column variance, breaking ties by total 2-way variance.
-        cands[pi].score = (gain + 0.1 * v2) * pen_a * pen_b;
+        cands[static_cast<size_t>(pi)].score = (gain + 0.1 * v2) * pen_a * pen_b;
         OMP_LOOP_EX_END();
       }
       OMP_THROW_EX();
