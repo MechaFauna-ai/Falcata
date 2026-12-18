@@ -94,6 +94,7 @@ void SerialTreeLearner::Init(const Dataset* train_data, bool is_constant_hessian
   // at least need 2 leaves
   max_cache_size = std::max(2, max_cache_size);
   max_cache_size = std::min(max_cache_size, config_->num_leaves);
+  const bool host_state_unused = HostGrowthStateUnused();
 
   // push split information for all leaves
   best_split_per_leaf_.resize(config_->num_leaves);
@@ -104,11 +105,13 @@ void SerialTreeLearner::Init(const Dataset* train_data, bool is_constant_hessian
   larger_leaf_splits_.reset(new LeafSplits(train_data_->num_data(), config_));
 
   // initialize data partition
-  data_partition_.reset(new DataPartition(num_data_, config_->num_leaves));
+  data_partition_.reset(new DataPartition(host_state_unused ? 0 : num_data_, config_->num_leaves));
   col_sampler_.SetTrainingData(train_data_);
   // initialize ordered gradients and hessians
-  ordered_gradients_.resize(num_data_);
-  ordered_hessians_.resize(num_data_);
+  if (!host_state_unused) {
+    ordered_gradients_.resize(num_data_);
+    ordered_hessians_.resize(num_data_);
+  }
 
   if (config_->use_quantized_grad && !IsCUDATreeLearner()) {
     gradient_discretizer_.reset(new GradientDiscretizer(config_->num_grad_quant_bins, config_->num_iterations, config_->seed, is_constant_hessian, config_->stochastic_rounding));
@@ -116,10 +119,12 @@ void SerialTreeLearner::Init(const Dataset* train_data, bool is_constant_hessian
   }
 
   GetShareStates(train_data_, is_constant_hessian, true);
-  histogram_pool_.DynamicChangeSize(train_data_,
-  share_state_->num_hist_total_bin(),
-  share_state_->feature_hist_offsets(),
-  config_, max_cache_size, config_->num_leaves);
+  if (!host_state_unused) {
+    histogram_pool_.DynamicChangeSize(train_data_,
+    share_state_->num_hist_total_bin(),
+    share_state_->feature_hist_offsets(),
+    config_, max_cache_size, config_->num_leaves);
+  }
   Log::Info("Number of data points in the train set: %d, number of used features: %d", num_data_, num_features_);
   if (CostEfficientGradientBoosting::IsEnable(config_)) {
     cegb_.reset(new CostEfficientGradientBoosting(this));
@@ -231,10 +236,12 @@ void SerialTreeLearner::ResetConfig(const Config* config) {
     // at least need 2 leaves
     max_cache_size = std::max(2, max_cache_size);
     max_cache_size = std::min(max_cache_size, config_->num_leaves);
-    histogram_pool_.DynamicChangeSize(train_data_,
-    share_state_->num_hist_total_bin(),
-    share_state_->feature_hist_offsets(),
-    config_, max_cache_size, config_->num_leaves);
+    if (!HostGrowthStateUnused()) {
+      histogram_pool_.DynamicChangeSize(train_data_,
+      share_state_->num_hist_total_bin(),
+      share_state_->feature_hist_offsets(),
+      config_, max_cache_size, config_->num_leaves);
+    }
 
     // push split information for all leaves
     best_split_per_leaf_.resize(config_->num_leaves);

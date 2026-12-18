@@ -324,6 +324,11 @@ inline CpuEnsembleTrainResult TrainEnsembleCPU(
     if (base_row_mult != nullptr) {
       ComposeRowMultCPU(row_mult.data(), base_row_mult, row_mult.data(), num_data);
     }
+    // checked here: the rows are materialized below, so GBDT never sees the multiplicities
+    if (st.config.trees_per_gradient > 1 && (sp.row_policy != RowMultPolicy::kAll || base_row_mult != nullptr)) {
+      Log::Fatal("FLC_EnsembleTrainCPU: member %d: trees_per_gradient > 1 is not supported with folds, row sampling "
+                 "or base_row_mult", m);
+    }
 
     // Collect active training rows, scaled weights, and effective positive training prior.
     std::vector<data_size_t> active_rows;

@@ -110,7 +110,7 @@ class RF : public GBDT {
     GBDT::ResetConfig(config);
     #ifdef USE_CUDA
     if (forest_trainer_ != nullptr) {
-      if (ForestBatchedUsable()) {
+      if (ForestGrowthUsable()) {
         forest_trainer_->ResetConfig(config_.get());
       } else {
         forest_trainer_.reset();
@@ -202,7 +202,7 @@ class RF : public GBDT {
     CHECK_EQ(gradients, nullptr);
     CHECK_EQ(hessians, nullptr);
     #ifdef USE_CUDA
-    if (!forest_rounds_.empty() || ForestBatchedUsable()) {
+    if (!forest_rounds_.empty() || ForestGrowthUsable()) {
       if (TrainOneIterForest()) {
         return false;
       }
@@ -561,47 +561,6 @@ class RF : public GBDT {
   }
 
   #ifdef USE_CUDA
-  /*!
-   * \brief cuda_plan key forest_batched: whether this training grows its rounds in groups (CUDAForestTrainer): one
-   *        CUDA device and the single-GPU learner, the device objective, bagging (or no row sampling), and nothing
-   *        that couples a tree to the trees grown before it on the same learner or to a sampler's shared stream
-   *        (CEGB's coupled feature penalty, per-node draws from the shared stream, compact prefill), no linear trees,
-   *        forced splits or vector leaves
-   */
-  bool ForestBatchedUsable() const {
-    const FalcataPlan& plan = FalcataPlan::Get();
-    const bool cegb = !(config_->cegb_tradeoff >= 1.0f && config_->cegb_penalty_split <= 0.0f &&
-                        config_->cegb_penalty_feature_coupled.empty() && config_->cegb_penalty_feature_lazy.empty());
-    const bool shared_stream_bynode = config_->feature_fraction_bynode < 1.0 &&
-      (!plan.level_bynode_masks || !config_->interaction_constraints_vector.empty());
-    // the device sampler keyed by the round (no state carried from one round's bag to the next): every round
-    // re-bags, or no round does; not by query, not balanced (the host sampler's stream)
-    const bool bagging = config_->bagging_freq > 0 && config_->bagging_fraction < 1.0;
-    const bool keyed_bags = !config_->bagging_by_query && config_->pos_bagging_fraction >= 1.0 &&
-      config_->neg_bagging_fraction >= 1.0 && (!bagging || config_->bagging_freq == 1);
-    // a round's out-of-bag rows are scored after the group is grown, against the original columns (see
-    // RestoreTrainOriginalColumnView); with every column in each tree's view any slot's view serves as well
-    const bool oob_view = config_->feature_fraction >= 1.0 ||
-      (train_data_->has_cuda_column_data() && train_data_->cuda_column_data()->has_original_column_view());
-    return plan.forest_batched && config_->device_type == std::string("cuda") && config_->num_gpu <= 1 && oob_view &&
-           boosting_on_gpu_ && config_->data_sample_strategy == std::string("bagging") && !config_->linear_tree &&
-           !(data_sample_strategy_ != nullptr && data_sample_strategy_->HasRowMult()) &&
-           config_->forcedsplits_filename.empty() && config_->tree_mode != std::string("vector_leaf") && !cegb &&
-           !shared_stream_bynode && keyed_bags && !(plan.compact_prefill && !plan.compact_prefill_dt) &&
-           CUDAForestTrainer::Supports(tree_learner_.get());
-  }
-
-  /*! \brief Put the train data's original per-column view back when a packed per-tree view is in force */
-  void RestoreTrainOriginalColumnView() const {
-    if (!train_data_->has_cuda_column_data()) {
-      return;
-    }
-    CUDAColumnData* columns = const_cast<CUDAColumnData*>(train_data_->cuda_column_data());
-    if (columns->packed_column_view_active() && columns->has_original_column_view()) {
-      columns->RestoreOriginalColumnView();
-    }
-  }
-
   /*!
    * \brief Train round iter_ from the trees grown ahead, growing the next group first when none are left (cuda_plan
    *        key forest_batched). Returns false when the group could not be grown in parallel (too little memory for a

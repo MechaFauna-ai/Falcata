@@ -276,7 +276,8 @@ CUDAEnsembleTrainer::CUDAEnsembleTrainer(const Dataset* train_data, const std::s
         Log::Fatal("CUDAEnsembleTrainer: unknown RowMultPolicy %d for member %zu.",
                    static_cast<int>(members[k].row_policy), k);
     }
-    ms.learning_rate = ms.is_rf ? 1.0 : ms.config.learning_rate;
+    GBDT::CheckTreesPerGradient(ms.config);
+    ms.learning_rate = ms.is_rf ? 1.0 : BatchedShrinkage(ms.config.learning_rate, ms.config.trees_per_gradient);
     members_.push_back(std::move(m_ptr));
   }
 
@@ -546,6 +547,10 @@ void CUDAEnsembleTrainer::InitMembers(const uint8_t* fold_ids, const uint8_t* ba
     CUDASUCCESS_OR_FATAL(cudaGetLastError());
 
     m.has_member_row_mult = (m.spec.row_policy != RowMultPolicy::kAll) || has_base_row_mult_;
+    if (m.has_member_row_mult && m.config.trees_per_gradient > 1) {
+      Log::Fatal("CUDAEnsembleTrainer: member %zu: trees_per_gradient > 1 is not supported with per-row multiplicities "
+                 "(folds, member row sampling or a base row_mult).", k);
+    }
 
     if (m.has_member_row_mult) {
       m.static_indices.Resize(static_cast<size_t>(num_data_));
@@ -1042,18 +1047,36 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
         DartDropForMember(&m, exec_stream);
       }
 
+      // trees_per_gradient > 1: the member keeps the gradients of its batch's first iteration (its own buffers: a
+      // member may change slots between iterations)
+      const int batch_size = m.config.trees_per_gradient;
+      if (batch_size > 1 && m.batch_grads.Size() < static_cast<size_t>(num_data_)) {
+        m.batch_grads.Resize(static_cast<size_t>(num_data_));
+        m.batch_hess.Resize(static_cast<size_t>(num_data_));
+        if (is_constant_hessian_) {
+          // the gradient kernel leaves a constant hessian alone: the slot's buffer of ones
+          CopyFromCUDADeviceToCUDADevice<score_t>(m.batch_hess.RawData(), slot_hess_[w].RawData(),
+                                                  static_cast<size_t>(num_data_), __FILE__, __LINE__);
+        }
+      }
+      CUDAVector<score_t>& grads = batch_size > 1 ? m.batch_grads : slot_grads_[w];
+      CUDAVector<score_t>& hess = batch_size > 1 ? m.batch_hess : slot_hess_[w];
       const double* grad_scores = m.is_rf ? nullptr : m.cuda_scores.RawDataReadOnly();
-      if (obj_kind_ == ObjKind::kRegressionL2) {
+      const bool reuse_gradients = batch_size > 1 && m.gradient_batch == m.trained_iters / batch_size;
+      m.gradient_batch = m.trained_iters / batch_size;
+      if (reuse_gradients) {
+        // nothing to compute
+      } else if (obj_kind_ == ObjKind::kRegressionL2) {
         EnsembleLaunchRegressionL2Gradients(
             grad_scores, cuda_labels_.RawDataReadOnly(), d_w, d_rm,
-            first_active, num_data_, slot_grads_[w].RawData(), slot_hess_[w].RawData(),
+            first_active, num_data_, grads.RawData(), hess.RawData(),
             !is_constant_hessian_, exec_stream, m.init_score);
       } else {
         EnsembleLaunchBinaryGradients(
             grad_scores, cuda_labels_.RawDataReadOnly(), d_w, d_rm,
             first_active, static_cast<double>(m.config.sigmoid), m.label_w_neg, m.label_w_pos,
             static_cast<double>(m.config.focal_gamma), num_data_,
-            slot_grads_[w].RawData(), slot_hess_[w].RawData(), exec_stream, m.init_score);
+            grads.RawData(), hess.RawData(), exec_stream, m.init_score);
       }
 
       // Set exact standalone per-member TreeCounters & column sample.
@@ -1070,7 +1093,7 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
       }
 
       const bool is_first_tree = m.trees.empty();
-      slot->StartTrainAsync(slot_grads_[w].RawDataReadOnly(), slot_hess_[w].RawDataReadOnly(),
+      slot->StartTrainAsync(grads.RawDataReadOnly(), hess.RawDataReadOnly(),
                             is_first_tree, /*retained_leaf_buf=*/nullptr, /*retained_leaf_size=*/0,
                             &states[static_cast<size_t>(i)]);
       active_step[static_cast<size_t>(i)] =

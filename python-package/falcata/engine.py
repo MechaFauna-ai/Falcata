@@ -1628,6 +1628,8 @@ def _try_batched_cuda_cv(
         for alias in _ConfigAliases.get("bagging_by_query"):
             if params.get(alias, False):
                 _reject("bagging_by_query=True is not supported")
+        if int(params.get("trees_per_gradient", 1)) > 1:
+            _reject("trees_per_gradient > 1 is not supported")
         for alias in _ConfigAliases.get("num_gpu"):
             if alias in params and int(params[alias]) > 1:
                 _reject("num_gpu > 1 is not supported")

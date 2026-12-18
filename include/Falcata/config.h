@@ -229,6 +229,16 @@ struct Config {
   // desc = in ``dart``, it also affects on normalization weights of dropped trees
   double learning_rate = 0.1;
 
+  // check = >0
+  // desc = number of boosting iterations grown on the same gradients and hessians (gradient-batched boosting)
+  // desc = ``1`` (default) computes new gradients for every iteration. With ``K > 1`` the gradients of one iteration are reused for the next ``K - 1``: every tree is a Newton step from the same point, and ``num_iterations`` still counts trees
+  // desc = each tree is shrunk by ``min(learning_rate, 1 / K)``, so a batch moves at most one full step along its average tree
+  // desc = the trees of a batch must differ: needs ``bagging_freq=1`` with a bagging fraction, ``feature_fraction``, ``feature_fraction_bynode``, ``extra_trees``, ``honest`` without ``honest_fixed_separation`` or ``split_axis=sparse_oblique`` (binary objectives: also ``pos_bagging_fraction`` / ``neg_bagging_fraction``)
+  // desc = only with ``boosting=gbdt``; not with a custom objective, GOSS, ``bagging_by_query``, ``row_mult``, ``tree_mode=vector_leaf`` or ``num_gpu>1``
+  // desc = a parameter reset keeps the current batch unless it changes the objective or ``trees_per_gradient``; the value is written to model files only when above ``1``
+  // [no-save]
+  int trees_per_gradient = 1;
+
   // default = 31
   // alias = num_leaf, max_leaves, max_leaf, max_leaf_nodes
   // check = >1
