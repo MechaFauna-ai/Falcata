@@ -131,6 +131,9 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
     forest_private_column_view_ = private_column_view;
     forest_row_data_source_ = row_data_source;
   }
+  /*! \brief A forest slot beside the booster's learner grows every tree on the device (Train never takes the host
+   *  loop): its Init skips the host rows, ordered gradients and histogram cache (SerialTreeLearner::Init) */
+  bool HostGrowthStateUnused() const override { return forest_slot_ && forest_row_data_source_ != nullptr; }
   // ---- cuda_plan key multiclass_concurrent: single-host-thread multi-stream concurrent multiclass rounds ----
   /*! \brief Before Init: mark a secondary multiclass slot. Shares immutable CUDARowData and slot 0's quant_ef
    *  residual buffer, and uses a private CUDAColumnData::InitViewOf, without disabling device_tree or
@@ -194,15 +197,10 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
       cuda_gradient_discretizer_->SetRandomSeed(seed);
     }
   }
-  /*! \brief Update extra_trees/cat_random_search split seed in-place without triggering a full ResetConfig. */
-  void SetExtraSeed(const int seed) {
-    if (cuda_best_split_finder_ != nullptr) {
-      cuda_best_split_finder_->SetExtraSeed(seed);
-    }
-  }
-  /*! \brief Lightweight member-switch reset when TreeLearnerConfigsMatch: clears per-chain prefill/leaf
-   *  hints and updates extra_seed without reallocating buffers or tearing down captured CUDA graphs. */
-  void PrepareReuseSameConfig(const int extra_seed) {
+  /*! \brief Lightweight member-switch rebind when two members share an identical tree-learner config key:
+   *  clears per-chain prefill/leaf hints, rebinds config_ and col_sampler_ (refreshing feature_fraction_seed),
+   *  and keeps histogram/partition allocations and captured CUDA graphs hot across same-family folds. */
+  void RebindSameShapeConfig(const Config* config) {
     InvalidatePrefillMeta();
     last_tree_num_leaves_ = 0;
     seq_eval_deferred_leaf_map_ = false;
@@ -211,7 +209,8 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
       cuda_data_partition_->EnsureLevelPartitioned();
       cuda_data_partition_->SetLeafMapZeroDead(false);
     }
-    SetExtraSeed(extra_seed);
+    config_ = config;
+    col_sampler_.SetConfig(config_);
   }
   /*! \brief Redirect this learner's subcomponents onto a private non-blocking execution stream and tree stream. */
   void EnableMulticlassStream();

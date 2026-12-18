@@ -1802,3 +1802,155 @@ def test_single_launch_select_and_merge_regression_and_binary():
         sel = ens_reg.select(method=meth)
         assert sel.n_selected >= 1
         np.testing.assert_allclose(ens_reg.predict(X), ens_reg.to_booster().predict(X), rtol=1e-10, atol=1e-10)
+
+
+@pytest.mark.parametrize("device_type", ["cpu", pytest.param("cuda", marks=cuda_only)])
+def test_tomek_exemption_applied_end_to_end_on_cv_members(device_type):
+    """Cross-fold Tomek exemptions actually restore exempted training rows for kFoldMask CV members."""
+    rng = np.random.default_rng(77)
+    n = 120
+    X = rng.normal(size=(n, 4)).astype(np.float32)
+    y = np.zeros(n, dtype=np.float32)
+    y[:12] = 1.0
+    fids = (np.arange(n) % 2).astype(np.uint8)
+    # Mark half the majority rows in fold 1 as dropped by a partner in fold 0.
+    base_rm = np.ones(n, dtype=np.uint8)
+    exempt_fold = np.full(n, 255, dtype=np.uint8)
+    dropped_in_fold1 = [i for i in range(12, n) if fids[i] == 1][:25]
+    base_rm[dropped_in_fold1] = 0
+    exempt_fold[dropped_in_fold1] = 0  # partner in fold 0 -> exempt when fold 0 is held out
+
+    base = {
+        "objective": "binary",
+        "device_type": device_type,
+        "learning_rate": 0.1,
+        "num_leaves": 15,
+        "min_data_in_leaf": 5,
+        "verbose": -1,
+    }
+    if device_type == "cuda":
+        base["cuda_plan"] = "auto,nonquant_deterministic:on"
+    # Member 0 holds out fold 0 (so all dropped_in_fold1 rows MUST be restored -> trains on all fold-1 rows!).
+    ens_exempt = flc.Ensemble(params=base, members=[{"seed": 1}, {"seed": 2}], num_boost_round=5).fit(
+        X,
+        y,
+        fold_ids=fids,
+        member_fold_ids=[0, 1],
+        base_row_mult=base_rm,
+        base_row_mult_exempt_fold=exempt_fold,
+        member_apply_base_row_mult=[True, True],
+        return_oof=True,
+        oof_raw_score=True,
+    )
+    # Reference for member 0 without any drops (since every dropped row in fold 1 is exempted when fold 0 is held out).
+    ens_all = flc.Ensemble(params=base, members=[{"seed": 1}, {"seed": 2}], num_boost_round=5).fit(
+        X,
+        y,
+        fold_ids=fids,
+        member_fold_ids=[0, 1],
+        return_oof=True,
+        oof_raw_score=True,
+    )
+    # Member 0 (holding out fold 0) must match training on all fold-1 rows identically!
+    assert ens_exempt.oof_predictions_ is not None
+    assert ens_all.oof_predictions_ is not None
+    fold0_mask = fids == 0
+    np.testing.assert_allclose(
+        ens_exempt.oof_predictions_[fold0_mask],
+        ens_all.oof_predictions_[fold0_mask],
+        rtol=1e-10,
+        atol=1e-10,
+    )
+    # Member 1 (holding out fold 1) sees fold 0 rows (none dropped), verify no crash & finite OOF.
+    assert np.all(np.isfinite(ens_exempt.oof_predictions_))
+
+
+@pytest.mark.parametrize("device_type", ["cpu", pytest.param("cuda", marks=cuda_only)])
+def test_mean_es_rejects_per_member_early_stopping_override(device_type):
+    """early_stopping_mode='mean' rejects per-member early_stopping_rounds overrides cleanly on CPU and CUDA."""
+    X, y = _make_imbalanced(n=200, f=5, minority=0.15, seed=19)
+    fids = (np.arange(len(y)) % 2).astype(np.uint8)
+    base = {"objective": "binary", "device_type": device_type, "num_leaves": 7, "verbose": -1}
+    with pytest.raises(flc.basic.FalcataError, match="incompatible with early_stopping_mode=mean"):
+        flc.Ensemble(params=base, members=[{}, {}], num_boost_round=10).fit(
+            X,
+            y,
+            fold_ids=fids,
+            member_fold_ids=[0, 1],
+            early_stopping_rounds=5,
+            early_stopping_mode="mean",
+            member_early_stopping_rounds=[5, 0],
+        )
+
+
+def test_rank_mean_skips_threshold_tuning_and_rejects_explicit_call():
+    """rank_mean operates on batch-normalized ranks, so auto threshold tuning is skipped and explicit calls raise."""
+    X, y = _make_imbalanced(n=400, f=6, minority=0.1, seed=29)
+    ens = flc.DiverseEnsemble(
+        preset="fast",
+        nfold=2,
+        num_boost_round=10,
+        early_stopping_rounds=0,
+        selector="rank_mean",
+        include_oblique=False,
+        device_type="cpu",
+        seed=3,
+    ).fit(X, y)
+    assert ens.threshold_stats_ is None
+    with pytest.raises(ValueError, match="rank-space"):
+        ens.optimize_threshold()
+
+
+@cuda_only
+def test_cuda_hot_slot_reuse_bynode_determinism_and_standalone_parity():
+    """Hot slot reuse across K > S (20 members > 16 slots) preserves per-fold feature_fraction_seed for bynode sampling."""
+    X, y = _make_synthetic(n=500, f=16, task="binary", seed=909)
+    nfold = 5
+    fids = (np.arange(len(y)) % nfold).astype(np.uint8)
+    base = {
+        "objective": "binary",
+        "device_type": "cuda",
+        "cuda_plan": "auto,nonquant_deterministic:on",
+        "learning_rate": 0.1,
+        "num_leaves": 15,
+        "max_depth": 5,
+        "min_data_in_leaf": 10,
+        "feature_fraction_bynode": 0.5,
+        "verbose": -1,
+    }
+    # 4 identical-shape families x 5 folds = 20 members > 16 max slots -> forces hot slot reuse with distinct seeds!
+    members = []
+    m_fids = []
+    m_grps = []
+    for g in range(4):
+        for f in range(nfold):
+            members.append(
+                {
+                    "feature_fraction_seed": 1000 + g * 100 + f,
+                    "bagging_seed": 2000 + g * 100 + f,
+                }
+            )
+            m_fids.append(f)
+            m_grps.append(g)
+
+    ens1 = flc.Ensemble(params=base, members=members, num_boost_round=12).fit(
+        X, y, fold_ids=fids, member_fold_ids=m_fids, member_oof_groups=m_grps, return_oof=True, oof_raw_score=True
+    )
+    ens2 = flc.Ensemble(params=base, members=members, num_boost_round=12).fit(
+        X, y, fold_ids=fids, member_fold_ids=m_fids, member_oof_groups=m_grps, return_oof=True, oof_raw_score=True
+    )
+    assert ens1.oof_predictions_ is not None
+    assert ens2.oof_predictions_ is not None
+    # Bit-exact across runs regardless of slot completion timing.
+    np.testing.assert_allclose(ens1.oof_predictions_, ens2.oof_predictions_, rtol=0.0, atol=1e-12)
+
+    # Last member (group 3, fold 4 — guaranteed to run on a reused slot!) must match standalone flc.train
+    # on the same Dataset + fold row_mult bit-identically!
+    ref_params = dict(base)
+    ref_params["feature_fraction_seed"] = 1000 + 3 * 100 + 4
+    ref_params["bagging_seed"] = 2000 + 3 * 100 + 4
+    tr_mask = fids != 4
+    ds_full = flc.Dataset(X, label=y, params=ref_params).construct()
+    bst_ref = flc.train(ref_params, ds_full, num_boost_round=12, row_mult=tr_mask.astype(np.uint8))
+    ref_val = bst_ref.predict(X[~tr_mask], raw_score=True)
+    np.testing.assert_allclose(ens1.oof_predictions_[3, ~tr_mask], ref_val, rtol=1e-10, atol=1e-10)

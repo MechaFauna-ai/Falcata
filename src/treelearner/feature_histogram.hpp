@@ -1242,9 +1242,10 @@ class HistogramPool {
   }
 
   void ResetConfig(const Dataset* train_data, const Config* config) {
-    if (train_data->num_features() == 0) {
+    if (train_data->num_features() == 0 || feature_metas_.empty()) {
       // nothing to re-point: a dataset without usable features has no histograms (training
-      // makes constant trees), and a parameter reset must not fail on it
+      // makes constant trees), and a parameter reset must not fail on it; nor has a pool its learner never filled
+      // (SerialTreeLearner::HostGrowthStateUnused)
       return;
     }
     const Config* old_config = feature_metas_[0].config;

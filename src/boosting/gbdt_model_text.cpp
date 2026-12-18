@@ -1190,6 +1190,13 @@ std::string GBDT::FormatLoadedParameter() const {
         param_dump.replace(pos, from.size(), "[device_type: cpu]");
       }
     }
+    if (config_->trees_per_gradient > 1) {
+      // a [no-save] parameter, written only when it shaped the trees: refit needs their shrinkage
+      if (!param_dump.empty() && param_dump.back() != '\n') {
+        param_dump += '\n';
+      }
+      param_dump += "[trees_per_gradient: " + std::to_string(config_->trees_per_gradient) + "]\n";
+    }
     return param_dump;
   }
   return loaded_parameter_;
@@ -1434,15 +1441,19 @@ std::unique_ptr<GBDT> GBDT::BuildMergedEnsemble(
       }
       merged->models_.resize(jobs.size());
       const int nthreads = (jobs.size() >= 256) ? OMP_NUM_THREADS() : 1;
+      OMP_INIT_EX();
       #pragma omp parallel for num_threads(nthreads) schedule(static)
       for (int64_t idx = 0; idx < static_cast<int64_t>(jobs.size()); ++idx) {
+        OMP_LOOP_EX_BEGIN();
         const MergeJob& job = jobs[static_cast<size_t>(idx)];
         std::unique_ptr<Tree> copy = members[job.member_idx]->models_[job.tree_idx]->Clone();
         if (job.eff_w != 1.0) {
           copy->Shrinkage(job.eff_w);
         }
         merged->models_[static_cast<size_t>(idx)] = std::move(copy);
+        OMP_LOOP_EX_END();
       }
+      OMP_THROW_EX();
       if (intercept != 0.0) {
         merged->models_[0]->AddBias(intercept);
       }
@@ -1458,8 +1469,10 @@ std::unique_ptr<GBDT> GBDT::BuildMergedEnsemble(
     const size_t total_strided = max_iters * static_cast<size_t>(K);
     merged->models_.resize(total_strided);
     const int nthreads = (total_strided >= 256) ? OMP_NUM_THREADS() : 1;
+    OMP_INIT_EX();
     #pragma omp parallel for num_threads(nthreads) schedule(static)
     for (int64_t pos = 0; pos < static_cast<int64_t>(total_strided); ++pos) {
+      OMP_LOOP_EX_BEGIN();
       const size_t it = static_cast<size_t>(pos) / static_cast<size_t>(K);
       const int k = static_cast<int>(static_cast<size_t>(pos) % static_cast<size_t>(K));
       const size_t n_trees = member_tree_counts[static_cast<size_t>(k)];
@@ -1474,7 +1487,9 @@ std::unique_ptr<GBDT> GBDT::BuildMergedEnsemble(
         pad->AsConstantTree(0.0, 1);
         merged->models_[static_cast<size_t>(pos)] = std::move(pad);
       }
+      OMP_LOOP_EX_END();
     }
+    OMP_THROW_EX();
   }
 
   merged->num_iteration_for_pred_ =

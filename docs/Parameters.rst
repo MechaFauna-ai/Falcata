@@ -224,6 +224,20 @@ Core Parameters
 
    -  in ``dart``, it also affects on normalization weights of dropped trees
 
+-  ``trees_per_gradient`` :raw-html:`<a id="trees_per_gradient" title="Permalink to this parameter" href="#trees_per_gradient">&#x1F517;&#xFE0E;</a>`, default = ``1``, type = int, constraints: ``trees_per_gradient > 0``
+
+   -  number of boosting iterations grown on the same gradients and hessians (gradient-batched boosting)
+
+   -  ``1`` (default) computes new gradients for every iteration. With ``K > 1`` the gradients of one iteration are reused for the next ``K - 1``: every tree is a Newton step from the same point, and ``num_iterations`` still counts trees
+
+   -  each tree is shrunk by ``min(learning_rate, 1 / K)``, so a batch moves at most one full step along its average tree
+
+   -  the trees of a batch must differ: needs ``bagging_freq=1`` with a bagging fraction, ``feature_fraction``, ``feature_fraction_bynode``, ``extra_trees``, ``honest`` without ``honest_fixed_separation`` or ``split_axis=sparse_oblique`` (binary objectives: also ``pos_bagging_fraction`` / ``neg_bagging_fraction``)
+
+   -  only with ``boosting=gbdt``; not with a custom objective, GOSS, ``bagging_by_query``, ``row_mult``, ``tree_mode=vector_leaf`` or ``num_gpu>1``
+
+   -  a parameter reset keeps the current batch unless it changes the objective or ``trees_per_gradient``; the value is written to model files only when above ``1``
+
 -  ``num_leaves`` :raw-html:`<a id="num_leaves" title="Permalink to this parameter" href="#num_leaves">&#x1F517;&#xFE0E;</a>`, default = ``31``, type = int, aliases: ``num_leaf``, ``max_leaves``, ``max_leaf``, ``max_leaf_nodes``, constraints: ``1 < num_leaves <= 131072``
 
    -  max number of leaves in one tree

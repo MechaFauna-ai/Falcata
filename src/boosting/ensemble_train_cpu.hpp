@@ -297,10 +297,23 @@ inline CpuEnsembleTrainResult TrainEnsembleCPU(
     const auto& sp = specs[static_cast<size_t>(m)];
     auto& st = members[static_cast<size_t>(m)];
     st.max_iters = (sp.max_iterations > 0) ? std::min(sp.max_iterations, num_iterations) : num_iterations;
+    if (early_stopping_mode == 1 && sp.early_stopping_rounds >= 0 &&
+        sp.early_stopping_rounds != early_stopping_rounds) {
+      Log::Fatal("FLC_EnsembleTrainCPU: member %d sets per-member early_stopping_rounds=%d, which is "
+                 "incompatible with early_stopping_mode=mean (global early_stopping_rounds=%d); use per_fold mode.",
+                 m, sp.early_stopping_rounds, early_stopping_rounds);
+    }
     st.eff_es_rounds = (sp.early_stopping_rounds >= 0) ? sp.early_stopping_rounds : early_stopping_rounds;
     st.eff_valid_metric_kind = (sp.valid_metric_kind >= 0) ? sp.valid_metric_kind : valid_metric_kind;
     if (st.eff_valid_metric_kind < 0 || st.eff_valid_metric_kind > 5) {
       Log::Fatal("FLC_EnsembleTrainCPU: member %d invalid valid_metric_kind %d", m, st.eff_valid_metric_kind);
+    }
+    if (sp.valid_metric_kind >= 0) {
+      const bool vmk_is_reg = (st.eff_valid_metric_kind <= 1);
+      if (vmk_is_reg == base_is_bin) {
+        Log::Fatal("FLC_EnsembleTrainCPU: member %d valid_metric_kind %d incompatible with ensemble objective",
+                   m, st.eff_valid_metric_kind);
+      }
     }
     if (st.eff_es_rounds > 0) {
       any_member_es = true;
@@ -439,6 +452,11 @@ inline CpuEnsembleTrainResult TrainEnsembleCPU(
                                  use_base ? base_exempt_fold : nullptr,
                                  num_data);
     }
+    // checked here: the rows are materialized below, so GBDT never sees the multiplicities
+    if (st.config.trees_per_gradient > 1 && (sp.row_policy != RowMultPolicy::kAll || base_row_mult != nullptr)) {
+      Log::Fatal("FLC_EnsembleTrainCPU: member %d: trees_per_gradient > 1 is not supported with folds, row sampling "
+                 "or base_row_mult", m);
+    }
 
     // Collect active training rows, scaled weights, and effective positive training prior.
     std::vector<data_size_t> active_rows;
@@ -474,14 +492,10 @@ inline CpuEnsembleTrainResult TrainEnsembleCPU(
     if (st.is_binary && class_counts != nullptr) {
       double lw_pos = 1.0;
       double lw_neg = 1.0;
-      if (st.config.is_unbalance && cnt_pos > 0 && cnt_neg > 0) {
-        if (cnt_pos > cnt_neg) {
-          lw_neg = static_cast<double>(cnt_pos) / static_cast<double>(cnt_neg);
-        } else {
-          lw_pos = static_cast<double>(cnt_neg) / static_cast<double>(cnt_pos);
-        }
-      }
-      lw_pos *= static_cast<double>(st.config.scale_pos_weight);
+      ComputeBinaryLabelWeights(
+          st.config.is_unbalance, static_cast<double>(st.config.scale_pos_weight),
+          static_cast<double>(st.config.focal_alpha), cnt_pos, cnt_neg,
+          &lw_pos, &lw_neg);
       double eff_prior = st.train_prior;
       if (st.config.focal_alpha < 0.0 && (lw_pos != 1.0 || lw_neg != 1.0)) {
         const double wp = lw_pos * st.train_prior;
@@ -490,7 +504,8 @@ inline CpuEnsembleTrainResult TrainEnsembleCPU(
           eff_prior = wp / (wp + wn);
         }
       }
-      const double true_prior = class_counts->UnresampledTrainingPrior(cv_member ? sp.fold_id : -1);
+      const double unresampled = class_counts->UnresampledTrainingPrior(cv_member ? sp.fold_id : -1);
+      const double true_prior = (unresampled > 0.0 && unresampled < 1.0) ? unresampled : st.train_prior;
       st.val_score_offset = ComputePriorOddsOffset(true_prior, eff_prior, static_cast<double>(st.config.sigmoid));
     }
 

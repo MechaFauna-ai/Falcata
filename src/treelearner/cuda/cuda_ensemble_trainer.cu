@@ -412,6 +412,7 @@ __global__ void EnsembleMemberRowMultStatsKernel(
     const data_size_t num_data,
     const int is_binary,
     EnsembleMemberInitStats* __restrict__ out_stats) {
+  static_assert(kEnsembleBlock == 256, "Second-stage warp reduction assumes 8 warps (kEnsembleBlock == 256).");
   __shared__ double s_sum_l[kEnsembleBlock / 32];
   __shared__ double s_sum_w[kEnsembleBlock / 32];
   __shared__ uint32_t s_pos[kEnsembleBlock / 32];

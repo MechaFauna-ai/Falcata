@@ -1296,9 +1296,17 @@ FALCATA_C_EXPORT int FLC_EnsembleTrainCUDA(
  *                          When non-null and ``num_oof_groups > 1``, ``out_oof_preds`` receives a row-major
  *                          ``(num_oof_groups, num_data)`` OOF matrix.
  * \param num_oof_groups Number of OOF output rows (``<= 1`` for legacy 1-D ``num_data`` output).
+ * \param member_apply_base_row_mult Optional length-K uint8 flags (non-zero applies ``base_row_mult`` to member k;
+ *                                   nullptr applies ``base_row_mult`` to all members when provided)
+ * \param member_early_stopping_rounds Optional length-K per-member patience overrides (< 0 inherits
+ *                                     ``early_stopping_rounds``; 0 disables ES for that member)
+ * \param member_valid_metric_kinds Optional length-K per-member validation metric kind overrides (< 0 inherits
+ *                                  ``valid_metric_kind``)
  * \param fold_ids Optional uint8 array of length num_data assigning each row to a CV fold (nullable)
  * \param base_row_mult Optional uint8 array of length num_data composed into every member's row_mult
  *        (e.g. Tomek Links keep mask from FLC_FindTomekLinks; nullable)
+ * \param base_row_mult_exempt_fold Optional uint8 array of length num_data recording per-row exempt fold IDs
+ *                                  (255 = no exemption; prevents held-out-label-driven removals)
  * \param shared_feature_sampling Non-zero to share feature_fraction mask across members per iteration
  * \param num_iterations Global maximum boosting iterations
  * \param early_stopping_rounds Patience rounds (0 disables early stopping)
@@ -1531,8 +1539,15 @@ FALCATA_C_EXPORT int FLC_EnsembleTrainCPU(
  *                          When non-null and ``num_oof_groups > 1``, ``out_oof_preds`` receives a row-major
  *                          ``(num_oof_groups, num_data)`` OOF matrix.
  * \param num_oof_groups Number of OOF output rows (``<= 1`` for legacy 1-D ``num_data`` output).
+ * \param member_apply_base_row_mult Optional length-K uint8 flags (non-zero applies ``base_row_mult`` to member k;
+ *                                   nullptr applies ``base_row_mult`` to all members when provided)
+ * \param member_early_stopping_rounds Optional length-K per-member patience overrides (< 0 inherits
+ *                                     ``early_stopping_rounds``; 0 disables ES for that member)
+ * \param member_valid_metric_kinds Optional length-K per-member validation metric kind overrides (< 0 inherits
+ *                                  ``valid_metric_kind``)
  * \param fold_ids Optional length-N uint8 fold assignments for CV holdout & OOF
  * \param base_row_mult Optional length-N uint8 base row multiplicities composed with member policies
+ * \param base_row_mult_exempt_fold Optional length-N uint8 per-row exempt fold IDs (255 = no exemption)
  * \param num_iterations Maximum boosting iterations (> 0)
  * \param early_stopping_rounds Early stopping patience (0 disables early stopping)
  * \param early_stopping_mode 0 = none, 1 = mean across folds, 2 = per fold
@@ -1718,8 +1733,24 @@ FALCATA_C_EXPORT int FLC_FitCaruanaGreedy(
 /*!
  * \brief Native C++ cross-validated alpha selection + final fit for Non-Negative Ridge / Logistic selectors.
  *
+ * \param X Row-major ``(n_rows, n_models)`` OOF prediction matrix
+ * \param y Length-``n_rows`` target vector
+ * \param sample_weight Optional length-``n_rows`` non-negative sample weights (nullable)
+ * \param fold_ids Optional length-``n_rows`` uint8 CV fold IDs (nullable)
+ * \param n_rows Number of rows (> 0)
+ * \param n_models Number of candidate models (> 0)
  * \param solver_kind 0 = nn_ridge, 1 = nn_ridge_simplex, 2 = nn_logistic, 3 = nn_logistic_simplex
  * \param eval_space 0 = MSE, 1 = binary logloss on probabilities, 2 = binary logloss on raw margins
+ * \param alphas Length-``num_alphas`` array of non-negative L2 regularization values
+ * \param num_alphas Number of candidate alpha values (> 0)
+ * \param fit_intercept Non-zero to fit an additive intercept term
+ * \param max_iter Maximum solver iterations per fit
+ * \param tol Convergence tolerance
+ * \param num_threads Number of OpenMP threads (<= 0 uses default)
+ * \param[out] out_weights Pre-allocated length-``n_models`` array receiving fitted non-negative weights
+ * \param[out] out_intercept Optional output receiving fitted intercept
+ * \param[out] out_best_alpha Optional output receiving selected alpha value
+ * \param[out] out_cv_loss Optional output receiving best cross-validated loss
  * \return 0 when succeed, -1 when failure happens
  */
 FALCATA_C_EXPORT int FLC_SelectEnsembleWeightsCV(
@@ -1745,8 +1776,16 @@ FALCATA_C_EXPORT int FLC_SelectEnsembleWeightsCV(
 /*!
  * \brief Exact O(N log N) decision threshold optimizer for binary scores or probabilities.
  *
+ * \param scores Length-``n_rows`` finite scores or probabilities
+ * \param y Length-``n_rows`` binary labels (> 0 treated as positive)
+ * \param sample_weight Optional length-``n_rows`` non-negative sample weights (nullable)
+ * \param n_rows Number of rows (> 0)
  * \param metric_kind 0 = F1, 1 = F-beta, 2 = Youden-J (TPR - FPR), 3 = MCC
  * \param beta Positive beta parameter (used when ``metric_kind == 1``)
+ * \param[out] out_threshold Output receiving optimal decision threshold
+ * \param[out] out_best_score Optional output receiving optimal metric score
+ * \param[out] out_precision Optional output receiving precision at ``*out_threshold``
+ * \param[out] out_recall Optional output receiving recall at ``*out_threshold``
  * \return 0 when succeed, -1 when failure happens
  */
 FALCATA_C_EXPORT int FLC_OptimizeBinaryThreshold(
@@ -1769,10 +1808,33 @@ FALCATA_C_EXPORT int FLC_OptimizeBinaryThreshold(
  * selector operates in raw/additive space) compiles surviving non-zero-weight boosters into ONE pruned
  * native ``BoosterHandle`` with OpenMP-parallel tree cloning.
  *
+ * \param oof_raw Row-major ``(n_rows, n_families)`` raw-margin OOF matrix
+ * \param y Length-``n_rows`` target vector
+ * \param sample_weight Optional length-``n_rows`` non-negative sample weights (nullable)
+ * \param fold_ids Optional length-``n_rows`` uint8 CV fold IDs for alpha selection (nullable)
+ * \param n_rows Number of rows (> 0)
+ * \param n_families Number of candidate families (> 0)
+ * \param is_binary Non-zero for binary classification, 0 for regression
+ * \param sigmoid Binary sigmoid scaling factor (> 0; defaults to 1.0)
  * \param method_kind 0=best, 1=mean, 2=prob_mean, 3=top_k, 4=caruana, 5=caruana_auc, 6=caruana_pr_auc,
  *                    7=nn_ridge, 8=nn_ridge_simplex, 9=nn_logistic, 10=nn_logistic_simplex
+ * \param alphas Optional length-``num_alphas`` regularization grid (nullable for default grid)
+ * \param num_alphas Number of alpha candidates (0 uses default grid)
+ * \param top_k Number of top families for ``method_kind == 3``
+ * \param caruana_steps Greedy selection steps for ``method_kind`` in ``[4, 6]``
+ * \param fit_intercept Non-zero to fit an additive intercept term
  * \param threshold_metric -1=skip, 0=F1, 1=F-beta, 2=Youden-J, 3=MCC (binary only)
- * \param[out] out_pred_space 0=raw (additive margin/regression), 1=prob (probability space)
+ * \param threshold_beta Positive beta parameter for F-beta threshold optimization
+ * \param member_handles Optional length-``num_members`` array of trained Booster handles to merge
+ * \param member_family_ids Optional length-``num_members`` family index ``[0, n_families)`` per member
+ * \param member_num_iterations Optional length-``num_members`` tree caps (<= 0 uses all trees; nullable)
+ * \param num_members Number of trained member boosters (0 skips merge)
+ * \param num_threads Number of OpenMP threads (<= 0 uses default)
+ * \param[out] out_weights Pre-allocated length-``n_families`` array receiving fitted family weights
+ * \param[out] out_intercept Optional output receiving fitted intercept
+ * \param[out] out_best_alpha Optional output receiving selected alpha (NaN if non-CV method)
+ * \param[out] out_oof_loss Optional output receiving combined OOF metric (RMSE or binary logloss)
+ * \param[out] out_pred_space Optional output: 0=raw (additive margin/regression), 1=prob (probability space)
  * \param[out] out_threshold_stats Optional 4-double buffer ``[threshold, score, precision, recall]``
  * \param[out] out_merged_booster Optional output merged Booster handle (set to nullptr when not raw space)
  * \return 0 when succeed, -1 when failure happens
@@ -3922,11 +3984,11 @@ FALCATA_C_EXPORT int FLC_FindTomekLinks(const float* X,
                                         double* out_elapsed_ms);
 
 /*!
- * \brief CV-clean single-pass Tomek Links detector on GPU or CPU.
+ * \brief Single-pass Tomek Links detector on GPU or CPU with cross-fold exemption tracking.
  *
  * Identical to ``FLC_FindTomekLinks``, plus when ``fold_ids`` and ``out_exempt_fold`` are non-NULL,
  * records the partner's fold in ``out_exempt_fold[q]`` for cross-fold dropped rows (255 = none) so
- * CV members never drop a training row solely because of a held-out fold partner.
+ * CV members never suffer held-out-label-driven removals (note: does not re-run 1-NN per fold).
  */
 FALCATA_C_EXPORT int FLC_FindTomekLinksCV(const float* X,
                                           const float* y,

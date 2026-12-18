@@ -21,7 +21,8 @@ set -u -o pipefail
 
 REPO="${FALCATA_REPO:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)}"
 LOGDIR="$HOME/.cache/falcata-gates"
-LOG="$LOGDIR/nightly-$(date +%F).log"
+NIGHTLY_WINDOW="$(date +%F)"
+LOG="$LOGDIR/nightly-$NIGHTLY_WINDOW.log"
 VENV="$REPO/.gates-venv/bin/python"
 mkdir -p "$LOGDIR"
 
@@ -60,7 +61,7 @@ case "$PERF_SEED_RUNS" in
   *) abort "FALCATA_PERF_SEED_RUNS must be 1, 2 or 3" ;;
 esac
 PERF_BASELINE="${FALCATA_PERF_BASELINE:-$LOGDIR/bench_baseline.json}"
-log "policy=strict-gpuq job=$GPUQ_JOB_ID contention_log=$GPUQ_CONTENTION_LOG baseline=$PERF_BASELINE seed_runs=$PERF_SEED_RUNS warn=4% fail=8% repeat=2"
+log "policy=strict-gpuq job=$GPUQ_JOB_ID contention_log=$GPUQ_CONTENTION_LOG baseline=$PERF_BASELINE seed_runs=$PERF_SEED_RUNS perf_gate_schema=1 warn=4% fail=8% repeat=2"
 
 cd "$REPO" || abort "repo not found at $REPO"
 
@@ -150,15 +151,19 @@ step "nibble packed columns" "$VENV" tests/gates/nibble_validate.py
 # per-leaf occupancy when the training matrix is routed through the
 # serialized model. This is the CUDA fixedpoint production path.
 step "leaf integrity + round trip" "$VENV" tests/gates/leaf_integrity.py
-# Explicit recovery bootstrap only; every pass measures the bench independently.
+# Extra recovery passes check the bench again but share the same nightly window.
 # A failed bench must not let stale results seed history. The parent owns staged
 # history publication after the whole strict job finishes without contention.
 for ((perf_pass=1; perf_pass<=PERF_SEED_RUNS; perf_pass++)); do
   log "perf history pass $perf_pass/$PERF_SEED_RUNS"
+  repeat_option=()
+  if ((perf_pass > 1)); then
+    repeat_option=(--recovery-repeat)
+  fi
   if step "bench tier" "$VENV" tests/gates/bench_tier.py --out tests/gates/bench_results.json; then
     step "perf gate" "$VENV" tests/gates/perf_gate.py --gpuq-strict \
       --results tests/gates/bench_results.json \
-      --baseline-file "$PERF_BASELINE" --warn-pct 4 --fail-pct 8 --record
+      --baseline-file "$PERF_BASELINE" --nightly-window "$NIGHTLY_WINDOW" "${repeat_option[@]}" --warn-pct 4 --fail-pct 8 --record
   fi
 done
 

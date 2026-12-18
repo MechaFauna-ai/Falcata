@@ -147,14 +147,15 @@ inline double ComputeNegPRAUC(const double* scores,
                               const double* sample_weight,
                               int64_t n,
                               std::vector<int64_t>* order_buf) {
-  order_buf->resize(static_cast<size_t>(n));
-  std::iota(order_buf->begin(), order_buf->end(), 0);
-  std::sort(order_buf->begin(), order_buf->end(), [scores](int64_t a, int64_t b) {
-    return scores[a] > scores[b];
-  });
   double total_pos = 0.0;
   for (int64_t i = 0; i < n; ++i) {
+    if (!std::isfinite(scores[i])) {
+      Log::Fatal("ComputeNegPRAUC: scores[%" PRId64 "] must be finite, got %g", i, scores[i]);
+    }
     const double wi = (sample_weight != nullptr) ? sample_weight[i] : 1.0;
+    if (!std::isfinite(wi) || wi < 0.0) {
+      Log::Fatal("ComputeNegPRAUC: sample_weight[%" PRId64 "] must be finite and >= 0, got %g", i, wi);
+    }
     if (y[i] > 0.0) {
       total_pos += wi;
     }
@@ -162,6 +163,11 @@ inline double ComputeNegPRAUC(const double* scores,
   if (total_pos <= 0.0) {
     return 1.0;
   }
+  order_buf->resize(static_cast<size_t>(n));
+  std::iota(order_buf->begin(), order_buf->end(), 0);
+  std::sort(order_buf->begin(), order_buf->end(), [scores](int64_t a, int64_t b) {
+    return scores[a] > scores[b];
+  });
   double tp = 0.0;
   double fp = 0.0;
   double ap = 0.0;
@@ -560,8 +566,13 @@ inline void FitNonNegativeLogisticCore(const double* X,
       }
     } else {
       std::fill(t_loss.begin(), t_loss.end(), 0.0);
+      int actual_threads = 1;
       #pragma omp parallel num_threads(eff_threads)
       {
+        #pragma omp single
+        {
+          actual_threads = omp_get_num_threads();
+        }
         const int tid = omp_get_thread_num();
         double lloss = 0.0;
         double* lg = t_g[static_cast<size_t>(tid)].data();
@@ -575,7 +586,7 @@ inline void FitNonNegativeLogisticCore(const double* X,
         }
         t_loss[static_cast<size_t>(tid)] = lloss;
       }
-      for (int t = 0; t < eff_threads; ++t) {
+      for (int t = 0; t < actual_threads; ++t) {
         f_val += t_loss[static_cast<size_t>(t)];
         const double* lg = t_g[static_cast<size_t>(t)].data();
         const double* lH = t_H[static_cast<size_t>(t)].data();
@@ -1174,6 +1185,10 @@ inline void SelectEnsembleWeightsCV(const double* X,
   if (solver_kind < 0 || solver_kind > 3) {
     Log::Fatal("FLC_SelectEnsembleWeightsCV: invalid solver_kind %d (expected 0..3)", solver_kind);
   }
+  if (eval_space < 0 || eval_space > 2) {
+    Log::Fatal("FLC_SelectEnsembleWeightsCV: invalid eval_space %d (expected 0=mse, 1=prob_logloss, 2=raw_logloss)",
+               eval_space);
+  }
   const bool is_logistic = (solver_kind >= 2);
   const bool simplex = (solver_kind == 1 || solver_kind == 3);
   const size_t M = static_cast<size_t>(n_models);
@@ -1284,7 +1299,10 @@ inline void SelectEnsembleWeightsCV(const double* X,
         }
 
         // Accumulate per-fold centered raw Gram G_f, c_f, dx_sum_f, dy_sum_f, w_f in ONE OpenMP pass.
-        const int g_threads = (n_rows >= 4096) ? nthreads : 1;
+        // Cap g_threads so per-thread Gram buffers stay <= 32 MiB even for large F or M.
+        const size_t gram_bytes_per_thread = std::max<size_t>(1, F * M * M * sizeof(double));
+        const int max_mem_threads = std::max<int>(1, static_cast<int>((32ULL << 20) / gram_bytes_per_thread));
+        const int g_threads = (n_rows >= 4096) ? std::min(nthreads, max_mem_threads) : 1;
         std::vector<std::vector<double>> t_Gf(static_cast<size_t>(g_threads), std::vector<double>(F * M * M, 0.0));
         std::vector<std::vector<double>> t_cf(static_cast<size_t>(g_threads), std::vector<double>(F * M, 0.0));
         std::vector<std::vector<double>> t_dxf(static_cast<size_t>(g_threads), std::vector<double>(F * M, 0.0));
@@ -1354,38 +1372,57 @@ inline void SelectEnsembleWeightsCV(const double* X,
           val_rows[static_cast<size_t>(fold_to_idx[fold_ids[i]])].push_back(i);
         }
 
-        // Solve all F folds x num_alphas in parallel across folds directly from O(M^2) Gram subtraction!
+        // Solve all F folds x num_alphas in parallel across folds by summing the F-1 training folds' Gram matrices
+        // directly (avoids floating-point subtraction cancellation when a fold holds all weight).
         std::vector<double> fold_alpha_loss(F * static_cast<size_t>(num_alphas), 0.0);
         std::vector<double> fold_alpha_w(F * static_cast<size_t>(num_alphas), 0.0);
+        std::vector<uint8_t> fold_usable(F, 0u);
         const int f_threads = std::min<int>(nthreads, static_cast<int>(F));
         #pragma omp parallel for num_threads(f_threads) schedule(static)
         for (int fi_i = 0; fi_i < static_cast<int>(F); ++fi_i) {
           const size_t fi = static_cast<size_t>(fi_i);
-          const double tr_w = total_w - w_f[fi];
+          double tr_w = 0.0;
+          for (size_t fj = 0; fj < F; ++fj) {
+            if (fj != fi) tr_w += w_f[fj];
+          }
           if (!(tr_w > 0.0)) continue;
+          fold_usable[fi] = 1u;
           const double inv_tr_w = 1.0 / tr_w;
           std::vector<double> tr_dx_mean(M, 0.0);
           std::vector<double> tr_x_mean(M, 0.0);
           double tr_dy_mean = 0.0;
           double tr_y_mean = 0.0;
           if (fit_intercept) {
-            // Since global centered sum(dx) == 0 and sum(dy) == 0, sum_tr(dx) = -dx_f[fi], sum_tr(dy) = -dy_f[fi].
-            tr_dy_mean = -dy_f[fi] * inv_tr_w;
+            double sum_dy = 0.0;
+            for (size_t fj = 0; fj < F; ++fj) {
+              if (fj == fi) continue;
+              sum_dy += dy_f[fj];
+              const double* dxfj = dx_f.data() + fj * M;
+              for (size_t j = 0; j < M; ++j) tr_dx_mean[j] += dxfj[j];
+            }
+            tr_dy_mean = sum_dy * inv_tr_w;
             tr_y_mean = g_y_mean + tr_dy_mean;
             for (size_t j = 0; j < M; ++j) {
-              tr_dx_mean[j] = -dx_f[fi * M + j] * inv_tr_w;
+              tr_dx_mean[j] *= inv_tr_w;
               tr_x_mean[j] = g_x_mean[j] + tr_dx_mean[j];
             }
           }
           std::vector<double> G_tr(M * M, 0.0);
           std::vector<double> c_tr(M, 0.0);
-          const double* Gf = G_f.data() + fi * M * M;
-          const double* cf = c_f.data() + fi * M;
+          for (size_t fj = 0; fj < F; ++fj) {
+            if (fj == fi) continue;
+            const double* Gfj = G_f.data() + fj * M * M;
+            const double* cfj = c_f.data() + fj * M;
+            for (size_t j = 0; j < M; ++j) {
+              c_tr[j] += cfj[j];
+              for (size_t k = j; k < M; ++k) G_tr[j * M + k] += Gfj[j * M + k];
+            }
+          }
           for (size_t j = 0; j < M; ++j) {
-            c_tr[j] = (c_tot[j] - cf[j]) * inv_tr_w - (fit_intercept ? tr_dx_mean[j] * tr_dy_mean : 0.0);
+            c_tr[j] = c_tr[j] * inv_tr_w - (fit_intercept ? tr_dx_mean[j] * tr_dy_mean : 0.0);
             for (size_t k = j; k < M; ++k) {
               const double v =
-                  (G_tot[j * M + k] - Gf[j * M + k]) * inv_tr_w - (fit_intercept ? tr_dx_mean[j] * tr_dx_mean[k] : 0.0);
+                  G_tr[j * M + k] * inv_tr_w - (fit_intercept ? tr_dx_mean[j] * tr_dx_mean[k] : 0.0);
               G_tr[j * M + k] = v;
               G_tr[k * M + j] = v;
             }
@@ -1402,10 +1439,11 @@ inline void SelectEnsembleWeightsCV(const double* X,
           }
           for (int ord = 0; ord < num_alphas; ++ord) {
             const int ai = alpha_order[static_cast<size_t>(ord)];
+            const bool use_warm = has_warm && (alphas[ai] > 0.0);
             double b_cur = 0.0;
             detail::SolveNonNegativeRidgeFromGram(
                 G_tr, c_tr, tr_x_mean, tr_y_mean, M, alphas[ai], fit_intercept, simplex, eff_max_iter, eff_tol,
-                w_cur.data(), &b_cur, has_warm ? w_cur.data() : nullptr);
+                w_cur.data(), &b_cur, use_warm ? w_cur.data() : nullptr);
             has_warm = true;
             for (size_t p = 0; p < vrows.size(); ++p) {
               const double* row = X + static_cast<size_t>(vrows[p]) * M;
@@ -1419,6 +1457,13 @@ inline void SelectEnsembleWeightsCV(const double* X,
             fold_alpha_loss[fi * static_cast<size_t>(num_alphas) + static_cast<size_t>(ai)] = sl;
             fold_alpha_w[fi * static_cast<size_t>(num_alphas) + static_cast<size_t>(ai)] = sw;
           }
+        }
+        bool any_usable_fold = false;
+        for (size_t fi = 0; fi < F; ++fi) {
+          if (fold_usable[fi] != 0u) any_usable_fold = true;
+        }
+        if (!any_usable_fold) {
+          Log::Fatal("FLC_SelectEnsembleWeightsCV: no CV fold has positive training sample weight.");
         }
 
         for (int ai = 0; ai < num_alphas; ++ai) {
@@ -1481,26 +1526,38 @@ inline void SelectEnsembleWeightsCV(const double* X,
         // Save per-(fold, alpha) weights/intercepts to warm-start the full refit at chosen_alpha.
         std::vector<double> saved_w(F * static_cast<size_t>(num_alphas) * M, 0.0);
         std::vector<double> saved_b(F * static_cast<size_t>(num_alphas), 0.0);
-        const int f_threads = std::min<int>(nthreads, static_cast<int>(F));
-        #pragma omp parallel for num_threads(f_threads) schedule(static)
+        std::vector<uint8_t> fold_usable(F, 0u);
+        // For very large N*M (>= 4M) with more cores than folds, parallelize inside each fold's Hessian pass
+        // instead of capping at F threads; for small/medium N*M, parallelize across folds in ONE OpenMP region
+        // to avoid per-Newton-iteration barrier/futex overhead.
+        const bool inner_parallel = (static_cast<int64_t>(n_rows) * static_cast<int64_t>(M) >= 4000000) &&
+                                    (nthreads > static_cast<int>(F));
+        const int outer_threads = inner_parallel ? 1 : std::min<int>(nthreads, static_cast<int>(F));
+        const int inner_threads = inner_parallel ? nthreads : 1;
+        #pragma omp parallel for num_threads(outer_threads) schedule(static)
         for (int fi_i = 0; fi_i < static_cast<int>(F); ++fi_i) {
           const size_t fi = static_cast<size_t>(fi_i);
           const int64_t v_start = fold_start[fi];
           const int64_t v_end = fold_start[fi + 1];
           const int64_t n_val = v_end - v_start;
-          const double tr_w = total_w - fold_w[fi];
+          double tr_w = 0.0;
+          for (size_t fj = 0; fj < F; ++fj) {
+            if (fj != fi) tr_w += fold_w[fj];
+          }
           if (!(tr_w > 0.0) || n_val <= 0) continue;
+          fold_usable[fi] = 1u;
           std::vector<double> w_cur(M, 1.0 / static_cast<double>(M));
           double b_cur = 0.0;
           bool has_warm = false;
           std::vector<double> vpreds(static_cast<size_t>(n_val));
           for (int ord = 0; ord < num_alphas; ++ord) {
             const int ai = alpha_order[static_cast<size_t>(ord)];
+            const bool use_warm = has_warm && (alphas[ai] > 0.0);
             detail::FitNonNegativeLogisticCore(
                 X_grp.data(), y_grp.data(), sample_weight != nullptr ? sw_grp.data() : nullptr,
                 n_rows, v_start, v_end, tr_w, n_models, alphas[ai], fit_intercept, simplex,
-                eff_max_iter, eff_tol, /*nthreads=*/1,
-                has_warm ? w_cur.data() : nullptr, has_warm ? b_cur : 0.0,
+                eff_max_iter, eff_tol, inner_threads,
+                use_warm ? w_cur.data() : nullptr, use_warm ? b_cur : 0.0,
                 w_cur.data(), &b_cur);
             has_warm = true;
             double* sw_dst = saved_w.data() + (fi * static_cast<size_t>(num_alphas) + static_cast<size_t>(ai)) * M;
@@ -1520,6 +1577,13 @@ inline void SelectEnsembleWeightsCV(const double* X,
             fold_alpha_loss[fi * static_cast<size_t>(num_alphas) + static_cast<size_t>(ai)] = sl;
             fold_alpha_w[fi * static_cast<size_t>(num_alphas) + static_cast<size_t>(ai)] = sw;
           }
+        }
+        bool any_usable_fold = false;
+        for (size_t fi = 0; fi < F; ++fi) {
+          if (fold_usable[fi] != 0u) any_usable_fold = true;
+        }
+        if (!any_usable_fold) {
+          Log::Fatal("FLC_SelectEnsembleWeightsCV: no CV fold has positive training sample weight.");
         }
 
         int best_ai = 0;
@@ -1609,7 +1673,13 @@ inline void OptimizeBinaryThreshold(const double* scores,
   double total_pos = 0.0;
   double total_neg = 0.0;
   for (int64_t i = 0; i < n_rows; ++i) {
+    if (!std::isfinite(scores[i])) {
+      Log::Fatal("FLC_OptimizeBinaryThreshold: scores[%" PRId64 "] must be finite, got %g", i, scores[i]);
+    }
     const double wi = (sample_weight != nullptr) ? sample_weight[i] : 1.0;
+    if (!std::isfinite(wi) || wi < 0.0) {
+      Log::Fatal("FLC_OptimizeBinaryThreshold: sample_weight[%" PRId64 "] must be finite and >= 0, got %g", i, wi);
+    }
     if (y[i] > 0.0) {
       total_pos += wi;
     } else {
@@ -1652,8 +1722,8 @@ inline void OptimizeBinaryThreshold(const double* scores,
       }
       ++j;
     }
-    const double fn = total_pos - tp;
-    const double tn = total_neg - fp;
+    const double fn = (j < n_rows) ? std::max(0.0, total_pos - tp) : 0.0;
+    const double tn = (j < n_rows) ? std::max(0.0, total_neg - fp) : 0.0;
     const double prec = (tp + fp > 0.0) ? (tp / (tp + fp)) : 0.0;
     const double rec = tp / total_pos;
     double score_val = 0.0;

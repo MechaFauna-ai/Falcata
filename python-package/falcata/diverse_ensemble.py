@@ -570,7 +570,10 @@ def select_ensemble_weights(
             if int(fids.min()) >= 0 and int(fids.max()) <= 255:
                 fids_u8 = fids.astype(np.uint8)
             else:
-                fids_u8 = np.unique(fids, return_inverse=True)[1].astype(np.uint8)
+                uniq_f, inv_f = np.unique(fids, return_inverse=True)
+                if uniq_f.size > 256:
+                    raise ValueError(f"fold_ids has {uniq_f.size} unique folds, exceeding the uint8 limit of 256")
+                fids_u8 = inv_f.astype(np.uint8)
         weights, intercept, chosen_alpha, _ = select_ensemble_weights_cv(
             X_fit,
             y_fit,
@@ -593,7 +596,10 @@ def select_ensemble_weights(
             if int(fids.min()) >= 0 and int(fids.max()) <= 255:
                 fids_u8 = fids.astype(np.uint8)
             else:
-                fids_u8 = np.unique(fids, return_inverse=True)[1].astype(np.uint8)
+                uniq_f, inv_f = np.unique(fids, return_inverse=True)
+                if uniq_f.size > 256:
+                    raise ValueError(f"fold_ids has {uniq_f.size} unique folds, exceeding the uint8 limit of 256")
+                fids_u8 = inv_f.astype(np.uint8)
         weights, intercept, chosen_alpha, _ = select_ensemble_weights_cv(
             X_raw,
             y_arr,
@@ -1396,7 +1402,7 @@ class DiverseEnsemble:
         self.selected_uses_oblique_ = any_oblique and self.oblique_pool_ is not None
         self.selected_trees_ = int(selected_trees)
         self.timings_["compile_s"] = float(time.perf_counter() - t_comp)
-        if self.task == "binary" and self.y_train_.size > 0:
+        if self.task == "binary" and self.y_train_.size > 0 and res.prediction_space != "rank":
             self.optimize_threshold(metric=self.threshold_metric, beta=self.threshold_beta)
         return res
 
@@ -1409,10 +1415,13 @@ class DiverseEnsemble:
         sig_scale = float(self.base_params.get("sigmoid", 1.0))
         oof_scaled = self.oof_raw_ * sig_scale if sig_scale != 1.0 else self.oof_raw_
         res = self.selection_
+        if res.prediction_space == "rank":
+            raise ValueError(
+                "optimize_threshold() is not supported for rank-space selections ('rank_mean') because "
+                "batch-normalized ranks are not on the same probability scale as predict(raw_score=False)."
+            )
         if res.prediction_space == "prob":
             oof_probs = np.clip(_stable_sigmoid(oof_scaled) @ res.weights + res.intercept, 1e-15, 1.0 - 1e-15)
-        elif res.prediction_space == "rank":
-            oof_probs = _rank_normalize_cols(oof_scaled) @ res.weights
         else:
             oof_probs = _stable_sigmoid(oof_scaled @ res.weights + res.intercept)
         stats = optimize_binary_threshold(oof_probs, self.y_train_, metric=metric, beta=beta)

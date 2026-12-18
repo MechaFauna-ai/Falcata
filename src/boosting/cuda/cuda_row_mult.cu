@@ -419,8 +419,8 @@ __global__ void ApplyFoldAndBaseRowMultInPlaceKernel(uint8_t* __restrict__ row_m
   }
   if (base_row_mult != nullptr) {
     uint8_t bm = base_row_mult[i];
-    if (bm == 0u && apply_fold && base_exempt_fold != nullptr &&
-        base_exempt_fold[i] == static_cast<uint8_t>(holdout_fold)) {
+    const bool apply_exempt = (holdout_fold >= 0 && holdout_fold < 255 && base_exempt_fold != nullptr);
+    if (bm == 0u && apply_exempt && base_exempt_fold[i] == static_cast<uint8_t>(holdout_fold)) {
       bm = 1u;
     }
     const uint32_t prod = static_cast<uint32_t>(row_mult[i]) * static_cast<uint32_t>(bm);

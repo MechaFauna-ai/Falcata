@@ -16,6 +16,7 @@
 #include <cmath>
 #include <cstring>
 #include <exception>
+#include <limits>
 #include <memory>
 #include <string>
 #include <thread>
@@ -68,58 +69,51 @@ bool IsLikelyCUDAMemoryExhaustion(const std::exception& ex) {
 }
 
 /*!
- * \brief True iff two member Configs are identical on every parameter read by CUDASingleGPUTreeLearner
- *        and its subcomponents (excluding extra_seed, which is updated in-place via SetExtraSeed, and
- *        excluding boosting-wrapper-only parameters like learning_rate/bagging_seed/drop_seed/focal/is_unbalance).
- *        When true, reusing a GPU slot for a new member skips ResetConfig and preserves captured CUDA graphs.
+ * \brief Build a fail-closed canonical key for every parameter that CUDASingleGPUTreeLearner or its
+ *        subcomponents could depend on. Only explicitly verified boosting-wrapper-only or
+ *        RebindSameShapeConfig-refreshed keys are excluded, so any newly added tree-learner parameter
+ *        automatically fails closed to a full ResetConfig when two members differ.
  */
-bool TreeLearnerConfigsMatch(const Config& a, const Config& b) {
-  return a.tree_learner == b.tree_learner &&
-         a.boosting == b.boosting &&
-         a.num_leaves == b.num_leaves &&
-         a.max_depth == b.max_depth &&
-         a.min_data_in_leaf == b.min_data_in_leaf &&
-         a.min_sum_hessian_in_leaf == b.min_sum_hessian_in_leaf &&
-         a.lambda_l1 == b.lambda_l1 &&
-         a.lambda_l2 == b.lambda_l2 &&
-         a.min_gain_to_split == b.min_gain_to_split &&
-         a.max_delta_step == b.max_delta_step &&
-         a.path_smooth == b.path_smooth &&
-         a.feature_fraction == b.feature_fraction &&
-         a.feature_fraction_bynode == b.feature_fraction_bynode &&
-         a.bagging_freq == b.bagging_freq &&
-         a.bagging_fraction == b.bagging_fraction &&
-         a.cat_smooth == b.cat_smooth &&
-         a.cat_l2 == b.cat_l2 &&
-         a.max_cat_threshold == b.max_cat_threshold &&
-         a.min_data_per_group == b.min_data_per_group &&
-         a.max_cat_to_onehot == b.max_cat_to_onehot &&
-         a.cat_random_search == b.cat_random_search &&
-         a.missing_value_policy == b.missing_value_policy &&
-         a.missing_imputation_seed == b.missing_imputation_seed &&
-         a.extra_trees == b.extra_trees &&
-         a.feature_contri == b.feature_contri &&
-         a.monotone_constraints == b.monotone_constraints &&
-         a.monotone_constraints_method == b.monotone_constraints_method &&
-         a.monotone_penalty == b.monotone_penalty &&
-         a.interaction_constraints_vector == b.interaction_constraints_vector &&
-         a.cegb_tradeoff == b.cegb_tradeoff &&
-         a.cegb_penalty_split == b.cegb_penalty_split &&
-         a.cegb_penalty_feature_lazy == b.cegb_penalty_feature_lazy &&
-         a.cegb_penalty_feature_coupled == b.cegb_penalty_feature_coupled &&
-         a.honest == b.honest &&
-         a.honest_ratio_leaf_examples == b.honest_ratio_leaf_examples &&
-         a.honest_fixed_separation == b.honest_fixed_separation &&
-         a.honest_seed == b.honest_seed &&
-         a.post_prune_gamma == b.post_prune_gamma &&
-         a.split_axis == b.split_axis &&
-         a.sparse_oblique_num_projections_exponent == b.sparse_oblique_num_projections_exponent &&
-         a.sparse_oblique_max_num_projections == b.sparse_oblique_max_num_projections &&
-         a.sparse_oblique_projection_density_factor == b.sparse_oblique_projection_density_factor &&
-         a.sparse_oblique_normalization == b.sparse_oblique_normalization &&
-         a.sparse_oblique_weights == b.sparse_oblique_weights &&
-         a.sparse_oblique_seed == b.sparse_oblique_seed &&
-         a.seed == b.seed;
+std::string BuildTreeLearnerConfigKey(const std::unordered_map<std::string, std::string>& merged_map,
+                                      const Config& cfg, const size_t member_idx) {
+  auto canon = merged_map;
+  ParameterAlias::KeyAliasTransform(&canon);
+  static const char* const kReboundOrWrapperKeys[] = {
+      "learning_rate",       "num_iterations",      "bagging_seed",        "drop_seed",
+      "feature_fraction_seed", "focal_gamma",       "focal_alpha",         "is_unbalance",
+      "scale_pos_weight",    "sigmoid",             "objective",           "rf_breiman_leaves",
+      "rf_leaf_smoothing",   "trees_per_gradient",  "drop_rate",           "max_drop",
+      "skip_drop",           "uniform_drop",        "xgboost_dart_mode",   "data_random_seed",
+  };
+  for (const char* k : kReboundOrWrapperKeys) {
+    canon.erase(k);
+  }
+  const bool uses_tree_seed = cfg.extra_trees || cfg.cat_random_search > 0 || cfg.honest ||
+                              cfg.split_axis == "sparse_oblique" ||
+                              cfg.missing_value_policy == "random_local_imputation";
+  if (!uses_tree_seed) {
+    canon.erase("seed");
+  }
+  std::vector<std::pair<std::string, std::string>> items(canon.begin(), canon.end());
+  std::sort(items.begin(), items.end());
+  std::string key;
+  for (const auto& kv : items) {
+    key.append(kv.first);
+    key.push_back('=');
+    key.append(kv.second);
+    key.push_back('\n');
+  }
+  if (uses_tree_seed) {
+    key.append("__es=" + std::to_string(cfg.extra_seed) +
+               ";hs=" + std::to_string(cfg.honest_seed) +
+               ";os=" + std::to_string(cfg.sparse_oblique_seed) +
+               ";ms=" + std::to_string(cfg.missing_imputation_seed) + "\n");
+  }
+  // CEGB tracks per-model used features across trees in CUDABestSplitFinder; always do full ResetConfig.
+  if (cfg.cegb_tradeoff * cfg.cegb_penalty_split != 0.0 || !cfg.cegb_penalty_feature_coupled.empty()) {
+    key.append("__cegb_member=" + std::to_string(member_idx) + "\n");
+  }
+  return key;
 }
 
 }  // namespace
@@ -239,6 +233,7 @@ CUDAEnsembleTrainer::CUDAEnsembleTrainer(const Dataset* train_data, const std::s
     }
     ms.spec = members[k];
     ms.config.Set(m_map);
+    ms.tree_learner_config_key = BuildTreeLearnerConfigKey(m_map, ms.config, k);
     if (ms.config.use_quantized_grad != base_config_.use_quantized_grad ||
         ms.config.quant_mode != base_config_.quant_mode ||
         ms.config.num_grad_quant_bins != base_config_.num_grad_quant_bins ||
@@ -353,7 +348,8 @@ CUDAEnsembleTrainer::CUDAEnsembleTrainer(const Dataset* train_data, const std::s
                    k, members[k].valid_metric_kind);
       }
     }
-    ms.learning_rate = ms.is_rf ? 1.0 : ms.config.learning_rate;
+    GBDT::CheckTreesPerGradient(ms.config);
+    ms.learning_rate = ms.is_rf ? 1.0 : BatchedShrinkage(ms.config.learning_rate, ms.config.trees_per_gradient);
     members_.push_back(std::move(m_ptr));
   }
 
@@ -364,7 +360,10 @@ CUDAEnsembleTrainer::CUDAEnsembleTrainer(const Dataset* train_data, const std::s
     }
   }
   if (num_dart_members > 0) {
-    const size_t dart_budget = std::min<size_t>(256ULL << 20, (512ULL << 20) / num_dart_members);
+    size_t free_vram_now = 0, total_vram_now = 0;
+    CUDASUCCESS_OR_FATAL(cudaMemGetInfo(&free_vram_now, &total_vram_now));
+    const size_t dart_pool_cap = std::min<size_t>(512ULL << 20, free_vram_now / 8);
+    const size_t dart_budget = std::min<size_t>(256ULL << 20, dart_pool_cap / num_dart_members);
     for (auto& m : members_) {
       if (m->is_dart) {
         m->dart_cache.reset(new CUDADartLeafCache());
@@ -460,22 +459,10 @@ void CUDAEnsembleTrainer::FinalizeMemberStatsAndInitScore(MemberState* m,
     const data_size_t cnt_pos = static_cast<data_size_t>(st.cnt_pos);
     const data_size_t cnt_neg = static_cast<data_size_t>(st.cnt_neg);
     m->need_train = (cnt_pos > 0 && cnt_neg > 0);
-    m->label_w_neg = 1.0;
-    m->label_w_pos = 1.0;
-    if (m->config.is_unbalance && cnt_pos > 0 && cnt_neg > 0) {
-      if (cnt_pos > cnt_neg) {
-        m->label_w_pos = 1.0;
-        m->label_w_neg = static_cast<double>(cnt_pos) / static_cast<double>(cnt_neg);
-      } else {
-        m->label_w_pos = static_cast<double>(cnt_neg) / static_cast<double>(cnt_pos);
-        m->label_w_neg = 1.0;
-      }
-    }
-    m->label_w_pos *= static_cast<double>(m->config.scale_pos_weight);
-    if (m->config.focal_alpha >= 0.0) {
-      m->label_w_pos = static_cast<double>(m->config.focal_alpha);
-      m->label_w_neg = 1.0 - static_cast<double>(m->config.focal_alpha);
-    }
+    ComputeBinaryLabelWeights(
+        m->config.is_unbalance, static_cast<double>(m->config.scale_pos_weight),
+        static_cast<double>(m->config.focal_alpha), cnt_pos, cnt_neg,
+        &m->label_w_pos, &m->label_w_neg);
 
     if (st.sum_w <= 0.0) {
       m->train_prior = 0.5;
@@ -717,6 +704,10 @@ void CUDAEnsembleTrainer::InitMembers(const uint8_t* fold_ids,
       m.unresampled_train_prior = class_counts->UnresampledTrainingPrior(IsCVMember(m) ? m.spec.fold_id : -1);
     }
     m.has_member_row_mult = (m.spec.row_policy != RowMultPolicy::kAll) || use_base || IsCVMember(m);
+    if (m.has_member_row_mult && m.config.trees_per_gradient > 1) {
+      Log::Fatal("CUDAEnsembleTrainer: member %zu: trees_per_gradient > 1 is not supported with per-row multiplicities "
+                 "(folds, member row sampling or a base row_mult).", k);
+    }
 
     if (m.spec.row_policy == RowMultPolicy::kBalancedRUSDynamic) {
       const BinaryClassCounts cc = class_counts->TrainingCounts(IsCVMember(m) ? m.spec.fold_id : -1, use_base);
@@ -1006,10 +997,10 @@ void CUDAEnsembleTrainer::ConfigureSlotForMember(const int slot_idx, const int m
   slot->RestoreDiscretizerErrorFeedback(m.saved_ef_residuals, stream);
   const bool config_matches =
       (prev_k >= 0 && prev_k < static_cast<int>(members_.size()) &&
-       TreeLearnerConfigsMatch(members_[prev_k]->config, m.config));
+       members_[prev_k]->tree_learner_config_key == m.tree_learner_config_key);
   if (config_matches) {
     // Keep captured CUDA graphs and histogram/partition allocations hot across same-family folds!
-    slot->PrepareReuseSameConfig(m.config.extra_seed);
+    slot->RebindSameShapeConfig(&m.config);
     if (any_member_has_mask_ && members_[prev_k]->spec.allowed_features != m.spec.allowed_features) {
       slot->SetAllowedFeatures(m.spec.allowed_features);
     }
@@ -1072,6 +1063,12 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
   bool any_member_es = false;
   for (int k = 0; k < K; ++k) {
     MemberState& m = *members_[k];
+    if (es_mode == EnsembleEarlyStoppingMode::kMeanAcrossFolds &&
+        m.spec.early_stopping_rounds >= 0 && m.spec.early_stopping_rounds != early_stopping_rounds) {
+      Log::Fatal("CUDAEnsembleTrainer::Train member %d sets per-member early_stopping_rounds=%d, which is "
+                 "incompatible with early_stopping_mode=mean (global early_stopping_rounds=%d); use per_fold mode.",
+                 k, m.spec.early_stopping_rounds, early_stopping_rounds);
+    }
     m.eff_es_rounds = (m.spec.early_stopping_rounds >= 0) ? m.spec.early_stopping_rounds : early_stopping_rounds;
     m.eff_valid_metric_kind = (m.spec.valid_metric_kind >= 0)
                                   ? static_cast<EnsembleValidMetricKind>(m.spec.valid_metric_kind)
@@ -1263,18 +1260,35 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
       DartDropForMember(&m, exec_stream);
     }
 
+    // trees_per_gradient > 1: the member keeps the gradients of its batch's first iteration (its own buffers: a
+    // member may change slots between iterations).
+    const int batch_size = m.config.trees_per_gradient;
+    if (batch_size > 1 && m.batch_grads.Size() < static_cast<size_t>(num_data_)) {
+      m.batch_grads.Resize(static_cast<size_t>(num_data_));
+      m.batch_hess.Resize(static_cast<size_t>(num_data_));
+      if (is_constant_hessian_) {
+        CopyFromCUDADeviceToCUDADevice<score_t>(m.batch_hess.RawData(), slot_hess_[w].RawData(),
+                                                static_cast<size_t>(num_data_), __FILE__, __LINE__);
+      }
+    }
+    CUDAVector<score_t>& grads = batch_size > 1 ? m.batch_grads : slot_grads_[w];
+    CUDAVector<score_t>& hess = batch_size > 1 ? m.batch_hess : slot_hess_[w];
     const double* grad_scores = m.is_rf ? nullptr : m.cuda_scores.RawDataReadOnly();
-    if (obj_kind_ == ObjKind::kRegressionL2) {
+    const bool reuse_gradients = batch_size > 1 && m.gradient_batch == m.trained_iters / batch_size;
+    m.gradient_batch = m.trained_iters / batch_size;
+    if (reuse_gradients) {
+      // nothing to compute
+    } else if (obj_kind_ == ObjKind::kRegressionL2) {
       EnsembleLaunchRegressionL2Gradients(
           grad_scores, cuda_labels_.RawDataReadOnly(), d_w, d_rm,
-          first_active, num_data_, slot_grads_[w].RawData(), slot_hess_[w].RawData(),
+          first_active, num_data_, grads.RawData(), hess.RawData(),
           !is_constant_hessian_, exec_stream, m.init_score);
     } else {
       EnsembleLaunchBinaryGradients(
           grad_scores, cuda_labels_.RawDataReadOnly(), d_w, d_rm,
           first_active, static_cast<double>(m.config.sigmoid), m.label_w_neg, m.label_w_pos,
           static_cast<double>(m.config.focal_gamma), num_data_,
-          slot_grads_[w].RawData(), slot_hess_[w].RawData(), exec_stream, m.init_score);
+          grads.RawData(), hess.RawData(), exec_stream, m.init_score);
     }
 
     CUDASingleGPUTreeLearner::TreeCounters tc;
@@ -1290,7 +1304,7 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
     }
 
     const bool is_first_tree = m.trees.empty();
-    slot->StartTrainAsync(slot_grads_[w].RawDataReadOnly(), slot_hess_[w].RawDataReadOnly(),
+    slot->StartTrainAsync(grads.RawDataReadOnly(), hess.RawDataReadOnly(),
                           is_first_tree, /*retained_leaf_buf=*/nullptr, /*retained_leaf_size=*/0,
                           state);
     *out_active_step =
@@ -1800,7 +1814,7 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
             if (member_claimed[static_cast<size_t>(j)]) {
               continue;
             }
-            if (TreeLearnerConfigsMatch(members_[prev_k]->config, members_[j]->config) &&
+            if (members_[prev_k]->tree_learner_config_key == members_[j]->tree_learner_config_key &&
                 (!any_member_has_mask_ ||
                  members_[prev_k]->spec.allowed_features == members_[j]->spec.allowed_features)) {
               member_claimed[static_cast<size_t>(j)] = true;
@@ -2015,8 +2029,41 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
         }
         if (progressed) {
           idle_spins = 0;
-        } else if (++idle_spins > 32) {
-          std::this_thread::yield();
+        } else if (++idle_spins >= 8) {
+          // Avoid spinning hot on cudaEventQuery: block on any pending short event (metric/bag)
+          // or the sole active slot's tree event; when multiple trees are in flight, block on the
+          // non-DART slot with fewest leaves (fastest expected completion) to avoid OS sleep slack.
+          cudaEvent_t sync_ev = nullptr;
+          for (int w = 0; w < S && sync_ev == nullptr; ++w) {
+            if (slot_phase[static_cast<size_t>(w)] == SlotPhase::kWaitMetric) {
+              sync_ev = slot_metric_done_events_[w];
+            } else if (slot_phase[static_cast<size_t>(w)] == SlotPhase::kWaitBag) {
+              sync_ev = slot_bag_done_events_[w];
+            }
+          }
+          if (sync_ev == nullptr) {
+            int best_w = -1;
+            int best_cost = std::numeric_limits<int>::max();
+            for (int w = 0; w < S; ++w) {
+              if (slot_phase[static_cast<size_t>(w)] == SlotPhase::kWaitTree) {
+                const MemberState& mw = *members_[slot_member[static_cast<size_t>(w)]];
+                const int cost = (mw.is_dart ? 100000 : 0) + mw.config.num_leaves;
+                if (cost < best_cost) {
+                  best_cost = cost;
+                  best_w = w;
+                }
+              }
+            }
+            if (best_w >= 0) {
+              sync_ev = slots_[best_w]->multiclass_done_event();
+            }
+          }
+          if (sync_ev != nullptr) {
+            CUDASUCCESS_OR_FATAL(cudaEventSynchronize(sync_ev));
+          } else {
+            std::this_thread::yield();
+          }
+          idle_spins = 0;
         }
       }
     } else {
@@ -2236,7 +2283,7 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
           if (fold_valid_wsum[k] > 0.0) {
             if (member_evaluated[static_cast<size_t>(k)]) {
               const double mean_loss = pinned_metric_sums_[k] / fold_valid_wsum[k];
-              metric_val = (valid_metric_kind == EnsembleValidMetricKind::kRMSE)
+              metric_val = (members_[k]->eff_valid_metric_kind == EnsembleValidMetricKind::kRMSE)
                                ? std::sqrt(std::max(0.0, mean_loss))
                                : mean_loss;
             } else {
@@ -2348,7 +2395,7 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
       custom_obj.reset(ObjectiveFunction::CreateObjectiveFunction(m.config.objective, m.config));
       member_obj = custom_obj.get();
     }
-    if (m.is_dart && m.eff_es_rounds > 0 && m.best_iter > 0 && !m.best_dart_cum_scale.empty()) {
+    if (m.is_dart && (use_mean_es || m.eff_es_rounds > 0) && m.best_iter > 0 && !m.best_dart_cum_scale.empty()) {
       const size_t n_restore = std::min<size_t>(
           static_cast<size_t>(m.best_iter), std::min(m.best_dart_cum_scale.size(), m.trees.size()));
       for (size_t idx = 0; idx < n_restore; ++idx) {

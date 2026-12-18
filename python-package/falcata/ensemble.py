@@ -907,7 +907,10 @@ def select_and_merge_ensemble(
             if int(fids_raw.min()) >= 0 and int(fids_raw.max()) <= 255:
                 fid_arr = np.ascontiguousarray(fids_raw, dtype=np.uint8)
             else:
-                fid_arr = np.ascontiguousarray(np.unique(fids_raw, return_inverse=True)[1], dtype=np.uint8)
+                uniq_f, inv_f = np.unique(fids_raw, return_inverse=True)
+                if uniq_f.size > 256:
+                    raise ValueError(f"fold_ids has {uniq_f.size} unique folds, exceeding the uint8 limit of 256")
+                fid_arr = np.ascontiguousarray(inv_f, dtype=np.uint8)
             fid_ptr = fid_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8))
 
     alpha_ptr: Any = None

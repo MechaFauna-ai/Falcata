@@ -521,7 +521,7 @@ class CUDAHistogramConstructor {
   void EnsureNibbleView();
   /*! \brief the column-major nibble store (colmajor_direct's compact regime, or colmajor_fill's copy): column c
    *  is the two-rows-per-byte run at byte c * colmajor_pad() / 2; null when absent (the mask regime, or no copy) */
-  const uint8_t* colmajor_bin() const { return colmajor_pad_ > 0 ? colmajor_bin_.RawDataReadOnly() : nullptr; }
+  const uint8_t* colmajor_bin() const { return colmajor_pad_ > 0 ? StoreBin() : nullptr; }
   size_t colmajor_pad() const { return colmajor_pad_; }
 
   /*! \brief colmajor_fill: whether this row data can take the column-major copy (plan key on, 4-bit packed rows
@@ -819,7 +819,7 @@ class CUDAHistogramConstructor {
     key->push_back(use_compact_view_ ?
       static_cast<const void*>(compact_packed_partition_byte_offsets_.RawDataReadOnly()) : nullptr);
     // colmajor_direct: a tree without a compact view reads the full view, which is refilled across regimes
-    key->push_back(use_compact_view_ ? nullptr : static_cast<const void*>(full_view_.RawDataReadOnly()));
+    key->push_back(use_compact_view_ ? nullptr : static_cast<const void*>(FullViewBuffer().RawDataReadOnly()));
     key->push_back(static_cast<const void*>(cuda_gradients_));
     key->push_back(static_cast<const void*>(cuda_hessians_));
     key->push_back(static_cast<const void*>(cuda_gradients_hessians_.RawDataReadOnly()));
@@ -1087,6 +1087,15 @@ class CUDAHistogramConstructor {
   /*! \brief Before Init: take this row data (another constructor's of the same data and config, read-only after its
    *  Init) instead of building a copy (a forest slot shares the booster learner's) */
   void ShareRowData(const std::shared_ptr<CUDARowData>& row_data) { shared_row_data_ = row_data; }
+  /*! \brief Before Init, with colmajor_direct: read the bin matrix's one device copy (the column-major store of the
+   *  compact regime, the full view of the mask regime) from source, another constructor of the same data and config
+   *  (a forest slot's, the booster learner's), instead of building a copy: ChooseViewRegime takes the source's regime
+   *  (FollowSourceViews again when the source chose anew). The source changes these views only in its
+   *  ChooseViewRegime, which runs between trees. The compact regime's full view, filled on demand, stays this
+   *  constructor's own. */
+  void ShareViews(const CUDAHistogramConstructor* source) { view_source_ = source; }
+  /*! \brief ShareViews: take the source's regime again if it changed since (a parameter reset re-chose it) */
+  void FollowSourceViews();
 
   /*! \brief The bin matrix in the row-major layout, for every reader that reads it whole (the full-matrix construct
    *  kernels, the split view builder, colmajor_fill's transpose). Without colmajor_direct this is the row data's own
@@ -1098,10 +1107,10 @@ class CUDAHistogramConstructor {
     if (!colmajor_direct_) {
       return cuda_row_data_->GetBin<BIN_TYPE>();
     }
-    if (full_view_.Size() == 0) {
+    if (FullViewBuffer().Size() == 0) {
       Log::Fatal("colmajor_direct: the full view was read before it was built (EnsureFullView)");
     }
-    return reinterpret_cast<const BIN_TYPE*>(full_view_.RawDataReadOnly());
+    return reinterpret_cast<const BIN_TYPE*>(FullViewBuffer().RawDataReadOnly());
   }
   /*! \brief colmajor_direct: make sure the full view exists and return RowMajorBin. In the compact regime it is
    *  filled from the column-major store and kept while consecutive trees read it (ReleaseUnusedFullView). Host code
@@ -1110,7 +1119,7 @@ class CUDAHistogramConstructor {
   /*! \brief colmajor_direct, compact regime: free the full view if the tree just trained did not read it */
   void ReleaseUnusedFullView();
   /*! \brief the full view's device address (nullptr when absent), for the callers' cache keys */
-  const uint8_t* full_view_device() const { return full_view_.RawDataReadOnly(); }
+  const uint8_t* full_view_device() const { return FullViewBuffer().RawDataReadOnly(); }
   /*! \brief colmajor_direct: whether this training runs in the mask regime (see FalcataPlan::view_mode) */
   bool view_mask_regime() const { return colmajor_direct_ && view_mask_; }
   /*! \brief colmajor_direct: the bin matrix has no row-major copy; ChooseViewRegime decides which view holds it */
@@ -1536,6 +1545,20 @@ class CUDAHistogramConstructor {
   std::shared_ptr<CUDARowData> cuda_row_data_;
   /*! \brief ShareRowData: the row data Init takes instead of building its own (nullptr: build) */
   std::shared_ptr<CUDARowData> shared_row_data_;
+  /*! \brief ShareViews: the constructor whose views this one reads (nullptr: its own) */
+  const CUDAHistogramConstructor* view_source_ = nullptr;
+  /*! \brief ShareViews in force: colmajor_direct, and the views are the source's */
+  bool BorrowsViews() const { return view_source_ != nullptr && colmajor_direct_; }
+  /*! \brief the column-major store's device bytes (the source's under ShareViews) */
+  const uint8_t* StoreBin() const {
+    return BorrowsViews() ? view_source_->colmajor_bin_.RawDataReadOnly() : colmajor_bin_.RawDataReadOnly();
+  }
+  /*! \brief the full view in force: the source's in the mask regime under ShareViews, otherwise this one's */
+  const CUDAVector<uint8_t>& FullViewBuffer() const {
+    return BorrowsViews() && view_mask_ ? view_source_->full_view_ : full_view_;
+  }
+  /*! \brief ShareViews: take the source's regime (its store or full view read in place, none of this one's) */
+  void AdoptSourceViews(const char* why);
   /*! \brief number of bins per feature */
   CUDAVector<uint32_t> cuda_feature_num_bins_;
   /*! \brief offsets in histogram of all features */

@@ -408,6 +408,13 @@ void Booster::ResetConfig(const char* parameters) {
         param.count("objective") > 0 || (train_data_ != nullptr && ResetsAnyOf(param, kObjectiveParameters));
     const bool rebuild_metrics =
         rebuild_objective || (train_data_ != nullptr && ResetsAnyOf(param, kMetricParameters));
+    if (train_data_ != nullptr) {
+      // refuse before the new objective replaces the old one
+      const GBDT* gbdt = dynamic_cast<const GBDT*>(boosting_.get());
+      if (gbdt != nullptr) {
+        gbdt->CheckTreesPerGradientForTraining(config_);
+      }
+    }
     if (rebuild_metrics) {
       // recreating the objective requires training data to initialize
       // against; a model-loaded booster has none
@@ -2500,12 +2507,17 @@ int FLC_BuildRowMult(int32_t policy,
   }
   CHECK_NOTNULL(out_row_mult);
   const auto p = static_cast<Falcata::RowMultPolicy>(policy);
+  if (p == Falcata::RowMultPolicy::kBalancedRUSDynamic) {
+    Log::Fatal("FLC_BuildRowMult does not support kBalancedRUSDynamic (policy 6), which resamples per tree inside "
+               "the ensemble trainer.");
+  }
   // BalancedRUS/ROS: finite param <= 0 selects the adaptive "auto" ratio from the label counts.
   if (p == Falcata::RowMultPolicy::kBalancedRUS || p == Falcata::RowMultPolicy::kBalancedROS) {
+    CHECK_NOTNULL(labels);
     if (!std::isfinite(param)) {
       Log::Fatal("BalancedRUS/ROS ratio must be finite (<= 0 for auto), got %g", param);
     }
-    if (param <= 0.0 && labels != nullptr) {
+    if (param <= 0.0) {
       param = Falcata::ComputeImbalanceProfile(labels, nullptr, num_data, 0.5).auto_ratio;
     }
   }
@@ -3369,6 +3381,8 @@ int FLC_EnsembleSelectAndMerge(
   const size_t M = static_cast<size_t>(n_families);
   const size_t N = static_cast<size_t>(n_rows);
   const int nthreads = Falcata::detail::EffectiveSelectorThreads(num_threads);
+  // Validate finite OOF/labels and finite non-negative sample weights across ALL selector methods.
+  Falcata::detail::ValidateSelectorInputs(oof_raw, y, sample_weight, n_rows, M, nthreads, "FLC_EnsembleSelectAndMerge");
 
   // Scale raw OOF margins by sigmoid if sigmoid != 1.0 (zero-copy when sig_scale == 1.0).
   std::vector<double> scaled_buf;
@@ -3576,7 +3590,11 @@ int FLC_EnsembleSelectAndMerge(
   // Optional single-launch pruned Booster compilation (raw additive space only).
   if (out_merged_booster != nullptr) {
     *out_merged_booster = nullptr;
-    if (pred_space == 0 && member_handles != nullptr && member_family_ids != nullptr && num_members > 0) {
+    if (pred_space == 0 && num_members > 0) {
+      if (member_handles == nullptr || member_family_ids == nullptr) {
+        Log::Fatal("FLC_EnsembleSelectAndMerge: member_handles and member_family_ids must be non-NULL when "
+                   "num_members (%d) > 0 and out_merged_booster is requested.", num_members);
+      }
       std::vector<int> fam_counts(M, 0);
       for (int m = 0; m < num_members; ++m) {
         const int fid = member_family_ids[m];

@@ -1343,7 +1343,7 @@ void CUDAHistogramConstructor::LaunchCompactFill(
     FlushTreeStartMetaBatch();  // cuda_plan key tree_meta_batch: the fill reads the batched metadata
     LaunchFillCompactCodecKernel(
       stream, layout.codec,
-      colmajor_direct_ ? colmajor_bin_.RawDataReadOnly() : RowMajorBin<uint8_t>(),
+      colmajor_direct_ ? StoreBin() : RowMajorBin<uint8_t>(),
       dst,
       cuda_col_src_nib_base_.RawData(),
       cuda_col_src_stride_nib_.RawData(),
@@ -1492,7 +1492,7 @@ void CUDAHistogramConstructor::LaunchCompactFill(
         // aligned 32-bit source words: the column-major store (column c at nibble c * colmajor_pad_) with every
         // column a multiple of 4 bytes long, so no word straddles a column end or the store's end
         bool word_prefetch = FalcataPlan::Get().root_hist_prefetch && colmajor_pad_ > 0 && colmajor_pad_ % 8 == 0 &&
-                             reinterpret_cast<uintptr_t>(colmajor_bin_.RawDataReadOnly()) % 4 == 0;
+                             reinterpret_cast<uintptr_t>(StoreBin()) % 4 == 0;
         for (int i = 0; word_prefetch && i < total_byte_slots; ++i) {
           word_prefetch = bs_src_nib0_h[i] % colmajor_pad_ == 0 &&
                           (bs_src_nib1_h[i] == ~static_cast<size_t>(0) || bs_src_nib1_h[i] % colmajor_pad_ == 0);
@@ -1506,7 +1506,7 @@ void CUDAHistogramConstructor::LaunchCompactFill(
         // high column) | has-high << 5. The nibble view is then pending (EnsureNibbleView at its readers), so only
         // where the split reads do not take it (the column-major store serves them) and no prefill swaps the live
         // buffer
-        const uint8_t* fill_src = colmajor_pad_ > 0 ? colmajor_bin_.RawDataReadOnly() : RowMajorBin<uint8_t>();
+        const uint8_t* fill_src = colmajor_pad_ > 0 ? StoreBin() : RowMajorBin<uint8_t>();
         const DeviceLaunchLimits device_limits = CurrentDeviceLaunchLimits();
         bool code5 = code5_allowed_ && FalcataPlan::Get().pair_code5 && FalcataPlan::Get().pair_hist &&
                      FalcataPlan::Get().pair_hist_rows && FalcataPlan::Get().colmajor_split &&
@@ -1640,7 +1640,7 @@ void CUDAHistogramConstructor::LaunchCompactFill(
             stream,
             // the same source as the plain tiled fill below: the column-major store (colmajor_direct's compact
             // regime, or colmajor_fill's copy), else the row-major matrix through the one accessor
-            colmajor_pad_ > 0 ? colmajor_bin_.RawDataReadOnly() : RowMajorBin<uint8_t>(),
+            colmajor_pad_ > 0 ? StoreBin() : RowMajorBin<uint8_t>(),
             dst,
             cuda_bs_src_nib0_.RawData(),
             cuda_bs_src_nib1_.RawData(),
@@ -1696,7 +1696,7 @@ void CUDAHistogramConstructor::LaunchCompactFill(
     FlushTreeStartMetaBatch();  // cuda_plan key tree_meta_batch
     LaunchFillCompactData4BitKernel(
       stream,
-      colmajor_pad_ > 0 ? colmajor_bin_.RawDataReadOnly() : RowMajorBin<uint8_t>(),
+      colmajor_pad_ > 0 ? StoreBin() : RowMajorBin<uint8_t>(),
       dst,
       cuda_bs_src_nib0_.RawData(),
       cuda_bs_src_nib1_.RawData(),
@@ -2119,7 +2119,7 @@ void CUDAHistogramConstructor::PrefillNextCompactView(
     next_host.fill_tiled = tiled;
     next_host.fill_byte_slots = total_byte_slots;
     next_host.fill_partitions = num_partitions;
-    fill_src_4bit = colmajor_pad_ > 0 ? colmajor_bin_.RawDataReadOnly() : RowMajorBin<uint8_t>();
+    fill_src_4bit = colmajor_pad_ > 0 ? StoreBin() : RowMajorBin<uint8_t>();
 
     // Check pair_code5 / pair_code_wide / pair_code_radix eligibility for prefilled code view
     // (kept aligned with live LaunchCompactFill's fused_root_hist + pair_code5 gate).
@@ -2193,7 +2193,7 @@ void CUDAHistogramConstructor::PrefillNextCompactView(
         }
         if (code5) {
           word_prefetch = plan.root_hist_prefetch && colmajor_pad_ > 0 && colmajor_pad_ % 8 == 0 &&
-                          reinterpret_cast<uintptr_t>(colmajor_bin_.RawDataReadOnly()) % 4 == 0;
+                          reinterpret_cast<uintptr_t>(StoreBin()) % 4 == 0;
           for (int i = 0; word_prefetch && i < total_byte_slots; ++i) {
             word_prefetch = bs_src_nib0_h[i] % colmajor_pad_ == 0 &&
                             (bs_src_nib1_h[i] == ~static_cast<size_t>(0) || bs_src_nib1_h[i] % colmajor_pad_ == 0);
@@ -2376,7 +2376,7 @@ void CUDAHistogramConstructor::PrefillNextCompactView(
     prefill_meta_pending_ = true;
     LaunchFillCompactCodecKernel(
       prefetch_stream_, layout.codec,
-      colmajor_direct_ ? colmajor_bin_.RawDataReadOnly() : RowMajorBin<uint8_t>(),
+      colmajor_direct_ ? StoreBin() : RowMajorBin<uint8_t>(),
       compact_data_uint8_t_alt_.RawData(),
       prefill_col_src_nib_base_.RawData(),
       prefill_col_src_stride_nib_.RawData(),
@@ -2826,6 +2826,10 @@ void CUDAHistogramConstructor::ChooseViewRegime(const size_t reserve_bytes, cons
   if (!colmajor_direct_) {
     return;
   }
+  if (view_source_ != nullptr) {
+    AdoptSourceViews(why);
+    return;
+  }
   const bool initial = colmajor_bin_.Size() == 0 && full_view_.Size() == 0;
   // Does the compact regime fit? Deterministic: its sizes against what cudaMemGetInfo reports free now, plus what
   // the views hold now (a regime change frees them first), plus the reserve the tree learner computed for
@@ -3029,11 +3033,41 @@ void CUDAHistogramConstructor::FillFullViewFromColumns() {
   }
 }
 
+void CUDAHistogramConstructor::AdoptSourceViews(const char* why) {
+  CHECK(view_source_->colmajor_direct_);
+  InvalidateCompactPrefill();
+  // cuda_plan key pair_code5: a pending nibble view refers to the store in force before
+  code5_valid_ = false;
+  nibble_pending_ = false;
+  colmajor_bin_.Clear();
+  full_view_.Clear();
+  view_mask_ = view_source_->view_mask_;
+  colmajor_pad_ = view_source_->colmajor_pad_;
+  compact_fits_ = view_source_->compact_fits_;
+  if (view_mask_) {
+    // no tree builds a compact view in this regime (EnterMaskRegime)
+    compact_data_uint8_t_.Clear();
+    compact_data_uint8_t_alt_.Clear();
+  }
+  LogDirectView("colmajor_direct: the %s regime of the learner this one shares the views of (%s): its %s read in "
+                "place", view_mask_ ? "mask" : "compact", why, view_mask_ ? "full view" : "column-major store");
+}
+
+void CUDAHistogramConstructor::FollowSourceViews() {
+  if (BorrowsViews() &&
+      (view_mask_ != view_source_->view_mask_ || colmajor_pad_ != view_source_->colmajor_pad_)) {
+    AdoptSourceViews("the shared views changed");
+  }
+}
+
 const uint8_t* CUDAHistogramConstructor::EnsureFullView(const char* reason) {
   if (!colmajor_direct_) {
     return RowMajorBin<uint8_t>();
   }
   full_view_used_ = true;
+  if (BorrowsViews() && view_mask_) {
+    return RowMajorBin<uint8_t>();  // the source's, resident in the mask regime
+  }
   if (full_view_.Size() == 0) {
     if (colmajor_pad_ > 0) {
       FillFullViewFromStore();
