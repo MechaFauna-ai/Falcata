@@ -1469,3 +1469,141 @@ def test_rf_breiman_leaves_exact_analytical_cross_backend_parity(boost_from_aver
             rtol=1e-10,
             atol=1e-10,
         )
+
+
+# Default CUDA histograms accumulate with float atomics; exact-parity tests pin the deterministic plan.
+_DET_PLAN = "auto,nonquant_deterministic:on"
+
+
+def _make_imbalanced(n: int = 3000, f: int = 8, *, minority: float = 0.05, seed: int = 7):
+    rng = np.random.default_rng(seed)
+    X = rng.standard_normal((n, f)).astype(np.float32)
+    score = 1.4 * X[:, 0] - 1.1 * X[:, 1] + 0.7 * X[:, 2] * X[:, 3] + 0.5 * rng.standard_normal(n)
+    y = (score > np.quantile(score, 1.0 - minority)).astype(np.float32)
+    return X, y
+
+
+def test_balanced_ros_auto_ratio_matches_rus_and_validates():
+    _, y = _make_imbalanced(n=2000, minority=0.04)
+    assert flc.BalancedROS(ratio="auto").resolve_ratio(y) == pytest.approx(
+        flc.BalancedRUS(ratio="auto").resolve_ratio(y)
+    )
+    assert flc.BalancedROS(ratio=0.3).resolve_ratio(y) == pytest.approx(0.3)
+    with pytest.raises(ValueError, match="auto"):
+        flc.BalancedROS(ratio="balanced")
+    mult = flc.build_row_mult(y, rows=flc.BalancedROS(ratio="auto", stochastic=False), seed=3)
+    assert np.all(mult[y < 0.5] == 1)
+    # ratio = min(0.5, 5 * 0.04) = 0.2 -> each positive replicated ~ 0.2 * 1920 / 80 = 4.8 times on average
+    assert np.mean(mult[y > 0.5]) == pytest.approx(0.2 * np.sum(y < 0.5) / np.sum(y > 0.5), rel=0.05)
+
+
+def test_model_spec_rows_validation_and_imbalance_args():
+    with pytest.raises(TypeError, match="ModelSpec.rows"):
+        flc.ModelSpec(name="bad", rows="rus")
+    with pytest.raises(ValueError, match="imbalance"):
+        flc.DiverseEnsemble(imbalance="sometimes")
+    with pytest.raises(ValueError, match="task='binary'"):
+        flc.DiverseEnsemble(task="regression", imbalance=True)
+    with pytest.raises(ValueError, match="imbalance_threshold"):
+        flc.DiverseEnsemble(imbalance_threshold=0.9)
+    names = {sp.name for sp in flc.imbalanced_diverse_specs("automl")}
+    assert {"gbdt_rus", "gbdt_ros", "gbdt_focal", "rf_rus", "gbdt_tomek_focal", "gbdt_is_unbalance"} <= names
+    assert [len(flc.imbalanced_diverse_specs(p)) for p in ("fast", "standard", "automl")] == [4, 8, 11]
+
+
+@cuda_only
+@pytest.mark.parametrize(
+    ("minority", "imbalance", "expected"),
+    [(0.05, "auto", True), (0.4, "auto", False), (0.05, False, False), (0.4, True, True)],
+)
+def test_diverse_ensemble_imbalance_auto_detection(minority, imbalance, expected):
+    X, y = _make_imbalanced(n=1500, minority=minority, seed=11)
+    ens = flc.DiverseEnsemble(
+        preset="fast",
+        nfold=3,
+        num_boost_round=20,
+        early_stopping_rounds=5,
+        include_oblique=False,
+        imbalance=imbalance,
+        seed=5,
+    ).fit(X, y)
+    assert ens.imbalance_applied_ is expected
+    assert ens.minority_rate_ == pytest.approx(min(minority, 1 - minority), abs=1e-3)
+    imb_names = {sp.name for sp in flc.imbalanced_diverse_specs("fast")}
+    assert bool(imb_names & {sp.name for sp in ens.specs_}) is expected
+    p = ens.predict(X)
+    assert np.all(np.isfinite(p))
+    assert np.all((p > 0) & (p < 1))
+
+
+@cuda_only
+def test_diverse_ensemble_resampled_spec_oof_covers_all_rows_and_matches_manual_ensemble():
+    """A RUS spec's training rows are resampled, but OOF is scored on every held-out row and matches
+    an Ensemble trained by hand with the same base_row_mult and fold masks."""
+    X, y = _make_imbalanced(n=2400, minority=0.06, seed=21)
+    spec = flc.ModelSpec(
+        name="gbdt_rus",
+        params={"num_leaves": 15, "max_depth": 4, "learning_rate": 0.1, "min_data_in_leaf": 5},
+        rows=flc.BalancedRUS(ratio=0.25),
+    )
+    ens = flc.DiverseEnsemble(
+        specs=[spec],
+        nfold=3,
+        num_boost_round=25,
+        early_stopping_rounds=0,
+        include_oblique=False,
+        imbalance=False,
+        base_params={"cuda_plan": _DET_PLAN},
+        seed=9,
+    ).fit(X, y)
+    oof = ens.oof_raw_[:, 0]
+    assert np.all(np.isfinite(oof))
+
+    mult = flc.build_row_mult(y, rows=flc.BalancedRUS(ratio=0.25), seed=9 + 7919)
+    assert 0 < np.sum(mult == 0) < np.sum(y < 0.5)  # some majority rows dropped, no minority rows
+    assert np.all(mult[y > 0.5] == 1)
+    params = {
+        "objective": "binary",
+        "device_type": "cuda",
+        "feature_pre_filter": False,
+        "verbose": -1,
+        "num_leaves": 15,
+        "max_depth": 4,
+        "learning_rate": 0.1,
+        "min_data_in_leaf": 5,
+        "cuda_plan": _DET_PLAN,
+    }
+    manual = flc.Ensemble(params=params, members=flc.Bags(k=3, base_seed=9), num_boost_round=25).fit(
+        X, y, fold_ids=ens.fold_ids_, base_row_mult=mult, return_oof=True, oof_raw_score=True
+    )
+    np.testing.assert_allclose(oof, manual.oof_predictions_, rtol=1e-12, atol=1e-12)
+    # Dropped majority rows still receive out-of-fold scores from the fold that held them out.
+    assert np.all(np.isfinite(oof[mult == 0]))
+
+
+@cuda_only
+def test_diverse_ensemble_imbalance_by_family_matches_all_at_once():
+    """Focal / RUS / ROS / Tomek specs land in separate batched waves with identical OOF to by_family."""
+    X, y = _make_imbalanced(n=2000, minority=0.05, seed=31)
+    common = {
+        "preset": "standard",
+        "nfold": 3,
+        "num_boost_round": 20,
+        "early_stopping_rounds": 5,
+        "include_oblique": False,
+        "base_params": {"cuda_plan": _DET_PLAN},
+        "seed": 3,
+    }
+    a = flc.DiverseEnsemble(batch_mode="by_family", **common).fit(X, y)
+    b = flc.DiverseEnsemble(batch_mode="all_at_once", **common).fit(X, y)
+    assert a.imbalance_applied_
+    assert b.imbalance_applied_
+    names = [sp.name for sp in a.specs_]
+    for i, name in enumerate(names):
+        if a.family_stats_[i].get("imbalance") and not name.startswith("dart"):
+            np.testing.assert_allclose(a.oof_raw_[:, i], b.oof_raw_[:, i], rtol=1e-9, atol=1e-9, err_msg=name)
+    labels = {a.family_stats_[i]["name"]: a.family_stats_[i]["imbalance"] for i in range(len(names))}
+    assert labels["gbdt_rus"] == "rus(auto)"
+    assert labels["gbdt_tomek_focal"] == "tomek+focal(gamma=1.0)"
+    assert labels["gbdt_is_unbalance"] == "class_weight"
+    np.testing.assert_allclose(a.predict(X[:100]), a.to_booster().predict(X[:100]), rtol=1e-11, atol=1e-11)

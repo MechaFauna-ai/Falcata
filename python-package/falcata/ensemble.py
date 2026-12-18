@@ -981,10 +981,10 @@ class Ensemble:
         else:
             self.true_prior_ = None
 
-        resolved_rus_ratio: Optional[float] = None
-        if isinstance(self.members_spec.rows, BalancedRUS):
+        resolved_balance_ratio: Optional[float] = None
+        if isinstance(self.members_spec.rows, (BalancedRUS, BalancedROS)):
             active_labels = labels_arr[effective_base_mult > 0] if effective_base_mult is not None else labels_arr
-            resolved_rus_ratio = self.members_spec.rows.resolve_ratio(active_labels)
+            resolved_balance_ratio = self.members_spec.rows.resolve_ratio(active_labels)
 
         row_policies: List[int] = []
         m_fold_ids: List[int] = []
@@ -1013,12 +1013,12 @@ class Ensemble:
             elif isinstance(self.members_spec.rows, BalancedRUS):
                 row_policies.append(_POLICY_BALANCED_RUS)
                 m_fold_ids.append(-1)
-                row_params.append(float(resolved_rus_ratio if resolved_rus_ratio is not None else 1.0))
+                row_params.append(float(resolved_balance_ratio if resolved_balance_ratio is not None else 1.0))
                 row_stoch.append(1)
             elif isinstance(self.members_spec.rows, BalancedROS):
                 row_policies.append(_POLICY_BALANCED_ROS)
                 m_fold_ids.append(-1)
-                row_params.append(float(self.members_spec.rows.ratio))
+                row_params.append(float(resolved_balance_ratio if resolved_balance_ratio is not None else 1.0))
                 row_stoch.append(1 if self.members_spec.rows.stochastic else 0)
             else:
                 row_policies.append(_POLICY_ALL)

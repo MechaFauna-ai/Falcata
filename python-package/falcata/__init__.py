@@ -36,6 +36,7 @@ from .diverse_ensemble import (
     ModelSpec,
     SelectionResult,
     default_diverse_specs,
+    imbalanced_diverse_specs,
     select_ensemble_weights,
 )
 from .engine import CVBooster, cv, train
@@ -178,6 +179,7 @@ __all__ = [
     "SelectionResult",
     "DiverseEnsemble",
     "default_diverse_specs",
+    "imbalanced_diverse_specs",
     "select_ensemble_weights",
     "Subsample",
     "Bootstrap",

@@ -57,7 +57,7 @@ All policies use Falcata's stateless counter-based Philox4x32-10 RNG (exact CPU/
 | `flc.Bootstrap()` | Poisson(1) bootstrap bagging | `0..255` |
 | `flc.FoldMask(fold_ids, holdout_fold)` | Exclude rows where `fold_ids == holdout_fold` | `{0, 1}` |
 | `flc.BalancedRUS(ratio=1.0)` | Keep all minority rows (`1`), subsample majority rows to target `n_min / n_maj = ratio`. Pass `ratio="auto"` for mild adaptive balancing (`min(0.5, max(0.05, 5 * minority_rate))`). | `{0, 1}` |
-| `flc.BalancedROS(ratio=1.0, stochastic=True)` | Keep all majority rows (`1`), replicate minority rows with integer multiplicities targeting `n_min / n_maj = ratio` (`1 + Poisson(M - 1)` when `stochastic=True`, or floor/ceil when `stochastic=False`). | `1..255` |
+| `flc.BalancedROS(ratio=1.0, stochastic=True)` | Keep all majority rows (`1`), replicate minority rows with integer multiplicities targeting `n_min / n_maj = ratio` (`1 + Poisson(M - 1)` when `stochastic=True`, or floor/ceil when `stochastic=False`). `ratio="auto"` uses the same mild adaptive target as `BalancedRUS`. | `1..255` |
 
 You can also set or clear multiplicities dynamically on an existing `Booster`:
 
@@ -183,6 +183,45 @@ booster = flc.train(
 - **Fused CUDA execution**: Quantized CUDA training uses a fused 256-thread chunk kernel (`grad_minmax_fuse`) that computes Focal gradients, Hessians, and per-chunk min/max quantization bounds in a single device pass.
 - **Dynamic schedules via `reset_parameter`**: Calling `booster.reset_parameter({"focal_gamma": ...})` or `{"focal_alpha": ...}` rebuilds the active objective and evaluation metrics so you can anneal $\gamma$ during training.
 - **LightGBM compatibility**: Focal-trained models use the standard sigmoid output transform and serialize as standard `objective=binary sigmoid:<s_val>` models, so they load cleanly in both `.falb` and stock LightGBM text tooling.
+
+---
+
+## Automatic Imbalanced Ensembles (`DiverseEnsemble(imbalance="auto")`)
+
+You usually don't know in advance whether RUS, ROS, Tomek-link cleaning, Focal Loss or class weights will help on a dataset, or with which kind of tree. `DiverseEnsemble` tries them all in one GPU run and lets the sparse selector decide:
+
+```python
+import falcata as flc
+
+ens = flc.DiverseEnsemble(task="binary", preset="standard")  # imbalance="auto" is the default
+ens.fit(X_train, y_train)
+probs = ens.predict(X_test)          # calibrated to the true class prior
+
+print(ens.imbalance_applied_, ens.minority_rate_)
+for row in ens.selected_summary():   # which families/remedies the selector kept
+    print(row["name"], row["imbalance"], round(row["weight"], 3))
+```
+
+When the minority class makes up less than `imbalance_threshold` (default `0.15`) of the training rows, the standard zoo (GBDT, Extra-Trees GBDT, DART, RF, ERT, optional oblique trees) is extended with `flc.imbalanced_diverse_specs(preset)`: 4 (`fast`), 8 (`standard`) or 11 (`automl`) families that pair a tree type with one remedy, for example `gbdt_rus`, `gbdt_ros`, `gbdt_focal`, `rf_rus` (a balanced random forest), `ert_rus`, `gbdt_tomek_focal` and `gbdt_is_unbalance`. Pass `imbalance=True` to force it on, or `imbalance=False` to switch it off.
+
+How it stays correct:
+
+- **Resampling only touches training rows.** Each family's RUS/ROS/Tomek mask is passed as `base_row_mult` and composed under the CV fold masks, so every held-out row is still scored. Out-of-fold predictions, early stopping and the selector all see the original class distribution.
+- **No recalibration step.** A resampled family's margins are shifted by a constant prior-odds offset. The `nn_logistic` selector fits one non-negative weight per family plus an intercept on those out-of-fold margins, which absorbs the offsets, so the compiled model predicts calibrated probabilities directly.
+- **Remedies that don't help are dropped.** A family with zero selector weight is pruned from the compiled `Booster`, so the extra families cost training time but no inference time unless they earn their place.
+
+You can also put row policies on your own specs:
+
+```python
+specs = flc.default_diverse_specs("binary", preset="fast") + [
+    flc.ModelSpec(name="gbdt_rus_02", params={"num_leaves": 63}, rows=flc.BalancedRUS(ratio=0.2)),
+    flc.ModelSpec(name="gbdt_tomek", params={"num_leaves": 63}, tomek=True),
+]
+ens = flc.DiverseEnsemble(task="binary", specs=specs).fit(X_train, y_train)
+```
+
+!!! note
+    Tomek links are found once over all training rows (numeric columns only, z-scored), before the fold split. Held-out rows can therefore influence which training rows a `tomek=True` family drops, though held-out labels never enter that family's training loss.
 
 !!! tip "Tuning Imbalanced Pipelines"
     - Start with `objective="focal"` (`focal_gamma=1.0` or `2.0`) or `BalancedRUS(ratio="auto")` when optimizing rank-based metrics such as PR-AUC (`average_precision`) or TPR@5%FPR.

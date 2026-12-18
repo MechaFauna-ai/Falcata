@@ -80,6 +80,18 @@ class FoldMask:
             raise ValueError(f"holdout_fold must be in [0, 255], got {self.holdout_fold}")
 
 
+def _auto_balance_ratio(y: np.ndarray) -> float:
+    """Mild data-adaptive minority-to-majority target ``min(0.5, max(0.05, 5 * minority_rate))``."""
+    y_arr = np.asarray(y, dtype=np.float32).ravel()
+    if y_arr.size == 0:
+        return 1.0
+    pos_rate = float(np.mean(y_arr > 0.5))
+    min_rate = min(pos_rate, 1.0 - pos_rate)
+    if min_rate <= 0.0:
+        return 1.0
+    return float(min(0.5, max(0.05, 5.0 * min_rate)))
+
+
 @dataclass(frozen=True)
 class BalancedRUS:
     """Random Undersampling (keep all minority rows, Bernoulli-subsample majority rows).
@@ -106,14 +118,7 @@ class BalancedRUS:
         """Resolve ``ratio`` (including ``'auto'``) against binary labels ``y``."""
         if not isinstance(self.ratio, str):
             return float(self.ratio)
-        y_arr = np.asarray(y, dtype=np.float32).ravel()
-        if y_arr.size == 0:
-            return 1.0
-        pos_rate = float(np.mean(y_arr > 0.5))
-        min_rate = min(pos_rate, 1.0 - pos_rate)
-        if min_rate <= 0.0:
-            return 1.0
-        return float(min(0.5, max(0.05, 5.0 * min_rate)))
+        return _auto_balance_ratio(y)
 
 
 @dataclass(frozen=True)
@@ -122,19 +127,31 @@ class BalancedROS:
 
     Parameters
     ----------
-    ratio : float, optional (default=1.0)
+    ratio : float or ``"auto"``, optional (default=1.0)
         Target minority-to-majority ratio after oversampling (e.g. ``1.0`` targets 1:1).
+        ``"auto"`` uses the same mild data-adaptive ratio as :class:`BalancedRUS`
+        (``min(0.5, max(0.05, 5.0 * minority_rate))``), which keeps minority multiplicities
+        small on severely skewed data instead of replicating each positive hundreds of times.
     stochastic : bool, optional (default=True)
         If True, draws ``1 + Poisson(M - 1)`` per minority row for diversity across seeds/members;
         if False, assigns deterministic floor/ceil multiplicities matching expected ``M``.
     """
 
-    ratio: float = 1.0
+    ratio: Union[float, str] = 1.0
     stochastic: bool = True
 
     def __post_init__(self) -> None:
-        if not (float(self.ratio) > 0.0 and math.isfinite(float(self.ratio))):
+        if isinstance(self.ratio, str):
+            if self.ratio != "auto":
+                raise ValueError(f"BalancedROS ratio must be a positive float or 'auto', got {self.ratio!r}")
+        elif not (float(self.ratio) > 0.0 and math.isfinite(float(self.ratio))):
             raise ValueError(f"BalancedROS ratio must be > 0, got {self.ratio}")
+
+    def resolve_ratio(self, y: np.ndarray) -> float:
+        """Resolve ``ratio`` (including ``'auto'``) against binary labels ``y``."""
+        if not isinstance(self.ratio, str):
+            return float(self.ratio)
+        return _auto_balance_ratio(y)
 
 
 RowPolicy = Union[Subsample, Bootstrap, FoldMask, BalancedRUS, BalancedROS]
@@ -367,7 +384,7 @@ def build_row_mult(
                 _POLICY_BALANCED_ROS,
                 inferred_n,
                 labels=y_bin,
-                param=rows.ratio,
+                param=rows.resolve_ratio(y_bin),
                 stochastic=rows.stochastic,
                 seed=seed,
                 stream_id=stream_id,
