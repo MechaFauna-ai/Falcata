@@ -389,7 +389,7 @@ def evaluate(args, queue):
     history = json.loads(baseline_file.read_text()) if baseline_file.exists() else {}
     references = history.setdefault("_nightly", {})
     last_window = history.get("_last_window", "")
-    primary = not args.recovery_repeat and window > last_window
+    primary = not args.recovery_repeat and (not args.record or window > last_window)
     if not primary:
         print(f"  SKIP {window}: only the first primary in a nightly window contributes to the verdict")
         if not args.recovery_repeat:
@@ -397,7 +397,9 @@ def evaluate(args, queue):
         if window == last_window and history.get("_primary_job") != queue.job:
             return 0
 
-    pending_prev = set(history.get("_pending", []))
+    # A read-only recheck may run even after this date is published, but it
+    # cannot confirm a pending slowdown from the same or a later window.
+    pending_prev = set(history.get("_pending", [])) if window > last_window else set()
     pending_now = []
     record = {}
     failures = {}
@@ -459,7 +461,7 @@ def evaluate(args, queue):
 
     for phase, cells in sorted(failures.items()):
         print(f"  FAIL {phase} regressed on: {', '.join(sorted(cells))}")
-    if failures:
+    if failures or not args.record:
         clean = not queue.contended()
     else:
         if primary:

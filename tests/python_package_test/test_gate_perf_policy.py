@@ -114,20 +114,43 @@ def test_broad_real_regression_fails_under_clean_strict(perf, queue, files, monk
     assert after["a"] == after["b"] == [1.0] * 6
 
 
-def test_warn_threshold_and_nonrecord_pending(perf, queue, files, monkeypatch, capsys):
+def test_warn_threshold_excludes_suspect_observation(perf, queue, files, monkeypatch, capsys):
     set_times(files, a=1.05)
     assert invoke(perf, monkeypatch, files) == 0
     assert "WARN a:" in capsys.readouterr().out
     assert json.loads(files[1].read_text())["a"] == [1.0] * 6
+
+
+def test_nonrecord_recheck_does_not_consume_nightly_window(perf, queue, files, monkeypatch, capsys):
     set_times(files, a=1.5)
-    before = json.loads(files[1].read_text())
+    before = files[1].read_bytes()
     assert invoke(perf, monkeypatch, files, record=False) == 0
-    assert json.loads(files[1].read_text()) == {
-        **before,
-        "_pending": ["a"],
-        "_last_window": (FIRST_WINDOW + timedelta(days=1)).isoformat(),
-        "_primary_job": "1234",
-    }
+    assert "1st occurrence" in capsys.readouterr().out
+    assert files[1].read_bytes() == before
+
+    # The supported recheck reads the live file. Full validation then starts
+    # from a separate stage containing the same history on the same date.
+    stage = files[1].with_name("candidate.json")
+    stage.write_bytes(files[1].read_bytes())
+    set_times(files, a=1.0)
+    assert invoke(perf, monkeypatch, (files[0], stage)) == 0
+    result = canonical_result(capsys.readouterr().out)
+    assert result["window"] == FIRST_WINDOW.isoformat()
+    assert result["state"] == "completed"
+    assert json.loads(stage.read_text())["a"] == [1.0] * 7
+    assert files[1].read_bytes() == before
+
+
+def test_nonrecord_recheck_cannot_confirm_pending_from_same_window(perf, queue, files, monkeypatch, capsys):
+    set_times(files, a=1.5)
+    assert invoke(perf, monkeypatch, files) == 0
+    before = files[1].read_bytes()
+    capsys.readouterr()
+    monkeypatch.setattr(perf, "remeasure", lambda *_: pytest.fail("same window cannot confirm"))
+    assert invoke(perf, monkeypatch, files, "--nightly-window", FIRST_WINDOW.isoformat(), record=False) == 0
+    row = next(row for row in canonical_result(capsys.readouterr().out)["series"] if row["phase"] == perf.TOTAL)
+    assert row["verdict"] == "pending"
+    assert files[1].read_bytes() == before
 
 
 @pytest.mark.parametrize("exists", [False, True])
