@@ -97,6 +97,9 @@ TEST(CatCTRPool, FoldCleanOOFZeroLeakage) {
   ASSERT_GT(req_len, 0);
   std::string serialized(static_cast<size_t>(req_len), '\0');
   ASSERT_EQ(FLC_CatCTRPoolToString(pool, req_len, &req_len, &serialized[0]), 0);
+  if (!serialized.empty() && serialized.back() == '\0') {
+    serialized.pop_back();
+  }
 
   CatCTRPoolHandle pool2 = nullptr;
   ASSERT_EQ(FLC_CatCTRPoolFromString(serialized.c_str(), &pool2), 0);
@@ -153,6 +156,78 @@ TEST(CatCTRPool, OrderedTargetStatsDeterministicAndFinite) {
   }
   ASSERT_EQ(FLC_CatCTRPoolFree(p1), 0);
   ASSERT_EQ(FLC_CatCTRPoolFree(p2), 0);
+}
+
+TEST(CatCTRPool, SupervisedPairSelectionPrefersInformativeOverNearID) {
+  // 16 categorical cols (120 total pairs > max_pairs=5):
+  // - cols 0 & 1 have strong XOR interaction with y (1-way marginals are ~0.5, 2-way is 0.0/1.0!)
+  // - cols 2..9 are independent noise with medium cardinality
+  // - cols 10..15 are high-cardinality near-ID columns (>60% unique rows)
+  const int64_t nrow = 600;
+  const int32_t ncol = 16;
+  std::vector<double> X(static_cast<size_t>(nrow * ncol), 0.0);
+  std::vector<double> y(static_cast<size_t>(nrow), 0.0);
+  std::vector<uint8_t> fids(static_cast<size_t>(nrow), 0);
+  for (int64_t i = 0; i < nrow; ++i) {
+    fids[static_cast<size_t>(i)] = static_cast<uint8_t>(i % 3);
+    const int a = static_cast<int>(i % 4);
+    const int b = static_cast<int>((i / 4) % 4);
+    X[static_cast<size_t>(i * ncol + 0)] = static_cast<double>(a);
+    X[static_cast<size_t>(i * ncol + 1)] = static_cast<double>(b);
+    y[static_cast<size_t>(i)] = (((a + b) & 1) == 0) ? 1.0 : 0.0;
+    for (int32_t c = 2; c < 10; ++c) {
+      X[static_cast<size_t>(i * ncol + c)] = static_cast<double>((i * (c * 7 + 3) + c) % (10 + c * 3));
+    }
+    for (int32_t c = 10; c < ncol; ++c) {
+      // Near-ID column: ~450 distinct values out of 600 rows (75% unique)
+      X[static_cast<size_t>(i * ncol + c)] = static_cast<double>((i * (c + 1)) % 450);
+    }
+  }
+  std::vector<int32_t> cat_cols(static_cast<size_t>(ncol));
+  for (int32_t c = 0; c < ncol; ++c) {
+    cat_cols[static_cast<size_t>(c)] = c;
+  }
+  const int32_t max_pairs = 5;
+  const int32_t max_ctr_cols = (ncol + max_pairs) * 3;
+  std::vector<float> out_ctr(static_cast<size_t>(nrow * max_ctr_cols), 0.0f);
+  int32_t out_num_cols = 0;
+  CatCTRPoolHandle pool = nullptr;
+  ASSERT_EQ(FLC_CatCTRFitTransform(X.data(), C_API_DTYPE_FLOAT64, nrow, ncol, 1, cat_cols.data(), ncol, y.data(),
+                                   nullptr, fids.data(), /*max_order=*/2, max_pairs, nullptr, 0, 1, 42, 4,
+                                   C_API_DTYPE_FLOAT32, 0, out_ctr.data(), static_cast<int64_t>(out_ctr.size()),
+                                   &out_num_cols, &pool),
+            0);
+  ASSERT_NE(pool, nullptr);
+  EXPECT_EQ(out_num_cols, max_ctr_cols);
+
+  int64_t req_len = 0;
+  ASSERT_EQ(FLC_CatCTRPoolToString(pool, 0, &req_len, nullptr), 0);
+  std::string serialized(static_cast<size_t>(req_len), '\0');
+  ASSERT_EQ(FLC_CatCTRPoolToString(pool, req_len, &req_len, &serialized[0]), 0);
+  if (!serialized.empty() && serialized.back() == '\0') {
+    serialized.pop_back();
+  }
+  // Parse specs directly and confirm pair (0, 1) is selected among the top 5 pairs!
+  std::vector<std::string> lines;
+  size_t pos = 0;
+  while (pos < serialized.size()) {
+    size_t nl = serialized.find('\n', pos);
+    if (nl == std::string::npos) nl = serialized.size();
+    std::string line = serialized.substr(pos, nl - pos);
+    if (!line.empty() && line != "cat_ctr_pool:" && line != "end of cat_ctr_pool") {
+      lines.push_back(line);
+    }
+    pos = nl + 1;
+  }
+  auto parsed = Falcata::EmbeddedCatCTRPool::ParseFromLines(lines, -1);
+  bool found_xor_pair = false;
+  for (int32_t s = 0; s < parsed->num_specs; ++s) {
+    if (parsed->spec_col0[static_cast<size_t>(s)] == 0 && parsed->spec_col1[static_cast<size_t>(s)] == 1) {
+      found_xor_pair = true;
+    }
+  }
+  EXPECT_TRUE(found_xor_pair);
+  ASSERT_EQ(FLC_CatCTRPoolFree(pool), 0);
 }
 
 }  // namespace

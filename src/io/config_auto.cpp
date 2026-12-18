@@ -290,6 +290,7 @@ const std::unordered_set<std::string>& Config::parameter_set() {
   "max_bin",
   "max_bin_by_feature",
   "min_data_in_bin",
+  "tail_bin_fraction",
   "bin_construct_sample_cnt",
   "data_random_seed",
   "is_enable_sparse",
@@ -610,6 +611,10 @@ void Config::GetMembersFromString(const std::unordered_map<std::string, std::str
   GetInt(params, "min_data_in_bin", &min_data_in_bin);
   CHECK_GT(min_data_in_bin, 0);
 
+  GetDouble(params, "tail_bin_fraction", &tail_bin_fraction);
+  CHECK_GE(tail_bin_fraction, 0.0);
+  CHECK_LE(tail_bin_fraction, 0.5);
+
   GetInt(params, "bin_construct_sample_cnt", &bin_construct_sample_cnt);
   CHECK_GT(bin_construct_sample_cnt, 0);
 
@@ -861,6 +866,7 @@ std::string Config::SaveMembersToString() const {
   str_buf << "[max_bin: " << max_bin << "]\n";
   str_buf << "[max_bin_by_feature: " << Common::Join(max_bin_by_feature, ",") << "]\n";
   str_buf << "[min_data_in_bin: " << min_data_in_bin << "]\n";
+  str_buf << "[tail_bin_fraction: " << tail_bin_fraction << "]\n";
   str_buf << "[bin_construct_sample_cnt: " << bin_construct_sample_cnt << "]\n";
   str_buf << "[data_random_seed: " << data_random_seed << "]\n";
   str_buf << "[is_enable_sparse: " << is_enable_sparse << "]\n";
@@ -1017,6 +1023,7 @@ const std::unordered_map<std::string, std::vector<std::string>>& Config::paramet
     {"max_bin", {"max_bins"}},
     {"max_bin_by_feature", {}},
     {"min_data_in_bin", {}},
+    {"tail_bin_fraction", {}},
     {"bin_construct_sample_cnt", {"subsample_for_bin"}},
     {"data_random_seed", {"data_seed"}},
     {"is_enable_sparse", {"is_sparse", "enable_sparse", "sparse"}},
@@ -1189,6 +1196,7 @@ const std::unordered_map<std::string, std::string>& Config::ParameterTypes() {
     {"max_bin", "int"},
     {"max_bin_by_feature", "vector<int>"},
     {"min_data_in_bin", "int"},
+    {"tail_bin_fraction", "double"},
     {"bin_construct_sample_cnt", "int"},
     {"data_random_seed", "int"},
     {"is_enable_sparse", "bool"},

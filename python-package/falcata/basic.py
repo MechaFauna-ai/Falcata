@@ -2865,6 +2865,7 @@ class Dataset:
                 "pre_partition",
                 "precise_float_parser",
                 "split_axis",
+                "tail_bin_fraction",
                 "two_round",
                 "use_missing",
                 "weight_column",
@@ -8148,19 +8149,21 @@ class Booster:
         num_raw_features: Optional[int] = None,
         raw_col_indices: Optional[Union[List[int], Tuple[int, ...], np.ndarray]] = None,
         zero_terms: bool = False,
+        na_summary_blocks: int = 0,
+        na_raw_limit: int = 0,
     ) -> "Booster":
-        """Embed a fitted ``ObliquePool`` natively inside this C++ Booster.
+        """Embed a fitted ``ObliquePool`` (and/or row-missingness summary) natively inside this C++ Booster.
 
         Once attached, ``predict()`` on CPU and CUDA accepts raw ``num_raw_features`` input
         columns directly (NumPy, pandas DataFrames with categoricals, CuPy/PyTorch CUDA
-        tensors, CSR/CSC) and computes oblique projections natively in C++/CUDA without any
-        external sidecar or Python transform. Persists across ``save_model()`` (text & ``.falb``),
-        ``model_to_string()``, and pickling.
+        tensors, CSR/CSC) and computes oblique projections and optional NA summary counts
+        natively in C++/CUDA without any external sidecar or Python transform. Persists across
+        ``save_model()`` (text & ``.falb``), ``model_to_string()``, and pickling.
 
         Parameters
         ----------
-        pool : ObliquePool
-            Fitted ``ObliquePool`` instance.
+        pool : ObliquePool or None
+            Fitted ``ObliquePool`` instance (may be ``None`` when ``na_summary_blocks > 0``).
         num_raw_features : int or None, optional (default=None)
             Total raw input column count (including non-projected/categorical columns).
             Defaults to ``pool.num_features_``.
@@ -8171,78 +8174,116 @@ class Booster:
         zero_terms : bool, optional (default=False)
             If True, attach a zero-term schema placeholder (zero projection compute) when
             all oblique trees were pruned out of the model.
+        na_summary_blocks : int, optional (default=0)
+            Number of column-block missingness summary counts appended after projections
+            (``1 + na_summary_blocks`` features: ``[total_na, blk_0_na, ...]``). 0 disables.
+        na_raw_limit : int, optional (default=0)
+            Number of leading raw columns scanned for NaN (0 scans all ``num_raw_features``).
         """
-        if getattr(pool, "feature_idx_", None) is None or getattr(pool, "weights_", None) is None:
-            raise FalcataError("ObliquePool must be fitted before attaching to a Booster.")
-        pool_n_feat = int(pool.num_features_)
-        n_proj = int(pool.num_projections)
-        n_raw = pool_n_feat if num_raw_features is None else int(num_raw_features)
-        if raw_col_indices is not None:
-            col_map = np.asarray(list(raw_col_indices), dtype=np.int32)
-            if col_map.ndim != 1 or len(col_map) != pool_n_feat:
-                raise ValueError(
-                    f"raw_col_indices must have length {pool_n_feat} (pool.num_features_), got {col_map.shape}"
-                )
-            if np.any(col_map < 0) or np.any(col_map >= n_raw):
-                raise ValueError(f"raw_col_indices entries must lie in [0, {n_raw})")
-            if len(np.unique(col_map)) != pool_n_feat:
-                raise ValueError("raw_col_indices must not contain duplicate column indices")
-        elif n_raw != pool_n_feat:
-            raise ValueError(
-                f"raw_col_indices is required when num_raw_features ({n_raw}) != pool.num_features_ ({pool_n_feat})"
-            )
-        else:
-            col_map = None
-
-        center = np.zeros(n_raw, dtype=np.float64)
-        scale = np.ones(n_raw, dtype=np.float64)
-        if zero_terms:
-            split_imp = self.feature_importance(importance_type="split")
-            if n_raw + n_proj <= len(split_imp) and int(np.sum(split_imp[n_raw : n_raw + n_proj])) > 0:
-                raise ValueError("zero_terms=True cannot be used when trees still split on oblique projection columns.")
-            offsets = np.zeros(n_proj + 1, dtype=np.int64)
+        na_blocks = int(na_summary_blocks)
+        na_lim = int(na_raw_limit)
+        if pool is None:
+            if na_blocks <= 0:
+                raise ValueError("pool cannot be None unless na_summary_blocks > 0")
+            if num_raw_features is None or int(num_raw_features) < 1:
+                raise ValueError("num_raw_features (>= 1) is required when pool is None")
+            n_raw = int(num_raw_features)
+            n_proj = 0
+            center = np.zeros(n_raw, dtype=np.float64)
+            scale = np.ones(n_raw, dtype=np.float64)
+            offsets = np.zeros(1, dtype=np.int64)
             cols = np.empty(0, dtype=np.int32)
             weights = np.empty(0, dtype=np.float64)
         else:
-            pool_center = np.asarray(pool.center_, dtype=np.float64)
-            pool_scale = np.asarray(pool.scale_, dtype=np.float64)
-            if pool_center.shape != (pool_n_feat,) or pool_scale.shape != (pool_n_feat,):
+            if getattr(pool, "feature_idx_", None) is None or getattr(pool, "weights_", None) is None:
+                raise FalcataError("ObliquePool must be fitted before attaching to a Booster.")
+            pool_n_feat = int(pool.num_features_)
+            n_proj = int(pool.num_projections)
+            n_raw = pool_n_feat if num_raw_features is None else int(num_raw_features)
+            if raw_col_indices is not None:
+                col_map = np.asarray(list(raw_col_indices), dtype=np.int32)
+                if col_map.ndim != 1 or len(col_map) != pool_n_feat:
+                    raise ValueError(
+                        f"raw_col_indices must have length {pool_n_feat} (pool.num_features_), got {col_map.shape}"
+                    )
+                if np.any(col_map < 0) or np.any(col_map >= n_raw):
+                    raise ValueError(f"raw_col_indices entries must lie in [0, {n_raw})")
+                if len(np.unique(col_map)) != pool_n_feat:
+                    raise ValueError("raw_col_indices must not contain duplicate column indices")
+            elif n_raw != pool_n_feat:
                 raise ValueError(
-                    f"pool.center_ {pool_center.shape} and pool.scale_ {pool_scale.shape} "
-                    f"must have shape ({pool_n_feat},)"
+                    f"raw_col_indices is required when num_raw_features ({n_raw}) != pool.num_features_ ({pool_n_feat})"
                 )
-            if col_map is None:
-                center[:] = pool_center
-                scale[:] = pool_scale
             else:
-                center[col_map] = pool_center
-                scale[col_map] = pool_scale
-            lengths = [len(idx) for idx in pool.feature_idx_]
-            offsets = np.zeros(n_proj + 1, dtype=np.int64)
-            np.cumsum(lengths, out=offsets[1:])
-            total_terms = int(offsets[-1])
-            if total_terms > 0:
-                raw_idx = np.ascontiguousarray(np.concatenate(pool.feature_idx_), dtype=np.int32)
-                cols = np.ascontiguousarray(col_map[raw_idx], dtype=np.int32) if col_map is not None else raw_idx
-                weights = np.ascontiguousarray(np.concatenate(pool.weights_), dtype=np.float64)
-            else:
+                col_map = None
+
+            center = np.zeros(n_raw, dtype=np.float64)
+            scale = np.ones(n_raw, dtype=np.float64)
+            if zero_terms:
+                split_imp = self.feature_importance(importance_type="split")
+                if n_raw + n_proj <= len(split_imp) and int(np.sum(split_imp[n_raw : n_raw + n_proj])) > 0:
+                    raise ValueError(
+                        "zero_terms=True cannot be used when trees still split on oblique projection columns."
+                    )
+                offsets = np.zeros(n_proj + 1, dtype=np.int64)
                 cols = np.empty(0, dtype=np.int32)
                 weights = np.empty(0, dtype=np.float64)
+            else:
+                pool_center = np.asarray(pool.center_, dtype=np.float64)
+                pool_scale = np.asarray(pool.scale_, dtype=np.float64)
+                if pool_center.shape != (pool_n_feat,) or pool_scale.shape != (pool_n_feat,):
+                    raise ValueError(
+                        f"pool.center_ {pool_center.shape} and pool.scale_ {pool_scale.shape} "
+                        f"must have shape ({pool_n_feat},)"
+                    )
+                if col_map is None:
+                    center[:] = pool_center
+                    scale[:] = pool_scale
+                else:
+                    center[col_map] = pool_center
+                    scale[col_map] = pool_scale
+                lengths = [len(idx) for idx in pool.feature_idx_]
+                offsets = np.zeros(n_proj + 1, dtype=np.int64)
+                np.cumsum(lengths, out=offsets[1:])
+                total_terms = int(offsets[-1])
+                if total_terms > 0:
+                    raw_idx = np.ascontiguousarray(np.concatenate(pool.feature_idx_), dtype=np.int32)
+                    cols = np.ascontiguousarray(col_map[raw_idx], dtype=np.int32) if col_map is not None else raw_idx
+                    weights = np.ascontiguousarray(np.concatenate(pool.weights_), dtype=np.float64)
+                else:
+                    cols = np.empty(0, dtype=np.int32)
+                    weights = np.empty(0, dtype=np.float64)
 
         cols_ptr = ctypes.c_void_p(int(cols.ctypes.data) if len(cols) > 0 else 0)
         weights_ptr = ctypes.c_void_p(int(weights.ctypes.data) if len(weights) > 0 else 0)
-        _safe_call(
-            _LIB.FLC_BoosterSetObliquePool(
-                self._handle,
-                ctypes.c_int32(n_raw),
-                ctypes.c_int32(n_proj),
-                ctypes.c_void_p(int(offsets.ctypes.data)),
-                cols_ptr,
-                weights_ptr,
-                ctypes.c_void_p(int(center.ctypes.data)),
-                ctypes.c_void_p(int(scale.ctypes.data)),
+        if na_blocks > 0 or na_lim > 0 or n_proj == 0:
+            _safe_call(
+                _LIB.FLC_BoosterSetObliquePoolEx(
+                    self._handle,
+                    ctypes.c_int32(n_raw),
+                    ctypes.c_int32(n_proj),
+                    ctypes.c_void_p(int(offsets.ctypes.data)),
+                    cols_ptr,
+                    weights_ptr,
+                    ctypes.c_void_p(int(center.ctypes.data)),
+                    ctypes.c_void_p(int(scale.ctypes.data)),
+                    ctypes.c_int32(na_blocks),
+                    ctypes.c_int32(na_lim),
+                )
             )
-        )
+        else:
+            _safe_call(
+                _LIB.FLC_BoosterSetObliquePool(
+                    self._handle,
+                    ctypes.c_int32(n_raw),
+                    ctypes.c_int32(n_proj),
+                    ctypes.c_void_p(int(offsets.ctypes.data)),
+                    cols_ptr,
+                    weights_ptr,
+                    ctypes.c_void_p(int(center.ctypes.data)),
+                    ctypes.c_void_p(int(scale.ctypes.data)),
+                )
+            )
         self._clear_fast_predict_cache()
         return self
 

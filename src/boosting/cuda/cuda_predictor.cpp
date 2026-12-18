@@ -1695,7 +1695,7 @@ void CUDAPredictor::Predict(const Boosting* boosting, const Boosting::PredictRan
                                ? (dev_cat_ctr->num_raw_features() + dev_cat_ctr->num_ctr_features())
                                : req.num_col;
   const int32_t aug_cols = (dev_oblique != nullptr)
-                               ? (dev_oblique->num_raw_features() + dev_oblique->num_proj())
+                               ? dev_oblique->total_augmented_features()
                                : ctr_cols;
   if (dev_cat_ctr != nullptr) {
     const int32_t expected_ctr_out = (dev_oblique != nullptr) ? dev_oblique->num_raw_features() : view.num_feature;

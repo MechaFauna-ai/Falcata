@@ -207,6 +207,17 @@ __device__ __forceinline__ OutT LoadAsOutDev(InT val) {
 }
 
 template <typename InT, bool kIsFloat16>
+__device__ __forceinline__ bool IsNaNDev(InT raw) {
+  if constexpr (kIsFloat16) {
+    return isnan(__half2float(__ushort_as_half(raw)));
+  } else if constexpr (std::is_floating_point<InT>::value) {
+    return isnan(raw);
+  } else {
+    return false;
+  }
+}
+
+template <typename InT, bool kIsFloat16>
 __device__ __forceinline__ float NormalizeDev(InT raw, float ctr, float scl) {
   float v = LoadAsFloat32Dev<InT, kIsFloat16>(raw);
   if constexpr (kIsFloat16 || std::is_floating_point<InT>::value) {
@@ -231,14 +242,14 @@ __global__ void ObliqueTransformSharedKernel(const InT* __restrict__ src,
                                              const float* __restrict__ center,
                                              const float* __restrict__ scale,
                                              int copy_orig,
+                                             int64_t out_row_stride,
                                              OutT* __restrict__ dst) {
   extern __shared__ float smem_norm[];
   const int64_t orig_cols = copy_orig ? static_cast<int64_t>(ncol) : 0;
-  const int64_t out_cols = orig_cols + static_cast<int64_t>(num_proj);
 
   for (int64_t row = static_cast<int64_t>(blockIdx.x); row < nrow; row += static_cast<int64_t>(gridDim.x)) {
     const InT* in_row = src + row * row_stride;
-    OutT* out_row = dst + row * out_cols;
+    OutT* out_row = dst + row * out_row_stride;
 
     for (int32_t c = static_cast<int32_t>(threadIdx.x); c < ncol; c += static_cast<int32_t>(blockDim.x)) {
       const InT raw = in_row[c];
@@ -278,6 +289,7 @@ __global__ void ObliqueTransformDirectKernel(const InT* __restrict__ src,
                                              const float* __restrict__ center,
                                              const float* __restrict__ scale,
                                              int copy_orig,
+                                             int64_t out_row_stride,
                                              OutT* __restrict__ dst) {
   const int64_t orig_cols = copy_orig ? static_cast<int64_t>(ncol) : 0;
   const int64_t out_cols = orig_cols + static_cast<int64_t>(num_proj);
@@ -285,7 +297,7 @@ __global__ void ObliqueTransformDirectKernel(const InT* __restrict__ src,
 
   for (int64_t row = static_cast<int64_t>(blockIdx.x); row < nrow; row += static_cast<int64_t>(gridDim.x)) {
     const InT* in_row = src + row * row_stride;
-    OutT* out_row = dst + row * out_cols;
+    OutT* out_row = dst + row * out_row_stride;
     for (int64_t col = static_cast<int64_t>(blockIdx.y) * static_cast<int64_t>(blockDim.x) +
                        static_cast<int64_t>(threadIdx.x);
          col < out_cols;
@@ -309,6 +321,44 @@ __global__ void ObliqueTransformDirectKernel(const InT* __restrict__ src,
 }
 
 template <typename InT, bool kIsFloat16, typename OutT>
+__global__ void EmbeddedObliqueNaSummaryKernel(const InT* __restrict__ src,
+                                               int64_t nrow,
+                                               int32_t limit,
+                                               int64_t row_stride,
+                                               int64_t col_stride,
+                                               int32_t na_blocks,
+                                               int64_t dst_offset,
+                                               int64_t out_row_stride,
+                                               OutT* __restrict__ dst) {
+  const int64_t step = static_cast<int64_t>(gridDim.x) * static_cast<int64_t>(blockDim.x);
+  for (int64_t row = static_cast<int64_t>(blockIdx.x) * static_cast<int64_t>(blockDim.x) +
+                     static_cast<int64_t>(threadIdx.x);
+       row < nrow;
+       row += step) {
+    const InT* in_row = src + row * row_stride;
+    OutT* out_na = dst + row * out_row_stride + dst_offset;
+    int32_t block_counts[EmbeddedObliquePool::kMaxNaSummaryBlocks];
+    for (int32_t b = 0; b < na_blocks; ++b) {
+      block_counts[b] = 0;
+    }
+    int32_t total_na = 0;
+    if constexpr (kIsFloat16 || std::is_floating_point<InT>::value) {
+      for (int32_t c = 0; c < limit; ++c) {
+        if (IsNaNDev<InT, kIsFloat16>(in_row[static_cast<int64_t>(c) * col_stride])) {
+          ++total_na;
+          const int32_t b = static_cast<int32_t>((static_cast<int64_t>(c) * na_blocks) / limit);
+          ++block_counts[b];
+        }
+      }
+    }
+    out_na[0] = static_cast<OutT>(total_na);
+    for (int32_t b = 0; b < na_blocks; ++b) {
+      out_na[1 + b] = static_cast<OutT>(block_counts[b]);
+    }
+  }
+}
+
+template <typename InT, bool kIsFloat16, typename OutT>
 void LaunchObliqueTransformCUDA(const InT* src,
                                 int64_t nrow,
                                 int32_t ncol,
@@ -322,6 +372,7 @@ void LaunchObliqueTransformCUDA(const InT* src,
                                 const float* d_center,
                                 const float* d_scale,
                                 int copy_orig,
+                                int64_t out_row_stride,
                                 OutT* dst,
                                 cudaStream_t stream) {
   const int64_t orig_cols = copy_orig ? static_cast<int64_t>(ncol) : 0;
@@ -333,7 +384,8 @@ void LaunchObliqueTransformCUDA(const InT* src,
     const unsigned int grid_x = static_cast<unsigned int>(std::min<int64_t>(nrow, 262144LL));
     const size_t smem_bytes = static_cast<size_t>(ncol) * sizeof(float);
     ObliqueTransformSharedKernel<InT, kIsFloat16, OutT><<<grid_x, kObliqueBlockThreads, smem_bytes, stream>>>(
-        src, nrow, ncol, row_stride, num_proj, d_offsets, d_cols, d_weights, d_center, d_scale, copy_orig, dst);
+        src, nrow, ncol, row_stride, num_proj, d_offsets, d_cols, d_weights, d_center, d_scale,
+        copy_orig, out_row_stride, dst);
   } else {
     const unsigned int grid_x = static_cast<unsigned int>(std::min<int64_t>(nrow, 262144LL));
     const int64_t col_blocks = (out_cols + kObliqueBlockThreads - 1) / kObliqueBlockThreads;
@@ -341,7 +393,7 @@ void LaunchObliqueTransformCUDA(const InT* src,
     dim3 grid(grid_x, grid_y, 1);
     ObliqueTransformDirectKernel<InT, kIsFloat16, OutT><<<grid, kObliqueBlockThreads, 0, stream>>>(
         src, nrow, ncol, row_stride, col_stride, num_proj,
-        d_offsets, d_cols, d_weights, d_center, d_scale, copy_orig, dst);
+        d_offsets, d_cols, d_weights, d_center, d_scale, copy_orig, out_row_stride, dst);
   }
   CUDASUCCESS_OR_FATAL(cudaGetLastError());
 }
@@ -361,57 +413,86 @@ void DispatchObliqueTransformCUDAIn(const void* data,
                                     const float* d_center,
                                     const float* d_scale,
                                     int copy_orig,
+                                    int64_t out_row_stride,
                                     OutT* out,
                                     cudaStream_t stream) {
   switch (data_type) {
     case C_API_DTYPE_FLOAT32:
       LaunchObliqueTransformCUDA<float, false, OutT>(
           reinterpret_cast<const float*>(data), nrow, ncol, row_stride, col_stride, num_proj, total_terms,
-          d_offsets, d_cols, d_weights, d_center, d_scale, copy_orig, out, stream);
+          d_offsets, d_cols, d_weights, d_center, d_scale, copy_orig, out_row_stride, out, stream);
       break;
     case C_API_DTYPE_FLOAT64:
       LaunchObliqueTransformCUDA<double, false, OutT>(
           reinterpret_cast<const double*>(data), nrow, ncol, row_stride, col_stride, num_proj, total_terms,
-          d_offsets, d_cols, d_weights, d_center, d_scale, copy_orig, out, stream);
+          d_offsets, d_cols, d_weights, d_center, d_scale, copy_orig, out_row_stride, out, stream);
       break;
     case C_API_DTYPE_INT32:
       LaunchObliqueTransformCUDA<int32_t, false, OutT>(
           reinterpret_cast<const int32_t*>(data), nrow, ncol, row_stride, col_stride, num_proj, total_terms,
-          d_offsets, d_cols, d_weights, d_center, d_scale, copy_orig, out, stream);
+          d_offsets, d_cols, d_weights, d_center, d_scale, copy_orig, out_row_stride, out, stream);
       break;
     case C_API_DTYPE_INT64:
       LaunchObliqueTransformCUDA<int64_t, false, OutT>(
           reinterpret_cast<const int64_t*>(data), nrow, ncol, row_stride, col_stride, num_proj, total_terms,
-          d_offsets, d_cols, d_weights, d_center, d_scale, copy_orig, out, stream);
+          d_offsets, d_cols, d_weights, d_center, d_scale, copy_orig, out_row_stride, out, stream);
       break;
     case C_API_DTYPE_INT8:
       LaunchObliqueTransformCUDA<int8_t, false, OutT>(
           reinterpret_cast<const int8_t*>(data), nrow, ncol, row_stride, col_stride, num_proj, total_terms,
-          d_offsets, d_cols, d_weights, d_center, d_scale, copy_orig, out, stream);
+          d_offsets, d_cols, d_weights, d_center, d_scale, copy_orig, out_row_stride, out, stream);
       break;
     case C_API_DTYPE_INT16:
       LaunchObliqueTransformCUDA<int16_t, false, OutT>(
           reinterpret_cast<const int16_t*>(data), nrow, ncol, row_stride, col_stride, num_proj, total_terms,
-          d_offsets, d_cols, d_weights, d_center, d_scale, copy_orig, out, stream);
+          d_offsets, d_cols, d_weights, d_center, d_scale, copy_orig, out_row_stride, out, stream);
       break;
     case C_API_DTYPE_UINT8:
       LaunchObliqueTransformCUDA<uint8_t, false, OutT>(
           reinterpret_cast<const uint8_t*>(data), nrow, ncol, row_stride, col_stride, num_proj, total_terms,
-          d_offsets, d_cols, d_weights, d_center, d_scale, copy_orig, out, stream);
+          d_offsets, d_cols, d_weights, d_center, d_scale, copy_orig, out_row_stride, out, stream);
       break;
     case C_API_DTYPE_UINT16:
       LaunchObliqueTransformCUDA<uint16_t, false, OutT>(
           reinterpret_cast<const uint16_t*>(data), nrow, ncol, row_stride, col_stride, num_proj, total_terms,
-          d_offsets, d_cols, d_weights, d_center, d_scale, copy_orig, out, stream);
+          d_offsets, d_cols, d_weights, d_center, d_scale, copy_orig, out_row_stride, out, stream);
       break;
     case C_API_DTYPE_FLOAT16:
       LaunchObliqueTransformCUDA<uint16_t, true, OutT>(
           reinterpret_cast<const uint16_t*>(data), nrow, ncol, row_stride, col_stride, num_proj, total_terms,
-          d_offsets, d_cols, d_weights, d_center, d_scale, copy_orig, out, stream);
+          d_offsets, d_cols, d_weights, d_center, d_scale, copy_orig, out_row_stride, out, stream);
       break;
     default:
       Log::Fatal("FLC_ObliqueTransformCUDA: unsupported data_type %d", data_type);
   }
+}
+
+template <typename OutT>
+void LaunchNaSummaryCUDA(const void* data,
+                         int data_type,
+                         int64_t nrow,
+                         int32_t limit,
+                         int64_t row_stride,
+                         int64_t col_stride,
+                         int32_t na_blocks,
+                         int64_t dst_offset,
+                         int64_t out_row_stride,
+                         OutT* out,
+                         cudaStream_t stream) {
+  const int64_t row_blocks = (nrow + kObliqueBlockThreads - 1) / kObliqueBlockThreads;
+  const unsigned int grid_x = static_cast<unsigned int>(std::min<int64_t>(std::max<int64_t>(1, row_blocks), 262144LL));
+  if (data_type == C_API_DTYPE_FLOAT32) {
+    EmbeddedObliqueNaSummaryKernel<float, false, OutT><<<grid_x, kObliqueBlockThreads, 0, stream>>>(
+        reinterpret_cast<const float*>(data), nrow, limit, row_stride, col_stride,
+        na_blocks, dst_offset, out_row_stride, out);
+  } else if (data_type == C_API_DTYPE_FLOAT64) {
+    EmbeddedObliqueNaSummaryKernel<double, false, OutT><<<grid_x, kObliqueBlockThreads, 0, stream>>>(
+        reinterpret_cast<const double*>(data), nrow, limit, row_stride, col_stride,
+        na_blocks, dst_offset, out_row_stride, out);
+  } else {
+    Log::Fatal("LaunchNaSummaryCUDA: unsupported data_type %d", data_type);
+  }
+  CUDASUCCESS_OR_FATAL(cudaGetLastError());
 }
 
 template <typename InT, bool kIsFloat16>
@@ -592,12 +673,12 @@ void ObliqueTransformCUDA(const void* data,
   if (out_dtype == C_API_DTYPE_FLOAT32) {
     DispatchObliqueTransformCUDAIn<float>(
         data, data_type, nrow, ncol, row_stride, col_stride, num_proj, total_terms,
-        d_offsets, d_cols, d_weights, d_center, d_scale, copy_orig,
+        d_offsets, d_cols, d_weights, d_center, d_scale, copy_orig, out_cols,
         reinterpret_cast<float*>(out), stream);
   } else {
     DispatchObliqueTransformCUDAIn<double>(
         data, data_type, nrow, ncol, row_stride, col_stride, num_proj, total_terms,
-        d_offsets, d_cols, d_weights, d_center, d_scale, copy_orig,
+        d_offsets, d_cols, d_weights, d_center, d_scale, copy_orig, out_cols,
         reinterpret_cast<double*>(out), stream);
   }
 
@@ -692,6 +773,8 @@ CUDADeviceObliquePool::CUDADeviceObliquePool(const EmbeddedObliquePool& host_poo
     : device_id_(device_id),
       num_raw_features_(host_pool.num_raw_features),
       num_proj_(host_pool.num_proj),
+      na_summary_blocks_(host_pool.na_summary_blocks),
+      na_raw_limit_(host_pool.EffectiveNaRawLimit()),
       total_terms_(host_pool.TotalTerms()) {
   ScopedCudaDevice dev_guard(device_id_);
   const size_t offsets_bytes = static_cast<size_t>(num_proj_ + 1) * sizeof(int64_t);
@@ -738,20 +821,35 @@ void LaunchEmbeddedObliqueTransformCUDA(const CUDADeviceObliquePool& dev_pool,
   if (nrow <= 0) {
     return;
   }
+  const int64_t out_row_stride = static_cast<int64_t>(dev_pool.total_augmented_features());
+  const int64_t na_dst_offset = static_cast<int64_t>(dev_pool.num_raw_features()) +
+                                static_cast<int64_t>(dev_pool.num_proj());
   if (data_type == C_API_DTYPE_FLOAT32) {
     DispatchObliqueTransformCUDAIn<float>(
         d_src, data_type, nrow, dev_pool.num_raw_features(), row_stride, col_stride,
         dev_pool.num_proj(), dev_pool.total_terms(),
         dev_pool.d_offsets(), dev_pool.d_cols(), dev_pool.d_weights(),
-        dev_pool.d_center(), dev_pool.d_scale(), /*copy_orig=*/1,
+        dev_pool.d_center(), dev_pool.d_scale(), /*copy_orig=*/1, out_row_stride,
         reinterpret_cast<float*>(d_dst), stream);
+    if (dev_pool.na_summary_blocks() > 0) {
+      LaunchNaSummaryCUDA<float>(
+          d_src, data_type, nrow, dev_pool.na_raw_limit(), row_stride, col_stride,
+          dev_pool.na_summary_blocks(), na_dst_offset, out_row_stride,
+          reinterpret_cast<float*>(d_dst), stream);
+    }
   } else if (data_type == C_API_DTYPE_FLOAT64) {
     DispatchObliqueTransformCUDAIn<double>(
         d_src, data_type, nrow, dev_pool.num_raw_features(), row_stride, col_stride,
         dev_pool.num_proj(), dev_pool.total_terms(),
         dev_pool.d_offsets(), dev_pool.d_cols(), dev_pool.d_weights(),
-        dev_pool.d_center(), dev_pool.d_scale(), /*copy_orig=*/1,
+        dev_pool.d_center(), dev_pool.d_scale(), /*copy_orig=*/1, out_row_stride,
         reinterpret_cast<double*>(d_dst), stream);
+    if (dev_pool.na_summary_blocks() > 0) {
+      LaunchNaSummaryCUDA<double>(
+          d_src, data_type, nrow, dev_pool.na_raw_limit(), row_stride, col_stride,
+          dev_pool.na_summary_blocks(), na_dst_offset, out_row_stride,
+          reinterpret_cast<double*>(d_dst), stream);
+    }
   } else {
     Log::Fatal("LaunchEmbeddedObliqueTransformCUDA: unsupported data_type %d", data_type);
   }

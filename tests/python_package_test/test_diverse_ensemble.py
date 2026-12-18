@@ -2,6 +2,7 @@
 """Tests for RF/ERT in CUDAEnsembleTrainer, heterogeneous pruning/intercept merge, C++ selectors, and DiverseEnsemble."""
 
 import os
+import pickle
 import subprocess
 import sys
 
@@ -1525,7 +1526,7 @@ def test_model_spec_rows_validation_and_native_catalog():
         flc.DiverseEnsemble(task="regression", imbalance=True)
     with pytest.raises(ValueError, match="imbalance_threshold"):
         flc.DiverseEnsemble(imbalance_threshold=0.9)
-    assert [len(flc.imbalanced_diverse_specs(p)) for p in ("fast", "standard", "automl")] == [4, 8, 11]
+    assert [len(flc.imbalanced_diverse_specs(p)) for p in ("fast", "standard", "automl")] == [5, 9, 12]
     by_name = {sp.name: sp for sp in flc.imbalanced_diverse_specs("automl")}
     assert by_name["gbdt_rus"].rows == flc.BalancedRUS(ratio="auto")
     assert by_name["gbdt_ros"].rows == flc.BalancedROS(ratio="auto")
@@ -1954,3 +1955,142 @@ def test_cuda_hot_slot_reuse_bynode_determinism_and_standalone_parity():
     bst_ref = flc.train(ref_params, ds_full, num_boost_round=12, row_mult=tr_mask.astype(np.uint8))
     ref_val = bst_ref.predict(X[~tr_mask], raw_score=True)
     np.testing.assert_allclose(ens1.oof_predictions_[3, ~tr_mask], ref_val, rtol=1e-10, atol=1e-10)
+
+
+@pytest.mark.parametrize("device_type", ["cpu", pytest.param("cuda", marks=cuda_only)])
+@pytest.mark.parametrize("include_oblique", [True, False])
+def test_diverse_ensemble_triple_embedded_ctr_oblique_na_summary_parity(tmp_path, device_type, include_oblique):
+    """CatCTR + supervised Oblique + NA summary (including NA-only when include_oblique=False) match CPU/CUDA/txt/falb."""
+    pd = pytest.importorskip("pandas")
+    rng = np.random.default_rng(314)
+    n_tr, n_te = 600, 120
+    n_tot = n_tr + n_te
+    df = pd.DataFrame(
+        {
+            "num0": rng.normal(size=n_tot).astype(np.float32),
+            "num1": rng.normal(size=n_tot).astype(np.float32),
+            "num2": rng.normal(size=n_tot).astype(np.float32),
+            "num3": rng.normal(size=n_tot).astype(np.float32),
+            "cat0": pd.Categorical(rng.integers(0, 25, size=n_tot)),
+            "cat1": pd.Categorical(rng.integers(0, 20, size=n_tot)),
+        }
+    )
+    # Inject structured missingness correlated with target
+    na_rows = rng.random(n_tot) < 0.25
+    df.loc[na_rows, "num0"] = np.nan
+    df.loc[na_rows, "num2"] = np.nan
+    cat_na = rng.random(n_tot) < 0.1
+    df.loc[cat_na, "cat0"] = np.nan
+
+    logits = (
+        1.2 * np.nan_to_num(df["num0"].to_numpy())
+        - 1.0 * df["num1"].to_numpy()
+        + 1.5 * na_rows.astype(np.float32)
+        + 0.8 * (df["cat0"].cat.codes.to_numpy() % 5 == 0)
+    )
+    y = (rng.random(n_tot) < 1.0 / (1.0 + np.exp(-(logits - 1.5)))).astype(np.float32)
+    X_tr, X_te = df.iloc[:n_tr].reset_index(drop=True), df.iloc[n_tr:].reset_index(drop=True)
+    y_tr = y[:n_tr]
+
+    specs = [
+        flc.ModelSpec(name="gbdt_raw", params={"num_leaves": 15, "learning_rate": 0.1}),
+    ]
+    if include_oblique:
+        specs.append(flc.ModelSpec(name="gbdt_ob", params={"num_leaves": 15, "learning_rate": 0.1}, oblique=True))
+
+    ens = flc.DiverseEnsemble(
+        task="binary",
+        specs=specs,
+        nfold=3,
+        num_boost_round=25,
+        early_stopping_rounds=0,
+        include_oblique=include_oblique,
+        oblique_projections=16,
+        oblique_supervised_fraction=0.5,
+        missing_summary=True,
+        cat_ctr=True,
+        device_type=device_type,
+        seed=7,
+    ).fit(X_tr, y_tr)
+
+    assert ens.cat_ctr_applied_ is True
+    assert ens.na_summary_blocks_ == 4
+    bst = ens.to_booster()
+    assert bst.has_cat_ctr_pool is True
+    assert bst.has_oblique_pool is True
+
+    p_ens = ens.predict(X_te)
+    p_cpu = bst.predict(X_te, device_type="cpu")
+    np.testing.assert_allclose(p_cpu, p_ens, rtol=1e-6, atol=1e-6)
+
+    # Round-trip text and .falb
+    txt_path = tmp_path / "triple.txt"
+    falb_path = tmp_path / "triple.falb"
+    bst.save_model(str(txt_path))
+    bst.save_model(str(falb_path))
+    p_txt = flc.Booster(model_file=str(txt_path)).predict(X_te, device_type="cpu")
+    p_falb = flc.Booster(model_file=str(falb_path)).predict(X_te, device_type="cpu")
+    np.testing.assert_allclose(p_txt, p_cpu, rtol=1e-6, atol=1e-6)
+    np.testing.assert_allclose(p_falb, p_cpu, rtol=1e-6, atol=1e-6)
+
+    if device_type == "cuda":
+        p_cuda = flc.Booster(model_file=str(falb_path)).predict(X_te, device_type="cuda")
+        np.testing.assert_allclose(p_cuda, p_cpu, rtol=1e-5, atol=1e-5)
+
+
+@pytest.mark.parametrize("device_type", ["cpu", pytest.param("cuda", marks=cuda_only)])
+def test_diverse_ensemble_l2_residual_stacker_parity_and_pickle(device_type):
+    """L2 residual stacker supports CPU/CUDA parity, single-row & empty predict, and pickling."""
+    rng = np.random.default_rng(2026)
+    n_tr, n_te, p = 800, 120, 10
+    X = rng.normal(size=(n_tr + n_te, p)).astype(np.float32)
+    # Non-linear regime switch: different linear combinations depending on sign of X[:, 0]
+    regime = X[:, 0] > 0
+    logits = np.where(regime, 2.0 * X[:, 1] - 1.5 * X[:, 2], -2.0 * X[:, 3] + 1.5 * X[:, 4])
+    y = (rng.random(n_tr + n_te) < 1.0 / (1.0 + np.exp(-logits))).astype(np.float32)
+    X_tr, X_te = X[:n_tr], X[n_tr:]
+    y_tr = y[:n_tr]
+
+    specs = [
+        flc.ModelSpec(name="shallow", params={"max_depth": 2, "num_leaves": 4, "learning_rate": 0.08}),
+        flc.ModelSpec(name="medium", params={"max_depth": 5, "num_leaves": 15, "learning_rate": 0.05}),
+        flc.ModelSpec(name="oblique", params={"max_depth": 4, "num_leaves": 15, "learning_rate": 0.05}, oblique=True),
+    ]
+    ens = flc.DiverseEnsemble(
+        task="binary",
+        specs=specs,
+        nfold=3,
+        num_boost_round=30,
+        early_stopping_rounds=0,
+        oblique_projections=16,
+        meta_learner="gbdt_residual",
+        device_type=device_type,
+        seed=11,
+    ).fit(X_tr, y_tr)
+
+    assert ens.l2_oof_metric_ is not None
+    p_full = ens.predict(X_te)
+    assert p_full.shape == (n_te,)
+    assert np.all(np.isfinite(p_full))
+    assert np.all((p_full >= 0.0) & (p_full <= 1.0))
+
+    # Single-row and empty-batch predict
+    p_one = ens.predict(X_te[:1])
+    assert p_one.shape == (1,)
+    np.testing.assert_allclose(p_one, p_full[:1], rtol=1e-6, atol=1e-6)
+    p_empty = ens.predict(X_te[:0])
+    assert p_empty.shape == (0,)
+
+    # Pickle round-trip
+    ens_rt = pickle.loads(pickle.dumps(ens))
+    np.testing.assert_allclose(ens_rt.predict(X_te), p_full, rtol=1e-7, atol=1e-7)
+
+    if device_type == "cuda":
+        p_cpu = ens.predict(X_te, device_type="cpu")
+        np.testing.assert_allclose(p_cpu, p_full, rtol=1e-5, atol=1e-5)
+
+    if ens.l2_applied_:
+        with pytest.raises(flc.basic.FalcataError, match="2-level residual"):
+            ens.to_booster()
+    else:
+        assert ens.to_booster() is not None

@@ -69,10 +69,11 @@ TEST(EnsembleImbalance, ProfileUnweightedWeightedAndFlipped) {
 }
 
 TEST(EnsembleImbalance, FamilyCatalogPresets) {
-  EXPECT_EQ(Count(Families("fast"), "\"name\""), 4u);
-  EXPECT_EQ(Count(Families("standard"), "\"name\""), 8u);
+  EXPECT_EQ(Count(Families("fast"), "\"name\""), 5u);
+  EXPECT_EQ(Count(Families("standard"), "\"name\""), 9u);
   const std::string automl = Families("automl");
-  EXPECT_EQ(Count(automl, "\"name\""), 11u);
+  EXPECT_EQ(Count(automl, "\"name\""), 12u);
+  EXPECT_NE(automl.find("\"gbdt_fine_tail\""), std::string::npos);
   EXPECT_NE(automl.find("\"gbdt_tomek_focal\""), std::string::npos);
   EXPECT_NE(automl.find("\"rf_ros\""), std::string::npos);
   int64_t len = 0;
@@ -83,7 +84,8 @@ TEST(EnsembleImbalance, FamilyCatalogPresets) {
   EXPECT_EQ(FLC_EnsembleDiverseFamilies("binary", "fast", 0, 1, 1, 0, &len, nullptr), 0);
   std::string unified(static_cast<size_t>(len), '\0');
   ASSERT_EQ(FLC_EnsembleDiverseFamilies("binary", "fast", 0, 1, 1, len, &len, unified.data()), 0);
-  EXPECT_EQ(Count(unified, "\"name\""), 12u);  // 7 standard + 1 oblique + 4 imbalanced
+  EXPECT_EQ(Count(unified, "\"name\""), 14u);  // 8 standard + 1 oblique + 5 imbalanced
+  EXPECT_NE(unified.find("\"oblivious_d6\""), std::string::npos);
   EXPECT_NE(unified.find("\"row_policy\":6"), std::string::npos);  // dynamic per-tree RUS for rf_rus
 }
 

@@ -3898,6 +3898,93 @@ FALCATA_C_EXPORT int FLC_ObliquePoolFit(const void* data,
                                         int64_t* out_total_terms);
 
 /*!
+ * \brief Fit a hybrid supervised Ridge + sparse random oblique projection pool natively in C++.
+ *
+ * Fits the first ``round(num_proj * supervised_fraction)`` projections by solving small
+ * regularized Ridge subproblems ``(Z^T Z + (ridge_lambda * m) I) w = Z^T y_c`` on random sparse
+ * feature subsets and row subsamples against target ``y``, normalizing each weight vector to unit
+ * L2 norm; the remaining projections use uniform random weights in ``[-1, 1]``. When
+ * ``supervised_fraction == 0.0`` or ``y == NULL``, matches ``FLC_ObliquePoolFit`` bit-identically.
+ * Call ``FLC_ObliquePoolFitFree`` to release ``*out_proj_cols`` and ``*out_proj_weights``.
+ *
+ * \param data Pointer to element (0, 0) of the 2-D input matrix (host or CUDA device)
+ * \param data_type Input element type (same 9 dtypes supported by ``FLC_ObliqueTransform``)
+ * \param nrow Number of rows (>= 0)
+ * \param ncol Number of original feature columns (>= 2)
+ * \param row_stride Stride between consecutive rows in elements (may be negative)
+ * \param col_stride Stride between consecutive columns in elements (may be negative)
+ * \param is_device_data 0 if ``data`` is host memory, 1 if ``data`` is CUDA device memory
+ * \param device_id CUDA device ordinal when ``is_device_data == 1`` (< 0 infers from ``data``)
+ * \param cuda_stream Optional ``cudaStream_t`` cast to ``void*`` when ``is_device_data == 1``
+ * \param y Optional host float64 target array of length ``nrow`` (NULL falls back to unsupervised)
+ * \param num_proj Number of oblique projections (> 0)
+ * \param density Average number of features per projection (>= 1.0)
+ * \param supervised_fraction Fraction of projections fit via supervised Ridge in ``[0.0, 1.0]``
+ * \param ridge_lambda Positive Ridge regularization strength (> 0.0)
+ * \param seed Deterministic 64-bit PRNG seed
+ * \param sample_rows Maximum number of rows sampled to estimate median/IQR (> 0)
+ * \param num_threads Maximum OpenMP threads to use (<= 0 uses ``OMP_NUM_THREADS()``)
+ * \param[out] out_center Pre-allocated host float64 array of length ``ncol``
+ * \param[out] out_scale Pre-allocated host float64 array of length ``ncol``
+ * \param[out] out_proj_offsets Pre-allocated host int64 array of length ``num_proj + 1``
+ * \param[out] out_proj_cols Receives heap-allocated int32 array of length ``*out_total_terms``
+ * \param[out] out_proj_weights Receives heap-allocated float64 array of length ``*out_total_terms``
+ * \param[out] out_total_terms Receives total number of projection terms (``out_proj_offsets[num_proj]``)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_ObliquePoolFitSupervised(const void* data,
+                                                  int data_type,
+                                                  int64_t nrow,
+                                                  int32_t ncol,
+                                                  int64_t row_stride,
+                                                  int64_t col_stride,
+                                                  int is_device_data,
+                                                  int device_id,
+                                                  void* cuda_stream,
+                                                  const double* y,
+                                                  int32_t num_proj,
+                                                  double density,
+                                                  double supervised_fraction,
+                                                  double ridge_lambda,
+                                                  uint64_t seed,
+                                                  int64_t sample_rows,
+                                                  int num_threads,
+                                                  double* out_center,
+                                                  double* out_scale,
+                                                  int64_t* out_proj_offsets,
+                                                  int32_t** out_proj_cols,
+                                                  double** out_proj_weights,
+                                                  int64_t* out_total_terms);
+
+/*!
+ * \brief Compute per-row missingness summary counts ``[total_na, block_0_na, ..., block_{B-1}_na]``.
+ *
+ * Matches the embedded NA summary computed by ``EmbeddedObliquePool`` on CPU and CUDA bit-for-bit.
+ *
+ * \param data Pointer to element (0, 0) of the 2-D host input matrix
+ * \param data_type Input element type (same 9 dtypes supported by ``FLC_ObliqueTransform``)
+ * \param nrow Number of rows (>= 0)
+ * \param ncol Number of input columns to scan for NaN (>= 1)
+ * \param row_stride Stride between consecutive rows in elements
+ * \param col_stride Stride between consecutive columns in elements
+ * \param na_blocks Number of equal column-index blocks in ``[1, 32]``
+ * \param out_dtype Output dtype (``C_API_DTYPE_FLOAT32`` or ``C_API_DTYPE_FLOAT64``)
+ * \param[out] out Pre-allocated contiguous row-major host output buffer of shape ``(nrow, 1 + na_blocks)``
+ * \param num_threads Maximum OpenMP threads to use (<= 0 uses ``OMP_NUM_THREADS()``)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_ComputeMissingSummary(const void* data,
+                                               int data_type,
+                                               int64_t nrow,
+                                               int32_t ncol,
+                                               int64_t row_stride,
+                                               int64_t col_stride,
+                                               int32_t na_blocks,
+                                               int out_dtype,
+                                               void* out,
+                                               int num_threads);
+
+/*!
  * \brief Free buffers allocated by ``FLC_ObliquePoolFit``.
  * \param proj_cols Pointer returned via ``out_proj_cols`` (may be NULL)
  * \param proj_weights Pointer returned via ``out_proj_weights`` (may be NULL)
@@ -3933,6 +4020,37 @@ FALCATA_C_EXPORT int FLC_BoosterSetObliquePool(BoosterHandle handle,
                                                const double* proj_weights,
                                                const double* center,
                                                const double* scale);
+
+/*!
+ * \brief Attach an embedded sparse oblique projection pool with optional row-missingness summaries.
+ *
+ * When ``na_summary_blocks > 0``, appends ``1 + na_summary_blocks`` columns
+ * ``[total_na, block_0_na, ..., block_{B-1}_na]`` immediately after the ``num_proj`` projections,
+ * scanning the leading ``na_raw_limit`` (or ``num_raw_features`` if 0) raw columns for NaN on both
+ * CPU and CUDA. Allows ``num_proj == 0`` when ``na_summary_blocks > 0``.
+ *
+ * \param handle Booster handle
+ * \param num_raw_features Number of raw input columns expected at predict time (>= 1; >= 2 if ``num_proj > 0``)
+ * \param num_proj Number of oblique projection columns appended (>= 0)
+ * \param proj_offsets CSR offsets of length ``num_proj + 1`` (monotonic, starting at 0)
+ * \param proj_cols Raw input column indices of length ``proj_offsets[num_proj]`` in ``[0, num_raw_features)``
+ * \param proj_weights Projection weights of length ``proj_offsets[num_proj]``
+ * \param center Per-raw-feature robust center of length ``num_raw_features`` (finite)
+ * \param scale Per-raw-feature robust scale of length ``num_raw_features`` (finite, > 0)
+ * \param na_summary_blocks Number of missingness summary blocks in ``[0, 32]`` (0 disables NA summary)
+ * \param na_raw_limit Number of leading raw columns scanned for NaN in ``[0, num_raw_features]`` (0 means all)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_BoosterSetObliquePoolEx(BoosterHandle handle,
+                                                 int32_t num_raw_features,
+                                                 int32_t num_proj,
+                                                 const int64_t* proj_offsets,
+                                                 const int32_t* proj_cols,
+                                                 const double* proj_weights,
+                                                 const double* center,
+                                                 const double* scale,
+                                                 int32_t na_summary_blocks,
+                                                 int32_t na_raw_limit);
 
 /*!
  * \brief Detach any embedded sparse oblique projection pool from a Booster.

@@ -16,7 +16,6 @@
 #include <limits>
 #include <memory>
 #include <numeric>
-#include <queue>
 #include <random>
 #include <utility>
 #include <vector>
@@ -182,28 +181,32 @@ void FitCatCTRPoolAndTransform(const void* data,
   }
   const bool use_fold_oof = (F >= 2);
 
-  // Extract encoded uint32 categorical columns ONCE in parallel and measure per-column cardinality.
+  // Extract encoded uint32 categorical columns ONCE in parallel using compact 4-byte sort keys.
   std::vector<std::vector<uint32_t>> encoded_cols(static_cast<size_t>(C),
                                                   std::vector<uint32_t>(static_cast<size_t>(nrow), 0u));
   std::vector<size_t> col_cards(static_cast<size_t>(C), 0);
   {
-    const int c_threads = std::min<int>(nthreads, C);
+    const size_t col_ws_bytes = static_cast<size_t>(nrow) * sizeof(uint32_t);
+    constexpr size_t kMaxColWsBytes = size_t(512) << 20;
+    const int mem_c_threads =
+        (col_ws_bytes > 0) ? std::max(1, static_cast<int>(kMaxColWsBytes / col_ws_bytes)) : nthreads;
+    const int c_threads = std::min<int>(std::min<int>(nthreads, C), mem_c_threads);
     OMP_INIT_EX();
     #pragma omp parallel for num_threads(c_threads) schedule(static)
     for (int32_t ci = 0; ci < C; ++ci) {
       OMP_LOOP_EX_BEGIN();
       const int32_t col = clean_cats[static_cast<size_t>(ci)];
       uint32_t* dst = encoded_cols[static_cast<size_t>(ci)].data();
-      std::vector<uint32_t> uniq_buf(static_cast<size_t>(nrow));
+      std::vector<uint32_t> tmp(static_cast<size_t>(nrow));
       for (int64_t i = 0; i < nrow; ++i) {
         const double v = ReadInputScalar(data, data_type, nrow, ncol, is_row_major, i, col);
         const uint32_t code = EmbeddedCatCTRPool::EncodeCatCode(v);
         dst[static_cast<size_t>(i)] = code;
-        uniq_buf[static_cast<size_t>(i)] = code;
+        tmp[static_cast<size_t>(i)] = code;
       }
-      std::sort(uniq_buf.begin(), uniq_buf.end());
+      std::sort(tmp.begin(), tmp.end());
       col_cards[static_cast<size_t>(ci)] =
-          static_cast<size_t>(std::unique(uniq_buf.begin(), uniq_buf.end()) - uniq_buf.begin());
+          static_cast<size_t>(std::unique(tmp.begin(), tmp.end()) - tmp.begin());
       OMP_LOOP_EX_END();
     }
     OMP_THROW_EX();
@@ -215,47 +218,176 @@ void FitCatCTRPoolAndTransform(const void* data,
     spec_local_pairs.emplace_back(ci, -1);
   }
   if (max_order >= 2 && C >= 2 && eff_max_pairs > 0) {
-    struct CandPair {
-      int32_t a;
-      int32_t b;
-      double score;
-    };
-    // Keep worst candidate at top of min-heap so memory is bounded by O(eff_max_pairs) even for wide C.
-    auto worse_on_top = [](const CandPair& lhs, const CandPair& rhs) {
-      if (lhs.score != rhs.score) return lhs.score > rhs.score;
-      if (lhs.a != rhs.a) return lhs.a < rhs.a;
-      return lhs.b < rhs.b;
-    };
-    std::priority_queue<CandPair, std::vector<CandPair>, decltype(worse_on_top)> top_heap(worse_on_top);
-    const size_t max_keep = static_cast<size_t>(eff_max_pairs);
-    for (int32_t a = 0; a < C; ++a) {
-      if (col_cards[static_cast<size_t>(a)] < 2) continue;
-      const double ca = std::log1p(static_cast<double>(col_cards[static_cast<size_t>(a)]));
-      for (int32_t b = a + 1; b < C; ++b) {
-        if (col_cards[static_cast<size_t>(b)] < 2) continue;
-        // Prefer combining higher-cardinality columns (largest interaction capacity, e.g. RESOURCE x MGR_ID).
-        const double cb = std::log1p(static_cast<double>(col_cards[static_cast<size_t>(b)]));
-        const CandPair cp{a, b, ca * cb};
-        if (top_heap.size() < max_keep) {
-          top_heap.push(cp);
-        } else if (worse_on_top(cp, top_heap.top())) {
-          top_heap.pop();
-          top_heap.push(cp);
-        }
+    std::vector<int32_t> active_cats;
+    active_cats.reserve(static_cast<size_t>(C));
+    for (int32_t ci = 0; ci < C; ++ci) {
+      if (col_cards[static_cast<size_t>(ci)] >= 2) {
+        active_cats.push_back(ci);
       }
     }
-    std::vector<CandPair> cands;
-    cands.reserve(top_heap.size());
-    while (!top_heap.empty()) {
-      cands.push_back(top_heap.top());
-      top_heap.pop();
-    }
-    // Restore canonical (a, b) order for deterministic feature column ordering.
-    std::sort(cands.begin(), cands.end(), [](const CandPair& lhs, const CandPair& rhs) {
-      return (lhs.a != rhs.a) ? (lhs.a < rhs.a) : (lhs.b < rhs.b);
-    });
-    for (const auto& cp : cands) {
-      spec_local_pairs.emplace_back(cp.a, cp.b);
+    const int64_t n_act = static_cast<int64_t>(active_cats.size());
+    const int64_t total_pairs = (n_act >= 2) ? (n_act * (n_act - 1) / 2) : 0;
+    if (total_pairs > 0 && total_pairs <= static_cast<int64_t>(eff_max_pairs)) {
+      for (size_t i = 0; i < active_cats.size(); ++i) {
+        for (size_t j = i + 1; j < active_cats.size(); ++j) {
+          spec_local_pairs.emplace_back(active_cats[i], active_cats[j]);
+        }
+      }
+    } else if (total_pairs > static_cast<int64_t>(eff_max_pairs)) {
+      // Wide categorical table: compute matched-prior, matched-subsample 1-way and 2-way empirical-Bayes
+      // target variances (down-weighting near-unique ID columns where card > 35% of nrow).
+      const int64_t kMaxScoreRows = 50000;
+      const int64_t step = (nrow > kMaxScoreRows) ? (nrow / kMaxScoreRows) : 1;
+      const int64_t n_sub = (nrow + step - 1) / step;
+      double sub_w = 0.0;
+      double sub_wy = 0.0;
+      for (int64_t r = 0; r < nrow; r += step) {
+        const double wi = (sample_weight != nullptr) ? sample_weight[r] : 1.0;
+        sub_w += wi;
+        sub_wy += wi * y[r];
+      }
+      const double sub_prior = (sub_w > 0.0) ? (sub_wy / sub_w) : global_prior;
+      constexpr double kPairSelectPrior = 50.0;
+
+      std::vector<double> col_var_1way(static_cast<size_t>(C), 0.0);
+      {
+        const int v1_threads = std::min<int>(nthreads, static_cast<int>(active_cats.size()));
+        OMP_INIT_EX();
+        #pragma omp parallel for num_threads(v1_threads) schedule(static)
+        for (size_t ai = 0; ai < active_cats.size(); ++ai) {
+          OMP_LOOP_EX_BEGIN();
+          const int32_t ci = active_cats[ai];
+          const uint32_t* col_ptr = encoded_cols[static_cast<size_t>(ci)].data();
+          std::vector<KeyRow> kr(static_cast<size_t>(n_sub));
+          int64_t idx = 0;
+          for (int64_t r = 0; r < nrow; r += step) {
+            kr[static_cast<size_t>(idx++)] = KeyRow{static_cast<uint64_t>(col_ptr[static_cast<size_t>(r)]), r};
+          }
+          std::sort(kr.begin(), kr.end(), [](const KeyRow& lhs, const KeyRow& rhs) { return lhs.key < rhs.key; });
+          double var_1w = 0.0;
+          for (int64_t i = 0; i < idx;) {
+            const uint64_t k = kr[static_cast<size_t>(i)].key;
+            double wc = 0.0;
+            double ws = 0.0;
+            int64_t cell_cnt = 0;
+            while (i < idx && kr[static_cast<size_t>(i)].key == k) {
+              const int64_t r = kr[static_cast<size_t>(i)].row;
+              const double wi = (sample_weight != nullptr) ? sample_weight[r] : 1.0;
+              wc += wi;
+              ws += wi * y[r];
+              ++cell_cnt;
+              ++i;
+            }
+            if (cell_cnt >= 3 && wc > 0.0) {
+              const double mu = (ws + kPairSelectPrior * sub_prior) / (wc + kPairSelectPrior);
+              const double d = mu - sub_prior;
+              var_1w += wc * d * d;
+            }
+          }
+          col_var_1way[static_cast<size_t>(ci)] = (sub_w > 0.0) ? (var_1w / sub_w) : 0.0;
+          OMP_LOOP_EX_END();
+        }
+        OMP_THROW_EX();
+      }
+
+      auto col_desirability = [&](int32_t ci) -> double {
+        const double card = static_cast<double>(col_cards[static_cast<size_t>(ci)]);
+        const double id_pen = (card > 0.35 * static_cast<double>(nrow)) ? 0.05 : 1.0;
+        // Small floor (1e-9) ensures non-ID columns with pure 2-way (XOR) interactions outrank near-ID noise.
+        return (col_var_1way[static_cast<size_t>(ci)] + 1e-9) * id_pen;
+      };
+      std::sort(active_cats.begin(), active_cats.end(), [&](int32_t a, int32_t b) {
+        const double sa = col_desirability(a);
+        const double sb = col_desirability(b);
+        if (sa != sb) return sa > sb;
+        if (col_cards[static_cast<size_t>(a)] != col_cards[static_cast<size_t>(b)]) {
+          return col_cards[static_cast<size_t>(a)] > col_cards[static_cast<size_t>(b)];
+        }
+        return a < b;
+      });
+      // Choose up to 20 top non-ID columns (<=190 candidate pairs, scored in parallel in a few ms).
+      const size_t k_top = std::min<size_t>(20, active_cats.size());
+      if (active_cats.size() > k_top) {
+        active_cats.resize(k_top);
+      }
+      struct CandPair {
+        int32_t a;
+        int32_t b;
+        double score;
+      };
+      std::vector<CandPair> cands;
+      cands.reserve(active_cats.size() * (active_cats.size() - 1) / 2);
+      for (size_t i = 0; i < active_cats.size(); ++i) {
+        for (size_t j = i + 1; j < active_cats.size(); ++j) {
+          const int32_t ca = std::min(active_cats[i], active_cats[j]);
+          const int32_t cb = std::max(active_cats[i], active_cats[j]);
+          cands.push_back(CandPair{ca, cb, 0.0});
+        }
+      }
+      const int p_threads = std::min<int>(nthreads, static_cast<int>(cands.size()));
+      OMP_INIT_EX();
+      #pragma omp parallel for num_threads(p_threads) schedule(dynamic, 1)
+      for (size_t pi = 0; pi < cands.size(); ++pi) {
+        OMP_LOOP_EX_BEGIN();
+        const int32_t a = cands[pi].a;
+        const int32_t b = cands[pi].b;
+        const uint32_t* col_a = encoded_cols[static_cast<size_t>(a)].data();
+        const uint32_t* col_b = encoded_cols[static_cast<size_t>(b)].data();
+        std::vector<KeyRow> pkr(static_cast<size_t>(n_sub));
+        int64_t idx = 0;
+        for (int64_t r = 0; r < nrow; r += step) {
+          pkr[static_cast<size_t>(idx++)] = KeyRow{
+              EmbeddedCatCTRPool::PackKey(col_a[static_cast<size_t>(r)], col_b[static_cast<size_t>(r)], true), r};
+        }
+        std::sort(pkr.begin(), pkr.end(), [](const KeyRow& lhs, const KeyRow& rhs) { return lhs.key < rhs.key; });
+        double var_2w = 0.0;
+        for (int64_t i = 0; i < idx;) {
+          const uint64_t k = pkr[static_cast<size_t>(i)].key;
+          double wc = 0.0;
+          double ws = 0.0;
+          int64_t cell_cnt = 0;
+          while (i < idx && pkr[static_cast<size_t>(i)].key == k) {
+            const int64_t r = pkr[static_cast<size_t>(i)].row;
+            const double wi = (sample_weight != nullptr) ? sample_weight[r] : 1.0;
+            wc += wi;
+            ws += wi * y[r];
+            ++cell_cnt;
+            ++i;
+          }
+          if (cell_cnt >= 3 && wc > 0.0) {
+            const double mu = (ws + kPairSelectPrior * sub_prior) / (wc + kPairSelectPrior);
+            const double d = mu - sub_prior;
+            var_2w += wc * d * d;
+          }
+        }
+        const double v2 = (sub_w > 0.0) ? (var_2w / sub_w) : 0.0;
+        const double base_v = std::max(col_var_1way[static_cast<size_t>(a)], col_var_1way[static_cast<size_t>(b)]);
+        const double gain = std::max(0.0, v2 - base_v);
+        const double pen_a =
+            (static_cast<double>(col_cards[static_cast<size_t>(a)]) > 0.35 * static_cast<double>(nrow)) ? 0.5 : 1.0;
+        const double pen_b =
+            (static_cast<double>(col_cards[static_cast<size_t>(b)]) > 0.35 * static_cast<double>(nrow)) ? 0.5 : 1.0;
+        // Prefer strong 2-way interaction gain above single-column variance, breaking ties by total 2-way variance.
+        cands[pi].score = (gain + 0.1 * v2) * pen_a * pen_b;
+        OMP_LOOP_EX_END();
+      }
+      OMP_THROW_EX();
+
+      std::stable_sort(cands.begin(), cands.end(), [](const CandPair& lhs, const CandPair& rhs) {
+        if (lhs.score != rhs.score) return lhs.score > rhs.score;
+        if (lhs.a != rhs.a) return lhs.a < rhs.a;
+        return lhs.b < rhs.b;
+      });
+      if (static_cast<int>(cands.size()) > eff_max_pairs) {
+        cands.resize(static_cast<size_t>(eff_max_pairs));
+      }
+      // Restore canonical (a, b) order for deterministic feature column ordering.
+      std::sort(cands.begin(), cands.end(), [](const CandPair& lhs, const CandPair& rhs) {
+        return (lhs.a != rhs.a) ? (lhs.a < rhs.a) : (lhs.b < rhs.b);
+      });
+      for (const auto& cp : cands) {
+        spec_local_pairs.emplace_back(cp.a, cp.b);
+      }
     }
   }
 

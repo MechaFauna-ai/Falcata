@@ -12,8 +12,10 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 import numpy as np
 
 from .basic import Booster, Dataset, FalcataError, _c_str, _ConfigAliases, _safe_call
-from .cat_ctr import CatCTRPool
-from .compat import PANDAS_INSTALLED, pd_DataFrame
+from .callback import early_stopping
+from .cat_ctr import CatCTRPool, _encode_dataframe_for_ctr
+from .compat import PANDAS_INSTALLED, _is_scipy_spmatrix, pd_DataFrame
+from .engine import train as _train_booster
 from .ensemble import (
     _FOCAL_OBJECTIVES,
     _VALID_METRIC_BINARY_FOCAL,
@@ -43,7 +45,7 @@ from .imbalance import (
     imbalance_profile,
 )
 from .libpath import _LIB
-from .oblique import ObliquePool
+from .oblique import ObliquePool, compute_missing_summary
 
 __all__ = [
     "ModelSpec",
@@ -671,6 +673,10 @@ class DiverseEnsemble:
         include_oblique: bool = True,
         oblique_projections: int = 128,
         oblique_density: Union[float, Sequence[float]] = (2.0, 3.0, 5.0),
+        oblique_supervised_fraction: Union[str, float] = "auto",
+        oblique_ridge_lambda: float = 10.0,
+        missing_summary: Union[str, bool] = "auto",
+        meta_learner: str = "linear",
         batch_mode: str = "all_at_once",
         device_type: str = "cuda",
         seed: int = 42,
@@ -698,6 +704,24 @@ class DiverseEnsemble:
             raise ValueError(f"cat_ctr_max_order must be 1 or 2, got {cat_ctr_max_order}")
         if cat_ctr_max_pairs < 0:
             raise ValueError(f"cat_ctr_max_pairs must be >= 0, got {cat_ctr_max_pairs}")
+        if oblique_supervised_fraction != "auto":
+            if isinstance(oblique_supervised_fraction, bool) or not isinstance(
+                oblique_supervised_fraction, (int, float)
+            ):
+                raise ValueError(
+                    "oblique_supervised_fraction must be 'auto' or a float in [0.0, 1.0], "
+                    f"got {oblique_supervised_fraction!r}"
+                )
+            if not 0.0 <= float(oblique_supervised_fraction) <= 1.0:
+                raise ValueError(
+                    f"oblique_supervised_fraction must lie in [0.0, 1.0], got {oblique_supervised_fraction}"
+                )
+        if not np.isfinite(float(oblique_ridge_lambda)) or float(oblique_ridge_lambda) <= 0.0:
+            raise ValueError(f"oblique_ridge_lambda must be finite and > 0, got {oblique_ridge_lambda}")
+        if missing_summary not in ("auto", True, False):
+            raise ValueError(f"missing_summary must be 'auto', True or False, got {missing_summary!r}")
+        if meta_learner not in ("linear", "gbdt_residual", "auto"):
+            raise ValueError(f"meta_learner must be 'linear', 'gbdt_residual' or 'auto', got {meta_learner!r}")
         if not 0.0 < float(imbalance_threshold) <= 0.5:
             raise ValueError(f"imbalance_threshold must lie in (0, 0.5], got {imbalance_threshold}")
         if batch_mode not in ("by_family", "all_at_once"):
@@ -714,6 +738,12 @@ class DiverseEnsemble:
         self.selector = selector
         self.include_oblique = bool(include_oblique)
         self.oblique_projections = int(oblique_projections)
+        self.oblique_supervised_fraction: Union[str, float] = (
+            "auto" if oblique_supervised_fraction == "auto" else float(oblique_supervised_fraction)
+        )
+        self.oblique_ridge_lambda = float(oblique_ridge_lambda)
+        self.missing_summary = missing_summary
+        self.meta_learner = meta_learner
         if isinstance(oblique_density, (int, float)) and not isinstance(oblique_density, bool):
             self.oblique_density: Union[float, Tuple[float, ...]] = float(oblique_density)
         elif isinstance(oblique_density, Sequence) and not isinstance(oblique_density, (str, bytes)):
@@ -745,6 +775,8 @@ class DiverseEnsemble:
         self.cat_ctr_applied_: bool = False
         self.cat_ctr_pool_: Optional[CatCTRPool] = None
         self._n_after_ctr_features: Optional[int] = None
+        self.na_summary_blocks_: int = 0
+        self.na_rate_: float = 0.0
         self.tomek_rows_removed_: int = 0
         self.tomek_skipped_: bool = False
         self.optimal_threshold_: float = 0.5
@@ -765,6 +797,14 @@ class DiverseEnsemble:
         self.oblique_booster_: Optional[Booster] = None
         self.raw_prob_boosters_: List[Tuple[Booster, float]] = []
         self.oblique_prob_boosters_: List[Tuple[Booster, float]] = []
+        self.l2_applied_: bool = False
+        self.l2_oof_metric_: Optional[float] = None
+        self.l2_booster_: Optional[Booster] = None
+        self.l1_strided_booster_: Optional[Booster] = None
+        self._l2_surviving_indices: List[int] = []
+        self._l2_top_col_indices: List[int] = []
+        self._l2_surviving_weights: Optional[np.ndarray] = None
+        self._l2_intercept: float = 0.0
         self.timings_: Dict[str, Any] = {}
         self.family_stats_: List[Dict[str, Any]] = []
         self.total_trees_trained_: int = 0
@@ -819,12 +859,58 @@ class DiverseEnsemble:
         sum_card = sum(cards)
         return max_card >= 16 or (len(cat_idx) >= 2 and sum_card >= 32)
 
+    def _compute_na_summary_any(self, X: Any, na_blocks: int) -> np.ndarray:
+        """Compute ``[total_na, blk_0_na, ..., blk_{B-1}_na]`` natively via C++ matching EmbeddedObliquePool."""
+        if PANDAS_INSTALLED and isinstance(X, pd_DataFrame):
+            expected_cats = (
+                getattr(self.cat_ctr_pool_, "_pandas_categorical", None) if self.cat_ctr_pool_ is not None else None
+            )
+            mat_f64, _, _ = _encode_dataframe_for_ctr(X, pandas_categorical=expected_cats)
+            return compute_missing_summary(mat_f64, na_blocks=na_blocks, dtype=np.float32)
+        if _is_scipy_spmatrix(X):
+            csr = X.tocsr()
+            n_rows, n_cols = csr.shape
+            out = np.zeros((n_rows, 1 + na_blocks), dtype=np.float32)
+            if n_rows == 0 or n_cols == 0 or csr.nnz == 0:
+                return out
+            nan_mask = np.isnan(csr.data) if np.issubdtype(csr.data.dtype, np.floating) else None
+            if nan_mask is None or not np.any(nan_mask):
+                return out
+            rows = np.repeat(np.arange(n_rows, dtype=np.int64), np.diff(csr.indptr))[nan_mask]
+            cols = csr.indices[nan_mask].astype(np.int64)
+            np.add.at(out[:, 0], rows, 1.0)
+            blks = (cols * na_blocks) // n_cols
+            np.add.at(out, (rows, 1 + blks), 1.0)
+            return out
+        return compute_missing_summary(np.asarray(X), na_blocks=na_blocks, dtype=np.float32)
+
+    def _detect_missing_rate(self, X: Any) -> float:
+        if PANDAS_INSTALLED and isinstance(X, pd_DataFrame):
+            if X.size == 0:
+                return 0.0
+            return float(X.isna().to_numpy(dtype=np.bool_, copy=False).sum()) / float(X.size)
+        if _is_scipy_spmatrix(X):
+            n_rows, n_cols = X.shape
+            total = int(n_rows) * int(n_cols)
+            if total == 0 or X.nnz == 0 or not np.issubdtype(X.data.dtype, np.floating):
+                return 0.0
+            return float(np.isnan(X.data).sum()) / float(total)
+        arr = np.asarray(X)
+        if arr.size == 0 or not np.issubdtype(arr.dtype, np.floating):
+            return 0.0
+        return float(np.isnan(arr).sum()) / float(arr.size)
+
     def _fit_transform_oblique(
         self,
         X: Any,
         *,
         preferred_num_cols: Optional[List[Any]] = None,
+        y: Optional[np.ndarray] = None,
     ) -> Tuple[Any, Optional[ObliquePool], Optional[List[Any]]]:
+        raw_sup = getattr(self, "oblique_supervised_fraction", 0.0)
+        n_rows_ob = int(X.shape[0]) if hasattr(X, "shape") else 0
+        sup_frac = (0.5 if n_rows_ob >= 4000 else 0.0) if raw_sup == "auto" else float(raw_sup)
+        ridge_lam = float(getattr(self, "oblique_ridge_lambda", 10.0))
         if PANDAS_INSTALLED and isinstance(X, pd_DataFrame):
             if preferred_num_cols is not None and len(preferred_num_cols) >= 2:
                 num_cols = list(preferred_num_cols)
@@ -838,7 +924,7 @@ class DiverseEnsemble:
                 density=self._resolved_oblique_density(len(num_cols)),
                 seed=self.seed,
             )
-            X_aug_num = pool.fit_transform(X_num)
+            X_aug_num = pool.fit_transform(X_num, y=y, supervised_fraction=sup_frac, ridge_lambda=ridge_lam)
             z_mat = X_aug_num[:, X_num.shape[1] :]
             z_df = pd_DataFrame(
                 z_mat,
@@ -861,23 +947,41 @@ class DiverseEnsemble:
                 density=self._resolved_oblique_density(X_sub.shape[1]),
                 seed=self.seed,
             )
-            z_mat = pool.fit_transform(X_sub, dtype=out_dtype)[:, X_sub.shape[1] :]
+            z_mat = pool.fit_transform(
+                X_sub, dtype=out_dtype, y=y, supervised_fraction=sup_frac, ridge_lambda=ridge_lam
+            )[:, X_sub.shape[1] :]
             return np.ascontiguousarray(np.hstack([X_arr, z_mat]), dtype=out_dtype), pool, idx_list
         pool = ObliquePool(
             num_projections=self.oblique_projections,
             density=self._resolved_oblique_density(X_arr.shape[1]),
             seed=self.seed,
         )
-        return pool.fit_transform(X_arr, dtype=out_dtype), pool, None
+        return (
+            pool.fit_transform(X_arr, dtype=out_dtype, y=y, supervised_fraction=sup_frac, ridge_lambda=ridge_lam),
+            pool,
+            None,
+        )
 
     def transform_features(self, X: Any) -> Any:
         """Transform raw input ``X`` into the unified feature space expected by :meth:`to_booster`."""
         X_cur = (
             self.cat_ctr_pool_.transform(X, copy_orig=True, dtype=np.float32) if self.cat_ctr_pool_ is not None else X
         )
-        if self.oblique_pool_ is None:
-            return X_cur
-        return self._transform_oblique(X_cur)
+        if self.oblique_pool_ is not None:
+            X_cur = self._transform_oblique(X_cur)
+        na_blocks = int(getattr(self, "na_summary_blocks_", 0))
+        if na_blocks > 0:
+            na_mat = self._compute_na_summary_any(X, na_blocks)
+            if PANDAS_INSTALLED and isinstance(X_cur, pd_DataFrame):
+                import pandas as pd  # noqa: PLC0415
+
+                na_cols = ["__na_total"] + [f"__na_blk_{b}" for b in range(na_blocks)]
+                na_df = pd_DataFrame(na_mat, index=X_cur.index, columns=na_cols)
+                X_cur = pd.concat([X_cur, na_df], axis=1)
+            else:
+                X_arr = np.asarray(X_cur)
+                X_cur = np.ascontiguousarray(np.hstack([X_arr, na_mat.astype(X_arr.dtype, copy=False)]))
+        return X_cur
 
     def _transform_oblique(self, X: Any) -> Any:
         if self.oblique_pool_ is None:
@@ -1163,6 +1267,8 @@ class DiverseEnsemble:
         self.imbalance_applied_ = self.task == "binary" and (
             self.imbalance is True or (self.imbalance == "auto" and profile is not None and profile.is_imbalanced)
         )
+        if self.imbalance_applied_ and "tail_bin_fraction" not in base_params:
+            base_params["tail_bin_fraction"] = 0.2
 
         if self.specs_input is not None:
             self.specs_ = list(self.specs_input)
@@ -1331,6 +1437,7 @@ class DiverseEnsemble:
             X_ob, pool, num_cols = self._fit_transform_oblique(
                 X_after_ctr,
                 preferred_num_cols=ob_pref_cols,
+                y=y_arr,
             )
             oblique_fit_s = time.perf_counter() - t_ob
             self.oblique_pool_ = pool
@@ -1350,19 +1457,45 @@ class DiverseEnsemble:
                 oblique_indices = []
                 raw_indices = list(range(m_total))
 
+        # Optional native row-missingness summary columns appended after oblique projections
+        # (visible to BOTH raw/CTR and oblique families, and computed natively inside EmbeddedObliquePool).
+        self.na_rate_ = self._detect_missing_rate(X)
+        self.na_summary_blocks_ = 0
+        if self._n_raw_features is not None and self._n_raw_features >= 1:
+            want_na = self.missing_summary is True or (
+                self.missing_summary == "auto" and self.na_rate_ >= 0.01 and self._n_raw_features >= 4
+            )
+            if want_na:
+                na_blocks = min(4, int(self._n_raw_features))
+                na_mat = self._compute_na_summary_any(X, na_blocks)
+                if PANDAS_INSTALLED and isinstance(X_train_unified, pd_DataFrame):
+                    import pandas as pd  # noqa: PLC0415
+
+                    na_cols = ["__na_total"] + [f"__na_blk_{b}" for b in range(na_blocks)]
+                    na_df = pd_DataFrame(na_mat, index=X_train_unified.index, columns=na_cols)
+                    X_train_unified = pd.concat([X_train_unified, na_df], axis=1)
+                else:
+                    arr_u = np.asarray(X_train_unified)
+                    X_train_unified = np.ascontiguousarray(np.hstack([arr_u, na_mat.astype(arr_u.dtype, copy=False)]))
+                self.na_summary_blocks_ = na_blocks
+
         t_ds = time.perf_counter()
         ds_unified = Dataset(X_train_unified, label=y_arr, params=base_params, free_raw_data=True).construct()
         ds_raw_s = time.perf_counter() - t_ds
 
         if self.oblique_pool_ is not None and raw_indices:
             n_total_feats = ds_unified.num_feature()
-            n_after_ctr = n_total_feats - self.oblique_pool_.num_projections
+            n_na_feats = (1 + self.na_summary_blocks_) if self.na_summary_blocks_ > 0 else 0
+            n_after_ctr = n_total_feats - self.oblique_pool_.num_projections - n_na_feats
             raw_mask = np.zeros(n_total_feats, dtype=np.uint8)
             raw_mask[:n_after_ctr] = 1
+            if n_na_feats > 0:
+                # Non-oblique families see raw + CTR + NA summary features (only oblique projections masked).
+                raw_mask[n_total_feats - n_na_feats :] = 1
             ob_mask = np.ones(n_total_feats, dtype=np.uint8)
             if self.cat_ctr_pool_ is not None and oblique_uses_orig_num and self._n_raw_features is not None:
-                # Keep oblique families focused on [raw | orig_numeric_oblique] so the selector can
-                # freely blend pure-numeric oblique trees with CTR-augmented trees!
+                # Keep oblique families focused on [raw | orig_numeric_oblique | na_summary] so the selector
+                # can freely blend pure-numeric oblique trees with CTR-augmented trees!
                 ob_mask[self._n_raw_features : n_after_ctr] = 0
             spec_feature_masks = {i: (ob_mask if sp.oblique else raw_mask) for i, sp in enumerate(self.specs_)}
 
@@ -1403,6 +1536,29 @@ class DiverseEnsemble:
             sel_method = "nn_ridge"
         self.select(method=sel_method, alphas=alphas)
 
+        # 4. Optional native pure-tree L2 residual stacker (CV-gated against L1 OOF loss).
+        l2_fit_s = 0.0
+        canon_obj = (
+            str(base_params.get("objective", "binary" if self.task == "binary" else "regression")).strip().lower()
+        )
+        l2_obj_ok = (
+            canon_obj in ("binary", "binary_logloss")
+            if self.task == "binary"
+            else canon_obj in ("regression", "regression_l2", "l2", "rmse", "l2_root")
+        )
+        if (
+            self.meta_learner in ("gbdt_residual", "auto")
+            and self.compression is None
+            and l2_obj_ok
+            and self.selection_ is not None
+            and self.selection_.prediction_space == "raw"
+            and self.selection_.n_selected >= 2
+            and n_rows >= 200
+        ):
+            t_l2 = time.perf_counter()
+            self._fit_l2_residual_stacker(X, y_arr, fids, base_params, cat_indices)
+            l2_fit_s = time.perf_counter() - t_l2
+
         self.compressed_model_ = None
         if self.compression is not None:
             comp_kw = dict(self.compression_kwargs or {})
@@ -1420,10 +1576,204 @@ class DiverseEnsemble:
             "train_oblique_s": float(train_oblique_s),
             "train_total_s": float(train_total_s),
             "selector_s": float(self.selection_.fit_time_s) if self.selection_ is not None else 0.0,
+            "l2_stacker_s": float(l2_fit_s),
             "compile_s": float(self.timings_.get("compile_s", 0.0)),
             "total_s": float(time.perf_counter() - t_total),
         }
         return self
+
+    def _extract_l2_raw_cols(self, X: Any, col_indices: Sequence[int]) -> np.ndarray:
+        n_rows = int(X.shape[0]) if hasattr(X, "shape") else len(X)
+        if not col_indices or n_rows == 0:
+            return np.empty((n_rows, len(col_indices)), dtype=np.float32)
+        if PANDAS_INSTALLED and isinstance(X, pd_DataFrame):
+            return np.ascontiguousarray(X.iloc[:, list(col_indices)].to_numpy(dtype=np.float32, na_value=np.nan))
+        return np.ascontiguousarray(np.asarray(X)[:, list(col_indices)], dtype=np.float32)
+
+    @staticmethod
+    def _assemble_l2_matrix(
+        z_l1: np.ndarray,
+        fam_margins: np.ndarray,
+        x_top: np.ndarray,
+    ) -> np.ndarray:
+        n_rows = fam_margins.shape[0]
+        if n_rows == 0:
+            return np.empty((0, 5 + fam_margins.shape[1] + x_top.shape[1]), dtype=np.float32)
+        f_std = np.std(fam_margins, axis=1)
+        f_min = np.min(fam_margins, axis=1)
+        f_max = np.max(fam_margins, axis=1)
+        f_spread = f_max - f_min
+        parts = [
+            z_l1.reshape(n_rows, 1).astype(np.float32, copy=False),
+            f_std.reshape(n_rows, 1).astype(np.float32, copy=False),
+            f_min.reshape(n_rows, 1).astype(np.float32, copy=False),
+            f_max.reshape(n_rows, 1).astype(np.float32, copy=False),
+            f_spread.reshape(n_rows, 1).astype(np.float32, copy=False),
+            fam_margins.astype(np.float32, copy=False),
+        ]
+        if x_top.shape[1] > 0:
+            parts.append(x_top.astype(np.float32, copy=False))
+        return np.ascontiguousarray(np.hstack(parts), dtype=np.float32)
+
+    def _fit_l2_residual_stacker(
+        self,
+        X: Any,
+        y_arr: np.ndarray,
+        fold_ids: np.ndarray,
+        base_params: Dict[str, Any],
+        cat_indices: Sequence[int],
+    ) -> None:
+        assert self.selection_ is not None
+        assert self.oof_raw_ is not None
+        assert self.y_train_ is not None
+        res = self.selection_
+        sig_scale = float(self.base_params.get("sigmoid", 1.0)) if self.task == "binary" else 1.0
+        surv = [i for i in range(len(self.specs_)) if float(res.weights[i]) > 0.0]
+        if len(surv) < 2:
+            return
+
+        oof_scaled = self.oof_raw_ * sig_scale if sig_scale != 1.0 else self.oof_raw_
+        w_surv = np.asarray([float(res.weights[i]) for i in surv], dtype=np.float64)
+        fam_oof = oof_scaled[:, surv]
+        z_l1 = fam_oof @ w_surv + float(res.intercept)
+        l1_loss = _eval_oof_loss(z_l1, self.y_train_, task=self.task, space="raw")
+
+        # Select up to 12 top original raw numeric columns by L1 unified booster gain importance.
+        top_cols: List[int] = []
+        if self.unified_booster_ is not None and self._n_raw_features is not None and self._n_raw_features > 0:
+            gains = np.asarray(self.unified_booster_.feature_importance(importance_type="gain"), dtype=np.float64)
+            cat_set = {int(c) for c in cat_indices}
+            num_raw = [c for c in range(min(self._n_raw_features, len(gains))) if c not in cat_set]
+            num_raw.sort(key=lambda c: (-float(gains[c]), c))
+            top_cols = num_raw[:12]
+
+        x_top = self._extract_l2_raw_cols(X, top_cols)
+        m_oof = self._assemble_l2_matrix(z_l1, fam_oof, x_top)
+        l1_init = z_l1 / sig_scale if sig_scale != 1.0 else z_l1
+
+        n_rows = int(y_arr.shape[0])
+        l2_params: Dict[str, Any] = {
+            "objective": "binary" if self.task == "binary" else "regression",
+            "boosting": "gbdt",
+            "max_depth": 3,
+            "num_leaves": 7,
+            "learning_rate": 0.03,
+            "lambda_l2": 25.0,
+            "min_data_in_leaf": max(50, n_rows // 200),
+            "feature_fraction": 0.8,
+            "bagging_fraction": 0.8,
+            "bagging_freq": 1,
+            "boost_from_average": False,
+            "device_type": base_params.get("device_type", self.device_type),
+            "seed": self.seed + 7919,
+            "verbose": -1,
+        }
+        if self.task == "binary" and sig_scale != 1.0:
+            l2_params["sigmoid"] = sig_scale
+
+        l2_oof_delta = np.zeros(n_rows, dtype=np.float64)
+        l2_boosters: List[Booster] = []
+        for k in range(self.nfold):
+            tr_idx = np.flatnonzero(fold_ids != k)
+            va = fold_ids == k
+            # Early-stop on an inner 15% holdout of tr_idx so outer fold va stays 100% untouched for the CV gate.
+            inner_rng = np.random.default_rng(self.seed + 7919 + k * 97)
+            perm = tr_idx[inner_rng.permutation(len(tr_idx))]
+            n_es = max(16, int(0.15 * len(perm)))
+            if len(perm) > n_es + 32:
+                es_idx = perm[:n_es]
+                fit_idx = perm[n_es:]
+            else:
+                split_pt = max(1, len(perm) // 5)
+                es_idx = perm[:split_pt]
+                fit_idx = perm[split_pt:]
+            dtr = Dataset(
+                m_oof[fit_idx], label=y_arr[fit_idx], init_score=l1_init[fit_idx], params=l2_params, free_raw_data=True
+            )
+            des = Dataset(
+                m_oof[es_idx],
+                label=y_arr[es_idx],
+                init_score=l1_init[es_idx],
+                reference=dtr,
+                params=l2_params,
+                free_raw_data=True,
+            )
+            fold_params = dict(l2_params)
+            fold_params["seed"] = self.seed + 7919 + k * 97
+            bst_k = _train_booster(
+                fold_params,
+                dtr,
+                num_boost_round=150,
+                valid_sets=[des],
+                callbacks=[early_stopping(25, verbose=False)],
+            )
+            best_it = bst_k.best_iteration if bst_k.best_iteration > 0 else bst_k.current_iteration()
+            l2_oof_delta[va] = np.asarray(
+                bst_k.predict(m_oof[va], raw_score=True, num_iteration=best_it), dtype=np.float64
+            )
+            l2_boosters.append(bst_k)
+
+        z_l2 = z_l1 + l2_oof_delta * sig_scale
+        l2_loss = _eval_oof_loss(z_l2, self.y_train_, task=self.task, space="raw")
+        self.l2_oof_metric_ = float(l2_loss)
+
+        rel_improve = (l1_loss - l2_loss) / max(abs(l1_loss), 1e-12)
+        min_rel = 5e-4 if self.meta_learner == "auto" else 1e-4
+        if not (np.isfinite(l2_loss) and l2_loss < l1_loss and rel_improve >= min_rel):
+            return
+
+        # Compile surviving L1 families into ONE strided multi-output native Booster.
+        fam_merged_list: List[Booster] = []
+        for idx in surv:
+            folds_b = self.family_boosters_[idx]
+            fam_b = merge_boosters(
+                folds_b,
+                weights=[1.0 / len(folds_b)] * len(folds_b),
+                use_best_iteration=True,
+                strided_members=False,
+            )
+            fam_merged_list.append(fam_b)
+        l1_strided = merge_boosters(
+            fam_merged_list,
+            weights=[1.0] * len(fam_merged_list),
+            use_best_iteration=False,
+            strided_members=True,
+        )
+        na_blocks = int(getattr(self, "na_summary_blocks_", 0))
+        if self.oblique_pool_ is not None or na_blocks > 0:
+            l1_strided.set_oblique_pool(
+                self.oblique_pool_,
+                num_raw_features=self._n_after_ctr_features,
+                raw_col_indices=getattr(self, "_oblique_raw_col_indices", None),
+                zero_terms=(self.oblique_pool_ is not None and not self.selected_uses_oblique_),
+                na_summary_blocks=na_blocks,
+                na_raw_limit=int(self._n_raw_features or 0) if na_blocks > 0 else 0,
+            )
+        if self.cat_ctr_pool_ is not None:
+            l1_strided.set_cat_ctr_pool(self.cat_ctr_pool_)
+
+        l2_merged = merge_boosters(
+            l2_boosters,
+            weights=[1.0 / len(l2_boosters)] * len(l2_boosters),
+            use_best_iteration=True,
+            strided_members=False,
+        )
+        self.l1_strided_booster_ = l1_strided
+        self.l2_booster_ = l2_merged
+        self._l2_surviving_indices = surv
+        self._l2_top_col_indices = top_cols
+        self._l2_surviving_weights = w_surv
+        self._l2_intercept = float(res.intercept)
+        self.l2_applied_ = True
+        self.selected_trees_ = int(l1_strided.num_trees() + l2_merged.num_trees())
+
+        if self.task == "binary" and self.y_train_.size > 0:
+            oof_probs_l2 = _stable_sigmoid(z_l2)
+            stats = optimize_binary_threshold(
+                oof_probs_l2, self.y_train_, metric=self.threshold_metric, beta=self.threshold_beta
+            )
+            self.optimal_threshold_ = float(stats["threshold"])
+            self.threshold_stats_ = dict(stats)
 
     def select(
         self,
@@ -1446,6 +1796,14 @@ class DiverseEnsemble:
         self.oblique_booster_ = None
         self.raw_prob_boosters_ = []
         self.oblique_prob_boosters_ = []
+        self.l2_applied_ = False
+        self.l2_oof_metric_ = None
+        self.l2_booster_ = None
+        self.l1_strided_booster_ = None
+        self._l2_surviving_indices = []
+        self._l2_top_col_indices = []
+        self._l2_surviving_weights = None
+        self._l2_intercept = 0.0
         selected_trees = 0
 
         if method != "rank_mean":
@@ -1497,12 +1855,15 @@ class DiverseEnsemble:
                 self.unified_booster_ = native["merged_booster"]
                 if self.unified_booster_ is not None:
                     selected_trees += self.unified_booster_.num_trees()
-                    if self.oblique_pool_ is not None:
+                    na_blocks = int(getattr(self, "na_summary_blocks_", 0))
+                    if self.oblique_pool_ is not None or na_blocks > 0:
                         self.unified_booster_.set_oblique_pool(
                             self.oblique_pool_,
                             num_raw_features=self._n_after_ctr_features,
                             raw_col_indices=getattr(self, "_oblique_raw_col_indices", None),
-                            zero_terms=not self.selected_uses_oblique_,
+                            zero_terms=(self.oblique_pool_ is not None and not self.selected_uses_oblique_),
+                            na_summary_blocks=na_blocks,
+                            na_raw_limit=int(self._n_raw_features or 0) if na_blocks > 0 else 0,
                         )
                     if self.cat_ctr_pool_ is not None:
                         self.unified_booster_.set_cat_ctr_pool(self.cat_ctr_pool_)
@@ -1626,6 +1987,12 @@ class DiverseEnsemble:
         """
         if self.selection_ is None:
             raise FalcataError("DiverseEnsemble has not been fitted yet.")
+        if getattr(self, "l2_applied_", False) and getattr(self, "l2_booster_", None) is not None:
+            raise FalcataError(
+                "DiverseEnsemble activated a 2-level residual GBDT stacker (meta_learner='gbdt_residual'/'auto') "
+                "which uses two Boosters (l1_strided_booster_ + l2_booster_) and cannot be collapsed into a "
+                "single additive Booster; use DiverseEnsemble.predict(X) or set meta_learner='linear'."
+            )
         if self.selection_.prediction_space != "raw":
             raise FalcataError(
                 f"Selection method {self.selection_.method!r} operates in {self.selection_.prediction_space!r} "
@@ -1703,6 +2070,33 @@ class DiverseEnsemble:
         res = self.selection_
         sig_scale = float(self.base_params.get("sigmoid", 1.0)) if self.task == "binary" else 1.0
         if res.prediction_space == "raw":
+            l2_bst = getattr(self, "l2_booster_", None)
+            if getattr(self, "l2_applied_", False) and l2_bst is not None:
+                unsupported = [
+                    k
+                    for k in ("pred_leaf", "pred_contrib", "num_iteration", "start_iteration")
+                    if kwargs.get(k) not in (None, False, 0)
+                ]
+                if unsupported:
+                    raise ValueError(
+                        f"predict() options {unsupported} are not supported when L2 residual stacking is active."
+                    )
+                assert self.l1_strided_booster_ is not None
+                assert self._l2_surviving_weights is not None
+                n_surv = len(self._l2_surviving_indices)
+                fam_raw = np.asarray(
+                    self.l1_strided_booster_.predict(X, raw_score=True, **kwargs), dtype=np.float64
+                ).reshape(-1, n_surv)
+                fam_scaled = fam_raw * sig_scale if sig_scale != 1.0 else fam_raw
+                z_l1 = fam_scaled @ self._l2_surviving_weights + float(self._l2_intercept)
+                x_top = self._extract_l2_raw_cols(X, self._l2_top_col_indices)
+                m_test = self._assemble_l2_matrix(z_l1, fam_scaled, x_top)
+                l2_kw = {
+                    k: v for k, v in kwargs.items() if k not in ("validate_features", "predict_disable_shape_check")
+                }
+                delta = np.asarray(l2_bst.predict(m_test, raw_score=True, **l2_kw), dtype=np.float64).ravel()
+                margin = (z_l1 / sig_scale if sig_scale != 1.0 else z_l1) + delta
+                return _stable_sigmoid(sig_scale * margin) if (self.task == "binary" and not raw_score) else margin
             unified = getattr(self, "unified_booster_", None)
             if unified is None:
                 return self._predict_legacy_raw(X, raw_score=raw_score, sig_scale=sig_scale, **kwargs)
@@ -1729,35 +2123,57 @@ class DiverseEnsemble:
         cols: List[np.ndarray] = []
         ws: List[float] = []
         unified_space = getattr(self, "_unified_feature_space_", False)
-        ctr_pool_prob = getattr(self, "cat_ctr_pool_", None)
-        X_base_prob: Any = (
-            ctr_pool_prob.transform(X, copy_orig=True, dtype=np.float32) if ctr_pool_prob is not None else X
-        )
-        need_ob_for_raw = (
-            unified_space
-            and self.oblique_pool_ is not None
-            and (bool(self.oblique_prob_boosters_) or bool(kwargs.get("validate_features", False)))
-        )
-        X_ob: Any = self._transform_oblique(X_base_prob) if (self.oblique_prob_boosters_ or need_ob_for_raw) else None
-        raw_pred_kwargs = dict(kwargs)
-        if unified_space and self.oblique_pool_ is not None and not need_ob_for_raw:
-            self._validate_raw_input_width(X)
-            raw_pred_kwargs.setdefault("predict_disable_shape_check", True)
-        for bst, w in self.raw_prob_boosters_:
-            X_use = X_ob if need_ob_for_raw else X_base_prob
-            kw_use = kwargs if need_ob_for_raw else raw_pred_kwargs
-            cols.append(
-                np.asarray(bst.predict(X_use, raw_score=(res.prediction_space == "rank"), **kw_use), dtype=np.float64)
-            )
-            ws.append(w)
-        if self.oblique_prob_boosters_:
-            for bst, w in self.oblique_prob_boosters_:
+        na_blocks_prob = int(getattr(self, "na_summary_blocks_", 0))
+        if na_blocks_prob > 0:
+            X_full_prob = self.transform_features(X)
+            for bst, w in self.raw_prob_boosters_:
                 cols.append(
                     np.asarray(
-                        bst.predict(X_ob, raw_score=(res.prediction_space == "rank"), **kwargs), dtype=np.float64
+                        bst.predict(X_full_prob, raw_score=(res.prediction_space == "rank"), **kwargs), dtype=np.float64
                     )
                 )
                 ws.append(w)
+            for bst, w in self.oblique_prob_boosters_:
+                cols.append(
+                    np.asarray(
+                        bst.predict(X_full_prob, raw_score=(res.prediction_space == "rank"), **kwargs), dtype=np.float64
+                    )
+                )
+                ws.append(w)
+        else:
+            ctr_pool_prob = getattr(self, "cat_ctr_pool_", None)
+            X_base_prob: Any = (
+                ctr_pool_prob.transform(X, copy_orig=True, dtype=np.float32) if ctr_pool_prob is not None else X
+            )
+            need_ob_for_raw = (
+                unified_space
+                and self.oblique_pool_ is not None
+                and (bool(self.oblique_prob_boosters_) or bool(kwargs.get("validate_features", False)))
+            )
+            X_ob: Any = (
+                self._transform_oblique(X_base_prob) if (self.oblique_prob_boosters_ or need_ob_for_raw) else None
+            )
+            raw_pred_kwargs = dict(kwargs)
+            if unified_space and self.oblique_pool_ is not None and not need_ob_for_raw:
+                self._validate_raw_input_width(X)
+                raw_pred_kwargs.setdefault("predict_disable_shape_check", True)
+            for bst, w in self.raw_prob_boosters_:
+                X_use = X_ob if need_ob_for_raw else X_base_prob
+                kw_use = kwargs if need_ob_for_raw else raw_pred_kwargs
+                cols.append(
+                    np.asarray(
+                        bst.predict(X_use, raw_score=(res.prediction_space == "rank"), **kw_use), dtype=np.float64
+                    )
+                )
+                ws.append(w)
+            if self.oblique_prob_boosters_:
+                for bst, w in self.oblique_prob_boosters_:
+                    cols.append(
+                        np.asarray(
+                            bst.predict(X_ob, raw_score=(res.prediction_space == "rank"), **kwargs), dtype=np.float64
+                        )
+                    )
+                    ws.append(w)
         if not cols:
             if res.prediction_space == "rank":
                 return np.full(len(X), 0.5, dtype=np.float64)

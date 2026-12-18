@@ -265,6 +265,33 @@ TEST(CUDAObliqueTransform, DevicePoolFitMatchesHostBitIdentically) {
     }
     ASSERT_EQ(FLC_ObliquePoolFitFree(cols_host, w_host), 0);
     ASSERT_EQ(FLC_ObliquePoolFitFree(cols_dev, w_dev), 0);
+
+    // Also verify FLC_ObliquePoolFitSupervised matches bit-identically between host and device inputs.
+    std::vector<double> y(kRows);
+    for (int64_t r = 0; r < kRows; ++r) {
+      y[static_cast<size_t>(r)] = static_cast<double>(host[static_cast<size_t>(r * kCols)]) -
+                                  0.5 * static_cast<double>(host[static_cast<size_t>(r * kCols + 1)]);
+    }
+    ASSERT_EQ(FLC_ObliquePoolFitSupervised(host.data(), C_API_DTYPE_FLOAT32, kRows, kCols, kCols, 1,
+                                           0, -1, nullptr, y.data(), kProj, 3.0, 0.5, 10.0, 99ULL, sample_rows, 0,
+                                           c_host.data(), s_host.data(), off_host.data(),
+                                           &cols_host, &w_host, &n_host),
+              0);
+    ASSERT_EQ(FLC_ObliquePoolFitSupervised(d_in, C_API_DTYPE_FLOAT32, kRows, kCols, kCols, 1,
+                                           1, -1, nullptr, y.data(), kProj, 3.0, 0.5, 10.0, 99ULL, sample_rows, 0,
+                                           c_dev.data(), s_dev.data(), off_dev.data(),
+                                           &cols_dev, &w_dev, &n_dev),
+              0);
+    EXPECT_EQ(c_host, c_dev);
+    EXPECT_EQ(s_host, s_dev);
+    EXPECT_EQ(off_host, off_dev);
+    ASSERT_EQ(n_host, n_dev);
+    for (int64_t i = 0; i < n_host; ++i) {
+      EXPECT_EQ(cols_host[i], cols_dev[i]);
+      EXPECT_DOUBLE_EQ(w_host[i], w_dev[i]);
+    }
+    ASSERT_EQ(FLC_ObliquePoolFitFree(cols_host, w_host), 0);
+    ASSERT_EQ(FLC_ObliquePoolFitFree(cols_dev, w_dev), 0);
   }
 
   ASSERT_EQ(cudaFree(d_in), cudaSuccess);

@@ -329,6 +329,15 @@ class Predictor {
                          c, (c < static_cast<int32_t>(fnames.size())) ? fnames[c].c_str() : "");
             }
           }
+          if (oblique_pool_->na_summary_blocks > 0) {
+            const int32_t na_lim = std::min<int32_t>(oblique_pool_->EffectiveNaRawLimit(), raw_limit);
+            for (int32_t c = 0; c < na_lim; ++c) {
+              if (!mapped_raw[static_cast<size_t>(c)]) {
+                Log::Fatal("Embedded oblique NA summary feature index %d (%s) is missing from data file header.",
+                           c, (c < static_cast<int32_t>(fnames.size())) ? fnames[c].c_str() : "");
+              }
+            }
+          }
         }
         if (!disable_shape_check) {
           for (int32_t c = 0; c < raw_limit; ++c) {

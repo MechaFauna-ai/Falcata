@@ -793,45 +793,302 @@ inline void ComputeColumnMedianAndScale(std::vector<float>* non_nan_vals,
   *out_scale = (std::isfinite(iqr) && iqr > 0.0) ? iqr : 1.0;
 }
 
+inline bool SolveCholeskySPD(int32_t n, std::vector<double>* A_inout, std::vector<double>* b_inout) {
+  double* A = A_inout->data();
+  double* b = b_inout->data();
+  for (int32_t i = 0; i < n; ++i) {
+    for (int32_t j = 0; j <= i; ++j) {
+      double sum = A[static_cast<size_t>(i) * static_cast<size_t>(n) + static_cast<size_t>(j)];
+      for (int32_t k = 0; k < j; ++k) {
+        sum -= A[static_cast<size_t>(i) * static_cast<size_t>(n) + static_cast<size_t>(k)] *
+               A[static_cast<size_t>(j) * static_cast<size_t>(n) + static_cast<size_t>(k)];
+      }
+      if (i == j) {
+        if (!std::isfinite(sum) || sum <= 1e-12) {
+          return false;
+        }
+        A[static_cast<size_t>(i) * static_cast<size_t>(n) + static_cast<size_t>(i)] = std::sqrt(sum);
+      } else {
+        A[static_cast<size_t>(i) * static_cast<size_t>(n) + static_cast<size_t>(j)] =
+            sum / A[static_cast<size_t>(j) * static_cast<size_t>(n) + static_cast<size_t>(j)];
+      }
+    }
+  }
+  // Forward substitution: L z = b
+  for (int32_t i = 0; i < n; ++i) {
+    double sum = b[i];
+    for (int32_t k = 0; k < i; ++k) {
+      sum -= A[static_cast<size_t>(i) * static_cast<size_t>(n) + static_cast<size_t>(k)] * b[k];
+    }
+    b[i] = sum / A[static_cast<size_t>(i) * static_cast<size_t>(n) + static_cast<size_t>(i)];
+  }
+  // Backward substitution: L^T x = z
+  for (int32_t i = n - 1; i >= 0; --i) {
+    double sum = b[i];
+    for (int32_t k = i + 1; k < n; ++k) {
+      sum -= A[static_cast<size_t>(k) * static_cast<size_t>(n) + static_cast<size_t>(i)] * b[k];
+    }
+    b[i] = sum / A[static_cast<size_t>(i) * static_cast<size_t>(n) + static_cast<size_t>(i)];
+  }
+  return true;
+}
+
+template <typename InT, bool kIsFloat16>
+void GatherNormalizedColumnSup(const InT* src,
+                               int64_t row_stride,
+                               int64_t col_stride,
+                               int32_t col,
+                               const int64_t* orig_rows,
+                               int64_t num_rows,
+                               float ctr,
+                               float scl,
+                               float* out_col) {
+  const ptrdiff_t r_stride = static_cast<ptrdiff_t>(row_stride);
+  const ptrdiff_t col_offset = static_cast<ptrdiff_t>(col) * static_cast<ptrdiff_t>(col_stride);
+  for (int64_t r = 0; r < num_rows; ++r) {
+    const float z = NormalizeValue<InT, kIsFloat16>(
+        src[static_cast<ptrdiff_t>(orig_rows[r]) * r_stride + col_offset], ctr, scl);
+    out_col[r] = std::isfinite(z) ? std::max(-10.0f, std::min(10.0f, z)) : 0.0f;
+  }
+}
+
+inline void GatherNormalizedColumnSupDispatch(const void* data,
+                                              int data_type,
+                                              int64_t row_stride,
+                                              int64_t col_stride,
+                                              int32_t col,
+                                              const int64_t* orig_rows,
+                                              int64_t num_rows,
+                                              float ctr,
+                                              float scl,
+                                              float* out_col) {
+  switch (data_type) {
+    case C_API_DTYPE_FLOAT32:
+      GatherNormalizedColumnSup<float, false>(reinterpret_cast<const float*>(data), row_stride, col_stride, col, orig_rows, num_rows, ctr, scl, out_col);
+      break;
+    case C_API_DTYPE_FLOAT64:
+      GatherNormalizedColumnSup<double, false>(reinterpret_cast<const double*>(data), row_stride, col_stride, col, orig_rows, num_rows, ctr, scl, out_col);
+      break;
+    case C_API_DTYPE_INT32:
+      GatherNormalizedColumnSup<int32_t, false>(reinterpret_cast<const int32_t*>(data), row_stride, col_stride, col, orig_rows, num_rows, ctr, scl, out_col);
+      break;
+    case C_API_DTYPE_INT64:
+      GatherNormalizedColumnSup<int64_t, false>(reinterpret_cast<const int64_t*>(data), row_stride, col_stride, col, orig_rows, num_rows, ctr, scl, out_col);
+      break;
+    case C_API_DTYPE_INT8:
+      GatherNormalizedColumnSup<int8_t, false>(reinterpret_cast<const int8_t*>(data), row_stride, col_stride, col, orig_rows, num_rows, ctr, scl, out_col);
+      break;
+    case C_API_DTYPE_INT16:
+      GatherNormalizedColumnSup<int16_t, false>(reinterpret_cast<const int16_t*>(data), row_stride, col_stride, col, orig_rows, num_rows, ctr, scl, out_col);
+      break;
+    case C_API_DTYPE_UINT8:
+      GatherNormalizedColumnSup<uint8_t, false>(reinterpret_cast<const uint8_t*>(data), row_stride, col_stride, col, orig_rows, num_rows, ctr, scl, out_col);
+      break;
+    case C_API_DTYPE_UINT16:
+      GatherNormalizedColumnSup<uint16_t, false>(reinterpret_cast<const uint16_t*>(data), row_stride, col_stride, col, orig_rows, num_rows, ctr, scl, out_col);
+      break;
+    case C_API_DTYPE_FLOAT16:
+      GatherNormalizedColumnSup<uint16_t, true>(reinterpret_cast<const uint16_t*>(data), row_stride, col_stride, col, orig_rows, num_rows, ctr, scl, out_col);
+      break;
+    default:
+      Log::Fatal("FLC_ObliquePoolFitSupervised: unsupported data_type %d", data_type);
+  }
+}
+
+template <typename InT, bool kIsFloat16, typename OutT>
+void ComputeMissingSummaryTyped(const InT* src,
+                                int64_t nrow,
+                                int32_t ncol,
+                                int64_t row_stride,
+                                int64_t col_stride,
+                                int32_t na_blocks,
+                                OutT* dst,
+                                int num_threads) {
+  const int32_t out_cols = 1 + na_blocks;
+  const ptrdiff_t r_stride = static_cast<ptrdiff_t>(row_stride);
+  const ptrdiff_t c_stride = static_cast<ptrdiff_t>(col_stride);
+  int max_threads = (num_threads > 0) ? num_threads : OMP_NUM_THREADS();
+  if (FLC_MAX_NUM_THREADS > 0 && max_threads > FLC_MAX_NUM_THREADS) {
+    max_threads = FLC_MAX_NUM_THREADS;
+  }
+  if (max_threads < 1) {
+    max_threads = 1;
+  }
+  const int par_threads = static_cast<int>(
+      std::min<int64_t>(max_threads, std::max<int64_t>(1, (nrow * std::max<int32_t>(1, ncol)) / kMinOpsPerThread)));
+
+  OMP_INIT_EX();
+  #pragma omp parallel for num_threads(par_threads) schedule(static) if (par_threads > 1)
+  for (int64_t r = 0; r < nrow; ++r) {
+    OMP_LOOP_EX_BEGIN();
+    OutT* out_row = dst + static_cast<size_t>(r) * static_cast<size_t>(out_cols);
+    int32_t block_counts[32] = {};
+    int32_t total_na = 0;
+    if constexpr (kIsFloat16 || std::is_floating_point<InT>::value) {
+      const InT* in_row = src + static_cast<ptrdiff_t>(r) * r_stride;
+      for (int32_t c = 0; c < ncol; ++c) {
+        const InT raw = in_row[static_cast<ptrdiff_t>(c) * c_stride];
+        bool is_na = false;
+        if constexpr (kIsFloat16) {
+          is_na = std::isnan(Common::HalfBitsToFloat(raw));
+        } else {
+          is_na = std::isnan(raw);
+        }
+        if (is_na) {
+          ++total_na;
+          const int32_t b = static_cast<int32_t>((static_cast<int64_t>(c) * na_blocks) / ncol);
+          ++block_counts[b];
+        }
+      }
+    }
+    out_row[0] = static_cast<OutT>(total_na);
+    for (int32_t b = 0; b < na_blocks; ++b) {
+      out_row[1 + b] = static_cast<OutT>(block_counts[b]);
+    }
+    OMP_LOOP_EX_END();
+  }
+  OMP_THROW_EX();
+}
+
+template <typename OutT>
+void ComputeMissingSummaryDispatch(const void* data,
+                                   int data_type,
+                                   int64_t nrow,
+                                   int32_t ncol,
+                                   int64_t row_stride,
+                                   int64_t col_stride,
+                                   int32_t na_blocks,
+                                   OutT* out,
+                                   int num_threads) {
+  switch (data_type) {
+    case C_API_DTYPE_FLOAT32:
+      ComputeMissingSummaryTyped<float, false, OutT>(
+          reinterpret_cast<const float*>(data), nrow, ncol, row_stride, col_stride, na_blocks, out, num_threads);
+      break;
+    case C_API_DTYPE_FLOAT64:
+      ComputeMissingSummaryTyped<double, false, OutT>(
+          reinterpret_cast<const double*>(data), nrow, ncol, row_stride, col_stride, na_blocks, out, num_threads);
+      break;
+    case C_API_DTYPE_INT32:
+      ComputeMissingSummaryTyped<int32_t, false, OutT>(
+          reinterpret_cast<const int32_t*>(data), nrow, ncol, row_stride, col_stride, na_blocks, out, num_threads);
+      break;
+    case C_API_DTYPE_INT64:
+      ComputeMissingSummaryTyped<int64_t, false, OutT>(
+          reinterpret_cast<const int64_t*>(data), nrow, ncol, row_stride, col_stride, na_blocks, out, num_threads);
+      break;
+    case C_API_DTYPE_INT8:
+      ComputeMissingSummaryTyped<int8_t, false, OutT>(
+          reinterpret_cast<const int8_t*>(data), nrow, ncol, row_stride, col_stride, na_blocks, out, num_threads);
+      break;
+    case C_API_DTYPE_INT16:
+      ComputeMissingSummaryTyped<int16_t, false, OutT>(
+          reinterpret_cast<const int16_t*>(data), nrow, ncol, row_stride, col_stride, na_blocks, out, num_threads);
+      break;
+    case C_API_DTYPE_UINT8:
+      ComputeMissingSummaryTyped<uint8_t, false, OutT>(
+          reinterpret_cast<const uint8_t*>(data), nrow, ncol, row_stride, col_stride, na_blocks, out, num_threads);
+      break;
+    case C_API_DTYPE_UINT16:
+      ComputeMissingSummaryTyped<uint16_t, false, OutT>(
+          reinterpret_cast<const uint16_t*>(data), nrow, ncol, row_stride, col_stride, na_blocks, out, num_threads);
+      break;
+    case C_API_DTYPE_FLOAT16:
+      ComputeMissingSummaryTyped<uint16_t, true, OutT>(
+          reinterpret_cast<const uint16_t*>(data), nrow, ncol, row_stride, col_stride, na_blocks, out, num_threads);
+      break;
+    default:
+      Log::Fatal("FLC_ComputeMissingSummary: unsupported data_type %d", data_type);
+  }
+}
+
 }  // namespace oblique_detail
 
-inline void ObliquePoolFit(const void* data,
-                           int data_type,
-                           int64_t nrow,
-                           int32_t ncol,
-                           int64_t row_stride,
-                           int64_t col_stride,
-                           int is_device_data,
-                           int device_id,
-                           void* cuda_stream,
-                           int32_t num_proj,
-                           double density,
-                           uint64_t seed,
-                           int64_t sample_rows,
-                           int num_threads,
-                           double* out_center,
-                           double* out_scale,
-                           int64_t* out_proj_offsets,
-                           int32_t** out_proj_cols,
-                           double** out_proj_weights,
-                           int64_t* out_total_terms) {
+inline void ComputeMissingSummary(const void* data,
+                                  int data_type,
+                                  int64_t nrow,
+                                  int32_t ncol,
+                                  int64_t row_stride,
+                                  int64_t col_stride,
+                                  int32_t na_blocks,
+                                  int out_dtype,
+                                  void* out,
+                                  int num_threads) {
   if (nrow < 0) {
-    Log::Fatal("FLC_ObliquePoolFit: nrow (%" PRId64 ") must be non-negative", nrow);
+    Log::Fatal("FLC_ComputeMissingSummary: nrow (%" PRId64 ") must be non-negative", nrow);
+  }
+  if (ncol < 1) {
+    Log::Fatal("FLC_ComputeMissingSummary: ncol (%d) must be >= 1", ncol);
+  }
+  if (na_blocks < 1 || na_blocks > 32) {
+    Log::Fatal("FLC_ComputeMissingSummary: na_blocks (%d) must be in [1, 32]", na_blocks);
+  }
+  if (out_dtype != C_API_DTYPE_FLOAT32 && out_dtype != C_API_DTYPE_FLOAT64) {
+    Log::Fatal("FLC_ComputeMissingSummary: unsupported out_dtype %d", out_dtype);
+  }
+  if (nrow == 0) {
+    return;
+  }
+  if (data == nullptr || out == nullptr) {
+    Log::Fatal("FLC_ComputeMissingSummary: data and out must not be null when nrow > 0");
+  }
+  if (out_dtype == C_API_DTYPE_FLOAT32) {
+    oblique_detail::ComputeMissingSummaryDispatch<float>(
+        data, data_type, nrow, ncol, row_stride, col_stride, na_blocks,
+        reinterpret_cast<float*>(out), num_threads);
+  } else {
+    oblique_detail::ComputeMissingSummaryDispatch<double>(
+        data, data_type, nrow, ncol, row_stride, col_stride, na_blocks,
+        reinterpret_cast<double*>(out), num_threads);
+  }
+}
+
+inline void ObliquePoolFitSupervised(const void* data,
+                                     int data_type,
+                                     int64_t nrow,
+                                     int32_t ncol,
+                                     int64_t row_stride,
+                                     int64_t col_stride,
+                                     int is_device_data,
+                                     int device_id,
+                                     void* cuda_stream,
+                                     const double* y,
+                                     int32_t num_proj,
+                                     double density,
+                                     double supervised_fraction,
+                                     double ridge_lambda,
+                                     uint64_t seed,
+                                     int64_t sample_rows,
+                                     int num_threads,
+                                     double* out_center,
+                                     double* out_scale,
+                                     int64_t* out_proj_offsets,
+                                     int32_t** out_proj_cols,
+                                     double** out_proj_weights,
+                                     int64_t* out_total_terms) {
+  if (!std::isfinite(supervised_fraction) || supervised_fraction < 0.0 || supervised_fraction > 1.0) {
+    Log::Fatal("FLC_ObliquePoolFitSupervised: supervised_fraction (%g) must be in [0, 1]", supervised_fraction);
+  }
+  if (!std::isfinite(ridge_lambda) || ridge_lambda <= 0.0) {
+    Log::Fatal("FLC_ObliquePoolFitSupervised: ridge_lambda (%g) must be finite and > 0", ridge_lambda);
+  }
+  if (nrow < 0) {
+    Log::Fatal("FLC_ObliquePoolFitSupervised: nrow (%" PRId64 ") must be non-negative", nrow);
   }
   if (ncol < 2) {
-    Log::Fatal("FLC_ObliquePoolFit: need at least 2 features to form projections (got %d)", ncol);
+    Log::Fatal("FLC_ObliquePoolFitSupervised: need at least 2 features to form projections (got %d)", ncol);
   }
   if (is_device_data != 0 && is_device_data != 1) {
-    Log::Fatal("FLC_ObliquePoolFit: is_device_data (%d) must be 0 or 1", is_device_data);
+    Log::Fatal("FLC_ObliquePoolFitSupervised: is_device_data (%d) must be 0 or 1", is_device_data);
   }
   if (num_proj <= 0) {
-    Log::Fatal("FLC_ObliquePoolFit: num_proj (%d) must be positive", num_proj);
+    Log::Fatal("FLC_ObliquePoolFitSupervised: num_proj (%d) must be positive", num_proj);
   }
   if (!std::isfinite(density) || density < 1.0) {
-    Log::Fatal("FLC_ObliquePoolFit: density (%g) must be finite and >= 1", density);
+    Log::Fatal("FLC_ObliquePoolFitSupervised: density (%g) must be finite and >= 1", density);
   }
   if (sample_rows <= 0) {
-    Log::Fatal("FLC_ObliquePoolFit: sample_rows (%" PRId64 ") must be positive", sample_rows);
+    Log::Fatal("FLC_ObliquePoolFitSupervised: sample_rows (%" PRId64 ") must be positive", sample_rows);
   }
   switch (data_type) {
     case C_API_DTYPE_FLOAT32:
@@ -845,14 +1102,14 @@ inline void ObliquePoolFit(const void* data,
     case C_API_DTYPE_FLOAT16:
       break;
     default:
-      Log::Fatal("FLC_ObliquePoolFit: unsupported data_type %d", data_type);
+      Log::Fatal("FLC_ObliquePoolFitSupervised: unsupported data_type %d", data_type);
   }
   if (out_center == nullptr || out_scale == nullptr || out_proj_offsets == nullptr ||
       out_proj_cols == nullptr || out_proj_weights == nullptr || out_total_terms == nullptr) {
-    Log::Fatal("FLC_ObliquePoolFit: output pointer argument is null");
+    Log::Fatal("FLC_ObliquePoolFitSupervised: output pointer argument is null");
   }
   if (nrow > 0 && data == nullptr) {
-    Log::Fatal("FLC_ObliquePoolFit: input data is null");
+    Log::Fatal("FLC_ObliquePoolFitSupervised: input data is null");
   }
 
   oblique_detail::ObliqueRng rng(seed);
@@ -873,24 +1130,25 @@ inline void ObliquePoolFit(const void* data,
     std::sort(sampled_indices.begin(), sampled_indices.end());
   }
 
+  int max_threads = (num_threads > 0) ? num_threads : OMP_NUM_THREADS();
+  if (FLC_MAX_NUM_THREADS > 0 && max_threads > FLC_MAX_NUM_THREADS) {
+    max_threads = FLC_MAX_NUM_THREADS;
+  }
+  if (max_threads < 1) {
+    max_threads = 1;
+  }
+
   // 2. Compute per-feature robust center (nanmedian) and scale (IQR).
+  std::vector<float> host_sample;
   if (num_sample == 0) {
     for (int32_t c = 0; c < ncol; ++c) {
       out_center[c] = 0.0;
       out_scale[c] = 1.0;
     }
   } else {
-    int max_threads = (num_threads > 0) ? num_threads : OMP_NUM_THREADS();
-    if (FLC_MAX_NUM_THREADS > 0 && max_threads > FLC_MAX_NUM_THREADS) {
-      max_threads = FLC_MAX_NUM_THREADS;
-    }
-    if (max_threads < 1) {
-      max_threads = 1;
-    }
     const int par_threads = static_cast<int>(std::min<int64_t>(max_threads, ncol));
-
     if (is_device_data == 1) {
-      std::vector<float> host_sample(static_cast<size_t>(num_sample) * static_cast<size_t>(ncol));
+      host_sample.resize(static_cast<size_t>(num_sample) * static_cast<size_t>(ncol));
       ObliqueGatherSampleRowsCUDA(
           data, data_type, nrow, ncol, row_stride, col_stride,
           sampled_indices.empty() ? nullptr : sampled_indices.data(),
@@ -927,8 +1185,18 @@ inline void ObliquePoolFit(const void* data,
     }
   }
 
-  // 3. Draw num_proj deterministic sparse projections (geometric around density, min 2, max ncol).
+  // 3. Draw num_proj deterministic sparse feature subsets and fallback uniform weights.
+  constexpr int32_t kMaxSupFeatures = 24;
+  constexpr int64_t kMaxSupRows = 4096;
+  int32_t num_sup = 0;
+  if (y != nullptr && supervised_fraction > 0.0 && num_sample >= 8) {
+    num_sup = static_cast<int32_t>(std::llround(static_cast<double>(num_proj) * supervised_fraction));
+    num_sup = std::max<int32_t>(0, std::min<int32_t>(num_proj, num_sup));
+  }
+
   const double geom_p = 1.0 / density;
+  const double sup_geom_p = 1.0 / std::max(density, 4.0);
+  const int32_t sup_max_k = std::min<int32_t>(ncol, kMaxSupFeatures);
   std::vector<int32_t> all_cols;
   std::vector<double> all_weights;
   all_cols.reserve(static_cast<size_t>(num_proj) * static_cast<size_t>(std::min<double>(ncol, std::max(2.0, density + 1.0))));
@@ -940,17 +1208,19 @@ inline void ObliquePoolFit(const void* data,
   std::unordered_set<int32_t> picked_set;
 
   for (int32_t j = 0; j < num_proj; ++j) {
-    int32_t k = rng.NextGeometricClamped(geom_p, ncol);
+    const bool is_sup = (j < num_sup);
+    int32_t k = is_sup ? rng.NextGeometricClamped(sup_geom_p, sup_max_k)
+                       : rng.NextGeometricClamped(geom_p, ncol);
     if (k < 2) {
       k = 2;
     }
-    if (k > ncol) {
-      k = ncol;
+    const int32_t cap = is_sup ? sup_max_k : ncol;
+    if (k > cap) {
+      k = cap;
     }
     picked.clear();
     picked.reserve(static_cast<size_t>(k));
     if (k <= 16) {
-      // Small-k Floyd sampling without hash-table allocations.
       for (int32_t step = ncol - k; step < ncol; ++step) {
         const int32_t t = static_cast<int32_t>(rng.NextBounded(static_cast<uint64_t>(step + 1)));
         bool exists = false;
@@ -990,6 +1260,164 @@ inline void ObliquePoolFit(const void* data,
     out_proj_offsets[j + 1] = static_cast<int64_t>(all_cols.size());
   }
 
+  // 4. Fit regularized Ridge weights on the first num_sup projections (deterministic CPU/CUDA parity).
+  if (num_sup > 0) {
+    std::vector<int64_t> sup_sample_pos;
+    std::vector<int64_t> sup_orig_rows;
+    std::vector<double> sup_y;
+    const int64_t stride = std::max<int64_t>(1, num_sample / kMaxSupRows);
+    sup_sample_pos.reserve(static_cast<size_t>(std::min<int64_t>(num_sample, kMaxSupRows)));
+    sup_orig_rows.reserve(sup_sample_pos.capacity());
+    sup_y.reserve(sup_sample_pos.capacity());
+    for (int64_t pos = 0; pos < num_sample && static_cast<int64_t>(sup_y.size()) < kMaxSupRows; pos += stride) {
+      const int64_t orig_r = sampled_indices.empty() ? pos : sampled_indices[static_cast<size_t>(pos)];
+      const double yv = y[orig_r];
+      if (std::isfinite(yv)) {
+        sup_sample_pos.push_back(pos);
+        sup_orig_rows.push_back(orig_r);
+        sup_y.push_back(yv);
+      }
+    }
+    const int64_t sup_m = static_cast<int64_t>(sup_y.size());
+    double y_mean = 0.0;
+    double y_var = 0.0;
+    if (sup_m >= 8) {
+      for (double v : sup_y) {
+        y_mean += v;
+      }
+      y_mean /= static_cast<double>(sup_m);
+      for (double& v : sup_y) {
+        v -= y_mean;
+        y_var += v * v;
+      }
+      y_var /= static_cast<double>(sup_m);
+    }
+    if (sup_m >= 8 && std::isfinite(y_var) && y_var > 1e-12) {
+      std::vector<int32_t> col_to_local(static_cast<size_t>(ncol), -1);
+      std::vector<int32_t> sup_cols;
+      const int64_t sup_terms = out_proj_offsets[num_sup];
+      for (int64_t t = 0; t < sup_terms; ++t) {
+        const int32_t c = all_cols[static_cast<size_t>(t)];
+        if (col_to_local[static_cast<size_t>(c)] < 0) {
+          col_to_local[static_cast<size_t>(c)] = static_cast<int32_t>(sup_cols.size());
+          sup_cols.push_back(c);
+        }
+      }
+      const int32_t num_sup_cols = static_cast<int32_t>(sup_cols.size());
+      // Column-major normalized clamped feature matrix Z_sup: [num_sup_cols x sup_m]
+      std::vector<float> z_sup(static_cast<size_t>(num_sup_cols) * static_cast<size_t>(sup_m), 0.0f);
+      const int gather_threads = static_cast<int>(std::min<int64_t>(max_threads, std::max<int32_t>(1, num_sup_cols)));
+      {
+        OMP_INIT_EX();
+        #pragma omp parallel for num_threads(gather_threads) schedule(static) if (gather_threads > 1)
+        for (int32_t lc = 0; lc < num_sup_cols; ++lc) {
+          OMP_LOOP_EX_BEGIN();
+          const int32_t c = sup_cols[static_cast<size_t>(lc)];
+          const float ctr = static_cast<float>(out_center[c]);
+          const float scl = static_cast<float>(out_scale[c]);
+          float* dst_col = z_sup.data() + static_cast<size_t>(lc) * static_cast<size_t>(sup_m);
+          if (is_device_data == 1) {
+            for (int64_t r = 0; r < sup_m; ++r) {
+              const int64_t pos = sup_sample_pos[static_cast<size_t>(r)];
+              float v = host_sample[static_cast<size_t>(pos) * static_cast<size_t>(ncol) + static_cast<size_t>(c)];
+              if (std::isnan(v)) {
+                v = ctr;
+              }
+              const float z = (v - ctr) / scl;
+              dst_col[r] = std::isfinite(z) ? std::max(-10.0f, std::min(10.0f, z)) : 0.0f;
+            }
+          } else {
+            oblique_detail::GatherNormalizedColumnSupDispatch(
+                data, data_type, row_stride, col_stride, c,
+                sup_orig_rows.data(), sup_m, ctr, scl, dst_col);
+          }
+          OMP_LOOP_EX_END();
+        }
+        OMP_THROW_EX();
+      }
+
+      const int solve_threads = static_cast<int>(std::min<int64_t>(max_threads, num_sup));
+      {
+        OMP_INIT_EX();
+        #pragma omp parallel for num_threads(solve_threads) schedule(static) if (solve_threads > 1)
+        for (int32_t j = 0; j < num_sup; ++j) {
+          OMP_LOOP_EX_BEGIN();
+          const int64_t t_start = out_proj_offsets[j];
+          const int64_t t_end = out_proj_offsets[j + 1];
+          const int32_t k = static_cast<int32_t>(t_end - t_start);
+          if (k < 2) {
+            continue;
+          }
+          oblique_detail::ObliqueRng prng(
+              seed ^ (static_cast<uint64_t>(j + 1) * 0x9e3779b97f4a7c15ULL) ^ 0xbf58476d1ce4e5b9ULL);
+          // Subsample ~65% of sup_m rows deterministically per projection for hyperplane diversity.
+          std::vector<int64_t> active_rows;
+          active_rows.reserve(static_cast<size_t>(sup_m));
+          for (int64_t r = 0; r < sup_m; ++r) {
+            if (prng.NextUniform01() < 0.65) {
+              active_rows.push_back(r);
+            }
+          }
+          if (active_rows.size() < 8) {
+            active_rows.clear();
+            for (int64_t r = 0; r < sup_m; ++r) {
+              active_rows.push_back(r);
+            }
+          }
+          const int64_t m_act = static_cast<int64_t>(active_rows.size());
+          const double jitter = std::exp(0.75 * prng.NextUniformMinus1To1());
+          const double alpha = ridge_lambda * jitter * static_cast<double>(m_act);
+
+          std::vector<const float*> col_ptrs(static_cast<size_t>(k));
+          for (int32_t a = 0; a < k; ++a) {
+            const int32_t lc = col_to_local[static_cast<size_t>(all_cols[static_cast<size_t>(t_start + a)])];
+            col_ptrs[static_cast<size_t>(a)] = z_sup.data() + static_cast<size_t>(lc) * static_cast<size_t>(sup_m);
+          }
+
+          std::vector<double> A(static_cast<size_t>(k) * static_cast<size_t>(k), 0.0);
+          std::vector<double> rhs(static_cast<size_t>(k), 0.0);
+          for (int64_t r : active_rows) {
+            const double yr = sup_y[static_cast<size_t>(r)];
+            for (int32_t a = 0; a < k; ++a) {
+              const double za = static_cast<double>(col_ptrs[static_cast<size_t>(a)][r]);
+              rhs[static_cast<size_t>(a)] += za * yr;
+              double* A_row = A.data() + static_cast<size_t>(a) * static_cast<size_t>(k);
+              for (int32_t b = 0; b <= a; ++b) {
+                A_row[b] += za * static_cast<double>(col_ptrs[static_cast<size_t>(b)][r]);
+              }
+            }
+          }
+          for (int32_t a = 0; a < k; ++a) {
+            A[static_cast<size_t>(a) * static_cast<size_t>(k) + static_cast<size_t>(a)] += alpha;
+            for (int32_t b = 0; b < a; ++b) {
+              A[static_cast<size_t>(b) * static_cast<size_t>(k) + static_cast<size_t>(a)] =
+                  A[static_cast<size_t>(a) * static_cast<size_t>(k) + static_cast<size_t>(b)];
+            }
+          }
+          if (oblique_detail::SolveCholeskySPD(k, &A, &rhs)) {
+            double norm_sq = 0.0;
+            bool all_finite = true;
+            for (int32_t a = 0; a < k; ++a) {
+              if (!std::isfinite(rhs[static_cast<size_t>(a)])) {
+                all_finite = false;
+                break;
+              }
+              norm_sq += rhs[static_cast<size_t>(a)] * rhs[static_cast<size_t>(a)];
+            }
+            if (all_finite && norm_sq > 1e-24) {
+              const double inv_norm = 1.0 / std::sqrt(norm_sq);
+              for (int32_t a = 0; a < k; ++a) {
+                all_weights[static_cast<size_t>(t_start + a)] = rhs[static_cast<size_t>(a)] * inv_norm;
+              }
+            }
+          }
+          OMP_LOOP_EX_END();
+        }
+        OMP_THROW_EX();
+      }
+    }
+  }
+
   const int64_t total_terms = static_cast<int64_t>(all_cols.size());
   std::unique_ptr<int32_t[]> cols_buf;
   std::unique_ptr<double[]> weights_buf;
@@ -1002,6 +1430,34 @@ inline void ObliquePoolFit(const void* data,
   *out_proj_cols = cols_buf.release();
   *out_proj_weights = weights_buf.release();
   *out_total_terms = total_terms;
+}
+
+inline void ObliquePoolFit(const void* data,
+                           int data_type,
+                           int64_t nrow,
+                           int32_t ncol,
+                           int64_t row_stride,
+                           int64_t col_stride,
+                           int is_device_data,
+                           int device_id,
+                           void* cuda_stream,
+                           int32_t num_proj,
+                           double density,
+                           uint64_t seed,
+                           int64_t sample_rows,
+                           int num_threads,
+                           double* out_center,
+                           double* out_scale,
+                           int64_t* out_proj_offsets,
+                           int32_t** out_proj_cols,
+                           double** out_proj_weights,
+                           int64_t* out_total_terms) {
+  ObliquePoolFitSupervised(
+      data, data_type, nrow, ncol, row_stride, col_stride,
+      is_device_data, device_id, cuda_stream,
+      /*y=*/nullptr, num_proj, density, /*supervised_fraction=*/0.0, /*ridge_lambda=*/1.0,
+      seed, sample_rows, num_threads,
+      out_center, out_scale, out_proj_offsets, out_proj_cols, out_proj_weights, out_total_terms);
 }
 
 inline void ObliquePoolFitFree(int32_t* proj_cols, double* proj_weights) {

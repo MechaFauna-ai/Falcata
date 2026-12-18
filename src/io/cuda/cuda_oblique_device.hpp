@@ -27,6 +27,11 @@ class CUDADeviceObliquePool {
   int device_id() const { return device_id_; }
   int32_t num_raw_features() const { return num_raw_features_; }
   int32_t num_proj() const { return num_proj_; }
+  int32_t na_summary_blocks() const { return na_summary_blocks_; }
+  int32_t na_raw_limit() const { return na_raw_limit_; }
+  int32_t num_na_features() const { return (na_summary_blocks_ > 0) ? (1 + na_summary_blocks_) : 0; }
+  int32_t total_appended_features() const { return num_proj_ + num_na_features(); }
+  int32_t total_augmented_features() const { return num_raw_features_ + total_appended_features(); }
   int64_t total_terms() const { return total_terms_; }
   int64_t Bytes() const { return static_cast<int64_t>(device_buf_.Size()); }
 
@@ -40,6 +45,8 @@ class CUDADeviceObliquePool {
   int device_id_ = -1;
   int32_t num_raw_features_ = 0;
   int32_t num_proj_ = 0;
+  int32_t na_summary_blocks_ = 0;
+  int32_t na_raw_limit_ = 0;
   int64_t total_terms_ = 0;
   CUDAVector<uint8_t> device_buf_;
   const int64_t* d_offsets_ = nullptr;

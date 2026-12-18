@@ -227,6 +227,11 @@ void Booster::CheckDatasetResetConfig(
     Log::Fatal(
         "Cannot change min_data_in_bin after constructed Dataset handle.");
   }
+  if (new_param.count("tail_bin_fraction") &&
+      new_config.tail_bin_fraction != old_config.tail_bin_fraction) {
+    Log::Fatal(
+        "Cannot change tail_bin_fraction after constructed Dataset handle.");
+  }
   if (new_param.count("use_missing") &&
       new_config.use_missing != old_config.use_missing) {
     Log::Fatal("Cannot change use_missing after constructed Dataset handle.");

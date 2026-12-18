@@ -2,6 +2,7 @@
  * Copyright (c) 2026 Falcata contributors. All rights reserved.
  * Licensed under the MIT License. See LICENSE file in the project root for license information.
  */
+#include <Falcata/bin.h>
 #include <Falcata/boosting.h>
 #include <Falcata/c_api.h>
 #include <gtest/gtest.h>
@@ -504,4 +505,162 @@ TEST(EmbeddedObliqueBooster, MalformedSerializationAndSetValidationErrors) {
     std::string s = valid_str + valid_str.substr(pos);
     expect_load_fails(s);
   }
+}
+
+TEST(EmbeddedObliqueBooster, NaSummaryAndTailAwareBinningParity) {
+  // 1) Test EmbeddedObliquePool with BOTH projections AND na_summary_blocks (CPU, CUDA, text, .falb)
+  const int32_t n_tr = 200;
+  const int32_t n_te = 40;
+  const int32_t p_raw = 8;
+  const int32_t k_proj = 4;
+  const int32_t na_blocks = 4;
+  const int32_t p_aug = p_raw + k_proj + 1 + na_blocks;
+  const float qnan = std::numeric_limits<float>::quiet_NaN();
+
+  std::mt19937 rng(777);
+  std::normal_distribution<float> dist(0.0f, 1.0f);
+  std::vector<float> X_tr(static_cast<size_t>(n_tr * p_raw));
+  std::vector<float> X_te(static_cast<size_t>(n_te * p_raw));
+  std::vector<float> y_tr(static_cast<size_t>(n_tr));
+  for (int32_t r = 0; r < n_tr; ++r) {
+    int na_c = 0;
+    for (int32_t c = 0; c < p_raw; ++c) {
+      if ((r + c) % 5 == 0) {
+        X_tr[static_cast<size_t>(r * p_raw + c)] = qnan;
+        ++na_c;
+      } else {
+        X_tr[static_cast<size_t>(r * p_raw + c)] = dist(rng);
+      }
+    }
+    y_tr[static_cast<size_t>(r)] = (na_c >= 2) ? 1.0f : 0.0f;
+  }
+  for (int32_t r = 0; r < n_te; ++r) {
+    for (int32_t c = 0; c < p_raw; ++c) {
+      X_te[static_cast<size_t>(r * p_raw + c)] = ((r * 3 + c) % 4 == 0) ? qnan : dist(rng);
+    }
+  }
+
+  std::vector<double> center(p_raw), scale(p_raw);
+  std::vector<int64_t> offsets(k_proj + 1);
+  int32_t* p_cols = nullptr;
+  double* p_weights = nullptr;
+  int64_t total_terms = 0;
+  ASSERT_EQ(FLC_ObliquePoolFit(X_tr.data(), C_API_DTYPE_FLOAT32, n_tr, p_raw, p_raw, 1, 0, -1, nullptr,
+                               k_proj, 3.0, 19ULL, 500, 1, center.data(), scale.data(), offsets.data(),
+                               &p_cols, &p_weights, &total_terms),
+            0);
+  std::vector<float> ctr_f32(center.begin(), center.end());
+  std::vector<float> scl_f32(scale.begin(), scale.end());
+  std::vector<float> w_f32(p_weights, p_weights + total_terms);
+
+  auto build_aug = [&](const std::vector<float>& raw, int32_t nr) -> std::vector<float> {
+    std::vector<float> ob(static_cast<size_t>(nr * (p_raw + k_proj)));
+    EXPECT_EQ(FLC_ObliqueTransform(raw.data(), C_API_DTYPE_FLOAT32, nr, p_raw, p_raw, 1, k_proj,
+                                   offsets.data(), p_cols, w_f32.data(), ctr_f32.data(), scl_f32.data(),
+                                   1, C_API_DTYPE_FLOAT32, ob.data(), 1),
+              0);
+    std::vector<float> na(static_cast<size_t>(nr * (1 + na_blocks)));
+    EXPECT_EQ(FLC_ComputeMissingSummary(raw.data(), C_API_DTYPE_FLOAT32, nr, p_raw, p_raw, 1, na_blocks,
+                                        C_API_DTYPE_FLOAT32, na.data(), 1),
+              0);
+    std::vector<float> out(static_cast<size_t>(nr * p_aug));
+    for (int32_t r = 0; r < nr; ++r) {
+      std::memcpy(out.data() + static_cast<size_t>(r * p_aug),
+                  ob.data() + static_cast<size_t>(r * (p_raw + k_proj)),
+                  static_cast<size_t>(p_raw + k_proj) * sizeof(float));
+      std::memcpy(out.data() + static_cast<size_t>(r * p_aug + p_raw + k_proj),
+                  na.data() + static_cast<size_t>(r * (1 + na_blocks)),
+                  static_cast<size_t>(1 + na_blocks) * sizeof(float));
+    }
+    return out;
+  };
+  std::vector<float> X_tr_aug = build_aug(X_tr, n_tr);
+  std::vector<float> X_te_aug = build_aug(X_te, n_te);
+
+  DatasetHandle ds = nullptr;
+  ASSERT_EQ(FLC_DatasetCreateFromMat(X_tr_aug.data(), C_API_DTYPE_FLOAT32, n_tr, p_aug, 1,
+                                     "verbose=-1 min_data_in_leaf=5 tail_bin_fraction=0.2", nullptr, &ds),
+            0);
+  ASSERT_EQ(FLC_DatasetSetField(ds, "label", y_tr.data(), n_tr, C_API_DTYPE_FLOAT32), 0);
+  BoosterGuard bst;
+  ASSERT_EQ(FLC_BoosterCreate(ds, "objective=binary device_type=cpu num_leaves=7 verbose=-1", &bst.handle), 0);
+  int finished = 0;
+  for (int it = 0; it < 10; ++it) {
+    ASSERT_EQ(FLC_BoosterUpdateOneIter(bst.handle, &finished), 0);
+  }
+  FLC_DatasetFree(ds);
+
+  int64_t out_len = 0;
+  std::vector<double> ref_pred(static_cast<size_t>(n_te));
+  ASSERT_EQ(FLC_BoosterPredictForMat(bst.handle, X_te_aug.data(), C_API_DTYPE_FLOAT32, n_te, p_aug, 1,
+                                     C_API_PREDICT_NORMAL, 0, 0, "", &out_len, ref_pred.data()),
+            0);
+
+  ASSERT_EQ(FLC_BoosterSetObliquePoolEx(bst.handle, p_raw, k_proj, offsets.data(), p_cols, p_weights,
+                                        center.data(), scale.data(), na_blocks, p_raw),
+            0)
+      << FLC_GetLastError();
+  ASSERT_EQ(FLC_ObliquePoolFitFree(p_cols, p_weights), 0);
+
+  // CPU embedded prediction matches manual [raw | oblique | na_summary] bit-identically
+  std::vector<double> cpu_pred(static_cast<size_t>(n_te));
+  ASSERT_EQ(FLC_BoosterPredictForMat(bst.handle, X_te.data(), C_API_DTYPE_FLOAT32, n_te, p_raw, 1,
+                                     C_API_PREDICT_NORMAL, 0, 0, "", &out_len, cpu_pred.data()),
+            0);
+  for (int32_t r = 0; r < n_te; ++r) {
+    EXPECT_DOUBLE_EQ(cpu_pred[static_cast<size_t>(r)], ref_pred[static_cast<size_t>(r)]);
+  }
+
+  // Round-trip through text model string
+  int64_t str_len = 0;
+  ASSERT_EQ(FLC_BoosterSaveModelToString(bst.handle, 0, 0, 0, 0, &str_len, nullptr), 0);
+  std::string mstr(static_cast<size_t>(str_len), '\0');
+  ASSERT_EQ(FLC_BoosterSaveModelToString(bst.handle, 0, 0, 0, str_len, &str_len, &mstr[0]), 0);
+  EXPECT_NE(mstr.find("na_summary_blocks=4\n"), std::string::npos);
+
+  BoosterGuard reloaded;
+  int n_iters = 0;
+  ASSERT_EQ(FLC_BoosterLoadModelFromString(mstr.c_str(), &n_iters, &reloaded.handle), 0) << FLC_GetLastError();
+  std::vector<double> txt_pred(static_cast<size_t>(n_te));
+  ASSERT_EQ(FLC_BoosterPredictForMat(reloaded.handle, X_te.data(), C_API_DTYPE_FLOAT32, n_te, p_raw, 1,
+                                     C_API_PREDICT_NORMAL, 0, 0, "", &out_len, txt_pred.data()),
+            0);
+  for (int32_t r = 0; r < n_te; ++r) {
+    EXPECT_DOUBLE_EQ(txt_pred[static_cast<size_t>(r)], ref_pred[static_cast<size_t>(r)]);
+  }
+
+#ifdef USE_CUDA
+  int dev_count = 0;
+  if (cudaGetDeviceCount(&dev_count) == cudaSuccess && dev_count > 0) {
+    std::vector<double> cuda_pred(static_cast<size_t>(n_te));
+    ASSERT_EQ(FLC_BoosterPredictForMatCUDA(reloaded.handle, X_te.data(), C_API_DTYPE_FLOAT32, n_te, p_raw, p_raw, 1,
+                                           0, nullptr, C_API_PREDICT_NORMAL, 0, 0, "", 1,
+                                           &out_len, cuda_pred.data(), nullptr),
+              0)
+        << FLC_GetLastError();
+    for (int32_t r = 0; r < n_te; ++r) {
+      EXPECT_DOUBLE_EQ(cuda_pred[static_cast<size_t>(r)], ref_pred[static_cast<size_t>(r)]);
+    }
+  }
+#endif
+
+  // 2) Verify tail-aware 8-bit binning keeps num_bin <= max_bin and allocates finer tail cuts.
+  std::vector<double> vals(10000);
+  for (size_t i = 0; i < vals.size(); ++i) {
+    vals[i] = static_cast<double>(i) / 10000.0;
+  }
+  Falcata::BinMapper std_bm, tail_bm;
+  std_bm.FindBin(vals.data(), static_cast<int>(vals.size()), vals.size(), 255, 3, 20, false,
+                 Falcata::BinType::NumericalBin, true, false, {}, 0.0);
+  tail_bm.FindBin(vals.data(), static_cast<int>(vals.size()), vals.size(), 255, 3, 20, false,
+                  Falcata::BinType::NumericalBin, true, false, {}, 0.2);
+  EXPECT_LE(tail_bm.num_bin(), 255);
+  int std_hi_tail = 0, tail_hi_tail = 0;
+  for (int b = 0; b < std_bm.num_bin() - 1; ++b) {
+    if (std_bm.BinToValue(b) >= 0.98) ++std_hi_tail;
+  }
+  for (int b = 0; b < tail_bm.num_bin() - 1; ++b) {
+    if (tail_bm.BinToValue(b) >= 0.98) ++tail_hi_tail;
+  }
+  EXPECT_GT(tail_hi_tail, std_hi_tail * 2);
 }

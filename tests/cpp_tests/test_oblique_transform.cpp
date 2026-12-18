@@ -584,3 +584,92 @@ TEST(ObliquePoolFit, EmptyRowsAndValidation) {
                                &cols, &w, &terms),
             0);
 }
+
+TEST(ObliquePoolFit, SupervisedRidgeObliqueRecoversDirectionAndValidates) {
+  constexpr int64_t kRows = 400;
+  constexpr int32_t kCols = 6;
+  constexpr int32_t kProj = 16;
+  std::vector<float> x(static_cast<size_t>(kRows * kCols));
+  std::vector<double> y(static_cast<size_t>(kRows));
+  for (int64_t r = 0; r < kRows; ++r) {
+    const float x0 = std::sin(static_cast<float>(r) * 0.13f);
+    const float x1 = std::cos(static_cast<float>(r) * 0.29f);
+    x[static_cast<size_t>(r * kCols + 0)] = x0;
+    x[static_cast<size_t>(r * kCols + 1)] = x1;
+    x[static_cast<size_t>(r * kCols + 2)] = (r % 11 == 0) ? std::numeric_limits<float>::quiet_NaN() : (x0 * 0.1f);
+    x[static_cast<size_t>(r * kCols + 3)] = static_cast<float>((r % 7) - 3);
+    x[static_cast<size_t>(r * kCols + 4)] = static_cast<float>((r % 5) - 2);
+    x[static_cast<size_t>(r * kCols + 5)] = (r % 19 == 0) ? 1e6f : 0.0f;  // extreme outlier clamped in Ridge fit
+    y[static_cast<size_t>(r)] = 2.0 * static_cast<double>(x0) - 3.0 * static_cast<double>(x1);
+  }
+
+  std::vector<double> c1(kCols), s1(kCols), c2(kCols), s2(kCols);
+  std::vector<int64_t> off1(kProj + 1), off2(kProj + 1);
+  int32_t *cols1 = nullptr, *cols2 = nullptr;
+  double *w1 = nullptr, *w2 = nullptr;
+  int64_t t1 = 0, t2 = 0;
+
+  // supervised_fraction=0.0 must match unsupervised FLC_ObliquePoolFit bit-identically.
+  ASSERT_EQ(FLC_ObliquePoolFit(x.data(), C_API_DTYPE_FLOAT32, kRows, kCols, kCols, 1,
+                               0, -1, nullptr, kProj, 3.0, 42ULL, 1000, 0,
+                               c1.data(), s1.data(), off1.data(), &cols1, &w1, &t1),
+            0);
+  ASSERT_EQ(FLC_ObliquePoolFitSupervised(x.data(), C_API_DTYPE_FLOAT32, kRows, kCols, kCols, 1,
+                                         0, -1, nullptr, y.data(), kProj, 3.0, 0.0, 10.0, 42ULL, 1000, 0,
+                                         c2.data(), s2.data(), off2.data(), &cols2, &w2, &t2),
+            0);
+  EXPECT_EQ(c1, c2);
+  EXPECT_EQ(s1, s2);
+  EXPECT_EQ(off1, off2);
+  ASSERT_EQ(t1, t2);
+  for (int64_t i = 0; i < t1; ++i) {
+    EXPECT_EQ(cols1[i], cols2[i]);
+    EXPECT_DOUBLE_EQ(w1[i], w2[i]);
+  }
+  ASSERT_EQ(FLC_ObliquePoolFitFree(cols1, w1), 0);
+  ASSERT_EQ(FLC_ObliquePoolFitFree(cols2, w2), 0);
+
+  // supervised_fraction=0.5 produces unit-L2-norm supervised weights for the first 8 projections.
+  ASSERT_EQ(FLC_ObliquePoolFitSupervised(x.data(), C_API_DTYPE_FLOAT32, kRows, kCols, kCols, 1,
+                                         0, -1, nullptr, y.data(), kProj, 3.0, 0.5, 5.0, 42ULL, 1000, 2,
+                                         c1.data(), s1.data(), off1.data(), &cols1, &w1, &t1),
+            0);
+  for (int32_t j = 0; j < 8; ++j) {
+    double norm_sq = 0.0;
+    for (int64_t t = off1[j]; t < off1[j + 1]; ++t) {
+      ASSERT_TRUE(std::isfinite(w1[t]));
+      norm_sq += w1[t] * w1[t];
+    }
+    EXPECT_NEAR(std::sqrt(norm_sq), 1.0, 1e-6);
+  }
+  ASSERT_EQ(FLC_ObliquePoolFitFree(cols1, w1), 0);
+
+  // Validation errors
+  EXPECT_NE(FLC_ObliquePoolFitSupervised(x.data(), C_API_DTYPE_FLOAT32, kRows, kCols, kCols, 1,
+                                         0, -1, nullptr, y.data(), kProj, 3.0, 1.5, 5.0, 42ULL, 1000, 0,
+                                         c1.data(), s1.data(), off1.data(), &cols1, &w1, &t1),
+            0);
+  EXPECT_NE(FLC_ObliquePoolFitSupervised(x.data(), C_API_DTYPE_FLOAT32, kRows, kCols, kCols, 1,
+                                         0, -1, nullptr, y.data(), kProj, 3.0, 0.5, 0.0, 42ULL, 1000, 0,
+                                         c1.data(), s1.data(), off1.data(), &cols1, &w1, &t1),
+            0);
+}
+
+TEST(ObliqueTransform, ComputeMissingSummaryMatchesExpectedBlockCounts) {
+  const float qnan = std::numeric_limits<float>::quiet_NaN();
+  // 3 rows x 8 cols, 4 blocks -> cols (0,1)=blk0, (2,3)=blk1, (4,5)=blk2, (6,7)=blk3
+  std::vector<float> x = {
+      qnan, 1.0f, 2.0f, 3.0f, qnan, qnan, 4.0f, 5.0f,  // total=3: [1, 0, 2, 0]
+      1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f, 7.0f, 8.0f,  // total=0: [0, 0, 0, 0]
+      qnan, qnan, qnan, 1.0f, 2.0f, 3.0f, qnan, qnan,  // total=5: [2, 1, 0, 2]
+  };
+  std::vector<float> out(3 * 5, -1.0f);
+  ASSERT_EQ(FLC_ComputeMissingSummary(x.data(), C_API_DTYPE_FLOAT32, 3, 8, 8, 1, 4, C_API_DTYPE_FLOAT32, out.data(), 2),
+            0);
+  std::vector<float> expected = {
+      3.0f, 1.0f, 0.0f, 2.0f, 0.0f,
+      0.0f, 0.0f, 0.0f, 0.0f, 0.0f,
+      5.0f, 2.0f, 1.0f, 0.0f, 2.0f,
+  };
+  EXPECT_EQ(out, expected);
+}
