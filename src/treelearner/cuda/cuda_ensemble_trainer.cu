@@ -185,24 +185,31 @@ __global__ void EnsembleValidLossSumKernel(
     const double sigmoid,
     const double focal_gamma,
     const double focal_alpha,
+    const double score_offset,
     double* __restrict__ out_sum_loss) {
   __shared__ double s_sum[kEnsembleBlock / 32];
   double acc = 0.0;
+  const bool is_cal_logloss = (metric_kind == static_cast<int>(EnsembleValidMetricKind::kBinaryLoglossCalibrated));
+  const bool is_logloss = (metric_kind == static_cast<int>(EnsembleValidMetricKind::kBinaryLogloss)) || is_cal_logloss;
+  const bool is_cal_focal = (metric_kind == static_cast<int>(EnsembleValidMetricKind::kBinaryFocalCalibrated));
+  const bool is_focal = (metric_kind == static_cast<int>(EnsembleValidMetricKind::kBinaryFocal)) || is_cal_focal;
   for (data_size_t pos = static_cast<data_size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
        pos < num_valid;
        pos += static_cast<data_size_t>(gridDim.x) * blockDim.x) {
     const data_size_t row = valid_indices[pos];
     const double w = (data_weights != nullptr) ? static_cast<double>(data_weights[row]) : 1.0;
     const double s = scores[row];
-    if (metric_kind == static_cast<int>(EnsembleValidMetricKind::kBinaryLogloss)) {
+    if (is_logloss) {
+      const double s_eff = is_cal_logloss ? (s + score_offset) : s;
       const bool is_pos = (labels[row] > 0);
-      const double prob = 1.0 / (1.0 + exp(-sigmoid * s));
+      const double prob = 1.0 / (1.0 + exp(-sigmoid * s_eff));
       const double pt = is_pos ? prob : (1.0 - prob);
       const double pt_safe = (pt > static_cast<double>(kEpsilon)) ? pt : static_cast<double>(kEpsilon);
       acc += w * (-log(pt_safe));
-    } else if (metric_kind == static_cast<int>(EnsembleValidMetricKind::kBinaryFocal)) {
+    } else if (is_focal) {
+      const double s_eff = is_cal_focal ? (s + score_offset) : s;
       const bool is_pos = (labels[row] > 0);
-      const double prob = 1.0 / (1.0 + exp(-sigmoid * s));
+      const double prob = 1.0 / (1.0 + exp(-sigmoid * s_eff));
       const double pt = is_pos ? prob : (1.0 - prob);
       const double qt = 1.0 - pt;
       const double pt_safe = (pt > static_cast<double>(kEpsilon)) ? pt : static_cast<double>(kEpsilon);
@@ -335,7 +342,7 @@ void EnsembleLaunchValidLossSum(
     const double* scores, const label_t* labels, const label_t* data_weights,
     const data_size_t* valid_indices, const data_size_t num_valid,
     const EnsembleValidMetricKind metric_kind, const double sigmoid,
-    const double focal_gamma, const double focal_alpha,
+    const double focal_gamma, const double focal_alpha, const double score_offset,
     double* out_sum_loss, cudaStream_t stream, const bool zero_output) {
   if (zero_output) {
     CUDASUCCESS_OR_FATAL(cudaMemsetAsync(out_sum_loss, 0, sizeof(double), stream));
@@ -346,7 +353,115 @@ void EnsembleLaunchValidLossSum(
   const int blocks = std::min(512, CUDABlockCount(num_valid, kEnsembleBlock));
   EnsembleValidLossSumKernel<<<blocks, kEnsembleBlock, 0, stream>>>(
       scores, labels, data_weights, valid_indices, num_valid,
-      static_cast<int>(metric_kind), sigmoid, focal_gamma, focal_alpha, out_sum_loss);
+      static_cast<int>(metric_kind), sigmoid, focal_gamma, focal_alpha, score_offset, out_sum_loss);
+  CUDASUCCESS_OR_FATAL(cudaGetLastError());
+}
+
+namespace {
+
+__global__ void EnsembleMemberRowMultStatsKernel(
+    const label_t* __restrict__ labels,
+    const label_t* __restrict__ data_weights,
+    const uint8_t* __restrict__ row_mult,
+    const data_size_t num_data,
+    const int is_binary,
+    EnsembleMemberInitStats* __restrict__ out_stats) {
+  static_assert(kEnsembleBlock == 256, "Second-stage warp reduction assumes 8 warps (kEnsembleBlock == 256).");
+  __shared__ double s_sum_l[kEnsembleBlock / 32];
+  __shared__ double s_sum_w[kEnsembleBlock / 32];
+  __shared__ uint32_t s_pos[kEnsembleBlock / 32];
+  __shared__ uint32_t s_neg[kEnsembleBlock / 32];
+  __shared__ uint32_t s_gt1[kEnsembleBlock / 32];
+
+  double loc_l = 0.0;
+  double loc_w = 0.0;
+  uint32_t loc_pos = 0u;
+  uint32_t loc_neg = 0u;
+  uint32_t loc_gt1 = 0u;
+
+  for (data_size_t i = static_cast<data_size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+       i < num_data;
+       i += static_cast<data_size_t>(gridDim.x) * blockDim.x) {
+    const uint8_t rm = (row_mult != nullptr) ? row_mult[i] : 1u;
+    if (rm == 0u) {
+      continue;
+    }
+    if (rm > 1u) {
+      loc_gt1 = 1u;
+    }
+    double w = (data_weights != nullptr) ? static_cast<double>(data_weights[i]) : 1.0;
+    if (rm > 1u) {
+      w *= static_cast<double>(rm);
+    }
+    if (is_binary != 0) {
+      if (labels[i] > 0) {
+        ++loc_pos;
+        loc_l += w;
+      } else {
+        ++loc_neg;
+      }
+    } else {
+      loc_l += static_cast<double>(labels[i]) * w;
+    }
+    loc_w += w;
+  }
+
+  const int lane = static_cast<int>(threadIdx.x & 31u);
+  const int warp = static_cast<int>(threadIdx.x >> 5);
+  #pragma unroll
+  for (int off = 16; off > 0; off >>= 1) {
+    loc_l += __shfl_down_sync(0xffffffffu, loc_l, off);
+    loc_w += __shfl_down_sync(0xffffffffu, loc_w, off);
+    loc_pos += __shfl_down_sync(0xffffffffu, loc_pos, off);
+    loc_neg += __shfl_down_sync(0xffffffffu, loc_neg, off);
+    loc_gt1 |= __shfl_down_sync(0xffffffffu, loc_gt1, off);
+  }
+  if (lane == 0) {
+    s_sum_l[warp] = loc_l;
+    s_sum_w[warp] = loc_w;
+    s_pos[warp] = loc_pos;
+    s_neg[warp] = loc_neg;
+    s_gt1[warp] = loc_gt1;
+  }
+  __syncthreads();
+  if (warp == 0) {
+    constexpr int kWarps = kEnsembleBlock / 32;
+    double vl = (lane < kWarps) ? s_sum_l[lane] : 0.0;
+    double vw = (lane < kWarps) ? s_sum_w[lane] : 0.0;
+    uint32_t vp = (lane < kWarps) ? s_pos[lane] : 0u;
+    uint32_t vn = (lane < kWarps) ? s_neg[lane] : 0u;
+    uint32_t vg = (lane < kWarps) ? s_gt1[lane] : 0u;
+    #pragma unroll
+    for (int off = 4; off > 0; off >>= 1) {
+      vl += __shfl_down_sync(0xffffffffu, vl, off);
+      vw += __shfl_down_sync(0xffffffffu, vw, off);
+      vp += __shfl_down_sync(0xffffffffu, vp, off);
+      vn += __shfl_down_sync(0xffffffffu, vn, off);
+      vg |= __shfl_down_sync(0xffffffffu, vg, off);
+    }
+    if (lane == 0) {
+      atomicAdd(&out_stats->sum_l, vl);
+      atomicAdd(&out_stats->sum_w, vw);
+      if (vp > 0u) atomicAdd(&out_stats->cnt_pos, vp);
+      if (vn > 0u) atomicAdd(&out_stats->cnt_neg, vn);
+      if (vg != 0u) atomicOr(&out_stats->has_gt1, 1u);
+    }
+  }
+}
+
+}  // namespace
+
+void EnsembleLaunchMemberRowMultStats(
+    const label_t* labels, const label_t* data_weights, const uint8_t* row_mult,
+    const data_size_t num_data, const bool is_binary,
+    EnsembleMemberInitStats* out_stats, cudaStream_t stream) {
+  CUDASUCCESS_OR_FATAL(cudaMemsetAsync(out_stats, 0, sizeof(EnsembleMemberInitStats), stream));
+  if (num_data <= 0) {
+    return;
+  }
+  const int blocks = std::min(512, CUDABlockCount(num_data, kEnsembleBlock));
+  EnsembleMemberRowMultStatsKernel<<<blocks, kEnsembleBlock, 0, stream>>>(
+      labels, data_weights, row_mult, num_data, is_binary ? 1 : 0, out_stats);
   CUDASUCCESS_OR_FATAL(cudaGetLastError());
 }
 

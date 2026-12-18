@@ -1469,3 +1469,403 @@ def test_rf_breiman_leaves_exact_analytical_cross_backend_parity(boost_from_aver
             rtol=1e-10,
             atol=1e-10,
         )
+
+
+# Default CUDA histograms accumulate with float atomics; exact-parity tests pin the deterministic plan.
+_DET_PLAN = "auto,nonquant_deterministic:on"
+
+
+def _make_imbalanced(n: int = 3000, f: int = 8, *, minority: float = 0.05, seed: int = 7):
+    rng = np.random.default_rng(seed)
+    X = rng.standard_normal((n, f)).astype(np.float32)
+    score = 1.4 * X[:, 0] - 1.1 * X[:, 1] + 0.7 * X[:, 2] * X[:, 3] + 0.5 * rng.standard_normal(n)
+    y = (score > np.quantile(score, 1.0 - minority)).astype(np.float32)
+    return X, y
+
+
+def test_imbalance_profile_native():
+    _, y = _make_imbalanced(n=2000, minority=0.04)
+    prof = flc.imbalance_profile(y)
+    assert prof.minority_rate == pytest.approx(0.04, abs=1e-3)
+    assert prof.minority_label == 1
+    assert prof.auto_ratio == pytest.approx(0.2, abs=5e-3)  # min(0.5, max(0.05, 5 * 0.04))
+    assert prof.is_imbalanced
+    flipped = flc.imbalance_profile(1.0 - y)
+    assert flipped.minority_label == 0
+    assert flipped.minority_rate == pytest.approx(prof.minority_rate)
+    assert not flc.imbalance_profile(y, threshold=0.03).is_imbalanced
+    w = np.where(y > 0.5, 6.0, 1.0)  # up-weight positives to ~20% of the weight
+    assert flc.imbalance_profile(y, sample_weight=w).minority_rate == pytest.approx(
+        0.04 * 6 / (0.04 * 6 + 0.96), abs=2e-3
+    )
+    with pytest.raises(flc.basic.FalcataError, match="threshold"):
+        flc.imbalance_profile(y, threshold=0.9)
+
+
+def test_balanced_ros_auto_ratio_matches_rus_and_validates():
+    _, y = _make_imbalanced(n=2000, minority=0.04)
+    assert flc.BalancedROS(ratio="auto").resolve_ratio(y) == pytest.approx(
+        flc.BalancedRUS(ratio="auto").resolve_ratio(y)
+    )
+    assert flc.BalancedROS(ratio=0.3).resolve_ratio(y) == pytest.approx(0.3)
+    with pytest.raises(ValueError, match="auto"):
+        flc.BalancedROS(ratio="balanced")
+    mult = flc.build_row_mult(y, rows=flc.BalancedROS(ratio="auto", stochastic=False), seed=3)
+    assert np.all(mult[y < 0.5] == 1)
+    # auto ratio 0.2 -> each positive replicated 0.2 * n_neg / n_pos = 4.8 times on average (resolved natively)
+    assert np.mean(mult[y > 0.5]) == pytest.approx(0.2 * np.sum(y < 0.5) / np.sum(y > 0.5), rel=0.05)
+
+
+def test_model_spec_rows_validation_and_native_catalog():
+    with pytest.raises(TypeError, match="ModelSpec.rows"):
+        flc.ModelSpec(name="bad", rows="rus")
+    with pytest.raises(ValueError, match="imbalance"):
+        flc.DiverseEnsemble(imbalance="sometimes")
+    with pytest.raises(ValueError, match="task='binary'"):
+        flc.DiverseEnsemble(task="regression", imbalance=True)
+    with pytest.raises(ValueError, match="imbalance_threshold"):
+        flc.DiverseEnsemble(imbalance_threshold=0.9)
+    assert [len(flc.imbalanced_diverse_specs(p)) for p in ("fast", "standard", "automl")] == [4, 8, 11]
+    by_name = {sp.name: sp for sp in flc.imbalanced_diverse_specs("automl")}
+    assert by_name["gbdt_rus"].rows == flc.BalancedRUS(ratio="auto")
+    assert by_name["gbdt_ros"].rows == flc.BalancedROS(ratio="auto")
+    assert by_name["gbdt_focal"].params["objective"] == "focal"
+    assert by_name["gbdt_tomek_focal"].tomek
+    assert by_name["gbdt_is_unbalance"].params["is_unbalance"] is True
+    assert by_name["rf_rus"].params["boosting"] == "rf"
+    assert by_name["rf_rus"].num_boost_round == 250
+    assert by_name["rf_rus"].early_stopping_rounds == 0
+    assert by_name["gbdt_rus"].num_boost_round is None
+
+
+@pytest.mark.parametrize("device_type", ["cpu", pytest.param("cuda", marks=cuda_only)])
+@pytest.mark.parametrize(
+    "rows", [flc.BalancedRUS(ratio=0.25), flc.BalancedRUS(ratio="auto"), flc.BalancedROS(ratio=0.25)]
+)
+def test_ensemble_fold_ids_compose_with_row_policy_natively(device_type, rows):
+    """CV members with a RUS/ROS policy resample only their own training rows; OOF covers every row."""
+    X, y = _make_imbalanced(n=3000, minority=0.04, seed=41)
+    fids = (np.arange(len(y)) % 3).astype(np.uint8)
+    params = {"objective": "binary", "device_type": device_type, "num_leaves": 15, "learning_rate": 0.1, "verbose": -1}
+    ens = flc.Ensemble(params=params, members=flc.Bags(k=3, rows=rows, base_seed=5), num_boost_round=15).fit(
+        X, y, fold_ids=fids, return_oof=True, oof_raw_score=True
+    )
+    assert np.all(np.isfinite(ens.oof_predictions_))
+    for f in range(3):
+        train = fids != f
+        ratio = rows.resolve_ratio(y[train])  # "auto" from this member's training rows only
+        expected_prior = ratio / (1.0 + ratio)
+        assert ens.train_priors_[f] == pytest.approx(expected_prior, abs=0.03), (f, ens.train_priors_[f])
+    plain = flc.Ensemble(params=params, members=flc.Bags(k=3, base_seed=5), num_boost_round=15).fit(
+        X, y, fold_ids=fids, return_oof=True, oof_raw_score=True
+    )
+    assert plain.train_priors_[0] == pytest.approx(0.04, abs=0.005)
+    assert not np.allclose(plain.oof_predictions_, ens.oof_predictions_)
+
+
+@cuda_only
+@pytest.mark.parametrize(
+    ("minority", "imbalance", "expected"),
+    [(0.05, "auto", True), (0.4, "auto", False), (0.05, False, False), (0.4, True, True)],
+)
+def test_diverse_ensemble_imbalance_auto_detection(minority, imbalance, expected):
+    X, y = _make_imbalanced(n=1500, minority=minority, seed=11)
+    ens = flc.DiverseEnsemble(
+        preset="fast",
+        nfold=3,
+        num_boost_round=20,
+        early_stopping_rounds=5,
+        include_oblique=False,
+        imbalance=imbalance,
+        seed=5,
+    ).fit(X, y)
+    assert ens.imbalance_applied_ is expected
+    assert ens.minority_rate_ == pytest.approx(min(minority, 1 - minority), abs=1e-3)
+    imb_names = {sp.name for sp in flc.imbalanced_diverse_specs("fast")}
+    assert bool(imb_names & {sp.name for sp in ens.specs_}) is expected
+    p = ens.predict(X)
+    assert np.all(np.isfinite(p))
+    assert np.all((p > 0) & (p < 1))
+
+
+@cuda_only
+def test_diverse_ensemble_resampled_spec_matches_hand_built_ensemble():
+    """A RUS spec trains exactly the CV members Ensemble(rows=..., fold_ids=...) trains by hand."""
+    X, y = _make_imbalanced(n=2400, minority=0.06, seed=21)
+    spec = flc.ModelSpec(
+        name="gbdt_rus",
+        params={"num_leaves": 15, "max_depth": 4, "learning_rate": 0.1, "min_data_in_leaf": 5},
+        rows=flc.BalancedRUS(ratio=0.25),
+    )
+    ens = flc.DiverseEnsemble(
+        specs=[spec],
+        nfold=3,
+        num_boost_round=25,
+        early_stopping_rounds=0,
+        include_oblique=False,
+        imbalance=False,
+        base_params={"cuda_plan": _DET_PLAN},
+        seed=9,
+    ).fit(X, y)
+    params = {
+        "objective": "binary",
+        "device_type": "cuda",
+        "feature_pre_filter": False,
+        "verbose": -1,
+        "num_leaves": 15,
+        "max_depth": 4,
+        "learning_rate": 0.1,
+        "min_data_in_leaf": 5,
+        "cuda_plan": _DET_PLAN,
+    }
+    manual = flc.Ensemble(
+        params=params, members=flc.Bags(k=3, rows=flc.BalancedRUS(ratio=0.25), base_seed=9), num_boost_round=25
+    ).fit(X, y, fold_ids=ens.fold_ids_, return_oof=True, oof_raw_score=True)
+    np.testing.assert_allclose(ens.oof_raw_[:, 0], manual.oof_predictions_, rtol=1e-12, atol=1e-12)
+    assert np.all(np.isfinite(ens.oof_raw_[:, 0]))
+
+
+@cuda_only
+def test_diverse_ensemble_imbalance_by_family_matches_all_at_once():
+    """Focal / RUS / ROS / Tomek families give identical OOF in by_family and all_at_once batching."""
+    X, y = _make_imbalanced(n=2000, minority=0.05, seed=31)
+    common = {
+        "preset": "standard",
+        "nfold": 3,
+        "num_boost_round": 20,
+        "early_stopping_rounds": 5,
+        "include_oblique": False,
+        "base_params": {"cuda_plan": _DET_PLAN},
+        "seed": 3,
+    }
+    a = flc.DiverseEnsemble(batch_mode="by_family", **common).fit(X, y)
+    b = flc.DiverseEnsemble(batch_mode="all_at_once", **common).fit(X, y)
+    assert a.imbalance_applied_
+    assert b.imbalance_applied_
+    names = [sp.name for sp in a.specs_]
+    for i, name in enumerate(names):
+        if a.family_stats_[i].get("imbalance") and not name.startswith("dart"):
+            np.testing.assert_allclose(a.oof_raw_[:, i], b.oof_raw_[:, i], rtol=1e-9, atol=1e-9, err_msg=name)
+    labels = {a.family_stats_[i]["name"]: a.family_stats_[i]["imbalance"] for i in range(len(names))}
+    assert labels["gbdt_rus"] == "rus(auto)"
+    assert labels["rf_rus"] == "rus_dyn(auto)"
+    assert labels["gbdt_tomek_focal"] == "tomek+focal(gamma=1)"
+    assert labels["gbdt_is_unbalance"] == "class_weight"
+    np.testing.assert_allclose(a.predict(X[:100]), a.to_booster().predict(X[:100]), rtol=1e-11, atol=1e-11)
+
+
+@cuda_only
+def test_calibrated_early_stopping_prevents_is_unbalance_premature_stop():
+    """Calibrated prior-odds validation loss lets gbdt_is_unbalance train past iter 1-2 on 1% minority data."""
+    X, y = _make_imbalanced(n=6000, f=10, minority=0.01, seed=77)
+    specs = [
+        flc.ModelSpec(
+            name="gbdt_is_unbalance",
+            params={"boosting": "gbdt", "num_leaves": 31, "max_depth": 5, "learning_rate": 0.05, "is_unbalance": True},
+        ),
+        flc.ModelSpec(
+            name="gbdt_focal_gamma_only",
+            params={"boosting": "gbdt", "num_leaves": 31, "max_depth": 5, "learning_rate": 0.05, "focal_gamma": 2.0},
+        ),
+    ]
+    a = flc.DiverseEnsemble(
+        specs=specs,
+        nfold=3,
+        num_boost_round=120,
+        early_stopping_rounds=20,
+        include_oblique=False,
+        imbalance=False,
+        batch_mode="by_family",
+        base_params={"cuda_plan": _DET_PLAN},
+        seed=13,
+    ).fit(X, y)
+    b = flc.DiverseEnsemble(
+        specs=specs,
+        nfold=3,
+        num_boost_round=120,
+        early_stopping_rounds=20,
+        include_oblique=False,
+        imbalance=False,
+        batch_mode="all_at_once",
+        base_params={"cuda_plan": _DET_PLAN},
+        seed=13,
+    ).fit(X, y)
+    # Previously gbdt_is_unbalance froze at best_iter=1..2 (~3..6 effective trees across 3 folds).
+    assert b.family_stats_[0]["effective_trees"] >= 45
+    np.testing.assert_allclose(a.oof_raw_, b.oof_raw_, rtol=1e-9, atol=1e-9)
+
+
+def test_cpu_by_family_matches_all_at_once_with_resampled_specs_and_tomek_guard():
+    """CPU stream_id=0u parity across by_family vs all_at_once, plus Tomek auto-guard & dynamic RUS."""
+    X, y = _make_imbalanced(n=800, f=6, minority=0.05, seed=19)
+    specs = [
+        flc.ModelSpec(name="gbdt_rus", params={"num_leaves": 15, "learning_rate": 0.1}, rows=flc.BalancedRUS("auto")),
+        flc.ModelSpec(name="gbdt_ros", params={"num_leaves": 15, "learning_rate": 0.1}, rows=flc.BalancedROS("auto")),
+        flc.ModelSpec(
+            name="rf_rus_dyn",
+            params={"boosting": "rf", "num_leaves": 31, "bagging_fraction": 0.8, "bagging_freq": 1},
+            rows=flc.BalancedRUS("auto", dynamic=True),
+            num_boost_round=15,
+            early_stopping_rounds=0,
+        ),
+    ]
+    a = flc.DiverseEnsemble(
+        specs=specs,
+        nfold=3,
+        num_boost_round=15,
+        early_stopping_rounds=5,
+        include_oblique=False,
+        imbalance=False,
+        device_type="cpu",
+        batch_mode="by_family",
+        seed=5,
+    ).fit(X, y)
+    b = flc.DiverseEnsemble(
+        specs=specs,
+        nfold=3,
+        num_boost_round=15,
+        early_stopping_rounds=5,
+        include_oblique=False,
+        imbalance=False,
+        device_type="cpu",
+        batch_mode="all_at_once",
+        seed=5,
+    ).fit(X, y)
+    np.testing.assert_allclose(a.oof_raw_, b.oof_raw_, rtol=1e-10, atol=1e-10)
+
+    # Tomek auto-guard skips expensive brute-force 1-NN when n_min * n_rows exceeds tomek_max_pairs.
+    with pytest.warns(UserWarning, match="tomek_max_pairs"):
+        guarded = flc.DiverseEnsemble(
+            preset="standard",
+            nfold=2,
+            num_boost_round=5,
+            early_stopping_rounds=0,
+            include_oblique=False,
+            device_type="cpu",
+            tomek_max_pairs=10,
+            seed=5,
+        ).fit(X, y)
+    assert guarded.tomek_skipped_
+    assert guarded.tomek_rows_removed_ == 0
+
+
+def test_caruana_pr_auc_and_optimal_threshold_predict_classes():
+    """Caruana PR-AUC selector and OOF decision threshold optimization work seamlessly on rare-class data."""
+    X, y = _make_imbalanced(n=1500, f=8, minority=0.03, seed=53)
+    ens = flc.DiverseEnsemble(
+        preset="fast",
+        nfold=3,
+        num_boost_round=30,
+        early_stopping_rounds=10,
+        selector="caruana_pr_auc",
+        include_oblique=False,
+        device_type="cpu",
+        seed=7,
+    ).fit(X, y)
+    assert ens.imbalance_applied_
+    assert 0.0 < ens.optimal_threshold_ < 0.5
+    assert ens.threshold_stats_ is not None
+    assert ens.threshold_stats_["score"] > 0.2
+    preds = ens.predict_classes(X)
+    assert preds.shape == (len(y),)
+    assert set(np.unique(preds)).issubset({0, 1})
+    mcc_stats = ens.optimize_threshold(metric="mcc")
+    assert 0.0 < mcc_stats["threshold"] < 1.0
+    assert mcc_stats["score"] > 0.2
+
+
+@pytest.mark.parametrize("device_type", ["cpu", pytest.param("cuda", marks=cuda_only)])
+def test_tomek_exemption_applied_end_to_end_on_cv_members(device_type):
+    """Cross-fold Tomek exemptions actually restore exempted training rows for kFoldMask CV members."""
+    rng = np.random.default_rng(77)
+    n = 120
+    X = rng.normal(size=(n, 4)).astype(np.float32)
+    y = np.zeros(n, dtype=np.float32)
+    y[:12] = 1.0
+    fids = (np.arange(n) % 2).astype(np.uint8)
+    # Mark half the majority rows in fold 1 as dropped by a partner in fold 0.
+    base_rm = np.ones(n, dtype=np.uint8)
+    exempt_fold = np.full(n, 255, dtype=np.uint8)
+    dropped_in_fold1 = [i for i in range(12, n) if fids[i] == 1][:25]
+    base_rm[dropped_in_fold1] = 0
+    exempt_fold[dropped_in_fold1] = 0  # partner in fold 0 -> exempt when fold 0 is held out
+
+    base = {
+        "objective": "binary",
+        "device_type": device_type,
+        "learning_rate": 0.1,
+        "num_leaves": 15,
+        "min_data_in_leaf": 5,
+        "verbose": -1,
+    }
+    if device_type == "cuda":
+        base["cuda_plan"] = "auto,nonquant_deterministic:on"
+    # Member 0 holds out fold 0 (so all dropped_in_fold1 rows MUST be restored -> trains on all fold-1 rows!).
+    ens_exempt = flc.Ensemble(params=base, members=[{"seed": 1}, {"seed": 2}], num_boost_round=5).fit(
+        X,
+        y,
+        fold_ids=fids,
+        member_fold_ids=[0, 1],
+        base_row_mult=base_rm,
+        base_row_mult_exempt_fold=exempt_fold,
+        member_apply_base_row_mult=[True, True],
+        return_oof=True,
+        oof_raw_score=True,
+    )
+    # Reference for member 0 without any drops (since every dropped row in fold 1 is exempted when fold 0 is held out).
+    ens_all = flc.Ensemble(params=base, members=[{"seed": 1}, {"seed": 2}], num_boost_round=5).fit(
+        X,
+        y,
+        fold_ids=fids,
+        member_fold_ids=[0, 1],
+        return_oof=True,
+        oof_raw_score=True,
+    )
+    # Member 0 (holding out fold 0) must match training on all fold-1 rows identically!
+    assert ens_exempt.oof_predictions_ is not None
+    assert ens_all.oof_predictions_ is not None
+    fold0_mask = fids == 0
+    np.testing.assert_allclose(
+        ens_exempt.oof_predictions_[fold0_mask],
+        ens_all.oof_predictions_[fold0_mask],
+        rtol=1e-10,
+        atol=1e-10,
+    )
+    # Member 1 (holding out fold 1) sees fold 0 rows (none dropped), verify no crash & finite OOF.
+    assert np.all(np.isfinite(ens_exempt.oof_predictions_))
+
+
+@pytest.mark.parametrize("device_type", ["cpu", pytest.param("cuda", marks=cuda_only)])
+def test_mean_es_rejects_per_member_early_stopping_override(device_type):
+    """early_stopping_mode='mean' rejects per-member early_stopping_rounds overrides cleanly on CPU and CUDA."""
+    X, y = _make_imbalanced(n=200, f=5, minority=0.15, seed=19)
+    fids = (np.arange(len(y)) % 2).astype(np.uint8)
+    base = {"objective": "binary", "device_type": device_type, "num_leaves": 7, "verbose": -1}
+    with pytest.raises(flc.basic.FalcataError, match="incompatible with early_stopping_mode=mean"):
+        flc.Ensemble(params=base, members=[{}, {}], num_boost_round=10).fit(
+            X,
+            y,
+            fold_ids=fids,
+            member_fold_ids=[0, 1],
+            early_stopping_rounds=5,
+            early_stopping_mode="mean",
+            member_early_stopping_rounds=[5, 0],
+        )
+
+
+def test_rank_mean_skips_threshold_tuning_and_rejects_explicit_call():
+    """rank_mean operates on batch-normalized ranks, so auto threshold tuning is skipped and explicit calls raise."""
+    X, y = _make_imbalanced(n=400, f=6, minority=0.1, seed=29)
+    ens = flc.DiverseEnsemble(
+        preset="fast",
+        nfold=2,
+        num_boost_round=10,
+        early_stopping_rounds=0,
+        selector="rank_mean",
+        include_oblique=False,
+        device_type="cpu",
+        seed=3,
+    ).fit(X, y)
+    assert ens.threshold_stats_ is None
+    with pytest.raises(ValueError, match="rank-space"):
+        ens.optimize_threshold()

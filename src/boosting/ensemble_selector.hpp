@@ -139,6 +139,64 @@ inline double ComputeNegROCAUC(const double* scores,
   return 1.0 - auc;
 }
 
+/*!
+ * \brief Exact tie-aware weighted Average Precision / PR-AUC (returns 1.0 - AP as a minimization loss).
+ */
+inline double ComputeNegPRAUC(const double* scores,
+                              const double* y,
+                              const double* sample_weight,
+                              int64_t n,
+                              std::vector<int64_t>* order_buf) {
+  double total_pos = 0.0;
+  for (int64_t i = 0; i < n; ++i) {
+    if (!std::isfinite(scores[i])) {
+      Log::Fatal("ComputeNegPRAUC: scores[%" PRId64 "] must be finite, got %g", i, scores[i]);
+    }
+    const double wi = (sample_weight != nullptr) ? sample_weight[i] : 1.0;
+    if (!std::isfinite(wi) || wi < 0.0) {
+      Log::Fatal("ComputeNegPRAUC: sample_weight[%" PRId64 "] must be finite and >= 0, got %g", i, wi);
+    }
+    if (y[i] > 0.0) {
+      total_pos += wi;
+    }
+  }
+  if (total_pos <= 0.0) {
+    return 1.0;
+  }
+  order_buf->resize(static_cast<size_t>(n));
+  std::iota(order_buf->begin(), order_buf->end(), 0);
+  std::sort(order_buf->begin(), order_buf->end(), [scores](int64_t a, int64_t b) {
+    return scores[a] > scores[b];
+  });
+  double tp = 0.0;
+  double fp = 0.0;
+  double ap = 0.0;
+  int64_t i = 0;
+  while (i < n) {
+    int64_t j = i;
+    const double cur_s = scores[(*order_buf)[static_cast<size_t>(i)]];
+    double group_pos = 0.0;
+    double group_neg = 0.0;
+    while (j < n && scores[(*order_buf)[static_cast<size_t>(j)]] == cur_s) {
+      const int64_t idx = (*order_buf)[static_cast<size_t>(j)];
+      const double wi = (sample_weight != nullptr) ? sample_weight[idx] : 1.0;
+      if (y[idx] > 0.0) {
+        group_pos += wi;
+      } else {
+        group_neg += wi;
+      }
+      ++j;
+    }
+    tp += group_pos;
+    fp += group_neg;
+    if (group_pos > 0.0 && (tp + fp) > 0.0) {
+      ap += (group_pos / total_pos) * (tp / (tp + fp));
+    }
+    i = j;
+  }
+  return 1.0 - ap;
+}
+
 }  // namespace detail
 
 /*!
@@ -816,8 +874,9 @@ inline void FitCaruanaGreedy(const double* X,
   if (n_models <= 0) {
     Log::Fatal("FLC_FitCaruanaGreedy: n_models (%d) must be > 0", n_models);
   }
-  if (metric_kind < 0 || metric_kind > 2) {
-    Log::Fatal("FLC_FitCaruanaGreedy: invalid metric_kind %d (expected 0=MSE, 1=Logloss, 2=NegROCAUC)", metric_kind);
+  if (metric_kind < 0 || metric_kind > 3) {
+    Log::Fatal("FLC_FitCaruanaGreedy: invalid metric_kind %d (expected 0=MSE, 1=Logloss, 2=NegROCAUC, 3=NegPRAUC)",
+               metric_kind);
   }
   if (max_steps <= 0) {
     max_steps = 50;
@@ -871,7 +930,10 @@ inline void FitCaruanaGreedy(const double* X,
     if (metric_kind == 1) {
       return detail::ComputeBinaryLoglossRaw(scores, y, sample_weight, n_rows);
     }
-    return detail::ComputeNegROCAUC(scores, y, sample_weight, n_rows, order_buf);
+    if (metric_kind == 2) {
+      return detail::ComputeNegROCAUC(scores, y, sample_weight, n_rows, order_buf);
+    }
+    return detail::ComputeNegPRAUC(scores, y, sample_weight, n_rows, order_buf);
   };
 
   std::vector<double> running_sum(N, 0.0);
@@ -964,6 +1026,286 @@ inline void FitCaruanaGreedy(const double* X,
   if (out_best_loss != nullptr) {
     *out_best_loss = best_loss;
   }
+}
+
+/*!
+ * \brief Native C++ cross-validated alpha selection + final fit for Non-Negative Ridge / Logistic selectors.
+ *
+ * Eliminates Python alpha x fold loops and repeated NumPy array slicing: partitions folds once in C++ and
+ * evaluates the full alpha grid before refitting on all rows with the winning alpha.
+ *
+ * solver_kind: 0 = nn_ridge, 1 = nn_ridge_simplex, 2 = nn_logistic, 3 = nn_logistic_simplex.
+ * eval_space:  0 = MSE (regression / probability Brier), 1 = binary logloss on probabilities,
+ *              2 = binary logloss on raw margins.
+ */
+inline void SelectEnsembleWeightsCV(const double* X,
+                                    const double* y,
+                                    const double* sample_weight,
+                                    const uint8_t* fold_ids,
+                                    int64_t n_rows,
+                                    int n_models,
+                                    int solver_kind,
+                                    int eval_space,
+                                    const double* alphas,
+                                    int num_alphas,
+                                    bool fit_intercept,
+                                    int max_iter,
+                                    double tol,
+                                    int num_threads,
+                                    double* out_weights,
+                                    double* out_intercept,
+                                    double* out_best_alpha,
+                                    double* out_cv_loss) {
+  CHECK_NOTNULL(X);
+  CHECK_NOTNULL(y);
+  CHECK_NOTNULL(alphas);
+  CHECK_NOTNULL(out_weights);
+  if (n_rows <= 0 || n_models <= 0 || num_alphas <= 0) {
+    Log::Fatal("FLC_SelectEnsembleWeightsCV: n_rows (%" PRId64 "), n_models (%d), num_alphas (%d) must be > 0",
+               n_rows, n_models, num_alphas);
+  }
+  if (solver_kind < 0 || solver_kind > 3) {
+    Log::Fatal("FLC_SelectEnsembleWeightsCV: invalid solver_kind %d (expected 0..3)", solver_kind);
+  }
+  if (eval_space < 0 || eval_space > 2) {
+    Log::Fatal("FLC_SelectEnsembleWeightsCV: invalid eval_space %d (expected 0=mse, 1=prob_logloss, 2=raw_logloss)",
+               eval_space);
+  }
+  const bool is_logistic = (solver_kind >= 2);
+  const bool simplex = (solver_kind == 1 || solver_kind == 3);
+  const size_t M = static_cast<size_t>(n_models);
+
+  const auto fit_one = [&](const double* X_in, const double* y_in, const double* sw_in, int64_t nr,
+                           double alpha, double* w_out, double* b_out) {
+    if (is_logistic) {
+      FitNonNegativeLogistic(X_in, y_in, sw_in, nr, n_models, alpha, fit_intercept, simplex,
+                             max_iter, tol, num_threads, w_out, b_out);
+    } else {
+      FitNonNegativeRidge(X_in, y_in, sw_in, nr, n_models, alpha, fit_intercept, simplex,
+                          max_iter, tol, num_threads, w_out, b_out);
+    }
+  };
+
+  double chosen_alpha = alphas[0];
+  double best_cv = std::numeric_limits<double>::infinity();
+
+  if (fold_ids != nullptr && num_alphas > 1) {
+    // Identify unique folds and pre-slice training data ONCE per fold (not once per alpha x fold).
+    std::vector<uint8_t> uniq_folds;
+    bool seen[256] = {};
+    for (int64_t i = 0; i < n_rows; ++i) {
+      if (!seen[fold_ids[i]]) {
+        seen[fold_ids[i]] = true;
+        uniq_folds.push_back(fold_ids[i]);
+      }
+    }
+    std::sort(uniq_folds.begin(), uniq_folds.end());
+
+    if (uniq_folds.size() >= 2) {
+      const size_t F = uniq_folds.size();
+      struct FoldSlice {
+        std::vector<double> X_tr;
+        std::vector<double> y_tr;
+        std::vector<double> sw_tr;
+        std::vector<int64_t> val_idx;
+        int64_t n_tr = 0;
+      };
+      std::vector<FoldSlice> slices(F);
+      for (size_t fi = 0; fi < F; ++fi) {
+        const uint8_t f = uniq_folds[fi];
+        auto& sl = slices[fi];
+        int64_t n_val = 0;
+        for (int64_t i = 0; i < n_rows; ++i) {
+          if (fold_ids[i] == f) ++n_val;
+        }
+        sl.n_tr = n_rows - n_val;
+        sl.X_tr.resize(static_cast<size_t>(sl.n_tr) * M);
+        sl.y_tr.resize(static_cast<size_t>(sl.n_tr));
+        if (sample_weight != nullptr) {
+          sl.sw_tr.resize(static_cast<size_t>(sl.n_tr));
+        }
+        sl.val_idx.reserve(static_cast<size_t>(n_val));
+        int64_t tr_pos = 0;
+        for (int64_t i = 0; i < n_rows; ++i) {
+          if (fold_ids[i] == f) {
+            sl.val_idx.push_back(i);
+          } else {
+            const double* src = X + static_cast<size_t>(i) * M;
+            double* dst = sl.X_tr.data() + static_cast<size_t>(tr_pos) * M;
+            for (size_t j = 0; j < M; ++j) {
+              dst[j] = src[j];
+            }
+            sl.y_tr[static_cast<size_t>(tr_pos)] = y[i];
+            if (sample_weight != nullptr) {
+              sl.sw_tr[static_cast<size_t>(tr_pos)] = sample_weight[i];
+            }
+            ++tr_pos;
+          }
+        }
+      }
+
+      std::vector<double> cv_preds(static_cast<size_t>(n_rows), 0.0);
+      std::vector<double> w_tmp(M, 0.0);
+      for (int ai = 0; ai < num_alphas; ++ai) {
+        const double a = alphas[ai];
+        for (size_t fi = 0; fi < F; ++fi) {
+          const auto& sl = slices[fi];
+          double b_tmp = 0.0;
+          fit_one(sl.X_tr.data(), sl.y_tr.data(),
+                  sample_weight != nullptr ? sl.sw_tr.data() : nullptr,
+                  sl.n_tr, a, w_tmp.data(), &b_tmp);
+          for (const int64_t idx : sl.val_idx) {
+            const double* row = X + static_cast<size_t>(idx) * M;
+            double pred = b_tmp;
+            for (size_t j = 0; j < M; ++j) {
+              pred += row[j] * w_tmp[j];
+            }
+            cv_preds[static_cast<size_t>(idx)] = pred;
+          }
+        }
+        double loss_a = 0.0;
+        if (eval_space == 2) {
+          loss_a = detail::ComputeBinaryLoglossRaw(cv_preds.data(), y, sample_weight, n_rows);
+        } else if (eval_space == 1) {
+          double sum_l = 0.0, sum_w = 0.0;
+          for (int64_t i = 0; i < n_rows; ++i) {
+            const double wi = (sample_weight != nullptr) ? sample_weight[i] : 1.0;
+            const double p = std::min(1.0 - 1e-15, std::max(1e-15, cv_preds[static_cast<size_t>(i)]));
+            const double yi = (y[i] > 0.0) ? 1.0 : 0.0;
+            sum_l += wi * (-(yi * std::log(p) + (1.0 - yi) * std::log(1.0 - p)));
+            sum_w += wi;
+          }
+          loss_a = (sum_w > 0.0) ? (sum_l / sum_w) : 0.0;
+        } else {
+          loss_a = detail::ComputeMSEScore(cv_preds.data(), y, sample_weight, n_rows);
+        }
+        if (loss_a < best_cv) {
+          best_cv = loss_a;
+          chosen_alpha = a;
+        }
+      }
+    }
+  }
+
+  fit_one(X, y, sample_weight, n_rows, chosen_alpha, out_weights, out_intercept);
+  if (out_best_alpha != nullptr) {
+    *out_best_alpha = chosen_alpha;
+  }
+  if (out_cv_loss != nullptr) {
+    *out_cv_loss = std::isfinite(best_cv) ? best_cv : 0.0;
+  }
+}
+
+/*!
+ * \brief Exact O(N log N) decision threshold optimizer for binary classification scores/probabilities.
+ *
+ * metric_kind: 0 = F1, 1 = F-beta (with ``beta > 0``), 2 = Youden-J (TPR - FPR), 3 = MCC.
+ * Sweeps every distinct score boundary in descending order so rare-class imbalanced classifiers get an
+ * exact optimal operating threshold with zero manual tuning.
+ */
+inline void OptimizeBinaryThreshold(const double* scores,
+                                    const double* y,
+                                    const double* sample_weight,
+                                    int64_t n_rows,
+                                    int metric_kind,
+                                    double beta,
+                                    double* out_threshold,
+                                    double* out_best_score,
+                                    double* out_precision,
+                                    double* out_recall) {
+  CHECK_NOTNULL(scores);
+  CHECK_NOTNULL(y);
+  CHECK_NOTNULL(out_threshold);
+  if (n_rows <= 0) {
+    Log::Fatal("FLC_OptimizeBinaryThreshold: n_rows (%" PRId64 ") must be > 0", n_rows);
+  }
+  if (metric_kind < 0 || metric_kind > 3) {
+    Log::Fatal("FLC_OptimizeBinaryThreshold: invalid metric_kind %d (expected 0=F1, 1=Fbeta, 2=YoudenJ, 3=MCC)",
+               metric_kind);
+  }
+  if (metric_kind == 1 && !(std::isfinite(beta) && beta > 0.0)) {
+    Log::Fatal("FLC_OptimizeBinaryThreshold: beta (%g) must be finite and > 0 for F-beta", beta);
+  }
+
+  double total_pos = 0.0;
+  double total_neg = 0.0;
+  for (int64_t i = 0; i < n_rows; ++i) {
+    if (!std::isfinite(scores[i])) {
+      Log::Fatal("FLC_OptimizeBinaryThreshold: scores[%" PRId64 "] must be finite, got %g", i, scores[i]);
+    }
+    const double wi = (sample_weight != nullptr) ? sample_weight[i] : 1.0;
+    if (!std::isfinite(wi) || wi < 0.0) {
+      Log::Fatal("FLC_OptimizeBinaryThreshold: sample_weight[%" PRId64 "] must be finite and >= 0, got %g", i, wi);
+    }
+    if (y[i] > 0.0) {
+      total_pos += wi;
+    } else {
+      total_neg += wi;
+    }
+  }
+  if (total_pos <= 0.0 || total_neg <= 0.0) {
+    *out_threshold = 0.5;
+    if (out_best_score != nullptr) *out_best_score = 0.0;
+    if (out_precision != nullptr) *out_precision = 0.0;
+    if (out_recall != nullptr) *out_recall = 0.0;
+    return;
+  }
+
+  std::vector<int64_t> order(static_cast<size_t>(n_rows));
+  std::iota(order.begin(), order.end(), 0);
+  std::sort(order.begin(), order.end(), [scores](int64_t a, int64_t b) {
+    return scores[a] > scores[b];
+  });
+
+  const double beta2 = (metric_kind == 1) ? (beta * beta) : 1.0;
+  double tp = 0.0;
+  double fp = 0.0;
+  double best_metric = -std::numeric_limits<double>::infinity();
+  double best_thr = 0.5;
+  double best_prec = 0.0;
+  double best_rec = 0.0;
+
+  int64_t i = 0;
+  while (i < n_rows) {
+    int64_t j = i;
+    const double cur_s = scores[order[static_cast<size_t>(i)]];
+    while (j < n_rows && scores[order[static_cast<size_t>(j)]] == cur_s) {
+      const int64_t idx = order[static_cast<size_t>(j)];
+      const double wi = (sample_weight != nullptr) ? sample_weight[idx] : 1.0;
+      if (y[idx] > 0.0) {
+        tp += wi;
+      } else {
+        fp += wi;
+      }
+      ++j;
+    }
+    const double fn = (j < n_rows) ? std::max(0.0, total_pos - tp) : 0.0;
+    const double tn = (j < n_rows) ? std::max(0.0, total_neg - fp) : 0.0;
+    const double prec = (tp + fp > 0.0) ? (tp / (tp + fp)) : 0.0;
+    const double rec = tp / total_pos;
+    double score_val = 0.0;
+    if (metric_kind == 0 || metric_kind == 1) {
+      const double denom = (1.0 + beta2) * tp + beta2 * fn + fp;
+      score_val = (denom > 0.0) ? ((1.0 + beta2) * tp / denom) : 0.0;
+    } else if (metric_kind == 2) {
+      score_val = rec - (fp / total_neg);
+    } else {
+      const double d = (tp + fp) * (tp + fn) * (tn + fp) * (tn + fn);
+      score_val = (d > 0.0) ? ((tp * tn - fp * fn) / std::sqrt(d)) : 0.0;
+    }
+    if (score_val > best_metric) {
+      best_metric = score_val;
+      best_thr = (j < n_rows) ? (0.5 * (cur_s + scores[order[static_cast<size_t>(j)]])) : cur_s;
+      best_prec = prec;
+      best_rec = rec;
+    }
+    i = j;
+  }
+
+  *out_threshold = best_thr;
+  if (out_best_score != nullptr) *out_best_score = best_metric;
+  if (out_precision != nullptr) *out_precision = best_prec;
+  if (out_recall != nullptr) *out_recall = best_rec;
 }
 
 }  // namespace Falcata

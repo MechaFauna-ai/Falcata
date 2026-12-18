@@ -42,6 +42,7 @@
 
 #include "boosting/ensemble_aggregate.hpp"
 #include "boosting/ensemble_override_policy.hpp"
+#include "boosting/ensemble_imbalance.hpp"
 #include "boosting/ensemble_selector.hpp"
 #include "boosting/ensemble_train_cpu.hpp"
 #include "boosting/gbdt.h"
@@ -2465,6 +2466,24 @@ int FLC_FindTomekLinks(const float* X,
   API_END();
 }
 
+int FLC_FindTomekLinksCV(const float* X,
+                         const float* y,
+                         const uint8_t* fold_ids,
+                         int32_t num_rows,
+                         int32_t num_features,
+                         int standardize,
+                         int remove_mode,
+                         int device_type,
+                         uint8_t* out_keep_mult,
+                         uint8_t* out_exempt_fold,
+                         int32_t* out_num_links,
+                         double* out_elapsed_ms) {
+  API_BEGIN();
+  Falcata::FindTomekLinks(X, y, num_rows, num_features, standardize, remove_mode, device_type,
+                          out_keep_mult, out_num_links, out_elapsed_ms, fold_ids, out_exempt_fold);
+  API_END();
+}
+
 int FLC_BuildRowMult(int32_t policy,
                      int32_t num_data,
                      const float* labels,
@@ -2488,6 +2507,20 @@ int FLC_BuildRowMult(int32_t policy,
   }
   CHECK_NOTNULL(out_row_mult);
   const auto p = static_cast<Falcata::RowMultPolicy>(policy);
+  if (p == Falcata::RowMultPolicy::kBalancedRUSDynamic) {
+    Log::Fatal("FLC_BuildRowMult does not support kBalancedRUSDynamic (policy 6), which resamples per tree inside "
+               "the ensemble trainer.");
+  }
+  // BalancedRUS/ROS: finite param <= 0 selects the adaptive "auto" ratio from the label counts.
+  if (p == Falcata::RowMultPolicy::kBalancedRUS || p == Falcata::RowMultPolicy::kBalancedROS) {
+    CHECK_NOTNULL(labels);
+    if (!std::isfinite(param)) {
+      Log::Fatal("BalancedRUS/ROS ratio must be finite (<= 0 for auto), got %g", param);
+    }
+    if (param <= 0.0) {
+      param = Falcata::ComputeImbalanceProfile(labels, nullptr, num_data, 0.5).auto_ratio;
+    }
+  }
   const bool use_cuda = (device_type == 2);
   if (use_cuda) {
 #ifdef USE_CUDA
@@ -2600,6 +2633,65 @@ int FLC_BuildRowMult(int32_t policy,
   API_END();
 }
 
+int FLC_EnsembleImbalanceProfile(const float* labels,
+                                 const float* weights,
+                                 int64_t num_data,
+                                 double threshold,
+                                 double* out_minority_rate,
+                                 int* out_minority_label,
+                                 double* out_auto_ratio,
+                                 int* out_apply) {
+  API_BEGIN();
+  if (num_data < 0) {
+    Log::Fatal("FLC_EnsembleImbalanceProfile requires num_data >= 0, got %" PRId64, num_data);
+  }
+  if (num_data > 0) {
+    CHECK_NOTNULL(labels);
+  }
+  const Falcata::ImbalanceProfile prof = Falcata::ComputeImbalanceProfile(labels, weights, num_data, threshold);
+  if (out_minority_rate != nullptr) *out_minority_rate = prof.minority_rate;
+  if (out_minority_label != nullptr) *out_minority_label = prof.minority_label;
+  if (out_auto_ratio != nullptr) *out_auto_ratio = prof.auto_ratio;
+  if (out_apply != nullptr) *out_apply = prof.apply ? 1 : 0;
+  API_END();
+}
+
+int FLC_EnsembleImbalancedFamilies(const char* preset,
+                                   int64_t buffer_len,
+                                   int64_t* out_len,
+                                   char* out_str) {
+  API_BEGIN();
+  CHECK_NOTNULL(preset);
+  CHECK_NOTNULL(out_len);
+  const std::string json = Falcata::ImbalancedEnsembleFamiliesJSON(preset);
+  *out_len = static_cast<int64_t>(json.size()) + 1;
+  if (*out_len <= buffer_len && out_str != nullptr) {
+    std::memcpy(out_str, json.c_str(), static_cast<size_t>(*out_len));
+  }
+  API_END();
+}
+
+int FLC_EnsembleDiverseFamilies(const char* task,
+                                const char* preset,
+                                int has_categoricals,
+                                int include_oblique,
+                                int include_imbalanced,
+                                int64_t buffer_len,
+                                int64_t* out_len,
+                                char* out_str) {
+  API_BEGIN();
+  CHECK_NOTNULL(task);
+  CHECK_NOTNULL(preset);
+  CHECK_NOTNULL(out_len);
+  const std::string json = Falcata::DiverseEnsembleFamiliesJSON(
+      task, preset, has_categoricals != 0, include_oblique != 0, include_imbalanced != 0);
+  *out_len = static_cast<int64_t>(json.size()) + 1;
+  if (*out_len <= buffer_len && out_str != nullptr) {
+    std::memcpy(out_str, json.c_str(), static_cast<size_t>(*out_len));
+  }
+  API_END();
+}
+
 int FLC_ComposeRowMult(int num_arrays,
                        const uint8_t* const* arrays,
                        int64_t num_data,
@@ -2636,8 +2728,12 @@ int FLC_EnsembleTrainCUDAEx(
     const uint8_t* member_feature_masks,
     const int* member_oof_groups,
     int num_oof_groups,
+    const uint8_t* member_apply_base_row_mult,
+    const int* member_early_stopping_rounds,
+    const int* member_valid_metric_kinds,
     const uint8_t* fold_ids,
     const uint8_t* base_row_mult,
+    const uint8_t* base_row_mult_exempt_fold,
     int shared_feature_sampling,
     int num_iterations,
     int early_stopping_rounds,
@@ -2666,7 +2762,7 @@ int FLC_EnsembleTrainCUDAEx(
   CHECK_GT(num_members, 0);
   CHECK_NOTNULL(out_boosters);
   if (valid_metric_kind < static_cast<int>(EnsembleValidMetricKind::kL2) ||
-      valid_metric_kind > static_cast<int>(EnsembleValidMetricKind::kBinaryFocal)) {
+      valid_metric_kind > static_cast<int>(EnsembleValidMetricKind::kBinaryFocalCalibrated)) {
     Log::Fatal("FLC_EnsembleTrainCUDAEx invalid valid_metric_kind %d.", valid_metric_kind);
   }
   const Dataset* ds = reinterpret_cast<const Dataset*>(train_data);
@@ -2702,17 +2798,27 @@ int FLC_EnsembleTrainCUDAEx(
     if (member_oof_groups != nullptr) {
       sp.oof_group = member_oof_groups[k];
     }
+    if (member_apply_base_row_mult != nullptr) {
+      sp.apply_base_row_mult = (member_apply_base_row_mult[k] != 0u);
+    }
+    if (member_early_stopping_rounds != nullptr) {
+      sp.early_stopping_rounds = member_early_stopping_rounds[k];
+    }
+    if (member_valid_metric_kinds != nullptr) {
+      sp.valid_metric_kind = member_valid_metric_kinds[k];
+    }
   }
   CUDAEnsembleTrainer trainer(
       ds, base_parameters != nullptr ? std::string(base_parameters) : std::string(),
-      specs, fold_ids, base_row_mult, shared_feature_sampling != 0);
+      specs, fold_ids, base_row_mult, shared_feature_sampling != 0, base_row_mult_exempt_fold);
   const int eff_oof_groups = (member_oof_groups != nullptr && num_oof_groups > 0) ? num_oof_groups : 1;
   EnsembleTrainResult res = trainer.Train(
       num_iterations, early_stopping_rounds,
       static_cast<EnsembleEarlyStoppingMode>(early_stopping_mode),
       return_oof != 0, oof_raw_score != 0,
       static_cast<EnsembleValidMetricKind>(valid_metric_kind),
-      eff_oof_groups);
+      eff_oof_groups,
+      /*need_valid_metrics=*/out_valid_metrics != nullptr);
 
   // Construct all Booster wrappers before releasing handles into out_boosters so no handle leaks on throw.
   std::vector<std::unique_ptr<Booster>> wrapped(static_cast<size_t>(num_members));
@@ -2759,7 +2865,8 @@ int FLC_EnsembleTrainCUDAEx(
   (void)member_row_policies; (void)member_fold_ids; (void)member_row_params;
   (void)member_row_stochastic; (void)member_seeds; (void)member_max_iterations;
   (void)member_feature_masks; (void)member_oof_groups; (void)num_oof_groups;
-  (void)fold_ids; (void)base_row_mult;
+  (void)member_apply_base_row_mult; (void)member_early_stopping_rounds; (void)member_valid_metric_kinds;
+  (void)fold_ids; (void)base_row_mult; (void)base_row_mult_exempt_fold;
   (void)shared_feature_sampling; (void)num_iterations;
   (void)early_stopping_rounds; (void)early_stopping_mode; (void)return_oof; (void)oof_raw_score;
   (void)valid_metric_kind; (void)out_boosters; (void)out_best_iterations;
@@ -2802,8 +2909,8 @@ int FLC_EnsembleTrainCUDA(
   return FLC_EnsembleTrainCUDAEx(
       train_data, base_parameters, num_members, member_param_overrides, member_row_policies,
       member_fold_ids, member_row_params, member_row_stochastic, member_seeds,
-      member_max_iterations, nullptr, nullptr, 1, fold_ids, base_row_mult, shared_feature_sampling,
-      num_iterations, early_stopping_rounds, early_stopping_mode, return_oof, oof_raw_score,
+      member_max_iterations, nullptr, nullptr, 1, nullptr, nullptr, nullptr, fold_ids, base_row_mult, nullptr,
+      shared_feature_sampling, num_iterations, early_stopping_rounds, early_stopping_mode, return_oof, oof_raw_score,
       valid_metric_kind, out_boosters, out_best_iterations, out_global_best_iteration,
       out_completed_iterations, out_valid_metrics, out_oof_preds, out_member_train_priors,
       out_stats_ints, out_stats_doubles);
@@ -2960,8 +3067,12 @@ int FLC_EnsembleTrainCPUEx(
     const uint8_t* member_feature_masks,
     const int* member_oof_groups,
     int num_oof_groups,
+    const uint8_t* member_apply_base_row_mult,
+    const int* member_early_stopping_rounds,
+    const int* member_valid_metric_kinds,
     const uint8_t* fold_ids,
     const uint8_t* base_row_mult,
+    const uint8_t* base_row_mult_exempt_fold,
     int num_iterations,
     int early_stopping_rounds,
     int early_stopping_mode,
@@ -3017,13 +3128,22 @@ int FLC_EnsembleTrainCPUEx(
     if (member_oof_groups != nullptr) {
       sp.oof_group = member_oof_groups[k];
     }
+    if (member_apply_base_row_mult != nullptr) {
+      sp.apply_base_row_mult = (member_apply_base_row_mult[k] != 0u);
+    }
+    if (member_early_stopping_rounds != nullptr) {
+      sp.early_stopping_rounds = member_early_stopping_rounds[k];
+    }
+    if (member_valid_metric_kinds != nullptr) {
+      sp.valid_metric_kind = member_valid_metric_kinds[k];
+    }
   }
   const int eff_oof_groups = (member_oof_groups != nullptr && num_oof_groups > 0) ? num_oof_groups : 1;
   CpuEnsembleTrainResult res = Falcata::TrainEnsembleCPU(
       ds, base_parameters != nullptr ? std::string(base_parameters) : std::string(),
       specs, fold_ids, base_row_mult, num_iterations, early_stopping_rounds,
       early_stopping_mode, return_oof != 0, oof_raw_score != 0, valid_metric_kind,
-      eff_oof_groups);
+      eff_oof_groups, base_row_mult_exempt_fold);
 
   std::vector<std::unique_ptr<Booster>> wrapped(static_cast<size_t>(num_members));
   for (int k = 0; k < num_members; ++k) {
@@ -3098,8 +3218,8 @@ int FLC_EnsembleTrainCPU(
   return FLC_EnsembleTrainCPUEx(
       train_data, base_parameters, num_members, member_param_overrides, member_row_policies,
       member_fold_ids, member_row_params, member_row_stochastic, member_seeds,
-      member_max_iterations, nullptr, nullptr, 1, fold_ids, base_row_mult, num_iterations,
-      early_stopping_rounds, early_stopping_mode, return_oof, oof_raw_score,
+      member_max_iterations, nullptr, nullptr, 1, nullptr, nullptr, nullptr, fold_ids, base_row_mult, nullptr,
+      num_iterations, early_stopping_rounds, early_stopping_mode, return_oof, oof_raw_score,
       valid_metric_kind, out_boosters, out_best_iterations, out_global_best_iteration,
       out_completed_iterations, out_valid_metrics, out_oof_preds, out_member_train_priors,
       out_stats_ints, out_stats_doubles);
@@ -3165,6 +3285,51 @@ int FLC_FitCaruanaGreedy(
   Falcata::FitCaruanaGreedy(
       X, y, sample_weight, n_rows, n_models, metric_kind, max_steps, init_top_k,
       num_threads, out_weights, out_best_loss);
+  API_END();
+}
+
+int FLC_SelectEnsembleWeightsCV(
+    const double* X,
+    const double* y,
+    const double* sample_weight,
+    const uint8_t* fold_ids,
+    int64_t n_rows,
+    int n_models,
+    int solver_kind,
+    int eval_space,
+    const double* alphas,
+    int num_alphas,
+    int fit_intercept,
+    int max_iter,
+    double tol,
+    int num_threads,
+    double* out_weights,
+    double* out_intercept,
+    double* out_best_alpha,
+    double* out_cv_loss) {
+  API_BEGIN();
+  Falcata::SelectEnsembleWeightsCV(
+      X, y, sample_weight, fold_ids, n_rows, n_models, solver_kind, eval_space,
+      alphas, num_alphas, fit_intercept != 0, max_iter, tol, num_threads,
+      out_weights, out_intercept, out_best_alpha, out_cv_loss);
+  API_END();
+}
+
+int FLC_OptimizeBinaryThreshold(
+    const double* scores,
+    const double* y,
+    const double* sample_weight,
+    int64_t n_rows,
+    int metric_kind,
+    double beta,
+    double* out_threshold,
+    double* out_best_score,
+    double* out_precision,
+    double* out_recall) {
+  API_BEGIN();
+  Falcata::OptimizeBinaryThreshold(
+      scores, y, sample_weight, n_rows, metric_kind, beta,
+      out_threshold, out_best_score, out_precision, out_recall);
   API_END();
 }
 

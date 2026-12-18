@@ -210,6 +210,72 @@ __global__ void RowMultBagBlockCountKernel(const data_size_t num_data,
   }
 }
 
+// Pass 1c (fused): per-iteration dynamic BalancedRUS (+ optional bagging_fraction) + count tile.
+__global__ void RowMultDynamicRUSBagBlockCountKernel(const data_size_t num_data,
+                                                     const uint8_t* __restrict__ base_row_mult,
+                                                     const label_t* __restrict__ labels,
+                                                     const int pos_is_minority,
+                                                     const float p_min,
+                                                     const float p_maj,
+                                                     const int iter,
+                                                     const uint32_t seed,
+                                                     uint8_t* __restrict__ effective_row_mult,
+                                                     uint32_t* __restrict__ keep_mask,
+                                                     data_size_t* __restrict__ block_counts) {
+  __shared__ uint32_t s_masks[kRowMultWarpsPerTile];
+  const int lane = static_cast<int>(threadIdx.x) & 31;
+  const int warp = static_cast<int>(threadIdx.x) >> 5;
+  const int64_t base = static_cast<int64_t>(blockIdx.x) * kRowMultTile + static_cast<int64_t>(threadIdx.x);
+
+  bool keeps[kRowMultItemsPerThread];
+#pragma unroll
+  for (int item = 0; item < kRowMultItemsPerThread; ++item) {
+    const int64_t i64 = base + static_cast<int64_t>(item) * kRowMultThreads;
+    if (i64 < num_data) {
+      const uint8_t bm = (base_row_mult != nullptr) ? base_row_mult[i64] : 1u;
+      uint8_t eff = 0u;
+      if (bm > 0u) {
+        const int is_pos = (labels[i64] > 0.5f) ? 1 : 0;
+        const float p_keep = (is_pos == pos_is_minority) ? p_min : p_maj;
+        if (p_keep >= 1.0f) {
+          eff = bm;
+        } else {
+          const uint4 r = RowMultPhilox10Dev(
+              make_uint4(static_cast<uint32_t>(i64), static_cast<uint32_t>(iter), 0u, 0x52555344u),
+              make_uint2(seed, 0x9E3779B9u));
+          if (RowMultUniformDev(r.x) < p_keep) {
+            eff = bm;
+          }
+        }
+      }
+      effective_row_mult[i64] = eff;
+      keeps[item] = (eff > 0u);
+    } else {
+      keeps[item] = false;
+    }
+  }
+#pragma unroll
+  for (int item = 0; item < kRowMultItemsPerThread; ++item) {
+    const uint32_t mask = __ballot_sync(0xffffffffu, keeps[item]);
+    if (lane == 0) {
+      s_masks[item * kRowMultWarpsPerBlock + warp] = mask;
+    }
+  }
+  __syncthreads();
+  if (warp == 0) {
+    const uint32_t m = s_masks[lane];
+    keep_mask[static_cast<size_t>(blockIdx.x) * kRowMultWarpsPerTile + static_cast<size_t>(lane)] = m;
+    int sum = __popc(m);
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+      sum += __shfl_down_sync(0xffffffffu, sum, offset);
+    }
+    if (lane == 0) {
+      block_counts[blockIdx.x] = static_cast<data_size_t>(sum);
+    }
+  }
+}
+
 // Pass 2: exclusive prefix scan over block_counts in one block.
 __global__ void RowMultBlockBaseKernel(const int num_blocks,
                                        data_size_t* __restrict__ block_counts,
@@ -336,6 +402,30 @@ __global__ void ComposeRowMultKernel(const uint8_t* __restrict__ a,
   if (i >= num_data) return;
   const uint32_t prod = static_cast<uint32_t>(a[i]) * static_cast<uint32_t>(b[i]);
   out[i] = static_cast<uint8_t>(prod > 255u ? 255u : prod);
+}
+
+__global__ void ApplyFoldAndBaseRowMultInPlaceKernel(uint8_t* __restrict__ row_mult,
+                                                     const uint8_t* __restrict__ fold_ids,
+                                                     const int holdout_fold,
+                                                     const uint8_t* __restrict__ base_row_mult,
+                                                     const uint8_t* __restrict__ base_exempt_fold,
+                                                     const data_size_t num_data) {
+  const data_size_t i = static_cast<data_size_t>(blockIdx.x * blockDim.x + threadIdx.x);
+  if (i >= num_data) return;
+  const bool apply_fold = (fold_ids != nullptr && holdout_fold >= 0);
+  if (apply_fold && fold_ids[i] == static_cast<uint8_t>(holdout_fold)) {
+    row_mult[i] = 0u;
+    return;
+  }
+  if (base_row_mult != nullptr) {
+    uint8_t bm = base_row_mult[i];
+    const bool apply_exempt = (holdout_fold >= 0 && holdout_fold < 255 && base_exempt_fold != nullptr);
+    if (bm == 0u && apply_exempt && base_exempt_fold[i] == static_cast<uint8_t>(holdout_fold)) {
+      bm = 1u;
+    }
+    const uint32_t prod = static_cast<uint32_t>(row_mult[i]) * static_cast<uint32_t>(bm);
+    row_mult[i] = static_cast<uint8_t>(prod > 255u ? 255u : prod);
+  }
 }
 
 __global__ void CaptureFillGradHessKernel(const uint8_t* __restrict__ row_mult,
@@ -587,6 +677,45 @@ void CUDACompactRowMultWithBaggingAsync(const uint8_t* d_base_row_mult,
   CUDASUCCESS_OR_FATAL(cudaGetLastError());
 }
 
+void CUDACompactRowMultWithDynamicRUSAsync(const uint8_t* d_base_row_mult,
+                                           const label_t* d_labels,
+                                           const data_size_t num_data,
+                                           const bool pos_is_minority,
+                                           const float p_maj,
+                                           const double bagging_fraction,
+                                           const int iter,
+                                           const int seed,
+                                           uint8_t* d_effective_row_mult,
+                                           CUDAVector<data_size_t>* scratch,
+                                           CUDAVector<data_size_t>* block_buffer,
+                                           data_size_t* d_out_indices,
+                                           data_size_t* pinned_meta,
+                                           data_size_t* mapped_meta_device,
+                                           cudaStream_t stream) {
+  CHECK_NOTNULL(pinned_meta);
+  CHECK_NOTNULL(mapped_meta_device);
+  pinned_meta[0] = 0;
+  pinned_meta[1] = 0;
+  if (num_data <= 0) {
+    return;
+  }
+  CUDAPresizeRowMultScratch(num_data, scratch, block_buffer);
+  const int fused_blocks = CUDABlockCount(num_data, kRowMultTile);
+  uint32_t* keep_mask = reinterpret_cast<uint32_t*>(scratch->RawData());
+  data_size_t* block_counts = block_buffer->RawData();
+
+  const float p_min = static_cast<float>(std::min(1.0, std::max(0.0, bagging_fraction)));
+  const float eff_p_maj = static_cast<float>(std::min(1.0, std::max(0.0, static_cast<double>(p_maj) * p_min)));
+  RowMultDynamicRUSBagBlockCountKernel<<<fused_blocks, kRowMultThreads, 0, stream>>>(
+      num_data, d_base_row_mult, d_labels, pos_is_minority ? 1 : 0, p_min, eff_p_maj,
+      iter, static_cast<uint32_t>(seed), d_effective_row_mult, keep_mask, block_counts);
+  RowMultBlockBaseKernel<<<1, kRowMultBaseBlock, 0, stream>>>(
+      fused_blocks, block_counts, mapped_meta_device);
+  RowMultBlockScatterKernel<<<fused_blocks, kRowMultThreads, 0, stream>>>(
+      num_data, keep_mask, block_counts, d_out_indices, mapped_meta_device);
+  CUDASUCCESS_OR_FATAL(cudaGetLastError());
+}
+
 data_size_t CUDACompactRowMultWithBagging(const uint8_t* d_base_row_mult,
                                           const data_size_t num_data,
                                           const double bagging_fraction,
@@ -624,6 +753,20 @@ void CUDAComposeRowMult(const uint8_t* d_a,
   if (num_data <= 0) return;
   const int blocks = CUDABlockCount(num_data, 256);
   ComposeRowMultKernel<<<blocks, 256, 0, stream>>>(d_a, d_b, d_out, num_data);
+}
+
+void CUDAApplyFoldAndBaseRowMultInPlace(uint8_t* d_row_mult,
+                                        const uint8_t* d_fold_ids,
+                                        const int holdout_fold,
+                                        const uint8_t* d_base_row_mult,
+                                        const uint8_t* d_base_exempt_fold,
+                                        const data_size_t num_data,
+                                        cudaStream_t stream) {
+  if (num_data <= 0) return;
+  if ((d_fold_ids == nullptr || holdout_fold < 0) && d_base_row_mult == nullptr) return;
+  const int blocks = CUDABlockCount(num_data, 256);
+  ApplyFoldAndBaseRowMultInPlaceKernel<<<blocks, 256, 0, stream>>>(
+      d_row_mult, d_fold_ids, holdout_fold, d_base_row_mult, d_base_exempt_fold, num_data);
 }
 
 void CUDAApplyRowMultToGradHess(const uint8_t* d_row_mult,

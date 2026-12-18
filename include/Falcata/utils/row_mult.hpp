@@ -27,6 +27,10 @@ namespace Falcata {
  *
  * Independent sampling policies compose via saturating multiplication:
  *   row_mult[i] = min(255, a[i] * b[i]).
+ *
+ * Static policies (All, Subsample, Bootstrap, FoldMask, BalancedRUS, deterministic BalancedROS)
+ * are bit-identical between CPU and CUDA; stochastic BalancedROS and BalancedRUSDynamic use
+ * backend-specific per-tree RNG paths.
  */
 enum class RowMultPolicy : int32_t {
   kAll = 0,
@@ -35,6 +39,7 @@ enum class RowMultPolicy : int32_t {
   kFoldMask = 3,
   kBalancedRUS = 4,
   kBalancedROS = 5,
+  kBalancedRUSDynamic = 6,
 };
 
 struct RowMultU32x4 {
@@ -163,27 +168,10 @@ inline void FillRowMultFoldMaskCPU(uint8_t* out, const uint8_t* fold_ids,
   }
 }
 
-inline void FillRowMultBalancedRUSCPU(uint8_t* out, const label_t* labels,
-                                      const data_size_t num_data, const double ratio,
-                                      const uint32_t seed, const uint32_t stream_id) {
-  data_size_t n_pos = 0;
-  data_size_t n_neg = 0;
-  #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static) reduction(+:n_pos, n_neg)
-  for (data_size_t i = 0; i < num_data; ++i) {
-    if (labels[i] > 0.5f) {
-      ++n_pos;
-    } else {
-      ++n_neg;
-    }
-  }
-  if (n_pos == 0 || n_neg == 0) {
-    FillRowMultAllCPU(out, num_data);
-    return;
-  }
-  const bool pos_is_minority = (n_pos <= n_neg);
-  const double n_min = static_cast<double>(pos_is_minority ? n_pos : n_neg);
-  const double n_maj = static_cast<double>(pos_is_minority ? n_neg : n_pos);
-  const float p_maj = static_cast<float>(std::min(1.0, (n_min / ratio) / n_maj));
+/*! \brief RUS core: keep every minority row, keep each majority row with probability ``p_maj``. */
+inline void FillRowMultBalancedRUSRateCPU(uint8_t* out, const label_t* labels, const data_size_t num_data,
+                                          const bool pos_is_minority, const float p_maj, const uint32_t seed,
+                                          const uint32_t stream_id) {
   #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static)
   for (data_size_t i = 0; i < num_data; ++i) {
     const bool is_pos = (labels[i] > 0.5f);
@@ -196,28 +184,10 @@ inline void FillRowMultBalancedRUSCPU(uint8_t* out, const label_t* labels,
   }
 }
 
-inline void FillRowMultBalancedROSCPU(uint8_t* out, const label_t* labels,
-                                      const data_size_t num_data, const double ratio,
-                                      const bool stochastic, const uint32_t seed,
-                                      const uint32_t stream_id) {
-  data_size_t n_pos = 0;
-  data_size_t n_neg = 0;
-  #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static) reduction(+:n_pos, n_neg)
-  for (data_size_t i = 0; i < num_data; ++i) {
-    if (labels[i] > 0.5f) {
-      ++n_pos;
-    } else {
-      ++n_neg;
-    }
-  }
-  if (n_pos == 0 || n_neg == 0) {
-    FillRowMultAllCPU(out, num_data);
-    return;
-  }
-  const bool pos_is_minority = (n_pos <= n_neg);
-  const double n_min = static_cast<double>(pos_is_minority ? n_pos : n_neg);
-  const double n_maj = static_cast<double>(pos_is_minority ? n_neg : n_pos);
-  const double target_mult = std::min(255.0, std::max(1.0, (n_maj * ratio) / n_min));
+/*! \brief ROS core: majority rows 1, minority rows ``target_mult`` on average (Poisson or floor/ceil). */
+inline void FillRowMultBalancedROSMultCPU(uint8_t* out, const label_t* labels, const data_size_t num_data,
+                                          const bool pos_is_minority, const double target_mult,
+                                          const bool stochastic, const uint32_t seed, const uint32_t stream_id) {
   const uint8_t base_m = static_cast<uint8_t>(std::floor(target_mult));
   const float frac_m = static_cast<float>(target_mult - static_cast<double>(base_m));
   const float extra_lambda = static_cast<float>(std::max(0.0, target_mult - 1.0));
@@ -245,12 +215,103 @@ inline void FillRowMultBalancedROSCPU(uint8_t* out, const label_t* labels,
   }
 }
 
+/*! \brief Unweighted positive/negative counts over all rows (``label > 0.5``). */
+inline void CountBinaryLabelsCPU(const label_t* labels, const data_size_t num_data, data_size_t* n_pos,
+                                 data_size_t* n_neg) {
+  data_size_t p = 0;
+  data_size_t q = 0;
+  #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static) reduction(+:p, q)
+  for (data_size_t i = 0; i < num_data; ++i) {
+    if (labels[i] > 0.5f) {
+      ++p;
+    } else {
+      ++q;
+    }
+  }
+  *n_pos = p;
+  *n_neg = q;
+}
+
+/*! \brief RUS over all rows; ``ratio`` is the target minority:majority ratio (must be > 0). */
+inline void FillRowMultBalancedRUSCPU(uint8_t* out, const label_t* labels,
+                                      const data_size_t num_data, const double ratio,
+                                      const uint32_t seed, const uint32_t stream_id) {
+  data_size_t n_pos = 0;
+  data_size_t n_neg = 0;
+  CountBinaryLabelsCPU(labels, num_data, &n_pos, &n_neg);
+  if (n_pos == 0 || n_neg == 0) {
+    FillRowMultAllCPU(out, num_data);
+    return;
+  }
+  const bool pos_is_minority = (n_pos <= n_neg);
+  const double n_min = static_cast<double>(pos_is_minority ? n_pos : n_neg);
+  const double n_maj = static_cast<double>(pos_is_minority ? n_neg : n_pos);
+  const float p_maj = static_cast<float>(std::min(1.0, (n_min / ratio) / n_maj));
+  FillRowMultBalancedRUSRateCPU(out, labels, num_data, pos_is_minority, p_maj, seed, stream_id);
+}
+
+/*! \brief ROS over all rows; ``ratio`` is the target minority:majority ratio (must be > 0). */
+inline void FillRowMultBalancedROSCPU(uint8_t* out, const label_t* labels,
+                                      const data_size_t num_data, const double ratio,
+                                      const bool stochastic, const uint32_t seed,
+                                      const uint32_t stream_id) {
+  data_size_t n_pos = 0;
+  data_size_t n_neg = 0;
+  CountBinaryLabelsCPU(labels, num_data, &n_pos, &n_neg);
+  if (n_pos == 0 || n_neg == 0) {
+    FillRowMultAllCPU(out, num_data);
+    return;
+  }
+  const bool pos_is_minority = (n_pos <= n_neg);
+  const double n_min = static_cast<double>(pos_is_minority ? n_pos : n_neg);
+  const double n_maj = static_cast<double>(pos_is_minority ? n_neg : n_pos);
+  const double target_mult = std::min(255.0, std::max(1.0, (n_maj * ratio) / n_min));
+  FillRowMultBalancedROSMultCPU(out, labels, num_data, pos_is_minority, target_mult, stochastic, seed, stream_id);
+}
+
 inline void ComposeRowMultCPU(const uint8_t* a, const uint8_t* b, uint8_t* out,
                               const data_size_t num_data) {
   #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static)
   for (data_size_t i = 0; i < num_data; ++i) {
     const uint16_t prod = static_cast<uint16_t>(a[i]) * static_cast<uint16_t>(b[i]);
     out[i] = static_cast<uint8_t>(prod > 255u ? 255u : prod);
+  }
+}
+
+/*!
+ * \brief Compose optional fold holdout mask and optional base_row_mult (with optional per-row
+ *        exempt fold, e.g. Tomek partner fold so held-out rows never drive training removals)
+ *        in-place into ``row_mult``.
+ */
+inline void ApplyFoldAndBaseRowMultCPU(uint8_t* row_mult,
+                                       const uint8_t* fold_ids,
+                                       const int holdout_fold,
+                                       const uint8_t* base_row_mult,
+                                       const uint8_t* base_exempt_fold,
+                                       const data_size_t num_data) {
+  const bool apply_fold = (fold_ids != nullptr && holdout_fold >= 0);
+  const bool apply_base = (base_row_mult != nullptr);
+  if (!apply_fold && !apply_base) {
+    return;
+  }
+  // Exemption check is decoupled from apply_fold (kFoldMask / kBalancedRUSDynamic bake the fold
+  // mask into row_mult before calling this) and skips sentinel 255 ("no exemption").
+  const bool apply_exempt = (holdout_fold >= 0 && holdout_fold < 255 && base_exempt_fold != nullptr);
+  const uint8_t hf = static_cast<uint8_t>(holdout_fold >= 0 ? holdout_fold : 0);
+  #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static)
+  for (data_size_t i = 0; i < num_data; ++i) {
+    if (apply_fold && fold_ids[i] == hf) {
+      row_mult[i] = 0u;
+      continue;
+    }
+    if (apply_base) {
+      uint8_t bm = base_row_mult[i];
+      if (bm == 0u && apply_exempt && base_exempt_fold[i] == hf) {
+        bm = 1u;
+      }
+      const uint16_t prod = static_cast<uint16_t>(row_mult[i]) * static_cast<uint16_t>(bm);
+      row_mult[i] = static_cast<uint8_t>(prod > 255u ? 255u : prod);
+    }
   }
 }
 

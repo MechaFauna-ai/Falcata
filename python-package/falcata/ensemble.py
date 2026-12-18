@@ -23,16 +23,14 @@ from .basic import (
 )
 from .imbalance import (
     _POLICY_ALL,
-    _POLICY_BALANCED_ROS,
-    _POLICY_BALANCED_RUS,
-    _POLICY_BOOTSTRAP,
     _POLICY_FOLD_MASK,
-    _POLICY_SUBSAMPLE,
     BalancedROS,
     BalancedRUS,
     Bootstrap,
+    RowPolicy,
     Subsample,
     _as_uint8_mult,
+    _row_policy_args,
     compose_row_mult,
     find_tomek_links,
     prior_odds_shift,
@@ -56,6 +54,8 @@ _VALID_METRIC_L2 = 0
 _VALID_METRIC_RMSE = 1
 _VALID_METRIC_BINARY_LOGLOSS = 2
 _VALID_METRIC_BINARY_FOCAL = 3
+_VALID_METRIC_BINARY_LOGLOSS_CALIBRATED = 4
+_VALID_METRIC_BINARY_FOCAL_CALIBRATED = 5
 
 _BINARY_OBJECTIVES = frozenset({"binary", "binary_logloss", "focal", "binary_focal", "focal_loss"})
 _FOCAL_OBJECTIVES = frozenset({"focal", "binary_focal", "focal_loss"})
@@ -264,8 +264,12 @@ def _run_ensemble_train_cuda(
     member_feature_masks: Optional[np.ndarray] = None,
     member_oof_groups: Optional[List[int]] = None,
     num_oof_groups: int = 1,
+    member_apply_base_row_mult: Optional[Sequence[int]] = None,
+    member_early_stopping_rounds: Optional[Sequence[int]] = None,
+    member_valid_metric_kinds: Optional[Sequence[int]] = None,
     fold_ids: Optional[np.ndarray],
     base_row_mult: Optional[np.ndarray],
+    base_row_mult_exempt_fold: Optional[np.ndarray] = None,
     shared_feature_sampling: bool,
     num_boost_round: int,
     early_stopping_rounds: int,
@@ -274,6 +278,7 @@ def _run_ensemble_train_cuda(
     oof_raw_score: bool,
     valid_metric_kind: int,
     use_cpu: bool = False,
+    collect_valid_metrics: bool = True,
 ) -> Dict[str, Any]:
     """Invoke FLC_EnsembleTrainCUDA or FLC_EnsembleTrainCPU and wrap outputs as Python objects."""
     train_set = train_set.construct()
@@ -328,6 +333,44 @@ def _run_ensemble_train_cuda(
             raise ValueError(f"base_row_mult length ({base_rm_arr.shape[0]}) != num_data ({num_data})")
         base_rm_ptr = base_rm_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8))
 
+    base_exempt_ptr: Any = None
+    base_exempt_arr: Optional[np.ndarray] = None
+    if base_row_mult_exempt_fold is not None:
+        base_exempt_arr = _as_uint8_mult(base_row_mult_exempt_fold, name="base_row_mult_exempt_fold")
+        if base_exempt_arr.shape[0] != num_data:
+            raise ValueError(f"base_row_mult_exempt_fold length ({base_exempt_arr.shape[0]}) != num_data ({num_data})")
+        base_exempt_ptr = base_exempt_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8))
+
+    apply_base_ptr: Any = None
+    apply_base_arr: Optional[np.ndarray] = None
+    if member_apply_base_row_mult is not None:
+        if len(member_apply_base_row_mult) != k:
+            raise ValueError(
+                f"member_apply_base_row_mult length ({len(member_apply_base_row_mult)}) != number of members ({k})"
+            )
+        apply_base_arr = np.ascontiguousarray(np.asarray(member_apply_base_row_mult) != 0, dtype=np.uint8)
+        apply_base_ptr = apply_base_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8))
+
+    member_es_ptr: Any = None
+    member_es_arr: Any = None
+    if member_early_stopping_rounds is not None:
+        if len(member_early_stopping_rounds) != k:
+            raise ValueError(
+                f"member_early_stopping_rounds length ({len(member_early_stopping_rounds)}) != number of members ({k})"
+            )
+        member_es_arr = (ctypes.c_int * k)(*[int(v) for v in member_early_stopping_rounds])
+        member_es_ptr = member_es_arr
+
+    member_vmk_ptr: Any = None
+    member_vmk_arr: Any = None
+    if member_valid_metric_kinds is not None:
+        if len(member_valid_metric_kinds) != k:
+            raise ValueError(
+                f"member_valid_metric_kinds length ({len(member_valid_metric_kinds)}) != number of members ({k})"
+            )
+        member_vmk_arr = (ctypes.c_int * k)(*[int(v) for v in member_valid_metric_kinds])
+        member_vmk_ptr = member_vmk_arr
+
     max_iters = max([num_boost_round] + [m for m in member_max_iterations if m > 0])
     out_handles = (ctypes.c_void_p * k)()
     out_best_iters = (ctypes.c_int * k)()
@@ -337,7 +380,7 @@ def _run_ensemble_train_cuda(
 
     valid_metrics_buf: Optional[np.ndarray] = None
     valid_metrics_ptr: Any = None
-    if fold_ids is not None:
+    if fold_ids is not None and collect_valid_metrics:
         valid_metrics_buf = np.empty((max_iters, k), dtype=np.float64)
         valid_metrics_ptr = valid_metrics_buf.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
 
@@ -371,8 +414,12 @@ def _run_ensemble_train_cuda(
                 feat_mask_ptr,
                 oof_grp_ptr,
                 ctypes.c_int(eff_oof_groups),
+                apply_base_ptr,
+                member_es_ptr,
+                member_vmk_ptr,
                 fold_ptr,
                 base_rm_ptr,
+                base_exempt_ptr,
                 ctypes.c_int(num_boost_round),
                 ctypes.c_int(early_stopping_rounds),
                 ctypes.c_int(early_stopping_mode),
@@ -406,8 +453,12 @@ def _run_ensemble_train_cuda(
                 feat_mask_ptr,
                 oof_grp_ptr,
                 ctypes.c_int(eff_oof_groups),
+                apply_base_ptr,
+                member_es_ptr,
+                member_vmk_ptr,
                 fold_ptr,
                 base_rm_ptr,
+                base_exempt_ptr,
                 ctypes.c_int(1 if shared_feature_sampling else 0),
                 ctypes.c_int(num_boost_round),
                 ctypes.c_int(early_stopping_rounds),
@@ -655,6 +706,8 @@ _CARUANA_METRIC_MAP = {
     "binary_logloss": 1,
     "roc_auc": 2,
     "auc": 2,
+    "pr_auc": 3,
+    "average_precision": 3,
 }
 
 
@@ -702,6 +755,158 @@ def fit_caruana_greedy(
         )
     )
     return out_w, float(out_loss.value)
+
+
+_SOLVER_CV_MAP = {
+    "nn_ridge": 0,
+    "nn_ridge_simplex": 1,
+    "nn_logistic": 2,
+    "nn_logistic_simplex": 3,
+}
+
+_THRESHOLD_METRIC_MAP = {
+    "f1": 0,
+    "fbeta": 1,
+    "f_beta": 1,
+    "youden": 2,
+    "youden_j": 2,
+    "balanced_accuracy": 2,
+    "mcc": 3,
+}
+
+
+def select_ensemble_weights_cv(
+    X: Any,
+    y: Any,
+    *,
+    method: str = "nn_logistic",
+    eval_space: int = 2,
+    alphas: Sequence[float] = (1e-4, 1e-3, 1e-2, 1e-1, 1.0, 10.0, 100.0),
+    fold_ids: Optional[Any] = None,
+    fit_intercept: bool = True,
+    sample_weight: Optional[Any] = None,
+    max_iter: int = 500,
+    tol: float = 1e-8,
+    num_threads: int = 0,
+) -> Tuple[np.ndarray, float, float, float]:
+    """Native C++ cross-validated alpha selection + refit (``FLC_SelectEnsembleWeightsCV``)."""
+    if method not in _SOLVER_CV_MAP:
+        raise ValueError(f"Unsupported CV selector method={method!r}; expected one of {sorted(_SOLVER_CV_MAP)}")
+    X_arr = np.ascontiguousarray(X, dtype=np.float64)
+    if X_arr.ndim != 2 or X_arr.shape[0] <= 0 or X_arr.shape[1] <= 0:
+        raise ValueError(f"X must be a non-empty 2-D array, got shape {X_arr.shape}")
+    y_arr = np.ascontiguousarray(y, dtype=np.float64).ravel()
+    if y_arr.shape[0] != X_arr.shape[0]:
+        raise ValueError(f"y length ({y_arr.shape[0]}) != X rows ({X_arr.shape[0]})")
+    sw_ptr: Any = None
+    if sample_weight is not None:
+        sw_arr = np.ascontiguousarray(sample_weight, dtype=np.float64).ravel()
+        if sw_arr.shape[0] != X_arr.shape[0]:
+            raise ValueError(f"sample_weight length ({sw_arr.shape[0]}) != X rows ({X_arr.shape[0]})")
+        sw_ptr = sw_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
+    fid_ptr: Any = None
+    if fold_ids is not None:
+        fid_arr = _as_uint8_mult(fold_ids, name="fold_ids")
+        if fid_arr.shape[0] != X_arr.shape[0]:
+            raise ValueError(f"fold_ids length ({fid_arr.shape[0]}) != X rows ({X_arr.shape[0]})")
+        fid_ptr = fid_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8))
+    alpha_arr = np.ascontiguousarray(np.asarray(list(alphas), dtype=np.float64))
+    if alpha_arr.size == 0:
+        raise ValueError("alphas must be non-empty")
+    out_w = np.empty(X_arr.shape[1], dtype=np.float64)
+    out_b = ctypes.c_double(0.0)
+    out_alpha = ctypes.c_double(float(alpha_arr[0]))
+    out_cv = ctypes.c_double(0.0)
+    _safe_call(
+        _LIB.FLC_SelectEnsembleWeightsCV(
+            X_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+            y_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+            sw_ptr,
+            fid_ptr,
+            ctypes.c_int64(X_arr.shape[0]),
+            ctypes.c_int(X_arr.shape[1]),
+            ctypes.c_int(_SOLVER_CV_MAP[method]),
+            ctypes.c_int(int(eval_space)),
+            alpha_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+            ctypes.c_int(alpha_arr.size),
+            ctypes.c_int(1 if fit_intercept else 0),
+            ctypes.c_int(int(max_iter)),
+            ctypes.c_double(float(tol)),
+            ctypes.c_int(int(num_threads)),
+            out_w.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+            ctypes.byref(out_b),
+            ctypes.byref(out_alpha),
+            ctypes.byref(out_cv),
+        )
+    )
+    return out_w, float(out_b.value), float(out_alpha.value), float(out_cv.value)
+
+
+def optimize_binary_threshold(
+    scores: Any,
+    y: Any,
+    *,
+    metric: str = "f1",
+    beta: float = 1.0,
+    sample_weight: Optional[Any] = None,
+) -> Dict[str, float]:
+    """Exact native C++ O(N log N) decision threshold optimizer for binary scores/probabilities.
+
+    Parameters
+    ----------
+    scores : array-like of shape (N,)
+        Predicted probabilities or raw margins.
+    y : array-like of shape (N,)
+        Binary labels (values > 0 treated as positive).
+    metric : {"f1", "fbeta", "youden_j", "balanced_accuracy", "mcc"}, default="f1"
+        Metric to maximize across all distinct score thresholds.
+    beta : float, default=1.0
+        Beta parameter for ``metric="fbeta"`` (``beta > 0``).
+    sample_weight : array-like of shape (N,), optional
+        Optional non-negative sample weights.
+
+    Returns
+    -------
+    dict
+        ``{"threshold": float, "score": float, "precision": float, "recall": float}``.
+    """
+    mkey = str(metric).strip().lower()
+    if mkey not in _THRESHOLD_METRIC_MAP:
+        raise ValueError(f"Unsupported threshold metric={metric!r}; expected one of {sorted(_THRESHOLD_METRIC_MAP)}")
+    s_arr = np.ascontiguousarray(np.asarray(scores, dtype=np.float64).ravel())
+    y_arr = np.ascontiguousarray(np.asarray(y, dtype=np.float64).ravel())
+    if s_arr.shape[0] != y_arr.shape[0]:
+        raise ValueError(f"scores length ({s_arr.shape[0]}) != y length ({y_arr.shape[0]})")
+    sw_ptr: Any = None
+    if sample_weight is not None:
+        sw_arr = np.ascontiguousarray(np.asarray(sample_weight, dtype=np.float64).ravel())
+        if sw_arr.shape[0] != s_arr.shape[0]:
+            raise ValueError(f"sample_weight length ({sw_arr.shape[0]}) != scores length ({s_arr.shape[0]})")
+        sw_ptr = sw_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
+    out_thr = ctypes.c_double(0.5)
+    out_sc = ctypes.c_double(0.0)
+    out_p = ctypes.c_double(0.0)
+    out_r = ctypes.c_double(0.0)
+    _safe_call(
+        _LIB.FLC_OptimizeBinaryThreshold(
+            s_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+            y_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+            sw_ptr,
+            ctypes.c_int64(s_arr.shape[0]),
+            ctypes.c_int(_THRESHOLD_METRIC_MAP[mkey]),
+            ctypes.c_double(float(beta)),
+            ctypes.byref(out_thr),
+            ctypes.byref(out_sc),
+            ctypes.byref(out_p),
+            ctypes.byref(out_r),
+        )
+    )
+    return {
+        "threshold": float(out_thr.value),
+        "score": float(out_sc.value),
+        "precision": float(out_p.value),
+        "recall": float(out_r.value),
+    }
 
 
 class Ensemble:
@@ -775,9 +980,17 @@ class Ensemble:
                 for key, val in m_dict.items():
                     cls = _classify_override(key)
                     if cls == "immutable":
-                        raise FalcataError(
-                            f"Parameter '{key}' is dataset/global-immutable and cannot vary across members."
+                        # Binary and focal share ObjKind::kBinary; focal is simply focal_gamma > 0 on binary.
+                        compat_binary_focal = (
+                            self._is_binary
+                            and key in _ConfigAliases.get("objective")
+                            and str(val).strip().lower() in _BINARY_OBJECTIVES
                         )
+                        if not compat_binary_focal:
+                            raise FalcataError(
+                                f"Parameter '{key}' is dataset/global-immutable and cannot vary across members."
+                            )
+                        cls = "free"
                     if self.feature_sampling == "shared_per_iter" and key in _ConfigAliases.get("feature_fraction"):
                         raise FalcataError(
                             f"Parameter '{key}' cannot vary across members when feature_sampling='shared_per_iter'."
@@ -864,13 +1077,26 @@ class Ensemble:
         member_fold_ids: Optional[Sequence[int]] = None,
         member_feature_masks: Optional[np.ndarray] = None,
         member_oof_groups: Optional[Sequence[int]] = None,
+        member_rows: Optional[Sequence[Optional[RowPolicy]]] = None,
+        member_seeds: Optional[Sequence[int]] = None,
+        member_apply_base_row_mult: Optional[Sequence[int]] = None,
+        member_early_stopping_rounds: Optional[Sequence[int]] = None,
+        member_valid_metric_kinds: Optional[Sequence[int]] = None,
         base_row_mult: Optional[np.ndarray] = None,
+        base_row_mult_exempt_fold: Optional[np.ndarray] = None,
         early_stopping_rounds: int = 0,
         early_stopping_mode: str = "per_fold",
         return_oof: bool = False,
         oof_raw_score: bool = False,
+        collect_valid_metrics: bool = True,
     ) -> "Ensemble":
-        """Train all K ensemble members concurrently on one shared GPU Dataset."""
+        """Train all K ensemble members concurrently on one shared GPU Dataset.
+
+        Row policies (``Bags(rows=...)`` for every member, or ``member_rows`` per member) compose with CV
+        ``fold_ids`` natively: each member's policy is applied to its training rows only, with
+        ``BalancedRUS`` / ``BalancedROS`` class counts (and ``ratio="auto"``) taken from those rows, while its
+        held-out fold stays unresampled for early stopping and out-of-fold predictions.
+        """
         if early_stopping_mode not in ("per_fold", "mean"):
             raise ValueError(f"early_stopping_mode must be 'per_fold' or 'mean', got {early_stopping_mode!r}")
         if early_stopping_rounds == 0:
@@ -881,8 +1107,25 @@ class Ensemble:
             raise ValueError("early_stopping_rounds > 0 requires fold_ids for held-out validation evaluation.")
         if return_oof and fold_ids is None:
             raise ValueError("return_oof=True requires fold_ids.")
-        if fold_ids is not None and self.members_spec.rows is not None:
-            raise ValueError("Cannot combine fold_ids with Bags(rows=...); set rows=None when using fold_ids.")
+        if member_rows is not None and len(member_rows) != self.members_spec.k:
+            raise ValueError(f"member_rows length ({len(member_rows)}) != number of members ({self.members_spec.k})")
+        if member_seeds is not None and len(member_seeds) != self.members_spec.k:
+            raise ValueError(f"member_seeds length ({len(member_seeds)}) != number of members ({self.members_spec.k})")
+        if member_apply_base_row_mult is not None and len(member_apply_base_row_mult) != self.members_spec.k:
+            raise ValueError(
+                f"member_apply_base_row_mult length ({len(member_apply_base_row_mult)}) != "
+                f"number of members ({self.members_spec.k})"
+            )
+        if member_early_stopping_rounds is not None and len(member_early_stopping_rounds) != self.members_spec.k:
+            raise ValueError(
+                f"member_early_stopping_rounds length ({len(member_early_stopping_rounds)}) != "
+                f"number of members ({self.members_spec.k})"
+            )
+        if member_valid_metric_kinds is not None and len(member_valid_metric_kinds) != self.members_spec.k:
+            raise ValueError(
+                f"member_valid_metric_kinds length ({len(member_valid_metric_kinds)}) != "
+                f"number of members ({self.members_spec.k})"
+            )
 
         tomek_removed = 0
         tomek_ms = 0.0
@@ -981,11 +1224,6 @@ class Ensemble:
         else:
             self.true_prior_ = None
 
-        resolved_rus_ratio: Optional[float] = None
-        if isinstance(self.members_spec.rows, BalancedRUS):
-            active_labels = labels_arr[effective_base_mult > 0] if effective_base_mult is not None else labels_arr
-            resolved_rus_ratio = self.members_spec.rows.resolve_ratio(active_labels)
-
         row_policies: List[int] = []
         m_fold_ids: List[int] = []
         row_params: List[float] = []
@@ -995,40 +1233,26 @@ class Ensemble:
         member_sigmoids: List[float] = []
 
         for i in range(k):
+            rows_i = member_rows[i] if member_rows is not None else self.members_spec.rows
+            policy, param, stochastic = _row_policy_args(rows_i)
             if fold_arr is not None:
-                row_policies.append(_POLICY_FOLD_MASK)
+                # CV member: the native trainer composes the row policy with this member's fold mask.
                 m_fold_ids.append(resolved_member_fids[i] if resolved_member_fids is not None else i)
-                row_params.append(1.0)
-                row_stoch.append(1)
-            elif isinstance(self.members_spec.rows, Bootstrap):
-                row_policies.append(_POLICY_BOOTSTRAP)
-                m_fold_ids.append(-1)
-                row_params.append(1.0)
-                row_stoch.append(1)
-            elif isinstance(self.members_spec.rows, Subsample):
-                row_policies.append(_POLICY_SUBSAMPLE)
-                m_fold_ids.append(-1)
-                row_params.append(float(self.members_spec.rows.fraction))
-                row_stoch.append(1)
-            elif isinstance(self.members_spec.rows, BalancedRUS):
-                row_policies.append(_POLICY_BALANCED_RUS)
-                m_fold_ids.append(-1)
-                row_params.append(float(resolved_rus_ratio if resolved_rus_ratio is not None else 1.0))
-                row_stoch.append(1)
-            elif isinstance(self.members_spec.rows, BalancedROS):
-                row_policies.append(_POLICY_BALANCED_ROS)
-                m_fold_ids.append(-1)
-                row_params.append(float(self.members_spec.rows.ratio))
-                row_stoch.append(1 if self.members_spec.rows.stochastic else 0)
+                if policy == _POLICY_ALL:
+                    policy = _POLICY_FOLD_MASK
             else:
-                row_policies.append(_POLICY_ALL)
                 m_fold_ids.append(-1)
-                row_params.append(1.0)
-                row_stoch.append(1)
+            row_policies.append(policy)
+            row_params.append(param)
+            row_stoch.append(stochastic)
             m_seeds.append(
-                self.members_spec.base_seed
-                if self.members_spec.seeds == "shared"
-                else (self.members_spec.base_seed + i)
+                int(member_seeds[i])
+                if member_seeds is not None
+                else (
+                    self.members_spec.base_seed
+                    if self.members_spec.seeds == "shared"
+                    else (self.members_spec.base_seed + i)
+                )
             )
             mi_val = _get_param_by_aliases(per_member_ov[i], "num_iterations", -1)
             for alias in _ConfigAliases.get("num_iterations"):
@@ -1062,8 +1286,11 @@ class Ensemble:
                 )
             )
 
+        has_member_es = member_early_stopping_rounds is not None and any(
+            int(v) > 0 for v in member_early_stopping_rounds
+        )
         es_mode_int = _ES_NONE
-        if early_stopping_rounds > 0:
+        if early_stopping_rounds > 0 or has_member_es:
             es_mode_int = _ES_MEAN if early_stopping_mode == "mean" else _ES_PER_FOLD
 
         valid_metric_kind = self._resolve_valid_metric_kind(require_supported=fold_arr is not None)
@@ -1091,6 +1318,16 @@ class Ensemble:
             num_oof_groups = max(raw_groups) + 1 if raw_groups else 1
             ordered_oof_groups = [raw_groups[i] for i in order]
 
+        ordered_apply_base = (
+            [int(member_apply_base_row_mult[i]) for i in order] if member_apply_base_row_mult is not None else None
+        )
+        ordered_es = (
+            [int(member_early_stopping_rounds[i]) for i in order] if member_early_stopping_rounds is not None else None
+        )
+        ordered_vmk = (
+            [int(member_valid_metric_kinds[i]) for i in order] if member_valid_metric_kinds is not None else None
+        )
+
         res = _run_ensemble_train_cuda(
             train_set=train_set,
             base_params=self.params,
@@ -1104,8 +1341,12 @@ class Ensemble:
             member_feature_masks=ordered_feature_masks,
             member_oof_groups=ordered_oof_groups,
             num_oof_groups=num_oof_groups,
+            member_apply_base_row_mult=ordered_apply_base,
+            member_early_stopping_rounds=ordered_es,
+            member_valid_metric_kinds=ordered_vmk,
             fold_ids=fold_arr,
             base_row_mult=effective_base_mult,
+            base_row_mult_exempt_fold=base_row_mult_exempt_fold,
             shared_feature_sampling=(self.feature_sampling == "shared_per_iter"),
             num_boost_round=rounds,
             early_stopping_rounds=early_stopping_rounds,
@@ -1114,6 +1355,7 @@ class Ensemble:
             oof_raw_score=oof_raw_score,
             valid_metric_kind=valid_metric_kind,
             use_cpu=use_cpu_trainer,
+            collect_valid_metrics=collect_valid_metrics,
         )
 
         # Un-permute outputs back to original member order 0..k-1.

@@ -2,22 +2,43 @@
 """Diverse-tree GPU ensembling, native C++ ensemble selection, and pruned single-Booster export."""
 
 import ctypes
+import dataclasses
+import json
 import time
+import warnings
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
 
-from .basic import Booster, Dataset, FalcataError, _ConfigAliases, _safe_call
+from .basic import Booster, Dataset, FalcataError, _c_str, _ConfigAliases, _safe_call
 from .compat import PANDAS_INSTALLED, pd_DataFrame
 from .ensemble import (
+    _FOCAL_OBJECTIVES,
+    _VALID_METRIC_BINARY_FOCAL,
+    _VALID_METRIC_BINARY_FOCAL_CALIBRATED,
+    _VALID_METRIC_BINARY_LOGLOSS,
+    _VALID_METRIC_BINARY_LOGLOSS_CALIBRATED,
+    _VALID_METRIC_L2,
     Bags,
     Ensemble,
     _stable_sigmoid,
     fit_caruana_greedy,
-    fit_non_negative_logistic,
-    fit_non_negative_ridge,
     merge_boosters,
+    optimize_binary_threshold,
+    select_ensemble_weights_cv,
+)
+from .imbalance import (
+    _POLICY_BALANCED_ROS,
+    _POLICY_BALANCED_RUS,
+    _POLICY_BALANCED_RUS_DYNAMIC,
+    BalancedROS,
+    BalancedRUS,
+    Bootstrap,
+    RowPolicy,
+    Subsample,
+    find_tomek_links_cv,
+    imbalance_profile,
 )
 from .libpath import _LIB
 from .oblique import ObliquePool
@@ -27,19 +48,48 @@ __all__ = [
     "SelectionResult",
     "DiverseEnsemble",
     "default_diverse_specs",
+    "imbalanced_diverse_specs",
     "select_ensemble_weights",
 ]
 
 
 @dataclass
 class ModelSpec:
-    """Configuration for one candidate model family in a :class:`DiverseEnsemble`."""
+    """Configuration for one candidate model family in a :class:`DiverseEnsemble`.
+
+    Parameters
+    ----------
+    name : str
+        Family name reported in :meth:`DiverseEnsemble.selected_summary`.
+    params : dict
+        Parameter overrides on top of the ensemble's ``base_params`` (may set ``objective="focal"``).
+    num_boost_round, early_stopping_rounds : int, optional
+        Per-family overrides of the ensemble-wide defaults.
+    oblique : bool
+        Train on the ``ObliquePool``-augmented feature space.
+    rows : BalancedRUS, BalancedROS, Subsample, Bootstrap, or None
+        Row policy applied to this family's training rows inside every CV fold (binary only for
+        RUS/ROS). Held-out rows are never resampled, so out-of-fold predictions, early stopping and
+        the ensemble selector all see the original class distribution.
+    tomek : bool
+        Drop majority-class Tomek-link endpoints from this family's training rows
+        (see :func:`falcata.find_tomek_links`).
+    """
 
     name: str
     params: Dict[str, Any] = field(default_factory=dict)
     num_boost_round: Optional[int] = None
     oblique: bool = False
     early_stopping_rounds: Optional[int] = None
+    rows: Optional[RowPolicy] = None
+    tomek: bool = False
+
+    def __post_init__(self) -> None:
+        if self.rows is not None and not isinstance(self.rows, (BalancedRUS, BalancedROS, Subsample, Bootstrap)):
+            raise TypeError(
+                f"ModelSpec.rows must be BalancedRUS, BalancedROS, Subsample, Bootstrap or None, "
+                f"got {type(self.rows).__name__}"
+            )
 
 
 @dataclass
@@ -225,6 +275,32 @@ def _neg_roc_auc(scores: np.ndarray, y: np.ndarray, sample_weight: Optional[np.n
     return float(1.0 - area / (pos_w * neg_w))
 
 
+def _specs_from_native_json(raw_json: str) -> List[ModelSpec]:
+    """Decode the C++ family catalog JSON into :class:`ModelSpec` objects."""
+    specs: List[ModelSpec] = []
+    for fam in json.loads(raw_json):
+        ratio: Union[float, str] = "auto" if fam["row_param"] <= 0 else float(fam["row_param"])
+        rows: Optional[RowPolicy] = None
+        if fam["row_policy"] == _POLICY_BALANCED_RUS:
+            rows = BalancedRUS(ratio=ratio, dynamic=False)
+        elif fam["row_policy"] == _POLICY_BALANCED_RUS_DYNAMIC:
+            rows = BalancedRUS(ratio=ratio, dynamic=True)
+        elif fam["row_policy"] == _POLICY_BALANCED_ROS:
+            rows = BalancedROS(ratio=ratio, stochastic=bool(fam["row_stochastic"]))
+        specs.append(
+            ModelSpec(
+                name=fam["name"],
+                params=dict(fam["params"]),
+                num_boost_round=None if fam["num_boost_round"] < 0 else int(fam["num_boost_round"]),
+                oblique=bool(fam.get("oblique", False)),
+                early_stopping_rounds=None if fam["early_stopping_rounds"] < 0 else int(fam["early_stopping_rounds"]),
+                rows=rows,
+                tomek=bool(fam["tomek"]),
+            )
+        )
+    return specs
+
+
 def default_diverse_specs(
     task: str = "binary",
     *,
@@ -232,7 +308,7 @@ def default_diverse_specs(
     include_oblique: bool = True,
     preset: str = "standard",
 ) -> List[ModelSpec]:
-    """Return a curated diverse zoo of Falcata tree families (GBDT, Extra-Trees, DART, RF, ERT, Oblique).
+    """Return a curated diverse zoo of Falcata tree families from the C++ catalog (``FLC_EnsembleDiverseFamilies``).
 
     Parameters
     ----------
@@ -249,428 +325,113 @@ def default_diverse_specs(
         raise ValueError(f"task must be 'binary' or 'regression', got {task!r}")
     if preset not in ("fast", "standard", "automl"):
         raise ValueError(f"preset must be 'fast', 'standard', or 'automl', got {preset!r}")
-
-    specs: List[ModelSpec] = [
-        # 1. Core GBDT spectrum (shallow -> balanced -> deep)
-        ModelSpec(
-            name="gbdt_shallow",
-            params={
-                "boosting": "gbdt",
-                "max_depth": 4,
-                "num_leaves": 15,
-                "learning_rate": 0.08,
-                "feature_fraction": 0.8,
-                "min_data_in_leaf": 20,
-                "lambda_l2": 1.0,
-            },
-        ),
-        ModelSpec(
-            name="gbdt_balanced",
-            params={
-                "boosting": "gbdt",
-                "max_depth": 6,
-                "num_leaves": 63,
-                "learning_rate": 0.05,
-                "feature_fraction": 0.75,
-                "min_data_in_leaf": 20,
-                "lambda_l2": 1.0,
-            },
-        ),
-        ModelSpec(
-            name="gbdt_deep",
-            params={
-                "boosting": "gbdt",
-                "max_depth": 10,
-                "num_leaves": 255,
-                "learning_rate": 0.03,
-                "feature_fraction": 0.65,
-                "min_data_in_leaf": 30,
-                "lambda_l2": 5.0,
-            },
-        ),
-        # 2. Extra-Trees GBDT (TFDF randomized split thresholds on GPU)
-        ModelSpec(
-            name="et_gbdt_med",
-            params={
-                "boosting": "gbdt",
-                "extra_trees": True,
-                "max_depth": 7,
-                "num_leaves": 63,
-                "learning_rate": 0.05,
-                "feature_fraction": 0.8,
-                "feature_fraction_bynode": 0.7,
-                "min_data_in_leaf": 15,
-                "lambda_l2": 1.0,
-            },
-        ),
-        # 3. GPU-native DART
-        ModelSpec(
-            name="dart_med",
-            params={
-                "boosting": "dart",
-                "max_depth": 6,
-                "num_leaves": 63,
-                "learning_rate": 0.1,
-                "drop_rate": 0.1,
-                "feature_fraction": 0.75,
-                "min_data_in_leaf": 20,
-                "lambda_l2": 1.0,
-            },
-            num_boost_round=250,
-            early_stopping_rounds=0,
-        ),
-        # 4. Random Forest (RF) inside CUDAEnsembleTrainer (deep unconstrained + Breiman log-odds leaves on binary)
-        ModelSpec(
-            name="rf_deep",
-            params={
-                "boosting": "rf",
-                "max_depth": -1,
-                "num_leaves": 1024,
-                "bagging_fraction": 0.75,
-                "bagging_freq": 1,
-                "feature_fraction": 0.7,
-                "feature_fraction_bynode": 0.5,
-                "min_data_in_leaf": 5,
-                "lambda_l2": 0.1,
-                **({"rf_breiman_leaves": True, "rf_leaf_smoothing": 2.0} if task == "binary" else {}),
-            },
-            num_boost_round=250,
-            early_stopping_rounds=0,
-        ),
-        # 5. Extremely Randomized Forest (ERT: RF + extra_trees)
-        ModelSpec(
-            name="ert_deep",
-            params={
-                "boosting": "rf",
-                "extra_trees": True,
-                "max_depth": -1,
-                "num_leaves": 1024,
-                "bagging_fraction": 0.85,
-                "bagging_freq": 1,
-                "feature_fraction": 0.8,
-                "feature_fraction_bynode": 0.6,
-                "min_data_in_leaf": 3,
-                "lambda_l2": 0.1,
-                **({"rf_breiman_leaves": True, "rf_leaf_smoothing": 2.0} if task == "binary" else {}),
-            },
-            num_boost_round=300,
-            early_stopping_rounds=0,
-        ),
-    ]
-
-    if preset in ("standard", "automl"):
-        specs.extend(
-            [
-                ModelSpec(
-                    name="gbdt_path_smooth_pruned",
-                    params={
-                        "boosting": "gbdt",
-                        "max_depth": 8,
-                        "num_leaves": 127,
-                        "learning_rate": 0.04,
-                        "feature_fraction": 0.7,
-                        "feature_fraction_bynode": 0.7,
-                        "path_smoothing": 10.0,
-                        "post_prune_gamma": 0.5,
-                        "min_data_in_leaf": 15,
-                        "lambda_l2": 2.0,
-                    },
-                ),
-                ModelSpec(
-                    name="gbdt_heavy_reg",
-                    params={
-                        "boosting": "gbdt",
-                        "max_depth": 7,
-                        "num_leaves": 63,
-                        "learning_rate": 0.03,
-                        "feature_fraction": 0.6,
-                        "bagging_fraction": 0.8,
-                        "bagging_freq": 1,
-                        "lambda_l1": 1.0,
-                        "lambda_l2": 10.0,
-                        "min_data_in_leaf": 40,
-                    },
-                ),
-                ModelSpec(
-                    name="et_gbdt_deep",
-                    params={
-                        "boosting": "gbdt",
-                        "extra_trees": True,
-                        "max_depth": 10,
-                        "num_leaves": 255,
-                        "learning_rate": 0.04,
-                        "feature_fraction": 0.75,
-                        "feature_fraction_bynode": 0.6,
-                        "min_data_in_leaf": 10,
-                        "lambda_l2": 2.0,
-                    },
-                ),
-                ModelSpec(
-                    name="dart_et",
-                    params={
-                        "boosting": "dart",
-                        "extra_trees": True,
-                        "max_depth": 7,
-                        "num_leaves": 63,
-                        "learning_rate": 0.12,
-                        "drop_rate": 0.1,
-                        "feature_fraction": 0.8,
-                        "min_data_in_leaf": 15,
-                        "lambda_l2": 1.0,
-                    },
-                    num_boost_round=250,
-                    early_stopping_rounds=0,
-                ),
-            ]
+    out_len = ctypes.c_int64(0)
+    _safe_call(
+        _LIB.FLC_EnsembleDiverseFamilies(
+            _c_str(task),
+            _c_str(preset),
+            ctypes.c_int(1 if has_categoricals else 0),
+            ctypes.c_int(1 if include_oblique else 0),
+            ctypes.c_int(0),
+            ctypes.c_int64(0),
+            ctypes.byref(out_len),
+            None,
         )
-        if has_categoricals:
-            specs.append(
-                ModelSpec(
-                    name="gbdt_cat_rand",
-                    params={
-                        "boosting": "gbdt",
-                        "cat_random_search": 16,
-                        "max_depth": 7,
-                        "num_leaves": 63,
-                        "learning_rate": 0.05,
-                        "feature_fraction": 0.75,
-                        "min_data_in_leaf": 20,
-                        "lambda_l2": 2.0,
-                    },
-                )
-            )
-
-    if preset == "automl":
-        specs.extend(
-            [
-                ModelSpec(
-                    name="gbdt_lr02_leaves127",
-                    params={
-                        "boosting": "gbdt",
-                        "max_depth": 8,
-                        "num_leaves": 127,
-                        "learning_rate": 0.02,
-                        "feature_fraction": 0.7,
-                        "bagging_fraction": 0.85,
-                        "bagging_freq": 1,
-                        "min_data_in_leaf": 20,
-                        "lambda_l2": 3.0,
-                    },
-                ),
-                ModelSpec(
-                    name="gbdt_wide_leaves255",
-                    params={
-                        "boosting": "gbdt",
-                        "max_depth": 11,
-                        "num_leaves": 255,
-                        "learning_rate": 0.025,
-                        "feature_fraction": 0.55,
-                        "feature_fraction_bynode": 0.7,
-                        "min_data_in_leaf": 25,
-                        "lambda_l2": 8.0,
-                    },
-                ),
-                ModelSpec(
-                    name="gbdt_stumps_d3",
-                    params={
-                        "boosting": "gbdt",
-                        "max_depth": 3,
-                        "num_leaves": 7,
-                        "learning_rate": 0.1,
-                        "feature_fraction": 0.85,
-                        "min_data_in_leaf": 20,
-                        "lambda_l2": 0.5,
-                    },
-                ),
-                ModelSpec(
-                    name="et_gbdt_shallow",
-                    params={
-                        "boosting": "gbdt",
-                        "extra_trees": True,
-                        "max_depth": 5,
-                        "num_leaves": 31,
-                        "learning_rate": 0.07,
-                        "feature_fraction": 0.85,
-                        "min_data_in_leaf": 15,
-                        "lambda_l2": 0.5,
-                    },
-                ),
-                ModelSpec(
-                    name="et_gbdt_bagged",
-                    params={
-                        "boosting": "gbdt",
-                        "extra_trees": True,
-                        "max_depth": 8,
-                        "num_leaves": 127,
-                        "learning_rate": 0.035,
-                        "bagging_fraction": 0.75,
-                        "bagging_freq": 1,
-                        "feature_fraction": 0.7,
-                        "path_smoothing": 5.0,
-                        "min_data_in_leaf": 10,
-                        "lambda_l2": 2.0,
-                    },
-                ),
-                ModelSpec(
-                    name="dart_deep",
-                    params={
-                        "boosting": "dart",
-                        "max_depth": 8,
-                        "num_leaves": 127,
-                        "learning_rate": 0.08,
-                        "drop_rate": 0.12,
-                        "feature_fraction": 0.65,
-                        "min_data_in_leaf": 20,
-                        "lambda_l2": 3.0,
-                    },
-                    num_boost_round=300,
-                    early_stopping_rounds=0,
-                ),
-                ModelSpec(
-                    name="rf_wide",
-                    params={
-                        "boosting": "rf",
-                        "max_depth": -1,
-                        "num_leaves": 2048,
-                        "bagging_fraction": 0.7,
-                        "bagging_freq": 1,
-                        "feature_fraction": 0.5,
-                        "feature_fraction_bynode": 0.4,
-                        "min_data_in_leaf": 3,
-                        "lambda_l2": 0.05,
-                        **({"rf_breiman_leaves": True, "rf_leaf_smoothing": 2.0} if task == "binary" else {}),
-                    },
-                    num_boost_round=300,
-                    early_stopping_rounds=0,
-                ),
-                ModelSpec(
-                    name="ert_med",
-                    params={
-                        "boosting": "rf",
-                        "extra_trees": True,
-                        "max_depth": 12,
-                        "num_leaves": 512,
-                        "bagging_fraction": 0.8,
-                        "bagging_freq": 1,
-                        "feature_fraction": 0.75,
-                        "feature_fraction_bynode": 0.5,
-                        "min_data_in_leaf": 5,
-                        "lambda_l2": 0.2,
-                        **({"rf_breiman_leaves": True, "rf_leaf_smoothing": 3.0} if task == "binary" else {}),
-                    },
-                    num_boost_round=300,
-                    early_stopping_rounds=0,
-                ),
-            ]
+    )
+    buf = ctypes.create_string_buffer(int(out_len.value))
+    _safe_call(
+        _LIB.FLC_EnsembleDiverseFamilies(
+            _c_str(task),
+            _c_str(preset),
+            ctypes.c_int(1 if has_categoricals else 0),
+            ctypes.c_int(1 if include_oblique else 0),
+            ctypes.c_int(0),
+            ctypes.c_int64(out_len.value),
+            ctypes.byref(out_len),
+            buf,
         )
-        if has_categoricals:
-            specs.append(
-                ModelSpec(
-                    name="et_gbdt_cat_rand",
-                    params={
-                        "boosting": "gbdt",
-                        "extra_trees": True,
-                        "cat_random_search": 24,
-                        "max_depth": 8,
-                        "num_leaves": 127,
-                        "learning_rate": 0.04,
-                        "feature_fraction": 0.75,
-                        "min_data_in_leaf": 15,
-                        "lambda_l2": 3.0,
-                    },
-                )
-            )
+    )
+    return _specs_from_native_json(buf.value.decode("utf-8"))
 
-    if include_oblique:
-        specs.append(
-            ModelSpec(
-                name="oblique_gbdt",
-                params={
-                    "boosting": "gbdt",
-                    "max_depth": 6,
-                    "num_leaves": 63,
-                    "learning_rate": 0.05,
-                    "feature_fraction": 0.65,
-                    "min_data_in_leaf": 20,
-                    "lambda_l2": 2.0,
-                },
-                oblique=True,
-            )
-        )
-        if preset in ("standard", "automl"):
-            specs.extend(
-                [
-                    ModelSpec(
-                        name="oblique_et_gbdt",
-                        params={
-                            "boosting": "gbdt",
-                            "extra_trees": True,
-                            "max_depth": 8,
-                            "num_leaves": 127,
-                            "learning_rate": 0.04,
-                            "feature_fraction": 0.7,
-                            "min_data_in_leaf": 15,
-                            "lambda_l2": 2.0,
-                        },
-                        oblique=True,
-                    ),
-                    ModelSpec(
-                        name="oblique_ert",
-                        params={
-                            "boosting": "rf",
-                            "extra_trees": True,
-                            "max_depth": -1,
-                            "num_leaves": 1024,
-                            "bagging_fraction": 0.85,
-                            "bagging_freq": 1,
-                            "feature_fraction": 0.7,
-                            "feature_fraction_bynode": 0.5,
-                            "min_data_in_leaf": 5,
-                            "lambda_l2": 0.1,
-                            **({"rf_breiman_leaves": True, "rf_leaf_smoothing": 2.0} if task == "binary" else {}),
-                        },
-                        num_boost_round=250,
-                        oblique=True,
-                        early_stopping_rounds=0,
-                    ),
-                ]
-            )
-        if preset == "automl":
-            specs.extend(
-                [
-                    ModelSpec(
-                        name="oblique_gbdt_deep",
-                        params={
-                            "boosting": "gbdt",
-                            "max_depth": 9,
-                            "num_leaves": 255,
-                            "learning_rate": 0.03,
-                            "feature_fraction": 0.55,
-                            "min_data_in_leaf": 25,
-                            "lambda_l2": 5.0,
-                        },
-                        oblique=True,
-                    ),
-                    ModelSpec(
-                        name="oblique_dart",
-                        params={
-                            "boosting": "dart",
-                            "max_depth": 7,
-                            "num_leaves": 63,
-                            "learning_rate": 0.1,
-                            "drop_rate": 0.1,
-                            "feature_fraction": 0.65,
-                            "min_data_in_leaf": 20,
-                            "lambda_l2": 2.0,
-                        },
-                        num_boost_round=250,
-                        oblique=True,
-                        early_stopping_rounds=0,
-                    ),
-                ]
-            )
 
-    return specs
+def imbalanced_diverse_specs(preset: str = "standard") -> List[ModelSpec]:
+    """Return the imbalance-aware tree families for binary classification with a rare class.
+
+    The catalog lives in the C++ core (``FLC_EnsembleImbalancedFamilies``). Each family pairs a tree type
+    (GBDT, Extra-Trees GBDT, Random Forest, ERT) with one imbalance remedy: random undersampling
+    (``BalancedRUS``, with dynamic per-tree RUS for Balanced RF/ERT), zero-copy random oversampling
+    (``BalancedROS``), CV-clean Tomek-link cleaning, Focal Loss, or ``is_unbalance`` class weighting.
+    Resampling ratios are ``"auto"``, resolved natively per CV member from that member's own training rows.
+    The selector weighs these against the standard families, so a remedy that does not help on a given
+    dataset receives zero weight and is pruned.
+
+    Parameters
+    ----------
+    preset : {"fast", "standard", "automl"}, default="standard"
+        Number of imbalance-aware families: 4, 8, or 11.
+    """
+    if preset not in ("fast", "standard", "automl"):
+        raise ValueError(f"preset must be 'fast', 'standard', or 'automl', got {preset!r}")
+    out_len = ctypes.c_int64(0)
+    _safe_call(_LIB.FLC_EnsembleImbalancedFamilies(_c_str(preset), ctypes.c_int64(0), ctypes.byref(out_len), None))
+    buf = ctypes.create_string_buffer(int(out_len.value))
+    _safe_call(
+        _LIB.FLC_EnsembleImbalancedFamilies(_c_str(preset), ctypes.c_int64(out_len.value), ctypes.byref(out_len), buf)
+    )
+    return _specs_from_native_json(buf.value.decode("utf-8"))
+
+
+def _describe_imbalance(spec: ModelSpec, params: Dict[str, Any]) -> str:
+    """Short label of the imbalance remedies a family uses (``""`` when none)."""
+    parts: List[str] = []
+    if spec.tomek:
+        parts.append("tomek")
+    if isinstance(spec.rows, BalancedRUS):
+        tag = "rus_dyn" if spec.rows.dynamic else "rus"
+        parts.append(f"{tag}({spec.rows.ratio})")
+    elif isinstance(spec.rows, BalancedROS):
+        parts.append(f"ros({spec.rows.ratio})")
+    canon = _canonicalize_params(params)
+    if (
+        str(canon.get("objective", "")).lower() in ("focal", "binary_focal", "focal_loss")
+        or float(canon.get("focal_gamma", 0.0) or 0.0) > 0.0
+    ):
+        parts.append(f"focal(gamma={float(canon.get('focal_gamma', 2.0)):g})")
+    if canon.get("is_unbalance") or canon.get("scale_pos_weight", 1.0) not in (1.0, None):
+        parts.append("class_weight")
+    return "+".join(parts)
+
+
+def _member_valid_metric_kind(task: str, spec: ModelSpec, merged_params: Dict[str, Any]) -> int:
+    """Resolve per-member validation metric kind so shifted imbalanced families early-stop on calibrated loss."""
+    if task != "binary":
+        return _VALID_METRIC_L2
+    canon = _canonicalize_params(merged_params)
+    obj_str = str(canon.get("objective", "")).strip().lower()
+    fa_raw = canon.get("focal_alpha", -1.0)
+    focal_alpha = -1.0 if fa_raw is None else float(fa_raw)
+    is_focal = obj_str in _FOCAL_OBJECTIVES or float(canon.get("focal_gamma", 0.0) or 0.0) > 0.0 or focal_alpha >= 0.0
+    is_shifted = (
+        isinstance(spec.rows, (BalancedRUS, BalancedROS))
+        or bool(canon.get("is_unbalance", False))
+        or (canon.get("scale_pos_weight", 1.0) not in (1.0, None) and float(canon.get("scale_pos_weight", 1.0)) != 1.0)
+    )
+    if is_focal:
+        return _VALID_METRIC_BINARY_FOCAL_CALIBRATED if is_shifted else _VALID_METRIC_BINARY_FOCAL
+    return _VALID_METRIC_BINARY_LOGLOSS_CALIBRATED if is_shifted else _VALID_METRIC_BINARY_LOGLOSS
+
+
+def _numeric_matrix_for_tomek(X: Any) -> Optional[np.ndarray]:
+    """Numeric float32 view of ``X`` for nearest-neighbour search (categorical columns dropped)."""
+    if PANDAS_INSTALLED and isinstance(X, pd_DataFrame):
+        num_cols = [c for c in X.columns if str(X[c].dtype) != "category"]
+        if not num_cols:
+            return None
+        return np.ascontiguousarray(X[num_cols].to_numpy(dtype=np.float32))
+    arr = np.asarray(X)
+    if arr.ndim != 2 or arr.shape[1] == 0:
+        return None
+    return np.ascontiguousarray(arr, dtype=np.float32)
 
 
 def select_ensemble_weights(
@@ -762,10 +523,15 @@ def select_ensemble_weights(
         k_use = max(1, min(int(top_k), m))
         top_idx = np.argsort(single_losses)[:k_use]
         weights[top_idx] = 1.0 / k_use
-    elif method in ("caruana", "caruana_auc"):
-        if method == "caruana_auc" and task != "binary":
-            raise ValueError("method='caruana_auc' is only valid for binary classification")
-        c_metric = "roc_auc" if method == "caruana_auc" else ("logloss" if task == "binary" else "mse")
+    elif method in ("caruana", "caruana_auc", "caruana_pr_auc"):
+        if method in ("caruana_auc", "caruana_pr_auc") and task != "binary":
+            raise ValueError(f"method={method!r} is only valid for binary classification")
+        if method == "caruana_auc":
+            c_metric = "roc_auc"
+        elif method == "caruana_pr_auc":
+            c_metric = "pr_auc"
+        else:
+            c_metric = "logloss" if task == "binary" else "mse"
         weights, _ = fit_caruana_greedy(
             X_raw,
             y_arr,
@@ -782,86 +548,59 @@ def select_ensemble_weights(
             X_fit = _stable_sigmoid(X_raw)
             y_fit = (y_arr > 0.0).astype(np.float64)
             pred_space = "prob"
+            eval_space = 1
         else:
             X_fit = X_raw
             y_fit = y_arr
             pred_space = "raw"
+            eval_space = 0
         use_intercept = fit_intercept and not (task == "binary" and simplex)
-        if fids is not None and len(alpha_grid) > 1:
-            uniq_folds = np.unique(fids)
-            best_cv = np.inf
-            best_a = alpha_grid[0]
-            for a in alpha_grid:
-                cv_preds = np.empty_like(y_fit)
-                for f in uniq_folds:
-                    val_mask = fids == f
-                    tr_mask = ~val_mask
-                    sw_tr = sw_arr[tr_mask] if sw_arr is not None else None
-                    w_f, b_f = fit_non_negative_ridge(
-                        X_fit[tr_mask],
-                        y_fit[tr_mask],
-                        alpha=a,
-                        fit_intercept=use_intercept,
-                        simplex=simplex,
-                        sample_weight=sw_tr,
-                        num_threads=num_threads,
-                    )
-                    cv_preds[val_mask] = X_fit[val_mask] @ w_f + b_f
-                loss_a = _eval_oof_loss(cv_preds, y_arr, task=task, space=pred_space, sample_weight=sw_arr)
-                if loss_a < best_cv:
-                    best_cv = loss_a
-                    best_a = a
-            chosen_alpha = best_a
-        else:
-            chosen_alpha = alpha_grid[0]
-        weights, intercept = fit_non_negative_ridge(
+        fids_u8: Optional[np.ndarray] = None
+        if fids is not None and fids.size > 0:
+            if int(fids.min()) >= 0 and int(fids.max()) <= 255:
+                fids_u8 = fids.astype(np.uint8)
+            else:
+                uniq_f, inv_f = np.unique(fids, return_inverse=True)
+                if uniq_f.size > 256:
+                    raise ValueError(f"fold_ids has {uniq_f.size} unique folds, exceeding the uint8 limit of 256")
+                fids_u8 = inv_f.astype(np.uint8)
+        weights, intercept, chosen_alpha, _ = select_ensemble_weights_cv(
             X_fit,
             y_fit,
-            alpha=chosen_alpha,
+            method=method,
+            eval_space=eval_space,
+            alphas=alpha_grid,
+            fold_ids=fids_u8,
             fit_intercept=use_intercept,
-            simplex=simplex,
-            sample_weight=sample_weight,
+            sample_weight=sw_arr,
+            max_iter=2000,
+            tol=1e-10,
             num_threads=num_threads,
         )
     elif method in ("nn_logistic", "nn_logistic_simplex"):
         if task != "binary":
             raise ValueError(f"method={method!r} is only valid for binary classification")
-        simplex = method == "nn_logistic_simplex"
         pred_space = "raw"
-        if fids is not None and len(alpha_grid) > 1:
-            uniq_folds = np.unique(fids)
-            best_cv = np.inf
-            best_a = alpha_grid[0]
-            for a in alpha_grid:
-                cv_preds = np.empty_like(y_arr)
-                for f in uniq_folds:
-                    val_mask = fids == f
-                    tr_mask = ~val_mask
-                    sw_tr = sw_arr[tr_mask] if sw_arr is not None else None
-                    w_f, b_f = fit_non_negative_logistic(
-                        X_raw[tr_mask],
-                        y_arr[tr_mask],
-                        alpha=a,
-                        fit_intercept=fit_intercept,
-                        simplex=simplex,
-                        sample_weight=sw_tr,
-                        num_threads=num_threads,
-                    )
-                    cv_preds[val_mask] = X_raw[val_mask] @ w_f + b_f
-                loss_a = _binary_logloss_raw(cv_preds, y_arr, sample_weight=sw_arr)
-                if loss_a < best_cv:
-                    best_cv = loss_a
-                    best_a = a
-            chosen_alpha = best_a
-        else:
-            chosen_alpha = alpha_grid[0]
-        weights, intercept = fit_non_negative_logistic(
+        fids_u8 = None
+        if fids is not None and fids.size > 0:
+            if int(fids.min()) >= 0 and int(fids.max()) <= 255:
+                fids_u8 = fids.astype(np.uint8)
+            else:
+                uniq_f, inv_f = np.unique(fids, return_inverse=True)
+                if uniq_f.size > 256:
+                    raise ValueError(f"fold_ids has {uniq_f.size} unique folds, exceeding the uint8 limit of 256")
+                fids_u8 = inv_f.astype(np.uint8)
+        weights, intercept, chosen_alpha, _ = select_ensemble_weights_cv(
             X_raw,
             y_arr,
-            alpha=chosen_alpha,
+            method=method,
+            eval_space=2,
+            alphas=alpha_grid,
+            fold_ids=fids_u8,
             fit_intercept=fit_intercept,
-            simplex=simplex,
-            sample_weight=sample_weight,
+            sample_weight=sw_arr,
+            max_iter=500,
+            tol=1e-8,
             num_threads=num_threads,
         )
     else:
@@ -898,6 +637,13 @@ class DiverseEnsemble:
     (Non-Negative Ridge, Non-Negative L2 Logistic, Caruana Greedy, Top-K, Best, Mean), and surviving
     non-zero-weight families compile into pruned native ``Booster`` object(s) with zero-weight models
     dropped completely.
+
+    Imbalanced binary problems are handled automatically: with ``imbalance="auto"`` (the default),
+    when the minority class makes up less than ``imbalance_threshold`` of the training rows, the
+    zoo is extended with :func:`imbalanced_diverse_specs` (RUS / ROS / Tomek-link / Focal Loss /
+    ``is_unbalance`` variants of GBDT, Extra-Trees, RF and ERT). Resampling only touches each
+    family's training rows, so the selector is fitted on out-of-fold predictions over the original
+    class distribution and the compiled model's probabilities stay calibrated to the true prior.
     """
 
     def __init__(
@@ -914,14 +660,25 @@ class DiverseEnsemble:
         include_oblique: bool = True,
         oblique_projections: int = 128,
         oblique_density: Union[float, Sequence[float]] = (2.0, 3.0, 5.0),
-        batch_mode: str = "by_family",
+        batch_mode: str = "all_at_once",
         device_type: str = "cuda",
         seed: int = 42,
         compression: Optional[str] = None,
         compression_kwargs: Optional[Dict[str, Any]] = None,
+        imbalance: Union[str, bool] = "auto",
+        imbalance_threshold: float = 0.15,
+        tomek_max_pairs: int = 500_000_000,
+        threshold_metric: str = "f1",
+        threshold_beta: float = 1.0,
     ):
         if task not in ("binary", "regression"):
             raise ValueError(f"task must be 'binary' or 'regression', got {task!r}")
+        if imbalance not in ("auto", True, False):
+            raise ValueError(f"imbalance must be 'auto', True or False, got {imbalance!r}")
+        if imbalance is True and task != "binary":
+            raise ValueError("imbalance=True requires task='binary'")
+        if not 0.0 < float(imbalance_threshold) <= 0.5:
+            raise ValueError(f"imbalance_threshold must lie in (0, 0.5], got {imbalance_threshold}")
         if batch_mode not in ("by_family", "all_at_once"):
             raise ValueError(f"batch_mode must be 'by_family' or 'all_at_once', got {batch_mode!r}")
         if nfold < 2:
@@ -951,8 +708,19 @@ class DiverseEnsemble:
         self.compression_kwargs = dict(compression_kwargs) if compression_kwargs is not None else None
         self.compressed_model_: Optional[Any] = None
         self._compression_spec: Optional[Tuple[str, Dict[str, Any]]] = None
+        self.imbalance = imbalance
+        self.imbalance_threshold = float(imbalance_threshold)
+        self.tomek_max_pairs = int(tomek_max_pairs)
+        self.threshold_metric = str(threshold_metric)
+        self.threshold_beta = float(threshold_beta)
 
         self.specs_: List[ModelSpec] = []
+        self.minority_rate_: Optional[float] = None
+        self.imbalance_applied_: bool = False
+        self.tomek_rows_removed_: int = 0
+        self.tomek_skipped_: bool = False
+        self.optimal_threshold_: float = 0.5
+        self.threshold_stats_: Optional[Dict[str, float]] = None
         self.family_boosters_: List[List[Booster]] = []
         self.oof_raw_: Optional[np.ndarray] = None
         self.fold_ids_: Optional[np.ndarray] = None
@@ -1053,6 +821,40 @@ class DiverseEnsemble:
         X_arr = np.ascontiguousarray(raw_arr, dtype=out_dtype)
         return self.oblique_pool_.transform(X_arr, dtype=out_dtype)
 
+    def _tomek_keep_mask(
+        self, X: Any, y_arr: np.ndarray, fold_ids: np.ndarray
+    ) -> Tuple[Optional[np.ndarray], Optional[np.ndarray]]:
+        """CV-clean native Tomek-link keep mask + partner-fold exemption mask when any spec sets ``tomek=True``."""
+        self.tomek_rows_removed_ = 0
+        self.tomek_skipped_ = False
+        if not any(sp.tomek for sp in self.specs_):
+            return None, None
+        n_rows = int(y_arr.shape[0])
+        n_pos = int(np.sum(y_arr > 0.5))
+        n_min = min(n_pos, n_rows - n_pos)
+        if self.specs_input is None and self.tomek_max_pairs > 0 and n_min * n_rows > self.tomek_max_pairs:
+            self.tomek_skipped_ = True
+            warnings.warn(
+                f"DiverseEnsemble: skipping automatic Tomek-link cleaning because n_min * n_rows "
+                f"({n_min} * {n_rows} = {n_min * n_rows:,}) exceeds tomek_max_pairs={self.tomek_max_pairs:,}.",
+                stacklevel=3,
+            )
+            return None, None
+        X_num = _numeric_matrix_for_tomek(X)
+        if X_num is None:
+            warnings.warn(
+                "DiverseEnsemble: Tomek-link cleaning needs at least one numeric feature; "
+                "tomek=True specs train on all rows.",
+                stacklevel=3,
+            )
+            return None, None
+        dev = "cpu" if str(self.device_type).strip().lower() == "cpu" else "auto"
+        keep, exempt, _, _ = find_tomek_links_cv(
+            X_num, y_arr, fold_ids, standardize=True, remove="majority", device=dev
+        )
+        self.tomek_rows_removed_ = int(np.sum(keep == 0))
+        return keep, exempt
+
     def _train_group(
         self,
         group_indices: List[int],
@@ -1061,8 +863,16 @@ class DiverseEnsemble:
         fold_ids: np.ndarray,
         base_params: Dict[str, Any],
         spec_feature_masks: Optional[Dict[int, np.ndarray]] = None,
+        tomek_keep: Optional[np.ndarray] = None,
+        tomek_exempt: Optional[np.ndarray] = None,
     ) -> Tuple[List[List[Booster]], np.ndarray, List[Dict[str, Any]]]:
-        """Train a group of ModelSpecs sharing one constructed Dataset."""
+        """Train all ModelSpecs sharing ONE constructed GPU Dataset.
+
+        In ``batch_mode="all_at_once"`` (default), all standard, oblique, RF/ERT/DART, Focal, Tomek,
+        RUS/ROS, and ``is_unbalance`` families pack into a SINGLE native ``Ensemble.fit`` call with
+        per-member early-stopping patience, per-member calibrated validation metrics, and per-member
+        CV-clean Tomek gating — zero redundant ``CUDARowData`` rebuilds and full GPU slot saturation.
+        """
         n_rows = ds.num_data()
         n_grp = len(group_indices)
         oof_grp = np.empty((n_rows, n_grp), dtype=np.float64)
@@ -1085,6 +895,8 @@ class DiverseEnsemble:
                         spec_feature_masks[spec_idx][None, :],
                         (self.nfold, spec_feature_masks[spec_idx].shape[0]),
                     )
+                vmk = _member_valid_metric_kind(self.task, sp, fam_params)
+                use_tomek = bool(sp.tomek and tomek_keep is not None)
                 ens = Ensemble(
                     params=fam_params,
                     members=Bags(k=self.nfold, base_seed=self.seed + spec_idx * 100),
@@ -1093,10 +905,15 @@ class DiverseEnsemble:
                     ds,
                     fold_ids=fold_ids,
                     member_feature_masks=fam_masks,
+                    member_rows=[sp.rows] * self.nfold,
+                    member_valid_metric_kinds=[vmk] * self.nfold,
+                    base_row_mult=tomek_keep if use_tomek else None,
+                    base_row_mult_exempt_fold=tomek_exempt if use_tomek else None,
                     early_stopping_rounds=es,
                     early_stopping_mode="per_fold",
                     return_oof=True,
                     oof_raw_score=True,
+                    collect_valid_metrics=False,
                 )
                 dt = time.perf_counter() - t0
                 assert ens.oof_predictions_ is not None
@@ -1106,6 +923,7 @@ class DiverseEnsemble:
                 stats_grp.append(
                     {
                         "name": sp.name,
+                        "imbalance": _describe_imbalance(sp, fam_params),
                         "boosting": fam_params.get("boosting", "gbdt"),
                         "extra_trees": bool(fam_params.get("extra_trees", False)),
                         "oblique": sp.oblique,
@@ -1120,10 +938,19 @@ class DiverseEnsemble:
                 )
             return boosters_grp, oof_grp, stats_grp
 
-        # batch_mode == "all_at_once": pack compatible families x nfold into batched GPU Ensemble calls.
-        # Group by exact effective early_stopping_rounds (with RF/DART always in patience=0) so per-spec
-        # patience matches by_family mode identically.
-        waves_by_es: Dict[int, List[int]] = {}
+        # batch_mode == "all_at_once": pack EVERY family x nfold into ONE SINGLE native Ensemble call!
+        member_dicts: List[Dict[str, Any]] = []
+        member_fids: List[int] = []
+        member_oof_grps: List[int] = []
+        member_rows: List[Optional[RowPolicy]] = []
+        member_row_seeds: List[int] = []
+        member_apply_base: List[int] = []
+        member_es_rounds: List[int] = []
+        member_vmks: List[int] = []
+        member_masks_list: List[np.ndarray] = []
+        max_rounds = 1
+        any_tomek_used = False
+
         for pos, si in enumerate(group_indices):
             sp = self.specs_[si]
             boosting_kind = _resolve_boosting_kind(base_params, sp.params)
@@ -1131,88 +958,96 @@ class DiverseEnsemble:
                 eff_es = 0
             else:
                 sp_es = sp.early_stopping_rounds
-                eff_es = int(sp_es if sp_es is not None else self.early_stopping_rounds)
-                eff_es = max(0, eff_es)
-            waves_by_es.setdefault(eff_es, []).append(pos)
+                eff_es = max(0, int(sp_es if sp_es is not None else self.early_stopping_rounds))
+            fam_params = dict(base_params)
+            fam_params.update(_canonicalize_params(sp.params))
+            vmk = _member_valid_metric_kind(self.task, sp, fam_params)
+            use_tomek = bool(sp.tomek and tomek_keep is not None)
+            if use_tomek:
+                any_tomek_used = True
+            r_sp = sp.num_boost_round if sp.num_boost_round is not None else self.num_boost_round
+            max_rounds = max(max_rounds, r_sp)
+            for f in range(self.nfold):
+                ov = _canonicalize_params(sp.params)
+                ov["num_iterations"] = r_sp
+                ov.setdefault("bagging_seed", self.seed + si * 100 + f)
+                ov.setdefault("extra_seed", self.seed + si * 100 + f)
+                ov.setdefault("feature_fraction_seed", self.seed + si * 100 + f)
+                ov.setdefault("drop_seed", self.seed + si * 100 + f)
+                member_dicts.append(ov)
+                member_fids.append(f)
+                member_oof_grps.append(pos)
+                member_rows.append(sp.rows)
+                # Same row-sampling seed as by_family mode (Bags(base_seed=seed + 100 * spec) member f).
+                member_row_seeds.append(self.seed + si * 100 + f)
+                member_apply_base.append(1 if use_tomek else 0)
+                member_es_rounds.append(eff_es)
+                member_vmks.append(vmk)
+                if spec_feature_masks is not None and si in spec_feature_masks:
+                    member_masks_list.append(spec_feature_masks[si])
+
+        wave_feature_masks = (
+            np.ascontiguousarray(np.vstack(member_masks_list), dtype=np.uint8)
+            if member_masks_list and len(member_masks_list) == len(member_dicts)
+            else None
+        )
+
+        t0 = time.perf_counter()
+        ens = Ensemble(
+            params=dict(base_params),
+            members=member_dicts,
+            pack="bucketed",
+            num_boost_round=max_rounds,
+        ).fit(
+            ds,
+            fold_ids=fold_ids,
+            member_fold_ids=member_fids,
+            member_feature_masks=wave_feature_masks,
+            member_oof_groups=member_oof_grps,
+            member_rows=member_rows,
+            member_seeds=member_row_seeds,
+            member_apply_base_row_mult=member_apply_base if any_tomek_used else None,
+            member_early_stopping_rounds=member_es_rounds,
+            member_valid_metric_kinds=member_vmks,
+            base_row_mult=tomek_keep if any_tomek_used else None,
+            base_row_mult_exempt_fold=tomek_exempt if any_tomek_used else None,
+            early_stopping_rounds=0,
+            early_stopping_mode="per_fold",
+            return_oof=True,
+            oof_raw_score=True,
+            collect_valid_metrics=False,
+        )
+        dt_train = time.perf_counter() - t0
+        if ens.oof_predictions_ is None:
+            raise FalcataError("Expected native 2-D OOF predictions from Ensemble.fit(return_oof=True).")
+        oof_2d = ens.oof_predictions_
         boosters_grp = [[] for _ in range(n_grp)]
         stats_grp = [{} for _ in range(n_grp)]
-
-        for wave_es, sub_positions in waves_by_es.items():
-            if not sub_positions:
-                continue
-            member_dicts: List[Dict[str, Any]] = []
-            member_fids: List[int] = []
-            member_oof_grps: List[int] = []
-            member_masks_list: List[np.ndarray] = []
-            max_rounds = 1
-            for local_idx, pos in enumerate(sub_positions):
-                si = group_indices[pos]
-                sp = self.specs_[si]
-                r_sp = sp.num_boost_round if sp.num_boost_round is not None else self.num_boost_round
-                max_rounds = max(max_rounds, r_sp)
-                for f in range(self.nfold):
-                    ov = _canonicalize_params(sp.params)
-                    ov["num_iterations"] = r_sp
-                    ov.setdefault("bagging_seed", self.seed + si * 100 + f)
-                    ov.setdefault("extra_seed", self.seed + si * 100 + f)
-                    ov.setdefault("feature_fraction_seed", self.seed + si * 100 + f)
-                    ov.setdefault("drop_seed", self.seed + si * 100 + f)
-                    member_dicts.append(ov)
-                    member_fids.append(f)
-                    member_oof_grps.append(local_idx)
-                    if spec_feature_masks is not None and si in spec_feature_masks:
-                        member_masks_list.append(spec_feature_masks[si])
-
-            wave_feature_masks = (
-                np.ascontiguousarray(np.vstack(member_masks_list), dtype=np.uint8)
-                if member_masks_list and len(member_masks_list) == len(member_dicts)
-                else None
-            )
-
-            t0 = time.perf_counter()
-            ens = Ensemble(
-                params=base_params,
-                members=member_dicts,
-                pack="bucketed",
-                num_boost_round=max_rounds,
-            ).fit(
-                ds,
-                fold_ids=fold_ids,
-                member_fold_ids=member_fids,
-                member_feature_masks=wave_feature_masks,
-                member_oof_groups=member_oof_grps,
-                early_stopping_rounds=wave_es,
-                early_stopping_mode="per_fold",
-                return_oof=True,
-                oof_raw_score=True,
-            )
-            dt_train = time.perf_counter() - t0
-            if ens.oof_predictions_ is None:
-                raise FalcataError("Expected native 2-D OOF predictions from Ensemble.fit(return_oof=True).")
-            oof_2d = ens.oof_predictions_
-            for local_idx, pos in enumerate(sub_positions):
-                si = group_indices[pos]
-                sp = self.specs_[si]
-                fam_bsts = ens.boosters_[local_idx * self.nfold : (local_idx + 1) * self.nfold]
-                boosters_grp[pos] = fam_bsts
-                oof_grp[:, pos] = oof_2d[local_idx]
-                n_trees_eff = sum(b.best_iteration if b.best_iteration > 0 else b.num_trees() for b in fam_bsts)
-                n_trees_all = sum(b.num_trees() for b in fam_bsts)
-                stats_grp[pos] = {
-                    "name": sp.name,
-                    "boosting": sp.params.get("boosting", "gbdt"),
-                    "extra_trees": bool(sp.params.get("extra_trees", False)),
-                    "oblique": sp.oblique,
-                    "train_s": float(dt_train / len(sub_positions)),
-                    "batch_wall_s": float(dt_train),
-                    "oof_predict_s": 0.0,
-                    "trees_trained": int(n_trees_all),
-                    "effective_trees": int(n_trees_eff),
-                    "trees_per_sec": float(
-                        ens.cost_report().get("total_trees_trained", n_trees_all) / max(dt_train, 1e-9)
-                    ),
-                    "peak_vram_mb": float(ens.cost_report().get("peak_vram_mb", 0.0)),
-                }
+        total_trees_report = ens.cost_report().get("total_trees_trained", 0)
+        peak_vram_mb = float(ens.cost_report().get("peak_vram_mb", 0.0))
+        for pos, si in enumerate(group_indices):
+            sp = self.specs_[si]
+            fam_params = dict(base_params)
+            fam_params.update(_canonicalize_params(sp.params))
+            fam_bsts = ens.boosters_[pos * self.nfold : (pos + 1) * self.nfold]
+            boosters_grp[pos] = fam_bsts
+            oof_grp[:, pos] = oof_2d[pos]
+            n_trees_eff = sum(b.best_iteration if b.best_iteration > 0 else b.num_trees() for b in fam_bsts)
+            n_trees_all = sum(b.num_trees() for b in fam_bsts)
+            stats_grp[pos] = {
+                "name": sp.name,
+                "imbalance": _describe_imbalance(sp, fam_params),
+                "boosting": fam_params.get("boosting", "gbdt"),
+                "extra_trees": bool(fam_params.get("extra_trees", False)),
+                "oblique": sp.oblique,
+                "train_s": float(dt_train / max(1, n_grp)),
+                "batch_wall_s": float(dt_train),
+                "oof_predict_s": 0.0,
+                "trees_trained": int(n_trees_all),
+                "effective_trees": int(n_trees_eff),
+                "trees_per_sec": float((total_trees_report or n_trees_all) / max(dt_train, 1e-9)),
+                "peak_vram_mb": peak_vram_mb,
+            }
 
         return boosters_grp, oof_grp, stats_grp
 
@@ -1231,6 +1066,16 @@ class DiverseEnsemble:
         self._is_dataframe = PANDAS_INSTALLED and isinstance(X, pd_DataFrame)
         has_cats, _ = self._detect_categoricals(X)
 
+        profile = (
+            imbalance_profile(y_arr, threshold=self.imbalance_threshold)
+            if self.task == "binary" and n_rows > 0
+            else None
+        )
+        self.minority_rate_ = profile.minority_rate if profile is not None else None
+        self.imbalance_applied_ = self.task == "binary" and (
+            self.imbalance is True or (self.imbalance == "auto" and profile is not None and profile.is_imbalanced)
+        )
+
         if self.specs_input is not None:
             self.specs_ = list(self.specs_input)
         else:
@@ -1240,6 +1085,12 @@ class DiverseEnsemble:
                 include_oblique=self.include_oblique,
                 preset=self.preset,
             )
+            if self.imbalance_applied_:
+                self.specs_.extend(imbalanced_diverse_specs(preset=self.preset))
+        if self.task != "binary" and any(
+            isinstance(sp.rows, (BalancedRUS, BalancedROS)) or sp.tomek for sp in self.specs_
+        ):
+            raise ValueError("BalancedRUS / BalancedROS / tomek specs require task='binary'")
 
         # Build deterministic stratified (binary) or KFold (regression) fold_ids natively in C++.
         if fold_ids is None:
@@ -1324,13 +1175,7 @@ class DiverseEnsemble:
             else:
                 # Dataset had < 2 numeric columns; fall back to axis-aligned features for all specs.
                 for si in oblique_indices:
-                    self.specs_[si] = ModelSpec(
-                        name=self.specs_[si].name,
-                        params=self.specs_[si].params,
-                        num_boost_round=self.specs_[si].num_boost_round,
-                        oblique=False,
-                        early_stopping_rounds=self.specs_[si].early_stopping_rounds,
-                    )
+                    self.specs_[si] = dataclasses.replace(self.specs_[si], oblique=False)
                 oblique_indices = []
                 raw_indices = list(range(m_total))
 
@@ -1346,6 +1191,8 @@ class DiverseEnsemble:
             ob_mask = np.ones(n_total_feats, dtype=np.uint8)
             spec_feature_masks = {i: (ob_mask if sp.oblique else raw_mask) for i, sp in enumerate(self.specs_)}
 
+        tomek_keep, tomek_exempt = self._tomek_keep_mask(X, y_arr, fids)
+
         t_train_all = time.perf_counter()
         all_indices = list(range(m_total))
         if all_indices:
@@ -1356,6 +1203,8 @@ class DiverseEnsemble:
                 fids,
                 base_params,
                 spec_feature_masks=spec_feature_masks,
+                tomek_keep=tomek_keep,
+                tomek_exempt=tomek_exempt,
             )
             for pos, si in enumerate(all_indices):
                 self.family_boosters_[si] = bst_all[pos]
@@ -1512,7 +1361,40 @@ class DiverseEnsemble:
 
         self.selected_trees_ = int(selected_trees)
         self.timings_["compile_s"] = float(time.perf_counter() - t_comp)
+        if self.task == "binary" and self.y_train_.size > 0 and res.prediction_space != "rank":
+            self.optimize_threshold(metric=self.threshold_metric, beta=self.threshold_beta)
         return res
+
+    def optimize_threshold(self, metric: str = "f1", *, beta: float = 1.0) -> Dict[str, float]:
+        """Optimize the binary classification decision threshold natively on calibrated OOF predictions."""
+        if self.task != "binary":
+            raise ValueError("optimize_threshold() is only valid for task='binary'")
+        if self.selection_ is None or self.oof_raw_ is None or self.y_train_ is None:
+            raise FalcataError("DiverseEnsemble must be fitted before calling optimize_threshold().")
+        sig_scale = float(self.base_params.get("sigmoid", 1.0))
+        oof_scaled = self.oof_raw_ * sig_scale if sig_scale != 1.0 else self.oof_raw_
+        res = self.selection_
+        if res.prediction_space == "rank":
+            raise ValueError(
+                "optimize_threshold() is not supported for rank-space selections ('rank_mean') because "
+                "batch-normalized ranks are not on the same probability scale as predict(raw_score=False)."
+            )
+        if res.prediction_space == "prob":
+            oof_probs = np.clip(_stable_sigmoid(oof_scaled) @ res.weights + res.intercept, 1e-15, 1.0 - 1e-15)
+        else:
+            oof_probs = _stable_sigmoid(oof_scaled @ res.weights + res.intercept)
+        stats = optimize_binary_threshold(oof_probs, self.y_train_, metric=metric, beta=beta)
+        self.optimal_threshold_ = float(stats["threshold"])
+        self.threshold_stats_ = dict(stats)
+        return stats
+
+    def predict_classes(self, X: Any, *, threshold: Optional[float] = None, **kwargs: Any) -> np.ndarray:
+        """Predict binary class labels ``{0, 1}`` using ``threshold`` (default: OOF-optimized ``optimal_threshold_``)."""
+        if self.task != "binary":
+            raise ValueError("predict_classes() is only valid for task='binary'")
+        probs = self.predict(X, raw_score=False, **kwargs)
+        thr = float(self.optimal_threshold_ if threshold is None else threshold)
+        return (probs >= thr).astype(np.int32)
 
     def _validate_raw_input_width(self, X: Any) -> None:
         expected = getattr(self, "_n_raw_features", None)

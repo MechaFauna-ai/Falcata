@@ -24,6 +24,7 @@ PKG_LIBS = \
 
 OBJECTS = \
     boosting/boosting.o \
+    boosting/ensemble_imbalance.o \
     boosting/gbdt.o \
     boosting/gbdt_model_binary.o \
     boosting/gbdt_model_import.o \

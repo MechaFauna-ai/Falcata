@@ -17,7 +17,7 @@ plug directly into ``Booster.set_row_mult(row_mult)`` or ``falcata.train(..., ro
 import ctypes
 import math
 from dataclasses import dataclass
-from typing import Any, Optional, Tuple, Union
+from typing import Any, NamedTuple, Optional, Tuple, Union
 
 import numpy as np
 
@@ -32,8 +32,11 @@ __all__ = [
     "build_row_mult",
     "compose_row_mult",
     "find_tomek_links",
+    "find_tomek_links_cv",
     "prior_odds_shift",
     "recalibrate_prior",
+    "ImbalanceProfile",
+    "imbalance_profile",
 ]
 
 # Policy IDs matching Falcata::RowMultPolicy in include/Falcata/utils/row_mult.hpp
@@ -43,6 +46,7 @@ _POLICY_BOOTSTRAP = 2
 _POLICY_FOLD_MASK = 3
 _POLICY_BALANCED_RUS = 4
 _POLICY_BALANCED_ROS = 5
+_POLICY_BALANCED_RUS_DYNAMIC = 6
 
 _DEVICE_MAP = {
     "auto": 0,
@@ -94,6 +98,7 @@ class BalancedRUS:
     """
 
     ratio: Union[float, str] = 1.0
+    dynamic: bool = False
 
     def __post_init__(self) -> None:
         if isinstance(self.ratio, str):
@@ -106,14 +111,11 @@ class BalancedRUS:
         """Resolve ``ratio`` (including ``'auto'``) against binary labels ``y``."""
         if not isinstance(self.ratio, str):
             return float(self.ratio)
-        y_arr = np.asarray(y, dtype=np.float32).ravel()
-        if y_arr.size == 0:
-            return 1.0
-        pos_rate = float(np.mean(y_arr > 0.5))
-        min_rate = min(pos_rate, 1.0 - pos_rate)
-        if min_rate <= 0.0:
-            return 1.0
-        return float(min(0.5, max(0.05, 5.0 * min_rate)))
+        return imbalance_profile(y).auto_ratio
+
+    def _native_param(self) -> float:
+        """Ratio as passed to the C API (``-1`` = auto, resolved natively per member)."""
+        return -1.0 if isinstance(self.ratio, str) else float(self.ratio)
 
 
 @dataclass(frozen=True)
@@ -122,22 +124,101 @@ class BalancedROS:
 
     Parameters
     ----------
-    ratio : float, optional (default=1.0)
+    ratio : float or ``"auto"``, optional (default=1.0)
         Target minority-to-majority ratio after oversampling (e.g. ``1.0`` targets 1:1).
+        ``"auto"`` uses the same mild data-adaptive ratio as :class:`BalancedRUS`
+        (``min(0.5, max(0.05, 5.0 * minority_rate))``), which keeps minority multiplicities
+        small on severely skewed data instead of replicating each positive hundreds of times.
     stochastic : bool, optional (default=True)
         If True, draws ``1 + Poisson(M - 1)`` per minority row for diversity across seeds/members;
         if False, assigns deterministic floor/ceil multiplicities matching expected ``M``.
     """
 
-    ratio: float = 1.0
+    ratio: Union[float, str] = 1.0
     stochastic: bool = True
 
     def __post_init__(self) -> None:
-        if not (float(self.ratio) > 0.0 and math.isfinite(float(self.ratio))):
+        if isinstance(self.ratio, str):
+            if self.ratio != "auto":
+                raise ValueError(f"BalancedROS ratio must be a positive float or 'auto', got {self.ratio!r}")
+        elif not (float(self.ratio) > 0.0 and math.isfinite(float(self.ratio))):
             raise ValueError(f"BalancedROS ratio must be > 0, got {self.ratio}")
+
+    def resolve_ratio(self, y: np.ndarray) -> float:
+        """Resolve ``ratio`` (including ``'auto'``) against binary labels ``y``."""
+        if not isinstance(self.ratio, str):
+            return float(self.ratio)
+        return imbalance_profile(y).auto_ratio
+
+    def _native_param(self) -> float:
+        """Ratio as passed to the C API (``-1`` = auto, resolved natively per member)."""
+        return -1.0 if isinstance(self.ratio, str) else float(self.ratio)
 
 
 RowPolicy = Union[Subsample, Bootstrap, FoldMask, BalancedRUS, BalancedROS]
+
+
+def _row_policy_args(rows: Optional[RowPolicy]) -> Tuple[int, float, int]:
+    """Map a member row policy to the C API ``(policy code, row_param, row_stochastic)`` triple.
+
+    ``FoldMask`` is not a member policy here: pass CV folds through ``fold_ids`` instead.
+    """
+    if rows is None:
+        return _POLICY_ALL, 1.0, 1
+    if isinstance(rows, Subsample):
+        return _POLICY_SUBSAMPLE, float(rows.fraction), 1
+    if isinstance(rows, Bootstrap):
+        return _POLICY_BOOTSTRAP, 1.0, 1
+    if isinstance(rows, BalancedRUS):
+        policy = _POLICY_BALANCED_RUS_DYNAMIC if rows.dynamic else _POLICY_BALANCED_RUS
+        return policy, rows._native_param(), 1
+    if isinstance(rows, BalancedROS):
+        return _POLICY_BALANCED_ROS, rows._native_param(), 1 if rows.stochastic else 0
+    raise TypeError(
+        f"Unsupported member row policy {type(rows).__name__}; expected Subsample, Bootstrap, "
+        "BalancedRUS, BalancedROS or None"
+    )
+
+
+class ImbalanceProfile(NamedTuple):
+    """Result of :func:`imbalance_profile`."""
+
+    minority_rate: float
+    minority_label: int
+    auto_ratio: float
+    is_imbalanced: bool
+
+
+def imbalance_profile(y: Any, *, sample_weight: Any = None, threshold: float = 0.15) -> ImbalanceProfile:
+    """Summarise binary labels natively (``FLC_EnsembleImbalanceProfile``).
+
+    Returns the (weighted) minority-class rate, the minority label, the adaptive ``"auto"`` ratio
+    used by :class:`BalancedRUS` / :class:`BalancedROS`, and whether ``minority_rate < threshold``.
+    """
+    y_arr = np.ascontiguousarray(np.asarray(y, dtype=np.float32).ravel())
+    w_ptr: Any = None
+    if sample_weight is not None:
+        w_arr = np.ascontiguousarray(np.asarray(sample_weight, dtype=np.float32).ravel())
+        if w_arr.shape[0] != y_arr.shape[0]:
+            raise ValueError(f"sample_weight length ({w_arr.shape[0]}) != y length ({y_arr.shape[0]})")
+        w_ptr = w_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
+    rate = ctypes.c_double(0.0)
+    label = ctypes.c_int(1)
+    ratio = ctypes.c_double(1.0)
+    apply = ctypes.c_int(0)
+    _safe_call(
+        _LIB.FLC_EnsembleImbalanceProfile(
+            y_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+            w_ptr,
+            ctypes.c_int64(y_arr.shape[0]),
+            ctypes.c_double(float(threshold)),
+            ctypes.byref(rate),
+            ctypes.byref(label),
+            ctypes.byref(ratio),
+            ctypes.byref(apply),
+        )
+    )
+    return ImbalanceProfile(float(rate.value), int(label.value), float(ratio.value), bool(apply.value))
 
 
 _MAX_INT32 = 0x7FFFFFFF
@@ -346,13 +427,12 @@ def build_row_mult(
         if y_arr is None:
             raise ValueError("BalancedRUS requires binary labels y")
         y_bin = _validate_binary_labels(y_arr, name="y")
-        resolved = rows.resolve_ratio(y_bin)
         parts.append(
             _call_build_row_mult(
                 _POLICY_BALANCED_RUS,
                 inferred_n,
                 labels=y_bin,
-                param=resolved,
+                param=rows._native_param(),
                 seed=seed,
                 stream_id=stream_id,
                 device=device,
@@ -367,7 +447,7 @@ def build_row_mult(
                 _POLICY_BALANCED_ROS,
                 inferred_n,
                 labels=y_bin,
-                param=rows.ratio,
+                param=rows._native_param(),
                 stochastic=rows.stochastic,
                 seed=seed,
                 stream_id=stream_id,
@@ -462,6 +542,69 @@ def find_tomek_links(
         )
     )
     return keep_mult, int(num_links.value), float(elapsed_ms.value)
+
+
+def find_tomek_links_cv(
+    X: Any,
+    y: Any,
+    fold_ids: Any,
+    *,
+    standardize: bool = True,
+    remove: str = "majority",
+    device: str = "auto",
+) -> Tuple[np.ndarray, np.ndarray, int, float]:
+    """CV-clean single-pass Tomek Links detection on GPU or CPU (``FLC_FindTomekLinksCV``).
+
+    Returns ``(keep_mult, exempt_fold, num_links, elapsed_ms)``. For any majority row removed due to
+    a minority partner in a different fold, ``exempt_fold[q]`` records that partner's fold ID so
+    CV members do not drop training rows solely because of held-out labels.
+    """
+    X_arr = np.ascontiguousarray(X, dtype=np.float32)
+    if X_arr.ndim != 2:
+        raise ValueError(f"X must be 2-D, got shape {X_arr.shape}")
+    y_arr = _validate_binary_labels(y, name="y")
+    fids = _as_uint8_mult(fold_ids, name="fold_ids")
+    n_rows, n_features = X_arr.shape
+    if n_rows > _MAX_INT32 or n_features > _MAX_INT32:
+        raise ValueError(f"X shape ({n_rows}, {n_features}) exceeds int32 limits")
+    if y_arr.shape[0] != n_rows:
+        raise ValueError(f"y length ({y_arr.shape[0]}) must match X rows ({n_rows})")
+    if fids.shape[0] != n_rows:
+        raise ValueError(f"fold_ids length ({fids.shape[0]}) must match X rows ({n_rows})")
+    if n_features <= 0:
+        raise ValueError(f"X must have at least 1 feature, got {n_features}")
+    if remove == "majority":
+        remove_mode = 0
+    elif remove == "both":
+        remove_mode = 1
+    else:
+        raise ValueError(f"remove must be 'majority' or 'both', got {remove!r}")
+    dev_key = str(device).lower()
+    if dev_key not in _DEVICE_MAP:
+        raise ValueError(f"device must be 'auto', 'cpu', or 'cuda', got {device!r}")
+    device_code = _DEVICE_MAP[dev_key]
+
+    keep_mult = np.ones(n_rows, dtype=np.uint8)
+    exempt_fold = np.full(n_rows, 255, dtype=np.uint8)
+    num_links = ctypes.c_int32(0)
+    elapsed_ms = ctypes.c_double(0.0)
+    _safe_call(
+        _LIB.FLC_FindTomekLinksCV(
+            X_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+            y_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+            fids.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+            ctypes.c_int32(n_rows),
+            ctypes.c_int32(n_features),
+            ctypes.c_int(1 if standardize else 0),
+            ctypes.c_int(remove_mode),
+            ctypes.c_int(device_code),
+            keep_mult.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+            exempt_fold.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+            ctypes.byref(num_links),
+            ctypes.byref(elapsed_ms),
+        )
+    )
+    return keep_mult, exempt_fold, int(num_links.value), float(elapsed_ms.value)
 
 
 def prior_odds_shift(true_prior: float, train_prior: float) -> float:

@@ -88,6 +88,28 @@ void CUDACompactRowMultWithBaggingAsync(const uint8_t* d_base_row_mult,
                                         cudaStream_t stream);
 
 /*!
+ * \brief Asynchronous fused per-iteration dynamic BalancedRUS (+ optional bagging_fraction) compaction.
+ *
+ * Minority rows are kept with probability ``bagging_fraction``; majority rows with ``bagging_fraction * p_maj``.
+ * Gives every tree (e.g. Balanced Random Forest / ERT) a fresh balanced majority draw from the full training pool.
+ */
+void CUDACompactRowMultWithDynamicRUSAsync(const uint8_t* d_base_row_mult,
+                                           const label_t* d_labels,
+                                           data_size_t num_data,
+                                           bool pos_is_minority,
+                                           float p_maj,
+                                           double bagging_fraction,
+                                           int iter,
+                                           int seed,
+                                           uint8_t* d_effective_row_mult,
+                                           CUDAVector<data_size_t>* scratch,
+                                           CUDAVector<data_size_t>* block_buffer,
+                                           data_size_t* d_out_indices,
+                                           data_size_t* pinned_meta,
+                                           data_size_t* mapped_meta_device,
+                                           cudaStream_t stream);
+
+/*!
  * \brief Saturating uint8_t elementwise product: d_out[i] = min(255, d_a[i] * d_b[i]).
  */
 void CUDAComposeRowMult(const uint8_t* d_a,
@@ -95,6 +117,18 @@ void CUDAComposeRowMult(const uint8_t* d_a,
                         uint8_t* d_out,
                         data_size_t num_data,
                         cudaStream_t stream = nullptr);
+
+/*!
+ * \brief Fused in-place fold holdout masking and optional base_row_mult composition (with optional
+ *        CV-clean ``d_base_exempt_fold`` so cross-fold Tomek links never drop training rows via held-out labels).
+ */
+void CUDAApplyFoldAndBaseRowMultInPlace(uint8_t* d_row_mult,
+                                        const uint8_t* d_fold_ids,
+                                        int holdout_fold,
+                                        const uint8_t* d_base_row_mult,
+                                        const uint8_t* d_base_exempt_fold,
+                                        data_size_t num_data,
+                                        cudaStream_t stream = nullptr);
 
 /*!
  * \brief Apply device uint8_t row_mult in-place to num_classes gradient/hessian planes.
