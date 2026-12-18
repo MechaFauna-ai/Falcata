@@ -181,6 +181,11 @@ std::vector<Family> StandardFamilies(const std::string& task, const std::string&
                     Num("learning_rate", 0.05), Num("feature_fraction", 0.75), Int("min_data_in_leaf", 20),
                     Num("lambda_l2", 2.0)},
                    all, 1.0, false, false, -1, -1});
+      f.push_back({"oblivious_d6",
+                   {Str("boosting", "gbdt"), Str("tree_growth", "oblivious"), Int("max_depth", 6), Int("num_leaves", 64),
+                    Num("learning_rate", 0.05), Num("feature_fraction", 0.75), Int("min_data_in_leaf", 20),
+                    Num("lambda_l2", 5.0)},
+                   all, 1.0, false, false, -1, -1});
     }
   }
 
@@ -238,6 +243,11 @@ std::vector<Family> StandardFamilies(const std::string& task, const std::string&
                    {Str("boosting", "gbdt"), Bool("extra_trees", true), Int("cat_random_search", 24),
                     Int("max_depth", 8), Int("num_leaves", 127), Num("learning_rate", 0.04),
                     Num("feature_fraction", 0.75), Int("min_data_in_leaf", 15), Num("lambda_l2", 3.0)},
+                   all, 1.0, false, false, -1, -1});
+      f.push_back({"oblivious_d8",
+                   {Str("boosting", "gbdt"), Str("tree_growth", "oblivious"), Int("max_depth", 8),
+                    Int("num_leaves", 256), Num("learning_rate", 0.03), Num("feature_fraction", 0.65),
+                    Int("min_data_in_leaf", 25), Num("lambda_l2", 8.0)},
                    all, 1.0, false, false, -1, -1});
     }
   }

@@ -39,6 +39,7 @@ OBJECTS = \
     compressor/lossless_encoding.o \
     compressor/quickscorer.o \
     io/bin.o \
+    io/cat_ctr_transform.o \
     io/config.o \
     io/config_auto.o \
     io/dataset.o \
@@ -75,6 +76,7 @@ OBJECTS = \
     utils/falcata_plan.o \
     utils/openmp_wrapper.o \
     c_api.o \
+    c_api_cat_ctr.o \
     c_api_dataset.o \
     c_api_oblique.o \
     c_api_predict.o \

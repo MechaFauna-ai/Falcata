@@ -14,6 +14,7 @@ from typing import List as _List
 # and its dependencies as early as possible
 from .basic import Booster, Dataset, Sequence, get_pickle_format, predict_many, register_logger, set_pickle_format
 from .callback import EarlyStopException, early_stopping, log_evaluation, record_evaluation, reset_parameter
+from .cat_ctr import CatCTRPool
 from .compressor import (
     AddModel,
     AutoCompressedModel,
@@ -145,6 +146,7 @@ if _version_path.is_file():
 __all__ = [
     "from_catboost",
     "from_xgboost",
+    "CatCTRPool",
     "ObliquePool",
     "get_pickle_format",
     "set_pickle_format",

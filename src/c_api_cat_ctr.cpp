@@ -1,0 +1,184 @@
+/*!
+ * Copyright (c) 2026 Falcata contributors. All rights reserved.
+ * Licensed under the MIT License. See LICENSE file in the project root for license information.
+ */
+#include <Falcata/c_api.h>
+#include <Falcata/cat_ctr_pool.h>
+
+#include <cstring>
+#include <memory>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include "c_api_booster_internal.hpp"
+#include "c_api_internal.hpp"
+#include "io/cat_ctr_transform.hpp"
+
+using Falcata::FLC_APIHandleException;
+
+int FLC_CatCTRFitTransform(const void* data,
+                           int data_type,
+                           int64_t nrow,
+                           int32_t ncol,
+                           int is_row_major,
+                           const int32_t* cat_cols,
+                           int32_t num_cat_cols,
+                           const double* y,
+                           const double* sample_weight,
+                           const uint8_t* fold_ids,
+                           int max_order,
+                           int max_pairs,
+                           const double* priors,
+                           int num_priors,
+                           int n_perms,
+                           uint64_t seed,
+                           int num_threads,
+                           int out_dtype,
+                           int copy_orig,
+                           void* out_ctr,
+                           int64_t out_ctr_len,
+                           int32_t* out_num_cols,
+                           CatCTRPoolHandle* out_pool) {
+  API_BEGIN();
+  CHECK_NOTNULL(out_pool);
+  *out_pool = nullptr;
+  std::unique_ptr<Falcata::EmbeddedCatCTRPool> pool;
+  Falcata::FitCatCTRPoolAndTransform(
+      data, data_type, nrow, ncol, is_row_major, cat_cols, num_cat_cols, y, sample_weight, fold_ids,
+      max_order, max_pairs, priors, num_priors, n_perms, seed, num_threads, out_dtype, copy_orig,
+      out_ctr, out_ctr_len, out_num_cols, &pool);
+  *out_pool = reinterpret_cast<CatCTRPoolHandle>(pool.release());
+  API_END();
+}
+
+int FLC_CatCTRTransform(CatCTRPoolHandle pool_handle,
+                        const void* data,
+                        int data_type,
+                        int64_t nrow,
+                        int32_t ncol,
+                        int is_row_major,
+                        int copy_orig,
+                        int out_dtype,
+                        void* out,
+                        int num_threads) {
+  API_BEGIN();
+  CHECK_NOTNULL(pool_handle);
+  const auto* pool = reinterpret_cast<const Falcata::EmbeddedCatCTRPool*>(pool_handle);
+  Falcata::TransformCatCTRPoolCPU(*pool, data, data_type, nrow, ncol, is_row_major, copy_orig, out_dtype, out,
+                                  num_threads);
+  API_END();
+}
+
+int FLC_CatCTRPoolGetInfo(CatCTRPoolHandle pool_handle,
+                          int32_t* out_num_raw_features,
+                          int32_t* out_num_ctr_features,
+                          int32_t* out_num_specs,
+                          int64_t* out_total_entries) {
+  API_BEGIN();
+  CHECK_NOTNULL(pool_handle);
+  const auto* pool = reinterpret_cast<const Falcata::EmbeddedCatCTRPool*>(pool_handle);
+  if (out_num_raw_features != nullptr) *out_num_raw_features = pool->num_raw_features;
+  if (out_num_ctr_features != nullptr) *out_num_ctr_features = pool->num_ctr_features;
+  if (out_num_specs != nullptr) *out_num_specs = pool->num_specs;
+  if (out_total_entries != nullptr) *out_total_entries = pool->TotalEntries();
+  API_END();
+}
+
+int FLC_CatCTRPoolFree(CatCTRPoolHandle pool_handle) {
+  API_BEGIN();
+  delete reinterpret_cast<Falcata::EmbeddedCatCTRPool*>(pool_handle);
+  API_END();
+}
+
+int FLC_BoosterSetCatCTRPool(BoosterHandle handle, CatCTRPoolHandle pool_handle) {
+  API_BEGIN();
+  CHECK_NOTNULL(handle);
+  auto* ref_booster = reinterpret_cast<Falcata::Booster*>(handle);
+  if (pool_handle == nullptr) {
+    ref_booster->SetCatCTRPool(nullptr);
+  } else {
+    const auto* pool = reinterpret_cast<const Falcata::EmbeddedCatCTRPool*>(pool_handle);
+    ref_booster->SetCatCTRPool(pool->Clone());
+  }
+  API_END();
+}
+
+int FLC_BoosterHasCatCTRPool(BoosterHandle handle,
+                             int* out_has_pool,
+                             int32_t* out_num_raw_features,
+                             int32_t* out_num_ctr_features) {
+  API_BEGIN();
+  CHECK_NOTNULL(handle);
+  const auto* ref_booster = reinterpret_cast<const Falcata::Booster*>(handle);
+  int32_t num_raw = 0;
+  int32_t num_ctr = 0;
+  const bool has = ref_booster->GetCatCTRPoolInfo(&num_raw, &num_ctr);
+  if (out_has_pool != nullptr) *out_has_pool = has ? 1 : 0;
+  if (out_num_raw_features != nullptr) *out_num_raw_features = num_raw;
+  if (out_num_ctr_features != nullptr) *out_num_ctr_features = num_ctr;
+  API_END();
+}
+
+int FLC_CatCTRPoolToString(CatCTRPoolHandle pool_handle,
+                           int64_t buffer_len,
+                           int64_t* out_len,
+                           char* out_str) {
+  API_BEGIN();
+  CHECK_NOTNULL(pool_handle);
+  CHECK_NOTNULL(out_len);
+  const auto* pool = reinterpret_cast<const Falcata::EmbeddedCatCTRPool*>(pool_handle);
+  std::string text;
+  pool->AppendToModelString(&text);
+  const int64_t req = static_cast<int64_t>(text.size()) + 1;
+  *out_len = req;
+  if (buffer_len > 0) {
+    CHECK_NOTNULL(out_str);
+    if (buffer_len < req) {
+      Falcata::Log::Fatal("FLC_CatCTRPoolToString: buffer_len (%" PRId64 ") < required (%" PRId64 ")",
+                          buffer_len, req);
+    }
+    std::memcpy(out_str, text.data(), text.size());
+    out_str[text.size()] = '\0';
+  }
+  API_END();
+}
+
+int FLC_CatCTRPoolFromString(const char* pool_str,
+                             CatCTRPoolHandle* out_pool) {
+  API_BEGIN();
+  CHECK_NOTNULL(pool_str);
+  CHECK_NOTNULL(out_pool);
+  *out_pool = nullptr;
+  const char* p = pool_str;
+  const char* end = pool_str + std::strlen(pool_str);
+  bool in_section = false;
+  bool closed = false;
+  std::vector<std::string> lines;
+  while (p < end) {
+    const auto line_len = Falcata::Common::GetLine(p);
+    if (line_len > 0) {
+      std::string line(p, line_len);
+      if (!in_section) {
+        if (line == "cat_ctr_pool:") {
+          in_section = true;
+        }
+      } else {
+        if (line == "end of cat_ctr_pool") {
+          closed = true;
+          break;
+        }
+        lines.push_back(std::move(line));
+      }
+    }
+    p += line_len;
+    p = Falcata::Common::SkipNewLine(p);
+  }
+  if (!in_section || !closed) {
+    Falcata::Log::Fatal("FLC_CatCTRPoolFromString: invalid or unterminated cat_ctr_pool text");
+  }
+  std::unique_ptr<Falcata::EmbeddedCatCTRPool> pool =
+      Falcata::EmbeddedCatCTRPool::ParseFromLines(lines, -1);
+  *out_pool = reinterpret_cast<CatCTRPoolHandle>(pool.release());
+  API_END();
+}

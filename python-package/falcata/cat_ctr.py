@@ -1,0 +1,478 @@
+# coding: utf-8
+"""CatBoost-style 1-way & 2-way categorical CTR (Target Statistics + Frequency) pool.
+
+This module is a thin Python wrapper around Falcata's native C++/CUDA ``EmbeddedCatCTRPool``
+implementation (``FLC_CatCTRFitTransform`` / ``FLC_CatCTRTransform`` / ``FLC_BoosterSetCatCTRPool``).
+
+For high-cardinality categorical columns and pairwise categorical interactions (such as
+``RESOURCE x MGR_ID``), CatBoost builds online / fold-clean Target Statistics and Frequency
+counters across 1-way and 2-way combinations. Fitting a :class:`CatCTRPool` produces leakage-free
+out-of-fold (when ``fold_ids`` is given) or multi-permutation Ordered Target Statistics (when
+``fold_ids`` is ``None``) for training, and embeds the exact full-data lookup tables inside a
+``Booster`` so CPU and CUDA prediction run natively on raw inputs without external sidecars.
+"""
+
+import ctypes
+from os import environ
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
+
+import numpy as np
+
+from .basic import (
+    _C_API_DTYPE_FLOAT32,
+    _C_API_DTYPE_FLOAT64,
+    FalcataError,
+    _safe_call,
+)
+from .compat import PANDAS_INSTALLED, pd_DataFrame
+from .libpath import _LIB
+
+__all__ = ["CatCTRPool"]
+
+_FLC_CAT_CTR_FIT_TRANSFORM: Any = None
+_FLC_CAT_CTR_TRANSFORM: Any = None
+_FLC_CAT_CTR_POOL_GET_INFO: Any = None
+_FLC_CAT_CTR_POOL_FREE: Any = None
+_FLC_CAT_CTR_POOL_TO_STRING: Any = None
+_FLC_CAT_CTR_POOL_FROM_STRING: Any = None
+
+if environ.get("FALCATA_BUILD_DOC", "False") != "True":
+    _FLC_CAT_CTR_FIT_TRANSFORM = ctypes.CFUNCTYPE(
+        ctypes.c_int,
+        ctypes.c_void_p,  # data
+        ctypes.c_int,  # data_type
+        ctypes.c_int64,  # nrow
+        ctypes.c_int32,  # ncol
+        ctypes.c_int,  # is_row_major
+        ctypes.c_void_p,  # cat_cols
+        ctypes.c_int32,  # num_cat_cols
+        ctypes.c_void_p,  # y
+        ctypes.c_void_p,  # sample_weight
+        ctypes.c_void_p,  # fold_ids
+        ctypes.c_int,  # max_order
+        ctypes.c_int,  # max_pairs
+        ctypes.c_void_p,  # priors
+        ctypes.c_int,  # num_priors
+        ctypes.c_int,  # n_perms
+        ctypes.c_uint64,  # seed
+        ctypes.c_int,  # num_threads
+        ctypes.c_int,  # out_dtype
+        ctypes.c_int,  # copy_orig
+        ctypes.c_void_p,  # out_ctr
+        ctypes.c_int64,  # out_ctr_len
+        ctypes.POINTER(ctypes.c_int32),  # out_num_cols
+        ctypes.POINTER(ctypes.c_void_p),  # out_pool
+    )(("FLC_CatCTRFitTransform", _LIB))
+    _FLC_CAT_CTR_TRANSFORM = ctypes.CFUNCTYPE(
+        ctypes.c_int,
+        ctypes.c_void_p,  # pool_handle
+        ctypes.c_void_p,  # data
+        ctypes.c_int,  # data_type
+        ctypes.c_int64,  # nrow
+        ctypes.c_int32,  # ncol
+        ctypes.c_int,  # is_row_major
+        ctypes.c_int,  # copy_orig
+        ctypes.c_int,  # out_dtype
+        ctypes.c_void_p,  # out
+        ctypes.c_int,  # num_threads
+    )(("FLC_CatCTRTransform", _LIB))
+    _FLC_CAT_CTR_POOL_GET_INFO = ctypes.CFUNCTYPE(
+        ctypes.c_int,
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_int32),
+        ctypes.POINTER(ctypes.c_int32),
+        ctypes.POINTER(ctypes.c_int32),
+        ctypes.POINTER(ctypes.c_int64),
+    )(("FLC_CatCTRPoolGetInfo", _LIB))
+    _FLC_CAT_CTR_POOL_FREE = ctypes.CFUNCTYPE(
+        ctypes.c_int,
+        ctypes.c_void_p,
+    )(("FLC_CatCTRPoolFree", _LIB))
+    _FLC_CAT_CTR_POOL_TO_STRING = ctypes.CFUNCTYPE(
+        ctypes.c_int,
+        ctypes.c_void_p,
+        ctypes.c_int64,
+        ctypes.POINTER(ctypes.c_int64),
+        ctypes.c_char_p,
+    )(("FLC_CatCTRPoolToString", _LIB))
+    _FLC_CAT_CTR_POOL_FROM_STRING = ctypes.CFUNCTYPE(
+        ctypes.c_int,
+        ctypes.c_char_p,
+        ctypes.POINTER(ctypes.c_void_p),
+    )(("FLC_CatCTRPoolFromString", _LIB))
+
+
+def _encode_dataframe_for_ctr(
+    df: Any,
+    *,
+    pandas_categorical: Optional[List[Tuple[int, List[Any]]]] = None,
+) -> Tuple[np.ndarray, List[int], List[Tuple[int, List[Any]]]]:
+    """Convert a DataFrame to a float64 matrix with categorical columns encoded as 0-based codes (-1 -> NaN)."""
+    nrow = len(df)
+    ncol = df.shape[1]
+    mat = np.empty((nrow, ncol), dtype=np.float64)
+    cat_indices: List[int] = []
+    recorded_cats: List[Tuple[int, List[Any]]] = []
+    cat_map: Dict[int, List[Any]] = dict(pandas_categorical) if pandas_categorical is not None else {}
+
+    for j in range(ncol):
+        s = df.iloc[:, j]
+        if str(s.dtype) == "category":
+            cat_indices.append(j)
+            if pandas_categorical is None:
+                cats = list(s.cat.categories)
+                codes = s.cat.codes.to_numpy(dtype=np.float64, copy=False)
+                recorded_cats.append((j, cats))
+            else:
+                expected = cat_map.get(j)
+                if expected is not None and list(s.cat.categories) != expected:
+                    codes = s.cat.set_categories(expected).cat.codes.to_numpy(dtype=np.float64, copy=False)
+                else:
+                    codes = s.cat.codes.to_numpy(dtype=np.float64, copy=False)
+            # Negative codes (-1 for NaN / unseen category) map to NaN, matching Dataset/_data_from_pandas.
+            mat[:, j] = np.where(codes >= 0.0, codes, np.nan)
+        else:
+            mat[:, j] = s.to_numpy(dtype=np.float64, na_value=np.nan)
+    return (
+        np.ascontiguousarray(mat, dtype=np.float64),
+        cat_indices,
+        (recorded_cats if pandas_categorical is None else list(pandas_categorical)),
+    )
+
+
+class CatCTRPool:
+    """Native CatBoost-style 1-way and 2-way categorical CTR & combination pool.
+
+    Parameters
+    ----------
+    max_order : int, default=2
+        Maximum categorical combination order (1 for 1-way only, 2 for 1-way + 2-way pairs).
+    max_pairs : int, default=45
+        Maximum number of 2-way pairs to construct when ``max_order >= 2``.
+    priors : sequence of float, default=(1.0, 10.0)
+        Smoothing priors for ``(sum_y + prior * global_prior) / (count + prior)``.
+    n_perms : int, default=1
+        Number of random permutations for CatBoost Ordered Target Statistics when ``fold_ids`` is ``None``
+        (default 1, matching CatBoost's single causal permutation to avoid multi-permutation LOO leakage).
+    seed : int, default=0
+        Random seed for OTS permutations.
+    num_threads : int, default=0
+        OpenMP thread count (0 uses Falcata default).
+    """
+
+    def __init__(
+        self,
+        *,
+        max_order: int = 2,
+        max_pairs: int = 45,
+        priors: Sequence[float] = (1.0, 10.0),
+        n_perms: int = 1,
+        seed: int = 0,
+        num_threads: int = 0,
+    ) -> None:
+        if max_order not in (1, 2):
+            raise ValueError(f"max_order must be 1 or 2, got {max_order}")
+        if max_pairs < 0:
+            raise ValueError(f"max_pairs must be >= 0, got {max_pairs}")
+        if n_perms < 1:
+            raise ValueError(f"n_perms must be >= 1, got {n_perms}")
+        priors_tuple = tuple(float(p) for p in priors)
+        if not priors_tuple or any((not np.isfinite(p) or p <= 0.0) for p in priors_tuple):
+            raise ValueError(f"priors must be non-empty positive finite numbers, got {priors!r}")
+        self.max_order = int(max_order)
+        self.max_pairs = int(max_pairs)
+        self.priors = priors_tuple
+        self.n_perms = int(n_perms)
+        self.seed = int(seed)
+        self.num_threads = int(num_threads)
+
+        self._handle: Optional[ctypes.c_void_p] = None
+        self.num_raw_features_: int = 0
+        self.num_ctr_features_: int = 0
+        self.num_specs_: int = 0
+        self.total_entries_: int = 0
+        self.categorical_cols_: List[int] = []
+        self._pandas_categorical: Optional[List[Tuple[int, List[Any]]]] = None
+        self._input_columns: Optional[List[Any]] = None
+
+    def _free_handle(self) -> None:
+        handle = getattr(self, "_handle", None)
+        if handle is not None and _FLC_CAT_CTR_POOL_FREE is not None:
+            _FLC_CAT_CTR_POOL_FREE(handle)
+        self._handle = None
+
+    def __del__(self) -> None:
+        self._free_handle()
+
+    def _refresh_info(self) -> None:
+        if self._handle is None:
+            self.num_raw_features_ = 0
+            self.num_ctr_features_ = 0
+            self.num_specs_ = 0
+            self.total_entries_ = 0
+            return
+        n_raw = ctypes.c_int32(0)
+        n_ctr = ctypes.c_int32(0)
+        n_specs = ctypes.c_int32(0)
+        total_entries = ctypes.c_int64(0)
+        _safe_call(
+            _FLC_CAT_CTR_POOL_GET_INFO(
+                self._handle,
+                ctypes.byref(n_raw),
+                ctypes.byref(n_ctr),
+                ctypes.byref(n_specs),
+                ctypes.byref(total_entries),
+            )
+        )
+        self.num_raw_features_ = int(n_raw.value)
+        self.num_ctr_features_ = int(n_ctr.value)
+        self.num_specs_ = int(n_specs.value)
+        self.total_entries_ = int(total_entries.value)
+
+    @property
+    def ctr_feature_names_(self) -> List[str]:
+        """Synthetic column names for the appended CTR columns."""
+        return [f"__cat_ctr_{i}" for i in range(self.num_ctr_features_)]
+
+    def fit_transform(
+        self,
+        X: Any,
+        y: Any,
+        *,
+        categorical_cols: Optional[Sequence[Union[int, str]]] = None,
+        sample_weight: Optional[Any] = None,
+        fold_ids: Optional[Any] = None,
+        copy_orig: bool = True,
+        dtype: Any = np.float32,
+    ) -> Any:
+        """Fit the native C++ CTR pool and return transformed training features.
+
+        When ``fold_ids`` is provided, training rows receive strictly out-of-fold CTR statistics
+        (zero target leakage across folds). When ``fold_ids`` is ``None``, training rows receive
+        multi-permutation CatBoost Ordered Target Statistics.
+        """
+        is_df = PANDAS_INSTALLED and isinstance(X, pd_DataFrame)
+        if is_df:
+            X_mat, detected_cats, recorded_cats = _encode_dataframe_for_ctr(X)
+            if categorical_cols is not None:
+                col_pos = {c: idx for idx, c in enumerate(X.columns)}
+                cat_idx = [col_pos[c] if isinstance(c, str) else int(c) for c in categorical_cols]
+            else:
+                cat_idx = detected_cats
+            self._pandas_categorical = recorded_cats
+            self._input_columns = list(X.columns)
+        else:
+            raw_arr = np.asarray(X)
+            if raw_arr.ndim != 2:
+                raise ValueError(f"X must be 2-D, got shape {raw_arr.shape}")
+            # Keep float32 only when input is already float32; promote int32/int64/float64 to float64
+            # so integer category IDs >= 2^24 are never rounded before key encoding.
+            X_mat = np.ascontiguousarray(raw_arr, dtype=np.float32 if raw_arr.dtype == np.float32 else np.float64)
+            if categorical_cols is None:
+                raise ValueError("categorical_cols must be provided when X is not a pandas DataFrame.")
+            cat_idx = [int(c) for c in categorical_cols]
+            self._pandas_categorical = None
+            self._input_columns = None
+
+        if not cat_idx:
+            raise ValueError("CatCTRPool requires at least one categorical column.")
+
+        nrow, ncol = X_mat.shape
+        y_arr = np.ascontiguousarray(np.asarray(y, dtype=np.float64).ravel())
+        if y_arr.shape[0] != nrow:
+            raise ValueError(f"y length ({y_arr.shape[0]}) != X rows ({nrow})")
+
+        sw_arr: Optional[np.ndarray] = None
+        sw_ptr = ctypes.c_void_p(0)
+        if sample_weight is not None:
+            sw_arr = np.ascontiguousarray(np.asarray(sample_weight, dtype=np.float64).ravel())
+            if sw_arr.shape[0] != nrow:
+                raise ValueError(f"sample_weight length ({sw_arr.shape[0]}) != X rows ({nrow})")
+            sw_ptr = ctypes.c_void_p(int(sw_arr.ctypes.data))
+
+        fids_arr: Optional[np.ndarray] = None
+        fids_ptr = ctypes.c_void_p(0)
+        if fold_ids is not None:
+            fids_i64 = np.asarray(fold_ids).ravel()
+            if fids_i64.shape[0] != nrow:
+                raise ValueError(f"fold_ids length ({fids_i64.shape[0]}) != X rows ({nrow})")
+            if fids_i64.size > 0 and (int(fids_i64.min()) < 0 or int(fids_i64.max()) > 255):
+                raise ValueError("fold_ids values must lie in [0, 255]")
+            fids_arr = np.ascontiguousarray(fids_i64, dtype=np.uint8)
+            fids_ptr = ctypes.c_void_p(int(fids_arr.ctypes.data))
+
+        cat_arr = np.ascontiguousarray(sorted(set(cat_idx)), dtype=np.int32)
+        priors_arr = np.ascontiguousarray(self.priors, dtype=np.float64)
+        in_dtype = _C_API_DTYPE_FLOAT64 if X_mat.dtype == np.float64 else _C_API_DTYPE_FLOAT32
+        np_out_dtype = np.dtype(dtype)
+        if np_out_dtype == np.dtype(np.float64):
+            c_out_dtype = _C_API_DTYPE_FLOAT64
+        elif np_out_dtype == np.dtype(np.float32):
+            c_out_dtype = _C_API_DTYPE_FLOAT32
+        else:
+            raise ValueError(f"dtype must be float32 or float64, got {dtype!r}")
+
+        # Pre-compute expected CTR feature count so we allocate output buffer once.
+        n_cats = len(cat_arr)
+        n_pairs = min(self.max_pairs, n_cats * (n_cats - 1) // 2) if self.max_order >= 2 else 0
+        n_specs = n_cats + n_pairs
+        n_ctr = n_specs * (1 + len(priors_arr))
+        # For DataFrames, emit CTR columns only and pd.concat onto X to preserve category dtypes!
+        c_copy_orig = 0 if is_df else (1 if copy_orig else 0)
+        out_cols = (ncol + n_ctr) if c_copy_orig else n_ctr
+        out_buf = np.empty((nrow, out_cols), dtype=np_out_dtype)
+
+        self._free_handle()
+        new_handle = ctypes.c_void_p(0)
+        out_num_cols = ctypes.c_int32(0)
+        _safe_call(
+            _FLC_CAT_CTR_FIT_TRANSFORM(
+                ctypes.c_void_p(int(X_mat.ctypes.data)),
+                ctypes.c_int(in_dtype),
+                ctypes.c_int64(nrow),
+                ctypes.c_int32(ncol),
+                ctypes.c_int(1),
+                ctypes.c_void_p(int(cat_arr.ctypes.data)),
+                ctypes.c_int32(n_cats),
+                ctypes.c_void_p(int(y_arr.ctypes.data)),
+                sw_ptr,
+                fids_ptr,
+                ctypes.c_int(self.max_order),
+                ctypes.c_int(self.max_pairs),
+                ctypes.c_void_p(int(priors_arr.ctypes.data)),
+                ctypes.c_int(len(priors_arr)),
+                ctypes.c_int(self.n_perms),
+                ctypes.c_uint64(self.seed),
+                ctypes.c_int(self.num_threads),
+                ctypes.c_int(c_out_dtype),
+                ctypes.c_int(c_copy_orig),
+                ctypes.c_void_p(int(out_buf.ctypes.data)),
+                ctypes.c_int64(out_buf.size),
+                ctypes.byref(out_num_cols),
+                ctypes.byref(new_handle),
+            )
+        )
+        self._handle = new_handle
+        self.categorical_cols_ = [int(c) for c in cat_arr]
+        self._refresh_info()
+
+        actual_out_cols = int(out_num_cols.value)
+        if actual_out_cols != out_cols:
+            # Constant categorical columns may skip 2-way pairs in C++; C++ writes tightly packed
+            # with stride actual_out_cols <= out_cols.
+            out_buf = np.ascontiguousarray(out_buf.ravel()[: nrow * actual_out_cols].reshape(nrow, actual_out_cols))
+
+        if is_df:
+            ctr_df = pd_DataFrame(out_buf, index=X.index, columns=self.ctr_feature_names_)
+            if not copy_orig:
+                return ctr_df
+            import pandas as pd  # noqa: PLC0415
+
+            return pd.concat([X, ctr_df], axis=1)
+        return out_buf
+
+    def transform(
+        self,
+        X: Any,
+        *,
+        copy_orig: bool = True,
+        dtype: Any = np.float32,
+    ) -> Any:
+        """Transform rows using the fitted full-dataset CTR lookup tables natively in C++."""
+        if self._handle is None:
+            raise FalcataError("CatCTRPool must be fitted before calling transform().")
+        is_df = PANDAS_INSTALLED and isinstance(X, pd_DataFrame)
+        if is_df:
+            X_mat, _, _ = _encode_dataframe_for_ctr(X, pandas_categorical=self._pandas_categorical)
+        else:
+            raw_arr = np.asarray(X)
+            if raw_arr.ndim != 2:
+                raise ValueError(f"X must be 2-D, got shape {raw_arr.shape}")
+            # Keep float32 only when input is already float32; promote int32/int64/float64 to float64
+            # so integer category IDs >= 2^24 are never rounded before key encoding.
+            X_mat = np.ascontiguousarray(raw_arr, dtype=np.float32 if raw_arr.dtype == np.float32 else np.float64)
+
+        nrow, ncol = X_mat.shape
+        if ncol < self.num_raw_features_:
+            raise ValueError(f"Expected at least {self.num_raw_features_} columns, got {ncol}")
+        in_dtype = _C_API_DTYPE_FLOAT64 if X_mat.dtype == np.float64 else _C_API_DTYPE_FLOAT32
+        np_out_dtype = np.dtype(dtype)
+        if np_out_dtype == np.dtype(np.float64):
+            c_out_dtype = _C_API_DTYPE_FLOAT64
+        elif np_out_dtype == np.dtype(np.float32):
+            c_out_dtype = _C_API_DTYPE_FLOAT32
+        else:
+            raise ValueError(f"dtype must be float32 or float64, got {dtype!r}")
+
+        c_copy_orig = 0 if is_df else (1 if copy_orig else 0)
+        out_cols = (self.num_raw_features_ + self.num_ctr_features_) if c_copy_orig else self.num_ctr_features_
+        out_buf = np.empty((nrow, out_cols), dtype=np_out_dtype)
+        if nrow > 0:
+            _safe_call(
+                _FLC_CAT_CTR_TRANSFORM(
+                    self._handle,
+                    ctypes.c_void_p(int(X_mat.ctypes.data)),
+                    ctypes.c_int(in_dtype),
+                    ctypes.c_int64(nrow),
+                    ctypes.c_int32(ncol),
+                    ctypes.c_int(1),
+                    ctypes.c_int(c_copy_orig),
+                    ctypes.c_int(c_out_dtype),
+                    ctypes.c_void_p(int(out_buf.ctypes.data)),
+                    ctypes.c_int(self.num_threads),
+                )
+            )
+        if is_df:
+            ctr_df = pd_DataFrame(out_buf, index=X.index, columns=self.ctr_feature_names_)
+            if not copy_orig:
+                return ctr_df
+            import pandas as pd  # noqa: PLC0415
+
+            return pd.concat([X, ctr_df], axis=1)
+        return out_buf
+
+    def to_string(self) -> str:
+        """Serialize this fitted CatCTRPool to UTF-8 text."""
+        if self._handle is None:
+            raise FalcataError("CatCTRPool must be fitted before serialization.")
+        req_len = ctypes.c_int64(0)
+        _safe_call(_FLC_CAT_CTR_POOL_TO_STRING(self._handle, ctypes.c_int64(0), ctypes.byref(req_len), None))
+        buf = ctypes.create_string_buffer(int(req_len.value))
+        _safe_call(_FLC_CAT_CTR_POOL_TO_STRING(self._handle, ctypes.c_int64(req_len.value), ctypes.byref(req_len), buf))
+        return buf.value.decode("utf-8")
+
+    @classmethod
+    def from_string(cls, text: str) -> "CatCTRPool":
+        """Deserialize a CatCTRPool from UTF-8 text produced by :meth:`to_string`."""
+        pool = cls()
+        new_handle = ctypes.c_void_p(0)
+        _safe_call(_FLC_CAT_CTR_POOL_FROM_STRING(text.encode("utf-8"), ctypes.byref(new_handle)))
+        pool._handle = new_handle
+        pool._refresh_info()
+        return pool
+
+    def save(self, path: Union[str, Path]) -> None:
+        """Save this fitted CatCTRPool to a text file."""
+        Path(path).write_text(self.to_string(), encoding="utf-8")
+
+    @classmethod
+    def load(cls, path: Union[str, Path]) -> "CatCTRPool":
+        """Load a CatCTRPool saved by :meth:`save`."""
+        return cls.from_string(Path(path).read_text(encoding="utf-8"))
+
+    def __getstate__(self) -> Dict[str, Any]:
+        state = self.__dict__.copy()
+        state["_handle"] = None
+        state["_serialized_pool"] = self.to_string() if self._handle is not None else None
+        return state
+
+    def __setstate__(self, state: Dict[str, Any]) -> None:
+        serialized = state.pop("_serialized_pool", None)
+        self.__dict__.update(state)
+        self._handle = None
+        if serialized is not None:
+            new_handle = ctypes.c_void_p(0)
+            _safe_call(_FLC_CAT_CTR_POOL_FROM_STRING(serialized.encode("utf-8"), ctypes.byref(new_handle)))
+            self._handle = new_handle
+            self._refresh_info()

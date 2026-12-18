@@ -763,6 +763,7 @@ set(
       src/boosting/sample_strategy.cpp
       src/boosting/ensemble_imbalance.cpp
       src/io/bin.cpp
+      src/io/cat_ctr_transform.cpp
       src/io/config_auto.cpp
       src/io/config.cpp
       src/io/dense_bin.cpp
@@ -882,6 +883,7 @@ set(
       src/treelearner/cuda/cuda_linear_gram_ozaki2.cu
       src/treelearner/cuda/cuda_single_gpu_tree_learner.cu
       src/treelearner/cuda/cuda_tomek_links.cu
+      src/io/cuda/cuda_cat_ctr_transform.cu
       src/io/cuda/cuda_column_data.cu
       src/io/cuda/cuda_dense_binner.cu
       src/io/cuda/cuda_oblique_transform.cu
@@ -948,6 +950,7 @@ set(
   API_SOURCES
     src/c_api_dataset.cpp
     src/c_api_predict.cpp
+    src/c_api_cat_ctr.cpp
     src/c_api_oblique.cpp
     src/c_api.cpp
     src/compressor/auto_compressor.cpp
@@ -1299,6 +1302,7 @@ if(BUILD_CPP_TEST)
       tests/cpp_tests/test_embedded_oblique_booster.cpp
       tests/cpp_tests/test_ensemble_imbalance.cpp
       tests/cpp_tests/test_ensemble_selector.cpp
+      tests/cpp_tests/test_cat_ctr_pool.cpp
       tests/cpp_tests/test_vector_df_and_ensemble_cpu.cpp
       tests/cpp_tests/test_partition_leaf_predictions.cpp
       tests/cpp_tests/test_predict_batch_leaf_index.cpp

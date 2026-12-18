@@ -282,6 +282,12 @@ def train(
         predictor = _InnerPredictor.from_booster(booster=init_model, pred_parameter=dict(init_model.params, **params))
 
     if predictor is not None:
+        if predictor.has_cat_ctr_pool:
+            raise FalcataError(
+                "Continuing training via init_model is not supported directly on a Booster with an embedded CatCTR "
+                "pool; call clear_cat_ctr_pool() on a copy, train on the transformed features, and re-attach with "
+                "set_cat_ctr_pool()."
+            )
         if predictor.has_oblique_pool:
             raise FalcataError(
                 "Continuing training via init_model is not supported directly on a Booster with an embedded oblique "

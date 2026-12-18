@@ -2566,6 +2566,13 @@ class _InnerPredictor:
         return out_cur_iter.value
 
     @property
+    def has_cat_ctr_pool(self) -> bool:
+        """Return True if this predictor has an embedded CatBoost CTR pool."""
+        out_has = ctypes.c_int(0)
+        _safe_call(_LIB.FLC_BoosterHasCatCTRPool(self._handle, ctypes.byref(out_has), None, None))
+        return out_has.value != 0
+
+    @property
     def has_oblique_pool(self) -> bool:
         """Return True if this predictor has an embedded oblique projection pool."""
         out_has = ctypes.c_int(0)
@@ -7875,6 +7882,11 @@ class Booster:
             # below would otherwise fail with an opaque metadata-inconsistency
             # error
             raise FalcataError("refit() is unsupported for vector-leaf models.")
+        if self.has_cat_ctr_pool:
+            raise FalcataError(
+                "refit() is not supported directly on a Booster with an embedded CatCTR pool; "
+                "call clear_cat_ctr_pool(), refit on the transformed features, and re-attach with set_cat_ctr_pool()."
+            )
         if self.has_oblique_pool:
             raise FalcataError(
                 "refit() is not supported directly on a Booster with an embedded oblique pool; "
@@ -8053,6 +8065,57 @@ class Booster:
             )
         )
         return out_num_feature.value
+
+    @property
+    def has_cat_ctr_pool(self) -> bool:
+        """Whether this Booster has an embedded native CatBoost-style categorical CTR pool."""
+        has_pool = ctypes.c_int(0)
+        _safe_call(_LIB.FLC_BoosterHasCatCTRPool(self._handle, ctypes.byref(has_pool), None, None))
+        return bool(has_pool.value)
+
+    def cat_ctr_pool_info(self) -> Optional[Tuple[int, int]]:
+        """Return ``(num_raw_features, num_ctr_features)`` if a CatCTR pool is embedded, else ``None``."""
+        has_pool = ctypes.c_int(0)
+        num_raw = ctypes.c_int32(0)
+        num_ctr = ctypes.c_int32(0)
+        _safe_call(
+            _LIB.FLC_BoosterHasCatCTRPool(
+                self._handle,
+                ctypes.byref(has_pool),
+                ctypes.byref(num_raw),
+                ctypes.byref(num_ctr),
+            )
+        )
+        if not has_pool.value:
+            return None
+        return (int(num_raw.value), int(num_ctr.value))
+
+    def set_cat_ctr_pool(self, pool: Any) -> "Booster":
+        """Embed a fitted ``CatCTRPool`` natively inside this C++ Booster.
+
+        Once attached, ``predict()`` on CPU and CUDA accepts raw ``num_raw_features`` input
+        columns directly (NumPy, pandas DataFrames with categoricals, CuPy/PyTorch CUDA
+        tensors, CSR/CSC) and computes 1-way & 2-way CTR lookup tables natively in C++/CUDA
+        before any embedded oblique pool. Persists across ``save_model()`` (text & ``.falb``),
+        ``model_to_string()``, and pickling.
+        """
+        handle = getattr(pool, "_handle", None) if pool is not None else None
+        if pool is not None and handle is None:
+            raise FalcataError("CatCTRPool must be fitted before attaching to a Booster.")
+        _safe_call(
+            _LIB.FLC_BoosterSetCatCTRPool(
+                self._handle,
+                handle if handle is not None else ctypes.c_void_p(0),
+            )
+        )
+        self._clear_fast_predict_cache()
+        return self
+
+    def clear_cat_ctr_pool(self) -> "Booster":
+        """Remove any embedded CatBoost CTR pool from this Booster."""
+        _safe_call(_LIB.FLC_BoosterSetCatCTRPool(self._handle, ctypes.c_void_p(0)))
+        self._clear_fast_predict_cache()
+        return self
 
     @property
     def has_oblique_pool(self) -> bool:

@@ -1458,6 +1458,9 @@ class FalcataModel(_FalcataModelBase):
         """:obj:`int`: The number of features of fitted model."""
         if not self.__sklearn_is_fitted__():
             raise FalcataNotFittedError("No n_features found. Need to call fit beforehand.")
+        ctr_info = self._Booster.cat_ctr_pool_info() if self._Booster is not None else None
+        if ctr_info is not None:
+            return ctr_info[0]
         pool_info = self._Booster.oblique_pool_info() if self._Booster is not None else None
         return pool_info[0] if pool_info is not None else self._n_features
 
@@ -1466,6 +1469,9 @@ class FalcataModel(_FalcataModelBase):
         """:obj:`int`: The number of features of fitted model."""
         if not self.__sklearn_is_fitted__():
             raise FalcataNotFittedError("No n_features_in found. Need to call fit beforehand.")
+        ctr_info = self._Booster.cat_ctr_pool_info() if self._Booster is not None else None
+        if ctr_info is not None:
+            return ctr_info[0]
         pool_info = self._Booster.oblique_pool_info() if self._Booster is not None else None
         return pool_info[0] if pool_info is not None else self._n_features_in
 
