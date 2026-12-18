@@ -17,6 +17,8 @@
 #include <string>
 #include <vector>
 
+#include "embedded_transform.hpp"
+
 namespace Falcata {
 
 class GBDT;
@@ -141,6 +143,7 @@ class QuickScorerModel {
   std::unique_ptr<ObjectiveFunction> objective_;
   std::vector<QuickScorerBlock> blocks_;
   QuickScorerStats stats_;
+  EmbeddedFeatureTransform embedded_transform_;
 };
 
 std::unique_ptr<QuickScorerModel> CompressQuickScorer(

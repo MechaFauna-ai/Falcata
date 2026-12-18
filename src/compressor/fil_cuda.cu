@@ -286,6 +286,7 @@ std::unique_ptr<FilGpuModel> CompileFilGpu(const GBDT& gbdt, FilStats* out_stats
   auto model = std::unique_ptr<FilGpuModel>(new FilGpuModel());
   CudaCheck(cudaGetDevice(&model->device_id_), "cudaGetDevice");
   model->num_features_ = num_features;
+  model->embedded_transform_.InitFromBoosting(gbdt, num_features);
   model->average_divisor_ = (GBDTAccess::AverageOutput(gbdt) && T > 0) ? static_cast<double>(T) : 1.0;
   if (GBDTAccess::Objective(gbdt) != nullptr) {
     model->objective_str_ = GBDTAccess::Objective(gbdt)->ToString();
@@ -398,8 +399,11 @@ void FilGpuModel::PredictFloat32(const float* host_data,
                                  bool raw_score,
                                  double* host_out) const {
   if (num_rows <= 0) return;
-  if (num_cols < num_features_) {
-    Log::Fatal("FIL GPU predict: input has %d columns, expected at least %d.", num_cols, num_features_);
+  std::vector<float> expanded;
+  if (embedded_transform_.ResolveAndValidate(num_cols, "FIL GPU predict")) {
+    embedded_transform_.ExpandMatrixFloat(host_data, num_rows, num_cols, 0, &expanded);
+    host_data = expanded.data();
+    num_cols = num_features_;
   }
   std::lock_guard<std::mutex> lock(predict_mu_);
   ScopedCudaDevice dev_guard(device_id_, true);
@@ -450,8 +454,11 @@ double FilGpuModel::BenchmarkDeviceKernelMs(const float* host_data,
                                             int repeats,
                                             double* host_out) const {
   if (num_rows <= 0) return 0.0;
-  if (num_cols < num_features_) {
-    Log::Fatal("FIL GPU benchmark: input has %d columns, expected at least %d.", num_cols, num_features_);
+  std::vector<float> expanded;
+  if (embedded_transform_.ResolveAndValidate(num_cols, "FIL GPU benchmark")) {
+    embedded_transform_.ExpandMatrixFloat(host_data, num_rows, num_cols, 0, &expanded);
+    host_data = expanded.data();
+    num_cols = num_features_;
   }
   std::lock_guard<std::mutex> lock(predict_mu_);
   ScopedCudaDevice dev_guard(device_id_, true);

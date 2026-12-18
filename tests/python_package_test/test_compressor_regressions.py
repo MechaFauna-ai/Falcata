@@ -601,3 +601,91 @@ def test_sklearn_dynamic_coo_sparse_and_manual_compress_pickle() -> None:
         np.testing.assert_allclose(cm_loaded.predict(X[:20]), cm.predict(X[:20]), atol=1e-12, rtol=1e-12)
         ens_loaded = pickle.loads(pickle.dumps(ens))
         np.testing.assert_allclose(ens_loaded.predict(X[:20]), ens.predict(X[:20]), atol=1e-12, rtol=1e-12)
+
+
+def test_direct_compressors_with_embedded_oblique_and_cat_ctr_pools() -> None:
+    """lossless-encoding, quickscorer, v-quickscorer, rapidscorer, and FIL must expand embedded pools transparently."""
+    from falcata.cat_ctr import CatCTRPool  # noqa: PLC0415
+    from falcata.compressor import LosslessEncodedModel  # noqa: PLC0415
+    from falcata.diverse_ensemble import ObliquePool  # noqa: PLC0415
+
+    rng = np.random.default_rng(77)
+    n_rows = 300
+    X_raw = rng.normal(size=(n_rows, 6)).astype(np.float32)
+    X_raw[:, 4] = rng.integers(0, 6, size=n_rows).astype(np.float32)
+    X_raw[:, 5] = rng.integers(0, 4, size=n_rows).astype(np.float32)
+    y = ((X_raw[:, 0] + 0.8 * X_raw[:, 1] + 0.5 * (X_raw[:, 4] == 2)) > 0.3).astype(np.float32)
+
+    X_tr, X_te = X_raw[:220], X_raw[220:]
+    y_tr = y[:220]
+
+    # Case 1: Embedded ObliquePool only
+    obq = ObliquePool(12, seed=42).fit(X_tr)
+    X_tr_obq = obq.transform(X_tr)
+    X_te_obq = obq.transform(X_te)
+    bst_obq = flc.train(
+        {
+            "objective": "binary",
+            "num_leaves": 15,
+            "max_depth": 4,
+            "learning_rate": 0.1,
+            "verbose": -1,
+            "num_threads": 2,
+        },
+        flc.Dataset(X_tr_obq, label=y_tr),
+        num_boost_round=12,
+    )
+    bst_obq.set_oblique_pool(obq)
+
+    # Case 2: Composed CatCTRPool + ObliquePool
+    ctr = CatCTRPool(max_order=2, max_pairs=4, seed=42)
+    X_tr_ctr = ctr.fit_transform(X_tr, y_tr, categorical_cols=[4, 5])
+    X_te_ctr = ctr.transform(X_te)
+    obq2 = ObliquePool(10, seed=7).fit(X_tr_ctr)
+    X_tr_both = obq2.transform(X_tr_ctr)
+    X_te_both = obq2.transform(X_te_ctr)
+    bst_both = flc.train(
+        {
+            "objective": "binary",
+            "num_leaves": 15,
+            "max_depth": 4,
+            "learning_rate": 0.1,
+            "verbose": -1,
+            "num_threads": 2,
+        },
+        flc.Dataset(X_tr_both, label=y_tr),
+        num_boost_round=12,
+    )
+    bst_both.set_oblique_pool(obq2)
+    bst_both.set_cat_ctr_pool(ctr)
+
+    direct_methods = ["lossless-encoding", "quickscorer", "v-quickscorer", "rapidscorer", "optimal", "auto"]
+    if _has_cuda():
+        direct_methods.append("fil")
+
+    for label, bst, X_te_aug in (("oblique", bst_obq, X_te_obq), ("ctr+oblique", bst_both, X_te_both)):
+        ref = bst.predict(X_te)
+        ref_raw = bst.predict(X_te, raw_score=True)
+        for method in direct_methods:
+            cm = compress(bst, method)
+            pred_f32 = cm.predict(X_te)
+            pred_raw = cm.predict(X_te, raw_score=True)
+            atol = 0.0 if method == "lossless-encoding" else 1e-5
+            np.testing.assert_allclose(pred_f32, ref, atol=atol, rtol=1e-5, err_msg=f"{label}/{method} f32")
+            np.testing.assert_allclose(pred_raw, ref_raw, atol=atol, rtol=1e-5, err_msg=f"{label}/{method} raw")
+            if method in ("lossless-encoding", "quickscorer", "v-quickscorer", "rapidscorer"):
+                # float64 raw input must work cleanly across all direct CPU backends
+                np.testing.assert_allclose(
+                    cm.predict(X_te.astype(np.float64)), ref, atol=1e-5, rtol=1e-5, err_msg=f"{label}/{method} f64"
+                )
+            if method in ("quickscorer", "v-quickscorer", "rapidscorer"):
+                # Pre-expanded augmented input must also work cleanly in QuickScorer backends
+                np.testing.assert_allclose(
+                    cm.predict(X_te_aug), ref, atol=1e-5, rtol=1e-5, err_msg=f"{label}/{method} pre-expanded"
+                )
+            if method == "lossless-encoding":
+                reloaded = LosslessEncodedModel.from_bytes(cm.to_bytes())
+                np.testing.assert_allclose(reloaded.predict(X_te), ref, atol=0.0, rtol=0.0, err_msg=f"{label}/reload")
+            if method in ("quickscorer", "v-quickscorer", "rapidscorer", "fil"):
+                with pytest.raises(FalcataError, match="columns|features"):
+                    cm.predict(np.zeros((4, 3), dtype=np.float32))
