@@ -1483,6 +1483,25 @@ def _make_imbalanced(n: int = 3000, f: int = 8, *, minority: float = 0.05, seed:
     return X, y
 
 
+def test_imbalance_profile_native():
+    _, y = _make_imbalanced(n=2000, minority=0.04)
+    prof = flc.imbalance_profile(y)
+    assert prof.minority_rate == pytest.approx(0.04, abs=1e-3)
+    assert prof.minority_label == 1
+    assert prof.auto_ratio == pytest.approx(0.2, abs=5e-3)  # min(0.5, max(0.05, 5 * 0.04))
+    assert prof.is_imbalanced
+    flipped = flc.imbalance_profile(1.0 - y)
+    assert flipped.minority_label == 0
+    assert flipped.minority_rate == pytest.approx(prof.minority_rate)
+    assert not flc.imbalance_profile(y, threshold=0.03).is_imbalanced
+    w = np.where(y > 0.5, 6.0, 1.0)  # up-weight positives to ~20% of the weight
+    assert flc.imbalance_profile(y, sample_weight=w).minority_rate == pytest.approx(
+        0.04 * 6 / (0.04 * 6 + 0.96), abs=2e-3
+    )
+    with pytest.raises(flc.basic.FalcataError, match="threshold"):
+        flc.imbalance_profile(y, threshold=0.9)
+
+
 def test_balanced_ros_auto_ratio_matches_rus_and_validates():
     _, y = _make_imbalanced(n=2000, minority=0.04)
     assert flc.BalancedROS(ratio="auto").resolve_ratio(y) == pytest.approx(
@@ -1493,11 +1512,11 @@ def test_balanced_ros_auto_ratio_matches_rus_and_validates():
         flc.BalancedROS(ratio="balanced")
     mult = flc.build_row_mult(y, rows=flc.BalancedROS(ratio="auto", stochastic=False), seed=3)
     assert np.all(mult[y < 0.5] == 1)
-    # ratio = min(0.5, 5 * 0.04) = 0.2 -> each positive replicated ~ 0.2 * 1920 / 80 = 4.8 times on average
+    # auto ratio 0.2 -> each positive replicated 0.2 * n_neg / n_pos = 4.8 times on average (resolved natively)
     assert np.mean(mult[y > 0.5]) == pytest.approx(0.2 * np.sum(y < 0.5) / np.sum(y > 0.5), rel=0.05)
 
 
-def test_model_spec_rows_validation_and_imbalance_args():
+def test_model_spec_rows_validation_and_native_catalog():
     with pytest.raises(TypeError, match="ModelSpec.rows"):
         flc.ModelSpec(name="bad", rows="rus")
     with pytest.raises(ValueError, match="imbalance"):
@@ -1506,9 +1525,42 @@ def test_model_spec_rows_validation_and_imbalance_args():
         flc.DiverseEnsemble(task="regression", imbalance=True)
     with pytest.raises(ValueError, match="imbalance_threshold"):
         flc.DiverseEnsemble(imbalance_threshold=0.9)
-    names = {sp.name for sp in flc.imbalanced_diverse_specs("automl")}
-    assert {"gbdt_rus", "gbdt_ros", "gbdt_focal", "rf_rus", "gbdt_tomek_focal", "gbdt_is_unbalance"} <= names
     assert [len(flc.imbalanced_diverse_specs(p)) for p in ("fast", "standard", "automl")] == [4, 8, 11]
+    by_name = {sp.name: sp for sp in flc.imbalanced_diverse_specs("automl")}
+    assert by_name["gbdt_rus"].rows == flc.BalancedRUS(ratio="auto")
+    assert by_name["gbdt_ros"].rows == flc.BalancedROS(ratio="auto")
+    assert by_name["gbdt_focal"].params["objective"] == "focal"
+    assert by_name["gbdt_tomek_focal"].tomek
+    assert by_name["gbdt_is_unbalance"].params["is_unbalance"] is True
+    assert by_name["rf_rus"].params["boosting"] == "rf"
+    assert by_name["rf_rus"].num_boost_round == 250
+    assert by_name["rf_rus"].early_stopping_rounds == 0
+    assert by_name["gbdt_rus"].num_boost_round is None
+
+
+@pytest.mark.parametrize("device_type", ["cpu", pytest.param("cuda", marks=cuda_only)])
+@pytest.mark.parametrize(
+    "rows", [flc.BalancedRUS(ratio=0.25), flc.BalancedRUS(ratio="auto"), flc.BalancedROS(ratio=0.25)]
+)
+def test_ensemble_fold_ids_compose_with_row_policy_natively(device_type, rows):
+    """CV members with a RUS/ROS policy resample only their own training rows; OOF covers every row."""
+    X, y = _make_imbalanced(n=3000, minority=0.04, seed=41)
+    fids = (np.arange(len(y)) % 3).astype(np.uint8)
+    params = {"objective": "binary", "device_type": device_type, "num_leaves": 15, "learning_rate": 0.1, "verbose": -1}
+    ens = flc.Ensemble(params=params, members=flc.Bags(k=3, rows=rows, base_seed=5), num_boost_round=15).fit(
+        X, y, fold_ids=fids, return_oof=True, oof_raw_score=True
+    )
+    assert np.all(np.isfinite(ens.oof_predictions_))
+    for f in range(3):
+        train = fids != f
+        ratio = rows.resolve_ratio(y[train])  # "auto" from this member's training rows only
+        expected_prior = ratio / (1.0 + ratio)
+        assert ens.train_priors_[f] == pytest.approx(expected_prior, abs=0.03), (f, ens.train_priors_[f])
+    plain = flc.Ensemble(params=params, members=flc.Bags(k=3, base_seed=5), num_boost_round=15).fit(
+        X, y, fold_ids=fids, return_oof=True, oof_raw_score=True
+    )
+    assert plain.train_priors_[0] == pytest.approx(0.04, abs=0.005)
+    assert not np.allclose(plain.oof_predictions_, ens.oof_predictions_)
 
 
 @cuda_only
@@ -1537,9 +1589,8 @@ def test_diverse_ensemble_imbalance_auto_detection(minority, imbalance, expected
 
 
 @cuda_only
-def test_diverse_ensemble_resampled_spec_oof_covers_all_rows_and_matches_manual_ensemble():
-    """A RUS spec's training rows are resampled, but OOF is scored on every held-out row and matches
-    an Ensemble trained by hand with the same base_row_mult and fold masks."""
+def test_diverse_ensemble_resampled_spec_matches_hand_built_ensemble():
+    """A RUS spec trains exactly the CV members Ensemble(rows=..., fold_ids=...) trains by hand."""
     X, y = _make_imbalanced(n=2400, minority=0.06, seed=21)
     spec = flc.ModelSpec(
         name="gbdt_rus",
@@ -1556,12 +1607,6 @@ def test_diverse_ensemble_resampled_spec_oof_covers_all_rows_and_matches_manual_
         base_params={"cuda_plan": _DET_PLAN},
         seed=9,
     ).fit(X, y)
-    oof = ens.oof_raw_[:, 0]
-    assert np.all(np.isfinite(oof))
-
-    mult = flc.build_row_mult(y, rows=flc.BalancedRUS(ratio=0.25), seed=9 + 7919)
-    assert 0 < np.sum(mult == 0) < np.sum(y < 0.5)  # some majority rows dropped, no minority rows
-    assert np.all(mult[y > 0.5] == 1)
     params = {
         "objective": "binary",
         "device_type": "cuda",
@@ -1573,17 +1618,16 @@ def test_diverse_ensemble_resampled_spec_oof_covers_all_rows_and_matches_manual_
         "min_data_in_leaf": 5,
         "cuda_plan": _DET_PLAN,
     }
-    manual = flc.Ensemble(params=params, members=flc.Bags(k=3, base_seed=9), num_boost_round=25).fit(
-        X, y, fold_ids=ens.fold_ids_, base_row_mult=mult, return_oof=True, oof_raw_score=True
-    )
-    np.testing.assert_allclose(oof, manual.oof_predictions_, rtol=1e-12, atol=1e-12)
-    # Dropped majority rows still receive out-of-fold scores from the fold that held them out.
-    assert np.all(np.isfinite(oof[mult == 0]))
+    manual = flc.Ensemble(
+        params=params, members=flc.Bags(k=3, rows=flc.BalancedRUS(ratio=0.25), base_seed=9), num_boost_round=25
+    ).fit(X, y, fold_ids=ens.fold_ids_, return_oof=True, oof_raw_score=True)
+    np.testing.assert_allclose(ens.oof_raw_[:, 0], manual.oof_predictions_, rtol=1e-12, atol=1e-12)
+    assert np.all(np.isfinite(ens.oof_raw_[:, 0]))
 
 
 @cuda_only
 def test_diverse_ensemble_imbalance_by_family_matches_all_at_once():
-    """Focal / RUS / ROS / Tomek specs land in separate batched waves with identical OOF to by_family."""
+    """Focal / RUS / ROS / Tomek families give identical OOF in by_family and all_at_once batching."""
     X, y = _make_imbalanced(n=2000, minority=0.05, seed=31)
     common = {
         "preset": "standard",
@@ -1604,6 +1648,6 @@ def test_diverse_ensemble_imbalance_by_family_matches_all_at_once():
             np.testing.assert_allclose(a.oof_raw_[:, i], b.oof_raw_[:, i], rtol=1e-9, atol=1e-9, err_msg=name)
     labels = {a.family_stats_[i]["name"]: a.family_stats_[i]["imbalance"] for i in range(len(names))}
     assert labels["gbdt_rus"] == "rus(auto)"
-    assert labels["gbdt_tomek_focal"] == "tomek+focal(gamma=1.0)"
+    assert labels["gbdt_tomek_focal"] == "tomek+focal(gamma=1)"
     assert labels["gbdt_is_unbalance"] == "class_weight"
     np.testing.assert_allclose(a.predict(X[:100]), a.to_booster().predict(X[:100]), rtol=1e-11, atol=1e-11)

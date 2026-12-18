@@ -59,6 +59,19 @@ All policies use Falcata's stateless counter-based Philox4x32-10 RNG (exact CPU/
 | `flc.BalancedRUS(ratio=1.0)` | Keep all minority rows (`1`), subsample majority rows to target `n_min / n_maj = ratio`. Pass `ratio="auto"` for mild adaptive balancing (`min(0.5, max(0.05, 5 * minority_rate))`). | `{0, 1}` |
 | `flc.BalancedROS(ratio=1.0, stochastic=True)` | Keep all majority rows (`1`), replicate minority rows with integer multiplicities targeting `n_min / n_maj = ratio` (`1 + Poisson(M - 1)` when `stochastic=True`, or floor/ceil when `stochastic=False`). `ratio="auto"` uses the same mild adaptive target as `BalancedRUS`. | `1..255` |
 
+### Row policies with CV folds
+
+`flc.Ensemble` composes a row policy with CV `fold_ids` natively. Give every member the same policy with `Bags(rows=...)`, or one per member with `member_rows=[...]`:
+
+```python
+fold_ids = np.random.default_rng(0).integers(0, 5, size=len(y), dtype=np.uint8)
+ens = flc.Ensemble(params, members=flc.Bags(k=5, rows=flc.BalancedRUS(ratio="auto")), num_boost_round=300)
+ens.fit(X, y, fold_ids=fold_ids, early_stopping_rounds=30, return_oof=True)
+# member f trains on RUS-resampled rows outside fold f and is validated on all of fold f
+```
+
+In the C API, a member with `member_fold_ids[k] >= 0` is a CV member whatever its `member_row_policies[k]`. A RUS/ROS `member_row_params[k] <= 0` selects the auto ratio, and `FLC_BuildRowMult` accepts the same convention.
+
 You can also set or clear multiplicities dynamically on an existing `Booster`:
 
 ```python
@@ -202,11 +215,11 @@ for row in ens.selected_summary():   # which families/remedies the selector kept
     print(row["name"], row["imbalance"], round(row["weight"], 3))
 ```
 
-When the minority class makes up less than `imbalance_threshold` (default `0.15`) of the training rows, the standard zoo (GBDT, Extra-Trees GBDT, DART, RF, ERT, optional oblique trees) is extended with `flc.imbalanced_diverse_specs(preset)`: 4 (`fast`), 8 (`standard`) or 11 (`automl`) families that pair a tree type with one remedy, for example `gbdt_rus`, `gbdt_ros`, `gbdt_focal`, `rf_rus` (a balanced random forest), `ert_rus`, `gbdt_tomek_focal` and `gbdt_is_unbalance`. Pass `imbalance=True` to force it on, or `imbalance=False` to switch it off.
+When the minority class makes up less than `imbalance_threshold` (default `0.15`) of the training rows (measured natively, see `flc.imbalance_profile(y)` / `FLC_EnsembleImbalanceProfile`), the standard zoo (GBDT, Extra-Trees GBDT, DART, RF, ERT, optional oblique trees) is extended with `flc.imbalanced_diverse_specs(preset)`: 4 (`fast`), 8 (`standard`) or 11 (`automl`) families that pair a tree type with one remedy, for example `gbdt_rus`, `gbdt_ros`, `gbdt_focal`, `rf_rus` (a balanced random forest), `ert_rus`, `gbdt_tomek_focal` and `gbdt_is_unbalance`. The family catalog lives in the C++ core (`FLC_EnsembleImbalancedFamilies`), so every language binding trains the same families. Pass `imbalance=True` to force it on, or `imbalance=False` to switch it off.
 
 How it stays correct:
 
-- **Resampling only touches training rows.** Each family's RUS/ROS/Tomek mask is passed as `base_row_mult` and composed under the CV fold masks, so every held-out row is still scored. Out-of-fold predictions, early stopping and the selector all see the original class distribution.
+- **Resampling only touches training rows.** Each family's row policy is passed per CV member to the native trainer (`FLC_EnsembleTrainCUDAEx` / `FLC_EnsembleTrainCPUEx`), which applies it to that member's training rows only: RUS/ROS class counts and `ratio="auto"` come from the rows outside the held-out fold, and each fold draws independently. Held-out rows stay unresampled, so out-of-fold predictions, early stopping and the selector all see the original class distribution. Tomek cleaning is passed as `base_row_mult`.
 - **No recalibration step.** A resampled family's margins are shifted by a constant prior-odds offset. The `nn_logistic` selector fits one non-negative weight per family plus an intercept on those out-of-fold margins, which absorbs the offsets, so the compiled model predicts calibrated probabilities directly.
 - **Remedies that don't help are dropped.** A family with zero selector weight is pruned from the compiled `Booster`, so the extra families cost training time but no inference time unless they earn their place.
 

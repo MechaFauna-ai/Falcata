@@ -17,7 +17,7 @@ plug directly into ``Booster.set_row_mult(row_mult)`` or ``falcata.train(..., ro
 import ctypes
 import math
 from dataclasses import dataclass
-from typing import Any, Optional, Tuple, Union
+from typing import Any, NamedTuple, Optional, Tuple, Union
 
 import numpy as np
 
@@ -34,6 +34,8 @@ __all__ = [
     "find_tomek_links",
     "prior_odds_shift",
     "recalibrate_prior",
+    "ImbalanceProfile",
+    "imbalance_profile",
 ]
 
 # Policy IDs matching Falcata::RowMultPolicy in include/Falcata/utils/row_mult.hpp
@@ -80,18 +82,6 @@ class FoldMask:
             raise ValueError(f"holdout_fold must be in [0, 255], got {self.holdout_fold}")
 
 
-def _auto_balance_ratio(y: np.ndarray) -> float:
-    """Mild data-adaptive minority-to-majority target ``min(0.5, max(0.05, 5 * minority_rate))``."""
-    y_arr = np.asarray(y, dtype=np.float32).ravel()
-    if y_arr.size == 0:
-        return 1.0
-    pos_rate = float(np.mean(y_arr > 0.5))
-    min_rate = min(pos_rate, 1.0 - pos_rate)
-    if min_rate <= 0.0:
-        return 1.0
-    return float(min(0.5, max(0.05, 5.0 * min_rate)))
-
-
 @dataclass(frozen=True)
 class BalancedRUS:
     """Random Undersampling (keep all minority rows, Bernoulli-subsample majority rows).
@@ -118,7 +108,11 @@ class BalancedRUS:
         """Resolve ``ratio`` (including ``'auto'``) against binary labels ``y``."""
         if not isinstance(self.ratio, str):
             return float(self.ratio)
-        return _auto_balance_ratio(y)
+        return imbalance_profile(y).auto_ratio
+
+    def _native_param(self) -> float:
+        """Ratio as passed to the C API (``-1`` = auto, resolved natively per member)."""
+        return -1.0 if isinstance(self.ratio, str) else float(self.ratio)
 
 
 @dataclass(frozen=True)
@@ -151,10 +145,76 @@ class BalancedROS:
         """Resolve ``ratio`` (including ``'auto'``) against binary labels ``y``."""
         if not isinstance(self.ratio, str):
             return float(self.ratio)
-        return _auto_balance_ratio(y)
+        return imbalance_profile(y).auto_ratio
+
+    def _native_param(self) -> float:
+        """Ratio as passed to the C API (``-1`` = auto, resolved natively per member)."""
+        return -1.0 if isinstance(self.ratio, str) else float(self.ratio)
 
 
 RowPolicy = Union[Subsample, Bootstrap, FoldMask, BalancedRUS, BalancedROS]
+
+
+def _row_policy_args(rows: Optional[RowPolicy]) -> Tuple[int, float, int]:
+    """Map a member row policy to the C API ``(policy code, row_param, row_stochastic)`` triple.
+
+    ``FoldMask`` is not a member policy here: pass CV folds through ``fold_ids`` instead.
+    """
+    if rows is None:
+        return _POLICY_ALL, 1.0, 1
+    if isinstance(rows, Subsample):
+        return _POLICY_SUBSAMPLE, float(rows.fraction), 1
+    if isinstance(rows, Bootstrap):
+        return _POLICY_BOOTSTRAP, 1.0, 1
+    if isinstance(rows, BalancedRUS):
+        return _POLICY_BALANCED_RUS, rows._native_param(), 1
+    if isinstance(rows, BalancedROS):
+        return _POLICY_BALANCED_ROS, rows._native_param(), 1 if rows.stochastic else 0
+    raise TypeError(
+        f"Unsupported member row policy {type(rows).__name__}; expected Subsample, Bootstrap, "
+        "BalancedRUS, BalancedROS or None"
+    )
+
+
+class ImbalanceProfile(NamedTuple):
+    """Result of :func:`imbalance_profile`."""
+
+    minority_rate: float
+    minority_label: int
+    auto_ratio: float
+    is_imbalanced: bool
+
+
+def imbalance_profile(y: Any, *, sample_weight: Any = None, threshold: float = 0.15) -> ImbalanceProfile:
+    """Summarise binary labels natively (``FLC_EnsembleImbalanceProfile``).
+
+    Returns the (weighted) minority-class rate, the minority label, the adaptive ``"auto"`` ratio
+    used by :class:`BalancedRUS` / :class:`BalancedROS`, and whether ``minority_rate < threshold``.
+    """
+    y_arr = np.ascontiguousarray(np.asarray(y, dtype=np.float32).ravel())
+    w_ptr: Any = None
+    if sample_weight is not None:
+        w_arr = np.ascontiguousarray(np.asarray(sample_weight, dtype=np.float32).ravel())
+        if w_arr.shape[0] != y_arr.shape[0]:
+            raise ValueError(f"sample_weight length ({w_arr.shape[0]}) != y length ({y_arr.shape[0]})")
+        w_ptr = w_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
+    rate = ctypes.c_double(0.0)
+    label = ctypes.c_int(1)
+    ratio = ctypes.c_double(1.0)
+    apply = ctypes.c_int(0)
+    _safe_call(
+        _LIB.FLC_EnsembleImbalanceProfile(
+            y_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+            w_ptr,
+            ctypes.c_int64(y_arr.shape[0]),
+            ctypes.c_double(float(threshold)),
+            ctypes.byref(rate),
+            ctypes.byref(label),
+            ctypes.byref(ratio),
+            ctypes.byref(apply),
+        )
+    )
+    return ImbalanceProfile(float(rate.value), int(label.value), float(ratio.value), bool(apply.value))
 
 
 _MAX_INT32 = 0x7FFFFFFF
@@ -363,13 +423,12 @@ def build_row_mult(
         if y_arr is None:
             raise ValueError("BalancedRUS requires binary labels y")
         y_bin = _validate_binary_labels(y_arr, name="y")
-        resolved = rows.resolve_ratio(y_bin)
         parts.append(
             _call_build_row_mult(
                 _POLICY_BALANCED_RUS,
                 inferred_n,
                 labels=y_bin,
-                param=resolved,
+                param=rows._native_param(),
                 seed=seed,
                 stream_id=stream_id,
                 device=device,
@@ -384,7 +443,7 @@ def build_row_mult(
                 _POLICY_BALANCED_ROS,
                 inferred_n,
                 labels=y_bin,
-                param=rows.resolve_ratio(y_bin),
+                param=rows._native_param(),
                 stochastic=rows.stochastic,
                 seed=seed,
                 stream_id=stream_id,

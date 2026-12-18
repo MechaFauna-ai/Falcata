@@ -761,6 +761,7 @@ set(
       src/boosting/gbdt.cpp
       src/boosting/prediction_early_stop.cpp
       src/boosting/sample_strategy.cpp
+      src/boosting/ensemble_imbalance.cpp
       src/io/bin.cpp
       src/io/config_auto.cpp
       src/io/config.cpp
@@ -1296,6 +1297,7 @@ if(BUILD_CPP_TEST)
       tests/cpp_tests/test_cv_folds.cpp
       tests/cpp_tests/test_oblique_transform.cpp
       tests/cpp_tests/test_embedded_oblique_booster.cpp
+      tests/cpp_tests/test_ensemble_imbalance.cpp
       tests/cpp_tests/test_ensemble_selector.cpp
       tests/cpp_tests/test_vector_df_and_ensemble_cpu.cpp
       tests/cpp_tests/test_partition_leaf_predictions.cpp

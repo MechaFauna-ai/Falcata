@@ -29,6 +29,8 @@
 
 #include <Falcata/utils/row_mult.hpp>
 
+#include "ensemble_imbalance.hpp"
+
 #include "ensemble_override_policy.hpp"
 #include "gbdt.h"
 
@@ -236,6 +238,10 @@ inline CpuEnsembleTrainResult TrainEnsembleCPU(
   int max_overall_iters = 0;
   bool any_valid = false;
   std::vector<uint8_t> row_mult(static_cast<size_t>(num_data), 1u);
+  std::vector<uint8_t> fold_mask;
+  // Per-member class counts over its own training rows (base_row_mult kept, held-out fold excluded),
+  // matching CUDAEnsembleTrainer, so BalancedRUS/ROS ratios never depend on held-out labels.
+  std::unique_ptr<FoldClassCounts> class_counts;
 
   for (int m = 0; m < num_members; ++m) {
     const auto& sp = specs[static_cast<size_t>(m)];
@@ -277,6 +283,12 @@ inline CpuEnsembleTrainResult TrainEnsembleCPU(
 
     // Build uint8_t row_mult using the exact same CPU policies as CUDA.
     const uint32_t stream_id = static_cast<uint32_t>(m);
+    if (sp.fold_id < -1 || sp.fold_id > 255 || (sp.fold_id >= 0 && fold_ids == nullptr)) {
+      Log::Fatal("FLC_EnsembleTrainCPU: member %d fold_id %d must be -1, or in [0, 255] with fold_ids given",
+                 m, sp.fold_id);
+    }
+    // A member with fold_id >= 0 is a CV member whatever its row policy (see EnsembleMemberSpec).
+    const bool cv_member = fold_ids != nullptr && sp.fold_id >= 0;
     switch (sp.row_policy) {
       case RowMultPolicy::kAll:
         FillRowMultAllCPU(row_mult.data(), num_data);
@@ -298,28 +310,43 @@ inline CpuEnsembleTrainResult TrainEnsembleCPU(
         FillRowMultFoldMaskCPU(row_mult.data(), fold_ids, num_data, static_cast<uint8_t>(sp.fold_id));
         break;
       case RowMultPolicy::kBalancedRUS:
+      case RowMultPolicy::kBalancedROS: {
+        const bool rus = sp.row_policy == RowMultPolicy::kBalancedRUS;
         if (!st.is_binary) {
-          Log::Fatal("FLC_EnsembleTrainCPU: member %d BalancedRUS requires a binary/focal objective", m);
+          Log::Fatal("FLC_EnsembleTrainCPU: member %d %s requires a binary/focal objective", m,
+                     rus ? "BalancedRUS" : "BalancedROS");
         }
-        if (!(sp.row_param > 0.0 && std::isfinite(sp.row_param))) {
-          Log::Fatal("FLC_EnsembleTrainCPU: member %d BalancedRUS ratio must be finite and > 0, got %g",
-                     m, sp.row_param);
+        if (!std::isfinite(sp.row_param)) {
+          Log::Fatal("FLC_EnsembleTrainCPU: member %d balance ratio must be finite (<= 0 for auto), got %g", m,
+                     sp.row_param);
         }
-        FillRowMultBalancedRUSCPU(row_mult.data(), labels, num_data, sp.row_param, sp.member_seed, stream_id);
+        if (!class_counts) {
+          class_counts.reset(new FoldClassCounts(labels, num_data, base_row_mult, fold_ids));
+        }
+        const BinaryClassCounts cc = class_counts->TrainingCounts(cv_member ? sp.fold_id : -1);
+        if (cc.n_pos <= 0.0 || cc.n_neg <= 0.0) {
+          Log::Fatal("FLC_EnsembleTrainCPU: member %d BalancedRUS/ROS need both binary classes in its training rows",
+                     m);
+        }
+        const double ratio = ResolveBalanceRatio(sp.row_param, cc);
+        if (rus) {
+          const float p_maj = static_cast<float>(std::min(1.0, (cc.minority() / ratio) / cc.majority()));
+          FillRowMultBalancedRUSRateCPU(row_mult.data(), labels, num_data, cc.pos_is_minority(), p_maj,
+                                        sp.member_seed, stream_id);
+        } else {
+          const double target_mult = std::min(255.0, std::max(1.0, (cc.majority() * ratio) / cc.minority()));
+          FillRowMultBalancedROSMultCPU(row_mult.data(), labels, num_data, cc.pos_is_minority(), target_mult,
+                                        sp.row_stochastic, sp.member_seed, stream_id);
+        }
         break;
-      case RowMultPolicy::kBalancedROS:
-        if (!st.is_binary) {
-          Log::Fatal("FLC_EnsembleTrainCPU: member %d BalancedROS requires a binary/focal objective", m);
-        }
-        if (!(sp.row_param > 0.0 && std::isfinite(sp.row_param))) {
-          Log::Fatal("FLC_EnsembleTrainCPU: member %d BalancedROS ratio must be finite and > 0, got %g",
-                     m, sp.row_param);
-        }
-        FillRowMultBalancedROSCPU(row_mult.data(), labels, num_data, sp.row_param, sp.row_stochastic,
-                                  sp.member_seed, stream_id);
-        break;
+      }
       default:
         Log::Fatal("FLC_EnsembleTrainCPU: invalid row_policy %d", static_cast<int>(sp.row_policy));
+    }
+    if (cv_member && sp.row_policy != RowMultPolicy::kFoldMask) {
+      fold_mask.resize(static_cast<size_t>(num_data));
+      FillRowMultFoldMaskCPU(fold_mask.data(), fold_ids, num_data, static_cast<uint8_t>(sp.fold_id));
+      ComposeRowMultCPU(row_mult.data(), fold_mask.data(), row_mult.data(), num_data);
     }
     if (base_row_mult != nullptr) {
       ComposeRowMultCPU(row_mult.data(), base_row_mult, row_mult.data(), num_data);
@@ -366,9 +393,9 @@ inline CpuEnsembleTrainResult TrainEnsembleCPU(
       st.train_ds->SetFloatField("weight", scaled_weights.data(), static_cast<int32_t>(scaled_weights.size()));
     }
 
-    // Build held-out validation Dataset only for kFoldMask members (matching CUDAEnsembleTrainer so
+    // Build held-out validation Dataset only for CV members (matching CUDAEnsembleTrainer so
     // non-fold policies never validate on rows included in training).
-    if (sp.row_policy == RowMultPolicy::kFoldMask && fold_ids != nullptr && sp.fold_id >= 0) {
+    if (cv_member) {
       st.valid_rows.reserve(static_cast<size_t>(num_data) / static_cast<size_t>(std::max(1, num_members)));
       for (data_size_t i = 0; i < num_data; ++i) {
         if (static_cast<int>(fold_ids[i]) == sp.fold_id) {

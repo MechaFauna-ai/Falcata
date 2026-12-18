@@ -23,16 +23,14 @@ from .basic import (
 )
 from .imbalance import (
     _POLICY_ALL,
-    _POLICY_BALANCED_ROS,
-    _POLICY_BALANCED_RUS,
-    _POLICY_BOOTSTRAP,
     _POLICY_FOLD_MASK,
-    _POLICY_SUBSAMPLE,
     BalancedROS,
     BalancedRUS,
     Bootstrap,
+    RowPolicy,
     Subsample,
     _as_uint8_mult,
+    _row_policy_args,
     compose_row_mult,
     find_tomek_links,
     prior_odds_shift,
@@ -864,13 +862,21 @@ class Ensemble:
         member_fold_ids: Optional[Sequence[int]] = None,
         member_feature_masks: Optional[np.ndarray] = None,
         member_oof_groups: Optional[Sequence[int]] = None,
+        member_rows: Optional[Sequence[Optional[RowPolicy]]] = None,
+        member_seeds: Optional[Sequence[int]] = None,
         base_row_mult: Optional[np.ndarray] = None,
         early_stopping_rounds: int = 0,
         early_stopping_mode: str = "per_fold",
         return_oof: bool = False,
         oof_raw_score: bool = False,
     ) -> "Ensemble":
-        """Train all K ensemble members concurrently on one shared GPU Dataset."""
+        """Train all K ensemble members concurrently on one shared GPU Dataset.
+
+        Row policies (``Bags(rows=...)`` for every member, or ``member_rows`` per member) compose with CV
+        ``fold_ids`` natively: each member's policy is applied to its training rows only, with
+        ``BalancedRUS`` / ``BalancedROS`` class counts (and ``ratio="auto"``) taken from those rows, while its
+        held-out fold stays unresampled for early stopping and out-of-fold predictions.
+        """
         if early_stopping_mode not in ("per_fold", "mean"):
             raise ValueError(f"early_stopping_mode must be 'per_fold' or 'mean', got {early_stopping_mode!r}")
         if early_stopping_rounds == 0:
@@ -881,8 +887,10 @@ class Ensemble:
             raise ValueError("early_stopping_rounds > 0 requires fold_ids for held-out validation evaluation.")
         if return_oof and fold_ids is None:
             raise ValueError("return_oof=True requires fold_ids.")
-        if fold_ids is not None and self.members_spec.rows is not None:
-            raise ValueError("Cannot combine fold_ids with Bags(rows=...); set rows=None when using fold_ids.")
+        if member_rows is not None and len(member_rows) != self.members_spec.k:
+            raise ValueError(f"member_rows length ({len(member_rows)}) != number of members ({self.members_spec.k})")
+        if member_seeds is not None and len(member_seeds) != self.members_spec.k:
+            raise ValueError(f"member_seeds length ({len(member_seeds)}) != number of members ({self.members_spec.k})")
 
         tomek_removed = 0
         tomek_ms = 0.0
@@ -981,11 +989,6 @@ class Ensemble:
         else:
             self.true_prior_ = None
 
-        resolved_balance_ratio: Optional[float] = None
-        if isinstance(self.members_spec.rows, (BalancedRUS, BalancedROS)):
-            active_labels = labels_arr[effective_base_mult > 0] if effective_base_mult is not None else labels_arr
-            resolved_balance_ratio = self.members_spec.rows.resolve_ratio(active_labels)
-
         row_policies: List[int] = []
         m_fold_ids: List[int] = []
         row_params: List[float] = []
@@ -995,40 +998,26 @@ class Ensemble:
         member_sigmoids: List[float] = []
 
         for i in range(k):
+            rows_i = member_rows[i] if member_rows is not None else self.members_spec.rows
+            policy, param, stochastic = _row_policy_args(rows_i)
             if fold_arr is not None:
-                row_policies.append(_POLICY_FOLD_MASK)
+                # CV member: the native trainer composes the row policy with this member's fold mask.
                 m_fold_ids.append(resolved_member_fids[i] if resolved_member_fids is not None else i)
-                row_params.append(1.0)
-                row_stoch.append(1)
-            elif isinstance(self.members_spec.rows, Bootstrap):
-                row_policies.append(_POLICY_BOOTSTRAP)
-                m_fold_ids.append(-1)
-                row_params.append(1.0)
-                row_stoch.append(1)
-            elif isinstance(self.members_spec.rows, Subsample):
-                row_policies.append(_POLICY_SUBSAMPLE)
-                m_fold_ids.append(-1)
-                row_params.append(float(self.members_spec.rows.fraction))
-                row_stoch.append(1)
-            elif isinstance(self.members_spec.rows, BalancedRUS):
-                row_policies.append(_POLICY_BALANCED_RUS)
-                m_fold_ids.append(-1)
-                row_params.append(float(resolved_balance_ratio if resolved_balance_ratio is not None else 1.0))
-                row_stoch.append(1)
-            elif isinstance(self.members_spec.rows, BalancedROS):
-                row_policies.append(_POLICY_BALANCED_ROS)
-                m_fold_ids.append(-1)
-                row_params.append(float(resolved_balance_ratio if resolved_balance_ratio is not None else 1.0))
-                row_stoch.append(1 if self.members_spec.rows.stochastic else 0)
+                if policy == _POLICY_ALL:
+                    policy = _POLICY_FOLD_MASK
             else:
-                row_policies.append(_POLICY_ALL)
                 m_fold_ids.append(-1)
-                row_params.append(1.0)
-                row_stoch.append(1)
+            row_policies.append(policy)
+            row_params.append(param)
+            row_stoch.append(stochastic)
             m_seeds.append(
-                self.members_spec.base_seed
-                if self.members_spec.seeds == "shared"
-                else (self.members_spec.base_seed + i)
+                int(member_seeds[i])
+                if member_seeds is not None
+                else (
+                    self.members_spec.base_seed
+                    if self.members_spec.seeds == "shared"
+                    else (self.members_spec.base_seed + i)
+                )
             )
             mi_val = _get_param_by_aliases(per_member_ov[i], "num_iterations", -1)
             for alias in _ConfigAliases.get("num_iterations"):

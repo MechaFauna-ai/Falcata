@@ -42,6 +42,7 @@
 
 #include "boosting/ensemble_aggregate.hpp"
 #include "boosting/ensemble_override_policy.hpp"
+#include "boosting/ensemble_imbalance.hpp"
 #include "boosting/ensemble_selector.hpp"
 #include "boosting/ensemble_train_cpu.hpp"
 #include "boosting/gbdt.h"
@@ -2481,6 +2482,11 @@ int FLC_BuildRowMult(int32_t policy,
   }
   CHECK_NOTNULL(out_row_mult);
   const auto p = static_cast<Falcata::RowMultPolicy>(policy);
+  // BalancedRUS/ROS: param <= 0 selects the adaptive "auto" ratio from the label counts.
+  if ((p == Falcata::RowMultPolicy::kBalancedRUS || p == Falcata::RowMultPolicy::kBalancedROS) && param <= 0.0 &&
+      labels != nullptr) {
+    param = Falcata::ComputeImbalanceProfile(labels, nullptr, num_data, 0.5).auto_ratio;
+  }
   const bool use_cuda = (device_type == 2);
   if (use_cuda) {
 #ifdef USE_CUDA
@@ -2589,6 +2595,43 @@ int FLC_BuildRowMult(int32_t policy,
       break;
     default:
       Log::Fatal("Unknown RowMultPolicy %d", policy);
+  }
+  API_END();
+}
+
+int FLC_EnsembleImbalanceProfile(const float* labels,
+                                 const float* weights,
+                                 int64_t num_data,
+                                 double threshold,
+                                 double* out_minority_rate,
+                                 int* out_minority_label,
+                                 double* out_auto_ratio,
+                                 int* out_apply) {
+  API_BEGIN();
+  if (num_data < 0) {
+    Log::Fatal("FLC_EnsembleImbalanceProfile requires num_data >= 0, got %" PRId64, num_data);
+  }
+  if (num_data > 0) {
+    CHECK_NOTNULL(labels);
+  }
+  const Falcata::ImbalanceProfile prof = Falcata::ComputeImbalanceProfile(labels, weights, num_data, threshold);
+  if (out_minority_rate != nullptr) *out_minority_rate = prof.minority_rate;
+  if (out_minority_label != nullptr) *out_minority_label = prof.minority_label;
+  if (out_auto_ratio != nullptr) *out_auto_ratio = prof.auto_ratio;
+  if (out_apply != nullptr) *out_apply = prof.apply ? 1 : 0;
+  API_END();
+}
+
+int FLC_EnsembleImbalancedFamilies(const char* preset,
+                                   int64_t buffer_len,
+                                   int64_t* out_len,
+                                   char* out_str) {
+  API_BEGIN();
+  CHECK_NOTNULL(preset);
+  const std::string json = Falcata::ImbalancedEnsembleFamiliesJSON(preset);
+  *out_len = static_cast<int64_t>(json.size()) + 1;
+  if (*out_len <= buffer_len && out_str != nullptr) {
+    std::memcpy(out_str, json.c_str(), static_cast<size_t>(*out_len));
   }
   API_END();
 }

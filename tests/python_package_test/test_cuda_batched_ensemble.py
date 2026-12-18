@@ -811,13 +811,16 @@ def test_ensemble_predict_respects_best_iteration_and_fold_validation():
         ens.to_booster(use_best_iteration=True).predict(X_te), expected_best, rtol=1e-10, atol=1e-10
     )
 
-    # Validation checks: mismatched k, rows + fold_ids, ES without fold_ids, shared_per_iter + feature_fraction override.
+    # Validation checks: mismatched k, member_rows length, ES without fold_ids, shared_per_iter + feature_fraction.
     with pytest.raises(ValueError, match="Bags.k"):
         flc.Ensemble(params=base, members=3, num_boost_round=5).fit(X, y, fold_ids=fids)
-    with pytest.raises(ValueError, match="Cannot combine fold_ids"):
-        flc.Ensemble(params=base, members=flc.Bags(k=4, rows=flc.Bootstrap()), num_boost_round=5).fit(
-            X, y, fold_ids=fids
-        )
+    with pytest.raises(ValueError, match="member_rows length"):
+        flc.Ensemble(params=base, members=4, num_boost_round=5).fit(X, y, fold_ids=fids, member_rows=[flc.Bootstrap()])
+    # Row policies now compose with CV folds natively: a bootstrapped CV member still produces OOF on its fold.
+    boot_cv = flc.Ensemble(params=base, members=flc.Bags(k=4, rows=flc.Bootstrap()), num_boost_round=5).fit(
+        X, y, fold_ids=fids, return_oof=True
+    )
+    assert np.all(np.isfinite(boot_cv.oof_predictions_))
     with pytest.raises(ValueError, match="early_stopping_rounds"):
         flc.Ensemble(params=base, members=4, num_boost_round=5).fit(X, y, early_stopping_rounds=3)
     with pytest.raises(flc.basic.FalcataError, match="shared_per_iter"):

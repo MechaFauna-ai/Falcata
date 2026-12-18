@@ -24,6 +24,7 @@
 #include <Falcata/cuda/cuda_row_mult.hpp>
 #include <Falcata/cuda/cuda_tree.hpp>
 
+#include "../../boosting/ensemble_imbalance.hpp"
 #include "../../objective/binary_objective.hpp"
 
 namespace Falcata {
@@ -247,6 +248,10 @@ CUDAEnsembleTrainer::CUDAEnsembleTrainer(const Dataset* train_data, const std::s
         Log::Fatal("CUDAEnsembleTrainer: member %zu cannot set focal_alpha with is_unbalance or scale_pos_weight.", k);
       }
     }
+    if (members[k].fold_id < -1 || members[k].fold_id > 255 || (members[k].fold_id >= 0 && !has_fold_masks_)) {
+      Log::Fatal("CUDAEnsembleTrainer: member %zu fold_id %d must be -1, or in [0, 255] with fold_ids given.", k,
+                 members[k].fold_id);
+    }
     switch (members[k].row_policy) {
       case RowMultPolicy::kAll:
       case RowMultPolicy::kBootstrap:
@@ -267,8 +272,8 @@ CUDAEnsembleTrainer::CUDAEnsembleTrainer(const Dataset* train_data, const std::s
         if (obj_kind_ != ObjKind::kBinary) {
           Log::Fatal("CUDAEnsembleTrainer: BalancedRUS / BalancedROS require binary or focal objective.");
         }
-        if (!(members[k].row_param > 0.0 && std::isfinite(members[k].row_param))) {
-          Log::Fatal("CUDAEnsembleTrainer: member %zu BalancedRUS/ROS ratio must be > 0, got %g.",
+        if (!std::isfinite(members[k].row_param)) {
+          Log::Fatal("CUDAEnsembleTrainer: member %zu BalancedRUS/ROS ratio must be finite (<= 0 for auto), got %g.",
                      k, members[k].row_param);
         }
         break;
@@ -450,7 +455,9 @@ void CUDAEnsembleTrainer::ComputeMemberStatsAndInitScore(MemberState* m,
 }
 
 void CUDAEnsembleTrainer::InitMembers(const uint8_t* fold_ids, const uint8_t* base_row_mult) {
-  // Compute binary class counts once if any member uses BalancedRUS or BalancedROS.
+  // Per-fold binary class counts (one O(N) pass) when any member uses BalancedRUS or BalancedROS: each
+  // member resolves its ratio and Bernoulli/Poisson rates from the classes of its OWN training rows
+  // (base_row_mult kept, held-out fold excluded), so held-out labels never shape a member's resampling.
   bool need_class_counts = false;
   for (size_t k = 0; k < members_.size(); ++k) {
     if (members_[k]->spec.row_policy == RowMultPolicy::kBalancedRUS ||
@@ -459,30 +466,12 @@ void CUDAEnsembleTrainer::InitMembers(const uint8_t* fold_ids, const uint8_t* ba
       break;
     }
   }
-  bool pos_is_minority = true;
-  double n_min = 0.0;
-  double n_maj = 0.0;
+  std::unique_ptr<FoldClassCounts> class_counts;
   if (need_class_counts) {
-    const label_t* labels = train_data_->metadata().label();
-    data_size_t n_pos = 0;
-    data_size_t n_neg = 0;
-    for (data_size_t i = 0; i < num_data_; ++i) {
-      if (base_row_mult != nullptr && base_row_mult[i] == 0u) {
-        continue;
-      }
-      if (labels[i] > 0) {
-        ++n_pos;
-      } else {
-        ++n_neg;
-      }
-    }
-    if (n_pos == 0 || n_neg == 0) {
-      Log::Fatal("CUDAEnsembleTrainer: BalancedRUS / BalancedROS require both binary classes to be present.");
-    }
-    pos_is_minority = (n_pos <= n_neg);
-    n_min = static_cast<double>(pos_is_minority ? n_pos : n_neg);
-    n_maj = static_cast<double>(pos_is_minority ? n_neg : n_pos);
+    class_counts.reset(new FoldClassCounts(train_data_->metadata().label(), num_data_, base_row_mult,
+                                           has_fold_masks_ ? fold_ids : nullptr));
   }
+  CUDAVector<uint8_t> fold_mask_scratch;
 
   // Reusable device scratch for static row_mult compaction during InitMembers.
   CUDAVector<data_size_t> init_scratch;
@@ -523,20 +512,39 @@ void CUDAEnsembleTrainer::InitMembers(const uint8_t* fold_ids, const uint8_t* ba
         CUDAGenerateRowMultFoldMask(m.d_row_mult.RawData(), cuda_fold_ids_.RawDataReadOnly(),
                                     num_data_, static_cast<uint8_t>(m.spec.fold_id), nullptr);
         break;
-      case RowMultPolicy::kBalancedRUS: {
-        const float p_maj = static_cast<float>(std::min(1.0, (n_min / m.spec.row_param) / n_maj));
-        CUDAGenerateRowMultBalancedRUS(m.d_row_mult.RawData(), cuda_labels_.RawDataReadOnly(),
-                                       num_data_, pos_is_minority, p_maj,
-                                       m.spec.member_seed, 0u, nullptr);
-        break;
-      }
+      case RowMultPolicy::kBalancedRUS:
       case RowMultPolicy::kBalancedROS: {
-        const double target_mult = std::min(255.0, std::max(1.0, (n_maj * m.spec.row_param) / n_min));
-        CUDAGenerateRowMultBalancedROS(m.d_row_mult.RawData(), cuda_labels_.RawDataReadOnly(),
-                                       num_data_, pos_is_minority, target_mult, m.spec.row_stochastic,
-                                       m.spec.member_seed, 0u, nullptr);
+        const BinaryClassCounts cc = class_counts->TrainingCounts(IsCVMember(m) ? m.spec.fold_id : -1);
+        if (cc.n_pos <= 0.0 || cc.n_neg <= 0.0) {
+          Log::Fatal("CUDAEnsembleTrainer: member %zu BalancedRUS / BalancedROS need both binary classes in its "
+                     "training rows.", k);
+        }
+        const double ratio = ResolveBalanceRatio(m.spec.row_param, cc);
+        const double n_min = cc.minority();
+        const double n_maj = cc.majority();
+        if (m.spec.row_policy == RowMultPolicy::kBalancedRUS) {
+          const float p_maj = static_cast<float>(std::min(1.0, (n_min / ratio) / n_maj));
+          CUDAGenerateRowMultBalancedRUS(m.d_row_mult.RawData(), cuda_labels_.RawDataReadOnly(), num_data_,
+                                         cc.pos_is_minority(), p_maj, m.spec.member_seed, 0u, nullptr);
+        } else {
+          const double target_mult = std::min(255.0, std::max(1.0, (n_maj * ratio) / n_min));
+          CUDAGenerateRowMultBalancedROS(m.d_row_mult.RawData(), cuda_labels_.RawDataReadOnly(), num_data_,
+                                         cc.pos_is_minority(), target_mult, m.spec.row_stochastic,
+                                         m.spec.member_seed, 0u, nullptr);
+        }
         break;
       }
+    }
+
+    // CV members with a resampling policy: zero their held-out fold on top of the policy's draw.
+    if (IsCVMember(m) && m.spec.row_policy != RowMultPolicy::kFoldMask) {
+      if (fold_mask_scratch.Size() < static_cast<size_t>(num_data_)) {
+        fold_mask_scratch.Resize(static_cast<size_t>(num_data_));
+      }
+      CUDAGenerateRowMultFoldMask(fold_mask_scratch.RawData(), cuda_fold_ids_.RawDataReadOnly(), num_data_,
+                                  static_cast<uint8_t>(m.spec.fold_id), nullptr);
+      CUDAComposeRowMult(m.d_row_mult.RawDataReadOnly(), fold_mask_scratch.RawDataReadOnly(), m.d_row_mult.RawData(),
+                         num_data_, nullptr);
     }
 
     if (has_base_row_mult_) {
@@ -545,7 +553,7 @@ void CUDAEnsembleTrainer::InitMembers(const uint8_t* fold_ids, const uint8_t* ba
     }
     CUDASUCCESS_OR_FATAL(cudaGetLastError());
 
-    m.has_member_row_mult = (m.spec.row_policy != RowMultPolicy::kAll) || has_base_row_mult_;
+    m.has_member_row_mult = (m.spec.row_policy != RowMultPolicy::kAll) || has_base_row_mult_ || IsCVMember(m);
 
     if (m.has_member_row_mult) {
       m.static_indices.Resize(static_cast<size_t>(num_data_));
@@ -567,7 +575,7 @@ void CUDAEnsembleTrainer::InitMembers(const uint8_t* fold_ids, const uint8_t* ba
     }
 
     // Build dedicated held-out fold validation index list for CV members.
-    if (m.spec.row_policy == RowMultPolicy::kFoldMask) {
+    if (IsCVMember(m)) {
       CHECK(fold_ids != nullptr && m.spec.fold_id >= 0);
       std::vector<data_size_t> valid_rows;
       for (data_size_t i = 0; i < num_data_; ++i) {
@@ -760,7 +768,7 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
   const int K = static_cast<int>(members_.size());
   if (has_fold_masks_ && return_oof) {
     for (int k = 0; k < K; ++k) {
-      if (members_[k]->spec.row_policy == RowMultPolicy::kFoldMask) {
+      if (IsCVMember(*members_[k])) {
         const int g = members_[k]->spec.oof_group;
         if (g < 0 || g >= eff_oof_groups) {
           Log::Fatal("CUDAEnsembleTrainer::Train member %d oof_group (%d) out of range [0, %d).",
@@ -816,7 +824,7 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
     CopyFromCUDADeviceToHost<uint8_t>(h_fids.data(), cuda_fold_ids_.RawDataReadOnly(),
                                       h_fids.size(), __FILE__, __LINE__);
     for (int k = 0; k < K; ++k) {
-      if (members_[k]->spec.row_policy != RowMultPolicy::kFoldMask) {
+      if (!IsCVMember(*members_[k])) {
         continue;
       }
       double sw = 0.0;
@@ -836,7 +844,7 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
                                es_mode == EnsembleEarlyStoppingMode::kMeanAcrossFolds);
   if (track_best_oof) {
     for (int k = 0; k < K; ++k) {
-      if (members_[k]->spec.row_policy == RowMultPolicy::kFoldMask && members_[k]->valid_cnt > 0) {
+      if (IsCVMember(*members_[k]) && members_[k]->valid_cnt > 0) {
         members_[k]->best_oof_scores.Resize(static_cast<size_t>(members_[k]->valid_cnt));
       }
     }
@@ -872,7 +880,7 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
   int global_no_improve = 0;
 
   const auto snapshot_member_oof = [&](MemberState& m, cudaStream_t stream) {
-    if (track_best_oof && m.spec.row_policy == RowMultPolicy::kFoldMask && m.valid_cnt > 0) {
+    if (track_best_oof && IsCVMember(m) && m.valid_cnt > 0) {
       EnsembleLaunchGatherDouble(m.cuda_scores.RawDataReadOnly(), m.valid_indices.RawDataReadOnly(),
                                  m.valid_cnt, m.best_oof_scores.RawData(), stream);
       m.best_oof_snapshotted = true;
@@ -1340,7 +1348,7 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
         }
       }
 
-      if (has_fold_masks_ && m.spec.row_policy == RowMultPolicy::kFoldMask && m.valid_cnt > 0) {
+      if (IsCVMember(m) && m.valid_cnt > 0) {
         const label_t* d_w = has_dataset_weights_ ? cuda_weights_.RawDataReadOnly() : nullptr;
         if (defer_valid_loss_d2h) {
           double* out_slot = cuda_valid_loss_history_.RawData() +
@@ -1798,7 +1806,7 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
     CUDAVector<double> gather_oof_buf;
     for (int k = 0; k < K; ++k) {
       MemberState& m = *members_[k];
-      if (m.spec.row_policy != RowMultPolicy::kFoldMask || m.valid_cnt <= 0) {
+      if (!IsCVMember(m) || m.valid_cnt <= 0) {
         continue;
       }
       const size_t group_offset = static_cast<size_t>(m.spec.oof_group) * static_cast<size_t>(num_data_);

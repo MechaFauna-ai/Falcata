@@ -163,27 +163,10 @@ inline void FillRowMultFoldMaskCPU(uint8_t* out, const uint8_t* fold_ids,
   }
 }
 
-inline void FillRowMultBalancedRUSCPU(uint8_t* out, const label_t* labels,
-                                      const data_size_t num_data, const double ratio,
-                                      const uint32_t seed, const uint32_t stream_id) {
-  data_size_t n_pos = 0;
-  data_size_t n_neg = 0;
-  #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static) reduction(+:n_pos, n_neg)
-  for (data_size_t i = 0; i < num_data; ++i) {
-    if (labels[i] > 0.5f) {
-      ++n_pos;
-    } else {
-      ++n_neg;
-    }
-  }
-  if (n_pos == 0 || n_neg == 0) {
-    FillRowMultAllCPU(out, num_data);
-    return;
-  }
-  const bool pos_is_minority = (n_pos <= n_neg);
-  const double n_min = static_cast<double>(pos_is_minority ? n_pos : n_neg);
-  const double n_maj = static_cast<double>(pos_is_minority ? n_neg : n_pos);
-  const float p_maj = static_cast<float>(std::min(1.0, (n_min / ratio) / n_maj));
+/*! \brief RUS core: keep every minority row, keep each majority row with probability ``p_maj``. */
+inline void FillRowMultBalancedRUSRateCPU(uint8_t* out, const label_t* labels, const data_size_t num_data,
+                                          const bool pos_is_minority, const float p_maj, const uint32_t seed,
+                                          const uint32_t stream_id) {
   #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static)
   for (data_size_t i = 0; i < num_data; ++i) {
     const bool is_pos = (labels[i] > 0.5f);
@@ -196,28 +179,10 @@ inline void FillRowMultBalancedRUSCPU(uint8_t* out, const label_t* labels,
   }
 }
 
-inline void FillRowMultBalancedROSCPU(uint8_t* out, const label_t* labels,
-                                      const data_size_t num_data, const double ratio,
-                                      const bool stochastic, const uint32_t seed,
-                                      const uint32_t stream_id) {
-  data_size_t n_pos = 0;
-  data_size_t n_neg = 0;
-  #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static) reduction(+:n_pos, n_neg)
-  for (data_size_t i = 0; i < num_data; ++i) {
-    if (labels[i] > 0.5f) {
-      ++n_pos;
-    } else {
-      ++n_neg;
-    }
-  }
-  if (n_pos == 0 || n_neg == 0) {
-    FillRowMultAllCPU(out, num_data);
-    return;
-  }
-  const bool pos_is_minority = (n_pos <= n_neg);
-  const double n_min = static_cast<double>(pos_is_minority ? n_pos : n_neg);
-  const double n_maj = static_cast<double>(pos_is_minority ? n_neg : n_pos);
-  const double target_mult = std::min(255.0, std::max(1.0, (n_maj * ratio) / n_min));
+/*! \brief ROS core: majority rows 1, minority rows ``target_mult`` on average (Poisson or floor/ceil). */
+inline void FillRowMultBalancedROSMultCPU(uint8_t* out, const label_t* labels, const data_size_t num_data,
+                                          const bool pos_is_minority, const double target_mult,
+                                          const bool stochastic, const uint32_t seed, const uint32_t stream_id) {
   const uint8_t base_m = static_cast<uint8_t>(std::floor(target_mult));
   const float frac_m = static_cast<float>(target_mult - static_cast<double>(base_m));
   const float extra_lambda = static_cast<float>(std::max(0.0, target_mult - 1.0));
@@ -243,6 +208,60 @@ inline void FillRowMultBalancedROSCPU(uint8_t* out, const label_t* labels,
       out[i] = static_cast<uint8_t>(m > 255u ? 255u : (m < 1u ? 1u : m));
     }
   }
+}
+
+/*! \brief Unweighted positive/negative counts over all rows (``label > 0.5``). */
+inline void CountBinaryLabelsCPU(const label_t* labels, const data_size_t num_data, data_size_t* n_pos,
+                                 data_size_t* n_neg) {
+  data_size_t p = 0;
+  data_size_t q = 0;
+  #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static) reduction(+:p, q)
+  for (data_size_t i = 0; i < num_data; ++i) {
+    if (labels[i] > 0.5f) {
+      ++p;
+    } else {
+      ++q;
+    }
+  }
+  *n_pos = p;
+  *n_neg = q;
+}
+
+/*! \brief RUS over all rows; ``ratio`` is the target minority:majority ratio (must be > 0). */
+inline void FillRowMultBalancedRUSCPU(uint8_t* out, const label_t* labels,
+                                      const data_size_t num_data, const double ratio,
+                                      const uint32_t seed, const uint32_t stream_id) {
+  data_size_t n_pos = 0;
+  data_size_t n_neg = 0;
+  CountBinaryLabelsCPU(labels, num_data, &n_pos, &n_neg);
+  if (n_pos == 0 || n_neg == 0) {
+    FillRowMultAllCPU(out, num_data);
+    return;
+  }
+  const bool pos_is_minority = (n_pos <= n_neg);
+  const double n_min = static_cast<double>(pos_is_minority ? n_pos : n_neg);
+  const double n_maj = static_cast<double>(pos_is_minority ? n_neg : n_pos);
+  const float p_maj = static_cast<float>(std::min(1.0, (n_min / ratio) / n_maj));
+  FillRowMultBalancedRUSRateCPU(out, labels, num_data, pos_is_minority, p_maj, seed, stream_id);
+}
+
+/*! \brief ROS over all rows; ``ratio`` is the target minority:majority ratio (must be > 0). */
+inline void FillRowMultBalancedROSCPU(uint8_t* out, const label_t* labels,
+                                      const data_size_t num_data, const double ratio,
+                                      const bool stochastic, const uint32_t seed,
+                                      const uint32_t stream_id) {
+  data_size_t n_pos = 0;
+  data_size_t n_neg = 0;
+  CountBinaryLabelsCPU(labels, num_data, &n_pos, &n_neg);
+  if (n_pos == 0 || n_neg == 0) {
+    FillRowMultAllCPU(out, num_data);
+    return;
+  }
+  const bool pos_is_minority = (n_pos <= n_neg);
+  const double n_min = static_cast<double>(pos_is_minority ? n_pos : n_neg);
+  const double n_maj = static_cast<double>(pos_is_minority ? n_neg : n_pos);
+  const double target_mult = std::min(255.0, std::max(1.0, (n_maj * ratio) / n_min));
+  FillRowMultBalancedROSMultCPU(out, labels, num_data, pos_is_minority, target_mult, stochastic, seed, stream_id);
 }
 
 inline void ComposeRowMultCPU(const uint8_t* a, const uint8_t* b, uint8_t* out,

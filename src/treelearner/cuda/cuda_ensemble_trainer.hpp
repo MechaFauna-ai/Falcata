@@ -33,8 +33,13 @@ namespace Falcata {
 struct EnsembleMemberSpec {
   std::string param_overrides;                     // LightGBM-style param overrides merged onto base_params
   RowMultPolicy row_policy = RowMultPolicy::kAll;  // unified 1-byte-per-row uint8 multiplicity policy
-  int fold_id = -1;                                // holdout fold when row_policy == kFoldMask (0..255)
-  double row_param = 1.0;                          // fraction (kSubsample) or target ratio (kBalancedRUS/kBalancedROS)
+  // Holdout CV fold (0..255) or -1. A member with fold_id >= 0 is a CV member whatever its row_policy:
+  // kFoldMask trains on every non-held-out row, and any other policy (e.g. kBalancedRUS) is applied to the
+  // member's training rows only (composed with the fold mask), so held-out rows stay unresampled for OOF.
+  int fold_id = -1;
+  // Fraction (kSubsample) or target minority:majority ratio (kBalancedRUS/kBalancedROS; <= 0 = auto,
+  // resolved per member from the class counts of its own training rows).
+  double row_param = 1.0;
   bool row_stochastic = true;                      // stochastic Poisson draw when row_policy == kBalancedROS
   uint32_t member_seed = 0;                        // seed for member-level Philox row_mult generation
   int max_iterations = -1;                         // <= 0 uses global num_iterations
@@ -143,7 +148,7 @@ class CUDAEnsembleTrainer {
     data_size_t static_train_cnt = 0;
     data_size_t first_active_row = 0;
 
-    // Dedicated held-out fold validation row indices (when row_policy == kFoldMask).
+    // Dedicated held-out fold validation row indices (CV members, see IsCVMember).
     CUDAVector<data_size_t> valid_indices;
     data_size_t valid_cnt = 0;
 
@@ -183,6 +188,8 @@ class CUDAEnsembleTrainer {
   int EnsureSlots(int wanted);
   size_t Reserve(size_t total) const;
   void InitMembers(const uint8_t* fold_ids, const uint8_t* base_row_mult);
+  /*! \brief True for CV members (fold_ids given and spec.fold_id in [0, 255]), whatever their row policy. */
+  bool IsCVMember(const MemberState& m) const { return has_fold_masks_ && m.spec.fold_id >= 0; }
   void ComputeMemberStatsAndInitScore(MemberState* m, const std::vector<uint8_t>& host_row_mult) const;
   void StartDynamicBagOnStreamAsync(MemberState* m, int iter, int slot_idx, cudaStream_t stream);
   void DartDropForMember(MemberState* m, cudaStream_t stream);

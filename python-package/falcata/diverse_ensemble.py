@@ -3,6 +3,7 @@
 
 import ctypes
 import dataclasses
+import json
 import time
 import warnings
 from dataclasses import dataclass, field
@@ -10,7 +11,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
 
-from .basic import Booster, Dataset, FalcataError, _ConfigAliases, _safe_call
+from .basic import Booster, Dataset, FalcataError, _c_str, _ConfigAliases, _safe_call
 from .compat import PANDAS_INSTALLED, pd_DataFrame
 from .ensemble import (
     Bags,
@@ -22,13 +23,15 @@ from .ensemble import (
     merge_boosters,
 )
 from .imbalance import (
+    _POLICY_BALANCED_ROS,
+    _POLICY_BALANCED_RUS,
     BalancedROS,
     BalancedRUS,
     Bootstrap,
     RowPolicy,
     Subsample,
-    build_row_mult,
     find_tomek_links,
+    imbalance_profile,
 )
 from .libpath import _LIB
 from .oblique import ObliquePool
@@ -714,14 +717,14 @@ def default_diverse_specs(
 
 
 def imbalanced_diverse_specs(preset: str = "standard") -> List[ModelSpec]:
-    """Return imbalance-aware tree families for binary classification with a rare class.
+    """Return the imbalance-aware tree families for binary classification with a rare class.
 
-    Each family pairs a tree type (GBDT, Extra-Trees GBDT, Random Forest, ERT) with one imbalance
-    remedy: random undersampling (``BalancedRUS``), zero-copy random oversampling (``BalancedROS``),
-    Tomek-link cleaning, Focal Loss, or ``is_unbalance`` class weighting. The selector then weighs
-    these against the standard families, so a remedy that does not help on a given dataset simply
-    receives zero weight. Resampling ratios use ``"auto"``
-    (``min(0.5, max(0.05, 5 * minority_rate))``).
+    The catalog lives in the C++ core (``FLC_EnsembleImbalancedFamilies``). Each family pairs a tree type
+    (GBDT, Extra-Trees GBDT, Random Forest, ERT) with one imbalance remedy: random undersampling
+    (``BalancedRUS``), zero-copy random oversampling (``BalancedROS``), Tomek-link cleaning, Focal Loss, or
+    ``is_unbalance`` class weighting. Resampling ratios are ``"auto"``, resolved natively per CV member from
+    that member's own training rows. The selector weighs these against the standard families, so a remedy
+    that does not help on a given dataset receives zero weight and is pruned.
 
     Parameters
     ----------
@@ -730,103 +733,29 @@ def imbalanced_diverse_specs(preset: str = "standard") -> List[ModelSpec]:
     """
     if preset not in ("fast", "standard", "automl"):
         raise ValueError(f"preset must be 'fast', 'standard', or 'automl', got {preset!r}")
-    gbdt_bal = {
-        "boosting": "gbdt",
-        "max_depth": 6,
-        "num_leaves": 63,
-        "learning_rate": 0.05,
-        "feature_fraction": 0.75,
-        "min_data_in_leaf": 20,
-        "lambda_l2": 1.0,
-    }
-    rf = {
-        "boosting": "rf",
-        "max_depth": -1,
-        "num_leaves": 1024,
-        "bagging_fraction": 0.75,
-        "bagging_freq": 1,
-        "feature_fraction": 0.7,
-        "feature_fraction_bynode": 0.5,
-        "min_data_in_leaf": 5,
-        "lambda_l2": 0.1,
-        "rf_breiman_leaves": True,
-        "rf_leaf_smoothing": 2.0,
-    }
-    rus = BalancedRUS(ratio="auto")
-    ros = BalancedROS(ratio="auto")
-    specs = [
-        ModelSpec(name="gbdt_rus", params=dict(gbdt_bal), rows=rus),
-        ModelSpec(name="gbdt_ros", params=dict(gbdt_bal), rows=ros),
-        ModelSpec(name="gbdt_focal", params={**gbdt_bal, "objective": "focal", "focal_gamma": 2.0}),
-        # "Balanced Random Forest" (Chen, Liaw & Breiman 2004): RF on undersampled majority rows.
-        ModelSpec(name="rf_rus", params=dict(rf), rows=rus, num_boost_round=250, early_stopping_rounds=0),
-    ]
-    if preset in ("standard", "automl"):
-        specs.extend(
-            [
-                ModelSpec(
-                    name="et_gbdt_rus",
-                    params={
-                        "boosting": "gbdt",
-                        "extra_trees": True,
-                        "max_depth": 7,
-                        "num_leaves": 63,
-                        "learning_rate": 0.05,
-                        "feature_fraction": 0.8,
-                        "feature_fraction_bynode": 0.7,
-                        "min_data_in_leaf": 15,
-                        "lambda_l2": 1.0,
-                    },
-                    rows=rus,
-                ),
-                ModelSpec(
-                    name="ert_rus",
-                    params={**rf, "extra_trees": True, "bagging_fraction": 0.85, "min_data_in_leaf": 3},
-                    rows=rus,
-                    num_boost_round=300,
-                    early_stopping_rounds=0,
-                ),
-                ModelSpec(
-                    name="gbdt_tomek_focal",
-                    params={**gbdt_bal, "objective": "focal", "focal_gamma": 1.0},
-                    tomek=True,
-                ),
-                ModelSpec(name="gbdt_is_unbalance", params={**gbdt_bal, "is_unbalance": True}),
-            ]
-        )
-    if preset == "automl":
-        specs.extend(
-            [
-                ModelSpec(
-                    name="gbdt_deep_rus",
-                    params={
-                        "boosting": "gbdt",
-                        "max_depth": 10,
-                        "num_leaves": 255,
-                        "learning_rate": 0.03,
-                        "feature_fraction": 0.65,
-                        "min_data_in_leaf": 30,
-                        "lambda_l2": 5.0,
-                    },
-                    rows=rus,
-                ),
-                ModelSpec(
-                    name="gbdt_shallow_focal_rus",
-                    params={
-                        "boosting": "gbdt",
-                        "objective": "focal",
-                        "focal_gamma": 1.0,
-                        "max_depth": 4,
-                        "num_leaves": 15,
-                        "learning_rate": 0.08,
-                        "feature_fraction": 0.8,
-                        "min_data_in_leaf": 20,
-                        "lambda_l2": 1.0,
-                    },
-                    rows=rus,
-                ),
-                ModelSpec(name="rf_ros", params=dict(rf), rows=ros, num_boost_round=250, early_stopping_rounds=0),
-            ]
+    out_len = ctypes.c_int64(0)
+    _safe_call(_LIB.FLC_EnsembleImbalancedFamilies(_c_str(preset), ctypes.c_int64(0), ctypes.byref(out_len), None))
+    buf = ctypes.create_string_buffer(int(out_len.value))
+    _safe_call(
+        _LIB.FLC_EnsembleImbalancedFamilies(_c_str(preset), ctypes.c_int64(out_len.value), ctypes.byref(out_len), buf)
+    )
+    specs: List[ModelSpec] = []
+    for fam in json.loads(buf.value.decode("utf-8")):
+        ratio: Union[float, str] = "auto" if fam["row_param"] <= 0 else float(fam["row_param"])
+        rows: Optional[RowPolicy] = None
+        if fam["row_policy"] == _POLICY_BALANCED_RUS:
+            rows = BalancedRUS(ratio=ratio)
+        elif fam["row_policy"] == _POLICY_BALANCED_ROS:
+            rows = BalancedROS(ratio=ratio, stochastic=bool(fam["row_stochastic"]))
+        specs.append(
+            ModelSpec(
+                name=fam["name"],
+                params=dict(fam["params"]),
+                num_boost_round=None if fam["num_boost_round"] < 0 else int(fam["num_boost_round"]),
+                early_stopping_rounds=None if fam["early_stopping_rounds"] < 0 else int(fam["early_stopping_rounds"]),
+                rows=rows,
+                tomek=bool(fam["tomek"]),
+            )
         )
     return specs
 
@@ -845,7 +774,7 @@ def _describe_imbalance(spec: ModelSpec, params: Dict[str, Any]) -> str:
         str(canon.get("objective", "")).lower() in ("focal", "binary_focal", "focal_loss")
         or float(canon.get("focal_gamma", 0.0) or 0.0) > 0.0
     ):
-        parts.append(f"focal(gamma={canon.get('focal_gamma', 2.0)})")
+        parts.append(f"focal(gamma={float(canon.get('focal_gamma', 2.0)):g})")
     if canon.get("is_unbalance") or canon.get("scale_pos_weight", 1.0) not in (1.0, None):
         parts.append("class_weight")
     return "+".join(parts)
@@ -1264,33 +1193,22 @@ class DiverseEnsemble:
         X_arr = np.ascontiguousarray(raw_arr, dtype=out_dtype)
         return self.oblique_pool_.transform(X_arr, dtype=out_dtype)
 
-    def _build_spec_row_mults(self, X: Any, y_arr: np.ndarray) -> Dict[int, np.ndarray]:
-        """Build each resampled spec's training-row ``uint8`` mask (composed under the CV fold masks)."""
-        out: Dict[int, np.ndarray] = {}
+    def _tomek_keep_mask(self, X: Any, y_arr: np.ndarray) -> Optional[np.ndarray]:
+        """Native Tomek-link keep mask (``uint8``) when any spec sets ``tomek=True``, else ``None``."""
         self.tomek_rows_removed_ = 0
-        if not any(sp.rows is not None or sp.tomek for sp in self.specs_):
-            return out
-        tomek_keep: Optional[np.ndarray] = None
-        if any(sp.tomek for sp in self.specs_):
-            X_num = _numeric_matrix_for_tomek(X)
-            if X_num is None:
-                warnings.warn(
-                    "DiverseEnsemble: Tomek-link cleaning needs at least one numeric feature; "
-                    "tomek=True specs train on all rows.",
-                    stacklevel=3,
-                )
-            else:
-                tomek_keep, _, _ = find_tomek_links(X_num, y_arr, standardize=True, remove="majority")
-                self.tomek_rows_removed_ = int(np.sum(tomek_keep == 0))
-        for si, sp in enumerate(self.specs_):
-            if sp.rows is None and not (sp.tomek and tomek_keep is not None):
-                continue
-            base = tomek_keep if sp.tomek else None
-            if sp.rows is None:
-                out[si] = np.ascontiguousarray(base, dtype=np.uint8)
-            else:
-                out[si] = build_row_mult(y_arr, rows=sp.rows, base_mask=base, seed=self.seed + 7919 * (si + 1))
-        return out
+        if not any(sp.tomek for sp in self.specs_):
+            return None
+        X_num = _numeric_matrix_for_tomek(X)
+        if X_num is None:
+            warnings.warn(
+                "DiverseEnsemble: Tomek-link cleaning needs at least one numeric feature; "
+                "tomek=True specs train on all rows.",
+                stacklevel=3,
+            )
+            return None
+        keep, _, _ = find_tomek_links(X_num, y_arr, standardize=True, remove="majority")
+        self.tomek_rows_removed_ = int(np.sum(keep == 0))
+        return keep
 
     def _train_group(
         self,
@@ -1300,10 +1218,13 @@ class DiverseEnsemble:
         fold_ids: np.ndarray,
         base_params: Dict[str, Any],
         spec_feature_masks: Optional[Dict[int, np.ndarray]] = None,
-        spec_row_mults: Optional[Dict[int, np.ndarray]] = None,
+        tomek_keep: Optional[np.ndarray] = None,
     ) -> Tuple[List[List[Booster]], np.ndarray, List[Dict[str, Any]]]:
-        """Train a group of ModelSpecs sharing one constructed Dataset."""
-        spec_row_mults = spec_row_mults or {}
+        """Train a group of ModelSpecs sharing one constructed Dataset.
+
+        Each spec's row policy is passed to the native trainer per CV member (composed there with the
+        member's fold mask); ``tomek=True`` specs also get the Tomek keep mask as ``base_row_mult``.
+        """
         n_rows = ds.num_data()
         n_grp = len(group_indices)
         oof_grp = np.empty((n_rows, n_grp), dtype=np.float64)
@@ -1334,7 +1255,8 @@ class DiverseEnsemble:
                     ds,
                     fold_ids=fold_ids,
                     member_feature_masks=fam_masks,
-                    base_row_mult=spec_row_mults.get(spec_idx),
+                    member_rows=[sp.rows] * self.nfold,
+                    base_row_mult=tomek_keep if sp.tomek else None,
                     early_stopping_rounds=es,
                     early_stopping_mode="per_fold",
                     return_oof=True,
@@ -1367,8 +1289,8 @@ class DiverseEnsemble:
         # Group by exact effective early_stopping_rounds (with RF/DART always in patience=0) so per-spec
         # patience matches by_family mode identically.
         # Members of one batched Ensemble share the objective (dataset-immutable) and one base_row_mult,
-        # so also key waves by the spec's objective and by its row-policy mask.
-        waves_by_es: Dict[Tuple[int, str, int], List[int]] = {}
+        # so also key waves by the spec's objective and its Tomek flag. Row policies vary per member.
+        waves_by_es: Dict[Tuple[int, str, bool], List[int]] = {}
         for pos, si in enumerate(group_indices):
             sp = self.specs_[si]
             boosting_kind = _resolve_boosting_kind(base_params, sp.params)
@@ -1379,17 +1301,19 @@ class DiverseEnsemble:
                 eff_es = int(sp_es if sp_es is not None else self.early_stopping_rounds)
                 eff_es = max(0, eff_es)
             sp_obj = str(_canonicalize_params(sp.params).get("objective", base_params.get("objective", "")))
-            mult_key = si if si in spec_row_mults else -1
-            waves_by_es.setdefault((eff_es, sp_obj, mult_key), []).append(pos)
+            use_tomek = bool(sp.tomek and tomek_keep is not None)
+            waves_by_es.setdefault((eff_es, sp_obj, use_tomek), []).append(pos)
         boosters_grp = [[] for _ in range(n_grp)]
         stats_grp = [{} for _ in range(n_grp)]
 
-        for (wave_es, wave_obj, wave_mult_key), sub_positions in waves_by_es.items():
+        for (wave_es, wave_obj, wave_tomek), sub_positions in waves_by_es.items():
             if not sub_positions:
                 continue
             member_dicts: List[Dict[str, Any]] = []
             member_fids: List[int] = []
             member_oof_grps: List[int] = []
+            member_rows: List[Optional[RowPolicy]] = []
+            member_row_seeds: List[int] = []
             member_masks_list: List[np.ndarray] = []
             max_rounds = 1
             for local_idx, pos in enumerate(sub_positions):
@@ -1408,6 +1332,9 @@ class DiverseEnsemble:
                     member_dicts.append(ov)
                     member_fids.append(f)
                     member_oof_grps.append(local_idx)
+                    member_rows.append(sp.rows)
+                    # Same row-sampling seed as by_family mode (Bags(base_seed=seed + 100 * spec) member f).
+                    member_row_seeds.append(self.seed + si * 100 + f)
                     if spec_feature_masks is not None and si in spec_feature_masks:
                         member_masks_list.append(spec_feature_masks[si])
 
@@ -1432,7 +1359,9 @@ class DiverseEnsemble:
                 member_fold_ids=member_fids,
                 member_feature_masks=wave_feature_masks,
                 member_oof_groups=member_oof_grps,
-                base_row_mult=spec_row_mults.get(wave_mult_key),
+                member_rows=member_rows,
+                member_seeds=member_row_seeds,
+                base_row_mult=tomek_keep if wave_tomek else None,
                 early_stopping_rounds=wave_es,
                 early_stopping_mode="per_fold",
                 return_oof=True,
@@ -1484,18 +1413,14 @@ class DiverseEnsemble:
         self._is_dataframe = PANDAS_INSTALLED and isinstance(X, pd_DataFrame)
         has_cats, _ = self._detect_categoricals(X)
 
-        if self.task == "binary" and n_rows > 0:
-            pos_rate = float(np.mean(y_arr > 0.5))
-            self.minority_rate_ = min(pos_rate, 1.0 - pos_rate)
-        else:
-            self.minority_rate_ = None
+        profile = (
+            imbalance_profile(y_arr, threshold=self.imbalance_threshold)
+            if self.task == "binary" and n_rows > 0
+            else None
+        )
+        self.minority_rate_ = profile.minority_rate if profile is not None else None
         self.imbalance_applied_ = self.task == "binary" and (
-            self.imbalance is True
-            or (
-                self.imbalance == "auto"
-                and self.minority_rate_ is not None
-                and self.minority_rate_ < self.imbalance_threshold
-            )
+            self.imbalance is True or (self.imbalance == "auto" and profile is not None and profile.is_imbalanced)
         )
 
         if self.specs_input is not None:
@@ -1613,7 +1538,7 @@ class DiverseEnsemble:
             ob_mask = np.ones(n_total_feats, dtype=np.uint8)
             spec_feature_masks = {i: (ob_mask if sp.oblique else raw_mask) for i, sp in enumerate(self.specs_)}
 
-        spec_row_mults = self._build_spec_row_mults(X, y_arr)
+        tomek_keep = self._tomek_keep_mask(X, y_arr)
 
         t_train_all = time.perf_counter()
         all_indices = list(range(m_total))
@@ -1625,7 +1550,7 @@ class DiverseEnsemble:
                 fids,
                 base_params,
                 spec_feature_masks=spec_feature_masks,
-                spec_row_mults=spec_row_mults,
+                tomek_keep=tomek_keep,
             )
             for pos, si in enumerate(all_indices):
                 self.family_boosters_[si] = bst_all[pos]

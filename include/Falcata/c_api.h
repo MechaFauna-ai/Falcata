@@ -1212,8 +1212,12 @@ FALCATA_C_EXPORT int FLC_CVBoostersUpdateManyItersWithEval(
  * \param member_param_overrides Array of K per-member override parameter strings (nullable)
  * \param member_row_policies Array of K RowMultPolicy codes (0=all, 1=subsample, 2=bootstrap,
  *        3=fold_mask, 4=balanced_rus, 5=balanced_ros; nullable => all)
- * \param member_fold_ids Array of K holdout fold indices when policy==3 (nullable)
- * \param member_row_params Array of K floats/doubles: subsample fraction or RUS/ROS ratio (nullable)
+ * \param member_fold_ids Array of K holdout fold indices (-1 = none; nullable). A member with a fold index
+ *        is a CV member whatever its row policy: policy 3 trains on all non-held-out rows, and any other
+ *        policy is applied to the member's training rows only (held-out rows stay unresampled for
+ *        validation and OOF; RUS/ROS class counts exclude the held-out fold)
+ * \param member_row_params Array of K floats/doubles: subsample fraction or RUS/ROS target ratio
+ *        (<= 0 = auto, resolved from the member's own training rows; nullable)
  * \param member_row_stochastic Array of K ints: non-zero for stochastic Poisson ROS (nullable => 1)
  * \param member_seeds Array of K uint32 seeds for Philox row_mult generation (nullable)
  * \param member_max_iterations Array of K per-member max rounds (<=0 uses num_iterations; nullable)
@@ -1276,8 +1280,12 @@ FALCATA_C_EXPORT int FLC_EnsembleTrainCUDA(
  * \param num_members Number of ensemble members K (> 0)
  * \param member_param_overrides Optional length-K array of per-member parameter override strings
  * \param member_row_policies Optional length-K array of ``RowMultPolicy`` codes
- * \param member_fold_ids Array of K holdout fold indices when policy==3 (nullable)
- * \param member_row_params Array of K floats/doubles: subsample fraction or RUS/ROS ratio (nullable)
+ * \param member_fold_ids Array of K holdout fold indices (-1 = none; nullable). A member with a fold index
+ *        is a CV member whatever its row policy: policy 3 trains on all non-held-out rows, and any other
+ *        policy is applied to the member's training rows only (held-out rows stay unresampled for
+ *        validation and OOF; RUS/ROS class counts exclude the held-out fold)
+ * \param member_row_params Array of K floats/doubles: subsample fraction or RUS/ROS target ratio
+ *        (<= 0 = auto, resolved from the member's own training rows; nullable)
  * \param member_row_stochastic Array of K ints: non-zero for stochastic Poisson ROS (nullable => 1)
  * \param member_seeds Array of K uint32 seeds for Philox row_mult generation (nullable)
  * \param member_max_iterations Array of K per-member max rounds (<=0 uses num_iterations; nullable)
@@ -1439,8 +1447,10 @@ FALCATA_C_EXPORT int FLC_EnsembleClassifyOverrides(int num_keys,
  * \param num_members Number of ensemble members K (> 0)
  * \param member_param_overrides Optional length-K array of per-member parameter override strings
  * \param member_row_policies Optional length-K array of ``RowMultPolicy`` codes
- * \param member_fold_ids Optional length-K holdout fold indices (for ``kFoldMask``)
- * \param member_row_params Optional length-K policy parameters (subsample fraction or target ratio)
+ * \param member_fold_ids Optional length-K holdout fold indices (-1 = none); composes with any row policy
+ *        exactly as in ``FLC_EnsembleTrainCUDA``
+ * \param member_row_params Optional length-K policy parameters (subsample fraction or target ratio; <= 0 = auto
+ *        for RUS/ROS)
  * \param member_row_stochastic Optional length-K flags for stochastic ROS
  * \param member_seeds Optional length-K RNG seeds for member row multiplicity generation
  * \param member_max_iterations Optional length-K per-member iteration caps (<= 0 uses ``num_iterations``)
@@ -1503,8 +1513,10 @@ FALCATA_C_EXPORT int FLC_EnsembleTrainCPU(
  * \param num_members Number of ensemble members K (> 0)
  * \param member_param_overrides Optional length-K array of per-member parameter override strings
  * \param member_row_policies Optional length-K array of ``RowMultPolicy`` codes
- * \param member_fold_ids Optional length-K holdout fold indices (for ``kFoldMask``)
- * \param member_row_params Optional length-K policy parameters (subsample fraction or target ratio)
+ * \param member_fold_ids Optional length-K holdout fold indices (-1 = none); composes with any row policy
+ *        exactly as in ``FLC_EnsembleTrainCUDA``
+ * \param member_row_params Optional length-K policy parameters (subsample fraction or target ratio; <= 0 = auto
+ *        for RUS/ROS)
  * \param member_row_stochastic Optional length-K flags for stochastic ROS
  * \param member_seeds Optional length-K RNG seeds for member row multiplicity generation
  * \param member_max_iterations Optional length-K per-member iteration caps (<= 0 uses ``num_iterations``)
@@ -2456,6 +2468,53 @@ FALCATA_C_EXPORT int FLC_BoosterPredictEnsembleAggCUDA(BoosterHandle handle,
                                                        int out_on_device,
                                                        double* out_result,
                                                        int64_t* out_len);
+
+/*!
+ * \brief Summarise binary labels for imbalance-aware ensembling.
+ *
+ * Computes the (optionally weighted) minority-class rate, which label is the minority, the adaptive
+ * BalancedRUS/ROS "auto" ratio ``min(0.5, max(0.05, 5 * minority_rate))``, and whether imbalance-aware
+ * ensemble families apply (``minority_rate < threshold``). Labels ``> 0`` are positive.
+ *
+ * \param labels Length-``num_data`` binary labels
+ * \param weights Optional length-``num_data`` sample weights (nullable)
+ * \param num_data Number of rows (>= 0)
+ * \param threshold Imbalance threshold in (0, 0.5]
+ * \param[out] out_minority_rate Optional minority-class share in [0, 0.5]
+ * \param[out] out_minority_label Optional minority label (1 = positives are rarer, 0 = negatives)
+ * \param[out] out_auto_ratio Optional adaptive minority:majority target ratio
+ * \param[out] out_apply Optional flag: 1 when ``minority_rate < threshold``
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_EnsembleImbalanceProfile(const float* labels,
+                                                  const float* weights,
+                                                  int64_t num_data,
+                                                  double threshold,
+                                                  double* out_minority_rate,
+                                                  int* out_minority_label,
+                                                  double* out_auto_ratio,
+                                                  int* out_apply);
+
+/*!
+ * \brief JSON catalog of the imbalance-aware ensemble families for a preset.
+ *
+ * Writes a JSON array; each entry is ``{"name": str, "params": {...}, "row_policy": int (RowMultPolicy),
+ * "row_param": float (<= 0 = auto), "row_stochastic": bool, "tomek": bool, "num_boost_round": int,
+ * "early_stopping_rounds": int}`` (``-1`` inherits the ensemble default). Each family pairs a tree type
+ * (GBDT, Extra-Trees GBDT, RF, ERT) with one remedy (BalancedRUS, BalancedROS, Tomek-link cleaning,
+ * focal loss or ``is_unbalance``). Train them as CV members of ``FLC_EnsembleTrainCUDAEx`` /
+ * ``FLC_EnsembleTrainCPUEx`` (``member_fold_ids`` plus the family's row policy).
+ *
+ * \param preset "fast" (4 families), "standard" (8) or "automl" (11)
+ * \param buffer_len Size of ``out_str`` in bytes
+ * \param[out] out_len Required size including the terminating NUL
+ * \param[out] out_str Output buffer (written only when ``buffer_len >= *out_len``)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_EnsembleImbalancedFamilies(const char* preset,
+                                                    int64_t buffer_len,
+                                                    int64_t* out_len,
+                                                    char* out_str);
 
 /*!
  * \brief Compose ``num_arrays`` uint8 row-multiplicity vectors via saturating multiplication.
@@ -3753,7 +3812,8 @@ FALCATA_C_EXPORT int FLC_FindTomekLinks(const float* X,
  * \param labels Optional float32 binary labels (required for policies 4 and 5)
  * \param fold_ids Optional uint8_t fold assignments (required for policy 3)
  * \param holdout_fold Fold ID to exclude (for policy 3)
- * \param param Policy parameter (fraction for policy 1, ratio for policies 4 and 5)
+ * \param param Policy parameter (fraction for policy 1, ratio for policies 4 and 5; for 4 and 5 a value <= 0
+ *              selects the adaptive auto ratio ``min(0.5, max(0.05, 5 * minority_rate))``)
  * \param stochastic Non-zero for stochastic Poisson ROS (policy 5), 0 for deterministic floor/ceil
  * \param seed RNG seed
  * \param stream_id Stream/member index for independent draws
