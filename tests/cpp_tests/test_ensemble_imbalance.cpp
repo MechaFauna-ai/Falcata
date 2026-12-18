@@ -12,6 +12,8 @@
 #include <string>
 #include <vector>
 
+#include <Falcata/utils/row_mult.hpp>
+
 namespace {
 
 std::vector<float> RareLabels(int64_t n, int64_t every) {
@@ -118,6 +120,43 @@ TEST(EnsembleImbalance, CVCleanTomekRecordsCrossFoldExemption) {
   EXPECT_EQ(keep[1], 0u);
   EXPECT_EQ(exempt[1], 0u);  // partner is row 0 in fold 0 -> exempt row 1 when fold 0 is held out
   EXPECT_EQ(exempt[0], 255u);
+
+  // Verify ApplyFoldAndBaseRowMultCPU applies the exemption even when fold_ids is nullptr
+  // (the kFoldMask / kBalancedRUSDynamic path where fold mask is already baked into row_mult).
+  std::vector<uint8_t> rm_fold0 = {0u, 1u, 0u, 1u};
+  Falcata::ApplyFoldAndBaseRowMultCPU(rm_fold0.data(), nullptr, 0, keep.data(), exempt.data(), 4);
+  EXPECT_EQ(rm_fold0[0], 0u);  // held-out fold 0
+  EXPECT_EQ(rm_fold0[1], 1u);  // exempted because Tomek partner is in held-out fold 0!
+  EXPECT_EQ(rm_fold0[2], 0u);  // held-out fold 0
+  EXPECT_EQ(rm_fold0[3], 1u);
+
+  // Verify fold_id == 255 does NOT collide with the 255 "no exemption" sentinel.
+  const std::vector<uint8_t> keep_drop = {0u, 1u};
+  const std::vector<uint8_t> exempt_none = {255u, 255u};
+  std::vector<uint8_t> rm_f255 = {1u, 1u};
+  Falcata::ApplyFoldAndBaseRowMultCPU(rm_f255.data(), nullptr, 255, keep_drop.data(), exempt_none.data(), 2);
+  EXPECT_EQ(rm_f255[0], 0u);
+  EXPECT_EQ(rm_f255[1], 1u);
+}
+
+TEST(EnsembleImbalance, ThresholdOptimizerWeightedTiesAndInputValidation) {
+  // All-tied weighted scores: fn/tn floating-point drift at the final tie group must clamp to 0 (MCC == 0.0).
+  const std::vector<double> scores = {0.5, 0.5, 0.5, 0.5};
+  const std::vector<double> y = {1.0, 0.0, 1.0, 0.0};
+  const std::vector<double> w = {0.1, 0.2, 0.3, 0.7};
+  double thr = 0.0, score = -1.0, prec = 0.0, rec = 0.0;
+  ASSERT_EQ(FLC_OptimizeBinaryThreshold(scores.data(), y.data(), w.data(), 4, 3, 1.0, &thr, &score, &prec, &rec), 0);
+  EXPECT_EQ(score, 0.0);
+
+  // Reject NaN scores and negative weights cleanly (no std::sort UB).
+  const std::vector<double> nan_scores = {0.5, std::numeric_limits<double>::quiet_NaN(), 0.2, 0.1};
+  EXPECT_NE(FLC_OptimizeBinaryThreshold(nan_scores.data(), y.data(), nullptr, 4, 0, 1.0, &thr, nullptr, nullptr,
+                                        nullptr),
+            0);
+  const std::vector<double> neg_w = {1.0, -0.5, 1.0, 1.0};
+  EXPECT_NE(FLC_OptimizeBinaryThreshold(scores.data(), y.data(), neg_w.data(), 4, 0, 1.0, &thr, nullptr, nullptr,
+                                        nullptr),
+            0);
 }
 
 TEST(EnsembleImbalance, NativeCVSelectorPRAUCAndThresholdOptimizer) {

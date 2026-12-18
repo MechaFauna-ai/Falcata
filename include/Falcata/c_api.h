@@ -3876,11 +3876,11 @@ FALCATA_C_EXPORT int FLC_FindTomekLinks(const float* X,
                                         double* out_elapsed_ms);
 
 /*!
- * \brief CV-clean single-pass Tomek Links detector on GPU or CPU.
+ * \brief Single-pass Tomek Links detector on GPU or CPU with cross-fold exemption tracking.
  *
  * Identical to ``FLC_FindTomekLinks``, plus when ``fold_ids`` and ``out_exempt_fold`` are non-NULL,
  * records the partner's fold in ``out_exempt_fold[q]`` for cross-fold dropped rows (255 = none) so
- * CV members never drop a training row solely because of a held-out fold partner.
+ * CV members never suffer held-out-label-driven removals (note: does not re-run 1-NN per fold).
  */
 FALCATA_C_EXPORT int FLC_FindTomekLinksCV(const float* X,
                                           const float* y,

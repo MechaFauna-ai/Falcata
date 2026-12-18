@@ -147,14 +147,15 @@ inline double ComputeNegPRAUC(const double* scores,
                               const double* sample_weight,
                               int64_t n,
                               std::vector<int64_t>* order_buf) {
-  order_buf->resize(static_cast<size_t>(n));
-  std::iota(order_buf->begin(), order_buf->end(), 0);
-  std::sort(order_buf->begin(), order_buf->end(), [scores](int64_t a, int64_t b) {
-    return scores[a] > scores[b];
-  });
   double total_pos = 0.0;
   for (int64_t i = 0; i < n; ++i) {
+    if (!std::isfinite(scores[i])) {
+      Log::Fatal("ComputeNegPRAUC: scores[%" PRId64 "] must be finite, got %g", i, scores[i]);
+    }
     const double wi = (sample_weight != nullptr) ? sample_weight[i] : 1.0;
+    if (!std::isfinite(wi) || wi < 0.0) {
+      Log::Fatal("ComputeNegPRAUC: sample_weight[%" PRId64 "] must be finite and >= 0, got %g", i, wi);
+    }
     if (y[i] > 0.0) {
       total_pos += wi;
     }
@@ -162,6 +163,11 @@ inline double ComputeNegPRAUC(const double* scores,
   if (total_pos <= 0.0) {
     return 1.0;
   }
+  order_buf->resize(static_cast<size_t>(n));
+  std::iota(order_buf->begin(), order_buf->end(), 0);
+  std::sort(order_buf->begin(), order_buf->end(), [scores](int64_t a, int64_t b) {
+    return scores[a] > scores[b];
+  });
   double tp = 0.0;
   double fp = 0.0;
   double ap = 0.0;
@@ -1061,6 +1067,10 @@ inline void SelectEnsembleWeightsCV(const double* X,
   if (solver_kind < 0 || solver_kind > 3) {
     Log::Fatal("FLC_SelectEnsembleWeightsCV: invalid solver_kind %d (expected 0..3)", solver_kind);
   }
+  if (eval_space < 0 || eval_space > 2) {
+    Log::Fatal("FLC_SelectEnsembleWeightsCV: invalid eval_space %d (expected 0=mse, 1=prob_logloss, 2=raw_logloss)",
+               eval_space);
+  }
   const bool is_logistic = (solver_kind >= 2);
   const bool simplex = (solver_kind == 1 || solver_kind == 3);
   const size_t M = static_cast<size_t>(n_models);
@@ -1220,7 +1230,13 @@ inline void OptimizeBinaryThreshold(const double* scores,
   double total_pos = 0.0;
   double total_neg = 0.0;
   for (int64_t i = 0; i < n_rows; ++i) {
+    if (!std::isfinite(scores[i])) {
+      Log::Fatal("FLC_OptimizeBinaryThreshold: scores[%" PRId64 "] must be finite, got %g", i, scores[i]);
+    }
     const double wi = (sample_weight != nullptr) ? sample_weight[i] : 1.0;
+    if (!std::isfinite(wi) || wi < 0.0) {
+      Log::Fatal("FLC_OptimizeBinaryThreshold: sample_weight[%" PRId64 "] must be finite and >= 0, got %g", i, wi);
+    }
     if (y[i] > 0.0) {
       total_pos += wi;
     } else {
@@ -1263,8 +1279,8 @@ inline void OptimizeBinaryThreshold(const double* scores,
       }
       ++j;
     }
-    const double fn = total_pos - tp;
-    const double tn = total_neg - fp;
+    const double fn = (j < n_rows) ? std::max(0.0, total_pos - tp) : 0.0;
+    const double tn = (j < n_rows) ? std::max(0.0, total_neg - fp) : 0.0;
     const double prec = (tp + fp > 0.0) ? (tp / (tp + fp)) : 0.0;
     const double rec = tp / total_pos;
     double score_val = 0.0;

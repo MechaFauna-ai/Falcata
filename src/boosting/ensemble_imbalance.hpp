@@ -29,6 +29,28 @@ inline double AutoBalanceRatio(double minority_rate) {
   return std::min(0.5, std::max(0.05, 5.0 * minority_rate));
 }
 
+/*! \brief Shared binary class-weight helper matching BinaryLogloss (used by both CPU and CUDA ensemble trainers). */
+inline void ComputeBinaryLabelWeights(bool is_unbalance, double scale_pos_weight, double focal_alpha,
+                                      data_size_t cnt_pos, data_size_t cnt_neg,
+                                      double* out_lw_pos, double* out_lw_neg) {
+  double lw_pos = 1.0;
+  double lw_neg = 1.0;
+  if (is_unbalance && cnt_pos > 0 && cnt_neg > 0) {
+    if (cnt_pos > cnt_neg) {
+      lw_neg = static_cast<double>(cnt_pos) / static_cast<double>(cnt_neg);
+    } else {
+      lw_pos = static_cast<double>(cnt_neg) / static_cast<double>(cnt_pos);
+    }
+  }
+  lw_pos *= scale_pos_weight;
+  if (focal_alpha >= 0.0) {
+    lw_pos = focal_alpha;
+    lw_neg = 1.0 - focal_alpha;
+  }
+  *out_lw_pos = lw_pos;
+  *out_lw_neg = lw_neg;
+}
+
 /*! \brief Exact analytical Bayes log-odds shift to map a model trained at ``eff_prior`` back to ``true_prior``.
  *
  * Returns 0 when the priors match (bit-identical to uncalibrated validation for standard CV members).

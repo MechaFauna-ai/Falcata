@@ -8,6 +8,7 @@
 #include <Falcata/utils/openmp_wrapper.h>
 
 #include <algorithm>
+#include <cinttypes>
 #include <cmath>
 #include <sstream>
 #include <string>
@@ -22,6 +23,14 @@ ImbalanceProfile ComputeImbalanceProfile(const float* labels, const float* weigh
                                          double threshold) {
   if (!(threshold > 0.0 && threshold <= 0.5)) {
     Log::Fatal("Imbalance threshold must lie in (0, 0.5], got %g", threshold);
+  }
+  if (weights != nullptr) {
+    for (int64_t i = 0; i < num_data; ++i) {
+      const double w = static_cast<double>(weights[i]);
+      if (!std::isfinite(w) || w < 0.0) {
+        Log::Fatal("ComputeImbalanceProfile: weights[%" PRId64 "] must be finite and >= 0, got %g", i, w);
+      }
+    }
   }
   double w_pos = 0.0;
   double w_neg = 0.0;

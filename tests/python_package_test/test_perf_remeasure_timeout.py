@@ -139,9 +139,10 @@ def test_remeasurement_result_paths_are_preserved(perf, monkeypatch, success):
     def spawn(command, **kwargs):
         if success:
             Path(kwargs["env"]["FALCATA_GATES_RESULTS"]).write_text(
-                json.dumps({"results": {"first": {"construct_sec": 0.1, "train_sec": 0.2}}})
+                json.dumps({"results": {"first": {"ok": True, "construct_sec": 0.1, "train_sec": 0.2}}})
             )
         return process
 
     monkeypatch.setattr(perf.subprocess, "Popen", spawn)
-    assert perf.remeasure("first") == (0.3 if success else None)
+    expected = {"first": 0.3, "first:construct": 0.1, "first:train": 0.2}
+    assert perf.remeasure("first") == (expected if success else None)

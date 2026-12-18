@@ -8,6 +8,7 @@ import types
 from pathlib import Path
 from unittest.mock import Mock
 
+import numpy as np
 import pytest
 
 
@@ -23,7 +24,10 @@ def test_optimized_benchmark_rejects_wrong_tree_count(monkeypatch, function, cor
     ns = {
         "time": time,
         "statistics": statistics,
-        "load": lambda _: (None, None),
+        "load": lambda _: (np.zeros((4, 2)), np.zeros(4)),
+        "input_identity": lambda _: "test input",
+        "timing_profile": lambda *_: "test profile",
+        "PREDICT_ROWS": 4,
         "BASE": {},
         "REPEATS": 1,
         "MAX_REPEATS": 1,

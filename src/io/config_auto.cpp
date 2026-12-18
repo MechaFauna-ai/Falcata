@@ -201,6 +201,7 @@ const std::unordered_set<std::string>& Config::parameter_set() {
   "valid",
   "num_iterations",
   "learning_rate",
+  "trees_per_gradient",
   "num_leaves",
   "tree_learner",
   "tree_mode",
@@ -375,6 +376,9 @@ void Config::GetMembersFromString(const std::unordered_map<std::string, std::str
 
   GetDouble(params, "learning_rate", &learning_rate);
   CHECK_GT(learning_rate, 0.0);
+
+  GetInt(params, "trees_per_gradient", &trees_per_gradient);
+  CHECK_GT(trees_per_gradient, 0);
 
   GetInt(params, "num_leaves", &num_leaves);
   CHECK_GT(num_leaves, 1);
@@ -924,6 +928,7 @@ const std::unordered_map<std::string, std::vector<std::string>>& Config::paramet
     {"valid", {"test", "valid_data", "valid_data_file", "test_data", "test_data_file", "valid_filenames"}},
     {"num_iterations", {"num_iteration", "n_iter", "num_tree", "num_trees", "num_round", "num_rounds", "nrounds", "num_boost_round", "n_estimators", "max_iter"}},
     {"learning_rate", {"shrinkage_rate", "eta"}},
+    {"trees_per_gradient", {}},
     {"num_leaves", {"num_leaf", "max_leaves", "max_leaf", "max_leaf_nodes"}},
     {"tree_learner", {"tree", "tree_type", "tree_learner_type"}},
     {"tree_mode", {}},
@@ -1095,6 +1100,7 @@ const std::unordered_map<std::string, std::string>& Config::ParameterTypes() {
     {"valid", "vector<string>"},
     {"num_iterations", "int"},
     {"learning_rate", "double"},
+    {"trees_per_gradient", "int"},
     {"num_leaves", "int"},
     {"tree_learner", "string"},
     {"tree_mode", "string"},

@@ -1189,6 +1189,13 @@ std::string GBDT::FormatLoadedParameter() const {
         param_dump.replace(pos, from.size(), "[device_type: cpu]");
       }
     }
+    if (config_->trees_per_gradient > 1) {
+      // a [no-save] parameter, written only when it shaped the trees: refit needs their shrinkage
+      if (!param_dump.empty() && param_dump.back() != '\n') {
+        param_dump += '\n';
+      }
+      param_dump += "[trees_per_gradient: " + std::to_string(config_->trees_per_gradient) + "]\n";
+    }
     return param_dump;
   }
   return loaded_parameter_;

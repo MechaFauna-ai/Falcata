@@ -6069,6 +6069,9 @@ class Booster:
             self.__is_predicted_cur_iter = [False for _ in range(self.__num_dataset)]
             return produced_empty_tree.value == 1
         else:
+            if int(self.params.get("trees_per_gradient", 1)) > 1:
+                # before the objective is reset below, so that a refusal leaves the booster as it was
+                raise FalcataError("trees_per_gradient > 1 is not supported with a custom objective")
             if not self.__set_objective_to_none:
                 self.reset_parameter({"objective": "none"}).__set_objective_to_none = True
             grad, hess = fobj(self.__inner_predict(data_idx=0), self.train_set)

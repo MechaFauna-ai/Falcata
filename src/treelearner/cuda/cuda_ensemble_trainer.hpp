@@ -188,6 +188,10 @@ class CUDAEnsembleTrainer {
 
     // Dynamic per-iteration bagging buffers (when config.bagging_fraction < 1.0 && bagging_freq > 0).
     CUDAVector<uint8_t> d_eff_row_mult;
+    /*! \brief trees_per_gradient > 1: the gradients of the member's current batch and that batch's index (-1: none) */
+    CUDAVector<score_t> batch_grads;
+    CUDAVector<score_t> batch_hess;
+    int gradient_batch = -1;
     CUDAVector<data_size_t> dyn_bag_indices;
     data_size_t dyn_bag_cnt = 0;
     data_size_t dyn_first_active_row = 0;

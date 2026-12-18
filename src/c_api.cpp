@@ -408,6 +408,13 @@ void Booster::ResetConfig(const char* parameters) {
         param.count("objective") > 0 || (train_data_ != nullptr && ResetsAnyOf(param, kObjectiveParameters));
     const bool rebuild_metrics =
         rebuild_objective || (train_data_ != nullptr && ResetsAnyOf(param, kMetricParameters));
+    if (train_data_ != nullptr) {
+      // refuse before the new objective replaces the old one
+      const GBDT* gbdt = dynamic_cast<const GBDT*>(boosting_.get());
+      if (gbdt != nullptr) {
+        gbdt->CheckTreesPerGradientForTraining(config_);
+      }
+    }
     if (rebuild_metrics) {
       // recreating the objective requires training data to initialize
       // against; a model-loaded booster has none
@@ -2500,12 +2507,17 @@ int FLC_BuildRowMult(int32_t policy,
   }
   CHECK_NOTNULL(out_row_mult);
   const auto p = static_cast<Falcata::RowMultPolicy>(policy);
+  if (p == Falcata::RowMultPolicy::kBalancedRUSDynamic) {
+    Log::Fatal("FLC_BuildRowMult does not support kBalancedRUSDynamic (policy 6), which resamples per tree inside "
+               "the ensemble trainer.");
+  }
   // BalancedRUS/ROS: finite param <= 0 selects the adaptive "auto" ratio from the label counts.
   if (p == Falcata::RowMultPolicy::kBalancedRUS || p == Falcata::RowMultPolicy::kBalancedROS) {
+    CHECK_NOTNULL(labels);
     if (!std::isfinite(param)) {
       Log::Fatal("BalancedRUS/ROS ratio must be finite (<= 0 for auto), got %g", param);
     }
-    if (param <= 0.0 && labels != nullptr) {
+    if (param <= 0.0) {
       param = Falcata::ComputeImbalanceProfile(labels, nullptr, num_data, 0.5).auto_ratio;
     }
   }

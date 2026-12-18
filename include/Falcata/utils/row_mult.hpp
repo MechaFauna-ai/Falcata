@@ -27,6 +27,10 @@ namespace Falcata {
  *
  * Independent sampling policies compose via saturating multiplication:
  *   row_mult[i] = min(255, a[i] * b[i]).
+ *
+ * Static policies (All, Subsample, Bootstrap, FoldMask, BalancedRUS, deterministic BalancedROS)
+ * are bit-identical between CPU and CUDA; stochastic BalancedROS and BalancedRUSDynamic use
+ * backend-specific per-tree RNG paths.
  */
 enum class RowMultPolicy : int32_t {
   kAll = 0,
@@ -276,7 +280,8 @@ inline void ComposeRowMultCPU(const uint8_t* a, const uint8_t* b, uint8_t* out,
 
 /*!
  * \brief Compose optional fold holdout mask and optional base_row_mult (with optional per-row
- *        CV-clean exempt fold, e.g. Tomek partner fold) in-place into ``row_mult``.
+ *        exempt fold, e.g. Tomek partner fold so held-out rows never drive training removals)
+ *        in-place into ``row_mult``.
  */
 inline void ApplyFoldAndBaseRowMultCPU(uint8_t* row_mult,
                                        const uint8_t* fold_ids,
@@ -289,6 +294,9 @@ inline void ApplyFoldAndBaseRowMultCPU(uint8_t* row_mult,
   if (!apply_fold && !apply_base) {
     return;
   }
+  // Exemption check is decoupled from apply_fold (kFoldMask / kBalancedRUSDynamic bake the fold
+  // mask into row_mult before calling this) and skips sentinel 255 ("no exemption").
+  const bool apply_exempt = (holdout_fold >= 0 && holdout_fold < 255 && base_exempt_fold != nullptr);
   const uint8_t hf = static_cast<uint8_t>(holdout_fold >= 0 ? holdout_fold : 0);
   #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static)
   for (data_size_t i = 0; i < num_data; ++i) {
@@ -298,7 +306,7 @@ inline void ApplyFoldAndBaseRowMultCPU(uint8_t* row_mult,
     }
     if (apply_base) {
       uint8_t bm = base_row_mult[i];
-      if (bm == 0u && apply_fold && base_exempt_fold != nullptr && base_exempt_fold[i] == hf) {
+      if (bm == 0u && apply_exempt && base_exempt_fold[i] == hf) {
         bm = 1u;
       }
       const uint16_t prod = static_cast<uint16_t>(row_mult[i]) * static_cast<uint16_t>(bm);

@@ -224,6 +224,10 @@ void CUDASingleGPUTreeLearner::Init(const Dataset* train_data, bool is_constant_
   if (forest_row_data_source_ != nullptr) {
     // cuda_plan key forest_batched: a slot reads the booster learner's bin matrix (same data, read-only after Init)
     cuda_histogram_constructor_->ShareRowData(forest_row_data_source_->cuda_histogram_constructor_->row_data_shared());
+    if (forest_slot_) {
+      // and, with colmajor_direct, its one device copy of the bin matrix (read-only while the group trains)
+      cuda_histogram_constructor_->ShareViews(forest_row_data_source_->cuda_histogram_constructor_.get());
+    }
   }
   cuda_histogram_constructor_->Init(train_data_, share_state_.get());
   // cuda_plan key forest_count_hist: a forest slot shares the booster learner's codes (same gradient arrays)
@@ -7077,6 +7081,8 @@ Tree* CUDASingleGPUTreeLearner::Train(const score_t* gradients,
     // the CPU learner
     return new Tree(2, false, false);
   }
+  // a forest slot sharing the booster learner's views follows a regime it chose anew since (a parameter reset)
+  cuda_histogram_constructor_->FollowSourceViews();
   MaybeInitColMajorFill();
   if (construct_saturation_floor_ > 0 &&
       FalcataPlan::Get().batch_construct_saturation_floor != construct_saturation_floor_) {

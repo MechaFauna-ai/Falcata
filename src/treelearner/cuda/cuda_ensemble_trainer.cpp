@@ -301,7 +301,8 @@ CUDAEnsembleTrainer::CUDAEnsembleTrainer(const Dataset* train_data, const std::s
                    k, members[k].valid_metric_kind);
       }
     }
-    ms.learning_rate = ms.is_rf ? 1.0 : ms.config.learning_rate;
+    GBDT::CheckTreesPerGradient(ms.config);
+    ms.learning_rate = ms.is_rf ? 1.0 : BatchedShrinkage(ms.config.learning_rate, ms.config.trees_per_gradient);
     members_.push_back(std::move(m_ptr));
   }
 
@@ -392,22 +393,10 @@ void CUDAEnsembleTrainer::FinalizeMemberStatsAndInitScore(MemberState* m,
     const data_size_t cnt_pos = static_cast<data_size_t>(st.cnt_pos);
     const data_size_t cnt_neg = static_cast<data_size_t>(st.cnt_neg);
     m->need_train = (cnt_pos > 0 && cnt_neg > 0);
-    m->label_w_neg = 1.0;
-    m->label_w_pos = 1.0;
-    if (m->config.is_unbalance && cnt_pos > 0 && cnt_neg > 0) {
-      if (cnt_pos > cnt_neg) {
-        m->label_w_pos = 1.0;
-        m->label_w_neg = static_cast<double>(cnt_pos) / static_cast<double>(cnt_neg);
-      } else {
-        m->label_w_pos = static_cast<double>(cnt_neg) / static_cast<double>(cnt_pos);
-        m->label_w_neg = 1.0;
-      }
-    }
-    m->label_w_pos *= static_cast<double>(m->config.scale_pos_weight);
-    if (m->config.focal_alpha >= 0.0) {
-      m->label_w_pos = static_cast<double>(m->config.focal_alpha);
-      m->label_w_neg = 1.0 - static_cast<double>(m->config.focal_alpha);
-    }
+    ComputeBinaryLabelWeights(
+        m->config.is_unbalance, static_cast<double>(m->config.scale_pos_weight),
+        static_cast<double>(m->config.focal_alpha), cnt_pos, cnt_neg,
+        &m->label_w_pos, &m->label_w_neg);
 
     if (st.sum_w <= 0.0) {
       m->train_prior = 0.5;
@@ -620,6 +609,10 @@ void CUDAEnsembleTrainer::InitMembers(const uint8_t* fold_ids,
     CUDASUCCESS_OR_FATAL(cudaGetLastError());
 
     m.has_member_row_mult = (m.spec.row_policy != RowMultPolicy::kAll) || use_base || IsCVMember(m);
+    if (m.has_member_row_mult && m.config.trees_per_gradient > 1) {
+      Log::Fatal("CUDAEnsembleTrainer: member %zu: trees_per_gradient > 1 is not supported with per-row multiplicities "
+                 "(folds, member row sampling or a base row_mult).", k);
+    }
 
     if (m.has_member_row_mult) {
       m.static_indices.Resize(static_cast<size_t>(num_data_));
@@ -849,6 +842,12 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
   bool any_member_es = false;
   for (int k = 0; k < K; ++k) {
     MemberState& m = *members_[k];
+    if (es_mode == EnsembleEarlyStoppingMode::kMeanAcrossFolds &&
+        m.spec.early_stopping_rounds >= 0 && m.spec.early_stopping_rounds != early_stopping_rounds) {
+      Log::Fatal("CUDAEnsembleTrainer::Train member %d sets per-member early_stopping_rounds=%d, which is "
+                 "incompatible with early_stopping_mode=mean (global early_stopping_rounds=%d); use per_fold mode.",
+                 k, m.spec.early_stopping_rounds, early_stopping_rounds);
+    }
     m.eff_es_rounds = (m.spec.early_stopping_rounds >= 0) ? m.spec.early_stopping_rounds : early_stopping_rounds;
     m.eff_valid_metric_kind = (m.spec.valid_metric_kind >= 0)
                                   ? static_cast<EnsembleValidMetricKind>(m.spec.valid_metric_kind)
@@ -1136,18 +1135,36 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
         DartDropForMember(&m, exec_stream);
       }
 
+      // trees_per_gradient > 1: the member keeps the gradients of its batch's first iteration (its own buffers: a
+      // member may change slots between iterations)
+      const int batch_size = m.config.trees_per_gradient;
+      if (batch_size > 1 && m.batch_grads.Size() < static_cast<size_t>(num_data_)) {
+        m.batch_grads.Resize(static_cast<size_t>(num_data_));
+        m.batch_hess.Resize(static_cast<size_t>(num_data_));
+        if (is_constant_hessian_) {
+          // the gradient kernel leaves a constant hessian alone: the slot's buffer of ones
+          CopyFromCUDADeviceToCUDADevice<score_t>(m.batch_hess.RawData(), slot_hess_[w].RawData(),
+                                                  static_cast<size_t>(num_data_), __FILE__, __LINE__);
+        }
+      }
+      CUDAVector<score_t>& grads = batch_size > 1 ? m.batch_grads : slot_grads_[w];
+      CUDAVector<score_t>& hess = batch_size > 1 ? m.batch_hess : slot_hess_[w];
       const double* grad_scores = m.is_rf ? nullptr : m.cuda_scores.RawDataReadOnly();
-      if (obj_kind_ == ObjKind::kRegressionL2) {
+      const bool reuse_gradients = batch_size > 1 && m.gradient_batch == m.trained_iters / batch_size;
+      m.gradient_batch = m.trained_iters / batch_size;
+      if (reuse_gradients) {
+        // nothing to compute
+      } else if (obj_kind_ == ObjKind::kRegressionL2) {
         EnsembleLaunchRegressionL2Gradients(
             grad_scores, cuda_labels_.RawDataReadOnly(), d_w, d_rm,
-            first_active, num_data_, slot_grads_[w].RawData(), slot_hess_[w].RawData(),
+            first_active, num_data_, grads.RawData(), hess.RawData(),
             !is_constant_hessian_, exec_stream, m.init_score);
       } else {
         EnsembleLaunchBinaryGradients(
             grad_scores, cuda_labels_.RawDataReadOnly(), d_w, d_rm,
             first_active, static_cast<double>(m.config.sigmoid), m.label_w_neg, m.label_w_pos,
             static_cast<double>(m.config.focal_gamma), num_data_,
-            slot_grads_[w].RawData(), slot_hess_[w].RawData(), exec_stream, m.init_score);
+            grads.RawData(), hess.RawData(), exec_stream, m.init_score);
       }
 
       // Set exact standalone per-member TreeCounters & column sample.
@@ -1164,7 +1181,7 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
       }
 
       const bool is_first_tree = m.trees.empty();
-      slot->StartTrainAsync(slot_grads_[w].RawDataReadOnly(), slot_hess_[w].RawDataReadOnly(),
+      slot->StartTrainAsync(grads.RawDataReadOnly(), hess.RawDataReadOnly(),
                             is_first_tree, /*retained_leaf_buf=*/nullptr, /*retained_leaf_size=*/0,
                             &states[static_cast<size_t>(i)]);
       active_step[static_cast<size_t>(i)] =
@@ -1813,7 +1830,7 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
           if (fold_valid_wsum[k] > 0.0) {
             if (member_evaluated[static_cast<size_t>(k)]) {
               const double mean_loss = pinned_metric_sums_[k] / fold_valid_wsum[k];
-              metric_val = (valid_metric_kind == EnsembleValidMetricKind::kRMSE)
+              metric_val = (members_[k]->eff_valid_metric_kind == EnsembleValidMetricKind::kRMSE)
                                ? std::sqrt(std::max(0.0, mean_loss))
                                : mean_loss;
             } else {
@@ -1938,7 +1955,7 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
       custom_obj.reset(ObjectiveFunction::CreateObjectiveFunction(m.config.objective, m.config));
       member_obj = custom_obj.get();
     }
-    if (m.is_dart && m.eff_es_rounds > 0 && m.best_iter > 0 && !m.best_dart_cum_scale.empty()) {
+    if (m.is_dart && (use_mean_es || m.eff_es_rounds > 0) && m.best_iter > 0 && !m.best_dart_cum_scale.empty()) {
       const size_t n_restore = std::min<size_t>(
           static_cast<size_t>(m.best_iter), std::min(m.best_dart_cum_scale.size(), m.trees.size()));
       for (size_t idx = 0; idx < n_restore; ++idx) {
