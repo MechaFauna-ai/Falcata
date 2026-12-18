@@ -5,6 +5,34 @@ change, upgrade notes and measurements, are on the
 [releases page](https://github.com/MechaFauna-ai/Falcata/releases). Dates are
 the dates each version was published on [PyPI](https://pypi.org/project/falcata/#history).
 
+## [1.4.0] - Unreleased
+
+- Native single-GPU diverse-tree ensembling and AutoML (`DiverseEnsemble`,
+  `CUDAEnsembleTrainer`, `FLC_EnsembleSelectAndMerge`) with CatBoost-style
+  1-way/2-way `CatCTRPool`, supervised ridge oblique projections + embedded
+  missingness summaries, 8-bit tail-aware binning (`tail_bin_fraction`),
+  imbalance-aware presets (`imbalance="auto"`), and CV-gated L2 residual
+  stacking (`meta_learner="auto"`).
+- Broader NVIDIA GPU architecture tuning across Turing (`sm_75`), Ampere
+  (`sm_80`), Hopper (`sm_90`), Blackwell (`sm_100`/`sm_120`), and 1/64-rate
+  FP64 consumer GPUs; non-quantized sparse batched GPU histograms; multi-GPU
+  NCCL worker-pool and packed-collective overhaul; default
+  `CUDA_MODULE_LOADING=LAZY`; native Linux ARM64 CPU + CUDA CI.
+- New tree algorithms and objectives: oblivious (symmetric) trees, per-node
+  sparse oblique splits, Honest Trees, GPU-native fast DART, TF-DF local
+  missing-value imputation, bottom-up post-pruning (`post_prune_gamma`),
+  `trees_per_gradient`, Focal Loss, unified `uint8` `row_mult` resampling +
+  CPU/GPU Tomek Links, and opt-in Breiman log-odds binary RF leaves.
+- Unified C++ lossless and dynamic forest compression (`falcata.compress`),
+  embedded `ObliquePool` / `CatCTRPool` inside C++ `Booster` (`.txt`/`.falb`),
+  native GPU `pred_early_stop`, C-ABI auto predict routing, cached `FastConfig`,
+  and an adaptive OpenMP barrier-wake threshold for small-batch CPU prediction.
+- NumPy-only Python runtime dependency (lazy `scipy`, dropped `narwhals` and
+  `nanoarrow`), C++ core consolidation for training/CV/importers/DataFrames,
+  and the new documentation site at `docs.mechafauna.ai/Falcata`.
+- **Models that change:** CUDA `extra_trees=true` and `cat_random_search` now
+  use stateless Philox RNG on batched-level and `device_tree` routes.
+
 ## [1.3.0.post1] - 2026-12-08
 
 Package metadata only; the code is 1.3.0. The PyPI summary and README now
@@ -79,6 +107,7 @@ fixed in 1.0.5.
 
 First stable release.
 
+[1.4.0]: https://github.com/MechaFauna-ai/Falcata/releases/tag/v1.4.0
 [1.3.0.post1]: https://github.com/MechaFauna-ai/Falcata/releases/tag/v1.3.0.post1
 [1.3.0]: https://github.com/MechaFauna-ai/Falcata/releases/tag/v1.3.0
 [1.2.0]: https://github.com/MechaFauna-ai/Falcata/releases/tag/v1.2.0

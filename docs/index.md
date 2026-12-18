@@ -90,4 +90,4 @@ booster.save_model("model.txt")
     - [C API, R Package & CLI](reference/c-api-r-cli.md) — Exported `FLC_*` symbols, `LGBM_*` compatibility aliases, R package, and CLI tools.
     - [Performance & Design Notes](reference/performance-and-design.md) — Benchmark methodology, headline speedups, and pointers to design docs.
 - **Release Notes**
-    - [Falcata 1.3.0](release-notes/1.3.0.md), [1.2.0](release-notes/1.2.0.md), and [1.1.0](release-notes/1.1.0.md).
+    - [Falcata 1.4.0](release-notes/1.4.0.md), [1.3.0](release-notes/1.3.0.md), [1.2.0](release-notes/1.2.0.md), and [1.1.0](release-notes/1.1.0.md).
