@@ -61,6 +61,24 @@ Waits for a free GPU, fast-forwards to `origin/master` (skips entirely if the
 tree is dirty), runs every tier below, and writes
 `~/.cache/falcata-gates/nightly-<date>.log` plus a one-line `last-status`.
 
+The nightly speed gate checks construction, training, prediction where raw rows
+are available, and the combined construction-plus-training time for each bench
+cell. It compares the primary timing with the median of up to 20 earlier
+published clean windows in the same timing context. After six such nights it
+also reports a per-series 95% Student-t prediction interval on log timings,
+converted to a relative shift band. The history is unpaired. A warning requires
+the point estimate and lower bound to exceed 4%. Failure requires both to
+exceed 8% on two eligible nights in succession, with all three confirmations
+on the second night above the same threshold. One batch of up to three retries
+serves all regressed series of a cell. The log shows the primary timing and
+each confirmation separately.
+
+A nightly date counts once. Recovery repetitions and undated legacy values do
+not increase the reference count. During warm-up the gate records eligible
+primaries without a performance verdict. The strict-job parent publishes
+history only after the job finishes cleanly. Start a new performance epoch
+when sustained host drift makes earlier timings incomparable.
+
 - `FALCATA_VERIFY=1` lattice sweep: ingestion fast paths self-verify
   byte-for-byte against their reference implementations.
 - `fuzz.py`: seeded random (shape, dtype, NaN/sparsity) x (tree shape, quant

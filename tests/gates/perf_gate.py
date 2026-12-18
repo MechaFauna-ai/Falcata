@@ -16,7 +16,9 @@ broad slowdowns do not override the scheduler's contention evidence.
 
 The baseline is machine-local: --baseline-file overrides FALCATA_PERF_BASELINE,
 which defaults to ~/.cache/falcata-gates/perf_baseline.json. Warn/fail thresholds,
-two consecutive regressions and best-of-three remeasurement govern clean jobs.
+a 95% prediction band from at least six dated clean windows and confirmation
+on a second eligible night govern clean jobs. The flat arrays remain readable
+for the parent publisher; undated history never contributes to the verdict.
 Contended jobs cannot change timing history or the per-cell pending latch. The
 log is reread after remeasurements and immediately before saving. A warning on
 remeasurement does not itself establish contention.
@@ -27,32 +29,80 @@ the daemon confirms that the completed strict job remained clean.
 """
 
 import argparse
+import hashlib
 import json
+import math
 import os
 import signal
+import socket
 import stat
 import statistics
 import subprocess
 import sys
 import tempfile
 import time
+from datetime import date
 from pathlib import Path
 
 DEFAULT_BASELINE = Path.home() / ".cache" / "falcata-gates" / "perf_baseline.json"
 HISTORY = 20
+MIN_REFERENCE = 6
 REMEASURE_TRIES = 3
 # Timed phases each result may carry, as (series suffix, result field).
 PHASES = (("construct", "construct_sec"), ("train", "train_sec"), ("predict", "predict_sec"))
 TOTAL = "construct+train"
 
 
+def valid_time(seconds):
+    return type(seconds) in (int, float) and math.isfinite(seconds) and seconds > 0
+
+
 def series(cell_id, result):
     """The timing series one cell result contributes: {series key: (phase, seconds)}."""
-    out = {cell_id: (TOTAL, round(result["construct_sec"] + result["train_sec"], 4))}
+    out = {}
+    construct, train = result.get("construct_sec"), result.get("train_sec")
+    if all(type(t) in (int, float) and math.isfinite(t) and t >= 0 for t in (construct, train)):
+        out[cell_id] = (TOTAL, round(construct + train, 4))
     for phase, field in PHASES:
         if field in result:
-            out[f"{cell_id}:{phase}"] = (phase, round(result[field], 4))
+            out[f"{cell_id}:{phase}"] = (phase, result[field])
     return out
+
+
+def timing_context(provenance, profile):
+    # The parent validates the machine-local epoch, including toolkit, inputs,
+    # queue and THP policy. Invalidate on a host or driver change as well.
+    driver = Path("/proc/driver/nvidia/version")
+    gpu_info = sorted(Path("/proc/driver/nvidia/gpus").glob("*/information"))
+    evidence = [
+        provenance,
+        socket.gethostname(),
+        driver.read_text() if driver.exists() else "",
+        [path.read_text() for path in gpu_info],
+        profile,
+    ]
+    return hashlib.sha256(json.dumps(evidence).encode()).hexdigest()
+
+
+def prediction_band(past):
+    """95% Student-t prediction interval for one future log timing."""
+    from scipy.stats import t
+
+    logs = [math.log(seconds) for seconds in past]
+    mean = statistics.mean(logs)
+    half_width = t.ppf(0.975, len(logs) - 1) * statistics.stdev(logs) * math.sqrt(1 + 1 / len(logs))
+    return mean - half_width, mean + half_width
+
+
+def comparison(seconds, median, band):
+    log_seconds = math.log(seconds)
+    low, high = (math.expm1(log_seconds - edge) * 100 for edge in reversed(band))
+    pct = (seconds / median - 1) * 100
+    return f"{seconds:.4f}s vs median {median:.4f}s ({pct:+.2f}%, 95% shift band [{low:+.2f}%, {high:+.2f}%])"
+
+
+def clears(seconds, median, band, threshold):
+    return seconds > max(median, math.exp(band[1])) * (1 + threshold / 100)
 
 
 class UnresolvedCUDATimeout(RuntimeError):
@@ -185,11 +235,11 @@ def remeasure_argv(cell_id, out):
     return [sys.executable, str(gates_dir / "lattice.py"), "--check", "--only", cell_id]
 
 
-def remeasure(cell_id):
+def remeasure(cell_id, profile=None):
     """Re-run one cell and return its timing series, as series() gives them.
 
-    Returns None if the re-run cannot be done (tier failure, missing cell or data);
-    the caller then falls back to the original timing. An unresolved timeout
+    Returns None if the re-run cannot be done (tier failure, missing cell or data).
+    An unresolved timeout
     aborts the GPU job with 125; the owned process tree is stopped before returning.
     FALCATA_REMEASURE_TIMEOUT_SEC overrides the 30-minute default.
     """
@@ -218,6 +268,8 @@ def remeasure(cell_id):
             if proc.returncode != 0:
                 raise ValueError(f"exit {proc.returncode}")
             r = json.loads(out.read_text())["results"][cell_id]
+            if not r.get("ok") or (profile is not None and r.get("timing_profile") != profile):
+                raise ValueError("cell failed or timing profile changed")
             return {key: seconds for key, (_, seconds) in series(cell_id, r).items()}
         except (OSError, KeyError, TypeError, ValueError) as exc:
             last = (stderr or "").strip().splitlines()[-1:] or [""]
@@ -225,112 +277,140 @@ def remeasure(cell_id):
             return None
 
 
+def confirm(queue, samples, cell, profile, key, median, band, threshold):
+    """Return whether all retries corroborate, or None if the job is contended."""
+    for attempt in range(REMEASURE_TRIES):
+        if attempt == len(samples):
+            if queue.contended():
+                return None
+            samples.append(remeasure(cell, profile))
+            if queue.contended():
+                return None
+        again = (samples[attempt] or {}).get(key)
+        if not valid_time(again):
+            print(f"  CONFIRM {key} {attempt + 1}: unavailable")
+            return False
+        print(f"  CONFIRM {key} {attempt + 1}: {comparison(again, median, band)}")
+        if not clears(again, median, band, threshold):
+            return False
+    return True
+
+
+def judge(key, seconds, past, fail_pct, warn_pct):
+    """Return a verdict and the reference used for a possible confirmation."""
+    n = len(past)
+    median = statistics.median(past) if n else None
+    if n < MIN_REFERENCE:
+        provisional = f", provisional median {median:.4f}s" if n >= 3 else ""
+        print(f"  WARMUP {key}: {seconds:.4f}s ({n}/{MIN_REFERENCE} prior clean nights{provisional})")
+        return "record", None
+
+    band = prediction_band(past)
+    description = f"{key}: {comparison(seconds, median, band)}, n={n} prior clean nights"
+    if seconds > median * (1 + fail_pct / 100):
+        if clears(seconds, median, band, fail_pct):
+            return "confirm", (median, band, description)
+        status = "WARN" if clears(seconds, median, band, warn_pct) else "INCONCLUSIVE"
+        print(f"  {status} {description} [failure threshold within noise]")
+    elif seconds > median * (1 + warn_pct / 100):
+        if clears(seconds, median, band, warn_pct):
+            print(f"  WARN {description}")
+        else:
+            print(f"  INCONCLUSIVE {description} [warning threshold within noise]")
+    else:
+        print(f"  ok   {description}")
+        return "record", None
+    return "exclude", None
+
+
 def evaluate(args, queue):
     baseline_file = Path(args.baseline_file).expanduser()
+    window = args.nightly_window
     print(
         f"perf policy: strict-gpuq job={queue.job} contention_log={queue.path} baseline={baseline_file} "
-        f"warn={args.warn_pct:g}% fail={args.fail_pct:g}% repeat=2 remeasure={REMEASURE_TRIES} record={args.record}"
+        f"window={window} warn={args.warn_pct:g}% fail={args.fail_pct:g}% repeat=2 "
+        f"remeasure={REMEASURE_TRIES} record={args.record}"
     )
     if queue.contended():
         return queue.skip()
 
     results = json.loads(Path(args.results).read_text())["results"]
-    times, phase_of, cell_of = {}, {}, {}
-    for rid, r in results.items():
-        if r.get("ok") and "construct_sec" in r:
-            for key, (phase, seconds) in series(rid, r).items():
-                times[key], phase_of[key], cell_of[key] = seconds, phase, rid
     history = json.loads(baseline_file.read_text()) if baseline_file.exists() else {}
+    references = history.setdefault("_nightly", {})
+    last_window = history.get("_last_window", "")
+    primary = not args.recovery_repeat and window > last_window
+    if not primary:
+        print(f"  SKIP {window}: only the first primary in a nightly window contributes to the verdict")
+        if not args.recovery_repeat or not args.record:
+            return 0
+
     pending_prev = set(history.get("_pending", []))
-    failures, warnings, pending_now = [], [], []
-    regressed = {}  # phase -> cells that failed in it
-    # Re-measurements of a cell serve every series of that cell: a cell whose
-    # construction and total both regressed is re-run REMEASURE_TRIES times, not twice that.
+    pending_now = []
+    record = {}
+    failures = {}
     remeasured = {}
 
-    for cid, t in sorted(times.items()):
-        past = history.get(cid, [])
-        if len(past) >= 3:
-            ref = statistics.median(past)
-            if ref <= 0:
-                print(f"  ok   {cid}: {t:.3f}s (median {ref:.3f}s, too short to judge)")
+    for cell, result in sorted(results.items()):
+        if not result.get("ok"):
+            continue
+        profile = result.get("timing_profile")
+        context = timing_context(history.get("_provenance"), profile)
+        for key, (phase, seconds) in series(cell, result).items():
+            if not valid_time(seconds):
+                status = "too short to judge" if seconds == 0 else "invalid timing"
+                print(f"  SKIP {key}: {status} ({seconds!r})")
                 continue
-            pct = (t - ref) / ref * 100.0
-            if pct > args.fail_pct:
-                if cid in pending_prev:
-                    best = None
-                    samples = remeasured.setdefault(cell_of[cid], [])
-                    for attempt in range(REMEASURE_TRIES):
-                        if attempt == len(samples):
-                            if queue.contended():
-                                return queue.skip()
-                            samples.append(remeasure(cell_of[cid]))
-                            if queue.contended():
-                                return queue.skip()
-                        again = (samples[attempt] or {}).get(cid)
-                        if again is None:
-                            break
-                        best = again if best is None else min(best, again)
-                        if (best - ref) / ref * 100.0 <= args.fail_pct:
-                            break
-                    if best is not None and best < t:
-                        t = times[cid] = best
-                        pct = (t - ref) / ref * 100.0
-                    how = (
-                        f"confirmed by best of {REMEASURE_TRIES} re-measurements"
-                        if best is not None
-                        else "re-measurement unavailable"
-                    )
-                    if pct > args.fail_pct:
-                        failures.append(
-                            f"{cid}: {t:.3f}s vs median {ref:.3f}s (+{pct:.0f}%) [2nd consecutive run, {how}]"
-                        )
-                        regressed.setdefault(phase_of[cid], []).append(cell_of[cid])
-                    else:
-                        warnings.append(
-                            f"{cid}: cleared on re-measurement ({t:.3f}s vs median {ref:.3f}s, {pct:+.0f}%)"
-                        )
+            if not primary:
+                # The existing recovery publisher checks the numeric arrays
+                # for successful bench passes. These are not dated references.
+                record[key] = seconds
+                continue
+            reference = references.get(key, {})
+            comparable = reference.get("context") == context
+            nights = reference.get("nights", {}) if comparable else {}
+            if reference and not comparable:
+                print(f"  RESET {key}: timing provenance changed")
+            past = [value for day, value in sorted(nights.items()) if day < window and valid_time(value)][-HISTORY:]
+            action, reference_band = judge(key, seconds, past, args.fail_pct, args.warn_pct)
+            if action == "confirm":
+                median, band, description = reference_band
+                if not comparable or key not in pending_prev:
+                    pending_now.append(key)
+                    print(f"  WARN {description} [1st occurrence]")
                 else:
-                    pending_now.append(cid)
-                    warnings.append(
-                        f"{cid}: {t:.3f}s vs median {ref:.3f}s (+{pct:.0f}%) [1st occurrence -- fails if it repeats next run]"
+                    print(f"  WARN {description} [repeated primary, checking confirmations]")
+                    corroborated = confirm(
+                        queue, remeasured.setdefault(cell, []), cell, profile, key, median, band, args.fail_pct
                     )
-            elif pct > args.warn_pct:
-                warnings.append(f"{cid}: {t:.3f}s vs median {ref:.3f}s (+{pct:.0f}%)")
-            else:
-                print(f"  ok   {cid}: {t:.3f}s (median {ref:.3f}s, {pct:+.0f}%)")
-        else:
-            so_far = ""
-            if past and statistics.median(past) > 0:
-                ref = statistics.median(past)
-                so_far = f", median so far {ref:.3f}s, {(t - ref) / ref * 100.0:+.0f}%"
-            print(f"  new  {cid}: {t:.3f}s ({len(past)} historical runs; gate needs 3{so_far})")
+                    if corroborated is None:
+                        return queue.skip()
+                    if corroborated:
+                        failures.setdefault(phase, []).append(cell)
+                        print(f"  FAIL {description} [2nd consecutive night, all 3 confirmations]")
+                    else:
+                        print(f"  INCONCLUSIVE {key}: confirmation incomplete or did not corroborate")
+            if action == "record" and args.record:
+                record[key] = seconds
+                nights[window] = seconds
+                references[key] = {"context": context, "nights": dict(sorted(nights.items())[-HISTORY:])}
 
-    # Preserve consecutiveness even without --record. Suspect timings never
-    # enter history, and any failure prevents the entire run from recording.
-    history["_pending"] = sorted(pending_now)
-    recording = args.record and not failures
-    if recording:
-        for cid, t in times.items():
-            if cid in pending_now:
-                continue
-            history.setdefault(cid, []).append(t)
-            history[cid] = history[cid][-HISTORY:]
+    for phase, cells in sorted(failures.items()):
+        print(f"  FAIL {phase} regressed on: {', '.join(sorted(cells))}")
+    if failures:
+        return queue.skip() if queue.contended() else 1
+    if primary:
+        history["_last_window"] = window
+        history["_pending"] = sorted(pending_now)
+    for key, seconds in record.items():
+        history[key] = [*history.get(key, []), seconds][-HISTORY:]
     payload = json.dumps(history, indent=1)
-    baseline_file.parent.mkdir(parents=True, exist_ok=True)
     if queue.contended():
         return queue.skip()
+    baseline_file.parent.mkdir(parents=True, exist_ok=True)
     baseline_file.write_text(payload)
-
-    for w in warnings:
-        print(f"  WARN {w}")
-    for f in failures:
-        print(f"  FAIL {f}")
-    for phase, cells in sorted(regressed.items()):
-        print(f"  FAIL {phase} regressed on: {', '.join(sorted(cells))}")
-    if recording:
+    if record:
         print(f"perf baseline updated -> {baseline_file}")
-    return 1 if failures else 0
+    return 0
 
 
 def main(argv=None):
@@ -338,12 +418,20 @@ def main(argv=None):
     ap.add_argument("--results", default=str(Path(__file__).resolve().parent / "lattice_results.json"))
     ap.add_argument("--record", action="store_true", help="append clean green timings to the rolling baseline")
     ap.add_argument("--baseline-file", default=os.environ.get("FALCATA_PERF_BASELINE") or str(DEFAULT_BASELINE))
+    ap.add_argument(
+        "--nightly-window",
+        type=date.fromisoformat,
+        default=date.today(),
+        help="calendar date of the primary nightly window (YYYY-MM-DD)",
+    )
+    ap.add_argument("--recovery-repeat", action="store_true", help="record a recovery pass without a nightly verdict")
     ap.add_argument("--warn-pct", type=float, default=10.0)
     ap.add_argument("--fail-pct", type=float, default=25.0)
     ap.add_argument(
         "--gpuq-strict", action="store_true", help="declare strict gpuq submission; scheduler context is mandatory"
     )
     args = ap.parse_args(argv)
+    args.nightly_window = args.nightly_window.isoformat()
     if not args.gpuq_strict:
         ap.error("use --gpuq-strict inside gpuq submit --exclusive with an explicit bounded timeout; no bypass")
     try:

@@ -18,6 +18,7 @@ cell with --only <cell id>.
 """
 
 import argparse
+import hashlib
 import json
 import os
 import statistics
@@ -44,6 +45,8 @@ MAX_REPEATS = 15
 # The h60 cell loads a saved binary dataset, which has no raw rows to predict
 # on, so it times construction and training only.
 PREDICT_ROWS = 400_000
+# Bump when the timed operations or sample selection change.
+TIMING_PROTOCOL = 1
 
 BASE = {
     "device_type": "cuda",
@@ -166,6 +169,21 @@ def load(dataset):
     return X, y
 
 
+def input_identity(dataset):
+    names = ("meta.json", "X.i8.mem", "y.npy") if dataset == "numerai" else ("X_train.npy", "y_train.npy")
+    files = []
+    for name in names:
+        path = (CACHE / dataset / name).resolve()
+        info = path.stat()
+        files.append((str(path), info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns))
+    return files
+
+
+def timing_profile(inputs, params, rounds):
+    definition = [TIMING_PROTOCOL, PREDICT_ROWS, REPEATS, MAX_REPEATS, MEASURE_BUDGET_SEC, params, rounds, inputs]
+    return hashlib.sha256(json.dumps(definition, sort_keys=True).encode()).hexdigest()
+
+
 def run_h60_cell(cid, params, rounds):
     """Time the explicitly frozen h60 binary and finite target at full scale."""
     import falcata as lgb
@@ -194,6 +212,7 @@ def run_h60_cell(cid, params, rounds):
         "ok": True,
         "dataset": path.name,
         "input_manifest_sha256": frozen["manifest_sha256"],
+        "timing_profile": timing_profile(frozen["manifest_sha256"], p, rounds),
         "construct_sec": round(statistics.median(cs), 4),
         "train_sec": round(statistics.median(ts), 4),
     }
@@ -206,8 +225,9 @@ def run_cell(cid, dataset, params, rounds):
 
     if dataset == "numerai-h60":
         return run_h60_cell(cid, params, rounds)
+    inputs = input_identity(dataset)
     X, y = load(dataset)
-    X_predict = np.ascontiguousarray(X[:PREDICT_ROWS])
+    X_predict = np.array(X[:PREDICT_ROWS], order="C", copy=True)
     p = {**BASE, **params}
     cs, ts, ps = [], [], []
     repeats = REPEATS
@@ -236,9 +256,12 @@ def run_cell(cid, dataset, params, rounds):
             repeats = max(REPEATS, min(MAX_REPEATS, int(MEASURE_BUDGET_SEC / per_run) + 1))
         if attempt + 1 >= repeats:
             break
+    if input_identity(dataset) != inputs:
+        raise RuntimeError("benchmark inputs changed during measurement")
     return {
         "id": cid,
         "ok": True,
+        "timing_profile": timing_profile(inputs, p, rounds),
         "construct_sec": round(statistics.median(cs), 4),
         "train_sec": round(statistics.median(ts), 4),
         "predict_sec": round(statistics.median(ps), 4),

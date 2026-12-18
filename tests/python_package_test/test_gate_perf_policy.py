@@ -2,14 +2,38 @@
 
 import importlib.util
 import json
+import math
 import os
 import subprocess
 import sys
+from datetime import date, timedelta
 from pathlib import Path
 
 import pytest
 
 GATES = Path(__file__).resolve().parents[1] / "gates"
+FIRST_WINDOW = date(2026, 12, 8)
+
+
+def dated_history(perf, samples, pending=()):
+    return {
+        **samples,
+        "_pending": list(pending),
+        "_nightly": {
+            key: {
+                "context": perf.timing_context(None, None),
+                "nights": {
+                    (FIRST_WINDOW - timedelta(days=len(values) - i)).isoformat(): value
+                    for i, value in enumerate(values)
+                },
+            }
+            for key, values in samples.items()
+        },
+    }
+
+
+def seed(perf, files, samples, pending=()):
+    files[1].write_text(json.dumps(dated_history(perf, samples, pending)))
 
 
 @pytest.fixture
@@ -31,17 +55,19 @@ def queue(tmp_path, monkeypatch):
 
 
 @pytest.fixture
-def files(tmp_path):
+def files(tmp_path, perf):
     results, baseline = tmp_path / "results.json", tmp_path / "baseline.json"
     results.write_text(json.dumps({"results": {"a": {"ok": True, "construct_sec": 0.25, "train_sec": 0.75}}}))
-    baseline.write_text(json.dumps({"a": [1.0] * 3, "_pending": []}) + "\n")
+    seed(perf, (results, baseline), {"a": [1.0] * 6})
     return results, baseline
 
 
 def invoke(perf, monkeypatch, files, *extra, record=True):
     results, baseline = files
     argv = ["perf_gate.py", "--gpuq-strict", "--results", str(results), "--baseline-file", str(baseline)]
-    argv += ["--warn-pct", "4", "--fail-pct", "8", *extra]
+    last = json.loads(baseline.read_text()).get("_last_window") if baseline.exists() else None
+    window = FIRST_WINDOW if last is None else date.fromisoformat(last) + timedelta(days=1)
+    argv += ["--warn-pct", "4", "--fail-pct", "8", "--nightly-window", window.isoformat(), *extra]
     if record:
         argv.append("--record")
     monkeypatch.setattr(sys, "argv", argv)
@@ -63,44 +89,48 @@ def test_clean_scheduler_is_only_idle_authority(perf, queue, files, monkeypatch)
 
     monkeypatch.setattr(perf.subprocess, "run", persistent_desktop_contexts)
     assert invoke(perf, monkeypatch, files) == 0
-    assert json.loads(files[1].read_text())["a"] == [1.0] * 4
+    assert json.loads(files[1].read_text())["a"] == [1.0] * 7
     assert probes == []  # No nvidia-smi, desktop or other independent idle query.
 
 
 def test_broad_real_regression_fails_under_clean_strict(perf, queue, files, monkeypatch, capsys):
-    files[1].write_text(json.dumps({"a": [1.0] * 3, "b": [1.0] * 3}))
+    seed(perf, files, {"a": [1.0] * 6, "b": [1.0] * 6})
     set_times(files, a=1.5, b=1.5)
     assert invoke(perf, monkeypatch, files) == 0
     first = json.loads(files[1].read_text())
-    assert (first["a"], first["b"], first["_pending"]) == ([1.0] * 3, [1.0] * 3, ["a", "b"])
+    assert (first["a"], first["b"], first["_pending"]) == ([1.0] * 6, [1.0] * 6, ["a", "b"])
     calls = []
-    monkeypatch.setattr(perf, "remeasure", lambda cid: calls.append(cid) or {cid: 1.5})
+    monkeypatch.setattr(perf, "remeasure", lambda cid, _profile: calls.append(cid) or {cid: 1.5})
     assert invoke(perf, monkeypatch, files) == 1
     assert calls == ["a"] * 3 + ["b"] * 3
-    assert "2nd consecutive run" in capsys.readouterr().out
+    assert "2nd consecutive night" in capsys.readouterr().out
     after = json.loads(files[1].read_text())
-    assert after["a"] == after["b"] == [1.0] * 3
+    assert after["a"] == after["b"] == [1.0] * 6
 
 
 def test_warn_threshold_and_nonrecord_pending(perf, queue, files, monkeypatch, capsys):
     set_times(files, a=1.05)
     assert invoke(perf, monkeypatch, files) == 0
     assert "WARN a:" in capsys.readouterr().out
-    assert json.loads(files[1].read_text())["a"][-1] == 1.05
+    assert json.loads(files[1].read_text())["a"] == [1.0] * 6
     set_times(files, a=1.5)
     before = json.loads(files[1].read_text())
     assert invoke(perf, monkeypatch, files, record=False) == 0
-    assert json.loads(files[1].read_text()) == {**before, "_pending": ["a"]}
+    assert json.loads(files[1].read_text()) == {
+        **before,
+        "_pending": ["a"],
+        "_last_window": (FIRST_WINDOW + timedelta(days=1)).isoformat(),
+    }
 
 
 @pytest.mark.parametrize("exists", [False, True])
 def test_contended_job_cannot_seed_or_change_pending(perf, queue, files, monkeypatch, exists):
     queue.write_text("1792200000 desktop woke\n")
-    files[1].write_text('{"a": [1,1,1], "_pending": ["a"]}\n')
+    seed(perf, files, {"a": [1.0] * 6}, pending=["a"])
     before = files[1].read_bytes() if exists else None
     if not exists:
         files[1].unlink()
-    monkeypatch.setattr(perf, "remeasure", lambda _: pytest.fail("must not remeasure contended timings"))
+    monkeypatch.setattr(perf, "remeasure", lambda _cid, _profile: pytest.fail("must not remeasure contended timings"))
     assert invoke(perf, monkeypatch, files) == 0
     assert (files[1].read_bytes() if files[1].exists() else None) == before
 
@@ -141,12 +171,12 @@ def test_unreadable_context_is_an_error(perf, queue, files, monkeypatch):
 
 @pytest.mark.parametrize("again", [None, 1.02, 1.5])
 def test_contention_during_remeasurement_invalidates_entire_run(perf, queue, files, monkeypatch, again):
-    files[1].write_text('{"a": [1,1,1], "_pending": ["a"]}\n')
+    seed(perf, files, {"a": [1.0] * 6}, pending=["a"])
     set_times(files, a=1.5)
     before = files[1].read_bytes()
     calls = []
 
-    def remeasure(cid):
+    def remeasure(cid, _profile):
         calls.append(cid)
         queue.write_text("1792200001 foreign compute\n")
         return None if again is None else {cid: again}
@@ -159,11 +189,11 @@ def test_contention_during_remeasurement_invalidates_entire_run(perf, queue, fil
 
 @pytest.mark.parametrize("lost", ["missing", "replaced"])
 def test_evidence_lost_during_remeasurement_is_an_error(perf, queue, files, monkeypatch, lost):
-    files[1].write_text('{"a": [1,1,1], "_pending": ["a"]}\n')
+    seed(perf, files, {"a": [1.0] * 6}, pending=["a"])
     set_times(files, a=1.5)
     before = files[1].read_bytes()
 
-    def remeasure(cid):
+    def remeasure(cid, _profile):
         if lost == "missing":
             queue.unlink()
         else:
@@ -183,7 +213,8 @@ def test_contention_immediately_before_history_write_is_not_recorded(perf, queue
 
     def mark_during_serialization(*args, **kwargs):
         payload = original_dumps(*args, **kwargs)
-        queue.write_text("1792200002 desktop woke before save\n")
+        if "indent" in kwargs:
+            queue.write_text("1792200002 desktop woke before save\n")
         return payload
 
     monkeypatch.setattr(perf.json, "dumps", mark_during_serialization)
@@ -191,30 +222,37 @@ def test_contention_immediately_before_history_write_is_not_recorded(perf, queue
     assert files[1].read_bytes() == before
 
 
-def test_cleared_remeasurement_records_the_good_sample(perf, queue, files, monkeypatch, capsys):
-    files[1].write_text('{"a": [1,1,1], "_pending": ["a"]}\n')
+def test_cleared_remeasurement_does_not_record_either_sample(perf, queue, files, monkeypatch, capsys):
+    seed(perf, files, {"a": [1.0] * 6}, pending=["a"])
     set_times(files, a=1.5)
-    monkeypatch.setattr(perf, "remeasure", lambda cid: {cid: 1.02})
+    monkeypatch.setattr(perf, "remeasure", lambda cid, _profile: {cid: 1.02})
     assert invoke(perf, monkeypatch, files) == 0
     after = json.loads(files[1].read_text())
-    assert (after["a"], after["_pending"]) == ([1, 1, 1, 1.02], [])
+    assert (after["a"], after["_pending"]) == ([1.0] * 6, [])
     out = capsys.readouterr().out
-    assert "cleared on re-measurement" in out
+    assert "confirmation incomplete or did not corroborate" in out
+    assert "CONFIRM a 1:" in out
+    assert "CONFIRM a 2:" not in out
     assert "earlier timing was contention" not in out
 
 
-def test_unavailable_remeasurement_still_fails(perf, queue, files, monkeypatch):
-    files[1].write_text('{"a": [1,1,1], "_pending": ["a"]}\n')
+@pytest.mark.parametrize("retries", [[None], [{"a": 1.5}, None], [{"a": 1.5}, {"a": float("nan")}]])
+def test_unavailable_remeasurement_cannot_fail(perf, queue, files, monkeypatch, capsys, retries):
+    seed(perf, files, {"a": [1.0] * 6}, pending=["a"])
     set_times(files, a=1.5)
-    monkeypatch.setattr(perf, "remeasure", lambda _: None)
-    assert invoke(perf, monkeypatch, files) == 1
-    assert json.loads(files[1].read_text())["a"] == [1, 1, 1]
+    attempts = iter(retries)
+    monkeypatch.setattr(perf, "remeasure", lambda _cid, _profile: next(attempts))
+    assert invoke(perf, monkeypatch, files) == 0
+    assert json.loads(files[1].read_text())["a"] == [1.0] * 6
+    assert f"CONFIRM a {len(retries)}: unavailable" in capsys.readouterr().out
 
 
 def test_history_window_stays_bounded(perf, queue, files, monkeypatch):
-    files[1].write_text(json.dumps({"a": [1] * perf.HISTORY}))
+    seed(perf, files, {"a": [1] * perf.HISTORY})
     assert invoke(perf, monkeypatch, files) == 0
-    assert len(json.loads(files[1].read_text())["a"]) == perf.HISTORY
+    history = json.loads(files[1].read_text())
+    assert len(history["a"]) == perf.HISTORY
+    assert len(history["_nightly"]["a"]["nights"]) == perf.HISTORY
 
 
 def test_env_baseline_and_cli_precedence(perf, queue, files, monkeypatch, tmp_path):
@@ -260,12 +298,12 @@ def set_phases(files, **cells):
 
 
 def phase_history(**cells):
-    """Three clean runs of every series for cell=(construct, train, predict)."""
-    history = {"_pending": []}
+    """Six clean nights of every series for cell=(construct, train, predict)."""
+    history = {}
     for cid, (c, t, p) in cells.items():
-        history[cid] = [round(c + t, 4)] * 3
+        history[cid] = [round(c + t, 4)] * 6
         for phase, seconds in (("construct", c), ("train", t), ("predict", p)):
-            history[f"{cid}:{phase}"] = [seconds] * 3
+            history[f"{cid}:{phase}"] = [seconds] * 6
     return history
 
 
@@ -273,19 +311,20 @@ REFERENCE = {"covtype": (0.1, 0.9, 0.2), "h60": (3.0, 4.0, 0.5)}
 
 
 def test_unchanged_build_passes_and_records_every_phase(perf, queue, files, monkeypatch, capsys):
-    files[1].write_text(json.dumps(phase_history(**REFERENCE)))
+    seed(perf, files, phase_history(**REFERENCE))
     set_phases(files, **REFERENCE)
-    monkeypatch.setattr(perf, "remeasure", lambda _: pytest.fail("an unchanged build needs no re-measurement"))
+    monkeypatch.setattr(
+        perf, "remeasure", lambda _cid, _profile: pytest.fail("an unchanged build needs no re-measurement")
+    )
     assert invoke(perf, monkeypatch, files) == 0
     after = json.loads(files[1].read_text())
     assert after["_pending"] == []
     for key, runs in phase_history(**REFERENCE).items():
-        if key != "_pending":
-            assert after[key] == runs + [runs[0]], key
+        assert after[key] == runs + [runs[0]], key
     out = capsys.readouterr().out
     assert "WARN" not in out
     assert "FAIL" not in out
-    assert "ok   covtype:construct: 0.100s (median 0.100s, +0%)" in out
+    assert "ok   covtype:construct: 0.1000s vs median 0.1000s (+0.00%, 95% shift band [+0.00%, +0.00%]), n=6" in out
 
 
 @pytest.mark.parametrize("phase", ["construct", "train", "predict"])
@@ -293,7 +332,7 @@ def test_injected_slowdown_in_one_phase_fails_naming_phase_and_cell(perf, queue,
     # Three times slower in one phase; for construct and predict the total
     # construct+train series stays within the fail threshold, so only the
     # phase's own series can catch it.
-    files[1].write_text(json.dumps(phase_history(**REFERENCE)))
+    seed(perf, files, phase_history(**REFERENCE))
     slow = dict(zip(("construct", "train", "predict"), REFERENCE["covtype"], strict=True))
     slow[phase] *= 3
     if phase == "construct":
@@ -301,7 +340,7 @@ def test_injected_slowdown_in_one_phase_fails_naming_phase_and_cell(perf, queue,
     set_phases(files, covtype=tuple(slow.values()), h60=REFERENCE["h60"])
     calls = []
 
-    def remeasure(cid):
+    def remeasure(cid, _profile):
         calls.append(cid)
         return {f"{cid}:{p}": s for p, s in slow.items()} | {cid: round(slow["construct"] + slow["train"], 4)}
 
@@ -314,7 +353,7 @@ def test_injected_slowdown_in_one_phase_fails_naming_phase_and_cell(perf, queue,
     out = capsys.readouterr().out
     assert f"FAIL covtype:{phase}: " in out
     assert f"FAIL {phase} regressed on: covtype" in out
-    assert "h60" not in out.split("FAIL", 1)[1]
+    assert all("h60" not in line for line in out.splitlines() if line.startswith("  FAIL"))
     # One cell's re-measurements serve all its regressed series.
     assert calls == ["covtype"] * perf.REMEASURE_TRIES
     after = json.loads(files[1].read_text())
@@ -322,37 +361,94 @@ def test_injected_slowdown_in_one_phase_fails_naming_phase_and_cell(perf, queue,
 
 
 def test_slowdown_that_clears_on_remeasurement_passes(perf, queue, files, monkeypatch, capsys):
-    history = phase_history(**REFERENCE)
-    history["_pending"] = ["covtype:construct"]
-    files[1].write_text(json.dumps(history))
+    seed(perf, files, phase_history(**REFERENCE), pending=["covtype:construct"])
     set_phases(files, covtype=(0.3, 0.9, 0.2), h60=REFERENCE["h60"])
-    monkeypatch.setattr(perf, "remeasure", lambda cid: {cid: 1.0, f"{cid}:construct": 0.101})
+    monkeypatch.setattr(perf, "remeasure", lambda cid, _profile: {cid: 1.0, f"{cid}:construct": 0.101})
     assert invoke(perf, monkeypatch, files) == 0
-    assert "covtype:construct: cleared on re-measurement" in capsys.readouterr().out
-    assert json.loads(files[1].read_text())["covtype:construct"][-1] == 0.101
+    assert "INCONCLUSIVE covtype:construct: confirmation incomplete or did not corroborate" in capsys.readouterr().out
+    assert json.loads(files[1].read_text())["covtype:construct"] == [0.1] * 6
 
 
 def test_cells_without_a_predict_phase_are_judged_on_the_others(perf, queue, files, monkeypatch):
     files[0].write_text(json.dumps({"results": {"h60": {"ok": True, "construct_sec": 3.0, "train_sec": 4.0}}}))
     assert invoke(perf, monkeypatch, files) == 0
-    assert set(json.loads(files[1].read_text())) == {"a", "_pending", "h60", "h60:construct", "h60:train"}
+    history = json.loads(files[1].read_text())
+    assert {key for key in history["_nightly"] if key.startswith("h60")} == {"h60", "h60:construct", "h60:train"}
 
 
 def test_young_series_report_against_the_history_so_far(perf, queue, files, monkeypatch, capsys):
-    files[1].write_text(json.dumps({"a": [1.0, 1.2], "a:construct": [0.1]}))
+    seed(perf, files, {"a": [1.0, 1.1, 1.2], "a:construct": [0.1]})
+    monkeypatch.setattr(perf, "prediction_band", lambda _: pytest.fail("warm-up must not calculate a band"))
     set_phases(files, a=(0.3, 0.7, 0.2))
     assert invoke(perf, monkeypatch, files) == 0
     out = capsys.readouterr().out
-    assert "new  a: 1.000s (2 historical runs; gate needs 3, median so far 1.100s, -9%)" in out
-    assert "new  a:construct: 0.300s (1 historical runs; gate needs 3, median so far 0.100s, +200%)" in out
-    assert "new  a:predict: 0.200s (0 historical runs; gate needs 3)" in out
+    assert "WARMUP a: 1.0000s (3/6 prior clean nights, provisional median 1.1000s)" in out
+    assert "WARMUP a:construct: 0.3000s (1/6 prior clean nights)" in out
+    assert "WARMUP a:predict: 0.2000s (0/6 prior clean nights)" in out
 
 
 def test_zero_reference_is_not_judged(perf, queue, files, monkeypatch, capsys):
     files[1].write_text(json.dumps({"a": [1.0] * 3, "a:construct": [0] * 3}))
     set_times(files, a=1.0)
     assert invoke(perf, monkeypatch, files) == 0
-    assert "a:construct: 0.000s (median 0.000s, too short to judge)" in capsys.readouterr().out
+    assert "SKIP a:construct: too short to judge" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(("seconds", "threshold"), [(1.05, "warning"), (1.20, "failure")])
+def test_noisy_threshold_crossing_is_inconclusive(perf, queue, files, monkeypatch, capsys, seconds, threshold):
+    values = [0.7, 0.9, 1.0, 1.0, 1.1, 1.3]
+    seed(perf, files, {"a": values}, pending=["a"])
+    set_times(files, a=seconds)
+    monkeypatch.setattr(perf, "remeasure", lambda *_: pytest.fail("noise cannot trigger confirmation"))
+    assert invoke(perf, monkeypatch, files) == 0
+    out = capsys.readouterr().out
+    assert "INCONCLUSIVE a:" in out
+    assert "95% shift band [-" in out
+    assert f"[{threshold} threshold within noise]" in out
+    history = json.loads(files[1].read_text())
+    assert history["a"] == values
+    assert history["_pending"] == []
+
+
+def test_prediction_band_uses_student_t_and_future_observation_variance(perf):
+    values = [1.0, 1.0, 1.0, 1.0, 1.0, 2.0]
+    # For these six observations, log mean is log(2)/6 and sample standard
+    # deviation is log(2)/sqrt(6). The future-observation factor is sqrt(7/6).
+    mean = math.log(2) / 6
+    half_width = 2.570581835636314 * math.log(2) * math.sqrt(7) / 6
+    assert perf.prediction_band(values) == pytest.approx((mean - half_width, mean + half_width))
+
+
+def test_undated_history_cannot_fail_or_count_as_warmup(perf, queue, files, monkeypatch, capsys):
+    files[1].write_text(json.dumps({"a": [1.0] * 20, "_pending": ["a"]}))
+    set_times(files, a=3.0)
+    monkeypatch.setattr(perf, "remeasure", lambda *_: pytest.fail("undated history is never used for confirmation"))
+    assert invoke(perf, monkeypatch, files) == 0
+    assert "WARMUP a: 3.0000s (0/6 prior clean nights)" in capsys.readouterr().out
+    assert json.loads(files[1].read_text())["a"] == [1.0] * 19 + [3.0]
+
+
+def test_same_window_cannot_confirm_or_add_an_independent_sample(perf, queue, files, monkeypatch):
+    set_times(files, a=1.5)
+    assert invoke(perf, monkeypatch, files) == 0
+    before = files[1].read_bytes()
+    monkeypatch.setattr(perf, "remeasure", lambda *_: pytest.fail("same window cannot confirm"))
+    assert invoke(perf, monkeypatch, files, "--nightly-window", FIRST_WINDOW.isoformat()) == 0
+    assert files[1].read_bytes() == before
+
+
+def test_provenance_change_resets_the_dated_reference(perf, queue, files, monkeypatch, capsys):
+    seed(perf, files, {"a": [1.0] * 6}, pending=["a"])
+    history = json.loads(files[1].read_text())
+    history["_provenance"] = "new-epoch"
+    files[1].write_text(json.dumps(history))
+    set_times(files, a=1.5)
+    monkeypatch.setattr(perf, "remeasure", lambda *_: pytest.fail("previous epoch cannot confirm"))
+    assert invoke(perf, monkeypatch, files) == 0
+    assert "RESET a: timing provenance changed" in capsys.readouterr().out
+    history = json.loads(files[1].read_text())
+    assert history["_nightly"]["a"]["nights"] == {FIRST_WINDOW.isoformat(): 1.5}
+    assert history["_pending"] == []
 
 
 @pytest.fixture
@@ -441,7 +537,10 @@ def test_nightly_seed_passes_are_explicit_independent_and_scoped(nightly, tmp_pa
         for x in perf_calls
     )
     baseline = tmp_path / "staged.json" if passes else home / ".cache/falcata-gates/bench_baseline.json"
-    assert json.loads(baseline.read_text())["a"] == list(range(1, n + 1))
+    history = json.loads(baseline.read_text())
+    assert history["a"] == list(range(1, n + 1))
+    assert list(history["_nightly"]["a"]["nights"].values()) == [1]
+    assert ["--recovery-repeat" in args for args in perf_calls] == [False] + [True] * (n - 1)
     assert "policy=strict-gpuq job=1234" in log
     assert f"seed_runs={n}" in log
     assert str(baseline) in log
@@ -482,11 +581,11 @@ def test_nightly_scheduler_contention_never_seeds_history(nightly):
 
 
 def test_unresolved_remeasurement_never_updates_history(perf, queue, files, monkeypatch):
-    files[1].write_text(json.dumps({"a": [1.0] * 3, "_pending": ["a"]}))
+    seed(perf, files, {"a": [1.0] * 6}, pending=["a"])
     set_times(files, a=1.5)
     before = files[1].read_bytes()
 
-    def stalled(_):
+    def stalled(_cid, _profile):
         raise perf.UnresolvedCUDATimeout("CUDA timeout")
 
     monkeypatch.setattr(perf, "remeasure", stalled)
