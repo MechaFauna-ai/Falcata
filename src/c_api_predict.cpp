@@ -46,6 +46,7 @@
 #include "c_api_csc_row_iterator.hpp"
 #include "boosting/ensemble_aggregate.hpp"
 #include "c_api_internal.hpp"
+#include "c_api_predict_batch_threads.hpp"
 #ifndef LGB_R_BUILD
 #include "arrow/array.hpp"
 #endif  // LGB_R_BUILD
@@ -1392,9 +1393,8 @@ static void PredictDenseBatchWithPredictor(
   const EmbeddedCatCTRPool* ctr_pool = predictor.cat_ctr_pool();
   const EmbeddedObliquePool* pool = predictor.oblique_pool();
   const bool has_embed = (ctr_pool != nullptr || pool != nullptr);
-  constexpr int64_t kSerialBatchWork = 8192;
   const int64_t work = static_cast<int64_t>(nrow) * std::max<int>(1, predictor.num_trees_in_range());
-  const int active_threads = (max_threads > 1 && work >= kSerialBatchWork) ? max_threads : 1;
+  const int active_threads = ChoosePredictBatchThreads(max_threads, nrow, work);
   const bool direct_f64 = (!has_embed && data_type == C_API_DTYPE_FLOAT64 && is_row_major && ncol >= num_feature);
 
   constexpr int32_t kMaxRowBlock = 64;
@@ -1744,9 +1744,8 @@ static void PredictCSRWithPredictor(
       }
     }
   }
-  constexpr int64_t kSerialBatchWork = 8192;
   const int64_t work = static_cast<int64_t>(nrow) * std::max<int>(1, predictor.num_trees_in_range());
-  const int active_threads = (max_threads > 1 && nrow > 1 && work >= kSerialBatchWork) ? max_threads : 1;
+  const int active_threads = ChoosePredictBatchThreads(max_threads, nrow, work);
   if (active_threads <= 1) {
     static thread_local std::vector<double> tl_csr_buf;
     static thread_local std::unordered_map<int, double> tl_csr_map;
@@ -1811,9 +1810,8 @@ static void PredictColumnArraysWithPredictor(
   const bool has_embed = (ctr_pool != nullptr || pool != nullptr);
   const int copy_cols = has_embed ? predictor.expected_raw_features() : std::min<int>(ncol, num_feature);
 
-  constexpr int64_t kSerialBatchWork = 8192;
   const int64_t work = static_cast<int64_t>(nrow) * std::max<int>(1, predictor.num_trees_in_range());
-  const int active_threads = (max_threads > 1 && work >= kSerialBatchWork) ? max_threads : 1;
+  const int active_threads = ChoosePredictBatchThreads(max_threads, nrow, work);
 
   // Preserve Predictor's sparse-map memory bound when shape checks are disabled and a very wide
   // (>100K-feature) model receives a narrow table (<1% of features).
