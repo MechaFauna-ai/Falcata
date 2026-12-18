@@ -163,4 +163,63 @@ TEST(EnsembleImbalance, NativeCVSelectorPRAUCAndThresholdOptimizer) {
   }
 }
 
+TEST(EnsembleImbalance, FastGramRidgeCVAndSingleLaunchSelectAndMerge) {
+  constexpr int64_t kN = 500;
+  constexpr int kM = 4;
+  std::vector<double> X(static_cast<size_t>(kN) * kM);
+  std::vector<double> y_reg(static_cast<size_t>(kN));
+  std::vector<double> y_bin(static_cast<size_t>(kN));
+  std::vector<uint8_t> fids(static_cast<size_t>(kN));
+  for (int64_t i = 0; i < kN; ++i) {
+    const double s0 = std::sin(static_cast<double>(i) * 0.13);
+    const double s1 = std::cos(static_cast<double>(i) * 0.29);
+    const double s2 = std::sin(static_cast<double>(i) * 0.51);
+    const double s3 = std::cos(static_cast<double>(i) * 0.77);
+    X[static_cast<size_t>(i) * kM + 0] = 1000.0 + s0;  // large offset checks centered Gram stability
+    X[static_cast<size_t>(i) * kM + 1] = 1000.0 + s1;
+    X[static_cast<size_t>(i) * kM + 2] = 1000.0 + s2;
+    X[static_cast<size_t>(i) * kM + 3] = 1000.0 + s3;
+    y_reg[static_cast<size_t>(i)] = 500.0 + 0.7 * s0 + 0.3 * s1 + 0.02 * s2;
+    y_bin[static_cast<size_t>(i)] = (s0 + 0.5 * s1 > 0.6) ? 1.0 : 0.0;
+    fids[static_cast<size_t>(i)] = static_cast<uint8_t>(i % 5);
+  }
+  const std::vector<double> alphas = {0.0, 1e-3, 1e-1, 10.0};
+  std::vector<double> w_cv(kM, 0.0), w_ref(kM, 0.0);
+  double b_cv = 0.0, b_ref = 0.0, best_a = 0.0, cv_loss = 0.0;
+  ASSERT_EQ(FLC_SelectEnsembleWeightsCV(X.data(), y_reg.data(), nullptr, fids.data(), kN, kM, 0, 0, alphas.data(),
+                                        static_cast<int>(alphas.size()), 1, 2000, 1e-10, 4, w_cv.data(), &b_cv,
+                                        &best_a, &cv_loss),
+            0);
+  ASSERT_EQ(FLC_FitNonNegativeRidge(X.data(), y_reg.data(), nullptr, kN, kM, best_a, 1, 0, 2000, 1e-10, 4,
+                                    w_ref.data(), &b_ref),
+            0);
+  for (int j = 0; j < kM; ++j) {
+    EXPECT_NEAR(w_cv[static_cast<size_t>(j)], w_ref[static_cast<size_t>(j)], 1e-7);
+  }
+  EXPECT_NEAR(b_cv, b_ref, 1e-6);
+
+  // Verify FLC_EnsembleSelectAndMerge for binary nn_logistic + threshold stats in one call.
+  std::vector<double> X_bin(static_cast<size_t>(kN) * kM);
+  for (int64_t i = 0; i < kN; ++i) {
+    for (int j = 0; j < kM; ++j) {
+      X_bin[static_cast<size_t>(i) * kM + j] = (X[static_cast<size_t>(i) * kM + j] - 1000.0) * 2.5;
+    }
+  }
+  std::vector<double> w_sm(kM, 0.0);
+  double b_sm = 0.0, a_sm = 0.0, loss_sm = 0.0;
+  int pred_space = -1;
+  double thr_stats[4] = {};
+  BoosterHandle merged = nullptr;
+  ASSERT_EQ(FLC_EnsembleSelectAndMerge(X_bin.data(), y_bin.data(), nullptr, fids.data(), kN, kM, 1, 1.0, 9,
+                                       nullptr, 0, 5, 50, 1, 0, 1.0, nullptr, nullptr, nullptr, 0, 4,
+                                       w_sm.data(), &b_sm, &a_sm, &loss_sm, &pred_space, thr_stats, &merged),
+            0);
+  EXPECT_EQ(pred_space, 0);
+  EXPECT_EQ(merged, nullptr);
+  EXPECT_GT(w_sm[0], 0.5);
+  EXPECT_GT(thr_stats[0], 0.05);
+  EXPECT_LT(thr_stats[0], 0.95);
+  EXPECT_GT(thr_stats[1], 0.7);
+}
+
 }  // namespace

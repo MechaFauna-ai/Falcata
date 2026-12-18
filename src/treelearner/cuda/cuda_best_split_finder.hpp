@@ -375,6 +375,13 @@ class CUDABestSplitFinder {
 
   void ResetConfig(const Config* config, const hist_t* cuda_hist);
 
+  void SetExtraSeed(const int seed) {
+    if (extra_seed_ != seed) {
+      extra_seed_ = seed;
+      extra_tree_counter_ = 0;
+    }
+  }
+
   void SetUsedFeatureByNode(const std::vector<int8_t>& is_feature_used_by_smaller_node,
                             const std::vector<int8_t>& is_feature_used_by_larger_node);
 

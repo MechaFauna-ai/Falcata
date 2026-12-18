@@ -194,6 +194,25 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
       cuda_gradient_discretizer_->SetRandomSeed(seed);
     }
   }
+  /*! \brief Update extra_trees/cat_random_search split seed in-place without triggering a full ResetConfig. */
+  void SetExtraSeed(const int seed) {
+    if (cuda_best_split_finder_ != nullptr) {
+      cuda_best_split_finder_->SetExtraSeed(seed);
+    }
+  }
+  /*! \brief Lightweight member-switch reset when TreeLearnerConfigsMatch: clears per-chain prefill/leaf
+   *  hints and updates extra_seed without reallocating buffers or tearing down captured CUDA graphs. */
+  void PrepareReuseSameConfig(const int extra_seed) {
+    InvalidatePrefillMeta();
+    last_tree_num_leaves_ = 0;
+    seq_eval_deferred_leaf_map_ = false;
+    seq_eval_deferred_num_leaves_ = 0;
+    if (cuda_data_partition_ != nullptr) {
+      cuda_data_partition_->EnsureLevelPartitioned();
+      cuda_data_partition_->SetLeafMapZeroDead(false);
+    }
+    SetExtraSeed(extra_seed);
+  }
   /*! \brief Redirect this learner's subcomponents onto a private non-blocking execution stream and tree stream. */
   void EnableMulticlassStream();
   /*! \brief Restore this learner's subcomponents to their default streams. */

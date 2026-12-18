@@ -23,7 +23,11 @@ from .basic import (
 )
 from .imbalance import (
     _POLICY_ALL,
+    _POLICY_BALANCED_RUS,
+    _POLICY_BALANCED_RUS_DYNAMIC,
+    _POLICY_BOOTSTRAP,
     _POLICY_FOLD_MASK,
+    _POLICY_SUBSAMPLE,
     BalancedROS,
     BalancedRUS,
     Bootstrap,
@@ -842,6 +846,181 @@ def select_ensemble_weights_cv(
     return out_w, float(out_b.value), float(out_alpha.value), float(out_cv.value)
 
 
+_SELECT_MERGE_METHOD_MAP = {
+    "best": 0,
+    "mean": 1,
+    "prob_mean": 2,
+    "top_k": 3,
+    "caruana": 4,
+    "caruana_auc": 5,
+    "caruana_pr_auc": 6,
+    "nn_ridge": 7,
+    "nn_ridge_simplex": 8,
+    "nn_logistic": 9,
+    "nn_logistic_simplex": 10,
+}
+
+
+def select_and_merge_ensemble(
+    oof_raw: Any,
+    y: Any,
+    *,
+    task: str = "binary",
+    method: str = "nn_logistic",
+    sigmoid: float = 1.0,
+    fold_ids: Optional[Any] = None,
+    alphas: Optional[Sequence[float]] = None,
+    top_k: int = 5,
+    caruana_steps: int = 50,
+    fit_intercept: bool = True,
+    sample_weight: Optional[Any] = None,
+    threshold_metric: Optional[str] = None,
+    threshold_beta: float = 1.0,
+    member_boosters: Optional[Sequence[Booster]] = None,
+    member_family_ids: Optional[Sequence[int]] = None,
+    use_best_iteration: bool = True,
+    num_threads: int = 0,
+) -> Dict[str, Any]:
+    """Single-launch native C++ meta-selection, threshold optimization, and pruned Booster compilation."""
+    if task not in ("binary", "regression"):
+        raise ValueError(f"task must be 'binary' or 'regression', got {task!r}")
+    if method not in _SELECT_MERGE_METHOD_MAP:
+        raise ValueError(f"Unknown selector method={method!r}")
+    X_arr = np.ascontiguousarray(oof_raw, dtype=np.float64)
+    y_arr = np.ascontiguousarray(y, dtype=np.float64).ravel()
+    if X_arr.ndim != 2 or X_arr.shape[0] != y_arr.shape[0] or X_arr.shape[1] <= 0:
+        raise ValueError(f"oof_raw shape {X_arr.shape} incompatible with y shape {y_arr.shape}")
+
+    sw_ptr: Any = None
+    sw_arr: Optional[np.ndarray] = None
+    if sample_weight is not None:
+        sw_arr = np.ascontiguousarray(sample_weight, dtype=np.float64).ravel()
+        if sw_arr.shape[0] != y_arr.shape[0]:
+            raise ValueError(f"sample_weight length ({sw_arr.shape[0]}) != n_rows ({y_arr.shape[0]})")
+        sw_ptr = sw_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
+
+    fid_ptr: Any = None
+    fid_arr: Optional[np.ndarray] = None
+    if fold_ids is not None:
+        fids_raw = np.asarray(fold_ids).ravel()
+        if fids_raw.size > 0:
+            if int(fids_raw.min()) >= 0 and int(fids_raw.max()) <= 255:
+                fid_arr = np.ascontiguousarray(fids_raw, dtype=np.uint8)
+            else:
+                fid_arr = np.ascontiguousarray(np.unique(fids_raw, return_inverse=True)[1], dtype=np.uint8)
+            fid_ptr = fid_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8))
+
+    alpha_ptr: Any = None
+    alpha_arr: Optional[np.ndarray] = None
+    num_alphas = 0
+    if alphas is not None:
+        alpha_arr = np.ascontiguousarray(np.asarray(list(alphas), dtype=np.float64))
+        if alpha_arr.size == 0:
+            raise ValueError("alphas must be non-empty")
+        alpha_ptr = alpha_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
+        num_alphas = int(alpha_arr.size)
+
+    thr_code = -1
+    out_thr_stats: Optional[np.ndarray] = None
+    thr_ptr: Any = None
+    if threshold_metric is not None and task == "binary":
+        key = str(threshold_metric).strip().lower()
+        if key not in _THRESHOLD_METRIC_MAP:
+            raise ValueError(f"Unknown threshold metric={threshold_metric!r}; expected {sorted(_THRESHOLD_METRIC_MAP)}")
+        thr_code = _THRESHOLD_METRIC_MAP[key]
+        out_thr_stats = np.zeros(4, dtype=np.float64)
+        thr_ptr = out_thr_stats.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
+
+    handles_ptr: Any = None
+    fids_mem_ptr: Any = None
+    niters_ptr: Any = None
+    num_members = 0
+    out_booster_handle = ctypes.c_void_p(0)
+    out_booster_ptr: Any = None
+    if member_boosters is not None and len(member_boosters) > 0:
+        if member_family_ids is None or len(member_family_ids) != len(member_boosters):
+            raise ValueError("member_family_ids must have the same length as member_boosters")
+        num_members = len(member_boosters)
+        handles_arr = (ctypes.c_void_p * num_members)(*[b._handle for b in member_boosters])
+        fids_mem_arr = (ctypes.c_int * num_members)(*[int(f) for f in member_family_ids])
+        handles_ptr = handles_arr
+        fids_mem_ptr = fids_mem_arr
+        if use_best_iteration:
+            niters = [b.best_iteration if b.best_iteration > 0 else -1 for b in member_boosters]
+            if any(n > 0 for n in niters):
+                niters_arr = (ctypes.c_int * num_members)(*niters)
+                niters_ptr = niters_arr
+        out_booster_ptr = ctypes.byref(out_booster_handle)
+
+    out_w = np.empty(X_arr.shape[1], dtype=np.float64)
+    out_b = ctypes.c_double(0.0)
+    out_alpha = ctypes.c_double(float("nan"))
+    out_loss = ctypes.c_double(0.0)
+    out_space = ctypes.c_int(0)
+
+    _safe_call(
+        _LIB.FLC_EnsembleSelectAndMerge(
+            X_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+            y_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+            sw_ptr,
+            fid_ptr,
+            ctypes.c_int64(X_arr.shape[0]),
+            ctypes.c_int(X_arr.shape[1]),
+            ctypes.c_int(1 if task == "binary" else 0),
+            ctypes.c_double(float(sigmoid)),
+            ctypes.c_int(_SELECT_MERGE_METHOD_MAP[method]),
+            alpha_ptr,
+            ctypes.c_int(num_alphas),
+            ctypes.c_int(int(top_k)),
+            ctypes.c_int(int(caruana_steps)),
+            ctypes.c_int(1 if fit_intercept else 0),
+            ctypes.c_int(thr_code),
+            ctypes.c_double(float(threshold_beta)),
+            handles_ptr,
+            fids_mem_ptr,
+            niters_ptr,
+            ctypes.c_int(num_members),
+            ctypes.c_int(int(num_threads)),
+            out_w.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+            ctypes.byref(out_b),
+            ctypes.byref(out_alpha),
+            ctypes.byref(out_loss),
+            ctypes.byref(out_space),
+            thr_ptr,
+            out_booster_ptr,
+        )
+    )
+
+    merged_bst: Optional[Booster] = None
+    if out_booster_handle.value:
+        merged_bst = Booster._from_handle(out_booster_handle)
+        if member_boosters is not None:
+            for b in member_boosters:
+                if b.pandas_categorical is not None:
+                    merged_bst.pandas_categorical = deepcopy(b.pandas_categorical)
+                    break
+
+    thr_dict: Optional[Dict[str, float]] = None
+    if out_thr_stats is not None:
+        thr_dict = {
+            "threshold": float(out_thr_stats[0]),
+            "score": float(out_thr_stats[1]),
+            "precision": float(out_thr_stats[2]),
+            "recall": float(out_thr_stats[3]),
+        }
+
+    alpha_val: Optional[float] = None if np.isnan(out_alpha.value) else float(out_alpha.value)
+    return {
+        "weights": out_w,
+        "intercept": float(out_b.value),
+        "alpha": alpha_val,
+        "oof_metric": float(out_loss.value),
+        "prediction_space": "prob" if int(out_space.value) == 1 else "raw",
+        "threshold_stats": thr_dict,
+        "merged_booster": merged_bst,
+    }
+
+
 def optimize_binary_threshold(
     scores: Any,
     y: Any,
@@ -1260,28 +1439,44 @@ class Ensemble:
             m_max_iters.append(int(mi_val))
             member_sigmoids.append(float(_get_param_by_aliases(per_member_ov[i], "sigmoid", self._sigmoid)))
 
-        # Optional cost-bucketed packing: order members by (boosting_kind, max_iters, num_leaves, max_depth)
-        # so concurrent waves have homogeneous tree shapes, then un-permute results to original order.
+        # Cost-aware LPT (Longest Processing Time first) packing: start heaviest members first
+        # (DART, oblique/high-feature-count, dense-row, deep/long-round) so slots size for peak leaves
+        # up front and short/fast members (RUS, shallow, RF) backfill finishing slots with minimal tail.
         order = list(range(k))
         if self.pack == "bucketed" and k > 1:
             base_leaves = int(self.params.get("num_leaves", 31))
             base_depth = int(self.params.get("max_depth", -1))
             base_boost = str(_get_param_by_aliases(self.params, "boosting", "gbdt")).lower()
+            feat_counts: Optional[List[int]] = None
+            if member_feature_masks is not None:
+                fm_tmp = np.asarray(member_feature_masks)
+                if fm_tmp.ndim == 2 and fm_tmp.shape[0] == k:
+                    feat_counts = [int(np.count_nonzero(fm_tmp[i])) for i in range(k)]
 
-            def _boost_rank(idx: int) -> int:
+            def _boost_cost_rank(idx: int) -> int:
                 b = str(_get_param_by_aliases(per_member_ov[idx], "boosting", base_boost)).lower()
-                if b == "rf":
-                    return 0
+                if b == "dart":
+                    return 2
                 if b == "gbdt":
+                    return 1
+                return 0
+
+            def _row_density_tier(idx: int) -> int:
+                rp = row_policies[idx]
+                if rp in (_POLICY_BALANCED_RUS, _POLICY_BALANCED_RUS_DYNAMIC):
+                    return 0
+                if rp in (_POLICY_SUBSAMPLE, _POLICY_BOOTSTRAP):
                     return 1
                 return 2
 
             order.sort(
                 key=lambda idx: (
-                    _boost_rank(idx),
-                    m_max_iters[idx] if m_max_iters[idx] > 0 else rounds,
-                    int(per_member_ov[idx].get("num_leaves", base_leaves)),
-                    int(per_member_ov[idx].get("max_depth", base_depth)),
+                    -_boost_cost_rank(idx),
+                    -(feat_counts[idx] if feat_counts is not None else 0),
+                    -_row_density_tier(idx),
+                    -(m_max_iters[idx] if m_max_iters[idx] > 0 else rounds),
+                    -int(per_member_ov[idx].get("num_leaves", base_leaves)),
+                    -int(per_member_ov[idx].get("max_depth", base_depth)),
                     idx,
                 )
             )

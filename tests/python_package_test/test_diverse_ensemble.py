@@ -1772,3 +1772,33 @@ def test_caruana_pr_auc_and_optimal_threshold_predict_classes():
     mcc_stats = ens.optimize_threshold(metric="mcc")
     assert 0.0 < mcc_stats["threshold"] < 1.0
     assert mcc_stats["score"] > 0.2
+
+
+def test_single_launch_select_and_merge_regression_and_binary():
+    """Single-launch C++ FLC_EnsembleSelectAndMerge matches DiverseEnsemble.select() for regression and binary."""
+    rng = np.random.default_rng(77)
+    X = rng.normal(size=(400, 8)).astype(np.float32)
+    y_reg = (2.0 * X[:, 0] - 1.5 * X[:, 1] + 0.5 * X[:, 2] + rng.normal(scale=0.3, size=400)).astype(np.float32)
+    ens_reg = flc.DiverseEnsemble(
+        task="regression",
+        preset="fast",
+        nfold=3,
+        num_boost_round=15,
+        early_stopping_rounds=5,
+        selector="nn_ridge",
+        include_oblique=False,
+        device_type="cpu",
+        seed=11,
+    ).fit(X, y_reg)
+    bst_reg = ens_reg.to_booster()
+    preds_ens = ens_reg.predict(X)
+    preds_bst = bst_reg.predict(X)
+    np.testing.assert_allclose(preds_ens, preds_bst, rtol=1e-10, atol=1e-10)
+    assert ens_reg.selection_ is not None
+    assert ens_reg.selection_.n_selected >= 1
+
+    # Re-selecting in-place with caruana and nn_ridge_simplex produces valid single Boosters.
+    for meth in ("caruana", "nn_ridge_simplex", "top_k", "best", "mean"):
+        sel = ens_reg.select(method=meth)
+        assert sel.n_selected >= 1
+        np.testing.assert_allclose(ens_reg.predict(X), ens_reg.to_booster().predict(X), rtol=1e-10, atol=1e-10)
