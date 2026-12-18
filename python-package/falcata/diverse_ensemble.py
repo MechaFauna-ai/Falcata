@@ -12,6 +12,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 import numpy as np
 
 from .basic import Booster, Dataset, FalcataError, _c_str, _ConfigAliases, _safe_call
+from .cat_ctr import CatCTRPool
 from .compat import PANDAS_INSTALLED, pd_DataFrame
 from .ensemble import (
     _FOCAL_OBJECTIVES,
@@ -680,6 +681,10 @@ class DiverseEnsemble:
         tomek_max_pairs: int = 500_000_000,
         threshold_metric: str = "f1",
         threshold_beta: float = 1.0,
+        cat_ctr: Union[str, bool] = "auto",
+        cat_ctr_max_order: int = 2,
+        cat_ctr_max_pairs: int = 45,
+        cat_ctr_priors: Sequence[float] = (1.0, 10.0),
     ):
         if task not in ("binary", "regression"):
             raise ValueError(f"task must be 'binary' or 'regression', got {task!r}")
@@ -687,6 +692,12 @@ class DiverseEnsemble:
             raise ValueError(f"imbalance must be 'auto', True or False, got {imbalance!r}")
         if imbalance is True and task != "binary":
             raise ValueError("imbalance=True requires task='binary'")
+        if cat_ctr not in ("auto", True, False):
+            raise ValueError(f"cat_ctr must be 'auto', True or False, got {cat_ctr!r}")
+        if cat_ctr_max_order not in (1, 2):
+            raise ValueError(f"cat_ctr_max_order must be 1 or 2, got {cat_ctr_max_order}")
+        if cat_ctr_max_pairs < 0:
+            raise ValueError(f"cat_ctr_max_pairs must be >= 0, got {cat_ctr_max_pairs}")
         if not 0.0 < float(imbalance_threshold) <= 0.5:
             raise ValueError(f"imbalance_threshold must lie in (0, 0.5], got {imbalance_threshold}")
         if batch_mode not in ("by_family", "all_at_once"):
@@ -723,10 +734,17 @@ class DiverseEnsemble:
         self.tomek_max_pairs = int(tomek_max_pairs)
         self.threshold_metric = str(threshold_metric)
         self.threshold_beta = float(threshold_beta)
+        self.cat_ctr = cat_ctr
+        self.cat_ctr_max_order = int(cat_ctr_max_order)
+        self.cat_ctr_max_pairs = int(cat_ctr_max_pairs)
+        self.cat_ctr_priors = tuple(float(p) for p in cat_ctr_priors)
 
         self.specs_: List[ModelSpec] = []
         self.minority_rate_: Optional[float] = None
         self.imbalance_applied_: bool = False
+        self.cat_ctr_applied_: bool = False
+        self.cat_ctr_pool_: Optional[CatCTRPool] = None
+        self._n_after_ctr_features: Optional[int] = None
         self.tomek_rows_removed_: int = 0
         self.tomek_skipped_: bool = False
         self.optimal_threshold_: float = 0.5
@@ -764,16 +782,54 @@ class DiverseEnsemble:
             return dedup[0] if len(dedup) == 1 else tuple(dedup)
         return max(1.0, min(float(self.oblique_density), cap))
 
-    def _detect_categoricals(self, X: Any) -> Tuple[bool, Optional[List[Any]]]:
+    def _detect_categoricals(
+        self, X: Any, base_params: Optional[Dict[str, Any]] = None
+    ) -> Tuple[bool, List[int], List[int]]:
         if PANDAS_INSTALLED and isinstance(X, pd_DataFrame):
-            cat_cols = [c for c in X.columns if str(X[c].dtype) == "category"]
-            num_cols = [c for c in X.columns if str(X[c].dtype) != "category"]
-            return len(cat_cols) > 0, num_cols
-        return False, None
+            cat_idx = [j for j, c in enumerate(X.columns) if str(X[c].dtype) == "category"]
+            cards = [int(len(X.iloc[:, j].cat.categories)) for j in cat_idx]
+            return len(cat_idx) > 0, cat_idx, cards
+        if base_params is not None:
+            cf = base_params.get("categorical_feature")
+            if cf is not None and cf != "auto" and cf != "":
+                raw_arr = np.asarray(X)
+                ncol = raw_arr.shape[1] if raw_arr.ndim == 2 else 0
+                if isinstance(cf, str):
+                    toks = [t.strip() for t in cf.split(",") if t.strip()]
+                    cat_idx = [int(t) for t in toks if t.lstrip("-").isdigit() and 0 <= int(t) < ncol]
+                elif isinstance(cf, Sequence):
+                    cat_idx = [int(c) for c in cf if isinstance(c, (int, np.integer)) and 0 <= int(c) < ncol]
+                else:
+                    cat_idx = []
+                cat_idx = sorted(set(cat_idx))
+                cards = []
+                for j in cat_idx:
+                    col = raw_arr[:, j]
+                    valid = col[np.isfinite(col) & (col >= 0)]
+                    cards.append(int(np.unique(valid).size))
+                return len(cat_idx) > 0, cat_idx, cards
+        return False, [], []
 
-    def _fit_transform_oblique(self, X: Any) -> Tuple[Any, Optional[ObliquePool], Optional[List[Any]]]:
+    def _should_apply_cat_ctr(self, cat_idx: List[int], cards: List[int]) -> bool:
+        if not cat_idx or self.cat_ctr is False:
+            return False
+        if self.cat_ctr is True:
+            return True
+        max_card = max(cards) if cards else 0
+        sum_card = sum(cards)
+        return max_card >= 16 or (len(cat_idx) >= 2 and sum_card >= 32)
+
+    def _fit_transform_oblique(
+        self,
+        X: Any,
+        *,
+        preferred_num_cols: Optional[List[Any]] = None,
+    ) -> Tuple[Any, Optional[ObliquePool], Optional[List[Any]]]:
         if PANDAS_INSTALLED and isinstance(X, pd_DataFrame):
-            num_cols = [c for c in X.columns if str(X[c].dtype) != "category"]
+            if preferred_num_cols is not None and len(preferred_num_cols) >= 2:
+                num_cols = list(preferred_num_cols)
+            else:
+                num_cols = [c for c in X.columns if str(X[c].dtype) != "category"]
             if len(num_cols) < 2:
                 return X, None, None
             X_num = np.ascontiguousarray(X[num_cols].to_numpy(dtype=np.float32, copy=False))
@@ -797,6 +853,16 @@ class DiverseEnsemble:
             return np.ascontiguousarray(raw_arr), None, None
         out_dtype = np.float64 if raw_arr.dtype in (np.float64, np.int64, np.uint64) else np.float32
         X_arr = np.ascontiguousarray(raw_arr, dtype=out_dtype)
+        if preferred_num_cols is not None and len(preferred_num_cols) >= 2:
+            idx_list = [int(i) for i in preferred_num_cols]
+            X_sub = np.ascontiguousarray(X_arr[:, idx_list], dtype=out_dtype)
+            pool = ObliquePool(
+                num_projections=self.oblique_projections,
+                density=self._resolved_oblique_density(X_sub.shape[1]),
+                seed=self.seed,
+            )
+            z_mat = pool.fit_transform(X_sub, dtype=out_dtype)[:, X_sub.shape[1] :]
+            return np.ascontiguousarray(np.hstack([X_arr, z_mat]), dtype=out_dtype), pool, idx_list
         pool = ObliquePool(
             num_projections=self.oblique_projections,
             density=self._resolved_oblique_density(X_arr.shape[1]),
@@ -806,9 +872,12 @@ class DiverseEnsemble:
 
     def transform_features(self, X: Any) -> Any:
         """Transform raw input ``X`` into the unified feature space expected by :meth:`to_booster`."""
+        X_cur = (
+            self.cat_ctr_pool_.transform(X, copy_orig=True, dtype=np.float32) if self.cat_ctr_pool_ is not None else X
+        )
         if self.oblique_pool_ is None:
-            return X
-        return self._transform_oblique(X)
+            return X_cur
+        return self._transform_oblique(X_cur)
 
     def _transform_oblique(self, X: Any) -> Any:
         if self.oblique_pool_ is None:
@@ -829,6 +898,10 @@ class DiverseEnsemble:
         raw_arr = np.asarray(X)
         out_dtype = np.float64 if raw_arr.dtype in (np.float64, np.int64, np.uint64) else np.float32
         X_arr = np.ascontiguousarray(raw_arr, dtype=out_dtype)
+        if self._oblique_raw_col_indices is not None:
+            X_sub = np.ascontiguousarray(X_arr[:, self._oblique_raw_col_indices], dtype=out_dtype)
+            z_mat = self.oblique_pool_.transform(X_sub, dtype=out_dtype)[:, X_sub.shape[1] :]
+            return np.ascontiguousarray(np.hstack([X_arr, z_mat]), dtype=out_dtype)
         return self.oblique_pool_.transform(X_arr, dtype=out_dtype)
 
     def _tomek_keep_mask(
@@ -1074,7 +1147,12 @@ class DiverseEnsemble:
         y_arr = np.asarray(y, dtype=np.float32).ravel()
         n_rows = y_arr.shape[0]
         self._is_dataframe = PANDAS_INSTALLED and isinstance(X, pd_DataFrame)
-        has_cats, _ = self._detect_categoricals(X)
+        base_params = _canonicalize_params(dict(self.base_params))
+        base_params.setdefault("objective", "binary" if self.task == "binary" else "regression")
+        base_params.setdefault("device_type", self.device_type)
+        base_params.setdefault("feature_pre_filter", False)
+        base_params.setdefault("verbose", -1)
+        has_cats, cat_indices, cat_cards = self._detect_categoricals(X, base_params)
 
         profile = (
             imbalance_profile(y_arr, threshold=self.imbalance_threshold)
@@ -1097,6 +1175,25 @@ class DiverseEnsemble:
             )
             if self.imbalance_applied_:
                 self.specs_.extend(imbalanced_diverse_specs(preset=self.preset))
+            # Filter auto-catalog oblivious families if user base_params set an option oblivious trees disallow.
+            dev_str = str(base_params.get("device_type", self.device_type)).strip().lower()
+            disallow_oblivious = (
+                bool(base_params.get("linear_tree", False))
+                or str(base_params.get("tree_mode", "")).strip().lower() == "vector_leaf"
+                or bool(base_params.get("monotone_constraints"))
+                or bool(base_params.get("interaction_constraints"))
+                or bool(base_params.get("feature_contri"))
+                or float(base_params.get("post_prune_gamma", 0.0) or 0.0) > 0.0
+                or (bool(base_params.get("deterministic", False)) and dev_str != "cpu")
+                or (bool(base_params.get("use_quantized_grad", False)) and dev_str != "cpu")
+            )
+            if disallow_oblivious:
+                self.specs_ = [
+                    sp
+                    for sp in self.specs_
+                    if str(_canonicalize_params(sp.params).get("tree_growth", "leaf_wise")).strip().lower()
+                    != "oblivious"
+                ]
         if self.task != "binary" and any(
             isinstance(sp.rows, (BalancedRUS, BalancedROS)) or sp.tomek for sp in self.specs_
         ):
@@ -1135,12 +1232,6 @@ class DiverseEnsemble:
         self.fold_ids_ = fids
         self.y_train_ = y_arr.astype(np.float64)
 
-        base_params = _canonicalize_params(dict(self.base_params))
-        base_params.setdefault("objective", "binary" if self.task == "binary" else "regression")
-        base_params.setdefault("device_type", self.device_type)
-        base_params.setdefault("feature_pre_filter", False)
-        base_params.setdefault("verbose", -1)
-
         base_sigmoid = float(base_params.get("sigmoid", 1.0))
         for sp in self.specs_:
             canon_sp = _canonicalize_params(sp.params)
@@ -1161,25 +1252,95 @@ class DiverseEnsemble:
         self.oblique_pool_ = None
         self._oblique_num_cols = None
         self._oblique_raw_col_indices = None
+        self.cat_ctr_pool_ = None
+        self.cat_ctr_applied_ = False
         self._n_raw_features = int(X.shape[1]) if hasattr(X, "shape") and len(X.shape) == 2 else None
+        self._n_after_ctr_features = self._n_raw_features
         self._unified_feature_space_ = True
 
+        # Identify original numeric columns before CTR augmentation so ObliquePool preserves pure
+        # numeric projections on mixed datasets (e.g. kick) instead of being diluted by CTR columns.
+        orig_num_cols: Optional[List[Any]] = None
+        if PANDAS_INSTALLED and isinstance(X, pd_DataFrame):
+            orig_num_cols = [c for c in X.columns if str(X[c].dtype) != "category"]
+            n_orig_num = len(orig_num_cols)
+        elif self._n_raw_features is not None:
+            cat_set = set(cat_indices)
+            orig_num_cols = [j for j in range(self._n_raw_features) if j not in cat_set]
+            n_orig_num = len(orig_num_cols)
+        else:
+            n_orig_num = 0
+
+        # Fit optional native CatBoost-style 1-way + 2-way fold-clean CTR pool once.
+        cat_ctr_fit_s = 0.0
+        X_after_ctr: Any = X
+        if self._should_apply_cat_ctr(cat_indices, cat_cards):
+            t_ctr = time.perf_counter()
+            # On mixed numeric+categorical tables, cap auto 2-way pairs so noisy pairs do not drown out
+            # numeric features; on pure/nearly-pure categorical tables (e.g. Amazon), use full pair budget.
+            eff_max_pairs = (
+                min(self.cat_ctr_max_pairs, 15)
+                if (self.cat_ctr == "auto" and n_orig_num >= 2)
+                else self.cat_ctr_max_pairs
+            )
+            ctr_pool = CatCTRPool(
+                max_order=self.cat_ctr_max_order,
+                max_pairs=eff_max_pairs,
+                priors=self.cat_ctr_priors,
+                seed=self.seed,
+            )
+            X_after_ctr = ctr_pool.fit_transform(
+                X,
+                y_arr,
+                categorical_cols=cat_indices,
+                fold_ids=fids,
+                copy_orig=True,
+                dtype=np.float32,
+            )
+            cat_ctr_fit_s = time.perf_counter() - t_ctr
+            self.cat_ctr_pool_ = ctr_pool
+            self.cat_ctr_applied_ = True
+            self._n_after_ctr_features = (
+                int(X_after_ctr.shape[1])
+                if hasattr(X_after_ctr, "shape") and len(X_after_ctr.shape) == 2
+                else self._n_raw_features
+            )
+
         # Fit optional multi-scale ObliquePool once and build ONE unified Dataset shared by BOTH raw
-        # (masked to raw columns only) and oblique families via per-member feature masks.
+        # (masked to raw + CTR columns only) and oblique families via per-member feature masks.
         oblique_fit_s = 0.0
         ds_oblique_s = 0.0
-        X_train_unified: Any = X
+        X_train_unified: Any = X_after_ctr
         spec_feature_masks: Optional[Dict[int, np.ndarray]] = None
+        oblique_uses_orig_num = n_orig_num >= 2
 
         if oblique_indices:
             t_ob = time.perf_counter()
-            X_ob, pool, num_cols = self._fit_transform_oblique(X)
+            ob_pref_cols: Optional[List[Any]] = None
+            if oblique_uses_orig_num:
+                ob_pref_cols = orig_num_cols
+            elif (
+                self.cat_ctr_pool_ is not None
+                and not self._is_dataframe
+                and self._n_raw_features is not None
+                and self._n_after_ctr_features is not None
+                and (self._n_after_ctr_features - self._n_raw_features) >= 2
+            ):
+                # For pure-categorical NumPy inputs, project only the numeric CTR columns (never raw integer codes).
+                ob_pref_cols = list(range(self._n_raw_features, self._n_after_ctr_features))
+            X_ob, pool, num_cols = self._fit_transform_oblique(
+                X_after_ctr,
+                preferred_num_cols=ob_pref_cols,
+            )
             oblique_fit_s = time.perf_counter() - t_ob
             self.oblique_pool_ = pool
             self._oblique_num_cols = num_cols
-            if pool is not None and num_cols is not None and PANDAS_INSTALLED and isinstance(X, pd_DataFrame):
-                col_pos = {c: idx for idx, c in enumerate(X.columns)}
-                self._oblique_raw_col_indices = [col_pos[c] for c in num_cols]
+            if pool is not None and num_cols is not None:
+                if PANDAS_INSTALLED and isinstance(X_after_ctr, pd_DataFrame):
+                    col_pos = {c: idx for idx, c in enumerate(X_after_ctr.columns)}
+                    self._oblique_raw_col_indices = [col_pos[c] for c in num_cols]
+                else:
+                    self._oblique_raw_col_indices = [int(c) for c in num_cols]
             if pool is not None:
                 X_train_unified = X_ob
             else:
@@ -1195,10 +1356,14 @@ class DiverseEnsemble:
 
         if self.oblique_pool_ is not None and raw_indices:
             n_total_feats = ds_unified.num_feature()
-            n_raw_feats = n_total_feats - self.oblique_pool_.num_projections
+            n_after_ctr = n_total_feats - self.oblique_pool_.num_projections
             raw_mask = np.zeros(n_total_feats, dtype=np.uint8)
-            raw_mask[:n_raw_feats] = 1
+            raw_mask[:n_after_ctr] = 1
             ob_mask = np.ones(n_total_feats, dtype=np.uint8)
+            if self.cat_ctr_pool_ is not None and oblique_uses_orig_num and self._n_raw_features is not None:
+                # Keep oblique families focused on [raw | orig_numeric_oblique] so the selector can
+                # freely blend pure-numeric oblique trees with CTR-augmented trees!
+                ob_mask[self._n_raw_features : n_after_ctr] = 0
             spec_feature_masks = {i: (ob_mask if sp.oblique else raw_mask) for i, sp in enumerate(self.specs_)}
 
         tomek_keep, tomek_exempt = self._tomek_keep_mask(X, y_arr, fids)
@@ -1247,6 +1412,7 @@ class DiverseEnsemble:
             self.compress(self.compression, **comp_kw)
 
         self.timings_ = {
+            "cat_ctr_fit_s": float(cat_ctr_fit_s),
             "dataset_build_s": float(ds_raw_s),
             "oblique_fit_s": float(oblique_fit_s),
             "oblique_dataset_build_s": float(ds_oblique_s),
@@ -1334,10 +1500,12 @@ class DiverseEnsemble:
                     if self.oblique_pool_ is not None:
                         self.unified_booster_.set_oblique_pool(
                             self.oblique_pool_,
-                            num_raw_features=self._n_raw_features,
+                            num_raw_features=self._n_after_ctr_features,
                             raw_col_indices=getattr(self, "_oblique_raw_col_indices", None),
                             zero_terms=not self.selected_uses_oblique_,
                         )
+                    if self.cat_ctr_pool_ is not None:
+                        self.unified_booster_.set_cat_ctr_pool(self.cat_ctr_pool_)
                 if self.selected_uses_oblique_:
                     self.oblique_booster_ = self.unified_booster_
                 else:
@@ -1538,17 +1706,19 @@ class DiverseEnsemble:
             unified = getattr(self, "unified_booster_", None)
             if unified is None:
                 return self._predict_legacy_raw(X, raw_score=raw_score, sig_scale=sig_scale, **kwargs)
-            if unified.has_oblique_pool:
+            if unified.has_cat_ctr_pool or unified.has_oblique_pool:
                 return np.asarray(unified.predict(X, raw_score=raw_score, **kwargs), dtype=np.float64)
+            ctr_pool = getattr(self, "cat_ctr_pool_", None)
+            X_base = ctr_pool.transform(X, copy_orig=True, dtype=np.float32) if ctr_pool is not None else X
             need_ob_input = getattr(self, "selected_uses_oblique_", False) or (
                 self.oblique_pool_ is not None and bool(kwargs.get("validate_features", False))
             )
             if need_ob_input:
-                X_in = self._transform_oblique(X)
+                X_in = self._transform_oblique(X_base)
                 pred_kwargs = kwargs
             else:
                 # Only axis-aligned trees survived: validate original raw width before skipping ObliquePool transform!
-                X_in = X
+                X_in = X_base
                 pred_kwargs = dict(kwargs)
                 if self.oblique_pool_ is not None:
                     self._validate_raw_input_width(X)
@@ -1559,18 +1729,22 @@ class DiverseEnsemble:
         cols: List[np.ndarray] = []
         ws: List[float] = []
         unified_space = getattr(self, "_unified_feature_space_", False)
+        ctr_pool_prob = getattr(self, "cat_ctr_pool_", None)
+        X_base_prob: Any = (
+            ctr_pool_prob.transform(X, copy_orig=True, dtype=np.float32) if ctr_pool_prob is not None else X
+        )
         need_ob_for_raw = (
             unified_space
             and self.oblique_pool_ is not None
             and (bool(self.oblique_prob_boosters_) or bool(kwargs.get("validate_features", False)))
         )
-        X_ob: Any = self._transform_oblique(X) if (self.oblique_prob_boosters_ or need_ob_for_raw) else None
+        X_ob: Any = self._transform_oblique(X_base_prob) if (self.oblique_prob_boosters_ or need_ob_for_raw) else None
         raw_pred_kwargs = dict(kwargs)
         if unified_space and self.oblique_pool_ is not None and not need_ob_for_raw:
             self._validate_raw_input_width(X)
             raw_pred_kwargs.setdefault("predict_disable_shape_check", True)
         for bst, w in self.raw_prob_boosters_:
-            X_use = X_ob if need_ob_for_raw else X
+            X_use = X_ob if need_ob_for_raw else X_base_prob
             kw_use = kwargs if need_ob_for_raw else raw_pred_kwargs
             cols.append(
                 np.asarray(bst.predict(X_use, raw_score=(res.prediction_space == "rank"), **kw_use), dtype=np.float64)

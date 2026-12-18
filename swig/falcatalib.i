@@ -19,6 +19,14 @@
 %ignore FLC_BoosterSetObliquePool;
 %ignore FLC_BoosterClearObliquePool;
 %ignore FLC_BoosterHasObliquePool;
+%ignore FLC_CatCTRFitTransform;
+%ignore FLC_CatCTRTransform;
+%ignore FLC_CatCTRPoolGetInfo;
+%ignore FLC_CatCTRPoolFree;
+%ignore FLC_BoosterSetCatCTRPool;
+%ignore FLC_BoosterHasCatCTRPool;
+%ignore FLC_CatCTRPoolToString;
+%ignore FLC_CatCTRPoolFromString;
 %ignore FLC_EnsembleAggregatePredictions;
 %ignore FLC_BoosterPredictEnsembleAggCUDA;
 %ignore FLC_ComposeRowMult;

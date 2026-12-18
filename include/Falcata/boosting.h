@@ -8,6 +8,7 @@
 
 #include <Falcata/config.h>
 #include <Falcata/meta.h>
+#include <Falcata/cat_ctr_pool.h>
 #include <Falcata/oblique_pool.h>
 #include <Falcata/utils/log.h>
 
@@ -588,6 +589,14 @@ class FALCATA_EXPORT Boosting {
 
   virtual std::string ParserConfigStr() const = 0;
 
+  /*! \brief Return the embedded CatBoost-style categorical CTR pool, or nullptr if none is attached. */
+  virtual const EmbeddedCatCTRPool* GetCatCTRPool() const { return nullptr; }
+
+  /*! \brief Attach (or clear when nullptr) an embedded CatBoost-style categorical CTR pool. */
+  virtual void SetCatCTRPool(std::unique_ptr<EmbeddedCatCTRPool> /*pool*/) {
+    Log::Fatal("SetCatCTRPool is not implemented for this boosting type");
+  }
+
   /*! \brief Return the embedded sparse oblique projection pool, or nullptr if none is attached. */
   virtual const EmbeddedObliquePool* GetObliquePool() const { return nullptr; }
 
@@ -596,8 +605,12 @@ class FALCATA_EXPORT Boosting {
     Log::Fatal("SetObliquePool is not implemented for this boosting type");
   }
 
-  /*! \brief Expected raw input column count at predict time (raw features if an oblique pool is embedded). */
+  /*! \brief Expected raw input column count at predict time (accounts for embedded CatCTR and/or oblique pools). */
   inline int ExpectedInputNumFeatures() const {
+    const EmbeddedCatCTRPool* ctr = GetCatCTRPool();
+    if (ctr != nullptr) {
+      return ctr->num_raw_features;
+    }
     const EmbeddedObliquePool* pool = GetObliquePool();
     return (pool != nullptr) ? pool->num_raw_features : (MaxFeatureIdx() + 1);
   }

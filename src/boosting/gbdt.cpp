@@ -626,6 +626,10 @@ void GBDT::RefitTree(const int* tree_leaf_prediction, const size_t nrow, const s
 #ifdef USE_CUDA
   multiclass_trainer_.reset();
 #endif  // USE_CUDA
+  if (cat_ctr_pool_ != nullptr || oblique_pool_ != nullptr) {
+    Log::Fatal("Refitting models with an embedded CatCTR or oblique pool is not supported directly; "
+               "clear the embedded pool(s), refit on transformed features, and re-attach.");
+  }
   if (leaf_value_dim_ > 1) {
     Log::Fatal(
         "Refitting vector-leaf models is not supported yet "
@@ -1744,6 +1748,10 @@ void GBDT::ResetTrainingData(const Dataset* train_data, const ObjectiveFunction*
   ReleaseGrowthSlots();
 #endif  // USE_CUDA
   InvalidateGradientBatch();
+  if (cat_ctr_pool_ != nullptr || oblique_pool_ != nullptr) {
+    Log::Fatal("Continuing training on a model with an embedded CatCTR or oblique pool is not supported directly; "
+               "clear the embedded pool(s), train on transformed features, and re-attach.");
+  }
   if (leaf_value_dim_ > 1) {
     Log::Fatal(
         "Continuing training from a vector-leaf model is not supported by the "

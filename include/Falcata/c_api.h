@@ -3954,6 +3954,165 @@ FALCATA_C_EXPORT int FLC_BoosterHasObliquePool(BoosterHandle handle,
                                                int32_t* out_num_raw_features,
                                                int32_t* out_num_proj);
 
+/*! \brief Handle to a fitted CatBoost-style categorical CTR & combination pool. */
+typedef void* CatCTRPoolHandle;
+
+/*!
+ * \brief Fit a CatBoost-style 1-way / 2-way categorical CTR pool and optionally transform training rows.
+ *
+ * When ``fold_ids`` is provided with at least 2 distinct fold IDs, computes fold-clean out-of-fold
+ * target statistics (each row uses only statistics from other folds). When ``fold_ids`` is NULL (or
+ * contains only a single distinct fold ID), computes Ordered Target Statistics (CatBoost OTS). In
+ * both modes, the fitted pool stores full-dataset statistics for inference.
+ *
+ * \param data Pointer to dense input matrix (``C_API_DTYPE_FLOAT32`` or ``C_API_DTYPE_FLOAT64``)
+ * \param data_type Data type of ``data`` (``C_API_DTYPE_FLOAT32`` or ``C_API_DTYPE_FLOAT64``)
+ * \param nrow Number of rows
+ * \param ncol Number of columns
+ * \param is_row_major 1 if ``data`` is row-major, 0 if column-major
+ * \param cat_cols Array of 0-based categorical column indices of length ``num_cat_cols``
+ * \param num_cat_cols Number of categorical columns (must be >= 1)
+ * \param y Target values of length ``nrow``
+ * \param sample_weight Optional non-negative sample weights of length ``nrow`` (may be NULL)
+ * \param fold_ids Optional uint8 fold assignment array of length ``nrow`` for fold-clean OOF CTR (may be NULL)
+ * \param max_order Maximum combination order (1 for 1-way only, 2 for 1-way + 2-way pairs)
+ * \param max_pairs Maximum number of 2-way categorical pairs to include when ``max_order >= 2`` (< 0 defaults to 45)
+ * \param priors Optional smoothing priors of length ``num_priors`` (if NULL or ``num_priors <= 0``, defaults to {1.0, 10.0})
+ * \param num_priors Number of smoothing priors in ``priors`` (ignored if ``priors`` is NULL)
+ * \param n_perms Number of random permutations for Ordered Target Statistics when ``fold_ids`` is NULL (<= 0 defaults to 1; > 1 averages multiple permutations)
+ * \param seed Random seed for OTS permutations
+ * \param num_threads Number of OpenMP threads (<= 0 uses default)
+ * \param out_dtype Output data type (``C_API_DTYPE_FLOAT32`` or ``C_API_DTYPE_FLOAT64``)
+ * \param copy_orig Non-zero to write ``[raw | ctr]`` into ``out_ctr``; 0 to write CTR columns only
+ * \param out_ctr Optional output buffer for transformed training rows (may be NULL for fit-only)
+ * \param out_ctr_len Capacity of ``out_ctr`` in elements (must be >= ``nrow * (*out_num_cols)`` when ``out_ctr != NULL``)
+ * \param[out] out_num_cols Actual output column count written per row into ``out_ctr`` (may be NULL)
+ * \param[out] out_pool Output handle to the newly allocated ``CatCTRPoolHandle``; free with ``FLC_CatCTRPoolFree``
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_CatCTRFitTransform(const void* data,
+                                            int data_type,
+                                            int64_t nrow,
+                                            int32_t ncol,
+                                            int is_row_major,
+                                            const int32_t* cat_cols,
+                                            int32_t num_cat_cols,
+                                            const double* y,
+                                            const double* sample_weight,
+                                            const uint8_t* fold_ids,
+                                            int max_order,
+                                            int max_pairs,
+                                            const double* priors,
+                                            int num_priors,
+                                            int n_perms,
+                                            uint64_t seed,
+                                            int num_threads,
+                                            int out_dtype,
+                                            int copy_orig,
+                                            void* out_ctr,
+                                            int64_t out_ctr_len,
+                                            int32_t* out_num_cols,
+                                            CatCTRPoolHandle* out_pool);
+
+/*!
+ * \brief Transform dense rows using a previously fitted ``CatCTRPoolHandle`` on CPU.
+ * \param pool_handle Fitted pool handle returned by ``FLC_CatCTRFitTransform``
+ * \param data Pointer to dense input matrix (``C_API_DTYPE_FLOAT32`` or ``C_API_DTYPE_FLOAT64``)
+ * \param data_type Data type of ``data`` (``C_API_DTYPE_FLOAT32`` or ``C_API_DTYPE_FLOAT64``)
+ * \param nrow Number of rows
+ * \param ncol Number of columns (must be >= pool's ``num_raw_features``)
+ * \param is_row_major 1 if ``data`` is row-major, 0 if column-major
+ * \param copy_orig Non-zero to write ``[raw | ctr]``; 0 to write CTR columns only
+ * \param out_dtype Output data type (``C_API_DTYPE_FLOAT32`` or ``C_API_DTYPE_FLOAT64``)
+ * \param out Pre-allocated row-major output buffer
+ * \param num_threads Number of OpenMP threads (<= 0 uses default)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_CatCTRTransform(CatCTRPoolHandle pool_handle,
+                                         const void* data,
+                                         int data_type,
+                                         int64_t nrow,
+                                         int32_t ncol,
+                                         int is_row_major,
+                                         int copy_orig,
+                                         int out_dtype,
+                                         void* out,
+                                         int num_threads);
+
+/*!
+ * \brief Query metadata of a ``CatCTRPoolHandle``.
+ * \param pool_handle Fitted pool handle
+ * \param[out] out_num_raw_features Number of raw input features (may be NULL)
+ * \param[out] out_num_ctr_features Number of generated CTR features (may be NULL)
+ * \param[out] out_num_specs Number of 1-way + 2-way categorical specs (may be NULL)
+ * \param[out] out_total_entries Total lookup table entries across all specs (may be NULL)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_CatCTRPoolGetInfo(CatCTRPoolHandle pool_handle,
+                                           int32_t* out_num_raw_features,
+                                           int32_t* out_num_ctr_features,
+                                           int32_t* out_num_specs,
+                                           int64_t* out_total_entries);
+
+/*!
+ * \brief Free a ``CatCTRPoolHandle`` returned by ``FLC_CatCTRFitTransform``.
+ * \param pool_handle Pool handle to free (NULL is a no-op)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_CatCTRPoolFree(CatCTRPoolHandle pool_handle);
+
+/*!
+ * \brief Attach (or clear when ``pool_handle`` is NULL) an embedded CatBoost CTR pool on a Booster.
+ *
+ * The pool is cloned into the Booster, persisted automatically in ``.txt`` and ``.falb`` model files,
+ * and evaluated natively on raw inputs during both CPU and CUDA prediction (before any embedded oblique pool).
+ *
+ * \param handle Booster handle
+ * \param pool_handle Fitted ``CatCTRPoolHandle`` to attach, or NULL to detach
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_BoosterSetCatCTRPool(BoosterHandle handle,
+                                              CatCTRPoolHandle pool_handle);
+
+/*!
+ * \brief Query whether a Booster has an embedded CatBoost CTR pool.
+ * \param handle Booster handle
+ * \param[out] out_has_pool Set to 1 if a pool is attached, else 0 (may be NULL)
+ * \param[out] out_num_raw_features Set to raw input feature count when attached, else 0 (may be NULL)
+ * \param[out] out_num_ctr_features Set to generated CTR feature count when attached, else 0 (may be NULL)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_BoosterHasCatCTRPool(BoosterHandle handle,
+                                              int* out_has_pool,
+                                              int32_t* out_num_raw_features,
+                                              int32_t* out_num_ctr_features);
+
+/*!
+ * \brief Serialize a ``CatCTRPoolHandle`` to a UTF-8 text string.
+ *
+ * Call first with ``buffer_len == 0`` (and ``out_str == NULL``) to query the required buffer
+ * length ``*out_len`` (including trailing NUL byte), then allocate and call again.
+ *
+ * \param pool_handle Fitted pool handle
+ * \param buffer_len Length of ``out_str`` buffer in bytes (0 to query required size)
+ * \param[out] out_len Required buffer length in bytes (including NUL terminator)
+ * \param[out] out_str Output buffer of length ``buffer_len`` (may be NULL when ``buffer_len == 0``)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_CatCTRPoolToString(CatCTRPoolHandle pool_handle,
+                                            int64_t buffer_len,
+                                            int64_t* out_len,
+                                            char* out_str);
+
+/*!
+ * \brief Deserialize a ``CatCTRPoolHandle`` from a text string produced by ``FLC_CatCTRPoolToString``.
+ * \param pool_str NUL-terminated serialized CatCTR pool string
+ * \param[out] out_pool Output handle; free with ``FLC_CatCTRPoolFree``
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_CatCTRPoolFromString(const char* pool_str,
+                                              CatCTRPoolHandle* out_pool);
+
 /*!
  * \brief Detect exact Tomek links (mutual opposite-class 1-NN pairs) on GPU or CPU.
  *

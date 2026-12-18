@@ -332,6 +332,10 @@ class Booster {
 
   const Boosting* GetBoosting() const { return boosting_.get(); }
 
+  void SetCatCTRPool(std::unique_ptr<EmbeddedCatCTRPool> pool);
+
+  bool GetCatCTRPoolInfo(int32_t* out_num_raw_features, int32_t* out_num_ctr_features) const;
+
   void SetObliquePool(std::unique_ptr<EmbeddedObliquePool> pool);
 
   bool GetObliquePoolInfo(int32_t* out_num_raw_features, int32_t* out_num_proj) const;

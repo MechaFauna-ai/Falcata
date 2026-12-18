@@ -65,7 +65,7 @@ void InspectBoosterStructure(const GBDT& gbdt,
   int64_t min_leaves = num_trees > 0 ? std::numeric_limits<int64_t>::max() : 0;
   int64_t max_leaves = 0;
   int64_t max_depth = 0;
-  int64_t has_cat = 0;
+  int64_t has_cat = (gbdt.GetCatCTRPool() != nullptr) ? 1 : 0;
   int64_t has_oblique = (gbdt.GetObliquePool() != nullptr) ? 1 : 0;
   int64_t is_linear = GBDTAccess::IsLinear(gbdt) ? 1 : 0;
   int64_t le_32 = 0;
