@@ -15,6 +15,12 @@ GATES = Path(__file__).resolve().parents[1] / "gates"
 FIRST_WINDOW = date(2026, 12, 8)
 
 
+def canonical_result(output):
+    prefix = "PERF_GATE_RESULT "
+    (result,) = (json.loads(line[len(prefix) :]) for line in output.splitlines() if line.startswith(prefix))
+    return result
+
+
 def dated_history(perf, samples, pending=()):
     return {
         **samples,
@@ -120,6 +126,7 @@ def test_warn_threshold_and_nonrecord_pending(perf, queue, files, monkeypatch, c
         **before,
         "_pending": ["a"],
         "_last_window": (FIRST_WINDOW + timedelta(days=1)).isoformat(),
+        "_primary_job": "1234",
     }
 
 
@@ -228,7 +235,7 @@ def test_cleared_remeasurement_does_not_record_either_sample(perf, queue, files,
     monkeypatch.setattr(perf, "remeasure", lambda cid, _profile: {cid: 1.02})
     assert invoke(perf, monkeypatch, files) == 0
     after = json.loads(files[1].read_text())
-    assert (after["a"], after["_pending"]) == ([1.0] * 6, [])
+    assert (after["a"], after["_pending"]) == ([1.0] * 6, ["a"])
     out = capsys.readouterr().out
     assert "confirmation incomplete or did not corroborate" in out
     assert "CONFIRM a 1:" in out
@@ -353,6 +360,15 @@ def test_injected_slowdown_in_one_phase_fails_naming_phase_and_cell(perf, queue,
     out = capsys.readouterr().out
     assert f"FAIL covtype:{phase}: " in out
     assert f"FAIL {phase} regressed on: covtype" in out
+    result = canonical_result(out)
+    assert result["schema"] == 1
+    assert result["state"] == "completed"
+    row = next(row for row in result["series"] if row["cell"] == "covtype" and row["phase"] == phase)
+    assert row["verdict"] == "fail"
+    assert row["primary"]["seconds"] == pytest.approx(slow[phase])
+    assert row["reference_count"] == 6
+    assert len(row["confirmations"]) == 3
+    assert all(attempt["corroborates"] for attempt in row["confirmations"])
     assert all("h60" not in line for line in out.splitlines() if line.startswith("  FAIL"))
     # One cell's re-measurements serve all its regressed series.
     assert calls == ["covtype"] * perf.REMEASURE_TRIES
@@ -385,6 +401,10 @@ def test_young_series_report_against_the_history_so_far(perf, queue, files, monk
     assert "WARMUP a: 1.0000s (3/6 prior clean nights, provisional median 1.1000s)" in out
     assert "WARMUP a:construct: 0.3000s (1/6 prior clean nights)" in out
     assert "WARMUP a:predict: 0.2000s (0/6 prior clean nights)" in out
+    row = next(row for row in canonical_result(out)["series"] if row["phase"] == "predict")
+    assert row["verdict"] == "warmup"
+    assert row["reference_count"] == 0
+    assert row["primary"] == {"seconds": 0.2}
 
 
 def test_zero_reference_is_not_judged(perf, queue, files, monkeypatch, capsys):
@@ -405,6 +425,10 @@ def test_noisy_threshold_crossing_is_inconclusive(perf, queue, files, monkeypatc
     assert "INCONCLUSIVE a:" in out
     assert "95% shift band [-" in out
     assert f"[{threshold} threshold within noise]" in out
+    row = next(row for row in canonical_result(out)["series"] if row["phase"] == perf.TOTAL)
+    assert row["verdict"] == "inconclusive"
+    assert row["primary"]["shift_low_pct"] < 0 < row["primary"]["shift_high_pct"]
+    assert row["confirmations"] == []
     history = json.loads(files[1].read_text())
     assert history["a"] == values
     assert history["_pending"] == []
@@ -435,6 +459,30 @@ def test_same_window_cannot_confirm_or_add_an_independent_sample(perf, queue, fi
     monkeypatch.setattr(perf, "remeasure", lambda *_: pytest.fail("same window cannot confirm"))
     assert invoke(perf, monkeypatch, files, "--nightly-window", FIRST_WINDOW.isoformat()) == 0
     assert files[1].read_bytes() == before
+
+
+def test_same_window_staged_rerun_preserves_baseline_bytes(perf, queue, files, monkeypatch, capsys):
+    files[1].write_text(json.dumps({"_provenance": "staged-epoch"}))
+    assert invoke(perf, monkeypatch, files) == 0
+    before = files[1].read_bytes()
+    capsys.readouterr()
+    monkeypatch.setenv("GPUQ_JOB_ID", "1235")
+    set_times(files, a=3.0)
+    monkeypatch.setattr(perf, "remeasure", lambda *_: pytest.fail("same window cannot confirm"))
+    assert invoke(perf, monkeypatch, files, "--nightly-window", FIRST_WINDOW.isoformat()) == 0
+    assert canonical_result(capsys.readouterr().out)["state"] == "already_evaluated"
+    assert invoke(perf, monkeypatch, files, "--nightly-window", FIRST_WINDOW.isoformat(), "--recovery-repeat") == 0
+    assert files[1].read_bytes() == before
+
+
+def test_missing_confirmation_preserves_consecutiveness(perf, queue, files, monkeypatch):
+    set_times(files, a=1.5)
+    assert invoke(perf, monkeypatch, files) == 0
+    results = iter([None, {"a": 1.5}, {"a": 1.5}, {"a": 1.5}])
+    monkeypatch.setattr(perf, "remeasure", lambda *_: next(results))
+    assert invoke(perf, monkeypatch, files) == 0
+    assert json.loads(files[1].read_text())["_pending"] == ["a"]
+    assert invoke(perf, monkeypatch, files) == 1
 
 
 def test_provenance_change_resets_the_dated_reference(perf, queue, files, monkeypatch, capsys):
@@ -543,6 +591,8 @@ def test_nightly_seed_passes_are_explicit_independent_and_scoped(nightly, tmp_pa
     assert ["--recovery-repeat" in args for args in perf_calls] == [False] + [True] * (n - 1)
     assert "policy=strict-gpuq job=1234" in log
     assert f"seed_runs={n}" in log
+    assert "perf_gate_schema=1" in log
+    assert canonical_result(log)["state"] == "completed"
     assert str(baseline) in log
 
 

@@ -61,7 +61,7 @@ case "$PERF_SEED_RUNS" in
   *) abort "FALCATA_PERF_SEED_RUNS must be 1, 2 or 3" ;;
 esac
 PERF_BASELINE="${FALCATA_PERF_BASELINE:-$LOGDIR/bench_baseline.json}"
-log "policy=strict-gpuq job=$GPUQ_JOB_ID contention_log=$GPUQ_CONTENTION_LOG baseline=$PERF_BASELINE seed_runs=$PERF_SEED_RUNS warn=4% fail=8% repeat=2"
+log "policy=strict-gpuq job=$GPUQ_JOB_ID contention_log=$GPUQ_CONTENTION_LOG baseline=$PERF_BASELINE seed_runs=$PERF_SEED_RUNS perf_gate_schema=1 warn=4% fail=8% repeat=2"
 
 cd "$REPO" || abort "repo not found at $REPO"
 

@@ -94,11 +94,22 @@ def prediction_band(past):
     return mean - half_width, mean + half_width
 
 
-def comparison(seconds, median, band):
+def observation(seconds, median, band):
     log_seconds = math.log(seconds)
     low, high = (math.expm1(log_seconds - edge) * 100 for edge in reversed(band))
-    pct = (seconds / median - 1) * 100
-    return f"{seconds:.4f}s vs median {median:.4f}s ({pct:+.2f}%, 95% shift band [{low:+.2f}%, {high:+.2f}%])"
+    return {
+        "seconds": seconds,
+        "change_pct": (seconds / median - 1) * 100,
+        "shift_low_pct": low,
+        "shift_high_pct": high,
+    }
+
+
+def comparison(observed, median):
+    return (
+        f"{observed['seconds']:.4f}s vs median {median:.4f}s ({observed['change_pct']:+.2f}%, "
+        f"95% shift band [{observed['shift_low_pct']:+.2f}%, {observed['shift_high_pct']:+.2f}%])"
+    )
 
 
 def clears(seconds, median, band, threshold):
@@ -277,50 +288,90 @@ def remeasure(cell_id, profile=None):
             return None
 
 
-def confirm(queue, samples, cell, profile, key, median, band, threshold):
+def confirm(queue, samples, profile, key, row, median, band, threshold):
     """Return whether all retries corroborate, or None if the job is contended."""
     for attempt in range(REMEASURE_TRIES):
         if attempt == len(samples):
             if queue.contended():
                 return None
-            samples.append(remeasure(cell, profile))
+            samples.append(remeasure(row["cell"], profile))
             if queue.contended():
                 return None
         again = (samples[attempt] or {}).get(key)
         if not valid_time(again):
+            row["confirmations"].append(None)
             print(f"  CONFIRM {key} {attempt + 1}: unavailable")
             return False
-        print(f"  CONFIRM {key} {attempt + 1}: {comparison(again, median, band)}")
-        if not clears(again, median, band, threshold):
+        observed = observation(again, median, band)
+        observed["corroborates"] = clears(again, median, band, threshold)
+        row["confirmations"].append(observed)
+        print(f"  CONFIRM {key} {attempt + 1}: {comparison(observed, median)}")
+        if not observed["corroborates"]:
             return False
     return True
 
 
-def judge(key, seconds, past, fail_pct, warn_pct):
+def judge(key, row, seconds, past, fail_pct, warn_pct):
     """Return a verdict and the reference used for a possible confirmation."""
     n = len(past)
     median = statistics.median(past) if n else None
+    row["reference_count"] = n
+    row["reference_seconds"] = median if n >= 3 else None
+    row["primary"] = {"seconds": seconds}
     if n < MIN_REFERENCE:
+        row["verdict"] = "warmup"
         provisional = f", provisional median {median:.4f}s" if n >= 3 else ""
         print(f"  WARMUP {key}: {seconds:.4f}s ({n}/{MIN_REFERENCE} prior clean nights{provisional})")
         return "record", None
 
     band = prediction_band(past)
-    description = f"{key}: {comparison(seconds, median, band)}, n={n} prior clean nights"
+    row["primary"] = observation(seconds, median, band)
+    description = f"{key}: {comparison(row['primary'], median)}, n={n} prior clean nights"
     if seconds > median * (1 + fail_pct / 100):
         if clears(seconds, median, band, fail_pct):
             return "confirm", (median, band, description)
-        status = "WARN" if clears(seconds, median, band, warn_pct) else "INCONCLUSIVE"
-        print(f"  {status} {description} [failure threshold within noise]")
+        row["verdict"] = "warn" if clears(seconds, median, band, warn_pct) else "inconclusive"
+        row["detail"] = "failure threshold within noise"
+        print(f"  {row['verdict'].upper()} {description} [{row['detail']}]")
     elif seconds > median * (1 + warn_pct / 100):
         if clears(seconds, median, band, warn_pct):
+            row["verdict"] = "warn"
             print(f"  WARN {description}")
         else:
-            print(f"  INCONCLUSIVE {description} [warning threshold within noise]")
+            row["verdict"] = "inconclusive"
+            row["detail"] = "warning threshold within noise"
+            print(f"  INCONCLUSIVE {description} [{row['detail']}]")
     else:
+        row["verdict"] = "ok"
         print(f"  ok   {description}")
         return "record", None
     return "exclude", None
+
+
+def save_baseline(path, history, queue):
+    payload = json.dumps(history, indent=1)
+    if queue.contended():
+        return False
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(payload)
+    return True
+
+
+def report_verdict(window, state, rows):
+    report = {"schema": 1, "window": window, "state": state, "series": rows}
+    print("PERF_GATE_RESULT " + json.dumps(report, allow_nan=False))
+
+
+def same_window(queue, window, results):
+    has_timing = any(
+        valid_time(series(cell, result).get(cell, (None, None))[1])
+        for cell, result in results.items()
+        if result.get("ok")
+    )
+    if queue.contended():
+        return queue.skip()
+    report_verdict(window, "already_evaluated" if has_timing else "completed", [])
+    return 0
 
 
 def evaluate(args, queue):
@@ -341,7 +392,9 @@ def evaluate(args, queue):
     primary = not args.recovery_repeat and window > last_window
     if not primary:
         print(f"  SKIP {window}: only the first primary in a nightly window contributes to the verdict")
-        if not args.recovery_repeat or not args.record:
+        if not args.recovery_repeat:
+            return same_window(queue, window, results)
+        if window == last_window and history.get("_primary_job") != queue.job:
             return 0
 
     pending_prev = set(history.get("_pending", []))
@@ -349,6 +402,7 @@ def evaluate(args, queue):
     record = {}
     failures = {}
     remeasured = {}
+    rows = []
 
     for cell, result in sorted(results.items()):
         if not result.get("ok"):
@@ -359,36 +413,45 @@ def evaluate(args, queue):
             if not valid_time(seconds):
                 status = "too short to judge" if seconds == 0 else "invalid timing"
                 print(f"  SKIP {key}: {status} ({seconds!r})")
+                if primary:
+                    rows.append({"cell": cell, "phase": phase, "verdict": "unavailable", "detail": status})
                 continue
             if not primary:
                 # The existing recovery publisher checks the numeric arrays
                 # for successful bench passes. These are not dated references.
-                record[key] = seconds
+                if args.record:
+                    record[key] = seconds
                 continue
+            row = {"cell": cell, "phase": phase, "confirmations": []}
+            rows.append(row)
             reference = references.get(key, {})
             comparable = reference.get("context") == context
             nights = reference.get("nights", {}) if comparable else {}
             if reference and not comparable:
                 print(f"  RESET {key}: timing provenance changed")
             past = [value for day, value in sorted(nights.items()) if day < window and valid_time(value)][-HISTORY:]
-            action, reference_band = judge(key, seconds, past, args.fail_pct, args.warn_pct)
+            action, reference_band = judge(key, row, seconds, past, args.fail_pct, args.warn_pct)
             if action == "confirm":
                 median, band, description = reference_band
+                pending_now.append(key)
                 if not comparable or key not in pending_prev:
-                    pending_now.append(key)
+                    row["verdict"] = "pending"
                     print(f"  WARN {description} [1st occurrence]")
                 else:
                     print(f"  WARN {description} [repeated primary, checking confirmations]")
                     corroborated = confirm(
-                        queue, remeasured.setdefault(cell, []), cell, profile, key, median, band, args.fail_pct
+                        queue, remeasured.setdefault(cell, []), profile, key, row, median, band, args.fail_pct
                     )
                     if corroborated is None:
                         return queue.skip()
                     if corroborated:
+                        row["verdict"] = "fail"
                         failures.setdefault(phase, []).append(cell)
                         print(f"  FAIL {description} [2nd consecutive night, all 3 confirmations]")
                     else:
-                        print(f"  INCONCLUSIVE {key}: confirmation incomplete or did not corroborate")
+                        row["verdict"] = "inconclusive"
+                        row["detail"] = "confirmation incomplete or did not corroborate"
+                        print(f"  INCONCLUSIVE {key}: {row['detail']}")
             if action == "record" and args.record:
                 record[key] = seconds
                 nights[window] = seconds
@@ -397,20 +460,22 @@ def evaluate(args, queue):
     for phase, cells in sorted(failures.items()):
         print(f"  FAIL {phase} regressed on: {', '.join(sorted(cells))}")
     if failures:
-        return queue.skip() if queue.contended() else 1
-    if primary:
-        history["_last_window"] = window
-        history["_pending"] = sorted(pending_now)
-    for key, seconds in record.items():
-        history[key] = [*history.get(key, []), seconds][-HISTORY:]
-    payload = json.dumps(history, indent=1)
-    if queue.contended():
+        clean = not queue.contended()
+    else:
+        if primary:
+            history["_last_window"] = window
+            history["_primary_job"] = queue.job
+            history["_pending"] = sorted(pending_now)
+        for key, seconds in record.items():
+            history[key] = [*history.get(key, []), seconds][-HISTORY:]
+        clean = save_baseline(baseline_file, history, queue)
+        if clean and record:
+            print(f"perf baseline updated -> {baseline_file}")
+    if not clean:
         return queue.skip()
-    baseline_file.parent.mkdir(parents=True, exist_ok=True)
-    baseline_file.write_text(payload)
-    if record:
-        print(f"perf baseline updated -> {baseline_file}")
-    return 0
+    if primary:
+        report_verdict(window, "completed", rows)
+    return int(bool(failures))
 
 
 def main(argv=None):
