@@ -106,10 +106,10 @@ __global__ void EmbeddedCatCTRLookupKernel(const T* __restrict__ src,
   const int32_t feats_per_spec = 1 + num_priors;
   const int64_t out_base = r * static_cast<int64_t>(out_width) +
                            static_cast<int64_t>(num_raw) + static_cast<int64_t>(s) * feats_per_spec;
-  dst[out_base] = static_cast<T>(log1p(cnt));
+  dst[out_base] = static_cast<T>(static_cast<float>(log1p(cnt)));
   for (int32_t p = 0; p < num_priors; ++p) {
     const double a = priors[p];
-    dst[out_base + 1 + p] = static_cast<T>((sum_y + a * global_prior) / (cnt + a));
+    dst[out_base + 1 + p] = static_cast<T>(static_cast<float>((sum_y + a * global_prior) / (cnt + a)));
   }
 }
 

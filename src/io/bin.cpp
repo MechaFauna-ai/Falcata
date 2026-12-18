@@ -396,9 +396,84 @@ static double BinUpperBoundBetween(double a, double b) {
 
 std::vector<double> GreedyFindBin(const double* distinct_values, const int* counts,
                                   int num_distinct_values, int max_bin,
-                                  size_t total_cnt, int min_data_in_bin) {
+                                  size_t total_cnt, int min_data_in_bin,
+                                  double tail_bin_fraction = 0.0,
+                                  bool refine_left = true,
+                                  bool refine_right = true) {
   std::vector<double> bin_upper_bound;
   CHECK_GT(max_bin, 0);
+  if (tail_bin_fraction > 0.0 && (refine_left || refine_right) &&
+      num_distinct_values > max_bin && max_bin >= 16 && total_cnt >= 100) {
+    const double per_side_frac = (refine_left && refine_right) ? (tail_bin_fraction * 0.5) : tail_bin_fraction;
+    int tail_bins = static_cast<int>(std::floor(static_cast<double>(max_bin) * per_side_frac));
+    tail_bins = std::max(1, std::min(tail_bins, max_bin / 4));
+    const size_t tail_mass = std::max<size_t>(1, static_cast<size_t>(std::floor(static_cast<double>(total_cnt) * 0.02)));
+
+    int lo_end = 0;
+    size_t lo_cnt = 0;
+    if (refine_left) {
+      while (lo_end < num_distinct_values - 1 && lo_cnt < tail_mass) {
+        lo_cnt += static_cast<size_t>(counts[lo_end]);
+        ++lo_end;
+      }
+    }
+
+    int hi_start = num_distinct_values;
+    size_t hi_cnt = 0;
+    if (refine_right) {
+      while (hi_start > lo_end + 1 && hi_cnt < tail_mass) {
+        --hi_start;
+        hi_cnt += static_cast<size_t>(counts[hi_start]);
+      }
+    }
+
+    const bool use_lo = refine_left && (lo_end >= 2 && lo_end < num_distinct_values - 1 &&
+                                        lo_cnt >= static_cast<size_t>(std::max(1, min_data_in_bin)));
+    const bool use_hi = refine_right && (hi_start > (use_lo ? lo_end : 0) && num_distinct_values - hi_start >= 2 &&
+                                         hi_cnt >= static_cast<size_t>(std::max(1, min_data_in_bin)));
+    if (use_lo || use_hi) {
+      const int mid_start = use_lo ? lo_end : 0;
+      const int mid_end = use_hi ? hi_start : num_distinct_values;
+      if (mid_end > mid_start) {
+        const int lo_budget = use_lo ? std::min(tail_bins, lo_end) : 0;
+        const int hi_budget = use_hi ? std::min(tail_bins, num_distinct_values - hi_start) : 0;
+        const int mid_budget = max_bin - lo_budget - hi_budget;
+        const size_t mid_cnt = total_cnt - (use_lo ? lo_cnt : 0) - (use_hi ? hi_cnt : 0);
+        if (mid_budget >= 2 && mid_cnt > 0) {
+          auto push_bound = [&](double val) {
+            if (bin_upper_bound.empty() || !Common::CheckDoubleEqualOrdered(bin_upper_bound.back(), val)) {
+              bin_upper_bound.push_back(val);
+            }
+          };
+          if (use_lo) {
+            auto lo_bounds = GreedyFindBin(distinct_values, counts, lo_end, lo_budget, lo_cnt,
+                                           min_data_in_bin, 0.0);
+            for (size_t i = 0; i + 1 < lo_bounds.size(); ++i) {
+              push_bound(lo_bounds[i]);
+            }
+            push_bound(BinUpperBoundBetween(distinct_values[lo_end - 1], distinct_values[lo_end]));
+          }
+          auto mid_bounds = GreedyFindBin(distinct_values + mid_start, counts + mid_start,
+                                          mid_end - mid_start, mid_budget, mid_cnt, min_data_in_bin, 0.0);
+          for (size_t i = 0; i + 1 < mid_bounds.size(); ++i) {
+            push_bound(mid_bounds[i]);
+          }
+          if (use_hi) {
+            push_bound(BinUpperBoundBetween(distinct_values[hi_start - 1], distinct_values[hi_start]));
+            auto hi_bounds = GreedyFindBin(distinct_values + hi_start, counts + hi_start,
+                                           num_distinct_values - hi_start, hi_budget, hi_cnt,
+                                           min_data_in_bin, 0.0);
+            for (size_t i = 0; i + 1 < hi_bounds.size(); ++i) {
+              push_bound(hi_bounds[i]);
+            }
+          }
+          bin_upper_bound.push_back(std::numeric_limits<double>::infinity());
+          CHECK_LE(bin_upper_bound.size(), static_cast<size_t>(max_bin));
+          return bin_upper_bound;
+        }
+      }
+    }
+  }
   if (num_distinct_values <= max_bin) {
     bin_upper_bound.clear();
     int cur_cnt_inbin = 0;
@@ -568,7 +643,8 @@ std::vector<double> FindBinWithPredefinedBin(const double* distinct_values, cons
 }
 
 std::vector<double> FindBinWithZeroAsOneBin(const double* distinct_values, const int* counts, int num_distinct_values,
-                                            int max_bin, size_t total_sample_cnt, int min_data_in_bin) {
+                                            int max_bin, size_t total_sample_cnt, int min_data_in_bin,
+                                            double tail_bin_fraction = 0.0) {
   std::vector<double> bin_upper_bound;
   int left_cnt_data = 0;
   int cnt_zero = 0;
@@ -595,15 +671,6 @@ std::vector<double> FindBinWithZeroAsOneBin(const double* distinct_values, const
     left_cnt = num_distinct_values;
   }
 
-  if ((left_cnt > 0) && (max_bin > 1)) {
-    int left_max_bin = static_cast<int>(static_cast<double>(left_cnt_data) / (total_sample_cnt - cnt_zero) * (max_bin - 1));
-    left_max_bin = std::max(1, left_max_bin);
-    bin_upper_bound = GreedyFindBin(distinct_values, counts, left_cnt, left_max_bin, left_cnt_data, min_data_in_bin);
-    if (bin_upper_bound.size() > 0) {
-      bin_upper_bound.back() = -kZeroThreshold;
-    }
-  }
-
   int right_start = -1;
   for (int i = left_cnt; i < num_distinct_values; ++i) {
     if (distinct_values[i] > kZeroThreshold) {
@@ -611,11 +678,28 @@ std::vector<double> FindBinWithZeroAsOneBin(const double* distinct_values, const
       break;
     }
   }
+  const bool has_left = (left_cnt > 0) && (max_bin > 1);
+  const bool has_right = (right_start >= 0);
+
+  if (has_left) {
+    int left_max_bin = static_cast<int>(static_cast<double>(left_cnt_data) / (total_sample_cnt - cnt_zero) * (max_bin - 1));
+    left_max_bin = std::max(1, left_max_bin);
+    // Only refine the outer extreme tails, not the inner boundary next to zero when both sides exist.
+    const bool refine_left_side_right = !has_right && (cnt_zero == 0);
+    bin_upper_bound = GreedyFindBin(distinct_values, counts, left_cnt, left_max_bin, left_cnt_data,
+                                    min_data_in_bin, tail_bin_fraction, /*refine_left=*/true,
+                                    /*refine_right=*/refine_left_side_right);
+    if (bin_upper_bound.size() > 0) {
+      bin_upper_bound.back() = -kZeroThreshold;
+    }
+  }
 
   int right_max_bin = max_bin - 1 - static_cast<int>(bin_upper_bound.size());
-  if (right_start >= 0 && right_max_bin > 0) {
+  if (has_right && right_max_bin > 0) {
+    const bool refine_right_side_left = !has_left && (cnt_zero == 0);
     auto right_bounds = GreedyFindBin(distinct_values + right_start, counts + right_start,
-      num_distinct_values - right_start, right_max_bin, right_cnt_data, min_data_in_bin);
+      num_distinct_values - right_start, right_max_bin, right_cnt_data, min_data_in_bin, tail_bin_fraction,
+      /*refine_left=*/refine_right_side_left, /*refine_right=*/true);
     bin_upper_bound.push_back(kZeroThreshold);
     bin_upper_bound.insert(bin_upper_bound.end(), right_bounds.begin(), right_bounds.end());
   } else {
@@ -627,9 +711,11 @@ std::vector<double> FindBinWithZeroAsOneBin(const double* distinct_values, const
 
 std::vector<double> FindBinWithZeroAsOneBin(const double* distinct_values, const int* counts, int num_distinct_values,
                                             int max_bin, size_t total_sample_cnt, int min_data_in_bin,
-                                            const std::vector<double>& forced_upper_bounds) {
+                                            const std::vector<double>& forced_upper_bounds,
+                                            double tail_bin_fraction = 0.0) {
   if (forced_upper_bounds.empty()) {
-    return FindBinWithZeroAsOneBin(distinct_values, counts, num_distinct_values, max_bin, total_sample_cnt, min_data_in_bin);
+    return FindBinWithZeroAsOneBin(distinct_values, counts, num_distinct_values, max_bin, total_sample_cnt,
+                                   min_data_in_bin, tail_bin_fraction);
   } else {
     return FindBinWithPredefinedBin(distinct_values, counts, num_distinct_values, max_bin, total_sample_cnt, min_data_in_bin,
                                     forced_upper_bounds);
@@ -639,7 +725,8 @@ std::vector<double> FindBinWithZeroAsOneBin(const double* distinct_values, const
 void BinMapper::FindBin(const double* sample_values, int num_sample_values, size_t total_sample_cnt,
                         int max_bin, int min_data_in_bin, int min_split_data, bool pre_filter, BinType bin_type,
                         bool use_missing, bool zero_as_missing,
-                        const std::vector<double>& forced_upper_bounds) {
+                        const std::vector<double>& forced_upper_bounds,
+                        double tail_bin_fraction) {
   if (static_cast<size_t>(num_sample_values) > total_sample_cnt) {
     // More sampled values than sampled rows: a row lists this feature more than once (a repeated index in a LibSVM
     // line, duplicate column indices in a CSR row). Count each value as a row of its own. Otherwise the zero count
@@ -744,16 +831,16 @@ void BinMapper::FindBin(const double* sample_values, int num_sample_values, size
   if (bin_type_ == BinType::NumericalBin) {
     if (missing_type_ == MissingType::Zero) {
       bin_upper_bound_ = FindBinWithZeroAsOneBin(distinct_values.data(), counts.data(), num_distinct_values, max_bin, total_sample_cnt,
-                                                  min_data_in_bin, forced_upper_bounds);
+                                                  min_data_in_bin, forced_upper_bounds, tail_bin_fraction);
       if (bin_upper_bound_.size() == 2) {
         missing_type_ = MissingType::None;
       }
     } else if (missing_type_ == MissingType::None) {
       bin_upper_bound_ = FindBinWithZeroAsOneBin(distinct_values.data(), counts.data(), num_distinct_values, max_bin, total_sample_cnt,
-                                                  min_data_in_bin, forced_upper_bounds);
+                                                  min_data_in_bin, forced_upper_bounds, tail_bin_fraction);
     } else {
       bin_upper_bound_ = FindBinWithZeroAsOneBin(distinct_values.data(), counts.data(), num_distinct_values, max_bin - 1, total_sample_cnt - na_cnt,
-                                                  min_data_in_bin, forced_upper_bounds);
+                                                  min_data_in_bin, forced_upper_bounds, tail_bin_fraction);
       bin_upper_bound_.push_back(NaN);
     }
     num_bin_ = static_cast<int>(bin_upper_bound_.size());

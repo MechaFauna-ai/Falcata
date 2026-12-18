@@ -95,7 +95,9 @@ _NUMPY_TO_C_API_DTYPE = {
 _FLC_OBLIQUE_TRANSFORM: Any = None
 _FLC_OBLIQUE_TRANSFORM_CUDA: Any = None
 _FLC_OBLIQUE_POOL_FIT: Any = None
+_FLC_OBLIQUE_POOL_FIT_SUPERVISED: Any = None
 _FLC_OBLIQUE_POOL_FIT_FREE: Any = None
+_FLC_COMPUTE_MISSING_SUMMARY: Any = None
 if environ.get("FALCATA_BUILD_DOC", "False") != "True":
     _FLC_OBLIQUE_TRANSFORM = ctypes.CFUNCTYPE(
         ctypes.c_int,
@@ -159,11 +161,87 @@ if environ.get("FALCATA_BUILD_DOC", "False") != "True":
         ctypes.POINTER(ctypes.POINTER(ctypes.c_double)),
         ctypes.POINTER(ctypes.c_int64),
     )(("FLC_ObliquePoolFit", _LIB))
+    _FLC_OBLIQUE_POOL_FIT_SUPERVISED = ctypes.CFUNCTYPE(
+        ctypes.c_int,
+        ctypes.c_void_p,
+        ctypes.c_int,
+        ctypes.c_int64,
+        ctypes.c_int32,
+        ctypes.c_int64,
+        ctypes.c_int64,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_int32,
+        ctypes.c_double,
+        ctypes.c_double,
+        ctypes.c_double,
+        ctypes.c_uint64,
+        ctypes.c_int64,
+        ctypes.c_int,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.POINTER(ctypes.c_int32)),
+        ctypes.POINTER(ctypes.POINTER(ctypes.c_double)),
+        ctypes.POINTER(ctypes.c_int64),
+    )(("FLC_ObliquePoolFitSupervised", _LIB))
     _FLC_OBLIQUE_POOL_FIT_FREE = ctypes.CFUNCTYPE(
         ctypes.c_int,
         ctypes.POINTER(ctypes.c_int32),
         ctypes.POINTER(ctypes.c_double),
     )(("FLC_ObliquePoolFitFree", _LIB))
+    _FLC_COMPUTE_MISSING_SUMMARY = ctypes.CFUNCTYPE(
+        ctypes.c_int,
+        ctypes.c_void_p,
+        ctypes.c_int,
+        ctypes.c_int64,
+        ctypes.c_int32,
+        ctypes.c_int64,
+        ctypes.c_int64,
+        ctypes.c_int32,
+        ctypes.c_int,
+        ctypes.c_void_p,
+        ctypes.c_int,
+    )(("FLC_ComputeMissingSummary", _LIB))
+
+
+def compute_missing_summary(X: np.ndarray, na_blocks: int = 4, dtype: Any = np.float32) -> np.ndarray:
+    """Compute native per-row missingness counts ``[total_na, blk_0_na, ..., blk_{B-1}_na]``."""
+    arr = np.asarray(X)
+    if arr.ndim != 2:
+        raise ValueError(f"Expected 2-D array, got shape {arr.shape}")
+    blocks = int(na_blocks)
+    if blocks < 1 or blocks > 32:
+        raise ValueError(f"na_blocks must be in [1, 32], got {blocks}")
+    nrow, ncol = int(arr.shape[0]), int(arr.shape[1])
+    out_dt = np.dtype(dtype)
+    if out_dt not in (np.float32, np.float64):
+        out_dt = np.dtype(np.float32)
+    out = np.empty((nrow, 1 + blocks), dtype=out_dt)
+    if nrow == 0:
+        return out
+    if _FLC_COMPUTE_MISSING_SUMMARY is None:
+        raise RuntimeError("FLC_ComputeMissingSummary native symbol is unavailable")
+    kept_ref, in_dtype_code, row_stride, col_stride = _prepare_host_input_for_c(arr, allow_float32_fallback=True)
+    out_dtype_code = _NUMPY_TO_C_API_DTYPE[out_dt]
+    ret = _FLC_COMPUTE_MISSING_SUMMARY(
+        ctypes.c_void_p(int(kept_ref.ctypes.data)),
+        in_dtype_code,
+        nrow,
+        ncol,
+        row_stride,
+        col_stride,
+        blocks,
+        out_dtype_code,
+        ctypes.c_void_p(int(out.ctypes.data)),
+        0,
+    )
+    del kept_ref
+    if ret != 0:
+        raise FalcataError(_decode_native_text(_LIB.FLC_GetLastError()))
+    return out
 
 
 def _pack_projection_metadata(
@@ -586,11 +664,20 @@ class ObliquePool:
 
     # ---- fitting ----
 
-    def fit(self, X: Any) -> "ObliquePool":
+    def fit(
+        self,
+        X: Any,
+        y: Optional[Any] = None,
+        *,
+        supervised_fraction: float = 0.0,
+        ridge_lambda: float = 10.0,
+    ) -> "ObliquePool":
         """Draw the pool for a raw numerical feature matrix (rows x features).
 
-        Uses the native C++ (and CUDA sample-gather for device arrays) ``FLC_ObliquePoolFit``
-        engine so host and CUDA matrices with identical values produce bit-identical pools.
+        Uses the native C++ (and CUDA sample-gather for device arrays) ``FLC_ObliquePoolFit`` /
+        ``FLC_ObliquePoolFitSupervised`` engine so host and CUDA matrices with identical values
+        produce bit-identical pools. When ``y`` is provided with ``supervised_fraction > 0``,
+        that fraction of projections uses regularized Ridge hyperplanes on sparse feature subsets.
         Pandas column names are retained as the fitted feature schema.
         """
         is_dataframe = _is_pandas_dataframe(X)
@@ -603,6 +690,15 @@ class ObliquePool:
         n, p = int(matrix.shape[0]), int(matrix.shape[1])
         if p < 2:
             raise ValueError("need at least 2 features to form projections")
+
+        y_arr: Optional[np.ndarray] = None
+        use_sup = y is not None and float(supervised_fraction) > 0.0
+        if use_sup:
+            y_arr = np.ascontiguousarray(y, dtype=np.float64).ravel()
+            if y_arr.shape[0] != n:
+                raise ValueError(f"y length ({y_arr.shape[0]}) must match X rows ({n})")
+            if _FLC_OBLIQUE_POOL_FIT_SUPERVISED is None:
+                raise RuntimeError("FLC_ObliquePoolFitSupervised native symbol is unavailable")
 
         feature_names = None
         feature_schema = None
@@ -663,28 +759,56 @@ class ObliquePool:
                 chunk_scale = scale if scale_idx == 0 else np.empty(p, dtype=np.float64)
                 chunk_seed = (self.seed + scale_idx * 1_000_003) & 0xFFFFFFFFFFFFFFFF
                 try:
-                    ret = _FLC_OBLIQUE_POOL_FIT(
-                        ctypes.c_void_p(data_ptr),
-                        in_dtype_code,
-                        n,
-                        p,
-                        row_stride,
-                        col_stride,
-                        is_device_data,
-                        device_id,
-                        ctypes.c_void_p(stream_ptr),
-                        chunk_k,
-                        float(chunk_density),
-                        ctypes.c_uint64(chunk_seed),
-                        self.sample_rows,
-                        0,
-                        chunk_center.ctypes.data,
-                        chunk_scale.ctypes.data,
-                        chunk_offsets.ctypes.data,
-                        ctypes.byref(out_cols_ptr),
-                        ctypes.byref(out_weights_ptr),
-                        ctypes.byref(out_total_terms),
-                    )
+                    if use_sup and y_arr is not None:
+                        assert _FLC_OBLIQUE_POOL_FIT_SUPERVISED is not None
+                        ret = _FLC_OBLIQUE_POOL_FIT_SUPERVISED(
+                            ctypes.c_void_p(data_ptr),
+                            in_dtype_code,
+                            n,
+                            p,
+                            row_stride,
+                            col_stride,
+                            is_device_data,
+                            device_id,
+                            ctypes.c_void_p(stream_ptr),
+                            ctypes.c_void_p(int(y_arr.ctypes.data)),
+                            chunk_k,
+                            float(chunk_density),
+                            float(supervised_fraction),
+                            float(ridge_lambda),
+                            ctypes.c_uint64(chunk_seed),
+                            self.sample_rows,
+                            0,
+                            chunk_center.ctypes.data,
+                            chunk_scale.ctypes.data,
+                            chunk_offsets.ctypes.data,
+                            ctypes.byref(out_cols_ptr),
+                            ctypes.byref(out_weights_ptr),
+                            ctypes.byref(out_total_terms),
+                        )
+                    else:
+                        ret = _FLC_OBLIQUE_POOL_FIT(
+                            ctypes.c_void_p(data_ptr),
+                            in_dtype_code,
+                            n,
+                            p,
+                            row_stride,
+                            col_stride,
+                            is_device_data,
+                            device_id,
+                            ctypes.c_void_p(stream_ptr),
+                            chunk_k,
+                            float(chunk_density),
+                            ctypes.c_uint64(chunk_seed),
+                            self.sample_rows,
+                            0,
+                            chunk_center.ctypes.data,
+                            chunk_scale.ctypes.data,
+                            chunk_offsets.ctypes.data,
+                            ctypes.byref(out_cols_ptr),
+                            ctypes.byref(out_weights_ptr),
+                            ctypes.byref(out_total_terms),
+                        )
                     if ret != 0:
                         msg = _decode_native_text(_LIB.FLC_GetLastError())
                         raise FalcataError(msg)
@@ -962,9 +1086,19 @@ class ObliquePool:
             return pd_DataFrame(augmented, index=X.index, columns=columns)
         return augmented
 
-    def fit_transform(self, X: Any, dtype: Any = None) -> Any:
+    def fit_transform(
+        self,
+        X: Any,
+        dtype: Any = None,
+        *,
+        y: Optional[Any] = None,
+        supervised_fraction: float = 0.0,
+        ridge_lambda: float = 10.0,
+    ) -> Any:
         """Fit the pool on X and return X with the K z-columns appended."""
-        return self.fit(X).transform(X, dtype=dtype)
+        return self.fit(X, y=y, supervised_fraction=supervised_fraction, ridge_lambda=ridge_lambda).transform(
+            X, dtype=dtype
+        )
 
     def feature_names(self, base_names: Optional[List[str]] = None) -> List[str]:
         """Names for the augmented matrix: originals then oblique_<j>."""

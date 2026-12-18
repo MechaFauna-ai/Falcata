@@ -97,7 +97,9 @@ std::vector<Param> GbdtBalanced() {
 }
 
 std::vector<Param> RandomForest(bool is_binary, double smoothing = 2.0) {
-  std::vector<Param> p = {Str("boosting", "rf"), Int("max_depth", -1), Int("num_leaves", 1024),
+  // max_depth=10 with num_leaves=1024 satisfies 2^max_depth <= num_leaves + 1, enabling
+  // batched level-wise GPU growth (5-10x faster than unbounded-depth leaf-by-leaf splits).
+  std::vector<Param> p = {Str("boosting", "rf"), Int("max_depth", 10), Int("num_leaves", 1024),
                           Num("bagging_fraction", 0.75), Int("bagging_freq", 1), Num("feature_fraction", 0.7),
                           Num("feature_fraction_bynode", 0.5), Int("min_data_in_leaf", 5), Num("lambda_l2", 0.1)};
   if (is_binary) {
@@ -108,7 +110,7 @@ std::vector<Param> RandomForest(bool is_binary, double smoothing = 2.0) {
 }
 
 std::vector<Param> ErtDeep(bool is_binary) {
-  std::vector<Param> p = {Str("boosting", "rf"), Bool("extra_trees", true), Int("max_depth", -1),
+  std::vector<Param> p = {Str("boosting", "rf"), Bool("extra_trees", true), Int("max_depth", 10),
                           Int("num_leaves", 1024), Num("bagging_fraction", 0.85), Int("bagging_freq", 1),
                           Num("feature_fraction", 0.8), Num("feature_fraction_bynode", 0.6),
                           Int("min_data_in_leaf", 3), Num("lambda_l2", 0.1)};
@@ -150,15 +152,29 @@ std::vector<Family> StandardFamilies(const std::string& task, const std::string&
        {Str("boosting", "dart"), Int("max_depth", 6), Int("num_leaves", 63), Num("learning_rate", 0.1),
         Num("drop_rate", 0.1), Num("feature_fraction", 0.75), Int("min_data_in_leaf", 20), Num("lambda_l2", 1.0)},
        all, 1.0, false, false, 250, 0},
-      {"rf_deep", RandomForest(is_binary), all, 1.0, false, false, 250, 0},
-      {"ert_deep", ErtDeep(is_binary), all, 1.0, false, false, 300, 0},
+      {"rf_deep", RandomForest(is_binary), all, 1.0, false, false, standard ? 250 : 200, 0},
+      {"ert_deep", ErtDeep(is_binary), all, 1.0, false, false, standard ? 300 : 200, 0},
   };
 
   if (standard) {
+    f.push_back({"oblivious_d6",
+                 {Str("boosting", "gbdt"), Str("tree_growth", "oblivious"), Int("max_depth", 6), Int("num_leaves", 64),
+                  Num("learning_rate", 0.06), Num("feature_fraction", 0.75), Int("min_data_in_leaf", 20),
+                  Num("lambda_l2", 5.0)},
+                 all, 1.0, false, false, 300, -1});
     f.push_back({"gbdt_path_smooth_pruned",
                  {Str("boosting", "gbdt"), Int("max_depth", 8), Int("num_leaves", 127), Num("learning_rate", 0.04),
                   Num("feature_fraction", 0.7), Num("feature_fraction_bynode", 0.7), Num("path_smoothing", 10.0),
                   Num("post_prune_gamma", 0.5), Int("min_data_in_leaf", 15), Num("lambda_l2", 2.0)},
+                 all, 1.0, false, false, -1, -1});
+    f.push_back({"gbdt_smooth_d5",
+                 {Str("boosting", "gbdt"), Int("max_depth", 5), Int("num_leaves", 31), Num("learning_rate", 0.03),
+                  Num("feature_fraction", 0.7), Num("bagging_fraction", 0.8), Int("bagging_freq", 1),
+                  Num("path_smoothing", 20.0), Int("min_data_in_leaf", 20), Num("lambda_l2", 5.0)},
+                 all, 1.0, false, false, -1, -1});
+    f.push_back({"gbdt_stumps_d3",
+                 {Str("boosting", "gbdt"), Int("max_depth", 3), Int("num_leaves", 7), Num("learning_rate", 0.1),
+                  Num("feature_fraction", 0.85), Int("min_data_in_leaf", 20), Num("lambda_l2", 0.5)},
                  all, 1.0, false, false, -1, -1});
     f.push_back({"gbdt_heavy_reg",
                  {Str("boosting", "gbdt"), Int("max_depth", 7), Int("num_leaves", 63), Num("learning_rate", 0.03),
@@ -181,11 +197,6 @@ std::vector<Family> StandardFamilies(const std::string& task, const std::string&
                     Num("learning_rate", 0.05), Num("feature_fraction", 0.75), Int("min_data_in_leaf", 20),
                     Num("lambda_l2", 2.0)},
                    all, 1.0, false, false, -1, -1});
-      f.push_back({"oblivious_d6",
-                   {Str("boosting", "gbdt"), Str("tree_growth", "oblivious"), Int("max_depth", 6), Int("num_leaves", 64),
-                    Num("learning_rate", 0.05), Num("feature_fraction", 0.75), Int("min_data_in_leaf", 20),
-                    Num("lambda_l2", 5.0)},
-                   all, 1.0, false, false, -1, -1});
     }
   }
 
@@ -200,10 +211,11 @@ std::vector<Family> StandardFamilies(const std::string& task, const std::string&
                   Num("feature_fraction", 0.55), Num("feature_fraction_bynode", 0.7), Int("min_data_in_leaf", 25),
                   Num("lambda_l2", 8.0)},
                  all, 1.0, false, false, -1, -1});
-    f.push_back({"gbdt_stumps_d3",
-                 {Str("boosting", "gbdt"), Int("max_depth", 3), Int("num_leaves", 7), Num("learning_rate", 0.1),
-                  Num("feature_fraction", 0.85), Int("min_data_in_leaf", 20), Num("lambda_l2", 0.5)},
-                 all, 1.0, false, false, -1, -1});
+    f.push_back({"oblivious_d8",
+                 {Str("boosting", "gbdt"), Str("tree_growth", "oblivious"), Int("max_depth", 8),
+                  Int("num_leaves", 256), Num("learning_rate", 0.04), Num("feature_fraction", 0.65),
+                  Int("min_data_in_leaf", 25), Num("lambda_l2", 8.0)},
+                 all, 1.0, false, false, 300, -1});
     f.push_back({"et_gbdt_shallow",
                  {Str("boosting", "gbdt"), Bool("extra_trees", true), Int("max_depth", 5), Int("num_leaves", 31),
                   Num("learning_rate", 0.07), Num("feature_fraction", 0.85), Int("min_data_in_leaf", 15),
@@ -220,7 +232,7 @@ std::vector<Family> StandardFamilies(const std::string& task, const std::string&
                   Num("drop_rate", 0.12), Num("feature_fraction", 0.65), Int("min_data_in_leaf", 20),
                   Num("lambda_l2", 3.0)},
                  all, 1.0, false, false, 300, 0});
-    std::vector<Param> rf_wide = {Str("boosting", "rf"), Int("max_depth", -1), Int("num_leaves", 2048),
+    std::vector<Param> rf_wide = {Str("boosting", "rf"), Int("max_depth", 11), Int("num_leaves", 2048),
                                   Num("bagging_fraction", 0.7), Int("bagging_freq", 1), Num("feature_fraction", 0.5),
                                   Num("feature_fraction_bynode", 0.4), Int("min_data_in_leaf", 3),
                                   Num("lambda_l2", 0.05)};
@@ -244,11 +256,6 @@ std::vector<Family> StandardFamilies(const std::string& task, const std::string&
                     Int("max_depth", 8), Int("num_leaves", 127), Num("learning_rate", 0.04),
                     Num("feature_fraction", 0.75), Int("min_data_in_leaf", 15), Num("lambda_l2", 3.0)},
                    all, 1.0, false, false, -1, -1});
-      f.push_back({"oblivious_d8",
-                   {Str("boosting", "gbdt"), Str("tree_growth", "oblivious"), Int("max_depth", 8),
-                    Int("num_leaves", 256), Num("learning_rate", 0.03), Num("feature_fraction", 0.65),
-                    Int("min_data_in_leaf", 25), Num("lambda_l2", 8.0)},
-                   all, 1.0, false, false, -1, -1});
     }
   }
 
@@ -258,12 +265,17 @@ std::vector<Family> StandardFamilies(const std::string& task, const std::string&
                   Num("feature_fraction", 0.65), Int("min_data_in_leaf", 20), Num("lambda_l2", 2.0)},
                  all, 1.0, false, true, -1, -1});
     if (standard) {
+      f.push_back({"oblique_oblivious_d6",
+                   {Str("boosting", "gbdt"), Str("tree_growth", "oblivious"), Int("max_depth", 6), Int("num_leaves", 64),
+                    Num("learning_rate", 0.06), Num("feature_fraction", 0.65), Int("min_data_in_leaf", 20),
+                    Num("lambda_l2", 5.0)},
+                   all, 1.0, false, true, 300, -1});
       f.push_back({"oblique_et_gbdt",
                    {Str("boosting", "gbdt"), Bool("extra_trees", true), Int("max_depth", 8), Int("num_leaves", 127),
                     Num("learning_rate", 0.04), Num("feature_fraction", 0.7), Int("min_data_in_leaf", 15),
                     Num("lambda_l2", 2.0)},
                    all, 1.0, false, true, -1, -1});
-      std::vector<Param> ob_ert = {Str("boosting", "rf"), Bool("extra_trees", true), Int("max_depth", -1),
+      std::vector<Param> ob_ert = {Str("boosting", "rf"), Bool("extra_trees", true), Int("max_depth", 10),
                                    Int("num_leaves", 1024), Num("bagging_fraction", 0.85), Int("bagging_freq", 1),
                                    Num("feature_fraction", 0.7), Num("feature_fraction_bynode", 0.5),
                                    Int("min_data_in_leaf", 5), Num("lambda_l2", 0.1)};
@@ -304,9 +316,14 @@ std::vector<Family> ImbalancedFamilies(const std::string& preset) {
       {"gbdt_ros", GbdtBalanced(), ros, kAuto, false, false, -1, -1},
       {"gbdt_focal", Concat(GbdtBalanced(), {Str("objective", "focal"), Num("focal_gamma", 2.0)}), all, 1.0,
        false, false, -1, -1},
+      {"gbdt_fine_tail",
+       {Str("boosting", "gbdt"), Int("max_depth", 8), Int("num_leaves", 127), Num("learning_rate", 0.03),
+        Num("feature_fraction", 0.7), Int("min_data_in_leaf", 3), Num("min_sum_hessian_in_leaf", 1e-4),
+        Num("lambda_l2", 10.0)},
+       all, 1.0, false, false, -1, -1},
       // True "Balanced Random Forest" (Chen, Liaw & Breiman 2004): dynamic per-tree RUS on GPU/CPU so every tree
       // draws a fresh balanced sample from the full majority class instead of freezing one subsample per fold.
-      {"rf_rus", RandomForest(true), rus_dyn, kAuto, false, false, 250, 0},
+      {"rf_rus", RandomForest(true), rus_dyn, kAuto, false, false, standard ? 250 : 200, 0},
   };
   if (standard) {
     f.push_back({"et_gbdt_rus",

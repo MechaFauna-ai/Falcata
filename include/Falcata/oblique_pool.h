@@ -36,9 +36,12 @@ namespace Falcata {
 struct EmbeddedObliquePool {
   static constexpr int kFormatVersion = 1;
   static constexpr int32_t kMaxStackNormCols = 1024;
+  static constexpr int32_t kMaxNaSummaryBlocks = 32;
 
   int32_t num_raw_features = 0;
   int32_t num_proj = 0;
+  int32_t na_summary_blocks = 0;  // 0 = disabled; B > 0 appends 1 + B counts [total_na, blk_0..blk_{B-1}]
+  int32_t na_raw_limit = 0;       // leading raw cols scanned for NaN (0 => num_raw_features)
   std::vector<double> center;       // [num_raw_features]
   std::vector<double> scale;        // [num_raw_features]
   std::vector<int64_t> proj_offsets;  // [num_proj + 1]
@@ -51,8 +54,20 @@ struct EmbeddedObliquePool {
   std::vector<float> proj_weights_f32;
   std::vector<int32_t> referenced_cols;
 
+  int32_t NumNaFeatures() const {
+    return (na_summary_blocks > 0) ? (1 + na_summary_blocks) : 0;
+  }
+
+  int32_t EffectiveNaRawLimit() const {
+    return (na_raw_limit > 0) ? na_raw_limit : num_raw_features;
+  }
+
+  int32_t TotalAppendedFeatures() const {
+    return num_proj + NumNaFeatures();
+  }
+
   int32_t TotalAugmentedFeatures() const {
-    return num_raw_features + num_proj;
+    return num_raw_features + TotalAppendedFeatures();
   }
 
   int64_t TotalTerms() const {
@@ -62,6 +77,8 @@ struct EmbeddedObliquePool {
   bool operator==(const EmbeddedObliquePool& other) const {
     return num_raw_features == other.num_raw_features &&
            num_proj == other.num_proj &&
+           na_summary_blocks == other.na_summary_blocks &&
+           na_raw_limit == other.na_raw_limit &&
            center == other.center &&
            scale == other.scale &&
            proj_offsets == other.proj_offsets &&
@@ -78,19 +95,40 @@ struct EmbeddedObliquePool {
   }
 
   void ValidateAndPrepare(int32_t model_num_features) {
-    if (num_raw_features < 2) {
-      Log::Fatal("EmbeddedObliquePool: num_raw_features (%d) must be >= 2", num_raw_features);
+    if (num_raw_features < 1) {
+      Log::Fatal("EmbeddedObliquePool: num_raw_features (%d) must be >= 1", num_raw_features);
     }
-    if (num_proj < 1) {
-      Log::Fatal("EmbeddedObliquePool: num_proj (%d) must be >= 1", num_proj);
+    if (num_proj < 0) {
+      Log::Fatal("EmbeddedObliquePool: num_proj (%d) must be >= 0", num_proj);
     }
-    const int64_t total_feats = static_cast<int64_t>(num_raw_features) + static_cast<int64_t>(num_proj);
+    if (num_proj > 0 && num_raw_features < 2) {
+      Log::Fatal("EmbeddedObliquePool: num_raw_features (%d) must be >= 2 when num_proj > 0", num_raw_features);
+    }
+    if (na_summary_blocks < 0 || na_summary_blocks > kMaxNaSummaryBlocks) {
+      Log::Fatal("EmbeddedObliquePool: na_summary_blocks (%d) must be in [0, %d]",
+                 na_summary_blocks, kMaxNaSummaryBlocks);
+    }
+    if (na_raw_limit < 0 || na_raw_limit > num_raw_features) {
+      Log::Fatal("EmbeddedObliquePool: na_raw_limit (%d) must be in [0, %d]",
+                 na_raw_limit, num_raw_features);
+    }
+    if (na_summary_blocks == 0) {
+      na_raw_limit = 0;
+    }
+    const int32_t appended_feats = TotalAppendedFeatures();
+    if (appended_feats < 1) {
+      Log::Fatal("EmbeddedObliquePool: must append at least 1 feature (num_proj=%d, na_summary_blocks=%d)",
+                 num_proj, na_summary_blocks);
+    }
+    const int64_t total_feats = static_cast<int64_t>(num_raw_features) + static_cast<int64_t>(appended_feats);
     if (total_feats > std::numeric_limits<int32_t>::max()) {
-      Log::Fatal("EmbeddedObliquePool: num_raw_features + num_proj overflows int32");
+      Log::Fatal("EmbeddedObliquePool: num_raw_features + appended features overflows int32");
     }
     if (model_num_features >= 0 && total_feats != static_cast<int64_t>(model_num_features)) {
-      Log::Fatal("EmbeddedObliquePool: num_raw_features (%d) + num_proj (%d) = %d does not match model feature count (%d)",
-                 num_raw_features, num_proj, static_cast<int32_t>(total_feats), model_num_features);
+      Log::Fatal("EmbeddedObliquePool: num_raw_features (%d) + num_proj (%d) + num_na (%d) = %d "
+                 "does not match model feature count (%d)",
+                 num_raw_features, num_proj, NumNaFeatures(),
+                 static_cast<int32_t>(total_feats), model_num_features);
     }
     if (center.size() != static_cast<size_t>(num_raw_features) ||
         scale.size() != static_cast<size_t>(num_raw_features)) {
@@ -179,31 +217,50 @@ struct EmbeddedObliquePool {
     const float* ctr = center_f32.data();
     const float* scl = scale_f32.data();
 
-    if (num_raw_features <= kMaxStackNormCols &&
-        static_cast<int64_t>(referenced_cols.size()) < static_cast<int64_t>(proj_cols.size())) {
-      float norm_buf[kMaxStackNormCols];
-      for (int32_t c : referenced_cols) {
-        norm_buf[c] = NormalizeScalar(raw_row[c], ctr[c], scl[c]);
-      }
-      for (int32_t j = 0; j < num_proj; ++j) {
-        const int64_t t_start = offsets[j];
-        const int64_t t_end = offsets[j + 1];
-        float acc = 0.0f;
-        for (int64_t t = t_start; t < t_end; ++t) {
-          acc += norm_buf[cols[t]] * weights[t];
+    if (num_proj > 0) {
+      if (num_raw_features <= kMaxStackNormCols &&
+          static_cast<int64_t>(referenced_cols.size()) < static_cast<int64_t>(proj_cols.size())) {
+        float norm_buf[kMaxStackNormCols];
+        for (int32_t c : referenced_cols) {
+          norm_buf[c] = NormalizeScalar(raw_row[c], ctr[c], scl[c]);
         }
-        out_proj[j] = static_cast<OutT>(acc);
-      }
-    } else {
-      for (int32_t j = 0; j < num_proj; ++j) {
-        const int64_t t_start = offsets[j];
-        const int64_t t_end = offsets[j + 1];
-        float acc = 0.0f;
-        for (int64_t t = t_start; t < t_end; ++t) {
-          const int32_t c = cols[t];
-          acc += NormalizeScalar(raw_row[c], ctr[c], scl[c]) * weights[t];
+        for (int32_t j = 0; j < num_proj; ++j) {
+          const int64_t t_start = offsets[j];
+          const int64_t t_end = offsets[j + 1];
+          float acc = 0.0f;
+          for (int64_t t = t_start; t < t_end; ++t) {
+            acc += norm_buf[cols[t]] * weights[t];
+          }
+          out_proj[j] = static_cast<OutT>(acc);
         }
-        out_proj[j] = static_cast<OutT>(acc);
+      } else {
+        for (int32_t j = 0; j < num_proj; ++j) {
+          const int64_t t_start = offsets[j];
+          const int64_t t_end = offsets[j + 1];
+          float acc = 0.0f;
+          for (int64_t t = t_start; t < t_end; ++t) {
+            const int32_t c = cols[t];
+            acc += NormalizeScalar(raw_row[c], ctr[c], scl[c]) * weights[t];
+          }
+          out_proj[j] = static_cast<OutT>(acc);
+        }
+      }
+    }
+    if (na_summary_blocks > 0) {
+      const int32_t limit = EffectiveNaRawLimit();
+      const int32_t B = na_summary_blocks;
+      int32_t block_counts[kMaxNaSummaryBlocks] = {};
+      int32_t total_na = 0;
+      for (int32_t c = 0; c < limit; ++c) {
+        if (std::isnan(static_cast<double>(raw_row[c]))) {
+          ++total_na;
+          const int32_t b = static_cast<int32_t>((static_cast<int64_t>(c) * B) / limit);
+          ++block_counts[b];
+        }
+      }
+      out_proj[num_proj] = static_cast<OutT>(total_na);
+      for (int32_t b = 0; b < B; ++b) {
+        out_proj[num_proj + 1 + b] = static_cast<OutT>(block_counts[b]);
       }
     }
   }
@@ -216,6 +273,12 @@ struct EmbeddedObliquePool {
     ss << "version=" << kFormatVersion << "\n";
     ss << "num_raw_features=" << num_raw_features << "\n";
     ss << "num_proj=" << num_proj << "\n";
+    if (na_summary_blocks > 0) {
+      ss << "na_summary_blocks=" << na_summary_blocks << "\n";
+      if (na_raw_limit > 0) {
+        ss << "na_raw_limit=" << na_raw_limit << "\n";
+      }
+    }
     ss << "center=";
     for (size_t i = 0; i < center.size(); ++i) {
       if (i > 0) ss << ' ';
@@ -275,6 +338,10 @@ struct EmbeddedObliquePool {
       } else if (key == "num_proj") {
         Common::Atoi(val.c_str(), &pool->num_proj);
         has_proj = true;
+      } else if (key == "na_summary_blocks") {
+        Common::Atoi(val.c_str(), &pool->na_summary_blocks);
+      } else if (key == "na_raw_limit") {
+        Common::Atoi(val.c_str(), &pool->na_raw_limit);
       } else if (key == "center") {
         pool->center = CommonC::StringToArray<double>(val.c_str(), ' ');
         has_center = true;

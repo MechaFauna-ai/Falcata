@@ -15,8 +15,11 @@
 %ignore FLC_ObliqueTransform;
 %ignore FLC_ObliqueTransformCUDA;
 %ignore FLC_ObliquePoolFit;
+%ignore FLC_ObliquePoolFitSupervised;
 %ignore FLC_ObliquePoolFitFree;
+%ignore FLC_ComputeMissingSummary;
 %ignore FLC_BoosterSetObliquePool;
+%ignore FLC_BoosterSetObliquePoolEx;
 %ignore FLC_BoosterClearObliquePool;
 %ignore FLC_BoosterHasObliquePool;
 %ignore FLC_CatCTRFitTransform;

@@ -247,10 +247,10 @@ struct EmbeddedCatCTRPool {
       double cnt = 0.0;
       double sum_y = 0.0;
       LookupSpec(s, key, &cnt, &sum_y);
-      ctr_out[out_idx++] = std::log1p(cnt);
+      ctr_out[out_idx++] = static_cast<double>(static_cast<float>(std::log1p(cnt)));
       for (size_t p = 0; p < n_priors; ++p) {
         const double a = priors[p];
-        ctr_out[out_idx++] = (sum_y + a * global_prior) / (cnt + a);
+        ctr_out[out_idx++] = static_cast<double>(static_cast<float>((sum_y + a * global_prior) / (cnt + a)));
       }
     }
   }

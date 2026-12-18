@@ -853,6 +853,13 @@ default = `3`, type = int, constraints: `min_data_in_bin > 0`
 - minimal number of data inside one bin
 - use this to avoid one-data-one-bin (potential over-fitting)
 
+#### tail_bin_fraction
+
+default = `0.0`, type = double, constraints: `0.0 <= tail_bin_fraction <= 0.5`
+
+- fraction of `max_bin` budget dedicated to finer quantization of the extreme lower and upper 2% tails of each numerical feature (split evenly between both tails while keeping total bins <= `max_bin`)
+- `0.0` disables tail-aware binning and preserves standard equal-frequency binning
+
 #### bin_construct_sample_cnt
 
 default = `200000`, type = int, aliases: `subsample_for_bin`, constraints: `bin_construct_sample_cnt > 0`

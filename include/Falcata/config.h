@@ -826,6 +826,12 @@ struct Config {
   // desc = use this to avoid one-data-one-bin (potential over-fitting)
   int min_data_in_bin = 3;
 
+  // check = >=0.0
+  // check = <=0.5
+  // desc = fraction of ``max_bin`` budget dedicated to finer quantization of the extreme lower and upper 2% tails of each numerical feature (split evenly between both tails while keeping total bins <= ``max_bin``)
+  // desc = ``0.0`` disables tail-aware binning and preserves standard equal-frequency binning
+  double tail_bin_fraction = 0.0;
+
   // alias = subsample_for_bin
   // check = >0
   // desc = number of data that sampled to construct feature discrete bins
