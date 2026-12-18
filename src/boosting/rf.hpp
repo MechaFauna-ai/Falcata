@@ -90,7 +90,11 @@ class RF : public GBDT {
   /*! \brief A random forest needs each tree to see a different sample of rows or features */
   static void CheckSamplingConfig(const Config& config) {
     if (config.data_sample_strategy == std::string("bagging")) {
-      const bool row_bagging = config.bagging_freq > 0 && config.bagging_fraction < 1.0f && config.bagging_fraction > 0.0f;
+      const bool has_balanced_bagging =
+          (config.pos_bagging_fraction < 1.0 && config.pos_bagging_fraction > 0.0) ||
+          (config.neg_bagging_fraction < 1.0 && config.neg_bagging_fraction > 0.0);
+      const bool row_bagging = config.bagging_freq > 0 &&
+          ((config.bagging_fraction < 1.0f && config.bagging_fraction > 0.0f) || has_balanced_bagging);
       const bool feature_bagging = config.feature_fraction < 1.0f && config.feature_fraction > 0.0f;
       if (!row_bagging && !feature_bagging) {
         Log::Fatal("boosting=rf needs each tree to see a sample: set bagging_freq > 0 with 0 < bagging_fraction < 1, "

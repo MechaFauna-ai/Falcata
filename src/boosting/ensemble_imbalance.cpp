@@ -2,17 +2,19 @@
  * Copyright (c) 2026 Falcata contributors. All rights reserved.
  * Licensed under the MIT License. See LICENSE file in the project root for license information.
  */
+#include "ensemble_imbalance.hpp"
+
 #include <Falcata/utils/log.h>
+#include <Falcata/utils/openmp_wrapper.h>
 
 #include <algorithm>
+#include <cmath>
 #include <sstream>
 #include <string>
 #include <utility>
 #include <vector>
 
 #include <Falcata/utils/row_mult.hpp>
-
-#include "ensemble_imbalance.hpp"
 
 namespace Falcata {
 
@@ -23,9 +25,10 @@ ImbalanceProfile ComputeImbalanceProfile(const float* labels, const float* weigh
   }
   double w_pos = 0.0;
   double w_neg = 0.0;
+  #pragma omp parallel for num_threads(num_data >= 16384 ? OMP_NUM_THREADS() : 1) schedule(static) reduction(+:w_pos, w_neg)
   for (int64_t i = 0; i < num_data; ++i) {
     const double w = weights != nullptr ? static_cast<double>(weights[i]) : 1.0;
-    if (labels[i] > 0) {
+    if (labels[i] > 0.5f) {
       w_pos += w;
     } else {
       w_neg += w;
@@ -69,6 +72,7 @@ struct Family {
   RowMultPolicy row_policy;
   double row_param;  // <= 0: auto
   bool tomek;
+  bool oblique;
   int num_boost_round;        // -1: ensemble default
   int early_stopping_rounds;  // -1: ensemble default
 };
@@ -83,15 +87,189 @@ std::vector<Param> GbdtBalanced() {
           Num("feature_fraction", 0.75), Int("min_data_in_leaf", 20), Num("lambda_l2", 1.0)};
 }
 
-// Deep unconstrained binary random forest with Breiman log-odds leaves (as the standard rf_deep family).
-std::vector<Param> RandomForest() {
-  return {Str("boosting", "rf"), Int("max_depth", -1), Int("num_leaves", 1024), Num("bagging_fraction", 0.75),
-          Int("bagging_freq", 1), Num("feature_fraction", 0.7), Num("feature_fraction_bynode", 0.5),
-          Int("min_data_in_leaf", 5), Num("lambda_l2", 0.1), Bool("rf_breiman_leaves", true),
-          Num("rf_leaf_smoothing", 2.0)};
+std::vector<Param> RandomForest(bool is_binary, double smoothing = 2.0) {
+  std::vector<Param> p = {Str("boosting", "rf"), Int("max_depth", -1), Int("num_leaves", 1024),
+                          Num("bagging_fraction", 0.75), Int("bagging_freq", 1), Num("feature_fraction", 0.7),
+                          Num("feature_fraction_bynode", 0.5), Int("min_data_in_leaf", 5), Num("lambda_l2", 0.1)};
+  if (is_binary) {
+    p.push_back(Bool("rf_breiman_leaves", true));
+    p.push_back(Num("rf_leaf_smoothing", smoothing));
+  }
+  return p;
 }
 
-std::vector<Family> Families(const std::string& preset) {
+std::vector<Param> ErtDeep(bool is_binary) {
+  std::vector<Param> p = {Str("boosting", "rf"), Bool("extra_trees", true), Int("max_depth", -1),
+                          Int("num_leaves", 1024), Num("bagging_fraction", 0.85), Int("bagging_freq", 1),
+                          Num("feature_fraction", 0.8), Num("feature_fraction_bynode", 0.6),
+                          Int("min_data_in_leaf", 3), Num("lambda_l2", 0.1)};
+  if (is_binary) {
+    p.push_back(Bool("rf_breiman_leaves", true));
+    p.push_back(Num("rf_leaf_smoothing", 2.0));
+  }
+  return p;
+}
+
+std::vector<Family> StandardFamilies(const std::string& task, const std::string& preset,
+                                     bool has_categoricals, bool include_oblique) {
+  if (task != "binary" && task != "regression") {
+    Log::Fatal("Unknown diverse ensemble task '%s' (expected binary or regression)", task.c_str());
+  }
+  const bool standard = preset == "standard" || preset == "automl";
+  const bool automl = preset == "automl";
+  if (preset != "fast" && !standard) {
+    Log::Fatal("Unknown diverse ensemble preset '%s' (expected fast, standard or automl)", preset.c_str());
+  }
+  const bool is_binary = (task == "binary");
+  const auto all = RowMultPolicy::kAll;
+  std::vector<Family> f = {
+      {"gbdt_shallow",
+       {Str("boosting", "gbdt"), Int("max_depth", 4), Int("num_leaves", 15), Num("learning_rate", 0.08),
+        Num("feature_fraction", 0.8), Int("min_data_in_leaf", 20), Num("lambda_l2", 1.0)},
+       all, 1.0, false, false, -1, -1},
+      {"gbdt_balanced", GbdtBalanced(), all, 1.0, false, false, -1, -1},
+      {"gbdt_deep",
+       {Str("boosting", "gbdt"), Int("max_depth", 10), Int("num_leaves", 255), Num("learning_rate", 0.03),
+        Num("feature_fraction", 0.65), Int("min_data_in_leaf", 30), Num("lambda_l2", 5.0)},
+       all, 1.0, false, false, -1, -1},
+      {"et_gbdt_med",
+       {Str("boosting", "gbdt"), Bool("extra_trees", true), Int("max_depth", 7), Int("num_leaves", 63),
+        Num("learning_rate", 0.05), Num("feature_fraction", 0.8), Num("feature_fraction_bynode", 0.7),
+        Int("min_data_in_leaf", 15), Num("lambda_l2", 1.0)},
+       all, 1.0, false, false, -1, -1},
+      {"dart_med",
+       {Str("boosting", "dart"), Int("max_depth", 6), Int("num_leaves", 63), Num("learning_rate", 0.1),
+        Num("drop_rate", 0.1), Num("feature_fraction", 0.75), Int("min_data_in_leaf", 20), Num("lambda_l2", 1.0)},
+       all, 1.0, false, false, 250, 0},
+      {"rf_deep", RandomForest(is_binary), all, 1.0, false, false, 250, 0},
+      {"ert_deep", ErtDeep(is_binary), all, 1.0, false, false, 300, 0},
+  };
+
+  if (standard) {
+    f.push_back({"gbdt_path_smooth_pruned",
+                 {Str("boosting", "gbdt"), Int("max_depth", 8), Int("num_leaves", 127), Num("learning_rate", 0.04),
+                  Num("feature_fraction", 0.7), Num("feature_fraction_bynode", 0.7), Num("path_smoothing", 10.0),
+                  Num("post_prune_gamma", 0.5), Int("min_data_in_leaf", 15), Num("lambda_l2", 2.0)},
+                 all, 1.0, false, false, -1, -1});
+    f.push_back({"gbdt_heavy_reg",
+                 {Str("boosting", "gbdt"), Int("max_depth", 7), Int("num_leaves", 63), Num("learning_rate", 0.03),
+                  Num("feature_fraction", 0.6), Num("bagging_fraction", 0.8), Int("bagging_freq", 1),
+                  Num("lambda_l1", 1.0), Num("lambda_l2", 10.0), Int("min_data_in_leaf", 40)},
+                 all, 1.0, false, false, -1, -1});
+    f.push_back({"et_gbdt_deep",
+                 {Str("boosting", "gbdt"), Bool("extra_trees", true), Int("max_depth", 10), Int("num_leaves", 255),
+                  Num("learning_rate", 0.04), Num("feature_fraction", 0.75), Num("feature_fraction_bynode", 0.6),
+                  Int("min_data_in_leaf", 10), Num("lambda_l2", 2.0)},
+                 all, 1.0, false, false, -1, -1});
+    f.push_back({"dart_et",
+                 {Str("boosting", "dart"), Bool("extra_trees", true), Int("max_depth", 7), Int("num_leaves", 63),
+                  Num("learning_rate", 0.12), Num("drop_rate", 0.1), Num("feature_fraction", 0.8),
+                  Int("min_data_in_leaf", 15), Num("lambda_l2", 1.0)},
+                 all, 1.0, false, false, 250, 0});
+    if (has_categoricals) {
+      f.push_back({"gbdt_cat_rand",
+                   {Str("boosting", "gbdt"), Int("cat_random_search", 16), Int("max_depth", 7), Int("num_leaves", 63),
+                    Num("learning_rate", 0.05), Num("feature_fraction", 0.75), Int("min_data_in_leaf", 20),
+                    Num("lambda_l2", 2.0)},
+                   all, 1.0, false, false, -1, -1});
+    }
+  }
+
+  if (automl) {
+    f.push_back({"gbdt_lr02_leaves127",
+                 {Str("boosting", "gbdt"), Int("max_depth", 8), Int("num_leaves", 127), Num("learning_rate", 0.02),
+                  Num("feature_fraction", 0.7), Num("bagging_fraction", 0.85), Int("bagging_freq", 1),
+                  Int("min_data_in_leaf", 20), Num("lambda_l2", 3.0)},
+                 all, 1.0, false, false, -1, -1});
+    f.push_back({"gbdt_wide_leaves255",
+                 {Str("boosting", "gbdt"), Int("max_depth", 11), Int("num_leaves", 255), Num("learning_rate", 0.025),
+                  Num("feature_fraction", 0.55), Num("feature_fraction_bynode", 0.7), Int("min_data_in_leaf", 25),
+                  Num("lambda_l2", 8.0)},
+                 all, 1.0, false, false, -1, -1});
+    f.push_back({"gbdt_stumps_d3",
+                 {Str("boosting", "gbdt"), Int("max_depth", 3), Int("num_leaves", 7), Num("learning_rate", 0.1),
+                  Num("feature_fraction", 0.85), Int("min_data_in_leaf", 20), Num("lambda_l2", 0.5)},
+                 all, 1.0, false, false, -1, -1});
+    f.push_back({"et_gbdt_shallow",
+                 {Str("boosting", "gbdt"), Bool("extra_trees", true), Int("max_depth", 5), Int("num_leaves", 31),
+                  Num("learning_rate", 0.07), Num("feature_fraction", 0.85), Int("min_data_in_leaf", 15),
+                  Num("lambda_l2", 0.5)},
+                 all, 1.0, false, false, -1, -1});
+    f.push_back({"et_gbdt_bagged",
+                 {Str("boosting", "gbdt"), Bool("extra_trees", true), Int("max_depth", 8), Int("num_leaves", 127),
+                  Num("learning_rate", 0.035), Num("bagging_fraction", 0.75), Int("bagging_freq", 1),
+                  Num("feature_fraction", 0.7), Num("path_smoothing", 5.0), Int("min_data_in_leaf", 10),
+                  Num("lambda_l2", 2.0)},
+                 all, 1.0, false, false, -1, -1});
+    f.push_back({"dart_deep",
+                 {Str("boosting", "dart"), Int("max_depth", 8), Int("num_leaves", 127), Num("learning_rate", 0.08),
+                  Num("drop_rate", 0.12), Num("feature_fraction", 0.65), Int("min_data_in_leaf", 20),
+                  Num("lambda_l2", 3.0)},
+                 all, 1.0, false, false, 300, 0});
+    std::vector<Param> rf_wide = {Str("boosting", "rf"), Int("max_depth", -1), Int("num_leaves", 2048),
+                                  Num("bagging_fraction", 0.7), Int("bagging_freq", 1), Num("feature_fraction", 0.5),
+                                  Num("feature_fraction_bynode", 0.4), Int("min_data_in_leaf", 3),
+                                  Num("lambda_l2", 0.05)};
+    if (is_binary) {
+      rf_wide.push_back(Bool("rf_breiman_leaves", true));
+      rf_wide.push_back(Num("rf_leaf_smoothing", 2.0));
+    }
+    f.push_back({"rf_wide", rf_wide, all, 1.0, false, false, 300, 0});
+    std::vector<Param> ert_med = {Str("boosting", "rf"), Bool("extra_trees", true), Int("max_depth", 12),
+                                  Int("num_leaves", 512), Num("bagging_fraction", 0.8), Int("bagging_freq", 1),
+                                  Num("feature_fraction", 0.75), Num("feature_fraction_bynode", 0.5),
+                                  Int("min_data_in_leaf", 5), Num("lambda_l2", 0.2)};
+    if (is_binary) {
+      ert_med.push_back(Bool("rf_breiman_leaves", true));
+      ert_med.push_back(Num("rf_leaf_smoothing", 3.0));
+    }
+    f.push_back({"ert_med", ert_med, all, 1.0, false, false, 300, 0});
+    if (has_categoricals) {
+      f.push_back({"et_gbdt_cat_rand",
+                   {Str("boosting", "gbdt"), Bool("extra_trees", true), Int("cat_random_search", 24),
+                    Int("max_depth", 8), Int("num_leaves", 127), Num("learning_rate", 0.04),
+                    Num("feature_fraction", 0.75), Int("min_data_in_leaf", 15), Num("lambda_l2", 3.0)},
+                   all, 1.0, false, false, -1, -1});
+    }
+  }
+
+  if (include_oblique) {
+    f.push_back({"oblique_gbdt",
+                 {Str("boosting", "gbdt"), Int("max_depth", 6), Int("num_leaves", 63), Num("learning_rate", 0.05),
+                  Num("feature_fraction", 0.65), Int("min_data_in_leaf", 20), Num("lambda_l2", 2.0)},
+                 all, 1.0, false, true, -1, -1});
+    if (standard) {
+      f.push_back({"oblique_et_gbdt",
+                   {Str("boosting", "gbdt"), Bool("extra_trees", true), Int("max_depth", 8), Int("num_leaves", 127),
+                    Num("learning_rate", 0.04), Num("feature_fraction", 0.7), Int("min_data_in_leaf", 15),
+                    Num("lambda_l2", 2.0)},
+                   all, 1.0, false, true, -1, -1});
+      std::vector<Param> ob_ert = {Str("boosting", "rf"), Bool("extra_trees", true), Int("max_depth", -1),
+                                   Int("num_leaves", 1024), Num("bagging_fraction", 0.85), Int("bagging_freq", 1),
+                                   Num("feature_fraction", 0.7), Num("feature_fraction_bynode", 0.5),
+                                   Int("min_data_in_leaf", 5), Num("lambda_l2", 0.1)};
+      if (is_binary) {
+        ob_ert.push_back(Bool("rf_breiman_leaves", true));
+        ob_ert.push_back(Num("rf_leaf_smoothing", 2.0));
+      }
+      f.push_back({"oblique_ert", ob_ert, all, 1.0, false, true, 250, 0});
+    }
+    if (automl) {
+      f.push_back({"oblique_gbdt_deep",
+                   {Str("boosting", "gbdt"), Int("max_depth", 9), Int("num_leaves", 255), Num("learning_rate", 0.03),
+                    Num("feature_fraction", 0.55), Int("min_data_in_leaf", 25), Num("lambda_l2", 5.0)},
+                   all, 1.0, false, true, -1, -1});
+      f.push_back({"oblique_dart",
+                   {Str("boosting", "dart"), Int("max_depth", 7), Int("num_leaves", 63), Num("learning_rate", 0.1),
+                    Num("drop_rate", 0.1), Num("feature_fraction", 0.65), Int("min_data_in_leaf", 20),
+                    Num("lambda_l2", 2.0)},
+                   all, 1.0, false, true, 250, 0});
+    }
+  }
+  return f;
+}
+
+std::vector<Family> ImbalancedFamilies(const std::string& preset) {
   const bool standard = preset == "standard" || preset == "automl";
   const bool automl = preset == "automl";
   if (preset != "fast" && !standard) {
@@ -99,56 +277,55 @@ std::vector<Family> Families(const std::string& preset) {
   }
   constexpr double kAuto = -1.0;
   const auto rus = RowMultPolicy::kBalancedRUS;
+  const auto rus_dyn = RowMultPolicy::kBalancedRUSDynamic;
   const auto ros = RowMultPolicy::kBalancedROS;
   const auto all = RowMultPolicy::kAll;
   std::vector<Family> f = {
-      {"gbdt_rus", GbdtBalanced(), rus, kAuto, false, -1, -1},
-      {"gbdt_ros", GbdtBalanced(), ros, kAuto, false, -1, -1},
+      {"gbdt_rus", GbdtBalanced(), rus, kAuto, false, false, -1, -1},
+      {"gbdt_ros", GbdtBalanced(), ros, kAuto, false, false, -1, -1},
       {"gbdt_focal", Concat(GbdtBalanced(), {Str("objective", "focal"), Num("focal_gamma", 2.0)}), all, 1.0,
-       false, -1, -1},
-      // "Balanced Random Forest" (Chen, Liaw & Breiman 2004): RF on undersampled majority rows.
-      {"rf_rus", RandomForest(), rus, kAuto, false, 250, 0},
+       false, false, -1, -1},
+      // True "Balanced Random Forest" (Chen, Liaw & Breiman 2004): dynamic per-tree RUS on GPU/CPU so every tree
+      // draws a fresh balanced sample from the full majority class instead of freezing one subsample per fold.
+      {"rf_rus", RandomForest(true), rus_dyn, kAuto, false, false, 250, 0},
   };
   if (standard) {
     f.push_back({"et_gbdt_rus",
                  {Str("boosting", "gbdt"), Bool("extra_trees", true), Int("max_depth", 7), Int("num_leaves", 63),
                   Num("learning_rate", 0.05), Num("feature_fraction", 0.8), Num("feature_fraction_bynode", 0.7),
                   Int("min_data_in_leaf", 15), Num("lambda_l2", 1.0)},
-                 rus, kAuto, false, -1, -1});
-    std::vector<Param> ert = RandomForest();
+                 rus, kAuto, false, false, -1, -1});
+    std::vector<Param> ert = RandomForest(true);
     for (auto& p : ert) {
       if (std::string(p.key) == "bagging_fraction") p = Num("bagging_fraction", 0.85);
       if (std::string(p.key) == "min_data_in_leaf") p = Int("min_data_in_leaf", 3);
     }
     ert.push_back(Bool("extra_trees", true));
-    f.push_back({"ert_rus", ert, rus, kAuto, false, 300, 0});
+    f.push_back({"ert_rus", ert, rus_dyn, kAuto, false, false, 300, 0});
     f.push_back({"gbdt_tomek_focal", Concat(GbdtBalanced(), {Str("objective", "focal"), Num("focal_gamma", 1.0)}),
-                 all, 1.0, true, -1, -1});
-    f.push_back({"gbdt_is_unbalance", Concat(GbdtBalanced(), {Bool("is_unbalance", true)}), all, 1.0, false, -1,
+                 all, 1.0, true, false, -1, -1});
+    f.push_back({"gbdt_is_unbalance", Concat(GbdtBalanced(), {Bool("is_unbalance", true)}), all, 1.0, false, false, -1,
                  -1});
   }
   if (automl) {
     f.push_back({"gbdt_deep_rus",
                  {Str("boosting", "gbdt"), Int("max_depth", 10), Int("num_leaves", 255), Num("learning_rate", 0.03),
                   Num("feature_fraction", 0.65), Int("min_data_in_leaf", 30), Num("lambda_l2", 5.0)},
-                 rus, kAuto, false, -1, -1});
+                 rus, kAuto, false, false, -1, -1});
     f.push_back({"gbdt_shallow_focal_rus",
                  {Str("boosting", "gbdt"), Str("objective", "focal"), Num("focal_gamma", 1.0), Int("max_depth", 4),
                   Int("num_leaves", 15), Num("learning_rate", 0.08), Num("feature_fraction", 0.8),
                   Int("min_data_in_leaf", 20), Num("lambda_l2", 1.0)},
-                 rus, kAuto, false, -1, -1});
-    f.push_back({"rf_ros", RandomForest(), ros, kAuto, false, 250, 0});
+                 rus, kAuto, false, false, -1, -1});
+    f.push_back({"rf_ros", RandomForest(true), ros, kAuto, false, false, 250, 0});
   }
   return f;
 }
 
-}  // namespace
-
-std::string ImbalancedEnsembleFamiliesJSON(const std::string& preset) {
+std::string SerializeFamiliesJSON(const std::vector<Family>& fams) {
   std::ostringstream os;
   os.precision(17);
   os << "[";
-  const std::vector<Family> fams = Families(preset);
   for (size_t i = 0; i < fams.size(); ++i) {
     const Family& fam = fams[i];
     os << (i ? "," : "") << "{\"name\":\"" << fam.name << "\",\"params\":{";
@@ -163,11 +340,34 @@ std::string ImbalancedEnsembleFamiliesJSON(const std::string& preset) {
     }
     os << "},\"row_policy\":" << static_cast<int>(fam.row_policy) << ",\"row_param\":" << fam.row_param
        << ",\"row_stochastic\":true,\"tomek\":" << (fam.tomek ? "true" : "false")
+       << ",\"oblique\":" << (fam.oblique ? "true" : "false")
        << ",\"num_boost_round\":" << fam.num_boost_round
        << ",\"early_stopping_rounds\":" << fam.early_stopping_rounds << "}";
   }
   os << "]";
   return os.str();
+}
+
+}  // namespace
+
+std::string ImbalancedEnsembleFamiliesJSON(const std::string& preset) {
+  return SerializeFamiliesJSON(ImbalancedFamilies(preset));
+}
+
+std::string DiverseEnsembleFamiliesJSON(const std::string& task,
+                                        const std::string& preset,
+                                        bool has_categoricals,
+                                        bool include_oblique,
+                                        bool include_imbalanced) {
+  std::vector<Family> fams = StandardFamilies(task, preset, has_categoricals, include_oblique);
+  if (include_imbalanced) {
+    if (task != "binary") {
+      Log::Fatal("DiverseEnsembleFamiliesJSON: include_imbalanced=true requires task='binary'");
+    }
+    std::vector<Family> imb = ImbalancedFamilies(preset);
+    fams.insert(fams.end(), imb.begin(), imb.end());
+  }
+  return SerializeFamiliesJSON(fams);
 }
 
 }  // namespace Falcata

@@ -45,6 +45,9 @@ struct EnsembleMemberSpec {
   int max_iterations = -1;                         // <= 0 uses global num_iterations
   std::vector<uint8_t> allowed_features;           // optional length num_total_features (1 = allowed, 0 = excluded)
   int oof_group = 0;                               // row index in 2-D OOF output [0..num_oof_groups-1]
+  bool apply_base_row_mult = true;                 // false ignores trainer's base_row_mult (e.g. non-Tomek members)
+  int early_stopping_rounds = -1;                  // < 0 inherits global; 0 disables ES for this member (e.g. RF/DART)
+  int valid_metric_kind = -1;                      // < 0 inherits global EnsembleValidMetricKind
 };
 
 /*! \brief Early stopping policy for batched CV runs. */
@@ -60,6 +63,18 @@ enum class EnsembleValidMetricKind : int {
   kRMSE = 1,
   kBinaryLogloss = 2,
   kBinaryFocal = 3,
+  kBinaryLoglossCalibrated = 4,  // applies member's analytical prior-odds offset before logloss
+  kBinaryFocalCalibrated = 5,    // applies member's analytical prior-odds offset before focal loss
+};
+
+/*! \brief Device-reduced per-member row_mult summary stats (avoids K x N D2H copies in InitMembers). */
+struct EnsembleMemberInitStats {
+  double sum_l = 0.0;
+  double sum_w = 0.0;
+  uint32_t cnt_pos = 0u;
+  uint32_t cnt_neg = 0u;
+  uint32_t has_gt1 = 0u;
+  uint32_t pad = 0u;
 };
 
 /*! \brief Execution & cost diagnostics returned for Ensemble.cost_report(). */
@@ -105,7 +120,8 @@ class CUDAEnsembleTrainer {
                       const std::vector<EnsembleMemberSpec>& members,
                       const uint8_t* fold_ids,
                       const uint8_t* base_row_mult,
-                      bool shared_feature_sampling);
+                      bool shared_feature_sampling,
+                      const uint8_t* base_exempt_fold = nullptr);
   ~CUDAEnsembleTrainer();
 
   /*! \brief Train all K members concurrently up to num_iterations (with dynamic slot work-stealing when K > S). */
@@ -115,7 +131,8 @@ class CUDAEnsembleTrainer {
                             bool return_oof,
                             bool oof_raw_score,
                             EnsembleValidMetricKind valid_metric_kind = EnsembleValidMetricKind::kL2,
-                            int num_oof_groups = 1);
+                            int num_oof_groups = 1,
+                            bool need_valid_metrics = true);
 
  private:
   enum class ObjKind { kRegressionL2, kBinary };
@@ -126,11 +143,15 @@ class CUDAEnsembleTrainer {
     std::unique_ptr<ColSampler> col_sampler;
     double init_score = 0.0;
     double train_prior = 0.0;
+    double unresampled_train_prior = 0.0;
+    double val_score_offset = 0.0;
     double learning_rate = 0.1;
     double label_w_neg = 1.0;
     double label_w_pos = 1.0;
     bool need_train = true;
     int max_iters = 0;
+    int eff_es_rounds = 0;
+    EnsembleValidMetricKind eff_valid_metric_kind = EnsembleValidMetricKind::kL2;
     bool finished = false;
     int best_iter = 0;
     double best_metric = 1e300;
@@ -138,18 +159,24 @@ class CUDAEnsembleTrainer {
     int trained_iters = 0;
 
     // Unified 1-byte-per-row uint8 multiplicity vector on device (length num_data).
-    // has_member_row_mult is true whenever row_policy != kAll or base_row_mult != nullptr.
+    // has_member_row_mult is true whenever row_policy != kAll, CV fold is active, or base_row_mult applies.
     CUDAVector<uint8_t> d_row_mult;
     bool has_member_row_mult = false;
     bool has_mult_gt1 = false;
+
+    // Dynamic per-iteration BalancedRUS state (when row_policy == kBalancedRUSDynamic).
+    bool is_dynamic_rus = false;
+    bool rus_pos_is_minority = true;
+    float rus_p_maj = 1.0f;
+    double rus_expected_prior = 0.5;
 
     // Static member-level compacted indices [active | inactive] on device (when has_member_row_mult).
     CUDAVector<data_size_t> static_indices;
     data_size_t static_train_cnt = 0;
     data_size_t first_active_row = 0;
 
-    // Dedicated held-out fold validation row indices (CV members, see IsCVMember).
-    CUDAVector<data_size_t> valid_indices;
+    // Non-owning pointer into deduplicated per-fold held-out validation indices (CV members, see IsCVMember).
+    const data_size_t* valid_indices_ptr = nullptr;
     data_size_t valid_cnt = 0;
 
     // Best-iteration OOF score snapshot (length valid_cnt) when CV + return_oof + early stopping.
@@ -187,10 +214,10 @@ class CUDAEnsembleTrainer {
 
   int EnsureSlots(int wanted);
   size_t Reserve(size_t total) const;
-  void InitMembers(const uint8_t* fold_ids, const uint8_t* base_row_mult);
+  void InitMembers(const uint8_t* fold_ids, const uint8_t* base_row_mult, const uint8_t* base_exempt_fold);
   /*! \brief True for CV members (fold_ids given and spec.fold_id in [0, 255]), whatever their row policy. */
   bool IsCVMember(const MemberState& m) const { return has_fold_masks_ && m.spec.fold_id >= 0; }
-  void ComputeMemberStatsAndInitScore(MemberState* m, const std::vector<uint8_t>& host_row_mult) const;
+  void FinalizeMemberStatsAndInitScore(MemberState* m, const EnsembleMemberInitStats& st) const;
   void StartDynamicBagOnStreamAsync(MemberState* m, int iter, int slot_idx, cudaStream_t stream);
   void DartDropForMember(MemberState* m, cudaStream_t stream);
   void DartRestoreDroppedForMember(MemberState* m, cudaStream_t stream);
@@ -206,6 +233,7 @@ class CUDAEnsembleTrainer {
   bool shared_feature_sampling_ = false;
   bool has_fold_masks_ = false;
   bool has_base_row_mult_ = false;
+  bool has_base_exempt_fold_ = false;
   bool has_dataset_weights_ = false;
   bool any_member_has_mask_ = false;
 
@@ -216,6 +244,12 @@ class CUDAEnsembleTrainer {
   CUDAVector<label_t> cuda_weights_;
   CUDAVector<uint8_t> cuda_fold_ids_;
   CUDAVector<uint8_t> cuda_base_row_mult_;
+  CUDAVector<uint8_t> cuda_base_exempt_fold_;
+
+  // Deduplicated per-fold held-out validation rows & weight sums (indexed by fold_id in [0..255]).
+  std::vector<std::vector<data_size_t>> host_fold_valid_rows_;
+  std::deque<CUDAVector<data_size_t>> cuda_fold_valid_indices_;
+  std::vector<double> fold_valid_wsums_;
 
   std::vector<std::unique_ptr<MemberState>> members_;
   std::unique_ptr<ColSampler> shared_col_sampler_;
@@ -277,7 +311,11 @@ void EnsembleLaunchValidLossSum(
     const double* scores, const label_t* labels, const label_t* data_weights,
     const data_size_t* valid_indices, data_size_t num_valid,
     EnsembleValidMetricKind metric_kind, double sigmoid, double focal_gamma, double focal_alpha,
-    double* out_sum_loss, cudaStream_t stream, bool zero_output = true);
+    double score_offset, double* out_sum_loss, cudaStream_t stream, bool zero_output = true);
+
+void EnsembleLaunchMemberRowMultStats(
+    const label_t* labels, const label_t* data_weights, const uint8_t* row_mult,
+    data_size_t num_data, bool is_binary, EnsembleMemberInitStats* out_stats, cudaStream_t stream);
 
 void EnsembleLaunchBreimanBinaryRFLeaves(
     const int* row_to_leaf, const data_size_t* bag_indices, data_size_t bag_cnt,

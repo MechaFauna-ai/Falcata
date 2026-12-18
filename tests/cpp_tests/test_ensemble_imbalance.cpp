@@ -8,6 +8,7 @@
 #include <Falcata/c_api.h>
 
 #include <cstdint>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -74,6 +75,14 @@ TEST(EnsembleImbalance, FamilyCatalogPresets) {
   EXPECT_NE(automl.find("\"rf_ros\""), std::string::npos);
   int64_t len = 0;
   EXPECT_NE(FLC_EnsembleImbalancedFamilies("huge", 0, &len, nullptr), 0);
+  EXPECT_NE(FLC_EnsembleImbalancedFamilies("fast", 0, nullptr, nullptr), 0);
+
+  // Unified C++ catalog (standard + optional oblique + optional imbalanced).
+  EXPECT_EQ(FLC_EnsembleDiverseFamilies("binary", "fast", 0, 1, 1, 0, &len, nullptr), 0);
+  std::string unified(static_cast<size_t>(len), '\0');
+  ASSERT_EQ(FLC_EnsembleDiverseFamilies("binary", "fast", 0, 1, 1, len, &len, unified.data()), 0);
+  EXPECT_EQ(Count(unified, "\"name\""), 12u);  // 7 standard + 1 oblique + 4 imbalanced
+  EXPECT_NE(unified.find("\"row_policy\":6"), std::string::npos);  // dynamic per-tree RUS for rf_rus
 }
 
 TEST(EnsembleImbalance, BuildRowMultNonPositiveRatioIsAuto) {
@@ -84,6 +93,73 @@ TEST(EnsembleImbalance, BuildRowMultNonPositiveRatioIsAuto) {
     ASSERT_EQ(FLC_BuildRowMult(policy, kN, y.data(), nullptr, 0, -1.0, 0, 11u, 3u, 1, autod.data()), 0);
     ASSERT_EQ(FLC_BuildRowMult(policy, kN, y.data(), nullptr, 0, 0.2, 0, 11u, 3u, 1, explicit_auto.data()), 0);
     EXPECT_EQ(autod, explicit_auto) << "policy " << policy;
+    EXPECT_NE(FLC_BuildRowMult(policy, kN, y.data(), nullptr, 0, -std::numeric_limits<double>::infinity(), 0, 11u, 3u,
+                               1, autod.data()),
+              0);
+    EXPECT_NE(FLC_BuildRowMult(policy, kN, y.data(), nullptr, 0, std::numeric_limits<double>::quiet_NaN(), 0, 11u, 3u,
+                               1, autod.data()),
+              0);
+  }
+}
+
+TEST(EnsembleImbalance, CVCleanTomekRecordsCrossFoldExemption) {
+  // 4 points on a 1D line: (0.0, y=1, fold=0) and (0.05, y=0, fold=1) form a cross-fold Tomek link;
+  // (10.0, y=0, fold=0) and (20.0, y=0, fold=1) are far away majority points.
+  const std::vector<float> X = {0.0f, 0.05f, 10.0f, 20.0f};
+  const std::vector<float> y = {1.0f, 0.0f, 0.0f, 0.0f};
+  const std::vector<uint8_t> fids = {0u, 1u, 0u, 1u};
+  std::vector<uint8_t> keep(4, 1u), exempt(4, 255u);
+  int32_t num_links = 0;
+  ASSERT_EQ(FLC_FindTomekLinksCV(X.data(), y.data(), fids.data(), 4, 1, 0, 0, 1, keep.data(), exempt.data(),
+                                 &num_links, nullptr),
+            0);
+  EXPECT_EQ(num_links, 1);
+  EXPECT_EQ(keep[0], 1u);
+  EXPECT_EQ(keep[1], 0u);
+  EXPECT_EQ(exempt[1], 0u);  // partner is row 0 in fold 0 -> exempt row 1 when fold 0 is held out
+  EXPECT_EQ(exempt[0], 255u);
+}
+
+TEST(EnsembleImbalance, NativeCVSelectorPRAUCAndThresholdOptimizer) {
+  constexpr int64_t kN = 400;
+  std::vector<double> X(static_cast<size_t>(kN) * 2);
+  std::vector<double> y(static_cast<size_t>(kN));
+  std::vector<uint8_t> fids(static_cast<size_t>(kN));
+  for (int64_t i = 0; i < kN; ++i) {
+    const bool pos = (i % 20 == 0);
+    y[static_cast<size_t>(i)] = pos ? 1.0 : 0.0;
+    X[static_cast<size_t>(i) * 2 + 0] = pos ? 2.5 : -2.5;
+    X[static_cast<size_t>(i) * 2 + 1] = pos ? -0.5 : 0.5;
+    fids[static_cast<size_t>(i)] = static_cast<uint8_t>(i % 4);
+  }
+  const std::vector<double> alphas = {1e-4, 1e-2, 1.0};
+  std::vector<double> w(2, 0.0);
+  double b = 0.0, best_a = 0.0, cv_loss = 0.0;
+  ASSERT_EQ(FLC_SelectEnsembleWeightsCV(X.data(), y.data(), nullptr, fids.data(), kN, 2, 2, 2, alphas.data(),
+                                        static_cast<int>(alphas.size()), 1, 200, 1e-8, 2, w.data(), &b, &best_a,
+                                        &cv_loss),
+            0);
+  EXPECT_GT(w[0], 0.5);
+  EXPECT_LT(w[1], 0.1);
+
+  std::vector<double> w_pr(2, 0.0);
+  double pr_loss = 1.0;
+  ASSERT_EQ(FLC_FitCaruanaGreedy(X.data(), y.data(), nullptr, kN, 2, 3, 20, 0, 2, w_pr.data(), &pr_loss), 0);
+  EXPECT_NEAR(w_pr[0], 1.0, 1e-9);
+  EXPECT_NEAR(pr_loss, 0.0, 1e-9);
+
+  std::vector<double> probs(static_cast<size_t>(kN));
+  for (int64_t i = 0; i < kN; ++i) {
+    probs[static_cast<size_t>(i)] = (i % 20 == 0) ? 0.35 : 0.05;
+  }
+  double thr = 0.5, score = 0.0, prec = 0.0, rec = 0.0;
+  for (const int mk : {0, 1, 2, 3}) {
+    ASSERT_EQ(FLC_OptimizeBinaryThreshold(probs.data(), y.data(), nullptr, kN, mk, 2.0, &thr, &score, &prec, &rec), 0);
+    EXPECT_GT(thr, 0.05);
+    EXPECT_LT(thr, 0.35);
+    EXPECT_NEAR(score, 1.0, 1e-9);
+    EXPECT_NEAR(prec, 1.0, 1e-9);
+    EXPECT_NEAR(rec, 1.0, 1e-9);
   }
 }
 

@@ -73,7 +73,9 @@ void FindTomekLinksCPU(const float* X,
                        const int remove_mode,
                        uint8_t* out_keep_mult,
                        int32_t* out_num_links,
-                       double* out_elapsed_ms) {
+                       double* out_elapsed_ms,
+                       const uint8_t* fold_ids,
+                       uint8_t* out_exempt_fold) {
   const auto t0 = std::chrono::steady_clock::now();
   CHECK_NOTNULL(X);
   CHECK_NOTNULL(y);
@@ -91,6 +93,9 @@ void FindTomekLinksCPU(const float* X,
   }
 
   std::memset(out_keep_mult, 1, static_cast<size_t>(num_rows));
+  if (out_exempt_fold != nullptr) {
+    std::memset(out_exempt_fold, 255, static_cast<size_t>(num_rows));
+  }
   if (num_rows == 1) {
     if (out_num_links != nullptr) *out_num_links = 0;
     if (out_elapsed_ms != nullptr) *out_elapsed_ms = 0.0;
@@ -170,28 +175,27 @@ void FindTomekLinksCPU(const float* X,
   std::vector<int32_t> min_nn_idx;
   Exact1NNCPU(X_norm.data(), min_rows, num_rows, num_features, &min_nn_idx);
 
-  // Collect unique majority points that are the 1-NN of at least one minority row.
-  std::unordered_map<int32_t, int32_t> maj_to_cand;
-  maj_to_cand.reserve(static_cast<size_t>(n_min));
+  // Collect unique majority points that are the 1-NN of at least one minority row using O(1) flat tables.
+  std::vector<uint8_t> maj_seen(static_cast<size_t>(num_rows), 0u);
   std::vector<int32_t> cand_maj_rows;
   cand_maj_rows.reserve(static_cast<size_t>(n_min));
-  std::unordered_map<int32_t, int32_t> min_row_to_nn;
-  min_row_to_nn.reserve(static_cast<size_t>(n_min) * 2);
+  std::vector<int32_t> min_row_to_nn(static_cast<size_t>(num_rows), -1);
 
   for (int32_t pi = 0; pi < n_min; ++pi) {
     const int32_t p = min_rows[static_cast<size_t>(pi)];
     const int32_t q = min_nn_idx[static_cast<size_t>(pi)];
     if (q < 0) continue;
-    min_row_to_nn[p] = q;
+    min_row_to_nn[static_cast<size_t>(p)] = q;
     const bool q_is_pos = (y[q] > 0.5f);
     if (q_is_pos != min_is_pos) {
-      if (maj_to_cand.find(q) == maj_to_cand.end()) {
-        maj_to_cand[q] = static_cast<int32_t>(cand_maj_rows.size());
+      if (maj_seen[static_cast<size_t>(q)] == 0u) {
+        maj_seen[static_cast<size_t>(q)] = 1u;
         cand_maj_rows.push_back(q);
       }
     }
   }
 
+  const bool track_exempt = (fold_ids != nullptr && out_exempt_fold != nullptr);
   int32_t num_links = 0;
   if (!cand_maj_rows.empty()) {
     // Pass 2: exact 1-NN for candidate majority points to verify mutual 1-NN.
@@ -202,11 +206,16 @@ void FindTomekLinksCPU(const float* X,
       const int32_t q = cand_maj_rows[static_cast<size_t>(ci)];
       const int32_t p = maj_nn_idx[static_cast<size_t>(ci)];
       if (p < 0) continue;
-      auto it = min_row_to_nn.find(p);
-      if (it != min_row_to_nn.end() && it->second == q) {
+      if (min_row_to_nn[static_cast<size_t>(p)] == q) {
         out_keep_mult[q] = 0u;
+        if (track_exempt && fold_ids[p] != fold_ids[q] && fold_ids[p] < 255u) {
+          out_exempt_fold[q] = fold_ids[p];
+        }
         if (remove_mode != 0) {
           out_keep_mult[p] = 0u;
+          if (track_exempt && fold_ids[p] != fold_ids[q] && fold_ids[q] < 255u) {
+            out_exempt_fold[p] = fold_ids[q];
+          }
         }
         ++num_links;
       }
@@ -231,10 +240,12 @@ void FindTomekLinks(const float* X,
                     const int device_type,
                     uint8_t* out_keep_mult,
                     int32_t* out_num_links,
-                    double* out_elapsed_ms) {
+                    double* out_elapsed_ms,
+                    const uint8_t* fold_ids,
+                    uint8_t* out_exempt_fold) {
   if (device_type == 1) {
     FindTomekLinksCPU(X, y, num_rows, num_features, standardize, remove_mode,
-                      out_keep_mult, out_num_links, out_elapsed_ms);
+                      out_keep_mult, out_num_links, out_elapsed_ms, fold_ids, out_exempt_fold);
     return;
   }
   if (device_type == 2) {
@@ -243,7 +254,7 @@ void FindTomekLinks(const float* X,
       Log::Fatal("%s", missing_driver);
     }
     FindTomekLinksCUDA(X, y, num_rows, num_features, standardize, remove_mode,
-                       out_keep_mult, out_num_links, out_elapsed_ms);
+                       out_keep_mult, out_num_links, out_elapsed_ms, fold_ids, out_exempt_fold);
     return;
 #else
     Log::Fatal("FindTomekLinks requested device='cuda', but Falcata was built without CUDA support.");
@@ -258,12 +269,12 @@ void FindTomekLinks(const float* X,
   if (CudaDriverShim::MissingDriverMessage() == nullptr &&
       cudaGetDeviceCount(&device_count) == cudaSuccess && device_count > 0) {
     FindTomekLinksCUDA(X, y, num_rows, num_features, standardize, remove_mode,
-                       out_keep_mult, out_num_links, out_elapsed_ms);
+                       out_keep_mult, out_num_links, out_elapsed_ms, fold_ids, out_exempt_fold);
     return;
   }
 #endif  // USE_CUDA
   FindTomekLinksCPU(X, y, num_rows, num_features, standardize, remove_mode,
-                    out_keep_mult, out_num_links, out_elapsed_ms);
+                    out_keep_mult, out_num_links, out_elapsed_ms, fold_ids, out_exempt_fold);
 }
 
 }  // namespace Falcata

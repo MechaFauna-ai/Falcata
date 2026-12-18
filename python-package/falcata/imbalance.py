@@ -32,6 +32,7 @@ __all__ = [
     "build_row_mult",
     "compose_row_mult",
     "find_tomek_links",
+    "find_tomek_links_cv",
     "prior_odds_shift",
     "recalibrate_prior",
     "ImbalanceProfile",
@@ -45,6 +46,7 @@ _POLICY_BOOTSTRAP = 2
 _POLICY_FOLD_MASK = 3
 _POLICY_BALANCED_RUS = 4
 _POLICY_BALANCED_ROS = 5
+_POLICY_BALANCED_RUS_DYNAMIC = 6
 
 _DEVICE_MAP = {
     "auto": 0,
@@ -96,6 +98,7 @@ class BalancedRUS:
     """
 
     ratio: Union[float, str] = 1.0
+    dynamic: bool = False
 
     def __post_init__(self) -> None:
         if isinstance(self.ratio, str):
@@ -167,7 +170,8 @@ def _row_policy_args(rows: Optional[RowPolicy]) -> Tuple[int, float, int]:
     if isinstance(rows, Bootstrap):
         return _POLICY_BOOTSTRAP, 1.0, 1
     if isinstance(rows, BalancedRUS):
-        return _POLICY_BALANCED_RUS, rows._native_param(), 1
+        policy = _POLICY_BALANCED_RUS_DYNAMIC if rows.dynamic else _POLICY_BALANCED_RUS
+        return policy, rows._native_param(), 1
     if isinstance(rows, BalancedROS):
         return _POLICY_BALANCED_ROS, rows._native_param(), 1 if rows.stochastic else 0
     raise TypeError(
@@ -538,6 +542,69 @@ def find_tomek_links(
         )
     )
     return keep_mult, int(num_links.value), float(elapsed_ms.value)
+
+
+def find_tomek_links_cv(
+    X: Any,
+    y: Any,
+    fold_ids: Any,
+    *,
+    standardize: bool = True,
+    remove: str = "majority",
+    device: str = "auto",
+) -> Tuple[np.ndarray, np.ndarray, int, float]:
+    """CV-clean single-pass Tomek Links detection on GPU or CPU (``FLC_FindTomekLinksCV``).
+
+    Returns ``(keep_mult, exempt_fold, num_links, elapsed_ms)``. For any majority row removed due to
+    a minority partner in a different fold, ``exempt_fold[q]`` records that partner's fold ID so
+    CV members do not drop training rows solely because of held-out labels.
+    """
+    X_arr = np.ascontiguousarray(X, dtype=np.float32)
+    if X_arr.ndim != 2:
+        raise ValueError(f"X must be 2-D, got shape {X_arr.shape}")
+    y_arr = _validate_binary_labels(y, name="y")
+    fids = _as_uint8_mult(fold_ids, name="fold_ids")
+    n_rows, n_features = X_arr.shape
+    if n_rows > _MAX_INT32 or n_features > _MAX_INT32:
+        raise ValueError(f"X shape ({n_rows}, {n_features}) exceeds int32 limits")
+    if y_arr.shape[0] != n_rows:
+        raise ValueError(f"y length ({y_arr.shape[0]}) must match X rows ({n_rows})")
+    if fids.shape[0] != n_rows:
+        raise ValueError(f"fold_ids length ({fids.shape[0]}) must match X rows ({n_rows})")
+    if n_features <= 0:
+        raise ValueError(f"X must have at least 1 feature, got {n_features}")
+    if remove == "majority":
+        remove_mode = 0
+    elif remove == "both":
+        remove_mode = 1
+    else:
+        raise ValueError(f"remove must be 'majority' or 'both', got {remove!r}")
+    dev_key = str(device).lower()
+    if dev_key not in _DEVICE_MAP:
+        raise ValueError(f"device must be 'auto', 'cpu', or 'cuda', got {device!r}")
+    device_code = _DEVICE_MAP[dev_key]
+
+    keep_mult = np.ones(n_rows, dtype=np.uint8)
+    exempt_fold = np.full(n_rows, 255, dtype=np.uint8)
+    num_links = ctypes.c_int32(0)
+    elapsed_ms = ctypes.c_double(0.0)
+    _safe_call(
+        _LIB.FLC_FindTomekLinksCV(
+            X_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+            y_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+            fids.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+            ctypes.c_int32(n_rows),
+            ctypes.c_int32(n_features),
+            ctypes.c_int(1 if standardize else 0),
+            ctypes.c_int(remove_mode),
+            ctypes.c_int(device_code),
+            keep_mult.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+            exempt_fold.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+            ctypes.byref(num_links),
+            ctypes.byref(elapsed_ms),
+        )
+    )
+    return keep_mult, exempt_fold, int(num_links.value), float(elapsed_ms.value)
 
 
 def prior_odds_shift(true_prior: float, train_prior: float) -> float:

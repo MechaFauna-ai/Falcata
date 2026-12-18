@@ -1331,8 +1331,12 @@ FALCATA_C_EXPORT int FLC_EnsembleTrainCUDAEx(
     const uint8_t* member_feature_masks,
     const int* member_oof_groups,
     int num_oof_groups,
+    const uint8_t* member_apply_base_row_mult,
+    const int* member_early_stopping_rounds,
+    const int* member_valid_metric_kinds,
     const uint8_t* fold_ids,
     const uint8_t* base_row_mult,
+    const uint8_t* base_row_mult_exempt_fold,
     int shared_feature_sampling,
     int num_iterations,
     int early_stopping_rounds,
@@ -1562,8 +1566,12 @@ FALCATA_C_EXPORT int FLC_EnsembleTrainCPUEx(
     const uint8_t* member_feature_masks,
     const int* member_oof_groups,
     int num_oof_groups,
+    const uint8_t* member_apply_base_row_mult,
+    const int* member_early_stopping_rounds,
+    const int* member_valid_metric_kinds,
     const uint8_t* fold_ids,
     const uint8_t* base_row_mult,
+    const uint8_t* base_row_mult_exempt_fold,
     int num_iterations,
     int early_stopping_rounds,
     int early_stopping_mode,
@@ -1686,7 +1694,7 @@ FALCATA_C_EXPORT int FLC_FitNonNegativeLogistic(
  * \param sample_weight Optional length-``n_rows`` non-negative sample weights (may be NULL)
  * \param n_rows Number of rows (> 0)
  * \param n_models Number of candidate models (> 0)
- * \param metric_kind 0 = MSE, 1 = BinaryLogloss (raw margins), 2 = NegROCAUC (1 - AUC)
+ * \param metric_kind 0 = MSE, 1 = BinaryLogloss (raw margins), 2 = NegROCAUC (1 - AUC), 3 = NegPRAUC (1 - AP)
  * \param max_steps Maximum greedy additions with replacement (<= 0 uses default 50)
  * \param init_top_k Warm-start with the top-K single models (0 disables warm-start)
  * \param num_threads Number of OpenMP threads (<= 0 uses default)
@@ -1706,6 +1714,52 @@ FALCATA_C_EXPORT int FLC_FitCaruanaGreedy(
     int num_threads,
     double* out_weights,
     double* out_best_loss);
+
+/*!
+ * \brief Native C++ cross-validated alpha selection + final fit for Non-Negative Ridge / Logistic selectors.
+ *
+ * \param solver_kind 0 = nn_ridge, 1 = nn_ridge_simplex, 2 = nn_logistic, 3 = nn_logistic_simplex
+ * \param eval_space 0 = MSE, 1 = binary logloss on probabilities, 2 = binary logloss on raw margins
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_SelectEnsembleWeightsCV(
+    const double* X,
+    const double* y,
+    const double* sample_weight,
+    const uint8_t* fold_ids,
+    int64_t n_rows,
+    int n_models,
+    int solver_kind,
+    int eval_space,
+    const double* alphas,
+    int num_alphas,
+    int fit_intercept,
+    int max_iter,
+    double tol,
+    int num_threads,
+    double* out_weights,
+    double* out_intercept,
+    double* out_best_alpha,
+    double* out_cv_loss);
+
+/*!
+ * \brief Exact O(N log N) decision threshold optimizer for binary scores or probabilities.
+ *
+ * \param metric_kind 0 = F1, 1 = F-beta, 2 = Youden-J (TPR - FPR), 3 = MCC
+ * \param beta Positive beta parameter (used when ``metric_kind == 1``)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_OptimizeBinaryThreshold(
+    const double* scores,
+    const double* y,
+    const double* sample_weight,
+    int64_t n_rows,
+    int metric_kind,
+    double beta,
+    double* out_threshold,
+    double* out_best_score,
+    double* out_precision,
+    double* out_recall);
 
 /*!
  * \brief Refit the tree model using the new data (online learning).
@@ -2515,6 +2569,29 @@ FALCATA_C_EXPORT int FLC_EnsembleImbalancedFamilies(const char* preset,
                                                     int64_t buffer_len,
                                                     int64_t* out_len,
                                                     char* out_str);
+
+/*!
+ * \brief Unified JSON catalog of all diverse ensemble families (standard + oblique + optional imbalanced).
+ *
+ * Single C++ source of truth shared across all bindings.
+ * \param task "binary" or "regression"
+ * \param preset "fast", "standard", or "automl"
+ * \param has_categoricals Non-zero to include ``cat_random_search`` families
+ * \param include_oblique Non-zero to include ``ObliquePool`` sparse oblique families
+ * \param include_imbalanced Non-zero to append imbalance-aware families (binary only)
+ * \param buffer_len Size of ``out_str`` in bytes
+ * \param[out] out_len Required size including the terminating NUL
+ * \param[out] out_str Output buffer (written only when ``buffer_len >= *out_len``)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_EnsembleDiverseFamilies(const char* task,
+                                                 const char* preset,
+                                                 int has_categoricals,
+                                                 int include_oblique,
+                                                 int include_imbalanced,
+                                                 int64_t buffer_len,
+                                                 int64_t* out_len,
+                                                 char* out_str);
 
 /*!
  * \brief Compose ``num_arrays`` uint8 row-multiplicity vectors via saturating multiplication.
@@ -3797,6 +3874,26 @@ FALCATA_C_EXPORT int FLC_FindTomekLinks(const float* X,
                                         uint8_t* out_keep_mult,
                                         int32_t* out_num_links,
                                         double* out_elapsed_ms);
+
+/*!
+ * \brief CV-clean single-pass Tomek Links detector on GPU or CPU.
+ *
+ * Identical to ``FLC_FindTomekLinks``, plus when ``fold_ids`` and ``out_exempt_fold`` are non-NULL,
+ * records the partner's fold in ``out_exempt_fold[q]`` for cross-fold dropped rows (255 = none) so
+ * CV members never drop a training row solely because of a held-out fold partner.
+ */
+FALCATA_C_EXPORT int FLC_FindTomekLinksCV(const float* X,
+                                          const float* y,
+                                          const uint8_t* fold_ids,
+                                          int32_t num_rows,
+                                          int32_t num_features,
+                                          int standardize,
+                                          int remove_mode,
+                                          int device_type,
+                                          uint8_t* out_keep_mult,
+                                          uint8_t* out_exempt_fold,
+                                          int32_t* out_num_links,
+                                          double* out_elapsed_ms);
 
 /*!
  * \brief Generate a unified uint8_t ``row_mult[0..num_data-1]`` vector using Falcata's

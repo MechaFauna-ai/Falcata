@@ -36,7 +36,9 @@ void FindTomekLinksCPU(const float* X,
                        int remove_mode,
                        uint8_t* out_keep_mult,
                        int32_t* out_num_links,
-                       double* out_elapsed_ms);
+                       double* out_elapsed_ms,
+                       const uint8_t* fold_ids = nullptr,
+                       uint8_t* out_exempt_fold = nullptr);
 
 #ifdef USE_CUDA
 /*!
@@ -52,14 +54,20 @@ void FindTomekLinksCUDA(const float* X,
                         int remove_mode,
                         uint8_t* out_keep_mult,
                         int32_t* out_num_links,
-                        double* out_elapsed_ms);
+                        double* out_elapsed_ms,
+                        const uint8_t* fold_ids = nullptr,
+                        uint8_t* out_exempt_fold = nullptr);
 #endif  // USE_CUDA
 
 /*!
  * \brief Dispatch Tomek Links detection to GPU or CPU.
  *
- * \param device_type  0 = auto (CUDA if available and GPU present, else CPU),
- *                     1 = CPU, 2 = CUDA (fatal if built without CUDA).
+ * \param device_type      0 = auto (CUDA if available and GPU present, else CPU),
+ *                         1 = CPU, 2 = CUDA (fatal if built without CUDA).
+ * \param fold_ids         optional uint8_t CV fold assignments; when provided with ``out_exempt_fold``,
+ *                         records the partner's fold for cross-fold removed rows (255 = no exemption) so
+ *                         CV members do not drop training rows solely due to a held-out fold partner.
+ * \param out_exempt_fold  optional uint8_t output buffer of length num_rows (255 = none, 0..254 = exempt fold)
  */
 void FindTomekLinks(const float* X,
                     const float* y,
@@ -70,7 +78,9 @@ void FindTomekLinks(const float* X,
                     int device_type,
                     uint8_t* out_keep_mult,
                     int32_t* out_num_links,
-                    double* out_elapsed_ms);
+                    double* out_elapsed_ms,
+                    const uint8_t* fold_ids = nullptr,
+                    uint8_t* out_exempt_fold = nullptr);
 
 }  // namespace Falcata
 

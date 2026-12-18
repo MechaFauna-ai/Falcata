@@ -6,8 +6,11 @@
 #define FALCATA_SRC_BOOSTING_ENSEMBLE_IMBALANCE_HPP_
 
 #include <Falcata/meta.h>
+#include <Falcata/utils/openmp_wrapper.h>
 
 #include <algorithm>
+#include <array>
+#include <cmath>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -26,6 +29,22 @@ inline double AutoBalanceRatio(double minority_rate) {
   return std::min(0.5, std::max(0.05, 5.0 * minority_rate));
 }
 
+/*! \brief Exact analytical Bayes log-odds shift to map a model trained at ``eff_prior`` back to ``true_prior``.
+ *
+ * Returns 0 when the priors match (bit-identical to uncalibrated validation for standard CV members).
+ */
+inline double ComputePriorOddsOffset(double true_prior, double eff_prior, double sigmoid) {
+  if (!(sigmoid > 0.0) || !std::isfinite(true_prior) || !std::isfinite(eff_prior)) {
+    return 0.0;
+  }
+  if (std::fabs(true_prior - eff_prior) <= 1e-15) {
+    return 0.0;
+  }
+  const double pt = std::min(1.0 - 1e-12, std::max(1e-12, true_prior));
+  const double pe = std::min(1.0 - 1e-12, std::max(1e-12, eff_prior));
+  return (std::log(pt / (1.0 - pt)) - std::log(pe / (1.0 - pe))) / sigmoid;
+}
+
 /*! \brief Unweighted binary class counts over a member's training rows. */
 struct BinaryClassCounts {
   double n_pos = 0.0;
@@ -37,44 +56,187 @@ struct BinaryClassCounts {
     const double t = n_pos + n_neg;
     return t > 0.0 ? minority() / t : 0.0;
   }
+  double pos_rate() const {
+    const double t = n_pos + n_neg;
+    return t > 0.0 ? n_pos / t : 0.0;
+  }
 };
 
-/*! \brief Class counts of every CV fold plus the total, over rows kept by ``base_row_mult``.
+/*! \brief OpenMP-parallel per-fold class counts (both unmasked and base_row_mult-masked) in one O(N) pass.
  *
- * A member's training rows are "all rows with base_row_mult != 0, minus its held-out fold", so its
- * counts are ``total - by_fold[fold_id]`` (see ``TrainingCounts``). One O(N) pass serves every member.
+ * Supports mixed ensembles where some members apply ``base_row_mult`` (e.g. Tomek cleaning with optional
+ * CV-clean ``base_exempt_fold``) and others do not. Also tracks weighted positive/negative sums over
+ * unresampled training rows so calibrated validation early-stopping offsets never touch held-out labels.
  */
 class FoldClassCounts {
  public:
   FoldClassCounts(const label_t* labels, data_size_t num_data, const uint8_t* base_row_mult,
-                  const uint8_t* fold_ids)
-      : by_fold_(fold_ids != nullptr ? 256 : 0) {
-    for (data_size_t i = 0; i < num_data; ++i) {
-      if (base_row_mult != nullptr && base_row_mult[i] == 0u) {
-        continue;
+                  const uint8_t* fold_ids, const uint8_t* base_exempt_fold = nullptr,
+                  const label_t* weights = nullptr)
+      : has_base_(base_row_mult != nullptr),
+        has_folds_(fold_ids != nullptr),
+        has_exempt_(base_row_mult != nullptr && fold_ids != nullptr && base_exempt_fold != nullptr),
+        by_fold_unmasked_(has_folds_ ? 256 : 0),
+        by_fold_masked_(has_folds_ && has_base_ ? 256 : 0),
+        exempt_by_fold_(has_exempt_ ? 256 : 0),
+        w_by_fold_unmasked_(has_folds_ ? 256 : 0) {
+    struct RawCounts {
+      int64_t pos = 0;
+      int64_t neg = 0;
+    };
+    struct WeightedCounts {
+      double pos = 0.0;
+      double neg = 0.0;
+    };
+    const int nthreads = (num_data >= 16384) ? std::max(1, OMP_NUM_THREADS()) : 1;
+    std::vector<RawCounts> t_tot_u(static_cast<size_t>(nthreads));
+    std::vector<RawCounts> t_tot_m(static_cast<size_t>(nthreads));
+    std::vector<WeightedCounts> t_wtot_u(static_cast<size_t>(nthreads));
+    std::vector<std::array<RawCounts, 256>> t_fu(has_folds_ ? static_cast<size_t>(nthreads) : 0);
+    std::vector<std::array<RawCounts, 256>> t_fm(has_folds_ && has_base_ ? static_cast<size_t>(nthreads) : 0);
+    std::vector<std::array<RawCounts, 256>> t_ex(has_exempt_ ? static_cast<size_t>(nthreads) : 0);
+    std::vector<std::array<WeightedCounts, 256>> t_wfu(has_folds_ ? static_cast<size_t>(nthreads) : 0);
+
+    #pragma omp parallel num_threads(nthreads)
+    {
+      const int tid = (nthreads > 1) ? omp_get_thread_num() : 0;
+      RawCounts lu{};
+      RawCounts lm{};
+      WeightedCounts lwu{};
+      RawCounts* fu = has_folds_ ? t_fu[static_cast<size_t>(tid)].data() : nullptr;
+      RawCounts* fm = (has_folds_ && has_base_) ? t_fm[static_cast<size_t>(tid)].data() : nullptr;
+      RawCounts* ex = has_exempt_ ? t_ex[static_cast<size_t>(tid)].data() : nullptr;
+      WeightedCounts* wfu = has_folds_ ? t_wfu[static_cast<size_t>(tid)].data() : nullptr;
+
+      #pragma omp for schedule(static)
+      for (data_size_t i = 0; i < num_data; ++i) {
+        const bool pos = (labels[i] > 0.5f);
+        const double w = (weights != nullptr) ? static_cast<double>(weights[i]) : 1.0;
+        if (pos) {
+          ++lu.pos;
+          lwu.pos += w;
+        } else {
+          ++lu.neg;
+          lwu.neg += w;
+        }
+        const uint8_t fid = has_folds_ ? fold_ids[i] : 0u;
+        if (has_folds_) {
+          if (pos) {
+            ++fu[fid].pos;
+            wfu[fid].pos += w;
+          } else {
+            ++fu[fid].neg;
+            wfu[fid].neg += w;
+          }
+        }
+        if (has_base_) {
+          if (base_row_mult[i] != 0u) {
+            if (pos) {
+              ++lm.pos;
+            } else {
+              ++lm.neg;
+            }
+            if (has_folds_) {
+              if (pos) {
+                ++fm[fid].pos;
+              } else {
+                ++fm[fid].neg;
+              }
+            }
+          } else if (has_exempt_) {
+            const uint8_t ef = base_exempt_fold[i];
+            if (ef < 255u && ef != fid) {
+              if (pos) {
+                ++ex[ef].pos;
+              } else {
+                ++ex[ef].neg;
+              }
+            }
+          }
+        }
       }
-      const bool pos = labels[i] > 0;
-      (pos ? total_.n_pos : total_.n_neg) += 1.0;
-      if (fold_ids != nullptr) {
-        (pos ? by_fold_[fold_ids[i]].n_pos : by_fold_[fold_ids[i]].n_neg) += 1.0;
+      t_tot_u[static_cast<size_t>(tid)] = lu;
+      t_tot_m[static_cast<size_t>(tid)] = lm;
+      t_wtot_u[static_cast<size_t>(tid)] = lwu;
+    }
+
+    int64_t tot_u_pos = 0, tot_u_neg = 0;
+    int64_t tot_m_pos = 0, tot_m_neg = 0;
+    for (int t = 0; t < nthreads; ++t) {
+      tot_u_pos += t_tot_u[static_cast<size_t>(t)].pos;
+      tot_u_neg += t_tot_u[static_cast<size_t>(t)].neg;
+      tot_m_pos += t_tot_m[static_cast<size_t>(t)].pos;
+      tot_m_neg += t_tot_m[static_cast<size_t>(t)].neg;
+      w_total_unmasked_.n_pos += t_wtot_u[static_cast<size_t>(t)].pos;
+      w_total_unmasked_.n_neg += t_wtot_u[static_cast<size_t>(t)].neg;
+      if (has_folds_) {
+        for (size_t f = 0; f < 256; ++f) {
+          by_fold_unmasked_[f].n_pos += static_cast<double>(t_fu[static_cast<size_t>(t)][f].pos);
+          by_fold_unmasked_[f].n_neg += static_cast<double>(t_fu[static_cast<size_t>(t)][f].neg);
+          w_by_fold_unmasked_[f].n_pos += t_wfu[static_cast<size_t>(t)][f].pos;
+          w_by_fold_unmasked_[f].n_neg += t_wfu[static_cast<size_t>(t)][f].neg;
+          if (has_base_) {
+            by_fold_masked_[f].n_pos += static_cast<double>(t_fm[static_cast<size_t>(t)][f].pos);
+            by_fold_masked_[f].n_neg += static_cast<double>(t_fm[static_cast<size_t>(t)][f].neg);
+          }
+          if (has_exempt_) {
+            exempt_by_fold_[f].n_pos += static_cast<double>(t_ex[static_cast<size_t>(t)][f].pos);
+            exempt_by_fold_[f].n_neg += static_cast<double>(t_ex[static_cast<size_t>(t)][f].neg);
+          }
+        }
       }
     }
+    total_unmasked_.n_pos = static_cast<double>(tot_u_pos);
+    total_unmasked_.n_neg = static_cast<double>(tot_u_neg);
+    total_masked_.n_pos = static_cast<double>(tot_m_pos);
+    total_masked_.n_neg = static_cast<double>(tot_m_neg);
   }
 
-  /*! \brief Counts over a member's training rows (``fold_id < 0``: no held-out fold). */
-  BinaryClassCounts TrainingCounts(int fold_id) const {
-    if (fold_id < 0 || by_fold_.empty()) {
-      return total_;
+  /*! \brief Unweighted class counts over a member's training rows (``fold_id < 0``: no held-out fold). */
+  BinaryClassCounts TrainingCounts(int fold_id, bool apply_base = true) const {
+    const bool use_base = has_base_ && apply_base;
+    if (fold_id < 0 || !has_folds_) {
+      return use_base ? total_masked_ : total_unmasked_;
     }
-    BinaryClassCounts c = total_;
-    c.n_pos -= by_fold_[static_cast<size_t>(fold_id)].n_pos;
-    c.n_neg -= by_fold_[static_cast<size_t>(fold_id)].n_neg;
+    const size_t f = static_cast<size_t>(fold_id);
+    if (!use_base) {
+      BinaryClassCounts c = total_unmasked_;
+      c.n_pos -= by_fold_unmasked_[f].n_pos;
+      c.n_neg -= by_fold_unmasked_[f].n_neg;
+      return c;
+    }
+    BinaryClassCounts c = total_masked_;
+    c.n_pos -= by_fold_masked_[f].n_pos;
+    c.n_neg -= by_fold_masked_[f].n_neg;
+    if (has_exempt_) {
+      c.n_pos += exempt_by_fold_[f].n_pos;
+      c.n_neg += exempt_by_fold_[f].n_neg;
+    }
     return c;
   }
 
+  /*! \brief Weighted positive rate of unresampled training rows outside ``fold_id`` (zero held-out leakage). */
+  double UnresampledTrainingPrior(int fold_id) const {
+    BinaryClassCounts c = w_total_unmasked_;
+    if (fold_id >= 0 && has_folds_) {
+      const size_t f = static_cast<size_t>(fold_id);
+      c.n_pos -= w_by_fold_unmasked_[f].n_pos;
+      c.n_neg -= w_by_fold_unmasked_[f].n_neg;
+    }
+    return c.pos_rate();
+  }
+
  private:
-  BinaryClassCounts total_;
-  std::vector<BinaryClassCounts> by_fold_;
+  bool has_base_ = false;
+  bool has_folds_ = false;
+  bool has_exempt_ = false;
+  BinaryClassCounts total_unmasked_;
+  BinaryClassCounts total_masked_;
+  BinaryClassCounts w_total_unmasked_;
+  std::vector<BinaryClassCounts> by_fold_unmasked_;
+  std::vector<BinaryClassCounts> by_fold_masked_;
+  std::vector<BinaryClassCounts> exempt_by_fold_;
+  std::vector<BinaryClassCounts> w_by_fold_unmasked_;
 };
 
 /*! \brief Resolve a BalancedRUS/ROS target ratio: ``row_param > 0`` is explicit, ``<= 0`` means "auto". */
@@ -91,7 +253,7 @@ struct ImbalanceProfile {
 };
 
 /*!
- * \brief Profile binary labels (``label > 0`` is positive), optionally weighted.
+ * \brief Profile binary labels (``label > 0.5`` is positive), optionally weighted.
  * \param threshold Imbalance-aware families apply when ``minority_rate < threshold`` (in (0, 0.5]).
  */
 ImbalanceProfile ComputeImbalanceProfile(const float* labels, const float* weights, int64_t num_data,
@@ -99,13 +261,19 @@ ImbalanceProfile ComputeImbalanceProfile(const float* labels, const float* weigh
 
 /*!
  * \brief JSON catalog of the imbalance-aware ensemble families for ``preset`` ("fast" | "standard" | "automl").
- *
- * A JSON array of objects ``{"name", "params": {...}, "row_policy", "row_param", "row_stochastic", "tomek",
- * "num_boost_round", "early_stopping_rounds"}``. ``row_policy`` uses the ``RowMultPolicy`` codes and
- * ``row_param <= 0`` means "auto"; ``num_boost_round`` / ``early_stopping_rounds`` of ``-1`` inherit the
- * ensemble defaults. Fails (``Log::Fatal``) on an unknown preset.
  */
 std::string ImbalancedEnsembleFamiliesJSON(const std::string& preset);
+
+/*!
+ * \brief Unified JSON catalog of all diverse ensemble families (standard + optional oblique + optional imbalanced).
+ *
+ * Single C++ source of truth for ``default_diverse_specs`` and ``imbalanced_diverse_specs`` across all bindings.
+ */
+std::string DiverseEnsembleFamiliesJSON(const std::string& task,
+                                        const std::string& preset,
+                                        bool has_categoricals,
+                                        bool include_oblique,
+                                        bool include_imbalanced);
 
 }  // namespace Falcata
 

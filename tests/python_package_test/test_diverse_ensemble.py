@@ -1648,6 +1648,127 @@ def test_diverse_ensemble_imbalance_by_family_matches_all_at_once():
             np.testing.assert_allclose(a.oof_raw_[:, i], b.oof_raw_[:, i], rtol=1e-9, atol=1e-9, err_msg=name)
     labels = {a.family_stats_[i]["name"]: a.family_stats_[i]["imbalance"] for i in range(len(names))}
     assert labels["gbdt_rus"] == "rus(auto)"
+    assert labels["rf_rus"] == "rus_dyn(auto)"
     assert labels["gbdt_tomek_focal"] == "tomek+focal(gamma=1)"
     assert labels["gbdt_is_unbalance"] == "class_weight"
     np.testing.assert_allclose(a.predict(X[:100]), a.to_booster().predict(X[:100]), rtol=1e-11, atol=1e-11)
+
+
+@cuda_only
+def test_calibrated_early_stopping_prevents_is_unbalance_premature_stop():
+    """Calibrated prior-odds validation loss lets gbdt_is_unbalance train past iter 1-2 on 1% minority data."""
+    X, y = _make_imbalanced(n=6000, f=10, minority=0.01, seed=77)
+    specs = [
+        flc.ModelSpec(
+            name="gbdt_is_unbalance",
+            params={"boosting": "gbdt", "num_leaves": 31, "max_depth": 5, "learning_rate": 0.05, "is_unbalance": True},
+        ),
+        flc.ModelSpec(
+            name="gbdt_focal_gamma_only",
+            params={"boosting": "gbdt", "num_leaves": 31, "max_depth": 5, "learning_rate": 0.05, "focal_gamma": 2.0},
+        ),
+    ]
+    a = flc.DiverseEnsemble(
+        specs=specs,
+        nfold=3,
+        num_boost_round=120,
+        early_stopping_rounds=20,
+        include_oblique=False,
+        imbalance=False,
+        batch_mode="by_family",
+        base_params={"cuda_plan": _DET_PLAN},
+        seed=13,
+    ).fit(X, y)
+    b = flc.DiverseEnsemble(
+        specs=specs,
+        nfold=3,
+        num_boost_round=120,
+        early_stopping_rounds=20,
+        include_oblique=False,
+        imbalance=False,
+        batch_mode="all_at_once",
+        base_params={"cuda_plan": _DET_PLAN},
+        seed=13,
+    ).fit(X, y)
+    # Previously gbdt_is_unbalance froze at best_iter=1..2 (~3..6 effective trees across 3 folds).
+    assert b.family_stats_[0]["effective_trees"] >= 45
+    np.testing.assert_allclose(a.oof_raw_, b.oof_raw_, rtol=1e-9, atol=1e-9)
+
+
+def test_cpu_by_family_matches_all_at_once_with_resampled_specs_and_tomek_guard():
+    """CPU stream_id=0u parity across by_family vs all_at_once, plus Tomek auto-guard & dynamic RUS."""
+    X, y = _make_imbalanced(n=800, f=6, minority=0.05, seed=19)
+    specs = [
+        flc.ModelSpec(name="gbdt_rus", params={"num_leaves": 15, "learning_rate": 0.1}, rows=flc.BalancedRUS("auto")),
+        flc.ModelSpec(name="gbdt_ros", params={"num_leaves": 15, "learning_rate": 0.1}, rows=flc.BalancedROS("auto")),
+        flc.ModelSpec(
+            name="rf_rus_dyn",
+            params={"boosting": "rf", "num_leaves": 31, "bagging_fraction": 0.8, "bagging_freq": 1},
+            rows=flc.BalancedRUS("auto", dynamic=True),
+            num_boost_round=15,
+            early_stopping_rounds=0,
+        ),
+    ]
+    a = flc.DiverseEnsemble(
+        specs=specs,
+        nfold=3,
+        num_boost_round=15,
+        early_stopping_rounds=5,
+        include_oblique=False,
+        imbalance=False,
+        device_type="cpu",
+        batch_mode="by_family",
+        seed=5,
+    ).fit(X, y)
+    b = flc.DiverseEnsemble(
+        specs=specs,
+        nfold=3,
+        num_boost_round=15,
+        early_stopping_rounds=5,
+        include_oblique=False,
+        imbalance=False,
+        device_type="cpu",
+        batch_mode="all_at_once",
+        seed=5,
+    ).fit(X, y)
+    np.testing.assert_allclose(a.oof_raw_, b.oof_raw_, rtol=1e-10, atol=1e-10)
+
+    # Tomek auto-guard skips expensive brute-force 1-NN when n_min * n_rows exceeds tomek_max_pairs.
+    with pytest.warns(UserWarning, match="tomek_max_pairs"):
+        guarded = flc.DiverseEnsemble(
+            preset="standard",
+            nfold=2,
+            num_boost_round=5,
+            early_stopping_rounds=0,
+            include_oblique=False,
+            device_type="cpu",
+            tomek_max_pairs=10,
+            seed=5,
+        ).fit(X, y)
+    assert guarded.tomek_skipped_
+    assert guarded.tomek_rows_removed_ == 0
+
+
+def test_caruana_pr_auc_and_optimal_threshold_predict_classes():
+    """Caruana PR-AUC selector and OOF decision threshold optimization work seamlessly on rare-class data."""
+    X, y = _make_imbalanced(n=1500, f=8, minority=0.03, seed=53)
+    ens = flc.DiverseEnsemble(
+        preset="fast",
+        nfold=3,
+        num_boost_round=30,
+        early_stopping_rounds=10,
+        selector="caruana_pr_auc",
+        include_oblique=False,
+        device_type="cpu",
+        seed=7,
+    ).fit(X, y)
+    assert ens.imbalance_applied_
+    assert 0.0 < ens.optimal_threshold_ < 0.5
+    assert ens.threshold_stats_ is not None
+    assert ens.threshold_stats_["score"] > 0.2
+    preds = ens.predict_classes(X)
+    assert preds.shape == (len(y),)
+    assert set(np.unique(preds)).issubset({0, 1})
+    mcc_stats = ens.optimize_threshold(metric="mcc")
+    assert 0.0 < mcc_stats["threshold"] < 1.0
+    assert mcc_stats["score"] > 0.2

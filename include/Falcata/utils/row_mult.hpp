@@ -35,6 +35,7 @@ enum class RowMultPolicy : int32_t {
   kFoldMask = 3,
   kBalancedRUS = 4,
   kBalancedROS = 5,
+  kBalancedRUSDynamic = 6,
 };
 
 struct RowMultU32x4 {
@@ -270,6 +271,39 @@ inline void ComposeRowMultCPU(const uint8_t* a, const uint8_t* b, uint8_t* out,
   for (data_size_t i = 0; i < num_data; ++i) {
     const uint16_t prod = static_cast<uint16_t>(a[i]) * static_cast<uint16_t>(b[i]);
     out[i] = static_cast<uint8_t>(prod > 255u ? 255u : prod);
+  }
+}
+
+/*!
+ * \brief Compose optional fold holdout mask and optional base_row_mult (with optional per-row
+ *        CV-clean exempt fold, e.g. Tomek partner fold) in-place into ``row_mult``.
+ */
+inline void ApplyFoldAndBaseRowMultCPU(uint8_t* row_mult,
+                                       const uint8_t* fold_ids,
+                                       const int holdout_fold,
+                                       const uint8_t* base_row_mult,
+                                       const uint8_t* base_exempt_fold,
+                                       const data_size_t num_data) {
+  const bool apply_fold = (fold_ids != nullptr && holdout_fold >= 0);
+  const bool apply_base = (base_row_mult != nullptr);
+  if (!apply_fold && !apply_base) {
+    return;
+  }
+  const uint8_t hf = static_cast<uint8_t>(holdout_fold >= 0 ? holdout_fold : 0);
+  #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static)
+  for (data_size_t i = 0; i < num_data; ++i) {
+    if (apply_fold && fold_ids[i] == hf) {
+      row_mult[i] = 0u;
+      continue;
+    }
+    if (apply_base) {
+      uint8_t bm = base_row_mult[i];
+      if (bm == 0u && apply_fold && base_exempt_fold != nullptr && base_exempt_fold[i] == hf) {
+        bm = 1u;
+      }
+      const uint16_t prod = static_cast<uint16_t>(row_mult[i]) * static_cast<uint16_t>(bm);
+      row_mult[i] = static_cast<uint8_t>(prod > 255u ? 255u : prod);
+    }
   }
 }
 

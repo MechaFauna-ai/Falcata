@@ -49,6 +49,7 @@ from .ensemble import (
     fit_non_negative_logistic,
     fit_non_negative_ridge,
     merge_boosters,
+    optimize_binary_threshold,
 )
 from .imbalance import (
     BalancedROS,
@@ -60,6 +61,7 @@ from .imbalance import (
     build_row_mult,
     compose_row_mult,
     find_tomek_links,
+    find_tomek_links_cv,
     imbalance_profile,
     prior_odds_shift,
     recalibrate_prior,
@@ -177,6 +179,7 @@ __all__ = [
     "fit_non_negative_ridge",
     "fit_non_negative_logistic",
     "fit_caruana_greedy",
+    "optimize_binary_threshold",
     "ModelSpec",
     "SelectionResult",
     "DiverseEnsemble",
@@ -193,6 +196,7 @@ __all__ = [
     "ImbalanceProfile",
     "compose_row_mult",
     "find_tomek_links",
+    "find_tomek_links_cv",
     "prior_odds_shift",
     "recalibrate_prior",
     "FalcataModel",
