@@ -382,6 +382,9 @@ class GBDT : public GBDTBase {
     return valid_score_updater_[valid_idx]->score();
   }
 
+  /*! \brief Copy raw (pre-ConvertOutput) validation scores to host vector (supports both CPU and CUDA). */
+  void CopyValidRawScores(int valid_idx, std::vector<double>* out_scores) const;
+
   /*! \brief Restrict the underlying tree learner to a subset of raw features (empty clears restriction). */
   void SetAllowedFeatures(const std::vector<uint8_t>& allowed_raw_mask) {
     if (tree_learner_ != nullptr) {

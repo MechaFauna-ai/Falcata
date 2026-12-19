@@ -1673,6 +1673,22 @@ void GBDT::PredictContribByMapInRange(const std::unordered_map<int, double>& fea
   }
 }
 
+void GBDT::CopyValidRawScores(int valid_idx, std::vector<double>* out_scores) const {
+  CHECK_NOTNULL(out_scores);
+  CHECK(valid_idx >= 0 && valid_idx < static_cast<int>(valid_score_updater_.size()));
+  const data_size_t num_data = valid_score_updater_[valid_idx]->num_data();
+  const int64_t len = static_cast<int64_t>(num_data) * NumOutputPerIteration();
+  out_scores->resize(static_cast<size_t>(len), 0.0);
+  const double* raw = valid_score_updater_[valid_idx]->score();
+  #ifdef USE_CUDA
+  if (boosting_on_gpu_) {
+    CopyFromCUDADeviceToHost<double>(out_scores->data(), raw, static_cast<size_t>(len), __FILE__, __LINE__);
+    return;
+  }
+  #endif  // USE_CUDA
+  std::memcpy(out_scores->data(), raw, static_cast<size_t>(len) * sizeof(double));
+}
+
 void GBDT::GetPredictAt(int data_idx, double* out_result, int64_t* out_len) {
   CHECK(data_idx >= 0 && data_idx <= static_cast<int>(valid_score_updater_.size()));
 

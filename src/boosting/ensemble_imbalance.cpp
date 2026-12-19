@@ -423,4 +423,38 @@ std::string DiverseEnsembleFamiliesJSON(const std::string& task,
   return SerializeFamiliesJSON(fams);
 }
 
+std::string LinearEnsembleFamiliesJSON(const std::string& task,
+                                       const std::string& preset,
+                                       int n_orig_num,
+                                       int64_t n_rows,
+                                       double na_rate,
+                                       bool force) {
+  if (task != "binary" && task != "regression") {
+    return "[]";
+  }
+  const bool standard = (preset == "standard" || preset == "automl");
+  const bool automl = (preset == "automl");
+  const bool auto_ok =
+      standard && n_orig_num >= 2 && n_orig_num <= 64 && n_rows >= 200 && n_rows <= 250000 && na_rate < 0.30;
+  if (!force && !auto_ok) {
+    return "[]";
+  }
+  const auto all = RowMultPolicy::kAll;
+  std::vector<Family> f = {
+      {"gbdt_linear_d4",
+       {Str("boosting", "gbdt"), Bool("linear_tree", true), Int("max_depth", 4), Int("num_leaves", 15),
+        Num("learning_rate", 0.05), Num("linear_lambda", 2.0), Num("feature_fraction", 0.8),
+        Int("min_data_in_leaf", 30), Num("lambda_l2", 2.0)},
+       all, 1.0, false, false, -1, -1},
+  };
+  if (automl) {
+    f.push_back({"gbdt_linear_d6",
+                 {Str("boosting", "gbdt"), Bool("linear_tree", true), Int("max_depth", 6), Int("num_leaves", 31),
+                  Num("learning_rate", 0.04), Num("linear_lambda", 5.0), Num("feature_fraction", 0.75),
+                  Int("min_data_in_leaf", 40), Num("lambda_l2", 5.0)},
+                 all, 1.0, false, false, -1, -1});
+  }
+  return SerializeFamiliesJSON(f);
+}
+
 }  // namespace Falcata

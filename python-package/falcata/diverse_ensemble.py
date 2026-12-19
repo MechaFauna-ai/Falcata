@@ -31,6 +31,7 @@ from .ensemble import (
     optimize_binary_threshold,
     select_and_merge_ensemble,
     select_ensemble_weights_cv,
+    train_fold_members,
 )
 from .imbalance import (
     _POLICY_BALANCED_ROS,
@@ -366,6 +367,63 @@ def _specs_from_native_json(raw_json: str) -> List[ModelSpec]:
             )
         )
     return specs
+
+
+def _is_linear_spec(sp: "ModelSpec", base_params: Dict[str, Any]) -> bool:
+    canon = _canonicalize_params(sp.params)
+    if "linear_tree" in canon and canon["linear_tree"] is not None:
+        return bool(canon["linear_tree"])
+    return bool(base_params.get("linear_tree", False))
+
+
+class _CompressedLinearHybrid:
+    """Picklable wrapper when compress() runs on a mixed non-linear + linear_tree DiverseEnsemble."""
+
+    def __init__(self, *, task: str, sig_scale: float, primary_compressed: Any, linear_booster: Booster) -> None:
+        self.task = task
+        self.sig_scale = float(sig_scale)
+        self.primary_compressed = primary_compressed
+        self.linear_booster = linear_booster
+
+    def predict(self, X: Any, *, raw_score: bool = False, **kwargs: Any) -> np.ndarray:
+        m1 = np.asarray(self.primary_compressed.predict(X, raw_score=True, **kwargs), dtype=np.float64)
+        m2 = np.asarray(self.linear_booster.predict(X, raw_score=True, **kwargs), dtype=np.float64)
+        margin = m1 + m2
+        return _stable_sigmoid(self.sig_scale * margin) if (self.task == "binary" and not raw_score) else margin
+
+
+def _linear_diverse_specs(
+    *, task: str, preset: str, n_orig_num: int, n_rows: int, na_rate: float, force: bool
+) -> List[ModelSpec]:
+    out_len = ctypes.c_int64(0)
+    _safe_call(
+        _LIB.FLC_EnsembleLinearFamilies(
+            _c_str(task),
+            _c_str(preset),
+            ctypes.c_int(int(n_orig_num)),
+            ctypes.c_int64(int(n_rows)),
+            ctypes.c_double(float(na_rate)),
+            ctypes.c_int(1 if force else 0),
+            ctypes.c_int64(0),
+            ctypes.byref(out_len),
+            None,
+        )
+    )
+    buf = ctypes.create_string_buffer(int(out_len.value))
+    _safe_call(
+        _LIB.FLC_EnsembleLinearFamilies(
+            _c_str(task),
+            _c_str(preset),
+            ctypes.c_int(int(n_orig_num)),
+            ctypes.c_int64(int(n_rows)),
+            ctypes.c_double(float(na_rate)),
+            ctypes.c_int(1 if force else 0),
+            ctypes.c_int64(out_len.value),
+            ctypes.byref(out_len),
+            buf,
+        )
+    )
+    return _specs_from_native_json(buf.value.decode("utf-8"))
 
 
 def default_diverse_specs(
@@ -765,6 +823,7 @@ class DiverseEnsemble:
         oblique_supervised_fraction: Union[str, float] = "auto",
         oblique_ridge_lambda: float = 10.0,
         missing_summary: Union[str, bool] = "auto",
+        include_linear_trees: Union[str, bool] = "auto",
         meta_learner: str = "linear",
         batch_mode: str = "all_at_once",
         device_type: str = "cuda",
@@ -818,6 +877,8 @@ class DiverseEnsemble:
             raise ValueError(f"oblique_ridge_lambda must be finite and > 0, got {oblique_ridge_lambda}")
         if missing_summary not in ("auto", True, False):
             raise ValueError(f"missing_summary must be 'auto', True or False, got {missing_summary!r}")
+        if include_linear_trees not in ("auto", True, False):
+            raise ValueError(f"include_linear_trees must be 'auto', True or False, got {include_linear_trees!r}")
         if meta_learner not in ("linear", "gbdt_residual", "auto"):
             raise ValueError(f"meta_learner must be 'linear', 'gbdt_residual' or 'auto', got {meta_learner!r}")
         if not 0.0 < float(imbalance_threshold) <= 0.5:
@@ -841,6 +902,7 @@ class DiverseEnsemble:
         )
         self.oblique_ridge_lambda = float(oblique_ridge_lambda)
         self.missing_summary = missing_summary
+        self.include_linear_trees = include_linear_trees
         self.meta_learner = meta_learner
         if isinstance(oblique_density, (int, float)) and not isinstance(oblique_density, bool):
             self.oblique_density: Union[float, Tuple[float, ...]] = float(oblique_density)
@@ -897,6 +959,7 @@ class DiverseEnsemble:
         self._n_raw_features: Optional[int] = None
         self._is_dataframe: bool = False
         self.unified_booster_: Optional[Booster] = None
+        self.linear_booster_: Optional[Booster] = None
         self.selected_uses_oblique_: bool = False
         self.raw_booster_: Optional[Booster] = None
         self.oblique_booster_: Optional[Booster] = None
@@ -1363,6 +1426,17 @@ class DiverseEnsemble:
         base_params.setdefault("verbose", -1)
         has_cats, cat_indices, cat_cards = self._detect_categoricals(X, base_params)
         self.na_rate_ = self._detect_missing_rate(X)
+        self._n_raw_features = int(X.shape[1]) if hasattr(X, "shape") and len(X.shape) == 2 else None
+        orig_num_cols: Optional[List[Any]] = None
+        if PANDAS_INSTALLED and isinstance(X, pd_DataFrame):
+            orig_num_cols = [c for c in X.columns if str(X[c].dtype) != "category"]
+            n_orig_num = len(orig_num_cols)
+        elif self._n_raw_features is not None:
+            cat_set = set(cat_indices)
+            orig_num_cols = [j for j in range(self._n_raw_features) if j not in cat_set]
+            n_orig_num = len(orig_num_cols)
+        else:
+            n_orig_num = 0
 
         profile = (
             imbalance_profile(y_arr, threshold=self.imbalance_threshold)
@@ -1389,6 +1463,17 @@ class DiverseEnsemble:
             )
             if self.imbalance_applied_:
                 self.specs_.extend(imbalanced_diverse_specs(preset=self.preset))
+            if self.include_linear_trees is not False and not bool(base_params.get("linear_tree", False)):
+                self.specs_.extend(
+                    _linear_diverse_specs(
+                        task=self.task,
+                        preset=self.preset,
+                        n_orig_num=n_orig_num,
+                        n_rows=n_rows,
+                        na_rate=self.na_rate_,
+                        force=(self.include_linear_trees is True),
+                    )
+                )
             # Filter auto-catalog oblivious families if user base_params set an option oblivious trees disallow.
             dev_str = str(base_params.get("device_type", self.device_type)).strip().lower()
             disallow_oblivious = (
@@ -1468,22 +1553,8 @@ class DiverseEnsemble:
         self._oblique_raw_col_indices = None
         self.cat_ctr_pool_ = None
         self.cat_ctr_applied_ = False
-        self._n_raw_features = int(X.shape[1]) if hasattr(X, "shape") and len(X.shape) == 2 else None
         self._n_after_ctr_features = self._n_raw_features
         self._unified_feature_space_ = True
-
-        # Identify original numeric columns before CTR augmentation so ObliquePool preserves pure
-        # numeric projections on mixed datasets (e.g. kick) instead of being diluted by CTR columns.
-        orig_num_cols: Optional[List[Any]] = None
-        if PANDAS_INSTALLED and isinstance(X, pd_DataFrame):
-            orig_num_cols = [c for c in X.columns if str(X[c].dtype) != "category"]
-            n_orig_num = len(orig_num_cols)
-        elif self._n_raw_features is not None:
-            cat_set = set(cat_indices)
-            orig_num_cols = [j for j in range(self._n_raw_features) if j not in cat_set]
-            n_orig_num = len(orig_num_cols)
-        else:
-            n_orig_num = 0
 
         # Fit optional native CatBoost-style 1-way + 2-way fold-clean CTR pool once.
         cat_ctr_fit_s = 0.0
@@ -1579,38 +1650,42 @@ class DiverseEnsemble:
                     X_train_unified = np.ascontiguousarray(np.hstack([arr_u, na_mat.astype(arr_u.dtype, copy=False)]))
                 self.na_summary_blocks_ = na_blocks
 
+        non_linear_indices = [i for i, sp in enumerate(self.specs_) if not _is_linear_spec(sp, base_params)]
+        linear_indices = [i for i, sp in enumerate(self.specs_) if _is_linear_spec(sp, base_params)]
+
         ds_params = dict(base_params)
         has_explicit_cat_cap = any(alias in ds_params for alias in _ConfigAliases.get("max_cat_bins"))
         if self.cat_ctr_applied_ and self.cat_high_card_threshold > 0 and not has_explicit_cat_cap:
             ds_params["max_cat_bins"] = self.cat_high_card_threshold
 
-        t_ds = time.perf_counter()
-        ds_unified = Dataset(X_train_unified, label=y_arr, params=ds_params, free_raw_data=True).construct()
-        ds_raw_s = time.perf_counter() - t_ds
-
-        if self.oblique_pool_ is not None and raw_indices:
-            n_total_feats = ds_unified.num_feature()
-            n_na_feats = (1 + self.na_summary_blocks_) if self.na_summary_blocks_ > 0 else 0
-            n_after_ctr = n_total_feats - self.oblique_pool_.num_projections - n_na_feats
-            raw_mask = np.zeros(n_total_feats, dtype=np.uint8)
-            raw_mask[:n_after_ctr] = 1
-            if n_na_feats > 0:
-                # Non-oblique families see raw + CTR + NA summary features (only oblique projections masked).
-                raw_mask[n_total_feats - n_na_feats :] = 1
-            ob_mask = np.ones(n_total_feats, dtype=np.uint8)
-            if self.cat_ctr_pool_ is not None and oblique_uses_orig_num and self._n_raw_features is not None:
-                # Keep oblique families focused on [raw | orig_numeric_oblique | na_summary] so the selector
-                # can freely blend pure-numeric oblique trees with CTR-augmented trees!
-                ob_mask[self._n_raw_features : n_after_ctr] = 0
-            spec_feature_masks = {i: (ob_mask if sp.oblique else raw_mask) for i, sp in enumerate(self.specs_)}
-
-        tomek_keep, tomek_exempt = self._tomek_keep_mask(X, y_arr, fids)
-
+        ds_raw_s = 0.0
         t_train_all = time.perf_counter()
-        all_indices = list(range(m_total))
-        if all_indices:
-            bst_all, oof_all, st_all = self._train_group(
-                all_indices,
+        raw_mask: Optional[np.ndarray] = None
+
+        if non_linear_indices:
+            t_ds = time.perf_counter()
+            ds_unified = Dataset(X_train_unified, label=y_arr, params=ds_params, free_raw_data=True).construct()
+            ds_raw_s = time.perf_counter() - t_ds
+
+            if self.oblique_pool_ is not None and raw_indices:
+                n_total_feats = ds_unified.num_feature()
+                n_na_feats = (1 + self.na_summary_blocks_) if self.na_summary_blocks_ > 0 else 0
+                n_after_ctr = n_total_feats - self.oblique_pool_.num_projections - n_na_feats
+                raw_mask = np.zeros(n_total_feats, dtype=np.uint8)
+                raw_mask[:n_after_ctr] = 1
+                if n_na_feats > 0:
+                    # Non-oblique families see raw + CTR + NA summary features (only oblique projections masked).
+                    raw_mask[n_total_feats - n_na_feats :] = 1
+                ob_mask = np.ones(n_total_feats, dtype=np.uint8)
+                if self.cat_ctr_pool_ is not None and oblique_uses_orig_num and self._n_raw_features is not None:
+                    # Keep oblique families focused on [raw | orig_numeric_oblique | na_summary] so the selector
+                    # can freely blend pure-numeric oblique trees with CTR-augmented trees!
+                    ob_mask[self._n_raw_features : n_after_ctr] = 0
+                spec_feature_masks = {i: (ob_mask if sp.oblique else raw_mask) for i, sp in enumerate(self.specs_)}
+
+            tomek_keep, tomek_exempt = self._tomek_keep_mask(X, y_arr, fids)
+            bst_nl, oof_nl, st_nl = self._train_group(
+                non_linear_indices,
                 ds_unified,
                 X_train_unified,
                 fids,
@@ -1619,10 +1694,82 @@ class DiverseEnsemble:
                 tomek_keep=tomek_keep,
                 tomek_exempt=tomek_exempt,
             )
-            for pos, si in enumerate(all_indices):
-                self.family_boosters_[si] = bst_all[pos]
-                oof_raw[:, si] = oof_all[:, pos]
-                self.family_stats_[si] = st_all[pos]
+            for pos, si in enumerate(non_linear_indices):
+                self.family_boosters_[si] = bst_nl[pos]
+                oof_raw[:, si] = oof_nl[:, pos]
+                self.family_stats_[si] = st_nl[pos]
+
+        if linear_indices:
+            lin_ds_params = dict(base_params)
+            lin_ds_params["linear_tree"] = True
+            ds_lin = Dataset(X_train_unified, label=y_arr, params=lin_ds_params, free_raw_data=False).construct()
+            if raw_mask is None and self.oblique_pool_ is not None:
+                n_total_feats = ds_lin.num_feature()
+                n_na_feats = (1 + self.na_summary_blocks_) if self.na_summary_blocks_ > 0 else 0
+                n_after_ctr = n_total_feats - self.oblique_pool_.num_projections - n_na_feats
+                raw_mask = np.zeros(n_total_feats, dtype=np.uint8)
+                raw_mask[:n_after_ctr] = 1
+                if n_na_feats > 0:
+                    raw_mask[n_total_feats - n_na_feats :] = 1
+            mem_ovs: List[Dict[str, Any]] = []
+            mem_fids: List[int] = []
+            mem_iters: List[int] = []
+            mem_es: List[int] = []
+            mem_grps: List[int] = []
+            for pos, si in enumerate(linear_indices):
+                sp = self.specs_[si]
+                r_sp = sp.num_boost_round if sp.num_boost_round is not None else self.num_boost_round
+                es_sp = sp.early_stopping_rounds if sp.early_stopping_rounds is not None else self.early_stopping_rounds
+                for f in range(self.nfold):
+                    ov = _canonicalize_params(sp.params)
+                    ov["linear_tree"] = True
+                    ov["seed"] = self.seed + si * 100 + f
+                    mem_ovs.append(ov)
+                    mem_fids.append(f)
+                    mem_iters.append(r_sp)
+                    mem_es.append(es_sp)
+                    mem_grps.append(pos)
+            lin_masks = (
+                np.broadcast_to(raw_mask[None, :], (len(mem_ovs), raw_mask.shape[0])) if raw_mask is not None else None
+            )
+            res_lin = train_fold_members(
+                train_set=ds_lin,
+                base_params=lin_ds_params,
+                member_overrides=mem_ovs,
+                member_fold_ids=mem_fids,
+                member_max_iterations=mem_iters,
+                member_early_stopping_rounds=mem_es,
+                member_oof_groups=mem_grps,
+                num_oof_groups=len(linear_indices),
+                fold_ids=fids,
+                num_boost_round=max(mem_iters),
+                early_stopping_rounds=self.early_stopping_rounds,
+                member_feature_masks=lin_masks,
+                return_oof=True,
+            )
+            oof_lin = res_lin["oof_predictions"]
+            assert oof_lin is not None
+            dt_lin = float(res_lin["train_ms"]) / 1000.0
+            for pos, si in enumerate(linear_indices):
+                sp = self.specs_[si]
+                fam_bsts = res_lin["boosters"][pos * self.nfold : (pos + 1) * self.nfold]
+                self.family_boosters_[si] = fam_bsts
+                oof_raw[:, si] = oof_lin[:, pos]
+                n_all = sum(b.num_trees() for b in fam_bsts)
+                n_eff = sum(b.best_iteration if b.best_iteration > 0 else b.num_trees() for b in fam_bsts)
+                self.family_stats_[si] = {
+                    "name": sp.name,
+                    "imbalance": "standard",
+                    "boosting": "gbdt",
+                    "extra_trees": False,
+                    "oblique": False,
+                    "linear_tree": True,
+                    "train_s": dt_lin / max(1, len(linear_indices)),
+                    "trees_trained": int(n_all),
+                    "effective_trees": int(n_eff),
+                    "trees_per_sec": float(n_all / max(dt_lin, 1e-9)),
+                    "peak_vram_mb": 0.0,
+                }
         train_total_s = time.perf_counter() - t_train_all
         train_raw_s = sum(float(self.family_stats_[si].get("train_s", 0.0)) for si in raw_indices)
         train_oblique_s = sum(float(self.family_stats_[si].get("train_s", 0.0)) for si in oblique_indices)
@@ -1660,6 +1807,7 @@ class DiverseEnsemble:
         if (
             self.meta_learner in ("gbdt_residual", "auto")
             and (self.compression is None or self.meta_learner == "gbdt_residual")
+            and self.linear_booster_ is None
             and l2_obj_ok
             and self.selection_ is not None
             and self.selection_.prediction_space == "raw"
@@ -1918,6 +2066,7 @@ class DiverseEnsemble:
         self.compressed_model_ = None
         self._compression_spec = None
         self.unified_booster_ = None
+        self.linear_booster_ = None
         self.selected_uses_oblique_ = False
         self.raw_booster_ = None
         self.oblique_booster_ = None
@@ -1933,15 +2082,22 @@ class DiverseEnsemble:
         self._l2_intercept = 0.0
         selected_trees = 0
 
+        has_mixed_linear = any(_is_linear_spec(sp, self.base_params) for sp in self.specs_) and any(
+            not _is_linear_spec(sp, self.base_params) for sp in self.specs_
+        )
+
         if method != "rank_mean":
             # Single-launch native C++ selection + binary threshold optimization + pruned Booster merge!
             t0 = time.perf_counter()
-            flat_bsts: List[Booster] = []
-            flat_fids: List[int] = []
-            for fam_idx, fold_bsts in enumerate(self.family_boosters_):
-                for b in fold_bsts:
-                    flat_bsts.append(b)
-                    flat_fids.append(fam_idx)
+            flat_bsts: Optional[List[Booster]] = None
+            flat_fids: Optional[List[int]] = None
+            if not has_mixed_linear:
+                flat_bsts = []
+                flat_fids = []
+                for fam_idx, fold_bsts in enumerate(self.family_boosters_):
+                    for b in fold_bsts:
+                        flat_bsts.append(b)
+                        flat_fids.append(fam_idx)
             native = select_and_merge_ensemble(
                 self.oof_raw_,
                 self.y_train_,
@@ -1975,25 +2131,75 @@ class DiverseEnsemble:
                 self.optimal_threshold_ = float(native["threshold_stats"]["threshold"])
                 self.threshold_stats_ = dict(native["threshold_stats"])
 
+            def _attach_pools(bst: Booster) -> None:
+                na_blocks = int(getattr(self, "na_summary_blocks_", 0))
+                if self.oblique_pool_ is not None or na_blocks > 0:
+                    bst.set_oblique_pool(
+                        self.oblique_pool_,
+                        num_raw_features=self._n_after_ctr_features,
+                        raw_col_indices=getattr(self, "_oblique_raw_col_indices", None),
+                        zero_terms=(self.oblique_pool_ is not None and not self.selected_uses_oblique_),
+                        na_summary_blocks=na_blocks,
+                        na_raw_limit=int(self._n_raw_features or 0) if na_blocks > 0 else 0,
+                    )
+                if self.cat_ctr_pool_ is not None:
+                    bst.set_cat_ctr_pool(self.cat_ctr_pool_)
+
             t_comp = time.perf_counter()
             if res.prediction_space == "raw":
                 any_oblique = any(sp.oblique and float(res.weights[idx]) != 0.0 for idx, sp in enumerate(self.specs_))
                 self.selected_uses_oblique_ = any_oblique and self.oblique_pool_ is not None
-                self.unified_booster_ = native["merged_booster"]
-                if self.unified_booster_ is not None:
-                    selected_trees += self.unified_booster_.num_trees()
-                    na_blocks = int(getattr(self, "na_summary_blocks_", 0))
-                    if self.oblique_pool_ is not None or na_blocks > 0:
-                        self.unified_booster_.set_oblique_pool(
-                            self.oblique_pool_,
-                            num_raw_features=self._n_after_ctr_features,
-                            raw_col_indices=getattr(self, "_oblique_raw_col_indices", None),
-                            zero_terms=(self.oblique_pool_ is not None and not self.selected_uses_oblique_),
-                            na_summary_blocks=na_blocks,
-                            na_raw_limit=int(self._n_raw_features or 0) if na_blocks > 0 else 0,
+                if not has_mixed_linear:
+                    self.unified_booster_ = native["merged_booster"]
+                    if self.unified_booster_ is not None:
+                        selected_trees += self.unified_booster_.num_trees()
+                        _attach_pools(self.unified_booster_)
+                else:
+                    folded_b = (
+                        float(res.intercept) / sig_scale
+                        if (self.task == "binary" and sig_scale != 1.0)
+                        else float(res.intercept)
+                    )
+                    w_sum_mix = float(np.sum(res.weights))
+                    lin_min_w = 1e-3 * w_sum_mix if w_sum_mix > 0.0 else 0.0
+                    nl_bsts: List[Booster] = []
+                    nl_ws: List[float] = []
+                    lin_bsts: List[Booster] = []
+                    lin_ws: List[float] = []
+                    for idx, sp in enumerate(self.specs_):
+                        wf = float(res.weights[idx])
+                        if wf == 0.0 or not self.family_boosters_[idx]:
+                            continue
+                        is_lin_sp = _is_linear_spec(sp, self.base_params)
+                        if is_lin_sp and wf < lin_min_w:
+                            continue
+                        per_f = wf / len(self.family_boosters_[idx])
+                        if is_lin_sp:
+                            for b in self.family_boosters_[idx]:
+                                lin_bsts.append(b)
+                                lin_ws.append(per_f)
+                        else:
+                            for b in self.family_boosters_[idx]:
+                                nl_bsts.append(b)
+                                nl_ws.append(per_f)
+                    if nl_bsts:
+                        self.unified_booster_ = merge_boosters(
+                            nl_bsts, weights=nl_ws, use_best_iteration=True, strided_members=False, intercept=folded_b
                         )
-                    if self.cat_ctr_pool_ is not None:
-                        self.unified_booster_.set_cat_ctr_pool(self.cat_ctr_pool_)
+                        _attach_pools(self.unified_booster_)
+                        selected_trees += self.unified_booster_.num_trees()
+                        if lin_bsts:
+                            self.linear_booster_ = merge_boosters(
+                                lin_bsts, weights=lin_ws, use_best_iteration=True, strided_members=False, intercept=0.0
+                            )
+                            _attach_pools(self.linear_booster_)
+                            selected_trees += self.linear_booster_.num_trees()
+                    elif lin_bsts:
+                        self.unified_booster_ = merge_boosters(
+                            lin_bsts, weights=lin_ws, use_best_iteration=True, strided_members=False, intercept=folded_b
+                        )
+                        _attach_pools(self.unified_booster_)
+                        selected_trees += self.unified_booster_.num_trees()
                 if self.selected_uses_oblique_:
                     self.oblique_booster_ = self.unified_booster_
                 else:
@@ -2120,6 +2326,12 @@ class DiverseEnsemble:
                 "which uses two Boosters (l1_strided_booster_ + l2_booster_) and cannot be collapsed into a "
                 "single additive Booster; use DiverseEnsemble.predict(X) or set meta_learner='linear'."
             )
+        if getattr(self, "linear_booster_", None) is not None:
+            raise FalcataError(
+                "DiverseEnsemble selected both non-linear and linear_tree Boosters (unified_booster_ + "
+                "linear_booster_), which cannot be merged into one Booster; use DiverseEnsemble.predict(X) "
+                "or set include_linear_trees=False for single-Booster export."
+            )
         if self.selection_.prediction_space != "raw":
             raise FalcataError(
                 f"Selection method {self.selection_.method!r} operates in {self.selection_.prediction_space!r} "
@@ -2142,6 +2354,7 @@ class DiverseEnsemble:
         """Losslessly compress the compiled ensemble Booster using the specified compressor."""
         from .compressor import compress as _compress  # noqa: PLC0415
 
+        lin_bst = getattr(self, "linear_booster_", None)
         if getattr(self, "l2_applied_", False) and getattr(self, "l2_booster_", None) is not None:
             assert self.l1_strided_booster_ is not None
             assert self._l2_surviving_weights is not None
@@ -2157,6 +2370,15 @@ class DiverseEnsemble:
                 l2_intercept=self._l2_intercept,
                 l2_top_col_indices=self._l2_top_col_indices,
                 n_surviving=len(self._l2_surviving_indices),
+            )
+        elif lin_bst is not None and self.unified_booster_ is not None:
+            comp_primary = _compress(self.unified_booster_, method=method, **kwargs)
+            sig_scale = float(self.base_params.get("sigmoid", 1.0)) if self.task == "binary" else 1.0
+            self.compressed_model_ = _CompressedLinearHybrid(
+                task=self.task,
+                sig_scale=sig_scale,
+                primary_compressed=comp_primary,
+                linear_booster=lin_bst,
             )
         else:
             self.compressed_model_ = _compress(self, method=method, **kwargs)
@@ -2176,6 +2398,8 @@ class DiverseEnsemble:
             picklable_types = (AutoCompressedModel, AddModel, LosslessEncodedModel, BornAgainModel)
             if isinstance(cm, _CompressedL2Model):
                 natively_picklable = isinstance(cm.l2_compressed, picklable_types)
+            elif isinstance(cm, _CompressedLinearHybrid):
+                natively_picklable = isinstance(cm.primary_compressed, picklable_types)
             else:
                 natively_picklable = isinstance(cm, picklable_types)
             if not natively_picklable:
@@ -2248,6 +2472,12 @@ class DiverseEnsemble:
             unified = getattr(self, "unified_booster_", None)
             if unified is None:
                 return self._predict_legacy_raw(X, raw_score=raw_score, sig_scale=sig_scale, **kwargs)
+            lin_bst = getattr(self, "linear_booster_", None)
+            if lin_bst is not None:
+                m1 = np.asarray(unified.predict(X, raw_score=True, **kwargs), dtype=np.float64)
+                m2 = np.asarray(lin_bst.predict(X, raw_score=True, **kwargs), dtype=np.float64)
+                margin = m1 + m2
+                return _stable_sigmoid(sig_scale * margin) if (self.task == "binary" and not raw_score) else margin
             if unified.has_cat_ctr_pool or unified.has_oblique_pool:
                 return np.asarray(unified.predict(X, raw_score=raw_score, **kwargs), dtype=np.float64)
             ctr_pool = getattr(self, "cat_ctr_pool_", None)

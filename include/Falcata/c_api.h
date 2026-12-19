@@ -2716,6 +2716,44 @@ FALCATA_C_EXPORT int FLC_EnsembleDiverseFamiliesEx(const char* task,
                                                    char* out_str);
 
 /*!
+ * \brief Native C++ catalog of optional piecewise-linear leaf GBDT (``linear_tree=true``) families.
+ */
+FALCATA_C_EXPORT int FLC_EnsembleLinearFamilies(const char* task,
+                                                const char* preset,
+                                                int n_orig_num,
+                                                int64_t n_rows,
+                                                double na_rate,
+                                                int force,
+                                                int64_t buffer_len,
+                                                int64_t* out_len,
+                                                char* out_str);
+
+/*!
+ * \brief Native C++ CV ensemble trainer for general GBDT/RF/DART members (including ``linear_tree=true``
+ *        and ``objective=multiclass`` on both CUDA GPU and CPU) sharing one parent Dataset.
+ */
+FALCATA_C_EXPORT int FLC_EnsembleTrainFoldMembers(
+    DatasetHandle train_data,
+    const char* base_parameters,
+    int num_members,
+    const char* const* member_param_overrides,
+    const int* member_fold_ids,
+    const int* member_max_iterations,
+    const int* member_early_stopping_rounds,
+    const uint8_t* member_feature_masks,
+    const int* member_oof_groups,
+    int num_oof_groups,
+    const uint8_t* fold_ids,
+    int num_iterations,
+    int early_stopping_rounds,
+    int return_oof,
+    BoosterHandle* out_boosters,
+    int* out_best_iterations,
+    double* out_oof_preds,
+    int64_t* out_total_trees,
+    double* out_train_ms);
+
+/*!
  * \brief Compose ``num_arrays`` uint8 row-multiplicity vectors via saturating multiplication.
  *
  * Computes ``out[i] = min(255, prod_k arrays[k][i])`` in a single OpenMP pass.
