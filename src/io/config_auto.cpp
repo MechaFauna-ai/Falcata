@@ -125,6 +125,7 @@ const std::unordered_map<std::string, std::string>& Config::alias_table() {
   {"quant_bins", "num_grad_quant_bins"},
   {"linear_trees", "linear_tree"},
   {"max_bins", "max_bin"},
+  {"cat_high_card_threshold", "max_cat_bins"},
   {"subsample_for_bin", "bin_construct_sample_cnt"},
   {"data_seed", "data_random_seed"},
   {"is_sparse", "is_enable_sparse"},
@@ -288,6 +289,7 @@ const std::unordered_set<std::string>& Config::parameter_set() {
   "stochastic_rounding",
   "linear_tree",
   "max_bin",
+  "max_cat_bins",
   "max_bin_by_feature",
   "min_data_in_bin",
   "tail_bin_fraction",
@@ -604,6 +606,9 @@ void Config::GetMembersFromString(const std::unordered_map<std::string, std::str
   GetInt(params, "max_bin", &max_bin);
   CHECK_GT(max_bin, 1);
 
+  GetInt(params, "max_cat_bins", &max_cat_bins);
+  CHECK_GE(max_cat_bins, 0);
+
   if (GetString(params, "max_bin_by_feature", &tmp_str)) {
     max_bin_by_feature = Common::StringToArray<int32_t>(tmp_str, ',');
   }
@@ -864,6 +869,7 @@ std::string Config::SaveMembersToString() const {
   str_buf << "[stochastic_rounding: " << stochastic_rounding << "]\n";
   str_buf << "[linear_tree: " << linear_tree << "]\n";
   str_buf << "[max_bin: " << max_bin << "]\n";
+  str_buf << "[max_cat_bins: " << max_cat_bins << "]\n";
   str_buf << "[max_bin_by_feature: " << Common::Join(max_bin_by_feature, ",") << "]\n";
   str_buf << "[min_data_in_bin: " << min_data_in_bin << "]\n";
   str_buf << "[tail_bin_fraction: " << tail_bin_fraction << "]\n";
@@ -1021,6 +1027,7 @@ const std::unordered_map<std::string, std::vector<std::string>>& Config::paramet
     {"stochastic_rounding", {}},
     {"linear_tree", {"linear_trees"}},
     {"max_bin", {"max_bins"}},
+    {"max_cat_bins", {"cat_high_card_threshold"}},
     {"max_bin_by_feature", {}},
     {"min_data_in_bin", {}},
     {"tail_bin_fraction", {}},
@@ -1194,6 +1201,7 @@ const std::unordered_map<std::string, std::string>& Config::ParameterTypes() {
     {"stochastic_rounding", "bool"},
     {"linear_tree", "bool"},
     {"max_bin", "int"},
+    {"max_cat_bins", "int"},
     {"max_bin_by_feature", "vector<int>"},
     {"min_data_in_bin", "int"},
     {"tail_bin_fraction", "double"},

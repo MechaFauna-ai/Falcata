@@ -691,6 +691,7 @@ class DiverseEnsemble:
         cat_ctr_max_order: int = 2,
         cat_ctr_max_pairs: int = 45,
         cat_ctr_priors: Sequence[float] = (1.0, 10.0),
+        cat_high_card_threshold: int = 256,
     ):
         if task not in ("binary", "regression"):
             raise ValueError(f"task must be 'binary' or 'regression', got {task!r}")
@@ -768,6 +769,7 @@ class DiverseEnsemble:
         self.cat_ctr_max_order = int(cat_ctr_max_order)
         self.cat_ctr_max_pairs = int(cat_ctr_max_pairs)
         self.cat_ctr_priors = tuple(float(p) for p in cat_ctr_priors)
+        self.cat_high_card_threshold = int(cat_high_card_threshold)
 
         self.specs_: List[ModelSpec] = []
         self.minority_rate_: Optional[float] = None
@@ -1479,8 +1481,12 @@ class DiverseEnsemble:
                     X_train_unified = np.ascontiguousarray(np.hstack([arr_u, na_mat.astype(arr_u.dtype, copy=False)]))
                 self.na_summary_blocks_ = na_blocks
 
+        ds_params = dict(base_params)
+        if self.cat_ctr_applied_ and self.cat_high_card_threshold > 0 and "max_cat_bins" not in ds_params:
+            ds_params["max_cat_bins"] = self.cat_high_card_threshold
+
         t_ds = time.perf_counter()
-        ds_unified = Dataset(X_train_unified, label=y_arr, params=base_params, free_raw_data=True).construct()
+        ds_unified = Dataset(X_train_unified, label=y_arr, params=ds_params, free_raw_data=True).construct()
         ds_raw_s = time.perf_counter() - t_ds
 
         if self.oblique_pool_ is not None and raw_indices:

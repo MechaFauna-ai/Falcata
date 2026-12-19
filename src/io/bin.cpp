@@ -726,7 +726,7 @@ void BinMapper::FindBin(const double* sample_values, int num_sample_values, size
                         int max_bin, int min_data_in_bin, int min_split_data, bool pre_filter, BinType bin_type,
                         bool use_missing, bool zero_as_missing,
                         const std::vector<double>& forced_upper_bounds,
-                        double tail_bin_fraction) {
+                        double tail_bin_fraction, int max_cat_bins) {
   if (static_cast<size_t>(num_sample_values) > total_sample_cnt) {
     // More sampled values than sampled rows: a row lists this feature more than once (a repeated index in a LibSVM
     // line, duplicate column indices in a CSR row). Count each value as a row of its own. Otherwise the zero count
@@ -828,6 +828,9 @@ void BinMapper::FindBin(const double* sample_values, int num_sample_values, size
   max_val_ = distinct_values.back();
   std::vector<int> cnt_in_bin;  // count of data points in each bin.
   int num_distinct_values = static_cast<int>(distinct_values.size());
+  if (bin_type_ == BinType::CategoricalBin && max_cat_bins > 0 && num_distinct_values > max_cat_bins) {
+    bin_type_ = BinType::NumericalBin;
+  }
   if (bin_type_ == BinType::NumericalBin) {
     if (missing_type_ == MissingType::Zero) {
       bin_upper_bound_ = FindBinWithZeroAsOneBin(distinct_values.data(), counts.data(), num_distinct_values, max_bin, total_sample_cnt,

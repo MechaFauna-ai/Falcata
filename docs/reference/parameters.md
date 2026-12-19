@@ -839,6 +839,13 @@ default = `255`, type = int, aliases: `max_bins`, constraints: `max_bin > 1`
 - small number of bins may reduce training accuracy but may increase general power (deal with over-fitting)
 - Falcata will auto compress memory according to `max_bin`. For example, Falcata will use `uint8_t` for feature value if `max_bin=255`
 
+#### max_cat_bins
+
+default = `0`, type = int, aliases: `cat_high_card_threshold`, constraints: `max_cat_bins >= 0`
+
+- maximum distinct categories for native categorical histograms (`0` disables the cap)
+- categorical features with more than `max_cat_bins` distinct values are binned as numerical features (`<= max_bin` bins) instead of allocating huge per-level categorical histograms (useful when `CatCTRPool` already encodes high-cardinality target statistics)
+
 #### max_bin_by_feature
 
 default = `None`, type = multi-int

@@ -953,6 +953,12 @@ Dataset Parameters
 
    -  Falcata will auto compress memory according to ``max_bin``. For example, Falcata will use ``uint8_t`` for feature value if ``max_bin=255``
 
+-  ``max_cat_bins`` :raw-html:`<a id="max_cat_bins" title="Permalink to this parameter" href="#max_cat_bins">&#x1F517;&#xFE0E;</a>`, default = ``0``, type = int, aliases: ``cat_high_card_threshold``, constraints: ``max_cat_bins >= 0``
+
+   -  maximum distinct categories for native categorical histograms (``0`` disables the cap)
+
+   -  categorical features with more than ``max_cat_bins`` distinct values are binned as numerical features (``<= max_bin`` bins) instead of allocating huge per-level categorical histograms (useful when ``CatCTRPool`` already encodes high-cardinality target statistics)
+
 -  ``max_bin_by_feature`` :raw-html:`<a id="max_bin_by_feature" title="Permalink to this parameter" href="#max_bin_by_feature">&#x1F517;&#xFE0E;</a>`, default = ``None``, type = multi-int
 
    -  max number of bins for each feature
