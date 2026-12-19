@@ -2,9 +2,9 @@
 
 # Falcata
 
-**CUDA-native gradient boosted decision trees and random forests for NVIDIA GPUs — with a LightGBM-compatible API and model format.**
+**CUDA-native gradient boosted decision trees, random forests, and diverse-tree ensembles for NVIDIA GPUs — with a LightGBM-compatible API and model format.**
 
-Built by [MechaFauna](https://mechafauna.ai), Falcata is a fork of LightGBM rebuilt from the ground up around NVIDIA GPUs. Rather than adapting CPU leaf-wise loops to CUDA one split at a time, Falcata executes complete trees on the device using level-batched kernels, cached CUDA graphs, compact bit-packed feature views, warp-level split finders, concurrent multiclass streams, and a native GPU predictor.
+Built by [MechaFauna](https://mechafauna.ai), Falcata is a fork of LightGBM rebuilt from the ground up around NVIDIA GPUs. Rather than adapting CPU leaf-wise loops to CUDA one split at a time, Falcata executes complete trees and [batched diverse-tree ensembles](guides/diverse-ensembles-automl.md) on the device using level-batched kernels, cached CUDA graphs, compact bit-packed feature views, warp-level split finders, concurrent multiclass streams, lossless forest compression, and a native GPU predictor.
 
 ---
 
