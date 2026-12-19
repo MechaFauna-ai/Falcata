@@ -929,6 +929,8 @@ void Config::CheckParamConflict(const std::unordered_map<std::string, std::strin
     if (!forcedsplits_filename.empty()) {
       quant_incompatible_request = "forced splits";
     } else if (!monotone_constraints.empty()) {
+      // the quantized finder honours monotone constraints; deterministic still
+      // keeps them on the non-quantized path, which matches CPU exactly
       quant_incompatible_request = "monotone constraints";
     } else if (!interaction_constraints_vector.empty()) {
       // the quantized finder honours interaction constraints (per-node masks)
@@ -983,10 +985,7 @@ void Config::CheckParamConflict(const std::unordered_map<std::string, std::strin
         num_grad_quant_bins = 0;
       }
     }
-    if (!cegb_penalty_feature_lazy.empty()) {
-      Log::Fatal("cegb_penalty_feature_lazy is not supported with device_type=\"cuda\". "
-                 "Use device_type=\"cpu\", or use cegb_penalty_feature_coupled / cegb_penalty_split instead.");
-    }
+    // cegb_penalty_feature_lazy is supported on CUDA via per-(feature, row) device bitsets.
   }
   // linear tree learner must be serial type and run on CPU or CUDA device
   if (linear_tree) {
@@ -1071,18 +1070,11 @@ void Config::CheckParamConflict(const std::unordered_map<std::string, std::strin
     Log::Warning("Monotone penalty greater than tree depth. Monotone features won't be used.");
   }
   if (device_type == std::string("cuda") && !monotone_constraints.empty()) {
-    if (monotone_constraints_method != std::string("basic")) {
-      Log::Fatal("CUDA only supports the \"basic\" monotone_constraints_method. "
-                 "Got \"%s\". Use device_type=cpu for intermediate/advanced methods.",
+    if (monotone_constraints_method != std::string("basic") &&
+        monotone_constraints_method != std::string("intermediate")) {
+      Log::Fatal("CUDA only supports the \"basic\" and \"intermediate\" monotone_constraints_method. "
+                 "Got \"%s\". Use device_type=cpu for the advanced method.",
                  monotone_constraints_method.c_str());
-    }
-    if (monotone_penalty > 0.0) {
-      Log::Fatal("monotone_penalty is not supported with device_type=cuda. "
-                 "Set monotone_penalty=0 or use device_type=cpu.");
-    }
-    if (use_quantized_grad) {
-      Log::Fatal("monotone_constraints is not supported with use_quantized_grad on "
-                 "device_type=cuda. Disable one of them or use device_type=cpu.");
     }
   }
   if (min_data_in_leaf <= 0 && min_sum_hessian_in_leaf <= kEpsilon) {

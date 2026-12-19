@@ -665,24 +665,39 @@ void CUDABestSplitFinder::ResetConfig(const Config* config, const hist_t* cuda_h
   // on a parameter reset (serial_tree_learner.cpp), so the per-model "used
   // feature" accumulation and the device penalties must be re-derived here rather
   // than carried over from the previous training.
-  SetCEGB(config->cegb_penalty_feature_coupled, config->cegb_tradeoff,
-          config->cegb_penalty_split, train_data_);
+  SetCEGB(config->cegb_penalty_feature_coupled, config->cegb_penalty_feature_lazy,
+          config->cegb_tradeoff, config->cegb_penalty_split, train_data_);
 }
 
 void CUDABestSplitFinder::SetCEGB(
   const std::vector<double>& cegb_penalty_feature_coupled,
+  const std::vector<double>& cegb_penalty_feature_lazy,
   const double cegb_tradeoff,
   const double cegb_penalty_split,
   const Dataset* train_data) {
   cegb_tradeoff_ = cegb_tradeoff;
   cegb_tradeoff_times_penalty_split_ = cegb_tradeoff * cegb_penalty_split;
   cegb_penalty_feature_coupled_ = cegb_penalty_feature_coupled;
-  // Active iff there is a split penalty or a (non-empty) coupled penalty.
-  // cegb_tradeoff by itself only rescales penalties, so with both penalties zero
-  // there is nothing to subtract.
+  cegb_penalty_feature_lazy_ = cegb_penalty_feature_lazy;
+  if (!cegb_penalty_feature_coupled_.empty() &&
+      cegb_penalty_feature_coupled_.size() != static_cast<size_t>(train_data->num_total_features())) {
+    Log::Fatal("cegb_penalty_feature_coupled should be the same size as feature number.");
+  }
+  if (!cegb_penalty_feature_lazy_.empty() &&
+      cegb_penalty_feature_lazy_.size() != static_cast<size_t>(train_data->num_total_features())) {
+    Log::Fatal("cegb_penalty_feature_lazy should be the same size as feature number.");
+  }
+  cegb_has_lazy_ = !cegb_penalty_feature_lazy_.empty();
+  // Active iff there is a split penalty, coupled penalty, or lazy feature penalty.
   cegb_use_ = (cegb_tradeoff_times_penalty_split_ != 0.0) ||
-              !cegb_penalty_feature_coupled_.empty();
+              !cegb_penalty_feature_coupled_.empty() ||
+              cegb_has_lazy_;
   if (!cegb_use_) {
+    cuda_cegb_lazy_bitset_.Clear();
+    cuda_cegb_lazy_penalty_per_feature_.Clear();
+    cuda_cegb_lazy_cost_smaller_.Clear();
+    cuda_cegb_lazy_cost_larger_.Clear();
+    cegb_lazy_words_per_feature_ = 0;
     return;
   }
   // real_fidx for each task (parallel to split_find_tasks_).
@@ -709,6 +724,34 @@ void CUDABestSplitFinder::SetCEGB(
   CopyFromHostToCUDADevice<double>(cuda_task_cegb_penalty_.RawData(),
                                    cegb_host_task_penalty_.data(),
                                    cegb_host_task_penalty_.size(), __FILE__, __LINE__);
+  if (cegb_has_lazy_) {
+    const data_size_t num_data = train_data->num_data();
+    cegb_lazy_words_per_feature_ = (static_cast<size_t>(num_data) + 31u) / 32u;
+    const size_t total_words = static_cast<size_t>(num_features_) * cegb_lazy_words_per_feature_;
+    cuda_cegb_lazy_bitset_.Resize(total_words);
+    if (total_words > 0) {
+      SetCUDAMemory<uint32_t>(cuda_cegb_lazy_bitset_.RawData(), 0, total_words, __FILE__, __LINE__);
+    }
+    std::vector<double> host_lazy_penalty(static_cast<size_t>(num_features_), 0.0);
+    for (int f = 0; f < num_features_; ++f) {
+      const int real_fidx = train_data->RealFeatureIndex(f);
+      host_lazy_penalty[f] = cegb_tradeoff_ * cegb_penalty_feature_lazy_[real_fidx];
+    }
+    cuda_cegb_lazy_penalty_per_feature_.InitFromHostVector(host_lazy_penalty);
+    cuda_cegb_lazy_cost_smaller_.Resize(static_cast<size_t>(num_features_));
+    cuda_cegb_lazy_cost_larger_.Resize(static_cast<size_t>(num_features_));
+  } else {
+    cuda_cegb_lazy_bitset_.Clear();
+    cuda_cegb_lazy_penalty_per_feature_.Clear();
+    cuda_cegb_lazy_cost_smaller_.Clear();
+    cuda_cegb_lazy_cost_larger_.Clear();
+    cegb_lazy_words_per_feature_ = 0;
+  }
+}
+
+void CUDABestSplitFinder::GetLeafBestSplitInfo(const int leaf_index, CUDASplitInfo* out) const {
+  CopyFromCUDADeviceToHost<CUDASplitInfo>(out, cuda_leaf_best_split_info_.RawDataReadOnly() + leaf_index,
+                                          1, __FILE__, __LINE__);
 }
 
 void CUDABestSplitFinder::MarkFeatureUsedInSplit(const int inner_feature_index) {
@@ -1143,21 +1186,40 @@ void CUDABestSplitFinder::FindBestSplitsForLeaf(
   const double smaller_leaf_constraint_max,
   const double larger_leaf_constraint_min,
   const double larger_leaf_constraint_max,
-  const bool synchronize) {
+  const bool synchronize,
+  const double smaller_monotone_penalty_factor,
+  const double larger_monotone_penalty_factor) {
   const bool is_smaller_leaf_valid = (num_data_in_smaller_leaf > min_data_in_leaf_ &&
     sum_hessians_in_smaller_leaf > min_sum_hessian_in_leaf_ &&
     smaller_leaf_below_max_depth);
   const bool is_larger_leaf_valid = (num_data_in_larger_leaf > min_data_in_leaf_ &&
     sum_hessians_in_larger_leaf > min_sum_hessian_in_leaf_ && larger_leaf_index >= 0 &&
     larger_leaf_below_max_depth);
+  if (cegb_has_lazy_) {
+    if (is_smaller_leaf_valid) {
+      LaunchComputeCEGBLazyCostKernel(smaller_leaf_splits, num_data_in_smaller_leaf,
+                                      cuda_cegb_lazy_cost_smaller_.RawData(), cuda_streams_[0]);
+    }
+    if (is_larger_leaf_valid) {
+      LaunchComputeCEGBLazyCostKernel(larger_leaf_splits, num_data_in_larger_leaf,
+                                      cuda_cegb_lazy_cost_larger_.RawData(), cuda_streams_[1]);
+    }
+  }
   if (grad_scale != nullptr && hess_scale != nullptr) {
     LaunchFindBestSplitsDiscretizedForLeafKernel(smaller_leaf_splits, larger_leaf_splits,
       smaller_leaf_index, larger_leaf_index, is_smaller_leaf_valid, is_larger_leaf_valid,
-      grad_scale, hess_scale, smaller_num_bits_in_histogram_bins, larger_num_bits_in_histogram_bins, num_data_in_smaller_leaf, num_data_in_larger_leaf);
+      grad_scale, hess_scale, smaller_num_bits_in_histogram_bins, larger_num_bits_in_histogram_bins,
+      num_data_in_smaller_leaf, num_data_in_larger_leaf,
+      smaller_leaf_constraint_min, smaller_leaf_constraint_max,
+      larger_leaf_constraint_min, larger_leaf_constraint_max,
+      smaller_monotone_penalty_factor, larger_monotone_penalty_factor);
   } else {
     LaunchFindBestSplitsForLeafKernel(smaller_leaf_splits, larger_leaf_splits,
-      smaller_leaf_index, larger_leaf_index, is_smaller_leaf_valid, is_larger_leaf_valid, num_data_in_smaller_leaf, num_data_in_larger_leaf,
-      smaller_leaf_constraint_min, smaller_leaf_constraint_max, larger_leaf_constraint_min, larger_leaf_constraint_max);
+      smaller_leaf_index, larger_leaf_index, is_smaller_leaf_valid, is_larger_leaf_valid,
+      num_data_in_smaller_leaf, num_data_in_larger_leaf,
+      smaller_leaf_constraint_min, smaller_leaf_constraint_max,
+      larger_leaf_constraint_min, larger_leaf_constraint_max,
+      smaller_monotone_penalty_factor, larger_monotone_penalty_factor);
   }
   global_timer.Start("CUDABestSplitFinder::LaunchSyncBestSplitForLeafKernel");
   LaunchSyncBestSplitForLeafKernel(smaller_leaf_index, larger_leaf_index, is_smaller_leaf_valid, is_larger_leaf_valid);

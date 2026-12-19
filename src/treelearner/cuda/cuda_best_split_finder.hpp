@@ -287,7 +287,9 @@ class CUDABestSplitFinder {
     const double smaller_leaf_constraint_max,
     const double larger_leaf_constraint_min,
     const double larger_leaf_constraint_max,
-    const bool synchronize = true);
+    const bool synchronize = true,
+    const double smaller_monotone_penalty_factor = 1.0,
+    const double larger_monotone_penalty_factor = 1.0);
 
   /*! \brief whether the batched per-level find+sync path supports the current
    *  configuration (shared-memory histograms, per-node masks only as level
@@ -808,18 +810,18 @@ class CUDABestSplitFinder {
   // cegb_penalty_feature_coupled vector. tradeoff/penalty_split are the scalar
   // config values. When all CEGB knobs are at their defaults this is a no-op.
   void SetCEGB(const std::vector<double>& cegb_penalty_feature_coupled,
+               const std::vector<double>& cegb_penalty_feature_lazy,
                const double cegb_tradeoff,
                const double cegb_penalty_split,
                const Dataset* train_data);
 
-  // Called by the tree learner right after a split is committed, with the inner
-  // feature index that was used. If the coupled penalty is active and this is the
-  // first time the feature is used in the model, the per-task coupled penalty for
-  // all tasks of this feature is zeroed and the device copy is refreshed. Mirrors
-  // CostEfficientGradientBoosting::UpdateLeafBestSplits' is_feature_used_in_split_
-  // bookkeeping (the per-task split-finding penalty), but NOT the retroactive
-  // promotion of cached splits in already-existing leaves (see risk notes).
   void MarkFeatureUsedInSplit(const int inner_feature_index);
+
+  void MarkCEGBLazyFeatureUsed(const int inner_feature_index,
+                               const data_size_t* leaf_data_indices,
+                               const data_size_t num_data_in_leaf);
+
+  void GetLeafBestSplitInfo(const int leaf_index, CUDASplitInfo* out) const;
 
  private:
   void LaunchComputeForcedSplitKernel(
@@ -830,6 +832,12 @@ class CUDABestSplitFinder {
     CUDASplitInfo* out);
 
   void LaunchInvalidateLeafBestSplitKernel(const int left_leaf_index, const int right_leaf_index);
+
+  void LaunchComputeCEGBLazyCostKernel(
+    const CUDALeafSplitsStruct* leaf_splits,
+    const data_size_t num_data_in_leaf,
+    double* out_cost,
+    cudaStream_t stream);
 
   #define LaunchFindBestSplitsForLeafKernel_PARAMS \
     const CUDALeafSplitsStruct* smaller_leaf_splits, \
@@ -843,7 +851,9 @@ class CUDABestSplitFinder {
     const double smaller_leaf_constraint_min, \
     const double smaller_leaf_constraint_max, \
     const double larger_leaf_constraint_min, \
-    const double larger_leaf_constraint_max
+    const double larger_leaf_constraint_max, \
+    const double smaller_monotone_penalty_factor, \
+    const double larger_monotone_penalty_factor
 
   void LaunchFindBestSplitsForLeafKernel(LaunchFindBestSplitsForLeafKernel_PARAMS);
 
@@ -875,7 +885,13 @@ class CUDABestSplitFinder {
   const uint8_t smaller_num_bits_in_histogram_bins, \
   const uint8_t larger_num_bits_in_histogram_bins, \
   const data_size_t global_num_data_in_smaller_leaf, \
-  const data_size_t global_num_data_in_larger_leaf
+  const data_size_t global_num_data_in_larger_leaf, \
+  const double smaller_leaf_constraint_min, \
+  const double smaller_leaf_constraint_max, \
+  const double larger_leaf_constraint_min, \
+  const double larger_leaf_constraint_max, \
+  const double smaller_monotone_penalty_factor, \
+  const double larger_monotone_penalty_factor
 
   void LaunchFindBestSplitsDiscretizedForLeafKernel(LaunchFindBestSplitsDiscretizedForLeafKernel_PARAMS);
 
@@ -1253,6 +1269,14 @@ class CUDABestSplitFinder {
   // device per-task coupled penalty (length num_tasks_); nullptr-equivalent when
   // cegb_use_ is false.
   CUDAVector<double> cuda_task_cegb_penalty_;
+  // CEGB lazy per-(feature, row) tracking state.
+  bool cegb_has_lazy_ = false;
+  size_t cegb_lazy_words_per_feature_ = 0;
+  std::vector<double> cegb_penalty_feature_lazy_;
+  CUDAVector<uint32_t> cuda_cegb_lazy_bitset_;
+  CUDAVector<double> cuda_cegb_lazy_penalty_per_feature_;
+  CUDAVector<double> cuda_cegb_lazy_cost_smaller_;
+  CUDAVector<double> cuda_cegb_lazy_cost_larger_;
 };
 
 }  // namespace Falcata
