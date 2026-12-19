@@ -440,10 +440,20 @@ def default_diverse_specs(
     *,
     has_categoricals: bool = False,
     include_oblique: bool = True,
+    include_imbalanced: bool = False,
     preset: str = "standard",
     na_rate: float = 0.0,
+    n_rows: int = 0,
+    nfold: int = 5,
+    min_class_count: int = 0,
+    num_boost_round: int = 500,
+    early_stopping_rounds: int = 50,
 ) -> List[ModelSpec]:
-    """Return a curated diverse zoo of Falcata tree families from the C++ catalog (``FLC_EnsembleDiverseFamiliesEx``).
+    """Return a curated diverse zoo of Falcata tree families from the C++ catalog.
+
+    When ``n_rows > 0`` and training fold size ``round(n_rows * (nfold - 1) / nfold) < 5000``,
+    the C++ catalog (``FLC_EnsembleDiverseFamiliesAdaptive``) applies native small-N leaf and
+    regularization scaling and appends ``gbdt_small_n_fine``.
 
     Parameters
     ----------
@@ -453,10 +463,22 @@ def default_diverse_specs(
         Include TFDF-style ``cat_random_search`` categorical tree variants.
     include_oblique : bool, default=True
         Include ``ObliquePool`` sparse oblique tree variants (GBDT, Extra-Trees GBDT, ERT).
+    include_imbalanced : bool, default=False
+        Append imbalance-aware families (binary only).
     preset : {"fast", "standard", "automl"}, default="standard"
         Size of the candidate zoo (8, ~14, or ~24 distinct tree families).
     na_rate : float, default=0.0
         Observed missing-value fraction; when ``>= 0.01``, C++ appends ``missing_value_policy=local_imputation`` families.
+    n_rows : int, default=0
+        Dataset row count forwarded to C++ small-N scaling (``0`` disables scaling).
+    nfold : int, default=5
+        Number of CV folds for computing training fold size.
+    min_class_count : int, default=0
+        Smallest class count for capping leaf size on small classification datasets.
+    num_boost_round : int, default=500
+        Ensemble default boost rounds for small-N GBDT round scaling.
+    early_stopping_rounds : int, default=50
+        Ensemble default early stopping patience for small-N GBDT patience scaling.
     """
     if task not in ("binary", "regression"):
         raise ValueError(f"task must be 'binary' or 'regression', got {task!r}")
@@ -464,13 +486,18 @@ def default_diverse_specs(
         raise ValueError(f"preset must be 'fast', 'standard', or 'automl', got {preset!r}")
     out_len = ctypes.c_int64(0)
     _safe_call(
-        _LIB.FLC_EnsembleDiverseFamiliesEx(
+        _LIB.FLC_EnsembleDiverseFamiliesAdaptive(
             _c_str(task),
             _c_str(preset),
             ctypes.c_int(1 if has_categoricals else 0),
             ctypes.c_int(1 if include_oblique else 0),
-            ctypes.c_int(0),
+            ctypes.c_int(1 if include_imbalanced else 0),
             ctypes.c_double(float(na_rate)),
+            ctypes.c_int64(int(n_rows)),
+            ctypes.c_int(int(nfold)),
+            ctypes.c_int64(int(min_class_count)),
+            ctypes.c_int(int(num_boost_round)),
+            ctypes.c_int(int(early_stopping_rounds)),
             ctypes.c_int64(0),
             ctypes.byref(out_len),
             None,
@@ -478,13 +505,18 @@ def default_diverse_specs(
     )
     buf = ctypes.create_string_buffer(int(out_len.value))
     _safe_call(
-        _LIB.FLC_EnsembleDiverseFamiliesEx(
+        _LIB.FLC_EnsembleDiverseFamiliesAdaptive(
             _c_str(task),
             _c_str(preset),
             ctypes.c_int(1 if has_categoricals else 0),
             ctypes.c_int(1 if include_oblique else 0),
-            ctypes.c_int(0),
+            ctypes.c_int(1 if include_imbalanced else 0),
             ctypes.c_double(float(na_rate)),
+            ctypes.c_int64(int(n_rows)),
+            ctypes.c_int(int(nfold)),
+            ctypes.c_int64(int(min_class_count)),
+            ctypes.c_int(int(num_boost_round)),
+            ctypes.c_int(int(early_stopping_rounds)),
             ctypes.c_int64(out_len.value),
             ctypes.byref(out_len),
             buf,
@@ -849,6 +881,7 @@ class DiverseEnsemble:
         cat_ctr_max_pairs: Union[int, str] = "auto",
         cat_ctr_priors: Union[str, Sequence[float]] = "auto",
         cat_high_card_threshold: int = 256,
+        small_n_scaling: bool = True,
     ):
         if task not in ("binary", "regression"):
             raise ValueError(f"task must be 'binary' or 'regression', got {task!r}")
@@ -944,8 +977,10 @@ class DiverseEnsemble:
             "auto" if isinstance(cat_ctr_priors, str) else tuple(float(p) for p in cat_ctr_priors)
         )
         self.cat_high_card_threshold = int(cat_high_card_threshold)
+        self.small_n_scaling = bool(small_n_scaling)
 
         self.specs_: List[ModelSpec] = []
+        self.small_n_applied_: bool = False
         self.minority_rate_: Optional[float] = None
         self.imbalance_applied_: bool = False
         self.cat_ctr_applied_: bool = False
@@ -1459,19 +1494,29 @@ class DiverseEnsemble:
         if self.imbalance_applied_ and "tail_bin_fraction" not in base_params:
             base_params["tail_bin_fraction"] = 0.2
 
+        self.small_n_applied_ = False
         if self.specs_input is not None:
             self.specs_ = list(self.specs_input)
         else:
             catalog_na_rate = 0.0 if "missing_value_policy" in base_params else self.na_rate_
+            min_cls_n = 0
+            if self.task == "binary" and n_rows > 0:
+                n_pos = int(np.sum(y_arr > 0.5))
+                min_cls_n = min(n_pos, n_rows - n_pos)
             self.specs_ = default_diverse_specs(
                 task=self.task,
                 has_categoricals=has_cats,
                 include_oblique=self.include_oblique,
+                include_imbalanced=self.imbalance_applied_,
                 preset=self.preset,
                 na_rate=catalog_na_rate,
+                n_rows=n_rows if self.small_n_scaling else 0,
+                nfold=self.nfold,
+                min_class_count=min_cls_n,
+                num_boost_round=self.num_boost_round,
+                early_stopping_rounds=self.early_stopping_rounds,
             )
-            if self.imbalance_applied_:
-                self.specs_.extend(imbalanced_diverse_specs(preset=self.preset))
+            self.small_n_applied_ = any(sp.name == "gbdt_small_n_fine" for sp in self.specs_)
             lin_obj = (
                 str(base_params.get("objective", "binary" if self.task == "binary" else "regression")).strip().lower()
             )

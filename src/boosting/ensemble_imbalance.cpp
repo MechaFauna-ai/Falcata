@@ -374,6 +374,85 @@ std::vector<Family> ImbalancedFamilies(const std::string& preset) {
   return f;
 }
 
+void ApplySmallNScaling(std::vector<Family>* families,
+                        int64_t n_rows,
+                        int nfold,
+                        int64_t min_class_count,
+                        int default_num_boost_round,
+                        int default_early_stopping_rounds) {
+  if (families == nullptr || n_rows <= 0 || nfold < 2) {
+    return;
+  }
+  const int64_t fold_n = std::max<int64_t>(
+      1, static_cast<int64_t>(std::llround(static_cast<double>(n_rows) * static_cast<double>(nfold - 1) /
+                                           static_cast<double>(nfold))));
+  if (fold_n >= 5000) {
+    return;
+  }
+  const double leaf_scale = std::max(0.15, std::min(1.0, static_cast<double>(fold_n) / 5000.0));
+  int max_mdl = -1;
+  if (min_class_count > 0) {
+    const int64_t min_cls_fold = std::max<int64_t>(
+        1, static_cast<int64_t>(std::llround(static_cast<double>(min_class_count) * static_cast<double>(nfold - 1) /
+                                             static_cast<double>(nfold))));
+    max_mdl = std::max(2, static_cast<int>(static_cast<double>(min_cls_fold) * 0.25));
+  }
+
+  for (auto& fam : *families) {
+    bool is_gbdt = true;
+    bool is_linear = false;
+    int mdl_idx = -1;
+    bool has_msh = false;
+    for (size_t i = 0; i < fam.params.size(); ++i) {
+      const std::string key(fam.params[i].key);
+      if (key == "boosting") {
+        is_gbdt = (fam.params[i].value == "gbdt");
+      } else if (key == "linear_tree") {
+        is_linear = (fam.params[i].value == "true");
+      } else if (key == "min_data_in_leaf") {
+        mdl_idx = static_cast<int>(i);
+      } else if (key == "min_sum_hessian_in_leaf") {
+        has_msh = true;
+      }
+    }
+    const int orig_mdl = (mdl_idx >= 0) ? std::stoi(fam.params[static_cast<size_t>(mdl_idx)].value) : 20;
+    const int mdl_floor = is_linear ? 10 : 2;
+    int new_mdl = std::max(
+        mdl_floor, std::min(orig_mdl, static_cast<int>(std::llround(static_cast<double>(orig_mdl) * leaf_scale))));
+    if (max_mdl > 0 && !is_linear) {
+      new_mdl = std::max(2, std::min(new_mdl, max_mdl));
+    }
+    if (mdl_idx >= 0) {
+      fam.params[static_cast<size_t>(mdl_idx)] = Int("min_data_in_leaf", new_mdl);
+    } else {
+      fam.params.push_back(Int("min_data_in_leaf", new_mdl));
+    }
+    if (!has_msh) {
+      fam.params.push_back(Num("min_sum_hessian_in_leaf", 1e-4));
+    }
+    if (is_gbdt) {
+      if (fam.num_boost_round < 0 && default_num_boost_round == 500) {
+        fam.num_boost_round = 1000;
+      }
+      if (fam.early_stopping_rounds < 0 && default_early_stopping_rounds > 0 && default_early_stopping_rounds < 50) {
+        fam.early_stopping_rounds = 50;
+      }
+    }
+  }
+
+  const int fine_mdl = std::max(2, std::min(5, max_mdl > 0 ? max_mdl : 5));
+  const int fine_rounds = (default_num_boost_round == 500) ? 1500 : default_num_boost_round;
+  const int fine_es = (default_early_stopping_rounds >= 30 && default_early_stopping_rounds < 60)
+                          ? 60
+                          : default_early_stopping_rounds;
+  families->push_back(
+      {"gbdt_small_n_fine",
+       {Str("boosting", "gbdt"), Int("max_depth", 8), Int("num_leaves", 63), Num("learning_rate", 0.025),
+        Num("feature_fraction", 0.85), Int("min_data_in_leaf", fine_mdl), Num("min_sum_hessian_in_leaf", 1e-4),
+        Num("lambda_l2", 0.5)},
+       RowMultPolicy::kAll, 1.0, false, false, fine_rounds, fine_es});
+}
+
 std::string SerializeFamiliesJSON(const std::vector<Family>& fams) {
   std::ostringstream os;
   os.precision(17);
@@ -406,12 +485,17 @@ std::string ImbalancedEnsembleFamiliesJSON(const std::string& preset) {
   return SerializeFamiliesJSON(ImbalancedFamilies(preset));
 }
 
-std::string DiverseEnsembleFamiliesJSON(const std::string& task,
-                                        const std::string& preset,
-                                        bool has_categoricals,
-                                        bool include_oblique,
-                                        bool include_imbalanced,
-                                        double na_rate) {
+std::string DiverseEnsembleFamiliesAdaptiveJSON(const std::string& task,
+                                                const std::string& preset,
+                                                bool has_categoricals,
+                                                bool include_oblique,
+                                                bool include_imbalanced,
+                                                int64_t n_rows,
+                                                int nfold,
+                                                int64_t min_class_count,
+                                                int default_num_boost_round,
+                                                int default_early_stopping_rounds,
+                                                double na_rate) {
   std::vector<Family> fams = StandardFamilies(task, preset, has_categoricals, include_oblique, na_rate);
   if (include_imbalanced) {
     if (task != "binary") {
@@ -420,7 +504,18 @@ std::string DiverseEnsembleFamiliesJSON(const std::string& task,
     std::vector<Family> imb = ImbalancedFamilies(preset);
     fams.insert(fams.end(), imb.begin(), imb.end());
   }
+  ApplySmallNScaling(&fams, n_rows, nfold, min_class_count, default_num_boost_round, default_early_stopping_rounds);
   return SerializeFamiliesJSON(fams);
+}
+
+std::string DiverseEnsembleFamiliesJSON(const std::string& task,
+                                        const std::string& preset,
+                                        bool has_categoricals,
+                                        bool include_oblique,
+                                        bool include_imbalanced,
+                                        double na_rate) {
+  return DiverseEnsembleFamiliesAdaptiveJSON(task, preset, has_categoricals, include_oblique, include_imbalanced, 0, 5,
+                                             0, 500, 50, na_rate);
 }
 
 std::string LinearEnsembleFamiliesJSON(const std::string& task,
