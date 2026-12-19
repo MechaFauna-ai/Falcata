@@ -211,20 +211,26 @@ inline void FitPlattCalibration(const double* z,
   double a = 1.0;
   double b = 0.0;
   const int nthreads = EffectiveSelectorThreads(num_threads);
-  // Not const: MSVC (C2326) cannot capture a const local used only in an OpenMP clause inside a lambda.
-  int eff_threads = (n_rows >= 4096) ? nthreads : 1;
+  const int eff_threads = (n_rows >= 4096) ? nthreads : 1;
 
   auto eval_loss = [&](double ca, double cb) -> double {
     double sl = 0.0;
     double sw = 0.0;
-    #pragma omp parallel for num_threads(eff_threads) schedule(static) reduction(+:sl, sw)
-    for (int64_t i = 0; i < n_rows; ++i) {
-      const double wi = (sample_weight != nullptr) ? sample_weight[i] : 1.0;
-      const double yi = (y[i] > 0.0) ? 1.0 : 0.0;
-      const double s = ca * z[i] + cb;
-      const double sp = (s >= 0.0) ? (s + std::log1p(std::exp(-s))) : std::log1p(std::exp(s));
-      sl += wi * (sp - yi * s);
-      sw += wi;
+    // MSVC (C2326) rejects a combined `parallel for` inside a lambda that uses a
+    // captured local in its clauses; use a lambda-local copy and split the
+    // construct, as the other selector lambdas do.
+    const int lt = eff_threads;
+    #pragma omp parallel num_threads(lt)
+    {
+      #pragma omp for schedule(static) reduction(+:sl, sw)
+      for (int64_t i = 0; i < n_rows; ++i) {
+        const double wi = (sample_weight != nullptr) ? sample_weight[i] : 1.0;
+        const double yi = (y[i] > 0.0) ? 1.0 : 0.0;
+        const double s = ca * z[i] + cb;
+        const double sp = (s >= 0.0) ? (s + std::log1p(std::exp(-s))) : std::log1p(std::exp(s));
+        sl += wi * (sp - yi * s);
+        sw += wi;
+      }
     }
     return (sw > 0.0) ? (sl / sw) : 0.0;
   };
@@ -734,8 +740,7 @@ inline void FitNonNegativeLogisticCore(const double* X,
   const size_t M = static_cast<size_t>(n_models);
   const double inv_w = 1.0 / sum_w;
   const int64_t eff_rows = n_rows - (skip_end - skip_start);
-  // Not const: see FitPlattCalibration (MSVC C2326 with OpenMP clauses in lambdas).
-  int eff_threads = (nthreads > 1 && eff_rows >= 4096) ? nthreads : 1;
+  const int eff_threads = (nthreads > 1 && eff_rows >= 4096) ? nthreads : 1;
 
   std::vector<double> w(M, 1.0 / static_cast<double>(M));
   double b = fit_intercept ? init_b : 0.0;
