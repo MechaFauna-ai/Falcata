@@ -5,7 +5,7 @@ change, upgrade notes and measurements, are on the
 [releases page](https://github.com/MechaFauna-ai/Falcata/releases). Dates are
 the dates each version was published on [PyPI](https://pypi.org/project/falcata/#history).
 
-## [1.4.0] - Unreleased
+## [1.4.0] - 2026-12-19
 
 - Native single-GPU diverse-tree ensembling and AutoML (`DiverseEnsemble`,
   `CUDAEnsembleTrainer`, `FLC_EnsembleSelectAndMerge`) with CatBoost-style
