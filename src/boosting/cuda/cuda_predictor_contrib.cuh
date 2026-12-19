@@ -504,26 +504,38 @@ __global__ void PredictContribKernel(const DeviceForestView<TThr> forest, const 
           d -= 1;
         }
         const int next_d = d + 1;
-        // the hot child is walked first (pushed last), then the cold one, as the CPU recursion does
-        const int64_t t_cold = static_cast<int64_t>(top++) * 32;
-        f_node[t_cold] = cold;
-        f_zero[t_cold] = __dmul_rn(cold_zero_fraction, incoming_zero_fraction);
-        f_feat_one[t_cold] = PackFeatOne(split_feature, false);
-        if (USE_SMEM_PATH) {
-          f_parent_depth[t_cold] = (static_cast<uint32_t>(own) << 16) | static_cast<uint32_t>(next_d);
-        } else {
-          f_parent[t_cold] = own;
-          f_depth[t_cold] = next_d;
+        // the hot child is walked first (pushed last), then the cold one, as
+        // the CPU recursion does; like Tree::TreeSHAPImpl, a child the path
+        // reaches with zero weight (zero cover) is not walked at all
+        const double cold_zf =
+            __dmul_rn(cold_zero_fraction, incoming_zero_fraction);
+        const double hot_zf =
+            __dmul_rn(hot_zero_fraction, incoming_zero_fraction);
+        if (cold_zf > 0.0) {
+          const int64_t t_cold = static_cast<int64_t>(top++) * 32;
+          f_node[t_cold] = cold;
+          f_zero[t_cold] = cold_zf;
+          f_feat_one[t_cold] = PackFeatOne(split_feature, false);
+          if (USE_SMEM_PATH) {
+            f_parent_depth[t_cold] = (static_cast<uint32_t>(own) << 16) |
+                                     static_cast<uint32_t>(next_d);
+          } else {
+            f_parent[t_cold] = own;
+            f_depth[t_cold] = next_d;
+          }
         }
-        const int64_t t_hot = static_cast<int64_t>(top++) * 32;
-        f_node[t_hot] = hot;
-        f_zero[t_hot] = __dmul_rn(hot_zero_fraction, incoming_zero_fraction);
-        f_feat_one[t_hot] = PackFeatOne(split_feature, incoming_one_is_one);
-        if (USE_SMEM_PATH) {
-          f_parent_depth[t_hot] = (static_cast<uint32_t>(own) << 16) | static_cast<uint32_t>(next_d);
-        } else {
-          f_parent[t_hot] = own;
-          f_depth[t_hot] = next_d;
+        if (hot_zf > 0.0 || incoming_one_is_one) {
+          const int64_t t_hot = static_cast<int64_t>(top++) * 32;
+          f_node[t_hot] = hot;
+          f_zero[t_hot] = hot_zf;
+          f_feat_one[t_hot] = PackFeatOne(split_feature, incoming_one_is_one);
+          if (USE_SMEM_PATH) {
+            f_parent_depth[t_hot] = (static_cast<uint32_t>(own) << 16) |
+                                    static_cast<uint32_t>(next_d);
+          } else {
+            f_parent[t_hot] = own;
+            f_depth[t_hot] = next_d;
+          }
         }
       }
     }
@@ -849,18 +861,33 @@ __global__ void PredictContribWarpKernel(const DeviceForestView<TThr> forest, co
           p_feat_one[own + lane] = my_packed;
         }
         const int next_d = d + 1;
+        // like Tree::TreeSHAPImpl, a child the path reaches with zero weight
+        // (zero cover) is not walked at all; both conditions are warp-uniform
+        // (incoming_zero_fraction is broadcast), so top stays uniform
+        const double cold_zf =
+            __dmul_rn(cold_zero_fraction, incoming_zero_fraction);
+        const double hot_zf =
+            __dmul_rn(hot_zero_fraction, incoming_zero_fraction);
+        const bool push_cold = cold_zf > 0.0;
+        const bool push_hot = hot_zf > 0.0 || incoming_one_is_one;
         if (lane == 0) {
           const uint32_t child_pd = (static_cast<uint32_t>(own) << 16) | static_cast<uint32_t>(next_d);
-          f_node[top] = cold;
-          f_zero[top] = __dmul_rn(cold_zero_fraction, incoming_zero_fraction);
-          f_feat_one[top] = PackFeatOne(split_feature, false);
-          f_parent_depth[top] = child_pd;
-          f_node[top + 1] = hot;
-          f_zero[top + 1] = __dmul_rn(hot_zero_fraction, incoming_zero_fraction);
-          f_feat_one[top + 1] = PackFeatOne(split_feature, incoming_one_is_one);
-          f_parent_depth[top + 1] = child_pd;
+          int slot = top;
+          if (push_cold) {
+            f_node[slot] = cold;
+            f_zero[slot] = cold_zf;
+            f_feat_one[slot] = PackFeatOne(split_feature, false);
+            f_parent_depth[slot] = child_pd;
+            ++slot;
+          }
+          if (push_hot) {
+            f_node[slot] = hot;
+            f_zero[slot] = hot_zf;
+            f_feat_one[slot] = PackFeatOne(split_feature, incoming_one_is_one);
+            f_parent_depth[slot] = child_pd;
+          }
         }
-        top += 2;
+        top += static_cast<int>(push_cold) + static_cast<int>(push_hot);
         __syncwarp();
       }
     }

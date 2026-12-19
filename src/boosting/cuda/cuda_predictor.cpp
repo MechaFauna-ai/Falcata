@@ -310,7 +310,11 @@ class CUDAPackedForest {
           const int lc = left[i] >= 0 ? P::NodeCount(t, left[i]) : P::LeafCount(t, ~left[i]);
           const int rc = right[i] >= 0 ? P::NodeCount(t, right[i]) : P::LeafCount(t, ~right[i]);
           const double w = static_cast<double>(ic);
-          node_zero_frac.push_back(double2{static_cast<double>(lc) / w, static_cast<double>(rc) / w});
+          // A zero-count node gives its children zero weight, not undefined
+          // fractions.
+          node_zero_frac.push_back(
+              double2{w > 0.0 ? static_cast<double>(lc) / w : 0.0,
+                      w > 0.0 ? static_cast<double>(rc) / w : 0.0});
           if (ic <= 0 || lc <= 0 || rc <= 0) {
             tree_zero_cover = true;
           }
