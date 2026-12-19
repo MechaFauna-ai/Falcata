@@ -60,6 +60,8 @@ jobs:
           && github.ref == 'refs/heads/master'
         uses: actions/configure-pages@983d7736d9b0ae728b81ab479565c72886d7745b  # v5
       - name: Build site with strict validation
+        env:
+          GA_MEASUREMENT_ID: ${{ vars.GA_MEASUREMENT_ID }}
         run: |
           mkdocs build --strict
           python - <<'PY'

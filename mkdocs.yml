@@ -5,7 +5,9 @@ site_url: https://docs.mechafauna.ai/Falcata/
 repo_name: MechaFauna-ai/Falcata
 repo_url: https://github.com/MechaFauna-ai/Falcata
 edit_uri: edit/master/docs/
-copyright: Copyright &copy; MechaFauna &amp; Falcata contributors. MIT License.
+copyright: >-
+  Copyright &copy; MechaFauna &amp; Falcata contributors. MIT License.
+  &middot; <a href="#__consent">Change cookie settings</a>
 
 docs_dir: docs
 site_dir: site
@@ -77,6 +79,21 @@ extra_javascript:
   - javascripts/katex.js
 
 extra:
+  analytics:
+    provider: google
+    property: !ENV [GA_MEASUREMENT_ID, ""]
+  consent:
+    title: Analytics preferences
+    description: >-
+      We use Google Analytics to understand which documentation pages are
+      helpful. Nothing loads unless you accept, and you can change your choice
+      at any time from the footer.
+    actions:
+      - accept
+      - reject
+      - manage
+    cookies:
+      analytics: Google Analytics
   social:
     - icon: fontawesome/solid/globe
       link: https://mechafauna.ai
