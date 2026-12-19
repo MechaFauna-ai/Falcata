@@ -69,6 +69,12 @@ theme:
 
 extra_css:
   - stylesheets/mechafauna.css
+  - https://cdn.jsdelivr.net/npm/katex@0.16.21/dist/katex.min.css
+
+extra_javascript:
+  - https://cdn.jsdelivr.net/npm/katex@0.16.21/dist/katex.min.js
+  - https://cdn.jsdelivr.net/npm/katex@0.16.21/dist/contrib/auto-render.min.js
+  - javascripts/katex.js
 
 extra:
   social:
@@ -92,6 +98,8 @@ markdown_extensions:
   - toc:
       permalink: true
       toc_depth: 3
+  - pymdownx.arithmatex:
+      generic: true
   - pymdownx.details
   - pymdownx.highlight:
       anchor_linenums: true
