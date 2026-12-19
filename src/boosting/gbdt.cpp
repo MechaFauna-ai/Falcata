@@ -34,6 +34,7 @@
 
 #ifdef USE_CUDA
 #include <cuda_runtime.h>
+#include <Falcata/cuda/cuda_bagging.hpp>
 #include <Falcata/cuda/cuda_row_mult.hpp>
 #include <Falcata/cuda/cuda_tree.hpp>
 #include "../treelearner/cost_effective_gradient_boosting.hpp"
@@ -301,7 +302,7 @@ void GBDT::Init(const Config* config, const Dataset* train_data, const Objective
   is_constant_hessian_ = GetIsConstHessian(objective_function);
 
   boosting_on_gpu_ = objective_function_ != nullptr && objective_function_->IsCUDAObjective() &&
-                     !data_sample_strategy_->IsHessianChange();  // for sample strategy with Hessian change, fall back to boosting on CPU
+                     (!data_sample_strategy_->IsHessianChange() || data_sample_strategy_->SupportsCUDABagging());
 
   tree_learner_ = std::unique_ptr<TreeLearner>(TreeLearner::CreateTreeLearner(config_->tree_learner, config_->device_type,
                                                                               config_.get(), boosting_on_gpu_));
@@ -491,6 +492,12 @@ void GBDT::CheckTreesPerGradient(const Config& config) {
   if (config.tree_mode == std::string("vector_leaf")) {
     Log::Fatal("trees_per_gradient > 1 is not supported with tree_mode=vector_leaf");
   }
+  if (config.langevin) {
+    Log::Fatal("trees_per_gradient > 1 is not supported with langevin=true");
+  }
+  if (config.model_shrink_rate > 0.0) {
+    Log::Fatal("trees_per_gradient > 1 is not supported with model_shrink_rate > 0");
+  }
   // only what draws anew for every tree whatever the data holds counts: the class-wise bagging fractions act on
   // binary labels alone, and a fixed honest separation is the same for every tree
   const bool class_bagged = config.objective == std::string("binary") &&
@@ -516,7 +523,8 @@ void GBDT::Boosting() {
   if (objective_function_ == nullptr) {
     Log::Fatal("No objective function provided");
   }
-  if (data_sample_strategy_ != nullptr && data_sample_strategy_->RowMultHasGt1()) {
+  if (data_sample_strategy_ != nullptr &&
+      (data_sample_strategy_->RowMultHasGt1() || data_sample_strategy_->IsHessianChange())) {
     objective_function_->InvalidateConstHessCache();
   }
   // objective function will calculate gradients and hessians
@@ -600,6 +608,78 @@ void GBDT::ApplyRowMultToGradients(score_t* gradients, score_t* hessians) {
   #endif  // USE_CUDA
   ApplyRowMultToGradHessCPU(data_sample_strategy_->effective_host_row_mult(), num_data_,
                             first_active, num_planes, gradients, hessians);
+}
+
+void GBDT::ApplyLangevinNoise(score_t* gradients) {
+  if (config_ == nullptr || !config_->langevin || num_data_ <= 0) {
+    return;
+  }
+  const double noise_std = std::sqrt(2.0 / (shrinkage_rate_ * config_->diffusion_temperature));
+  const int num_planes = NumOutputPerIteration();
+  #ifdef USE_CUDA
+  if (boosting_on_gpu_) {
+    CUDALangevinAddNoise(num_data_, num_planes, noise_std, iter_, config_->seed, gradients);
+    return;
+  }
+  #endif  // USE_CUDA
+  const uint32_t u_seed = static_cast<uint32_t>(config_->seed);
+  const uint32_t u_iter = static_cast<uint32_t>(iter_);
+  const int64_t total = static_cast<int64_t>(num_data_) * static_cast<int64_t>(num_planes);
+  #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static)
+  for (int64_t idx = 0; idx < total; ++idx) {
+    const int plane = static_cast<int>(idx / num_data_);
+    const data_size_t row = static_cast<data_size_t>(idx - static_cast<int64_t>(plane) * num_data_);
+    const RowMultU32x4 rand = RowMultPhilox10Host(
+        {static_cast<uint32_t>(row), u_iter, static_cast<uint32_t>(plane), 0x4C414E47u},
+        u_seed, 0x9E3779B9u);
+    const double u1 = (static_cast<double>(rand.x >> 8) + 0.5) * 5.9604644775390625e-08;
+    const double u2 = static_cast<double>(rand.y >> 8) * 5.9604644775390625e-08;
+    const double z = std::sqrt(-2.0 * std::log(u1)) * std::cos(6.28318530717958647692 * u2);
+    gradients[idx] += static_cast<score_t>(noise_std * z);
+  }
+}
+
+void GBDT::ScaleExistingModel(const double factor) {
+  for (auto& tree : models_) {
+    tree->Shrinkage(factor);
+  }
+  const int num_outputs = NumOutputPerIteration();
+  for (int cur_tree_id = 0; cur_tree_id < num_outputs; ++cur_tree_id) {
+    train_score_updater_->MultiplyScore(factor, cur_tree_id);
+    for (auto& score_updater : valid_score_updater_) {
+      score_updater->MultiplyScore(factor, cur_tree_id);
+    }
+    if (cur_tree_id < static_cast<int>(boost_from_average_bias_.size()) &&
+        cur_tree_id < static_cast<int>(models_.size())) {
+      const double bias = boost_from_average_bias_[cur_tree_id];
+      if (std::fabs(bias) > kEpsilon) {
+        const double delta_bias = bias * (1.0 - factor);
+        models_[cur_tree_id]->AddBias(delta_bias);
+        train_score_updater_->AddScore(delta_bias, cur_tree_id);
+        for (auto& score_updater : valid_score_updater_) {
+          score_updater->AddScore(delta_bias, cur_tree_id);
+        }
+      }
+    }
+  }
+  InvalidateFlatForest();
+}
+
+double GBDT::ApplyModelShrinkage() {
+  if (config_ == nullptr || config_->model_shrink_rate <= 0.0 || iter_ <= 0 || models_.empty()) {
+    return 1.0;
+  }
+  if (train_score_updater_->has_init_score()) {
+    Log::Fatal("model_shrink_rate > 0 is not supported with external init_score");
+  }
+  const double shrink_factor = (config_->model_shrink_mode == std::string("decreasing"))
+      ? (1.0 - config_->model_shrink_rate / static_cast<double>(iter_))
+      : (1.0 - shrinkage_rate_ * config_->model_shrink_rate);
+  if (shrink_factor <= 0.0 || shrink_factor >= 1.0) {
+    return 1.0;
+  }
+  ScaleExistingModel(shrink_factor);
+  return shrink_factor;
 }
 
 void GBDT::Train(int snapshot_freq, const std::string& model_output_path) {
@@ -806,15 +886,25 @@ bool GBDT::TrainOneIter(const score_t* gradients, const score_t* hessians) {
     Log::Fatal("trees_per_gradient > 1 is not supported with a custom objective: it would ignore the gradients passed in");
   }
   std::vector<double> init_scores(num_tree_per_iteration_, 0.0);
+  const double applied_shrink_factor = ApplyModelShrinkage();
   // boosting first
   if (gradients == nullptr || hessians == nullptr) {
     // under trees_per_gradient > 1 the iterations of a batch share the gradients of its first
     if (gradient_batch_left_ == 0 || config_->trees_per_gradient == 1) {
       for (int cur_tree_id = 0; cur_tree_id < num_tree_per_iteration_; ++cur_tree_id) {
         init_scores[cur_tree_id] = BoostFromAverage(cur_tree_id, true);
+        if (models_.empty() && std::fabs(init_scores[cur_tree_id]) > kEpsilon) {
+          if (static_cast<int>(boost_from_average_bias_.size()) < num_tree_per_iteration_) {
+            boost_from_average_bias_.assign(static_cast<size_t>(num_tree_per_iteration_), 0.0);
+          }
+          boost_from_average_bias_[cur_tree_id] = init_scores[cur_tree_id];
+        }
       }
       Boosting();
       CheckGradientNormForDivergence(gradients_pointer_);
+      if (config_->langevin) {
+        ApplyLangevinNoise(gradients_pointer_);
+      }
       gradient_batch_left_ = config_->trees_per_gradient;
     }
     gradients = gradients_pointer_;
@@ -839,9 +929,15 @@ bool GBDT::TrainOneIter(const score_t* gradients, const score_t* hessians) {
                    std::to_string(num_negative).c_str(), config_->quant_mode.c_str());
       }
     }
-    if (data_sample_strategy_->IsHessianChange()) {
-      // need to copy customized gradients when using GOSS
-      int64_t total_size = static_cast<int64_t>(num_data_) * num_tree_per_iteration_;
+    if (data_sample_strategy_->IsHessianChange() || config_->langevin) {
+      // copy customized gradients when GOSS/MVS or Langevin modifies buffers in place
+      const int64_t total_size = static_cast<int64_t>(num_data_) * num_tree_per_iteration_;
+      if (static_cast<int64_t>(gradients_.size()) < total_size) {
+        gradients_.resize(static_cast<size_t>(total_size));
+        hessians_.resize(static_cast<size_t>(total_size));
+        gradients_pointer_ = gradients_.data();
+        hessians_pointer_ = hessians_.data();
+      }
       #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static)
       for (int64_t i = 0; i < total_size; ++i) {
         gradients_[i] = gradients[i];
@@ -851,6 +947,9 @@ bool GBDT::TrainOneIter(const score_t* gradients, const score_t* hessians) {
       CHECK_EQ(hessians_pointer_, hessians_.data());
       gradients = gradients_pointer_;
       hessians = hessians_pointer_;
+      if (config_->langevin) {
+        ApplyLangevinNoise(gradients_pointer_);
+      }
     }
   }
 
@@ -879,7 +978,10 @@ bool GBDT::TrainOneIter(const score_t* gradients, const score_t* hessians) {
 
   // bagging logic
   if (!config_->bagging_by_query) {
-    data_sample_strategy_->Bagging(iter_, tree_learner_.get(), gradients_.data(), hessians_.data());
+    data_sample_strategy_->Bagging(
+        iter_, tree_learner_.get(),
+        boosting_on_gpu_ ? gradients_pointer_ : gradients_.data(),
+        boosting_on_gpu_ ? hessians_pointer_ : hessians_.data());
   }
   const bool is_use_subset = data_sample_strategy_->is_use_subset();
   const data_size_t bag_data_cnt = data_sample_strategy_->bag_data_cnt();
@@ -911,7 +1013,11 @@ bool GBDT::TrainOneIter(const score_t* gradients, const score_t* hessians) {
 
 #ifdef USE_CUDA
   if (!custom_objective && MulticlassConcurrentUsable()) {
-    return TrainOneIterMulticlassConcurrent(gradients, hessians, &init_scores);
+    const bool done = TrainOneIterMulticlassConcurrent(gradients, hessians, &init_scores);
+    if (done && applied_shrink_factor != 1.0 && models_.size() >= static_cast<size_t>(num_tree_per_iteration_)) {
+      ScaleExistingModel(1.0 / applied_shrink_factor);
+    }
+    return done;
   }
   if (multiclass_trainer_ != nullptr) {
     multiclass_trainer_.reset();
@@ -957,6 +1063,8 @@ bool GBDT::TrainOneIter(const score_t* gradients, const score_t* hessians) {
       if (objective_function_ != nullptr) {
         ObjectiveFunction::CUDAPrecomputedGradMinMax mm;
         if (!data_sample_strategy_->HasRowMult() &&
+            !data_sample_strategy_->IsHessianChange() &&
+            !config_->langevin &&
             objective_function_->GetPrecomputedGradMinMax(cur_tree_id, &mm) &&
             mm.for_gradients == grad && mm.for_hessians == hess && mm.num_data == num_data_) {
           tree_learner_->SetPrecomputedGradMinMax(
@@ -1017,6 +1125,9 @@ bool GBDT::TrainOneIter(const score_t* gradients, const score_t* hessians) {
     if (models_.size() > static_cast<size_t>(num_tree_per_iteration_)) {
       for (int cur_tree_id = 0; cur_tree_id < num_tree_per_iteration_; ++cur_tree_id) {
         models_.pop_back();
+      }
+      if (applied_shrink_factor != 1.0) {
+        ScaleExistingModel(1.0 / applied_shrink_factor);
       }
     } else {
       // The first iteration's constant trees stay as the model's starting score. Count
@@ -1346,10 +1457,14 @@ bool GBDT::VectorTrainOneIter() {
   // bagging is index-based on CUDA (is_use_subset is always false), so the
   // gradient buffers are never re-packed. GOSS, query bagging and balanced
   // bagging are gated off by the config layer.
+  const double applied_shrink_factor = ApplyModelShrinkage();
   Boosting();
-  const score_t* gradients = gradients_pointer_;
+  score_t* gradients = gradients_pointer_;
   const score_t* hessians = hessians_pointer_;
   CheckGradientNormForDivergence(gradients);
+  if (config_->langevin) {
+    ApplyLangevinNoise(gradients);
+  }
 
   // bagging: draw this iteration's row subset and hand it to the tree
   // learner's data partition (every target's histogram plane reads the same
@@ -1363,6 +1478,7 @@ bool GBDT::VectorTrainOneIter() {
     if (objective_function_ != nullptr) {
       ObjectiveFunction::CUDAPrecomputedGradMinMax mm0;
       const bool has_plane0 =
+          !config_->langevin &&
           objective_function_->GetPrecomputedGradMinMax(0, &mm0) &&
           mm0.for_gradients == gradients &&
           mm0.for_hessians == hessians &&
@@ -1412,6 +1528,9 @@ bool GBDT::VectorTrainOneIter() {
     Log::Warning("Stopped training because there are no more leaves that meet the split requirements");
     if (models_.size() > 1) {
       models_.pop_back();
+      if (applied_shrink_factor != 1.0) {
+        ScaleExistingModel(1.0 / applied_shrink_factor);
+      }
     } else {
       ++iter_;  // the kept first iteration counts, as in TrainOneIter
     }
@@ -1854,7 +1973,7 @@ void GBDT::ResetTrainingData(const Dataset* train_data, const ObjectiveFunction*
   #ifdef USE_CUDA
   const bool was_boosting_on_gpu = boosting_on_gpu_;
   boosting_on_gpu_ = objective_function_ != nullptr && objective_function_->IsCUDAObjective() &&
-                    !data_sample_strategy_->IsHessianChange();  // for sample strategy with Hessian change, fall back to boosting on CPU
+                    (!data_sample_strategy_->IsHessianChange() || data_sample_strategy_->SupportsCUDABagging());
   tree_learner_->ResetBoostingOnGPU(boosting_on_gpu_);
   if (boosting_on_gpu_ != was_boosting_on_gpu && config_->device_type == std::string("cuda")) {
     // a new objective moved boosting between the device and the host (binary <-> cross_entropy, or "none" for a
@@ -1992,7 +2111,7 @@ void GBDT::ResetConfig(const Config* config) {
     if (tree_learner_ != nullptr) {
       tree_learner_->ResetConfig(new_config.get());
       boosting_on_gpu_ = objective_function_ != nullptr && objective_function_->IsCUDAObjective() &&
-                        !data_sample_strategy_->IsHessianChange();  // for sample strategy with Hessian change, fall back to boosting on CPU
+                        (!data_sample_strategy_->IsHessianChange() || data_sample_strategy_->SupportsCUDABagging());
       tree_learner_->ResetBoostingOnGPU(boosting_on_gpu_);
     }
 #ifdef USE_CUDA

@@ -71,6 +71,12 @@ class SampleStrategy {
 
   virtual bool IsHessianChange() const = 0;
 
+  /*!
+  * \brief Returns true if Bagging() runs directly on device gradient/hessian buffers
+  *        when boosting_on_gpu_ is enabled (even when IsHessianChange() is true).
+  */
+  virtual bool SupportsCUDABagging() const { return false; }
+
   bool NeedResizeGradients() const { return need_resize_gradients_; }
 
   virtual data_size_t num_sampled_queries() const { return 0; }

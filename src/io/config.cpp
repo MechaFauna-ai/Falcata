@@ -141,6 +141,8 @@ void GetDataSampleStrategy(const std::unordered_map<std::string, std::string>& p
       *strategy = "goss";
     } else if (value == std::string("bagging")) {
       *strategy = "bagging";
+    } else if (value == std::string("mvs")) {
+      *strategy = "mvs";
     } else {
       Log::Fatal("Unknown sample strategy %s", value.c_str());
     }
@@ -627,7 +629,7 @@ void Config::CheckParamConflict(const std::unordered_map<std::string, std::strin
       // plane); GOSS, query bagging and balanced (pos/neg) bagging are not
       if (data_sample_strategy != std::string("bagging")) {
         Log::Fatal("tree_mode=vector_leaf multi-target training does not "
-                   "support GOSS yet.");
+                   "support data_sample_strategy=%s yet.", data_sample_strategy.c_str());
       }
       if (bagging_by_query || pos_bagging_fraction < 1.0 ||
           neg_bagging_fraction < 1.0) {
@@ -1144,6 +1146,34 @@ void Config::CheckParamConflict(const std::unordered_map<std::string, std::strin
                  aft_loss_distribution.c_str());
     }
     aft_loss_distribution = dist_lower;
+  }
+  {
+    std::string mode_lower = model_shrink_mode;
+    std::transform(mode_lower.begin(), mode_lower.end(), mode_lower.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    if (mode_lower != std::string("constant") && mode_lower != std::string("decreasing")) {
+      Log::Fatal("Unknown model_shrink_mode '%s'; expected 'constant' or 'decreasing'.",
+                 model_shrink_mode.c_str());
+    }
+    model_shrink_mode = mode_lower;
+  }
+  if (model_shrink_rate > 0.0) {
+    if (boosting != std::string("gbdt")) {
+      Log::Fatal("model_shrink_rate > 0 is only supported with boosting=gbdt (got boosting=%s).",
+                 boosting.c_str());
+    }
+    if (model_shrink_mode == std::string("constant") && learning_rate * model_shrink_rate >= 1.0) {
+      Log::Fatal("For model_shrink_mode=constant, learning_rate * model_shrink_rate must be < 1.0 "
+                 "(got learning_rate=%g, model_shrink_rate=%g).",
+                 learning_rate, model_shrink_rate);
+    }
+    if (model_shrink_mode == std::string("decreasing") && model_shrink_rate >= 1.0) {
+      Log::Fatal("For model_shrink_mode=decreasing, model_shrink_rate must be < 1.0 (got %g).",
+                 model_shrink_rate);
+    }
+  }
+  if (langevin && boosting == std::string("rf")) {
+    Log::Fatal("langevin=true is not supported with boosting=rf.");
   }
   CheckSharedParams();
 }
