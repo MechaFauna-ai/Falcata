@@ -68,6 +68,7 @@ from .imbalance import (
     recalibrate_prior,
 )
 from .importers import from_catboost, from_xgboost
+from .isolation import IsolationForest
 from .oblique import ObliquePool
 
 try:
@@ -147,6 +148,7 @@ __all__ = [
     "from_catboost",
     "from_xgboost",
     "CatCTRPool",
+    "IsolationForest",
     "ObliquePool",
     "get_pickle_format",
     "set_pickle_format",
