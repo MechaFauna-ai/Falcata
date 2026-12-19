@@ -91,14 +91,36 @@ class CUDALambdaRankObjectiveInterface : public CUDAObjectiveInterface<HOST_OBJE
     }
     this->cuda_labels_ = metadata.cuda_metadata()->cuda_label();
     cuda_query_boundaries_ = metadata.cuda_metadata()->cuda_query_boundaries();
+    cuda_positions_ = metadata.cuda_metadata()->cuda_positions();
+    if (this->num_position_ids_ > 0 && cuda_positions_ != nullptr) {
+      cuda_pos_biases_.Resize(static_cast<size_t>(this->num_position_ids_));
+      SetCUDAMemory<label_t>(cuda_pos_biases_.RawData(), 0, static_cast<size_t>(this->num_position_ids_),
+                             __FILE__, __LINE__);
+      cuda_adjusted_scores_.Resize(static_cast<size_t>(num_data));
+      cuda_pos_first_deriv_.Resize(static_cast<size_t>(this->num_position_ids_));
+      cuda_pos_second_deriv_.Resize(static_cast<size_t>(this->num_position_ids_));
+      cuda_pos_counts_.Resize(static_cast<size_t>(this->num_position_ids_));
+    } else {
+      cuda_pos_biases_.Clear();
+      cuda_adjusted_scores_.Clear();
+      cuda_pos_first_deriv_.Clear();
+      cuda_pos_second_deriv_.Clear();
+      cuda_pos_counts_.Clear();
+    }
   }
 
  protected:
   // CUDA memory, held by this object
   CUDAVector<int> cuda_item_indices_buffer_;
+  mutable CUDAVector<label_t> cuda_pos_biases_;
+  mutable CUDAVector<double> cuda_adjusted_scores_;
+  mutable CUDAVector<double> cuda_pos_first_deriv_;
+  mutable CUDAVector<double> cuda_pos_second_deriv_;
+  mutable CUDAVector<int> cuda_pos_counts_;
 
   // CUDA memory, held by other objects
   const data_size_t* cuda_query_boundaries_;
+  const data_size_t* cuda_positions_ = nullptr;
 
   // Host memory
   int max_items_in_query_aligned_;

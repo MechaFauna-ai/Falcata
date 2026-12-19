@@ -990,6 +990,73 @@ void LaunchDeterministicLambdarankKernel(
 }  // namespace
 
 
+// RankingObjective::GetGradientsWithSampledQueries: adjust scores by learned position bias before ranking.
+__global__ void RankAddPositionBiasKernel(const double* scores, const data_size_t* positions,
+                                          const label_t* pos_biases, const data_size_t num_data,
+                                          double* adjusted_scores) {
+  const data_size_t i = static_cast<data_size_t>(blockIdx.x * blockDim.x + threadIdx.x);
+  if (i < num_data) {
+    adjusted_scores[i] = scores[i] + static_cast<double>(pos_biases[positions[i]]);
+  }
+}
+
+// Deterministic per-position accumulation (1 block per position id) for moderate position counts.
+__global__ void RankAccumPositionBiasDerivsDeterministicKernel(
+    const data_size_t* positions, const score_t* lambdas, const score_t* hessians,
+    const data_size_t num_data, double* first_deriv, double* second_deriv, int* counts) {
+  const data_size_t pos_id = static_cast<data_size_t>(blockIdx.x);
+  double local_g1 = 0.0;
+  double local_g2 = 0.0;
+  int local_cnt = 0;
+  for (data_size_t i = static_cast<data_size_t>(threadIdx.x); i < num_data;
+       i += static_cast<data_size_t>(blockDim.x)) {
+    if (positions[i] == pos_id) {
+      local_g1 -= static_cast<double>(lambdas[i]);
+      local_g2 -= static_cast<double>(hessians[i]);
+      ++local_cnt;
+    }
+  }
+  __shared__ double shared_g1[WARPSIZE];
+  __shared__ double shared_g2[WARPSIZE];
+  __shared__ int shared_cnt[WARPSIZE];
+  local_g1 = ShuffleReduceSum<double>(local_g1, shared_g1, blockDim.x);
+  local_g2 = ShuffleReduceSum<double>(local_g2, shared_g2, blockDim.x);
+  local_cnt = ShuffleReduceSum<int>(local_cnt, shared_cnt, blockDim.x);
+  if (threadIdx.x == 0) {
+    first_deriv[pos_id] = local_g1;
+    second_deriv[pos_id] = local_g2;
+    counts[pos_id] = local_cnt;
+  }
+}
+
+// General atomic per-position accumulation when num_position_ids is large or non-deterministic.
+__global__ void RankAccumPositionBiasDerivsAtomicKernel(
+    const data_size_t* positions, const score_t* lambdas, const score_t* hessians,
+    const data_size_t num_data, double* first_deriv, double* second_deriv, int* counts) {
+  const data_size_t i = static_cast<data_size_t>(blockIdx.x * blockDim.x + threadIdx.x);
+  if (i < num_data) {
+    const data_size_t p = positions[i];
+    atomicAdd(first_deriv + p, -static_cast<double>(lambdas[i]));
+    atomicAdd(second_deriv + p, -static_cast<double>(hessians[i]));
+    atomicAdd(counts + p, 1);
+  }
+}
+
+// Newton-Raphson step on position bias factors, mirroring LambdarankNDCG::UpdatePositionBiasFactors.
+__global__ void RankUpdatePositionBiasStepKernel(
+    const double* first_deriv, const double* second_deriv, const int* counts,
+    const data_size_t num_position_ids, const double learning_rate,
+    const double position_bias_regularization, label_t* pos_biases) {
+  const data_size_t p = static_cast<data_size_t>(blockIdx.x * blockDim.x + threadIdx.x);
+  if (p < num_position_ids) {
+    const double cnt = static_cast<double>(counts[p]);
+    const double bias = static_cast<double>(pos_biases[p]);
+    const double g1 = first_deriv[p] - bias * position_bias_regularization * cnt;
+    const double g2 = second_deriv[p] - position_bias_regularization * cnt;
+    pos_biases[p] = static_cast<label_t>(bias + learning_rate * g1 / (fabs(g2) + 0.001));
+  }
+}
+
 // RankingObjective::GetGradientsWithSampledQueries: the lambdas and hessians scaled by the item weights
 __global__ void LambdarankApplyWeightsKernel(const label_t* weights, const data_size_t num_data,
                                              score_t* gradients, score_t* hessians) {
@@ -1001,22 +1068,28 @@ __global__ void LambdarankApplyWeightsKernel(const label_t* weights, const data_
 }
 
 void CUDALambdarankNDCG::LaunchGetGradientsKernel(const double* score, score_t* gradients, score_t* hessians) const {
-  // no position bias here: Metadata::SetPosition refuses positions in a CUDA build
   if (num_queries_ <= 0) {
     return;
+  }
+  const double* effective_score = score;
+  const bool use_positions = (num_position_ids_ > 0 && cuda_positions_ != nullptr);
+  if (use_positions) {
+    RankAddPositionBiasKernel<<<(num_data_ + 255) / 256, 256>>>(
+        score, cuda_positions_, cuda_pos_biases_.RawData(), num_data_, cuda_adjusted_scores_.RawData());
+    effective_score = cuda_adjusted_scores_.RawData();
   }
   const int num_blocks = (num_queries_ + NUM_QUERY_PER_BLOCK - 1) / NUM_QUERY_PER_BLOCK;
   const data_size_t num_rank_label = static_cast<int>(label_gain_.size());
 
   #define GetGradientsKernel_LambdarankNDCG_ARGS \
-    score, cuda_labels_, num_data_, \
+    effective_score, cuda_labels_, num_data_, \
     num_queries_, cuda_query_boundaries_, cuda_inverse_max_dcgs_.RawData(), \
     norm_, sigmoid_, truncation_level_, cuda_label_gain_.RawData(), num_rank_label, \
     lambda_tables_, \
     gradients, hessians
 
   #define GetGradientsKernel_LambdarankNDCG_Sorted_ARGS \
-    score, cuda_item_indices_buffer_.RawData(), cuda_labels_, num_data_, \
+    effective_score, cuda_item_indices_buffer_.RawData(), cuda_labels_, num_data_, \
     num_queries_, cuda_query_boundaries_, cuda_inverse_max_dcgs_.RawData(), \
     norm_, sigmoid_, truncation_level_, cuda_label_gain_.RawData(), num_rank_label, \
     lambda_tables_, \
@@ -1031,58 +1104,58 @@ void CUDALambdarankNDCG::LaunchGetGradientsKernel(const double* score, score_t* 
     if (max_items_in_query_aligned_ <= 64) {
       LaunchDeterministicLambdarankKernel<64, 64>(
           norm_, shared_label_gain_bytes,
-          score, cuda_labels_, num_data_,
+          effective_score, cuda_labels_, num_data_,
           num_queries_, cuda_query_boundaries_, cuda_inverse_max_dcgs_.RawData(),
           sigmoid_, truncation_level_, cuda_label_gain_.RawData(), num_rank_label,
           lambda_tables_, gradients, hessians);
     } else if (max_items_in_query_aligned_ <= 128) {
       LaunchDeterministicLambdarankKernel<128, 128>(
           norm_, shared_label_gain_bytes,
-          score, cuda_labels_, num_data_,
+          effective_score, cuda_labels_, num_data_,
           num_queries_, cuda_query_boundaries_, cuda_inverse_max_dcgs_.RawData(),
           sigmoid_, truncation_level_, cuda_label_gain_.RawData(), num_rank_label,
           lambda_tables_, gradients, hessians);
     } else if (max_items_in_query_aligned_ <= 256) {
       LaunchDeterministicLambdarankKernel<256, 256>(
           norm_, shared_label_gain_bytes,
-          score, cuda_labels_, num_data_,
+          effective_score, cuda_labels_, num_data_,
           num_queries_, cuda_query_boundaries_, cuda_inverse_max_dcgs_.RawData(),
           sigmoid_, truncation_level_, cuda_label_gain_.RawData(), num_rank_label,
           lambda_tables_, gradients, hessians);
     } else if (max_items_in_query_aligned_ <= 512) {
       LaunchDeterministicLambdarankKernel<512, 512>(
           norm_, shared_label_gain_bytes,
-          score, cuda_labels_, num_data_,
+          effective_score, cuda_labels_, num_data_,
           num_queries_, cuda_query_boundaries_, cuda_inverse_max_dcgs_.RawData(),
           sigmoid_, truncation_level_, cuda_label_gain_.RawData(), num_rank_label,
           lambda_tables_, gradients, hessians);
     } else if (max_items_in_query_aligned_ <= 1024) {
       LaunchDeterministicLambdarankKernel<1024, 1024>(
           norm_, shared_label_gain_bytes,
-          score, cuda_labels_, num_data_,
+          effective_score, cuda_labels_, num_data_,
           num_queries_, cuda_query_boundaries_, cuda_inverse_max_dcgs_.RawData(),
           sigmoid_, truncation_level_, cuda_label_gain_.RawData(), num_rank_label,
           lambda_tables_, gradients, hessians);
     } else if (max_items_in_query_aligned_ <= 2048) {
       LaunchDeterministicLambdarankKernel<1024, 2048>(
           norm_, shared_label_gain_bytes,
-          score, cuda_labels_, num_data_,
+          effective_score, cuda_labels_, num_data_,
           num_queries_, cuda_query_boundaries_, cuda_inverse_max_dcgs_.RawData(),
           sigmoid_, truncation_level_, cuda_label_gain_.RawData(), num_rank_label,
           lambda_tables_, gradients, hessians);
     } else {
-      BitonicArgSortItemsGlobal(score, num_queries_, cuda_query_boundaries_, cuda_item_indices_buffer_.RawData());
+      BitonicArgSortItemsGlobal(effective_score, num_queries_, cuda_query_boundaries_, cuda_item_indices_buffer_.RawData());
       if (norm_) {
         GetGradientsKernel_LambdarankNDCG_Sorted_Deterministic<true>
             <<<num_queries_, DET_LAMBDARANK_SORTED_BLOCK_DIM, shared_label_gain_bytes>>>(
-                score, cuda_item_indices_buffer_.RawData(), cuda_labels_, num_data_,
+                effective_score, cuda_item_indices_buffer_.RawData(), cuda_labels_, num_data_,
                 num_queries_, cuda_query_boundaries_, cuda_inverse_max_dcgs_.RawData(),
                 sigmoid_, truncation_level_, cuda_label_gain_.RawData(), num_rank_label,
                 lambda_tables_, gradients, hessians);
       } else {
         GetGradientsKernel_LambdarankNDCG_Sorted_Deterministic<false>
             <<<num_queries_, DET_LAMBDARANK_SORTED_BLOCK_DIM, shared_label_gain_bytes>>>(
-                score, cuda_item_indices_buffer_.RawData(), cuda_labels_, num_data_,
+                effective_score, cuda_item_indices_buffer_.RawData(), cuda_labels_, num_data_,
                 num_queries_, cuda_query_boundaries_, cuda_inverse_max_dcgs_.RawData(),
                 sigmoid_, truncation_level_, cuda_label_gain_.RawData(), num_rank_label,
                 lambda_tables_, gradients, hessians);
@@ -1096,13 +1169,33 @@ void CUDALambdarankNDCG::LaunchGetGradientsKernel(const double* score, score_t* 
       GetGradientsKernel_LambdarankNDCG<true>
           <<<num_blocks, 1024, shared_label_gain_bytes>>>(GetGradientsKernel_LambdarankNDCG_ARGS);
     } else {
-      BitonicArgSortItemsGlobal(score, num_queries_, cuda_query_boundaries_, cuda_item_indices_buffer_.RawData());
+      BitonicArgSortItemsGlobal(effective_score, num_queries_, cuda_query_boundaries_, cuda_item_indices_buffer_.RawData());
       GetGradientsKernel_LambdarankNDCG_Sorted
           <<<num_blocks, 1024, shared_label_gain_bytes>>>(GetGradientsKernel_LambdarankNDCG_Sorted_ARGS);
     }
   }
   if (cuda_weights_ != nullptr) {
     LambdarankApplyWeightsKernel<<<(num_data_ + 255) / 256, 256>>>(cuda_weights_, num_data_, gradients, hessians);
+  }
+  if (use_positions) {
+    if (num_position_ids_ <= 256) {
+      RankAccumPositionBiasDerivsDeterministicKernel<<<num_position_ids_, 256>>>(
+          cuda_positions_, gradients, hessians, num_data_,
+          cuda_pos_first_deriv_.RawData(), cuda_pos_second_deriv_.RawData(), cuda_pos_counts_.RawData());
+    } else {
+      CUDASUCCESS_OR_FATAL(cudaMemsetAsync(
+          cuda_pos_first_deriv_.RawData(), 0, static_cast<size_t>(num_position_ids_) * sizeof(double)));
+      CUDASUCCESS_OR_FATAL(cudaMemsetAsync(
+          cuda_pos_second_deriv_.RawData(), 0, static_cast<size_t>(num_position_ids_) * sizeof(double)));
+      CUDASUCCESS_OR_FATAL(cudaMemsetAsync(
+          cuda_pos_counts_.RawData(), 0, static_cast<size_t>(num_position_ids_) * sizeof(int)));
+      RankAccumPositionBiasDerivsAtomicKernel<<<(num_data_ + 255) / 256, 256>>>(
+          cuda_positions_, gradients, hessians, num_data_,
+          cuda_pos_first_deriv_.RawData(), cuda_pos_second_deriv_.RawData(), cuda_pos_counts_.RawData());
+    }
+    RankUpdatePositionBiasStepKernel<<<(num_position_ids_ + 255) / 256, 256>>>(
+        cuda_pos_first_deriv_.RawData(), cuda_pos_second_deriv_.RawData(), cuda_pos_counts_.RawData(),
+        num_position_ids_, learning_rate_, position_bias_regularization_, cuda_pos_biases_.RawData());
   }
 
   #undef GetGradientsKernel_LambdarankNDCG_ARGS
@@ -1431,10 +1524,16 @@ void CUDARankXENDCG::LaunchGetGradientsKernel(const double* score, score_t* grad
   if (num_queries_ <= 0) {
     return;
   }
+  const double* effective_score = score;
+  if (num_position_ids_ > 0 && cuda_positions_ != nullptr) {
+    RankAddPositionBiasKernel<<<(num_data_ + 255) / 256, 256>>>(
+        score, cuda_positions_, cuda_pos_biases_.RawData(), num_data_, cuda_adjusted_scores_.RawData());
+    effective_score = cuda_adjusted_scores_.RawData();
+  }
   if (max_items_in_query_aligned_ <= kRankXENDCGMaxBlockDim) {
     const int block_dim = std::max(static_cast<int>(WARPSIZE), max_items_in_query_aligned_);
     GetGradientsKernel_RankXENDCG_Register<1><<<num_queries_, block_dim>>>(
-      score,
+      effective_score,
       cuda_labels_,
       cuda_query_rand_states_.RawData(),
       num_queries_,
@@ -1443,7 +1542,7 @@ void CUDARankXENDCG::LaunchGetGradientsKernel(const double* score, score_t* grad
       hessians);
   } else if (max_items_in_query_aligned_ <= 2 * kRankXENDCGMaxBlockDim) {
     GetGradientsKernel_RankXENDCG_Register<2><<<num_queries_, kRankXENDCGMaxBlockDim>>>(
-      score,
+      effective_score,
       cuda_labels_,
       cuda_query_rand_states_.RawData(),
       num_queries_,
@@ -1452,7 +1551,7 @@ void CUDARankXENDCG::LaunchGetGradientsKernel(const double* score, score_t* grad
       hessians);
   } else {
     GetGradientsKernel_RankXENDCG_GlobalMemory<<<num_queries_, kRankXENDCGMaxBlockDim>>>(
-      score,
+      effective_score,
       cuda_labels_,
       cuda_query_rand_states_.RawData(),
       num_queries_,
@@ -1460,6 +1559,9 @@ void CUDARankXENDCG::LaunchGetGradientsKernel(const double* score, score_t* grad
       cuda_params_buffer_.RawData(),
       gradients,
       hessians);
+  }
+  if (cuda_weights_ != nullptr) {
+    LambdarankApplyWeightsKernel<<<(num_data_ + 255) / 256, 256>>>(cuda_weights_, num_data_, gradients, hessians);
   }
 }
 

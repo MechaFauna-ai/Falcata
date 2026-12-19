@@ -688,11 +688,13 @@ void Metadata::SetPosition(const data_size_t* positions, data_size_t len) {
   if (positions == nullptr || len == 0) {
     positions_.clear();
     num_positions_ = 0;
+#ifdef USE_CUDA
+    if (cuda_metadata_ != nullptr) {
+      cuda_metadata_->SetPosition(nullptr, 0);
+    }
+#endif  // USE_CUDA
     return;
   }
-  // Positions are a property of the data; only the CUDA ranking objectives cannot use them (they refuse at Init), so
-  // a CUDA build trains position-aware ranking on device_type=cpu like a CPU build. The build-wide refusal here made
-  // position-aware ranking unavailable in the CUDA wheel even on the CPU.
   if (num_data_ != len) {
     Log::Fatal("Positions size (%i) doesn't match data size (%i)", len, num_data_);
   }
@@ -721,6 +723,11 @@ void Metadata::SetPosition(const data_size_t* positions, data_size_t len) {
   for (data_size_t i = 0; i < num_positions_; ++i) {
     positions_[i] = map_id2pos.at(positions[i]);
   }
+#ifdef USE_CUDA
+  if (cuda_metadata_ != nullptr) {
+    cuda_metadata_->SetPosition(positions_.data(), num_positions_);
+  }
+#endif  // USE_CUDA
 }
 
 void Metadata::InsertQueries(const data_size_t* queries, data_size_t start_index, data_size_t len) {
@@ -925,7 +932,7 @@ void Metadata::FinishLoad() {
 #ifdef USE_CUDA
 void Metadata::CreateCUDAMetadata(const int gpu_device_id) {
   cuda_metadata_.reset(new CUDAMetadata(gpu_device_id));
-  cuda_metadata_->Init(label_, weights_, query_boundaries_, query_weights_, init_score_);
+  cuda_metadata_->Init(label_, weights_, query_boundaries_, query_weights_, init_score_, positions_);
 }
 #endif  // USE_CUDA
 
