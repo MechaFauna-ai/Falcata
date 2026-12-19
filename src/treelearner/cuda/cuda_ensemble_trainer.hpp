@@ -274,7 +274,7 @@ class CUDAEnsembleTrainer {
   std::vector<std::unique_ptr<TreeLearner>> owned_slots_;
   std::vector<CUDASingleGPUTreeLearner*> slots_;
   std::vector<int> slot_config_owner_;  // member index whose Config is currently loaded in slot w
-  std::vector<bool> slot_trained_;
+  std::vector<uint8_t> slot_trained_;
   size_t slot_init_bytes_ = 0;
   size_t slot_tree_bytes_ = 0;
   bool memory_bound_ = false;

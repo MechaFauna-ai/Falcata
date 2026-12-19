@@ -334,6 +334,10 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
   void EnsureLeafArenaCapacity(size_t num_leaves) {
     cuda_tree_leaf_arena_.EnsureCapacity(num_leaves);
   }
+  /*! \brief Returns true if StartTrainAsync on this slot will fall back to legacy stream 0
+   *  (requiring mutual exclusion with other concurrent slots), false if it runs strictly on
+   *  multiclass_exec_stream_ (non-blocking stream). */
+  bool SlotWillUseLegacyStream0() const;
   /*! \brief Launch one tree asynchronously on this learner's multiclass_exec_stream_.
    *  retained_leaf_buf (optional) is a pre-allocated device buffer of retained_leaf_size doubles adopted by the tree;
    *  when nullptr, the tree sub-allocates from this learner's chunked cuda_tree_leaf_arena_. */

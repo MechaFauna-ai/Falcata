@@ -12,12 +12,14 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstring>
 #include <exception>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -57,6 +59,15 @@ struct CUDAEventGuard {
     return tmp;
   }
 };
+
+size_t TotalFeatureBins(const Dataset* ds) {
+  size_t total = 0;
+  const int nf = ds->num_features();
+  for (int f = 0; f < nf; ++f) {
+    total += static_cast<size_t>(std::max<int>(1, ds->FeatureNumBin(f)));
+  }
+  return std::max<size_t>(1, total);
+}
 
 bool IsLikelyCUDAMemoryExhaustion(const std::exception& ex) {
   if (dynamic_cast<const std::bad_alloc*>(&ex) != nullptr) {
@@ -875,7 +886,7 @@ int CUDAEnsembleTrainer::EnsureSlots(const int wanted) {
     slots_.push_back(slot0);
     owned_slots_.push_back(std::move(created));
     slot_config_owner_.push_back(0);
-    slot_trained_.push_back(false);
+    slot_trained_.push_back(0u);
 
     slot_grads_.emplace_back();
     slot_grads_.back().Resize(static_cast<size_t>(num_data_));
@@ -898,15 +909,29 @@ int CUDAEnsembleTrainer::EnsureSlots(const int wanted) {
   }
 
   const size_t est_slot_bytes = slots_[0]->EstimateMulticlassSlotBytes();
+  // Account for leaf-count growth across normal (<= 256 leaves) heterogeneous members so EnsureSlots()
+  // does not underestimate per-slot VRAM when members_[0] is a tiny 31-leaf shallow config. Giant-leaf
+  // (> 256 leaves) families are restricted to a bounded subset of slots in the scheduler below.
+  int max_normal_leaves = members_[0]->config.num_leaves;
+  for (const auto& mp : members_) {
+    if (mp->config.num_leaves <= 256) {
+      max_normal_leaves = std::max(max_normal_leaves, mp->config.num_leaves);
+    }
+  }
+  const size_t bin_count = TotalFeatureBins(train_data_);
+  const size_t normal_leaf_extra =
+      (max_normal_leaves > members_[0]->config.num_leaves)
+          ? static_cast<size_t>(max_normal_leaves - members_[0]->config.num_leaves) * bin_count * 32ULL
+          : 0ULL;
   while (static_cast<int>(slots_.size()) < capped && !memory_bound_) {
     size_t free_before = 0, total = 0;
     CUDASUCCESS_OR_FATAL(cudaMemGetInfo(&free_before, &total));
     const size_t reserve = Reserve(total);
-    const size_t init_est = slot_init_bytes_ > 0 ? slot_init_bytes_ : est_slot_bytes;
+    const size_t init_est = (slot_init_bytes_ > 0 ? slot_init_bytes_ : est_slot_bytes) + normal_leaf_extra;
     const size_t tree_bytes = slot_tree_bytes_ > 0 ? slot_tree_bytes_ : init_est / 2;
     size_t pending = 0;
-    for (const bool trained : slot_trained_) {
-      pending += trained ? 0 : tree_bytes;
+    for (const uint8_t trained : slot_trained_) {
+      pending += (trained != 0u) ? 0 : tree_bytes;
     }
     const size_t extra_gh = static_cast<size_t>(num_data_) * 2 * sizeof(score_t);
     if (free_before < reserve + pending + init_est + tree_bytes + extra_gh) {
@@ -955,7 +980,7 @@ int CUDAEnsembleTrainer::EnsureSlots(const int wanted) {
       slots_.push_back(slot);
       owned_slots_.push_back(std::move(created));
       slot_config_owner_.push_back(owner);
-      slot_trained_.push_back(false);
+      slot_trained_.push_back(0u);
       slot_grads_.emplace_back();
       slot_grads_.back().Swap(&grads);
       slot_hess_.emplace_back();
@@ -988,7 +1013,7 @@ void CUDAEnsembleTrainer::ConfigureSlotForMember(const int slot_idx, const int m
   MemberState& m = *members_[member_idx];
   const bool prev_had_prefetch =
       (prev_k >= 0 && prev_k < static_cast<int>(members_.size()) && members_[prev_k]->prefetched_bag_iter >= 0);
-  if (slot_trained_[slot_idx] || prev_had_prefetch) {
+  if (slot_trained_[slot_idx] != 0u || prev_had_prefetch) {
     SynchronizeCUDAStream(stream, __FILE__, __LINE__);
   }
   if (prev_had_prefetch) {
@@ -1232,6 +1257,9 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
   }
 
   // Shared helper: launch gradient computation + StartTrainAsync on slot w's stream for member k.
+  std::atomic<int64_t> atomic_trees_trained{0};
+  std::mutex legacy_stream0_mu;
+
   const auto launch_grad_and_start_tree = [&](const int k, const int w, const bool need_dyn_bag,
                                               const std::vector<int>& col_sample,
                                               CUDASingleGPUTreeLearner::AsyncTrainState* state,
@@ -1304,9 +1332,16 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
     }
 
     const bool is_first_tree = m.trees.empty();
-    slot->StartTrainAsync(grads.RawDataReadOnly(), hess.RawDataReadOnly(),
-                          is_first_tree, /*retained_leaf_buf=*/nullptr, /*retained_leaf_size=*/0,
-                          state);
+    if (slot->SlotWillUseLegacyStream0()) {
+      std::lock_guard<std::mutex> lk(legacy_stream0_mu);
+      slot->StartTrainAsync(grads.RawDataReadOnly(), hess.RawDataReadOnly(),
+                            is_first_tree, /*retained_leaf_buf=*/nullptr, /*retained_leaf_size=*/0,
+                            state);
+    } else {
+      slot->StartTrainAsync(grads.RawDataReadOnly(), hess.RawDataReadOnly(),
+                            is_first_tree, /*retained_leaf_buf=*/nullptr, /*retained_leaf_size=*/0,
+                            state);
+    }
     *out_active_step =
         (state->phase != CUDASingleGPUTreeLearner::AsyncTrainState::Phase::kWholeDeviceTree &&
          state->phase != CUDASingleGPUTreeLearner::AsyncTrainState::Phase::kDoneSync &&
@@ -1355,6 +1390,7 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
           }
           const int* leaf_map = slot->CUDATrainingLeafMap();
           if (leaf_map == nullptr && rf_bag_cnt > 0) {
+            std::lock_guard<std::mutex> lk(legacy_stream0_mu);
             if (slot_rf_leaf_map_buf_[w].Size() < static_cast<size_t>(num_data_)) {
               slot_rf_leaf_map_buf_[w].Resize(static_cast<size_t>(num_data_));
             }
@@ -1416,7 +1452,7 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
       if (!m.is_rf && is_first_tree && std::fabs(m.init_score) > kEpsilon) {
         cuda_tree->AddBiasOnStream(m.init_score, exec_stream);
       }
-      slot_trained_[w] = true;
+      slot_trained_[w] = 1u;
       m.trees.push_back(std::move(tree));
       if (m.is_dart) {
         DartNormalizeForMember(&m, exec_stream);
@@ -1486,7 +1522,7 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
             m.cuda_scores.RawData(), 1.0 / static_cast<double>(prev_trees + 1), num_data_, exec_stream);
       }
       if (!skip_this) {
-        slot_trained_[w] = true;
+        slot_trained_[w] = 1u;
       }
       m.trees.push_back(std::move(tree));
       if (m.is_dart) {
@@ -1531,7 +1567,7 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
       }
     }
     ++m.trained_iters;
-    ++result.stats.total_trees_trained;
+    atomic_trees_trained.fetch_add(1, std::memory_order_relaxed);
   };
 
   // Helper: execute one lockstep iteration for a wave of active (slot_idx, member_idx) pairs (used for mean-ES).
@@ -1572,7 +1608,7 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
     }
     for (int s = 0; s < num_slots; ++s) {
       const int prev_k = slot_config_owner_[s];
-      if (!slot_trained_[s] || prev_k < 0 || prev_k >= static_cast<int>(members_.size())) {
+      if (slot_trained_[s] == 0u || prev_k < 0 || prev_k >= static_cast<int>(members_.size())) {
         continue;
       }
       const int next_on_s = incoming_member_for_slot[static_cast<size_t>(s)];
@@ -1756,7 +1792,7 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
       }
     }
 
-    if (result.stats.total_trees_trained <= static_cast<int64_t>(2 * S)) {
+    if (atomic_trees_trained.load(std::memory_order_relaxed) <= static_cast<int64_t>(2 * S)) {
       size_t f_cur = 0, t_cur = 0;
       CUDASUCCESS_OR_FATAL(cudaMemGetInfo(&f_cur, &t_cur));
       min_free_vram = std::min(min_free_vram, f_cur);
@@ -1794,39 +1830,85 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
     const bool single_wave_mean_es = (K <= S) && use_mean_es;
 
     if (!single_wave_mean_es) {
-      // Asynchronous per-slot event-driven scheduler with config-affinity work-stealing and
-      // next-iteration dynamic bag prefetching. Zero inter-slot lockstep barriers: fast slots
-      // (shallow/RF/RUS/raw) continuously advance without stalling on slow slots (oblique/deep/DART).
+      // Phase 1: Single-threaded event-driven async scheduler with config-affinity work-stealing,
+      // event-gated kStepTree (never stalls on SelectiveDeviceTree), and giant-leaf (>256 leaves)
+      // VRAM slot capping (prevents wide 200+ col tables from expanding all 16 slots to 2048 leaves).
+      // Phase 2: Dedicated multi-threaded parallel batch for oblivious-tree members (which never use
+      // CUDA graph capture or stream-0 syncs), running all oblivious folds concurrently across slots.
+      constexpr int kGiantLeafThreshold = 256;
+      int max_giant_leaves = 0;
+      std::vector<int> oblivious_members;
+      for (int k = 0; k < K; ++k) {
+        if (members_[k]->config.tree_growth == std::string("oblivious")) {
+          oblivious_members.push_back(k);
+        } else if (members_[k]->config.num_leaves > kGiantLeafThreshold) {
+          max_giant_leaves = std::max(max_giant_leaves, members_[k]->config.num_leaves);
+        }
+      }
+      int max_large_slots = S;
+      if (max_giant_leaves > kGiantLeafThreshold && S > 1) {
+        size_t f_now = 0, t_now = 0;
+        CUDASUCCESS_OR_FATAL(cudaMemGetInfo(&f_now, &t_now));
+        const size_t res_bytes = Reserve(t_now);
+        const size_t avail = (f_now > res_bytes) ? (f_now - res_bytes) : 0ULL;
+        const size_t b_cnt = TotalFeatureBins(train_data_);
+        const size_t giant_est = std::max<size_t>(
+            1ULL << 20, static_cast<size_t>(max_giant_leaves) * b_cnt * 32ULL);
+        const int by_vram = static_cast<int>(avail / giant_est);
+        max_large_slots = std::max(1, std::min({S, 3, std::max(1, by_vram)}));
+      }
+
       enum class SlotPhase { kEmpty, kWaitBag, kStepTree, kWaitTree, kWaitMetric };
       std::vector<int> slot_member(static_cast<size_t>(S), -1);
       std::vector<SlotPhase> slot_phase(static_cast<size_t>(S), SlotPhase::kEmpty);
       std::vector<CUDASingleGPUTreeLearner::AsyncTrainState> slot_state(static_cast<size_t>(S));
-      std::vector<bool> slot_skip_train(static_cast<size_t>(S), false);
-      std::vector<bool> slot_need_dyn_bag(static_cast<size_t>(S), false);
-      std::vector<bool> member_claimed(static_cast<size_t>(K), false);
+      std::vector<uint8_t> slot_skip_train(static_cast<size_t>(S), 0u);
+      std::vector<uint8_t> slot_need_dyn_bag(static_cast<size_t>(S), 0u);
+      std::vector<uint8_t> member_claimed(static_cast<size_t>(K), 0u);
+      // Defer oblivious members to Phase 2 so they neither stall async slots nor collide with graph capture.
+      for (int ok : oblivious_members) {
+        member_claimed[static_cast<size_t>(ok)] = 1u;
+      }
       int active_slots = 0;
       bool sampled_mid_vram = false;
 
       const auto claim_next_member = [&](const int w) -> int {
+        const bool can_take_giant = (w < max_large_slots);
         const int prev_k = slot_config_owner_[w];
         if (prev_k >= 0 && prev_k < K) {
           for (int j = 0; j < K; ++j) {
-            if (member_claimed[static_cast<size_t>(j)]) {
+            if (member_claimed[static_cast<size_t>(j)] != 0u) {
+              continue;
+            }
+            if (!can_take_giant && members_[j]->config.num_leaves > kGiantLeafThreshold) {
               continue;
             }
             if (members_[prev_k]->tree_learner_config_key == members_[j]->tree_learner_config_key &&
                 (!any_member_has_mask_ ||
                  members_[prev_k]->spec.allowed_features == members_[j]->spec.allowed_features)) {
-              member_claimed[static_cast<size_t>(j)] = true;
+              member_claimed[static_cast<size_t>(j)] = 1u;
+              return j;
+            }
+          }
+        }
+        if (can_take_giant && max_giant_leaves > kGiantLeafThreshold) {
+          for (int j = 0; j < K; ++j) {
+            if (member_claimed[static_cast<size_t>(j)] == 0u &&
+                members_[j]->config.num_leaves > kGiantLeafThreshold) {
+              member_claimed[static_cast<size_t>(j)] = 1u;
               return j;
             }
           }
         }
         for (int j = 0; j < K; ++j) {
-          if (!member_claimed[static_cast<size_t>(j)]) {
-            member_claimed[static_cast<size_t>(j)] = true;
-            return j;
+          if (member_claimed[static_cast<size_t>(j)] != 0u) {
+            continue;
           }
+          if (!can_take_giant && members_[j]->config.num_leaves > kGiantLeafThreshold) {
+            continue;
+          }
+          member_claimed[static_cast<size_t>(j)] = 1u;
+          return j;
         }
         return -1;
       };
@@ -1863,15 +1945,15 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
         }
         MemberState& m = *members_[k];
         if (!m.need_train) {
-          slot_skip_train[static_cast<size_t>(w)] = true;
-          slot_need_dyn_bag[static_cast<size_t>(w)] = false;
+          slot_skip_train[static_cast<size_t>(w)] = 1u;
+          slot_need_dyn_bag[static_cast<size_t>(w)] = 0u;
           slot_phase[static_cast<size_t>(w)] = SlotPhase::kWaitTree;
           return;
         }
         const bool need_dyn_bag =
             m.is_dynamic_rus || (m.config.bagging_fraction < 1.0 - kEpsilon && m.config.bagging_freq > 0);
-        slot_need_dyn_bag[static_cast<size_t>(w)] = need_dyn_bag;
-        slot_skip_train[static_cast<size_t>(w)] = false;
+        slot_need_dyn_bag[static_cast<size_t>(w)] = need_dyn_bag ? 1u : 0u;
+        slot_skip_train[static_cast<size_t>(w)] = 0u;
         const int eff_bag_freq = (m.config.bagging_freq > 0) ? m.config.bagging_freq : 1;
         if (need_dyn_bag && (m.trained_iters % eff_bag_freq == 0 || !m.has_dyn_bag)) {
           if (m.prefetched_bag_iter != m.trained_iters) {
@@ -1888,12 +1970,15 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
         slot_phase[static_cast<size_t>(w)] = act ? SlotPhase::kStepTree : SlotPhase::kWaitTree;
       };
 
-      // Seed initial slots 0..initial_active-1 with members 0..initial_active-1 (matching EnsureSlots configs).
-      for (int w = 0; w < initial_active; ++w) {
-        member_claimed[static_cast<size_t>(w)] = true;
-        slot_member[static_cast<size_t>(w)] = w;
+      // Seed Phase 1 slots using claim_next_member (honoring giant-leaf cap & skipping oblivious members).
+      for (int w = 0; w < S; ++w) {
+        const int k = claim_next_member(w);
+        if (k < 0) {
+          continue;
+        }
+        slot_member[static_cast<size_t>(w)] = k;
         ++active_slots;
-        ConfigureSlotForMember(w, w, slots_[w]->multiclass_exec_stream());
+        ConfigureSlotForMember(w, k, slots_[w]->multiclass_exec_stream());
         start_next_iter_on_slot(w);
       }
 
@@ -1917,7 +2002,7 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
               m.has_dyn_bag = true;
               m.prefetched_bag_iter = -1;
               if (m.dyn_bag_cnt <= 0) {
-                slot_skip_train[static_cast<size_t>(w)] = true;
+                slot_skip_train[static_cast<size_t>(w)] = 1u;
                 slot_phase[static_cast<size_t>(w)] = SlotPhase::kWaitTree;
               } else {
                 const std::vector<int> col_sample = draw_col_sample(m);
@@ -1930,12 +2015,19 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
               CUDASUCCESS_OR_FATAL(q);
             }
           } else if (ph == SlotPhase::kStepTree) {
-            if (!slots_[w]->StepTrainAsync(&slot_state[static_cast<size_t>(w)])) {
-              slot_phase[static_cast<size_t>(w)] = SlotPhase::kWaitTree;
+            // Event-gate StepTrainAsync so SelectiveDeviceTree slots never stall the host driver loop
+            // inside cudaStreamSynchronize while other concurrent slots are ready to advance.
+            const cudaError_t q = cudaEventQuery(slots_[w]->multiclass_done_event());
+            if (q == cudaSuccess) {
+              if (!slots_[w]->StepTrainAsync(&slot_state[static_cast<size_t>(w)])) {
+                slot_phase[static_cast<size_t>(w)] = SlotPhase::kWaitTree;
+              }
+              progressed = true;
+            } else if (q != cudaErrorNotReady) {
+              CUDASUCCESS_OR_FATAL(q);
             }
-            progressed = true;
           } else if (ph == SlotPhase::kWaitTree) {
-            bool ready = slot_skip_train[static_cast<size_t>(w)] ||
+            bool ready = (slot_skip_train[static_cast<size_t>(w)] != 0u) ||
                          slot_state[static_cast<size_t>(w)].phase ==
                              CUDASingleGPUTreeLearner::AsyncTrainState::Phase::kDoneSync ||
                          slot_state[static_cast<size_t>(w)].phase ==
@@ -1950,17 +2042,17 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
             }
             if (ready) {
               bool has_metric_ev = false;
-              finalize_member_tree(k, w, slot_skip_train[static_cast<size_t>(w)],
+              finalize_member_tree(k, w, slot_skip_train[static_cast<size_t>(w)] != 0u,
                                    &slot_state[static_cast<size_t>(w)], &has_metric_ev);
-              if (!sampled_mid_vram && result.stats.total_trees_trained >= static_cast<int64_t>(2 * S)) {
+              if (!sampled_mid_vram &&
+                  atomic_trees_trained.load(std::memory_order_relaxed) >= static_cast<int64_t>(2 * S)) {
                 size_t f_cur = 0, t_cur = 0;
                 CUDASUCCESS_OR_FATAL(cudaMemGetInfo(&f_cur, &t_cur));
                 min_free_vram = std::min(min_free_vram, f_cur);
                 sampled_mid_vram = true;
               }
-              // Prefetch next iteration's dynamic bag on exec_stream while host awaits metric D2H.
               if (has_metric_ev && !m.finished && m.need_train && m.trained_iters < m.max_iters &&
-                  slot_need_dyn_bag[static_cast<size_t>(w)]) {
+                  slot_need_dyn_bag[static_cast<size_t>(w)] != 0u) {
                 const int eff_bag_freq = (m.config.bagging_freq > 0) ? m.config.bagging_freq : 1;
                 if (m.trained_iters % eff_bag_freq == 0) {
                   StartDynamicBagOnStreamAsync(&m, m.trained_iters, w, exec_stream);
@@ -2030,9 +2122,6 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
         if (progressed) {
           idle_spins = 0;
         } else if (++idle_spins >= 8) {
-          // Avoid spinning hot on cudaEventQuery: block on any pending short event (metric/bag)
-          // or the sole active slot's tree event; when multiple trees are in flight, block on the
-          // non-DART slot with fewest leaves (fastest expected completion) to avoid OS sleep slack.
           cudaEvent_t sync_ev = nullptr;
           for (int w = 0; w < S && sync_ev == nullptr; ++w) {
             if (slot_phase[static_cast<size_t>(w)] == SlotPhase::kWaitMetric) {
@@ -2045,7 +2134,8 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
             int best_w = -1;
             int best_cost = std::numeric_limits<int>::max();
             for (int w = 0; w < S; ++w) {
-              if (slot_phase[static_cast<size_t>(w)] == SlotPhase::kWaitTree) {
+              if (slot_phase[static_cast<size_t>(w)] == SlotPhase::kWaitTree ||
+                  slot_phase[static_cast<size_t>(w)] == SlotPhase::kStepTree) {
                 const MemberState& mw = *members_[slot_member[static_cast<size_t>(w)]];
                 const int cost = (mw.is_dart ? 100000 : 0) + mw.config.num_leaves;
                 if (cost < best_cost) {
@@ -2065,6 +2155,148 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
           }
           idle_spins = 0;
         }
+      }
+
+      // Phase 2: Execute oblivious-tree members in parallel across dedicated per-slot host threads.
+      // Because Phase 1 has drained completely, zero CUDA graph captures are in flight and every
+      // oblivious slot runs lock-free on its own non-blocking multiclass_exec_stream_.
+      if (!oblivious_members.empty()) {
+        for (int w = 0; w < S; ++w) {
+          SynchronizeCUDAStream(slots_[w]->multiclass_exec_stream(), __FILE__, __LINE__);
+        }
+        std::atomic<size_t> next_ob_idx{0};
+        std::atomic<int> ob_completed_iters{completed_iters};
+        std::mutex ob_cfg_mu;
+        const int ob_workers = std::min<int>(S, static_cast<int>(oblivious_members.size()));
+        const LogLevel log_level = Log::CurrentLevel();
+        const Log::Callback log_callback = Log::CurrentCallBack();
+        std::vector<std::exception_ptr> ob_errors(static_cast<size_t>(ob_workers));
+
+        const auto run_ob_worker = [&](const int w) {
+          Log::ResetLogLevel(log_level);
+          Log::ResetCallBack(log_callback);
+          try {
+            SetCUDADevice(gpu_device_id_, __FILE__, __LINE__);
+            cudaStream_t exec_stream = slots_[w]->multiclass_exec_stream();
+            CUDASingleGPUTreeLearner::AsyncTrainState st;
+            while (true) {
+              const size_t oi = next_ob_idx.fetch_add(1, std::memory_order_relaxed);
+              if (oi >= oblivious_members.size()) {
+                break;
+              }
+              const int k = oblivious_members[oi];
+              {
+                std::lock_guard<std::mutex> lk(ob_cfg_mu);
+                ConfigureSlotForMember(w, k, exec_stream);
+              }
+              MemberState& m = *members_[k];
+              while (!m.finished && m.trained_iters < m.max_iters) {
+                bool skip_this = !m.need_train;
+                const bool need_dyn_bag =
+                    !skip_this &&
+                    (m.is_dynamic_rus || (m.config.bagging_fraction < 1.0 - kEpsilon && m.config.bagging_freq > 0));
+                if (need_dyn_bag) {
+                  const int eff_bag_freq = (m.config.bagging_freq > 0) ? m.config.bagging_freq : 1;
+                  if (m.trained_iters % eff_bag_freq == 0 || !m.has_dyn_bag) {
+                    if (m.prefetched_bag_iter != m.trained_iters) {
+                      StartDynamicBagOnStreamAsync(&m, m.trained_iters, w, exec_stream);
+                      CUDASUCCESS_OR_FATAL(cudaEventRecord(slot_bag_done_events_[w], exec_stream));
+                      m.prefetched_bag_iter = m.trained_iters;
+                    }
+                    CUDASUCCESS_OR_FATAL(cudaEventSynchronize(slot_bag_done_events_[w]));
+                    m.dyn_bag_cnt = pinned_bag_meta_[2 * w];
+                    m.dyn_first_active_row = (m.dyn_bag_cnt > 0) ? pinned_bag_meta_[2 * w + 1] : 0;
+                    m.has_dyn_bag = true;
+                    m.prefetched_bag_iter = -1;
+                    if (m.dyn_bag_cnt <= 0) {
+                      skip_this = true;
+                    }
+                  }
+                }
+                if (!skip_this) {
+                  const std::vector<int> col_sample = draw_col_sample(m);
+                  bool step_active = false;
+                  launch_grad_and_start_tree(k, w, need_dyn_bag, col_sample, &st, &step_active);
+                  (void)step_active;
+                }
+                bool has_metric_ev = false;
+                finalize_member_tree(k, w, skip_this, &st, &has_metric_ev);
+                if (has_metric_ev && !m.finished && m.need_train && m.trained_iters < m.max_iters && need_dyn_bag) {
+                  const int eff_bag_freq = (m.config.bagging_freq > 0) ? m.config.bagging_freq : 1;
+                  if (m.trained_iters % eff_bag_freq == 0) {
+                    StartDynamicBagOnStreamAsync(&m, m.trained_iters, w, exec_stream);
+                    CUDASUCCESS_OR_FATAL(cudaEventRecord(slot_bag_done_events_[w], exec_stream));
+                    m.prefetched_bag_iter = m.trained_iters;
+                  }
+                }
+                const int m_iter = m.trained_iters;
+                if (has_metric_ev) {
+                  CUDASUCCESS_OR_FATAL(cudaEventSynchronize(slot_metric_done_events_[w]));
+                  double metric_val = 0.0;
+                  if (fold_valid_wsum[k] > 0.0) {
+                    const double mean_loss = pinned_metric_sums_[k] / fold_valid_wsum[k];
+                    metric_val = (m.eff_valid_metric_kind == EnsembleValidMetricKind::kRMSE)
+                                     ? std::sqrt(std::max(0.0, mean_loss))
+                                     : mean_loss;
+                  }
+                  if (need_valid_metrics) {
+                    valid_metrics_grid[static_cast<size_t>(m_iter - 1) * static_cast<size_t>(K) + static_cast<size_t>(k)] =
+                        metric_val;
+                  }
+                  last_member_metric[static_cast<size_t>(k)] = metric_val;
+                  member_last_eval_iter[static_cast<size_t>(k)] = m_iter;
+                  if (use_per_fold_es && m.eff_es_rounds > 0 && !m.finished) {
+                    if (metric_val < m.best_metric) {
+                      m.best_metric = metric_val;
+                      m.best_iter = m_iter;
+                      m.no_improve = 0;
+                      snapshot_member_oof(m, exec_stream);
+                    } else {
+                      ++m.no_improve;
+                      if (m.no_improve >= m.eff_es_rounds) {
+                        m.finished = true;
+                      }
+                    }
+                  }
+                } else {
+                  if (has_fold_masks_ && !defer_valid_loss_d2h && need_valid_metrics) {
+                    valid_metrics_grid[static_cast<size_t>(m_iter - 1) * static_cast<size_t>(K) + static_cast<size_t>(k)] =
+                        last_member_metric[static_cast<size_t>(k)];
+                  }
+                  member_last_eval_iter[static_cast<size_t>(k)] = m_iter;
+                }
+                int cur_max = ob_completed_iters.load(std::memory_order_relaxed);
+                while (m_iter > cur_max &&
+                       !ob_completed_iters.compare_exchange_weak(cur_max, m_iter, std::memory_order_relaxed)) {
+                }
+              }
+              m.finished = true;
+            }
+          } catch (...) {
+            ob_errors[static_cast<size_t>(w)] = std::current_exception();
+          }
+        };
+
+        if (ob_workers <= 1) {
+          run_ob_worker(0);
+        } else {
+          std::vector<std::thread> workers;
+          workers.reserve(static_cast<size_t>(ob_workers - 1));
+          for (int w = 1; w < ob_workers; ++w) {
+            workers.emplace_back(run_ob_worker, w);
+          }
+          run_ob_worker(0);
+          for (auto& th : workers) {
+            th.join();
+          }
+        }
+        SetCUDADevice(gpu_device_id_, __FILE__, __LINE__);
+        for (int w = 0; w < ob_workers; ++w) {
+          if (ob_errors[static_cast<size_t>(w)]) {
+            std::rethrow_exception(ob_errors[static_cast<size_t>(w)]);
+          }
+        }
+        completed_iters = std::max(completed_iters, ob_completed_iters.load(std::memory_order_relaxed));
       }
     } else {
       // Single-wave mean-across-folds early stopping (K <= S): lockstep across all K members.
@@ -2176,6 +2408,7 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
       }
     }
 
+    result.stats.total_trees_trained = atomic_trees_trained.load(std::memory_order_relaxed);
     if (defer_valid_loss_d2h && need_valid_metrics && completed_iters > 0) {
       for (int w = 0; w < S; ++w) {
         SynchronizeCUDAStream(slots_[w]->multiclass_exec_stream(), __FILE__, __LINE__);
@@ -2349,6 +2582,7 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
   }
 
   const auto t_train_end = std::chrono::steady_clock::now();
+  result.stats.total_trees_trained = atomic_trees_trained.load(std::memory_order_relaxed);
   result.stats.completed_iterations = completed_iters;
   result.stats.train_ms =
       std::chrono::duration<double, std::milli>(t_train_end - t_train_start).count();
