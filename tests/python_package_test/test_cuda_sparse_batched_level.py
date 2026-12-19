@@ -259,8 +259,10 @@ def test_sparse_batched_level_diag_activation():
     assert "sparse_layout" in off_log, off_log[-3000:]
 
     nonquant_log, _ = _run_diag_probe("auto,dense_rowdata:off,sparse_batched_level:on", quant_mode="none")
-    assert "batched_level_kernels=0" in nonquant_log, nonquant_log[-3000:]
-    assert "sparse_layout" in nonquant_log, nonquant_log[-3000:]
+    assert "batched_level_kernels=1" in nonquant_log, nonquant_log[-3000:]
+    assert "sparse=1 sparse_batched=1" in nonquant_log, nonquant_log[-3000:]
+    assert "device_tree: complete " in nonquant_log, nonquant_log[-3000:]
+    assert "device_tree: fallback (sparse_layout)" not in nonquant_log, nonquant_log[-3000:]
     assert "quantized construct: sparse_batched" not in nonquant_log, nonquant_log[-3000:]
 
     assert on_md5 == off_md5
