@@ -1817,7 +1817,8 @@ FALCATA_C_EXPORT int FLC_OptimizeBinaryThreshold(
  * \param is_binary Non-zero for binary classification, 0 for regression
  * \param sigmoid Binary sigmoid scaling factor (> 0; defaults to 1.0)
  * \param method_kind 0=best, 1=mean, 2=prob_mean, 3=top_k, 4=caruana, 5=caruana_auc, 6=caruana_pr_auc,
- *                    7=nn_ridge, 8=nn_ridge_simplex, 9=nn_logistic, 10=nn_logistic_simplex
+ *                    7=nn_ridge, 8=nn_ridge_simplex, 9=nn_logistic, 10=nn_logistic_simplex,
+ *                    11=caruana_pr_auc_calibrated, 12=caruana_auc_calibrated, 13=pr_auc_blend
  * \param alphas Optional length-``num_alphas`` regularization grid (nullable for default grid)
  * \param num_alphas Number of alpha candidates (0 uses default grid)
  * \param top_k Number of top families for ``method_kind == 3``

@@ -858,6 +858,9 @@ _SELECT_MERGE_METHOD_MAP = {
     "nn_ridge_simplex": 8,
     "nn_logistic": 9,
     "nn_logistic_simplex": 10,
+    "caruana_pr_auc_calibrated": 11,
+    "caruana_auc_calibrated": 12,
+    "pr_auc_blend": 13,
 }
 
 
