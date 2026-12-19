@@ -295,7 +295,8 @@ std::string DiverseEnsembleFamiliesJSON(const std::string& task,
                                         const std::string& preset,
                                         bool has_categoricals,
                                         bool include_oblique,
-                                        bool include_imbalanced);
+                                        bool include_imbalanced,
+                                        double na_rate = 0.0);
 
 }  // namespace Falcata
 

@@ -2702,6 +2702,19 @@ FALCATA_C_EXPORT int FLC_EnsembleDiverseFamilies(const char* task,
                                                  char* out_str);
 
 /*!
+ * \brief Extended diverse ensemble catalog adding missing-value local_imputation families when ``na_rate >= 0.01``.
+ */
+FALCATA_C_EXPORT int FLC_EnsembleDiverseFamiliesEx(const char* task,
+                                                   const char* preset,
+                                                   int has_categoricals,
+                                                   int include_oblique,
+                                                   int include_imbalanced,
+                                                   double na_rate,
+                                                   int64_t buffer_len,
+                                                   int64_t* out_len,
+                                                   char* out_str);
+
+/*!
  * \brief Compose ``num_arrays`` uint8 row-multiplicity vectors via saturating multiplication.
  *
  * Computes ``out[i] = min(255, prod_k arrays[k][i])`` in a single OpenMP pass.

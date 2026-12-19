@@ -122,7 +122,8 @@ std::vector<Param> ErtDeep(bool is_binary) {
 }
 
 std::vector<Family> StandardFamilies(const std::string& task, const std::string& preset,
-                                     bool has_categoricals, bool include_oblique) {
+                                     bool has_categoricals, bool include_oblique,
+                                     double na_rate = 0.0) {
   if (task != "binary" && task != "regression") {
     Log::Fatal("Unknown diverse ensemble task '%s' (expected binary or regression)", task.c_str());
   }
@@ -297,6 +298,21 @@ std::vector<Family> StandardFamilies(const std::string& task, const std::string&
                    all, 1.0, false, true, 250, 0});
     }
   }
+  if (na_rate >= 0.01) {
+    f.push_back({"gbdt_local_imp",
+                 {Str("boosting", "gbdt"), Str("missing_value_policy", "local_imputation"), Int("max_depth", 6),
+                  Int("num_leaves", 63), Num("learning_rate", 0.05), Num("feature_fraction", 0.75),
+                  Int("min_data_in_leaf", 20), Num("lambda_l2", 2.0)},
+                 all, 1.0, false, false, -1, -1});
+    if (standard) {
+      f.push_back({"et_local_imp",
+                   {Str("boosting", "gbdt"), Bool("extra_trees", true), Str("missing_value_policy", "local_imputation"),
+                    Int("max_depth", 8), Int("num_leaves", 127), Num("learning_rate", 0.04),
+                    Num("feature_fraction", 0.75), Num("feature_fraction_bynode", 0.7), Int("min_data_in_leaf", 15),
+                    Num("lambda_l2", 2.0)},
+                   all, 1.0, false, false, -1, -1});
+    }
+  }
   return f;
 }
 
@@ -394,8 +410,9 @@ std::string DiverseEnsembleFamiliesJSON(const std::string& task,
                                         const std::string& preset,
                                         bool has_categoricals,
                                         bool include_oblique,
-                                        bool include_imbalanced) {
-  std::vector<Family> fams = StandardFamilies(task, preset, has_categoricals, include_oblique);
+                                        bool include_imbalanced,
+                                        double na_rate) {
+  std::vector<Family> fams = StandardFamilies(task, preset, has_categoricals, include_oblique, na_rate);
   if (include_imbalanced) {
     if (task != "binary") {
       Log::Fatal("DiverseEnsembleFamiliesJSON: include_imbalanced=true requires task='binary'");

@@ -2684,6 +2684,28 @@ int FLC_EnsembleImbalancedFamilies(const char* preset,
   API_END();
 }
 
+int FLC_EnsembleDiverseFamiliesEx(const char* task,
+                                  const char* preset,
+                                  int has_categoricals,
+                                  int include_oblique,
+                                  int include_imbalanced,
+                                  double na_rate,
+                                  int64_t buffer_len,
+                                  int64_t* out_len,
+                                  char* out_str) {
+  API_BEGIN();
+  CHECK_NOTNULL(task);
+  CHECK_NOTNULL(preset);
+  CHECK_NOTNULL(out_len);
+  const std::string json = Falcata::DiverseEnsembleFamiliesJSON(
+      task, preset, has_categoricals != 0, include_oblique != 0, include_imbalanced != 0, na_rate);
+  *out_len = static_cast<int64_t>(json.size()) + 1;
+  if (*out_len <= buffer_len && out_str != nullptr) {
+    std::memcpy(out_str, json.c_str(), static_cast<size_t>(*out_len));
+  }
+  API_END();
+}
+
 int FLC_EnsembleDiverseFamilies(const char* task,
                                 const char* preset,
                                 int has_categoricals,
