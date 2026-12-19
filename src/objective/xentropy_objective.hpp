@@ -211,7 +211,7 @@ class CrossEntropy: public ObjectiveFunction {
     return std::log(pavg / (1.0f - pavg));
   }
 
- private:
+ protected:
   /*! \brief Number of data points */
   data_size_t num_data_;
   /*! \brief Pointer for label */
@@ -383,7 +383,7 @@ class CrossEntropyLambda: public ObjectiveFunction {
     return std::log(std::expm1(havg));
   }
 
- private:
+ protected:
   // z = 1 - exp(-u) with u = w * log1p(exp(s)) loses about -log10(u) digits as
   // u -> 0 and log10(e) * u digits as u grows, until it rounds to 0 or 1; the
   // expression in GetGradients is only used where u keeps it accurate.

@@ -52,20 +52,15 @@ ObjectiveFunction* ObjectiveFunction::CreateObjectiveFunctionCUDA(const std::str
   } else if (type == std::string("multiclassova")) {
     return new CUDAMulticlassOVA(config);
   } else if (type == std::string("cross_entropy")) {
-    Log::Warning("Objective cross_entropy is not implemented in cuda version. Fall back to boosting on CPU.");
-    return new CrossEntropy(config);
+    return new CUDACrossEntropy(config);
   } else if (type == std::string("cross_entropy_lambda")) {
-    Log::Warning("Objective cross_entropy_lambda is not implemented in cuda version. Fall back to boosting on CPU.");
-    return new CrossEntropyLambda(config);
+    return new CUDACrossEntropyLambda(config);
   } else if (type == std::string("mape")) {
-    Log::Warning("Objective mape is not implemented in cuda version. Fall back to boosting on CPU.");
-    return new RegressionMAPELOSS(config);
+    return new CUDARegressionMAPELoss(config);
   } else if (type == std::string("gamma")) {
-    Log::Warning("Objective gamma is not implemented in cuda version. Fall back to boosting on CPU.");
-    return new RegressionGammaLoss(config);
+    return new CUDARegressionGammaLoss(config);
   } else if (type == std::string("tweedie")) {
-    Log::Warning("Objective tweedie is not implemented in cuda version. Fall back to boosting on CPU.");
-    return new RegressionTweedieLoss(config);
+    return new CUDARegressionTweedieLoss(config);
   } else if (type == std::string("custom")) {
     Log::Warning("Using customized objective with cuda. This requires copying gradients from CPU to GPU, which can be slow.");
     return nullptr;
@@ -78,7 +73,8 @@ ObjectiveFunction* ObjectiveFunction::CreateObjectiveFunctionCUDA(const std::str
 bool ObjectiveFunction::HasCUDAObjective(const std::string& type) {
   // the types CreateObjectiveFunctionCUDA builds a CUDA class for
   for (const char* cuda_type : {"regression", "regression_l1", "quantile", "huber", "fair", "poisson", "binary",
-                                "lambdarank", "rank_xendcg", "multi_regression", "multiclass", "multiclassova"}) {
+                                "lambdarank", "rank_xendcg", "multi_regression", "multiclass", "multiclassova",
+                                "cross_entropy", "cross_entropy_lambda", "mape", "gamma", "tweedie"}) {
     if (type == std::string(cuda_type)) {
       return true;
     }

@@ -804,10 +804,10 @@ class RegressionMAPELOSS : public RegressionL1loss {
   }
 
   bool IsConstantHessian() const override {
-    return true;
+    return weights_ == nullptr;
   }
 
- private:
+ protected:
   std::vector<label_t> label_weight_;
 };
 
@@ -891,7 +891,7 @@ class RegressionTweedieLoss: public RegressionPoissonLoss {
     return "tweedie";
   }
 
- private:
+ protected:
   double rho_;
 };
 

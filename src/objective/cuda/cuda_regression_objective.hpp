@@ -216,6 +216,75 @@ class CUDARegressionQuantileloss : public CUDAPercentileRegressionObjective<Regr
 };
 
 
+class CUDARegressionMAPELoss : public CUDAPercentileRegressionObjective<RegressionMAPELOSS> {
+ public:
+  explicit CUDARegressionMAPELoss(const Config& config);
+
+  explicit CUDARegressionMAPELoss(const std::vector<std::string>& strs);
+
+  ~CUDARegressionMAPELoss();
+
+  void Init(const Metadata& metadata, data_size_t num_data) override;
+
+ protected:
+  void LaunchGetGradientsKernel(const double* score, score_t* gradients, score_t* hessians) const override;
+
+  double LaunchCalcInitScoreKernel(const int class_id) const override;
+
+  void LaunchRenewTreeOutputCUDAKernel(
+    const double* score, const data_size_t* data_indices_in_leaf, const data_size_t* num_data_in_leaf,
+    const data_size_t* data_start_in_leaf, const int num_leaves, double* leaf_value) const override;
+
+  CUDAVector<label_t> cuda_label_weight_;
+};
+
+
+class CUDARegressionGammaLoss : public CUDARegressionObjectiveInterface<RegressionGammaLoss> {
+ public:
+  explicit CUDARegressionGammaLoss(const Config& config);
+
+  explicit CUDARegressionGammaLoss(const std::vector<std::string>& strs);
+
+  ~CUDARegressionGammaLoss();
+
+ private:
+  void LaunchGetGradientsKernel(const double* score, score_t* gradients, score_t* hessians) const override;
+
+  const double* LaunchConvertOutputCUDAKernel(const data_size_t num_data, const double* input, double* output) const override;
+
+  bool NeedConvertOutputCUDA() const override { return true; }
+
+  CUDAOutputTransform GetCUDAOutputTransform(double* /*param*/) const override {
+    return CUDAOutputTransform::kExp;
+  }
+
+  double LaunchCalcInitScoreKernel(const int class_id) const override;
+};
+
+
+class CUDARegressionTweedieLoss : public CUDARegressionObjectiveInterface<RegressionTweedieLoss> {
+ public:
+  explicit CUDARegressionTweedieLoss(const Config& config);
+
+  explicit CUDARegressionTweedieLoss(const std::vector<std::string>& strs);
+
+  ~CUDARegressionTweedieLoss();
+
+ private:
+  void LaunchGetGradientsKernel(const double* score, score_t* gradients, score_t* hessians) const override;
+
+  const double* LaunchConvertOutputCUDAKernel(const data_size_t num_data, const double* input, double* output) const override;
+
+  bool NeedConvertOutputCUDA() const override { return true; }
+
+  CUDAOutputTransform GetCUDAOutputTransform(double* /*param*/) const override {
+    return CUDAOutputTransform::kExp;
+  }
+
+  double LaunchCalcInitScoreKernel(const int class_id) const override;
+};
+
+
 }  // namespace Falcata
 
 #endif  // USE_CUDA
