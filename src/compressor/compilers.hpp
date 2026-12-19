@@ -15,6 +15,7 @@
 #include <memory>
 #ifdef USE_CUDA
 #include <mutex>
+#include "embedded_transform.hpp"
 #endif
 #include <string>
 #include <vector>
@@ -128,6 +129,7 @@ class FilGpuModel {
   double sigmoid_scale_ = 0.0;  // > 0 for binary sigmoid
   std::string objective_str_;
   std::unique_ptr<ObjectiveFunction> objective_;
+  EmbeddedFeatureTransform embedded_transform_;
 
   // Opaque device buffers (managed in fil_cuda.cu when USE_CUDA is defined).
   FilNode16* d_nodes_ = nullptr;

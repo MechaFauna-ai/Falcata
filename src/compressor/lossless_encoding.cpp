@@ -22,6 +22,7 @@
 #include <vector>
 
 #include "../boosting/gbdt.h"
+#include "embedded_transform.hpp"
 #include "tree_access.hpp"
 
 namespace Falcata {
@@ -31,6 +32,7 @@ namespace {
 
 constexpr uint32_t kEncMagic = 0x434E4546u;  // "FENC"
 constexpr uint32_t kEncVersion = 1u;
+constexpr uint32_t kPoolTrailerMagic = 0x4C4F4F50u;  // "POOL"
 constexpr int kMaxDepthBuckets = 32;
 constexpr int kFeatDepthBuckets = 4;  // d=0, d=1, d in [2..3], d >= 4
 constexpr uint32_t kRangeTop = 1u << 24;
@@ -955,7 +957,19 @@ std::string CompressLosslessEncoding(
   WriteVarUint(&out, leaf_payload.size());
   out.append(leaf_payload);
 
-  stats.meta_bytes = static_cast<int64_t>(meta_z.size() + tables_z.size() + 8);
+  int64_t pool_trailer_bytes = 0;
+  if (gbdt.GetCatCTRPool() != nullptr || gbdt.GetObliquePool() != nullptr) {
+    EmbeddedFeatureTransform xform;
+    xform.InitFromBoosting(gbdt, static_cast<int32_t>(num_features));
+    const std::string pool_raw = xform.SerializeTextSection();
+    const std::string pool_z = ZlibCompress(pool_raw);
+    const size_t before_sz = out.size();
+    WritePod(&out, kPoolTrailerMagic);
+    append_blob(pool_z, pool_raw.size());
+    pool_trailer_bytes = static_cast<int64_t>(out.size() - before_sz);
+  }
+
+  stats.meta_bytes = static_cast<int64_t>(meta_z.size() + tables_z.size() + 8) + pool_trailer_bytes;
   stats.topology_bytes = static_cast<int64_t>(topo_stream.size());
   stats.feature_bytes = static_cast<int64_t>(feat_stream.size());
   stats.decision_bytes = static_cast<int64_t>(dt_stream.size());
@@ -1283,6 +1297,26 @@ std::unique_ptr<GBDT> DecompressLosslessEncoding(
                                 average_output,
                                 obj_str,
                                 fnames);
+
+  if (pos < len) {
+    uint32_t trailer_magic = 0;
+    if (!ReadPod(p, len, &pos, &trailer_magic) || trailer_magic != kPoolTrailerMagic) {
+      Log::Fatal("LosslessEncoding decompress: invalid embedded pool trailer.");
+    }
+    const std::string pool_text = read_zblob();
+    if (pos != len) {
+      Log::Fatal("LosslessEncoding decompress: unexpected trailing bytes after embedded pool section.");
+    }
+    EmbeddedFeatureTransform xform = EmbeddedFeatureTransform::DeserializeTextSection(
+        pool_text, static_cast<int32_t>(num_features));
+    // ObliquePool must be attached before CatCTRPool when both are present.
+    if (xform.oblique_pool != nullptr) {
+      out->SetObliquePool(std::move(xform.oblique_pool));
+    }
+    if (xform.cat_ctr_pool != nullptr) {
+      out->SetCatCTRPool(std::move(xform.cat_ctr_pool));
+    }
+  }
 
   if (out_decompress_time_s != nullptr) {
     *out_decompress_time_s =

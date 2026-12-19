@@ -862,6 +862,7 @@ std::unique_ptr<QuickScorerModel> CompressQuickScorer(
 
   auto model = std::unique_ptr<QuickScorerModel>(new QuickScorerModel());
   model->num_features_ = num_features;
+  model->embedded_transform_.InitFromBoosting(gbdt, num_features);
   model->variant_ = config.variant;
   model->average_divisor_ =
       (GBDTAccess::AverageOutput(gbdt) && num_trees > 0) ? static_cast<double>(num_trees) : 1.0;
@@ -977,9 +978,11 @@ void QuickScorerModel::PredictFloat32(const float* data,
                                       int num_threads,
                                       double* out) const {
   if (num_rows <= 0) return;
-  if (num_cols < num_features_) {
-    Log::Fatal("QuickScorer predict: input has %d columns, expected at least %d.",
-               num_cols, num_features_);
+  std::vector<float> expanded;
+  if (embedded_transform_.ResolveAndValidate(num_cols, "QuickScorer predict")) {
+    embedded_transform_.ExpandMatrixFloat(data, num_rows, num_cols, num_threads, &expanded);
+    data = expanded.data();
+    num_cols = num_features_;
   }
   int max_words = 1;
   for (const auto& b : blocks_) {
@@ -1068,9 +1071,11 @@ void QuickScorerModel::PredictFloat64(const double* data,
                                       int num_threads,
                                       double* out) const {
   if (num_rows <= 0) return;
-  if (num_cols < num_features_) {
-    Log::Fatal("QuickScorer predict: input has %d columns, expected at least %d.",
-               num_cols, num_features_);
+  std::vector<double> expanded;
+  if (embedded_transform_.ResolveAndValidate(num_cols, "QuickScorer predict")) {
+    embedded_transform_.ExpandMatrixDouble(data, num_rows, num_cols, num_threads, &expanded);
+    data = expanded.data();
+    num_cols = num_features_;
   }
   int max_words = 1;
   for (const auto& b : blocks_) {
