@@ -36,18 +36,15 @@ Falcata exposes the full LightGBM tree-regularization toolkit on both GPU and CP
 - If a node's best split falls below the threshold, that node stops splitting immediately — **descendant splits below it are never explored**.
 - Because stopped leaves are never expanded, `min_gain_to_split` also speeds up training.
 
-### Bottom-Up Post-Pruning (`post_prune_gamma`, upcoming — PR #826)
+### Bottom-Up Post-Pruning (`post_prune_gamma`)
 
-!!! info "Availability"
-    Bottom-up post-pruning (`post_prune_gamma` / `min_split_loss`) is implemented in [PR #826](https://github.com/MechaFauna-ai/Falcata/pull/826) (tracking [Issue #822](https://github.com/MechaFauna-ai/Falcata/issues/822)). Once merged, `post_prune_gamma` will also appear automatically in the [Parameters Reference](../reference/parameters.md).
-
-Unlike pre-pruning, **XGBoost-style bottom-up post-pruning** lets the tree grow first (discovering multi-step interaction splits such as XOR where a shallow split has near-zero immediate gain but unlocks high-gain child splits), and then **recursively collapses leaf-pair subtrees bottom-up at the end of each tree** whenever an internal node's split gain is below the threshold:
+Unlike pre-pruning, **XGBoost-style bottom-up post-pruning** (`post_prune_gamma` / `min_split_loss`, default `0.0`, shipped in Falcata 1.4.0 on both CPU and CUDA) lets the tree grow first (discovering multi-step interaction splits such as XOR where a shallow split has near-zero immediate gain but unlocks high-gain child splits), and then **recursively collapses leaf-pair subtrees bottom-up at the end of each tree** whenever an internal node's split gain is below the threshold:
 
 - **When it runs**: Automatically inside tree construction (`Train()`), immediately after tree growth finishes and *before* shrinkage, leaf renewal, and score updates — so subsequent boosting iterations train on the exact residuals of the pruned tree.
 - **How it differs from `min_gain_to_split`**:
   - `min_gain_to_split` prunes **top-down during growth** (cannot look past weak parent splits).
   - `post_prune_gamma` prunes **bottom-up after growth** (preserves weak parent splits if they lead to strong grandchildren, while collapsing dead branches that never paid off).
-- **Scale note**: `post_prune_gamma` is evaluated in Falcata's native `split_gain` units, matching XGBoost's `gamma` / `min_split_loss` **1:1**.
+- **Scale note**: `post_prune_gamma` is evaluated in Falcata's native `split_gain` units, matching XGBoost's `gamma` / `min_split_loss` **1:1**. With `monotone_constraints`, only `monotone_constraints_method="basic"` is supported.
 
 ---
 
@@ -89,7 +86,20 @@ Falcata supports native optimal multi-way categorical partitioning (Fisher's exa
   - `min_data_per_group` (default `100`): Minimum rows per categorical group.
   - `max_cat_threshold` (default `32`): Maximum split points considered when partitioning sorted categories.
   - `max_cat_to_onehot` (default `4`): Categories with cardinality `<=` this value use one-vs-rest splits.
+  - `cat_random_search` (default `0`): When `> 0`, evaluates `cat_random_search` random category subsets (each drawing a uniform subset size in `[1, min(max_cat_threshold, (num_candidate_cats + 1) / 2)]` without replacement) instead of the exact sorted search — acting as a strong TF-DF-style regularizer on high-cardinality categorical features. Supported on CPU and CUDA (in 1.4.0, CUDA runs `cat_random_search` via stateless Philox RNG inside level-batched and complete `device_tree` flows).
 - **CUDA performance**: Mixed numerical + categorical datasets run numerical features on the warp split finder and categorical features in a compact block launch (`warp_find_mixed_cat`), using ordered integer category sorting and certified FP32 gain-bound pruning.
+
+---
+
+## Missing-Value Handling (`missing_value_policy`)
+
+By default (`missing_value_policy="default_direction"`), Falcata learns the gradient-optimal direction (left or right) for missing values at every split. Inspired by TF-DF, Falcata 1.4.0 adds local imputation policies natively on CPU and CUDA for datasets with missingness shift or high missing-value rates:
+
+| `missing_value_policy` | Behavior |
+| --- | --- |
+| `"default_direction"` *(default)* | Evaluates routing missing values left vs. right and picks the gradient-optimal direction at each split. |
+| `"local_imputation"` | Routes missing values according to the node's Hessian-weighted observed mean bin (deterministic, robust when missingness patterns shift at test time; equals row frequency for unweighted L2). |
+| `"random_local_imputation"` | Samples a routing bin from the node's Hessian-weighted observed bin distribution (controlled by `missing_imputation_seed`, default `29`), adding diversity across trees and ensembles. |
 
 ---
 

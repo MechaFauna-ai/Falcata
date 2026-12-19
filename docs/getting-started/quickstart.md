@@ -135,6 +135,8 @@ The same works with `FalcataRegressor` / `FalcataClassifier`: passing CUDA tenso
 
 ## 4. Cross-Validation (`falcata.cv`)
 
+`flc.cv()` uses native C++ `KFold`, `StratifiedKFold`, and `GroupKFold` (`FLC_BuildFoldIds`) — no `scikit-learn` installation is required. When training on CUDA with a supported objective, `batched="auto"` runs all folds concurrently on one shared GPU `Dataset` (see [Batched Ensembles & GPU CV](../guides/batched-ensembles.md)):
+
 ```python
 import falcata as flc
 
@@ -151,6 +153,8 @@ cv_res = flc.cv(
 )
 cv_booster = cv_res["cvbooster"]  # CVBooster holding all 5 fold boosters
 ```
+
+For pure-tree GPU AutoML across heterogeneous tree families with native C++ sparse selection and single-`Booster` compilation, see [Diverse Ensembles & AutoML](../guides/diverse-ensembles-automl.md). To accelerate inference and shrink model artifacts losslessly, see [Lossless Forest Compression](../guides/forest-compression.md).
 
 ---
 

@@ -30,6 +30,8 @@ booster = flc.train(params, dtrain, num_boost_round=500)
 ```
 
 - **Row-split vs feature-split on a single node**: `tree_learner="serial"` (default) partitions rows across GPUs; `tree_learner="feature"` with `num_gpu > 1` selects Falcata's in-process single-node **feature-parallel** multi-GPU strategy (full rows on each GPU, feature stripes across GPUs, small per-level winner merge).
+- **1.4.0 NCCL execution overhaul**: Multi-GPU NCCL training runs on a persistent worker thread pool with dedicated non-blocking streams, packed collectives, and compacted level reductions, eliminating per-iteration thread spawn and legacy default-stream sync hazards.
+- **Opt-in FP32 NCCL histograms (`FALCATA_NCCL_FP32_HIST`)**: By default, multi-GPU NCCL keeps histograms in verified FP64. Set `FALCATA_NCCL_FP32_HIST=1` to opt into FP32 histograms when `cuda_precision="fp32"` (all ranks run a cross-rank `ncclMin` consensus so mismatched per-node environment variables cannot diverge or hang).
 - **Boosting types**: Multi-GPU NCCL training applies to `boosting="gbdt"` only (`rf` and `dart` silently train on a single GPU). Row bagging and GOSS (`data_sample_strategy="goss"`) are not supported under multi-GPU NCCL training; use `num_gpu=1` with bagging or GOSS.
 
 ### Installing the NCCL Runtime
@@ -49,7 +51,7 @@ If `libnccl.so.2` is not found at runtime, Falcata logs a warning and **continue
 ### Important Constraints & Performance Characteristics
 
 !!! warning "Multi-GPU is for capacity, not small-data speed"
-    - **Host-staged NCCL transport**: By default, the multi-GPU trainer sets `NCCL_P2P_DISABLE=1` (unless already explicitly set in your environment) and exchanges histograms over host-staged transport, because NCCL peer-to-peer transport currently deadlocks the multi-GPU trainer on P2P-capable topologies (do not set `NCCL_P2P_DISABLE=0` unless debugging). Multi-GPU is designed for **datasets that do not fit on one GPU** — on small/medium data that fits on a single card, `num_gpu > 1` is typically several times slower than `num_gpu=1`.
+    - **Host-staged NCCL transport (`NCCL_P2P_DISABLE`)**: By default, the multi-GPU trainer sets `NCCL_P2P_DISABLE=1` (unless already explicitly set in your environment) and exchanges histograms over host-staged transport until full 2×GPU P2P hardware re-verification completes. Following the 1.4.0 non-blocking stream and persistent worker-pool overhaul, you can export `NCCL_P2P_DISABLE=0` to test P2P transport on P2P-capable topologies. Multi-GPU is designed for **datasets that do not fit on one GPU** — on small/medium data that fits on a single card, `num_gpu > 1` is typically several times slower than `num_gpu=1`.
     - **Quantized training requires depth-limited trees**: When `num_gpu > 1` and gradient quantization is active (`quant_mode` other than `"none"`, including via `use_quantized_grad=True` or `deterministic=True`), you **must** specify a depth-limited configuration:
       - a positive `max_depth` with `2^max_depth <= num_leaves + 1` (e.g., `num_leaves=127, max_depth=7`), or `num_leaves=2`,
       - no forced splits, and no CEGB.
