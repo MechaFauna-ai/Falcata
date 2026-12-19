@@ -2693,6 +2693,12 @@ bool Dataset::SetFloatField(const char* field_name, const float* field_data,
 #else
     metadata_.SetWeights(field_data, num_element);
 #endif
+  } else if (name == std::string("label_upper_bound")) {
+#ifdef LABEL_T_USE_DOUBLE
+    Log::Fatal("Don't support LABEL_T_USE_DOUBLE");
+#else
+    metadata_.SetLabelUpperBound(field_data, num_element);
+#endif
   } else {
     return false;
   }
@@ -2745,6 +2751,13 @@ bool Dataset::GetFloatField(const char* field_name, data_size_t* out_len,
 #else
     *out_ptr = metadata_.weights();
     *out_len = num_data_;
+#endif
+  } else if (name == std::string("label_upper_bound")) {
+#ifdef LABEL_T_USE_DOUBLE
+    Log::Fatal("Don't support LABEL_T_USE_DOUBLE");
+#else
+    *out_ptr = metadata_.label_upper_bound();
+    *out_len = (*out_ptr != nullptr) ? num_data_ : 0;
 #endif
   } else {
     return false;

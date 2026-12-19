@@ -915,6 +915,7 @@ _C_API_TREES_DF_FLAG_ALL_VALUES_INT = 1 << 5
 """Data type of data field"""
 _FIELD_TYPE_MAPPER = {
     "label": _C_API_DTYPE_FLOAT32,
+    "label_upper_bound": _C_API_DTYPE_FLOAT32,
     "weight": _C_API_DTYPE_FLOAT32,
     "init_score": _C_API_DTYPE_FLOAT64,
     "group": _C_API_DTYPE_INT32,
@@ -2611,6 +2612,7 @@ class Dataset:
         params: Optional[Dict[str, Any]] = None,
         free_raw_data: bool = True,
         position: Optional[_FALCATA_PositionType] = None,
+        label_upper_bound: Optional[_FALCATA_LabelType] = None,
     ):
         """Initialize Dataset.
 
@@ -2652,6 +2654,8 @@ class Dataset:
             If True, raw data is freed after constructing inner Dataset.
         position : numpy 1-D array, pandas Series or None, optional (default=None)
             Position of items used in unbiased learning-to-rank task.
+        label_upper_bound : list, numpy 1-D array, pandas Series or None, optional (default=None)
+            Optional upper label bounds for right-, left-, or interval-censored ``survival_aft`` data.
         """
         self._handle: Optional[_DatasetHandle] = None
         self.data = data
@@ -2660,6 +2664,7 @@ class Dataset:
         self.weight = weight
         self.group = group
         self.position = position
+        self.label_upper_bound = label_upper_bound
         self.init_score = init_score
         self.feature_name: _FALCATA_FeatureNameConfiguration = feature_name
         self.categorical_feature: _FALCATA_CategoricalFeatureConfiguration = categorical_feature
@@ -2967,6 +2972,7 @@ class Dataset:
         categorical_feature: _FALCATA_CategoricalFeatureConfiguration,
         params: Optional[Dict[str, Any]],
         position: Optional[_FALCATA_PositionType],
+        label_upper_bound: Optional[_FALCATA_LabelType] = None,
     ) -> "Dataset":
         if data is None:
             self._handle = None
@@ -3097,6 +3103,8 @@ class Dataset:
             self.set_group(group)
         if position is not None:
             self.set_position(position)
+        if label_upper_bound is not None:
+            self.set_label_upper_bound(label_upper_bound)
         if isinstance(predictor, _InnerPredictor):
             if self._predictor is None and init_score is not None:
                 _log_warning("The init_score will be overridden by the prediction of init_model.")
@@ -3599,6 +3607,7 @@ class Dataset:
                         weight=self.weight,
                         group=self.group,
                         position=self.position,
+                        label_upper_bound=self.label_upper_bound,
                         init_score=self.init_score,
                         predictor=self._predictor,
                         feature_name=self.feature_name,
@@ -3635,6 +3644,8 @@ class Dataset:
                         self.set_group(self.group)
                     if self.position is not None:
                         self.set_position(self.position)
+                    if self.label_upper_bound is not None:
+                        self.set_label_upper_bound(self.label_upper_bound)
                     # Weights queued via set_weight() before construction were
                     # silently dropped on the subset path: group and position
                     # are re-applied here but weight never was (the fresh-
@@ -3667,6 +3678,7 @@ class Dataset:
                     categorical_feature=self.categorical_feature,
                     params=self.params,
                     position=self.position,
+                    label_upper_bound=self.label_upper_bound,
                 )
             if self.free_raw_data:
                 self.data = None
@@ -4255,6 +4267,21 @@ class Dataset:
                 self.position = self.get_field("position")  # original values can be modified at cpp side
             else:
                 self.set_field("position", None)
+        return self
+
+    def set_label_upper_bound(
+        self,
+        label_upper_bound: Optional[_FALCATA_LabelType],
+    ) -> "Dataset":
+        """Set upper label bounds of Dataset (used for censored survival_aft)."""
+        self.label_upper_bound = label_upper_bound
+        if self._handle is not None:
+            if label_upper_bound is None:
+                self.set_field("label_upper_bound", None)
+            else:
+                arr = _list_to_1d_numpy(data=label_upper_bound, dtype=np.float32, name="label_upper_bound")
+                self.set_field("label_upper_bound", arr)
+                self.label_upper_bound = self.get_field("label_upper_bound")
         return self
 
     def get_feature_name(self) -> List[str]:

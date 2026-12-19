@@ -120,6 +120,16 @@ void Metadata::Init(const Metadata& fullset, const data_size_t* used_indices, da
     label_[i] = fullset.label_[used_indices[i]];
   }
 
+  if (!fullset.label_upper_bound_.empty()) {
+    label_upper_bound_.resize(num_used_indices);
+#pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static, 512) if (num_used_indices >= 1024)
+    for (data_size_t i = 0; i < num_used_indices; ++i) {
+      label_upper_bound_[i] = fullset.label_upper_bound_[used_indices[i]];
+    }
+  } else {
+    label_upper_bound_.clear();
+  }
+
   if (!fullset.weights_.empty()) {
     weights_ = std::vector<label_t>(num_used_indices);
     num_weights_ = num_used_indices;
@@ -581,6 +591,33 @@ void Metadata::SetWeights(const label_t* weights, data_size_t len) {
   SetWeightsFromIterator(weights, weights + len);
 }
 
+void Metadata::SetLabelUpperBound(const label_t* label_upper_bound, data_size_t len) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (label_upper_bound == nullptr || len == 0) {
+    label_upper_bound_.clear();
+    #ifdef USE_CUDA
+    if (cuda_metadata_ != nullptr) {
+      cuda_metadata_->SetLabelUpperBound(nullptr, 0);
+    }
+    #endif  // USE_CUDA
+    return;
+  }
+  if (num_data_ != len) {
+    Log::Fatal("Length of label_upper_bound (%d) differs from #data (%d)", len, num_data_);
+  }
+  label_upper_bound_.resize(num_data_);
+  // Preserve +inf verbatim for right-censored survival targets (unlike Common::AvoidInf).
+  #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static, 512) if (num_data_ >= 1024)
+  for (data_size_t i = 0; i < num_data_; ++i) {
+    label_upper_bound_[i] = label_upper_bound[i];
+  }
+  #ifdef USE_CUDA
+  if (cuda_metadata_ != nullptr) {
+    cuda_metadata_->SetLabelUpperBound(label_upper_bound_.data(), num_data_);
+  }
+  #endif  // USE_CUDA
+}
+
 #ifndef LGB_R_BUILD
 void Metadata::SetWeights(struct ArrowArrayStream* stream) {
   ArrowChunkedArray chunked_array(stream);
@@ -946,7 +983,7 @@ void Metadata::FinishLoad() {
 #ifdef USE_CUDA
 void Metadata::CreateCUDAMetadata(const int gpu_device_id) {
   cuda_metadata_.reset(new CUDAMetadata(gpu_device_id));
-  cuda_metadata_->Init(label_, weights_, query_boundaries_, query_weights_, init_score_, positions_);
+  cuda_metadata_->Init(label_, weights_, query_boundaries_, query_weights_, init_score_, positions_, label_upper_bound_);
 }
 #endif  // USE_CUDA
 

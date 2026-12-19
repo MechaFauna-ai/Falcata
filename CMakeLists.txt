@@ -837,6 +837,7 @@ set(
       src/objective/cuda/cuda_multiclass_objective.cpp
       src/objective/cuda/cuda_rank_objective.cpp
       src/objective/cuda/cuda_regression_objective.cpp
+      src/objective/cuda/cuda_survival_objective.cpp
       src/objective/cuda/cuda_binary_objective.cu
       src/objective/cuda/cuda_multiclass_objective.cu
       src/objective/cuda/cuda_multiclass_objective_registers.cu
@@ -844,6 +845,7 @@ set(
       src/objective/cuda/cuda_multiclass_objective_lean_weighted.cu
       src/objective/cuda/cuda_rank_objective.cu
       src/objective/cuda/cuda_regression_objective.cu
+      src/objective/cuda/cuda_survival_objective.cu
       src/treelearner/cuda/cuda_best_split_finder.cpp
       src/treelearner/cuda/cuda_data_partition.cpp
       src/treelearner/cuda/cuda_ensemble_trainer.cpp

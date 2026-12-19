@@ -24,11 +24,17 @@ void CUDAMetadata::Init(const std::vector<label_t>& label,
                         const std::vector<data_size_t>& query_boundaries,
                         const std::vector<label_t>& query_weights,
                         const std::vector<double>& /*init_score*/,
-                        const std::vector<data_size_t>& positions) {
+                        const std::vector<data_size_t>& positions,
+                        const std::vector<label_t>& label_upper_bound) {
   if (label.size() == 0) {
     cuda_label_.Clear();
   } else {
     cuda_label_.InitFromHostVector(label);
+  }
+  if (label_upper_bound.size() == 0) {
+    cuda_label_upper_bound_.Clear();
+  } else {
+    cuda_label_upper_bound_.InitFromHostVector(label_upper_bound);
   }
   if (weight.size() == 0) {
     cuda_weights_.Clear();
@@ -51,6 +57,14 @@ void CUDAMetadata::Init(const std::vector<label_t>& label,
 
 void CUDAMetadata::SetLabel(const label_t* label, data_size_t len) {
   cuda_label_.InitFromHostMemory(label, static_cast<size_t>(len));
+}
+
+void CUDAMetadata::SetLabelUpperBound(const label_t* label_upper_bound, data_size_t len) {
+  if (label_upper_bound == nullptr || len == 0) {
+    cuda_label_upper_bound_.Clear();
+    return;
+  }
+  cuda_label_upper_bound_.InitFromHostMemory(label_upper_bound, static_cast<size_t>(len));
 }
 
 void CUDAMetadata::SetWeights(const label_t* weights, data_size_t len) {

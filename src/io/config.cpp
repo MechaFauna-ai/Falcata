@@ -1101,6 +1101,17 @@ void Config::CheckParamConflict(const std::unordered_map<std::string, std::strin
     Log::Warning("bagging_by_query=true is only compatible with data_sample_strategy=bagging. Setting bagging_by_query=false.");
     bagging_by_query = false;
   }
+  {
+    std::string dist_lower = aft_loss_distribution;
+    std::transform(dist_lower.begin(), dist_lower.end(), dist_lower.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    if (dist_lower != std::string("normal") && dist_lower != std::string("logistic") &&
+        dist_lower != std::string("extreme")) {
+      Log::Fatal("Unknown aft_loss_distribution '%s'; expected 'normal', 'logistic', or 'extreme'.",
+                 aft_loss_distribution.c_str());
+    }
+    aft_loss_distribution = dist_lower;
+  }
   CheckSharedParams();
 }
 

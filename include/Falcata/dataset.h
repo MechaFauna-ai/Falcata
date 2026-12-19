@@ -176,6 +176,8 @@ class Metadata {
   void SetLabel(struct ArrowArrayStream* stream);
   void SetLabel(int64_t n_chunks, struct ArrowArray* chunks, struct ArrowSchema* schema);
 
+  void SetLabelUpperBound(const label_t* label_upper_bound, data_size_t len);
+
   void SetWeights(const label_t* weights, data_size_t len);
   void SetWeights(struct ArrowArrayStream* stream);
   void SetWeights(int64_t n_chunks, struct ArrowArray* chunks, struct ArrowSchema* schema);
@@ -277,6 +279,17 @@ class Metadata {
   inline const label_t* weights() const {
     if (!weights_.empty()) {
       return weights_.data();
+    } else {
+      return nullptr;
+    }
+  }
+
+  /*!
+  * \brief Get upper label bounds for censored survival data, or nullptr if unset.
+  */
+  inline const label_t* label_upper_bound() const {
+    if (!label_upper_bound_.empty()) {
+      return label_upper_bound_.data();
     } else {
       return nullptr;
     }
@@ -428,6 +441,8 @@ class Metadata {
   data_size_t num_positions_;
   /*! \brief Label data */
   std::vector<label_t> label_;
+  /*! \brief Optional upper label bounds for interval/right-censored survival targets */
+  std::vector<label_t> label_upper_bound_;
   /*! \brief Weights data */
   std::vector<label_t> weights_;
   /*! \brief Positions data */
