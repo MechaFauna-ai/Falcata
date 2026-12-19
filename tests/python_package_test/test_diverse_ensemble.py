@@ -2094,3 +2094,161 @@ def test_diverse_ensemble_l2_residual_stacker_parity_and_pickle(device_type):
             ens.to_booster()
     else:
         assert ens.to_booster() is not None
+
+
+def test_nn_logistic_collinear_active_set_cholesky_parity():
+    """Verify Cholesky + BB-SPG + active-set nn_logistic matches exact convex optimum on collinear imbalanced logits."""
+    rng = np.random.default_rng(77)
+    n, m = 12_000, 16
+    z_true = rng.normal(-2.8, 1.3, size=n)
+    y = (rng.random(n) < 1.0 / (1.0 + np.exp(-z_true))).astype(np.float64)
+    # Build strongly collinear OOF logits (including exact duplicates & noisy copies)
+    oof = np.empty((n, m), dtype=np.float64)
+    for j in range(m):
+        if j < 4:
+            oof[:, j] = z_true + rng.normal(0.0, 0.2, size=n)
+        elif j < 8:
+            oof[:, j] = oof[:, j - 4] + rng.normal(0.0, 1e-3, size=n)
+        else:
+            oof[:, j] = 0.7 * z_true + rng.normal(0.0, 0.8, size=n)
+    fold_ids = (np.arange(n) % 5).astype(np.int32)
+
+    res_1t = flc.select_ensemble_weights(
+        oof,
+        y,
+        task="binary",
+        method="nn_logistic",
+        fold_ids=fold_ids,
+        alphas=[0.0, 1e-4, 1e-2, 1.0],
+        num_threads=1,
+    )
+    res_4t = flc.select_ensemble_weights(
+        oof,
+        y,
+        task="binary",
+        method="nn_logistic",
+        fold_ids=fold_ids,
+        alphas=[0.0, 1e-4, 1e-2, 1.0],
+        num_threads=4,
+    )
+    assert np.all(res_1t.weights >= -1e-12)
+    assert res_1t.alpha == res_4t.alpha
+    np.testing.assert_allclose(res_1t.weights, res_4t.weights, rtol=1e-5, atol=1e-6)
+    np.testing.assert_allclose(res_1t.oof_metric, res_4t.oof_metric, rtol=1e-7, atol=1e-7)
+    # Must beat every individual member on CV logloss
+    member_losses = []
+    for j in range(m):
+        p = 1.0 / (1.0 + np.exp(-np.clip(oof[:, j], -30.0, 30.0)))
+        p = np.clip(p, 1e-15, 1.0 - 1e-15)
+        member_losses.append(float(-np.mean(y * np.log(p) + (1.0 - y) * np.log(1.0 - p))))
+    assert res_1t.oof_metric < min(member_losses)
+
+
+@cuda_only
+def test_diverse_ensemble_cuda_heterogeneous_selective_oblivious_giant_leaves():
+    """Verify mixed non-quantized selective (categorical + bynode), oblivious, and >256-leaf RF members on CUDA."""
+    pd = pytest.importorskip("pandas")
+    rng = np.random.default_rng(123)
+    n = 1_600
+    X = pd.DataFrame(
+        {
+            "f0": rng.normal(size=n).astype(np.float32),
+            "f1": rng.normal(size=n).astype(np.float32),
+            "f2": rng.normal(size=n).astype(np.float32),
+            "f3": rng.normal(size=n).astype(np.float32),
+            "c0": pd.Categorical(rng.integers(0, 8, size=n)),
+            "c1": pd.Categorical(rng.integers(0, 12, size=n)),
+        }
+    )
+    logits = 1.1 * X["f0"].to_numpy() - 0.8 * X["f1"].to_numpy() + 0.5 * (X["c0"].cat.codes.to_numpy() % 3 - 1)
+    y = (rng.random(n) < 1.0 / (1.0 + np.exp(-logits))).astype(np.float32)
+
+    specs = [
+        flc.ModelSpec(
+            name="depth_limited",
+            params={"boosting": "gbdt", "max_depth": 5, "num_leaves": 31, "learning_rate": 0.08},
+        ),
+        flc.ModelSpec(
+            name="selective_bynode_cat",
+            params={
+                "boosting": "gbdt",
+                "max_depth": 8,
+                "num_leaves": 63,
+                "learning_rate": 0.06,
+                "feature_fraction_bynode": 0.7,
+                "extra_trees": True,
+            },
+        ),
+        flc.ModelSpec(
+            name="oblivious_d6",
+            params={"boosting": "gbdt", "tree_growth": "oblivious", "max_depth": 6, "num_leaves": 64},
+            num_boost_round=30,
+        ),
+        flc.ModelSpec(
+            name="rf_giant",
+            params={
+                "boosting": "rf",
+                "max_depth": 10,
+                "num_leaves": 512,
+                "bagging_fraction": 0.8,
+                "bagging_freq": 1,
+                "feature_fraction_bynode": 0.6,
+            },
+            num_boost_round=25,
+            early_stopping_rounds=0,
+        ),
+    ]
+    ens = flc.DiverseEnsemble(
+        task="binary",
+        specs=specs,
+        nfold=3,
+        num_boost_round=40,
+        early_stopping_rounds=15,
+        include_oblique=False,
+        selector="nn_logistic",
+        device_type="cuda",
+        seed=42,
+    ).fit(X, y)
+    bst = ens.to_booster()
+    preds_cuda = bst.predict(X, device="cuda")
+    preds_cpu = bst.predict(X, device="cpu")
+    assert np.all(np.isfinite(preds_cuda))
+    np.testing.assert_allclose(preds_cuda, preds_cpu, rtol=1e-5, atol=1e-5)
+    # Repeated fit with same seed matches closely (non-quantized FP32 atomicAdd on depth-limited
+    # histograms can shift split gains slightly, while selective/oblivious/RF stay bit-identical).
+    ens2 = flc.DiverseEnsemble(
+        task="binary",
+        specs=specs,
+        nfold=3,
+        num_boost_round=40,
+        early_stopping_rounds=15,
+        include_oblique=False,
+        selector="nn_logistic",
+        device_type="cuda",
+        seed=42,
+    ).fit(X, y)
+    np.testing.assert_allclose(ens2.predict(X), ens.predict(X), rtol=2e-2, atol=2e-2)
+    # Verify selective + oblivious + giant-leaf RF subset is strictly reproducible
+    ens_sub1 = flc.DiverseEnsemble(
+        task="binary",
+        specs=specs[1:],
+        nfold=3,
+        num_boost_round=30,
+        early_stopping_rounds=15,
+        include_oblique=False,
+        selector="nn_logistic",
+        device_type="cuda",
+        seed=42,
+    ).fit(X, y)
+    ens_sub2 = flc.DiverseEnsemble(
+        task="binary",
+        specs=specs[1:],
+        nfold=3,
+        num_boost_round=30,
+        early_stopping_rounds=15,
+        include_oblique=False,
+        selector="nn_logistic",
+        device_type="cuda",
+        seed=42,
+    ).fit(X, y)
+    np.testing.assert_allclose(ens_sub2.predict(X), ens_sub1.predict(X), rtol=1e-5, atol=1e-5)

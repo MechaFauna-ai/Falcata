@@ -423,6 +423,200 @@ inline void SolveNonNegativeRidgeFromGram(const std::vector<double>& G_base,
  * \brief Core Projected Newton IRLS logistic solver operating over rows [0, skip_start) U [skip_end, n_rows)
  *        with optional warm start and zero OpenMP overhead when nthreads == 1.
  */
+inline bool SolveCholeskySPD(const std::vector<double>& A,
+                             size_t n,
+                             const std::vector<double>& rhs,
+                             std::vector<double>* out) {
+  out->assign(n, 0.0);
+  if (n == 0) {
+    return true;
+  }
+  std::vector<double> L(n * n, 0.0);
+  for (size_t i = 0; i < n; ++i) {
+    for (size_t j = 0; j <= i; ++j) {
+      double sum = A[i * n + j];
+      const double* Li = L.data() + i * n;
+      const double* Lj = L.data() + j * n;
+      for (size_t k = 0; k < j; ++k) {
+        sum -= Li[k] * Lj[k];
+      }
+      if (i == j) {
+        if (!(sum > 1e-18)) {
+          return false;
+        }
+        L[i * n + i] = std::sqrt(sum);
+      } else {
+        L[i * n + j] = sum / L[j * n + j];
+      }
+    }
+  }
+  std::vector<double> y(n, 0.0);
+  for (size_t i = 0; i < n; ++i) {
+    double sum = rhs[i];
+    const double* Li = L.data() + i * n;
+    for (size_t k = 0; k < i; ++k) {
+      sum -= Li[k] * y[k];
+    }
+    y[i] = sum / L[i * n + i];
+  }
+  for (size_t ii = n; ii > 0; --ii) {
+    const size_t i = ii - 1;
+    double sum = y[i];
+    for (size_t k = i + 1; k < n; ++k) {
+      sum -= L[k * n + i] * (*out)[k];
+    }
+    (*out)[i] = sum / L[i * n + i];
+  }
+  return true;
+}
+
+inline void SolveBoxConstrainedQP(const std::vector<double>& H,
+                                  const std::vector<double>& g,
+                                  const std::vector<double>& lb,
+                                  size_t n,
+                                  std::vector<double>* out_d) {
+  out_d->assign(n, 0.0);
+  if (n == 0) {
+    return;
+  }
+  // Fast path: unconstrained Cholesky solve is exact whenever all coordinates satisfy d >= lb.
+  std::vector<double> neg_g(n);
+  for (size_t j = 0; j < n; ++j) {
+    neg_g[j] = -g[j];
+  }
+  std::vector<double> d_unc;
+  if (SolveCholeskySPD(H, n, neg_g, &d_unc)) {
+    bool feasible = true;
+    for (size_t j = 0; j < n; ++j) {
+      if (d_unc[j] < lb[j] - 1e-14) {
+        feasible = false;
+        break;
+      }
+    }
+    if (feasible) {
+      for (size_t j = 0; j < n; ++j) {
+        (*out_d)[j] = std::max(lb[j], d_unc[j]);
+      }
+      return;
+    }
+  }
+
+  // Exact primal-dual active-set Cholesky for small/medium SPD QPs (converges in a few swaps even
+  // under extreme collinearity where Gauss-Seidel coordinate descent stalls).
+  std::vector<uint8_t> is_free(n, 1u);
+  for (size_t j = 0; j < n; ++j) {
+    if (!d_unc.empty() && d_unc[j] < lb[j]) {
+      is_free[j] = 0u;
+    }
+  }
+  std::vector<double> d_as(n, 0.0);
+  bool as_solved = false;
+  for (int swap_it = 0; swap_it < 24; ++swap_it) {
+    std::vector<size_t> free_idx;
+    free_idx.reserve(n);
+    for (size_t j = 0; j < n; ++j) {
+      if (is_free[j] != 0u) {
+        free_idx.push_back(j);
+      } else {
+        d_as[j] = lb[j];
+      }
+    }
+    const size_t nf = free_idx.size();
+    if (nf > 0) {
+      std::vector<double> H_ff(nf * nf, 0.0);
+      std::vector<double> rhs_f(nf, 0.0);
+      for (size_t a = 0; a < nf; ++a) {
+        const size_t ja = free_idx[a];
+        double r_val = -g[ja];
+        for (size_t k = 0; k < n; ++k) {
+          if (is_free[k] == 0u && lb[k] != 0.0) {
+            r_val -= H[ja * n + k] * lb[k];
+          }
+        }
+        rhs_f[a] = r_val;
+        for (size_t b = 0; b < nf; ++b) {
+          H_ff[a * nf + b] = H[ja * n + free_idx[b]];
+        }
+      }
+      std::vector<double> sol_f;
+      if (!SolveCholeskySPD(H_ff, nf, rhs_f, &sol_f)) {
+        break;
+      }
+      for (size_t a = 0; a < nf; ++a) {
+        d_as[free_idx[a]] = sol_f[a];
+      }
+    }
+    // Check primal feasibility on free set and dual feasibility on locked set.
+    size_t worst_viol = n;
+    double worst_viol_amt = 1e-13;
+    for (size_t a = 0; a < nf; ++a) {
+      const size_t j = free_idx[a];
+      const double viol = lb[j] - d_as[j];
+      if (viol > worst_viol_amt) {
+        worst_viol_amt = viol;
+        worst_viol = j;
+      }
+    }
+    if (worst_viol < n) {
+      is_free[worst_viol] = 0u;
+      continue;
+    }
+    size_t best_release = n;
+    double most_neg_grad = -1e-12;
+    for (size_t j = 0; j < n; ++j) {
+      if (is_free[j] == 0u) {
+        double grad_j = g[j];
+        const double* Hj = H.data() + j * n;
+        for (size_t k = 0; k < n; ++k) {
+          grad_j += Hj[k] * d_as[k];
+        }
+        if (grad_j < most_neg_grad) {
+          most_neg_grad = grad_j;
+          best_release = j;
+        }
+      }
+    }
+    if (best_release < n) {
+      is_free[best_release] = 1u;
+      continue;
+    }
+    as_solved = true;
+    break;
+  }
+  if (as_solved) {
+    for (size_t j = 0; j < n; ++j) {
+      (*out_d)[j] = std::max(lb[j], d_as[j]);
+    }
+    return;
+  }
+
+  // Guaranteed fallback: Gauss-Seidel coordinate descent from d = 0.
+  std::vector<double> r = g;
+  for (int cd = 0; cd < 400; ++cd) {
+    double max_cd = 0.0;
+    for (size_t j = 0; j < n; ++j) {
+      const double diag = H[j * n + j];
+      const double d_old = (*out_d)[j];
+      double d_new = d_old - r[j] / diag;
+      if (d_new < lb[j]) {
+        d_new = lb[j];
+      }
+      const double delta = d_new - d_old;
+      if (delta != 0.0) {
+        (*out_d)[j] = d_new;
+        const double* Hj = H.data() + j * n;
+        for (size_t k = 0; k < n; ++k) {
+          r[k] += delta * Hj[k];
+        }
+        max_cd = std::max(max_cd, std::fabs(delta));
+      }
+    }
+    if (max_cd <= 1e-12) {
+      break;
+    }
+  }
+}
+
 inline void FitNonNegativeLogisticCore(const double* X,
                                        const double* y,
                                        const double* sample_weight,
@@ -443,7 +637,8 @@ inline void FitNonNegativeLogisticCore(const double* X,
                                        double* out_intercept) {
   const size_t M = static_cast<size_t>(n_models);
   const double inv_w = 1.0 / sum_w;
-  const int eff_threads = (nthreads > 1 && (n_rows - (skip_end - skip_start)) >= 4096) ? nthreads : 1;
+  const int64_t eff_rows = n_rows - (skip_end - skip_start);
+  const int eff_threads = (nthreads > 1 && eff_rows >= 4096) ? nthreads : 1;
 
   std::vector<double> w(M, 1.0 / static_cast<double>(M));
   double b = fit_intercept ? init_b : 0.0;
@@ -459,10 +654,11 @@ inline void FitNonNegativeLogisticCore(const double* X,
   const size_t D = fit_intercept ? (M + 1) : M;
   std::vector<double> t_loss(static_cast<size_t>(eff_threads), 0.0);
   std::vector<std::vector<double>> t_g(static_cast<size_t>(eff_threads), std::vector<double>(D, 0.0));
-  std::vector<std::vector<double>> t_H(static_cast<size_t>(eff_threads), std::vector<double>(D * D, 0.0));
+  std::vector<std::vector<double>> t_H;
 
   const auto eval_loss_only = [&](const std::vector<double>& cur_w, double cur_b) -> double {
     double loss = 0.0;
+    const double* cw = cur_w.data();
     if (eff_threads == 1) {
       for (int seg = 0; seg < 2; ++seg) {
         const int64_t r0 = (seg == 0) ? 0 : skip_end;
@@ -472,7 +668,7 @@ inline void FitNonNegativeLogisticCore(const double* X,
           if (wi == 0.0) continue;
           const double* row = X + static_cast<size_t>(i) * M;
           double z = cur_b;
-          for (size_t j = 0; j < M; ++j) z += row[j] * cur_w[j];
+          for (size_t j = 0; j < M; ++j) z += row[j] * cw[j];
           const double yi = (y[i] > 0.0) ? 1.0 : 0.0;
           const double sp = (z >= 0.0) ? (z + std::log1p(std::exp(-z))) : std::log1p(std::exp(z));
           loss += wi * (sp - yi * z);
@@ -491,7 +687,7 @@ inline void FitNonNegativeLogisticCore(const double* X,
           if (wi == 0.0) continue;
           const double* row = X + static_cast<size_t>(i) * M;
           double z = cur_b;
-          for (size_t j = 0; j < M; ++j) z += row[j] * cur_w[j];
+          for (size_t j = 0; j < M; ++j) z += row[j] * cw[j];
           const double yi = (y[i] > 0.0) ? 1.0 : 0.0;
           const double sp = (z >= 0.0) ? (z + std::log1p(std::exp(-z))) : std::log1p(std::exp(z));
           lloss += wi * (sp - yi * z);
@@ -502,30 +698,23 @@ inline void FitNonNegativeLogisticCore(const double* X,
     }
     loss *= inv_w;
     double reg = 0.0;
-    for (size_t j = 0; j < M; ++j) reg += cur_w[j] * cur_w[j];
+    for (size_t j = 0; j < M; ++j) reg += cw[j] * cw[j];
     return loss + 0.5 * alpha * reg;
   };
 
-  const int newton_iters = std::min(max_iter, 60);
-  std::vector<double> g(D, 0.0);
-  std::vector<double> H(D * D, 0.0);
-  std::vector<double> w_target(M);
-  std::vector<double> w_cand(M);
-
-  for (int it = 0; it < newton_iters; ++it) {
-    double f_val = 0.0;
-    std::fill(g.begin(), g.end(), 0.0);
-    std::fill(H.begin(), H.end(), 0.0);
-
-    const auto accum_row = [&](int64_t i, double* lloss_p, double* lg, double* lH) {
+  const auto eval_loss_and_grad = [&](const std::vector<double>& cur_w, double cur_b,
+                                      double* out_f, std::vector<double>* out_g) {
+    double loss = 0.0;
+    out_g->assign(D, 0.0);
+    const double* cw = cur_w.data();
+    const auto accum_fg = [&](int64_t i, double* lloss_p, double* lg) {
       const double wi = (sample_weight != nullptr) ? sample_weight[i] : 1.0;
       if (wi == 0.0) return;
       const double* row = X + static_cast<size_t>(i) * M;
-      double z = b;
-      for (size_t j = 0; j < M; ++j) z += row[j] * w[j];
+      double z = cur_b;
+      for (size_t j = 0; j < M; ++j) z += row[j] * cw[j];
       const double yi = (y[i] > 0.0) ? 1.0 : 0.0;
-      double p = 0.0;
-      double sp = 0.0;
+      double p = 0.0, sp = 0.0;
       if (z >= 0.0) {
         const double emz = std::exp(-z);
         p = 1.0 / (1.0 + emz);
@@ -537,31 +726,19 @@ inline void FitNonNegativeLogisticCore(const double* X,
       }
       *lloss_p += wi * (sp - yi * z);
       const double diff = wi * (p - yi);
-      const double hv = wi * std::max(1e-8, p * (1.0 - p));
       for (size_t j = 0; j < M; ++j) {
-        const double xj = row[j];
-        lg[j] += diff * xj;
-        const double hv_xj = hv * xj;
-        double* Hj = lH + j * D;
-        for (size_t k = j; k < M; ++k) {
-          Hj[k] += hv_xj * row[k];
-        }
-        if (fit_intercept) {
-          Hj[M] += hv_xj;
-        }
+        lg[j] += diff * row[j];
       }
       if (fit_intercept) {
         lg[M] += diff;
-        lH[M * D + M] += hv;
       }
     };
-
     if (eff_threads == 1) {
       for (int seg = 0; seg < 2; ++seg) {
         const int64_t r0 = (seg == 0) ? 0 : skip_end;
         const int64_t r1 = (seg == 0) ? skip_start : n_rows;
         for (int64_t i = r0; i < r1; ++i) {
-          accum_row(i, &f_val, g.data(), H.data());
+          accum_fg(i, &loss, out_g->data());
         }
       }
     } else {
@@ -576,76 +753,300 @@ inline void FitNonNegativeLogisticCore(const double* X,
         const int tid = omp_get_thread_num();
         double lloss = 0.0;
         double* lg = t_g[static_cast<size_t>(tid)].data();
-        double* lH = t_H[static_cast<size_t>(tid)].data();
         std::fill(lg, lg + D, 0.0);
-        std::fill(lH, lH + D * D, 0.0);
         #pragma omp for schedule(static)
         for (int64_t i = 0; i < n_rows; ++i) {
           if (i >= skip_start && i < skip_end) continue;
-          accum_row(i, &lloss, lg, lH);
+          accum_fg(i, &lloss, lg);
         }
         t_loss[static_cast<size_t>(tid)] = lloss;
       }
       for (int t = 0; t < actual_threads; ++t) {
-        f_val += t_loss[static_cast<size_t>(t)];
+        loss += t_loss[static_cast<size_t>(t)];
         const double* lg = t_g[static_cast<size_t>(t)].data();
-        const double* lH = t_H[static_cast<size_t>(t)].data();
         for (size_t j = 0; j < D; ++j) {
-          g[j] += lg[j];
-          for (size_t k = j; k < D; ++k) {
-            H[j * D + k] += lH[j * D + k];
-          }
+          (*out_g)[j] += lg[j];
         }
       }
     }
-
-    f_val *= inv_w;
+    loss *= inv_w;
     double reg = 0.0;
     for (size_t j = 0; j < M; ++j) {
-      g[j] = g[j] * inv_w + alpha * w[j];
-      reg += w[j] * w[j];
+      (*out_g)[j] = (*out_g)[j] * inv_w + alpha * cw[j];
+      reg += cw[j] * cw[j];
     }
     if (fit_intercept) {
-      g[M] *= inv_w;
+      (*out_g)[M] *= inv_w;
     }
-    f_val += 0.5 * alpha * reg;
+    *out_f = loss + 0.5 * alpha * reg;
+  };
 
-    for (size_t j = 0; j < D; ++j) {
-      for (size_t k = j; k < D; ++k) {
-        const double val = H[j * D + k] * inv_w;
-        H[j * D + k] = val;
-        H[k * D + j] = val;
+  std::vector<double> g(D, 0.0);
+  std::vector<double> w_target(M);
+  std::vector<double> w_cand(M);
+  double f_val = 0.0;
+  bool have_fg = false;
+
+  // Stage 1: Cheap O(N*M) Barzilai-Borwein Spectral Projected Gradient warm-up for cold-started
+  // large non-simplex problems. Rapidly identifies the active set and enters the quadratic basin
+  // without O(N*M^2) Hessian passes, then hands off to exact Active-Set Cholesky-Newton.
+  // Warm-started solves (init_w != nullptr, i.e. along the descending CV alpha path) are already
+  // inside the quadratic basin and converge in 2-4 exact Newton steps directly.
+  if (!simplex && init_w == nullptr && M >= 8 && eff_rows >= 4096) {
+    eval_loss_and_grad(w, b, &f_val, &g);
+    have_fg = true;
+    const double bb_stop_tol = std::max(5e-4, 100.0 * tol);
+    double bb_step = 1.0;
+    std::vector<double> g_cand(D, 0.0);
+    std::vector<double> f_hist;
+    f_hist.reserve(8);
+    f_hist.push_back(f_val);
+    const int bb_iters = std::min(max_iter, 25);
+    for (int bit = 0; bit < bb_iters; ++bit) {
+      double pg_inf = fit_intercept ? std::fabs(g[M]) : 0.0;
+      for (size_t j = 0; j < M; ++j) {
+        const double pg = w[j] - std::max(0.0, w[j] - g[j]);
+        pg_inf = std::max(pg_inf, std::fabs(pg));
       }
-      H[j * D + j] += (j < M ? alpha : 0.0) + 1e-10;
+      if (pg_inf <= bb_stop_tol) {
+        break;
+      }
+      double f_ref = f_hist[0];
+      for (double fv : f_hist) f_ref = std::max(f_ref, fv);
+      double step = bb_step;
+      double f_next = f_val;
+      double b_cand = b;
+      bool accepted = false;
+      for (int ls = 0; ls < 12; ++ls) {
+        double d_dot_g = 0.0;
+        for (size_t j = 0; j < M; ++j) {
+          w_cand[j] = std::max(0.0, w[j] - step * g[j]);
+          d_dot_g += (w_cand[j] - w[j]) * g[j];
+        }
+        b_cand = fit_intercept ? (b - step * g[M]) : 0.0;
+        if (fit_intercept) {
+          d_dot_g += (b_cand - b) * g[M];
+        }
+        if (ls == 0) {
+          eval_loss_and_grad(w_cand, b_cand, &f_next, &g_cand);
+        } else {
+          f_next = eval_loss_only(w_cand, b_cand);
+        }
+        if (f_next <= f_ref + 1e-4 * d_dot_g) {
+          if (ls > 0) {
+            eval_loss_and_grad(w_cand, b_cand, &f_next, &g_cand);
+          }
+          accepted = true;
+          break;
+        }
+        step *= 0.5;
+      }
+      if (!accepted) {
+        break;
+      }
+      double s_dot_s = 0.0, s_dot_y = 0.0, y_dot_y = 0.0;
+      for (size_t j = 0; j < M; ++j) {
+        const double sj = w_cand[j] - w[j];
+        const double yj = g_cand[j] - g[j];
+        s_dot_s += sj * sj;
+        s_dot_y += sj * yj;
+        y_dot_y += yj * yj;
+      }
+      if (fit_intercept) {
+        const double sb = b_cand - b;
+        const double yb = g_cand[M] - g[M];
+        s_dot_s += sb * sb;
+        s_dot_y += sb * yb;
+        y_dot_y += yb * yb;
+      }
+      w.swap(w_cand);
+      b = b_cand;
+      f_val = f_next;
+      g.swap(g_cand);
+      if (f_hist.size() >= 6) {
+        f_hist.erase(f_hist.begin());
+      }
+      f_hist.push_back(f_val);
+      if (s_dot_y > 1e-18 && s_dot_s > 1e-24) {
+        const double raw_bb = ((bit & 1) == 0) ? (s_dot_s / s_dot_y) : (s_dot_y / std::max(y_dot_y, 1e-24));
+        bb_step = std::min(1e4, std::max(1e-4, raw_bb));
+      } else {
+        bb_step = 1.0;
+      }
+    }
+  }
+
+  // Stage 2: Exact Active-Set Damped Newton with Cholesky QP solver.
+  // For non-simplex solves, builds the Hessian ONLY over free/active columns F = {j : w_j > 0 or g_j < 0}
+  // (shrinking Hessian work by (M / |F|)^2) and solves the constrained QP via exact active-set Cholesky.
+  const int newton_iters = std::min(max_iter, 60);
+  std::vector<size_t> act_cols;
+  act_cols.reserve(M);
+  std::vector<double> H_act;
+  std::vector<double> g_act;
+  std::vector<double> lb_act;
+  std::vector<double> d_act;
+  std::vector<double> d(D, 0.0);
+
+  for (int it = 0; it < newton_iters; ++it) {
+    if (!have_fg) {
+      eval_loss_and_grad(w, b, &f_val, &g);
+      have_fg = true;
     }
 
-    std::vector<double> d(D, 0.0);
-    std::vector<double> r = g;
+    // Check KKT convergence before building any Hessian!
     if (!simplex) {
-      for (int cd = 0; cd < 200; ++cd) {
-        double max_cd = 0.0;
-        for (size_t j = 0; j < D; ++j) {
-          const double diag = H[j * D + j];
-          const double d_old = d[j];
-          double d_new = d_old - r[j] / diag;
-          if (j < M && w[j] + d_new < 0.0) {
-            d_new = -w[j];
-          }
-          const double delta = d_new - d_old;
-          if (delta != 0.0) {
-            d[j] = d_new;
-            const double* Hj = H.data() + j * D;
-            for (size_t k = 0; k < D; ++k) {
-              r[k] += delta * Hj[k];
-            }
-            max_cd = std::max(max_cd, std::fabs(delta));
-          }
-        }
-        if (max_cd <= 1e-12) {
-          break;
+      double pg_inf = fit_intercept ? std::fabs(g[M]) : 0.0;
+      for (size_t j = 0; j < M; ++j) {
+        const double pg = w[j] - std::max(0.0, w[j] - g[j]);
+        pg_inf = std::max(pg_inf, std::fabs(pg));
+      }
+      if (pg_inf <= tol) {
+        break;
+      }
+    }
+
+    act_cols.clear();
+    if (!simplex) {
+      for (size_t j = 0; j < M; ++j) {
+        if (w[j] > 0.0 || g[j] < -1e-12) {
+          act_cols.push_back(j);
         }
       }
     } else {
+      for (size_t j = 0; j < M; ++j) {
+        act_cols.push_back(j);
+      }
+    }
+    const size_t Ma = act_cols.size();
+    const size_t Da = fit_intercept ? (Ma + 1) : Ma;
+    if (Da == 0) {
+      break;
+    }
+
+    // Build ONLY the Da x Da active-set Hessian H_act in one parallel pass.
+    H_act.assign(Da * Da, 0.0);
+    if (eff_threads > 1) {
+      if (t_H.size() < static_cast<size_t>(eff_threads)) {
+        t_H.resize(static_cast<size_t>(eff_threads));
+      }
+      for (int t = 0; t < eff_threads; ++t) {
+        if (t_H[static_cast<size_t>(t)].size() < Da * Da) {
+          t_H[static_cast<size_t>(t)].resize(Da * Da, 0.0);
+        }
+      }
+    }
+
+    const size_t* aidx = act_cols.data();
+    const double* cw = w.data();
+    const bool all_cols = (Ma == M);
+    const auto accum_h_row = [&](int64_t i, double* lH, double* xa_buf) {
+      const double wi = (sample_weight != nullptr) ? sample_weight[i] : 1.0;
+      if (wi == 0.0) return;
+      const double* row = X + static_cast<size_t>(i) * M;
+      double z = b;
+      if (all_cols) {
+        for (size_t j = 0; j < M; ++j) z += row[j] * cw[j];
+      } else {
+        for (size_t a = 0; a < Ma; ++a) {
+          const size_t col = aidx[a];
+          const double v = row[col];
+          xa_buf[a] = v;
+          z += v * cw[col];
+        }
+      }
+      double p = 0.0;
+      if (z >= 0.0) {
+        p = 1.0 / (1.0 + std::exp(-z));
+      } else {
+        const double ez = std::exp(z);
+        p = ez / (1.0 + ez);
+      }
+      const double hv = wi * std::max(1e-8, p * (1.0 - p));
+      const double* xv = all_cols ? row : xa_buf;
+      for (size_t a = 0; a < Ma; ++a) {
+        const double hv_xa = hv * xv[a];
+        double* Ha = lH + a * Da;
+        for (size_t c = a; c < Ma; ++c) {
+          Ha[c] += hv_xa * xv[c];
+        }
+        if (fit_intercept) {
+          Ha[Ma] += hv_xa;
+        }
+      }
+      if (fit_intercept) {
+        lH[Ma * Da + Ma] += hv;
+      }
+    };
+
+    if (eff_threads == 1) {
+      std::vector<double> xa_buf(all_cols ? 0 : Ma);
+      for (int seg = 0; seg < 2; ++seg) {
+        const int64_t r0 = (seg == 0) ? 0 : skip_end;
+        const int64_t r1 = (seg == 0) ? skip_start : n_rows;
+        for (int64_t i = r0; i < r1; ++i) {
+          accum_h_row(i, H_act.data(), xa_buf.data());
+        }
+      }
+    } else {
+      int actual_threads = 1;
+      #pragma omp parallel num_threads(eff_threads)
+      {
+        #pragma omp single
+        {
+          actual_threads = omp_get_num_threads();
+        }
+        const int tid = omp_get_thread_num();
+        double* lH = t_H[static_cast<size_t>(tid)].data();
+        std::fill(lH, lH + Da * Da, 0.0);
+        std::vector<double> xa_buf(all_cols ? 0 : Ma);
+        #pragma omp for schedule(static)
+        for (int64_t i = 0; i < n_rows; ++i) {
+          if (i >= skip_start && i < skip_end) continue;
+          accum_h_row(i, lH, xa_buf.data());
+        }
+      }
+      for (int t = 0; t < actual_threads; ++t) {
+        const double* lH = t_H[static_cast<size_t>(t)].data();
+        for (size_t a = 0; a < Da; ++a) {
+          for (size_t c = a; c < Da; ++c) {
+            H_act[a * Da + c] += lH[a * Da + c];
+          }
+        }
+      }
+    }
+
+    for (size_t a = 0; a < Da; ++a) {
+      for (size_t c = a; c < Da; ++c) {
+        const double val = H_act[a * Da + c] * inv_w;
+        H_act[a * Da + c] = val;
+        H_act[c * Da + a] = val;
+      }
+      H_act[a * Da + a] += (a < Ma ? alpha : 0.0) + 1e-10;
+    }
+
+    std::fill(d.begin(), d.end(), 0.0);
+    if (!simplex) {
+      g_act.resize(Da);
+      lb_act.resize(Da);
+      for (size_t a = 0; a < Ma; ++a) {
+        const size_t col = act_cols[a];
+        g_act[a] = g[col];
+        lb_act[a] = -w[col];
+      }
+      if (fit_intercept) {
+        g_act[Ma] = g[M];
+        lb_act[Ma] = -std::numeric_limits<double>::infinity();
+      }
+      SolveBoxConstrainedQP(H_act, g_act, lb_act, Da, &d_act);
+      for (size_t a = 0; a < Ma; ++a) {
+        d[act_cols[a]] = d_act[a];
+      }
+      if (fit_intercept) {
+        d[M] = d_act[Ma];
+      }
+    } else {
+      const std::vector<double>& H = H_act;
       std::vector<double> H_eff(M * M, 0.0);
       std::vector<double> g_eff(M, 0.0);
       const double inv_hbb = fit_intercept ? (1.0 / H[M * D + M]) : 0.0;
@@ -728,13 +1129,23 @@ inline void FitNonNegativeLogisticCore(const double* X,
 
     double t_ls = 1.0;
     double b_cand = b;
+    double f_next = f_val;
+    std::vector<double> g_next;
     bool accepted = false;
+    bool have_next_fg = false;
     for (int ls = 0; ls < 25; ++ls) {
       for (size_t j = 0; j < M; ++j) {
         w_cand[j] = std::max(0.0, w[j] + t_ls * d[j]);
       }
       b_cand = fit_intercept ? (b + t_ls * d[M]) : 0.0;
-      const double f_next = eval_loss_only(w_cand, b_cand);
+      if (ls == 0) {
+        // Full Newton step succeeds almost always; fuse next gradient to avoid a second pass over X.
+        eval_loss_and_grad(w_cand, b_cand, &f_next, &g_next);
+        have_next_fg = true;
+      } else {
+        f_next = eval_loss_only(w_cand, b_cand);
+        have_next_fg = false;
+      }
       if (f_next <= f_val + 1e-4 * t_ls * dir_deriv) {
         accepted = true;
         break;
@@ -750,6 +1161,13 @@ inline void FitNonNegativeLogisticCore(const double* X,
     }
     w.swap(w_cand);
     b = b_cand;
+    f_val = f_next;
+    if (have_next_fg) {
+      g.swap(g_next);
+      have_fg = true;
+    } else {
+      have_fg = false;
+    }
     if (max_step <= tol) {
       break;
     }
@@ -1552,7 +1970,7 @@ inline void SelectEnsembleWeightsCV(const double* X,
           std::vector<double> vpreds(static_cast<size_t>(n_val));
           for (int ord = 0; ord < num_alphas; ++ord) {
             const int ai = alpha_order[static_cast<size_t>(ord)];
-            const bool use_warm = has_warm && (alphas[ai] > 0.0);
+            const bool use_warm = has_warm;
             detail::FitNonNegativeLogisticCore(
                 X_grp.data(), y_grp.data(), sample_weight != nullptr ? sw_grp.data() : nullptr,
                 n_rows, v_start, v_end, tr_w, n_models, alphas[ai], fit_intercept, simplex,

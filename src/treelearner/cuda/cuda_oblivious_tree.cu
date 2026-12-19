@@ -502,9 +502,9 @@ __global__ void ObliviousWriteLeafMapKernel(
 void ScoreHostFeatureFromHist(
     const ObliviousFeatureDesc& d,
     const int num_level_leaves,
-    const std::vector<double>& hist_g,
-    const std::vector<double>& hist_h,
-    const std::vector<int32_t>& hist_c,
+    const double* hist_g,
+    const double* hist_h,
+    const int32_t* hist_c,
     const std::vector<double>& leaf_g,
     const std::vector<double>& leaf_h,
     const std::vector<int32_t>& leaf_c,
@@ -1061,23 +1061,49 @@ void CUDAObliviousTreeTrainer::Train(
       CopyFromCUDADeviceToHostAsync<ObliviousFeatureBest>(
           h_chunk_best.data(), d_chunk_best_.RawDataReadOnly(),
           static_cast<size_t>(chunk_n), stream, __FILE__, __LINE__);
-      SynchronizeCUDAStream(stream, __FILE__, __LINE__);
 
+      // Batch ALL categorical and >512-bin host-scored histograms in this chunk BEFORE the single
+      // SynchronizeCUDAStream so a 9-categorical or 34-categorical dataset pays 1 D2H sync per
+      // level instead of (1 + num_cat_features) blocking round-trips!
+      struct HostHistSlice {
+        int chunk_idx;
+        size_t host_offset;
+        size_t slots;
+      };
+      std::vector<HostHistSlice> host_slices;
+      size_t total_host_slots = 0;
       for (int i = 0; i < chunk_n; ++i) {
         const ObliviousFeatureDesc& fd = level_descs[cursor + static_cast<size_t>(i)];
         if (fd.is_categorical != 0u || fd.num_bin > kMaxSmemBins) {
-          // Download this feature's compact histogram and score on host (categorical or >512 bins).
           const size_t f_slots = static_cast<size_t>(num_level_leaves) * static_cast<size_t>(fd.num_bin);
-          const size_t f_off = static_cast<size_t>(fd.hist_bin_offset) * static_cast<size_t>(num_level_leaves);
-          std::vector<double> fg(f_slots), fh(f_slots);
-          std::vector<int32_t> fc(f_slots);
-          CopyFromCUDADeviceToHostAsync<double>(fg.data(), d_hist_g_.RawDataReadOnly() + f_off, f_slots, stream, __FILE__, __LINE__);
-          CopyFromCUDADeviceToHostAsync<double>(fh.data(), d_hist_h_.RawDataReadOnly() + f_off, f_slots, stream, __FILE__, __LINE__);
-          CopyFromCUDADeviceToHostAsync<int32_t>(fc.data(), d_hist_c_.RawDataReadOnly() + f_off, f_slots, stream, __FILE__, __LINE__);
-          SynchronizeCUDAStream(stream, __FILE__, __LINE__);
+          host_slices.push_back({i, total_host_slots, f_slots});
+          total_host_slots += f_slots;
+        }
+      }
+      std::vector<double> batch_fg(total_host_slots), batch_fh(total_host_slots);
+      std::vector<int32_t> batch_fc(total_host_slots);
+      for (const auto& sl : host_slices) {
+        const ObliviousFeatureDesc& fd = level_descs[cursor + static_cast<size_t>(sl.chunk_idx)];
+        const size_t f_off = static_cast<size_t>(fd.hist_bin_offset) * static_cast<size_t>(num_level_leaves);
+        CopyFromCUDADeviceToHostAsync<double>(
+            batch_fg.data() + sl.host_offset, d_hist_g_.RawDataReadOnly() + f_off, sl.slots, stream, __FILE__, __LINE__);
+        CopyFromCUDADeviceToHostAsync<double>(
+            batch_fh.data() + sl.host_offset, d_hist_h_.RawDataReadOnly() + f_off, sl.slots, stream, __FILE__, __LINE__);
+        CopyFromCUDADeviceToHostAsync<int32_t>(
+            batch_fc.data() + sl.host_offset, d_hist_c_.RawDataReadOnly() + f_off, sl.slots, stream, __FILE__, __LINE__);
+      }
+      SynchronizeCUDAStream(stream, __FILE__, __LINE__);
+
+      size_t host_slice_pos = 0;
+      for (int i = 0; i < chunk_n; ++i) {
+        const ObliviousFeatureDesc& fd = level_descs[cursor + static_cast<size_t>(i)];
+        if (fd.is_categorical != 0u || fd.num_bin > kMaxSmemBins) {
+          const auto& sl = host_slices[host_slice_pos++];
           const int prev_f = best_inner_f;
           ScoreHostFeatureFromHist(
-              fd, num_level_leaves, fg, fh, fc, h_leaf_g, h_leaf_h, h_leaf_c, h_leaf_out, h_leaf_gain,
+              fd, num_level_leaves,
+              batch_fg.data() + sl.host_offset, batch_fh.data() + sl.host_offset, batch_fc.data() + sl.host_offset,
+              h_leaf_g, h_leaf_h, h_leaf_c, h_leaf_out, h_leaf_gain,
               config, tree_counter, d,
               &best_gain, &best_inner_f, &best_real_f, &best_is_cat, &best_use_cat_l2,
               &best_thr, &best_def_left, &best_cat_bins);

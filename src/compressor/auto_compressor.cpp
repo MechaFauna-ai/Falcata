@@ -491,21 +491,26 @@ double DeviceCostModel::EstimateCpuSeconds(int64_t nrow, int32_t ncol, int num_t
                           : std::max(1, cal_threads);
   const int64_t eff_n = std::max<int64_t>(1, nrow);
   if (calibrated && cpu_cal_n_large > 0 && cpu_cal_t_large > 0.0) {
-    const double thread_ratio =
-        static_cast<double>(std::min<int64_t>(cal_threads, eff_n)) /
+    const double eff_threads =
         static_cast<double>(std::max<int64_t>(1, std::min<int64_t>(threads, eff_n)));
-    double base = 0.0;
+    const double cal_t_small_1t =
+        cpu_cal_t_small *
+        static_cast<double>(std::max<int64_t>(1, std::min<int64_t>(cal_threads, cpu_cal_n_small)));
+    const double cal_t_large_1t =
+        cpu_cal_t_large *
+        static_cast<double>(std::max<int64_t>(1, std::min<int64_t>(cal_threads, cpu_cal_n_large)));
+    double work_1t = 0.0;
     if (nrow <= cpu_cal_n_small && cpu_cal_n_small > 0) {
-      base = cpu_cal_t_small * (static_cast<double>(nrow) / static_cast<double>(cpu_cal_n_small));
+      work_1t = cal_t_small_1t * (static_cast<double>(nrow) / static_cast<double>(cpu_cal_n_small));
     } else if (nrow <= cpu_cal_n_large) {
       const double span = static_cast<double>(std::max<int32_t>(1, cpu_cal_n_large - cpu_cal_n_small));
       const double frac = static_cast<double>(nrow - cpu_cal_n_small) / span;
-      base = cpu_cal_t_small + frac * std::max(0.0, cpu_cal_t_large - cpu_cal_t_small);
+      work_1t = cal_t_small_1t + frac * std::max(0.0, cal_t_large_1t - cal_t_small_1t);
     } else {
-      const double rate = cpu_cal_t_large / static_cast<double>(cpu_cal_n_large);
-      base = static_cast<double>(nrow) * rate;
+      const double rate = cal_t_large_1t / static_cast<double>(cpu_cal_n_large);
+      work_1t = static_cast<double>(nrow) * rate;
     }
-    return base * thread_ratio;
+    return work_1t / eff_threads;
   }
 
   const AutoCudaCostParams defaults;

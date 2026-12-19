@@ -8698,6 +8698,26 @@ void CUDASingleGPUTreeLearner::FinishSelectivePrefixAndStartHostLoop(AsyncTrainS
 }
 #endif  // FALCATA_HYBRID_GRAPH_SUPPORTED
 
+bool CUDASingleGPUTreeLearner::SlotWillUseLegacyStream0() const {
+  if (config_->tree_growth == std::string("oblivious")) {
+    return false;
+  }
+#ifdef FALCATA_HYBRID_GRAPH_SUPPORTED
+  const bool nonquant_selective_async =
+      !config_->use_quantized_grad && UseSelectiveGrowth() && vec_num_targets_ <= 1 &&
+      cuda_histogram_constructor_ != nullptr && cuda_best_split_finder_ != nullptr &&
+      cuda_histogram_constructor_->SupportsBatchedLevel() &&
+      cuda_best_split_finder_->SupportsBatchedLevel();
+  const bool candidate_async =
+      train_data_->num_features() > 0 && HybridGrowthUsable() &&
+      (DeviceTreeRequested() || SelectiveDeviceTree() || nonquant_selective_async) &&
+      (config_->use_quantized_grad || NonquantDeviceTreeShape() || nonquant_selective_async);
+  return !candidate_async;
+#else
+  return true;
+#endif  // FALCATA_HYBRID_GRAPH_SUPPORTED
+}
+
 void CUDASingleGPUTreeLearner::StartTrainAsync(const score_t* gradients, const score_t* hessians,
                                                const bool is_first_tree, double* retained_leaf_buf,
                                                const size_t retained_leaf_size, AsyncTrainState* state) {
@@ -8705,14 +8725,82 @@ void CUDASingleGPUTreeLearner::StartTrainAsync(const score_t* gradients, const s
   *state = AsyncTrainState{};
   state->is_first_tree = is_first_tree;
 
-  // Fast check before BeforeTrain: if neither whole-device-tree nor selective-device-tree can apply,
-  // delegate cleanly to synchronous Train() on this slot with multiclass stream routing temporarily
-  // disabled so legacy stream-0 kernels inside Train() never race against multiclass_exec_stream_.
+  // Oblivious trees execute strictly on multiclass_exec_stream_ via CUDAObliviousTreeTrainer::Train
+  // and PartitionFromLeafMap, so run them directly on the slot's non-blocking stream without ever
+  // dropping to legacy stream 0 (which would implicitly serialize all other concurrent GPU slots).
+  if (config_->tree_growth == std::string("oblivious")) {
+    cudaStream_t exec_stream = multiclass_exec_stream_;
+    TreeStartStreamScope stream_scope(exec_stream);
+    gradients_ = gradients;
+    hessians_ = hessians;
+    seq_eval_deferred_leaf_map_ = false;
+    seq_eval_deferred_num_leaves_ = 0;
+    const bool honest_for_this_tree = PrepareHonestSplitCUDA(exec_stream);
+    state->honest_for_this_tree = honest_for_this_tree;
+    if (tree_in_progress_) {
+      AbortedTreeReset();
+    }
+    tree_in_progress_ = true;
+    BeforeTrain();
+    const bool track_branch_features = !(config_->interaction_constraints_vector.empty()) || config_->linear_tree;
+    const size_t tree_pool_bytes = CUDATree::PooledDeviceBufferSize(config_->num_leaves);
+    if (cuda_tree_pool_buffer_.Size() < tree_pool_bytes) {
+      cuda_tree_pool_buffer_.ResizeDiscard(tree_pool_bytes);
+      CUDASUCCESS_OR_FATAL(cudaMemsetAsync(cuda_tree_pool_buffer_.RawData(), 0, tree_pool_bytes, exec_stream));
+    }
+    const int host_reserve_leaves = std::max(1, config_->num_leaves);
+    CUDATreeLeafArena* leaf_arena = (retained_leaf_buf == nullptr) ? &cuda_tree_leaf_arena_ : nullptr;
+    state->tree.reset(new CUDATree(config_->num_leaves, track_branch_features,
+      config_->linear_tree, gpu_device_id_, has_categorical_feature_,
+      cuda_tree_pool_buffer_.RawData(), std::max(1, vec_num_targets_), &cuda_tree_cat_arena_,
+      multiclass_tree_stream_, leaf_arena, host_reserve_leaves,
+      /*defer_root_init=*/false, exec_stream));
+    if (retained_leaf_buf != nullptr && retained_leaf_size > 0) {
+      state->tree->AdoptPreparedRetainedLeafValues(retained_leaf_buf, retained_leaf_size);
+    } else if (retained_leaf_buf != nullptr) {
+      DeallocateCUDAMemory<double>(&retained_leaf_buf, __FILE__, __LINE__);
+    }
+    if (!root_sums_deferred_) {
+      state->tree->SetLeafOutput(0, CUDALeafSplits::CalculateSplittedLeafOutput<true, false>(
+        leaf_sum_gradients_[smaller_leaf_index_], leaf_sum_hessians_[smaller_leaf_index_],
+        config_->lambda_l1, config_->lambda_l2, config_->path_smooth, config_->max_delta_step,
+        static_cast<data_size_t>(num_data_), 0.0));
+      state->tree->SyncLeafOutputFromHostToCUDA(exec_stream);
+    }
+    if (cuda_oblivious_trainer_ == nullptr) {
+      cuda_oblivious_trainer_.reset(new CUDAObliviousTreeTrainer());
+    }
+    const CUDAColumnData* col_data = cuda_data_partition_->cuda_column_data();
+    if (col_data == nullptr) {
+      col_data = train_data_->cuda_column_data();
+    }
+    const data_size_t* used_idx =
+        cuda_data_partition_->use_bagging() ? cuda_data_partition_->cuda_data_indices() : nullptr;
+    const data_size_t num_used = cuda_data_partition_->root_num_data();
+    cuda_oblivious_trainer_->Train(
+        train_data_, col_data, config_, &col_sampler_,
+        gradients_, hessians_, /*is_constant_hessian=*/(hessians_ == nullptr),
+        used_idx, num_used, cuda_oblivious_tree_counter_++,
+        state->tree.get(), cuda_data_partition_->mutable_cuda_data_index_to_leaf_index(), exec_stream);
+    cuda_data_partition_->PartitionFromLeafMap(
+        state->tree->num_leaves(), exec_stream, &leaf_num_data_, &leaf_data_start_);
+    if (honest_for_this_tree) {
+      ApplyHonestReestimateCUDA(state->tree.get(), exec_stream);
+    }
+    whole_host_leaf_cache_stale_ = false;
+    last_tree_num_leaves_ = state->tree->num_leaves();
+    tree_in_progress_ = false;
+    state->phase = AsyncTrainState::Phase::kDoneSync;
+    return;
+  }
+
+  // Fast check before BeforeTrain: if neither whole-device-tree nor selective (quantized or
+  // non-quantized host-driven async) can apply, delegate cleanly to synchronous Train() on this
+  // slot with multiclass stream routing temporarily disabled so legacy stream-0 kernels inside
+  // Train() never race against multiclass_exec_stream_.
   const bool candidate_async =
 #ifdef FALCATA_HYBRID_GRAPH_SUPPORTED
-    train_data_->num_features() > 0 && HybridGrowthUsable() &&
-    (DeviceTreeRequested() || SelectiveDeviceTree()) &&
-    (config_->use_quantized_grad || NonquantDeviceTreeShape());
+    !SlotWillUseLegacyStream0();
 #else
     false;
 #endif  // FALCATA_HYBRID_GRAPH_SUPPORTED
@@ -8791,7 +8879,7 @@ void CUDASingleGPUTreeLearner::StartTrainAsync(const score_t* gradients, const s
   const size_t tree_pool_bytes = CUDATree::PooledDeviceBufferSize(config_->num_leaves);
   if (cuda_tree_pool_buffer_.Size() < tree_pool_bytes) {
     cuda_tree_pool_buffer_.ResizeDiscard(tree_pool_bytes);
-    SetCUDAMemory<uint8_t>(cuda_tree_pool_buffer_.RawData(), 0, tree_pool_bytes, __FILE__, __LINE__);
+    CUDASUCCESS_OR_FATAL(cudaMemsetAsync(cuda_tree_pool_buffer_.RawData(), 0, tree_pool_bytes, exec_stream));
   }
   const int host_reserve_leaves = std::max(1, config_->num_leaves);
   CUDATreeLeafArena* leaf_arena = (retained_leaf_buf == nullptr) ? &cuda_tree_leaf_arena_ : nullptr;
@@ -9067,57 +9155,60 @@ void CUDASingleGPUTreeLearner::StartTrainAsync(const score_t* gradients, const s
     return;
   }
 
-  // ---- Path B: Selective Device Tree + Lockstep Host Tail (selective_unbounded_stoch, etc.) ----
-  if (use_batched_level_kernels && SelectiveDeviceTree() && !UseOneSyncPrefix()) {
-    PlanDeviceTreeChunks(tree);
-    const int levels = DeviceLevelsToRun(/*batched_level_kernels=*/true, /*batched_level_apply=*/true);
-    bool selective_ok = levels > 0;
-    if (selective_ok && !device_levels_ready_ && !SetupDeviceLevels(SelectiveCapacityLevels(), /*record_tree=*/false)) {
-      device_levels_disabled_ = true;
-      selective_ok = false;
-    }
-    if (selective_ok) {
-      const int max_splits = config_->num_leaves - 1;
-      if (cuda_selective_prefix_split_infos_.Size() < static_cast<size_t>(max_splits)) {
-        cuda_selective_prefix_split_infos_.ResizeDiscard(static_cast<size_t>(max_splits));
-        SetCUDAMemory<CUDASplitInfo>(cuda_selective_prefix_split_infos_.RawData(), 0,
-                                     static_cast<size_t>(max_splits), __FILE__, __LINE__);
-      }
-      if (pinned_selective_prefix_split_infos_count_ < static_cast<size_t>(max_splits)) {
-        if (pinned_selective_prefix_split_infos_ != nullptr) {
-          CUDASUCCESS_OR_FATAL(cudaFreeHost(pinned_selective_prefix_split_infos_));
-          pinned_selective_prefix_split_infos_ = nullptr;
-        }
-        CUDASUCCESS_OR_FATAL(cudaHostAlloc(&pinned_selective_prefix_split_infos_,
-                                           static_cast<size_t>(max_splits) * sizeof(CUDASplitInfo),
-                                           cudaHostAllocDefault));
-        pinned_selective_prefix_split_infos_count_ = static_cast<size_t>(max_splits);
-      }
-      if (!SetupSelectiveFlag()) {
+  // ---- Path B: Selective Device Tree (quantized) OR Non-Quantized / Categorical / Bynode Async Selective ----
+  if (use_batched_level_kernels && UseSelectiveGrowth() && vec_num_targets_ <= 1) {
+    bool selective_ok = false;
+    int levels = 0;
+    if (SelectiveDeviceTree() && !UseOneSyncPrefix()) {
+      PlanDeviceTreeChunks(tree);
+      levels = DeviceLevelsToRun(/*batched_level_kernels=*/true, /*batched_level_apply=*/true);
+      selective_ok = levels > 0;
+      if (selective_ok && !device_levels_ready_ && !SetupDeviceLevels(SelectiveCapacityLevels(), /*record_tree=*/false)) {
         device_levels_disabled_ = true;
         selective_ok = false;
       }
-    }
-    if (selective_ok) {
-      selective_active_ = true;
-      SelectiveReset();
-      state->sel_unrolled_levels = levels;
-      state->sel_max_total_splits = config_->num_leaves - 1;
-      if (root_sums_deferred_) {
-        if (pinned_multiclass_root_sums_ == nullptr) {
-          CUDASUCCESS_OR_FATAL(cudaHostAlloc(reinterpret_cast<void**>(&pinned_multiclass_root_sums_),
-                                             2 * sizeof(double), cudaHostAllocDefault));
+      if (selective_ok) {
+        const int max_splits = config_->num_leaves - 1;
+        if (cuda_selective_prefix_split_infos_.Size() < static_cast<size_t>(max_splits)) {
+          cuda_selective_prefix_split_infos_.ResizeDiscard(static_cast<size_t>(max_splits));
+          CUDASUCCESS_OR_FATAL(cudaMemsetAsync(cuda_selective_prefix_split_infos_.RawData(), 0,
+                                               static_cast<size_t>(max_splits) * sizeof(CUDASplitInfo),
+                                               exec_stream));
         }
-        cuda_smaller_leaf_splits_->PrefetchRootSumsAsync(pinned_multiclass_root_sums_, exec_stream);
-        CUDASUCCESS_OR_FATAL(cudaEventRecord(multiclass_done_event_, exec_stream));
-        state->phase = AsyncTrainState::Phase::kSelectiveWaitRoot;
-        return;
+        if (pinned_selective_prefix_split_infos_count_ < static_cast<size_t>(max_splits)) {
+          if (pinned_selective_prefix_split_infos_ != nullptr) {
+            CUDASUCCESS_OR_FATAL(cudaFreeHost(pinned_selective_prefix_split_infos_));
+            pinned_selective_prefix_split_infos_ = nullptr;
+          }
+          CUDASUCCESS_OR_FATAL(cudaHostAlloc(&pinned_selective_prefix_split_infos_,
+                                             static_cast<size_t>(max_splits) * sizeof(CUDASplitInfo),
+                                             cudaHostAllocDefault));
+          pinned_selective_prefix_split_infos_count_ = static_cast<size_t>(max_splits);
+        }
+        if (!SetupSelectiveFlag()) {
+          device_levels_disabled_ = true;
+          selective_ok = false;
+        }
       }
-      // Root sums already read back: launch prefix wave immediately
+    }
+    selective_active_ = true;
+    SelectiveReset();
+    state->sel_unrolled_levels = selective_ok ? levels : 0;
+    state->sel_max_total_splits = config_->num_leaves - 1;
+    if (root_sums_deferred_) {
+      if (pinned_multiclass_root_sums_ == nullptr) {
+        CUDASUCCESS_OR_FATAL(cudaHostAlloc(reinterpret_cast<void**>(&pinned_multiclass_root_sums_),
+                                           2 * sizeof(double), cudaHostAllocDefault));
+      }
+      cuda_smaller_leaf_splits_->PrefetchRootSumsAsync(pinned_multiclass_root_sums_, exec_stream);
+      CUDASUCCESS_OR_FATAL(cudaEventRecord(multiclass_done_event_, exec_stream));
       state->phase = AsyncTrainState::Phase::kSelectiveWaitRoot;
-      StepTrainAsync(state);
       return;
     }
+    // Root sums already read back: launch prefix wave (or host-driven async selective root search) immediately
+    state->phase = AsyncTrainState::Phase::kSelectiveWaitRoot;
+    StepTrainAsync(state);
+    return;
   }
 
   // Fallback selective synchronous path
@@ -9176,6 +9267,16 @@ bool CUDASingleGPUTreeLearner::StepTrainAsync(AsyncTrainState* state) {
       state->sel_window_num[0] = leaf_num_data_[0];
 
       EnqueueLevelBestSplitSearch(tree, state->sel_pairs, nullptr);
+
+      if (state->sel_unrolled_levels == 0) {
+        // Host-driven async selective loop (categoricals / feature_fraction_bynode):
+        // bypass the device-level prefix and run the non-blocking kSelectiveHostSearch /
+        // kSelectiveHostApply state machine so all concurrent ensemble slots overlap across streams.
+        cuda_best_split_finder_->PrefetchLeafBestSplitsAsync(sel_num_allocated_, exec_stream);
+        CUDASUCCESS_OR_FATAL(cudaEventRecord(multiclass_done_event_, exec_stream));
+        state->phase = AsyncTrainState::Phase::kSelectiveHostSearch;
+        return true;
+      }
 
       cudaStream_t find_stream = cuda_best_split_finder_->find_stream();
       cuda_data_partition_->BuildDeviceLevelFeatureSource(&host_device_level_feature_source_);

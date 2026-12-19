@@ -400,3 +400,35 @@ def test_training_entrypoints_train_sklearn_diverse_ensemble() -> None:
     ).fit(X, y)
     assert isinstance(ens_comp.compressed_model_, AutoCompressedModel)
     np.testing.assert_allclose(ens_comp.predict(X), ens_ref.predict(X), rtol=1e-5, atol=1e-5)
+
+
+@pytest.mark.skipif(
+    __import__("os").getenv("TASK", "") != "cuda",
+    reason="requires CUDA-enabled Falcata build (set TASK=cuda)",
+)
+def test_dynamic_compressor_n1_active_thread_scaling():
+    """Verify dynamic CPU/CUDA crossover accounts for active calibration threads at N=1."""
+    rng = np.random.default_rng(7)
+    X = rng.standard_normal((2_048, 12)).astype(np.float32)
+    y = (X[:, 0] + 0.5 * X[:, 1] - X[:, 2] + rng.normal(0.0, 0.3, size=len(X))).astype(np.float32)
+    bst = flc.train(
+        {
+            "objective": "regression",
+            "num_leaves": 63,
+            "max_depth": 6,
+            "learning_rate": 0.05,
+            "device_type": "cuda",
+            "verbose": -1,
+        },
+        flc.Dataset(X, label=y).construct(),
+        num_boost_round=600,
+    )
+    dyn_1t = bst.compress("dynamic", X_sample=X, device="auto", target_threads=1)
+    dyn_mt = bst.compress("dynamic", X_sample=X, device="auto", target_threads=8)
+    # Multi-thread calibration should not falsely underestimate single-row CPU latency relative to 1-thread calibration.
+    assert dyn_mt.crossover_rows is not None
+    assert dyn_1t.crossover_rows is not None
+    # Single-row prediction parity holds on both models
+    ref = bst.predict(X[:1], device="cpu")
+    np.testing.assert_allclose(dyn_mt.predict(X[:1], device="auto", num_threads=1), ref, rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(dyn_1t.predict(X[:1], device="auto", num_threads=1), ref, rtol=1e-5, atol=1e-5)

@@ -369,6 +369,8 @@ void CUDADataPartition::FinishSplitBatch(const int num_splits, std::vector<int>*
 
 #ifdef FALCATA_HYBRID_GRAPH_SUPPORTED
 void CUDADataPartition::PrefetchSplitBatchAsync(const int max_splits, cudaStream_t stream) {
+  split_info_mirror_written_ = false;
+  split_info_early_written_ = false;
   const size_t num_ints = static_cast<size_t>(max_splits) * 18;
   EnsurePinnedSplitInfoCapacity(num_ints);
   CopyFromCUDADeviceToHostAsync<int>(pinned_split_info_, cuda_split_info_buffer_.RawData(),
