@@ -211,7 +211,8 @@ inline void FitPlattCalibration(const double* z,
   double a = 1.0;
   double b = 0.0;
   const int nthreads = EffectiveSelectorThreads(num_threads);
-  const int eff_threads = (n_rows >= 4096) ? nthreads : 1;
+  // Not const: MSVC (C2326) cannot capture a const local used only in an OpenMP clause inside a lambda.
+  int eff_threads = (n_rows >= 4096) ? nthreads : 1;
 
   auto eval_loss = [&](double ca, double cb) -> double {
     double sl = 0.0;
@@ -733,7 +734,8 @@ inline void FitNonNegativeLogisticCore(const double* X,
   const size_t M = static_cast<size_t>(n_models);
   const double inv_w = 1.0 / sum_w;
   const int64_t eff_rows = n_rows - (skip_end - skip_start);
-  const int eff_threads = (nthreads > 1 && eff_rows >= 4096) ? nthreads : 1;
+  // Not const: see FitPlattCalibration (MSVC C2326 with OpenMP clauses in lambdas).
+  int eff_threads = (nthreads > 1 && eff_rows >= 4096) ? nthreads : 1;
 
   std::vector<double> w(M, 1.0 / static_cast<double>(M));
   double b = fit_intercept ? init_b : 0.0;
