@@ -1,0 +1,234 @@
+# Diverse Ensembles & Pure-Tree AutoML
+
+`falcata.DiverseEnsemble` is Falcata's pure-tree, GPU-native tabular AutoML engine. Rather than orchestrating separate Python frameworks (LightGBM, XGBoost, CatBoost, scikit-learn, PyTorch) across duplicated dataset copies and multi-layer serving graphs, `DiverseEnsemble` trains a structurally diverse zoo of tree families across $K$ cross-validation folds on **one shared immutable `Dataset`**, selects a sparse non-negative subset natively in C++, prunes zero-weight families away, and compiles the surviving ensemble into **one self-contained native `Booster`** (with embedded `CatCTRPool` and `ObliquePool` transforms) ready for single-call CPU/CUDA prediction or [lossless forest compression](forest-compression.md).
+
+---
+
+## Quick Start
+
+```python
+import falcata as flc
+
+# Binary classification (imbalance="auto", cat_ctr="auto", include_oblique=True by default)
+ens = flc.DiverseEnsemble(
+    task="binary",          # "binary" or "regression"
+    preset="standard",      # "fast" | "standard" | "automl"
+    nfold=5,
+    num_boost_round=500,
+    early_stopping_rounds=50,
+    selector="nn_logistic", # default; auto-switches to "nn_ridge" when task="regression"
+    device_type="cuda",     # or "cpu"
+    seed=42,
+)
+ens.fit(X_train, y_train)
+
+probs = ens.predict(X_test)           # calibrated probabilities on raw X_test
+labels = ens.predict_classes(X_test)  # uses OOF-optimized optimal_threshold_
+
+# Inspect which families survived sparse selection
+for row in ens.selected_summary():
+    if row["weight"] > 0:
+        print(f"{row['name']:24s}  weight={row['weight']:.3f}  oof={row['oof_metric']:.5f}  imbalance={row['imbalance']}")
+
+# Export as a single self-contained native Booster (with embedded ObliquePool/CatCTRPool)
+booster = ens.to_booster()
+booster.save_model("diverse_model.falb")
+```
+
+For regression:
+
+```python
+reg = flc.DiverseEnsemble(
+    task="regression",
+    preset="standard",
+    nfold=5,
+    num_boost_round=500,
+    early_stopping_rounds=50,
+)
+reg.fit(X_train, y_train)
+preds = reg.predict(X_test)
+```
+
+!!! note "Supported tasks"
+    `DiverseEnsemble` supports `task="binary"` and `task="regression"`. For multiclass batched training or CV, use `falcata.train`, `falcata.cv`, or `falcata.Ensemble` directly.
+
+---
+
+## Candidate Zoo Presets & Custom `ModelSpec`
+
+The built-in family catalogs live in the C++ core (`FLC_EnsembleDiverseFamilies` and `FLC_EnsembleImbalancedFamilies`) so Python and C API consumers train the same candidate families.
+
+| Preset | Standard Zoo (`default_diverse_specs`) | Imbalanced Add-On (`imbalanced_diverse_specs`, binary only) | Best For |
+| --- | --- | --- | --- |
+| `"fast"` | ~8 families | +4 families | Quick iteration and tight training budgets (15–45 s on a single GPU). |
+| `"standard"` *(default)* | ~14 families | +8 families | Strong default accuracy/latency balance across most tabular datasets. |
+| `"automl"` | ~24 families | +11 families | Maximum structural diversity for AutoML-grade quality. |
+
+The zoo spans genuinely distinct tree inductive biases natively inside Falcata:
+
+- **Core GBDT spectrum**: shallow stumps through deep/wide regularized trees and slow-learning-rate bagged GBDTs
+- **Extra-Trees GBDT (`extra_trees=True`)**: stateless Philox randomized split thresholds
+- **Path-smoothed & bottom-up post-pruned GBDT**: `path_smooth` + `post_prune_gamma`
+- **Categorical random search (`cat_random_search`)**: automatically included when categorical columns are detected (`has_categoricals=True`)
+- **Oblivious (symmetric) trees (`tree_growth="oblivious"`)**: automatically filtered out if `base_params` enables options oblivious trees disallow (such as `linear_tree`, `monotone_constraints`, `interaction_constraints`, `post_prune_gamma`, or CUDA `deterministic`/`use_quantized_grad`)
+- **GPU-native fast DART (`boosting="dart"`)**: dropout-regularized trees
+- **Random Forests & Extremely Randomized Forests (`boosting="rf"`)**: Breiman empirical log-odds binary leaves (`rf_breiman_leaves=True`) with depth capped to unlock batched level-wise GPU growth
+- **Multi-scale sparse oblique trees (`oblique=True`)**: GBDT, Extra-Trees GBDT, DART, and ERT variants trained on `ObliquePool`-augmented features (`include_oblique=True`)
+
+### Inspecting or Customizing `ModelSpec`
+
+You can inspect the built-in catalogs or supply a custom list of `flc.ModelSpec` objects via `specs=`:
+
+```python
+specs = flc.default_diverse_specs(
+    task="binary",
+    has_categoricals=True,
+    include_oblique=True,
+    preset="fast",
+) + [
+    flc.ModelSpec(
+        name="honest_gbdt",
+        params={"num_leaves": 63, "max_depth": 6, "honest": True, "learning_rate": 0.04},
+        num_boost_round=600,
+        early_stopping_rounds=50,
+    ),
+    flc.ModelSpec(
+        name="gbdt_rus_02",
+        params={"num_leaves": 63, "max_depth": 6},
+        rows=flc.BalancedRUS(ratio=0.2),
+        tomek=True,
+    ),
+]
+
+ens = flc.DiverseEnsemble(task="binary", specs=specs, nfold=5).fit(X_train, y_train)
+```
+
+`ModelSpec` fields:
+
+| Field | Default | Description |
+| --- | --- | --- |
+| `name` | *(required)* | Family name reported in `selected_summary()` and `family_stats_`. |
+| `params` | `{}` | Parameter overrides merged on top of `base_params` (may override `boosting`, `objective="focal"`, `tree_growth`, `extra_trees`, `honest`, etc.). |
+| `num_boost_round` | `None` | Optional per-family boosting round override. |
+| `oblique` | `False` | When `True`, exposes `ObliquePool` projection columns to this family. |
+| `early_stopping_rounds` | `None` | Optional per-family early-stopping patience override (automatically `0` for `rf` and `dart`). |
+| `rows` | `None` | Optional training-row policy (`BalancedRUS`, `BalancedROS`, `Subsample`, or `Bootstrap`) composed natively with each CV fold mask (binary only for RUS/ROS). |
+| `tomek` | `False` | When `True`, removes majority-class Tomek-link endpoints from this family's training rows via CV-clean `find_tomek_links_cv` (binary only). |
+
+All families across all $K$ folds execute together in a single shared-`Dataset` native `Ensemble.fit()` call (`batch_mode="all_at_once"`, default; set `batch_mode="by_family"` to train one family at a time), using per-member feature masks so raw/CTR and oblique families share one binned GPU matrix without duplication.
+
+---
+
+## Automatic Feature Engineering & Embedded Pools
+
+`DiverseEnsemble` automatically fits and embeds native C++/CUDA feature transforms into the compiled `Booster`, so inference runs directly on raw inputs without external preprocessors or sidecar files:
+
+1. **CatBoost-style 1-way & 2-way CTR pool (`CatCTRPool`)**:
+   - Controlled by `cat_ctr="auto"` (default; activates when categorical columns have `max_cardinality >= 16` or at least 2 categorical columns with combined cardinality `>= 32`), `cat_ctr=True`, or `cat_ctr=False`.
+   - Tuned via `cat_ctr_max_order` (`1` or `2`, default `2`), `cat_ctr_max_pairs` (default `45`; capped to `15` in `"auto"` mode on mixed numeric+categorical tables), and `cat_ctr_priors` (default `(1.0, 10.0)`).
+   - Fitted strictly out-of-fold using `fold_ids` during training (zero target leakage across folds) and embedded natively inside `to_booster()` via `Booster.set_cat_ctr_pool()`.
+2. **Multi-scale & supervised ridge `ObliquePool`**:
+   - Controlled by `include_oblique=True`, `oblique_projections=128`, `oblique_density=(2.0, 3.0, 5.0)`, `oblique_supervised_fraction="auto"` (`0.5` when `n_rows >= 4000`, else `0.0`), and `oblique_ridge_lambda=10.0`.
+   - Embedded natively inside `to_booster()` via `Booster.set_oblique_pool()`. If the selector prunes every oblique family to zero weight, the embedded pool stores zero projection terms (`zero_terms=True`) so inference pays no projection cost while keeping feature widths consistent.
+3. **Row-missingness summaries (`missing_summary`)**:
+   - Controlled by `missing_summary="auto"` (default; activates when missing rate `>= 1%` and `n_raw_features >= 4`), `True`, or `False`.
+   - Appends `[total_na, blk_0_na, ..., blk_{B-1}_na]` (up to 4 column blocks) computed natively via `FLC_ComputeMissingSummary` and embedded directly into the `Booster`'s `EmbeddedObliquePool` (`na_summary_blocks_`).
+
+You can inspect `ens.cat_ctr_applied_`, `ens.cat_ctr_pool_`, `ens.oblique_pool_`, `ens.selected_uses_oblique_`, `ens.na_rate_`, and `ens.na_summary_blocks_`, or call `ens.transform_features(X)` to materialize the unified feature space explicitly.
+
+---
+
+## Automatic Imbalance Handling (`imbalance="auto"`)
+
+For `task="binary"`, setting `imbalance="auto"` (default) profiles the training labels via `flc.imbalance_profile(y, threshold=imbalance_threshold)` (default `imbalance_threshold=0.15`):
+
+- When `minority_rate < imbalance_threshold` (or when `imbalance=True`), `DiverseEnsemble`:
+  1. Extends the zoo with `imbalanced_diverse_specs(preset)` (RUS, dynamic per-tree Balanced RF/ERT, zero-copy ROS, CV-clean Tomek Links, Focal Loss, and `is_unbalance` families).
+  2. Automatically enables **8-bit tail-aware binning** (`tail_bin_fraction=0.2`) unless `tail_bin_fraction` was explicitly set in `base_params`.
+  3. Applies calibrated prior-odds offsets during held-out fold validation loss evaluation so shifted families early-stop on true-distribution loss.
+  4. Fits the sparse selector on unresampled out-of-fold predictions so output probabilities remain calibrated to the true prior, and prunes any imbalance remedy that does not help on your dataset.
+- Automatic Tomek-link cleaning is guarded by `tomek_max_pairs=500_000_000` (`n_min * n_rows`); if exceeded, Tomek cleaning is skipped with a warning (`ens.tomek_skipped_ = True`).
+
+See [Imbalanced Learning & Unified Row Multiplicities](imbalanced-learning.md) for full details on `row_mult`, Tomek Links, Focal Loss, and `tail_bin_fraction`.
+
+---
+
+## Native C++ Selection, Merging & Threshold Optimization
+
+After training, `DiverseEnsemble` runs `FLC_EnsembleSelectAndMerge` — a single C++ entry point that performs cross-validated regularization tuning, sparse weight selection, exact $O(N \log N)$ binary threshold optimization, and parallel pruned single-`Booster` merging.
+
+You can also switch selectors after `fit()` without retraining by calling `ens.select(method=...)`, or invoke `flc.select_ensemble_weights(oof_raw, y, ...)` directly on any `(N, M)` OOF matrix (returning a `SelectionResult`).
+
+### Available Selectors
+
+| `selector` / `method` | Tasks | Space | Single-`Booster` Export (`to_booster`) | Notes |
+| --- | --- | --- | --- | --- |
+| `"nn_logistic"` *(binary default)* | Binary | Raw margin | Yes | Native C++ Projected-Newton non-negative L2 logistic regression with intercept (free Platt-style calibration). |
+| `"nn_logistic_simplex"` | Binary | Raw margin | Yes | Simplex-constrained non-negative L2 logistic regression. |
+| `"nn_ridge"` *(regression default)* | Regression, Binary | Raw (reg) / Prob (bin) | Regression only | Native C++ non-negative L2 ridge regression (minimizes Brier score in probability space for binary). |
+| `"nn_ridge_simplex"` | Regression, Binary | Raw (reg) / Prob (bin) | Regression only | Simplex-constrained non-negative ridge. |
+| `"caruana"` | Binary, Regression | Raw margin | Yes | Caruana et al. (2004) greedy forward selection optimizing binary logloss or MSE. |
+| `"caruana_auc"` | Binary | Raw margin | Yes | Caruana greedy forward selection optimizing ROC-AUC. |
+| `"caruana_pr_auc"` | Binary | Raw margin | Yes | Caruana greedy forward selection optimizing PR-AUC (Average Precision). |
+| `"best"` | Binary, Regression | Raw margin | Yes | Keeps only the single best family by OOF loss. |
+| `"top_k"` | Binary, Regression | Raw margin | Yes | Uniform margin average of the top `top_k` families. |
+| `"mean"` | Binary, Regression | Raw margin | Yes | Uniform margin average of all families. |
+| `"prob_mean"` | Binary | Probability | No | Uniform average in probability space. |
+| `"rank_mean"` | Binary | Batch rank | No | Tie-aware batch-normalized rank average (ranking diagnostic only; not calibrated for single-row inference). |
+
+### Binary Decision Threshold Optimization
+
+For binary classification, `DiverseEnsemble` automatically optimizes `optimal_threshold_` on calibrated OOF predictions via `FLC_OptimizeBinaryThreshold` (configured with `threshold_metric="f1"` and `threshold_beta=1.0`; supported metrics: `"f1"`, `"fbeta"`, `"youden"`, `"mcc"`):
+
+```python
+# Re-optimize threshold for recall-weighted F2 or MCC without retraining
+stats = ens.optimize_threshold(metric="fbeta", beta=2.0)
+print(stats)  # {"threshold": ..., "score": ..., "precision": ..., "recall": ..., "f1": ..., "mcc": ..., ...}
+
+y_hat = ens.predict_classes(X_test)                  # uses ens.optimal_threshold_
+y_hat_custom = ens.predict_classes(X_test, threshold=0.35)
+```
+
+You can also call `flc.optimize_binary_threshold(scores, y, metric="f1", beta=1.0, sample_weight=None)` standalone.
+
+---
+
+## Pure-Tree L2 Residual Stacking (`meta_learner`)
+
+By default (`meta_learner="linear"`), `DiverseEnsemble` folds all selected family weights and the selector intercept into one flat native `Booster`, keeping single-model export (`to_booster()`) and compression available.
+
+To allow an optional pure-tree second-level residual GBDT stacker over the surviving Level-1 family margins (plus summary statistics `z_l1`, `std`, `min`, `max`, `spread`, and up to 12 top raw numeric features by L1 gain importance), set `meta_learner`:
+
+| `meta_learner` | Behavior |
+| --- | --- |
+| `"linear"` *(default)* | Linear margin/probability combination only; always exportable via `to_booster()` (for raw-space selectors) and compatible with `compression=...`. |
+| `"auto"` | Fits a CV-clean shallow residual GBDT (`max_depth=3`, `num_leaves=7`, `lambda_l2=25.0`) initialized from `z_l1` and activates it **only if** OOF loss improves by at least `0.05%` relative (`rel_improve >= 5e-4`). |
+| `"gbdt_residual"` | Same CV-clean residual GBDT stacker with a lower activation gate (`rel_improve >= 1e-4`). |
+
+When activated (`ens.l2_applied_ == True`), `ens.predict(X)` evaluates `ens.l1_strided_booster_` followed by `ens.l2_booster_` automatically. Note that L2 stacking is skipped when `compression` is set, and when active it cannot be collapsed into a single additive `Booster` via `to_booster()`.
+
+---
+
+## Exporting & Lossless Compression Handoff
+
+Any raw-space `DiverseEnsemble` (with `meta_learner="linear"` or when L2 stacking did not activate) exports directly to a single native `Booster` and plugs straight into `falcata.compress`:
+
+```python
+# Option 1: Compress automatically at the end of fit()
+ens = flc.DiverseEnsemble(
+    task="binary",
+    preset="standard",
+    compression="dynamic",                 # C++ empirical micro-tuner + CPU/CUDA router
+    compression_kwargs={"device": "auto"}, # X_sample defaults to X automatically
+).fit(X_train, y_train)
+
+preds = ens.predict(X_test)                # dispatches through ens.compressed_model_
+ens.compressed_model_.save("model.flca")
+
+# Option 2: Compress an already-fitted DiverseEnsemble or its exported Booster
+booster = ens.to_booster()
+cm = flc.compress(booster, "dynamic", X_sample=X_val)
+cm.save("model.flca")
+```
+
+Because `to_booster()` embeds both `CatCTRPool` and `ObliquePool` natively inside the C++ `Booster`, all direct compressors (`lossless-encoding`, `quickscorer`, `v-quickscorer`, `rapidscorer`, CUDA `fil`) as well as the unified `auto`/`dynamic`/`optimal`/`hybrid` compressors transparently accept raw `X_test` without manual preprocessing. See [Lossless Forest Compression](forest-compression.md) for the complete guide.

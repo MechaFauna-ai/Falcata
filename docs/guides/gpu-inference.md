@@ -21,7 +21,7 @@ preds_cpu = booster.predict(X, device="cpu")
 
 ### Automatic Routing Rules (`device=None`)
 
-When `device=None`, Falcata decides on the host before initializing CUDA:
+When `device=None`, Falcata decides on the host before initializing CUDA via the C-ABI router (`FLC_BoosterChoosePredictDevice` / `FLC_BoosterPredictForMatAuto`):
 
 1. **GPU device array input** (CuPy, PyTorch CUDA tensor, or any 2-D `__cuda_array_interface__` array):
    - Always predicted on that array's GPU.
@@ -77,7 +77,24 @@ shap_vals = booster.predict(X, pred_contrib=True, device="cuda")
 
 # 5. Slice iteration ranges without re-packing
 early_preds = booster.predict(X, start_iteration=0, num_iteration=200, device="cuda")
+
+# 6. Native GPU early-stopping prediction (exact parity with CPU)
+fast_preds = booster.predict(
+    X,
+    device="cuda",
+    pred_early_stop=True,
+    pred_early_stop_freq=10,
+    pred_early_stop_margin=10.0,
+)
 ```
+
+### Fused Embedded Feature Pools (`ObliquePool` & `CatCTRPool`)
+
+When a `Booster` embeds a `CatCTRPool` (`booster.set_cat_ctr_pool(...)`) and/or an `ObliquePool` (`booster.set_oblique_pool(...)`, including optional missingness summaries — as exported by `DiverseEnsemble.to_booster()`), both the CPU and CUDA predictors fuse feature expansion into a single `booster.predict(X_raw)` call on raw inputs:
+
+- On CUDA, device-resident copies of the embedded pools run directly on GPU without host round-trips.
+- On CPU, `FastConfig` handles and OpenMP threads expand rows in place before tree traversal.
+- Both pools persist automatically in `.txt` and `.falb` model files (and across direct compressors such as `quickscorer`, `v-quickscorer`, `rapidscorer`, `lossless-encoding`, and CUDA `fil`).
 
 ### Zero-Copy CuPy & PyTorch Tensor Prediction
 
@@ -159,6 +176,14 @@ checkpoint_preds = flc.predict_many(
 When running on CPU (`device="cpu"` or CPU-only builds), Falcata also includes major inference optimizations over stock LightGBM:
 
 - **Flat 16-byte node layout**: Lazily built contiguous array of 16-byte tree nodes; single-row calls walk 4 trees in lockstep, and batches tile 64 rows for L1 cache residency — covering numerical, categorical, linear trees, and `pred_leaf`.
+- **Cached `FastConfig` handles (1.4.0+)**: `Booster.predict()` caches native `FastConfig` handles across repeated dense (`FLC_BoosterPredictForMatFastInit`/`Fast`), CSR (`FLC_BoosterPredictForCSRFastInit`/`Fast`), columnar pandas DataFrame (`FLC_BoosterPredictForColumnArraysFastInit`/`Fast`), and `pred_leaf` calls, eliminating per-call config parsing overhead.
+- **Adaptive OpenMP barrier-wake threshold (1.4.0+)**: Small-batch CPU prediction replaces the fixed 8,192-row parallel cutoff with a one-time adaptive OpenMP barrier-wake probe in `[1024, 8192]`, accelerating small-batch and small-model scoring by 2.1×–8.6× on spinning OpenMP runtimes (such as manylinux wheels with `GOMP_SPINCOUNT=300000`) while keeping futex-sleeping runtimes clamped at 8,192 with bit-identical outputs.
 - **Native float32 comparison**: Dense `float32` inputs compare directly against exact float thresholds without widening the input buffer to `float64`.
-- **Zero-copy Arrow & fast sparse/Fortran paths**: PyArrow tables score in column-major tiles; CSR rows scatter into per-thread dense buffers; Fortran-ordered matrices stage via 8×8 transposes; small dense batches bypass OpenMP thread-team wakeups.
+- **Zero-copy Arrow & fast sparse/Fortran paths**: PyArrow tables score in column-major tiles; CSR rows scatter into per-thread dense buffers; Fortran-ordered matrices stage via 8×8 transposes.
 - **Stack-allocated CPU TreeSHAP**: Keeps scratch buffers on the stack and caches expected values and cover ratios across rows.
+
+---
+
+## Lossless Forest Compression for Faster Serving
+
+For even lower CPU latency (AVX2 `v-QuickScorer`, `RapidScorer`, per-tree `Hybrid` CPU partitioning), cuML FIL-style GPU layouts, self-calibrated CPU↔CUDA routing, and smaller `.flca`/`FENC` disk artifacts, see [Lossless Forest Compression](forest-compression.md).

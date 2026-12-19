@@ -4,6 +4,20 @@ Falcata is developed with strict performance gates, bit-identity verification, a
 
 ---
 
+## Headline Benchmarks (Falcata 1.4.0)
+
+Falcata 1.4.0 adds single-GPU pure-tree diverse ensembling (`DiverseEnsemble`) and unified C++ lossless forest compression (`falcata.compress`), alongside broad GPU/CPU speedups:
+
+- **Pure-tree AutoML vs. SOTA AutoML (10 OpenML tabular benchmarks, exact 90:10 splits, 1× RTX 5090 vs. 24-core Intel Core Ultra 9 285K)**:
+  - `DiverseEnsemble` (`automl` preset) beats a single tuned 5-fold GPU GBDT on **10/10 datasets** (-1.46% median loss) and live 24-core FLAML 2.8.0 on **8/10 datasets** (-1.64% median loss), while landing within +1.13% / +2.09% median loss of AutoGluon 1.6.3 `medium_quality` / `best_quality` — and winning outright on the largest task (539K-row `airlines`).
+  - Compiled into a single self-contained native `Booster` + `.flca` archive (`9–88 MB`, **52.6× smaller** than AutoGluon `best_quality` training directories), delivering **6,705× faster `N=1` latency** (`0.039–0.815 ms`), **14,338× faster `N=64` batch latency**, and **779× faster full test-set inference** (`auto`/CUDA; **21.5× faster** even on 24-thread CPU).
+- **Lossless forest compression (`compression="dynamic"`)**: Verified `< 5e-7` max abs diff across all benchmarked datasets, accelerating pure-CPU scoring up to **2.36×** via AVX2 `v-QuickScorer` and **1.26×** via per-tree `Hybrid` CPU partitioning, while shrinking `.txt → .flca` by **8.5×–13.6×** (1.18×–1.22× smaller than `.falb` on axis-aligned diverse ensembles via Painsky & Rosset entropy coding).
+- **Kernel & CPU inference improvements**: Non-quantized sparse batched GPU histograms eliminate the 22.5× slowdown on sparse / `feature_fraction_bynode` workloads; RF/ERT level-wise depth capping delivers 2×–6× faster `fast` preset training; adaptive OpenMP barrier-wake probing accelerates small-batch CPU prediction by **2.1×–8.6×** on spinning OpenMP runtimes with bit-identical outputs.
+
+See the [Falcata 1.4.0 Release Notes](../release-notes/1.4.0.md) and the full reproducible report [`docs/2026-12-13_diverse-trees-vs-sota-automl.md`](https://github.com/MechaFauna-ai/Falcata/blob/master/docs/2026-12-13_diverse-trees-vs-sota-automl.md).
+
+---
+
 ## Headline Benchmarks (Falcata 1.3.0)
 
 On a single **NVIDIA RTX 5090** (locked clocks, full fit from host `float32` arrays, 500 trees, up to 1,023 leaves, depth 10, 255 bins):
@@ -25,6 +39,8 @@ See the [Falcata 1.3.0 Release Notes](../release-notes/1.3.0.md) for the complet
 Detailed benchmark logs, kernel-level ablations, failed optimization attempts, and architecture design specs live directly in the GitHub repository:
 
 ### Performance & Benchmarking
+- [`docs/2026-12-13_diverse-trees-vs-sota-automl.md`](https://github.com/MechaFauna-ai/Falcata/blob/master/docs/2026-12-13_diverse-trees-vs-sota-automl.md) — 10-dataset 90:10 benchmark of Falcata `DiverseEnsemble` & `falcata.compress` against AutoGluon 1.6.3, FLAML 2.8.0, and AMLB 1h/4h leaderboards.
+- [`docs/2026-12-13_diverse-tree-ensemble-automl-analysis.md`](https://github.com/MechaFauna-ai/Falcata/blob/master/docs/2026-12-13_diverse-tree-ensemble-automl-analysis.md) — Ablation analysis of diverse tree families, native selectors, and single-Booster compilation.
 - [`docs/performance.md`](https://github.com/MechaFauna-ai/Falcata/blob/master/docs/performance.md) — End-to-end CUDA optimization diary, ablations, quantized vs non-quantized comparisons, predictor cost model calibration (section 8), Random Forest benchmarks (sections 10m/10r/10u), and vector-leaf measurements (section 11).
 - [`docs/perf-dead-ends.md`](https://github.com/MechaFauna-ai/Falcata/blob/master/docs/perf-dead-ends.md) — Documented optimizations that were implemented, measured, and rejected (and why).
 - [`docs/blog/falcata-1.1.md`](https://github.com/MechaFauna-ai/Falcata/blob/master/docs/blog/falcata-1.1.md) — Architecture deep dive on Falcata's GPU coordination, joint-histogram codewords, and stability.
@@ -42,5 +58,6 @@ Detailed benchmark logs, kernel-level ablations, failed optimization attempts, a
 - [`docs/design/cuda-metadata-compatibility.md`](https://github.com/MechaFauna-ai/Falcata/blob/master/docs/design/cuda-metadata-compatibility.md) — CUDA metadata compatibility notes.
 
 ### Release PR Audits
+- [`docs/release-notes/1.4.0-pr-audit.csv`](https://github.com/MechaFauna-ai/Falcata/blob/master/docs/release-notes/1.4.0-pr-audit.csv) — Every PR in 1.4.0 classified by model-change impact.
 - [`docs/release-notes/1.3.0-pr-audit.csv`](https://github.com/MechaFauna-ai/Falcata/blob/master/docs/release-notes/1.3.0-pr-audit.csv) — Every PR in 1.3.0 classified by model-change impact.
 - [`docs/release-notes/1.2.0-pr-audit.csv`](https://github.com/MechaFauna-ai/Falcata/blob/master/docs/release-notes/1.2.0-pr-audit.csv) — Every PR in 1.2.0 classified by model-change impact.

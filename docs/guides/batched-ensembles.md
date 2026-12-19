@@ -1,9 +1,10 @@
 # Batched GPU Ensembles & All-Folds-at-Once CV
 
-Falcata trains **K independent GBDT boosting chains in parallel on a single GPU** while sharing one immutable quantized `Dataset` in VRAM. Because every member reads the same binned matrix and runs concurrently on its own non-blocking CUDA stream (preserving `device_tree` and `device_level_graph`), you avoid K-fold dataset repacking, amortize host launch overhead, and saturate wide GPUs across:
+Falcata's batched ensemble engine (`CUDAEnsembleTrainer` via `FLC_EnsembleTrainCUDAEx`, and its OpenMP CPU counterpart `FLC_EnsembleTrainCPUEx`) trains **K independent boosting or forest chains in parallel** while sharing one immutable binned `Dataset`. On GPU, every member reads the same quantized bin matrix in VRAM and executes concurrently on its own non-blocking CUDA stream (preserving `device_tree` and `device_level_graph`, with dynamic slot work-stealing and hot-slot tree-learner reuse across waves). You avoid K-fold dataset repacking, amortize host launch overhead, and saturate wide GPUs across:
 
+- **Heterogeneous multi-family ensembles** mixing GBDT, Extra-Trees GBDT, GPU-native fast DART, Random Forests (RF), Extremely Randomized Forests (ERT), oblivious trees (`tree_growth="oblivious"`), and sparse/multi-scale oblique trees in a single GPU pass (see also [Diverse Ensembles & AutoML](diverse-ensembles-automl.md))
 - **Seed / bagging ensembles** (`flc.Ensemble` with `flc.Bags`)
-- **All-folds-at-once GPU cross-validation** (`flc.cv(..., batched="auto")`) with in-pass out-of-fold (OOF) predictions and per-fold or mean-across-folds early stopping
+- **All-folds-at-once GPU cross-validation** (`flc.cv(..., batched="auto")`) with in-pass out-of-fold (OOF) predictions, native C++ `KFold`/`StratifiedKFold`/`GroupKFold` (`FLC_BuildFoldIds`, requiring no `scikit-learn`), and per-fold or mean-across-folds early stopping
 - **Batched hyperparameter sweeps** (varying free, shape, and work parameters across members in a single GPU run, including Focal Loss `focal_gamma` / `focal_alpha` sweeps)
 - **Imbalanced ensembles** combining zero-copy `uint8` `row_mult` sampling (`BalancedRUS`, `BalancedROS`, `Bootstrap`, `Subsample`) with exact GPU Tomek Links cleaning and Elkan prior recalibration
 
@@ -65,10 +66,10 @@ Every key in `overrides` is validated and reported in `ens.cost_report()["overri
 
 | Class | Parameters | Behavior |
 | --- | --- | --- |
-| **Free** | `learning_rate`, `lambda_l1`, `lambda_l2`, `min_gain_to_split`, `min_data_in_leaf`, `min_sum_hessian_in_leaf`, `focal_gamma`, `focal_alpha`, `scale_pos_weight`, `post_prune_gamma`, `extra_trees`, seeds | Vary freely across members with zero structural overhead. (`LogUniform` produces continuous floats; pass explicit lists or callables for integer parameters.) |
+| **Free** | `boosting` (`gbdt`/`rf`/`dart`), `tree_growth` (`leaf_wise`/`oblivious`), `split_axis`, `honest`, `learning_rate`, `lambda_l1`, `lambda_l2`, `path_smooth`, `min_gain_to_split`, `min_data_in_leaf`, `min_sum_hessian_in_leaf`, `focal_gamma`, `focal_alpha`, `scale_pos_weight`, `is_unbalance`, `post_prune_gamma`, `extra_trees`, `cat_random_search`, `rf_breiman_leaves`, seeds | Vary freely across members with zero structural overhead, enabling heterogeneous multi-family execution (GBDT, ET-GBDT, DART, RF/ERT, oblivious, oblique) in one shared-`Dataset` pass. (`LogUniform` produces continuous floats; pass explicit lists or callables for integer parameters.) |
 | **Shape** | `max_depth`, `num_leaves`, `num_iterations` (and aliases `n_estimators`, `num_trees`, etc.) | Members with smaller round counts drop out when finished; use `pack="bucketed"` to group similar tree shapes into the same wave. |
 | **Work** | `bagging_fraction`, `feature_fraction` | Validated and tracked. Under `feature_sampling="shared_per_iter"`, all members share the base `feature_fraction` mask per iteration (per-member `feature_fraction` overrides are rejected). |
-| **Immutable** | `objective`, `boosting`, `use_quantized_grad`, `quant_mode`, `num_grad_quant_bins`, `stochastic_rounding`, `quant_train_renew_leaf`, `deterministic`, `cuda_precision`, `max_bin`, `device_type`, `linear_tree`, `bagging_by_query`, `data_sample_strategy`, `reg_sqrt`, `num_gpu` | Must be shared across the ensemble (and supported by the single-GPU GBDT engine); overriding raises `FalcataError`. |
+| **Immutable** | `objective`, `use_quantized_grad`, `quant_mode`, `num_grad_quant_bins`, `stochastic_rounding`, `quant_train_renew_leaf`, `deterministic`, `cuda_precision`, `max_bin`, `device_type`, `data_random_seed`, `linear_tree`, `bagging_by_query`, `data_sample_strategy`, `reg_sqrt`, `pos_bagging_fraction`, `neg_bagging_fraction`, `forcedsplits_filename`, `num_gpu` | Must be shared across the ensemble (and supported by the single-GPU/CPU ensemble engine); overriding raises `FalcataError`. |
 
 ### Diagnostics with `cost_report()`
 
@@ -87,7 +88,7 @@ report = ens.cost_report()
 
 ## 3. All-Folds-at-Once GPU Cross-Validation
 
-`flc.cv()` selects the batched shared-dataset GPU engine when `device_type="cuda"` (or `batched=True`) is specified alongside a supported single-GPU GBDT configuration (regression L2 with `l2`/`rmse`, binary with `binary_logloss`, or focal with `binary_focal`, complete disjoint fold partition, no custom `fobj`/`feval`/`fpreproc`/`init_model`/`eval_train_metric`/`init_score`, and optional `early_stopping` with `min_delta=0`).
+`flc.cv()` uses native C++ `KFold`, `StratifiedKFold`, and `GroupKFold` (`FLC_BuildFoldIds` / `FLC_BuildFoldIdsFromDataset`) without requiring `scikit-learn`, and selects the batched shared-dataset GPU engine when `device_type="cuda"` (or `batched=True`) is specified alongside a supported single-GPU GBDT configuration (regression L2 with `l2`/`rmse`, binary with `binary_logloss`, or focal with `binary_focal`, complete disjoint fold partition, no custom `fobj`/`feval`/`fpreproc`/`init_model`/`eval_train_metric`/`init_score`, and optional `early_stopping` with `min_delta=0`).
 
 - When `batched="auto"` and `device_type` is unset (or `"cpu"`), `flc.cv()` stays on the standard CV loop so CPU callers are never moved onto the GPU unexpectedly.
 - When `batched=True`, or when batched-only options (`return_oof=True`, `early_stopping_mode="per_fold"`, or `seeds="per_member"`) are requested on an ineligible configuration, `flc.cv()` raises a `FalcataError` explaining why the batched path could not be used rather than silently discarding requested outputs.

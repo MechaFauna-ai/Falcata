@@ -199,6 +199,24 @@ booster = flc.train(
 
 ---
 
+## 8-Bit Tail-Aware Binning (`tail_bin_fraction`)
+
+Standard equal-frequency (`max_bin=255`) quantile binning allocates bins uniformly across the bulk of each numerical feature, which can lump extreme positive-class outliers (for example, top-0.5% transaction amounts or anomaly scores) into a single coarse tail bin.
+
+Setting `tail_bin_fraction` (range `[0.0, 0.5]`, default `0.0`) dedicates that fraction of the `max_bin` budget to finer quantization of the extreme lower and upper 2% tails of every numerical feature — split evenly between both tails while keeping total bins `<= max_bin` (so 8-bit GPU bin packing is preserved with zero VRAM or kernel-tier overhead):
+
+```python
+dtrain = flc.Dataset(
+    X_train,
+    label=y_train,
+    params={"max_bin": 255, "tail_bin_fraction": 0.2},  # 20% of bins refine extreme 2% tails
+)
+```
+
+When `DiverseEnsemble` detects an imbalanced binary dataset (`imbalance="auto"` or `imbalance=True`), it automatically sets `tail_bin_fraction=0.2` unless you explicitly override it in `base_params`.
+
+---
+
 ## Automatic Imbalanced Ensembles (`DiverseEnsemble(imbalance="auto")`)
 
 You usually don't know in advance whether RUS, ROS, Tomek-link cleaning, Focal Loss or class weights will help on a dataset, or with which kind of tree. `DiverseEnsemble` tries them all in one GPU run and lets the sparse selector decide:
@@ -223,7 +241,7 @@ How it stays fast and correct:
 - **One single GPU pass (`batch_mode="all_at_once"` default).** Standard, oblique, RF/ERT/DART, focal, Tomek, RUS/ROS, and `is_unbalance` families train together in a single `FLC_EnsembleTrainCUDAEx` call on one GPU-resident `Dataset` with per-member early-stopping patience, per-member Tomek gating, and 16-slot dynamic work-stealing.
 - **Resampling only touches training rows & calibrated early stopping.** Each family's row policy is composed with its CV fold mask natively (`FLC_EnsembleTrainCUDAEx` / `FLC_EnsembleTrainCPUEx`), with RUS/ROS class counts and `ratio="auto"` taken from the rows outside the held-out fold (`rf_rus` and `ert_rus` draw fresh balanced majority subsets per tree on GPU/CPU). Held-out rows stay unresampled, and shifted families (`RUS`, `ROS`, `is_unbalance`, `scale_pos_weight`) apply their analytical prior-odds offset during held-out validation loss evaluation so early stopping tracks calibrated true-distribution loss rather than stopping prematurely.
 - **Cross-fold Tomek exemption with automatic size guard.** `find_tomek_links_cv` (`FLC_FindTomekLinksCV`) runs one GPU/CPU pass and records cross-fold partner fold IDs so held-out-label-driven removals never drop a training majority row (without paying K full 1-NN passes). On very large tables where `n_min * n_rows > tomek_max_pairs` (default `500_000_000`), automatic Tomek cleaning is skipped with a warning so training stays fast.
-- **Native C++ selection, calibration, pruning, and threshold optimization.** Cross-validated alpha selection (`FLC_SelectEnsembleWeightsCV`) fits `nn_logistic` (with intercept absorbing prior-odds offsets) or `caruana_pr_auc` (greedy Average Precision), prunes zero-weight families into one native `Booster`, and computes `optimal_threshold_` natively via `FLC_OptimizeBinaryThreshold` (F1, F-beta, Youden-J, or MCC).
+- **Native C++ selection, calibration, pruning, and threshold optimization.** Single-launch `FLC_EnsembleSelectAndMerge` performs OpenMP-parallel fold-sliced CV alpha selection (`FLC_SelectEnsembleWeightsCV`) for `nn_logistic` (with intercept absorbing prior-odds offsets) or `caruana_pr_auc` (greedy Average Precision), computes `optimal_threshold_` natively via `FLC_OptimizeBinaryThreshold` (F1, F-beta, Youden-J, or MCC), and merges surviving families into one pruned native `Booster`. For additional accuracy when single-`Booster` export is not required, set `meta_learner="auto"` to enable CV-gated pure-tree L2 residual stacking. See [Diverse Ensembles & AutoML](diverse-ensembles-automl.md) for the complete `DiverseEnsemble` guide.
 
 You can also put row policies on your own specs:
 

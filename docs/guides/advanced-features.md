@@ -1,6 +1,6 @@
-# Random Forests, Vector Leaves & Linear Trees
+# Random Forests, Advanced Trees & Feature Pools
 
-Beyond standard scalar GBDT, Falcata ships GPU-native engines for **Random Forests**, **multi-target vector-leaf trees**, **piecewise-linear trees** (with INT8 Tensor Core Gram matrices), and **sparse oblique feature projections**.
+Beyond standard scalar GBDT, Falcata ships GPU-native engines for **Random Forests** (including Breiman empirical log-odds binary leaves), **oblivious (symmetric) trees**, **per-node sparse oblique splits**, **Honest Trees**, **multi-target vector-leaf trees**, **piecewise-linear trees** (with INT8 Tensor Core Gram matrices), **CatBoost-style CTR pools (`CatCTRPool`)**, and **embedded sparse oblique projection pools (`ObliquePool`)**.
 
 ---
 
@@ -32,6 +32,14 @@ rf_booster = flc.train(params, dtrain, num_boost_round=500)
 - **Batched concurrent forest trainer (`forest_batched`)**: On a single GPU, multiple trees (and all classes of a round) grow concurrently across parallel learner slots over shared read-only bin data. The group size auto-tunes by doubling while per-tree wall time drops by ≥15% (up to 32 trees, capped by `num_iterations` and free VRAM), or can be pinned with `cuda_plan="auto,forest_group:N"`. Every tree receives the exact same bag, feature sample, and RNG keys as sequential training — **bit-identical** at any group size.
 - **Exact count histograms (`forest_count_hist`)**: In non-quantized RF (`quant_mode="none"`, unweighted, `binary`/`multiclass`/`multiclassova`/`regression`), gradients take at most a few distinct constant values per class. Falcata encodes each row's gradient in a single byte, accumulates integer counts and code sums in shared memory, and converts back to exact FP64 `(grad, hess)` pairs — bit-identical to deterministic FP64 histograms while running much faster.
 - **Keyed per-node feature sampling (`level_bynode_masks`, `device_bynode_masks`)**: Random Forest `feature_fraction_bynode < 1.0` runs inside level-batched and complete-device-tree flows (drawing each node's mask on the GPU keyed by `(seed, tree_id, node_path)`), rather than falling back to the slow per-split host loop.
+
+### Breiman Empirical Log-Odds Binary RF Leaves (`rf_breiman_leaves`, Falcata 1.4.0+)
+
+Standard LightGBM-style binary Random Forests compute 1-step Newton leaf values, which saturate near `±2` in log-odds space and compress extreme probabilities. Setting `rf_breiman_leaves=True` replaces 1-step Newton leaves with prior-smoothed Breiman empirical log-odds:
+
+$$\text{leaf} = \frac{1}{\text{sigmoid}} \log\!\left(\frac{\hat{p}}{1 - \hat{p}}\right), \qquad \hat{p} = \frac{n_+ + \alpha \cdot \bar{p}}{n + \alpha}$$
+
+where $\alpha$ is controlled by `rf_leaf_smoothing` (default `1.0`, a prior-centered Beta pseudo-count that shrinks small leaves smoothly toward the training positive rate $\bar{p}$). This removes the `±2` logit saturation and substantially improves binary RF probability calibration (Brier/log-loss).
 
 ### Multiclass Random Forests (`class_share`, Falcata 1.3.0+)
 
@@ -119,19 +127,26 @@ booster = flc.train(params, dtrain, num_boost_round=200)
 
 ## Sparse Oblique Projections (`ObliquePool`)
 
-Axis-aligned decision trees struggle to approximate diagonal linear interactions (`y ≈ f(w1*x1 + w2*x2)`) without deep staircasing. `falcata.ObliquePool` implements dataset-level **Sparse Projection Oblique Randomer** features (Tomita et al., JMLR 2020) that append `K` sparse random linear combinations of robust-scaled numerical features before binning — requiring no changes to the tree format or predictor:
+Axis-aligned decision trees struggle to approximate diagonal linear interactions (`y ≈ f(w1*x1 + w2*x2)`) without deep staircasing. `falcata.ObliquePool` implements dataset-level **Sparse Projection Oblique Randomer** features (Tomita et al., JMLR 2020) that append `K` sparse linear combinations of robust-scaled numerical features before binning — natively accelerated on CPU (`FLC_ObliquePoolFit` / `FLC_ObliqueTransform`) and CUDA (`FLC_ObliqueTransformCUDA` for CuPy and PyTorch CUDA tensors).
+
+In Falcata 1.4.0, `ObliquePool` supports:
+
+- **Multi-scale sparsity (`density`)**: pass a scalar (e.g. `3.0`) or a sequence of densities (e.g. `(2.0, 3.0, 5.0)`) to partition `num_projections` evenly across sparsity scales.
+- **Supervised ridge projections**: pass `y` and `supervised_fraction > 0` (with `ridge_lambda=10.0`) to `fit()` / `fit_transform()` (`FLC_ObliquePoolFitSupervised`) so that fraction of projections uses deterministic Cholesky regularized Ridge hyperplanes on sparse feature subsets.
+- **Native `Booster` embedding (`Booster.set_oblique_pool()`)**: embed the fitted pool — and optional per-row missingness summaries (`na_summary_blocks`, `na_raw_limit`, computed via `FLC_ComputeMissingSummary`) — directly inside the C++ `Booster`. Embedded pools execute fused inside CPU and CUDA `booster.predict(X_raw)` calls, persist directly in `.txt` and `.falb` files without external sidecar JSON files, and work transparently across direct forest compressors (`lossless-encoding`, `quickscorer`, `v-quickscorer`, `rapidscorer`, CUDA `fil`, and `auto`/`dynamic`).
 
 ```python
 import falcata as flc
 
 pool = flc.ObliquePool(
-    num_projections=256,  # number of z-columns appended
-    density=3.0,          # average features per projection (geometric, min 2)
+    num_projections=256,
+    density=(2.0, 3.0, 5.0),  # multi-scale sparsity (or scalar e.g. 3.0)
     seed=17,
-    sample_rows=100_000,  # row sample for median/IQR robust scaling
+    sample_rows=100_000,      # row sample for median/IQR robust scaling
 )
 
-X_train_aug = pool.fit_transform(X_train)  # NumPy, pandas DataFrame, or CuPy array
+# Supervised + random sparse projections on NumPy, pandas DataFrame, CuPy, or PyTorch CUDA
+X_train_aug = pool.fit_transform(X_train, y=y_train, supervised_fraction=0.5, ridge_lambda=10.0)
 dtrain = flc.Dataset(X_train_aug, label=y_train)
 booster = flc.train(
     {"objective": "regression", "num_leaves": 63, "feature_fraction": 0.5},
@@ -139,18 +154,134 @@ booster = flc.train(
     num_boost_round=300,
 )
 
-# Persist the projection sidecar alongside the model
-pool.save("model.oblique.json")
-booster.save_model("model.falb")
+# Embed natively inside the C++ Booster — no sidecar file needed at inference time!
+booster.set_oblique_pool(pool)
+booster.save_model("model_with_oblique.falb")
 
-# At inference time:
-pool_loaded = flc.ObliquePool.load("model.oblique.json")
-preds = booster.predict(pool_loaded.transform(X_test))
+# Reload and predict directly on raw X_test (CPU or CUDA)
+loaded = flc.Booster(model_file="model_with_oblique.falb")
+preds = loaded.predict(X_test)
 ```
+
+*(Sidecar persistence via `pool.save("model.oblique.json")` / `flc.ObliquePool.load(...)` also remains supported.)*
 
 ### `ObliquePool` Numerical & Schema Behavior
 
-- **Fast execution**: Runs via the native C++ `FLC_ObliqueTransform` kernel on NumPy inputs and via a fused CuPy `ElementwiseKernel` when `X` already resides on the GPU (no host copy).
+- **Bit-identical CPU/CUDA fitting**: `FLC_ObliquePoolFit` and `FLC_ObliquePoolFitSupervised` run natively in C++ (with GPU sample gathering for CUDA arrays) so host and device matrices produce bit-identical pools.
 - **Scaling & missing values**: Each feature is centered by its sample median and scaled by its sample IQR (falling back to `1.0` for zero-IQR columns). NaNs are imputed with the feature median *only inside the projection terms* — original feature columns retain their NaNs untouched.
-- **Weights**: Continuous uniform in `[-1, 1]` across `density` distinct features on average (minimum 2).
+- **Weights**: Unsupervised projections draw continuous uniform weights in `[-1, 1]` across `density` distinct features on average (minimum 2); supervised projections solve regularized Ridge over each sparse subset.
 - **pandas DataFrame schema enforcement**: Fitting on a pandas DataFrame records exact typed column labels and order. Subsequent `transform()` calls validate that DataFrame columns match in name, type, and order (pass `check_schema=False` if explicitly transforming raw arrays with a DataFrame-fitted pool). Output columns are named `<original_names> + ["oblique_0", ..., "oblique_{K-1}"]`.
+
+---
+
+## Per-Node Sparse Oblique Splits (`split_axis="sparse_oblique"`)
+
+Whereas `ObliquePool` draws a fixed dataset-level projection pool once before binning, `split_axis="sparse_oblique"` draws fresh sparse random linear projections **at every split node** during tree growth (following TF-DF/YDF `SPARSE_OBLIQUE` and Tomita et al., JMLR 2020) — natively supported on CPU, CUDA, `.falb`, and batched ensembles.
+
+```python
+params = {
+    "objective": "binary",
+    "split_axis": "sparse_oblique",
+    "sparse_oblique_num_projections_exponent": 1.0,  # ceil(P ** exponent), capped by max_num_projections
+    "sparse_oblique_max_num_projections": 256,
+    "sparse_oblique_projection_density_factor": 2.0, # avg features per projection (min 2)
+    "sparse_oblique_normalization": "min_max",       # "min_max" | "standard_deviation" | "none"
+    "sparse_oblique_weights": "continuous",          # "continuous" ([-1, 1]) | "binary" ({-1, +1})
+    "sparse_oblique_seed": 17,
+    "max_depth": 6,
+    "num_leaves": 63,
+    "learning_rate": 0.05,
+}
+booster = flc.train(params, dtrain, num_boost_round=300)
+```
+
+Per-node oblique splits store `oblique_boundaries`, `oblique_features`, `oblique_weights`, and `oblique_imputes` directly inside each tree and serialize in both Falcata `.txt` and `.falb` formats (see [Model Formats & Compatibility](formats-and-compatibility.md)).
+
+---
+
+## Oblivious (Symmetric) Trees (`tree_growth="oblivious"`)
+
+Setting `tree_growth="oblivious"` (alias `growing_strategy="oblivious"`) grows CatBoost / TF-DF-style **symmetric trees** where every node at depth $d$ shares a single split feature and threshold. Oblivious trees act as strong structural regularizers and provide diversity against leaf-wise trees in ensembles.
+
+```python
+params = {
+    "objective": "binary",
+    "tree_growth": "oblivious",
+    "max_depth": 6,          # symmetric tree with 2^6 = 64 leaves
+    "learning_rate": 0.05,
+}
+booster = flc.train(params, dtrain, num_boost_round=500)
+```
+
+- Supported natively on both **CPU** and **CUDA**, and across `Ensemble` / `DiverseEnsemble`.
+- Saved oblivious trees use standard binary tree representation so they load cleanly in `.txt` and `.falb` (as well as stock LightGBM for standard scalar oblivious trees).
+- **Current constraints**: Not compatible with `linear_tree=True`, `tree_mode="vector_leaf"`, `monotone_constraints`, `interaction_constraints`, `feature_contri`, `post_prune_gamma > 0`, or CUDA `deterministic=True` / `use_quantized_grad=True` (use `quant_mode="none"` on CUDA or `device_type="cpu"`).
+
+---
+
+## Honest Trees (`honest=True`)
+
+Inspired by Athey & Imbens (2016) and TF-DF, **Honest Trees** partition each tree's active training rows into two disjoint subsets:
+
+1. **Structure split** (`1 - honest_ratio_leaf_examples`): used to select split features and thresholds.
+2. **Estimation split** (`honest_ratio_leaf_examples`, default `0.5`): used to re-estimate unbiased regularized leaf values for the resulting tree structure.
+
+```python
+params = {
+    "objective": "binary",
+    "boosting": "rf",                  # works with gbdt, rf, and batched ensembles on CPU & CUDA
+    "honest": True,
+    "honest_ratio_leaf_examples": 0.5, # fraction reserved for unbiased leaf estimation
+    "honest_fixed_separation": False,  # False = fresh deterministic split per tree; True = fixed across trees
+    "honest_seed": 23,
+    "num_leaves": 127,
+    "max_depth": 7,
+    "bagging_fraction": 0.8,
+    "bagging_freq": 1,
+}
+booster = flc.train(params, dtrain, num_boost_round=300)
+```
+
+Honest Trees reduce leaf-value overfitting, improve probability calibration (Brier score / ECE), and lower prediction correlation with standard greedy trees when combined in `DiverseEnsemble`.
+
+---
+
+## CatBoost-Style Categorical CTR Pools (`CatCTRPool`)
+
+For high-cardinality categorical columns and pairwise categorical interactions (e.g. `RESOURCE × MGR_ID`), `falcata.CatCTRPool` computes CatBoost-style **1-way and ranked 2-way Target Statistics and Frequency features** natively in C++/CUDA (`FLC_CatCTRFitTransform` / `FLC_CatCTRTransform`) and embeds the lookup tables directly inside a `Booster`:
+
+```python
+import falcata as flc
+
+ctr = flc.CatCTRPool(
+    max_order=2,            # 1 = 1-way only, 2 = 1-way + ranked 2-way pairs
+    max_pairs=45,           # cap on 2-way categorical combinations
+    priors=(1.0, 10.0),     # smoothing priors: (sum_y + prior * global_prior) / (count + prior)
+    n_perms=1,              # Ordered Target Statistics permutations when fold_ids is None
+    seed=42,
+)
+
+# Pass fold_ids for strictly out-of-fold CTRs (zero target leakage),
+# or omit fold_ids for causal Ordered Target Statistics (CatBoost OTS).
+X_train_ctr = ctr.fit_transform(
+    X_train,
+    y_train,
+    categorical_cols=None,  # auto-detected for pandas 'category' columns; pass list of indices for NumPy
+    fold_ids=fold_ids,
+    copy_orig=True,
+)
+
+dtrain = flc.Dataset(X_train_ctr, label=y_train)
+booster = flc.train({"objective": "binary", "num_leaves": 63}, dtrain, num_boost_round=300)
+
+# Embed full-dataset lookup tables inside the C++ Booster
+booster.set_cat_ctr_pool(ctr)
+booster.save_model("model_with_ctr.falb")
+
+# Predict natively on raw X_test across CPU, CUDA, and direct compressors
+loaded = flc.Booster(model_file="model_with_ctr.falb")
+preds = loaded.predict(X_test)
+```
+
+- **Composable with `ObliquePool`**: A single `Booster` can embed both a `CatCTRPool` and an `ObliquePool` (`booster.set_cat_ctr_pool(ctr)` + `booster.set_oblique_pool(pool)`). At prediction time, `CatCTRPool` expands raw features first, followed by `ObliquePool` (and optional missingness summaries), inside one fused CPU/CUDA call.
+- **Persistence**: Embedded `CatCTRPool` tables serialize directly into `.txt` (`cat_ctr_pool:` section), `.falb`, `.flca`, and `FENC` (`lossless-encoding` `POOL` trailer). Standalone serialization is also available via `ctr.save(path)` / `flc.CatCTRPool.load(path)` and `ctr.to_string()` / `flc.CatCTRPool.from_string(...)`.

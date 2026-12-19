@@ -26,6 +26,8 @@ exclude_docs: |
   /perf-dead-ends.md
   /2026-10-10_numerai-six-state-throughput.md
   /2026-12-11_numerai-quality-ablation-vs-xgboost.md
+  /2026-12-13_diverse-tree-ensemble-automl-analysis.md
+  /2026-12-13_diverse-trees-vs-sota-automl.md
   /_static/**
   /_build/**
   /blog/**
@@ -115,6 +117,8 @@ nav:
       - Random Forests, Vector Leaves & Linear Trees: guides/advanced-features.md
       - Imbalanced Learning & Focal Loss: guides/imbalanced-learning.md
       - Batched Ensembles & GPU CV: guides/batched-ensembles.md
+      - Diverse Ensembles & AutoML: guides/diverse-ensembles-automl.md
+      - Lossless Forest Compression: guides/forest-compression.md
       - Pruning, Regularization & Constraints: guides/regularization-and-pruning.md
       - Multi-GPU & Distributed Training: guides/multi-gpu-and-distributed.md
       - Model Formats, Importers & LightGBM Compatibility: guides/formats-and-compatibility.md

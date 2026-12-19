@@ -13,6 +13,8 @@ Falcata maintains seamless interoperability with stock LightGBM while adding a c
 | **Predictions** | **Bit-identical** to text by default (`f32_leaves=False`). | Reference format. |
 | **Readers** | Falcata only. | Falcata, stock `lightgbm`, Treelite, NVIDIA FIL, `m2cgen`, etc. (for standard scalar GBDT models). |
 | **Vector-leaf models** | Supported natively. | Supported by Falcata via `leaf_value_dim=T` extension (not readable by stock LightGBM). |
+| **Per-node sparse oblique splits (`split_axis="sparse_oblique"`)** | Supported natively. | Supported by Falcata via `oblique_boundaries`/`oblique_features`/`oblique_weights`/`oblique_imputes` tree fields (not readable by stock LightGBM). |
+| **Embedded `ObliquePool` & `CatCTRPool`** | Supported natively (embedded inside the binary artifact). | Supported by Falcata via trailing `cat_ctr_pool:` and `oblique_pool:` sections (requires Falcata at inference time to expand raw inputs). |
 | **Linear trees (`linear_tree=True`)** | **Not supported** (saving fails). | Supported natively (text only). |
 
 ### Saving & Loading in Python
@@ -62,7 +64,22 @@ python -m falcata convert model.falb model.txt
 
 ---
 
-## 2. Python `pickle` Payload Format
+## 2. Compressed Model Archives (`.flca` / `.flcd`, `FENC`, `FADD`)
+
+In addition to `.falb` and LightGBM `.txt`, Falcata 1.4.0's [Lossless Forest Compression](forest-compression.md) suite introduces compact self-contained binary archives:
+
+| Archive / Format | Class | Binary Magic Header | Contents & Behavior |
+| --- | --- | --- | --- |
+| **AutoCompressor Archive** (`.flca` / `.flcd`) | `AutoCompressedModel` (`auto`, `dynamic`, `optimal`, `hybrid`) | `FLCAUTO1` (8 bytes) | Bundles the JSON execution plan, calibrated CPU↔CUDA `DeviceCostModel`, and either a `FENC` Painsky & Rosset entropy-coded payload (single-output axis-aligned numerical forests) or a `.falb` payload (categorical, oblique, multiclass, vector-leaf, or embedded-pool models). |
+| **Entropy-Coded Forest** (`FENC`) | `LosslessEncodedModel` (`lossless-encoding`) | `FENC` (4 bytes) | Bit-for-bit Painsky & Rosset range-coded tree streams. When an embedded `ObliquePool` and/or `CatCTRPool` is attached to the `Booster`, appends a backward-compatible `POOL` trailer (byte-identical when no pools are attached). |
+| **Reduced ADD DAG** (`FADD`) | `AddModel` (`add`) | `FADD` (4 bytes) | Compact serialized Algebraic Decision Diagram DAG(s) for exact or sign-collapsed evaluation. |
+| **Born-Again Single Tree** | `BornAgainModel` (`born-again`) | `.falb` or LightGBM `v4` | Saved as a standard 1-tree Falcata `Booster`. |
+
+All Python-serialized compressed archives (`AutoCompressedModel`, `LosslessEncodedModel`, `AddModel`) also preserve `pandas_categorical` metadata via an optional `FLCPDCAT` footer.
+
+---
+
+## 3. Python `pickle` Payload Format
 
 When pickling a `Booster` or scikit-learn estimator (`pickle.dumps(model)`), Falcata writes the compact **`falb`** payload by default (~10× smaller pickles, bit-identical predictions), automatically falling back to text for linear-tree models (which `.falb` does not support). Unpickling **always accepts both** `falb` and `text` payloads.
 
@@ -79,7 +96,7 @@ You can also set the process default before import via the environment variable 
 
 ---
 
-## 3. Importing Foreign Models: XGBoost & CatBoost
+## 4. Importing Foreign Models: XGBoost & CatBoost
 
 Falcata can convert trained **XGBoost** and **CatBoost** models into native Falcata `Booster` objects so you can score heterogeneous ensembles through one GPU/CPU engine (including `falcata.predict_many` and `.falb` serialization). Conversions are **exact** — unsupported structures fail fast with `ValueError` rather than silently approximating.
 
@@ -116,11 +133,11 @@ preds = booster.predict(X_test, device="cuda")
 
 ---
 
-## 4. LightGBM Compatibility Summary
+## 5. LightGBM Compatibility Summary
 
 Falcata preserves intentional compatibility layers so LightGBM pipelines can adopt Falcata with minimal changes:
 
-1. **Scalar text models (`version=v4`)**: Format-compatible in both directions with stock LightGBM for standard scalar GBDT models — scalar GBDT models trained on Falcata GPU can be served directly by stock `lightgbm` on CPU with identical predictions (and vice versa). *(Falcata writes its own parameter lines in the trailing metadata section, which stock LightGBM ignores; **vector-leaf** models and 1.3.0+ **multiclass Random Forests** using `class_share` are Falcata extensions and must be served by Falcata, not stock LightGBM.)*
+1. **Scalar text models (`version=v4`)**: Format-compatible in both directions with stock LightGBM for standard scalar GBDT and scalar oblivious (`tree_growth="oblivious"`) models — scalar models trained on Falcata GPU can be served directly by stock `lightgbm` on CPU with identical predictions (and vice versa). *(Falcata writes its own parameter lines in the trailing metadata section, which stock LightGBM ignores; **vector-leaf** models, **per-node sparse oblique** models (`split_axis="sparse_oblique"`), models with **embedded `ObliquePool`/`CatCTRPool`**, and 1.3.0+ **multiclass Random Forests** using `class_share` are Falcata extensions and must be served by Falcata, not stock LightGBM.)*
 2. **Binary `.dataset` caches**: Preserves the LightGBM binary dataset header tokens so existing `.dataset` caches load without rebuilding.
 3. **Python API & sklearn aliases**: Exports `LGBMModel`, `LGBMRegressor`, `LGBMClassifier`, `LGBMRanker`, `DaskLGBMRegressor`, `DaskLGBMClassifier`, and `DaskLGBMRanker` alongside the `Falcata*` names.
 4. **Parameter names & legacy spellings**:
@@ -133,7 +150,7 @@ Falcata preserves intentional compatibility layers so LightGBM pipelines can ado
 
 - **Default device on CUDA builds**: Leaving `device_type` unset auto-selects `cuda` when a GPU is available (LightGBM defaults to `cpu`).
 - **Default pickle format**: `falb` binary instead of text (revert with `set_pickle_format("text")`).
-- **Vector-leaf text models**: Use `leaf_value_dim=T` per tree, unreadable by stock LightGBM.
+- **Vector-leaf, per-node sparse oblique, and embedded-pool models**: Use Falcata-specific tree fields (`leaf_value_dim=T`, `oblique_boundaries`/`oblique_features`/`oblique_weights`/`oblique_imputes`) or trailing pool sections (`cat_ctr_pool:`, `oblique_pool:`), unreadable by stock LightGBM (note: scalar oblivious trees without embedded pools *are* exported as standard binary trees readable by stock LightGBM).
 - **CUDA `feature_fraction_bynode < 1.0`**: Uses keyed per-node RNG (`level_bynode_masks`) by default; disable with `cuda_plan="auto,level_bynode_masks:off"` for legacy shared-stream draws.
 - **Multiclass Random Forests (1.3.0+)**: Store unit-hessian `class_share` leaf values and normalize predictions to sum to 1 instead of softmax.
 - **Removed backends**: OpenCL and HIP/ROCm are removed.

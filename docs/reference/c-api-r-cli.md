@@ -17,7 +17,7 @@ Most C API functions return `0` on success and `-1` on failure; call `FLC_GetLas
 - `FLC_SetMaxThreads`, `FLC_GetMaxThreads`
 - `FLC_FreeOwnedBuffer`, `FLC_FreeOwnedDoubleBuffer`, `FLC_ByteBufferGetAt`, `FLC_ByteBufferFree`
 - `FLC_GetSampleCount`, `FLC_SampleIndices`
-- `FLC_ObliqueTransform` — Native CPU oblique projection kernel used by `ObliquePool`.
+- `FLC_BuildFoldIds`, `FLC_BuildFoldIdsFromDataset` — Native C++ `KFold`, `StratifiedKFold`, and `GroupKFold` assignment builders.
 
 ### Dataset Construction & Management
 
@@ -35,27 +35,49 @@ Most C API functions return `0` on success and `-1` on failure; call `FLC_GetLas
 - **Creation & cloning**: `FLC_BoosterCreate`, `FLC_BoosterCreateFromModelfile`, `FLC_BoosterLoadModelFromString`, `FLC_BoosterCreateFromBinary`, `FLC_BoosterClone`, `FLC_BoosterFree`
 - **Foreign importers (Falcata)**: `FLC_BoosterCreateFromXGBoostJson`, `FLC_BoosterCreateFromXGBoostFile`, `FLC_BoosterCreateFromCatBoostJson`, `FLC_BoosterCreateFromCatBoostFile`
 - **Training iterations**: `FLC_BoosterUpdateOneIter`, `FLC_BoosterUpdateOneIterCustom`, `FLC_BoosterUpdateManyIters`, `FLC_BoosterUpdateManyItersWithEval`, `FLC_CVBoostersUpdateManyItersWithEval`, `FLC_BoosterRollbackOneIter`, `FLC_BoosterRefit`
-- **Structure & state**: `FLC_BoosterAddValidData`, `FLC_BoosterResetTrainingData`, `FLC_BoosterResetParameter`, `FLC_BoosterMerge`, `FLC_BoosterShuffleModels`, `FLC_BoosterGetCurrentIteration`, `FLC_BoosterNumModelPerIteration`, `FLC_BoosterNumberOfTotalModel`, `FLC_BoosterGetNumClasses`, `FLC_BoosterGetNumFeature`, `FLC_BoosterGetFeatureNames`, `FLC_BoosterValidateFeatureNames`, `FLC_BoosterGetLinear`, `FLC_BoosterGetLeafValueDim`, `FLC_BoosterGetLoadedParam`, `FLC_BoosterGetEvalCounts`, `FLC_BoosterGetEvalNames`, `FLC_BoosterGetEval`, `FLC_BoosterGetNumPredict`, `FLC_BoosterGetPredict`, `FLC_BoosterGetLeafValue`, `FLC_BoosterSetLeafValue`, `FLC_BoosterFeatureImportance`, `FLC_BoosterGetUpperBoundValue`, `FLC_BoosterGetLowerBoundValue`
+- **Structure & state**: `FLC_BoosterAddValidData`, `FLC_BoosterResetTrainingData`, `FLC_BoosterResetParameter`, `FLC_BoosterSetRowMult`, `FLC_BoosterMerge`, `FLC_BoosterShuffleModels`, `FLC_BoosterGetCurrentIteration`, `FLC_BoosterNumModelPerIteration`, `FLC_BoosterNumberOfTotalModel`, `FLC_BoosterGetNumClasses`, `FLC_BoosterGetNumFeature`, `FLC_BoosterGetFeatureNames`, `FLC_BoosterValidateFeatureNames`, `FLC_BoosterGetLinear`, `FLC_BoosterGetLeafValueDim`, `FLC_BoosterGetLoadedParam`, `FLC_BoosterGetEvalCounts`, `FLC_BoosterGetEvalNames`, `FLC_BoosterGetEval`, `FLC_BoosterGetNumPredict`, `FLC_BoosterGetPredict`, `FLC_BoosterGetLeafValue`, `FLC_BoosterSetLeafValue`, `FLC_BoosterFeatureImportance`, `FLC_BoosterGetUpperBoundValue`, `FLC_BoosterGetLowerBoundValue`
 
 ### Prediction (GPU & CPU)
 
-- **Native CUDA Predictor (Falcata)**:
+- **Native CUDA Predictor & Auto Routing (Falcata)**:
   - `FLC_HasCUDAPredictor` — Check whether the loaded library was built with CUDA predictor support.
   - `FLC_BoosterCUDAPredictCostInputs` — Query tree/split statistics for host-side CPU vs GPU routing.
-  - `FLC_BoosterPredictForMatCUDA` — Single-booster GPU prediction (host or device pointers, raw/normal/leaf/TreeSHAP, deterministic or pairwise).
+  - `FLC_BoosterChoosePredictDevice`, `FLC_BoosterPredictForMatAuto` — C-ABI cost-model CPU-vs-CUDA predict device router and unified auto-dispatched dense predictor.
+  - `FLC_BoosterPredictForMatCUDA` — Single-booster GPU prediction (host or device pointers, raw/normal/leaf/TreeSHAP, deterministic or pairwise, native `pred_early_stop`, fused embedded pools).
   - `FLC_BoostersPredictForMatCUDA` — Batched multi-booster GPU prediction powering `falcata.predict_many`.
+  - `FLC_BoosterPredictEnsembleAggCUDA` — Fused GPU prediction and aggregation for strided multi-member ensemble Boosters.
 - **CPU Dense / Sparse / Columnar / File**:
   - `FLC_BoosterPredictForMat`, `FLC_BoosterPredictForMats`, `FLC_BoosterPredictForMatSingleRow`, `FLC_BoosterPredictForMatFastInit`, `FLC_BoosterPredictForMatFast`, `FLC_BoosterPredictForMatSingleRowFastInit`, `FLC_BoosterPredictForMatSingleRowFast`
   - `FLC_BoosterPredictForCSR`, `FLC_BoosterPredictForCSRSingleRow`, `FLC_BoosterPredictForCSRFastInit`, `FLC_BoosterPredictForCSRFast`, `FLC_BoosterPredictForCSRSingleRowFastInit`, `FLC_BoosterPredictForCSRSingleRowFast`, `FLC_BoosterPredictForCSC`, `FLC_BoosterPredictSparseOutput`, `FLC_BoosterFreePredictSparse`
   - `FLC_BoosterPredictForArrowStream`, `FLC_BoosterPredictForColumnArrays`, `FLC_BoosterPredictForColumnArraysFastInit`, `FLC_BoosterPredictForColumnArraysFast`
-  - `FLC_BoosterPredictForFile`, `FLC_BoosterPredictForFileToArray`, `FLC_BoosterFreePredictForFileResult`, `FLC_BoosterCalcNumPredict`, `FLC_FastConfigFree`
+  - `FLC_BoosterPredictForFile`, `FLC_BoosterPredictForFileToArray`, `FLC_BoosterFreePredictForFileResult`, `FLC_BoosterCalcNumPredict`, `FLC_FastConfigFree`, `FLC_BoosterConvertRawScores`
 
 ### Model Serialization & Inspection
 
 - **Text & FALB Binary**: `FLC_BoosterSaveModel`, `FLC_BoosterSaveModelToString`, `FLC_BoosterSaveModelToStringOwned`, `FLC_BoosterSaveModelToBinary`, `FLC_BoosterSaveModelToBinaryOwned`
-- **Model inspection**: `FLC_BoosterDumpModel`, `FLC_BoosterDumpModelOwned`, `FLC_BoosterDumpSingleTreeOwned`, `FLC_BoosterGetTreesToDataFrameSizes`, `FLC_BoosterTreesToDataFrame`, `FLC_BoosterGetSplitThresholdsOwned`
+- **Model inspection**: `FLC_BoosterDumpModel`, `FLC_BoosterDumpModelOwned`, `FLC_BoosterDumpSingleTreeOwned`, `FLC_BoosterGetTreesToDataFrameSizes`, `FLC_BoosterTreesToDataFrame`, `FLC_BoosterGetTreesToDataFrameVectorSizes`, `FLC_BoosterTreesToDataFrameVector`, `FLC_BoosterGetSplitThresholdsOwned`, `FLC_BoosterInspectStructure`, `FLC_BoosterExtractTreeSubset`
 
 *(Note: `*_Owned` functions allocate exact-sized buffers inside `lib_falcata` so callers avoid double-pass size queries; free them with `FLC_FreeOwnedBuffer` or `FLC_FreeOwnedDoubleBuffer`.)*
+
+### Batched Ensembles, AutoML Selection & Imbalanced Learning
+
+- **Batched training**: `FLC_EnsembleTrainCUDA`, `FLC_EnsembleTrainCUDAEx`, `FLC_EnsembleTrainCPU`, `FLC_EnsembleTrainCPUEx`, `FLC_EnsembleClassifyOverride`, `FLC_EnsembleClassifyOverrides`
+- **Family catalogs & merging**: `FLC_EnsembleDiverseFamilies`, `FLC_EnsembleImbalancedFamilies`, `FLC_EnsembleMergeBoosters`, `FLC_EnsembleMergeBoostersWithIntercept`, `FLC_EnsembleSelectAndMerge`, `FLC_EnsembleAggregatePredictions`
+- **Convex & greedy selectors & thresholding**: `FLC_FitNonNegativeRidge`, `FLC_FitNonNegativeLogistic`, `FLC_FitCaruanaGreedy`, `FLC_SelectEnsembleWeightsCV`, `FLC_OptimizeBinaryThreshold`
+- **Imbalanced learning & `row_mult`**: `FLC_EnsembleImbalanceProfile`, `FLC_BuildRowMult`, `FLC_ComposeRowMult`, `FLC_FindTomekLinks`, `FLC_FindTomekLinksCV`, `FLC_RecalibratePrior`
+
+### Embedded Feature Pools (`ObliquePool` & `CatCTRPool`)
+
+- **Oblique projections & missingness summaries**: `FLC_ObliquePoolFit`, `FLC_ObliquePoolFitSupervised`, `FLC_ObliquePoolFitFree`, `FLC_ObliqueTransform`, `FLC_ObliqueTransformCUDA`, `FLC_ComputeMissingSummary`, `FLC_BoosterSetObliquePool`, `FLC_BoosterSetObliquePoolEx`, `FLC_BoosterClearObliquePool`, `FLC_BoosterHasObliquePool`
+- **CatBoost-style CTR pools**: `FLC_CatCTRFitTransform`, `FLC_CatCTRTransform`, `FLC_CatCTRPoolGetInfo`, `FLC_CatCTRPoolFree`, `FLC_CatCTRPoolToString`, `FLC_CatCTRPoolFromString`, `FLC_BoosterSetCatCTRPool`, `FLC_BoosterHasCatCTRPool`
+
+### Lossless Forest Compression & Native Compilers
+
+- **Unified Auto-Compressor**: `FLC_CompressAuto`, `FLC_AutoFree`, `FLC_AutoPredictFloat32`, `FLC_AutoPredictFloat64`, `FLC_AutoGetPlanJsonOwned`, `FLC_AutoGetBooster`, `FLC_AutoSerializeOwned`, `FLC_AutoDeserialize`
+- **Lossless entropy coding (`FENC`)**: `FLC_CompressLosslessEncodingOwned`, `FLC_DecompressLosslessEncoding`
+- **QuickScorer / v-QuickScorer / RapidScorer**: `FLC_CompressQuickScorer`, `FLC_QuickScorerFree`, `FLC_QuickScorerPredictFloat32`, `FLC_QuickScorerPredictFloat64`
+- **Algebraic Decision Diagrams (`FADD`) & Born-Again trees**: `FLC_CompressAdd`, `FLC_AddFree`, `FLC_AddPredictFloat32`, `FLC_AddPredictFloat64`, `FLC_AddSerializeOwned`, `FLC_AddDeserialize`, `FLC_CompressBornAgain`
+- **Native codegen & GPU FIL**: `FLC_CompilerEmitCSourceOwned`, `FLC_CompilerEmitLlvmIrOwned`, `FLC_CompilerRunLlvmRangeParallel`, `FLC_CompilerExtractHummingbirdOwned`, `FLC_CompileFilGpu`, `FLC_FilGpuFree`, `FLC_FilGpuPredictFloat32`, `FLC_FilGpuBenchmarkDeviceMs`
 
 ### Distributed Network
 

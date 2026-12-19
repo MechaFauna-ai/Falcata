@@ -78,7 +78,7 @@ Dataset construction (`flc.Dataset(X, label=y)`) and per-tree feature access are
 The following objectives compute gradients, hessians, and score updates directly on the GPU — with fused min/max reductions for quantized training (`grad_minmax_fuse`), lean reduced-FP64 exponentials with exact-rounding certification (`gradient_fp64_lean`, `softmax_fp64_lean`), and O(N) radix-select leaf renewal for L1/Quantile losses:
 
 - **Regression**: `regression` (L2), `regression_l1` (L1), `huber`, `fair`, `poisson`, `quantile`, `multi_regression`
-- **Classification**: `binary`, `multiclass`, `multiclassova`
+- **Classification**: `binary`, `focal` / `binary_focal` / `focal_loss`, `multiclass`, `multiclassova`
 - **Ranking**: `lambdarank`, `rank_xendcg`
 
 ### Host-Gradient Objectives (Trees Still Grown on GPU)
@@ -88,7 +88,22 @@ The following objectives compute gradients on the CPU and transfer them to the G
 - `mape`, `gamma`, `tweedie`, `cross_entropy`, `cross_entropy_lambda`, and custom Python/C objectives (`objective="custom"`).
 - In addition, `data_sample_strategy="goss"` always evaluates gradients through the host objective path before tree growth.
 
-Evaluation metrics including `rmse`/`l2`, `l1`, `binary_logloss`, `binary_error`, `poisson`, `multi_logloss`, `multi_error`, and `multi_rmse` evaluate directly on device memory without copying prediction arrays back to the host.
+Evaluation metrics including `rmse`/`l2`, `l1`, `binary_logloss`, `binary_focal`, `binary_error`, `poisson`, `multi_logloss`, `multi_error`, and `multi_rmse` evaluate directly on device memory without copying prediction arrays back to the host.
+
+---
+
+## 1.4.0 Multi-Arch & Fast Paths
+
+Falcata 1.4.0 broadens GPU architecture tuning and expands GPU-native fast paths across training, binning, and boosting modes:
+
+- **Turing through Blackwell (`sm_75`–`sm_120`) & 1/64-rate FP64 tuning**: Caps non-quantized partition bins and pair-joint shared memory carveouts on 64 KiB SMEM GPUs (`sm_75`), clamps device select/pair block sizes to `maxThreadsPerBlock`, tunes `sm_80`/`sm_90`/`sm_100` warp split finders and `sm_80` wide histogram tiers, eliminates `DenseNarrowKernel TX=8` and Blackwell `PackRadix32` local-memory spills, adds a fused 1-warp-per-feature Fix+Subtract quantized histogram kernel, and block-coalesces FP64 split-finder survivors.
+- **Non-quantized sparse batched GPU histograms**: Eliminates the legacy per-split slowdown on non-quantized sparse and `feature_fraction_bynode` workloads (up to 22.5× faster).
+- **Expanded complete `device_tree`**: Lifts the historical depth-11 / 2,047-leaf cap on non-quantized `device_tree` via pair chunking, and extends complete `device_tree` coverage to categorical features, L1, `path_smooth`, `feature_fraction_bynode`, `extra_trees`, and `cat_random_search`.
+- **Faster CUDA startup (`CUDA_MODULE_LOADING=LAZY`)**: `CudaDriverShim::Load()` defaults `CUDA_MODULE_LOADING=LAZY` (non-overwriting) before `dlopen("libcuda.so.1")` and isolates the startup device probe into a 7.8 KiB fatbin TU.
+- **GPU EFB staged verification**: Verifies staged Exclusive Feature Bundling bundles directly on the GPU when CUDA is active.
+- **8-bit tail-aware binning (`tail_bin_fraction`)**: Dedicates a fraction (in `[0.0, 0.5]`, default `0.0`) of `max_bin` to finer quantization of the outer 2% tails of numerical features without increasing `max_bin` (helpful for imbalanced and long-tailed features).
+- **Gradient-batched boosting (`trees_per_gradient`)**: Set `trees_per_gradient=K` (`K > 1`, `boosting="gbdt"`) to grow $K$ randomized boosting trees on shared gradients/hessians using concurrent forest slots sharing bin matrix views (each tree shrinks by `min(learning_rate, 1 / K)`).
+- **GPU-native fast DART (`boosting="dart"`)**: Runs dropout boosting natively on CUDA with cached leaf-ID score updates, CUDA evaluation metrics, and batched ensemble support.
 
 ---
 
