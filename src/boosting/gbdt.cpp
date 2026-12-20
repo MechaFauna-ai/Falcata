@@ -1138,7 +1138,9 @@ bool GBDT::TrainOneIter(const score_t* gradients, const score_t* hessians) {
     } else {
       // only add default score one-time
       if (models_.size() < static_cast<size_t>(num_tree_per_iteration_)) {
-        if (objective_function_ != nullptr && !config_->boost_from_average && !train_score_updater_->has_init_score()) {
+        const bool already_boosted_from_avg =
+            config_->boost_from_average || (train_data_ != nullptr && train_data_->num_features() == 0);
+        if (objective_function_ != nullptr && !already_boosted_from_avg && !train_score_updater_->has_init_score()) {
           const uint8_t* row_mult = (data_sample_strategy_ != nullptr) ? data_sample_strategy_->host_row_mult() : nullptr;
           init_scores[cur_tree_id] = ObtainAutomaticInitialScore(objective_function_, cur_tree_id, row_mult);
           if (static_cast<int>(boost_from_average_bias_.size()) < num_tree_per_iteration_) {
@@ -1459,7 +1461,9 @@ bool GBDT::TrainOneIterMulticlassConcurrent(const score_t* gradients, const scor
       }
     } else {
       if (is_first_iter) {
-        if (objective_function_ != nullptr && !config_->boost_from_average && !train_score_updater_->has_init_score()) {
+        const bool already_boosted_from_avg =
+            config_->boost_from_average || (train_data_ != nullptr && train_data_->num_features() == 0);
+        if (objective_function_ != nullptr && !already_boosted_from_avg && !train_score_updater_->has_init_score()) {
           (*init_scores)[cur_tree_id] = ObtainAutomaticInitialScore(objective_function_, cur_tree_id);
           train_score_updater_->AddScore((*init_scores)[cur_tree_id], cur_tree_id);
           for (auto& score_updater : valid_score_updater_) {

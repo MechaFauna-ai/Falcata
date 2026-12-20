@@ -189,6 +189,46 @@ __global__ void ReduceMinMaxChunkWarpKernel(
   }
 }
 
+template <bool CONST_HESS>
+__global__ void ReduceMinMaxIndexedKernel(
+  const data_size_t active_count,
+  const data_size_t* __restrict__ active_indices,
+  const score_t* __restrict__ input_gradients,
+  const score_t* __restrict__ input_hessians,
+  score_t* grad_min_block_buffer,
+  score_t* grad_max_block_buffer,
+  score_t* hess_min_block_buffer,
+  score_t* hess_max_block_buffer) {
+  PdlWaitForProducer();
+  PdlLaunchDependents();
+  __shared__ score_t shared_mem_buffer[WARPSIZE];
+  const data_size_t pos = static_cast<data_size_t>(threadIdx.x + blockIdx.x * blockDim.x);
+  score_t grad_max_val = kMinScore;
+  score_t grad_min_val = kMaxScore;
+  score_t hess_max_val = kMinScore;
+  score_t hess_min_val = kMaxScore;
+  if (pos < active_count) {
+    const data_size_t row = active_indices[pos];
+    grad_max_val = input_gradients[row];
+    grad_min_val = grad_max_val;
+    hess_max_val = CONST_HESS ? input_hessians[active_indices[0]] : input_hessians[row];
+    hess_min_val = hess_max_val;
+  }
+  grad_min_val = ShuffleReduceMin<score_t>(grad_min_val, shared_mem_buffer, blockDim.x);
+  __syncthreads();
+  grad_max_val = ShuffleReduceMax<score_t>(grad_max_val, shared_mem_buffer, blockDim.x);
+  __syncthreads();
+  hess_min_val = ShuffleReduceMin<score_t>(hess_min_val, shared_mem_buffer, blockDim.x);
+  __syncthreads();
+  hess_max_val = ShuffleReduceMax<score_t>(hess_max_val, shared_mem_buffer, blockDim.x);
+  if (threadIdx.x == 0) {
+    grad_min_block_buffer[blockIdx.x] = grad_min_val;
+    grad_max_block_buffer[blockIdx.x] = grad_max_val;
+    hess_min_block_buffer[blockIdx.x] = hess_min_val;
+    hess_max_block_buffer[blockIdx.x] = hess_max_val;
+  }
+}
+
 __global__ void ReduceBlockMinMaxKernel(
   const int num_blocks,
   const int grad_discretize_bins,
@@ -224,10 +264,15 @@ __global__ void ReduceBlockMinMaxKernel(
   if (threadIdx.x == 0) {
     const score_t grad_abs_max = max(fabs(grad_min_val), fabs(grad_max_val));
     const score_t hess_abs_max = max(fabs(hess_min_val), fabs(hess_max_val));
-    const score_t inv_grad_scale = 1.0f / (grad_abs_max / (grad_discretize_bins / 2));
-    const score_t grad_scale = (grad_abs_max / (grad_discretize_bins / 2));
-    const score_t inv_hess_scale = 1.0f / (hess_abs_max / (grad_discretize_bins));
-    const score_t hess_scale = (hess_abs_max / (grad_discretize_bins));
+    const score_t grad_scale = grad_abs_max / static_cast<score_t>(grad_discretize_bins / 2);
+    // Match CPU GradientDiscretizer: map exact 0 to 0 while preserving NaN propagation.
+    const score_t inv_grad_scale = (grad_scale == static_cast<score_t>(0.0f))
+                                       ? static_cast<score_t>(0.0f)
+                                       : (static_cast<score_t>(1.0f) / grad_scale);
+    const score_t hess_scale = hess_abs_max / static_cast<score_t>(grad_discretize_bins);
+    const score_t inv_hess_scale = (hess_scale == static_cast<score_t>(0.0f))
+                                       ? static_cast<score_t>(0.0f)
+                                       : (static_cast<score_t>(1.0f) / hess_scale);
     out_grad_min_block_buffer[0] = inv_grad_scale;
     out_grad_max_block_buffer[0] = grad_scale;
     out_hess_min_block_buffer[0] = inv_hess_scale;
@@ -248,10 +293,18 @@ __global__ void UnpackNCCLMinMaxKernel(
   score_t* out_grad_max_block_buffer,
   score_t* out_hess_max_block_buffer) {
   if (threadIdx.x == 0) {
-    out_grad_min_block_buffer[0] = nccl_minmax_buf[0];
-    out_hess_min_block_buffer[0] = nccl_minmax_buf[1];
-    out_grad_max_block_buffer[0] = nccl_minmax_buf[2];
-    out_hess_max_block_buffer[0] = nccl_minmax_buf[3];
+    // Recompute inv_scale from the all-reduced max scale so a rank with all-zero gradients
+    // cannot clobber positive scales from peer ranks, while preserving NaN propagation.
+    const score_t grad_scale = nccl_minmax_buf[2];
+    const score_t hess_scale = nccl_minmax_buf[3];
+    out_grad_min_block_buffer[0] = (grad_scale == static_cast<score_t>(0.0f))
+                                       ? static_cast<score_t>(0.0f)
+                                       : (static_cast<score_t>(1.0f) / grad_scale);
+    out_hess_min_block_buffer[0] = (hess_scale == static_cast<score_t>(0.0f))
+                                       ? static_cast<score_t>(0.0f)
+                                       : (static_cast<score_t>(1.0f) / hess_scale);
+    out_grad_max_block_buffer[0] = grad_scale;
+    out_hess_max_block_buffer[0] = hess_scale;
   }
 }
 
@@ -341,6 +394,47 @@ __global__ void ComputeGradMagHistogramAsyncKernel(
                          static_cast<int64_t>(threadIdx.x);
          index < limit; index += stride) {
       const score_t g = fabs(input_gradients[index]);
+      if (g > 0.0f) {
+        const score_t frac = g / grad_abs_max;
+        int bucket = static_cast<int>(floorf(-log2f(frac) * kMagBucketsPerOctave));
+        if (bucket < 0) bucket = 0;
+        if (bucket >= num_buckets) bucket = num_buckets - 1;
+        atomicAdd(&shared_hist[bucket], 1u);
+      }
+    }
+  }
+  __syncthreads();
+  PdlLaunchDependents();
+  for (int b = static_cast<int>(threadIdx.x); b < num_buckets; b += static_cast<int>(blockDim.x)) {
+    const unsigned int v = shared_hist[b];
+    if (v != 0u) {
+      atomicAdd(&mag_hist[b], v);
+    }
+  }
+}
+
+__global__ void ComputeGradMagHistogramIndexedKernel(
+  const data_size_t active_count,
+  const data_size_t* __restrict__ active_indices,
+  const score_t* __restrict__ input_gradients,
+  const score_t* grad_dequant_ptr,
+  const int grad_discretize_bins,
+  const int num_buckets,
+  unsigned int* mag_hist) {
+  extern __shared__ unsigned int shared_hist[];
+  for (int b = static_cast<int>(threadIdx.x); b < num_buckets; b += static_cast<int>(blockDim.x)) {
+    shared_hist[b] = 0u;
+  }
+  __syncthreads();
+  PdlWaitForProducer();
+  const score_t grad_abs_max = (*grad_dequant_ptr) * static_cast<score_t>(grad_discretize_bins / 2);
+  if (grad_abs_max > 0.0f) {
+    const int64_t stride = static_cast<int64_t>(gridDim.x) * static_cast<int64_t>(blockDim.x);
+    const int64_t limit = static_cast<int64_t>(active_count);
+    for (int64_t pos = static_cast<int64_t>(blockIdx.x) * static_cast<int64_t>(blockDim.x) +
+                       static_cast<int64_t>(threadIdx.x);
+         pos < limit; pos += stride) {
+      const score_t g = fabs(input_gradients[active_indices[pos]]);
       if (g > 0.0f) {
         const score_t frac = g / grad_abs_max;
         int bucket = static_cast<int>(floorf(-log2f(frac) * kMagBucketsPerOctave));
@@ -585,12 +679,16 @@ __global__ void DiscretizeGradientsKernel(
       // Pinning the instruction makes the quantization arch-independent. (The
       // fixedpoint branch below adds a double 0.5 -- unfusable, already
       // arch-stable -- and is left untouched.)
-      q = gradient > 0.0f ?
-        static_cast<int16_t>(__fmaf_rn(gradient, grad_scale, gradient_random_value)) :
-        static_cast<int16_t>(__fmaf_rn(gradient, grad_scale, -gradient_random_value));
-      qh = COPY_HESS ?
-        reinterpret_cast<const int16_t*>(plane0_gradients_and_hessians)[2 * index] :
-        static_cast<int16_t>(__fmaf_rn(hessian, hess_scale, hessian_random_value));
+      const float q_f = gradient > 0.0f
+                            ? __fmaf_rn(gradient, grad_scale, gradient_random_value)
+                            : __fmaf_rn(gradient, grad_scale, -gradient_random_value);
+      q = static_cast<int16_t>(fminf(fmaxf(q_f, -32767.0f), 32767.0f));
+      if (COPY_HESS) {
+        qh = reinterpret_cast<const int16_t*>(plane0_gradients_and_hessians)[2 * index];
+      } else {
+        const float qh_f = __fmaf_rn(hessian, hess_scale, hessian_random_value);
+        qh = static_cast<int16_t>(fminf(fmaxf(qh_f, 0.0f), 32767.0f));
+      }
     } else {
       // the double 0.5 is deliberate: a double add cannot be contracted with
       // the float multiply, keeping the rounding sequence arch-stable; MulNoFMA
@@ -640,16 +738,15 @@ __global__ void DiscretizeGradientsKernel(
         gphase = PhiloxUniform(ph.x) - 0.5f;
         hphase = PhiloxUniform(ph.y) - 0.5f;
       }
-      q = (gv + ge + gphase) > 0.0f ?
-        static_cast<int16_t>((gv + ge + gphase) + 0.5) :
-        static_cast<int16_t>((gv + ge + gphase) - 0.5);
+      const double q_d = (gv + ge + gphase) > 0.0f ? ((gv + ge + gphase) + 0.5) : ((gv + ge + gphase) - 0.5);
+      q = static_cast<int16_t>(fmin(fmax(q_d, -32767.0), 32767.0));
       // hessians are non-negative by construction and the packed histogram
       // reads their field unsigned, so the dither may shift a crossing but
       // never below zero
       const score_t hx = hv + he + hphase;
       qh = COPY_HESS ?
         reinterpret_cast<const int16_t*>(plane0_gradients_and_hessians)[2 * index] :
-        (hx > 0.0f ? static_cast<int16_t>(hx + 0.5) : static_cast<int16_t>(0));
+        (hx > 0.0f ? static_cast<int16_t>(fmin(static_cast<double>(hx) + 0.5, 32767.0)) : static_cast<int16_t>(0));
       if (ef_active) {
         // rounding error only: the clamp below is intentional saturation and
         // must not feed back, or a saturated row accumulates unbounded carry.
@@ -772,10 +869,12 @@ __global__ void DiscretizeGradientsChunk256Kernel(
           make_uint2(philox_seed, philox_seed ^ 0x85EBCA6Bu));
         const score_t gradient_random_value = PhiloxUniform(rnd.x);
         const score_t hessian_random_value = PhiloxUniform(rnd.y);
-        q = gradient > 0.0f ?
-          static_cast<int16_t>(__fmaf_rn(gradient, grad_scale, gradient_random_value)) :
-          static_cast<int16_t>(__fmaf_rn(gradient, grad_scale, -gradient_random_value));
-        qh = static_cast<int16_t>(__fmaf_rn(hessian, hess_scale, hessian_random_value));
+        const float q_f = gradient > 0.0f
+                              ? __fmaf_rn(gradient, grad_scale, gradient_random_value)
+                              : __fmaf_rn(gradient, grad_scale, -gradient_random_value);
+        q = static_cast<int16_t>(fminf(fmaxf(q_f, -32767.0f), 32767.0f));
+        const float qh_f = __fmaf_rn(hessian, hess_scale, hessian_random_value);
+        qh = static_cast<int16_t>(fminf(fmaxf(qh_f, 0.0f), 32767.0f));
       } else {
         // MulNoFMA matches DiscretizeGradientsKernel's separate FMUL + FADD (and DMUL + DADD under SCORE_T_USE_DOUBLE)
         const score_t gv = MulNoFMA(input_gradients[index], grad_scale);
@@ -796,11 +895,10 @@ __global__ void DiscretizeGradientsChunk256Kernel(
           gphase = PhiloxUniform(ph.x) - 0.5f;
           hphase = PhiloxUniform(ph.y) - 0.5f;
         }
-        q = (gv + ge + gphase) > 0.0f ?
-          static_cast<int16_t>((gv + ge + gphase) + 0.5) :
-          static_cast<int16_t>((gv + ge + gphase) - 0.5);
+        const double q_d = (gv + ge + gphase) > 0.0f ? ((gv + ge + gphase) + 0.5) : ((gv + ge + gphase) - 0.5);
+        q = static_cast<int16_t>(fmin(fmax(q_d, -32767.0), 32767.0));
         const score_t hx = hv + he + hphase;
-        qh = hx > 0.0f ? static_cast<int16_t>(hx + 0.5) : static_cast<int16_t>(0);
+        qh = hx > 0.0f ? static_cast<int16_t>(fmin(static_cast<double>(hx) + 0.5, 32767.0)) : static_cast<int16_t>(0);
         if (ef_active) {
           int rg = __float2int_rn(((gv + ge) - static_cast<score_t>(q)) * 128.0f);
           rg = rg > 127 ? 127 : (rg < -127 ? -127 : rg);
@@ -915,7 +1013,13 @@ void CUDAGradientDiscretizer::DiscretizeGradientsForPlaneImpl(
     precomputed = precomputed_minmax_[static_cast<size_t>(plane)];
     precomputed_minmax_[static_cast<size_t>(plane)] = PrecomputedBlockMinMax{};
   }
+  const bool active_subset =
+      (ef_inbag_indices_ != nullptr && ef_inbag_count_ > 0 && ef_inbag_count_ < num_data);
+  const int active_reduce_blocks =
+      active_subset ? CUDABlockCount(ef_inbag_count_, CUDA_GRADIENT_DISCRETIZER_BLOCK_SIZE)
+                    : num_reduce_blocks_;
   const bool use_precomputed_minmax =
+      !active_subset &&
       precomputed.grad_min != nullptr &&
       precomputed.for_gradients == input_gradients &&
       precomputed.for_hessians == input_hessians &&
@@ -940,7 +1044,25 @@ void CUDAGradientDiscretizer::DiscretizeGradientsForPlaneImpl(
   // programmatic dependents of the kernel before each on the stream, where no device sync separates them
   const bool pdl = !device_syncs && pdl_reduce;
   if (!use_precomputed_minmax) {
-    if (chunk_warp) {
+    if (active_subset) {
+      if (const_hess) {
+        LaunchLevelChainKernel(pdl_reduce, ReduceMinMaxIndexedKernel<true>,
+          dim3(active_reduce_blocks), dim3(CUDA_GRADIENT_DISCRETIZER_BLOCK_SIZE), 0, stream_,
+          ef_inbag_count_, ef_inbag_indices_, input_gradients, input_hessians,
+          grad_min_block_buffer_.RawData(),
+          grad_max_block_buffer_.RawData(),
+          hess_min_block_buffer_.RawData(),
+          hess_max_block_buffer_.RawData());
+      } else {
+        LaunchLevelChainKernel(pdl_reduce, ReduceMinMaxIndexedKernel<false>,
+          dim3(active_reduce_blocks), dim3(CUDA_GRADIENT_DISCRETIZER_BLOCK_SIZE), 0, stream_,
+          ef_inbag_count_, ef_inbag_indices_, input_gradients, input_hessians,
+          grad_min_block_buffer_.RawData(),
+          grad_max_block_buffer_.RawData(),
+          hess_min_block_buffer_.RawData(),
+          hess_max_block_buffer_.RawData());
+      }
+    } else if (chunk_warp) {
       // one warp per chunk, eight chunks per 256-thread block
       constexpr int kChunkWarpThreads = 256;
       const int chunk_grid = (num_reduce_blocks_ * WARPSIZE + kChunkWarpThreads - 1) / kChunkWarpThreads;
@@ -977,7 +1099,7 @@ void CUDAGradientDiscretizer::DiscretizeGradientsForPlaneImpl(
   }
   LaunchLevelChainKernel(use_precomputed_minmax ? pdl_reduce : pdl,
     ReduceBlockMinMaxKernel, dim3(1), dim3(CUDA_GRADIENT_DISCRETIZER_BLOCK_SIZE), 0, stream_,
-    num_reduce_blocks_,
+    active_reduce_blocks,
     num_grad_quant_bins_,
     reduce_in_grad_min,
     reduce_in_grad_max,
@@ -998,10 +1120,8 @@ void CUDAGradientDiscretizer::DiscretizeGradientsForPlaneImpl(
     const ncclDataType_t score_nccl_type =
         sizeof(score_t) == sizeof(double) ? ncclFloat64 : ncclFloat32;
     score_t* minmax = nccl_minmax_buf_.RawData();
-    NCCLGroupStart();
-    NCCLAllReduce<score_t>(minmax, minmax, 2, score_nccl_type, ncclMin, nccl_communicator_, nccl_stream_);
+    // Only max(grad_scale, hess_scale) needs all-reducing; UnpackNCCLMinMaxKernel reconstructs reciprocals.
     NCCLAllReduce<score_t>(minmax + 2, minmax + 2, 2, score_nccl_type, ncclMax, nccl_communicator_, nccl_stream_);
-    NCCLGroupEnd();
     CUDASUCCESS_OR_FATAL(cudaEventRecord(nccl_done_event_, nccl_stream_));
     CUDASUCCESS_OR_FATAL(cudaStreamWaitEvent(stream_, nccl_done_event_, 0));
     UnpackNCCLMinMaxKernel<<<1, 1, 0, stream_>>>(
@@ -1023,6 +1143,7 @@ void CUDAGradientDiscretizer::DiscretizeGradientsForPlaneImpl(
     // resolution knob and these buffers are not all-reduced here); single-GPU is
     // the validated path.
     const size_t mag_hist_shared_bytes = static_cast<size_t>(kNumMagBuckets) * sizeof(unsigned int);
+    const data_size_t robust_n = active_subset ? ef_inbag_count_ : num_data;
     if (FalcataPlan::Get().robust_scale_async) {
       if (!mag_hist_zeroed_) {
         if (device_syncs) {
@@ -1034,17 +1155,27 @@ void CUDAGradientDiscretizer::DiscretizeGradientsForPlaneImpl(
         mag_hist_zeroed_ = true;
       }
       constexpr int kMagHistBlockSize = 256;
-      const int min_blocks = CUDABlockCount(num_data, kMagHistBlockSize * 4);
+      const int min_blocks = CUDABlockCount(robust_n, kMagHistBlockSize * 4);
       const int max_blocks = std::max(1, 2 * CachedDeviceSMCount());
       const int mag_hist_grid = std::max(1, std::min(min_blocks, max_blocks));
       const bool pdl_hist = pdl && nccl_communicator_ == nullptr;
-      LaunchLevelChainKernel(pdl_hist, ComputeGradMagHistogramAsyncKernel,
-        dim3(mag_hist_grid), dim3(kMagHistBlockSize), mag_hist_shared_bytes, stream_,
-        num_data, input_gradients,
-        grad_max_block_buffer_.RawDataReadOnly(),
-        num_grad_quant_bins_,
-        kNumMagBuckets,
-        grad_mag_hist_buffer_.RawData());
+      if (active_subset) {
+        LaunchLevelChainKernel(pdl_hist, ComputeGradMagHistogramIndexedKernel,
+          dim3(mag_hist_grid), dim3(kMagHistBlockSize), mag_hist_shared_bytes, stream_,
+          ef_inbag_count_, ef_inbag_indices_, input_gradients,
+          grad_max_block_buffer_.RawDataReadOnly(),
+          num_grad_quant_bins_,
+          kNumMagBuckets,
+          grad_mag_hist_buffer_.RawData());
+      } else {
+        LaunchLevelChainKernel(pdl_hist, ComputeGradMagHistogramAsyncKernel,
+          dim3(mag_hist_grid), dim3(kMagHistBlockSize), mag_hist_shared_bytes, stream_,
+          num_data, input_gradients,
+          grad_max_block_buffer_.RawDataReadOnly(),
+          num_grad_quant_bins_,
+          kNumMagBuckets,
+          grad_mag_hist_buffer_.RawData());
+      }
       if (device_syncs) {
         SynchronizeCUDADevice(__FILE__, __LINE__);
       }
@@ -1052,7 +1183,7 @@ void CUDAGradientDiscretizer::DiscretizeGradientsForPlaneImpl(
         dim3(1), dim3(kMagHistBlockSize), 0, stream_,
         kNumMagBuckets,
         num_grad_quant_bins_,
-        num_data,
+        robust_n,
         grad_mag_hist_buffer_.RawData(),
         grad_min_block_buffer_.RawData(),
         grad_max_block_buffer_.RawData());
@@ -1067,19 +1198,31 @@ void CUDAGradientDiscretizer::DiscretizeGradientsForPlaneImpl(
         SetCUDAMemory<unsigned int>(grad_mag_hist_buffer_.RawData(), 0, kNumMagBuckets, __FILE__, __LINE__);
       }
       mag_hist_zeroed_ = false;
-      ComputeGradMagHistogramKernel<<<num_reduce_blocks_, CUDA_GRADIENT_DISCRETIZER_BLOCK_SIZE, mag_hist_shared_bytes, stream_>>>(
-        num_data, input_gradients,
-        grad_max_block_buffer_.RawDataReadOnly(),
-        num_grad_quant_bins_,
-        kNumMagBuckets,
-        grad_mag_hist_buffer_.RawData());
+      if (active_subset) {
+        constexpr int kMagHistBlockSize = 256;
+        const int mag_hist_grid = std::max(1, std::min(CUDABlockCount(ef_inbag_count_, kMagHistBlockSize * 4),
+                                                       std::max(1, 2 * CachedDeviceSMCount())));
+        ComputeGradMagHistogramIndexedKernel<<<mag_hist_grid, kMagHistBlockSize, mag_hist_shared_bytes, stream_>>>(
+          ef_inbag_count_, ef_inbag_indices_, input_gradients,
+          grad_max_block_buffer_.RawDataReadOnly(),
+          num_grad_quant_bins_,
+          kNumMagBuckets,
+          grad_mag_hist_buffer_.RawData());
+      } else {
+        ComputeGradMagHistogramKernel<<<num_reduce_blocks_, CUDA_GRADIENT_DISCRETIZER_BLOCK_SIZE, mag_hist_shared_bytes, stream_>>>(
+          num_data, input_gradients,
+          grad_max_block_buffer_.RawDataReadOnly(),
+          num_grad_quant_bins_,
+          kNumMagBuckets,
+          grad_mag_hist_buffer_.RawData());
+      }
       if (stream_ == nullptr) {
         SynchronizeCUDADevice(__FILE__, __LINE__);
       }
       ComputeRobustGradScaleKernel<<<1, 1, 0, stream_>>>(
         kNumMagBuckets,
         num_grad_quant_bins_,
-        num_data,
+        robust_n,
         grad_mag_hist_buffer_.RawDataReadOnly(),
         grad_min_block_buffer_.RawData(),
         grad_max_block_buffer_.RawData());

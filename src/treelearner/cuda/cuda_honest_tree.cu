@@ -207,6 +207,86 @@ __global__ void HonestEstimateLeavesKernel(
   atomicAdd(&leaf_cnt[node], 1);
 }
 
+__global__ void HonestAssignEstLeavesKernel(
+    const data_size_t* __restrict__ est_indices,
+    const data_size_t num_est,
+    const HonestNodeDesc* __restrict__ nodes,
+    const uint32_t* __restrict__ cat_words,
+    const int num_leaves,
+    int32_t* __restrict__ est_leaf_ids) {
+  const data_size_t i = static_cast<data_size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= num_est) return;
+  const data_size_t row = __ldg(est_indices + i);
+  int node = 0;
+  if (num_leaves > 1) {
+    while (node >= 0) {
+      const HonestNodeDesc node_desc = nodes[node];
+      const uint32_t bin = HonestReadBin(node_desc, row);
+      bool go_left = false;
+      if ((node_desc.flags & kHonestFlagIsCat) != 0u) {
+        const uint32_t word_idx = bin >> 5;
+        if (word_idx < node_desc.param1) {
+          go_left = ((__ldg(cat_words + node_desc.param0 + word_idx) >> (bin & 31u)) & 1u) != 0u;
+        }
+      } else {
+        if ((node_desc.flags & kHonestFlagHasMissing) != 0u && bin == node_desc.param0) {
+          go_left = ((node_desc.flags & kHonestFlagDefaultLeft) != 0u);
+        } else {
+          go_left = (bin <= node_desc.param1);
+        }
+      }
+      node = go_left ? node_desc.left_child : node_desc.right_child;
+    }
+    node = ~node;
+  }
+  est_leaf_ids[i] = node;
+}
+
+template <bool CONST_HESS>
+__global__ void HonestReduceLeavesDetKernel(
+    const data_size_t* __restrict__ est_indices,
+    const int32_t* __restrict__ est_leaf_ids,
+    const data_size_t num_est,
+    const score_t* __restrict__ gradients,
+    const score_t* __restrict__ hessians,
+    double* __restrict__ leaf_grad,
+    double* __restrict__ leaf_hess,
+    int32_t* __restrict__ leaf_cnt) {
+  const int leaf = static_cast<int>(blockIdx.x);
+  __shared__ double s_g[kHonestBlockSize];
+  __shared__ double s_h[kHonestBlockSize];
+  __shared__ int32_t s_c[kHonestBlockSize];
+  double g_acc = 0.0;
+  double h_acc = 0.0;
+  int32_t c_acc = 0;
+  for (int64_t i = static_cast<int64_t>(threadIdx.x); i < static_cast<int64_t>(num_est);
+       i += static_cast<int64_t>(blockDim.x)) {
+    if (__ldg(est_leaf_ids + i) == leaf) {
+      const data_size_t row = __ldg(est_indices + i);
+      g_acc += static_cast<double>(__ldg(gradients + row));
+      h_acc += CONST_HESS ? 1.0 : static_cast<double>(__ldg(hessians + row));
+      ++c_acc;
+    }
+  }
+  s_g[threadIdx.x] = g_acc;
+  s_h[threadIdx.x] = h_acc;
+  s_c[threadIdx.x] = c_acc;
+  __syncthreads();
+  for (int off = kHonestBlockSize >> 1; off > 0; off >>= 1) {
+    if (threadIdx.x < off) {
+      s_g[threadIdx.x] += s_g[threadIdx.x + off];
+      s_h[threadIdx.x] += s_h[threadIdx.x + off];
+      s_c[threadIdx.x] += s_c[threadIdx.x + off];
+    }
+    __syncthreads();
+  }
+  if (threadIdx.x == 0) {
+    leaf_grad[leaf] = s_g[0];
+    leaf_hess[leaf] = s_h[0];
+    leaf_cnt[leaf] = s_c[0];
+  }
+}
+
 __global__ void HonestAddEstScoreKernel(
     const data_size_t* __restrict__ est_indices,
     const int32_t* __restrict__ est_leaf_ids,
@@ -252,7 +332,7 @@ bool CUDAHonestTreeHelper::SplitActiveIndices(
     d_is_est_.Resize(n_u);
     d_est_leaf_ids_.Resize(n_u);
   }
-  const int n_blocks = std::max<int>(1, (num_active + kHonestBlockSize - 1) / kHonestBlockSize);
+  const int n_blocks = std::max<int>(1, CUDABlockCount(num_active, kHonestBlockSize));
   if (d_block_struct_cnt_.Size() < static_cast<size_t>(n_blocks)) {
     d_block_struct_cnt_.Resize(static_cast<size_t>(n_blocks));
     d_block_est_cnt_.Resize(static_cast<size_t>(n_blocks));
@@ -428,8 +508,26 @@ void CUDAHonestTreeHelper::ReestimateLeaves(
   CUDASUCCESS_OR_FATAL(cudaMemsetAsync(d_leaf_hess_.RawData(), 0, static_cast<size_t>(num_leaves) * sizeof(double), stream));
   CUDASUCCESS_OR_FATAL(cudaMemsetAsync(d_leaf_cnt_.RawData(), 0, static_cast<size_t>(num_leaves) * sizeof(int32_t), stream));
 
-  const int n_blocks = std::max<int>(1, (num_est_ + kHonestBlockSize - 1) / kHonestBlockSize);
-  if (is_constant_hessian) {
+  const int n_blocks = std::max<int>(1, CUDABlockCount(num_est_, kHonestBlockSize));
+  if (config != nullptr && config->deterministic) {
+    HonestAssignEstLeavesKernel<<<n_blocks, kHonestBlockSize, 0, stream>>>(
+        d_est_indices_.RawDataReadOnly(), num_est_,
+        num_nodes > 0 ? d_nodes_.RawDataReadOnly() : nullptr,
+        h_cat_words.empty() ? nullptr : d_cat_words_.RawDataReadOnly(),
+        num_leaves, d_est_leaf_ids_.RawData());
+    CUDASUCCESS_OR_FATAL(cudaGetLastError());
+    if (is_constant_hessian) {
+      HonestReduceLeavesDetKernel<true><<<num_leaves, kHonestBlockSize, 0, stream>>>(
+          d_est_indices_.RawDataReadOnly(), d_est_leaf_ids_.RawDataReadOnly(), num_est_,
+          gradients, hessians,
+          d_leaf_grad_.RawData(), d_leaf_hess_.RawData(), d_leaf_cnt_.RawData());
+    } else {
+      HonestReduceLeavesDetKernel<false><<<num_leaves, kHonestBlockSize, 0, stream>>>(
+          d_est_indices_.RawDataReadOnly(), d_est_leaf_ids_.RawDataReadOnly(), num_est_,
+          gradients, hessians,
+          d_leaf_grad_.RawData(), d_leaf_hess_.RawData(), d_leaf_cnt_.RawData());
+    }
+  } else if (is_constant_hessian) {
     HonestEstimateLeavesKernel<true><<<n_blocks, kHonestBlockSize, 0, stream>>>(
         d_est_indices_.RawDataReadOnly(), num_est_,
         num_nodes > 0 ? d_nodes_.RawDataReadOnly() : nullptr,
@@ -551,7 +649,7 @@ void CUDAHonestTreeHelper::AddEstimationPredictionToScore(
     double* out_score,
     cudaStream_t stream) const {
   if (num_est_ <= 0) return;
-  const int n_blocks = std::max<int>(1, (num_est_ + kHonestBlockSize - 1) / kHonestBlockSize);
+  const int n_blocks = std::max<int>(1, CUDABlockCount(num_est_, kHonestBlockSize));
   HonestAddEstScoreKernel<<<n_blocks, kHonestBlockSize, 0, stream>>>(
       d_est_indices_.RawDataReadOnly(),
       d_est_leaf_ids_.RawDataReadOnly(),
