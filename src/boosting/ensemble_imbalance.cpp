@@ -312,6 +312,18 @@ std::vector<Family> StandardFamilies(const std::string& task, const std::string&
                     Num("lambda_l2", 2.0)},
                    all, 1.0, false, false, -1, -1});
     }
+    if (!is_binary) {
+      f.push_back({"gbdt_fine_deep",
+                   {Str("boosting", "gbdt"), Int("max_depth", 12), Int("num_leaves", 255), Num("learning_rate", 0.025),
+                    Num("feature_fraction", 0.75), Int("min_data_in_leaf", 5), Num("min_sum_hessian_in_leaf", 1e-4),
+                    Num("lambda_l2", 2.0)},
+                   all, 1.0, false, false, -1, -1});
+      f.push_back({"gbdt_lr015_reg",
+                   {Str("boosting", "gbdt"), Int("max_depth", 8), Int("num_leaves", 127), Num("learning_rate", 0.015),
+                    Num("feature_fraction", 0.7), Num("bagging_fraction", 0.85), Int("bagging_freq", 1),
+                    Int("min_data_in_leaf", 10), Num("lambda_l2", 3.0)},
+                   all, 1.0, false, false, -1, -1});
+    }
   }
 
   if (automl) {
@@ -570,6 +582,59 @@ void ApplySmallNScaling(std::vector<Family>* families,
        RowMultPolicy::kAll, 1.0, false, false, fine_rounds, fine_es});
 }
 
+void ApplyRegressionConvergence(std::vector<Family>* families,
+                                const std::string& task,
+                                const std::string& preset,
+                                int default_num_boost_round,
+                                int default_early_stopping_rounds) {
+  if (families == nullptr || task != "regression") {
+    return;
+  }
+  const bool standard = (preset == "standard" || preset == "automl");
+  if (!standard || default_num_boost_round != 500) {
+    return;
+  }
+  for (auto& fam : *families) {
+    bool is_gbdt = true;
+    bool is_oblivious = false;
+    for (const auto& p : fam.params) {
+      const std::string key(p.key);
+      if (key == "boosting") {
+        is_gbdt = (p.value == "gbdt");
+      } else if (key == "tree_growth") {
+        is_oblivious = (p.value == "oblivious");
+      }
+    }
+    if (!is_gbdt) {
+      continue;
+    }
+    const std::string fname(fam.name);
+    if (fname == "gbdt_lr015_reg") {
+      fam.num_boost_round = 3000;
+      if (default_early_stopping_rounds == 50) {
+        fam.early_stopping_rounds = 80;
+      }
+    } else if (fname == "gbdt_fine_deep") {
+      fam.num_boost_round = 2500;
+      if (default_early_stopping_rounds == 50) {
+        fam.early_stopping_rounds = 75;
+      }
+    } else if (is_oblivious) {
+      if (fam.num_boost_round <= 300) {
+        fam.num_boost_round = 1000;
+      }
+      if (fam.early_stopping_rounds < 0 && default_early_stopping_rounds == 50) {
+        fam.early_stopping_rounds = 60;
+      }
+    } else {
+      fam.num_boost_round = std::max(fam.num_boost_round, 2500);
+      if (fam.early_stopping_rounds < 0 && default_early_stopping_rounds == 50) {
+        fam.early_stopping_rounds = 75;
+      }
+    }
+  }
+}
+
 std::string SerializeFamiliesJSON(const std::vector<Family>& fams) {
   std::ostringstream os;
   os.precision(17);
@@ -622,7 +687,52 @@ std::string DiverseEnsembleFamiliesAdaptiveJSON(const std::string& task,
     fams.insert(fams.end(), imb.begin(), imb.end());
   }
   ApplySmallNScaling(&fams, n_rows, nfold, min_class_count, default_num_boost_round, default_early_stopping_rounds);
+  ApplyRegressionConvergence(&fams, task, preset, default_num_boost_round, default_early_stopping_rounds);
   return SerializeFamiliesJSON(fams);
+}
+
+int ComputeEnsembleAutoMaxBin(int64_t n_rows, int n_features, bool is_cuda) {
+  if (n_rows < 0) {
+    Log::Fatal("ComputeEnsembleAutoMaxBin: n_rows must be >= 0, got %" PRId64, n_rows);
+  }
+  if (n_features < 0) {
+    Log::Fatal("ComputeEnsembleAutoMaxBin: n_features must be >= 0, got %d", n_features);
+  }
+  if (is_cuda) {
+    // Stay on the 8-bit batched CUDA histogram fast path until 16-bit (>256-bin) CUDA fast kernels land (#929).
+    return 255;
+  }
+  if (n_features >= 1 && n_features <= 24 && n_rows >= 1000 && n_rows <= 200000) {
+    return 1023;
+  }
+  if (n_features >= 1 && n_features <= 96 && n_rows >= 2000 && n_rows <= 200000) {
+    return 511;
+  }
+  return 255;
+}
+
+int ComputeEnsembleAutoNFold(const std::string& preset, int64_t n_rows, int64_t min_class_count) {
+  if (preset != "fast" && preset != "standard" && preset != "automl") {
+    Log::Fatal("ComputeEnsembleAutoNFold: unknown preset '%s' (expected fast, standard or automl)", preset.c_str());
+  }
+  if (n_rows < 0) {
+    Log::Fatal("ComputeEnsembleAutoNFold: n_rows must be >= 0, got %" PRId64, n_rows);
+  }
+  if (min_class_count < 0) {
+    Log::Fatal("ComputeEnsembleAutoNFold: min_class_count must be >= 0, got %" PRId64, min_class_count);
+  }
+  int target = 5;
+  if ((preset == "standard" || preset == "automl") && n_rows >= 40 && n_rows <= 250000 &&
+      (min_class_count == 0 || min_class_count >= 8)) {
+    target = 8;
+  }
+  if (min_class_count > 0 && min_class_count < target) {
+    target = static_cast<int>(std::max<int64_t>(2, min_class_count));
+  }
+  if (n_rows >= 2 && n_rows < target) {
+    target = static_cast<int>(n_rows);
+  }
+  return target;
 }
 
 std::string DiverseEnsembleFamiliesJSON(const std::string& task,

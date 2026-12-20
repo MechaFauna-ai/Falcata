@@ -2815,6 +2815,28 @@ FALCATA_C_EXPORT int FLC_EnsembleDiverseFamiliesAdaptive(const char* task,
                                                          char* out_str);
 
 /*!
+ * \brief Compute the adaptive histogram bin budget (``max_bin``) for a diverse ensemble dataset.
+ *
+ * On CPU (``is_cuda == 0``), returns 1023 for compact tables (``1 <= n_features <= 24`` and
+ * ``1000 <= n_rows <= 200000``), 511 for medium-width tables (``1 <= n_features <= 96`` and
+ * ``2000 <= n_rows <= 200000``), and 255 otherwise. On CUDA (``is_cuda != 0``), returns 255
+ * to stay on the 8-bit batched GPU histogram fast path (tracked for 16-bit CUDA support in #929).
+ */
+FALCATA_C_EXPORT int FLC_EnsembleAutoMaxBin(int64_t n_rows, int n_features, int is_cuda, int* out_max_bin);
+
+/*!
+ * \brief Resolve ``nfold="auto"`` for a diverse ensemble given preset, row count, and rarest class count.
+ *
+ * Uses 8-fold CV for ``standard``/``automl`` presets when ``40 <= n_rows <= 250000`` and
+ * ``min_class_count == 0 || min_class_count >= 8``, and 5-fold CV (clamped to ``[2, min_class_count]``
+ * when a class has fewer than 5 rows) otherwise.
+ */
+FALCATA_C_EXPORT int FLC_EnsembleAutoNFold(const char* preset,
+                                           int64_t n_rows,
+                                           int64_t min_class_count,
+                                           int* out_nfold);
+
+/*!
  * \brief Compose ``num_arrays`` uint8 row-multiplicity vectors via saturating multiplication.
  *
  * Computes ``out[i] = min(255, prod_k arrays[k][i])`` in a single OpenMP pass.
