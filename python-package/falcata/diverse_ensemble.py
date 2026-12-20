@@ -1367,7 +1367,7 @@ class DiverseEnsemble:
                 if is_df and str(X.iloc[:, j].dtype) == "category":
                     card = int(len(X.iloc[:, j].cat.categories))
                     cards.append(card)
-                    if not unparsed and card == 2:
+                    if not unparsed and card == 2 and not X.iloc[:, j].cat.ordered:
                         promotable.append(j)
                 else:
                     if is_df:
@@ -1390,9 +1390,11 @@ class DiverseEnsemble:
             return len(cat_idx) > 0, cat_idx, cards, promotable, unparsed
 
         if is_df:
-            cat_idx = [j for j, c in enumerate(X.columns) if str(X[c].dtype) == "category" and not X[c].cat.ordered]
+            cat_idx = [j for j, c in enumerate(X.columns) if str(X[c].dtype) == "category"]
             cards = [int(len(X.iloc[:, j].cat.categories)) for j in cat_idx]
-            promotable = [j for j, card in zip(cat_idx, cards, strict=True) if card == 2]
+            promotable = [
+                j for j, card in zip(cat_idx, cards, strict=True) if card == 2 and not X.iloc[:, j].cat.ordered
+            ]
             return len(cat_idx) > 0, cat_idx, cards, promotable, False
         return False, [], [], [], False
 
@@ -2444,10 +2446,20 @@ class DiverseEnsemble:
         ds_params = dict(base_params)
         ds_cat_feature: Any = "auto"
         if self.promoted_binary_cat_indices_:
+            has_explicit_cf = any(
+                base_params.get(alias) not in (None, "auto", "") for alias in _ConfigAliases.get("categorical_feature")
+            )
             for alias in _ConfigAliases.get("categorical_feature"):
                 ds_params.pop(alias, None)
                 base_params.pop(alias, None)
-            ds_cat_feature = list(cat_indices)
+            if self._is_dataframe and not has_explicit_cf:
+                # Match Dataset("auto") semantics: ordered pandas categories stay ordinal numeric splits
+                # even when an unrelated unordered binary category triggers promotion.
+                ds_cat_feature = [
+                    j for j in cat_indices if not (str(X.iloc[:, j].dtype) == "category" and X.iloc[:, j].cat.ordered)
+                ]
+            else:
+                ds_cat_feature = list(cat_indices)
         has_explicit_cat_cap = any(alias in ds_params for alias in _ConfigAliases.get("max_cat_bins"))
         if self.cat_ctr_applied_ and self.cat_high_card_threshold > 0 and not has_explicit_cat_cap:
             ds_params["max_cat_bins"] = self.cat_high_card_threshold
