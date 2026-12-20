@@ -100,6 +100,7 @@ class ModelSpec:
     tomek: bool = False
     target_transform: Optional[str] = None
     sparse_pruned: bool = False
+    archetype: Optional[int] = None
 
     def __post_init__(self) -> None:
         if self.rows is not None and not isinstance(self.rows, (BalancedRUS, BalancedROS, Subsample, Bootstrap)):
@@ -367,6 +368,132 @@ def _neg_roc_auc(scores: np.ndarray, y: np.ndarray, sample_weight: Optional[np.n
     return float(1.0 - area / (pos_w * neg_w))
 
 
+def _score_stage1_oof_native(
+    oof: np.ndarray,
+    y: np.ndarray,
+    *,
+    task: str,
+    selector: str,
+    sigmoid: float = 1.0,
+    num_threads: int = 0,
+) -> np.ndarray:
+    """Evaluate Stage-1 OOF losses across all M candidate families natively in OpenMP C++."""
+    oof_arr = np.ascontiguousarray(oof, dtype=np.float64)
+    y_arr = np.ascontiguousarray(y, dtype=np.float64).ravel()
+    if task == "multiclass":
+        if oof_arr.ndim != 3:
+            raise ValueError(f"multiclass Stage-1 OOF must be 3-D, got {oof_arr.shape}")
+        n_rows, n_models, n_classes = oof_arr.shape
+        metric_kind = 4
+    else:
+        if oof_arr.ndim != 2:
+            raise ValueError(f"scalar Stage-1 OOF must be 2-D, got {oof_arr.shape}")
+        n_rows, n_models = oof_arr.shape
+        n_classes = 1
+        if task == "regression":
+            metric_kind = 0
+        elif selector in ("pr_auc_blend", "caruana_pr_auc", "caruana_pr_auc_calibrated"):
+            metric_kind = 3
+        elif selector in ("best", "top_k", "mean", "prob_mean", "nn_logistic_simplex", "caruana"):
+            metric_kind = 1
+        else:
+            # For binary calibrating/ranking selectors, score with exact tie-aware 1 - ROC-AUC so
+            # shifted/miscalibrated families (RUS, ROS, ASL, LDAM, Focal, RF) compete fairly on
+            # ranking quality before Stage-2 calibration / stacking.
+            metric_kind = 2
+    out_losses = np.empty(n_models, dtype=np.float64)
+    _safe_call(
+        _LIB.FLC_EnsembleScoreStage1OOF(
+            oof_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+            y_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+            ctypes.c_void_p(0),
+            ctypes.c_int64(n_rows),
+            ctypes.c_int(n_models),
+            ctypes.c_int(n_classes),
+            ctypes.c_int(metric_kind),
+            ctypes.c_double(float(sigmoid)),
+            ctypes.c_int(int(num_threads)),
+            out_losses.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+        )
+    )
+    return out_losses
+
+
+def _select_diverse_top_k_native(
+    oof_losses: Union[Sequence[float], np.ndarray],
+    archetype_ids: Optional[Union[Sequence[int], np.ndarray]],
+    top_k: int,
+    *,
+    min_per_archetype: int = 1,
+) -> np.ndarray:
+    """Call native C++ ``FLC_EnsembleSelectDiverseTopK`` for Stage-1 -> Stage-2 successive halving."""
+    losses_arr = np.ascontiguousarray(np.asarray(oof_losses, dtype=np.float64).ravel())
+    n_fam = int(losses_arr.size)
+    if n_fam < 1 or n_fam > _INT32_MAX:
+        raise ValueError(f"oof_losses length must lie in [1, {_INT32_MAX}], got {n_fam}")
+    top_k_i = operator.index(top_k)
+    min_a_i = operator.index(min_per_archetype)
+    if top_k_i < 1 or top_k_i > _INT32_MAX:
+        raise ValueError(f"top_k must lie in [1, {_INT32_MAX}], got {top_k_i}")
+    if min_a_i < 0 or min_a_i > _INT32_MAX:
+        raise ValueError(f"min_per_archetype must lie in [0, {_INT32_MAX}], got {min_a_i}")
+    arch_ptr: Any = ctypes.c_void_p(0)
+    arch_arr: Optional[np.ndarray] = None
+    if archetype_ids is not None:
+        arch_arr = np.ascontiguousarray(np.asarray(archetype_ids, dtype=np.int32).ravel())
+        if arch_arr.size != n_fam:
+            raise ValueError(f"archetype_ids length ({arch_arr.size}) != n_families ({n_fam})")
+        arch_ptr = arch_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_int32))
+    eff_k = min(top_k_i, n_fam)
+    out_idx = np.empty(eff_k, dtype=np.int32)
+    out_n = ctypes.c_int(0)
+    _safe_call(
+        _LIB.FLC_EnsembleSelectDiverseTopK(
+            ctypes.c_int(n_fam),
+            losses_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+            arch_ptr,
+            ctypes.c_int(eff_k),
+            ctypes.c_int(min_a_i),
+            out_idx.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+            ctypes.byref(out_n),
+        )
+    )
+    return out_idx[: int(out_n.value)].copy()
+
+
+def _spec_archetype_id(sp: "ModelSpec", base_params: Dict[str, Any]) -> int:
+    """Resolve structural archetype ID from C++ catalog metadata or merged effective config."""
+    if sp.archetype is not None:
+        return int(sp.archetype)
+    merged = _canonicalize_params(base_params)
+    merged.update(_canonicalize_params(sp.params))
+    aid = 0
+    if sp.oblique:
+        aid = 5
+    elif (
+        sp.rows is not None
+        or sp.tomek
+        or _parse_bool_param(merged.get("is_unbalance", False))
+        or float(merged.get("asl_gamma_neg", 0.0) or 0.0) > 0.0
+        or float(merged.get("binary_pos_margin", 0.0) or 0.0) > 0.0
+        or str(merged.get("objective", "")).strip().lower() in _FOCAL_OBJECTIVES
+    ):
+        aid = 6
+    elif sp.sparse_pruned:
+        aid = 7
+    elif str(merged.get("tree_growth", "leaf_wise")).strip().lower() == "oblivious":
+        aid = 2
+    else:
+        kind = _resolve_boosting_kind(base_params, sp.params)
+        if kind == "dart":
+            aid = 3
+        elif kind == "rf":
+            aid = 4
+        elif _parse_bool_param(merged.get("extra_trees", False)):
+            aid = 1
+    return aid
+
+
 def _specs_from_native_json(raw_json: str) -> List[ModelSpec]:
     """Decode the C++ family catalog JSON into :class:`ModelSpec` objects."""
     specs: List[ModelSpec] = []
@@ -390,6 +517,7 @@ def _specs_from_native_json(raw_json: str) -> List[ModelSpec]:
                 tomek=bool(fam["tomek"]),
                 target_transform=fam.get("target_transform") or None,
                 sparse_pruned=bool(fam.get("sparse_pruned", False)),
+                archetype=(int(fam["archetype"]) if "archetype" in fam else None),
             )
         )
     return specs
@@ -899,7 +1027,7 @@ def default_diverse_specs(
 
     Parameters
     ----------
-    task : {"binary", "regression"}
+    task : {"binary", "regression", "multiclass"}
         Task family.
     has_categoricals : bool, default=False
         Include TFDF-style ``cat_random_search`` categorical tree variants.
@@ -907,8 +1035,8 @@ def default_diverse_specs(
         Include ``ObliquePool`` sparse oblique tree variants (GBDT, Extra-Trees GBDT, ERT).
     include_imbalanced : bool, default=False
         Append imbalance-aware families (binary only).
-    preset : {"fast", "standard", "automl"}, default="standard"
-        Size of the candidate zoo (8, ~14, or ~24 distinct tree families).
+    preset : {"fast", "standard", "automl", "max", "tabarena"}, default="standard"
+        Size of the candidate zoo (8, ~14, ~24, or ~38+ screening families for ``"max"``/``"tabarena"``).
     na_rate : float, default=0.0
         Observed missing-value fraction; when ``>= 0.01``, C++ appends ``missing_value_policy=local_imputation`` families.
     n_rows : int, default=0
@@ -924,8 +1052,8 @@ def default_diverse_specs(
     """
     if task not in ("binary", "regression", "multiclass"):
         raise ValueError(f"task must be 'binary', 'regression', or 'multiclass', got {task!r}")
-    if preset not in ("fast", "standard", "automl"):
-        raise ValueError(f"preset must be 'fast', 'standard', or 'automl', got {preset!r}")
+    if preset not in ("fast", "standard", "automl", "max", "tabarena"):
+        raise ValueError(f"preset must be 'fast', 'standard', 'automl', 'max', or 'tabarena', got {preset!r}")
     out_len = ctypes.c_int64(0)
     _safe_call(
         _LIB.FLC_EnsembleDiverseFamiliesAdaptive(
@@ -980,11 +1108,12 @@ def imbalanced_diverse_specs(preset: str = "standard") -> List[ModelSpec]:
 
     Parameters
     ----------
-    preset : {"fast", "standard", "automl"}, default="standard"
-        Number of imbalance-aware families: 4, 8, or 11.
+    preset : {"fast", "standard", "automl", "max", "tabarena"}, default="standard"
+        Number of imbalance-aware families: 4 (``"fast"``), 8 (``"standard"``), 11 (``"automl"``), or
+        15 (``"max"``/``"tabarena"``, adding ASL & LDAM positive-margin families).
     """
-    if preset not in ("fast", "standard", "automl"):
-        raise ValueError(f"preset must be 'fast', 'standard', or 'automl', got {preset!r}")
+    if preset not in ("fast", "standard", "automl", "max", "tabarena"):
+        raise ValueError(f"preset must be 'fast', 'standard', 'automl', 'max', or 'tabarena', got {preset!r}")
     out_len = ctypes.c_int64(0)
     _safe_call(_LIB.FLC_EnsembleImbalancedFamilies(_c_str(preset), ctypes.c_int64(0), ctypes.byref(out_len), None))
     buf = ctypes.create_string_buffer(int(out_len.value))
@@ -1322,7 +1451,7 @@ class DiverseEnsemble:
         oblique_ridge_lambda: float = 10.0,
         missing_summary: Union[str, bool] = "auto",
         include_linear_trees: Union[str, bool] = "auto",
-        meta_learner: str = "linear",
+        meta_learner: Optional[str] = None,
         batch_mode: str = "all_at_once",
         device_type: str = "cuda",
         seed: int = 42,
@@ -1346,12 +1475,17 @@ class DiverseEnsemble:
         groupby_aggs: Union[str, bool] = "auto",
         cat_ctr_rsfc: Union[str, bool] = False,
         oblique_rank_gauss: Union[str, bool] = False,
-        n_repeats: Union[int, str] = 1,
+        n_repeats: Optional[Union[int, str]] = None,
         sparse_pruning: Union[str, bool] = "auto",
         sparse_missing_threshold: float = 0.95,
-        rff_kernel: Union[str, bool] = False,
+        rff_kernel: Optional[Union[str, bool]] = None,
         rff_n_features: int = 256,
         multiclass_temperature: Union[str, bool] = "auto",
+        successive_halving: Union[str, bool] = "auto",
+        stage1_nfold: int = 3,
+        stage1_rounds: int = 200,
+        stage1_early_stopping: int = 30,
+        stage2_top_k: int = 18,
     ):
         if task not in ("binary", "regression", "multiclass"):
             raise ValueError(f"task must be 'binary', 'regression', or 'multiclass', got {task!r}")
@@ -1407,6 +1541,15 @@ class DiverseEnsemble:
             oblique_rank_gauss_norm = "auto"
         else:
             raise ValueError(f"oblique_rank_gauss must be 'auto', True or False, got {oblique_rank_gauss!r}")
+        is_max_preset = preset in ("max", "tabarena")
+        if meta_learner is None:
+            meta_learner = "auto" if (is_max_preset and compression is None) else "linear"
+        if n_repeats is None:
+            n_repeats = "auto" if is_max_preset else 1
+        if rff_kernel is None:
+            rff_kernel = (
+                "auto" if (is_max_preset and compression is None and task in ("regression", "binary")) else False
+            )
         if isinstance(n_repeats, str):
             if n_repeats != "auto":
                 raise ValueError(f"n_repeats must be 'auto' or an int in [1, 100], got {n_repeats!r}")
@@ -1455,6 +1598,26 @@ class DiverseEnsemble:
             mc_temp_norm = "auto"
         else:
             raise ValueError(f"multiclass_temperature must be 'auto', True or False, got {multiclass_temperature!r}")
+        if isinstance(successive_halving, (bool, np.bool_)):
+            sh_norm: Union[str, bool] = bool(successive_halving)
+        elif isinstance(successive_halving, str) and successive_halving == "auto":
+            sh_norm = "auto"
+        else:
+            raise ValueError(f"successive_halving must be 'auto', True or False, got {successive_halving!r}")
+        for pname, pval, pmin in (
+            ("stage1_nfold", stage1_nfold, 2),
+            ("stage1_rounds", stage1_rounds, 10),
+            ("stage1_early_stopping", stage1_early_stopping, 0),
+            ("stage2_top_k", stage2_top_k, 2),
+        ):
+            if isinstance(pval, (bool, np.bool_)):
+                raise ValueError(f"{pname} must be an int >= {pmin}, got {pval!r}")
+            try:
+                ival = operator.index(pval)
+            except TypeError as exc:
+                raise ValueError(f"{pname} must be an int >= {pmin}, got {pval!r}") from exc
+            if ival < pmin:
+                raise ValueError(f"{pname} must be >= {pmin}, got {ival}")
         if include_linear_trees not in ("auto", True, False):
             raise ValueError(f"include_linear_trees must be 'auto', True or False, got {include_linear_trees!r}")
         if meta_learner not in ("linear", "gbdt_residual", "auto"):
@@ -1542,8 +1705,17 @@ class DiverseEnsemble:
         self.rff_kernel: Union[str, bool] = rff_kernel_norm
         self.rff_n_features: int = parsed_rff_n
         self.multiclass_temperature: Union[str, bool] = mc_temp_norm
+        self.successive_halving: Union[str, bool] = sh_norm
+        self.stage1_nfold: int = int(stage1_nfold)
+        self.stage1_rounds: int = int(stage1_rounds)
+        self.stage1_early_stopping: int = int(stage1_early_stopping)
+        self.stage2_top_k: int = int(stage2_top_k)
 
         self.specs_: List[ModelSpec] = []
+        self.successive_halving_applied_: bool = False
+        self.stage1_n_candidates_: int = 0
+        self.stage2_n_promoted_: int = 0
+        self.stage1_screened_stats_: List[Dict[str, Any]] = []
         self.rff_model_: Optional[RFFKernelModel] = None
         self.rff_applied_: bool = False
         self.rff_weight_: float = 0.0
@@ -2641,7 +2813,7 @@ class DiverseEnsemble:
         )
         if use_cat_ctr or use_rsfc:
             t_ctr = time.perf_counter()
-            eff_max_rsfc = (6 if self.preset in ("standard", "automl") else 4) if use_rsfc else 0
+            eff_max_rsfc = (6 if self.preset in ("standard", "automl", "max", "tabarena") else 4) if use_rsfc else 0
             eff_rsfc_gain = max(0.025, 0.75 / float(np.sqrt(max(n_rows, 1))))
             eff_cat_cols = ctr_cat_indices if use_cat_ctr else cat_indices
             eff_max_order: Union[int, str] = self.cat_ctr_max_order if use_cat_ctr else 0
@@ -2721,7 +2893,7 @@ class DiverseEnsemble:
             else:
                 fp_num_cols = [j for j in range(self._n_raw_features) if j not in raw_cat_set_fp]
             fp_cat_cols = list(cat_indices)
-            is_hi_preset = self.preset in ("standard", "automl")
+            is_hi_preset = self.preset in ("standard", "automl", "max", "tabarena")
             eff_max_inter = (24 if is_hi_preset else 16) if (use_fi and len(fp_num_cols) >= 2) else 0
             if use_gb and len(fp_cat_cols) >= 1 and len(fp_num_cols) >= 1:
                 eff_max_gb = 8 if is_hi_preset else 6
@@ -2977,7 +3149,164 @@ class DiverseEnsemble:
                         base_m = spec_feature_masks.get(i, ones_all)
                         spec_feature_masks[i] = np.ascontiguousarray(base_m & sparse_mask, dtype=np.uint8)
 
-        # Allocate final OOF & per-family containers after all specs (including sparse-pruned) are finalized.
+        # Optional Stage-1 GPU batched successive-halving screening wave (preset="max"/"tabarena" or opt-in).
+        has_fold_oof_encoder = self.cat_ctr_applied_ or (
+            self.feature_pool_ is not None and self.feature_pool_.num_groupby_ > 0
+        )
+        self.successive_halving_applied_ = False
+        self.stage1_n_candidates_ = 0
+        self.stage2_n_promoted_ = 0
+        self.stage1_screened_stats_ = []
+        stage1_screen_s = 0.0
+        cached_s1_tomek: Optional[Tuple[Optional[np.ndarray], Optional[np.ndarray]]] = None
+        want_sh = self.successive_halving is True or (
+            self.successive_halving == "auto" and self.preset in ("max", "tabarena") and self.specs_input is None
+        )
+        if want_sh and ds_unified is not None and len(non_linear_indices) > self.stage2_top_k and n_rows >= 4:
+            t_s1 = time.perf_counter()
+            if fold_ids is not None or has_fold_oof_encoder:
+                # Reuse final CV folds whenever explicit folds or fold-OOF target encoders (CatCTR / GroupBy)
+                # are active so Stage-1 validation rows never leak through fold-dependent encodings.
+                fids_s1 = fids
+                s1_nfold = self.nfold_
+            else:
+                cap_s1 = min(self.stage1_nfold, self.nfold_)
+                if min_cls_n > 0:
+                    cap_s1 = min(cap_s1, min_cls_n)
+                s1_nfold = max(2, cap_s1)
+                if s1_nfold == self.nfold_:
+                    fids_s1 = fids
+                else:
+                    is_cls_s1 = self.task in ("binary", "multiclass")
+                    fids_s1 = _build_fold_ids_native(
+                        n_rows,
+                        s1_nfold,
+                        mode=(1 if is_cls_s1 else 0),
+                        shuffle=True,
+                        seed=self.seed + 1337,
+                        labels=y_arr.astype(np.float64) if is_cls_s1 else None,
+                    ).astype(np.uint8)
+            s1_tomek_keep: Optional[np.ndarray] = None
+            s1_tomek_exempt: Optional[np.ndarray] = None
+            if self.task == "binary" and any(self.specs_[si].tomek for si in non_linear_indices):
+                s1_tomek_keep, s1_tomek_exempt = self._tomek_keep_mask(X, y_arr, fids_s1)
+                if fids_s1 is fids:
+                    cached_s1_tomek = (s1_tomek_keep, s1_tomek_exempt)
+
+            orig_specs_saved = list(self.specs_)
+            orig_nfold_saved = self.nfold_
+            orig_rounds_saved = self.num_boost_round
+            orig_es_saved = self.early_stopping_rounds
+            try:
+                s1_specs = list(orig_specs_saved)
+                for si in non_linear_indices:
+                    sp = orig_specs_saved[si]
+                    kind = _resolve_boosting_kind(base_params, sp.params)
+                    sp_r = sp.num_boost_round if sp.num_boost_round is not None else orig_rounds_saved
+                    sp_es = sp.early_stopping_rounds if sp.early_stopping_rounds is not None else orig_es_saved
+                    if kind in ("rf", "dart"):
+                        cap_r = min(sp_r, self.stage1_rounds, max(50, self.stage1_rounds // 2))
+                        cap_es = 0
+                    else:
+                        cap_r = min(sp_r, self.stage1_rounds)
+                        cap_es = (
+                            min(sp_es, self.stage1_early_stopping)
+                            if (sp_es > 0 and self.stage1_early_stopping > 0)
+                            else 0
+                        )
+                    s1_specs[si] = dataclasses.replace(
+                        sp,
+                        num_boost_round=cap_r,
+                        early_stopping_rounds=cap_es,
+                        tomek=(sp.tomek and s1_tomek_keep is not None),
+                    )
+                self.specs_ = s1_specs
+                self.nfold_ = s1_nfold
+                self.num_boost_round = min(orig_rounds_saved, self.stage1_rounds)
+                self.early_stopping_rounds = (
+                    min(orig_es_saved, self.stage1_early_stopping)
+                    if (orig_es_saved > 0 and self.stage1_early_stopping > 0)
+                    else 0
+                )
+                if self.task == "multiclass":
+                    _, s1_oof, _ = self._train_multiclass_native(
+                        non_linear_indices,
+                        ds_unified,
+                        fids_s1,
+                        base_params,
+                        spec_feature_masks=spec_feature_masks,
+                        seed_offset=20011,
+                    )
+                else:
+                    _, s1_oof, _ = self._train_group(
+                        non_linear_indices,
+                        ds_unified,
+                        X_train_unified,
+                        fids_s1,
+                        base_params,
+                        spec_feature_masks=spec_feature_masks,
+                        tomek_keep=s1_tomek_keep,
+                        tomek_exempt=s1_tomek_exempt,
+                        seed_offset=20011,
+                    )
+            finally:
+                self.specs_ = orig_specs_saved
+                self.nfold_ = orig_nfold_saved
+                self.num_boost_round = orig_rounds_saved
+                self.early_stopping_rounds = orig_es_saved
+
+            s1_sig = float(base_params.get("sigmoid", 1.0)) if self.task == "binary" else 1.0
+            s1_nt = int(base_params.get("num_threads", 0) or 0)
+            s1_losses_arr = _score_stage1_oof_native(
+                s1_oof,
+                self.y_train_,
+                task=self.task,
+                selector=self.selector,
+                sigmoid=s1_sig,
+                num_threads=s1_nt,
+            )
+            s1_archs = [_spec_archetype_id(self.specs_[si], base_params) for si in non_linear_indices]
+            promoted_pos = _select_diverse_top_k_native(
+                s1_losses_arr, s1_archs, top_k=self.stage2_top_k, min_per_archetype=1
+            )
+            promoted_pos_set = {int(p) for p in promoted_pos.tolist()}
+            promoted_spec_set = {non_linear_indices[p] for p in promoted_pos_set}
+            for pos, si in enumerate(non_linear_indices):
+                self.stage1_screened_stats_.append(
+                    {
+                        "name": self.specs_[si].name,
+                        "archetype": int(s1_archs[pos]),
+                        "stage1_loss": float(s1_losses_arr[pos]),
+                        "promoted": bool(pos in promoted_pos_set),
+                    }
+                )
+            self.successive_halving_applied_ = True
+            self.stage1_n_candidates_ = len(non_linear_indices)
+            self.stage2_n_promoted_ = len(promoted_pos_set)
+
+            # Filter specs & index lists down to promoted non-linear families + special families.
+            non_linear_set = set(non_linear_indices)
+            kept_old_indices = [
+                i for i in range(len(self.specs_)) if (i not in non_linear_set or i in promoted_spec_set)
+            ]
+            old_to_new = {old_i: new_i for new_i, old_i in enumerate(kept_old_indices)}
+            self.specs_ = [self.specs_[old_i] for old_i in kept_old_indices]
+            raw_indices = [old_to_new[i] for i in raw_indices if i in old_to_new]
+            oblique_indices = [old_to_new[i] for i in oblique_indices if i in old_to_new]
+            non_linear_indices = [old_to_new[i] for i in non_linear_indices if i in old_to_new]
+            alt_obj_indices = [old_to_new[i] for i in alt_obj_indices if i in old_to_new]
+            log1p_indices = [old_to_new[i] for i in log1p_indices if i in old_to_new]
+            linear_indices = [old_to_new[i] for i in linear_indices if i in old_to_new]
+            if spec_feature_masks is not None:
+                spec_feature_masks = {
+                    old_to_new[old_i]: mask for old_i, mask in spec_feature_masks.items() if old_i in old_to_new
+                }
+            self.sparse_pruning_applied_ = bool(
+                self.sparse_features_pruned_ > 0 and any(sp.sparse_pruned for sp in self.specs_)
+            )
+            stage1_screen_s = float(time.perf_counter() - t_s1)
+
+        # Allocate final OOF & per-family containers after all specs (including sparse-pruned / Stage 1) are finalized.
         m_total = len(self.specs_)
         oof_raw = (
             np.zeros((n_rows, m_total, self.num_class_), dtype=np.float64)
@@ -2995,15 +3324,13 @@ class DiverseEnsemble:
         else:
             self.n_repeats_ = int(self.n_repeats)
 
-        has_fold_oof_encoder = self.cat_ctr_applied_ or (
-            self.feature_pool_ is not None and self.feature_pool_.num_groupby_ > 0
-        )
+        use_seed_bagging_max = self.preset in ("max", "tabarena") and self.n_repeats == "auto"
         if self.n_repeats_ <= 1:
             self.n_repeats_ = 1
             self.repeated_cv_mode_ = "single"
             self.repeated_fold_ids_ = None
             fids_list: List[np.ndarray] = [fids]
-        elif fold_ids is None and not has_fold_oof_encoder:
+        elif fold_ids is None and not has_fold_oof_encoder and not use_seed_bagging_max:
             is_cls_rep = self.task in ("binary", "multiclass")
             fids_mat = _build_repeated_fold_ids_native(
                 n_rows,
@@ -3058,6 +3385,14 @@ class DiverseEnsemble:
                 else:
                     if rep_idx > 0 and fids_r is fids_list[0] and tomek_cache is not None:
                         tomek_keep, tomek_exempt = tomek_cache
+                    elif (
+                        fids_r is fids
+                        and cached_s1_tomek is not None
+                        and any(self.specs_[si].tomek for si in non_linear_indices)
+                    ):
+                        tomek_keep, tomek_exempt = cached_s1_tomek
+                        if rep_idx == 0:
+                            tomek_cache = cached_s1_tomek
                     else:
                         tomek_keep, tomek_exempt = self._tomek_keep_mask(X, y_arr, fids_r)
                         if rep_idx == 0:
@@ -3553,6 +3888,7 @@ class DiverseEnsemble:
             "oblique_dataset_build_s": float(ds_oblique_s),
             "train_raw_s": float(train_raw_s),
             "train_oblique_s": float(train_oblique_s),
+            "stage1_screen_s": float(stage1_screen_s),
             "train_total_s": float(train_total_s),
             "rff_fit_s": float(rff_fit_s),
             "selector_s": float(self.selection_.fit_time_s) if self.selection_ is not None else 0.0,
@@ -4439,6 +4775,15 @@ class DiverseEnsemble:
         state.setdefault("multiclass_temperature", "auto")
         state.setdefault("multiclass_temperature_", 1.0)
         state.setdefault("multiclass_temperature_applied_", False)
+        state.setdefault("successive_halving", "auto")
+        state.setdefault("stage1_nfold", 3)
+        state.setdefault("stage1_rounds", 200)
+        state.setdefault("stage1_early_stopping", 30)
+        state.setdefault("stage2_top_k", 18)
+        state.setdefault("successive_halving_applied_", False)
+        state.setdefault("stage1_n_candidates_", 0)
+        state.setdefault("stage2_n_promoted_", 0)
+        state.setdefault("stage1_screened_stats_", [])
         self.__dict__.update(state)
         if self.compressed_model_ is None and self.selection_ is not None:
             spec = getattr(self, "_compression_spec", None)

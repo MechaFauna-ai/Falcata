@@ -2936,7 +2936,7 @@ FALCATA_C_EXPORT int FLC_EnsembleImbalanceProfile(const float* labels,
  * focal loss or ``is_unbalance``). Train them as CV members of ``FLC_EnsembleTrainCUDAEx`` /
  * ``FLC_EnsembleTrainCPUEx`` (``member_fold_ids`` plus the family's row policy).
  *
- * \param preset "fast" (4 families), "standard" (8) or "automl" (11)
+ * \param preset "fast" (5 families), "standard" (11), "automl" (15), or "max"/"tabarena" (19)
  * \param buffer_len Size of ``out_str`` in bytes
  * \param[out] out_len Required size including the terminating NUL
  * \param[out] out_str Output buffer (written only when ``buffer_len >= *out_len``)
@@ -2951,8 +2951,8 @@ FALCATA_C_EXPORT int FLC_EnsembleImbalancedFamilies(const char* preset,
  * \brief Unified JSON catalog of all diverse ensemble families (standard + oblique + optional imbalanced).
  *
  * Single C++ source of truth shared across all bindings.
- * \param task "binary" or "regression"
- * \param preset "fast", "standard", or "automl"
+ * \param task "binary", "regression", or "multiclass"
+ * \param preset "fast", "standard", "automl", "max", or "tabarena"
  * \param has_categoricals Non-zero to include ``cat_random_search`` families
  * \param include_oblique Non-zero to include ``ObliquePool`` sparse oblique families
  * \param include_imbalanced Non-zero to append imbalance-aware families (binary only)
@@ -3060,7 +3060,7 @@ FALCATA_C_EXPORT int FLC_EnsembleAutoMaxBin(int64_t n_rows, int n_features, int 
  * \brief Resolve ``nfold="auto"`` for a diverse ensemble given preset, row count, and rarest class count.
  *
  * Requires ``n_rows >= 2`` and ``0 <= min_class_count <= n_rows`` (use ``0`` for regression).
- * Uses 8-fold CV for ``standard``/``automl`` presets when ``40 <= n_rows <= 250000`` and
+ * Uses 8-fold CV for ``standard``/``automl``/``max``/``tabarena`` presets when ``40 <= n_rows <= 250000`` and
  * ``min_class_count == 0 || min_class_count >= 8``, and 5-fold CV otherwise, clamped to
  * ``min(target, n_rows)`` and ``max(2, min(target, min_class_count))`` when ``min_class_count > 0``.
  */
@@ -3073,9 +3073,10 @@ FALCATA_C_EXPORT int FLC_EnsembleAutoNFold(const char* preset,
  * \brief Resolve ``n_repeats="auto"`` for small-N repeated CV bagging.
  *
  * Returns ``3`` for ``standard``/``automl`` presets when ``n_rows <= 1000``, ``2`` when
- * ``1000 < n_rows <= 3000``, and ``1`` otherwise (or when ``preset == "fast"`` or ``n_rows < 2 * nfold``).
+ * ``1000 < n_rows <= 3000``, ``2`` for ``max``/``tabarena`` presets when ``n_rows <= 2000``,
+ * and ``1`` otherwise (or when ``preset == "fast"`` or ``n_rows < 2 * nfold``).
  *
- * \param preset Ensemble preset name (``"fast"``, ``"standard"``, or ``"automl"``).
+ * \param preset Ensemble preset name (``"fast"``, ``"standard"``, ``"automl"``, ``"max"``, or ``"tabarena"``).
  * \param n_rows Number of training rows (must be ``>= 2``).
  * \param nfold Number of cross-validation folds (must be ``>= 2``).
  * \param[out] out_n_repeats Resolved number of CV repeats.
@@ -3142,7 +3143,7 @@ FALCATA_C_EXPORT int FLC_EnsembleSparseFeatureMask(DatasetHandle handle,
  * \brief Return native C++ JSON catalog of family-masked sparse-pruned GBDT families.
  *
  * \param task Ensemble task (``"binary"``, ``"regression"``, or ``"multiclass"``).
- * \param preset Ensemble preset (``"fast"``, ``"standard"``, or ``"automl"``).
+ * \param preset Ensemble preset (``"fast"``, ``"standard"``, ``"automl"``, ``"max"``, or ``"tabarena"``).
  * \param include_imbalanced Non-zero to also include ``gbdt_imb_sparse_reg`` (requires ``task == "binary"``).
  * \param n_rows Training row count for optional small-N leaf scaling (``0`` disables scaling).
  * \param nfold Cross-validation fold count used for small-N scaling.
@@ -5905,5 +5906,61 @@ FALCATA_C_EXPORT int FLC_RFFKernelPredict(
     const double* weights,
     int32_t num_threads,
     double* out_preds);
+
+/*!
+ * \brief Select up to ``top_k`` diverse finite candidate families from Stage-1 screening OOF losses.
+ *
+ * Excludes non-finite candidate losses (failing if zero finite candidates exist), preserves the
+ * overall top ``max(1, eff_k / 2)`` finite families by lowest OOF loss, then makes best-effort
+ * archetype-quota passes (up to ``min_per_archetype`` per archetype, ordered by archetype champion
+ * loss, subject to remaining capacity), and fills remaining slots up to ``eff_k`` by lowest OOF
+ * loss. Selected indices are written in ascending order.
+ *
+ * \param n_families            Number of candidate families (>= 1)
+ * \param oof_losses            Stage-1 OOF loss per family of length ``n_families`` (lower is better)
+ * \param archetype_ids         Optional structural archetype ID per family of length ``n_families`` (may be nullptr)
+ * \param top_k                 Maximum number of families to promote (>= 1)
+ * \param min_per_archetype     Best-effort target per present structural archetype (>= 0)
+ * \param[out] out_selected_indices  Output buffer of length ``min(top_k, n_families)`` receiving sorted indices
+ * \param[out] out_num_selected      Optional (may be nullptr) actual number of selected indices written
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_EnsembleSelectDiverseTopK(
+    int n_families,
+    const double* oof_losses,
+    const int32_t* archetype_ids,
+    int top_k,
+    int min_per_archetype,
+    int32_t* out_selected_indices,
+    int* out_num_selected);
+
+/*!
+ * \brief Evaluate Stage-1 screening OOF losses across ``n_models`` candidate families natively in OpenMP C++.
+ *
+ * \param oof            Row-major float64 OOF predictions: shape ``(n_rows, n_models)`` for scalar tasks
+ *                       (``metric_kind`` in ``{0, 1, 2, 3}``) or ``(n_rows, n_models, n_classes)`` for
+ *                       multiclass (``metric_kind == 4``)
+ * \param y              Target labels of length ``n_rows``
+ * \param sample_weight  Optional non-negative sample weights of length ``n_rows`` (may be nullptr)
+ * \param n_rows         Number of rows (>= 1)
+ * \param n_models       Number of candidate families (>= 1)
+ * \param n_classes      Number of classes (>= 2 when ``metric_kind == 4``, ignored otherwise)
+ * \param metric_kind    0 = RMSE, 1 = binary logloss, 2 = ``1 - ROC-AUC``, 3 = ``1 - PR-AUC``, 4 = multiclass logloss
+ * \param sigmoid        Positive logit scale factor for binary tasks (1.0 default)
+ * \param num_threads    Number of OpenMP threads (<= 0 uses default)
+ * \param[out] out_losses Output Stage-1 OOF losses of length ``n_models`` (non-finite columns receive ``+inf``)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_EnsembleScoreStage1OOF(
+    const double* oof,
+    const double* y,
+    const double* sample_weight,
+    int64_t n_rows,
+    int n_models,
+    int n_classes,
+    int metric_kind,
+    double sigmoid,
+    int num_threads,
+    double* out_losses);
 
 #endif  /* FALCATA_INCLUDE_FALCATA_C_API_H_ */

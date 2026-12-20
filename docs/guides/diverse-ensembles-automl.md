@@ -79,7 +79,29 @@ The built-in family catalogs live in the C++ core (`FLC_EnsembleDiverseFamilies`
 | --- | --- | --- | --- |
 | `"fast"` | ~8 families | +5 families | Quick iteration and tight training budgets (15–45 s on a single GPU). |
 | `"standard"` *(default)* | ~14 families | +13 families | Strong default accuracy/latency balance across most tabular datasets. |
-| `"automl"` | ~24 families | +17 families | Maximum structural diversity for AutoML-grade quality. |
+| `"automl"` | ~24 families | +17 families | Maximum pure-tree structural diversity for AutoML-grade quality. |
+| `"max"` / `"tabarena"` | 20–45+ screened -> top 18 diverse champions | +21 screened | Maximum TabArena / AutoML accuracy via 2-stage GPU batched successive halving (`FLC_EnsembleScoreStage1OOF` + `FLC_EnsembleSelectDiverseTopK`), enabling `rff_kernel="auto"` and `meta_learner="auto"` when `compression=None`, plus small-N 2-seed `seed_bagging` (`N <= 2,000`). |
+
+### Two-Stage GPU Batched Successive Halving (`preset="max"` / `"tabarena"`)
+
+On `"max"` (and its alias `"tabarena"`), `DiverseEnsemble` runs two native waves over the **same** GPU `Dataset` (feature pools and histogram bins are built once):
+
+1. **Stage 1 (Fast GPU Screening Wave):** Screens all non-linear candidates for `stage1_rounds=200` (`stage1_early_stopping=30`, `stage1_nfold=3`, automatically reusing final CV folds whenever explicit `fold_ids` or fold-OOF encoders such as `CatCTRPool` / `FeaturePool` group-by are active) and evaluates each family natively in OpenMP C++ (`FLC_EnsembleScoreStage1OOF`) using RMSE (regression), multiclass logloss, `1 - PR-AUC` (for PR-AUC selectors), or `1 - ROC-AUC` (for binary selectors, invariant to margin shifts/scales).
+2. **Stage 2 (Diverse Promotion & Full Convergence):** Native C++ `FLC_EnsembleSelectDiverseTopK` excludes non-finite failures, preserves the overall top `floor(stage2_top_k / 2)` finite families, makes best-effort archetype-champion passes (ordered by champion loss across GBDT, Extra-Trees GBDT, Oblivious, DART, RF/ERT, Oblique, Imbalanced ASL/LDAM/Focal/RUS/ROS, and Sparse-pruned, subject to remaining capacity), and promotes up to `stage2_top_k=18` champions to full convergence alongside `linear_tree`, skewed-target, `rff_kernel="auto"`, and CV-gated `meta_learner="auto"`.
+
+```python
+ens = flc.DiverseEnsemble(
+    task="binary",
+    preset="max",              # or preset="tabarena"
+    nfold="auto",
+    selector="auc_blend",      # or "pr_auc_blend" for rare-event tables
+    device_type="cuda",
+).fit(X_train, y_train)
+
+print(ens.stage1_n_candidates_, "->", ens.stage2_n_promoted_, "promoted")
+```
+
+Set `successive_halving=False` to train every `"max"` family directly at full budget; to guarantee pure-tree single-`Booster` export via `to_booster()`, use a raw-space selector and set `rff_kernel=False, meta_learner="linear"` (plus `include_linear_trees=False, skewed_target=False` on regression).
 
 The zoo spans genuinely distinct tree inductive biases natively inside Falcata:
 
