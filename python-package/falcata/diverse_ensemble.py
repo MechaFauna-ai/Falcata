@@ -4,6 +4,7 @@
 import ctypes
 import dataclasses
 import json
+import operator
 import time
 import warnings
 from dataclasses import dataclass, field
@@ -446,13 +447,33 @@ def _linear_diverse_specs(
     return _specs_from_native_json(buf.value.decode("utf-8"))
 
 
+_INT32_MIN = -(1 << 31)
+_INT32_MAX = (1 << 31) - 1
+_INT64_MIN = -(1 << 63)
+_INT64_MAX = (1 << 63) - 1
+
+
+def _checked_c_int(val: int, name: str) -> ctypes.c_int:
+    iv = operator.index(val)
+    if iv < _INT32_MIN or iv > _INT32_MAX:
+        raise OverflowError(f"{name} ({iv}) out of 32-bit signed integer range")
+    return ctypes.c_int(iv)
+
+
+def _checked_c_int64(val: int, name: str) -> ctypes.c_int64:
+    iv = operator.index(val)
+    if iv < _INT64_MIN or iv > _INT64_MAX:
+        raise OverflowError(f"{name} ({iv}) out of 64-bit signed integer range")
+    return ctypes.c_int64(iv)
+
+
 def _auto_max_bin_native(n_rows: int, n_features: int, *, is_cuda: bool = False) -> int:
     """Query native C++ ``FLC_EnsembleAutoMaxBin`` for adaptive histogram bin count."""
     out = ctypes.c_int(255)
     _safe_call(
         _LIB.FLC_EnsembleAutoMaxBin(
-            ctypes.c_int64(int(n_rows)),
-            ctypes.c_int(int(n_features)),
+            _checked_c_int64(n_rows, "n_rows"),
+            _checked_c_int(n_features, "n_features"),
             ctypes.c_int(1 if is_cuda else 0),
             ctypes.byref(out),
         )
@@ -466,8 +487,8 @@ def _auto_nfold_native(preset: str, n_rows: int, min_class_count: int = 0) -> in
     _safe_call(
         _LIB.FLC_EnsembleAutoNFold(
             _c_str(preset),
-            ctypes.c_int64(int(n_rows)),
-            ctypes.c_int64(int(min_class_count)),
+            _checked_c_int64(n_rows, "n_rows"),
+            _checked_c_int64(min_class_count, "min_class_count"),
             ctypes.byref(out),
         )
     )
@@ -973,8 +994,16 @@ class DiverseEnsemble:
         if isinstance(nfold, str):
             if nfold != "auto":
                 raise ValueError(f"nfold must be 'auto' or an int >= 2, got {nfold!r}")
-        elif isinstance(nfold, bool) or int(nfold) < 2:
+            parsed_nfold: Union[int, str] = "auto"
+        elif isinstance(nfold, bool):
             raise ValueError(f"nfold must be 'auto' or an int >= 2, got {nfold!r}")
+        else:
+            try:
+                parsed_nfold = operator.index(nfold)
+            except TypeError as exc:
+                raise ValueError(f"nfold must be 'auto' or an int >= 2, got {nfold!r}") from exc
+            if parsed_nfold < 2:
+                raise ValueError(f"nfold must be 'auto' or an int >= 2, got {nfold!r}")
         self.task = task
         self.num_class = int(num_class) if num_class is not None else None
         self.num_class_: int = int(num_class) if num_class is not None else 1
@@ -982,8 +1011,8 @@ class DiverseEnsemble:
         self.specs_input = list(specs) if specs is not None else None
         self.preset = preset
         self.base_params = dict(base_params) if base_params is not None else {}
-        self.nfold: Union[int, str] = "auto" if isinstance(nfold, str) else int(nfold)
-        self.nfold_: int = 5 if isinstance(nfold, str) else int(nfold)
+        self.nfold: Union[int, str] = parsed_nfold
+        self.nfold_: int = 5 if isinstance(parsed_nfold, str) else parsed_nfold
         self.num_boost_round = int(num_boost_round)
         self.early_stopping_rounds = int(early_stopping_rounds)
         self.selector = selector
@@ -1654,7 +1683,9 @@ class DiverseEnsemble:
         if self.task == "binary" and profile is not None and n_rows > 0:
             min_cls_n = int(round(profile.minority_rate * n_rows))
         elif self.task == "multiclass" and n_rows > 0:
-            min_cls_n = int(np.bincount(y_arr.astype(np.int64), minlength=int(self.num_class or 0)).min())
+            mc_counts = np.bincount(y_arr.astype(np.int64))
+            nz_counts = mc_counts[mc_counts > 0]
+            min_cls_n = int(nz_counts.min()) if nz_counts.size > 0 else 0
         else:
             min_cls_n = 0
 
@@ -1913,10 +1944,15 @@ class DiverseEnsemble:
         has_explicit_max_bin = any(alias in ds_params for alias in _ConfigAliases.get("max_bin"))
         self.auto_max_bin_ = None
         if self.auto_max_bin and not has_explicit_max_bin and self._n_raw_features is not None:
-            eff_dev = str(ds_params.get("device_type", self.device_type)).strip().lower()
-            auto_mb = _auto_max_bin_native(n_rows, self._n_raw_features, is_cuda=(eff_dev == "cuda"))
+            eff_dev = str(self.device_type).strip().lower()
+            for dev_alias in _ConfigAliases.get("device_type"):
+                if dev_alias in ds_params and ds_params[dev_alias] is not None:
+                    eff_dev = str(ds_params[dev_alias]).strip().lower()
+                    break
+            auto_mb = _auto_max_bin_native(n_rows, self._n_raw_features, is_cuda=(eff_dev in ("cuda", "gpu")))
             self.auto_max_bin_ = auto_mb
             if auto_mb != 255:
+                base_params["max_bin"] = auto_mb
                 ds_params["max_bin"] = auto_mb
 
         ds_raw_s = 0.0
@@ -2774,6 +2810,9 @@ class DiverseEnsemble:
         return state
 
     def __setstate__(self, state: Dict[str, Any]) -> None:
+        state.setdefault("auto_max_bin", True)
+        state.setdefault("auto_max_bin_", None)
+        state.setdefault("nfold_", state.get("nfold", 5) if isinstance(state.get("nfold", 5), int) else 5)
         self.__dict__.update(state)
         if self.compressed_model_ is None and self.selection_ is not None:
             spec = getattr(self, "_compression_spec", None)

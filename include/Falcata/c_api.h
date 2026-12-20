@@ -2827,9 +2827,10 @@ FALCATA_C_EXPORT int FLC_EnsembleAutoMaxBin(int64_t n_rows, int n_features, int 
 /*!
  * \brief Resolve ``nfold="auto"`` for a diverse ensemble given preset, row count, and rarest class count.
  *
+ * Requires ``n_rows >= 2`` and ``0 <= min_class_count <= n_rows`` (use ``0`` for regression).
  * Uses 8-fold CV for ``standard``/``automl`` presets when ``40 <= n_rows <= 250000`` and
- * ``min_class_count == 0 || min_class_count >= 8``, and 5-fold CV (clamped to ``[2, min_class_count]``
- * when a class has fewer than 5 rows) otherwise.
+ * ``min_class_count == 0 || min_class_count >= 8``, and 5-fold CV otherwise, clamped to
+ * ``min(target, n_rows)`` and ``max(2, min(target, min_class_count))`` when ``min_class_count > 0``.
  */
 FALCATA_C_EXPORT int FLC_EnsembleAutoNFold(const char* preset,
                                            int64_t n_rows,

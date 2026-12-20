@@ -312,7 +312,7 @@ std::vector<Family> StandardFamilies(const std::string& task, const std::string&
                     Num("lambda_l2", 2.0)},
                    all, 1.0, false, false, -1, -1});
     }
-    if (!is_binary) {
+    if (task == "regression") {
       f.push_back({"gbdt_fine_deep",
                    {Str("boosting", "gbdt"), Int("max_depth", 12), Int("num_leaves", 255), Num("learning_rate", 0.025),
                     Num("feature_fraction", 0.75), Int("min_data_in_leaf", 5), Num("min_sum_hessian_in_leaf", 1e-4),
@@ -591,7 +591,7 @@ void ApplyRegressionConvergence(std::vector<Family>* families,
     return;
   }
   const bool standard = (preset == "standard" || preset == "automl");
-  if (!standard || default_num_boost_round != 500) {
+  if (!standard || default_num_boost_round != 500 || default_early_stopping_rounds <= 0) {
     return;
   }
   for (auto& fam : *families) {
@@ -677,7 +677,8 @@ std::string DiverseEnsembleFamiliesAdaptiveJSON(const std::string& task,
                                                 int64_t min_class_count,
                                                 int default_num_boost_round,
                                                 int default_early_stopping_rounds,
-                                                double na_rate) {
+                                                double na_rate,
+                                                bool enable_regression_convergence) {
   std::vector<Family> fams = StandardFamilies(task, preset, has_categoricals, include_oblique, na_rate);
   if (include_imbalanced) {
     if (task != "binary") {
@@ -687,7 +688,9 @@ std::string DiverseEnsembleFamiliesAdaptiveJSON(const std::string& task,
     fams.insert(fams.end(), imb.begin(), imb.end());
   }
   ApplySmallNScaling(&fams, n_rows, nfold, min_class_count, default_num_boost_round, default_early_stopping_rounds);
-  ApplyRegressionConvergence(&fams, task, preset, default_num_boost_round, default_early_stopping_rounds);
+  if (enable_regression_convergence) {
+    ApplyRegressionConvergence(&fams, task, preset, default_num_boost_round, default_early_stopping_rounds);
+  }
   return SerializeFamiliesJSON(fams);
 }
 
@@ -715,11 +718,12 @@ int ComputeEnsembleAutoNFold(const std::string& preset, int64_t n_rows, int64_t 
   if (preset != "fast" && preset != "standard" && preset != "automl") {
     Log::Fatal("ComputeEnsembleAutoNFold: unknown preset '%s' (expected fast, standard or automl)", preset.c_str());
   }
-  if (n_rows < 0) {
-    Log::Fatal("ComputeEnsembleAutoNFold: n_rows must be >= 0, got %" PRId64, n_rows);
+  if (n_rows < 2) {
+    Log::Fatal("ComputeEnsembleAutoNFold: n_rows must be >= 2, got %" PRId64, n_rows);
   }
-  if (min_class_count < 0) {
-    Log::Fatal("ComputeEnsembleAutoNFold: min_class_count must be >= 0, got %" PRId64, min_class_count);
+  if (min_class_count < 0 || min_class_count > n_rows) {
+    Log::Fatal("ComputeEnsembleAutoNFold: min_class_count must be in [0, n_rows], got %" PRId64 " (n_rows=%" PRId64 ")",
+               min_class_count, n_rows);
   }
   int target = 5;
   if ((preset == "standard" || preset == "automl") && n_rows >= 40 && n_rows <= 250000 &&
@@ -729,7 +733,7 @@ int ComputeEnsembleAutoNFold(const std::string& preset, int64_t n_rows, int64_t 
   if (min_class_count > 0 && min_class_count < target) {
     target = static_cast<int>(std::max<int64_t>(2, min_class_count));
   }
-  if (n_rows >= 2 && n_rows < target) {
+  if (n_rows < target) {
     target = static_cast<int>(n_rows);
   }
   return target;
@@ -742,7 +746,7 @@ std::string DiverseEnsembleFamiliesJSON(const std::string& task,
                                         bool include_imbalanced,
                                         double na_rate) {
   return DiverseEnsembleFamiliesAdaptiveJSON(task, preset, has_categoricals, include_oblique, include_imbalanced, 0, 5,
-                                             0, 500, 50, na_rate);
+                                             0, 500, 50, na_rate, false);
 }
 
 std::string LinearEnsembleFamiliesJSON(const std::string& task,
