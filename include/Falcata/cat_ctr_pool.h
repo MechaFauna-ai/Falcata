@@ -30,12 +30,15 @@ namespace Falcata {
  * the native engine evaluates all 1-way and 2-way categorical lookup tables on the fly without
  * Python or external sidecars.
  *
- * Each spec ``s`` emits ``1 + num_priors`` float features:
+ * Each spec ``s`` emits ``1 + num_targets * num_priors`` float features:
  *   - ``log1p(count)`` (frequency / counter CTR)
- *   - ``(sum_y + prior_p * global_prior) / (count + prior_p)`` for each smoothing prior ``prior_p``.
+ *   - For each target channel ``t in [0, num_targets)`` and each smoothing prior ``prior_p``:
+ *     ``(sum_{t} + prior_p * global_priors[t]) / (count + prior_p)``
+ * For scalar tasks (binary/regression), ``num_targets == 1`` (format v1). For multiclass tasks
+ * with ``C`` classes, ``num_targets == C`` (format v2) and ``sum_t`` is the class-``t`` count.
  * Missing / NaN / negative category codes encode to bucket ``0`` (learning missing-value statistics
  * when present in training data). Unseen non-negative category codes (and missing codes absent from
- * training) fall back cleanly to ``count = 0, sum_y = 0`` (frequency 0.0, target statistic = ``global_prior``).
+ * training) fall back cleanly to ``count = 0, sum_t = 0`` (frequency 0.0, target statistics = ``global_priors``).
  */
 struct EmbeddedCatCTRPool {
   static constexpr int kFormatVersion = 1;
@@ -148,11 +151,21 @@ struct EmbeddedCatCTRPool {
                  global_priors.size(), num_targets);
     }
     global_priors_f32.resize(static_cast<size_t>(num_targets));
+    double gp_sum = 0.0;
     for (int32_t t = 0; t < num_targets; ++t) {
       if (!std::isfinite(global_priors[static_cast<size_t>(t)])) {
         Log::Fatal("EmbeddedCatCTRPool: global_priors[%d] must be finite", t);
       }
+      if (num_targets > 1 && (global_priors[static_cast<size_t>(t)] < -1e-9 ||
+                              global_priors[static_cast<size_t>(t)] > 1.0 + 1e-9)) {
+        Log::Fatal("EmbeddedCatCTRPool: multiclass global_priors[%d]=%g must lie in [0, 1]",
+                   t, global_priors[static_cast<size_t>(t)]);
+      }
+      gp_sum += global_priors[static_cast<size_t>(t)];
       global_priors_f32[static_cast<size_t>(t)] = static_cast<float>(global_priors[static_cast<size_t>(t)]);
+    }
+    if (num_targets > 1 && std::fabs(gp_sum - 1.0) > 1e-4) {
+      Log::Fatal("EmbeddedCatCTRPool: multiclass global_priors must sum to 1.0 (got %g)", gp_sum);
     }
     global_prior = global_priors[0];
     global_prior_f32 = global_priors_f32[0];
@@ -244,9 +257,23 @@ struct EmbeddedCatCTRPool {
           Log::Fatal("EmbeddedCatCTRPool: table_counts[%" PRId64 "] must be finite and >= 0", p);
         }
         const size_t sum_base = static_cast<size_t>(p) * static_cast<size_t>(num_targets);
+        double row_sum = 0.0;
         for (int32_t t = 0; t < num_targets; ++t) {
-          if (!std::isfinite(table_sums[sum_base + static_cast<size_t>(t)])) {
+          const float sv = table_sums[sum_base + static_cast<size_t>(t)];
+          if (!std::isfinite(sv)) {
             Log::Fatal("EmbeddedCatCTRPool: table_sums[%" PRId64 ", %d] must be finite", p, t);
+          }
+          if (num_targets > 1 && sv < 0.0f) {
+            Log::Fatal("EmbeddedCatCTRPool: multiclass table_sums[%" PRId64 ", %d] must be >= 0 (got %g)", p, t, sv);
+          }
+          row_sum += static_cast<double>(sv);
+        }
+        if (num_targets > 1) {
+          const double cnt = static_cast<double>(table_counts[static_cast<size_t>(p)]);
+          const double tol = 1e-3 * std::max(1.0, cnt);
+          if (std::fabs(row_sum - cnt) > tol) {
+            Log::Fatal("EmbeddedCatCTRPool: multiclass table_sums[%" PRId64 "] sum (%g) != table_counts (%g)",
+                       p, row_sum, cnt);
           }
         }
       }
@@ -270,10 +297,14 @@ struct EmbeddedCatCTRPool {
   }
 
   inline void LookupSpec(int32_t s, uint64_t key, double* out_cnt, double* out_sum) const {
+    if (num_targets != 1) {
+      Log::Fatal("EmbeddedCatCTRPool::LookupSpec is only valid for scalar pools (num_targets == 1), got %d",
+                 num_targets);
+    }
     const int64_t idx = LookupSpecIndex(s, key);
     if (idx >= 0) {
       *out_cnt = static_cast<double>(table_counts[static_cast<size_t>(idx)]);
-      *out_sum = static_cast<double>(table_sums[static_cast<size_t>(idx) * static_cast<size_t>(num_targets)]);
+      *out_sum = static_cast<double>(table_sums[static_cast<size_t>(idx)]);
     } else {
       *out_cnt = 0.0;
       *out_sum = 0.0;
@@ -419,7 +450,11 @@ struct EmbeddedCatCTRPool {
         Common::Atoi(val.c_str(), &pool->num_targets);
         has_nt = true;
       } else if (key == "global_prior") {
-        Common::Atof(val.c_str(), &pool->global_prior);
+        auto parsed_gp = Common::StringToArray<double>(val, ' ');
+        if (parsed_gp.size() != 1) {
+          Log::Fatal("Model format error: invalid global_prior value '%s' in cat_ctr_pool section", val.c_str());
+        }
+        pool->global_prior = parsed_gp[0];
         has_gp = true;
       } else if (key == "global_priors") {
         pool->global_priors = Common::StringToArray<double>(val, ' ');
@@ -454,14 +489,23 @@ struct EmbeddedCatCTRPool {
                  version, kFormatVersion, kMulticlassFormatVersion);
     }
     if (version == kFormatVersion) {
+      if (has_nt || has_gps) {
+        Log::Fatal("EmbeddedCatCTRPool: v1 cat_ctr_pool section must not contain num_targets or global_priors");
+      }
       pool->num_targets = 1;
       if (!has_gp) {
         Log::Fatal("EmbeddedCatCTRPool: missing global_prior in v1 cat_ctr_pool section");
       }
       pool->global_priors = {pool->global_prior};
     } else {
+      if (has_gp) {
+        Log::Fatal("EmbeddedCatCTRPool: v2 cat_ctr_pool section must not contain scalar global_prior");
+      }
       if (!has_nt || !has_gps) {
         Log::Fatal("EmbeddedCatCTRPool: missing num_targets or global_priors in v2 cat_ctr_pool section");
+      }
+      if (pool->num_targets < 2) {
+        Log::Fatal("EmbeddedCatCTRPool: v2 cat_ctr_pool section requires num_targets >= 2, got %d", pool->num_targets);
       }
     }
     if (!has_raw || !has_specs || !has_priors || !has_c0 || !has_c1 ||

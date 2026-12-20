@@ -2228,9 +2228,18 @@ class DiverseEnsemble:
         # (scalar tasks and multiclass tasks with 2 < num_class <= 12).
         cat_ctr_fit_s = 0.0
         X_after_ctr: Any = X
+        cat_ctr_is_true = isinstance(self.cat_ctr, (bool, np.bool_)) and bool(self.cat_ctr)
+        if self.task == "multiclass" and cat_ctr_is_true and self.num_class_ > 64:
+            raise ValueError(
+                f"cat_ctr=True supports at most 64 classes for multiclass, got num_class={self.num_class_}"
+            )
+        # On multiclass tables in "auto" mode, avoid flooding wide low-cardinality tables (e.g. >25 low-card
+        # categoricals with max_card < 16 like splice/MIC) where native categorical splits are optimal and
+        # C-channel CTR would multiply feature width by (1 + C).
+        mc_max_card = max(ctr_cat_cards) if ctr_cat_cards else 0
+        mc_auto_ok = 2 < self.num_class_ <= 12 and (len(ctr_cat_indices) <= 25 or mc_max_card >= 16)
         ctr_task_ok = self.task != "multiclass" or (
-            (self.cat_ctr is True and 2 <= self.num_class_ <= 64)
-            or (self.cat_ctr == "auto" and 2 < self.num_class_ <= 12)
+            (cat_ctr_is_true and 2 <= self.num_class_ <= 64) or (self.cat_ctr == "auto" and mc_auto_ok)
         )
         if ctr_task_ok and self._should_apply_cat_ctr(ctr_cat_indices, ctr_cat_cards):
             t_ctr = time.perf_counter()

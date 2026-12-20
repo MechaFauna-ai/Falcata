@@ -49,6 +49,15 @@ inline void WriteOutputScalar(void* out, int out_dtype, size_t idx, double val) 
   }
 }
 
+inline void AddOutputScalar(void* out, int out_dtype, size_t idx, double delta) {
+  if (out_dtype == C_API_DTYPE_FLOAT32) {
+    reinterpret_cast<float*>(out)[idx] = static_cast<float>(
+        static_cast<double>(reinterpret_cast<const float*>(out)[idx]) + delta);
+  } else {
+    reinterpret_cast<double*>(out)[idx] += delta;
+  }
+}
+
 struct KeyRow {
   uint64_t key;
   int64_t row;
@@ -153,12 +162,11 @@ void FitCatCTRPoolAndTransform(const void* data,
     }
     total_w += wi;
     if (is_multiclass) {
-      const double yr = std::round(y[i]);
-      if (std::fabs(y[i] - yr) > 1e-6 || yr < 0.0 || yr >= static_cast<double>(num_classes)) {
-        Log::Fatal("FLC_CatCTRFitTransform: multiclass y[%" PRId64 "]=%g must be an integer in [0, %d)",
+      if (std::trunc(y[i]) != y[i] || y[i] < 0.0 || y[i] >= static_cast<double>(num_classes)) {
+        Log::Fatal("FLC_CatCTRFitTransform: multiclass y[%" PRId64 "]=%g must be an exact integer in [0, %d)",
                    i, y[i], num_classes);
       }
-      const int32_t cls = static_cast<int32_t>(yr);
+      const int32_t cls = static_cast<int32_t>(y[i]);
       y_cls[static_cast<size_t>(i)] = cls;
       total_wy_vec[static_cast<size_t>(cls)] += wi;
       if (fold_ids != nullptr) {
@@ -186,8 +194,8 @@ void FitCatCTRPoolAndTransform(const void* data,
       }
     }
   }
-  if (!(total_w > 0.0)) {
-    Log::Fatal("FLC_CatCTRFitTransform: total sample weight must be > 0");
+  if (!std::isfinite(total_w) || !(total_w > 0.0)) {
+    Log::Fatal("FLC_CatCTRFitTransform: total sample weight must be finite and > 0");
   }
   std::vector<double> global_priors(static_cast<size_t>(nt), 0.0);
   for (int32_t t = 0; t < nt; ++t) {
@@ -231,24 +239,37 @@ void FitCatCTRPoolAndTransform(const void* data,
   }
 
   // Map active fold IDs to dense [0, F) when fold_ids has >= 2 unique folds.
+  // Sum complementary folds directly (avoiding total - fold catastrophic cancellation) and never fall
+  // back to the full-dataset global prior when complementary weight is zero (label-independent fallback).
   int fold_to_idx[256];
   std::fill(std::begin(fold_to_idx), std::end(fold_to_idx), -1);
   std::vector<double> fold_prior_other;
   std::vector<double> fold_count_scale;
   int F = 0;
   if (fold_ids != nullptr) {
+    std::vector<int> active_folds;
     for (int f = 0; f < 256; ++f) {
       if (fold_seen[f]) {
         fold_to_idx[f] = F++;
-        const double w_other = total_w - fold_w[f];
-        for (int32_t t = 0; t < nt; ++t) {
-          const double wy_other =
-              total_wy_vec[static_cast<size_t>(t)] -
-              fold_wy_vec[static_cast<size_t>(f) * static_cast<size_t>(nt) + static_cast<size_t>(t)];
-          fold_prior_other.push_back((w_other > 0.0) ? (wy_other / w_other) : global_priors[static_cast<size_t>(t)]);
-        }
-        fold_count_scale.push_back((w_other > 0.0) ? (total_w / w_other) : 1.0);
+        active_folds.push_back(f);
       }
+    }
+    const double uniform_fallback = is_multiclass ? (1.0 / static_cast<double>(nt)) : 0.0;
+    for (int f : active_folds) {
+      double w_other = 0.0;
+      for (int g : active_folds) {
+        if (g != f) w_other += fold_w[g];
+      }
+      for (int32_t t = 0; t < nt; ++t) {
+        double wy_other = 0.0;
+        for (int g : active_folds) {
+          if (g != f) {
+            wy_other += fold_wy_vec[static_cast<size_t>(g) * static_cast<size_t>(nt) + static_cast<size_t>(t)];
+          }
+        }
+        fold_prior_other.push_back((w_other > 0.0) ? (wy_other / w_other) : uniform_fallback);
+      }
+      fold_count_scale.push_back((w_other > 0.0) ? (total_w / w_other) : 1.0);
     }
   }
   const bool use_fold_oof = (F >= 2);
@@ -568,9 +589,7 @@ void FitCatCTRPoolAndTransform(const void* data,
     // Cap spec-parallel concurrency by a 512 MiB transient workspace budget so huge nrow tables stay memory-bounded.
     const size_t ots_per_row =
         (!use_fold_oof && out_ctr != nullptr)
-            ? (sizeof(int64_t) +
-               sizeof(double) * static_cast<size_t>(nt) * static_cast<size_t>(n_priors) +
-               sizeof(double) * static_cast<size_t>(nt + 1))
+            ? (sizeof(int64_t) + sizeof(double) * static_cast<size_t>(nt + 1))
             : size_t(0);
     const size_t per_thread_bytes = static_cast<size_t>(nrow) * (sizeof(KeyRow) + ots_per_row);
     constexpr size_t kMaxWorkspaceBytes = size_t(512) << 20;
@@ -668,10 +687,31 @@ void FitCatCTRPoolAndTransform(const void* data,
         }
 
         if (out_ctr != nullptr && use_fold_oof) {
+          // Compute complementary fold totals directly (summing g != fi) so extreme sample weights
+          // never suffer catastrophic cancellation in (tot - fold_sum).
+          std::vector<double> other_c(static_cast<size_t>(F), 0.0);
+          std::vector<double> other_s(static_cast<size_t>(F) * static_cast<size_t>(nt), 0.0);
+          for (int fi = 0; fi < F; ++fi) {
+            double oc = 0.0;
+            for (int g = 0; g < F; ++g) {
+              if (g != fi) oc += f_cnt[static_cast<size_t>(g)];
+            }
+            other_c[static_cast<size_t>(fi)] = oc;
+            const size_t fi_base = static_cast<size_t>(fi) * static_cast<size_t>(nt);
+            for (int32_t t = 0; t < nt; ++t) {
+              double os = 0.0;
+              for (int g = 0; g < F; ++g) {
+                if (g != fi) {
+                  os += f_sum[static_cast<size_t>(g) * static_cast<size_t>(nt) + static_cast<size_t>(t)];
+                }
+              }
+              other_s[fi_base + static_cast<size_t>(t)] = os;
+            }
+          }
           for (int64_t q = i; q < j; ++q) {
             const int64_t r = kr[static_cast<size_t>(q)].row;
             const int fi = fold_to_idx[fold_ids[r]];
-            const double tr_c = std::max(0.0, tot_c - f_cnt[static_cast<size_t>(fi)]);
+            const double tr_c = other_c[static_cast<size_t>(fi)];
             const double scale = fold_count_scale[static_cast<size_t>(fi)];
             const size_t base_idx = static_cast<size_t>(r) * static_cast<size_t>(out_width) +
                                     static_cast<size_t>(col_base);
@@ -679,8 +719,7 @@ void FitCatCTRPoolAndTransform(const void* data,
             size_t out_off = 1;
             const size_t fold_t_base = static_cast<size_t>(fi) * static_cast<size_t>(nt);
             for (int32_t t = 0; t < nt; ++t) {
-              const double raw_s = tot_s_vec[static_cast<size_t>(t)] - f_sum[fold_t_base + static_cast<size_t>(t)];
-              const double tr_s = is_multiclass ? std::max(0.0, raw_s) : raw_s;
+              const double tr_s = other_s[fold_t_base + static_cast<size_t>(t)];
               const double pf = fold_prior_other[fold_t_base + static_cast<size_t>(t)];
               for (int32_t pi = 0; pi < n_priors; ++pi) {
                 const double a = eff_priors[static_cast<size_t>(pi)];
@@ -693,50 +732,57 @@ void FitCatCTRPoolAndTransform(const void* data,
         i = j;
       }
 
-      // Single-model CatBoost Multi-Permutation Ordered Target Statistics (strictly causal per permutation).
+      // Single-model CatBoost Multi-Permutation Ordered Target Statistics streamed directly into out_ctr
+      // (zero nrow*nt*n_priors workspace). Multiclass uses a strictly causal running Dirichlet(1,...,1) prior.
       if (out_ctr != nullptr && !use_fold_oof) {
-        const size_t ots_stride = static_cast<size_t>(nt) * static_cast<size_t>(n_priors);
-        std::vector<double> acc_ots(static_cast<size_t>(nrow) * ots_stride, 0.0);
         std::vector<double> run_c(n_uniq, 0.0);
         std::vector<double> run_s(n_uniq * static_cast<size_t>(nt), 0.0);
+        std::vector<double> run_global_s(static_cast<size_t>(nt), 0.0);
+        const double inv_perms = 1.0 / static_cast<double>(eff_perms);
         for (int p = 0; p < eff_perms; ++p) {
           std::fill(run_c.begin(), run_c.end(), 0.0);
           std::fill(run_s.begin(), run_s.end(), 0.0);
+          std::fill(run_global_s.begin(), run_global_s.end(), 0.0);
+          double run_global_w = 0.0;
           const auto& perm = perms[static_cast<size_t>(p)];
           for (int64_t pos = 0; pos < nrow; ++pos) {
             const int64_t r = perm[static_cast<size_t>(pos)];
             const int64_t u = row_uid[static_cast<size_t>(r)];
             const double pc = run_c[static_cast<size_t>(u)];
             const size_t rs_base = static_cast<size_t>(u) * static_cast<size_t>(nt);
-            double* dst = acc_ots.data() + static_cast<size_t>(r) * ots_stride;
-            size_t d_off = 0;
+            const size_t base_idx = static_cast<size_t>(r) * static_cast<size_t>(out_width) +
+                                    static_cast<size_t>(col_base);
+            if (p == 0) {
+              WriteOutputScalar(out_ctr, out_dtype, base_idx,
+                                std::log1p(static_cast<double>(out_c[static_cast<size_t>(u)])));
+            }
+            size_t out_off = 1;
+            const double causal_denom = run_global_w + static_cast<double>(nt);
             for (int32_t t = 0; t < nt; ++t) {
               const double ps = run_s[rs_base + static_cast<size_t>(t)];
-              const double gp = global_priors[static_cast<size_t>(t)];
+              const double gp = is_multiclass
+                                    ? ((run_global_s[static_cast<size_t>(t)] + 1.0) / causal_denom)
+                                    : global_priors[static_cast<size_t>(t)];
               for (int32_t pi = 0; pi < n_priors; ++pi) {
                 const double a = eff_priors[static_cast<size_t>(pi)];
-                dst[d_off++] += (ps + a * gp) / (pc + a);
+                const double contrib = ((ps + a * gp) / (pc + a)) * inv_perms;
+                if (p == 0) {
+                  WriteOutputScalar(out_ctr, out_dtype, base_idx + out_off++, contrib);
+                } else {
+                  AddOutputScalar(out_ctr, out_dtype, base_idx + out_off++, contrib);
+                }
               }
             }
             const double wi = (sample_weight != nullptr) ? sample_weight[r] : 1.0;
             run_c[static_cast<size_t>(u)] = pc + wi;
+            run_global_w += wi;
             if (is_multiclass) {
-              run_s[rs_base + static_cast<size_t>(y_cls[static_cast<size_t>(r)])] += wi;
+              const int32_t cls = y_cls[static_cast<size_t>(r)];
+              run_s[rs_base + static_cast<size_t>(cls)] += wi;
+              run_global_s[static_cast<size_t>(cls)] += wi;
             } else {
               run_s[rs_base] += wi * y[r];
             }
-          }
-        }
-        const double inv_perms = 1.0 / static_cast<double>(eff_perms);
-        for (int64_t r = 0; r < nrow; ++r) {
-          const int64_t u = row_uid[static_cast<size_t>(r)];
-          const size_t base_idx = static_cast<size_t>(r) * static_cast<size_t>(out_width) +
-                                  static_cast<size_t>(col_base);
-          WriteOutputScalar(out_ctr, out_dtype, base_idx,
-                            std::log1p(static_cast<double>(out_c[static_cast<size_t>(u)])));
-          const double* src = acc_ots.data() + static_cast<size_t>(r) * ots_stride;
-          for (size_t q = 0; q < ots_stride; ++q) {
-            WriteOutputScalar(out_ctr, out_dtype, base_idx + 1 + q, src[q] * inv_perms);
           }
         }
       }

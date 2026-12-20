@@ -125,8 +125,9 @@ int FLC_CatCTRPoolGetNumTargets(CatCTRPoolHandle pool_handle,
                                 int32_t* out_num_targets) {
   API_BEGIN();
   CHECK_NOTNULL(pool_handle);
+  CHECK_NOTNULL(out_num_targets);
   const auto* pool = reinterpret_cast<const Falcata::EmbeddedCatCTRPool*>(pool_handle);
-  if (out_num_targets != nullptr) *out_num_targets = pool->num_targets;
+  *out_num_targets = pool->num_targets;
   API_END();
 }
 

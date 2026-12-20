@@ -277,8 +277,7 @@ class CatCTRPool:
                 ctypes.byref(total_entries),
             )
         )
-        if _FLC_CAT_CTR_POOL_GET_NUM_TARGETS is not None:
-            _safe_call(_FLC_CAT_CTR_POOL_GET_NUM_TARGETS(self._handle, ctypes.byref(n_targets)))
+        _safe_call(_FLC_CAT_CTR_POOL_GET_NUM_TARGETS(self._handle, ctypes.byref(n_targets)))
         self.num_raw_features_ = int(n_raw.value)
         self.num_ctr_features_ = int(n_ctr.value)
         self.num_specs_ = int(n_specs.value)
@@ -304,10 +303,11 @@ class CatCTRPool:
     ) -> Any:
         """Fit the native C++ CTR pool and return transformed training features.
 
-        When ``fold_ids`` is provided, training rows receive strictly out-of-fold CTR statistics
-        (zero target leakage across folds). When ``fold_ids`` is ``None``, training rows receive
-        multi-permutation CatBoost Ordered Target Statistics. Set ``num_classes >= 2`` for multiclass
-        targets (integer labels in ``[0, num_classes)``) to emit per-class posterior statistics.
+        When ``fold_ids`` is provided, each row's CTR statistics are computed strictly from the other
+        folds (note: when candidate 2-way pairs exceed ``max_pairs``, pair ranking inspects training
+        labels). When ``fold_ids`` is ``None``, training rows receive multi-permutation CatBoost
+        Ordered Target Statistics (strictly causal for multiclass). Set ``num_classes >= 2`` for
+        multiclass targets (exact integer labels in ``[0, num_classes)``) to emit per-class posteriors.
         """
         if isinstance(num_classes, bool) or not isinstance(num_classes, (int, np.integer)):
             raise ValueError(f"num_classes must be an int >= 1, got {num_classes!r}")
@@ -367,12 +367,17 @@ class CatCTRPool:
         cat_arr = np.ascontiguousarray(sorted(set(cat_idx)), dtype=np.int32)
         c_max_order = 0 if (isinstance(self.max_order, str) and self.max_order == "auto") else int(self.max_order)
         c_max_pairs = -1 if (isinstance(self.max_pairs, str) and self.max_pairs == "auto") else int(self.max_pairs)
-        alloc_max_pairs = 45 if c_max_pairs < 0 else c_max_pairs
+        if c_max_pairs >= 0:
+            alloc_max_pairs = c_max_pairs
+        elif num_classes_int > 1 and c_max_order == 0:
+            alloc_max_pairs = 10 if num_classes_int <= 6 else 0
+        else:
+            alloc_max_pairs = 45
         if isinstance(self.priors, str) and self.priors == "auto":
             priors_arr: Optional[np.ndarray] = None
             priors_ptr = ctypes.c_void_p(0)
             num_priors_c = -1
-            max_priors_alloc = 3
+            max_priors_alloc = 1 if num_classes_int > 1 else 3
         else:
             priors_arr = np.ascontiguousarray(self.priors, dtype=np.float64)
             priors_ptr = ctypes.c_void_p(int(priors_arr.ctypes.data))
@@ -387,9 +392,10 @@ class CatCTRPool:
         else:
             raise ValueError(f"dtype must be float32 or float64, got {dtype!r}")
 
-        # Pre-compute upper-bound CTR feature count so we allocate output buffer once (C++ packs tightly).
+        # Pre-compute tight upper-bound CTR feature count so we allocate output buffer once (C++ packs tightly).
         n_cats = len(cat_arr)
-        n_pairs = min(alloc_max_pairs, n_cats * (n_cats - 1) // 2) if (c_max_order == 0 or c_max_order >= 2) else 0
+        eff_allow_pairs = (c_max_order >= 2) or (c_max_order == 0 and (num_classes_int == 1 or num_classes_int <= 6))
+        n_pairs = min(alloc_max_pairs, n_cats * (n_cats - 1) // 2) if eff_allow_pairs else 0
         n_specs = n_cats + n_pairs
         n_ctr = n_specs * (1 + num_classes_int * max_priors_alloc)
         # For DataFrames, emit CTR columns only and pd.concat onto X to preserve category dtypes!
@@ -463,9 +469,9 @@ class CatCTRPool:
 
         actual_out_cols = int(out_num_cols.value)
         if actual_out_cols != out_cols:
-            # Constant categorical columns may skip 2-way pairs in C++; C++ writes tightly packed
-            # with stride actual_out_cols <= out_cols.
-            out_buf = np.ascontiguousarray(out_buf.ravel()[: nrow * actual_out_cols].reshape(nrow, actual_out_cols))
+            # Constant categorical columns or auto pair caps may emit fewer columns; copy the tightly
+            # packed prefix so any oversized backing allocation is released immediately.
+            out_buf = np.array(out_buf.ravel()[: nrow * actual_out_cols].reshape(nrow, actual_out_cols), copy=True)
 
         if is_df:
             ctr_df = pd_DataFrame(out_buf, index=X.index, columns=self.ctr_feature_names_)
