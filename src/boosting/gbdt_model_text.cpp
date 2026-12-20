@@ -396,6 +396,10 @@ std::string GBDT::ModelToIfElse(int num_iteration) const {
     Log::Fatal("if-else model export does not support embedded CatCTR pools. "
                "Use native Falcata prediction instead.");
   }
+  if (feature_pool_ != nullptr) {
+    Log::Fatal("if-else model export does not support embedded FeaturePools. "
+               "Use native Falcata prediction instead.");
+  }
   if (oblique_pool_ != nullptr) {
     Log::Fatal("if-else model export does not support embedded oblique pools. "
                "Use native Falcata prediction instead.");
@@ -777,6 +781,9 @@ std::string GBDT::SaveModelToString(int start_iteration, int num_iteration, int 
   if (cat_ctr_pool_ != nullptr) {
     cat_ctr_pool_->AppendToModelString(&footer);
   }
+  if (feature_pool_ != nullptr) {
+    feature_pool_->AppendToModelString(&footer);
+  }
   if (oblique_pool_ != nullptr) {
     oblique_pool_->AppendToModelString(&footer);
   }
@@ -888,6 +895,7 @@ bool GBDT::LoadModelFromString(const char* buffer, size_t len) {
   // use serialized string to restore this object
   models_.clear();
   cat_ctr_pool_.reset();
+  feature_pool_.reset();
   oblique_pool_.reset();
   InvalidateFlatForest();
   falb_without_diagnostics_ = false;
@@ -1119,7 +1127,7 @@ bool GBDT::LoadModelFromString(const char* buffer, size_t len) {
   num_iteration_for_pred_ = static_cast<int>(models_.size()) / num_tree_per_iteration_;
   num_init_iteration_ = num_iteration_for_pred_;
   iter_ = 0;
-  enum FooterSection { kFooterNone, kFooterParameters, kFooterParser, kFooterOblique, kFooterCatCTR };
+  enum FooterSection { kFooterNone, kFooterParameters, kFooterParser, kFooterOblique, kFooterCatCTR, kFooterFeaturePool };
   FooterSection section = kFooterNone;
   bool saw_oblique = false;
   bool closed_oblique = false;
@@ -1127,6 +1135,9 @@ bool GBDT::LoadModelFromString(const char* buffer, size_t len) {
   bool saw_cat_ctr = false;
   bool closed_cat_ctr = false;
   std::vector<std::string> cat_ctr_lines;
+  bool saw_feature_pool = false;
+  bool closed_feature_pool = false;
+  std::vector<std::string> feature_pool_lines;
   std::stringstream param_ss;
   std::stringstream parser_ss;
   Common::C_stringstream(param_ss);
@@ -1152,6 +1163,12 @@ bool GBDT::LoadModelFromString(const char* buffer, size_t len) {
           }
           section = kFooterCatCTR;
           saw_cat_ctr = true;
+        } else if (cur_line == std::string("feature_pool:")) {
+          if (saw_feature_pool) {
+            Log::Fatal("Model format error: duplicate feature_pool section");
+          }
+          section = kFooterFeaturePool;
+          saw_feature_pool = true;
         }
       } else if (section == kFooterParameters) {
         if (cur_line == std::string("end of parameters")) {
@@ -1184,6 +1201,13 @@ bool GBDT::LoadModelFromString(const char* buffer, size_t len) {
         } else {
           cat_ctr_lines.push_back(std::move(cur_line));
         }
+      } else if (section == kFooterFeaturePool) {
+        if (cur_line == std::string("end of feature_pool")) {
+          section = kFooterNone;
+          closed_feature_pool = true;
+        } else {
+          feature_pool_lines.push_back(std::move(cur_line));
+        }
       }
     }
     p += line_len;
@@ -1199,12 +1223,26 @@ bool GBDT::LoadModelFromString(const char* buffer, size_t len) {
     }
     oblique_pool_ = EmbeddedObliquePool::ParseFromLines(oblique_lines, max_feature_idx_ + 1);
   }
+  if (saw_feature_pool) {
+    if (!closed_feature_pool) {
+      Log::Fatal("Model format error: unterminated feature_pool section");
+    }
+    const int32_t expected_fp_out =
+        (oblique_pool_ != nullptr) ? oblique_pool_->num_raw_features : (max_feature_idx_ + 1);
+    feature_pool_ = EmbeddedFeaturePool::ParseFromLines(feature_pool_lines, expected_fp_out);
+    if (feature_pool_->TotalAugmentedFeatures() != expected_fp_out) {
+      Log::Fatal("Model format error: feature_pool augmented feature count (%d) does not match expected (%d)",
+                 feature_pool_->TotalAugmentedFeatures(), expected_fp_out);
+    }
+  }
   if (saw_cat_ctr) {
     if (!closed_cat_ctr) {
       Log::Fatal("Model format error: unterminated cat_ctr_pool section");
     }
     const int32_t expected_ctr_out =
-        (oblique_pool_ != nullptr) ? oblique_pool_->num_raw_features : (max_feature_idx_ + 1);
+        (feature_pool_ != nullptr)
+            ? feature_pool_->num_input_features
+            : ((oblique_pool_ != nullptr) ? oblique_pool_->num_raw_features : (max_feature_idx_ + 1));
     cat_ctr_pool_ = EmbeddedCatCTRPool::ParseFromLines(cat_ctr_lines, expected_ctr_out);
     if (cat_ctr_pool_->TotalAugmentedFeatures() != expected_ctr_out) {
       Log::Fatal("Model format error: cat_ctr_pool augmented feature count (%d) does not match expected (%d)",
@@ -1260,6 +1298,9 @@ std::unique_ptr<Boosting> GBDT::Clone(int start_iteration, int num_iteration) co
   cloned->parser_config_str_ = parser_config_str_;
   if (cat_ctr_pool_ != nullptr) {
     cloned->cat_ctr_pool_ = cat_ctr_pool_->Clone();
+  }
+  if (feature_pool_ != nullptr) {
+    cloned->feature_pool_ = feature_pool_->Clone();
   }
   if (oblique_pool_ != nullptr) {
     cloned->oblique_pool_ = oblique_pool_->Clone();
@@ -1433,6 +1474,10 @@ std::unique_ptr<GBDT> GBDT::BuildMergedEnsemble(
         (ref->cat_ctr_pool_ != nullptr && *members[k]->cat_ctr_pool_ != *ref->cat_ctr_pool_)) {
       Log::Fatal("BuildMergedEnsemble: member %d has incompatible embedded CatCTR pool.", k);
     }
+    if ((members[k]->feature_pool_ == nullptr) != (ref->feature_pool_ == nullptr) ||
+        (ref->feature_pool_ != nullptr && *members[k]->feature_pool_ != *ref->feature_pool_)) {
+      Log::Fatal("BuildMergedEnsemble: member %d has incompatible embedded FeaturePool.", k);
+    }
     if ((members[k]->oblique_pool_ == nullptr) != (ref->oblique_pool_ == nullptr) ||
         (ref->oblique_pool_ != nullptr && *members[k]->oblique_pool_ != *ref->oblique_pool_)) {
       Log::Fatal("BuildMergedEnsemble: member %d has incompatible embedded oblique pool.", k);
@@ -1481,6 +1526,9 @@ std::unique_ptr<GBDT> GBDT::BuildMergedEnsemble(
   merged->parser_config_str_ = ref->parser_config_str_;
   if (ref->cat_ctr_pool_ != nullptr) {
     merged->cat_ctr_pool_ = ref->cat_ctr_pool_->Clone();
+  }
+  if (ref->feature_pool_ != nullptr) {
+    merged->feature_pool_ = ref->feature_pool_->Clone();
   }
   if (ref->oblique_pool_ != nullptr) {
     merged->oblique_pool_ = ref->oblique_pool_->Clone();

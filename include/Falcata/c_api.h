@@ -4488,6 +4488,161 @@ FALCATA_C_EXPORT int FLC_CatCTRPoolToString(CatCTRPoolHandle pool_handle,
 FALCATA_C_EXPORT int FLC_CatCTRPoolFromString(const char* pool_str,
                                               CatCTRPoolHandle* out_pool);
 
+/*! \brief Handle to a fitted embedded FeaturePool (pairwise numeric interactions + group-by aggregations). */
+typedef void* FeaturePoolHandle;
+
+/*!
+ * \brief Fit a native C++ FeaturePool (top-K pairwise numeric interactions + fold-clean empirical-Bayes
+ *        group-by aggregations) and optionally transform training rows.
+ *
+ * If no candidate interaction or group-by pair exceeds the signal threshold, ``*out_pool`` is set to NULL
+ * and ``*out_num_cols`` is set to ``copy_orig ? ncol : 0`` without error.
+ *
+ * \param data Pointer to dense input matrix (``C_API_DTYPE_FLOAT32`` or ``C_API_DTYPE_FLOAT64``)
+ * \param data_type Data type of ``data`` (``C_API_DTYPE_FLOAT32`` or ``C_API_DTYPE_FLOAT64``)
+ * \param nrow Number of rows (> 0)
+ * \param ncol Number of input columns (> 0)
+ * \param is_row_major 1 if ``data`` is row-major, 0 if column-major
+ * \param num_cols Optional array of 0-based numeric column indices of length ``num_num_cols`` (nullable when 0)
+ * \param num_num_cols Number of numeric columns (>= 0)
+ * \param cat_cols Optional array of 0-based categorical column indices of length ``num_cat_cols`` (nullable when 0)
+ * \param num_cat_cols Number of categorical columns (>= 0)
+ * \param y Optional target values of length ``nrow`` for supervised interaction selection (nullable)
+ * \param num_classes Number of classes (1 for scalar regression/binary, >= 2 for multiclass ANOVA scoring)
+ * \param fold_ids Optional uint8 fold assignment array of length ``nrow`` for fold-clean OOF group-by stats (nullable)
+ * \param max_interactions Maximum number of pairwise numeric interaction features to emit (>= 0)
+ * \param max_groupby_pairs Maximum number of ``(cat, num)`` group-by pairs to emit (3 features each; >= 0)
+ * \param groupby_prior Positive empirical-Bayes shrinkage prior for group-by mean/std (> 0; e.g. 5.0)
+ * \param min_interaction_gain Minimum signal gain above main effects required to retain an interaction (>= 0)
+ * \param num_threads Number of OpenMP threads (<= 0 uses default)
+ * \param out_dtype Output data type (``C_API_DTYPE_FLOAT32`` or ``C_API_DTYPE_FLOAT64``)
+ * \param copy_orig Non-zero to write ``[input | generated]`` into ``out_buf``; 0 to write generated columns only
+ * \param out_buf Optional pre-allocated row-major output buffer (nullable for fit-only)
+ * \param out_buf_len Capacity of ``out_buf`` in elements (must be >= ``nrow * (*out_num_cols)`` when non-null)
+ * \param[out] out_num_cols Actual output column count written per row (nullable)
+ * \param[out] out_pool Output handle to newly allocated ``FeaturePoolHandle`` (NULL if 0 features selected)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_FeaturePoolFitTransform(const void* data,
+                                                 int data_type,
+                                                 int64_t nrow,
+                                                 int32_t ncol,
+                                                 int is_row_major,
+                                                 const int32_t* num_cols,
+                                                 int32_t num_num_cols,
+                                                 const int32_t* cat_cols,
+                                                 int32_t num_cat_cols,
+                                                 const double* y,
+                                                 int32_t num_classes,
+                                                 const uint8_t* fold_ids,
+                                                 int32_t max_interactions,
+                                                 int32_t max_groupby_pairs,
+                                                 double groupby_prior,
+                                                 double min_interaction_gain,
+                                                 int num_threads,
+                                                 int out_dtype,
+                                                 int copy_orig,
+                                                 void* out_buf,
+                                                 int64_t out_buf_len,
+                                                 int32_t* out_num_cols,
+                                                 FeaturePoolHandle* out_pool);
+
+/*!
+ * \brief Transform dense rows using a previously fitted ``FeaturePoolHandle`` on CPU.
+ * \param pool_handle Fitted pool handle returned by ``FLC_FeaturePoolFitTransform``
+ * \param data Pointer to dense input matrix (``C_API_DTYPE_FLOAT32`` or ``C_API_DTYPE_FLOAT64``)
+ * \param data_type Data type of ``data`` (``C_API_DTYPE_FLOAT32`` or ``C_API_DTYPE_FLOAT64``)
+ * \param nrow Number of rows
+ * \param ncol Number of columns (must be >= pool's ``num_input_features``)
+ * \param is_row_major 1 if ``data`` is row-major, 0 if column-major
+ * \param copy_orig Non-zero to write ``[input | generated]``; 0 to write generated columns only
+ * \param out_dtype Output data type (``C_API_DTYPE_FLOAT32`` or ``C_API_DTYPE_FLOAT64``)
+ * \param out Pre-allocated row-major output buffer
+ * \param out_len Capacity of ``out`` in elements (must be >= ``nrow * ((copy_orig ? num_in : 0) + num_gen)``)
+ * \param num_threads Number of OpenMP threads (<= 0 uses default)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_FeaturePoolTransform(FeaturePoolHandle pool_handle,
+                                              const void* data,
+                                              int data_type,
+                                              int64_t nrow,
+                                              int32_t ncol,
+                                              int is_row_major,
+                                              int copy_orig,
+                                              int out_dtype,
+                                              void* out,
+                                              int64_t out_len,
+                                              int num_threads);
+
+/*!
+ * \brief Query metadata of a ``FeaturePoolHandle``.
+ * \param pool_handle Fitted pool handle
+ * \param[out] out_num_input_features Number of input features expected by this pool (nullable)
+ * \param[out] out_num_generated_features Number of generated features appended by this pool (nullable)
+ * \param[out] out_num_interactions Number of pairwise numeric interaction features (nullable)
+ * \param[out] out_num_groupby Number of ``(cat, num)`` group-by specs (3 features each; nullable)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_FeaturePoolGetInfo(FeaturePoolHandle pool_handle,
+                                            int32_t* out_num_input_features,
+                                            int32_t* out_num_generated_features,
+                                            int32_t* out_num_interactions,
+                                            int32_t* out_num_groupby);
+
+/*!
+ * \brief Free a ``FeaturePoolHandle`` returned by ``FLC_FeaturePoolFitTransform`` or ``FLC_FeaturePoolFromString``.
+ * \param pool_handle Pool handle to free (NULL is a no-op)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_FeaturePoolFree(FeaturePoolHandle pool_handle);
+
+/*!
+ * \brief Attach (or clear when ``pool_handle`` is NULL) an embedded FeaturePool on a Booster.
+ *
+ * When composing pools, attach in reverse execution order: ObliquePool -> FeaturePool -> CatCTRPool.
+ *
+ * \param handle Booster handle
+ * \param pool_handle Fitted ``FeaturePoolHandle`` to attach, or NULL to detach
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_BoosterSetFeaturePool(BoosterHandle handle,
+                                               FeaturePoolHandle pool_handle);
+
+/*!
+ * \brief Query whether a Booster has an embedded FeaturePool.
+ * \param handle Booster handle
+ * \param[out] out_has_pool Set to 1 if attached, else 0 (nullable)
+ * \param[out] out_num_input_features Set to input feature count when attached, else 0 (nullable)
+ * \param[out] out_num_generated_features Set to generated feature count when attached, else 0 (nullable)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_BoosterHasFeaturePool(BoosterHandle handle,
+                                               int* out_has_pool,
+                                               int32_t* out_num_input_features,
+                                               int32_t* out_num_generated_features);
+
+/*!
+ * \brief Serialize a ``FeaturePoolHandle`` to a UTF-8 text string.
+ * \param pool_handle Fitted pool handle
+ * \param buffer_len Length of ``out_str`` buffer in bytes (0 to query required size)
+ * \param[out] out_len Required buffer length in bytes (including NUL terminator)
+ * \param[out] out_str Output buffer of length ``buffer_len`` (nullable when ``buffer_len == 0``)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_FeaturePoolToString(FeaturePoolHandle pool_handle,
+                                             int64_t buffer_len,
+                                             int64_t* out_len,
+                                             char* out_str);
+
+/*!
+ * \brief Deserialize a ``FeaturePoolHandle`` from UTF-8 text produced by ``FLC_FeaturePoolToString``.
+ * \param pool_str NUL-terminated UTF-8 string containing a ``feature_pool:`` section
+ * \param[out] out_pool Output handle to newly allocated ``FeaturePoolHandle``; free with ``FLC_FeaturePoolFree``
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_FeaturePoolFromString(const char* pool_str,
+                                               FeaturePoolHandle* out_pool);
+
 /*!
  * \brief Detect exact Tomek links (mutual opposite-class 1-NN pairs) on GPU or CPU.
  *

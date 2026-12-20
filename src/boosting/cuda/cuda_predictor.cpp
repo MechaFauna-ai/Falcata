@@ -4,6 +4,7 @@
  */
 #include "cuda_predictor.hpp"
 #include "../../io/cuda/cuda_cat_ctr_device.hpp"
+#include "../../io/cuda/cuda_feature_pool_device.hpp"
 #include "../../io/cuda/cuda_oblique_device.hpp"
 
 #ifdef USE_CUDA
@@ -582,6 +583,11 @@ class CUDAPredictor::Scratch {
    */
   void* Get(size_t bytes, int lane, cudaStream_t stream, int use = 0) {
     Lock();
+    if (use >= 4) {
+      // Track caller streams that touch persistent embedded-transform scratch so abnormal
+      // cleanup drains in-flight kernels before releasing scratch_mutex_.
+      RecordContribStream(stream);
+    }
     std::unique_ptr<CUDAVector<char>>& buf = owner_->scratch_[std::make_tuple(device_, lane, use)];
     if (buf == nullptr) {
       buf.reset(new CUDAVector<char>());
@@ -771,13 +777,14 @@ void CUDAPredictor::Invalidate() {
     std::lock_guard<std::mutex> lock(mutex_);
     forests_.clear();
     cat_ctr_pools_.clear();
+    feature_pools_.clear();
     oblique_pools_.clear();
   }
-  // Release cached global TreeSHAP / oblique / CatCTR scratch when the model changes.
+  // Release cached global TreeSHAP / oblique / CatCTR / FeaturePool scratch when the model changes.
   std::lock_guard<std::mutex> scratch_lock(scratch_mutex_);
   for (auto& kv : scratch_) {
     const int use = std::get<2>(kv.first);
-    if ((use == 3 || use == 4 || use == 5) && kv.second != nullptr) {
+    if ((use == 3 || use == 4 || use == 5 || use == 6) && kv.second != nullptr) {
       kv.second->Clear();
     }
   }
@@ -846,6 +853,19 @@ std::shared_ptr<const CUDADeviceCatCTRPool> CUDAPredictor::GetCatCTRPool(const B
   auto& slot = cat_ctr_pools_[device_id];
   if (slot == nullptr) {
     slot = std::make_shared<const CUDADeviceCatCTRPool>(*host_pool, device_id);
+  }
+  return slot;
+}
+
+std::shared_ptr<const CUDADeviceFeaturePool> CUDAPredictor::GetFeaturePool(const Boosting* boosting, int device_id) {
+  const EmbeddedFeaturePool* host_pool = boosting->GetFeaturePool();
+  if (host_pool == nullptr) {
+    return nullptr;
+  }
+  std::lock_guard<std::mutex> lock(mutex_);
+  auto& slot = feature_pools_[device_id];
+  if (slot == nullptr) {
+    slot = std::make_shared<const CUDADeviceFeaturePool>(*host_pool, device_id);
   }
   return slot;
 }
@@ -1690,20 +1710,34 @@ void CUDAPredictor::Predict(const Boosting* boosting, const Boosting::PredictRan
   }
   stats->forest_bytes = forest->Bytes();
   std::shared_ptr<const CUDADeviceCatCTRPool> dev_cat_ctr = GetCatCTRPool(boosting, device_id);
+  std::shared_ptr<const CUDADeviceFeaturePool> dev_fp = GetFeaturePool(boosting, device_id);
   std::shared_ptr<const CUDADeviceObliquePool> dev_oblique = GetObliquePool(boosting, device_id);
   const int32_t ctr_cols = (dev_cat_ctr != nullptr)
                                ? (dev_cat_ctr->num_raw_features() + dev_cat_ctr->num_ctr_features())
                                : req.num_col;
+  const int32_t fp_cols = (dev_fp != nullptr)
+                              ? dev_fp->total_augmented_features()
+                              : ctr_cols;
   const int32_t aug_cols = (dev_oblique != nullptr)
                                ? dev_oblique->total_augmented_features()
-                               : ctr_cols;
+                               : fp_cols;
   if (dev_cat_ctr != nullptr) {
-    const int32_t expected_ctr_out = (dev_oblique != nullptr) ? dev_oblique->num_raw_features() : view.num_feature;
+    const int32_t expected_ctr_out =
+        (dev_fp != nullptr) ? dev_fp->num_input_features()
+                            : ((dev_oblique != nullptr) ? dev_oblique->num_raw_features() : view.num_feature);
     if (ctr_cols != expected_ctr_out) {
       Log::Fatal("CUDA predictor: embedded CatCTR augmented features (%d) does not match expected (%d)",
                  ctr_cols, expected_ctr_out);
     }
     stats->forest_bytes += dev_cat_ctr->Bytes();
+  }
+  if (dev_fp != nullptr) {
+    const int32_t expected_fp_out = (dev_oblique != nullptr) ? dev_oblique->num_raw_features() : view.num_feature;
+    if (fp_cols != expected_fp_out) {
+      Log::Fatal("CUDA predictor: embedded FeaturePool augmented features (%d) does not match expected (%d)",
+                 fp_cols, expected_fp_out);
+    }
+    stats->forest_bytes += dev_fp->Bytes();
   }
   if (dev_oblique != nullptr) {
     stats->forest_bytes += dev_oblique->Bytes();
@@ -1740,12 +1774,14 @@ void CUDAPredictor::Predict(const Boosting* boosting, const Boosting::PredictRan
 
   if (req.on_device) {
     cudaStream_t stream = req.stream;
-    if (dev_cat_ctr != nullptr || dev_oblique != nullptr) {
+    if (dev_cat_ctr != nullptr || dev_fp != nullptr || dev_oblique != nullptr) {
       const size_t ctr_row_bytes =
           (dev_cat_ctr != nullptr) ? (std::max<size_t>(1, static_cast<size_t>(ctr_cols)) * elem) : size_t(0);
+      const size_t fp_row_bytes =
+          (dev_fp != nullptr) ? (std::max<size_t>(1, static_cast<size_t>(fp_cols)) * elem) : size_t(0);
       const size_t ob_row_bytes =
           (dev_oblique != nullptr) ? (std::max<size_t>(1, static_cast<size_t>(aug_cols)) * elem) : size_t(0);
-      const size_t total_aug_row_bytes = std::max<size_t>(1, ctr_row_bytes + ob_row_bytes);
+      const size_t total_aug_row_bytes = std::max<size_t>(1, ctr_row_bytes + fp_row_bytes + ob_row_bytes);
       constexpr size_t kMaxDeviceObliqueChunkBytes = size_t(128) << 20;
       int64_t dev_chunk_rows = std::max<int64_t>(
           1, std::min<int64_t>(req.num_row,
@@ -1758,6 +1794,12 @@ void CUDAPredictor::Predict(const Boosting* boosting, const Boosting::PredictRan
         const size_t ctr_bytes = static_cast<size_t>(dev_chunk_rows) * ctr_row_bytes + 1;
         ctr_buf = reinterpret_cast<char*>(scratch.Get(ctr_bytes, 0, stream, 5));
         stats->scratch_bytes += static_cast<int64_t>(ctr_bytes);
+      }
+      char* fp_buf = nullptr;
+      if (dev_fp != nullptr) {
+        const size_t fp_bytes = static_cast<size_t>(dev_chunk_rows) * fp_row_bytes + 1;
+        fp_buf = reinterpret_cast<char*>(scratch.Get(fp_bytes, 0, stream, 6));
+        stats->scratch_bytes += static_cast<int64_t>(fp_bytes);
       }
       char* aug_buf = nullptr;
       if (dev_oblique != nullptr) {
@@ -1791,6 +1833,13 @@ void CUDAPredictor::Predict(const Boosting* boosting, const Boosting::PredictRan
                                             ctr_buf, stream);
           stage_in = ctr_buf;
           stage_rs = ctr_cols;
+          stage_cs = 1;
+        }
+        if (dev_fp != nullptr) {
+          LaunchEmbeddedFeaturePoolTransformCUDA(*dev_fp, stage_in, req.data_type, nr, stage_rs, stage_cs,
+                                                 fp_buf, stream);
+          stage_in = fp_buf;
+          stage_rs = fp_cols;
           stage_cs = 1;
         }
         if (dev_oblique != nullptr) {
@@ -1871,9 +1920,11 @@ void CUDAPredictor::Predict(const Boosting* boosting, const Boosting::PredictRan
   const size_t raw_in_row_bytes = std::max<size_t>(1, static_cast<size_t>(req.num_col)) * elem;
   const size_t ctr_in_row_bytes =
       (dev_cat_ctr != nullptr) ? (static_cast<size_t>(ctr_cols) * elem) : size_t(0);
+  const size_t fp_in_row_bytes =
+      (dev_fp != nullptr) ? (static_cast<size_t>(fp_cols) * elem) : size_t(0);
   const size_t aug_in_row_bytes =
       (dev_oblique != nullptr) ? (static_cast<size_t>(aug_cols) * elem) : size_t(0);
-  const size_t row_bytes = raw_in_row_bytes + ctr_in_row_bytes + aug_in_row_bytes + num_output * out_elem;
+  const size_t row_bytes = raw_in_row_bytes + ctr_in_row_bytes + fp_in_row_bytes + aug_in_row_bytes + num_output * out_elem;
   // two chunks in flight: the next chunk is copied while the kernel runs on the current one; an input of at most
   // 32 MiB is one chunk without asking the device for its free memory
   size_t budget = size_t(32) << 20;
@@ -1891,6 +1942,7 @@ void CUDAPredictor::Predict(const Boosting* boosting, const Boosting::PredictRan
   // the chunk buffers and streams are the predictor's, kept across calls (no allocation per call)
   char* in_buf[2] = {};
   char* ctr_buf[2] = {};
+  char* fp_buf[2] = {};
   char* aug_buf[2] = {};
   char* out_buf[2] = {};
   cudaStream_t streams[2] = {};
@@ -1912,6 +1964,11 @@ void CUDAPredictor::Predict(const Boosting* boosting, const Boosting::PredictRan
       const size_t ctr_bytes = static_cast<size_t>(chunk_rows) * static_cast<size_t>(ctr_cols) * elem + 1;
       ctr_buf[l] = reinterpret_cast<char*>(scratch.Get(ctr_bytes, l, streams[l], 5));
       stats->scratch_bytes += static_cast<int64_t>(ctr_bytes);
+    }
+    if (dev_fp != nullptr) {
+      const size_t fp_bytes = static_cast<size_t>(chunk_rows) * static_cast<size_t>(fp_cols) * elem + 1;
+      fp_buf[l] = reinterpret_cast<char*>(scratch.Get(fp_bytes, l, streams[l], 6));
+      stats->scratch_bytes += static_cast<int64_t>(fp_bytes);
     }
     if (dev_oblique != nullptr) {
       const size_t aug_bytes = static_cast<size_t>(chunk_rows) * static_cast<size_t>(aug_cols) * elem + 1;
@@ -1991,6 +2048,14 @@ void CUDAPredictor::Predict(const Boosting* boosting, const Boosting::PredictRan
       score_in = ctr_buf[l];
       score_cols = ctr_cols;
       score_rs = ctr_cols;
+      score_cs = 1;
+    }
+    if (dev_fp != nullptr) {
+      LaunchEmbeddedFeaturePoolTransformCUDA(*dev_fp, score_in, req.data_type, nr, score_rs, score_cs,
+                                             fp_buf[l], stream);
+      score_in = fp_buf[l];
+      score_cols = fp_cols;
+      score_rs = fp_cols;
       score_cs = 1;
     }
     if (dev_oblique != nullptr) {
@@ -2244,6 +2309,7 @@ void CUDAPredictor::PredictMany(const std::vector<CUDAPredictJob>& jobs, const C
     }
     if (common.deterministic || view.vector_leaf || job.range.num_iteration == 0 ||
         job.boosting->GetCatCTRPool() != nullptr ||
+        job.boosting->GetFeaturePool() != nullptr ||
         job.boosting->GetObliquePool() != nullptr ||
         job.early_stop.IsActive(job.range.num_iteration)) {
       solo.push_back(i);

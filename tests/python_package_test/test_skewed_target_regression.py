@@ -125,6 +125,8 @@ def test_diverse_ensemble_skewed_target_end_to_end(device_type):
         "nfold": 3,
         "include_oblique": False,
         "include_linear_trees": False,
+        "feature_interactions": False,
+        "groupby_aggs": False,
         "num_boost_round": 250,
         "early_stopping_rounds": 25,
         "base_params": {"num_threads": 2} if is_cpu else {},

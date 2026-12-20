@@ -123,6 +123,10 @@ class GBDT : public GBDTBase {
         (cat_ctr_pool_ != nullptr && *other_gbdt->cat_ctr_pool_ != *cat_ctr_pool_)) {
       Log::Fatal("Cannot merge models with incompatible embedded CatCTR pools");
     }
+    if ((other_gbdt->feature_pool_ == nullptr) != (feature_pool_ == nullptr) ||
+        (feature_pool_ != nullptr && *other_gbdt->feature_pool_ != *feature_pool_)) {
+      Log::Fatal("Cannot merge models with incompatible embedded FeaturePools");
+    }
     if ((other_gbdt->oblique_pool_ == nullptr) != (oblique_pool_ == nullptr) ||
         (oblique_pool_ != nullptr && *other_gbdt->oblique_pool_ != *oblique_pool_)) {
       Log::Fatal("Cannot merge models with incompatible embedded oblique pools");
@@ -755,15 +759,45 @@ class GBDT : public GBDTBase {
   void SetCatCTRPool(std::unique_ptr<EmbeddedCatCTRPool> pool) override {
     if (pool != nullptr) {
       const int32_t expected_out =
-          (oblique_pool_ != nullptr) ? oblique_pool_->num_raw_features : (max_feature_idx_ + 1);
+          (feature_pool_ != nullptr)
+              ? feature_pool_->num_input_features
+              : ((oblique_pool_ != nullptr) ? oblique_pool_->num_raw_features : (max_feature_idx_ + 1));
       pool->ValidateAndPrepare(expected_out);
       if (pool->TotalAugmentedFeatures() != expected_out) {
         Log::Fatal("EmbeddedCatCTRPool: augmented features (%d) must equal expected feature count (%d)"
-                   " (when composing with an embedded oblique pool, attach the oblique pool first)",
+                   " (attach pools in reverse execution order: ObliquePool -> FeaturePool -> CatCTRPool)",
                    pool->TotalAugmentedFeatures(), expected_out);
       }
     }
     cat_ctr_pool_ = std::move(pool);
+  }
+
+  const EmbeddedFeaturePool* GetFeaturePool() const override { return feature_pool_.get(); }
+
+  void SetFeaturePool(std::unique_ptr<EmbeddedFeaturePool> pool) override {
+    if (pool != nullptr) {
+      const int32_t expected_out =
+          (oblique_pool_ != nullptr) ? oblique_pool_->num_raw_features : (max_feature_idx_ + 1);
+      pool->ValidateAndPrepare(expected_out);
+      if (pool->TotalAugmentedFeatures() != expected_out) {
+        Log::Fatal("EmbeddedFeaturePool: augmented features (%d) must equal expected feature count (%d)"
+                   " (when composing with an oblique pool, attach the oblique pool first)",
+                   pool->TotalAugmentedFeatures(), expected_out);
+      }
+      if (cat_ctr_pool_ != nullptr && pool->num_input_features != cat_ctr_pool_->TotalAugmentedFeatures()) {
+        Log::Fatal("EmbeddedFeaturePool: num_input_features (%d) must equal embedded CatCTR pool augmented features (%d)",
+                   pool->num_input_features, cat_ctr_pool_->TotalAugmentedFeatures());
+      }
+    } else if (cat_ctr_pool_ != nullptr) {
+      const int32_t expected_ctr_out =
+          (oblique_pool_ != nullptr) ? oblique_pool_->num_raw_features : (max_feature_idx_ + 1);
+      if (cat_ctr_pool_->TotalAugmentedFeatures() != expected_ctr_out) {
+        Log::Fatal("Cannot clear embedded FeaturePool while embedded CatCTR pool augmented features (%d) "
+                   "do not match expected feature count (%d)",
+                   cat_ctr_pool_->TotalAugmentedFeatures(), expected_ctr_out);
+      }
+    }
+    feature_pool_ = std::move(pool);
   }
 
   const EmbeddedObliquePool* GetObliquePool() const override { return oblique_pool_.get(); }
@@ -771,11 +805,20 @@ class GBDT : public GBDTBase {
   void SetObliquePool(std::unique_ptr<EmbeddedObliquePool> pool) override {
     if (pool != nullptr) {
       pool->ValidateAndPrepare(max_feature_idx_ + 1);
-      if (cat_ctr_pool_ != nullptr && pool->num_raw_features != cat_ctr_pool_->TotalAugmentedFeatures()) {
+      if (feature_pool_ != nullptr && pool->num_raw_features != feature_pool_->TotalAugmentedFeatures()) {
+        Log::Fatal("EmbeddedObliquePool: num_raw_features (%d) must equal embedded FeaturePool augmented features (%d)",
+                   pool->num_raw_features, feature_pool_->TotalAugmentedFeatures());
+      } else if (feature_pool_ == nullptr && cat_ctr_pool_ != nullptr &&
+                 pool->num_raw_features != cat_ctr_pool_->TotalAugmentedFeatures()) {
         Log::Fatal("EmbeddedObliquePool: num_raw_features (%d) must equal embedded CatCTR pool augmented features (%d)",
                    pool->num_raw_features, cat_ctr_pool_->TotalAugmentedFeatures());
       }
-    } else if (cat_ctr_pool_ != nullptr && cat_ctr_pool_->TotalAugmentedFeatures() != max_feature_idx_ + 1) {
+    } else if (feature_pool_ != nullptr && feature_pool_->TotalAugmentedFeatures() != max_feature_idx_ + 1) {
+      Log::Fatal("Cannot clear embedded oblique pool while embedded FeaturePool augmented features (%d) "
+                 "do not match model feature count (%d)",
+                 feature_pool_->TotalAugmentedFeatures(), max_feature_idx_ + 1);
+    } else if (feature_pool_ == nullptr && cat_ctr_pool_ != nullptr &&
+               cat_ctr_pool_->TotalAugmentedFeatures() != max_feature_idx_ + 1) {
       Log::Fatal("Cannot clear embedded oblique pool while embedded CatCTR pool augmented features (%d) "
                  "do not match model feature count (%d)",
                  cat_ctr_pool_->TotalAugmentedFeatures(), max_feature_idx_ + 1);
@@ -1082,6 +1125,7 @@ class GBDT : public GBDTBase {
   Json forced_splits_json_;
   bool linear_tree_;
   std::unique_ptr<EmbeddedCatCTRPool> cat_ctr_pool_;
+  std::unique_ptr<EmbeddedFeaturePool> feature_pool_;
   std::unique_ptr<EmbeddedObliquePool> oblique_pool_;
   friend struct Compressor::GBDTAccess;
   std::unique_ptr<SampleStrategy> data_sample_strategy_;

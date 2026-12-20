@@ -958,7 +958,7 @@ std::string CompressLosslessEncoding(
   out.append(leaf_payload);
 
   int64_t pool_trailer_bytes = 0;
-  if (gbdt.GetCatCTRPool() != nullptr || gbdt.GetObliquePool() != nullptr) {
+  if (gbdt.GetCatCTRPool() != nullptr || gbdt.GetFeaturePool() != nullptr || gbdt.GetObliquePool() != nullptr) {
     EmbeddedFeatureTransform xform;
     xform.InitFromBoosting(gbdt, static_cast<int32_t>(num_features));
     const std::string pool_raw = xform.SerializeTextSection();
@@ -1309,9 +1309,12 @@ std::unique_ptr<GBDT> DecompressLosslessEncoding(
     }
     EmbeddedFeatureTransform xform = EmbeddedFeatureTransform::DeserializeTextSection(
         pool_text, static_cast<int32_t>(num_features));
-    // ObliquePool must be attached before CatCTRPool when both are present.
+    // Attach in reverse execution order: ObliquePool -> FeaturePool -> CatCTRPool.
     if (xform.oblique_pool != nullptr) {
       out->SetObliquePool(std::move(xform.oblique_pool));
+    }
+    if (xform.feature_pool != nullptr) {
+      out->SetFeaturePool(std::move(xform.feature_pool));
     }
     if (xform.cat_ctr_pool != nullptr) {
       out->SetCatCTRPool(std::move(xform.cat_ctr_pool));

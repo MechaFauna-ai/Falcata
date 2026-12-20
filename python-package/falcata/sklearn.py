@@ -1461,6 +1461,9 @@ class FalcataModel(_FalcataModelBase):
         ctr_info = self._Booster.cat_ctr_pool_info() if self._Booster is not None else None
         if ctr_info is not None:
             return ctr_info[0]
+        fp_info = self._Booster.feature_pool_info() if self._Booster is not None else None
+        if fp_info is not None:
+            return fp_info[0]
         pool_info = self._Booster.oblique_pool_info() if self._Booster is not None else None
         return pool_info[0] if pool_info is not None else self._n_features
 
@@ -1472,6 +1475,9 @@ class FalcataModel(_FalcataModelBase):
         ctr_info = self._Booster.cat_ctr_pool_info() if self._Booster is not None else None
         if ctr_info is not None:
             return ctr_info[0]
+        fp_info = self._Booster.feature_pool_info() if self._Booster is not None else None
+        if fp_info is not None:
+            return fp_info[0]
         pool_info = self._Booster.oblique_pool_info() if self._Booster is not None else None
         return pool_info[0] if pool_info is not None else self._n_features_in
 

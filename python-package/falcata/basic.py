@@ -2573,6 +2573,13 @@ class _InnerPredictor:
         return out_has.value != 0
 
     @property
+    def has_feature_pool(self) -> bool:
+        """Return True if this predictor has an embedded FeaturePool."""
+        out_has = ctypes.c_int(0)
+        _safe_call(_LIB.FLC_BoosterHasFeaturePool(self._handle, ctypes.byref(out_has), None, None))
+        return out_has.value != 0
+
+    @property
     def has_oblique_pool(self) -> bool:
         """Return True if this predictor has an embedded oblique projection pool."""
         out_has = ctypes.c_int(0)
@@ -7892,6 +7899,11 @@ class Booster:
                 "refit() is not supported directly on a Booster with an embedded CatCTR pool; "
                 "call clear_cat_ctr_pool(), refit on the transformed features, and re-attach with set_cat_ctr_pool()."
             )
+        if self.has_feature_pool:
+            raise FalcataError(
+                "refit() is not supported directly on a Booster with an embedded FeaturePool; "
+                "call clear_feature_pool(), refit on the transformed features, and re-attach with set_feature_pool()."
+            )
         if self.has_oblique_pool:
             raise FalcataError(
                 "refit() is not supported directly on a Booster with an embedded oblique pool; "
@@ -8119,6 +8131,61 @@ class Booster:
     def clear_cat_ctr_pool(self) -> "Booster":
         """Remove any embedded CatBoost CTR pool from this Booster."""
         _safe_call(_LIB.FLC_BoosterSetCatCTRPool(self._handle, ctypes.c_void_p(0)))
+        self._clear_fast_predict_cache()
+        return self
+
+    @property
+    def has_feature_pool(self) -> bool:
+        """Whether this Booster has an embedded native FeaturePool (interactions + group-by aggregations)."""
+        has_pool = ctypes.c_int(0)
+        _safe_call(_LIB.FLC_BoosterHasFeaturePool(self._handle, ctypes.byref(has_pool), None, None))
+        return bool(has_pool.value)
+
+    def feature_pool_info(self) -> Optional[Tuple[int, int]]:
+        """Return ``(num_input_features, num_generated_features)`` if a FeaturePool is embedded, else ``None``."""
+        has_pool = ctypes.c_int(0)
+        num_in = ctypes.c_int32(0)
+        num_gen = ctypes.c_int32(0)
+        _safe_call(
+            _LIB.FLC_BoosterHasFeaturePool(
+                self._handle,
+                ctypes.byref(has_pool),
+                ctypes.byref(num_in),
+                ctypes.byref(num_gen),
+            )
+        )
+        if not has_pool.value:
+            return None
+        return (int(num_in.value), int(num_gen.value))
+
+    def set_feature_pool(self, pool: Any) -> "Booster":
+        """Embed a fitted ``FeaturePool`` natively inside this C++ Booster.
+
+        When composing multiple embedded pools, attach them in reverse execution order:
+        ``set_oblique_pool()`` -> ``set_feature_pool()`` -> ``set_cat_ctr_pool()``.
+        """
+        if pool is not None:
+            from .feature_pool import FeaturePool  # noqa: PLC0415
+
+            if not isinstance(pool, FeaturePool):
+                raise TypeError(f"pool must be a FeaturePool or None, got {type(pool).__name__}")
+            handle = pool._handle
+            if handle is None:
+                raise FalcataError("FeaturePool must be fitted before attaching to a Booster.")
+        else:
+            handle = None
+        _safe_call(
+            _LIB.FLC_BoosterSetFeaturePool(
+                self._handle,
+                handle if handle is not None else ctypes.c_void_p(0),
+            )
+        )
+        self._clear_fast_predict_cache()
+        return self
+
+    def clear_feature_pool(self) -> "Booster":
+        """Remove any embedded FeaturePool from this Booster."""
+        _safe_call(_LIB.FLC_BoosterSetFeaturePool(self._handle, ctypes.c_void_p(0)))
         self._clear_fast_predict_cache()
         return self
 

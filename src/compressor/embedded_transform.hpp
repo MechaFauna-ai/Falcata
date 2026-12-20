@@ -12,6 +12,7 @@
 
 #include <Falcata/boosting.h>
 #include <Falcata/cat_ctr_pool.h>
+#include <Falcata/feature_pool.h>
 #include <Falcata/oblique_pool.h>
 #include <Falcata/utils/common.h>
 #include <Falcata/utils/log.h>
@@ -31,14 +32,19 @@ namespace Compressor {
 struct EmbeddedFeatureTransform {
   int32_t augmented_num_features = 0;
   std::unique_ptr<EmbeddedCatCTRPool> cat_ctr_pool;
+  std::unique_ptr<EmbeddedFeaturePool> feature_pool;
   std::unique_ptr<EmbeddedObliquePool> oblique_pool;
 
   void InitFromBoosting(const Boosting& boosting, int32_t aug_features) {
     augmented_num_features = aug_features;
     cat_ctr_pool.reset();
+    feature_pool.reset();
     oblique_pool.reset();
     if (const EmbeddedCatCTRPool* ctr = boosting.GetCatCTRPool()) {
       cat_ctr_pool.reset(new EmbeddedCatCTRPool(*ctr));
+    }
+    if (const EmbeddedFeaturePool* fp = boosting.GetFeaturePool()) {
+      feature_pool.reset(new EmbeddedFeaturePool(*fp));
     }
     if (const EmbeddedObliquePool* obq = boosting.GetObliquePool()) {
       oblique_pool.reset(new EmbeddedObliquePool(*obq));
@@ -46,12 +52,15 @@ struct EmbeddedFeatureTransform {
   }
 
   bool HasTransform() const {
-    return cat_ctr_pool != nullptr || oblique_pool != nullptr;
+    return cat_ctr_pool != nullptr || feature_pool != nullptr || oblique_pool != nullptr;
   }
 
   int32_t ExpectedRawFeatures() const {
     if (cat_ctr_pool != nullptr) {
       return cat_ctr_pool->num_raw_features;
+    }
+    if (feature_pool != nullptr) {
+      return feature_pool->num_input_features;
     }
     if (oblique_pool != nullptr) {
       return oblique_pool->num_raw_features;
@@ -87,6 +96,9 @@ struct EmbeddedFeatureTransform {
     if (cat_ctr_pool != nullptr) {
       cat_ctr_pool->ComputeCTRRowFloat(aug_row, aug_row + cat_ctr_pool->num_raw_features);
     }
+    if (feature_pool != nullptr) {
+      feature_pool->ComputeFeaturesRowFloat(aug_row, aug_row + feature_pool->num_input_features);
+    }
     if (oblique_pool != nullptr) {
       oblique_pool->ComputeProjectionsRow(aug_row, aug_row + oblique_pool->num_raw_features);
     }
@@ -97,6 +109,9 @@ struct EmbeddedFeatureTransform {
     std::memcpy(aug_row, in_row, static_cast<size_t>(raw_f) * sizeof(double));
     if (cat_ctr_pool != nullptr) {
       cat_ctr_pool->ComputeCTRRow(aug_row, aug_row + cat_ctr_pool->num_raw_features);
+    }
+    if (feature_pool != nullptr) {
+      feature_pool->ComputeFeaturesRow(aug_row, aug_row + feature_pool->num_input_features);
     }
     if (oblique_pool != nullptr) {
       oblique_pool->ComputeProjectionsRow(aug_row, aug_row + oblique_pool->num_raw_features);
@@ -158,6 +173,9 @@ struct EmbeddedFeatureTransform {
     if (cat_ctr_pool != nullptr) {
       cat_ctr_pool->AppendToModelString(&out);
     }
+    if (feature_pool != nullptr) {
+      feature_pool->AppendToModelString(&out);
+    }
     if (oblique_pool != nullptr) {
       oblique_pool->AppendToModelString(&out);
     }
@@ -168,11 +186,13 @@ struct EmbeddedFeatureTransform {
                                                          int32_t aug_features) {
     EmbeddedFeatureTransform xform;
     xform.augmented_num_features = aug_features;
-    enum { kNone = 0, kOblique = 1, kCatCTR = 2 } section = kNone;
+    enum { kNone = 0, kOblique = 1, kCatCTR = 2, kFeaturePool = 3 } section = kNone;
     bool saw_oblique = false, closed_oblique = false;
     bool saw_cat_ctr = false, closed_cat_ctr = false;
+    bool saw_feature_pool = false, closed_feature_pool = false;
     std::vector<std::string> oblique_lines;
     std::vector<std::string> cat_ctr_lines;
+    std::vector<std::string> feature_pool_lines;
 
     const char* p = text.data();
     const char* end = p + text.size();
@@ -193,6 +213,12 @@ struct EmbeddedFeatureTransform {
             }
             saw_cat_ctr = true;
             section = kCatCTR;
+          } else if (line == "feature_pool:") {
+            if (saw_feature_pool) {
+              Log::Fatal("EmbeddedFeatureTransform: duplicate feature_pool section.");
+            }
+            saw_feature_pool = true;
+            section = kFeaturePool;
           }
         } else if (section == kOblique) {
           if (line == "end of oblique_pool") {
@@ -208,6 +234,13 @@ struct EmbeddedFeatureTransform {
           } else {
             cat_ctr_lines.push_back(std::move(line));
           }
+        } else if (section == kFeaturePool) {
+          if (line == "end of feature_pool") {
+            closed_feature_pool = true;
+            section = kNone;
+          } else {
+            feature_pool_lines.push_back(std::move(line));
+          }
         }
       }
       p += line_len;
@@ -220,12 +253,26 @@ struct EmbeddedFeatureTransform {
       }
       xform.oblique_pool = EmbeddedObliquePool::ParseFromLines(oblique_lines, aug_features);
     }
+    if (saw_feature_pool) {
+      if (!closed_feature_pool) {
+        Log::Fatal("EmbeddedFeatureTransform: unterminated feature_pool section.");
+      }
+      const int32_t expected_fp_out =
+          (xform.oblique_pool != nullptr) ? xform.oblique_pool->num_raw_features : aug_features;
+      xform.feature_pool = EmbeddedFeaturePool::ParseFromLines(feature_pool_lines, expected_fp_out);
+      if (xform.feature_pool->TotalAugmentedFeatures() != expected_fp_out) {
+        Log::Fatal("EmbeddedFeatureTransform: feature_pool augmented features (%d) != expected (%d).",
+                   xform.feature_pool->TotalAugmentedFeatures(), expected_fp_out);
+      }
+    }
     if (saw_cat_ctr) {
       if (!closed_cat_ctr) {
         Log::Fatal("EmbeddedFeatureTransform: unterminated cat_ctr_pool section.");
       }
       const int32_t expected_ctr_out =
-          (xform.oblique_pool != nullptr) ? xform.oblique_pool->num_raw_features : aug_features;
+          (xform.feature_pool != nullptr)
+              ? xform.feature_pool->num_input_features
+              : ((xform.oblique_pool != nullptr) ? xform.oblique_pool->num_raw_features : aug_features);
       xform.cat_ctr_pool = EmbeddedCatCTRPool::ParseFromLines(cat_ctr_lines, expected_ctr_out);
       if (xform.cat_ctr_pool->TotalAugmentedFeatures() != expected_ctr_out) {
         Log::Fatal("EmbeddedFeatureTransform: cat_ctr_pool augmented features (%d) != expected (%d).",

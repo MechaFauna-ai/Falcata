@@ -197,12 +197,15 @@ def _extract_booster_and_transform(model: Any) -> Tuple[Booster, Optional[Callab
         bst = _truncate_booster_to_best_iteration(model.to_booster())
         pre_fn: Optional[Callable[[Any], Any]] = None
         has_native_ctr = getattr(bst, "has_cat_ctr_pool", False)
+        has_native_fp = getattr(bst, "has_feature_pool", False)
         has_native_ob = getattr(bst, "has_oblique_pool", False)
         need_py_ctr = (not has_native_ctr) and getattr(model, "cat_ctr_pool_", None) is not None
+        need_py_fp = (not has_native_fp) and getattr(model, "feature_pool_", None) is not None
         need_py_ob = (not has_native_ob) and getattr(model, "oblique_pool_", None) is not None
-        if need_py_ctr or need_py_ob:
+        if need_py_ctr or need_py_fp or need_py_ob:
             needs_transform = (
                 need_py_ctr
+                or need_py_fp
                 or getattr(model, "selected_uses_oblique_", False)
                 or (bst.num_feature() > getattr(model, "_n_raw_features", bst.num_feature()))
             )
