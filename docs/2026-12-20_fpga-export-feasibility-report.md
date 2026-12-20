@@ -27,7 +27,7 @@ A complete, vendor-neutral Verilog-2001 exporter (`src/fpga/` + C ABI `falcata_e
 ## 2. What Was Implemented & Verified
 
 ### Implemented Surface
-- **IR & Verilog-2001 Exporter** ([`src/fpga/fpga_ir.hpp`](../src/fpga/fpga_ir.hpp), [`src/fpga/fpga_ir.cpp`](../src/fpga/fpga_ir.cpp), [`src/fpga/fpga_export.hpp`](../src/fpga/fpga_export.hpp), [`src/fpga/fpga_export.cpp`](../src/fpga/fpga_export.cpp)):
+- **IR & Verilog-2001 Exporter** ([`src/fpga/fpga_ir.hpp`](https://github.com/MechaFauna-ai/Falcata/blob/master/src/fpga/fpga_ir.hpp), [`src/fpga/fpga_ir.cpp`](https://github.com/MechaFauna-ai/Falcata/blob/master/src/fpga/fpga_ir.cpp), [`src/fpga/fpga_export.hpp`](https://github.com/MechaFauna-ai/Falcata/blob/master/src/fpga/fpga_export.hpp), [`src/fpga/fpga_export.cpp`](https://github.com/MechaFauna-ai/Falcata/blob/master/src/fpga/fpga_export.cpp)):
   - Axis-aligned numeric splits with exact IEEE-754 float32 order-key mapping (`x_key = sign ? ~bits : (bits ^ 0x80000000)`, `-0.0` normalized to `+0.0`, `|x| <= 1e-35f` exact `0x0554ad2e` zero-missing parity).
   - Pre-binned 8-bit input mode (`input="binned"`) exporting exact float32 bin-edge tables (`model_meta.json` and `bin_feature()` in `falcata_model_ref.h`).
   - Missing values (`MissingType::NaN`, `MissingType::Zero`, `MissingType::None`) with learned per-node default directions.
@@ -38,12 +38,12 @@ A complete, vendor-neutral Verilog-2001 exporter (`src/fpga/` + C ABI `falcata_e
   - Optional credit-controlled **AXI4-Stream wrapper** (`falcata_model_axis.v`) with an internal output FIFO that guarantees zero dropped results under arbitrary `m_axis_tready` backpressure.
   - Self-contained output directory: `rtl/`, `ref/falcata_model_ref.h`, `ref/check_ref.cpp`, `tb/tb_model.sv`, `tb/vectors.hex`, `tb/expected.hex`, `tb/expected_leaves.hex`, `sim/Makefile` (Verilator + Icarus), `syn/vivado.tcl`, `syn/quartus.tcl`, `syn/yosys_nextpnr.sh` (XC7 / ECP5 / Gowin Tang Nano 20K + 4-pin OOC harness), `report.json`, and `model_meta.json`.
   - Clean refusal on unsupported model types (oblique/linear trees, unknown split/missing types, invalid option types or target strings).
-- **C ABI & Python API:** `FLC_BoosterExportFpga` / `falcata_export_fpga` in [`include/Falcata/c_api.h`](../include/Falcata/c_api.h) & [`src/c_api_fpga.cpp`](../src/c_api_fpga.cpp) (thread-safe `SHARED_LOCK` in `Booster::ExportFpga`), wrapped in [`python-package/falcata/fpga.py`](../python-package/falcata/fpga.py) as `model.export_fpga(...)`.
+- **C ABI & Python API:** `FLC_BoosterExportFpga` / `falcata_export_fpga` in [`include/Falcata/c_api.h`](https://github.com/MechaFauna-ai/Falcata/blob/master/include/Falcata/c_api.h) & [`src/c_api_fpga.cpp`](https://github.com/MechaFauna-ai/Falcata/blob/master/src/c_api_fpga.cpp) (thread-safe `SHARED_LOCK` in `Booster::ExportFpga`), wrapped in [`python-package/falcata/fpga.py`](https://github.com/MechaFauna-ai/Falcata/blob/master/python-package/falcata/fpga.py) as `model.export_fpga(...)`.
 - **Tests, Fuzzing & CI:**
-  - 16 Python integration tests in [`tests/python_package_test/test_fpga_export.py`](../tests/python_package_test/test_fpga_export.py) (regression, binary, multiclass + argmax, NaN/Zero/None missing, categorical bitsets, Random Forest, pre-binned, `reload="leaves"` with exact score-delta verification, AXI4-Stream 75% backpressure simulation, cancelling `+100/-100` adder-width test, negative `start_iteration` / unknown-option / bad-target / oblique-refusal checks, and live `nextpnr-ecp5` P&R).
-  - C++ GoogleTest suite in [`tests/cpp_tests/test_fpga_export.cpp`](../tests/cpp_tests/test_fpga_export.cpp).
-  - Differential RTL fuzzer in [`tests/fuzz_fpga_export.py`](../tests/fuzz_fpga_export.py).
-  - GitHub Actions workflow in [`.github/workflows/fpga_export.yml`](../.github/workflows/fpga_export.yml) (PR Verilator + Icarus matrix, nightly Yosys + nextpnr synthesis job).
+  - 16 Python integration tests in [`tests/python_package_test/test_fpga_export.py`](https://github.com/MechaFauna-ai/Falcata/blob/master/tests/python_package_test/test_fpga_export.py) (regression, binary, multiclass + argmax, NaN/Zero/None missing, categorical bitsets, Random Forest, pre-binned, `reload="leaves"` with exact score-delta verification, AXI4-Stream 75% backpressure simulation, cancelling `+100/-100` adder-width test, negative `start_iteration` / unknown-option / bad-target / oblique-refusal checks, and live `nextpnr-ecp5` P&R).
+  - C++ GoogleTest suite in [`tests/cpp_tests/test_fpga_export.cpp`](https://github.com/MechaFauna-ai/Falcata/blob/master/tests/cpp_tests/test_fpga_export.cpp).
+  - Differential RTL fuzzer in [`tests/fuzz_fpga_export.py`](https://github.com/MechaFauna-ai/Falcata/blob/master/tests/fuzz_fpga_export.py).
+  - GitHub Actions workflow in [`.github/workflows/fpga_export.yml`](https://github.com/MechaFauna-ai/Falcata/blob/master/.github/workflows/fpga_export.yml) (PR Verilator + Icarus matrix, nightly Yosys + nextpnr synthesis job).
 
 ### Fuzzing & Independent Code Reviews (Claude Code + Codex)
 1. **Differential Fuzzing (`tests/fuzz_fpga_export.py`):**
@@ -67,7 +67,7 @@ A complete, vendor-neutral Verilog-2001 exporter (`src/fpga/` + C ABI `falcata_e
 
 ## 3. Experimental Methodology & Hardware Scope
 
-- **CPU Baseline:** Intel Core Ultra 9 285K (single-core pinned benchmark [`benchmarks/bench_fpga_cpu_latency.cpp`](../benchmarks/bench_fpga_cpu_latency.cpp) calling `FLC_BoosterPredictForMatSingleRowFast` directly with `num_threads=1`, `10^6` timed single-row calls for `T ≤ 100`, `10^5` for `T = 1000`, `5×10^4` for `prod_T2000`).
+- **CPU Baseline:** Intel Core Ultra 9 285K (single-core pinned benchmark [`benchmarks/bench_fpga_cpu_latency.cpp`](https://github.com/MechaFauna-ai/Falcata/blob/master/benchmarks/bench_fpga_cpu_latency.cpp) calling `FLC_BoosterPredictForMatSingleRowFast` directly with `num_threads=1`, `10^6` timed single-row calls for `T ≤ 100`, `10^5` for `T = 1000`, `5×10^4` for `prod_T2000`).
 - **EDA Toolchain:** `oss-cad-suite` 2026-12-20 (Verilator 5.055, Icarus Verilog 14.0, Yosys 0.72+34, `nextpnr-himbaechel` for Gowin `GW2AR-LV18QN88C8/I7`, `nextpnr-ecp5` for Lattice `LFE5U-85F` speed grade 8).
 - **What is measured directly vs projected:**
   - **Measured directly:** Verilator cycle-exact simulation on grid models up to `100T/63L` (6,300 leaves); Yosys `synth_xilinx -family xc7 -noiopad` post-synthesis LUT6/FF/CARRY4/logic-depth on 15 grid models + all 5 ablations; **5-seed real place-and-route** Fmax and routed latency on **Sipeed Tang Nano 20K** (Gowin GW2AR-18) and **Lattice ECP5-85K**; real single-core C++ CPU latency; real California Housing (raw & z-score standardized) quantization disagreement vs `ap_fixed`.
