@@ -4324,14 +4324,35 @@ FALCATA_C_EXPORT int FLC_CatCTRFitTransform(const void* data,
  *        CTR pool and transform training data using fold-clean out-of-fold (when ``fold_ids != NULL``) or
  *        causal multi-permutation Ordered Target Statistics (when ``fold_ids == NULL``).
  *
- * All parameters other than ``num_classes`` match ``FLC_CatCTRFitTransform`` (including auto sentinels:
- * ``max_order == 0``, ``max_pairs < 0``, and ``num_priors < 0``). For ``num_classes >= 2``, ``y`` must
- * contain exact integer class indices in ``[0, num_classes)``, and each spec emits
+ * For ``num_classes >= 2``, ``y`` must contain exact integer class indices in ``[0, num_classes)``, and each spec emits
  * ``1 + num_classes * num_priors`` features in exact class-major, prior-minor order:
  * ``[log1p(count), class0*prior0, ..., class0*prior_{P-1}, class1*prior0, ..., class_{C-1}*prior_{P-1}]``.
  * Note: when candidate 2-way pairs exceed ``max_pairs``, pair ranking inspects training labels.
  *
+ * \param data Pointer to dense input matrix (``C_API_DTYPE_FLOAT32`` or ``C_API_DTYPE_FLOAT64``)
+ * \param data_type Data type of ``data`` (``C_API_DTYPE_FLOAT32`` or ``C_API_DTYPE_FLOAT64``)
+ * \param nrow Number of rows
+ * \param ncol Number of columns
+ * \param is_row_major 1 if ``data`` is row-major, 0 if column-major
+ * \param cat_cols Array of 0-based categorical column indices of length ``num_cat_cols``
+ * \param num_cat_cols Number of categorical columns (must be >= 1)
+ * \param y Target values of length ``nrow`` (exact integers in ``[0, num_classes)`` when ``num_classes >= 2``)
  * \param num_classes Number of target classes (``1`` for scalar binary/regression, or ``[2, 64]`` for multiclass)
+ * \param sample_weight Optional non-negative sample weights of length ``nrow`` (may be NULL)
+ * \param fold_ids Optional uint8 fold assignment array of length ``nrow`` for fold-clean OOF CTR (may be NULL)
+ * \param max_order Maximum combination order (0=auto, 1 for 1-way only, 2 for 1-way + 2-way pairs)
+ * \param max_pairs Maximum number of 2-way categorical pairs to include when ``max_order >= 2`` (< 0 uses auto policy)
+ * \param priors Optional smoothing priors of length ``num_priors`` (may be NULL)
+ * \param num_priors Number of smoothing priors in ``priors`` (< 0 uses auto policy; 0 defaults to {1.0, 10.0})
+ * \param n_perms Number of random permutations for Ordered Target Statistics when ``fold_ids`` is NULL (<= 0 defaults to 1)
+ * \param seed Random seed for OTS permutations
+ * \param num_threads Number of OpenMP threads (<= 0 uses default)
+ * \param out_dtype Output data type (``C_API_DTYPE_FLOAT32`` or ``C_API_DTYPE_FLOAT64``)
+ * \param copy_orig Non-zero to write ``[raw | ctr]`` into ``out_ctr``; 0 to write CTR columns only
+ * \param out_ctr Optional output buffer for transformed training rows (may be NULL for fit-only)
+ * \param out_ctr_len Capacity of ``out_ctr`` in elements (must be >= ``nrow * (*out_num_cols)`` when ``out_ctr != NULL``)
+ * \param[out] out_num_cols Actual output column count written per row into ``out_ctr`` (may be NULL)
+ * \param[out] out_pool Output handle to the newly allocated ``CatCTRPoolHandle``; free with ``FLC_CatCTRPoolFree``
  * \return 0 when succeed, -1 when failure happens
  */
 FALCATA_C_EXPORT int FLC_CatCTRFitTransformMulticlass(const void* data,
