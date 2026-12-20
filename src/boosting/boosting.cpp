@@ -94,21 +94,53 @@ Boosting* Boosting::CreateBoosting(const std::string& type, const char* filename
       #ifdef USE_CUDA
       }
       #endif  // USE_CUDA
-    } else if (type == std::string("dart") || type == std::string("rf") || type == std::string("goss")) {
+    } else if (type == std::string("dart")) {
+      #ifdef USE_CUDA
+      if (device_type == std::string("cuda") && num_gpu > 1) {
+      #ifdef USE_NCCL
+        if (NcclShim::Available()) {
+          return new NCCLGBDT<DART>();
+        }
+        Log::Warning(
+            "num_gpu > 1 needs the NCCL library, and libnccl.so.2 was not "
+            "found -- install it with: pip install nvidia-nccl-cu12. "
+            "Falling back to a single GPU.");
+        return new DART();
+      #else
+        Log::Warning("num_gpu > 1 requires NCCL, which was not compiled in (USE_NCCL=OFF). Falling back to a single GPU.");
+        return new DART();
+      #endif  // USE_NCCL
+      }
+      #endif  // USE_CUDA
+      return new DART();
+    } else if (type == std::string("rf")) {
+      #ifdef USE_CUDA
+      if (device_type == std::string("cuda") && num_gpu > 1) {
+      #ifdef USE_NCCL
+        if (NcclShim::Available()) {
+          return new NCCLGBDT<RF>();
+        }
+        Log::Warning(
+            "num_gpu > 1 needs the NCCL library, and libnccl.so.2 was not "
+            "found -- install it with: pip install nvidia-nccl-cu12. "
+            "Falling back to a single GPU.");
+        return new RF();
+      #else
+        Log::Warning("num_gpu > 1 requires NCCL, which was not compiled in (USE_NCCL=OFF). Falling back to a single GPU.");
+        return new RF();
+      #endif  // USE_NCCL
+      }
+      #endif  // USE_CUDA
+      return new RF();
+    } else if (type == std::string("goss")) {
       // Backstop for direct C++ callers that skip Config::Set() (canonical gbdt + data_sample_strategy=goss
       // is also validated in GBDT::Init() and GBDT::ResetConfig()).
       if (device_type == std::string("cuda") && num_gpu > 1) {
-        Log::Fatal("Multi-GPU training (num_gpu=%d > 1) is only supported with boosting=gbdt, "
-                   "not boosting=%s; set num_gpu=1.",
-                   num_gpu, type.c_str());
+        Log::Fatal("Multi-GPU training (num_gpu=%d > 1) is not supported with data_sample_strategy=goss; "
+                   "set num_gpu=1.",
+                   num_gpu);
       }
-      if (type == std::string("dart")) {
-        return new DART();
-      } else if (type == std::string("rf")) {
-        return new RF();
-      } else {
-        return new GBDT();
-      }
+      return new GBDT();
     } else {
       return nullptr;
     }

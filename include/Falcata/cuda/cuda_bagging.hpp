@@ -44,7 +44,8 @@ data_size_t CUDABaggingSample(data_size_t num_data,
                               CUDAVector<data_size_t>* block_buffer,
                               data_size_t* out_indices,
                               data_size_t* pinned_bag_cnt = nullptr,
-                              data_size_t* mapped_bag_cnt_device = nullptr);
+                              data_size_t* mapped_bag_cnt_device = nullptr,
+                              data_size_t row_offset = 0);
 
 /*!
  * \brief Draw a Minimal Variance Sampling (MVS) sample on the device and apply

@@ -13,12 +13,15 @@
 #include <Falcata/tree.h>
 
 #include <algorithm>
-#include <vector>
 #include <memory>
+#include <utility>
+#include <vector>
 
+#include <Falcata/cuda/cuda_bagging.hpp>
 #include <Falcata/cuda/cuda_objective_function.hpp>
 #include "cuda_score_updater.hpp"
 #include "nccl_row_split.hpp"
+#include "../../objective/cuda/cuda_survival_objective.hpp"
 #include "../../treelearner/cuda/cuda_single_gpu_tree_learner.hpp"
 #include "../../treelearner/cuda/cuda_feature_parallel.hpp"
 
@@ -28,7 +31,13 @@ class NCCLGBDTComponent: public NCCLInfo {
  public:
   NCCLGBDTComponent() {}
 
-  ~NCCLGBDTComponent() {}
+  ~NCCLGBDTComponent() {
+    if (cuda_bag_pinned_cnt_ != nullptr) {
+      (void)cudaFreeHost(cuda_bag_pinned_cnt_);
+      cuda_bag_pinned_cnt_ = nullptr;
+      cuda_bag_mapped_cnt_device_ = nullptr;
+    }
+  }
 
   // Rows of the largest rank's share (rank 0's): the full row set for feature-parallel, else
   // ceil(rows / num_ranks), the split Init applies (NCCLRankRowRange). num_ranks is the number of ranks that train on
@@ -71,28 +80,116 @@ class NCCLGBDTComponent: public NCCLInfo {
     dataset_->SetDenseRowDataFits(dense_rowdata_fits);
 
     objective_function_.reset(ObjectiveFunction::CreateObjectiveFunctionCUDA(config->objective, *config));
-    if (fp_state == nullptr) {
+    if (fp_state == nullptr && objective_function_ != nullptr) {
       // data-parallel: the objective's statistics are reduced across ranks.
       // Feature-parallel ranks compute them on the FULL data (identically),
       // so a reduce would double-count; the objective stays single-GPU.
       objective_function_->SetNCCLInfo(nccl_communicator_, nccl_gpu_rank_, local_gpu_rank_, gpu_device_id_, train_data->num_data());
     }
     train_score_updater_.reset(new CUDAScoreUpdater(dataset_.get(), num_tree_per_iteration, boosting_on_gpu));
-    gradients_.reset(new CUDAVector<score_t>(num_data_in_gpu_));
-    hessians_.reset(new CUDAVector<score_t>(num_data_in_gpu_));
+    const size_t grad_elems = static_cast<size_t>(num_data_in_gpu_) * static_cast<size_t>(num_tree_per_iteration);
+    gradients_.reset(new CUDAVector<score_t>(grad_elems));
+    hessians_.reset(new CUDAVector<score_t>(grad_elems));
+    local_bag_cnt_ = num_data_in_gpu_;
+    bagging_active_ = false;
     tree_learner_.reset(new CUDASingleGPUTreeLearner(config, boosting_on_gpu));
 
     if (fp_state == nullptr) {
       tree_learner_->SetNCCLInfo(nccl_communicator_, nccl_gpu_rank_, local_gpu_rank_, gpu_device_id_, train_data->num_data());
     } else {
       // no communicator: the learner runs the ordinary single-GPU flow on
-      // its feature stripe and merges winners host-side per level
-      tree_learner_->SetFeatureParallel(local_gpu_rank_, fp_state->num_ranks(), fp_state);
+      // its feature stripe on this rank's own GPU and merges winners host-side per level
+      tree_learner_->SetFeatureParallel(local_gpu_rank_, fp_state->num_ranks(), fp_state, gpu_device_id_);
     }
 
-    objective_function_->Init(dataset_->metadata(), dataset_->num_data());
+    if (objective_function_ != nullptr) {
+      objective_function_->Init(dataset_->metadata(), dataset_->num_data());
+      if (fp_state == nullptr) {
+        if (auto* cox_obj = dynamic_cast<CUDASurvivalCoxLoss*>(objective_function_.get())) {
+          cox_obj->InitGlobalTimeGrid(train_data->metadata(), train_data->num_data(),
+                                      data_start_index_, num_data_in_gpu_);
+        }
+      }
+    }
     tree_learner_->Init(dataset_.get(), is_constant_hessian);
   }
+
+  data_size_t DrawPhiloxBag(const double bagging_fraction, const int iter, const int seed,
+                            const bool feature_parallel) {
+    if (cuda_bag_indices_.Size() < static_cast<size_t>(num_data_in_gpu_)) {
+      cuda_bag_indices_.Resize(static_cast<size_t>(num_data_in_gpu_));
+    }
+    if (cuda_bag_pinned_cnt_ == nullptr) {
+      AllocatePinnedMappedHost(reinterpret_cast<void**>(&cuda_bag_pinned_cnt_),
+                               sizeof(data_size_t), __FILE__, __LINE__);
+      cuda_bag_mapped_cnt_device_ =
+          static_cast<data_size_t*>(MappedHostDevicePointer(cuda_bag_pinned_cnt_));
+    }
+    const data_size_t row_offset = feature_parallel ? 0 : data_start_index_;
+    local_bag_cnt_ = CUDABaggingSample(num_data_in_gpu_, bagging_fraction, iter, seed,
+                                       &cuda_bag_scratch_, &cuda_bag_block_buffer_,
+                                       cuda_bag_indices_.RawData(),
+                                       cuda_bag_pinned_cnt_, cuda_bag_mapped_cnt_device_,
+                                       row_offset);
+    bagging_active_ = true;
+    tree_learner_->SetBaggingData(nullptr, cuda_bag_indices_.RawData(), local_bag_cnt_);
+    return local_bag_cnt_;
+  }
+
+  void SetHostBag(const std::vector<data_size_t>& local_indices, const data_size_t local_cnt) {
+    CHECK_EQ(static_cast<data_size_t>(local_indices.size()), num_data_in_gpu_);
+    if (cuda_bag_indices_.Size() < static_cast<size_t>(num_data_in_gpu_)) {
+      cuda_bag_indices_.Resize(static_cast<size_t>(num_data_in_gpu_));
+    }
+    if (num_data_in_gpu_ > 0) {
+      CopyFromHostToCUDADevice<data_size_t>(cuda_bag_indices_.RawData(), local_indices.data(),
+                                            static_cast<size_t>(num_data_in_gpu_), __FILE__, __LINE__);
+    }
+    local_bag_cnt_ = local_cnt;
+    bagging_active_ = true;
+    tree_learner_->SetBaggingData(nullptr, cuda_bag_indices_.RawData(), local_bag_cnt_);
+  }
+
+  void ClearBagging() {
+    if (bagging_active_) {
+      bagging_active_ = false;
+      local_bag_cnt_ = num_data_in_gpu_;
+      tree_learner_->SetBaggingData(nullptr, nullptr, num_data_in_gpu_);
+      tree_learner_->SetNCCLGlobalBagCount(-1);
+    }
+  }
+
+  void SetGlobalBagCount(const data_size_t global_bag_cnt) {
+    tree_learner_->SetNCCLGlobalBagCount(global_bag_cnt);
+  }
+
+  void RestoreOriginalColumnView() const {
+    if (dataset_ != nullptr && dataset_->has_cuda_column_data()) {
+      CUDAColumnData* columns = const_cast<CUDAColumnData*>(dataset_->cuda_column_data());
+      if (columns->packed_column_view_active() && columns->has_original_column_view()) {
+        columns->RestoreOriginalColumnView();
+      }
+    }
+  }
+
+  bool bagging_active() const { return bagging_active_; }
+  data_size_t local_bag_cnt() const { return local_bag_cnt_; }
+  data_size_t num_oob() const { return bagging_active_ ? (num_data_in_gpu_ - local_bag_cnt_) : 0; }
+  const data_size_t* cuda_oob_indices() const {
+    return cuda_bag_indices_.RawDataReadOnly() + local_bag_cnt_;
+  }
+  data_size_t data_end_index() const { return data_end_index_; }
+  int local_gpu_rank() const { return local_gpu_rank_; }
+  int gpu_device_id() const { return gpu_device_id_; }
+
+  void PushRankModelTree(std::unique_ptr<Tree> tree) { rank_models_.push_back(std::move(tree)); }
+  void PopRankModelTree() {
+    if (!rank_models_.empty()) {
+      rank_models_.pop_back();
+    }
+  }
+  Tree* rank_model(const size_t idx) { return rank_models_[idx].get(); }
+  size_t num_rank_models() const { return rank_models_.size(); }
 
   ObjectiveFunction* objective_function() { return objective_function_.get(); }
 
@@ -126,6 +223,15 @@ class NCCLGBDTComponent: public NCCLInfo {
   std::unique_ptr<Dataset> dataset_;
   std::unique_ptr<CUDASingleGPUTreeLearner> tree_learner_;
   std::unique_ptr<Tree> new_tree_;
+  std::vector<std::unique_ptr<Tree>> rank_models_;
+
+  CUDAVector<data_size_t> cuda_bag_indices_;
+  CUDAVector<data_size_t> cuda_bag_scratch_;
+  CUDAVector<data_size_t> cuda_bag_block_buffer_;
+  data_size_t* cuda_bag_pinned_cnt_ = nullptr;
+  data_size_t* cuda_bag_mapped_cnt_device_ = nullptr;
+  data_size_t local_bag_cnt_ = 0;
+  bool bagging_active_ = false;
 
   data_size_t data_start_index_;
   data_size_t data_end_index_;
