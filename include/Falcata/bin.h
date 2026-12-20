@@ -232,7 +232,7 @@ class BinMapper {
   */
   void FindBin(const double* values, int num_values, size_t total_sample_cnt, int max_bin, int min_data_in_bin, int min_split_data, bool pre_filter, BinType bin_type,
                bool use_missing, bool zero_as_missing, const std::vector<double>& forced_upper_bounds,
-               double tail_bin_fraction = 0.0);
+               double tail_bin_fraction = 0.0, int max_cat_bins = 0);
 
   /*!
   * \brief Serializing this object to buffer

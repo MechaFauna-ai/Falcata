@@ -123,9 +123,10 @@ All families across all $K$ folds execute together in a single shared-`Dataset` 
 
 `DiverseEnsemble` automatically fits and embeds native C++/CUDA feature transforms into the compiled `Booster`, so inference runs directly on raw inputs without external preprocessors or sidecar files:
 
-1. **CatBoost-style 1-way & 2-way CTR pool (`CatCTRPool`)**:
+1. **CatBoost-style 1-way & 2-way CTR pool (`CatCTRPool`) & high-cardinality bin demotion**:
    - Controlled by `cat_ctr="auto"` (default; activates when categorical columns have `max_cardinality >= 16` or at least 2 categorical columns with combined cardinality `>= 32`), `cat_ctr=True`, or `cat_ctr=False`.
    - Tuned via `cat_ctr_max_order` (`1` or `2`, default `2`), `cat_ctr_max_pairs` (default `45`; capped to `15` in `"auto"` mode on mixed numeric+categorical tables), and `cat_ctr_priors` (default `(1.0, 10.0)`).
+   - When `CatCTRPool` is active, `cat_high_card_threshold=256` (forwarded natively to the C++ Dataset parameter `max_cat_bins`) demotes categorical columns with more than `256` distinct valid levels from giant native categorical histograms to numerical bins (`<= max_bin`), eliminating multi-gigabyte VRAM bloat while preserving full categorical signal through the fold-clean CTR features. Set `cat_high_card_threshold=0` (or `max_cat_bins=0` on `Dataset`) to retain native categorical bins of arbitrary cardinality.
    - Fitted strictly out-of-fold using `fold_ids` during training (zero target leakage across folds) and embedded natively inside `to_booster()` via `Booster.set_cat_ctr_pool()`.
 2. **Multi-scale & supervised ridge `ObliquePool`**:
    - Controlled by `include_oblique=True`, `oblique_projections=128`, `oblique_density=(2.0, 3.0, 5.0)`, `oblique_supervised_fraction="auto"` (`0.5` when `n_rows >= 4000`, else `0.0`), and `oblique_ridge_lambda=10.0`.

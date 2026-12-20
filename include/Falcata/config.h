@@ -815,6 +815,12 @@ struct Config {
   // desc = Falcata will auto compress memory according to ``max_bin``. For example, Falcata will use ``uint8_t`` for feature value if ``max_bin=255``
   int max_bin = 255;
 
+  // alias = cat_high_card_threshold
+  // check = >=0
+  // desc = maximum distinct categories for native categorical histograms (``0`` disables the cap)
+  // desc = categorical features with more than ``max_cat_bins`` distinct values are binned as numerical features (``<= max_bin`` bins) instead of allocating huge per-level categorical histograms (useful when ``CatCTRPool`` already encodes high-cardinality target statistics)
+  int max_cat_bins = 0;
+
   // type = multi-int
   // default = None
   // desc = max number of bins for each feature

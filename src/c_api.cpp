@@ -210,6 +210,10 @@ void Booster::CheckDatasetResetConfig(
       new_config.max_bin != old_config.max_bin) {
     Log::Fatal("Cannot change max_bin after constructed Dataset handle.");
   }
+  if (new_param.count("max_cat_bins") &&
+      new_config.max_cat_bins != old_config.max_cat_bins) {
+    Log::Fatal("Cannot change max_cat_bins after constructed Dataset handle.");
+  }
   if (new_param.count("max_bin_by_feature") &&
       new_config.max_bin_by_feature != old_config.max_bin_by_feature) {
     Log::Fatal(

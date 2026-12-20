@@ -2861,6 +2861,7 @@ class Dataset:
                 "linear_tree",
                 "max_bin",
                 "max_bin_by_feature",
+                "max_cat_bins",
                 "min_data_in_bin",
                 "pre_partition",
                 "precise_float_parser",

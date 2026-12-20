@@ -69,6 +69,15 @@ size_t TotalFeatureBins(const Dataset* ds) {
   return std::max<size_t>(1, total);
 }
 
+int MaxFeatureBins(const Dataset* ds) {
+  int max_b = 1;
+  const int nf = ds->num_features();
+  for (int f = 0; f < nf; ++f) {
+    max_b = std::max(max_b, ds->FeatureNumBin(f));
+  }
+  return max_b;
+}
+
 bool IsLikelyCUDAMemoryExhaustion(const std::exception& ex) {
   if (dynamic_cast<const std::bad_alloc*>(&ex) != nullptr) {
     return true;
@@ -919,16 +928,39 @@ int CUDAEnsembleTrainer::EnsureSlots(const int wanted) {
     }
   }
   const size_t bin_count = TotalFeatureBins(train_data_);
+  const bool has_high_card_bins = (MaxFeatureBins(train_data_) > 256);
+  const size_t bytes_per_bin_leaf = has_high_card_bins ? 48ULL : 32ULL;
   const size_t normal_leaf_extra =
       (max_normal_leaves > members_[0]->config.num_leaves)
-          ? static_cast<size_t>(max_normal_leaves - members_[0]->config.num_leaves) * bin_count * 32ULL
+          ? static_cast<size_t>(max_normal_leaves - members_[0]->config.num_leaves) * bin_count * bytes_per_bin_leaf
           : 0ULL;
+  // When high-cardinality native categorical bins (> 256) are present alongside giant-leaf (> 256)
+  // members, reserve VRAM headroom for at least one giant-leaf slot so EnsureSlots() does not
+  // exhaust VRAM before the scheduler starts.
+  int max_giant_leaves_init = 0;
+  for (const auto& mp : members_) {
+    if (mp->config.num_leaves > 256) {
+      max_giant_leaves_init = std::max(max_giant_leaves_init, mp->config.num_leaves);
+    }
+  }
+  const size_t raw_high_card_giant_headroom =
+      (has_high_card_bins && max_giant_leaves_init > 256)
+          ? static_cast<size_t>(max_giant_leaves_init) * bin_count * bytes_per_bin_leaf
+          : 0ULL;
+  // Soft VRAM budget for high-cardinality wide tables: once at least 4 slots are allocated, avoid
+  // expanding to 16 full histogram slots when total estimated slot VRAM exceeds 2.5 GiB.
+  constexpr size_t kWideSoftSlotBudget = 2560ULL << 20;
   while (static_cast<int>(slots_.size()) < capped && !memory_bound_) {
     size_t free_before = 0, total = 0;
     CUDASUCCESS_OR_FATAL(cudaMemGetInfo(&free_before, &total));
-    const size_t reserve = Reserve(total);
+    const size_t high_card_giant_headroom = std::min(raw_high_card_giant_headroom, total / 4);
+    const size_t reserve = Reserve(total) + high_card_giant_headroom;
     const size_t init_est = (slot_init_bytes_ > 0 ? slot_init_bytes_ : est_slot_bytes) + normal_leaf_extra;
     const size_t tree_bytes = slot_tree_bytes_ > 0 ? slot_tree_bytes_ : init_est / 2;
+    if (has_high_card_bins && slots_.size() >= 4 &&
+        (slots_.size() + 1) * (init_est + tree_bytes) + high_card_giant_headroom > kWideSoftSlotBudget) {
+      break;
+    }
     size_t pending = 0;
     for (const uint8_t trained : slot_trained_) {
       pending += (trained != 0u) ? 0 : tree_bytes;
@@ -1852,10 +1884,12 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
         const size_t res_bytes = Reserve(t_now);
         const size_t avail = (f_now > res_bytes) ? (f_now - res_bytes) : 0ULL;
         const size_t b_cnt = TotalFeatureBins(train_data_);
+        const size_t b_stride = (MaxFeatureBins(train_data_) > 256) ? 48ULL : 32ULL;
         const size_t giant_est = std::max<size_t>(
-            1ULL << 20, static_cast<size_t>(max_giant_leaves) * b_cnt * 32ULL);
+            1ULL << 20, static_cast<size_t>(max_giant_leaves) * b_cnt * b_stride);
         const int by_vram = static_cast<int>(avail / giant_est);
-        max_large_slots = std::max(1, std::min({S, 3, std::max(1, by_vram)}));
+        const int soft_cap = (giant_est > (400ULL << 20)) ? 1 : 3;
+        max_large_slots = std::max(1, std::min({S, soft_cap, std::max(1, by_vram)}));
       }
 
       enum class SlotPhase { kEmpty, kWaitBag, kStepTree, kWaitTree, kWaitMetric };
