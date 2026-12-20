@@ -116,7 +116,7 @@ Core Parameters
 
    -  **Note**: can be used only in CLI version; for language-specific packages you can use the correspondent functions
 
--  ``objective`` :raw-html:`<a id="objective" title="Permalink to this parameter" href="#objective">&#x1F517;&#xFE0E;</a>`, default = ``regression``, type = enum, options: ``regression``, ``regression_l1``, ``huber``, ``fair``, ``poisson``, ``quantile``, ``mape``, ``gamma``, ``tweedie``, ``binary``, ``multiclass``, ``multiclassova``, ``cross_entropy``, ``cross_entropy_lambda``, ``lambdarank``, ``rank_xendcg``, aliases: ``objective_type``, ``app``, ``application``, ``loss``
+-  ``objective`` :raw-html:`<a id="objective" title="Permalink to this parameter" href="#objective">&#x1F517;&#xFE0E;</a>`, default = ``regression``, type = enum, options: ``regression``, ``regression_l1``, ``huber``, ``fair``, ``poisson``, ``quantile``, ``mape``, ``gamma``, ``tweedie``, ``survival_aft``, ``survival_cox``, ``binary``, ``multiclass``, ``multiclassova``, ``cross_entropy``, ``cross_entropy_lambda``, ``lambdarank``, ``rank_xendcg``, aliases: ``objective_type``, ``app``, ``application``, ``loss``
 
    -  regression application
 
@@ -137,6 +137,10 @@ Core Parameters
       -  ``gamma``, Gamma regression with log-link. It might be useful, e.g., for modeling insurance claims severity, or for any target that might be `gamma-distributed <https://en.wikipedia.org/wiki/Gamma_distribution#Occurrence_and_applications>`__
 
       -  ``tweedie``, Tweedie regression with log-link. It might be useful, e.g., for modeling total loss in insurance, or for any target that might be `tweedie-distributed <https://en.wikipedia.org/wiki/Tweedie_distribution#Occurrence_and_applications>`__
+
+      -  ``survival_aft``, Accelerated Failure Time survival regression with log-link (aliases: ``survival:aft``, ``aft``). Supports uncensored, right-, left-, and interval-censored targets via ``label_upper_bound`` or signed labels
+
+      -  ``survival_cox``, Cox proportional hazards partial likelihood (aliases: ``survival:cox``, ``cox``) with Breslow ties and signed survival labels (``>0`` event, ``<0`` right-censored)
 
    -  binary classification application
 
@@ -1378,6 +1382,18 @@ Objective Parameters
 
    -  set this closer to ``1`` to shift towards a **Poisson** distribution
 
+-  ``aft_loss_distribution`` :raw-html:`<a id="aft_loss_distribution" title="Permalink to this parameter" href="#aft_loss_distribution">&#x1F517;&#xFE0E;</a>`, default = ``normal``, type = string, options: ``normal``, ``logistic``, ``extreme``
+
+   -  used only in ``survival_aft`` application
+
+   -  probability distribution for Accelerated Failure Time survival loss: ``normal``, ``logistic``, or ``extreme``
+
+-  ``aft_loss_distribution_scale`` :raw-html:`<a id="aft_loss_distribution_scale" title="Permalink to this parameter" href="#aft_loss_distribution_scale">&#x1F517;&#xFE0E;</a>`, default = ``1.0``, type = double, constraints: ``aft_loss_distribution_scale > 0.0``
+
+   -  used only in ``survival_aft`` application
+
+   -  scale parameter ``sigma`` of the AFT error distribution
+
 -  ``lambdarank_truncation_level`` :raw-html:`<a id="lambdarank_truncation_level" title="Permalink to this parameter" href="#lambdarank_truncation_level">&#x1F517;&#xFE0E;</a>`, default = ``30``, type = int, constraints: ``lambdarank_truncation_level > 0``
 
    -  used only in ``lambdarank`` application
@@ -1442,6 +1458,12 @@ Metric Parameters
       -  ``gamma_deviance``, residual deviance for **Gamma** regression
 
       -  ``tweedie``, negative log-likelihood for **Tweedie** regression
+
+      -  ``aft_nll``, negative log-likelihood for **survival_aft** regression (aliases: ``aft-nloglik``, ``aft_nloglik``)
+
+      -  ``cox_nll``, Breslow negative partial log-likelihood for **survival_cox** (aliases: ``cox-nloglik``, ``cox_nloglik``)
+
+      -  ``c_index``, Harrell's concordance index for survival models (aliases: ``concordance_index``, ``harrell_c``)
 
       -  ``ndcg``, `NDCG <https://en.wikipedia.org/wiki/Discounted_cumulative_gain#Normalized_DCG>`__, aliases: ``lambdarank``, ``rank_xendcg``, ``xendcg``, ``xe_ndcg``, ``xe_ndcg_mart``, ``xendcg_mart``
 

@@ -779,11 +779,12 @@ FALCATA_C_EXPORT int FLC_DatasetDumpText(DatasetHandle handle,
 /*!
  * \brief Set vector to a content in info.
  * \note
- * - \a group only works for ``C_API_DTYPE_INT32``;
- * - \a label and \a weight only work for ``C_API_DTYPE_FLOAT32``;
+ * - \a group and \a position only work for ``C_API_DTYPE_INT32``;
+ * - \a label, \a label_upper_bound and \a weight only work for ``C_API_DTYPE_FLOAT32``;
  * - \a init_score only works for ``C_API_DTYPE_FLOAT64``.
+ * Passing ``field_data == NULL`` or ``num_element == 0`` for \a label_upper_bound clears any previously set bounds.
  * \param handle Handle of dataset
- * \param field_name Field name, can be \a label, \a weight, \a init_score, \a group
+ * \param field_name Field name, can be \a label, \a label_upper_bound, \a weight, \a init_score, \a group, \a position
  * \param field_data Pointer to data vector
  * \param num_element Number of elements in ``field_data``
  * \param type Type of ``field_data`` pointer, can be ``C_API_DTYPE_INT32``, ``C_API_DTYPE_FLOAT32`` or ``C_API_DTYPE_FLOAT64``
@@ -834,7 +835,7 @@ FALCATA_C_EXPORT int FLC_DatasetSetFieldFromArrowStream(DatasetHandle handle,
 /*!
  * \brief Get info vector from dataset.
  * \param handle Handle of dataset
- * \param field_name Field name
+ * \param field_name Field name, can be \a label, \a label_upper_bound, \a weight, \a init_score, \a group, \a position
  * \param[out] out_len Used to set result length
  * \param[out] out_ptr Pointer to the result
  * \param[out] out_type Type of result pointer, can be ``C_API_DTYPE_INT32``, ``C_API_DTYPE_FLOAT32`` or ``C_API_DTYPE_FLOAT64``

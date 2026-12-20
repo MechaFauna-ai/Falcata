@@ -99,6 +99,8 @@ class Booster {
 
   void AddValidData(const Dataset* valid_data);
 
+  std::vector<double> GetEvalAt(int data_idx);
+
   bool TrainOneIter();
 
   void TrainManyIters(int num_iters,

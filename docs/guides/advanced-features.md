@@ -317,3 +317,70 @@ cpu_scores = clf.score_anomaly(X_test, device_type="cpu")  # cross-device scorin
 - **Large-table VRAM efficiency**: When `nrow > n_estimators * max_samples`, CUDA training gathers only the sampled rows into a compact upload buffer instead of transferring the full matrix to VRAM.
 - **Missing values & infinities**: `NaN` values route to the smaller child (axis-aligned) or impute to the node mean (sparse-oblique); `±Inf` values are ordered at the extremes rather than treated as missing.
 - **Thread safety**: Fitted models support concurrent cross-device scoring across threads; call `clf.close()` to release native memory explicitly.
+
+---
+
+## 8. Survival Analysis (`survival_aft` & `survival_cox`)
+
+Falcata provides GPU-native **Accelerated Failure Time (`survival_aft`)** and **Cox Proportional Hazards (`survival_cox`)** objectives with matching CPU implementations and three native survival evaluation metrics (`aft_nll`, `cox_nll`, `c_index`):
+
+### Accelerated Failure Time (`survival_aft`)
+
+Supports uncensored, right-, left-, and interval-censored survival times via `Dataset(..., label=y_lower, label_upper_bound=y_upper)` (or signed labels `> 0` event / `< 0` right-censored when `label_upper_bound` is omitted):
+
+| Censoring type | `label` (`y_lower`) | `label_upper_bound` (`y_upper`) | Meaning |
+|---|---|---|---|
+| Uncensored event | `t > 0` | `t` | Event at exact time $T = t$ |
+| Right-censored | `t > 0` | `+inf` | Survived past $T \ge t$ |
+| Left-censored | `0` | `t > 0` | Event occurred by $T \le t$ |
+| Interval-censored | `a > 0` | `b > a` | Event occurred in $T \in [a, b]$ |
+
+```python
+import numpy as np
+import falcata as flc
+
+dtrain = flc.Dataset(X_train, label=y_lower, label_upper_bound=y_upper, params={"device_type": "cuda"})
+dvalid = dtrain.create_valid(X_val, label=y_val_lower, label_upper_bound=y_val_upper)
+
+booster = flc.train(
+    {
+        "device_type": "cuda",
+        "objective": "survival_aft",
+        "aft_loss_distribution": "normal",  # "normal", "logistic", or "extreme"
+        "aft_loss_distribution_scale": 1.0,
+        "metric": ["aft_nll", "c_index"],
+        "learning_rate": 0.05,
+        "num_leaves": 31,
+    },
+    dtrain,
+    num_boost_round=500,
+    valid_sets=[dvalid],
+    callbacks=[flc.early_stopping(30)],
+)
+pred_time = booster.predict(X_test)  # predicted survival time exp(F(x))
+```
+
+- **Numerical stability**: Gradients are clamped to `[-15, 15]` and Hessians to `[1e-16, 15]` (matching XGBoost `survival:aft`); interval-censored likelihoods use cancellation-free closed-form / log-domain formulas for all three distributions.
+- **Note on binary datasets**: Datasets carrying `label_upper_bound` cannot be saved with `Dataset.save_binary()` because the binary dataset format does not persist upper bounds.
+
+### Cox Proportional Hazards (`survival_cox`)
+
+Uses XGBoost-compatible signed survival labels (`label > 0` for uncensored event time $+t$, `label < 0` for right-censored time $-t$; `label_upper_bound` is rejected) with exact **weighted Breslow tie handling** and shift-invariant GPU CUB prefix/suffix risk-set scans:
+
+```python
+dtrain = flc.Dataset(X_train, label=y_signed, params={"device_type": "cuda"})
+booster = flc.train(
+    {
+        "device_type": "cuda",
+        "objective": "survival_cox",
+        "metric": ["cox_nll", "c_index"],
+        "learning_rate": 0.05,
+    },
+    dtrain,
+    num_boost_round=300,
+)
+pred_hazard = booster.predict(X_test)  # relative hazard ratio exp(F(x))
+```
+
+- **Weighting & scope**: Case weights scale both event counts and risk-set contributions (weighted Breslow partial likelihood). `survival_cox`, `cox_nll`, and `c_index` require single-GPU (or `tree_learner=feature`) single-machine training because Cox risk sets span all rows.
+- **Metrics (`aft_nll`, `cox_nll`, `c_index`)**: Survival metrics currently evaluate on the host (copying validation scores from device). `c_index` computes unweighted Harrell's concordance in $O(N \log N)$ using a Fenwick tree (higher is better; automatically flips score sign for `survival_aft` vs `survival_cox`; equal-time pairs and left-censored rows are excluded from comparable pairs).

@@ -13,6 +13,7 @@
 #include "multiclass_metric.hpp"
 #include "rank_metric.hpp"
 #include "regression_metric.hpp"
+#include "survival_metric.hpp"
 #include "xentropy_metric.hpp"
 
 #include "cuda/cuda_binary_metric.hpp"
@@ -88,6 +89,12 @@ Metric* Metric::CreateMetric(const std::string& type, const Config& config) {
     } else if (type == std::string("r2")) {
       Log::Warning("Metric r2 is not implemented in cuda version. Fall back to evaluation on CPU.");
       return new R2Metric(config);
+    } else if (type == std::string("aft_nll")) {
+      return new AFTNLLMetric(config);
+    } else if (type == std::string("cox_nll")) {
+      return new CoxNLLMetric(config);
+    } else if (type == std::string("c_index")) {
+      return new CIndexMetric(config);
     }
   } else {
   #endif  // USE_CUDA
@@ -143,6 +150,12 @@ Metric* Metric::CreateMetric(const std::string& type, const Config& config) {
       return new TweedieMetric(config);
     } else if (type == std::string("r2")) {
       return new R2Metric(config);
+    } else if (type == std::string("aft_nll")) {
+      return new AFTNLLMetric(config);
+    } else if (type == std::string("cox_nll")) {
+      return new CoxNLLMetric(config);
+    } else if (type == std::string("c_index")) {
+      return new CIndexMetric(config);
     }
   #ifdef USE_CUDA
   }

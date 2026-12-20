@@ -54,6 +54,7 @@ Metadata::~Metadata() {
 void Metadata::Init(data_size_t num_data, int weight_idx, int query_idx) {
   num_data_ = num_data;
   label_ = std::vector<label_t>(num_data_);
+  label_upper_bound_.clear();
   if (weight_idx >= 0) {
     if (!weights_.empty()) {
       Log::Info("Using weights in data file, ignoring the additional weights file");
@@ -87,6 +88,7 @@ void Metadata::InitByReference(data_size_t num_data, const Metadata* reference) 
 void Metadata::Init(data_size_t num_data, int32_t has_weights, int32_t has_init_scores, int32_t has_queries, int32_t nclasses) {
   num_data_ = num_data;
   label_ = std::vector<label_t>(num_data_);
+  label_upper_bound_.clear();
   if (has_weights) {
     if (!weights_.empty()) {
       Log::Fatal("Calling Init() on Metadata weights that have already been initialized");
@@ -118,6 +120,16 @@ void Metadata::Init(const Metadata& fullset, const data_size_t* used_indices, da
 #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static, 512) if (num_used_indices >= 1024)
   for (data_size_t i = 0; i < num_used_indices; ++i) {
     label_[i] = fullset.label_[used_indices[i]];
+  }
+
+  if (!fullset.label_upper_bound_.empty()) {
+    label_upper_bound_.resize(num_used_indices);
+#pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static, 512) if (num_used_indices >= 1024)
+    for (data_size_t i = 0; i < num_used_indices; ++i) {
+      label_upper_bound_[i] = fullset.label_upper_bound_[used_indices[i]];
+    }
+  } else {
+    label_upper_bound_.clear();
   }
 
   if (!fullset.weights_.empty()) {
@@ -205,6 +217,15 @@ void Metadata::PartitionLabel(const std::vector<data_size_t>& used_indices) {
     label_[i] = old_label[used_indices[i]];
   }
   old_label.clear();
+  if (!label_upper_bound_.empty()) {
+    auto old_upper = label_upper_bound_;
+    label_upper_bound_ = std::vector<label_t>(num_data_);
+#pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static, 512) if (num_data_ >= 1024)
+    for (data_size_t i = 0; i < num_data_; ++i) {
+      label_upper_bound_[i] = old_upper[used_indices[i]];
+    }
+    old_upper.clear();
+  }
 }
 
 void Metadata::CalculateQueryBoundaries() {
@@ -581,6 +602,33 @@ void Metadata::SetWeights(const label_t* weights, data_size_t len) {
   SetWeightsFromIterator(weights, weights + len);
 }
 
+void Metadata::SetLabelUpperBound(const label_t* label_upper_bound, data_size_t len) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (label_upper_bound == nullptr || len == 0) {
+    label_upper_bound_.clear();
+    #ifdef USE_CUDA
+    if (cuda_metadata_ != nullptr) {
+      cuda_metadata_->SetLabelUpperBound(nullptr, 0);
+    }
+    #endif  // USE_CUDA
+    return;
+  }
+  if (num_data_ != len) {
+    Log::Fatal("Length of label_upper_bound (%d) differs from #data (%d)", len, num_data_);
+  }
+  label_upper_bound_.resize(num_data_);
+  // Preserve +inf verbatim for right-censored survival targets (unlike Common::AvoidInf).
+  #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static, 512) if (num_data_ >= 1024)
+  for (data_size_t i = 0; i < num_data_; ++i) {
+    label_upper_bound_[i] = label_upper_bound[i];
+  }
+  #ifdef USE_CUDA
+  if (cuda_metadata_ != nullptr) {
+    cuda_metadata_->SetLabelUpperBound(label_upper_bound_.data(), num_data_);
+  }
+  #endif  // USE_CUDA
+}
+
 #ifndef LGB_R_BUILD
 void Metadata::SetWeights(struct ArrowArrayStream* stream) {
   ArrowChunkedArray chunked_array(stream);
@@ -946,7 +994,7 @@ void Metadata::FinishLoad() {
 #ifdef USE_CUDA
 void Metadata::CreateCUDAMetadata(const int gpu_device_id) {
   cuda_metadata_.reset(new CUDAMetadata(gpu_device_id));
-  cuda_metadata_->Init(label_, weights_, query_boundaries_, query_weights_, init_score_, positions_);
+  cuda_metadata_->Init(label_, weights_, query_boundaries_, query_weights_, init_score_, positions_, label_upper_bound_);
 }
 #endif  // USE_CUDA
 
@@ -995,6 +1043,10 @@ void Metadata::LoadFromMemory(const void* memory, size_t memory_size) {
 }
 
 void Metadata::SaveBinaryToFile(BinaryWriter* writer) const {
+  if (!label_upper_bound_.empty()) {
+    Log::Fatal("Saving a Dataset with label_upper_bound to binary format is not supported "
+               "(binary Dataset format does not persist censoring bounds).");
+  }
   writer->AlignedWrite(&num_data_, sizeof(num_data_));
   writer->AlignedWrite(&num_weights_, sizeof(num_weights_));
   writer->AlignedWrite(&num_queries_, sizeof(num_queries_));

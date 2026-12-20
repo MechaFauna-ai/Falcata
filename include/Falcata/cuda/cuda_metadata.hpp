@@ -32,9 +32,12 @@ class CUDAMetadata {
             const std::vector<data_size_t>& query_boundaries,
             const std::vector<label_t>& query_weights,
             const std::vector<double>& init_score,
-            const std::vector<data_size_t>& positions = {});
+            const std::vector<data_size_t>& positions = {},
+            const std::vector<label_t>& label_upper_bound = {});
 
   void SetLabel(const label_t* label, data_size_t len);
+
+  void SetLabelUpperBound(const label_t* label_upper_bound, data_size_t len);
 
   void SetWeights(const label_t* weights, data_size_t len);
 
@@ -46,6 +49,8 @@ class CUDAMetadata {
   void SetInitScore(const double* init_score, data_size_t len);
 
   const label_t* cuda_label() const { return cuda_label_.RawData(); }
+
+  const label_t* cuda_label_upper_bound() const { return cuda_label_upper_bound_.RawData(); }
 
   const label_t* cuda_weights() const { return cuda_weights_.RawData(); }
 
@@ -59,6 +64,7 @@ class CUDAMetadata {
 
  private:
   CUDAVector<label_t> cuda_label_;
+  CUDAVector<label_t> cuda_label_upper_bound_;
   CUDAVector<label_t> cuda_weights_;
   CUDAVector<data_size_t> cuda_query_boundaries_;
   CUDAVector<data_size_t> cuda_positions_;
