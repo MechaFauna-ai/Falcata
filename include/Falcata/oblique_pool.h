@@ -35,8 +35,10 @@ namespace Falcata {
  */
 struct EmbeddedObliquePool {
   static constexpr int kFormatVersion = 1;
+  static constexpr int kRankGaussFormatVersion = 2;
   static constexpr int32_t kMaxStackNormCols = 1024;
   static constexpr int32_t kMaxNaSummaryBlocks = 32;
+  static constexpr int32_t kMaxRankGaussKnots = 64;
 
   int32_t num_raw_features = 0;
   int32_t num_proj = 0;
@@ -48,11 +50,29 @@ struct EmbeddedObliquePool {
   std::vector<int32_t> proj_cols;     // [total_terms], each in [0, num_raw_features)
   std::vector<double> proj_weights;   // [total_terms]
 
+  // Optional v2 RankGauss monotone piecewise-linear quantile-normal tables (empty for v1 pools).
+  // For column c with rg_offsets[c+1] - rg_offsets[c] >= 2, input raw values are mapped through
+  // clamped piecewise-linear interpolation on (rg_knots_x[lo..hi), rg_knots_z[lo..hi)) in float32
+  // (NaN -> 0.0f); columns with empty ranges fall back to (v - center[c]) / scale[c].
+  std::vector<int64_t> rg_offsets;   // [num_raw_features + 1] when non-empty
+  std::vector<double> rg_knots_x;    // [total_rg_knots], strictly ascending in float32 per col
+  std::vector<double> rg_knots_z;    // [total_rg_knots], finite & non-decreasing per col
+
   // Cached float32 copies and sorted unique referenced raw column indices for hot-path predict.
   std::vector<float> center_f32;
   std::vector<float> scale_f32;
   std::vector<float> proj_weights_f32;
+  std::vector<float> rg_knots_x_f32;
+  std::vector<float> rg_knots_z_f32;
   std::vector<int32_t> referenced_cols;
+
+  bool HasRankGauss() const {
+    return !rg_knots_x.empty();
+  }
+
+  int64_t TotalRankGaussKnots() const {
+    return static_cast<int64_t>(rg_knots_x.size());
+  }
 
   int32_t NumNaFeatures() const {
     return (na_summary_blocks > 0) ? (1 + na_summary_blocks) : 0;
@@ -83,7 +103,10 @@ struct EmbeddedObliquePool {
            scale == other.scale &&
            proj_offsets == other.proj_offsets &&
            proj_cols == other.proj_cols &&
-           proj_weights == other.proj_weights;
+           proj_weights == other.proj_weights &&
+           rg_offsets == other.rg_offsets &&
+           rg_knots_x == other.rg_knots_x &&
+           rg_knots_z == other.rg_knots_z;
   }
 
   bool operator!=(const EmbeddedObliquePool& other) const {
@@ -194,6 +217,62 @@ struct EmbeddedObliquePool {
         referenced_cols.push_back(c);
       }
     }
+
+    rg_knots_x_f32.clear();
+    rg_knots_z_f32.clear();
+    const bool has_rg_meta = !rg_offsets.empty() || !rg_knots_x.empty() || !rg_knots_z.empty();
+    if (has_rg_meta) {
+      if (rg_offsets.size() != static_cast<size_t>(num_raw_features) + 1) {
+        Log::Fatal("EmbeddedObliquePool: rg_offsets length (%zu) must equal num_raw_features + 1 (%d)",
+                   rg_offsets.size(), num_raw_features + 1);
+      }
+      if (rg_offsets[0] != 0) {
+        Log::Fatal("EmbeddedObliquePool: rg_offsets[0] must be 0");
+      }
+      for (int32_t c = 0; c < num_raw_features; ++c) {
+        const int64_t lo = rg_offsets[static_cast<size_t>(c)];
+        const int64_t hi = rg_offsets[static_cast<size_t>(c + 1)];
+        if (hi < lo) {
+          Log::Fatal("EmbeddedObliquePool: rg_offsets must be non-decreasing at col %d", c);
+        }
+        const int64_t k = hi - lo;
+        if (k != 0 && (k < 2 || k > kMaxRankGaussKnots)) {
+          Log::Fatal("EmbeddedObliquePool: col %d RankGauss knot count (%" PRId64 ") must be 0 or in [2, %d]",
+                     c, k, kMaxRankGaussKnots);
+        }
+      }
+      const int64_t total_rg = rg_offsets[static_cast<size_t>(num_raw_features)];
+      if (total_rg <= 0 ||
+          rg_knots_x.size() != static_cast<size_t>(total_rg) ||
+          rg_knots_z.size() != static_cast<size_t>(total_rg)) {
+        Log::Fatal("EmbeddedObliquePool: rg_knots_x/rg_knots_z must be non-empty and match rg_offsets[num_raw_features]");
+      }
+      rg_knots_x_f32.resize(static_cast<size_t>(total_rg));
+      rg_knots_z_f32.resize(static_cast<size_t>(total_rg));
+      for (int32_t c = 0; c < num_raw_features; ++c) {
+        const int64_t lo = rg_offsets[static_cast<size_t>(c)];
+        const int64_t hi = rg_offsets[static_cast<size_t>(c + 1)];
+        for (int64_t p = lo; p < hi; ++p) {
+          const double kx = rg_knots_x[static_cast<size_t>(p)];
+          const double kz = rg_knots_z[static_cast<size_t>(p)];
+          const float kxf = static_cast<float>(kx);
+          const float kzf = static_cast<float>(kz);
+          if (!std::isfinite(kx) || !std::isfinite(kxf) || !std::isfinite(kz) || !std::isfinite(kzf)) {
+            Log::Fatal("EmbeddedObliquePool: RankGauss knot[%" PRId64 "] must be finite float32", p);
+          }
+          if (p > lo) {
+            if (!(kxf > rg_knots_x_f32[static_cast<size_t>(p - 1)])) {
+              Log::Fatal("EmbeddedObliquePool: rg_knots_x must be strictly ascending in float32 within col %d", c);
+            }
+            if (kzf < rg_knots_z_f32[static_cast<size_t>(p - 1)]) {
+              Log::Fatal("EmbeddedObliquePool: rg_knots_z must be non-decreasing within col %d", c);
+            }
+          }
+          rg_knots_x_f32[static_cast<size_t>(p)] = kxf;
+          rg_knots_z_f32[static_cast<size_t>(p)] = kzf;
+        }
+      }
+    }
   }
 
   template <typename InT>
@@ -203,6 +282,52 @@ struct EmbeddedObliquePool {
       v = ctr;
     }
     return (v - ctr) / scl;
+  }
+
+  template <typename InT>
+  static inline float NormalizeScalarRG(InT raw,
+                                        int32_t col,
+                                        float ctr,
+                                        float scl,
+                                        const int64_t* rg_off,
+                                        const float* rg_x,
+                                        const float* rg_z) {
+    if (rg_off != nullptr) {
+      const int64_t lo = rg_off[col];
+      const int64_t hi = rg_off[col + 1];
+      if (hi - lo >= 2) {
+        const float v = static_cast<float>(raw);
+        if (std::isnan(v)) {
+          return 0.0f;
+        }
+        if (v <= rg_x[lo]) {
+          return rg_z[lo];
+        }
+        if (v >= rg_x[hi - 1]) {
+          return rg_z[hi - 1];
+        }
+        int64_t l = lo;
+        int64_t r = hi - 1;
+        while (l + 1 < r) {
+          const int64_t mid = l + ((r - l) >> 1);
+          if (rg_x[mid] <= v) {
+            l = mid;
+          } else {
+            r = mid;
+          }
+        }
+        const float dx = rg_x[l + 1] - rg_x[l];
+        float t;
+        if (std::isfinite(dx)) {
+          t = (v - rg_x[l]) / dx;
+        } else {
+          const float half_dx = (rg_x[l + 1] * 0.5f) - (rg_x[l] * 0.5f);
+          t = ((v * 0.5f) - (rg_x[l] * 0.5f)) / half_dx;
+        }
+        return rg_z[l] + t * (rg_z[l + 1] - rg_z[l]);
+      }
+    }
+    return NormalizeScalar(raw, ctr, scl);
   }
 
   /*!
@@ -216,13 +341,16 @@ struct EmbeddedObliquePool {
     const float* weights = proj_weights_f32.data();
     const float* ctr = center_f32.data();
     const float* scl = scale_f32.data();
+    const int64_t* rg_off = HasRankGauss() ? rg_offsets.data() : nullptr;
+    const float* rg_x = HasRankGauss() ? rg_knots_x_f32.data() : nullptr;
+    const float* rg_z = HasRankGauss() ? rg_knots_z_f32.data() : nullptr;
 
     if (num_proj > 0) {
       if (num_raw_features <= kMaxStackNormCols &&
           static_cast<int64_t>(referenced_cols.size()) < static_cast<int64_t>(proj_cols.size())) {
         float norm_buf[kMaxStackNormCols];
         for (int32_t c : referenced_cols) {
-          norm_buf[c] = NormalizeScalar(raw_row[c], ctr[c], scl[c]);
+          norm_buf[c] = NormalizeScalarRG(raw_row[c], c, ctr[c], scl[c], rg_off, rg_x, rg_z);
         }
         for (int32_t j = 0; j < num_proj; ++j) {
           const int64_t t_start = offsets[j];
@@ -240,7 +368,7 @@ struct EmbeddedObliquePool {
           float acc = 0.0f;
           for (int64_t t = t_start; t < t_end; ++t) {
             const int32_t c = cols[t];
-            acc += NormalizeScalar(raw_row[c], ctr[c], scl[c]) * weights[t];
+            acc += NormalizeScalarRG(raw_row[c], c, ctr[c], scl[c], rg_off, rg_x, rg_z) * weights[t];
           }
           out_proj[j] = static_cast<OutT>(acc);
         }
@@ -269,8 +397,9 @@ struct EmbeddedObliquePool {
     std::stringstream ss;
     Common::C_stringstream(ss);
     ss << std::setprecision(17);
+    const bool is_v2 = HasRankGauss();
     ss << "\noblique_pool:\n";
-    ss << "version=" << kFormatVersion << "\n";
+    ss << "version=" << (is_v2 ? kRankGaussFormatVersion : kFormatVersion) << "\n";
     ss << "num_raw_features=" << num_raw_features << "\n";
     ss << "num_proj=" << num_proj << "\n";
     if (na_summary_blocks > 0) {
@@ -304,6 +433,23 @@ struct EmbeddedObliquePool {
       if (i > 0) ss << ' ';
       ss << proj_weights[i];
     }
+    if (is_v2) {
+      ss << "\nrg_offsets=";
+      for (size_t i = 0; i < rg_offsets.size(); ++i) {
+        if (i > 0) ss << ' ';
+        ss << rg_offsets[i];
+      }
+      ss << "\nrg_knots_x=";
+      for (size_t i = 0; i < rg_knots_x.size(); ++i) {
+        if (i > 0) ss << ' ';
+        ss << rg_knots_x[i];
+      }
+      ss << "\nrg_knots_z=";
+      for (size_t i = 0; i < rg_knots_z.size(); ++i) {
+        if (i > 0) ss << ' ';
+        ss << rg_knots_z[i];
+      }
+    }
     ss << "\nend of oblique_pool\n";
     out->append(ss.str());
   }
@@ -319,6 +465,9 @@ struct EmbeddedObliquePool {
     bool has_offsets = false;
     bool has_cols = false;
     bool has_weights = false;
+    bool has_rg_off = false;
+    bool has_rg_x = false;
+    bool has_rg_z = false;
 
     for (const std::string& line : lines) {
       if (line.empty()) {
@@ -357,13 +506,35 @@ struct EmbeddedObliquePool {
       } else if (key == "proj_weights") {
         pool->proj_weights = val.empty() ? std::vector<double>() : CommonC::StringToArray<double>(val.c_str(), ' ');
         has_weights = true;
+      } else if (key == "rg_offsets") {
+        pool->rg_offsets = val.empty() ? std::vector<int64_t>() : CommonC::StringToArray<int64_t>(val.c_str(), ' ');
+        has_rg_off = true;
+      } else if (key == "rg_knots_x") {
+        pool->rg_knots_x = val.empty() ? std::vector<double>() : CommonC::StringToArray<double>(val.c_str(), ' ');
+        has_rg_x = true;
+      } else if (key == "rg_knots_z") {
+        pool->rg_knots_z = val.empty() ? std::vector<double>() : CommonC::StringToArray<double>(val.c_str(), ' ');
+        has_rg_z = true;
       } else {
         Log::Fatal("Model format error: unknown key '%s' in oblique_pool section", key.c_str());
       }
     }
 
-    if (version != kFormatVersion) {
-      Log::Fatal("Model format error: unsupported oblique_pool version %d (expected %d)", version, kFormatVersion);
+    if (version != kFormatVersion && version != kRankGaussFormatVersion) {
+      Log::Fatal("Model format error: unsupported oblique_pool version %d (expected %d or %d)",
+                 version, kFormatVersion, kRankGaussFormatVersion);
+    }
+    if (version == kFormatVersion) {
+      if (has_rg_off || has_rg_x || has_rg_z) {
+        Log::Fatal("Model format error: v1 oblique_pool section contains unsupported v2 RankGauss fields");
+      }
+    } else {
+      if (!has_rg_off || !has_rg_x || !has_rg_z) {
+        Log::Fatal("Model format error: incomplete v2 oblique_pool RankGauss section");
+      }
+      if (pool->rg_knots_x.empty()) {
+        Log::Fatal("Model format error: v2 oblique_pool requires at least one RankGauss knot");
+      }
     }
     if (!has_raw || !has_proj || !has_center || !has_scale || !has_offsets || !has_cols || !has_weights) {
       Log::Fatal("Model format error: incomplete oblique_pool section");

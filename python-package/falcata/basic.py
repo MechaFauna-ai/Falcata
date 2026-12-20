@@ -8302,6 +8302,9 @@ class Booster:
         """
         na_blocks = int(na_summary_blocks)
         na_lim = int(na_raw_limit)
+        rg_offsets_raw: Optional[np.ndarray] = None
+        rg_knots_x_raw: Optional[np.ndarray] = None
+        rg_knots_z_raw: Optional[np.ndarray] = None
         if pool is None:
             if na_blocks <= 0:
                 raise ValueError("pool cannot be None unless na_summary_blocks > 0")
@@ -8373,10 +8376,71 @@ class Booster:
                 else:
                     cols = np.empty(0, dtype=np.int32)
                     weights = np.empty(0, dtype=np.float64)
+                if getattr(pool, "has_rank_gauss_", False) and total_terms > 0:
+                    from .oblique import _validate_rank_gauss_arrays  # noqa: PLC0415
+
+                    p_rg_off, _, _ = _validate_rank_gauss_arrays(
+                        pool_n_feat,
+                        getattr(pool, "rg_offsets_", None),
+                        getattr(pool, "rg_knots_x_", None),
+                        getattr(pool, "rg_knots_z_", None),
+                    )
+                    p_rg_x = np.ascontiguousarray(pool.rg_knots_x_, dtype=np.float64)
+                    p_rg_z = np.ascontiguousarray(pool.rg_knots_z_, dtype=np.float64)
+                    if len(p_rg_x) == 0:
+                        pass
+                    elif col_map is None:
+                        rg_offsets_raw = p_rg_off
+                        rg_knots_x_raw = p_rg_x
+                        rg_knots_z_raw = p_rg_z
+                    else:
+                        raw_x_by_col: List[Optional[np.ndarray]] = [None] * n_raw
+                        raw_z_by_col: List[Optional[np.ndarray]] = [None] * n_raw
+                        for pi in range(pool_n_feat):
+                            lo, hi = int(p_rg_off[pi]), int(p_rg_off[pi + 1])
+                            if hi > lo:
+                                rc = int(col_map[pi])
+                                raw_x_by_col[rc] = p_rg_x[lo:hi]
+                                raw_z_by_col[rc] = p_rg_z[lo:hi]
+                        rg_offsets_raw = np.zeros(n_raw + 1, dtype=np.int64)
+                        x_chunks: List[np.ndarray] = []
+                        z_chunks: List[np.ndarray] = []
+                        acc_k = 0
+                        for rc in range(n_raw):
+                            xc = raw_x_by_col[rc]
+                            zc = raw_z_by_col[rc]
+                            if xc is not None and zc is not None:
+                                acc_k += len(xc)
+                                x_chunks.append(xc)
+                                z_chunks.append(zc)
+                            rg_offsets_raw[rc + 1] = acc_k
+                        if x_chunks:
+                            rg_knots_x_raw = np.ascontiguousarray(np.concatenate(x_chunks), dtype=np.float64)
+                            rg_knots_z_raw = np.ascontiguousarray(np.concatenate(z_chunks), dtype=np.float64)
+                        else:
+                            rg_offsets_raw = None
 
         cols_ptr = ctypes.c_void_p(int(cols.ctypes.data) if len(cols) > 0 else 0)
         weights_ptr = ctypes.c_void_p(int(weights.ctypes.data) if len(weights) > 0 else 0)
-        if na_blocks > 0 or na_lim > 0 or n_proj == 0:
+        if rg_offsets_raw is not None and rg_knots_x_raw is not None and rg_knots_z_raw is not None:
+            _safe_call(
+                _LIB.FLC_BoosterSetObliquePoolV2(
+                    self._handle,
+                    ctypes.c_int32(n_raw),
+                    ctypes.c_int32(n_proj),
+                    ctypes.c_void_p(int(offsets.ctypes.data)),
+                    cols_ptr,
+                    weights_ptr,
+                    ctypes.c_void_p(int(center.ctypes.data)),
+                    ctypes.c_void_p(int(scale.ctypes.data)),
+                    ctypes.c_int32(na_blocks),
+                    ctypes.c_int32(na_lim),
+                    ctypes.c_void_p(int(rg_offsets_raw.ctypes.data)),
+                    ctypes.c_void_p(int(rg_knots_x_raw.ctypes.data)),
+                    ctypes.c_void_p(int(rg_knots_z_raw.ctypes.data)),
+                )
+            )
+        elif na_blocks > 0 or na_lim > 0 or n_proj == 0:
             _safe_call(
                 _LIB.FLC_BoosterSetObliquePoolEx(
                     self._handle,
