@@ -322,7 +322,18 @@ std::string DiverseEnsembleFamiliesAdaptiveJSON(const std::string& task,
                                                 int64_t min_class_count,
                                                 int default_num_boost_round,
                                                 int default_early_stopping_rounds,
-                                                double na_rate = 0.0);
+                                                double na_rate = 0.0,
+                                                bool enable_regression_convergence = true);
+
+/*!
+ * \brief Compute the adaptive histogram bin count (``max_bin``) for a diverse ensemble table.
+ */
+int ComputeEnsembleAutoMaxBin(int64_t n_rows, int n_features, bool is_cuda = false);
+
+/*!
+ * \brief Resolve ``nfold="auto"`` for a diverse ensemble given preset, row count, and rarest class count.
+ */
+int ComputeEnsembleAutoNFold(const std::string& preset, int64_t n_rows, int64_t min_class_count);
 
 }  // namespace Falcata
 

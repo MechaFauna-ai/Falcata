@@ -4,6 +4,7 @@
 import ctypes
 import dataclasses
 import json
+import operator
 import time
 import warnings
 from dataclasses import dataclass, field
@@ -446,6 +447,54 @@ def _linear_diverse_specs(
     return _specs_from_native_json(buf.value.decode("utf-8"))
 
 
+_INT32_MIN = -(1 << 31)
+_INT32_MAX = (1 << 31) - 1
+_INT64_MIN = -(1 << 63)
+_INT64_MAX = (1 << 63) - 1
+
+
+def _checked_c_int(val: int, name: str) -> ctypes.c_int:
+    iv = operator.index(val)
+    if iv < _INT32_MIN or iv > _INT32_MAX:
+        raise OverflowError(f"{name} ({iv}) out of 32-bit signed integer range")
+    return ctypes.c_int(iv)
+
+
+def _checked_c_int64(val: int, name: str) -> ctypes.c_int64:
+    iv = operator.index(val)
+    if iv < _INT64_MIN or iv > _INT64_MAX:
+        raise OverflowError(f"{name} ({iv}) out of 64-bit signed integer range")
+    return ctypes.c_int64(iv)
+
+
+def _auto_max_bin_native(n_rows: int, n_features: int, *, is_cuda: bool = False) -> int:
+    """Query native C++ ``FLC_EnsembleAutoMaxBin`` for adaptive histogram bin count."""
+    out = ctypes.c_int(255)
+    _safe_call(
+        _LIB.FLC_EnsembleAutoMaxBin(
+            _checked_c_int64(n_rows, "n_rows"),
+            _checked_c_int(n_features, "n_features"),
+            ctypes.c_int(1 if is_cuda else 0),
+            ctypes.byref(out),
+        )
+    )
+    return int(out.value)
+
+
+def _auto_nfold_native(preset: str, n_rows: int, min_class_count: int = 0) -> int:
+    """Query native C++ ``FLC_EnsembleAutoNFold`` to resolve ``nfold='auto'``."""
+    out = ctypes.c_int(5)
+    _safe_call(
+        _LIB.FLC_EnsembleAutoNFold(
+            _c_str(preset),
+            _checked_c_int64(n_rows, "n_rows"),
+            _checked_c_int64(min_class_count, "min_class_count"),
+            ctypes.byref(out),
+        )
+    )
+    return int(out.value)
+
+
 def default_diverse_specs(
     task: str = "binary",
     *,
@@ -866,7 +915,7 @@ class DiverseEnsemble:
         specs: Optional[Sequence[ModelSpec]] = None,
         preset: str = "standard",
         base_params: Optional[Dict[str, Any]] = None,
-        nfold: int = 5,
+        nfold: Union[int, str] = 5,
         num_boost_round: int = 500,
         early_stopping_rounds: int = 50,
         selector: str = "nn_logistic",
@@ -894,6 +943,7 @@ class DiverseEnsemble:
         cat_ctr_priors: Union[str, Sequence[float]] = "auto",
         cat_high_card_threshold: int = 256,
         small_n_scaling: bool = True,
+        auto_max_bin: bool = True,
     ):
         if task not in ("binary", "regression", "multiclass"):
             raise ValueError(f"task must be 'binary', 'regression', or 'multiclass', got {task!r}")
@@ -941,8 +991,19 @@ class DiverseEnsemble:
             raise ValueError(f"imbalance_threshold must lie in (0, 0.5], got {imbalance_threshold}")
         if batch_mode not in ("by_family", "all_at_once"):
             raise ValueError(f"batch_mode must be 'by_family' or 'all_at_once', got {batch_mode!r}")
-        if nfold < 2:
-            raise ValueError(f"nfold must be >= 2, got {nfold}")
+        if isinstance(nfold, str):
+            if nfold != "auto":
+                raise ValueError(f"nfold must be 'auto' or an int >= 2, got {nfold!r}")
+            parsed_nfold: Union[int, str] = "auto"
+        elif isinstance(nfold, bool):
+            raise ValueError(f"nfold must be 'auto' or an int >= 2, got {nfold!r}")
+        else:
+            try:
+                parsed_nfold = operator.index(nfold)
+            except TypeError as exc:
+                raise ValueError(f"nfold must be 'auto' or an int >= 2, got {nfold!r}") from exc
+            if parsed_nfold < 2:
+                raise ValueError(f"nfold must be 'auto' or an int >= 2, got {nfold!r}")
         self.task = task
         self.num_class = int(num_class) if num_class is not None else None
         self.num_class_: int = int(num_class) if num_class is not None else 1
@@ -950,7 +1011,8 @@ class DiverseEnsemble:
         self.specs_input = list(specs) if specs is not None else None
         self.preset = preset
         self.base_params = dict(base_params) if base_params is not None else {}
-        self.nfold = int(nfold)
+        self.nfold: Union[int, str] = parsed_nfold
+        self.nfold_: int = 5 if isinstance(parsed_nfold, str) else parsed_nfold
         self.num_boost_round = int(num_boost_round)
         self.early_stopping_rounds = int(early_stopping_rounds)
         self.selector = selector
@@ -995,9 +1057,11 @@ class DiverseEnsemble:
         )
         self.cat_high_card_threshold = int(cat_high_card_threshold)
         self.small_n_scaling = bool(small_n_scaling)
+        self.auto_max_bin = bool(auto_max_bin)
 
         self.specs_: List[ModelSpec] = []
         self.small_n_applied_: bool = False
+        self.auto_max_bin_: Optional[int] = None
         self.minority_rate_: Optional[float] = None
         self.imbalance_applied_: bool = False
         self.cat_ctr_applied_: bool = False
@@ -1312,20 +1376,20 @@ class DiverseEnsemble:
                 if spec_feature_masks is not None and spec_idx in spec_feature_masks:
                     fam_masks = np.broadcast_to(
                         spec_feature_masks[spec_idx][None, :],
-                        (self.nfold, spec_feature_masks[spec_idx].shape[0]),
+                        (self.nfold_, spec_feature_masks[spec_idx].shape[0]),
                     )
                 vmk = _member_valid_metric_kind(self.task, sp, fam_params)
                 use_tomek = bool(sp.tomek and tomek_keep is not None)
                 ens = Ensemble(
                     params=fam_params,
-                    members=Bags(k=self.nfold, base_seed=self.seed + spec_idx * 100),
+                    members=Bags(k=self.nfold_, base_seed=self.seed + spec_idx * 100),
                     num_boost_round=rounds,
                 ).fit(
                     ds,
                     fold_ids=fold_ids,
                     member_feature_masks=fam_masks,
-                    member_rows=[sp.rows] * self.nfold,
-                    member_valid_metric_kinds=[vmk] * self.nfold,
+                    member_rows=[sp.rows] * self.nfold_,
+                    member_valid_metric_kinds=[vmk] * self.nfold_,
                     base_row_mult=tomek_keep if use_tomek else None,
                     base_row_mult_exempt_fold=tomek_exempt if use_tomek else None,
                     early_stopping_rounds=es,
@@ -1386,7 +1450,7 @@ class DiverseEnsemble:
                 any_tomek_used = True
             r_sp = sp.num_boost_round if sp.num_boost_round is not None else self.num_boost_round
             max_rounds = max(max_rounds, r_sp)
-            for f in range(self.nfold):
+            for f in range(self.nfold_):
                 ov = _canonicalize_params(sp.params)
                 ov["num_iterations"] = r_sp
                 ov.setdefault("bagging_seed", self.seed + si * 100 + f)
@@ -1448,7 +1512,7 @@ class DiverseEnsemble:
             sp = self.specs_[si]
             fam_params = dict(base_params)
             fam_params.update(_canonicalize_params(sp.params))
-            fam_bsts = ens.boosters_[pos * self.nfold : (pos + 1) * self.nfold]
+            fam_bsts = ens.boosters_[pos * self.nfold_ : (pos + 1) * self.nfold_]
             boosters_grp[pos] = fam_bsts
             oof_grp[:, pos] = oof_2d[pos]
             n_trees_eff = sum(b.best_iteration if b.best_iteration > 0 else b.num_trees() for b in fam_bsts)
@@ -1496,7 +1560,7 @@ class DiverseEnsemble:
             sp_params = _canonicalize_params(dict(sp.params))
             sp_iters = self.num_boost_round if sp.num_boost_round is None else int(sp.num_boost_round)
             sp_es = self.early_stopping_rounds if sp.early_stopping_rounds is None else int(sp.early_stopping_rounds)
-            for fold in range(self.nfold):
+            for fold in range(self.nfold_):
                 ov = dict(sp_params)
                 ov.setdefault("seed", self.seed + si * 1009 + fold * 31)
                 overrides.append(ov)
@@ -1536,8 +1600,8 @@ class DiverseEnsemble:
         k_off = 0
         for si in spec_indices:
             sp = self.specs_[si]
-            fam_bsts = all_bsts[k_off : k_off + self.nfold]
-            k_off += self.nfold
+            fam_bsts = all_bsts[k_off : k_off + self.nfold_]
+            k_off += self.nfold_
             boosters_grp.append(fam_bsts)
             n_trees_all = sum(b.num_trees() for b in fam_bsts)
             n_trees_eff = sum(
@@ -1616,21 +1680,38 @@ class DiverseEnsemble:
         if self.imbalance_applied_ and "tail_bin_fraction" not in base_params:
             base_params["tail_bin_fraction"] = 0.2
 
+        if self.task == "binary" and profile is not None and n_rows > 0:
+            min_cls_n = int(round(profile.minority_rate * n_rows))
+        elif self.task == "multiclass" and n_rows > 0:
+            mc_counts = np.bincount(y_arr.astype(np.int64))
+            nz_counts = mc_counts[mc_counts > 0]
+            min_cls_n = int(nz_counts.min()) if nz_counts.size > 0 else 0
+        else:
+            min_cls_n = 0
+
+        if isinstance(self.nfold, str):
+            if fold_ids is not None:
+                fids_tmp = np.asarray(fold_ids).ravel()
+                if fids_tmp.size == 0 or not np.issubdtype(fids_tmp.dtype, np.integer):
+                    raise ValueError("fold_ids must be a non-empty integer array when nfold='auto'")
+                resolved_nfold = int(fids_tmp.max()) + 1
+                if resolved_nfold < 2:
+                    raise ValueError(f"fold_ids must define at least 2 folds, got {resolved_nfold}")
+                self.nfold_ = resolved_nfold
+            else:
+                self.nfold_ = _auto_nfold_native(self.preset, n_rows, min_cls_n)
+        else:
+            self.nfold_ = int(self.nfold)
+
         self.small_n_applied_ = False
         if self.specs_input is not None:
             self.specs_ = list(self.specs_input)
         else:
             catalog_na_rate = 0.0 if "missing_value_policy" in base_params else self.na_rate_
-            if self.task == "binary" and profile is not None and n_rows > 0:
-                min_cls_n = int(round(profile.minority_rate * n_rows))
-            elif self.task == "multiclass" and n_rows > 0:
-                min_cls_n = int(np.bincount(y_arr.astype(np.int64), minlength=int(self.num_class or 0)).min())
-            else:
-                min_cls_n = 0
             eff_nfold = (
                 int(np.unique(np.asarray(fold_ids).ravel()).size)
                 if (fold_ids is not None and np.asarray(fold_ids).size > 0)
-                else self.nfold
+                else self.nfold_
             )
             use_small_n = self.small_n_scaling and not _parse_bool_param(base_params.get("linear_tree", False))
             self.specs_ = default_diverse_specs(
@@ -1647,7 +1728,7 @@ class DiverseEnsemble:
                 early_stopping_rounds=self.early_stopping_rounds,
             )
             self.small_n_applied_ = any(sp.name == "gbdt_small_n_fine" for sp in self.specs_)
-            if self.small_n_applied_ and "min_sum_hessian_in_leaf" in base_params:
+            if "min_sum_hessian_in_leaf" in base_params:
                 for sp in self.specs_:
                     sp.params.pop("min_sum_hessian_in_leaf", None)
             lin_obj = (
@@ -1698,13 +1779,13 @@ class DiverseEnsemble:
 
         # Build deterministic stratified (binary/multiclass) or KFold (regression) fold_ids natively in C++.
         if fold_ids is None:
-            if self.nfold > 255:
-                raise ValueError(f"nfold must be <= 255 for uint8 fold_ids, got {self.nfold}")
+            if self.nfold_ > 255:
+                raise ValueError(f"nfold must be <= 255 for uint8 fold_ids, got {self.nfold_}")
             is_cls = self.task in ("binary", "multiclass")
             mode = 1 if is_cls else 0
             fids = _build_fold_ids_native(
                 n_rows,
-                self.nfold,
+                self.nfold_,
                 mode=mode,
                 shuffle=True,
                 seed=self.seed,
@@ -1720,11 +1801,11 @@ class DiverseEnsemble:
                 raise ValueError("fold_ids values must lie in [0, 255]")
             fids = fids_i64.astype(np.uint8)
             n_supplied = int(fids.max()) + 1 if fids.size > 0 else 0
-            if n_supplied != self.nfold:
+            if n_supplied != self.nfold_:
                 raise ValueError(
-                    f"fold_ids defines {n_supplied} folds (0..{n_supplied - 1}), expected nfold={self.nfold}"
+                    f"fold_ids defines {n_supplied} folds (0..{n_supplied - 1}), expected nfold={self.nfold_}"
                 )
-            counts = np.bincount(fids, minlength=self.nfold)
+            counts = np.bincount(fids, minlength=self.nfold_)
             if np.any(counts <= 0) or np.any(counts >= n_rows):
                 raise ValueError("Every fold in fold_ids must have at least one validation and one training row.")
         self.fold_ids_ = fids
@@ -1860,6 +1941,19 @@ class DiverseEnsemble:
         has_explicit_cat_cap = any(alias in ds_params for alias in _ConfigAliases.get("max_cat_bins"))
         if self.cat_ctr_applied_ and self.cat_high_card_threshold > 0 and not has_explicit_cat_cap:
             ds_params["max_cat_bins"] = self.cat_high_card_threshold
+        has_explicit_max_bin = any(alias in ds_params for alias in _ConfigAliases.get("max_bin"))
+        self.auto_max_bin_ = None
+        if self.auto_max_bin and not has_explicit_max_bin and self._n_raw_features is not None:
+            eff_dev = str(self.device_type).strip().lower()
+            for dev_alias in _ConfigAliases.get("device_type"):
+                if dev_alias in ds_params and ds_params[dev_alias] is not None:
+                    eff_dev = str(ds_params[dev_alias]).strip().lower()
+                    break
+            auto_mb = _auto_max_bin_native(n_rows, self._n_raw_features, is_cuda=(eff_dev in ("cuda", "gpu")))
+            self.auto_max_bin_ = auto_mb
+            if auto_mb != 255:
+                base_params["max_bin"] = auto_mb
+                ds_params["max_bin"] = auto_mb
 
         ds_raw_s = 0.0
         t_train_all = time.perf_counter()
@@ -1922,7 +2016,7 @@ class DiverseEnsemble:
                     raise ValueError(
                         f"Linear-tree spec {sp_lin.name!r} does not support oblique, tomek, or custom row policies."
                     )
-            lin_ds_params = dict(base_params)
+            lin_ds_params = dict(ds_params)
             lin_ds_params["linear_tree"] = True
             ds_lin = Dataset(X_train_unified, label=y_arr, params=lin_ds_params, free_raw_data=False).construct()
             if raw_mask is None and self.oblique_pool_ is not None:
@@ -1942,7 +2036,7 @@ class DiverseEnsemble:
                 sp = self.specs_[si]
                 r_sp = sp.num_boost_round if sp.num_boost_round is not None else self.num_boost_round
                 es_sp = sp.early_stopping_rounds if sp.early_stopping_rounds is not None else self.early_stopping_rounds
-                for f in range(self.nfold):
+                for f in range(self.nfold_):
                     ov = _canonicalize_params(sp.params)
                     ov["linear_tree"] = True
                     ov["seed"] = self.seed + si * 100 + f
@@ -1974,7 +2068,7 @@ class DiverseEnsemble:
             dt_lin = float(res_lin["train_ms"]) / 1000.0
             for pos, si in enumerate(linear_indices):
                 sp = self.specs_[si]
-                fam_bsts = res_lin["boosters"][pos * self.nfold : (pos + 1) * self.nfold]
+                fam_bsts = res_lin["boosters"][pos * self.nfold_ : (pos + 1) * self.nfold_]
                 self.family_boosters_[si] = fam_bsts
                 oof_raw[:, si] = oof_lin[:, pos]
                 n_all = sum(b.num_trees() for b in fam_bsts)
@@ -2139,7 +2233,7 @@ class DiverseEnsemble:
         if self.task == "binary" and self.imbalance_applied_:
             n_pos_all = int(np.sum(y_arr > 0.5))
             n_min_all = min(n_pos_all, n_rows - n_pos_all)
-            n_min_fold = max(1, int(round(n_min_all * (self.nfold - 1) / self.nfold)))
+            n_min_fold = max(1, int(round(n_min_all * (self.nfold_ - 1) / self.nfold_)))
             l2_mdl = max(10, min(50, int(n_min_fold * 0.15)))
         else:
             l2_mdl = max(50, n_rows // 200)
@@ -2167,7 +2261,7 @@ class DiverseEnsemble:
 
         l2_oof_delta = np.zeros(n_rows, dtype=np.float64)
         l2_boosters: List[Booster] = []
-        for k in range(self.nfold):
+        for k in range(self.nfold_):
             tr_idx = np.flatnonzero(fold_ids != k)
             va = fold_ids == k
             # Early-stop on an inner 15% holdout of tr_idx (stratified for binary) so outer fold va stays untouched.
@@ -2716,6 +2810,9 @@ class DiverseEnsemble:
         return state
 
     def __setstate__(self, state: Dict[str, Any]) -> None:
+        state.setdefault("auto_max_bin", True)
+        state.setdefault("auto_max_bin_", None)
+        state.setdefault("nfold_", state.get("nfold", 5) if isinstance(state.get("nfold", 5), int) else 5)
         self.__dict__.update(state)
         if self.compressed_model_ is None and self.selection_ is not None:
             spec = getattr(self, "_compression_spec", None)

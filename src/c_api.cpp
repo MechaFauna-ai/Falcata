@@ -2853,6 +2853,24 @@ int FLC_EnsembleDiverseFamiliesAdaptive(const char* task,
   API_END();
 }
 
+int FLC_EnsembleAutoMaxBin(int64_t n_rows, int n_features, int is_cuda, int* out_max_bin) {
+  API_BEGIN();
+  CHECK_NOTNULL(out_max_bin);
+  *out_max_bin = Falcata::ComputeEnsembleAutoMaxBin(n_rows, n_features, is_cuda != 0);
+  API_END();
+}
+
+int FLC_EnsembleAutoNFold(const char* preset,
+                          int64_t n_rows,
+                          int64_t min_class_count,
+                          int* out_nfold) {
+  API_BEGIN();
+  CHECK_NOTNULL(preset);
+  CHECK_NOTNULL(out_nfold);
+  *out_nfold = Falcata::ComputeEnsembleAutoNFold(preset, n_rows, min_class_count);
+  API_END();
+}
+
 int FLC_ComposeRowMult(int num_arrays,
                        const uint8_t* const* arrays,
                        int64_t num_data,
