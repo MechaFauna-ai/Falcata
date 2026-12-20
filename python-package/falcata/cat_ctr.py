@@ -31,8 +31,10 @@ from .libpath import _LIB
 __all__ = ["CatCTRPool"]
 
 _FLC_CAT_CTR_FIT_TRANSFORM: Any = None
+_FLC_CAT_CTR_FIT_TRANSFORM_MULTICLASS: Any = None
 _FLC_CAT_CTR_TRANSFORM: Any = None
 _FLC_CAT_CTR_POOL_GET_INFO: Any = None
+_FLC_CAT_CTR_POOL_GET_NUM_TARGETS: Any = None
 _FLC_CAT_CTR_POOL_FREE: Any = None
 _FLC_CAT_CTR_POOL_TO_STRING: Any = None
 _FLC_CAT_CTR_POOL_FROM_STRING: Any = None
@@ -64,6 +66,33 @@ if environ.get("FALCATA_BUILD_DOC", "False") != "True":
         ctypes.POINTER(ctypes.c_int32),  # out_num_cols
         ctypes.POINTER(ctypes.c_void_p),  # out_pool
     )(("FLC_CatCTRFitTransform", _LIB))
+    _FLC_CAT_CTR_FIT_TRANSFORM_MULTICLASS = ctypes.CFUNCTYPE(
+        ctypes.c_int,
+        ctypes.c_void_p,  # data
+        ctypes.c_int,  # data_type
+        ctypes.c_int64,  # nrow
+        ctypes.c_int32,  # ncol
+        ctypes.c_int,  # is_row_major
+        ctypes.c_void_p,  # cat_cols
+        ctypes.c_int32,  # num_cat_cols
+        ctypes.c_void_p,  # y
+        ctypes.c_int32,  # num_classes
+        ctypes.c_void_p,  # sample_weight
+        ctypes.c_void_p,  # fold_ids
+        ctypes.c_int,  # max_order
+        ctypes.c_int,  # max_pairs
+        ctypes.c_void_p,  # priors
+        ctypes.c_int,  # num_priors
+        ctypes.c_int,  # n_perms
+        ctypes.c_uint64,  # seed
+        ctypes.c_int,  # num_threads
+        ctypes.c_int,  # out_dtype
+        ctypes.c_int,  # copy_orig
+        ctypes.c_void_p,  # out_ctr
+        ctypes.c_int64,  # out_ctr_len
+        ctypes.POINTER(ctypes.c_int32),  # out_num_cols
+        ctypes.POINTER(ctypes.c_void_p),  # out_pool
+    )(("FLC_CatCTRFitTransformMulticlass", _LIB))
     _FLC_CAT_CTR_TRANSFORM = ctypes.CFUNCTYPE(
         ctypes.c_int,
         ctypes.c_void_p,  # pool_handle
@@ -85,6 +114,11 @@ if environ.get("FALCATA_BUILD_DOC", "False") != "True":
         ctypes.POINTER(ctypes.c_int32),
         ctypes.POINTER(ctypes.c_int64),
     )(("FLC_CatCTRPoolGetInfo", _LIB))
+    _FLC_CAT_CTR_POOL_GET_NUM_TARGETS = ctypes.CFUNCTYPE(
+        ctypes.c_int,
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_int32),
+    )(("FLC_CatCTRPoolGetNumTargets", _LIB))
     _FLC_CAT_CTR_POOL_FREE = ctypes.CFUNCTYPE(
         ctypes.c_int,
         ctypes.c_void_p,
@@ -206,6 +240,7 @@ class CatCTRPool:
         self.num_raw_features_: int = 0
         self.num_ctr_features_: int = 0
         self.num_specs_: int = 0
+        self.num_targets_: int = 1
         self.total_entries_: int = 0
         self.categorical_cols_: List[int] = []
         self._pandas_categorical: Optional[List[Tuple[int, List[Any]]]] = None
@@ -225,11 +260,13 @@ class CatCTRPool:
             self.num_raw_features_ = 0
             self.num_ctr_features_ = 0
             self.num_specs_ = 0
+            self.num_targets_ = 1
             self.total_entries_ = 0
             return
         n_raw = ctypes.c_int32(0)
         n_ctr = ctypes.c_int32(0)
         n_specs = ctypes.c_int32(0)
+        n_targets = ctypes.c_int32(1)
         total_entries = ctypes.c_int64(0)
         _safe_call(
             _FLC_CAT_CTR_POOL_GET_INFO(
@@ -240,9 +277,12 @@ class CatCTRPool:
                 ctypes.byref(total_entries),
             )
         )
+        if _FLC_CAT_CTR_POOL_GET_NUM_TARGETS is not None:
+            _safe_call(_FLC_CAT_CTR_POOL_GET_NUM_TARGETS(self._handle, ctypes.byref(n_targets)))
         self.num_raw_features_ = int(n_raw.value)
         self.num_ctr_features_ = int(n_ctr.value)
         self.num_specs_ = int(n_specs.value)
+        self.num_targets_ = int(n_targets.value)
         self.total_entries_ = int(total_entries.value)
 
     @property
@@ -260,13 +300,20 @@ class CatCTRPool:
         fold_ids: Optional[Any] = None,
         copy_orig: bool = True,
         dtype: Any = np.float32,
+        num_classes: int = 1,
     ) -> Any:
         """Fit the native C++ CTR pool and return transformed training features.
 
         When ``fold_ids`` is provided, training rows receive strictly out-of-fold CTR statistics
         (zero target leakage across folds). When ``fold_ids`` is ``None``, training rows receive
-        multi-permutation CatBoost Ordered Target Statistics.
+        multi-permutation CatBoost Ordered Target Statistics. Set ``num_classes >= 2`` for multiclass
+        targets (integer labels in ``[0, num_classes)``) to emit per-class posterior statistics.
         """
+        if isinstance(num_classes, bool) or not isinstance(num_classes, (int, np.integer)):
+            raise ValueError(f"num_classes must be an int >= 1, got {num_classes!r}")
+        num_classes_int = int(num_classes)
+        if num_classes_int < 1 or num_classes_int > 64:
+            raise ValueError(f"num_classes must lie in [1, 64], got {num_classes_int}")
         is_df = PANDAS_INSTALLED and isinstance(X, pd_DataFrame)
         if is_df:
             X_mat, detected_cats, recorded_cats = _encode_dataframe_for_ctr(X)
@@ -344,7 +391,7 @@ class CatCTRPool:
         n_cats = len(cat_arr)
         n_pairs = min(alloc_max_pairs, n_cats * (n_cats - 1) // 2) if (c_max_order == 0 or c_max_order >= 2) else 0
         n_specs = n_cats + n_pairs
-        n_ctr = n_specs * (1 + max_priors_alloc)
+        n_ctr = n_specs * (1 + num_classes_int * max_priors_alloc)
         # For DataFrames, emit CTR columns only and pd.concat onto X to preserve category dtypes!
         c_copy_orig = 0 if is_df else (1 if copy_orig else 0)
         out_cols = (ncol + n_ctr) if c_copy_orig else n_ctr
@@ -353,33 +400,63 @@ class CatCTRPool:
         self._free_handle()
         new_handle = ctypes.c_void_p(0)
         out_num_cols = ctypes.c_int32(0)
-        _safe_call(
-            _FLC_CAT_CTR_FIT_TRANSFORM(
-                ctypes.c_void_p(int(X_mat.ctypes.data)),
-                ctypes.c_int(in_dtype),
-                ctypes.c_int64(nrow),
-                ctypes.c_int32(ncol),
-                ctypes.c_int(1),
-                ctypes.c_void_p(int(cat_arr.ctypes.data)),
-                ctypes.c_int32(n_cats),
-                ctypes.c_void_p(int(y_arr.ctypes.data)),
-                sw_ptr,
-                fids_ptr,
-                ctypes.c_int(c_max_order),
-                ctypes.c_int(c_max_pairs),
-                priors_ptr,
-                ctypes.c_int(num_priors_c),
-                ctypes.c_int(self.n_perms),
-                ctypes.c_uint64(self.seed),
-                ctypes.c_int(self.num_threads),
-                ctypes.c_int(c_out_dtype),
-                ctypes.c_int(c_copy_orig),
-                ctypes.c_void_p(int(out_buf.ctypes.data)),
-                ctypes.c_int64(out_buf.size),
-                ctypes.byref(out_num_cols),
-                ctypes.byref(new_handle),
+        if num_classes_int > 1:
+            _safe_call(
+                _FLC_CAT_CTR_FIT_TRANSFORM_MULTICLASS(
+                    ctypes.c_void_p(int(X_mat.ctypes.data)),
+                    ctypes.c_int(in_dtype),
+                    ctypes.c_int64(nrow),
+                    ctypes.c_int32(ncol),
+                    ctypes.c_int(1),
+                    ctypes.c_void_p(int(cat_arr.ctypes.data)),
+                    ctypes.c_int32(n_cats),
+                    ctypes.c_void_p(int(y_arr.ctypes.data)),
+                    ctypes.c_int32(num_classes_int),
+                    sw_ptr,
+                    fids_ptr,
+                    ctypes.c_int(c_max_order),
+                    ctypes.c_int(c_max_pairs),
+                    priors_ptr,
+                    ctypes.c_int(num_priors_c),
+                    ctypes.c_int(self.n_perms),
+                    ctypes.c_uint64(self.seed),
+                    ctypes.c_int(self.num_threads),
+                    ctypes.c_int(c_out_dtype),
+                    ctypes.c_int(c_copy_orig),
+                    ctypes.c_void_p(int(out_buf.ctypes.data)),
+                    ctypes.c_int64(out_buf.size),
+                    ctypes.byref(out_num_cols),
+                    ctypes.byref(new_handle),
+                )
             )
-        )
+        else:
+            _safe_call(
+                _FLC_CAT_CTR_FIT_TRANSFORM(
+                    ctypes.c_void_p(int(X_mat.ctypes.data)),
+                    ctypes.c_int(in_dtype),
+                    ctypes.c_int64(nrow),
+                    ctypes.c_int32(ncol),
+                    ctypes.c_int(1),
+                    ctypes.c_void_p(int(cat_arr.ctypes.data)),
+                    ctypes.c_int32(n_cats),
+                    ctypes.c_void_p(int(y_arr.ctypes.data)),
+                    sw_ptr,
+                    fids_ptr,
+                    ctypes.c_int(c_max_order),
+                    ctypes.c_int(c_max_pairs),
+                    priors_ptr,
+                    ctypes.c_int(num_priors_c),
+                    ctypes.c_int(self.n_perms),
+                    ctypes.c_uint64(self.seed),
+                    ctypes.c_int(self.num_threads),
+                    ctypes.c_int(c_out_dtype),
+                    ctypes.c_int(c_copy_orig),
+                    ctypes.c_void_p(int(out_buf.ctypes.data)),
+                    ctypes.c_int64(out_buf.size),
+                    ctypes.byref(out_num_cols),
+                    ctypes.byref(new_handle),
+                )
+            )
         self._handle = new_handle
         self.categorical_cols_ = [int(c) for c in cat_arr]
         self._refresh_info()

@@ -4320,6 +4320,41 @@ FALCATA_C_EXPORT int FLC_CatCTRFitTransform(const void* data,
                                             CatCTRPoolHandle* out_pool);
 
 /*!
+ * \brief Fit a multiclass (or scalar when ``num_classes == 1``) CatBoost-style 1-way & 2-way categorical
+ *        CTR pool and transform training data without target leakage (fold-clean OOF or Ordered Target Statistics).
+ *
+ * For ``num_classes >= 2``, ``y`` must contain integer class indices in ``[0, num_classes)``, and each spec emits
+ * ``1 + num_classes * num_priors`` features (``log1p(count)`` plus smoothed per-class posteriors).
+ *
+ * \param num_classes Number of target classes (``1`` for scalar binary/regression, or ``[2, 64]`` for multiclass)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_CatCTRFitTransformMulticlass(const void* data,
+                                                      int data_type,
+                                                      int64_t nrow,
+                                                      int32_t ncol,
+                                                      int is_row_major,
+                                                      const int32_t* cat_cols,
+                                                      int32_t num_cat_cols,
+                                                      const double* y,
+                                                      int32_t num_classes,
+                                                      const double* sample_weight,
+                                                      const uint8_t* fold_ids,
+                                                      int max_order,
+                                                      int max_pairs,
+                                                      const double* priors,
+                                                      int num_priors,
+                                                      int n_perms,
+                                                      uint64_t seed,
+                                                      int num_threads,
+                                                      int out_dtype,
+                                                      int copy_orig,
+                                                      void* out_ctr,
+                                                      int64_t out_ctr_len,
+                                                      int32_t* out_num_cols,
+                                                      CatCTRPoolHandle* out_pool);
+
+/*!
  * \brief Transform dense rows using a previously fitted ``CatCTRPoolHandle`` on CPU.
  * \param pool_handle Fitted pool handle returned by ``FLC_CatCTRFitTransform``
  * \param data Pointer to dense input matrix (``C_API_DTYPE_FLOAT32`` or ``C_API_DTYPE_FLOAT64``)
@@ -4358,6 +4393,15 @@ FALCATA_C_EXPORT int FLC_CatCTRPoolGetInfo(CatCTRPoolHandle pool_handle,
                                            int32_t* out_num_ctr_features,
                                            int32_t* out_num_specs,
                                            int64_t* out_total_entries);
+
+/*!
+ * \brief Query the number of target channels (``1`` for scalar, ``C`` for C-class multiclass) in a ``CatCTRPoolHandle``.
+ * \param pool_handle Fitted pool handle
+ * \param[out] out_num_targets Number of target channels (>= 1)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_CatCTRPoolGetNumTargets(CatCTRPoolHandle pool_handle,
+                                                 int32_t* out_num_targets);
 
 /*!
  * \brief Free a ``CatCTRPoolHandle`` returned by ``FLC_CatCTRFitTransform``.

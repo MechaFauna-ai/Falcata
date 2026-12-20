@@ -2224,10 +2224,15 @@ class DiverseEnsemble:
         self._n_after_ctr_features = self._n_raw_features
         self._unified_feature_space_ = True
 
-        # Fit optional native CatBoost-style 1-way + 2-way fold-clean CTR pool once (scalar tasks).
+        # Fit optional native CatBoost-style 1-way + 2-way fold-clean CTR pool once
+        # (scalar tasks and multiclass tasks with 2 < num_class <= 12).
         cat_ctr_fit_s = 0.0
         X_after_ctr: Any = X
-        if self.task != "multiclass" and self._should_apply_cat_ctr(ctr_cat_indices, ctr_cat_cards):
+        ctr_task_ok = self.task != "multiclass" or (
+            (self.cat_ctr is True and 2 <= self.num_class_ <= 64)
+            or (self.cat_ctr == "auto" and 2 < self.num_class_ <= 12)
+        )
+        if ctr_task_ok and self._should_apply_cat_ctr(ctr_cat_indices, ctr_cat_cards):
             t_ctr = time.perf_counter()
             ctr_pool = CatCTRPool(
                 max_order=self.cat_ctr_max_order,
@@ -2242,6 +2247,7 @@ class DiverseEnsemble:
                 fold_ids=fids,
                 copy_orig=True,
                 dtype=np.float32,
+                num_classes=(self.num_class_ if self.task == "multiclass" else 1),
             )
             cat_ctr_fit_s = time.perf_counter() - t_ctr
             self.cat_ctr_pool_ = ctr_pool
@@ -3010,6 +3016,8 @@ class DiverseEnsemble:
                     na_summary_blocks=na_blocks,
                     na_raw_limit=int(self._n_raw_features or 0) if na_blocks > 0 else 0,
                 )
+            if self.cat_ctr_pool_ is not None:
+                self.unified_booster_.set_cat_ctr_pool(self.cat_ctr_pool_)
             if self.selected_uses_oblique_:
                 self.oblique_booster_ = self.unified_booster_
             else:

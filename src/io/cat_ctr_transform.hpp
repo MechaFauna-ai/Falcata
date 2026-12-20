@@ -62,7 +62,8 @@ void FitCatCTRPoolAndTransform(const void* data,
                                void* out_ctr,
                                int64_t out_ctr_len,
                                int32_t* out_num_cols,
-                               std::unique_ptr<EmbeddedCatCTRPool>* out_pool);
+                               std::unique_ptr<EmbeddedCatCTRPool>* out_pool,
+                               int32_t num_classes = 1);
 
 /*!
  * \brief Transform an arbitrary raw feature matrix on CPU using a fitted EmbeddedCatCTRPool.

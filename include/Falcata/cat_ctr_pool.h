@@ -39,21 +39,26 @@ namespace Falcata {
  */
 struct EmbeddedCatCTRPool {
   static constexpr int kFormatVersion = 1;
+  static constexpr int kMulticlassFormatVersion = 2;
+  static constexpr int32_t kMaxTargets = 64;
 
   int32_t num_raw_features = 0;
   int32_t num_ctr_features = 0;
+  int32_t num_targets = 1;
   double global_prior = 0.0;
-  std::vector<double> priors;       // [num_priors], each > 0
+  std::vector<double> global_priors;  // [num_targets]; for num_targets == 1 equals {global_prior}
+  std::vector<double> priors;         // [num_priors], each > 0
   int32_t num_specs = 0;
   std::vector<int32_t> spec_col0;   // [num_specs], each in [0, num_raw_features)
   std::vector<int32_t> spec_col1;   // [num_specs], -1 for 1-way or in [0, num_raw_features) for 2-way
   std::vector<int64_t> table_offsets;  // [num_specs + 1]
   std::vector<uint64_t> table_keys;    // [total_entries], strictly ascending per spec
   std::vector<float> table_counts;     // [total_entries]
-  std::vector<float> table_sums;       // [total_entries]
+  std::vector<float> table_sums;       // [total_entries * num_targets], row-major [entry * num_targets + t]
 
   // Cached float32 copies and sorted unique referenced raw column indices for hot-path predict.
   std::vector<float> priors_f32;
+  std::vector<float> global_priors_f32;
   float global_prior_f32 = 0.0f;
   std::vector<int32_t> referenced_cols;
 
@@ -62,7 +67,7 @@ struct EmbeddedCatCTRPool {
   }
 
   int32_t FeaturesPerSpec() const {
-    return 1 + static_cast<int32_t>(priors.size());
+    return 1 + num_targets * static_cast<int32_t>(priors.size());
   }
 
   int64_t TotalEntries() const {
@@ -101,7 +106,9 @@ struct EmbeddedCatCTRPool {
   bool operator==(const EmbeddedCatCTRPool& other) const {
     return num_raw_features == other.num_raw_features &&
            num_ctr_features == other.num_ctr_features &&
+           num_targets == other.num_targets &&
            global_prior == other.global_prior &&
+           global_priors == other.global_priors &&
            priors == other.priors &&
            num_specs == other.num_specs &&
            spec_col0 == other.spec_col0 &&
@@ -127,12 +134,29 @@ struct EmbeddedCatCTRPool {
     if (num_specs < 1) {
       Log::Fatal("EmbeddedCatCTRPool: num_specs (%d) must be >= 1", num_specs);
     }
+    if (num_targets < 1 || num_targets > kMaxTargets) {
+      Log::Fatal("EmbeddedCatCTRPool: num_targets (%d) must lie in [1, %d]", num_targets, kMaxTargets);
+    }
     if (priors.empty()) {
       Log::Fatal("EmbeddedCatCTRPool: priors must be non-empty");
     }
-    if (!std::isfinite(global_prior)) {
-      Log::Fatal("EmbeddedCatCTRPool: global_prior must be finite");
+    if (num_targets == 1 && global_priors.empty()) {
+      global_priors.push_back(global_prior);
     }
+    if (global_priors.size() != static_cast<size_t>(num_targets)) {
+      Log::Fatal("EmbeddedCatCTRPool: global_priors size (%zu) must equal num_targets (%d)",
+                 global_priors.size(), num_targets);
+    }
+    global_priors_f32.resize(static_cast<size_t>(num_targets));
+    for (int32_t t = 0; t < num_targets; ++t) {
+      if (!std::isfinite(global_priors[static_cast<size_t>(t)])) {
+        Log::Fatal("EmbeddedCatCTRPool: global_priors[%d] must be finite", t);
+      }
+      global_priors_f32[static_cast<size_t>(t)] = static_cast<float>(global_priors[static_cast<size_t>(t)]);
+    }
+    global_prior = global_priors[0];
+    global_prior_f32 = global_priors_f32[0];
+
     priors_f32.resize(priors.size());
     for (size_t i = 0; i < priors.size(); ++i) {
       if (!std::isfinite(priors[i]) || priors[i] <= 0.0) {
@@ -140,9 +164,16 @@ struct EmbeddedCatCTRPool {
       }
       priors_f32[i] = static_cast<float>(priors[i]);
     }
-    global_prior_f32 = static_cast<float>(global_prior);
 
-    const int64_t expected_ctr = static_cast<int64_t>(num_specs) * static_cast<int64_t>(FeaturesPerSpec());
+    const int64_t n_priors_i64 = static_cast<int64_t>(priors.size());
+    if (n_priors_i64 > (std::numeric_limits<int32_t>::max() - 1) / static_cast<int64_t>(num_targets)) {
+      Log::Fatal("EmbeddedCatCTRPool: features per spec overflows int32");
+    }
+    const int64_t fps = 1 + static_cast<int64_t>(num_targets) * n_priors_i64;
+    if (static_cast<int64_t>(num_specs) > std::numeric_limits<int32_t>::max() / fps) {
+      Log::Fatal("EmbeddedCatCTRPool: num_ctr_features overflows int32");
+    }
+    const int64_t expected_ctr = static_cast<int64_t>(num_specs) * fps;
     if (expected_ctr <= 0 || expected_ctr > std::numeric_limits<int32_t>::max()) {
       Log::Fatal("EmbeddedCatCTRPool: num_ctr_features overflows int32");
     }
@@ -191,10 +222,16 @@ struct EmbeddedCatCTRPool {
     referenced_cols.erase(std::unique(referenced_cols.begin(), referenced_cols.end()), referenced_cols.end());
 
     const int64_t total_entries = table_offsets[static_cast<size_t>(num_specs)];
+    if (total_entries < 0 ||
+        static_cast<uint64_t>(total_entries) >
+            static_cast<uint64_t>(std::numeric_limits<size_t>::max()) / static_cast<uint64_t>(num_targets)) {
+      Log::Fatal("EmbeddedCatCTRPool: table_sums size overflows");
+    }
+    const size_t expected_sums = static_cast<size_t>(total_entries) * static_cast<size_t>(num_targets);
     if (table_keys.size() != static_cast<size_t>(total_entries) ||
         table_counts.size() != static_cast<size_t>(total_entries) ||
-        table_sums.size() != static_cast<size_t>(total_entries)) {
-      Log::Fatal("EmbeddedCatCTRPool: table_keys/counts/sums length must equal table_offsets[num_specs]");
+        table_sums.size() != expected_sums) {
+      Log::Fatal("EmbeddedCatCTRPool: table_keys/counts/sums length mismatch with table_offsets[num_specs]");
     }
     for (int32_t s = 0; s < num_specs; ++s) {
       const int64_t lo = table_offsets[static_cast<size_t>(s)];
@@ -206,14 +243,17 @@ struct EmbeddedCatCTRPool {
         if (!std::isfinite(table_counts[static_cast<size_t>(p)]) || table_counts[static_cast<size_t>(p)] < 0.0f) {
           Log::Fatal("EmbeddedCatCTRPool: table_counts[%" PRId64 "] must be finite and >= 0", p);
         }
-        if (!std::isfinite(table_sums[static_cast<size_t>(p)])) {
-          Log::Fatal("EmbeddedCatCTRPool: table_sums[%" PRId64 "] must be finite", p);
+        const size_t sum_base = static_cast<size_t>(p) * static_cast<size_t>(num_targets);
+        for (int32_t t = 0; t < num_targets; ++t) {
+          if (!std::isfinite(table_sums[sum_base + static_cast<size_t>(t)])) {
+            Log::Fatal("EmbeddedCatCTRPool: table_sums[%" PRId64 ", %d] must be finite", p, t);
+          }
         }
       }
     }
   }
 
-  inline void LookupSpec(int32_t s, uint64_t key, double* out_cnt, double* out_sum) const {
+  inline int64_t LookupSpecIndex(int32_t s, uint64_t key) const {
     const int64_t lo = table_offsets[static_cast<size_t>(s)];
     const int64_t hi = table_offsets[static_cast<size_t>(s + 1)];
     int64_t l = lo;
@@ -226,9 +266,14 @@ struct EmbeddedCatCTRPool {
         r = mid;
       }
     }
-    if (l < hi && table_keys[static_cast<size_t>(l)] == key) {
-      *out_cnt = static_cast<double>(table_counts[static_cast<size_t>(l)]);
-      *out_sum = static_cast<double>(table_sums[static_cast<size_t>(l)]);
+    return (l < hi && table_keys[static_cast<size_t>(l)] == key) ? l : -1;
+  }
+
+  inline void LookupSpec(int32_t s, uint64_t key, double* out_cnt, double* out_sum) const {
+    const int64_t idx = LookupSpecIndex(s, key);
+    if (idx >= 0) {
+      *out_cnt = static_cast<double>(table_counts[static_cast<size_t>(idx)]);
+      *out_sum = static_cast<double>(table_sums[static_cast<size_t>(idx) * static_cast<size_t>(num_targets)]);
     } else {
       *out_cnt = 0.0;
       *out_sum = 0.0;
@@ -237,6 +282,7 @@ struct EmbeddedCatCTRPool {
 
   inline void ComputeCTRRow(const double* raw_row, double* ctr_out) const {
     const size_t n_priors = priors.size();
+    const int32_t nt = num_targets;
     int32_t out_idx = 0;
     for (int32_t s = 0; s < num_specs; ++s) {
       const int32_t c0 = spec_col0[static_cast<size_t>(s)];
@@ -244,19 +290,24 @@ struct EmbeddedCatCTRPool {
       const uint32_t k0 = EncodeCatCode(raw_row[c0]);
       const uint32_t k1 = (c1 >= 0) ? EncodeCatCode(raw_row[c1]) : 0u;
       const uint64_t key = PackKey(k0, k1, c1 >= 0);
-      double cnt = 0.0;
-      double sum_y = 0.0;
-      LookupSpec(s, key, &cnt, &sum_y);
+      const int64_t eidx = LookupSpecIndex(s, key);
+      const double cnt = (eidx >= 0) ? static_cast<double>(table_counts[static_cast<size_t>(eidx)]) : 0.0;
       ctr_out[out_idx++] = static_cast<double>(static_cast<float>(std::log1p(cnt)));
-      for (size_t p = 0; p < n_priors; ++p) {
-        const double a = priors[p];
-        ctr_out[out_idx++] = static_cast<double>(static_cast<float>((sum_y + a * global_prior) / (cnt + a)));
+      const size_t sum_base = (eidx >= 0) ? (static_cast<size_t>(eidx) * static_cast<size_t>(nt)) : 0u;
+      for (int32_t t = 0; t < nt; ++t) {
+        const double sum_y = (eidx >= 0) ? static_cast<double>(table_sums[sum_base + static_cast<size_t>(t)]) : 0.0;
+        const double gp = global_priors[static_cast<size_t>(t)];
+        for (size_t p = 0; p < n_priors; ++p) {
+          const double a = priors[p];
+          ctr_out[out_idx++] = static_cast<double>(static_cast<float>((sum_y + a * gp) / (cnt + a)));
+        }
       }
     }
   }
 
   inline void ComputeCTRRowFloat(const float* raw_row, float* ctr_out) const {
     const size_t n_priors = priors.size();
+    const int32_t nt = num_targets;
     int32_t out_idx = 0;
     for (int32_t s = 0; s < num_specs; ++s) {
       const int32_t c0 = spec_col0[static_cast<size_t>(s)];
@@ -264,13 +315,17 @@ struct EmbeddedCatCTRPool {
       const uint32_t k0 = EncodeCatCodeFloat(raw_row[c0]);
       const uint32_t k1 = (c1 >= 0) ? EncodeCatCodeFloat(raw_row[c1]) : 0u;
       const uint64_t key = PackKey(k0, k1, c1 >= 0);
-      double cnt = 0.0;
-      double sum_y = 0.0;
-      LookupSpec(s, key, &cnt, &sum_y);
+      const int64_t eidx = LookupSpecIndex(s, key);
+      const double cnt = (eidx >= 0) ? static_cast<double>(table_counts[static_cast<size_t>(eidx)]) : 0.0;
       ctr_out[out_idx++] = static_cast<float>(std::log1p(cnt));
-      for (size_t p = 0; p < n_priors; ++p) {
-        const double a = priors[p];
-        ctr_out[out_idx++] = static_cast<float>((sum_y + a * global_prior) / (cnt + a));
+      const size_t sum_base = (eidx >= 0) ? (static_cast<size_t>(eidx) * static_cast<size_t>(nt)) : 0u;
+      for (int32_t t = 0; t < nt; ++t) {
+        const double sum_y = (eidx >= 0) ? static_cast<double>(table_sums[sum_base + static_cast<size_t>(t)]) : 0.0;
+        const double gp = global_priors[static_cast<size_t>(t)];
+        for (size_t p = 0; p < n_priors; ++p) {
+          const double a = priors[p];
+          ctr_out[out_idx++] = static_cast<float>((sum_y + a * gp) / (cnt + a));
+        }
       }
     }
   }
@@ -279,10 +334,23 @@ struct EmbeddedCatCTRPool {
     std::ostringstream ss;
     ss << std::setprecision(17);
     ss << "\ncat_ctr_pool:\n";
-    ss << "version=" << kFormatVersion << "\n";
-    ss << "num_raw_features=" << num_raw_features << "\n";
-    ss << "num_specs=" << num_specs << "\n";
-    ss << "global_prior=" << global_prior << "\n";
+    if (num_targets <= 1) {
+      ss << "version=" << kFormatVersion << "\n";
+      ss << "num_raw_features=" << num_raw_features << "\n";
+      ss << "num_specs=" << num_specs << "\n";
+      ss << "global_prior=" << global_prior << "\n";
+    } else {
+      ss << "version=" << kMulticlassFormatVersion << "\n";
+      ss << "num_raw_features=" << num_raw_features << "\n";
+      ss << "num_specs=" << num_specs << "\n";
+      ss << "num_targets=" << num_targets << "\n";
+      ss << "global_priors=";
+      for (size_t i = 0; i < global_priors.size(); ++i) {
+        if (i > 0) ss << ' ';
+        ss << global_priors[i];
+      }
+      ss << "\n";
+    }
     ss << "priors=";
     for (size_t i = 0; i < priors.size(); ++i) {
       if (i > 0) ss << ' ';
@@ -327,7 +395,7 @@ struct EmbeddedCatCTRPool {
       const std::vector<std::string>& lines, int32_t model_num_features) {
     auto pool = std::unique_ptr<EmbeddedCatCTRPool>(new EmbeddedCatCTRPool());
     int version = -1;
-    bool has_raw = false, has_specs = false, has_gp = false, has_priors = false;
+    bool has_raw = false, has_specs = false, has_gp = false, has_gps = false, has_nt = false, has_priors = false;
     bool has_c0 = false, has_c1 = false, has_off = false, has_keys = false, has_cnt = false, has_sum = false;
     for (const auto& line : lines) {
       if (line.empty()) {
@@ -347,9 +415,15 @@ struct EmbeddedCatCTRPool {
       } else if (key == "num_specs") {
         Common::Atoi(val.c_str(), &pool->num_specs);
         has_specs = true;
+      } else if (key == "num_targets") {
+        Common::Atoi(val.c_str(), &pool->num_targets);
+        has_nt = true;
       } else if (key == "global_prior") {
         Common::Atof(val.c_str(), &pool->global_prior);
         has_gp = true;
+      } else if (key == "global_priors") {
+        pool->global_priors = Common::StringToArray<double>(val, ' ');
+        has_gps = true;
       } else if (key == "priors") {
         pool->priors = Common::StringToArray<double>(val, ' ');
         has_priors = true;
@@ -375,10 +449,22 @@ struct EmbeddedCatCTRPool {
         Log::Fatal("Model format error: unknown key '%s' in cat_ctr_pool section", key.c_str());
       }
     }
-    if (version != kFormatVersion) {
-      Log::Fatal("EmbeddedCatCTRPool: unsupported format version %d (expected %d)", version, kFormatVersion);
+    if (version != kFormatVersion && version != kMulticlassFormatVersion) {
+      Log::Fatal("EmbeddedCatCTRPool: unsupported format version %d (expected %d or %d)",
+                 version, kFormatVersion, kMulticlassFormatVersion);
     }
-    if (!has_raw || !has_specs || !has_gp || !has_priors || !has_c0 || !has_c1 ||
+    if (version == kFormatVersion) {
+      pool->num_targets = 1;
+      if (!has_gp) {
+        Log::Fatal("EmbeddedCatCTRPool: missing global_prior in v1 cat_ctr_pool section");
+      }
+      pool->global_priors = {pool->global_prior};
+    } else {
+      if (!has_nt || !has_gps) {
+        Log::Fatal("EmbeddedCatCTRPool: missing num_targets or global_priors in v2 cat_ctr_pool section");
+      }
+    }
+    if (!has_raw || !has_specs || !has_priors || !has_c0 || !has_c1 ||
         !has_off || !has_keys || !has_cnt || !has_sum) {
       Log::Fatal("EmbeddedCatCTRPool: missing required field(s) in cat_ctr_pool section");
     }
