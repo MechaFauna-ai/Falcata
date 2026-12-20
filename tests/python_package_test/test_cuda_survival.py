@@ -324,3 +324,232 @@ def test_survival_metrics_fenwick_c_index_and_cuda_reset_training_data():
     bst.update()
     bst.update(train_set=ds1)
     assert np.all(np.isfinite(bst.predict(X)))
+
+
+def test_cuda_survival_metrics_exact_cpu_parity_and_edge_cases():
+    """Verify GPU-native aft_nll, cox_nll, and c_index match CPU across ties, censoring, zero weights, and NaNs."""
+    rng = np.random.default_rng(777)
+    n, p = 600, 6
+    X = rng.normal(size=(n, p)).astype(np.float32)
+    lin = 0.7 * X[:, 0] - 0.5 * X[:, 1]
+    t = np.maximum(1.0, np.round(np.exp(1.0 + lin + rng.normal(0, 0.3, size=n)) * 4.0)).astype(np.float32)
+    y_lo = np.empty(n, dtype=np.float32)
+    y_hi = np.empty(n, dtype=np.float32)
+    u = rng.random(n)
+    for i in range(n):
+        if u[i] < 0.45:
+            y_lo[i] = t[i]
+            y_hi[i] = t[i]
+        elif u[i] < 0.70:
+            y_lo[i] = t[i]
+            y_hi[i] = np.inf
+        elif u[i] < 0.85:
+            y_lo[i] = 0.0
+            y_hi[i] = t[i] + 1.0
+        else:
+            y_lo[i] = t[i]
+            y_hi[i] = t[i] + 2.0
+    w = rng.uniform(0.0, 3.0, size=n).astype(np.float32)
+    w[:15] = 0.0
+
+    # 1. AFT GPU vs CPU aft_nll + c_index (depth=2 forces many tied risk predictions)
+    for dist in ("normal", "logistic", "extreme"):
+        ds_tr_cpu = flc.Dataset(
+            X[:400],
+            y_lo[:400],
+            weight=w[:400],
+            label_upper_bound=y_hi[:400],
+            params={"device_type": "cpu", "verbose": -1},
+        )
+        ds_va_cpu = ds_tr_cpu.create_valid(X[400:], label=y_lo[400:], weight=w[400:], label_upper_bound=y_hi[400:])
+        ds_tr_gpu = flc.Dataset(
+            X[:400],
+            y_lo[:400],
+            weight=w[:400],
+            label_upper_bound=y_hi[:400],
+            params={"device_type": "cuda", "verbose": -1},
+        )
+        ds_va_gpu = ds_tr_gpu.create_valid(X[400:], label=y_lo[400:], weight=w[400:], label_upper_bound=y_hi[400:])
+
+        common = {
+            "objective": "survival_aft",
+            "aft_loss_distribution": dist,
+            "metric": ["aft_nll", "c_index"],
+            "max_depth": 2,
+            "num_leaves": 4,
+            "learning_rate": 0.1,
+            "seed": 42,
+            "verbose": -1,
+        }
+        ev_cpu, ev_gpu = {}, {}
+        flc.train(
+            {**common, "device_type": "cpu"},
+            ds_tr_cpu,
+            12,
+            valid_sets=[ds_tr_cpu, ds_va_cpu],
+            valid_names=["tr", "va"],
+            callbacks=[flc.record_evaluation(ev_cpu)],
+        )
+        flc.train(
+            {**common, "device_type": "cuda", "quant_mode": "none", "cuda_plan": "auto,nonquant_deterministic:on"},
+            ds_tr_gpu,
+            12,
+            valid_sets=[ds_tr_gpu, ds_va_gpu],
+            valid_names=["tr", "va"],
+            callbacks=[flc.record_evaluation(ev_gpu)],
+        )
+        for split in ("tr", "va"):
+            np.testing.assert_allclose(ev_gpu[split]["aft_nll"], ev_cpu[split]["aft_nll"], rtol=1e-5, atol=1e-6)
+            np.testing.assert_allclose(ev_gpu[split]["c_index"], ev_cpu[split]["c_index"], rtol=1e-5, atol=1e-5)
+
+    # 2. Cox GPU vs CPU cox_nll + c_index with ties and zero weights
+    y_cox = np.where(u < 0.65, t, -t).astype(np.float32)
+    ds_tr_cpu = flc.Dataset(X[:400], y_cox[:400], weight=w[:400], params={"device_type": "cpu", "verbose": -1})
+    ds_va_cpu = ds_tr_cpu.create_valid(X[400:], label=y_cox[400:], weight=w[400:])
+    ds_tr_gpu = flc.Dataset(X[:400], y_cox[:400], weight=w[:400], params={"device_type": "cuda", "verbose": -1})
+    ds_va_gpu = ds_tr_gpu.create_valid(X[400:], label=y_cox[400:], weight=w[400:])
+    common_cox = {
+        "objective": "survival_cox",
+        "metric": ["cox_nll", "c_index"],
+        "max_depth": 2,
+        "num_leaves": 4,
+        "learning_rate": 0.1,
+        "seed": 42,
+        "verbose": -1,
+    }
+    ev_cpu, ev_gpu = {}, {}
+    flc.train(
+        {**common_cox, "device_type": "cpu"},
+        ds_tr_cpu,
+        12,
+        valid_sets=[ds_tr_cpu, ds_va_cpu],
+        valid_names=["tr", "va"],
+        callbacks=[flc.record_evaluation(ev_cpu)],
+    )
+    flc.train(
+        {**common_cox, "device_type": "cuda", "quant_mode": "none", "cuda_plan": "auto,nonquant_deterministic:on"},
+        ds_tr_gpu,
+        12,
+        valid_sets=[ds_tr_gpu, ds_va_gpu],
+        valid_names=["tr", "va"],
+        callbacks=[flc.record_evaluation(ev_gpu)],
+    )
+    for split in ("tr", "va"):
+        np.testing.assert_allclose(ev_gpu[split]["cox_nll"], ev_cpu[split]["cox_nll"], rtol=1e-5, atol=1e-6)
+        np.testing.assert_allclose(ev_gpu[split]["c_index"], ev_cpu[split]["c_index"], rtol=1e-5, atol=1e-5)
+
+    # 3. Edge cases: all-censored -> cox_nll=0.0, c_index=0.5; NaN init_score -> NaN metrics on GPU
+    y_all_cens = -np.abs(t[:80])
+    ds_cens = flc.Dataset(X[:80], y_all_cens, params={"device_type": "cuda", "verbose": -1})
+    bst_cens = flc.Booster(
+        {"device_type": "cuda", "objective": "survival_cox", "metric": ["cox_nll", "c_index"], "verbose": -1},
+        ds_cens,
+    )
+    ev_cens = {name: val for _, name, val, _ in bst_cens.eval_train()}
+    assert ev_cens["cox_nll"] == 0.0
+    assert ev_cens["c_index"] == 0.5
+
+    # Non-finite score (via score accumulation overflow) must yield NaN for GPU aft_nll, cox_nll, and c_index
+    X_nf = np.array([[0.0], [1.0], [2.0], [3.0]], dtype=np.float32)
+    for obj, met_list, y_lo_nf, y_hi_nf in [
+        (
+            "survival_aft",
+            ["aft_nll", "c_index"],
+            np.array([0.0, 1.0, 2.0, 3.0], dtype=np.float32),
+            np.array([1.5, 1.0, np.inf, 3.0], dtype=np.float32),
+        ),
+        (
+            "survival_cox",
+            ["cox_nll", "c_index"],
+            np.array([1.0, 2.0, -2.5, 3.0], dtype=np.float32),
+            None,
+        ),
+    ]:
+        ds_nf = flc.Dataset(
+            X_nf,
+            y_lo_nf,
+            label_upper_bound=y_hi_nf,
+            params={
+                "device_type": "cuda",
+                "min_data_in_bin": 1,
+                "min_data_in_leaf": 1,
+                "feature_pre_filter": False,
+                "verbose": -1,
+            },
+        )
+        bst_nf = flc.Booster(
+            {
+                "device_type": "cuda",
+                "quant_mode": "none",
+                "objective": obj,
+                "metric": met_list,
+                "min_data_in_leaf": 1,
+                "min_sum_hessian_in_leaf": 0.0,
+                "lambda_l2": 0.0,
+                "learning_rate": 1e281,
+                "verbose": -1,
+            },
+            ds_nf,
+        )
+        for _ in range(3):
+            bst_nf.update(fobj=lambda preds, train_data: (np.array([-1e27, 1e27, 0.0, 0.0]), np.ones(4)))
+        ev_nf = {name: val for _, name, val, _ in bst_nf.eval_train()}
+        for mname in met_list:
+            assert np.isnan(ev_nf[mname]), f"Expected NaN for GPU {mname}, got {ev_nf[mname]}"
+
+
+@pytest.mark.parametrize("tree_learner", ["serial", "feature"])
+@pytest.mark.parametrize("boosting", ["gbdt", "rf", "dart"])
+def test_cuda_multigpu_survival_cox_and_metrics_parity(tree_learner, boosting):
+    """Verify num_gpu=2 survival_cox + cox_nll + c_index parity across gbdt, rf, and dart."""
+    rng = np.random.default_rng(909)
+    n, p = 320, 6
+    X = rng.normal(size=(n, p)).astype(np.float32)
+    lin = 0.8 * X[:, 0] - 0.5 * X[:, 1]
+    t = np.maximum(1.0, np.round(np.exp(1.0 - lin + rng.normal(0, 0.4, size=n)) * 5.0)).astype(np.float32)
+    y = np.where(rng.random(n) < 0.7, t, -t).astype(np.float32)
+    ds_tr = flc.Dataset(X[:240], y[:240], params={"device_type": "cuda", "verbose": -1})
+    ds_va = ds_tr.create_valid(X[240:], label=y[240:])
+
+    base = {
+        "device_type": "cuda",
+        "quant_mode": "none",
+        "cuda_plan": "auto,nonquant_deterministic:on",
+        "boosting": boosting,
+        "objective": "survival_cox",
+        "metric": ["cox_nll", "c_index"],
+        "num_leaves": 15,
+        "max_depth": 4,
+        "min_data_in_leaf": 5,
+        "lambda_l2": 1.0,
+        "learning_rate": 0.08,
+        "seed": 42,
+        "verbose": -1,
+    }
+    if boosting == "rf":
+        base.update({"bagging_fraction": 0.8, "bagging_freq": 1, "bagging_seed": 11})
+    elif boosting == "dart":
+        base.update({"drop_rate": 0.3, "drop_seed": 19})
+
+    ev1, ev2 = {}, {}
+    m1 = flc.train(
+        {**base, "num_gpu": 1},
+        ds_tr,
+        8,
+        valid_sets=[ds_va],
+        valid_names=["va"],
+        callbacks=[flc.record_evaluation(ev1)],
+    )
+    m2 = flc.train(
+        {**base, "num_gpu": 2, "tree_learner": tree_learner},
+        ds_tr,
+        8,
+        valid_sets=[ds_va],
+        valid_names=["va"],
+        callbacks=[flc.record_evaluation(ev2)],
+    )
+    np.testing.assert_allclose(
+        m2.predict(X[240:], raw_score=True), m1.predict(X[240:], raw_score=True), rtol=1e-5, atol=1e-5
+    )
+    np.testing.assert_allclose(ev2["va"]["cox_nll"], ev1["va"]["cox_nll"], rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(ev2["va"]["c_index"], ev1["va"]["c_index"], rtol=1e-5, atol=1e-5)

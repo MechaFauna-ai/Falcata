@@ -108,6 +108,13 @@ class RF : public GBDT {
 
   void ResetConfig(const Config* config) override {
     config->CheckMultiGPUBoostingSupport();
+    if (train_data_ != nullptr && config_ != nullptr &&
+        config->device_type == std::string("cuda") &&
+        config->num_gpu > 1 &&
+        (config_->device_type != std::string("cuda") || config_->num_gpu <= 1)) {
+      Log::Fatal("Cannot change num_gpu from %d to %d via ResetConfig; create a new Booster with num_gpu=%d.",
+                 config_->num_gpu, config->num_gpu, config->num_gpu);
+    }
     CheckSamplingConfig(*config);
     CheckBreimanConfig(*config);
     // the rounds grown ahead were grown under the old config: dropped (and the slots take the new one below)
@@ -959,7 +966,11 @@ class RF : public GBDT {
   mutable double breiman_w_neg_ = 1.0;
   mutable double breiman_w_pos_ = 1.0;
   mutable double breiman_prior_ = 0.5;
+
+ protected:
   std::vector<double> init_scores_;
+
+ private:
   /*! \brief Trees not yet added to the train score, oldest first (rf_lazy_train_score) */
   mutable std::vector<DeferredTrainTree> deferred_train_trees_;
   /*! \brief Whether the train score was read during training (rf_lazy_train_score: then no more deferral) */

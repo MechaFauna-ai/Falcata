@@ -19,6 +19,7 @@
 #include "cuda/cuda_binary_metric.hpp"
 #include "cuda/cuda_multiclass_metric.hpp"
 #include "cuda/cuda_regression_metric.hpp"
+#include "cuda/cuda_survival_metric.hpp"
 
 namespace Falcata {
 
@@ -90,11 +91,11 @@ Metric* Metric::CreateMetric(const std::string& type, const Config& config) {
       Log::Warning("Metric r2 is not implemented in cuda version. Fall back to evaluation on CPU.");
       return new R2Metric(config);
     } else if (type == std::string("aft_nll")) {
-      return new AFTNLLMetric(config);
+      return new CUDAAFTNLLMetric(config);
     } else if (type == std::string("cox_nll")) {
-      return new CoxNLLMetric(config);
+      return new CUDACoxNLLMetric(config);
     } else if (type == std::string("c_index")) {
-      return new CIndexMetric(config);
+      return new CUDACIndexMetric(config);
     }
   } else {
   #endif  // USE_CUDA

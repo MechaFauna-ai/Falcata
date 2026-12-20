@@ -58,6 +58,9 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
 
   void SetBaggingData(const Dataset* subset, const data_size_t* used_indices, data_size_t num_data) override;
 
+  /*! \brief Under NCCL data-parallel row bagging, record the global in-bag row count across all ranks. */
+  void SetNCCLGlobalBagCount(data_size_t global_bag_cnt) { nccl_global_bag_cnt_ = global_bag_cnt; }
+
   void AddPredictionToScore(const Tree* tree, double* out_score) const override;
 
   void RestoreBagOrder() override;
@@ -114,10 +117,13 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
    *  searches only inner features with index %% num_ranks == rank; per-level
    *  winners are merged host-side through the shared state. Mutually
    *  exclusive with SetNCCLInfo (no communicator, full data per rank). */
-  void SetFeatureParallel(int rank, int num_ranks, FeatureParallelMergeState* state) {
+  void SetFeatureParallel(int rank, int num_ranks, FeatureParallelMergeState* state, int gpu_device_id = -1) {
     fp_rank_ = rank;
     fp_num_ranks_ = num_ranks;
     fp_merge_state_ = state;
+    if (gpu_device_id >= 0) {
+      gpu_device_id_ = gpu_device_id;
+    }
   }
 
   // ---- cuda_plan key forest_batched: this learner grows trees of a random forest alongside other learners, one tree
@@ -1529,8 +1535,17 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
   std::vector<int> leaf_to_hist_index_map_;
   /*! \brief number of total histogram bins */
   int num_total_bin_;
+  /*! \brief Exact NCCL AllReduce (sum) of rank-local leaf row counts so global_num_data_in_leaf_
+   *  matches true partitioned counts even under non-constant Hessians (e.g. survival_cox) and row bagging. */
+  void SyncNCCLGlobalLeafCounts(const std::vector<data_size_t>& local_counts,
+                                std::vector<data_size_t>* global_counts);
+
   /*! \brief global number of data in the leaves across */
   std::vector<data_size_t> global_num_data_in_leaf_;
+  data_size_t nccl_global_bag_cnt_ = -1;
+  data_size_t nccl_last_est_left_count_ = 0;
+  data_size_t nccl_last_est_right_count_ = 0;
+  CUDAVector<data_size_t> cuda_nccl_leaf_counts_buf_;
 
   #ifdef DEBUG
   /*! \brief gradients on CPU */

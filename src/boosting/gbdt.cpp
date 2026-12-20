@@ -2260,6 +2260,13 @@ void GBDT::OnBoostingOnGPUChanged(bool train_data_changes) {
 void GBDT::ResetConfig(const Config* config) {
   auto new_config = std::unique_ptr<Config>(new Config(*config));
   new_config->CheckMultiGPUBoostingSupport();
+  if (train_data_ != nullptr && config_ != nullptr &&
+      new_config->device_type == std::string("cuda") &&
+      new_config->num_gpu > 1 &&
+      (config_->device_type != std::string("cuda") || config_->num_gpu <= 1)) {
+    Log::Fatal("Cannot change num_gpu from %d to %d via ResetConfig; create a new Booster with num_gpu=%d.",
+               config_->num_gpu, new_config->num_gpu, new_config->num_gpu);
+  }
   if (!new_config->forcedsplits_filename.empty() &&
       (tree_learner_ == nullptr || train_data_ == nullptr)) {
     Log::Fatal("forcedsplits_filename can only be changed for a booster with training data");

@@ -26,6 +26,7 @@
 #include <set>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include <Falcata/cuda/nccl_shim.hpp>
@@ -100,11 +101,16 @@ class NCCLTopology {
         Log::Warning("Invalid gpu_device_id = %d for master GPU index, using gpu_device_id = 0 instead.", master_gpu_device_id_);
         master_gpu_device_id_ = 0;
         master_gpu_index_ = 0;
+      } else {
+        master_gpu_index_ = master_gpu_device_id_;
       }
       for (int i = 0; i < num_gpu_; ++i) {
         gpu_list_.push_back(i);
       }
     }
+    CHECK_GE(master_gpu_index_, 0);
+    CHECK_LT(master_gpu_index_, num_gpu_);
+    CHECK_EQ(gpu_list_[static_cast<size_t>(master_gpu_index_)], master_gpu_device_id_);
 
     Log::Info("Using GPU devices %s, and local master GPU device %d.", Common::Join<int>(gpu_list_, ",").c_str(), master_gpu_device_id_);
 
@@ -277,6 +283,11 @@ class NCCLTopology {
     CUDASUCCESS_OR_FATAL(cudaSetDevice(master_gpu_device_id_));
   }
 
+  void SetErrorCallback(std::function<void()> cb) {
+    std::lock_guard<std::mutex> lock(worker_mutex_);
+    on_worker_error_ = std::move(cb);
+  }
+
   int num_gpu() const { return num_gpu_; }
 
   int master_gpu_device_id() const { return master_gpu_device_id_; }
@@ -383,15 +394,20 @@ class NCCLTopology {
       }
 
       bool should_abort_nccl = false;
+      std::function<void()> error_cb;
       {
         std::lock_guard<std::mutex> lock(worker_mutex_);
         if (ex != nullptr) {
           worker_exceptions_[rank_idx] = ex;
+          error_cb = on_worker_error_;
           if (!nccl_communicators_.empty()) {
             nccl_aborted_ = true;
             should_abort_nccl = true;
           }
         }
+      }
+      if (error_cb) {
+        error_cb();
       }
       if (should_abort_nccl) {
         // Unblock peer ranks that may be waiting in an NCCL collective before
@@ -417,6 +433,7 @@ class NCCLTopology {
   std::vector<int> nccl_gpu_rank_;
   std::vector<ncclComm_t> nccl_communicators_;
   std::vector<std::thread> host_threads_;
+  std::function<void()> on_worker_error_;
 
   std::mutex worker_mutex_;
   std::condition_variable worker_cv_;

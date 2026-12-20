@@ -833,6 +833,7 @@ set(
       src/metric/cuda/cuda_regression_metric.cpp
       src/metric/cuda/cuda_multiclass_metric.cu
       src/metric/cuda/cuda_pointwise_metric.cu
+      src/metric/cuda/cuda_survival_metric.cu
       src/objective/cuda/cuda_binary_objective.cpp
       src/objective/cuda/cuda_multiclass_objective.cpp
       src/objective/cuda/cuda_rank_objective.cpp

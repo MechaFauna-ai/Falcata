@@ -998,20 +998,6 @@ void Config::CheckParamConflict(const std::unordered_map<std::string, std::strin
     if (num_gpu > 1 && objective == std::string("mape")) {
       Log::Fatal("objective=mape is not supported with multi-GPU training (num_gpu > 1).");
     }
-    if (num_gpu > 1 && tree_learner != std::string("feature")) {
-      if (objective == std::string("survival_cox")) {
-        Log::Fatal("objective=survival_cox is not supported with row-partitioned multi-GPU training "
-                   "(num_gpu > 1 with tree_learner=%s); use single-GPU or tree_learner=feature.",
-                   tree_learner.c_str());
-      }
-      for (const auto& m : metric) {
-        if (m == std::string("cox_nll") || m == std::string("c_index")) {
-          Log::Fatal("metric=%s is not supported with row-partitioned multi-GPU training "
-                     "(num_gpu > 1 with tree_learner=%s); use single-GPU or tree_learner=feature.",
-                     m.c_str(), tree_learner.c_str());
-        }
-      }
-    }
   }
   if (num_machines > 1 || is_data_based_parallel) {
     if (objective == std::string("survival_cox")) {
@@ -1211,8 +1197,9 @@ void Config::CheckParamConflict(const std::unordered_map<std::string, std::strin
 
 void Config::CheckMultiGPUBoostingSupport() const {
   if (device_type == std::string("cuda") && num_gpu > 1) {
-    if (boosting != std::string("gbdt")) {
-      Log::Fatal("Multi-GPU training (num_gpu=%d > 1) is only supported with boosting=gbdt, "
+    if (boosting != std::string("gbdt") && boosting != std::string("rf") &&
+        boosting != std::string("dart")) {
+      Log::Fatal("Multi-GPU training (num_gpu=%d > 1) is only supported with boosting=gbdt, rf, or dart, "
                  "not boosting=%s; set num_gpu=1.",
                  num_gpu, boosting.c_str());
     }
@@ -1220,6 +1207,14 @@ void Config::CheckMultiGPUBoostingSupport() const {
       Log::Fatal("Multi-GPU training (num_gpu=%d > 1) is not supported with data_sample_strategy=goss; "
                  "set num_gpu=1.",
                  num_gpu);
+    }
+    if (rf_breiman_leaves) {
+      Log::Fatal("rf_breiman_leaves=true is not supported with multi-GPU (num_gpu > 1).");
+    }
+    if (bagging_by_query && tree_learner != std::string("feature")) {
+      Log::Fatal("bagging_by_query=true is not supported with row-partitioned multi-GPU training "
+                 "(num_gpu=%d > 1 with tree_learner=%s); use num_gpu=1 or tree_learner=feature.",
+                 num_gpu, tree_learner.c_str());
     }
   }
 }

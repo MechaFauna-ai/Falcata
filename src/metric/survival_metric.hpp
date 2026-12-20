@@ -86,7 +86,7 @@ class AFTNLLMetric : public Metric {
     return {sum_loss / sum_weights_};
   }
 
- private:
+ protected:
   data_size_t num_data_ = 0;
   const label_t* label_ = nullptr;
   const label_t* label_upper_bound_ = nullptr;
@@ -161,16 +161,24 @@ class CoxNLLMetric : public Metric {
       if (!std::isfinite(s)) {
         return {std::numeric_limits<double>::quiet_NaN()};
       }
-      if (s > s_max) {
+      const double w = (weights_ != nullptr) ? static_cast<double>(weights_[i]) : 1.0;
+      if (w > 0.0 && s > s_max) {
         s_max = s;
       }
+    }
+    if (!std::isfinite(s_max)) {
+      s_max = 0.0;
     }
     std::vector<double> risk_sum(static_cast<size_t>(num_data_), 0.0);
     double running = 0.0;
     for (data_size_t r = num_data_ - 1; r >= 0; --r) {
-      const data_size_t row = sort_order_[static_cast<size_t>(r)];
-      const double shifted = score[row] - s_max;
-      const double es = (shifted < -745.0) ? 0.0 : (sorted_w_[static_cast<size_t>(r)] * std::exp(shifted));
+      const double w = sorted_w_[static_cast<size_t>(r)];
+      double es = 0.0;
+      if (w > 0.0) {
+        const data_size_t row = sort_order_[static_cast<size_t>(r)];
+        const double shifted = score[row] - s_max;
+        es = (shifted < -745.0) ? 0.0 : (w * std::exp(shifted));
+      }
       running += es;
       risk_sum[static_cast<size_t>(r)] = running;
     }
@@ -188,7 +196,7 @@ class CoxNLLMetric : public Metric {
     return {nll / sum_event_w_};
   }
 
- private:
+ protected:
   data_size_t num_data_ = 0;
   const label_t* label_ = nullptr;
   const label_t* weights_ = nullptr;
@@ -360,7 +368,7 @@ class CIndexMetric : public Metric {
     return {(comparable > 0.0) ? ((concordant + 0.5 * tied_risk) / comparable) : 0.5};
   }
 
- private:
+ protected:
   data_size_t num_data_ = 0;
   const label_t* label_ = nullptr;
   const label_t* label_upper_bound_ = nullptr;

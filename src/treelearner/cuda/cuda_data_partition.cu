@@ -109,6 +109,9 @@ void CUDADataPartition::LaunchBeforeTrainLeafInit() {
 
 void CUDADataPartition::LaunchFillDataIndexToLeafIndex() {
   const data_size_t num_data_in_root = root_num_data();
+  if (num_data_in_root <= 0) {
+    return;
+  }
   const int num_blocks = (num_data_in_root + FILL_INDICES_BLOCK_SIZE_DATA_PARTITION - 1) / FILL_INDICES_BLOCK_SIZE_DATA_PARTITION;
   // cuda_plan key pdl_level_chain: a programmatic dependent of the kernel before it (the bagged subset's scatter or
   // the gradients)
@@ -963,25 +966,14 @@ void CUDADataPartition::LaunchSplitInnerKernel(
   // ordered without host round trips; the copy below waits for the split tree structure kernel.
   global_timer.Stop("CUDADataPartition::AggregateBlockOffsetKernel");
 
-  if (nccl_communicator_ != nullptr) {
-    NCCLGroupStart();
-    NCCLAllReduce<data_size_t>(
-      cuda_leaf_num_data_.RawData() + left_leaf_index,
-      cuda_split_info_buffer_.RawData() + 16,
-      1, ncclInt32, ncclSum, nccl_communicator_, cuda_streams_[0]);
-      NCCLAllReduce<data_size_t>(
-        cuda_leaf_num_data_.RawData() + right_leaf_index,
-        cuda_split_info_buffer_.RawData() + 17,
-        1, ncclInt32, ncclSum, nccl_communicator_, cuda_streams_[0]);
-    NCCLGroupEnd();
+  if (grid_dim_ > 0) {
+    global_timer.Start("CUDADataPartition::SplitInnerKernel");
+    SplitInnerKernel<<<grid_dim_, block_dim_, 0, cuda_streams_[0]>>>(
+      left_leaf_index, right_leaf_index, cuda_leaf_data_start_.RawData(), cuda_leaf_num_data_.RawData(), cuda_data_indices_.RawData(),
+      cuda_block_data_to_left_offset_.RawData(), cuda_block_data_to_right_offset_.RawData(), cuda_block_to_left_offset_.RawData(),
+      cuda_out_data_indices_in_leaf_.RawData());
+    global_timer.Stop("CUDADataPartition::SplitInnerKernel");
   }
-
-  global_timer.Start("CUDADataPartition::SplitInnerKernel");
-  SplitInnerKernel<<<grid_dim_, block_dim_, 0, cuda_streams_[0]>>>(
-    left_leaf_index, right_leaf_index, cuda_leaf_data_start_.RawData(), cuda_leaf_num_data_.RawData(), cuda_data_indices_.RawData(),
-    cuda_block_data_to_left_offset_.RawData(), cuda_block_data_to_right_offset_.RawData(), cuda_block_to_left_offset_.RawData(),
-    cuda_out_data_indices_in_leaf_.RawData());
-  global_timer.Stop("CUDADataPartition::SplitInnerKernel");
 
   global_timer.Start("CUDADataPartition::SplitTreeStructureKernel");
 
@@ -1027,9 +1019,11 @@ void CUDADataPartition::LaunchSplitInnerKernel(
   const data_size_t left_leaf_data_start = cpu_split_info_buffer[2];
   const data_size_t right_leaf_num_data = cpu_split_info_buffer[4];
   global_timer.Start("CUDADataPartition::CopyDataIndicesKernel");
-  CopyDataIndicesKernel<<<grid_dim_, block_dim_, 0, cuda_streams_[2]>>>(
-    left_leaf_num_data + right_leaf_num_data, cuda_out_data_indices_in_leaf_.RawData(), cuda_data_indices_.RawData() + left_leaf_data_start);
-  CUDASUCCESS_OR_FATAL(cudaEventRecord(indices_copy_done_event_, cuda_streams_[2]));
+  if (grid_dim_ > 0) {
+    CopyDataIndicesKernel<<<grid_dim_, block_dim_, 0, cuda_streams_[2]>>>(
+      left_leaf_num_data + right_leaf_num_data, cuda_out_data_indices_in_leaf_.RawData(), cuda_data_indices_.RawData() + left_leaf_data_start);
+    CUDASUCCESS_OR_FATAL(cudaEventRecord(indices_copy_done_event_, cuda_streams_[2]));
+  }
   global_timer.Stop("CUDADataPartition::CopyDataIndicesKernel");
   const data_size_t right_leaf_data_start = cpu_split_info_buffer[5];
   *left_leaf_num_data_ref = left_leaf_num_data;
@@ -2446,49 +2440,51 @@ void CUDADataPartition::LaunchSplitLevelBatchedKernels(const int num_splits, con
   // cuda_plan key apply_genbit_rows: the flat gen-bit at twice apply_row_batch's rows per thread with a compile-time
   // block, where the occupancy API gives it strictly more rows in flight per SM than the default build
   constexpr int kGenBitWideRows = 2 * kApplyRows;
-  if (apply_row_batch && FalcataPlan::Get().apply_genbit_rows &&
-      ApplyRowsTakes(HybridGenBitVectorFlatRowsKernel<kGenBitWideRows>, block_dim / kGenBitWideRows, kGenBitWideRows,
-                     HybridGenBitVectorUpdateLeafIndexBatchKernel<kApplyRows>, block_dim / kApplyRows, kApplyRows)) {
-    // Activate feature-grouped gen-bit scheduling when the level's column working set exceeds 2x L2
-    // cache and splits reuse features across leaves (avoids sort launch overhead on L2-resident datasets).
-    const int64_t est_working_set_bytes =
-      static_cast<int64_t>(num_data_) * static_cast<int64_t>(std::min(num_splits, num_features_));
-    const bool use_feature_order =
-      (num_splits >= 16 && num_splits <= kGenBitOrderMaxSplits) &&
-      num_features_ > 0 && num_splits * 2 >= num_features_ &&
-      l2_cache_bytes_ > 0 && est_working_set_bytes > static_cast<int64_t>(l2_cache_bytes_) * 2 &&
-      cuda_genbit_order_.Size() >= static_cast<size_t>(kGenBitOrderMaxSplits);
-    int* genbit_order_ptr = nullptr;
-    int* genbit_prefix_ptr = nullptr;
-    if (use_feature_order) {
-      genbit_order_ptr = cuda_genbit_order_.RawData();
-      genbit_prefix_ptr = cuda_genbit_flat_prefix_.RawData();
-      BuildGenBitFeatureOrderKernel<<<1, 256, 0, cuda_streams_[0]>>>(
-        descs, num_splits, dls, genbit_order_ptr, genbit_prefix_ptr);
-      auto* genbit = dls != nullptr ? HybridGenBitVectorFlatRowsKernel<kGenBitWideRows, true, true> :
-                                      HybridGenBitVectorFlatRowsKernel<kGenBitWideRows, false, true>;
-      genbit<<<flat_grid, block_dim / kGenBitWideRows, 0, cuda_streams_[0]>>>(
+  if (flat_grid > 0) {
+    if (apply_row_batch && FalcataPlan::Get().apply_genbit_rows &&
+        ApplyRowsTakes(HybridGenBitVectorFlatRowsKernel<kGenBitWideRows>, block_dim / kGenBitWideRows, kGenBitWideRows,
+                       HybridGenBitVectorUpdateLeafIndexBatchKernel<kApplyRows>, block_dim / kApplyRows, kApplyRows)) {
+      // Activate feature-grouped gen-bit scheduling when the level's column working set exceeds 2x L2
+      // cache and splits reuse features across leaves (avoids sort launch overhead on L2-resident datasets).
+      const int64_t est_working_set_bytes =
+        static_cast<int64_t>(num_data_) * static_cast<int64_t>(std::min(num_splits, num_features_));
+      const bool use_feature_order =
+        (num_splits >= 16 && num_splits <= kGenBitOrderMaxSplits) &&
+        num_features_ > 0 && num_splits * 2 >= num_features_ &&
+        l2_cache_bytes_ > 0 && est_working_set_bytes > static_cast<int64_t>(l2_cache_bytes_) * 2 &&
+        cuda_genbit_order_.Size() >= static_cast<size_t>(kGenBitOrderMaxSplits);
+      int* genbit_order_ptr = nullptr;
+      int* genbit_prefix_ptr = nullptr;
+      if (use_feature_order) {
+        genbit_order_ptr = cuda_genbit_order_.RawData();
+        genbit_prefix_ptr = cuda_genbit_flat_prefix_.RawData();
+        BuildGenBitFeatureOrderKernel<<<1, 256, 0, cuda_streams_[0]>>>(
+          descs, num_splits, dls, genbit_order_ptr, genbit_prefix_ptr);
+        auto* genbit = dls != nullptr ? HybridGenBitVectorFlatRowsKernel<kGenBitWideRows, true, true> :
+                                        HybridGenBitVectorFlatRowsKernel<kGenBitWideRows, false, true>;
+        genbit<<<flat_grid, block_dim / kGenBitWideRows, 0, cuda_streams_[0]>>>(
+          descs, cuda_data_indices_.RawData(), cuda_block_to_left_offset_.RawData(),
+          cuda_block_data_to_left_offset_.RawData(), cuda_block_data_to_right_offset_.RawData(), num_splits,
+          total_flat_blocks, dls, genbit_order_ptr, genbit_prefix_ptr);
+      } else {
+        auto* genbit = dls != nullptr ? HybridGenBitVectorFlatRowsKernel<kGenBitWideRows, true, false> :
+                                        HybridGenBitVectorFlatRowsKernel<kGenBitWideRows, false, false>;
+        genbit<<<flat_grid, block_dim / kGenBitWideRows, 0, cuda_streams_[0]>>>(
+          descs, cuda_data_indices_.RawData(), cuda_block_to_left_offset_.RawData(),
+          cuda_block_data_to_left_offset_.RawData(), cuda_block_data_to_right_offset_.RawData(), num_splits,
+          total_flat_blocks, dls, nullptr, nullptr);
+      }
+    } else if (apply_row_batch) {
+      HybridGenBitVectorUpdateLeafIndexBatchKernel<kApplyRows><<<flat_grid, block_dim / kApplyRows, 0, cuda_streams_[0]>>>(
         descs, cuda_data_indices_.RawData(), cuda_block_to_left_offset_.RawData(),
-        cuda_block_data_to_left_offset_.RawData(), cuda_block_data_to_right_offset_.RawData(), num_splits,
-        total_flat_blocks, dls, genbit_order_ptr, genbit_prefix_ptr);
+        cuda_block_data_to_left_offset_.RawData(), cuda_block_data_to_right_offset_.RawData(),
+        cuda_data_index_to_leaf_index_.RawData(), num_splits, total_flat_blocks, dls);
     } else {
-      auto* genbit = dls != nullptr ? HybridGenBitVectorFlatRowsKernel<kGenBitWideRows, true, false> :
-                                      HybridGenBitVectorFlatRowsKernel<kGenBitWideRows, false, false>;
-      genbit<<<flat_grid, block_dim / kGenBitWideRows, 0, cuda_streams_[0]>>>(
+      HybridGenBitVectorUpdateLeafIndexBatchKernel<1><<<flat_grid, block_dim, 0, cuda_streams_[0]>>>(
         descs, cuda_data_indices_.RawData(), cuda_block_to_left_offset_.RawData(),
-        cuda_block_data_to_left_offset_.RawData(), cuda_block_data_to_right_offset_.RawData(), num_splits,
-        total_flat_blocks, dls, nullptr, nullptr);
+        cuda_block_data_to_left_offset_.RawData(), cuda_block_data_to_right_offset_.RawData(),
+        cuda_data_index_to_leaf_index_.RawData(), num_splits, total_flat_blocks, dls);
     }
-  } else if (apply_row_batch) {
-    HybridGenBitVectorUpdateLeafIndexBatchKernel<kApplyRows><<<flat_grid, block_dim / kApplyRows, 0, cuda_streams_[0]>>>(
-      descs, cuda_data_indices_.RawData(), cuda_block_to_left_offset_.RawData(),
-      cuda_block_data_to_left_offset_.RawData(), cuda_block_data_to_right_offset_.RawData(),
-      cuda_data_index_to_leaf_index_.RawData(), num_splits, total_flat_blocks, dls);
-  } else {
-    HybridGenBitVectorUpdateLeafIndexBatchKernel<1><<<flat_grid, block_dim, 0, cuda_streams_[0]>>>(
-      descs, cuda_data_indices_.RawData(), cuda_block_to_left_offset_.RawData(),
-      cuda_block_data_to_left_offset_.RawData(), cuda_block_data_to_right_offset_.RawData(),
-      cuda_data_index_to_leaf_index_.RawData(), num_splits, total_flat_blocks, dls);
   }
   // cuda_plan key aggregate_load_first: block sized to the largest split's num_blocks + 1 entries at most
   // kAggregatePerThread per thread (a multiple of 32 threads up to AGGREGATE_BLOCK_SIZE_DATA_PARTITION); larger
@@ -2678,6 +2674,9 @@ void CUDADataPartition::LaunchDeviceLevelApply(const int max_splits, const CUDAD
 
 void CUDADataPartition::LaunchLevelSplitInnerKernel(const int num_splits, const int total_flat_blocks,
                                                     const bool write_leaf_map, const bool map_only) {
+  if (total_flat_blocks <= 0) {
+    return;
+  }
   const CUDAHybridApplyDescriptor* descs = cuda_apply_descs_.RawDataReadOnly();
   const unsigned int flat_grid = static_cast<unsigned int>(
     total_flat_blocks < 8192 ? total_flat_blocks : 8192);
@@ -2721,7 +2720,7 @@ void CUDADataPartition::LaunchLevelSplitInnerKernel(const int num_splits, const 
 
 void CUDADataPartition::LaunchLevelGapCopyKernel(const int num_splits, const int num_gaps, const int max_gap_blocks,
                                                 const int saved_block_dim) {
-  if (num_gaps > 0) {
+  if (num_gaps > 0 && max_gap_blocks > 0) {
     // gap descriptors follow the split descriptors in cuda_apply_descs_; gap_copy_once can split a gap into several
     // descriptors, so their count is checked against the grid's y limit here, not only the split count
     CHECK_LE(num_gaps, 65535);

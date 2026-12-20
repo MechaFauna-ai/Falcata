@@ -425,10 +425,16 @@ def test_dataset_survival_apis_row_mult_and_validation_guards():
             valid_sets=[ds_bad_val],
         )
 
-    # Multi-GPU row-partitioned Cox must be rejected cleanly
-    with pytest.raises(flc.basic.FalcataError, match="row-partitioned multi-GPU"):
+    # Distributed (multi-machine / data-parallel) Cox must still be rejected cleanly
+    with pytest.raises(flc.basic.FalcataError, match="distributed / row-partitioned"):
         flc.train(
-            {"device_type": "cuda", "num_gpu": 2, "objective": "survival_cox", "verbose": -1},
+            {
+                "device_type": "cpu",
+                "num_machines": 2,
+                "tree_learner": "data",
+                "objective": "survival_cox",
+                "verbose": -1,
+            },
             flc.Dataset(X, y_lo, params={"device_type": "cpu", "verbose": -1}),
             2,
         )

@@ -290,27 +290,38 @@ class SurvivalCoxLoss : public ObjectiveFunction {
     if (num_data_ <= 0) {
       return;
     }
-    // Shift-invariant stabilization: subtract global max finite score so exp(s - s_max) <= 1.
-    // All ratios exp(s - s_max) / sum w_j exp(s_j - s_max) are mathematically identical.
+    // Shift-invariant stabilization: subtract global max finite score over positive-weight rows
+    // so exp(s - s_max) <= 1 and zero-weight rows cannot distort risk-set scaling.
     double s_max = -std::numeric_limits<double>::infinity();
     bool has_nonfinite = false;
     for (data_size_t i = 0; i < num_data_; ++i) {
       const double s = score[i];
       if (!std::isfinite(s)) {
         has_nonfinite = true;
-      } else if (s > s_max) {
-        s_max = s;
+      } else {
+        const double w = (weights_ != nullptr) ? static_cast<double>(weights_[i]) : 1.0;
+        if (w > 0.0 && s > s_max) {
+          s_max = s;
+        }
       }
     }
     if (has_nonfinite) {
       Log::Fatal("Non-finite prediction score encountered in survival_cox");
     }
+    if (!std::isfinite(s_max)) {
+      s_max = 0.0;
+    }
 
     #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static)
     for (data_size_t r = 0; r < num_data_; ++r) {
+      const double w = sorted_w_[static_cast<size_t>(r)];
+      if (w == 0.0) {
+        exp_s_[static_cast<size_t>(r)] = 0.0;
+        continue;
+      }
       const data_size_t row = sort_order_[static_cast<size_t>(r)];
       const double shifted = score[row] - s_max;
-      const double es = (shifted < -745.0) ? 0.0 : (sorted_w_[static_cast<size_t>(r)] * std::exp(shifted));
+      const double es = (shifted < -745.0) ? 0.0 : (w * std::exp(shifted));
       exp_s_[static_cast<size_t>(r)] = es;
     }
 

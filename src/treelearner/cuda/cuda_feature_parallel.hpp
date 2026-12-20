@@ -21,6 +21,7 @@
 
 #include <condition_variable>
 #include <mutex>
+#include <stdexcept>
 #include <vector>
 
 #include <Falcata/cuda/cuda_split_info.hpp>
@@ -44,17 +45,30 @@ class FeatureParallelMergeState {
     return rank_bufs_[rank];
   }
 
+  /*! \brief Wake all waiting ranks if any worker fails so DispatchPerDevice cannot deadlock. */
+  void Abort() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    aborted_ = true;
+    cv_.notify_all();
+  }
+
   /*! \brief classic sense-reversing barrier (std::barrier is C++20; the rest
    *  of the codebase targets C++14) */
   void Arrive() {
     std::unique_lock<std::mutex> lock(mutex_);
+    if (aborted_) {
+      throw std::runtime_error("FeatureParallelMergeState aborted due to sibling rank error");
+    }
     const bool sense = sense_;
     if (++arrived_ == num_ranks_) {
       arrived_ = 0;
       sense_ = !sense_;
       cv_.notify_all();
     } else {
-      cv_.wait(lock, [this, sense] { return sense_ != sense; });
+      cv_.wait(lock, [this, sense] { return aborted_ || sense_ != sense; });
+      if (aborted_) {
+        throw std::runtime_error("FeatureParallelMergeState aborted due to sibling rank error");
+      }
     }
   }
 
@@ -79,6 +93,7 @@ class FeatureParallelMergeState {
   std::condition_variable cv_;
   int arrived_ = 0;
   bool sense_ = false;
+  bool aborted_ = false;
 };
 
 }  // namespace Falcata

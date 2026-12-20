@@ -2,7 +2,7 @@
 
 Falcata supports three scaling tiers beyond a single GPU:
 
-1. **Single-node multi-GPU via NCCL** (`device_type="cuda"`, `num_gpu > 1`, `boosting="gbdt"`)
+1. **Single-node multi-GPU via NCCL** (`device_type="cuda"`, `num_gpu > 1`, `boosting="gbdt"|"rf"|"dart"`)
 2. **Multi-machine distributed learning on CPU** (`device_type="cpu"`, `tree_learner="data"|"voting"` via sockets or MPI)
 3. **Dask distributed estimators on CPU** (`DaskFalcataRegressor`, `DaskFalcataClassifier`, `DaskFalcataRanker` with `device_type="cpu"`)
 
@@ -32,7 +32,7 @@ booster = flc.train(params, dtrain, num_boost_round=500)
 - **Row-split vs feature-split on a single node**: `tree_learner="serial"` (default) partitions rows across GPUs; `tree_learner="feature"` with `num_gpu > 1` selects Falcata's in-process single-node **feature-parallel** multi-GPU strategy (full rows on each GPU, feature stripes across GPUs, small per-level winner merge).
 - **1.4.0 NCCL execution overhaul**: Multi-GPU NCCL training runs on a persistent worker thread pool with dedicated non-blocking streams, packed collectives, and compacted level reductions, eliminating per-iteration thread spawn and legacy default-stream sync hazards.
 - **Opt-in FP32 NCCL histograms (`FALCATA_NCCL_FP32_HIST`)**: By default, multi-GPU NCCL keeps histograms in verified FP64. Set `FALCATA_NCCL_FP32_HIST=1` to opt into FP32 histograms when `cuda_precision="fp32"` (all ranks run a cross-rank `ncclMin` consensus so mismatched per-node environment variables cannot diverge or hang).
-- **Boosting types**: Multi-GPU NCCL training applies to `boosting="gbdt"` only (`boosting="rf"`, `boosting="dart"`, and `boosting="goss"` / `data_sample_strategy="goss"` fail fast during config validation with `FalcataError` when `num_gpu > 1`). Row bagging under `boosting="gbdt"` is not supported under multi-GPU NCCL training either (it raises an error on the first bagged iteration); use `num_gpu=1` with `rf`, `dart`, bagging, or GOSS.
+- **Boosting types & row bagging**: Multi-GPU NCCL training supports `boosting="gbdt"`, `boosting="rf"`, and `boosting="dart"` (including standard and `xgboost_dart_mode`, uniform and weighted drop, GPU-native Philox row bagging, and balanced bagging; `bagging_by_query=True` is supported with `tree_learner="feature"` and rejected with row-partitioned `tree_learner="serial"`). `boosting="goss"` / `data_sample_strategy="goss"`, `data_sample_strategy="mvs"`, `rf_breiman_leaves=True`, `langevin=True`, `model_shrink_rate > 0`, `row_mult`, and objectives requiring leaf-output renewal under `rf`/`dart` fail fast with `FalcataError` when `num_gpu > 1`. Single-node multi-GPU also supports `objective="survival_cox"` (synchronizing global Breslow risk sets across ranks via time-bucket `NCCLAllReduce`) and `cox_nll` / `c_index`. Changing `num_gpu` from `<= 1` to `> 1` via `reset_parameter()` is rejected cleanly.
 
 ### Installing the NCCL Runtime
 

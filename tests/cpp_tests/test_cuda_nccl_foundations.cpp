@@ -13,6 +13,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -20,6 +21,9 @@
 #include <utility>
 #include <vector>
 
+#include "../../src/boosting/cuda/nccl_row_split.hpp"
+#include "../../src/metric/cuda/cuda_survival_metric.hpp"
+#include "../../src/objective/cuda/cuda_survival_objective.hpp"
 #include "../../src/treelearner/cuda/cuda_gradient_discretizer.hpp"
 #include "../../src/treelearner/cuda/cuda_leaf_splits.hpp"
 #include "../../src/treelearner/cuda/cuda_single_gpu_tree_learner.hpp"
@@ -767,6 +771,219 @@ TEST(CUDANCCLFoundations, SingleRankNCCLSmokeLeafSplitsAndDiscretizerParity) {
     EXPECT_EQ(Falcata::NcclShim::AllReduce(dummy.RawDataReadOnly(), dummy.RawData(), 1,
                                            ncclInt32, ncclSum, comm, nullptr),
               ncclInternalError);
+  }
+}
+
+TEST(CUDANCCLFoundations, GlobalCoxRiskSetsFourRankParity) {
+  // Simulate 4 row-partitioned ranks running CUDASurvivalCoxLoss::InitGlobalTimeGrid +
+  // ComputeLocalMaxAndNonFinite + ComputeLocalBucketW + FinalizeGradientsFromGlobalW,
+  // verifying exact gradient/Hessian parity against full-dataset CPU SurvivalCoxLoss
+  // under heavy time ties, censoring, zero weights, extreme per-rank score offsets, and NaN propagation.
+  constexpr data_size_t kNumData = 2048;
+  constexpr int kNumRanks = 4;
+
+  std::vector<Falcata::label_t> labels(static_cast<size_t>(kNumData));
+  std::vector<Falcata::label_t> weights(static_cast<size_t>(kNumData));
+  std::vector<double> scores(static_cast<size_t>(kNumData));
+  uint64_t rng = 0x51a7c0de99ULL;
+  auto next_u32 = [&rng]() -> uint32_t {
+    rng = rng * 6364136223846793005ULL + 1442695040888963407ULL;
+    return static_cast<uint32_t>(rng >> 32);
+  };
+  for (data_size_t i = 0; i < kNumData; ++i) {
+    // 40 distinct time buckets -> heavy Breslow ties across all 4 ranks.
+    const float t = static_cast<float>(1 + (next_u32() % 40));
+    const bool is_event = (next_u32() % 10) < 6;
+    labels[static_cast<size_t>(i)] = is_event ? t : -t;
+    weights[static_cast<size_t>(i)] =
+        (i % 19 == 0) ? 0.0f : (0.25f + static_cast<float>(next_u32() % 200) * 0.01f);
+    // Extreme per-rank offsets (+500 / -500) stress global s_max shift invariance.
+    const int rank_band = static_cast<int>((i * kNumRanks) / kNumData);
+    const double base_shift = (rank_band == 2) ? 500.0 : ((rank_band == 0) ? -500.0 : 0.0);
+    scores[static_cast<size_t>(i)] =
+        base_shift + (static_cast<double>(next_u32() % 1000) * 0.004 - 2.0);
+  }
+
+  Falcata::Metadata full_meta;
+  full_meta.Init(kNumData, -1, -1);
+  full_meta.SetLabel(labels.data(), kNumData);
+  full_meta.SetWeights(weights.data(), kNumData);
+
+  Falcata::Config cfg;
+  cfg.objective = "survival_cox";
+  Falcata::SurvivalCoxLoss cpu_obj(cfg);
+  cpu_obj.Init(full_meta, kNumData);
+  std::vector<score_t> cpu_g(static_cast<size_t>(kNumData), 0.0f);
+  std::vector<score_t> cpu_h(static_cast<size_t>(kNumData), 0.0f);
+  cpu_obj.GetGradients(scores.data(), cpu_g.data(), cpu_h.data());
+
+  // Build 4 shard objectives initialized with global time grid.
+  std::vector<Falcata::NCCLRowRange> ranges;
+  std::vector<std::unique_ptr<Falcata::Metadata>> shard_metas;
+  std::vector<std::unique_ptr<Falcata::CUDASurvivalCoxLoss>> shard_objs;
+  for (int r = 0; r < kNumRanks; ++r) {
+    const auto rr = Falcata::NCCLRankRowRange(kNumData, kNumRanks, r);
+    ranges.push_back(rr);
+    auto sm = std::unique_ptr<Falcata::Metadata>(new Falcata::Metadata());
+    sm->Init(rr.num_data(), -1, -1);
+    sm->SetLabel(labels.data() + rr.start, rr.num_data());
+    sm->SetWeights(weights.data() + rr.start, rr.num_data());
+    sm->CreateCUDAMetadata(0);
+    auto obj = std::unique_ptr<Falcata::CUDASurvivalCoxLoss>(new Falcata::CUDASurvivalCoxLoss(cfg));
+    obj->Init(*sm, rr.num_data());
+    obj->InitGlobalTimeGrid(full_meta, kNumData, rr.start, rr.num_data());
+    shard_metas.push_back(std::move(sm));
+    shard_objs.push_back(std::move(obj));
+  }
+
+  const data_size_t num_times = shard_objs[0]->num_global_times();
+  ASSERT_GT(num_times, 0);
+  ASSERT_LE(num_times, 40);
+
+  auto run_four_rank = [&](const std::vector<double>& sc,
+                           std::vector<score_t>* out_g,
+                           std::vector<score_t>* out_h) {
+    out_g->assign(static_cast<size_t>(kNumData), 0.0f);
+    out_h->assign(static_cast<size_t>(kNumData), 0.0f);
+    double global_max = -std::numeric_limits<double>::max();
+    double global_nf = 0.0;
+    std::vector<CUDAVector<double>> d_scores(kNumRanks);
+    for (int r = 0; r < kNumRanks; ++r) {
+      const auto rr = ranges[static_cast<size_t>(r)];
+      d_scores[static_cast<size_t>(r)].Resize(static_cast<size_t>(rr.num_data()));
+      CopyFromHostToCUDADevice<double>(d_scores[static_cast<size_t>(r)].RawData(),
+                                       sc.data() + rr.start,
+                                       static_cast<size_t>(rr.num_data()), __FILE__, __LINE__);
+      double loc_max = 0.0;
+      double loc_nf = 0.0;
+      shard_objs[static_cast<size_t>(r)]->ComputeLocalMaxAndNonFinite(
+          d_scores[static_cast<size_t>(r)].RawDataReadOnly(), &loc_max, &loc_nf);
+      global_max = std::max(global_max, loc_max);
+      global_nf = std::max(global_nf, loc_nf);
+    }
+    std::vector<double> global_W(static_cast<size_t>(num_times), 0.0);
+    std::vector<double> local_W(static_cast<size_t>(num_times), 0.0);
+    for (int r = 0; r < kNumRanks; ++r) {
+      shard_objs[static_cast<size_t>(r)]->ComputeLocalBucketW(
+          d_scores[static_cast<size_t>(r)].RawDataReadOnly(), global_max, global_nf, &local_W);
+      for (data_size_t u = 0; u < num_times; ++u) {
+        global_W[static_cast<size_t>(u)] += local_W[static_cast<size_t>(u)];
+      }
+    }
+    for (int r = 0; r < kNumRanks; ++r) {
+      const auto rr = ranges[static_cast<size_t>(r)];
+      CUDAVector<score_t> d_g(static_cast<size_t>(rr.num_data()));
+      CUDAVector<score_t> d_h(static_cast<size_t>(rr.num_data()));
+      shard_objs[static_cast<size_t>(r)]->FinalizeGradientsFromGlobalW(
+          d_scores[static_cast<size_t>(r)].RawDataReadOnly(),
+          global_max, global_nf, global_W, d_g.RawData(), d_h.RawData());
+      ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+      CopyFromCUDADeviceToHost<score_t>(out_g->data() + rr.start, d_g.RawDataReadOnly(),
+                                        static_cast<size_t>(rr.num_data()), __FILE__, __LINE__);
+      CopyFromCUDADeviceToHost<score_t>(out_h->data() + rr.start, d_h.RawDataReadOnly(),
+                                        static_cast<size_t>(rr.num_data()), __FILE__, __LINE__);
+    }
+  };
+
+  std::vector<score_t> gpu_g, gpu_h;
+  run_four_rank(scores, &gpu_g, &gpu_h);
+  for (data_size_t i = 0; i < kNumData; ++i) {
+    EXPECT_NEAR(gpu_g[static_cast<size_t>(i)], cpu_g[static_cast<size_t>(i)],
+                1e-5f * (1.0f + std::fabs(cpu_g[static_cast<size_t>(i)])))
+        << "grad mismatch at row " << i;
+    EXPECT_NEAR(gpu_h[static_cast<size_t>(i)], cpu_h[static_cast<size_t>(i)],
+                1e-5f * (1.0f + std::fabs(cpu_h[static_cast<size_t>(i)])))
+        << "hess mismatch at row " << i;
+  }
+
+  // Non-finite propagation: a single NaN on rank 2 must poison all positive-weight rows across all 4 ranks
+  // while keeping zero-weight rows at 0.0f (matching CPU SurvivalCoxLoss).
+  std::vector<double> nan_scores = scores;
+  nan_scores[static_cast<size_t>(ranges[2].start + 7)] = std::numeric_limits<double>::quiet_NaN();
+  run_four_rank(nan_scores, &gpu_g, &gpu_h);
+  for (data_size_t i = 0; i < kNumData; ++i) {
+    if (weights[static_cast<size_t>(i)] == 0.0f) {
+      EXPECT_EQ(gpu_g[static_cast<size_t>(i)], 0.0f) << "expected 0 grad for zero-weight row " << i;
+      EXPECT_EQ(gpu_h[static_cast<size_t>(i)], 0.0f) << "expected 0 hess for zero-weight row " << i;
+    } else {
+      EXPECT_TRUE(std::isnan(gpu_g[static_cast<size_t>(i)])) << "expected NaN grad at row " << i;
+      EXPECT_TRUE(std::isnan(gpu_h[static_cast<size_t>(i)])) << "expected NaN hess at row " << i;
+    }
+  }
+}
+
+TEST(CUDANCCLFoundations, CUDASurvivalMetricsDirectDeviceEdgeCases) {
+  // Directly evaluate GPU CUDAAFTNLLMetric, CUDACoxNLLMetric, and CUDACIndexMetric on device score buffers
+  // covering NaN, +Inf, -Inf, -0.0/+0.0 risk ties, and zero-weight extreme-score stabilization.
+  Falcata::Config cfg;
+  cfg.device_type = "cuda";
+  cfg.gpu_device_id = 0;
+  cfg.objective = "survival_cox";
+
+  // 1. Zero-weight extreme score (score=1000, w=0) must NOT distort Cox NLL or gradients.
+  {
+    const std::vector<Falcata::label_t> lab_base = {1.0f, 2.0f};
+    const std::vector<Falcata::label_t> w_base = {1.0f, 1.0f};
+    const std::vector<double> sc_base = {0.0, 0.0};
+    Falcata::Metadata m_base;
+    m_base.Init(2, -1, -1);
+    m_base.SetLabel(lab_base.data(), 2);
+    m_base.SetWeights(w_base.data(), 2);
+    m_base.CreateCUDAMetadata(0);
+    Falcata::CUDACoxNLLMetric met_base(cfg);
+    met_base.Init(m_base, 2);
+    CUDAVector<double> d_sc_base(2);
+    CopyFromHostToCUDADevice<double>(d_sc_base.RawData(), sc_base.data(), 2, __FILE__, __LINE__);
+    const double nll_base = met_base.Eval(d_sc_base.RawDataReadOnly(), nullptr)[0];
+
+    const std::vector<Falcata::label_t> lab_ext = {1.0f, 2.0f, 3.0f};
+    const std::vector<Falcata::label_t> w_ext = {1.0f, 1.0f, 0.0f};
+    const std::vector<double> sc_ext = {0.0, 0.0, 1000.0};
+    Falcata::Metadata m_ext;
+    m_ext.Init(3, -1, -1);
+    m_ext.SetLabel(lab_ext.data(), 3);
+    m_ext.SetWeights(w_ext.data(), 3);
+    m_ext.CreateCUDAMetadata(0);
+    Falcata::CUDACoxNLLMetric met_ext(cfg);
+    met_ext.Init(m_ext, 3);
+    CUDAVector<double> d_sc_ext(3);
+    CopyFromHostToCUDADevice<double>(d_sc_ext.RawData(), sc_ext.data(), 3, __FILE__, __LINE__);
+    const double nll_ext = met_ext.Eval(d_sc_ext.RawDataReadOnly(), nullptr)[0];
+    EXPECT_NEAR(nll_ext, nll_base, 1e-12);
+  }
+
+  // 2. Direct device NaN, +Inf, -Inf, and -0.0 / +0.0 ties on CUDAAFTNLLMetric, CUDACoxNLLMetric, CUDACIndexMetric.
+  {
+    const std::vector<Falcata::label_t> lab = {1.0f, 2.0f, -2.5f, 3.0f};
+    const std::vector<Falcata::label_t> w = {1.0f, 1.0f, 1.0f, 1.0f};
+    Falcata::Metadata meta;
+    meta.Init(4, -1, -1);
+    meta.SetLabel(lab.data(), 4);
+    meta.SetWeights(w.data(), 4);
+    meta.CreateCUDAMetadata(0);
+
+    Falcata::CUDAAFTNLLMetric aft_gpu(cfg);
+    aft_gpu.Init(meta, 4);
+    Falcata::CUDACoxNLLMetric cox_gpu(cfg);
+    cox_gpu.Init(meta, 4);
+    Falcata::CUDACIndexMetric ci_gpu(cfg);
+    ci_gpu.Init(meta, 4);
+
+    // -0.0 and +0.0 must be treated as exact risk ties (C-index == 0.5).
+    const std::vector<double> signed_zeros = {-0.0, +0.0, -0.0, +0.0};
+    CUDAVector<double> d_sc(4);
+    CopyFromHostToCUDADevice<double>(d_sc.RawData(), signed_zeros.data(), 4, __FILE__, __LINE__);
+    EXPECT_DOUBLE_EQ(ci_gpu.Eval(d_sc.RawDataReadOnly(), nullptr)[0], 0.5);
+
+    for (const double bad : {std::numeric_limits<double>::quiet_NaN(),
+                             std::numeric_limits<double>::infinity(),
+                             -std::numeric_limits<double>::infinity()}) {
+      std::vector<double> sc = {0.2, bad, -0.1, 0.5};
+      CopyFromHostToCUDADevice<double>(d_sc.RawData(), sc.data(), 4, __FILE__, __LINE__);
+      EXPECT_TRUE(std::isnan(aft_gpu.Eval(d_sc.RawDataReadOnly(), nullptr)[0]));
+      EXPECT_TRUE(std::isnan(cox_gpu.Eval(d_sc.RawDataReadOnly(), nullptr)[0]));
+      EXPECT_TRUE(std::isnan(ci_gpu.Eval(d_sc.RawDataReadOnly(), nullptr)[0]));
+    }
   }
 }
 

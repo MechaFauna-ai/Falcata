@@ -46,6 +46,7 @@ __device__ __forceinline__ float BagPhiloxUniform(const uint32_t x) {
 }
 
 __global__ void BaggingFlagKernel(const data_size_t num_data,
+                                  const data_size_t row_offset,
                                   const float bagging_fraction,
                                   const int iter,
                                   const uint32_t seed,
@@ -54,7 +55,7 @@ __global__ void BaggingFlagKernel(const data_size_t num_data,
   if (i >= num_data) {
     return;
   }
-  const uint4 rand = BagPhilox10(make_uint4(static_cast<uint32_t>(i), static_cast<uint32_t>(iter), 0u, 0u),
+  const uint4 rand = BagPhilox10(make_uint4(static_cast<uint32_t>(i + row_offset), static_cast<uint32_t>(iter), 0u, 0u),
                                  make_uint2(seed, 0x9E3779B9u));
   flags[i] = BagPhiloxUniform(rand.x) < bagging_fraction ? 1 : 0;
 }
@@ -114,7 +115,8 @@ __device__ __forceinline__ bool BagKeep(const data_size_t i, const float bagging
   return BagPhiloxUniform(rand.x) < bagging_fraction;
 }
 
-__global__ void BaggingBlockCountKernel(const data_size_t num_data, const float bagging_fraction, const int iter,
+__global__ void BaggingBlockCountKernel(const data_size_t num_data, const data_size_t row_offset,
+                                        const float bagging_fraction, const int iter,
                                         const uint32_t seed, uint32_t* __restrict__ keep_mask,
                                         data_size_t* __restrict__ block_counts) {
   PdlLaunchDependents();  // cuda_plan key pdl_level_chain: the next kernel of the chain may get resident
@@ -127,7 +129,7 @@ __global__ void BaggingBlockCountKernel(const data_size_t num_data, const float 
 #pragma unroll
   for (int item = 0; item < kBagItemsPerThread; ++item) {
     const int64_t i64 = base + static_cast<int64_t>(item) * kBagThreads;
-    keeps[item] = i64 < num_data && BagKeep(static_cast<data_size_t>(i64), bagging_fraction, iter, seed);
+    keeps[item] = i64 < num_data && BagKeep(static_cast<data_size_t>(i64) + row_offset, bagging_fraction, iter, seed);
   }
 #pragma unroll
   for (int item = 0; item < kBagItemsPerThread; ++item) {
@@ -301,7 +303,8 @@ data_size_t CUDABaggingSample(const data_size_t num_data,
                               CUDAVector<data_size_t>* block_buffer,
                               data_size_t* out_indices,
                               data_size_t* pinned_bag_cnt,
-                              data_size_t* mapped_bag_cnt_device) {
+                              data_size_t* mapped_bag_cnt_device,
+                              const data_size_t row_offset) {
   // no rows: nothing to draw, and the launches below would have an empty grid
   // and the count readback would read flags[-1]
   if (num_data <= 0) {
@@ -325,8 +328,8 @@ data_size_t CUDABaggingSample(const data_size_t num_data,
     // dependents of the kernel before each
     const bool pdl = PdlLevelChainEnabled();
     LaunchLevelChainKernel(pdl, BaggingBlockCountKernel, dim3(fused_blocks), dim3(kBagThreads), 0, nullptr, num_data,
-                           static_cast<float>(bagging_fraction), iter, static_cast<uint32_t>(seed), keep_mask,
-                           block_counts);
+                           row_offset, static_cast<float>(bagging_fraction), iter, static_cast<uint32_t>(seed),
+                           keep_mask, block_counts);
     LaunchLevelChainKernel(pdl, BaggingBlockBaseKernel, dim3(1), dim3(kBagBaseBlock), 0, nullptr, fused_blocks,
                            block_counts, mapped_dst);
     LaunchLevelChainKernel(pdl, BaggingBlockScatterKernel, dim3(fused_blocks), dim3(kBagThreads), 0, nullptr,
@@ -360,7 +363,7 @@ data_size_t CUDABaggingSample(const data_size_t num_data,
   data_size_t* flags = scratch->RawData();
   SetCUDAMemory<data_size_t>(flags + num_data, 0, padded - num_data, __FILE__, __LINE__);
 
-  BaggingFlagKernel<<<num_blocks, kBlock>>>(num_data, static_cast<float>(bagging_fraction),
+  BaggingFlagKernel<<<num_blocks, kBlock>>>(num_data, row_offset, static_cast<float>(bagging_fraction),
                                             iter, static_cast<uint32_t>(seed), flags);
   ShufflePrefixSumGlobal<data_size_t>(flags, padded, block_buffer->RawData());
   BaggingScatterKernel<<<num_blocks, kBlock>>>(num_data, flags, out_indices);

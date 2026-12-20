@@ -168,11 +168,11 @@ class DART: public GBDT {
 #endif  // USE_CUDA
   }
 
- private:
+ protected:
   /*!
-  * \brief drop trees based on drop_rate
+  * \brief select dropped tree indices and compute shrinkage_rate_ for this iteration
   */
-  void DroppingTrees() {
+  void SelectDroppedTrees() {
     drop_index_.clear();
     bool is_skip = random_for_drop_.NextFloat() < config_->skip_drop;
     // select dropping tree indices based on drop_rate and tree weights
@@ -205,6 +205,22 @@ class DART: public GBDT {
         }
       }
     }
+    if (!config_->xgboost_dart_mode) {
+      shrinkage_rate_ = config_->learning_rate / (1.0f + static_cast<double>(drop_index_.size()));
+    } else {
+      if (drop_index_.empty()) {
+        shrinkage_rate_ = config_->learning_rate;
+      } else {
+        shrinkage_rate_ = config_->learning_rate / (config_->learning_rate + static_cast<double>(drop_index_.size()));
+      }
+    }
+  }
+
+  /*!
+  * \brief drop trees based on drop_rate
+  */
+  void DroppingTrees() {
+    SelectDroppedTrees();
     // drop trees
     for (auto i : drop_index_) {
       for (int cur_tree_id = 0; cur_tree_id < num_tree_per_iteration_; ++cur_tree_id) {
@@ -215,15 +231,6 @@ class DART: public GBDT {
     ApplyDroppedTreesToTrainScore();
     if (!drop_index_.empty()) {
       InvalidateFlatForest();
-    }
-    if (!config_->xgboost_dart_mode) {
-      shrinkage_rate_ = config_->learning_rate / (1.0f + static_cast<double>(drop_index_.size()));
-    } else {
-      if (drop_index_.empty()) {
-        shrinkage_rate_ = config_->learning_rate;
-      } else {
-        shrinkage_rate_ = config_->learning_rate / (config_->learning_rate + static_cast<double>(drop_index_.size()));
-      }
     }
   }
   /*! \brief undo DroppingTrees: give each dropped tree its weight back and add it to the training score again */
@@ -453,10 +460,8 @@ class DART: public GBDT {
       cuda_train_cache_.reset();
     }
   }
-
-  std::unique_ptr<CUDADartLeafCache> cuda_train_cache_;
-  std::vector<std::unique_ptr<CUDADartLeafCache>> cuda_valid_caches_;
 #endif  // USE_CUDA
+
   /*! \brief The weights of all trees, used to choose drop trees */
   std::vector<double> tree_weight_;
   /*! \brief sum weights of all trees */
@@ -467,6 +472,12 @@ class DART: public GBDT {
   Random random_for_drop_;
   /*! \brief Flag that the score is update on current iter or not*/
   bool is_update_score_cur_iter_ = false;
+
+ private:
+#ifdef USE_CUDA
+  std::unique_ptr<CUDADartLeafCache> cuda_train_cache_;
+  std::vector<std::unique_ptr<CUDADartLeafCache>> cuda_valid_caches_;
+#endif  // USE_CUDA
 };
 
 }  // namespace Falcata
