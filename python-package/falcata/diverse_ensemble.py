@@ -35,6 +35,7 @@ from .ensemble import (
     select_multiclass_ensemble_weights_cv,
     train_fold_members,
 )
+from .feature_pool import FeaturePool
 from .imbalance import (
     _POLICY_BALANCED_ROS,
     _POLICY_BALANCED_RUS,
@@ -1116,6 +1117,8 @@ class DiverseEnsemble:
         auto_max_bin: bool = True,
         skewed_target: Union[str, bool] = "auto",
         promote_binary_cats: bool = True,
+        feature_interactions: Union[str, bool] = "auto",
+        groupby_aggs: Union[str, bool] = "auto",
     ):
         if task not in ("binary", "regression", "multiclass"):
             raise ValueError(f"task must be 'binary', 'regression', or 'multiclass', got {task!r}")
@@ -1159,6 +1162,10 @@ class DiverseEnsemble:
             raise ValueError(f"oblique_ridge_lambda must be finite and > 0, got {oblique_ridge_lambda}")
         if missing_summary not in ("auto", True, False):
             raise ValueError(f"missing_summary must be 'auto', True or False, got {missing_summary!r}")
+        if feature_interactions not in ("auto", True, False):
+            raise ValueError(f"feature_interactions must be 'auto', True or False, got {feature_interactions!r}")
+        if groupby_aggs not in ("auto", True, False):
+            raise ValueError(f"groupby_aggs must be 'auto', True or False, got {groupby_aggs!r}")
         if include_linear_trees not in ("auto", True, False):
             raise ValueError(f"include_linear_trees must be 'auto', True or False, got {include_linear_trees!r}")
         if meta_learner not in ("linear", "gbdt_residual", "auto"):
@@ -1236,6 +1243,8 @@ class DiverseEnsemble:
         self.auto_max_bin = bool(auto_max_bin)
         self.skewed_target = skewed_target
         self.promote_binary_cats = bool(promote_binary_cats)
+        self.feature_interactions = feature_interactions
+        self.groupby_aggs = groupby_aggs
 
         self.specs_: List[ModelSpec] = []
         self.small_n_applied_: bool = False
@@ -1244,6 +1253,9 @@ class DiverseEnsemble:
         self.skewed_target_applied_: bool = False
         self.promoted_binary_cat_indices_: List[int] = []
         self._promoted_binary_cat_vocabs: Dict[Any, List[Any]] = {}
+        self.feature_pool_: Optional[FeaturePool] = None
+        self.feature_pool_applied_: bool = False
+        self._n_after_fp_features: Optional[int] = None
         self.log_target_boosters_: List[Tuple[Booster, float, float, float, float]] = []
         self._log_target_params: Dict[int, Tuple[float, float, float]] = {}
         self._log_target_only_intercept: float = 0.0
@@ -1535,6 +1547,9 @@ class DiverseEnsemble:
         X_cur = (
             self.cat_ctr_pool_.transform(X, copy_orig=True, dtype=np.float32) if self.cat_ctr_pool_ is not None else X
         )
+        fp_pool = getattr(self, "feature_pool_", None)
+        if fp_pool is not None:
+            X_cur = fp_pool.transform(X_cur, copy_orig=True, dtype=np.float32)
         if self.oblique_pool_ is not None:
             X_cur = self._transform_oblique(X_cur)
         na_blocks = int(getattr(self, "na_summary_blocks_", 0))
@@ -2222,6 +2237,9 @@ class DiverseEnsemble:
         self.cat_ctr_pool_ = None
         self.cat_ctr_applied_ = False
         self._n_after_ctr_features = self._n_raw_features
+        self.feature_pool_ = None
+        self.feature_pool_applied_ = False
+        self._n_after_fp_features = self._n_raw_features
         self._unified_feature_space_ = True
 
         # Fit optional native CatBoost-style 1-way + 2-way fold-clean CTR pool once
@@ -2267,11 +2285,69 @@ class DiverseEnsemble:
                 else self._n_raw_features
             )
 
+        # Fit optional native C++ FeaturePool (pairwise numeric interactions + fold-clean OOF group-by aggs).
+        feature_pool_fit_s = 0.0
+        X_after_fp: Any = X_after_ctr
+        self._n_after_fp_features = self._n_after_ctr_features
+        use_fi = self.feature_interactions is True or (
+            self.feature_interactions == "auto"
+            and self.specs_input is None
+            and n_rows >= 100
+            and (self._n_raw_features or 0) <= 250
+        )
+        use_gb = self.groupby_aggs is True or (
+            self.groupby_aggs == "auto"
+            and self.specs_input is None
+            and n_rows >= 100
+            and (self._n_raw_features or 0) <= 250
+        )
+        if (use_fi or use_gb) and self._n_raw_features is not None and not _is_scipy_spmatrix(X):
+            raw_cat_set_fp = set(raw_cat_indices)
+            if PANDAS_INSTALLED and isinstance(X, pd_DataFrame):
+                fp_num_cols = [
+                    j
+                    for j in range(self._n_raw_features)
+                    if str(X.iloc[:, j].dtype) != "category" and j not in raw_cat_set_fp
+                ]
+            else:
+                fp_num_cols = [j for j in range(self._n_raw_features) if j not in raw_cat_set_fp]
+            fp_cat_cols = list(cat_indices)
+            eff_max_inter = 16 if (use_fi and len(fp_num_cols) >= 2) else 0
+            eff_max_gb = 6 if (use_gb and len(fp_cat_cols) >= 1 and len(fp_num_cols) >= 1) else 0
+            if eff_max_inter > 0 or eff_max_gb > 0:
+                t_fp = time.perf_counter()
+                fp_pool = FeaturePool(
+                    max_interactions=eff_max_inter,
+                    max_groupby_pairs=eff_max_gb,
+                    groupby_prior=5.0,
+                    min_interaction_gain=0.02,
+                )
+                X_fp_cand = fp_pool.fit_transform(
+                    X_after_ctr,
+                    y_arr,
+                    numeric_cols=fp_num_cols,
+                    categorical_cols=fp_cat_cols,
+                    num_classes=(self.num_class_ if self.task == "multiclass" else 1),
+                    fold_ids=fids,
+                    copy_orig=True,
+                    dtype=np.float32,
+                )
+                feature_pool_fit_s = time.perf_counter() - t_fp
+                if fp_pool.is_fitted_:
+                    X_after_fp = X_fp_cand
+                    self.feature_pool_ = fp_pool
+                    self.feature_pool_applied_ = True
+                    self._n_after_fp_features = (
+                        int(X_after_fp.shape[1])
+                        if hasattr(X_after_fp, "shape") and len(X_after_fp.shape) == 2
+                        else self._n_after_ctr_features
+                    )
+
         # Fit optional multi-scale ObliquePool once and build ONE unified Dataset shared by BOTH raw
-        # (masked to raw + CTR columns only) and oblique families via per-member feature masks.
+        # (masked to raw + CTR + FeaturePool columns only) and oblique families via per-member feature masks.
         oblique_fit_s = 0.0
         ds_oblique_s = 0.0
-        X_train_unified: Any = X_after_ctr
+        X_train_unified: Any = X_after_fp
         spec_feature_masks: Optional[Dict[int, np.ndarray]] = None
         oblique_uses_orig_num = n_orig_num >= 2
 
@@ -2291,18 +2367,18 @@ class DiverseEnsemble:
                 ob_pref_cols = list(range(self._n_raw_features, self._n_after_ctr_features))
             if self._is_dataframe or ob_pref_cols is not None:
                 X_ob, pool, num_cols = self._fit_transform_oblique(
-                    X_after_ctr,
+                    X_after_fp,
                     preferred_num_cols=ob_pref_cols,
                     y=y_arr,
                 )
             else:
-                X_ob, pool, num_cols = X_after_ctr, None, None
+                X_ob, pool, num_cols = X_after_fp, None, None
             oblique_fit_s = time.perf_counter() - t_ob
             self.oblique_pool_ = pool
             self._oblique_num_cols = num_cols
             if pool is not None and num_cols is not None:
-                if PANDAS_INSTALLED and isinstance(X_after_ctr, pd_DataFrame):
-                    col_pos = {c: idx for idx, c in enumerate(X_after_ctr.columns)}
+                if PANDAS_INSTALLED and isinstance(X_after_fp, pd_DataFrame):
+                    col_pos = {c: idx for idx, c in enumerate(X_after_fp.columns)}
                     self._oblique_raw_col_indices = [col_pos[c] for c in num_cols]
                 else:
                     self._oblique_raw_col_indices = [int(c) for c in num_cols]
@@ -2406,9 +2482,10 @@ class DiverseEnsemble:
                     raw_mask[n_total_feats - n_na_feats :] = 1
                 ob_mask = np.ones(n_total_feats, dtype=np.uint8)
                 if self.cat_ctr_pool_ is not None and oblique_uses_orig_num and self._n_raw_features is not None:
-                    # Keep oblique families focused on [raw | orig_numeric_oblique | na_summary] so the selector
+                    # Keep oblique families focused on [raw | fp | orig_numeric_oblique | na_summary] so the selector
                     # can freely blend pure-numeric oblique trees with CTR-augmented trees!
-                    ob_mask[self._n_raw_features : n_after_ctr] = 0
+                    ctr_end = int(self._n_after_ctr_features or n_after_ctr)
+                    ob_mask[self._n_raw_features : ctr_end] = 0
                 spec_feature_masks = {i: (ob_mask if sp.oblique else raw_mask) for i, sp in enumerate(self.specs_)}
 
         if non_linear_indices:
@@ -2527,7 +2604,8 @@ class DiverseEnsemble:
                     raw_mask[n_total_feats - n_na_feats :] = 1
                 ob_mask = np.ones(n_total_feats, dtype=np.uint8)
                 if self.cat_ctr_pool_ is not None and oblique_uses_orig_num and self._n_raw_features is not None:
-                    ob_mask[self._n_raw_features : n_after_ctr] = 0
+                    ctr_end = int(self._n_after_ctr_features or n_after_ctr)
+                    ob_mask[self._n_raw_features : ctr_end] = 0
                 spec_feature_masks = {i: (ob_mask if sp.oblique else raw_mask) for i, sp in enumerate(self.specs_)}
             log_base_params = dict(base_params)
             log_base_params["objective"] = "regression"
@@ -2696,6 +2774,7 @@ class DiverseEnsemble:
 
         self.timings_ = {
             "cat_ctr_fit_s": float(cat_ctr_fit_s),
+            "feature_pool_fit_s": float(feature_pool_fit_s),
             "dataset_build_s": float(ds_raw_s),
             "oblique_fit_s": float(oblique_fit_s),
             "oblique_dataset_build_s": float(ds_oblique_s),
@@ -2890,12 +2969,14 @@ class DiverseEnsemble:
         if self.oblique_pool_ is not None or na_blocks > 0:
             l1_strided.set_oblique_pool(
                 self.oblique_pool_,
-                num_raw_features=self._n_after_ctr_features,
+                num_raw_features=self._n_after_fp_features,
                 raw_col_indices=getattr(self, "_oblique_raw_col_indices", None),
                 zero_terms=(self.oblique_pool_ is not None and not self.selected_uses_oblique_),
                 na_summary_blocks=na_blocks,
                 na_raw_limit=int(self._n_raw_features or 0) if na_blocks > 0 else 0,
             )
+        if self.feature_pool_ is not None:
+            l1_strided.set_feature_pool(self.feature_pool_)
         if self.cat_ctr_pool_ is not None:
             l1_strided.set_cat_ctr_pool(self.cat_ctr_pool_)
 
@@ -3019,12 +3100,14 @@ class DiverseEnsemble:
             if self.oblique_pool_ is not None or na_blocks > 0:
                 self.unified_booster_.set_oblique_pool(
                     self.oblique_pool_,
-                    num_raw_features=self._n_after_ctr_features,
+                    num_raw_features=self._n_after_fp_features,
                     raw_col_indices=getattr(self, "_oblique_raw_col_indices", None),
                     zero_terms=(self.oblique_pool_ is not None and not self.selected_uses_oblique_),
                     na_summary_blocks=na_blocks,
                     na_raw_limit=int(self._n_raw_features or 0) if na_blocks > 0 else 0,
                 )
+            if self.feature_pool_ is not None:
+                self.unified_booster_.set_feature_pool(self.feature_pool_)
             if self.cat_ctr_pool_ is not None:
                 self.unified_booster_.set_cat_ctr_pool(self.cat_ctr_pool_)
             if self.selected_uses_oblique_:
@@ -3091,12 +3174,14 @@ class DiverseEnsemble:
                 if self.oblique_pool_ is not None or na_blocks > 0:
                     bst.set_oblique_pool(
                         self.oblique_pool_,
-                        num_raw_features=self._n_after_ctr_features,
+                        num_raw_features=self._n_after_fp_features,
                         raw_col_indices=getattr(self, "_oblique_raw_col_indices", None),
                         zero_terms=(self.oblique_pool_ is not None and not self.selected_uses_oblique_),
                         na_summary_blocks=na_blocks,
                         na_raw_limit=int(self._n_raw_features or 0) if na_blocks > 0 else 0,
                     )
+                if self.feature_pool_ is not None:
+                    bst.set_feature_pool(self.feature_pool_)
                 if self.cat_ctr_pool_ is not None:
                     bst.set_cat_ctr_pool(self.cat_ctr_pool_)
 
@@ -3442,6 +3527,11 @@ class DiverseEnsemble:
         state.setdefault("promote_binary_cats", True)
         state.setdefault("promoted_binary_cat_indices_", [])
         state.setdefault("_promoted_binary_cat_vocabs", {})
+        state.setdefault("feature_interactions", "auto")
+        state.setdefault("groupby_aggs", "auto")
+        state.setdefault("feature_pool_", None)
+        state.setdefault("feature_pool_applied_", False)
+        state.setdefault("_n_after_fp_features", state.get("_n_after_ctr_features"))
         state.setdefault("log_target_boosters_", [])
         state.setdefault("_log_target_params", {})
         state.setdefault("_log_target_only_intercept", 0.0)
@@ -3536,10 +3626,13 @@ class DiverseEnsemble:
                     _stable_sigmoid(sig_scale * margin_acc) if (self.task == "binary" and not raw_score) else margin_acc
                 )
             assert unified is not None
-            if unified.has_cat_ctr_pool or unified.has_oblique_pool:
+            if unified.has_cat_ctr_pool or unified.has_feature_pool or unified.has_oblique_pool:
                 return np.asarray(unified.predict(X, raw_score=raw_score, **kwargs), dtype=np.float64)
             ctr_pool = getattr(self, "cat_ctr_pool_", None)
             X_base = ctr_pool.transform(X, copy_orig=True, dtype=np.float32) if ctr_pool is not None else X
+            fp_pool = getattr(self, "feature_pool_", None)
+            if fp_pool is not None:
+                X_base = fp_pool.transform(X_base, copy_orig=True, dtype=np.float32)
             need_ob_input = getattr(self, "selected_uses_oblique_", False) or (
                 self.oblique_pool_ is not None and bool(kwargs.get("validate_features", False))
             )
@@ -3581,6 +3674,9 @@ class DiverseEnsemble:
             X_base_prob: Any = (
                 ctr_pool_prob.transform(X, copy_orig=True, dtype=np.float32) if ctr_pool_prob is not None else X
             )
+            fp_pool_prob = getattr(self, "feature_pool_", None)
+            if fp_pool_prob is not None:
+                X_base_prob = fp_pool_prob.transform(X_base_prob, copy_orig=True, dtype=np.float32)
             need_ob_for_raw = (
                 unified_space
                 and self.oblique_pool_ is not None

@@ -77,10 +77,21 @@ class Predictor {
         num_iteration, predict_leaf_index, predict_contrib);
     num_feature_ = boosting_->MaxFeatureIdx() + 1;
     cat_ctr_pool_ = boosting_->GetCatCTRPool();
+    feature_pool_ = boosting_->GetFeaturePool();
     oblique_pool_ = boosting_->GetObliquePool();
+    if (feature_pool_ != nullptr) {
+      const int32_t expected_fp_out =
+          (oblique_pool_ != nullptr) ? oblique_pool_->num_raw_features : num_feature_;
+      if (feature_pool_->TotalAugmentedFeatures() != expected_fp_out) {
+        Log::Fatal("EmbeddedFeaturePool: augmented features (%d) does not match expected feature count (%d).",
+                   feature_pool_->TotalAugmentedFeatures(), expected_fp_out);
+      }
+    }
     if (cat_ctr_pool_ != nullptr) {
       const int32_t expected_ctr_out =
-          (oblique_pool_ != nullptr) ? oblique_pool_->num_raw_features : num_feature_;
+          (feature_pool_ != nullptr)
+              ? feature_pool_->num_input_features
+              : ((oblique_pool_ != nullptr) ? oblique_pool_->num_raw_features : num_feature_);
       if (cat_ctr_pool_->TotalAugmentedFeatures() != expected_ctr_out) {
         Log::Fatal("EmbeddedCatCTRPool: augmented features (%d) does not match expected feature count (%d).",
                    cat_ctr_pool_->TotalAugmentedFeatures(), expected_ctr_out);
@@ -127,13 +138,20 @@ class Predictor {
 
   inline const EmbeddedCatCTRPool* cat_ctr_pool() const { return cat_ctr_pool_; }
 
+  inline const EmbeddedFeaturePool* feature_pool() const { return feature_pool_; }
+
   inline const EmbeddedObliquePool* oblique_pool() const { return oblique_pool_; }
 
-  inline bool has_embedded_transform() const { return cat_ctr_pool_ != nullptr || oblique_pool_ != nullptr; }
+  inline bool has_embedded_transform() const {
+    return cat_ctr_pool_ != nullptr || feature_pool_ != nullptr || oblique_pool_ != nullptr;
+  }
 
   inline int expected_raw_features() const {
     if (cat_ctr_pool_ != nullptr) {
       return cat_ctr_pool_->num_raw_features;
+    }
+    if (feature_pool_ != nullptr) {
+      return feature_pool_->num_input_features;
     }
     if (oblique_pool_ != nullptr) {
       return oblique_pool_->num_raw_features;
@@ -318,6 +336,14 @@ class Predictor {
           for (int32_t c : cat_ctr_pool_->referenced_cols) {
             if (!mapped_raw[static_cast<size_t>(c)]) {
               Log::Fatal("Embedded CatCTR pool raw feature index %d (%s) is missing from data file header.",
+                         c, (c < static_cast<int32_t>(fnames.size())) ? fnames[c].c_str() : "");
+            }
+          }
+        }
+        if (feature_pool_ != nullptr) {
+          for (int32_t c : feature_pool_->referenced_cols) {
+            if (c < raw_limit && !mapped_raw[static_cast<size_t>(c)]) {
+              Log::Fatal("Embedded FeaturePool raw feature index %d (%s) is missing from data file header.",
                          c, (c < static_cast<int32_t>(fnames.size())) ? fnames[c].c_str() : "");
             }
           }
@@ -529,6 +555,9 @@ class Predictor {
       if (cat_ctr_pool_ != nullptr) {
         cat_ctr_pool_->ComputeCTRRow(pred_buf, pred_buf + cat_ctr_pool_->num_raw_features);
       }
+      if (feature_pool_ != nullptr) {
+        feature_pool_->ComputeFeaturesRow(pred_buf, pred_buf + feature_pool_->num_input_features);
+      }
       if (oblique_pool_ != nullptr) {
         oblique_pool_->ComputeProjectionsRow(pred_buf, pred_buf + oblique_pool_->num_raw_features);
       }
@@ -583,6 +612,9 @@ class Predictor {
       if (cat_ctr_pool_ != nullptr) {
         cat_ctr_pool_->ComputeCTRRow(full.data(), full.data() + cat_ctr_pool_->num_raw_features);
       }
+      if (feature_pool_ != nullptr) {
+        feature_pool_->ComputeFeaturesRow(full.data(), full.data() + feature_pool_->num_input_features);
+      }
       if (oblique_pool_ != nullptr) {
         oblique_pool_->ComputeProjectionsRow(full.data(), full.data() + oblique_pool_->num_raw_features);
       }
@@ -617,6 +649,7 @@ class Predictor {
   int num_feature_;
   int num_pred_one_row_;
   const EmbeddedCatCTRPool* cat_ctr_pool_ = nullptr;
+  const EmbeddedFeaturePool* feature_pool_ = nullptr;
   const EmbeddedObliquePool* oblique_pool_ = nullptr;
   mutable std::vector<std::vector<double, Common::AlignmentAllocator<double, kAlignedSize>>> predict_buf_;
 };

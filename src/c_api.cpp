@@ -1777,6 +1777,9 @@ int FLC_BoosterValidateFeatureNames(BoosterHandle handle,
   int32_t cat_ctr_raw = 0;
   int32_t cat_ctr_cols = 0;
   const bool has_cat_ctr = ref_booster->GetCatCTRPoolInfo(&cat_ctr_raw, &cat_ctr_cols);
+  int32_t fp_in = 0;
+  int32_t fp_gen = 0;
+  const bool has_fp = ref_booster->GetFeaturePoolInfo(&fp_in, &fp_gen);
   int32_t oblique_raw = 0;
   int32_t oblique_proj = 0;
   const bool has_oblique = ref_booster->GetObliquePoolInfo(&oblique_raw, &oblique_proj);
@@ -1787,7 +1790,7 @@ int FLC_BoosterValidateFeatureNames(BoosterHandle handle,
     return -1;
   }
   const int expected_num_features =
-      has_cat_ctr ? cat_ctr_raw : (has_oblique ? oblique_raw : booster_num_features);
+      has_cat_ctr ? cat_ctr_raw : (has_fp ? fp_in : (has_oblique ? oblique_raw : booster_num_features));
   if (expected_num_features != data_num_features) {
     Log::Fatal("Model was trained on %d features, but got %d input features to predict.", expected_num_features, data_num_features);
   }

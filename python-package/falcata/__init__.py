@@ -52,6 +52,7 @@ from .ensemble import (
     merge_boosters,
     optimize_binary_threshold,
 )
+from .feature_pool import FeaturePool
 from .imbalance import (
     BalancedROS,
     BalancedRUS,
@@ -148,6 +149,7 @@ __all__ = [
     "from_catboost",
     "from_xgboost",
     "CatCTRPool",
+    "FeaturePool",
     "IsolationForest",
     "ObliquePool",
     "get_pickle_format",

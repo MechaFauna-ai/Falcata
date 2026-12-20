@@ -288,6 +288,12 @@ def train(
                 "pool; call clear_cat_ctr_pool() on a copy, train on the transformed features, and re-attach with "
                 "set_cat_ctr_pool()."
             )
+        if predictor.has_feature_pool:
+            raise FalcataError(
+                "Continuing training via init_model is not supported directly on a Booster with an embedded "
+                "FeaturePool; call clear_feature_pool() on a copy, train on the transformed features, and re-attach "
+                "with set_feature_pool()."
+            )
         if predictor.has_oblique_pool:
             raise FalcataError(
                 "Continuing training via init_model is not supported directly on a Booster with an embedded oblique "

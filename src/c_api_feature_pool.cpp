@@ -1,0 +1,184 @@
+/*!
+ * Copyright (c) 2026 Falcata contributors. All rights reserved.
+ * Licensed under the MIT License. See LICENSE file in the project root for license information.
+ */
+#include <Falcata/c_api.h>
+#include <Falcata/feature_pool.h>
+
+#include <cstring>
+#include <memory>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include "c_api_booster_internal.hpp"
+#include "c_api_internal.hpp"
+#include "io/feature_pool_transform.hpp"
+
+using Falcata::FLC_APIHandleException;
+
+int FLC_FeaturePoolFitTransform(const void* data,
+                                int data_type,
+                                int64_t nrow,
+                                int32_t ncol,
+                                int is_row_major,
+                                const int32_t* num_cols,
+                                int32_t num_num_cols,
+                                const int32_t* cat_cols,
+                                int32_t num_cat_cols,
+                                const double* y,
+                                int32_t num_classes,
+                                const uint8_t* fold_ids,
+                                int32_t max_interactions,
+                                int32_t max_groupby_pairs,
+                                double groupby_prior,
+                                double min_interaction_gain,
+                                int num_threads,
+                                int out_dtype,
+                                int copy_orig,
+                                void* out_buf,
+                                int64_t out_buf_len,
+                                int32_t* out_num_cols,
+                                FeaturePoolHandle* out_pool) {
+  API_BEGIN();
+  CHECK_NOTNULL(out_pool);
+  *out_pool = nullptr;
+  std::unique_ptr<Falcata::EmbeddedFeaturePool> pool;
+  Falcata::FitFeaturePoolAndTransform(
+      data, data_type, nrow, ncol, is_row_major, num_cols, num_num_cols, cat_cols, num_cat_cols,
+      y, num_classes, fold_ids, max_interactions, max_groupby_pairs, groupby_prior, min_interaction_gain,
+      num_threads, out_dtype, copy_orig, out_buf, out_buf_len, out_num_cols, &pool);
+  *out_pool = reinterpret_cast<FeaturePoolHandle>(pool.release());
+  API_END();
+}
+
+int FLC_FeaturePoolTransform(FeaturePoolHandle pool_handle,
+                             const void* data,
+                             int data_type,
+                             int64_t nrow,
+                             int32_t ncol,
+                             int is_row_major,
+                             int copy_orig,
+                             int out_dtype,
+                             void* out,
+                             int num_threads) {
+  API_BEGIN();
+  CHECK_NOTNULL(pool_handle);
+  const auto* pool = reinterpret_cast<const Falcata::EmbeddedFeaturePool*>(pool_handle);
+  Falcata::TransformFeaturePoolCPU(*pool, data, data_type, nrow, ncol, is_row_major, copy_orig, out_dtype, out,
+                                   num_threads);
+  API_END();
+}
+
+int FLC_FeaturePoolGetInfo(FeaturePoolHandle pool_handle,
+                           int32_t* out_num_input_features,
+                           int32_t* out_num_generated_features,
+                           int32_t* out_num_interactions,
+                           int32_t* out_num_groupby) {
+  API_BEGIN();
+  CHECK_NOTNULL(pool_handle);
+  const auto* pool = reinterpret_cast<const Falcata::EmbeddedFeaturePool*>(pool_handle);
+  if (out_num_input_features != nullptr) *out_num_input_features = pool->num_input_features;
+  if (out_num_generated_features != nullptr) *out_num_generated_features = pool->num_generated_features;
+  if (out_num_interactions != nullptr) *out_num_interactions = pool->num_interactions;
+  if (out_num_groupby != nullptr) *out_num_groupby = pool->num_groupby;
+  API_END();
+}
+
+int FLC_FeaturePoolFree(FeaturePoolHandle pool_handle) {
+  API_BEGIN();
+  delete reinterpret_cast<Falcata::EmbeddedFeaturePool*>(pool_handle);
+  API_END();
+}
+
+int FLC_BoosterSetFeaturePool(BoosterHandle handle, FeaturePoolHandle pool_handle) {
+  API_BEGIN();
+  CHECK_NOTNULL(handle);
+  auto* ref_booster = reinterpret_cast<Falcata::Booster*>(handle);
+  if (pool_handle == nullptr) {
+    ref_booster->SetFeaturePool(nullptr);
+  } else {
+    const auto* pool = reinterpret_cast<const Falcata::EmbeddedFeaturePool*>(pool_handle);
+    ref_booster->SetFeaturePool(pool->Clone());
+  }
+  API_END();
+}
+
+int FLC_BoosterHasFeaturePool(BoosterHandle handle,
+                              int* out_has_pool,
+                              int32_t* out_num_input_features,
+                              int32_t* out_num_generated_features) {
+  API_BEGIN();
+  CHECK_NOTNULL(handle);
+  const auto* ref_booster = reinterpret_cast<const Falcata::Booster*>(handle);
+  int32_t num_in = 0;
+  int32_t num_gen = 0;
+  const bool has = ref_booster->GetFeaturePoolInfo(&num_in, &num_gen);
+  if (out_has_pool != nullptr) *out_has_pool = has ? 1 : 0;
+  if (out_num_input_features != nullptr) *out_num_input_features = num_in;
+  if (out_num_generated_features != nullptr) *out_num_generated_features = num_gen;
+  API_END();
+}
+
+int FLC_FeaturePoolToString(FeaturePoolHandle pool_handle,
+                            int64_t buffer_len,
+                            int64_t* out_len,
+                            char* out_str) {
+  API_BEGIN();
+  CHECK_NOTNULL(pool_handle);
+  CHECK_NOTNULL(out_len);
+  const auto* pool = reinterpret_cast<const Falcata::EmbeddedFeaturePool*>(pool_handle);
+  std::string text;
+  pool->AppendToModelString(&text);
+  const int64_t req = static_cast<int64_t>(text.size()) + 1;
+  *out_len = req;
+  if (buffer_len > 0) {
+    CHECK_NOTNULL(out_str);
+    if (buffer_len < req) {
+      Falcata::Log::Fatal("FLC_FeaturePoolToString: buffer_len (%" PRId64 ") < required (%" PRId64 ")",
+                          buffer_len, req);
+    }
+    std::memcpy(out_str, text.data(), text.size());
+    out_str[text.size()] = '\0';
+  }
+  API_END();
+}
+
+int FLC_FeaturePoolFromString(const char* pool_str,
+                              FeaturePoolHandle* out_pool) {
+  API_BEGIN();
+  CHECK_NOTNULL(pool_str);
+  CHECK_NOTNULL(out_pool);
+  *out_pool = nullptr;
+  const char* p = pool_str;
+  const char* end = pool_str + std::strlen(pool_str);
+  bool in_section = false;
+  bool closed = false;
+  std::vector<std::string> lines;
+  while (p < end) {
+    const auto line_len = Falcata::Common::GetLine(p);
+    if (line_len > 0) {
+      std::string line(p, line_len);
+      if (!in_section) {
+        if (line == "feature_pool:") {
+          in_section = true;
+        }
+      } else {
+        if (line == "end of feature_pool") {
+          closed = true;
+          break;
+        }
+        lines.push_back(std::move(line));
+      }
+    }
+    p += line_len;
+    p = Falcata::Common::SkipNewLine(p);
+  }
+  if (!in_section || !closed) {
+    Falcata::Log::Fatal("FLC_FeaturePoolFromString: invalid or unterminated feature_pool text");
+  }
+  std::unique_ptr<Falcata::EmbeddedFeaturePool> pool =
+      Falcata::EmbeddedFeaturePool::ParseFromLines(lines, -1);
+  *out_pool = reinterpret_cast<FeaturePoolHandle>(pool.release());
+  API_END();
+}

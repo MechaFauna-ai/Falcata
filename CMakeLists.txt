@@ -764,6 +764,7 @@ set(
       src/boosting/ensemble_imbalance.cpp
       src/io/bin.cpp
       src/io/cat_ctr_transform.cpp
+      src/io/feature_pool_transform.cpp
       src/isolation/isolation_forest.cpp
       src/io/config_auto.cpp
       src/io/config.cpp
@@ -885,6 +886,7 @@ set(
       src/treelearner/cuda/cuda_single_gpu_tree_learner.cu
       src/treelearner/cuda/cuda_tomek_links.cu
       src/io/cuda/cuda_cat_ctr_transform.cu
+      src/io/cuda/cuda_feature_pool_transform.cu
       src/isolation/cuda/cuda_isolation_forest.cu
       src/io/cuda/cuda_column_data.cu
       src/io/cuda/cuda_dense_binner.cu
@@ -953,6 +955,7 @@ set(
     src/c_api_dataset.cpp
     src/c_api_predict.cpp
     src/c_api_cat_ctr.cpp
+    src/c_api_feature_pool.cpp
     src/c_api_isolation.cpp
     src/c_api_oblique.cpp
     src/c_api.cpp
