@@ -42,9 +42,9 @@ namespace Falcata {
  *      each clamped to [-1e15, 1e15] with NaN propagated cleanly.
  *   2. ``gb_features_per_spec * num_groupby`` empirical-Bayes group-by features per ``(cat_col, num_col)`` spec:
  *      - v1 (``gb_features_per_spec == 3``): ``[shrunk_mean, shrunk_std, z_score]``
- *      - v2 (``gb_features_per_spec == 5``): ``[shrunk_mean, shrunk_std, z_score, x - shrunk_mean, x / (|shrunk_mean| + 1e-3)]``
+ *      - v2 (``gb_features_per_spec == 5``): ``[shrunk_mean, shrunk_std, z_score, x - shrunk_mean, x / (|shrunk_mean| + shrunk_std + 1e-3)]``
  *      using sorted CSR lookup tables keyed on encoded category codes (or quantile bin codes when
- *      ``gb_bin_offsets[g] < gb_bin_offsets[g + 1]``).
+ *      ``gb_bin_offsets[g] < gb_bin_offsets[g + 1]``, with half-open left-inclusive bins ``(-inf, e_0], (e_0, e_1], ...``).
  */
 struct EmbeddedFeaturePool {
   static constexpr int kFormatVersionV1 = 1;
@@ -128,8 +128,6 @@ struct EmbeddedFeaturePool {
       val = a + b;
     } else if (op == kOpProd) {
       val = a * b;
-    } else if (op == kOpRatio) {
-      val = a / (std::fabs(b) + kRatioEps);
     } else if (op == kOpSignedRatio) {
       const double denom = b + ((b < 0.0) ? -kRatioEps : kRatioEps);
       val = a / denom;
@@ -138,6 +136,7 @@ struct EmbeddedFeaturePool {
     } else if (op == kOpLogRatio) {
       val = SignedLog1p(a) - SignedLog1p(b);
     } else {
+      // kOpRatio
       val = a / (std::fabs(b) + kRatioEps);
     }
     if (!std::isfinite(val)) {
@@ -155,11 +154,17 @@ struct EmbeddedFeaturePool {
     if (!std::isfinite(v)) {
       return 0u;
     }
+    // Quantize lookup value to float32 before comparing against float32-quantized bin edges so
+    // float32 and float64 inputs produce identical bin assignments across CPU and CUDA.
+    const double qv = static_cast<double>(static_cast<float>(v));
+    if (!std::isfinite(qv)) {
+      return 0u;
+    }
     int64_t l = blo;
     int64_t r = bhi;
     while (l < r) {
       const int64_t mid = l + ((r - l) >> 1);
-      if (gb_bin_edges[static_cast<size_t>(mid)] < v) {
+      if (gb_bin_edges[static_cast<size_t>(mid)] < qv) {
         l = mid + 1;
       } else {
         r = mid;
@@ -277,7 +282,7 @@ struct EmbeddedFeaturePool {
     if (gb_table_offsets[0] != 0) {
       Log::Fatal("EmbeddedFeaturePool: gb_table_offsets[0] must be 0");
     }
-    if (gb_bin_offsets.empty() && gb_bin_edges.empty()) {
+    if (format_version == kFormatVersionV1 && gb_bin_offsets.empty() && gb_bin_edges.empty()) {
       gb_bin_offsets.assign(static_cast<size_t>(num_groupby) + 1, 0);
     }
     if (gb_bin_offsets.size() != static_cast<size_t>(num_groupby) + 1) {
@@ -394,7 +399,7 @@ struct EmbeddedFeaturePool {
       if (emit_rel) {
         const double rdiff = x_fin ? ClampAbs(x - mu) : std::numeric_limits<double>::quiet_NaN();
         const double rratio =
-            x_fin ? ClampAbs(x / (std::fabs(mu) + kRatioEps)) : std::numeric_limits<double>::quiet_NaN();
+            x_fin ? ClampAbs(x / (std::fabs(mu) + sd + kRatioEps)) : std::numeric_limits<double>::quiet_NaN();
         out_row[out_idx++] = static_cast<double>(static_cast<float>(rdiff));
         out_row[out_idx++] = static_cast<double>(static_cast<float>(rratio));
       }
@@ -425,7 +430,7 @@ struct EmbeddedFeaturePool {
       if (emit_rel) {
         const double rdiff = x_fin ? ClampAbs(x - mu) : std::numeric_limits<double>::quiet_NaN();
         const double rratio =
-            x_fin ? ClampAbs(x / (std::fabs(mu) + kRatioEps)) : std::numeric_limits<double>::quiet_NaN();
+            x_fin ? ClampAbs(x / (std::fabs(mu) + sd + kRatioEps)) : std::numeric_limits<double>::quiet_NaN();
         out_row[out_idx++] = static_cast<float>(rdiff);
         out_row[out_idx++] = static_cast<float>(rratio);
       }

@@ -46,7 +46,7 @@ def test_feature_pool_interactions_groupby_oof_unseen_nan_and_roundtrip():
     assert gb_b.shape == (n, 5)
     np.testing.assert_allclose(gb_a[fids == 0, :2], gb_b[fids == 0, :2], rtol=1e-5, atol=1e-5)
     np.testing.assert_allclose(gb_a[:, 3], X[:, 1] - gb_a[:, 0], rtol=1e-5, atol=1e-5)
-    np.testing.assert_allclose(gb_a[:, 4], X[:, 1] / (np.abs(gb_a[:, 0]) + 1e-3), rtol=1e-5, atol=1e-4)
+    np.testing.assert_allclose(gb_a[:, 4], X[:, 1] / (np.abs(gb_a[:, 0]) + gb_a[:, 1] + 1e-3), rtol=1e-5, atol=1e-4)
 
     # Shifted large-mean variance stability (1e9 + delta): must NOT suffer catastrophic cancellation!
     X_shift = np.column_stack([grp, 1e9 + x0])
@@ -261,7 +261,7 @@ def test_feature_pool_review_regressions_unsupervised_loo_csc_vocab_and_guards()
     p_mc1 = flc.FeaturePool(max_interactions=2, max_groupby_pairs=0, min_interaction_gain=0.01)
     p_mc2 = flc.FeaturePool(max_interactions=2, max_groupby_pairs=0, min_interaction_gain=0.01)
     p_mc1.fit_transform(X_int, y_mc, numeric_cols=[0, 1], num_classes=3, copy_orig=False)
-    p_mc2.fit_transform(X_int + 1e10, y_mc, numeric_cols=[0, 1], num_classes=3, copy_orig=False)
+    p_mc2.fit_transform(X_int + 1e5, y_mc, numeric_cols=[0, 1], num_classes=3, copy_orig=False)
     assert p_mc1.num_interactions_ >= 1
     assert p_mc2.num_interactions_ >= 1
 
@@ -530,3 +530,85 @@ def test_feature_pool_v2_nonlinear_ops_pseudo_cat_and_v1_compat(device_type, tmp
     p_v1_cpu = bst_v1.predict(X_v1, device="cpu")
     if device_type == "cuda":
         np.testing.assert_allclose(bst_v1.predict(X_v1, device="cuda"), p_v1_cpu, rtol=1e-4, atol=1e-4)
+
+
+def test_feature_pool_v2_review_fixes_fold_clean_f32_parity_canon_and_validation(tmp_path):
+    """Regression tests for PR 14 Claude+Codex review fixes."""
+    rng = np.random.default_rng(1499)
+    n = 400
+    fids = (np.arange(n) % 4).astype(np.uint8)
+
+    # 1) Pseudo-cat OOF fold cleanliness: mutating fold-0 rows (other than row 0) must NOT change row 0's
+    #    pseudo-categorical OOF group mean or std!
+    x0 = rng.uniform(-5.0, 5.0, size=n)
+    x1 = 4.0 * x0 + rng.normal(scale=0.5, size=n)
+    x2 = rng.normal(size=n)
+    X_ps = np.column_stack([x0, x1, x2]).astype(np.float64)
+    X_ps_mut = X_ps.copy()
+    mask_f0_other = (fids == 0) & (np.arange(n) != 0)
+    X_ps_mut[mask_f0_other, 0] += 50.0
+    X_ps_mut[mask_f0_other, 1] += 200.0
+    p_a = flc.FeaturePool(max_interactions=0, max_groupby_pairs=2, groupby_prior=5.0)
+    p_b = flc.FeaturePool(max_interactions=0, max_groupby_pairs=2, groupby_prior=5.0)
+    out_a = p_a.fit_transform(X_ps, None, numeric_cols=[0, 1, 2], categorical_cols=[], fold_ids=fids, copy_orig=False)
+    out_b = p_b.fit_transform(
+        X_ps_mut, None, numeric_cols=[0, 1, 2], categorical_cols=[], fold_ids=fids, copy_orig=False
+    )
+    assert p_a.num_groupby_ >= 1
+    assert p_b.num_groupby_ == p_a.num_groupby_
+    # Row 0 is in fold 0; its OOF mean/std depend strictly on folds 1..3 -> bit-identical!
+    np.testing.assert_allclose(out_a[0, :2], out_b[0, :2], rtol=1e-6, atol=1e-6)
+
+    # 2) Float64-fit / float32-predict exact bin parity right at threshold + 1e-9!
+    X_f64_edge = np.array([[0.125, 1.0], [0.125000001, 1.0], [0.124999999, 1.0]], dtype=np.float64)
+    v2_bin_txt = (
+        "feature_pool:\nversion=2\nnum_input_features=2\nnum_interactions=0\nnum_groupby=1\n"
+        "groupby_prior=5\ninter_col0=\ninter_col1=\ninter_op=\n"
+        "gb_cat_col=0\ngb_num_col=1\ngb_global_mean=0.0\ngb_global_std=1.0\n"
+        "gb_table_offsets=0 2\ngb_table_keys=1 2\ngb_table_mean=10.0 99.0\ngb_table_std=0.5 0.5\n"
+        "gb_bin_offsets=0 1\ngb_bin_edges=0.125\nend of feature_pool\n"
+    )
+    p_bin = flc.FeaturePool.from_string(v2_bin_txt)
+    t_f64 = p_bin.transform(X_f64_edge, copy_orig=False, dtype=np.float32)
+    t_f32 = p_bin.transform(X_f64_edge.astype(np.float32), copy_orig=False, dtype=np.float32)
+    np.testing.assert_array_equal(t_f64, t_f32)
+
+    # 3) Interaction that collapses to constant under float32 canonicalization must NOT be selected!
+    noise = rng.normal(scale=0.1, size=n)
+    y_sig = rng.normal(scale=1.0, size=n)
+    X_cancel = np.column_stack([1e9 + noise, 1e9 - noise + 0.01 * y_sig]).astype(np.float64)
+    p_can = flc.FeaturePool(max_interactions=4, max_groupby_pairs=0, min_interaction_gain=0.05)
+    p_can.fit_transform(X_cancel, y_sig, numeric_cols=[0, 1], copy_orig=False)
+    # Sum = 2e9 + 0.01*y collapses to exact float32 2e9 (zero variance) -> must not be chosen as sum!
+    if p_can.is_fitted_:
+        out_can = p_can.transform(X_cancel, copy_orig=False, dtype=np.float32)
+        for j in range(out_can.shape[1]):
+            assert float(np.std(out_can[:, j])) > 0.0
+
+    # 4) Malformed v2 with empty gb_bin_offsets= when num_groupby > 0 must be rejected!
+    bad_v2 = v2_bin_txt.replace("gb_bin_offsets=0 1\ngb_bin_edges=0.125\n", "gb_bin_offsets=\ngb_bin_edges=\n")
+    with pytest.raises(flc.basic.FalcataError, match="gb_bin_offsets"):
+        flc.FeaturePool.from_string(bad_v2)
+
+    # 5) v1 FeaturePool embedded inside Booster round-trips cleanly through .falb!
+    v1_txt = (
+        "feature_pool:\nversion=1\nnum_input_features=2\nnum_interactions=1\nnum_groupby=1\n"
+        "groupby_prior=5\ninter_col0=0\ninter_col1=1\ninter_op=2\n"
+        "gb_cat_col=0\ngb_num_col=1\ngb_global_mean=1.5\ngb_global_std=0.5\n"
+        "gb_table_offsets=0 2\ngb_table_keys=1 2\ngb_table_mean=1.0 2.0\ngb_table_std=0.25 0.5\n"
+        "end of feature_pool\n"
+    )
+    p_v1 = flc.FeaturePool.from_string(v1_txt)
+    X_v1_tr = np.column_stack([rng.integers(0, 2, size=120), rng.normal(size=120)]).astype(np.float32)
+    X_v1_aug = p_v1.transform(X_v1_tr, copy_orig=True, dtype=np.float32)
+    bst_v1 = flc.train(
+        {"objective": "regression", "num_leaves": 7, "verbose": -1, "num_threads": 2},
+        flc.Dataset(X_v1_aug, label=X_v1_aug[:, 2] + X_v1_aug[:, 5]),
+        num_boost_round=8,
+    )
+    bst_v1.set_feature_pool(p_v1)
+    falb_v1 = str(tmp_path / "v1_compat.falb")
+    bst_v1.save_model(falb_v1)
+    bst_v1_re = flc.Booster(model_file=falb_v1)
+    assert bst_v1_re.feature_pool_info() == (2, 4)
+    np.testing.assert_allclose(bst_v1_re.predict(X_v1_tr[:15]), bst_v1.predict(X_v1_tr[:15]), rtol=1e-6, atol=1e-6)

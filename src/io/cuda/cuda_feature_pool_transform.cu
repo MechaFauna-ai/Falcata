@@ -35,14 +35,7 @@ __device__ __forceinline__ uint32_t EncodeCatCodeDeviceFP(double v) {
 }
 
 __device__ __forceinline__ uint32_t EncodeCatCodeDeviceFP(float v) {
-  if (!isfinite(v) || v < 0.0f) {
-    return 0u;
-  }
-  const float r = floorf(v + 0.5f);
-  if (r < 0.0f || r > 2147483520.0f) {
-    return 0u;
-  }
-  return static_cast<uint32_t>(static_cast<int64_t>(r)) + 1u;
+  return EncodeCatCodeDeviceFP(static_cast<double>(v));
 }
 
 __device__ __forceinline__ double ClampAbsDeviceFP(double v) {
@@ -100,8 +93,6 @@ __global__ void EmbeddedFPInteractionKernel(const T* __restrict__ src,
       val = a + b;
     } else if (op == EmbeddedFeaturePool::kOpProd) {
       val = a * b;
-    } else if (op == EmbeddedFeaturePool::kOpRatio) {
-      val = a / (fabs(b) + EmbeddedFeaturePool::kRatioEps);
     } else if (op == EmbeddedFeaturePool::kOpSignedRatio) {
       const double denom = b + ((b < 0.0) ? -EmbeddedFeaturePool::kRatioEps : EmbeddedFeaturePool::kRatioEps);
       val = a / denom;
@@ -159,19 +150,22 @@ __global__ void EmbeddedFPGroupByKernel(const T* __restrict__ src,
   if (blo == bhi) {
     key = EncodeCatCodeDeviceFP(cv);
   } else {
-    const double dv = static_cast<double>(cv);
-    if (isfinite(dv)) {
-      int64_t bl = blo;
-      int64_t bh = bhi;
-      while (bl < bh) {
-        const int64_t bmid = bl + ((bh - bl) >> 1);
-        if (gb_bin_edges[bmid] < dv) {
-          bl = bmid + 1;
-        } else {
-          bh = bmid;
+    const double raw_dv = static_cast<double>(cv);
+    if (isfinite(raw_dv)) {
+      const double dv = static_cast<double>(static_cast<float>(raw_dv));
+      if (isfinite(dv)) {
+        int64_t bl = blo;
+        int64_t bh = bhi;
+        while (bl < bh) {
+          const int64_t bmid = bl + ((bh - bl) >> 1);
+          if (gb_bin_edges[bmid] < dv) {
+            bl = bmid + 1;
+          } else {
+            bh = bmid;
+          }
         }
+        key = static_cast<uint32_t>(bl - blo + 1);
       }
-      key = static_cast<uint32_t>(bl - blo + 1);
     }
   }
 
@@ -201,7 +195,7 @@ __global__ void EmbeddedFPGroupByKernel(const T* __restrict__ src,
   dst[out_base + 2] = static_cast<T>(static_cast<float>(z));
   if (gb_feat_per_spec == EmbeddedFeaturePool::kGroupByFeaturesV2) {
     const double rdiff = x_fin ? ClampAbsDeviceFP(xv - mu) : nan("");
-    const double rratio = x_fin ? ClampAbsDeviceFP(xv / (fabs(mu) + EmbeddedFeaturePool::kRatioEps)) : nan("");
+    const double rratio = x_fin ? ClampAbsDeviceFP(xv / (fabs(mu) + sd + EmbeddedFeaturePool::kRatioEps)) : nan("");
     dst[out_base + 3] = static_cast<T>(static_cast<float>(rdiff));
     dst[out_base + 4] = static_cast<T>(static_cast<float>(rratio));
   }

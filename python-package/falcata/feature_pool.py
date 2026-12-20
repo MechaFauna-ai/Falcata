@@ -106,8 +106,9 @@ if environ.get("FALCATA_BUILD_DOC", "False") != "True":
 class FeaturePool:
     """Native C++/CUDA embedded pairwise numeric interactions & fold-clean relative group-by aggregation pool.
 
-    Note that :class:`DiverseEnsemble` in ``"auto"`` mode uses preset-adaptive caps (``max_interactions=24/36``,
-    ``max_groupby_pairs=8/12``, sample-size-aware ``min_interaction_gain >= 0.015``).
+    Note that :class:`DiverseEnsemble` in ``"auto"`` mode uses preset-adaptive caps (``max_interactions=16/24``,
+    ``max_groupby_pairs=6/8`` with categoricals or ``4`` on compact all-numeric tables, sample-size-aware
+    ``min_interaction_gain >= 0.02``).
 
     Parameters
     ----------
@@ -116,7 +117,7 @@ class FeaturePool:
         signed ratio, normalized diff, log-ratio) to retain.
     max_groupby_pairs : int, default=8
         Maximum number of ``(cat_col, num_col)`` (or pseudo-categorical quantile-binned numeric) group-by pairs
-        (emitting 5 features each: ``mean``, ``std``, ``z_score``, ``x - mean``, ``x / (|mean| + 1e-3)``).
+        (emitting 5 features each: ``mean``, ``std``, ``z_score``, ``x - mean``, ``x / (|mean| + std + 1e-3)``).
     groupby_prior : float, default=5.0
         Positive empirical-Bayes shrinkage prior for group-by mean and std.
     min_interaction_gain : float, default=0.015
