@@ -1331,6 +1331,7 @@ struct Config {
   // desc = if ``0``, only 1 GPU will be used
   // desc = used in both single-machine and distributed learning applications
   // desc = in distributed learning application, each machine can use different number of GPUs
+  // desc = **Note**: ``num_gpu>1`` is only supported with ``boosting=gbdt`` (``rf``, ``dart``, and ``goss`` raise an error when ``num_gpu>1``)
   // desc = **Note**: ``num_gpu>1`` loads ``libnccl.so.2`` at runtime; install it with the ``multigpu`` extra (``pip install "falcata[multigpu]"``, which pins ``nvidia-nccl-cu12``), or an NCCL 2.x wheel that installs into ``nvidia/nccl/lib`` (e.g. ``nvidia-nccl-cu13``), or a system ``libnccl.so.2`` on the loader path; both wheels verified on the CUDA 13 wheel
   // desc = **Note**: if ``libnccl.so.2`` is not found, training logs a warning and continues on one GPU; it does not stop
   // desc = **Note**: with quantized gradients (``quant_mode`` other than ``none``, e.g. via ``use_quantized_grad=true`` or ``deterministic=true``; the default ``quant_mode=auto`` resolves to ``none`` otherwise) multi-GPU needs a depth-limited configuration (a positive ``max_depth`` with ``2^max_depth <= num_leaves + 1``, or ``num_leaves=2`` with any ``max_depth``) and no forced splits, and is unavailable with CEGB; otherwise training stops with the Fatal "multi-GPU + quantized gradients requires the hybrid level flow". Example: ``num_leaves=127`` needs ``max_depth<=7``

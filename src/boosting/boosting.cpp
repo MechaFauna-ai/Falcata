@@ -102,12 +102,21 @@ Boosting* Boosting::CreateBoosting(const std::string& type, const char* filename
       #ifdef USE_CUDA
       }
       #endif  // USE_CUDA
-    } else if (type == std::string("dart")) {
-      return new DART();
-    } else if (type == std::string("goss")) {
-      return new GBDT();
-    } else if (type == std::string("rf")) {
-      return new RF();
+    } else if (type == std::string("dart") || type == std::string("rf") || type == std::string("goss")) {
+      #ifdef USE_CUDA
+      if (device_type == std::string("cuda") && num_gpu > 1) {
+        Log::Fatal("Multi-GPU training (num_gpu=%d > 1) is only supported with boosting=gbdt, "
+                   "not boosting=%s; set num_gpu=1.",
+                   num_gpu, type.c_str());
+      }
+      #endif  // USE_CUDA
+      if (type == std::string("dart")) {
+        return new DART();
+      } else if (type == std::string("rf")) {
+        return new RF();
+      } else {
+        return new GBDT();
+      }
     } else {
       return nullptr;
     }

@@ -1609,6 +1609,8 @@ GPU Parameters
 
    -  in distributed learning application, each machine can use different number of GPUs
 
+   -  **Note**: ``num_gpu>1`` is only supported with ``boosting=gbdt`` (``rf``, ``dart``, and ``goss`` raise an error when ``num_gpu>1``)
+
    -  **Note**: ``num_gpu>1`` loads ``libnccl.so.2`` at runtime; install it with the ``multigpu`` extra (``pip install "falcata[multigpu]"``, which pins ``nvidia-nccl-cu12``), or an NCCL 2.x wheel that installs into ``nvidia/nccl/lib`` (e.g. ``nvidia-nccl-cu13``), or a system ``libnccl.so.2`` on the loader path; both wheels verified on the CUDA 13 wheel
 
    -  **Note**: if ``libnccl.so.2`` is not found, training logs a warning and continues on one GPU; it does not stop
