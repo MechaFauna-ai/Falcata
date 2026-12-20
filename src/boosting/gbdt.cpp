@@ -238,6 +238,7 @@ void GBDT::Init(const Config* config, const Dataset* train_data, const Objective
   multiclass_trainer_.reset();
 #endif  // USE_CUDA
   CHECK_NOTNULL(train_data);
+  config->CheckMultiGPUBoostingSupport();
   CheckSingleTargetLabels(objective_function, train_data, "training");
   train_data_ = train_data;
   CheckPerFeatureParameters(*config, *train_data_);
@@ -2128,6 +2129,7 @@ void GBDT::OnBoostingOnGPUChanged(bool train_data_changes) {
 
 void GBDT::ResetConfig(const Config* config) {
   auto new_config = std::unique_ptr<Config>(new Config(*config));
+  new_config->CheckMultiGPUBoostingSupport();
   if (!new_config->forcedsplits_filename.empty() &&
       (tree_learner_ == nullptr || train_data_ == nullptr)) {
     Log::Fatal("forcedsplits_filename can only be changed for a booster with training data");

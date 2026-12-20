@@ -70,15 +70,7 @@ bool Boosting::LoadFileToBoosting(Boosting* boosting, const char* filename) {
 }
 
 Boosting* Boosting::CreateBoosting(const std::string& type, const char* filename,
-  const std::string&
-  #ifdef USE_CUDA
-  device_type
-  #endif  // USE_CUDA
-  , const int
-  #ifdef USE_CUDA
-  num_gpu
-  #endif  // USE_CUDA
-  ) {
+  const std::string& device_type, const int num_gpu) {
   if (filename == nullptr || filename[0] == '\0') {
     if (type == std::string("gbdt")) {
       #ifdef USE_CUDA
@@ -102,12 +94,21 @@ Boosting* Boosting::CreateBoosting(const std::string& type, const char* filename
       #ifdef USE_CUDA
       }
       #endif  // USE_CUDA
-    } else if (type == std::string("dart")) {
-      return new DART();
-    } else if (type == std::string("goss")) {
-      return new GBDT();
-    } else if (type == std::string("rf")) {
-      return new RF();
+    } else if (type == std::string("dart") || type == std::string("rf") || type == std::string("goss")) {
+      // Backstop for direct C++ callers that skip Config::Set() (canonical gbdt + data_sample_strategy=goss
+      // is also validated in GBDT::Init() and GBDT::ResetConfig()).
+      if (device_type == std::string("cuda") && num_gpu > 1) {
+        Log::Fatal("Multi-GPU training (num_gpu=%d > 1) is only supported with boosting=gbdt, "
+                   "not boosting=%s; set num_gpu=1.",
+                   num_gpu, type.c_str());
+      }
+      if (type == std::string("dart")) {
+        return new DART();
+      } else if (type == std::string("rf")) {
+        return new RF();
+      } else {
+        return new GBDT();
+      }
     } else {
       return nullptr;
     }

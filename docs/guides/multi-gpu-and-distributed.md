@@ -32,7 +32,7 @@ booster = flc.train(params, dtrain, num_boost_round=500)
 - **Row-split vs feature-split on a single node**: `tree_learner="serial"` (default) partitions rows across GPUs; `tree_learner="feature"` with `num_gpu > 1` selects Falcata's in-process single-node **feature-parallel** multi-GPU strategy (full rows on each GPU, feature stripes across GPUs, small per-level winner merge).
 - **1.4.0 NCCL execution overhaul**: Multi-GPU NCCL training runs on a persistent worker thread pool with dedicated non-blocking streams, packed collectives, and compacted level reductions, eliminating per-iteration thread spawn and legacy default-stream sync hazards.
 - **Opt-in FP32 NCCL histograms (`FALCATA_NCCL_FP32_HIST`)**: By default, multi-GPU NCCL keeps histograms in verified FP64. Set `FALCATA_NCCL_FP32_HIST=1` to opt into FP32 histograms when `cuda_precision="fp32"` (all ranks run a cross-rank `ncclMin` consensus so mismatched per-node environment variables cannot diverge or hang).
-- **Boosting types**: Multi-GPU NCCL training applies to `boosting="gbdt"` only (`rf` and `dart` silently train on a single GPU). Row bagging and GOSS (`data_sample_strategy="goss"`) are not supported under multi-GPU NCCL training; use `num_gpu=1` with bagging or GOSS.
+- **Boosting types**: Multi-GPU NCCL training applies to `boosting="gbdt"` only (`boosting="rf"`, `boosting="dart"`, and `boosting="goss"` / `data_sample_strategy="goss"` fail fast during config validation with `FalcataError` when `num_gpu > 1`). Row bagging under `boosting="gbdt"` is not supported under multi-GPU NCCL training either (it raises an error on the first bagged iteration); use `num_gpu=1` with `rf`, `dart`, bagging, or GOSS.
 
 ### Installing the NCCL Runtime
 
