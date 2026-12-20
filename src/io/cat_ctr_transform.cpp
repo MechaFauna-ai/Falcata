@@ -103,8 +103,8 @@ void FitCatCTRPoolAndTransform(const void* data,
   if (num_cat_cols <= 0) {
     Log::Fatal("FLC_CatCTRFitTransform: num_cat_cols (%d) must be > 0", num_cat_cols);
   }
-  if (max_order < 1 || max_order > 2) {
-    Log::Fatal("FLC_CatCTRFitTransform: max_order (%d) must be 1 or 2", max_order);
+  if (max_order < 0 || max_order > 2) {
+    Log::Fatal("FLC_CatCTRFitTransform: max_order (%d) must be 0 (auto), 1, or 2", max_order);
   }
 
   std::vector<int32_t> clean_cats;
@@ -118,25 +118,17 @@ void FitCatCTRPoolAndTransform(const void* data,
   std::sort(clean_cats.begin(), clean_cats.end());
   clean_cats.erase(std::unique(clean_cats.begin(), clean_cats.end()), clean_cats.end());
   const int32_t C = static_cast<int32_t>(clean_cats.size());
+  const int32_t n_orig_num = ncol - C;
 
-  std::vector<double> eff_priors;
-  if (priors != nullptr && num_priors > 0) {
-    eff_priors.assign(priors, priors + num_priors);
-    for (size_t i = 0; i < eff_priors.size(); ++i) {
-      if (!std::isfinite(eff_priors[i]) || eff_priors[i] <= 0.0) {
-        Log::Fatal("FLC_CatCTRFitTransform: priors[%zu] must be finite and > 0, got %g", i, eff_priors[i]);
-      }
-    }
-  } else {
-    eff_priors = {1.0, 10.0};
-  }
   const int eff_perms = (n_perms > 0) ? n_perms : 1;
-  const int eff_max_pairs = (max_pairs >= 0) ? max_pairs : 45;
   const int nthreads = EffectiveCTRThreads(num_threads);
 
-  // Validate y & sample_weight, compute global prior and optional per-fold stats.
+  // Validate y & sample_weight, compute global prior, binary minority rate, and optional per-fold stats.
   double total_w = 0.0;
   double total_wy = 0.0;
+  double w_pos = 0.0;
+  double w_neg = 0.0;
+  bool is_binary_y = true;
   bool fold_seen[256] = {};
   double fold_w[256] = {};
   double fold_wy[256] = {};
@@ -150,6 +142,15 @@ void FitCatCTRPoolAndTransform(const void* data,
     }
     total_w += wi;
     total_wy += wi * y[i];
+    if (is_binary_y) {
+      if (std::fabs(y[i] - 1.0) <= 1e-6) {
+        w_pos += wi;
+      } else if (std::fabs(y[i]) <= 1e-6) {
+        w_neg += wi;
+      } else {
+        is_binary_y = false;
+      }
+    }
     if (fold_ids != nullptr) {
       const uint8_t f = fold_ids[i];
       fold_seen[f] = true;
@@ -161,6 +162,35 @@ void FitCatCTRPoolAndTransform(const void* data,
     Log::Fatal("FLC_CatCTRFitTransform: total sample weight must be > 0");
   }
   const double global_prior = total_wy / total_w;
+  const double minority_rate =
+      (is_binary_y && w_pos > 0.0 && w_neg > 0.0) ? (std::min(w_pos, w_neg) / total_w) : 0.0;
+  const bool is_rare_binary = (minority_rate > 0.0 && minority_rate < 0.05);
+
+  // Native C++ auto-policy for order, pair budget, and empirical-Bayes smoothing priors:
+  // - max_order == 0 -> auto (1-way on high-dim rare-positive mixed tables, else 2-way).
+  // - max_pairs < 0  -> auto (15 on mixed tables when max_order == 0, else 45); explicit >= 0 is never clamped.
+  // - num_priors < 0 -> auto empirical-Bayes priors; num_priors == 0 preserves legacy {1.0, 10.0} C API contract.
+  const int eff_max_order =
+      (max_order == 0) ? ((is_rare_binary && n_orig_num >= 10) ? 1 : 2) : max_order;
+  const int eff_max_pairs = (max_pairs >= 0) ? max_pairs : ((max_order == 0 && n_orig_num >= 2) ? 15 : 45);
+
+  std::vector<double> eff_priors;
+  if (priors != nullptr && num_priors > 0) {
+    eff_priors.assign(priors, priors + num_priors);
+    for (size_t i = 0; i < eff_priors.size(); ++i) {
+      if (!std::isfinite(eff_priors[i]) || eff_priors[i] <= 0.0) {
+        Log::Fatal("FLC_CatCTRFitTransform: priors[%zu] must be finite and > 0, got %g", i, eff_priors[i]);
+      }
+    }
+  } else if (num_priors < 0 && is_rare_binary && n_orig_num >= 10) {
+    const double a_imb = std::round(std::min(200.0, std::max(60.0, 1.8 / std::max(minority_rate, 0.005))));
+    eff_priors = {20.0, a_imb};
+  } else if (num_priors < 0 && is_rare_binary) {
+    const double a_imb = std::round(std::min(200.0, std::max(30.0, 1.0 / std::max(minority_rate, 0.005))));
+    eff_priors = {1.0, 10.0, a_imb};
+  } else {
+    eff_priors = {1.0, 10.0};
+  }
 
   // Map active fold IDs to dense [0, F) when fold_ids has >= 2 unique folds.
   int fold_to_idx[256];
@@ -217,7 +247,7 @@ void FitCatCTRPoolAndTransform(const void* data,
   for (int32_t ci = 0; ci < C; ++ci) {
     spec_local_pairs.emplace_back(ci, -1);
   }
-  if (max_order >= 2 && C >= 2 && eff_max_pairs > 0) {
+  if (eff_max_order >= 2 && C >= 2 && eff_max_pairs > 0) {
     std::vector<int32_t> active_cats;
     active_cats.reserve(static_cast<size_t>(C));
     for (int32_t ci = 0; ci < C; ++ci) {

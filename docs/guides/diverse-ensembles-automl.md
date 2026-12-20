@@ -70,6 +70,7 @@ The zoo spans genuinely distinct tree inductive biases natively inside Falcata:
 - **Extra-Trees GBDT (`extra_trees=True`)**: stateless Philox randomized split thresholds
 - **Path-smoothed & bottom-up post-pruned GBDT**: `path_smooth` + `post_prune_gamma`
 - **Categorical random search (`cat_random_search`)**: automatically included when categorical columns are detected (`has_categoricals=True`)
+- **Local-imputation missing-value trees (`missing_value_policy="local_imputation"`)**: automatically appended by the C++ catalog (`gbdt_local_imp`, plus `et_local_imp` in `standard`/`automl`) whenever the input missing rate is `>= 1%` and `missing_value_policy` is not pinned in `base_params`
 - **Oblivious (symmetric) trees (`tree_growth="oblivious"`)**: automatically filtered out if `base_params` enables options oblivious trees disallow (such as `linear_tree`, `monotone_constraints`, `interaction_constraints`, `post_prune_gamma`, or CUDA `deterministic`/`use_quantized_grad`)
 - **GPU-native fast DART (`boosting="dart"`)**: dropout-regularized trees
 - **Random Forests & Extremely Randomized Forests (`boosting="rf"`)**: Breiman empirical log-odds binary leaves (`rf_breiman_leaves=True`) with depth capped to unlock batched level-wise GPU growth
@@ -125,7 +126,7 @@ All families across all $K$ folds execute together in a single shared-`Dataset` 
 
 1. **CatBoost-style 1-way & 2-way CTR pool (`CatCTRPool`) & high-cardinality bin demotion**:
    - Controlled by `cat_ctr="auto"` (default; activates when categorical columns have `max_cardinality >= 16` or at least 2 categorical columns with combined cardinality `>= 32`), `cat_ctr=True`, or `cat_ctr=False`.
-   - Tuned via `cat_ctr_max_order` (`1` or `2`, default `2`), `cat_ctr_max_pairs` (default `45`; capped to `15` in `"auto"` mode on mixed numeric+categorical tables), and `cat_ctr_priors` (default `(1.0, 10.0)`).
+   - Tuned via `cat_ctr_max_order` (`"auto"`, `1`, or `2`, default `"auto"`), `cat_ctr_max_pairs` (`"auto"` or integer `>= 0`, default `"auto"`), and `cat_ctr_priors` (`"auto"` or positive sequence, default `"auto"`). In `"auto"` mode, C++ adapts the order, pair cap (`15` on mixed numeric+categorical tables vs `45` on pure categorical tables), and empirical-Bayes smoothing priors (using 1-way heavy priors on high-dimensional rare-positive mixed tables with `minority_rate < 5%` and `n_orig_num >= 10` to prevent rare-category overfitting).
    - When `CatCTRPool` is active, `cat_high_card_threshold=256` (forwarded natively to the C++ Dataset parameter `max_cat_bins`) demotes categorical columns with more than `256` distinct valid levels from giant native categorical histograms to numerical bins (`<= max_bin`), eliminating multi-gigabyte VRAM bloat while preserving full categorical signal through the fold-clean CTR features. Set `cat_high_card_threshold=0` (or `max_cat_bins=0` on `Dataset`) to retain native categorical bins of arbitrary cardinality.
    - Fitted strictly out-of-fold using `fold_ids` during training (zero target leakage across folds) and embedded natively inside `to_booster()` via `Booster.set_cat_ctr_pool()`.
 2. **Multi-scale & supervised ridge `ObliquePool`**:

@@ -374,8 +374,9 @@ def default_diverse_specs(
     has_categoricals: bool = False,
     include_oblique: bool = True,
     preset: str = "standard",
+    na_rate: float = 0.0,
 ) -> List[ModelSpec]:
-    """Return a curated diverse zoo of Falcata tree families from the C++ catalog (``FLC_EnsembleDiverseFamilies``).
+    """Return a curated diverse zoo of Falcata tree families from the C++ catalog (``FLC_EnsembleDiverseFamiliesEx``).
 
     Parameters
     ----------
@@ -387,6 +388,8 @@ def default_diverse_specs(
         Include ``ObliquePool`` sparse oblique tree variants (GBDT, Extra-Trees GBDT, ERT).
     preset : {"fast", "standard", "automl"}, default="standard"
         Size of the candidate zoo (8, ~14, or ~24 distinct tree families).
+    na_rate : float, default=0.0
+        Observed missing-value fraction; when ``>= 0.01``, C++ appends ``missing_value_policy=local_imputation`` families.
     """
     if task not in ("binary", "regression"):
         raise ValueError(f"task must be 'binary' or 'regression', got {task!r}")
@@ -394,12 +397,13 @@ def default_diverse_specs(
         raise ValueError(f"preset must be 'fast', 'standard', or 'automl', got {preset!r}")
     out_len = ctypes.c_int64(0)
     _safe_call(
-        _LIB.FLC_EnsembleDiverseFamilies(
+        _LIB.FLC_EnsembleDiverseFamiliesEx(
             _c_str(task),
             _c_str(preset),
             ctypes.c_int(1 if has_categoricals else 0),
             ctypes.c_int(1 if include_oblique else 0),
             ctypes.c_int(0),
+            ctypes.c_double(float(na_rate)),
             ctypes.c_int64(0),
             ctypes.byref(out_len),
             None,
@@ -407,12 +411,13 @@ def default_diverse_specs(
     )
     buf = ctypes.create_string_buffer(int(out_len.value))
     _safe_call(
-        _LIB.FLC_EnsembleDiverseFamilies(
+        _LIB.FLC_EnsembleDiverseFamiliesEx(
             _c_str(task),
             _c_str(preset),
             ctypes.c_int(1 if has_categoricals else 0),
             ctypes.c_int(1 if include_oblique else 0),
             ctypes.c_int(0),
+            ctypes.c_double(float(na_rate)),
             ctypes.c_int64(out_len.value),
             ctypes.byref(out_len),
             buf,
@@ -772,9 +777,9 @@ class DiverseEnsemble:
         threshold_metric: str = "f1",
         threshold_beta: float = 1.0,
         cat_ctr: Union[str, bool] = "auto",
-        cat_ctr_max_order: int = 2,
-        cat_ctr_max_pairs: int = 45,
-        cat_ctr_priors: Sequence[float] = (1.0, 10.0),
+        cat_ctr_max_order: Union[int, str] = "auto",
+        cat_ctr_max_pairs: Union[int, str] = "auto",
+        cat_ctr_priors: Union[str, Sequence[float]] = "auto",
         cat_high_card_threshold: int = 256,
     ):
         if task not in ("binary", "regression"):
@@ -785,10 +790,18 @@ class DiverseEnsemble:
             raise ValueError("imbalance=True requires task='binary'")
         if cat_ctr not in ("auto", True, False):
             raise ValueError(f"cat_ctr must be 'auto', True or False, got {cat_ctr!r}")
-        if cat_ctr_max_order not in (1, 2):
-            raise ValueError(f"cat_ctr_max_order must be 1 or 2, got {cat_ctr_max_order}")
-        if cat_ctr_max_pairs < 0:
-            raise ValueError(f"cat_ctr_max_pairs must be >= 0, got {cat_ctr_max_pairs}")
+        if isinstance(cat_ctr_max_order, str):
+            if cat_ctr_max_order != "auto":
+                raise ValueError(f"cat_ctr_max_order must be 'auto', 1 or 2, got {cat_ctr_max_order!r}")
+        elif isinstance(cat_ctr_max_order, bool) or cat_ctr_max_order not in (1, 2):
+            raise ValueError(f"cat_ctr_max_order must be 'auto', 1 or 2, got {cat_ctr_max_order!r}")
+        if isinstance(cat_ctr_max_pairs, str):
+            if cat_ctr_max_pairs != "auto":
+                raise ValueError(f"cat_ctr_max_pairs must be 'auto' or an int >= 0, got {cat_ctr_max_pairs!r}")
+        elif isinstance(cat_ctr_max_pairs, bool) or int(cat_ctr_max_pairs) < 0:
+            raise ValueError(f"cat_ctr_max_pairs must be 'auto' or an int >= 0, got {cat_ctr_max_pairs!r}")
+        if isinstance(cat_ctr_priors, str) and cat_ctr_priors != "auto":
+            raise ValueError(f"cat_ctr_priors must be 'auto' or a sequence of floats, got {cat_ctr_priors!r}")
         if oblique_supervised_fraction != "auto":
             if isinstance(oblique_supervised_fraction, bool) or not isinstance(
                 oblique_supervised_fraction, (int, float)
@@ -850,9 +863,15 @@ class DiverseEnsemble:
         self.threshold_metric = str(threshold_metric)
         self.threshold_beta = float(threshold_beta)
         self.cat_ctr = cat_ctr
-        self.cat_ctr_max_order = int(cat_ctr_max_order)
-        self.cat_ctr_max_pairs = int(cat_ctr_max_pairs)
-        self.cat_ctr_priors = tuple(float(p) for p in cat_ctr_priors)
+        self.cat_ctr_max_order: Union[int, str] = (
+            "auto" if isinstance(cat_ctr_max_order, str) else int(cat_ctr_max_order)
+        )
+        self.cat_ctr_max_pairs: Union[int, str] = (
+            "auto" if isinstance(cat_ctr_max_pairs, str) else int(cat_ctr_max_pairs)
+        )
+        self.cat_ctr_priors: Union[str, Tuple[float, ...]] = (
+            "auto" if isinstance(cat_ctr_priors, str) else tuple(float(p) for p in cat_ctr_priors)
+        )
         self.cat_high_card_threshold = int(cat_high_card_threshold)
 
         self.specs_: List[ModelSpec] = []
@@ -1343,6 +1362,7 @@ class DiverseEnsemble:
         base_params.setdefault("feature_pre_filter", False)
         base_params.setdefault("verbose", -1)
         has_cats, cat_indices, cat_cards = self._detect_categoricals(X, base_params)
+        self.na_rate_ = self._detect_missing_rate(X)
 
         profile = (
             imbalance_profile(y_arr, threshold=self.imbalance_threshold)
@@ -1359,11 +1379,13 @@ class DiverseEnsemble:
         if self.specs_input is not None:
             self.specs_ = list(self.specs_input)
         else:
+            catalog_na_rate = 0.0 if "missing_value_policy" in base_params else self.na_rate_
             self.specs_ = default_diverse_specs(
                 task=self.task,
                 has_categoricals=has_cats,
                 include_oblique=self.include_oblique,
                 preset=self.preset,
+                na_rate=catalog_na_rate,
             )
             if self.imbalance_applied_:
                 self.specs_.extend(imbalanced_diverse_specs(preset=self.preset))
@@ -1468,16 +1490,9 @@ class DiverseEnsemble:
         X_after_ctr: Any = X
         if self._should_apply_cat_ctr(cat_indices, cat_cards):
             t_ctr = time.perf_counter()
-            # On mixed numeric+categorical tables, cap auto 2-way pairs so noisy pairs do not drown out
-            # numeric features; on pure/nearly-pure categorical tables (e.g. Amazon), use full pair budget.
-            eff_max_pairs = (
-                min(self.cat_ctr_max_pairs, 15)
-                if (self.cat_ctr == "auto" and n_orig_num >= 2)
-                else self.cat_ctr_max_pairs
-            )
             ctr_pool = CatCTRPool(
                 max_order=self.cat_ctr_max_order,
-                max_pairs=eff_max_pairs,
+                max_pairs=self.cat_ctr_max_pairs,
                 priors=self.cat_ctr_priors,
                 seed=self.seed,
             )
@@ -1545,7 +1560,6 @@ class DiverseEnsemble:
 
         # Optional native row-missingness summary columns appended after oblique projections
         # (visible to BOTH raw/CTR and oblique families, and computed natively inside EmbeddedObliquePool).
-        self.na_rate_ = self._detect_missing_rate(X)
         self.na_summary_blocks_ = 0
         if self._n_raw_features is not None and self._n_raw_features >= 1:
             want_na = self.missing_summary is True or (
