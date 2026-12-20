@@ -868,7 +868,8 @@ class RF : public GBDT {
   bool IsBreimanBinaryRF() const {
     return config_->rf_breiman_leaves && num_tree_per_iteration_ == 1 &&
            (config_->objective == std::string("binary") || config_->objective == std::string("binary_logloss")) &&
-           config_->focal_gamma <= 0.0 && config_->focal_alpha < 0.0;
+           config_->focal_gamma <= 0.0 && config_->focal_alpha < 0.0 &&
+           config_->asl_gamma_neg <= 0.0 && config_->binary_pos_margin <= 0.0;
   }
 
   void ApplyBreimanBinaryRFLeaves(TreeLearner* learner, Tree* tree, int /*cur_tree_id*/,

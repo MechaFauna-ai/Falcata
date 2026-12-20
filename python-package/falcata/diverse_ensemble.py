@@ -936,6 +936,10 @@ def _describe_imbalance(spec: ModelSpec, params: Dict[str, Any]) -> str:
         or float(canon.get("focal_gamma", 0.0) or 0.0) > 0.0
     ):
         parts.append(f"focal(gamma={float(canon.get('focal_gamma', 2.0)):g})")
+    if float(canon.get("asl_gamma_neg", 0.0) or 0.0) > 0.0:
+        parts.append(f"asl(gamma_neg={float(canon['asl_gamma_neg']):g})")
+    if float(canon.get("binary_pos_margin", 0.0) or 0.0) > 0.0:
+        parts.append(f"ldam(margin={float(canon['binary_pos_margin']):g})")
     if canon.get("is_unbalance") or canon.get("scale_pos_weight", 1.0) not in (1.0, None):
         parts.append("class_weight")
     return "+".join(parts)
@@ -949,12 +953,17 @@ def _member_valid_metric_kind(task: str, spec: ModelSpec, merged_params: Dict[st
     obj_str = str(canon.get("objective", "")).strip().lower()
     fa_raw = canon.get("focal_alpha", -1.0)
     focal_alpha = -1.0 if fa_raw is None else float(fa_raw)
+    has_asym = (
+        float(canon.get("asl_gamma_neg", 0.0) or 0.0) > 0.0 or float(canon.get("binary_pos_margin", 0.0) or 0.0) > 0.0
+    )
     is_focal = obj_str in _FOCAL_OBJECTIVES or float(canon.get("focal_gamma", 0.0) or 0.0) > 0.0 or focal_alpha >= 0.0
     is_shifted = (
         isinstance(spec.rows, (BalancedRUS, BalancedROS))
         or bool(canon.get("is_unbalance", False))
         or (canon.get("scale_pos_weight", 1.0) not in (1.0, None) and float(canon.get("scale_pos_weight", 1.0)) != 1.0)
     )
+    if has_asym:
+        return _VALID_METRIC_BINARY_LOGLOSS_CALIBRATED
     if is_focal:
         return _VALID_METRIC_BINARY_FOCAL_CALIBRATED if is_shifted else _VALID_METRIC_BINARY_FOCAL
     return _VALID_METRIC_BINARY_LOGLOSS_CALIBRATED if is_shifted else _VALID_METRIC_BINARY_LOGLOSS

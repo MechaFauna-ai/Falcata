@@ -505,8 +505,25 @@ std::vector<Family> ImbalancedFamilies(const std::string& preset,
                   Int("min_data_in_leaf", 60), Num("min_sum_hessian_in_leaf", 1e-4), Num("feature_fraction", 0.30),
                   Num("lambda_l1", 2.0), Num("lambda_l2", 20.0), Num("bagging_fraction", 0.75), Int("bagging_freq", 1)},
                  all, 1.0, false, false, shallow_rounds, -1});
+    // Top-tail Asymmetric Loss (ASL, gamma_neg=2) and LDAM positive-margin GBDT: concentrate gradient budget
+    // on separating true positives from high-scoring hard false positives for PR-AUC.
+    f.push_back({"gbdt_asl_neg2",
+                 {Str("boosting", "gbdt"), Int("max_depth", 6), Int("num_leaves", 63), Num("learning_rate", 0.05),
+                  Num("feature_fraction", 0.75), Int("min_data_in_leaf", 20), Num("lambda_l2", 2.0),
+                  Num("asl_gamma_neg", 2.0)},
+                 all, 1.0, false, false, -1, -1});
+    f.push_back({"gbdt_ldam",
+                 {Str("boosting", "gbdt"), Int("max_depth", 6), Int("num_leaves", 63), Num("learning_rate", 0.05),
+                  Num("feature_fraction", 0.75), Int("min_data_in_leaf", 20), Num("lambda_l2", 2.0),
+                  Num("binary_pos_margin", 1.5)},
+                 all, 1.0, false, false, -1, -1});
   }
   if (automl) {
+    f.push_back({"et_gbdt_asl_neg2",
+                 {Str("boosting", "gbdt"), Bool("extra_trees", true), Int("max_depth", 8), Int("num_leaves", 127),
+                  Num("learning_rate", 0.04), Num("feature_fraction", 0.75), Num("feature_fraction_bynode", 0.7),
+                  Int("min_data_in_leaf", 15), Num("lambda_l2", 2.0), Num("asl_gamma_neg", 2.0)},
+                 all, 1.0, false, false, -1, -1});
     f.push_back({"gbdt_deep_rus",
                  {Str("boosting", "gbdt"), Int("max_depth", 10), Int("num_leaves", 255), Num("learning_rate", 0.03),
                   Num("feature_fraction", 0.65), Int("min_data_in_leaf", 30), Num("lambda_l2", 5.0)},

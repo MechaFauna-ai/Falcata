@@ -1364,6 +1364,18 @@ Objective Parameters
 
    -  **Note**: this parameter cannot be used at the same time with ``is_unbalance`` or ``scale_pos_weight``
 
+-  ``asl_gamma_neg`` :raw-html:`<a id="asl_gamma_neg" title="Permalink to this parameter" href="#asl_gamma_neg">&#x1F517;&#xFE0E;</a>`, default = ``0.0``, type = double, constraints: ``0.0 <= asl_gamma_neg <= 50.0``
+
+   -  used only in ``binary``, ``focal``, and ``multiclassova`` applications
+
+   -  Asymmetric Loss (ASL) negative-class focusing exponent gamma_neg in [0, 50] (0.0 uses ``focal_gamma`` for both classes; >0.0 suppresses easy majority negatives while preserving full unweighted positive gradients when ``focal_gamma=0.0``)
+
+-  ``binary_pos_margin`` :raw-html:`<a id="binary_pos_margin" title="Permalink to this parameter" href="#binary_pos_margin">&#x1F517;&#xFE0E;</a>`, default = ``0.0``, type = double, constraints: ``0.0 <= binary_pos_margin <= 50.0``
+
+   -  used only in ``binary``, ``focal``, and ``multiclassova`` applications
+
+   -  LDAM positive-class margin shift delta_pos in [0, 50] (shifts the positive decision margin to ``sigmoid * score - binary_pos_margin``, preserving strict convexity when ``focal_gamma=0.0`` and ``asl_gamma_neg=0.0``)
+
 -  ``boost_from_average`` :raw-html:`<a id="boost_from_average" title="Permalink to this parameter" href="#boost_from_average">&#x1F517;&#xFE0E;</a>`, default = ``true``, type = bool
 
    -  used only in ``regression``, ``binary``, ``multiclassova`` and ``cross-entropy`` applications

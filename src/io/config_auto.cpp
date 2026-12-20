@@ -340,6 +340,8 @@ const std::unordered_set<std::string>& Config::parameter_set() {
   "sigmoid",
   "focal_gamma",
   "focal_alpha",
+  "asl_gamma_neg",
+  "binary_pos_margin",
   "boost_from_average",
   "reg_sqrt",
   "alpha",
@@ -728,6 +730,14 @@ void Config::GetMembersFromString(const std::unordered_map<std::string, std::str
   GetDouble(params, "focal_alpha", &focal_alpha);
   CHECK_LT(focal_alpha, 1.0);
 
+  GetDouble(params, "asl_gamma_neg", &asl_gamma_neg);
+  CHECK_GE(asl_gamma_neg, 0.0);
+  CHECK_LE(asl_gamma_neg, 50.0);
+
+  GetDouble(params, "binary_pos_margin", &binary_pos_margin);
+  CHECK_GE(binary_pos_margin, 0.0);
+  CHECK_LE(binary_pos_margin, 50.0);
+
   GetBool(params, "boost_from_average", &boost_from_average);
 
   GetBool(params, "reg_sqrt", &reg_sqrt);
@@ -931,6 +941,8 @@ std::string Config::SaveMembersToString() const {
   str_buf << "[sigmoid: " << sigmoid << "]\n";
   str_buf << "[focal_gamma: " << focal_gamma << "]\n";
   str_buf << "[focal_alpha: " << focal_alpha << "]\n";
+  str_buf << "[asl_gamma_neg: " << asl_gamma_neg << "]\n";
+  str_buf << "[binary_pos_margin: " << binary_pos_margin << "]\n";
   str_buf << "[boost_from_average: " << boost_from_average << "]\n";
   str_buf << "[reg_sqrt: " << reg_sqrt << "]\n";
   str_buf << "[alpha: " << alpha << "]\n";
@@ -1109,6 +1121,8 @@ const std::unordered_map<std::string, std::vector<std::string>>& Config::paramet
     {"sigmoid", {}},
     {"focal_gamma", {}},
     {"focal_alpha", {}},
+    {"asl_gamma_neg", {}},
+    {"binary_pos_margin", {}},
     {"boost_from_average", {}},
     {"reg_sqrt", {}},
     {"alpha", {}},
@@ -1290,6 +1304,8 @@ const std::unordered_map<std::string, std::string>& Config::ParameterTypes() {
     {"sigmoid", "double"},
     {"focal_gamma", "double"},
     {"focal_alpha", "double"},
+    {"asl_gamma_neg", "double"},
+    {"binary_pos_margin", "double"},
     {"boost_from_average", "bool"},
     {"reg_sqrt", "bool"},
     {"alpha", "double"},

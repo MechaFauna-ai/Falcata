@@ -29,6 +29,7 @@
 
 #include <Falcata/utils/row_mult.hpp>
 
+#include "../objective/binary_objective.hpp"
 #include "ensemble_imbalance.hpp"
 
 #include "ensemble_override_policy.hpp"
@@ -489,7 +490,7 @@ inline CpuEnsembleTrainResult TrainEnsembleCPU(
       Log::Fatal("FLC_EnsembleTrainCPU: member %d has 0 active training rows", m);
     }
     st.train_prior = is_dynamic_rus ? dynamic_rus_expected_prior : ((w_tot > 0.0) ? (w_pos / w_tot) : 0.0);
-    if (st.is_binary && class_counts != nullptr) {
+    if (st.is_binary) {
       double lw_pos = 1.0;
       double lw_neg = 1.0;
       ComputeBinaryLabelWeights(
@@ -504,9 +505,25 @@ inline CpuEnsembleTrainResult TrainEnsembleCPU(
           eff_prior = wp / (wp + wn);
         }
       }
-      const double unresampled = class_counts->UnresampledTrainingPrior(cv_member ? sp.fold_id : -1);
+      const double unresampled = (class_counts != nullptr)
+                                     ? class_counts->UnresampledTrainingPrior(cv_member ? sp.fold_id : -1)
+                                     : st.train_prior;
       const double true_prior = (unresampled > 0.0 && unresampled < 1.0) ? unresampled : st.train_prior;
-      st.val_score_offset = ComputePriorOddsOffset(true_prior, eff_prior, static_cast<double>(st.config.sigmoid));
+      const double sig = static_cast<double>(st.config.sigmoid);
+      if (st.config.asl_gamma_neg > 0.0 || st.config.binary_pos_margin > 0.0) {
+        const double eps = static_cast<double>(kEpsilon);
+        const double p_clamped = std::min(1.0 - eps, std::max(eps, st.train_prior));
+        const double pt_clamped = std::min(1.0 - eps, std::max(eps, true_prior));
+        const double u_asym = BinaryLogloss::SolveAsymmetricInitScore(
+            p_clamped, 1.0 - p_clamped, lw_pos, lw_neg, sig,
+            static_cast<double>(st.config.focal_gamma),
+            static_cast<double>(st.config.asl_gamma_neg),
+            static_cast<double>(st.config.binary_pos_margin));
+        const double u_true = std::log(pt_clamped / (1.0 - pt_clamped)) / sig;
+        st.val_score_offset = u_true - u_asym;
+      } else {
+        st.val_score_offset = ComputePriorOddsOffset(true_prior, eff_prior, sig);
+      }
     }
 
     // Build member training Dataset subset.

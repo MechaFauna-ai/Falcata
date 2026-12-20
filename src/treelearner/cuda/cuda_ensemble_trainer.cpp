@@ -143,7 +143,8 @@ std::string BuildTreeLearnerConfigKey(const std::unordered_map<std::string, std:
   ParameterAlias::KeyAliasTransform(&canon);
   static const char* const kReboundOrWrapperKeys[] = {
       "learning_rate",       "num_iterations",      "bagging_seed",        "drop_seed",
-      "feature_fraction_seed", "focal_gamma",       "focal_alpha",         "is_unbalance",
+      "feature_fraction_seed", "focal_gamma",       "focal_alpha",         "asl_gamma_neg",
+      "binary_pos_margin",     "is_unbalance",
       "scale_pos_weight",    "sigmoid",             "objective",           "rf_breiman_leaves",
       "rf_leaf_smoothing",   "trees_per_gradient",  "drop_rate",           "max_drop",
       "skip_drop",           "uniform_drop",        "xgboost_dart_mode",   "data_random_seed",
@@ -385,8 +386,18 @@ CUDAEnsembleTrainer::CUDAEnsembleTrainer(const Dataset* train_data, const std::s
       if (!(ms.config.sigmoid > 0.0)) {
         Log::Fatal("CUDAEnsembleTrainer: member %zu sigmoid %g must be > 0.", k, ms.config.sigmoid);
       }
-      if (ms.config.focal_gamma < 0.0) {
-        Log::Fatal("CUDAEnsembleTrainer: member %zu focal_gamma %g must be >= 0.", k, ms.config.focal_gamma);
+      if (!std::isfinite(ms.config.focal_gamma) || ms.config.focal_gamma < 0.0 || ms.config.focal_gamma > 50.0) {
+        Log::Fatal("CUDAEnsembleTrainer: member %zu focal_gamma %g must be finite and in [0, 50].",
+                   k, ms.config.focal_gamma);
+      }
+      if (!std::isfinite(ms.config.asl_gamma_neg) || ms.config.asl_gamma_neg < 0.0 || ms.config.asl_gamma_neg > 50.0) {
+        Log::Fatal("CUDAEnsembleTrainer: member %zu asl_gamma_neg %g must be finite and in [0, 50].",
+                   k, ms.config.asl_gamma_neg);
+      }
+      if (!std::isfinite(ms.config.binary_pos_margin) || ms.config.binary_pos_margin < 0.0 ||
+          ms.config.binary_pos_margin > 50.0) {
+        Log::Fatal("CUDAEnsembleTrainer: member %zu binary_pos_margin %g must be finite and in [0, 50].",
+                   k, ms.config.binary_pos_margin);
       }
       if (ms.config.focal_alpha >= 0.0 && (ms.config.focal_alpha <= 0.0 || ms.config.focal_alpha >= 1.0)) {
         Log::Fatal("CUDAEnsembleTrainer: member %zu focal_alpha %g must be in (0, 1) or negative.",
@@ -609,16 +620,30 @@ void CUDAEnsembleTrainer::FinalizeMemberStatsAndInitScore(MemberState* m,
     const double true_prior = (m->unresampled_train_prior > 0.0 && m->unresampled_train_prior < 1.0)
                                   ? m->unresampled_train_prior
                                   : pavg;
-    m->val_score_offset = ComputePriorOddsOffset(true_prior, eff_prior, static_cast<double>(m->config.sigmoid));
-
-    if (!m->config.boost_from_average) {
-      m->init_score = 0.0;
-    } else if (m->config.focal_gamma > 0.0 || m->config.focal_alpha >= 0.0) {
-      m->init_score = BinaryLogloss::SolveFocalInitScore(
-          pavg, 1.0 - pavg, m->label_w_pos, m->label_w_neg,
-          static_cast<double>(m->config.sigmoid), static_cast<double>(m->config.focal_gamma));
+    const double sig = static_cast<double>(m->config.sigmoid);
+    const bool has_asym = (m->config.asl_gamma_neg > 0.0 || m->config.binary_pos_margin > 0.0);
+    if (has_asym) {
+      const double u_asym = BinaryLogloss::SolveAsymmetricInitScore(
+          pavg, 1.0 - pavg, m->label_w_pos, m->label_w_neg, sig,
+          static_cast<double>(m->config.focal_gamma),
+          static_cast<double>(m->config.asl_gamma_neg),
+          static_cast<double>(m->config.binary_pos_margin));
+      const double pt_clamped = std::min(1.0 - static_cast<double>(kEpsilon),
+                                         std::max(static_cast<double>(kEpsilon), true_prior));
+      const double u_true = std::log(pt_clamped / (1.0 - pt_clamped)) / sig;
+      m->val_score_offset = u_true - u_asym;
+      m->init_score = m->config.boost_from_average ? u_asym : 0.0;
     } else {
-      m->init_score = std::log(pavg / (1.0 - pavg)) / static_cast<double>(m->config.sigmoid);
+      m->val_score_offset = ComputePriorOddsOffset(true_prior, eff_prior, sig);
+      if (!m->config.boost_from_average) {
+        m->init_score = 0.0;
+      } else if (m->config.focal_gamma > 0.0 || m->config.focal_alpha >= 0.0) {
+        m->init_score = BinaryLogloss::SolveFocalInitScore(
+            pavg, 1.0 - pavg, m->label_w_pos, m->label_w_neg,
+            sig, static_cast<double>(m->config.focal_gamma));
+      } else {
+        m->init_score = std::log(pavg / (1.0 - pavg)) / sig;
+      }
     }
     return;
   }
@@ -1888,7 +1913,8 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
       const MemberState& m = *members_[k];
       max_leaves_all = std::max(max_leaves_all, static_cast<size_t>(std::max(1, m.config.num_leaves)));
       if (m.is_rf && m.config.rf_breiman_leaves && obj_kind_ == ObjKind::kBinary &&
-          m.config.focal_gamma <= 0.0 && m.config.focal_alpha < 0.0) {
+          m.config.focal_gamma <= 0.0 && m.config.focal_alpha < 0.0 &&
+          m.config.asl_gamma_neg <= 0.0 && m.config.binary_pos_margin <= 0.0) {
         any_rf_breiman = true;
         if (m.config.post_prune_gamma > 0.0) {
           any_rf_post_prune = true;
@@ -1974,7 +2000,8 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
       EnsembleLaunchBinaryGradients(
           grad_scores, cuda_labels_.RawDataReadOnly(), d_w, d_rm,
           first_active, static_cast<double>(m.config.sigmoid), m.label_w_neg, m.label_w_pos,
-          static_cast<double>(m.config.focal_gamma), num_data_,
+          static_cast<double>(m.config.focal_gamma), static_cast<double>(m.config.asl_gamma_neg),
+          static_cast<double>(m.config.binary_pos_margin), num_data_,
           grads.RawData(), hess.RawData(), exec_stream, m.init_score);
     } else if (obj_kind_ == ObjKind::kRanking) {
       if (const auto* lr_obj = dynamic_cast<const CUDALambdarankNDCG*>(m.member_rank_obj.get())) {
@@ -2038,7 +2065,8 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
 
     const int prev_trees = static_cast<int>(m.trees.size());
     const bool use_breiman_rf = m.is_rf && m.config.rf_breiman_leaves && obj_kind_ == ObjKind::kBinary &&
-                                m.config.focal_gamma <= 0.0 && m.config.focal_alpha < 0.0;
+                                m.config.focal_gamma <= 0.0 && m.config.focal_alpha < 0.0 &&
+                                m.config.asl_gamma_neg <= 0.0 && m.config.binary_pos_margin <= 0.0;
     if (tree != nullptr && tree->num_leaves() > 1 && tree->is_cuda_tree()) {
       CUDATree* cuda_tree = static_cast<CUDATree*>(tree.get());
       if (m.is_rf) {

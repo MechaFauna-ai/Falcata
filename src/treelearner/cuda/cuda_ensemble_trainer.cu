@@ -104,9 +104,12 @@ __global__ void EnsembleRegressionL2GradKernel(
 }
 
 __device__ __forceinline__ void EnsembleFocalGradHess(
-    const double score, const int label, const double sigmoid, const double gamma,
+    const double score, const int label, const double sigmoid,
+    const double gamma_pos, const double gamma_neg, const double pos_margin,
     double* out_g, double* out_h) {
-  const double x = static_cast<double>(label) * sigmoid * score;
+  const bool is_pos = (label > 0);
+  const double gamma = is_pos ? gamma_pos : ((gamma_neg > 0.0) ? gamma_neg : gamma_pos);
+  const double x = is_pos ? (sigmoid * score - pos_margin) : (-sigmoid * score);
   double pt, qt, log_pt;
   if (x >= 0.0) {
     const double emx = exp(-x);
@@ -120,6 +123,11 @@ __device__ __forceinline__ void EnsembleFocalGradHess(
     pt = ex * inv;
     qt = inv;
     log_pt = x - log1p(ex);
+  }
+  if (gamma == 0.0) {
+    *out_g = -static_cast<double>(label) * sigmoid * qt;
+    *out_h = sigmoid * sigmoid * pt * qt;
+    return;
   }
   const double qg = (gamma == 1.0) ? qt : (gamma == 2.0 ? qt * qt : pow(qt, gamma));
   *out_g = static_cast<double>(label) * sigmoid * qg * (gamma * pt * log_pt - qt);
@@ -141,6 +149,8 @@ __global__ void EnsembleBinaryGradKernel(
     const double label_w_neg,
     const double label_w_pos,
     const double focal_gamma,
+    const double asl_gamma_neg,
+    const double binary_pos_margin,
     const data_size_t num_data,
     score_t* __restrict__ out_grads,
     score_t* __restrict__ out_hess) {
@@ -162,7 +172,7 @@ __global__ void EnsembleBinaryGradKernel(
   if constexpr (USE_FOCAL) {
     double g = 0.0;
     double h = 0.0;
-    EnsembleFocalGradHess(s_val, label, sigmoid, focal_gamma, &g, &h);
+    EnsembleFocalGradHess(s_val, label, sigmoid, focal_gamma, asl_gamma_neg, binary_pos_margin, &g, &h);
     double w = use_lw ? lw : 1.0;
     if (data_weights != nullptr) {
       w *= static_cast<double>(data_weights[src]);
@@ -366,20 +376,23 @@ void EnsembleLaunchBinaryGradients(
     const double* scores, const label_t* labels, const label_t* data_weights,
     const uint8_t* row_mult, const data_size_t first_active_row,
     const double sigmoid, const double label_w_neg, const double label_w_pos, const double focal_gamma,
+    const double asl_gamma_neg, const double binary_pos_margin,
     const data_size_t num_data, score_t* out_grads, score_t* out_hess, cudaStream_t stream,
     const double const_score) {
   if (num_data <= 0) {
     return;
   }
   const int blocks = CUDABlockCount(num_data, kEnsembleBlock);
-  if (focal_gamma > 0.0) {
+  if (focal_gamma > 0.0 || asl_gamma_neg > 0.0 || binary_pos_margin > 0.0) {
     EnsembleBinaryGradKernel<true><<<blocks, kEnsembleBlock, 0, stream>>>(
         scores, const_score, labels, data_weights, row_mult, first_active_row,
-        sigmoid, label_w_neg, label_w_pos, focal_gamma, num_data, out_grads, out_hess);
+        sigmoid, label_w_neg, label_w_pos, focal_gamma, asl_gamma_neg, binary_pos_margin,
+        num_data, out_grads, out_hess);
   } else {
     EnsembleBinaryGradKernel<false><<<blocks, kEnsembleBlock, 0, stream>>>(
         scores, const_score, labels, data_weights, row_mult, first_active_row,
-        sigmoid, label_w_neg, label_w_pos, 0.0, num_data, out_grads, out_hess);
+        sigmoid, label_w_neg, label_w_pos, 0.0, 0.0, 0.0,
+        num_data, out_grads, out_hess);
   }
   CUDASUCCESS_OR_FATAL(cudaGetLastError());
 }

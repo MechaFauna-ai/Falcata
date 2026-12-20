@@ -377,6 +377,7 @@ void EnsembleLaunchBinaryGradients(
     const double* scores, const label_t* labels, const label_t* data_weights,
     const uint8_t* row_mult, data_size_t first_active_row,
     double sigmoid, double label_w_neg, double label_w_pos, double focal_gamma,
+    double asl_gamma_neg, double binary_pos_margin,
     data_size_t num_data, score_t* out_grads, score_t* out_hess, cudaStream_t stream,
     double const_score = 0.0);
 
