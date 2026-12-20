@@ -5484,6 +5484,15 @@ FALCATA_C_EXPORT int FLC_IsolationForestFit(const float* data_row_major,
  * Thread-safe for concurrent scoring against the same handle; callers must not free
  * \p handle concurrently with scoring. Empty input (\p nrow == 0) succeeds as a no-op
  * after validating \p ncol and backend availability.
+ *
+ * \param handle         Fitted IsolationForestHandle
+ * \param data_row_major Row-major float32 feature matrix (nrow * ncol)
+ * \param nrow           Number of rows to score (>= 0)
+ * \param ncol           Number of features (must match fitted model)
+ * \param use_cuda       1 = score on CUDA GPU, 0 = score on CPU
+ * \param num_threads    OpenMP threads on CPU (<= 0 uses default)
+ * \param out_scores     Output buffer of length nrow receiving anomaly scores in (0, 1]
+ * \return 0 when succeed, -1 when failure happens
  */
 FALCATA_C_EXPORT int FLC_IsolationForestScore(IsolationForestHandle handle,
                                               const float* data_row_major,
@@ -5497,13 +5506,117 @@ FALCATA_C_EXPORT int FLC_IsolationForestScore(IsolationForestHandle handle,
  * \brief Compute the scikit-learn decision offset from training anomaly scores and contamination.
  *
  * Computes the ``100 * contamination`` linear-interpolated percentile of negated anomaly scores.
+ *
+ * \param anomaly_scores Input anomaly scores of length nrow
+ * \param nrow           Number of rows (>= 1)
+ * \param contamination  Expected outlier fraction in (0, 0.5]
+ * \param out_offset     Output decision offset
+ * \return 0 when succeed, -1 when failure happens
  */
 FALCATA_C_EXPORT int FLC_IsolationForestComputeOffset(const double* anomaly_scores,
                                                       int64_t nrow,
                                                       double contamination,
                                                       double* out_offset);
 
-/*! \brief Free an IsolationForestHandle returned by FLC_IsolationForestFit. */
+/*!
+ * \brief Save a fitted IsolationForestHandle and its decision offset to a native FLIF binary file.
+ *
+ * \param handle   Fitted IsolationForestHandle
+ * \param offset   Decision offset to persist (finite double, e.g. -0.5)
+ * \param filename Destination file path
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_IsolationForestSaveToFile(IsolationForestHandle handle,
+                                                   double offset,
+                                                   const char* filename);
+
+/*!
+ * \brief Serialize a fitted IsolationForestHandle and its decision offset into a caller-provided buffer.
+ *
+ * Uses a two-call contract:
+ * - Call with \p buffer_len == 0 (\p out_buffer may be nullptr) to query the exact required byte length
+ *   in \p out_len without serializing the payload.
+ * - Call with \p buffer_len >= required length and non-null \p out_buffer to write the little-endian
+ *   FLIF binary payload. Passing a positive \p buffer_len smaller than the required length fails with -1
+ *   after writing the required length into \p out_len.
+ *
+ * \param handle     Fitted IsolationForestHandle
+ * \param offset     Decision offset to persist (finite double, e.g. -0.5)
+ * \param buffer_len Capacity of \p out_buffer in bytes (0 to query size only)
+ * \param out_len    Required/written byte length
+ * \param out_buffer Output buffer (may be nullptr when \p buffer_len == 0)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_IsolationForestSaveToBuffer(IsolationForestHandle handle,
+                                                     double offset,
+                                                     int64_t buffer_len,
+                                                     int64_t* out_len,
+                                                     char* out_buffer);
+
+/*!
+ * \brief Load an IsolationForestHandle and decision offset from a native FLIF binary file.
+ *
+ * \param filename      Path to FLIF binary file
+ * \param gpu_device_id CUDA device ordinal (>= 0) to associate with the loaded model
+ * \param out_handle    Output handle; free with FLC_IsolationForestFree
+ * \param out_offset    Output decision offset (may be nullptr if unused)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_IsolationForestLoadFromFile(const char* filename,
+                                                     int32_t gpu_device_id,
+                                                     IsolationForestHandle* out_handle,
+                                                     double* out_offset);
+
+/*!
+ * \brief Deserialize an IsolationForestHandle and decision offset from a native FLIF binary buffer.
+ *
+ * \param buffer        Input buffer containing FLIF binary payload
+ * \param buffer_len    Length of \p buffer in bytes
+ * \param gpu_device_id CUDA device ordinal (>= 0) to associate with the loaded model
+ * \param out_handle    Output handle; free with FLC_IsolationForestFree
+ * \param out_offset    Output decision offset (may be nullptr if unused)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_IsolationForestLoadFromBuffer(const char* buffer,
+                                                       int64_t buffer_len,
+                                                       int32_t gpu_device_id,
+                                                       IsolationForestHandle* out_handle,
+                                                       double* out_offset);
+
+/*!
+ * \brief Query metadata fields of a fitted or loaded IsolationForestHandle.
+ *
+ * Any output pointer may be nullptr if that field is not needed.
+ *
+ * \param handle                   Fitted or loaded IsolationForestHandle
+ * \param out_num_trees            Output number of trees
+ * \param out_max_samples          Output configured max_samples
+ * \param out_effective_samples    Output effective subsample size psi
+ * \param out_max_depth            Output maximum tree depth
+ * \param out_min_samples_leaf     Output minimum samples per leaf
+ * \param out_split_axis           Output split axis (0 = axis_aligned, 1 = sparse_oblique)
+ * \param out_oblique_num_features Output oblique feature count (0 when axis_aligned)
+ * \param out_num_features         Output number of input features
+ * \param out_seed                 Output 64-bit Philox seed
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_IsolationForestGetMetadata(IsolationForestHandle handle,
+                                                    int32_t* out_num_trees,
+                                                    int32_t* out_max_samples,
+                                                    int32_t* out_effective_samples,
+                                                    int32_t* out_max_depth,
+                                                    int32_t* out_min_samples_leaf,
+                                                    int32_t* out_split_axis,
+                                                    int32_t* out_oblique_num_features,
+                                                    int32_t* out_num_features,
+                                                    uint64_t* out_seed);
+
+/*!
+ * \brief Free an IsolationForestHandle returned by FLC_IsolationForestFit or Load.
+ *
+ * \param handle Handle to free (may be nullptr)
+ * \return 0 when succeed, -1 when failure happens
+ */
 FALCATA_C_EXPORT int FLC_IsolationForestFree(IsolationForestHandle handle);
 
 #endif  /* FALCATA_INCLUDE_FALCATA_C_API_H_ */

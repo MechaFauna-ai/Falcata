@@ -459,6 +459,10 @@ scores = clf.score_anomaly(X, device_type=None)      # (0, 1], higher = more ano
 neg = clf.score_samples(X, device_type=None)         # -score_anomaly (scikit-learn convention)
 dec = clf.decision_function(X, device_type=None)     # score_samples - offset_
 preds = clf.predict(X, device_type=None)             # +1 inlier, -1 outlier
+clf.save_model("detector.flif")                      # native FLIF binary file
+clf2 = falcata.IsolationForest.load_model("detector.flif", device_type="cuda")
+blob = clf.model_to_bytes()                          # in-memory FLIF bytes (also powers pickle & deepcopy)
+clf3 = falcata.IsolationForest.from_bytes(blob, device_type="cpu")
 clf.close()
 ```
 

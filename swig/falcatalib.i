@@ -56,6 +56,11 @@
 %ignore FLC_FitNonNegativeRidge;
 %ignore FLC_FitNonNegativeLogistic;
 %ignore FLC_FitCaruanaGreedy;
+%ignore FLC_IsolationForestSaveToFile;
+%ignore FLC_IsolationForestSaveToBuffer;
+%ignore FLC_IsolationForestLoadFromFile;
+%ignore FLC_IsolationForestLoadFromBuffer;
+%ignore FLC_IsolationForestGetMetadata;
 %{
 /* Includes the header in the wrapper code */
 #include "../include/Falcata/export.h"

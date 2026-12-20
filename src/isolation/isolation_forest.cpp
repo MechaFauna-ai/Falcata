@@ -3,6 +3,7 @@
  * Licensed under the MIT License. See LICENSE file in the project root for license information.
  */
 #include <Falcata/isolation_forest.h>
+#include <Falcata/utils/file_io.h>
 #include <Falcata/utils/log.h>
 #include <Falcata/utils/openmp_wrapper.h>
 
@@ -10,8 +11,10 @@
 #include <cinttypes>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <memory>
+#include <string>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -805,6 +808,452 @@ double ComputeIsolationForestOffset(const double* anomaly_scores,
   const size_t hi = std::min<size_t>(lo + 1, static_cast<size_t>(nrow - 1));
   const double frac = pos - static_cast<double>(lo);
   return neg_scores[lo] + frac * (neg_scores[hi] - neg_scores[lo]);
+}
+
+namespace {
+
+// Little-endian FLIF v1 binary format (native IEEE-754 little-endian host representation).
+constexpr char kFLIFMagic[8] = {'F', 'L', 'I', 'F', '\x01', '\x00', '\x00', '\x00'};
+constexpr uint32_t kFLIFVersion = 1u;
+constexpr uint32_t kFLIFFlagOblique = 1u;
+constexpr uint32_t kFLIFKnownFlags = kFLIFFlagOblique;
+constexpr size_t kFLIFHeaderBytes = 8u + 2u * sizeof(uint32_t) + 9u * sizeof(int32_t) + sizeof(uint64_t) + 2u * sizeof(double);
+
+inline size_t CheckedAddSize(size_t a, size_t b, const char* what) {
+  if (b > std::numeric_limits<size_t>::max() - a) {
+    Log::Fatal("IsolationForest size overflow while computing %s.", what);
+  }
+  return a + b;
+}
+
+inline int32_t ExpectedIsolationStride(int32_t max_depth, int32_t effective_samples) {
+  const int64_t depth_cap = (max_depth < 30)
+      ? ((static_cast<int64_t>(1) << (max_depth + 1)) - 1)
+      : std::numeric_limits<int64_t>::max();
+  const int64_t sample_cap = static_cast<int64_t>(2) * static_cast<int64_t>(effective_samples) - 1;
+  const int64_t stride64 = std::min<int64_t>(depth_cap, sample_cap);
+  if (stride64 > std::numeric_limits<int32_t>::max()) {
+    Log::Fatal("IsolationForest stride_nodes exceeds INT32_MAX (%" PRId64 ").", stride64);
+  }
+  return static_cast<int32_t>(stride64);
+}
+
+struct ParsedFLIFHeader {
+  uint32_t flags = 0;
+  int32_t num_trees = 0;
+  int32_t max_samples = 0;
+  int32_t effective_samples = 0;
+  int32_t max_depth = 0;
+  int32_t min_samples_leaf = 0;
+  int32_t split_axis = 0;
+  int32_t oblique_num_features = 0;
+  int32_t num_features = 0;
+  int32_t stride_nodes = 0;
+  uint64_t seed = 0;
+  double avg_path_length_psi = 0.0;
+  double offset = -0.5;
+  size_t total_nodes = 0;
+  size_t total_proj = 0;
+  size_t expected_bytes = 0;
+};
+
+template <typename T>
+inline void AppendPOD(std::string* out, const T& val) {
+  out->append(reinterpret_cast<const char*>(&val), sizeof(T));
+}
+
+template <typename T>
+inline void AppendVec(std::string* out, const std::vector<T>& v) {
+  if (!v.empty()) {
+    out->append(reinterpret_cast<const char*>(v.data()), v.size() * sizeof(T));
+  }
+}
+
+template <typename T>
+inline T ReadPOD(const char* buf, size_t len, size_t* off) {
+  if (sizeof(T) > len - *off) {
+    Log::Fatal("FLIF: truncated binary buffer while reading header field.");
+  }
+  T val;
+  std::memcpy(&val, buf + *off, sizeof(T));
+  *off += sizeof(T);
+  return val;
+}
+
+template <typename T>
+inline void ReadVec(const char* buf, size_t len, size_t* off, size_t count, std::vector<T>* out) {
+  const size_t nbytes = CheckedMulSize(count, sizeof(T), "FLIF payload array");
+  if (nbytes > len - *off) {
+    Log::Fatal("FLIF: truncated binary buffer while reading payload array.");
+  }
+  out->resize(count);
+  if (nbytes > 0) {
+    std::memcpy(out->data(), buf + *off, nbytes);
+  }
+  *off += nbytes;
+}
+
+ParsedFLIFHeader ParseAndValidateFLIFHeader(const char* buffer, size_t header_len) {
+  if (buffer == nullptr || header_len < kFLIFHeaderBytes) {
+    Log::Fatal("FLIF: invalid or truncated IsolationForest header (len=%zu, min=%zu).",
+               header_len, kFLIFHeaderBytes);
+  }
+  if (std::memcmp(buffer, kFLIFMagic, sizeof(kFLIFMagic)) != 0) {
+    Log::Fatal("FLIF: invalid magic header (not a Falcata IsolationForest binary).");
+  }
+
+  size_t off = sizeof(kFLIFMagic);
+  const uint32_t version = ReadPOD<uint32_t>(buffer, header_len, &off);
+  if (version != kFLIFVersion) {
+    Log::Fatal("FLIF: unsupported format version %u (expected %u).", version, kFLIFVersion);
+  }
+  ParsedFLIFHeader h;
+  h.flags = ReadPOD<uint32_t>(buffer, header_len, &off);
+  if ((h.flags & ~kFLIFKnownFlags) != 0u) {
+    Log::Fatal("FLIF: unknown format flags 0x%x.", h.flags);
+  }
+  h.num_trees = ReadPOD<int32_t>(buffer, header_len, &off);
+  h.max_samples = ReadPOD<int32_t>(buffer, header_len, &off);
+  h.effective_samples = ReadPOD<int32_t>(buffer, header_len, &off);
+  h.max_depth = ReadPOD<int32_t>(buffer, header_len, &off);
+  h.min_samples_leaf = ReadPOD<int32_t>(buffer, header_len, &off);
+  h.split_axis = ReadPOD<int32_t>(buffer, header_len, &off);
+  h.oblique_num_features = ReadPOD<int32_t>(buffer, header_len, &off);
+  h.num_features = ReadPOD<int32_t>(buffer, header_len, &off);
+  h.stride_nodes = ReadPOD<int32_t>(buffer, header_len, &off);
+  h.seed = ReadPOD<uint64_t>(buffer, header_len, &off);
+  h.avg_path_length_psi = ReadPOD<double>(buffer, header_len, &off);
+  h.offset = ReadPOD<double>(buffer, header_len, &off);
+
+  if (h.num_trees < 1) {
+    Log::Fatal("FLIF: invalid num_trees=%d.", h.num_trees);
+  }
+  if (h.max_samples < 2 || h.effective_samples < 2 || h.effective_samples > h.max_samples) {
+    Log::Fatal("FLIF: invalid sample counts (max_samples=%d, effective_samples=%d).",
+               h.max_samples, h.effective_samples);
+  }
+  if (h.max_depth < 1 || h.max_depth > kIsolationMaxDepth) {
+    Log::Fatal("FLIF: invalid max_depth=%d (must be in [1, %d]).", h.max_depth, kIsolationMaxDepth);
+  }
+  if (h.min_samples_leaf < 1) {
+    Log::Fatal("FLIF: invalid min_samples_leaf=%d.", h.min_samples_leaf);
+  }
+  if (h.num_features < 1) {
+    Log::Fatal("FLIF: invalid num_features=%d.", h.num_features);
+  }
+  const int32_t expected_stride = ExpectedIsolationStride(h.max_depth, h.effective_samples);
+  if (h.stride_nodes < 1 || h.stride_nodes > expected_stride) {
+    Log::Fatal("FLIF: invalid stride_nodes=%d (must be in [1, %d] for max_depth=%d, effective_samples=%d).",
+               h.stride_nodes, expected_stride, h.max_depth, h.effective_samples);
+  }
+  if (h.split_axis != kIsolationSplitAxisAligned && h.split_axis != kIsolationSplitSparseOblique) {
+    Log::Fatal("FLIF: invalid split_axis=%d.", h.split_axis);
+  }
+  const bool is_oblique = (h.split_axis == kIsolationSplitSparseOblique);
+  if (((h.flags & kFLIFFlagOblique) != 0u) != is_oblique) {
+    Log::Fatal("FLIF: inconsistent oblique flag (flags=0x%x, split_axis=%d).", h.flags, h.split_axis);
+  }
+  if (is_oblique) {
+    if (h.oblique_num_features < 1 ||
+        h.oblique_num_features > kIsolationMaxObliqueFeatures ||
+        h.oblique_num_features > h.num_features) {
+      Log::Fatal("FLIF: invalid oblique_num_features=%d for num_features=%d.",
+                 h.oblique_num_features, h.num_features);
+    }
+  } else if (h.oblique_num_features != 0) {
+    Log::Fatal("FLIF: axis_aligned model must have oblique_num_features=0 (got %d).", h.oblique_num_features);
+  }
+  const double expected_c = IsolationAvgPathLength(h.effective_samples);
+  if (!std::isfinite(h.avg_path_length_psi) || !(h.avg_path_length_psi > 0.0) ||
+      std::fabs(h.avg_path_length_psi - expected_c) > 1e-12 * std::max(1.0, expected_c)) {
+    Log::Fatal("FLIF: invalid avg_path_length_psi=%.17g (expected %.17g for effective_samples=%d).",
+               h.avg_path_length_psi, expected_c, h.effective_samples);
+  }
+  if (!std::isfinite(h.offset)) {
+    Log::Fatal("FLIF: invalid non-finite offset=%.17g.", h.offset);
+  }
+
+  h.total_nodes = CheckedMulSize(
+      static_cast<size_t>(h.num_trees), static_cast<size_t>(h.stride_nodes), "FLIF total_nodes");
+  h.total_proj = is_oblique
+      ? CheckedMulSize(h.total_nodes, static_cast<size_t>(h.oblique_num_features), "FLIF total_proj")
+      : 0u;
+  const size_t node_bytes = CheckedMulSize(
+      h.total_nodes,
+      3u * sizeof(int32_t) + 2u * sizeof(double) + sizeof(uint8_t),
+      "FLIF node payload");
+  const size_t proj_bytes = is_oblique
+      ? CheckedMulSize(h.total_proj, sizeof(int32_t) + 2u * sizeof(double), "FLIF oblique payload")
+      : 0u;
+  h.expected_bytes = CheckedAddSize(
+      CheckedAddSize(kFLIFHeaderBytes, node_bytes, "FLIF header+nodes"), proj_bytes, "FLIF total");
+  return h;
+}
+
+}  // namespace
+
+size_t ComputeIsolationForestSerializedBytes(const IsolationForestModel& model) {
+  if (model.num_trees < 1 || model.stride_nodes < 1 || model.num_features < 1) {
+    Log::Fatal("IsolationForest model is not initialized (num_trees=%d, stride_nodes=%d, num_features=%d).",
+               model.num_trees, model.stride_nodes, model.num_features);
+  }
+  const size_t total_nodes = CheckedMulSize(
+      static_cast<size_t>(model.num_trees), static_cast<size_t>(model.stride_nodes), "FLIF total_nodes");
+  const bool is_oblique = (model.split_axis == kIsolationSplitSparseOblique);
+  const size_t total_proj = is_oblique
+      ? CheckedMulSize(total_nodes, static_cast<size_t>(model.oblique_num_features), "FLIF total_proj")
+      : 0u;
+  const size_t node_bytes = CheckedMulSize(
+      total_nodes,
+      3u * sizeof(int32_t) + 2u * sizeof(double) + sizeof(uint8_t),
+      "FLIF node payload");
+  const size_t proj_bytes = is_oblique
+      ? CheckedMulSize(total_proj, sizeof(int32_t) + 2u * sizeof(double), "FLIF oblique payload")
+      : 0u;
+  return CheckedAddSize(
+      CheckedAddSize(kFLIFHeaderBytes, node_bytes, "FLIF header+nodes"), proj_bytes, "FLIF total");
+}
+
+void SerializeIsolationForest(const IsolationForestModel& model,
+                              double offset,
+                              std::string* out_bytes) {
+  CHECK_NOTNULL(out_bytes);
+  if (!std::isfinite(offset)) {
+    Log::Fatal("IsolationForest serialization requires a finite offset (got %.17g).", offset);
+  }
+  const size_t total_bytes = ComputeIsolationForestSerializedBytes(model);
+
+#ifdef USE_CUDA
+  SyncIsolationForestToHostCUDA(model);
+#endif  // USE_CUDA
+
+  const size_t total_nodes = static_cast<size_t>(model.num_trees) * static_cast<size_t>(model.stride_nodes);
+  CHECK_EQ(model.left_child.size(), total_nodes);
+  CHECK_EQ(model.right_child.size(), total_nodes);
+  CHECK_EQ(model.split_feature.size(), total_nodes);
+  CHECK_EQ(model.threshold.size(), total_nodes);
+  CHECK_EQ(model.leaf_depth.size(), total_nodes);
+  CHECK_EQ(model.missing_go_left.size(), total_nodes);
+
+  const bool is_oblique = (model.split_axis == kIsolationSplitSparseOblique);
+  if (is_oblique) {
+    const size_t total_proj = total_nodes * static_cast<size_t>(model.oblique_num_features);
+    CHECK_EQ(model.proj_cols.size(), total_proj);
+    CHECK_EQ(model.proj_weights.size(), total_proj);
+    CHECK_EQ(model.proj_impute.size(), total_proj);
+  }
+
+  out_bytes->clear();
+  out_bytes->reserve(total_bytes);
+  out_bytes->append(kFLIFMagic, sizeof(kFLIFMagic));
+  const uint32_t flags = is_oblique ? kFLIFFlagOblique : 0u;
+  AppendPOD(out_bytes, kFLIFVersion);
+  AppendPOD(out_bytes, flags);
+  AppendPOD(out_bytes, model.num_trees);
+  AppendPOD(out_bytes, model.max_samples);
+  AppendPOD(out_bytes, model.effective_samples);
+  AppendPOD(out_bytes, model.max_depth);
+  AppendPOD(out_bytes, model.min_samples_leaf);
+  AppendPOD(out_bytes, model.split_axis);
+  AppendPOD(out_bytes, model.oblique_num_features);
+  AppendPOD(out_bytes, model.num_features);
+  AppendPOD(out_bytes, model.stride_nodes);
+  AppendPOD(out_bytes, model.seed);
+  AppendPOD(out_bytes, model.avg_path_length_psi);
+  AppendPOD(out_bytes, offset);
+
+  AppendVec(out_bytes, model.left_child);
+  AppendVec(out_bytes, model.right_child);
+  AppendVec(out_bytes, model.split_feature);
+  AppendVec(out_bytes, model.threshold);
+  AppendVec(out_bytes, model.leaf_depth);
+  AppendVec(out_bytes, model.missing_go_left);
+  if (is_oblique) {
+    AppendVec(out_bytes, model.proj_cols);
+    AppendVec(out_bytes, model.proj_weights);
+    AppendVec(out_bytes, model.proj_impute);
+  }
+  CHECK_EQ(out_bytes->size(), total_bytes);
+}
+
+void DeserializeIsolationForest(const char* buffer,
+                                size_t buffer_len,
+                                int32_t gpu_device_id,
+                                std::unique_ptr<IsolationForestModel>* out_model,
+                                double* out_offset) {
+  CHECK_NOTNULL(out_model);
+  if (gpu_device_id < 0) {
+    Log::Fatal("FLIF: gpu_device_id must be >= 0 (got %d).", gpu_device_id);
+  }
+  const ParsedFLIFHeader h = ParseAndValidateFLIFHeader(buffer, buffer_len);
+  if (buffer_len != h.expected_bytes) {
+    Log::Fatal("FLIF: corrupt buffer length (got %zu bytes, expected %zu).", buffer_len, h.expected_bytes);
+  }
+
+  auto model = std::make_unique<IsolationForestModel>();
+  model->num_trees = h.num_trees;
+  model->max_samples = h.max_samples;
+  model->effective_samples = h.effective_samples;
+  model->max_depth = h.max_depth;
+  model->min_samples_leaf = h.min_samples_leaf;
+  model->split_axis = h.split_axis;
+  model->oblique_num_features = h.oblique_num_features;
+  model->num_features = h.num_features;
+  model->stride_nodes = h.stride_nodes;
+  model->seed = h.seed;
+  model->avg_path_length_psi = h.avg_path_length_psi;
+  model->device_id = gpu_device_id;
+
+  const bool is_oblique = (model->split_axis == kIsolationSplitSparseOblique);
+  size_t off = kFLIFHeaderBytes;
+  ReadVec(buffer, buffer_len, &off, h.total_nodes, &model->left_child);
+  ReadVec(buffer, buffer_len, &off, h.total_nodes, &model->right_child);
+  ReadVec(buffer, buffer_len, &off, h.total_nodes, &model->split_feature);
+  ReadVec(buffer, buffer_len, &off, h.total_nodes, &model->threshold);
+  ReadVec(buffer, buffer_len, &off, h.total_nodes, &model->leaf_depth);
+  ReadVec(buffer, buffer_len, &off, h.total_nodes, &model->missing_go_left);
+  if (is_oblique) {
+    ReadVec(buffer, buffer_len, &off, h.total_proj, &model->proj_cols);
+    ReadVec(buffer, buffer_len, &off, h.total_proj, &model->proj_weights);
+    ReadVec(buffer, buffer_len, &off, h.total_proj, &model->proj_impute);
+  }
+
+  // Strictly validate every tree node for bounds, finiteness, tree-structure uniqueness,
+  // and declared max_depth so untrusted files can never cause OOB reads, cycles, or depth bombs.
+  const int32_t stride = model->stride_nodes;
+  const int32_t ncol = model->num_features;
+  const int32_t k_obl = model->oblique_num_features;
+  const double max_leaf_depth =
+      static_cast<double>(model->max_depth) + IsolationAvgPathLength(model->effective_samples) + 1.0;
+  std::vector<int32_t> node_depth(static_cast<size_t>(stride), -1);
+  std::vector<uint8_t> child_seen(static_cast<size_t>(stride), 0u);
+  for (int32_t t = 0; t < model->num_trees; ++t) {
+    const size_t base = static_cast<size_t>(t) * static_cast<size_t>(stride);
+    std::fill(node_depth.begin(), node_depth.end(), -1);
+    std::fill(child_seen.begin(), child_seen.end(), 0u);
+    node_depth[0] = 0;
+    for (int32_t n = 0; n < stride; ++n) {
+      const size_t gn = base + static_cast<size_t>(n);
+      const int32_t lc = model->left_child[gn];
+      const int32_t rc = model->right_child[gn];
+      const int32_t cur_depth = node_depth[static_cast<size_t>(n)];
+      if (lc < 0) {
+        if (lc != -1 || rc != -1) {
+          Log::Fatal("FLIF: corrupt leaf node (tree=%d, node=%d, lc=%d, rc=%d).", t, n, lc, rc);
+        }
+        if (!std::isfinite(model->leaf_depth[gn]) || model->leaf_depth[gn] < 0.0 ||
+            model->leaf_depth[gn] > max_leaf_depth) {
+          Log::Fatal("FLIF: invalid leaf_depth=%.17g (tree=%d, node=%d).", model->leaf_depth[gn], t, n);
+        }
+      } else {
+        if (lc <= n || lc >= stride || rc <= n || rc >= stride || lc == rc) {
+          Log::Fatal("FLIF: corrupt or cyclic child links (tree=%d, node=%d, lc=%d, rc=%d, stride=%d).",
+                     t, n, lc, rc, stride);
+        }
+        if (cur_depth >= 0) {
+          if (cur_depth >= model->max_depth) {
+            Log::Fatal("FLIF: tree %d node %d exceeds declared max_depth=%d.", t, n, model->max_depth);
+          }
+          if (child_seen[static_cast<size_t>(lc)] != 0u || child_seen[static_cast<size_t>(rc)] != 0u) {
+            Log::Fatal("FLIF: tree %d has shared child node (lc=%d, rc=%d).", t, lc, rc);
+          }
+          child_seen[static_cast<size_t>(lc)] = 1u;
+          child_seen[static_cast<size_t>(rc)] = 1u;
+          node_depth[static_cast<size_t>(lc)] = cur_depth + 1;
+          node_depth[static_cast<size_t>(rc)] = cur_depth + 1;
+        }
+        if (!std::isfinite(model->threshold[gn])) {
+          Log::Fatal("FLIF: non-finite threshold (tree=%d, node=%d).", t, n);
+        }
+        if (model->missing_go_left[gn] > 1u) {
+          Log::Fatal("FLIF: invalid missing_go_left=%u (tree=%d, node=%d).",
+                     static_cast<unsigned>(model->missing_go_left[gn]), t, n);
+        }
+        if (!is_oblique) {
+          const int32_t f = model->split_feature[gn];
+          if (f < 0 || f >= ncol) {
+            Log::Fatal("FLIF: split_feature=%d out of [0, %d) (tree=%d, node=%d).", f, ncol, t, n);
+          }
+        } else {
+          const size_t pbase = gn * static_cast<size_t>(k_obl);
+          for (int32_t j = 0; j < k_obl; ++j) {
+            const int32_t f = model->proj_cols[pbase + static_cast<size_t>(j)];
+            const double w = model->proj_weights[pbase + static_cast<size_t>(j)];
+            const double imp = model->proj_impute[pbase + static_cast<size_t>(j)];
+            const double max_imp = static_cast<double>(std::numeric_limits<float>::max()) * 1.01;
+            if (f < 0 || f >= ncol || !std::isfinite(w) || !std::isfinite(imp) ||
+                std::fabs(w) > 1.0 + 1e-9 || std::fabs(imp) > max_imp) {
+              Log::Fatal("FLIF: corrupt oblique projection (tree=%d, node=%d, term=%d, col=%d).", t, n, j, f);
+            }
+          }
+        }
+      }
+    }
+  }
+
+  model->host_synced = true;
+  model->trained_on_cuda = false;
+  *out_model = std::move(model);
+  if (out_offset != nullptr) {
+    *out_offset = h.offset;
+  }
+}
+
+void SaveIsolationForestToFile(const IsolationForestModel& model,
+                               double offset,
+                               const char* filename) {
+  CHECK_NOTNULL(filename);
+  std::string bytes;
+  SerializeIsolationForest(model, offset, &bytes);
+  auto writer = VirtualFileWriter::Make(filename);
+  if (!writer || !writer->Init()) {
+    Log::Fatal("FLIF: failed to open '%s' for writing.", filename);
+  }
+  const size_t written = writer->Write(bytes.data(), bytes.size());
+  if (written != bytes.size() || !writer->Close()) {
+    Log::Fatal("FLIF: failed to write complete model to '%s' (wrote %zu of %zu bytes).",
+               filename, written, bytes.size());
+  }
+}
+
+void LoadIsolationForestFromFile(const char* filename,
+                                 int32_t gpu_device_id,
+                                 std::unique_ptr<IsolationForestModel>* out_model,
+                                 double* out_offset) {
+  CHECK_NOTNULL(filename);
+  auto reader = VirtualFileReader::Make(filename);
+  if (!reader || !reader->Init()) {
+    Log::Fatal("FLIF: failed to open '%s' for reading.", filename);
+  }
+  // Bounded header-first read: validate header and compute exact expected size BEFORE
+  // allocating or reading the payload (protects against huge/infinite files like /dev/zero).
+  char hdr_buf[kFLIFHeaderBytes];
+  size_t hdr_read = 0;
+  while (hdr_read < kFLIFHeaderBytes) {
+    const size_t n = reader->Read(hdr_buf + hdr_read, kFLIFHeaderBytes - hdr_read);
+    if (n == 0) {
+      break;
+    }
+    hdr_read += n;
+  }
+  const ParsedFLIFHeader h = ParseAndValidateFLIFHeader(hdr_buf, hdr_read);
+  std::string buf(h.expected_bytes, '\0');
+  std::memcpy(&buf[0], hdr_buf, kFLIFHeaderBytes);
+  size_t total_read = kFLIFHeaderBytes;
+  while (total_read < h.expected_bytes) {
+    const size_t rem = h.expected_bytes - total_read;
+    const size_t n = reader->Read(&buf[total_read], rem);
+    if (n == 0) {
+      Log::Fatal("FLIF: truncated file '%s' (read %zu of %zu bytes).", filename, total_read, h.expected_bytes);
+    }
+    total_read += n;
+  }
+  char extra = 0;
+  if (reader->Read(&extra, 1u) != 0u) {
+    Log::Fatal("FLIF: corrupt file '%s' (unexpected trailing bytes past expected %zu bytes).",
+               filename, h.expected_bytes);
+  }
+  DeserializeIsolationForest(buf.data(), buf.size(), gpu_device_id, out_model, out_offset);
 }
 
 }  // namespace Falcata

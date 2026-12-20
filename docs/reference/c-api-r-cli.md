@@ -73,7 +73,7 @@ Most C API functions return `0` on success and `-1` on failure; call `FLC_GetLas
 
 ### Isolation Forest
 
-- **Native CPU/CUDA Isolation Forest**: `FLC_IsolationForestFit`, `FLC_IsolationForestScore`, `FLC_IsolationForestComputeOffset`, `FLC_IsolationForestFree`
+- **Native CPU/CUDA Isolation Forest**: `FLC_IsolationForestFit`, `FLC_IsolationForestScore`, `FLC_IsolationForestComputeOffset`, `FLC_IsolationForestSaveToFile`, `FLC_IsolationForestSaveToBuffer`, `FLC_IsolationForestLoadFromFile`, `FLC_IsolationForestLoadFromBuffer`, `FLC_IsolationForestGetMetadata`, `FLC_IsolationForestFree`
 
 ### Lossless Forest Compression & Native Compilers
 
