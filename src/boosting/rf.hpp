@@ -107,6 +107,7 @@ class RF : public GBDT {
   }
 
   void ResetConfig(const Config* config) override {
+    config->CheckMultiGPUBoostingSupport();
     CheckSamplingConfig(*config);
     CheckBreimanConfig(*config);
     // the rounds grown ahead were grown under the old config: dropped (and the slots take the new one below)

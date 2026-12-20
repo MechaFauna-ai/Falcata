@@ -1130,17 +1130,8 @@ void Config::CheckParamConflict(const std::unordered_map<std::string, std::strin
                  "To suppress this warning, set data_sample_strategy=goss instead.");
   }
 
-  if (device_type == std::string("cuda") && num_gpu > 1) {
-    if (boosting != std::string("gbdt")) {
-      Log::Fatal("Multi-GPU training (num_gpu=%d > 1) is only supported with boosting=gbdt, "
-                 "not boosting=%s; set num_gpu=1.",
-                 num_gpu, boosting.c_str());
-    }
-    if (data_sample_strategy == std::string("goss")) {
-      Log::Fatal("Multi-GPU training (num_gpu=%d > 1) is not supported with data_sample_strategy=goss; "
-                 "set num_gpu=1.",
-                 num_gpu);
-    }
+  if (task == TaskType::kTrain) {
+    CheckMultiGPUBoostingSupport();
   }
 
   if (bagging_by_query && data_sample_strategy != std::string("bagging")) {
@@ -1159,6 +1150,21 @@ void Config::CheckParamConflict(const std::unordered_map<std::string, std::strin
     aft_loss_distribution = dist_lower;
   }
   CheckSharedParams();
+}
+
+void Config::CheckMultiGPUBoostingSupport() const {
+  if (device_type == std::string("cuda") && num_gpu > 1) {
+    if (boosting != std::string("gbdt")) {
+      Log::Fatal("Multi-GPU training (num_gpu=%d > 1) is only supported with boosting=gbdt, "
+                 "not boosting=%s; set num_gpu=1.",
+                 num_gpu, boosting.c_str());
+    }
+    if (data_sample_strategy == std::string("goss")) {
+      Log::Fatal("Multi-GPU training (num_gpu=%d > 1) is not supported with data_sample_strategy=goss; "
+                 "set num_gpu=1.",
+                 num_gpu);
+    }
+  }
 }
 
 void Config::CheckSharedParams() const {
