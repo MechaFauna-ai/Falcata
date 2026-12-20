@@ -1867,19 +1867,36 @@ void CUDARegressionMAPELoss::LaunchRenewTreeOutputCUDAKernel(
       0.5);
 }
 
+const double* CUDARegressionMAPELoss::LaunchConvertOutputCUDAKernel(
+    const data_size_t num_data, const double* input, double* output) const {
+  if (!sqrt_ || num_data <= 0) {
+    return input;
+  }
+  const int num_blocks = CUDABlockCount(num_data, GET_GRADIENTS_BLOCK_SIZE_REGRESSION);
+  ConvertOutputCUDAKernel_Regression<<<num_blocks, GET_GRADIENTS_BLOCK_SIZE_REGRESSION>>>(sqrt_, num_data, input, output);
+  return output;
+}
+
 template <bool USE_WEIGHT>
 __global__ void GetGradientsKernel_RegressionGamma(
     const double* cuda_scores, const label_t* cuda_labels, const label_t* cuda_weights,
     const data_size_t num_data, score_t* cuda_out_gradients, score_t* cuda_out_hessians) {
   const data_size_t i = static_cast<data_size_t>(blockIdx.x * blockDim.x + threadIdx.x);
   if (i < num_data) {
-    const double exp_score = exp(-cuda_scores[i]);
-    const double label_exp = static_cast<double>(cuda_labels[i]) * exp_score;
     if (USE_WEIGHT) {
       const double w = static_cast<double>(cuda_weights[i]);
+      if (w == 0.0) {
+        cuda_out_gradients[i] = static_cast<score_t>(0.0);
+        cuda_out_hessians[i] = static_cast<score_t>(0.0);
+        return;
+      }
+      const double exp_score = exp(-cuda_scores[i]);
+      const double label_exp = static_cast<double>(cuda_labels[i]) * exp_score;
       cuda_out_gradients[i] = static_cast<score_t>((1.0 - label_exp) * w);
       cuda_out_hessians[i] = static_cast<score_t>(label_exp * w);
     } else {
+      const double exp_score = exp(-cuda_scores[i]);
+      const double label_exp = static_cast<double>(cuda_labels[i]) * exp_score;
       cuda_out_gradients[i] = static_cast<score_t>(1.0 - label_exp);
       cuda_out_hessians[i] = static_cast<score_t>(label_exp);
     }
@@ -1902,6 +1919,9 @@ void CUDARegressionGammaLoss::LaunchGetGradientsKernel(const double* score, scor
 
 const double* CUDARegressionGammaLoss::LaunchConvertOutputCUDAKernel(
     const data_size_t num_data, const double* input, double* output) const {
+  if (num_data <= 0) {
+    return output;
+  }
   const int num_blocks = CUDABlockCount(num_data, GET_GRADIENTS_BLOCK_SIZE_REGRESSION);
   ConvertOutputCUDAKernel_Regression_Poisson<<<num_blocks, GET_GRADIENTS_BLOCK_SIZE_REGRESSION>>>(num_data, input, output);
   return output;
@@ -1914,14 +1934,26 @@ __global__ void GetGradientsKernel_RegressionTweedie(
     score_t* cuda_out_gradients, score_t* cuda_out_hessians) {
   const data_size_t i = static_cast<data_size_t>(blockIdx.x * blockDim.x + threadIdx.x);
   if (i < num_data) {
+    double w = 1.0;
+    if (USE_WEIGHT) {
+      w = static_cast<double>(cuda_weights[i]);
+      if (w == 0.0) {
+        cuda_out_gradients[i] = static_cast<score_t>(0.0);
+        cuda_out_hessians[i] = static_cast<score_t>(0.0);
+        return;
+      }
+    }
     const double s = cuda_scores[i];
-    const double exp_1_score = exp((1.0 - rho) * s);
     const double exp_2_score = exp((2.0 - rho) * s);
     const double y = static_cast<double>(cuda_labels[i]);
-    const double g = -y * exp_1_score + exp_2_score;
-    const double h = -y * (1.0 - rho) * exp_1_score + (2.0 - rho) * exp_2_score;
+    double g = exp_2_score;
+    double h = (2.0 - rho) * exp_2_score;
+    if (y != 0.0) {
+      const double exp_1_score = exp((1.0 - rho) * s);
+      g -= y * exp_1_score;
+      h -= y * (1.0 - rho) * exp_1_score;
+    }
     if (USE_WEIGHT) {
-      const double w = static_cast<double>(cuda_weights[i]);
       cuda_out_gradients[i] = static_cast<score_t>(g * w);
       cuda_out_hessians[i] = static_cast<score_t>(h * w);
     } else {
@@ -1947,6 +1979,9 @@ void CUDARegressionTweedieLoss::LaunchGetGradientsKernel(const double* score, sc
 
 const double* CUDARegressionTweedieLoss::LaunchConvertOutputCUDAKernel(
     const data_size_t num_data, const double* input, double* output) const {
+  if (num_data <= 0) {
+    return output;
+  }
   const int num_blocks = CUDABlockCount(num_data, GET_GRADIENTS_BLOCK_SIZE_REGRESSION);
   ConvertOutputCUDAKernel_Regression_Poisson<<<num_blocks, GET_GRADIENTS_BLOCK_SIZE_REGRESSION>>>(num_data, input, output);
   return output;

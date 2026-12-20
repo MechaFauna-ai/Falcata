@@ -119,7 +119,7 @@ params = {
 ```
 
 !!! note "CUDA constraint limits"
-    On `device_type="cuda"`, `monotone_constraints_method` supports `"basic"` and `"intermediate"` (with both quantized and non-quantized gradients, plus `monotone_penalty`), and all CEGB options including `cegb_penalty_feature_lazy` are GPU-native. Use `device_type="cpu"` if you need `monotone_constraints_method="advanced"`.
+    On `device_type="cuda"`, `monotone_constraints_method` supports `"basic"` and `"intermediate"` (with both quantized and non-quantized gradients, plus `monotone_penalty`), and all CEGB options including `cegb_penalty_feature_lazy` are GPU-native on single-GPU training. Use `device_type="cpu"` if you need `monotone_constraints_method="advanced"` or `forcedsplits_filename` combined with `"intermediate"`. Note that `quant_train_renew_leaf=True` logs a warning and retains quantized leaf values under `"intermediate"` or `"basic"` with `post_prune_gamma > 0`, and `cegb_penalty_feature_lazy` / `mape` require single-GPU (`num_gpu=1`).
 
 ### Interaction Constraints
 

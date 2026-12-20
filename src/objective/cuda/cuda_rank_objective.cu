@@ -1000,7 +1000,7 @@ __global__ void RankAddPositionBiasKernel(const double* scores, const data_size_
   }
 }
 
-// Deterministic per-position accumulation (1 block per position id) for moderate position counts.
+// Deterministic per-position accumulation (1 block per position id).
 __global__ void RankAccumPositionBiasDerivsDeterministicKernel(
     const data_size_t* positions, const score_t* lambdas, const score_t* hessians,
     const data_size_t num_data, double* first_deriv, double* second_deriv, int* counts) {
@@ -1008,8 +1008,8 @@ __global__ void RankAccumPositionBiasDerivsDeterministicKernel(
   double local_g1 = 0.0;
   double local_g2 = 0.0;
   int local_cnt = 0;
-  for (data_size_t i = static_cast<data_size_t>(threadIdx.x); i < num_data;
-       i += static_cast<data_size_t>(blockDim.x)) {
+  for (int64_t i = static_cast<int64_t>(threadIdx.x); i < static_cast<int64_t>(num_data);
+       i += static_cast<int64_t>(blockDim.x)) {
     if (positions[i] == pos_id) {
       local_g1 -= static_cast<double>(lambdas[i]);
       local_g2 -= static_cast<double>(hessians[i]);
@@ -1074,7 +1074,7 @@ void CUDALambdarankNDCG::LaunchGetGradientsKernel(const double* score, score_t* 
   const double* effective_score = score;
   const bool use_positions = (num_position_ids_ > 0 && cuda_positions_ != nullptr);
   if (use_positions) {
-    RankAddPositionBiasKernel<<<(num_data_ + 255) / 256, 256>>>(
+    RankAddPositionBiasKernel<<<CUDABlockCount(num_data_, 256), 256>>>(
         score, cuda_positions_, cuda_pos_biases_.RawData(), num_data_, cuda_adjusted_scores_.RawData());
     effective_score = cuda_adjusted_scores_.RawData();
   }
@@ -1175,10 +1175,10 @@ void CUDALambdarankNDCG::LaunchGetGradientsKernel(const double* score, score_t* 
     }
   }
   if (cuda_weights_ != nullptr) {
-    LambdarankApplyWeightsKernel<<<(num_data_ + 255) / 256, 256>>>(cuda_weights_, num_data_, gradients, hessians);
+    LambdarankApplyWeightsKernel<<<CUDABlockCount(num_data_, 256), 256>>>(cuda_weights_, num_data_, gradients, hessians);
   }
   if (use_positions) {
-    if (num_position_ids_ <= 256) {
+    if (deterministic_ || num_position_ids_ <= 256) {
       RankAccumPositionBiasDerivsDeterministicKernel<<<num_position_ids_, 256>>>(
           cuda_positions_, gradients, hessians, num_data_,
           cuda_pos_first_deriv_.RawData(), cuda_pos_second_deriv_.RawData(), cuda_pos_counts_.RawData());
@@ -1189,11 +1189,11 @@ void CUDALambdarankNDCG::LaunchGetGradientsKernel(const double* score, score_t* 
           cuda_pos_second_deriv_.RawData(), 0, static_cast<size_t>(num_position_ids_) * sizeof(double)));
       CUDASUCCESS_OR_FATAL(cudaMemsetAsync(
           cuda_pos_counts_.RawData(), 0, static_cast<size_t>(num_position_ids_) * sizeof(int)));
-      RankAccumPositionBiasDerivsAtomicKernel<<<(num_data_ + 255) / 256, 256>>>(
+      RankAccumPositionBiasDerivsAtomicKernel<<<CUDABlockCount(num_data_, 256), 256>>>(
           cuda_positions_, gradients, hessians, num_data_,
           cuda_pos_first_deriv_.RawData(), cuda_pos_second_deriv_.RawData(), cuda_pos_counts_.RawData());
     }
-    RankUpdatePositionBiasStepKernel<<<(num_position_ids_ + 255) / 256, 256>>>(
+    RankUpdatePositionBiasStepKernel<<<CUDABlockCount(num_position_ids_, 256), 256>>>(
         cuda_pos_first_deriv_.RawData(), cuda_pos_second_deriv_.RawData(), cuda_pos_counts_.RawData(),
         num_position_ids_, learning_rate_, position_bias_regularization_, cuda_pos_biases_.RawData());
   }
@@ -1524,12 +1524,9 @@ void CUDARankXENDCG::LaunchGetGradientsKernel(const double* score, score_t* grad
   if (num_queries_ <= 0) {
     return;
   }
+  // RankXENDCG accepts position metadata for parity with CPU but does not update
+  // position bias factors (they remain zero), so raw scores pass through unchanged.
   const double* effective_score = score;
-  if (num_position_ids_ > 0 && cuda_positions_ != nullptr) {
-    RankAddPositionBiasKernel<<<(num_data_ + 255) / 256, 256>>>(
-        score, cuda_positions_, cuda_pos_biases_.RawData(), num_data_, cuda_adjusted_scores_.RawData());
-    effective_score = cuda_adjusted_scores_.RawData();
-  }
   if (max_items_in_query_aligned_ <= kRankXENDCGMaxBlockDim) {
     const int block_dim = std::max(static_cast<int>(WARPSIZE), max_items_in_query_aligned_);
     GetGradientsKernel_RankXENDCG_Register<1><<<num_queries_, block_dim>>>(
@@ -1561,7 +1558,7 @@ void CUDARankXENDCG::LaunchGetGradientsKernel(const double* score, score_t* grad
       hessians);
   }
   if (cuda_weights_ != nullptr) {
-    LambdarankApplyWeightsKernel<<<(num_data_ + 255) / 256, 256>>>(cuda_weights_, num_data_, gradients, hessians);
+    LambdarankApplyWeightsKernel<<<CUDABlockCount(num_data_, 256), 256>>>(cuda_weights_, num_data_, gradients, hessians);
   }
 }
 

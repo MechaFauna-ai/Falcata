@@ -838,6 +838,11 @@ class RegressionGammaLoss : public RegressionPoissonLoss {
     } else {
       #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static)
       for (data_size_t i = 0; i < num_data_; ++i) {
+        if (weights_[i] == 0.0) {
+          gradients[i] = static_cast<score_t>(0.0);
+          hessians[i] = static_cast<score_t>(0.0);
+          continue;
+        }
         double exp_score = std::exp(-score[i]);
         gradients[i] = static_cast<score_t>((1.0 - label_[i] * exp_score) * weights_[i]);
         hessians[i] = static_cast<score_t>(label_[i] * exp_score * weights_[i]);
@@ -869,20 +874,35 @@ class RegressionTweedieLoss: public RegressionPoissonLoss {
     if (weights_ == nullptr) {
       #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static)
       for (data_size_t i = 0; i < num_data_; ++i) {
-        double exp_1_score = std::exp((1 - rho_) * score[i]);
         double exp_2_score = std::exp((2 - rho_) * score[i]);
-        gradients[i] = static_cast<score_t>(-label_[i] * exp_1_score + exp_2_score);
-        hessians[i] = static_cast<score_t>(-label_[i] * (1 - rho_) * exp_1_score +
-          (2 - rho_) * exp_2_score);
+        double g = exp_2_score;
+        double h = (2 - rho_) * exp_2_score;
+        if (label_[i] != 0.0) {
+          double exp_1_score = std::exp((1 - rho_) * score[i]);
+          g -= label_[i] * exp_1_score;
+          h -= label_[i] * (1 - rho_) * exp_1_score;
+        }
+        gradients[i] = static_cast<score_t>(g);
+        hessians[i] = static_cast<score_t>(h);
       }
     } else {
       #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static)
       for (data_size_t i = 0; i < num_data_; ++i) {
-        double exp_1_score = std::exp((1 - rho_) * score[i]);
+        if (weights_[i] == 0.0) {
+          gradients[i] = static_cast<score_t>(0.0);
+          hessians[i] = static_cast<score_t>(0.0);
+          continue;
+        }
         double exp_2_score = std::exp((2 - rho_) * score[i]);
-        gradients[i] = static_cast<score_t>((-label_[i] * exp_1_score + exp_2_score) * weights_[i]);
-        hessians[i] = static_cast<score_t>((-label_[i] * (1 - rho_) * exp_1_score +
-          (2 - rho_) * exp_2_score) * weights_[i]);
+        double g = exp_2_score;
+        double h = (2 - rho_) * exp_2_score;
+        if (label_[i] != 0.0) {
+          double exp_1_score = std::exp((1 - rho_) * score[i]);
+          g -= label_[i] * exp_1_score;
+          h -= label_[i] * (1 - rho_) * exp_1_score;
+        }
+        gradients[i] = static_cast<score_t>(g * weights_[i]);
+        hessians[i] = static_cast<score_t>(h * weights_[i]);
       }
     }
   }

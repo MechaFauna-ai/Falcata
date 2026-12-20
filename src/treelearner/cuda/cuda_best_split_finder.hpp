@@ -813,7 +813,14 @@ class CUDABestSplitFinder {
                const std::vector<double>& cegb_penalty_feature_lazy,
                const double cegb_tradeoff,
                const double cegb_penalty_split,
-               const Dataset* train_data);
+               const Dataset* train_data,
+               const bool preserve_history = false);
+
+  void UpdateMonotoneConstraints(const Config* config);
+
+  void RefreshLeafSplitsDataIndices(CUDALeafSplitsStruct* leaf_splits,
+                                    const data_size_t* data_indices,
+                                    const data_size_t num_data_in_leaf);
 
   void MarkFeatureUsedInSplit(const int inner_feature_index);
 

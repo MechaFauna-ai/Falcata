@@ -616,6 +616,7 @@ void CUDABestSplitFinder::ResetConfig(const Config* config, const hist_t* cuda_h
 
   feature_contri_ = config->feature_contri;
   SetTaskFeaturePenalties();
+  UpdateMonotoneConstraints(config);
   CopyFromHostToCUDADevice<SplitFindTask>(cuda_split_find_tasks_.RawData(),
                                           split_find_tasks_.data(),
                                           split_find_tasks_.size(),
@@ -661,12 +662,31 @@ void CUDABestSplitFinder::ResetConfig(const Config* config, const hist_t* cuda_h
     LaunchInitCUDARandomKernel();
   }
 
-  // Re-init CEGB from the (possibly reset) config. CPU re-creates the CEGB object
-  // on a parameter reset (serial_tree_learner.cpp), so the per-model "used
-  // feature" accumulation and the device penalties must be re-derived here rather
-  // than carried over from the previous training.
+  // Re-derive CEGB penalties from the reset config while preserving per-model
+  // usage history (matching CPU CostEfficientGradientBoosting::Init, which keeps
+  // feature_used_in_data_ and is_feature_used_in_split_ across parameter resets).
   SetCEGB(config->cegb_penalty_feature_coupled, config->cegb_penalty_feature_lazy,
-          config->cegb_tradeoff, config->cegb_penalty_split, train_data_);
+          config->cegb_tradeoff, config->cegb_penalty_split, train_data_,
+          /*preserve_history=*/true);
+}
+
+void CUDABestSplitFinder::UpdateMonotoneConstraints(const Config* config) {
+  use_monotone_constraints_ = !config->monotone_constraints.empty();
+  monotone_constraints_.assign(num_features_, 0);
+  if (use_monotone_constraints_) {
+    for (int inner_feature_index = 0; inner_feature_index < num_features_; ++inner_feature_index) {
+      const int real_feature_index = train_data_->RealFeatureIndex(inner_feature_index);
+      monotone_constraints_[inner_feature_index] =
+          config->monotone_constraints[real_feature_index];
+    }
+  }
+  for (size_t task_index = 0; task_index < split_find_tasks_.size(); ++task_index) {
+    const int inner_fidx = split_find_tasks_[task_index].inner_feature_index;
+    split_find_tasks_[task_index].monotone_type =
+        (use_monotone_constraints_ && !split_find_tasks_[task_index].is_categorical)
+            ? monotone_constraints_[inner_fidx]
+            : 0;
+  }
 }
 
 void CUDABestSplitFinder::SetCEGB(
@@ -674,7 +694,8 @@ void CUDABestSplitFinder::SetCEGB(
   const std::vector<double>& cegb_penalty_feature_lazy,
   const double cegb_tradeoff,
   const double cegb_penalty_split,
-  const Dataset* train_data) {
+  const Dataset* train_data,
+  const bool preserve_history) {
   cegb_tradeoff_ = cegb_tradeoff;
   cegb_tradeoff_times_penalty_split_ = cegb_tradeoff * cegb_penalty_split;
   cegb_penalty_feature_coupled_ = cegb_penalty_feature_coupled;
@@ -693,6 +714,7 @@ void CUDABestSplitFinder::SetCEGB(
               !cegb_penalty_feature_coupled_.empty() ||
               cegb_has_lazy_;
   if (!cegb_use_) {
+    cegb_is_feature_used_in_split_.clear();
     cuda_cegb_lazy_bitset_.Clear();
     cuda_cegb_lazy_penalty_per_feature_.Clear();
     cuda_cegb_lazy_cost_smaller_.Clear();
@@ -706,18 +728,22 @@ void CUDABestSplitFinder::SetCEGB(
     const int inner_feature_index = split_find_tasks_[task_index].inner_feature_index;
     cegb_task_real_fidx_[task_index] = train_data->RealFeatureIndex(inner_feature_index);
   }
-  // is_feature_used_in_split_ accumulates over the WHOLE model (it is reset only
-  // here, at session init, never per tree -- mirroring the CPU path where
-  // CostEfficientGradientBoosting::Init() guards the clear with `if (!init_)` and
-  // BeforeTrain() only resets splits_per_leaf_). A feature pays its coupled penalty
-  // once, the first time it is used in any tree.
-  cegb_is_feature_used_in_split_.assign(num_features_, 0);
+  // Preserve coupled-feature usage history across parameter resets when shapes match.
+  const bool keep_coupled =
+      preserve_history &&
+      cegb_is_feature_used_in_split_.size() == static_cast<size_t>(num_features_);
+  if (!keep_coupled) {
+    cegb_is_feature_used_in_split_.assign(num_features_, 0);
+  }
   cegb_host_task_penalty_.assign(num_tasks_, 0.0);
   for (int task_index = 0; task_index < num_tasks_; ++task_index) {
     if (!cegb_penalty_feature_coupled_.empty()) {
-      const int real_fidx = cegb_task_real_fidx_[task_index];
-      cegb_host_task_penalty_[task_index] =
-        cegb_tradeoff_ * cegb_penalty_feature_coupled_[real_fidx];
+      const int inner_fidx = split_find_tasks_[task_index].inner_feature_index;
+      if (!cegb_is_feature_used_in_split_[inner_fidx]) {
+        const int real_fidx = cegb_task_real_fidx_[task_index];
+        cegb_host_task_penalty_[task_index] =
+            cegb_tradeoff_ * cegb_penalty_feature_coupled_[real_fidx];
+      }
     }
   }
   cuda_task_cegb_penalty_.Resize(static_cast<size_t>(num_tasks_));
@@ -726,11 +752,18 @@ void CUDABestSplitFinder::SetCEGB(
                                    cegb_host_task_penalty_.size(), __FILE__, __LINE__);
   if (cegb_has_lazy_) {
     const data_size_t num_data = train_data->num_data();
-    cegb_lazy_words_per_feature_ = (static_cast<size_t>(num_data) + 31u) / 32u;
-    const size_t total_words = static_cast<size_t>(num_features_) * cegb_lazy_words_per_feature_;
-    cuda_cegb_lazy_bitset_.Resize(total_words);
-    if (total_words > 0) {
-      SetCUDAMemory<uint32_t>(cuda_cegb_lazy_bitset_.RawData(), 0, total_words, __FILE__, __LINE__);
+    const size_t new_words_per_feature = (static_cast<size_t>(num_data) + 31u) / 32u;
+    const size_t total_words = static_cast<size_t>(num_features_) * new_words_per_feature;
+    const bool keep_lazy =
+        preserve_history &&
+        cegb_lazy_words_per_feature_ == new_words_per_feature &&
+        cuda_cegb_lazy_bitset_.Size() == total_words;
+    cegb_lazy_words_per_feature_ = new_words_per_feature;
+    if (!keep_lazy) {
+      cuda_cegb_lazy_bitset_.Resize(total_words);
+      if (total_words > 0) {
+        SetCUDAMemory<uint32_t>(cuda_cegb_lazy_bitset_.RawData(), 0, total_words, __FILE__, __LINE__);
+      }
     }
     std::vector<double> host_lazy_penalty(static_cast<size_t>(num_features_), 0.0);
     for (int f = 0; f < num_features_; ++f) {

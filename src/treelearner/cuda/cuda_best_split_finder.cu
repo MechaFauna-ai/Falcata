@@ -173,9 +173,10 @@ __global__ void MarkCEGBLazyFeatureUsedKernel(
     const data_size_t* leaf_data_indices,
     const data_size_t num_data_in_leaf,
     uint32_t* feature_bitset) {
-  const data_size_t i = static_cast<data_size_t>(blockIdx.x * blockDim.x + threadIdx.x);
-  if (i < num_data_in_leaf) {
-    const data_size_t row = (leaf_data_indices != nullptr) ? leaf_data_indices[i] : i;
+  const int64_t i = static_cast<int64_t>(blockIdx.x) * static_cast<int64_t>(blockDim.x) +
+                    static_cast<int64_t>(threadIdx.x);
+  if (i < static_cast<int64_t>(num_data_in_leaf)) {
+    const data_size_t row = (leaf_data_indices != nullptr) ? leaf_data_indices[i] : static_cast<data_size_t>(i);
     atomicOr(feature_bitset + (row >> 5), 1u << (row & 31));
   }
 }
@@ -190,36 +191,52 @@ void CUDABestSplitFinder::MarkCEGBLazyFeatureUsed(
   }
   uint32_t* bitset_ptr = cuda_cegb_lazy_bitset_.RawData() +
                          static_cast<size_t>(inner_feature_index) * cegb_lazy_words_per_feature_;
-  const int num_blocks = (num_data_in_leaf + 255) / 256;
+  const int num_blocks = CUDABlockCount(num_data_in_leaf, 256);
   MarkCEGBLazyFeatureUsedKernel<<<num_blocks, 256>>>(leaf_data_indices, num_data_in_leaf, bitset_ptr);
+}
+
+__global__ void RefreshLeafSplitsDataIndicesKernel(
+    CUDALeafSplitsStruct* leaf_splits,
+    const data_size_t* data_indices,
+    const data_size_t num_data_in_leaf) {
+  if (threadIdx.x == 0 && blockIdx.x == 0) {
+    leaf_splits->data_indices_in_leaf = data_indices;
+    leaf_splits->num_data_in_leaf = num_data_in_leaf;
+  }
+}
+
+void CUDABestSplitFinder::RefreshLeafSplitsDataIndices(
+    CUDALeafSplitsStruct* leaf_splits,
+    const data_size_t* data_indices,
+    const data_size_t num_data_in_leaf) {
+  RefreshLeafSplitsDataIndicesKernel<<<1, 1>>>(leaf_splits, data_indices, num_data_in_leaf);
 }
 
 __global__ void ComputeCEGBLazyCostKernel(
     const CUDALeafSplitsStruct* leaf_splits,
-    const data_size_t fallback_num_data,
     const uint32_t* lazy_bitset,
     const size_t words_per_feature,
     const double* lazy_penalty_per_feature,
     double* out_cost) {
   const int f = static_cast<int>(blockIdx.x);
   const double penalty = lazy_penalty_per_feature[f];
-  if (penalty == 0.0) {
+  const data_size_t cnt = leaf_splits->num_data_in_leaf;
+  if (penalty == 0.0 || cnt <= 0) {
     if (threadIdx.x == 0) {
       out_cost[f] = 0.0;
     }
     return;
   }
   const data_size_t* leaf_indices = leaf_splits->data_indices_in_leaf;
-  const data_size_t cnt = (leaf_splits->num_data_in_leaf > 0) ? leaf_splits->num_data_in_leaf : fallback_num_data;
   const uint32_t* bitset_f = lazy_bitset + static_cast<size_t>(f) * words_per_feature;
-  int local_unused = 0;
-  for (data_size_t i = static_cast<data_size_t>(threadIdx.x); i < cnt;
-       i += static_cast<data_size_t>(blockDim.x)) {
-    const data_size_t row = (leaf_indices != nullptr) ? leaf_indices[i] : i;
-    local_unused += static_cast<int>(((bitset_f[row >> 5] >> (row & 31)) & 1u) == 0u);
+  int64_t local_unused = 0;
+  for (int64_t i = static_cast<int64_t>(threadIdx.x); i < static_cast<int64_t>(cnt);
+       i += static_cast<int64_t>(blockDim.x)) {
+    const data_size_t row = (leaf_indices != nullptr) ? leaf_indices[i] : static_cast<data_size_t>(i);
+    local_unused += static_cast<int64_t>(((bitset_f[row >> 5] >> (row & 31)) & 1u) == 0u);
   }
-  __shared__ int shared_buf[WARPSIZE];
-  const int total_unused = ShuffleReduceSum<int>(local_unused, shared_buf, blockDim.x);
+  __shared__ int64_t shared_buf[WARPSIZE];
+  const int64_t total_unused = ShuffleReduceSum<int64_t>(local_unused, shared_buf, blockDim.x);
   if (threadIdx.x == 0) {
     out_cost[f] = penalty * static_cast<double>(total_unused);
   }
@@ -227,14 +244,14 @@ __global__ void ComputeCEGBLazyCostKernel(
 
 void CUDABestSplitFinder::LaunchComputeCEGBLazyCostKernel(
     const CUDALeafSplitsStruct* leaf_splits,
-    const data_size_t num_data_in_leaf,
+    const data_size_t /*num_data_in_leaf*/,
     double* out_cost,
     cudaStream_t stream) {
   if (!cegb_has_lazy_ || num_features_ <= 0) {
     return;
   }
   ComputeCEGBLazyCostKernel<<<num_features_, 256, 0, stream>>>(
-      leaf_splits, num_data_in_leaf, cuda_cegb_lazy_bitset_.RawDataReadOnly(),
+      leaf_splits, cuda_cegb_lazy_bitset_.RawDataReadOnly(),
       cegb_lazy_words_per_feature_, cuda_cegb_lazy_penalty_per_feature_.RawDataReadOnly(), out_cost);
 }
 

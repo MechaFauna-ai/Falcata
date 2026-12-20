@@ -75,17 +75,17 @@ Dataset construction (`flc.Dataset(X, label=y)`) and per-tree feature access are
 
 ### Native GPU Objectives
 
-The following objectives compute gradients, hessians, and score updates directly on the GPU — with fused min/max reductions for quantized training (`grad_minmax_fuse`), lean reduced-FP64 exponentials with exact-rounding certification (`gradient_fp64_lean`, `softmax_fp64_lean`), and O(N) radix-select leaf renewal for L1/Quantile losses:
+The following objectives compute gradients, hessians, and score updates directly on the GPU — with fused min/max reductions for quantized training (`grad_minmax_fuse`), lean reduced-FP64 exponentials with exact-rounding certification (`gradient_fp64_lean`, `softmax_fp64_lean`), and O(N) radix-select leaf renewal for L1/Quantile/MAPE losses:
 
-- **Regression**: `regression` (L2), `regression_l1` (L1), `huber`, `fair`, `poisson`, `quantile`, `multi_regression`
-- **Classification**: `binary`, `focal` / `binary_focal` / `focal_loss`, `multiclass`, `multiclassova`
-- **Ranking**: `lambdarank`, `rank_xendcg`
+- **Regression**: `regression` (L2), `regression_l1` (L1), `huber`, `fair`, `poisson`, `quantile`, `mape`, `gamma`, `tweedie`, `multi_regression`
+- **Classification**: `binary`, `focal` / `binary_focal` / `focal_loss`, `cross_entropy`, `cross_entropy_lambda`, `multiclass`, `multiclassova`
+- **Ranking**: `lambdarank` (including GPU position debiasing via `Dataset(..., position=...)`), `rank_xendcg`
 
 ### Host-Gradient Objectives (Trees Still Grown on GPU)
 
 The following objectives compute gradients on the CPU and transfer them to the GPU for tree construction:
 
-- `mape`, `gamma`, `tweedie`, `cross_entropy`, `cross_entropy_lambda`, and custom Python/C objectives (`objective="custom"`).
+- Custom Python/C objectives (`objective="custom"` / `objective="none"`).
 - In addition, `data_sample_strategy="goss"` always evaluates gradients through the host objective path before tree growth.
 
 Evaluation metrics including `rmse`/`l2`, `l1`, `binary_logloss`, `binary_focal`, `binary_error`, `poisson`, `multi_logloss`, `multi_error`, and `multi_rmse` evaluate directly on device memory without copying prediction arrays back to the host.

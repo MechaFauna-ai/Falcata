@@ -92,6 +92,10 @@ class CUDALambdaRankObjectiveInterface : public CUDAObjectiveInterface<HOST_OBJE
     this->cuda_labels_ = metadata.cuda_metadata()->cuda_label();
     cuda_query_boundaries_ = metadata.cuda_metadata()->cuda_query_boundaries();
     cuda_positions_ = metadata.cuda_metadata()->cuda_positions();
+    if (this->num_position_ids_ > 0 && cuda_positions_ == nullptr) {
+      Log::Fatal("Dataset has position metadata (%d unique positions) but CUDA positions buffer is null.",
+                 this->num_position_ids_);
+    }
     if (this->num_position_ids_ > 0 && cuda_positions_ != nullptr) {
       cuda_pos_biases_.Resize(static_cast<size_t>(this->num_position_ids_));
       SetCUDAMemory<label_t>(cuda_pos_biases_.RawData(), 0, static_cast<size_t>(this->num_position_ids_),

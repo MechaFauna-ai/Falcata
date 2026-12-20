@@ -4240,10 +4240,13 @@ class Dataset:
             Dataset with set position.
         """
         self.position = position
-        if self._handle is not None and position is not None:
-            position = _list_to_1d_numpy(data=position, dtype=np.int32, name="position")
-            self.set_field("position", position)
-            self.position = self.get_field("position")  # original values can be modified at cpp side
+        if self._handle is not None:
+            if position is not None:
+                position = _list_to_1d_numpy(data=position, dtype=np.int32, name="position")
+                self.set_field("position", position)
+                self.position = self.get_field("position")  # original values can be modified at cpp side
+            else:
+                self.set_field("position", None)
         return self
 
     def get_feature_name(self) -> List[str]:

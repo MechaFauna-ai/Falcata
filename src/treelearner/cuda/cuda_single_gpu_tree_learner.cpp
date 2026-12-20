@@ -8136,7 +8136,17 @@ double CUDASingleGPUTreeLearner::ComputeMonotonePenaltyFactor(
 }
 
 void CUDASingleGPUTreeLearner::RecomputeBestSplitForMonotoneLeaf(CUDATree* tree, const int leaf_index) {
-  const CUDALeafSplitsStruct* leaf_struct = monotone_leaf_splits_cache_.RawDataReadOnly() + leaf_index;
+  // Refresh the cached leaf descriptor's row-index pointer and count from the
+  // authoritative partition arrays (classic partitioning initially pointed it
+  // into scratch memory that later splits overwrite) and restore this leaf's
+  // per-node feature mask (e.g. interaction_constraints) before re-searching.
+  CUDALeafSplitsStruct* leaf_struct_mut = monotone_leaf_splits_cache_.RawData() + leaf_index;
+  cuda_best_split_finder_->RefreshLeafSplitsDataIndices(
+      leaf_struct_mut,
+      cuda_data_partition_->cuda_data_indices() + leaf_data_start_[leaf_index],
+      leaf_num_data_[leaf_index]);
+  SelectFeatureByNode(tree, leaf_index, -1);
+  const CUDALeafSplitsStruct* leaf_struct = leaf_struct_mut;
   const data_size_t global_n = (nccl_communicator_ == nullptr) ? leaf_num_data_[leaf_index] : global_num_data_in_leaf_[leaf_index];
   const double sum_hess = leaf_sum_hessians_[leaf_index];
   const bool below_max_depth = (GrowthMaxDepth() <= 0 || GrowthLeafDepth(tree, leaf_index) < GrowthMaxDepth());
@@ -8399,6 +8409,13 @@ void CUDASingleGPUTreeLearner::ResetTrainingData(
     cuda_histogram_constructor_->cuda_hist(),
     train_data,
     share_state_->feature_hist_offsets());
+  cuda_best_split_finder_->SetCEGB(
+    config_->cegb_penalty_feature_coupled,
+    config_->cegb_penalty_feature_lazy,
+    config_->cegb_tradeoff,
+    config_->cegb_penalty_split,
+    train_data,
+    /*preserve_history=*/false);
   SyncHistFP32();
   cuda_smaller_leaf_splits_->Resize(num_data_);
   cuda_larger_leaf_splits_->Resize(num_data_);
@@ -10563,6 +10580,8 @@ void CUDASingleGPUTreeLearner::RenewDiscretizedTreeLeaves(CUDATree* cuda_tree) {
   if (use_monotone_intermediate_ || (use_monotone_constraints_ && config_->post_prune_gamma > 0.0)) {
     // Keep the strictly monotone quantized leaf values when intermediate bounds
     // or post-pruning remapped leaves are active.
+    Log::Warning("quant_train_renew_leaf=true is skipped on CUDA when using intermediate monotone constraints "
+                 "or monotone constraints with post_prune_gamma > 0; retaining strictly monotone quantized leaf values.");
     return;
   }
   cuda_data_partition_->ReduceLeafGradStat(

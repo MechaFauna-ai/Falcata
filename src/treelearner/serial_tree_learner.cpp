@@ -212,7 +212,7 @@ void SerialTreeLearner::ResetTrainingDataInner(const Dataset* train_data,
   ordered_gradients_.resize(num_data_);
   ordered_hessians_.resize(num_data_);
   if (cegb_ != nullptr) {
-    cegb_->Init();
+    cegb_->ResetForNewData();
   }
 }
 

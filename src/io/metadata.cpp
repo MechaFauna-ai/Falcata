@@ -178,6 +178,19 @@ void Metadata::Init(const Metadata& fullset, const data_size_t* used_indices, da
   } else {
     num_queries_ = 0;
   }
+  if (!fullset.positions_.empty()) {
+    positions_ = std::vector<data_size_t>(num_used_indices);
+    num_positions_ = num_used_indices;
+    position_ids_ = fullset.position_ids_;
+#pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static, 512) if (num_used_indices >= 1024)
+    for (data_size_t i = 0; i < num_used_indices; ++i) {
+      positions_[i] = fullset.positions_[used_indices[i]];
+    }
+  } else {
+    positions_.clear();
+    position_ids_.clear();
+    num_positions_ = 0;
+  }
 }
 
 void Metadata::PartitionLabel(const std::vector<data_size_t>& used_indices) {
@@ -687,6 +700,7 @@ void Metadata::SetPosition(const data_size_t* positions, data_size_t len) {
   // save to nullptr
   if (positions == nullptr || len == 0) {
     positions_.clear();
+    position_ids_.clear();
     num_positions_ = 0;
 #ifdef USE_CUDA
     if (cuda_metadata_ != nullptr) {

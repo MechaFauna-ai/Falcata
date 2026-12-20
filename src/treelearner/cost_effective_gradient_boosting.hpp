@@ -24,7 +24,7 @@ namespace Falcata {
 class CostEfficientGradientBoosting {
  public:
   explicit CostEfficientGradientBoosting(const SerialTreeLearner* tree_learner)
-      : init_(false), tree_learner_(tree_learner) {}
+      : init_(false), num_data_(0), num_features_(0), tree_learner_(tree_learner) {}
   static bool IsEnable(const Config* config) {
     if (config->cegb_tradeoff >= 1.0f && config->cegb_penalty_split <= 0.0f &&
         config->cegb_penalty_feature_coupled.empty() &&
@@ -35,13 +35,23 @@ class CostEfficientGradientBoosting {
     }
   }
 
+  void ResetForNewData() {
+    init_ = false;
+    num_data_ = 0;
+    num_features_ = 0;
+    feature_used_in_data_.clear();
+    is_feature_used_in_split_.clear();
+    Init();
+  }
+
   void Init() {
     auto train_data = tree_learner_->train_data_;
     const size_t num_splits = static_cast<size_t>(tree_learner_->config_->num_leaves) * train_data->num_features();
-    if (!init_) {
+    const bool data_shape_changed =
+        !init_ || num_data_ != tree_learner_->num_data_ || num_features_ != train_data->num_features();
+    if (data_shape_changed) {
       splits_per_leaf_.resize(num_splits);
-      is_feature_used_in_split_.clear();
-      is_feature_used_in_split_.resize(train_data->num_features());
+      is_feature_used_in_split_.assign(train_data->num_features(), false);
     } else if (splits_per_leaf_.size() < num_splits) {
       // a reset_parameter that raised num_leaves calls Init() again: the per-leaf split cache must cover the new
       // leaves, which DeltaGain indexes by leaf (heap-buffer-overflow)
@@ -62,11 +72,13 @@ class CostEfficientGradientBoosting {
             "cegb_penalty_feature_lazy should be the same size as feature "
             "number.");
       }
-      if (!init_) {
+      if (data_shape_changed || feature_used_in_data_.empty()) {
         feature_used_in_data_ = Common::EmptyBitset(static_cast<size_t>(train_data->num_features()) *
                                                     static_cast<size_t>(tree_learner_->num_data_));
       }
     }
+    num_data_ = tree_learner_->num_data_;
+    num_features_ = train_data->num_features();
     init_ = true;
   }
 
@@ -170,6 +182,8 @@ class CostEfficientGradientBoosting {
     return total;
   }
   bool init_;
+  data_size_t num_data_;
+  int num_features_;
   const SerialTreeLearner* tree_learner_;
   std::vector<SplitInfo> splits_per_leaf_;
   std::vector<bool> is_feature_used_in_split_;
