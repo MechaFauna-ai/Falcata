@@ -141,6 +141,10 @@ class GBDT : public GBDTBase {
                  other_gbdt->objective_function_->ToString().c_str(), objective_function_->ToString().c_str());
     }
 
+    // Ensure any pending lazy model_shrink_rate factors are materialized on both boosters before copying trees.
+    FlushLazyShrinkage();
+    other_gbdt->FlushLazyShrinkage();
+
     // tmp move to other vector
     auto original_models = std::move(models_);
     models_ = std::vector<std::unique_ptr<Tree>>();
@@ -157,10 +161,12 @@ class GBDT : public GBDTBase {
     }
     num_iteration_for_pred_ = static_cast<int>(models_.size()) / num_tree_per_iteration_;
     ValidateLeafValueDimensions();
+    ResetLazyShrinkage();
     InvalidateFlatForest();
   }
 
   void ShuffleModels(int start_iter, int end_iter) override {
+    FlushLazyShrinkage();
     int total_iter = static_cast<int>(models_.size()) / num_tree_per_iteration_;
     start_iter = std::max(0, start_iter);
     if (end_iter <= 0) {
@@ -187,6 +193,7 @@ class GBDT : public GBDTBase {
         models_.push_back(std::move(new_tree));
       }
     }
+    ResetLazyShrinkage();
     InvalidateFlatForest();
   }
 
@@ -701,6 +708,9 @@ class GBDT : public GBDTBase {
           "save_model(..., with_stats=True) (or format='txt').");
     }
     if (is_pred_contrib) {
+      // Flush any deferred lazy model_shrink_rate scaling BEFORE acquiring instance_mutex_
+      // and initializing TreeSHAP caches (Tree::Shrinkage/AddBias invalidate SHAP caches).
+      FlushLazyShrinkage();
       std::lock_guard<std::mutex> lock(instance_mutex_);
       // The first contribution prediction computes every tree's depth (a depth read from a model file is not
       // trusted). Later ones compute it for the trees added since (further training, a merge), which have none:
@@ -719,6 +729,7 @@ class GBDT : public GBDTBase {
   }
 
   inline double GetLeafValue(int tree_idx, int leaf_idx) const override {
+    FlushLazyShrinkage();
     CHECK(tree_idx >= 0 && static_cast<size_t>(tree_idx) < models_.size());
     CHECK(leaf_idx >= 0 && leaf_idx < models_[tree_idx]->num_leaves());
     if (models_[tree_idx]->leaf_value_dim() > 1) {
@@ -731,6 +742,7 @@ class GBDT : public GBDTBase {
   }
 
   inline void SetLeafValue(int tree_idx, int leaf_idx, double val) override {
+    FlushLazyShrinkage();
     CHECK(tree_idx >= 0 && static_cast<size_t>(tree_idx) < models_.size());
     CHECK(leaf_idx >= 0 && leaf_idx < models_[tree_idx]->num_leaves());
     if (models_[tree_idx]->leaf_value_dim() > 1) {
@@ -864,8 +876,36 @@ class GBDT : public GBDTBase {
   /*! \brief Apply per-iteration model_shrink_rate to existing trees and score updaters. */
   double ApplyModelShrinkage();
 
-  /*! \brief Scale existing trees and score updaters by factor. */
+  /*! \brief Scale existing trees (lazily in O(1) log-space) and score updaters by factor.
+   *  Must set has_pending_lazy_shrink_ BEFORE calling InvalidateFlatForest() so concurrent
+   *  flat-forest builders always observe pending shrinkage. */
   void ScaleExistingModel(double factor);
+
+  /*! \brief Materialize any deferred lazy model_shrink_rate scaling onto stored trees (thread-safe).
+   *  Acquires instance_mutex_ (non-recursive); callers MUST NOT hold instance_mutex_. */
+  void FlushLazyShrinkage() const;
+
+  /*! \brief Reset lazy shrinkage tracking to identity after direct model replacement. */
+  inline void ResetLazyShrinkage() {
+    lazy_log_scale_ = 0.0;
+    tree_birth_log_scale_.assign(models_.size(), 0.0);
+    has_pending_lazy_shrink_.store(false, std::memory_order_release);
+  }
+
+  /*! \brief Append a trained tree to models_ while recording its birth log-scale for lazy shrinkage. */
+  inline void PushModelTree(std::unique_ptr<Tree> tree) {
+    CHECK_EQ(tree_birth_log_scale_.size(), models_.size());
+    models_.push_back(std::move(tree));
+    tree_birth_log_scale_.push_back(lazy_log_scale_);
+  }
+
+  /*! \brief Remove the last tree from models_ while keeping tree_birth_log_scale_ aligned. */
+  inline void PopModelTree() {
+    CHECK(!models_.empty());
+    CHECK_EQ(tree_birth_log_scale_.size(), models_.size());
+    models_.pop_back();
+    tree_birth_log_scale_.pop_back();
+  }
   /*!
   * \brief Print eval result and check early stopping
   */
@@ -1119,6 +1159,14 @@ class GBDT : public GBDTBase {
   std::vector<double> boost_from_average_bias_;
   /*! \brief Per-committed-iteration model shrinkage factors (for exact rollback and early-stopping recovery). */
   std::vector<double> shrink_factors_;
+  /*! \brief Owning CUDA device ordinal for CUDATree kernels launched during deferred flushes. */
+  int cuda_device_id_ = 0;
+  /*! \brief Whether lazy per-tree shrinkage factors need materialization before reading models_. */
+  mutable std::atomic<bool> has_pending_lazy_shrink_{false};
+  /*! \brief Cumulative log scale factor applied to existing trees since the last FlushLazyShrinkage(). */
+  mutable double lazy_log_scale_ = 0.0;
+  /*! \brief Value of lazy_log_scale_ when each tree in models_ was added; effective scale is exp(lazy_log_scale_ - tree_birth_log_scale_[i]). */
+  mutable std::vector<double> tree_birth_log_scale_;
   /*! \brief Shrinkage rate for one iteration */
   double shrinkage_rate_;
   /*! \brief Number of loaded initial models */

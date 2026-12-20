@@ -265,16 +265,23 @@ class LambdarankNDCG : public RankingObjective {
 
   void UpdatePositionBiasFactors(const score_t* lambdas, const score_t* hessians) const override {
     /// get number of threads
-    int num_threads = OMP_NUM_THREADS();
+    const int num_threads = OMP_NUM_THREADS();
+    const size_t n_pos = static_cast<size_t>(std::max<data_size_t>(num_position_ids_, 0));
+    const size_t n_thr = static_cast<size_t>(std::max<int>(num_threads, 1));
+    if (n_pos > 0 && n_thr > std::numeric_limits<size_t>::max() / n_pos) {
+      Log::Fatal("Position bias buffer size overflow (num_position_ids=%d, num_threads=%d)",
+                 num_position_ids_, num_threads);
+    }
+    const size_t buf_len = n_pos * n_thr;
     // create per-thread buffers for first and second derivatives of utility w.r.t. position bias factors
-    std::vector<double> bias_first_derivatives(num_position_ids_ * num_threads, 0.0);
-    std::vector<double> bias_second_derivatives(num_position_ids_ * num_threads, 0.0);
-    std::vector<int> instance_counts(num_position_ids_ * num_threads, 0);
+    std::vector<double> bias_first_derivatives(buf_len, 0.0);
+    std::vector<double> bias_second_derivatives(buf_len, 0.0);
+    std::vector<int> instance_counts(buf_len, 0);
     #pragma omp parallel for schedule(guided) num_threads(num_threads)
     for (data_size_t i = 0; i < num_data_; i++) {
       // get thread ID
-      const int tid = omp_get_thread_num();
-      size_t offset = static_cast<size_t>(positions_[i] + tid * num_position_ids_);
+      const size_t tid = static_cast<size_t>(omp_get_thread_num());
+      const size_t offset = tid * n_pos + static_cast<size_t>(positions_[i]);
       // accumulate first derivatives of utility w.r.t. position bias factors, for each position
       bias_first_derivatives[offset] -= lambdas[i];
       // accumulate second derivatives of utility w.r.t. position bias factors, for each position
@@ -288,7 +295,7 @@ class LambdarankNDCG : public RankingObjective {
       int instance_count = 0;
       // aggregate derivatives from per-thread buffers
       for (int tid = 0; tid < num_threads; tid++) {
-        size_t offset = static_cast<size_t>(i + tid * num_position_ids_);
+        const size_t offset = static_cast<size_t>(tid) * n_pos + static_cast<size_t>(i);
         bias_first_derivative += bias_first_derivatives[offset];
         bias_second_derivative += bias_second_derivatives[offset];
         instance_count += instance_counts[offset];

@@ -112,6 +112,7 @@ void GBDT::WriteModelJsonHeader(std::ostream* str_buf) const {
 }
 
 std::string GBDT::DumpModel(int start_iteration, int num_iteration, int feature_importance_type) const {
+  FlushLazyShrinkage();
   std::stringstream str_buf;
   Common::C_stringstream(str_buf);
 
@@ -205,6 +206,7 @@ std::string GBDT::DumpModel(int start_iteration, int num_iteration, int feature_
 }
 
 std::string GBDT::DumpSingleTree(int tree_index) const {
+  FlushLazyShrinkage();
   if (tree_index < 0 || static_cast<size_t>(tree_index) >= models_.size()) {
     Log::Fatal("Tree index %d is out of range (num_trees=%zu)", tree_index, models_.size());
   }
@@ -255,6 +257,7 @@ void GBDT::TreesToDataFrame(int start_iteration,
                             int64_t cat_threshold_buf_len,
                             const TreeDataFrameBuffers& bufs,
                             uint32_t* out_flags) const {
+  FlushLazyShrinkage();
   const auto model_range = ClampModelIterationRange(
       models_.size(), num_tree_per_iteration_, start_iteration, num_iteration);
   const int start_model = model_range.first;
@@ -392,6 +395,7 @@ void GBDT::GetSplitThresholds(int start_iteration,
 }
 
 std::string GBDT::ModelToIfElse(int num_iteration) const {
+  FlushLazyShrinkage();
   if (cat_ctr_pool_ != nullptr) {
     Log::Fatal("if-else model export does not support embedded CatCTR pools. "
                "Use native Falcata prediction instead.");
@@ -639,6 +643,7 @@ bool GBDT::SaveModelToIfElse(int num_iteration, const char* filename) const {
 }
 
 std::string GBDT::SaveModelToString(int start_iteration, int num_iteration, int feature_importance_type) const {
+  FlushLazyShrinkage();
   auto append_joined_strings = [](const std::vector<std::string>& strs, std::string* out) {
     for (size_t i = 0; i < strs.size(); ++i) {
       if (i > 0) {
@@ -1123,6 +1128,7 @@ bool GBDT::LoadModelFromString(const char* buffer, size_t len) {
     p += std::min(tree_boundaries[num_trees], last_tree_end);
   }
   ValidateLeafValueDimensions();
+  ResetLazyShrinkage();
   InvalidateFlatForest();
   num_iteration_for_pred_ = static_cast<int>(models_.size()) / num_tree_per_iteration_;
   num_init_iteration_ = num_iteration_for_pred_;
@@ -1280,6 +1286,11 @@ std::string GBDT::FormatLoadedParameter() const {
 
 std::unique_ptr<Boosting> GBDT::Clone(int start_iteration, int num_iteration) const {
   CHECK_GT(num_tree_per_iteration_, 0);
+  // Hold instance_mutex_ so a concurrent FlushLazyShrinkage() cannot mutate models_ or
+  // tree_birth_log_scale_ while we read them. Do NOT flush the source before cloning:
+  // computing prefix scale directly in log-space from unmaterialized trees avoids
+  // floating-point cancellation and MaybeRoundToZero loss under long-patience early stopping.
+  std::lock_guard<std::mutex> lock(instance_mutex_);
   std::unique_ptr<GBDT> cloned(new GBDT());
   cloned->num_data_ = 0;
   cloned->start_iteration_for_pred_ = 0;
@@ -1326,44 +1337,52 @@ std::unique_ptr<Boosting> GBDT::Clone(int start_iteration, int num_iteration) co
   const int num_trees = std::max(0, end_model - start_model);
   cloned->models_.resize(static_cast<size_t>(num_trees));
 
-  OMP_INIT_EX();
-  #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static) if (num_trees >= 64)
-  for (int i = 0; i < num_trees; ++i) {
-    OMP_LOOP_EX_BEGIN();
-    cloned->models_[static_cast<size_t>(i)] =
-        models_[static_cast<size_t>(start_model + i)]->Clone();
-    OMP_LOOP_EX_END();
-  }
-  OMP_THROW_EX();
-
-  // If cloning a prefix [0, end_iter) of a model trained with model_shrink_rate > 0
-  // (e.g. Python early stopping restoring best_iteration), undo shrinkage applied after end_iter.
+  // Compute the target log-scale for the cloned range directly in log-space:
+  // if cloning a prefix [0, end_iter) of a model trained with model_shrink_rate > 0
+  // (e.g. Python early stopping restoring best_iteration), subtract the discarded tail's log-shrink.
+  double target_log_scale = lazy_log_scale_;
   if (start_model == 0 && !shrink_factors_.empty() && num_trees > 0 && num_tree_per_iteration_ > 0) {
     const int end_iter = end_model / num_tree_per_iteration_;
     const int total_recorded = static_cast<int>(shrink_factors_.size());
     if (end_iter > 0 && end_iter < total_recorded) {
-      double tail_shrink = 1.0;
+      double tail_log_shrink = 0.0;
       for (int it = end_iter; it < total_recorded; ++it) {
-        tail_shrink *= shrink_factors_[static_cast<size_t>(it)];
-      }
-      if (tail_shrink != 1.0 && tail_shrink > 0.0) {
-        const double inv_scale = 1.0 / tail_shrink;
-        for (auto& tree : cloned->models_) {
-          tree->Shrinkage(inv_scale);
+        const double f = shrink_factors_[static_cast<size_t>(it)];
+        if (f > 0.0 && f != 1.0) {
+          tail_log_shrink += std::log(f);
         }
-        const int num_outputs = NumOutputPerIteration();
-        for (int cur_tree_id = 0; cur_tree_id < num_outputs; ++cur_tree_id) {
-          if (cur_tree_id < static_cast<int>(boost_from_average_bias_.size()) &&
-              cur_tree_id < static_cast<int>(cloned->models_.size())) {
-            const double bias = boost_from_average_bias_[cur_tree_id];
-            if (std::fabs(bias) > kEpsilon) {
-              cloned->models_[cur_tree_id]->AddBias(bias * (1.0 - inv_scale));
-            }
-          }
+      }
+      target_log_scale -= tail_log_shrink;
+    }
+  }
+  const int num_outputs = NumOutputPerIteration();
+
+  OMP_INIT_EX();
+  #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static) if (num_trees >= 64)
+  for (int i = 0; i < num_trees; ++i) {
+    OMP_LOOP_EX_BEGIN();
+    const size_t src_idx = static_cast<size_t>(start_model + i);
+    auto copy = models_[src_idx]->Clone();
+    const double birth = (src_idx < tree_birth_log_scale_.size()) ? tree_birth_log_scale_[src_idx] : 0.0;
+    const double log_ratio = target_log_scale - birth;
+    if (log_ratio != 0.0) {
+      if (log_ratio > 709.0) {
+        Log::Fatal("Clone prefix restoration overflow: model was already materialized and tail shrinkage "
+                   "cannot be inverted (log_ratio=%g).", log_ratio);
+      }
+      const double ratio = std::exp(log_ratio);
+      copy->Shrinkage(ratio);
+      if (src_idx < static_cast<size_t>(num_outputs) && src_idx < boost_from_average_bias_.size()) {
+        const double bias = boost_from_average_bias_[src_idx];
+        if (std::fabs(bias) > kEpsilon) {
+          copy->AddBias(bias * (1.0 - ratio));
         }
       }
     }
+    cloned->models_[static_cast<size_t>(i)] = std::move(copy);
+    OMP_LOOP_EX_END();
   }
+  OMP_THROW_EX();
 
   // Preserve source output layout even when the cloned iteration range is empty
   // (e.g. a 0-tree or past-the-end slice of a vector-leaf model).
@@ -1374,6 +1393,7 @@ std::unique_ptr<Boosting> GBDT::Clone(int start_iteration, int num_iteration) co
   cloned->num_iteration_for_pred_ =
       static_cast<int>(cloned->models_.size()) / cloned->num_tree_per_iteration_;
   cloned->num_init_iteration_ = cloned->num_iteration_for_pred_;
+  cloned->ResetLazyShrinkage();
   cloned->iter_ = 0;
 
   return cloned;
@@ -1417,6 +1437,7 @@ std::unique_ptr<GBDT> GBDT::BuildFromTrainedTrees(
   model->num_iteration_for_pred_ =
       static_cast<int>(model->models_.size()) / model->num_tree_per_iteration_;
   model->num_init_iteration_ = model->num_iteration_for_pred_;
+  model->ResetLazyShrinkage();
   model->iter_ = 0;
   return model;
 }
@@ -1480,6 +1501,7 @@ std::unique_ptr<GBDT> GBDT::BuildMergedEnsemble(
   std::vector<size_t> member_tree_counts(static_cast<size_t>(K), 0);
   for (int k = 0; k < K; ++k) {
     CHECK_NOTNULL(members[k]);
+    members[k]->FlushLazyShrinkage();
     if (members[k]->leaf_value_dim_ != 1) {
       Log::Fatal("BuildMergedEnsemble requires scalar-leaf boosters (member %d has leaf_value_dim=%d).",
                  k, members[k]->leaf_value_dim_);
@@ -1678,6 +1700,7 @@ std::unique_ptr<GBDT> GBDT::BuildMergedEnsemble(
   merged->num_iteration_for_pred_ =
       static_cast<int>(merged->models_.size()) / merged->num_tree_per_iteration_;
   merged->num_init_iteration_ = merged->num_iteration_for_pred_;
+  merged->ResetLazyShrinkage();
   merged->iter_ = 0;
   return merged;
 }

@@ -244,8 +244,11 @@ void GBDT::Init(const Config* config, const Dataset* train_data, const Objective
   CheckPerFeatureParameters(*config, *train_data_);
   iter_ = 0;
   num_iteration_for_pred_ = 0;
+  FlushLazyShrinkage();
   boost_from_average_bias_.clear();
   shrink_factors_.clear();
+  ResetLazyShrinkage();
+  cuda_device_id_ = config->gpu_device_id >= 0 ? config->gpu_device_id : 0;
   max_feature_idx_ = 0;
   num_class_ = config->num_class;
   leaf_value_dim_ = 1;
@@ -457,6 +460,7 @@ void GBDT::AddValidDataset(const Dataset* valid_data,
     #endif  // USE_CUDA
     std::unique_ptr<ScoreUpdater>(new ScoreUpdater(valid_data, NumOutputPerIteration()));
   // update score
+  FlushLazyShrinkage();
   for (int i = 0; i < iter_; ++i) {
     for (int cur_tree_id = 0; cur_tree_id < num_tree_per_iteration_; ++cur_tree_id) {
       auto curr_tree = (i + num_init_iteration_) * num_tree_per_iteration_ + cur_tree_id;
@@ -673,10 +677,92 @@ void GBDT::ApplyLangevinNoise(score_t* gradients) {
   }
 }
 
-void GBDT::ScaleExistingModel(const double factor) {
-  for (auto& tree : models_) {
-    tree->Shrinkage(factor);
+namespace {
+
+#ifdef USE_CUDA
+class ScopedGBDTCUDADeviceGuard {
+ public:
+  explicit ScopedGBDTCUDADeviceGuard(int target_device) : prev_device_(-1), switched_(false) {
+    int cur = -1;
+    if (cudaGetDevice(&cur) == cudaSuccess) {
+      prev_device_ = cur;
+    }
+    if (cur != target_device) {
+      CUDASUCCESS_OR_FATAL(cudaSetDevice(target_device));
+      switched_ = true;
+    }
   }
+  ~ScopedGBDTCUDADeviceGuard() noexcept {
+    if (switched_ && prev_device_ >= 0) {
+      (void)cudaSetDevice(prev_device_);
+    }
+  }
+  ScopedGBDTCUDADeviceGuard(const ScopedGBDTCUDADeviceGuard&) = delete;
+  ScopedGBDTCUDADeviceGuard& operator=(const ScopedGBDTCUDADeviceGuard&) = delete;
+
+ private:
+  int prev_device_;
+  bool switched_;
+};
+#endif  // USE_CUDA
+
+}  // namespace
+
+void GBDT::FlushLazyShrinkage() const {
+  if (!has_pending_lazy_shrink_.load(std::memory_order_acquire)) {
+    return;
+  }
+  std::lock_guard<std::mutex> lock(instance_mutex_);
+  if (!has_pending_lazy_shrink_.load(std::memory_order_relaxed)) {
+    return;
+  }
+  const size_t n_models = models_.size();
+  CHECK_EQ(tree_birth_log_scale_.size(), n_models);
+  const int num_outputs = NumOutputPerIteration();
+  bool has_cuda_tree = false;
+  for (size_t i = 0; i < n_models; ++i) {
+    if (models_[i]->is_cuda_tree()) {
+      has_cuda_tree = true;
+      break;
+    }
+  }
+  #ifdef USE_CUDA
+  std::unique_ptr<ScopedGBDTCUDADeviceGuard> cuda_guard;
+  if (has_cuda_tree) {
+    cuda_guard.reset(new ScopedGBDTCUDADeviceGuard(cuda_device_id_));
+  }
+  #else
+  (void)has_cuda_tree;
+  #endif  // USE_CUDA
+  for (size_t i = 0; i < n_models; ++i) {
+    const double log_ratio = lazy_log_scale_ - tree_birth_log_scale_[i];
+    if (log_ratio != 0.0) {
+      if (log_ratio > 709.0) {
+        Log::Fatal("Lazy model_shrink_rate materialization overflow (log_ratio=%g).", log_ratio);
+      }
+      const double ratio = std::exp(log_ratio);
+      models_[i]->Shrinkage(ratio);
+      if (i < static_cast<size_t>(num_outputs) &&
+          i < boost_from_average_bias_.size()) {
+        const double bias = boost_from_average_bias_[i];
+        if (std::fabs(bias) > kEpsilon) {
+          models_[i]->AddBias(bias * (1.0 - ratio));
+        }
+      }
+    }
+  }
+  #ifdef USE_CUDA
+  if (has_cuda_tree) {
+    CUDASUCCESS_OR_FATAL(cudaGetLastError());
+  }
+  #endif  // USE_CUDA
+  tree_birth_log_scale_.assign(n_models, 0.0);
+  lazy_log_scale_ = 0.0;
+  has_pending_lazy_shrink_.store(false, std::memory_order_release);
+}
+
+void GBDT::ScaleExistingModel(const double factor) {
+  CHECK_GT(factor, 0.0);
   const int num_outputs = NumOutputPerIteration();
   for (int cur_tree_id = 0; cur_tree_id < num_outputs; ++cur_tree_id) {
     if (train_score_updater_ != nullptr) {
@@ -690,7 +776,6 @@ void GBDT::ScaleExistingModel(const double factor) {
       const double bias = boost_from_average_bias_[cur_tree_id];
       if (std::fabs(bias) > kEpsilon) {
         const double delta_bias = bias * (1.0 - factor);
-        models_[cur_tree_id]->AddBias(delta_bias);
         if (train_score_updater_ != nullptr) {
           train_score_updater_->AddScore(delta_bias, cur_tree_id);
         }
@@ -699,6 +784,11 @@ void GBDT::ScaleExistingModel(const double factor) {
         }
       }
     }
+  }
+  if (!models_.empty() && factor != 1.0) {
+    CHECK_EQ(tree_birth_log_scale_.size(), models_.size());
+    lazy_log_scale_ += std::log(factor);
+    has_pending_lazy_shrink_.store(true, std::memory_order_release);
   }
   InvalidateFlatForest();
 }
@@ -743,6 +833,7 @@ double ObtainAutomaticInitialScore(const ObjectiveFunction* fobj, int class_id,
                                    const uint8_t* row_mult = nullptr);
 
 void GBDT::RefitTree(const int* tree_leaf_prediction, const size_t nrow, const size_t ncol) {
+  FlushLazyShrinkage();
 #ifdef USE_CUDA
   multiclass_trainer_.reset();
 #endif  // USE_CUDA
@@ -1053,9 +1144,16 @@ bool GBDT::TrainOneIter(const score_t* gradients, const score_t* hessians) {
 
 #ifdef USE_CUDA
   if (!custom_objective && MulticlassConcurrentUsable()) {
+    const bool was_first_iter = models_.empty();
     const bool done = TrainOneIterMulticlassConcurrent(gradients, hessians, &init_scores);
-    if (done && applied_shrink_factor != 1.0 && models_.size() >= static_cast<size_t>(num_tree_per_iteration_)) {
-      ScaleExistingModel(1.0 / applied_shrink_factor);
+    if (done) {
+      if (was_first_iter) {
+        shrink_factors_.push_back(applied_shrink_factor);
+      } else if (applied_shrink_factor != 1.0 && !models_.empty()) {
+        ScaleExistingModel(1.0 / applied_shrink_factor);
+      }
+    } else {
+      shrink_factors_.push_back(applied_shrink_factor);
     }
     return done;
   }
@@ -1161,7 +1259,7 @@ bool GBDT::TrainOneIter(const score_t* gradients, const score_t* hessians) {
     }
     // add model
     CheckLeafOutputsAreFinite(new_tree.get(), iter_, cur_tree_id);
-    models_.push_back(std::move(new_tree));
+    PushModelTree(std::move(new_tree));
   }
   InvalidateFlatForest();
 
@@ -1170,7 +1268,7 @@ bool GBDT::TrainOneIter(const score_t* gradients, const score_t* hessians) {
     Log::Warning("Stopped training because there are no more leaves that meet the split requirements");
     if (models_.size() > static_cast<size_t>(num_tree_per_iteration_)) {
       for (int cur_tree_id = 0; cur_tree_id < num_tree_per_iteration_; ++cur_tree_id) {
-        models_.pop_back();
+        PopModelTree();
       }
       if (applied_shrink_factor != 1.0) {
         ScaleExistingModel(1.0 / applied_shrink_factor);
@@ -1359,14 +1457,14 @@ bool GBDT::AddGrownRound() {
       new_tree->AsConstantTree(0, num_data_);
     }
     CheckLeafOutputsAreFinite(new_tree.get(), iter_, cur_tree_id);
-    models_.push_back(std::move(new_tree));
+    PushModelTree(std::move(new_tree));
   }
   InvalidateFlatForest();
   if (!should_continue) {
     InvalidateGradientBatch();
     Log::Warning("Stopped training because there are no more leaves that meet the split requirements");
     for (int cur_tree_id = 0; cur_tree_id < num_tree_per_iteration_; ++cur_tree_id) {
-      models_.pop_back();
+      PopModelTree();
     }
     return true;
   }
@@ -1465,6 +1563,10 @@ bool GBDT::TrainOneIterMulticlassConcurrent(const score_t* gradients, const scor
             config_->boost_from_average || (train_data_ != nullptr && train_data_->num_features() == 0);
         if (objective_function_ != nullptr && !already_boosted_from_avg && !train_score_updater_->has_init_score()) {
           (*init_scores)[cur_tree_id] = ObtainAutomaticInitialScore(objective_function_, cur_tree_id);
+          if (static_cast<int>(boost_from_average_bias_.size()) < num_tree_per_iteration_) {
+            boost_from_average_bias_.assign(static_cast<size_t>(num_tree_per_iteration_), 0.0);
+          }
+          boost_from_average_bias_[cur_tree_id] = (*init_scores)[cur_tree_id];
           train_score_updater_->AddScore((*init_scores)[cur_tree_id], cur_tree_id);
           for (auto& score_updater : valid_score_updater_) {
             score_updater->AddScore((*init_scores)[cur_tree_id], cur_tree_id);
@@ -1476,7 +1578,7 @@ bool GBDT::TrainOneIterMulticlassConcurrent(const score_t* gradients, const scor
       }
     }
     CheckLeafOutputsAreFinite(new_tree.get(), iter_, cur_tree_id);
-    models_.push_back(std::move(new_tree));
+    PushModelTree(std::move(new_tree));
   }
   InvalidateFlatForest();
 
@@ -1485,7 +1587,7 @@ bool GBDT::TrainOneIterMulticlassConcurrent(const score_t* gradients, const scor
     Log::Warning("Stopped training because there are no more leaves that meet the split requirements");
     if (models_.size() > static_cast<size_t>(num_tree_per_iteration_)) {
       for (int cur_tree_id = 0; cur_tree_id < num_tree_per_iteration_; ++cur_tree_id) {
-        models_.pop_back();
+        PopModelTree();
       }
     } else {
       ++iter_;
@@ -1570,14 +1672,14 @@ bool GBDT::VectorTrainOneIter() {
     new_tree->AsConstantTree(0, num_data_);
   }
   CheckLeafOutputsAreFinite(new_tree.get(), iter_, 0);
-  models_.push_back(std::move(new_tree));
+  PushModelTree(std::move(new_tree));
   InvalidateFlatForest();
 
   if (!should_continue) {
     InvalidateGradientBatch();
     Log::Warning("Stopped training because there are no more leaves that meet the split requirements");
     if (models_.size() > 1) {
-      models_.pop_back();
+      PopModelTree();
       if (applied_shrink_factor != 1.0) {
         ScaleExistingModel(1.0 / applied_shrink_factor);
       }
@@ -1597,9 +1699,33 @@ void GBDT::RollbackOneIter() {
     return;
   }
   InvalidateGradientBatch();
-  // reset score
+  CHECK_EQ(tree_birth_log_scale_.size(), models_.size());
+  const int num_outputs = NumOutputPerIteration();
+  // Reset score: materialize each departing tree at its current effective lazy scale
+  // in O(1) before subtracting (handles consecutive rollbacks after an intermediate flush).
   for (int cur_tree_id = 0; cur_tree_id < num_tree_per_iteration_; ++cur_tree_id) {
-    auto curr_tree = models_.size() - num_tree_per_iteration_ + cur_tree_id;
+    const size_t curr_tree = models_.size() - static_cast<size_t>(num_tree_per_iteration_) + static_cast<size_t>(cur_tree_id);
+    const double log_ratio = lazy_log_scale_ - tree_birth_log_scale_[curr_tree];
+    #ifdef USE_CUDA
+    std::unique_ptr<ScopedGBDTCUDADeviceGuard> cuda_guard;
+    if (models_[curr_tree]->is_cuda_tree()) {
+      cuda_guard.reset(new ScopedGBDTCUDADeviceGuard(cuda_device_id_));
+    }
+    #endif  // USE_CUDA
+    if (log_ratio != 0.0) {
+      if (log_ratio > 709.0) {
+        Log::Fatal("RollbackOneIter lazy shrinkage restoration overflow (log_ratio=%g).", log_ratio);
+      }
+      const double ratio = std::exp(log_ratio);
+      models_[curr_tree]->Shrinkage(ratio);
+      if (curr_tree < static_cast<size_t>(num_outputs) &&
+          curr_tree < boost_from_average_bias_.size()) {
+        const double bias = boost_from_average_bias_[curr_tree];
+        if (std::fabs(bias) > kEpsilon) {
+          models_[curr_tree]->AddBias(bias * (1.0 - ratio));
+        }
+      }
+    }
     models_[curr_tree]->Shrinkage(-1.0);
     train_score_updater_->AddScore(models_[curr_tree].get(), cur_tree_id);
     for (auto& score_updater : valid_score_updater_) {
@@ -1608,7 +1734,7 @@ void GBDT::RollbackOneIter() {
   }
   // remove model
   for (int cur_tree_id = 0; cur_tree_id < num_tree_per_iteration_; ++cur_tree_id) {
-    models_.pop_back();
+    PopModelTree();
   }
   --iter_;
   if (!shrink_factors_.empty()) {
@@ -1621,6 +1747,7 @@ void GBDT::RollbackOneIter() {
   if (iter_ == 0 && models_.empty()) {
     boost_from_average_bias_.clear();
     shrink_factors_.clear();
+    ResetLazyShrinkage();
   }
   InvalidateFlatForest();
 }
@@ -1637,33 +1764,29 @@ bool GBDT::EvalAndCheckEarlyStopping() {
               iter_, iter_ - early_stopping_round_);
     Log::Info("Output of best iteration round:\n%s", best_msg.c_str());
     InvalidateGradientBatch();
+    const int pop_iters = std::min(
+        early_stopping_round_, static_cast<int>(models_.size()) / num_tree_per_iteration_);
     // pop last early_stopping_round_ models
-    for (int i = 0; i < early_stopping_round_ * num_tree_per_iteration_; ++i) {
-      models_.pop_back();
+    for (int i = 0; i < pop_iters * num_tree_per_iteration_; ++i) {
+      PopModelTree();
     }
+    iter_ = std::max(0, iter_ - pop_iters);
     // Undo any model_shrink_rate factors applied during the discarded tail iterations
-    // so the returned best model reproduces its exact historical checkpoint.
-    double tail_shrink = 1.0;
-    for (int i = 0; i < early_stopping_round_ && !shrink_factors_.empty(); ++i) {
-      tail_shrink *= shrink_factors_.back();
+    // in log-space (no underflow) so the returned best model reproduces its exact historical checkpoint.
+    double tail_log_shrink = 0.0;
+    for (int i = 0; i < pop_iters && !shrink_factors_.empty(); ++i) {
+      const double f = shrink_factors_.back();
       shrink_factors_.pop_back();
-    }
-    if (tail_shrink != 1.0 && tail_shrink > 0.0 && !models_.empty()) {
-      const double inv_scale = 1.0 / tail_shrink;
-      for (auto& tree : models_) {
-        tree->Shrinkage(inv_scale);
-      }
-      const int num_outputs = NumOutputPerIteration();
-      for (int cur_tree_id = 0; cur_tree_id < num_outputs; ++cur_tree_id) {
-        if (cur_tree_id < static_cast<int>(boost_from_average_bias_.size()) &&
-            cur_tree_id < static_cast<int>(models_.size())) {
-          const double bias = boost_from_average_bias_[cur_tree_id];
-          if (std::fabs(bias) > kEpsilon) {
-            models_[cur_tree_id]->AddBias(bias * (1.0 - inv_scale));
-          }
-        }
+      if (f > 0.0 && f != 1.0) {
+        tail_log_shrink += std::log(f);
       }
     }
+    if (tail_log_shrink != 0.0 && !models_.empty()) {
+      CHECK_EQ(tree_birth_log_scale_.size(), models_.size());
+      lazy_log_scale_ -= tail_log_shrink;
+      has_pending_lazy_shrink_.store(true, std::memory_order_release);
+    }
+    FlushLazyShrinkage();
     InvalidateFlatForest();
   }
   return is_met_early_stopping;
@@ -1851,6 +1974,7 @@ void GBDT::PredictContribByMap(const std::unordered_map<int, double>& features,
 }
 
 void GBDT::PredictContribInRange(const double* features, double* output, const PredictRange& range) const {
+  FlushLazyShrinkage();
   if (leaf_value_dim_ > 1) {
     Log::Fatal("pred_contrib is not supported for vector-leaf models.");
   }
@@ -1869,6 +1993,7 @@ void GBDT::PredictContribInRange(const double* features, double* output, const P
 void GBDT::PredictContribByMapInRange(const std::unordered_map<int, double>& features,
                                       std::vector<std::unordered_map<int, double>>* output,
                                       const PredictRange& range) const {
+  FlushLazyShrinkage();
   if (leaf_value_dim_ > 1) {
     Log::Fatal("pred_contrib is not supported for vector-leaf models.");
   }
@@ -1948,6 +2073,7 @@ void GBDT::GetPredictAt(int data_idx, double* out_result, int64_t* out_len) {
 }
 
 double GBDT::GetUpperBoundValue() const {
+  FlushLazyShrinkage();
   if (leaf_value_dim_ > 1) {
     Log::Fatal("Upper-bound queries are not defined for vector-leaf models.");
   }
@@ -1959,6 +2085,7 @@ double GBDT::GetUpperBoundValue() const {
 }
 
 double GBDT::GetLowerBoundValue() const {
+  FlushLazyShrinkage();
   if (leaf_value_dim_ > 1) {
     Log::Fatal("Lower-bound queries are not defined for vector-leaf models.");
   }
@@ -2086,6 +2213,7 @@ void GBDT::ResetTrainingData(const Dataset* train_data, const ObjectiveFunction*
     #endif  // USE_CUDA
 
     // update score
+    FlushLazyShrinkage();
     for (int i = 0; i < iter_; ++i) {
       for (int cur_tree_id = 0; cur_tree_id < num_tree_per_iteration_; ++cur_tree_id) {
         auto curr_tree = (i + num_init_iteration_) * num_tree_per_iteration_ + cur_tree_id;

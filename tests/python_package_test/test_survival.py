@@ -349,10 +349,13 @@ def test_dataset_survival_apis_row_mult_and_validation_guards():
     sub.construct()
     assert sub.get_label_upper_bound() is None
 
-    # Binary Dataset save must fail loudly when label_upper_bound is present
+    # Binary Dataset save/load round-trips label_upper_bound cleanly (#951)
     with tempfile.TemporaryDirectory() as tmpdir:
-        with pytest.raises(flc.basic.FalcataError, match="label_upper_bound"):
-            ds.save_binary(str(Path(tmpdir) / "surv.bin"))
+        bin_path = str(Path(tmpdir) / "surv.bin")
+        ds.save_binary(bin_path)
+        ds_reloaded = flc.Dataset(bin_path, params={"verbose": -1}).construct()
+        np.testing.assert_array_equal(ds_reloaded.get_label_upper_bound(), y_hi)
+        np.testing.assert_array_equal(ds_reloaded.get_label(), y_lo)
 
     # AFT row_mult init score matches physically subsetted data
     mask = np.zeros(60, dtype=np.uint8)

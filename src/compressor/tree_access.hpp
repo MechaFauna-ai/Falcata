@@ -120,7 +120,10 @@ struct TreeAccess {
 
 /*! \brief Internal helper giving compressors direct access to GBDT models & metadata. */
 struct GBDTAccess {
-  static const std::vector<std::unique_ptr<Tree>>& Models(const GBDT& g) { return g.models_; }
+  static const std::vector<std::unique_ptr<Tree>>& Models(const GBDT& g) {
+    g.FlushLazyShrinkage();
+    return g.models_;
+  }
   static int MaxFeatureIdx(const GBDT& g) { return g.max_feature_idx_; }
   static int NumClass(const GBDT& g) { return g.num_class_; }
   static int NumTreePerIteration(const GBDT& g) { return g.num_tree_per_iteration_; }
@@ -162,6 +165,7 @@ struct GBDTAccess {
       out->objective_function_ = out->loaded_objective_.get();
     }
     out->models_ = std::move(trees);
+    out->ResetLazyShrinkage();
     out->num_init_iteration_ =
         static_cast<int>(out->models_.size()) / std::max(1, out->num_tree_per_iteration_);
     out->num_iteration_for_pred_ = out->num_init_iteration_;
