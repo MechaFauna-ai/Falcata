@@ -32,7 +32,7 @@ from .ensemble import (
     optimize_binary_threshold,
     select_and_merge_ensemble,
     select_ensemble_weights_cv,
-    select_multiclass_ensemble_weights_cv,
+    select_multiclass_ensemble_weights_cv_calibrated,
     train_fold_members,
 )
 from .feature_pool import FeaturePool
@@ -50,6 +50,7 @@ from .imbalance import (
 )
 from .libpath import _LIB
 from .oblique import ObliquePool, compute_missing_summary
+from .rff_kernel import RFFKernelModel
 
 __all__ = [
     "ModelSpec",
@@ -442,8 +443,46 @@ def _is_linear_spec(sp: "ModelSpec", base_params: Dict[str, Any]) -> bool:
     return False
 
 
+def _extract_numeric_for_rff(
+    X: Any,
+    num_cols: Sequence[Any],
+    promoted_vocabs: Optional[Dict[Any, List[Any]]] = None,
+) -> np.ndarray:
+    """Extract contiguous float32 numeric matrix for RFFKernelModel from DataFrame, ndarray, or sparse matrix."""
+    vocabs = promoted_vocabs or {}
+    if PANDAS_INSTALLED and isinstance(X, pd_DataFrame):
+        has_cat = any(str(X[c].dtype) == "category" for c in num_cols)
+        if not has_cat:
+            return np.ascontiguousarray(X[list(num_cols)].to_numpy(dtype=np.float32, na_value=np.nan))
+        cols_out: List[np.ndarray] = []
+        for c in num_cols:
+            s = X[c]
+            if str(s.dtype) == "category":
+                if c not in vocabs:
+                    raise FalcataError(f"Missing fitted category vocabulary for promoted column {c!r}.")
+                if list(s.cat.categories) != vocabs[c]:
+                    s = s.cat.set_categories(vocabs[c])
+                codes = s.cat.codes.to_numpy()
+                arr = codes.astype(np.float32, copy=True)
+                if len(codes) > 0:
+                    neg = codes < 0
+                    if neg.any():
+                        arr[neg] = np.nan
+                cols_out.append(arr)
+            else:
+                cols_out.append(s.to_numpy(dtype=np.float32, na_value=np.nan))
+        return np.ascontiguousarray(np.column_stack(cols_out), dtype=np.float32)
+    idx_list = [int(i) for i in num_cols]
+    if _is_scipy_spmatrix(X):
+        raise ValueError("RFFKernelModel requires dense numeric input; scipy.sparse matrices are not supported.")
+    arr = np.asarray(X)
+    if arr.ndim != 2:
+        raise ValueError(f"Expected 2-D input for RFF kernel prediction, got shape {arr.shape}")
+    return np.ascontiguousarray(arr[:, idx_list], dtype=np.float32)
+
+
 class _CompressedLinearHybrid:
-    """Picklable wrapper when compress() runs on a mixed linear_tree and/or log1p-target DiverseEnsemble."""
+    """Picklable wrapper when compress() runs on a mixed linear_tree, log1p-target, and/or RFF-kernel ensemble."""
 
     def __init__(
         self,
@@ -454,6 +493,11 @@ class _CompressedLinearHybrid:
         linear_booster: Optional[Booster] = None,
         linear_clip_bounds: Optional[Tuple[float, float]] = None,
         log_target_entries: Sequence[Tuple[Any, float, float, float, float]] = (),
+        rff_model: Optional[RFFKernelModel] = None,
+        rff_weight: float = 0.0,
+        rff_num_cols: Optional[Sequence[Any]] = None,
+        rff_n_raw_features: Optional[int] = None,
+        rff_promoted_vocabs: Optional[Dict[Any, List[Any]]] = None,
         fallback_intercept: float = 0.0,
     ) -> None:
         self.task = task
@@ -462,15 +506,27 @@ class _CompressedLinearHybrid:
         self.linear_booster = linear_booster
         self.linear_clip_bounds = linear_clip_bounds
         self.log_target_entries = list(log_target_entries)
+        self.rff_model = rff_model
+        self.rff_weight = float(rff_weight)
+        self.rff_num_cols = list(rff_num_cols) if rff_num_cols is not None else None
+        self.rff_n_raw_features = rff_n_raw_features
+        self.rff_promoted_vocabs = dict(rff_promoted_vocabs) if rff_promoted_vocabs is not None else {}
         self.fallback_intercept = float(fallback_intercept)
 
     def predict(self, X: Any, *, raw_score: bool = False, **kwargs: Any) -> np.ndarray:
         log_entries = getattr(self, "log_target_entries", ())
-        if log_entries or self.linear_booster is not None:
+        rff_m = getattr(self, "rff_model", None)
+        rff_w = float(getattr(self, "rff_weight", 0.0))
+        has_rff = rff_m is not None and rff_w != 0.0
+        if log_entries or self.linear_booster is not None or has_rff:
             ctx = (
-                "log1p-target regression models"
-                if log_entries and self.linear_booster is None
-                else "hybrid linear_tree/log1p models"
+                "RFF kernel hybrid models"
+                if has_rff and self.linear_booster is None and not log_entries
+                else (
+                    "log1p-target regression models"
+                    if log_entries and self.linear_booster is None and not has_rff
+                    else "hybrid linear_tree/log1p/RFF models"
+                )
             )
             _validate_hybrid_predict_kwargs(kwargs, context=ctx)
         lin_kw = {k: v for k, v in kwargs.items() if k in ("num_threads", "predict_disable_shape_check")}
@@ -487,6 +543,24 @@ class _CompressedLinearHybrid:
             z_hat = np.asarray(comp_log.predict(X, raw_score=True, **kwargs), dtype=np.float64)
             y_log_inv = w_log * (np.exp(np.clip(z_hat, z_lo, z_hi)) * smearing - 1.0)
             margin = y_log_inv if margin is None else (margin + y_log_inv)
+        if has_rff:
+            expected_raw = getattr(self, "rff_n_raw_features", None)
+            if (
+                expected_raw is not None
+                and hasattr(X, "shape")
+                and len(X.shape) == 2
+                and int(X.shape[1]) != expected_raw
+            ):
+                raise ValueError(
+                    f"The number of features in data ({int(X.shape[1])}) is not the same as it was in training data "
+                    f"({expected_raw})."
+                )
+            rff_cols = getattr(self, "rff_num_cols", None)
+            assert rff_cols is not None
+            assert rff_m is not None
+            X_rff = _extract_numeric_for_rff(X, rff_cols, getattr(self, "rff_promoted_vocabs", None))
+            rff_pred = rff_w * rff_m.predict(X_rff, raw_score=True, num_threads=kwargs.get("num_threads"))
+            margin = rff_pred if margin is None else (margin + rff_pred)
         if margin is None:
             n_rows = X.shape[0] if hasattr(X, "shape") else len(X)
             margin = np.full(n_rows, float(getattr(self, "fallback_intercept", 0.0)), dtype=np.float64)
@@ -1275,6 +1349,9 @@ class DiverseEnsemble:
         n_repeats: Union[int, str] = 1,
         sparse_pruning: Union[str, bool] = "auto",
         sparse_missing_threshold: float = 0.95,
+        rff_kernel: Union[str, bool] = False,
+        rff_n_features: int = 256,
+        multiclass_temperature: Union[str, bool] = "auto",
     ):
         if task not in ("binary", "regression", "multiclass"):
             raise ValueError(f"task must be 'binary', 'regression', or 'multiclass', got {task!r}")
@@ -1356,6 +1433,28 @@ class DiverseEnsemble:
         sparse_thr_f = float(sparse_missing_threshold)
         if not np.isfinite(sparse_thr_f) or not (0.0 < sparse_thr_f <= 1.0):
             raise ValueError(f"sparse_missing_threshold must be finite and in (0, 1], got {sparse_missing_threshold!r}")
+        if isinstance(rff_kernel, (bool, np.bool_)):
+            rff_kernel_norm: Union[str, bool] = bool(rff_kernel)
+        elif isinstance(rff_kernel, str) and rff_kernel == "auto":
+            rff_kernel_norm = "auto"
+        else:
+            raise ValueError(f"rff_kernel must be 'auto', True or False, got {rff_kernel!r}")
+        if rff_kernel_norm is True and task == "multiclass":
+            raise ValueError("rff_kernel=True is only supported for task='regression' or task='binary'")
+        if isinstance(rff_n_features, (bool, np.bool_)):
+            raise ValueError(f"rff_n_features must be an int in [8, 2048], got {rff_n_features!r}")
+        try:
+            parsed_rff_n = operator.index(rff_n_features)
+        except TypeError as exc:
+            raise ValueError(f"rff_n_features must be an int in [8, 2048], got {rff_n_features!r}") from exc
+        if not 8 <= parsed_rff_n <= 2048:
+            raise ValueError(f"rff_n_features must lie in [8, 2048], got {parsed_rff_n}")
+        if isinstance(multiclass_temperature, (bool, np.bool_)):
+            mc_temp_norm: Union[str, bool] = bool(multiclass_temperature)
+        elif isinstance(multiclass_temperature, str) and multiclass_temperature == "auto":
+            mc_temp_norm = "auto"
+        else:
+            raise ValueError(f"multiclass_temperature must be 'auto', True or False, got {multiclass_temperature!r}")
         if include_linear_trees not in ("auto", True, False):
             raise ValueError(f"include_linear_trees must be 'auto', True or False, got {include_linear_trees!r}")
         if meta_learner not in ("linear", "gbdt_residual", "auto"):
@@ -1440,8 +1539,19 @@ class DiverseEnsemble:
         self.n_repeats: Union[int, str] = parsed_n_repeats
         self.sparse_pruning: Union[str, bool] = sparse_pruning_norm
         self.sparse_missing_threshold: float = sparse_thr_f
+        self.rff_kernel: Union[str, bool] = rff_kernel_norm
+        self.rff_n_features: int = parsed_rff_n
+        self.multiclass_temperature: Union[str, bool] = mc_temp_norm
 
         self.specs_: List[ModelSpec] = []
+        self.rff_model_: Optional[RFFKernelModel] = None
+        self.rff_applied_: bool = False
+        self.rff_weight_: float = 0.0
+        self._rff_spec_idx_: Optional[int] = None
+        self._rff_num_cols: Optional[List[Any]] = None
+        self._rff_only_intercept_: float = 0.0
+        self.multiclass_temperature_: float = 1.0
+        self.multiclass_temperature_applied_: bool = False
         self.n_repeats_: int = 1
         self.repeated_cv_mode_: str = "single"
         self.repeated_fold_ids_: Optional[np.ndarray] = None
@@ -2201,6 +2311,36 @@ class DiverseEnsemble:
             n_orig_num = len(orig_num_cols)
         else:
             n_orig_num = 0
+
+        # Upfront validation for explicit rff_kernel=True before training any tree families.
+        rff_canon_obj_upfront = (
+            str(base_params.get("objective", "binary" if self.task == "binary" else "regression")).strip().lower()
+        )
+        rff_obj_ok_upfront = (
+            rff_canon_obj_upfront in ("binary", "binary_logloss")
+            if self.task == "binary"
+            else (
+                _canonical_reg_obj(rff_canon_obj_upfront) == "regression"
+                and not _parse_bool_param(base_params.get("reg_sqrt", False))
+                if self.task == "regression"
+                else False
+            )
+        )
+        if self.rff_kernel is True:
+            if not rff_obj_ok_upfront:
+                raise ValueError(
+                    "rff_kernel=True requires an identity-scale L2 regression objective (without reg_sqrt=True) "
+                    f"or binary logloss objective, got task={self.task!r}, objective={rff_canon_obj_upfront!r}."
+                )
+            if _is_scipy_spmatrix(X):
+                raise ValueError(
+                    "rff_kernel=True requires dense numeric features; scipy.sparse input is not supported."
+                )
+            if 1 + n_orig_num + self.rff_n_features > 4096:
+                raise ValueError(
+                    f"rff_kernel=True requires 1 + n_orig_num ({n_orig_num}) + rff_n_features "
+                    f"({self.rff_n_features}) <= 4096; reduce rff_n_features or set rff_kernel='auto'."
+                )
 
         profile = (
             imbalance_profile(y_arr, threshold=self.imbalance_threshold)
@@ -3220,12 +3360,134 @@ class DiverseEnsemble:
                         },
                         rep_idx,
                     )
+        self.rff_model_ = None
+        self.rff_applied_ = False
+        self.rff_weight_ = 0.0
+        self._rff_spec_idx_ = None
+        self._rff_num_cols = None
+        self._rff_only_intercept_ = 0.0
+        self.multiclass_temperature_ = 1.0
+        self.multiclass_temperature_applied_ = False
+
         train_total_s = time.perf_counter() - t_train_all
         train_raw_s = sum(float(self.family_stats_[si].get("train_s", 0.0)) for si in raw_indices)
         train_oblique_s = sum(float(self.family_stats_[si].get("train_s", 0.0)) for si in oblique_indices)
 
-        self.oof_raw_ = oof_raw
         sig_scale = float(self.base_params.get("sigmoid", 1.0)) if self.task == "binary" else 1.0
+        rff_fit_s = 0.0
+        rff_canon_obj = (
+            str(base_params.get("objective", "binary" if self.task == "binary" else "regression")).strip().lower()
+        )
+        rff_obj_ok = (
+            rff_canon_obj in ("binary", "binary_logloss")
+            if self.task == "binary"
+            else (
+                _canonical_reg_obj(rff_canon_obj) == "regression"
+                and not _parse_bool_param(base_params.get("reg_sqrt", False))
+                if self.task == "regression"
+                else False
+            )
+        )
+        if self.rff_kernel is True:
+            want_rff = (
+                self.task in ("regression", "binary")
+                and rff_obj_ok
+                and not _is_scipy_spmatrix(X)
+                and orig_num_cols is not None
+                and len(orig_num_cols) >= 1
+                and 1 + len(orig_num_cols) + self.rff_n_features <= 4096
+                and n_rows >= max(2, self.nfold_)
+            )
+        elif self.rff_kernel == "auto":
+            rff_max_rows = 25_000 if self.task == "binary" else 50_000
+            want_rff = (
+                self.specs_input is None
+                and self.task in ("regression", "binary")
+                and self.preset != "fast"
+                and not _is_scipy_spmatrix(X)
+                and orig_num_cols is not None
+                and 2 <= len(orig_num_cols) <= 64
+                and 50 <= n_rows <= rff_max_rows
+                and self.na_rate_ < 0.30
+                and rff_obj_ok
+            )
+        else:
+            want_rff = False
+
+        if want_rff and orig_num_cols is not None:
+            t_rff = time.perf_counter()
+            X_rff = _extract_numeric_for_rff(X, orig_num_cols, self._promoted_binary_cat_vocabs)
+            k_rff = (
+                min(self.rff_n_features, 128)
+                if (self.rff_kernel == "auto" and self.task == "binary" and n_rows > 10_000)
+                else self.rff_n_features
+            )
+            rff_nt = int(base_params.get("num_threads", 0) or 0)
+            rff_seed = self.seed + 31337
+            if self.repeated_cv_mode_ == "true_repeated" and len(fids_list) > 1:
+                rff_oof_acc = np.zeros(n_rows, dtype=np.float64)
+                rff_w_acc: Optional[np.ndarray] = None
+                rff_model_last: Optional[RFFKernelModel] = None
+                rff_rep_lams: List[float] = []
+                for fids_r in fids_list:
+                    m_r = RFFKernelModel(task=self.task, n_rff=k_rff, seed=rff_seed, num_threads=rff_nt).fit_cv(
+                        X_rff, y_arr, fids_r
+                    )
+                    assert m_r.oof_ is not None
+                    assert m_r.weights_ is not None
+                    rff_oof_acc += m_r.oof_ * inv_n_repeats
+                    rff_w_acc = (
+                        (m_r.weights_ * inv_n_repeats)
+                        if rff_w_acc is None
+                        else (rff_w_acc + m_r.weights_ * inv_n_repeats)
+                    )
+                    rff_rep_lams.append(float(m_r.best_lambda_))
+                    rff_model_last = m_r
+                assert rff_model_last is not None
+                assert rff_w_acc is not None
+                rff_model = rff_model_last
+                rff_model.weights_ = rff_w_acc
+                rff_model.oof_ = rff_oof_acc
+                rff_model.best_lambda_ = float(np.median(rff_rep_lams))
+                rff_model.cv_loss_ = _eval_oof_loss(rff_oof_acc, self.y_train_, task=self.task, space="raw")
+            else:
+                rff_model = RFFKernelModel(task=self.task, n_rff=k_rff, seed=rff_seed, num_threads=rff_nt).fit_cv(
+                    X_rff, y_arr, fids
+                )
+            rff_fit_s = float(time.perf_counter() - t_rff)
+            assert rff_model.oof_ is not None
+            assert rff_model.weights_ is not None
+            if np.all(np.isfinite(rff_model.oof_)) and np.all(np.isfinite(rff_model.weights_)):
+                rff_col = (
+                    (rff_model.oof_ / sig_scale) if (self.task == "binary" and sig_scale != 1.0) else rff_model.oof_
+                )
+                oof_raw = np.ascontiguousarray(np.column_stack([oof_raw, rff_col]), dtype=np.float64)
+                self._rff_spec_idx_ = m_total
+                self._rff_num_cols = list(orig_num_cols)
+                self.rff_model_ = rff_model
+                self.rff_applied_ = True
+                self.specs_.append(ModelSpec(name="rff_kernel", params={"model_type": "rff_kernel"}))
+                self.family_boosters_.append([])
+                self.family_stats_.append(
+                    {
+                        "name": "rff_kernel",
+                        "imbalance": "standard",
+                        "boosting": "rff_kernel",
+                        "extra_trees": False,
+                        "oblique": False,
+                        "linear_tree": False,
+                        "train_s": rff_fit_s,
+                        "trees_trained": 0,
+                        "effective_trees": 0,
+                        "trees_per_sec": 0.0,
+                        "peak_vram_mb": 0.0,
+                        "rff_n_features": int(k_rff),
+                        "rff_best_lambda": float(rff_model.best_lambda_),
+                    }
+                )
+                m_total += 1
+
+        self.oof_raw_ = oof_raw
         for si in range(m_total):
             fam_oof = oof_raw[:, si, :] if self.task == "multiclass" else (oof_raw[:, si] * sig_scale)
             self.family_stats_[si]["oof_metric"] = _eval_oof_loss(fam_oof, self.y_train_, task=self.task, space="raw")
@@ -3264,6 +3526,7 @@ class DiverseEnsemble:
             and self.repeated_cv_mode_ != "true_repeated"
             and self.linear_booster_ is None
             and not self.log_target_boosters_
+            and self.rff_weight_ == 0.0
             and l2_obj_ok
             and self.selection_ is not None
             and self.selection_.prediction_space == "raw"
@@ -3291,6 +3554,7 @@ class DiverseEnsemble:
             "train_raw_s": float(train_raw_s),
             "train_oblique_s": float(train_oblique_s),
             "train_total_s": float(train_total_s),
+            "rff_fit_s": float(rff_fit_s),
             "selector_s": float(self.selection_.fit_time_s) if self.selection_ is not None else 0.0,
             "l2_stacker_s": float(l2_fit_s),
             "compile_s": float(self.timings_.get("compile_s", 0.0)),
@@ -3547,6 +3811,10 @@ class DiverseEnsemble:
         self.class_intercepts_ = None
         self.log_target_boosters_ = []
         self._log_target_only_intercept = 0.0
+        self.rff_weight_ = 0.0
+        self._rff_only_intercept_ = 0.0
+        self.multiclass_temperature_ = 1.0
+        self.multiclass_temperature_applied_ = False
         selected_trees = 0
 
         if self.task == "multiclass":
@@ -3556,14 +3824,22 @@ class DiverseEnsemble:
                 )
             t0 = time.perf_counter()
             alpha_grid = tuple(alphas) if alphas is not None else (0.0, 1e-5, 1e-4, 1e-3, 1e-2, 1e-1, 1.0)
-            w_mc, cb_mc, best_alpha_mc, cv_loss_mc = select_multiclass_ensemble_weights_cv(
-                self.oof_raw_,
-                self.y_train_,
-                simplex=(method == "nn_logistic_simplex"),
-                alphas=alpha_grid,
-                fold_ids=self.fold_ids_,
-                fit_intercept=True,
+            use_mc_temp = self.multiclass_temperature is not False
+            mc_min_rel = 0.0 if self.multiclass_temperature is True else 1e-4
+            w_mc, cb_mc, best_alpha_mc, cv_loss_mc, mc_temp, mc_temp_applied = (
+                select_multiclass_ensemble_weights_cv_calibrated(
+                    self.oof_raw_,
+                    self.y_train_,
+                    simplex=(method == "nn_logistic_simplex"),
+                    alphas=alpha_grid,
+                    fold_ids=self.fold_ids_,
+                    fit_intercept=True,
+                    calibrate_temperature=use_mc_temp,
+                    min_rel_improve=mc_min_rel,
+                )
             )
+            self.multiclass_temperature_ = float(mc_temp)
+            self.multiclass_temperature_applied_ = bool(mc_temp_applied)
             dt_sel = float(time.perf_counter() - t0)
             res = SelectionResult(
                 method=method,
@@ -3632,9 +3908,13 @@ class DiverseEnsemble:
         has_linear_spec = any(_is_linear_spec(sp, self.base_params) for sp in self.specs_)
         has_mixed_linear = has_linear_spec and any(not _is_linear_spec(sp, self.base_params) for sp in self.specs_)
         has_log_target = any(sp.target_transform == "log1p" for sp in self.specs_)
+        rff_idx = getattr(self, "_rff_spec_idx_", None)
+        has_rff_candidate = self.rff_model_ is not None and rff_idx is not None
         # On regression, always split-merge when any linear_tree spec exists so linear-only
         # selections also receive the regression clip envelope and hybrid compress() path.
-        needs_split_merge = has_mixed_linear or has_log_target or (self.task == "regression" and has_linear_spec)
+        needs_split_merge = (
+            has_mixed_linear or has_log_target or (self.task == "regression" and has_linear_spec) or has_rff_candidate
+        )
 
         if method != "rank_mean":
             # Single-launch native C++ selection + binary threshold optimization + pruned Booster merge!
@@ -3719,6 +3999,12 @@ class DiverseEnsemble:
                     log_entries: List[Tuple[Booster, float, float, float, float]] = []
                     for idx, sp in enumerate(self.specs_):
                         wf = float(res.weights[idx])
+                        if has_rff_candidate and idx == rff_idx:
+                            if wf != 0.0:
+                                self.rff_weight_ = (
+                                    (wf / sig_scale) if (self.task == "binary" and sig_scale != 1.0) else wf
+                                )
+                            continue
                         if wf == 0.0 or not self.family_boosters_[idx]:
                             continue
                         if sp.target_transform == "log1p":
@@ -3828,6 +4114,8 @@ class DiverseEnsemble:
                             selected_trees += self.unified_booster_.num_trees()
                     elif log_entries:
                         self._log_target_only_intercept = folded_b
+                    elif self.rff_weight_ != 0.0:
+                        self._rff_only_intercept_ = folded_b
                     else:
                         # Intercept-only constant Booster (e.g., constant labels with split-merge families).
                         tmpl_bst = next((fb[0] for fb in self.family_boosters_ if fb), None)
@@ -3852,7 +4140,10 @@ class DiverseEnsemble:
             any_oblique = False
             for idx, sp in enumerate(self.specs_):
                 w = float(res.weights[idx])
-                if w == 0.0:
+                if has_rff_candidate and idx == rff_idx:
+                    self.rff_weight_ = w
+                    continue
+                if w == 0.0 or not self.family_boosters_[idx]:
                     continue
                 fam_merged = merge_boosters(
                     self.family_boosters_[idx],
@@ -3888,7 +4179,10 @@ class DiverseEnsemble:
         any_oblique = False
         for idx, sp in enumerate(self.specs_):
             w = float(res.weights[idx])
-            if w == 0.0:
+            if has_rff_candidate and idx == rff_idx:
+                self.rff_weight_ = w
+                continue
+            if w == 0.0 or not self.family_boosters_[idx]:
                 continue
             fam_merged = merge_boosters(
                 self.family_boosters_[idx],
@@ -3990,6 +4284,12 @@ class DiverseEnsemble:
                 "expm1/Duan-smearing output transform and cannot be merged into one flat additive Booster; "
                 "use DiverseEnsemble.predict(X) or set skewed_target=False for single-Booster export."
             )
+        if getattr(self, "rff_model_", None) is not None and float(getattr(self, "rff_weight_", 0.0)) != 0.0:
+            raise FalcataError(
+                "DiverseEnsemble selected the native RFF kernel candidate (rff_model_) alongside or instead of "
+                "trees and cannot be collapsed into a pure-tree Booster; use DiverseEnsemble.predict(X) or set "
+                "rff_kernel=False for single-Booster export."
+            )
         if self.selection_.prediction_space != "raw":
             raise FalcataError(
                 f"Selection method {self.selection_.method!r} operates in {self.selection_.prediction_space!r} "
@@ -4012,8 +4312,16 @@ class DiverseEnsemble:
         """Losslessly compress the compiled ensemble Booster using the specified compressor."""
         from .compressor import compress as _compress  # noqa: PLC0415
 
+        if self.selection_ is not None and self.selection_.prediction_space != "raw":
+            raise FalcataError(
+                f"Selection method {self.selection_.method!r} operates in {self.selection_.prediction_space!r} "
+                "space and cannot be compressed into a single additive Booster."
+            )
         lin_bst = getattr(self, "linear_booster_", None)
         log_bsts = list(getattr(self, "log_target_boosters_", ()))
+        rff_m = getattr(self, "rff_model_", None)
+        rff_w = float(getattr(self, "rff_weight_", 0.0))
+        has_rff = rff_m is not None and rff_w != 0.0
         if getattr(self, "l2_applied_", False) and getattr(self, "l2_booster_", None) is not None:
             assert self.l1_strided_booster_ is not None
             assert self._l2_surviving_weights is not None
@@ -4030,7 +4338,11 @@ class DiverseEnsemble:
                 l2_top_col_indices=self._l2_top_col_indices,
                 n_surviving=len(self._l2_surviving_indices),
             )
-        elif lin_bst is not None or log_bsts:
+        elif (
+            lin_bst is not None
+            or log_bsts
+            or (has_rff and self.selection_ is not None and self.selection_.prediction_space == "raw")
+        ):
             comp_primary = (
                 _compress(self.unified_booster_, method=method, **kwargs) if self.unified_booster_ is not None else None
             )
@@ -4039,6 +4351,11 @@ class DiverseEnsemble:
                 for lb, w_l, smear_l, zlo_l, zhi_l in log_bsts
             ]
             sig_scale = float(self.base_params.get("sigmoid", 1.0)) if self.task == "binary" else 1.0
+            fb_int = (
+                float(getattr(self, "_log_target_only_intercept", 0.0))
+                if log_bsts
+                else float(getattr(self, "_rff_only_intercept_", 0.0))
+            )
             self.compressed_model_ = _CompressedLinearHybrid(
                 task=self.task,
                 sig_scale=sig_scale,
@@ -4046,7 +4363,12 @@ class DiverseEnsemble:
                 linear_booster=lin_bst,
                 linear_clip_bounds=getattr(self, "_linear_clip_bounds_", None),
                 log_target_entries=comp_log_entries,
-                fallback_intercept=float(getattr(self, "_log_target_only_intercept", 0.0)),
+                rff_model=rff_m if has_rff else None,
+                rff_weight=rff_w if has_rff else 0.0,
+                rff_num_cols=getattr(self, "_rff_num_cols", None) if has_rff else None,
+                rff_n_raw_features=getattr(self, "_n_raw_features", None) if has_rff else None,
+                rff_promoted_vocabs=getattr(self, "_promoted_binary_cat_vocabs", None) if has_rff else None,
+                fallback_intercept=fb_int,
             )
         else:
             self.compressed_model_ = _compress(self, method=method, **kwargs)
@@ -4106,6 +4428,17 @@ class DiverseEnsemble:
         state.setdefault("log_target_boosters_", [])
         state.setdefault("_log_target_params", {})
         state.setdefault("_log_target_only_intercept", 0.0)
+        state.setdefault("rff_kernel", False)
+        state.setdefault("rff_n_features", 256)
+        state.setdefault("rff_model_", None)
+        state.setdefault("rff_applied_", False)
+        state.setdefault("rff_weight_", 0.0)
+        state.setdefault("_rff_spec_idx_", None)
+        state.setdefault("_rff_num_cols", None)
+        state.setdefault("_rff_only_intercept_", 0.0)
+        state.setdefault("multiclass_temperature", "auto")
+        state.setdefault("multiclass_temperature_", 1.0)
+        state.setdefault("multiclass_temperature_applied_", False)
         self.__dict__.update(state)
         if self.compressed_model_ is None and self.selection_ is not None:
             spec = getattr(self, "_compression_spec", None)
@@ -4171,13 +4504,20 @@ class DiverseEnsemble:
             unified = getattr(self, "unified_booster_", None)
             lin_bst = getattr(self, "linear_booster_", None)
             log_bsts = list(getattr(self, "log_target_boosters_", ()))
-            if unified is None and lin_bst is None and not log_bsts:
+            rff_m = getattr(self, "rff_model_", None)
+            rff_w = float(getattr(self, "rff_weight_", 0.0))
+            has_rff = rff_m is not None and rff_w != 0.0
+            if unified is None and lin_bst is None and not log_bsts and not has_rff:
                 return self._predict_legacy_raw(X, raw_score=raw_score, sig_scale=sig_scale, **kwargs)
-            if lin_bst is not None or log_bsts:
+            if lin_bst is not None or log_bsts or has_rff:
                 ctx = (
-                    "log1p-target regression models"
-                    if log_bsts and lin_bst is None
-                    else "hybrid linear_tree/log1p models"
+                    "RFF kernel hybrid models"
+                    if has_rff and lin_bst is None and not log_bsts
+                    else (
+                        "log1p-target regression models"
+                        if log_bsts and lin_bst is None and not has_rff
+                        else "hybrid linear_tree/log1p/RFF models"
+                    )
                 )
                 _validate_hybrid_predict_kwargs(kwargs, context=ctx)
                 margin_acc: Optional[np.ndarray] = None
@@ -4193,13 +4533,24 @@ class DiverseEnsemble:
                     z_hat = np.asarray(log_bst.predict(X, raw_score=True, **kwargs), dtype=np.float64)
                     y_inv = w_l * (np.exp(np.clip(z_hat, zlo_l, zhi_l)) * smear_l - 1.0)
                     margin_acc = y_inv if margin_acc is None else (margin_acc + y_inv)
+                if has_rff:
+                    self._validate_raw_input_width(X)
+                    rff_cols = getattr(self, "_rff_num_cols", None)
+                    assert rff_cols is not None
+                    assert rff_m is not None
+                    X_rff = _extract_numeric_for_rff(X, rff_cols, getattr(self, "_promoted_binary_cat_vocabs", None))
+                    rff_p = rff_w * rff_m.predict(X_rff, raw_score=True, num_threads=kwargs.get("num_threads"))
+                    margin_acc = rff_p if margin_acc is None else (margin_acc + rff_p)
+                fb_int = (
+                    float(getattr(self, "_log_target_only_intercept", 0.0))
+                    if log_bsts
+                    else float(getattr(self, "_rff_only_intercept_", 0.0))
+                )
                 if margin_acc is None:
                     n_pred = X.shape[0] if hasattr(X, "shape") else len(X)
-                    margin_acc = np.full(
-                        n_pred, float(getattr(self, "_log_target_only_intercept", 0.0)), dtype=np.float64
-                    )
+                    margin_acc = np.full(n_pred, fb_int, dtype=np.float64)
                 elif unified is None and lin_bst is None:
-                    margin_acc = margin_acc + float(getattr(self, "_log_target_only_intercept", 0.0))
+                    margin_acc = margin_acc + fb_int
                 return (
                     _stable_sigmoid(sig_scale * margin_acc) if (self.task == "binary" and not raw_score) else margin_acc
                 )
@@ -4284,6 +4635,21 @@ class DiverseEnsemble:
                         )
                     )
                     ws.append(w)
+        rff_m_prob = getattr(self, "rff_model_", None)
+        rff_w_prob = float(getattr(self, "rff_weight_", 0.0))
+        if rff_m_prob is not None and rff_w_prob != 0.0:
+            self._validate_raw_input_width(X)
+            rff_cols_prob = getattr(self, "_rff_num_cols", None)
+            assert rff_cols_prob is not None
+            X_rff_prob = _extract_numeric_for_rff(X, rff_cols_prob, getattr(self, "_promoted_binary_cat_vocabs", None))
+            cols.append(
+                rff_m_prob.predict(
+                    X_rff_prob,
+                    raw_score=(res.prediction_space == "rank"),
+                    num_threads=kwargs.get("num_threads"),
+                )
+            )
+            ws.append(rff_w_prob)
         if not cols:
             if res.prediction_space == "rank":
                 return np.full(len(X), 0.5, dtype=np.float64)

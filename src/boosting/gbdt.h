@@ -397,11 +397,7 @@ class GBDT : public GBDTBase {
   void CopyValidRawScores(int valid_idx, std::vector<double>* out_scores) const;
 
   /*! \brief Restrict the underlying tree learner to a subset of raw features (empty clears restriction). */
-  void SetAllowedFeatures(const std::vector<uint8_t>& allowed_raw_mask) {
-    if (tree_learner_ != nullptr) {
-      tree_learner_->SetAllowedFeatures(allowed_raw_mask);
-    }
-  }
+  virtual void SetAllowedFeatures(const std::vector<uint8_t>& allowed_raw_mask);
 
   /*!
   * \brief Get number of prediction for one data

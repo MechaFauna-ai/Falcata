@@ -1,0 +1,216 @@
+# coding: utf-8
+"""Thin Python wrapper for native C++ multi-scale Random Fourier Feature kernel models."""
+
+import ctypes
+from typing import Any, Optional, Sequence, Tuple
+
+import numpy as np
+
+from .basic import FalcataError, _safe_call
+from .libpath import _LIB
+
+__all__ = ["RFFKernelModel"]
+
+
+def _sigmoid_stable(z: np.ndarray) -> np.ndarray:
+    z_arr = np.asarray(z, dtype=np.float64)
+    out = np.empty_like(z_arr, dtype=np.float64)
+    pos = z_arr >= 0.0
+    out[pos] = 1.0 / (1.0 + np.exp(-z_arr[pos]))
+    ez = np.exp(z_arr[~pos])
+    out[~pos] = ez / (1.0 + ez)
+    return out
+
+
+class RFFKernelModel:
+    """Native C++ multi-scale Random Fourier Feature Kernel Ridge / Kernel Logistic model.
+
+    Maps numeric input features ``x`` through standardized linear skip connections plus
+    three RBF bandwidth scales ``{0.25, 1.0, 4.0} / D_active`` via deterministic SplitMix64
+    Random Fourier Features, solving CV-regularized Kernel Ridge (``task="regression"``) or
+    damped Newton-Cholesky Kernel Logistic Regression (``task="binary"``) natively in C++.
+    """
+
+    def __init__(
+        self,
+        *,
+        task: str = "regression",
+        n_rff: int = 256,
+        seed: int = 42,
+        lambdas: Optional[Sequence[float]] = None,
+        max_iter: int = 20,
+        num_threads: int = 0,
+    ) -> None:
+        if task not in ("regression", "binary"):
+            raise ValueError(f"RFFKernelModel task must be 'regression' or 'binary', got {task!r}")
+        if isinstance(n_rff, bool) or not isinstance(n_rff, (int, np.integer)):
+            raise ValueError(f"n_rff must be an int in [8, 2048], got {n_rff!r}")
+        n_rff_i = int(n_rff)
+        if not 8 <= n_rff_i <= 2048:
+            raise ValueError(f"n_rff must lie in [8, 2048], got {n_rff_i}")
+        self.task: str = task
+        self.n_rff: int = n_rff_i
+        self.seed: int = int(seed)
+        self.lambdas: Optional[Tuple[float, ...]] = tuple(float(v) for v in lambdas) if lambdas is not None else None
+        self.max_iter: int = int(max_iter)
+        self.num_threads: int = int(num_threads)
+
+        self.n_cols_: int = 0
+        self.n_rff_: int = 0
+        self.mu_: Optional[np.ndarray] = None
+        self.inv_sd_: Optional[np.ndarray] = None
+        self.W_: Optional[np.ndarray] = None
+        self.b_: Optional[np.ndarray] = None
+        self.weights_: Optional[np.ndarray] = None
+        self.oof_: Optional[np.ndarray] = None
+        self.best_lambda_: float = 0.0
+        self.cv_loss_: float = float("inf")
+
+    @staticmethod
+    def _validate_fold_ids_int32(fold_ids: Any, n_rows: int) -> np.ndarray:
+        raw = np.asarray(fold_ids).ravel()
+        if raw.shape[0] != n_rows:
+            raise ValueError(f"fold_ids length ({raw.shape[0]}) != X rows ({n_rows})")
+        if np.issubdtype(raw.dtype, np.bool_):
+            raise ValueError("fold_ids must be finite integer fold labels, not bool")
+        if np.issubdtype(raw.dtype, np.floating):
+            if not np.all(np.isfinite(raw)) or not np.all(raw == np.floor(raw)):
+                raise ValueError("fold_ids must contain finite integral values")
+            raw_i64 = raw.astype(np.int64)
+        elif np.issubdtype(raw.dtype, np.integer):
+            raw_i64 = raw.astype(np.int64, copy=False)
+        else:
+            raise ValueError(f"fold_ids must have an integer dtype, got {raw.dtype}")
+        if raw_i64.size > 0 and (int(raw_i64.min()) < -(1 << 31) or int(raw_i64.max()) > (1 << 31) - 1):
+            _, inv = np.unique(raw_i64, return_inverse=True)
+            return np.ascontiguousarray(inv, dtype=np.int32)
+        return np.ascontiguousarray(raw_i64, dtype=np.int32)
+
+    def fit_cv(
+        self,
+        X: Any,
+        y: Any,
+        fold_ids: Any,
+        *,
+        sample_weight: Optional[Any] = None,
+    ) -> "RFFKernelModel":
+        """Fit via native C++ ``FLC_RFFKernelFitCV`` and populate OOF predictions & final weights."""
+        X_arr = np.ascontiguousarray(X, dtype=np.float32)
+        if X_arr.ndim != 2 or X_arr.shape[0] < 2 or X_arr.shape[1] < 1:
+            raise ValueError(f"X must be 2-D with shape (N>=2, D>=1), got {X_arr.shape}")
+        n_rows, n_cols = X_arr.shape
+        y_arr = np.ascontiguousarray(y, dtype=np.float64).ravel()
+        if y_arr.shape[0] != n_rows:
+            raise ValueError(f"y length ({y_arr.shape[0]}) != X rows ({n_rows})")
+        fids_arr = self._validate_fold_ids_int32(fold_ids, n_rows)
+
+        sw_ptr: Any = None
+        sw_arr: Optional[np.ndarray] = None
+        if sample_weight is not None:
+            sw_arr = np.ascontiguousarray(sample_weight, dtype=np.float64).ravel()
+            if sw_arr.shape[0] != n_rows:
+                raise ValueError(f"sample_weight length ({sw_arr.shape[0]}) != X rows ({n_rows})")
+            sw_ptr = sw_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
+
+        lam_ptr: Any = None
+        lam_arr: Optional[np.ndarray] = None
+        n_lam = 0
+        if self.lambdas is not None and len(self.lambdas) > 0:
+            lam_arr = np.ascontiguousarray(self.lambdas, dtype=np.float64)
+            n_lam = int(lam_arr.size)
+            lam_ptr = lam_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
+
+        n_rff = self.n_rff
+        P = 1 + n_cols + n_rff
+        out_mu = np.empty(n_cols, dtype=np.float64)
+        out_inv_sd = np.empty(n_cols, dtype=np.float64)
+        out_W = np.empty((n_rff, n_cols), dtype=np.float64)
+        out_b = np.empty(n_rff, dtype=np.float64)
+        out_weights = np.empty(P, dtype=np.float64)
+        out_oof = np.empty(n_rows, dtype=np.float64)
+        out_best_lam = ctypes.c_double(0.0)
+        out_cv_loss = ctypes.c_double(0.0)
+
+        _safe_call(
+            _LIB.FLC_RFFKernelFitCV(
+                X_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                ctypes.c_int64(n_rows),
+                ctypes.c_int32(n_cols),
+                y_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                sw_ptr,
+                fids_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                ctypes.c_int32(0 if self.task == "regression" else 1),
+                ctypes.c_int32(n_rff),
+                ctypes.c_uint64(self.seed & 0xFFFFFFFFFFFFFFFF),
+                ctypes.c_int32(n_lam),
+                lam_ptr,
+                ctypes.c_int32(self.max_iter),
+                ctypes.c_int32(self.num_threads),
+                out_mu.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                out_inv_sd.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                out_W.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                out_b.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                out_weights.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                out_oof.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                ctypes.byref(out_best_lam),
+                ctypes.byref(out_cv_loss),
+            )
+        )
+
+        self.n_cols_ = n_cols
+        self.n_rff_ = n_rff
+        self.mu_ = out_mu
+        self.inv_sd_ = out_inv_sd
+        self.W_ = out_W
+        self.b_ = out_b
+        self.weights_ = out_weights
+        self.oof_ = out_oof
+        self.best_lambda_ = float(out_best_lam.value)
+        self.cv_loss_ = float(out_cv_loss.value)
+        return self
+
+    def predict(self, X: Any, *, raw_score: bool = False, num_threads: Optional[int] = None) -> np.ndarray:
+        """Predict via native C++ ``FLC_RFFKernelPredict``."""
+        if self.mu_ is None or self.inv_sd_ is None or self.W_ is None or self.b_ is None or self.weights_ is None:
+            raise FalcataError("RFFKernelModel must be fitted via fit_cv() before calling predict().")
+        X_arr = np.ascontiguousarray(X, dtype=np.float32)
+        if X_arr.ndim != 2:
+            raise ValueError(f"X must be 2-D, got shape {X_arr.shape}")
+        n_rows, n_cols = X_arr.shape
+        n_rff = int(getattr(self, "n_rff_", 0) or len(self.b_))
+        if n_cols != self.n_cols_:
+            raise ValueError(f"X has {n_cols} columns, expected {self.n_cols_}")
+        mu_arr = np.ascontiguousarray(self.mu_, dtype=np.float64)
+        inv_sd_arr = np.ascontiguousarray(self.inv_sd_, dtype=np.float64)
+        W_arr = np.ascontiguousarray(self.W_, dtype=np.float64)
+        b_arr = np.ascontiguousarray(self.b_, dtype=np.float64)
+        weights_arr = np.ascontiguousarray(self.weights_, dtype=np.float64)
+        if (
+            mu_arr.shape != (self.n_cols_,)
+            or inv_sd_arr.shape != (self.n_cols_,)
+            or W_arr.shape != (n_rff, self.n_cols_)
+            or b_arr.shape != (n_rff,)
+            or weights_arr.shape != (1 + self.n_cols_ + n_rff,)
+        ):
+            raise FalcataError("RFFKernelModel fitted buffers have inconsistent shapes.")
+        out = np.empty(n_rows, dtype=np.float64)
+        if n_rows > 0:
+            nt = self.num_threads if num_threads is None else int(num_threads)
+            _safe_call(
+                _LIB.FLC_RFFKernelPredict(
+                    X_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                    ctypes.c_int64(n_rows),
+                    ctypes.c_int32(n_cols),
+                    ctypes.c_int32(n_rff),
+                    mu_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                    inv_sd_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                    W_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                    b_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                    weights_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                    ctypes.c_int32(nt),
+                    out.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                )
+            )
+        if self.task == "binary" and not raw_score:
+            return _sigmoid_stable(out)
+        return out

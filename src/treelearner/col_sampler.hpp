@@ -67,6 +67,8 @@ class ColSampler {
 
   bool has_allowed_features() const { return !allowed_raw_mask_.empty(); }
 
+  const std::vector<uint8_t>& allowed_raw_mask() const { return allowed_raw_mask_; }
+
   bool IsRawFeatureAllowed(int raw_feat) const {
     if (allowed_raw_mask_.empty()) {
       return true;

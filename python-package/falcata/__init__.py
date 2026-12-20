@@ -48,6 +48,7 @@ from .ensemble import (
     LogUniform,
     TimeSeriesSplit,
     fit_caruana_greedy,
+    fit_multiclass_temperature_cv,
     fit_non_negative_logistic,
     fit_non_negative_ridge,
     merge_boosters,
@@ -72,6 +73,7 @@ from .imbalance import (
 from .importers import from_catboost, from_xgboost
 from .isolation import IsolationForest
 from .oblique import ObliquePool
+from .rff_kernel import RFFKernelModel
 
 try:
     from .plotting import create_tree_digraph, plot_importance, plot_metric, plot_split_value_histogram, plot_tree
@@ -153,6 +155,7 @@ __all__ = [
     "FeaturePool",
     "IsolationForest",
     "ObliquePool",
+    "RFFKernelModel",
     "get_pickle_format",
     "set_pickle_format",
     "Dataset",
@@ -187,6 +190,7 @@ __all__ = [
     "fit_non_negative_ridge",
     "fit_non_negative_logistic",
     "fit_caruana_greedy",
+    "fit_multiclass_temperature_cv",
     "optimize_binary_threshold",
     "ModelSpec",
     "SelectionResult",

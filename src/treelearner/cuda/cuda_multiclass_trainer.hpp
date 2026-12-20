@@ -52,6 +52,9 @@ class CUDAMulticlassTrainer {
   /*! \brief Propagate config changes from GBDT::ResetConfig to secondary slots 1..S-1. */
   void ResetConfig(const Config* config);
 
+  /*! \brief Propagate feature mask changes from GBDT::SetAllowedFeatures to secondary slots 1..S-1. */
+  void SetAllowedFeatures(const std::vector<uint8_t>& allowed_raw_mask);
+
   /*! \brief Train all active classes for one multiclass GBDT iteration concurrently across slots' streams,
    *  apply shrinkage and train_score_updater updates on each slot's stream (plus bias if apply_bias_on_stream is true),
    *  and order stream 0 behind all score updates via cudaStreamWaitEvent (zero host stall between rounds). */
