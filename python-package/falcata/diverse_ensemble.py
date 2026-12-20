@@ -694,7 +694,7 @@ class DiverseEnsemble:
         threshold_beta: float = 1.0,
         cat_ctr: Union[str, bool] = "auto",
         cat_ctr_max_order: Union[int, str] = "auto",
-        cat_ctr_max_pairs: int = 45,
+        cat_ctr_max_pairs: Union[int, str] = "auto",
         cat_ctr_priors: Union[str, Sequence[float]] = "auto",
         cat_high_card_threshold: int = 256,
     ):
@@ -706,10 +706,18 @@ class DiverseEnsemble:
             raise ValueError("imbalance=True requires task='binary'")
         if cat_ctr not in ("auto", True, False):
             raise ValueError(f"cat_ctr must be 'auto', True or False, got {cat_ctr!r}")
-        if cat_ctr_max_order != "auto" and cat_ctr_max_order not in (1, 2):
+        if isinstance(cat_ctr_max_order, str):
+            if cat_ctr_max_order != "auto":
+                raise ValueError(f"cat_ctr_max_order must be 'auto', 1 or 2, got {cat_ctr_max_order!r}")
+        elif isinstance(cat_ctr_max_order, bool) or cat_ctr_max_order not in (1, 2):
             raise ValueError(f"cat_ctr_max_order must be 'auto', 1 or 2, got {cat_ctr_max_order!r}")
-        if cat_ctr_max_pairs < 0:
-            raise ValueError(f"cat_ctr_max_pairs must be >= 0, got {cat_ctr_max_pairs}")
+        if isinstance(cat_ctr_max_pairs, str):
+            if cat_ctr_max_pairs != "auto":
+                raise ValueError(f"cat_ctr_max_pairs must be 'auto' or an int >= 0, got {cat_ctr_max_pairs!r}")
+        elif isinstance(cat_ctr_max_pairs, bool) or int(cat_ctr_max_pairs) < 0:
+            raise ValueError(f"cat_ctr_max_pairs must be 'auto' or an int >= 0, got {cat_ctr_max_pairs!r}")
+        if isinstance(cat_ctr_priors, str) and cat_ctr_priors != "auto":
+            raise ValueError(f"cat_ctr_priors must be 'auto' or a sequence of floats, got {cat_ctr_priors!r}")
         if oblique_supervised_fraction != "auto":
             if isinstance(oblique_supervised_fraction, bool) or not isinstance(
                 oblique_supervised_fraction, (int, float)
@@ -771,10 +779,14 @@ class DiverseEnsemble:
         self.threshold_metric = str(threshold_metric)
         self.threshold_beta = float(threshold_beta)
         self.cat_ctr = cat_ctr
-        self.cat_ctr_max_order: Union[int, str] = "auto" if cat_ctr_max_order == "auto" else int(cat_ctr_max_order)
-        self.cat_ctr_max_pairs = int(cat_ctr_max_pairs)
+        self.cat_ctr_max_order: Union[int, str] = (
+            "auto" if isinstance(cat_ctr_max_order, str) else int(cat_ctr_max_order)
+        )
+        self.cat_ctr_max_pairs: Union[int, str] = (
+            "auto" if isinstance(cat_ctr_max_pairs, str) else int(cat_ctr_max_pairs)
+        )
         self.cat_ctr_priors: Union[str, Tuple[float, ...]] = (
-            "auto" if cat_ctr_priors == "auto" else tuple(float(p) for p in cat_ctr_priors)
+            "auto" if isinstance(cat_ctr_priors, str) else tuple(float(p) for p in cat_ctr_priors)
         )
         self.cat_high_card_threshold = int(cat_high_card_threshold)
 

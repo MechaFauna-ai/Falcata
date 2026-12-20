@@ -165,21 +165,33 @@ class CatCTRPool:
         self,
         *,
         max_order: Union[int, str] = 2,
-        max_pairs: int = 45,
+        max_pairs: Union[int, str] = "auto",
         priors: Union[str, Sequence[float]] = (1.0, 10.0),
         n_perms: int = 1,
         seed: int = 0,
         num_threads: int = 0,
     ) -> None:
-        if max_order != "auto" and max_order not in (1, 2):
+        if isinstance(max_order, str):
+            if max_order != "auto":
+                raise ValueError(f"max_order must be 'auto', 1 or 2, got {max_order!r}")
+            self.max_order: Union[int, str] = "auto"
+        elif isinstance(max_order, bool) or max_order not in (1, 2):
             raise ValueError(f"max_order must be 'auto', 1 or 2, got {max_order!r}")
-        if max_pairs < 0:
-            raise ValueError(f"max_pairs must be >= 0, got {max_pairs}")
+        else:
+            self.max_order = int(max_order)
+        if isinstance(max_pairs, str):
+            if max_pairs != "auto":
+                raise ValueError(f"max_pairs must be 'auto' or an int >= 0, got {max_pairs!r}")
+            self.max_pairs: Union[int, str] = "auto"
+        elif isinstance(max_pairs, bool) or int(max_pairs) < 0:
+            raise ValueError(f"max_pairs must be 'auto' or an int >= 0, got {max_pairs!r}")
+        else:
+            self.max_pairs = int(max_pairs)
         if n_perms < 1:
             raise ValueError(f"n_perms must be >= 1, got {n_perms}")
-        self.max_order: Union[int, str] = "auto" if max_order == "auto" else int(max_order)
-        self.max_pairs = int(max_pairs)
-        if priors == "auto":
+        if isinstance(priors, str):
+            if priors != "auto":
+                raise ValueError(f"priors must be 'auto' or non-empty positive finite numbers, got {priors!r}")
             self.priors: Union[str, Tuple[float, ...]] = "auto"
         else:
             priors_tuple = tuple(float(p) for p in priors)
@@ -306,11 +318,13 @@ class CatCTRPool:
             fids_ptr = ctypes.c_void_p(int(fids_arr.ctypes.data))
 
         cat_arr = np.ascontiguousarray(sorted(set(cat_idx)), dtype=np.int32)
-        c_max_order = 0 if self.max_order == "auto" else int(self.max_order)
-        if self.priors == "auto":
+        c_max_order = 0 if (isinstance(self.max_order, str) and self.max_order == "auto") else int(self.max_order)
+        c_max_pairs = -1 if (isinstance(self.max_pairs, str) and self.max_pairs == "auto") else int(self.max_pairs)
+        alloc_max_pairs = 45 if c_max_pairs < 0 else c_max_pairs
+        if isinstance(self.priors, str) and self.priors == "auto":
             priors_arr: Optional[np.ndarray] = None
             priors_ptr = ctypes.c_void_p(0)
-            num_priors_c = 0
+            num_priors_c = -1
             max_priors_alloc = 3
         else:
             priors_arr = np.ascontiguousarray(self.priors, dtype=np.float64)
@@ -328,7 +342,7 @@ class CatCTRPool:
 
         # Pre-compute upper-bound CTR feature count so we allocate output buffer once (C++ packs tightly).
         n_cats = len(cat_arr)
-        n_pairs = min(self.max_pairs, n_cats * (n_cats - 1) // 2) if (c_max_order == 0 or c_max_order >= 2) else 0
+        n_pairs = min(alloc_max_pairs, n_cats * (n_cats - 1) // 2) if (c_max_order == 0 or c_max_order >= 2) else 0
         n_specs = n_cats + n_pairs
         n_ctr = n_specs * (1 + max_priors_alloc)
         # For DataFrames, emit CTR columns only and pd.concat onto X to preserve category dtypes!
@@ -352,7 +366,7 @@ class CatCTRPool:
                 sw_ptr,
                 fids_ptr,
                 ctypes.c_int(c_max_order),
-                ctypes.c_int(self.max_pairs),
+                ctypes.c_int(c_max_pairs),
                 priors_ptr,
                 ctypes.c_int(num_priors_c),
                 ctypes.c_int(self.n_perms),

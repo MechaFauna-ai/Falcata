@@ -167,14 +167,12 @@ void FitCatCTRPoolAndTransform(const void* data,
   const bool is_rare_binary = (minority_rate > 0.0 && minority_rate < 0.05);
 
   // Native C++ auto-policy for order, pair budget, and empirical-Bayes smoothing priors:
-  // On high-dimensional rare-positive mixed tables (e.g. kddcup09-appetency), 1-way heavy priors
-  // prevent noisy rare-category overfitting; on pure/low-num categorical tables, preserve 2-way pairs.
+  // - max_order == 0 -> auto (1-way on high-dim rare-positive mixed tables, else 2-way).
+  // - max_pairs < 0  -> auto (15 on mixed tables when max_order == 0, else 45); explicit >= 0 is never clamped.
+  // - num_priors < 0 -> auto empirical-Bayes priors; num_priors == 0 preserves legacy {1.0, 10.0} C API contract.
   const int eff_max_order =
       (max_order == 0) ? ((is_rare_binary && n_orig_num >= 10) ? 1 : 2) : max_order;
-  int eff_max_pairs = (max_pairs >= 0) ? max_pairs : ((n_orig_num >= 2) ? 15 : 45);
-  if (max_order == 0 && n_orig_num >= 2) {
-    eff_max_pairs = std::min(eff_max_pairs, 15);
-  }
+  const int eff_max_pairs = (max_pairs >= 0) ? max_pairs : ((max_order == 0 && n_orig_num >= 2) ? 15 : 45);
 
   std::vector<double> eff_priors;
   if (priors != nullptr && num_priors > 0) {
@@ -184,10 +182,10 @@ void FitCatCTRPoolAndTransform(const void* data,
         Log::Fatal("FLC_CatCTRFitTransform: priors[%zu] must be finite and > 0, got %g", i, eff_priors[i]);
       }
     }
-  } else if (is_rare_binary && n_orig_num >= 10) {
+  } else if (num_priors < 0 && is_rare_binary && n_orig_num >= 10) {
     const double a_imb = std::round(std::min(200.0, std::max(60.0, 1.8 / std::max(minority_rate, 0.005))));
     eff_priors = {20.0, a_imb};
-  } else if (is_rare_binary) {
+  } else if (num_priors < 0 && is_rare_binary) {
     const double a_imb = std::round(std::min(200.0, std::max(30.0, 1.0 / std::max(minority_rate, 0.005))));
     eff_priors = {1.0, 10.0, a_imb};
   } else {
