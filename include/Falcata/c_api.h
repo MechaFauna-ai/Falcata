@@ -1774,6 +1774,42 @@ FALCATA_C_EXPORT int FLC_SelectEnsembleWeightsCV(
     double* out_cv_loss);
 
 /*!
+ * \brief Native OpenMP C++ CV multiclass softmax ensemble selector over (n_rows, n_models, n_classes) logits.
+ */
+FALCATA_C_EXPORT int FLC_SelectMulticlassEnsembleWeightsCV(
+    const double* X,
+    const double* y,
+    const double* sample_weight,
+    const uint8_t* fold_ids,
+    int64_t n_rows,
+    int n_models,
+    int n_classes,
+    int simplex,
+    const double* alphas,
+    int num_alphas,
+    int fit_intercept,
+    int max_iter,
+    double tol,
+    int num_threads,
+    double* out_weights,
+    double* out_class_intercepts,
+    double* out_best_alpha,
+    double* out_cv_loss);
+
+/*!
+ * \brief Merge K single-output or multiclass GBDT boosters into ONE native Booster with optional per-class bias.
+ */
+FALCATA_C_EXPORT int FLC_EnsembleMergeBoostersWithClassIntercepts(
+    const BoosterHandle* member_handles,
+    int num_members,
+    const double* weights,
+    const int* num_iterations,
+    int strided_members,
+    const double* class_intercepts,
+    int num_class_intercepts,
+    BoosterHandle* out_booster);
+
+/*!
  * \brief Exact O(N log N) decision threshold optimizer for binary scores or probabilities.
  *
  * \param scores Length-``n_rows`` finite scores or probabilities

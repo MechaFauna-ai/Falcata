@@ -49,8 +49,25 @@ reg.fit(X_train, y_train)
 preds = reg.predict(X_test)
 ```
 
+For multiclass classification (`task="multiclass"`), `DiverseEnsemble` trains a native C++/CUDA multiclass tree zoo (`FLC_EnsembleTrainFoldMembers`), selects weights and per-class intercepts natively in OpenMP C++ (`FLC_SelectMulticlassEnsembleWeightsCV`), and compiles the winning ensemble into **one flat native multiclass `Booster`** (`FLC_EnsembleMergeBoostersWithClassIntercepts`):
+
+```python
+mc = flc.DiverseEnsemble(
+    task="multiclass",
+    num_class=5,            # inferred from y if omitted
+    preset="standard",
+    nfold=5,
+    selector="nn_logistic", # or "nn_logistic_simplex"
+    device_type="cuda",
+)
+mc.fit(X_train, y_train)
+proba = mc.predict_proba(X_test)     # (N, C) calibrated softmax probabilities
+labels = mc.predict_classes(X_test)  # argmax class indices
+booster = mc.to_booster()            # single native multiclass Booster
+```
+
 !!! note "Supported tasks"
-    `DiverseEnsemble` supports `task="binary"` and `task="regression"`. For multiclass batched training or CV, use `falcata.train`, `falcata.cv`, or `falcata.Ensemble` directly.
+    `DiverseEnsemble` supports `task="binary"`, `task="regression"`, and `task="multiclass"` on both CUDA and CPU, exporting a single compiled native `Booster` via `to_booster()`.
 
 ---
 

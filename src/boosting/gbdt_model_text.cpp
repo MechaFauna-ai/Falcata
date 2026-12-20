@@ -1351,7 +1351,8 @@ std::unique_ptr<GBDT> GBDT::BuildFromTrainedTrees(
 
 std::unique_ptr<GBDT> GBDT::BuildMergedEnsemble(
     const std::vector<const GBDT*>& members, const std::vector<double>& weights, const bool strided_members,
-    const std::vector<int>& num_iterations, const double intercept) {
+    const std::vector<int>& num_iterations, const double intercept,
+    const std::vector<double>& class_intercepts) {
   CHECK(!members.empty());
   const int K = static_cast<int>(members.size());
   CHECK_EQ(static_cast<int>(weights.size()), K);
@@ -1364,6 +1365,30 @@ std::unique_ptr<GBDT> GBDT::BuildMergedEnsemble(
   }
   const GBDT* ref = members[0];
   CHECK_NOTNULL(ref);
+  const int ref_num_tree_per_iter = ref->num_tree_per_iteration_;
+  const int ref_num_class = ref->num_class_;
+  if (ref_num_tree_per_iter <= 0) {
+    Log::Fatal("BuildMergedEnsemble: reference member has invalid num_tree_per_iteration=%d.",
+               ref_num_tree_per_iter);
+  }
+  if (strided_members && ref_num_tree_per_iter != 1) {
+    Log::Fatal("BuildMergedEnsemble (strided): requires single-output boosters (got num_tree_per_iteration=%d).",
+               ref_num_tree_per_iter);
+  }
+  if (!class_intercepts.empty()) {
+    if (strided_members) {
+      Log::Fatal("BuildMergedEnsemble: class_intercepts is only supported when strided_members == false.");
+    }
+    if (static_cast<int>(class_intercepts.size()) != ref_num_tree_per_iter) {
+      Log::Fatal("BuildMergedEnsemble: class_intercepts length (%zu) must match num_tree_per_iteration (%d).",
+                 class_intercepts.size(), ref_num_tree_per_iter);
+    }
+    for (size_t c = 0; c < class_intercepts.size(); ++c) {
+      if (!std::isfinite(class_intercepts[c])) {
+        Log::Fatal("BuildMergedEnsemble: class_intercepts[%zu] must be finite.", c);
+      }
+    }
+  }
   const std::string ref_obj_str =
       (ref->objective_function_ != nullptr) ? ref->objective_function_->ToString() : std::string();
   const std::string ref_obj_name =
@@ -1371,10 +1396,16 @@ std::unique_ptr<GBDT> GBDT::BuildMergedEnsemble(
   std::vector<size_t> member_tree_counts(static_cast<size_t>(K), 0);
   for (int k = 0; k < K; ++k) {
     CHECK_NOTNULL(members[k]);
-    if (members[k]->num_tree_per_iteration_ != 1 || members[k]->leaf_value_dim_ != 1) {
-      Log::Fatal("BuildMergedEnsemble requires single-output scalar-leaf boosters (member %d has "
-                 "num_tree_per_iteration=%d, leaf_value_dim=%d).",
-                 k, members[k]->num_tree_per_iteration_, members[k]->leaf_value_dim_);
+    if (members[k]->leaf_value_dim_ != 1) {
+      Log::Fatal("BuildMergedEnsemble requires scalar-leaf boosters (member %d has leaf_value_dim=%d).",
+                 k, members[k]->leaf_value_dim_);
+    }
+    if (members[k]->num_tree_per_iteration_ != ref_num_tree_per_iter ||
+        members[k]->num_class_ != ref_num_class) {
+      Log::Fatal("BuildMergedEnsemble: member %d has (num_tree_per_iteration=%d, num_class=%d), "
+                 "expected (%d, %d).",
+                 k, members[k]->num_tree_per_iteration_, members[k]->num_class_,
+                 ref_num_tree_per_iter, ref_num_class);
     }
     if (members[k]->max_feature_idx_ != ref->max_feature_idx_) {
       Log::Fatal("BuildMergedEnsemble: member %d has max_feature_idx=%d, expected %d.",
@@ -1413,11 +1444,12 @@ std::unique_ptr<GBDT> GBDT::BuildMergedEnsemble(
     if (!std::isfinite(weights[k])) {
       Log::Fatal("BuildMergedEnsemble: weight[%d] must be finite.", k);
     }
-    size_t n_trees = members[k]->models_.size();
+    const size_t C = static_cast<size_t>(ref_num_tree_per_iter);
+    size_t n_iters = members[k]->models_.size() / C;
     if (!num_iterations.empty() && num_iterations[static_cast<size_t>(k)] > 0) {
-      n_trees = std::min(n_trees, static_cast<size_t>(num_iterations[static_cast<size_t>(k)]));
+      n_iters = std::min(n_iters, static_cast<size_t>(num_iterations[static_cast<size_t>(k)]));
     }
-    member_tree_counts[static_cast<size_t>(k)] = n_trees;
+    member_tree_counts[static_cast<size_t>(k)] = n_iters * C;
   }
 
   std::unique_ptr<GBDT> merged(new GBDT());
@@ -1452,8 +1484,9 @@ std::unique_ptr<GBDT> GBDT::BuildMergedEnsemble(
           ObjectiveFunction::CreateObjectiveFunction(ParseObjectiveAlias(ref_obj_str)));
       merged->objective_function_ = merged->loaded_objective_.get();
     }
-    merged->num_class_ = 1;
-    merged->num_tree_per_iteration_ = 1;
+    const size_t C = static_cast<size_t>(ref_num_tree_per_iter);
+    merged->num_class_ = ref_num_class;
+    merged->num_tree_per_iteration_ = ref_num_tree_per_iter;
     size_t total_trees = 0;
     struct MergeJob {
       int member_idx;
@@ -1466,9 +1499,12 @@ std::unique_ptr<GBDT> GBDT::BuildMergedEnsemble(
       }
     }
     if (total_trees == 0) {
-      std::unique_ptr<Tree> bias_tree(new Tree(2, false, false));
-      bias_tree->AsConstantTree(intercept, 1);
-      merged->models_.push_back(std::move(bias_tree));
+      for (size_t c = 0; c < C; ++c) {
+        const double b_c = !class_intercepts.empty() ? class_intercepts[c] : intercept;
+        std::unique_ptr<Tree> bias_tree(new Tree(2, false, false));
+        bias_tree->AsConstantTree(b_c, 1);
+        merged->models_.push_back(std::move(bias_tree));
+      }
     } else {
       std::vector<MergeJob> jobs;
       jobs.reserve(total_trees);
@@ -1479,8 +1515,9 @@ std::unique_ptr<GBDT> GBDT::BuildMergedEnsemble(
           // Prune zero-weight members so selected ensembles carry zero dead trees.
           continue;
         }
-        // Fold 1/n_trees directly into RF/average_output members so RF/ERT + GBDT/DART merge seamlessly.
-        const double eff_w = members[k]->average_output_ ? (w / static_cast<double>(n_trees)) : w;
+        const size_t n_iters_k = n_trees / C;
+        // Fold 1/n_iters directly into RF/average_output members so RF/ERT + GBDT/DART merge seamlessly.
+        const double eff_w = members[k]->average_output_ ? (w / static_cast<double>(n_iters_k)) : w;
         for (size_t t = 0; t < n_trees; ++t) {
           jobs.push_back(MergeJob{k, t, eff_w});
         }
@@ -1500,8 +1537,16 @@ std::unique_ptr<GBDT> GBDT::BuildMergedEnsemble(
         OMP_LOOP_EX_END();
       }
       OMP_THROW_EX();
-      if (intercept != 0.0) {
-        merged->models_[0]->AddBias(intercept);
+      if (!class_intercepts.empty()) {
+        for (size_t c = 0; c < C; ++c) {
+          if (class_intercepts[c] != 0.0) {
+            merged->models_[c]->AddBias(class_intercepts[c]);
+          }
+        }
+      } else if (intercept != 0.0) {
+        for (size_t c = 0; c < C; ++c) {
+          merged->models_[c]->AddBias(intercept);
+        }
       }
     }
   } else {
