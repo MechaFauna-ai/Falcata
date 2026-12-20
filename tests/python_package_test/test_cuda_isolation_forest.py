@@ -202,3 +202,87 @@ def test_isolation_forest_missing_values_and_sklearn_api(split_axis):
     np.testing.assert_allclose(dec, samples - clf.offset_, atol=1e-12)
     assert set(np.unique(preds)).issubset({-1, 1})
     assert np.mean(preds[:20] == -1) >= 0.85
+
+
+@pytest.mark.parametrize("split_axis", ["axis_aligned", "sparse_oblique"])
+def test_isolation_forest_cuda_flif_roundtrip_and_stream_pipeline_parity(split_axis, tmp_path):
+    """GPU-trained model serializes to FLIF (without prior CPU score), reloads to GPU & CPU, and matches 3-stream scoring."""
+    rng = np.random.default_rng(314)
+    X_tr = rng.normal(size=(2000, 12)).astype(np.float32)
+    # > 65536 rows exercises multiple chunks in the 3-stream pinned double-buffered pipeline!
+    X_big = rng.normal(size=(140000, 12)).astype(np.float32)
+
+    clf_gpu = flc.IsolationForest(
+        n_estimators=80,
+        max_samples=256,
+        split_axis=split_axis,
+        contamination=0.05,
+        device_type="cuda",
+        seed=2026,
+    ).fit(X_tr)
+
+    # Save immediately from GPU-trained model before any CPU scoring
+    flif_path = tmp_path / f"gpu_{split_axis}.flif"
+    clf_gpu.save_model(flif_path)
+    s_gpu_orig = clf_gpu.score_anomaly(X_big)
+
+    # Reload for GPU scoring and CPU scoring -> bit-identical to original across ALL 140,000 rows
+    clf_reloaded_gpu = flc.IsolationForest.load_model(flif_path, device_type="cuda")
+    clf_reloaded_cpu = flc.IsolationForest.load_model(flif_path, device_type="cpu")
+    s_gpu_reload = clf_reloaded_gpu.score_anomaly(X_big)
+    s_cpu_reload = clf_reloaded_cpu.score_anomaly(X_big)
+
+    np.testing.assert_allclose(s_gpu_reload, s_gpu_orig, atol=1e-14, rtol=1e-14)
+    np.testing.assert_allclose(s_gpu_orig, s_cpu_reload, atol=1e-12, rtol=1e-12)
+    assert clf_reloaded_gpu.offset_ == pytest.approx(clf_gpu.offset_, rel=0.0, abs=0.0)
+
+    # Also verify CPU-trained -> FLIF -> CUDA scoring interoperability
+    clf_cpu_trained = flc.IsolationForest(
+        n_estimators=20, max_samples=128, split_axis=split_axis, device_type="cpu", seed=17
+    ).fit(X_tr)
+    cpu_flif = tmp_path / f"cpu_{split_axis}.flif"
+    clf_cpu_trained.save_model(cpu_flif)
+    clf_cpu_on_gpu = flc.IsolationForest.load_model(cpu_flif, device_type="cuda")
+    np.testing.assert_allclose(
+        clf_cpu_on_gpu.score_anomaly(X_big[:70000]),
+        clf_cpu_trained.score_anomaly(X_big[:70000]),
+        atol=1e-12,
+        rtol=1e-12,
+    )
+
+    # Exercise boundary sizes around chunk_cap (65536) and 2*chunk_cap (131072)
+    for n in (16383, 16384, 16385, 65535, 65536, 65537, 131071, 131072, 131073):
+        np.testing.assert_allclose(clf_reloaded_gpu.score_anomaly(X_big[:n]), s_gpu_orig[:n], atol=1e-14, rtol=1e-14)
+
+    # Concurrent multi-threaded scoring with DISTINCT slices per worker (detects any cross-thread buffer aliasing)
+    slices = [X_big[i * 17000 : i * 17000 + 70000] for i in range(4)]
+    refs = [s_gpu_orig[i * 17000 : i * 17000 + 70000] for i in range(4)]
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
+        futs = [ex.submit(clf_reloaded_gpu.score_anomaly, sl) for sl in slices]
+        results = [f.result() for f in futs]
+    for arr, ref in zip(results, refs, strict=True):
+        np.testing.assert_allclose(arr, ref, atol=1e-14, rtol=1e-14)
+
+
+def test_isolation_forest_cuda_oblique_threshold_retries_min_samples_leaf():
+    """Exercise sparse-oblique threshold retries (min_samples_leaf > 1) for racecheck/synccheck and CPU/CUDA parity."""
+    rng = np.random.default_rng(88)
+    X = rng.normal(size=(600, 8)).astype(np.float32)
+    X[:50] += 6.0
+    m_cpu = flc.IsolationForest(
+        n_estimators=50,
+        max_samples=256,
+        min_samples_leaf=8,
+        split_axis="sparse_oblique",
+        device_type="cpu",
+        seed=5,
+    ).fit(X)
+    m_gpu = flc.IsolationForest(
+        n_estimators=50,
+        max_samples=256,
+        min_samples_leaf=8,
+        split_axis="sparse_oblique",
+        device_type="cuda",
+        seed=5,
+    ).fit(X)
+    np.testing.assert_allclose(m_gpu.score_anomaly(X), m_cpu.score_anomaly(X), atol=1e-12, rtol=1e-12)

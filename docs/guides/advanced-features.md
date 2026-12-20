@@ -312,9 +312,15 @@ anomaly_scores = clf.score_anomaly(X_test)              # Liu et al. (0, 1], hig
 neg_scores = clf.score_samples(X_test)                  # scikit-learn convention (-anomaly_scores)
 labels = clf.predict(X_test)                            # +1 inlier, -1 outlier
 cpu_scores = clf.score_anomaly(X_test, device_type="cpu")  # cross-device scoring interoperability
+
+clf.save_model("detector.flif")                         # native FLIF binary persistence
+reloaded = flc.IsolationForest.load_model("detector.flif", device_type="cuda")
+raw_bytes = clf.model_to_bytes()                        # in-memory bytes & pickle/deepcopy supported
 ```
 
 - **Exact sampling & CPU/CUDA parity**: Row subsampling uses exact deterministic without-replacement Floyd sampling with a 64-bit Philox4x32-10 seed, and feature selection uses exact sparse Fisher–Yates without replacement. Thresholds, leaf depths, and centered sparse-oblique projections use non-contracted double precision for consistent CPU/CUDA scores.
+- **Cooperative GPU training & pinned async scoring**: CUDA training uses 128-thread cooperative block reductions and warp-ballot partitioning per tree; CUDA scoring packs nodes into 32-byte sector-aligned AoS records and overlaps H2D/compute/D2H transfers across a cached 3-stream double-buffered pinned pipeline on large batches.
+- **Native binary serialization (`FLIF`)**: `save_model` / `load_model`, `model_to_bytes` / `from_bytes`, `pickle`, and `copy.deepcopy` persist all trees and `offset_` in a validated binary format (checking bounds, finite values, and DAG acyclicity on load) with full CPU↔CUDA interoperability.
 - **Large-table VRAM efficiency**: When `nrow > n_estimators * max_samples`, CUDA training gathers only the sampled rows into a compact upload buffer instead of transferring the full matrix to VRAM.
 - **Missing values & infinities**: `NaN` values route to the smaller child (axis-aligned) or impute to the node mean (sparse-oblique); `±Inf` values are ordered at the extremes rather than treated as missing.
 - **Thread safety**: Fitted models support concurrent cross-device scoring across threads; call `clf.close()` to release native memory explicitly.

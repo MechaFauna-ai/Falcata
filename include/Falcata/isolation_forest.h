@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <string>
 #include <vector>
 
 namespace Falcata {
@@ -110,6 +111,39 @@ void ScoreIsolationForest(const IsolationForestModel& model,
 double ComputeIsolationForestOffset(const double* anomaly_scores,
                                     int64_t nrow,
                                     double contamination);
+
+/*!
+ * \brief Compute the exact byte length of the native FLIF binary representation for \p model.
+ */
+size_t ComputeIsolationForestSerializedBytes(const IsolationForestModel& model);
+
+/*!
+ * \brief Serialize a fitted IsolationForestModel and its decision offset into the native FLIF binary format.
+ */
+void SerializeIsolationForest(const IsolationForestModel& model,
+                              double offset,
+                              std::string* out_bytes);
+
+/*!
+ * \brief Deserialize an IsolationForestModel and its decision offset from a native FLIF binary buffer.
+ *        All header fields, array bounds, finite values, and tree DAG acyclicity are strictly validated.
+ */
+void DeserializeIsolationForest(const char* buffer,
+                                size_t buffer_len,
+                                int32_t gpu_device_id,
+                                std::unique_ptr<IsolationForestModel>* out_model,
+                                double* out_offset);
+
+/*! \brief Save a fitted IsolationForestModel and decision offset to a native FLIF binary file. */
+void SaveIsolationForestToFile(const IsolationForestModel& model,
+                               double offset,
+                               const char* filename);
+
+/*! \brief Load an IsolationForestModel and decision offset from a native FLIF binary file. */
+void LoadIsolationForestFromFile(const char* filename,
+                                 int32_t gpu_device_id,
+                                 std::unique_ptr<IsolationForestModel>* out_model,
+                                 double* out_offset);
 
 #ifdef USE_CUDA
 void FitIsolationForestCUDA(const float* data_row_major,
