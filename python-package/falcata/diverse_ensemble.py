@@ -1131,7 +1131,7 @@ class DiverseEnsemble:
         feature_interactions: Union[str, bool] = "auto",
         groupby_aggs: Union[str, bool] = "auto",
         cat_ctr_rsfc: Union[str, bool] = False,
-        oblique_rank_gauss: Union[str, bool] = "auto",
+        oblique_rank_gauss: Union[str, bool] = False,
     ):
         if task not in ("binary", "regression", "multiclass"):
             raise ValueError(f"task must be 'binary', 'regression', or 'multiclass', got {task!r}")
@@ -1181,7 +1181,11 @@ class DiverseEnsemble:
             raise ValueError(f"groupby_aggs must be 'auto', True or False, got {groupby_aggs!r}")
         if cat_ctr_rsfc not in ("auto", True, False):
             raise ValueError(f"cat_ctr_rsfc must be 'auto', True or False, got {cat_ctr_rsfc!r}")
-        if oblique_rank_gauss not in ("auto", True, False):
+        if isinstance(oblique_rank_gauss, (bool, np.bool_)):
+            oblique_rank_gauss_norm: Union[str, bool] = bool(oblique_rank_gauss)
+        elif isinstance(oblique_rank_gauss, str) and oblique_rank_gauss == "auto":
+            oblique_rank_gauss_norm = "auto"
+        else:
             raise ValueError(f"oblique_rank_gauss must be 'auto', True or False, got {oblique_rank_gauss!r}")
         if include_linear_trees not in ("auto", True, False):
             raise ValueError(f"include_linear_trees must be 'auto', True or False, got {include_linear_trees!r}")
@@ -1263,7 +1267,7 @@ class DiverseEnsemble:
         self.feature_interactions = feature_interactions
         self.groupby_aggs = groupby_aggs
         self.cat_ctr_rsfc = cat_ctr_rsfc
-        self.oblique_rank_gauss = oblique_rank_gauss
+        self.oblique_rank_gauss = oblique_rank_gauss_norm
 
         self.specs_: List[ModelSpec] = []
         self.small_n_applied_: bool = False

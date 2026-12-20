@@ -251,7 +251,14 @@ __device__ __forceinline__ float NormalizeDev(InT raw,
           r = mid;
         }
       }
-      const float t = __fdiv_rn(__fsub_rn(v, rg_knots_x[l]), __fsub_rn(rg_knots_x[l + 1], rg_knots_x[l]));
+      const float dx = __fsub_rn(rg_knots_x[l + 1], rg_knots_x[l]);
+      float t;
+      if (isfinite(dx)) {
+        t = __fdiv_rn(__fsub_rn(v, rg_knots_x[l]), dx);
+      } else {
+        const float half_dx = __fsub_rn(__fmul_rn(rg_knots_x[l + 1], 0.5f), __fmul_rn(rg_knots_x[l], 0.5f));
+        t = __fdiv_rn(__fsub_rn(__fmul_rn(v, 0.5f), __fmul_rn(rg_knots_x[l], 0.5f)), half_dx);
+      }
       return __fadd_rn(rg_knots_z[l], __fmul_rn(t, __fsub_rn(rg_knots_z[l + 1], rg_knots_z[l])));
     }
   }
@@ -617,11 +624,12 @@ void ObliqueTransformCUDARankGauss(const void* data,
                                    void* out,
                                    int device_id,
                                    void* cuda_stream) {
+  const char* api_name = (rg_offsets != nullptr) ? "FLC_ObliqueTransformCUDARankGauss" : "FLC_ObliqueTransformCUDA";
   const int64_t total_terms = ValidateObliqueTransformArgs(
-      "FLC_ObliqueTransformCUDA", data, data_type, nrow, ncol, num_proj,
+      api_name, data, data_type, nrow, ncol, num_proj,
       proj_offsets, proj_cols, proj_weights, center, scale, copy_orig, out_dtype, out);
   const int64_t total_rg = ValidateRankGaussTransformArgs(
-      "FLC_ObliqueTransformCUDA", ncol, rg_offsets, rg_knots_x, rg_knots_z);
+      api_name, ncol, rg_offsets, rg_knots_x, rg_knots_z);
 
   const int64_t orig_cols = copy_orig ? static_cast<int64_t>(ncol) : 0;
   const int64_t out_cols = orig_cols + static_cast<int64_t>(num_proj);

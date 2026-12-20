@@ -254,6 +254,7 @@ if environ.get("FALCATA_BUILD_DOC", "False") != "True":
         ctypes.c_double,
         ctypes.c_int,
         ctypes.c_uint64,
+        ctypes.c_uint64,
         ctypes.c_int64,
         ctypes.c_int,
         ctypes.c_void_p,
@@ -327,6 +328,59 @@ def compute_missing_summary(X: np.ndarray, na_blocks: int = 4, dtype: Any = np.f
     if ret != 0:
         raise FalcataError(_decode_native_text(_LIB.FLC_GetLastError()))
     return out
+
+
+def _normalize_rank_gauss_mode(value: Any) -> Union[str, bool]:
+    """Validate and normalize a ``rank_gauss`` option to ``False``, ``True``, or ``'auto'``."""
+    if isinstance(value, (bool, np.bool_)):
+        return bool(value)
+    if isinstance(value, str) and value == "auto":
+        return "auto"
+    raise ValueError(f"rank_gauss must be False, True, or 'auto', got {value!r}")
+
+
+def _validate_rank_gauss_arrays(
+    num_features: int,
+    rg_offsets: Any,
+    rg_knots_x: Any,
+    rg_knots_z: Any,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Strictly validate RankGauss CSR arrays before crossing any native ctypes boundary.
+
+    Returns contiguous ``(rg_offsets_i64, rg_knots_x_f32, rg_knots_z_f32)``.
+    """
+    if rg_offsets is None or rg_knots_x is None or rg_knots_z is None:
+        raise ValueError("incomplete RankGauss metadata: rg_offsets_, rg_knots_x_, and rg_knots_z_ must all be set")
+    off = np.ascontiguousarray(rg_offsets, dtype=np.int64)
+    if off.ndim != 1 or off.shape[0] != num_features + 1:
+        raise ValueError(f"rg_offsets_ must be 1-D of length {num_features + 1}, got shape {off.shape}")
+    if int(off[0]) != 0:
+        raise ValueError(f"rg_offsets_[0] must be 0, got {int(off[0])}")
+    counts = np.diff(off)
+    if np.any(counts < 0):
+        raise ValueError("rg_offsets_ must be non-decreasing")
+    bad_cnt = (counts != 0) & ((counts < 2) | (counts > 64))
+    if np.any(bad_cnt):
+        raise ValueError("per-column RankGauss knot count must be 0 or in [2, 64]")
+    total = int(off[-1])
+    kx_f64 = np.asarray(rg_knots_x, dtype=np.float64)
+    kz_f64 = np.asarray(rg_knots_z, dtype=np.float64)
+    if kx_f64.ndim != 1 or kz_f64.ndim != 1 or kx_f64.shape[0] != total or kz_f64.shape[0] != total:
+        raise ValueError(f"rg_knots_x_ {kx_f64.shape} and rg_knots_z_ {kz_f64.shape} must be 1-D of length {total}")
+    kx_f32 = np.ascontiguousarray(kx_f64, dtype=np.float32)
+    kz_f32 = np.ascontiguousarray(kz_f64, dtype=np.float32)
+    if not np.all(np.isfinite(kx_f64)) or not np.all(np.isfinite(kz_f64)):
+        raise ValueError("RankGauss knots must be finite")
+    if not np.all(np.isfinite(kx_f32)) or not np.all(np.isfinite(kz_f32)):
+        raise ValueError("RankGauss knots must be finite in float32")
+    for c in range(num_features):
+        lo, hi = int(off[c]), int(off[c + 1])
+        if hi > lo:
+            if np.any(kx_f32[lo + 1 : hi] <= kx_f32[lo : hi - 1]):
+                raise ValueError(f"rg_knots_x_ must be strictly ascending in float32 for column {c}")
+            if np.any(kz_f32[lo + 1 : hi] < kz_f32[lo : hi - 1]):
+                raise ValueError(f"rg_knots_z_ must be non-decreasing in float32 for column {c}")
+    return off, kx_f32, kz_f32
 
 
 def _pack_projection_metadata(
@@ -670,11 +724,15 @@ class ObliquePool:
         Row sample used to estimate per-feature median/IQR and optional RankGauss knots.
     rank_gauss : bool or str, default=False
         Monotone piecewise-linear RankGauss quantile-normal normalization (up to 64 knots per
-        column, clamped to ``[-3, +3]``): ``False`` (standard robust median/IQR), ``"auto"``
-        (activate on skewed, heavy-tailed, or zero-inflated spiky continuous columns), or
-        ``True`` (activate on all continuous columns with >= 8 distinct values).
+        column, mapped into ``[-3, +3]`` with test-time outliers clamped at each column's
+        learned endpoint z-values and ``NaN`` mapped to ``0``): ``False`` (standard robust
+        median/IQR), ``"auto"`` (activate on skewed, heavy-tailed, or zero-inflated spiky
+        continuous columns), or ``True`` (activate on all continuous columns). Columns require
+        at least 32 finite sampled values, at least 8 distinct float32 values, and at least 4
+        distinct merged knots to activate RankGauss; others fall back to median/IQR.
     """
 
+    RANK_GAUSS_FORMAT_VERSION = 3
     FORMAT_VERSION = 2
     LEGACY_FORMAT_VERSION = 1
 
@@ -688,8 +746,7 @@ class ObliquePool:
     ) -> None:
         if num_projections <= 0:
             raise ValueError("num_projections must be positive")
-        if rank_gauss not in (False, True, "auto"):
-            raise ValueError(f"rank_gauss must be False, True, or 'auto', got {rank_gauss!r}")
+        rank_gauss_norm = _normalize_rank_gauss_mode(rank_gauss)
         if isinstance(density, (int, float)) and not isinstance(density, bool):
             d_val = float(density)
             if not np.isfinite(d_val) or d_val < 1.0:
@@ -716,7 +773,7 @@ class ObliquePool:
         self.num_projections = int(num_projections)
         self.seed = int(seed)
         self.sample_rows = int(sample_rows)
-        self.rank_gauss: Union[str, bool] = rank_gauss
+        self.rank_gauss: Union[str, bool] = rank_gauss_norm
         # set by fit(): parallel lists, one entry per projection
         self.feature_idx_: Optional[List[np.ndarray]] = None
         self.weights_: Optional[List[np.ndarray]] = None
@@ -736,12 +793,13 @@ class ObliquePool:
 
     @property
     def has_rank_gauss_(self) -> bool:
-        """Whether at least one column in this fitted pool uses RankGauss piecewise-linear knots."""
-        return (
+        """Whether this fitted pool carries RankGauss piecewise-linear knot tables."""
+        return (self.rg_offsets_ is not None or self.rg_knots_x_ is not None or self.rg_knots_z_ is not None) and not (
             self.rg_offsets_ is not None
             and self.rg_knots_x_ is not None
             and self.rg_knots_z_ is not None
-            and len(self.rg_knots_x_) > 0
+            and len(self.rg_knots_x_) == 0
+            and int(np.asarray(self.rg_offsets_).ravel()[-1]) == 0
         )
 
     def __getstate__(self) -> dict[str, Any]:
@@ -753,6 +811,7 @@ class ObliquePool:
         self.__dict__.setdefault("rg_offsets_", None)
         self.__dict__.setdefault("rg_knots_x_", None)
         self.__dict__.setdefault("rg_knots_z_", None)
+        self.rank_gauss = _normalize_rank_gauss_mode(self.rank_gauss)
         self._packed_offsets_ = None
         self._packed_indices_ = None
         self._packed_weights_ = None
@@ -900,6 +959,7 @@ class ObliquePool:
                             float(supervised_fraction) if use_sup else 0.0,
                             float(ridge_lambda),
                             int(rg_mode),
+                            ctypes.c_uint64(self.seed & 0xFFFFFFFFFFFFFFFF),
                             ctypes.c_uint64(chunk_seed),
                             self.sample_rows,
                             0,
@@ -1062,7 +1122,9 @@ class ObliquePool:
         scale_f32 = np.ascontiguousarray(self.scale_, dtype=np.float32)
         return offsets, indices, weights_f32, center_f32, scale_f32
 
-    def _transform_cpu_native(self, matrix: np.ndarray, out_dtype: np.dtype) -> Optional[np.ndarray]:
+    def _transform_cpu_native(
+        self, matrix: np.ndarray, out_dtype: np.dtype, *, copy_orig: int = 1
+    ) -> Optional[np.ndarray]:
         if _FLC_OBLIQUE_TRANSFORM is None or matrix.ndim != 2:
             return None
         if out_dtype == np.dtype(np.float32):
@@ -1098,15 +1160,13 @@ class ObliquePool:
 
         n, p = mat_in.shape
         offsets, indices, weights_f32, center_f32, scale_f32 = self._get_cpu_packed_metadata(p)
-        augmented = np.empty((n, p + self.num_projections), dtype=out_dtype)
+        out_cols = (p if copy_orig else 0) + self.num_projections
+        augmented = np.empty((n, out_cols), dtype=out_dtype)
         if self.has_rank_gauss_:
             assert _FLC_OBLIQUE_TRANSFORM_RANK_GAUSS is not None
-            assert self.rg_offsets_ is not None
-            assert self.rg_knots_x_ is not None
-            assert self.rg_knots_z_ is not None
-            rg_off = np.ascontiguousarray(self.rg_offsets_, dtype=np.int64)
-            rg_x_f32 = np.ascontiguousarray(self.rg_knots_x_, dtype=np.float32)
-            rg_z_f32 = np.ascontiguousarray(self.rg_knots_z_, dtype=np.float32)
+            rg_off, rg_x_f32, rg_z_f32 = _validate_rank_gauss_arrays(
+                p, self.rg_offsets_, self.rg_knots_x_, self.rg_knots_z_
+            )
             ret = _FLC_OBLIQUE_TRANSFORM_RANK_GAUSS(
                 mat_in.ctypes.data,
                 in_dtype_code,
@@ -1123,7 +1183,7 @@ class ObliquePool:
                 rg_off.ctypes.data,
                 rg_x_f32.ctypes.data,
                 rg_z_f32.ctypes.data,
-                1,
+                copy_orig,
                 out_dtype_code,
                 augmented.ctypes.data,
                 0,
@@ -1142,7 +1202,7 @@ class ObliquePool:
                 weights_f32.ctypes.data,
                 center_f32.ctypes.data,
                 scale_f32.ctypes.data,
-                1,
+                copy_orig,
                 out_dtype_code,
                 augmented.ctypes.data,
                 0,
@@ -1182,12 +1242,9 @@ class ObliquePool:
 
         if self.has_rank_gauss_:
             assert _FLC_OBLIQUE_TRANSFORM_CUDA_RANK_GAUSS is not None
-            assert self.rg_offsets_ is not None
-            assert self.rg_knots_x_ is not None
-            assert self.rg_knots_z_ is not None
-            rg_off = np.ascontiguousarray(self.rg_offsets_, dtype=np.int64)
-            rg_x_f32 = np.ascontiguousarray(self.rg_knots_x_, dtype=np.float32)
-            rg_z_f32 = np.ascontiguousarray(self.rg_knots_z_, dtype=np.float32)
+            rg_off, rg_x_f32, rg_z_f32 = _validate_rank_gauss_arrays(
+                p, self.rg_offsets_, self.rg_knots_x_, self.rg_knots_z_
+            )
             ret = _FLC_OBLIQUE_TRANSFORM_CUDA_RANK_GAUSS(
                 ctypes.c_void_p(data_ptr),
                 in_dtype_code,
@@ -1300,15 +1357,29 @@ class ObliquePool:
             out_dtype = np.dtype(np.float32)
         augmented: Any = self._transform_cpu_native(matrix, out_dtype)
         if augmented is None:
-            Z = np.empty((n, self.num_projections), dtype=np.float32)
-            center = np.asarray(self.center_, dtype=np.float32)
-            scale = np.asarray(self.scale_, dtype=np.float32)
-            for j, (idx_h, w_h) in enumerate(zip(self.feature_idx_, self.weights_, strict=True)):
-                cols = np.asarray(matrix[:, idx_h], dtype=np.float32)
-                cols = np.where(np.isnan(cols), center[idx_h], cols)
-                cols = (cols - center[idx_h]) / scale[idx_h]
-                Z[:, j] = cols @ np.asarray(w_h, dtype=np.float32)
-            augmented = np.concatenate([np.asarray(matrix, dtype=out_dtype), Z.astype(out_dtype)], axis=1)
+            # Explicit non-float32/float64 output dtype (e.g. float16, int) or exotic input dtype:
+            # compute projections via the native engine in float32 (copy_orig=0) so RankGauss and
+            # median/IQR match CPU/CUDA bit-for-bit, then cast and concatenate with original columns.
+            mat_native = matrix if matrix.dtype.kind in "biuf" else np.ascontiguousarray(matrix, dtype=np.float32)
+            z_native = self._transform_cpu_native(mat_native, np.dtype(np.float32), copy_orig=0)
+            if z_native is None:
+                z_native = self._transform_cpu_native(
+                    np.ascontiguousarray(matrix, dtype=np.float32), np.dtype(np.float32), copy_orig=0
+                )
+            if z_native is not None:
+                augmented = np.concatenate([np.asarray(matrix, dtype=out_dtype), z_native.astype(out_dtype)], axis=1)
+            else:
+                if self.has_rank_gauss_:
+                    raise RuntimeError("Native RankGauss transform is unavailable for fallback evaluation")
+                Z = np.empty((n, self.num_projections), dtype=np.float32)
+                center = np.asarray(self.center_, dtype=np.float32)
+                scale = np.asarray(self.scale_, dtype=np.float32)
+                for j, (idx_h, w_h) in enumerate(zip(self.feature_idx_, self.weights_, strict=True)):
+                    cols = np.asarray(matrix[:, idx_h], dtype=np.float32)
+                    cols = np.where(np.isnan(cols), center[idx_h], cols)
+                    cols = (cols - center[idx_h]) / scale[idx_h]
+                    Z[:, j] = cols @ np.asarray(w_h, dtype=np.float32)
+                augmented = np.concatenate([np.asarray(matrix, dtype=out_dtype), Z.astype(out_dtype)], axis=1)
         if is_dataframe:
             assert feature_names is not None
             columns = feature_names + [f"oblique_{j}" for j in range(self.num_projections)]
@@ -1348,8 +1419,14 @@ class ObliquePool:
         has_schema = self.feature_names_ is not None
         if has_schema and self.feature_schema_ is None:
             raise RuntimeError("fitted DataFrame schema is incomplete")
-        format_version = self.FORMAT_VERSION if has_schema else self.LEGACY_FORMAT_VERSION
-        blob = {
+        uses_rg_format = self.has_rank_gauss_ or (self.rank_gauss is not False)
+        if uses_rg_format:
+            format_version = self.RANK_GAUSS_FORMAT_VERSION
+        elif has_schema:
+            format_version = self.FORMAT_VERSION
+        else:
+            format_version = self.LEGACY_FORMAT_VERSION
+        blob: dict[str, Any] = {
             "format_version": format_version,
             "num_projections": self.num_projections,
             "density": list(self.density) if isinstance(self.density, tuple) else self.density,
@@ -1365,16 +1442,22 @@ class ObliquePool:
         if self.feature_names_ is not None:
             blob["feature_names"] = self.feature_names_
             blob["feature_schema"] = self.feature_schema_
-        if self.has_rank_gauss_:
-            assert self.rg_offsets_ is not None
-            assert self.rg_knots_x_ is not None
-            assert self.rg_knots_z_ is not None
-            blob["rank_gauss"] = {
-                "mode": self.rank_gauss,
-                "offsets": self.rg_offsets_.tolist(),
-                "knots_x": self.rg_knots_x_.tolist(),
-                "knots_z": self.rg_knots_z_.tolist(),
-            }
+        if uses_rg_format:
+            if self.has_rank_gauss_:
+                assert self.num_features_ is not None
+                rg_off, _, _ = _validate_rank_gauss_arrays(
+                    int(self.num_features_), self.rg_offsets_, self.rg_knots_x_, self.rg_knots_z_
+                )
+                assert self.rg_knots_x_ is not None
+                assert self.rg_knots_z_ is not None
+                blob["rank_gauss"] = {
+                    "mode": self.rank_gauss,
+                    "offsets": rg_off.tolist(),
+                    "knots_x": np.asarray(self.rg_knots_x_, dtype=np.float64).tolist(),
+                    "knots_z": np.asarray(self.rg_knots_z_, dtype=np.float64).tolist(),
+                }
+            else:
+                blob["rank_gauss"] = {"mode": self.rank_gauss}
         Path(path).write_text(json.dumps(blob))
 
     @classmethod
@@ -1382,16 +1465,24 @@ class ObliquePool:
         """Read a pool previously written by save()."""
         blob = json.loads(Path(path).read_text())
         format_version = blob["format_version"]
-        if format_version not in {cls.LEGACY_FORMAT_VERSION, cls.FORMAT_VERSION}:
+        if format_version not in {cls.LEGACY_FORMAT_VERSION, cls.FORMAT_VERSION, cls.RANK_GAUSS_FORMAT_VERSION}:
             raise ValueError(f"unsupported oblique pool format {blob['format_version']}")
         rg_blob = blob.get("rank_gauss")
+        if format_version == cls.RANK_GAUSS_FORMAT_VERSION:
+            if not isinstance(rg_blob, dict) or "mode" not in rg_blob:
+                raise ValueError("invalid rank_gauss metadata in v3 oblique pool")
+            rg_mode = _normalize_rank_gauss_mode(rg_blob["mode"])
+        elif rg_blob is not None:
+            raise ValueError("unexpected rank_gauss metadata in legacy v1/v2 oblique pool")
+        else:
+            rg_mode = False
         pool = cls(
             num_projections=blob["num_projections"],
             density=blob["density"],
             seed=blob["seed"],
-            rank_gauss=rg_blob.get("mode", True) if isinstance(rg_blob, dict) else False,
+            rank_gauss=rg_mode,
         )
-        pool.num_features_ = blob["num_features"]
+        pool.num_features_ = int(blob["num_features"])
         feature_names = blob.get("feature_names")
         if feature_names is not None:
             if (
@@ -1402,7 +1493,9 @@ class ObliquePool:
                 raise ValueError("invalid feature_names in oblique pool")
             pool.feature_names_ = feature_names
         feature_schema = blob.get("feature_schema")
-        if format_version == cls.FORMAT_VERSION:
+        if format_version == cls.FORMAT_VERSION or (
+            format_version == cls.RANK_GAUSS_FORMAT_VERSION and feature_names is not None
+        ):
             if (
                 feature_names is None
                 or not isinstance(feature_schema, list)
@@ -1416,10 +1509,17 @@ class ObliquePool:
             pool.feature_schema_ = [_column_schema_key(name) for name in feature_names]
         pool.center_ = np.asarray(blob["center"], dtype=np.float64)
         pool.scale_ = np.asarray(blob["scale"], dtype=np.float64)
-        if isinstance(rg_blob, dict):
-            pool.rg_offsets_ = np.asarray(rg_blob["offsets"], dtype=np.int64)
-            pool.rg_knots_x_ = np.asarray(rg_blob["knots_x"], dtype=np.float64)
-            pool.rg_knots_z_ = np.asarray(rg_blob["knots_z"], dtype=np.float64)
+        if isinstance(rg_blob, dict) and any(k in rg_blob for k in ("offsets", "knots_x", "knots_z")):
+            if not all(k in rg_blob for k in ("offsets", "knots_x", "knots_z")):
+                raise ValueError("incomplete rank_gauss knot arrays in v3 oblique pool")
+            rg_off_arr = np.asarray(rg_blob["offsets"], dtype=np.int64)
+            rg_x_arr = np.asarray(rg_blob["knots_x"], dtype=np.float64)
+            rg_z_arr = np.asarray(rg_blob["knots_z"], dtype=np.float64)
+            _validate_rank_gauss_arrays(pool.num_features_, rg_off_arr, rg_x_arr, rg_z_arr)
+            if len(rg_x_arr) > 0:
+                pool.rg_offsets_ = rg_off_arr
+                pool.rg_knots_x_ = rg_x_arr
+                pool.rg_knots_z_ = rg_z_arr
         feature_idx = [np.asarray(p["features"], dtype=np.int32) for p in blob["projections"]]
         weights = [np.asarray(p["weights"], dtype=np.float64) for p in blob["projections"]]
         assert pool.num_features_ is not None

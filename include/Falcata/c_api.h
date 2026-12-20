@@ -4338,7 +4338,8 @@ FALCATA_C_EXPORT int FLC_ObliquePoolFitRankGaussFree(double* rg_knots_x,
  * \param supervised_fraction Fraction of projections fitted via Ridge regression in ``[0, 1]``
  * \param ridge_lambda Positive L2 regularization coefficient for supervised Ridge projections
  * \param rank_gauss_mode RankGauss mode: 0 (off), 1 (auto for skewed/heavy-tailed/spiky columns), 2 (all continuous columns)
- * \param seed Deterministic PRNG seed
+ * \param sample_seed Deterministic PRNG seed for row sampling when ``nrow > sample_rows`` (use a common seed across multi-scale chunks so all chunks share identical normalization/knots; pass ``seed`` for single-chunk fits)
+ * \param seed Deterministic PRNG seed for projection subset and weight generation
  * \param sample_rows Maximum rows sampled for quantile/RankGauss/median/IQR estimation (> 0)
  * \param num_threads Number of OpenMP threads (<= 0 uses default)
  * \param[out] out_center Preallocated buffer of length ``ncol`` receiving feature medians
@@ -4347,10 +4348,10 @@ FALCATA_C_EXPORT int FLC_ObliquePoolFitRankGaussFree(double* rg_knots_x,
  * \param[out] out_proj_cols Output pointer receiving heap-allocated projection column indices
  * \param[out] out_proj_weights Output pointer receiving heap-allocated projection weights
  * \param[out] out_total_terms Output pointer receiving total projection term count
- * \param[out] out_rg_offsets Preallocated buffer of length ``ncol + 1`` receiving RankGauss knot CSR offsets (nullable when ``rank_gauss_mode == 0``)
- * \param[out] out_rg_knots_x Output pointer receiving heap-allocated RankGauss input x-knots (nullable when ``rank_gauss_mode == 0``)
- * \param[out] out_rg_knots_z Output pointer receiving heap-allocated RankGauss normal z-knots (nullable when ``rank_gauss_mode == 0``)
- * \param[out] out_total_rg_knots Output pointer receiving total RankGauss knot count (nullable when ``rank_gauss_mode == 0``)
+ * \param[out] out_rg_offsets Preallocated buffer of length ``ncol + 1`` receiving RankGauss knot CSR offsets (all zeros when no column qualifies; nullable when ``rank_gauss_mode == 0``)
+ * \param[out] out_rg_knots_x Output pointer receiving heap-allocated RankGauss input x-knots (set to NULL when 0 columns qualify; nullable when ``rank_gauss_mode == 0``)
+ * \param[out] out_rg_knots_z Output pointer receiving heap-allocated RankGauss normal z-knots (set to NULL when 0 columns qualify; nullable when ``rank_gauss_mode == 0``)
+ * \param[out] out_total_rg_knots Output pointer receiving total RankGauss knot count (0 when no column qualifies; nullable when ``rank_gauss_mode == 0``)
  * \return 0 when succeed, -1 when failure happens
  */
 FALCATA_C_EXPORT int FLC_ObliquePoolFitRankGauss(const void* data,
@@ -4368,6 +4369,7 @@ FALCATA_C_EXPORT int FLC_ObliquePoolFitRankGauss(const void* data,
                                                  double supervised_fraction,
                                                  double ridge_lambda,
                                                  int rank_gauss_mode,
+                                                 uint64_t sample_seed,
                                                  uint64_t seed,
                                                  int64_t sample_rows,
                                                  int num_threads,
@@ -4397,12 +4399,12 @@ FALCATA_C_EXPORT int FLC_ObliquePoolFitRankGauss(const void* data,
  * \param proj_weights Projection float32 weights of length ``proj_offsets[num_proj]``
  * \param center Per-column float32 medians of length ``ncol``
  * \param scale Per-column float32 scales of length ``ncol``
- * \param rg_offsets Optional CSR offsets of length ``ncol + 1`` for RankGauss knots (nullable)
- * \param rg_knots_x Optional strictly ascending float32 input x-knots of length ``rg_offsets[ncol]`` (nullable)
- * \param rg_knots_z Optional monotone float32 normal z-knots of length ``rg_offsets[ncol]`` (nullable)
+ * \param rg_offsets Optional CSR offsets of length ``ncol + 1`` for RankGauss knots (per-column count must be 0 or in ``[2, 64]``; nullable)
+ * \param rg_knots_x Optional float32 input x-knots of length ``rg_offsets[ncol]``, strictly ascending within each column (nullable only when ``rg_offsets == NULL`` or ``rg_offsets[ncol] == 0``)
+ * \param rg_knots_z Optional finite float32 normal z-knots of length ``rg_offsets[ncol]``, non-decreasing within each column (nullable only when ``rg_offsets == NULL`` or ``rg_offsets[ncol] == 0``)
  * \param copy_orig 1 to write ``[raw | proj]``, 0 to write ``[proj]`` only
  * \param out_dtype Output element type (``C_API_DTYPE_FLOAT32`` or ``C_API_DTYPE_FLOAT64``)
- * \param out Output row-major matrix pointer
+ * \param[out] out Output row-major matrix pointer
  * \param num_threads Number of OpenMP threads (<= 0 uses default)
  * \return 0 when succeed, -1 when failure happens
  */
@@ -4441,12 +4443,12 @@ FALCATA_C_EXPORT int FLC_ObliqueTransformRankGauss(const void* data,
  * \param proj_weights Host projection float32 weights of length ``proj_offsets[num_proj]``
  * \param center Host per-column float32 medians of length ``ncol``
  * \param scale Host per-column float32 scales of length ``ncol``
- * \param rg_offsets Optional host CSR offsets of length ``ncol + 1`` for RankGauss knots (nullable)
- * \param rg_knots_x Optional host strictly ascending float32 input x-knots of length ``rg_offsets[ncol]`` (nullable)
- * \param rg_knots_z Optional host monotone float32 normal z-knots of length ``rg_offsets[ncol]`` (nullable)
+ * \param rg_offsets Optional host CSR offsets of length ``ncol + 1`` for RankGauss knots (per-column count must be 0 or in ``[2, 64]``; nullable)
+ * \param rg_knots_x Optional host float32 input x-knots of length ``rg_offsets[ncol]``, strictly ascending within each column (nullable only when ``rg_offsets == NULL`` or ``rg_offsets[ncol] == 0``)
+ * \param rg_knots_z Optional host finite float32 normal z-knots of length ``rg_offsets[ncol]``, non-decreasing within each column (nullable only when ``rg_offsets == NULL`` or ``rg_offsets[ncol] == 0``)
  * \param copy_orig 1 to write ``[raw | proj]``, 0 to write ``[proj]`` only
  * \param out_dtype Output element type (``C_API_DTYPE_FLOAT32`` or ``C_API_DTYPE_FLOAT64``)
- * \param out Output CUDA device row-major matrix pointer
+ * \param[out] out Output CUDA device row-major matrix pointer
  * \param device_id CUDA device ordinal (< 0 to infer from pointer)
  * \param cuda_stream Optional CUDA stream handle (NULL for default stream)
  * \return 0 when succeed, -1 when failure happens
@@ -4549,9 +4551,9 @@ FALCATA_C_EXPORT int FLC_BoosterSetObliquePoolEx(BoosterHandle handle,
  * \param scale Per-raw-feature robust scale of length ``num_raw_features`` (finite, > 0)
  * \param na_summary_blocks Number of missingness summary blocks in ``[0, 32]`` (0 disables NA summary)
  * \param na_raw_limit Number of leading raw columns scanned for NaN in ``[0, num_raw_features]`` (0 means all)
- * \param rg_offsets Optional CSR offsets of length ``num_raw_features + 1`` for RankGauss knots (nullable)
- * \param rg_knots_x Optional strictly ascending (in float32) input x-knots of length ``rg_offsets[num_raw_features]`` (nullable)
- * \param rg_knots_z Optional monotone finite normal z-knots of length ``rg_offsets[num_raw_features]`` (nullable)
+ * \param rg_offsets Optional CSR offsets of length ``num_raw_features + 1`` for RankGauss knots (per-column count must be 0 or in ``[2, 64]``; ignored when ``num_proj == 0`` or ``proj_offsets[num_proj] == 0``; nullable)
+ * \param rg_knots_x Optional input x-knots of length ``rg_offsets[num_raw_features]``, strictly ascending in float32 within each column (nullable only when ``rg_offsets == NULL`` or ``rg_offsets[num_raw_features] == 0``)
+ * \param rg_knots_z Optional finite normal z-knots of length ``rg_offsets[num_raw_features]``, non-decreasing within each column (nullable only when ``rg_offsets == NULL`` or ``rg_offsets[num_raw_features] == 0``)
  * \return 0 when succeed, -1 when failure happens
  */
 FALCATA_C_EXPORT int FLC_BoosterSetObliquePoolV2(BoosterHandle handle,

@@ -6,6 +6,7 @@
 #define FALCATA_SRC_IO_OBLIQUE_TRANSFORM_HPP_
 
 #include <Falcata/c_api.h>
+#include <Falcata/oblique_pool.h>
 #include <Falcata/utils/common.h>
 #include <Falcata/utils/log.h>
 #include <Falcata/utils/openmp_wrapper.h>
@@ -95,7 +96,14 @@ inline float NormalizeValueRG(InT raw,
           r = mid;
         }
       }
-      const float t = (v - rg_knots_x[l]) / (rg_knots_x[l + 1] - rg_knots_x[l]);
+      const float dx = rg_knots_x[l + 1] - rg_knots_x[l];
+      float t;
+      if (std::isfinite(dx)) {
+        t = (v - rg_knots_x[l]) / dx;
+      } else {
+        const float half_dx = (rg_knots_x[l + 1] * 0.5f) - (rg_knots_x[l] * 0.5f);
+        t = ((v * 0.5f) - (rg_knots_x[l] * 0.5f)) / half_dx;
+      }
       return rg_knots_z[l] + t * (rg_knots_z[l + 1] - rg_knots_z[l]);
     }
   }
@@ -603,7 +611,7 @@ inline int64_t ValidateRankGaussTransformArgs(const char* api_name,
   if (rg_offsets[0] != 0) {
     Log::Fatal("%s: rg_offsets[0] (%" PRId64 ") must be 0", api_name, rg_offsets[0]);
   }
-  constexpr int32_t kMaxRG = 64;
+  constexpr int32_t kMaxRG = EmbeddedObliquePool::kMaxRankGaussKnots;
   for (int32_t c = 0; c < ncol; ++c) {
     const int64_t lo = rg_offsets[c];
     const int64_t hi = rg_offsets[c + 1];
@@ -661,11 +669,12 @@ inline void ObliqueTransformRankGauss(const void* data,
                                       int out_dtype,
                                       void* out,
                                       int num_threads) {
+  const char* api_name = (rg_offsets != nullptr) ? "FLC_ObliqueTransformRankGauss" : "FLC_ObliqueTransform";
   ValidateObliqueTransformArgs(
-      "FLC_ObliqueTransform", data, data_type, nrow, ncol, num_proj,
+      api_name, data, data_type, nrow, ncol, num_proj,
       proj_offsets, proj_cols, proj_weights, center, scale, copy_orig, out_dtype, out);
   const int64_t total_rg = ValidateRankGaussTransformArgs(
-      "FLC_ObliqueTransform", ncol, rg_offsets, rg_knots_x, rg_knots_z);
+      api_name, ncol, rg_offsets, rg_knots_x, rg_knots_z);
   const int64_t* eff_rg_off = (total_rg > 0) ? rg_offsets : nullptr;
   const float* eff_rg_x = (total_rg > 0) ? rg_knots_x : nullptr;
   const float* eff_rg_z = (total_rg > 0) ? rg_knots_z : nullptr;
@@ -1076,14 +1085,14 @@ inline void ComputeColumnRankGaussKnots(const std::vector<float>& non_nan_vals,
     const double xmin = static_cast<double>(fin.front());
     const double xmax = static_cast<double>(fin.back());
     bool trigger = false;
-    if (!(iqr > 1e-9)) {
-      // Zero-inflated / spiky column where IQR collapsed while range is non-trivial.
+    const double span = xmax - xmin;
+    if (!(iqr > 1e-6 * span)) {
+      // Zero-inflated / spiky column where IQR collapsed relative to the finite span.
       trigger = true;
     } else {
       const double upper_tail = (xmax - q50) / iqr;
       const double lower_tail = (q50 - xmin) / iqr;
-      const double bowley_skew = std::fabs((q75 + q25 - 2.0 * q50) / iqr);
-      if (upper_tail > 6.0 || lower_tail > 6.0 || bowley_skew > 0.30) {
+      if (upper_tail > 15.0 || lower_tail > 15.0) {
         trigger = true;
       }
     }
@@ -1420,6 +1429,7 @@ inline void ObliquePoolFitRankGauss(const void* data,
                                     double supervised_fraction,
                                     double ridge_lambda,
                                     int rank_gauss_mode,
+                                    uint64_t sample_seed,
                                     uint64_t seed,
                                     int64_t sample_rows,
                                     int num_threads,
@@ -1433,6 +1443,7 @@ inline void ObliquePoolFitRankGauss(const void* data,
                                     double** out_rg_knots_x,
                                     double** out_rg_knots_z,
                                     int64_t* out_total_rg_knots) {
+  const char* api_name = (rank_gauss_mode > 0) ? "FLC_ObliquePoolFitRankGauss" : "FLC_ObliquePoolFitSupervised";
   if (rank_gauss_mode < 0 || rank_gauss_mode > 2) {
     Log::Fatal("FLC_ObliquePoolFitRankGauss: rank_gauss_mode (%d) must be 0 (off), 1 (auto), or 2 (all)",
                rank_gauss_mode);
@@ -1446,28 +1457,28 @@ inline void ObliquePoolFitRankGauss(const void* data,
   if (out_rg_knots_z != nullptr) *out_rg_knots_z = nullptr;
   if (out_total_rg_knots != nullptr) *out_total_rg_knots = 0;
   if (!std::isfinite(supervised_fraction) || supervised_fraction < 0.0 || supervised_fraction > 1.0) {
-    Log::Fatal("FLC_ObliquePoolFitSupervised: supervised_fraction (%g) must be in [0, 1]", supervised_fraction);
+    Log::Fatal("%s: supervised_fraction (%g) must be in [0, 1]", api_name, supervised_fraction);
   }
   if (!std::isfinite(ridge_lambda) || ridge_lambda <= 0.0) {
-    Log::Fatal("FLC_ObliquePoolFitSupervised: ridge_lambda (%g) must be finite and > 0", ridge_lambda);
+    Log::Fatal("%s: ridge_lambda (%g) must be finite and > 0", api_name, ridge_lambda);
   }
   if (nrow < 0) {
-    Log::Fatal("FLC_ObliquePoolFitSupervised: nrow (%" PRId64 ") must be non-negative", nrow);
+    Log::Fatal("%s: nrow (%" PRId64 ") must be non-negative", api_name, nrow);
   }
   if (ncol < 2) {
-    Log::Fatal("FLC_ObliquePoolFitSupervised: need at least 2 features to form projections (got %d)", ncol);
+    Log::Fatal("%s: need at least 2 features to form projections (got %d)", api_name, ncol);
   }
   if (is_device_data != 0 && is_device_data != 1) {
-    Log::Fatal("FLC_ObliquePoolFitSupervised: is_device_data (%d) must be 0 or 1", is_device_data);
+    Log::Fatal("%s: is_device_data (%d) must be 0 or 1", api_name, is_device_data);
   }
   if (num_proj <= 0) {
-    Log::Fatal("FLC_ObliquePoolFitSupervised: num_proj (%d) must be positive", num_proj);
+    Log::Fatal("%s: num_proj (%d) must be positive", api_name, num_proj);
   }
   if (!std::isfinite(density) || density < 1.0) {
-    Log::Fatal("FLC_ObliquePoolFitSupervised: density (%g) must be finite and >= 1", density);
+    Log::Fatal("%s: density (%g) must be finite and >= 1", api_name, density);
   }
   if (sample_rows <= 0) {
-    Log::Fatal("FLC_ObliquePoolFitSupervised: sample_rows (%" PRId64 ") must be positive", sample_rows);
+    Log::Fatal("%s: sample_rows (%" PRId64 ") must be positive", api_name, sample_rows);
   }
   switch (data_type) {
     case C_API_DTYPE_FLOAT32:
@@ -1481,26 +1492,30 @@ inline void ObliquePoolFitRankGauss(const void* data,
     case C_API_DTYPE_FLOAT16:
       break;
     default:
-      Log::Fatal("FLC_ObliquePoolFitSupervised: unsupported data_type %d", data_type);
+      Log::Fatal("%s: unsupported data_type %d", api_name, data_type);
   }
   if (out_center == nullptr || out_scale == nullptr || out_proj_offsets == nullptr ||
       out_proj_cols == nullptr || out_proj_weights == nullptr || out_total_terms == nullptr) {
-    Log::Fatal("FLC_ObliquePoolFitSupervised: output pointer argument is null");
+    Log::Fatal("%s: output pointer argument is null", api_name);
   }
   if (nrow > 0 && data == nullptr) {
-    Log::Fatal("FLC_ObliquePoolFitSupervised: input data is null");
+    Log::Fatal("%s: input data is null", api_name);
   }
 
+  // Separate row-sampling RNG from projection-drawing RNG when sample_seed != seed so multi-scale
+  // density chunks draw identical row samples and normalization statistics when nrow > sample_rows.
+  oblique_detail::ObliqueRng sample_rng(sample_seed);
   oblique_detail::ObliqueRng rng(seed);
 
   // 1. Sample up to sample_rows distinct rows without replacement (sorted ascending).
   std::vector<int64_t> sampled_indices;
   const int64_t num_sample = std::min<int64_t>(nrow, sample_rows);
   if (nrow > sample_rows) {
+    oblique_detail::ObliqueRng& s_rng = (sample_seed == seed) ? rng : sample_rng;
     std::unordered_set<int64_t> chosen;
     chosen.reserve(static_cast<size_t>(num_sample) * 2);
     for (int64_t j = nrow - num_sample; j < nrow; ++j) {
-      const int64_t t = static_cast<int64_t>(rng.NextBounded(static_cast<uint64_t>(j + 1)));
+      const int64_t t = static_cast<int64_t>(s_rng.NextBounded(static_cast<uint64_t>(j + 1)));
       if (!chosen.insert(t).second) {
         chosen.insert(j);
       }
@@ -1551,6 +1566,24 @@ inline void ObliquePoolFitRankGauss(const void* data,
               col_vals, rank_gauss_mode, &col_rg_x[static_cast<size_t>(c)], &col_rg_z[static_cast<size_t>(c)]);
         }
         oblique_detail::ComputeColumnMedianAndScale(&col_vals, &out_center[c], &out_scale[c]);
+        if (rank_gauss_mode > 0 &&
+            (!std::isfinite(out_center[c]) || !std::isfinite(static_cast<float>(out_center[c])) ||
+             !std::isfinite(out_scale[c]) || !std::isfinite(static_cast<float>(out_scale[c])) ||
+             static_cast<float>(out_scale[c]) <= 0.0f)) {
+          std::vector<float> fin_only;
+          fin_only.reserve(col_vals.size());
+          for (float fv : col_vals) {
+            if (std::isfinite(fv)) fin_only.push_back(fv);
+          }
+          oblique_detail::ComputeColumnMedianAndScale(&fin_only, &out_center[c], &out_scale[c]);
+          if (!std::isfinite(out_center[c]) || !std::isfinite(static_cast<float>(out_center[c]))) {
+            out_center[c] = 0.0;
+          }
+          if (!std::isfinite(out_scale[c]) || !std::isfinite(static_cast<float>(out_scale[c])) ||
+              static_cast<float>(out_scale[c]) <= 0.0f) {
+            out_scale[c] = 1.0;
+          }
+        }
         OMP_LOOP_EX_END();
       }
       OMP_THROW_EX();
@@ -1568,6 +1601,24 @@ inline void ObliquePoolFitRankGauss(const void* data,
               col_vals, rank_gauss_mode, &col_rg_x[static_cast<size_t>(c)], &col_rg_z[static_cast<size_t>(c)]);
         }
         oblique_detail::ComputeColumnMedianAndScale(&col_vals, &out_center[c], &out_scale[c]);
+        if (rank_gauss_mode > 0 &&
+            (!std::isfinite(out_center[c]) || !std::isfinite(static_cast<float>(out_center[c])) ||
+             !std::isfinite(out_scale[c]) || !std::isfinite(static_cast<float>(out_scale[c])) ||
+             static_cast<float>(out_scale[c]) <= 0.0f)) {
+          std::vector<float> fin_only;
+          fin_only.reserve(col_vals.size());
+          for (float fv : col_vals) {
+            if (std::isfinite(fv)) fin_only.push_back(fv);
+          }
+          oblique_detail::ComputeColumnMedianAndScale(&fin_only, &out_center[c], &out_scale[c]);
+          if (!std::isfinite(out_center[c]) || !std::isfinite(static_cast<float>(out_center[c]))) {
+            out_center[c] = 0.0;
+          }
+          if (!std::isfinite(out_scale[c]) || !std::isfinite(static_cast<float>(out_scale[c])) ||
+              static_cast<float>(out_scale[c]) <= 0.0f) {
+            out_scale[c] = 1.0;
+          }
+        }
         OMP_LOOP_EX_END();
       }
       OMP_THROW_EX();
@@ -1895,7 +1946,7 @@ inline void ObliquePoolFitSupervised(const void* data,
       data, data_type, nrow, ncol, row_stride, col_stride,
       is_device_data, device_id, cuda_stream, y,
       num_proj, density, supervised_fraction, ridge_lambda, /*rank_gauss_mode=*/0,
-      seed, sample_rows, num_threads,
+      /*sample_seed=*/seed, seed, sample_rows, num_threads,
       out_center, out_scale, out_proj_offsets, out_proj_cols, out_proj_weights, out_total_terms,
       /*out_rg_offsets=*/nullptr, /*out_rg_knots_x=*/nullptr,
       /*out_rg_knots_z=*/nullptr, /*out_total_rg_knots=*/nullptr);

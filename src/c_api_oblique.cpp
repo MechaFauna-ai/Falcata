@@ -212,6 +212,7 @@ int FLC_ObliquePoolFitRankGauss(const void* data,
                                 double supervised_fraction,
                                 double ridge_lambda,
                                 int rank_gauss_mode,
+                                uint64_t sample_seed,
                                 uint64_t seed,
                                 int64_t sample_rows,
                                 int num_threads,
@@ -229,7 +230,7 @@ int FLC_ObliquePoolFitRankGauss(const void* data,
   Falcata::ObliquePoolFitRankGauss(data, data_type, nrow, ncol, row_stride, col_stride,
                                    is_device_data, device_id, cuda_stream, y,
                                    num_proj, density, supervised_fraction, ridge_lambda, rank_gauss_mode,
-                                   seed, sample_rows, num_threads,
+                                   sample_seed, seed, sample_rows, num_threads,
                                    out_center, out_scale, out_proj_offsets,
                                    out_proj_cols, out_proj_weights, out_total_terms,
                                    out_rg_offsets, out_rg_knots_x, out_rg_knots_z, out_total_rg_knots);
@@ -308,7 +309,7 @@ void SetObliquePoolImpl(const char* api_name,
     pool->proj_cols.assign(proj_cols, proj_cols + total_terms);
     pool->proj_weights.assign(proj_weights, proj_weights + total_terms);
   }
-  if (rg_offsets != nullptr) {
+  if (rg_offsets != nullptr && total_terms > 0) {
     if (rg_offsets[0] != 0) {
       Falcata::Log::Fatal("%s: rg_offsets[0] (%" PRId64 ") must be 0", api_name, rg_offsets[0]);
     }

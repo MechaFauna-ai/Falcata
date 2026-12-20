@@ -285,9 +285,9 @@ def test_dataframe_schema_is_persisted_backward_compatibly(tmp_path):
     assert json.loads(numpy_path.read_text())["format_version"] == 1
     ObliquePool.load(numpy_path)
 
-    blob["format_version"] = 3
+    blob["format_version"] = 4
     path.write_text(json.dumps(blob))
-    with pytest.raises(ValueError, match="unsupported oblique pool format 3"):
+    with pytest.raises(ValueError, match="unsupported oblique pool format 4"):
         ObliquePool.load(path)
 
 

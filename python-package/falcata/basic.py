@@ -8377,15 +8377,22 @@ class Booster:
                     cols = np.empty(0, dtype=np.int32)
                     weights = np.empty(0, dtype=np.float64)
                 if getattr(pool, "has_rank_gauss_", False) and total_terms > 0:
-                    p_rg_off = np.asarray(pool.rg_offsets_, dtype=np.int64)
-                    p_rg_x = np.asarray(pool.rg_knots_x_, dtype=np.float64)
-                    p_rg_z = np.asarray(pool.rg_knots_z_, dtype=np.float64)
-                    if p_rg_off.shape != (pool_n_feat + 1,):
-                        raise ValueError(f"pool.rg_offsets_ shape {p_rg_off.shape} must equal ({pool_n_feat + 1},)")
-                    if col_map is None:
-                        rg_offsets_raw = np.ascontiguousarray(p_rg_off, dtype=np.int64)
-                        rg_knots_x_raw = np.ascontiguousarray(p_rg_x, dtype=np.float64)
-                        rg_knots_z_raw = np.ascontiguousarray(p_rg_z, dtype=np.float64)
+                    from .oblique import _validate_rank_gauss_arrays  # noqa: PLC0415
+
+                    p_rg_off, _, _ = _validate_rank_gauss_arrays(
+                        pool_n_feat,
+                        getattr(pool, "rg_offsets_", None),
+                        getattr(pool, "rg_knots_x_", None),
+                        getattr(pool, "rg_knots_z_", None),
+                    )
+                    p_rg_x = np.ascontiguousarray(pool.rg_knots_x_, dtype=np.float64)
+                    p_rg_z = np.ascontiguousarray(pool.rg_knots_z_, dtype=np.float64)
+                    if len(p_rg_x) == 0:
+                        pass
+                    elif col_map is None:
+                        rg_offsets_raw = p_rg_off
+                        rg_knots_x_raw = p_rg_x
+                        rg_knots_z_raw = p_rg_z
                     else:
                         raw_x_by_col: List[Optional[np.ndarray]] = [None] * n_raw
                         raw_z_by_col: List[Optional[np.ndarray]] = [None] * n_raw

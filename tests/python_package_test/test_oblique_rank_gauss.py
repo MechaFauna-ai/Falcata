@@ -1,6 +1,7 @@
 # coding: utf-8
 """Tests for PR 16: EmbeddedObliquePool v2 (native C++/CUDA monotone piecewise-linear RankGauss)."""
 
+import json
 import os
 import pickle
 
@@ -36,9 +37,29 @@ def test_oblique_pool_v2_rank_gauss_skewed_clamping_persistence_and_parity(devic
     assert pool_auto.rg_offsets_ is not None
     assert pool_auto.rg_offsets_[1] - pool_auto.rg_offsets_[0] >= 4  # skewed col 0
     assert pool_auto.rg_offsets_[2] - pool_auto.rg_offsets_[1] >= 4  # spiky col 1
+    assert pool_auto.rg_offsets_[3] - pool_auto.rg_offsets_[2] == 0  # symmetric Gaussian col 2 stays linear in auto
     assert pool_auto.rg_offsets_[4] - pool_auto.rg_offsets_[3] == 0  # binary col 3 stays linear
     assert X_aug.shape == (n, 4 + 32)
     assert np.all(np.isfinite(X_aug[:, 4:]))
+
+    # Independent pure-Python piecewise-linear interpolation reference check on exact knots & interior points.
+    ref_norm = np.empty((len(X), 4), dtype=np.float32)
+    for c in range(4):
+        lo, hi = int(pool_auto.rg_offsets_[c]), int(pool_auto.rg_offsets_[c + 1])
+        col_f32 = X[:, c].astype(np.float32)
+        if hi - lo >= 2:
+            kx = pool_auto.rg_knots_x_[lo:hi].astype(np.float32)
+            kz = pool_auto.rg_knots_z_[lo:hi].astype(np.float32)
+            z = np.interp(col_f32, kx, kz).astype(np.float32)
+            z = np.where(np.isnan(col_f32), np.float32(0.0), z)
+            ref_norm[:, c] = z
+        else:
+            ctr = np.float32(pool_auto.center_[c])
+            scl = np.float32(pool_auto.scale_[c])
+            ref_norm[:, c] = (np.where(np.isnan(col_f32), ctr, col_f32) - ctr) / scl
+    for j in range(pool_auto.num_projections):
+        expected_j = ref_norm[:, pool_auto.feature_idx_[j]] @ pool_auto.weights_[j].astype(np.float32)
+        np.testing.assert_allclose(X_aug[:, 4 + j], expected_j, rtol=1e-5, atol=1e-5)
 
     # Extreme test-time outliers (1e12, -1e12, +inf, -inf, NaN) must clamp smoothly into finite [-3, +3] per term!
     X_te = X[:40].copy()
@@ -153,3 +174,124 @@ def test_diverse_ensemble_oblique_rank_gauss_with_cats_and_na_summary(device_typ
     np.testing.assert_allclose(ens.predict(X_te), p_cpu, rtol=1e-4, atol=1e-4)
     if device_type == "cuda":
         np.testing.assert_allclose(bst.predict(X_te, device="cuda"), p_cpu, rtol=1e-4, atol=1e-4)
+
+
+@pytest.mark.parametrize("device_type", ["cpu", "cuda"])
+def test_oblique_rank_gauss_review_regressions_edge_cases_and_safety(device_type, tmp_path):
+    """Regression tests covering all Claude + Codex PR 16 findings: memory safety, float16 fallback, inf, overflow, v3 JSON."""
+    if device_type == "cuda" and os.environ.get("TASK", "") != "cuda":
+        pytest.skip("CUDA tests run under TASK=cuda")
+
+    rng = np.random.default_rng(1603)
+    n = 300
+    X = np.column_stack(
+        [
+            np.exp(rng.normal(0.0, 2.0, size=n)),
+            rng.normal(0.0, 1.0, size=n),
+            rng.uniform(-1.0, 1.0, size=n),
+        ]
+    ).astype(np.float32)
+    y = rng.normal(size=n).astype(np.float64)
+
+    # 1) rank_gauss=True activates all 3 continuous columns, including symmetric Gaussian col 1;
+    #    multi-scale density with nrow > sample_rows works consistently and np.bool_(True) is normalized!
+    pool_all = flc.ObliquePool(
+        num_projections=12, density=(2.0, 3.0), seed=5, sample_rows=100, rank_gauss=np.bool_(True)
+    )
+    assert pool_all.rank_gauss is True
+    with pytest.raises(ValueError, match="rank_gauss"):
+        flc.ObliquePool(num_projections=4, rank_gauss=1)  # type: ignore[arg-type]
+    pool_all.fit_transform(X, y=y, supervised_fraction=0.5, ridge_lambda=5.0)
+    assert pool_all.rg_offsets_ is not None
+    assert np.all(np.diff(pool_all.rg_offsets_) >= 4)
+
+    # 2) Non-float32/float64 output dtype (float16) must use native RankGauss, NOT linear fallback!
+    out_f32 = pool_all.transform(X[:20], dtype=np.float32)
+    out_f16 = pool_all.transform(X[:20], dtype=np.float16)
+    np.testing.assert_allclose(out_f16[:, 3:].astype(np.float32), out_f32[:, 3:].astype(np.float16), atol=1e-2)
+
+    # 3) F-contiguous / non-contiguous sliced input matches C-contiguous bit-for-bit.
+    X_f = np.asfortranarray(X[:40:2])
+    np.testing.assert_allclose(pool_all.transform(X_f)[:, 3:], pool_all.transform(np.ascontiguousarray(X_f))[:, 3:])
+
+    # 4) JSON v3 versioning + malformed sidecar rejection BEFORE native ctypes boundary!
+    jpath = tmp_path / "rg_v3.json"
+    pool_all.save(jpath)
+
+    blob = json.loads(jpath.read_text())
+    assert blob["format_version"] == 3
+    # Truncate knots_x -> must raise ValueError cleanly (no C heap over-read!).
+    bad_blob = json.loads(jpath.read_text())
+    bad_blob["rank_gauss"]["knots_x"] = bad_blob["rank_gauss"]["knots_x"][:2]
+    bad_path = tmp_path / "rg_bad.json"
+    bad_path.write_text(json.dumps(bad_blob))
+    with pytest.raises(ValueError, match="must be 1-D of length"):
+        flc.ObliquePool.load(bad_path)
+    # Legacy v1 with rank_gauss field must be rejected.
+    bad_v1 = json.loads(jpath.read_text())
+    bad_v1["format_version"] = 1
+    bad_v1_path = tmp_path / "rg_bad_v1.json"
+    bad_v1_path.write_text(json.dumps(bad_v1))
+    with pytest.raises(ValueError, match="unexpected rank_gauss"):
+        flc.ObliquePool.load(bad_v1_path)
+
+    # Inactive rank_gauss="auto" on all-binary table persists as v3 with mode="auto" preserved!
+    X_bin = rng.integers(0, 2, size=(100, 3)).astype(np.float32)
+    p_bin = flc.ObliquePool(num_projections=4, density=2.0, seed=1, rank_gauss="auto").fit(X_bin)
+    assert p_bin.has_rank_gauss_ is False
+    bin_path = tmp_path / "rg_bin.json"
+    p_bin.save(bin_path)
+    p_bin_re = flc.ObliquePool.load(bin_path)
+    assert p_bin_re.rank_gauss == "auto"
+    assert p_bin_re.has_rank_gauss_ is False
+
+    # 5) Infinite training values (>50% +inf alongside 40 finite values) fit & embed cleanly into Booster!
+    X_inf = np.column_stack(
+        [
+            np.concatenate([np.linspace(0.0, 10.0, 40), np.full(60, np.inf)]),
+            rng.normal(size=100),
+        ]
+    ).astype(np.float32)
+    y_inf = rng.normal(size=100)
+    p_inf = flc.ObliquePool(num_projections=4, density=2.0, seed=2, rank_gauss=True)
+    X_inf_aug = p_inf.fit_transform(X_inf)
+    assert np.all(np.isfinite(X_inf_aug[:, 2:]))
+    b_inf = flc.train(
+        {"objective": "regression", "num_leaves": 7, "verbose": -1},
+        flc.Dataset(X_inf_aug, label=y_inf),
+        num_boost_round=5,
+    )
+    b_inf.set_oblique_pool(p_inf)
+    p_inf_cpu = b_inf.predict(X_inf[:15], device="cpu")
+    assert np.all(np.isfinite(p_inf_cpu))
+    if device_type == "cuda":
+        np.testing.assert_allclose(b_inf.predict(X_inf[:15], device="cuda"), p_inf_cpu, rtol=1e-4, atol=1e-4)
+
+    # 6) Extreme finite float32 knot span ([-3e38, -2e38] & [2e38, 3e38]): zero NaN overflow in interpolation!
+    x_ext = np.concatenate([np.linspace(-3e38, -2e38, 50), np.linspace(2e38, 3e38, 50)]).astype(np.float32)
+    X_ext = np.column_stack([x_ext, rng.normal(size=100).astype(np.float32)])
+    p_ext = flc.ObliquePool(num_projections=4, density=2.0, seed=3, rank_gauss=True)
+    X_ext_aug = p_ext.fit_transform(X_ext)
+    X_ext_q = np.array([[1.9e38, 0.0], [-1.9e38, 0.5], [0.0, -0.5]], dtype=np.float32)
+    out_ext = p_ext.transform(X_ext_q)
+    assert np.all(np.isfinite(out_ext[:, 2:]))
+    b_ext = flc.train(
+        {"objective": "regression", "num_leaves": 7, "verbose": -1},
+        flc.Dataset(X_ext_aug, label=y_inf),
+        num_boost_round=5,
+    )
+    b_ext.set_oblique_pool(p_ext)
+    pe_cpu = b_ext.predict(X_ext_q, device="cpu")
+    assert np.all(np.isfinite(pe_cpu))
+    if device_type == "cuda":
+        np.testing.assert_allclose(b_ext.predict(X_ext_q, device="cuda"), pe_cpu, rtol=1e-4, atol=1e-4)
+
+    # 7) zero_terms=True on a RankGauss pool writes version=1 cleanly!
+    b_zero = flc.train(
+        {"objective": "regression", "num_leaves": 7, "verbose": -1},
+        flc.Dataset(np.hstack([X, np.zeros((n, 12), dtype=np.float32)]), label=y),
+        num_boost_round=5,
+    )
+    b_zero.set_oblique_pool(pool_all, zero_terms=True)
+    assert "oblique_pool:\nversion=1\n" in b_zero.model_to_string()
+    assert "rg_offsets=" not in b_zero.model_to_string()

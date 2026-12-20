@@ -316,7 +316,14 @@ struct EmbeddedObliquePool {
             r = mid;
           }
         }
-        const float t = (v - rg_x[l]) / (rg_x[l + 1] - rg_x[l]);
+        const float dx = rg_x[l + 1] - rg_x[l];
+        float t;
+        if (std::isfinite(dx)) {
+          t = (v - rg_x[l]) / dx;
+        } else {
+          const float half_dx = (rg_x[l + 1] * 0.5f) - (rg_x[l] * 0.5f);
+          t = ((v * 0.5f) - (rg_x[l] * 0.5f)) / half_dx;
+        }
         return rg_z[l] + t * (rg_z[l + 1] - rg_z[l]);
       }
     }
