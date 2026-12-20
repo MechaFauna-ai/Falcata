@@ -197,6 +197,142 @@ inline double ComputeNegPRAUC(const double* scores,
   return 1.0 - ap;
 }
 
+/*!
+ * \brief 2-D damped Newton-Raphson Platt calibration min_{a >= 1e-4, b} weighted_logloss(a * z + b, y).
+ *        Preserves monotonic ranking (exact PR-AUC and ROC-AUC) while calibrating raw logits for LogLoss.
+ */
+inline void FitPlattCalibration(const double* z,
+                                const double* y,
+                                const double* sample_weight,
+                                int64_t n_rows,
+                                int num_threads,
+                                double* out_scale,
+                                double* out_bias,
+                                bool fit_bias = true) {
+  double a = 1.0;
+  double b = 0.0;
+  const int nthreads = EffectiveSelectorThreads(num_threads);
+  const int eff_threads = (n_rows >= 4096) ? nthreads : 1;
+
+  // Guard degenerate all-positive or all-negative weighted targets.
+  double w_pos = 0.0, w_neg = 0.0;
+  #pragma omp parallel for num_threads(eff_threads) schedule(static) reduction(+:w_pos, w_neg)
+  for (int64_t i = 0; i < n_rows; ++i) {
+    const double wi = (sample_weight != nullptr) ? sample_weight[i] : 1.0;
+    if (y[i] > 0.0) {
+      w_pos += wi;
+    } else {
+      w_neg += wi;
+    }
+  }
+  if (!(w_pos > 0.0) || !(w_neg > 0.0)) {
+    *out_scale = a;
+    *out_bias = 0.0;
+    return;
+  }
+
+  auto eval_loss = [&](double ca, double cb) -> double {
+    double sl = 0.0;
+    double sw = 0.0;
+    // MSVC (C2326) rejects a combined `parallel for` inside a lambda that uses a
+    // captured local in its clauses; use a lambda-local copy and split the
+    // construct, as the other selector lambdas do.
+    const int lt = eff_threads;
+    #pragma omp parallel num_threads(lt)
+    {
+      #pragma omp for schedule(static) reduction(+:sl, sw)
+      for (int64_t i = 0; i < n_rows; ++i) {
+        const double wi = (sample_weight != nullptr) ? sample_weight[i] : 1.0;
+        const double yi = (y[i] > 0.0) ? 1.0 : 0.0;
+        const double s = ca * z[i] + cb;
+        const double sp = (s >= 0.0) ? (s + std::log1p(std::exp(-s))) : std::log1p(std::exp(s));
+        sl += wi * (sp - yi * s);
+        sw += wi;
+      }
+    }
+    return (sw > 0.0) ? (sl / sw) : 0.0;
+  };
+
+  double cur_loss = eval_loss(a, b);
+  constexpr double kMinScale = 1e-4;
+  constexpr double kMaxBias = 50.0;
+  constexpr double kReg = 1e-8;
+  for (int it = 0; it < 60; ++it) {
+    double g0 = 0.0, g1 = 0.0;
+    double h00 = 0.0, h01 = 0.0, h11 = 0.0;
+    double sw = 0.0;
+    #pragma omp parallel for num_threads(eff_threads) schedule(static) reduction(+:g0, g1, h00, h01, h11, sw)
+    for (int64_t i = 0; i < n_rows; ++i) {
+      const double wi = (sample_weight != nullptr) ? sample_weight[i] : 1.0;
+      const double yi = (y[i] > 0.0) ? 1.0 : 0.0;
+      const double zi = z[i];
+      const double s = a * zi + b;
+      const double p = (s >= 0.0) ? (1.0 / (1.0 + std::exp(-s))) : (std::exp(s) / (1.0 + std::exp(s)));
+      const double r = p - yi;
+      const double v = std::max(1e-12, p * (1.0 - p));
+      g0 += wi * r * zi;
+      g1 += wi * r;
+      h00 += wi * v * zi * zi;
+      h01 += wi * v * zi;
+      h11 += wi * v;
+      sw += wi;
+    }
+    if (!(sw > 0.0)) {
+      break;
+    }
+    const double inv_w = 1.0 / sw;
+    g0 *= inv_w;
+    g1 *= inv_w;
+    h00 = h00 * inv_w + kReg;
+    h01 = h01 * inv_w;
+    h11 = h11 * inv_w + kReg;
+
+    double da = 0.0;
+    double db = 0.0;
+    if (!fit_bias) {
+      da = -g0 / h00;
+      if (a <= kMinScale + 1e-12 && da < 0.0) {
+        break;
+      }
+    } else {
+      const double det = h00 * h11 - h01 * h01;
+      if (!(det > 1e-18)) {
+        break;
+      }
+      da = -(h11 * g0 - h01 * g1) / det;
+      db = -(-h01 * g0 + h00 * g1) / det;
+      // When the lower bound on scale is active and Newton points infeasible, optimize bias in 1-D.
+      if (a <= kMinScale + 1e-12 && da < 0.0) {
+        da = 0.0;
+        db = -g1 / h11;
+      }
+    }
+    if (std::max(std::fabs(da), std::fabs(db)) < 1e-10) {
+      break;
+    }
+    double step = 1.0;
+    bool accepted = false;
+    for (int ls = 0; ls < 20; ++ls) {
+      const double na = std::max(kMinScale, a + step * da);
+      const double nb = fit_bias ? std::max(-kMaxBias, std::min(kMaxBias, b + step * db)) : 0.0;
+      const double nl = eval_loss(na, nb);
+      if (nl <= cur_loss + 1e-12) {
+        a = na;
+        b = nb;
+        cur_loss = nl;
+        accepted = true;
+        break;
+      }
+      step *= 0.5;
+    }
+    if (!accepted) {
+      break;
+    }
+  }
+  *out_scale = a;
+  *out_bias = fit_bias ? b : 0.0;
+}
+
 inline double ValidateSelectorInputs(const double* X,
                                      const double* y,
                                      const double* sample_weight,

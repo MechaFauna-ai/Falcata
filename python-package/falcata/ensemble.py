@@ -858,6 +858,9 @@ _SELECT_MERGE_METHOD_MAP = {
     "nn_ridge_simplex": 8,
     "nn_logistic": 9,
     "nn_logistic_simplex": 10,
+    "caruana_pr_auc_calibrated": 11,
+    "caruana_auc_calibrated": 12,
+    "pr_auc_blend": 13,
 }
 
 
@@ -903,6 +906,8 @@ def select_and_merge_ensemble(
     fid_arr: Optional[np.ndarray] = None
     if fold_ids is not None:
         fids_raw = np.asarray(fold_ids).ravel()
+        if fids_raw.size != y_arr.shape[0]:
+            raise ValueError(f"fold_ids length ({fids_raw.size}) != oof_raw rows ({y_arr.shape[0]})")
         if fids_raw.size > 0:
             if int(fids_raw.min()) >= 0 and int(fids_raw.max()) <= 255:
                 fid_arr = np.ascontiguousarray(fids_raw, dtype=np.uint8)

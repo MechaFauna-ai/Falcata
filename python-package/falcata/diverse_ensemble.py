@@ -166,6 +166,64 @@ def _rmse(pred: np.ndarray, y: np.ndarray, sample_weight: Optional[np.ndarray] =
     return float(np.sqrt(_weighted_mean(diff * diff, sample_weight)))
 
 
+def _validate_l2_predict_kwargs(kwargs: Dict[str, Any]) -> None:
+    unsupported = [
+        k
+        for k in ("pred_leaf", "pred_contrib", "num_iteration", "start_iteration")
+        if kwargs.get(k) not in (None, False, 0)
+    ]
+    if unsupported:
+        raise ValueError(f"predict() options {unsupported} are not supported when L2 residual stacking is active.")
+
+
+class _CompressedL2Model:
+    """Picklable wrapper when compress() runs on an L2-stacked DiverseEnsemble."""
+
+    def __init__(
+        self,
+        *,
+        task: str,
+        sig_scale: float,
+        l2_compressed: Any,
+        l1_strided_booster: Booster,
+        l2_surviving_weights: np.ndarray,
+        l2_intercept: float,
+        l2_top_col_indices: Sequence[int],
+        n_surviving: int,
+    ) -> None:
+        self.task = task
+        self.sig_scale = float(sig_scale)
+        self.l2_compressed = l2_compressed
+        self.l1_strided_booster = l1_strided_booster
+        self.l2_surviving_weights = l2_surviving_weights
+        self.l2_intercept = float(l2_intercept)
+        self.l2_top_col_indices = list(l2_top_col_indices)
+        self.n_surviving = int(n_surviving)
+
+    def predict(self, X: Any, *, raw_score: bool = False, **kwargs: Any) -> np.ndarray:
+        _validate_l2_predict_kwargs(kwargs)
+        fam_raw = np.asarray(self.l1_strided_booster.predict(X, raw_score=True, **kwargs), dtype=np.float64).reshape(
+            -1, self.n_surviving
+        )
+        fam_scaled = fam_raw * self.sig_scale if self.sig_scale != 1.0 else fam_raw
+        z_l1 = fam_scaled @ self.l2_surviving_weights + self.l2_intercept
+        n_rows = fam_scaled.shape[0]
+        if self.l2_top_col_indices and n_rows > 0:
+            if PANDAS_INSTALLED and isinstance(X, pd_DataFrame):
+                x_top = np.ascontiguousarray(
+                    X.iloc[:, self.l2_top_col_indices].to_numpy(dtype=np.float32, na_value=np.nan)
+                )
+            else:
+                x_top = np.ascontiguousarray(np.asarray(X)[:, self.l2_top_col_indices], dtype=np.float32)
+        else:
+            x_top = np.empty((n_rows, len(self.l2_top_col_indices)), dtype=np.float32)
+        m_test = DiverseEnsemble._assemble_l2_matrix(z_l1, fam_scaled, x_top)
+        l2_kw = {k: v for k, v in kwargs.items() if k not in ("validate_features", "predict_disable_shape_check")}
+        delta = np.asarray(self.l2_compressed.predict(m_test, raw_score=True, **l2_kw), dtype=np.float64).ravel()
+        margin = (z_l1 / self.sig_scale if self.sig_scale != 1.0 else z_l1) + delta
+        return _stable_sigmoid(self.sig_scale * margin) if (self.task == "binary" and not raw_score) else margin
+
+
 def _eval_oof_loss(
     pred: np.ndarray,
     y: np.ndarray,
@@ -615,6 +673,32 @@ def select_ensemble_weights(
             max_iter=500,
             tol=1e-8,
             num_threads=num_threads,
+        )
+    elif method in ("caruana_pr_auc_calibrated", "caruana_auc_calibrated", "pr_auc_blend"):
+        if task != "binary":
+            raise ValueError(f"method={method!r} is only valid for binary classification")
+        native = select_and_merge_ensemble(
+            X_raw,
+            y_arr,
+            task=task,
+            method=method,
+            fold_ids=fids,
+            alphas=alphas,
+            top_k=top_k,
+            caruana_steps=caruana_steps,
+            fit_intercept=fit_intercept,
+            sample_weight=sw_arr,
+            num_threads=num_threads,
+        )
+        return SelectionResult(
+            method=method,
+            weights=native["weights"],
+            intercept=float(native["intercept"]),
+            alpha=native["alpha"],
+            oof_metric=float(native["oof_metric"]),
+            prediction_space=str(native["prediction_space"]),
+            n_selected=int(np.sum(native["weights"] > 0.0)),
+            fit_time_s=float(time.perf_counter() - t0),
         )
     else:
         raise ValueError(f"Unknown selector method={method!r}")
@@ -1539,7 +1623,13 @@ class DiverseEnsemble:
 
         # 3. Fit selector & compile winning sparse subset into ONE pruned native Booster.
         sel_method = self.selector
-        if self.task == "regression" and sel_method in ("nn_logistic", "nn_logistic_simplex"):
+        if self.task == "regression" and sel_method in (
+            "nn_logistic",
+            "nn_logistic_simplex",
+            "caruana_pr_auc_calibrated",
+            "caruana_auc_calibrated",
+            "pr_auc_blend",
+        ):
             sel_method = "nn_ridge"
         self.select(method=sel_method, alphas=alphas)
 
@@ -1555,7 +1645,7 @@ class DiverseEnsemble:
         )
         if (
             self.meta_learner in ("gbdt_residual", "auto")
-            and self.compression is None
+            and (self.compression is None or self.meta_learner == "gbdt_residual")
             and l2_obj_ok
             and self.selection_ is not None
             and self.selection_.prediction_space == "raw"
@@ -1659,6 +1749,13 @@ class DiverseEnsemble:
         l1_init = z_l1 / sig_scale if sig_scale != 1.0 else z_l1
 
         n_rows = int(y_arr.shape[0])
+        if self.task == "binary" and self.imbalance_applied_:
+            n_pos_all = int(np.sum(y_arr > 0.5))
+            n_min_all = min(n_pos_all, n_rows - n_pos_all)
+            n_min_fold = max(1, int(round(n_min_all * (self.nfold - 1) / self.nfold)))
+            l2_mdl = max(10, min(50, int(n_min_fold * 0.15)))
+        else:
+            l2_mdl = max(50, n_rows // 200)
         l2_params: Dict[str, Any] = {
             "objective": "binary" if self.task == "binary" else "regression",
             "boosting": "gbdt",
@@ -1666,7 +1763,7 @@ class DiverseEnsemble:
             "num_leaves": 7,
             "learning_rate": 0.03,
             "lambda_l2": 25.0,
-            "min_data_in_leaf": max(50, n_rows // 200),
+            "min_data_in_leaf": l2_mdl,
             "feature_fraction": 0.8,
             "bagging_fraction": 0.8,
             "bagging_freq": 1,
@@ -1675,6 +1772,9 @@ class DiverseEnsemble:
             "seed": self.seed + 7919,
             "verbose": -1,
         }
+        if self.task == "binary" and self.imbalance_applied_:
+            l2_params["min_sum_hessian_in_leaf"] = 1e-4
+            l2_params["tail_bin_fraction"] = 0.2
         if self.task == "binary" and sig_scale != 1.0:
             l2_params["sigmoid"] = sig_scale
 
@@ -2028,7 +2128,24 @@ class DiverseEnsemble:
         """Losslessly compress the compiled ensemble Booster using the specified compressor."""
         from .compressor import compress as _compress  # noqa: PLC0415
 
-        self.compressed_model_ = _compress(self, method=method, **kwargs)
+        if getattr(self, "l2_applied_", False) and getattr(self, "l2_booster_", None) is not None:
+            assert self.l1_strided_booster_ is not None
+            assert self._l2_surviving_weights is not None
+            l2_kw = {k: v for k, v in kwargs.items() if k != "X_sample"}
+            comp_l2 = _compress(self.l2_booster_, method=method, **l2_kw)
+            sig_scale = float(self.base_params.get("sigmoid", 1.0)) if self.task == "binary" else 1.0
+            self.compressed_model_ = _CompressedL2Model(
+                task=self.task,
+                sig_scale=sig_scale,
+                l2_compressed=comp_l2,
+                l1_strided_booster=self.l1_strided_booster_,
+                l2_surviving_weights=self._l2_surviving_weights,
+                l2_intercept=self._l2_intercept,
+                l2_top_col_indices=self._l2_top_col_indices,
+                n_surviving=len(self._l2_surviving_indices),
+            )
+        else:
+            self.compressed_model_ = _compress(self, method=method, **kwargs)
         saved_kw = {k: v for k, v in kwargs.items() if k != "X_sample"}
         self._compression_spec = (method, saved_kw)
         return self.compressed_model_
@@ -2042,7 +2159,11 @@ class DiverseEnsemble:
             from .compressor.born_again import BornAgainModel  # noqa: PLC0415
             from .compressor.lossless_encoding import LosslessEncodedModel  # noqa: PLC0415
 
-            natively_picklable = isinstance(cm, (AutoCompressedModel, AddModel, LosslessEncodedModel, BornAgainModel))
+            picklable_types = (AutoCompressedModel, AddModel, LosslessEncodedModel, BornAgainModel)
+            if isinstance(cm, _CompressedL2Model):
+                natively_picklable = isinstance(cm.l2_compressed, picklable_types)
+            else:
+                natively_picklable = isinstance(cm, picklable_types)
             if not natively_picklable:
                 state["compressed_model_"] = None
         return state

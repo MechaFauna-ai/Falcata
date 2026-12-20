@@ -3383,11 +3383,11 @@ int FLC_EnsembleSelectAndMerge(
     Log::Fatal("FLC_EnsembleSelectAndMerge: n_rows (%" PRId64 ") and n_families (%d) must be > 0",
                n_rows, n_families);
   }
-  if (method_kind < 0 || method_kind > 10) {
-    Log::Fatal("FLC_EnsembleSelectAndMerge: invalid method_kind %d (expected 0..10)", method_kind);
+  if (method_kind < 0 || method_kind > 13) {
+    Log::Fatal("FLC_EnsembleSelectAndMerge: invalid method_kind %d (expected 0..13)", method_kind);
   }
   const bool bin = (is_binary != 0);
-  if (!bin && (method_kind == 2 || method_kind == 5 || method_kind == 6 || method_kind == 9 || method_kind == 10)) {
+  if (!bin && (method_kind == 2 || method_kind == 5 || method_kind == 6 || method_kind >= 9)) {
     Log::Fatal("FLC_EnsembleSelectAndMerge: method_kind %d requires is_binary != 0", method_kind);
   }
   const double sig_scale = (bin && std::isfinite(sigmoid) && sigmoid > 0.0) ? sigmoid : 1.0;
@@ -3514,7 +3514,7 @@ int FLC_EnsembleSelectAndMerge(
         simplex ? 1 : 0, eval_space, a_ptr, a_cnt, use_intercept,
         /*max_iter=*/2000, /*tol=*/1e-10, num_threads,
         w.data(), &intercept, &best_alpha, &cv_loss);
-  } else {
+  } else if (method_kind == 9 || method_kind == 10) {
     // nn_logistic (9) / nn_logistic_simplex (10)
     const bool simplex = (method_kind == 10);
     const double* a_ptr = (alphas != nullptr && num_alphas > 0) ? alphas : kDefaultLogisticAlphas;
@@ -3525,6 +3525,101 @@ int FLC_EnsembleSelectAndMerge(
         simplex ? 3 : 2, /*eval_space=*/2, a_ptr, a_cnt, fit_intercept != 0,
         /*max_iter=*/500, /*tol=*/1e-8, num_threads,
         w.data(), &intercept, &best_alpha, &cv_loss);
+  } else if (method_kind == 11 || method_kind == 12) {
+    // caruana_pr_auc_calibrated (11) / caruana_auc_calibrated (12):
+    // Caruana greedy ranking optimization + monotonic 2-D Platt calibration folded directly into (w, intercept).
+    const int c_metric = (method_kind == 11) ? 3 : 2;
+    double best_c = 0.0;
+    Falcata::FitCaruanaGreedy(X_raw, y, sample_weight, n_rows, n_families, c_metric,
+                              caruana_steps > 0 ? caruana_steps : 50, /*init_top_k=*/0,
+                              num_threads, w.data(), &best_c);
+    std::vector<double> z_raw(N, 0.0);
+    const int p_threads = (n_rows >= 4096) ? nthreads : 1;
+    #pragma omp parallel for num_threads(p_threads) schedule(static)
+    for (int64_t i = 0; i < n_rows; ++i) {
+      const double* row = X_raw + static_cast<size_t>(i) * M;
+      double acc = 0.0;
+      for (size_t j = 0; j < M; ++j) {
+        if (w[j] != 0.0) acc += row[j] * w[j];
+      }
+      z_raw[static_cast<size_t>(i)] = acc;
+    }
+    double platt_scale = 1.0, platt_bias = 0.0;
+    Falcata::detail::FitPlattCalibration(z_raw.data(), y, sample_weight, n_rows, num_threads,
+                                         &platt_scale, &platt_bias, fit_intercept != 0);
+    for (size_t j = 0; j < M; ++j) {
+      w[j] *= platt_scale;
+    }
+    intercept = (fit_intercept != 0) ? platt_bias : 0.0;
+  } else {
+    // pr_auc_blend (13): logloss-guarded convex blend of nn_logistic and Platt-calibrated caruana_pr_auc.
+    const double* a_ptr = (alphas != nullptr && num_alphas > 0) ? alphas : kDefaultLogisticAlphas;
+    const int a_cnt = (alphas != nullptr && num_alphas > 0) ? num_alphas : 7;
+    std::vector<double> w_log(M, 0.0);
+    double b_log = 0.0, cv_loss = 0.0;
+    Falcata::SelectEnsembleWeightsCV(
+        X_raw, y, sample_weight, fold_ids, n_rows, n_families,
+        /*solver_kind=*/2, /*eval_space=*/2, a_ptr, a_cnt, fit_intercept != 0,
+        /*max_iter=*/500, /*tol=*/1e-8, num_threads,
+        w_log.data(), &b_log, &best_alpha, &cv_loss);
+
+    std::vector<double> w_pr(M, 0.0);
+    double best_c = 0.0;
+    Falcata::FitCaruanaGreedy(X_raw, y, sample_weight, n_rows, n_families, /*metric=*/3,
+                              caruana_steps > 0 ? caruana_steps : 50, /*init_top_k=*/0,
+                              num_threads, w_pr.data(), &best_c);
+    std::vector<double> z_log(N, 0.0), z_pr(N, 0.0), z_cand(N, 0.0);
+    const int p_threads = (n_rows >= 4096) ? nthreads : 1;
+    #pragma omp parallel for num_threads(p_threads) schedule(static)
+    for (int64_t i = 0; i < n_rows; ++i) {
+      const double* row = X_raw + static_cast<size_t>(i) * M;
+      double al = b_log, ap = 0.0;
+      for (size_t j = 0; j < M; ++j) {
+        if (w_log[j] != 0.0) al += row[j] * w_log[j];
+        if (w_pr[j] != 0.0) ap += row[j] * w_pr[j];
+      }
+      z_log[static_cast<size_t>(i)] = al;
+      z_pr[static_cast<size_t>(i)] = ap;
+    }
+    double pr_scale = 1.0, pr_bias = 0.0;
+    Falcata::detail::FitPlattCalibration(z_pr.data(), y, sample_weight, n_rows, num_threads,
+                                         &pr_scale, &pr_bias, fit_intercept != 0);
+    for (size_t j = 0; j < M; ++j) w_pr[j] *= pr_scale;
+    const double b_pr = (fit_intercept != 0) ? pr_bias : 0.0;
+    const double base_ll = Falcata::detail::ComputeBinaryLoglossRaw(z_log.data(), y, sample_weight, n_rows);
+    std::vector<int64_t> order_buf;
+    double best_neg_ap = Falcata::detail::ComputeNegPRAUC(z_log.data(), y, sample_weight, n_rows, &order_buf);
+    w = w_log;
+    intercept = b_log;
+
+    static const double kBetas[] = {0.25, 0.50, 0.75, 1.0};
+    for (double beta : kBetas) {
+      const double omb = 1.0 - beta;
+      #pragma omp parallel for num_threads(p_threads) schedule(static)
+      for (int64_t i = 0; i < n_rows; ++i) {
+        z_cand[static_cast<size_t>(i)] = omb * z_log[static_cast<size_t>(i)] +
+                                         beta * (pr_scale * z_pr[static_cast<size_t>(i)] + b_pr);
+      }
+      double c_scale = 1.0, c_bias = 0.0;
+      Falcata::detail::FitPlattCalibration(z_cand.data(), y, sample_weight, n_rows, num_threads,
+                                           &c_scale, &c_bias, fit_intercept != 0);
+      #pragma omp parallel for num_threads(p_threads) schedule(static)
+      for (int64_t i = 0; i < n_rows; ++i) {
+        z_cand[static_cast<size_t>(i)] = c_scale * z_cand[static_cast<size_t>(i)] +
+                                         ((fit_intercept != 0) ? c_bias : 0.0);
+      }
+      const double ll = Falcata::detail::ComputeBinaryLoglossRaw(z_cand.data(), y, sample_weight, n_rows);
+      if (ll <= base_ll * 1.005 + 1e-12) {
+        const double neg_ap = Falcata::detail::ComputeNegPRAUC(z_cand.data(), y, sample_weight, n_rows, &order_buf);
+        if (neg_ap < best_neg_ap - 1e-7) {
+          best_neg_ap = neg_ap;
+          for (size_t j = 0; j < M; ++j) {
+            w[j] = c_scale * (omb * w_log[j] + beta * w_pr[j]);
+          }
+          intercept = (fit_intercept != 0) ? (c_scale * (omb * b_log + beta * b_pr) + c_bias) : 0.0;
+        }
+      }
+    }
   }
 
   // Compute combined OOF predictions ONCE in parallel for both OOF loss and optional threshold optimization.
