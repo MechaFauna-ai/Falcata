@@ -55,6 +55,7 @@ void TransformFeaturePoolCPU(const EmbeddedFeaturePool& pool,
                              int copy_orig,
                              int out_dtype,
                              void* out,
+                             int64_t out_len,
                              int num_threads);
 
 }  // namespace Falcata

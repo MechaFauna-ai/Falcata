@@ -46,8 +46,23 @@ inline void WriteOutputVal(void* out, int out_dtype, size_t idx, double val) {
   }
 }
 
+inline int64_t CheckedMulI64(int64_t a, int64_t b, const char* context) {
+  if (a < 0 || b < 0) {
+    Log::Fatal("%s: negative buffer dimension (%" PRId64 " x %" PRId64 ")", context, a, b);
+  }
+  if (a > 0 && b > std::numeric_limits<int64_t>::max() / a) {
+    Log::Fatal("%s: buffer element count overflows int64 (%" PRId64 " x %" PRId64 ")", context, a, b);
+  }
+  return a * b;
+}
+
+inline double CanonicalizeGenVal(double v) {
+  return static_cast<double>(static_cast<float>(EmbeddedFeaturePool::ClampAbs(v)));
+}
+
 // Compute absolute correlation (scalar) or sqrt(eta^2) (multiclass ANOVA between-class variance ratio)
-// on a subsample vector x[0..n_sub) against y_sub / cls_sub. Returns value in [0, 1].
+// on a subsample vector x[0..n_sub) against y_sub / cls_sub using two-pass centered sums for full
+// translation invariance even at large offsets (e.g. 1e10 + delta). Returns value in [0, 1].
 double ScoreNumericSignal(const std::vector<double>& x,
                           const std::vector<double>& y_sub,
                           const std::vector<int32_t>& cls_sub,
@@ -55,7 +70,7 @@ double ScoreNumericSignal(const std::vector<double>& x,
   const size_t n = x.size();
   if (n < 10) return 0.0;
   if (num_classes <= 1) {
-    double sx = 0.0, sy = 0.0, sxx = 0.0, syy = 0.0, sxy = 0.0;
+    double sx = 0.0, sy = 0.0;
     int64_t cnt = 0;
     for (size_t i = 0; i < n; ++i) {
       const double xv = x[i];
@@ -63,25 +78,32 @@ double ScoreNumericSignal(const std::vector<double>& x,
       if (!std::isfinite(xv) || !std::isfinite(yv)) continue;
       sx += xv;
       sy += yv;
-      sxx += xv * xv;
-      syy += yv * yv;
-      sxy += xv * yv;
       ++cnt;
     }
     if (cnt < 10) return 0.0;
     const double dn = static_cast<double>(cnt);
-    const double vx = sxx - (sx * sx) / dn;
-    const double vy = syy - (sy * sy) / dn;
+    const double mx = sx / dn;
+    const double my = sy / dn;
+    double vx = 0.0, vy = 0.0, cov = 0.0;
+    for (size_t i = 0; i < n; ++i) {
+      const double xv = x[i];
+      const double yv = y_sub[i];
+      if (!std::isfinite(xv) || !std::isfinite(yv)) continue;
+      const double dx = xv - mx;
+      const double dy = yv - my;
+      vx += dx * dx;
+      vy += dy * dy;
+      cov += dx * dy;
+    }
     if (!(vx > 1e-12) || !(vy > 1e-12)) return 0.0;
-    const double cov = sxy - (sx * sy) / dn;
     const double r = std::fabs(cov) / std::sqrt(vx * vy);
     return std::isfinite(r) ? std::min(1.0, r) : 0.0;
   }
 
-  // Multiclass: eta = sqrt(between-class SS / total SS).
+  // Multiclass: eta = sqrt(between-class SS / total SS), two-pass centered.
   std::vector<double> c_sum(static_cast<size_t>(num_classes), 0.0);
   std::vector<int64_t> c_cnt(static_cast<size_t>(num_classes), 0);
-  double tot_s = 0.0, tot_s2 = 0.0;
+  double tot_s = 0.0;
   int64_t tot_n = 0;
   for (size_t i = 0; i < n; ++i) {
     const double xv = x[i];
@@ -89,7 +111,6 @@ double ScoreNumericSignal(const std::vector<double>& x,
     const int32_t c = cls_sub[i];
     if (c < 0 || c >= num_classes) continue;
     tot_s += xv;
-    tot_s2 += xv * xv;
     ++tot_n;
     c_sum[static_cast<size_t>(c)] += xv;
     ++c_cnt[static_cast<size_t>(c)];
@@ -97,7 +118,15 @@ double ScoreNumericSignal(const std::vector<double>& x,
   if (tot_n < 10) return 0.0;
   const double dn = static_cast<double>(tot_n);
   const double mu = tot_s / dn;
-  const double ss_tot = tot_s2 - dn * mu * mu;
+  double ss_tot = 0.0;
+  for (size_t i = 0; i < n; ++i) {
+    const double xv = x[i];
+    if (!std::isfinite(xv)) continue;
+    const int32_t c = cls_sub[i];
+    if (c < 0 || c >= num_classes) continue;
+    const double d = xv - mu;
+    ss_tot += d * d;
+  }
   if (!(ss_tot > 1e-12)) return 0.0;
   double ss_bet = 0.0;
   for (int32_t c = 0; c < num_classes; ++c) {
@@ -199,7 +228,7 @@ void FitFeaturePoolAndTransform(const void* data,
   // Build deterministic stride subsample (up to 50,000 rows) for fast feature scoring.
   constexpr int64_t kMaxScoreRows = 50000;
   const int64_t step = (nrow > kMaxScoreRows) ? (nrow / kMaxScoreRows) : 1;
-  const int64_t n_sub = (nrow + step - 1) / step;
+  const int64_t n_sub = 1 + (nrow - 1) / step;
   const bool has_y = (y != nullptr);
 
   std::vector<double> y_sub;
@@ -231,6 +260,7 @@ void FitFeaturePoolAndTransform(const void* data,
   const int32_t n_nums = static_cast<int32_t>(clean_nums.size());
   std::vector<double> num_scores(static_cast<size_t>(n_nums), 0.0);
   std::vector<double> num_vars(static_cast<size_t>(n_nums), 0.0);
+  std::vector<int64_t> num_finite_cnt(static_cast<size_t>(n_nums), 0);
   if (n_nums > 0 && (max_interactions > 0 || max_groupby_pairs > 0)) {
     const int score_threads = std::min<int>(nthreads, n_nums);
     OMP_INIT_EX();
@@ -250,6 +280,7 @@ void FitFeaturePoolAndTransform(const void* data,
           ++cnt;
         }
       }
+      num_finite_cnt[static_cast<size_t>(ni)] = cnt;
       if (cnt >= 10) {
         const double dn = static_cast<double>(cnt);
         const double mu = s1 / dn;
@@ -263,7 +294,7 @@ void FitFeaturePoolAndTransform(const void* data,
         }
         num_vars[static_cast<size_t>(ni)] = ss / dn;
       }
-      if (num_vars[static_cast<size_t>(ni)] > 1e-12 && has_y) {
+      if (num_vars[static_cast<size_t>(ni)] > 1e-12 && has_y && max_interactions > 0) {
         num_scores[static_cast<size_t>(ni)] = ScoreNumericSignal(col_sub, y_sub, cls_sub, num_classes);
       }
       OMP_LOOP_EX_END();
@@ -388,6 +419,7 @@ void FitFeaturePoolAndTransform(const void* data,
   }
 
   // 2) Select top (cat_col, num_col) group-by aggregation pairs using purely unsupervised R^2 = Var(E[x|g])/Var(x).
+  // Both categorical and numeric candidate shortlists are constructed strictly without inspecting labels y.
   struct GroupBySpec {
     int32_t cat_col;
     int32_t num_col;
@@ -395,10 +427,15 @@ void FitFeaturePoolAndTransform(const void* data,
   };
   std::vector<GroupBySpec> selected_gbs;
   if (max_groupby_pairs > 0 && !clean_cats.empty() && !top_num_local.empty() && nrow >= 30) {
-    // Filter categorical columns to informative cardinality [2, min(2000, 0.35 * nrow)].
+    // Filter categorical columns to informative cardinality [2, min(2000, 0.35 * nrow)],
+    // ranked deterministically by cardinality descending (moderate-to-high cardinality first) up to 16.
     const size_t max_card_ok = std::min<size_t>(2000, std::max<size_t>(2, static_cast<size_t>(0.35 * nrow)));
-    std::vector<int32_t> valid_cats;
-    std::vector<std::vector<uint32_t>> cat_sub_codes;
+    struct CatCand {
+      int32_t col;
+      size_t card;
+      std::vector<uint32_t> codes;
+    };
+    std::vector<CatCand> cat_cands;
     for (int32_t cc : clean_cats) {
       std::vector<uint32_t> codes(static_cast<size_t>(n_sub));
       int64_t si = 0;
@@ -410,16 +447,42 @@ void FitFeaturePoolAndTransform(const void* data,
       std::sort(uniq.begin(), uniq.end());
       const size_t card = static_cast<size_t>(std::unique(uniq.begin(), uniq.end()) - uniq.begin());
       if (card >= 2 && card <= max_card_ok) {
-        valid_cats.push_back(cc);
-        cat_sub_codes.push_back(std::move(codes));
-        if (valid_cats.size() >= 8) break;
+        cat_cands.push_back(CatCand{cc, card, std::move(codes)});
       }
     }
-    const size_t m_num_gb = std::min<size_t>(6, top_num_local.size());
+    std::sort(cat_cands.begin(), cat_cands.end(), [](const CatCand& a, const CatCand& b) {
+      return (a.card != b.card) ? (a.card > b.card) : (a.col < b.col);
+    });
+    if (cat_cands.size() > 16) {
+      cat_cands.resize(16);
+    }
+    std::vector<int32_t> valid_cats;
+    std::vector<std::vector<uint32_t>> cat_sub_codes;
+    valid_cats.reserve(cat_cands.size());
+    cat_sub_codes.reserve(cat_cands.size());
+    for (auto& cc : cat_cands) {
+      valid_cats.push_back(cc.col);
+      cat_sub_codes.push_back(std::move(cc.codes));
+    }
+
+    // Strictly target-independent numeric shortlist for group-by (ranked by non-missing coverage, then col index).
+    std::vector<int32_t> unsup_num_local;
+    for (int32_t ni = 0; ni < n_nums; ++ni) {
+      if (num_vars[static_cast<size_t>(ni)] > 1e-12) {
+        unsup_num_local.push_back(ni);
+      }
+    }
+    std::sort(unsup_num_local.begin(), unsup_num_local.end(), [&](int32_t a, int32_t b) {
+      if (num_finite_cnt[static_cast<size_t>(a)] != num_finite_cnt[static_cast<size_t>(b)]) {
+        return num_finite_cnt[static_cast<size_t>(a)] > num_finite_cnt[static_cast<size_t>(b)];
+      }
+      return clean_nums[static_cast<size_t>(a)] < clean_nums[static_cast<size_t>(b)];
+    });
+    const size_t m_num_gb = std::min<size_t>(16, unsup_num_local.size());
     std::vector<int32_t> gb_nums;
     std::vector<std::vector<double>> gb_num_sub;
     for (size_t k = 0; k < m_num_gb; ++k) {
-      const int32_t nc = clean_nums[static_cast<size_t>(top_num_local[k])];
+      const int32_t nc = clean_nums[static_cast<size_t>(unsup_num_local[k])];
       gb_nums.push_back(nc);
       std::vector<double> vals(static_cast<size_t>(n_sub));
       int64_t si = 0;
@@ -522,8 +585,9 @@ void FitFeaturePoolAndTransform(const void* data,
     const int32_t out_w = (copy_orig != 0) ? ncol : 0;
     if (out_num_cols != nullptr) *out_num_cols = out_w;
     if (out_buf != nullptr && copy_orig != 0) {
-      if (out_buf_len < nrow * static_cast<int64_t>(out_w)) {
-        Log::Fatal("FLC_FeaturePoolFitTransform: out_buf_len too small");
+      const int64_t req = CheckedMulI64(nrow, static_cast<int64_t>(out_w), "FLC_FeaturePoolFitTransform");
+      if (out_buf_len < req) {
+        Log::Fatal("FLC_FeaturePoolFitTransform: out_buf_len (%" PRId64 ") < required (%" PRId64 ")", out_buf_len, req);
       }
       const int cp_threads = (nrow >= 2048) ? nthreads : 1;
       #pragma omp parallel for num_threads(cp_threads) schedule(static)
@@ -548,10 +612,7 @@ void FitFeaturePoolAndTransform(const void* data,
   const int32_t out_width = fp_col_off + n_gen;
   if (out_num_cols != nullptr) *out_num_cols = out_width;
   if (out_buf != nullptr) {
-    if (out_width > 0 && nrow > std::numeric_limits<int64_t>::max() / static_cast<int64_t>(out_width)) {
-      Log::Fatal("FLC_FeaturePoolFitTransform: output element count overflows int64");
-    }
-    const int64_t req = nrow * static_cast<int64_t>(out_width);
+    const int64_t req = CheckedMulI64(nrow, static_cast<int64_t>(out_width), "FLC_FeaturePoolFitTransform");
     if (out_buf_len < req) {
       Log::Fatal("FLC_FeaturePoolFitTransform: out_buf_len (%" PRId64 ") < required (%" PRId64 ")", out_buf_len, req);
     }
@@ -572,7 +633,8 @@ void FitFeaturePoolAndTransform(const void* data,
       for (int32_t k = 0; k < n_inter; ++k) {
         const double a = ReadInputVal(data, data_type, nrow, ncol, is_row_major, i, selected_inters[static_cast<size_t>(k)].c0);
         const double b = ReadInputVal(data, data_type, nrow, ncol, is_row_major, i, selected_inters[static_cast<size_t>(k)].c1);
-        const double val = EmbeddedFeaturePool::EvalInteractionOp(a, b, selected_inters[static_cast<size_t>(k)].op);
+        const double val =
+            CanonicalizeGenVal(EmbeddedFeaturePool::EvalInteractionOp(a, b, selected_inters[static_cast<size_t>(k)].op));
         WriteOutputVal(out_buf, out_dtype, base + static_cast<size_t>(fp_col_off + k), val);
       }
     }
@@ -785,22 +847,21 @@ void FitFeaturePoolAndTransform(const void* data,
               const double sd = oof_sd[static_cast<size_t>(fi)];
               const double xv = x_col[static_cast<size_t>(r)];
               const double z = std::isfinite(xv)
-                                   ? std::max(-EmbeddedFeaturePool::kMaxAbsValue,
-                                              std::min(EmbeddedFeaturePool::kMaxAbsValue,
-                                                       (xv - mu) / (sd + EmbeddedFeaturePool::kZScoreEps)))
+                                   ? CanonicalizeGenVal((xv - mu) / (sd + EmbeddedFeaturePool::kZScoreEps))
                                    : std::numeric_limits<double>::quiet_NaN();
               const size_t base = static_cast<size_t>(r) * static_cast<size_t>(out_width) +
                                   static_cast<size_t>(gb_col_base);
-              WriteOutputVal(out_buf, out_dtype, base, mu);
-              WriteOutputVal(out_buf, out_dtype, base + 1, sd);
+              WriteOutputVal(out_buf, out_dtype, base, CanonicalizeGenVal(mu));
+              WriteOutputVal(out_buf, out_dtype, base + 1, CanonicalizeGenVal(sd));
               WriteOutputVal(out_buf, out_dtype, base + 2, z);
             }
           } else {
-            // Leave-one-out via exact Welford downdate when fold_ids == nullptr.
+            // Leave-one-out via exact Welford downdate of BOTH group and global prior statistics.
             for (int64_t q = i; q < j; ++q) {
               const int64_t r = kr[static_cast<size_t>(q)].row;
               const double xv = x_col[static_cast<size_t>(r)];
               double tr_c = gc, tr_m = gm_k, tr_v = gv_k;
+              double g_tr_m = gmean, g_tr_v = gvar;
               if (std::isfinite(xv)) {
                 if (gc <= 1.0) {
                   tr_c = 0.0;
@@ -812,18 +873,25 @@ void FitFeaturePoolAndTransform(const void* data,
                   const double tr_ss = std::max(0.0, gss - (xv - gm_k) * (xv - tr_m));
                   tr_v = tr_ss / tr_c;
                 }
+                if (tot_c <= 1.0) {
+                  g_tr_m = 0.0;
+                  g_tr_v = 0.0;
+                } else {
+                  const double g_rem = tot_c - 1.0;
+                  g_tr_m = gmean + (gmean - xv) / g_rem;
+                  const double g_rem_ss = std::max(0.0, tot_ss - (xv - gmean) * (xv - g_tr_m));
+                  g_tr_v = g_rem_ss / g_rem;
+                }
               }
               double mu = 0.0, sd = 0.0;
-              mix_mu_sd(tr_c, tr_m, tr_v, alpha, gmean, gvar, &mu, &sd);
+              mix_mu_sd(tr_c, tr_m, tr_v, alpha, g_tr_m, g_tr_v, &mu, &sd);
               const double z = std::isfinite(xv)
-                                   ? std::max(-EmbeddedFeaturePool::kMaxAbsValue,
-                                              std::min(EmbeddedFeaturePool::kMaxAbsValue,
-                                                       (xv - mu) / (sd + EmbeddedFeaturePool::kZScoreEps)))
+                                   ? CanonicalizeGenVal((xv - mu) / (sd + EmbeddedFeaturePool::kZScoreEps))
                                    : std::numeric_limits<double>::quiet_NaN();
               const size_t base = static_cast<size_t>(r) * static_cast<size_t>(out_width) +
                                   static_cast<size_t>(gb_col_base);
-              WriteOutputVal(out_buf, out_dtype, base, mu);
-              WriteOutputVal(out_buf, out_dtype, base + 1, sd);
+              WriteOutputVal(out_buf, out_dtype, base, CanonicalizeGenVal(mu));
+              WriteOutputVal(out_buf, out_dtype, base + 1, CanonicalizeGenVal(sd));
               WriteOutputVal(out_buf, out_dtype, base + 2, z);
             }
           }
@@ -885,6 +953,7 @@ void TransformFeaturePoolCPU(const EmbeddedFeaturePool& pool,
                              int copy_orig,
                              int out_dtype,
                              void* out,
+                             int64_t out_len,
                              int num_threads) {
   if (data_type != C_API_DTYPE_FLOAT32 && data_type != C_API_DTYPE_FLOAT64) {
     Log::Fatal("FLC_FeaturePoolTransform: data_type must be float32 or float64, got %d", data_type);
@@ -899,17 +968,26 @@ void TransformFeaturePoolCPU(const EmbeddedFeaturePool& pool,
     Log::Fatal("FLC_FeaturePoolTransform: ncol (%d) < pool.num_input_features (%d)", ncol, pool.num_input_features);
   }
   const int32_t out_width = (copy_orig != 0 ? pool.num_input_features : 0) + pool.num_generated_features;
+  const int64_t req_out = CheckedMulI64(nrow, static_cast<int64_t>(out_width), "FLC_FeaturePoolTransform");
+  if (out_len < req_out) {
+    Log::Fatal("FLC_FeaturePoolTransform: out_len (%" PRId64 ") < required (%" PRId64 ")", out_len, req_out);
+  }
   const int32_t gen_off = (copy_orig != 0) ? pool.num_input_features : 0;
   const int nthreads = (nrow >= 512) ? EffectiveFPThreads(num_threads) : 1;
 
   OMP_INIT_EX();
   #pragma omp parallel num_threads(nthreads)
   {
-    std::vector<double> in_row(static_cast<size_t>(pool.num_input_features));
-    std::vector<double> gen_row(static_cast<size_t>(pool.num_generated_features));
+    std::vector<double> in_row;
+    std::vector<double> gen_row;
+    OMP_LOOP_EX_BEGIN();
+    in_row.resize(static_cast<size_t>(pool.num_input_features));
+    gen_row.resize(static_cast<size_t>(pool.num_generated_features));
+    OMP_LOOP_EX_END();
     #pragma omp for schedule(static)
     for (int64_t i = 0; i < nrow; ++i) {
       OMP_LOOP_EX_BEGIN();
+      if (in_row.empty()) continue;
       for (int32_t c = 0; c < pool.num_input_features; ++c) {
         in_row[static_cast<size_t>(c)] = ReadInputVal(data, data_type, nrow, ncol, is_row_major, i, c);
       }

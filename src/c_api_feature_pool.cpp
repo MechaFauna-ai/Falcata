@@ -61,12 +61,13 @@ int FLC_FeaturePoolTransform(FeaturePoolHandle pool_handle,
                              int copy_orig,
                              int out_dtype,
                              void* out,
+                             int64_t out_len,
                              int num_threads) {
   API_BEGIN();
   CHECK_NOTNULL(pool_handle);
   const auto* pool = reinterpret_cast<const Falcata::EmbeddedFeaturePool*>(pool_handle);
   Falcata::TransformFeaturePoolCPU(*pool, data, data_type, nrow, ncol, is_row_major, copy_orig, out_dtype, out,
-                                   num_threads);
+                                   out_len, num_threads);
   API_END();
 }
 

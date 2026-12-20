@@ -7,6 +7,7 @@ import pickle
 import numpy as np
 import pandas as pd
 import pytest
+from scipy import sparse
 
 import falcata as flc
 
@@ -200,3 +201,178 @@ def test_diverse_ensemble_full_3stage_embedded_pipeline_parity(device_type, tmp_
 
     ens.compress("auto")
     np.testing.assert_allclose(ens.predict(X_te_mod), preds_cpu, rtol=1e-4, atol=1e-4)
+
+
+def test_feature_pool_review_regressions_unsupervised_loo_csc_vocab_and_guards():
+    rng = np.random.default_rng(77)
+    n = 300
+    grp = rng.integers(0, 5, size=n).astype(np.float64)
+    # 8 numeric columns (> 6) so supervised shortlist leakage would change group-by selection!
+    nums = rng.normal(size=(n, 8))
+    nums[:, 7] = 6.0 * grp + rng.normal(scale=0.5, size=n)  # last column has strongest group-by R^2
+    X_many = np.column_stack([grp, nums])
+    y_a = 10.0 * nums[:, 0] + rng.normal(scale=0.1, size=n)
+    y_b = 10.0 * nums[:, 7] + rng.normal(scale=0.1, size=n)
+    fids = (np.arange(n) % 5).astype(np.uint8)
+
+    p_gb_a = flc.FeaturePool(max_interactions=0, max_groupby_pairs=2, groupby_prior=5.0)
+    p_gb_b = flc.FeaturePool(max_interactions=0, max_groupby_pairs=2, groupby_prior=5.0)
+    out_a = p_gb_a.fit_transform(
+        X_many, y_a, numeric_cols=list(range(1, 9)), categorical_cols=[0], fold_ids=fids, copy_orig=False
+    )
+    out_b = p_gb_b.fit_transform(
+        X_many, y_b, numeric_cols=list(range(1, 9)), categorical_cols=[0], fold_ids=fids, copy_orig=False
+    )
+    np.testing.assert_array_equal(out_a, out_b)
+
+    # Strict LOO invariance including global prior downdate: changing row 0's numeric value must not
+    # alter row 0's LOO group mean or std!
+    X_loo = np.column_stack([grp, 5.0 * grp + rng.normal(scale=0.6, size=n)])
+    X_loo_mut = X_loo.copy()
+    X_loo_mut[0, 1] += 10.0
+    p_loo_a = flc.FeaturePool(max_interactions=0, max_groupby_pairs=1, groupby_prior=5.0)
+    p_loo_b = flc.FeaturePool(max_interactions=0, max_groupby_pairs=1, groupby_prior=5.0)
+    loo_a = p_loo_a.fit_transform(X_loo, None, numeric_cols=[1], categorical_cols=[0], fold_ids=None, copy_orig=False)
+    loo_b = p_loo_b.fit_transform(
+        X_loo_mut, None, numeric_cols=[1], categorical_cols=[0], fold_ids=None, copy_orig=False
+    )
+    np.testing.assert_allclose(loo_a[0, :2], loo_b[0, :2], rtol=1e-6, atol=1e-6)
+
+    # Translation invariance of scalar and multiclass interaction scoring (offset +1e10).
+    xa = rng.uniform(1.0, 5.0, size=n)
+    xb = rng.uniform(1.0, 5.0, size=n)
+    X_int = np.column_stack([xa, xb])
+    y_prod = 3.0 * xa * xb + rng.normal(scale=0.1, size=n)
+    p_int1 = flc.FeaturePool(max_interactions=2, max_groupby_pairs=0, min_interaction_gain=0.01)
+    p_int2 = flc.FeaturePool(max_interactions=2, max_groupby_pairs=0, min_interaction_gain=0.01)
+    f64_fit = p_int1.fit_transform(X_int, y_prod, numeric_cols=[0, 1], copy_orig=False, dtype=np.float64)
+    p_int2.fit_transform(X_int, y_prod + 1e10, numeric_cols=[0, 1], copy_orig=False, dtype=np.float64)
+    assert p_int1.num_interactions_ >= 1
+    assert p_int2.num_interactions_ == p_int1.num_interactions_
+    # Exact float64 fit_transform vs transform precision parity on interaction-only pool + text roundtrip!
+    np.testing.assert_array_equal(f64_fit, p_int1.transform(X_int, copy_orig=False, dtype=np.float64))
+    p_int_re = flc.FeaturePool.from_string(p_int1.to_string())
+    np.testing.assert_array_equal(f64_fit, p_int_re.transform(X_int, copy_orig=False, dtype=np.float64))
+
+    y_mc = np.where(xa * xb > 12.0, 2, np.where(xa * xb > 6.0, 1, 0)).astype(np.int32)
+    p_mc1 = flc.FeaturePool(max_interactions=2, max_groupby_pairs=0, min_interaction_gain=0.01)
+    p_mc2 = flc.FeaturePool(max_interactions=2, max_groupby_pairs=0, min_interaction_gain=0.01)
+    p_mc1.fit_transform(X_int, y_mc, numeric_cols=[0, 1], num_classes=3, copy_orig=False)
+    p_mc2.fit_transform(X_int + 1e10, y_mc, numeric_cols=[0, 1], num_classes=3, copy_orig=False)
+    assert p_mc1.num_interactions_ >= 1
+    assert p_mc2.num_interactions_ >= 1
+
+    # Standalone to_string/from_string preserves pandas categorical vocabulary on reordered categories!
+    df_cat = pd.DataFrame(
+        {
+            "g": pd.Categorical([f"c{int(v)}" for v in grp], categories=[f"c{i}" for i in range(5)]),
+            "x": (5.0 * grp + rng.normal(scale=0.5, size=n)).astype(np.float64),
+        }
+    )
+    p_df = flc.FeaturePool(max_interactions=0, max_groupby_pairs=1, groupby_prior=5.0)
+    p_df.fit_transform(df_cat, None, copy_orig=False)
+    p_df_re = flc.FeaturePool.from_string(p_df.to_string())
+    df_reordered = df_cat.iloc[:15].copy()
+    df_reordered["g"] = pd.Categorical(
+        df_reordered["g"].astype(object), categories=[f"c{i}" for i in reversed(range(5))]
+    )
+    np.testing.assert_allclose(
+        p_df.transform(df_reordered, copy_orig=False).to_numpy(),
+        p_df_re.transform(df_reordered, copy_orig=False).to_numpy(),
+        rtol=1e-6,
+        atol=1e-6,
+    )
+
+    # CSC tiny-operand preservation ([1e-36, 1e37]) matches Dense & CSR on a product-interaction Booster!
+    X_aug_int = p_int1.fit_transform(X_int, y_prod, numeric_cols=[0, 1], copy_orig=True, dtype=np.float64)
+    bst_int = flc.train(
+        {"objective": "regression", "num_leaves": 7, "verbose": -1},
+        flc.Dataset(X_aug_int, label=y_prod),
+        num_boost_round=10,
+    )
+    bst_int.set_feature_pool(p_int1)
+    X_tiny = np.array([[1e-36, 1e37], [2.0, 3.0]], dtype=np.float64)
+    p_dense = bst_int.predict(X_tiny)
+    p_csr = bst_int.predict(sparse.csr_matrix(X_tiny))
+    p_csc = bst_int.predict(sparse.csc_matrix(X_tiny))
+    np.testing.assert_allclose(p_csr, p_dense, rtol=1e-6, atol=1e-6)
+    np.testing.assert_allclose(p_csc, p_dense, rtol=1e-6, atol=1e-6)
+
+    # Type-safety & init_model guards (set_feature_pool rejects CatCTRPool/Booster; train/cv reject embedded FP).
+    with pytest.raises(TypeError, match="FeaturePool"):
+        bst_int.set_feature_pool(bst_int)
+    ctr_pool = flc.CatCTRPool()
+    ctr_pool.fit_transform(X_loo, y_a, categorical_cols=[0])
+    with pytest.raises(TypeError, match="FeaturePool"):
+        bst_int.set_feature_pool(ctr_pool)
+    with pytest.raises(flc.basic.FalcataError, match="FeaturePool"):
+        flc.train(
+            {"objective": "regression", "verbose": -1},
+            flc.Dataset(X_aug_int, label=y_prod),
+            num_boost_round=2,
+            init_model=bst_int,
+        )
+    with pytest.raises(flc.basic.FalcataError, match="FeaturePool"):
+        flc.cv(
+            {"objective": "regression", "verbose": -1},
+            flc.Dataset(X_aug_int, label=y_prod),
+            num_boost_round=2,
+            nfold=3,
+            stratified=False,
+            init_model=bst_int,
+        )
+    with pytest.raises(ValueError, match="max_interactions"):
+        flc.FeaturePool(max_interactions=1.5)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="fold_ids"):
+        flc.FeaturePool().fit_transform(X_int, y_prod, fold_ids=np.full(n, 0.5))
+
+
+@pytest.mark.parametrize("device_type", ["cpu", "cuda"])
+def test_multiclass_diverse_ensemble_3stage_embedded_pipeline(device_type):
+    if device_type == "cuda" and os.environ.get("TASK", "") != "cuda":
+        pytest.skip("CUDA tests run under TASK=cuda")
+    rng = np.random.default_rng(91)
+    n = 360
+    c0 = rng.integers(0, 18, size=n)
+    c1 = rng.integers(0, 5, size=n)
+    x0 = 4.0 * c1 + rng.normal(scale=0.7, size=n)
+    x1 = rng.uniform(1.0, 5.0, size=n)
+    x2 = rng.uniform(1.0, 5.0, size=n)
+    score = x1 * x2 + 0.5 * (x0 - 4.0 * c1) + 2.0 * (c0 % 3)
+    qs = np.quantile(score, [1 / 3, 2 / 3])
+    y = np.digitize(score, qs).astype(np.int32)
+    df = pd.DataFrame(
+        {
+            "c0": pd.Categorical([f"k{v}" for v in c0], categories=[f"k{i}" for i in range(18)]),
+            "c1": pd.Categorical([f"g{v}" for v in c1], categories=[f"g{i}" for i in range(5)]),
+            "x0": x0.astype(np.float32),
+            "x1": x1.astype(np.float32),
+            "x2": x2.astype(np.float32),
+        }
+    )
+    ens = flc.DiverseEnsemble(
+        task="multiclass",
+        num_class=3,
+        preset="fast",
+        nfold=3,
+        num_boost_round=15,
+        early_stopping_rounds=0,
+        cat_ctr=True,
+        feature_interactions=True,
+        groupby_aggs=True,
+        include_oblique=True,
+        oblique_projections=8,
+        device_type=device_type,
+        seed=13,
+    ).fit(df.iloc[:300], y[:300])
+    bst = ens.to_booster()
+    assert bst.has_cat_ctr_pool is True
+    assert bst.has_feature_pool is True
+    assert bst.has_oblique_pool is True
+    p_cpu = bst.predict(df.iloc[300:], device="cpu")
+    assert p_cpu.shape == (60, 3)
+    np.testing.assert_allclose(p_cpu.sum(axis=1), 1.0, atol=1e-5)
+    np.testing.assert_allclose(ens.predict(df.iloc[300:]), p_cpu, rtol=1e-4, atol=1e-4)
+    if device_type == "cuda":
+        p_gpu = bst.predict(df.iloc[300:], device="cuda")
+        np.testing.assert_allclose(p_gpu, p_cpu, rtol=1e-4, atol=1e-4)

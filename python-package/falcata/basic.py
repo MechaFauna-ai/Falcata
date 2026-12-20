@@ -8164,9 +8164,16 @@ class Booster:
         When composing multiple embedded pools, attach them in reverse execution order:
         ``set_oblique_pool()`` -> ``set_feature_pool()`` -> ``set_cat_ctr_pool()``.
         """
-        handle = getattr(pool, "_handle", None) if pool is not None else None
-        if pool is not None and handle is None:
-            raise FalcataError("FeaturePool must be fitted before attaching to a Booster.")
+        if pool is not None:
+            from .feature_pool import FeaturePool  # noqa: PLC0415
+
+            if not isinstance(pool, FeaturePool):
+                raise TypeError(f"pool must be a FeaturePool or None, got {type(pool).__name__}")
+            handle = pool._handle
+            if handle is None:
+                raise FalcataError("FeaturePool must be fitted before attaching to a Booster.")
+        else:
+            handle = None
         _safe_call(
             _LIB.FLC_BoosterSetFeaturePool(
                 self._handle,

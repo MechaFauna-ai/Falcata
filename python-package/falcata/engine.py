@@ -2044,6 +2044,26 @@ def cv(
     else:
         predictor = None
 
+    if predictor is not None:
+        if predictor.has_cat_ctr_pool:
+            raise FalcataError(
+                "Continuing training via init_model in cv() is not supported directly on a Booster with an embedded "
+                "CatCTR pool; call clear_cat_ctr_pool() on a copy, train on the transformed features, and re-attach "
+                "with set_cat_ctr_pool()."
+            )
+        if predictor.has_feature_pool:
+            raise FalcataError(
+                "Continuing training via init_model in cv() is not supported directly on a Booster with an embedded "
+                "FeaturePool; call clear_feature_pool() on a copy, train on the transformed features, and re-attach "
+                "with set_feature_pool()."
+            )
+        if predictor.has_oblique_pool:
+            raise FalcataError(
+                "Continuing training via init_model in cv() is not supported directly on a Booster with an embedded "
+                "oblique pool; call clear_oblique_pool() on a copy, train on the transformed features, and re-attach "
+                "with set_oblique_pool()."
+            )
+
     if metrics is not None:
         for metric_alias in _ConfigAliases.get("metric"):
             params.pop(metric_alias, None)

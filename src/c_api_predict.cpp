@@ -979,7 +979,7 @@ static inline void PredictCSRRowDirect(const Predictor* predictor, const void* i
 //   - filters by (fabs(val) > kZeroThreshold || isnan(val)), matching FLC_BoosterPredictForCSC
 template <typename PtrT, typename DataT>
 static void TransposeCSCToCSRTyped(const PtrT* col_ptr, const int32_t* row_indices, const DataT* data,
-                                   int32_t nrow, int copy_cols, int n_threads,
+                                   int32_t nrow, int copy_cols, int n_threads, bool preserve_tiny,
                                    std::vector<int64_t>* csr_indptr,
                                    std::vector<int32_t>* csr_indices,
                                    std::vector<double>* csr_values) {
@@ -1033,7 +1033,7 @@ static void TransposeCSCToCSRTyped(const PtrT* col_ptr, const int32_t* row_indic
           prev_row = r;
           if (r >= nrow) break;
           const double v = static_cast<double>(data[k]);
-          if (std::fabs(v) > kZeroThreshold || std::isnan(v)) {
+          if (preserve_tiny || std::fabs(v) > kZeroThreshold || std::isnan(v)) {
             ++cnt[static_cast<size_t>(r)];
           }
         }
@@ -1078,7 +1078,7 @@ static void TransposeCSCToCSRTyped(const PtrT* col_ptr, const int32_t* row_indic
           prev_row = r;
           if (r >= nrow) break;
           const double v = static_cast<double>(data[k]);
-          if (std::fabs(v) > kZeroThreshold || std::isnan(v)) {
+          if (preserve_tiny || std::fabs(v) > kZeroThreshold || std::isnan(v)) {
             const int64_t pos = cur[static_cast<size_t>(r)]++;
             out_idx[pos] = j;
             out_val[pos] = v;
@@ -1101,7 +1101,7 @@ static void TransposeCSCToCSRTyped(const PtrT* col_ptr, const int32_t* row_indic
       prev_row = r;
       if (r >= nrow) break;
       const double v = static_cast<double>(data[k]);
-      if (std::fabs(v) > kZeroThreshold || std::isnan(v)) {
+      if (preserve_tiny || std::fabs(v) > kZeroThreshold || std::isnan(v)) {
         ++counts[r];
       }
     }
@@ -1129,7 +1129,7 @@ static void TransposeCSCToCSRTyped(const PtrT* col_ptr, const int32_t* row_indic
       prev_row = r;
       if (r >= nrow) break;
       const double v = static_cast<double>(data[k]);
-      if (std::fabs(v) > kZeroThreshold || std::isnan(v)) {
+      if (preserve_tiny || std::fabs(v) > kZeroThreshold || std::isnan(v)) {
         const int64_t pos = cursor[static_cast<size_t>(r)]++;
         out_idx[pos] = j;
         out_val[pos] = v;
@@ -1140,30 +1140,30 @@ static void TransposeCSCToCSRTyped(const PtrT* col_ptr, const int32_t* row_indic
 
 static void TransposeCSCToCSR(const void* col_ptr, int col_ptr_type, const int32_t* row_indices,
                               const void* data, int data_type, int32_t nrow, int copy_cols,
-                              int n_threads, std::vector<int64_t>* csr_indptr,
+                              int n_threads, bool preserve_tiny, std::vector<int64_t>* csr_indptr,
                               std::vector<int32_t>* csr_indices,
                               std::vector<double>* csr_values) {
   if (data_type == C_API_DTYPE_FLOAT32) {
     if (col_ptr_type == C_API_DTYPE_INT32) {
       TransposeCSCToCSRTyped(reinterpret_cast<const int32_t*>(col_ptr), row_indices,
-                             reinterpret_cast<const float*>(data), nrow, copy_cols, n_threads,
+                             reinterpret_cast<const float*>(data), nrow, copy_cols, n_threads, preserve_tiny,
                              csr_indptr, csr_indices, csr_values);
       return;
     } else if (col_ptr_type == C_API_DTYPE_INT64) {
       TransposeCSCToCSRTyped(reinterpret_cast<const int64_t*>(col_ptr), row_indices,
-                             reinterpret_cast<const float*>(data), nrow, copy_cols, n_threads,
+                             reinterpret_cast<const float*>(data), nrow, copy_cols, n_threads, preserve_tiny,
                              csr_indptr, csr_indices, csr_values);
       return;
     }
   } else if (data_type == C_API_DTYPE_FLOAT64) {
     if (col_ptr_type == C_API_DTYPE_INT32) {
       TransposeCSCToCSRTyped(reinterpret_cast<const int32_t*>(col_ptr), row_indices,
-                             reinterpret_cast<const double*>(data), nrow, copy_cols, n_threads,
+                             reinterpret_cast<const double*>(data), nrow, copy_cols, n_threads, preserve_tiny,
                              csr_indptr, csr_indices, csr_values);
       return;
     } else if (col_ptr_type == C_API_DTYPE_INT64) {
       TransposeCSCToCSRTyped(reinterpret_cast<const int64_t*>(col_ptr), row_indices,
-                             reinterpret_cast<const double*>(data), nrow, copy_cols, n_threads,
+                             reinterpret_cast<const double*>(data), nrow, copy_cols, n_threads, preserve_tiny,
                              csr_indptr, csr_indices, csr_values);
       return;
     }
@@ -2764,7 +2764,7 @@ void Booster::PredictCSC(int start_iteration, int num_iteration, int predict_typ
   std::vector<int32_t> csr_indices;
   std::vector<double> csr_values;
   TransposeCSCToCSR(col_ptr, col_ptr_type, row_indices, data, data_type, nrow, copy_cols,
-                    OMP_NUM_THREADS(), &csr_indptr, &csr_indices, &csr_values);
+                    OMP_NUM_THREADS(), has_embed, &csr_indptr, &csr_indices, &csr_values);
 
   if (nrow <= 1 || n_threads <= 1) {
     std::vector<double> dense_buf;
@@ -3613,9 +3613,12 @@ int FLC_BoosterPredictSparseOutput(BoosterHandle handle,
     CheckCSCRowIndicesSorted(indptr, indptr_type, indices, nindptr, nelem, "FLC_BoosterPredictSparseOutput");
     // one iterator per column for each thread, built by the thread on its first row (in parallel, and only
     // for the threads that get rows)
+    const bool preserve_tiny_csc = ref_booster->GetCatCTRPoolInfo(nullptr, nullptr) ||
+                                   ref_booster->GetFeaturePoolInfo(nullptr, nullptr) ||
+                                   ref_booster->GetObliquePoolInfo(nullptr, nullptr);
     std::vector<std::vector<CSC_RowIterator>> iterators(num_threads, std::vector<CSC_RowIterator>());
     std::function<std::vector<std::pair<int, double>>(int64_t row_idx)> get_row_fun =
-      [&iterators, ncol, indptr, indptr_type, indices, data, data_type, nindptr, nelem](int64_t i) {
+      [&iterators, ncol, indptr, indptr_type, indices, data, data_type, nindptr, nelem, preserve_tiny_csc](int64_t i) {
       std::vector<std::pair<int, double>> one_row;
       one_row.reserve(ncol);
       const int tid = omp_get_thread_num();
@@ -3624,7 +3627,7 @@ int FLC_BoosterPredictSparseOutput(BoosterHandle handle,
       }
       for (int j = 0; j < ncol; ++j) {
         auto val = iterators[tid][j].Get(static_cast<int>(i));
-        if (std::fabs(val) > kZeroThreshold || std::isnan(val)) {
+        if (preserve_tiny_csc || std::fabs(val) > kZeroThreshold || std::isnan(val)) {
           one_row.emplace_back(j, val);
         }
       }

@@ -583,6 +583,11 @@ class CUDAPredictor::Scratch {
    */
   void* Get(size_t bytes, int lane, cudaStream_t stream, int use = 0) {
     Lock();
+    if (use >= 4) {
+      // Track caller streams that touch persistent embedded-transform scratch so abnormal
+      // cleanup drains in-flight kernels before releasing scratch_mutex_.
+      RecordContribStream(stream);
+    }
     std::unique_ptr<CUDAVector<char>>& buf = owner_->scratch_[std::make_tuple(device_, lane, use)];
     if (buf == nullptr) {
       buf.reset(new CUDAVector<char>());

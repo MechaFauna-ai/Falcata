@@ -4558,6 +4558,7 @@ FALCATA_C_EXPORT int FLC_FeaturePoolFitTransform(const void* data,
  * \param copy_orig Non-zero to write ``[input | generated]``; 0 to write generated columns only
  * \param out_dtype Output data type (``C_API_DTYPE_FLOAT32`` or ``C_API_DTYPE_FLOAT64``)
  * \param out Pre-allocated row-major output buffer
+ * \param out_len Capacity of ``out`` in elements (must be >= ``nrow * ((copy_orig ? num_in : 0) + num_gen)``)
  * \param num_threads Number of OpenMP threads (<= 0 uses default)
  * \return 0 when succeed, -1 when failure happens
  */
@@ -4570,6 +4571,7 @@ FALCATA_C_EXPORT int FLC_FeaturePoolTransform(FeaturePoolHandle pool_handle,
                                               int copy_orig,
                                               int out_dtype,
                                               void* out,
+                                              int64_t out_len,
                                               int num_threads);
 
 /*!

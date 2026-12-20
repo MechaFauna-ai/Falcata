@@ -2289,15 +2289,22 @@ class DiverseEnsemble:
         feature_pool_fit_s = 0.0
         X_after_fp: Any = X_after_ctr
         self._n_after_fp_features = self._n_after_ctr_features
+        fp_mc_ok = self.task != "multiclass" or self.num_class_ <= 1024
+        if (self.feature_interactions is True or self.groupby_aggs is True) and not fp_mc_ok:
+            raise ValueError(
+                f"FeaturePool supports at most 1024 classes for multiclass, got num_class={self.num_class_}"
+            )
         use_fi = self.feature_interactions is True or (
             self.feature_interactions == "auto"
             and self.specs_input is None
+            and fp_mc_ok
             and n_rows >= 100
             and (self._n_raw_features or 0) <= 250
         )
         use_gb = self.groupby_aggs is True or (
             self.groupby_aggs == "auto"
             and self.specs_input is None
+            and fp_mc_ok
             and n_rows >= 100
             and (self._n_raw_features or 0) <= 250
         )
@@ -2316,11 +2323,14 @@ class DiverseEnsemble:
             eff_max_gb = 6 if (use_gb and len(fp_cat_cols) >= 1 and len(fp_num_cols) >= 1) else 0
             if eff_max_inter > 0 or eff_max_gb > 0:
                 t_fp = time.perf_counter()
+                eff_min_gain = (
+                    max(0.02, 0.5 / float(np.sqrt(max(n_rows, 1)))) if self.feature_interactions == "auto" else 0.02
+                )
                 fp_pool = FeaturePool(
                     max_interactions=eff_max_inter,
                     max_groupby_pairs=eff_max_gb,
                     groupby_prior=5.0,
-                    min_interaction_gain=0.02,
+                    min_interaction_gain=eff_min_gain,
                 )
                 X_fp_cand = fp_pool.fit_transform(
                     X_after_ctr,

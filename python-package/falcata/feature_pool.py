@@ -7,6 +7,8 @@ implementation (``FLC_FeaturePoolFitTransform`` / ``FLC_FeaturePoolTransform`` /
 """
 
 import ctypes
+import json
+import operator
 from os import environ
 from pathlib import Path
 from typing import Any, List, Optional, Sequence, Tuple, Union
@@ -24,6 +26,8 @@ from .compat import PANDAS_INSTALLED, pd_DataFrame
 from .libpath import _LIB
 
 __all__ = ["FeaturePool"]
+
+_PANDAS_CAT_TRAILER_PREFIX = "# falcata_pandas_categorical="
 
 _FLC_FP_FIT_TRANSFORM: Any = None
 _FLC_FP_TRANSFORM: Any = None
@@ -70,6 +74,7 @@ if environ.get("FALCATA_BUILD_DOC", "False") != "True":
         ctypes.c_int,  # copy_orig
         ctypes.c_int,  # out_dtype
         ctypes.c_void_p,  # out
+        ctypes.c_int64,  # out_len
         ctypes.c_int,  # num_threads
     )(("FLC_FeaturePoolTransform", _LIB))
     _FLC_FP_GET_INFO = ctypes.CFUNCTYPE(
@@ -101,6 +106,9 @@ if environ.get("FALCATA_BUILD_DOC", "False") != "True":
 class FeaturePool:
     """Native C++/CUDA embedded pairwise numeric interactions & fold-clean group-by aggregation pool.
 
+    Note that :class:`DiverseEnsemble` in ``"auto"`` mode uses tighter caps (``max_interactions=16``,
+    ``max_groupby_pairs=6``, sample-size-aware ``min_interaction_gain >= 0.02``).
+
     Parameters
     ----------
     max_interactions : int, default=24
@@ -124,16 +132,30 @@ class FeaturePool:
         min_interaction_gain: float = 0.015,
         num_threads: int = 0,
     ) -> None:
-        if isinstance(max_interactions, bool) or int(max_interactions) < 0:
+        if isinstance(max_interactions, bool):
             raise ValueError(f"max_interactions must be an int >= 0, got {max_interactions!r}")
-        if isinstance(max_groupby_pairs, bool) or int(max_groupby_pairs) < 0:
+        try:
+            max_inter_i = operator.index(max_interactions)
+        except TypeError as exc:
+            raise ValueError(f"max_interactions must be an int >= 0, got {max_interactions!r}") from exc
+        if max_inter_i < 0:
+            raise ValueError(f"max_interactions must be an int >= 0, got {max_interactions!r}")
+
+        if isinstance(max_groupby_pairs, bool):
             raise ValueError(f"max_groupby_pairs must be an int >= 0, got {max_groupby_pairs!r}")
+        try:
+            max_gb_i = operator.index(max_groupby_pairs)
+        except TypeError as exc:
+            raise ValueError(f"max_groupby_pairs must be an int >= 0, got {max_groupby_pairs!r}") from exc
+        if max_gb_i < 0:
+            raise ValueError(f"max_groupby_pairs must be an int >= 0, got {max_groupby_pairs!r}")
+
         if not np.isfinite(float(groupby_prior)) or float(groupby_prior) <= 0.0:
             raise ValueError(f"groupby_prior must be finite and > 0, got {groupby_prior!r}")
         if not np.isfinite(float(min_interaction_gain)) or float(min_interaction_gain) < 0.0:
             raise ValueError(f"min_interaction_gain must be finite and >= 0, got {min_interaction_gain!r}")
-        self.max_interactions = int(max_interactions)
-        self.max_groupby_pairs = int(max_groupby_pairs)
+        self.max_interactions = max_inter_i
+        self.max_groupby_pairs = max_gb_i
         self.groupby_prior = float(groupby_prior)
         self.min_interaction_gain = float(min_interaction_gain)
         self.num_threads = int(num_threads)
@@ -210,14 +232,18 @@ class FeaturePool:
         if is_df:
             X_mat, detected_cats, recorded_cats = _encode_dataframe_for_ctr(X)
             col_pos = {c: idx for idx, c in enumerate(X.columns)}
-            cat_idx = (
-                [col_pos[c] if isinstance(c, str) else int(c) for c in categorical_cols]
-                if categorical_cols is not None
-                else detected_cats
-            )
+
+            def _resolve_df_col(c: Union[int, str]) -> int:
+                if c in col_pos:
+                    return col_pos[c]
+                if isinstance(c, str):
+                    raise KeyError(f"Column {c!r} not found in DataFrame")
+                return operator.index(c)
+
+            cat_idx = [_resolve_df_col(c) for c in categorical_cols] if categorical_cols is not None else detected_cats
             cat_set = set(cat_idx)
             num_idx = (
-                [col_pos[c] if isinstance(c, str) else int(c) for c in numeric_cols]
+                [_resolve_df_col(c) for c in numeric_cols]
                 if numeric_cols is not None
                 else [j for j in range(X.shape[1]) if j not in cat_set]
             )
@@ -248,12 +274,20 @@ class FeaturePool:
         fids_arr: Optional[np.ndarray] = None
         fids_ptr = ctypes.c_void_p(0)
         if fold_ids is not None:
-            fids_i64 = np.asarray(fold_ids).ravel()
-            if fids_i64.shape[0] != nrow:
-                raise ValueError(f"fold_ids length ({fids_i64.shape[0]}) != X rows ({nrow})")
-            if fids_i64.size > 0 and (int(fids_i64.min()) < 0 or int(fids_i64.max()) > 255):
-                raise ValueError("fold_ids values must lie in [0, 255]")
-            fids_arr = np.ascontiguousarray(fids_i64, dtype=np.uint8)
+            fids_raw = np.asarray(fold_ids).ravel()
+            if fids_raw.shape[0] != nrow:
+                raise ValueError(f"fold_ids length ({fids_raw.shape[0]}) != X rows ({nrow})")
+            if fids_raw.size > 0:
+                if np.issubdtype(fids_raw.dtype, np.floating):
+                    if not np.all(np.isfinite(fids_raw)) or not np.all(np.floor(fids_raw) == fids_raw):
+                        raise ValueError("fold_ids must contain finite integer values in [0, 255]")
+                elif not np.issubdtype(fids_raw.dtype, np.integer):
+                    raise ValueError(f"fold_ids must be integer-valued, got dtype {fids_raw.dtype}")
+                fids_min = int(np.min(fids_raw))
+                fids_max = int(np.max(fids_raw))
+                if fids_min < 0 or fids_max > 255:
+                    raise ValueError("fold_ids values must lie in [0, 255]")
+            fids_arr = np.ascontiguousarray(fids_raw, dtype=np.uint8)
             fids_ptr = ctypes.c_void_p(int(fids_arr.ctypes.data))
 
         num_arr = np.ascontiguousarray(sorted(set(num_idx)), dtype=np.int32)
@@ -378,6 +412,7 @@ class FeaturePool:
                     ctypes.c_int(c_copy_orig),
                     ctypes.c_int(c_out_dtype),
                     ctypes.c_void_p(int(out_buf.ctypes.data)),
+                    ctypes.c_int64(out_buf.size),
                     ctypes.c_int(self.num_threads),
                 )
             )
@@ -391,22 +426,38 @@ class FeaturePool:
         return out_buf
 
     def to_string(self) -> str:
-        """Serialize this fitted FeaturePool to UTF-8 text."""
+        """Serialize this fitted FeaturePool to UTF-8 text (including pandas categorical metadata if present)."""
         if self._handle is None:
             raise FalcataError("FeaturePool must be fitted before serialization.")
         req_len = ctypes.c_int64(0)
         _safe_call(_FLC_FP_TO_STRING(self._handle, ctypes.c_int64(0), ctypes.byref(req_len), None))
         buf = ctypes.create_string_buffer(int(req_len.value))
         _safe_call(_FLC_FP_TO_STRING(self._handle, ctypes.c_int64(req_len.value), ctypes.byref(req_len), buf))
-        return buf.value.decode("utf-8")
+        text = buf.value.decode("utf-8")
+        if self._pandas_categorical is not None:
+            payload = [[int(col_i), list(cats)] for col_i, cats in self._pandas_categorical]
+            if not text.endswith("\n"):
+                text += "\n"
+            text += f"{_PANDAS_CAT_TRAILER_PREFIX}{json.dumps(payload)}\n"
+        return text
 
     @classmethod
     def from_string(cls, text: str) -> "FeaturePool":
         """Deserialize a FeaturePool from UTF-8 text produced by :meth:`to_string`."""
+        pandas_cat: Optional[List[Tuple[int, List[Any]]]] = None
+        native_lines: List[str] = []
+        for line in text.splitlines():
+            if line.startswith(_PANDAS_CAT_TRAILER_PREFIX):
+                raw_meta = json.loads(line[len(_PANDAS_CAT_TRAILER_PREFIX) :])
+                pandas_cat = [(int(item[0]), list(item[1])) for item in raw_meta]
+            else:
+                native_lines.append(line)
+        native_text = "\n".join(native_lines) + "\n"
         pool = cls()
         new_handle = ctypes.c_void_p(0)
-        _safe_call(_FLC_FP_FROM_STRING(text.encode("utf-8"), ctypes.byref(new_handle)))
+        _safe_call(_FLC_FP_FROM_STRING(native_text.encode("utf-8"), ctypes.byref(new_handle)))
         pool._handle = new_handle
+        pool._pandas_categorical = pandas_cat
         pool._refresh_info()
         return pool
 
@@ -430,7 +481,9 @@ class FeaturePool:
         self.__dict__.update(state)
         self._handle = None
         if serialized is not None:
-            new_handle = ctypes.c_void_p(0)
-            _safe_call(_FLC_FP_FROM_STRING(serialized.encode("utf-8"), ctypes.byref(new_handle)))
-            self._handle = new_handle
+            restored = type(self).from_string(serialized)
+            self._handle = restored._handle
+            restored._handle = None
+            if self._pandas_categorical is None:
+                self._pandas_categorical = restored._pandas_categorical
             self._refresh_info()

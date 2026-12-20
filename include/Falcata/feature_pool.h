@@ -77,6 +77,15 @@ struct EmbeddedFeaturePool {
     return static_cast<int64_t>(gb_table_keys.size());
   }
 
+  static inline double ClampAbs(double v) {
+    if (std::isnan(v)) {
+      return v;
+    }
+    if (v > kMaxAbsValue) return kMaxAbsValue;
+    if (v < -kMaxAbsValue) return -kMaxAbsValue;
+    return v;
+  }
+
   static inline double EvalInteractionOp(double a, double b, int32_t op) {
     if (!std::isfinite(a) || !std::isfinite(b)) {
       return std::numeric_limits<double>::quiet_NaN();
@@ -94,9 +103,7 @@ struct EmbeddedFeaturePool {
     if (!std::isfinite(val)) {
       return std::numeric_limits<double>::quiet_NaN();
     }
-    if (val > kMaxAbsValue) val = kMaxAbsValue;
-    if (val < -kMaxAbsValue) val = -kMaxAbsValue;
-    return val;
+    return ClampAbs(val);
   }
 
   bool operator==(const EmbeddedFeaturePool& other) const {
@@ -264,10 +271,11 @@ struct EmbeddedFeaturePool {
           (eidx >= 0) ? gb_table_mean[static_cast<size_t>(eidx)] : gb_global_mean[static_cast<size_t>(g)];
       const double sd =
           (eidx >= 0) ? gb_table_std[static_cast<size_t>(eidx)] : gb_global_std[static_cast<size_t>(g)];
-      const double z = std::isfinite(x) ? ((x - mu) / (sd + kZScoreEps)) : std::numeric_limits<double>::quiet_NaN();
-      out_row[out_idx++] = static_cast<double>(static_cast<float>(mu));
-      out_row[out_idx++] = static_cast<double>(static_cast<float>(sd));
-      out_row[out_idx++] = static_cast<double>(static_cast<float>(std::isfinite(z) ? std::max(-kMaxAbsValue, std::min(kMaxAbsValue, z)) : z));
+      const double z =
+          std::isfinite(x) ? ClampAbs((x - mu) / (sd + kZScoreEps)) : std::numeric_limits<double>::quiet_NaN();
+      out_row[out_idx++] = static_cast<double>(static_cast<float>(ClampAbs(mu)));
+      out_row[out_idx++] = static_cast<double>(static_cast<float>(ClampAbs(sd)));
+      out_row[out_idx++] = static_cast<double>(static_cast<float>(z));
     }
   }
 
@@ -286,10 +294,11 @@ struct EmbeddedFeaturePool {
           (eidx >= 0) ? gb_table_mean[static_cast<size_t>(eidx)] : gb_global_mean[static_cast<size_t>(g)];
       const double sd =
           (eidx >= 0) ? gb_table_std[static_cast<size_t>(eidx)] : gb_global_std[static_cast<size_t>(g)];
-      const double z = std::isfinite(x) ? ((x - mu) / (sd + kZScoreEps)) : std::numeric_limits<double>::quiet_NaN();
-      out_row[out_idx++] = static_cast<float>(mu);
-      out_row[out_idx++] = static_cast<float>(sd);
-      out_row[out_idx++] = static_cast<float>(std::isfinite(z) ? std::max(-kMaxAbsValue, std::min(kMaxAbsValue, z)) : z);
+      const double z =
+          std::isfinite(x) ? ClampAbs((x - mu) / (sd + kZScoreEps)) : std::numeric_limits<double>::quiet_NaN();
+      out_row[out_idx++] = static_cast<float>(ClampAbs(mu));
+      out_row[out_idx++] = static_cast<float>(ClampAbs(sd));
+      out_row[out_idx++] = static_cast<float>(z);
     }
   }
 

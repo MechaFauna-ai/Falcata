@@ -34,6 +34,24 @@ __device__ __forceinline__ uint32_t EncodeCatCodeDeviceFP(double v) {
   return static_cast<uint32_t>(static_cast<int64_t>(r)) + 1u;
 }
 
+__device__ __forceinline__ uint32_t EncodeCatCodeDeviceFP(float v) {
+  if (!isfinite(v) || v < 0.0f) {
+    return 0u;
+  }
+  const float r = floorf(v + 0.5f);
+  if (r < 0.0f || r > 2147483520.0f) {
+    return 0u;
+  }
+  return static_cast<uint32_t>(static_cast<int64_t>(r)) + 1u;
+}
+
+__device__ __forceinline__ double ClampAbsDeviceFP(double v) {
+  if (isnan(v)) return v;
+  if (v > EmbeddedFeaturePool::kMaxAbsValue) return EmbeddedFeaturePool::kMaxAbsValue;
+  if (v < -EmbeddedFeaturePool::kMaxAbsValue) return -EmbeddedFeaturePool::kMaxAbsValue;
+  return v;
+}
+
 template <typename T>
 __global__ void EmbeddedFPCopyInputKernel(const T* __restrict__ src,
                                           int64_t nrow,
@@ -116,7 +134,7 @@ __global__ void EmbeddedFPGroupByKernel(const T* __restrict__ src,
   const int64_t r = idx / static_cast<int64_t>(num_gb);
   const int32_t g = static_cast<int32_t>(idx - r * static_cast<int64_t>(num_gb));
 
-  const double cv = static_cast<double>(src[r * row_stride + static_cast<int64_t>(gb_cat_col[g]) * col_stride]);
+  const T cv = src[r * row_stride + static_cast<int64_t>(gb_cat_col[g]) * col_stride];
   const double xv = static_cast<double>(src[r * row_stride + static_cast<int64_t>(gb_num_col[g]) * col_stride]);
   const uint32_t key = EncodeCatCodeDeviceFP(cv);
 
@@ -137,16 +155,14 @@ __global__ void EmbeddedFPGroupByKernel(const T* __restrict__ src,
   const double sd = found ? gb_table_std[l] : gb_global_std[g];
   double z = nan("");
   if (isfinite(xv)) {
-    z = (xv - mu) / (sd + EmbeddedFeaturePool::kZScoreEps);
-    if (z > EmbeddedFeaturePool::kMaxAbsValue) z = EmbeddedFeaturePool::kMaxAbsValue;
-    if (z < -EmbeddedFeaturePool::kMaxAbsValue) z = -EmbeddedFeaturePool::kMaxAbsValue;
+    z = ClampAbsDeviceFP((xv - mu) / (sd + EmbeddedFeaturePool::kZScoreEps));
   }
 
   const int64_t out_base = r * static_cast<int64_t>(out_width) +
                            static_cast<int64_t>(num_in) + static_cast<int64_t>(num_inter) +
                            static_cast<int64_t>(g) * 3;
-  dst[out_base] = static_cast<T>(static_cast<float>(mu));
-  dst[out_base + 1] = static_cast<T>(static_cast<float>(sd));
+  dst[out_base] = static_cast<T>(static_cast<float>(ClampAbsDeviceFP(mu)));
+  dst[out_base + 1] = static_cast<T>(static_cast<float>(ClampAbsDeviceFP(sd)));
   dst[out_base + 2] = static_cast<T>(static_cast<float>(z));
 }
 
