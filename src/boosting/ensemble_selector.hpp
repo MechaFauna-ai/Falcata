@@ -207,11 +207,29 @@ inline void FitPlattCalibration(const double* z,
                                 int64_t n_rows,
                                 int num_threads,
                                 double* out_scale,
-                                double* out_bias) {
+                                double* out_bias,
+                                bool fit_bias = true) {
   double a = 1.0;
   double b = 0.0;
   const int nthreads = EffectiveSelectorThreads(num_threads);
   const int eff_threads = (n_rows >= 4096) ? nthreads : 1;
+
+  // Guard degenerate all-positive or all-negative weighted targets.
+  double w_pos = 0.0, w_neg = 0.0;
+  #pragma omp parallel for num_threads(eff_threads) schedule(static) reduction(+:w_pos, w_neg)
+  for (int64_t i = 0; i < n_rows; ++i) {
+    const double wi = (sample_weight != nullptr) ? sample_weight[i] : 1.0;
+    if (y[i] > 0.0) {
+      w_pos += wi;
+    } else {
+      w_neg += wi;
+    }
+  }
+  if (!(w_pos > 0.0) || !(w_neg > 0.0)) {
+    *out_scale = a;
+    *out_bias = 0.0;
+    return;
+  }
 
   auto eval_loss = [&](double ca, double cb) -> double {
     double sl = 0.0;
@@ -237,6 +255,7 @@ inline void FitPlattCalibration(const double* z,
 
   double cur_loss = eval_loss(a, b);
   constexpr double kMinScale = 1e-4;
+  constexpr double kMaxBias = 50.0;
   constexpr double kReg = 1e-8;
   for (int it = 0; it < 60; ++it) {
     double g0 = 0.0, g1 = 0.0;
@@ -267,12 +286,27 @@ inline void FitPlattCalibration(const double* z,
     h00 = h00 * inv_w + kReg;
     h01 = h01 * inv_w;
     h11 = h11 * inv_w + kReg;
-    const double det = h00 * h11 - h01 * h01;
-    if (!(det > 1e-18)) {
-      break;
+
+    double da = 0.0;
+    double db = 0.0;
+    if (!fit_bias) {
+      da = -g0 / h00;
+      if (a <= kMinScale + 1e-12 && da < 0.0) {
+        break;
+      }
+    } else {
+      const double det = h00 * h11 - h01 * h01;
+      if (!(det > 1e-18)) {
+        break;
+      }
+      da = -(h11 * g0 - h01 * g1) / det;
+      db = -(-h01 * g0 + h00 * g1) / det;
+      // When the lower bound on scale is active and Newton points infeasible, optimize bias in 1-D.
+      if (a <= kMinScale + 1e-12 && da < 0.0) {
+        da = 0.0;
+        db = -g1 / h11;
+      }
     }
-    const double da = -(h11 * g0 - h01 * g1) / det;
-    const double db = -(-h01 * g0 + h00 * g1) / det;
     if (std::max(std::fabs(da), std::fabs(db)) < 1e-10) {
       break;
     }
@@ -280,7 +314,7 @@ inline void FitPlattCalibration(const double* z,
     bool accepted = false;
     for (int ls = 0; ls < 20; ++ls) {
       const double na = std::max(kMinScale, a + step * da);
-      const double nb = b + step * db;
+      const double nb = fit_bias ? std::max(-kMaxBias, std::min(kMaxBias, b + step * db)) : 0.0;
       const double nl = eval_loss(na, nb);
       if (nl <= cur_loss + 1e-12) {
         a = na;
@@ -296,7 +330,7 @@ inline void FitPlattCalibration(const double* z,
     }
   }
   *out_scale = a;
-  *out_bias = b;
+  *out_bias = fit_bias ? b : 0.0;
 }
 
 inline double ValidateSelectorInputs(const double* X,

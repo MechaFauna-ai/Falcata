@@ -3542,7 +3542,7 @@ int FLC_EnsembleSelectAndMerge(
     }
     double platt_scale = 1.0, platt_bias = 0.0;
     Falcata::detail::FitPlattCalibration(z_raw.data(), y, sample_weight, n_rows, num_threads,
-                                         &platt_scale, &platt_bias);
+                                         &platt_scale, &platt_bias, fit_intercept != 0);
     for (size_t j = 0; j < M; ++j) {
       w[j] *= platt_scale;
     }
@@ -3579,7 +3579,7 @@ int FLC_EnsembleSelectAndMerge(
     }
     double pr_scale = 1.0, pr_bias = 0.0;
     Falcata::detail::FitPlattCalibration(z_pr.data(), y, sample_weight, n_rows, num_threads,
-                                         &pr_scale, &pr_bias);
+                                         &pr_scale, &pr_bias, fit_intercept != 0);
     for (size_t j = 0; j < M; ++j) w_pr[j] *= pr_scale;
     const double b_pr = (fit_intercept != 0) ? pr_bias : 0.0;
     const double base_ll = Falcata::detail::ComputeBinaryLoglossRaw(z_log.data(), y, sample_weight, n_rows);
@@ -3598,7 +3598,7 @@ int FLC_EnsembleSelectAndMerge(
       }
       double c_scale = 1.0, c_bias = 0.0;
       Falcata::detail::FitPlattCalibration(z_cand.data(), y, sample_weight, n_rows, num_threads,
-                                           &c_scale, &c_bias);
+                                           &c_scale, &c_bias, fit_intercept != 0);
       #pragma omp parallel for num_threads(p_threads) schedule(static)
       for (int64_t i = 0; i < n_rows; ++i) {
         z_cand[static_cast<size_t>(i)] = c_scale * z_cand[static_cast<size_t>(i)] +

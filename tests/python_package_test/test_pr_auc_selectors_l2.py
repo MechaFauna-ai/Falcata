@@ -67,6 +67,15 @@ def test_platt_calibrated_pr_auc_and_blend_selectors():
     assert _logloss(y, 1.0 / (1.0 + np.exp(-z_blend))) <= _logloss(y, 1.0 / (1.0 + np.exp(-z_log))) * 1.006
     assert _pr_auc(y, z_blend) >= _pr_auc(y, z_log) - 1e-6
 
+    # fit_intercept=False solves 1-D scale without bias, and short fold_ids raises ValueError.
+    res_nob = flc.select_ensemble_weights(
+        oof, y, task="binary", method="caruana_pr_auc_calibrated", fit_intercept=False
+    )
+    assert res_nob.intercept == 0.0
+    assert np.isfinite(res_nob.oof_metric)
+    with pytest.raises(ValueError, match="fold_ids length"):
+        flc.select_ensemble_weights(oof, y, task="binary", method="pr_auc_blend", fold_ids=np.zeros(5, dtype=np.uint8))
+
 
 @cuda_only
 def test_diverse_ensemble_pr_auc_blend_and_l2_compress_cuda():
@@ -99,13 +108,19 @@ def test_diverse_ensemble_pr_auc_blend_and_l2_compress_cuda():
         nfold=3,
         num_boost_round=60,
         early_stopping_rounds=15,
+        selector="mean",
         meta_learner="gbdt_residual",
-        compression="auto",
         device_type="cuda",
         seed=42,
     ).fit(X_tr, y_tr)
+    assert ens_l2.l2_applied_ is True
+    p_before = ens_l2.predict(X_te)
+    ens_l2.compress("auto", X_sample=X_tr[:64])
     p_l2 = ens_l2.predict(X_te)
     assert p_l2.shape == (300,)
     assert np.all(np.isfinite(p_l2))
+    np.testing.assert_allclose(p_l2, p_before, rtol=1e-5, atol=1e-5)
+    with pytest.raises(ValueError, match="L2 residual stacking"):
+        ens_l2.predict(X_te, pred_leaf=True)
     rt = pickle.loads(pickle.dumps(ens_l2))
-    np.testing.assert_allclose(rt.predict(X_te), p_l2, rtol=1e-6, atol=1e-6)
+    np.testing.assert_allclose(rt.predict(X_te), p_before, rtol=1e-5, atol=1e-5)

@@ -166,6 +166,16 @@ def _rmse(pred: np.ndarray, y: np.ndarray, sample_weight: Optional[np.ndarray] =
     return float(np.sqrt(_weighted_mean(diff * diff, sample_weight)))
 
 
+def _validate_l2_predict_kwargs(kwargs: Dict[str, Any]) -> None:
+    unsupported = [
+        k
+        for k in ("pred_leaf", "pred_contrib", "num_iteration", "start_iteration")
+        if kwargs.get(k) not in (None, False, 0)
+    ]
+    if unsupported:
+        raise ValueError(f"predict() options {unsupported} are not supported when L2 residual stacking is active.")
+
+
 class _CompressedL2Model:
     """Picklable wrapper when compress() runs on an L2-stacked DiverseEnsemble."""
 
@@ -191,6 +201,7 @@ class _CompressedL2Model:
         self.n_surviving = int(n_surviving)
 
     def predict(self, X: Any, *, raw_score: bool = False, **kwargs: Any) -> np.ndarray:
+        _validate_l2_predict_kwargs(kwargs)
         fam_raw = np.asarray(self.l1_strided_booster.predict(X, raw_score=True, **kwargs), dtype=np.float64).reshape(
             -1, self.n_surviving
         )
@@ -1627,6 +1638,7 @@ class DiverseEnsemble:
         )
         if (
             self.meta_learner in ("gbdt_residual", "auto")
+            and (self.compression is None or self.meta_learner == "gbdt_residual")
             and l2_obj_ok
             and self.selection_ is not None
             and self.selection_.prediction_space == "raw"

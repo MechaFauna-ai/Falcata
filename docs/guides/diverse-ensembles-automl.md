@@ -169,7 +169,10 @@ You can also switch selectors after `fit()` without retraining by calling `ens.s
 | `"nn_ridge_simplex"` | Regression, Binary | Raw (reg) / Prob (bin) | Regression only | Simplex-constrained non-negative ridge. |
 | `"caruana"` | Binary, Regression | Raw margin | Yes | Caruana et al. (2004) greedy forward selection optimizing binary logloss or MSE. |
 | `"caruana_auc"` | Binary | Raw margin | Yes | Caruana greedy forward selection optimizing ROC-AUC. |
+| `"caruana_auc_calibrated"` | Binary | Raw margin | Yes | Caruana ROC-AUC selection + native Newton-Raphson Platt calibration folded directly into weights and intercept (preserves exact ROC-AUC while calibrating LogLoss). |
 | `"caruana_pr_auc"` | Binary | Raw margin | Yes | Caruana greedy forward selection optimizing PR-AUC (Average Precision). |
+| `"caruana_pr_auc_calibrated"` | Binary | Raw margin | Yes | Caruana PR-AUC selection + native Platt calibration folded directly into weights and intercept. |
+| `"pr_auc_blend"` | Binary | Raw margin | Yes | LogLoss-guarded convex blend of `nn_logistic` and Platt-calibrated `caruana_pr_auc`, compiled into one flat native `Booster`. |
 | `"best"` | Binary, Regression | Raw margin | Yes | Keeps only the single best family by OOF loss. |
 | `"top_k"` | Binary, Regression | Raw margin | Yes | Uniform margin average of the top `top_k` families. |
 | `"mean"` | Binary, Regression | Raw margin | Yes | Uniform margin average of all families. |

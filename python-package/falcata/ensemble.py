@@ -906,6 +906,8 @@ def select_and_merge_ensemble(
     fid_arr: Optional[np.ndarray] = None
     if fold_ids is not None:
         fids_raw = np.asarray(fold_ids).ravel()
+        if fids_raw.size != y_arr.shape[0]:
+            raise ValueError(f"fold_ids length ({fids_raw.size}) != oof_raw rows ({y_arr.shape[0]})")
         if fids_raw.size > 0:
             if int(fids_raw.min()) >= 0 and int(fids_raw.max()) <= 255:
                 fid_arr = np.ascontiguousarray(fids_raw, dtype=np.uint8)
