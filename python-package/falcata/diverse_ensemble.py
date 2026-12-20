@@ -2446,10 +2446,20 @@ class DiverseEnsemble:
         ds_params = dict(base_params)
         ds_cat_feature: Any = "auto"
         if self.promoted_binary_cat_indices_:
+            has_explicit_cf = any(
+                base_params.get(alias) not in (None, "auto", "") for alias in _ConfigAliases.get("categorical_feature")
+            )
             for alias in _ConfigAliases.get("categorical_feature"):
                 ds_params.pop(alias, None)
                 base_params.pop(alias, None)
-            ds_cat_feature = list(cat_indices)
+            if self._is_dataframe and not has_explicit_cf:
+                # Match Dataset("auto") semantics: ordered pandas categories stay ordinal numeric splits
+                # even when an unrelated unordered binary category triggers promotion.
+                ds_cat_feature = [
+                    j for j in cat_indices if not (str(X.iloc[:, j].dtype) == "category" and X.iloc[:, j].cat.ordered)
+                ]
+            else:
+                ds_cat_feature = list(cat_indices)
         has_explicit_cat_cap = any(alias in ds_params for alias in _ConfigAliases.get("max_cat_bins"))
         if self.cat_ctr_applied_ and self.cat_high_card_threshold > 0 and not has_explicit_cat_cap:
             ds_params["max_cat_bins"] = self.cat_high_card_threshold
