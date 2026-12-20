@@ -85,6 +85,14 @@ struct EnsembleMemberInitStats {
   uint32_t pad = 0u;
 };
 
+/*! \brief Per-query validation metadata uploaded once for GPU-native batched NDCG. */
+struct RankingValidQueryMeta {
+  data_size_t start = 0;
+  data_size_t count = 0;
+  double weight = 1.0;
+  double inv_max_dcg = -1.0;
+};
+
 /*! \brief Execution & cost diagnostics returned for Ensemble.cost_report(). */
 struct EnsembleRunStats {
   int num_members = 0;
@@ -200,8 +208,10 @@ class CUDAEnsembleTrainer {
     CUDAVector<double> best_oof_scores;
     bool best_oof_snapshotted = false;
 
-    // Saved per-member fixed-point quantization error-feedback residuals across lockstep waves.
+    // Saved per-member fixed-point quantization error-feedback residuals across lockstep waves
+    // (scalar/ranking) and member-owned device EF residuals shared across class-parallel slots (multiclass).
     std::vector<int8_t> saved_ef_residuals;
+    CUDAVector<int8_t> member_ef_residuals;
 
     // Dynamic per-iteration bagging buffers (when config.bagging_fraction < 1.0 && bagging_freq > 0).
     CUDAVector<uint8_t> d_eff_row_mult;
@@ -267,8 +277,17 @@ class CUDAEnsembleTrainer {
 
   // Ranking NDCG validation metadata (populated when obj_kind_ == ObjKind::kRanking).
   int ranking_eval_at_ = 5;
+  data_size_t max_valid_q_cnt_ = 0;
+  data_size_t max_fold_valid_cnt_ = 0;
+  data_size_t max_fold_queries_ = 0;
+  bool use_gpu_ranking_ndcg_ = false;
+  size_t est_ranking_obj_bytes_ = 0;
   std::vector<double> ranking_inv_max_dcgs_;
   std::vector<std::vector<data_size_t>> fold_valid_queries_;
+  std::deque<CUDAVector<RankingValidQueryMeta>> cuda_fold_valid_query_meta_;
+  CUDAVector<double> cuda_ranking_label_gain_;
+  CUDAVector<double> cuda_ranking_discount_;
+  std::deque<CUDAVector<double>> slot_ndcg_query_buf_;
   std::deque<CUDAVector<double>> slot_valid_scores_dev_;
   std::vector<std::vector<double>> slot_valid_scores_host_;
 
@@ -316,9 +335,18 @@ class CUDAEnsembleTrainer {
   data_size_t* pinned_bag_meta_ = nullptr;
   data_size_t* mapped_bag_meta_dev_ = nullptr;
 
-  // Per-slot synchronization events (async dynamic bagging & early-stopping valid-loss D2H).
+  // Per-slot synchronization events (async dynamic bagging, early-stopping valid-loss D2H & class-parallel multiclass).
   std::vector<cudaEvent_t> slot_bag_done_events_;
   std::vector<cudaEvent_t> slot_metric_done_events_;
+  std::vector<cudaEvent_t> slot_mc_done_events_;
+
+  // Multiclass member-batch gradient/hessian pool (sized by active member batch rather than S slots,
+  // enabling class-parallel execution across all min(K * C, kMaxConcurrentSlots) slots without S * N * C VRAM)
+  // plus per-member completion events enforcing strict cross-iteration ordering across lead-slot changes.
+  std::deque<CUDAVector<score_t>> mc_grad_bufs_;
+  std::deque<CUDAVector<score_t>> mc_hess_bufs_;
+  std::vector<cudaEvent_t> mc_grad_ready_events_;
+  std::vector<cudaEvent_t> mc_member_done_events_;
 
   // Metric reduction buffers (pinned host + device partial buffer + deferred valid-loss history).
   CUDAVector<double> cuda_metric_buf_;
@@ -361,6 +389,17 @@ void EnsembleLaunchValidLossSum(
 void EnsembleLaunchMemberRowMultStats(
     const label_t* labels, const label_t* data_weights, const uint8_t* row_mult,
     data_size_t num_data, bool is_binary, EnsembleMemberInitStats* out_stats, cudaStream_t stream);
+
+void EnsembleLaunchMulticlassClassWeights(
+    const label_t* labels, const label_t* data_weights, const uint8_t* row_mult,
+    data_size_t num_data, int num_class, double* out_class_weights, cudaStream_t stream);
+
+void EnsembleLaunchRankingNDCGSum(
+    const double* scores, const label_t* labels,
+    const RankingValidQueryMeta* queries, data_size_t num_queries,
+    const double* label_gain, int num_label_gain,
+    const double* discount, int eval_at, data_size_t max_query_len,
+    double* query_ndcg_scratch, double* out_sum_ndcg, cudaStream_t stream);
 
 void EnsembleLaunchBreimanBinaryRFLeaves(
     const int* row_to_leaf, const data_size_t* bag_indices, data_size_t bag_cnt,

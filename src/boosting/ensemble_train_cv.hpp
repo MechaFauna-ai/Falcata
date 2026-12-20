@@ -45,6 +45,29 @@ struct FoldMemberTrainResult {
   double train_ms = 0.0;
 };
 
+inline size_t CheckedEnsembleOOFElements(const data_size_t num_data,
+                                         const int eff_oof_groups,
+                                         const int num_classes,
+                                         const char* caller) {
+  if (num_data <= 0 || eff_oof_groups <= 0 || num_classes <= 0) {
+    Log::Fatal("%s: invalid OOF dimensions (%d, %d, %d)", caller, num_data, eff_oof_groups, num_classes);
+  }
+  const size_t a = static_cast<size_t>(num_data);
+  const size_t b = static_cast<size_t>(eff_oof_groups);
+  const size_t c = static_cast<size_t>(num_classes);
+  const size_t max_elems = std::min<size_t>(
+      static_cast<size_t>(std::numeric_limits<int64_t>::max()),
+      std::vector<double>().max_size());
+  if (a > max_elems / b) {
+    Log::Fatal("%s: OOF buffer dimensions (%zu x %zu x %zu) overflow", caller, a, b, c);
+  }
+  const size_t ab = a * b;
+  if (ab > max_elems / c) {
+    Log::Fatal("%s: OOF buffer dimensions (%zu x %zu x %zu) overflow", caller, a, b, c);
+  }
+  return ab * c;
+}
+
 /*!
  * \brief Native C++ CV trainer for general GBDT/RF/DART members (including ``linear_tree=true``
  *        and ``objective=multiclass`` on BOTH CUDA GPU and CPU) sharing ONE parent Dataset.
@@ -81,23 +104,52 @@ inline FoldMemberTrainResult TrainEnsembleFoldMembers(
   Config base_config;
   base_config.Set(base_map);
   const int num_classes = std::max(1, base_config.num_class);
+  const int num_total_features = train_data->num_total_features();
 
-  // Deduplicate per-fold train and valid Datasets ONCE across all families.
+  // Upfront validation of ALL member specs & configs before building fold Datasets or training any member.
   int max_fid = -1;
   std::vector<uint8_t> fold_used(256, 0u);
   if (return_oof && fold_ids == nullptr) {
     Log::Fatal("FLC_EnsembleTrainFoldMembers: return_oof requires non-null fold_ids");
   }
-  if (fold_ids != nullptr) {
-    for (int m = 0; m < num_members; ++m) {
-      const int fid = specs[static_cast<size_t>(m)].fold_id;
-      if (return_oof && (fid < 0 || fid > 255)) {
-        Log::Fatal("FLC_EnsembleTrainFoldMembers: member %d has invalid fold_id %d for return_oof", m, fid);
+  std::vector<Config> member_configs(static_cast<size_t>(num_members));
+  for (int m = 0; m < num_members; ++m) {
+    const auto& sp = specs[static_cast<size_t>(m)];
+    if (sp.fold_id < -1 || sp.fold_id > 255) {
+      Log::Fatal("FLC_EnsembleTrainFoldMembers: member %d has out-of-range fold_id %d (expected -1 or [0, 255])",
+                 m, sp.fold_id);
+    }
+    if (fold_ids == nullptr && sp.fold_id >= 0) {
+      Log::Fatal("FLC_EnsembleTrainFoldMembers: member %d specifies fold_id %d but fold_ids is null",
+                 m, sp.fold_id);
+    }
+    if (return_oof && (sp.fold_id < 0 || sp.fold_id > 255)) {
+      Log::Fatal("FLC_EnsembleTrainFoldMembers: member %d has invalid fold_id %d for return_oof", m, sp.fold_id);
+    }
+    if (return_oof && (sp.oof_group < 0 || sp.oof_group >= eff_oof_groups)) {
+      Log::Fatal("FLC_EnsembleTrainFoldMembers: member %d oof_group %d out of range [0, %d)",
+                 m, sp.oof_group, eff_oof_groups);
+    }
+    if (!sp.allowed_features.empty() && static_cast<int>(sp.allowed_features.size()) != num_total_features) {
+      Log::Fatal("FLC_EnsembleTrainFoldMembers: member %d allowed_features length (%zu) != num_total_features (%d)",
+                 m, sp.allowed_features.size(), num_total_features);
+    }
+    auto merged_map = base_map;
+    if (!sp.param_override.empty()) {
+      auto ov_map = Config::Str2Map(sp.param_override.c_str());
+      ParameterAlias::KeyAliasTransform(&ov_map);
+      for (const auto& kv : ov_map) {
+        merged_map[kv.first] = kv.second;
       }
-      if (fid >= 0 && fid <= 255) {
-        fold_used[static_cast<size_t>(fid)] = 1u;
-        max_fid = std::max(max_fid, fid);
-      }
+    }
+    member_configs[static_cast<size_t>(m)].Set(merged_map);
+    if (return_oof && std::max(1, member_configs[static_cast<size_t>(m)].num_class) != num_classes) {
+      Log::Fatal("FLC_EnsembleTrainFoldMembers: member %d num_class (%d) != base num_class (%d) for return_oof",
+                 m, std::max(1, member_configs[static_cast<size_t>(m)].num_class), num_classes);
+    }
+    if (fold_ids != nullptr && sp.fold_id >= 0) {
+      fold_used[static_cast<size_t>(sp.fold_id)] = 1u;
+      max_fid = std::max(max_fid, sp.fold_id);
     }
   }
   std::vector<std::vector<data_size_t>> fold_train_rows(max_fid >= 0 ? static_cast<size_t>(max_fid + 1) : 0);
@@ -139,25 +191,16 @@ inline FoldMemberTrainResult TrainEnsembleFoldMembers(
   result.best_iterations.assign(static_cast<size_t>(num_members), 0);
   result.num_output_classes = num_classes;
   if (return_oof && fold_ids != nullptr) {
-    result.oof_predictions.assign(
-        static_cast<size_t>(num_data) * static_cast<size_t>(eff_oof_groups) * static_cast<size_t>(num_classes), 0.0);
+    const size_t oof_elems = CheckedEnsembleOOFElements(
+        num_data, eff_oof_groups, num_classes, "FLC_EnsembleTrainFoldMembers");
+    result.oof_predictions.assign(oof_elems, 0.0);
   }
 
   const auto t_start = std::chrono::steady_clock::now();
-  const int num_total_features = train_data->num_total_features();
 
   for (int m = 0; m < num_members; ++m) {
     const auto& sp = specs[static_cast<size_t>(m)];
-    auto merged_map = base_map;
-    if (!sp.param_override.empty()) {
-      auto ov_map = Config::Str2Map(sp.param_override.c_str());
-      ParameterAlias::KeyAliasTransform(&ov_map);
-      for (const auto& kv : ov_map) {
-        merged_map[kv.first] = kv.second;
-      }
-    }
-    Config cfg;
-    cfg.Set(merged_map);
+    const Config& cfg = member_configs[static_cast<size_t>(m)];
     const int eff_iters = (sp.max_iterations > 0) ? sp.max_iterations : num_iterations;
     const bool is_rf_or_dart = (cfg.boosting == std::string("rf") || cfg.boosting == std::string("dart"));
     const int eff_es = is_rf_or_dart ? 0 : ((sp.early_stopping_rounds >= 0) ? sp.early_stopping_rounds : early_stopping_rounds);
@@ -192,10 +235,6 @@ inline FoldMemberTrainResult TrainEnsembleFoldMembers(
     CHECK_NOTNULL(gbdt);
 
     if (!sp.allowed_features.empty()) {
-      if (static_cast<int>(sp.allowed_features.size()) != num_total_features) {
-        Log::Fatal("FLC_EnsembleTrainFoldMembers: member %d allowed_features length (%zu) != num_total_features (%d)",
-                   m, sp.allowed_features.size(), num_total_features);
-      }
       gbdt->SetAllowedFeatures(sp.allowed_features);
     }
 

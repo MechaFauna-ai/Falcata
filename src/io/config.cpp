@@ -721,6 +721,11 @@ void Config::CheckParamConflict(const std::unordered_map<std::string, std::strin
         !cegb_penalty_feature_coupled.empty() || !cegb_penalty_feature_lazy.empty()) {
       Log::Fatal("tree_growth=oblivious does not support CEGB feature penalties.");
     }
+    if (missing_value_policy != std::string("default_direction")) {
+      Log::Fatal("tree_growth=oblivious does not support missing_value_policy=%s "
+                 "(only missing_value_policy=default_direction is supported).",
+                 missing_value_policy.c_str());
+    }
     constexpr int kMaxObliviousDepth = 12;
     constexpr int kDefaultObliviousDepth = 6;
     if (max_depth <= 0) {

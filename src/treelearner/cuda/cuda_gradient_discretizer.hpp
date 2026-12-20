@@ -157,6 +157,14 @@ class CUDAGradientDiscretizer: public GradientDiscretizer, public NCCLInfo {
     shared_ef_residuals_ = ptr;
     shared_ef_residuals_size_ = size;
   }
+  /*! \brief Rebind the live error-feedback CUDAVector to a caller-owned per-member buffer (zero-copy view). */
+  void BindErrorFeedbackView(int8_t* ptr, const size_t size) {
+    if (error_feedback_ && ptr != nullptr && size > 0 && ef_residuals_.Size() == size) {
+      shared_ef_residuals_ = ptr;
+      shared_ef_residuals_size_ = size;
+      ef_residuals_.SetView(ptr, size);
+    }
+  }
 
   // Residuals may only move for in-bag rows: the kernel discretizes ALL rows,
   // and an out-of-bag row would accumulate corrections for values nothing
