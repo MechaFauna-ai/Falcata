@@ -2840,10 +2840,11 @@ FALCATA_C_EXPORT int FLC_EnsembleAutoNFold(const char* preset,
 /*!
  * \brief Profile a continuous regression target for skewness, scale, and non-negativity.
  *
- * Computes exact sample minimum, third-moment skewness, scale-adaptive Huber threshold
- * (``1.35 * std(y)``), and recommendations for ``log1p`` target-transformed families
- * (``y_min >= 0 && y_max > y_min && skew > 1.0 && n_rows >= 30``) and Huber-loss families
- * (``|skew| > 1.5 && y_max > y_min && n_rows >= 30``).
+ * Computes exact sample minimum, third-moment skewness, robust scale-adaptive Huber threshold
+ * (``max(1e-6, 1.345 * MAD(y) / 0.6745)`` falling back to ``max(1e-6, 1.35 * std(y))`` when
+ * MAD is zero, or ``1.0`` for empty/constant targets), and recommendations for ``log1p``
+ * target-transformed families (``y_min >= 0 && y_max > y_min && skew > 1.0 && n_rows >= 30``)
+ * and Huber-loss families (``|skew| > 1.5 && y_max > y_min && n_rows >= 30``).
  */
 FALCATA_C_EXPORT int FLC_RegressionTargetProfile(const float* y,
                                                  int64_t n_rows,
@@ -2871,9 +2872,11 @@ FALCATA_C_EXPORT int FLC_EnsembleSkewedRegressionFamilies(const char* preset,
  * \brief Compute CV-clean Duan's smearing inversion for a ``log1p``-trained regression family.
  *
  * Given ``y_log[i] = log1p(y[i])`` and out-of-fold log-scale predictions ``z_log_oof[i]``,
- * computes per-fold out-of-fold smearing factors ``s_f = mean_{j: fold_ids[j] != f} exp(clamp(y_log[j] - z_log_oof[j], -20, 20))``
- * and writes ``out_oof_inverted[i] = exp(clamp(z_log_oof[i], z_min, z_max)) * s_{fold_ids[i]} - 1.0``,
- * alongside the global test-time smearing factor and safe exponent clamp bounds.
+ * computes leak-free leave-one-fold-out smearing factors and exponent clamp bounds strictly
+ * from complementary folds (``j: fold_ids[j] != fold_ids[i]``), writing
+ * ``out_oof_inverted[i] = exp(clamp(z_log_oof[i], z_lo_f, z_hi_f)) * s_f - 1.0``,
+ * alongside the global test-time smearing factor and safe test-time clamp bounds.
+ * Requires ``2 <= nfold <= min(256, n_rows)`` and every fold ``0..nfold-1`` populated.
  */
 FALCATA_C_EXPORT int FLC_ComputeDuanSmearing(const double* y_log,
                                              const double* z_log_oof,

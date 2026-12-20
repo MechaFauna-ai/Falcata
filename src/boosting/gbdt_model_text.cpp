@@ -1393,11 +1393,18 @@ std::unique_ptr<GBDT> GBDT::BuildMergedEnsemble(
       (ref->objective_function_ != nullptr) ? ref->objective_function_->ToString() : std::string();
   const std::string ref_obj_name =
       (ref->objective_function_ != nullptr) ? std::string(ref->objective_function_->GetName()) : std::string();
-  auto is_identity_reg_obj = [](const std::string& name) {
+  auto is_identity_reg_obj = [](const ObjectiveFunction* obj) {
+    if (obj == nullptr) {
+      return false;
+    }
+    if (obj->DescribeOutputTransform().kind != ObjectiveFunction::OutputTransformKind::kNone) {
+      return false;
+    }
+    const std::string name(obj->GetName());
     return name == "regression" || name == "huber" || name == "regression_l1" || name == "fair" ||
            name == "quantile" || name == "mape";
   };
-  const bool ref_is_id_reg = is_identity_reg_obj(ref_obj_name);
+  const bool ref_is_id_reg = is_identity_reg_obj(ref->objective_function_);
   std::vector<size_t> member_tree_counts(static_cast<size_t>(K), 0);
   for (int k = 0; k < K; ++k) {
     CHECK_NOTNULL(members[k]);
@@ -1433,7 +1440,7 @@ std::unique_ptr<GBDT> GBDT::BuildMergedEnsemble(
     const std::string obj_name =
         (members[k]->objective_function_ != nullptr) ? std::string(members[k]->objective_function_->GetName())
                                                      : std::string();
-    const bool both_id_reg = ref_is_id_reg && is_identity_reg_obj(obj_name);
+    const bool both_id_reg = ref_is_id_reg && is_identity_reg_obj(members[k]->objective_function_);
     if (!strided_members) {
       const std::string obj_str =
           (members[k]->objective_function_ != nullptr) ? members[k]->objective_function_->ToString() : std::string();

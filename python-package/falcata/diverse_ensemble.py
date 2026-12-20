@@ -385,6 +385,16 @@ def _specs_from_native_json(raw_json: str) -> List[ModelSpec]:
     return specs
 
 
+_REG_L2_OBJ_NAMES = frozenset(
+    {"regression", "regression_l2", "l2", "mean_squared_error", "mse", "l2_root", "root_mean_squared_error", "rmse"}
+)
+
+
+def _canonical_reg_obj(obj: Any) -> str:
+    s = str(obj).strip().lower()
+    return "regression" if s in _REG_L2_OBJ_NAMES else s
+
+
 def _has_alt_regression_objective(sp: "ModelSpec", base_params: Dict[str, Any], task: str) -> bool:
     """Return True if a regression ModelSpec overrides ``objective`` away from ``base_params`` (e.g. ``huber``)."""
     if task != "regression":
@@ -392,9 +402,19 @@ def _has_alt_regression_objective(sp: "ModelSpec", base_params: Dict[str, Any], 
     canon = _canonicalize_params(sp.params)
     if "objective" not in canon or canon["objective"] is None:
         return False
-    sp_obj = str(canon["objective"]).strip().lower()
-    base_obj = str(base_params.get("objective", "regression")).strip().lower()
-    return sp_obj != base_obj
+    return _canonical_reg_obj(canon["objective"]) != _canonical_reg_obj(base_params.get("objective", "regression"))
+
+
+def _validate_log_target_predict_kwargs(kwargs: Dict[str, Any]) -> None:
+    unsupported = [
+        k
+        for k in ("pred_leaf", "pred_contrib", "num_iteration", "start_iteration")
+        if kwargs.get(k) not in (None, False, 0)
+    ]
+    if unsupported:
+        raise ValueError(
+            f"predict() options {unsupported} are not supported when log1p-target regression models are active."
+        )
 
 
 def _parse_bool_param(val: Any) -> bool:
@@ -433,6 +453,9 @@ class _CompressedLinearHybrid:
         self.fallback_intercept = float(fallback_intercept)
 
     def predict(self, X: Any, *, raw_score: bool = False, **kwargs: Any) -> np.ndarray:
+        log_entries = getattr(self, "log_target_entries", ())
+        if log_entries:
+            _validate_log_target_predict_kwargs(kwargs)
         lin_kw = {k: v for k, v in kwargs.items() if k in ("num_threads", "predict_disable_shape_check")}
         margin: Optional[np.ndarray] = None
         if self.primary_compressed is not None:
@@ -440,7 +463,7 @@ class _CompressedLinearHybrid:
         if self.linear_booster is not None:
             m_lin = np.asarray(self.linear_booster.predict(X, raw_score=True, **lin_kw), dtype=np.float64)
             margin = m_lin if margin is None else (margin + m_lin)
-        for comp_log, w_log, smearing, z_lo, z_hi in getattr(self, "log_target_entries", ()):
+        for comp_log, w_log, smearing, z_lo, z_hi in log_entries:
             z_hat = np.asarray(comp_log.predict(X, raw_score=True, **kwargs), dtype=np.float64)
             y_log_inv = w_log * (np.exp(np.clip(z_hat, z_lo, z_hi)) * smearing - 1.0)
             margin = y_log_inv if margin is None else (margin + y_log_inv)
@@ -609,7 +632,12 @@ def _duan_smearing_cv_native(
     """Query native C++ ``FLC_ComputeDuanSmearing`` for CV-clean ``log1p`` inversion."""
     yl = np.ascontiguousarray(y_log, dtype=np.float64).ravel()
     zl = np.ascontiguousarray(z_log_oof, dtype=np.float64).ravel()
-    fids = np.ascontiguousarray(fold_ids, dtype=np.uint8).ravel()
+    fids_raw = np.asarray(fold_ids).ravel()
+    if not np.issubdtype(fids_raw.dtype, np.integer):
+        raise ValueError(f"fold_ids must have an integer dtype, got {fids_raw.dtype}")
+    if fids_raw.size > 0 and (int(fids_raw.min()) < 0 or int(fids_raw.max()) > 255):
+        raise ValueError("fold_ids values must lie in [0, 255]")
+    fids = np.ascontiguousarray(fids_raw, dtype=np.uint8)
     if yl.shape[0] != zl.shape[0] or yl.shape[0] != fids.shape[0]:
         raise ValueError("y_log, z_log_oof, and fold_ids must have identical length")
     out_inv = np.empty(yl.shape[0], dtype=np.float64)
@@ -1858,7 +1886,15 @@ class DiverseEnsemble:
         reg_huber_alpha = 1.0
         reg_rec_log1p = False
         reg_rec_huber = False
-        if self.task == "regression" and n_rows > 0:
+        needs_reg_profile = (
+            self.task == "regression"
+            and n_rows > 0
+            and (
+                self.skewed_target is not False
+                or (self.specs_input is not None and any(sp.target_transform is not None for sp in self.specs_input))
+            )
+        )
+        if needs_reg_profile:
             reg_y_min, reg_skew, reg_huber_alpha, reg_rec_log1p, reg_rec_huber = _regression_target_profile_native(
                 y_arr
             )
@@ -1892,12 +1928,18 @@ class DiverseEnsemble:
             lin_obj = (
                 str(base_params.get("objective", "binary" if self.task == "binary" else "regression")).strip().lower()
             )
-            reg_l2_ok = lin_obj in ("regression", "regression_l2", "l2", "rmse", "l2_root")
+            has_reg_sqrt = _parse_bool_param(base_params.get("reg_sqrt", False))
+            reg_l2_ok = _canonical_reg_obj(lin_obj) == "regression" and not has_reg_sqrt
+            if self.task == "regression" and self.skewed_target is True and not reg_l2_ok:
+                raise ValueError(
+                    "skewed_target=True requires an identity-scale L2 regression objective without reg_sqrt=True "
+                    f"(got objective={lin_obj!r}, reg_sqrt={has_reg_sqrt!r})."
+                )
             if (
                 self.task == "regression"
                 and self.skewed_target is not False
+                and reg_l2_ok
                 and not _parse_bool_param(base_params.get("linear_tree", False))
-                and (self.skewed_target is True or reg_l2_ok)
             ):
                 want_huber = True if self.skewed_target is True else reg_rec_huber
                 want_log1p = (reg_y_min >= 0.0) if self.skewed_target is True else reg_rec_log1p
@@ -1973,6 +2015,16 @@ class DiverseEnsemble:
                     raise ValueError(
                         f"Spec {sp.name!r} with target_transform={sp.target_transform!r} does not support "
                         "linear_tree, tomek, or custom row policies."
+                    )
+                sp_canon = _canonicalize_params(sp.params)
+                if _parse_bool_param(sp_canon.get("reg_sqrt", False)) or _parse_bool_param(
+                    base_params.get("reg_sqrt", False)
+                ):
+                    raise ValueError(f"Spec {sp.name!r} with target_transform='log1p' does not support reg_sqrt=True.")
+                if "objective" in sp_canon and _canonical_reg_obj(sp_canon["objective"]) != "regression":
+                    raise ValueError(
+                        f"Spec {sp.name!r} with target_transform='log1p' requires an L2 regression objective, "
+                        f"got {sp_canon['objective']!r}."
                     )
 
         # Build deterministic stratified (binary/multiclass) or KFold (regression) fold_ids natively in C++.
@@ -2314,6 +2366,7 @@ class DiverseEnsemble:
                 spec_feature_masks = {i: (ob_mask if sp.oblique else raw_mask) for i, sp in enumerate(self.specs_)}
             log_base_params = dict(base_params)
             log_base_params["objective"] = "regression"
+            log_base_params.pop("reg_sqrt", None)
             bst_log, oof_log, st_log = self._train_group(
                 log1p_indices,
                 ds_log,
@@ -2931,11 +2984,27 @@ class DiverseEnsemble:
                             _attach_pools(self.linear_booster_)
                             selected_trees += self.linear_booster_.num_trees()
                     elif lin_bsts:
-                        self.unified_booster_ = merge_boosters(
-                            lin_bsts, weights=lin_ws, use_best_iteration=True, strided_members=False, intercept=folded_b
-                        )
-                        _attach_pools(self.unified_booster_)
-                        selected_trees += self.unified_booster_.num_trees()
+                        if log_entries:
+                            # Keep linear trees in linear_booster_ when log1p also survived so compress() skips linear_tree.
+                            self.linear_booster_ = merge_boosters(
+                                lin_bsts,
+                                weights=lin_ws,
+                                use_best_iteration=True,
+                                strided_members=False,
+                                intercept=folded_b,
+                            )
+                            _attach_pools(self.linear_booster_)
+                            selected_trees += self.linear_booster_.num_trees()
+                        else:
+                            self.unified_booster_ = merge_boosters(
+                                lin_bsts,
+                                weights=lin_ws,
+                                use_best_iteration=True,
+                                strided_members=False,
+                                intercept=folded_b,
+                            )
+                            _attach_pools(self.unified_booster_)
+                            selected_trees += self.unified_booster_.num_trees()
                     elif log_entries:
                         self._log_target_only_intercept = folded_b
                 if self.selected_uses_oblique_:
@@ -3247,9 +3316,11 @@ class DiverseEnsemble:
             unified = getattr(self, "unified_booster_", None)
             lin_bst = getattr(self, "linear_booster_", None)
             log_bsts = list(getattr(self, "log_target_boosters_", ()))
-            if unified is None and not log_bsts:
+            if unified is None and lin_bst is None and not log_bsts:
                 return self._predict_legacy_raw(X, raw_score=raw_score, sig_scale=sig_scale, **kwargs)
             if lin_bst is not None or log_bsts:
+                if log_bsts:
+                    _validate_log_target_predict_kwargs(kwargs)
                 margin_acc: Optional[np.ndarray] = None
                 if unified is not None:
                     margin_acc = np.asarray(unified.predict(X, raw_score=True, **kwargs), dtype=np.float64)

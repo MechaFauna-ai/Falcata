@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <cinttypes>
 #include <cmath>
+#include <limits>
 #include <sstream>
 #include <string>
 #include <utility>
@@ -811,8 +812,9 @@ RegressionTargetProfile ComputeRegressionTargetProfile(const float* y, int64_t n
   }
   prof.y_min = y_min;
   prof.y_max = y_max;
-  if (n_rows < 3 || y_max <= y_min) {
+  if (n_rows < 2 || y_max <= y_min) {
     prof.skewness = 0.0;
+    prof.huber_alpha = 1.0;
     return prof;
   }
   const double mean = sum / static_cast<double>(n_rows);
@@ -827,10 +829,37 @@ RegressionTargetProfile ComputeRegressionTargetProfile(const float* y, int64_t n
   const double var = m2 / static_cast<double>(n_rows);
   if (!(var > 0.0) || !std::isfinite(var)) {
     prof.skewness = 0.0;
+    prof.huber_alpha = 1.0;
     return prof;
   }
   const double std_dev = std::sqrt(var);
-  prof.huber_alpha = std::max(1e-6, 1.35 * std_dev);
+  // Compute robust MAD-based Huber delta (1.345 * MAD / 0.6745) in O(n), falling back to 1.35 * std_dev.
+  std::vector<double> tmp(static_cast<size_t>(n_rows));
+  for (int64_t i = 0; i < n_rows; ++i) {
+    tmp[static_cast<size_t>(i)] = static_cast<double>(y[i]);
+  }
+  const size_t mid = static_cast<size_t>(n_rows) / 2;
+  std::nth_element(tmp.begin(), tmp.begin() + static_cast<std::ptrdiff_t>(mid), tmp.end());
+  double med = tmp[mid];
+  if ((n_rows % 2) == 0) {
+    const double left_max = *std::max_element(tmp.begin(), tmp.begin() + static_cast<std::ptrdiff_t>(mid));
+    med = 0.5 * (med + left_max);
+  }
+  for (int64_t i = 0; i < n_rows; ++i) {
+    tmp[static_cast<size_t>(i)] = std::fabs(static_cast<double>(y[i]) - med);
+  }
+  std::nth_element(tmp.begin(), tmp.begin() + static_cast<std::ptrdiff_t>(mid), tmp.end());
+  double mad = tmp[mid];
+  if ((n_rows % 2) == 0) {
+    const double left_max = *std::max_element(tmp.begin(), tmp.begin() + static_cast<std::ptrdiff_t>(mid));
+    mad = 0.5 * (mad + left_max);
+  }
+  const double robust_sigma = (mad > 0.0 && std::isfinite(mad)) ? (mad / 0.67448975) : std_dev;
+  prof.huber_alpha = std::max(1e-6, 1.345 * robust_sigma);
+  if (n_rows < 3) {
+    prof.skewness = 0.0;
+    return prof;
+  }
   const double skew = (m3 / static_cast<double>(n_rows)) / (std_dev * std_dev * std_dev);
   prof.skewness = std::isfinite(skew) ? skew : 0.0;
   if (n_rows >= 30) {
@@ -912,11 +941,11 @@ void ComputeDuanSmearingCV(const double* y_log,
                            double* out_oof_inverted,
                            double* out_z_min_clamp,
                            double* out_z_max_clamp) {
-  if (n_rows <= 0) {
-    Log::Fatal("ComputeDuanSmearingCV: n_rows must be > 0, got %" PRId64, n_rows);
+  if (n_rows < 2) {
+    Log::Fatal("ComputeDuanSmearingCV: n_rows must be >= 2, got %" PRId64, n_rows);
   }
-  if (nfold < 2 || nfold > 256) {
-    Log::Fatal("ComputeDuanSmearingCV: nfold must be in [2, 256], got %d", nfold);
+  if (nfold < 2 || nfold > 256 || static_cast<int64_t>(nfold) > n_rows) {
+    Log::Fatal("ComputeDuanSmearingCV: nfold (%d) must be in [2, min(256, n_rows=%" PRId64 ")]", nfold, n_rows);
   }
   CHECK_NOTNULL(y_log);
   CHECK_NOTNULL(z_log_oof);
@@ -926,13 +955,13 @@ void ComputeDuanSmearingCV(const double* y_log,
   CHECK_NOTNULL(out_z_min_clamp);
   CHECK_NOTNULL(out_z_max_clamp);
 
-  double y_min = y_log[0];
-  double y_max = y_log[0];
-  std::vector<double> fold_exp_sum(static_cast<size_t>(nfold), 0.0);
-  std::vector<int64_t> fold_cnt(static_cast<size_t>(nfold), 0);
-  double total_exp_sum = 0.0;
-  constexpr double kMaxResidual = 20.0;
-  constexpr double kMaxZ = 80.0;
+  constexpr double kMaxResidual = 10.0;
+  constexpr double kMaxZ = 650.0;
+  const size_t F = static_cast<size_t>(nfold);
+  std::vector<double> fold_exp_sum(F, 0.0);
+  std::vector<int64_t> fold_cnt(F, 0);
+  std::vector<double> fold_ymin(F, std::numeric_limits<double>::infinity());
+  std::vector<double> fold_ymax(F, -std::numeric_limits<double>::infinity());
 
   for (int64_t i = 0; i < n_rows; ++i) {
     const double yl = y_log[i];
@@ -944,35 +973,59 @@ void ComputeDuanSmearingCV(const double* y_log,
     if (f < 0 || f >= nfold) {
       Log::Fatal("ComputeDuanSmearingCV: fold_ids[%" PRId64 "]=%d out of [0, %d)", i, f, nfold);
     }
-    if (yl < y_min) y_min = yl;
-    if (yl > y_max) y_max = yl;
+    const size_t fu = static_cast<size_t>(f);
+    if (yl < fold_ymin[fu]) fold_ymin[fu] = yl;
+    if (yl > fold_ymax[fu]) fold_ymax[fu] = yl;
     const double r = std::max(-kMaxResidual, std::min(kMaxResidual, yl - zl));
-    const double er = std::exp(r);
-    fold_exp_sum[static_cast<size_t>(f)] += er;
-    fold_cnt[static_cast<size_t>(f)] += 1;
-    total_exp_sum += er;
+    fold_exp_sum[fu] += std::exp(r);
+    fold_cnt[fu] += 1;
   }
 
-  const double z_lo = std::min(0.0, y_min - 2.0);
-  const double z_hi = std::min(kMaxZ, y_max + 2.0);
-  const double global_smearing = total_exp_sum / static_cast<double>(n_rows);
-  *out_global_smearing = global_smearing;
-  *out_z_min_clamp = z_lo;
-  *out_z_max_clamp = z_hi;
-
-  std::vector<double> oof_smearing(static_cast<size_t>(nfold), global_smearing);
-  for (int f = 0; f < nfold; ++f) {
-    const int64_t other_cnt = n_rows - fold_cnt[static_cast<size_t>(f)];
-    if (other_cnt > 0) {
-      oof_smearing[static_cast<size_t>(f)] =
-          std::max(1e-12, (total_exp_sum - fold_exp_sum[static_cast<size_t>(f)]) / static_cast<double>(other_cnt));
+  double total_exp_sum = 0.0;
+  double global_ymin = std::numeric_limits<double>::infinity();
+  double global_ymax = -std::numeric_limits<double>::infinity();
+  for (size_t f = 0; f < F; ++f) {
+    if (fold_cnt[f] <= 0 || fold_cnt[f] >= n_rows) {
+      Log::Fatal("ComputeDuanSmearingCV: fold %zu has invalid row count %" PRId64 " (n_rows=%" PRId64 ")",
+                 f, fold_cnt[f], n_rows);
     }
+    total_exp_sum += fold_exp_sum[f];
+    if (fold_ymin[f] < global_ymin) global_ymin = fold_ymin[f];
+    if (fold_ymax[f] > global_ymax) global_ymax = fold_ymax[f];
+  }
+
+  auto make_z_lo = [](double ymin) { return (ymin >= 0.0) ? std::max(0.0, ymin - 2.0) : (ymin - 2.0); };
+  auto make_z_hi = [kMaxZ](double ymax) { return std::min(kMaxZ, ymax + 2.0); };
+
+  *out_global_smearing = total_exp_sum / static_cast<double>(n_rows);
+  *out_z_min_clamp = make_z_lo(global_ymin);
+  *out_z_max_clamp = make_z_hi(global_ymax);
+
+  // Sum complementary folds directly (zero subtraction cancellation, zero held-out clamp leakage).
+  std::vector<double> oof_smearing(F, 1.0);
+  std::vector<double> oof_zlo(F, 0.0);
+  std::vector<double> oof_zhi(F, kMaxZ);
+  for (size_t f = 0; f < F; ++f) {
+    double other_sum = 0.0;
+    int64_t other_cnt = 0;
+    double other_ymin = std::numeric_limits<double>::infinity();
+    double other_ymax = -std::numeric_limits<double>::infinity();
+    for (size_t g = 0; g < F; ++g) {
+      if (g == f) continue;
+      other_sum += fold_exp_sum[g];
+      other_cnt += fold_cnt[g];
+      if (fold_ymin[g] < other_ymin) other_ymin = fold_ymin[g];
+      if (fold_ymax[g] > other_ymax) other_ymax = fold_ymax[g];
+    }
+    oof_smearing[f] = other_sum / static_cast<double>(other_cnt);
+    oof_zlo[f] = make_z_lo(other_ymin);
+    oof_zhi[f] = make_z_hi(other_ymax);
   }
 
   for (int64_t i = 0; i < n_rows; ++i) {
-    const int f = static_cast<int>(fold_ids[i]);
-    const double zc = std::max(z_lo, std::min(z_hi, z_log_oof[i]));
-    out_oof_inverted[i] = std::exp(zc) * oof_smearing[static_cast<size_t>(f)] - 1.0;
+    const size_t fu = static_cast<size_t>(fold_ids[i]);
+    const double zc = std::max(oof_zlo[fu], std::min(oof_zhi[fu], z_log_oof[i]));
+    out_oof_inverted[i] = std::exp(zc) * oof_smearing[fu] - 1.0;
   }
 }
 
