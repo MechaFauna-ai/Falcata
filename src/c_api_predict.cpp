@@ -524,7 +524,14 @@ static inline void CheckPredictInputCols(const Boosting* boosting, int ncol, boo
         (ctr_pool != nullptr)
             ? ctr_pool->num_raw_features
             : ((fp_pool != nullptr) ? fp_pool->num_input_features : oblique_pool->num_raw_features);
-    const char* pool_label = "embedded feature transform pool(s)";
+    const int n_pools =
+        (ctr_pool != nullptr ? 1 : 0) + (fp_pool != nullptr ? 1 : 0) + (oblique_pool != nullptr ? 1 : 0);
+    const char* pool_label =
+        (n_pools > 1)
+            ? "embedded feature transform pools"
+            : ((ctr_pool != nullptr)
+                   ? "embedded CatCTR pool"
+                   : ((fp_pool != nullptr) ? "embedded FeaturePool" : "embedded oblique pool"));
     if (!disable_shape_check && ncol != expected_raw) {
       Log::Fatal("The number of features in data (%d) is not the same as the model's expected raw input features (%d) "
                  "for %s.\n"
