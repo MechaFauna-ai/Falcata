@@ -1130,6 +1130,7 @@ class DiverseEnsemble:
         promote_binary_cats: bool = True,
         feature_interactions: Union[str, bool] = "auto",
         groupby_aggs: Union[str, bool] = "auto",
+        cat_ctr_rsfc: Union[str, bool] = "auto",
     ):
         if task not in ("binary", "regression", "multiclass"):
             raise ValueError(f"task must be 'binary', 'regression', or 'multiclass', got {task!r}")
@@ -1177,6 +1178,8 @@ class DiverseEnsemble:
             raise ValueError(f"feature_interactions must be 'auto', True or False, got {feature_interactions!r}")
         if groupby_aggs not in ("auto", True, False):
             raise ValueError(f"groupby_aggs must be 'auto', True or False, got {groupby_aggs!r}")
+        if cat_ctr_rsfc not in ("auto", True, False):
+            raise ValueError(f"cat_ctr_rsfc must be 'auto', True or False, got {cat_ctr_rsfc!r}")
         if include_linear_trees not in ("auto", True, False):
             raise ValueError(f"include_linear_trees must be 'auto', True or False, got {include_linear_trees!r}")
         if meta_learner not in ("linear", "gbdt_residual", "auto"):
@@ -1256,6 +1259,7 @@ class DiverseEnsemble:
         self.promote_binary_cats = bool(promote_binary_cats)
         self.feature_interactions = feature_interactions
         self.groupby_aggs = groupby_aggs
+        self.cat_ctr_rsfc = cat_ctr_rsfc
 
         self.specs_: List[ModelSpec] = []
         self.small_n_applied_: bool = False
@@ -2278,31 +2282,65 @@ class DiverseEnsemble:
         ctr_task_ok = self.task != "multiclass" or (
             (cat_ctr_is_true and 2 <= self.num_class_ <= 64) or (self.cat_ctr == "auto" and mc_auto_ok)
         )
-        if ctr_task_ok and self._should_apply_cat_ctr(ctr_cat_indices, ctr_cat_cards):
+        use_cat_ctr = ctr_task_ok and self._should_apply_cat_ctr(ctr_cat_indices, ctr_cat_cards)
+        rsfc_task_ok = self.task != "multiclass" or (
+            (self.cat_ctr_rsfc is True and 2 <= self.num_class_ <= 64)
+            or (self.cat_ctr_rsfc == "auto" and 2 < self.num_class_ <= 12)
+        )
+        use_rsfc = (
+            rsfc_task_ok
+            and not _is_scipy_spmatrix(X)
+            and (
+                self.cat_ctr_rsfc is True
+                or (
+                    self.cat_ctr_rsfc == "auto"
+                    and self.cat_ctr is not False
+                    and self.specs_input is None
+                    and n_rows >= 250
+                    and (self._n_raw_features or 0) <= 250
+                )
+            )
+        )
+        if use_cat_ctr or use_rsfc:
             t_ctr = time.perf_counter()
+            eff_max_rsfc = (12 if self.preset in ("standard", "automl") else 8) if use_rsfc else 0
+            eff_rsfc_gain = max(0.015, 0.45 / float(np.sqrt(max(n_rows, 1)))) if self.cat_ctr_rsfc == "auto" else 0.015
+            eff_cat_cols = ctr_cat_indices if use_cat_ctr else []
+            eff_cat_set = set(eff_cat_cols)
+            if use_rsfc and self._n_raw_features is not None:
+                # Include all remaining raw columns (numeric + any low-card categoricals not in eff_cat_cols;
+                # small non-negative integer codes are kept unbinned natively inside C++ RSFC).
+                rsfc_num_cols = [j for j in range(self._n_raw_features) if j not in eff_cat_set]
+            else:
+                rsfc_num_cols = []
             ctr_pool = CatCTRPool(
                 max_order=self.cat_ctr_max_order,
                 max_pairs=self.cat_ctr_max_pairs,
                 priors=self.cat_ctr_priors,
                 seed=self.seed,
+                max_rsfc_specs=eff_max_rsfc,
+                rsfc_min_gain=eff_rsfc_gain,
             )
-            X_after_ctr = ctr_pool.fit_transform(
+            X_ctr_cand = ctr_pool.fit_transform(
                 X,
                 y_arr,
-                categorical_cols=ctr_cat_indices,
+                categorical_cols=eff_cat_cols,
+                numeric_cols=rsfc_num_cols if use_rsfc else None,
                 fold_ids=fids,
                 copy_orig=True,
                 dtype=np.float32,
                 num_classes=(self.num_class_ if self.task == "multiclass" else 1),
             )
             cat_ctr_fit_s = time.perf_counter() - t_ctr
-            self.cat_ctr_pool_ = ctr_pool
-            self.cat_ctr_applied_ = True
-            self._n_after_ctr_features = (
-                int(X_after_ctr.shape[1])
-                if hasattr(X_after_ctr, "shape") and len(X_after_ctr.shape) == 2
-                else self._n_raw_features
-            )
+            if ctr_pool.is_fitted_:
+                X_after_ctr = X_ctr_cand
+                self.cat_ctr_pool_ = ctr_pool
+                self.cat_ctr_applied_ = True
+                self._n_after_ctr_features = (
+                    int(X_after_ctr.shape[1])
+                    if hasattr(X_after_ctr, "shape") and len(X_after_ctr.shape) == 2
+                    else self._n_raw_features
+                )
 
         # Fit optional native C++ FeaturePool (pairwise numeric interactions + fold-clean OOF group-by aggs).
         feature_pool_fit_s = 0.0
@@ -3623,6 +3661,7 @@ class DiverseEnsemble:
         state.setdefault("_promoted_binary_cat_vocabs", {})
         state.setdefault("feature_interactions", "auto")
         state.setdefault("groupby_aggs", "auto")
+        state.setdefault("cat_ctr_rsfc", "auto")
         state.setdefault("feature_pool_", None)
         state.setdefault("feature_pool_applied_", False)
         state.setdefault("_linear_clip_bounds_", None)
