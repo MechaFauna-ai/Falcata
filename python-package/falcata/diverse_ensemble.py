@@ -1367,7 +1367,7 @@ class DiverseEnsemble:
                 if is_df and str(X.iloc[:, j].dtype) == "category":
                     card = int(len(X.iloc[:, j].cat.categories))
                     cards.append(card)
-                    if not unparsed and card == 2:
+                    if not unparsed and card == 2 and not X.iloc[:, j].cat.ordered:
                         promotable.append(j)
                 else:
                     if is_df:
@@ -1390,9 +1390,11 @@ class DiverseEnsemble:
             return len(cat_idx) > 0, cat_idx, cards, promotable, unparsed
 
         if is_df:
-            cat_idx = [j for j, c in enumerate(X.columns) if str(X[c].dtype) == "category" and not X[c].cat.ordered]
+            cat_idx = [j for j, c in enumerate(X.columns) if str(X[c].dtype) == "category"]
             cards = [int(len(X.iloc[:, j].cat.categories)) for j in cat_idx]
-            promotable = [j for j, card in zip(cat_idx, cards, strict=True) if card == 2]
+            promotable = [
+                j for j, card in zip(cat_idx, cards, strict=True) if card == 2 and not X.iloc[:, j].cat.ordered
+            ]
             return len(cat_idx) > 0, cat_idx, cards, promotable, False
         return False, [], [], [], False
 

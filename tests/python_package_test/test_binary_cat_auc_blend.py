@@ -403,3 +403,50 @@ def test_explicit_categorical_override_numpy_sentinels_and_constant_split_merge(
     preds_const = bst_const.predict(X_lin[200:])
     assert np.all(np.isfinite(preds_const))
     np.testing.assert_allclose(preds_const, ens_const.predict(X_lin[200:]), rtol=1e-5, atol=1e-5)
+
+
+def test_ordered_pandas_categories_stay_in_cat_ctr_and_feature_pool_without_binary_promotion():
+    """Ordered pandas category columns must still feed CatCTRPool and FeaturePool without being binary-promoted."""
+    rng = np.random.default_rng(321)
+    n = 400
+    high_c = rng.integers(0, 30, size=n)
+    ord_bin = rng.integers(0, 2, size=n)
+    x_num = 4.0 * (high_c % 5) + rng.normal(scale=0.6, size=n)
+    df = pd.DataFrame(
+        {
+            "high_ord": pd.Categorical(
+                [f"h{v}" for v in high_c], categories=[f"h{i}" for i in range(30)], ordered=True
+            ),
+            "bin_ord": pd.Categorical(
+                ["lo" if v == 0 else "hi" for v in ord_bin], categories=["lo", "hi"], ordered=True
+            ),
+            "x_num": x_num.astype(np.float32),
+        }
+    )
+    y = ((high_c % 3 == 0).astype(np.float64) + 0.5 * ord_bin + 0.3 * x_num > 1.8).astype(np.int32)
+    ens = flc.DiverseEnsemble(
+        task="binary",
+        preset="fast",
+        nfold=3,
+        selector="auc_blend",
+        promote_binary_cats=True,
+        cat_ctr="auto",
+        feature_interactions=False,
+        groupby_aggs="auto",
+        include_oblique=False,
+        include_linear_trees=False,
+        num_boost_round=20,
+        early_stopping_rounds=5,
+        base_params={"num_threads": 2},
+        device_type="cpu",
+        seed=42,
+    ).fit(df.iloc[:320], y[:320])
+    # Ordered high-cardinality category MUST trigger CatCTRPool and FeaturePool group-by!
+    assert ens.cat_ctr_applied_ is True
+    assert ens.feature_pool_applied_ is True
+    # Ordered 2-level category MUST NOT be promoted to numeric!
+    assert ens.promoted_binary_cat_indices_ == []
+    bst = ens.to_booster()
+    preds = bst.predict(df.iloc[320:])
+    assert np.all(np.isfinite(preds))
+    np.testing.assert_allclose(preds, ens.predict(df.iloc[320:]), rtol=1e-4, atol=1e-4)
