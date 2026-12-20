@@ -284,9 +284,25 @@ ImbalanceProfile ComputeImbalanceProfile(const float* labels, const float* weigh
                                          double threshold);
 
 /*!
- * \brief JSON catalog of the imbalance-aware ensemble families for ``preset`` ("fast" | "standard" | "automl").
+ * \brief JSON catalog of the imbalance-aware ensemble families for ``preset`` ("fast" | "standard" | "automl" | "max" | "tabarena").
  */
 std::string ImbalancedEnsembleFamiliesJSON(const std::string& preset);
+
+/*!
+ * \brief Select up to ``top_k`` diverse candidate families from Stage-1 screening OOF losses.
+ *
+ * Guarantees the overall top ``max(1, top_k / 2)`` families by OOF loss survive, then promotes up to
+ * ``min_per_archetype`` best-performing members from every present structural archetype (ordered by
+ * archetype champion loss), then fills remaining slots up to ``top_k`` by lowest OOF loss.
+ * Selected indices are written in ascending order.
+ */
+void SelectDiverseTopKFamilies(int n_families,
+                               const double* oof_losses,
+                               const int32_t* archetype_ids,
+                               int top_k,
+                               int min_per_archetype,
+                               int32_t* out_selected_indices,
+                               int* out_num_selected);
 
 /*!
  * \brief Unified JSON catalog of all diverse ensemble families (standard + optional oblique + optional imbalanced).

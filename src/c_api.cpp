@@ -3964,6 +3964,39 @@ int FLC_RFFKernelPredict(
   API_END();
 }
 
+int FLC_EnsembleSelectDiverseTopK(
+    int n_families,
+    const double* oof_losses,
+    const int32_t* archetype_ids,
+    int top_k,
+    int min_per_archetype,
+    int32_t* out_selected_indices,
+    int* out_num_selected) {
+  API_BEGIN();
+  Falcata::SelectDiverseTopKFamilies(
+      n_families, oof_losses, archetype_ids, top_k, min_per_archetype,
+      out_selected_indices, out_num_selected);
+  API_END();
+}
+
+int FLC_EnsembleScoreStage1OOF(
+    const double* oof,
+    const double* y,
+    const double* sample_weight,
+    int64_t n_rows,
+    int n_models,
+    int n_classes,
+    int metric_kind,
+    double sigmoid,
+    int num_threads,
+    double* out_losses) {
+  API_BEGIN();
+  Falcata::ScoreStage1OOF(
+      oof, y, sample_weight, n_rows, n_models, n_classes,
+      metric_kind, sigmoid, num_threads, out_losses);
+  API_END();
+}
+
 int FLC_OptimizeBinaryThreshold(
     const double* scores,
     const double* y,

@@ -128,16 +128,26 @@ std::vector<Param> ErtDeep(bool is_binary) {
   return p;
 }
 
+inline bool IsMaxPreset(const std::string& preset) {
+  return preset == "max" || preset == "tabarena";
+}
+
+inline bool IsValidPreset(const std::string& preset) {
+  return preset == "fast" || preset == "standard" || preset == "automl" || IsMaxPreset(preset);
+}
+
 std::vector<Family> StandardFamilies(const std::string& task, const std::string& preset,
                                      bool has_categoricals, bool include_oblique,
                                      double na_rate = 0.0) {
   if (task != "binary" && task != "regression" && task != "multiclass") {
     Log::Fatal("Unknown diverse ensemble task '%s' (expected binary, regression or multiclass)", task.c_str());
   }
-  const bool standard = preset == "standard" || preset == "automl";
-  const bool automl = preset == "automl";
-  if (preset != "fast" && !standard) {
-    Log::Fatal("Unknown diverse ensemble preset '%s' (expected fast, standard or automl)", preset.c_str());
+  const bool is_max = IsMaxPreset(preset);
+  const bool automl = (preset == "automl") || is_max;
+  const bool standard = (preset == "standard") || automl;
+  if (!IsValidPreset(preset)) {
+    Log::Fatal("Unknown diverse ensemble preset '%s' (expected fast, standard, automl, max or tabarena)",
+               preset.c_str());
   }
   const bool is_binary = (task == "binary");
   const bool is_multiclass = (task == "multiclass");
@@ -161,13 +171,13 @@ std::vector<Family> StandardFamilies(const std::string& task, const std::string&
          all, 1.0, false, false, -1, -1},
         {"gbdt_path_smooth_pruned",
          {Str("boosting", "gbdt"), Int("max_depth", 8), Int("num_leaves", 127), Num("learning_rate", 0.04),
-          Num("feature_fraction", 0.7), Num("feature_fraction_bynode", 0.7), Num("path_smoothing", 10.0),
+          Num("feature_fraction", 0.7), Num("feature_fraction_bynode", 0.7), Num("path_smooth", 10.0),
           Num("post_prune_gamma", 0.5), Int("min_data_in_leaf", 15), Num("lambda_l2", 2.0)},
          all, 1.0, false, false, -1, -1},
         {"gbdt_smooth_d5",
          {Str("boosting", "gbdt"), Int("max_depth", 5), Int("num_leaves", 31), Num("learning_rate", 0.03),
           Num("feature_fraction", 0.7), Num("bagging_fraction", 0.8), Int("bagging_freq", 1),
-          Num("path_smoothing", 15.0), Int("min_data_in_leaf", 20), Num("lambda_l2", 5.0)},
+          Num("path_smooth", 15.0), Int("min_data_in_leaf", 20), Num("lambda_l2", 5.0)},
          all, 1.0, false, false, -1, -1},
         {"et_gbdt_deep",
          {Str("boosting", "gbdt"), Bool("extra_trees", true), Int("max_depth", 10), Int("num_leaves", 255),
@@ -222,7 +232,7 @@ std::vector<Family> StandardFamilies(const std::string& task, const std::string&
       f.push_back({"et_gbdt_bagged",
                    {Str("boosting", "gbdt"), Bool("extra_trees", true), Int("max_depth", 8), Int("num_leaves", 127),
                     Num("learning_rate", 0.035), Num("bagging_fraction", 0.75), Int("bagging_freq", 1),
-                    Num("feature_fraction", 0.7), Num("path_smoothing", 5.0), Int("min_data_in_leaf", 10),
+                    Num("feature_fraction", 0.7), Num("path_smooth", 5.0), Int("min_data_in_leaf", 10),
                     Num("lambda_l2", 2.0)},
                    all, 1.0, false, false, -1, -1});
       if (has_categoricals) {
@@ -232,6 +242,34 @@ std::vector<Family> StandardFamilies(const std::string& task, const std::string&
                       Num("feature_fraction", 0.75), Int("min_data_in_leaf", 15), Num("lambda_l2", 3.0)},
                      all, 1.0, false, false, -1, -1});
       }
+    }
+    if (is_max) {
+      f.push_back({"gbdt_lr015_l2_15_d6",
+                   {Str("boosting", "gbdt"), Int("max_depth", 6), Int("num_leaves", 63), Num("learning_rate", 0.015),
+                    Num("feature_fraction", 0.6), Num("bagging_fraction", 0.8), Int("bagging_freq", 1),
+                    Int("min_data_in_leaf", 15), Num("lambda_l2", 15.0)},
+                   all, 1.0, false, false, -1, -1});
+      f.push_back({"gbdt_colsample_low",
+                   {Str("boosting", "gbdt"), Int("max_depth", 7), Int("num_leaves", 63), Num("learning_rate", 0.03),
+                    Num("feature_fraction", 0.4), Num("feature_fraction_bynode", 0.65), Num("bagging_fraction", 0.8),
+                    Int("bagging_freq", 1), Num("lambda_l1", 1.0), Num("lambda_l2", 8.0), Int("min_data_in_leaf", 20)},
+                   all, 1.0, false, false, -1, -1});
+      f.push_back({"oblivious_d7_lr025",
+                   {Str("boosting", "gbdt"), Str("tree_growth", "oblivious"), Int("max_depth", 7),
+                    Int("num_leaves", 128), Num("learning_rate", 0.03), Num("feature_fraction", 0.7),
+                    Int("min_data_in_leaf", 15), Num("lambda_l2", 4.0)},
+                   all, 1.0, false, false, 300, -1});
+      f.push_back({"et_gbdt_lr02_d7",
+                   {Str("boosting", "gbdt"), Bool("extra_trees", true), Int("max_depth", 7), Int("num_leaves", 63),
+                    Num("learning_rate", 0.025), Num("feature_fraction", 0.65), Num("feature_fraction_bynode", 0.7),
+                    Num("bagging_fraction", 0.85), Int("bagging_freq", 1), Int("min_data_in_leaf", 10),
+                    Num("lambda_l2", 3.0)},
+                   all, 1.0, false, false, -1, -1});
+      f.push_back({"gbdt_l1_sparse_d5",
+                   {Str("boosting", "gbdt"), Int("max_depth", 5), Int("num_leaves", 31), Num("learning_rate", 0.03),
+                    Num("feature_fraction", 0.5), Num("lambda_l1", 3.0), Num("lambda_l2", 5.0),
+                    Int("min_data_in_leaf", 15)},
+                   all, 1.0, false, false, -1, -1});
     }
     if (include_oblique) {
       f.push_back({"oblique_gbdt",
@@ -249,6 +287,13 @@ std::vector<Family> StandardFamilies(const std::string& task, const std::string&
         f.push_back({"oblique_gbdt_deep",
                      {Str("boosting", "gbdt"), Int("max_depth", 9), Int("num_leaves", 255), Num("learning_rate", 0.03),
                       Num("feature_fraction", 0.55), Int("min_data_in_leaf", 25), Num("lambda_l2", 5.0)},
+                     all, 1.0, false, true, -1, -1});
+      }
+      if (is_max) {
+        f.push_back({"oblique_gbdt_lr02",
+                     {Str("boosting", "gbdt"), Int("max_depth", 7), Int("num_leaves", 63), Num("learning_rate", 0.025),
+                      Num("feature_fraction", 0.6), Num("bagging_fraction", 0.85), Int("bagging_freq", 1),
+                      Int("min_data_in_leaf", 12), Num("lambda_l2", 4.0)},
                      all, 1.0, false, true, -1, -1});
       }
     }
@@ -285,13 +330,13 @@ std::vector<Family> StandardFamilies(const std::string& task, const std::string&
                  all, 1.0, false, false, 300, -1});
     f.push_back({"gbdt_path_smooth_pruned",
                  {Str("boosting", "gbdt"), Int("max_depth", 8), Int("num_leaves", 127), Num("learning_rate", 0.04),
-                  Num("feature_fraction", 0.7), Num("feature_fraction_bynode", 0.7), Num("path_smoothing", 10.0),
+                  Num("feature_fraction", 0.7), Num("feature_fraction_bynode", 0.7), Num("path_smooth", 10.0),
                   Num("post_prune_gamma", 0.5), Int("min_data_in_leaf", 15), Num("lambda_l2", 2.0)},
                  all, 1.0, false, false, -1, -1});
     f.push_back({"gbdt_smooth_d5",
                  {Str("boosting", "gbdt"), Int("max_depth", 5), Int("num_leaves", 31), Num("learning_rate", 0.03),
                   Num("feature_fraction", 0.7), Num("bagging_fraction", 0.8), Int("bagging_freq", 1),
-                  Num("path_smoothing", 20.0), Int("min_data_in_leaf", 20), Num("lambda_l2", 5.0)},
+                  Num("path_smooth", 20.0), Int("min_data_in_leaf", 20), Num("lambda_l2", 5.0)},
                  all, 1.0, false, false, -1, -1});
     f.push_back({"gbdt_stumps_d3",
                  {Str("boosting", "gbdt"), Int("max_depth", 3), Int("num_leaves", 7), Num("learning_rate", 0.1),
@@ -357,7 +402,7 @@ std::vector<Family> StandardFamilies(const std::string& task, const std::string&
     f.push_back({"et_gbdt_bagged",
                  {Str("boosting", "gbdt"), Bool("extra_trees", true), Int("max_depth", 8), Int("num_leaves", 127),
                   Num("learning_rate", 0.035), Num("bagging_fraction", 0.75), Int("bagging_freq", 1),
-                  Num("feature_fraction", 0.7), Num("path_smoothing", 5.0), Int("min_data_in_leaf", 10),
+                  Num("feature_fraction", 0.7), Num("path_smooth", 5.0), Int("min_data_in_leaf", 10),
                   Num("lambda_l2", 2.0)},
                  all, 1.0, false, false, -1, -1});
     f.push_back({"dart_deep",
@@ -390,6 +435,71 @@ std::vector<Family> StandardFamilies(const std::string& task, const std::string&
                     Num("feature_fraction", 0.75), Int("min_data_in_leaf", 15), Num("lambda_l2", 3.0)},
                    all, 1.0, false, false, -1, -1});
     }
+  }
+
+  if (is_max) {
+    // Wide structural & hyperparameter screening pool for 2-stage GPU successive halving ("max" / "tabarena").
+    f.push_back({"gbdt_lr015_l2_15_d6",
+                 {Str("boosting", "gbdt"), Int("max_depth", 6), Int("num_leaves", 63), Num("learning_rate", 0.015),
+                  Num("feature_fraction", 0.6), Num("bagging_fraction", 0.8), Int("bagging_freq", 1),
+                  Int("min_data_in_leaf", 15), Num("lambda_l2", 15.0)},
+                 all, 1.0, false, false, -1, -1});
+    f.push_back({"gbdt_lr015_deep_reg",
+                 {Str("boosting", "gbdt"), Int("max_depth", 9), Int("num_leaves", 191), Num("learning_rate", 0.015),
+                  Num("feature_fraction", 0.5), Num("feature_fraction_bynode", 0.7), Num("bagging_fraction", 0.85),
+                  Int("bagging_freq", 1), Num("lambda_l1", 0.5), Num("lambda_l2", 10.0), Int("min_data_in_leaf", 12)},
+                 all, 1.0, false, false, -1, -1});
+    f.push_back({"gbdt_lr02_d4_bag",
+                 {Str("boosting", "gbdt"), Int("max_depth", 4), Int("num_leaves", 15), Num("learning_rate", 0.02),
+                  Num("feature_fraction", 0.7), Num("bagging_fraction", 0.75), Int("bagging_freq", 1),
+                  Num("path_smooth", 10.0), Int("min_data_in_leaf", 10), Num("lambda_l2", 3.0)},
+                 all, 1.0, false, false, -1, -1});
+    f.push_back({"gbdt_colsample_low",
+                 {Str("boosting", "gbdt"), Int("max_depth", 7), Int("num_leaves", 63), Num("learning_rate", 0.03),
+                  Num("feature_fraction", 0.35), Num("feature_fraction_bynode", 0.6), Num("bagging_fraction", 0.8),
+                  Int("bagging_freq", 1), Num("lambda_l1", 1.0), Num("lambda_l2", 8.0), Int("min_data_in_leaf", 20)},
+                 all, 1.0, false, false, -1, -1});
+    f.push_back({"gbdt_l1_sparse_d5",
+                 {Str("boosting", "gbdt"), Int("max_depth", 5), Int("num_leaves", 31), Num("learning_rate", 0.03),
+                  Num("feature_fraction", 0.5), Num("lambda_l1", 3.0), Num("lambda_l2", 5.0),
+                  Int("min_data_in_leaf", 15)},
+                 all, 1.0, false, false, -1, -1});
+    f.push_back({"gbdt_high_leaves_reg",
+                 {Str("boosting", "gbdt"), Int("max_depth", 12), Int("num_leaves", 511), Num("learning_rate", 0.02),
+                  Num("feature_fraction", 0.6), Num("bagging_fraction", 0.8), Int("bagging_freq", 1),
+                  Num("path_smooth", 15.0), Int("min_data_in_leaf", 10), Num("lambda_l2", 20.0)},
+                 all, 1.0, false, false, -1, -1});
+    f.push_back({"gbdt_sub_bag_06",
+                 {Str("boosting", "gbdt"), Int("max_depth", 6), Int("num_leaves", 47), Num("learning_rate", 0.03),
+                  Num("feature_fraction", 0.75), Num("bagging_fraction", 0.6), Int("bagging_freq", 1),
+                  Int("min_data_in_leaf", 12), Num("lambda_l2", 4.0)},
+                 all, 1.0, false, false, -1, -1});
+    f.push_back({"oblivious_d7_lr025",
+                 {Str("boosting", "gbdt"), Str("tree_growth", "oblivious"), Int("max_depth", 7),
+                  Int("num_leaves", 128), Num("learning_rate", 0.025), Num("feature_fraction", 0.7),
+                  Int("min_data_in_leaf", 10), Num("lambda_l2", 3.0)},
+                 all, 1.0, false, false, 800, -1});
+    f.push_back({"oblivious_d5_reg",
+                 {Str("boosting", "gbdt"), Str("tree_growth", "oblivious"), Int("max_depth", 5),
+                  Int("num_leaves", 32), Num("learning_rate", 0.04), Num("feature_fraction", 0.8),
+                  Int("min_data_in_leaf", 15), Num("lambda_l2", 10.0)},
+                 all, 1.0, false, false, 600, -1});
+    f.push_back({"et_gbdt_lr02_d7",
+                 {Str("boosting", "gbdt"), Bool("extra_trees", true), Int("max_depth", 7), Int("num_leaves", 63),
+                  Num("learning_rate", 0.02), Num("feature_fraction", 0.65), Num("feature_fraction_bynode", 0.7),
+                  Num("bagging_fraction", 0.85), Int("bagging_freq", 1), Int("min_data_in_leaf", 8),
+                  Num("lambda_l2", 3.0)},
+                 all, 1.0, false, false, -1, -1});
+    f.push_back({"et_gbdt_heavy_reg",
+                 {Str("boosting", "gbdt"), Bool("extra_trees", true), Int("max_depth", 6), Int("num_leaves", 31),
+                  Num("learning_rate", 0.03), Num("feature_fraction", 0.5), Num("lambda_l1", 1.0),
+                  Num("lambda_l2", 10.0), Int("min_data_in_leaf", 20)},
+                 all, 1.0, false, false, -1, -1});
+    f.push_back({"dart_shallow_reg",
+                 {Str("boosting", "dart"), Int("max_depth", 4), Int("num_leaves", 15), Num("learning_rate", 0.08),
+                  Num("drop_rate", 0.08), Num("feature_fraction", 0.7), Int("min_data_in_leaf", 15),
+                  Num("lambda_l2", 3.0)},
+                 all, 1.0, false, false, 300, 0});
   }
 
   if (include_oblique) {
@@ -429,6 +539,18 @@ std::vector<Family> StandardFamilies(const std::string& task, const std::string&
                     Num("lambda_l2", 2.0)},
                    all, 1.0, false, true, 250, 0});
     }
+    if (is_max) {
+      f.push_back({"oblique_gbdt_lr02",
+                   {Str("boosting", "gbdt"), Int("max_depth", 7), Int("num_leaves", 63), Num("learning_rate", 0.02),
+                    Num("feature_fraction", 0.6), Num("bagging_fraction", 0.85), Int("bagging_freq", 1),
+                    Int("min_data_in_leaf", 12), Num("lambda_l2", 4.0)},
+                   all, 1.0, false, true, -1, -1});
+      f.push_back({"oblique_oblivious_d7",
+                   {Str("boosting", "gbdt"), Str("tree_growth", "oblivious"), Int("max_depth", 7),
+                    Int("num_leaves", 128), Num("learning_rate", 0.03), Num("feature_fraction", 0.65),
+                    Int("min_data_in_leaf", 15), Num("lambda_l2", 6.0)},
+                   all, 1.0, false, true, 700, -1});
+    }
   }
   if (na_rate >= 0.01) {
     f.push_back({"gbdt_local_imp",
@@ -451,10 +573,12 @@ std::vector<Family> StandardFamilies(const std::string& task, const std::string&
 std::vector<Family> ImbalancedFamilies(const std::string& preset,
                                        int default_num_boost_round = 500,
                                        int default_early_stopping_rounds = 50) {
-  const bool standard = preset == "standard" || preset == "automl";
-  const bool automl = preset == "automl";
-  if (preset != "fast" && !standard) {
-    Log::Fatal("Unknown imbalanced ensemble preset '%s' (expected fast, standard or automl)", preset.c_str());
+  const bool is_max = IsMaxPreset(preset);
+  const bool automl = (preset == "automl") || is_max;
+  const bool standard = (preset == "standard") || automl;
+  if (!IsValidPreset(preset)) {
+    Log::Fatal("Unknown imbalanced ensemble preset '%s' (expected fast, standard, automl, max or tabarena)",
+               preset.c_str());
   }
   const int shallow_rounds = (default_num_boost_round == 500 && default_early_stopping_rounds > 0) ? 1000 : -1;
   constexpr double kAuto = -1.0;
@@ -534,6 +658,28 @@ std::vector<Family> ImbalancedFamilies(const std::string& preset,
                   Int("min_data_in_leaf", 20), Num("lambda_l2", 1.0)},
                  rus, kAuto, false, false, -1, -1});
     f.push_back({"rf_ros", RandomForest(true), ros, kAuto, false, false, 250, 0});
+  }
+  if (is_max) {
+    f.push_back({"gbdt_asl_neg3",
+                 {Str("boosting", "gbdt"), Int("max_depth", 5), Int("num_leaves", 31), Num("learning_rate", 0.04),
+                  Num("feature_fraction", 0.65), Int("min_data_in_leaf", 25), Num("lambda_l2", 5.0),
+                  Num("asl_gamma_neg", 3.0)},
+                 all, 1.0, false, false, -1, -1});
+    f.push_back({"gbdt_asl_neg2_deep",
+                 {Str("boosting", "gbdt"), Int("max_depth", 8), Int("num_leaves", 127), Num("learning_rate", 0.03),
+                  Num("feature_fraction", 0.6), Num("bagging_fraction", 0.8), Int("bagging_freq", 1),
+                  Int("min_data_in_leaf", 15), Num("lambda_l2", 5.0), Num("asl_gamma_neg", 2.0)},
+                 all, 1.0, false, false, -1, -1});
+    f.push_back({"gbdt_ldam_m25",
+                 {Str("boosting", "gbdt"), Int("max_depth", 5), Int("num_leaves", 31), Num("learning_rate", 0.04),
+                  Num("feature_fraction", 0.7), Int("min_data_in_leaf", 25), Num("lambda_l2", 4.0),
+                  Num("binary_pos_margin", 2.5)},
+                 all, 1.0, false, false, -1, -1});
+    f.push_back({"oblivious_d6_asl_neg2",
+                 {Str("boosting", "gbdt"), Str("tree_growth", "oblivious"), Int("max_depth", 6), Int("num_leaves", 64),
+                  Num("learning_rate", 0.04), Num("feature_fraction", 0.7), Int("min_data_in_leaf", 20),
+                  Num("lambda_l2", 6.0), Num("asl_gamma_neg", 2.0)},
+                 all, 1.0, false, false, 600, -1});
   }
   return f;
 }
@@ -630,7 +776,7 @@ void ApplyRegressionConvergence(std::vector<Family>* families,
   if (families == nullptr || task != "regression") {
     return;
   }
-  const bool standard = (preset == "standard" || preset == "automl");
+  const bool standard = (preset == "standard" || preset == "automl" || IsMaxPreset(preset));
   if (!standard || default_num_boost_round != 500 || default_early_stopping_rounds <= 0) {
     return;
   }
@@ -675,6 +821,33 @@ void ApplyRegressionConvergence(std::vector<Family>* families,
   }
 }
 
+int FamilyArchetypeId(const Family& fam) {
+  if (fam.oblique) return 5;
+  if (fam.row_policy != RowMultPolicy::kAll || fam.tomek) return 6;
+  bool is_oblivious = false;
+  bool is_dart = false;
+  bool is_rf = false;
+  bool is_et = false;
+  bool is_imb = false;
+  for (const auto& p : fam.params) {
+    const std::string k(p.key);
+    if (k == "tree_growth" && p.value == "oblivious") is_oblivious = true;
+    else if (k == "boosting" && p.value == "dart") is_dart = true;
+    else if (k == "boosting" && (p.value == "rf" || p.value == "random_forest")) is_rf = true;
+    else if (k == "extra_trees" && p.value == "true") is_et = true;
+    else if (k == "is_unbalance" && p.value == "true") is_imb = true;
+    else if (k == "objective" && (p.value == "focal" || p.value == "binary_focal")) is_imb = true;
+    else if ((k == "asl_gamma_neg" || k == "binary_pos_margin") && std::stod(p.value) > 0.0) is_imb = true;
+  }
+  if (is_imb) return 6;
+  if (fam.sparse_pruned) return 7;
+  if (is_oblivious) return 2;
+  if (is_dart) return 3;
+  if (is_rf) return 4;
+  if (is_et) return 1;
+  return 0;
+}
+
 std::string SerializeFamiliesJSON(const std::vector<Family>& fams) {
   std::ostringstream os;
   os.precision(17);
@@ -695,7 +868,8 @@ std::string SerializeFamiliesJSON(const std::vector<Family>& fams) {
        << ",\"row_stochastic\":true,\"tomek\":" << (fam.tomek ? "true" : "false")
        << ",\"oblique\":" << (fam.oblique ? "true" : "false")
        << ",\"num_boost_round\":" << fam.num_boost_round
-       << ",\"early_stopping_rounds\":" << fam.early_stopping_rounds;
+       << ",\"early_stopping_rounds\":" << fam.early_stopping_rounds
+       << ",\"archetype\":" << FamilyArchetypeId(fam);
     if (fam.target_transform != nullptr && fam.target_transform[0] != '\0') {
       os << ",\"target_transform\":\"" << fam.target_transform << "\"";
     }
@@ -762,8 +936,9 @@ int ComputeEnsembleAutoMaxBin(int64_t n_rows, int n_features, bool is_cuda) {
 }
 
 int ComputeEnsembleAutoNFold(const std::string& preset, int64_t n_rows, int64_t min_class_count) {
-  if (preset != "fast" && preset != "standard" && preset != "automl") {
-    Log::Fatal("ComputeEnsembleAutoNFold: unknown preset '%s' (expected fast, standard or automl)", preset.c_str());
+  if (!IsValidPreset(preset)) {
+    Log::Fatal("ComputeEnsembleAutoNFold: unknown preset '%s' (expected fast, standard, automl, max or tabarena)",
+               preset.c_str());
   }
   if (n_rows < 2) {
     Log::Fatal("ComputeEnsembleAutoNFold: n_rows must be >= 2, got %" PRId64, n_rows);
@@ -773,7 +948,7 @@ int ComputeEnsembleAutoNFold(const std::string& preset, int64_t n_rows, int64_t 
                min_class_count, n_rows);
   }
   int target = 5;
-  if ((preset == "standard" || preset == "automl") && n_rows >= 40 && n_rows <= 250000 &&
+  if ((preset == "standard" || preset == "automl" || IsMaxPreset(preset)) && n_rows >= 40 && n_rows <= 250000 &&
       (min_class_count == 0 || min_class_count >= 8)) {
     target = 8;
   }
@@ -787,8 +962,8 @@ int ComputeEnsembleAutoNFold(const std::string& preset, int64_t n_rows, int64_t 
 }
 
 int ComputeEnsembleAutoNRepeats(const std::string& preset, int64_t n_rows, int nfold) {
-  if (preset != "fast" && preset != "standard" && preset != "automl") {
-    Log::Fatal("ComputeEnsembleAutoNRepeats: unknown preset '%s' (expected fast, standard or automl)",
+  if (!IsValidPreset(preset)) {
+    Log::Fatal("ComputeEnsembleAutoNRepeats: unknown preset '%s' (expected fast, standard, automl, max or tabarena)",
                preset.c_str());
   }
   if (n_rows < 2) {
@@ -800,6 +975,9 @@ int ComputeEnsembleAutoNRepeats(const std::string& preset, int64_t n_rows, int n
   if (preset == "fast" || n_rows < static_cast<int64_t>(nfold) * 2) {
     return 1;
   }
+  if (IsMaxPreset(preset)) {
+    return (n_rows <= 2000) ? 2 : 1;
+  }
   if (n_rows <= 1000) {
     return 3;
   }
@@ -807,6 +985,131 @@ int ComputeEnsembleAutoNRepeats(const std::string& preset, int64_t n_rows, int n
     return 2;
   }
   return 1;
+}
+
+void SelectDiverseTopKFamilies(int n_families,
+                               const double* oof_losses,
+                               const int32_t* archetype_ids,
+                               int top_k,
+                               int min_per_archetype,
+                               int32_t* out_selected_indices,
+                               int* out_num_selected) {
+  CHECK_NOTNULL(oof_losses);
+  CHECK_NOTNULL(out_selected_indices);
+  if (n_families < 1) {
+    Log::Fatal("SelectDiverseTopKFamilies: n_families must be >= 1, got %d", n_families);
+  }
+  if (top_k < 1) {
+    Log::Fatal("SelectDiverseTopKFamilies: top_k must be >= 1, got %d", top_k);
+  }
+  if (min_per_archetype < 0) {
+    Log::Fatal("SelectDiverseTopKFamilies: min_per_archetype must be >= 0, got %d", min_per_archetype);
+  }
+  int n_finite = 0;
+  for (int i = 0; i < n_families; ++i) {
+    if (std::isfinite(oof_losses[i])) ++n_finite;
+  }
+  if (n_finite == 0) {
+    Log::Fatal("SelectDiverseTopKFamilies: all %d candidate OOF losses are non-finite", n_families);
+  }
+  const int eff_k = std::min({top_k, n_families, n_finite});
+  if (eff_k == n_finite) {
+    int out_pos = 0;
+    for (int i = 0; i < n_families; ++i) {
+      if (std::isfinite(oof_losses[i])) {
+        out_selected_indices[out_pos++] = static_cast<int32_t>(i);
+      }
+    }
+    if (out_num_selected != nullptr) *out_num_selected = out_pos;
+    return;
+  }
+
+  auto loss_less = [oof_losses](int a, int b) {
+    const double la = oof_losses[a];
+    const double lb = oof_losses[b];
+    const bool fa = std::isfinite(la);
+    const bool fb = std::isfinite(lb);
+    if (fa != fb) return fa;
+    if (fa && la != lb) return la < lb;
+    return a < b;
+  };
+
+  std::vector<int> ranked;
+  ranked.reserve(static_cast<size_t>(n_finite));
+  for (int i = 0; i < n_families; ++i) {
+    if (std::isfinite(oof_losses[i])) ranked.push_back(i);
+  }
+  std::stable_sort(ranked.begin(), ranked.end(), loss_less);
+
+  std::vector<uint8_t> picked(static_cast<size_t>(n_families), 0u);
+  std::vector<int32_t> selected;
+  selected.reserve(static_cast<size_t>(eff_k));
+
+  // 1. Always preserve the overall top floor(eff_k / 2) (at least 1) finite performers by OOF loss.
+  const int core_k = std::max(1, eff_k / 2);
+  for (int pos = 0; pos < core_k && static_cast<int>(selected.size()) < eff_k; ++pos) {
+    const int idx = ranked[static_cast<size_t>(pos)];
+    picked[static_cast<size_t>(idx)] = 1u;
+    selected.push_back(static_cast<int32_t>(idx));
+  }
+
+  // 2. Best-effort archetype quotas (bounded by eff_k; exits immediately if a pass adds 0 members).
+  if (archetype_ids != nullptr && min_per_archetype > 0 && static_cast<int>(selected.size()) < eff_k) {
+    std::vector<int32_t> arch_order;
+    std::vector<std::vector<int>> arch_members;
+    std::vector<int> arch_picked_cnt;
+    for (int idx : ranked) {
+      const int32_t aid = archetype_ids[idx];
+      size_t slot = arch_order.size();
+      for (size_t s = 0; s < arch_order.size(); ++s) {
+        if (arch_order[s] == aid) {
+          slot = s;
+          break;
+        }
+      }
+      if (slot == arch_order.size()) {
+        arch_order.push_back(aid);
+        arch_members.emplace_back();
+        arch_picked_cnt.push_back(0);
+      }
+      arch_members[slot].push_back(idx);
+      if (picked[static_cast<size_t>(idx)] != 0u) {
+        ++arch_picked_cnt[slot];
+      }
+    }
+    const int max_quota = std::min(min_per_archetype, eff_k);
+    for (int quota = 0; quota < max_quota && static_cast<int>(selected.size()) < eff_k; ++quota) {
+      bool any_added = false;
+      for (size_t s = 0; s < arch_order.size() && static_cast<int>(selected.size()) < eff_k; ++s) {
+        if (arch_picked_cnt[s] > quota) continue;
+        for (int idx : arch_members[s]) {
+          if (picked[static_cast<size_t>(idx)] == 0u) {
+            picked[static_cast<size_t>(idx)] = 1u;
+            selected.push_back(static_cast<int32_t>(idx));
+            ++arch_picked_cnt[s];
+            any_added = true;
+            break;
+          }
+        }
+      }
+      if (!any_added) break;
+    }
+  }
+
+  // 3. Fill remaining slots up to eff_k strictly by lowest remaining OOF loss.
+  for (int idx : ranked) {
+    if (static_cast<int>(selected.size()) >= eff_k) break;
+    if (picked[static_cast<size_t>(idx)] == 0u) {
+      picked[static_cast<size_t>(idx)] = 1u;
+      selected.push_back(static_cast<int32_t>(idx));
+    }
+  }
+
+  std::sort(selected.begin(), selected.end());
+  for (size_t i = 0; i < selected.size(); ++i) {
+    out_selected_indices[i] = selected[i];
+  }
+  if (out_num_selected != nullptr) *out_num_selected = static_cast<int>(selected.size());
 }
 
 void ComputeSparseFeatureMask(const Dataset* ds,
@@ -959,8 +1262,9 @@ std::string SparsePrunedFamiliesJSON(const std::string& task,
   if (task != "binary" && task != "regression" && task != "multiclass") {
     Log::Fatal("SparsePrunedFamiliesJSON: unknown task '%s' (expected binary, regression or multiclass)", task.c_str());
   }
-  if (preset != "fast" && preset != "standard" && preset != "automl") {
-    Log::Fatal("SparsePrunedFamiliesJSON: unknown preset '%s' (expected fast, standard or automl)", preset.c_str());
+  if (!IsValidPreset(preset)) {
+    Log::Fatal("SparsePrunedFamiliesJSON: unknown preset '%s' (expected fast, standard, automl, max or tabarena)",
+               preset.c_str());
   }
   if (n_rows < 0) {
     Log::Fatal("SparsePrunedFamiliesJSON: n_rows must be >= 0, got %" PRId64, n_rows);
@@ -1017,8 +1321,8 @@ std::string LinearEnsembleFamiliesJSON(const std::string& task,
   if (task != "binary" && task != "regression") {
     return "[]";
   }
-  const bool standard = (preset == "standard" || preset == "automl");
-  const bool automl = (preset == "automl");
+  const bool automl = (preset == "automl" || IsMaxPreset(preset));
+  const bool standard = (preset == "standard" || automl);
   const bool auto_ok =
       standard && n_orig_num >= 2 && n_orig_num <= 64 && n_rows >= 200 && n_rows <= 250000 && na_rate < 0.30;
   if (!force && !auto_ok) {
@@ -1129,8 +1433,8 @@ std::string SkewedRegressionFamiliesJSON(const std::string& preset,
                                          double huber_alpha,
                                          int default_num_boost_round,
                                          int default_early_stopping_rounds) {
-  if (preset != "fast" && preset != "standard" && preset != "automl") {
-    Log::Fatal("SkewedRegressionFamiliesJSON: unknown preset '%s' (expected fast, standard or automl)",
+  if (!IsValidPreset(preset)) {
+    Log::Fatal("SkewedRegressionFamiliesJSON: unknown preset '%s' (expected fast, standard, automl, max or tabarena)",
                preset.c_str());
   }
   if (default_num_boost_round <= 0) {
@@ -1140,8 +1444,8 @@ std::string SkewedRegressionFamiliesJSON(const std::string& preset,
   if (!std::isfinite(huber_alpha) || huber_alpha <= 0.0) {
     Log::Fatal("SkewedRegressionFamiliesJSON: huber_alpha must be finite and > 0, got %g", huber_alpha);
   }
-  const bool standard = (preset == "standard" || preset == "automl");
-  const bool automl = (preset == "automl");
+  const bool automl = (preset == "automl" || IsMaxPreset(preset));
+  const bool standard = (preset == "standard" || automl);
   const bool expand = (default_num_boost_round == 500 && default_early_stopping_rounds > 0);
   const int gbdt_rounds = expand ? (standard ? 2500 : 1000) : -1;
   const int gbdt_es = (expand && default_early_stopping_rounds == 50) ? (standard ? 75 : 60) : -1;

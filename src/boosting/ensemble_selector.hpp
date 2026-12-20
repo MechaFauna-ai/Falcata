@@ -3438,6 +3438,163 @@ inline void SelectMulticlassEnsembleWeightsCVCalibrated(
   if (out_temp_applied != nullptr) *out_temp_applied = applied;
 }
 
+/*!
+ * \brief Native OpenMP C++ Stage-1 OOF loss evaluator across all M candidate families.
+ *
+ * metric_kind:
+ *   0 = regression RMSE
+ *   1 = binary raw-margin logloss (scaled by sigmoid)
+ *   2 = binary 1.0 - ROC-AUC (exact tie-aware)
+ *   3 = binary 1.0 - PR-AUC / Average Precision (exact tie-aware)
+ *   4 = multiclass raw-logit logloss (X shape (n_rows, n_models, n_classes))
+ */
+inline void ScoreStage1OOF(const double* oof,
+                           const double* y,
+                           const double* sample_weight,
+                           int64_t n_rows,
+                           int n_models,
+                           int n_classes,
+                           int metric_kind,
+                           double sigmoid,
+                           int num_threads,
+                           double* out_losses) {
+  CHECK_NOTNULL(oof);
+  CHECK_NOTNULL(y);
+  CHECK_NOTNULL(out_losses);
+  if (n_rows <= 0 || n_models <= 0) {
+    Log::Fatal("FLC_EnsembleScoreStage1OOF: invalid dims n_rows=%" PRId64 ", n_models=%d", n_rows, n_models);
+  }
+  if (metric_kind < 0 || metric_kind > 4) {
+    Log::Fatal("FLC_EnsembleScoreStage1OOF: invalid metric_kind=%d (expected 0..4)", metric_kind);
+  }
+  if (metric_kind == 4 && n_classes < 2) {
+    Log::Fatal("FLC_EnsembleScoreStage1OOF: multiclass metric_kind=4 requires n_classes >= 2, got %d", n_classes);
+  }
+  if (!std::isfinite(sigmoid) || !(sigmoid > 0.0)) {
+    Log::Fatal("FLC_EnsembleScoreStage1OOF: sigmoid (%g) must be finite and > 0", sigmoid);
+  }
+  double total_w = 0.0;
+  std::vector<int> y_cls;
+  if (metric_kind == 4) y_cls.resize(static_cast<size_t>(n_rows), 0);
+  for (int64_t i = 0; i < n_rows; ++i) {
+    if (!std::isfinite(y[i])) {
+      Log::Fatal("FLC_EnsembleScoreStage1OOF: non-finite y[%" PRId64 "]", i);
+    }
+    const double wi = (sample_weight != nullptr) ? sample_weight[i] : 1.0;
+    if (!std::isfinite(wi) || wi < 0.0) {
+      Log::Fatal("FLC_EnsembleScoreStage1OOF: invalid sample_weight[%" PRId64 "]", i);
+    }
+    total_w += wi;
+    if (metric_kind == 4) {
+      const double yv = y[i];
+      if (yv < -1e-6 || yv > static_cast<double>(n_classes - 1) + 1e-6 || std::fabs(yv - std::round(yv)) > 1e-6) {
+        Log::Fatal("FLC_EnsembleScoreStage1OOF: y[%" PRId64 "]=%g must be an integer in [0, %d)", i, yv, n_classes);
+      }
+      y_cls[static_cast<size_t>(i)] = static_cast<int>(std::llround(yv));
+    }
+  }
+  if (!std::isfinite(total_w) || !(total_w > 0.0)) {
+    Log::Fatal("FLC_EnsembleScoreStage1OOF: sum of sample weights must be finite and > 0");
+  }
+
+  const size_t M = static_cast<size_t>(n_models);
+  const size_t C = (metric_kind == 4) ? static_cast<size_t>(n_classes) : size_t{1};
+  const int nthreads = std::min<int>(detail::EffectiveSelectorThreads(num_threads), n_models);
+
+  OMP_INIT_EX();
+  #pragma omp parallel for num_threads(nthreads) schedule(dynamic)
+  for (int m = 0; m < n_models; ++m) {
+    OMP_LOOP_EX_BEGIN();
+    const size_t ms = static_cast<size_t>(m);
+    if (metric_kind == 4) {
+      double loss_sum = 0.0;
+      bool ok = true;
+      for (int64_t i = 0; i < n_rows; ++i) {
+        const double wi = (sample_weight != nullptr) ? sample_weight[i] : 1.0;
+        if (wi == 0.0) continue;
+        const double* row = oof + (static_cast<size_t>(i) * M + ms) * C;
+        double z_max = row[0];
+        if (!std::isfinite(z_max)) {
+          ok = false;
+          break;
+        }
+        for (size_t c = 1; c < C; ++c) {
+          if (!std::isfinite(row[c])) {
+            ok = false;
+            break;
+          }
+          if (row[c] > z_max) z_max = row[c];
+        }
+        if (!ok) break;
+        double sum_exp = 0.0;
+        for (size_t c = 0; c < C; ++c) {
+          const double dc = row[c] - z_max;
+          sum_exp += std::isfinite(dc) ? std::exp(dc) : 0.0;
+        }
+        const double dy = row[static_cast<size_t>(y_cls[static_cast<size_t>(i)])] - z_max;
+        if (!std::isfinite(dy)) {
+          ok = false;
+          break;
+        }
+        loss_sum += wi * (std::log(sum_exp) - dy);
+      }
+      out_losses[m] = (ok && std::isfinite(loss_sum)) ? (loss_sum / total_w) : std::numeric_limits<double>::infinity();
+    } else if (metric_kind == 0) {
+      double se = 0.0;
+      bool ok = true;
+      for (int64_t i = 0; i < n_rows; ++i) {
+        const double v = oof[static_cast<size_t>(i) * M + ms];
+        if (!std::isfinite(v)) {
+          ok = false;
+          break;
+        }
+        const double wi = (sample_weight != nullptr) ? sample_weight[i] : 1.0;
+        const double d = v - y[i];
+        se += wi * d * d;
+      }
+      out_losses[m] = (ok && std::isfinite(se)) ? std::sqrt(std::max(0.0, se / total_w))
+                                                : std::numeric_limits<double>::infinity();
+    } else if (metric_kind == 1) {
+      double ll = 0.0;
+      bool ok = true;
+      for (int64_t i = 0; i < n_rows; ++i) {
+        const double v = oof[static_cast<size_t>(i) * M + ms] * sigmoid;
+        if (!std::isfinite(v)) {
+          ok = false;
+          break;
+        }
+        const double wi = (sample_weight != nullptr) ? sample_weight[i] : 1.0;
+        const double yb = (y[i] > 0.0) ? 1.0 : 0.0;
+        const double av = std::fabs(v);
+        const double sp = (v >= 0.0) ? (v + std::log1p(std::exp(-av))) : std::log1p(std::exp(-av));
+        ll += wi * (sp - yb * v);
+      }
+      out_losses[m] = (ok && std::isfinite(ll)) ? (ll / total_w) : std::numeric_limits<double>::infinity();
+    } else {
+      std::vector<double> col(static_cast<size_t>(n_rows), 0.0);
+      bool ok = true;
+      for (int64_t i = 0; i < n_rows; ++i) {
+        const double v = oof[static_cast<size_t>(i) * M + ms] * sigmoid;
+        if (!std::isfinite(v)) {
+          ok = false;
+          break;
+        }
+        col[static_cast<size_t>(i)] = v;
+      }
+      if (!ok) {
+        out_losses[m] = std::numeric_limits<double>::infinity();
+      } else {
+        std::vector<int64_t> order_buf;
+        out_losses[m] = (metric_kind == 2)
+                            ? detail::ComputeNegROCAUC(col.data(), y, sample_weight, n_rows, &order_buf)
+                            : detail::ComputeNegPRAUC(col.data(), y, sample_weight, n_rows, &order_buf);
+      }
+    }
+    OMP_LOOP_EX_END();
+  }
+  OMP_THROW_EX();
+}
+
 }  // namespace Falcata
 
 #endif  // FALCATA_SRC_BOOSTING_ENSEMBLE_SELECTOR_HPP_

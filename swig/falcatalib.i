@@ -69,6 +69,8 @@
 %ignore FLC_SelectMulticlassEnsembleWeightsCVCalibrated;
 %ignore FLC_RFFKernelFitCV;
 %ignore FLC_RFFKernelPredict;
+%ignore FLC_EnsembleSelectDiverseTopK;
+%ignore FLC_EnsembleScoreStage1OOF;
 %{
 /* Includes the header in the wrapper code */
 #include "../include/Falcata/export.h"
